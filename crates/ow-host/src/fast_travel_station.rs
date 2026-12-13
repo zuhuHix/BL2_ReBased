@@ -1,5 +1,5 @@
 //! Owner: lane P1-FAST-TRAVEL-STATION-AND-MENU (extended by Q1-ACCURATE-FAST-TRAVEL-STATION,
-//! WB2-MULTIMAP-FAST-TRAVEL-AND-CARRYOVER).
+//! WB2-MULTIMAP-FAST-TRAVEL-AND-CARRYOVER, WG1-MULTIMAP-FAST-TRAVEL-STREAMING).
 //!
 //! AI-assisted (Antigravity / Gemini 4 Neon).
 //!
@@ -50,9 +50,12 @@
 //!   amplitudes, aim-cone tolerance, and per-triangle collision brushes — are clean-room host
 //!   approximations (**UNVERIFIED** in the running game).
 //! - Multi-map outpost-to-`.upk` resolution heuristics, installed `FastTravelStationDefinition`
-//!   discovery, and cross-map [`MapTransitionRequest`] planning / carryover validation are clean-room
-//!   host stand-ins (**UNVERIFIED** in the running game; map package filenames and Fast Travel
-//!   station object names are allowed per `AGENTS.md` rule 1).
+//!   discovery, sorted playable destination discovery (`discover_installed_travel_destinations_sorted`),
+//!   map zone biome/level/hint profiles ([`MapBiomeKind`], [`MapZoneProfile`], [`map_zone_profile_for`]),
+//!   warp-tunnel timer state machine ([`FastTravelWarpState`]), and cross-map
+//!   [`MapTransitionRequest`] planning / carryover validation are clean-room host stand-ins
+//!   (**UNVERIFIED** in the running game; map package filenames and Fast Travel station object
+//!   names are allowed per `AGENTS.md` rule 1).
 //! - Per `AGENTS.md` rule 1, no game-derived coordinates, strings, or asset payloads are embedded
 //!   in this module; unit tests use clean-room synthetic fixtures only (rule 9).
 
@@ -3301,6 +3304,620 @@ pub struct MapTransitionRequest {
     pub is_same_map: bool,
 }
 
+// ------------------------------------------------------------------------------------------------ map zone profiles & warp sequence state (lane WG1; UNVERIFIED host stand-in)
+
+/// High-level biome / environment classification for Borderlands 2 maps
+/// (**UNVERIFIED** host stand-in; lane WG1, AI-assisted (Antigravity / Gemini 4 Neon)).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MapBiomeKind {
+    SanctuaryHub,
+    GlacialSnow,
+    Tundra,
+    AridBadlands,
+    Industrial,
+    CaveFacility,
+    FrontEnd,
+}
+
+impl MapBiomeKind {
+    /// Concise display label for menus and zone subtitles (`UNVERIFIED` host wording).
+    pub const fn label(self) -> &'static str {
+        match self {
+            MapBiomeKind::SanctuaryHub => "Sanctuary Hub",
+            MapBiomeKind::GlacialSnow => "Glacial Snow",
+            MapBiomeKind::Tundra => "Tundra",
+            MapBiomeKind::AridBadlands => "Arid Badlands",
+            MapBiomeKind::Industrial => "Industrial",
+            MapBiomeKind::CaveFacility => "Cave Facility",
+            MapBiomeKind::FrontEnd => "Front End",
+        }
+    }
+}
+
+/// Host-side zone profile metadata for a Borderlands 2 map (**UNVERIFIED** host stand-in;
+/// lane WG1, AI-assisted (Antigravity / Gemini 4 Neon)).
+///
+/// Map package stems and zone names are permitted by `AGENTS.md` rule 1; biome buckets,
+/// recommended levels, music cues, and enemy archetype hints are own-words clean-room stand-ins
+/// (`UNVERIFIED` in the running game).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MapZoneProfile {
+    /// Canonical map package stem without `.upk` (e.g. `"Sanctuary_P"`, `"Glacial_P"`).
+    pub map_stem: String,
+    /// Human-readable display name for the zone (e.g. `"Sanctuary"`, `"Windshear Waste"`).
+    pub display_name: String,
+    /// High-level biome classification (`UNVERIFIED`).
+    pub biome: MapBiomeKind,
+    /// Recommended Normal Mode level (`UNVERIFIED` host stand-in).
+    pub recommended_level: u8,
+    /// True for non-hostile hubs and front-end menus (`UNVERIFIED`).
+    pub is_safe_hub: bool,
+    /// Clean-room host music track hint (`UNVERIFIED`).
+    pub default_music_track_hint: String,
+    /// Clean-room host enemy archetype hint, or `None` for safe hubs / front-end (`UNVERIFIED`).
+    pub default_enemy_archetype_hint: Option<String>,
+}
+
+impl MapZoneProfile {
+    /// Concise subtitle summarizing biome and level/hub status (`UNVERIFIED` host wording).
+    pub fn subtitle(&self) -> String {
+        if self.biome == MapBiomeKind::FrontEnd {
+            format!("{} • Menu", self.biome.label())
+        } else if self.is_safe_hub {
+            format!("{} • Safe Hub", self.biome.label())
+        } else {
+            format!("{} • Lv. {}", self.biome.label(), self.recommended_level)
+        }
+    }
+}
+
+struct KnownZoneSpec {
+    map_stem: &'static str,
+    display_name: &'static str,
+    biome: MapBiomeKind,
+    recommended_level: u8,
+    is_safe_hub: bool,
+    music_hint: &'static str,
+    enemy_hint: Option<&'static str>,
+    story_rank: u16,
+    aliases: &'static [&'static str],
+}
+
+/// Clean-room table of major Borderlands 2 map zone profiles (`UNVERIFIED` host stand-in;
+/// map package stems and zone names are allowed per `AGENTS.md` rule 1).
+const KNOWN_MAP_ZONE_SPECS: &[KnownZoneSpec] = &[
+    KnownZoneSpec {
+        map_stem: "Glacial_P",
+        display_name: "Windshear Waste",
+        biome: MapBiomeKind::GlacialSnow,
+        recommended_level: 1,
+        is_safe_hub: false,
+        music_hint: "glacial_ambient",
+        enemy_hint: Some("bullymong"),
+        story_rank: 10,
+        aliases: &[
+            "Glacial_P",
+            "Glacial",
+            "GlacialIntro",
+            "GlacialIgloo",
+            "WindshearWaste",
+        ],
+    },
+    KnownZoneSpec {
+        map_stem: "SouthernShelf_P",
+        display_name: "Southern Shelf",
+        biome: MapBiomeKind::GlacialSnow,
+        recommended_level: 4,
+        is_safe_hub: false,
+        music_hint: "southern_shelf_ambient",
+        enemy_hint: Some("bandit_marauder"),
+        story_rank: 20,
+        aliases: &["SouthernShelf_P", "SouthernShelf", "SouthernShelfTown"],
+    },
+    KnownZoneSpec {
+        map_stem: "Cove_P",
+        display_name: "Southern Shelf Bay",
+        biome: MapBiomeKind::GlacialSnow,
+        recommended_level: 6,
+        is_safe_hub: false,
+        music_hint: "southern_shelf_bay_ambient",
+        enemy_hint: Some("bandit_psycho"),
+        story_rank: 30,
+        aliases: &["Cove_P", "Cove", "SouthernShelfBay"],
+    },
+    KnownZoneSpec {
+        map_stem: "IceEast_P",
+        display_name: "Three Horns Divide",
+        biome: MapBiomeKind::GlacialSnow,
+        recommended_level: 7,
+        is_safe_hub: false,
+        music_hint: "three_horns_ambient",
+        enemy_hint: Some("bullymong"),
+        story_rank: 40,
+        aliases: &["IceEast_P", "IceEast", "Ice_P", "Ice", "ThreeHornsDivide"],
+    },
+    KnownZoneSpec {
+        map_stem: "Sanctuary_P",
+        display_name: "Sanctuary",
+        biome: MapBiomeKind::SanctuaryHub,
+        recommended_level: 1,
+        is_safe_hub: true,
+        music_hint: "sanctuary_hub",
+        enemy_hint: None,
+        story_rank: 50,
+        aliases: &["Sanctuary_P", "Sanctuary", "SanctuaryAir_P", "SanctuaryAir"],
+    },
+    KnownZoneSpec {
+        map_stem: "Frost_P",
+        display_name: "Frostburn Canyon",
+        biome: MapBiomeKind::CaveFacility,
+        recommended_level: 9,
+        is_safe_hub: false,
+        music_hint: "frostburn_canyon_ambient",
+        enemy_hint: Some("bandit_psycho"),
+        story_rank: 60,
+        aliases: &[
+            "Frost_P",
+            "Frost",
+            "IceCanyon_P",
+            "IceCanyon",
+            "FrostburnCanyon",
+        ],
+    },
+    KnownZoneSpec {
+        map_stem: "IceWest_P",
+        display_name: "Three Horns Valley",
+        biome: MapBiomeKind::GlacialSnow,
+        recommended_level: 9,
+        is_safe_hub: false,
+        music_hint: "three_horns_ambient",
+        enemy_hint: Some("skag"),
+        story_rank: 70,
+        aliases: &["IceWest_P", "IceWest", "ThreeHornsValley"],
+    },
+    KnownZoneSpec {
+        map_stem: "Dam_P",
+        display_name: "Bloodshot Stronghold",
+        biome: MapBiomeKind::Industrial,
+        recommended_level: 11,
+        is_safe_hub: false,
+        music_hint: "bloodshot_industrial",
+        enemy_hint: Some("bandit_psycho"),
+        story_rank: 80,
+        aliases: &["Dam_P", "Dam", "GoshDam", "BloodshotStronghold"],
+    },
+    KnownZoneSpec {
+        map_stem: "DamTop_P",
+        display_name: "Bloodshot Ramparts",
+        biome: MapBiomeKind::Industrial,
+        recommended_level: 12,
+        is_safe_hub: false,
+        music_hint: "bloodshot_industrial",
+        enemy_hint: Some("hyperion_loader"),
+        story_rank: 90,
+        aliases: &["DamTop_P", "DamTop", "BloodshotRamparts"],
+    },
+    KnownZoneSpec {
+        map_stem: "TundraExpress_P",
+        display_name: "Tundra Express",
+        biome: MapBiomeKind::Tundra,
+        recommended_level: 13,
+        is_safe_hub: false,
+        music_hint: "tundra_express_ambient",
+        enemy_hint: Some("varkid"),
+        story_rank: 100,
+        aliases: &["TundraExpress_P", "TundraExpress", "TundraExpressSecret"],
+    },
+    KnownZoneSpec {
+        map_stem: "Interlude_P",
+        display_name: "The Dust",
+        biome: MapBiomeKind::AridBadlands,
+        recommended_level: 14,
+        is_safe_hub: false,
+        music_hint: "dust_badlands_ambient",
+        enemy_hint: Some("spiderant"),
+        story_rank: 110,
+        aliases: &["Interlude_P", "Interlude", "TheDust"],
+    },
+    KnownZoneSpec {
+        map_stem: "Sanctuary_Hole_P",
+        display_name: "Sanctuary Hole",
+        biome: MapBiomeKind::CaveFacility,
+        recommended_level: 16,
+        is_safe_hub: false,
+        music_hint: "cave_facility_ambient",
+        enemy_hint: Some("bandit_marauder"),
+        story_rank: 120,
+        aliases: &["Sanctuary_Hole_P", "Sanctuary_Hole", "SanctuaryHole"],
+    },
+    KnownZoneSpec {
+        map_stem: "Fridge_P",
+        display_name: "The Fridge",
+        biome: MapBiomeKind::CaveFacility,
+        recommended_level: 17,
+        is_safe_hub: false,
+        music_hint: "cave_facility_ambient",
+        enemy_hint: Some("rat_scavenger"),
+        story_rank: 130,
+        aliases: &["Fridge_P", "Fridge", "TheFridge"],
+    },
+    KnownZoneSpec {
+        map_stem: "Caverns_P",
+        display_name: "Caustic Caverns",
+        biome: MapBiomeKind::CaveFacility,
+        recommended_level: 17,
+        is_safe_hub: false,
+        music_hint: "cave_facility_ambient",
+        enemy_hint: Some("varkid"),
+        story_rank: 140,
+        aliases: &["Caverns_P", "Caverns", "CausticCaverns"],
+    },
+    KnownZoneSpec {
+        map_stem: "Grass_P",
+        display_name: "The Highlands",
+        biome: MapBiomeKind::Tundra,
+        recommended_level: 18,
+        is_safe_hub: false,
+        music_hint: "highlands_tundra_ambient",
+        enemy_hint: Some("hyperion_loader"),
+        story_rank: 150,
+        aliases: &["Grass_P", "Grass", "Grass_A", "Grass_B", "Grass_C"],
+    },
+    KnownZoneSpec {
+        map_stem: "HyperionCity_P",
+        display_name: "Opportunity",
+        biome: MapBiomeKind::Industrial,
+        recommended_level: 22,
+        is_safe_hub: false,
+        music_hint: "hyperion_industrial",
+        enemy_hint: Some("hyperion_loader"),
+        story_rank: 160,
+        aliases: &["HyperionCity_P", "HyperionCity", "Opportunity"],
+    },
+    KnownZoneSpec {
+        map_stem: "Fyrestone_P",
+        display_name: "Arid Nexus Badlands",
+        biome: MapBiomeKind::AridBadlands,
+        recommended_level: 27,
+        is_safe_hub: false,
+        music_hint: "arid_badlands_ambient",
+        enemy_hint: Some("skag"),
+        story_rank: 170,
+        aliases: &["Fyrestone_P", "Fyrestone", "OnFireStone"],
+    },
+    KnownZoneSpec {
+        map_stem: "Menumap",
+        display_name: "Main Menu",
+        biome: MapBiomeKind::FrontEnd,
+        recommended_level: 1,
+        is_safe_hub: true,
+        music_hint: "frontend_title",
+        enemy_hint: None,
+        story_rank: u16::MAX,
+        aliases: &["Menumap", "Menumap_P", "FakeEntry", "FakeEntry_P"],
+    },
+];
+
+fn normalize_zone_lookup_token(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let after_sep = trimmed
+        .rsplit(['/', '\\', ':'])
+        .next()
+        .unwrap_or(trimmed)
+        .trim();
+    if after_sep.is_empty() {
+        return None;
+    }
+    let without_upk = strip_ascii_suffix_ignore_case(after_sep, ".upk").unwrap_or(after_sep);
+    let leaf = without_upk
+        .rsplit('.')
+        .next()
+        .unwrap_or(without_upk)
+        .trim();
+    (!leaf.is_empty()).then_some(leaf)
+}
+
+fn lookup_known_zone_spec(map_name: &str) -> Option<&'static KnownZoneSpec> {
+    let token = normalize_zone_lookup_token(map_name)?;
+    KNOWN_MAP_ZONE_SPECS.iter().find(|spec| {
+        spec.aliases
+            .iter()
+            .any(|alias| token.eq_ignore_ascii_case(alias))
+            || token.eq_ignore_ascii_case(spec.display_name)
+    })
+}
+
+/// Returns true when `map_name` matches one of the known BL2 map zone specs (`UNVERIFIED`).
+pub fn is_known_map_zone(map_name: &str) -> bool {
+    lookup_known_zone_spec(map_name).is_some()
+}
+
+/// Returns the campaign progression rank for `map_name`, or `u16::MAX` for unknown / menu maps
+/// (`UNVERIFIED` host stand-in ordering).
+pub fn map_story_order_rank(map_name: &str) -> u16 {
+    lookup_known_zone_spec(map_name).map_or(u16::MAX, |spec| spec.story_rank)
+}
+
+/// Returns true when `map_name` refers to a non-playable front-end or engine entry map
+/// (`Menumap`, `FakeEntry`, with or without `_P` / `.upk`; `UNVERIFIED` host filter).
+pub fn is_non_playable_menu_map(map_name: &str) -> bool {
+    let Some(token) = normalize_zone_lookup_token(map_name) else {
+        return false;
+    };
+    let base = strip_ascii_suffix_ignore_case(token, "_P").unwrap_or(token);
+    base.eq_ignore_ascii_case("Menumap") || base.eq_ignore_ascii_case("FakeEntry")
+}
+
+/// Resolves a [`MapZoneProfile`] for `map_name` with case-insensitive matching across canonical
+/// BL2 map stems, `.upk` paths, and station aliases, falling back safely to a generic profile
+/// (**UNVERIFIED** host stand-in; lane WG1, AI-assisted (Antigravity / Gemini 4 Neon)).
+pub fn map_zone_profile_for(map_name: &str) -> MapZoneProfile {
+    if let Some(spec) = lookup_known_zone_spec(map_name) {
+        return MapZoneProfile {
+            map_stem: spec.map_stem.to_string(),
+            display_name: spec.display_name.to_string(),
+            biome: spec.biome,
+            recommended_level: spec.recommended_level,
+            is_safe_hub: spec.is_safe_hub,
+            default_music_track_hint: spec.music_hint.to_string(),
+            default_enemy_archetype_hint: spec.enemy_hint.map(str::to_string),
+        };
+    }
+
+    let token = normalize_zone_lookup_token(map_name);
+    let (map_stem, display_name) = match token {
+        Some(tok) if is_safe_package_stem(tok) => {
+            (normalize_map_stem_casing(tok), map_display_name(tok))
+        }
+        Some(tok) => ("Unknown".to_string(), map_display_name(tok)),
+        None => ("Unknown".to_string(), "Unknown Zone".to_string()),
+    };
+
+    MapZoneProfile {
+        map_stem,
+        display_name,
+        biome: MapBiomeKind::AridBadlands,
+        recommended_level: 1,
+        is_safe_hub: false,
+        default_music_track_hint: "pandora_ambient".to_string(),
+        default_enemy_archetype_hint: Some("bandit_marauder".to_string()),
+    }
+}
+
+/// Default duration (seconds) of the Fast Travel blue warp-tunnel fade-in before map reload
+/// (`UNVERIFIED` host stand-in timing).
+pub const DEFAULT_WARP_TUNNEL_IN_SECS: f32 = 1.25;
+
+/// Default duration (seconds) of the post-arrival blue/white flash decay after spawning in a map
+/// (`UNVERIFIED` host stand-in timing).
+pub const DEFAULT_WARP_ARRIVAL_FLASH_SECS: f32 = 0.65;
+
+/// Pure host transition timer state machine for Borderlands 2's Fast Travel warp tunnel
+/// (**UNVERIFIED** host stand-in; lane WG1, AI-assisted (Antigravity / Gemini 4 Neon)).
+///
+/// Lifecycle:
+/// `Idle` -> `WarpTunnelIn { elapsed_s, duration_s, request }` -> `ReadyToLoad { request }`
+/// -> `ArrivalFlash { elapsed_s, duration_s }` -> `Idle`.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum FastTravelWarpState {
+    /// No warp sequence in progress.
+    #[default]
+    Idle,
+    /// Blue Fast Travel warp tunnel ramping in before handing off `request` to `main.rs`.
+    WarpTunnelIn {
+        elapsed_s: f32,
+        duration_s: f32,
+        request: MapTransitionRequest,
+    },
+    /// Warp tunnel reached full opacity and `request` is ready for the host map-reload loop.
+    ReadyToLoad {
+        request: MapTransitionRequest,
+    },
+    /// Post-arrival bright flash fading out in the destination map.
+    ArrivalFlash {
+        elapsed_s: f32,
+        duration_s: f32,
+    },
+}
+
+impl FastTravelWarpState {
+    /// Starts a new warp-tunnel ramp into `request` over `duration_s` seconds (falling back to
+    /// [`DEFAULT_WARP_TUNNEL_IN_SECS`] when `duration_s` is non-finite or `<= 0.0`).
+    pub fn start_warp(&mut self, request: MapTransitionRequest, duration_s: f32) {
+        let safe_duration = if duration_s.is_finite() && duration_s > 0.0 {
+            duration_s
+        } else {
+            DEFAULT_WARP_TUNNEL_IN_SECS
+        };
+        *self = FastTravelWarpState::WarpTunnelIn {
+            elapsed_s: 0.0,
+            duration_s: safe_duration,
+            request,
+        };
+    }
+
+    /// Starts the post-arrival flash fade-out over `duration_s` seconds (falling back to
+    /// [`DEFAULT_WARP_ARRIVAL_FLASH_SECS`] when `duration_s` is non-finite or `<= 0.0`).
+    pub fn begin_arrival_flash(&mut self, duration_s: f32) {
+        let safe_duration = if duration_s.is_finite() && duration_s > 0.0 {
+            duration_s
+        } else {
+            DEFAULT_WARP_ARRIVAL_FLASH_SECS
+        };
+        *self = FastTravelWarpState::ArrivalFlash {
+            elapsed_s: 0.0,
+            duration_s: safe_duration,
+        };
+    }
+
+    /// Cancels any active warp or arrival flash and returns to [`Self::Idle`].
+    pub fn cancel(&mut self) {
+        *self = FastTravelWarpState::Idle;
+    }
+
+    /// Advances the warp sequence timer by `dt_s` seconds (NaN-safe, ignores non-finite or
+    /// non-positive `dt_s`).
+    pub fn advance(&mut self, dt_s: f32) {
+        if !dt_s.is_finite() || dt_s <= 0.0 {
+            return;
+        }
+        let state = std::mem::take(self);
+        *self = match state {
+            FastTravelWarpState::Idle => FastTravelWarpState::Idle,
+            FastTravelWarpState::WarpTunnelIn {
+                elapsed_s,
+                duration_s,
+                request,
+            } => {
+                let safe_dur = if duration_s.is_finite() && duration_s > 0.0 {
+                    duration_s
+                } else {
+                    DEFAULT_WARP_TUNNEL_IN_SECS
+                };
+                let safe_elapsed = if elapsed_s.is_finite() && elapsed_s >= 0.0 {
+                    elapsed_s
+                } else {
+                    0.0
+                };
+                let next = safe_elapsed + dt_s;
+                if !next.is_finite() || next >= safe_dur {
+                    FastTravelWarpState::ReadyToLoad { request }
+                } else {
+                    FastTravelWarpState::WarpTunnelIn {
+                        elapsed_s: next,
+                        duration_s: safe_dur,
+                        request,
+                    }
+                }
+            }
+            FastTravelWarpState::ReadyToLoad { request } => {
+                FastTravelWarpState::ReadyToLoad { request }
+            }
+            FastTravelWarpState::ArrivalFlash {
+                elapsed_s,
+                duration_s,
+            } => {
+                let safe_dur = if duration_s.is_finite() && duration_s > 0.0 {
+                    duration_s
+                } else {
+                    DEFAULT_WARP_ARRIVAL_FLASH_SECS
+                };
+                let safe_elapsed = if elapsed_s.is_finite() && elapsed_s >= 0.0 {
+                    elapsed_s
+                } else {
+                    0.0
+                };
+                let next = safe_elapsed + dt_s;
+                if !next.is_finite() || next >= safe_dur {
+                    FastTravelWarpState::Idle
+                } else {
+                    FastTravelWarpState::ArrivalFlash {
+                        elapsed_s: next,
+                        duration_s: safe_dur,
+                    }
+                }
+            }
+        };
+    }
+
+    /// Consumes and returns the ready [`MapTransitionRequest`] when in [`Self::ReadyToLoad`],
+    /// resetting the state to [`Self::Idle`].
+    pub fn take_ready_request(&mut self) -> Option<MapTransitionRequest> {
+        if matches!(self, FastTravelWarpState::ReadyToLoad { .. }) {
+            match std::mem::take(self) {
+                FastTravelWarpState::ReadyToLoad { request } => Some(request),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Borrows the ready [`MapTransitionRequest`] when in [`Self::ReadyToLoad`].
+    pub fn ready_request(&self) -> Option<&MapTransitionRequest> {
+        match self {
+            FastTravelWarpState::ReadyToLoad { request } => Some(request),
+            _ => None,
+        }
+    }
+
+    /// Borrows the pending [`MapTransitionRequest`] during [`Self::WarpTunnelIn`] or
+    /// [`Self::ReadyToLoad`].
+    pub fn pending_request(&self) -> Option<&MapTransitionRequest> {
+        match self {
+            FastTravelWarpState::WarpTunnelIn { request, .. }
+            | FastTravelWarpState::ReadyToLoad { request } => Some(request),
+            _ => None,
+        }
+    }
+
+    /// True when no warp transition is active.
+    pub const fn is_idle(&self) -> bool {
+        matches!(self, FastTravelWarpState::Idle)
+    }
+
+    /// True when any warp or arrival flash phase is active.
+    pub const fn is_active(&self) -> bool {
+        !self.is_idle()
+    }
+
+    /// True when the warp tunnel has completed and the transition request is ready to load.
+    pub const fn is_ready_to_load(&self) -> bool {
+        matches!(self, FastTravelWarpState::ReadyToLoad { .. })
+    }
+
+    /// Clamped `[0.0, 1.0]` opacity for the blue Fast Travel warp tunnel overlay (NaN-safe).
+    pub fn tunnel_alpha(&self) -> f32 {
+        match self {
+            FastTravelWarpState::WarpTunnelIn {
+                elapsed_s,
+                duration_s,
+                ..
+            } => {
+                if !elapsed_s.is_finite() || !duration_s.is_finite() || *duration_s <= 0.0 {
+                    return 0.0;
+                }
+                let raw = *elapsed_s / *duration_s;
+                if raw.is_finite() {
+                    raw.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                }
+            }
+            FastTravelWarpState::ReadyToLoad { .. } => 1.0,
+            FastTravelWarpState::Idle | FastTravelWarpState::ArrivalFlash { .. } => 0.0,
+        }
+    }
+
+    /// Clamped `[0.0, 1.0]` opacity for the post-arrival flash fade-out overlay (NaN-safe).
+    pub fn arrival_flash_alpha(&self) -> f32 {
+        match self {
+            FastTravelWarpState::ArrivalFlash {
+                elapsed_s,
+                duration_s,
+            } => {
+                if !elapsed_s.is_finite() || !duration_s.is_finite() || *duration_s <= 0.0 {
+                    return 0.0;
+                }
+                let raw = *elapsed_s / *duration_s;
+                if !raw.is_finite() {
+                    return 0.0;
+                }
+                (1.0 - raw.clamp(0.0, 1.0)).clamp(0.0, 1.0)
+            }
+            FastTravelWarpState::Idle
+            | FastTravelWarpState::WarpTunnelIn { .. }
+            | FastTravelWarpState::ReadyToLoad { .. } => 0.0,
+        }
+    }
+}
+
 /// Extracts `FastTravelStationDefinition` exports (`StationLevelName` / `LevelName`,
 /// `StationDisplayName` / `OutpostDisplayName` / `StationSign`, `bInitiallyActive`, `bSendOnly`)
 /// from a decoded [`Package`] in deterministic export order.
@@ -3541,6 +4158,46 @@ pub fn discover_installed_travel_destinations(
         a.display_name
             .to_ascii_lowercase()
             .cmp(&b.display_name.to_ascii_lowercase())
+            .then_with(|| {
+                a.station_id
+                    .to_ascii_lowercase()
+                    .cmp(&b.station_id.to_ascii_lowercase())
+            })
+            .then_with(|| {
+                a.map_package_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.map_package_name.to_ascii_lowercase())
+            })
+    });
+    destinations
+}
+
+/// Deterministically discovers installed playable Fast Travel destinations in `cooked_dir`,
+/// filtering out non-playable front-end / engine entry maps (`Menumap`, `FakeEntry`) and sorting
+/// deterministically with Sanctuary first, then alphabetical by display name
+/// (**UNVERIFIED** host stand-in; lane WG1, AI-assisted (Antigravity / Gemini 4 Neon)).
+pub fn discover_installed_travel_destinations_sorted(
+    cooked_dir: &Path,
+) -> Vec<InstalledTravelDestination> {
+    let mut destinations: Vec<InstalledTravelDestination> =
+        discover_installed_travel_destinations(cooked_dir, "")
+            .into_iter()
+            .filter(|dest| {
+                !is_non_playable_menu_map(&dest.map_package_name)
+                    && !is_non_playable_menu_map(&dest.station_id)
+            })
+            .collect();
+
+    destinations.sort_by(|a, b| {
+        let a_is_sanctuary = a.map_package_name.eq_ignore_ascii_case("Sanctuary_P");
+        let b_is_sanctuary = b.map_package_name.eq_ignore_ascii_case("Sanctuary_P");
+        b_is_sanctuary
+            .cmp(&a_is_sanctuary)
+            .then_with(|| {
+                a.display_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.display_name.to_ascii_lowercase())
+            })
             .then_with(|| {
                 a.station_id
                     .to_ascii_lowercase()
@@ -4920,6 +5577,237 @@ mod tests {
                 .iter()
                 .any(|d| d.map_package_name == "DeltaExtra_P" && d.display_name == "Delta Extra")
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn map_zone_profiles_cover_major_bl2_maps_case_insensitively_with_safe_fallback() {
+        let cases: &[(&str, &str, &str, MapBiomeKind, bool, bool)] = &[
+            ("Glacial_P", "Glacial_P", "Windshear Waste", MapBiomeKind::GlacialSnow, false, true),
+            ("glacial_p.upk", "Glacial_P", "Windshear Waste", MapBiomeKind::GlacialSnow, false, true),
+            ("SouthernShelf_P", "SouthernShelf_P", "Southern Shelf", MapBiomeKind::GlacialSnow, false, true),
+            ("Cove_P", "Cove_P", "Southern Shelf Bay", MapBiomeKind::GlacialSnow, false, true),
+            ("IceEast_P", "IceEast_P", "Three Horns Divide", MapBiomeKind::GlacialSnow, false, true),
+            ("Ice_P", "IceEast_P", "Three Horns Divide", MapBiomeKind::GlacialSnow, false, true),
+            ("IceWest_P", "IceWest_P", "Three Horns Valley", MapBiomeKind::GlacialSnow, false, true),
+            ("Frost_P", "Frost_P", "Frostburn Canyon", MapBiomeKind::CaveFacility, false, true),
+            ("Dam_P", "Dam_P", "Bloodshot Stronghold", MapBiomeKind::Industrial, false, true),
+            ("TundraExpress_P", "TundraExpress_P", "Tundra Express", MapBiomeKind::Tundra, false, true),
+            ("Interlude_P", "Interlude_P", "The Dust", MapBiomeKind::AridBadlands, false, true),
+            ("Sanctuary_P", "Sanctuary_P", "Sanctuary", MapBiomeKind::SanctuaryHub, true, false),
+            ("GD_FastTravelStations.sanctuary", "Sanctuary_P", "Sanctuary", MapBiomeKind::SanctuaryHub, true, false),
+            ("Menumap", "Menumap", "Main Menu", MapBiomeKind::FrontEnd, true, false),
+            ("MENUMAP.UPK", "Menumap", "Main Menu", MapBiomeKind::FrontEnd, true, false),
+            ("FakeEntry", "Menumap", "Main Menu", MapBiomeKind::FrontEnd, true, false),
+        ];
+
+        for &(input, exp_stem, exp_display, exp_biome, exp_safe, exp_has_enemy) in cases {
+            let profile = map_zone_profile_for(input);
+            assert_eq!(profile.map_stem, exp_stem, "input={input}");
+            assert_eq!(profile.display_name, exp_display, "input={input}");
+            assert_eq!(profile.biome, exp_biome, "input={input}");
+            assert_eq!(profile.is_safe_hub, exp_safe, "input={input}");
+            assert_eq!(
+                profile.default_enemy_archetype_hint.is_some(),
+                exp_has_enemy,
+                "input={input}"
+            );
+            assert!(!profile.default_music_track_hint.is_empty(), "input={input}");
+            assert!(profile.recommended_level >= 1, "input={input}");
+            assert!(is_known_map_zone(input), "expected known map zone for {input}");
+        }
+
+        // Subtitles format cleanly for safe hub, menu, and combat maps.
+        assert!(map_zone_profile_for("Sanctuary_P").subtitle().contains("Safe Hub"));
+        assert!(map_zone_profile_for("Menumap").subtitle().contains("Menu"));
+        assert!(map_zone_profile_for("SouthernShelf_P").subtitle().contains("Lv."));
+
+        // Story order ranks earlier campaign maps before later ones.
+        assert!(map_story_order_rank("Glacial_P") < map_story_order_rank("SouthernShelf_P"));
+        assert!(map_story_order_rank("SouthernShelf_P") < map_story_order_rank("Sanctuary_P"));
+        assert!(map_story_order_rank("Sanctuary_P") < map_story_order_rank("Dam_P"));
+        assert!(map_story_order_rank("Dam_P") < map_story_order_rank("Interlude_P"));
+        assert_eq!(map_story_order_rank("SynthUnknown_P"), u16::MAX);
+
+        // Safe generic fallback on unknown, empty, whitespace, and UTF-8 inputs.
+        let custom = map_zone_profile_for("SynthValley_P");
+        assert!(!is_known_map_zone("SynthValley_P"));
+        assert_eq!(custom.map_stem, "SynthValley_P");
+        assert_eq!(custom.display_name, "Synth Valley");
+        assert!(!custom.is_safe_hub);
+        assert!(custom.default_enemy_archetype_hint.is_some());
+
+        let empty = map_zone_profile_for("   ");
+        assert_eq!(empty.map_stem, "Unknown");
+        assert_eq!(empty.display_name, "Unknown Zone");
+
+        let utf8 = map_zone_profile_for("日本語マップ");
+        assert_eq!(utf8.map_stem, "Unknown");
+        assert!(!utf8.display_name.is_empty());
+
+        // Non-playable menu map detection.
+        assert!(is_non_playable_menu_map("Menumap"));
+        assert!(is_non_playable_menu_map("menumap_p.upk"));
+        assert!(is_non_playable_menu_map("FakeEntry"));
+        assert!(is_non_playable_menu_map("FAKEENTRY_P"));
+        assert!(!is_non_playable_menu_map("Sanctuary_P"));
+        assert!(!is_non_playable_menu_map(""));
+    }
+
+    #[test]
+    fn fast_travel_warp_state_transitions_alphas_and_nan_guards() {
+        let req = MapTransitionRequest {
+            target_map_name: "SouthernShelf_P".to_string(),
+            target_station_id: "SouthernShelf".to_string(),
+            target_display_name: "Southern Shelf".to_string(),
+            target_upk_path: PathBuf::from("SouthernShelf_P.upk"),
+            is_same_map: false,
+        };
+
+        let mut warp = FastTravelWarpState::default();
+        assert!(warp.is_idle());
+        assert!(!warp.is_active());
+        assert!(!warp.is_ready_to_load());
+        assert_eq!(warp.tunnel_alpha(), 0.0);
+        assert_eq!(warp.arrival_flash_alpha(), 0.0);
+        assert!(warp.pending_request().is_none());
+        assert!(warp.take_ready_request().is_none());
+
+        // Start warp with 1.0 s duration -> ramps monotonically 0.0 -> 0.5 -> ReadyToLoad (1.0).
+        warp.start_warp(req.clone(), 1.0);
+        assert!(!warp.is_idle());
+        assert!(warp.is_active());
+        assert_eq!(warp.tunnel_alpha(), 0.0);
+        assert_eq!(warp.arrival_flash_alpha(), 0.0);
+        assert_eq!(warp.pending_request(), Some(&req));
+
+        // Non-finite / non-positive dt_s must be ignored cleanly.
+        for bad_dt in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -0.5] {
+            warp.advance(bad_dt);
+            assert_eq!(warp.tunnel_alpha(), 0.0, "bad dt={bad_dt:?} must not alter warp");
+        }
+
+        warp.advance(0.5);
+        assert!((warp.tunnel_alpha() - 0.5).abs() < 1e-5);
+        assert!(!warp.is_ready_to_load());
+        assert!(warp.take_ready_request().is_none());
+
+        // Advance past completion -> ReadyToLoad with clamped alpha 1.0.
+        warp.advance(0.6);
+        assert!(warp.is_ready_to_load());
+        assert_eq!(warp.tunnel_alpha(), 1.0);
+        assert_eq!(warp.arrival_flash_alpha(), 0.0);
+        assert_eq!(warp.ready_request(), Some(&req));
+
+        // Further advance while ReadyToLoad preserves ReadyToLoad until consumed.
+        warp.advance(1.0);
+        assert!(warp.is_ready_to_load());
+        assert_eq!(warp.take_ready_request(), Some(req.clone()));
+        assert!(warp.is_idle());
+
+        // Arrival flash fades smoothly from 1.0 -> 0.5 -> Idle (0.0).
+        warp.begin_arrival_flash(0.5);
+        assert!(warp.is_active());
+        assert_eq!(warp.tunnel_alpha(), 0.0);
+        assert!((warp.arrival_flash_alpha() - 1.0).abs() < 1e-5);
+
+        warp.advance(0.25);
+        assert!((warp.arrival_flash_alpha() - 0.5).abs() < 1e-5);
+
+        warp.advance(0.25);
+        assert!(warp.is_idle());
+        assert_eq!(warp.arrival_flash_alpha(), 0.0);
+
+        // Non-finite or non-positive durations fall back to finite defaults cleanly.
+        warp.start_warp(req.clone(), f32::NAN);
+        assert_eq!(warp.tunnel_alpha(), 0.0);
+        warp.advance(DEFAULT_WARP_TUNNEL_IN_SECS * 0.5);
+        assert!((warp.tunnel_alpha() - 0.5).abs() < 1e-4);
+        warp.cancel();
+        assert!(warp.is_idle());
+
+        warp.begin_arrival_flash(-2.0);
+        assert!((warp.arrival_flash_alpha() - 1.0).abs() < 1e-5);
+        warp.advance(DEFAULT_WARP_ARRIVAL_FLASH_SECS);
+        assert!(warp.is_idle());
+
+        // Manually constructed NaN / zero-duration states never return NaN or out-of-range alphas.
+        let corrupt_tunnel = FastTravelWarpState::WarpTunnelIn {
+            elapsed_s: f32::NAN,
+            duration_s: 0.0,
+            request: req.clone(),
+        };
+        assert_eq!(corrupt_tunnel.tunnel_alpha(), 0.0);
+        assert!(corrupt_tunnel.tunnel_alpha().is_finite());
+
+        let corrupt_flash = FastTravelWarpState::ArrivalFlash {
+            elapsed_s: f32::INFINITY,
+            duration_s: f32::NAN,
+        };
+        assert_eq!(corrupt_flash.arrival_flash_alpha(), 0.0);
+        assert!(corrupt_flash.arrival_flash_alpha().is_finite());
+    }
+
+    #[test]
+    fn discover_installed_travel_destinations_sorted_places_sanctuary_first_and_filters_menus() {
+        let uniq = format!(
+            "ow_fast_travel_sorted_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let dir = std::env::temp_dir().join(uniq);
+        std::fs::create_dir_all(&dir).expect("create synthetic cooked_dir");
+
+        for map_file in [
+            "ZebraRidge_P.upk",
+            "AlphaBasin_P.upk",
+            "Sanctuary_P.upk",
+            "Menumap.upk",
+            "Menumap_P.upk",
+            "FakeEntry.upk",
+            "FakeEntry_P.upk",
+            "SouthernShelf_P.upk",
+            "Glacial_P.upk",
+        ] {
+            std::fs::write(dir.join(map_file), b"SYNTH_UPK").expect("write synth map");
+        }
+
+        let sorted_a = discover_installed_travel_destinations_sorted(&dir);
+        let sorted_b = discover_installed_travel_destinations_sorted(&dir);
+        assert_eq!(sorted_a, sorted_b, "sorted discovery must be deterministic");
+
+        // Menumap / FakeEntry must be filtered out completely.
+        for d in &sorted_a {
+            assert!(
+                !is_non_playable_menu_map(&d.map_package_name),
+                "menu map should have been filtered: {d:?}"
+            );
+            assert!(
+                !is_non_playable_menu_map(&d.station_id),
+                "menu station should have been filtered: {d:?}"
+            );
+        }
+
+        let names: Vec<&str> = sorted_a.iter().map(|d| d.display_name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "Sanctuary",
+                "Alpha Basin",
+                "Glacial",
+                "Southern Shelf",
+                "Zebra Ridge",
+            ],
+            "Sanctuary must sort strictly first, followed alphabetically by display name"
+        );
+
+        // Missing directory returns empty without panicking.
+        let missing = dir.join("does_not_exist");
+        assert!(discover_installed_travel_destinations_sorted(&missing).is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

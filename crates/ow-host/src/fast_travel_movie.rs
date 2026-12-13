@@ -1,4 +1,4 @@
-//! Owner: lane P1-FAST-TRAVEL-STATION-AND-MENU.
+//! Owner: lane P1-FAST-TRAVEL-STATION-AND-MENU (extended by WG1-MULTIMAP-FAST-TRAVEL-STREAMING).
 //! Native Borderlands 2 Scaleform `UI_FastTravelStation.FastTravelStation` movie driver for
 //! `ow-host` over embedded Ruffle 0.7.1 (`crate::ui::RuffleMoviePlayer`) using
 //! `ow_assets::swf_movie::FastTravelSwfBundle`.
@@ -41,8 +41,13 @@
 //!   embedded in this module; all locations and missions are supplied at runtime via
 //!   [`FastTravelMenuState`], and unit tests use clean-room synthetic SWFs only (rule 9).
 
+use ow_core::DetMap;
 use ow_ui::movie::{AsValue, MovieError, MovieHandle, MoviePlayer};
 
+use crate::fast_travel_station::{
+    InstalledTravelDestination, MapBiomeKind, MapZoneProfile, is_known_map_zone,
+    map_story_order_rank, map_zone_profile_for,
+};
 use crate::inventory_movie::escape_flash_html;
 use crate::inventory_movie::status_tabs::point_in_rect;
 use crate::ui::{ClipBounds, Menu3dTilt, RuffleMoviePlayer};
@@ -129,6 +134,69 @@ impl FastTravelSortMode {
     }
 }
 
+/// Extended host-side Fast Travel browse/sort ordering covering Story Order, Alphabetical, and
+/// Active Missions (**UNVERIFIED** host stand-in; lane WG1, AI-assisted (Antigravity / Gemini 4 Neon)).
+///
+/// Kept as a companion enum to [`FastTravelSortMode`] so existing callers that match exhaustively
+/// on Scaleform's 2-state `SORT_GAME` / `SORT_ALPHABETICAL` enum remain 100% source-compatible.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FastTravelBrowseSort {
+    /// Campaign progression order (known BL2 maps ordered by progression; synthetic entries keep index order).
+    StoryOrder,
+    /// Case-insensitive alphabetical order by destination display name.
+    Alphabetical,
+    /// Destinations with active / turn-in missions first, then story order.
+    ActiveMissions,
+}
+
+impl FastTravelBrowseSort {
+    /// Cycles through `StoryOrder -> Alphabetical -> ActiveMissions -> StoryOrder`.
+    pub const fn next(self) -> Self {
+        match self {
+            FastTravelBrowseSort::StoryOrder => FastTravelBrowseSort::Alphabetical,
+            FastTravelBrowseSort::Alphabetical => FastTravelBrowseSort::ActiveMissions,
+            FastTravelBrowseSort::ActiveMissions => FastTravelBrowseSort::StoryOrder,
+        }
+    }
+
+    /// Concise display label for host UI tooltips (`UNVERIFIED` host wording).
+    pub const fn label(self) -> &'static str {
+        match self {
+            FastTravelBrowseSort::StoryOrder => "Story Order",
+            FastTravelBrowseSort::Alphabetical => "Alphabetical",
+            FastTravelBrowseSort::ActiveMissions => "Active Missions",
+        }
+    }
+
+    /// Concise list-panel header suffix (`UNVERIFIED` host wording).
+    pub const fn header_suffix(self) -> &'static str {
+        match self {
+            FastTravelBrowseSort::StoryOrder => "LOCATIONS (STORY)",
+            FastTravelBrowseSort::Alphabetical => "LOCATIONS (A-Z)",
+            FastTravelBrowseSort::ActiveMissions => "LOCATIONS (MISSIONS)",
+        }
+    }
+
+    /// Maps this browse sort mode to the closest Scaleform [`FastTravelSortMode`].
+    pub const fn to_swf_sort_mode(self) -> FastTravelSortMode {
+        match self {
+            FastTravelBrowseSort::StoryOrder | FastTravelBrowseSort::ActiveMissions => {
+                FastTravelSortMode::GameOrder
+            }
+            FastTravelBrowseSort::Alphabetical => FastTravelSortMode::Alphabetical,
+        }
+    }
+
+    /// Converts a Scaleform [`FastTravelSortMode`] into the corresponding browse sort mode.
+    pub const fn from_swf_sort_mode(mode: FastTravelSortMode) -> Self {
+        match mode {
+            FastTravelSortMode::GameOrder => FastTravelBrowseSort::StoryOrder,
+            FastTravelSortMode::Alphabetical => FastTravelBrowseSort::Alphabetical,
+        }
+    }
+}
+
 /// Mission icon type index inside `FastTravelClip.missionIconNames` (`0..=5`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FastTravelMissionIcon {
@@ -210,6 +278,128 @@ pub struct FastTravelLocationEntry {
     pub missions: Vec<FastTravelMissionEntry>,
 }
 
+impl FastTravelLocationEntry {
+    /// Builds a [`FastTravelLocationEntry`] from a discovered [`InstalledTravelDestination`],
+    /// populating `category` from the map's [`MapBiomeKind`] label (`UNVERIFIED` host helper;
+    /// lane WG1, AI-assisted (Antigravity / Gemini 4 Neon)).
+    pub fn from_installed_destination(dest: &InstalledTravelDestination) -> Self {
+        let profile = map_zone_profile_for(&dest.map_package_name);
+        Self {
+            id: dest.station_id.clone(),
+            display_name: dest.display_name.clone(),
+            outpost_name: dest.map_package_name.clone(),
+            category: profile.biome.label().to_string(),
+            is_current: dest.is_current_map,
+            is_waypoint: false,
+            missions: Vec::new(),
+        }
+    }
+
+    /// Builder helper setting whether the player is currently standing in this map.
+    pub fn with_current(mut self, is_current: bool) -> Self {
+        self.is_current = is_current;
+        self
+    }
+
+    /// Builder helper setting whether the tracked mission points to this destination.
+    pub fn with_waypoint(mut self, is_waypoint: bool) -> Self {
+        self.is_waypoint = is_waypoint;
+        self
+    }
+
+    /// Builder helper overriding the destination's grouping category label.
+    pub fn with_category(mut self, category: impl Into<String>) -> Self {
+        self.category = category.into();
+        self
+    }
+
+    /// Builder helper attaching active / turn-in missions at this destination.
+    pub fn with_missions(mut self, missions: Vec<FastTravelMissionEntry>) -> Self {
+        self.missions = missions;
+        self
+    }
+
+    /// Active-location badge accessor (`true` when this entry matches the player's current map).
+    pub const fn is_current_map(&self) -> bool {
+        self.is_current
+    }
+
+    /// Active-location badge text when [`Self::is_current_map`] is true (`UNVERIFIED` host wording).
+    pub const fn active_location_badge(&self) -> Option<&'static str> {
+        if self.is_current {
+            Some("CURRENT LOCATION")
+        } else {
+            None
+        }
+    }
+
+    /// Resolves the [`MapZoneProfile`] for this destination from `outpost_name`, falling back to
+    /// `id` and `display_name` (`UNVERIFIED` host stand-in).
+    pub fn zone_profile(&self) -> MapZoneProfile {
+        if !self.outpost_name.trim().is_empty() && is_known_map_zone(&self.outpost_name) {
+            return map_zone_profile_for(&self.outpost_name);
+        }
+        if !self.id.trim().is_empty() && is_known_map_zone(&self.id) {
+            return map_zone_profile_for(&self.id);
+        }
+        if !self.display_name.trim().is_empty() && is_known_map_zone(&self.display_name) {
+            return map_zone_profile_for(&self.display_name);
+        }
+        let fallback_key = if !self.outpost_name.trim().is_empty() {
+            self.outpost_name.as_str()
+        } else if !self.id.trim().is_empty() {
+            self.id.as_str()
+        } else {
+            self.display_name.as_str()
+        };
+        map_zone_profile_for(fallback_key)
+    }
+
+    /// High-level biome classification for this destination (`UNVERIFIED`).
+    pub fn biome(&self) -> MapBiomeKind {
+        self.zone_profile().biome
+    }
+
+    /// Formatted biome/zone subtitle metadata, including the active-location badge when the player
+    /// is currently in this map (`UNVERIFIED` host wording).
+    pub fn zone_subtitle(&self) -> String {
+        let base = self.zone_profile().subtitle();
+        match self.active_location_badge() {
+            Some(badge) => format!("{base} • {badge}"),
+            None => base,
+        }
+    }
+
+    /// True when this destination has one or more active or turn-in missions listed.
+    pub fn has_active_missions(&self) -> bool {
+        !self.missions.is_empty()
+    }
+
+    /// Number of listed missions at this destination.
+    pub fn active_mission_count(&self) -> usize {
+        self.missions.len()
+    }
+
+    /// True when any mission at this destination is ready to turn in.
+    pub fn has_turn_in_mission(&self) -> bool {
+        self.missions
+            .iter()
+            .any(|m| m.icon == FastTravelMissionIcon::TurnIn)
+    }
+
+    fn story_order_rank(&self) -> u16 {
+        let r_outpost = map_story_order_rank(&self.outpost_name);
+        if r_outpost != u16::MAX {
+            return r_outpost;
+        }
+        let r_id = map_story_order_rank(&self.id);
+        if r_id != u16::MAX {
+            return r_id;
+        }
+        map_story_order_rank(&self.display_name)
+    }
+}
+
 /// Action emitted when the player confirms a Fast Travel destination or clicks a control.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -280,6 +470,18 @@ impl FastTravelMenuState {
         self.sort_mode
     }
 
+    /// Cycles [`Self::sort_mode`] and clamps [`Self::selected`] safely against [`Self::locations`]
+    /// (`UNVERIFIED` host helper; lane WG1, AI-assisted (Antigravity / Gemini 4 Neon)).
+    pub fn cycle_sort_mode(&mut self) -> FastTravelSortMode {
+        self.sort_mode = self.sort_mode.toggled();
+        if self.locations.is_empty() {
+            self.selected = 0;
+        } else if self.selected >= self.locations.len() {
+            self.selected = self.locations.len() - 1;
+        }
+        self.sort_mode
+    }
+
     /// Returns the currently selected [`FastTravelLocationEntry`], clamping safely if `locations`
     /// shrank.
     pub fn selected_location(&self) -> Option<&FastTravelLocationEntry> {
@@ -288,6 +490,31 @@ impl FastTravelMenuState {
         }
         let idx = self.selected.min(self.locations.len() - 1);
         self.locations.get(idx)
+    }
+
+    /// Returns the [`MapZoneProfile`] of the currently selected destination, or `None` when the
+    /// location list is empty (`UNVERIFIED` host helper; lane WG1).
+    pub fn selected_destination_profile(&self) -> Option<MapZoneProfile> {
+        self.selected_location()
+            .map(FastTravelLocationEntry::zone_profile)
+    }
+
+    /// Returns the formatted biome/zone subtitle (with active-location badge when current) for
+    /// the currently selected destination (`UNVERIFIED` host helper).
+    pub fn selected_zone_subtitle(&self) -> Option<String> {
+        self.selected_location()
+            .map(FastTravelLocationEntry::zone_subtitle)
+    }
+
+    /// Returns the destination marked as the player's current map, if any.
+    pub fn current_location(&self) -> Option<&FastTravelLocationEntry> {
+        self.locations.iter().find(|loc| loc.is_current_map())
+    }
+
+    /// True when the currently selected destination is the map the player is already standing in.
+    pub fn is_selected_current_map(&self) -> bool {
+        self.selected_location()
+            .is_some_and(FastTravelLocationEntry::is_current_map)
     }
 
     /// Activates the currently selected destination, returning [`FastTravelAction::AlreadyHere`]
@@ -325,6 +552,103 @@ impl FastTravelMenuState {
             });
         }
         indices
+    }
+
+    /// Returns deterministic indices into [`Self::locations`] sorted by an extended
+    /// [`FastTravelBrowseSort`] mode (`StoryOrder`, `Alphabetical`, or `ActiveMissions`;
+    /// **UNVERIFIED** host helper, lane WG1).
+    pub fn display_order_indices_for(&self, sort: FastTravelBrowseSort) -> Vec<usize> {
+        let mut indices: Vec<usize> = (0..self.locations.len()).collect();
+        match sort {
+            FastTravelBrowseSort::StoryOrder => {
+                indices.sort_by(|&a, &b| {
+                    let ra = self.locations[a].story_order_rank();
+                    let rb = self.locations[b].story_order_rank();
+                    ra.cmp(&rb).then_with(|| a.cmp(&b))
+                });
+            }
+            FastTravelBrowseSort::Alphabetical => {
+                indices.sort_by(|&a, &b| {
+                    let da = self.locations[a].display_name.to_ascii_lowercase();
+                    let db = self.locations[b].display_name.to_ascii_lowercase();
+                    da.cmp(&db).then_with(|| a.cmp(&b))
+                });
+            }
+            FastTravelBrowseSort::ActiveMissions => {
+                indices.sort_by(|&a, &b| {
+                    let la = &self.locations[a];
+                    let lb = &self.locations[b];
+                    lb.has_active_missions()
+                        .cmp(&la.has_active_missions())
+                        .then_with(|| lb.has_turn_in_mission().cmp(&la.has_turn_in_mission()))
+                        .then_with(|| lb.active_mission_count().cmp(&la.active_mission_count()))
+                        .then_with(|| lb.is_waypoint.cmp(&la.is_waypoint))
+                        .then_with(|| la.story_order_rank().cmp(&lb.story_order_rank()))
+                        .then_with(|| {
+                            la.display_name
+                                .to_ascii_lowercase()
+                                .cmp(&lb.display_name.to_ascii_lowercase())
+                        })
+                        .then_with(|| a.cmp(&b))
+                });
+            }
+        }
+        indices
+    }
+
+    /// Reorders [`Self::locations`] in-place according to `sort`, keeping [`Self::selected`]
+    /// anchored to the same destination and syncing [`Self::sort_mode`] for Scaleform
+    /// (`UNVERIFIED` host helper; lane WG1).
+    pub fn apply_browse_sort(&mut self, sort: FastTravelBrowseSort) {
+        if self.locations.is_empty() {
+            self.selected = 0;
+            self.sort_mode = sort.to_swf_sort_mode();
+            return;
+        }
+        let prev_selected = self.selected.min(self.locations.len() - 1);
+        let order = self.display_order_indices_for(sort);
+        let new_selected = order
+            .iter()
+            .position(|&idx| idx == prev_selected)
+            .unwrap_or(0);
+        let old = std::mem::take(&mut self.locations);
+        let mut slots: Vec<Option<FastTravelLocationEntry>> = old.into_iter().map(Some).collect();
+        self.locations = order
+            .into_iter()
+            .filter_map(|idx| slots.get_mut(idx).and_then(Option::take))
+            .collect();
+        self.selected = new_selected.min(self.locations.len().saturating_sub(1));
+        self.sort_mode = sort.to_swf_sort_mode();
+    }
+
+    /// Filters [`Self::display_order_indices`] case-insensitively against `query` matching
+    /// destination `display_name`, `outpost_name`, `category`, or biome label (`UNVERIFIED`).
+    pub fn search_indices(&self, query: &str) -> Vec<usize> {
+        let needle = query.trim().to_ascii_lowercase();
+        let order = self.display_order_indices();
+        if needle.is_empty() {
+            return order;
+        }
+        order
+            .into_iter()
+            .filter(|&idx| {
+                let loc = &self.locations[idx];
+                loc.display_name.to_ascii_lowercase().contains(&needle)
+                    || loc.outpost_name.to_ascii_lowercase().contains(&needle)
+                    || loc.category.to_ascii_lowercase().contains(&needle)
+                    || loc.biome().label().to_ascii_lowercase().contains(&needle)
+            })
+            .collect()
+    }
+
+    /// Deterministically groups [`Self::display_order_indices`] by [`MapBiomeKind`] (`UNVERIFIED`).
+    pub fn group_indices_by_biome(&self) -> Vec<(MapBiomeKind, Vec<usize>)> {
+        let mut groups: DetMap<MapBiomeKind, Vec<usize>> = DetMap::new();
+        for idx in self.display_order_indices() {
+            let biome = self.locations[idx].biome();
+            groups.entry(biome).or_default().push(idx);
+        }
+        groups.into_iter().collect()
     }
 }
 
@@ -1979,6 +2303,223 @@ mod tests {
         assert!(!report.has_maps);
         let state = sample_menu_state();
         assert!(driver.sync_state(&mut player, &state).unwrap());
+    }
+
+    #[test]
+    fn multi_map_zone_metadata_browse_sorting_search_and_biome_grouping() {
+        use crate::fast_travel_station::resolve_travel_map_package;
+
+        let sanctuary_dest =
+            resolve_travel_map_package("GD_FastTravelStations.Sanctuary", "Sanctuary", None)
+                .expect("Sanctuary must resolve");
+        let glacial_dest =
+            resolve_travel_map_package("GD_FastTravelStations.WindshearWaste", "Glacial_P", None)
+                .expect("Glacial_P must resolve");
+        let dust_dest =
+            resolve_travel_map_package("GD_FastTravelStations.Interlude", "Interlude_P", None)
+                .expect("Interlude_P must resolve");
+        let dam_dest =
+            resolve_travel_map_package("GD_FastTravelStations.Dam", "Dam_P", None)
+                .expect("Dam_P must resolve");
+
+        let sanctuary_entry = FastTravelLocationEntry::from_installed_destination(&sanctuary_dest)
+            .with_current(true)
+            .with_missions(vec![FastTravelMissionEntry {
+                title: "Synth Turn-In".to_string(),
+                icon: FastTravelMissionIcon::TurnIn,
+            }]);
+        let glacial_entry = FastTravelLocationEntry::from_installed_destination(&glacial_dest);
+        let dust_entry = FastTravelLocationEntry::from_installed_destination(&dust_dest)
+            .with_waypoint(true)
+            .with_missions(vec![
+                FastTravelMissionEntry {
+                    title: "Synth Objective A".to_string(),
+                    icon: FastTravelMissionIcon::InProgress,
+                },
+                FastTravelMissionEntry {
+                    title: "Synth Objective B".to_string(),
+                    icon: FastTravelMissionIcon::New,
+                },
+            ]);
+        let dam_entry = FastTravelLocationEntry::from_installed_destination(&dam_dest);
+
+        // Verify active-location badge, biome metadata, and subtitles.
+        assert!(sanctuary_entry.is_current_map());
+        assert_eq!(sanctuary_entry.active_location_badge(), Some("CURRENT LOCATION"));
+        assert_eq!(sanctuary_entry.biome(), MapBiomeKind::SanctuaryHub);
+        assert!(sanctuary_entry.zone_subtitle().contains("Safe Hub"));
+        assert!(sanctuary_entry.zone_subtitle().contains("CURRENT LOCATION"));
+
+        assert!(!dust_entry.is_current_map());
+        assert_eq!(dust_entry.active_location_badge(), None);
+        assert_eq!(dust_entry.biome(), MapBiomeKind::AridBadlands);
+        assert!(dust_entry.zone_subtitle().contains("Arid Badlands"));
+        assert!(dust_entry.zone_subtitle().contains("Lv."));
+
+        // Deliberately unsorted initial order: [The Dust (0), Bloodshot Stronghold (1), Sanctuary (2), Windshear Waste (3)].
+        let mut state = FastTravelMenuState {
+            open: true,
+            selected: 2,
+            sort_mode: FastTravelSortMode::GameOrder,
+            category_header: "Pandora".to_string(),
+            locations: vec![dust_entry, dam_entry, sanctuary_entry, glacial_entry],
+            status_note: None,
+        };
+
+        // Selected destination profile & current-map guard.
+        let sel_profile = state
+            .selected_destination_profile()
+            .expect("selected Sanctuary profile");
+        assert_eq!(sel_profile.map_stem, "Sanctuary_P");
+        assert_eq!(sel_profile.biome, MapBiomeKind::SanctuaryHub);
+        assert!(sel_profile.is_safe_hub);
+        assert!(state.is_selected_current_map());
+        assert_eq!(
+            state.current_location().map(|l| l.outpost_name.as_str()),
+            Some("Sanctuary_P")
+        );
+        assert!(
+            state
+                .selected_zone_subtitle()
+                .is_some_and(|s| s.contains("CURRENT LOCATION"))
+        );
+
+        // Browse sort cycling covers StoryOrder -> Alphabetical -> ActiveMissions -> StoryOrder.
+        let s0 = FastTravelBrowseSort::StoryOrder;
+        let s1 = s0.next();
+        let s2 = s1.next();
+        let s3 = s2.next();
+        assert_eq!(s1, FastTravelBrowseSort::Alphabetical);
+        assert_eq!(s2, FastTravelBrowseSort::ActiveMissions);
+        assert_eq!(s3, FastTravelBrowseSort::StoryOrder);
+
+        // StoryOrder: Glacial (3) -> Sanctuary (2) -> Dam (1) -> Interlude (0).
+        assert_eq!(
+            state.display_order_indices_for(FastTravelBrowseSort::StoryOrder),
+            vec![3, 2, 1, 0]
+        );
+        // ActiveMissions: Sanctuary (2, TurnIn) -> The Dust (0, 2 missions) -> Glacial (3, story 10) -> Dam (1, story 80).
+        assert_eq!(
+            state.display_order_indices_for(FastTravelBrowseSort::ActiveMissions),
+            vec![2, 0, 3, 1]
+        );
+
+        // apply_browse_sort reorders in-place while keeping `selected` anchored on Sanctuary.
+        state.apply_browse_sort(FastTravelBrowseSort::StoryOrder);
+        assert_eq!(
+            state.selected_location().map(|l| l.outpost_name.as_str()),
+            Some("Sanctuary_P")
+        );
+        assert_eq!(state.selected, 1);
+        assert_eq!(state.sort_mode, FastTravelSortMode::GameOrder);
+
+        // cycle_sort_mode toggles Scaleform sort mode cleanly.
+        assert_eq!(state.cycle_sort_mode(), FastTravelSortMode::Alphabetical);
+        assert_eq!(state.cycle_sort_mode(), FastTravelSortMode::GameOrder);
+
+        // Search matches by biome label, display name, or outpost name (case-insensitive).
+        let arid = state.search_indices("arid badlands");
+        assert_eq!(arid.len(), 1);
+        assert_eq!(state.locations[arid[0]].outpost_name, "Interlude_P");
+        assert_eq!(state.search_indices("   ").len(), 4);
+        assert!(state.search_indices("no_such_zone_xyz").is_empty());
+
+        // Biome grouping is deterministic and partitions all 4 entries.
+        let groups_a = state.group_indices_by_biome();
+        let groups_b = state.group_indices_by_biome();
+        assert_eq!(groups_a, groups_b);
+        let total_grouped: usize = groups_a.iter().map(|(_, v)| v.len()).sum();
+        assert_eq!(total_grouped, 4);
+    }
+
+    #[test]
+    fn fast_travel_menu_empty_single_entry_and_current_map_guard_behavior() {
+        // 1. Empty list: every query and mutation stays safe and panic-free.
+        let mut empty = FastTravelMenuState {
+            open: true,
+            selected: 99,
+            ..FastTravelMenuState::default()
+        };
+        assert_eq!(empty.cycle_sort_mode(), FastTravelSortMode::Alphabetical);
+        assert_eq!(empty.selected, 0);
+        assert!(empty.selected_location().is_none());
+        assert!(empty.selected_destination_profile().is_none());
+        assert!(empty.selected_zone_subtitle().is_none());
+        assert!(empty.current_location().is_none());
+        assert!(!empty.is_selected_current_map());
+        assert_eq!(empty.activate_selected(), None);
+        assert!(empty.display_order_indices().is_empty());
+        assert!(empty.display_order_indices_for(FastTravelBrowseSort::ActiveMissions).is_empty());
+        assert!(empty.search_indices("Sanctuary").is_empty());
+        assert!(empty.group_indices_by_biome().is_empty());
+        empty.apply_browse_sort(FastTravelBrowseSort::StoryOrder);
+        assert_eq!(empty.selected, 0);
+
+        // 2. Single-entry current map: selection stays at 0 and activation guards with AlreadyHere.
+        let mut single_current = FastTravelMenuState {
+            open: true,
+            selected: 7, // intentionally out-of-bounds to verify clamping
+            sort_mode: FastTravelSortMode::GameOrder,
+            category_header: "Hub".to_string(),
+            locations: vec![FastTravelLocationEntry {
+                id: "Sanctuary".to_string(),
+                display_name: "Sanctuary".to_string(),
+                outpost_name: "Sanctuary_P".to_string(),
+                category: "Hub".to_string(),
+                is_current: true,
+                is_waypoint: false,
+                missions: Vec::new(),
+            }],
+            status_note: None,
+        };
+        assert!(single_current.is_selected_current_map());
+        assert_eq!(
+            single_current
+                .selected_destination_profile()
+                .map(|p| p.map_stem),
+            Some("Sanctuary_P".to_string())
+        );
+        assert_eq!(
+            single_current.activate_selected(),
+            Some(FastTravelAction::AlreadyHere {
+                location_index: 0,
+                location_id: "Sanctuary".to_string(),
+            })
+        );
+        single_current.move_selection(1);
+        assert_eq!(single_current.selected, 0);
+        single_current.move_selection(-1);
+        assert_eq!(single_current.selected, 0);
+        single_current.cycle_sort_mode();
+        assert_eq!(single_current.selected, 0);
+
+        // 3. Single-entry remote map: activation emits Travel cleanly.
+        let single_remote = FastTravelMenuState {
+            open: true,
+            selected: 0,
+            sort_mode: FastTravelSortMode::GameOrder,
+            category_header: "Frontier".to_string(),
+            locations: vec![FastTravelLocationEntry {
+                id: "SouthernShelf".to_string(),
+                display_name: "Southern Shelf".to_string(),
+                outpost_name: "SouthernShelf_P".to_string(),
+                category: "Frontier".to_string(),
+                is_current: false,
+                is_waypoint: false,
+                missions: Vec::new(),
+            }],
+            status_note: None,
+        };
+        assert!(!single_remote.is_selected_current_map());
+        assert_eq!(
+            single_remote.activate_selected(),
+            Some(FastTravelAction::Travel {
+                location_index: 0,
+                location_id: "SouthernShelf".to_string(),
+                outpost_name: "SouthernShelf_P".to_string(),
+                display_name: "Southern Shelf".to_string(),
+            })
+        );
     }
 
     #[test]
