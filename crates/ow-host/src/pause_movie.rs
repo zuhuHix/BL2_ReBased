@@ -137,30 +137,8 @@ const MAX_PLAYER_LIST_INVITE_ROWS: u8 = 3;
 /// shape (`Shape 77`) is replaced with transparent `Shape 158` (`alpha = 0.0`).
 const FRONT_END_LOBBY_DECO_OFF_FRAME: &str = "off";
 
-/// Imported library linkage name for the native Borderlands 2 Vault logo in `TitleMenusClik.swf`
-/// (`ImportAssets` from `../SharedWillowFrontEnd/SharedWillowFrontEnd.swf`, Character ID 156).
-const FRONT_END_VAULT_LOGO_LINKAGE: &str = "bl2 logo";
-
-/// Dynamic MovieClip instance name attached on `menu.lobbyMenuDeco` so the native Vault logo
-/// renders without Sprite 157's opaque black `Shape 77` backing plate (`UNVERIFIED` host wiring).
+/// Legacy dynamic MovieClip instance name hidden if previously attached on `menu.lobbyMenuDeco`.
 const FRONT_END_VAULT_LOGO_INSTANCE: &str = "owLogo";
-
-/// Dynamic depth used when attaching [`FRONT_END_VAULT_LOGO_INSTANCE`] onto `menu.lobbyMenuDeco`.
-const FRONT_END_VAULT_LOGO_DEPTH: f64 = 10.0;
-
-/// Scale percentage for the floating Vault logo anchored in the lower-left below the menu list so
-/// the live 3D `Menumap` Vault Hunter stand-in at center stage stays completely unobstructed
-/// (`UNVERIFIED` host composition; keeps `owLogo` crisp above 220x160 px at 1280x720).
-const FRONT_END_VAULT_LOGO_SCALE_PCT: f64 = 52.0;
-
-/// X/Y translation in pixels on `menu.lobbyMenuDeco` anchoring the floating Vault logo cleanly in
-/// the bottom-left corner beneath the Main Menu list (`UNVERIFIED` host composition).
-const FRONT_END_VAULT_LOGO_X_PX: f64 = -410.0;
-const FRONT_END_VAULT_LOGO_Y_PX: f64 = 155.0;
-
-/// Opacity percentage applied to the standalone floating Vault logo over the live 3D backdrop
-/// (`UNVERIFIED` host presentation choice; Sprite 157 uses `75.0` over opaque black).
-const FRONT_END_VAULT_LOGO_ALPHA: f64 = 100.0;
 
 /// Fallback `1280x720` pause list bounding box used only when a synthetic mock SWF has no vector
 /// geometry for `getBounds(_root)` (`UNVERIFIED` host layout calibration).
@@ -556,11 +534,14 @@ pub enum FrontEndPage {
 }
 
 impl FrontEndPage {
-    /// Clean heading written into `menu.inner.menuHeader.menuHeaderText`
-    /// (`UNVERIFIED` host stand-in).
+    /// Clean heading written into `menu.inner.menuHeader.menuHeaderText`.
+    ///
+    /// Confirmed in running `Borderlands2.exe` (2026-12-13 `bl-sdk` live probe on `FrontendGFxMovie` /
+    /// `UI_FrontEnd_TitleMenusClik.TitleMenusClik`): `menu.inner.menuHeader.menuHeaderText.htmlText`
+    /// displays `"MAIN MENU"` on the Main Menu page.
     pub const fn header_title(self) -> &'static str {
         match self {
-            Self::Main => "BORDERLANDS 2",
+            Self::Main => "MAIN MENU",
             Self::SelectCharacter => "SELECT CHARACTER",
             Self::Options => "OPTIONS",
         }
@@ -1343,8 +1324,11 @@ pub fn format_pause_header_html(_map_label: &str) -> String {
     "<font face=\"$WillowCompact\" size=\"26\" color=\"#E6F2FA\">PAUSE</font>".to_string()
 }
 
-/// Formats the Front-End Title Menu heading (`"BORDERLANDS 2"`, `"SELECT CHARACTER"`, or
-/// `"OPTIONS"`) for `menu.inner.menuHeader.menuHeaderText` (`UNVERIFIED` host stand-in).
+/// Formats the Front-End Title Menu heading (`"MAIN MENU"`, `"SELECT CHARACTER"`, or `"OPTIONS"`)
+/// for `menu.inner.menuHeader.menuHeaderText`.
+///
+/// Confirmed in running `Borderlands2.exe` (2026-12-13 `bl-sdk` live probe on `FrontendGFxMovie`):
+/// `"MAIN MENU"`.
 pub fn format_front_end_header_html(page: FrontEndPage) -> String {
     format!(
         "<font face=\"$WillowCompact\" size=\"26\" color=\"#E6F2FA\">{}</font>",
@@ -1353,13 +1337,16 @@ pub fn format_front_end_header_html(page: FrontEndPage) -> String {
 }
 
 /// Formats the right-aligned 2-line `#A4E8F3` `SIZE="15"` footer tooltip HTML for
-/// `menu.inner.tooltips` in Front-End Title Menu mode (`UNVERIFIED` host stand-in).
+/// `menu.inner.tooltips` in Front-End Title Menu mode.
+///
+/// Confirmed in running `Borderlands2.exe` (2026-12-13 `bl-sdk` live probe on `FrontendGFxMovie`):
+/// line 1 `"[Enter] Select    [Escape] Back"`, line 2 `"[C] Select Character    [N] Network Mode"`.
 pub fn format_front_end_tooltip_html(status_hint: Option<&str>) -> String {
-    let line1 = "[Enter] Select   [Escape] Back";
+    let line1 = "[Enter] Select    [Escape] Back";
     let line2 = status_hint
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("[Up/Down] Navigate");
+        .unwrap_or("[C] Select Character    [N] Network Mode");
     format!(
         "<p align=\"right\"><font face=\"$WillowBody\" size=\"{TOOLTIP_SIZE}\" color=\"{TOOLTIP_COLOR}\">{}\n{}</font></p>",
         escape_flash_html(line1),
@@ -2162,17 +2149,19 @@ impl Bl2PauseMovieDriver {
             if !state.open {
                 return Ok(());
             }
-            // Enable transparent Front-End lobby chrome (hide both opaque black `Shape 77` backing
-            // plates on `lobbyMenuDeco` frame `"on"` and `lobbyMenuDeco.logo`, and attach the
-            // native imported `"bl2 logo"` symbol cleanly over the live 3D backdrop).
+            // Match live `FrontendGFxMovie` on `Menumap` (confirmed in running `Borderlands2.exe`
+            // 2026-12-13 `bl-sdk` probe): `menu.lobbyMenuDeco._visible = false` and
+            // `menu.pauseMenuDeco._visible = false`, leaving the full live 3D `Menumap` cliffside
+            // and center-stage Vault Hunter stand-in completely unobstructed with zero opaque
+            // `Shape 77` backing plates or floating splash logo.
             let _ = self.invoke_raw(
                 player,
                 "menu.SetDecoVisible",
-                &[AsValue::Bool(true), AsValue::Bool(false)],
+                &[AsValue::Bool(false), AsValue::Bool(false)],
             );
             if self.clip_exists(player, "menu.lobbyMenuDeco")? {
-                let _ = self.set_bool(player, "menu.lobbyMenuDeco._visible", true);
                 self.configure_transparent_front_end_backdrop(player)?;
+                let _ = self.set_bool(player, "menu.lobbyMenuDeco._visible", false);
             }
             if self.clip_exists(player, "menu.pauseMenuDeco")? {
                 let _ = self.set_bool(player, "menu.pauseMenuDeco._visible", false);
@@ -2243,10 +2232,9 @@ impl Bl2PauseMovieDriver {
     }
 
     /// Strips the opaque black `Shape 77` backing plates from `menu.lobbyMenuDeco` (Sprite 159)
-    /// and `menu.lobbyMenuDeco.logo` (Sprite 157) while preserving the native Borderlands 2 Vault
-    /// logo (`"bl2 logo"` imported from `SharedWillowFrontEnd.swf`) so the live 3D Sanctuary camera
-    /// & character podium shine straight through transparent (`alpha == 0`) pixels (`UNVERIFIED`
-    /// host composition).
+    /// and `menu.lobbyMenuDeco.logo` (Sprite 157) and keeps `menu.lobbyMenuDeco` hidden on the live
+    /// `Menumap` Main Menu, matching live `FrontendGFxMovie` (`menu.lobbyMenuDeco._visible = false`,
+    /// confirmed in running `Borderlands2.exe` 2026-12-13 `bl-sdk` probe).
     fn configure_transparent_front_end_backdrop(
         &mut self,
         player: &mut RuffleMoviePlayer,
@@ -2263,47 +2251,11 @@ impl Bl2PauseMovieDriver {
         if self.clip_exists(player, "menu.lobbyMenuDeco.logo")? {
             let _ = self.set_bool(player, "menu.lobbyMenuDeco.logo._visible", false);
         }
-        // 3. Attach the native imported `"bl2 logo"` directly on `menu.lobbyMenuDeco` without
-        //    any black backing plate, applying the exact Sprite 157 `bl2logo` scale/offset.
+        // 3. If a prior standalone `owLogo` instance was attached, hide it too so the live 3D
+        //    `Menumap` backdrop stays 1:1 clean like real `FrontendGFxMovie`.
         let logo_path = format!("menu.lobbyMenuDeco.{FRONT_END_VAULT_LOGO_INSTANCE}");
-        if !self.clip_exists(player, &logo_path)? {
-            let _ = self.invoke_raw(
-                player,
-                "menu.lobbyMenuDeco.attachMovie",
-                &[
-                    AsValue::String(FRONT_END_VAULT_LOGO_LINKAGE.to_string()),
-                    AsValue::String(FRONT_END_VAULT_LOGO_INSTANCE.to_string()),
-                    AsValue::Number(FRONT_END_VAULT_LOGO_DEPTH),
-                ],
-            );
-        }
         if self.clip_exists(player, &logo_path)? {
-            let _ = self.set_bool(player, &format!("{logo_path}._visible"), true);
-            let _ = self.set_number(
-                player,
-                &format!("{logo_path}._xscale"),
-                FRONT_END_VAULT_LOGO_SCALE_PCT,
-            );
-            let _ = self.set_number(
-                player,
-                &format!("{logo_path}._yscale"),
-                FRONT_END_VAULT_LOGO_SCALE_PCT,
-            );
-            let _ = self.set_number(
-                player,
-                &format!("{logo_path}._x"),
-                FRONT_END_VAULT_LOGO_X_PX,
-            );
-            let _ = self.set_number(
-                player,
-                &format!("{logo_path}._y"),
-                FRONT_END_VAULT_LOGO_Y_PX,
-            );
-            let _ = self.set_number(
-                player,
-                &format!("{logo_path}._alpha"),
-                FRONT_END_VAULT_LOGO_ALPHA,
-            );
+            let _ = self.set_bool(player, &format!("{logo_path}._visible"), false);
         }
         Ok(())
     }
@@ -3541,7 +3493,7 @@ mod tests {
         assert!(driver.is_booted());
         assert_eq!(
             player.get_variable(handle, "rec_deco_lobby").unwrap(),
-            AsValue::Bool(true)
+            AsValue::Bool(false)
         );
         assert_eq!(
             player.get_variable(handle, "rec_deco_pause").unwrap(),
@@ -3549,7 +3501,7 @@ mod tests {
         );
         assert_eq!(
             player.get_variable(handle, "menu.lobbyMenuDeco._visible").unwrap(),
-            AsValue::Bool(true)
+            AsValue::Bool(false)
         );
         assert_eq!(
             player.get_variable(handle, "menu.pauseMenuDeco._visible").unwrap(),
@@ -3576,7 +3528,7 @@ mod tests {
             .get_variable(handle, "menu.inner.menuHeader.menuHeaderText.htmlText")
             .unwrap()
         {
-            AsValue::String(s) => assert!(s.contains(">BORDERLANDS 2<"), "got {s}"),
+            AsValue::String(s) => assert!(s.contains(">MAIN MENU<"), "got {s}"),
             other => panic!("expected Main header htmlText, got {other:?}"),
         }
         assert_eq!(
@@ -3595,7 +3547,10 @@ mod tests {
             .get_variable(handle, "menu.inner.tooltips.htmlText")
             .unwrap()
         {
-            AsValue::String(s) => assert!(s.contains("[Enter] Select   [Escape] Back"), "got {s}"),
+            AsValue::String(s) => {
+                assert!(s.contains("[Enter] Select    [Escape] Back"), "got {s}");
+                assert!(s.contains("[C] Select Character    [N] Network Mode"), "got {s}");
+            }
             other => panic!("expected tooltips htmlText, got {other:?}"),
         }
 
@@ -3720,7 +3675,7 @@ mod tests {
             .expect("sync_front_end return from Pause");
         assert_eq!(
             player.get_variable(handle, "rec_deco_lobby").unwrap(),
-            AsValue::Bool(true)
+            AsValue::Bool(false)
         );
         assert_eq!(
             player.get_variable(handle, "rec_deco_pause").unwrap(),
@@ -3735,7 +3690,7 @@ mod tests {
             .get_variable(handle, "menu.inner.menuHeader.menuHeaderText.htmlText")
             .unwrap()
         {
-            AsValue::String(s) => assert!(s.contains(">BORDERLANDS 2<"), "got {s}"),
+            AsValue::String(s) => assert!(s.contains(">MAIN MENU<"), "got {s}"),
             other => panic!("expected Main header htmlText, got {other:?}"),
         }
 
@@ -3983,34 +3938,17 @@ mod tests {
         );
         assert_eq!(
             player
+                .get_variable(handle, "menu.lobbyMenuDeco._visible")
+                .unwrap(),
+            AsValue::Bool(false),
+            "Front-End mode must hide lobbyMenuDeco matching live FrontendGFxMovie"
+        );
+        assert_eq!(
+            player
                 .get_variable(handle, "menu.lobbyMenuDeco.logo._visible")
                 .unwrap(),
             AsValue::Bool(false),
             "Front-End mode must hide lobbyMenuDeco.logo containing opaque black Shape 77"
-        );
-        assert_eq!(
-            player.get_variable(handle, "rec_attach_linkage").unwrap(),
-            AsValue::String(FRONT_END_VAULT_LOGO_LINKAGE.to_string())
-        );
-        assert_eq!(
-            player.get_variable(handle, "rec_attach_name").unwrap(),
-            AsValue::String(FRONT_END_VAULT_LOGO_INSTANCE.to_string())
-        );
-        assert_eq!(
-            player.get_variable(handle, "rec_attach_depth").unwrap(),
-            AsValue::Number(FRONT_END_VAULT_LOGO_DEPTH)
-        );
-        assert_eq!(
-            player
-                .get_variable(handle, "menu.lobbyMenuDeco.owLogo._visible")
-                .unwrap(),
-            AsValue::Bool(true)
-        );
-        assert_eq!(
-            player
-                .get_variable(handle, "menu.lobbyMenuDeco.owLogo._alpha")
-                .unwrap(),
-            AsValue::Number(FRONT_END_VAULT_LOGO_ALPHA)
         );
 
         // Open Select Character and verify all 6 classes update the top-right lobby header & player row.
@@ -4158,7 +4096,7 @@ mod tests {
                 .expect("settle sync_front_end");
         }
 
-        // Verify transparent backdrop clip state on the real SWF.
+        // Verify transparent backdrop clip state on the real SWF matching live `FrontendGFxMovie`.
         assert_eq!(
             player
                 .get_variable(handle, "menu.lobbyMenuDeco._currentframe")
@@ -4168,25 +4106,17 @@ mod tests {
         );
         assert_eq!(
             player
+                .get_variable(handle, "menu.lobbyMenuDeco._visible")
+                .unwrap(),
+            AsValue::Bool(false),
+            "lobbyMenuDeco must stay hidden on live Menumap Main Menu"
+        );
+        assert_eq!(
+            player
                 .get_variable(handle, "menu.lobbyMenuDeco.logo._visible")
                 .unwrap(),
             AsValue::Bool(false),
             "lobbyMenuDeco.logo (with opaque Shape 77) must stay hidden"
-        );
-        assert_eq!(
-            player
-                .get_variable(handle, "menu.lobbyMenuDeco.owLogo._visible")
-                .unwrap(),
-            AsValue::Bool(true),
-            "standalone native 'bl2 logo' instance must be visible"
-        );
-        let logo_bounds = player
-            .get_bounds_in(handle, "menu.lobbyMenuDeco.owLogo", "_root")
-            .unwrap()
-            .expect("owLogo must report valid stage bounds");
-        assert!(
-            logo_bounds.width() > 200.0 && logo_bounds.height() > 150.0,
-            "expected full Vault logo bounds, got {logo_bounds:?}"
         );
 
         // Render and read back the 1280x720 RGBA8 frame from Ruffle's wgpu texture.
@@ -4250,13 +4180,13 @@ mod tests {
         );
         assert_eq!(stats.total_pixels, (w * h) as usize);
         assert!(
-            stats.visible_color_pixels > 20_000,
-            "expected non-zero visible Vault logo & menu pixels, got {}",
+            stats.visible_color_pixels > 5_000,
+            "expected crisp visible Main Menu text & chrome pixels, got {}",
             stats.visible_color_pixels
         );
         assert!(
-            stats.transparent_ratio() >= 0.45,
-            "expected >= 45% fully transparent (alpha == 0) pixels, got {}.{:02}%",
+            stats.transparent_ratio() >= 0.85,
+            "expected >= 85% fully transparent (alpha == 0) pixels over live 3D Menumap, got {}.{:02}%",
             pct_bp / 100,
             pct_bp % 100
         );

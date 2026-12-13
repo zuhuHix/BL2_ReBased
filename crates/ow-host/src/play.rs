@@ -177,7 +177,7 @@ use crate::vfx::{PhaselockOrb, VfxElement, VfxRenderer, VfxState};
 use crate::viewmodel::{CombatViewmodelPose, LoadoutVisuals, WeaponVisualSlot};
 use crate::weapon::{
     AdsState, Gun, MeleeState, PawnTarget, RangeSource, Shot, ShotHit, WeaponOpticKind, WeaponSpec,
-    WeaponStats, infer_weapon_optic_kind,
+    WeaponStats, infer_weapon_optic_kind, zoom_fov_for_sight,
 };
 use crate::weapon_firing_data::{
     DamageElement, ManufacturerQuirks, StatusEffectSpec, WeaponFireKind, WeaponFiringProfile,
@@ -6400,7 +6400,16 @@ impl PlayWorld {
             return infer_weapon_optic_kind(self.active_weapon_family(), None);
         };
         if matches!(slot.weapon_type, WeaponFamily::SniperRifle) {
-            return WeaponOpticKind::MagnifyingScope;
+            let has_unscoped_sniper_sight = slot
+                .gestalt_fragments
+                .iter()
+                .chain(slot.nongestalt_meshes.iter())
+                .any(|p| infer_weapon_optic_kind(WeaponFamily::SniperRifle, Some(p)) == WeaponOpticKind::IronSights);
+            return if has_unscoped_sniper_sight {
+                WeaponOpticKind::IronSights
+            } else {
+                WeaponOpticKind::MagnifyingScope
+            };
         }
         let is_sight_hint = |name: &str| {
             let lower = name.to_ascii_lowercase();
@@ -6434,10 +6443,32 @@ impl PlayWorld {
         infer_weapon_optic_kind(slot.weapon_type, Some(&slot.display_name))
     }
 
+    /// Returns the first sight-like Gestalt/non-Gestalt fragment name on the active loadout slot, if any.
+    fn active_weapon_sight_part(&self) -> Option<&str> {
+        let slot = self.loadout.as_ref().and_then(PlayLoadout::active_slot)?;
+        slot.gestalt_fragments
+            .iter()
+            .chain(slot.nongestalt_meshes.iter())
+            .find(|name| {
+                let lower = name.to_ascii_lowercase();
+                lower.contains("sight")
+                    || lower.contains("scope")
+                    || lower.contains("reflex")
+                    || lower.contains("holo")
+                    || lower.contains("reddot")
+                    || lower.contains("red_dot")
+            })
+            .map(String::as_str)
+    }
+
     fn sync_ads_weapon_optic(&mut self) {
         let family = self.active_weapon_family();
         let optic = self.active_weapon_optic_kind();
         self.ads_state.set_weapon_family_and_optic(family, optic);
+        if let Some(sight) = self.active_weapon_sight_part() {
+            let exact_fov = zoom_fov_for_sight(family, Some(sight));
+            self.ads_state.set_zoom_fov_deg(exact_fov);
+        }
         self.last_ads_weapon_key = self
             .loadout
             .as_ref()
