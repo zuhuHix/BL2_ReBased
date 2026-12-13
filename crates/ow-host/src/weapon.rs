@@ -2360,12 +2360,13 @@ impl Default for AdsState {
 impl AdsState {
     /// Creates an un-aimed [`AdsState`] initialized with the default zoom FOV and inferred optic kind for `family`.
     pub fn new(family: WeaponFamily) -> Self {
+        let optic_kind = infer_weapon_optic_kind(family, None);
         Self {
             aiming: false,
             blend: 0.0,
-            zoom_fov_deg: Self::default_zoom_fov(family),
+            zoom_fov_deg: Self::zoom_fov_for(family, optic_kind),
             weapon_family: family,
-            optic_kind: infer_weapon_optic_kind(family, None),
+            optic_kind,
         }
     }
 
@@ -2383,23 +2384,48 @@ impl AdsState {
 
     /// Tightened ADS zoom FOV in degrees when a weapon mounts a [`WeaponOpticKind::MagnifyingScope`]
     /// (lane WE1; **UNVERIFIED** host stand-in presentation).
+    ///
+    /// Sniper rifles (`28.0`) and launchers (`55.0`) default to scoped optics and match
+    /// [`AdsState::default_zoom_fov`] so `set_optic_kind(ads.optic_kind())` is strictly idempotent.
     pub const fn scoped_zoom_fov(family: WeaponFamily) -> f32 {
         match family {
-            WeaponFamily::SniperRifle => 26.0,
+            WeaponFamily::SniperRifle => 28.0,
             WeaponFamily::AssaultRifle => 42.0,
-            WeaponFamily::Launcher => 44.0,
             WeaponFamily::Smg => 46.0,
             WeaponFamily::Pistol => 50.0,
             WeaponFamily::Shotgun => 54.0,
+            WeaponFamily::Launcher => 55.0,
         }
     }
 
-    /// Updates the weapon family, resetting `optic_kind` to the family default and [`AdsState::zoom_fov_deg`] to
-    /// [`AdsState::default_zoom_fov`].
+    /// Resolves zoom FOV in degrees for `(family, optic_kind)`.
+    pub const fn zoom_fov_for(family: WeaponFamily, kind: WeaponOpticKind) -> f32 {
+        match kind {
+            WeaponOpticKind::MagnifyingScope => Self::scoped_zoom_fov(family),
+            WeaponOpticKind::IronSights | WeaponOpticKind::ReflexSight => {
+                Self::default_zoom_fov(family)
+            }
+        }
+    }
+
+    /// Updates the weapon family. Same-family calls are a no-op so per-tick callers do not clobber a
+    /// slot-configured [`WeaponOpticKind`]; changing family resets `optic_kind` to the new family's
+    /// default and recomputes [`AdsState::zoom_fov_deg`].
     pub fn set_weapon_family(&mut self, family: WeaponFamily) {
+        if self.weapon_family == family {
+            return;
+        }
         self.weapon_family = family;
         self.optic_kind = infer_weapon_optic_kind(family, None);
-        self.zoom_fov_deg = Self::default_zoom_fov(family);
+        self.zoom_fov_deg = Self::zoom_fov_for(family, self.optic_kind);
+    }
+
+    /// Atomically sets both weapon family and optical sight category, updating [`AdsState::zoom_fov_deg`]
+    /// cleanly regardless of whether the family changed.
+    pub fn set_weapon_family_and_optic(&mut self, family: WeaponFamily, kind: WeaponOpticKind) {
+        self.weapon_family = family;
+        self.optic_kind = kind;
+        self.zoom_fov_deg = Self::zoom_fov_for(family, kind);
     }
 
     /// Active optical sight category for this weapon (defaults to [`WeaponOpticKind::IronSights`] for non-sniper
@@ -2413,12 +2439,7 @@ impl AdsState {
     /// [`AdsState::default_zoom_fov`] for iron/reflex sights; **UNVERIFIED** host stand-in).
     pub fn set_optic_kind(&mut self, kind: WeaponOpticKind) {
         self.optic_kind = kind;
-        self.zoom_fov_deg = match kind {
-            WeaponOpticKind::MagnifyingScope => Self::scoped_zoom_fov(self.weapon_family),
-            WeaponOpticKind::IronSights | WeaponOpticKind::ReflexSight => {
-                Self::default_zoom_fov(self.weapon_family)
-            }
-        };
+        self.zoom_fov_deg = Self::zoom_fov_for(self.weapon_family, kind);
     }
 
     /// Sets an explicit zoom FOV in degrees (finite values clamped to `10.0..=120.0`).
@@ -3189,23 +3210,45 @@ mod firing_profile_tests {
 
         // MagnifyingScope tightens zoom FOV per weapon family cleanly; switching back restores defaults.
         let expected_scoped = [
-            (WeaponFamily::SniperRifle, 26.0),
+            (WeaponFamily::SniperRifle, 28.0),
             (WeaponFamily::AssaultRifle, 42.0),
             (WeaponFamily::Smg, 46.0),
             (WeaponFamily::Pistol, 50.0),
             (WeaponFamily::Shotgun, 54.0),
-            (WeaponFamily::Launcher, 44.0),
+            (WeaponFamily::Launcher, 55.0),
         ];
         for (family, scoped_fov) in expected_scoped {
             let mut ads = AdsState::new(family);
+            let initial_fov = ads.zoom_fov_deg;
+            let initial_optic = ads.optic_kind();
+            ads.set_optic_kind(initial_optic);
+            assert_eq!(ads.zoom_fov_deg, initial_fov, "set_optic_kind(optic_kind()) must be idempotent for {family:?}");
+
             ads.set_optic_kind(WeaponOpticKind::MagnifyingScope);
             assert_eq!(ads.optic_kind(), WeaponOpticKind::MagnifyingScope);
             assert_eq!(ads.zoom_fov_deg, scoped_fov, "scoped FOV for {family:?}");
+
+            // Per-tick same-family `set_weapon_family` must NOT clobber configured optic_kind or scoped FOV.
+            ads.set_weapon_family(family);
+            assert_eq!(ads.optic_kind(), WeaponOpticKind::MagnifyingScope);
+            assert_eq!(ads.zoom_fov_deg, scoped_fov);
 
             ads.set_optic_kind(WeaponOpticKind::IronSights);
             assert_eq!(ads.optic_kind(), WeaponOpticKind::IronSights);
             assert_eq!(ads.zoom_fov_deg, AdsState::default_zoom_fov(family));
         }
+
+        // Changing weapon family resets optic_kind to the new family default, while `set_weapon_family_and_optic`
+        // updates both atomically regardless of call order.
+        let mut order_ads = AdsState::new(WeaponFamily::Smg);
+        order_ads.set_optic_kind(WeaponOpticKind::MagnifyingScope);
+        assert_eq!(order_ads.zoom_fov_deg, 46.0);
+        order_ads.set_weapon_family(WeaponFamily::Pistol);
+        assert_eq!(order_ads.optic_kind(), WeaponOpticKind::IronSights);
+        assert_eq!(order_ads.zoom_fov_deg, AdsState::default_zoom_fov(WeaponFamily::Pistol));
+        order_ads.set_weapon_family_and_optic(WeaponFamily::AssaultRifle, WeaponOpticKind::MagnifyingScope);
+        assert_eq!(order_ads.optic_kind(), WeaponOpticKind::MagnifyingScope);
+        assert_eq!(order_ads.zoom_fov_deg, 42.0);
 
         // IronSights and ReflexSight never show scope overlay or hide viewmodel, even at full ADS.
         for kind in [WeaponOpticKind::IronSights, WeaponOpticKind::ReflexSight] {

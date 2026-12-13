@@ -1803,7 +1803,7 @@ pub fn apply_combat_pose_to_arms_root(
     pose: CombatViewmodelPose,
 ) -> Affine {
     let p = pose.sanitized();
-    if p.is_neutral() || !arms_root.is_finite() {
+    if p.is_neutral() || !arms_root.is_finite() || !view.eye.iter().all(|c| c.is_finite()) {
         return *arms_root;
     }
     let (dpos, drot) = ads_rig_camera_offset(family, p);
@@ -2302,7 +2302,8 @@ impl WeaponVisualSlot {
                 || lower.contains("scope")
                 || lower.contains("reflex")
                 || lower.contains("holo")
-                || lower.contains("optic")
+                || lower.contains("reddot")
+                || lower.contains("red_dot")
         };
         let key_frags = self
             .key
