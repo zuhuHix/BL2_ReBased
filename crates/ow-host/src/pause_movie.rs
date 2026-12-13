@@ -1202,10 +1202,10 @@ impl MenuStageLayout {
             ]
         };
 
-        let base_loc = sanitize_v3(self.camera.location);
+        let mut base_loc = sanitize_v3(self.camera.location);
         let stand_in_loc = sanitize_v3(self.primary_stand_in.location);
-        let base_rot = normalize(self.camera.rotation);
-        let base_fov = if self.camera.fov_deg.is_finite()
+        let mut base_rot = normalize(self.camera.rotation);
+        let mut base_fov = if self.camera.fov_deg.is_finite()
             && self.camera.fov_deg > 1.0
             && self.camera.fov_deg < 179.0
         {
@@ -1213,6 +1213,30 @@ impl MenuStageLayout {
         } else {
             DEFAULT_MENU_CAMERA_FOV_DEG
         };
+
+        // Full-body hero framing (`UNVERIFIED` host stand-in framing; lane WE-POLISH; AI-assisted
+        // (Antigravity / Gemini 4 Neon)): when a package camera (such as `Menumap.upk`'s
+        // `CameraActor_2` at ~114 UU and +11.25 deg upward pitch) sits closer than 220 UU to
+        // `PlayerStandIn`, pull back along the horizontal camera-to-stand-in axis to 225 UU at
+        // eye-to-chest height (`feet_z + 98.0`), shift 28 UU to camera-left so Maya stands cleanly
+        // right of center, aim pitch level (`-364`, ~-2.0 deg), and set FOV to 58.0 deg.
+        let feet_z = stand_in_loc[2] - 80.0;
+        let hero_target_z = feet_z + 96.0;
+        let dx = base_loc[0] - stand_in_loc[0];
+        let dy = base_loc[1] - stand_in_loc[1];
+        let horiz_dist = sqrt_f64(dx * dx + dy * dy);
+        if horiz_dist > 1.0 && horiz_dist < 220.0 {
+            let pull_x = dx / horiz_dist;
+            let pull_y = dy / horiz_dist;
+            base_rot = normalize(Rotator::new(-364, base_rot.yaw, base_rot.roll));
+            let [_pull_fwd, pull_right, _pull_up] = rotator_axes(base_rot);
+            base_loc = [
+                stand_in_loc[0] + pull_x * 225.0 - pull_right[0] * 28.0,
+                stand_in_loc[1] + pull_y * 225.0 - pull_right[1] * 28.0,
+                hero_target_z + 2.0,
+            ];
+            base_fov = 58.0;
+        }
 
         let [_cam_fwd, cam_right, cam_up] = rotator_axes(base_rot);
 
@@ -4620,7 +4644,7 @@ mod tests {
         let layout = MenuStageLayout {
             camera: MenuCameraPose {
                 name: "CameraActor_Test".to_string(),
-                location: [120.0, 0.0, 60.0],
+                location: [260.0, 0.0, 60.0],
                 rotation: Rotator::new(0, -32768, 0), // facing -X toward origin
                 fov_deg: 55.0,
             },
@@ -4658,12 +4682,12 @@ mod tests {
             }
         }
 
-        // Main: gentle breathing sway around base camera, FOV preserved.
+        // Main: gentle breathing sway around base camera, FOV preserved when >= 220 UU away.
         let (main_loc, _main_rot, main_fov) =
             layout.camera_for_front_end(FrontEndPage::Main, &maya, 2.0);
         assert_eq!(main_fov, 55.0);
         let main_drift = sqrt_f64(
-            (main_loc[0] - 120.0) * (main_loc[0] - 120.0)
+            (main_loc[0] - 260.0) * (main_loc[0] - 260.0)
                 + (main_loc[1] - 0.0) * (main_loc[1] - 0.0)
                 + (main_loc[2] - 60.0) * (main_loc[2] - 60.0),
         );
@@ -4675,7 +4699,7 @@ mod tests {
         // SelectCharacter: ~12% closer to primary stand-in and responds to each Vault Hunter's yaw offset.
         let (sel_maya_loc, sel_maya_rot, sel_fov) =
             layout.camera_for_front_end(FrontEndPage::SelectCharacter, &maya, 0.0);
-        let base_dist = 120.0;
+        let base_dist = 260.0;
         let sel_dist = sqrt_f64(
             sel_maya_loc[0] * sel_maya_loc[0]
                 + sel_maya_loc[1] * sel_maya_loc[1]
@@ -4683,7 +4707,7 @@ mod tests {
         );
         assert!(
             sel_dist < base_dist * 0.92 && sel_dist > base_dist * 0.84,
-            "SelectCharacter must move ~12% closer (expected ~105.6 UU, got {sel_dist})"
+            "SelectCharacter must move ~12% closer (expected ~228.8 UU, got {sel_dist})"
         );
         assert!(sel_fov < main_fov);
 
@@ -4709,6 +4733,91 @@ mod tests {
             opt_loc[1]
         );
         assert_ne!(opt_rot.yaw, layout.camera.rotation.yaw);
+    }
+
+    #[test]
+    fn menu_stage_camera_for_front_end_pulls_back_close_camera_for_full_body_framing() {
+        // Synthetic close camera (~114 UU away with +11.25 deg upward pitch) matching the geometry
+        // that cropped the stand-in avatar at the hips prior to WE-POLISH.
+        let layout = MenuStageLayout {
+            camera: MenuCameraPose {
+                name: "CameraActor_Close".to_string(),
+                location: [114.0, 0.0, 522.0],
+                rotation: Rotator::new(2048, -32768, 0), // facing -X, pitched +11.25 deg up
+                fov_deg: 50.0,
+            },
+            primary_stand_in: MenuStandInSlot {
+                name: "PlayerStandIn_Close".to_string(),
+                is_primary: true,
+                location: [0.0, 0.0, 500.0], // capsule center -> grounded feet at Z = 420.0
+                rotation: Rotator::new(0, 0, 0),
+            },
+            stand_ins: Vec::new(),
+        };
+
+        let maya = VaultHunterClass::Siren.podium_preview();
+        let (main_loc, main_rot, main_fov) =
+            layout.camera_for_front_end(FrontEndPage::Main, &maya, 0.0);
+        assert_eq!(main_fov, 58.0, "close camera must adopt 58 deg full-body FOV");
+        // Pulled back to 225 UU along +X, shifted 28 UU to camera-left (+Y when facing -X), and
+        // placed at eye-to-chest height (feet_z + 98.0 = 518.0; breathing sway adds ~0.9 UU up at t=0).
+        assert!(
+            (main_loc[0] - 225.0).abs() < 2.0,
+            "expected pull-back near X=225, got {}",
+            main_loc[0]
+        );
+        assert!(
+            (main_loc[1] - 28.0).abs() < 2.0,
+            "expected 28 UU camera-left shift (+Y) so avatar stands right of center, got {}",
+            main_loc[1]
+        );
+        assert!(
+            (main_loc[2] - 518.0).abs() < 2.0,
+            "expected eye-to-chest height near Z=518 (feet_z+98), got {}",
+            main_loc[2]
+        );
+        assert!(
+            (main_rot.pitch - (-364)).abs() <= 40,
+            "expected level ~-2 deg pitch (-364), got {}",
+            main_rot.pitch
+        );
+
+        // SelectCharacter stays closer than Main and widens/narrows FOV predictably.
+        let (sel_loc, _sel_rot, sel_fov) =
+            layout.camera_for_front_end(FrontEndPage::SelectCharacter, &maya, 0.0);
+        assert_eq!(sel_fov, 56.0);
+        let main_dist = sqrt_f64(main_loc[0] * main_loc[0] + main_loc[1] * main_loc[1]);
+        let sel_dist = sqrt_f64(sel_loc[0] * sel_loc[0] + sel_loc[1] * sel_loc[1]);
+        assert!(
+            sel_dist < main_dist * 0.92 && sel_dist > main_dist * 0.84,
+            "SelectCharacter must pull ~12% closer than pulled-back Main ({sel_dist} vs {main_dist})"
+        );
+
+        // Options widens FOV and pans right relative to pulled-back Main.
+        let (opt_loc, _opt_rot, opt_fov) =
+            layout.camera_for_front_end(FrontEndPage::Options, &maya, 0.0);
+        assert_eq!(opt_fov, 62.0);
+        assert!(
+            opt_loc[1] < main_loc[1] - 5.0,
+            "Options must pan right (-Y) relative to Main ({} vs {})",
+            opt_loc[1],
+            main_loc[1]
+        );
+
+        // Degenerate zero horizontal distance must stay finite without dividing by zero.
+        let degenerate = MenuStageLayout {
+            camera: MenuCameraPose {
+                name: "CameraActor_Zero".to_string(),
+                location: [0.0, 0.0, 500.0],
+                rotation: Rotator::new(0, 0, 0),
+                fov_deg: 55.0,
+            },
+            ..layout
+        };
+        let (deg_loc, _deg_rot, deg_fov) =
+            degenerate.camera_for_front_end(FrontEndPage::Main, &maya, 0.0);
+        assert!(deg_loc.iter().all(|v| v.is_finite()));
+        assert_eq!(deg_fov, 55.0);
     }
 
     #[test]
