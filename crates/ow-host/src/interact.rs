@@ -40,6 +40,7 @@
 //!      `"stopped after partial writes: "` prefix via [`ow_world::pools::after_counted_writes`].
 
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use ow_core::num::{cos_f64, sin_f64, sqrt_f64, tan_f64};
@@ -2082,12 +2083,23 @@ pub const LOOT_CONTAINER_AIM_CONE_MIN_DOT: f32 = 0.78;
 /// (**UNVERIFIED** host stand-in).
 const LOOT_CONTAINER_AIM_CENTER_Z_UU: f32 = 24.0;
 
-/// Category of a map-extracted interactive loot container (Lane WD2; **UNVERIFIED** host classification).
+/// Category of a map-extracted interactive loot container (Lane WD2 / WF5; **UNVERIFIED** host classification).
+///
+/// Sanctuary `WillowInteractiveObject` / `InteractiveObjectDefinition` mapping:
+/// - `CardboardBox`: CardboardBox / SmallBox / Mailbox
+/// - `AmmoCrate`: AmmoBox / AmmoCrate / BanditCooler
+/// - `MoneyBox`: StrongBox / Safe / MoneyBox / CashBox / LockBox
+/// - `Locker`: StorageLocker / Locker / LaundryMachine / Fridge
+/// - `GoldenChest`: Sanctuary Golden Chest (golden key chest)
+/// - `RedWeaponChest`: Red / Dahl / Hyperion / Epic Weapon Chest
+/// - `WhiteWeaponChest`: White / Bandit Weapon Chest
+/// - `TrashPile`: TrashPile / SkagPile / BullymongPile / Dumpster
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum LootContainerKind {
     RedWeaponChest,
     WhiteWeaponChest,
+    GoldenChest,
     AmmoCrate,
     Locker,
     MoneyBox,
@@ -2101,6 +2113,7 @@ impl LootContainerKind {
         match self {
             LootContainerKind::RedWeaponChest => "Red Weapon Chest",
             LootContainerKind::WhiteWeaponChest => "White Weapon Chest",
+            LootContainerKind::GoldenChest => "Golden Chest",
             LootContainerKind::AmmoCrate => "Ammo Crate",
             LootContainerKind::Locker => "Locker",
             LootContainerKind::MoneyBox => "Money Box",
@@ -2113,6 +2126,7 @@ impl LootContainerKind {
     pub const fn open_prompt(&self) -> &'static str {
         match self {
             LootContainerKind::RedWeaponChest | LootContainerKind::WhiteWeaponChest => "[E] OPEN WEAPON CHEST",
+            LootContainerKind::GoldenChest => "[E] OPEN GOLDEN CHEST",
             LootContainerKind::AmmoCrate => "[E] OPEN AMMO CRATE",
             LootContainerKind::Locker => "[E] OPEN LOCKER",
             LootContainerKind::MoneyBox => "[E] OPEN MONEY BOX",
@@ -2124,6 +2138,7 @@ impl LootContainerKind {
     /// Lid/door open animation duration in seconds (**UNVERIFIED** host stand-in).
     pub const fn open_duration_s(&self) -> f32 {
         match self {
+            LootContainerKind::GoldenChest => 0.70,
             LootContainerKind::RedWeaponChest | LootContainerKind::WhiteWeaponChest => 0.55,
             LootContainerKind::AmmoCrate | LootContainerKind::Locker => 0.35,
             LootContainerKind::MoneyBox => 0.30,
@@ -2132,9 +2147,52 @@ impl LootContainerKind {
         }
     }
 
+    /// Maximum lid/door swing angle in radians when fully open (**UNVERIFIED** host stand-in).
+    pub const fn max_lid_pitch_rad(&self) -> f32 {
+        match self {
+            // 125 deg cardboard flap fold-back
+            LootContainerKind::CardboardBox => 2.181_661_6,
+            // 95 deg ammo box hinged top lid
+            LootContainerKind::AmmoCrate => 1.658_062_8,
+            // 90 deg strongbox / money box upright lid
+            LootContainerKind::MoneyBox => 1.570_796_4,
+            // 115 deg storage locker door swing
+            LootContainerKind::Locker => 2.007_128_7,
+            // 110 deg ornate Sanctuary Golden Chest wide opening
+            LootContainerKind::GoldenChest => 1.919_862_2,
+            // 105 deg red weapon chest lid swing
+            LootContainerKind::RedWeaponChest => 1.832_595_7,
+            // 100 deg white weapon chest lid swing
+            LootContainerKind::WhiteWeaponChest => 1.745_329_3,
+            // 35 deg rummaged pile top tilt
+            LootContainerKind::TrashPile => 0.610_865_24,
+        }
+    }
+
+    /// Emissive interior/trim glow intensity in `0.0..=1.0` at eased `lid_open_frac`
+    /// (nonzero for Golden/Red/White chests; **UNVERIFIED** host stand-in).
+    pub fn glow_intensity_at(&self, lid_open_frac: f32) -> f32 {
+        let f = if lid_open_frac.is_finite() {
+            lid_open_frac.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        match self {
+            LootContainerKind::GoldenChest => (0.35 + 0.65 * f).clamp(0.0, 1.0),
+            LootContainerKind::RedWeaponChest => (0.20 + 0.65 * f).clamp(0.0, 1.0),
+            LootContainerKind::WhiteWeaponChest => (0.10 + 0.40 * f).clamp(0.0, 1.0),
+            LootContainerKind::AmmoCrate
+            | LootContainerKind::Locker
+            | LootContainerKind::MoneyBox
+            | LootContainerKind::CardboardBox
+            | LootContainerKind::TrashPile => 0.0,
+        }
+    }
+
     /// Vertical pop-out spawn offset (uu) above the container's world origin (**UNVERIFIED** host stand-in).
     const fn pop_origin_z_offset(&self) -> f32 {
         match self {
+            LootContainerKind::GoldenChest => 42.0,
             LootContainerKind::RedWeaponChest | LootContainerKind::WhiteWeaponChest => 38.0,
             LootContainerKind::Locker => 56.0,
             LootContainerKind::AmmoCrate => 28.0,
@@ -2150,13 +2208,40 @@ impl LootContainerKind {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum LootContainerOpenState {
     Closed,
-    /// Actively opening; payload is elapsed opening time in seconds (`0.0..open_duration_s`).
+    /// Actively opening; payload is elapsed opening time in seconds (`0.0..open_duration_s`) stepped by
+    /// [`LootContainerRegistry::step`].
     Opening(f32),
+    /// Actively opening since world-clock timestamp `started_s` (seconds), evaluated smoothly against `now_s`
+    /// via [`LootContainer::lid_open_fraction`] (**UNVERIFIED** host stand-in).
+    OpeningSince(f64),
     Open,
 }
 
 /// Alias for [`LootContainerOpenState`].
 pub type LootContainerState = LootContainerOpenState;
+
+/// Per-frame animated 3D lid/door kinematics and emissive glow update for a [`LootContainer`]
+/// (Lane WF5; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LootContainerTransformUpdate {
+    pub id: u32,
+    pub kind: LootContainerKind,
+    /// Smooth ease-out lid open fraction in `0.0..=1.0`.
+    pub lid_open_fraction: f32,
+    /// Lid/door swing pitch angle in radians (`0.0` closed .. `kind.max_lid_pitch_rad()` open).
+    pub lid_pitch_rad: f32,
+    /// Emissive interior/trim glow intensity in `0.0..=1.0` (nonzero for Golden/Red/White chests).
+    pub glow_intensity: f32,
+}
+
+/// Smooth cubic ease-out (`1 - (1 - t)^3`), NaN-safe and clamped to `0.0..=1.0` (**UNVERIFIED** host stand-in).
+fn ease_out_cubic(t: f32) -> f32 {
+    if !t.is_finite() {
+        return 0.0;
+    }
+    let u = 1.0 - t.clamp(0.0, 1.0);
+    (1.0 - u * u * u).clamp(0.0, 1.0)
+}
 
 /// Extracted static placement data for one interactive loot container in a map package.
 #[derive(Debug, Clone, PartialEq)]
@@ -2195,8 +2280,8 @@ impl LootContainer {
         self.kind.open_prompt()
     }
 
-    /// Normalized lid/door open progress in `0.0..=1.0` (`0.0` closed, `1.0` open).
-    pub fn lid_open_fraction(&self) -> f32 {
+    /// Linear un-eased open progress in `0.0..=1.0`, NaN-safe and clamped.
+    fn raw_open_fraction(&self, now_s: f64) -> f32 {
         match self.state {
             LootContainerOpenState::Closed => 0.0,
             LootContainerOpenState::Open => 1.0,
@@ -2208,6 +2293,51 @@ impl LootContainer {
                     (elapsed_s / dur).clamp(0.0, 1.0)
                 }
             }
+            LootContainerOpenState::OpeningSince(started_s) => {
+                let dur = f64::from(self.kind.open_duration_s());
+                if !now_s.is_finite() || !started_s.is_finite() || !dur.is_finite() || dur <= 0.0 {
+                    0.0
+                } else {
+                    let elapsed = now_s - started_s;
+                    if !elapsed.is_finite() || elapsed <= 0.0 {
+                        0.0
+                    } else {
+                        (elapsed / dur).clamp(0.0, 1.0) as f32
+                    }
+                }
+            }
+        }
+    }
+
+    /// Smooth ease-out lid/door open progress in `0.0..=1.0` (`0.0` closed -> `1.0` open over
+    /// `kind.open_duration_s()`, NaN-safe and clamped; **UNVERIFIED** host stand-in).
+    pub fn lid_open_fraction(&self, now_s: f64) -> f32 {
+        ease_out_cubic(self.raw_open_fraction(now_s))
+    }
+
+    /// Smooth lid/door swing angle in radians at world time `now_s` (maps [`LootContainerKind`] to
+    /// realistic lid/door swing angles; NaN-safe, **UNVERIFIED** host stand-in).
+    pub fn lid_pitch_rad(&self, now_s: f64) -> f32 {
+        self.lid_open_fraction(now_s) * self.kind.max_lid_pitch_rad()
+    }
+
+    /// Emissive interior/trim glow intensity in `0.0..=1.0` at world time `now_s` (nonzero for
+    /// Golden/Red/White weapon chests; **UNVERIFIED** host stand-in).
+    pub fn glow_intensity(&self, now_s: f64) -> f32 {
+        self.kind.glow_intensity_at(self.lid_open_fraction(now_s))
+    }
+
+    /// Computes a [`LootContainerTransformUpdate`] snapshot for this container at `now_s`.
+    pub fn transform_update(&self, now_s: f64) -> LootContainerTransformUpdate {
+        let lid_open_fraction = self.lid_open_fraction(now_s);
+        let lid_pitch_rad = lid_open_fraction * self.kind.max_lid_pitch_rad();
+        let glow_intensity = self.kind.glow_intensity_at(lid_open_fraction);
+        LootContainerTransformUpdate {
+            id: self.id,
+            kind: self.kind,
+            lid_open_fraction,
+            lid_pitch_rad,
+            glow_intensity,
         }
     }
 
@@ -2659,6 +2789,25 @@ impl LootContainerRegistry {
         Some(drops)
     }
 
+    /// Opens closed container `id` at world timestamp `now_s`, transitioning
+    /// `Closed -> OpeningSince(now_s)` (or `Opening(0.0)` when `now_s` is non-finite) and generating
+    /// deterministic pop-out 3D [`ContainerLootDropSpec`] items (**UNVERIFIED** host stand-in).
+    pub fn open_container_at(
+        &mut self,
+        id: u32,
+        player_level: u8,
+        rng_seed: u64,
+        now_s: f64,
+    ) -> Option<Vec<ContainerLootDropSpec>> {
+        let drops = self.open_container(id, player_level, rng_seed)?;
+        if now_s.is_finite()
+            && let Some(c) = self.containers.iter_mut().find(|c| c.id == id)
+        {
+            c.state = LootContainerOpenState::OpeningSince(now_s);
+        }
+        Some(drops)
+    }
+
     /// Advances all [`LootContainerOpenState::Opening`] animations smoothly by `dt` seconds, transitioning to
     /// [`LootContainerOpenState::Open`] once [`LootContainerKind::open_duration_s`] elapses.
     ///
@@ -2689,10 +2838,64 @@ impl LootContainerRegistry {
         }
     }
 
-    /// Returns normalized lid open progress (`0.0..=1.0`) for container `id` (`0.0` if unknown or closed).
+    /// Returns linear normalized lid open progress (`0.0..=1.0`) for container `id` (`0.0` if unknown or closed).
     pub fn lid_open_fraction(&self, id: u32) -> f32 {
-        self.get(id).map_or(0.0, LootContainer::lid_open_fraction)
+        self.get(id).map_or(0.0, |c| c.raw_open_fraction(0.0))
     }
+
+    /// Collects smooth eased lid/door transform & glow updates for every tracked container at world time `now_s`
+    /// (Lane WF5; **UNVERIFIED** host stand-in).
+    pub fn collect_transform_updates(&self, now_s: f64) -> Vec<LootContainerTransformUpdate> {
+        self.containers
+            .iter()
+            .map(|c| c.transform_update(now_s))
+            .collect()
+    }
+}
+
+/// Extracts interactive loot container placements across one or more cooked map `.upk` packages
+/// (including streaming sublevels such as `Sanctuary_P.upk` + `Sanctuary_Dynamic.upk` + `Sanctuary_Combat.upk`),
+/// reading `WillowInteractiveObject` / `InteractiveObjectDefinition` and opportunity-point placements and
+/// classifying CardboardBox, StorageLocker (`Locker`), StrongBox (`MoneyBox`), `GoldenChest`, AmmoBox
+/// (`AmmoCrate`), and `RedWeaponChest` / `WhiteWeaponChest` / `TrashPile`.
+///
+/// Missing, unreadable, or synthetic non-package paths are safely skipped (returning an empty `Vec` when none
+/// load). Duplicate `(package_name, object_path)` entries are deduplicated deterministically.
+///
+/// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host extraction heuristic.
+pub fn extract_map_loot_containers_from_packages(
+    cooked_dir: &Path,
+    map_upk_paths: &[PathBuf],
+) -> Vec<LootContainerPlacement> {
+    let mut out = Vec::new();
+    let mut seen: DetSet<(String, String)> = DetSet::new();
+
+    for raw_path in map_upk_paths {
+        if raw_path.as_os_str().is_empty() {
+            continue;
+        }
+        let resolved = if raw_path.is_absolute() {
+            raw_path.clone()
+        } else {
+            let rel = raw_path.to_string_lossy();
+            ow_core::install::resolve_or_join(cooked_dir, &rel)
+                .unwrap_or_else(|_| cooked_dir.join(raw_path))
+        };
+        if !resolved.is_file() {
+            continue;
+        }
+        let Ok(pkg) = Package::load(&resolved) else {
+            continue;
+        };
+        let pkg_key = pkg.name.to_ascii_lowercase();
+        let reg = LootContainerRegistry::extract_from_package(&pkg);
+        for c in reg.containers() {
+            if seen.insert((pkg_key.clone(), c.object_path.clone())) {
+                out.push(c.placement());
+            }
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2873,6 +3076,22 @@ fn classify_loot_container_hints(hints: &[String]) -> Option<LootContainerKind> 
         return None;
     }
 
+    const GOLDEN_CHEST: [&str; 10] = [
+        "goldenchest",
+        "golden_chest",
+        "goldchest",
+        "gold_chest",
+        "chest_gold",
+        "chestgold",
+        "goldenkey",
+        "golden_key",
+        "sanctuarychest",
+        "epicchest_gold",
+    ];
+    if GOLDEN_CHEST.iter().any(|kw| combined.contains(kw)) {
+        return Some(LootContainerKind::GoldenChest);
+    }
+
     const WHITE_CHEST: [&str; 7] = [
         "whiteweaponchest",
         "white_weapon_chest",
@@ -3032,6 +3251,14 @@ fn roll_container_drop_kinds(
     rng: &mut u64,
 ) -> Vec<ContainerDropItemKind> {
     match kind {
+        LootContainerKind::GoldenChest => {
+            let second = match next_container_rng(rng) % 3 {
+                0 => ContainerDropItemKind::RolledWeapon,
+                1 => ContainerDropItemKind::RolledShield,
+                _ => ContainerDropItemKind::RolledGrenadeMod,
+            };
+            vec![ContainerDropItemKind::RolledWeapon, second]
+        }
         LootContainerKind::RedWeaponChest => {
             let second = match next_container_rng(rng) % 4 {
                 0 | 1 => ContainerDropItemKind::RolledWeapon,
@@ -3415,6 +3642,7 @@ mod loot_container_tests {
     #[test]
     fn deterministic_drop_generation_per_container_kind() {
         let all_kinds = [
+            LootContainerKind::GoldenChest,
             LootContainerKind::RedWeaponChest,
             LootContainerKind::WhiteWeaponChest,
             LootContainerKind::AmmoCrate,
@@ -3449,7 +3677,9 @@ mod loot_container_tests {
                 assert!(drop.velocity[2] > 0.0, "drop must pop upward for {kind:?}");
             }
             match kind {
-                LootContainerKind::RedWeaponChest | LootContainerKind::WhiteWeaponChest => {
+                LootContainerKind::GoldenChest
+                | LootContainerKind::RedWeaponChest
+                | LootContainerKind::WhiteWeaponChest => {
                     assert_eq!(da.len(), 2);
                     assert!(da.iter().all(|d| matches!(
                         d.item_kind,
@@ -3618,5 +3848,196 @@ mod loot_container_tests {
             reg.step(first_dur + 0.05);
             assert_eq!(reg.lid_open_fraction(first_id), 1.0);
         }
+    }
+
+    #[test]
+    fn wf5_animated_lid_kinematics_ease_out_pitch_glow_and_nan_safety() {
+        let mut reg = LootContainerRegistry::from_placements([
+            LootContainerPlacement {
+                object_path: "Synth.GoldenChest_0".into(),
+                kind: LootContainerKind::GoldenChest,
+                pos: [100.0, 0.0, 0.0],
+                yaw_rad: 0.0,
+            },
+            LootContainerPlacement {
+                object_path: "Synth.RedChest_0".into(),
+                kind: LootContainerKind::RedWeaponChest,
+                pos: [200.0, 0.0, 0.0],
+                yaw_rad: 0.0,
+            },
+            LootContainerPlacement {
+                object_path: "Synth.AmmoCrate_0".into(),
+                kind: LootContainerKind::AmmoCrate,
+                pos: [300.0, 0.0, 0.0],
+                yaw_rad: 0.0,
+            },
+            LootContainerPlacement {
+                object_path: "Synth.StrongBox_0".into(),
+                kind: LootContainerKind::MoneyBox,
+                pos: [400.0, 0.0, 0.0],
+                yaw_rad: 0.0,
+            },
+            LootContainerPlacement {
+                object_path: "Synth.Locker_0".into(),
+                kind: LootContainerKind::Locker,
+                pos: [500.0, 0.0, 0.0],
+                yaw_rad: 0.0,
+            },
+            LootContainerPlacement {
+                object_path: "Synth.Cardboard_0".into(),
+                kind: LootContainerKind::CardboardBox,
+                pos: [600.0, 0.0, 0.0],
+                yaw_rad: 0.0,
+            },
+        ]);
+
+        // Closed state: 0.0 lid fraction and 0.0 pitch; Golden & Red chests keep subtle closed glow.
+        let closed = reg.collect_transform_updates(10.0);
+        assert_eq!(closed.len(), 6);
+        for upd in &closed {
+            assert_eq!(upd.lid_open_fraction, 0.0);
+            assert_eq!(upd.lid_pitch_rad, 0.0);
+            assert!((0.0..=1.0).contains(&upd.glow_intensity));
+        }
+        assert!(closed[0].glow_intensity > closed[1].glow_intensity);
+        assert!(closed[1].glow_intensity > 0.0);
+        assert_eq!(closed[2].glow_intensity, 0.0);
+        assert_eq!(closed[3].glow_intensity, 0.0);
+        assert_eq!(closed[4].glow_intensity, 0.0);
+        assert_eq!(closed[5].glow_intensity, 0.0);
+
+        // Open GoldenChest (id=1, dur=0.70s) at t=10.0 via timestamped open_container_at.
+        let drops = reg.open_container_at(1, 8, 99, 10.0).expect("open golden chest");
+        assert_eq!(drops.len(), 2);
+
+        // Before start or NaN time -> safely clamped to 0.0, never NaN.
+        let g = reg.get(1).unwrap();
+        assert_eq!(g.lid_open_fraction(9.5), 0.0);
+        assert_eq!(g.lid_open_fraction(f64::NAN), 0.0);
+        assert_eq!(g.lid_open_fraction(f64::INFINITY), 0.0);
+        assert_eq!(g.lid_pitch_rad(f64::NAN), 0.0);
+
+        // Mid-open (50% linear = 0.35s elapsed): cubic ease-out is 1 - 0.5^3 = 0.875 (> 0.5 linear).
+        let mid_frac = g.lid_open_fraction(10.35);
+        assert!((mid_frac - 0.875).abs() < 1e-4, "expected 0.875 ease-out, got {mid_frac}");
+        let mid_pitch = g.lid_pitch_rad(10.35);
+        assert!((mid_pitch - 0.875 * LootContainerKind::GoldenChest.max_lid_pitch_rad()).abs() < 1e-4);
+
+        // Monotonic progression from 0.0 -> 1.0 over open_duration_s.
+        let mut prev = -1.0_f32;
+        for step in 0..=10 {
+            let t = 10.0 + (step as f64) * 0.08;
+            let f = g.lid_open_fraction(t);
+            assert!(f.is_finite() && (0.0..=1.0).contains(&f));
+            assert!(f >= prev, "ease-out must be monotonic: {prev} -> {f}");
+            prev = f;
+        }
+        assert_eq!(g.lid_open_fraction(11.0), 1.0);
+        assert!((g.lid_pitch_rad(11.0) - LootContainerKind::GoldenChest.max_lid_pitch_rad()).abs() < 1e-5);
+
+        // Also test step()-driven Opening(elapsed) on RedWeaponChest + all other kinds.
+        for id in 2..=6 {
+            assert!(reg.open_container(id, 8, 77).is_some());
+        }
+        reg.step(0.275); // Red chest 50% linear -> 0.875 ease-out; AmmoCrate 78.6% -> ~0.99; Cardboard/Money/Locker >= 78%.
+        let updates = reg.collect_transform_updates(11.0);
+        assert_eq!(updates[0].lid_open_fraction, 1.0);
+        assert_eq!(updates[0].glow_intensity, 1.0);
+        assert!((updates[1].lid_open_fraction - 0.875).abs() < 1e-4);
+        assert!(updates[1].glow_intensity > closed[1].glow_intensity);
+        // Distinct realistic open angles across container kinds once fully open.
+        reg.step(1.0);
+        let full = reg.collect_transform_updates(12.0);
+        for upd in &full {
+            assert_eq!(upd.lid_open_fraction, 1.0);
+            assert!(
+                upd.lid_pitch_rad > 0.5 && upd.lid_pitch_rad < std::f32::consts::PI,
+                "unrealistic lid pitch {} rad for {:?}",
+                upd.lid_pitch_rad,
+                upd.kind
+            );
+        }
+        // Cardboard flaps open wider than StrongBox upright 90 deg lid.
+        assert!(full[5].lid_pitch_rad > full[3].lid_pitch_rad);
+    }
+
+    #[test]
+    fn wf5_extract_map_loot_containers_from_packages_handles_missing_and_synthetic_files() {
+        let missing_dir = PathBuf::from("nonexistent_cooked_dir_wf5_synthetic");
+        let empty = extract_map_loot_containers_from_packages(
+            &missing_dir,
+            &[
+                PathBuf::from("MissingMap_P.upk"),
+                PathBuf::from(""),
+            ],
+        );
+        assert!(empty.is_empty());
+
+        // Also verify GoldenChest hint classification directly on a synthetic package.
+        let mut b = PackageBuilder::new_empty();
+        let pkg_willow = b.add_import("Core", "Package", 0, "WillowGame");
+        let cls_wio = b.add_import("Core", "Class", pkg_willow, "WillowInteractiveObject");
+        let pkg_defs = b.add_import("Core", "Package", 0, "SynthTown");
+        let def_gold = b.add_import("WillowGame", "InteractiveObjectDefinition", pkg_defs, "SynthGoldenChest");
+        let t_gold = b.object_tag("InteractiveObjectDefinition", def_gold);
+        let p_gold = actor_payload(&mut b, [10.0, 20.0, 30.0], 0, &[t_gold]);
+        b.add_export(cls_wio, "WillowInteractiveObject_Golden_0", p_gold);
+        let pkg = Package::from_decoded(PathBuf::from("SynthGold.upk"), "SynthGold".into(), b.build())
+            .expect("synthetic golden package parses");
+        let reg = LootContainerRegistry::extract_from_package(&pkg);
+        assert_eq!(reg.len(), 1);
+        assert_eq!(reg.containers()[0].kind, LootContainerKind::GoldenChest);
+        assert_eq!(reg.containers()[0].open_prompt(), "[E] OPEN GOLDEN CHEST");
+    }
+
+    #[test]
+    #[ignore = "reads installed Borderlands 2 Sanctuary map & sublevel packages"]
+    fn real_install_sanctuary_loot_container_extraction() {
+        let root = std::env::var_os("OW_BL2_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2")
+            });
+        let install = crate::find_install(Path::new(&root)).expect("Borderlands 2 install");
+
+        let sanctuary_pkgs: Vec<PathBuf> = [
+            "Sanctuary_P.upk",
+            "Sanctuary_Dynamic.upk",
+            "Sanctuary_Combat.upk",
+            "Sanctuary_Side.upk",
+            "Sanctuary_Land.upk",
+            "Sanctuary_Outer.upk",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+
+        let placements = extract_map_loot_containers_from_packages(&install.cooked, &sanctuary_pkgs);
+        let reg = LootContainerRegistry::from_placements(placements.clone());
+        println!(
+            "Sanctuary (P + sublevels): total={} (GoldenChest={}, RedWeaponChest={}, WhiteWeaponChest={}, AmmoCrate={}, Locker={}, MoneyBox={}, CardboardBox={}, TrashPile={})",
+            reg.len(),
+            reg.count_by_kind(LootContainerKind::GoldenChest),
+            reg.count_by_kind(LootContainerKind::RedWeaponChest),
+            reg.count_by_kind(LootContainerKind::WhiteWeaponChest),
+            reg.count_by_kind(LootContainerKind::AmmoCrate),
+            reg.count_by_kind(LootContainerKind::Locker),
+            reg.count_by_kind(LootContainerKind::MoneyBox),
+            reg.count_by_kind(LootContainerKind::CardboardBox),
+            reg.count_by_kind(LootContainerKind::TrashPile),
+        );
+        // Verify smooth transform updates produce finite, clamped values for every extracted container.
+        let updates = reg.collect_transform_updates(0.0);
+        assert_eq!(updates.len(), reg.len());
+        for u in &updates {
+            assert!(u.lid_open_fraction.is_finite() && (0.0..=1.0).contains(&u.lid_open_fraction));
+            assert!(u.lid_pitch_rad.is_finite() && u.lid_pitch_rad >= 0.0);
+            assert!(u.glow_intensity.is_finite() && (0.0..=1.0).contains(&u.glow_intensity));
+        }
+        assert!(
+            reg.len() >= 20,
+            "expected Sanctuary extraction to find containers, got {}",
+            reg.len()
+        );
     }
 }
