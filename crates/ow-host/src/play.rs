@@ -68,7 +68,7 @@ use crate::anim::pawns::{Pawn, PawnLayer, PawnPoseState, PawnRole, SyncReport, W
 use crate::anim::pose::Skeleton;
 use crate::anim::skin::skin_matrices;
 use crate::audio::action_skill_cue_for_class;
-use crate::audio::cues::{AudioBridgeStats, PlayAudioBridge, PlayAudioCue};
+use crate::audio::cues::{AudioBridgeStats, PlayAudioBridge, PlayAudioCue, ZoneMusicTrack};
 use crate::bsp_draw::BspRenderer;
 use crate::camera::{Controls, FlyCamera, PITCH_LIMIT};
 use crate::doors::{DoorAudioCue, DoorTransformUpdate, DoorsState};
@@ -83,13 +83,14 @@ use crate::fast_travel_movie::{
     FastTravelMissionEntry, FastTravelMissionIcon, FastTravelSortMode,
 };
 use crate::fast_travel_station::{
-    FastTravelStationsState, InstalledTravelDestination, MapTransitionRequest,
+    FastTravelStationsState, FastTravelWarpState, InstalledTravelDestination, MapTransitionRequest,
     plan_fast_travel_transition,
 };
 use crate::frame::{self, Affine, Mat4, Placement, ToEngine, rotator_axes};
 use crate::gear_visuals::GearVisualSpec;
 use crate::hud_movie::{
-    Bl2HudSkillClassOverlay, HudSkillBuffSlot, HudVaultHunterIcon, MissionTrackerState,
+    Bl2HudSkillClassOverlay, HudGroundLootCardView, HudGroundLootStatRow, HudLootCompareArrow,
+    HudSkillBuffSlot, HudVaultHunterIcon, MissionTrackerState,
 };
 use crate::interact::{ContainerDropItemKind, LootContainerKind, LootContainerRegistry};
 use crate::inventory::{
@@ -107,7 +108,9 @@ use crate::inventory_thumbs::{
     DEFAULT_MAX_THUMBS_PER_FRAME, InspectViewParams, InventoryThumbLayer, PrewarmedStartupContext,
     ThumbGearAssembler,
 };
-use crate::lighting::{DynamicLight, PostProcessSettings};
+use crate::lighting::{
+    DynamicLight, PostProcessSettings, TransientLightPool, merge_frame_dynamic_lights,
+};
 use crate::overlay::{
     DialogSubtitleView, DirectionalDamageArc, FloatingDamageView, HitmarkerOverlayState,
     LevelUpBannerState, MinimapBlip, MinimapBlipKind, MinimapOverlayState, OverheadEnemyBarView,
@@ -155,7 +158,8 @@ use crate::sanctuary_slice::{
     ActionSkillRuntime, ActiveActionSkillKind, DEFAULT_RANGE_CENTER,
     DamageElement as RangeDamageElement, RANGE_SKIRMISHER_ID, RANGE_TARGET_DUMMY_ID,
     RangeKillEvent, SANCTUARY_FIRE_MISSION_PATH, SanctuaryFireMissionStage,
-    SanctuaryFireMissionState, SanctuaryRangeCombatState, SanctuaryRangeCombatant, is_headshot_hit,
+    SanctuaryFireMissionState, SanctuaryRangeCombatState, SanctuaryRangeCombatant,
+    is_crit_hit_position, is_headshot_hit,
 };
 use crate::sim::{
     GameplayStop, HostCommand, HudSnapshot, InventoryMouseCommand, LoadoutHudView, PlayActions,
@@ -177,7 +181,8 @@ use crate::vfx::{PhaselockOrb, VfxElement, VfxRenderer, VfxState};
 use crate::viewmodel::{CombatViewmodelPose, LoadoutVisuals, WeaponVisualSlot};
 use crate::weapon::{
     AdsState, Gun, MeleeState, PawnTarget, RangeSource, Shot, ShotHit, WeaponOpticKind, WeaponSpec,
-    WeaponStats, infer_weapon_optic_kind, zoom_fov_for_sight,
+    WeaponStats, ads_foot_speed_scale, ads_spread_modifier, foreground_fov_deg_for_family,
+    infer_weapon_optic_kind, zoom_fov_for_sight,
 };
 use crate::weapon_firing_data::{
     DamageElement, ManufacturerQuirks, StatusEffectSpec, WeaponFireKind, WeaponFiringProfile,
@@ -656,6 +661,10 @@ pub struct PlayWorld {
     pending_fast_travel_actions: Vec<FastTravelAction>,
     /// Active voluntary Fast Travel New-U blue wormhole tunnel timer (`Some(elapsed_sec)` while traveling).
     fast_travel_tunnel_sec: Option<f32>,
+    /// Multi-map Fast Travel blue warp-tunnel state machine ramping `Snapshot::fast_travel_warp_alpha`
+    /// before emitting cross-map `MapTransitionRequest` handoff (lane WFG-INT / WG1; AI-assisted
+    /// (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    fast_travel_warp: FastTravelWarpState,
     /// True when the current `ReMaterializing` arrival came from voluntary Fast Travel (no death fee!).
     fast_travel_arrival_no_fee: bool,
     /// Active 3rd-person `Player_ReRez` station anchor, exit point, and outward yaw (Wave 2; **UNVERIFIED**).
@@ -1075,6 +1084,7 @@ impl PlayWorld {
             fast_travel_menu: FastTravelMenuState::default(),
             pending_fast_travel_actions: Vec::new(),
             fast_travel_tunnel_sec: None,
+            fast_travel_warp: FastTravelWarpState::Idle,
             fast_travel_arrival_no_fee: false,
             rerez_station_loc: [
                 spawn_location[0] as f32,
@@ -1230,8 +1240,22 @@ impl PlayWorld {
         self.pending_front_end_actions.push(action);
     }
 
-    /// Active pending cross-map Fast Travel transition request, if any (lane WAB-INT; **UNVERIFIED**).
+    /// Active pending cross-map Fast Travel transition request, if any (lane WAB-INT / WFG-INT; **UNVERIFIED**).
     pub fn pending_map_transition(&self) -> Option<&MapTransitionRequest> {
+        self.pending_map_transition
+            .as_ref()
+            .or_else(|| self.fast_travel_warp.pending_request())
+    }
+
+    /// Read-only view of the live [`FastTravelWarpState`] warp-tunnel state machine (lane WFG-INT / WG1;
+    /// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+    pub fn fast_travel_warp(&self) -> &FastTravelWarpState {
+        &self.fast_travel_warp
+    }
+
+    /// Completed cross-map [`MapTransitionRequest`] emitted ONLY after the Fast Travel warp tunnel
+    /// finishes ramping (or directly from Menumap; lane WFG-INT / WG1; **UNVERIFIED**).
+    pub fn completed_map_transition(&self) -> Option<&MapTransitionRequest> {
         self.pending_map_transition.as_ref()
     }
 
@@ -1806,6 +1830,9 @@ impl PlayWorld {
                 {
                     hit_any = true;
                     killed_any |= dmg_ev.killed;
+                    if !dmg_ev.killed {
+                        let _ = self.sanctuary_range.notify_enemy_hit_stagger(&id, 0.35);
+                    }
                     let mut stats = self.stats.borrow_mut();
                     stats.combat_hits = stats.combat_hits.saturating_add(1);
                     if dmg_ev.killed {
@@ -1972,6 +1999,9 @@ impl PlayWorld {
                 {
                     hit_any = true;
                     killed_any |= dmg_ev.killed;
+                    if !dmg_ev.killed {
+                        let _ = self.sanctuary_range.notify_enemy_hit_stagger(&id, 0.35);
+                    }
                     let mut stats = self.stats.borrow_mut();
                     stats.combat_hits = stats.combat_hits.saturating_add(1);
                     if dmg_ev.killed {
@@ -2064,14 +2094,25 @@ impl PlayWorld {
         }
 
         if let Some((target_id, hit_pt, _)) = best {
-            // When `strike.stagger` is set, route exact damage through `apply_elemental_damage` with
-            // `is_critical: true` and `raw_damage = total_damage * 0.5` so `SanctuaryRangeCombatant::stagger_sec`
-            // engages cleanly without inflating non-crit melee damage (UNVERIFIED host stand-in).
-            let (raw_arg, crit_arg) = if strike.stagger {
-                (f64::from(total_damage) * 0.5, true)
-            } else {
-                (f64::from(total_damage), was_stealth)
-            };
+            let crit_zone = self
+                .sanctuary_range
+                .combatants()
+                .iter()
+                .find(|c| c.id == target_id)
+                .is_some_and(|c| {
+                    let enemy_pos = [
+                        c.location[0] as f32,
+                        c.location[1] as f32,
+                        c.location[2] as f32,
+                    ];
+                    let hit_f = [hit_pt[0] as f32, hit_pt[1] as f32, hit_pt[2] as f32];
+                    is_crit_hit_position(enemy_pos, 164.0, hit_f)
+                });
+            let is_melee_crit = was_stealth || crit_zone;
+            // When `strike.stagger` is set without an actual critical hit, apply non-crit damage
+            // and trigger `notify_enemy_hit_stagger` directly so melee stagger animates without
+            // falsely marking body melee hits as critical (lane WFG-INT / WF6; UNVERIFIED).
+            let (raw_arg, crit_arg) = (f64::from(total_damage), is_melee_crit);
             if let Some(dmg_ev) = self.sanctuary_range.apply_elemental_damage(
                 &target_id,
                 raw_arg,
@@ -2081,6 +2122,9 @@ impl PlayWorld {
                 0.0,
                 Some(hit_pt),
             ) {
+                if strike.stagger && !dmg_ev.killed {
+                    let _ = self.sanctuary_range.notify_enemy_hit_stagger(&target_id, 0.45);
+                }
                 let tbl = self.sanctuary_range.pawn_health_table();
                 self.target_registry.sync_range_health(&tbl);
                 {
@@ -2091,7 +2135,7 @@ impl PlayWorld {
                     }
                 }
                 self.push_audio_cue(PlayAudioCue::MeleeImpact);
-                self.trigger_hitmarker(was_stealth, dmg_ev.killed, None);
+                self.trigger_hitmarker(is_melee_crit, dmg_ev.killed, None);
                 for kill_ev in self.sanctuary_range.drain_kill_events() {
                     self.handle_range_kill_event(kill_ev);
                 }
@@ -2251,7 +2295,10 @@ impl PlayWorld {
         let seed = crate::loot::DEFAULT_LOOT_SEED
             ^ self.loot_container_open_seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let level = self.player_level.clamp(1, 80) as u8;
-        let Some(drops) = self.loot_containers.open_container(id, level, seed) else {
+        let Some(drops) = self
+            .loot_containers
+            .open_container_at(id, level, seed, f64::from(self.sim_time_sec))
+        else {
             return false;
         };
         self.spawn_container_loot_drops(&drops);
@@ -2724,7 +2771,13 @@ impl PlayWorld {
             1.0
         };
         let skill_speed_mult = f64::from(self.action_skill.move_speed_multiplier().clamp(0.5, 3.0));
-        let target_speed = self.standing_params.ground_speed * fleet_mult * skill_speed_mult;
+        let ads_speed_mult = if self.ads_state.blend.is_finite() && self.ads_state.blend > 0.1 {
+            f64::from(ads_foot_speed_scale(self.active_weapon_sight_part()))
+        } else {
+            1.0
+        };
+        let target_speed =
+            self.standing_params.ground_speed * fleet_mult * skill_speed_mult * ads_speed_mult;
         if target_speed.is_finite() && target_speed > 0.0 {
             self.mover.params.ground_speed = target_speed;
         }
@@ -2869,16 +2922,62 @@ impl PlayWorld {
         }
     }
 
-    /// Merges live `SanctuaryRangeCombatState` pawn snapshots into `self.last_pawn_snapshots`
-    /// without overwriting or duplicating VM pawns (lane SL3; **UNVERIFIED** host stand-in).
+    /// Merges live `SanctuaryRangeCombatState` animated pawn snapshots into `self.last_pawn_snapshots`
+    /// without overwriting or duplicating VM pawns (lanes SL3 / WFG-INT / WF6; **UNVERIFIED** host stand-in).
     fn sync_sanctuary_range_snapshots(&mut self) {
         if self.sanctuary_range.combatants().is_empty() {
             return;
         }
-        let range_snaps = self.sanctuary_range.to_pawn_snapshots();
+        let range_snaps = self.sanctuary_range.to_animated_pawn_snapshots();
         let snaps = self.last_pawn_snapshots.get_or_insert_with(Vec::new);
         snaps.retain(|existing| !range_snaps.iter().any(|rs| rs.actor.path == existing.actor.path));
         snaps.extend(range_snaps);
+    }
+
+    /// Synchronizes live `SanctuaryRangeCombatState` combatants directly into `target_registry` so
+    /// animated enemy snapshots (`PawnPoseState::Animated` from `to_animated_pawn_snapshots()`) always
+    /// remain hittable by projectiles while alive and non-hittable while playing death clips
+    /// (lane WFG-INT / WF6; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    fn sync_sanctuary_range_targets_into_registry(&mut self) {
+        if self.sanctuary_range.combatants().is_empty() {
+            return;
+        }
+        for c in self.sanctuary_range.combatants() {
+            if !c.location.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            if let Some(existing) = self
+                .target_registry
+                .targets
+                .iter_mut()
+                .find(|t| t.from_snapshot && t.name == c.id)
+            {
+                existing.location = c.location;
+                existing.present = c.alive;
+                existing.alive = c.alive;
+                if c.max_hp.is_finite() && c.max_hp > 0.0 {
+                    existing.max_hp = c.max_hp;
+                }
+                existing.hp = if c.hp.is_finite() { c.hp.max(0.0) } else { 0.0 };
+            } else if c.alive {
+                let obj = self.target_registry.register(
+                    c.id.clone(),
+                    c.location,
+                    crate::play::world_sync::FALLBACK_ENEMY_SHAPE,
+                    c.max_hp.max(1.0),
+                    TargetSurface::Flesh,
+                    true,
+                );
+                if let Some(added) = self
+                    .target_registry
+                    .targets
+                    .iter_mut()
+                    .find(|t| t.obj == obj)
+                {
+                    added.hp = if c.hp.is_finite() { c.hp.max(0.0) } else { 0.0 };
+                }
+            }
+        }
     }
 
     /// Spawns a rolled weapon ground pickup at `location` (uu) so Maya can `[E]` pick it up and equip it
@@ -3896,6 +3995,219 @@ impl PlayWorld {
         }
     }
 
+    /// Effective ADS spread multiplier combining [`AdsState::spread_multiplier`] with the active
+    /// sight part's live-confirmed [`ads_spread_modifier`] (lane WFG-INT / WF1; AI-assisted
+    /// (Antigravity / Gemini 4 Neon); **UNVERIFIED** host blend curve).
+    pub fn effective_ads_spread_multiplier(&self) -> f32 {
+        let base = self.ads_state.spread_multiplier();
+        let sight_mod = ads_spread_modifier(self.active_weapon_sight_part());
+        let blend = self.ads_state.smooth_blend();
+        let sight_scale = if sight_mod.is_finite() {
+            (1.0 + sight_mod * blend).clamp(0.25, 1.0)
+        } else {
+            1.0
+        };
+        (base * sight_scale).clamp(0.10, 1.0)
+    }
+
+    /// Effective weapon spread in degrees after Hyperion reverse recoil and sight-part ADS spread
+    /// reduction (lane WFG-INT / WF1; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+    pub fn effective_weapon_spread_degrees(&self) -> f64 {
+        self.gun.effective_spread_degrees() * f64::from(self.effective_ads_spread_multiplier())
+    }
+
+    /// First-person foreground weapon/arms FOV in degrees for the currently equipped weapon family
+    /// (`foreground_fov_deg_for_family`; lane WFG-INT / WF1; AI-assisted (Antigravity / Gemini 4 Neon)).
+    pub fn active_viewmodel_fov_deg(&self) -> f32 {
+        foreground_fov_deg_for_family(self.active_weapon_family())
+    }
+
+    /// Computes the active Wwise zone music track (`Menumap`, `Combat`, or `Sanctuary`; lane WFG-INT / WF3;
+    /// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    fn compute_zone_music_track(&self) -> ZoneMusicTrack {
+        if is_front_end_menu_map(&self.map_label) || self.front_end_menu.open {
+            ZoneMusicTrack::Menumap
+        } else if self
+            .sanctuary_range
+            .combatants()
+            .iter()
+            .any(|c| c.alive && c.hostile)
+        {
+            ZoneMusicTrack::Combat
+        } else {
+            ZoneMusicTrack::Sanctuary
+        }
+    }
+
+    /// Builds a native `UI_HUD.HUD` ground-loot comparison card (`p1.outerequip.equipcard`) for an
+    /// aimed ground pickup, comparing its stats against the active equipped weapon or matching gear
+    /// slot (lane WFG-INT / WF5; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    fn build_ground_loot_card(&self, pickup: &crate::loot::LootPickup) -> Option<HudGroundLootCardView> {
+        let cmp_higher = |cand: f64, eq: Option<f64>| -> HudLootCompareArrow {
+            let Some(eq_v) = eq.filter(|v| v.is_finite()) else {
+                return HudLootCompareArrow::None;
+            };
+            if !cand.is_finite() {
+                return HudLootCompareArrow::None;
+            }
+            if (cand - eq_v).abs() <= 1e-3 {
+                HudLootCompareArrow::Equal
+            } else if cand > eq_v {
+                HudLootCompareArrow::Better
+            } else {
+                HudLootCompareArrow::Worse
+            }
+        };
+        let cmp_lower = |cand: f64, eq: Option<f64>| -> HudLootCompareArrow {
+            let Some(eq_v) = eq.filter(|v| v.is_finite()) else {
+                return HudLootCompareArrow::None;
+            };
+            if !cand.is_finite() {
+                return HudLootCompareArrow::None;
+            }
+            if (cand - eq_v).abs() <= 1e-3 {
+                HudLootCompareArrow::Equal
+            } else if cand < eq_v {
+                HudLootCompareArrow::Better
+            } else {
+                HudLootCompareArrow::Worse
+            }
+        };
+
+        match &pickup.kind {
+            LootPickupKind::Weapon { slot } => {
+                let eq_stats = self
+                    .loadout
+                    .as_ref()
+                    .and_then(PlayLoadout::active_slot)
+                    .map(|s| &s.stats);
+                let s = &slot.stats;
+                let pellets = s.projectiles.unwrap_or(1.0).round().max(1.0) as u32;
+                let total_dmg = s.damage * f64::from(pellets);
+                let eq_total_dmg = eq_stats.map(|e| {
+                    let ep = e.projectiles.unwrap_or(1.0).round().max(1.0);
+                    e.damage * ep
+                });
+                let dmg_str = if pellets > 1 {
+                    format!("{}x{}", s.damage.round().max(0.0) as u32, pellets)
+                } else {
+                    format!("{}", s.damage.round().max(0.0) as u32)
+                };
+                let accuracy = (100.0 - s.spread_degrees * 8.0).clamp(10.0, 99.9);
+                let eq_accuracy = eq_stats.map(|e| (100.0 - e.spread_degrees * 8.0).clamp(10.0, 99.9));
+                let fire_rate = if s.fire_interval > 1e-4 {
+                    1.0 / s.fire_interval
+                } else {
+                    0.0
+                };
+                let eq_fire_rate = eq_stats
+                    .filter(|e| e.fire_interval > 1e-4)
+                    .map(|e| 1.0 / e.fire_interval);
+                let reload_s = s.reload_time.unwrap_or(2.0);
+                let eq_reload_s = eq_stats.and_then(|e| e.reload_time);
+                let mag = s.clip_size.unwrap_or(0).max(0) as f64;
+                let eq_mag = eq_stats.and_then(|e| e.clip_size).map(|m| m.max(0) as f64);
+
+                let stat_rows = vec![
+                    HudGroundLootStatRow::new("Damage", dmg_str, cmp_higher(total_dmg, eq_total_dmg)),
+                    HudGroundLootStatRow::new(
+                        "Accuracy",
+                        ow_core::fmt::fmt_f(accuracy, 1),
+                        cmp_higher(accuracy, eq_accuracy),
+                    ),
+                    HudGroundLootStatRow::new(
+                        "Fire Rate",
+                        ow_core::fmt::fmt_f(fire_rate, 1),
+                        cmp_higher(fire_rate, eq_fire_rate),
+                    ),
+                    HudGroundLootStatRow::new(
+                        "Reload Speed",
+                        ow_core::fmt::fmt_f(reload_s, 1),
+                        cmp_lower(reload_s, eq_reload_s),
+                    ),
+                    HudGroundLootStatRow::new(
+                        "Magazine Size",
+                        format!("{}", mag as u32),
+                        cmp_higher(mag, eq_mag),
+                    ),
+                ];
+                let element_label = match s.firing_profile.element {
+                    DamageElement::Normal => None,
+                    other => Some(other.label().to_string()),
+                };
+                let value_credits = (slot.level.max(1) * 45)
+                    .saturating_add((total_dmg.round().max(0.0) as u32).saturating_mul(2));
+                Some(HudGroundLootCardView {
+                    title: slot.formatted_title(),
+                    rarity_name: slot.rarity_name.clone(),
+                    rarity_color_rgb: slot.rarity_color,
+                    manufacturer: slot.manufacturer.clone(),
+                    item_kind_label: slot.weapon_type.label().to_string(),
+                    level_req: slot.level,
+                    value_credits,
+                    stat_rows,
+                    element_label,
+                    action_prompt: Some("[E] Pick Up".to_string()),
+                })
+            }
+            LootPickupKind::Gear { item } => {
+                let eq_gear = self.inventory.equipped_gear[item.slot.index()].as_ref();
+                let stat_rows: Vec<HudGroundLootStatRow> = item
+                    .stats
+                    .iter()
+                    .take(crate::hud_movie::MAX_GROUND_LOOT_STAT_ROWS)
+                    .map(|row| {
+                        let eq_val = eq_gear.and_then(|eq| {
+                            eq.stats
+                                .iter()
+                                .find(|er| er.key == row.key || er.label.eq_ignore_ascii_case(&row.label))
+                                .map(|er| f64::from(er.value))
+                        });
+                        let arrow = match row.higher_is_better {
+                            Some(true) => cmp_higher(f64::from(row.value), eq_val),
+                            Some(false) => cmp_lower(f64::from(row.value), eq_val),
+                            None => HudLootCompareArrow::None,
+                        };
+                        HudGroundLootStatRow::new(row.label.clone(), row.display.clone(), arrow)
+                    })
+                    .collect();
+                Some(HudGroundLootCardView {
+                    title: item.title.clone(),
+                    rarity_name: item.rarity_name.clone(),
+                    rarity_color_rgb: item.rarity_color,
+                    manufacturer: item.manufacturer.clone(),
+                    item_kind_label: item.slot.label().to_string(),
+                    level_req: item.level,
+                    value_credits: item.monetary_value.max(0) as u32,
+                    stat_rows,
+                    element_label: item.element.clone(),
+                    action_prompt: Some("[E] Pick Up".to_string()),
+                })
+            }
+            LootPickupKind::Cash { .. }
+            | LootPickupKind::Ammo { .. }
+            | LootPickupKind::Health { .. } => None,
+        }
+    }
+
+    /// Triggers hit-stagger animation clips on live `SanctuaryRangeCombatState` enemies for any new
+    /// direct projectile/weapon hits recorded since `prev_log_len` (lane WFG-INT / WF6; **UNVERIFIED**).
+    fn stagger_range_combatants_from_damage_log(&mut self, prev_log_len: usize) {
+        if self.projectile_damage_log.len() <= prev_log_len
+            || self.sanctuary_range.combatants().is_empty()
+        {
+            return;
+        }
+        let staggers: Vec<(String, f32)> = self.projectile_damage_log[prev_log_len..]
+            .iter()
+            .filter(|ev| !ev.killed && ev.kind == ProjectileDamageKind::Direct)
+            .map(|ev| (ev.target_name.clone(), if ev.is_crit { 0.45 } else { 0.25 }))
+            .collect();
+        for (target_name, dur) in staggers {
+            let _ = self.sanctuary_range.notify_enemy_hit_stagger(&target_name, dur);
+        }
+    }
+
     fn kick_crosshair_bloom(&mut self, family: WeaponFamily) {
         let base_kick = match family {
             WeaponFamily::Shotgun | WeaponFamily::Launcher => 0.85,
@@ -3903,7 +4215,9 @@ impl PlayWorld {
             WeaponFamily::Pistol | WeaponFamily::AssaultRifle => 0.45,
             WeaponFamily::Smg => 0.30,
         };
-        let kick = base_kick * self.ads_state.recoil_multiplier();
+        let kick = base_kick
+            * self.ads_state.recoil_multiplier()
+            * self.effective_ads_spread_multiplier();
         self.crosshair_bloom = (self.crosshair_bloom + kick).clamp(0.0, 1.0);
     }
 
@@ -4661,6 +4975,8 @@ impl Simulation for PlayWorld {
                         if let Some(act) = self.front_end_menu.back() {
                             self.execute_front_end_action(act);
                         }
+                    } else if self.front_end_menu.page == FrontEndPage::Main && ui_compare {
+                        self.execute_front_end_action(FrontEndMenuAction::OpenSelectCharacter);
                     } else {
                         if ui_nav != 0 {
                             self.front_end_menu.move_selection(ui_nav);
@@ -4790,8 +5106,8 @@ impl Simulation for PlayWorld {
                         if ui_nav != 0 {
                             self.fast_travel_menu.move_selection(ui_nav);
                         }
-                        if ui_skill_overview || ui_drop {
-                            self.fast_travel_menu.toggle_sort();
+                        if ui_skill_overview || ui_drop || ui_sort != 0 {
+                            let _ = self.fast_travel_menu.cycle_sort_mode();
                         }
                         if (ui_confirm || actions.interact)
                             && let Some(act) = self.fast_travel_menu.activate_selected()
@@ -5347,8 +5663,34 @@ impl Simulation for PlayWorld {
             self.apply_sanctuary_slice_script_directives(&actions);
             self.sync_host_down_constraints();
 
-            // Advance voluntary Fast Travel blue wormhole tunnel (`0.55 s` FastWarp or `1.8 s` ClassicBl2
-            // -> cross-map transition handoff or 3rd-person `ReMaterializing` at station; Wave 2 Q4 / WAB-INT, UNVERIFIED).
+            // Advance cross-map Fast Travel blue warp tunnel (`FastTravelWarpState`, WG1) and emit
+            // cross-map `MapTransitionRequest` handoff ONLY once the warp tunnel completes ramping.
+            if self.fast_travel_warp.is_active() {
+                self.fast_travel_warp.advance(DEFAULT_STEP_SECONDS);
+                if let Some(req) = self.fast_travel_warp.take_ready_request() {
+                    if !self
+                        .visited_teleporters
+                        .iter()
+                        .any(|t| t.eq_ignore_ascii_case(&req.target_station_id))
+                    {
+                        self.visited_teleporters.push(req.target_station_id.clone());
+                    }
+                    self.last_travel_station = req.target_station_id.clone();
+                    let carryover = self.export_host_save(
+                        self.save_slot_id.unwrap_or(0),
+                        &req.target_map_name,
+                    );
+                    self.pending_map_transition = Some(req.clone());
+                    if let Some(bridge) = self.action_bridge.as_ref() {
+                        bridge.set_session_save(carryover);
+                        bridge.set_map_transition(req);
+                    }
+                    self.quit_requested = true;
+                }
+            }
+
+            // Advance same-map voluntary Fast Travel blue wormhole tunnel (`0.55 s` FastWarp or
+            // `1.8 s` ClassicBl2 -> 3rd-person `ReMaterializing` at station; Wave 2 Q4 / WAB-INT, UNVERIFIED).
             if let Some(elapsed) = self.fast_travel_tunnel_sec.as_mut() {
                 *elapsed += DEFAULT_STEP_SECONDS;
                 let ft_dur = self.host_down.speed_mode().travel_tunnel_duration_sec();
@@ -5413,6 +5755,7 @@ impl Simulation for PlayWorld {
                     actions.phaselock = false;
                 }
             }
+            self.sync_fleet_move_speed();
             self.prev_location = self.mover.location;
             self.prev_eye = self.mover.eye();
             self.mover.tick(&self.world, &input, dt);
@@ -5498,6 +5841,7 @@ impl Simulation for PlayWorld {
             }
             self.ads_state.set_aiming(self.ads_held);
             self.ads_state.step(DEFAULT_STEP_SECONDS);
+            self.sync_fleet_move_speed();
 
             let grenade_pressed =
                 std::mem::take(&mut self.grenade_throw_latched) || actions.grenade;
@@ -5523,6 +5867,7 @@ impl Simulation for PlayWorld {
             self.step_melee(DEFAULT_STEP_SECONDS);
             if !self.loot_containers.is_empty() {
                 self.loot_containers.step(DEFAULT_STEP_SECONDS);
+                let _ = self.loot_containers.step_at(f64::from(self.sim_time_sec));
             }
 
             let handle_gun_locally = self.gameplay.is_none()
@@ -5656,7 +6001,9 @@ impl Simulation for PlayWorld {
                         &mut self.status_tracker,
                     );
                 }
+                self.sync_sanctuary_range_targets_into_registry();
                 let pawn_targets = self.target_registry.collect_pawn_targets();
+                let dmg_log_before = self.projectile_damage_log.len();
                 if handle_gun_locally {
                     self.step_local_gun_and_spawn_projectiles(
                         step,
@@ -5678,6 +6025,7 @@ impl Simulation for PlayWorld {
                     self.sync_active_slot_ammo(hud.ammo_in_clip, hud.ammo_total);
                 }
                 self.step_projectiles_and_statuses(step, dt, &pawn_targets, &mut frame_projectile_visuals);
+                self.stagger_range_combatants_from_damage_log(dmg_log_before);
                 let vm_lifted = hud.phaselock.as_ref().is_some_and(|p| p.lifted);
                 let vm_busy = vm_lifted
                     || hud.phaselock.as_ref().is_some_and(|p| {
@@ -5779,7 +6127,9 @@ impl Simulation for PlayWorld {
                 if let Some(tbl) = range_health.as_deref() {
                     self.target_registry.sync_range_health(tbl);
                 }
+                self.sync_sanctuary_range_targets_into_registry();
                 let pawn_targets = self.target_registry.collect_pawn_targets();
+                let dmg_log_before = self.projectile_damage_log.len();
                 if self.loadout.is_some()
                     || gun_uses_projectile_pipeline(&self.gun)
                     || (!self.sanctuary_range.combatants().is_empty() && self.gun.stats().is_ok())
@@ -5812,6 +6162,7 @@ impl Simulation for PlayWorld {
                     );
                 }
                 self.step_projectiles_and_statuses(step, dt, &pawn_targets, &mut frame_projectile_visuals);
+                self.stagger_range_combatants_from_damage_log(dmg_log_before);
                 if self.loadout.is_some() {
                     let rel = self.gun.reload_state().map(|r| {
                         if r.duration > 0.0 && r.elapsed.is_finite() {
@@ -6545,7 +6896,7 @@ impl Simulation for PlayWorld {
                 .is_some_and(|p| p.lifted);
             self.sync_host_phaselock_lift(vm_lifted);
         }
-        let interact_prompt = if self.front_end_menu.open
+        let can_interact_in_world = !(self.front_end_menu.open
             || vendor_ui.is_some()
             || inventory_ui.is_some()
             || pause_menu.is_some()
@@ -6553,8 +6904,21 @@ impl Simulation for PlayWorld {
             || self.fly.is_some()
             || self.host_down.phase() != DownPhase::Alive
             || self.down_constraints.phase != DownPhase::Alive
-            || self.is_in_respawn_cinematic()
-        {
+            || self.is_in_respawn_cinematic());
+        let world_loot_aim = if can_interact_in_world && !self.loot.is_empty() {
+            let eye = [f64::from(view.eye[0]), f64::from(view.eye[1]), f64::from(view.eye[2])];
+            self.loot.update_aim(&self.world, eye, view.rotation)
+        } else {
+            None
+        };
+        let ground_loot_card = if can_interact_in_world && matches!(world_loot_aim, Some((LootAimTarget::Pickup(_), _))) {
+            self.loot
+                .peek_aimed_pickup()
+                .and_then(|pickup| self.build_ground_loot_card(pickup))
+        } else {
+            None
+        };
+        let interact_prompt = if !can_interact_in_world {
             None
         } else {
             let hud_prompt = self
@@ -6565,11 +6929,7 @@ impl Simulation for PlayWorld {
                 hud_prompt
             } else {
                 let eye = [f64::from(view.eye[0]), f64::from(view.eye[1]), f64::from(view.eye[2])];
-                let loot_aim = if !self.loot.is_empty() {
-                    self.loot.update_aim(&self.world, eye, view.rotation)
-                } else {
-                    None
-                };
+                let loot_aim = world_loot_aim;
                 if let Some((LootAimTarget::Pickup(_), prompt)) = &loot_aim {
                     Some(prompt.clone())
                 } else if let Some(prompt) = self
@@ -6655,7 +7015,20 @@ impl Simulation for PlayWorld {
         } else {
             None
         };
-        let down_post_process = if let Some(elapsed) = self.fast_travel_tunnel_sec {
+        let (down_post_process, fast_travel_warp_alpha) = if self.fast_travel_warp.is_active() {
+            let speed_mode = self.host_down.speed_mode();
+            let warp_alpha = self.fast_travel_warp.tunnel_alpha().clamp(0.0, 1.0);
+            let arrival_flash = self.fast_travel_warp.arrival_flash_alpha().clamp(0.0, 1.0);
+            (
+                DownPostProcessParams {
+                    new_u_tunnel_alpha: warp_alpha,
+                    new_u_tunnel_time: self.sim_time_sec * speed_mode.tunnel_visual_speed_scale(),
+                    rerez_flash_alpha: arrival_flash,
+                    ..DownPostProcessParams::default()
+                },
+                warp_alpha,
+            )
+        } else if let Some(elapsed) = self.fast_travel_tunnel_sec {
             let speed_mode = self.host_down.speed_mode();
             let ft_dur = speed_mode.travel_tunnel_duration_sec();
             let fade_in_dur = (ft_dur * 0.14).clamp(0.08, 0.25);
@@ -6669,14 +7042,18 @@ impl Simulation for PlayWorld {
             } else {
                 0.0
             };
-            DownPostProcessParams {
-                new_u_tunnel_alpha: (fade_in * fade_out).clamp(0.0, 1.0),
-                new_u_tunnel_time: elapsed * speed_mode.tunnel_visual_speed_scale(),
-                rerez_flash_alpha: flash,
-                ..DownPostProcessParams::default()
-            }
+            let warp_alpha = (fade_in * fade_out).clamp(0.0, 1.0);
+            (
+                DownPostProcessParams {
+                    new_u_tunnel_alpha: warp_alpha,
+                    new_u_tunnel_time: elapsed * speed_mode.tunnel_visual_speed_scale(),
+                    rerez_flash_alpha: flash,
+                    ..DownPostProcessParams::default()
+                },
+                warp_alpha,
+            )
         } else {
-            self.host_down.down_post_process_params(self.sim_time_sec)
+            (self.host_down.down_post_process_params(self.sim_time_sec), 0.0)
         };
         let down_camera = self.host_down.camera_overlay(self.sim_time_sec);
         let loadout_slots_sync = if self.loadout_revision != self.last_emitted_loadout_revision {
@@ -6827,6 +7204,44 @@ impl Simulation for PlayWorld {
             let save = self.export_host_save(self.save_slot_id.unwrap_or(0), &self.map_label);
             bridge.set_session_save(save);
         }
+        let active_podium_class = if self.front_end_menu.open {
+            if self.front_end_menu.page == FrontEndPage::SelectCharacter {
+                VaultHunterClass::ALL
+                    .get(self.front_end_menu.selected_index)
+                    .copied()
+                    .unwrap_or(self.front_end_menu.selected_class)
+            } else {
+                self.front_end_menu.selected_class
+            }
+        } else {
+            self.selected_vault_hunter()
+        };
+        let zone_music_track = self.compute_zone_music_track();
+        let loot_container_updates = if self.loot_containers.is_empty() {
+            Vec::new()
+        } else {
+            self.loot_containers
+                .collect_transform_updates(f64::from(self.sim_time_sec))
+        };
+        let shot_fired_this_frame =
+            self.stats.borrow().shots.len() > shots_before || !frame_shot_vfx.is_empty();
+        let muzzle_light_flash = shot_fired_this_frame.then(|| {
+            let [fwd, right, up] = rotator_axes(view.rotation);
+            let muzzle_pos = [
+                view.eye[0] + (fwd[0] * 48.0 + right[0] * 11.0 - up[0] * 10.0) as f32,
+                view.eye[1] + (fwd[1] * 48.0 + right[1] * 11.0 - up[1] * 10.0) as f32,
+                view.eye[2] + (fwd[2] * 48.0 + right[2] * 11.0 - up[2] * 10.0) as f32,
+            ];
+            let linear_rgb = match vfx_element_hint.unwrap_or(VfxElement::Kinetic) {
+                VfxElement::Kinetic => [1.0, 0.78, 0.45],
+                VfxElement::Fire => [1.0, 0.35, 0.08],
+                VfxElement::Shock => [0.25, 0.72, 1.0],
+                VfxElement::Corrosive => [0.35, 1.0, 0.22],
+                VfxElement::Explosive => [1.0, 0.65, 0.15],
+                VfxElement::Slag => [0.75, 0.22, 1.0],
+            };
+            (muzzle_pos, linear_rgb)
+        });
         Ok(Snapshot {
             step: self.stats.borrow().steps,
             sim_time: self.sim_time,
@@ -6897,6 +7312,12 @@ impl Simulation for PlayWorld {
             hide_viewmodel_for_scope,
             hide_hip_crosshair,
             menu_podium_avatar,
+            ground_loot_card,
+            active_podium_class,
+            zone_music_track,
+            fast_travel_warp_alpha,
+            loot_container_updates,
+            muzzle_light_flash,
         })
     }
 }

@@ -2297,6 +2297,23 @@ fn play_single_map(
         if let Some(layer) = ui_layer {
             drawer = drawer.with_ui(layer.with_cooked_dir(install.cooked.clone()));
         }
+        let scope_started = Instant::now();
+        match ow_assets::swf_movie::prepare_scope_swf_bundle(&install.root) {
+            Ok(scope_bundle) => {
+                println!(
+                    "scope ui: queued native BL2 UI_Scopes.Scopes ({} virtual SWF assets, {} KiB in {} ms)",
+                    scope_bundle.virtual_assets.len(),
+                    scope_bundle.scope_swf.len() / 1024,
+                    millis(scope_started.elapsed()),
+                );
+                drawer = drawer.with_scope_swf_bundle(scope_bundle);
+            }
+            Err(e) => {
+                println!(
+                    "scope ui: native BL2 UI_Scopes.Scopes unavailable ({e}); using procedural scope fallback"
+                );
+            }
+        }
     }
     let audio = if scripted {
         ow_host::audio::cues::PlayAudioBridge::new_headless(Some(&install.cooked), 48_000, &map)
@@ -2467,8 +2484,22 @@ fn play_single_map(
             Vec::new()
         }
     };
-    let travel_destinations =
-        ow_host::fast_travel_station::discover_installed_travel_destinations(&install.cooked, &map);
+    let mut travel_destinations =
+        ow_host::fast_travel_station::discover_installed_travel_destinations_sorted(&install.cooked);
+    let current_map_stem = map
+        .strip_suffix("_P")
+        .or_else(|| map.strip_suffix("_p"))
+        .unwrap_or(&map);
+    for dest in &mut travel_destinations {
+        let pkg_stem = dest
+            .map_package_name
+            .strip_suffix("_P")
+            .or_else(|| dest.map_package_name.strip_suffix("_p"))
+            .unwrap_or(&dest.map_package_name);
+        dest.is_current_map = dest.map_package_name.eq_ignore_ascii_case(&map)
+            || pkg_stem.eq_ignore_ascii_case(current_map_stem)
+            || dest.station_id.eq_ignore_ascii_case(current_map_stem);
+    }
     println!(
         "fast travel: discovered {} installed destination(s) for {map}",
         travel_destinations.len()
@@ -2492,10 +2523,34 @@ fn play_single_map(
     let (loot_containers, wd2_extracted_count) = if is_menu_map {
         (ow_host::interact::LootContainerRegistry::new(), 0)
     } else {
-        let mut regs = map_pkg
-            .as_deref()
-            .map(ow_host::interact::LootContainerRegistry::extract_from_package)
-            .unwrap_or_default();
+        let mut pkg_paths: Vec<PathBuf> = Vec::new();
+        if let Some(ref p) = map_upk_path {
+            pkg_paths.push(p.clone());
+        }
+        for level in &scene_rc.levels {
+            let level_name = level.name.trim();
+            if level_name.is_empty() {
+                continue;
+            }
+            if let Ok(Some(resolved)) =
+                ow_core::install::resolve(&install.cooked, &format!("{level_name}.upk"))
+                && !pkg_paths.iter().any(|existing| existing == &resolved)
+            {
+                pkg_paths.push(resolved);
+            }
+        }
+        let placements = ow_host::interact::extract_map_loot_containers_from_packages(
+            &install.cooked,
+            &pkg_paths,
+        );
+        let mut regs = if !placements.is_empty() {
+            ow_host::interact::LootContainerRegistry::from_placements(placements)
+        } else {
+            map_pkg
+                .as_deref()
+                .map(ow_host::interact::LootContainerRegistry::extract_from_package)
+                .unwrap_or_default()
+        };
         let extracted_count = regs.len();
         if regs.is_empty() {
             let spawn_pos_f32 = [

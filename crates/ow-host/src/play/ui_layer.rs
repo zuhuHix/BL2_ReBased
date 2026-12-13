@@ -13,7 +13,7 @@ use std::rc::Rc;
 use ow_assets::mission_log::MissionLogBundle;
 use ow_assets::skill_tree::{SkillTreeBundle, VaultHunterId};
 use ow_assets::swf_movie::{
-    FastTravelSwfBundle, HudSwfBundle, PauseMenuSwfBundle, StatusMenuSwfBundle,
+    FastTravelSwfBundle, HudSwfBundle, PauseMenuSwfBundle, ScopeSwfBundle, StatusMenuSwfBundle,
     VendingMachineSwfBundle,
 };
 use ow_assets::tactical_map::TacticalMapBundle;
@@ -35,8 +35,8 @@ use crate::fast_travel_movie::{
     FastTravelClickTarget, FastTravelMenuState,
 };
 use crate::hud_movie::{
-    Bl2HudDriver, Bl2HudSkillClassOverlay, Bl2HudState, HUD_PREWARM_FRAMES, HudVaultHunterIcon,
-    MissionTrackerState, UsePromptState, bar_frame_down, xp_frame,
+    Bl2HudDriver, Bl2HudSkillClassOverlay, Bl2HudState, HUD_PREWARM_FRAMES, HudGroundLootCardView,
+    HudVaultHunterIcon, MissionTrackerState, UsePromptState, bar_frame_down, xp_frame,
 };
 use crate::inventory::{InventoryAmmoView, InventoryOverlayView, InventoryPanelFocus};
 use crate::inventory_movie::{
@@ -49,6 +49,7 @@ use crate::map_movie::{Bl2MapDriver, MAP_PREWARM_FRAMES, MapHitTarget, MapMovieM
 use crate::missions_movie::{
     Bl2MissionsDriver, MISSION_DESC_SCROLL_STEP, MISSIONS_PREWARM_FRAMES, MissionsHitTarget,
 };
+use crate::overlay::{Bl2ScopeMovieDriver, ScopeOverlayState};
 use crate::pause_movie::{
     Bl2PauseMovieDriver, FrontEndMenuAction, FrontEndMenuState, PAUSE_STAGE_HEIGHT,
     PAUSE_STAGE_WIDTH, PauseMenuState,
@@ -568,12 +569,13 @@ struct DiscreteHudKey {
     skill_class_buff_count: usize,
     skill_class_shield_break: bool,
     hide_hip_crosshair: bool,
+    ground_loot_card_title: Option<String>,
 }
 
 impl DiscreteHudKey {
     #[cfg(test)]
     fn from_state(state: &Bl2HudState, hud: Option<&HudSnapshot>) -> Self {
-        Self::from_state_with_overlay(state, hud, None, false)
+        Self::from_state_with_overlay(state, hud, None, false, None)
     }
 
     fn from_state_with_overlay(
@@ -581,6 +583,7 @@ impl DiscreteHudKey {
         hud: Option<&HudSnapshot>,
         overlay: Option<&Bl2HudSkillClassOverlay>,
         hide_hip_crosshair: bool,
+        ground_loot_card: Option<&HudGroundLootCardView>,
     ) -> Self {
         let hp_fill = if state.max_health.is_finite() && state.max_health > 0.0 {
             state.health / state.max_health
@@ -645,6 +648,7 @@ impl DiscreteHudKey {
             skill_class_buff_count: overlay.map_or(0, |o| o.active_buffs.len().min(5)),
             skill_class_shield_break: overlay.is_some_and(|o| o.shield_breaking_pulse),
             hide_hip_crosshair,
+            ground_loot_card_title: ground_loot_card.map(|c| c.title.clone()),
         }
     }
 }
@@ -957,6 +961,7 @@ pub struct WindowedUiLayer {
     pending_bl2_hud: Option<PendingBl2Hud>,
     bl2_hud: Option<Bl2HudDriver>,
     hud_skill_class_overlay: Option<Bl2HudSkillClassOverlay>,
+    hud_ground_loot_card: Option<HudGroundLootCardView>,
     selected_vault_hunter: VaultHunterId,
     cooked_dir: Option<PathBuf>,
     status_swf_bytes: Option<Vec<u8>>,
@@ -1015,6 +1020,12 @@ pub struct WindowedUiLayer {
     fast_travel_boot_failed: bool,
     cached_fast_travel_layer: Option<CachedLayerEntry>,
     fast_travel_last_size: (u32, u32),
+    pending_bl2_scope: Option<ScopeSwfBundle>,
+    bl2_scope: Option<Bl2ScopeMovieDriver>,
+    scope_movie: Option<MovieHandle>,
+    scope_boot_failed: bool,
+    cached_scope_layer: Option<CachedLayerEntry>,
+    scope_last_size: (u32, u32),
     last_inventory_open: bool,
     inventory_hover_gen: u64,
     status_tabs: StatusMenuTabState,
@@ -1045,6 +1056,7 @@ impl WindowedUiLayer {
             pending_bl2_hud: None,
             bl2_hud: None,
             hud_skill_class_overlay: None,
+            hud_ground_loot_card: None,
             selected_vault_hunter: VaultHunterId::Siren,
             cooked_dir: None,
             status_swf_bytes: None,
@@ -1103,6 +1115,12 @@ impl WindowedUiLayer {
             fast_travel_boot_failed: false,
             cached_fast_travel_layer: None,
             fast_travel_last_size: DEFAULT_VIEWPORT_SIZE,
+            pending_bl2_scope: None,
+            bl2_scope: None,
+            scope_movie: None,
+            scope_boot_failed: false,
+            cached_scope_layer: None,
+            scope_last_size: DEFAULT_VIEWPORT_SIZE,
             last_inventory_open: false,
             inventory_hover_gen: 0,
             status_tabs: StatusMenuTabState::default(),
@@ -1164,6 +1182,45 @@ impl WindowedUiLayer {
     pub fn with_cooked_dir(mut self, cooked: PathBuf) -> Self {
         self.cooked_dir = Some(cooked);
         self
+    }
+
+    /// Updates the ground-loot comparison item card synchronized onto [`Bl2HudDriver`]
+    /// (`UI_HUD.HUD` `p1.outerequip.equipcard`; lane WFG-INT / WF5; AI-assisted
+    /// (Antigravity / Gemini 4 Neon); **UNVERIFIED** live).
+    pub fn set_hud_ground_loot_card(&mut self, card: Option<HudGroundLootCardView>) {
+        if self.hud_ground_loot_card != card {
+            if let Some(driver) = self.bl2_hud.as_mut() {
+                driver.sync_ground_loot_card(card.as_ref());
+            }
+            self.hud_ground_loot_card = card;
+            self.hud_cache.cadence.invalidate();
+        }
+    }
+
+    /// Queues a native BL2 `UI_Scopes.Scopes` [`ScopeSwfBundle`] for strictly lazy first-ADS load
+    /// (zero startup or hip-fire overhead; lane WFG-INT / WF1; AI-assisted (Antigravity / Gemini 4 Neon)).
+    pub fn queue_bl2_scope_bundle(&mut self, bundle: ScopeSwfBundle) {
+        self.pending_bl2_scope = Some(bundle);
+        self.scope_boot_failed = false;
+    }
+
+    /// Builder attaching a native BL2 `UI_Scopes.Scopes` [`ScopeSwfBundle`] for lazy scoped ADS rendering.
+    pub fn with_bl2_scope(mut self, bundle: ScopeSwfBundle) -> Self {
+        self.queue_bl2_scope_bundle(bundle);
+        self
+    }
+
+    /// True when a native BL2 `UI_Scopes.Scopes` bundle is queued or loaded.
+    pub fn has_bl2_scope(&self) -> bool {
+        self.pending_bl2_scope.is_some() || self.bl2_scope.is_some()
+    }
+
+    /// True when the native BL2 `UI_Scopes.Scopes` driver has booted and cached a scope texture.
+    pub fn is_bl2_scope_ready(&self) -> bool {
+        self.bl2_scope
+            .as_ref()
+            .is_some_and(Bl2ScopeMovieDriver::is_booted)
+            && self.cached_scope_layer.is_some()
     }
 
     /// Updates the pending [`Bl2HudSkillClassOverlay`] applied onto [`Bl2HudDriver`] (6-Vault-Hunter
@@ -2612,6 +2669,7 @@ impl WindowedUiLayer {
             || Some(handle) == self.vendor_movie
             || Some(handle) == self.pause_movie
             || Some(handle) == self.fast_travel_movie
+            || Some(handle) == self.scope_movie
     }
 
     /// True when any gameplay HUD / non-modal UI movie is loaded or queued (ignoring dormant
@@ -2647,6 +2705,8 @@ impl WindowedUiLayer {
             || self.pause_movie.is_some()
             || self.pending_bl2_fast_travel.is_some()
             || self.fast_travel_movie.is_some()
+            || self.pending_bl2_scope.is_some()
+            || self.scope_movie.is_some()
     }
 
     pub fn watch_variable(&mut self, handle: MovieHandle, path: impl Into<String>) {
@@ -2676,6 +2736,7 @@ impl WindowedUiLayer {
         self.cached_vendor_layer = None;
         self.cached_pause_layer = None;
         self.cached_fast_travel_layer = None;
+        self.cached_scope_layer = None;
         self.prewarm_inventory_key = None;
         self.compositor = Some(UiCompositor::new(device, format));
         self.queue = Some(queue.clone());
@@ -2692,7 +2753,8 @@ impl WindowedUiLayer {
                 || self.pending_bl2_challenges.is_some()
                 || self.pending_bl2_vendor.is_some()
                 || self.pending_bl2_pause.is_some()
-                || self.pending_bl2_fast_travel.is_some())
+                || self.pending_bl2_fast_travel.is_some()
+                || self.pending_bl2_scope.is_some())
         {
             let instance = wgpu::Instance::new(
                 wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
@@ -3354,6 +3416,7 @@ impl WindowedUiLayer {
         let vendor_movie = self.vendor_movie;
         let pause_movie = self.pause_movie;
         let fast_travel_movie = self.fast_travel_movie;
+        let scope_movie = self.scope_movie;
         let is_any_status_movie = |h: MovieHandle| {
             Some(h) == inventory_movie
                 || Some(h) == skills_movie
@@ -3366,6 +3429,7 @@ impl WindowedUiLayer {
                 || Some(h) == vendor_movie
                 || Some(h) == pause_movie
                 || Some(h) == fast_travel_movie
+                || Some(h) == scope_movie
         };
 
         // Select ONLY the handles active for the current screen mode:
@@ -3463,8 +3527,9 @@ impl WindowedUiLayer {
         } else {
             let skill_ov = self.hud_skill_class_overlay.as_ref();
             let hide_xhair = self.hide_hip_crosshair;
+            let loot_card = self.hud_ground_loot_card.as_ref();
             Some(DiscreteUiKey::Hud(bl2_state.map(|state| {
-                DiscreteHudKey::from_state_with_overlay(state, hud, skill_ov, hide_xhair)
+                DiscreteHudKey::from_state_with_overlay(state, hud, skill_ov, hide_xhair, loot_card)
             })))
         };
 
@@ -3613,6 +3678,7 @@ impl WindowedUiLayer {
                 if let Some(ref ov) = self.hud_skill_class_overlay {
                     driver.apply_skill_class_state(ov);
                 }
+                driver.sync_ground_loot_card(self.hud_ground_loot_card.as_ref());
                 if let Err(e) = driver.sync_after_advance(player, state, advance_dt) {
                     self.last_error.get_or_insert_with(|| e.to_string());
                 }
@@ -4362,6 +4428,149 @@ impl WindowedUiLayer {
             let _ = compositor.update_tilt_uniform(queue, tilt, false);
         }
         let layer_ref = entry.bind_group_for(use_tilted);
+        compositor.encode_cached_layers(encoder, target, &[layer_ref]);
+        Ok(true)
+    }
+
+    /// Lazily loads, boots, syncs, and renders the native BL2 Scaleform magnifying scope movie
+    /// (`UI_Scopes/Scopes.swf`) onto an offscreen GPU texture with transparent center aperture
+    /// (lane WFG-INT / WF1; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** live).
+    pub fn render_scope(
+        &mut self,
+        device: &wgpu::Device,
+        size: (u32, u32),
+        state: &ScopeOverlayState,
+        weapon_family: WeaponFamily,
+        manufacturer: Option<&str>,
+    ) -> Result<bool, String> {
+        if self.scope_boot_failed || !state.alpha.is_finite() || state.alpha <= 0.01 || size.0 == 0 || size.1 == 0 {
+            return Ok(false);
+        }
+        if self.scope_movie.is_none() && self.bl2_scope.is_none() {
+            let (Some(player), Some(bundle)) = (self.player.as_mut(), self.pending_bl2_scope.take()) else {
+                return Ok(false);
+            };
+            match Bl2ScopeMovieDriver::load_bundle(player, &bundle) {
+                Ok(driver) => {
+                    let handle = driver.movie();
+                    let _ = player.resize(handle, size.0, size.1);
+                    self.scope_movie = Some(handle);
+                    self.bl2_scope = Some(driver);
+                    self.scope_last_size = size;
+                }
+                Err(e) => {
+                    self.scope_boot_failed = true;
+                    self.last_error = Some(format!("loading native BL2 UI_Scopes.Scopes: {e}"));
+                    return Ok(false);
+                }
+            }
+        }
+        let (Some(compositor), Some(player), Some(driver)) = (
+            self.compositor.as_ref(),
+            self.player.as_mut(),
+            self.bl2_scope.as_mut(),
+        ) else {
+            return Ok(false);
+        };
+        if !player.is_wgpu() {
+            return Ok(false);
+        }
+        let handle = driver.movie();
+        if !player.is_loaded(handle) {
+            return Ok(false);
+        }
+        if self.scope_last_size != size {
+            self.cached_scope_layer = None;
+            if let Err(e) = player.resize(handle, size.0, size.1) {
+                self.last_error = Some(e.to_string());
+                return Ok(false);
+            }
+            self.scope_last_size = size;
+        }
+        if !driver.is_booted()
+            && let Err(e) = driver.boot(player)
+        {
+            self.scope_boot_failed = true;
+            self.last_error = Some(format!("booting native BL2 UI_Scopes.Scopes: {e}"));
+            let _ = player.close(handle, true);
+            self.scope_movie = None;
+            self.bl2_scope = None;
+            self.cached_scope_layer = None;
+            return Ok(false);
+        }
+        let synced = match driver.sync_overlay_state(player, state, weapon_family, manufacturer) {
+            Ok(changed) => changed,
+            Err(e) => {
+                self.last_error = Some(format!("syncing native BL2 UI_Scopes.Scopes: {e}"));
+                return Ok(self.cached_scope_layer.is_some());
+            }
+        };
+        let needs_render =
+            synced || driver.needs_settle_frames() || self.cached_scope_layer.is_none();
+        if needs_render {
+            if let Err(e) = player.advance(handle, 1.0 / 24.0) {
+                self.last_error = Some(e.to_string());
+            }
+            let _ = driver.sync_overlay_state(player, state, weapon_family, manufacturer);
+            match player.render_to_texture_with_generation(handle) {
+                Ok((texture, texture_gen)) => {
+                    self.ruffle_renders_total = self.ruffle_renders_total.saturating_add(1);
+                    let entry = match self.cached_scope_layer.take() {
+                        Some(mut existing)
+                            if existing.handle == handle && existing.texture_gen == texture_gen =>
+                        {
+                            existing.tilt = None;
+                            existing.right_fade = false;
+                            existing
+                        }
+                        _ => {
+                            let tv = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                            let flat_bind_group = compositor.create_bind_group(device, &tv);
+                            let tilted_bind_group = compositor.create_tilted_bind_group(device, &tv);
+                            CachedLayerEntry {
+                                handle,
+                                texture_gen,
+                                flat_bind_group,
+                                tilted_bind_group,
+                                tilt: None,
+                                right_fade: false,
+                            }
+                        }
+                    };
+                    self.cached_scope_layer = Some(entry);
+                }
+                Err(e) => {
+                    self.last_error = Some(e.to_string());
+                }
+            }
+        }
+        Ok(self.cached_scope_layer.is_some())
+    }
+
+    /// Renders (or reuses cached) native Scaleform `UI_Scopes.Scopes` frame and composites it flat
+    /// over the 3D scene `target` (preserving transparent center aperture; lane WFG-INT / WF1;
+    /// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** live).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_scope(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        size: (u32, u32),
+        state: &ScopeOverlayState,
+        weapon_family: WeaponFamily,
+        manufacturer: Option<&str>,
+    ) -> Result<bool, String> {
+        if !self.render_scope(device, size, state, weapon_family, manufacturer)? {
+            return Ok(false);
+        }
+        let (Some(compositor), Some(entry)) = (
+            self.compositor.as_ref(),
+            self.cached_scope_layer.as_ref(),
+        ) else {
+            return Ok(false);
+        };
+        let layer_ref = entry.bind_group_for(false);
         compositor.encode_cached_layers(encoder, target, &[layer_ref]);
         Ok(true)
     }
