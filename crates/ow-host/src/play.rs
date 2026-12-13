@@ -11483,6 +11483,49 @@ enum RerezMayaState {
     Unavailable,
 }
 
+/// Material parameters for [`RerezMayaRenderer::load_with_style`] distinguishing the cyan
+/// New-U Re-Rez hologram (`hologram == true`) from the natural BL2 cel-shaded `Menumap` Front-End
+/// podium Maya (`hologram == false`; lane WE-POLISH; AI-assisted (Antigravity / Gemini 4 Neon);
+/// **UNVERIFIED** host presentation).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct MayaRendererStyle {
+    emissive_color: [f32; 3],
+    ink_strength: f32,
+    specular_intensity: f32,
+    specular_power: f32,
+    metallic: f32,
+    rim_strength: f32,
+}
+
+fn maya_renderer_style(hologram: bool) -> MayaRendererStyle {
+    if hologram {
+        MayaRendererStyle {
+            emissive_color: [0.06, 0.38, 0.58],
+            ink_strength: 0.62,
+            specular_intensity: 0.24,
+            specular_power: 24.0,
+            metallic: 0.12,
+            rim_strength: 0.85,
+        }
+    } else {
+        MayaRendererStyle {
+            emissive_color: [0.0, 0.0, 0.0],
+            ink_strength: 0.72,
+            specular_intensity: 0.18,
+            specular_power: 24.0,
+            metallic: 0.06,
+            rim_strength: 0.22,
+        }
+    }
+}
+
+/// Converts a UE3 pawn capsule center (`Pawn.Location` / `PlayerStandIn.Location`) to grounded
+/// world-space feet coordinates by subtracting Maya's 80 UU capsule half-height (`UNVERIFIED`
+/// host stand-in; matches `ow-assets/src/movement/mover.rs:90`).
+fn maya_grounded_feet_pos(capsule_center: [f32; 3]) -> [f32; 3] {
+    [capsule_center[0], capsule_center[1], capsule_center[2] - 80.0]
+}
+
 struct RerezMayaRenderer {
     state: RerezMayaState,
     ready_to_draw: bool,
@@ -11496,11 +11539,12 @@ impl RerezMayaRenderer {
         }
     }
 
-    fn load(
+    fn load_with_style(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         scene_format: wgpu::TextureFormat,
         cooked: &Path,
+        hologram: bool,
     ) -> Result<LoadedRerezMaya, String> {
         let siren_path = ow_core::install::resolve(cooked, crate::inventory_scene::SIREN_STREAMING_PACKAGE)
             .ok()
@@ -11535,22 +11579,23 @@ impl RerezMayaRenderer {
             .map_err(|e| format!("building Skel_SirenBody skeleton: {e}"))?;
         let body_normals = bind_normals(&body_native.mesh);
 
+        let style = maya_renderer_style(hologram);
         let shared = Arc::new(SkinnedSharedPipelines::new(device, scene_format));
         let make_specs = |count: usize, diffuse: Option<ow_assets::texture::GpuTexture>, normal: Option<ow_assets::texture::GpuTexture>| -> Vec<SkinnedMaterialSpec> {
             (0..count.max(1))
                 .map(|_| SkinnedMaterialSpec {
                     base: crate::anim::gpu::SkinnedMaterialInput {
                         color_fallback: crate::anim::gpu::SKIN_COLOR,
-                        emissive_color: [0.06, 0.38, 0.58],
+                        emissive_color: style.emissive_color,
                         ..crate::anim::gpu::SkinnedMaterialInput::default()
                     },
                     gpu_diffuse: diffuse.clone(),
                     gpu_normal: normal.clone(),
-                    ink_strength: 0.62,
-                    specular_intensity: 0.24,
-                    specular_power: 24.0,
-                    metallic: 0.12,
-                    rim_strength: 0.85,
+                    ink_strength: style.ink_strength,
+                    specular_intensity: style.specular_intensity,
+                    specular_power: style.specular_power,
+                    metallic: style.metallic,
+                    rim_strength: style.rim_strength,
                     ..SkinnedMaterialSpec::default()
                 })
                 .collect()
@@ -11599,7 +11644,27 @@ impl RerezMayaRenderer {
             Some(1024),
         )
         .map_err(|e| format!("uploading rerez Maya body: {e}"))?;
-        let body_pose = body_skeleton.bind_pose();
+        // For the natural `Menumap` podium (`hologram == false`), sample Maya's relaxed Siren idle
+        // pose from `MAYA_INVENTORY_POSE_CANDIDATES` so she stands naturally instead of T-posing,
+        // falling back cleanly to bind pose when no clip is available (`UNVERIFIED`).
+        let body_pose = if !hologram {
+            crate::inventory_scene::MAYA_INVENTORY_POSE_CANDIDATES
+                .iter()
+                .find_map(|&(set_path, seq_name)| {
+                    let anim_set = ow_assets::anim_seq::load_anim_set(&siren_pkg, set_path).ok()?;
+                    let seq_idx = anim_set
+                        .sequences
+                        .iter()
+                        .position(|s| s.name.eq_ignore_ascii_case(seq_name))?;
+                    let bound = anim_set.bind(seq_idx, &body_native.mesh).ok()?;
+                    body_skeleton
+                        .sample(&bound, 0.0, crate::anim::pose::Wrap::Loop)
+                        .ok()
+                })
+                .unwrap_or_else(|| body_skeleton.bind_pose())
+        } else {
+            body_skeleton.bind_pose()
+        };
         let body_palette: Vec<Mat4> = skin_matrices(&body_skeleton, &body_pose)
             .iter()
             .map(Affine::to_engine)
@@ -11627,7 +11692,13 @@ impl RerezMayaRenderer {
                     Some(1024),
                 )
                 .ok()?;
-                let head_pose = head_skel.bind_pose();
+                let head_pose = if !hologram {
+                    let bone_map =
+                        crate::inventory_scene::build_master_pose_map(&body_skeleton, &head_skel);
+                    crate::inventory_scene::evaluate_master_pose(&head_skel, &bone_map, &body_pose)
+                } else {
+                    head_skel.bind_pose()
+                };
                 let head_palette: Vec<Mat4> = skin_matrices(&head_skel, &head_pose)
                     .iter()
                     .map(Affine::to_engine)
@@ -11661,7 +11732,7 @@ impl RerezMayaRenderer {
         };
         if matches!(self.state, RerezMayaState::Uninitialized) {
             if let Some(dir) = cooked {
-                match Self::load(device, queue, scene_format, dir) {
+                match Self::load_with_style(device, queue, scene_format, dir, true) {
                     Ok(loaded) => self.state = RerezMayaState::Ready(Box::new(loaded)),
                     Err(_) => self.state = RerezMayaState::Unavailable,
                 }
@@ -11678,7 +11749,7 @@ impl RerezMayaRenderer {
         );
         // Maya's capsule half-height is 80 uu (`ow-assets/src/movement/mover.rs:90`); `Skel_SirenBody`
         // has feet at local Z = 0 facing +X.
-        let feet_pos = [vis.location[0], vis.location[1], vis.location[2] - 80.0];
+        let feet_pos = maya_grounded_feet_pos(vis.location);
         let Some(world_affine) = Placement::new(
             feet_pos,
             Rotator::new(0, yaw_ru, 0),
@@ -11711,10 +11782,11 @@ impl RerezMayaRenderer {
         self.ready_to_draw = true;
     }
 
-    /// Skins Maya's 3rd-person body + head directly at world-space `feet_pos` (local Z = 0, no
-    /// capsule half-height subtraction) facing `rotation.yaw` under natural scene `lighting`, used
-    /// for the live `Menumap.upk` Front-End podium (`PlayerStandIn`; lane WE-INT / WE3; AI-assisted
-    /// (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    /// Skins Maya's 3rd-person body + head at a `PlayerStandIn` capsule center `feet_pos` (subtracting
+    /// Maya's 80 UU capsule half-height so her boots ground cleanly on the Pandora dirt) facing
+    /// `rotation.yaw` under natural scene `lighting`, used for the live `Menumap.upk` Front-End
+    /// podium (`PlayerStandIn`; lane WE-INT / WE3 / WE-POLISH; AI-assisted (Antigravity / Gemini 4
+    /// Neon); **UNVERIFIED** host stand-in).
     #[allow(clippy::too_many_arguments)]
     fn prepare_at_feet(
         &mut self,
@@ -11727,6 +11799,7 @@ impl RerezMayaRenderer {
         cooked: Option<&Path>,
         feet_pos: [f32; 3],
         rotation: Rotator,
+        hologram: bool,
     ) {
         self.ready_to_draw = false;
         if !feet_pos.iter().all(|c| c.is_finite()) {
@@ -11734,7 +11807,7 @@ impl RerezMayaRenderer {
         }
         if matches!(self.state, RerezMayaState::Uninitialized) {
             if let Some(dir) = cooked {
-                match Self::load(device, queue, scene_format, dir) {
+                match Self::load_with_style(device, queue, scene_format, dir, hologram) {
                     Ok(loaded) => self.state = RerezMayaState::Ready(Box::new(loaded)),
                     Err(_) => self.state = RerezMayaState::Unavailable,
                 }
@@ -11746,8 +11819,9 @@ impl RerezMayaRenderer {
             return;
         };
         let yaw_ru = frame::normalize_axis(rotation.yaw);
+        let grounded_pos = maya_grounded_feet_pos(feet_pos);
         let Some(world_affine) = Placement::new(
-            feet_pos,
+            grounded_pos,
             Rotator::new(0, yaw_ru, 0),
             1.0,
             [1.0, 1.0, 1.0],
@@ -12993,8 +13067,10 @@ pub struct PlayDrawer {
     vendor_thumb_payload: Option<VendorThumbPayload>,
     /// Active in-world 3rd-person Maya materialization visual pose during `ReMaterializing` (Wave 2).
     rerez_visual: Option<RerezMayaVisual>,
-    /// Strictly lazy in-world 3rd-person Maya mesh renderer for `ReMaterializing` (Wave 2).
+    /// Strictly lazy in-world 3rd-person Maya mesh renderer for `ReMaterializing` (Wave 2; cyan hologram).
     rerez_maya: RerezMayaRenderer,
+    /// Strictly lazy natural cel-shaded 3rd-person Maya podium renderer for `Menumap.upk` (lane WE-POLISH).
+    podium_maya: RerezMayaRenderer,
     /// Active post-respawn `Reconstruction` cost notice fallback timer when native HUD is absent (Wave 2).
     active_respawn_notice: Option<(RespawnCostNotice, f32)>,
     /// Extracted `Startup.upk` Badass Rank / Challenges view cached for `WindowedUiLayer` sync (Wave 2).
@@ -13145,6 +13221,7 @@ impl PlayDrawer {
             vendor_thumb_payload: None,
             rerez_visual: None,
             rerez_maya: RerezMayaRenderer::new(),
+            podium_maya: RerezMayaRenderer::new(),
             active_respawn_notice: None,
             extracted_badass_rank_view: None,
             floating_damage: Vec::new(),
@@ -13910,6 +13987,7 @@ impl PlayDrawer {
         let rerez_visual = self.rerez_visual;
         let menu_podium_avatar = self.menu_podium_avatar;
         let rerez_maya = &mut self.rerez_maya;
+        let podium_maya = &mut self.podium_maya;
         let active_respawn_notice = self.active_respawn_notice.as_ref();
         let in_respawn_cinematic = self.down_phase == DownPhase::Respawning
             || rerez_visual.is_some()
@@ -13989,6 +14067,7 @@ impl PlayDrawer {
                         ambient_vfx,
                         pawns,
                         rerez_maya,
+                        podium_maya,
                         rerez_visual,
                         menu_podium_avatar,
                         cooked.as_deref(),
@@ -14685,6 +14764,7 @@ fn draw_world(
     ambient_vfx: Option<&AmbientVfxState>,
     pawns: &mut Option<PawnLayer>,
     rerez_maya: &mut RerezMayaRenderer,
+    podium_maya: &mut RerezMayaRenderer,
     rerez_visual: Option<RerezMayaVisual>,
     menu_podium_avatar: Option<([f32; 3], Rotator)>,
     cooked: Option<&Path>,
@@ -14704,8 +14784,10 @@ fn draw_world(
     let scene_fmt = renderer.scene_color_format();
     if rerez_visual.is_some() {
         rerez_maya.prepare(device, queue, encoder, scene_fmt, vp, lighting, cooked, rerez_visual);
+        podium_maya.ready_to_draw = false;
     } else if let Some((feet_pos, podium_rot)) = menu_podium_avatar {
-        rerez_maya.prepare_at_feet(
+        rerez_maya.ready_to_draw = false;
+        podium_maya.prepare_at_feet(
             device,
             queue,
             encoder,
@@ -14715,14 +14797,18 @@ fn draw_world(
             cooked,
             feet_pos,
             podium_rot,
+            false,
         );
     } else {
         rerez_maya.ready_to_draw = false;
+        podium_maya.ready_to_draw = false;
     }
     let draw_rerez = rerez_maya.ready_to_draw;
-    if pawns.is_some() || draw_vfx || draw_rerez {
+    let draw_podium = podium_maya.ready_to_draw;
+    if pawns.is_some() || draw_vfx || draw_rerez || draw_podium {
         let vfx_ref = vfx_renderer.as_ref();
         let rerez_ref: &RerezMayaRenderer = rerez_maya;
+        let podium_ref: &RerezMayaRenderer = podium_maya;
         renderer.encode_with_backdrop(
             device,
             queue,
@@ -14738,6 +14824,9 @@ fn draw_world(
                 }
                 if draw_rerez {
                     rerez_ref.draw(pass);
+                }
+                if draw_podium {
+                    podium_ref.draw(pass);
                 }
                 if draw_vfx && let Some(vfx) = vfx_ref {
                     vfx.draw(pass);
@@ -15562,6 +15651,7 @@ impl Drawer for PlayDrawer {
             self.ambient_vfx.as_ref(),
             &mut self.pawns,
             &mut self.rerez_maya,
+            &mut self.podium_maya,
             self.rerez_visual,
             self.menu_podium_avatar,
             self.cooked.as_deref(),
@@ -16907,5 +16997,26 @@ mod projectile_play_tests {
             assert_eq!(b.pose_state, PawnPoseState::Dead);
         }
         assert_eq!(received.borrow().len(), hits_at_death, "no hits delivered to dead VM enemy");
+    }
+
+    #[test]
+    fn we_polish_maya_podium_style_and_grounded_feet_separate_from_hologram() {
+        let holo = maya_renderer_style(true);
+        assert_eq!(holo.emissive_color, [0.06, 0.38, 0.58]);
+        assert!((holo.rim_strength - 0.85).abs() < 1e-6);
+
+        let natural = maya_renderer_style(false);
+        assert_eq!(natural.emissive_color, [0.0, 0.0, 0.0]);
+        assert!((natural.rim_strength - 0.22).abs() < 1e-6);
+        assert!((natural.ink_strength - 0.72).abs() < 1e-6);
+        assert!((natural.specular_intensity - 0.18).abs() < 1e-6);
+        assert!((natural.metallic - 0.06).abs() < 1e-6);
+
+        // UE3 PlayerStandIn / Pawn capsule center sits +80 UU above boots.
+        let grounded = maya_grounded_feet_pos([1000.0, 2000.0, 3080.0]);
+        assert_eq!(grounded, [1000.0, 2000.0, 3000.0]);
+
+        let renderer = RerezMayaRenderer::new();
+        assert!(!renderer.ready_to_draw);
     }
 }
