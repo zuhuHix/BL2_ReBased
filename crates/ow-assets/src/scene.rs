@@ -582,7 +582,7 @@ impl Scene {
             .holder
             .as_ref()
             .ok_or_else(|| TextureError::NotYet(no_holder("Texture")))?;
-        if !TEXTURE_CLASSES.contains(&texture.class.as_str()) {
+        if !is_texture_class(&texture.class) {
             return Err(TextureError::NotYet(texture_class_not_yet()));
         }
         read_texture(
@@ -962,6 +962,11 @@ impl std::error::Error for TextureError {}
 
 /// The texture classes `ow_assets::texture::read_texture` decodes.
 pub const TEXTURE_CLASSES: [&str; 2] = ["Engine.Texture2D", "Engine.TerrainWeightMapTexture"];
+
+/// Whether `cls` names a texture class `ow_assets::texture::read_texture` decodes (ASCII case-insensitive).
+pub fn is_texture_class(cls: &str) -> bool {
+    TEXTURE_CLASSES.iter().any(|c| c.eq_ignore_ascii_case(cls))
+}
 
 fn texture_class_not_yet() -> NotYet {
     NotYet::layer_absent(
@@ -1808,7 +1813,9 @@ impl Loader<'_> {
                     Err(_) => return,
                 },
             };
-            if class != "Engine.Texture2D" && class != "Engine.TextureCube" {
+            if !class.eq_ignore_ascii_case("Engine.Texture2D")
+                && !class.eq_ignore_ascii_case("Engine.TextureCube")
+            {
                 return;
             }
             let Ok(path) = full_path(pkg, index) else {
@@ -1842,7 +1849,7 @@ impl Loader<'_> {
             let class = self.class_path(class);
             let gap = if holder.is_none() {
                 Some(no_holder("Texture"))
-            } else if !TEXTURE_CLASSES.contains(&class.as_str()) {
+            } else if !is_texture_class(&class) {
                 Some(texture_class_not_yet())
             } else {
                 None
@@ -2239,3 +2246,22 @@ fn component_pose(space: &ObjectSpace, o: ObjRef) -> Result<ComponentPose, Strin
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod texture_class_tests {
+    use super::is_texture_class;
+
+    #[test]
+    fn is_texture_class_matches_ascii_case_insensitively() {
+        assert!(is_texture_class("Engine.Texture2D"));
+        assert!(is_texture_class("engine.Texture2D"));
+        assert!(is_texture_class("ENGINE.TEXTURE2D"));
+        assert!(is_texture_class("Engine.TerrainWeightMapTexture"));
+        assert!(is_texture_class("engine.TerrainWeightMapTexture"));
+        assert!(is_texture_class("engine.terrainweightmaptexture"));
+        assert!(!is_texture_class("Engine.TextureCube"));
+        assert!(!is_texture_class("engine.TextureCube"));
+        assert!(!is_texture_class("Texture2D"));
+        assert!(!is_texture_class(""));
+    }
+}

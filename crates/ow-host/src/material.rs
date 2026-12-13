@@ -1694,7 +1694,7 @@ impl MaterialLibrary {
                     let Ok(cls) = pkg.path_of(obj.class) else {
                         continue;
                     };
-                    if !scene::TEXTURE_CLASSES.contains(&cls.as_str()) {
+                    if !scene::is_texture_class(&cls) {
                         continue;
                     }
                     if let Ok(rel) = pkg.path_of(exp) {
@@ -1741,7 +1741,7 @@ impl MaterialLibrary {
             .get_layout(obj.class)
             .map(|l| l.path().as_str().to_string())
             .unwrap_or_default();
-        if !scene::TEXTURE_CLASSES.contains(&class.as_str()) {
+        if !scene::is_texture_class(&class) {
             return None;
         }
         let (package, export) = match obj.origin {
@@ -2984,13 +2984,13 @@ impl Reader<'_> {
             return None;
         }
         let tex_path = entry.diffuse_texture;
-        if self.texture_class(tex_path).as_deref() == Some("Engine.Texture2D") {
+        if is_texture2d_class(self.texture_class(tex_path).as_deref()) {
             return Some(tex_path.to_string());
         }
         let object = ObjectPath::parse(tex_path).ok()?;
         let found = self.defs.find(self.space, &object).ok()??;
         let (located_path, class, holder) = self.locate(found).ok()?;
-        if class != "Engine.Texture2D" {
+        if !class.eq_ignore_ascii_case("Engine.Texture2D") {
             return None;
         }
         if !self.scene.textures.contains_key(located_path.as_str())
@@ -3174,7 +3174,9 @@ impl Reader<'_> {
                 file: pkg.name.clone(),
                 export: index,
             });
-            if class != "Engine.Texture2D" && class != "Engine.TextureCube" {
+            if !class.eq_ignore_ascii_case("Engine.Texture2D")
+                && !class.eq_ignore_ascii_case("Engine.TextureCube")
+            {
                 // The tool refuses the whole list here ("not a supported texture").
                 info.cooked_textures.clear();
                 return Err(format!("cooked texture {path} is a {class}"));
@@ -3425,7 +3427,7 @@ pub fn decode_gpu_texture_capped(
     let cap = max_mip_dim.filter(|&d| d > 0);
     let texture = scene.textures.get(path).or_else(|| library.textures.get(path));
     if let Some(tex) = texture
-        && !scene::TEXTURE_CLASSES.contains(&tex.class.as_str())
+        && !scene::is_texture_class(&tex.class)
     {
         return Err(format!(
             "{path} is a {}, which ow-assets does not read",
@@ -3510,7 +3512,7 @@ pub fn decode_texture_capped(
         cache.record_miss();
     }
 
-    let class_ok = texture.is_none_or(|t| scene::TEXTURE_CLASSES.contains(&t.class.as_str()));
+    let class_ok = texture.is_none_or(|t| scene::is_texture_class(&t.class));
     let remaster_decoded = if class_ok {
         library
             .remaster_index(&scene.assets.tfc_root)
@@ -3539,7 +3541,7 @@ pub fn decode_texture_capped(
     } else if let Some(max_dim) = cap {
         let texture = texture
             .ok_or_else(|| format!("texture {path} is in neither the scene nor the library"))?;
-        if !scene::TEXTURE_CLASSES.contains(&texture.class.as_str()) {
+        if !scene::is_texture_class(&texture.class) {
             return Err(format!(
                 "{path} is a {}, which ow-assets does not read",
                 texture.class
@@ -3573,7 +3575,7 @@ pub fn decode_texture_capped(
             .textures
             .get(path)
             .ok_or_else(|| format!("texture {path} is in neither the scene nor the library"))?;
-        if !scene::TEXTURE_CLASSES.contains(&texture.class.as_str()) {
+        if !scene::is_texture_class(&texture.class) {
             return Err(format!(
                 "{path} is a {}, which ow-assets does not read",
                 texture.class
@@ -3923,6 +3925,11 @@ fn dedup_preserve_order<'a>(items: impl IntoIterator<Item = &'a str>) -> Vec<&'a
     out
 }
 
+/// Whether an optional class path names `Engine.Texture2D` (ASCII case-insensitive).
+fn is_texture2d_class(cls: Option<&str>) -> bool {
+    cls.is_some_and(|c| c.eq_ignore_ascii_case("Engine.Texture2D"))
+}
+
 /// Looks up a texture in `info.cooked_textures` matching `expected` (ignoring optional `<Pkg>:` prefix) whose class
 /// is `Engine.Texture2D`.
 fn find_cooked_texture<'a>(
@@ -3936,7 +3943,7 @@ fn find_cooked_texture<'a>(
         .map(String::as_str)
         .find(|t| {
             strip_package_prefix(t).eq_ignore_ascii_case(want)
-                && class_of(t).as_deref() == Some("Engine.Texture2D")
+                && is_texture2d_class(class_of(t).as_deref())
         })
 }
 
@@ -4039,7 +4046,7 @@ pub fn resolve_normal_candidates(
         info.cooked_textures
             .iter()
             .map(String::as_str)
-            .filter(|t| class_of(t).as_deref() == Some("Engine.Texture2D") && is_normal_name(t)),
+            .filter(|t| is_texture2d_class(class_of(t).as_deref()) && is_normal_name(t)),
     );
     // Prefer non-secondary normal maps, skipping stub placeholders.
     for &t in cooked_nrms
@@ -4093,7 +4100,7 @@ pub fn resolve_emissive_candidates(
             .iter()
             .map(String::as_str)
             .filter(|t| {
-                class_of(t).as_deref() == Some("Engine.Texture2D")
+                is_texture2d_class(class_of(t).as_deref())
                     && is_emissive_name(t)
                     && !is_stub_texture(t)
             }),
@@ -4218,7 +4225,7 @@ pub fn resolve_specular_candidates(
             .iter()
             .map(String::as_str)
             .filter(|t| {
-                class_of(t).as_deref() == Some("Engine.Texture2D")
+                is_texture2d_class(class_of(t).as_deref())
                     && is_specular_name(t)
                     && !is_stub_texture(t)
             }),
@@ -4412,7 +4419,7 @@ pub fn diffuse_source_for(
         .cooked_textures
         .iter()
         .map(String::as_str)
-        .filter(|t| class_of(t).as_deref() == Some("Engine.Texture2D"))
+        .filter(|t| is_texture2d_class(class_of(t).as_deref()))
         .collect();
     let named = dedup_preserve_order(planar.iter().copied().filter(|t| is_diffuse_name(t)));
     if let [only] = named.as_slice() {
@@ -4819,5 +4826,54 @@ mod decoded_cache_tests {
         assert!(cache.get_scoped(1, "Tex.B", Some(8)).is_none());
         assert!(cache.get_scoped(1, "Tex.A", None).is_some());
         assert!(cache.get_scoped(1, "Tex.C", Some(8)).is_some());
+    }
+
+    #[test]
+    fn cooked_texture_resolution_matches_lowercase_engine_texture2d() {
+        let mut info = MaterialInfo::empty();
+        info.blend = Blend::Opaque;
+        info.cooked_textures = vec![
+            "Synth.Tex_Dif".into(),
+            "Synth.Tex_Nrm".into(),
+            "Synth.Tex_Emis".into(),
+            "Synth.Tex_Spec".into(),
+            "Synth.Env_Cube".into(),
+        ];
+        let material = SceneMaterial {
+            class: "engine.Material".into(),
+            parent: None,
+            textures: Vec::new(),
+            two_sided: None,
+            status: scene::MaterialStatus::Read,
+        };
+        let class_of = |t: &str| -> Option<String> {
+            if t.ends_with("Cube") {
+                Some("engine.TextureCube".into())
+            } else {
+                Some("engine.Texture2D".into())
+            }
+        };
+
+        assert_eq!(
+            find_cooked_texture(&info, "Synth.Tex_Dif", &class_of),
+            Some("Synth.Tex_Dif")
+        );
+        assert_eq!(find_cooked_texture(&info, "Synth.Env_Cube", &class_of), None);
+        assert_eq!(
+            diffuse_source_for("Synth.Mat", &material, &info, &class_of),
+            DiffuseSource::CookedDif("Synth.Tex_Dif".into())
+        );
+        assert_eq!(
+            resolve_normal_candidates("Synth.Mat", &material, &info, &class_of),
+            vec!["Synth.Tex_Nrm".to_string()]
+        );
+        assert_eq!(
+            resolve_emissive_candidates("Synth.Mat", &material, &info, &class_of),
+            vec!["Synth.Tex_Emis".to_string()]
+        );
+        assert_eq!(
+            resolve_specular_candidates(&material, &info, &class_of),
+            vec!["Synth.Tex_Spec".to_string()]
+        );
     }
 }
