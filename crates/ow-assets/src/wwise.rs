@@ -1,6 +1,7 @@
 //! Clean-room Wwise `.pck` (`AKPK`) and `.bnk` (version 62) audio container reader.
 //!
-//! AI-assisted (Antigravity / Gemini 4 Neon). Lane `A1` (`lane/a1-wwise-audio-crates`).
+//! AI-assisted (Antigravity / Gemini 4 Neon). Lanes `A1` (`lane/a1-wwise-audio-crates`) and `WF3`
+//! (`lane/wf3-wwise-zone-music-and-npc-voice`).
 //!
 //! Pure Rust using only `std` and `ow-core` (zero third-party dependencies). Implements the fitted container
 //! layouts and structural oracles documented in `docs/verification/SLICE_AUDIO_CHAIN.md` and
@@ -104,6 +105,9 @@ const MAX_HIRC_DEPTH: usize = 16;
 
 /// Maximum child count accepted by the HIRC container child-list heuristic (UNVERIFIED bound).
 const MAX_CONTAINER_CHILDREN: usize = 512;
+
+/// Upper bound on candidate event names inspected in a single [`WwiseAudioStore::resolve_first_matching_event`] call.
+const MAX_CANDIDATE_EVENT_SCAN: usize = 256;
 
 /// Base-game `.pck` archive relative paths under `<cooked_dir>`, in deterministic load order.
 pub const BASE_PCK_PATHS: [&str; 4] = [
@@ -1016,6 +1020,28 @@ impl WwiseAudioStore {
         self.event_to_banks.len()
     }
 
+    /// Total number of `HIRC` Event entries summed across all indexed banks.
+    ///
+    /// Counts shared event IDs once per bank that defines them; see [`Self::event_count`] for distinct event IDs.
+    pub fn bank_event_count(&self) -> usize {
+        self.banks.iter().map(|indexed| indexed.bank.events.len()).sum()
+    }
+
+    /// Returns `true` if any indexed bank contains an `HIRC` Event matching `name` (hashed via [`fnv1_32`],
+    /// with the same case-insensitive `"Ak_"` prefix fallback as [`Self::resolve_event_sources_with_switches`]).
+    pub fn has_event_name(&self, name: &str) -> bool {
+        if name.is_empty() {
+            return false;
+        }
+        if self.event_to_banks.contains_key(&fnv1_32(name)) {
+            return true;
+        }
+        if name.len() > 3 && name.as_bytes()[..3].eq_ignore_ascii_case(b"ak_") {
+            return self.event_to_banks.contains_key(&fnv1_32(&name[3..]));
+        }
+        false
+    }
+
     /// Lists all named banks (`(bank_id, name)`) from `STID` chunks, sorted deterministically by name then ID.
     pub fn list_bank_names(&self) -> Vec<(u32, String)> {
         let mut out = Vec::new();
@@ -1097,6 +1123,26 @@ impl WwiseAudioStore {
         }
         if event_name.len() > 3 && event_name.as_bytes()[..3].eq_ignore_ascii_case(b"ak_") {
             return self.resolve_event_trace_by_id(fnv1_32(&event_name[3..]), preferred_switches);
+        }
+        None
+    }
+
+    /// Scans `candidates` in deterministic slice order (bounded to [`MAX_CANDIDATE_EVENT_SCAN`] entries), hashing
+    /// each name with [`fnv1_32`] (and `"Ak_"` prefix fallback) and returning the first candidate name and playable
+    /// [`WwiseSourceRef`] that resolves under `switches`.
+    pub fn resolve_first_matching_event<'a>(
+        &self,
+        candidates: &[&'a str],
+        switches: &[u32],
+    ) -> Option<(&'a str, WwiseSourceRef)> {
+        for &candidate in candidates.iter().take(MAX_CANDIDATE_EVENT_SCAN) {
+            if candidate.is_empty() {
+                continue;
+            }
+            let sources = self.resolve_event_sources_with_switches(candidate, switches);
+            if let Some(&first) = sources.first() {
+                return Some((candidate, first));
+            }
         }
         None
     }
@@ -1971,3 +2017,245 @@ fn extract_container_children(body: &[u8], self_id: u32, audio_node_ids: &DetSet
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::*;
+    use std::fs;
+
+    struct ScopedTempDir(PathBuf);
+
+    impl ScopedTempDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("ow-assets-wwise-wf3-{tag}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for ScopedTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn synth_chunk(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + payload.len());
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn synth_pcm_wem(sample_rate: u32, payload: &[u8]) -> Vec<u8> {
+        let mut fmt = Vec::new();
+        fmt.extend_from_slice(&1u16.to_le_bytes());
+        fmt.extend_from_slice(&1u16.to_le_bytes());
+        fmt.extend_from_slice(&sample_rate.to_le_bytes());
+        fmt.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        fmt.extend_from_slice(&2u16.to_le_bytes());
+        fmt.extend_from_slice(&16u16.to_le_bytes());
+        let mut wave = Vec::new();
+        wave.extend_from_slice(b"WAVE");
+        wave.extend_from_slice(&synth_chunk(b"fmt ", &fmt));
+        wave.extend_from_slice(&synth_chunk(b"data", payload));
+        let mut riff = Vec::new();
+        riff.extend_from_slice(b"RIFF");
+        riff.extend_from_slice(&(wave.len() as u32).to_le_bytes());
+        riff.extend_from_slice(&wave);
+        riff
+    }
+
+    fn synth_bank(bank_name: &str, events: &[(&str, u32)]) -> (u32, Vec<u8>) {
+        let bank_id = fnv1_32(bank_name);
+        let mut bkhd = Vec::new();
+        bkhd.extend_from_slice(&62u32.to_le_bytes());
+        bkhd.extend_from_slice(&bank_id.to_le_bytes());
+
+        let mut didx = Vec::new();
+        let mut data = Vec::new();
+        let mut hirc_body = Vec::new();
+        let mut hirc_count = 0u32;
+
+        for (idx, &(ev_name, source_id)) in events.iter().enumerate() {
+            let sound_id = 100u32 + idx as u32;
+            let action_id = 200u32 + idx as u32;
+            let wem = synth_pcm_wem(48_000, &[(idx as u8) + 1, 2, 3, 4]);
+            let offset = data.len() as u32;
+            data.extend_from_slice(&wem);
+
+            didx.extend_from_slice(&source_id.to_le_bytes());
+            didx.extend_from_slice(&offset.to_le_bytes());
+            didx.extend_from_slice(&(wem.len() as u32).to_le_bytes());
+
+            // Sound -> in-bank source_id
+            hirc_body.push(HIRC_SOUND);
+            hirc_body.extend_from_slice(&16u32.to_le_bytes());
+            hirc_body.extend_from_slice(&sound_id.to_le_bytes());
+            hirc_body.extend_from_slice(&0x0004_0001u32.to_le_bytes());
+            hirc_body.extend_from_slice(&0u32.to_le_bytes());
+            hirc_body.extend_from_slice(&source_id.to_le_bytes());
+
+            // Action (Play) -> sound_id
+            hirc_body.push(HIRC_ACTION);
+            hirc_body.extend_from_slice(&17u32.to_le_bytes());
+            hirc_body.extend_from_slice(&action_id.to_le_bytes());
+            hirc_body.extend_from_slice(&HIRC_ACTION_PLAY.to_le_bytes());
+            hirc_body.extend_from_slice(&sound_id.to_le_bytes());
+            hirc_body.extend_from_slice(&[0, 0, 4]);
+            hirc_body.extend_from_slice(&bank_id.to_le_bytes());
+
+            // Event -> [action_id]
+            hirc_body.push(HIRC_EVENT);
+            hirc_body.extend_from_slice(&12u32.to_le_bytes());
+            hirc_body.extend_from_slice(&fnv1_32(ev_name).to_le_bytes());
+            hirc_body.extend_from_slice(&1u32.to_le_bytes());
+            hirc_body.extend_from_slice(&action_id.to_le_bytes());
+
+            hirc_count += 3;
+        }
+
+        let mut hirc = Vec::with_capacity(4 + hirc_body.len());
+        hirc.extend_from_slice(&hirc_count.to_le_bytes());
+        hirc.extend_from_slice(&hirc_body);
+
+        let mut bnk = Vec::new();
+        bnk.extend_from_slice(&synth_chunk(b"BKHD", &bkhd));
+        bnk.extend_from_slice(&synth_chunk(b"DIDX", &didx));
+        bnk.extend_from_slice(&synth_chunk(b"DATA", &data));
+        bnk.extend_from_slice(&synth_chunk(b"HIRC", &hirc));
+        (bank_id, bnk)
+    }
+
+    fn synth_pck(banks: &[(u32, &[u8])]) -> Vec<u8> {
+        let lang_size = 4u32;
+        let bank_size = 4u32 + (banks.len() as u32) * 20;
+        let stream_size = 4u32;
+        let ext_size = 4u32;
+        let header_size = 20 + lang_size + bank_size + stream_size + ext_size;
+        let mut cursor = (8 + header_size) as usize;
+
+        let mut pck = Vec::new();
+        pck.extend_from_slice(b"AKPK");
+        pck.extend_from_slice(&header_size.to_le_bytes());
+        pck.extend_from_slice(&1u32.to_le_bytes());
+        pck.extend_from_slice(&lang_size.to_le_bytes());
+        pck.extend_from_slice(&bank_size.to_le_bytes());
+        pck.extend_from_slice(&stream_size.to_le_bytes());
+        pck.extend_from_slice(&ext_size.to_le_bytes());
+        pck.extend_from_slice(&0u32.to_le_bytes()); // lang count
+        pck.extend_from_slice(&(banks.len() as u32).to_le_bytes());
+        for &(bank_id, bytes) in banks {
+            pck.extend_from_slice(&bank_id.to_le_bytes());
+            pck.extend_from_slice(&1u32.to_le_bytes());
+            pck.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            pck.extend_from_slice(&(cursor as u32).to_le_bytes());
+            pck.extend_from_slice(&0u32.to_le_bytes());
+            cursor += bytes.len();
+        }
+        pck.extend_from_slice(&0u32.to_le_bytes()); // stream count
+        pck.extend_from_slice(&0u32.to_le_bytes()); // ext count
+        for &(_, bytes) in banks {
+            pck.extend_from_slice(bytes);
+        }
+        pck
+    }
+
+    #[test]
+    fn resolve_first_matching_event_preserves_deterministic_order_and_missing_fallback() {
+        let dir = ScopedTempDir::new("resolve-first");
+        let (bank_a_id, bank_a) = synth_bank(
+            "Synth_Music_Bank",
+            &[
+                ("Play_Music_Zone_A", 7101),
+                ("Play_Shared_Event", 7102),
+            ],
+        );
+        let (bank_b_id, bank_b) = synth_bank(
+            "Synth_Voice_Bank",
+            &[
+                ("Play_Voice_Npc_B", 7201),
+                ("Play_Shared_Event", 7202),
+            ],
+        );
+        let pck = synth_pck(&[(bank_a_id, &bank_a), (bank_b_id, &bank_b)]);
+        fs::write(dir.0.join("Audio_Banks.pck"), &pck).unwrap();
+
+        let store = WwiseAudioStore::open(&dir.0).unwrap();
+
+        // bank_event_count counts per-bank event entries (2 + 2 = 4), while event_count counts distinct IDs (3).
+        assert_eq!(store.bank_event_count(), 4);
+        assert_eq!(store.event_count(), 3);
+
+        // has_event_name supports exact, case-insensitive, and "Ak_"-prefixed names, rejecting missing/empty.
+        assert!(store.has_event_name("Play_Music_Zone_A"));
+        assert!(store.has_event_name("play_music_zone_a"));
+        assert!(store.has_event_name("Ak_Play_Music_Zone_A"));
+        assert!(store.has_event_name("ak_play_voice_npc_b"));
+        assert!(!store.has_event_name("Play_Does_Not_Exist"));
+        assert!(!store.has_event_name(""));
+
+        // Deterministic candidate order: skips missing/empty entries and returns the FIRST matching candidate.
+        let found = store
+            .resolve_first_matching_event(
+                &[
+                    "",
+                    "Ak_Play_Missing_First",
+                    "Ak_Play_Voice_Npc_B",
+                    "Ak_Play_Music_Zone_A",
+                ],
+                &[SWITCH_FIRST_PERSON],
+            )
+            .expect("should match Play_Voice_Npc_B first");
+        assert_eq!(found.0, "Ak_Play_Voice_Npc_B");
+        assert_eq!(
+            found.1,
+            WwiseSourceRef { bank_id: bank_b_id, source_id: 7201, in_bank: true }
+        );
+
+        // Reversing candidate order picks Play_Music_Zone_A first.
+        let reversed = store
+            .resolve_first_matching_event(
+                &["Ak_Play_Music_Zone_A", "Ak_Play_Voice_Npc_B"],
+                &[],
+            )
+            .expect("should match Play_Music_Zone_A first");
+        assert_eq!(reversed.0, "Ak_Play_Music_Zone_A");
+        assert_eq!(
+            reversed.1,
+            WwiseSourceRef { bank_id: bank_a_id, source_id: 7101, in_bank: true }
+        );
+
+        // Missing-event fallback returns None cleanly.
+        assert_eq!(
+            store.resolve_first_matching_event(&["Play_Missing_1", "Ak_Play_Missing_2"], &[]),
+            None
+        );
+        assert_eq!(store.resolve_first_matching_event(&[], &[]), None);
+    }
+
+    #[test]
+    fn resolve_first_matching_event_enforces_candidate_scan_bound() {
+        let dir = ScopedTempDir::new("scan-bound");
+        let (bank_id, bank) = synth_bank("Synth_Bound_Bank", &[("Play_Late_Candidate", 8101)]);
+        let pck = synth_pck(&[(bank_id, &bank)]);
+        fs::write(dir.0.join("Audio_Banks.pck"), &pck).unwrap();
+
+        let store = WwiseAudioStore::open(&dir.0).unwrap();
+
+        // Candidate placed beyond MAX_CANDIDATE_EVENT_SCAN is not scanned.
+        let mut over_bound = vec!["Play_Missing"; MAX_CANDIDATE_EVENT_SCAN + 1];
+        over_bound[MAX_CANDIDATE_EVENT_SCAN] = "Play_Late_Candidate";
+        assert_eq!(store.resolve_first_matching_event(&over_bound, &[]), None);
+
+        // Candidate at the last in-bound slot (MAX_CANDIDATE_EVENT_SCAN - 1) resolves cleanly.
+        let mut at_bound = vec!["Play_Missing"; MAX_CANDIDATE_EVENT_SCAN];
+        at_bound[MAX_CANDIDATE_EVENT_SCAN - 1] = "Play_Late_Candidate";
+        let hit = store
+            .resolve_first_matching_event(&at_bound, &[])
+            .expect("candidate within scan bound should resolve");
+        assert_eq!(hit.0, "Play_Late_Candidate");
+        assert_eq!(hit.1.source_id, 8101);
+    }
+}

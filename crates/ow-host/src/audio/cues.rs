@@ -2,8 +2,9 @@
 //!
 //! AI-assisted (Antigravity / Gemini 4 Neon). Lanes `A2` (`lane/a2-live-play-audio`), `F3`
 //! (`lane/f3-accurate-wwise-audio-attribution`), `WA2`
-//! (`lane/wa2-wwise-combat-shield-ffyl-and-spatial-audio`), and `WD8`
-//! (`lane/wd8-combat-surface-and-ambient-audio`).
+//! (`lane/wa2-wwise-combat-shield-ffyl-and-spatial-audio`), `WD8`
+//! (`lane/wd8-combat-surface-and-ambient-audio`), and `WF3`
+//! (`lane/wf3-wwise-zone-music-and-npc-voice`).
 //! Decisions:
 //! - `docs/decisions/2026-12/2026-12-08-14-live-play-audio-cues.md`
 //! - `docs/decisions/2026-12/2026-12-08-19-accurate-wwise-switch-and-weapon-audio-attribution.md`
@@ -32,6 +33,11 @@
 //!   - E-Tech weapon detection from `LoadoutHudView` (`title`/`weapon_type`/`rarity_name`) is a clean-room host
 //!     heuristic until live weapon-part barrel audio properties are read directly (**UNVERIFIED**).
 //!   - Random-container variation selection uses [`AudioEngine`]'s deterministic round-robin (**UNVERIFIED**).
+//!   - Zone music cues (`MenumapMusic`, `SanctuaryMusic`, `CombatMusic`), Sanctuary NPC voice cues
+//!     (`NpcVoiceMarcus`, `NpcVoiceMoxxi`, `NpcVoiceScooter`, `NpcVoiceClaptrap`, `NpcVoiceRoland`,
+//!     `NpcVoiceLilith`), scope zoom cues (`ScopeZoomIn`, `ScopeZoomOut`), [`ZoneMusicController`] crossfade
+//!     duration, and [`NpcVoiceDirector`] per-NPC cooldown / single-voice overlap timing are clean-room host
+//!     stand-ins (**UNVERIFIED** until confirmed against installed Wwise banks and the running game).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -39,7 +45,7 @@ use std::path::Path;
 use ow_assets::wwise::{
     SWITCH_FIRST_PERSON, SWITCH_PM_CONCRETE, SWITCH_PM_DIRT, SWITCH_PM_METAL_SOLID, SWITCH_PM_SNOW,
 };
-use ow_core::num::sqrt_f64;
+use ow_core::num::{cos_f64, sin_f64, sqrt_f64};
 
 use crate::anim::arms::ArmsAction;
 use crate::audio::{
@@ -53,6 +59,21 @@ use crate::sim::{LoadoutHudView, Snapshot, WorldAudioCue};
 
 /// Named looping voice tag used for Sanctuary's ambient bed inside [`crate::audio::AudioMixer`].
 pub const SANCTUARY_AMBIENCE_LOOP_TAG: &str = "sanctuary_ambience";
+
+/// Named looping voice tag used for zone music playback inside [`crate::audio::AudioMixer`] (**UNVERIFIED**).
+pub const ZONE_MUSIC_LOOP_TAG: &str = "zone_music";
+
+/// Default linear crossfade duration (seconds) for [`ZoneMusicController`] (**UNVERIFIED** host stand-in).
+pub const DEFAULT_ZONE_MUSIC_CROSSFADE_SECONDS: f32 = 1.5;
+
+/// Default per-NPC cooldown interval (seconds) for [`NpcVoiceDirector`] (**UNVERIFIED** host stand-in).
+pub const DEFAULT_NPC_VOICE_COOLDOWN_SECONDS: f64 = 12.0;
+
+/// Default single-voice non-overlapping guard duration (seconds) for [`NpcVoiceDirector`] (**UNVERIFIED** host stand-in).
+pub const DEFAULT_NPC_VOICE_DURATION_SECONDS: f64 = 4.0;
+
+/// Maximum audible range (Unreal Units) for spatialized NPC voice lines (**UNVERIFIED** host stand-in).
+pub const NPC_VOICE_MAX_DISTANCE_UU: f32 = 2_400.0;
 
 /// Host stand-in footstep stride interval in seconds (**UNVERIFIED** in the running game).
 pub const FOOTSTEP_STRIDE_SECONDS: f32 = 0.42;
@@ -137,6 +158,17 @@ pub enum PlayAudioCue {
     FootstepSnow,
     FootstepMetal,
     FootstepDirt,
+    MenumapMusic,
+    SanctuaryMusic,
+    CombatMusic,
+    NpcVoiceMarcus,
+    NpcVoiceMoxxi,
+    NpcVoiceScooter,
+    NpcVoiceClaptrap,
+    NpcVoiceRoland,
+    NpcVoiceLilith,
+    ScopeZoomIn,
+    ScopeZoomOut,
 }
 
 impl PlayAudioCue {
@@ -203,7 +235,39 @@ impl PlayAudioCue {
         PlayAudioCue::FootstepSnow,
         PlayAudioCue::FootstepMetal,
         PlayAudioCue::FootstepDirt,
+        PlayAudioCue::MenumapMusic,
+        PlayAudioCue::SanctuaryMusic,
+        PlayAudioCue::CombatMusic,
+        PlayAudioCue::NpcVoiceMarcus,
+        PlayAudioCue::NpcVoiceMoxxi,
+        PlayAudioCue::NpcVoiceScooter,
+        PlayAudioCue::NpcVoiceClaptrap,
+        PlayAudioCue::NpcVoiceRoland,
+        PlayAudioCue::NpcVoiceLilith,
+        PlayAudioCue::ScopeZoomIn,
+        PlayAudioCue::ScopeZoomOut,
     ];
+
+    /// Returns `true` if this cue is a Sanctuary NPC voice bark cue (`NpcVoice*`).
+    pub const fn is_npc_voice(self) -> bool {
+        matches!(
+            self,
+            PlayAudioCue::NpcVoiceMarcus
+                | PlayAudioCue::NpcVoiceMoxxi
+                | PlayAudioCue::NpcVoiceScooter
+                | PlayAudioCue::NpcVoiceClaptrap
+                | PlayAudioCue::NpcVoiceRoland
+                | PlayAudioCue::NpcVoiceLilith
+        )
+    }
+
+    /// Returns `true` if this cue is a zone music track cue (`MenumapMusic`, `SanctuaryMusic`, `CombatMusic`).
+    pub const fn is_zone_music(self) -> bool {
+        matches!(
+            self,
+            PlayAudioCue::MenumapMusic | PlayAudioCue::SanctuaryMusic | PlayAudioCue::CombatMusic
+        )
+    }
 
     /// Maps a [`WeaponFamily`] to its corresponding weapon-fire cue.
     pub const fn weapon_fire(family: WeaponFamily) -> Self {
@@ -281,6 +345,17 @@ impl PlayAudioCue {
             PlayAudioCue::FootstepSnow => "footstep_snow",
             PlayAudioCue::FootstepMetal => "footstep_metal",
             PlayAudioCue::FootstepDirt => "footstep_dirt",
+            PlayAudioCue::MenumapMusic => "menumap_music",
+            PlayAudioCue::SanctuaryMusic => "sanctuary_music",
+            PlayAudioCue::CombatMusic => "combat_music",
+            PlayAudioCue::NpcVoiceMarcus => "npc_voice_marcus",
+            PlayAudioCue::NpcVoiceMoxxi => "npc_voice_moxxi",
+            PlayAudioCue::NpcVoiceScooter => "npc_voice_scooter",
+            PlayAudioCue::NpcVoiceClaptrap => "npc_voice_claptrap",
+            PlayAudioCue::NpcVoiceRoland => "npc_voice_roland",
+            PlayAudioCue::NpcVoiceLilith => "npc_voice_lilith",
+            PlayAudioCue::ScopeZoomIn => "scope_zoom_in",
+            PlayAudioCue::ScopeZoomOut => "scope_zoom_out",
         }
     }
 }
@@ -587,6 +662,74 @@ pub const fn cue_candidates(cue: PlayAudioCue) -> &'static [&'static str] {
             "Ak_Play_Fs_Walk",
             "Ak_Play_Fs_Run",
         ],
+        // WF3 zone music, Sanctuary NPC voice, and scope zoom candidates (UNVERIFIED until confirmed against
+        // installed Wwise banks; `Ak_Play_Music_Act1_Sanctuary` and Marcus `VOCT`/`VOSQ` names are cited in
+        // `docs/verification/SLICE_AUDIO_CHAIN.md`).
+        PlayAudioCue::MenumapMusic => &[
+            "Ak_Play_Music_FrontEnd",
+            "Ak_Play_Music_MainMenu",
+            "Ak_Play_Music_Menu",
+            "Ak_Play_Music_Act1_Sanctuary",
+        ],
+        PlayAudioCue::SanctuaryMusic => &[
+            "Ak_Play_Music_Act1_Sanctuary",
+            "Ak_Play_Music_Sanctuary",
+            "Ak_Play_Music_Sanctuary_Amb",
+            "Ak_Play_map_Sanctuary_Wind_Soft_01_lp",
+        ],
+        PlayAudioCue::CombatMusic => &[
+            "Ak_Play_Music_Combat",
+            "Ak_Play_Music_Act1_Combat",
+            "Ak_Play_Music_Bandit_Combat",
+            "Ak_Play_Music_Sanctuary_Combat",
+        ],
+        PlayAudioCue::NpcVoiceMarcus => &[
+            "Ak_Play_VOCT_Marcus_Quest_New",
+            "Ak_Play_VOCT_Marcus_Quest_During",
+            "Ak_Play_VOCT_Marcus_Quest_No_New",
+            "Ak_Play_VOCT_Marcus_Quest_UI_Idle",
+            "Ak_Play_VOSQ_RockPaperGeno_01_EchoX_Marcus",
+        ],
+        PlayAudioCue::NpcVoiceMoxxi => &[
+            "Ak_Play_VOCT_Moxxi_Quest_New",
+            "Ak_Play_VOCT_Moxxi_Quest_During",
+            "Ak_Play_VOCT_Moxxi_Quest_No_New",
+            "Ak_Play_VOCT_Moxxi_Idle",
+        ],
+        PlayAudioCue::NpcVoiceScooter => &[
+            "Ak_Play_VOCT_Scooter_Quest_New",
+            "Ak_Play_VOCT_Scooter_Quest_During",
+            "Ak_Play_VOCT_Scooter_Quest_No_New",
+            "Ak_Play_VOCT_Scooter_Idle",
+        ],
+        PlayAudioCue::NpcVoiceClaptrap => &[
+            "Ak_Play_VOCT_Claptrap_Quest_New",
+            "Ak_Play_VOCT_Claptrap_Quest_During",
+            "Ak_Play_VOCT_Claptrap_Quest_No_New",
+            "Ak_Play_VOCT_Claptrap_Idle",
+        ],
+        PlayAudioCue::NpcVoiceRoland => &[
+            "Ak_Play_VOCT_Roland_Quest_New",
+            "Ak_Play_VOCT_Roland_Quest_During",
+            "Ak_Play_VOCT_Roland_Quest_No_New",
+            "Ak_Play_VOCT_Roland_Idle",
+        ],
+        PlayAudioCue::NpcVoiceLilith => &[
+            "Ak_Play_VOCT_Lilith_Quest_New",
+            "Ak_Play_VOCT_Lilith_Quest_During",
+            "Ak_Play_VOCT_Lilith_Quest_No_New",
+            "Ak_Play_VOCT_Lilith_Idle",
+        ],
+        PlayAudioCue::ScopeZoomIn => &[
+            "Ak_Play_Wep_Scope_Zoom_In",
+            "Ak_Play_Fol_Player_Zoom_In",
+            "Ak_Play_Fol_Player_Weapon_Up",
+        ],
+        PlayAudioCue::ScopeZoomOut => &[
+            "Ak_Play_Wep_Scope_Zoom_Out",
+            "Ak_Play_Fol_Player_Zoom_Out",
+            "Ak_Play_UI_Generic_InGame_Movement",
+        ],
     }
 }
 
@@ -657,6 +800,18 @@ pub const fn cue_default_gain(cue: PlayAudioCue) -> f32 {
         PlayAudioCue::FootstepSnow => 0.24,
         PlayAudioCue::FootstepMetal => 0.24,
         PlayAudioCue::FootstepDirt => 0.22,
+        // WF3 zone music, Sanctuary NPC voice, and scope zoom stand-in gains (UNVERIFIED).
+        PlayAudioCue::MenumapMusic => 0.28,
+        PlayAudioCue::SanctuaryMusic => 0.24,
+        PlayAudioCue::CombatMusic => 0.30,
+        PlayAudioCue::NpcVoiceMarcus => 0.60,
+        PlayAudioCue::NpcVoiceMoxxi => 0.60,
+        PlayAudioCue::NpcVoiceScooter => 0.60,
+        PlayAudioCue::NpcVoiceClaptrap => 0.60,
+        PlayAudioCue::NpcVoiceRoland => 0.60,
+        PlayAudioCue::NpcVoiceLilith => 0.60,
+        PlayAudioCue::ScopeZoomIn => 0.36,
+        PlayAudioCue::ScopeZoomOut => 0.34,
     }
 }
 
@@ -674,6 +829,18 @@ pub const fn cue_switches(cue: PlayAudioCue) -> &'static [u32] {
         PlayAudioCue::FootstepSnow => &[SWITCH_FIRST_PERSON, SWITCH_PM_SNOW],
         PlayAudioCue::FootstepMetal => &[SWITCH_FIRST_PERSON, SWITCH_PM_METAL_SOLID],
         PlayAudioCue::FootstepDirt => &[SWITCH_FIRST_PERSON, SWITCH_PM_DIRT],
+        // Zone music and NPC voice lines are not FirstPerson player foley (UNVERIFIED until confirmed in Wwise banks).
+        PlayAudioCue::MenumapMusic
+        | PlayAudioCue::SanctuaryMusic
+        | PlayAudioCue::CombatMusic
+        | PlayAudioCue::NpcVoiceMarcus
+        | PlayAudioCue::NpcVoiceMoxxi
+        | PlayAudioCue::NpcVoiceScooter
+        | PlayAudioCue::NpcVoiceClaptrap
+        | PlayAudioCue::NpcVoiceRoland
+        | PlayAudioCue::NpcVoiceLilith => &[],
+        // Scope zoom SFX follow FirstPerson player weapon foley (UNVERIFIED).
+        PlayAudioCue::ScopeZoomIn | PlayAudioCue::ScopeZoomOut => &[SWITCH_FIRST_PERSON],
         _ => &[SWITCH_FIRST_PERSON],
     }
 }
@@ -1075,6 +1242,362 @@ pub struct AudioBridgeStats {
     pub total_triggered: u64,
 }
 
+/// High-level zone music bed managed by [`ZoneMusicController`] (**UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum ZoneMusicTrack {
+    #[default]
+    None,
+    Menumap,
+    Sanctuary,
+    Combat,
+}
+
+impl ZoneMusicTrack {
+    /// Maps this music track to its corresponding [`PlayAudioCue`], or `None` for silence.
+    pub const fn cue(self) -> Option<PlayAudioCue> {
+        match self {
+            Self::None => None,
+            Self::Menumap => Some(PlayAudioCue::MenumapMusic),
+            Self::Sanctuary => Some(PlayAudioCue::SanctuaryMusic),
+            Self::Combat => Some(PlayAudioCue::CombatMusic),
+        }
+    }
+
+    /// Concise diagnostic label for this zone music track.
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Menumap => "menumap",
+            Self::Sanctuary => "sanctuary",
+            Self::Combat => "combat",
+        }
+    }
+}
+
+/// Mixer action produced by [`ZoneMusicController::update`] (**UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ZoneMusicAction {
+    /// No mixer change required this tick.
+    None,
+    /// Start playing `track` (after switching from `None` or fading out another track) at normalized `gain` (`0.0..=1.0`).
+    Start { track: ZoneMusicTrack, gain: f32 },
+    /// Update the currently active `track`'s normalized crossfade `gain` (`0.0..=1.0`) without restarting playback.
+    SetGain { track: ZoneMusicTrack, gain: f32 },
+    /// Stop zone music playback after fading out to [`ZoneMusicTrack::None`].
+    Stop,
+}
+
+/// Deterministic, NaN-safe zone music crossfade state machine (**UNVERIFIED** host timing).
+///
+/// Tracks `active_track`, `desired_track`, and a normalized linear crossfade gain in `0.0..=1.0`.
+/// Requesting the already-desired track is a no-op so active music never suffers duplicate restarts.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ZoneMusicController {
+    active_track: ZoneMusicTrack,
+    desired_track: ZoneMusicTrack,
+    crossfade_gain: f32,
+    crossfade_seconds: f32,
+}
+
+impl Default for ZoneMusicController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ZoneMusicController {
+    /// Creates a silent [`ZoneMusicController`] with [`DEFAULT_ZONE_MUSIC_CROSSFADE_SECONDS`].
+    pub const fn new() -> Self {
+        Self {
+            active_track: ZoneMusicTrack::None,
+            desired_track: ZoneMusicTrack::None,
+            crossfade_gain: 0.0,
+            crossfade_seconds: DEFAULT_ZONE_MUSIC_CROSSFADE_SECONDS,
+        }
+    }
+
+    /// Creates a silent [`ZoneMusicController`] with an explicit crossfade duration (seconds).
+    ///
+    /// Non-finite values fall back to [`DEFAULT_ZONE_MUSIC_CROSSFADE_SECONDS`]; negative values clamp to `0.0`.
+    pub fn with_crossfade_seconds(seconds: f32) -> Self {
+        let sanitized = if seconds.is_finite() {
+            seconds.max(0.0)
+        } else {
+            DEFAULT_ZONE_MUSIC_CROSSFADE_SECONDS
+        };
+        Self {
+            active_track: ZoneMusicTrack::None,
+            desired_track: ZoneMusicTrack::None,
+            crossfade_gain: 0.0,
+            crossfade_seconds: sanitized,
+        }
+    }
+
+    /// Currently active (sounding or fading) music track.
+    pub const fn active_track(&self) -> ZoneMusicTrack {
+        self.active_track
+    }
+
+    /// Target music track requested by the caller.
+    pub const fn desired_track(&self) -> ZoneMusicTrack {
+        self.desired_track
+    }
+
+    /// Current normalized crossfade gain, always finite and clamped to `0.0..=1.0`.
+    pub const fn crossfade_gain(&self) -> f32 {
+        self.crossfade_gain
+    }
+
+    /// Configured crossfade ramp duration in seconds.
+    pub const fn crossfade_seconds(&self) -> f32 {
+        self.crossfade_seconds
+    }
+
+    /// Requests a transition to `track`.
+    ///
+    /// Returns `false` (no-op, zero duplicate restart) when `track` is already the desired track.
+    /// When nothing is currently audible (`active_track == None` or `crossfade_gain <= 0.0`), adopts `track`
+    /// immediately as `active_track` so fade-in begins without a silent fade-out delay.
+    pub fn set_desired_track(&mut self, track: ZoneMusicTrack) -> bool {
+        if !self.crossfade_gain.is_finite() {
+            self.crossfade_gain = 0.0;
+        } else {
+            self.crossfade_gain = self.crossfade_gain.clamp(0.0, 1.0);
+        }
+        if self.desired_track == track {
+            return false;
+        }
+        self.desired_track = track;
+        if self.active_track == ZoneMusicTrack::None || self.crossfade_gain <= 0.0 {
+            self.active_track = track;
+            self.crossfade_gain = if track != ZoneMusicTrack::None && self.crossfade_seconds <= 1e-6 {
+                1.0
+            } else {
+                0.0
+            };
+        }
+        true
+    }
+
+    /// Advances the smooth crossfade envelope by `dt` seconds (**UNVERIFIED** linear ramp).
+    ///
+    /// Non-finite or non-positive `dt` values leave state unchanged and return [`ZoneMusicAction::None`].
+    pub fn update(&mut self, dt: f32) -> ZoneMusicAction {
+        if !self.crossfade_gain.is_finite() {
+            self.crossfade_gain = 0.0;
+        } else {
+            self.crossfade_gain = self.crossfade_gain.clamp(0.0, 1.0);
+        }
+        if !dt.is_finite() || dt <= 0.0 {
+            return ZoneMusicAction::None;
+        }
+
+        if self.crossfade_seconds <= 1e-6 {
+            if self.active_track != self.desired_track {
+                self.active_track = self.desired_track;
+                if self.active_track == ZoneMusicTrack::None {
+                    self.crossfade_gain = 0.0;
+                    return ZoneMusicAction::Stop;
+                }
+                self.crossfade_gain = 1.0;
+                return ZoneMusicAction::Start { track: self.active_track, gain: 1.0 };
+            }
+            if self.active_track != ZoneMusicTrack::None && self.crossfade_gain < 1.0 {
+                self.crossfade_gain = 1.0;
+                return ZoneMusicAction::SetGain { track: self.active_track, gain: 1.0 };
+            }
+            return ZoneMusicAction::None;
+        }
+
+        let fade_rate = 1.0 / self.crossfade_seconds;
+        let delta = (dt * fade_rate).max(0.0);
+        if !delta.is_finite() {
+            return ZoneMusicAction::None;
+        }
+
+        if self.active_track != self.desired_track {
+            if self.active_track == ZoneMusicTrack::None {
+                self.active_track = self.desired_track;
+                self.crossfade_gain = delta.clamp(0.0, 1.0);
+                return ZoneMusicAction::Start {
+                    track: self.active_track,
+                    gain: self.crossfade_gain,
+                };
+            }
+            if delta < self.crossfade_gain {
+                self.crossfade_gain = (self.crossfade_gain - delta).clamp(0.0, 1.0);
+                return ZoneMusicAction::SetGain {
+                    track: self.active_track,
+                    gain: self.crossfade_gain,
+                };
+            }
+            let leftover = (delta - self.crossfade_gain).clamp(0.0, 1.0);
+            self.active_track = self.desired_track;
+            if self.active_track == ZoneMusicTrack::None {
+                self.crossfade_gain = 0.0;
+                return ZoneMusicAction::Stop;
+            }
+            self.crossfade_gain = leftover;
+            return ZoneMusicAction::Start {
+                track: self.active_track,
+                gain: self.crossfade_gain,
+            };
+        }
+
+        if self.active_track == ZoneMusicTrack::None {
+            self.crossfade_gain = 0.0;
+            ZoneMusicAction::None
+        } else if self.crossfade_gain < 1.0 {
+            self.crossfade_gain = (self.crossfade_gain + delta).clamp(0.0, 1.0);
+            ZoneMusicAction::SetGain {
+                track: self.active_track,
+                gain: self.crossfade_gain,
+            }
+        } else {
+            ZoneMusicAction::None
+        }
+    }
+}
+
+/// Sanctuary NPC voice gating director (**UNVERIFIED** host timing).
+///
+/// Enforces two deterministic rules so Sanctuary NPCs never spam or talk over each other:
+/// 1. **Single-voice non-overlapping guard**: while any NPC voice is active (`now_s < voice_busy_until_s`),
+///    no other NPC voice may begin.
+/// 2. **Per-NPC cooldown gating**: each NPC cue must wait `cooldown_seconds` after its previous playback.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NpcVoiceDirector {
+    cooldown_seconds: f64,
+    voice_lock_seconds: f64,
+    active_speaker: Option<PlayAudioCue>,
+    voice_busy_until_s: f64,
+    last_played_s: BTreeMap<PlayAudioCue, f64>,
+}
+
+impl Default for NpcVoiceDirector {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NpcVoiceDirector {
+    /// Creates an [`NpcVoiceDirector`] with [`DEFAULT_NPC_VOICE_COOLDOWN_SECONDS`] and
+    /// [`DEFAULT_NPC_VOICE_DURATION_SECONDS`] (**UNVERIFIED** host timing).
+    pub fn new() -> Self {
+        Self {
+            cooldown_seconds: DEFAULT_NPC_VOICE_COOLDOWN_SECONDS,
+            voice_lock_seconds: DEFAULT_NPC_VOICE_DURATION_SECONDS,
+            active_speaker: None,
+            voice_busy_until_s: f64::NEG_INFINITY,
+            last_played_s: BTreeMap::new(),
+        }
+    }
+
+    /// Creates an [`NpcVoiceDirector`] with explicit per-NPC cooldown and single-voice lock durations (seconds).
+    ///
+    /// Non-finite values fall back to the defaults; negative values clamp to `0.0`.
+    pub fn with_timings(cooldown_seconds: f64, voice_lock_seconds: f64) -> Self {
+        let cooldown = if cooldown_seconds.is_finite() {
+            cooldown_seconds.max(0.0)
+        } else {
+            DEFAULT_NPC_VOICE_COOLDOWN_SECONDS
+        };
+        let lock = if voice_lock_seconds.is_finite() {
+            voice_lock_seconds.max(0.0)
+        } else {
+            DEFAULT_NPC_VOICE_DURATION_SECONDS
+        };
+        Self {
+            cooldown_seconds: cooldown,
+            voice_lock_seconds: lock,
+            active_speaker: None,
+            voice_busy_until_s: f64::NEG_INFINITY,
+            last_played_s: BTreeMap::new(),
+        }
+    }
+
+    /// Configured per-NPC cooldown interval in seconds.
+    pub const fn cooldown_seconds(&self) -> f64 {
+        self.cooldown_seconds
+    }
+
+    /// Configured default single-voice lock duration in seconds.
+    pub const fn voice_lock_seconds(&self) -> f64 {
+        self.voice_lock_seconds
+    }
+
+    /// Returns `true` if any Sanctuary NPC voice is still within its non-overlapping lock window at `now_s`.
+    pub fn is_speaking(&self, now_s: f64) -> bool {
+        now_s.is_finite() && self.active_speaker.is_some() && now_s < self.voice_busy_until_s
+    }
+
+    /// Returns the currently speaking NPC cue at `now_s`, if any.
+    pub fn active_speaker(&self, now_s: f64) -> Option<PlayAudioCue> {
+        if self.is_speaking(now_s) {
+            self.active_speaker
+        } else {
+            None
+        }
+    }
+
+    /// Returns remaining per-NPC cooldown seconds for `cue` at `now_s` (`0.0` if ready or non-finite).
+    pub fn remaining_cooldown_s(&self, cue: PlayAudioCue, now_s: f64) -> f64 {
+        if !now_s.is_finite() || !cue.is_npc_voice() {
+            return 0.0;
+        }
+        match self.last_played_s.get(&cue) {
+            Some(&prev_s) => (prev_s + self.cooldown_seconds - now_s).max(0.0),
+            None => 0.0,
+        }
+    }
+
+    /// Checks whether `cue` is allowed to start at `now_s` without mutating director state.
+    pub fn can_play(&self, cue: PlayAudioCue, now_s: f64) -> bool {
+        if !cue.is_npc_voice() || !now_s.is_finite() {
+            return false;
+        }
+        if self.is_speaking(now_s) {
+            return false;
+        }
+        if let Some(&prev_s) = self.last_played_s.get(&cue)
+            && now_s < prev_s + self.cooldown_seconds
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Attempts to start `cue` at `now_s` using [`Self::voice_lock_seconds`].
+    ///
+    /// Returns `true` and records both the single-voice lock and per-NPC cooldown if allowed; otherwise `false`.
+    pub fn try_begin(&mut self, cue: PlayAudioCue, now_s: f64) -> bool {
+        self.try_begin_with_duration(cue, now_s, self.voice_lock_seconds)
+    }
+
+    /// Attempts to start `cue` at `now_s` with an explicit voice lock duration `duration_s` (seconds).
+    pub fn try_begin_with_duration(&mut self, cue: PlayAudioCue, now_s: f64, duration_s: f64) -> bool {
+        if !self.can_play(cue, now_s) {
+            return false;
+        }
+        let lock = if duration_s.is_finite() {
+            duration_s.max(0.0)
+        } else {
+            self.voice_lock_seconds
+        };
+        self.active_speaker = Some(cue);
+        self.voice_busy_until_s = now_s + lock;
+        self.last_played_s.insert(cue, now_s);
+        true
+    }
+
+    /// Clears the active speaker lock and all per-NPC cooldown timestamps (e.g. on map transition).
+    pub fn reset(&mut self) {
+        self.active_speaker = None;
+        self.voice_busy_until_s = f64::NEG_INFINITY;
+        self.last_played_s.clear();
+    }
+}
+
 /// Bridges live [`Snapshot`] updates and explicit gameplay triggers to [`AudioEngine`].
 pub struct PlayAudioBridge {
     engine: AudioEngine,
@@ -1088,6 +1611,7 @@ pub struct PlayAudioBridge {
     last_weapon_slot: Option<usize>,
     phaselock_was_active: bool,
     last_eye: Option<[f32; 3]>,
+    last_listener: Option<SpatialAudioListener>,
     footstep_accum: f32,
     was_rising: bool,
     was_falling: bool,
@@ -1098,6 +1622,9 @@ pub struct PlayAudioBridge {
     last_pause_open: bool,
     last_exp_level: Option<i32>,
     footstep_surface: FootstepSurface,
+    zone_music: ZoneMusicController,
+    zone_music_loop_track: ZoneMusicTrack,
+    npc_voice: NpcVoiceDirector,
 }
 
 impl PlayAudioBridge {
@@ -1127,6 +1654,7 @@ impl PlayAudioBridge {
             last_weapon_slot: None,
             phaselock_was_active: false,
             last_eye: None,
+            last_listener: None,
             footstep_accum: 0.0,
             was_rising: false,
             was_falling: false,
@@ -1137,6 +1665,9 @@ impl PlayAudioBridge {
             last_pause_open: false,
             last_exp_level: None,
             footstep_surface: footstep_surface_for_map(map_name),
+            zone_music: ZoneMusicController::new(),
+            zone_music_loop_track: ZoneMusicTrack::None,
+            npc_voice: NpcVoiceDirector::new(),
         };
         bridge.prewarm_core_cues();
         if map_name.to_ascii_lowercase().contains("sanctuary") {
@@ -1193,6 +1724,138 @@ impl PlayAudioBridge {
         let stopped = self.engine.stop_loop(SANCTUARY_AMBIENCE_LOOP_TAG);
         self.ambience_active = false;
         stopped
+    }
+
+    /// Requests a zone music track transition (**UNVERIFIED** host stand-in).
+    ///
+    /// Calling this with the track already desired/active is a no-op with zero duplicate restarts.
+    /// Smooth crossfades advance on subsequent [`Self::update_zone_music`] / [`Self::sync_snapshot`] ticks.
+    pub fn set_zone_music(&mut self, track: ZoneMusicTrack) {
+        if self.zone_music.set_desired_track(track) {
+            self.sync_zone_music_mixer();
+        }
+    }
+
+    /// Returns the currently active zone music track from [`ZoneMusicController`].
+    pub fn active_zone_music(&self) -> ZoneMusicTrack {
+        self.zone_music.active_track()
+    }
+
+    /// Advances the zone music crossfade envelope by `dt` seconds and updates [`AudioEngine`] loop gain/playback.
+    pub fn update_zone_music(&mut self, dt: f32) {
+        let action = self.zone_music.update(dt);
+        if action != ZoneMusicAction::None {
+            self.sync_zone_music_mixer();
+        }
+    }
+
+    /// Shared access to the underlying [`ZoneMusicController`].
+    pub fn zone_music_controller(&self) -> &ZoneMusicController {
+        &self.zone_music
+    }
+
+    /// Attempts to play a Sanctuary NPC voice bark (`NpcVoice*`) at simulation time `now_s` (seconds) and optional
+    /// 3D world position `pos`, gated by [`NpcVoiceDirector`] per-NPC cooldown and single-voice overlap prevention
+    /// (**UNVERIFIED** host timing).
+    ///
+    /// Returns `true` if the director admitted the line and [`AudioEngine`] queued a playable voice.
+    pub fn try_play_npc_voice(&mut self, cue: PlayAudioCue, now_s: f64, pos: Option<[f32; 3]>) -> bool {
+        if !cue.is_npc_voice() || !now_s.is_finite() {
+            return false;
+        }
+        if let Some(p) = pos
+            && !p.iter().all(|c| c.is_finite())
+        {
+            return false;
+        }
+        if !self.npc_voice.can_play(cue, now_s) {
+            return false;
+        }
+        let played = match (pos, self.last_listener) {
+            (Some([x, y, z]), Some(listener)) => self.trigger_spatial_cue(
+                cue,
+                &listener,
+                [f64::from(x), f64::from(y), f64::from(z)],
+                NPC_VOICE_MAX_DISTANCE_UU,
+            ),
+            _ => self.trigger(cue),
+        };
+        if played {
+            let _ = self.npc_voice.try_begin(cue, now_s);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Shared access to the [`NpcVoiceDirector`] gating Sanctuary NPC barks.
+    pub fn npc_voice_director(&self) -> &NpcVoiceDirector {
+        &self.npc_voice
+    }
+
+    /// Mutable access to the [`NpcVoiceDirector`] (e.g. to reset cooldowns on map change).
+    pub fn npc_voice_director_mut(&mut self) -> &mut NpcVoiceDirector {
+        &mut self.npc_voice
+    }
+
+    fn sync_zone_music_mixer(&mut self) {
+        let active = self.zone_music.active_track();
+        let Some(cue) = active.cue() else {
+            if self.zone_music_loop_track != ZoneMusicTrack::None {
+                let _ = self.engine.stop_loop(ZONE_MUSIC_LOOP_TAG);
+                self.zone_music_loop_track = ZoneMusicTrack::None;
+            }
+            return;
+        };
+
+        let scaled_gain = cue_default_gain(cue) * self.zone_music.crossfade_gain();
+        if self.zone_music_loop_track != active {
+            let _ = self.engine.stop_loop(ZONE_MUSIC_LOOP_TAG);
+            self.zone_music_loop_track = active;
+            let _ = self.start_zone_music_loop(cue, scaled_gain);
+        } else if let Ok(mut mixer) = self.engine.mixer().lock() {
+            let _ = mixer.set_loop_gain(ZONE_MUSIC_LOOP_TAG, scaled_gain);
+        }
+    }
+
+    fn start_zone_music_loop(&mut self, cue: PlayAudioCue, gain: f32) -> bool {
+        let switches = cue_switches(cue);
+        if let Some(&cached) = self.resolved_cues.get(&cue)
+            && self
+                .engine
+                .play_looping_event_with_switches(ZONE_MUSIC_LOOP_TAG, cached, switches, gain)
+        {
+            self.last_triggered_event = Some(cached);
+            self.total_triggered = self.total_triggered.saturating_add(1);
+            return true;
+        }
+        let first_match = self
+            .engine
+            .store()
+            .and_then(|store| store.resolve_first_matching_event(cue_candidates(cue), switches))
+            .map(|(name, _)| name);
+        if let Some(candidate) = first_match
+            && self
+                .engine
+                .play_looping_event_with_switches(ZONE_MUSIC_LOOP_TAG, candidate, switches, gain)
+        {
+            self.resolved_cues.insert(cue, candidate);
+            self.last_triggered_event = Some(candidate);
+            self.total_triggered = self.total_triggered.saturating_add(1);
+            return true;
+        }
+        for &candidate in cue_candidates(cue) {
+            if self
+                .engine
+                .play_looping_event_with_switches(ZONE_MUSIC_LOOP_TAG, candidate, switches, gain)
+            {
+                self.resolved_cues.insert(cue, candidate);
+                self.last_triggered_event = Some(candidate);
+                self.total_triggered = self.total_triggered.saturating_add(1);
+                return true;
+            }
+        }
+        false
     }
 
     /// Triggers `cue` at [`cue_default_gain`], caching the winning BL2 event name for fast repeat playback.
@@ -1460,6 +2123,24 @@ impl PlayAudioBridge {
             }
             self.last_exp_level = Some(cur_level);
         }
+
+        // 11. Cache listener pose from snapshot view and advance smooth zone music crossfade (UNVERIFIED).
+        if let Some(view) = snap.view
+            && view.eye.iter().all(|c| c.is_finite())
+        {
+            let yaw_rad = f64::from(view.rotation.yaw) * (std::f64::consts::TAU / 65_536.0);
+            let pitch_rad = f64::from(view.rotation.pitch) * (std::f64::consts::TAU / 65_536.0);
+            let cos_p = cos_f64(pitch_rad);
+            let sin_p = sin_f64(pitch_rad);
+            let cos_y = cos_f64(yaw_rad);
+            let sin_y = sin_f64(yaw_rad);
+            self.last_listener = Some(SpatialAudioListener {
+                eye: [f64::from(view.eye[0]), f64::from(view.eye[1]), f64::from(view.eye[2])],
+                forward: [cos_y * cos_p, sin_y * cos_p, sin_p],
+                right: [-sin_y, cos_y, 0.0],
+            });
+        }
+        self.update_zone_music(dt);
 
         self.last_frame_cues.len()
     }

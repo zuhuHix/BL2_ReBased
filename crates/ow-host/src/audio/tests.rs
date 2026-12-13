@@ -1093,7 +1093,7 @@ fn wd8_cues_are_present_in_all_with_candidates_switches_and_gains() {
         PlayAudioCue::FootstepDirt,
     ];
 
-    assert_eq!(PlayAudioCue::ALL.len(), 61, "expected 49 baseline + 12 new WD8 cues = 61");
+    assert_eq!(PlayAudioCue::ALL.len(), 72, "expected 61 baseline (through WD8) + 11 new WF3 cues = 72");
 
     let mut labels = BTreeSet::new();
     for &cue in PlayAudioCue::ALL {
@@ -1350,4 +1350,432 @@ fn real_install_verifies_wd8_combat_skill_and_surface_footstep_cues_decode_clean
     assert_eq!(cues_failed, 0, "every WD8 cue must resolve and decode cleanly");
     assert_eq!(candidates_failed, 0, "every WD8 candidate must resolve and decode cleanly");
     assert_eq!(cues_passed, WD8_CUES.len());
+}
+
+#[test]
+fn wf3_cues_have_non_empty_candidates_gains_switches_and_unique_labels() {
+    use std::collections::BTreeSet;
+    use crate::audio::cues::{
+        PlayAudioCue, ZoneMusicTrack, cue_candidates, cue_default_gain, cue_switches,
+    };
+    use ow_assets::wwise::SWITCH_FIRST_PERSON;
+
+    const WF3_CUES: &[PlayAudioCue] = &[
+        PlayAudioCue::MenumapMusic,
+        PlayAudioCue::SanctuaryMusic,
+        PlayAudioCue::CombatMusic,
+        PlayAudioCue::NpcVoiceMarcus,
+        PlayAudioCue::NpcVoiceMoxxi,
+        PlayAudioCue::NpcVoiceScooter,
+        PlayAudioCue::NpcVoiceClaptrap,
+        PlayAudioCue::NpcVoiceRoland,
+        PlayAudioCue::NpcVoiceLilith,
+        PlayAudioCue::ScopeZoomIn,
+        PlayAudioCue::ScopeZoomOut,
+        PlayAudioCue::ChestOpen,
+    ];
+
+    let mut labels = BTreeSet::new();
+    for &cue in PlayAudioCue::ALL {
+        assert!(labels.insert(cue.label()), "duplicate cue label {}", cue.label());
+    }
+
+    for &cue in WF3_CUES {
+        assert!(PlayAudioCue::ALL.contains(&cue), "missing {:?} from PlayAudioCue::ALL", cue);
+        let candidates = cue_candidates(cue);
+        assert!(!candidates.is_empty(), "{:?} must have non-empty cue_candidates", cue);
+        for &c in candidates {
+            assert!(!c.is_empty(), "empty candidate name for {:?}", cue);
+        }
+        let gain = cue_default_gain(cue);
+        assert!(gain.is_finite() && gain > 0.0 && gain <= 1.0, "invalid default gain {gain} for {:?}", cue);
+    }
+
+    for cue in [
+        PlayAudioCue::MenumapMusic,
+        PlayAudioCue::SanctuaryMusic,
+        PlayAudioCue::CombatMusic,
+    ] {
+        assert!(cue.is_zone_music());
+        assert!(!cue.is_npc_voice());
+        assert!(cue_switches(cue).is_empty());
+    }
+
+    for cue in [
+        PlayAudioCue::NpcVoiceMarcus,
+        PlayAudioCue::NpcVoiceMoxxi,
+        PlayAudioCue::NpcVoiceScooter,
+        PlayAudioCue::NpcVoiceClaptrap,
+        PlayAudioCue::NpcVoiceRoland,
+        PlayAudioCue::NpcVoiceLilith,
+    ] {
+        assert!(cue.is_npc_voice());
+        assert!(!cue.is_zone_music());
+        assert!(cue_switches(cue).is_empty());
+    }
+
+    for cue in [PlayAudioCue::ScopeZoomIn, PlayAudioCue::ScopeZoomOut, PlayAudioCue::ChestOpen] {
+        assert!(!cue.is_npc_voice());
+        assert!(!cue.is_zone_music());
+        assert_eq!(cue_switches(cue), &[SWITCH_FIRST_PERSON]);
+    }
+
+    assert_eq!(ZoneMusicTrack::None.cue(), None);
+    assert_eq!(ZoneMusicTrack::Menumap.cue(), Some(PlayAudioCue::MenumapMusic));
+    assert_eq!(ZoneMusicTrack::Sanctuary.cue(), Some(PlayAudioCue::SanctuaryMusic));
+    assert_eq!(ZoneMusicTrack::Combat.cue(), Some(PlayAudioCue::CombatMusic));
+    assert_eq!(ZoneMusicTrack::None.label(), "none");
+    assert_eq!(ZoneMusicTrack::Menumap.label(), "menumap");
+    assert_eq!(ZoneMusicTrack::Sanctuary.label(), "sanctuary");
+    assert_eq!(ZoneMusicTrack::Combat.label(), "combat");
+}
+
+#[test]
+fn zone_music_controller_switches_crossfades_clamps_and_avoids_duplicate_restarts() {
+    use crate::audio::cues::{
+        DEFAULT_ZONE_MUSIC_CROSSFADE_SECONDS, ZoneMusicAction, ZoneMusicController, ZoneMusicTrack,
+    };
+
+    let mut ctrl = ZoneMusicController::with_crossfade_seconds(2.0);
+    assert_eq!(ctrl.active_track(), ZoneMusicTrack::None);
+    assert_eq!(ctrl.desired_track(), ZoneMusicTrack::None);
+    assert_eq!(ctrl.crossfade_gain(), 0.0);
+    assert_eq!(ctrl.update(0.5), ZoneMusicAction::None);
+
+    // None -> Menumap: adopts Menumap immediately at gain 0.0 and ramps smoothly up to 1.0.
+    assert!(ctrl.set_desired_track(ZoneMusicTrack::Menumap));
+    assert_eq!(ctrl.active_track(), ZoneMusicTrack::Menumap);
+    assert_eq!(ctrl.desired_track(), ZoneMusicTrack::Menumap);
+    assert_eq!(ctrl.crossfade_gain(), 0.0);
+
+    // Duplicate request returns false (zero restart).
+    assert!(!ctrl.set_desired_track(ZoneMusicTrack::Menumap));
+
+    // NaN, Inf, negative, and zero dt never corrupt state.
+    for bad_dt in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0, 0.0] {
+        assert_eq!(ctrl.update(bad_dt), ZoneMusicAction::None);
+        assert!(ctrl.crossfade_gain().is_finite());
+        assert!((0.0..=1.0).contains(&ctrl.crossfade_gain()));
+    }
+
+    assert_eq!(
+        ctrl.update(1.0),
+        ZoneMusicAction::SetGain { track: ZoneMusicTrack::Menumap, gain: 0.5 }
+    );
+    assert!((ctrl.crossfade_gain() - 0.5).abs() < 1e-6);
+
+    assert_eq!(
+        ctrl.update(1.0),
+        ZoneMusicAction::SetGain { track: ZoneMusicTrack::Menumap, gain: 1.0 }
+    );
+    assert_eq!(ctrl.crossfade_gain(), 1.0);
+    assert_eq!(ctrl.update(0.5), ZoneMusicAction::None, "steady state emits no action");
+    assert!(!ctrl.set_desired_track(ZoneMusicTrack::Menumap));
+
+    // Menumap -> Sanctuary: smoothly fades Menumap down, switches active track, then ramps Sanctuary up.
+    assert!(ctrl.set_desired_track(ZoneMusicTrack::Sanctuary));
+    assert_eq!(ctrl.active_track(), ZoneMusicTrack::Menumap);
+    assert_eq!(ctrl.desired_track(), ZoneMusicTrack::Sanctuary);
+
+    assert_eq!(
+        ctrl.update(1.0),
+        ZoneMusicAction::SetGain { track: ZoneMusicTrack::Menumap, gain: 0.5 }
+    );
+    // Changing mind mid-fade-out back to Menumap resumes fade-in without restarting.
+    assert!(ctrl.set_desired_track(ZoneMusicTrack::Menumap));
+    assert_eq!(ctrl.active_track(), ZoneMusicTrack::Menumap);
+    assert_eq!(
+        ctrl.update(0.5),
+        ZoneMusicAction::SetGain { track: ZoneMusicTrack::Menumap, gain: 0.75 }
+    );
+
+    // Now switch Menumap -> Combat with a large single dt that crosses zero and clamps at 1.0.
+    assert!(ctrl.set_desired_track(ZoneMusicTrack::Combat));
+    let action = ctrl.update(10.0);
+    assert_eq!(action, ZoneMusicAction::Start { track: ZoneMusicTrack::Combat, gain: 1.0 });
+    assert_eq!(ctrl.active_track(), ZoneMusicTrack::Combat);
+    assert_eq!(ctrl.crossfade_gain(), 1.0);
+
+    // Combat -> None: fades out and stops cleanly.
+    assert!(ctrl.set_desired_track(ZoneMusicTrack::None));
+    assert_eq!(
+        ctrl.update(1.0),
+        ZoneMusicAction::SetGain { track: ZoneMusicTrack::Combat, gain: 0.5 }
+    );
+    assert_eq!(ctrl.update(1.0), ZoneMusicAction::Stop);
+    assert_eq!(ctrl.active_track(), ZoneMusicTrack::None);
+    assert_eq!(ctrl.crossfade_gain(), 0.0);
+
+    // Sanitized constructor guards (NaN falls back to default, negative clamps to 0.0 instant switch).
+    let nan_ctrl = ZoneMusicController::with_crossfade_seconds(f32::NAN);
+    assert_eq!(nan_ctrl.crossfade_seconds(), DEFAULT_ZONE_MUSIC_CROSSFADE_SECONDS);
+
+    let mut instant = ZoneMusicController::with_crossfade_seconds(-5.0);
+    assert_eq!(instant.crossfade_seconds(), 0.0);
+    assert!(instant.set_desired_track(ZoneMusicTrack::Sanctuary));
+    assert_eq!(instant.active_track(), ZoneMusicTrack::Sanctuary);
+    assert_eq!(instant.crossfade_gain(), 1.0);
+    assert!(instant.set_desired_track(ZoneMusicTrack::None));
+    assert_eq!(instant.update(0.016), ZoneMusicAction::Stop);
+    assert_eq!(instant.active_track(), ZoneMusicTrack::None);
+    assert_eq!(instant.crossfade_gain(), 0.0);
+}
+
+#[test]
+fn npc_voice_director_enforces_per_npc_cooldown_and_single_voice_overlap_guard() {
+    use crate::audio::cues::{
+        DEFAULT_NPC_VOICE_COOLDOWN_SECONDS, DEFAULT_NPC_VOICE_DURATION_SECONDS, NpcVoiceDirector,
+        PlayAudioCue,
+    };
+
+    let mut dir = NpcVoiceDirector::with_timings(12.0, 4.0);
+    assert_eq!(dir.cooldown_seconds(), 12.0);
+    assert_eq!(dir.voice_lock_seconds(), 4.0);
+    assert!(!dir.is_speaking(0.0));
+    assert_eq!(dir.active_speaker(0.0), None);
+
+    // Non-NPC cues and non-finite timestamps are always rejected.
+    assert!(!dir.try_begin(PlayAudioCue::UiClick, 0.0));
+    assert!(!dir.try_begin(PlayAudioCue::SanctuaryMusic, 0.0));
+    assert!(!dir.try_begin(PlayAudioCue::NpcVoiceMarcus, f64::NAN));
+    assert!(!dir.try_begin(PlayAudioCue::NpcVoiceMarcus, f64::INFINITY));
+    assert!(!dir.try_begin(PlayAudioCue::NpcVoiceMarcus, f64::NEG_INFINITY));
+
+    // Marcus starts speaking at t = 0.0 (locked until 4.0, cooldown until 12.0).
+    assert!(dir.try_begin(PlayAudioCue::NpcVoiceMarcus, 0.0));
+    assert!(dir.is_speaking(0.0));
+    assert!(dir.is_speaking(3.99));
+    assert_eq!(dir.active_speaker(2.0), Some(PlayAudioCue::NpcVoiceMarcus));
+    assert!(!dir.is_speaking(4.0));
+    assert_eq!(dir.active_speaker(4.0), None);
+
+    // Single-voice non-overlapping guard blocks Moxxi and Scooter while Marcus is speaking.
+    assert!(!dir.try_begin(PlayAudioCue::NpcVoiceMoxxi, 1.5));
+    assert!(!dir.try_begin(PlayAudioCue::NpcVoiceScooter, 3.9));
+    assert!(!dir.try_begin(PlayAudioCue::NpcVoiceMarcus, 2.0));
+
+    // Once Marcus's 4.0 s voice window ends, Moxxi can speak at t = 4.0 (locked until 8.0).
+    assert!(dir.try_begin(PlayAudioCue::NpcVoiceMoxxi, 4.0));
+    assert_eq!(dir.active_speaker(5.0), Some(PlayAudioCue::NpcVoiceMoxxi));
+    assert!(!dir.try_begin(PlayAudioCue::NpcVoiceClaptrap, 7.5));
+
+    // At t = 9.0 nobody is speaking, so Roland succeeds, while Marcus is still on his 12.0 s cooldown.
+    assert!(!dir.is_speaking(9.0));
+    assert!((dir.remaining_cooldown_s(PlayAudioCue::NpcVoiceMarcus, 9.0) - 3.0).abs() < 1e-9);
+    assert!(!dir.try_begin(PlayAudioCue::NpcVoiceMarcus, 9.0));
+    assert!(dir.try_begin_with_duration(PlayAudioCue::NpcVoiceRoland, 9.0, 2.5));
+    assert!(dir.is_speaking(11.0));
+    assert!(!dir.is_speaking(11.5));
+
+    // At t = 12.0 both Roland's 2.5 s lock and Marcus's 12.0 s cooldown have elapsed -> Marcus allowed again!
+    assert_eq!(dir.remaining_cooldown_s(PlayAudioCue::NpcVoiceMarcus, 12.0), 0.0);
+    assert!(dir.try_begin(PlayAudioCue::NpcVoiceMarcus, 12.0));
+
+    // Reset clears both active lock and per-NPC cooldowns.
+    dir.reset();
+    assert!(!dir.is_speaking(12.5));
+    assert_eq!(dir.remaining_cooldown_s(PlayAudioCue::NpcVoiceMarcus, 12.5), 0.0);
+    assert!(dir.try_begin(PlayAudioCue::NpcVoiceLilith, 12.5));
+
+    // Sanitized constructor guards.
+    let nan_dir = NpcVoiceDirector::with_timings(f64::NAN, f64::INFINITY);
+    assert_eq!(nan_dir.cooldown_seconds(), DEFAULT_NPC_VOICE_COOLDOWN_SECONDS);
+    assert_eq!(nan_dir.voice_lock_seconds(), DEFAULT_NPC_VOICE_DURATION_SECONDS);
+    let neg_dir = NpcVoiceDirector::with_timings(-3.0, -2.0);
+    assert_eq!(neg_dir.cooldown_seconds(), 0.0);
+    assert_eq!(neg_dir.voice_lock_seconds(), 0.0);
+}
+
+#[test]
+fn play_audio_bridge_zone_music_and_npc_voice_work_with_synthetic_pck_and_degrade_without_store() {
+    use crate::audio::cues::{PlayAudioBridge, PlayAudioCue, ZoneMusicTrack};
+    use crate::sim::{Snapshot, ViewPose};
+    use ow_core::units::Rotator;
+
+    // 1. Deterministic headless behavior when NO audio device or Wwise store is attached.
+    let mut no_store = PlayAudioBridge::new_headless(None, 48_000, "Sanctuary_P");
+    assert_eq!(no_store.active_zone_music(), ZoneMusicTrack::None);
+    no_store.set_zone_music(ZoneMusicTrack::Sanctuary);
+    assert_eq!(no_store.active_zone_music(), ZoneMusicTrack::Sanctuary);
+    no_store.update_zone_music(1.5);
+    assert_eq!(no_store.zone_music_controller().crossfade_gain(), 1.0);
+    no_store.set_zone_music(ZoneMusicTrack::Combat);
+    no_store.update_zone_music(3.0);
+    assert_eq!(no_store.active_zone_music(), ZoneMusicTrack::Combat);
+    no_store.set_zone_music(ZoneMusicTrack::None);
+    no_store.update_zone_music(2.0);
+    assert_eq!(no_store.active_zone_music(), ZoneMusicTrack::None);
+    assert!(!no_store.try_play_npc_voice(PlayAudioCue::NpcVoiceMarcus, 0.0, None));
+    assert!(!no_store.try_play_npc_voice(PlayAudioCue::NpcVoiceMoxxi, 5.0, Some([100.0, 50.0, 100.0])));
+    assert_eq!(no_store.stats().total_triggered, 0);
+    assert_eq!(no_store.engine().active_voice_count(), 0);
+
+    // 2. Full synthetic Audio_Banks.pck round-trip: zone music crossfade, zero duplicate restart,
+    //    NPC voice director gating + spatial panning, and scope zoom SFX.
+    let dir = std::env::temp_dir().join(format!("ow-host-audio-wf3-synth-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let entries: &[(&str, &[i16])] = &[
+        ("Play_Music_FrontEnd", &[12_000, 12_000, -12_000, -12_000]),
+        ("Play_Music_Act1_Sanctuary", &[16_000, 16_000, -16_000, -16_000]),
+        ("Play_Music_Combat", &[20_000, 20_000, -20_000, -20_000]),
+        ("Play_VOCT_Marcus_Quest_New", &[24_000, 24_000]),
+        ("Play_VOCT_Moxxi_Quest_New", &[20_000, 20_000]),
+        ("Play_Wep_Scope_Zoom_In", &[18_000, -18_000]),
+        ("Play_Wep_Scope_Zoom_Out", &[14_000, -14_000]),
+    ];
+
+    let bank_id = ow_assets::wwise::fnv1_32("Synth_WF3_Bank");
+    let chunk = |tag: &[u8; 4], payload: &[u8]| {
+        let mut c = Vec::with_capacity(8 + payload.len());
+        c.extend_from_slice(tag);
+        c.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        c.extend_from_slice(payload);
+        c
+    };
+    let mut bkhd = Vec::new();
+    bkhd.extend_from_slice(&62u32.to_le_bytes());
+    bkhd.extend_from_slice(&bank_id.to_le_bytes());
+
+    let mut didx = Vec::new();
+    let mut data = Vec::new();
+    let mut hirc_bodies = Vec::new();
+    let mut hirc_count = 0u32;
+    for (idx, &(ev_name, pcm)) in entries.iter().enumerate() {
+        let source_id = 3_000u32 + idx as u32;
+        let sound_id = 30_000u32 + idx as u32;
+        let action_id = 40_000u32 + idx as u32;
+        let wav = build_pcm16_wav(48_000, 1, pcm);
+        let offset = data.len() as u32;
+        data.extend_from_slice(&wav);
+        didx.extend_from_slice(&source_id.to_le_bytes());
+        didx.extend_from_slice(&offset.to_le_bytes());
+        didx.extend_from_slice(&(wav.len() as u32).to_le_bytes());
+
+        hirc_bodies.push(ow_assets::wwise::HIRC_SOUND);
+        hirc_bodies.extend_from_slice(&16u32.to_le_bytes());
+        hirc_bodies.extend_from_slice(&sound_id.to_le_bytes());
+        hirc_bodies.extend_from_slice(&0x0001_0001u32.to_le_bytes());
+        hirc_bodies.extend_from_slice(&0u32.to_le_bytes());
+        hirc_bodies.extend_from_slice(&source_id.to_le_bytes());
+
+        hirc_bodies.push(ow_assets::wwise::HIRC_ACTION);
+        hirc_bodies.extend_from_slice(&17u32.to_le_bytes());
+        hirc_bodies.extend_from_slice(&action_id.to_le_bytes());
+        hirc_bodies.extend_from_slice(&ow_assets::wwise::HIRC_ACTION_PLAY.to_le_bytes());
+        hirc_bodies.extend_from_slice(&sound_id.to_le_bytes());
+        hirc_bodies.extend_from_slice(&[0, 0, 4]);
+        hirc_bodies.extend_from_slice(&bank_id.to_le_bytes());
+
+        hirc_bodies.push(ow_assets::wwise::HIRC_EVENT);
+        hirc_bodies.extend_from_slice(&12u32.to_le_bytes());
+        hirc_bodies.extend_from_slice(&ow_assets::wwise::fnv1_32(ev_name).to_le_bytes());
+        hirc_bodies.extend_from_slice(&1u32.to_le_bytes());
+        hirc_bodies.extend_from_slice(&action_id.to_le_bytes());
+        hirc_count += 3;
+    }
+    let mut hirc = Vec::with_capacity(4 + hirc_bodies.len());
+    hirc.extend_from_slice(&hirc_count.to_le_bytes());
+    hirc.extend_from_slice(&hirc_bodies);
+
+    let mut bnk = Vec::new();
+    bnk.extend_from_slice(&chunk(b"BKHD", &bkhd));
+    bnk.extend_from_slice(&chunk(b"DIDX", &didx));
+    bnk.extend_from_slice(&chunk(b"DATA", &data));
+    bnk.extend_from_slice(&chunk(b"HIRC", &hirc));
+
+    let header_size = 20 + 4 + 24 + 4 + 4u32;
+    let data_offset = 8 + header_size;
+    let mut pck = Vec::new();
+    pck.extend_from_slice(b"AKPK");
+    pck.extend_from_slice(&header_size.to_le_bytes());
+    pck.extend_from_slice(&1u32.to_le_bytes());
+    pck.extend_from_slice(&4u32.to_le_bytes());
+    pck.extend_from_slice(&24u32.to_le_bytes());
+    pck.extend_from_slice(&4u32.to_le_bytes());
+    pck.extend_from_slice(&4u32.to_le_bytes());
+    pck.extend_from_slice(&0u32.to_le_bytes());
+    pck.extend_from_slice(&1u32.to_le_bytes());
+    pck.extend_from_slice(&bank_id.to_le_bytes());
+    pck.extend_from_slice(&1u32.to_le_bytes());
+    pck.extend_from_slice(&(bnk.len() as u32).to_le_bytes());
+    pck.extend_from_slice(&data_offset.to_le_bytes());
+    pck.extend_from_slice(&0u32.to_le_bytes());
+    pck.extend_from_slice(&0u32.to_le_bytes());
+    pck.extend_from_slice(&0u32.to_le_bytes());
+    pck.extend_from_slice(&bnk);
+    fs::write(dir.join("Audio_Banks.pck"), &pck).unwrap();
+
+    let mut bridge = PlayAudioBridge::new_headless(Some(&dir), 48_000, "TestMap");
+    assert_eq!(bridge.active_zone_music(), ZoneMusicTrack::None);
+
+    // Start Menumap music; repeated request does not restart or re-trigger.
+    bridge.set_zone_music(ZoneMusicTrack::Menumap);
+    assert_eq!(bridge.active_zone_music(), ZoneMusicTrack::Menumap);
+    assert_eq!(bridge.stats().total_triggered, 1);
+    bridge.set_zone_music(ZoneMusicTrack::Menumap);
+    assert_eq!(bridge.stats().total_triggered, 1, "duplicate set_zone_music must not restart");
+
+    // Ramp crossfade gain to 1.0 and verify non-silent stereo PCM output.
+    bridge.update_zone_music(1.5);
+    assert_eq!(bridge.stats().total_triggered, 1);
+    let mut music_buf = [0.0f32; 8];
+    bridge.engine().mixer().lock().unwrap().mix_into_stereo(&mut music_buf);
+    let peak = music_buf.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
+    assert!(peak > 0.01 && peak <= 1.0, "expected audible zone music PCM, got peak={peak}");
+
+    // Crossfade Menumap -> Sanctuary -> None.
+    bridge.set_zone_music(ZoneMusicTrack::Sanctuary);
+    bridge.update_zone_music(3.0);
+    assert_eq!(bridge.active_zone_music(), ZoneMusicTrack::Sanctuary);
+    assert_eq!(bridge.stats().total_triggered, 2);
+    assert_eq!(
+        bridge.resolved_event_name(PlayAudioCue::SanctuaryMusic),
+        Some("Ak_Play_Music_Act1_Sanctuary")
+    );
+    bridge.set_zone_music(ZoneMusicTrack::None);
+    bridge.update_zone_music(2.0);
+    assert_eq!(bridge.active_zone_music(), ZoneMusicTrack::None);
+    assert_eq!(bridge.engine().active_voice_count(), 0);
+
+    // Seed listener pose at origin facing +X (right = +Y) via sync_snapshot.
+    let mut snap = Snapshot::default();
+    snap.view = Some(ViewPose { eye: [0.0, 0.0, 100.0], rotation: Rotator::default(), fly: false });
+    assert_eq!(bridge.sync_snapshot(&snap, 0.016), 0);
+
+    // Sanctuary NPC voice playback with overlap guard, per-NPC cooldown, and spatial panning.
+    assert!(bridge.try_play_npc_voice(PlayAudioCue::NpcVoiceMarcus, 0.0, None));
+    assert!(!bridge.try_play_npc_voice(PlayAudioCue::NpcVoiceMoxxi, 1.0, None));
+    assert!(!bridge.try_play_npc_voice(PlayAudioCue::UiClick, 10.0, None));
+    assert!(!bridge.try_play_npc_voice(PlayAudioCue::NpcVoiceMoxxi, f64::NAN, None));
+    assert!(!bridge.try_play_npc_voice(PlayAudioCue::NpcVoiceMoxxi, 5.0, Some([f32::NAN, 0.0, 0.0])));
+
+    // Drain Marcus's one-shot before checking Moxxi's right-panned spatial mix.
+    let mut drain = [0.0f32; 4];
+    bridge.engine().mixer().lock().unwrap().mix_into_stereo(&mut drain);
+
+    // Out-of-range spatial voice returns false without locking out Moxxi.
+    assert!(!bridge.try_play_npc_voice(PlayAudioCue::NpcVoiceMoxxi, 5.0, Some([50_000.0, 0.0, 0.0])));
+
+    // In-range right-side Moxxi plays and pans right.
+    assert!(bridge.try_play_npc_voice(PlayAudioCue::NpcVoiceMoxxi, 5.0, Some([0.0, 200.0, 100.0])));
+    let mut voice_buf = [0.0f32; 4];
+    bridge.engine().mixer().lock().unwrap().mix_into_stereo(&mut voice_buf);
+    assert!(
+        voice_buf[1] > voice_buf[0] * 3.0,
+        "right-side NPC voice must pan right: L={} R={}",
+        voice_buf[0],
+        voice_buf[1]
+    );
+
+    // Marcus still on 12 s cooldown at t = 10.0, then admitted at t = 12.0.
+    assert!(!bridge.try_play_npc_voice(PlayAudioCue::NpcVoiceMarcus, 10.0, None));
+    assert!(bridge.try_play_npc_voice(PlayAudioCue::NpcVoiceMarcus, 12.0, None));
+
+    // ScopeZoomIn / ScopeZoomOut trigger cleanly.
+    assert!(bridge.trigger(PlayAudioCue::ScopeZoomIn));
+    assert!(bridge.trigger(PlayAudioCue::ScopeZoomOut));
+
+    let _ = fs::remove_dir_all(&dir);
 }
