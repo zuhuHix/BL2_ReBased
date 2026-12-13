@@ -3632,6 +3632,10 @@ fn vendor_stats_from_attributes(data: &RollData, recipe: &WeaponRecipe, level: i
     Some(ws)
 }
 
+/// Builds a host [`GearItem`] from a rolled vendor balance item.
+///
+/// Fallback stat display formulas and level scaling used when rolled part attributes are absent
+/// remain **UNVERIFIED** host stand-ins (AI-assisted (Antigravity / Gemini 4 Neon)).
 fn build_vendor_gear_item(kind: GearSlotKind, rolled: Rolled, data: &RollData) -> GearItem {
     let stats_data = StatsData::new(data);
     let level = u32::try_from(rolled.level.clamp(1, 80)).unwrap_or(1);
@@ -3952,4 +3956,36 @@ fn build_vendor_gear_item(kind: GearSlotKind, rolled: Rolled, data: &RollData) -
         .with_balance_path(Some(rolled.balance))
         .with_definition_path(Some(rolled.definition))
         .with_grade_index(grade_index)
+}
+
+#[cfg(test)]
+mod perf_fast_load_tests {
+    use super::*;
+
+    #[test]
+    fn level_names_need_dlc_startup_skips_base_maps_and_detects_dlc_maps() {
+        let dir = std::env::temp_dir().join(format!(
+            "ow-vendors-dlc-detect-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Sanctuary_P.upk"), b"base").unwrap();
+        std::fs::write(dir.join("Menumap.upk"), b"base").unwrap();
+
+        assert!(!level_names_need_dlc_startup(
+            &dir,
+            &["Sanctuary_P".to_string(), "Menumap".to_string()],
+        ));
+        assert!(level_names_need_dlc_startup(
+            &dir,
+            &["Orchid_OasisTown_P".to_string()],
+        ));
+        assert!(level_names_need_dlc_startup(
+            &dir,
+            &["CastleKeep_P".to_string()],
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

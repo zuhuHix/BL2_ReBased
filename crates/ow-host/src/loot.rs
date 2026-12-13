@@ -1866,3 +1866,24 @@ fn compute_drop_floor_position(eye: V3, forward: V3, world: &CollisionWorld) -> 
     };
     [drop_x as f32, drop_y as f32, drop_z as f32]
 }
+
+#[cfg(test)]
+mod perf_fast_load_tests {
+    use super::*;
+
+    #[test]
+    fn build_scoped_interactive_map_census_handles_empty_and_missing_dirs_cleanly() {
+        let dir = std::env::temp_dir().join(format!(
+            "ow-loot-interactive-census-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let census = build_scoped_interactive_map_census(&dir, &["Sanctuary_P", "Sanctuary_Lighting"]);
+        assert!(census.files.is_empty());
+        assert!(census.entries.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -1505,11 +1505,12 @@ fn run_weapon_and_vendor_worker(
     // `WeaponEvaluator` for Phase 2 vendor weapon evaluation!
     let mut vendor_evaluator = session.into_evaluator();
 
+    let phase1_ok = phase1_res.is_ok();
     let loot_pool_for_vendors = phase1_res
         .as_ref()
         .map(|p| p.loot_weapon_pool.clone())
         .unwrap_or_default();
-    if phase1_tx.send(phase1_res).is_err() {
+    if phase1_tx.send(phase1_res).is_err() || !phase1_ok {
         return None;
     }
 
@@ -1553,6 +1554,39 @@ fn run_weapon_and_vendor_worker(
         loot_vendors,
         wd2_placements,
     }))
+}
+
+/// RAII guard for background startup workers in [`play_single_map`]: drops channels first so the
+/// weapon/vendor worker unblocks from `phase2_rx.recv()` on any early error return, then joins any
+/// unjoined worker handles cleanly without detaching threads (lane PERF-FAST-LOAD-RAM).
+#[derive(Default)]
+struct StartupWorkersGuard {
+    phase1_rx: Option<std::sync::mpsc::Receiver<Result<Box<ParallelLoadoutPhase1>, String>>>,
+    phase2_tx: Option<std::sync::mpsc::Sender<ParallelVendorPhase2Req>>,
+    weapon_vendor_handle: Option<std::thread::JoinHandle<Option<Box<ParallelVendorPhase2Out>>>>,
+    async_world_handle: Option<
+        std::thread::JoinHandle<
+            Result<(ow_host::play::world_sync::GameplayWorldLink, ow_host::world::LoadSummary), String>,
+        >,
+    >,
+    ui_meta_handle: Option<std::thread::JoinHandle<Box<PreloadedUiAndMeta>>>,
+}
+
+impl Drop for StartupWorkersGuard {
+    fn drop(&mut self) {
+        // Drop channels first so `run_weapon_and_vendor_worker` never blocks waiting on Phase 2.
+        self.phase1_rx = None;
+        self.phase2_tx = None;
+        if let Some(h) = self.weapon_vendor_handle.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.async_world_handle.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.ui_meta_handle.take() {
+            let _ = h.join();
+        }
+    }
 }
 
 /// Runs one map session (`--play` or headless `--play-script`) and returns its exit code, final
@@ -1636,10 +1670,7 @@ fn play_single_map(
     // For windowed gameplay (`!fast_menu_mode`), launch independent startup workers concurrently with the scene load
     // (lane PERF-FAST-LOAD-RAM, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
     let use_parallel_startup = window.is_some() && !fast_menu_mode;
-    let mut ui_meta_handle: Option<std::thread::JoinHandle<Box<PreloadedUiAndMeta>>> = None;
-    let mut weapon_vendor_handle: Option<std::thread::JoinHandle<Option<Box<ParallelVendorPhase2Out>>>> = None;
-    let mut phase1_rx_opt: Option<std::sync::mpsc::Receiver<Result<Box<ParallelLoadoutPhase1>, String>>> = None;
-    let mut phase2_tx_opt: Option<std::sync::mpsc::Sender<ParallelVendorPhase2Req>> = None;
+    let mut startup_workers = StartupWorkersGuard::default();
     if use_parallel_startup {
         let want_bl2_ui = window.as_ref().is_some_and(|w| !w.no_ui) && ui_movies.is_empty();
         let (ui_root, ui_cooked, ui_map, ui_map_upk) = (
@@ -1648,7 +1679,7 @@ fn play_single_map(
             map.clone(),
             map_upk_path.clone(),
         );
-        ui_meta_handle = Some(std::thread::spawn(move || {
+        startup_workers.ui_meta_handle = Some(std::thread::spawn(move || {
             preload_ui_and_meta(
                 &ui_root,
                 &ui_cooked,
@@ -1660,8 +1691,8 @@ fn play_single_map(
         }));
         let (p1_tx, p1_rx) = std::sync::mpsc::channel();
         let (p2_tx, p2_rx) = std::sync::mpsc::channel();
-        phase1_rx_opt = Some(p1_rx);
-        phase2_tx_opt = Some(p2_tx);
+        startup_workers.phase1_rx = Some(p1_rx);
+        startup_workers.phase2_tx = Some(p2_tx);
         let (wv_root, wv_cooked, wv_map, wv_roll_guns, wv_spec) = (
             install.root.clone(),
             install.cooked.clone(),
@@ -1669,7 +1700,7 @@ fn play_single_map(
             roll_guns.to_vec(),
             parsed_weapon_spec.clone(),
         );
-        weapon_vendor_handle = Some(std::thread::spawn(move || {
+        startup_workers.weapon_vendor_handle = Some(std::thread::spawn(move || {
             run_weapon_and_vendor_worker(
                 wv_root,
                 wv_cooked,
@@ -1793,7 +1824,7 @@ fn play_single_map(
     let mut pre_loot_weapon_pool: Option<Vec<ow_host::loadout::LoadoutSlot>> = None;
     let mut pre_backpack_weapon_pool: Option<Vec<ow_host::loadout::LoadoutSlot>> = None;
     let mut pre_starter_gear: Option<(ow_host::inventory::RolledStarterGear, Vec<String>)> = None;
-    let (play_loadout, gun, weapon_override, loadout_used_dlc_scope) = if let Some(p1_rx) = phase1_rx_opt.take() {
+    let (play_loadout, gun, weapon_override, loadout_used_dlc_scope) = if let Some(p1_rx) = startup_workers.phase1_rx.take() {
         let phase1 = match p1_rx.recv() {
             Ok(Ok(p1)) => *p1,
             Ok(Err(err_msg)) => {
@@ -2059,7 +2090,7 @@ fn play_single_map(
         }
     };
     // Kick off Phase 2 on Worker 1 (loot & vendors + WD2 containers) concurrently with world + rendering prep!
-    if let Some(tx) = phase2_tx_opt.take() {
+    if let Some(tx) = startup_workers.phase2_tx.take() {
         let mut wd2_pkg_paths: Vec<PathBuf> = Vec::new();
         if !is_menu_map {
             if let Some(ref p) = map_upk_path {
@@ -2087,9 +2118,6 @@ fn play_single_map(
 
     // The map as a Wave-2 GameplayWorld (lane H-PLAY-SYNC), on its own thread, in Off: the slice gate counts only there.
     let skip_menu_world = fast_menu_mode && window.as_ref().is_some_and(|w| w.world_pawns.is_empty());
-    let mut async_world_handle: Option<
-        std::thread::JoinHandle<Result<(GameplayWorldLink, ow_host::world::LoadSummary), String>>,
-    > = None;
     let mut gameplay = if on_world && !skip_menu_world {
         let (nav_map, nav_problems) = ow_host::nav::NavMap::from_scene(&scene, &defs);
         if !nav_problems.is_empty() {
@@ -2114,7 +2142,7 @@ fn play_single_map(
         });
         if use_parallel_startup {
             // Overlap 5s GameplayWorld bring-up with materials/lights/arms/3D weapons/DrawPlan on the main thread!
-            async_world_handle = Some(std::thread::spawn(move || GameplayWorldLink::spawn(build)));
+            startup_workers.async_world_handle = Some(std::thread::spawn(move || GameplayWorldLink::spawn(build)));
             None
         } else {
             match GameplayWorldLink::spawn(build) {
@@ -2404,7 +2432,7 @@ fn play_single_map(
         visuals
     });
     // Join background GameplayWorld bring-up before checking world_pawns / building PlayWorld.
-    if let Some(handle) = async_world_handle.take() {
+    if let Some(handle) = startup_workers.async_world_handle.take() {
         gameplay = match handle.join() {
             Ok(Ok((link, summary))) => {
                 print!("{}", summary.text());
@@ -2488,7 +2516,7 @@ fn play_single_map(
             ow_host::vendors::VendorsState::empty(),
             None,
         )
-    } else if let Some(handle) = weapon_vendor_handle.take() {
+    } else if let Some(handle) = startup_workers.weapon_vendor_handle.take() {
         let phase2_out = handle.join().ok().flatten().map(|b| *b);
         match phase2_out {
             Some(ParallelVendorPhase2Out {
@@ -2834,7 +2862,7 @@ fn play_single_map(
             )
         }));
     }
-    let mut pre_ui_meta = ui_meta_handle.take().and_then(|h| h.join().ok());
+    let mut pre_ui_meta = startup_workers.ui_meta_handle.take().and_then(|h| h.join().ok());
     if window.no_ui {
         println!("hud: Ruffle UI disabled (--no-ui); using legacy overlay");
     } else if !ui_movies.is_empty() {
