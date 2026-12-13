@@ -50,7 +50,9 @@ use crate::anim::gpu::{
     DEFAULT_WEAPON_SPECULAR_INTENSITY, MasterGunGpuParams, SKIN_COLOR, SkinnedMaterialInput,
     SkinnedMaterialSpec, SkinnedMesh, socket_world_affine,
 };
-use crate::anim::math::{Quat, conjugate, mul as quat_mul, normalize as quat_norm, rotate as quat_rotate};
+use crate::anim::math::{
+    Quat, conjugate, mul as quat_mul, normalize as quat_norm, rigid_inverse, rotate as quat_rotate,
+};
 use crate::anim::pose::{Local, Pose, Skeleton};
 use crate::anim::skin::skin_matrices;
 use crate::anim::tree::report::HANDS_TREE;
@@ -65,6 +67,7 @@ use crate::material::{
 use crate::render::Lighting;
 use crate::scene::Scene;
 use crate::sim::ViewPose;
+use crate::weapon::{WeaponOpticKind, infer_weapon_optic_kind};
 
 /// Package holding Maya's native first-person arms mesh (`Char_Siren.Hands_Siren`) and textures.
 pub const SIREN_STREAMING_PACKAGE: &str = "GD_Siren_Streaming_SF.upk";
@@ -1707,6 +1710,128 @@ fn combat_smoothstep(t: f32) -> f32 {
     x * x * (3.0 - 2.0 * x)
 }
 
+/// Conservative per-family camera-space ADS centering delta `[dx_fwd, dy_right, dz_up]` in uu for the **locked
+/// arms + weapon rig** (lane WE1; **UNVERIFIED** host stand-in presentation): moves the entire rig smoothly up and
+/// left toward screen center without clipping the receiver into the near plane or detaching hands from the weapon.
+fn ads_rig_center_delta_for_family(family: WeaponFamily) -> [f32; 3] {
+    match family {
+        WeaponFamily::Pistol => [-2.0, -7.2, 2.6],
+        WeaponFamily::Smg => [-2.5, -7.8, 2.8],
+        WeaponFamily::AssaultRifle => [-3.0, -8.2, 3.0],
+        WeaponFamily::SniperRifle => [-3.5, -8.4, 3.2],
+        WeaponFamily::Shotgun => [-2.5, -7.8, 2.8],
+        WeaponFamily::Launcher => [-2.0, -7.0, 2.4],
+    }
+}
+
+/// Computes camera-space `(pos_uu, [pitch, yaw, roll]_rad)` shift applied to the **entire locked arms + weapon rig**
+/// so both hands remain welded to the weapon during ADS, melee slashes, and grenade throws
+/// (lane WE1; **UNVERIFIED** host stand-in presentation).
+pub fn ads_rig_camera_offset(family: WeaponFamily, pose: CombatViewmodelPose) -> ([f32; 3], [f32; 3]) {
+    let p = pose.sanitized();
+    if p.is_neutral() {
+        return ([0.0; 3], [0.0; 3]);
+    }
+    let mut dx = 0.0f32;
+    let mut dy = 0.0f32;
+    let mut dz = 0.0f32;
+    let mut pitch = 0.0f32;
+    let mut yaw = 0.0f32;
+    let mut roll = 0.0f32;
+
+    // 1. Melee slash arc (windup pull-back -> brisk forward-and-across lunge + pitch/yaw/roll kick).
+    let melee_env = if p.melee_t > 0.0 && p.melee_t < 1.0 {
+        (sin_f64(std::f64::consts::PI * f64::from(p.melee_t)) as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if p.melee_t > 0.0 && p.melee_t < 1.0 {
+        let m = p.melee_t;
+        if m < 0.14 {
+            let w = m / 0.14;
+            dx -= 2.5 * w;
+            dy += 3.2 * w;
+            dz += 2.2 * w;
+            pitch += 0.10 * w;
+            roll += 0.14 * w;
+        } else {
+            let u = ((m - 0.14) / 0.86).clamp(0.0, 1.0);
+            let arc = (sin_f64(std::f64::consts::PI * f64::from(u)) as f32).clamp(0.0, 1.0);
+            dx += 11.0 * arc;
+            dy -= 12.0 * arc;
+            dz += (0.35 - u) * arc * 6.0;
+            pitch -= 0.24 * arc;
+            yaw -= 0.30 * arc;
+            roll -= 0.38 * arc;
+        }
+    }
+
+    // 2. Locked-rig ADS iron-sight centering (yields smoothly to an active melee slash).
+    if p.ads_blend > 0.0 {
+        let ads_w = combat_smoothstep(p.ads_blend) * (1.0 - melee_env);
+        let center = ads_rig_center_delta_for_family(family);
+        dx += center[0] * ads_w;
+        dy += center[1] * ads_w;
+        dz += center[2] * ads_w;
+    }
+
+    // 3. Grenade throw dip (weapon + arms dip smoothly down & slightly right while tossing).
+    if p.grenade_t > 0.0 && p.grenade_t < 1.0 {
+        let g_env = (sin_f64(std::f64::consts::PI * f64::from(p.grenade_t)) as f32).clamp(0.0, 1.0);
+        dx -= 2.5 * g_env;
+        dy += 3.0 * g_env;
+        dz -= 6.5 * g_env;
+        pitch -= 0.20 * g_env;
+        roll += 0.18 * g_env;
+    }
+
+    ([dx, dy, dz], [pitch, yaw, roll])
+}
+
+/// Applies [`CombatViewmodelPose`] rigidly to `arms_root` in camera space (`rotator_axes(view.rotation)`) so Maya's
+/// native `.upk` arms AND her bone-attached `R_Weapon_Bone` weapon move together as one locked unit with zero hand
+/// detachment (lane WE1; **UNVERIFIED** host stand-in presentation).
+///
+/// - When `pose.is_neutral()`, returns `*arms_root` bit-identically.
+/// - Non-finite `arms_root` or `view.eye` safely returns `*arms_root` unchanged.
+/// - Callers that apply this to `arms_root` should keep `LoadoutVisuals::combat_pose` neutral so no offset is
+///   double-applied to the bone-attached weapon.
+pub fn apply_combat_pose_to_arms_root(
+    view: &ViewPose,
+    arms_root: &Affine,
+    family: WeaponFamily,
+    pose: CombatViewmodelPose,
+) -> Affine {
+    let p = pose.sanitized();
+    if p.is_neutral() || !arms_root.is_finite() || !view.eye.iter().all(|c| c.is_finite()) {
+        return *arms_root;
+    }
+    let (dpos, drot) = ads_rig_camera_offset(family, p);
+    let has_rot = drot.iter().any(|&a| a.is_finite() && a.abs() > 1e-6);
+    let shifted = if has_rot {
+        let Some(eye) = Placement::new(view.eye, view.rotation, 1.0, [1.0; 3]).affine() else {
+            return *arms_root;
+        };
+        let eye_inv = rigid_inverse(&eye);
+        let cam_delta = feel_local_affine(dpos, drot);
+        arms_root.then(&eye_inv).then(&cam_delta).then(&eye)
+    } else {
+        let [fwd, right, up] = rotator_axes(view.rotation);
+        let mut out = *arms_root;
+        for axis in 0..3 {
+            out.translation[axis] += fwd[axis] * f64::from(dpos[0])
+                + right[axis] * f64::from(dpos[1])
+                + up[axis] * f64::from(dpos[2]);
+        }
+        out
+    };
+    if shifted.is_finite() {
+        shifted
+    } else {
+        *arms_root
+    }
+}
+
 /// Per-family camera-space ADS centering delta `[dx_fwd, dy_right, dz_up]` in uu (`UNVERIFIED` host stand-in):
 /// pulls slightly back (`-X`), shifts left toward screen center (`-Y` cancelling hip right offset), and raises sight
 /// line (`+Z`).
@@ -1986,11 +2111,16 @@ pub fn evaluate_procedural_arms_pose_with_combat(
         r_roll += f64::from(drot[2]);
 
         if combat.ads_blend > 0.0 {
-            let ads_w = f64::from(combat_smoothstep(combat.ads_blend));
+            let melee_env = if combat.melee_t > 0.0 && combat.melee_t < 1.0 {
+                sin_f64(std::f64::consts::PI * f64::from(combat.melee_t)).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let ads_w = f64::from(combat_smoothstep(combat.ads_blend)) * (1.0 - melee_env);
             let center = ads_center_delta_for_family(family);
-            l_cam[0] += f64::from(center[0]) * ads_w * 0.85;
-            l_cam[1] += f64::from(center[1]) * ads_w * 0.85;
-            l_cam[2] += f64::from(center[2]) * ads_w * 0.85;
+            l_cam[0] += f64::from(center[0]) * ads_w;
+            l_cam[1] += f64::from(center[1]) * ads_w;
+            l_cam[2] += f64::from(center[2]) * ads_w;
         }
         if combat.melee_t > 0.0 && combat.melee_t < 1.0 {
             let m_env = sin_f64(std::f64::consts::PI * f64::from(combat.melee_t)).clamp(0.0, 1.0);
@@ -2160,6 +2290,45 @@ impl WeaponVisualSlot {
         self
     }
 
+    /// Infers this weapon slot's [`WeaponOpticKind`] from its weapon family, Gestalt sight fragments, or title
+    /// (lane WE1; **UNVERIFIED** host stand-in presentation).
+    pub fn optic_kind(&self) -> WeaponOpticKind {
+        if matches!(self.family, WeaponFamily::SniperRifle | WeaponFamily::Launcher) {
+            return WeaponOpticKind::MagnifyingScope;
+        }
+        let is_sight_hint = |name: &str| {
+            let lower = name.to_ascii_lowercase();
+            lower.contains("sight")
+                || lower.contains("scope")
+                || lower.contains("reflex")
+                || lower.contains("holo")
+                || lower.contains("reddot")
+                || lower.contains("red_dot")
+        };
+        let key_frags = self
+            .key
+            .as_ref()
+            .map(|k| k.gestalt_fragments.as_slice())
+            .unwrap_or(&[]);
+        let mut saw_sight_fragment = false;
+        let mut best = WeaponOpticKind::IronSights;
+        for frag in key_frags.iter().chain(self.assembled.kept_fragments.iter()) {
+            if !is_sight_hint(frag) {
+                continue;
+            }
+            saw_sight_fragment = true;
+            match infer_weapon_optic_kind(self.family, Some(frag)) {
+                WeaponOpticKind::MagnifyingScope => return WeaponOpticKind::MagnifyingScope,
+                WeaponOpticKind::ReflexSight => best = WeaponOpticKind::ReflexSight,
+                WeaponOpticKind::IronSights => {}
+            }
+        }
+        if saw_sight_fragment {
+            return best;
+        }
+        infer_weapon_optic_kind(self.family, Some(&self.title))
+    }
+
     /// Uploads this weapon's mesh and full live GPU `Master_Gun` + normal-map material specs via
     /// [`SkinnedMesh::new_with_specs`].
     pub fn attach(
@@ -2317,6 +2486,15 @@ impl LoadoutVisuals {
         self.active_slot()
             .map(|s| s.family)
             .unwrap_or(WeaponFamily::Pistol)
+    }
+
+    /// Infers the active weapon slot's [`WeaponOpticKind`] (`IronSights`, `ReflexSight`, or `MagnifyingScope`)
+    /// from its sight/part names or weapon family via [`infer_weapon_optic_kind`]
+    /// (lane WE1; **UNVERIFIED** host stand-in presentation).
+    pub fn active_optic_kind(&self) -> WeaponOpticKind {
+        self.active_slot()
+            .map(WeaponVisualSlot::optic_kind)
+            .unwrap_or(WeaponOpticKind::IronSights)
     }
 
     /// Uploads every assembled weapon slot to the GPU.
@@ -3124,5 +3302,251 @@ mod w2_tests {
         assert!(nan_vis.combat_pose().is_neutral());
         let nan_world = nan_vis.compute_weapon_world(&view, None, ([0.0; 3], [0.0; 3])).unwrap();
         assert_eq!(nan_world, hip_world);
+    }
+
+    #[test]
+    fn ads_rig_camera_offset_and_apply_combat_pose_to_arms_root_move_locked_rig_rigidly() {
+        let expected_ads = [
+            (WeaponFamily::Pistol, [-2.0f32, -7.2, 2.6]),
+            (WeaponFamily::Smg, [-2.5, -7.8, 2.8]),
+            (WeaponFamily::AssaultRifle, [-3.0, -8.2, 3.0]),
+            (WeaponFamily::SniperRifle, [-3.5, -8.4, 3.2]),
+            (WeaponFamily::Shotgun, [-2.5, -7.8, 2.8]),
+            (WeaponFamily::Launcher, [-2.0, -7.0, 2.4]),
+        ];
+        for (family, want_pos) in expected_ads {
+            let (pos, rot) = ads_rig_camera_offset(family, CombatViewmodelPose::new(1.0, 0.0, 0.0));
+            assert!((pos[0] - want_pos[0]).abs() < 1e-5, "{family:?} dx");
+            assert!((pos[1] - want_pos[1]).abs() < 1e-5, "{family:?} dy");
+            assert!((pos[2] - want_pos[2]).abs() < 1e-5, "{family:?} dz");
+            assert_eq!(rot, [0.0, 0.0, 0.0]);
+        }
+
+        // Melee slash and grenade dip produce smooth finite non-zero offsets.
+        let (melee_pos, melee_rot) = ads_rig_camera_offset(WeaponFamily::Pistol, CombatViewmodelPose::new(0.0, 0.45, 0.0));
+        assert!(melee_pos.iter().all(|c| c.is_finite()) && melee_rot.iter().all(|c| c.is_finite()));
+        assert!(melee_pos[0] > 5.0 && melee_pos[1] < -5.0 && melee_rot[2] < -0.15);
+
+        let (nade_pos, nade_rot) = ads_rig_camera_offset(WeaponFamily::Smg, CombatViewmodelPose::new(0.0, 0.0, 0.5));
+        assert!(nade_pos.iter().all(|c| c.is_finite()) && nade_rot.iter().all(|c| c.is_finite()));
+        assert!(nade_pos[2] < -4.0 && nade_rot[0] < -0.1);
+
+        // Rotated camera view: yaw +90 deg (+16384 ru), pitch -15 deg (-2731 ru).
+        let view = ViewPose {
+            eye: [120.0, -45.0, 210.0],
+            rotation: Rotator::new(-2731, 16384, 0),
+            fly: false,
+        };
+        let arms_root = Placement::new([110.0, -25.0, 195.0], Rotator::new(1000, 16384, 500), 1.0, [1.0; 3])
+            .affine()
+            .expect("valid arms_root");
+
+        // 1. Neutral pose returns `arms_root` bit-identically.
+        let neutral = apply_combat_pose_to_arms_root(&view, &arms_root, WeaponFamily::AssaultRifle, CombatViewmodelPose::default());
+        assert_eq!(neutral, arms_root);
+
+        // 2. NaN/Inf combat poses sanitize back to neutral (bit-identical `arms_root`).
+        let nan_pose = CombatViewmodelPose {
+            ads_blend: f32::NAN,
+            melee_t: f32::INFINITY,
+            grenade_t: f32::NEG_INFINITY,
+        };
+        assert_eq!(
+            apply_combat_pose_to_arms_root(&view, &arms_root, WeaponFamily::Pistol, nan_pose),
+            arms_root
+        );
+
+        // 3. Full ADS translates arms_root strictly along camera axes (`rotator_axes(view.rotation)`).
+        let ads_root = apply_combat_pose_to_arms_root(
+            &view,
+            &arms_root,
+            WeaponFamily::AssaultRifle,
+            CombatViewmodelPose::new(1.0, 0.0, 0.0),
+        );
+        assert!(ads_root.is_finite());
+        assert_eq!(ads_root.rows, arms_root.rows);
+        let [fwd, right, up] = rotator_axes(view.rotation);
+        for axis in 0..3 {
+            let expected = arms_root.translation[axis]
+                + fwd[axis] * (-3.0)
+                + right[axis] * (-8.2)
+                + up[axis] * 3.0;
+            assert!(
+                (ads_root.translation[axis] - expected).abs() < 1e-6,
+                "axis {axis}: got {}, expected {expected}",
+                ads_root.translation[axis]
+            );
+        }
+
+        // 4. Locked-rig rigidity: distance between Maya's hand and bone-attached weapon grip stays invariant
+        //    under ADS, melee slash (with camera-space rotation), and grenade throw dip.
+        let hand_model = Placement::new([28.0, 11.0, -12.0], Rotator::default(), 1.0, [1.0; 3])
+            .affine()
+            .unwrap();
+        let weapon_bone_model = Placement::new([30.0, 10.0, -8.0], Rotator::default(), 1.0, [1.0; 3])
+            .affine()
+            .unwrap();
+        let weapon_align = native_weapon_bone_alignment();
+        let dist3 = |a: [f64; 3], b: [f64; 3]| -> f64 {
+            let dx = a[0] - b[0];
+            let dy = a[1] - b[1];
+            let dz = a[2] - b[2];
+            sqrt_f64(dx * dx + dy * dy + dz * dz)
+        };
+        let base_hand_w = hand_model.then(&arms_root).translation;
+        let base_gun_w = weapon_align.then(&weapon_bone_model).then(&arms_root).translation;
+        let base_sep = dist3(base_hand_w, base_gun_w);
+
+        for pose in [
+            CombatViewmodelPose::new(1.0, 0.0, 0.0),
+            CombatViewmodelPose::new(0.0, 0.45, 0.0),
+            CombatViewmodelPose::new(0.0, 0.0, 0.5),
+            CombatViewmodelPose::new(0.6, 0.3, 0.4),
+        ] {
+            let shifted_root = apply_combat_pose_to_arms_root(&view, &arms_root, WeaponFamily::Smg, pose);
+            assert!(shifted_root.is_finite());
+            let hand_w = hand_model.then(&shifted_root).translation;
+            let gun_w = weapon_align.then(&weapon_bone_model).then(&shifted_root).translation;
+            let sep = dist3(hand_w, gun_w);
+            assert!(
+                (sep - base_sep).abs() < 1e-5,
+                "hand-to-weapon separation drifted for {pose:?}: base={base_sep}, shifted={sep}"
+            );
+        }
+
+        // Non-finite view.eye returns arms_root unchanged when rotation path runs.
+        let bad_view = ViewPose {
+            eye: [f32::NAN, 0.0, 0.0],
+            rotation: Rotator::default(),
+            fly: false,
+        };
+        assert_eq!(
+            apply_combat_pose_to_arms_root(
+                &bad_view,
+                &arms_root,
+                WeaponFamily::Pistol,
+                CombatViewmodelPose::new(0.0, 0.45, 0.0),
+            ),
+            arms_root
+        );
+    }
+
+    #[test]
+    fn procedural_arms_pose_keeps_constant_hand_distance_during_ads() {
+        let bone = |name: &str, parent: Option<usize>, pos: [f32; 3]| {
+            Bone::new(name, parent, BoneTransform::new([0.0, 0.0, 0.0, 1.0], pos))
+        };
+        let bones = vec![
+            bone("Root", None, [0.0, 0.0, 0.0]),
+            bone("Camera", Some(0), [0.0, 0.0, 165.0]),
+            bone("R_UpperArm", Some(0), [5.0, 15.0, 145.0]),
+            bone("R_Forearm", Some(2), [0.0, 5.0, -25.0]),
+            bone("R_Hand", Some(3), [0.0, 0.0, -24.0]),
+            bone("R_Weapon_Bone", Some(4), [0.0, 0.0, 0.0]),
+            bone("L_UpperArm", Some(0), [5.0, -15.0, 145.0]),
+            bone("L_Forearm", Some(6), [0.0, -5.0, -25.0]),
+            bone("L_Hand", Some(7), [0.0, 0.0, -24.0]),
+        ];
+        let v = |i: usize, p: [f32; 3]| SkinVertex::new(p, [0.0, 0.0], i, vec![Influence::new(0, 1.0)]);
+        let mesh = SkeletalMesh::new(
+            bones,
+            vec![v(0, [0.0, 0.0, 0.0]), v(1, [1.0, 0.0, 0.0]), v(2, [0.0, 1.0, 0.0])],
+            vec![0, 1, 2],
+            vec![SkinSection::new(0, 0, 1)],
+            vec!["Mat0".to_string()],
+        );
+        let skel = Skeleton::new(&mesh).expect("synthetic arms skeleton");
+        let cam = mesh.bone_index("Camera").unwrap();
+        let rh = mesh.bone_index("R_Hand").unwrap();
+        let lh = mesh.bone_index("L_Hand").unwrap();
+
+        let dist3 = |a: [f64; 3], b: [f64; 3]| -> f64 {
+            let dx = a[0] - b[0];
+            let dy = a[1] - b[1];
+            let dz = a[2] - b[2];
+            sqrt_f64(dx * dx + dy * dy + dz * dz)
+        };
+
+        for family in WeaponFamily::ALL {
+            let hip = evaluate_procedural_arms_pose_with_combat(
+                &skel,
+                cam,
+                0.0,
+                ArmsAction::Idle,
+                0.0,
+                family,
+                CombatViewmodelPose::new(0.0, 0.0, 0.0),
+            )
+            .expect("hip pose");
+            let ads = evaluate_procedural_arms_pose_with_combat(
+                &skel,
+                cam,
+                0.0,
+                ArmsAction::Idle,
+                0.0,
+                family,
+                CombatViewmodelPose::new(1.0, 0.0, 0.0),
+            )
+            .expect("ads pose");
+
+            let r_shift = dist3(hip.model[rh].translation, ads.model[rh].translation);
+            let l_shift = dist3(hip.model[lh].translation, ads.model[lh].translation);
+            assert!(
+                r_shift > 8.0 && l_shift > 8.0,
+                "both hands must visibly move into ADS for {family:?}: r_shift={r_shift}, l_shift={l_shift}"
+            );
+
+            let hip_sep = dist3(hip.model[lh].translation, hip.model[rh].translation);
+            let ads_sep = dist3(ads.model[lh].translation, ads.model[rh].translation);
+            assert!(
+                (ads_sep - hip_sep).abs() < 0.1,
+                "L_Hand <-> R_Hand distance must stay locked across ADS for {family:?}: hip={hip_sep}, ads={ads_sep}"
+            );
+        }
+    }
+
+    #[test]
+    fn loadout_visuals_active_optic_kind_detects_scoped_reflex_and_iron_sights() {
+        let make_slot = |title: &str, family: WeaponFamily, frags: Vec<&str>| -> WeaponVisualSlot {
+            let assembled = native_skeletal_weapon_to_assembled(&synthetic_nongestalt_native_mesh())
+                .expect("synthetic weapon assembled");
+            let mut visual = WeaponVisualSlot::from_assembled(title, family, assembled, Vec::new())
+                .expect("weapon visual slot");
+            visual.key = Some(WeaponVisualKey {
+                title: title.to_string(),
+                balance_path: None,
+                gestalt_def_path: None,
+                gestalt_fragments: frags.into_iter().map(String::from).collect(),
+                nongestalt_meshes: Vec::new(),
+                skin_material_path: None,
+            });
+            visual
+        };
+
+        // Empty visuals fall back to IronSights.
+        let empty = LoadoutVisuals::new(Vec::new());
+        assert_eq!(empty.active_optic_kind(), WeaponOpticKind::IronSights);
+
+        let mut visuals = LoadoutVisuals::new(vec![
+            Some(make_slot("Synthetic Sniper", WeaponFamily::SniperRifle, vec!["Body_Jakobs"])),
+            Some(make_slot("Scoped AR", WeaponFamily::AssaultRifle, vec!["Body_Dahl", "AR_Sight_Hyperion"])),
+            Some(make_slot("Iron AR", WeaponFamily::AssaultRifle, vec!["Body_Vladof", "AR_Sight_None"])),
+            Some(make_slot("Reflex Pistol", WeaponFamily::Pistol, vec!["Body_Jakobs", "Pistol_Sight_Jakobs"])),
+            Some(make_slot("Scoped Pistol", WeaponFamily::Pistol, vec!["Body_Hyperion", "Pistol_Scope_Hyperion"])),
+            Some(make_slot("Basic SMG", WeaponFamily::Smg, vec!["Body_Bandit"])),
+        ]);
+
+        let expected = [
+            WeaponOpticKind::MagnifyingScope,
+            WeaponOpticKind::MagnifyingScope,
+            WeaponOpticKind::IronSights,
+            WeaponOpticKind::ReflexSight,
+            WeaponOpticKind::MagnifyingScope,
+            WeaponOpticKind::IronSights,
+        ];
+        for (idx, want) in expected.into_iter().enumerate() {
+            visuals.set_active(idx);
+            assert_eq!(visuals.active_optic_kind(), want, "slot {idx}");
+        }
     }
 }
