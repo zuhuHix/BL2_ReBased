@@ -90,8 +90,9 @@ use crate::draw::{
 use crate::frame::Mat4;
 use crate::scene::ExportKey;
 use crate::lighting::{
-    DynamicLight, DynamicLightKind, MAX_DYNAMIC_LIGHTS, PostProcessSettings, SceneLights,
-    select_dynamic_lights,
+    DEFAULT_DYNAMIC_LIGHT_CULL_DISTANCE_UU, DISCRETE_GPU_MAX_DYNAMIC_LIGHTS, DynamicLight,
+    DynamicLightKind, INTEGRATED_GPU_MAX_DYNAMIC_LIGHTS, MAX_DYNAMIC_LIGHTS, PostProcessSettings,
+    SceneLights, camera_light_importance, select_dynamic_lights,
 };
 use crate::material::{
     Blend, BspMaterialPaths, DEFAULT_DIELECTRIC_SPECULAR_COLOR, DEFAULT_SPECULAR_POWER,
@@ -136,6 +137,25 @@ const GLOBALS_BYTES: u64 = 176;
 pub const GPU_LIGHT_BYTES: usize = 64;
 /// Bytes of the bounded GPU dynamic light uniform buffer: 16-byte header + `MAX_DYNAMIC_LIGHTS` entries.
 pub const LIGHTS_BUFFER_BYTES: u64 = (16 + MAX_DYNAMIC_LIGHTS * GPU_LIGHT_BYTES) as u64;
+/// Balanced default active dynamic light cap per frame on [`SceneRenderer`] before explicit GPU tier
+/// configuration (**UNVERIFIED** host performance budget; between [`INTEGRATED_GPU_MAX_DYNAMIC_LIGHTS`]
+/// and [`DISCRETE_GPU_MAX_DYNAMIC_LIGHTS`]).
+pub const DEFAULT_SCENE_MAX_DYNAMIC_LIGHTS: usize = 32;
+/// Minimum distance (uu) beyond a batch's bounding sphere before tiny-detail screen-size culling may
+/// skip it so nearby props never cull (**UNVERIFIED** host performance heuristic).
+pub const DEFAULT_DETAIL_CULL_MIN_DIST_UU: f32 = 900.0;
+/// Default angular radius threshold (`radius / distance`, ~3 px at 720p) below which a distant static
+/// detail batch is culled (**UNVERIFIED** host performance heuristic).
+pub const DEFAULT_DETAIL_CULL_TAN_THRESHOLD: f32 = 0.004;
+/// Integrated/software/virtual GPU angular radius threshold (~4.5 px at 720p; **UNVERIFIED** host
+/// performance heuristic).
+pub const INTEGRATED_GPU_DETAIL_CULL_TAN_THRESHOLD: f32 = 0.006;
+/// Squared camera translation threshold (uu^2, `32^2`) before re-running dynamic light frustum culling
+/// (**UNVERIFIED** host caching heuristic).
+const LIGHT_CULL_MOVE_THRESHOLD_SQ_UU: f64 = 32.0 * 32.0;
+/// Cosine of 3 degrees: camera rotation threshold before re-running dynamic light frustum culling
+/// (**UNVERIFIED** host caching heuristic).
+const LIGHT_CULL_ROTATION_COS_THRESHOLD: f64 = 0.998_629_534_754_573_8;
 /// Default Sanctuary `HeightFogComponent.Height` fallback (world Z in UE3 uu) when `HeightFog` is absent or its
 /// `height` is non-finite (`Sanctuary_Light:HeightFog_0.HeightFogComponent_0.Height = 8014.5215`; UNVERIFIED).
 pub const DEFAULT_FOG_HEIGHT: f32 = 8_014.5;
@@ -477,45 +497,63 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         var dynamic_sum = vec3<f32>(0.0, 0.0, 0.0);
         var dynamic_spec = vec3<f32>(0.0, 0.0, 0.0);
         let light_count = min(dynamic_lights.count.x, 128u);
-        for (var i = 0u; i < light_count; i = i + 1u) {
-            let dl = dynamic_lights.lights[i];
-            let to_light = dl.pos_inv_radius.xyz - in.world_pos;
-            let dist_sq = dot(to_light, to_light);
-            let inv_r = dl.pos_inv_radius.w;
-            if (inv_r > 0.0 && dist_sq > 1e-8) {
-                let dist = sqrt(dist_sq);
-                let norm_d = dist * inv_r;
-                if (norm_d < 1.0) {
-                    let l_dir = to_light / dist;
-                    let ndotl = max(dot(shaded_n, l_dir), 0.0);
-                    if (ndotl > 0.0) {
-                        let base_atten = clamp(1.0 - norm_d, 0.0, 1.0);
-                        let falloff = clamp(dl.cone_params.y, 0.25, 16.0);
-                        var atten = 0.0;
-                        if (base_atten > 0.0) {
-                            atten = pow(base_atten, falloff);
-                        }
-                        if (dl.color_kind.w > 0.5) {
-                            let spot_dir_len = length(dl.dir_cos_outer.xyz);
-                            if (spot_dir_len > 1e-6) {
-                                let spot_dir = dl.dir_cos_outer.xyz / spot_dir_len;
-                                let cos_theta = dot(-l_dir, spot_dir);
-                                let cos_outer = clamp(dl.dir_cos_outer.w, -1.0, 0.9999);
-                                let cos_inner = clamp(max(dl.cone_params.x, cos_outer + 1e-4), cos_outer + 1e-4, 1.0);
-                                atten = atten * smoothstep(cos_outer, cos_inner, cos_theta);
-                            } else {
-                                atten = 0.0;
-                            }
-                        }
-                        if (atten > 0.0) {
-                            dynamic_sum = dynamic_sum + dl.color_kind.rgb * (ndotl * atten);
-                            let half_raw = l_dir + view_dir;
-                            let half_len = length(half_raw);
-                            if (half_len > 1e-6) {
-                                let half_vec = half_raw / half_len;
-                                let ndoth = max(dot(shaded_n, half_vec), 0.0);
-                                let spec_lobe = pow(ndoth, spec_power);
-                                dynamic_spec = dynamic_spec + dl.color_kind.rgb * (spec_lobe * spec_norm * fresnel_factor * atten);
+        if (light_count > 0u) {
+            for (var i = 0u; i < light_count; i = i + 1u) {
+                let dl = dynamic_lights.lights[i];
+                let to_light = dl.pos_inv_radius.xyz - in.world_pos;
+                let dist_sq = dot(to_light, to_light);
+                let inv_r = dl.pos_inv_radius.w;
+                if (inv_r > 0.0 && dist_sq > 1e-8) {
+                    let norm_d_sq = dist_sq * (inv_r * inv_r);
+                    if (norm_d_sq < 1.0) {
+                        let n_dot_to_light = dot(shaded_n, to_light);
+                        if (n_dot_to_light > 0.0) {
+                            let dist = sqrt(dist_sq);
+                            let norm_d = dist * inv_r;
+                            if (norm_d < 1.0) {
+                                let inv_dist = 1.0 / dist;
+                                let l_dir = to_light * inv_dist;
+                                let ndotl = n_dot_to_light * inv_dist;
+                                var spot_atten = 1.0;
+                                if (dl.color_kind.w > 0.5) {
+                                    let spot_dir_len = length(dl.dir_cos_outer.xyz);
+                                    if (spot_dir_len > 1e-6) {
+                                        let spot_dir = dl.dir_cos_outer.xyz / spot_dir_len;
+                                        let cos_theta = dot(-l_dir, spot_dir);
+                                        let cos_outer = clamp(dl.dir_cos_outer.w, -1.0, 0.9999);
+                                        if (cos_theta <= cos_outer) {
+                                            spot_atten = 0.0;
+                                        } else {
+                                            let cos_inner = clamp(max(dl.cone_params.x, cos_outer + 1e-4), cos_outer + 1e-4, 1.0);
+                                            spot_atten = smoothstep(cos_outer, cos_inner, cos_theta);
+                                        }
+                                    } else {
+                                        spot_atten = 0.0;
+                                    }
+                                }
+                                if (spot_atten > 0.0) {
+                                    let base_atten = clamp(1.0 - norm_d, 0.0, 1.0);
+                                    let falloff = clamp(dl.cone_params.y, 0.25, 16.0);
+                                    var atten = 0.0;
+                                    if (base_atten > 0.0) {
+                                        atten = pow(base_atten, falloff) * spot_atten;
+                                    }
+                                    if (atten > 0.0) {
+                                        dynamic_sum = dynamic_sum + dl.color_kind.rgb * (ndotl * atten);
+                                        if (atten > 0.02) {
+                                            let half_raw = l_dir + view_dir;
+                                            let half_len = length(half_raw);
+                                            if (half_len > 1e-6) {
+                                                let half_vec = half_raw / half_len;
+                                                let ndoth = max(dot(shaded_n, half_vec), 0.0);
+                                                if (ndoth > 0.0) {
+                                                    let spec_lobe = pow(ndoth, spec_power);
+                                                    dynamic_spec = dynamic_spec + dl.color_kind.rgb * (spec_lobe * spec_norm * fresnel_factor * atten);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -696,18 +734,31 @@ fn globals_bytes(view_proj: &Mat4, eye: [f32; 3], lighting: &Lighting) -> Vec<u8
     out
 }
 
-/// Packs up to [`MAX_DYNAMIC_LIGHTS`] finite point/spot lights deterministically into the GPU `LightBuffer` layout
-/// (`LIGHTS_BUFFER_BYTES` bytes). Returns `(buffer_bytes, active_count)`.
+/// Packs an ordered iterator of valid dynamic lights (up to `max_lights.min(MAX_DYNAMIC_LIGHTS)`)
+/// directly into `out` (resized/cleared to `LIGHTS_BUFFER_BYTES`), returning the active light count packed.
+/// Reuses `out`'s allocation so per-frame GPU light uploads allocate zero heap memory.
 ///
 /// **Status: UNVERIFIED** clean-room host lighting layout.
-pub fn pack_dynamic_lights(lights: &[DynamicLight]) -> (Vec<u8>, usize) {
-    let selected = select_dynamic_lights(lights, MAX_DYNAMIC_LIGHTS);
-    let mut out = vec![0u8; LIGHTS_BUFFER_BYTES as usize];
+fn pack_dynamic_lights_ordered_into<'a>(
+    lights: impl IntoIterator<Item = &'a DynamicLight>,
+    max_lights: usize,
+    out: &mut Vec<u8>,
+) -> usize {
+    let cap = max_lights.min(MAX_DYNAMIC_LIGHTS);
+    let total_bytes = LIGHTS_BUFFER_BYTES as usize;
+    if out.len() != total_bytes {
+        out.resize(total_bytes, 0u8);
+    } else {
+        out.fill(0u8);
+    }
     let mut active = 0usize;
     let mut offset = 16usize;
-    for light in &selected {
-        if active >= MAX_DYNAMIC_LIGHTS {
+    for light in lights {
+        if active >= cap {
             break;
+        }
+        if !light.is_valid() {
+            continue;
         }
         let inv_radius = 1.0 / light.radius;
         let scaled_color = [
@@ -757,7 +808,27 @@ pub fn pack_dynamic_lights(lights: &[DynamicLight]) -> (Vec<u8>, usize) {
     }
     let count_u32 = u32::try_from(active).unwrap_or(0);
     out[0..4].copy_from_slice(&count_u32.to_le_bytes());
+    active
+}
+
+/// Packs up to `max_lights.min(MAX_DYNAMIC_LIGHTS)` finite point/spot lights deterministically into
+/// the GPU `LightBuffer` layout (`LIGHTS_BUFFER_BYTES` bytes). Returns `(buffer_bytes, active_count)`.
+///
+/// **Status: UNVERIFIED** clean-room host lighting layout.
+pub fn pack_dynamic_lights_capped(lights: &[DynamicLight], max_lights: usize) -> (Vec<u8>, usize) {
+    let cap = max_lights.min(MAX_DYNAMIC_LIGHTS);
+    let selected = select_dynamic_lights(lights, cap);
+    let mut out = vec![0u8; LIGHTS_BUFFER_BYTES as usize];
+    let active = pack_dynamic_lights_ordered_into(&selected, cap, &mut out);
     (out, active)
+}
+
+/// Packs up to [`MAX_DYNAMIC_LIGHTS`] finite point/spot lights deterministically into the GPU `LightBuffer` layout
+/// (`LIGHTS_BUFFER_BYTES` bytes). Returns `(buffer_bytes, active_count)`.
+///
+/// **Status: UNVERIFIED** clean-room host lighting layout.
+pub fn pack_dynamic_lights(lights: &[DynamicLight]) -> (Vec<u8>, usize) {
+    pack_dynamic_lights_capped(lights, MAX_DYNAMIC_LIGHTS)
 }
 
 /// The mips of `texture` the GPU can take as one chain: the first resident mip and each following one that halves
@@ -1398,16 +1469,84 @@ fn material_bytes(
     v.iter().flat_map(|f| f.to_le_bytes()).collect()
 }
 
+/// Computes an enclosing bounding sphere `(center, radius)` from a finite ordered AABB `(min, max)`.
+/// Returns `None` if any coordinate is non-finite or unordered.
+pub(crate) fn aabb_bounding_sphere(min: [f32; 3], max: [f32; 3]) -> Option<([f32; 3], f32)> {
+    if !min.iter().all(|c| c.is_finite())
+        || !max.iter().all(|c| c.is_finite())
+        || min[0] > max[0]
+        || min[1] > max[1]
+        || min[2] > max[2]
+    {
+        return None;
+    }
+    let cx = 0.5 * (f64::from(min[0]) + f64::from(max[0]));
+    let cy = 0.5 * (f64::from(min[1]) + f64::from(max[1]));
+    let cz = 0.5 * (f64::from(min[2]) + f64::from(max[2]));
+    let hx = 0.5 * (f64::from(max[0]) - f64::from(min[0]));
+    let hy = 0.5 * (f64::from(max[1]) - f64::from(min[1]));
+    let hz = 0.5 * (f64::from(max[2]) - f64::from(min[2]));
+    let radius = sqrt_f64(hx * hx + hy * hy + hz * hz);
+    let center = [cx as f32, cy as f32, cz as f32];
+    let r = radius as f32;
+    if center.iter().all(|c| c.is_finite()) && r.is_finite() && r >= 0.0 {
+        Some((center, r))
+    } else {
+        None
+    }
+}
+
+/// Returns `true` when a static bounding sphere `(center, radius)` is tiny and far enough from `eye`
+/// to be skipped by conservative detail culling (**UNVERIFIED** host performance heuristic).
+///
+/// Conservatively returns `false` (keep visible) on non-finite inputs, zero/negative thresholds,
+/// or whenever the sphere lies within `min_cull_dist_uu` of `eye`.
+pub fn should_cull_tiny_detail_sphere(
+    center: [f32; 3],
+    radius: f32,
+    eye: [f32; 3],
+    min_cull_dist_uu: f32,
+    tan_threshold: f32,
+) -> bool {
+    if !center.iter().all(|c| c.is_finite())
+        || !eye.iter().all(|c| c.is_finite())
+        || !radius.is_finite()
+        || radius < 0.0
+        || !min_cull_dist_uu.is_finite()
+        || min_cull_dist_uu < 0.0
+        || !tan_threshold.is_finite()
+        || tan_threshold <= 0.0
+    {
+        return false;
+    }
+    let dx = f64::from(center[0]) - f64::from(eye[0]);
+    let dy = f64::from(center[1]) - f64::from(eye[1]);
+    let dz = f64::from(center[2]) - f64::from(eye[2]);
+    let dist_sq = dx * dx + dy * dy + dz * dz;
+    let r = f64::from(radius);
+    let min_d = f64::from(min_cull_dist_uu) + r;
+    let min_d_sq = min_d * min_d;
+    let t = f64::from(tan_threshold);
+    let t_sq = t * t;
+    if !dist_sq.is_finite() || !min_d_sq.is_finite() || !t_sq.is_finite() {
+        return false;
+    }
+    dist_sq > min_d_sq && (r * r) < dist_sq * t_sq
+}
+
 /// Six clip-space frustum planes extracted via the Gribb-Hartmann method for `wgpu` clip space
 /// (`x in [-w, w]`, `y in [-w, w]`, `z in [0, w]`), supporting both reverse-Z infinite perspective
 /// ([`crate::frame::perspective_reverse_z_infinite`]) and finite reverse-Z perspective
 /// ([`crate::frame::perspective_reverse_z`]).
 ///
 /// Each plane `(a, b, c, d)` defines the inside half-space `a * x + b * y + c * z + d >= 0`.
-/// Any non-finite matrix or AABB coordinate disables culling conservatively (returns `true`).
+/// Any non-finite matrix or AABB/sphere coordinate disables culling conservatively (returns `true`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Frustum {
     planes: [[f64; 4]; 6],
+    /// Precomputed `sqrt(a^2 + b^2 + c^2)` per plane (`0.0` for degenerate/zero-normal planes)
+    /// so [`Frustum::intersects_sphere`] avoids per-sphere square roots.
+    plane_norms: [f64; 6],
     valid: bool,
 }
 
@@ -1418,6 +1557,7 @@ impl Frustum {
         if !view_proj.is_finite() {
             return Frustum {
                 planes: [[0.0; 4]; 6],
+                plane_norms: [0.0; 6],
                 valid: false,
             };
         }
@@ -1445,7 +1585,61 @@ impl Frustum {
             r2,          // Far:    z >= 0 (no-op zero-normal plane for reverse-Z infinite)
         ];
         let valid = planes.iter().flatten().all(|v| v.is_finite());
-        Frustum { planes, valid }
+        let mut plane_norms = [0.0; 6];
+        if valid {
+            for (dst, p) in plane_norms.iter_mut().zip(planes.iter()) {
+                let norm_sq = p[0] * p[0] + p[1] * p[1] + p[2] * p[2];
+                if norm_sq.is_finite() && norm_sq > 0.0 {
+                    let norm = sqrt_f64(norm_sq);
+                    if norm.is_finite() && norm > 0.0 {
+                        *dst = norm;
+                    }
+                }
+            }
+        }
+        Frustum {
+            planes,
+            plane_norms,
+            valid,
+        }
+    }
+
+    /// Returns the six clip-space frustum planes as `f32` `[a, b, c, d]` tuples
+    /// (zeroed when this frustum is invalid).
+    pub fn planes_f32(&self) -> [[f32; 4]; 6] {
+        if !self.valid {
+            return [[0.0; 4]; 6];
+        }
+        self.planes
+            .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32, p[3] as f32])
+    }
+
+    /// Returns `true` if the world-space sphere `(center, radius)` may intersect this frustum
+    /// (conservatively returns `true` when this frustum is invalid, any input is non-finite, or
+    /// `radius < 0.0`). Returns `false` only when the sphere lies strictly outside at least one
+    /// finite plane with a non-zero normal.
+    pub fn intersects_sphere(&self, center: [f32; 3], radius: f32) -> bool {
+        if !self.valid
+            || !center.iter().all(|c| c.is_finite())
+            || !radius.is_finite()
+            || radius < 0.0
+        {
+            return true;
+        }
+        let cx = f64::from(center[0]);
+        let cy = f64::from(center[1]);
+        let cz = f64::from(center[2]);
+        let r = f64::from(radius);
+        for (p, &norm) in self.planes.iter().zip(self.plane_norms.iter()) {
+            if norm <= 0.0 {
+                continue;
+            }
+            let dist = p[0] * cx + p[1] * cy + p[2] * cz + p[3];
+            if dist.is_finite() && dist < -r * norm {
+                return false;
+            }
+        }
+        true
     }
 
     /// Returns `true` if the world-space AABB `(min, max)` may intersect this frustum (or if any plane or
@@ -1521,11 +1715,118 @@ struct GpuBatch {
     /// World-space AABB `(min, max)` enclosing all instances of this batch, or `None` when uncullable
     /// (sky batches, dynamic placements, or non-finite coordinates).
     bounds: Option<([f32; 3], [f32; 3])>,
+    /// Precomputed world-space bounding sphere `(center, radius)` enclosing `bounds`, or `None` when
+    /// uncullable (sky batches, dynamic placements, or non-finite coordinates).
+    bounding_sphere: Option<([f32; 3], f32)>,
     /// Each instance's origin, for the back-to-front order of blended batches.
     origins: Vec<[f32; 3]>,
     /// Per-instance world-space AABB for blended batches (aligned with `origins` when `pass.blended()`,
     /// empty for non-blended batches). A `None` entry is uncullable.
     instance_bounds: Vec<Option<([f32; 3], [f32; 3])>>,
+    /// Precomputed per-instance world-space bounding sphere for blended batches (aligned with
+    /// `instance_bounds`, empty for non-blended batches).
+    instance_spheres: Vec<Option<([f32; 3], f32)>>,
+}
+
+/// Camera pose snapshot used to avoid redundant dynamic-light frustum culling and GPU uploads
+/// when the camera moves `<= 32 uu` and rotates `<= 3 deg` (**UNVERIFIED** host caching heuristic).
+#[derive(Debug, Clone, Copy)]
+struct LightCullCamera {
+    eye: [f32; 3],
+    forward: [f64; 3],
+    up: [f64; 3],
+    focal: f64,
+}
+
+/// Extracts camera orientation (`forward`, `up`, vertical `focal`) from a `view_proj` matrix
+/// built by `frame::perspective_reverse_z*` * `frame::view_matrix`.
+fn extract_camera_orientation(view_proj: &Mat4, eye: [f32; 3]) -> Option<LightCullCamera> {
+    if !view_proj.is_finite() || !eye.iter().all(|c| c.is_finite()) {
+        return None;
+    }
+    let fwd_raw = [
+        f64::from(view_proj.cols[0][3]),
+        f64::from(view_proj.cols[1][3]),
+        f64::from(view_proj.cols[2][3]),
+    ];
+    let fwd_len_sq = fwd_raw[0] * fwd_raw[0] + fwd_raw[1] * fwd_raw[1] + fwd_raw[2] * fwd_raw[2];
+    if !fwd_len_sq.is_finite() || fwd_len_sq <= 1e-12 {
+        return None;
+    }
+    let inv_fwd = 1.0 / sqrt_f64(fwd_len_sq);
+    let forward = [fwd_raw[0] * inv_fwd, fwd_raw[1] * inv_fwd, fwd_raw[2] * inv_fwd];
+
+    let up_raw = [
+        f64::from(view_proj.cols[0][1]),
+        f64::from(view_proj.cols[1][1]),
+        f64::from(view_proj.cols[2][1]),
+    ];
+    let up_len_sq = up_raw[0] * up_raw[0] + up_raw[1] * up_raw[1] + up_raw[2] * up_raw[2];
+    if !up_len_sq.is_finite() || up_len_sq <= 1e-12 {
+        return None;
+    }
+    let focal = sqrt_f64(up_len_sq);
+    let inv_up = 1.0 / focal;
+    let up = [up_raw[0] * inv_up, up_raw[1] * inv_up, up_raw[2] * inv_up];
+    if !forward.iter().all(|c| c.is_finite()) || !up.iter().all(|c| c.is_finite()) || !focal.is_finite() {
+        return None;
+    }
+    Some(LightCullCamera {
+        eye,
+        forward,
+        up,
+        focal,
+    })
+}
+
+/// Returns `true` if `curr` moved `> 32 uu`, rotated `> 3 deg`, or changed FOV significantly from `prev`.
+fn camera_moved_or_rotated(prev: LightCullCamera, curr: LightCullCamera) -> bool {
+    let dx = f64::from(curr.eye[0]) - f64::from(prev.eye[0]);
+    let dy = f64::from(curr.eye[1]) - f64::from(prev.eye[1]);
+    let dz = f64::from(curr.eye[2]) - f64::from(prev.eye[2]);
+    let move_sq = dx * dx + dy * dy + dz * dz;
+    if !move_sq.is_finite() || move_sq > LIGHT_CULL_MOVE_THRESHOLD_SQ_UU {
+        return true;
+    }
+    let fwd_dot = prev.forward[0] * curr.forward[0]
+        + prev.forward[1] * curr.forward[1]
+        + prev.forward[2] * curr.forward[2];
+    let up_dot = prev.up[0] * curr.up[0] + prev.up[1] * curr.up[1] + prev.up[2] * curr.up[2];
+    if !fwd_dot.is_finite()
+        || fwd_dot < LIGHT_CULL_ROTATION_COS_THRESHOLD
+        || !up_dot.is_finite()
+        || up_dot < LIGHT_CULL_ROTATION_COS_THRESHOLD
+    {
+        return true;
+    }
+    (curr.focal - prev.focal).abs() > 1e-2
+}
+
+/// Cached scene dynamic lights and reusable per-frame culling/packing scratch buffers on [`SceneRenderer`].
+struct DynamicLightCache {
+    cached_lights: Vec<DynamicLight>,
+    visible_indices: Vec<usize>,
+    pack_scratch: Vec<u8>,
+    max_dynamic_lights: usize,
+    dirty: bool,
+    initialized: bool,
+    has_encoded_frame: bool,
+    last_cull_camera: Option<LightCullCamera>,
+}
+
+impl DynamicLightCache {
+    fn new(max_dynamic_lights: usize) -> Self {
+        Self {
+            cached_lights: Vec::new(),
+            visible_indices: Vec::new(),
+            pack_scratch: vec![0u8; LIGHTS_BUFFER_BYTES as usize],
+            max_dynamic_lights: max_dynamic_lights.min(MAX_DYNAMIC_LIGHTS),
+            dirty: false,
+            initialized: false,
+            has_encoded_frame: false,
+            last_cull_camera: None,
+        }
+    }
 }
 
 /// GPU location and template state for one section instance of a dynamic-capable placement.
@@ -1545,6 +1846,11 @@ pub struct SceneRenderer {
     globals: wgpu::Buffer,
     lights_buffer: wgpu::Buffer,
     dynamic_light_count: AtomicUsize,
+    light_cache: Mutex<DynamicLightCache>,
+    dynamic_light_cull_distance_uu: f32,
+    detail_cull_min_dist_uu: f32,
+    detail_cull_tan_threshold: f32,
+    blended_scratch: Vec<(usize, u32, [f32; 3])>,
     globals_group: wgpu::BindGroup,
     lighting: Lighting,
     material_groups: Vec<wgpu::BindGroup>,
@@ -2399,6 +2705,7 @@ impl SceneRenderer {
             } else {
                 b.bounds
             };
+            let bounding_sphere = bounds.and_then(|(min, max)| aabb_bounding_sphere(min, max));
             let instance_bounds = if pass.blended() {
                 if is_dynamic {
                     vec![None; b.instances.len()]
@@ -2409,6 +2716,14 @@ impl SceneRenderer {
                         .map(|i| local.and_then(|lb| transform_aabb(lb, &i.world)))
                         .collect()
                 }
+            } else {
+                Vec::new()
+            };
+            let instance_spheres = if pass.blended() {
+                instance_bounds
+                    .iter()
+                    .map(|ib| ib.and_then(|(min, max)| aabb_bounding_sphere(min, max)))
+                    .collect()
             } else {
                 Vec::new()
             };
@@ -2423,12 +2738,14 @@ impl SceneRenderer {
                     .map_err(|_| format!("a batch of {} instances", b.instances.len()))?,
                 plan_batch_index,
                 bounds,
+                bounding_sphere,
                 origins: b
                     .instances
                     .iter()
                     .map(|i| [i.world.cols[3][0], i.world.cols[3][1], i.world.cols[3][2]])
                     .collect(),
                 instance_bounds,
+                instance_spheres,
             });
         }
         // Frame order: sky, opaque (and masked), then the blended passes; within each pass, sort by
@@ -2492,6 +2809,11 @@ impl SceneRenderer {
             globals,
             lights_buffer,
             dynamic_light_count: AtomicUsize::new(0),
+            light_cache: Mutex::new(DynamicLightCache::new(DEFAULT_SCENE_MAX_DYNAMIC_LIGHTS)),
+            dynamic_light_cull_distance_uu: DEFAULT_DYNAMIC_LIGHT_CULL_DISTANCE_UU,
+            detail_cull_min_dist_uu: DEFAULT_DETAIL_CULL_MIN_DIST_UU,
+            detail_cull_tan_threshold: DEFAULT_DETAIL_CULL_TAN_THRESHOLD,
+            blended_scratch: Vec::new(),
             globals_group,
             lighting,
             material_groups,
@@ -2595,11 +2917,15 @@ impl SceneRenderer {
                 // Mark the mutated batch (and blended instance) uncullable so moving doors and loot
                 // containers are never falsely culled by stale initial bounds.
                 batch.bounds = None;
+                batch.bounding_sphere = None;
                 if let Some(o) = batch.origins.get_mut(slot.instance_index) {
                     *o = origin;
                 }
                 if let Some(ib) = batch.instance_bounds.get_mut(slot.instance_index) {
                     *ib = None;
+                }
+                if let Some(is) = batch.instance_spheres.get_mut(slot.instance_index) {
+                    *is = None;
                 }
             }
             updated += 1;
@@ -2622,19 +2948,132 @@ impl SceneRenderer {
         self.postprocess.config().ink_strength > 0.0
     }
 
-    /// Packs and uploads up to [`MAX_DYNAMIC_LIGHTS`] finite point/spot lights into the scene's GPU light
-    /// buffer via `queue.write_buffer` with zero buffer reallocation, returning the active light count uploaded.
+    /// Sets the maximum number of active dynamic lights uploaded per frame (clamped to
+    /// [`MAX_DYNAMIC_LIGHTS`]; **UNVERIFIED** host performance budget).
+    pub fn set_max_dynamic_lights(&mut self, max: usize) {
+        let clamped = max.min(MAX_DYNAMIC_LIGHTS);
+        let cache = self.light_cache.get_mut().unwrap_or_else(|e| e.into_inner());
+        if cache.max_dynamic_lights != clamped {
+            cache.max_dynamic_lights = clamped;
+            cache.dirty = true;
+        }
+    }
+
+    /// Current per-frame dynamic light cap (`<= MAX_DYNAMIC_LIGHTS`).
+    pub fn max_dynamic_lights(&self) -> usize {
+        self.light_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .max_dynamic_lights
+    }
+
+    /// Configures dynamic light budget and tiny-detail culling threshold for an integrated/software
+    /// GPU (`true`: [`INTEGRATED_GPU_MAX_DYNAMIC_LIGHTS`] lights and [`INTEGRATED_GPU_DETAIL_CULL_TAN_THRESHOLD`])
+    /// or discrete GPU (`false`: [`DISCRETE_GPU_MAX_DYNAMIC_LIGHTS`] lights and [`DEFAULT_DETAIL_CULL_TAN_THRESHOLD`];
+    /// **UNVERIFIED** host performance profiles).
+    pub fn set_integrated_gpu_profile(&mut self, integrated: bool) {
+        if integrated {
+            self.set_max_dynamic_lights(INTEGRATED_GPU_MAX_DYNAMIC_LIGHTS);
+            self.set_detail_cull_tan_threshold(INTEGRATED_GPU_DETAIL_CULL_TAN_THRESHOLD);
+        } else {
+            self.set_max_dynamic_lights(DISCRETE_GPU_MAX_DYNAMIC_LIGHTS);
+            self.set_detail_cull_tan_threshold(DEFAULT_DETAIL_CULL_TAN_THRESHOLD);
+        }
+    }
+
+    /// Configures dynamic light budget and tiny-detail culling threshold from a wgpu adapter's
+    /// [`wgpu::DeviceType`] (**UNVERIFIED** host performance profiles).
+    pub fn configure_for_device_type(&mut self, device_type: wgpu::DeviceType) {
+        match device_type {
+            wgpu::DeviceType::IntegratedGpu
+            | wgpu::DeviceType::Cpu
+            | wgpu::DeviceType::VirtualGpu => self.set_integrated_gpu_profile(true),
+            wgpu::DeviceType::DiscreteGpu => self.set_integrated_gpu_profile(false),
+            wgpu::DeviceType::Other => {
+                self.set_max_dynamic_lights(DEFAULT_SCENE_MAX_DYNAMIC_LIGHTS);
+                self.set_detail_cull_tan_threshold(DEFAULT_DETAIL_CULL_TAN_THRESHOLD);
+            }
+        }
+    }
+
+    /// Sets the tiny-detail angular culling threshold (`radius / distance`; `0.0` disables detail
+    /// culling; **UNVERIFIED** host performance heuristic).
+    pub fn set_detail_cull_tan_threshold(&mut self, tan_threshold: f32) {
+        self.detail_cull_tan_threshold = if tan_threshold.is_finite() && tan_threshold >= 0.0 {
+            tan_threshold
+        } else {
+            0.0
+        };
+    }
+
+    /// Current tiny-detail angular culling threshold (`radius / distance`).
+    pub fn detail_cull_tan_threshold(&self) -> f32 {
+        self.detail_cull_tan_threshold
+    }
+
+    /// Caches `lights` and updates the scene's GPU dynamic light buffer (capped to
+    /// [`SceneRenderer::max_dynamic_lights`]). Subsequent [`SceneRenderer::encode_with`] calls
+    /// automatically frustum- and distance-cull the cached lights against the active camera and
+    /// skip redundant GPU uploads when neither the lights nor the camera changed materially.
     ///
     /// Takes `&self` so callers such as `PlayDrawer` can push merged static + transient combat lights
     /// ([`crate::lighting::merge_frame_dynamic_lights`]) every frame cleanly.
     pub fn update_dynamic_lights(&self, queue: &wgpu::Queue, lights: &[DynamicLight]) -> usize {
-        let (bytes, count) = pack_dynamic_lights(lights);
-        queue.write_buffer(&self.lights_buffer, 0, &bytes);
-        self.dynamic_light_count.store(count, Ordering::Relaxed);
-        count
+        let mut cache = self.light_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.initialized && cache.cached_lights.as_slice() == lights {
+            return self.dynamic_light_count.load(Ordering::Relaxed);
+        }
+        cache.cached_lights.clear();
+        cache.cached_lights.extend_from_slice(lights);
+        cache.dirty = true;
+        cache.initialized = true;
+        let cap = cache.max_dynamic_lights.min(MAX_DYNAMIC_LIGHTS);
+        if !cache.has_encoded_frame {
+            // Upload an immediate capped baseline before the first rendered frame so the GPU buffer
+            // and `dynamic_light_count()` are ready right after startup/tests; `dirty` stays true so
+            // the first `encode_with` frustum-culls against the real camera.
+            let selected = select_dynamic_lights(&cache.cached_lights, cap);
+            let count = pack_dynamic_lights_ordered_into(&selected, cap, &mut cache.pack_scratch);
+            queue.write_buffer(&self.lights_buffer, 0, &cache.pack_scratch);
+            self.dynamic_light_count.store(count, Ordering::Relaxed);
+            count
+        } else {
+            // In steady-state frame rendering (`PlayDrawer`), defer the single GPU upload to
+            // `encode_with_backdrop` right after this call so we frustum-cull and write once.
+            let valid_capped = cache
+                .cached_lights
+                .iter()
+                .filter(|l| l.is_valid())
+                .take(cap)
+                .count();
+            self.dynamic_light_count.store(valid_capped, Ordering::Relaxed);
+            valid_capped
+        }
     }
 
-    /// Uploads up to [`MAX_DYNAMIC_LIGHTS`] finite point/spot lights into the scene's GPU light buffer.
+    /// Caches `lights` and immediately frustum-culls, ranks by camera importance (keeping
+    /// `Transient.*` combat lights in priority slots), caps to [`SceneRenderer::max_dynamic_lights`],
+    /// and uploads the visible subset into the GPU light buffer with zero buffer reallocation.
+    pub fn update_dynamic_lights_for_camera(
+        &mut self,
+        queue: &wgpu::Queue,
+        lights: &[DynamicLight],
+        frustum: &Frustum,
+        eye: [f32; 3],
+    ) -> usize {
+        {
+            let cache = self.light_cache.get_mut().unwrap_or_else(|e| e.into_inner());
+            cache.cached_lights.clear();
+            cache.cached_lights.extend_from_slice(lights);
+            cache.dirty = true;
+            cache.initialized = true;
+            cache.last_cull_camera = None;
+        }
+        self.cull_and_upload_cached_lights(queue, frustum, eye, None)
+    }
+
+    /// Uploads up to [`SceneRenderer::max_dynamic_lights`] finite point/spot lights into the scene's
+    /// GPU light buffer and caches the full slice for automatic per-frame frustum culling.
     pub fn set_dynamic_lights(&mut self, queue: &wgpu::Queue, lights: &[DynamicLight]) {
         let _ = self.update_dynamic_lights(queue, lights);
     }
@@ -2642,6 +3081,135 @@ impl SceneRenderer {
     /// Number of active dynamic point/spot lights currently uploaded to the GPU.
     pub fn dynamic_light_count(&self) -> usize {
         self.dynamic_light_count.load(Ordering::Relaxed)
+    }
+
+    /// Frustum-culls `light_cache.cached_lights` against `frustum` + `dynamic_light_cull_distance_uu`
+    /// and uploads the ranked top `max_dynamic_lights` subset into `lights_buffer` using reused
+    /// scratch buffers (zero per-frame heap allocations).
+    fn cull_and_upload_cached_lights(
+        &mut self,
+        queue: &wgpu::Queue,
+        frustum: &Frustum,
+        eye: [f32; 3],
+        cam_snapshot: Option<LightCullCamera>,
+    ) -> usize {
+        let max_dist = f64::from(self.dynamic_light_cull_distance_uu);
+        let cam_finite = eye.iter().all(|c| c.is_finite());
+        let use_dist_cull = cam_finite && max_dist.is_finite() && max_dist >= 0.0;
+        let eye64 = if cam_finite {
+            [f64::from(eye[0]), f64::from(eye[1]), f64::from(eye[2])]
+        } else {
+            [0.0; 3]
+        };
+
+        let cache = self.light_cache.get_mut().unwrap_or_else(|e| e.into_inner());
+        let DynamicLightCache {
+            cached_lights,
+            visible_indices,
+            pack_scratch,
+            max_dynamic_lights,
+            dirty,
+            last_cull_camera,
+            ..
+        } = cache;
+
+        visible_indices.clear();
+        let cap = (*max_dynamic_lights).min(MAX_DYNAMIC_LIGHTS);
+        if cap > 0 {
+            for (idx, light) in cached_lights.iter().enumerate() {
+                if !light.is_valid() {
+                    continue;
+                }
+                if !frustum.intersects_sphere(light.position, light.radius) {
+                    continue;
+                }
+                if use_dist_cull {
+                    let dx = f64::from(light.position[0]) - eye64[0];
+                    let dy = f64::from(light.position[1]) - eye64[1];
+                    let dz = f64::from(light.position[2]) - eye64[2];
+                    let dist_sq = dx * dx + dy * dy + dz * dz;
+                    let limit = max_dist + f64::from(light.radius);
+                    let limit_sq = limit * limit;
+                    if dist_sq.is_finite() && limit_sq.is_finite() && dist_sq > limit_sq {
+                        continue;
+                    }
+                }
+                visible_indices.push(idx);
+            }
+            if visible_indices.len() > cap {
+                let cmp = |&ia: &usize, &ib: &usize| {
+                    let a = &cached_lights[ia];
+                    let b = &cached_lights[ib];
+                    let a_trans = a.path.starts_with("Transient.");
+                    let b_trans = b.path.starts_with("Transient.");
+                    b_trans
+                        .cmp(&a_trans)
+                        .then_with(|| {
+                            camera_light_importance(b, eye)
+                                .total_cmp(&camera_light_importance(a, eye))
+                        })
+                        .then_with(|| b.score().total_cmp(&a.score()))
+                        .then_with(|| a.level.cmp(&b.level))
+                        .then_with(|| a.path.cmp(&b.path))
+                        .then_with(|| ia.cmp(&ib))
+                };
+                visible_indices.select_nth_unstable_by(cap, cmp);
+                visible_indices.truncate(cap);
+                visible_indices.sort_unstable_by(cmp);
+            }
+        }
+        let active = pack_dynamic_lights_ordered_into(
+            visible_indices.iter().map(|&i| &cached_lights[i]),
+            cap,
+            pack_scratch,
+        );
+        queue.write_buffer(&self.lights_buffer, 0, pack_scratch);
+        self.dynamic_light_count.store(active, Ordering::Relaxed);
+        *last_cull_camera = cam_snapshot;
+        *dirty = false;
+        active
+    }
+
+    /// Synchronizes the GPU dynamic light buffer for the current frame, skipping frustum culling
+    /// and GPU upload whenever lights are unchanged and the camera moved `<= 32 uu` and rotated
+    /// `<= 3 deg` (**UNVERIFIED** host caching heuristic).
+    fn sync_dynamic_lights_for_frame(
+        &mut self,
+        queue: &wgpu::Queue,
+        frustum: &Frustum,
+        view_proj: &Mat4,
+        eye: [f32; 3],
+    ) {
+        let cam_snapshot = extract_camera_orientation(view_proj, eye);
+        let should_update = {
+            let cache = self.light_cache.get_mut().unwrap_or_else(|e| e.into_inner());
+            cache.has_encoded_frame = true;
+            if cache.cached_lights.is_empty() {
+                if cache.dirty {
+                    let active = pack_dynamic_lights_ordered_into(
+                        std::iter::empty(),
+                        0,
+                        &mut cache.pack_scratch,
+                    );
+                    queue.write_buffer(&self.lights_buffer, 0, &cache.pack_scratch);
+                    self.dynamic_light_count.store(active, Ordering::Relaxed);
+                    cache.dirty = false;
+                    cache.last_cull_camera = cam_snapshot;
+                }
+                return;
+            }
+            if cache.dirty {
+                true
+            } else {
+                match (cache.last_cull_camera, cam_snapshot) {
+                    (Some(prev), Some(curr)) => camera_moved_or_rotated(prev, curr),
+                    _ => true,
+                }
+            }
+        };
+        if should_update {
+            let _ = self.cull_and_upload_cached_lights(queue, frustum, eye, cam_snapshot);
+        }
     }
 
     /// Attaches or detaches a [`TerrainRenderer`] drawn in the main opaque scene render pass.
@@ -2786,6 +3354,14 @@ impl SceneRenderer {
             return;
         }
         let frustum = Frustum::from_view_proj(view_proj);
+        self.sync_dynamic_lights_for_frame(queue, &frustum, view_proj, eye);
+        // Scale down detail culling threshold when strongly zoomed in (ADS sniper scopes, focal > 2.0)
+        // so scoped-in distant detail meshes stay crisp (**UNVERIFIED** host heuristic).
+        let effective_detail_tan = match extract_camera_orientation(view_proj, eye) {
+            Some(cam) if cam.focal > 2.0 => (f64::from(self.detail_cull_tan_threshold) * (2.0 / cam.focal)) as f32,
+            _ => self.detail_cull_tan_threshold,
+        };
+        let detail_min_dist = self.detail_cull_min_dist_uu;
         let (scene_color_view, depth) = self.postprocess.begin_scene(device, size.0, size.1);
         let mut visible_draws = 0usize;
         let mut culled_draws = 0usize;
@@ -2884,7 +3460,7 @@ impl SceneRenderer {
                     base + range.start..base + range.end,
                 );
             };
-            let mut blended = Vec::new();
+            self.blended_scratch.clear();
             if let Some(instances) = &self.instances {
                 pass.set_bind_group(0, &self.globals_group, &[]);
                 // The instance buffer is bound once and each batch addressed by its first instance; pipelines,
@@ -2900,6 +3476,18 @@ impl SceneRenderer {
                             culled_blended += b.origins.len();
                             continue;
                         }
+                        if let Some((center, radius)) = b.bounding_sphere
+                            && should_cull_tiny_detail_sphere(
+                                center,
+                                radius,
+                                eye,
+                                detail_min_dist,
+                                effective_detail_tan,
+                            )
+                        {
+                            culled_blended += b.origins.len();
+                            continue;
+                        }
                         for (k, origin) in b.origins.iter().enumerate() {
                             if let Some((min, max)) =
                                 b.instance_bounds.get(k).copied().flatten()
@@ -2908,15 +3496,42 @@ impl SceneRenderer {
                                 culled_blended += 1;
                                 continue;
                             }
-                            blended.push((i, u32::try_from(k).unwrap_or(u32::MAX), *origin));
+                            if let Some((center, radius)) =
+                                b.instance_spheres.get(k).copied().flatten()
+                                && should_cull_tiny_detail_sphere(
+                                    center,
+                                    radius,
+                                    eye,
+                                    detail_min_dist,
+                                    effective_detail_tan,
+                                )
+                            {
+                                culled_blended += 1;
+                                continue;
+                            }
+                            self.blended_scratch
+                                .push((i, u32::try_from(k).unwrap_or(u32::MAX), *origin));
                         }
                     } else {
-                        if b.pass != Pass::Sky
-                            && let Some((min, max)) = b.bounds
-                            && !frustum.intersects_aabb(min, max)
-                        {
-                            culled_draws += 1;
-                            continue;
+                        if b.pass != Pass::Sky {
+                            if let Some((min, max)) = b.bounds
+                                && !frustum.intersects_aabb(min, max)
+                            {
+                                culled_draws += 1;
+                                continue;
+                            }
+                            if let Some((center, radius)) = b.bounding_sphere
+                                && should_cull_tiny_detail_sphere(
+                                    center,
+                                    radius,
+                                    eye,
+                                    detail_min_dist,
+                                    effective_detail_tan,
+                                )
+                            {
+                                culled_draws += 1;
+                                continue;
+                            }
                         }
                         draw(&mut pass, &mut bound, b, 0..b.instances);
                         visible_draws += 1;
@@ -2939,12 +3554,12 @@ impl SceneRenderer {
             // state forgotten, so the next batch rebinds everything it needs.
             world(&mut pass);
             if let Some(instances) = &self.instances
-                && !blended.is_empty()
+                && !self.blended_scratch.is_empty()
             {
                 pass.set_bind_group(0, &self.globals_group, &[]);
                 pass.set_vertex_buffer(1, instances.slice(..));
                 let mut bound = Bound::default();
-                for (i, k) in back_to_front(&blended, eye) {
+                for (i, k) in back_to_front(&self.blended_scratch, eye) {
                     if let Some(b) = self.batches.get(i) {
                         draw(&mut pass, &mut bound, b, k..k + 1);
                         visible_blended += 1;
@@ -3272,6 +3887,7 @@ pub struct SceneDrawer {
     bsp_materials: DetMap<String, BspMaterialPaths>,
     textures: TextureSource,
     gpu_textures: Option<GpuTextureSource>,
+    device_type: Option<wgpu::DeviceType>,
     renderer: Option<SceneRenderer>,
     camera: FlyCamera,
     controls: Controls,
@@ -3306,6 +3922,7 @@ impl SceneDrawer {
             bsp_materials: DetMap::new(),
             textures,
             gpu_textures: None,
+            device_type: None,
             renderer: None,
             camera,
             controls: Controls::default(),
@@ -3321,6 +3938,13 @@ impl SceneDrawer {
     /// Provides a GPU-native texture source (BC1/BC3 compressed blocks or RGBA8) for [`SceneRenderer`] upload.
     pub fn with_gpu_textures(mut self, gpu_textures: GpuTextureSource) -> SceneDrawer {
         self.gpu_textures = Some(gpu_textures);
+        self
+    }
+
+    /// Configures GPU-tier performance budgets (dynamic light cap and tiny-detail culling threshold)
+    /// from the adapter's [`wgpu::DeviceType`] (**UNVERIFIED** host performance profiles).
+    pub fn with_device_type(mut self, device_type: wgpu::DeviceType) -> SceneDrawer {
+        self.device_type = Some(device_type);
         self
     }
 
@@ -3407,6 +4031,9 @@ impl Drawer for SceneDrawer {
                 &mut self.textures,
             )?
         };
+        if let Some(device_type) = self.device_type {
+            renderer.configure_for_device_type(device_type);
+        }
         renderer.set_post_process(
             device,
             queue,
@@ -3713,5 +4340,345 @@ mod wf4_tests {
         }
         assert!(found_phaselock, "Phaselock orb light missing from packed GPU buffer");
         assert!(found_muzzle, "Muzzle flash light missing from packed GPU buffer");
+    }
+}
+
+#[cfg(test)]
+mod perf_gpu_tests {
+    //! Lane PERF-GPU-RENDER synthetic unit tests for WGSL dynamic-light fast paths, frustum sphere
+    //! culling, adaptive GPU light budgets, camera-hysteresis caching, and tiny-detail culling
+    //! (AI-assisted: Antigravity / Gemini 4 Neon).
+
+    use super::*;
+    use crate::draw::{Batch, Instance, MeshData, SectionRange, Vertex, instances_world_bounds};
+    use crate::executor::block_on;
+    use crate::frame::Placement;
+    use crate::lighting::filter_lights_in_frustum_planes;
+    use crate::material::{Blend, SkyInputs};
+    use ow_core::units::Rotator;
+
+    #[test]
+    fn wgsl_dynamic_light_fast_path_checks_squared_distance_before_sqrt_and_gates_specular() {
+        assert!(SHADER.contains("if (light_count > 0u)"));
+        assert!(SHADER.contains("let norm_d_sq = dist_sq * (inv_r * inv_r);"));
+        assert!(SHADER.contains("if (norm_d_sq < 1.0)"));
+        assert!(SHADER.contains("if (atten > 0.02)"));
+        let norm_d_sq_pos = SHADER
+            .find("if (norm_d_sq < 1.0)")
+            .expect("norm_d_sq check in SHADER");
+        let sqrt_pos = SHADER
+            .find("let dist = sqrt(dist_sq);")
+            .expect("sqrt(dist_sq) in SHADER");
+        assert!(
+            norm_d_sq_pos < sqrt_pos,
+            "squared-distance early-out must execute before sqrt(dist_sq)"
+        );
+    }
+
+    #[test]
+    fn frustum_intersects_sphere_handles_inside_straddling_behind_and_non_finite() {
+        let camera = FlyCamera::at([0.0, 0.0, 0.0], Rotator::default());
+        let vp = camera.view_projection(1280, 720).unwrap();
+        let frustum = Frustum::from_view_proj(&vp);
+
+        // Clearly in front of camera.
+        assert!(frustum.intersects_sphere([300.0, 0.0, 0.0], 50.0));
+        // Behind camera, strictly outside near plane (near = 10 uu).
+        assert!(!frustum.intersects_sphere([-400.0, 0.0, 0.0], 100.0));
+        // Behind camera origin, but radius reaches across near plane into view.
+        assert!(frustum.intersects_sphere([-20.0, 0.0, 0.0], 50.0));
+        // Strictly outside horizontal frustum side plane.
+        assert!(!frustum.intersects_sphere([100.0, 900.0, 0.0], 50.0));
+        // Large radius straddling side plane back into the frustum.
+        assert!(frustum.intersects_sphere([100.0, 200.0, 0.0], 250.0));
+
+        // Non-finite inputs and negative radii are treated conservatively as visible.
+        assert!(frustum.intersects_sphere([f32::NAN, 0.0, 0.0], 50.0));
+        assert!(frustum.intersects_sphere([0.0, f32::INFINITY, 0.0], 50.0));
+        assert!(frustum.intersects_sphere([-400.0, 0.0, 0.0], f32::NAN));
+        assert!(frustum.intersects_sphere([-400.0, 0.0, 0.0], -10.0));
+
+        // Invalid frustum (non-finite matrix) disables culling conservatively.
+        let bad_vp = Mat4 {
+            cols: [[f32::NAN; 4]; 4],
+        };
+        let bad_frustum = Frustum::from_view_proj(&bad_vp);
+        assert!(bad_frustum.intersects_sphere([-400.0, 0.0, 0.0], 10.0));
+
+        // planes_f32 agrees with filter_lights_in_frustum_planes on the same camera.
+        let planes = frustum.planes_f32();
+        let lights = vec![
+            DynamicLight::point("Visible", [300.0, 0.0, 0.0], [1.0; 3], 2.0, 100.0),
+            DynamicLight::point("Behind", [-400.0, 0.0, 0.0], [1.0; 3], 2.0, 100.0),
+            DynamicLight::point("Far", [6_000.0, 0.0, 0.0], [1.0; 3], 2.0, 100.0),
+        ];
+        let kept = filter_lights_in_frustum_planes(&lights, &planes, 4_500.0, [0.0; 3]);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].path, "Visible");
+    }
+
+    #[test]
+    fn tiny_detail_culling_keeps_near_and_large_and_culls_far_tiny_meshes() {
+        let eye = [0.0, 0.0, 0.0];
+        let min_d = DEFAULT_DETAIL_CULL_MIN_DIST_UU;
+        let dgpu_tan = DEFAULT_DETAIL_CULL_TAN_THRESHOLD;
+        let igpu_tan = INTEGRATED_GPU_DETAIL_CULL_TAN_THRESHOLD;
+
+        // Close tiny mesh (15 uu at 500 uu) is inside min_cull_dist -> NEVER culled.
+        assert!(!should_cull_tiny_detail_sphere([500.0, 0.0, 0.0], 15.0, eye, min_d, dgpu_tan));
+        assert!(!should_cull_tiny_detail_sphere([500.0, 0.0, 0.0], 15.0, eye, min_d, igpu_tan));
+
+        // Huge distant building (radius 600 uu at 20,000 uu -> angular 0.03 >> 0.006) -> NEVER culled.
+        assert!(!should_cull_tiny_detail_sphere([20_000.0, 0.0, 0.0], 600.0, eye, min_d, dgpu_tan));
+        assert!(!should_cull_tiny_detail_sphere([20_000.0, 0.0, 0.0], 600.0, eye, min_d, igpu_tan));
+
+        // Tiny distant detail mesh (radius 15 uu at 5,000 uu -> 0.003 < 0.004) -> CULLED.
+        assert!(should_cull_tiny_detail_sphere([5_000.0, 0.0, 0.0], 15.0, eye, min_d, dgpu_tan));
+        assert!(should_cull_tiny_detail_sphere([5_000.0, 0.0, 0.0], 15.0, eye, min_d, igpu_tan));
+
+        // Mid-small mesh (radius 25 uu at 5,000 uu -> 0.005): kept on discrete (0.004), culled on iGPU (0.006).
+        assert!(!should_cull_tiny_detail_sphere([5_000.0, 0.0, 0.0], 25.0, eye, min_d, dgpu_tan));
+        assert!(should_cull_tiny_detail_sphere([5_000.0, 0.0, 0.0], 25.0, eye, min_d, igpu_tan));
+
+        // Zero threshold disables detail culling; non-finite inputs conservatively keep visible.
+        assert!(!should_cull_tiny_detail_sphere([5_000.0, 0.0, 0.0], 15.0, eye, min_d, 0.0));
+        assert!(!should_cull_tiny_detail_sphere([f32::NAN, 0.0, 0.0], 15.0, eye, min_d, dgpu_tan));
+        assert!(!should_cull_tiny_detail_sphere([5_000.0, 0.0, 0.0], f32::NAN, eye, min_d, dgpu_tan));
+        assert!(!should_cull_tiny_detail_sphere([5_000.0, 0.0, 0.0], 15.0, [f32::INFINITY, 0.0, 0.0], min_d, dgpu_tan));
+
+        // Bounding sphere helper: exact cube center/radius and invalid AABB rejection.
+        let (c, r) = aabb_bounding_sphere([-10.0, 0.0, 10.0], [10.0, 20.0, 30.0]).expect("valid AABB");
+        assert_eq!(c, [0.0, 10.0, 20.0]);
+        assert!((f64::from(r) - sqrt_f64(300.0)).abs() < 1e-4, "radius={r}");
+        assert!(aabb_bounding_sphere([10.0, 0.0, 0.0], [0.0, 10.0, 10.0]).is_none());
+        assert!(aabb_bounding_sphere([f32::NAN, 0.0, 0.0], [1.0, 1.0, 1.0]).is_none());
+    }
+
+    #[test]
+    fn pack_dynamic_lights_capped_respects_gpu_budget_and_keeps_full_default() {
+        let mut lights = Vec::with_capacity(80);
+        for i in 0..80 {
+            lights.push(DynamicLight::point(
+                format!("Lamp_{i:03}"),
+                [(i as f32) * 1600.0, 0.0, 100.0],
+                [1.0, 0.8, 0.6],
+                2.0,
+                300.0,
+            ));
+        }
+        let (bytes_igpu, count_igpu) =
+            pack_dynamic_lights_capped(&lights, INTEGRATED_GPU_MAX_DYNAMIC_LIGHTS);
+        assert_eq!(count_igpu, INTEGRATED_GPU_MAX_DYNAMIC_LIGHTS);
+        assert_eq!(
+            u32::from_le_bytes(bytes_igpu[0..4].try_into().unwrap()) as usize,
+            INTEGRATED_GPU_MAX_DYNAMIC_LIGHTS
+        );
+
+        let (_, count_dgpu) = pack_dynamic_lights_capped(&lights, DISCRETE_GPU_MAX_DYNAMIC_LIGHTS);
+        assert_eq!(count_dgpu, DISCRETE_GPU_MAX_DYNAMIC_LIGHTS);
+
+        let (_, count_full) = pack_dynamic_lights(&lights);
+        assert_eq!(count_full, 80);
+
+        let (bytes_zero, count_zero) = pack_dynamic_lights_capped(&lights, 0);
+        assert_eq!(count_zero, 0);
+        assert_eq!(u32::from_le_bytes(bytes_zero[0..4].try_into().unwrap()), 0);
+    }
+
+    #[test]
+    fn camera_orientation_hysteresis_detects_32uu_move_and_3deg_rotation() {
+        let cam0 = FlyCamera::at([0.0, 0.0, 100.0], Rotator::default());
+        let vp0 = cam0.view_projection(1280, 720).unwrap();
+        let snap0 = extract_camera_orientation(&vp0, cam0.position).expect("snap0");
+
+        // Small move (10 uu <= 32 uu) -> no re-cull needed.
+        let cam_small_move = FlyCamera::at([10.0, 0.0, 100.0], Rotator::default());
+        let vp_sm = cam_small_move.view_projection(1280, 720).unwrap();
+        let snap_sm = extract_camera_orientation(&vp_sm, cam_small_move.position).expect("snap_sm");
+        assert!(!camera_moved_or_rotated(snap0, snap_sm));
+
+        // Move > 32 uu (40 uu) -> re-cull triggered.
+        let cam_big_move = FlyCamera::at([40.0, 0.0, 100.0], Rotator::default());
+        let vp_bm = cam_big_move.view_projection(1280, 720).unwrap();
+        let snap_bm = extract_camera_orientation(&vp_bm, cam_big_move.position).expect("snap_bm");
+        assert!(camera_moved_or_rotated(snap0, snap_bm));
+
+        // Small yaw (~1 deg = 182 rotator units <= 3 deg) -> no re-cull needed.
+        let cam_small_rot = FlyCamera::at([0.0, 0.0, 100.0], Rotator::new(0, 182, 0));
+        let vp_sr = cam_small_rot.view_projection(1280, 720).unwrap();
+        let snap_sr = extract_camera_orientation(&vp_sr, cam_small_rot.position).expect("snap_sr");
+        assert!(!camera_moved_or_rotated(snap0, snap_sr));
+
+        // Larger yaw (~5 deg = 910 rotator units > 3 deg) -> re-cull triggered.
+        let cam_big_rot = FlyCamera::at([0.0, 0.0, 100.0], Rotator::new(0, 910, 0));
+        let vp_br = cam_big_rot.view_projection(1280, 720).unwrap();
+        let snap_br = extract_camera_orientation(&vp_br, cam_big_rot.position).expect("snap_br");
+        assert!(camera_moved_or_rotated(snap0, snap_br));
+    }
+
+    fn unit_tri_mesh(half: f32) -> MeshData {
+        let vertices = [
+            [0.0, -half, -half],
+            [0.0, half, -half],
+            [0.0, -half, half],
+        ]
+        .map(|position| Vertex {
+            position,
+            normal: [-1.0, 0.0, 0.0],
+            uv: [0.0, 0.0],
+            lightmap_uv: [0.0, 0.0],
+        })
+        .to_vec();
+        MeshData {
+            path: "Meshes.PerfProbe".into(),
+            vertices,
+            indices: vec![0, 1, 2],
+            sections: vec![SectionRange {
+                first_index: 0,
+                index_count: 3,
+            }],
+            lightmap_uvs: false,
+        }
+    }
+
+    #[test]
+    fn gpu_shader_compiles_and_culls_far_tiny_detail_sky_immune_and_behind_lights() {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        });
+        let Some(adapter) = adapter else {
+            return;
+        };
+        let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            return;
+        };
+        let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&errors);
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+            if let Ok(mut list) = sink.lock() {
+                list.push(e.to_string());
+            }
+        }));
+
+        // 4 batches:
+        // 0: close tiny mesh (half=10, radius ~= 14.1 uu) at 400 uu -> KEPT
+        // 1: far tiny mesh (half=10, radius ~= 14.1 uu) at 5000 uu -> DETAIL-CULLED
+        // 2: huge far building (half=500, radius ~= 707 uu) at 10000 uu -> KEPT
+        // 3: sky mesh (tiny local half=10, placed at 5000 uu) -> SKY NEVER CULLED
+        let tiny_mesh = unit_tri_mesh(10.0);
+        let huge_mesh = unit_tri_mesh(500.0);
+        let make_batch = |mesh_idx: u32, mesh: &MeshData, x: f32, material: Option<u32>| {
+            let affine = Placement::new([x, 0.0, 0.0], Rotator::default(), 1.0, [1.0; 3])
+                .affine()
+                .unwrap();
+            let instances = vec![Instance::new(&affine)];
+            let bounds = if material.is_some() {
+                None
+            } else {
+                instances_world_bounds(mesh.local_bounds(), &instances)
+            };
+            Batch {
+                key: BatchKey {
+                    mesh: mesh_idx,
+                    section: 0,
+                    material,
+                    lighting: None,
+                    two_sided: true,
+                    mirrored: false,
+                },
+                instances,
+                bounds,
+            }
+        };
+        let sky_slot = MaterialSlot {
+            path: "Mats.SkyProbe".into(),
+            diffuse: Vec::new(),
+            constant: None,
+            blend: Blend::Opaque,
+            unlit: true,
+            clip: crate::material::DEFAULT_CLIP,
+            sky: Some(SkyInputs {
+                strip: "Tex.Missing".into(),
+                clouds: "Tex.Missing".into(),
+                time_of_day: 0.0,
+                sky_brightness: 1.0,
+                cloud_brightness: 1.0,
+                cloud_cap_opacity: 0.0,
+            }),
+            normal_candidates: Vec::new(),
+            emissive_candidates: Vec::new(),
+            specular_candidates: Vec::new(),
+            diffuse_tint: [1.0; 3],
+            emissive_color: [0.0; 3],
+            specular_color: DEFAULT_DIELECTRIC_SPECULAR_COLOR,
+            specular_power: DEFAULT_SPECULAR_POWER,
+        };
+        let plan = DrawPlan {
+            meshes: vec![tiny_mesh.clone(), huge_mesh.clone()],
+            slots: vec![sky_slot],
+            lightings: Vec::new(),
+            batches: vec![
+                make_batch(0, &tiny_mesh, 400.0, None),
+                make_batch(0, &tiny_mesh, 5_000.0, None),
+                make_batch(1, &huge_mesh, 10_000.0, None),
+                make_batch(0, &tiny_mesh, 5_000.0, Some(0)),
+            ],
+            dynamic_placements: DetMap::new(),
+            stats: Default::default(),
+        };
+        let mut no_tex = |_: &str| -> Result<TextureAsset, String> { Err("none".into()) };
+        let mut renderer = SceneRenderer::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &plan,
+            Lighting::viewer(),
+            &mut no_tex,
+        )
+        .expect("SceneRenderer compiles optimized WGSL cleanly");
+
+        // GPU profile switching works cleanly.
+        assert_eq!(renderer.max_dynamic_lights(), DEFAULT_SCENE_MAX_DYNAMIC_LIGHTS);
+        renderer.configure_for_device_type(wgpu::DeviceType::IntegratedGpu);
+        assert_eq!(renderer.max_dynamic_lights(), INTEGRATED_GPU_MAX_DYNAMIC_LIGHTS);
+        assert_eq!(renderer.detail_cull_tan_threshold(), INTEGRATED_GPU_DETAIL_CULL_TAN_THRESHOLD);
+        renderer.configure_for_device_type(wgpu::DeviceType::DiscreteGpu);
+        assert_eq!(renderer.max_dynamic_lights(), DISCRETE_GPU_MAX_DYNAMIC_LIGHTS);
+        assert_eq!(renderer.detail_cull_tan_threshold(), DEFAULT_DETAIL_CULL_TAN_THRESHOLD);
+
+        // Push 3 lights: 1 in front, 1 behind camera, 1 far out of range.
+        renderer.set_dynamic_lights(
+            &queue,
+            &[
+                DynamicLight::point("InFront", [300.0, 0.0, 0.0], [1.0, 0.8, 0.6], 2.0, 200.0),
+                DynamicLight::point("Behind", [-600.0, 0.0, 0.0], [1.0, 0.2, 0.2], 2.0, 100.0),
+                DynamicLight::point("TooFar", [7_000.0, 0.0, 0.0], [0.2, 0.4, 1.0], 2.0, 200.0),
+            ],
+        );
+
+        let camera = FlyCamera::at([0.0; 3], Rotator::default());
+        let vp = camera.view_projection(64, 64).unwrap();
+        let _ = renderer
+            .capture(&device, &queue, (64, 64), &vp, camera.position)
+            .expect("capture");
+
+        // Close tiny + huge far + sky = 3 visible; far tiny = 1 culled.
+        assert_eq!(renderer.last_visible_draws(), 3);
+        assert_eq!(renderer.last_culled_draws(), 1);
+        // Only the in-front light survives automatic frustum + distance culling!
+        assert_eq!(renderer.dynamic_light_count(), 1);
+        assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
     }
 }
