@@ -2441,16 +2441,20 @@ pub fn sight_zoom_grade_increase(family: WeaponFamily, sight_part_hint: Option<&
     if lower.is_empty() {
         return 0;
     }
+    if !(lower.contains("sight") || lower.contains("scope")) {
+        return 0;
+    }
     if lower.contains("fremington") {
         return 25;
     }
-    if lower.contains("sight_none_buffalo") || lower.contains("sight_none_longbow") {
+    if lower.contains("sight_none_buffalo")
+        || lower.contains("sight_none_longbow")
+        || (lower.contains("sight_none")
+            && (lower.contains("buffalo") || lower.contains("longbow")))
+    {
         return 6;
     }
     if lower.contains("sight_none") || lower.contains("ironsight") || lower.contains("iron_sight") {
-        return 0;
-    }
-    if !(lower.contains("sight") || lower.contains("scope")) {
         return 0;
     }
     if lower.contains("hyperion") {
@@ -3319,7 +3323,7 @@ mod firing_profile_tests {
 
     #[test]
     fn infer_weapon_optic_kind_covers_all_families_and_sight_hints() {
-        // Snipers and Launchers always resolve to MagnifyingScope regardless of hint.
+        // Snipers and Launchers default to MagnifyingScope (with confirmed unscoped exceptions tested below).
         for family in [WeaponFamily::SniperRifle, WeaponFamily::Launcher] {
             assert_eq!(infer_weapon_optic_kind(family, None), WeaponOpticKind::MagnifyingScope);
             assert_eq!(infer_weapon_optic_kind(family, Some("Sight_None")), WeaponOpticKind::MagnifyingScope);
@@ -3374,6 +3378,9 @@ mod firing_profile_tests {
         assert_eq!(sight_zoom_grade_increase(WeaponFamily::Launcher, Some("RL_Sight_Maliwan")), 12);
         assert_eq!(sight_zoom_grade_increase(WeaponFamily::Pistol, Some("Pistol_Sight_Maliwan")), 11);
         assert_eq!(sight_zoom_grade_increase(WeaponFamily::SniperRifle, Some("Sniper_Sight_Hyperion_FremingtonsEdge")), 25);
+        assert_eq!(sight_zoom_grade_increase(WeaponFamily::SniperRifle, Some("Body_FremingtonsEdge")), 0);
+        assert_eq!(sight_zoom_grade_increase(WeaponFamily::SniperRifle, Some("Sniper_Sight_None_Buffalo")), 6);
+        assert_eq!(sight_zoom_grade_increase(WeaponFamily::SniperRifle, Some("Buffalo_Sight_None")), 6);
         assert!((zoom_fov_for_sight(WeaponFamily::Pistol, Some("Pistol_Sight_None")) - 50.0).abs() < 1e-3);
         assert!((zoom_fov_for_sight(WeaponFamily::Pistol, Some("Pistol_Sight_Dahl")) - 26.1780).abs() < 1e-3);
         assert!((zoom_fov_for_sight(WeaponFamily::Pistol, Some("Pistol_Sight_Hyperion")) - 14.9701).abs() < 1e-3);

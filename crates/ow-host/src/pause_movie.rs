@@ -18,11 +18,11 @@
 //!   transparent `Shape 158` at `alpha = 0`), `SetDecoVisible(bLobbyDecoVisible, bPauseDecoVisible)`,
 //!   and `inner` (frame labels `"16x9"` and `"4x3"`).
 //!   Inside `lobbyMenuDeco.logo` (21 frames), depth 1 also places opaque black `Shape 77` behind
-//!   `bl2logo` (Character ID 156, imported as `"bl2 logo"` from `SharedWillowFrontEnd.swf`). To keep
-//!   the Front-End Main Menu backdrop transparent over the live 3D Sanctuary camera while preserving
-//!   the crisp native Vault logo, Front-End mode switches `lobbyMenuDeco` to `"off"`, hides
-//!   `lobbyMenuDeco.logo`, and attaches `"bl2 logo"` directly on `lobbyMenuDeco` (`owLogo`) with
-//!   the observed Sprite 157 scale/offset (`UNVERIFIED` host composition).
+//!   `bl2logo` (Character ID 156, imported as `"bl2 logo"` from `SharedWillowFrontEnd.swf`).
+//!   Live-confirmed on `FrontendGFxMovie` (`Menumap`, 2026-12-13 `bl-sdk` probe): the Main Menu
+//!   keeps `menu.lobbyMenuDeco._visible = false` (and `SetDecoVisible(false, false)`), switching
+//!   `lobbyMenuDeco` to `"off"` and hiding `lobbyMenuDeco.logo` so the live 3D `Menumap` cliffside
+//!   and center-stage Vault Hunter stand-in stay completely unobstructed (`96.61%` alpha == 0).
 //! - `menu.inner`:
 //!   - `menuHeader.menuHeaderText` (`EditText`): clean `"PAUSE"` heading above the cyan horizontal rule.
 //!   - `list` (`ScrollingListSkinned` / `WillowScrollingList`): `ClearListItems()`,
@@ -55,10 +55,14 @@
 //!   stand-in until Wave 2 wiring, `defaultClassIcon` empty-path class icon fallback, fallback
 //!   click rects, 3D tilt focal length `1229.0`, and all Front-End Main Menu / Character Select
 //!   state (`VaultHunterClass`, `FrontEndPodiumPreview`, `FrontEndPage`, `FrontEndMenuEntry`,
-//!   `FrontEndMenuAction`, `FrontEndMenuState`, standalone `owLogo` transparent backdrop
-//!   composition, `sync_front_end` driver wiring, fallback camera synthesis when `CameraActor` is
-//!   absent, and `MenuStageLayout::camera_for_front_end` animated breathing sway / hero framing /
-//!   options pan).
+//!   `FrontEndMenuAction`, `FrontEndMenuState`, `sync_front_end` driver wiring, fallback camera
+//!   synthesis when `CameraActor` is absent, and `MenuStageLayout::camera_for_front_end` breathing
+//!   sway / character-select orbit / options pan).
+//! - Live-confirmed on `Menumap` (`FrontendGFxMovie`, 2026-12-13 `bl-sdk` probe): `"MAIN MENU"`
+//!   header, `menu.lobbyMenuDeco._visible = false`, 2-line tooltips
+//!   (`"[Enter] Select    [Escape] Back"` / `"[C] Select Character    [N] Network Mode"`),
+//!   live `CameraActor_2` Matinee distance `184.4 UU` / `stand_in.z + 8.0` / `90.0°` H-FOV, and
+//!   `PlayerStandIn_2` `-86.0 UU` mesh offset + `"Idle_Inventory"` animation.
 //! - Observed on installed `Menumap.upk`: `WillowGame.PlayerStandIn` (`bIsPrimary`, `Location`,
 //!   `Rotation`) and `Engine.CameraActor` (`Location`, `Rotation`, `FOVAngle` / `CameraComponent`)
 //!   exports decoded at documented `PropertyPrefix::PlacedActor = 26` (`UNVERIFIED` as a rule of
