@@ -79,15 +79,20 @@
 //! exactly four finite floats (the only shape seen). **The last byte read must be the export's last.**
 
 use std::fmt;
+use std::path::{Path, PathBuf};
 
+use ow_core::install;
 use ow_core::num::sqrt_f64;
 use ow_core::units::Rotator;
 use ow_package::package::Package;
 use ow_package::props::{self, ArrayTyper, PropEntry, PropValue};
 use ow_package::reader::Reader;
 
-use crate::skeletal::{Bone, BoneTransform, Influence, MAX_INFLUENCES, SkeletalMesh, SkinSection, SkinVertex};
-use crate::texture::{AssetError, check, class_name, count, read_u16, real};
+use crate::anim_seq::load_anim_set;
+use crate::animation::{AnimSet, BoundClip};
+use crate::skeletal::{Bone, BoneTransform, Influence, MAX_INFLUENCES, SkeletalMesh, SkinSection, SkinVertex, conjugate};
+use crate::skill_tree::VaultHunterId;
+use crate::texture::{AssetError, GpuTexture, check, class_name, count, read_texture_for_gpu, read_u16, real};
 
 /// Standard UE3 property stream byte offset for `SkeletalMesh` and `SkeletalMeshSocket` exports.
 pub const SKELETAL_MESH_PROPERTY_OFFSET: usize = 4;
@@ -1528,6 +1533,874 @@ fn parse_socket_rotator(index: i32, value: &PropValue) -> Result<Rotator, LodCou
     Ok(Rotator::new(pitch, yaw, roll))
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// All-6 Vault Hunter 3rd-person podium mesh extractor (lane WF2; AI-assisted (Antigravity / Gemini 4 Neon))
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Static package, skeletal mesh, texture, and idle animation specification for one Borderlands 2
+/// Vault Hunter's 3rd-person podium model (**UNVERIFIED** in the running game; package and export
+/// paths confirmed from installed cooked packages; AI-assisted (Antigravity / Gemini 4 Neon)).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VaultHunterPodiumSpec {
+    pub id: VaultHunterId,
+    /// Streaming `.upk` package hints containing the 3rd-person body `SkeletalMesh`, body
+    /// textures, and 3rd-person `AnimSet`s (checked under `CookedPCConsole` and DLC content roots).
+    pub body_package_hints: &'static [&'static str],
+    /// Exact full UE3 export path of the 3rd-person body `SkeletalMesh`.
+    pub body_mesh_path: &'static str,
+    /// Ordered exact UE3 export paths (falling back to case-insensitive leaf substring match) for
+    /// the body diffuse `Texture2D`.
+    pub body_diffuse_paths: &'static [&'static str],
+    /// Ordered exact UE3 export paths (falling back to case-insensitive leaf substring match) for
+    /// the body tangent-space normal `Texture2D`.
+    pub body_normal_paths: &'static [&'static str],
+    /// Default head `.upk` package hints containing the default 3rd-person head `SkeletalMesh`
+    /// and head textures.
+    pub head_package_hints: &'static [&'static str],
+    /// Exact full UE3 export path of the default 3rd-person head `SkeletalMesh`.
+    pub head_mesh_path: &'static str,
+    /// Ordered exact UE3 export paths (falling back to case-insensitive leaf substring match) for
+    /// the head diffuse `Texture2D`.
+    pub head_diffuse_paths: &'static [&'static str],
+    /// Ordered exact UE3 export paths (falling back to case-insensitive leaf substring match) for
+    /// the head tangent-space normal `Texture2D` (empty for classes without a separate head normal
+    /// map, such as Zer0's smooth helmet).
+    pub head_normal_paths: &'static [&'static str],
+    /// Optional default skin `.upk` package hints searched as a secondary texture fallback.
+    pub skin_package_hints: &'static [&'static str],
+    /// Ordered `(AnimSet export path, SequenceName)` candidates for the 3rd-person podium idle
+    /// animation (`Idle_Inventory` preferred, with unarmed/base idle fallbacks; **UNVERIFIED**).
+    pub idle_anim_candidates: &'static [(&'static str, &'static str)],
+    /// Fallback RGB skin-tint / body color multiplier used only when no diffuse texture decodes
+    /// (**UNVERIFIED** clean-room host stand-in).
+    pub fallback_tint_rgb: [u8; 3],
+    /// Whether this Vault Hunter ships in an optional DLC package rather than base
+    /// `WillowGame/CookedPCConsole`.
+    pub is_dlc: bool,
+}
+
+const SIREN_PODIUM_SPEC: VaultHunterPodiumSpec = VaultHunterPodiumSpec {
+    id: VaultHunterId::Siren,
+    body_package_hints: &["GD_Siren_Streaming_SF.upk"],
+    body_mesh_path: "Char_Siren.Mesh.Skel_SirenBody",
+    body_diffuse_paths: &["Char_Siren.Texture.SirenBody_Dif"],
+    body_normal_paths: &["Char_Siren.Texture.SirenBody_Nrm"],
+    head_package_hints: &["CD_Siren_Head_Default_SF.upk"],
+    head_mesh_path: "CD_Heads_Siren_MainGame.Skel_Siren000",
+    head_diffuse_paths: &["Char_Siren.Texture.SirenHead_Dif"],
+    head_normal_paths: &["Char_Siren.Texture.SirenHead_Nrm"],
+    skin_package_hints: &["CD_Siren_Skin_Default_SF.upk"],
+    idle_anim_candidates: &[
+        ("Anim_Siren.Base_Siren", "Idle_Inventory"),
+        ("Anim_Siren.Rifle_Siren", "Idle_Inventory"),
+        ("Anim_Siren.Base_Siren", "Idle_var1"),
+        ("Anim_Siren.Unarmed_Siren", "Idle_var1"),
+        ("Anim_Siren.Unarmed_Siren", "Idle"),
+    ],
+    // UNVERIFIED clean-room host fallback tint when diffuse textures are unavailable.
+    fallback_tint_rgb: [198, 174, 152],
+    is_dlc: false,
+};
+
+const COMMANDO_PODIUM_SPEC: VaultHunterPodiumSpec = VaultHunterPodiumSpec {
+    id: VaultHunterId::Commando,
+    body_package_hints: &["GD_Soldier_Streaming_SF.upk"],
+    body_mesh_path: "Char_Soldier.Mesh.Skel_SoldierBody",
+    body_diffuse_paths: &["Char_Soldier.Textures.SoldierBody_Dif"],
+    body_normal_paths: &["Char_Soldier.Textures.SoldierBody_Nrm"],
+    head_package_hints: &["CD_Soldier_Head_Default_SF.upk"],
+    head_mesh_path: "CD_Heads_Soldier_MainGame.Skel_Soldier000",
+    head_diffuse_paths: &["Char_Soldier.Textures.SoldierHead_Dif"],
+    head_normal_paths: &["Char_Soldier.Textures.SoldierHead_Nrm"],
+    skin_package_hints: &["CD_Soldier_Skin_Default_SF.upk"],
+    idle_anim_candidates: &[
+        ("Anim_Soldier.Base_Soldier", "Idle_Inventory"),
+        ("Anim_Soldier.Rifle_Base", "Idle_Inventory"),
+        ("Anim_Soldier.Base_Soldier", "Idle_var1"),
+        ("Anim_Soldier.Unarmed_Soldier", "Idle_var1"),
+        ("Anim_Soldier.Unarmed_Soldier", "Idle"),
+        ("Anim_Soldier.Base_Soldier", "Idle"),
+    ],
+    // UNVERIFIED clean-room host fallback tint when diffuse textures are unavailable.
+    fallback_tint_rgb: [148, 156, 134],
+    is_dlc: false,
+};
+
+const GUNZERKER_PODIUM_SPEC: VaultHunterPodiumSpec = VaultHunterPodiumSpec {
+    id: VaultHunterId::Gunzerker,
+    body_package_hints: &["GD_Mercenary_Streaming_SF.upk"],
+    body_mesh_path: "Char_Merc.Mesh.Char_MercBody",
+    body_diffuse_paths: &["Char_Merc.Textures.MercBody_Dif"],
+    body_normal_paths: &["Char_Merc.Textures.MercBody_Nrm"],
+    head_package_hints: &["CD_Mercenary_Head_Default_SF.upk"],
+    head_mesh_path: "CD_Heads_Mercenary_MainGame.Skel_Merc000",
+    head_diffuse_paths: &["Char_Merc.Textures.MercHead_Dif"],
+    head_normal_paths: &["Char_Merc.Textures.MercHead_Nrm"],
+    skin_package_hints: &["CD_Mercenary_Skin_Default_SF.upk"],
+    idle_anim_candidates: &[
+        ("Anim_Merc.Base_Merc", "Idle_Inventory"),
+        ("Anim_Merc.Rifle_Merc", "Idle_Inventory"),
+        ("Anim_Merc.Base_Merc", "Idle_var1"),
+        ("Anim_Merc.Unarmed_Merc", "Idle_var1"),
+        ("Anim_Merc.Unarmed_Merc", "Idle"),
+        ("Anim_Merc.Base_Merc", "Idle"),
+    ],
+    // UNVERIFIED clean-room host fallback tint when diffuse textures are unavailable.
+    fallback_tint_rgb: [176, 148, 118],
+    is_dlc: false,
+};
+
+const ASSASSIN_PODIUM_SPEC: VaultHunterPodiumSpec = VaultHunterPodiumSpec {
+    id: VaultHunterId::Assassin,
+    body_package_hints: &["GD_Assassin_Streaming_SF.upk"],
+    body_mesh_path: "Char_Assassin.Mesh.Skel_AssassinBody",
+    body_diffuse_paths: &["Char_Assassin.Textures.AssassinBody_Dif"],
+    body_normal_paths: &["Char_Assassin.Textures.AssassinBody_Nrm"],
+    head_package_hints: &["CD_Assassin_Head_Default_SF.upk"],
+    head_mesh_path: "CD_Heads_Assassin_MainGame.Skel_Zero000",
+    head_diffuse_paths: &["Char_Assassin.Textures.AssassinHead_Dif"],
+    head_normal_paths: &[],
+    skin_package_hints: &["CD_Assassin_Skin_Default_SF.upk"],
+    idle_anim_candidates: &[
+        ("Anim_Assassin.Base_Assassin", "Idle_Inventory"),
+        ("Anim_Assassin.Rifle_Assassin", "Idle_Inventory"),
+        ("Anim_Assassin.Base_Assassin", "Idle_var1"),
+        ("Anim_Assassin.Unarmed_Assassin", "Idle_var1"),
+        ("Anim_Assassin.Unarmed_Assassin", "Idle"),
+        ("Anim_Assassin.Base_Assassin", "Idle"),
+    ],
+    // UNVERIFIED clean-room host fallback tint when diffuse textures are unavailable.
+    fallback_tint_rgb: [94, 108, 128],
+    is_dlc: false,
+};
+
+const MECHROMANCER_PODIUM_SPEC: VaultHunterPodiumSpec = VaultHunterPodiumSpec {
+    id: VaultHunterId::Mechromancer,
+    body_package_hints: &[
+        "GD_Tulip_Mechro_Streaming_SF.upk",
+        "DLC/Tulip/Compat/Content/GD_Tulip_Mechro_Streaming_SF.upk",
+    ],
+    body_mesh_path: "Tulip_Char_Mechromancer.Mesh.Skel_MechromancerBody",
+    body_diffuse_paths: &["Tulip_Char_Mechromancer.Textures.MechromancerBody_Dif"],
+    body_normal_paths: &["Tulip_Char_Mechromancer.Textures.MechromancerBody_Nrm"],
+    head_package_hints: &[
+        "CD_Mechro_Head_Default_SF.upk",
+        "DLC/Tulip/Compat/Content/CD_Mechro_Head_Default_SF.upk",
+    ],
+    head_mesh_path: "CD_Heads_Mechro_Tulip.Skel_Mechro000",
+    head_diffuse_paths: &["Tulip_Char_Mechromancer.Textures.MechromancerHead_Dif"],
+    head_normal_paths: &["Tulip_Char_Mechromancer.Textures.MechromancerHead_Nrm"],
+    skin_package_hints: &[
+        "CD_Mechro_Skin_Default_SF.upk",
+        "DLC/Tulip/Compat/Content/CD_Mechro_Skin_Default_SF.upk",
+    ],
+    idle_anim_candidates: &[
+        ("Anim_Mechromancer.Anim_Mechromancer", "Idle_Inventory"),
+        ("Anim_Mechromancer.Rifle_Mechromancer", "Idle_Inventory"),
+        ("Anim_Mechromancer.Anim_Mechromancer", "Idle_var1"),
+        ("Anim_Mechromancer.Anim_Unarmed", "Idle_var1"),
+        ("Anim_Mechromancer.Anim_Unarmed", "Idle"),
+        ("Anim_Mechromancer.Anim_Mechromancer", "Idle"),
+    ],
+    // UNVERIFIED clean-room host fallback tint when diffuse textures are unavailable.
+    fallback_tint_rgb: [194, 146, 134],
+    is_dlc: true,
+};
+
+const PSYCHO_PODIUM_SPEC: VaultHunterPodiumSpec = VaultHunterPodiumSpec {
+    id: VaultHunterId::Psycho,
+    body_package_hints: &[
+        "GD_Lilac_Psycho_Streaming_SF.upk",
+        "DLC/Lilac/Compat/Content/GD_Lilac_Psycho_Streaming_SF.upk",
+    ],
+    body_mesh_path: "Lilac_Char_Psycho.Mesh.Skel_PsychoBody",
+    body_diffuse_paths: &["Lilac_Char_Psycho.Texture.Char_PsychoBody_D"],
+    body_normal_paths: &["Lilac_Char_Psycho.Texture.Char_PsychoBody_N"],
+    head_package_hints: &[
+        "CD_Psycho_Head_Default_SF.upk",
+        "DLC/Lilac/Compat/Content/CD_Psycho_Head_Default_SF.upk",
+    ],
+    head_mesh_path: "CD_Heads_Psycho_Lilac.Skel_Psycho000",
+    head_diffuse_paths: &["Lilac_Char_Psycho.Texture.Char_PsychoHead000_D"],
+    head_normal_paths: &["Lilac_Char_Psycho.Texture.Char_PsychoHead000_N"],
+    skin_package_hints: &[
+        "CD_Psycho_Skin_Default_SF.upk",
+        "DLC/Lilac/Compat/Content/CD_Psycho_Skin_Default_SF.upk",
+    ],
+    idle_anim_candidates: &[
+        ("Anim_PsychoDLC.Base_PsychoDLC", "Idle_Inventory"),
+        ("Anim_PsychoDLC.Rifle_Psycho", "Idle_Inventory"),
+        ("Anim_PsychoDLC.Base_PsychoDLC", "Idle_var1"),
+        ("Anim_PsychoDLC.Unarmed_PsychoDLC", "Idle_var1"),
+        ("Anim_PsychoDLC.Unarmed_PsychoDLC", "Idle"),
+        ("Anim_PsychoDLC.Base_PsychoDLC", "Idle"),
+    ],
+    // UNVERIFIED clean-room host fallback tint when diffuse textures are unavailable.
+    fallback_tint_rgb: [188, 132, 112],
+    is_dlc: true,
+};
+
+/// Returns the static 3rd-person podium asset specification for Vault Hunter `id`
+/// (**UNVERIFIED** in the running game; AI-assisted (Antigravity / Gemini 4 Neon)).
+pub const fn vault_hunter_podium_spec(id: VaultHunterId) -> VaultHunterPodiumSpec {
+    match id {
+        VaultHunterId::Siren => SIREN_PODIUM_SPEC,
+        VaultHunterId::Commando => COMMANDO_PODIUM_SPEC,
+        VaultHunterId::Gunzerker => GUNZERKER_PODIUM_SPEC,
+        VaultHunterId::Assassin => ASSASSIN_PODIUM_SPEC,
+        VaultHunterId::Mechromancer => MECHROMANCER_PODIUM_SPEC,
+        VaultHunterId::Psycho => PSYCHO_PODIUM_SPEC,
+    }
+}
+
+/// Decoded 3rd-person Vault Hunter podium mesh, optional head mesh, GPU-ready diffuse/normal
+/// textures, and bound `Idle_Inventory` (or fallback idle) animation clip & bone-name-matched
+/// poses (**UNVERIFIED** in the running game; AI-assisted (Antigravity / Gemini 4 Neon)).
+#[non_exhaustive]
+#[derive(Debug, Clone)]
+pub struct LoadedVaultHunterPodiumMesh {
+    pub id: VaultHunterId,
+    pub spec: VaultHunterPodiumSpec,
+    /// Decoded LOD 0 3rd-person body mesh, normals, material paths, and sockets.
+    pub body_mesh: NativeSkeletalMesh,
+    /// Optional decoded body diffuse texture ready for GPU upload.
+    pub body_diffuse: Option<GpuTexture>,
+    /// Optional decoded body tangent-space normal map ready for GPU upload.
+    pub body_normal: Option<GpuTexture>,
+    /// Optional decoded LOD 0 default 3rd-person head mesh.
+    pub head_mesh: Option<NativeSkeletalMesh>,
+    /// Optional decoded head diffuse texture ready for GPU upload.
+    pub head_diffuse: Option<GpuTexture>,
+    /// Optional decoded head tangent-space normal map ready for GPU upload.
+    pub head_normal: Option<GpuTexture>,
+    /// Optional bound podium idle clip (`Idle_Inventory` preferred, with idle fallbacks).
+    pub idle_clip: Option<BoundClip>,
+    /// Source `(AnimSet path, SequenceName)` pair that produced [`Self::idle_clip`], when bound.
+    pub idle_anim_source: Option<(String, String)>,
+    /// Frame-0 bone-name-matched local transforms for `body_mesh.mesh` (falls back to bind pose
+    /// when no clip bound).
+    pub body_idle_pose: Vec<BoneTransform>,
+    /// Bone-name-matched master-pose index map from each `head_mesh` bone to its corresponding
+    /// `body_mesh` bone index (`None` for head-only bones such as hair strands).
+    pub head_to_body_bone_map: Vec<Option<usize>>,
+}
+
+/// Maps each bone in `child` to its matching bone index in `master` (exact name first, then ASCII
+/// case-insensitive), matching UE3 `ParentAnimComponent` master-pose bone transfer (**UNVERIFIED**).
+pub fn build_master_pose_bone_map(master: &SkeletalMesh, child: &SkeletalMesh) -> Vec<Option<usize>> {
+    child
+        .bones
+        .iter()
+        .map(|bone| {
+            master
+                .bones
+                .iter()
+                .position(|m| m.name == bone.name)
+                .or_else(|| {
+                    master
+                        .bones
+                        .iter()
+                        .position(|m| m.name.eq_ignore_ascii_case(&bone.name))
+                })
+        })
+        .collect()
+}
+
+/// Binds sequence `seq_idx` of `anim_set` to `mesh`, trying strict [`AnimSet::bind`] first and
+/// falling back to bone-name-matched binding (exact first, then ASCII case-insensitive) that
+/// ignores extra animation tracks not present on `mesh` while preserving the same non-root
+/// quaternion conjugation convention as [`crate::anim_seq::decode_anim_sequence`] (**UNVERIFIED**).
+pub fn bind_sequence_by_bone_name(
+    anim_set: &AnimSet,
+    seq_idx: usize,
+    mesh: &SkeletalMesh,
+) -> Option<BoundClip> {
+    if let Ok(bound) = anim_set.bind(seq_idx, mesh) {
+        return Some(bound);
+    }
+    let seq = anim_set.sequences.get(seq_idx)?;
+    let tracks_n = anim_set.track_bones.len();
+    if tracks_n == 0
+        || seq.frame_count == 0
+        || seq.keys.len() < seq.frame_count.saturating_mul(tracks_n)
+    {
+        return None;
+    }
+    let mut tracks: Vec<Option<Vec<BoneTransform>>> = vec![None; mesh.bones.len()];
+    let mut matched = 0usize;
+    for (t, track_name) in anim_set.track_bones.iter().enumerate() {
+        let Some(bone_idx) = mesh
+            .bones
+            .iter()
+            .position(|b| b.name == *track_name)
+            .or_else(|| {
+                mesh.bones
+                    .iter()
+                    .position(|b| b.name.eq_ignore_ascii_case(track_name))
+            })
+        else {
+            continue;
+        };
+        if tracks[bone_idx].is_some() {
+            continue;
+        }
+        let mut keys = Vec::with_capacity(seq.frame_count);
+        for frame in 0..seq.frame_count {
+            let k = seq.key(frame, t, tracks_n)?;
+            let rotation = if t > 0 {
+                conjugate(k.rotation)
+            } else {
+                k.rotation
+            };
+            keys.push(BoneTransform::new(rotation, k.translation));
+        }
+        tracks[bone_idx] = Some(keys);
+        matched += 1;
+    }
+    if matched == 0 {
+        return None;
+    }
+    Some(BoundClip::new(
+        seq.name.clone(),
+        seq.frame_rate,
+        seq.frame_count,
+        tracks,
+    ))
+}
+
+fn podium_frame0_pose(mesh: &SkeletalMesh, clip: Option<&BoundClip>) -> Vec<BoneTransform> {
+    mesh.bones
+        .iter()
+        .enumerate()
+        .map(|(i, bone)| {
+            clip.and_then(|c| c.tracks.get(i))
+                .and_then(|t| t.as_ref())
+                .and_then(|keys| keys.first().copied())
+                .unwrap_or(bone.bind)
+        })
+        .collect()
+}
+
+/// Resolves `game_root` (which may be either a Borderlands 2 install root containing
+/// `WillowGame/CookedPCConsole` or `CookedPCConsole` directly, or a flat test directory) into the
+/// effective cooked directory.
+fn resolve_podium_cooked_dir(game_root: &Path) -> PathBuf {
+    if let Ok(Some(cooked)) = install::cooked_folder(game_root) {
+        return cooked;
+    }
+    game_root.to_path_buf()
+}
+
+fn discover_podium_subpath(base: &Path, rel: &str) -> Option<PathBuf> {
+    if let Ok(Some(found)) = install::resolve(base, rel)
+        && found.is_file()
+    {
+        return Some(found);
+    }
+    if let Some(parent) = base.parent()
+        && let Ok(Some(found)) = install::resolve(parent, rel)
+        && found.is_file()
+    {
+        return Some(found);
+    }
+    if let Some(grandparent) = base.parent().and_then(Path::parent)
+        && let Ok(Some(found)) = install::resolve(grandparent, rel)
+        && found.is_file()
+    {
+        return Some(found);
+    }
+    None
+}
+
+/// Resolves a base or DLC package from `hints` relative to `game_root` / `cooked`, handling
+/// absent optional DLC packages cleanly by returning `Ok(None)`.
+fn resolve_podium_package(game_root: &Path, cooked: &Path, hints: &[&str]) -> Option<PathBuf> {
+    for hint in hints {
+        if let Ok(Some(found)) = install::resolve(cooked, hint)
+            && found.is_file()
+        {
+            return Some(found);
+        }
+    }
+    for hint in hints {
+        if hint.contains('/') {
+            if let Some(found) = discover_podium_subpath(game_root, hint) {
+                return Some(found);
+            }
+            if let Some(found) = discover_podium_subpath(cooked, hint) {
+                return Some(found);
+            }
+        }
+    }
+    let dlc_roots = install::dlc_content_roots(cooked);
+    for dlc_root in &dlc_roots {
+        for hint in hints {
+            let file_name = hint.rsplit('/').next().unwrap_or(hint);
+            if let Ok(Some(found)) = install::resolve_child(dlc_root, file_name)
+                && found.is_file()
+            {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn find_skeletal_mesh_export(pkg: &Package, full_path: &str) -> Option<i32> {
+    for idx in 1..=pkg.exports.len() {
+        let Ok(exp) = i32::try_from(idx) else { break };
+        let Ok(obj) = pkg.object(exp) else { continue };
+        if obj.class == 0 {
+            continue;
+        }
+        let Ok(cls) = pkg.path_of(obj.class) else { continue };
+        if !cls.ends_with("SkeletalMesh") {
+            continue;
+        }
+        if pkg
+            .path_of(exp)
+            .is_ok_and(|p| p.eq_ignore_ascii_case(full_path))
+        {
+            return Some(exp);
+        }
+    }
+    None
+}
+
+fn find_texture2d_export(pkg: &Package, candidates: &[&str]) -> Option<i32> {
+    if candidates.is_empty() {
+        return None;
+    }
+    // Pass 1: exact (ASCII case-insensitive) export path match.
+    for &wanted in candidates {
+        for idx in 1..=pkg.exports.len() {
+            let Ok(exp) = i32::try_from(idx) else { break };
+            let Ok(obj) = pkg.object(exp) else { continue };
+            if obj.class == 0 {
+                continue;
+            }
+            let Ok(cls) = pkg.path_of(obj.class) else { continue };
+            if !cls.ends_with("Texture2D") {
+                continue;
+            }
+            if pkg
+                .path_of(exp)
+                .is_ok_and(|p| p.eq_ignore_ascii_case(wanted))
+            {
+                return Some(exp);
+            }
+        }
+    }
+    // Pass 2: case-insensitive leaf name match for packages with renamed group prefixes.
+    for &wanted in candidates {
+        let leaf = wanted.rsplit('.').next().unwrap_or(wanted).to_ascii_lowercase();
+        for idx in 1..=pkg.exports.len() {
+            let Ok(exp) = i32::try_from(idx) else { break };
+            let Ok(obj) = pkg.object(exp) else { continue };
+            if obj.class == 0 {
+                continue;
+            }
+            let Ok(cls) = pkg.path_of(obj.class) else { continue };
+            if !cls.ends_with("Texture2D") {
+                continue;
+            }
+            if pkg
+                .path_of(exp)
+                .is_ok_and(|p| p.to_ascii_lowercase().ends_with(&leaf))
+            {
+                return Some(exp);
+            }
+        }
+    }
+    None
+}
+
+fn load_podium_texture(
+    pkgs: &[&Package],
+    cooked: &Path,
+    candidates: &[&str],
+) -> Option<GpuTexture> {
+    if candidates.is_empty() {
+        return None;
+    }
+    for &pkg in pkgs {
+        let Some(exp_idx) = find_texture2d_export(pkg, candidates) else {
+            continue;
+        };
+        if let Ok(tex) =
+            read_texture_for_gpu(pkg, exp_idx, SKELETAL_MESH_PROPERTY_OFFSET, &props::NoArrayTypes, cooked)
+        {
+            return Some(tex);
+        }
+    }
+    None
+}
+
+/// Loads and decodes Vault Hunter `id`'s 3rd-person podium body mesh, optional default head mesh,
+/// diffuse/normal textures (via existing `.upk` + `.tfc` helpers), and `Idle_Inventory` (or
+/// fallback idle) animation clip from `game_root` (accepting either the Borderlands 2 install root
+/// or `WillowGame/CookedPCConsole`).
+///
+/// Missing DLC packages (`Mechromancer` / `Tulip`, `Psycho` / `Lilac`) return a clean descriptive
+/// `Err(String)` without panicking (**UNVERIFIED** in the running game; AI-assisted (Antigravity /
+/// Gemini 4 Neon)).
+pub fn load_vault_hunter_podium_mesh(
+    game_root: &Path,
+    id: VaultHunterId,
+) -> Result<LoadedVaultHunterPodiumMesh, String> {
+    let spec = vault_hunter_podium_spec(id);
+    let cooked = resolve_podium_cooked_dir(game_root);
+
+    let body_pkg_path = resolve_podium_package(game_root, &cooked, spec.body_package_hints)
+        .ok_or_else(|| {
+            if spec.is_dlc {
+                format!(
+                    "optional DLC package for {:?} not installed (tried {:?} under {})",
+                    id,
+                    spec.body_package_hints,
+                    game_root.display()
+                )
+            } else {
+                format!(
+                    "streaming package for {:?} not found (tried {:?} under {})",
+                    id,
+                    spec.body_package_hints,
+                    game_root.display()
+                )
+            }
+        })?;
+    let body_pkg = Package::load(&body_pkg_path)
+        .map_err(|e| format!("loading {}: {e}", body_pkg_path.display()))?;
+    let body_exp = find_skeletal_mesh_export(&body_pkg, spec.body_mesh_path).ok_or_else(|| {
+        format!(
+            "SkeletalMesh export {} not found in {}",
+            spec.body_mesh_path,
+            body_pkg_path.display()
+        )
+    })?;
+    let body_mesh = lod0_to_skeletal_mesh(&body_pkg, body_exp)
+        .map_err(|e| format!("decoding {}: {e}", spec.body_mesh_path))?;
+
+    let skin_pkg = resolve_podium_package(game_root, &cooked, spec.skin_package_hints)
+        .and_then(|p| Package::load(&p).ok());
+    let mut body_tex_pkgs: Vec<&Package> = vec![&body_pkg];
+    if let Some(ref sp) = skin_pkg {
+        body_tex_pkgs.push(sp);
+    }
+    let body_diffuse = load_podium_texture(&body_tex_pkgs, &cooked, spec.body_diffuse_paths);
+    let body_normal = load_podium_texture(&body_tex_pkgs, &cooked, spec.body_normal_paths);
+
+    // Load Idle_Inventory (or fallback idle) clip with bone-name-matched binding.
+    let mut idle_clip = None;
+    let mut idle_anim_source = None;
+    let mut loaded_anim_sets: Vec<(&str, AnimSet)> = Vec::new();
+    for &(set_path, seq_name) in spec.idle_anim_candidates {
+        let anim_set = if let Some((_, existing)) =
+            loaded_anim_sets.iter().find(|(p, _)| p.eq_ignore_ascii_case(set_path))
+        {
+            existing
+        } else {
+            let Ok(decoded_set) = load_anim_set(&body_pkg, set_path) else {
+                continue;
+            };
+            loaded_anim_sets.push((set_path, decoded_set));
+            &loaded_anim_sets.last().expect("just pushed").1
+        };
+        let Some(seq_idx) = anim_set
+            .sequences
+            .iter()
+            .position(|s| s.name.eq_ignore_ascii_case(seq_name))
+        else {
+            continue;
+        };
+        if let Some(bound) = bind_sequence_by_bone_name(anim_set, seq_idx, &body_mesh.mesh) {
+            idle_anim_source = Some((set_path.to_string(), anim_set.sequences[seq_idx].name.clone()));
+            idle_clip = Some(bound);
+            break;
+        }
+    }
+    // Secondary fallback: if none of the explicit sequence names matched, pick the first sequence
+    // containing "Idle_Inventory" or "Idle" in any already-decoded AnimSet.
+    if idle_clip.is_none() {
+        'outer: for (set_path, anim_set) in &loaded_anim_sets {
+            for needle in ["idle_inventory", "idle_var1", "idle"] {
+                if let Some(seq_idx) = anim_set
+                    .sequences
+                    .iter()
+                    .position(|s| s.name.to_ascii_lowercase().contains(needle))
+                    && let Some(bound) = bind_sequence_by_bone_name(anim_set, seq_idx, &body_mesh.mesh)
+                {
+                    idle_anim_source =
+                        Some(((*set_path).to_string(), anim_set.sequences[seq_idx].name.clone()));
+                    idle_clip = Some(bound);
+                    break 'outer;
+                }
+            }
+        }
+    }
+    let body_idle_pose = podium_frame0_pose(&body_mesh.mesh, idle_clip.as_ref());
+
+    // Optional default 3rd-person head mesh + textures + bone-name master-pose map.
+    let mut head_mesh = None;
+    let mut head_diffuse = None;
+    let mut head_normal = None;
+    let mut head_to_body_bone_map = Vec::new();
+    if let Some(head_pkg_path) = resolve_podium_package(game_root, &cooked, spec.head_package_hints)
+        && let Ok(head_pkg) = Package::load(&head_pkg_path)
+        && let Some(head_exp) = find_skeletal_mesh_export(&head_pkg, spec.head_mesh_path)
+        && let Ok(decoded_head) = lod0_to_skeletal_mesh(&head_pkg, head_exp)
+    {
+        let mut head_tex_pkgs: Vec<&Package> = vec![&head_pkg, &body_pkg];
+        if let Some(ref sp) = skin_pkg {
+            head_tex_pkgs.push(sp);
+        }
+        head_diffuse = load_podium_texture(&head_tex_pkgs, &cooked, spec.head_diffuse_paths);
+        head_normal = load_podium_texture(&head_tex_pkgs, &cooked, spec.head_normal_paths);
+        head_to_body_bone_map = build_master_pose_bone_map(&body_mesh.mesh, &decoded_head.mesh);
+        head_mesh = Some(decoded_head);
+    }
+
+    Ok(LoadedVaultHunterPodiumMesh {
+        id,
+        spec,
+        body_mesh,
+        body_diffuse,
+        body_normal,
+        head_mesh,
+        head_diffuse,
+        head_normal,
+        idle_clip,
+        idle_anim_source,
+        body_idle_pose,
+        head_to_body_bone_map,
+    })
+}
+
 #[cfg(test)]
 #[path = "skeletal_lods_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod podium_tests {
+    use super::*;
+    use crate::animation::{AnimSequence, RawKey};
+
+    #[test]
+    fn all_six_vault_hunter_podium_specs_are_complete_and_distinct() {
+        assert_eq!(VaultHunterId::ALL.len(), 6);
+        let mut body_paths = Vec::new();
+        let mut head_paths = Vec::new();
+        for &id in VaultHunterId::ALL {
+            let spec = vault_hunter_podium_spec(id);
+            assert_eq!(spec.id, id);
+            assert_eq!(spec.is_dlc, id.is_dlc());
+            assert!(!spec.body_package_hints.is_empty(), "{id:?} body package hints");
+            assert!(!spec.body_mesh_path.is_empty(), "{id:?} body mesh path");
+            assert!(!spec.body_diffuse_paths.is_empty(), "{id:?} body diffuse paths");
+            assert!(!spec.body_normal_paths.is_empty(), "{id:?} body normal paths");
+            assert!(!spec.head_package_hints.is_empty(), "{id:?} head package hints");
+            assert!(!spec.head_mesh_path.is_empty(), "{id:?} head mesh path");
+            assert!(!spec.head_diffuse_paths.is_empty(), "{id:?} head diffuse paths");
+            assert!(!spec.idle_anim_candidates.is_empty(), "{id:?} idle anim candidates");
+            assert!(
+                spec.idle_anim_candidates
+                    .iter()
+                    .any(|&(_, seq)| seq.eq_ignore_ascii_case("Idle_Inventory")),
+                "{id:?} should prioritize Idle_Inventory"
+            );
+            assert!(!body_paths.contains(&spec.body_mesh_path), "duplicate body mesh path");
+            assert!(!head_paths.contains(&spec.head_mesh_path), "duplicate head mesh path");
+            body_paths.push(spec.body_mesh_path);
+            head_paths.push(spec.head_mesh_path);
+        }
+        // Verify DLC flags match Tulip (Mechromancer) and Lilac (Psycho).
+        assert!(!vault_hunter_podium_spec(VaultHunterId::Siren).is_dlc);
+        assert!(!vault_hunter_podium_spec(VaultHunterId::Commando).is_dlc);
+        assert!(!vault_hunter_podium_spec(VaultHunterId::Gunzerker).is_dlc);
+        assert!(!vault_hunter_podium_spec(VaultHunterId::Assassin).is_dlc);
+        assert!(vault_hunter_podium_spec(VaultHunterId::Mechromancer).is_dlc);
+        assert!(vault_hunter_podium_spec(VaultHunterId::Psycho).is_dlc);
+    }
+
+    #[test]
+    fn missing_dlc_and_empty_dir_return_clean_err_without_panicking() {
+        let dir = std::env::temp_dir().join(format!("ow-wf2-podium-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("WillowGame").join("CookedPCConsole")).unwrap();
+
+        for &id in VaultHunterId::ALL {
+            let err = load_vault_hunter_podium_mesh(&dir, id).unwrap_err();
+            if id.is_dlc() {
+                assert!(
+                    err.contains("DLC"),
+                    "expected DLC mention in error for {id:?}, got: {err}"
+                );
+            } else {
+                assert!(
+                    err.contains("not found"),
+                    "expected not found in error for {id:?}, got: {err}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bind_sequence_by_bone_name_handles_extra_tracks_and_case_folding() {
+        let body = SkeletalMesh::new(
+            vec![
+                Bone::new("Root", None, BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0])),
+                Bone::new("Pelvis", Some(0), BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 50.0])),
+                Bone::new("Head", Some(1), BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 100.0])),
+            ],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let head = SkeletalMesh::new(
+            vec![
+                Bone::new("root", None, BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0])),
+                Bone::new("HEAD", Some(0), BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 100.0])),
+                Bone::new("HairStrand_01", Some(1), BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0, 5.0, 0.0])),
+            ],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        // AnimSet has an extra unknown bone ("TurretSocket") and lowercase "pelvis".
+        let anim_set = AnimSet {
+            version: 0,
+            track_bones: vec![
+                "Root".to_string(),
+                "pelvis".to_string(),
+                "TurretSocket".to_string(),
+            ],
+            sequences: vec![AnimSequence {
+                name: "Idle_Inventory".to_string(),
+                group: String::new(),
+                frame_rate: 30.0,
+                frame_count: 2,
+                track_time: 2.0,
+                keys: vec![
+                    // Frame 0
+                    RawKey { translation: [0.0, 0.0, 1.0], rotation: [0.0, 0.0, 0.0, 1.0] },
+                    RawKey { translation: [0.0, 0.0, 52.0], rotation: [0.0, 0.0, 0.5, 0.8660254] },
+                    RawKey { translation: [1.0, 2.0, 3.0], rotation: [0.0, 0.0, 0.0, 1.0] },
+                    // Frame 1
+                    RawKey { translation: [0.0, 0.0, 1.5], rotation: [0.0, 0.0, 0.0, 1.0] },
+                    RawKey { translation: [0.0, 0.0, 53.0], rotation: [0.0, 0.0, -0.5, 0.8660254] },
+                    RawKey { translation: [1.0, 2.0, 3.0], rotation: [0.0, 0.0, 0.0, 1.0] },
+                ],
+            }],
+            ignored_chunks: Vec::new(),
+        };
+        // Strict bind refuses extra track; bone-name-matched bind succeeds cleanly.
+        assert!(anim_set.bind(0, &body).is_err());
+        let bound = bind_sequence_by_bone_name(&anim_set, 0, &body).expect("bone-name bind");
+        assert_eq!(bound.name, "Idle_Inventory");
+        assert_eq!(bound.frame_count, 2);
+        assert!(bound.tracks[0].is_some());
+        assert!(bound.tracks[1].is_some());
+        assert!(bound.tracks[2].is_none());
+        // Track 1 (non-root) is conjugated back from anim_seq convention.
+        let pelvis_f0 = bound.tracks[1].as_ref().unwrap()[0];
+        assert!((pelvis_f0.translation[2] - 52.0).abs() < 1e-5);
+        assert!((pelvis_f0.rotation[2] - (-0.5)).abs() < 1e-5);
+
+        let pose0 = podium_frame0_pose(&body, Some(&bound));
+        assert_eq!(pose0.len(), 3);
+        assert!((pose0[1].translation[2] - 52.0).abs() < 1e-5);
+        // Unmatched Head bone keeps its bind pose.
+        assert!((pose0[2].translation[2] - 100.0).abs() < 1e-5);
+
+        let map = build_master_pose_bone_map(&body, &head);
+        assert_eq!(map, vec![Some(0), Some(2), None]);
+    }
+
+    #[test]
+    #[ignore = "requires a local Borderlands 2 installation (OW_BL2_ROOT or Steam default)"]
+    fn real_install_all_six_vault_hunter_podium_meshes_decode() {
+        let root = std::env::var_os("OW_BL2_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2")
+            });
+        assert!(
+            root.is_dir(),
+            "BL2 install root not found at {}",
+            root.display()
+        );
+
+        let mut decoded_count = 0usize;
+        for &id in VaultHunterId::ALL {
+            match load_vault_hunter_podium_mesh(&root, id) {
+                Ok(loaded) => {
+                    decoded_count += 1;
+                    let body_verts = loaded.body_mesh.mesh.vertices.len();
+                    let body_tris = loaded.body_mesh.mesh.indices.len() / 3;
+                    let body_bones = loaded.body_mesh.mesh.bones.len();
+                    let (head_verts, head_tris, head_bones, head_matched) =
+                        if let Some(ref hm) = loaded.head_mesh {
+                            (
+                                hm.mesh.vertices.len(),
+                                hm.mesh.indices.len() / 3,
+                                hm.mesh.bones.len(),
+                                loaded.head_to_body_bone_map.iter().filter(|m| m.is_some()).count(),
+                            )
+                        } else {
+                            (0, 0, 0, 0)
+                        };
+                    let anim_desc = match (&loaded.idle_anim_source, &loaded.idle_clip) {
+                        (Some((set_p, seq_n)), Some(clip)) => {
+                            let tracked = clip.tracks.iter().filter(|t| t.is_some()).count();
+                            format!("{set_p}:{seq_n} ({} frames, {tracked}/{body_bones} bones)", clip.frame_count)
+                        }
+                        _ => "NONE".to_string(),
+                    };
+                    eprintln!(
+                        "[WF2] {id:?}: body=({body_verts} verts, {body_tris} tris, {body_bones} bones) \
+                         head=({head_verts} verts, {head_tris} tris, {head_bones} bones, {head_matched} mapped) \
+                         tex=(body_dif={}, body_nrm={}, head_dif={}, head_nrm={}) anim={anim_desc}",
+                        loaded.body_diffuse.is_some(),
+                        loaded.body_normal.is_some(),
+                        loaded.head_diffuse.is_some(),
+                        loaded.head_normal.is_some(),
+                    );
+                    assert!(body_verts > 0, "{id:?} body verts");
+                    assert!(body_tris > 0, "{id:?} body tris");
+                    assert!(loaded.body_diffuse.is_some(), "{id:?} body diffuse texture");
+                    assert!(loaded.head_mesh.is_some(), "{id:?} head mesh");
+                    assert!(loaded.head_diffuse.is_some(), "{id:?} head diffuse texture");
+                    assert!(loaded.idle_clip.is_some(), "{id:?} idle animation clip");
+                }
+                Err(err) => {
+                    eprintln!("[WF2] {id:?}: FAILED -> {err}");
+                    if !id.is_dlc() {
+                        panic!("base Vault Hunter {id:?} failed to decode: {err}");
+                    }
+                }
+            }
+        }
+        eprintln!("[WF2] Decoded {decoded_count}/6 Vault Hunter podium meshes.");
+        assert!(decoded_count >= 4, "at least all 4 base classes must decode");
+
+        // Also confirm CookedPCConsole path input (used by `ow-host::play::rerez_maya`) resolves
+        // both base and installed DLC classes + TFC textures identically.
+        let cooked = install::cooked_folder(&root).unwrap().expect("CookedPCConsole");
+        let mut cooked_decoded = 0usize;
+        for &id in VaultHunterId::ALL {
+            if let Ok(loaded) = load_vault_hunter_podium_mesh(&cooked, id) {
+                cooked_decoded += 1;
+                assert!(loaded.body_diffuse.is_some(), "{id:?} cooked-path body diffuse");
+                assert!(loaded.idle_clip.is_some(), "{id:?} cooked-path idle clip");
+            }
+        }
+        assert_eq!(
+            cooked_decoded, decoded_count,
+            "CookedPCConsole path must decode the same Vault Hunters as install root"
+        );
+    }
+}
