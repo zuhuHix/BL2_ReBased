@@ -187,6 +187,36 @@ const LEVEL_UP_GOLD_RGB: [u8; 3] = [255, 204, 48];
 const LEVEL_UP_ORANGE_RGB: [u8; 3] = [248, 128, 24];
 const LEVEL_UP_SKILL_CYAN_RGB: [u8; 3] = [110, 232, 255];
 
+// Lane WE2-BL2-SCOPED-OPTIC-RETICLE-OVERLAY (AI-assisted (Antigravity / Gemini 4 Neon);
+// UNVERIFIED host stand-in dimensions, colors, bezel accents, crosshair stadia, and ammo gauge geometry).
+const SCOPE_APERTURE_RADIUS_FRAC: f32 = 0.43;
+const SCOPE_APERTURE_BANDS: usize = 64;
+const SCOPE_RIM_SEGMENTS: usize = 72;
+const SCOPE_STADIA_TICKS: usize = 5;
+const SCOPE_AMMO_SEGMENTS: usize = 10;
+const SCOPE_HOUSING_RGB: [u8; 3] = [6, 8, 12];
+const SCOPE_INNER_BEVEL_RGB: [u8; 3] = [4, 6, 10];
+const SCOPE_HAIRLINE_RGB: [u8; 3] = [14, 18, 24];
+const SCOPE_READOUT_BG_RGB: [u8; 3] = [8, 12, 18];
+const SCOPE_AMMO_EMPTY_RGB: [u8; 3] = [28, 36, 46];
+const SCOPE_AMMO_LOW_RGB: [u8; 3] = [246, 68, 48];
+const SCOPE_STANDARD_RIM_RGB: [u8; 3] = [116, 178, 206];
+const SCOPE_STANDARD_ACCENT_RGB: [u8; 3] = [212, 236, 248];
+const SCOPE_STANDARD_PIP_RGB: [u8; 3] = [244, 58, 58];
+const SCOPE_MALIWAN_RIM_RGB: [u8; 3] = [56, 228, 236];
+const SCOPE_MALIWAN_ACCENT_RGB: [u8; 3] = [132, 246, 252];
+const SCOPE_HYPERION_RIM_RGB: [u8; 3] = [58, 212, 248];
+const SCOPE_HYPERION_ACCENT_RGB: [u8; 3] = [252, 206, 54];
+const SCOPE_JAKOBS_RIM_RGB: [u8; 3] = [214, 172, 86];
+const SCOPE_JAKOBS_ACCENT_RGB: [u8; 3] = [244, 214, 134];
+const SCOPE_JAKOBS_PIP_RGB: [u8; 3] = [246, 86, 48];
+const SCOPE_DAHL_RIM_RGB: [u8; 3] = [68, 204, 224];
+const SCOPE_DAHL_ACCENT_RGB: [u8; 3] = [174, 234, 244];
+const SCOPE_VLADOF_RIM_RGB: [u8; 3] = [232, 68, 52];
+const SCOPE_VLADOF_ACCENT_RGB: [u8; 3] = [252, 148, 64];
+const SCOPE_TORGUE_RIM_RGB: [u8; 3] = [246, 134, 38];
+const SCOPE_TORGUE_ACCENT_RGB: [u8; 3] = [255, 204, 54];
+
 fn linear_channel_to_srgb_u8(linear: f32) -> u8 {
     if !linear.is_finite() || linear <= 0.0 {
         return 0;
@@ -3116,6 +3146,69 @@ pub struct XpBannerOverlayState {
     pub level_up: Option<LevelUpBannerState>,
 }
 
+/// Manufacturer-styled scoped optic reticle theme
+/// (lane WE2-BL2-SCOPED-OPTIC-RETICLE-OVERLAY; AI-assisted (Antigravity / Gemini 4 Neon);
+/// **UNVERIFIED** host stand-in presentation).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ScopeReticleStyle {
+    #[default]
+    StandardCrosshair,
+    MaliwanElemental,
+    HyperionTech,
+    JakobsClassic,
+    DahlTactical,
+    VladofSniper,
+    TorgueHeavy,
+}
+
+impl ScopeReticleStyle {
+    /// Maps a weapon manufacturer name (case-insensitive) to a host stand-in scoped reticle style,
+    /// falling back to [`ScopeReticleStyle::StandardCrosshair`].
+    pub fn from_manufacturer(name: &str) -> Self {
+        let lower = name.trim().to_ascii_lowercase();
+        if lower.contains("maliwan") {
+            Self::MaliwanElemental
+        } else if lower.contains("hyperion") {
+            Self::HyperionTech
+        } else if lower.contains("jakobs") {
+            Self::JakobsClassic
+        } else if lower.contains("dahl") {
+            Self::DahlTactical
+        } else if lower.contains("vladof") {
+            Self::VladofSniper
+        } else if lower.contains("torgue") {
+            Self::TorgueHeavy
+        } else {
+            Self::StandardCrosshair
+        }
+    }
+}
+
+/// Full-screen Borderlands-style scoped optic overlay state
+/// (lane WE2-BL2-SCOPED-OPTIC-RETICLE-OVERLAY; AI-assisted (Antigravity / Gemini 4 Neon);
+/// **UNVERIFIED** host stand-in presentation).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScopeOverlayState {
+    pub alpha: f32,
+    pub zoom_magnification: f32,
+    pub style: ScopeReticleStyle,
+    pub element_rgb: Option<[f32; 3]>,
+    pub ammo_ratio: f32,
+}
+
+impl Default for ScopeOverlayState {
+    fn default() -> Self {
+        Self {
+            alpha: 0.0,
+            zoom_magnification: 1.0,
+            style: ScopeReticleStyle::StandardCrosshair,
+            element_rgb: None,
+            ammo_ratio: 1.0,
+        }
+    }
+}
+
 /// CPU-side overlay rectangle batch builder (lane WD3-MINIMAP-HITMARKER-AND-DAMAGE-INDICATORS;
 /// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in presentation).
 ///
@@ -3198,6 +3291,12 @@ impl OverlayRenderer {
     ) {
         self.rects
             .extend(rects_xp_and_level_up(viewport.0, viewport.1, popups, level_up));
+    }
+
+    /// Appends a Borderlands-style full-screen scoped optic reticle overlay
+    /// (**UNVERIFIED** host stand-in presentation).
+    pub fn push_scope_overlay(&mut self, viewport: (u32, u32), state: &ScopeOverlayState) {
+        self.rects.extend(rects_scope_overlay(viewport.0, viewport.1, state));
     }
 }
 
@@ -3957,6 +4056,728 @@ pub fn rects_xp_and_level_up(
                 push_shadowed_bitmap_text(&mut out, sx, sy, sub_scale, sub_raw, skill_col);
             }
         }
+    }
+
+    clamp_rects_to_viewport(&mut out, width, height);
+    out
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ScopePalette {
+    rim_rgb: [u8; 3],
+    accent_rgb: [u8; 3],
+    pip_rgb: [u8; 3],
+    segmented_rim: bool,
+}
+
+fn scope_palette(style: ScopeReticleStyle, elem_rgb: Option<[u8; 3]>) -> ScopePalette {
+    match style {
+        ScopeReticleStyle::StandardCrosshair => ScopePalette {
+            rim_rgb: SCOPE_STANDARD_RIM_RGB,
+            accent_rgb: SCOPE_STANDARD_ACCENT_RGB,
+            pip_rgb: elem_rgb.unwrap_or(SCOPE_STANDARD_PIP_RGB),
+            segmented_rim: false,
+        },
+        ScopeReticleStyle::MaliwanElemental => ScopePalette {
+            rim_rgb: elem_rgb.unwrap_or(SCOPE_MALIWAN_RIM_RGB),
+            accent_rgb: elem_rgb.unwrap_or(SCOPE_MALIWAN_ACCENT_RGB),
+            pip_rgb: elem_rgb.unwrap_or(SCOPE_MALIWAN_ACCENT_RGB),
+            segmented_rim: true,
+        },
+        ScopeReticleStyle::HyperionTech => ScopePalette {
+            rim_rgb: SCOPE_HYPERION_RIM_RGB,
+            accent_rgb: SCOPE_HYPERION_ACCENT_RGB,
+            pip_rgb: elem_rgb.unwrap_or(SCOPE_HYPERION_RIM_RGB),
+            segmented_rim: true,
+        },
+        ScopeReticleStyle::JakobsClassic => ScopePalette {
+            rim_rgb: SCOPE_JAKOBS_RIM_RGB,
+            accent_rgb: SCOPE_JAKOBS_ACCENT_RGB,
+            pip_rgb: elem_rgb.unwrap_or(SCOPE_JAKOBS_PIP_RGB),
+            segmented_rim: false,
+        },
+        ScopeReticleStyle::DahlTactical => ScopePalette {
+            rim_rgb: SCOPE_DAHL_RIM_RGB,
+            accent_rgb: SCOPE_DAHL_ACCENT_RGB,
+            pip_rgb: elem_rgb.unwrap_or(SCOPE_STANDARD_PIP_RGB),
+            segmented_rim: true,
+        },
+        ScopeReticleStyle::VladofSniper => ScopePalette {
+            rim_rgb: SCOPE_VLADOF_RIM_RGB,
+            accent_rgb: SCOPE_VLADOF_ACCENT_RGB,
+            pip_rgb: elem_rgb.unwrap_or(SCOPE_VLADOF_RIM_RGB),
+            segmented_rim: false,
+        },
+        ScopeReticleStyle::TorgueHeavy => ScopePalette {
+            rim_rgb: SCOPE_TORGUE_RIM_RGB,
+            accent_rgb: SCOPE_TORGUE_ACCENT_RGB,
+            pip_rgb: elem_rgb.unwrap_or(SCOPE_TORGUE_RIM_RGB),
+            segmented_rim: true,
+        },
+    }
+}
+
+fn push_scope_ring_segments(
+    out: &mut Vec<Rect>,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    thickness: f32,
+    segments: usize,
+    segmented_gaps: bool,
+    color: [u8; 4],
+) {
+    if radius <= 1.0 || thickness <= 0.0 || segments == 0 || color[3] == 0 {
+        return;
+    }
+    let half_t = (thickness * 0.5).max(0.5);
+    for i in 0..segments {
+        // Leave sleek symmetrical quadrant gaps on tech/segmented manufacturer bezels.
+        if segmented_gaps && (i % 18 == 0 || i % 18 == 17) {
+            continue;
+        }
+        let ang = (i as f64 / segments as f64) * std::f64::consts::TAU;
+        let px = cx + (cos_f64(ang) as f32) * radius;
+        let py = cy + (sin_f64(ang) as f32) * radius;
+        out.push(Rect::new(px - half_t, py - half_t, px + half_t, py + half_t, color));
+    }
+}
+
+fn push_scope_radial_tick(
+    out: &mut Vec<Rect>,
+    cx: f32,
+    cy: f32,
+    angle_rad: f64,
+    inner_r: f32,
+    outer_r: f32,
+    thickness: f32,
+    color: [u8; 4],
+) {
+    let span = (outer_r - inner_r).max(0.0);
+    if span <= 0.0 || thickness <= 0.0 || color[3] == 0 {
+        return;
+    }
+    let ux = cos_f64(angle_rad) as f32;
+    let uy = sin_f64(angle_rad) as f32;
+    let half_t = (thickness * 0.5).max(0.5);
+    let steps = ((span / half_t.max(0.8)).ceil() as usize).clamp(2, 16);
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let r = inner_r + span * t;
+        let px = cx + ux * r;
+        let py = cy + uy * r;
+        out.push(Rect::new(px - half_t, py - half_t, px + half_t, py + half_t, color));
+    }
+}
+
+/// Builds a full-screen Borderlands-style circular scoped optic reticle overlay
+/// (lane WE2-BL2-SCOPED-OPTIC-RETICLE-OVERLAY; AI-assisted (Antigravity / Gemini 4 Neon);
+/// **UNVERIFIED** host stand-in presentation).
+///
+/// Renders when `state.alpha.is_finite() && state.alpha > 0.01`:
+/// - smooth circular viewing aperture (`radius = min(width, height) * 0.43`) carved by 64 cosine-spaced
+///   horizontal scanline bands plus solid top/bottom dark housing caps (zero opaque pixels over center);
+/// - manufacturer-themed inner lens rim & bezel accents ([`ScopeReticleStyle`]);
+/// - precision crosshairs, duplex outer posts, 5 mil-dot stadia ticks along the lower vertical and
+///   left/right horizontal axes, and a glowing dead-center aiming pip;
+/// - bottom-right in-lens zoom magnification readout (`"{}.{}X"` via integer tenths) and a right-bezel
+///   vertical segmented ammo gauge driven by `state.ammo_ratio.clamp(0.0, 1.0)`.
+pub fn rects_scope_overlay(width: u32, height: u32, state: &ScopeOverlayState) -> Vec<Rect> {
+    if width == 0 || height == 0 || !state.alpha.is_finite() || state.alpha <= 0.01 {
+        return Vec::new();
+    }
+    let alpha_f = state.alpha.clamp(0.0, 1.0);
+    if scale_alpha(255, alpha_f) == 0 {
+        return Vec::new();
+    }
+
+    let (w, h) = (width as f32, height as f32);
+    let (cx, cy) = (w * 0.5, h * 0.5);
+    let radius = w.min(h) * SCOPE_APERTURE_RADIUS_FRAC;
+    if !radius.is_finite() || radius <= 0.0 {
+        return Vec::new();
+    }
+
+    let elem_rgb = state.element_rgb.and_then(|rgb| {
+        if rgb.iter().all(|c| c.is_finite()) {
+            Some([
+                linear_channel_to_srgb_u8(rgb[0]),
+                linear_channel_to_srgb_u8(rgb[1]),
+                linear_channel_to_srgb_u8(rgb[2]),
+            ])
+        } else {
+            None
+        }
+    });
+    let palette = scope_palette(state.style, elem_rgb);
+
+    let housing_col = [
+        SCOPE_HOUSING_RGB[0],
+        SCOPE_HOUSING_RGB[1],
+        SCOPE_HOUSING_RGB[2],
+        scale_alpha(246, alpha_f),
+    ];
+    let bevel_col = [
+        SCOPE_INNER_BEVEL_RGB[0],
+        SCOPE_INNER_BEVEL_RGB[1],
+        SCOPE_INNER_BEVEL_RGB[2],
+        scale_alpha(96, alpha_f),
+    ];
+    let rim_col = [
+        palette.rim_rgb[0],
+        palette.rim_rgb[1],
+        palette.rim_rgb[2],
+        scale_alpha(214, alpha_f),
+    ];
+    let rim_glow_col = [
+        palette.rim_rgb[0],
+        palette.rim_rgb[1],
+        palette.rim_rgb[2],
+        scale_alpha(86, alpha_f),
+    ];
+    let accent_col = [
+        palette.accent_rgb[0],
+        palette.accent_rgb[1],
+        palette.accent_rgb[2],
+        scale_alpha(238, alpha_f),
+    ];
+    let hairline_col = [
+        SCOPE_HAIRLINE_RGB[0],
+        SCOPE_HAIRLINE_RGB[1],
+        SCOPE_HAIRLINE_RGB[2],
+        scale_alpha(234, alpha_f),
+    ];
+    let hairline_accent_col = [
+        palette.rim_rgb[0],
+        palette.rim_rgb[1],
+        palette.rim_rgb[2],
+        scale_alpha(152, alpha_f),
+    ];
+    let pip_halo_col = [
+        palette.pip_rgb[0],
+        palette.pip_rgb[1],
+        palette.pip_rgb[2],
+        scale_alpha(118, alpha_f),
+    ];
+    let pip_col = [
+        palette.pip_rgb[0],
+        palette.pip_rgb[1],
+        palette.pip_rgb[2],
+        scale_alpha(255, alpha_f),
+    ];
+    let pip_core_col = [
+        palette.pip_rgb[0].saturating_add(72),
+        palette.pip_rgb[1].saturating_add(72),
+        palette.pip_rgb[2].saturating_add(72),
+        scale_alpha(255, alpha_f),
+    ];
+
+    let mut out = Vec::with_capacity(512);
+
+    // 1. Dark outer scope housing vignette framing a smooth circular viewing aperture.
+    // Cosine-spaced scanline bands subdivide poles finely where dx/dy is large so the lens
+    // cutout stays razor-clean with zero blocky corners and zero opaque pixels over the center.
+    let y_top = (cy - radius).max(0.0);
+    let y_bot = (cy + radius).min(h);
+    if y_top > 0.0 {
+        out.push(Rect::new(0.0, 0.0, w, y_top, housing_col));
+    }
+    if y_bot < h {
+        out.push(Rect::new(0.0, y_bot, w, h, housing_col));
+    }
+    let inner_bevel_r = radius * 0.962;
+    let emit_bevel = radius >= 16.0 && bevel_col[3] > 0;
+    for i in 0..SCOPE_APERTURE_BANDS {
+        let t0 = (i as f64 / SCOPE_APERTURE_BANDS as f64) * std::f64::consts::PI;
+        let t1 = ((i + 1) as f64 / SCOPE_APERTURE_BANDS as f64) * std::f64::consts::PI;
+        let by0 = cy - (f64::from(radius) * cos_f64(t0)) as f32;
+        let by1 = cy - (f64::from(radius) * cos_f64(t1)) as f32;
+        if by1 <= by0 {
+            continue;
+        }
+        let tm = 0.5 * (t0 + t1);
+        let half_chord = (f64::from(radius) * sin_f64(tm)).max(0.0) as f32;
+        let left_x1 = (cx - half_chord).max(0.0);
+        let right_x0 = (cx + half_chord).min(w);
+        if left_x1 > 0.0 {
+            out.push(Rect::new(0.0, by0, left_x1, by1, housing_col));
+        }
+        if right_x0 < w {
+            out.push(Rect::new(right_x0, by0, w, by1, housing_col));
+        }
+        if emit_bevel {
+            let dy = (0.5 * (by0 + by1) - cy).abs();
+            if dy < inner_bevel_r {
+                let inner_sq =
+                    (f64::from(inner_bevel_r) * f64::from(inner_bevel_r) - f64::from(dy) * f64::from(dy)).max(0.0);
+                let inner_chord = sqrt_f64(inner_sq) as f32;
+                if half_chord > inner_chord {
+                    out.push(Rect::new(cx - half_chord, by0, cx - inner_chord, by1, bevel_col));
+                    out.push(Rect::new(cx + inner_chord, by0, cx + half_chord, by1, bevel_col));
+                }
+            } else if half_chord > 0.0 {
+                out.push(Rect::new(cx - half_chord, by0, cx + half_chord, by1, bevel_col));
+            }
+        }
+    }
+
+    if radius < 10.0 {
+        clamp_rects_to_viewport(&mut out, width, height);
+        return out;
+    }
+
+    let scale = (radius / 310.0).clamp(0.25, 1.8);
+
+    // 2. Inner lens rim & manufacturer bezel accents along the aperture perimeter.
+    push_scope_ring_segments(
+        &mut out,
+        cx,
+        cy,
+        radius,
+        (3.2 * scale).clamp(1.2, 4.8),
+        SCOPE_RIM_SEGMENTS,
+        false,
+        housing_col,
+    );
+    let rim_r = radius * 0.984;
+    push_scope_ring_segments(
+        &mut out,
+        cx,
+        cy,
+        rim_r,
+        (4.2 * scale).clamp(1.5, 6.2),
+        SCOPE_RIM_SEGMENTS,
+        palette.segmented_rim,
+        rim_glow_col,
+    );
+    push_scope_ring_segments(
+        &mut out,
+        cx,
+        cy,
+        rim_r,
+        (1.8 * scale).clamp(0.9, 3.0),
+        SCOPE_RIM_SEGMENTS,
+        palette.segmented_rim,
+        rim_col,
+    );
+
+    // Style-specific perimeter bezel telemetry accents.
+    let diag_angles = [
+        std::f64::consts::FRAC_PI_4,
+        3.0 * std::f64::consts::FRAC_PI_4,
+        5.0 * std::f64::consts::FRAC_PI_4,
+        7.0 * std::f64::consts::FRAC_PI_4,
+    ];
+    match state.style {
+        ScopeReticleStyle::HyperionTech => {
+            for &ang in &diag_angles {
+                push_scope_radial_tick(
+                    &mut out,
+                    cx,
+                    cy,
+                    ang,
+                    radius * 0.90,
+                    radius * 0.975,
+                    (2.4 * scale).clamp(1.0, 3.8),
+                    accent_col,
+                );
+            }
+            // Subtle inner geometric tech corner brackets around 0.25 * radius.
+            let b_r = radius * 0.24;
+            let b_len = (11.0 * scale).clamp(3.0, 18.0);
+            let b_t = (1.5 * scale).clamp(0.8, 2.4);
+            for (sx, sy) in [(-1.0_f32, -1.0_f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                let bx = cx + sx * b_r;
+                let by = cy + sy * b_r;
+                let hx0 = if sx < 0.0 { bx } else { bx - b_len };
+                let hx1 = if sx < 0.0 { bx + b_len } else { bx };
+                let vy0 = if sy < 0.0 { by } else { by - b_len };
+                let vy1 = if sy < 0.0 { by + b_len } else { by };
+                out.push(Rect::new(hx0, by - b_t * 0.5, hx1, by + b_t * 0.5, accent_col));
+                out.push(Rect::new(bx - b_t * 0.5, vy0, bx + b_t * 0.5, vy1, accent_col));
+            }
+        }
+        ScopeReticleStyle::MaliwanElemental => {
+            // Sleek secondary elemental inner rim arc highlights.
+            push_scope_ring_segments(
+                &mut out,
+                cx,
+                cy,
+                radius * 0.952,
+                (1.3 * scale).clamp(0.7, 2.2),
+                36,
+                true,
+                accent_col,
+            );
+            for &ang in &diag_angles {
+                let px = cx + (cos_f64(ang) as f32) * (radius * 0.28);
+                let py = cy + (sin_f64(ang) as f32) * (radius * 0.28);
+                let dot_r = (2.0 * scale).clamp(0.9, 3.2);
+                out.push(Rect::new(px - dot_r, py - dot_r, px + dot_r, py + dot_r, accent_col));
+            }
+        }
+        ScopeReticleStyle::JakobsClassic => {
+            // Classic double antique-brass perimeter ring.
+            push_scope_ring_segments(
+                &mut out,
+                cx,
+                cy,
+                radius * 0.956,
+                (1.2 * scale).clamp(0.7, 2.0),
+                SCOPE_RIM_SEGMENTS,
+                false,
+                accent_col,
+            );
+        }
+        ScopeReticleStyle::DahlTactical => {
+            // Military 30-degree tactical bezel calibration ticks.
+            for k in 0..12 {
+                let ang = (k as f64 / 12.0) * std::f64::consts::TAU;
+                push_scope_radial_tick(
+                    &mut out,
+                    cx,
+                    cy,
+                    ang,
+                    radius * 0.935,
+                    radius * 0.978,
+                    (1.8 * scale).clamp(0.9, 2.8),
+                    accent_col,
+                );
+            }
+        }
+        ScopeReticleStyle::VladofSniper => {
+            // Crimson sniper upper/lower bezel brackets + lower-left rangefinder curve ticks.
+            for &ang in &[
+                -std::f64::consts::FRAC_PI_2 - 0.16,
+                -std::f64::consts::FRAC_PI_2 + 0.16,
+                std::f64::consts::FRAC_PI_2 - 0.16,
+                std::f64::consts::FRAC_PI_2 + 0.16,
+            ] {
+                push_scope_radial_tick(
+                    &mut out,
+                    cx,
+                    cy,
+                    ang,
+                    radius * 0.91,
+                    radius * 0.978,
+                    (2.2 * scale).clamp(1.0, 3.4),
+                    accent_col,
+                );
+            }
+            for step in 1..=4 {
+                let t = step as f32 / 5.0;
+                let rx = cx - radius * (0.14 + 0.22 * t);
+                let ry = cy + radius * (0.36 - 0.14 * t);
+                let th = (1.4 * scale).clamp(0.7, 2.2);
+                let tw = (5.0 * scale).clamp(2.0, 8.0);
+                out.push(Rect::new(rx - tw, ry - th, rx + tw, ry + th, accent_col));
+            }
+        }
+        ScopeReticleStyle::TorgueHeavy => {
+            // Chunky hazard-amber diagonal bezel clamps.
+            for &ang in &diag_angles {
+                push_scope_radial_tick(
+                    &mut out,
+                    cx,
+                    cy,
+                    ang,
+                    radius * 0.885,
+                    radius * 0.978,
+                    (3.4 * scale).clamp(1.4, 5.2),
+                    accent_col,
+                );
+            }
+        }
+        ScopeReticleStyle::StandardCrosshair => {
+            for &ang in &diag_angles {
+                push_scope_radial_tick(
+                    &mut out,
+                    cx,
+                    cy,
+                    ang,
+                    radius * 0.94,
+                    radius * 0.978,
+                    (1.5 * scale).clamp(0.8, 2.4),
+                    accent_col,
+                );
+            }
+        }
+    }
+
+    // 3. Precision crosshairs, duplex outer posts, mil-dot stadia ticks, and dead-center aiming pip.
+    let center_gap = (10.0 * scale).min(radius * 0.14).max(2.0);
+    let duplex_r = radius * 0.56;
+    let rim_end = radius * 0.955;
+    let show_ammo_gauge = radius >= 40.0;
+    let right_rim_end = if show_ammo_gauge { radius * 0.72 } else { rim_end };
+
+    let fine_half = (0.85 * scale).clamp(0.5, 1.4);
+    let post_half = match state.style {
+        ScopeReticleStyle::TorgueHeavy => (2.8 * scale).clamp(1.2, 4.5),
+        ScopeReticleStyle::JakobsClassic => (1.9 * scale).clamp(0.9, 3.0),
+        _ => (2.2 * scale).clamp(1.0, 3.6),
+    };
+
+    // Thin inner hairlines (extending from duplex transition toward center, stopping cleanly at center_gap).
+    out.push(Rect::new(cx - duplex_r, cy - fine_half, cx - center_gap, cy + fine_half, hairline_col));
+    out.push(Rect::new(cx + center_gap, cy - fine_half, cx + duplex_r, cy + fine_half, hairline_col));
+    out.push(Rect::new(cx - fine_half, cy - duplex_r, cx + fine_half, cy - center_gap, hairline_col));
+    out.push(Rect::new(cx - fine_half, cy + center_gap, cx + fine_half, cy + duplex_r, hairline_col));
+
+    // Subtle illuminated inner hairline accent core on hi-tech/sniper optics.
+    if matches!(
+        state.style,
+        ScopeReticleStyle::MaliwanElemental | ScopeReticleStyle::HyperionTech | ScopeReticleStyle::VladofSniper
+    ) {
+        let core_half = (fine_half * 0.5).max(0.4);
+        out.push(Rect::new(
+            cx - duplex_r,
+            cy - core_half,
+            cx - center_gap,
+            cy + core_half,
+            hairline_accent_col,
+        ));
+        out.push(Rect::new(
+            cx + center_gap,
+            cy - core_half,
+            cx + duplex_r,
+            cy + core_half,
+            hairline_accent_col,
+        ));
+        out.push(Rect::new(
+            cx - core_half,
+            cy + center_gap,
+            cx + core_half,
+            cy + duplex_r,
+            hairline_accent_col,
+        ));
+    }
+
+    // Heavy outer duplex posts anchoring the crosshair into the aperture bezel.
+    let accent_strip = (post_half * 0.42).max(0.6);
+    // Left post
+    out.push(Rect::new(cx - rim_end, cy - post_half, cx - duplex_r, cy + post_half, hairline_col));
+    out.push(Rect::new(
+        cx - rim_end,
+        cy - accent_strip,
+        cx - duplex_r,
+        cy + accent_strip,
+        hairline_accent_col,
+    ));
+    // Right post (stops ahead of the right-bezel ammo gauge when shown, with a rim anchor stub behind it).
+    out.push(Rect::new(cx + duplex_r, cy - post_half, cx + right_rim_end, cy + post_half, hairline_col));
+    out.push(Rect::new(
+        cx + duplex_r,
+        cy - accent_strip,
+        cx + right_rim_end,
+        cy + accent_strip,
+        hairline_accent_col,
+    ));
+    if show_ammo_gauge {
+        out.push(Rect::new(cx + radius * 0.89, cy - post_half, cx + rim_end, cy + post_half, hairline_col));
+        out.push(Rect::new(
+            cx + radius * 0.89,
+            cy - accent_strip,
+            cx + rim_end,
+            cy + accent_strip,
+            hairline_accent_col,
+        ));
+    }
+    // Top post
+    out.push(Rect::new(cx - post_half, cy - rim_end, cx + post_half, cy - duplex_r, hairline_col));
+    out.push(Rect::new(
+        cx - accent_strip,
+        cy - rim_end,
+        cx + accent_strip,
+        cy - duplex_r,
+        hairline_accent_col,
+    ));
+    // Bottom post
+    out.push(Rect::new(cx - post_half, cy + duplex_r, cx + post_half, cy + rim_end, hairline_col));
+    out.push(Rect::new(
+        cx - accent_strip,
+        cy + duplex_r,
+        cx + accent_strip,
+        cy + rim_end,
+        hairline_accent_col,
+    ));
+
+    // Mil-dot / rangefinder stadia ticks along lower vertical and left/right horizontal axes.
+    let tick_thick_half = (0.95 * scale).clamp(0.5, 1.6);
+    for i in 1..=SCOPE_STADIA_TICKS {
+        let frac = i as f32 / (SCOPE_STADIA_TICKS + 1) as f32;
+        let dist = center_gap + (duplex_r - center_gap) * frac;
+        let is_major = i % 2 == 0;
+        let v_tick_half = match state.style {
+            ScopeReticleStyle::VladofSniper => ((4.5 + (i as f32) * 2.4) * scale).clamp(2.0, 22.0),
+            ScopeReticleStyle::TorgueHeavy => ((if is_major { 9.5 } else { 6.5 }) * scale).clamp(2.5, 16.0),
+            _ => ((if is_major { 7.5 } else { 4.8 }) * scale).clamp(2.0, 14.0),
+        };
+        let h_tick_half = match state.style {
+            ScopeReticleStyle::TorgueHeavy => ((if is_major { 8.5 } else { 5.5 }) * scale).clamp(2.0, 14.0),
+            _ => ((if is_major { 6.8 } else { 4.2 }) * scale).clamp(1.8, 12.0),
+        };
+        let tick_col = if is_major { accent_col } else { hairline_accent_col };
+
+        // Lower vertical axis stadia bar (dark shadow backing + crisp illuminated tick).
+        let ty = cy + dist;
+        out.push(Rect::new(
+            cx - v_tick_half - 0.7,
+            ty - tick_thick_half - 0.5,
+            cx + v_tick_half + 0.7,
+            ty + tick_thick_half + 0.5,
+            hairline_col,
+        ));
+        out.push(Rect::new(
+            cx - v_tick_half,
+            ty - tick_thick_half,
+            cx + v_tick_half,
+            ty + tick_thick_half,
+            tick_col,
+        ));
+
+        // Left & right horizontal axis mil-dot ticks.
+        for sx in [-1.0_f32, 1.0_f32] {
+            let tx = cx + sx * dist;
+            out.push(Rect::new(
+                tx - tick_thick_half - 0.5,
+                cy - h_tick_half - 0.7,
+                tx + tick_thick_half + 0.5,
+                cy + h_tick_half + 0.7,
+                hairline_col,
+            ));
+            out.push(Rect::new(
+                tx - tick_thick_half,
+                cy - h_tick_half,
+                tx + tick_thick_half,
+                cy + h_tick_half,
+                tick_col,
+            ));
+        }
+    }
+
+    // Dead-center glowing aiming pip (soft halo + vivid core + bright center dot).
+    let pip_halo_r = (3.2 * scale).clamp(1.1, 5.2);
+    let pip_r = (1.65 * scale).clamp(0.75, 2.8);
+    let pip_hot_r = (pip_r * 0.48).max(0.5);
+    out.push(Rect::new(
+        cx - pip_halo_r,
+        cy - pip_halo_r,
+        cx + pip_halo_r,
+        cy + pip_halo_r,
+        pip_halo_col,
+    ));
+    out.push(Rect::new(cx - pip_r, cy - pip_r, cx + pip_r, cy + pip_r, pip_col));
+    out.push(Rect::new(
+        cx - pip_hot_r,
+        cy - pip_hot_r,
+        cx + pip_hot_r,
+        cy + pip_hot_r,
+        pip_core_col,
+    ));
+
+    // 4. Right inner bezel sleek vertical segmented ammo gauge driven by ammo_ratio.clamp(0.0, 1.0).
+    if show_ammo_gauge {
+        let safe_ammo = if state.ammo_ratio.is_finite() {
+            state.ammo_ratio.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let mut filled_segments = ((safe_ammo * (SCOPE_AMMO_SEGMENTS as f32)) + 0.5)
+            .floor()
+            .clamp(0.0, SCOPE_AMMO_SEGMENTS as f32) as usize;
+        if safe_ammo > 0.0 && filled_segments == 0 {
+            filled_segments = 1;
+        }
+        let filled_rgb = if safe_ammo <= 0.25 {
+            SCOPE_AMMO_LOW_RGB
+        } else {
+            palette.rim_rgb
+        };
+        let seg_filled_col = [filled_rgb[0], filled_rgb[1], filled_rgb[2], scale_alpha(236, alpha_f)];
+        let seg_hi_col = [
+            filled_rgb[0].saturating_add(52),
+            filled_rgb[1].saturating_add(52),
+            filled_rgb[2].saturating_add(52),
+            scale_alpha(250, alpha_f),
+        ];
+        let seg_empty_col = [
+            SCOPE_AMMO_EMPTY_RGB[0],
+            SCOPE_AMMO_EMPTY_RGB[1],
+            SCOPE_AMMO_EMPTY_RGB[2],
+            scale_alpha(124, alpha_f),
+        ];
+        let seg_frame_col = [
+            SCOPE_READOUT_BG_RGB[0],
+            SCOPE_READOUT_BG_RGB[1],
+            SCOPE_READOUT_BG_RGB[2],
+            scale_alpha(188, alpha_f),
+        ];
+
+        let gauge_r = radius * 0.81;
+        let seg_w = (10.0 * scale).clamp(3.0, 15.0);
+        let seg_h = (5.4 * scale).clamp(2.0, 8.8);
+        let seg_pad = (1.2 * scale).clamp(0.6, 2.0);
+        let hi_w = (2.0 * scale).clamp(0.8, 3.0);
+
+        // Segment 0 sits at the bottom of the right arc (+0.46 rad) and fills upward to -0.46 rad.
+        for idx in 0..SCOPE_AMMO_SEGMENTS {
+            let frac = idx as f64 / (SCOPE_AMMO_SEGMENTS - 1) as f64;
+            let theta = 0.46 - frac * 0.92;
+            let gx = cx + (f64::from(gauge_r) * cos_f64(theta)) as f32;
+            let gy = cy + (f64::from(gauge_r) * sin_f64(theta)) as f32;
+            let sx0 = gx - seg_w * 0.5;
+            let sx1 = gx + seg_w * 0.5;
+            let sy0 = gy - seg_h * 0.5;
+            let sy1 = gy + seg_h * 0.5;
+            out.push(Rect::new(
+                sx0 - seg_pad,
+                sy0 - seg_pad,
+                sx1 + seg_pad,
+                sy1 + seg_pad,
+                seg_frame_col,
+            ));
+            if idx < filled_segments {
+                out.push(Rect::new(sx0, sy0, sx1, sy1, seg_filled_col));
+                out.push(Rect::new(sx0, sy0, (sx0 + hi_w).min(sx1), sy1, seg_hi_col));
+            } else {
+                out.push(Rect::new(sx0, sy0, sx1, sy1, seg_empty_col));
+            }
+        }
+    }
+
+    // 5. Bottom-right inside bezel crisp zoom readout (e.g. "2.8X") formatted with integer tenths (rule N6).
+    if radius >= 55.0 {
+        let safe_zoom = if state.zoom_magnification.is_finite() {
+            state.zoom_magnification.clamp(0.1, 99.9)
+        } else {
+            1.0
+        };
+        let tenths = ((safe_zoom * 10.0) + 0.5) as u32;
+        let zoom_text = format!("{}.{}X", tenths / 10, tenths % 10);
+
+        let z_scale = (1.55 * scale).clamp(0.95, 2.3);
+        let tw = text_width_5x7(&zoom_text, z_scale);
+        let th = 7.0 * z_scale;
+        let pad_x = (6.0 * scale).clamp(2.5, 9.0);
+        let pad_y = (3.5 * scale).clamp(1.5, 6.0);
+        let pill_w = tw + pad_x * 2.0;
+        let pill_h = th + pad_y * 2.0;
+
+        let px1 = cx + radius * 0.62;
+        let py1 = cy + radius * 0.57;
+        let px0 = px1 - pill_w;
+        let py0 = py1 - pill_h;
+        let pill_bg = [
+            SCOPE_READOUT_BG_RGB[0],
+            SCOPE_READOUT_BG_RGB[1],
+            SCOPE_READOUT_BG_RGB[2],
+            scale_alpha(190, alpha_f),
+        ];
+        out.push(Rect::new(px0, py0, px1, py1, pill_bg));
+        out.push(Rect::new(px0, py0, px1, py0 + (1.2 * scale).clamp(0.8, 2.0), rim_col));
+        out.push(Rect::new(px0, py0, px0 + (2.5 * scale).clamp(1.2, 3.8), py1, rim_col));
+        push_shadowed_bitmap_text(&mut out, px0 + pad_x, py0 + pad_y, z_scale, &zoom_text, accent_col);
     }
 
     clamp_rects_to_viewport(&mut out, width, height);
@@ -5066,5 +5887,270 @@ mod tests {
         renderer.push_xp_and_level_up((1280, 720), &bundle.popups, bundle.level_up.as_ref());
         assert_valid_overlay_bounds(renderer.rects(), 1280, 720);
         assert!(renderer.len() <= GPU_MAX_RECTS);
+    }
+
+    #[test]
+    fn we2_scope_style_manufacturer_mapping_and_state_default() {
+        assert_eq!(ScopeReticleStyle::default(), ScopeReticleStyle::StandardCrosshair);
+        assert_eq!(ScopeReticleStyle::from_manufacturer("Maliwan"), ScopeReticleStyle::MaliwanElemental);
+        assert_eq!(ScopeReticleStyle::from_manufacturer("  maliwan  "), ScopeReticleStyle::MaliwanElemental);
+        assert_eq!(ScopeReticleStyle::from_manufacturer("HYPERION"), ScopeReticleStyle::HyperionTech);
+        assert_eq!(ScopeReticleStyle::from_manufacturer("Jakobs"), ScopeReticleStyle::JakobsClassic);
+        assert_eq!(ScopeReticleStyle::from_manufacturer("dahl tactical"), ScopeReticleStyle::DahlTactical);
+        assert_eq!(ScopeReticleStyle::from_manufacturer("Vladof"), ScopeReticleStyle::VladofSniper);
+        assert_eq!(ScopeReticleStyle::from_manufacturer("TORGUE"), ScopeReticleStyle::TorgueHeavy);
+        assert_eq!(ScopeReticleStyle::from_manufacturer("Tediore"), ScopeReticleStyle::StandardCrosshair);
+        assert_eq!(ScopeReticleStyle::from_manufacturer("Bandit"), ScopeReticleStyle::StandardCrosshair);
+        assert_eq!(ScopeReticleStyle::from_manufacturer(""), ScopeReticleStyle::StandardCrosshair);
+
+        let def = ScopeOverlayState::default();
+        assert_eq!(def.alpha, 0.0);
+        assert_eq!(def.zoom_magnification, 1.0);
+        assert_eq!(def.style, ScopeReticleStyle::StandardCrosshair);
+        assert_eq!(def.element_rgb, None);
+        assert_eq!(def.ammo_ratio, 1.0);
+    }
+
+    #[test]
+    fn we2_scope_overlay_empty_on_invalid_alpha_or_zero_viewport() {
+        assert!(rects_scope_overlay(1280, 720, &ScopeOverlayState::default()).is_empty());
+        for bad_alpha in [0.0, 0.005, 0.01, -0.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let st = ScopeOverlayState {
+                alpha: bad_alpha,
+                zoom_magnification: 2.8,
+                style: ScopeReticleStyle::HyperionTech,
+                element_rgb: None,
+                ammo_ratio: 0.75,
+            };
+            assert!(
+                rects_scope_overlay(1280, 720, &st).is_empty(),
+                "expected empty for alpha={bad_alpha}"
+            );
+        }
+        let active = ScopeOverlayState {
+            alpha: 1.0,
+            zoom_magnification: 3.5,
+            style: ScopeReticleStyle::VladofSniper,
+            element_rgb: None,
+            ammo_ratio: 1.0,
+        };
+        assert!(rects_scope_overlay(0, 720, &active).is_empty());
+        assert!(rects_scope_overlay(1280, 0, &active).is_empty());
+        assert!(rects_scope_overlay(0, 0, &active).is_empty());
+    }
+
+    #[test]
+    fn we2_scope_overlay_circular_aperture_clear_center_and_dark_corners() {
+        let state = ScopeOverlayState {
+            alpha: 1.0,
+            zoom_magnification: 2.8,
+            style: ScopeReticleStyle::StandardCrosshair,
+            element_rgb: None,
+            ammo_ratio: 0.8,
+        };
+        let mut renderer = OverlayRenderer::new();
+        renderer.push_scope_overlay((1280, 720), &state);
+        let rs = renderer.into_rects();
+        assert_eq!(rs, rects_scope_overlay(1280, 720, &state));
+        assert_valid_overlay_bounds(&rs, 1280, 720);
+        assert!(rs.len() <= GPU_MAX_RECTS);
+
+        let contains = |r: &Rect, x: f32, y: f32| r.x0 <= x && x <= r.x1 && r.y0 <= y && y <= r.y1;
+        let is_dark_housing = |r: &Rect| {
+            [r.srgb[0], r.srgb[1], r.srgb[2]] == SCOPE_HOUSING_RGB && r.srgb[3] >= 200
+        };
+
+        // All 4 outer corners must be covered by the opaque dark scope housing.
+        for (px, py) in [(4.0, 4.0), (1276.0, 4.0), (4.0, 716.0), (1276.0, 716.0)] {
+            assert!(
+                rs.iter().any(|r| is_dark_housing(r) && contains(r, px, py)),
+                "outer corner ({px}, {py}) must be covered by dark scope housing"
+            );
+        }
+
+        // Center aperture around (640, 360) must have ZERO opaque dark housing covering it.
+        let (cx, cy) = (640.0_f32, 360.0_f32);
+        for (px, py) in [
+            (cx, cy),
+            (cx - 40.0, cy - 40.0),
+            (cx + 40.0, cy - 40.0),
+            (cx - 40.0, cy + 40.0),
+            (cx + 40.0, cy + 40.0),
+            (cx - 120.0, cy - 120.0),
+            (cx + 120.0, cy - 120.0),
+            (cx - 120.0, cy + 120.0),
+            (cx, cy - 180.0),
+        ] {
+            assert!(
+                !rs.iter().any(|r| is_dark_housing(r) && contains(r, px, py)),
+                "center aperture point ({px}, {py}) must not be covered by opaque dark vignette"
+            );
+        }
+
+        // Glowing aiming pip sits right at dead center (cx, cy).
+        assert!(
+            rs.iter().any(|r| {
+                [r.srgb[0], r.srgb[1], r.srgb[2]] == SCOPE_STANDARD_PIP_RGB
+                    && r.srgb[3] == 255
+                    && contains(r, cx, cy)
+            }),
+            "expected glowing aiming pip at dead center ({cx}, {cy})"
+        );
+
+        // Smooth circular aperture uses >= 48 horizontal scanline housing strips on each side.
+        let housing_count = rs.iter().filter(|r| is_dark_housing(r)).count();
+        assert!(
+            housing_count >= 96,
+            "expected smooth scanline aperture housing (>=96 strips), got {housing_count}"
+        );
+    }
+
+    #[test]
+    fn we2_scope_overlay_all_seven_styles_ammo_zoom_and_element_tint() {
+        let styles = [
+            (ScopeReticleStyle::StandardCrosshair, SCOPE_STANDARD_RIM_RGB),
+            (ScopeReticleStyle::MaliwanElemental, SCOPE_MALIWAN_RIM_RGB),
+            (ScopeReticleStyle::HyperionTech, SCOPE_HYPERION_RIM_RGB),
+            (ScopeReticleStyle::JakobsClassic, SCOPE_JAKOBS_RIM_RGB),
+            (ScopeReticleStyle::DahlTactical, SCOPE_DAHL_RIM_RGB),
+            (ScopeReticleStyle::VladofSniper, SCOPE_VLADOF_RIM_RGB),
+            (ScopeReticleStyle::TorgueHeavy, SCOPE_TORGUE_RIM_RGB),
+        ];
+        for (style, expected_rim) in styles {
+            let st = ScopeOverlayState {
+                alpha: 1.0,
+                zoom_magnification: 4.2,
+                style,
+                element_rgb: None,
+                ammo_ratio: 0.7,
+            };
+            let rs = rects_scope_overlay(1280, 720, &st);
+            assert!(!rs.is_empty(), "style {style:?} must emit rects");
+            assert_valid_overlay_bounds(&rs, 1280, 720);
+            assert!(rs.len() <= GPU_MAX_RECTS);
+            assert!(
+                rs.iter().any(|r| [r.srgb[0], r.srgb[1], r.srgb[2]] == expected_rim),
+                "style {style:?} should include manufacturer rim tint {expected_rim:?}"
+            );
+        }
+
+        // Maliwan elemental tint overrides default aqua with green corrosive tint; NaN falls back cleanly.
+        let maliwan_corrosive = rects_scope_overlay(
+            1280,
+            720,
+            &ScopeOverlayState {
+                alpha: 1.0,
+                zoom_magnification: 5.0,
+                style: ScopeReticleStyle::MaliwanElemental,
+                element_rgb: Some([0.05, 0.92, 0.08]),
+                ammo_ratio: 1.0,
+            },
+        );
+        assert_valid_overlay_bounds(&maliwan_corrosive, 1280, 720);
+        assert!(
+            maliwan_corrosive
+                .iter()
+                .any(|r| r.srgb[1] > 210 && r.srgb[1] > r.srgb[0] && r.srgb[1] > r.srgb[2])
+        );
+        let maliwan_nan_elem = rects_scope_overlay(
+            1280,
+            720,
+            &ScopeOverlayState {
+                alpha: 1.0,
+                zoom_magnification: 5.0,
+                style: ScopeReticleStyle::MaliwanElemental,
+                element_rgb: Some([f32::NAN, 0.5, 0.5]),
+                ammo_ratio: 1.0,
+            },
+        );
+        assert_valid_overlay_bounds(&maliwan_nan_elem, 1280, 720);
+        assert!(
+            maliwan_nan_elem
+                .iter()
+                .any(|r| [r.srgb[0], r.srgb[1], r.srgb[2]] == SCOPE_MALIWAN_RIM_RGB)
+        );
+
+        // Right-bezel segmented ammo gauge responds cleanly to ammo_ratio and low-ammo warning.
+        let mk_ammo = |ratio: f32| {
+            rects_scope_overlay(
+                1280,
+                720,
+                &ScopeOverlayState {
+                    alpha: 1.0,
+                    zoom_magnification: 2.8,
+                    style: ScopeReticleStyle::HyperionTech,
+                    element_rgb: None,
+                    ammo_ratio: ratio,
+                },
+            )
+        };
+        let full = mk_ammo(1.0);
+        let half = mk_ammo(0.5);
+        let low = mk_ammo(0.15);
+        let empty = mk_ammo(0.0);
+        for rs in [&full, &half, &low, &empty] {
+            assert_valid_overlay_bounds(rs, 1280, 720);
+        }
+        let empty_tracks = |rs: &[Rect]| {
+            rs.iter()
+                .filter(|r| [r.srgb[0], r.srgb[1], r.srgb[2]] == SCOPE_AMMO_EMPTY_RGB)
+                .count()
+        };
+        assert_eq!(empty_tracks(&full), 0);
+        assert_eq!(empty_tracks(&half), 5);
+        assert_eq!(empty_tracks(&empty), SCOPE_AMMO_SEGMENTS);
+        assert!(low.iter().any(|r| [r.srgb[0], r.srgb[1], r.srgb[2]] == SCOPE_AMMO_LOW_RGB));
+        assert!(!full.iter().any(|r| [r.srgb[0], r.srgb[1], r.srgb[2]] == SCOPE_AMMO_LOW_RGB));
+
+        // Partial alpha smoothly dims housing and reticle rects; extreme zoom/ammo values stay finite.
+        let dim = rects_scope_overlay(
+            1280,
+            720,
+            &ScopeOverlayState {
+                alpha: 0.5,
+                zoom_magnification: f32::NAN,
+                style: ScopeReticleStyle::DahlTactical,
+                element_rgb: None,
+                ammo_ratio: f32::INFINITY,
+            },
+        );
+        assert_valid_overlay_bounds(&dim, 1280, 720);
+        let max_a = dim.iter().map(|r| r.srgb[3]).max().unwrap_or(0);
+        assert!((120..=136).contains(&max_a), "expected ~128 max alpha at 0.5, got {max_a}");
+    }
+
+    #[test]
+    fn we2_scope_overlay_tiny_and_narrow_viewports_never_panic() {
+        let viewports = [(1, 1), (8, 8), (16, 1080), (1920, 12), (48, 48), (120, 120), (320, 240)];
+        let states = [
+            ScopeOverlayState {
+                alpha: 1.0,
+                zoom_magnification: 2.8,
+                style: ScopeReticleStyle::HyperionTech,
+                element_rgb: Some([0.2, 0.8, 1.0]),
+                ammo_ratio: 0.65,
+            },
+            ScopeOverlayState {
+                alpha: 1.5,
+                zoom_magnification: f32::INFINITY,
+                style: ScopeReticleStyle::TorgueHeavy,
+                element_rgb: Some([f32::NEG_INFINITY, 0.0, 1.0]),
+                ammo_ratio: -2.0,
+            },
+            ScopeOverlayState {
+                alpha: 0.25,
+                zoom_magnification: -4.0,
+                style: ScopeReticleStyle::VladofSniper,
+                element_rgb: None,
+                ammo_ratio: f32::NAN,
+            },
+        ];
+        for (tw, th) in viewports {
+            for st in &states {
+                let rs = rects_scope_overlay(tw, th, st);
+                assert_valid_overlay_bounds(&rs, tw, th);
+                assert!(rs.len() <= GPU_MAX_RECTS);
+            }
+        }
     }
 }
