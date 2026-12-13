@@ -3,7 +3,8 @@
 //! H6 stage 1), posed by H7's AnimTree idle, skinned by H6-SKIN's GPU path, and drawn as world objects: lit by the
 //! scene's `Lighting` and depth-tested inside the scene pass (`crate::render::SceneRenderer::encode_with`).
 //!
-//! AI-assisted (Claude Code). Decision: `docs/decisions/2026-11/2026-11-16-77-*`.
+//! AI-assisted (Claude Code; enemy combat clip selection and crossfading extended by Antigravity / Gemini).
+//! Decision: `docs/decisions/2026-11/2026-11-16-77-*`.
 //!
 //! **What is read** (all from the archetype, class defaults applied by the store): the pawn's `Mesh` component; from
 //! it `SkeletalMesh`, `AnimSets`, `AnimTreeTemplate`, and its `Translation`, `Rotation`, `Scale` and `Scale3D`, which
@@ -31,6 +32,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
+use ow_assets::animation::read_psa_file;
 use ow_assets::skeletal::{
     Bone, BoneTransform, Influence, SkeletalMesh, SkinSection, SkinVertex, read_psk_file,
 };
@@ -43,7 +45,8 @@ use ow_object::value::Value;
 
 use super::arms::whole_steps;
 use super::gpu::{SkinnedMesh, bind_normals};
-use super::pose::{Pose, Skeleton};
+use super::math::nlerp;
+use super::pose::{Local, Pose, Skeleton, Wrap};
 use super::skin::skin_matrices;
 use super::tree::eval::DriverState;
 use super::tree::report::{library, locate};
@@ -113,7 +116,397 @@ impl PawnRole {
     }
 }
 
-/// Pose and visibility state of a tracked pawn (**UNVERIFIED** host mapping for third-person AnimTree inputs).
+/// Default crossfade duration in seconds when blending between enemy combat `AnimSequence` clips
+/// (**UNVERIFIED** host stand-in).
+pub const DEFAULT_ENEMY_CLIP_CROSSFADE_S: f32 = 0.15;
+
+/// High-level skeletal combat clip category for enemy pawns (**UNVERIFIED** host mapping).
+///
+/// AI-assisted (Antigravity / Gemini). Maps enemy encounter combat phases onto real `.upk` / `.psa`
+/// `AnimSequence` clips across Bullymong/PrimalBeast, Bandit/Psycho, and Loader naming conventions.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum EnemyAnimClipKind {
+    #[default]
+    Idle,
+    Run,
+    MeleeWindup,
+    MeleeStrike,
+    Leap,
+    ThrowRock,
+    HitStagger,
+    PhaselockLifted,
+    Death,
+}
+
+impl EnemyAnimClipKind {
+    /// Whether this combat clip loops continuously (`Wrap::Loop`) or clamps at its final frame
+    /// (`Wrap::Clamp`, notably [`Self::Death`]; **UNVERIFIED** host mapping).
+    pub const fn is_looping(self) -> bool {
+        matches!(self, Self::Idle | Self::Run | Self::PhaselockLifted)
+    }
+
+    /// Default crossfade duration in seconds when transitioning into this clip (**UNVERIFIED** host stand-in).
+    pub const fn default_crossfade_s(self) -> f32 {
+        match self {
+            Self::HitStagger => 0.06,
+            Self::MeleeStrike => 0.08,
+            Self::Death => 0.10,
+            Self::MeleeWindup | Self::Leap | Self::ThrowRock => 0.12,
+            Self::Idle | Self::Run | Self::PhaselockLifted => DEFAULT_ENEMY_CLIP_CROSSFADE_S,
+        }
+    }
+}
+
+fn match_clip_patterns(
+    lower_clips: &[String],
+    patterns: &[&str],
+    excludes: &[&str],
+) -> Option<usize> {
+    for pat in patterns {
+        for (idx, name) in lower_clips.iter().enumerate() {
+            if name.contains(pat) && !excludes.iter().any(|ex| name.contains(ex)) {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+fn select_enemy_clip_direct(kind: EnemyAnimClipKind, lower_clips: &[String]) -> Option<usize> {
+    match kind {
+        EnemyAnimClipKind::Idle => {
+            let ex = [
+                "leap_idle",
+                "phaselock",
+                "phase_lock",
+                "downed",
+                "death",
+                "dead",
+                "stagger",
+                "flinch",
+                "hit_react",
+            ];
+            match_clip_patterns(
+                lower_clips,
+                &[
+                    "idle_combat",
+                    "combat_idle",
+                    "idle_alert",
+                    "idle_unarmed",
+                    "idle_stand",
+                    "stand_idle",
+                    "idle_var",
+                    "idle_0",
+                ],
+                &ex,
+            )
+            .or_else(|| match_clip_patterns(lower_clips, &["idle", "stand", "alert", "ready"], &ex))
+            .or_else(|| match_clip_patterns(lower_clips, &["idle"], &[]))
+        }
+        EnemyAnimClipKind::Run => {
+            let ex = ["death", "dead", "phaselock", "phase_lock", "idle"];
+            match_clip_patterns(
+                lower_clips,
+                &[
+                    "run_f",
+                    "run_fwd",
+                    "run_forward",
+                    "sprint_f",
+                    "sprint",
+                    "charge",
+                    "gallop",
+                    "lope",
+                ],
+                &ex,
+            )
+            .or_else(|| {
+                match_clip_patterns(
+                    lower_clips,
+                    &["run", "chase", "jog", "move_f", "walk_f", "walk"],
+                    &ex,
+                )
+            })
+        }
+        EnemyAnimClipKind::MeleeWindup => {
+            let ex = ["leap", "throw", "rock", "death", "dead", "phaselock", "end"];
+            match_clip_patterns(
+                lower_clips,
+                &[
+                    "melee_windup",
+                    "attack_windup",
+                    "axe_windup",
+                    "windup",
+                    "melee_start",
+                    "melee_prep",
+                    "attack_start",
+                    "swing_start",
+                    "roar",
+                ],
+                &ex,
+            )
+            .or_else(|| {
+                match_clip_patterns(
+                    lower_clips,
+                    &[
+                        "attack_melee",
+                        "melee",
+                        "claw",
+                        "swipe",
+                        "punch",
+                        "bash",
+                        "axe",
+                        "swing",
+                        "grab",
+                    ],
+                    &ex,
+                )
+            })
+        }
+        EnemyAnimClipKind::MeleeStrike => {
+            let ex = [
+                "leap",
+                "throw",
+                "rock",
+                "windup",
+                "death",
+                "dead",
+                "phaselock",
+                "phase_lock",
+            ];
+            match_clip_patterns(
+                lower_clips,
+                &[
+                    "melee_strike",
+                    "attack_melee",
+                    "melee_hit",
+                    "melee_swing",
+                    "melee_bash",
+                    "axe_swing",
+                    "attack_swing",
+                    "attack_claw",
+                    "attack_swipe",
+                    "attack_punch",
+                    "attack_axe",
+                    "attack_bash",
+                    "attack_grab",
+                    "melee_var",
+                    "melee_r",
+                    "melee_l",
+                    "melee_a",
+                    "melee_b",
+                ],
+                &ex,
+            )
+            .or_else(|| {
+                match_clip_patterns(
+                    lower_clips,
+                    &[
+                        "melee",
+                        "strike",
+                        "swipe",
+                        "claw",
+                        "punch",
+                        "bash",
+                        "slash",
+                        "axe",
+                        "grab",
+                        "attack",
+                    ],
+                    &ex,
+                )
+            })
+        }
+        EnemyAnimClipKind::Leap => {
+            let ex = ["death", "dead", "phaselock", "phase_lock"];
+            match_clip_patterns(
+                lower_clips,
+                &[
+                    "attack_leap",
+                    "leap_start",
+                    "leap_idle",
+                    "leap_end",
+                    "leap_attack",
+                    "pounce",
+                    "jump_attack",
+                ],
+                &ex,
+            )
+            .or_else(|| match_clip_patterns(lower_clips, &["leap", "lunge", "jump", "vault"], &ex))
+        }
+        EnemyAnimClipKind::ThrowRock => {
+            let ex = ["death", "dead", "phaselock", "phase_lock", "hit_react"];
+            match_clip_patterns(
+                lower_clips,
+                &[
+                    "throwrock",
+                    "throw_rock",
+                    "attack_throw",
+                    "rock_throw",
+                    "throw_ice",
+                    "throw_boulder",
+                    "throw_grenade",
+                    "hurl",
+                ],
+                &ex,
+            )
+            .or_else(|| {
+                match_clip_patterns(
+                    lower_clips,
+                    &["throw", "toss", "lob", "ranged", "shoot", "fire"],
+                    &ex,
+                )
+            })
+        }
+        EnemyAnimClipKind::HitStagger => {
+            let ex = ["death", "dead", "melee_hit", "attack_hit"];
+            match_clip_patterns(
+                lower_clips,
+                &[
+                    "hit_stagger",
+                    "hitstagger",
+                    "hit_react",
+                    "hitreact",
+                    "flinch",
+                    "stagger",
+                    "recoil_hit",
+                    "pain",
+                ],
+                &ex,
+            )
+            .or_else(|| {
+                match_clip_patterns(
+                    lower_clips,
+                    &[
+                        "hit_f",
+                        "hit_head",
+                        "hit_chest",
+                        "hit_body",
+                        "hit_heavy",
+                        "hit_light",
+                        "knockback",
+                        "stun",
+                        "hit",
+                    ],
+                    &ex,
+                )
+            })
+        }
+        EnemyAnimClipKind::PhaselockLifted => {
+            let ex = ["death", "dead"];
+            match_clip_patterns(
+                lower_clips,
+                &[
+                    "phaselock",
+                    "phase_lock",
+                    "phased",
+                    "siren_lift",
+                    "levitate",
+                    "suspended",
+                ],
+                &ex,
+            )
+            .or_else(|| {
+                match_clip_patterns(
+                    lower_clips,
+                    &["lift", "float", "air_idle", "flail", "struggle", "hover"],
+                    &ex,
+                )
+            })
+        }
+        EnemyAnimClipKind::Death => match_clip_patterns(
+            lower_clips,
+            &[
+                "death_front",
+                "death_back",
+                "death_head",
+                "death_crit",
+                "death_shield",
+                "death_var",
+                "death_a",
+                "death_b",
+                "death_ragdoll",
+                "death_collapse",
+                "die_",
+            ],
+            &[],
+        )
+        .or_else(|| {
+            match_clip_patterns(
+                lower_clips,
+                &["death", "die", "dead", "kill", "collapse", "fall_dead"],
+                &[],
+            )
+        }),
+    }
+}
+
+/// Deterministically selects the best matching `AnimSequence` clip index from `available_clips` for
+/// `kind` across Bullymong/PrimalBeast, Bandit/Psycho, and Loader naming conventions (**UNVERIFIED**
+/// host mapping).
+///
+/// Uses case-insensitive prioritized substring matching. When no clip matches `kind` directly, falls
+/// back cleanly to an Idle clip if available, or returns `None` (bind-pose fallback) when neither
+/// matches or `available_clips` is empty.
+///
+/// AI-assisted (Antigravity / Gemini).
+pub fn select_enemy_clip_name(kind: EnemyAnimClipKind, available_clips: &[&str]) -> Option<usize> {
+    if available_clips.is_empty() {
+        return None;
+    }
+    let lower: Vec<String> = available_clips
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    select_enemy_clip_direct(kind, &lower).or_else(|| {
+        if kind != EnemyAnimClipKind::Idle {
+            select_enemy_clip_direct(EnemyAnimClipKind::Idle, &lower)
+        } else {
+            None
+        }
+    })
+}
+
+/// Canonical enemy clip names probed against [`ClipLibrary::find`] when a [`Pawn`] is assembled
+/// via [`Pawn::from_parts`] without an explicit `.psa` clip list (**UNVERIFIED** host list).
+const CANONICAL_ENEMY_CLIP_PROBES: &[&str] = &[
+    "Idle",
+    "Idle_Unarmed",
+    "Idle_Combat",
+    "Combat_Idle",
+    "Run",
+    "Run_F",
+    "Run_Fwd",
+    "Walk_F",
+    "Attack_Melee",
+    "Attack_Melee_Var1",
+    "Melee_Windup",
+    "Melee_Strike",
+    "Attack_Leap_Start",
+    "Attack_Leap_Idle",
+    "Attack_Leap_End",
+    "Leap_Start",
+    "Leap_Idle",
+    "Leap_End",
+    "Attack_ThrowRock_var1",
+    "Attack_ThrowRock_var4",
+    "Hit_React",
+    "Hit_Stagger",
+    "Flinch",
+    "PhaseLock_Loop",
+    "Phase_Lock_Lift",
+    "Death",
+    "Death_Front",
+    "Death_Shield",
+    "Death_Var1",
+];
+
+fn sanitize_clip_time_s(t: f32) -> f32 {
+    if t.is_finite() && t > 0.0 { t } else { 0.0 }
+}
+
+/// Pose and visibility state of a tracked pawn (**UNVERIFIED** host mapping for third-person AnimTree inputs
+/// and direct enemy combat `AnimSequence` playback).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum PawnPoseState {
     /// Alive and active: AnimTree ticks normally (`physics = 1`, `injured = 0`), drawn.
@@ -124,6 +517,58 @@ pub enum PawnPoseState {
     /// Dead: AnimTree playback freezes on the last evaluated pose (or bind pose if never ticked). Visibility is
     /// controlled by [`Pawn::visible`] / [`DeadVisibility`].
     Dead,
+    /// Driven by a resolved enemy combat `AnimSequence` clip with deterministic playback time and smooth
+    /// crossfade weighting (`clip_time_bits` holds sanitized non-negative finite `f32::to_bits`;
+    /// **UNVERIFIED** host mapping).
+    EnemyClip {
+        enemy_clip: Option<EnemyAnimClipKind>,
+        clip_time_bits: u32,
+    },
+}
+
+impl PawnPoseState {
+    /// Builds an enemy combat-clip pose state with sanitized non-negative finite `clip_time_s`
+    /// (**UNVERIFIED** host mapping).
+    pub fn from_enemy_clip(enemy_clip: Option<EnemyAnimClipKind>, clip_time_s: f32) -> Self {
+        Self::EnemyClip {
+            enemy_clip,
+            clip_time_bits: sanitize_clip_time_s(clip_time_s).to_bits(),
+        }
+    }
+
+    /// Returns a [`PawnPoseState::EnemyClip`] tracking `clip` at `clip_time_s` seconds
+    /// (**UNVERIFIED** host mapping).
+    pub fn with_enemy_clip(self, clip: EnemyAnimClipKind, clip_time_s: f32) -> Self {
+        Self::from_enemy_clip(Some(clip), clip_time_s)
+    }
+
+    /// Active enemy combat clip override carried by this pose state, if any.
+    pub const fn enemy_clip(self) -> Option<EnemyAnimClipKind> {
+        match self {
+            Self::EnemyClip { enemy_clip, .. } => enemy_clip,
+            Self::Alive | Self::Downed | Self::Dead => None,
+        }
+    }
+
+    /// Playback time in seconds carried by this pose state (`0.0` for non-clip states).
+    pub fn clip_time_s(self) -> f32 {
+        match self {
+            Self::EnemyClip { clip_time_bits, .. } => sanitize_clip_time_s(f32::from_bits(clip_time_bits)),
+            Self::Alive | Self::Downed | Self::Dead => 0.0,
+        }
+    }
+
+    /// True when this pose state represents a dead or death-clip pawn.
+    pub const fn is_dead(self) -> bool {
+        matches!(
+            self,
+            Self::Dead
+                | Self::EnemyClip {
+                    enemy_clip: Some(EnemyAnimClipKind::Death),
+                    ..
+                }
+        )
+    }
 }
 
 /// Whether a pawn transitioning to [`PawnPoseState::Dead`] is hidden or kept visible in its frozen last pose.
@@ -175,6 +620,23 @@ impl WorldPawnSnapshot {
     pub fn with_visible(mut self, visible: bool) -> Self {
         self.visible = Some(visible);
         self
+    }
+
+    /// Drives this snapshot with a resolved enemy combat `AnimSequence` clip and playback time
+    /// (**UNVERIFIED** host mapping).
+    pub fn with_enemy_clip(mut self, clip: EnemyAnimClipKind, clip_time_s: f32) -> Self {
+        self.pose_state = PawnPoseState::from_enemy_clip(Some(clip), clip_time_s);
+        self
+    }
+
+    /// Active enemy combat clip carried by [`Self::pose_state`], if any.
+    pub fn enemy_clip(&self) -> Option<EnemyAnimClipKind> {
+        self.pose_state.enemy_clip()
+    }
+
+    /// Playback time in seconds carried by [`Self::pose_state`].
+    pub fn clip_time_s(&self) -> f32 {
+        self.pose_state.clip_time_s()
     }
 }
 
@@ -407,6 +869,13 @@ pub struct Pawn {
     last_pose: Option<Pose>,
     /// `NotYet` nodes passed through, summed over the evaluations so far.
     pub passed_through: u64,
+    available_clips: Vec<String>,
+    enemy_clip: Option<EnemyAnimClipKind>,
+    clip_time_s: f32,
+    crossfade_from_pose: Option<Pose>,
+    crossfade_elapsed_s: f32,
+    crossfade_duration_s: f32,
+    resolved_clip_name: Option<String>,
 }
 
 /// The driver's inputs for a pawn (module notes).
@@ -464,8 +933,25 @@ fn load_def(
     let tree = load_tree(defs, space, &def.tree).map_err(|e| bad(&def.tree, e))?;
     let sets: Vec<&str> = def.anim_sets.iter().map(String::as_str).collect();
     let clips = library(defs, space, &mesh, &sets, roots).map_err(|e| e.to_string())?;
+    let mut psa_clip_names = Vec::new();
+    for path in &sets {
+        let short_name = short(path);
+        if let Ok(psa_path) = locate(roots, &format!("AnimSet/{short_name}.psa"))
+            && let Ok(psa) = read_psa_file(&psa_path)
+        {
+            for seq in &psa.sequences {
+                if !psa_clip_names.contains(&seq.name) {
+                    psa_clip_names.push(seq.name.clone());
+                }
+            }
+        }
+    }
     let normals = bind_normals(&mesh);
-    Pawn::from_parts(kind, def, mesh, skeleton, tree, clips, normals, actor, None)
+    let mut pawn = Pawn::from_parts(kind, def, mesh, skeleton, tree, clips, normals, actor, None)?;
+    if !psa_clip_names.is_empty() {
+        pawn.set_available_clips(psa_clip_names);
+    }
+    Ok(pawn)
 }
 
 /// Builds a synthetic single-bone diamond marker [`Pawn`] for a loot drop or world pickup at `actor` (host stand-in,
@@ -544,6 +1030,7 @@ impl Pawn {
             return Err("not one bind normal per vertex".into());
         }
         let census = census(&tree);
+        let available_clips = discover_available_clips(&tree, &clips);
         let mut pawn = Pawn {
             kind,
             def,
@@ -561,10 +1048,110 @@ impl Pawn {
             state: None,
             last_pose: None,
             passed_through: 0,
+            available_clips,
+            enemy_clip: None,
+            clip_time_s: 0.0,
+            crossfade_from_pose: None,
+            crossfade_elapsed_s: 0.0,
+            crossfade_duration_s: DEFAULT_ENEMY_CLIP_CROSSFADE_S,
+            resolved_clip_name: None,
         };
         // Evaluate once at load, so a broken set-up fails here and not on the first frame.
         pawn.advance_steps(0, 0.0)?;
         Ok(pawn)
+    }
+
+    /// Registers the clip names available in [`Pawn::clips`] for deterministic [`select_enemy_clip_name`]
+    /// lookup (preserving insertion order and deduplicating).
+    pub fn set_available_clips(&mut self, names: Vec<String>) {
+        let mut deduped = Vec::with_capacity(names.len());
+        for name in names {
+            if !name.is_empty() && !deduped.contains(&name) {
+                deduped.push(name);
+            }
+        }
+        self.available_clips = deduped;
+        self.refresh_resolved_clip();
+    }
+
+    /// Builder variant of [`Pawn::set_available_clips`].
+    pub fn with_available_clips(mut self, names: Vec<String>) -> Self {
+        self.set_available_clips(names);
+        self
+    }
+
+    /// Clip names currently known for deterministic enemy combat clip lookup.
+    pub fn available_clips(&self) -> &[String] {
+        &self.available_clips
+    }
+
+    /// Active enemy combat clip override, if any.
+    pub fn enemy_clip(&self) -> Option<EnemyAnimClipKind> {
+        self.enemy_clip
+    }
+
+    /// Current playback time in seconds for the active enemy combat clip.
+    pub fn clip_time_s(&self) -> f32 {
+        self.clip_time_s
+    }
+
+    /// Current smooth crossfade weight in `0.0..=1.0` (`1.0` once crossfade finishes or when not crossfading).
+    pub fn crossfade_weight(&self) -> f32 {
+        if self.crossfade_from_pose.is_none() || self.crossfade_duration_s <= 0.0 {
+            return 1.0;
+        }
+        (self.crossfade_elapsed_s / self.crossfade_duration_s).clamp(0.0, 1.0)
+    }
+
+    /// The resolved `AnimSequence` clip name matched for the active [`EnemyAnimClipKind`], if any.
+    pub fn resolved_clip_name(&self) -> Option<&str> {
+        self.resolved_clip_name.as_deref()
+    }
+
+    /// Sets or clears the active enemy combat clip and playback time, starting a smooth pose crossfade
+    /// whenever the clip kind changes (**UNVERIFIED** host mapping).
+    pub fn set_enemy_clip(&mut self, clip: Option<EnemyAnimClipKind>, clip_time_s: f32) {
+        let clean_time = sanitize_clip_time_s(clip_time_s);
+        if self.enemy_clip != clip {
+            if let Some(next_kind) = clip {
+                self.crossfade_from_pose = self.last_pose.clone();
+                self.crossfade_elapsed_s = 0.0;
+                self.crossfade_duration_s = next_kind.default_crossfade_s();
+            } else {
+                self.crossfade_from_pose = None;
+                self.crossfade_elapsed_s = 0.0;
+            }
+            self.enemy_clip = clip;
+            self.refresh_resolved_clip();
+        }
+        self.clip_time_s = clean_time;
+    }
+
+    fn sync_enemy_clip_from_pose_state(&mut self, state: PawnPoseState) {
+        match state {
+            PawnPoseState::EnemyClip { enemy_clip, .. } => {
+                let incoming_time = state.clip_time_s();
+                if self.enemy_clip != enemy_clip {
+                    self.set_enemy_clip(enemy_clip, incoming_time);
+                } else if incoming_time > 0.0 {
+                    self.clip_time_s = incoming_time;
+                }
+            }
+            PawnPoseState::Alive | PawnPoseState::Downed | PawnPoseState::Dead => {
+                if self.enemy_clip.is_some() {
+                    self.set_enemy_clip(None, 0.0);
+                }
+            }
+        }
+    }
+
+    fn refresh_resolved_clip(&mut self) {
+        self.resolved_clip_name = self.enemy_clip.and_then(|kind| {
+            let refs: Vec<&str> = self.available_clips.iter().map(String::as_str).collect();
+            let idx = select_enemy_clip_name(kind, &refs)?;
+            let name = self.available_clips.get(idx)?;
+            self.clips.find(name).map(|_| name.clone())
+        });
     }
 
     /// The AnimTree driver inputs derived from this pawn's current [`PawnPoseState`] and [`PawnRole`]
@@ -581,9 +1168,10 @@ impl Pawn {
     /// Updates this pawn's pose state and derives its visibility from `dead_visibility`.
     pub fn set_pose_state(&mut self, state: PawnPoseState, dead_visibility: DeadVisibility) {
         self.pose_state = state;
+        self.sync_enemy_clip_from_pose_state(state);
         self.visible = match state {
             PawnPoseState::Dead => dead_visibility == DeadVisibility::KeepFrozen,
-            PawnPoseState::Alive | PawnPoseState::Downed => true,
+            PawnPoseState::Alive | PawnPoseState::Downed | PawnPoseState::EnemyClip { .. } => true,
         };
     }
 
@@ -592,12 +1180,40 @@ impl Pawn {
         self.last_pose.as_ref()
     }
 
-    /// Ticks the tree `steps` times by `step` seconds and returns the pose.
-    /// When [`Pawn::pose_state`] is [`PawnPoseState::Dead`], playback freezes on the last evaluated pose (or the
-    /// bind pose if never evaluated) without advancing the AnimTree driver.
+    /// Ticks the tree (or active enemy combat `AnimSequence` clip with smooth crossfading) `steps` times by
+    /// `step` seconds and returns the pose.
+    /// When [`Pawn::pose_state`] is [`PawnPoseState::Dead`] with no active enemy clip, playback freezes on the
+    /// last evaluated pose (or the bind pose if never evaluated) without advancing the AnimTree driver.
     pub fn advance_steps(&mut self, steps: u32, step: f64) -> Result<Pose, String> {
         if !step.is_finite() || step < 0.0 {
             return Err(EvalError::BadStep.to_string());
+        }
+        if let Some(kind) = self.enemy_clip {
+            let dt = (f64::from(steps) * step) as f32;
+            if dt.is_finite() && dt > 0.0 {
+                self.clip_time_s = sanitize_clip_time_s(self.clip_time_s + dt);
+                if self.crossfade_from_pose.is_some() {
+                    self.crossfade_elapsed_s += dt;
+                    if self.crossfade_elapsed_s >= self.crossfade_duration_s {
+                        self.crossfade_from_pose = None;
+                        self.crossfade_elapsed_s = self.crossfade_duration_s;
+                    }
+                }
+            }
+            let target_pose = self.sample_enemy_clip_pose(kind)?;
+            let final_pose = if let Some(prev) = &self.crossfade_from_pose {
+                let w = self.crossfade_weight();
+                if w < 1.0 && prev.locals.len() == target_pose.locals.len() {
+                    blend_poses(&self.skeleton, prev, &target_pose, f64::from(w))
+                        .map_err(|e| e.to_string())?
+                } else {
+                    target_pose
+                }
+            } else {
+                target_pose
+            };
+            self.last_pose = Some(final_pose.clone());
+            return Ok(final_pose);
         }
         if self.pose_state == PawnPoseState::Dead {
             let frozen = self
@@ -657,6 +1273,65 @@ impl Pawn {
                 .map(Affine::to_engine),
         );
     }
+
+    fn sample_enemy_clip_pose(&mut self, kind: EnemyAnimClipKind) -> Result<Pose, String> {
+        if self.resolved_clip_name.is_none() {
+            self.refresh_resolved_clip();
+        }
+        let Some(clip_name) = self.resolved_clip_name.as_deref() else {
+            return Ok(self.skeleton.bind_pose());
+        };
+        let Some((_, info)) = self.clips.find(clip_name) else {
+            return Ok(self.skeleton.bind_pose());
+        };
+        let wrap = if kind.is_looping() {
+            Wrap::Loop
+        } else {
+            Wrap::Clamp
+        };
+        let sample_time = f64::from(sanitize_clip_time_s(self.clip_time_s));
+        self.skeleton
+            .sample(&info.clip, sample_time, wrap)
+            .map_err(|e| e.to_string())
+    }
+}
+
+fn discover_available_clips(tree: &TreeDef, clips: &ClipLibrary) -> Vec<String> {
+    let mut found = Vec::new();
+    for node in tree.nodes.values() {
+        if let Kind::Sequence(params) = &node.kind
+            && let Some(clip_name) = &params.clip
+            && clips.find(clip_name).is_some()
+            && !found.contains(clip_name)
+        {
+            found.push(clip_name.clone());
+        }
+    }
+    for &probe in CANONICAL_ENEMY_CLIP_PROBES {
+        if clips.find(probe).is_some() && !found.iter().any(|existing| existing == probe) {
+            found.push(probe.to_string());
+        }
+    }
+    found
+}
+
+fn blend_poses(
+    skeleton: &Skeleton,
+    from: &Pose,
+    to: &Pose,
+    alpha: f64,
+) -> Result<Pose, super::pose::AnimError> {
+    let w = alpha.clamp(0.0, 1.0);
+    let mut locals = Vec::with_capacity(to.locals.len());
+    for (a, b) in from.locals.iter().zip(&to.locals) {
+        let rotation = nlerp(a.rotation, b.rotation, w).unwrap_or(b.rotation);
+        let translation = [0, 1, 2].map(|i| a.translation[i] * (1.0 - w) + b.translation[i] * w);
+        locals.push(Local {
+            rotation,
+            translation,
+        });
+    }
+    skeleton.pose_from_locals(locals)
 }
 
 /// An actor placement from a world actor's `Location` (uu) and `Rotation`; `None` for a non-finite location.
@@ -773,6 +1448,25 @@ impl PawnLayer {
         let policy = self.dead_visibility;
         if let Some(pawn) = self.pawn_mut(world_path) {
             pawn.set_pose_state(state, policy);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Updates a world-tracked pawn's active enemy combat clip and playback time with smooth crossfading;
+    /// returns `false` if no such pawn exists (**UNVERIFIED** host mapping).
+    pub fn set_enemy_clip(
+        &mut self,
+        world_path: &str,
+        clip: Option<EnemyAnimClipKind>,
+        clip_time_s: f32,
+    ) -> bool {
+        if let Some(pawn) = self.pawn_mut(world_path) {
+            pawn.set_enemy_clip(clip, clip_time_s);
+            if let Some(kind) = clip {
+                pawn.pose_state = PawnPoseState::from_enemy_clip(Some(kind), clip_time_s);
+            }
             true
         } else {
             false
@@ -913,11 +1607,12 @@ impl PawnLayer {
         for (path, (snap, placement_opt)) in by_path {
             let visible = snap.visible.unwrap_or(match snap.pose_state {
                 PawnPoseState::Dead => policy == DeadVisibility::KeepFrozen,
-                PawnPoseState::Alive | PawnPoseState::Downed => true,
+                PawnPoseState::Alive | PawnPoseState::Downed | PawnPoseState::EnemyClip { .. } => true,
             });
             if let Some((mut pawn, gpu)) = existing_world.remove(&path) {
                 pawn.role = snap.role;
                 pawn.pose_state = snap.pose_state;
+                pawn.sync_enemy_clip_from_pose_state(snap.pose_state);
                 pawn.visible = visible;
                 if let Some(placement) = placement_opt {
                     pawn.actor = placement;
@@ -933,6 +1628,7 @@ impl PawnLayer {
                         pawn.actor = placement;
                         pawn.role = snap.role;
                         pawn.pose_state = snap.pose_state;
+                        pawn.sync_enemy_clip_from_pose_state(snap.pose_state);
                         pawn.visible = visible;
                         next_world.push((pawn, None));
                         report.spawned.push(path);
@@ -1044,3 +1740,320 @@ impl PawnLayer {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod enemy_clip_tests {
+    //! Synthetic unit tests for [`EnemyAnimClipKind`], [`select_enemy_clip_name`], enemy combat clip
+    //! sampling, smooth crossfade blending, non-looping Death clamping, and empty/synthetic fallbacks
+    //! (`AGENTS.md` rule 9: synthetic fixtures only).
+    //!
+    //! AI-assisted (Antigravity / Gemini).
+
+    use ow_assets::animation::BoundClip;
+
+    use super::*;
+    use crate::anim::tree::{Child, ClipInfo, SequenceParams};
+
+    fn synthetic_combat_pawn(include_clips: bool) -> Pawn {
+        let id = [0.0, 0.0, 0.0, 1.0];
+        let bones = vec![
+            Bone::new("Root", None, BoneTransform::new(id, [0.0; 3])),
+            Bone::new("Spine", Some(0), BoneTransform::new(id, [0.0, 0.0, 10.0])),
+        ];
+        let v = |p: [f32; 3], i: usize| {
+            SkinVertex::new(p, [0.0, 0.0], i, vec![Influence::new(1, 1.0)])
+        };
+        let mesh = SkeletalMesh::new(
+            bones,
+            vec![
+                v([0.0, -10.0, 0.0], 0),
+                v([0.0, 10.0, 0.0], 1),
+                v([0.0, 0.0, 20.0], 2),
+            ],
+            vec![0, 1, 2],
+            vec![SkinSection::new(0, 0, 1)],
+            vec!["EnemyMat".into()],
+        );
+        let skeleton = Skeleton::new(&mesh).unwrap();
+        let normals = bind_normals(&mesh);
+
+        let mut clips = ClipLibrary::new();
+        let mut names = Vec::new();
+        if include_clips {
+            let make_clip = |name: &str, x_vals: &[f32]| -> ClipInfo {
+                let n = x_vals.len();
+                let root_keys = vec![BoneTransform::new(id, [0.0; 3]); n];
+                let spine_keys: Vec<BoneTransform> = x_vals
+                    .iter()
+                    .map(|&x| BoneTransform::new(id, [x, 0.0, 10.0]))
+                    .collect();
+                ClipInfo::new(
+                    BoundClip::new(name, 10.0, n, vec![Some(root_keys), Some(spine_keys)]),
+                    1.0,
+                    Vec::new(),
+                )
+            };
+            let clip_list = vec![
+                make_clip("Idle_Unarmed", &[1.0, 2.0, 3.0, 4.0]),
+                make_clip("Run_Fwd", &[10.0, 12.0, 14.0, 16.0]),
+                make_clip("Attack_Melee_Var1", &[30.0, 35.0, 40.0, 45.0]),
+                make_clip("Attack_Leap_Start", &[60.0, 65.0, 70.0]),
+                make_clip("Attack_ThrowRock_var1", &[80.0, 85.0, 90.0]),
+                make_clip("Hit_React", &[100.0, 105.0]),
+                make_clip("PhaseLock_Loop", &[120.0, 125.0, 130.0, 125.0]),
+                make_clip("Death_Front", &[200.0, 220.0, 250.0]),
+            ];
+            for c in &clip_list {
+                names.push(c.clip.name.clone());
+            }
+            clips.add_set("SyntheticEnemy", clip_list);
+        }
+
+        let nodes: OrderedMap<i32, Node> = [
+            (
+                1,
+                Node::new(
+                    "E.Root",
+                    "Engine.AnimTree",
+                    Kind::Root,
+                    vec![Child::new("Child", Some(2))],
+                ),
+            ),
+            (
+                2,
+                Node::new(
+                    "E.Idle",
+                    "Engine.AnimNodeSequence",
+                    Kind::Sequence(SequenceParams::new(
+                        Some("Idle_Unarmed".into()),
+                        1.0,
+                        true,
+                        true,
+                    )),
+                    Vec::new(),
+                ),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let tree = TreeDef::new("E.Tree", 1, nodes);
+        let def = PawnDef {
+            archetype: "Synth.PrimalBeast".into(),
+            component: "Synth.Mesh".into(),
+            mesh: "Synth.Skel".into(),
+            anim_sets: vec!["SyntheticEnemy".into()],
+            tree: "E.Tree".into(),
+            component_placement: Placement::new([0.0; 3], Rotator::default(), 1.0, [1.0; 3]),
+        };
+        let mut pawn = Pawn::from_parts(
+            ENEMY_KIND,
+            def,
+            mesh,
+            skeleton,
+            tree,
+            clips,
+            normals,
+            actor_placement([0.0; 3], 0.0).unwrap(),
+            Some("Map.Enemy_0".into()),
+        )
+        .unwrap();
+        if include_clips {
+            pawn.set_available_clips(names);
+        }
+        pawn
+    }
+
+    #[test]
+    fn select_enemy_clip_matches_bullymong_bandit_and_loader_conventions() {
+        // 1. Bullymong / PrimalBeast naming conventions (mixed case).
+        let bullymong = [
+            "IDLE_UNARMED",
+            "Run_Fwd",
+            "Melee_Windup_Var1",
+            "Attack_Melee_Var1",
+            "Attack_Leap_Start",
+            "Attack_ThrowRock_var1",
+            "Hit_React_F",
+            "PhaseLock_Loop",
+            "Death_Var1",
+        ];
+        assert_eq!(select_enemy_clip_name(EnemyAnimClipKind::Idle, &bullymong), Some(0));
+        assert_eq!(select_enemy_clip_name(EnemyAnimClipKind::Run, &bullymong), Some(1));
+        assert_eq!(select_enemy_clip_name(EnemyAnimClipKind::MeleeWindup, &bullymong), Some(2));
+        assert_eq!(select_enemy_clip_name(EnemyAnimClipKind::MeleeStrike, &bullymong), Some(3));
+        assert_eq!(select_enemy_clip_name(EnemyAnimClipKind::Leap, &bullymong), Some(4));
+        assert_eq!(select_enemy_clip_name(EnemyAnimClipKind::ThrowRock, &bullymong), Some(5));
+        assert_eq!(select_enemy_clip_name(EnemyAnimClipKind::HitStagger, &bullymong), Some(6));
+        assert_eq!(select_enemy_clip_name(EnemyAnimClipKind::PhaselockLifted, &bullymong), Some(7));
+        assert_eq!(select_enemy_clip_name(EnemyAnimClipKind::Death, &bullymong), Some(8));
+
+        // 2. Bandit / Psycho naming conventions (missing Leap falls back cleanly to Idle).
+        let psycho = [
+            "Psycho_Combat_Idle",
+            "Bandit_Sprint_F",
+            "Psycho_Axe_Windup",
+            "Psycho_Axe_Swing",
+            "Bandit_Throw_Grenade",
+            "Bandit_Flinch_Head",
+            "Bandit_Phase_Lock_Lift",
+            "Death_Shield",
+        ];
+        assert_eq!(select_enemy_clip_name(EnemyAnimClipKind::Idle, &psycho), Some(0));
+        assert_eq!(select_enemy_clip_name(EnemyAnimClipKind::Run, &psycho), Some(1));
+        assert_eq!(select_enemy_clip_name(EnemyAnimClipKind::MeleeWindup, &psycho), Some(2));
+        assert_eq!(select_enemy_clip_name(EnemyAnimClipKind::MeleeStrike, &psycho), Some(3));
+        assert_eq!(
+            select_enemy_clip_name(EnemyAnimClipKind::Leap, &psycho),
+            Some(0),
+            "missing Leap must fall back cleanly to Idle"
+        );
+        assert_eq!(select_enemy_clip_name(EnemyAnimClipKind::ThrowRock, &psycho), Some(4));
+        assert_eq!(select_enemy_clip_name(EnemyAnimClipKind::HitStagger, &psycho), Some(5));
+        assert_eq!(select_enemy_clip_name(EnemyAnimClipKind::PhaselockLifted, &psycho), Some(6));
+        assert_eq!(select_enemy_clip_name(EnemyAnimClipKind::Death, &psycho), Some(7));
+
+        // 3. Loader naming conventions (missing Leap / ThrowRock / Phaselock fall back to Idle).
+        let loader = [
+            "Loader_Stand_Idle",
+            "Loader_Walk_F",
+            "Loader_Melee_Windup",
+            "Loader_Melee_Bash",
+            "Loader_Stagger_Crit",
+            "Loader_Death_Collapse",
+        ];
+        assert_eq!(select_enemy_clip_name(EnemyAnimClipKind::Idle, &loader), Some(0));
+        assert_eq!(select_enemy_clip_name(EnemyAnimClipKind::Run, &loader), Some(1));
+        assert_eq!(select_enemy_clip_name(EnemyAnimClipKind::MeleeWindup, &loader), Some(2));
+        assert_eq!(select_enemy_clip_name(EnemyAnimClipKind::MeleeStrike, &loader), Some(3));
+        assert_eq!(select_enemy_clip_name(EnemyAnimClipKind::Leap, &loader), Some(0));
+        assert_eq!(select_enemy_clip_name(EnemyAnimClipKind::ThrowRock, &loader), Some(0));
+        assert_eq!(select_enemy_clip_name(EnemyAnimClipKind::HitStagger, &loader), Some(4));
+        assert_eq!(select_enemy_clip_name(EnemyAnimClipKind::PhaselockLifted, &loader), Some(0));
+        assert_eq!(select_enemy_clip_name(EnemyAnimClipKind::Death, &loader), Some(5));
+
+        // 4. Exclusions: Leap_Idle must not steal Idle from Idle_Unarmed; Melee_Hit must not steal HitStagger.
+        let tricky = ["Attack_Leap_Idle", "Melee_Hit_R", "Idle_Combat", "Hit_Stagger_B"];
+        assert_eq!(select_enemy_clip_name(EnemyAnimClipKind::Idle, &tricky), Some(2));
+        assert_eq!(select_enemy_clip_name(EnemyAnimClipKind::HitStagger, &tricky), Some(3));
+    }
+
+    #[test]
+    fn select_enemy_clip_empty_and_unmatched_fall_back_to_none() {
+        let empty: [&str; 0] = [];
+        for kind in [
+            EnemyAnimClipKind::Idle,
+            EnemyAnimClipKind::Run,
+            EnemyAnimClipKind::MeleeWindup,
+            EnemyAnimClipKind::MeleeStrike,
+            EnemyAnimClipKind::Leap,
+            EnemyAnimClipKind::ThrowRock,
+            EnemyAnimClipKind::HitStagger,
+            EnemyAnimClipKind::PhaselockLifted,
+            EnemyAnimClipKind::Death,
+        ] {
+            assert_eq!(select_enemy_clip_name(kind, &empty), None);
+        }
+
+        let unrelated = ["Door_Open", "Switch_Pull"];
+        assert_eq!(select_enemy_clip_name(EnemyAnimClipKind::MeleeStrike, &unrelated), None);
+        assert_eq!(select_enemy_clip_name(EnemyAnimClipKind::Death, &unrelated), None);
+
+        // Synthetic pawn with no clips evaluates safely to its bind pose without error.
+        let mut pawn = synthetic_combat_pawn(false);
+        pawn.set_enemy_clip(Some(EnemyAnimClipKind::Death), 2.5);
+        let pose = pawn.advance_steps(3, 0.1).unwrap();
+        assert_eq!(pawn.resolved_clip_name(), None);
+        assert!((pose.model[1].translation[0] - 0.0).abs() < 1e-6);
+        assert!((pose.model[1].translation[2] - 10.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn death_clip_does_not_loop_and_clamps_at_final_frame() {
+        assert!(!EnemyAnimClipKind::Death.is_looping());
+        assert!(EnemyAnimClipKind::Idle.is_looping());
+        assert!(EnemyAnimClipKind::Run.is_looping());
+        assert!(EnemyAnimClipKind::PhaselockLifted.is_looping());
+
+        let mut pawn = synthetic_combat_pawn(true);
+        // Death_Front has 3 keys at 10 fps: x = [200, 220, 250] at t = 0.0, 0.1, 0.2 s.
+        pawn.set_enemy_clip(Some(EnemyAnimClipKind::Death), 0.0);
+        // Advance far past the 0.2 s clip length (5.0 s total) and finish crossfade.
+        let pose_at_end = pawn.advance_steps(50, 0.1).unwrap();
+        assert_eq!(pawn.resolved_clip_name(), Some("Death_Front"));
+        assert!((pawn.crossfade_weight() - 1.0).abs() < 1e-6);
+        assert!(
+            (pose_at_end.model[1].translation[0] - 250.0).abs() < 1e-5,
+            "Death clip must clamp at final frame x=250.0, got {}",
+            pose_at_end.model[1].translation[0]
+        );
+
+        // Advancing further stays clamped at final frame (never wraps back to 200.0).
+        let pose_later = pawn.advance_steps(20, 0.1).unwrap();
+        assert!((pose_later.model[1].translation[0] - 250.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn pawn_layer_drives_enemy_clips_with_smooth_crossfade_and_nan_guards() {
+        let mut layer = PawnLayer::new(Vec::new());
+        let spawn = |_snap: &WorldPawnSnapshot, place: Placement| -> Result<Pawn, String> {
+            let mut p = synthetic_combat_pawn(true);
+            p.actor = place;
+            Ok(p)
+        };
+        let actor = crate::world::PawnActor {
+            path: "Map.Bullymong_1".into(),
+            class: "WillowGame.WillowAIPawn".into(),
+            archetype: Some("Synth.PrimalBeast".into()),
+            location: [100.0, 0.0, 0.0],
+            rotation: Rotator::default(),
+        };
+
+        // Start in Idle clip via PawnPoseState::with_enemy_clip (NaN clip time sanitized to 0.0).
+        let idle_state = PawnPoseState::Alive.with_enemy_clip(EnemyAnimClipKind::Idle, f32::NAN);
+        assert_eq!(idle_state.enemy_clip(), Some(EnemyAnimClipKind::Idle));
+        assert_eq!(idle_state.clip_time_s(), 0.0);
+        assert!(!idle_state.is_dead());
+
+        let snap_idle = WorldPawnSnapshot::from_actor(actor.clone())
+            .with_enemy_clip(EnemyAnimClipKind::Idle, 0.0);
+        layer.sync_snapshots(&[snap_idle], spawn);
+        assert_eq!(layer.advance_all(2, 0.1).unwrap(), 1);
+        let idle_x = layer
+            .pawn("Map.Bullymong_1")
+            .unwrap()
+            .last_pose()
+            .unwrap()
+            .model[1]
+            .translation[0];
+        assert!((idle_x - 3.0).abs() < 1e-4, "idle x={idle_x}");
+
+        // Switch to PhaselockLifted (target x ~ 120..130): halfway through crossfade (0.075 s / 0.15 s)
+        // the pose must lie strictly between Idle (~3) and PhaselockLifted (~120+)!
+        let snap_lift = WorldPawnSnapshot::from_actor(actor.clone())
+            .with_enemy_clip(EnemyAnimClipKind::PhaselockLifted, 0.0);
+        layer.sync_snapshots(&[snap_lift], spawn);
+        assert_eq!(layer.advance_all(1, 0.075).unwrap(), 1);
+        let p = layer.pawn("Map.Bullymong_1").unwrap();
+        assert_eq!(p.resolved_clip_name(), Some("PhaseLock_Loop"));
+        let w_mid = p.crossfade_weight();
+        assert!(w_mid > 0.4 && w_mid < 0.6, "midpoint crossfade weight={w_mid}");
+        let mid_x = p.last_pose().unwrap().model[1].translation[0];
+        assert!(mid_x > 20.0 && mid_x < 110.0, "crossfaded x={mid_x}");
+
+        // Complete crossfade -> reaches PhaselockLifted pose range cleanly.
+        assert_eq!(layer.advance_all(2, 0.1).unwrap(), 1);
+        let p_after = layer.pawn("Map.Bullymong_1").unwrap();
+        assert!((p_after.crossfade_weight() - 1.0).abs() < 1e-6);
+        let lifted_x = p_after.last_pose().unwrap().model[1].translation[0];
+        assert!(lifted_x >= 119.0 && lifted_x <= 131.0, "lifted x={lifted_x}");
+
+        // Direct PawnLayer::set_enemy_clip also drives ThrowRock & Death cleanly.
+        assert!(layer.set_enemy_clip("Map.Bullymong_1", Some(EnemyAnimClipKind::ThrowRock), 0.1));
+        assert_eq!(layer.advance_all(2, 0.1).unwrap(), 1);
+        assert_eq!(
+            layer.pawn("Map.Bullymong_1").unwrap().resolved_clip_name(),
+            Some("Attack_ThrowRock_var1")
+        );
+        assert!(!layer.set_enemy_clip("Map.Missing", Some(EnemyAnimClipKind::Idle), 0.0));
+    }
+}
