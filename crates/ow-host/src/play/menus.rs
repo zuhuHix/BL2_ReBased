@@ -906,8 +906,34 @@ impl PlayWorld {
             PauseMenuAction::QuitToDesktop => {
                 self.pause_menu.open = false;
                 self.pause_menu.status_note = None;
-                if let Some(bridge) = self.action_bridge.as_ref() {
-                    let save = self.export_host_save(self.save_slot_id.unwrap_or(0), &self.map_label);
+                let save = self.export_host_save(self.save_slot_id.unwrap_or(0), &self.map_label);
+                if !is_front_end_menu_map(&self.map_label) {
+                    // Real BL2 lifecycle: Pause `SAVE & QUIT` during live gameplay saves progress on
+                    // the current gameplay map and transitions back to the live 3D `Menumap` Main Menu
+                    // (lane UNIFIED-BOOT, AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED).
+                    let target_map = crate::pause_movie::FRONT_END_MENU_MAP_NAME.to_string();
+                    let target_upk_path = self
+                        .cooked_dir
+                        .as_deref()
+                        .and_then(|dir| {
+                            ow_core::install::resolve(dir, &format!("{target_map}.upk"))
+                                .ok()
+                                .flatten()
+                        })
+                        .unwrap_or_else(|| PathBuf::from(format!("{target_map}.upk")));
+                    let req = MapTransitionRequest {
+                        target_map_name: target_map.clone(),
+                        target_station_id: target_map,
+                        target_display_name: "Main Menu".to_string(),
+                        target_upk_path,
+                        is_same_map: false,
+                    };
+                    self.pending_map_transition = Some(req.clone());
+                    if let Some(bridge) = self.action_bridge.as_ref() {
+                        bridge.set_session_save(save);
+                        bridge.set_map_transition(req);
+                    }
+                } else if let Some(bridge) = self.action_bridge.as_ref() {
                     bridge.set_session_save(save);
                 }
                 self.quit_requested = true;

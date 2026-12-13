@@ -596,6 +596,14 @@ fn texture_or_lighting(
     }
 }
 
+/// Defense-in-depth ASCII case-insensitive check against [`ow_assets::scene::TEXTURE_CLASSES`]
+/// (`"Engine.Texture2D"` / `"Engine.TerrainWeightMapTexture"`).
+fn is_supported_gpu_texture_class(class: &str) -> bool {
+    ow_assets::scene::TEXTURE_CLASSES
+        .iter()
+        .any(|expected| expected.eq_ignore_ascii_case(class))
+}
+
 /// GPU-native variant of [`texture_or_lighting`]: preserves raw validated BC1/BC3 blocks for `PF_DXT1` and `PF_DXT5`
 /// textures (including `LightMapTexture2D` / `ShadowMapTexture2D`), falling back to RGBA8 for `PF_A8R8G8B8` / `PF_G8`.
 fn texture_or_lighting_for_gpu(
@@ -624,7 +632,7 @@ fn texture_or_lighting_for_gpu(
         .get(path)
         .or_else(|| library.textures.get(path))
         .ok_or_else(|| format!("texture {path} is in neither the scene nor the library"))?;
-    if !ow_assets::scene::TEXTURE_CLASSES.contains(&texture.class.as_str()) {
+    if !is_supported_gpu_texture_class(&texture.class) {
         return Err(format!(
             "{path} is a {}, which ow-assets does not read",
             texture.class
@@ -692,21 +700,25 @@ fn host_save_slot_path(slot: u32) -> PathBuf {
         .join(format!("slot_{slot}.owsv"))
 }
 
-fn spawn_windowed_map_transition(
+/// Rewrites the current process argv for a windowed cross-map transition:
+/// - sets `--map <target_map>` (replacing any existing `--map`),
+/// - ensures `--front-end` is present iff `target_map` is `Menumap`,
+/// - preserves `--save-slot <N>` (including unified boot's default slot 1) without duplicating it,
+/// - strips `--play-script <FILE>` so transitions run interactively.
+fn build_windowed_map_transition_args<I>(
+    current_args: I,
     target_map: &str,
-    depth: usize,
-    carryover_path: Option<&Path>,
-) -> ExitCode {
-    let exe = match std::env::current_exe() {
-        Ok(p) => p,
-        Err(e) => {
-            eprintln!("ow-host: cross-map transition failed to locate current executable: {e}");
-            return ExitCode::from(1);
-        }
-    };
+    save_slot: Option<u32>,
+) -> Vec<std::ffi::OsString>
+where
+    I: IntoIterator<Item = std::ffi::OsString>,
+{
+    let target_is_front_end = ow_host::pause_movie::is_front_end_menu_map(target_map);
     let mut next_args: Vec<std::ffi::OsString> = Vec::new();
-    let mut it = std::env::args_os().skip(1);
+    let mut it = current_args.into_iter();
     let mut replaced_map = false;
+    let mut has_front_end = false;
+    let mut replaced_save_slot = false;
     while let Some(arg) = it.next() {
         match arg.to_str() {
             Some("--map") => {
@@ -715,7 +727,24 @@ fn spawn_windowed_map_transition(
                 next_args.push(std::ffi::OsString::from(target_map));
                 replaced_map = true;
             }
-            Some("--front-end") => {}
+            Some("--front-end") => {
+                if target_is_front_end && !has_front_end {
+                    next_args.push(arg);
+                    has_front_end = true;
+                }
+            }
+            Some("--save-slot") => {
+                let existing = it.next();
+                if let Some(slot) = save_slot {
+                    next_args.push(std::ffi::OsString::from("--save-slot"));
+                    next_args.push(std::ffi::OsString::from(slot.to_string()));
+                    replaced_save_slot = true;
+                } else if let Some(val) = existing {
+                    next_args.push(arg);
+                    next_args.push(val);
+                    replaced_save_slot = true;
+                }
+            }
             Some("--play-script") => {
                 let _ = it.next();
             }
@@ -726,6 +755,36 @@ fn spawn_windowed_map_transition(
         next_args.push(std::ffi::OsString::from("--map"));
         next_args.push(std::ffi::OsString::from(target_map));
     }
+    if target_is_front_end && !has_front_end {
+        next_args.push(std::ffi::OsString::from("--front-end"));
+    }
+    if let Some(slot) = save_slot
+        && !replaced_save_slot
+    {
+        next_args.push(std::ffi::OsString::from("--save-slot"));
+        next_args.push(std::ffi::OsString::from(slot.to_string()));
+    }
+    next_args
+}
+
+fn spawn_windowed_map_transition(
+    target_map: &str,
+    depth: usize,
+    carryover_path: Option<&Path>,
+    save_slot: Option<u32>,
+) -> ExitCode {
+    let exe = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("ow-host: cross-map transition failed to locate current executable: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let next_args = build_windowed_map_transition_args(
+        std::env::args_os().skip(1),
+        target_map,
+        save_slot,
+    );
     let mut cmd = std::process::Command::new(exe);
     cmd.args(next_args);
     cmd.env(TRANSITION_DEPTH_ENV, depth.to_string());
@@ -750,6 +809,21 @@ fn spawn_windowed_map_transition(
             ExitCode::from(1)
         }
     }
+}
+
+/// True when windowed `--play` boots `Menumap` directly into the Front-End Title Screen without
+/// explicit weapon overrides (`--weapon` / `--roll-gun`), allowing gameplay-only systems (arms,
+/// rolled weapons, loot/vendors, doors, gameplay HUD/StatusMenu/Vendor/FastTravel/Scope SWFs,
+/// challenges, world VM) to be skipped for fast startup (lane UNIFIED-BOOT, AI-assisted
+/// (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+fn should_use_fast_menumap_startup(
+    has_window: bool,
+    is_menu_map: bool,
+    front_end: bool,
+    weapon: Option<&Path>,
+    roll_guns: &[String],
+) -> bool {
+    has_window && is_menu_map && front_end && weapon.is_none() && roll_guns.is_empty()
 }
 
 /// `--play` (with `window`) or a headless `--play-script` (lane H4-PLAY), on the map loaded as a world unless
@@ -821,7 +895,11 @@ fn play(
 
     for hop in 0..=MAX_MAP_TRANSITIONS {
         let hop_script = if hop == 0 { script } else { None };
-        let hop_front_end = hop == 0 && front_end;
+        let hop_front_end = if hop == 0 {
+            front_end
+        } else {
+            ow_host::pause_movie::is_front_end_menu_map(&current_map)
+        };
         let outcome = play_single_map(
             game,
             &current_map,
@@ -868,8 +946,14 @@ fn play(
                 );
                 return ExitCode::SUCCESS;
             }
+            let transition_kind =
+                if ow_host::pause_movie::is_front_end_menu_map(&req.target_map_name) {
+                    "front-end"
+                } else {
+                    "fast travel"
+                };
             println!(
-                "fast travel: transitioning to {} ({}) -> {}",
+                "{transition_kind}: transitioning to {} ({}) -> {}",
                 req.target_display_name,
                 req.target_map_name,
                 req.target_upk_path.display()
@@ -897,6 +981,7 @@ fn play(
                     &req.target_map_name,
                     total_hops,
                     temp_carryover.as_deref(),
+                    save_slot,
                 );
             }
             current_map = req.target_map_name;
@@ -971,6 +1056,13 @@ fn play_single_map(
     };
     print!("{}", loaded.text);
     let is_menu_map = ow_host::pause_movie::is_front_end_menu_map(&map);
+    let fast_menu_mode =
+        should_use_fast_menumap_startup(window.is_some(), is_menu_map, front_end, weapon, roll_guns);
+    if fast_menu_mode {
+        println!(
+            "front-end (UNIFIED-BOOT): fast Menumap startup active (skipping gameplay-only arms, weapons, loot/vendors, doors, gameplay SWFs, and challenges)"
+        );
+    }
     let map_upk_path = map_file.clone().or_else(|| {
         ow_core::install::resolve(&install.cooked, &format!("{map}.upk"))
             .ok()
@@ -1108,7 +1200,14 @@ fn play_single_map(
             );
         }
     };
-    let (play_loadout, gun, weapon_override, loadout_used_dlc_scope) = if !roll_guns.is_empty() {
+    let (play_loadout, gun, weapon_override, loadout_used_dlc_scope) = if fast_menu_mode {
+        (
+            None,
+            ow_host::weapon::Gun::new(Err(ow_host::weapon::equipped_weapon())),
+            false,
+            false,
+        )
+    } else if !roll_guns.is_empty() {
         let roll_started = Instant::now();
         let mut slots: Vec<ow_host::loadout::LoadoutSlot> = Vec::with_capacity(ow_host::loadout::MAX_LOADOUT_SLOTS);
         // Deterministic ordering: --weapon FILE occupies slot 0 when combined with --roll-gun.
@@ -1351,67 +1450,76 @@ fn play_single_map(
     let sanctuary::Loaded { scene, mut defs, mut space, mut collision, .. } = loaded;
     // Landed Sanctuary central pillar / monolith (lane F7): solid collision brushes in `--play` only
     // (leaving `ow-host --walk` and `--slice-gate` untouched) plus textured draw batches below.
-    let pillar = match ow_host::sanctuary_pillar::load_if_sanctuary(&scene, &mut defs, &mut space) {
-        Ok(Some(pillar)) => {
-            let pillar_source = u32::try_from(labels.len()).unwrap_or(u32::MAX);
-            let pillar_brushes = pillar.collision_brushes(pillar_source);
-            let brush_count = pillar_brushes.len();
-            labels.push(ow_host::sanctuary_pillar::PILLAR_COMPONENT_PATH.to_string());
-            let mut all_brushes = collision.world.brushes().to_vec();
-            all_brushes.extend(pillar_brushes);
-            collision.world = ow_host::movement::collide::CollisionWorld::new(all_brushes);
-            let (verts, tris, texs) = pillar.counts();
-            println!(
-                "central pillar: {} verts, {} tris, {} baked textures, {} collision brushes, world Z [{}..{}]",
-                verts,
-                tris,
-                texs,
-                brush_count,
-                ow_core::fmt::fmt_f(f64::from(pillar.world_aabb.min[2]), 1),
-                ow_core::fmt::fmt_f(f64::from(pillar.world_aabb.max[2]), 1),
-            );
-            Some(pillar)
-        }
-        Ok(None) => None,
-        Err(e) => {
-            println!("central pillar: skipped ({e})");
-            None
+    let pillar = if fast_menu_mode {
+        None
+    } else {
+        match ow_host::sanctuary_pillar::load_if_sanctuary(&scene, &mut defs, &mut space) {
+            Ok(Some(pillar)) => {
+                let pillar_source = u32::try_from(labels.len()).unwrap_or(u32::MAX);
+                let pillar_brushes = pillar.collision_brushes(pillar_source);
+                let brush_count = pillar_brushes.len();
+                labels.push(ow_host::sanctuary_pillar::PILLAR_COMPONENT_PATH.to_string());
+                let mut all_brushes = collision.world.brushes().to_vec();
+                all_brushes.extend(pillar_brushes);
+                collision.world = ow_host::movement::collide::CollisionWorld::new(all_brushes);
+                let (verts, tris, texs) = pillar.counts();
+                println!(
+                    "central pillar: {} verts, {} tris, {} baked textures, {} collision brushes, world Z [{}..{}]",
+                    verts,
+                    tris,
+                    texs,
+                    brush_count,
+                    ow_core::fmt::fmt_f(f64::from(pillar.world_aabb.min[2]), 1),
+                    ow_core::fmt::fmt_f(f64::from(pillar.world_aabb.max[2]), 1),
+                );
+                Some(pillar)
+            }
+            Ok(None) => None,
+            Err(e) => {
+                println!("central pillar: skipped ({e})");
+                None
+            }
         }
     };
     // Sanctuary / map Fast Travel & New-U stations (Wave 2, AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED):
     // native `Skel_FastTravel` pedestal + procedural cyan hologram + collision brushes + round-robin respawn exits.
-    let fast_travel_stations = match ow_host::fast_travel_station::FastTravelStationsState::load_from_scene(
-        &scene,
-        &mut defs,
-        &mut space,
-    ) {
-        Ok(ft) => {
-            let (st_count, verts, tris, texs) = ft.counts();
-            let exit_count: usize = ft.stations().iter().map(|s| s.exit_points.len()).sum();
-            let mut ft_brush_count = 0usize;
-            if st_count > 0 {
-                let ft_source = u32::try_from(labels.len()).unwrap_or(u32::MAX);
-                let ft_brushes = ft.collision_brushes(ft_source);
-                ft_brush_count = ft_brushes.len();
-                if ft_brush_count > 0 {
-                    labels.push(ow_host::fast_travel_station::FAST_TRAVEL_MESH_PATH.to_string());
-                    let mut all_brushes = collision.world.brushes().to_vec();
-                    all_brushes.extend(ft_brushes);
-                    collision.world = ow_host::movement::collide::CollisionWorld::new(all_brushes);
+    let fast_travel_stations = if fast_menu_mode {
+        ow_host::fast_travel_station::FastTravelStationsState::empty()
+    } else {
+        match ow_host::fast_travel_station::FastTravelStationsState::load_from_scene(
+            &scene,
+            &mut defs,
+            &mut space,
+        ) {
+            Ok(ft) => {
+                let (st_count, verts, tris, texs) = ft.counts();
+                let exit_count: usize = ft.stations().iter().map(|s| s.exit_points.len()).sum();
+                let mut ft_brush_count = 0usize;
+                if st_count > 0 {
+                    let ft_source = u32::try_from(labels.len()).unwrap_or(u32::MAX);
+                    let ft_brushes = ft.collision_brushes(ft_source);
+                    ft_brush_count = ft_brushes.len();
+                    if ft_brush_count > 0 {
+                        labels.push(ow_host::fast_travel_station::FAST_TRAVEL_MESH_PATH.to_string());
+                        let mut all_brushes = collision.world.brushes().to_vec();
+                        all_brushes.extend(ft_brushes);
+                        collision.world = ow_host::movement::collide::CollisionWorld::new(all_brushes);
+                    }
                 }
+                println!(
+                    "fast travel stations: {st_count} station(s), {verts} verts, {tris} tris, {texs} texture(s), {exit_count} exit point(s), {ft_brush_count} collision brush(es)",
+                );
+                ft
             }
-            println!(
-                "fast travel stations: {st_count} station(s), {verts} verts, {tris} tris, {texs} texture(s), {exit_count} exit point(s), {ft_brush_count} collision brush(es)",
-            );
-            ft
-        }
-        Err(e) => {
-            println!("fast travel stations: unavailable ({e}); continuing with empty stations");
-            ow_host::fast_travel_station::FastTravelStationsState::empty()
+            Err(e) => {
+                println!("fast travel stations: unavailable ({e}); continuing with empty stations");
+                ow_host::fast_travel_station::FastTravelStationsState::empty()
+            }
         }
     };
     // The map as a Wave-2 GameplayWorld (lane H-PLAY-SYNC), on its own thread, in Off: the slice gate counts only there.
-    let gameplay = if on_world {
+    let skip_menu_world = fast_menu_mode && window.as_ref().is_some_and(|w| w.world_pawns.is_empty());
+    let gameplay = if on_world && !skip_menu_world {
         let (nav_map, nav_problems) = ow_host::nav::NavMap::from_scene(&scene, &defs);
         if !nav_problems.is_empty() {
             println!("navmesh: {} meshes loaded, {} read problems", nav_map.meshes().len(), nav_problems.len());
@@ -1451,6 +1559,9 @@ fn play_single_map(
                 }
             }
         }
+    } else if skip_menu_world {
+        println!("world: skipped on Menumap front-end (fast startup)");
+        None
     } else {
         eprintln!("world: not loaded (--no-world): the play mode runs on the scene alone");
         None
@@ -1580,6 +1691,7 @@ fn play_single_map(
                 return PlaySessionOutcome::exit(ExitCode::from(1));
             }
         },
+        None if fast_menu_mode => None,
         None => {
             let arms_started = Instant::now();
             match ow_host::viewmodel::load_native_maya_arms(
@@ -1762,59 +1874,71 @@ fn play_single_map(
         }
         Some(layer)
     };
-    let doors = ow_host::doors::DoorsState::from_scene(&scene, &collision);
-    println!("doors: {} interactive door(s) discovered", doors.len());
+    let doors = if fast_menu_mode {
+        ow_host::doors::DoorsState::empty()
+    } else {
+        let doors = ow_host::doors::DoorsState::from_scene(&scene, &collision);
+        println!("doors: {} interactive door(s) discovered", doors.len());
+        doors
+    };
     let ambient_vfx = ow_host::ambient_vfx::AmbientVfxState::from_scene_excluding(&defs, &scene, &excluded_levels);
     println!("{}", ambient_vfx.summary());
-    let interact_started = Instant::now();
-    let level_names: Vec<&str> = scene.levels.iter().map(|l| l.name.as_str()).collect();
-    let scoped_census = ow_host::loot::build_scoped_map_census(&install.cooked, &level_names);
-    let (loot_state, vendors_state) = match ow_mission::vendors::MapView::open_for_mode(
-        &scoped_census,
-        &install.root,
-        &map,
-        ParityMode::Off,
-    ) {
-        Ok(map_view) => {
-            let weapon_pool = ow_host::loadout::roll_weapon_pool(
-                &install.cooked,
-                ow_host::loot::DEFAULT_LOOT_SEED,
-                ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
-                16,
-                &[],
-            );
-            let loot = ow_host::loot::LootWorldState::from_scene_and_map(
-                &scene,
-                Some(&collision),
-                &map_view,
-            )
-            .with_weapon_pool(weapon_pool.clone());
-            let vendors = ow_host::vendors::VendorsState::from_map_view_with_pools(
-                &map_view,
-                &install.cooked,
-                ow_host::vendors::DEFAULT_VENDOR_LEVEL,
-                ow_host::loot::DEFAULT_LOOT_SEED as u32,
-                weapon_pool,
-            );
-            let pool_summaries = vendors.pool_roll_summaries();
-            let pool_machines = pool_summaries.iter().filter(|s| s.rolled_from_pools).count();
-            let total_pool_drops: usize = pool_summaries.iter().map(|s| s.pool_drop_count).sum();
-            let weapon_drops: usize = pool_summaries.iter().map(|s| s.weapon_drops).sum();
-            let gear_drops: usize = pool_summaries.iter().map(|s| s.gear_drops).sum();
-            let ammo_drops: usize = pool_summaries.iter().map(|s| s.ammo_drops).sum();
-            let health_drops: usize = pool_summaries.iter().map(|s| s.health_drops).sum();
-            println!(
-                "loot & vendors in {} ms: {} loot container(s), {} vending machine(s) ({pool_machines} rolled from BL2 ItemPools: {total_pool_drops} drops [weapons={weapon_drops}, gear={gear_drops}, ammo={ammo_drops}, health={health_drops}]), restock {} s",
-                millis(interact_started.elapsed()),
-                loot.container_count(),
-                vendors.len(),
-                ow_core::fmt::fmt_f(f64::from(vendors.reset_interval_seconds()), 0),
-            );
-            (loot, vendors)
-        }
-        Err(e) => {
-            println!("loot & vendors: MapView unavailable ({e}); falling back to scene-only containers");
-            (ow_host::loot::LootWorldState::from_scene_with_collision(&scene, Some(&collision)), ow_host::vendors::VendorsState::empty())
+    let (loot_state, vendors_state) = if fast_menu_mode {
+        (
+            ow_host::loot::LootWorldState::empty(),
+            ow_host::vendors::VendorsState::empty(),
+        )
+    } else {
+        let interact_started = Instant::now();
+        let level_names: Vec<&str> = scene.levels.iter().map(|l| l.name.as_str()).collect();
+        let scoped_census = ow_host::loot::build_scoped_map_census(&install.cooked, &level_names);
+        match ow_mission::vendors::MapView::open_for_mode(
+            &scoped_census,
+            &install.root,
+            &map,
+            ParityMode::Off,
+        ) {
+            Ok(map_view) => {
+                let weapon_pool = ow_host::loadout::roll_weapon_pool(
+                    &install.cooked,
+                    ow_host::loot::DEFAULT_LOOT_SEED,
+                    ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
+                    16,
+                    &[],
+                );
+                let loot = ow_host::loot::LootWorldState::from_scene_and_map(
+                    &scene,
+                    Some(&collision),
+                    &map_view,
+                )
+                .with_weapon_pool(weapon_pool.clone());
+                let vendors = ow_host::vendors::VendorsState::from_map_view_with_pools(
+                    &map_view,
+                    &install.cooked,
+                    ow_host::vendors::DEFAULT_VENDOR_LEVEL,
+                    ow_host::loot::DEFAULT_LOOT_SEED as u32,
+                    weapon_pool,
+                );
+                let pool_summaries = vendors.pool_roll_summaries();
+                let pool_machines = pool_summaries.iter().filter(|s| s.rolled_from_pools).count();
+                let total_pool_drops: usize = pool_summaries.iter().map(|s| s.pool_drop_count).sum();
+                let weapon_drops: usize = pool_summaries.iter().map(|s| s.weapon_drops).sum();
+                let gear_drops: usize = pool_summaries.iter().map(|s| s.gear_drops).sum();
+                let ammo_drops: usize = pool_summaries.iter().map(|s| s.ammo_drops).sum();
+                let health_drops: usize = pool_summaries.iter().map(|s| s.health_drops).sum();
+                println!(
+                    "loot & vendors in {} ms: {} loot container(s), {} vending machine(s) ({pool_machines} rolled from BL2 ItemPools: {total_pool_drops} drops [weapons={weapon_drops}, gear={gear_drops}, ammo={ammo_drops}, health={health_drops}]), restock {} s",
+                    millis(interact_started.elapsed()),
+                    loot.container_count(),
+                    vendors.len(),
+                    ow_core::fmt::fmt_f(f64::from(vendors.reset_interval_seconds()), 0),
+                );
+                (loot, vendors)
+            }
+            Err(e) => {
+                println!("loot & vendors: MapView unavailable ({e}); falling back to scene-only containers");
+                (ow_host::loot::LootWorldState::from_scene_with_collision(&scene, Some(&collision)), ow_host::vendors::VendorsState::empty())
+            }
         }
     };
     let mut plan = DrawPlan::build_lit_excluding(&scene, Some(&library), Some(&baked), &excluded_levels);
@@ -1903,7 +2027,7 @@ fn play_single_map(
     .with_fov_deg(window.fov_deg)
     .with_map_name(map.clone())
     .with_cooked(Some(install.cooked.clone()))
-    .with_inventory_prewarm(true);
+    .with_inventory_prewarm(!fast_menu_mode);
     if let Some(loadout) = play_loadout.as_ref() {
         drawer = drawer.with_prewarm_loadout_slots(loadout.slots.clone());
     }
@@ -2063,6 +2187,33 @@ fn play_single_map(
         println!("hud: Ruffle UI disabled (--no-ui); using legacy overlay");
     } else if !ui_movies.is_empty() {
         drawer = drawer.with_ui(WindowedUiLayer::with_movies(ui_movies));
+    } else if fast_menu_mode {
+        let pause_started = Instant::now();
+        match ow_assets::swf_movie::prepare_pause_menu_swf_bundle(&install.root) {
+            Ok(pause_bundle) => {
+                println!(
+                    "pause ui (fast front-end): queued native BL2 TitleMenusClik ({} movies, {} virtual SWF assets, {} KiB in {} ms)",
+                    pause_bundle.movies.len(),
+                    pause_bundle.virtual_assets.len(),
+                    pause_bundle.pause_swf.len() / 1024,
+                    millis(pause_started.elapsed()),
+                );
+                let mut layer = WindowedUiLayer::new();
+                layer.queue_bl2_pause_movie(
+                    ow_ui::movie::MovieDescriptor::new(
+                        "UI_FrontEnd_TitleMenusClik/TitleMenusClik.swf",
+                        pause_bundle.pause_swf,
+                    ),
+                    pause_bundle.virtual_assets,
+                );
+                drawer = drawer.with_ui(layer.with_cooked_dir(install.cooked.clone()));
+            }
+            Err(e) => {
+                println!(
+                    "pause ui (fast front-end): native BL2 TitleMenusClik unavailable ({e}); using fallback overlay"
+                );
+            }
+        }
     } else {
         let hud_started = Instant::now();
         let loc_dir = install
@@ -2338,47 +2489,55 @@ fn play_single_map(
     drawer = drawer
         .with_audio(audio)
         .with_action_bridge(action_bridge.clone());
-    let backpack_seed = ow_host::loadout::DEFAULT_LOADOUT_SEED ^ 0x4241_434B_5041_434B;
-    let rolled_pool = ow_host::loadout::roll_weapon_pool(
-        &install.cooked,
-        backpack_seed,
-        ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
-        6,
-        &[],
-    );
-    let mut starter_backpack_weapons = Vec::with_capacity(3);
-    for wanted in [
-        ow_host::loadout::WeaponFamily::SniperRifle,
-        ow_host::loadout::WeaponFamily::Launcher,
-        ow_host::loadout::WeaponFamily::Pistol,
-    ] {
-        if let Some(slot) = rolled_pool.iter().find(|s| s.weapon_type == wanted) {
-            starter_backpack_weapons.push(slot.clone());
+    let inventory_state = if fast_menu_mode {
+        ow_host::inventory::InventoryState::with_starter_items(
+            ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
+            Vec::new(),
+        )
+    } else {
+        let backpack_seed = ow_host::loadout::DEFAULT_LOADOUT_SEED ^ 0x4241_434B_5041_434B;
+        let rolled_pool = ow_host::loadout::roll_weapon_pool(
+            &install.cooked,
+            backpack_seed,
+            ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
+            6,
+            &[],
+        );
+        let mut starter_backpack_weapons = Vec::with_capacity(3);
+        for wanted in [
+            ow_host::loadout::WeaponFamily::SniperRifle,
+            ow_host::loadout::WeaponFamily::Launcher,
+            ow_host::loadout::WeaponFamily::Pistol,
+        ] {
+            if let Some(slot) = rolled_pool.iter().find(|s| s.weapon_type == wanted) {
+                starter_backpack_weapons.push(slot.clone());
+            }
         }
-    }
-    let (rolled_gear, gear_notes) = ow_host::gear_visuals::roll_starter_gear_loadout(
-        &install.cooked,
-        ow_host::gear_visuals::DEFAULT_GEAR_SEED,
-        ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
-    );
-    let gear_equipped_count = rolled_gear.equipped.len();
-    let gear_backup_count = rolled_gear.backpack.len();
-    let mut inventory_state = ow_host::inventory::InventoryState::with_starter_items(
-        ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
-        starter_backpack_weapons,
-    );
-    inventory_state.apply_rolled_gear(rolled_gear);
-    println!(
-        "starter gear (BaseStartupOnly): {gear_equipped_count} equipped, {gear_backup_count} backup ({} fallback notes)",
-        gear_notes.len(),
-    );
-    println!(
-        "inventory: {} equipped, {}/{} backpack ({} eridium)",
-        play_loadout.as_ref().map_or(0, ow_host::loadout::PlayLoadout::len),
-        inventory_state.used(),
-        inventory_state.capacity(),
-        ow_host::inventory::DEFAULT_STARTING_ERIDIUM,
-    );
+        let (rolled_gear, gear_notes) = ow_host::gear_visuals::roll_starter_gear_loadout(
+            &install.cooked,
+            ow_host::gear_visuals::DEFAULT_GEAR_SEED,
+            ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
+        );
+        let gear_equipped_count = rolled_gear.equipped.len();
+        let gear_backup_count = rolled_gear.backpack.len();
+        let mut inventory_state = ow_host::inventory::InventoryState::with_starter_items(
+            ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
+            starter_backpack_weapons,
+        );
+        inventory_state.apply_rolled_gear(rolled_gear);
+        println!(
+            "starter gear (BaseStartupOnly): {gear_equipped_count} equipped, {gear_backup_count} backup ({} fallback notes)",
+            gear_notes.len(),
+        );
+        println!(
+            "inventory: {} equipped, {}/{} backpack ({} eridium)",
+            play_loadout.as_ref().map_or(0, ow_host::loadout::PlayLoadout::len),
+            inventory_state.used(),
+            inventory_state.capacity(),
+            ow_host::inventory::DEFAULT_STARTING_ERIDIUM,
+        );
+        inventory_state
+    };
     let spawn_location = mover.location;
     let spawn_rotation = mover.view;
     let is_sanctuary_map =
@@ -2469,41 +2628,50 @@ fn play_single_map(
     } else {
         None
     };
-    let extracted_challenges = match ow_assets::challenges::extract_challenges_from_cooked(&install.cooked) {
-        Ok(defs) => {
-            println!(
-                "challenges: extracted {} ChallengeDefinition entries from Startup.upk",
-                defs.len()
-            );
-            defs
-        }
-        Err(e) => {
-            println!(
-                "challenges: Startup.upk challenge extraction unavailable ({e}); using empty fallback"
-            );
-            Vec::new()
+    let extracted_challenges = if fast_menu_mode {
+        Vec::new()
+    } else {
+        match ow_assets::challenges::extract_challenges_from_cooked(&install.cooked) {
+            Ok(defs) => {
+                println!(
+                    "challenges: extracted {} ChallengeDefinition entries from Startup.upk",
+                    defs.len()
+                );
+                defs
+            }
+            Err(e) => {
+                println!(
+                    "challenges: Startup.upk challenge extraction unavailable ({e}); using empty fallback"
+                );
+                Vec::new()
+            }
         }
     };
-    let mut travel_destinations =
-        ow_host::fast_travel_station::discover_installed_travel_destinations_sorted(&install.cooked);
-    let current_map_stem = map
-        .strip_suffix("_P")
-        .or_else(|| map.strip_suffix("_p"))
-        .unwrap_or(&map);
-    for dest in &mut travel_destinations {
-        let pkg_stem = dest
-            .map_package_name
+    let travel_destinations = if fast_menu_mode {
+        Vec::new()
+    } else {
+        let mut travel_destinations =
+            ow_host::fast_travel_station::discover_installed_travel_destinations_sorted(&install.cooked);
+        let current_map_stem = map
             .strip_suffix("_P")
-            .or_else(|| dest.map_package_name.strip_suffix("_p"))
-            .unwrap_or(&dest.map_package_name);
-        dest.is_current_map = dest.map_package_name.eq_ignore_ascii_case(&map)
-            || pkg_stem.eq_ignore_ascii_case(current_map_stem)
-            || dest.station_id.eq_ignore_ascii_case(current_map_stem);
-    }
-    println!(
-        "fast travel: discovered {} installed destination(s) for {map}",
-        travel_destinations.len()
-    );
+            .or_else(|| map.strip_suffix("_p"))
+            .unwrap_or(&map);
+        for dest in &mut travel_destinations {
+            let pkg_stem = dest
+                .map_package_name
+                .strip_suffix("_P")
+                .or_else(|| dest.map_package_name.strip_suffix("_p"))
+                .unwrap_or(&dest.map_package_name);
+            dest.is_current_map = dest.map_package_name.eq_ignore_ascii_case(&map)
+                || pkg_stem.eq_ignore_ascii_case(current_map_stem)
+                || dest.station_id.eq_ignore_ascii_case(current_map_stem);
+        }
+        println!(
+            "fast travel: discovered {} installed destination(s) for {map}",
+            travel_destinations.len()
+        );
+        travel_destinations
+    };
     let saved_summary = carryover_save.map(|s| {
         format!(
             "LV {} {} - {}",
@@ -2612,7 +2780,9 @@ fn play_single_map(
             sim.import_host_save(save);
         }
     }
-    if let Some(prewarm_view) = sim.build_prewarm_inventory_view() {
+    if !fast_menu_mode
+        && let Some(prewarm_view) = sim.build_prewarm_inventory_view()
+    {
         drawer = drawer.with_prewarm_inventory_view(prewarm_view);
     }
     if let Some(script) = script {
@@ -2871,5 +3041,109 @@ fn print_run(report: &app::RunReport, options: RunOptions) -> ExitCode {
             ExitCode::from(1)
         }
         (_, _) => ExitCode::from(1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    fn os_args(items: &[&str]) -> Vec<OsString> {
+        items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn windowed_map_transition_args_handles_unified_boot_gameplay_and_return_to_menumap() {
+        // 1. Unified boot (`--game X --play`, defaulted `save_slot = Some(1)`) -> `Sanctuary_P`:
+        //    adds `--map Sanctuary_P` and `--save-slot 1`, strips `--front-end`, parses cleanly.
+        let to_sanctuary =
+            build_windowed_map_transition_args(os_args(&["--game", "X", "--play", "--size", "1280x720"]), "Sanctuary_P", Some(1));
+        assert!(matches!(
+            args::parse(&to_sanctuary),
+            Ok(Command::Play {
+                ref map,
+                front_end: false,
+                save_slot: Some(1),
+                size: Some((1280, 720)),
+                ..
+            }) if map == "Sanctuary_P"
+        ));
+
+        // 2. Gameplay (`Sanctuary_P --save-slot 1`) -> Pause SAVE & QUIT -> `Menumap`:
+        //    replaces `--map Menumap`, adds `--front-end`, keeps `--save-slot 1` once.
+        let to_menu = build_windowed_map_transition_args(to_sanctuary, "Menumap", Some(1));
+        assert!(matches!(
+            args::parse(&to_menu),
+            Ok(Command::Play {
+                ref map,
+                front_end: true,
+                save_slot: Some(1),
+                size: Some((1280, 720)),
+                ..
+            }) if map == "Menumap"
+        ));
+
+        // 3. `Menumap --front-end --save-slot 1` -> CONTINUE -> `SouthernShelf_P`:
+        //    strips `--front-end`, replaces `--map SouthernShelf_P`, keeps `--save-slot 1` once.
+        let to_shelf = build_windowed_map_transition_args(to_menu, "SouthernShelf_P", Some(1));
+        assert!(matches!(
+            args::parse(&to_shelf),
+            Ok(Command::Play {
+                ref map,
+                front_end: false,
+                save_slot: Some(1),
+                size: Some((1280, 720)),
+                ..
+            }) if map == "SouthernShelf_P"
+        ));
+
+        // 4. Stateless gameplay (`--map Sanctuary_P --play`, `save_slot = None`) -> `Menumap`:
+        //    replaces `--map Menumap`, adds `--front-end`, stays stateless (`save_slot: None`).
+        let stateless_to_menu = build_windowed_map_transition_args(
+            os_args(&["--game", "X", "--map", "Sanctuary_P", "--play", "--play-script", "walk.txt"]),
+            "Menumap",
+            None,
+        );
+        assert!(matches!(
+            args::parse(&stateless_to_menu),
+            Ok(Command::Play {
+                ref map,
+                front_end: true,
+                save_slot: None,
+                script: None,
+                ..
+            }) if map == "Menumap"
+        ));
+    }
+
+    #[test]
+    fn fast_menumap_startup_guard_respects_front_end_and_weapon_overrides() {
+        assert!(should_use_fast_menumap_startup(true, true, true, None, &[]));
+        assert!(!should_use_fast_menumap_startup(false, true, true, None, &[]));
+        assert!(!should_use_fast_menumap_startup(true, false, true, None, &[]));
+        assert!(!should_use_fast_menumap_startup(true, true, false, None, &[]));
+        assert!(!should_use_fast_menumap_startup(
+            true,
+            true,
+            true,
+            Some(Path::new("gun.txt")),
+            &[]
+        ));
+        assert!(!should_use_fast_menumap_startup(
+            true,
+            true,
+            true,
+            None,
+            &["SynthAlpha".to_string()]
+        ));
+    }
+
+    #[test]
+    fn gpu_texture_class_check_is_ascii_case_insensitive() {
+        assert!(is_supported_gpu_texture_class("Engine.Texture2D"));
+        assert!(is_supported_gpu_texture_class("engine.texture2d"));
+        assert!(is_supported_gpu_texture_class("ENGINE.TERRAINWEIGHTMAPTEXTURE"));
+        assert!(!is_supported_gpu_texture_class("Engine.TextureRenderTarget2D"));
     }
 }

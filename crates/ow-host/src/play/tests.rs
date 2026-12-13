@@ -7299,3 +7299,58 @@ fn wfg_int_fast_travel_warp_tunnel_ramps_alpha_before_emitting_transition() {
 
     let _ = std::fs::remove_dir_all(&tmp_cooked);
 }
+
+#[test]
+fn unified_boot_pause_save_and_quit_returns_to_menumap_preserving_gameplay_save() {
+    use crate::pause_movie::{FRONT_END_MENU_MAP_NAME, PauseMenuAction};
+
+    // 1. During live gameplay on `Sanctuary_P`, Pause `SAVE & QUIT` (`QuitToDesktop`) exports the
+    //    session save pointing at `Sanctuary_P` (NOT `Menumap`) AND queues a transition back to
+    //    `Menumap` so the player lands on the live 3D Main Menu with `CONTINUE` ready.
+    let bridge = ActionBridge::default();
+    let mut sim = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_action_bridge(bridge.clone())
+        .with_map_name("Sanctuary_P")
+        .with_save_slot(Some(1));
+    sim.set_player_money(7_777);
+    sim.pause_menu.open = true;
+    sim.execute_pause_action(PauseMenuAction::QuitToDesktop);
+    let snap = sim.step(&[], FRAME_60).unwrap();
+    assert!(snap.finished, "Pause SAVE & QUIT must end the current map session cleanly");
+
+    let req = bridge
+        .take_map_transition()
+        .expect("Pause SAVE & QUIT in live gameplay must queue a transition back to Menumap");
+    assert_eq!(req.target_map_name, FRONT_END_MENU_MAP_NAME);
+    assert!(!req.is_same_map);
+    assert_eq!(
+        sim.pending_map_transition().map(|r| r.target_map_name.as_str()),
+        Some(FRONT_END_MENU_MAP_NAME)
+    );
+
+    let saved = bridge
+        .take_session_save()
+        .expect("Pause SAVE & QUIT must export PlayerSaveGame to ActionBridge");
+    assert_eq!(saved.save_slot_id, 1);
+    assert_eq!(saved.wallet.money, 7_777);
+    assert_eq!(
+        saved.world.last_map_name, "Sanctuary_P",
+        "exported save must keep gameplay map for CONTINUE, not Menumap"
+    );
+
+    // 2. If `QuitToDesktop` fires while already on `Menumap`, it must NOT loop back to `Menumap`.
+    let bridge_menu = ActionBridge::default();
+    let mut sim_menu =
+        PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+            .with_action_bridge(bridge_menu.clone())
+            .with_map_name(FRONT_END_MENU_MAP_NAME);
+    sim_menu.pause_menu.open = true;
+    sim_menu.execute_pause_action(PauseMenuAction::QuitToDesktop);
+    let snap_menu = sim_menu.step(&[], FRAME_60).unwrap();
+    assert!(snap_menu.finished);
+    assert!(
+        bridge_menu.take_map_transition().is_none(),
+        "QuitToDesktop while already on Menumap must not queue a Menumap loopback"
+    );
+    assert!(sim_menu.pending_map_transition().is_none());
+}

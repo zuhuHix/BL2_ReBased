@@ -15,6 +15,10 @@
 //! - `--map NAME` (with `--window` or `--frames`, lane H2): loads that map's scene from the install and draws it from
 //!   its player start; `--size WxH` asks for a window of that many physical pixels, `--screenshot PATH` writes a PNG
 //!   of an early frame.
+//! - `ow-host --game <install> --play` (lane UNIFIED-BOOT; **UNVERIFIED**): unified real-BL2 default boot
+//!   into `Menumap` with `--front-end` active and `--save-slot 1` (when `--map`, `--front-end`, `--save-slot`,
+//!   `--play-script`, and `--screenshot` are omitted), so `CONTINUE` lights up automatically whenever
+//!   `local/saves/slot_1.owsv` exists and `NEW GAME` starts fresh in `Sanctuary_P`.
 //! - `ow-host --game <install> --map NAME --play` (lane H4-PLAY): walks the map as the pawn in the window, first
 //!   person, from its player start: WASD, the mouse, space to jump, Escape to let go of the cursor (a click takes it
 //!   again), F1 for the fly camera. Runs until the window is closed. `--play-script FILE` drives the pawn from a
@@ -47,6 +51,11 @@
 
 use std::ffi::OsString;
 use std::path::PathBuf;
+
+/// Default OWSV v1 save slot used by unified `ow-host --game <BL2> --play` boot when `--map`,
+/// `--front-end`, `--save-slot`, `--play-script`, and `--screenshot` are omitted (lane UNIFIED-BOOT,
+/// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+pub const DEFAULT_UNIFIED_SAVE_SLOT: u32 = 1;
 
 pub const USAGE: &str = "usage: ow-host --game <Borderlands 2 install folder> [--window | --frames N [--time-limit S]] [--no-vsync]\n       \
                          [--map NAME [--size WxH] [--screenshot PATH]]\n       \
@@ -383,7 +392,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
     if !slice_gate && (cooked.is_some() || windowed || past_errors) {
         return Err("--cooked, --windowed and --past-errors need --slice-gate".into());
     }
-    let implicit_front_end_map = play && front_end && map.is_none();
+    let implicit_front_end_map = play && map.is_none();
     if map.is_none()
         && !implicit_front_end_map
         && (screenshot.is_some() || (size.is_some() && !slice_gate))
@@ -458,12 +467,15 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
         return Ok(Command::Walk { game });
     }
     if play || play_script.is_some() {
+        let unified_default_boot = play && map.is_none() && !front_end;
+        let effective_front_end = front_end || (play && map.is_none());
+        let effective_save_slot = save_slot.or_else(|| {
+            (unified_default_boot && play_script.is_none() && screenshot.is_none())
+                .then_some(DEFAULT_UNIFIED_SAVE_SLOT)
+        });
         let map = map
-            .or_else(|| {
-                (play && front_end)
-                    .then(|| crate::pause_movie::FRONT_END_MENU_MAP_NAME.to_string())
-            })
-            .ok_or("--play and --play-script need --map")?;
+            .or_else(|| play.then(|| crate::pause_movie::FRONT_END_MENU_MAP_NAME.to_string()))
+            .ok_or("--play-script without --play needs --map")?;
         if window || frames.is_some() || time_limit.is_some() {
             return Err("--play runs until it is closed or its script ends: no --window, --frames or --time-limit".into());
         }
@@ -484,8 +496,8 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
                 ui_swfs,
                 no_ui,
                 fov_deg: fov_deg.unwrap_or(crate::play::PLAY_DEFAULT_FOV_DEG),
-                save_slot,
-                front_end,
+                save_slot: effective_save_slot,
+                front_end: effective_front_end,
             });
         }
         if no_vsync || size.is_some() || screenshot.is_some() {
@@ -838,8 +850,7 @@ mod tests {
             assert!(p(bad).is_err(), "{bad:?} was accepted");
         }
         for bad in [
-            &["--game", "X", "--play"][..],
-            &["--game", "X", "--play-script", "w.txt"],
+            &["--game", "X", "--play-script", "w.txt"][..],
             &["--game", "X", "--map", "S", "--play", "--window"],
             &["--game", "X", "--map", "S", "--play", "--frames", "60"],
             &["--game", "X", "--map", "S", "--play", "--play"],
@@ -942,9 +953,73 @@ mod tests {
         ));
         assert!(matches!(
             p(&["--game", "X", "--map", "Sanctuary_P", "--play", "--front-end"]),
-            Ok(Command::Play { ref map, front_end: true, .. }) if map == "Sanctuary_P"
+            Ok(Command::Play { ref map, front_end: true, save_slot: None, .. }) if map == "Sanctuary_P"
         ));
-        assert!(p(&["--game", "X", "--play"]).is_err());
+    }
+
+    #[test]
+    fn unified_default_play_boots_menumap_front_end_with_slot_one_and_preserves_explicit_map() {
+        // Unified default boot (`ow-host --game <BL2> --play`): Menumap + front_end + save_slot 1.
+        assert_eq!(
+            p(&["--game", "X", "--play"]),
+            Ok(Command::Play {
+                game: "X".into(),
+                map: crate::pause_movie::FRONT_END_MENU_MAP_NAME.into(),
+                script: None,
+                vsync: true,
+                size: None,
+                screenshot: None,
+                weapon: None,
+                roll_guns: Vec::new(),
+                arms: None,
+                pawns: Vec::new(),
+                world: true,
+                world_pawns: Vec::new(),
+                ui_swfs: Vec::new(),
+                no_ui: false,
+                fov_deg: crate::play::PLAY_DEFAULT_FOV_DEG,
+                save_slot: Some(DEFAULT_UNIFIED_SAVE_SLOT),
+                front_end: true,
+            })
+        );
+        // Optional window/render flags work without `--map` on unified boot.
+        assert!(matches!(
+            p(&["--game", "X", "--play", "--size", "1280x720", "--no-vsync", "--fov", "105"]),
+            Ok(Command::Play {
+                ref map,
+                vsync: false,
+                size: Some((1280, 720)),
+                fov_deg,
+                save_slot: Some(1),
+                front_end: true,
+                ..
+            }) if map == crate::pause_movie::FRONT_END_MENU_MAP_NAME && (fov_deg - 105.0).abs() < 1e-12
+        ));
+        // Explicit `--save-slot` overrides the default slot 1.
+        assert!(matches!(
+            p(&["--game", "X", "--play", "--save-slot", "4"]),
+            Ok(Command::Play { ref map, save_slot: Some(4), front_end: true, .. })
+                if map == crate::pause_movie::FRONT_END_MENU_MAP_NAME
+        ));
+        // Automated `--screenshot` / `--play-script` runs stay stateless (no default slot 1).
+        assert!(matches!(
+            p(&["--game", "X", "--play", "--size", "1280x720", "--screenshot", "menu.png"]),
+            Ok(Command::Play { ref map, save_slot: None, front_end: true, screenshot: Some(_), .. })
+                if map == crate::pause_movie::FRONT_END_MENU_MAP_NAME
+        ));
+        assert!(matches!(
+            p(&["--game", "X", "--play", "--play-script", "w.txt"]),
+            Ok(Command::Play { ref map, save_slot: None, front_end: true, script: Some(_), .. })
+                if map == crate::pause_movie::FRONT_END_MENU_MAP_NAME
+        ));
+        // Explicit `--map` stays 100% backwards-compatible: `front_end = false`, `save_slot = None`.
+        assert!(matches!(
+            p(&["--game", "X", "--map", "Sanctuary_P", "--play"]),
+            Ok(Command::Play { ref map, save_slot: None, front_end: false, .. })
+                if map == "Sanctuary_P"
+        ));
+        // Headless `--play-script` without `--play` still requires `--map`.
+        assert!(p(&["--game", "X", "--play-script", "w.txt"]).is_err());
     }
 
     #[test]
