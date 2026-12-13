@@ -2023,6 +2023,314 @@ fn populate_weapon_card_fields(slot: &mut LoadoutSlot, data: &RollData, recipe: 
     }
 }
 
+/// Reusable `BaseStartupOnly` weapon rolling session sharing one `Startup.upk` census, [`RollData`], [`Registry`],
+/// [`PackageCache`], and [`WeaponEvaluator`] across starter loadout rolls, loot/backpack weapon pool rolls, and vendor
+/// weapon evaluation so `Startup.upk` and `CookedPCConsole` are scanned once instead of once per call (lane
+/// PERF-FAST-LOAD-RAM, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host policy).
+pub struct WeaponRollSession {
+    cooked: PathBuf,
+    census_input: Option<CensusInput>,
+    census_empty: bool,
+    part_holders: DetMap<String, (PathBuf, i32)>,
+    loaded_packages: PackageCache,
+    init_notes: Vec<String>,
+    roll_data: Option<RollData>,
+    reg: Option<Registry>,
+    by_family: DetMap<WeaponFamily, Vec<String>>,
+    evaluator: Option<WeaponEvaluator>,
+    sys: Option<AttributeSystem>,
+    attr_world: RollAttrWorld,
+}
+
+impl WeaponRollSession {
+    /// Opens a single `BaseStartupOnly` weapon-rolling session over `cooked_or_install`.
+    pub fn open(cooked_or_install: &Path) -> Self {
+        let (cooked, _) = resolve_cooked_and_content_root(cooked_or_install);
+        let (census_input, loaded_packages, init_notes) =
+            build_weapon_census_with_packages(cooked_or_install, WeaponRegistryScope::BaseStartupOnly);
+        let census_empty = census_input.paths.is_empty();
+        let part_holders = build_holder_index(&census_input);
+        let roll_data = RollData::new(&census_input).ok();
+        // Share a single DefStore/Vm/World evaluator across all starter, pool, and vendor weapon rolls.
+        let evaluator = WeaponEvaluator::open(&cooked).ok();
+        let sys = AttributeSystem::standard().ok();
+        Self {
+            cooked,
+            census_input: Some(census_input),
+            census_empty,
+            part_holders,
+            loaded_packages,
+            init_notes,
+            roll_data,
+            reg: None,
+            by_family: DetMap::new(),
+            evaluator,
+            sys,
+            attr_world: RollAttrWorld::new(),
+        }
+    }
+
+    fn ensure_registry(&mut self) -> bool {
+        if self.reg.is_some() {
+            return true;
+        }
+        if self.census_empty {
+            return false;
+        }
+        let Some(census_input) = self.census_input.take() else {
+            return false;
+        };
+        let reg = build_from_census(census_input, &python_path_text(&self.cooked.to_string_lossy()));
+        self.by_family = weapon_balances_by_family(&reg, self.roll_data.as_ref());
+        self.reg = Some(reg);
+        true
+    }
+
+    /// Borrows the session's shared [`WeaponEvaluator`] so sibling systems (such as vendor stock rolling) can
+    /// evaluate weapon stats without opening another `DefStore` over `CookedPCConsole`.
+    pub fn evaluator_mut(&mut self) -> &mut Option<WeaponEvaluator> {
+        &mut self.evaluator
+    }
+
+    /// Consumes this session, immediately releasing `Startup.upk`'s `RollData`, `Registry`, and `PackageCache`
+    /// while returning the warm [`WeaponEvaluator`] for downstream reuse (lane PERF-FAST-LOAD-RAM).
+    pub fn into_evaluator(self) -> Option<WeaponEvaluator> {
+        self.evaluator
+    }
+
+    /// Rolls Maya's starter weapon loadout reusing this session's loaded `Startup.upk` registry and evaluator.
+    /// Produces the exact same deterministic slots and notes as [`roll_starter_loadout_with_report`].
+    pub fn roll_starter_with_report(
+        &mut self,
+        config: &LoadoutConfig,
+        weapon_override: Option<&WeaponSpec>,
+    ) -> (PlayLoadout, Vec<String>) {
+        let mut notes = self.init_notes.clone();
+        let max_slots = config.max_slots.clamp(1, MAX_LOADOUT_SLOTS);
+        let level_i32 = i32::try_from(config.level).unwrap_or(DEFAULT_LOADOUT_LEVEL as i32).clamp(1, 80);
+
+        let mut slots: Vec<LoadoutSlot> = Vec::with_capacity(max_slots);
+        let mut used_families: DetSet<WeaponFamily> = DetSet::new();
+
+        // Optional --weapon FILE override occupies slot 0.
+        if let Some(override_spec) = weapon_override {
+            match build_override_slot(
+                &mut self.evaluator,
+                override_spec,
+                self.roll_data.as_ref(),
+                &self.part_holders,
+                &mut self.loaded_packages,
+            ) {
+                Some(slot) => {
+                    used_families.insert(slot.weapon_type);
+                    slots.push(slot);
+                }
+                None => {
+                    notes.push(format!(
+                        "weapon override {} could not be evaluated; continuing with rolled slots",
+                        override_spec.definition
+                    ));
+                }
+            }
+        }
+
+        if slots.len() >= max_slots {
+            return (PlayLoadout::new(slots), notes);
+        }
+
+        if self.roll_data.is_none() {
+            notes.push("could not initialize RollData from cooked packages".to_string());
+            return (PlayLoadout::new(slots), notes);
+        }
+
+        if self.census_empty {
+            notes.push(format!("no .upk weapon exports found under {}", self.cooked.display()));
+            return (PlayLoadout::new(slots), notes);
+        }
+
+        if !self.ensure_registry() {
+            notes.push(format!("no .upk weapon exports found under {}", self.cooked.display()));
+            return (PlayLoadout::new(slots), notes);
+        }
+
+        let Ok(snap) = balance_snapshot(level_i32) else {
+            notes.push(format!("invalid balance snapshot for level {level_i32}"));
+            return (PlayLoadout::new(slots), notes);
+        };
+        let Some(sys) = self.sys.as_ref() else {
+            notes.push("could not initialize AttributeSystem".to_string());
+            return (PlayLoadout::new(slots), notes);
+        };
+        let Some(data) = self.roll_data.as_ref() else {
+            notes.push("could not initialize RollData from cooked packages".to_string());
+            return (PlayLoadout::new(slots), notes);
+        };
+        let Some(reg) = self.reg.as_ref() else {
+            return (PlayLoadout::new(slots), notes);
+        };
+
+        // Build target family list: configured families not yet filled, then remaining families as fallback.
+        let mut target_families: Vec<WeaponFamily> = config
+            .families
+            .iter()
+            .copied()
+            .filter(|f| !used_families.contains(f))
+            .collect();
+        for extra in WeaponFamily::ALL {
+            if !used_families.contains(&extra) && !target_families.contains(&extra) {
+                target_families.push(extra);
+            }
+        }
+
+        for family in target_families {
+            if slots.len() >= max_slots {
+                break;
+            }
+            let Some(candidates) = self.by_family.get(&family) else {
+                continue;
+            };
+            if candidates.is_empty() {
+                continue;
+            }
+
+            let slot_idx = slots.len();
+            let start = (mix_u64(config.seed ^ (slot_idx as u64).wrapping_mul(0x9E37_79B9)) as usize)
+                % candidates.len();
+            let max_attempts = candidates.len().min(12);
+            let mut rolled_slot: Option<LoadoutSlot> = None;
+
+            for attempt in 0..max_attempts {
+                let bal_path = &candidates[(start + attempt) % candidates.len()];
+                let Ok(obj_path) = ObjectPath::parse(bal_path) else {
+                    continue;
+                };
+                let seed_u32 = slot_seed(config.seed, slot_idx, attempt);
+                let mut rng = CrtRand::new(seed_u32);
+                let mut rw = RollWorld::new(&mut self.attr_world, &mut rng, false);
+                let mut cx = RollCx::new(&snap, EvalCx::new(&mut rw), sys, data, ParityMode::Reference);
+                let rolled = match roll(reg, &obj_path, &mut cx) {
+                    Ok(RollResult::Item(item)) if item.kind == "weapon" => *item,
+                    _ => continue,
+                };
+
+                let Ok(mut slot) = build_rolled_slot(
+                    rolled,
+                    data,
+                    &mut self.evaluator,
+                    &self.part_holders,
+                    &mut self.loaded_packages,
+                ) else {
+                    continue;
+                };
+                slot.weapon_type = family;
+                rolled_slot = Some(slot);
+                break;
+            }
+
+            if let Some(slot) = rolled_slot {
+                used_families.insert(family);
+                slots.push(slot);
+            } else {
+                notes.push(format!("no rollable {} weapon found at level {level_i32}", family.label()));
+            }
+        }
+
+        (PlayLoadout::new(slots), notes)
+    }
+
+    /// Rolls a deterministic batch of `count` weapons reusing this session's loaded `Startup.upk` registry and
+    /// evaluator. Produces the exact same weapons as [`roll_weapon_pool`].
+    pub fn roll_pool(
+        &mut self,
+        seed: u64,
+        level: u32,
+        count: usize,
+        preferred_balances: &[String],
+    ) -> Vec<LoadoutSlot> {
+        if count == 0 || self.census_empty || !self.ensure_registry() {
+            return Vec::new();
+        }
+        let level_i32 = i32::try_from(level.clamp(1, 80)).unwrap_or(DEFAULT_LOADOUT_LEVEL as i32);
+        let Ok(snap) = balance_snapshot(level_i32) else {
+            return Vec::new();
+        };
+        let (Some(data), Some(reg), Some(sys)) = (self.roll_data.as_ref(), self.reg.as_ref(), self.sys.as_ref()) else {
+            return Vec::new();
+        };
+
+        let mut out = Vec::with_capacity(count);
+        for idx in 0..count {
+            let mut rolled_slot: Option<LoadoutSlot> = None;
+            let candidates: Vec<&str> = if !preferred_balances.is_empty() {
+                let start = (mix_u64(seed ^ (idx as u64).wrapping_mul(0x9E37_79B9)) as usize)
+                    % preferred_balances.len();
+                (0..preferred_balances.len().min(12))
+                    .map(|a| preferred_balances[(start + a) % preferred_balances.len()].as_str())
+                    .collect()
+            } else {
+                let fam = WeaponFamily::ALL[idx % WeaponFamily::ALL.len()];
+                match self.by_family.get(&fam) {
+                    Some(list) if !list.is_empty() => {
+                        let start = (mix_u64(seed ^ (idx as u64).wrapping_mul(0x9E37_79B9)) as usize)
+                            % list.len();
+                        (0..list.len().min(12))
+                            .map(|a| list[(start + a) % list.len()].as_str())
+                            .collect()
+                    }
+                    _ => Vec::new(),
+                }
+            };
+
+            for (attempt, bal_path) in candidates.iter().enumerate() {
+                let Ok(obj_path) = ObjectPath::parse(bal_path) else {
+                    continue;
+                };
+                let seed_u32 = slot_seed(seed, idx, attempt);
+                let mut rng = CrtRand::new(seed_u32);
+                let mut rw = RollWorld::new(&mut self.attr_world, &mut rng, false);
+                let mut cx = RollCx::new(&snap, EvalCx::new(&mut rw), sys, data, ParityMode::Reference);
+                let rolled = match roll(reg, &obj_path, &mut cx) {
+                    Ok(RollResult::Item(item)) if item.kind == "weapon" => *item,
+                    _ => continue,
+                };
+                if let Ok(slot) = build_rolled_slot(
+                    rolled,
+                    data,
+                    &mut self.evaluator,
+                    &self.part_holders,
+                    &mut self.loaded_packages,
+                ) {
+                    rolled_slot = Some(slot);
+                    break;
+                }
+            }
+            if let Some(slot) = rolled_slot {
+                out.push(slot);
+            }
+        }
+        out
+    }
+}
+
+/// Rolls both Maya's starter weapon loadout and a secondary weapon pool (e.g. loot chests / vendor fallback) in a
+/// single `Startup.upk` + [`WeaponEvaluator`] pass, returning the exact same outputs as calling
+/// [`roll_starter_loadout_with_report`] followed by [`roll_weapon_pool`] (lane PERF-FAST-LOAD-RAM, AI-assisted
+/// (Antigravity / Gemini 4 Neon); **UNVERIFIED** host policy).
+pub fn roll_starter_and_pool(
+    cooked_or_install: &Path,
+    config: &LoadoutConfig,
+    weapon_override: Option<&WeaponSpec>,
+    pool_seed: u64,
+    pool_level: u32,
+    pool_count: usize,
+    preferred_balances: &[String],
+) -> (PlayLoadout, Vec<String>, Vec<LoadoutSlot>) {
+    let mut session = WeaponRollSession::open(cooked_or_install);
+    let (loadout, notes) = session.roll_starter_with_report(config, weapon_override);
+    let pool = session.roll_pool(pool_seed, pool_level, pool_count, preferred_balances);
+    (loadout, notes, pool)
+}
+
 /// Rolls Maya's starter 4-slot weapon loadout from the player's installed cooked `.upk` packages using `ow-items`
 /// and [`crate::weapon::evaluate`], returning both the [`PlayLoadout`] and non-fatal diagnostic notes.
 ///
@@ -2036,129 +2344,8 @@ pub fn roll_starter_loadout_with_report(
     config: &LoadoutConfig,
     weapon_override: Option<&WeaponSpec>,
 ) -> (PlayLoadout, Vec<String>) {
-    let (cooked, _) = resolve_cooked_and_content_root(cooked_or_install);
-    let (census_input, mut loaded_packages, mut notes) =
-        build_weapon_census_with_packages(cooked_or_install, WeaponRegistryScope::BaseStartupOnly);
-    let part_holders = build_holder_index(&census_input);
-    let max_slots = config.max_slots.clamp(1, MAX_LOADOUT_SLOTS);
-    let level_i32 = i32::try_from(config.level).unwrap_or(DEFAULT_LOADOUT_LEVEL as i32).clamp(1, 80);
-
-    let roll_data = RollData::new(&census_input).ok();
-    // Share a single DefStore/Vm/World evaluator across all starter slots to avoid re-scanning cooked packages per slot.
-    let mut evaluator = WeaponEvaluator::open(&cooked).ok();
-    let mut slots: Vec<LoadoutSlot> = Vec::with_capacity(max_slots);
-    let mut used_families: DetSet<WeaponFamily> = DetSet::new();
-
-    // Optional --weapon FILE override occupies slot 0.
-    if let Some(override_spec) = weapon_override {
-        match build_override_slot(
-            &mut evaluator,
-            override_spec,
-            roll_data.as_ref(),
-            &part_holders,
-            &mut loaded_packages,
-        ) {
-            Some(slot) => {
-                used_families.insert(slot.weapon_type);
-                slots.push(slot);
-            }
-            None => {
-                notes.push(format!(
-                    "weapon override {} could not be evaluated; continuing with rolled slots",
-                    override_spec.definition
-                ));
-            }
-        }
-    }
-
-    if slots.len() >= max_slots {
-        return (PlayLoadout::new(slots), notes);
-    }
-
-    let Some(data) = roll_data else {
-        notes.push("could not initialize RollData from cooked packages".to_string());
-        return (PlayLoadout::new(slots), notes);
-    };
-
-    if census_input.paths.is_empty() {
-        notes.push(format!("no .upk weapon exports found under {}", cooked.display()));
-        return (PlayLoadout::new(slots), notes);
-    }
-
-    let reg = build_from_census(census_input, &python_path_text(&cooked.to_string_lossy()));
-    let by_family = weapon_balances_by_family(&reg, Some(&data));
-    let Ok(snap) = balance_snapshot(level_i32) else {
-        notes.push(format!("invalid balance snapshot for level {level_i32}"));
-        return (PlayLoadout::new(slots), notes);
-    };
-    let Ok(sys) = AttributeSystem::standard() else {
-        notes.push("could not initialize AttributeSystem".to_string());
-        return (PlayLoadout::new(slots), notes);
-    };
-    let mut attr_world = RollAttrWorld::new();
-
-    // Build target family list: configured families not yet filled, then remaining families as fallback.
-    let mut target_families: Vec<WeaponFamily> = config
-        .families
-        .iter()
-        .copied()
-        .filter(|f| !used_families.contains(f))
-        .collect();
-    for extra in WeaponFamily::ALL {
-        if !used_families.contains(&extra) && !target_families.contains(&extra) {
-            target_families.push(extra);
-        }
-    }
-
-    for family in target_families {
-        if slots.len() >= max_slots {
-            break;
-        }
-        let Some(candidates) = by_family.get(&family) else {
-            continue;
-        };
-        if candidates.is_empty() {
-            continue;
-        }
-
-        let slot_idx = slots.len();
-        let start = (mix_u64(config.seed ^ (slot_idx as u64).wrapping_mul(0x9E37_79B9)) as usize)
-            % candidates.len();
-        let max_attempts = candidates.len().min(12);
-        let mut rolled_slot: Option<LoadoutSlot> = None;
-
-        for attempt in 0..max_attempts {
-            let bal_path = &candidates[(start + attempt) % candidates.len()];
-            let Ok(obj_path) = ObjectPath::parse(bal_path) else {
-                continue;
-            };
-            let seed_u32 = slot_seed(config.seed, slot_idx, attempt);
-            let mut rng = CrtRand::new(seed_u32);
-            let mut rw = RollWorld::new(&mut attr_world, &mut rng, false);
-            let mut cx = RollCx::new(&snap, EvalCx::new(&mut rw), &sys, &data, ParityMode::Reference);
-            let rolled = match roll(&reg, &obj_path, &mut cx) {
-                Ok(RollResult::Item(item)) if item.kind == "weapon" => *item,
-                _ => continue,
-            };
-
-            let Ok(mut slot) = build_rolled_slot(rolled, &data, &mut evaluator, &part_holders, &mut loaded_packages)
-            else {
-                continue;
-            };
-            slot.weapon_type = family;
-            rolled_slot = Some(slot);
-            break;
-        }
-
-        if let Some(slot) = rolled_slot {
-            used_families.insert(family);
-            slots.push(slot);
-        } else {
-            notes.push(format!("no rollable {} weapon found at level {level_i32}", family.label()));
-        }
-    }
-
-    (PlayLoadout::new(slots), notes)
+    let mut session = WeaponRollSession::open(cooked_or_install);
+    session.roll_starter_with_report(config, weapon_override)
 }
 
 /// Convenience entry point for rolling Maya's 4-slot starter loadout with deterministic `seed`, target `level`, and
@@ -2190,73 +2377,8 @@ pub fn roll_weapon_pool(
     if count == 0 {
         return Vec::new();
     }
-    let (cooked, _) = resolve_cooked_and_content_root(cooked_or_install);
-    let (census_input, mut loaded_packages, _) =
-        build_weapon_census_with_packages(cooked_or_install, WeaponRegistryScope::BaseStartupOnly);
-    if census_input.paths.is_empty() {
-        return Vec::new();
-    }
-    let part_holders = build_holder_index(&census_input);
-    let Ok(data) = RollData::new(&census_input) else {
-        return Vec::new();
-    };
-    let mut evaluator = WeaponEvaluator::open(&cooked).ok();
-    let reg = build_from_census(census_input, &python_path_text(&cooked.to_string_lossy()));
-    let by_family = weapon_balances_by_family(&reg, Some(&data));
-    let level_i32 = i32::try_from(level.clamp(1, 80)).unwrap_or(DEFAULT_LOADOUT_LEVEL as i32);
-    let Ok(snap) = balance_snapshot(level_i32) else {
-        return Vec::new();
-    };
-    let Ok(sys) = AttributeSystem::standard() else {
-        return Vec::new();
-    };
-    let mut attr_world = RollAttrWorld::new();
-
-    let mut out = Vec::with_capacity(count);
-    for idx in 0..count {
-        let mut rolled_slot: Option<LoadoutSlot> = None;
-        let candidates: Vec<&str> = if !preferred_balances.is_empty() {
-            let start = (mix_u64(seed ^ (idx as u64).wrapping_mul(0x9E37_79B9)) as usize)
-                % preferred_balances.len();
-            (0..preferred_balances.len().min(12))
-                .map(|a| preferred_balances[(start + a) % preferred_balances.len()].as_str())
-                .collect()
-        } else {
-            let fam = WeaponFamily::ALL[idx % WeaponFamily::ALL.len()];
-            match by_family.get(&fam) {
-                Some(list) if !list.is_empty() => {
-                    let start = (mix_u64(seed ^ (idx as u64).wrapping_mul(0x9E37_79B9)) as usize)
-                        % list.len();
-                    (0..list.len().min(12))
-                        .map(|a| list[(start + a) % list.len()].as_str())
-                        .collect()
-                }
-                _ => Vec::new(),
-            }
-        };
-
-        for (attempt, bal_path) in candidates.iter().enumerate() {
-            let Ok(obj_path) = ObjectPath::parse(bal_path) else {
-                continue;
-            };
-            let seed_u32 = slot_seed(seed, idx, attempt);
-            let mut rng = CrtRand::new(seed_u32);
-            let mut rw = RollWorld::new(&mut attr_world, &mut rng, false);
-            let mut cx = RollCx::new(&snap, EvalCx::new(&mut rw), &sys, &data, ParityMode::Reference);
-            let rolled = match roll(&reg, &obj_path, &mut cx) {
-                Ok(RollResult::Item(item)) if item.kind == "weapon" => *item,
-                _ => continue,
-            };
-            if let Ok(slot) = build_rolled_slot(rolled, &data, &mut evaluator, &part_holders, &mut loaded_packages) {
-                rolled_slot = Some(slot);
-                break;
-            }
-        }
-        if let Some(slot) = rolled_slot {
-            out.push(slot);
-        }
-    }
-    out
+    let mut session = WeaponRollSession::open(cooked_or_install);
+    session.roll_pool(seed, level, count, preferred_balances)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -5104,5 +5226,22 @@ mod equipped_gear_and_badass_rank_tests {
         };
         assert_eq!(eval_roid_melee_bonus(f32::NAN, &nan_roid), 0.0);
         assert_eq!(eval_roid_melee_bonus(0.0, &nan_roid), 0.0);
+    }
+
+    #[test]
+    fn weapon_roll_session_and_roll_starter_and_pool_handle_empty_dir_consistently() {
+        let dir = std::env::temp_dir().join(format!(
+            "ow_loadout_session_empty_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let cfg = LoadoutConfig::default();
+        let (sep_lo, sep_notes) = roll_starter_loadout_with_report(&dir, &cfg, None);
+        let sep_pool = roll_weapon_pool(&dir, 0x1234, 8, 4, &[]);
+        let (comb_lo, comb_notes, comb_pool) = roll_starter_and_pool(&dir, &cfg, None, 0x1234, 8, 4, &[]);
+        assert_eq!(comb_lo.slots.len(), sep_lo.slots.len());
+        assert_eq!(comb_notes, sep_notes);
+        assert_eq!(comb_pool.len(), sep_pool.len());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
