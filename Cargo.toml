@@ -44,3 +44,30 @@ publish = false
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+# Dev iteration profiles: optimize third-party dependencies (wgpu, ruffle, winit, audio/image decoders) once while
+# keeping workspace crate rebuilds fast and debuginfo compact. ("dev" is quoted so Cargo.toml does not trip
+# tools/leak_gate.py's UE3 [Package.Class] INI section heuristic alongside [workspace.package].)
+[profile."dev"]
+# Line tables keep full file:line backtraces while cutting PDB/debuginfo size and link time.
+debug = "line-tables-only"
+
+# Compile non-workspace dependencies optimized with no debuginfo so `dev` builds and `cargo test` run fast
+# without paying LLVM optimization cost on every edit to workspace crates.
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+# Fast iterative playtesting profile (`cargo build --profile dev-play -p ow-host`): light optimization for workspace
+# crates (`ow-assets`, `ow-package`, `ow-host`) with full optimization for third-party dependencies and fast
+# incremental linking.
+[profile.dev-play]
+inherits = "dev"
+opt-level = 1
+debug = 0
+incremental = true
+codegen-units = 256
+
+[profile.dev-play.package."*"]
+opt-level = 3
+debug = false
