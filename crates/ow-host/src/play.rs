@@ -6399,7 +6399,7 @@ impl PlayWorld {
         let Some(slot) = self.loadout.as_ref().and_then(PlayLoadout::active_slot) else {
             return infer_weapon_optic_kind(self.active_weapon_family(), None);
         };
-        if matches!(slot.weapon_type, WeaponFamily::SniperRifle | WeaponFamily::Launcher) {
+        if matches!(slot.weapon_type, WeaponFamily::SniperRifle) {
             return WeaponOpticKind::MagnifyingScope;
         }
         let is_sight_hint = |name: &str| {
@@ -11836,11 +11836,11 @@ impl RerezMayaRenderer {
         self.ready_to_draw = true;
     }
 
-    /// Skins Maya's 3rd-person body + head at a `PlayerStandIn` capsule center `feet_pos` (subtracting
-    /// Maya's 80 UU capsule half-height so her boots ground cleanly on the Pandora dirt) facing
-    /// `rotation.yaw` under natural scene `lighting`, used for the live `Menumap.upk` Front-End
-    /// podium (`PlayerStandIn`; lane WE-INT / WE3 / WE-POLISH; AI-assisted (Antigravity / Gemini 4
-    /// Neon); **UNVERIFIED** host stand-in).
+    /// Skins Maya's 3rd-person body + head at a `PlayerStandIn` actor location `feet_pos` (subtracting
+    /// the live-confirmed `86.0 UU` `SkeletalMeshComponent.Translation.Z` offset so her boots ground
+    /// cleanly on the Pandora dirt) facing `rotation.yaw` under natural scene `lighting`, used for the
+    /// live `Menumap.upk` Front-End podium (`PlayerStandIn`; lane WE-INT / WE3 / WE-POLISH; AI-assisted
+    /// (Antigravity / Gemini 4 Neon)).
     #[allow(clippy::too_many_arguments)]
     fn prepare_at_feet(
         &mut self,
@@ -17066,18 +17066,46 @@ mod projectile_play_tests {
         assert!((natural.specular_intensity - 0.18).abs() < 1e-6);
         assert!((natural.metallic - 0.06).abs() < 1e-6);
 
-        // UE3 Pawn capsule center sits +80 UU above boots; live `Menumap` `PlayerStandIn_2`
+        // UE3 Pawn capsule center sits +80 UU above boots; live `Menumap` `PlayerStandIn`
         // `SkeletalMeshComponent.Translation.Z` is confirmed at `-86.0 UU` (2026-12-13 real-game probe).
         let grounded = maya_grounded_feet_pos([1000.0, 2000.0, 3080.0]);
         assert_eq!(grounded, [1000.0, 2000.0, 3000.0]);
-        let standin_grounded = maya_standin_feet_pos([27197.645, 3741.776, 24272.836]);
-        assert!((standin_grounded[2] - 24186.836).abs() < 1e-3);
+        let standin_grounded = maya_standin_feet_pos([1000.0, 2000.0, 3086.0]);
+        assert_eq!(standin_grounded, [1000.0, 2000.0, 3000.0]);
 
-        // ADS render projection must NOT clamp zoomed FOVs (< 60 deg) up to MIN_FOV_DEG.
+        // ADS render projection must NOT clamp zoomed FOVs (< 60 deg) up to MIN_FOV_DEG, while still
+        // clamping to `MIN_RENDER_FOV_DEG..=MAX_FOV_DEG` and rejecting non-finite / zero-size inputs.
         assert!(
             vertical_fov_deg_for_render(32.0) < vertical_fov_deg_for_render(60.0) - 10.0,
             "32 deg Sniper ADS must narrow vertical FOV well below 60 deg floor"
         );
+        assert!(
+            (vertical_fov_deg_for_render(1.0) - vertical_fov_deg_for_render(MIN_RENDER_FOV_DEG)).abs()
+                < 1e-12
+        );
+        assert!(
+            (vertical_fov_deg_for_render(175.0) - vertical_fov_deg_for_render(MAX_FOV_DEG)).abs()
+                < 1e-12
+        );
+        assert!(
+            (vertical_fov_deg_for_render(f64::NAN) - vertical_fov_deg_for_render(PLAY_DEFAULT_FOV_DEG))
+                .abs()
+                < 1e-12
+        );
+        assert!(
+            (vertical_fov_deg_for_render(f64::INFINITY)
+                - vertical_fov_deg_for_render(PLAY_DEFAULT_FOV_DEG))
+            .abs()
+                < 1e-12
+        );
+        let synth_view = ViewPose {
+            eye: [0.0, 0.0, 100.0],
+            rotation: Rotator::new(0, 0, 0),
+            fly: false,
+        };
+        assert!(view_projection_fov_render(&synth_view, 1280, 720, NEAR, 32.0).is_some());
+        assert!(view_projection_fov_render(&synth_view, 0, 720, NEAR, 32.0).is_none());
+        assert!(view_projection_fov_render(&synth_view, 1280, 720, NEAR, f64::NAN).is_none());
 
         let renderer = RerezMayaRenderer::new();
         assert!(!renderer.ready_to_draw);

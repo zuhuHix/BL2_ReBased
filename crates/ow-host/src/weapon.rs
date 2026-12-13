@@ -2315,7 +2315,10 @@ pub fn infer_weapon_optic_kind(
         WeaponFamily::Launcher => {
             if let Some(raw) = sight_part_or_title_hint {
                 let lower = raw.trim().to_ascii_lowercase();
-                if lower.contains("torgue") && (lower.contains("sight") || lower.contains("reflex")) {
+                if !lower.contains("scope")
+                    && lower.contains("torgue")
+                    && (lower.contains("sight") || lower.contains("reflex"))
+                {
                     return WeaponOpticKind::ReflexSight;
                 }
             }
@@ -2521,7 +2524,7 @@ impl AdsState {
         self.aiming = aiming;
     }
 
-    /// Advances [`AdsState::blend`] smoothly over `dt` seconds (`0.14 s` in, `0.12 s` out; NaN/Inf-safe).
+    /// Advances [`AdsState::blend`] smoothly over `dt` seconds (`0.20 s` in, `0.20 s` out; NaN/Inf-safe).
     pub fn step(&mut self, dt: f32) {
         let cur = if self.blend.is_finite() { self.blend.clamp(0.0, 1.0) } else { 0.0 };
         if !(dt.is_finite() && dt > 0.0) {

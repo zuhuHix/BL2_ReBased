@@ -4679,7 +4679,7 @@ mod tests {
             }
         }
 
-        // Main: gentle breathing sway around base camera, FOV preserved when >= 220 UU away.
+        // Main: gentle breathing sway around base camera, FOV preserved when >= 160 UU away.
         let (main_loc, _main_rot, main_fov) =
             layout.camera_for_front_end(FrontEndPage::Main, &maya, 2.0);
         assert_eq!(main_fov, 55.0);
