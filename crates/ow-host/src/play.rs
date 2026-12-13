@@ -354,7 +354,9 @@ mod rerez_maya;
 mod vendor_cards;
 mod weapon_profiles;
 
-pub use combat::{ProjectileDamageEvent, ProjectileDamageKind, ProjectileVisualFrame};
+pub use combat::{
+    ProjectileDamageEvent, ProjectileDamageKind, ProjectileVisualFrame, element_vfx_color,
+};
 #[allow(unused_imports)]
 use combat::*;
 pub use drawer::{PlayDrawer, render_projectile_visual_frame};
@@ -369,11 +371,16 @@ pub use inventory_pointer::{
 };
 #[allow(unused_imports)]
 use inventory_pointer::*;
-pub use menus::{apply_status_menu_actions, sync_status_menu_views};
+pub use menus::{
+    INVENTORY_CLOSE_TWEEN_SECS, INVENTORY_DOUBLE_CLICK_MS, INVENTORY_OPEN_TWEEN_SECS,
+    INVENTORY_SWAY_MAX_PITCH_DEG, INVENTORY_SWAY_MAX_YAW_DEG, apply_status_menu_actions,
+    sync_status_menu_views,
+};
 #[allow(unused_imports)]
 use menus::*;
 #[allow(unused_imports)]
 use rerez_maya::*;
+pub use vendor_cards::HOST_PREVIEW_MIN_SKILL_POINTS;
 #[allow(unused_imports)]
 use vendor_cards::*;
 pub use weapon_profiles::{
