@@ -1,0 +1,3146 @@
+//! Windowed `PlayDrawer` rendering, scene draw loop, viewmodels, VFX, and inspect layer.
+//! Extracted from `play.rs` without behaviour change (AI-assisted (Antigravity / Gemini 4 Neon)).
+
+use super::*;
+
+/// H2's scene renderer seen from the snapshot's view.
+pub struct PlayDrawer {
+    pub(super) plan: Option<DrawPlan>,
+    pub(super) lighting: Lighting,
+    pub(super) post_process: Option<PostProcessSettings>,
+    pub(super) post_process_lut: Option<ow_assets::texture::TextureAsset>,
+    pub(super) dynamic_lights: Vec<DynamicLight>,
+    pub(super) terrain_meshes: Vec<TerrainMesh>,
+    pub(super) bsp_batches: Vec<BspSurfaceBatch>,
+    pub(super) bsp_materials: DetMap<String, BspMaterialPaths>,
+    pub(super) textures: TextureSource,
+    pub(super) gpu_textures: Option<GpuTextureSource>,
+    pub(super) renderer: Option<SceneRenderer>,
+    /// The placeholder first-person overlay (lane H4-WEAPON) and the last shot it draws.
+    pub(super) overlay: Option<crate::overlay::Overlay>,
+    pub(super) shot: Option<ShotView>,
+    pub(super) hud: Option<HudSnapshot>,
+    pub(super) view: Option<ViewPose>,
+    pub(super) finished: bool,
+    pub(super) size: Option<(u32, u32)>,
+    pub(super) window: Option<(u32, u32)>,
+    /// The start screenshot after this many presented frames (or on the last frame, [`start_shot_due`]), and the
+    /// end one when the snapshot says finished.
+    pub(super) start_shot: Option<(u64, PathBuf)>,
+    pub(super) end_shot: Option<PathBuf>,
+    pub(super) presented: u64,
+    pub(super) last_present: Option<Instant>,
+    pub(super) report: Rc<RefCell<PlayDrawReport>>,
+    /// Maya's first-person arms, drawn over the scene when given (lane H6-SKIN, `crate::anim::arms`).
+    pub(super) arms: Option<crate::anim::arms::ArmsLayer>,
+    /// Assembled 3D Gestalt weapon slots synced with the active loadout slot and rendered into Maya's shared
+    /// first-person reverse-Z depth buffer (lane G4, `crate::viewmodel::LoadoutVisuals`).
+    pub(super) weapons: Option<LoadoutVisuals>,
+    /// Live 3D VFX state & renderer (muzzle flashes, bullet tracers, impact sparks, Phaselock orb; lanes G2/G4).
+    pub(super) vfx_state: VfxState,
+    /// Ambient Sanctuary particle emitters + camera-local sunlit Pandora dust motes (lane VP5).
+    pub(super) ambient_vfx: Option<AmbientVfxState>,
+    pub(super) vfx_renderer: Option<VfxRenderer>,
+    pub(super) vfx_sim_time: Duration,
+    /// Camera-space first-person weapon/arms feel offset `(pos_uu, [pitch, yaw, roll]_rad)` from the latest snapshot.
+    pub(super) feel_offset: ([f32; 3], [f32; 3]),
+    /// Compact first-person loadout + Phaselock HUD data from the latest snapshot (lane G4).
+    pub(super) loadout_hud: Option<LoadoutHudView>,
+    /// Third-person skinned pawns drawn in the scene pass (lane H-PAWNS, `crate::anim::pawns`).
+    pub(super) pawns: Option<PawnLayer>,
+    /// Optional dynamic spawner for newly appeared enemy pawns (loot markers spawn automatically).
+    pub(super) pawn_spawner: Option<PawnSpawner>,
+    /// Optional windowed Ruffle UI + WGSL `UiCompositor` pass (lane H-PLAY-SYNC).
+    pub(super) ui: Option<WindowedUiLayer>,
+    /// Optional live-play Wwise audio bridge (default `None` so headless / `--slice-gate` / tests stay silent; lane A3).
+    pub(super) audio: Option<PlayAudioBridge>,
+    /// Previous `Snapshot::sim_time` seen by the audio bridge (`None` on first frame so `audio_dt` starts at `0.0`).
+    pub(super) audio_sim_time: Option<Duration>,
+    /// Queued dynamic door GPU transform updates buffered from `snapshot()` and flushed in `encode()`.
+    pub(super) pending_door_updates: Vec<DoorTransformUpdate>,
+    /// Queued dynamic loot container GPU transform updates buffered from `snapshot()` and flushed in `encode()`.
+    pub(super) pending_loot_updates: Vec<LootTransformUpdate>,
+    /// Optional 3D Gestalt weapon slot builder for rebuilding changed loadout slots on loot/vendor buy (lane I2).
+    pub(super) weapon_builder: Option<WeaponSlotBuilder>,
+    /// Optional 256px mip-capped 3D weapon thumbnail builder avoiding full 2048² BCn CPU decode for backpack thumbs.
+    pub(super) thumb_weapon_builder: Option<WeaponSlotBuilder>,
+    /// Optional 3D non-weapon gear builder reusing Sanctuary's loaded packages/materials (lane T1-WIRE).
+    pub(super) gear_builder: Option<GearSlotBuilder>,
+    /// Last synced loadout revision and pending updated slots waiting for GPU upload in `encode()`.
+    pub(super) last_loadout_revision: u64,
+    pub(super) pending_loadout_sync: Option<Vec<LoadoutSlot>>,
+    /// Latest requested active weapon slot index (applied again after `sync_slots` expands the slot vector).
+    pub(super) pending_active_slot: Option<usize>,
+    /// Active interactive vendor shop overlay view, if open (lane I2).
+    pub(super) vendor_ui: Option<VendorOverlayView>,
+    /// Active interactive ECHO inventory & backpack overlay view, if open (zero-clone `Arc`; lanes INV3/P5).
+    pub(super) inventory_ui: Option<Arc<InventoryOverlayView>>,
+    /// Optional cooked package directory passed from `main.rs` for lazy 3D weapon thumbnail & Maya assembly
+    /// (`None` in headless/synthetic tests; lane VP-INV3).
+    pub(super) cooked: Option<PathBuf>,
+    /// Lazy 3D weapon + 4x4 SDF gear thumbnail renderer, LRU cache, and occlusion-aware compositor.
+    /// Kept `None` until the first frame `inventory_ui.is_some()` AND `WindowedUiLayer::is_bl2_inventory_ready()`
+    /// (or Inspect mode opens) unless opt-in background pre-warm is enabled (lanes VP-INV3/P3/P5/T1-WIRE).
+    pub(super) inventory_thumbs: Option<InventoryThumbLayer>,
+    /// Strictly lazy 3rd-person Maya ECHO display actor stage (initialized ONLY on the first visible
+    /// non-compare, non-inspect open-inventory frame or via opt-in background pre-warm; lanes P4/P5/T1-WIRE).
+    pub(super) inventory_maya: Option<InventoryMayaStage>,
+    /// Framing/shading preset for [`Self::inventory_maya`].
+    pub(super) maya_stage_config: MayaStageConfig,
+    /// Optional shared [`ActionBridge`] used by [`PlayDrawer::window_event`] to deliver typed Inventory mouse
+    /// commands back to [`PlayWorld::step`] (lane P5).
+    pub(super) action_bridge: Option<ActionBridge>,
+    /// Pure Inventory pointer state machine for hover, click/double-click, drag-and-drop, and Inspect orbit/zoom.
+    pub(super) inventory_pointer: InventoryPointerState,
+    /// Loaded map display name synced into `StatusMenuTabState::map` while StatusMenu is open (lane A6).
+    pub(super) map_name: String,
+    /// Last synchronized `UI_StatusMenu` tab (mirrors `ui.active_status_tab()` when attached; lane A6).
+    pub(super) active_status_tab: StatusMenuTab,
+    /// Last player level used to seed `MayaSkillTreeState` points (prevents per-frame revision churn; lane A6).
+    pub(super) seeded_skill_level: Option<u32>,
+    /// Last `MayaSkillTreeState::revision()` published over `ActionBridge` to `PlayWorld` (0 idle work; lane SM2).
+    pub(super) last_published_skill_revision: u64,
+    /// Latest physical window pointer coordinates `(px, py)` for `WindowedUiLayer::handle_status_tab_click`.
+    pub(super) last_cursor_physical_pos: Option<(f32, f32)>,
+    /// Smooth 200 ms open / 140 ms close tween + mouse-parallax sway presentation controller (lane T1-WIRE).
+    pub(super) inv_presentation: InventoryPresentationController,
+    /// Opt-in zero-stall background Inventory pre-warm (enabled for windowed `--play`, disabled in unit tests).
+    pub(super) inventory_prewarm_enabled: bool,
+    /// Set once all background pre-warm slices finish so closed gameplay runs 0 ns / 0 GPU pre-warm work.
+    pub(super) inventory_prewarm_done: bool,
+    /// Non-blocking receiver delivering off-thread decoded Maya CPU assets (`PreparedMayaAssets`).
+    pub(super) prewarm_maya_rx: Option<mpsc::Receiver<Result<PreparedMayaAssets, String>>>,
+    /// Non-blocking receiver delivering off-thread pre-parsed `Startup.upk` + 4 base gear meshes.
+    pub(super) prewarm_startup_rx: Option<mpsc::Receiver<Result<PrewarmedStartupContext, String>>>,
+    /// Equipped weapon `LoadoutSlot`s primed 1-per-idle-frame from `self.weapons` before first Inventory open.
+    pub(super) prewarm_loadout_slots: Vec<LoadoutSlot>,
+    /// Next equipped weapon slot index (`0..4`) to prime during idle closed-inventory frames.
+    pub(super) prewarm_primed_weapons: usize,
+    /// Optional starter `InventoryOverlayView` pre-synced once during idle pre-warm so `owRows` + `$WillowBody`
+    /// glyphs + Vulkan pipelines are hot before the player ever presses `Tab`/`I` (lane T1-WIRE).
+    pub(super) prewarm_inventory_view: Option<InventoryOverlayView>,
+    /// Set once `prewarm_inventory_view` has synced & settled into `StatusMenu.swf`.
+    pub(super) prewarm_ui_synced: bool,
+    /// Tracks previous open-inventory state so CPU base-mesh caches can be released once on close.
+    pub(super) last_inventory_open: bool,
+    /// True on the very first frame Inventory ever opens so `presented()` records `first_inventory_open_ms`.
+    pub(super) measuring_first_open: bool,
+    /// True after the first-open frame has been measured once in this session.
+    pub(super) recorded_first_open: bool,
+    /// Encode start instant for measuring exact first-open frame latency even on frame 1.
+    pub(super) first_open_encode_start: Option<Instant>,
+    /// Active interaction prompt banner drawn alongside `UI_HUD` (lane I1).
+    pub(super) interact_prompt: Option<String>,
+    /// Latest Mission Log view pushed by `SanctuaryFireMissionState` (lane SL3; 0-render idle cache).
+    pub(super) sanctuary_mission_log_view: Option<MissionLogTabView>,
+    /// Active top-right HUD mission tracker state from `Snapshot::mission_tracker` (lane SL3).
+    pub(super) mission_tracker: Option<MissionTrackerState>,
+    /// Live interactive play down/respawn phase from `Snapshot::down_phase` (lane SL3).
+    pub(super) down_phase: DownPhase,
+    /// Remaining FFYL bleed-out fraction in `0.0..=1.0` from `Snapshot::ffyl_remaining_ratio` (lane SL3).
+    pub(super) ffyl_remaining_ratio: Option<f32>,
+    /// True while Second Wind banner is active from `Snapshot::second_wind_active` (lane SL3).
+    pub(super) second_wind_active: bool,
+    /// Optional top-center status toast text from `Snapshot::status_toast` (lane SL3).
+    pub(super) status_toast: Option<String>,
+    /// Optional FFYL sub-prompt override (e.g. Give Up hold progress; Wave 2).
+    pub(super) injured_tip: Option<String>,
+    /// Progressive FFYL / Bleed-Out / Death Cam / New-U / Second Wind GPU post-process params (Wave 2).
+    pub(super) down_post_process: DownPostProcessParams,
+    /// Camera eye-height / roll / pull-back overlay from `Snapshot::down_camera` (Wave 2).
+    pub(super) down_camera: DownCameraOverlay,
+    /// Active interactive Pause Menu state when open (Wave 2).
+    pub(super) pause_menu: Option<PauseMenuState>,
+    /// Active interactive Fast Travel menu state when open (Wave 2).
+    pub(super) fast_travel_menu: Option<FastTravelMenuState>,
+    /// Rich vendor card/ammo/health details synced from `PlayWorld` over `ActionBridge` (Wave 2).
+    pub(super) vendor_details: Option<VendorMovieDetails>,
+    /// 3D thumbnail recipes for visible Vendor stock/sell rows & IOTD (Wave 2).
+    pub(super) vendor_thumb_payload: Option<VendorThumbPayload>,
+    /// Active in-world 3rd-person Maya materialization visual pose during `ReMaterializing` (Wave 2).
+    pub(super) rerez_visual: Option<RerezMayaVisual>,
+    /// Strictly lazy in-world 3rd-person Maya mesh renderer for `ReMaterializing` (Wave 2; cyan hologram).
+    pub(super) rerez_maya: RerezMayaRenderer,
+    /// Strictly lazy natural cel-shaded 3rd-person Maya podium renderer for `Menumap.upk` (lane WE-POLISH).
+    pub(super) podium_maya: RerezMayaRenderer,
+    /// Active post-respawn `Reconstruction` cost notice fallback timer when native HUD is absent (Wave 2).
+    pub(super) active_respawn_notice: Option<(RespawnCostNotice, f32)>,
+    /// Extracted `Startup.upk` Badass Rank / Challenges view cached for `WindowedUiLayer` sync (Wave 2).
+    pub(super) extracted_badass_rank_view: Option<BadassRankTabView>,
+    /// World-space floating damage numbers from the latest snapshot (lane WAB-INT; UNVERIFIED).
+    pub(super) floating_damage: Vec<FloatingDamageView>,
+    /// World-space overhead enemy health/shield/status bars from the latest snapshot (lane WAB-INT; UNVERIFIED).
+    pub(super) enemy_health_bars: Vec<OverheadEnemyBarView>,
+    /// Active bottom-center NPC dialog subtitle banner from the latest snapshot (lane WAB-INT; UNVERIFIED).
+    pub(super) dialog_subtitle: Option<DialogSubtitleView>,
+    /// Active native Front-End Main Menu / Character Select state from the latest snapshot (lane WAB-INT; UNVERIFIED).
+    pub(super) front_end_menu: Option<FrontEndMenuState>,
+    /// Live rotating minimap state from the latest snapshot (lane WD-INT / WD3; UNVERIFIED).
+    pub(super) minimap: Option<MinimapOverlayState>,
+    /// Active reticle hitmarker confirmation state from the latest snapshot (lane WD-INT / WD3; UNVERIFIED).
+    pub(super) hitmarker: Option<HitmarkerOverlayState>,
+    /// Directional incoming-damage arcs from the latest snapshot (lane WD-INT / WD3; UNVERIFIED).
+    pub(super) directional_damage: Vec<DirectionalDamageArc>,
+    /// Active floating `+XP` popups from the latest snapshot (lane WD-INT / WD3; UNVERIFIED).
+    pub(super) xp_popups: Vec<XpPopupEntry>,
+    /// Active `"LEVEL UP!"` banner from the latest snapshot (lane WD-INT / WD3; UNVERIFIED).
+    pub(super) level_up_banner: Option<LevelUpBannerState>,
+    /// First-person ADS / melee / grenade combat viewmodel pose from the latest snapshot (lane WD-INT / WD1; UNVERIFIED).
+    pub(super) combat_viewmodel_pose: CombatViewmodelPose,
+    /// Native `UI_HUD.HUD` 6-Vault-Hunter class icon, active drain, buff slots, and shield-break pulse (lane WD-INT / WD7; UNVERIFIED).
+    pub(super) hud_skill_class: Option<Bl2HudSkillClassOverlay>,
+    /// Smoothly interpolated ADS horizontal FOV in degrees (`None` when hip-firing; lane WD-INT / WD1; UNVERIFIED).
+    pub(super) effective_fov_deg: Option<f32>,
+    /// Live player grenade count `(current, max)` for native `UI_HUD.HUD` (lane WD-INT / WD1; UNVERIFIED).
+    pub(super) grenade_counts: Option<(u32, u32)>,
+    /// Active full-screen magnifying scope optic overlay state (`None` when hip-firing/iron-sighting; lane WE-INT / WE2).
+    pub(super) scope_overlay: Option<ScopeOverlayState>,
+    /// True when the 1st-person arms + weapon viewmodel should be suppressed (Front-End menu or magnifying scope; lane WE-INT / WE1).
+    pub(super) hide_viewmodel_for_scope: bool,
+    /// True when the hip-fire crosshair should be suppressed while aiming down sights (lane WE-INT / WE1).
+    pub(super) hide_hip_crosshair: bool,
+    /// Live `Menumap.upk` 3rd-person Vault Hunter podium placement `(feet_world_uu, rotation)` (lane WE-INT / WE3).
+    pub(super) menu_podium_avatar: Option<([f32; 3], Rotator)>,
+    /// Accumulator pacing periodic elemental status-tick VFX particles on afflicted enemies (lane WAB-INT; UNVERIFIED).
+    pub(super) status_vfx_accum: f32,
+    /// Horizontal world field of view in degrees at 16:9 (`MIN_FOV_DEG..=MAX_FOV_DEG`, default
+    /// [`PLAY_DEFAULT_FOV_DEG`]; first-person arms and 3D held weapon stay at [`DEFAULT_FOV_DEG`] = 70 deg; lane F2).
+    pub(super) fov_deg: f64,
+    /// The target format, for screenshots that draw the arms too.
+    pub(super) format: Option<wgpu::TextureFormat>,
+}
+
+impl PlayDrawer {
+    pub fn new(
+        plan: DrawPlan,
+        lighting: Lighting,
+        textures: TextureSource,
+        window: Option<(u32, u32)>,
+        start_shot: Option<(u64, PathBuf)>,
+        end_shot: Option<PathBuf>,
+        report: Rc<RefCell<PlayDrawReport>>,
+    ) -> PlayDrawer {
+        PlayDrawer {
+            plan: Some(plan),
+            lighting,
+            post_process: None,
+            post_process_lut: None,
+            dynamic_lights: Vec::new(),
+            terrain_meshes: Vec::new(),
+            bsp_batches: Vec::new(),
+            bsp_materials: DetMap::new(),
+            textures,
+            gpu_textures: None,
+            renderer: None,
+            overlay: None,
+            shot: None,
+            hud: None,
+            view: None,
+            finished: false,
+            size: None,
+            window,
+            start_shot,
+            end_shot,
+            presented: 0,
+            last_present: None,
+            report,
+            arms: None,
+            weapons: None,
+            vfx_state: VfxState::new(),
+            ambient_vfx: None,
+            vfx_renderer: None,
+            vfx_sim_time: Duration::ZERO,
+            feel_offset: ([0.0; 3], [0.0; 3]),
+            loadout_hud: None,
+            pawns: None,
+            pawn_spawner: None,
+            ui: None,
+            audio: None,
+            audio_sim_time: None,
+            pending_door_updates: Vec::new(),
+            pending_loot_updates: Vec::new(),
+            weapon_builder: None,
+            thumb_weapon_builder: None,
+            gear_builder: None,
+            last_loadout_revision: 0,
+            pending_loadout_sync: None,
+            pending_active_slot: None,
+            vendor_ui: None,
+            inventory_ui: None,
+            cooked: None,
+            inventory_thumbs: None,
+            inventory_maya: None,
+            maya_stage_config: MayaStageConfig::default(),
+            action_bridge: None,
+            inventory_pointer: InventoryPointerState::default(),
+            map_name: String::new(),
+            active_status_tab: StatusMenuTab::Inventory,
+            seeded_skill_level: None,
+            last_published_skill_revision: 0,
+            last_cursor_physical_pos: None,
+            inv_presentation: InventoryPresentationController::default(),
+            inventory_prewarm_enabled: false,
+            inventory_prewarm_done: false,
+            prewarm_maya_rx: None,
+            prewarm_startup_rx: None,
+            prewarm_loadout_slots: Vec::new(),
+            prewarm_primed_weapons: 0,
+            prewarm_inventory_view: None,
+            prewarm_ui_synced: false,
+            last_inventory_open: false,
+            measuring_first_open: false,
+            recorded_first_open: false,
+            first_open_encode_start: None,
+            interact_prompt: None,
+            sanctuary_mission_log_view: None,
+            mission_tracker: None,
+            down_phase: DownPhase::Alive,
+            ffyl_remaining_ratio: None,
+            second_wind_active: false,
+            status_toast: None,
+            injured_tip: None,
+            down_post_process: DownPostProcessParams::default(),
+            down_camera: DownCameraOverlay {
+                eye_height_uu: crate::down::STANDING_EYE_HEIGHT,
+                roll_radians: 0.0,
+                pull_back_uu: 0.0,
+                pull_up_uu: 0.0,
+                orbit_yaw_radians: 0.0,
+            },
+            pause_menu: None,
+            fast_travel_menu: None,
+            vendor_details: None,
+            vendor_thumb_payload: None,
+            rerez_visual: None,
+            rerez_maya: RerezMayaRenderer::new(),
+            podium_maya: RerezMayaRenderer::new(),
+            active_respawn_notice: None,
+            extracted_badass_rank_view: None,
+            floating_damage: Vec::new(),
+            enemy_health_bars: Vec::new(),
+            dialog_subtitle: None,
+            front_end_menu: None,
+            minimap: None,
+            hitmarker: None,
+            directional_damage: Vec::new(),
+            xp_popups: Vec::new(),
+            level_up_banner: None,
+            combat_viewmodel_pose: CombatViewmodelPose::default(),
+            hud_skill_class: None,
+            effective_fov_deg: None,
+            grenade_counts: None,
+            scope_overlay: None,
+            hide_viewmodel_for_scope: false,
+            hide_hip_crosshair: false,
+            menu_podium_avatar: None,
+            status_vfx_accum: 0.0,
+            fov_deg: PLAY_DEFAULT_FOV_DEG,
+            format: None,
+        }
+    }
+
+    /// Configures the horizontal world field of view in degrees at 16:9 (`MIN_FOV_DEG..=MAX_FOV_DEG`, default
+    /// [`PLAY_DEFAULT_FOV_DEG`]; first-person arms and 3D held weapon keep [`DEFAULT_FOV_DEG`]; lane F2).
+    pub fn with_fov_deg(mut self, fov_deg: f64) -> PlayDrawer {
+        if fov_deg.is_finite() {
+            self.fov_deg = fov_deg.clamp(MIN_FOV_DEG, MAX_FOV_DEG);
+        }
+        self
+    }
+
+    /// Active horizontal world field of view in degrees at 16:9.
+    pub fn fov_deg(&self) -> f64 {
+        self.fov_deg
+    }
+
+    /// Provides a GPU-native texture source (BC1/BC3 compressed blocks or RGBA8) for [`SceneRenderer`] upload.
+    pub fn with_gpu_textures(mut self, gpu_textures: GpuTextureSource) -> PlayDrawer {
+        self.gpu_textures = Some(gpu_textures);
+        self
+    }
+
+    /// Configures decoded level post-process settings and optional 256x16 colour-grading LUT (lane VP1).
+    pub fn with_post_process(
+        mut self,
+        settings: Option<PostProcessSettings>,
+        lut: Option<ow_assets::texture::TextureAsset>,
+    ) -> PlayDrawer {
+        self.post_process = settings;
+        self.post_process_lut = lut;
+        self
+    }
+
+    /// Uploads dynamic point and spot lights into the scene renderer (lane V4).
+    pub fn with_dynamic_lights(mut self, lights: Vec<DynamicLight>) -> PlayDrawer {
+        self.dynamic_lights = lights;
+        self
+    }
+
+    /// Uploads decoded terrain meshes into a [`TerrainRenderer`] drawn in the main scene pass (lane V4).
+    pub fn with_terrain(mut self, meshes: Vec<TerrainMesh>) -> PlayDrawer {
+        self.terrain_meshes = meshes;
+        self
+    }
+
+    /// Uploads decoded BSP surface batches and their pre-resolved material paths into a [`BspRenderer`] drawn in
+    /// the main scene pass (lane V4).
+    pub fn with_bsp(
+        mut self,
+        batches: Vec<BspSurfaceBatch>,
+        materials: DetMap<String, BspMaterialPaths>,
+    ) -> PlayDrawer {
+        self.bsp_batches = batches;
+        self.bsp_materials = materials;
+        self
+    }
+
+    /// Draws third-person pawns too (lane H-PAWNS).
+    pub fn with_pawns(mut self, pawns: Option<PawnLayer>) -> PlayDrawer {
+        self.pawns = pawns;
+        self
+    }
+
+    /// Draws the first-person arms too (lane H6-SKIN).
+    pub fn with_arms(mut self, arms: Option<crate::anim::arms::ArmsLayer>) -> PlayDrawer {
+        self.arms = arms;
+        self
+    }
+
+    /// Draws the active 3D Gestalt weapon slot attached to Maya's hands in the shared first-person depth layer
+    /// (lane G4).
+    pub fn with_weapons(mut self, weapons: Option<LoadoutVisuals>) -> PlayDrawer {
+        self.weapons = weapons;
+        self
+    }
+
+    /// Installs a dynamic 3D Gestalt weapon slot builder so looted or purchased weapons rebuild live in Maya's hands
+    /// without restarting the host (lane I2).
+    pub fn with_weapon_builder(mut self, builder: WeaponSlotBuilder) -> PlayDrawer {
+        self.weapon_builder = Some(builder);
+        self
+    }
+
+    /// Installs a 256px mip-capped weapon builder used specifically for `256x112` backpack 3D thumbnails so
+    /// inventory streaming skips 2048² CPU BCn texture decompression (lane T1-WIRE).
+    pub fn with_thumb_weapon_builder(mut self, builder: WeaponSlotBuilder) -> PlayDrawer {
+        self.thumb_weapon_builder = Some(builder);
+        self
+    }
+
+    /// Installs a dynamic 3D non-weapon gear builder reusing Sanctuary's loaded packages/materials so 3D
+    /// Shield/Grenade/ClassMod/Relic thumbnails and `[F]` Inspect avoid opening a second `DefStore` (lane T1-WIRE).
+    pub fn with_gear_builder(mut self, builder: GearSlotBuilder) -> PlayDrawer {
+        self.gear_builder = Some(builder);
+        self
+    }
+
+    /// Enables or disables opt-in zero-stall background Inventory pre-warming (Maya CPU decode + `Startup.upk`
+    /// base gear decode on a background thread, followed by 1 lightweight GPU/Ruffle slice per closed idle frame;
+    /// enabled for windowed `--play` in `main.rs`, disabled by default so unit tests remain strictly lazy).
+    pub fn enable_inventory_prewarm(&mut self, enabled: bool) {
+        self.inventory_prewarm_enabled = enabled;
+        if !enabled {
+            self.inventory_prewarm_done = false;
+            self.prewarm_maya_rx = None;
+            self.prewarm_startup_rx = None;
+        }
+    }
+
+    /// Builder variant of [`Self::enable_inventory_prewarm`].
+    pub fn with_inventory_prewarm(mut self, enabled: bool) -> PlayDrawer {
+        self.enable_inventory_prewarm(enabled);
+        self
+    }
+
+    /// Seeds initial equipped weapon [`LoadoutSlot`]s so idle pre-warm can prime all 4 equipped weapon thumbnails
+    /// (`1` per closed idle frame) directly from `self.weapons` before the first Inventory open.
+    pub fn with_prewarm_loadout_slots(mut self, slots: Vec<LoadoutSlot>) -> PlayDrawer {
+        self.prewarm_loadout_slots = slots;
+        self.prewarm_primed_weapons = 0;
+        self
+    }
+
+    /// Seeds an initial [`InventoryOverlayView`] so idle pre-warm can warm `StatusMenu.swf`'s `owRows`,
+    /// `ItemCard`, and `$WillowBody` GPU glyph caches before the player first opens Inventory (lane T1-WIRE).
+    pub fn with_prewarm_inventory_view(mut self, view: InventoryOverlayView) -> PlayDrawer {
+        self.prewarm_inventory_view = Some(view);
+        self.prewarm_ui_synced = false;
+        self
+    }
+
+    /// True once opt-in background Inventory pre-warm has completed every slice (0 ns closed-frame cost afterwards).
+    pub fn is_inventory_prewarm_done(&self) -> bool {
+        self.inventory_prewarm_done
+    }
+
+    /// Read-only access to the active smooth Inventory presentation controller (open/close tween & mouse sway).
+    pub fn inventory_presentation(&self) -> &InventoryPresentationController {
+        &self.inv_presentation
+    }
+
+    /// Installs a dynamic pawn spawner for `PawnLayer::sync_snapshots` (lane H-PLAY-SYNC).
+    pub fn with_pawn_spawner(mut self, spawner: PawnSpawner) -> PlayDrawer {
+        if self.pawns.is_none() {
+            self.pawns = Some(PawnLayer::new(Vec::new()));
+        }
+        self.pawn_spawner = Some(spawner);
+        self
+    }
+
+    /// Configures the active map display name pushed into `MapTabView` when StatusMenu is open (lane A6).
+    pub fn with_map_name(mut self, map_name: impl Into<String>) -> PlayDrawer {
+        self.map_name = map_name.into();
+        self
+    }
+
+    /// Attaches a windowed Ruffle [`WindowedUiLayer`] (`UiCompositor` over the 3D scene; lane H-PLAY-SYNC).
+    pub fn with_ui(mut self, mut ui: WindowedUiLayer) -> PlayDrawer {
+        if let Some(view) = self.extracted_badass_rank_view.clone() {
+            let _ = ui.set_badass_rank_view(view);
+        }
+        self.active_status_tab = ui.active_status_tab();
+        self.ui = Some(ui);
+        self
+    }
+
+    /// Read-only access to the attached [`WindowedUiLayer`], if any.
+    pub fn ui(&self) -> Option<&WindowedUiLayer> {
+        self.ui.as_ref()
+    }
+
+    /// Mutable access to the attached [`WindowedUiLayer`], if any.
+    pub fn ui_mut(&mut self) -> Option<&mut WindowedUiLayer> {
+        self.ui.as_mut()
+    }
+
+    /// True when the active `UI_StatusMenu` tab is `Inventory` and 3D weapon thumbnails, `[F]` Inspect,
+    /// and the 3rd-person Maya backdrop are allowed to render (`false` on `Skills`, `Map`, `MissionLog`,
+    /// `BadassRank`; lane A6).
+    pub fn wants_inventory_3d_overlay(&self) -> bool {
+        self.ui.as_ref().map_or(
+            self.active_status_tab.is_inventory(),
+            WindowedUiLayer::wants_inventory_3d_overlay,
+        )
+    }
+
+    /// Attaches ambient level particle emitters + sunlit dust motes rendered in the HDR VFX pass (lane VP5).
+    pub fn with_ambient_vfx(mut self, ambient_vfx: AmbientVfxState) -> PlayDrawer {
+        self.ambient_vfx = Some(ambient_vfx);
+        self
+    }
+
+    /// Attached ambient VFX state, if any (lane VP5).
+    pub fn ambient_vfx(&self) -> Option<&AmbientVfxState> {
+        self.ambient_vfx.as_ref()
+    }
+
+    /// Attaches a live-play [`PlayAudioBridge`] driven from [`PlayDrawer::snapshot`] (lane A3).
+    pub fn with_audio(mut self, audio: PlayAudioBridge) -> PlayDrawer {
+        self.report.borrow_mut().audio = Some(audio.stats());
+        self.audio = Some(audio);
+        self
+    }
+
+    /// Configures the installed cooked package directory for lazy 3D inventory weapon thumbnail rendering
+    /// (`None` in headless/synthetic tests; lane VP-INV3).
+    pub fn with_cooked(mut self, cooked: Option<PathBuf>) -> PlayDrawer {
+        self.cooked = cooked;
+        self
+    }
+
+    /// Connects the shared [`ActionBridge`] so [`PlayDrawer::window_event`] routes Inventory mouse hover,
+    /// clicks, drag-and-drop, wheel scroll, and Inspect orbit/zoom back to [`PlayWorld`] (lane P5).
+    pub fn with_action_bridge(mut self, bridge: ActionBridge) -> PlayDrawer {
+        self.action_bridge = Some(bridge);
+        self
+    }
+
+    /// Overrides the default 3rd-person Maya ECHO stage framing preset (lane P5).
+    pub fn with_maya_stage_config(mut self, config: MayaStageConfig) -> PlayDrawer {
+        self.maya_stage_config = config.sanitized();
+        if let Some(maya) = self.inventory_maya.as_mut() {
+            *maya.config_mut() = self.maya_stage_config;
+        }
+        self
+    }
+
+    /// True once [`InventoryMayaStage`] has been lazily initialized on the first visible Inventory frame.
+    pub fn has_inventory_maya(&self) -> bool {
+        self.inventory_maya.is_some()
+    }
+
+    /// Publishes [`LiveMayaSkillModifiers`] from `WindowedUiLayer::skill_tree()` into `ActionBridge` ONLY when
+    /// `MayaSkillTreeState::revision()` advances (0 idle work per frame; lane SM2-SKILLS-LIVE-AND-POLISH).
+    pub(super) fn publish_skill_modifiers_if_changed(&mut self) {
+        let Some(bridge) = self.action_bridge.as_ref() else {
+            return;
+        };
+        let Some(ui) = self.ui.as_ref() else {
+            return;
+        };
+        let rev = ui.skill_tree().revision();
+        if rev != self.last_published_skill_revision {
+            let tree = ui.skill_tree();
+            let mods = LiveMayaSkillModifiers::from_skill_tree(tree);
+            bridge.push_skill_modifiers(mods);
+            let mut allocs = Vec::new();
+            let action = tree.action_skill();
+            if action.rank > 0 {
+                allocs.push(SaveSkillAllocation::new(action.id.clone(), action.rank));
+            }
+            for branch in tree.branches() {
+                for node in &branch.nodes {
+                    if node.rank > 0 {
+                        allocs.push(SaveSkillAllocation::new(node.id.clone(), node.rank));
+                    }
+                }
+            }
+            bridge.set_skill_allocations_from_ui(tree.available_points(), allocs);
+            self.last_published_skill_revision = rev;
+        }
+    }
+
+    /// True once [`InventoryThumbLayer`] has been lazily initialized on the first open native inventory frame.
+    pub fn has_inventory_thumbs(&self) -> bool {
+        self.inventory_thumbs.is_some()
+    }
+
+    /// Routes pointer events through `WindowedUiLayer::handle_status_tab_click` first (top-bar tabs and
+    /// Maya Skills Tree nodes), then through [`InventoryPointerState`] ONLY while on `StatusMenuTab::Inventory`
+    /// (`wants_inventory_3d_overlay() == true`).
+    pub(super) fn handle_inventory_window_event(&mut self, event: &winit::event::WindowEvent) {
+        use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+        let Some(inv_view) = self.inventory_ui.as_deref() else {
+            return;
+        };
+        let viewport = self.size.or(self.window).unwrap_or((1280, 720));
+
+        let prev_cursor_pos = self.last_cursor_physical_pos;
+        let mut pointer_moved = false;
+        if let WindowEvent::CursorMoved { position, .. } = event {
+            if position.x.is_finite() && position.y.is_finite() {
+                let next = (position.x as f32, position.y as f32);
+                pointer_moved = prev_cursor_pos.is_some_and(|prev| prev != next);
+                self.last_cursor_physical_pos = Some(next);
+            }
+        } else if matches!(event, WindowEvent::Focused(false)) {
+            self.last_cursor_physical_pos = None;
+        }
+
+        // Route left-clicks FIRST through `WindowedUiLayer::handle_status_tab_click_outcome` (top-bar tabs
+        // `Mission|Map|Inventory|Skills|Badass`, native Skills `getBounds` cells/arrows/close, and fallback nodes).
+        if let WindowEvent::MouseInput {
+            state: ElementState::Pressed,
+            button: MouseButton::Left,
+            ..
+        } = event
+            && let Some((px, py)) = self.last_cursor_physical_pos
+            && let Some(ui) = self.ui.as_mut()
+        {
+            let prev_tab = ui.active_status_tab();
+            match ui.handle_status_tab_click_outcome(px, py, viewport) {
+                ui_layer::StatusTabClickOutcome::CloseMenu => {
+                    if let Some(bridge) = self.action_bridge.as_ref() {
+                        bridge.push_inventory_mouse(InventoryMouseCommand::Close);
+                    }
+                    return;
+                }
+                ui_layer::StatusTabClickOutcome::Consumed => {
+                    let next_tab = ui.active_status_tab();
+                    self.active_status_tab = next_tab;
+                    if next_tab != prev_tab {
+                        self.inventory_pointer.reset_interaction();
+                        if !next_tab.is_inventory() {
+                            let _ = ui.set_inventory_hover(None, None);
+                        }
+                        let _ = ui.clear_non_inventory_hover();
+                        if next_tab == StatusMenuTab::Map {
+                            sync_map_live_pose(ui, &self.map_name, self.view);
+                        }
+                        if let Some(bridge) = self.action_bridge.as_ref() {
+                            bridge.push_inventory_mouse(InventoryMouseCommand::SelectStatusTab(next_tab));
+                        }
+                    }
+                    self.publish_skill_modifiers_if_changed();
+                    return;
+                }
+                ui_layer::StatusTabClickOutcome::Ignored => {}
+            }
+        }
+
+        // Skip Inventory cell hit-testing/hover whenever on a non-Inventory tab (`!wants_inventory_3d_overlay()`).
+        if !self.wants_inventory_3d_overlay() {
+            match event {
+                WindowEvent::CursorMoved { position, .. } => {
+                    if let Some(stage_pos) = normalize_pointer_to_stage((position.x, position.y), viewport) {
+                        self.inventory_pointer.set_last_pos_stage(stage_pos);
+                    }
+                    if let (Some((px, py)), Some(ui)) =
+                        (self.last_cursor_physical_pos, self.ui.as_mut())
+                    {
+                        if ui.is_active_native_non_inventory_ready() {
+                            if pointer_moved {
+                                let _ = ui.handle_status_tab_hover(px, py, viewport);
+                            }
+                        } else {
+                            let nav_tab = ui
+                                .hit_test_status_tab(px, py, viewport)
+                                .map(StatusMenuTab::index);
+                            ui.set_inventory_hover(None, nav_tab);
+                        }
+                    }
+                }
+                WindowEvent::MouseWheel { delta, .. } => {
+                    let y = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => f64::from(*y),
+                        MouseScrollDelta::PixelDelta(pos) => pos.y,
+                    };
+                    if let Some(ui) = self.ui.as_mut() {
+                        let _ = ui.handle_status_tab_wheel(y);
+                    }
+                }
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    button: MouseButton::Left,
+                    ..
+                } => {
+                    let native_tab_active = self
+                        .ui
+                        .as_ref()
+                        .is_some_and(WindowedUiLayer::is_active_native_non_inventory_ready);
+                    let close_hit = !native_tab_active
+                        && self.inventory_pointer.last_pos_stage().is_some_and(|(sx, sy)| {
+                            self.ui
+                                .as_ref()
+                                .and_then(WindowedUiLayer::inventory_visual_layout)
+                                .and_then(|l| l.close_button_rect)
+                                .is_some_and(|r| point_in_rect(sx, sy, r))
+                        });
+                    if close_hit
+                        && let Some(bridge) = self.action_bridge.as_ref()
+                    {
+                        bridge.push_inventory_mouse(InventoryMouseCommand::Close);
+                    }
+                }
+                WindowEvent::Focused(false) => {
+                    self.inventory_pointer.reset();
+                    if let Some(ui) = self.ui.as_mut() {
+                        ui.set_inventory_hover(None, None);
+                        let _ = ui.clear_non_inventory_hover();
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        let layout = self
+            .ui
+            .as_ref()
+            .and_then(WindowedUiLayer::inventory_visual_layout);
+        let output = match event {
+            WindowEvent::CursorMoved { position, .. } => {
+                let Some(stage_pos) = normalize_pointer_to_stage((position.x, position.y), viewport) else {
+                    return;
+                };
+                self.inventory_pointer
+                    .on_cursor_moved(stage_pos, layout, inv_view)
+            }
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Left,
+                ..
+            } => self.inventory_pointer.on_left_button(
+                *state == ElementState::Pressed,
+                Instant::now(),
+                layout,
+                inv_view,
+            ),
+            WindowEvent::MouseInput {
+                state,
+                button: MouseButton::Right,
+                ..
+            } => self
+                .inventory_pointer
+                .on_right_button(*state == ElementState::Pressed, inv_view),
+            WindowEvent::MouseWheel { delta, .. } => {
+                let y = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => f64::from(*y),
+                    MouseScrollDelta::PixelDelta(pos) => pos.y,
+                };
+                self.inventory_pointer.on_wheel(y, inv_view)
+            }
+            WindowEvent::Focused(false) => {
+                self.inventory_pointer.reset();
+                InventoryPointerOutput {
+                    commands: Vec::new(),
+                    hover_update: Some((None, None)),
+                }
+            }
+            _ => return,
+        };
+
+        if let Some((hover_target, nav_tab)) = output.hover_update
+            && let Some(ui) = self.ui.as_mut()
+        {
+            let cell_path = match hover_target {
+                Some(InventoryHoverTarget::EquippedCell(slot)) => {
+                    Bl2InventoryDriver::equipped_cell_path(slot)
+                }
+                Some(InventoryHoverTarget::BackpackVisible(vis_idx)) => ui
+                    .inventory_backpack_cell_path(vis_idx)
+                    .map(str::to_string),
+                None => None,
+            };
+            ui.set_inventory_hover(cell_path.as_deref(), nav_tab);
+        }
+
+        if let Some(bridge) = self.action_bridge.as_ref() {
+            for cmd in output.commands {
+                bridge.push_inventory_mouse(cmd);
+            }
+        }
+    }
+
+    /// Polls non-blocking background pre-warm receivers and installs any already-completed off-thread results
+    /// immediately (used on early Inventory open so background work is never duplicated).
+    pub(super) fn poll_ready_prewarm_receivers(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+    ) {
+        if let Some(rx) = self.prewarm_maya_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.prewarm_maya_rx = None;
+                    if let Ok(prepared) = res
+                        && self.inventory_maya.as_ref().is_none_or(|m| !m.is_initialized())
+                    {
+                        let shared = self
+                            .inventory_thumbs
+                            .as_ref()
+                            .map(InventoryThumbLayer::shared_skinned_pipelines);
+                        let maya = self.inventory_maya.get_or_insert_with(|| {
+                            InventoryMayaStage::new(self.cooked.clone(), format)
+                                .with_config(self.maya_stage_config)
+                        });
+                        maya.install_prepared(device, queue, shared, prepared);
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.prewarm_maya_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = self.prewarm_startup_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.prewarm_startup_rx = None;
+                    if let Ok(ctx) = res {
+                        let thumbs = self.inventory_thumbs.get_or_insert_with(|| {
+                            InventoryThumbLayer::new(device, format, self.cooked.clone())
+                        });
+                        thumbs.install_prewarmed_startup(ctx);
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.prewarm_startup_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+    }
+
+    /// Executes AT MOST ONE lightweight Inventory pre-warm slice on a closed gameplay idle frame so closed FPS
+    /// stays smooth while eliminating the first-open hitch (`1,330 ms -> < 16 ms`; lane T1-WIRE).
+    pub(super) fn step_inventory_prewarm_slice(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        viewport_size: (u32, u32),
+    ) {
+        // Slice A: Construct `InventoryThumbLayer` (compiles ONE shared `Arc<SkinnedSharedPipelines>`).
+        if self.inventory_thumbs.is_none() {
+            self.inventory_thumbs = Some(InventoryThumbLayer::new(device, format, self.cooked.clone()));
+            return;
+        }
+
+        // Slice B: Once off-thread `PreparedMayaAssets` arrives, upload onto GPU with shared pipelines (~3.8 ms).
+        if let Some(rx) = self.prewarm_maya_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.prewarm_maya_rx = None;
+                    if let Ok(prepared) = res
+                        && self.inventory_maya.as_ref().is_none_or(|m| !m.is_initialized())
+                    {
+                        let shared = self
+                            .inventory_thumbs
+                            .as_ref()
+                            .map(InventoryThumbLayer::shared_skinned_pipelines);
+                        let maya = self.inventory_maya.get_or_insert_with(|| {
+                            InventoryMayaStage::new(self.cooked.clone(), format)
+                                .with_config(self.maya_stage_config)
+                        });
+                        maya.install_prepared(device, queue, shared, prepared);
+                    }
+                    return;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.prewarm_maya_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        // Slice C: Once off-thread `PrewarmedStartupContext` arrives, seed base gear meshes + `Startup.upk`.
+        if let Some(rx) = self.prewarm_startup_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.prewarm_startup_rx = None;
+                    if let Ok(ctx) = res
+                        && let Some(thumbs) = self.inventory_thumbs.as_mut()
+                    {
+                        thumbs.install_prewarmed_startup(ctx);
+                    }
+                    return;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.prewarm_startup_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        // Slices D..K: Incrementally load & boot `StatusMenu.swf` at 2 ticks/frame until booted.
+        if let Some(ui) = self.ui.as_mut()
+            && ui.has_bl2_inventory()
+            && !ui.is_bl2_inventory_ready()
+            && !ui.is_inventory_boot_failed()
+        {
+            let _ = ui.prewarm_inventory_step(viewport_size, 2);
+            return;
+        }
+
+        // Slice K+: Once `StatusMenu.swf` is booted, warm `owRows` + `ItemCard` glyphs + Vulkan texture once
+        // (skipped if the player already opened Inventory early so stale startup state is never re-synced).
+        if !self.prewarm_ui_synced
+            && !self.recorded_first_open
+            && let (Some(ui), Some(view)) = (self.ui.as_mut(), self.prewarm_inventory_view.as_ref())
+            && ui.is_bl2_inventory_ready()
+        {
+            if ui.prewarm_inventory_sync_step(device, view) {
+                self.prewarm_ui_synced = true;
+            }
+            return;
+        }
+
+        // Slices L..L+3: Prime 1 equipped weapon thumbnail per idle frame directly from `self.weapons`.
+        let max_slots = self.prewarm_loadout_slots.len().min(MAX_LOADOUT_SLOTS);
+        while self.prewarm_primed_weapons < max_slots {
+            let idx = self.prewarm_primed_weapons;
+            self.prewarm_primed_weapons += 1;
+            if let (Some(thumbs), Some(weapons)) = (self.inventory_thumbs.as_mut(), self.weapons.as_ref())
+                && let Some(visual) = weapons.slot(idx)
+                && let Some(slot) = self.prewarm_loadout_slots.get(idx)
+                && thumbs
+                    .prime_from_visual_slot(device, queue, (idx + 1) as u64, slot, visual)
+                    .is_ok_and(|inserted| inserted)
+            {
+                return;
+            }
+        }
+
+        // Mark pre-warm complete only once both background receivers have drained and all slices finished.
+        let ui_ready = self.ui.as_ref().is_none_or(|u| {
+            !u.has_bl2_inventory() || u.is_inventory_prewarmed() || u.is_inventory_boot_failed()
+        });
+        let ui_sync_ready = self.prewarm_inventory_view.is_none()
+            || self.prewarm_ui_synced
+            || self.ui.as_ref().is_none_or(|u| !u.has_bl2_inventory() || u.is_inventory_boot_failed());
+        if self.prewarm_maya_rx.is_none()
+            && self.prewarm_startup_rx.is_none()
+            && ui_ready
+            && ui_sync_ready
+            && self.prewarm_primed_weapons >= max_slots
+        {
+            self.inventory_prewarm_done = true;
+            self.report.borrow_mut().inventory_prewarm_done_frame = Some(self.presented);
+        }
+    }
+
+    pub(super) fn shoot(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, path: &PathBuf) -> Result<PathBuf, String> {
+        let (view, size) = (self.view.ok_or("no view yet")?, self.size.ok_or("no frame yet")?);
+        let active_fov_deg = self
+            .effective_fov_deg
+            .filter(|f| f.is_finite())
+            .map_or(self.fov_deg, |f| f64::from(f).clamp(MIN_RENDER_FOV_DEG, MAX_FOV_DEG));
+        let vp = view_projection_fov_render(&view, size.0, size.1, NEAR, active_fov_deg)
+            .ok_or("the view's matrices are not finite")?;
+        let renderer = self.renderer.as_mut().ok_or("the scene is not attached")?;
+        if !self.pending_door_updates.is_empty() {
+            for u in self.pending_door_updates.drain(..) {
+                renderer.update_placement_transform(queue, &u.key, u.world_matrix);
+            }
+        }
+        if !self.pending_loot_updates.is_empty() {
+            for u in self.pending_loot_updates.drain(..) {
+                renderer.update_placement_transform(queue, &u.key, u.world_matrix);
+            }
+        }
+        if let Some(updated_slots) = self.pending_loadout_sync.take()
+            && let (Some(weapons), Some(builder), Some(format)) =
+                (&mut self.weapons, &mut self.weapon_builder, self.format)
+        {
+            weapons.sync_slots(&updated_slots, device, queue, format, &mut **builder);
+            if let Some(slot_idx) = self.pending_active_slot {
+                weapons.set_active(slot_idx);
+                if let Some(arms) = &mut self.arms {
+                    arms.set_weapon_family(weapons.active_family());
+                }
+            }
+        }
+        let lighting = self.lighting;
+        let feel_offset = self.feel_offset;
+        let combat_viewmodel_pose = self.combat_viewmodel_pose;
+        let has_3d_viewmodel = self.arms.is_some() || self.weapons.is_some();
+        let maya_elapsed_secs = self.vfx_sim_time.as_secs_f32();
+        let maya_stage_config = self.maya_stage_config;
+        let (
+            arms,
+            weapons,
+            vfx_renderer,
+            vfx_state,
+            ambient_vfx,
+            pawns,
+            ui,
+            hud,
+            loadout_hud,
+            inventory_ui,
+            cooked,
+            inventory_thumbs,
+            inventory_maya,
+            weapon_builder,
+            thumb_weapon_builder,
+            gear_builder,
+        ) = (
+            &mut self.arms,
+            &mut self.weapons,
+            &mut self.vfx_renderer,
+            &self.vfx_state,
+            self.ambient_vfx.as_ref(),
+            &mut self.pawns,
+            &mut self.ui,
+            self.hud.as_ref(),
+            self.loadout_hud.as_ref(),
+            self.inventory_ui.as_deref(),
+            &self.cooked,
+            &mut self.inventory_thumbs,
+            &mut self.inventory_maya,
+            &mut self.weapon_builder,
+            &mut self.thumb_weapon_builder,
+            &mut self.gear_builder,
+        );
+        let has_ui = ui.as_ref().is_some_and(WindowedUiLayer::has_active_movies);
+        let has_hud_ui = ui.as_ref().is_some_and(WindowedUiLayer::has_active_hud_movies);
+        let wants_inv_3d = ui.as_ref().map_or(
+            self.active_status_tab.is_inventory(),
+            WindowedUiLayer::wants_inventory_3d_overlay,
+        );
+        let bl2_state = ui
+            .as_ref()
+            .is_some_and(WindowedUiLayer::has_bl2_hud)
+            .then(|| {
+                let mut st = build_bl2_hud_state_from_snapshot(
+                    hud,
+                    loadout_hud,
+                    self.mission_tracker.as_ref(),
+                    self.down_phase,
+                    self.ffyl_remaining_ratio,
+                    self.second_wind_active,
+                    self.status_toast.as_deref(),
+                    self.injured_tip.as_deref(),
+                    self.interact_prompt.as_deref(),
+                );
+                if let Some((cur, max)) = self.grenade_counts {
+                    st.grenades = cur.min(max);
+                    st.grenades_max = max;
+                }
+                st
+            });
+        let vendor_ui = self.vendor_ui.as_ref();
+        let front_end_menu = self.front_end_menu.as_ref();
+        let pause_menu = self.pause_menu.as_ref();
+        let fast_travel_menu = self.fast_travel_menu.as_ref();
+        let vendor_details = self.vendor_details.clone();
+        let vendor_thumb_payload = self.vendor_thumb_payload.as_ref();
+        let rerez_visual = self.rerez_visual;
+        let menu_podium_avatar = self.menu_podium_avatar;
+        let rerez_maya = &mut self.rerez_maya;
+        let podium_maya = &mut self.podium_maya;
+        let active_respawn_notice = self.active_respawn_notice.as_ref();
+        let in_respawn_cinematic = self.down_phase == DownPhase::Respawning
+            || rerez_visual.is_some()
+            || self.down_post_process.new_u_tunnel_alpha > 0.05;
+        let mut bl2_hud_ready = false;
+        let mut bl2_inv_ready = false;
+        let mut bl2_vendor_ready = false;
+        let mut bl2_front_end_ready = false;
+        let mut bl2_pause_ready = false;
+        let mut bl2_fast_travel_ready = false;
+        let has_vfx = vfx_renderer.is_some()
+            && (!vfx_state.is_empty() || ambient_vfx.is_some_and(|a| !a.is_empty()));
+        let shot_transition_t = if inventory_ui.is_some() && self.inv_presentation.transition_t() <= 0.001 {
+            1.0
+        } else {
+            self.inv_presentation.transition_t()
+        };
+        let backdrop = if let Some(inv_view) = inventory_ui {
+            inventory_backdrop_for_tab(Some(inv_view), wants_inv_3d).with_transition(shot_transition_t)
+        } else if front_end_menu.is_some() {
+            // WD4: transparent TitleMenusClik composites directly over the live 3D Sanctuary/world scene.
+            InventoryBackdropParams::disabled()
+        } else if pause_menu.is_some() {
+            pause_menu_backdrop()
+        } else if vendor_ui.is_some() || fast_travel_menu.is_some() {
+            InventoryBackdropParams::inventory()
+        } else {
+            self.inv_presentation.backdrop_for_tab(None, true)
+        };
+        let hide_viewmodel = self.hide_viewmodel_for_scope
+            || front_end_menu.is_some()
+            || inventory_ui.is_some()
+            || vendor_ui.is_some()
+            || pause_menu.is_some()
+            || fast_travel_menu.is_some()
+            || in_respawn_cinematic
+            || matches!(self.down_phase, DownPhase::BleedingOut | DownPhase::Respawning);
+        let shot_sway_yaw = self.inv_presentation.sway_yaw_deg();
+        let shot_sway_pitch = self.inv_presentation.sway_pitch_deg();
+        renderer
+            .post_process_mut()
+            .set_down_post_process(self.down_post_process);
+        let mut rgba = match self.format {
+            Some(format)
+                if arms.is_some()
+                    || weapons.is_some()
+                    || pawns.is_some()
+                    || has_vfx
+                    || has_ui
+                    || front_end_menu.is_some()
+                    || inventory_ui.is_some()
+                    || vendor_ui.is_some()
+                    || pause_menu.is_some()
+                    || fast_travel_menu.is_some()
+                    || rerez_visual.is_some()
+                    || menu_podium_avatar.is_some() =>
+            {
+                crate::anim::arms::capture_with(device, queue, format, size, &mut |encoder, target| {
+                    draw_world(
+                        device,
+                        queue,
+                        encoder,
+                        target,
+                        size,
+                        &vp,
+                        &view,
+                        &lighting,
+                        feel_offset,
+                        combat_viewmodel_pose,
+                        backdrop,
+                        hide_viewmodel,
+                        renderer,
+                        arms,
+                        weapons,
+                        vfx_renderer,
+                        vfx_state,
+                        ambient_vfx,
+                        pawns,
+                        rerez_maya,
+                        podium_maya,
+                        rerez_visual,
+                        menu_podium_avatar,
+                        cooked.as_deref(),
+                    )?;
+                    if wants_inv_3d && let Some(inv_view) = inventory_ui {
+                        if inv_view.inspect_open {
+                            render_inspect_weapon_layer(
+                                device,
+                                queue,
+                                encoder,
+                                target,
+                                format,
+                                size,
+                                inv_view,
+                                cooked,
+                                inventory_thumbs,
+                                weapons.as_ref(),
+                                weapon_builder.as_deref_mut(),
+                                gear_builder.as_deref_mut(),
+                            );
+                        } else if !inv_view.compare_active && inv_view.pending_swap_label.is_none() {
+                            let maya = inventory_maya.get_or_insert_with(|| {
+                                InventoryMayaStage::new(cooked.clone(), format)
+                                    .with_config(maya_stage_config)
+                            });
+                            *maya.config_mut() = maya_stage_config;
+                            if !maya.is_initialized() {
+                                let shared = inventory_thumbs
+                                    .as_ref()
+                                    .map(InventoryThumbLayer::shared_skinned_pipelines);
+                                maya.ensure_loaded_with_pipelines(device, queue, shared);
+                            }
+                            maya.encode_into_with_lighting(
+                                device,
+                                queue,
+                                encoder,
+                                target,
+                                size.0,
+                                size.1,
+                                maya_elapsed_secs,
+                                true,
+                                Some(&lighting),
+                            );
+                        }
+                    } else if (vendor_ui.is_some() || fast_travel_menu.is_some()) && pause_menu.is_none() {
+                        let profile_cfg = profile_maya_stage_config();
+                        let maya = inventory_maya.get_or_insert_with(|| {
+                            InventoryMayaStage::new(cooked.clone(), format)
+                                .with_config(profile_cfg)
+                        });
+                        *maya.config_mut() = profile_cfg;
+                        if !maya.is_initialized() {
+                            let shared = inventory_thumbs
+                                .as_ref()
+                                .map(InventoryThumbLayer::shared_skinned_pipelines);
+                            maya.ensure_loaded_with_pipelines(device, queue, shared);
+                        }
+                        maya.encode_into_with_lighting(
+                            device,
+                            queue,
+                            encoder,
+                            target,
+                            size.0,
+                            size.1,
+                            maya_elapsed_secs,
+                            true,
+                            Some(&lighting),
+                        );
+                    }
+                    if let Some(ui_layer) = ui.as_mut() {
+                        if let Some(fe_state) = front_end_menu {
+                            bl2_front_end_ready = ui_layer.encode_front_end(
+                                device,
+                                queue,
+                                encoder,
+                                target,
+                                size,
+                                fe_state,
+                            )?;
+                        } else if let Some(pause_state) = pause_menu {
+                            bl2_pause_ready = ui_layer.encode_pause(
+                                device,
+                                queue,
+                                encoder,
+                                target,
+                                size,
+                                pause_state,
+                            )?;
+                        } else if let Some(ft_state) = fast_travel_menu {
+                            bl2_fast_travel_ready = ui_layer.encode_fast_travel(
+                                device,
+                                queue,
+                                encoder,
+                                target,
+                                size,
+                                ft_state,
+                            )?;
+                        } else if let Some(v_view) = vendor_ui {
+                            let tab_override = vendor_thumb_payload.and_then(|p| p.tab_override);
+                            ui_layer.set_vendor_details(vendor_details.clone());
+                            if tab_override.is_some() && ui_layer.bl2_vendor_driver().is_none() {
+                                let _ = ui_layer.render_vendor(device, queue, size, v_view);
+                            }
+                            ui_layer.set_vendor_tab_override(tab_override);
+                            bl2_vendor_ready = ui_layer.encode_vendor(
+                                device,
+                                queue,
+                                encoder,
+                                target,
+                                size,
+                                v_view,
+                            )?;
+                        } else if !in_respawn_cinematic {
+                            if inventory_ui.is_some() {
+                                ui_layer.set_inventory_presentation(
+                                    shot_sway_yaw,
+                                    shot_sway_pitch,
+                                    shot_transition_t,
+                                );
+                            }
+                            if let Some(ui_snap) = ui_layer.encode_with_bl2_ui(
+                                device,
+                                encoder,
+                                target,
+                                size,
+                                0.0,
+                                hud,
+                                bl2_state.as_ref(),
+                                inventory_ui,
+                            )? {
+                                bl2_hud_ready = !ui_snap.movies.is_empty()
+                                    && ui_snap.backend_wgpu
+                                    && ui_layer.is_bl2_hud_ready();
+                                bl2_inv_ready = !ui_snap.movies.is_empty()
+                                    && ui_snap.backend_wgpu
+                                    && (ui_layer.is_bl2_inventory_ready()
+                                        || ui_layer.is_active_native_non_inventory_ready());
+                            }
+                            if inventory_ui.is_none() && shot_transition_t > 0.001 {
+                                ui_layer.encode_inventory_closing_fade(
+                                    encoder,
+                                    target,
+                                    size.0,
+                                    size.1,
+                                    shot_transition_t,
+                                );
+                            }
+                        }
+                    }
+                    if bl2_vendor_ready
+                        && vendor_ui.is_some()
+                        && let Some(payload) = vendor_thumb_payload
+                        && let Some(v_layout) = ui.as_ref().and_then(WindowedUiLayer::vendor_visual_layout)
+                    {
+                        encode_vendor_3d_thumbs(
+                            device,
+                            queue,
+                            encoder,
+                            target,
+                            format,
+                            size,
+                            v_layout,
+                            payload,
+                            cooked,
+                            inventory_thumbs,
+                            thumb_weapon_builder
+                                .as_deref_mut()
+                                .or_else(|| weapon_builder.as_deref_mut()),
+                            gear_builder.as_deref_mut(),
+                        );
+                    }
+                    if wants_inv_3d
+                        && bl2_inv_ready
+                        && let Some(inv_view) = inventory_ui
+                        && !inv_view.inspect_open
+                        && let Some(layout) = ui.as_ref().and_then(WindowedUiLayer::inventory_visual_layout)
+                    {
+                        let active_tilt = ui.as_ref().and_then(WindowedUiLayer::active_inventory_tilt);
+                        let thumbs = inventory_thumbs
+                            .get_or_insert_with(|| InventoryThumbLayer::new(device, format, cooked.clone()));
+                        prime_equipped_weapon_thumbs(device, queue, thumbs, inv_view, weapons.as_ref());
+                        thumbs.encode_with_tilt(
+                            device,
+                            queue,
+                            encoder,
+                            target,
+                            format,
+                            size,
+                            inv_view,
+                            layout,
+                            active_tilt,
+                            DEFAULT_MAX_THUMBS_PER_FRAME,
+                            thumb_weapon_builder
+                                .as_deref_mut()
+                                .or_else(|| weapon_builder.as_deref_mut()),
+                            gear_builder.as_deref_mut(),
+                        );
+                    }
+                    Ok(())
+                })?
+            }
+            _ => renderer.capture(device, queue, size, &vp, view.eye)?,
+        };
+        // The capture draws the scene (with pawns, VFX, arms, 3D weapon, and Ruffle UI): paint fallback overlays
+        // only where the corresponding native Scaleform movie is not active.
+        let rects = if let Some(fe_state) = self.front_end_menu.as_ref() {
+            if bl2_front_end_ready {
+                Vec::new()
+            } else {
+                let heading = fe_state.page.header_title();
+                crate::overlay::rects_interact_prompt(size.0, size.1, heading)
+            }
+        } else if let Some(pause_state) = self.pause_menu.as_ref() {
+            if bl2_pause_ready {
+                Vec::new()
+            } else {
+                crate::overlay::rects_pause_menu_overlay(size.0, size.1, pause_state)
+            }
+        } else if fast_travel_menu.is_some() {
+            if bl2_fast_travel_ready {
+                Vec::new()
+            } else {
+                crate::overlay::rects_interact_prompt(size.0, size.1, "FAST TRAVEL")
+            }
+        } else if let Some(inv_view) = self.inventory_ui.as_deref() {
+            crate::overlay::rects_inventory_overlay(size.0, size.1, inv_view, bl2_inv_ready)
+        } else if let Some(vendor_view) = self.vendor_ui.as_ref() {
+            if bl2_vendor_ready {
+                Vec::new()
+            } else {
+                crate::overlay::rects_vendor_overlay(size.0, size.1, vendor_view)
+            }
+        } else if in_respawn_cinematic {
+            Vec::new()
+        } else {
+            let mut r = crate::overlay::rects_first_person_gated(
+                size.0,
+                size.1,
+                self.shot.as_ref(),
+                self.hud.as_ref(),
+                self.loadout_hud.as_ref(),
+                has_3d_viewmodel,
+                !has_hud_ui,
+                !bl2_hud_ready,
+                &vp,
+            );
+            if self.hide_hip_crosshair {
+                strip_center_hip_crosshair_rects(&mut r, size.0, size.1);
+            }
+            if !self.enemy_health_bars.is_empty() {
+                r.extend(crate::overlay::rects_enemy_health_bars(
+                    size.0,
+                    size.1,
+                    &vp,
+                    &self.enemy_health_bars,
+                ));
+            }
+            if !self.floating_damage.is_empty() {
+                r.extend(crate::overlay::rects_floating_damage_numbers(
+                    size.0,
+                    size.1,
+                    &vp,
+                    &self.floating_damage,
+                ));
+            }
+            if let Some(ref sub) = self.dialog_subtitle {
+                r.extend(crate::overlay::rects_dialog_subtitle(size.0, size.1, sub));
+            }
+            let mut wd3 = OverlayRenderer::new();
+            if let Some(ref scope) = self.scope_overlay {
+                wd3.push_scope_overlay(size, scope);
+            }
+            if let Some(ref mm) = self.minimap {
+                wd3.push_minimap(size, mm);
+            }
+            if let Some(ref hm) = self.hitmarker {
+                wd3.push_hitmarker(size, hm);
+            }
+            if !self.directional_damage.is_empty() {
+                wd3.push_directional_damage(size, &self.directional_damage);
+            }
+            if !self.xp_popups.is_empty() || self.level_up_banner.is_some() {
+                wd3.push_xp_and_level_up(size, &self.xp_popups, self.level_up_banner.as_ref());
+            }
+            r.extend(wd3.into_rects());
+            if !bl2_hud_ready
+                && let Some(prompt) = self.interact_prompt.as_deref()
+            {
+                r.extend(crate::overlay::rects_interact_prompt(size.0, size.1, prompt));
+            }
+            append_down_and_toast_overlay_rects(
+                &mut r,
+                size.0,
+                size.1,
+                self.down_phase,
+                self.ffyl_remaining_ratio,
+                self.second_wind_active,
+                self.status_toast.as_deref(),
+                bl2_hud_ready,
+            );
+            if !bl2_hud_ready
+                && let Some((notice, _)) = active_respawn_notice
+            {
+                r.extend(crate::overlay::rects_reconstruction_notice_overlay(
+                    size.0,
+                    size.1,
+                    &notice.title,
+                    &notice.body,
+                    notice.fee,
+                    notice.remaining_cash,
+                    bl2_hud_ready,
+                ));
+            }
+            r
+        };
+        if !rects.is_empty() {
+            crate::overlay::paint(&mut rgba, size.0, size.1, &rects);
+        }
+        let png = ow_assets::png::encode(size.0, size.1, &rgba).map_err(|e| e.to_string())?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(path, png).map_err(|e| e.to_string())?;
+        Ok(path.clone())
+    }
+}
+
+/// Appends down-state fallback banners and non-redundant status toasts for interactive `--play`
+/// (shared by live draw and PNG capture; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**
+/// host presentation gating).
+///
+/// When native Scaleform `HUDMovie` (`bl2_hud_ready`) is active, `p1.dying1` renders BL2's authentic
+/// Fight For Your Life skull + bleed-out bar across `Downed | BleedingOut` and `p1.secondwind`
+/// renders BL2's animated Second Wind banner, so we restrict the fallback overlay banner to
+/// `DownPhase::Respawning` ("NEW-U RECONSTRUCTION...", where `p1.dying1` is `"off"`) and suppress
+/// redundant FFYL / Second Wind / New-U toasts while preserving distinct mission/loot status toasts.
+pub(super) fn append_down_and_toast_overlay_rects(
+    rects: &mut Vec<crate::overlay::Rect>,
+    width: u32,
+    height: u32,
+    down_phase: DownPhase,
+    ffyl_remaining_ratio: Option<f32>,
+    second_wind_active: bool,
+    status_toast: Option<&str>,
+    bl2_hud_ready: bool,
+) {
+    let draw_down_fallback = if bl2_hud_ready {
+        down_phase == DownPhase::Respawning
+    } else {
+        down_phase != DownPhase::Alive || second_wind_active
+    };
+    if draw_down_fallback {
+        rects.extend(crate::overlay::rects_down_state_overlay(
+            width,
+            height,
+            down_phase,
+            ffyl_remaining_ratio,
+            second_wind_active,
+        ));
+    }
+    if let Some(toast) = status_toast.map(str::trim).filter(|s| !s.is_empty()) {
+        // Always suppress the plain `"SECOND WIND!"` toast box (the dedicated Second Wind banner
+        // owns it and outlasts/precedes the 3.5 s toast timer without a stray 1 s pop-in).
+        let is_redundant_down_toast = toast.eq_ignore_ascii_case("SECOND WIND!")
+            || (matches!(down_phase, DownPhase::Downed | DownPhase::BleedingOut)
+                && toast.eq_ignore_ascii_case("FIGHT FOR YOUR LIFE!"))
+            || (matches!(down_phase, DownPhase::BleedingOut | DownPhase::Respawning)
+                && toast.eq_ignore_ascii_case("NEW-U RECONSTRUCTION..."));
+        if !is_redundant_down_toast {
+            rects.extend(crate::overlay::rects_status_toast(width, height, toast));
+        }
+    }
+}
+
+/// Feeds live [`ProjectileWorld`] render samples (glowing elemental/normal bullets, rockets, spinning Tediore
+/// throws) and [`ExplosionVfxEvent`] flash bursts into [`VfxState`]'s existing 3D quad/billboard VFX pipeline
+/// (zero overhead when empty; clean-room host visual approximation, **UNVERIFIED**).
+pub fn render_projectile_visual_frame(vfx: &mut VfxState, frame: &ProjectileVisualFrame) {
+    if frame.is_empty() {
+        return;
+    }
+    for sample in &frame.samples {
+        let pos = [sample.pos[0] as f32, sample.pos[1] as f32, sample.pos[2] as f32];
+        if !pos.iter().all(|c| c.is_finite()) {
+            continue;
+        }
+        let color = element_vfx_color(sample.element);
+        let delta = [
+            sample.pos[0] - sample.prev_pos[0],
+            sample.pos[1] - sample.prev_pos[1],
+            sample.pos[2] - sample.prev_pos[2],
+        ];
+        let step_len = length(delta);
+        let dir = normalize(sample.vel)
+            .or_else(|| normalize(delta))
+            .unwrap_or([1.0, 0.0, 0.0]);
+        match sample.kind {
+            ProjectileKind::LightBullet | ProjectileKind::SplitChild => {
+                let tail_len = step_len.clamp(36.0, 140.0);
+                let tail = [
+                    (sample.pos[0] - dir[0] * tail_len) as f32,
+                    (sample.pos[1] - dir[1] * tail_len) as f32,
+                    (sample.pos[2] - dir[2] * tail_len) as f32,
+                ];
+                vfx.spawn_tracer(tail, pos, color);
+            }
+            ProjectileKind::Rocket => {
+                let tail_len = step_len.clamp(72.0, 210.0);
+                let tail = [
+                    (sample.pos[0] - dir[0] * tail_len) as f32,
+                    (sample.pos[1] - dir[1] * tail_len) as f32,
+                    (sample.pos[2] - dir[2] * tail_len) as f32,
+                ];
+                vfx.spawn_tracer(tail, pos, color);
+                vfx.spawn_muzzle_flash(pos, 10.5);
+            }
+            ProjectileKind::ThrownWeapon => {
+                let tail_len = step_len.clamp(28.0, 72.0);
+                let tail = [
+                    (sample.pos[0] - dir[0] * tail_len) as f32,
+                    (sample.pos[1] - dir[1] * tail_len) as f32,
+                    (sample.pos[2] - dir[2] * tail_len) as f32,
+                ];
+                vfx.spawn_tracer(tail, pos, color);
+                // Spinning cross-beams perpendicular to flight axis representing the tumbling thrown Tediore gun.
+                let ref_up = if dir[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] };
+                let u = normalize([
+                    ref_up[1] * dir[2] - ref_up[2] * dir[1],
+                    ref_up[2] * dir[0] - ref_up[0] * dir[2],
+                    ref_up[0] * dir[1] - ref_up[1] * dir[0],
+                ])
+                .unwrap_or([0.0, 1.0, 0.0]);
+                let v = [
+                    dir[1] * u[2] - dir[2] * u[1],
+                    dir[2] * u[0] - dir[0] * u[2],
+                    dir[0] * u[1] - dir[1] * u[0],
+                ];
+                let ang = sample.age_s * 18.0;
+                let (sa, ca) = (sin_f64(ang), cos_f64(ang));
+                let arm = 18.0;
+                let ax = [
+                    (u[0] * ca + v[0] * sa) * arm,
+                    (u[1] * ca + v[1] * sa) * arm,
+                    (u[2] * ca + v[2] * sa) * arm,
+                ];
+                let bx = [
+                    (-u[0] * sa + v[0] * ca) * arm,
+                    (-u[1] * sa + v[1] * ca) * arm,
+                    (-u[2] * sa + v[2] * ca) * arm,
+                ];
+                let a0 = [(sample.pos[0] - ax[0]) as f32, (sample.pos[1] - ax[1]) as f32, (sample.pos[2] - ax[2]) as f32];
+                let a1 = [(sample.pos[0] + ax[0]) as f32, (sample.pos[1] + ax[1]) as f32, (sample.pos[2] + ax[2]) as f32];
+                let b0 = [(sample.pos[0] - bx[0]) as f32, (sample.pos[1] - bx[1]) as f32, (sample.pos[2] - bx[2]) as f32];
+                let b1 = [(sample.pos[0] + bx[0]) as f32, (sample.pos[1] + bx[1]) as f32, (sample.pos[2] + bx[2]) as f32];
+                vfx.spawn_tracer(a0, a1, color);
+                vfx.spawn_tracer(b0, b1, color);
+                vfx.spawn_muzzle_flash(pos, 7.5);
+            }
+        }
+    }
+    for exp in &frame.explosions {
+        let origin = [exp.origin[0] as f32, exp.origin[1] as f32, exp.origin[2] as f32];
+        let normal = [exp.normal[0] as f32, exp.normal[1] as f32, exp.normal[2] as f32];
+        if !origin.iter().all(|c| c.is_finite()) {
+            continue;
+        }
+        let color = element_vfx_color(exp.element);
+        let flash_size = if exp.radius.is_finite() && exp.radius > 0.0 {
+            (exp.radius as f32 * 0.35).clamp(18.0, 96.0)
+        } else {
+            32.0
+        };
+        vfx.spawn_muzzle_flash(origin, flash_size);
+        let ray_len = if exp.radius.is_finite() && exp.radius > 0.0 {
+            (exp.radius * 0.45).clamp(24.0, 120.0)
+        } else {
+            48.0
+        };
+        const SPOKES: [[f64; 3]; 8] = [
+            [1.0, 0.0, 0.25],
+            [-1.0, 0.0, 0.25],
+            [0.0, 1.0, 0.25],
+            [0.0, -1.0, 0.25],
+            [0.707, 0.707, 0.45],
+            [-0.707, 0.707, 0.45],
+            [0.707, -0.707, 0.45],
+            [-0.707, -0.707, 0.45],
+        ];
+        for spoke in SPOKES {
+            if let Some(dir) = normalize(spoke) {
+                let tip = [
+                    (exp.origin[0] + dir[0] * ray_len) as f32,
+                    (exp.origin[1] + dir[1] * ray_len) as f32,
+                    (exp.origin[2] + dir[2] * ray_len) as f32,
+                ];
+                vfx.spawn_tracer(origin, tip, color);
+            }
+        }
+        vfx.spawn_impact(origin, normal);
+    }
+    for &(pos, normal, _) in &frame.impacts {
+        vfx.spawn_impact(pos, normal);
+    }
+    for &(start, end, elem) in &frame.elemental_tracers {
+        vfx.spawn_tracer(start, end, element_vfx_color(elem));
+    }
+}
+
+pub(super) fn render_projectile_visual_frame_with_muzzle(
+    vfx: &mut VfxState,
+    frame: &ProjectileVisualFrame,
+    muzzle: Option<[f32; 3]>,
+) {
+    if frame.is_empty() {
+        return;
+    }
+    if !frame.elemental_tracers.is_empty()
+        && let Some(m) = muzzle
+    {
+        vfx.spawn_muzzle_flash(m, 10.5);
+    }
+    let mut adjusted = frame.clone();
+    if let Some(m) = muzzle {
+        for (start, _, _) in &mut adjusted.elemental_tracers {
+            *start = m;
+        }
+    }
+    render_projectile_visual_frame(vfx, &adjusted);
+}
+
+/// Primes equipped 3D weapon thumbnails directly from already-loaded [`LoadoutVisuals`] (zero `.upk` re-decode).
+pub(super) fn prime_equipped_weapon_thumbs(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    thumbs: &mut InventoryThumbLayer,
+    view: &InventoryOverlayView,
+    weapons: Option<&LoadoutVisuals>,
+) {
+    let Some(weapons) = weapons else {
+        return;
+    };
+    let refs: [Option<&WeaponVisualSlot>; MAX_LOADOUT_SLOTS] =
+        std::array::from_fn(|idx| weapons.slot(idx));
+    thumbs.prime_from_loadout_visuals(device, queue, view, &refs);
+}
+
+/// Builds [`InspectViewParams`] for a weapon or non-weapon gear item in Inspect mode, preserving user
+/// `inspect_zoom` scaling on top of the calibrated base zoom and card-clearing NDC center offset (`UNVERIFIED`).
+pub(super) fn inspect_view_params_for_item(
+    yaw_deg: f32,
+    pitch_deg: f32,
+    inspect_zoom: f32,
+    is_weapon: bool,
+) -> InspectViewParams {
+    let base_zoom = if is_weapon {
+        INSPECT_WEAPON_BASE_ZOOM
+    } else {
+        INSPECT_GEAR_BASE_ZOOM
+    };
+    InspectViewParams::new(yaw_deg, pitch_deg, inspect_zoom * base_zoom)
+        .with_center_offset_ndc(INSPECT_WEAPON_CENTER_OFFSET_NDC)
+}
+
+/// Renders the inspected 3D weapon or 3D gear item (`Shield`, `GrenadeMod`, `ClassMod`, `Relic`) large &
+/// centered over the procedural BL2 Vault Arch SDF backdrop before `WindowedUiLayer` overlays the plain blue
+/// `mainCard` and Inspect tooltip strip.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn render_inspect_weapon_layer(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    encoder: &mut wgpu::CommandEncoder,
+    target: &wgpu::TextureView,
+    format: wgpu::TextureFormat,
+    size: (u32, u32),
+    view: &InventoryOverlayView,
+    cooked: &Option<PathBuf>,
+    inventory_thumbs: &mut Option<InventoryThumbLayer>,
+    weapons: Option<&LoadoutVisuals>,
+    weapon_builder: Option<&mut crate::inventory_thumbs::ThumbWeaponAssembler<'_>>,
+    gear_builder: Option<&mut ThumbGearAssembler<'_>>,
+) {
+    let Some(card) = view.selected_card.as_ref() else {
+        return;
+    };
+    let params = inspect_view_params_for_item(
+        view.inspect_yaw_deg,
+        view.inspect_pitch_deg,
+        view.inspect_zoom,
+        card.is_weapon,
+    );
+
+    if !card.is_weapon {
+        let (Some(gear_kind), Some(spec)) = (card.gear_slot, view.gear_visual(card.id)) else {
+            return;
+        };
+        if !spec.has_3d_asset() {
+            return;
+        }
+        let thumbs = inventory_thumbs
+            .get_or_insert_with(|| InventoryThumbLayer::new(device, format, cooked.clone()));
+        let _ = thumbs.render_inspect_gear_with_assembler(
+            device,
+            queue,
+            encoder,
+            target,
+            format,
+            size,
+            card.id,
+            gear_kind,
+            spec,
+            card.rarity_color,
+            params,
+            gear_builder,
+        );
+        return;
+    }
+
+    let Some(slot) = view.weapon_slot(card.id) else {
+        return;
+    };
+    let thumbs = inventory_thumbs
+        .get_or_insert_with(|| InventoryThumbLayer::new(device, format, cooked.clone()));
+
+    // Zero-decode fast path: if the inspected weapon is currently in Maya's equipped 4-slot loadout,
+    // reuse its already-assembled `WeaponVisualSlot` directly!
+    if let Some(weapons) = weapons
+        && let Some(eq_idx) = view
+            .equipped_weapons
+            .iter()
+            .position(|c| c.as_ref().is_some_and(|w| w.id == card.id))
+        && let Some(visual) = weapons.slot(eq_idx)
+    {
+        let _ = thumbs.render_inspect_weapon_from_visual(
+            device, queue, encoder, target, format, size, card.id, slot, visual, params,
+        );
+        return;
+    }
+
+    let _ = thumbs.render_inspect_weapon(
+        device,
+        queue,
+        encoder,
+        target,
+        format,
+        size,
+        card.id,
+        slot,
+        params,
+        weapon_builder,
+    );
+}
+
+/// Strips the 4 fallback 2D hip-fire crosshair ticks centered on the viewport when aiming down
+/// sights or looking through a magnifying scope (`hide_hip_crosshair = true`), while keeping any
+/// fallback status bars or ammo readout panels intact (lane WE-INT; **UNVERIFIED**).
+pub(super) fn strip_center_hip_crosshair_rects(rects: &mut Vec<crate::overlay::Rect>, width: u32, height: u32) {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let cx = width as f32 * 0.5;
+    let cy = height as f32 * 0.5;
+    rects.retain(|rc| {
+        let inside_center = rc.x0 >= cx - 12.0
+            && rc.x1 <= cx + 12.0
+            && rc.y0 >= cy - 12.0
+            && rc.y1 <= cy + 12.0;
+        !inside_center
+    });
+}
+
+/// The scene with pawns and glowing 3D VFX drawn inside its reverse-Z pass, followed by Maya's first-person arms and
+/// attached 3D Gestalt weapon sharing Maya's cleared first-person reverse-Z depth buffer (lanes H6-SKIN, H-PAWNS, G4).
+/// When `hide_viewmodel` is true (e.g. Inventory open, Front-End menu, or magnifying scope zoom), first-person arms
+/// and weapon are suppressed cleanly.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_world(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    encoder: &mut wgpu::CommandEncoder,
+    target: &wgpu::TextureView,
+    size: (u32, u32),
+    vp: &Mat4,
+    view: &ViewPose,
+    lighting: &crate::render::Lighting,
+    feel_offset: ([f32; 3], [f32; 3]),
+    combat_viewmodel_pose: CombatViewmodelPose,
+    backdrop: InventoryBackdropParams,
+    hide_viewmodel: bool,
+    renderer: &mut SceneRenderer,
+    arms: &mut Option<crate::anim::arms::ArmsLayer>,
+    weapons: &mut Option<LoadoutVisuals>,
+    vfx_renderer: &mut Option<VfxRenderer>,
+    vfx_state: &VfxState,
+    ambient_vfx: Option<&AmbientVfxState>,
+    pawns: &mut Option<PawnLayer>,
+    rerez_maya: &mut RerezMayaRenderer,
+    podium_maya: &mut RerezMayaRenderer,
+    rerez_visual: Option<RerezMayaVisual>,
+    menu_podium_avatar: Option<([f32; 3], Rotator)>,
+    cooked: Option<&Path>,
+) -> Result<(), String> {
+    let mut draw_vfx = false;
+    if let Some(vfx) = vfx_renderer.as_mut() {
+        let [_, right_d, up_d] = rotator_axes(view.rotation);
+        let right = [right_d[0] as f32, right_d[1] as f32, right_d[2] as f32];
+        let up = [up_d[0] as f32, up_d[1] as f32, up_d[2] as f32];
+        if let Ok(quads) = vfx.update_with_ambient(queue, vp, view.eye, right, up, vfx_state, ambient_vfx) {
+            draw_vfx = quads > 0;
+        }
+    }
+    if let Some(pawns) = pawns.as_mut() {
+        pawns.prepare_with_device(device, queue, encoder, vp, lighting)?;
+    }
+    let scene_fmt = renderer.scene_color_format();
+    if rerez_visual.is_some() {
+        rerez_maya.prepare(device, queue, encoder, scene_fmt, vp, lighting, cooked, rerez_visual);
+        podium_maya.ready_to_draw = false;
+    } else if let Some((feet_pos, podium_rot)) = menu_podium_avatar {
+        rerez_maya.ready_to_draw = false;
+        podium_maya.prepare_at_feet(
+            device,
+            queue,
+            encoder,
+            scene_fmt,
+            vp,
+            lighting,
+            cooked,
+            feet_pos,
+            podium_rot,
+            false,
+        );
+    } else {
+        rerez_maya.ready_to_draw = false;
+        podium_maya.ready_to_draw = false;
+    }
+    let draw_rerez = rerez_maya.ready_to_draw;
+    let draw_podium = podium_maya.ready_to_draw;
+    if pawns.is_some() || draw_vfx || draw_rerez || draw_podium {
+        let vfx_ref = vfx_renderer.as_ref();
+        let rerez_ref: &RerezMayaRenderer = rerez_maya;
+        let podium_ref: &RerezMayaRenderer = podium_maya;
+        renderer.encode_with_backdrop(
+            device,
+            queue,
+            encoder,
+            target,
+            size,
+            vp,
+            view.eye,
+            backdrop,
+            &mut |pass| {
+                if let Some(p) = pawns.as_ref() {
+                    p.draw(pass);
+                }
+                if draw_rerez {
+                    rerez_ref.draw(pass);
+                }
+                if draw_podium {
+                    podium_ref.draw(pass);
+                }
+                if draw_vfx && let Some(vfx) = vfx_ref {
+                    vfx.draw(pass);
+                }
+            },
+        );
+    } else {
+        renderer.encode_with_backdrop(
+            device,
+            queue,
+            encoder,
+            target,
+            size,
+            vp,
+            view.eye,
+            backdrop,
+            &mut |_| {},
+        );
+    }
+    if !hide_viewmodel {
+        let weapon_family = weapons
+            .as_ref()
+            .map(LoadoutVisuals::active_family)
+            .unwrap_or(WeaponFamily::Pistol);
+        if let Some(arms) = arms.as_mut() {
+            // WE-INT Locked-Rig ADS / Melee / Grenade: compose `ads_rig_camera_offset` into
+            // `ArmsLayer`'s camera-space root offset BEFORE skinning and BEFORE extracting
+            // `R_Weapon_Bone`, while keeping `LoadoutVisuals::combat_pose` neutral whenever an
+            // arms rig drives `R_Weapon_Bone` so Maya's hands AND weapon move rigidly as ONE
+            // locked unit with zero hand detachment.
+            let pose = combat_viewmodel_pose.sanitized();
+            let locked_arms_feel = if pose.is_neutral() {
+                feel_offset
+            } else {
+                let (dpos, drot) = crate::viewmodel::ads_rig_camera_offset(weapon_family, pose);
+                let ads_damp = (1.0 - 0.8 * pose.ads_blend).clamp(0.2, 1.0);
+                let clean = |v: f32| if v.is_finite() { v } else { 0.0 };
+                (
+                    [
+                        clean(feel_offset.0[0]) * ads_damp + dpos[0],
+                        clean(feel_offset.0[1]) * ads_damp + dpos[1],
+                        clean(feel_offset.0[2]) * ads_damp + dpos[2],
+                    ],
+                    [
+                        clean(feel_offset.1[0]) * ads_damp + drot[0],
+                        clean(feel_offset.1[1]) * ads_damp + drot[1],
+                        clean(feel_offset.1[2]) * ads_damp + drot[2],
+                    ],
+                )
+            };
+            arms.set_feel_offset(locked_arms_feel);
+            arms.encode(device, queue, encoder, target, size, lighting)?;
+        }
+        if let Some(weapons) = weapons.as_mut() {
+            let bone = arms.as_ref().and_then(crate::anim::arms::ArmsLayer::weapon_attachment);
+            let native_arms = arms.as_ref().is_some_and(crate::anim::arms::ArmsLayer::has_native_clips);
+            // Apply `combat_pose` directly on `LoadoutVisuals` ONLY when no arms rig drives
+            // `R_Weapon_Bone` (`bone.is_none()`). When arms are present (native `.upk` or
+            // procedural IK), `ArmsLayer` has already moved the entire arms+weapon rig rigidly
+            // together, so `weapons` stays neutral (`0.0, 0.0, 0.0`) with zero detached hands.
+            if bone.is_none() {
+                weapons.set_combat_pose(
+                    combat_viewmodel_pose.ads_blend,
+                    combat_viewmodel_pose.melee_t,
+                    combat_viewmodel_pose.grenade_t,
+                );
+            } else {
+                weapons.set_combat_pose(0.0, 0.0, 0.0);
+            }
+            let depth = arms.as_ref().and_then(crate::anim::arms::ArmsLayer::depth_texture_view);
+            weapons.encode_with_arms_mode(
+                device,
+                queue,
+                encoder,
+                target,
+                size,
+                view,
+                lighting,
+                bone.as_ref(),
+                native_arms,
+                depth,
+                feel_offset,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+impl Drawer for PlayDrawer {
+    fn window_size(&self) -> Option<(u32, u32)> {
+        self.window
+    }
+
+    fn attach(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Result<(), String> {
+        let started = Instant::now();
+        let plan = self.plan.take().ok_or("the scene is attached already")?;
+        let mut renderer = if let Some(gpu_textures) = &mut self.gpu_textures {
+            SceneRenderer::new_with_gpu_textures(
+                device,
+                queue,
+                format,
+                &plan,
+                self.lighting,
+                gpu_textures,
+            )?
+        } else {
+            SceneRenderer::new(device, queue, format, &plan, self.lighting, &mut self.textures)?
+        };
+        renderer.set_post_process(
+            device,
+            queue,
+            self.post_process.clone().unwrap_or_default(),
+            self.post_process_lut.as_ref(),
+        );
+        if !self.dynamic_lights.is_empty() {
+            renderer.set_dynamic_lights(queue, &self.dynamic_lights);
+        }
+        let scene_fmt = renderer.scene_color_format();
+        let terrain_meshes = std::mem::take(&mut self.terrain_meshes);
+        let (uploaded_terrain_meshes, uploaded_terrain_tris) = if !terrain_meshes.is_empty() {
+            let terrain = TerrainRenderer::from_meshes(
+                device,
+                queue,
+                scene_fmt,
+                &terrain_meshes,
+                &mut self.textures,
+            )
+            .map_err(|e| format!("uploading terrain: {e}"))?;
+            let stats = terrain.stats();
+            renderer.set_terrain(Some(terrain));
+            (stats.meshes, stats.triangles)
+        } else {
+            (0, 0)
+        };
+        let bsp_batches = std::mem::take(&mut self.bsp_batches);
+        let bsp_materials = std::mem::take(&mut self.bsp_materials);
+        let (uploaded_bsp_batches, uploaded_bsp_tris) = if !bsp_batches.is_empty() {
+            let textures = &mut self.textures;
+            let bsp = BspRenderer::from_batches(
+                device,
+                queue,
+                scene_fmt,
+                &bsp_batches,
+                |mat_path| {
+                    let paths = mat_path.and_then(|p| bsp_materials.get(p));
+                    resolve_bsp_material_input(paths, textures)
+                },
+            )
+            .map_err(|e| format!("uploading BSP: {e}"))?;
+            let count = bsp.batch_count();
+            let tris = bsp.triangle_count();
+            renderer.set_bsp(Some(bsp));
+            (count, tris)
+        } else {
+            (0, 0)
+        };
+        if let Some(arms) = &mut self.arms {
+            arms.attach_with_queue(device, queue, format)?;
+        }
+        if let Some(weapons) = &mut self.weapons {
+            weapons.attach(device, queue, format)?;
+        }
+        if let Ok(vfx) = VfxRenderer::new(device, scene_fmt) {
+            self.vfx_renderer = Some(vfx);
+        }
+        if let Some(pawns) = &mut self.pawns {
+            pawns.attach(device, scene_fmt)?;
+        }
+        if let Some(ui) = &mut self.ui {
+            let initial_size = self.window.unwrap_or(crate::ui::DEFAULT_VIEWPORT_SIZE);
+            ui.attach(device, queue, format, initial_size)?;
+        }
+        self.format = Some(format);
+        let mut report = self.report.borrow_mut();
+        report.draw.upload_time = started.elapsed();
+        report.draw.upload = renderer.upload;
+        report.draw.draw_calls = renderer.draw_calls();
+        report.draw.blended_instances = renderer.blended_instances();
+        report.draw.terrain_meshes = uploaded_terrain_meshes;
+        report.draw.terrain_triangles = uploaded_terrain_tris;
+        report.draw.bsp_batches = uploaded_bsp_batches;
+        report.draw.bsp_triangles = uploaded_bsp_tris;
+        report.draw.dynamic_lights = renderer.dynamic_light_count();
+        self.renderer = Some(renderer);
+        self.overlay = Some(crate::overlay::Overlay::new(device, format));
+        if self.inventory_prewarm_enabled
+            && self.prewarm_maya_rx.is_none()
+            && self.prewarm_startup_rx.is_none()
+            && let Some(cooked_dir) = self.cooked.clone()
+        {
+            let maya_cfg = self.maya_stage_config;
+            let (maya_tx, maya_rx) = mpsc::channel();
+            let (startup_tx, startup_rx) = mpsc::channel();
+            match std::thread::Builder::new()
+                .name("ow-inv-prewarm".to_string())
+                .spawn(move || {
+                    let _ = maya_tx.send(PreparedMayaAssets::load_cpu(&cooked_dir, &maya_cfg));
+                    let _ = startup_tx.send(PrewarmedStartupContext::open_startup(&cooked_dir));
+                }) {
+                Ok(_) => {
+                    self.prewarm_maya_rx = Some(maya_rx);
+                    self.prewarm_startup_rx = Some(startup_rx);
+                }
+                Err(err) => {
+                    eprintln!("play: failed to spawn ow-inv-prewarm thread ({err}); using lazy inventory load");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Routes pointer events into Front-End, Pause Menu, Fast Travel, Vending Machine, or Inventory UI hit-testers
+    /// while open (zero cost during closed gameplay; Wave 2 / WAB-INT, AI-assisted (Antigravity / Gemini 4 Neon)).
+    fn window_event(&mut self, event: &winit::event::WindowEvent) {
+        use winit::event::{ElementState, MouseButton, WindowEvent};
+        if self.front_end_menu.is_some()
+            || self.pause_menu.is_some()
+            || self.fast_travel_menu.is_some()
+            || self.vendor_ui.is_some()
+        {
+            match event {
+                WindowEvent::CursorMoved { position, .. } => {
+                    if position.x.is_finite() && position.y.is_finite() {
+                        let px = position.x as f32;
+                        let py = position.y as f32;
+                        self.last_cursor_physical_pos = Some((px, py));
+                        let viewport = self.size.or(self.window).unwrap_or((1280, 720));
+                        let in_bounds = viewport.0 > 0
+                            && viewport.1 > 0
+                            && px >= 0.0
+                            && py >= 0.0
+                            && px <= viewport.0 as f32
+                            && py <= viewport.1 as f32;
+                        if in_bounds && let Some(bridge) = self.action_bridge.as_ref() {
+                            let norm_x = px / viewport.0 as f32;
+                            let norm_y = py / viewport.1 as f32;
+                            if let Some(ref mut fe_state) = self.front_end_menu {
+                                if let Some(idx) = self
+                                    .ui
+                                    .as_ref()
+                                    .filter(|u| u.is_bl2_pause_ready())
+                                    .and_then(|u| u.handle_front_end_hover(norm_x, norm_y, fe_state))
+                                {
+                                    bridge.set_front_end_hover(idx);
+                                }
+                            } else if self.pause_menu.is_none()
+                                && let Some(ref mut ft_state) = self.fast_travel_menu
+                                && let Some(
+                                    FastTravelClickTarget::LocationRow(idx)
+                                    | FastTravelClickTarget::MapPin(idx),
+                                ) = self
+                                    .ui
+                                    .as_mut()
+                                    .filter(|u| u.is_bl2_fast_travel_ready())
+                                    .and_then(|u| {
+                                        u.handle_fast_travel_hover(norm_x, norm_y, ft_state)
+                                    })
+                            {
+                                bridge.set_fast_travel_hover(idx);
+                            }
+                        }
+                    }
+                }
+                WindowEvent::Focused(false) => {
+                    self.last_cursor_physical_pos = None;
+                }
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    button: MouseButton::Left,
+                    ..
+                } => {
+                    let viewport = self.size.or(self.window).unwrap_or((1280, 720));
+                    if viewport.0 > 0
+                        && viewport.1 > 0
+                        && let Some((px, py)) = self.last_cursor_physical_pos
+                        && px.is_finite()
+                        && py.is_finite()
+                        && px >= 0.0
+                        && py >= 0.0
+                        && px <= viewport.0 as f32
+                        && py <= viewport.1 as f32
+                        && let Some(bridge) = self.action_bridge.as_ref()
+                    {
+                        let norm_x = px / viewport.0 as f32;
+                        let norm_y = py / viewport.1 as f32;
+                        if let Some(ref mut fe_state) = self.front_end_menu {
+                            if let Some(action) = self
+                                .ui
+                                .as_ref()
+                                .filter(|u| u.is_bl2_pause_ready())
+                                .and_then(|u| u.handle_front_end_click(norm_x, norm_y, fe_state))
+                            {
+                                bridge.push_front_end_action(action);
+                            }
+                        } else if let Some(ref pause_state) = self.pause_menu {
+                            // Never fall through to invisible centered fallback hitboxes when native
+                            // Scaleform `TitleMenusClik` is rendering the Pause Menu.
+                            let bl2_pause_ready =
+                                self.ui.as_ref().is_some_and(WindowedUiLayer::is_bl2_pause_ready);
+                            let hit = if bl2_pause_ready {
+                                self.ui
+                                    .as_ref()
+                                    .and_then(|u| u.handle_pause_click(norm_x, norm_y, pause_state))
+                            } else {
+                                crate::overlay::hit_test_pause_menu_overlay(
+                                    viewport.0,
+                                    viewport.1,
+                                    px,
+                                    py,
+                                    pause_state,
+                                )
+                            };
+                            if let Some(idx) = hit {
+                                bridge.push_pause_click(idx);
+                            }
+                        } else if let Some(ref mut ft_state) = self.fast_travel_menu
+                            && let Some(action) = self
+                                .ui
+                                .as_mut()
+                                .filter(|u| u.is_bl2_fast_travel_ready())
+                                .and_then(|u| u.handle_fast_travel_click(norm_x, norm_y, ft_state))
+                        {
+                            bridge.push_fast_travel_action(action);
+                        } else if self.vendor_ui.is_some()
+                            && let Some(action) = self
+                                .ui
+                                .as_ref()
+                                .filter(|u| u.is_bl2_vendor_ready())
+                                .and_then(|u| u.handle_vendor_click(norm_x, norm_y))
+                        {
+                            bridge.push_vendor_click(action);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        if self.inventory_ui.is_some() {
+            self.handle_inventory_window_event(event);
+        }
+    }
+
+    fn snapshot(&mut self, snapshot: &Snapshot) {
+        if snapshot.view.is_some() {
+            self.view = snapshot.view;
+        }
+        self.feel_offset = snapshot.weapon_feel_offset;
+        self.pending_active_slot = snapshot.active_weapon_slot;
+        if let Some(slot_idx) = snapshot.active_weapon_slot
+            && let Some(weapons) = &mut self.weapons
+        {
+            weapons.set_active(slot_idx);
+        }
+        if let Some(arms) = &mut self.arms {
+            arms.set_feel_offset(self.feel_offset);
+            if let Some(weapons) = &self.weapons {
+                arms.set_weapon_family(weapons.active_family());
+            }
+            arms.snapshot(snapshot.view, snapshot.sim_time);
+            if let Some(action) = snapshot.arms_action
+                && let Err(err) = arms.trigger_action(action)
+            {
+                self.report.borrow_mut().arms_action_errors.push(err.to_string());
+            }
+        }
+        let vfx_dt = snapshot.sim_time.saturating_sub(self.vfx_sim_time).as_secs_f32();
+        self.vfx_sim_time = snapshot.sim_time;
+        let clamped_vfx_dt = if vfx_dt.is_finite() && vfx_dt > 0.0 {
+            vfx_dt.min(0.25)
+        } else {
+            0.0
+        };
+        if clamped_vfx_dt > 0.0 {
+            self.vfx_state.step(clamped_vfx_dt);
+            if let Some(ambient) = &mut self.ambient_vfx {
+                ambient.step(clamped_vfx_dt);
+            }
+        }
+        let audio_dt = match self.audio_sim_time.replace(snapshot.sim_time) {
+            Some(prev) => {
+                let raw = snapshot.sim_time.saturating_sub(prev).as_secs_f32();
+                if raw.is_finite() && raw > 0.0 { raw.min(0.25) } else { 0.0 }
+            }
+            None => 0.0,
+        };
+        if let Some(audio) = &mut self.audio {
+            audio.sync_snapshot(snapshot, audio_dt);
+            let world_has_chest_open = snapshot.world_audio_cues.contains(&WorldAudioCue::ChestOpen);
+            let hud_tracks_level_up = snapshot.hud.as_ref().and_then(|h| h.exp_level).is_some();
+            for &cue in &snapshot.extra_audio_cues {
+                if cue == PlayAudioCue::ChestOpen && world_has_chest_open {
+                    continue;
+                }
+                if cue == PlayAudioCue::LevelUp && hud_tracks_level_up {
+                    continue;
+                }
+                let _ = audio.trigger_cue(cue);
+            }
+            self.report.borrow_mut().audio = Some(audio.stats());
+        }
+        self.vfx_state.set_phaselock_orb(snapshot.phaselock_orb);
+        self.vfx_state.set_loot_beams(&snapshot.loot_beams);
+        let active_muzzle = self.view.map(|view| {
+            self.weapons.as_ref().map_or_else(
+                || {
+                    let [fwd, right, up] = rotator_axes(view.rotation);
+                    [
+                        view.eye[0] + (fwd[0] * 48.0 + right[0] * 11.0 - up[0] * 10.0) as f32,
+                        view.eye[1] + (fwd[1] * 48.0 + right[1] * 11.0 - up[1] * 10.0) as f32,
+                        view.eye[2] + (fwd[2] * 48.0 + right[2] * 11.0 - up[2] * 10.0) as f32,
+                    ]
+                },
+                |w| w.active_muzzle_world(&view),
+            )
+        });
+        if !snapshot.shot_vfx.is_empty()
+            && let Some(muzzle) = active_muzzle
+        {
+            let vfx_elem = snapshot.vfx_element_hint.unwrap_or(VfxElement::Kinetic);
+            for ev in &snapshot.shot_vfx {
+                if !self.vfx_state.spawn_elemental_shot_fx(
+                    muzzle,
+                    ev.end_point,
+                    vfx_elem,
+                    ev.primary_pellet,
+                ) {
+                    if ev.primary_pellet {
+                        let flash_scale = match ev.weapon_family {
+                            WeaponFamily::Shotgun | WeaponFamily::Launcher => 14.0,
+                            WeaponFamily::AssaultRifle | WeaponFamily::SniperRifle => 11.0,
+                            WeaponFamily::Pistol | WeaponFamily::Smg => 9.0,
+                        };
+                        self.vfx_state.spawn_muzzle_flash(muzzle, flash_scale);
+                    }
+                    self.vfx_state.spawn_tracer_default(muzzle, ev.end_point);
+                    if let Some(normal) = ev.hit_normal {
+                        self.vfx_state.spawn_impact(ev.end_point, normal);
+                    }
+                }
+            }
+        }
+        for &(center, elem, radius) in &snapshot.elemental_bursts {
+            let _ = self.vfx_state.spawn_elemental_burst(center, elem, radius);
+        }
+        for &(pos, elem, _is_child) in &snapshot.active_grenades {
+            let _ = self.vfx_state.spawn_status_tick_fx(pos, elem);
+        }
+        if !snapshot.enemy_health_bars.is_empty() {
+            self.status_vfx_accum += clamped_vfx_dt;
+            if self.status_vfx_accum >= 0.25 {
+                self.status_vfx_accum = 0.0;
+                for bar in &snapshot.enemy_health_bars {
+                    let center = [
+                        bar.world_head_pos[0],
+                        bar.world_head_pos[1],
+                        bar.world_head_pos[2] - 78.0,
+                    ];
+                    if bar.burning {
+                        let _ = self.vfx_state.spawn_status_tick_fx(center, VfxElement::Fire);
+                    }
+                    if bar.electrocuted {
+                        let _ = self.vfx_state.spawn_status_tick_fx(center, VfxElement::Shock);
+                    }
+                    if bar.corroding {
+                        let _ = self.vfx_state.spawn_status_tick_fx(center, VfxElement::Corrosive);
+                    }
+                    if bar.slagged {
+                        let _ = self.vfx_state.spawn_status_tick_fx(center, VfxElement::Slag);
+                    }
+                }
+            }
+        } else {
+            self.status_vfx_accum = 0.0;
+        }
+        if let Some(pvf) = self.action_bridge.as_ref().and_then(ActionBridge::take_projectile_visuals) {
+            render_projectile_visual_frame_with_muzzle(&mut self.vfx_state, &pvf, active_muzzle);
+        }
+        self.loadout_hud = snapshot.loadout_hud.clone();
+        if let Some(snaps) = &snapshot.pawn_snapshots {
+            if self.pawns.is_none()
+                && snaps.iter().any(|s| s.role == PawnRole::LootMarker)
+                && self.format.is_none()
+            {
+                self.pawns = Some(PawnLayer::new(Vec::new()));
+            }
+            if let Some(pawns) = &mut self.pawns {
+                pawns.snapshot(snapshot.sim_time);
+                let spawner = &mut self.pawn_spawner;
+                let sync_report = pawns.sync_snapshots(snaps, |snap, placement| {
+                    if snap.role == PawnRole::LootMarker {
+                        return loot_marker_pawn(&snap.actor.path, placement);
+                    }
+                    if let Some(cb) = spawner.as_mut() {
+                        cb(snap, placement)
+                    } else {
+                        Err("no dynamic pawn spawner or --world-pawns folder configured".into())
+                    }
+                });
+                self.report.borrow_mut().pawn_sync = Some(sync_report);
+            }
+        } else if let Some(pawns) = &mut self.pawns {
+            pawns.snapshot(snapshot.sim_time);
+            if let Some(actors) = &snapshot.pawns {
+                pawns.place_world(actors);
+            }
+        }
+        for u in &snapshot.door_updates {
+            if let Some(slot) = self.pending_door_updates.iter_mut().find(|prev| prev.key == u.key) {
+                *slot = *u;
+            } else {
+                self.pending_door_updates.push(*u);
+            }
+        }
+        for u in &snapshot.loot_transform_updates {
+            if let Some(slot) = self.pending_loot_updates.iter_mut().find(|prev| prev.key == u.key) {
+                *slot = *u;
+            } else {
+                self.pending_loot_updates.push(*u);
+            }
+        }
+        if snapshot.loadout_revision != self.last_loadout_revision {
+            self.last_loadout_revision = snapshot.loadout_revision;
+            if let Some(slots) = &snapshot.loadout_slots_sync {
+                self.pending_loadout_sync = Some(slots.clone());
+                self.prewarm_loadout_slots = slots.clone();
+            }
+        }
+        self.vendor_ui = snapshot.vendor_ui.clone();
+        self.inventory_ui = snapshot.inventory_ui.clone();
+        self.interact_prompt = snapshot.interact_prompt.clone();
+        self.mission_tracker = snapshot.mission_tracker.clone();
+        self.down_phase = snapshot.down_phase;
+        self.ffyl_remaining_ratio = snapshot.ffyl_remaining_ratio;
+        self.second_wind_active = snapshot.second_wind_active;
+        self.status_toast = snapshot.status_toast.clone();
+        self.injured_tip = snapshot.injured_tip.clone();
+        self.down_post_process = snapshot.down_post_process;
+        self.down_camera = snapshot.down_camera;
+        self.pause_menu = snapshot.pause_menu.clone();
+        self.floating_damage = snapshot.floating_damage.clone();
+        self.enemy_health_bars = snapshot.enemy_health_bars.clone();
+        self.dialog_subtitle = snapshot.dialog_subtitle.clone();
+        self.front_end_menu = snapshot.front_end_menu.clone();
+        self.minimap = snapshot.minimap.clone();
+        self.hitmarker = snapshot.hitmarker;
+        self.directional_damage = snapshot.directional_damage.clone();
+        self.xp_popups = snapshot.xp_popups.clone();
+        self.level_up_banner = snapshot.level_up_banner;
+        self.combat_viewmodel_pose = snapshot.combat_viewmodel_pose;
+        self.hud_skill_class = snapshot.hud_skill_class.clone();
+        self.effective_fov_deg = snapshot.effective_fov_deg;
+        self.grenade_counts = snapshot.grenade_counts;
+        self.scope_overlay = snapshot.scope_overlay;
+        self.hide_viewmodel_for_scope = snapshot.hide_viewmodel_for_scope;
+        self.hide_hip_crosshair = snapshot.hide_hip_crosshair;
+        self.menu_podium_avatar = snapshot.menu_podium_avatar;
+        if let Some(ui) = self.ui.as_mut() {
+            ui.set_hud_skill_class_overlay(self.hud_skill_class.clone());
+            ui.set_front_end_open(self.front_end_menu.is_some());
+            ui.set_hide_hip_crosshair(self.hide_hip_crosshair);
+        }
+        if let Some(bridge) = self.action_bridge.as_ref() {
+            if let Some(hunter) = bridge.take_selected_vault_hunter()
+                && let Some(ui) = self.ui.as_mut()
+            {
+                let _ = ui.switch_vault_hunter_skill_tree(hunter);
+            }
+            if let Some((saved_level, saved_allocs)) = bridge.take_skill_allocations_to_ui()
+                && let Some(ui) = self.ui.as_mut()
+            {
+                let tree = ui.skill_tree_mut();
+                let _ = tree.refund_all();
+                tree.set_player_level(saved_level.max(1));
+                let action_id = tree.action_skill().id.clone();
+                if let Some(act_alloc) = saved_allocs
+                    .iter()
+                    .find(|a| a.skill_path.eq_ignore_ascii_case(&action_id) && a.grade > 0)
+                {
+                    for _ in 0..act_alloc.grade {
+                        let _ = tree.allocate_action_skill();
+                    }
+                }
+                let mut node_coords: Vec<(usize, usize, usize, u8)> = Vec::new();
+                for (bi, branch) in tree.branches().iter().enumerate() {
+                    for (ni, node) in branch.nodes.iter().enumerate() {
+                        if let Some(a) = saved_allocs
+                            .iter()
+                            .find(|a| a.skill_path.eq_ignore_ascii_case(&node.id) && a.grade > 0)
+                        {
+                            node_coords.push((bi, node.tier, ni, a.grade));
+                        }
+                    }
+                }
+                node_coords.sort_by_key(|&(bi, tier, ni, _)| (bi, tier, ni));
+                for (bi, _tier, ni, grade) in node_coords {
+                    for _ in 0..grade {
+                        if tree.allocate_node(bi, ni).is_err() {
+                            break;
+                        }
+                    }
+                }
+                self.seeded_skill_level = Some(saved_level.max(1));
+            }
+            self.fast_travel_menu = bridge.get_fast_travel_menu();
+            self.vendor_details = bridge.get_vendor_details();
+            self.vendor_thumb_payload = bridge.get_vendor_thumbs();
+            self.rerez_visual = bridge.get_rerez_visual();
+            if let Some(notice) = bridge.take_respawn_cost_notice() {
+                let dur = if notice.duration_sec.is_finite() && notice.duration_sec > 0.0 {
+                    notice.duration_sec
+                } else {
+                    7.0
+                };
+                if let Some(ui) = self.ui.as_mut() {
+                    let _ = ui.show_hud_training_text(&notice.title, &notice.body, dur);
+                    let fee = notice.fee.min(i32::MAX as u32) as i32;
+                    if fee > 0 {
+                        let _ = ui.show_hud_cash_delta(notice.remaining_cash, -fee);
+                    }
+                }
+                self.active_respawn_notice = Some((notice, dur));
+            }
+        }
+        if let Some(view) = snapshot.badass_rank_view.clone() {
+            self.extracted_badass_rank_view = Some(view.clone());
+            if let Some(ui) = self.ui.as_mut() {
+                let _ = ui.set_badass_rank_view(view);
+            }
+        }
+        if let Some(view) = snapshot.mission_log_view.clone() {
+            self.sanctuary_mission_log_view = Some(view.clone());
+            if let Some(ui) = self.ui.as_mut() {
+                let _ = ui.set_mission_log_view(view);
+            }
+        }
+        self.hud = snapshot.hud.clone();
+        self.finished = snapshot.finished;
+        self.shot = snapshot.shot;
+
+        let prev_tab = self.active_status_tab;
+        let status_actions = self
+            .action_bridge
+            .as_ref()
+            .map(ActionBridge::take_status_menu_actions)
+            .unwrap_or_default();
+        if let Some(ui) = self.ui.as_mut() {
+            if let Some(inv_view) = self.inventory_ui.as_deref() {
+                sync_status_menu_views_with_mission(
+                    ui,
+                    &mut self.seeded_skill_level,
+                    &self.map_name,
+                    self.view,
+                    self.hud.as_ref(),
+                    inv_view,
+                    self.sanctuary_mission_log_view.as_ref(),
+                );
+            }
+            if !status_actions.is_empty() {
+                apply_status_menu_actions(ui, &status_actions);
+            }
+            self.active_status_tab = ui.active_status_tab();
+            if self.active_status_tab != prev_tab {
+                self.inventory_pointer.reset_interaction();
+                if !self.active_status_tab.is_inventory() {
+                    let _ = ui.set_inventory_hover(None, None);
+                }
+                let _ = ui.clear_non_inventory_hover();
+                if self.active_status_tab == StatusMenuTab::Map {
+                    sync_map_live_pose(ui, &self.map_name, self.view);
+                }
+            }
+            self.publish_skill_modifiers_if_changed();
+        } else {
+            for action in &status_actions {
+                if let StatusMenuAction::SetTab(tab) = *action {
+                    self.active_status_tab = tab;
+                }
+            }
+            if self.active_status_tab != prev_tab {
+                self.inventory_pointer.reset_interaction();
+            }
+        }
+    }
+
+    fn mouse_motion(&mut self, _dx: f64, _dy: f64) {}
+
+    fn encode(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        size: (u32, u32),
+        dt: Duration,
+    ) -> Result<(), String> {
+        self.size = Some(size);
+        let view = self.view.ok_or("the simulation gave no view")?;
+        let active_fov_deg = self
+            .effective_fov_deg
+            .filter(|f| f.is_finite())
+            .map_or(self.fov_deg, |f| f64::from(f).clamp(MIN_RENDER_FOV_DEG, MAX_FOV_DEG));
+        let vp = view_projection_fov_render(&view, size.0, size.1, NEAR, active_fov_deg)
+            .ok_or("the view's matrices are not finite")?;
+        let renderer = self.renderer.as_mut().ok_or("the scene is not attached")?;
+        if !self.pending_door_updates.is_empty() {
+            for u in self.pending_door_updates.drain(..) {
+                renderer.update_placement_transform(queue, &u.key, u.world_matrix);
+            }
+        }
+        if !self.pending_loot_updates.is_empty() {
+            for u in self.pending_loot_updates.drain(..) {
+                renderer.update_placement_transform(queue, &u.key, u.world_matrix);
+            }
+        }
+        if let Some(updated_slots) = self.pending_loadout_sync.take()
+            && let (Some(weapons), Some(builder), Some(format)) =
+                (&mut self.weapons, &mut self.weapon_builder, self.format)
+        {
+            weapons.sync_slots(&updated_slots, device, queue, format, &mut **builder);
+            if let Some(slot_idx) = self.pending_active_slot {
+                weapons.set_active(slot_idx);
+                if let Some(arms) = &mut self.arms {
+                    arms.set_weapon_family(weapons.active_family());
+                }
+            }
+        }
+        let lighting = self.lighting;
+        let feel_offset = self.feel_offset;
+        let combat_viewmodel_pose = self.combat_viewmodel_pose;
+        let has_3d_viewmodel = self.arms.is_some() || self.weapons.is_some();
+
+        let wants_inv_3d = self.wants_inventory_3d_overlay();
+        // Advance smooth 200 ms open / 140 ms close holographic tween + mouse-parallax sway.
+        self.inv_presentation.step_with_tab(
+            dt.as_secs_f32(),
+            self.inventory_ui.as_deref(),
+            wants_inv_3d,
+            self.inventory_pointer.last_pos_stage(),
+        );
+        let is_first_open_frame = self.inventory_ui.is_some() && !self.recorded_first_open;
+        if is_first_open_frame {
+            self.measuring_first_open = true;
+            self.first_open_encode_start = Some(Instant::now());
+        } else {
+            self.measuring_first_open = false;
+        }
+
+        // If the player opened Inventory before idle pre-warm finished, claim any ready off-thread results now.
+        if self.inventory_ui.is_some()
+            && let Some(format) = self.format
+        {
+            self.poll_ready_prewarm_receivers(device, queue, format);
+        }
+
+        // Zero-stall background pre-warm: run AT MOST ONE lightweight slice per closed idle frame once settled.
+        if self.inventory_ui.is_none()
+            && self.presented >= INVENTORY_PREWARM_START_FRAME
+            && self.inventory_prewarm_enabled
+            && !self.inventory_prewarm_done
+            && !self.inv_presentation.is_closing_fade(false)
+            && let Some(format) = self.format
+        {
+            self.step_inventory_prewarm_slice(device, queue, format, size);
+        }
+
+        if let Some((_, rem)) = self.active_respawn_notice.as_mut() {
+            let dt_s = dt.as_secs_f32();
+            if dt_s.is_finite() && dt_s > 0.0 {
+                *rem -= dt_s;
+            }
+            if !rem.is_finite() || *rem <= 0.0 {
+                self.active_respawn_notice = None;
+            }
+        }
+        let in_respawn_cinematic = self.down_phase == DownPhase::Respawning
+            || self.rerez_visual.is_some()
+            || self.down_post_process.new_u_tunnel_alpha > 0.05;
+        let backdrop = if self.inventory_ui.is_some() {
+            self.inv_presentation
+                .backdrop_for_tab(self.inventory_ui.as_deref(), wants_inv_3d)
+        } else if self.front_end_menu.is_some() {
+            // WD4: transparent TitleMenusClik composites directly over the live 3D Sanctuary/world scene.
+            InventoryBackdropParams::disabled()
+        } else if self.pause_menu.is_some() {
+            pause_menu_backdrop()
+        } else if self.vendor_ui.is_some() || self.fast_travel_menu.is_some() {
+            InventoryBackdropParams::inventory()
+        } else {
+            self.inv_presentation.backdrop_for_tab(None, wants_inv_3d)
+        };
+        let hide_viewmodel = self.hide_viewmodel_for_scope
+            || self.front_end_menu.is_some()
+            || self.inventory_ui.is_some()
+            || self.vendor_ui.is_some()
+            || self.pause_menu.is_some()
+            || self.fast_travel_menu.is_some()
+            || in_respawn_cinematic
+            || matches!(self.down_phase, DownPhase::BleedingOut | DownPhase::Respawning);
+        let renderer = self.renderer.as_mut().ok_or("the scene is not attached")?;
+        renderer
+            .post_process_mut()
+            .set_down_post_process(self.down_post_process);
+        draw_world(
+            device,
+            queue,
+            encoder,
+            target,
+            size,
+            &vp,
+            &view,
+            &lighting,
+            feel_offset,
+            combat_viewmodel_pose,
+            backdrop,
+            hide_viewmodel,
+            renderer,
+            &mut self.arms,
+            &mut self.weapons,
+            &mut self.vfx_renderer,
+            &self.vfx_state,
+            self.ambient_vfx.as_ref(),
+            &mut self.pawns,
+            &mut self.rerez_maya,
+            &mut self.podium_maya,
+            self.rerez_visual,
+            self.menu_podium_avatar,
+            self.cooked.as_deref(),
+        )?;
+        if wants_inv_3d
+            && let Some(inv_view) = self.inventory_ui.as_deref()
+            && let Some(format) = self.format
+        {
+            if inv_view.inspect_open {
+                render_inspect_weapon_layer(
+                    device,
+                    queue,
+                    encoder,
+                    target,
+                    format,
+                    size,
+                    inv_view,
+                    &self.cooked,
+                    &mut self.inventory_thumbs,
+                    self.weapons.as_ref(),
+                    self.weapon_builder.as_deref_mut(),
+                    self.gear_builder.as_deref_mut(),
+                );
+            } else if !inv_view.compare_active && inv_view.pending_swap_label.is_none() {
+                // Share ONE compiled `SkinnedSharedPipelines` with `InventoryThumbLayer` whenever available
+                // (or create `InventoryThumbLayer` right before lazy Maya load when native StatusMenu is active)
+                // so the skinned WGSL shader is never compiled twice on cold open.
+                let shared_pipelines = if let Some(thumbs) = self.inventory_thumbs.as_ref() {
+                    Some(thumbs.shared_skinned_pipelines())
+                } else if self.ui.as_ref().is_some_and(WindowedUiLayer::has_bl2_inventory) {
+                    let thumbs = self.inventory_thumbs.get_or_insert_with(|| {
+                        InventoryThumbLayer::new(device, format, self.cooked.clone())
+                    });
+                    Some(thumbs.shared_skinned_pipelines())
+                } else {
+                    None
+                };
+                let maya = self.inventory_maya.get_or_insert_with(|| {
+                    InventoryMayaStage::new(self.cooked.clone(), format)
+                        .with_config(self.maya_stage_config)
+                });
+                *maya.config_mut() = self.maya_stage_config;
+                if !maya.is_initialized() {
+                    maya.ensure_loaded_with_pipelines(device, queue, shared_pipelines);
+                }
+                maya.encode_into_with_lighting(
+                    device,
+                    queue,
+                    encoder,
+                    target,
+                    size.0,
+                    size.1,
+                    self.vfx_sim_time.as_secs_f32(),
+                    true,
+                    Some(&lighting),
+                );
+            }
+        } else if (self.vendor_ui.is_some() || self.fast_travel_menu.is_some())
+            && self.pause_menu.is_none()
+            && let Some(format) = self.format
+        {
+            let shared_pipelines = self
+                .inventory_thumbs
+                .as_ref()
+                .map(InventoryThumbLayer::shared_skinned_pipelines);
+            let profile_cfg = profile_maya_stage_config();
+            let maya = self.inventory_maya.get_or_insert_with(|| {
+                InventoryMayaStage::new(self.cooked.clone(), format).with_config(profile_cfg)
+            });
+            *maya.config_mut() = profile_cfg;
+            if !maya.is_initialized() {
+                maya.ensure_loaded_with_pipelines(device, queue, shared_pipelines);
+            }
+            maya.encode_into_with_lighting(
+                device,
+                queue,
+                encoder,
+                target,
+                size.0,
+                size.1,
+                self.vfx_sim_time.as_secs_f32(),
+                true,
+                Some(&lighting),
+            );
+        }
+        let mut hud_ui_rendered = false;
+        let mut bl2_hud_ready = false;
+        let mut bl2_inv_ready = false;
+        let mut bl2_vendor_ready = false;
+        let mut bl2_front_end_ready = false;
+        let mut bl2_pause_ready = false;
+        let mut bl2_fast_travel_ready = false;
+        if let Some(ui) = &mut self.ui {
+            if let Some(ref fe_state) = self.front_end_menu {
+                bl2_front_end_ready =
+                    ui.encode_front_end(device, queue, encoder, target, size, fe_state)?;
+            } else if let Some(ref pause_state) = self.pause_menu {
+                bl2_pause_ready =
+                    ui.encode_pause(device, queue, encoder, target, size, pause_state)?;
+            } else if let Some(ref ft_state) = self.fast_travel_menu {
+                bl2_fast_travel_ready =
+                    ui.encode_fast_travel(device, queue, encoder, target, size, ft_state)?;
+            } else if let Some(ref vendor_view) = self.vendor_ui {
+                let tab_override = self.vendor_thumb_payload.as_ref().and_then(|p| p.tab_override);
+                ui.set_vendor_details(self.vendor_details.clone());
+                if tab_override.is_some() && ui.bl2_vendor_driver().is_none() {
+                    let _ = ui.render_vendor(device, queue, size, vendor_view);
+                }
+                ui.set_vendor_tab_override(tab_override);
+                bl2_vendor_ready =
+                    ui.encode_vendor(device, queue, encoder, target, size, vendor_view)?;
+            } else if !in_respawn_cinematic {
+                if self.inventory_ui.is_some() || self.inv_presentation.is_closing_fade(false) {
+                    ui.set_inventory_presentation(
+                        self.inv_presentation.sway_yaw_deg(),
+                        self.inv_presentation.sway_pitch_deg(),
+                        self.inv_presentation.transition_t(),
+                    );
+                }
+                let bl2_state = ui
+                    .has_bl2_hud()
+                    .then(|| {
+                        let mut st = build_bl2_hud_state_from_snapshot(
+                            self.hud.as_ref(),
+                            self.loadout_hud.as_ref(),
+                            self.mission_tracker.as_ref(),
+                            self.down_phase,
+                            self.ffyl_remaining_ratio,
+                            self.second_wind_active,
+                            self.status_toast.as_deref(),
+                            self.injured_tip.as_deref(),
+                            self.interact_prompt.as_deref(),
+                        );
+                        if let Some((cur, max)) = self.grenade_counts {
+                            st.grenades = cur.min(max);
+                            st.grenades_max = max;
+                        }
+                        st
+                    });
+                if let Some(ui_snap) = ui.encode_with_bl2_ui(
+                    device,
+                    encoder,
+                    target,
+                    size,
+                    dt.as_secs_f32(),
+                    self.hud.as_ref(),
+                    bl2_state.as_ref(),
+                    self.inventory_ui.as_deref(),
+                )? {
+                    let ui_rendered = !ui_snap.movies.is_empty() && ui_snap.backend_wgpu;
+                    hud_ui_rendered = ui_snap.backend_wgpu && ui.has_active_hud_movies();
+                    bl2_hud_ready = hud_ui_rendered && ui.is_bl2_hud_ready();
+                    bl2_inv_ready = ui_rendered
+                        && (ui.is_bl2_inventory_ready() || ui.is_active_native_non_inventory_ready());
+                    self.report.borrow_mut().ui = Some(ui_snap);
+                }
+                if self.inv_presentation.is_closing_fade(self.inventory_ui.is_some()) {
+                    ui.encode_inventory_closing_fade(
+                        encoder,
+                        target,
+                        size.0,
+                        size.1,
+                        self.inv_presentation.transition_t(),
+                    );
+                }
+            }
+        }
+        if bl2_vendor_ready
+            && self.vendor_ui.is_some()
+            && let Some(format) = self.format
+            && let Some(payload) = self.vendor_thumb_payload.as_ref()
+            && let Some(v_layout) = self.ui.as_ref().and_then(WindowedUiLayer::vendor_visual_layout)
+        {
+            encode_vendor_3d_thumbs(
+                device,
+                queue,
+                encoder,
+                target,
+                format,
+                size,
+                v_layout,
+                payload,
+                &self.cooked,
+                &mut self.inventory_thumbs,
+                self.thumb_weapon_builder
+                    .as_deref_mut()
+                    .or_else(|| self.weapon_builder.as_deref_mut()),
+                self.gear_builder.as_deref_mut(),
+            );
+        }
+        if let Some(inv_view) = self.inventory_ui.as_deref() {
+            if wants_inv_3d
+                && bl2_inv_ready
+                && !inv_view.inspect_open
+                && let Some(format) = self.format
+                && let Some(layout) = self.ui.as_ref().and_then(WindowedUiLayer::inventory_visual_layout)
+            {
+                let active_tilt = self.ui.as_ref().and_then(WindowedUiLayer::active_inventory_tilt);
+                let thumbs = self
+                    .inventory_thumbs
+                    .get_or_insert_with(|| InventoryThumbLayer::new(device, format, self.cooked.clone()));
+                prime_equipped_weapon_thumbs(device, queue, thumbs, inv_view, self.weapons.as_ref());
+                let thumb_budget = if is_first_open_frame {
+                    0
+                } else {
+                    DEFAULT_MAX_THUMBS_PER_FRAME
+                };
+                thumbs.encode_with_tilt(
+                    device,
+                    queue,
+                    encoder,
+                    target,
+                    format,
+                    size,
+                    inv_view,
+                    layout,
+                    active_tilt,
+                    thumb_budget,
+                    self.thumb_weapon_builder
+                        .as_deref_mut()
+                        .or_else(|| self.weapon_builder.as_deref_mut()),
+                    self.gear_builder.as_deref_mut(),
+                );
+            }
+            self.last_inventory_open = true;
+        } else if self.last_inventory_open {
+            if let Some(thumbs) = &mut self.inventory_thumbs {
+                thumbs.clear_base_mesh_cache();
+            }
+            if let Some(ui) = self.ui.as_mut() {
+                ui.set_inventory_hover(None, None);
+                let _ = ui.clear_non_inventory_hover();
+            }
+            self.inventory_pointer.reset();
+            self.last_cursor_physical_pos = None;
+            self.last_inventory_open = false;
+        }
+        if let Some(overlay) = &self.overlay {
+            let rects = if let Some(fe_state) = self.front_end_menu.as_ref() {
+                if bl2_front_end_ready {
+                    Vec::new()
+                } else {
+                    crate::overlay::rects_interact_prompt(
+                        size.0,
+                        size.1,
+                        fe_state.page.header_title(),
+                    )
+                }
+            } else if let Some(pause_state) = self.pause_menu.as_ref() {
+                if bl2_pause_ready {
+                    Vec::new()
+                } else {
+                    crate::overlay::rects_pause_menu_overlay(size.0, size.1, pause_state)
+                }
+            } else if self.fast_travel_menu.is_some() {
+                if bl2_fast_travel_ready {
+                    Vec::new()
+                } else {
+                    crate::overlay::rects_interact_prompt(size.0, size.1, "FAST TRAVEL")
+                }
+            } else if let Some(inv_view) = self.inventory_ui.as_deref() {
+                crate::overlay::rects_inventory_overlay(size.0, size.1, inv_view, bl2_inv_ready)
+            } else if let Some(vendor_view) = self.vendor_ui.as_ref() {
+                if bl2_vendor_ready {
+                    Vec::new()
+                } else {
+                    crate::overlay::rects_vendor_overlay(size.0, size.1, vendor_view)
+                }
+            } else if in_respawn_cinematic {
+                Vec::new()
+            } else {
+                let mut r = crate::overlay::rects_first_person_gated(
+                    size.0,
+                    size.1,
+                    self.shot.as_ref(),
+                    self.hud.as_ref(),
+                    self.loadout_hud.as_ref(),
+                    has_3d_viewmodel,
+                    !hud_ui_rendered,
+                    !bl2_hud_ready,
+                    &vp,
+                );
+                if self.hide_hip_crosshair {
+                    strip_center_hip_crosshair_rects(&mut r, size.0, size.1);
+                }
+                if !self.enemy_health_bars.is_empty() {
+                    r.extend(crate::overlay::rects_enemy_health_bars(
+                        size.0,
+                        size.1,
+                        &vp,
+                        &self.enemy_health_bars,
+                    ));
+                }
+                if !self.floating_damage.is_empty() {
+                    r.extend(crate::overlay::rects_floating_damage_numbers(
+                        size.0,
+                        size.1,
+                        &vp,
+                        &self.floating_damage,
+                    ));
+                }
+                if let Some(ref sub) = self.dialog_subtitle {
+                    r.extend(crate::overlay::rects_dialog_subtitle(size.0, size.1, sub));
+                }
+                let mut wd3 = OverlayRenderer::new();
+                if let Some(ref scope) = self.scope_overlay {
+                    wd3.push_scope_overlay(size, scope);
+                }
+                if let Some(ref mm) = self.minimap {
+                    wd3.push_minimap(size, mm);
+                }
+                if let Some(ref hm) = self.hitmarker {
+                    wd3.push_hitmarker(size, hm);
+                }
+                if !self.directional_damage.is_empty() {
+                    wd3.push_directional_damage(size, &self.directional_damage);
+                }
+                if !self.xp_popups.is_empty() || self.level_up_banner.is_some() {
+                    wd3.push_xp_and_level_up(size, &self.xp_popups, self.level_up_banner.as_ref());
+                }
+                r.extend(wd3.into_rects());
+                if !bl2_hud_ready
+                    && let Some(prompt) = self.interact_prompt.as_deref()
+                {
+                    r.extend(crate::overlay::rects_interact_prompt(size.0, size.1, prompt));
+                }
+                append_down_and_toast_overlay_rects(
+                    &mut r,
+                    size.0,
+                    size.1,
+                    self.down_phase,
+                    self.ffyl_remaining_ratio,
+                    self.second_wind_active,
+                    self.status_toast.as_deref(),
+                    bl2_hud_ready,
+                );
+                if !bl2_hud_ready
+                    && let Some((notice, _)) = self.active_respawn_notice.as_ref()
+                {
+                    r.extend(crate::overlay::rects_reconstruction_notice_overlay(
+                        size.0,
+                        size.1,
+                        &notice.title,
+                        &notice.body,
+                        notice.fee,
+                        notice.remaining_cash,
+                        bl2_hud_ready,
+                    ));
+                }
+                r
+            };
+            if !rects.is_empty() {
+                overlay.encode(queue, encoder, target, size, &rects);
+            }
+        }
+        Ok(())
+    }
+
+    fn presented(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Result<(), String> {
+        let now = Instant::now();
+        self.presented += 1;
+        {
+            let mut report = self.report.borrow_mut();
+            let interval = self.last_present.map(|last| now.duration_since(last));
+            if let Some(iv) = interval {
+                report.draw.intervals.push(iv);
+            }
+            if self.measuring_first_open && !self.recorded_first_open {
+                let open_dur = interval.unwrap_or_else(|| {
+                    self.first_open_encode_start
+                        .map_or(Duration::ZERO, |s| now.saturating_duration_since(s))
+                });
+                report.first_inventory_open_ms = Some(open_dur.as_secs_f64() * 1000.0);
+                self.recorded_first_open = true;
+                self.measuring_first_open = false;
+            } else if self.inventory_ui.is_some()
+                && let Some(iv) = interval
+            {
+                report.inventory_open_intervals.push(iv);
+            }
+            report.draw.size = self.size;
+        }
+        self.last_present = Some(now);
+        match self.start_shot.take() {
+            Some((frame, path)) if start_shot_due(frame, self.presented, self.finished) => {
+                let shot = self.shoot(device, queue, &path);
+                self.report.borrow_mut().start_shot = Some(shot);
+            }
+            other => self.start_shot = other,
+        }
+        if self.finished
+            && let Some(path) = self.end_shot.take()
+        {
+            let shot = self.shoot(device, queue, &path);
+            self.report.borrow_mut().end_shot = Some(shot);
+        }
+        Ok(())
+    }
+}
+
