@@ -59,8 +59,8 @@ use crate::skills_movie::{
     Bl2SkillsDriver, SKILLS_PREWARM_FRAMES, SkillsHitTarget, SkillsMovieMetadata,
 };
 use crate::ui::{
-    DEFAULT_VIEWPORT_SIZE, Menu3dTilt, RuffleMoviePlayer, UiCompositor, UiScaleMode,
-    rewrite_swf_stage_rect,
+    CachedLayerRef, DEFAULT_VIEWPORT_SIZE, Menu3dTilt, RuffleMoviePlayer, UiCompositor,
+    UiScaleMode, rewrite_swf_stage_rect,
 };
 use crate::vendor_movie::{
     Bl2VendorMovieDriver, VENDOR_STAGE_HEIGHT, VENDOR_STAGE_WIDTH, VendorClickAction,
@@ -76,6 +76,32 @@ pub const HUD_STEP_INTERVAL_SECS: f32 = 1.0 / 60.0;
 
 /// Upper bound on accumulated `dt` passed into a single Ruffle HUD advance after a frame stall.
 const MAX_HUD_ADVANCE_DT_SECS: f32 = 0.25;
+
+/// Normalized horizontal split fraction separating `TitleMenusClik`'s tilted left column
+/// (`menu.inner.menuHeader` + `menu.inner.list`, observed `x <= 456` on `1280x720`) from its flat
+/// right-hand overlays (`menu.inner.playerList` at `x >= 876` and right-aligned
+/// `menu.inner.tooltips` at `x >= 896`, confirmed `_yrotation = 0.0` in live BL2
+/// `exact_frontend_after.json` / `docs/verification/WAVE_DE_REALGAME_PARITY.md`).
+///
+/// Host split-composition calibration (lane POLISH-UI, AI-assisted (Antigravity / Gemini 4 Neon);
+/// **UNVERIFIED**).
+pub const TITLE_MENU_TILT_SPLIT_X_RATIO: f32 = 0.45;
+
+/// Computes the non-overlapping `(left_tilted, right_flat)` target-pixel scissor rectangles
+/// `[x, y, width, height]` partitioning `(0..size.0, 0..size.1)` at
+/// [`TITLE_MENU_TILT_SPLIT_X_RATIO`] (`576` px on `1280x720`).
+///
+/// Both regions partition `[0, size.0)` with zero overlap and zero seam (lane POLISH-UI,
+/// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host split calibration).
+pub fn title_menu_split_scissor_rects(size: (u32, u32)) -> ([u32; 4], [u32; 4]) {
+    let (w, h) = size;
+    if w == 0 || h == 0 {
+        return ([0, 0, 0, 0], [0, 0, 0, 0]);
+    }
+    let split_x = ((w as f32) * TITLE_MENU_TILT_SPLIT_X_RATIO).round() as u32;
+    let split_x = split_x.min(w);
+    ([0, 0, split_x, h], [split_x, 0, w.saturating_sub(split_x), h])
+}
 
 /// Reads an SWF / Scaleform GFX file from disk into a [`MovieDescriptor`] (used by `--ui-swf`).
 pub fn load_movie_descriptor(path: &Path) -> Result<MovieDescriptor, String> {
@@ -4101,9 +4127,18 @@ impl WindowedUiLayer {
         if use_tilted {
             let tilt = effective_tilt.unwrap_or_else(Menu3dTilt::identity);
             let _ = compositor.update_tilt_uniform(queue, tilt, false);
+            let (left_scissor, right_scissor) = title_menu_split_scissor_rects(size);
+            let layers = [
+                CachedLayerRef::new(&entry.tilted_bind_group, true)
+                    .with_scissor_rect(Some(left_scissor)),
+                CachedLayerRef::new(&entry.flat_bind_group, false)
+                    .with_scissor_rect(Some(right_scissor)),
+            ];
+            compositor.encode_cached_layers_scissored(encoder, target, size, &layers);
+        } else {
+            let layer_ref = entry.bind_group_for(false);
+            compositor.encode_cached_layers(encoder, target, &[layer_ref]);
         }
-        let layer_ref = entry.bind_group_for(use_tilted);
-        compositor.encode_cached_layers(encoder, target, &[layer_ref]);
         Ok(true)
     }
 
@@ -4262,9 +4297,18 @@ impl WindowedUiLayer {
         if use_tilted {
             let tilt = effective_tilt.unwrap_or_else(Menu3dTilt::identity);
             let _ = compositor.update_tilt_uniform(queue, tilt, false);
+            let (left_scissor, right_scissor) = title_menu_split_scissor_rects(size);
+            let layers = [
+                CachedLayerRef::new(&entry.tilted_bind_group, true)
+                    .with_scissor_rect(Some(left_scissor)),
+                CachedLayerRef::new(&entry.flat_bind_group, false)
+                    .with_scissor_rect(Some(right_scissor)),
+            ];
+            compositor.encode_cached_layers_scissored(encoder, target, size, &layers);
+        } else {
+            let layer_ref = entry.bind_group_for(false);
+            compositor.encode_cached_layers(encoder, target, &[layer_ref]);
         }
-        let layer_ref = entry.bind_group_for(use_tilted);
-        compositor.encode_cached_layers(encoder, target, &[layer_ref]);
         Ok(true)
     }
 
@@ -5720,5 +5764,32 @@ mod tests {
         assert_eq!(layer.player().unwrap().movie_count(), 0);
         assert_eq!(layer.handle_vendor_click(0.5, 0.5), None);
         assert_eq!(layer.handle_pause_click(0.5, 0.5, &PauseMenuState::default()), None);
+    }
+
+    #[test]
+    fn title_menu_split_scissor_rects_partitions_target_without_overlap_or_gap() {
+        let (left_720, right_720) = title_menu_split_scissor_rects((1280, 720));
+        assert_eq!(left_720, [0, 0, 576, 720]);
+        assert_eq!(right_720, [576, 0, 704, 720]);
+
+        for size in [(1280, 720), (1920, 1080), (2560, 1440), (1281, 720), (1, 1)] {
+            let (left, right) = title_menu_split_scissor_rects(size);
+            assert_eq!(left[0], 0);
+            assert_eq!(left[1], 0);
+            assert_eq!(left[3], size.1);
+            assert_eq!(right[0], left[2]);
+            assert_eq!(right[1], 0);
+            assert_eq!(right[3], size.1);
+            assert_eq!(left[2] + right[2], size.0);
+        }
+
+        assert_eq!(
+            title_menu_split_scissor_rects((0, 720)),
+            ([0, 0, 0, 0], [0, 0, 0, 0])
+        );
+        assert_eq!(
+            title_menu_split_scissor_rects((1280, 0)),
+            ([0, 0, 0, 0], [0, 0, 0, 0])
+        );
     }
 }
