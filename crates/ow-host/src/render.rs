@@ -3616,8 +3616,8 @@ mod wf4_tests {
         assert!((read_f32(s0 + 24) - 4.0).abs() < 1e-5);
         assert_eq!(read_f32(s0 + 28), 1.0); // spot kind
         assert!((read_f32(s0 + 40) - (-1.0)).abs() < 1e-5); // normalized -Z direction
-        let expected_cos_outer = (30.0f64 * std::f64::consts::PI / 180.0).cos() as f32;
-        let expected_cos_inner = (10.0f64 * std::f64::consts::PI / 180.0).cos() as f32;
+        let expected_cos_outer = ow_core::num::cos_f64(30.0f64 * std::f64::consts::PI / 180.0) as f32;
+        let expected_cos_inner = ow_core::num::cos_f64(10.0f64 * std::f64::consts::PI / 180.0) as f32;
         assert!((read_f32(s0 + 44) - expected_cos_outer).abs() < 1e-5);
         assert!((read_f32(s0 + 48) - expected_cos_inner).abs() < 1e-5);
         assert_eq!(read_f32(s0 + 52), 3.25); // cone_params.y = falloff_exponent
