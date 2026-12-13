@@ -3348,6 +3348,51 @@ fn fs_linear_target(in: VertexOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+/// One pre-built cached UI compositor draw reference with an optional target-pixel scissor
+/// rectangle `[x, y, width, height]` (lane POLISH-UI, AI-assisted (Antigravity / Gemini 4 Neon);
+/// **UNVERIFIED** host compositor helper).
+#[derive(Clone, Copy)]
+pub struct CachedLayerRef<'a> {
+    pub bind_group: &'a wgpu::BindGroup,
+    pub is_tilted: bool,
+    pub scissor_rect: Option<[u32; 4]>,
+}
+
+impl<'a> CachedLayerRef<'a> {
+    /// Creates an unclipped cached layer reference (`scissor_rect = None`).
+    pub const fn new(bind_group: &'a wgpu::BindGroup, is_tilted: bool) -> Self {
+        Self {
+            bind_group,
+            is_tilted,
+            scissor_rect: None,
+        }
+    }
+
+    /// Attaches an optional target-pixel scissor rectangle `[x, y, width, height]`.
+    pub const fn with_scissor_rect(mut self, scissor_rect: Option<[u32; 4]>) -> Self {
+        self.scissor_rect = scissor_rect;
+        self
+    }
+}
+
+/// Clamps a requested scissor rectangle `[x, y, width, height]` to `target_size = (w, h)`.
+/// Returns `None` if the target or clamped rectangle is empty (`w == 0` or `h == 0`).
+pub fn clamp_scissor_rect(rect: [u32; 4], target_size: (u32, u32)) -> Option<[u32; 4]> {
+    let (tw, th) = target_size;
+    if tw == 0 || th == 0 {
+        return None;
+    }
+    let cx = rect[0].min(tw);
+    let cy = rect[1].min(th);
+    let cw = rect[2].min(tw.saturating_sub(cx));
+    let ch = rect[3].min(th.saturating_sub(cy));
+    if cw == 0 || ch == 0 {
+        None
+    } else {
+        Some([cx, cy, cw, ch])
+    }
+}
+
 /// Fullscreen premultiplied-alpha compositor for blitting Ruffle UI movie textures over `ow-host`'s
 /// 3D scene target in a single render pass (`LoadOp::Load`, no depth attachment).
 ///
@@ -3679,6 +3724,58 @@ impl UiCompositor {
             } else {
                 pass.set_pipeline(&self.pipeline);
                 pass.set_bind_group(0, group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+        }
+    }
+
+    /// Composites pre-built [`CachedLayerRef`] entries over `target` (`target_size = (width, height)`)
+    /// in one render pass, applying each layer's optional `[x, y, width, height]` scissor clip and
+    /// resetting to the full target when `scissor_rect` is `None`.
+    ///
+    /// Layers whose clamped scissor rectangle is empty are skipped so `wgpu` never receives a
+    /// zero-sized or out-of-bounds scissor rectangle (lane POLISH-UI, AI-assisted (Antigravity /
+    /// Gemini 4 Neon); **UNVERIFIED** host compositor helper).
+    pub fn encode_cached_layers_scissored(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        target_size: (u32, u32),
+        layers: &[CachedLayerRef<'_>],
+    ) {
+        let (target_w, target_h) = target_size;
+        if layers.is_empty() || target_w == 0 || target_h == 0 {
+            return;
+        }
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("ow-host ui composite cached scissored layers"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        for layer in layers {
+            let [sx, sy, sw, sh] = match layer.scissor_rect {
+                Some(rect) => match clamp_scissor_rect(rect, target_size) {
+                    Some(clamped) => clamped,
+                    None => continue,
+                },
+                None => [0, 0, target_w, target_h],
+            };
+            pass.set_scissor_rect(sx, sy, sw, sh);
+            if layer.is_tilted {
+                pass.set_pipeline(&self.tilted_pipeline);
+                pass.set_bind_group(0, layer.bind_group, &[]);
+                pass.draw(0..6, 0..1);
+            } else {
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, layer.bind_group, &[]);
                 pass.draw(0..3, 0..1);
             }
         }
@@ -4248,6 +4345,206 @@ mod stage_layout_tests {
         let (left_zero, right_zero) = render_and_sample(&mut compositor, zero_alpha, false);
         assert_eq!(left_zero, 0, "zero-alpha must draw transparent");
         assert_eq!(right_zero, 0, "zero-alpha must draw transparent");
+
+        let validation_err = crate::executor::block_on(validation_scope.pop());
+        assert!(
+            validation_err.is_none(),
+            "expected 0 wgpu validation errors, got {validation_err:?}"
+        );
+    }
+
+    #[test]
+    fn clamp_scissor_rect_handles_bounds_and_degenerate_rects() {
+        assert_eq!(
+            clamp_scissor_rect([0, 0, 576, 720], (1280, 720)),
+            Some([0, 0, 576, 720])
+        );
+        assert_eq!(
+            clamp_scissor_rect([576, 0, 704, 720], (1280, 720)),
+            Some([576, 0, 704, 720])
+        );
+        // Oversized width/height clamps cleanly to target bounds.
+        assert_eq!(
+            clamp_scissor_rect([1000, 600, 500, 500], (1280, 720)),
+            Some([1000, 600, 280, 120])
+        );
+        // Out-of-bounds or zero-size rects return None so wgpu never sees invalid scissors.
+        assert_eq!(clamp_scissor_rect([1280, 0, 100, 720], (1280, 720)), None);
+        assert_eq!(clamp_scissor_rect([0, 720, 100, 100], (1280, 720)), None);
+        assert_eq!(clamp_scissor_rect([0, 0, 0, 720], (1280, 720)), None);
+        assert_eq!(clamp_scissor_rect([0, 0, 100, 0], (1280, 720)), None);
+        assert_eq!(clamp_scissor_rect([0, 0, 100, 100], (0, 720)), None);
+        assert_eq!(clamp_scissor_rect([0, 0, 100, 100], (1280, 0)), None);
+    }
+
+    #[test]
+    fn wgpu_compositor_scissored_split_draws_left_tilted_and_right_flat_without_overlap() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = crate::executor::block_on(instance.request_adapter(
+            &wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+                ..Default::default()
+            },
+        ))
+        .or_else(|_| {
+            crate::executor::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: None,
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+        });
+        let Ok(adapter) = adapter else {
+            return;
+        };
+        let Ok((device, queue)) = crate::executor::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("ui scissor split test"),
+                required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+                ..Default::default()
+            },
+        )) else {
+            return;
+        };
+        let validation_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+
+        let (w, h) = (128u32, 64u32);
+        let split_x = 58u32;
+        let fmt = wgpu::TextureFormat::Rgba8Unorm;
+        let mut compositor = UiCompositor::new(&device, fmt);
+
+        // Two distinct solid synthetic UI textures: red for left scissor, cyan for right scissor.
+        let make_solid = |rgba: [u8; 4]| {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("solid test ui tex"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: fmt,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+            for _ in 0..(w * h) {
+                pixels.extend_from_slice(&rgba);
+            }
+            queue.write_texture(
+                tex.as_image_copy(),
+                &pixels,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(w * 4),
+                    rows_per_image: Some(h),
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+            tex
+        };
+        let red_tex = make_solid([255, 0, 0, 255]);
+        let cyan_tex = make_solid([0, 255, 255, 255]);
+        let red_view = red_tex.create_view(&Default::default());
+        let cyan_view = cyan_tex.create_view(&Default::default());
+        let left_tilted_bg = compositor.create_tilted_bind_group(&device, &red_view);
+        let right_flat_bg = compositor.create_bind_group(&device, &cyan_view);
+
+        let dst_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("scissor split dst"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: fmt,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let dst_view = dst_tex.create_view(&Default::default());
+
+        let tilt = Menu3dTilt::from_movie_pose(15.0, 96.5, 320.0);
+        let _ = compositor.update_tilt_uniform(&queue, tilt, false);
+
+        let mut encoder = device.create_command_encoder(&Default::default());
+        {
+            let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("clear dst"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &dst_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+        }
+        let layers = [
+            CachedLayerRef::new(&left_tilted_bg, true)
+                .with_scissor_rect(Some([0, 0, split_x, h])),
+            CachedLayerRef::new(&right_flat_bg, false)
+                .with_scissor_rect(Some([split_x, 0, w - split_x, h])),
+            // Out-of-bounds degenerate layer must be skipped cleanly with 0 validation errors.
+            CachedLayerRef::new(&right_flat_bg, false)
+                .with_scissor_rect(Some([w + 10, 0, 10, h])),
+        ];
+        compositor.encode_cached_layers_scissored(&mut encoder, &dst_view, (w, h), &layers);
+
+        let bpr = (w * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+            * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("scissor split readback"),
+            size: u64::from(bpr) * u64::from(h),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            dst_tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bpr),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([encoder.finish()]);
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let data = slice.get_mapped_range().unwrap();
+        let mid_row = (h as usize / 2) * bpr as usize;
+        // Left of split_x must be red from the tilted pass; right of split_x must be cyan from flat pass.
+        let left_px = &data[mid_row + 20 * 4..mid_row + 20 * 4 + 4];
+        let right_px = &data[mid_row + 96 * 4..mid_row + 96 * 4 + 4];
+        assert!(left_px[0] > 240 && left_px[1] < 10 && left_px[2] < 10, "left={left_px:?}");
+        assert!(right_px[0] < 10 && right_px[1] > 240 && right_px[2] > 240, "right={right_px:?}");
+        drop(data);
+        staging.unmap();
 
         let validation_err = crate::executor::block_on(validation_scope.pop());
         assert!(

@@ -1,8 +1,9 @@
 //! Owner: lane MENU-VP1 (`lane/menu-vp1-native-vendor-and-pause-movies`), lane
 //! P3-PAUSE-AND-VENDOR-PARITY (`lane/p3-pause-and-vendor-parity`), lane
 //! WB3-FRONTEND-MAIN-MENU-AND-CHARACTER-SELECT (`lane/wb3-frontend-main-menu-and-character-select`),
-//! lane WD4 (`lane/wd4-transparent-frontend-backdrop-and-podium`), and lane WE3
-//! (`lane/we3-menumap-stage-extractor-and-camera`).
+//! lane WD4 (`lane/wd4-transparent-frontend-backdrop-and-podium`), lane WE3
+//! (`lane/we3-menumap-stage-extractor-and-camera`), and lane POLISH-UI
+//! (`lane/polish-home-menu-ui-focus-and-tilt`).
 //! Native Borderlands 2 Scaleform `UI_FrontEnd_TitleMenusClik.TitleMenusClik` Pause Menu and
 //! Front-End Title Menu (`Continue`, `New Game`, `Select Character`, `Options`, `Quit`) driver
 //! for `ow-host` over embedded Ruffle 0.7.1 (`crate::ui::RuffleMoviePlayer`) using
@@ -98,8 +99,10 @@ pub const PAUSE_STAGE_HEIGHT: f64 = 720.0;
 pub const PAUSE_PREWARM_FRAMES: u32 = 32;
 
 /// Default settle frames stepped after boot or state changes before returning to 0-render idle
-/// caching (`UNVERIFIED` host choice).
-pub const PAUSE_SETTLE_FRAMES: u8 = 4;
+/// caching (`TitleMenusClik`'s `WillowScrollingListItemRendererMultiState` `"selected_over"`
+/// highlight bar animates ~9 frames to frame 60 at 24 fps before stopping; `UNVERIFIED` host
+/// choice).
+pub const PAUSE_SETTLE_FRAMES: u8 = 10;
 
 /// Default Y-axis 3D tilt in degrees (`menu.inner.list._yrotation = 15` observed in
 /// `TitleMenusClik` Sprite 171 DoAction; `UNVERIFIED` in the running game).
@@ -1879,7 +1882,13 @@ impl Bl2PauseMovieDriver {
 
         if !state_changed {
             if frame_advanced {
+                let early_settle =
+                    self.settle_frames_remaining >= PAUSE_SETTLE_FRAMES.saturating_sub(2);
                 self.settle_frames_remaining = self.settle_frames_remaining.saturating_sub(1);
+                if early_settle && state.open && !state.entries.is_empty() {
+                    let clamped = state.selected.min(state.entries.len() - 1);
+                    self.ensure_selected_renderer_focused(player, clamped);
+                }
                 if self.settle_frames_remaining == 0 {
                     self.finish_intro_tweens(player);
                     self.update_3d_tilt(player)?;
@@ -1935,7 +1944,15 @@ impl Bl2PauseMovieDriver {
 
         if !state_changed {
             if frame_advanced {
+                let early_settle =
+                    self.settle_frames_remaining >= PAUSE_SETTLE_FRAMES.saturating_sub(2);
                 self.settle_frames_remaining = self.settle_frames_remaining.saturating_sub(1);
+                if early_settle && state.open && !self.last_front_end_items.is_empty() {
+                    let clamped = state
+                        .selected_index
+                        .min(self.last_front_end_items.len() - 1);
+                    self.ensure_selected_renderer_focused(player, clamped);
+                }
                 if self.settle_frames_remaining == 0 {
                     self.finish_intro_tweens(player);
                     self.update_3d_tilt(player)?;
@@ -2062,6 +2079,58 @@ impl Bl2PauseMovieDriver {
         }
     }
 
+    /// Activates CLIK focus on `menu.inner.list` (`WillowScrollingList`) and selects `index` so
+    /// the active row's `WillowScrollingListItemRendererMultiState` transitions into `"over"` /
+    /// `"selected_over"` with Borderlands 2's bright gold (`#FFCC00`) glow bar and chevron.
+    ///
+    /// Matches `WillowGame.upk` `FrontendGFxMovie.Start` (`TheList.SetFocused(1)` -> `focused = 1`,
+    /// `FocusFirstAvailableListItem()`) plus CLIK `displayFocus = true` (observed on installed
+    /// `TitleMenusClik.swf` in Ruffle 0.7.1; `UNVERIFIED` as a live `bl-sdk` rule; AI-assisted
+    /// (Antigravity / Gemini 4 Neon)).
+    fn focus_and_select_list_item(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        index: usize,
+        items_rebuilt: bool,
+    ) {
+        if !self.boot_report.has_list {
+            return;
+        }
+        if items_rebuilt {
+            let _ = self.invoke_raw(player, "menu.inner.list.validateNow", &[]);
+            let _ = self.invoke_raw(player, "menu.inner.list.FocusFirstAvailableListItem", &[]);
+        }
+        let _ = self.set_number(player, "menu.inner.list.focused", 1.0);
+        let _ = self.set_bool(player, "menu.inner.list.displayFocus", true);
+        let _ = self.set_number(player, "menu.inner.list.selectedIndex", index as f64);
+        let _ = self.invoke_raw(player, "menu.inner.list.changeFocus", &[]);
+    }
+
+    /// Re-asserts CLIK focus on `menu.inner.list` during early settle ticks if newly attached
+    /// `WillowScrollingList` item renderers finished `onLoad` in unfocused `"up"` state (avoiding
+    /// restarting the `"selected_over"` highlight tween once already in `"over"`).
+    fn ensure_selected_renderer_focused(&mut self, player: &mut RuffleMoviePlayer, index: usize) {
+        if !self.boot_report.has_list {
+            return;
+        }
+        let state_path = format!("menu.inner.list.renderers.{index}.state");
+        let cur_state = player.get_variable(self.movie, &state_path).ok();
+        self.avm_calls_total += 1;
+        if matches!(cur_state, Some(AsValue::String(ref s)) if s == "over") {
+            return;
+        }
+        let _ = self.set_number(player, "menu.inner.list.focused", 1.0);
+        let _ = self.set_bool(player, "menu.inner.list.displayFocus", true);
+        let _ = self.set_number(player, "menu.inner.list.selectedIndex", index as f64);
+        let _ = self.invoke_raw(player, "menu.inner.list.changeFocus", &[]);
+        // Also ensure the active renderer itself receives `displayFocus = true` if `changeFocus`
+        // ran before `onLoad` finished on a freshly committed list.
+        let disp_path = format!("menu.inner.list.renderers.{index}.displayFocus");
+        if matches!(cur_state, Some(AsValue::String(_))) {
+            let _ = self.set_bool(player, &disp_path, true);
+        }
+    }
+
     fn sync_state_inner(
         &mut self,
         player: &mut RuffleMoviePlayer,
@@ -2095,7 +2164,8 @@ impl Bl2PauseMovieDriver {
 
         // 2. Scrolling list (`menu.inner.list` — `WillowScrollingList`).
         if self.boot_report.has_list {
-            if self.last_entries != state.entries {
+            let items_rebuilt = self.last_entries != state.entries;
+            if items_rebuilt {
                 let _ = self.invoke_raw(player, "menu.inner.list.ClearListItems", &[]);
                 for entry in &state.entries {
                     let _ = self.invoke_raw(
@@ -2113,11 +2183,7 @@ impl Bl2PauseMovieDriver {
             }
             if !state.entries.is_empty() {
                 let clamped = state.selected.min(state.entries.len() - 1);
-                let _ = self.set_number(
-                    player,
-                    "menu.inner.list.selectedIndex",
-                    clamped as f64,
-                );
+                self.focus_and_select_list_item(player, clamped, items_rebuilt);
             }
         }
 
@@ -2188,7 +2254,8 @@ impl Bl2PauseMovieDriver {
                 .enumerate()
                 .map(|(idx, caption)| (caption, state.is_entry_disabled(idx)))
                 .collect();
-            if self.last_front_end_items != items {
+            let items_rebuilt = self.last_front_end_items != items;
+            if items_rebuilt {
                 let _ = self.invoke_raw(player, "menu.inner.list.ClearListItems", &[]);
                 for (caption, disabled) in &items {
                     let _ = self.invoke_raw(
@@ -2208,11 +2275,7 @@ impl Bl2PauseMovieDriver {
                 let clamped = state
                     .selected_index
                     .min(self.last_front_end_items.len() - 1);
-                let _ = self.set_number(
-                    player,
-                    "menu.inner.list.selectedIndex",
-                    clamped as f64,
-                );
+                self.focus_and_select_list_item(player, clamped, items_rebuilt);
             }
         }
 
@@ -2227,8 +2290,16 @@ impl Bl2PauseMovieDriver {
         }
 
         // 5. Right-aligned 2-line `#A4E8F3` `SIZE="15"` footer tooltips (`menu.inner.tooltips`).
+        //    Keep the authentic 2-line BL2 Main Menu tooltips intact on `FrontEndPage::Main`
+        //    (live-confirmed 2026-12-13 `bl-sdk` probe on `FrontendGFxMovie`) rather than
+        //    overwriting line 2 with a transient class-select `status_hint`.
         if self.boot_report.has_tooltips {
-            let tip_html = format_front_end_tooltip_html(state.status_hint.as_deref());
+            let tip_hint = if matches!(state.page, FrontEndPage::Main) {
+                None
+            } else {
+                state.status_hint.as_deref()
+            };
+            let tip_html = format_front_end_tooltip_html(tip_hint);
             let _ = self.set_html_text(player, "menu.inner.tooltips", &tip_html);
         }
 
@@ -2293,10 +2364,13 @@ impl Bl2PauseMovieDriver {
             &format!("{pl}.setConnectionQuality"),
             &[AsValue::String("none".to_string())],
         );
+        // Configure all 3 Front-End rows (header + player plate + action skill prompt) so
+        // `PlayerListClip` displays rows 0..=2 instead of hiding rows 1..=2 behind sticky=1
+        // (observed on installed `TitleMenusClik.swf` in Ruffle 0.7.1; `UNVERIFIED` live rule).
         let _ = self.invoke_raw(
             player,
             &format!("{pl}.beginConfigureRows"),
-            &[AsValue::Bool(true), AsValue::Number(1.0)],
+            &[AsValue::Bool(true), AsValue::Number(3.0)],
         );
         let _ = self.invoke_raw(
             player,
@@ -2364,10 +2438,13 @@ impl Bl2PauseMovieDriver {
             &format!("{pl}.setConnectionQuality"),
             &[AsValue::String("none".to_string())],
         );
+        // Configure all active Pause roster rows (header + host player plate + open invite rows)
+        // so `PlayerListClip` displays every row cleanly (observed in Ruffle 0.7.1; `UNVERIFIED`).
+        let total_rows = f64::from(2u8.saturating_add(invite_rows));
         let _ = self.invoke_raw(
             player,
             &format!("{pl}.beginConfigureRows"),
-            &[AsValue::Bool(true), AsValue::Number(1.0)],
+            &[AsValue::Bool(true), AsValue::Number(total_rows)],
         );
         // Row 0: mission header + `[1/4]` slot count (`HeaderInfo`).
         let _ = self.invoke_raw(
@@ -2431,6 +2508,27 @@ impl Bl2PauseMovieDriver {
         } else {
             f64::NAN
         };
+        let deg = if yrot.is_finite() && yrot.abs() > 0.01 {
+            yrot
+        } else {
+            DEFAULT_PAUSE_Y_ROTATION_DEG
+        };
+
+        // Anchor the left-column 3D tilt at `menu.inner.list`'s real `_root` registration X
+        // (`menu._x + menu.inner._x + menu.inner.list._x ≈ 96.5` in `TitleMenusClik.swf`) and
+        // mid-stage Y (`~320.0`) so the active highlight chevron (`x ≈ 30`) never clips off the
+        // left viewport edge and the vertical perspective horizon sits near menu center rather
+        // than local `menu.inner._y = 5.65` (`UNVERIFIED` host projection calibration).
+        let menu_x = if self.boot_report.has_menu {
+            self.get_number(player, "menu._x")?
+        } else {
+            f64::NAN
+        };
+        let menu_y = if self.boot_report.has_menu {
+            self.get_number(player, "menu._y")?
+        } else {
+            f64::NAN
+        };
         let ox = if self.boot_report.has_inner {
             self.get_number(player, "menu.inner._x")?
         } else {
@@ -2441,17 +2539,29 @@ impl Bl2PauseMovieDriver {
         } else {
             f64::NAN
         };
-        let deg = if yrot.is_finite() && yrot.abs() > 0.01 {
-            yrot
+        let list_x = if self.boot_report.has_list {
+            self.get_number(player, "menu.inner.list._x")?
         } else {
-            DEFAULT_PAUSE_Y_ROTATION_DEG
+            f64::NAN
         };
-        let x = if ox.is_finite() && ox.abs() > 0.01 {
+
+        let root_list_x = if menu_x.is_finite() && list_x.is_finite() {
+            menu_x + if ox.is_finite() { ox } else { 0.0 } + list_x
+        } else {
+            f64::NAN
+        };
+        let x = if root_list_x.is_finite() && (20.0..=PAUSE_STAGE_WIDTH * 0.5).contains(&root_list_x)
+        {
+            root_list_x
+        } else if ox.is_finite() && ox.abs() > 0.01 {
             ox
         } else {
             PAUSE_STAGE_WIDTH * 0.5
         };
-        let y = if oy.is_finite() && oy.abs() > 0.01 {
+        let y = if menu_y.is_finite() && list_x.is_finite() {
+            let inner_y = if oy.is_finite() { oy } else { 0.0 };
+            (menu_y + inner_y + 135.0).clamp(160.0, PAUSE_STAGE_HEIGHT - 160.0)
+        } else if oy.is_finite() && oy >= 100.0 && oy <= PAUSE_STAGE_HEIGHT - 100.0 {
             oy
         } else {
             PAUSE_STAGE_HEIGHT * 0.5
@@ -2479,6 +2589,45 @@ impl Bl2PauseMovieDriver {
             return Ok(());
         }
 
+        // Prefer exact unfocused `WillowScrollingList` item-renderer slot geometry when present
+        // (focused renderers expand vertically for glow halos, so derive the uniform slot height
+        // and origin from the shortest valid renderer in `0..count`, then project each slot
+        // through `self.tilt` to match the left-tilted compositor pass).
+        if self.boot_report.has_list {
+            let mut best_slot: Option<(usize, ClipBounds)> = None;
+            for idx in 0..count {
+                let path = format!("menu.inner.list.renderers.{idx}");
+                if let Some(b) = self.read_bounds_root(player, &path)?
+                    && b.width() > 20.0
+                    && b.height() > 10.0
+                    && b.height() < 80.0
+                {
+                    let replace = match best_slot {
+                        None => true,
+                        Some((_, prev)) => b.height() < prev.height(),
+                    };
+                    if replace {
+                        best_slot = Some((idx, b));
+                    }
+                }
+            }
+            if let Some((ref_idx, ref_b)) = best_slot {
+                let row_h = ref_b.height();
+                let y_start = ref_b.y_min - (ref_idx as f64) * row_h;
+                for idx in 0..count {
+                    let y0 = y_start + (idx as f64) * row_h;
+                    let slot = ClipBounds {
+                        x_min: ref_b.x_min,
+                        y_min: y0,
+                        x_max: ref_b.x_max,
+                        y_max: y0 + row_h * 0.94,
+                    };
+                    self.entry_hit_rects.push(self.tilt.project_rect_f32(slot));
+                }
+                return Ok(());
+            }
+        }
+
         let list_bounds = if self.boot_report.has_list {
             self.read_bounds_root(player, "menu.inner.list")?
         } else {
@@ -2489,9 +2638,15 @@ impl Bl2PauseMovieDriver {
             && b.width() > 20.0
             && b.height() > 20.0
         {
+            let row_count_raw = self.get_number(player, "menu.inner.list.rowCount")?;
+            let denom = if row_count_raw.is_finite() && row_count_raw >= (count as f64) {
+                row_count_raw as f32
+            } else {
+                count as f32
+            };
             let projected = self.tilt.project_rect_f32(b);
             let total_h = (projected[3] - projected[1]).max(1.0);
-            let row_h = (total_h / (count as f32)).min(FALLBACK_LIST_ROW_PITCH);
+            let row_h = (total_h / denom).min(FALLBACK_LIST_ROW_PITCH);
             for idx in 0..count {
                 let y0 = projected[1] + (idx as f32) * row_h;
                 let y1 = y0 + row_h * 0.92;
@@ -2929,6 +3084,34 @@ mod tests {
                 asm.push(OP_SET_MEMBER);
             }
             define_recorder(&mut asm, &["menu", "inner", "list"], "CommitListItems", &[], &[]);
+            {
+                // menu.inner.list.FocusFirstAvailableListItem() sets _root.rec_focus_first = 1
+                let mut body = Vec::new();
+                push_str(&mut body, "_root");
+                body.push(OP_GET_VAR);
+                push_str(&mut body, "rec_focus_first");
+                push_i32(&mut body, 1);
+                body.push(OP_SET_MEMBER);
+                body.push(OP_END);
+
+                let mut hdr = Vec::new();
+                hdr.push(0);
+                hdr.extend_from_slice(&0u16.to_le_bytes());
+                hdr.extend_from_slice(&(body.len() as u16).to_le_bytes());
+
+                push_str(&mut asm, "_root");
+                asm.push(OP_GET_VAR);
+                for seg in ["menu", "inner", "list"] {
+                    push_str(&mut asm, seg);
+                    asm.push(OP_GET_MEMBER);
+                }
+                push_str(&mut asm, "FocusFirstAvailableListItem");
+                asm.push(OP_DEFINE_FUNCTION);
+                asm.extend_from_slice(&(hdr.len() as u16).to_le_bytes());
+                asm.extend_from_slice(&hdr);
+                asm.extend_from_slice(&body);
+                asm.push(OP_SET_MEMBER);
+            }
         }
 
         asm.push(OP_STOP);
@@ -4798,6 +4981,517 @@ mod tests {
         assert!(
             dot > MENU_CAMERA_FACING_DOT_MIN,
             "expected CameraActor_2 facing PlayerStandIn_2 (dot={dot})"
+        );
+    }
+
+    #[test]
+    fn synthetic_title_menu_focus_clean_main_tooltips_and_player_list_rows() {
+        let swf = build_synthetic_pause_swf(true);
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new(
+                "UI_FrontEnd_TitleMenusClik/TitleMenusClik.swf",
+                swf,
+            ))
+            .expect("load synthetic pause SWF");
+        let mut driver = Bl2FrontEndMovieDriver::new(handle);
+
+        // Front-End Main with a transient status_hint set must keep authentic 2-line Main tooltips
+        // and activate CLIK list focus + 3 playerList rows.
+        let mut fe = FrontEndMenuState::new(false);
+        fe.status_hint = Some("Selected Zer0 (Assassin)".to_string());
+        driver
+            .sync_front_end(&mut player, &fe)
+            .expect("sync FrontEnd Main");
+
+        assert_eq!(
+            player.get_variable(handle, "menu.inner.list.focused").unwrap(),
+            AsValue::Number(1.0)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "menu.inner.list.displayFocus")
+                .unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_focus_first").unwrap(),
+            AsValue::Number(1.0)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "menu.inner.list.selectedIndex")
+                .unwrap(),
+            AsValue::Number(1.0)
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_pl_sticky").unwrap(),
+            AsValue::Number(3.0),
+            "Front-End playerList must configure all 3 rows visibly"
+        );
+        match player
+            .get_variable(handle, "menu.inner.tooltips.htmlText")
+            .unwrap()
+        {
+            AsValue::String(s) => {
+                assert!(s.contains("[Enter] Select    [Escape] Back"), "got {s}");
+                assert!(
+                    s.contains("[C] Select Character    [N] Network Mode"),
+                    "Main page must keep authentic 2-line BL2 tooltips instead of status_hint, got {s}"
+                );
+                assert!(
+                    !s.contains("Selected Zer0"),
+                    "Main page tooltips must not be overwritten by transient status_hint, got {s}"
+                );
+            }
+            other => panic!("expected Main tooltips htmlText, got {other:?}"),
+        }
+
+        // Sub-page (SelectCharacter) still displays status_hint cleanly when present.
+        fe.page = FrontEndPage::SelectCharacter;
+        fe.selected_index = 3;
+        driver
+            .sync_front_end(&mut player, &fe)
+            .expect("sync FrontEnd SelectCharacter");
+        match player
+            .get_variable(handle, "menu.inner.tooltips.htmlText")
+            .unwrap()
+        {
+            AsValue::String(s) => assert!(s.contains("Selected Zer0"), "got {s}"),
+            other => panic!("expected SelectCharacter tooltips htmlText, got {other:?}"),
+        }
+
+        // Pause mode focuses WillowScrollingList and configures all 5 rows (header + host + 3 invites).
+        let mut pause = PauseMenuState::bl2_default()
+            .with_active_mission("Synth Mission")
+            .with_player("SynthHero", 8)
+            .with_party(1, 4, true);
+        pause.open = true;
+        assert!(driver.sync_state(&mut player, &pause).unwrap());
+        assert_eq!(
+            player.get_variable(handle, "menu.inner.list.focused").unwrap(),
+            AsValue::Number(1.0)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "menu.inner.list.displayFocus")
+                .unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_pl_sticky").unwrap(),
+            AsValue::Number(5.0),
+            "Pause playerList must configure header + host + 3 invite rows (5 total)"
+        );
+    }
+
+    #[test]
+    #[ignore = "reads installed Borderlands 2 TitleMenusClik.swf and verifies wgpu focus highlight + split flat/tilted composition"]
+    fn real_install_front_end_focus_highlight_moves_and_split_composition_keeps_tooltips_flat() {
+        use std::path::PathBuf;
+        use std::sync::{Arc, Mutex};
+
+        let game_root = std::env::var_os("OPENWILLOW_BL2")
+            .or_else(|| std::env::var_os("OW_BL2_ROOT"))
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .or_else(|| {
+                [
+                    PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2"),
+                    PathBuf::from(r"D:\SteamLibrary\steamapps\common\Borderlands 2"),
+                ]
+                .into_iter()
+                .find(|p| p.is_dir())
+            })
+            .expect("Borderlands 2 install not found (set OPENWILLOW_BL2)");
+        let bundle = ow_assets::swf_movie::prepare_pause_menu_swf_bundle(&game_root)
+            .expect("prepare_pause_menu_swf_bundle");
+        let rewritten = crate::ui::rewrite_swf_stage_rect(
+            &bundle.pause_swf,
+            PAUSE_STAGE_WIDTH as u32,
+            PAUSE_STAGE_HEIGHT as u32,
+        )
+        .unwrap_or(bundle.pause_swf);
+
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = crate::executor::block_on(instance.request_adapter(
+            &wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+                ..Default::default()
+            },
+        ))
+        .or_else(|_| {
+            crate::executor::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: None,
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+        })
+        .expect("wgpu adapter required");
+        let (device, queue) = crate::executor::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("front_end focus highlight & split tilt verification"),
+                required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+                ..Default::default()
+            },
+        ))
+        .expect("wgpu device");
+        let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&errors);
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+            if let Ok(mut list) = sink.lock() {
+                list.push(e.to_string());
+            }
+        }));
+
+        let (w, h) = (1280u32, 720u32);
+        let mut player = RuffleMoviePlayer::new_wgpu(
+            instance,
+            adapter,
+            device.clone(),
+            queue.clone(),
+            (w, h),
+        )
+        .expect("RuffleMoviePlayer::new_wgpu");
+        let handle = player
+            .load_with_virtual_assets(
+                &MovieDescriptor::new(
+                    "UI_FrontEnd_TitleMenusClik/TitleMenusClik.swf",
+                    rewritten,
+                ),
+                bundle.virtual_assets,
+            )
+            .expect("load real TitleMenusClik.swf");
+        let _ = player.set_scale_mode(handle, crate::ui::UiScaleMode::ExactFit);
+
+        let readback_tex = |tex: &wgpu::Texture| -> Vec<u8> {
+            let unpadded = w * 4;
+            let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+            let padded = unpadded.div_ceil(align) * align;
+            let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("front_end polish readback"),
+                size: u64::from(padded) * u64::from(h),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut enc = device.create_command_encoder(&Default::default());
+            enc.copy_texture_to_buffer(
+                tex.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buf,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(padded),
+                        rows_per_image: Some(h),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.submit(Some(enc.finish()));
+            let slice = buf.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |r| {
+                let _ = tx.send(r);
+            });
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            rx.recv().unwrap().unwrap();
+            let mapped = slice.get_mapped_range().unwrap();
+            let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+            for y in 0..h as usize {
+                let start = y * padded as usize;
+                rgba.extend_from_slice(&mapped[start..start + unpadded as usize]);
+            }
+            drop(mapped);
+            buf.unmap();
+            rgba
+        };
+
+        let mut driver = Bl2FrontEndMovieDriver::new(handle);
+        let mut fe = FrontEndMenuState::new(false); // row 0 disabled, selected_index = 1 ("NEW GAME")
+        fe.status_hint = Some("Selected Zer0 (Assassin)".to_string());
+
+        let sync_and_settle = |driver: &mut Bl2FrontEndMovieDriver,
+                               player: &mut RuffleMoviePlayer,
+                               fe: &FrontEndMenuState| {
+            driver.sync_front_end(player, fe).expect("sync_front_end");
+            for _ in 0..usize::from(PAUSE_SETTLE_FRAMES) + 2 {
+                let _ = player.advance(handle, 1.0 / 24.0).expect("advance");
+                driver
+                    .sync_front_end(player, fe)
+                    .expect("settle sync_front_end");
+            }
+            assert!(!driver.needs_settle_frames());
+        };
+
+        // Helper measuring golden-yellow active highlight pixels (R > 180, G > 140, R > B + 40)
+        // inside a row band in the rendered 1280x720 source movie texture.
+        let count_gold_highlight_in_row = |rgba: &[u8], row: usize| -> usize {
+            let y0 = 81 + row * 41;
+            let y1 = (y0 + 42).min(h as usize);
+            let mut gold = 0usize;
+            for y in y0..y1 {
+                for x in 20..440 {
+                    let off = (y * (w as usize) + x) * 4;
+                    let (r, g, b, a) = (rgba[off], rgba[off + 1], rgba[off + 2], rgba[off + 3]);
+                    if a > 20 && r > 180 && g > 140 && r > b.saturating_add(40) {
+                        gold += 1;
+                    }
+                }
+            }
+            gold
+        };
+
+        // 1. Verify selected_index = 1 -> 2 -> 3 moves BL2's bright gold highlight cleanly!
+        for sel in [1usize, 2, 3] {
+            fe.selected_index = sel;
+            sync_and_settle(&mut driver, &mut player, &fe);
+
+            assert_eq!(
+                player.get_variable(handle, "menu.inner.list.focused").unwrap(),
+                AsValue::Number(1.0)
+            );
+            assert_eq!(
+                player
+                    .get_variable(handle, &format!("menu.inner.list.renderers.{sel}.state"))
+                    .unwrap(),
+                AsValue::String("over".to_string()),
+                "selected row {sel} must be in focused 'over' state"
+            );
+            assert_eq!(
+                player
+                    .get_variable(
+                        handle,
+                        &format!("menu.inner.list.renderers.{sel}.inner.textField.textColor")
+                    )
+                    .unwrap(),
+                AsValue::Number(0xFFCC00 as f64),
+                "selected row {sel} textColor must be BL2 bright gold (#FFCC00)"
+            );
+
+            let tex = player.render_to_texture(handle).expect("render_to_texture");
+            let rgba = readback_tex(&tex);
+            let sel_gold = count_gold_highlight_in_row(&rgba, sel);
+            let other_row = if sel == 1 { 2 } else { 1 };
+            let other_gold = count_gold_highlight_in_row(&rgba, other_row);
+            println!("FOCUS CHECK sel={sel}: sel_gold={sel_gold} other_row({other_row})_gold={other_gold}");
+            assert!(
+                sel_gold >= 300,
+                "selected row {sel} must have >= 300 bright gold highlight pixels, got {sel_gold}"
+            );
+            assert!(
+                sel_gold > other_gold * 5,
+                "selected row {sel} ({sel_gold}) must be much brighter than unfocused row {other_row} ({other_gold})"
+            );
+        }
+
+        // 2. Verify all 3 playerList rows render cleanly & Main tooltips stay authentic 2-line BL2!
+        fe.selected_index = 1;
+        sync_and_settle(&mut driver, &mut player, &fe);
+        match player
+            .get_variable(handle, "menu.inner.tooltips.htmlText")
+            .unwrap()
+        {
+            AsValue::String(s) => {
+                assert!(s.contains("[Enter] Select    [Escape] Back"), "got {s}");
+                assert!(
+                    s.contains("[C] Select Character    [N] Network Mode"),
+                    "got {s}"
+                );
+                assert!(!s.contains("Selected Zer0"), "got {s}");
+            }
+            other => panic!("expected Main tooltips htmlText, got {other:?}"),
+        }
+
+        let src_tex = player.render_to_texture(handle).expect("render_to_texture");
+        let src_rgba = readback_tex(&src_tex);
+        let mut pl_nz = 0usize;
+        let mut pl_max_y = 0usize;
+        for y in 40..240 {
+            for x in 860..1240 {
+                if src_rgba[(y * (w as usize) + x) * 4 + 3] > 8 {
+                    pl_nz += 1;
+                    pl_max_y = pl_max_y.max(y);
+                }
+            }
+        }
+        println!("PLAYERLIST 3-ROW CHECK: nz={pl_nz} max_y={pl_max_y}");
+        assert!(
+            pl_nz > 10_000 && pl_max_y > 130,
+            "expected all 3 playerList rows visible (nz>10000, max_y>130), got nz={pl_nz} max_y={pl_max_y}"
+        );
+
+        // 3. Composite through UiCompositor::encode_cached_layers_scissored with split left-tilted
+        //    / right-flat scissor rects and verify:
+        //    - 0 wgpu validation errors
+        //    - left highlight chevron stays on-screen (x >= 10)
+        //    - right-hand tooltips (x >= 896) remain 100% flat & horizontal (exact match with flat src!)
+        let compositor_fmt = wgpu::TextureFormat::Rgba8Unorm;
+        let mut compositor = crate::ui::UiCompositor::new(&device, compositor_fmt);
+        let src_view = src_tex.create_view(&Default::default());
+        let tilted_bg = compositor.create_tilted_bind_group(&device, &src_view);
+        let flat_bg = compositor.create_bind_group(&device, &src_view);
+        let dst_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("split front_end composite target"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: compositor_fmt,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let dst_view = dst_tex.create_view(&Default::default());
+
+        let _ = compositor.update_tilt_uniform(&queue, driver.menu_tilt(), false);
+        let (left_scissor, right_scissor) =
+            crate::play::ui_layer::title_menu_split_scissor_rects((w, h));
+        let mut enc = device.create_command_encoder(&Default::default());
+        {
+            let _clear = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("clear split target"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &dst_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+        }
+        compositor.encode_cached_layers_scissored(
+            &mut enc,
+            &dst_view,
+            (w, h),
+            &[
+                crate::ui::CachedLayerRef::new(&tilted_bg, true)
+                    .with_scissor_rect(Some(left_scissor)),
+                crate::ui::CachedLayerRef::new(&flat_bg, false)
+                    .with_scissor_rect(Some(right_scissor)),
+            ],
+        );
+        queue.submit([enc.finish()]);
+        let comp_rgba = readback_tex(&dst_tex);
+
+        // Verify left chevron highlight pixels remain visible inside left tilted half (0..576).
+        let mut left_gold = 0usize;
+        let mut left_min_x = w as usize;
+        for y in 80..220 {
+            for x in 0..(left_scissor[2] as usize) {
+                let off = (y * (w as usize) + x) * 4;
+                let (r, g, b, a) = (
+                    comp_rgba[off],
+                    comp_rgba[off + 1],
+                    comp_rgba[off + 2],
+                    comp_rgba[off + 3],
+                );
+                if a > 20 && r > 180 && g > 140 && r > b.saturating_add(40) {
+                    left_gold += 1;
+                    left_min_x = left_min_x.min(x);
+                }
+            }
+        }
+        println!("SPLIT COMPOSITE LEFT: gold={left_gold} min_x={left_min_x}");
+        assert!(left_gold >= 300, "tilted left pass must preserve active gold highlight, got {left_gold}");
+        assert!(left_min_x >= 10, "left highlight chevron must not clip off x=0, got min_x={left_min_x}");
+
+        // Verify right-hand bottom tooltips are 100% horizontal & match the flat source texture!
+        // Line 2 ("[C] Select Character    [N] Network Mode") is wider than right-aligned Line 1,
+        // so compare the bottom baseline (`max_y`) of Line 2 across left (`x < 1040`) and right
+        // (`x >= 1040`) halves alongside exact pixel equality with the flat source texture.
+        let mut tip_left_max_y = 0usize;
+        let mut tip_left_cnt = 0usize;
+        let mut tip_right_max_y = 0usize;
+        let mut tip_right_cnt = 0usize;
+        let mut right_max_diff = 0u8;
+        for y in 620..700 {
+            for x in (right_scissor[0] as usize)..(w as usize) {
+                let off = (y * (w as usize) + x) * 4;
+                for c in 0..4 {
+                    right_max_diff =
+                        right_max_diff.max(comp_rgba[off + c].abs_diff(src_rgba[off + c]));
+                }
+                if comp_rgba[off + 3] > 30 {
+                    if x < 1040 {
+                        tip_left_max_y = tip_left_max_y.max(y);
+                        tip_left_cnt += 1;
+                    } else {
+                        tip_right_max_y = tip_right_max_y.max(y);
+                        tip_right_cnt += 1;
+                    }
+                }
+            }
+        }
+        assert!(tip_left_cnt > 100 && tip_right_cnt > 100, "expected visible tooltips across both halves");
+        println!(
+            "SPLIT COMPOSITE RIGHT TOOLTIPS: left_max_y={tip_left_max_y} right_max_y={tip_right_max_y} max_diff_vs_flat={right_max_diff}"
+        );
+        assert!(
+            tip_left_max_y.abs_diff(tip_right_max_y) <= 2,
+            "bottom-right tooltip baseline must stay level/horizontal (left_max_y={tip_left_max_y}, right_max_y={tip_right_max_y})"
+        );
+        assert!(
+            right_max_diff <= 2,
+            "right scissor pass must match un-tilted flat source texture (max_diff={right_max_diff})"
+        );
+
+        // 4. Verify hitboxes stay strictly inside left tilted region and map row centers cleanly.
+        assert_eq!(driver.entry_hit_rects().len(), 5);
+        for (idx, rect) in driver.entry_hit_rects().iter().enumerate() {
+            assert!(
+                rect[0] >= 0.0 && rect[2] < left_scissor[2] as f32,
+                "row {idx} hitbox {rect:?} must lie inside left tilted column (0..{})",
+                left_scissor[2]
+            );
+            let cx = 0.5 * (rect[0] + rect[2]) / (PAUSE_STAGE_WIDTH as f32);
+            let cy = 0.5 * (rect[1] + rect[3]) / (PAUSE_STAGE_HEIGHT as f32);
+            assert_eq!(
+                driver.hit_test_list_row(true, 5, cx, cy),
+                Some(idx),
+                "projected center of row {idx} must hit-test back to row {idx}"
+            );
+        }
+
+        // 5. Switch to Pause mode and verify focus highlight + 5 playerList rows!
+        let mut pause = PauseMenuState::bl2_default()
+            .with_active_mission("Synth Objective")
+            .with_player("SynthHero", 8)
+            .with_party(1, 4, true);
+        pause.open = true;
+        pause.selected = 0; // RESUME
+        assert!(driver.sync_state(&mut player, &pause).unwrap());
+        for _ in 0..usize::from(PAUSE_SETTLE_FRAMES) + 2 {
+            let _ = player.advance(handle, 1.0 / 24.0).unwrap();
+            let _ = driver.sync_state(&mut player, &pause).unwrap();
+        }
+        assert_eq!(
+            player.get_variable(handle, "menu.inner.list.focused").unwrap(),
+            AsValue::Number(1.0)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "menu.inner.list.renderers.0.state")
+                .unwrap(),
+            AsValue::String("over".to_string())
+        );
+
+        assert!(
+            errors.lock().unwrap().is_empty(),
+            "unexpected wgpu validation errors: {:?}",
+            errors.lock().unwrap()
         );
     }
 }
