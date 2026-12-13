@@ -57,6 +57,15 @@ pub const DIRECTIONAL_ANCHOR: &str = "LightmassSettings";
 /// Maximum active dynamic point/spot lights uploaded to the GPU shader (matching `prepare_level.py`
 /// `SANCTUARY_LIGHT_SELECTION.max_imported`; UNVERIFIED host performance cap).
 pub const MAX_DYNAMIC_LIGHTS: usize = 128;
+/// Default active dynamic light cap for integrated/software/virtual GPUs (**UNVERIFIED** host performance
+/// budget; `<= MAX_DYNAMIC_LIGHTS`).
+pub const INTEGRATED_GPU_MAX_DYNAMIC_LIGHTS: usize = 24;
+/// Default active dynamic light cap for discrete GPUs (**UNVERIFIED** host performance budget;
+/// `<= MAX_DYNAMIC_LIGHTS`).
+pub const DISCRETE_GPU_MAX_DYNAMIC_LIGHTS: usize = 64;
+/// Default maximum world distance (uu) from the camera eye to the nearest point of a dynamic light's
+/// influence sphere before it is culled (**UNVERIFIED** host performance budget).
+pub const DEFAULT_DYNAMIC_LIGHT_CULL_DISTANCE_UU: f32 = 4_500.0;
 /// Spatial selection policy constants ported from `tools/prepare_level.py` `SANCTUARY_LIGHT_SELECTION`
 /// (UNVERIFIED host performance cap).
 pub const LIGHT_MIN_RADIUS: f32 = 128.0;
@@ -560,7 +569,7 @@ impl TransientLightPool {
 /// combines brightness, radius, and inverse-squared normalized distance so nearest & brightest lights win
 /// deterministically (falls back to static `score()` if `camera_pos` has any non-finite coordinate;
 /// **UNVERIFIED** host selection policy).
-fn camera_light_importance(light: &DynamicLight, camera_pos: [f32; 3]) -> f64 {
+pub(crate) fn camera_light_importance(light: &DynamicLight, camera_pos: [f32; 3]) -> f64 {
     let base = light.score();
     if !camera_pos.iter().all(|c| c.is_finite()) {
         return base;
@@ -575,6 +584,129 @@ fn camera_light_importance(light: &DynamicLight, camera_pos: [f32; 3]) -> f64 {
     let reach = f64::from(light.radius).max(1.0);
     let norm_dist_sq = dist_sq / (reach * reach);
     base / (1.0 + norm_dist_sq)
+}
+
+/// Pre-normalizes up to 6 `[a, b, c, d]` frustum planes (`a*x + b*y + c*z + d >= 0` inside).
+/// Planes with any non-finite component or zero normal become `None` (conservatively skipped).
+fn normalize_frustum_planes(planes: &[[f32; 4]; 6]) -> [Option<[f64; 4]>; 6] {
+    let mut out = [None; 6];
+    for (dst, p) in out.iter_mut().zip(planes.iter()) {
+        if !p.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        let a = f64::from(p[0]);
+        let b = f64::from(p[1]);
+        let c = f64::from(p[2]);
+        let d = f64::from(p[3]);
+        let norm_sq = a * a + b * b + c * c;
+        if !norm_sq.is_finite() || norm_sq <= 0.0 {
+            continue;
+        }
+        let norm = sqrt_f64(norm_sq);
+        if norm.is_finite() && norm > 0.0 {
+            let inv = 1.0 / norm;
+            let scaled = [a * inv, b * inv, c * inv, d * inv];
+            if scaled.iter().all(|v| v.is_finite()) {
+                *dst = Some(scaled);
+            }
+        }
+    }
+    out
+}
+
+/// Returns `true` when `light`'s influence sphere `(position, radius)` intersects all finite non-zero
+/// `normalized_planes` and its nearest point to `camera_pos` is within `max_distance_uu`
+/// (**UNVERIFIED** host performance culling policy; non-finite planes, positions, radii, or camera
+/// coordinates are treated conservatively as visible).
+fn light_visible_in_frustum(
+    light: &DynamicLight,
+    normalized_planes: &[Option<[f64; 4]>; 6],
+    max_distance_uu: f64,
+    use_distance_cull: bool,
+    camera_pos: [f64; 3],
+) -> bool {
+    if !light.position.iter().all(|c| c.is_finite())
+        || !light.radius.is_finite()
+        || light.radius < 0.0
+    {
+        return true;
+    }
+    let lx = f64::from(light.position[0]);
+    let ly = f64::from(light.position[1]);
+    let lz = f64::from(light.position[2]);
+    let r = f64::from(light.radius);
+
+    if use_distance_cull {
+        let dx = lx - camera_pos[0];
+        let dy = ly - camera_pos[1];
+        let dz = lz - camera_pos[2];
+        let dist_sq = dx * dx + dy * dy + dz * dz;
+        let limit = max_distance_uu + r;
+        let limit_sq = limit * limit;
+        if dist_sq.is_finite() && limit_sq.is_finite() && dist_sq > limit_sq {
+            return false;
+        }
+    }
+
+    for plane in normalized_planes.iter().flatten() {
+        let signed = plane[0] * lx + plane[1] * ly + plane[2] * lz + plane[3];
+        if signed.is_finite() && signed < -r {
+            return false;
+        }
+    }
+    true
+}
+
+/// Filters `lights` into `out` (reusing `out`'s capacity), keeping each light whose influence sphere
+/// `(position, radius)` intersects all 6 frustum `planes` (`a*x + b*y + c*z + d >= 0` inside) AND
+/// whose distance to `camera_pos` minus `radius` is `<= max_distance_uu`.
+///
+/// Non-finite planes, positions, radii, camera coordinates, or negative/non-finite `max_distance_uu`
+/// are treated conservatively as visible.
+///
+/// **Status: UNVERIFIED** host performance culling helper.
+pub fn filter_lights_in_frustum_planes_into(
+    lights: &[DynamicLight],
+    planes: &[[f32; 4]; 6],
+    max_distance_uu: f32,
+    camera_pos: [f32; 3],
+    out: &mut Vec<DynamicLight>,
+) {
+    out.clear();
+    let normalized = normalize_frustum_planes(planes);
+    let cam_ok = camera_pos.iter().all(|c| c.is_finite());
+    let use_distance_cull = cam_ok && max_distance_uu.is_finite() && max_distance_uu >= 0.0;
+    let cam64 = if cam_ok {
+        [
+            f64::from(camera_pos[0]),
+            f64::from(camera_pos[1]),
+            f64::from(camera_pos[2]),
+        ]
+    } else {
+        [0.0; 3]
+    };
+    let max_dist64 = f64::from(max_distance_uu);
+    for light in lights {
+        if light_visible_in_frustum(light, &normalized, max_dist64, use_distance_cull, cam64) {
+            out.push(light.clone());
+        }
+    }
+}
+
+/// Returns the subset of `lights` whose influence sphere `(position, radius)` intersects all 6 frustum
+/// `planes` (`a*x + b*y + c*z + d >= 0` inside) AND whose distance to `camera_pos` minus `radius` is
+/// `<= max_distance_uu` (treating non-finite planes/positions conservatively as visible).
+///
+/// **Status: UNVERIFIED** host performance culling helper.
+pub fn filter_lights_in_frustum_planes(
+    lights: &[DynamicLight],
+    planes: &[[f32; 4]; 6],
+    max_distance_uu: f32,
+    camera_pos: [f32; 3],
+) -> Vec<DynamicLight> {
+    let mut out = Vec::with_capacity(lights.len());
+    filter_lights_in_frustum_planes_into(lights, planes, max_distance_uu, camera_pos, &mut out);
+    out
 }
 
 /// Merges static map lights and transient combat lights into a single bounded frame list (`<= max_lights`).
@@ -594,41 +726,43 @@ pub fn merge_frame_dynamic_lights(
     }
     let mut out: Vec<DynamicLight> = Vec::with_capacity(max_lights.min(static_lights.len() + transient_lights.len()));
 
-    // 1. Priority slots for valid transient combat lights.
-    let mut valid_transient: Vec<DynamicLight> = transient_lights
+    let rank_cmp = |a: &(usize, &DynamicLight, f64), b: &(usize, &DynamicLight, f64)| {
+        b.2.total_cmp(&a.2)
+            .then_with(|| b.1.score().total_cmp(&a.1.score()))
+            .then_with(|| a.1.level.cmp(&b.1.level))
+            .then_with(|| a.1.path.cmp(&b.1.path))
+            .then_with(|| a.0.cmp(&b.0))
+    };
+
+    // 1. Priority slots for valid transient combat lights (sort references first to avoid cloning dropped entries).
+    let mut valid_transient: Vec<(usize, &DynamicLight, f64)> = transient_lights
         .iter()
-        .filter(|l| l.is_valid())
-        .cloned()
+        .enumerate()
+        .filter(|(_, l)| l.is_valid())
+        .map(|(i, l)| (i, l, camera_light_importance(l, camera_pos)))
         .collect();
     if valid_transient.len() > max_lights {
-        valid_transient.sort_by(|a, b| {
-            camera_light_importance(b, camera_pos)
-                .total_cmp(&camera_light_importance(a, camera_pos))
-                .then_with(|| b.score().total_cmp(&a.score()))
-                .then_with(|| a.level.cmp(&b.level))
-                .then_with(|| a.path.cmp(&b.path))
-        });
+        valid_transient.select_nth_unstable_by(max_lights, rank_cmp);
         valid_transient.truncate(max_lights);
+        valid_transient.sort_unstable_by(rank_cmp);
     }
-    out.extend(valid_transient);
+    out.extend(valid_transient.into_iter().map(|(_, l, _)| l.clone()));
 
-    // 2. Fill remaining slots with nearest & brightest static map lights.
+    // 2. Fill remaining slots with nearest & brightest static map lights without cloning dropped candidates.
     let remaining = max_lights.saturating_sub(out.len());
     if remaining > 0 {
-        let mut valid_static: Vec<DynamicLight> = static_lights
+        let mut valid_static: Vec<(usize, &DynamicLight, f64)> = static_lights
             .iter()
-            .filter(|l| l.is_valid())
-            .cloned()
+            .enumerate()
+            .filter(|(_, l)| l.is_valid())
+            .map(|(i, l)| (i, l, camera_light_importance(l, camera_pos)))
             .collect();
-        valid_static.sort_by(|a, b| {
-            camera_light_importance(b, camera_pos)
-                .total_cmp(&camera_light_importance(a, camera_pos))
-                .then_with(|| b.score().total_cmp(&a.score()))
-                .then_with(|| a.level.cmp(&b.level))
-                .then_with(|| a.path.cmp(&b.path))
-        });
-        valid_static.truncate(remaining);
-        out.extend(valid_static);
+        if valid_static.len() > remaining {
+            valid_static.select_nth_unstable_by(remaining, rank_cmp);
+            valid_static.truncate(remaining);
+        }
+        valid_static.sort_unstable_by(rank_cmp);
+        out.extend(valid_static.into_iter().map(|(_, l, _)| l.clone()));
     }
     out
 }
@@ -792,20 +926,26 @@ pub fn select_dynamic_lights(lights: &[DynamicLight], max_lights: usize) -> Vec<
     if max_lights == 0 {
         return Vec::new();
     }
-    let mut valid: Vec<DynamicLight> = lights.iter().filter(|l| l.is_valid()).cloned().collect();
+    let score_cmp = |a: &(usize, &DynamicLight), b: &(usize, &DynamicLight)| {
+        b.1.score()
+            .total_cmp(&a.1.score())
+            .then_with(|| a.1.level.cmp(&b.1.level))
+            .then_with(|| a.1.path.cmp(&b.1.path))
+            .then_with(|| a.0.cmp(&b.0))
+    };
+    let mut valid: Vec<(usize, &DynamicLight)> = lights
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.is_valid())
+        .collect();
     if valid.len() <= max_lights {
-        valid.sort_by(|a, b| {
-            b.score()
-                .total_cmp(&a.score())
-                .then_with(|| a.level.cmp(&b.level))
-                .then_with(|| a.path.cmp(&b.path))
-        });
-        return valid;
+        valid.sort_unstable_by(score_cmp);
+        return valid.into_iter().map(|(_, l)| l.clone()).collect();
     }
 
     // Apply Sanctuary spatial-cell quota + threshold cap when pool exceeds max_lights.
-    let mut buckets: DetMap<(i64, i64, i64), Vec<DynamicLight>> = DetMap::new();
-    for light in valid {
+    let mut buckets: DetMap<(i64, i64, i64), Vec<(usize, &DynamicLight)>> = DetMap::new();
+    for (idx, light) in valid {
         if light.radius < LIGHT_MIN_RADIUS || light.brightness < LIGHT_MIN_BRIGHTNESS {
             continue;
         }
@@ -814,27 +954,20 @@ pub fn select_dynamic_lights(lights: &[DynamicLight], max_lights: usize) -> Vec<
             (f64::from(light.position[1]) / LIGHT_CELL_SIZE).floor() as i64,
             (f64::from(light.position[2]) / LIGHT_CELL_SIZE).floor() as i64,
         );
-        buckets.entry(cell).or_default().push(light);
+        buckets.entry(cell).or_default().push((idx, light));
     }
 
-    let mut winners: Vec<DynamicLight> = Vec::new();
+    let mut winners: Vec<(usize, &DynamicLight)> = Vec::new();
     for (_, mut items) in buckets {
-        items.sort_by(|a, b| {
-            b.score()
-                .total_cmp(&a.score())
-                .then_with(|| a.level.cmp(&b.level))
-                .then_with(|| a.path.cmp(&b.path))
-        });
+        items.sort_unstable_by(score_cmp);
         winners.extend(items.into_iter().take(LIGHT_MAX_PER_CELL));
     }
-    winners.sort_by(|a, b| {
-        b.score()
-            .total_cmp(&a.score())
-            .then_with(|| a.level.cmp(&b.level))
-            .then_with(|| a.path.cmp(&b.path))
-    });
-    winners.truncate(max_lights);
-    winners
+    if winners.len() > max_lights {
+        winners.select_nth_unstable_by(max_lights, score_cmp);
+        winners.truncate(max_lights);
+    }
+    winners.sort_unstable_by(score_cmp);
+    winners.into_iter().map(|(_, l)| l.clone()).collect()
 }
 
 /// The dominant directional light.
@@ -2555,5 +2688,78 @@ mod wf4_tests {
         assert_eq!(merged_nan[2].path, "Static.FarBright");
 
         assert!(merge_frame_dynamic_lights(&static_lights, &transient, [0.0; 3], 0).is_empty());
+    }
+
+    #[test]
+    fn gpu_dynamic_light_budget_constants_are_ordered_and_bounded() {
+        assert!(INTEGRATED_GPU_MAX_DYNAMIC_LIGHTS > 0);
+        assert!(INTEGRATED_GPU_MAX_DYNAMIC_LIGHTS <= DISCRETE_GPU_MAX_DYNAMIC_LIGHTS);
+        assert!(DISCRETE_GPU_MAX_DYNAMIC_LIGHTS <= MAX_DYNAMIC_LIGHTS);
+        assert!(DEFAULT_DYNAMIC_LIGHT_CULL_DISTANCE_UU.is_finite());
+        assert!(DEFAULT_DYNAMIC_LIGHT_CULL_DISTANCE_UU > 0.0);
+    }
+
+    #[test]
+    fn filter_lights_in_frustum_planes_culls_behind_and_far_and_handles_non_finite() {
+        // Synthetic camera at origin looking along +X with 90-deg half-angle pyramid and near = 10:
+        //   Left:   x + y >= 0
+        //   Right:  x - y >= 0
+        //   Bottom: x + z >= 0
+        //   Top:    x - z >= 0
+        //   Near:   x - 10 >= 0
+        //   Far:    [0, 0, 0, 0] (reverse-Z infinite far plane: no-op)
+        let planes: [[f32; 4]; 6] = [
+            [1.0, 1.0, 0.0, 0.0],
+            [1.0, -1.0, 0.0, 0.0],
+            [1.0, 0.0, 1.0, 0.0],
+            [1.0, 0.0, -1.0, 0.0],
+            [1.0, 0.0, 0.0, -10.0],
+            [0.0, 0.0, 0.0, 0.0],
+        ];
+        let camera = [0.0, 0.0, 0.0];
+        let max_dist = 4_500.0;
+
+        let lights = vec![
+            DynamicLight::point("InFront.Close", [300.0, 0.0, 0.0], [1.0; 3], 2.0, 200.0),
+            DynamicLight::point("Behind.Culled", [-500.0, 0.0, 0.0], [1.0; 3], 2.0, 100.0),
+            // Behind near plane by 60 uu, but radius 100 uu reaches into the frustum (+40 uu).
+            DynamicLight::point("Behind.StraddlingNear", [-50.0, 0.0, 0.0], [1.0; 3], 2.0, 100.0),
+            DynamicLight::point("Side.Outside", [200.0, 600.0, 0.0], [1.0; 3], 2.0, 50.0),
+            // Outside right plane by (230 - 200)/sqrt(2) ~= 21.2 uu, radius 50 uu straddles inside.
+            DynamicLight::point("Side.Straddling", [200.0, 230.0, 0.0], [1.0; 3], 2.0, 50.0),
+            // 5000 - 400 = 4600 > 4500 -> distance-culled.
+            DynamicLight::point("Far.Culled", [5_000.0, 0.0, 0.0], [1.0; 3], 2.0, 400.0),
+            // 4800 - 400 = 4400 <= 4500 -> kept.
+            DynamicLight::point("Far.EdgeKept", [4_800.0, 0.0, 0.0], [1.0; 3], 2.0, 400.0),
+            // Non-finite position treated conservatively as visible.
+            DynamicLight::point("NonFinite.Pos", [f32::NAN, 0.0, 0.0], [1.0; 3], 2.0, 200.0),
+        ];
+
+        let kept = filter_lights_in_frustum_planes(&lights, &planes, max_dist, camera);
+        let names: Vec<&str> = kept.iter().map(|l| l.path.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "InFront.Close",
+                "Behind.StraddlingNear",
+                "Side.Straddling",
+                "Far.EdgeKept",
+                "NonFinite.Pos",
+            ]
+        );
+
+        // Reusable output buffer matches the allocating helper and retains capacity.
+        let mut scratch = Vec::with_capacity(16);
+        let cap_before = scratch.capacity();
+        filter_lights_in_frustum_planes_into(&lights, &planes, max_dist, camera, &mut scratch);
+        let scratch_names: Vec<&str> = scratch.iter().map(|l| l.path.as_str()).collect();
+        assert_eq!(scratch_names, names);
+        assert_eq!(scratch[..4], kept[..4]);
+        assert_eq!(scratch.capacity(), cap_before);
+
+        // Non-finite planes are skipped conservatively (all lights pass plane checks when distance disabled).
+        let bad_planes = [[f32::NAN; 4]; 6];
+        let all_kept = filter_lights_in_frustum_planes(&lights, &bad_planes, f32::NAN, [f32::NAN; 3]);
+        assert_eq!(all_kept.len(), lights.len());
     }
 }
