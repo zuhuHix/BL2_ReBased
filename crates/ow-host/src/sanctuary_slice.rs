@@ -4833,7 +4833,7 @@ impl PlaySliceGateObserver {
             || snap.pawn_snapshots.as_ref().is_some_and(|pawns| {
                 pawns
                     .iter()
-                    .any(|p| p.role == PawnRole::Enemy && p.pose_state == PawnPoseState::Dead)
+                    .any(|p| p.role == PawnRole::Enemy && p.pose_state.is_dead())
             });
         if killed {
             self.saw_enemy_kill = true;

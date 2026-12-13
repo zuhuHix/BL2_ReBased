@@ -60,6 +60,34 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**WAVE-FG-PLAY-SPLIT-SCOPES-PODIUM-AUDIO-LIGHTS-CHESTS-AI-GATE-COMPLETE (2026-12-13, pc-hummer + zuhuPC, on main 6117b3fb6 + animated-enemy pose_state fix / PRs #1137-#1149):**
+AI-assisted (Antigravity / Gemini 4 Neon). Real-game `bl-sdk` + `script_disasm.py` parity calibration (`PRs #1137-#1138`,
+recorded in `docs/verification/WAVE_DE_REALGAME_PARITY.md`: live `FrontendGFxMovie` layout with
+`menu.lobbyMenuDeco._visible = false`, exact 40/40 sight `bScoped` and per-sight `ZoomedEndFOV` formula,
+`ZoomedFOVLerpPct = 0.35`, `p1.crosshairs.outer._visible` suppression, `20.0 * 1.13^level` melee scaling, live
+`Menumap` `CameraActor_2` / `PlayerStandIn_2` framing), `play.rs` split into 8 focused submodules (`PR #1139`),
+Wave F + WG1 subsystems (`PRs #1140-#1146`: native `UI_Scopes.Scopes` Ruffle driver, all 6/6 Vault Hunters skeletal 3D
+`Menumap` podium extractor/renderer, Wwise zone music & Sanctuary NPC voice director, Sanctuary `PointLight`/`SpotLight`
++ dynamic `TransientLightPool` GPU lighting, animated 3D loot chests + native `UI_HUD.HUD` `p1.outerequip.equipcard`
+ground-loot comparison card, skeletal enemy `AnimSequence` combat clips & dynamic enemy AI, multi-map `MapZoneProfile`
+& `FastTravelWarpState`), interactive 14-link `--play` Phase 4 vertical-slice gate evaluator (`PR #1147`), and live
+wiring into `ow-host --play` (`PR #1148`, plus animated-enemy `PawnPoseState::is_dead()` Phaselock/combat/observer fix).
+Automated checks (Windows `pc-hummer`, 0 warnings): `cargo test --workspace -- --quiet`: **6,120 passed / 0 failed /
+149 ignored** (48 suites; `ow-host --lib`: **884 passed / 0 failed / 96 ignored**, including 14/14 synthetic interactive
+`PlayWorld` vertical-slice gate + negative/idle guard tests); `cargo build --release -p ow-host`: exited 0 (`30.62s`,
+0 warnings); `python tests/crate_edges_test.py`: **21/21 OK**; `python tools/verify_packages.py --reader
+target/debug/ow-package.exe`: **9/9 core packages, 3,339/3,339 class bodies exact**; `leak_gate.py`: 0 errors.
+Runtime & visual proofs on NVIDIA GeForce RTX 5070 Ti (Vulkan, `1280x720`, 0 skipped frames, `stops 0`):
+(1) `Menumap --play --front-end` with `select_class zero` and `select_class krieg`: live cel-shaded 3D skeletal Zer0
+(`Zer0 - Assassin [1/4]`) and DLC Krieg (`Krieg - Psycho [1/4]`) in `Idle_Inventory` on `PlayerStandIn_2`, median
+`0.392 ms` frame time, `40` installed Fast Travel destinations discovered;
+(2) `Sanctuary --play` with `ads_on`: native BL2 `UI_Scopes.Scopes` Vladof reticle + Cyrillic rangefinder + Fire icon
+with transparent center aperture composited live over 3D Sanctuary (`1,880` draws, `501` textures / `0` failed, `97`
+extracted Sanctuary loot containers, median `1.153 ms` frame time, `play world halted: no`, `stops 0`).
+Real-game parity note: live `bl-sdk` observations in `WAVE_DE_REALGAME_PARITY.md` are confirmed on the running game
+(saves/config/SDK restored byte-identically); all newly added Wave F/G host stand-ins (scope/podium/audio/lighting/chest/AI
+heuristics and the interactive `--play` 14-link host gate) remain `UNVERIFIED` against the running game.
+
 **TRACK-P-POLISH-ANIMSEQ-MASTER-GUN-INK-LIVE-TICK-COMPLETE (2026-12-08, pc-hummer, Runner R Final Proof, on main 005646652 / PRs #1027-#1030):**
 AI-assisted (Antigravity / Gemini 4 Neon). Track P continuous Sanctuary live `GameplayWorld` ticking (`stops 0` with live
 Maya health `90` and `LV 01` streaming into the real BL2 Scaleform HUD), pure-Rust native `.upk` `AnimSequence` decoding
