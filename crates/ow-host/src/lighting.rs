@@ -1,8 +1,10 @@
-//! Owner: lane H8-MATERIALS (extended by V4-PBR-NORMALS-LIGHTS-FOG). The scene's light as its packages give it: the
-//! dominant directional light (its actor's rotation, its component's colour and brightness), the sky light (upper and
-//! lower colours and brightnesses), decoded point and spot lights (from `StaticLightCollectionActor` and standalone
-//! placed light actors), optional `HeightFogComponent` parameters, and a census of the lightmap and shadow-map exports
-//! the levels hold.
+//! Owner: lane H8-MATERIALS (extended by V4-PBR-NORMALS-LIGHTS-FOG, WF4-SANCTUARY-LIGHTS). The scene's light as its
+//! packages give it: the dominant directional light (its actor's rotation, its component's colour and brightness), the
+//! sky light (upper and lower colours and brightnesses), decoded point and spot lights (from
+//! `StaticLightCollectionActor` and standalone placed `PointLight*` / `SpotLight*` actors across persistent and
+//! streaming sublevels), a bounded runtime transient combat light pool (muzzle flashes, elemental bursts, Phaselock
+//! orb glow), optional `HeightFogComponent` parameters, and a census of the lightmap and shadow-map exports the levels
+//! hold.
 //!
 //! AI-assisted (Claude Code; extended by Antigravity / Gemini 4 Neon). Decisions:
 //! `docs/decisions/2026-11/2026-11-16-58-*`, `docs/decisions/2026-12/2026-12-07-16-visual-pbr-normals-lights-fog-wiring.md`.
@@ -34,7 +36,7 @@
 //! Status: UNVERIFIED as the game's lighting: the values are the packages', how BL2 combines them with its lightmaps,
 //! attenuation curves, height fog, and post process is not read.
 
-use ow_core::DetMap;
+use ow_core::{DetMap, DetSet};
 use ow_core::fmt::fmt_f;
 use ow_core::num::sqrt_f64;
 use ow_core::units::Rotator;
@@ -63,6 +65,26 @@ pub const LIGHT_CELL_SIZE: f64 = 1500.0;
 pub const LIGHT_MAX_PER_CELL: usize = 2;
 /// Bytes per component in a `StaticLightCollectionActor` untagged tail (`FMatrix` = 16 `f32`s).
 const LIGHT_COLLECTION_TAIL_ENTRY: usize = 64;
+/// Default UE3 `PointLightComponent.FalloffExponent` (public UE3 default; **UNVERIFIED** for BL2).
+pub const DEFAULT_FALLOFF_EXPONENT: f32 = 2.0;
+/// Safe shader bounds for `FalloffExponent` (**UNVERIFIED** host shading clamp).
+pub const MIN_FALLOFF_EXPONENT: f32 = 0.25;
+pub const MAX_FALLOFF_EXPONENT: f32 = 16.0;
+/// Default UE3 `PointLightComponent.Radius` fallback when undeclared on a component class (**UNVERIFIED**).
+pub const DEFAULT_POINT_LIGHT_RADIUS: f32 = 1024.0;
+/// Default UE3 `SpotLightComponent.OuterConeAngle` fallback when undeclared on a component class (**UNVERIFIED**).
+pub const DEFAULT_SPOT_OUTER_CONE_DEG: f32 = 44.0;
+/// Maximum simultaneous transient combat lights tracked by [`TransientLightPool`] (**UNVERIFIED** host stand-in).
+pub const MAX_TRANSIENT_LIGHTS: usize = 16;
+/// Default muzzle flash peak intensity (**UNVERIFIED** host stand-in).
+pub const DEFAULT_MUZZLE_FLASH_INTENSITY: f32 = 4.0;
+/// Default muzzle flash distance falloff exponent (**UNVERIFIED** host stand-in).
+pub const DEFAULT_MUZZLE_FLASH_FALLOFF: f32 = 1.8;
+/// Vivid Siren magenta/cyan Phaselock orb light parameters (**UNVERIFIED** host stand-in).
+pub const PHASELOCK_ORB_COLOR: [f32; 3] = [0.92, 0.28, 1.0];
+pub const PHASELOCK_ORB_BRIGHTNESS: f32 = 4.5;
+pub const PHASELOCK_ORB_RADIUS: f32 = 380.0;
+pub const PHASELOCK_ORB_FALLOFF: f32 = 1.6;
 
 /// Zero-allocation `ArrayTyper` for `StaticLightCollectionActor.LightComponents`.
 struct LightCollectionTyper;
@@ -102,6 +124,8 @@ pub struct DynamicLight {
     pub brightness: f32,
     /// Attenuation radius in UE3 uu.
     pub radius: f32,
+    /// Distance attenuation falloff exponent (`PointLightComponent.FalloffExponent`; **UNVERIFIED**).
+    pub falloff_exponent: f32,
     /// Inner spot cone half-angle in degrees (`0.0..=outer_cone_deg`).
     pub inner_cone_deg: f32,
     /// Outer spot cone half-angle in degrees (`(0.0, 90.0)` for spot lights).
@@ -120,6 +144,7 @@ impl DynamicLight {
             color,
             brightness,
             radius,
+            falloff_exponent: DEFAULT_FALLOFF_EXPONENT,
             inner_cone_deg: 0.0,
             outer_cone_deg: 0.0,
         }
@@ -146,9 +171,21 @@ impl DynamicLight {
             color,
             brightness,
             radius,
+            falloff_exponent: DEFAULT_FALLOFF_EXPONENT,
             inner_cone_deg,
             outer_cone_deg,
         }
+    }
+
+    /// Overrides the distance attenuation `falloff_exponent` on this light.
+    pub fn with_falloff_exponent(mut self, falloff_exponent: f32) -> Self {
+        self.falloff_exponent = falloff_exponent;
+        self
+    }
+
+    /// Returns a finite, safely clamped falloff exponent for GPU shading (**UNVERIFIED** host clamp).
+    pub fn sanitized_falloff_exponent(&self) -> f32 {
+        sanitize_falloff_exponent(self.falloff_exponent)
     }
 
     /// Whether every numeric field is finite and within physically meaningful bounds.
@@ -160,6 +197,8 @@ impl DynamicLight {
             || self.brightness <= 0.0
             || !self.radius.is_finite()
             || self.radius <= 0.0
+            || !self.falloff_exponent.is_finite()
+            || self.falloff_exponent <= 0.0
         {
             return false;
         }
@@ -183,10 +222,415 @@ impl DynamicLight {
         true
     }
 
+    /// Returns a sanitized copy with normalized spot direction and clamped falloff/cone bounds, or `None` if
+    /// required spatial/radiance fields (`position`, `color`, `brightness`, `radius`, or spot `direction`/`outer`)
+    /// are non-finite or non-positive.
+    pub fn sanitized(&self) -> Option<Self> {
+        if !self.position.iter().all(|v| v.is_finite())
+            || !self.color.iter().all(|v| v.is_finite() && *v >= 0.0)
+            || !self.brightness.is_finite()
+            || self.brightness <= 0.0
+            || !self.radius.is_finite()
+            || self.radius <= 0.0
+        {
+            return None;
+        }
+        let falloff_exponent = sanitize_falloff_exponent(self.falloff_exponent);
+        let (direction, inner_cone_deg, outer_cone_deg) = if self.kind == DynamicLightKind::Spot {
+            let dir = normalize_vec3(self.direction)?;
+            let (inner, outer) = sanitize_spot_cones(self.inner_cone_deg, self.outer_cone_deg)?;
+            (dir, inner, outer)
+        } else {
+            ([0.0, 0.0, -1.0], 0.0, 0.0)
+        };
+        Some(Self {
+            path: self.path.clone(),
+            level: self.level.clone(),
+            kind: self.kind,
+            position: self.position,
+            direction,
+            color: self.color,
+            brightness: self.brightness,
+            radius: self.radius,
+            falloff_exponent,
+            inner_cone_deg,
+            outer_cone_deg,
+        })
+    }
+
     /// Selection priority score (`brightness * radius`, matching `prepare_level.py`).
     pub fn score(&self) -> f64 {
         f64::from(self.brightness) * f64::from(self.radius)
     }
+}
+
+/// Sanitizes a `FalloffExponent` value into `[MIN_FALLOFF_EXPONENT, MAX_FALLOFF_EXPONENT]`, falling back to
+/// [`DEFAULT_FALLOFF_EXPONENT`] on NaN/Inf or non-positive inputs.
+fn sanitize_falloff_exponent(v: f32) -> f32 {
+    if v.is_finite() && v > 0.0 {
+        v.clamp(MIN_FALLOFF_EXPONENT, MAX_FALLOFF_EXPONENT)
+    } else {
+        DEFAULT_FALLOFF_EXPONENT
+    }
+}
+
+/// Sanitizes spot cone half-angles in degrees: requires finite `outer > 0.0`, clamps `outer <= 89.5`,
+/// and clamps `inner` to `[0.0, outer]` (treating non-finite/negative `inner` as `0.0`).
+fn sanitize_spot_cones(inner: f32, outer: f32) -> Option<(f32, f32)> {
+    if !outer.is_finite() || outer <= 0.0 {
+        return None;
+    }
+    let clamped_outer = outer.min(89.5);
+    let clamped_inner = if inner.is_finite() && inner > 0.0 {
+        inner.min(clamped_outer)
+    } else {
+        0.0
+    };
+    Some((clamped_inner, clamped_outer))
+}
+
+/// Role tag for a short-lived combat light in [`TransientLightPool`] (**UNVERIFIED** host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransientLightKind {
+    MuzzleFlash,
+    ElementalBurst,
+    PhaselockOrb,
+}
+
+/// A short-lived runtime combat light (muzzle flash, elemental burst, or Phaselock orb) managed by
+/// [`TransientLightPool`] (**UNVERIFIED** host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct TransientLight {
+    pub id: u64,
+    pub kind: TransientLightKind,
+    /// World position in UE3 uu.
+    pub position: [f32; 3],
+    /// Linear RGB colour (finite, non-negative).
+    pub color: [f32; 3],
+    /// Peak brightness at spawn (`> 0.0`).
+    pub peak_intensity: f32,
+    /// Attenuation radius in UE3 uu (`> 0.0`).
+    pub radius: f32,
+    /// Distance attenuation falloff exponent.
+    pub falloff_exponent: f32,
+    /// Total lifetime in seconds (`> 0.0`).
+    pub duration_s: f32,
+    /// Remaining lifetime in seconds (`0.0..=duration_s`).
+    pub remaining_s: f32,
+}
+
+impl TransientLight {
+    /// Current decayed intensity (`peak_intensity * (remaining / duration)^2`, smooth quadratic ease-out;
+    /// returns `0.0` once expired or on non-finite fields; **UNVERIFIED** host stand-in).
+    pub fn current_intensity(&self) -> f32 {
+        if !self.peak_intensity.is_finite()
+            || self.peak_intensity <= 0.0
+            || !self.duration_s.is_finite()
+            || self.duration_s <= 0.0
+            || !self.remaining_s.is_finite()
+            || self.remaining_s <= 0.0
+        {
+            return 0.0;
+        }
+        let frac = (self.remaining_s / self.duration_s).clamp(0.0, 1.0);
+        self.peak_intensity * frac * frac
+    }
+
+    /// Converts this transient light into a validated [`DynamicLight`] for GPU upload, or `None` if expired.
+    pub fn to_dynamic_light(&self) -> Option<DynamicLight> {
+        let brightness = self.current_intensity();
+        if !brightness.is_finite() || brightness <= 1e-4 {
+            return None;
+        }
+        let prefix = match self.kind {
+            TransientLightKind::MuzzleFlash => "Transient.MuzzleFlash",
+            TransientLightKind::ElementalBurst => "Transient.ElementalBurst",
+            TransientLightKind::PhaselockOrb => "Transient.PhaselockOrb",
+        };
+        let light = DynamicLight::point(
+            format!("{prefix}_{}", self.id),
+            self.position,
+            self.color,
+            brightness,
+            self.radius,
+        )
+        .with_falloff_exponent(sanitize_falloff_exponent(self.falloff_exponent));
+        light.is_valid().then_some(light)
+    }
+}
+
+/// Bounded runtime pool of transient combat lights (muzzle flashes, elemental bursts, and Maya's active
+/// Phaselock orb Siren glow; capped at [`MAX_TRANSIENT_LIGHTS`], **UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, Default)]
+pub struct TransientLightPool {
+    lights: Vec<TransientLight>,
+    phaselock_orb: Option<[f32; 3]>,
+    next_id: u64,
+}
+
+impl TransientLightPool {
+    /// Creates an empty transient combat light pool.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Total number of currently active transient lights (including the Phaselock orb light if set).
+    pub fn len(&self) -> usize {
+        self.lights.len() + usize::from(self.phaselock_orb.is_some())
+    }
+
+    /// Whether no transient lights or Phaselock orb light are active.
+    pub fn is_empty(&self) -> bool {
+        self.lights.is_empty() && self.phaselock_orb.is_none()
+    }
+
+    /// Clears all transient lights and the Phaselock orb light.
+    pub fn clear(&mut self) {
+        self.lights.clear();
+        self.phaselock_orb = None;
+    }
+
+    /// Current Phaselock orb world position, if active.
+    pub fn phaselock_orb_position(&self) -> Option<[f32; 3]> {
+        self.phaselock_orb
+    }
+
+    /// Spawns a decaying weapon muzzle flash light at `pos`. Returns `false` if any argument is non-finite
+    /// or non-positive (`radius`, `duration_s`, or all-zero/negative `color_rgb`).
+    pub fn spawn_muzzle_flash(
+        &mut self,
+        pos: [f32; 3],
+        color_rgb: [f32; 3],
+        radius: f32,
+        duration_s: f32,
+    ) -> bool {
+        self.push_transient(
+            TransientLightKind::MuzzleFlash,
+            pos,
+            color_rgb,
+            DEFAULT_MUZZLE_FLASH_INTENSITY,
+            radius,
+            DEFAULT_MUZZLE_FLASH_FALLOFF,
+            duration_s,
+        )
+    }
+
+    /// Spawns a decaying elemental burst / explosion light at `pos` with explicit `intensity`.
+    /// Returns `false` if any argument is non-finite or non-positive.
+    pub fn spawn_elemental_burst(
+        &mut self,
+        pos: [f32; 3],
+        color_rgb: [f32; 3],
+        radius: f32,
+        intensity: f32,
+        duration_s: f32,
+    ) -> bool {
+        self.push_transient(
+            TransientLightKind::ElementalBurst,
+            pos,
+            color_rgb,
+            intensity,
+            radius,
+            DEFAULT_FALLOFF_EXPONENT,
+            duration_s,
+        )
+    }
+
+    /// Sets or clears Maya's active Phaselock orb dynamic Siren glow (`Some(pos)` enables/moves it; `None`
+    /// or any non-finite coordinate clears it).
+    pub fn set_phaselock_orb_light(&mut self, pos: Option<[f32; 3]>) {
+        self.phaselock_orb = pos.filter(|p| p.iter().all(|c| c.is_finite()));
+        self.enforce_capacity();
+    }
+
+    /// Advances all timed transient lights by `dt_s` seconds and prunes expired lights.
+    /// Non-finite or non-positive `dt_s` is ignored safely without corrupting state.
+    pub fn step(&mut self, dt_s: f32) {
+        if !dt_s.is_finite() || dt_s <= 0.0 {
+            return;
+        }
+        for light in &mut self.lights {
+            light.remaining_s = (light.remaining_s - dt_s).max(0.0);
+        }
+        self.lights.retain(|l| {
+            l.remaining_s.is_finite() && l.remaining_s > 0.0 && l.current_intensity() > 1e-4
+        });
+    }
+
+    /// Collects all currently active transient combat lights (Phaselock orb first, then decaying muzzle
+    /// flashes and elemental bursts ordered deterministically), bounded by [`MAX_TRANSIENT_LIGHTS`].
+    pub fn active_lights(&self) -> Vec<DynamicLight> {
+        let mut out = Vec::with_capacity(self.len().min(MAX_TRANSIENT_LIGHTS));
+        if let Some(pos) = self.phaselock_orb {
+            let orb = DynamicLight::point(
+                "Transient.PhaselockOrb",
+                pos,
+                PHASELOCK_ORB_COLOR,
+                PHASELOCK_ORB_BRIGHTNESS,
+                PHASELOCK_ORB_RADIUS,
+            )
+            .with_falloff_exponent(PHASELOCK_ORB_FALLOFF);
+            if orb.is_valid() {
+                out.push(orb);
+            }
+        }
+        let mut timed: Vec<&TransientLight> = self.lights.iter().collect();
+        timed.sort_by(|a, b| {
+            let ea = f64::from(a.current_intensity()) * f64::from(a.radius);
+            let eb = f64::from(b.current_intensity()) * f64::from(b.radius);
+            eb.total_cmp(&ea).then_with(|| b.id.cmp(&a.id))
+        });
+        for item in timed {
+            if out.len() >= MAX_TRANSIENT_LIGHTS {
+                break;
+            }
+            if let Some(dl) = item.to_dynamic_light() {
+                out.push(dl);
+            }
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_transient(
+        &mut self,
+        kind: TransientLightKind,
+        pos: [f32; 3],
+        color_rgb: [f32; 3],
+        intensity: f32,
+        radius: f32,
+        falloff_exponent: f32,
+        duration_s: f32,
+    ) -> bool {
+        if !pos.iter().all(|v| v.is_finite())
+            || !color_rgb.iter().all(|c| c.is_finite() && *c >= 0.0)
+            || !color_rgb.iter().any(|c| *c > 0.0)
+            || !intensity.is_finite()
+            || intensity <= 0.0
+            || !radius.is_finite()
+            || radius <= 0.0
+            || !duration_s.is_finite()
+            || duration_s <= 0.0
+        {
+            return false;
+        }
+        self.next_id = self.next_id.wrapping_add(1);
+        let id = self.next_id;
+        self.lights.push(TransientLight {
+            id,
+            kind,
+            position: pos,
+            color: color_rgb,
+            peak_intensity: intensity,
+            radius,
+            falloff_exponent: sanitize_falloff_exponent(falloff_exponent),
+            duration_s,
+            remaining_s: duration_s,
+        });
+        self.enforce_capacity();
+        true
+    }
+
+    /// Keeps `lights.len() + phaselock_slot <= MAX_TRANSIENT_LIGHTS`, evicting the weakest/oldest timed light.
+    fn enforce_capacity(&mut self) {
+        let cap = MAX_TRANSIENT_LIGHTS.saturating_sub(usize::from(self.phaselock_orb.is_some()));
+        while self.lights.len() > cap {
+            let weakest = self
+                .lights
+                .iter()
+                .enumerate()
+                .min_by(|(_, a), (_, b)| {
+                    let ea = f64::from(a.current_intensity()) * f64::from(a.radius);
+                    let eb = f64::from(b.current_intensity()) * f64::from(b.radius);
+                    ea.total_cmp(&eb).then_with(|| a.id.cmp(&b.id))
+                })
+                .map(|(idx, _)| idx);
+            if let Some(idx) = weakest {
+                self.lights.remove(idx);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+/// Camera-relative importance score for selecting which lights matter most around `camera_pos`:
+/// combines brightness, radius, and inverse-squared normalized distance so nearest & brightest lights win
+/// deterministically (falls back to static `score()` if `camera_pos` has any non-finite coordinate;
+/// **UNVERIFIED** host selection policy).
+fn camera_light_importance(light: &DynamicLight, camera_pos: [f32; 3]) -> f64 {
+    let base = light.score();
+    if !camera_pos.iter().all(|c| c.is_finite()) {
+        return base;
+    }
+    let dx = f64::from(light.position[0]) - f64::from(camera_pos[0]);
+    let dy = f64::from(light.position[1]) - f64::from(camera_pos[1]);
+    let dz = f64::from(light.position[2]) - f64::from(camera_pos[2]);
+    let dist_sq = dx * dx + dy * dy + dz * dz;
+    if !dist_sq.is_finite() {
+        return 0.0;
+    }
+    let reach = f64::from(light.radius).max(1.0);
+    let norm_dist_sq = dist_sq / (reach * reach);
+    base / (1.0 + norm_dist_sq)
+}
+
+/// Merges static map lights and transient combat lights into a single bounded frame list (`<= max_lights`).
+///
+/// Valid `transient_lights` (muzzle flashes, elemental bursts, active Phaselock orb) are **guaranteed priority
+/// slots first** so combat lighting is never crowded out by dense level lighting; remaining slots up to
+/// `max_lights` are filled with the highest-importance (nearest & brightest to `camera_pos`) valid static
+/// map lights in deterministic order (**UNVERIFIED** host selection policy).
+pub fn merge_frame_dynamic_lights(
+    static_lights: &[DynamicLight],
+    transient_lights: &[DynamicLight],
+    camera_pos: [f32; 3],
+    max_lights: usize,
+) -> Vec<DynamicLight> {
+    if max_lights == 0 {
+        return Vec::new();
+    }
+    let mut out: Vec<DynamicLight> = Vec::with_capacity(max_lights.min(static_lights.len() + transient_lights.len()));
+
+    // 1. Priority slots for valid transient combat lights.
+    let mut valid_transient: Vec<DynamicLight> = transient_lights
+        .iter()
+        .filter(|l| l.is_valid())
+        .cloned()
+        .collect();
+    if valid_transient.len() > max_lights {
+        valid_transient.sort_by(|a, b| {
+            camera_light_importance(b, camera_pos)
+                .total_cmp(&camera_light_importance(a, camera_pos))
+                .then_with(|| b.score().total_cmp(&a.score()))
+                .then_with(|| a.level.cmp(&b.level))
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        valid_transient.truncate(max_lights);
+    }
+    out.extend(valid_transient);
+
+    // 2. Fill remaining slots with nearest & brightest static map lights.
+    let remaining = max_lights.saturating_sub(out.len());
+    if remaining > 0 {
+        let mut valid_static: Vec<DynamicLight> = static_lights
+            .iter()
+            .filter(|l| l.is_valid())
+            .cloned()
+            .collect();
+        valid_static.sort_by(|a, b| {
+            camera_light_importance(b, camera_pos)
+                .total_cmp(&camera_light_importance(a, camera_pos))
+                .then_with(|| b.score().total_cmp(&a.score()))
+                .then_with(|| a.level.cmp(&b.level))
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        valid_static.truncate(remaining);
+        out.extend(valid_static);
+    }
+    out
 }
 
 /// Decoded `Engine.HeightFogComponent` parameters (UNVERIFIED host fog approximation).
@@ -470,12 +914,47 @@ pub fn linear_color(rgb: [u8; 3]) -> [f32; 3] {
     rgb.map(|c| ow_core::num::pow_f32(f32::from(c) / 255.0, 2.2))
 }
 
+/// Whether an export path represents a placed level actor/component (persistent level or streaming sublevel,
+/// excluding `Default__` CDO/archetype templates).
+fn is_placed_level_path(path: &str) -> bool {
+    path.starts_with("TheWorld.") && !path.contains("Default__")
+}
+
+/// Classifies a light component class path (persistent or subclassed) into `Point` or `Spot`.
+fn component_light_kind(class: &str) -> Option<DynamicLightKind> {
+    match class.rsplit('.').next()? {
+        "PointLightComponent" | "DominantPointLightComponent" => Some(DynamicLightKind::Point),
+        "SpotLightComponent" | "DominantSpotLightComponent" => Some(DynamicLightKind::Spot),
+        _ => None,
+    }
+}
+
+/// Classifies a placed light actor class path (`PointLight`, `PointLightMovable`, `PointLightToggleable`,
+/// `SpotLight`, `SpotLightMovable`, `SpotLightToggleable`, and dominant variants) into `Point` or `Spot`.
+fn actor_light_kind(class: &str) -> Option<DynamicLightKind> {
+    match class.rsplit('.').next()? {
+        "PointLight" | "PointLightMovable" | "PointLightToggleable" | "DominantPointLight" => {
+            Some(DynamicLightKind::Point)
+        }
+        "SpotLight" | "SpotLightMovable" | "SpotLightToggleable" | "DominantSpotLight" => {
+            Some(DynamicLightKind::Spot)
+        }
+        _ => None,
+    }
+}
+
+/// Whether `class` is a `StaticLightCollectionActor`.
+fn is_static_light_collection_class(class: &str) -> bool {
+    matches!(class.rsplit('.').next(), Some("StaticLightCollectionActor"))
+}
+
 impl SceneLights {
     /// Reads the lights of `scene`'s levels through `defs` and `space` (the store and space the scene was loaded
     /// with).
     pub fn read(defs: &mut DefStore, space: &mut ObjectSpace, scene: &Scene) -> SceneLights {
         let mut lights = SceneLights::default();
         let mut world_info_pp: Option<PostProcessSettings> = None;
+        let mut seen_light_components: DetSet<(PackageId, i32)> = DetSet::new();
         for level in &scene.levels {
             let package = level.package;
             let count = defs.packages().get(package).exports.len();
@@ -573,36 +1052,57 @@ impl SceneLights {
                             }
                         }
                     }
-                    "Engine.StaticLightCollectionActor"
-                        if path.starts_with("TheWorld.PersistentLevel.") =>
-                    {
-                        match read_light_collection(defs, space, package, index, &level.name) {
-                            Ok(found) => lights.dynamic_lights.extend(found),
-                            Err(e) => lights.errors.push(format!("{}:{path}: {e}", level.name)),
-                        }
-                    }
-                    "Engine.PointLightComponent" | "Engine.SpotLightComponent"
-                        if path.starts_with("TheWorld.PersistentLevel.")
-                            && outer_class != "Engine.StaticLightCollectionActor" =>
-                    {
-                        let kind = if class == "Engine.SpotLightComponent" {
-                            DynamicLightKind::Spot
-                        } else {
-                            DynamicLightKind::Point
-                        };
-                        match read_standalone_light(
+                    _ if is_static_light_collection_class(&class) && is_placed_level_path(&path) => {
+                        match read_light_collection(
                             defs,
                             space,
                             package,
                             index,
-                            outer,
-                            kind,
                             &level.name,
-                            &path,
+                            &mut seen_light_components,
                         ) {
-                            Ok(Some(light)) => lights.dynamic_lights.push(light),
-                            Ok(None) => {}
+                            Ok(found) => lights.dynamic_lights.extend(found),
                             Err(e) => lights.errors.push(format!("{}:{path}: {e}", level.name)),
+                        }
+                    }
+                    _ if is_placed_level_path(&path) && actor_light_kind(&class).is_some() => {
+                        if let Some(actor_kind) = actor_light_kind(&class) {
+                            match read_placed_light_actor(
+                                defs,
+                                space,
+                                package,
+                                index,
+                                actor_kind,
+                                &level.name,
+                                &mut seen_light_components,
+                            ) {
+                                Ok(Some(light)) => lights.dynamic_lights.push(light),
+                                Ok(None) => {}
+                                Err(e) => lights.errors.push(format!("{}:{path}: {e}", level.name)),
+                            }
+                        }
+                    }
+                    _ if is_placed_level_path(&path)
+                        && !is_static_light_collection_class(&outer_class)
+                        && component_light_kind(&class).is_some() =>
+                    {
+                        if let Some(kind) = component_light_kind(&class)
+                            && seen_light_components.insert((package, index))
+                        {
+                            match read_standalone_light(
+                                defs,
+                                space,
+                                package,
+                                index,
+                                outer,
+                                kind,
+                                &level.name,
+                                &path,
+                            ) {
+                                Ok(Some(light)) => lights.dynamic_lights.push(light),
+                                Ok(None) => {}
+                                Err(e) => lights.errors.push(format!("{}:{path}: {e}", level.name)),
+                            }
                         }
                     }
                     "Engine.PostProcessVolume" if path.starts_with("TheWorld.PersistentLevel.") => {
@@ -885,8 +1385,119 @@ fn read_height_fog(
     }))
 }
 
-/// Reads common fields of a loaded `PointLightComponent` or `SpotLightComponent` object, returning `Ok(None)` when
-/// disabled or outside valid bounds.
+/// Reads an `FColor` or `FLinearColor` property `name` on `o` as finite non-negative linear RGB.
+fn read_color_prop_or_linear(space: &ObjectSpace, o: ObjRef, name: &str) -> Result<Option<[f32; 3]>, String> {
+    let Some(v) = read(space, o, name)? else {
+        return Ok(None);
+    };
+    let Some(rgb) = read_struct_color_or_linear(space, v) else {
+        return Err(format!("{name} is not a colour"));
+    };
+    if rgb.iter().all(|c| c.is_finite() && *c >= 0.0) {
+        Ok(Some(rgb))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Reads a `Vector` struct from tagged `PropEntry` fields (`X`, `Y`, `Z` finite floats).
+fn tagged_vec3_fields(fields: &[PropEntry]) -> Option<[f32; 3]> {
+    let f = |axis: &str| {
+        fields.iter().find_map(|e| match (e.name.as_str(), &e.value) {
+            (n, PropValue::Float(v)) if n == axis && v.is_finite() => Some(*v),
+            _ => None,
+        })
+    };
+    Some([f("X")?, f("Y")?, f("Z")?])
+}
+
+/// Reads a `Rotator` struct from tagged `PropEntry` fields (`Pitch`, `Yaw`, `Roll` ints).
+fn tagged_rotator_fields(fields: &[PropEntry]) -> Rotator {
+    let i = |axis: &str| {
+        fields
+            .iter()
+            .find_map(|e| match (e.name.as_str(), &e.value) {
+                (n, PropValue::Int(v)) if n == axis => Some(*v),
+                _ => None,
+            })
+            .unwrap_or(0)
+    };
+    Rotator::new(i("Pitch"), i("Yaw"), i("Roll"))
+}
+
+/// Reads an `FColor` (byte R/G/B) or `FLinearColor` (float R/G/B) from tagged `PropEntry` fields.
+fn tagged_color_fields(fields: &[PropEntry]) -> Option<[f32; 3]> {
+    if let Some(rgb) = color_fields(fields) {
+        return Some(linear_color(rgb));
+    }
+    let flt = |axis: &str| {
+        fields.iter().find_map(|e| match (e.name.as_str(), &e.value) {
+            (n, PropValue::Float(v)) if n == axis && v.is_finite() && *v >= 0.0 => Some(*v),
+            _ => None,
+        })
+    };
+    Some([flt("R")?, flt("G")?, flt("B")?])
+}
+
+/// Reads `(position, forward)` from a tagged `CachedParentToWorld` matrix property, if present and finite.
+fn tagged_matrix_pos_forward(entries: &[PropEntry]) -> Option<([f32; 3], [f32; 3])> {
+    let mat_fields = entries.iter().find_map(|e| match (e.name.as_str(), &e.value) {
+        ("CachedParentToWorld", PropValue::Struct { fields, .. }) => Some(fields.as_slice()),
+        _ => None,
+    })?;
+    let plane_xyz = |plane: &str| -> Option<[f32; 3]> {
+        let fields = mat_fields.iter().find_map(|e| match (e.name.as_str(), &e.value) {
+            (n, PropValue::Struct { fields, .. }) if n == plane => Some(fields.as_slice()),
+            _ => None,
+        })?;
+        tagged_vec3_fields(fields)
+    };
+    let forward = plane_xyz("XPlane")?;
+    let position = plane_xyz("WPlane")?;
+    let any_nonzero = position.iter().chain(&forward).any(|&v| v != 0.0);
+    any_nonzero.then_some((position, forward))
+}
+
+/// Reads a placed actor's world `(position, forward_aim)` using `DefStore` with a raw tagged-property fallback.
+fn read_actor_pos_forward(
+    defs: &mut DefStore,
+    space: &mut ObjectSpace,
+    package: PackageId,
+    actor_index: i32,
+) -> Option<([f32; 3], [f32; 3])> {
+    if actor_index <= 0 {
+        return None;
+    }
+    if let Ok(actor) = defs.load_export(space, package, actor_index, PropertyPrefix::PlacedActor)
+        && let Ok(position) = read_vec3(space, actor, "Location")
+    {
+        let rot = read_rotator(space, actor, "Rotation").unwrap_or_default();
+        return Some((position, frame::rotator_forward(rot)));
+    }
+    let pkg = defs.packages().get(package);
+    let tagged = props::read_tagged(pkg, actor_index, PropertyPrefix::PlacedActor.bytes(), &NoArrayTypes).ok()?;
+    let mut loc: Option<[f32; 3]> = None;
+    let mut rot = Rotator::default();
+    let mut has_rot = false;
+    for e in &tagged.entries {
+        match (e.name.as_str(), &e.value) {
+            ("Location", PropValue::Struct { fields, .. }) => {
+                loc = tagged_vec3_fields(fields);
+            }
+            ("Rotation", PropValue::Struct { fields, .. }) => {
+                rot = tagged_rotator_fields(fields);
+                has_rot = true;
+            }
+            _ => {}
+        }
+    }
+    let position = loc.or_else(|| has_rot.then_some([0.0, 0.0, 0.0]))?;
+    Some((position, frame::rotator_forward(rot)))
+}
+
+/// Reads common fields of a loaded `PointLightComponent` or `SpotLightComponent` object, sanitizing
+/// `FalloffExponent` and spot cones and returning `Ok(None)` when disabled or when required spatial/radiance
+/// fields (`position`, `radius`, `brightness`, `color`, spot `direction`/`outer_cone`) are NaN/Inf or non-positive.
 #[allow(clippy::too_many_arguments)]
 fn build_light_from_component(
     space: &ObjectSpace,
@@ -900,12 +1511,50 @@ fn build_light_from_component(
     if matches!(read_bool(space, comp, "bEnabled"), Ok(false)) {
         return Ok(None);
     }
-    let brightness = read_float(space, comp, "Brightness")?;
-    let color = read_color_prop(space, comp, "LightColor")?;
-    let radius = read_float(space, comp, "Radius")?;
+    if !position.iter().all(|v| v.is_finite()) {
+        return Ok(None);
+    }
+    let brightness = match read(space, comp, "Brightness")? {
+        Some(Value::Float(f)) => *f,
+        None => 1.0,
+        _ => return Ok(None),
+    };
+    let radius = match read(space, comp, "Radius")? {
+        Some(Value::Float(f)) => *f,
+        None => DEFAULT_POINT_LIGHT_RADIUS,
+        _ => return Ok(None),
+    };
+    if !brightness.is_finite() || brightness <= 0.0 || !radius.is_finite() || radius <= 0.0 {
+        return Ok(None);
+    }
+    let color = match read_color_prop_or_linear(space, comp, "LightColor") {
+        Ok(Some(rgb)) => rgb,
+        Ok(None) => {
+            // If LightColor was explicitly declared with non-finite/negative values, reject; if undeclared, white.
+            if read(space, comp, "LightColor")?.is_some() {
+                return Ok(None);
+            }
+            [1.0, 1.0, 1.0]
+        }
+        Err(_) => return Ok(None),
+    };
+    let falloff_exponent = match read(space, comp, "FalloffExponent") {
+        Ok(Some(Value::Float(f))) => sanitize_falloff_exponent(*f),
+        _ => DEFAULT_FALLOFF_EXPONENT,
+    };
     let (inner_cone_deg, outer_cone_deg, direction) = if kind == DynamicLightKind::Spot {
-        let outer = read_float(space, comp, "OuterConeAngle")?;
-        let inner = read_float(space, comp, "InnerConeAngle").unwrap_or(0.0);
+        let raw_outer = match read(space, comp, "OuterConeAngle")? {
+            Some(Value::Float(f)) => *f,
+            None => DEFAULT_SPOT_OUTER_CONE_DEG,
+            _ => return Ok(None),
+        };
+        let raw_inner = match read(space, comp, "InnerConeAngle") {
+            Ok(Some(Value::Float(f))) => *f,
+            _ => 0.0,
+        };
+        let Some((inner, outer)) = sanitize_spot_cones(raw_inner, raw_outer) else {
+            return Ok(None);
+        };
         let Some(dir) = normalize_vec3(forward) else {
             return Ok(None);
         };
@@ -922,6 +1571,7 @@ fn build_light_from_component(
         color,
         brightness,
         radius,
+        falloff_exponent,
         inner_cone_deg,
         outer_cone_deg,
     };
@@ -932,6 +1582,130 @@ fn build_light_from_component(
     }
 }
 
+/// Extracts a sanitized [`DynamicLight`] directly from tagged component properties (`PropEntry` slice), used as
+/// a fallback when a package lacks full Engine CDO schemas (e.g. minimal/synthetic sublevels).
+#[allow(clippy::too_many_arguments)]
+fn build_light_from_tagged_entries(
+    entries: &[PropEntry],
+    kind: DynamicLightKind,
+    transform: Option<([f32; 3], [f32; 3])>,
+    level: &str,
+    path: &str,
+) -> Option<DynamicLight> {
+    let mut enabled = true;
+    let mut brightness = 1.0f32;
+    let mut radius = DEFAULT_POINT_LIGHT_RADIUS;
+    let mut color = [1.0f32, 1.0, 1.0];
+    let mut falloff_exponent = DEFAULT_FALLOFF_EXPONENT;
+    let mut outer_cone = DEFAULT_SPOT_OUTER_CONE_DEG;
+    let mut inner_cone = 0.0f32;
+
+    for e in entries {
+        match (e.name.as_str(), &e.value) {
+            ("bEnabled", PropValue::Bool(b)) => enabled = *b,
+            ("Brightness", PropValue::Float(f)) => brightness = *f,
+            ("Radius", PropValue::Float(f)) => radius = *f,
+            ("LightColor", PropValue::Struct { fields, .. }) => {
+                color = tagged_color_fields(fields)?;
+            }
+            ("FalloffExponent", PropValue::Float(f)) => {
+                falloff_exponent = sanitize_falloff_exponent(*f);
+            }
+            ("OuterConeAngle", PropValue::Float(f)) => outer_cone = *f,
+            ("InnerConeAngle", PropValue::Float(f)) => inner_cone = *f,
+            _ => {}
+        }
+    }
+    if !enabled
+        || !brightness.is_finite()
+        || brightness <= 0.0
+        || !radius.is_finite()
+        || radius <= 0.0
+        || !color.iter().all(|c| c.is_finite() && *c >= 0.0)
+    {
+        return None;
+    }
+    let (position, forward) = transform.or_else(|| tagged_matrix_pos_forward(entries))?;
+    if !position.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let (inner_cone_deg, outer_cone_deg, direction) = if kind == DynamicLightKind::Spot {
+        let (inner, outer) = sanitize_spot_cones(inner_cone, outer_cone)?;
+        let dir = normalize_vec3(forward)?;
+        (inner, outer, dir)
+    } else {
+        (0.0, 0.0, [0.0, 0.0, -1.0])
+    };
+    let light = DynamicLight {
+        path: path.to_string(),
+        level: level.to_string(),
+        kind,
+        position,
+        direction,
+        color,
+        brightness,
+        radius,
+        falloff_exponent,
+        inner_cone_deg,
+        outer_cone_deg,
+    };
+    light.is_valid().then_some(light)
+}
+
+/// Whether `err` (or a nested `InStruct` cause) represents a non-finite float tag rejected by `ow-package`.
+fn is_non_finite_prop_error(err: &props::PropError) -> bool {
+    match err {
+        props::PropError::NonFiniteFloat | props::PropError::NonFiniteStructFloat => true,
+        props::PropError::InStruct { error, .. } => is_non_finite_prop_error(error),
+        _ => false,
+    }
+}
+
+/// Reads a component export `comp_index` through `DefStore` (with raw tagged-property fallback) using an
+/// optional outer-actor or collection-tail transform.
+#[allow(clippy::too_many_arguments)]
+fn read_component_light(
+    defs: &mut DefStore,
+    space: &mut ObjectSpace,
+    package: PackageId,
+    comp_index: i32,
+    kind: DynamicLightKind,
+    actor_or_tail_xf: Option<([f32; 3], [f32; 3])>,
+    prefer_component_matrix: bool,
+    level: &str,
+    path: &str,
+) -> Result<Option<DynamicLight>, String> {
+    if let Ok(comp) = defs.load_export(space, package, comp_index, PropertyPrefix::Component) {
+        let xf = if prefer_component_matrix {
+            read_matrix_pos_forward(space, comp).or(actor_or_tail_xf)
+        } else {
+            actor_or_tail_xf.or_else(|| read_matrix_pos_forward(space, comp))
+        };
+        let Some((position, forward)) = xf else {
+            return Ok(None);
+        };
+        return build_light_from_component(space, comp, kind, position, forward, level, path);
+    }
+    let pkg = defs.packages().get(package);
+    let tagged = match props::read_tagged(pkg, comp_index, PropertyPrefix::Component.bytes(), &NoArrayTypes) {
+        Ok(t) => t,
+        Err(e) if is_non_finite_prop_error(&e) => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    let xf = if prefer_component_matrix {
+        tagged_matrix_pos_forward(&tagged.entries).or(actor_or_tail_xf)
+    } else {
+        actor_or_tail_xf.or_else(|| tagged_matrix_pos_forward(&tagged.entries))
+    };
+    Ok(build_light_from_tagged_entries(
+        &tagged.entries,
+        kind,
+        xf,
+        level,
+        path,
+    ))
+}
+
 /// Reads every valid point and spot light component held by `StaticLightCollectionActor` export `index`.
 fn read_light_collection(
     defs: &mut DefStore,
@@ -939,6 +1713,7 @@ fn read_light_collection(
     package: PackageId,
     index: i32,
     level: &str,
+    seen: &mut DetSet<(PackageId, i32)>,
 ) -> Result<Vec<DynamicLight>, String> {
     let (refs, tail_matrices): (Vec<(i32, DynamicLightKind, String)>, Vec<Option<([f32; 3], [f32; 3])>>) = {
         let pkg = defs.packages().get(package);
@@ -997,10 +1772,8 @@ fn read_light_collection(
             let Ok(comp_class) = pkg.path_of(comp_obj.class) else {
                 continue;
             };
-            let kind = match comp_class.as_str() {
-                "Engine.PointLightComponent" => DynamicLightKind::Point,
-                "Engine.SpotLightComponent" => DynamicLightKind::Spot,
-                _ => continue,
+            let Some(kind) = component_light_kind(&comp_class) else {
+                continue;
             };
             let comp_path = pkg.path_of(comp_ref).unwrap_or_default();
             components.push((comp_ref, kind, comp_path));
@@ -1011,19 +1784,95 @@ fn read_light_collection(
 
     let mut out = Vec::with_capacity(refs.len());
     for ((comp_ref, kind, comp_path), tail_xf) in refs.into_iter().zip(tail_matrices) {
-        let Ok(comp) = defs.load_export(space, package, comp_ref, PropertyPrefix::Component) else {
+        if !seen.insert((package, comp_ref)) {
             continue;
-        };
-        let Some((position, forward)) = read_matrix_pos_forward(space, comp).or(tail_xf) else {
-            continue;
-        };
-        if let Ok(Some(light)) =
-            build_light_from_component(space, comp, kind, position, forward, level, &comp_path)
-        {
+        }
+        if let Ok(Some(light)) = read_component_light(
+            defs,
+            space,
+            package,
+            comp_ref,
+            kind,
+            tail_xf,
+            true,
+            level,
+            &comp_path,
+        ) {
             out.push(light);
         }
     }
     Ok(out)
+}
+
+/// Reads a placed light actor (`PointLight`, `PointLightMovable`, `PointLightToggleable`, `SpotLight`,
+/// `SpotLightMovable`, `SpotLightToggleable`, or dominant variants) by resolving its `LightComponent` property
+/// or owned light component export and pairing it with the actor's `Location` and `Rotation` aim vector.
+fn read_placed_light_actor(
+    defs: &mut DefStore,
+    space: &mut ObjectSpace,
+    package: PackageId,
+    actor_index: i32,
+    actor_kind: DynamicLightKind,
+    level: &str,
+    seen: &mut DetSet<(PackageId, i32)>,
+) -> Result<Option<DynamicLight>, String> {
+    let comp_info: Option<(i32, DynamicLightKind, String)> = {
+        let pkg = defs.packages().get(package);
+        // 1. Explicit `LightComponent` object property on the actor, if it points to a local export.
+        let prop_ref = props::read_tagged(pkg, actor_index, PropertyPrefix::PlacedActor.bytes(), &NoArrayTypes)
+            .ok()
+            .and_then(|t| {
+                t.entries.into_iter().find_map(|e| match (e.name.as_str(), e.value) {
+                    ("LightComponent", PropValue::Object(r)) if r > 0 => Some(r),
+                    _ => None,
+                })
+            });
+        let resolve = |comp_ref: i32| -> Option<(i32, DynamicLightKind, String)> {
+            let obj = pkg.object(comp_ref).ok()?;
+            let cls = if obj.class != 0 {
+                pkg.path_of(obj.class).ok().unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let kind = component_light_kind(&cls).unwrap_or(actor_kind);
+            let comp_path = pkg.path_of(comp_ref).unwrap_or_default();
+            Some((comp_ref, kind, comp_path))
+        };
+        if let Some(r) = prop_ref.and_then(resolve) {
+            Some(r)
+        } else {
+            // 2. Fallback: child export owned by this actor (`outer == actor_index`) with a light component class.
+            let count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
+            (1..=count).find_map(|i| {
+                let obj = pkg.object(i).ok()?;
+                if obj.outer != actor_index || obj.class == 0 {
+                    return None;
+                }
+                let cls = pkg.path_of(obj.class).ok()?;
+                let kind = component_light_kind(&cls)?;
+                let comp_path = pkg.path_of(i).unwrap_or_default();
+                Some((i, kind, comp_path))
+            })
+        }
+    };
+    let Some((comp_index, kind, comp_path)) = comp_info else {
+        return Ok(None);
+    };
+    if !seen.insert((package, comp_index)) {
+        return Ok(None);
+    }
+    let actor_xf = read_actor_pos_forward(defs, space, package, actor_index);
+    read_component_light(
+        defs,
+        space,
+        package,
+        comp_index,
+        kind,
+        actor_xf,
+        false,
+        level,
+        &comp_path,
+    )
 }
 
 /// Reads a standalone `PointLightComponent` or `SpotLightComponent` whose outer is a placed actor.
@@ -1038,22 +1887,8 @@ fn read_standalone_light(
     level: &str,
     path: &str,
 ) -> Result<Option<DynamicLight>, String> {
-    let comp = defs
-        .load_export(space, package, index, PropertyPrefix::Component)
-        .map_err(|e| e.to_string())?;
-    let transform = if outer > 0
-        && let Ok(actor) = defs.load_export(space, package, outer, PropertyPrefix::PlacedActor)
-        && let Ok(position) = read_vec3(space, actor, "Location")
-    {
-        let rot = read_rotator(space, actor, "Rotation").unwrap_or_default();
-        Some((position, frame::rotator_forward(rot)))
-    } else {
-        read_matrix_pos_forward(space, comp)
-    };
-    let Some((position, forward)) = transform else {
-        return Ok(None);
-    };
-    build_light_from_component(space, comp, kind, position, forward, level, path)
+    let actor_xf = read_actor_pos_forward(defs, space, package, outer);
+    read_component_light(defs, space, package, index, kind, actor_xf, false, level, path)
 }
 
 /// Selects the active global [`PostProcessSettings`]: highest-priority unbound `PostProcessVolume` when one
@@ -1289,3 +2124,436 @@ fn resolve_lut_object(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod wf4_tests {
+    //! Lane WF4 synthetic unit tests (AI-assisted: Antigravity / Gemini 4 Neon).
+
+    use super::*;
+    use crate::scene::{Scene, SceneAssets, SceneLevel};
+    use ow_core::{PackageName, ParityMode};
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::{PackageBuilder, container};
+
+    fn vec3_bytes(v: [f32; 3]) -> [u8; 12] {
+        let mut out = [0u8; 12];
+        out[0..4].copy_from_slice(&v[0].to_le_bytes());
+        out[4..8].copy_from_slice(&v[1].to_le_bytes());
+        out[8..12].copy_from_slice(&v[2].to_le_bytes());
+        out
+    }
+
+    fn rotator_bytes(pitch: i32, yaw: i32, roll: i32) -> [u8; 12] {
+        let mut out = [0u8; 12];
+        out[0..4].copy_from_slice(&pitch.to_le_bytes());
+        out[4..8].copy_from_slice(&yaw.to_le_bytes());
+        out[8..12].copy_from_slice(&roll.to_le_bytes());
+        out
+    }
+
+    fn placed_actor_payload(
+        b: &mut PackageBuilder,
+        loc: [f32; 3],
+        rot: (i32, i32, i32),
+        light_comp_ref: Option<i32>,
+    ) -> Vec<u8> {
+        let mut payload = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+        payload.extend(b.struct_tag("Location", "Vector", &vec3_bytes(loc)));
+        payload.extend(b.struct_tag("Rotation", "Rotator", &rotator_bytes(rot.0, rot.1, rot.2)));
+        if let Some(r) = light_comp_ref {
+            payload.extend(b.object_tag("LightComponent", r));
+        }
+        payload.extend(b.none());
+        payload
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn light_comp_payload(
+        b: &mut PackageBuilder,
+        radius: f32,
+        brightness: f32,
+        color_bgra: [u8; 4],
+        falloff: Option<f32>,
+        cones: Option<(f32, f32)>,
+        enabled: Option<bool>,
+    ) -> Vec<u8> {
+        let mut payload = vec![0u8; PropertyPrefix::Component.bytes()];
+        if let Some(en) = enabled {
+            payload.extend(b.bool_tag("bEnabled", en));
+        }
+        payload.extend(b.float_tag("Radius", radius));
+        payload.extend(b.float_tag("Brightness", brightness));
+        payload.extend(b.struct_tag("LightColor", "Color", &color_bgra));
+        if let Some(f) = falloff {
+            payload.extend(b.float_tag("FalloffExponent", f));
+        }
+        if let Some((inner, outer)) = cones {
+            payload.extend(b.float_tag("InnerConeAngle", inner));
+            payload.extend(b.float_tag("OuterConeAngle", outer));
+        }
+        payload.extend(b.none());
+        payload
+    }
+
+    fn build_level_with_lights(level_is_sublevel: bool) -> Vec<u8> {
+        let mut b = PackageBuilder::new_empty();
+        b.names(["None"]);
+        let pkg_engine = b.add_import("Core", "Package", 0, "Engine");
+        let cls_world = b.add_import("Core", "Class", pkg_engine, "World");
+        let cls_level = b.add_import("Core", "Class", pkg_engine, "Level");
+        let cls_pt = b.add_import("Core", "Class", pkg_engine, "PointLight");
+        let cls_pt_mov = b.add_import("Core", "Class", pkg_engine, "PointLightMovable");
+        let cls_pt_tog = b.add_import("Core", "Class", pkg_engine, "PointLightToggleable");
+        let cls_sp = b.add_import("Core", "Class", pkg_engine, "SpotLight");
+        let cls_sp_mov = b.add_import("Core", "Class", pkg_engine, "SpotLightMovable");
+        let cls_sp_tog = b.add_import("Core", "Class", pkg_engine, "SpotLightToggleable");
+        let cls_pt_comp = b.add_import("Core", "Class", pkg_engine, "PointLightComponent");
+        let cls_sp_comp = b.add_import("Core", "Class", pkg_engine, "SpotLightComponent");
+
+        let world = b.add_export(cls_world, "TheWorld", vec![0u8; 8]);
+        let pers = b.add_export(cls_level, "PersistentLevel", vec![0u8; 8]);
+        b.set_outer(pers, world);
+
+        if !level_is_sublevel {
+            // 1. PointLight + child PointLightComponent
+            let a1 = b.add_export(cls_pt, "PointLight_0", vec![]);
+            b.set_outer(a1, pers);
+            let c1_pay = light_comp_payload(&mut b, 450.0, 2.5, [0, 128, 255, 255], Some(1.75), None, None);
+            let c1 = b.add_export(cls_pt_comp, "PointLightComponent_0", c1_pay);
+            b.set_outer(c1, a1);
+            let a1_pay = placed_actor_payload(&mut b, [100.0, 200.0, 300.0], (0, 0, 0), Some(c1));
+            b.set_payload(a1, a1_pay);
+
+            // 2. PointLightMovable with negative FalloffExponent (sanitized to default 2.0)
+            let a2 = b.add_export(cls_pt_mov, "PointLightMovable_0", vec![]);
+            b.set_outer(a2, pers);
+            let c2_pay = light_comp_payload(&mut b, 600.0, 1.5, [255, 255, 255, 255], Some(-3.0), None, None);
+            let c2 = b.add_export(cls_pt_comp, "PointLightComponent_1", c2_pay);
+            b.set_outer(c2, a2);
+            let a2_pay = placed_actor_payload(&mut b, [400.0, -50.0, 80.0], (0, 0, 0), None);
+            b.set_payload(a2, a2_pay);
+
+            // 3. PointLightToggleable disabled (`bEnabled = false`) -> skipped
+            let a3 = b.add_export(cls_pt_tog, "PointLightToggleable_Off", vec![]);
+            b.set_outer(a3, pers);
+            let c3_pay = light_comp_payload(&mut b, 500.0, 3.0, [255, 255, 255, 255], Some(2.0), None, Some(false));
+            let c3 = b.add_export(cls_pt_comp, "PointLightComponent_Off", c3_pay);
+            b.set_outer(c3, a3);
+            let a3_pay = placed_actor_payload(&mut b, [0.0, 0.0, 0.0], (0, 0, 0), Some(c3));
+            b.set_payload(a3, a3_pay);
+
+            // 4. SpotLight with Yaw = +16384 (+90 deg -> forward = [0, 1, 0]) and explicit cones/falloff
+            let a4 = b.add_export(cls_sp, "SpotLight_0", vec![]);
+            b.set_outer(a4, pers);
+            let c4_pay = light_comp_payload(&mut b, 800.0, 4.0, [255, 200, 100, 255], Some(3.5), Some((12.0, 38.0)), None);
+            let c4 = b.add_export(cls_sp_comp, "SpotLightComponent_0", c4_pay);
+            b.set_outer(c4, a4);
+            let a4_pay = placed_actor_payload(&mut b, [10.0, 20.0, 30.0], (0, 16384, 0), Some(c4));
+            b.set_payload(a4, a4_pay);
+
+            // 5. Invalid NaN radius & negative brightness -> rejected cleanly without errors
+            let a5 = b.add_export(cls_pt, "PointLight_BadNan", vec![]);
+            b.set_outer(a5, pers);
+            let c5_pay = light_comp_payload(&mut b, f32::NAN, 2.0, [255, 255, 255, 255], Some(2.0), None, None);
+            let c5 = b.add_export(cls_pt_comp, "PointLightComponent_BadNan", c5_pay);
+            b.set_outer(c5, a5);
+            let a5_pay = placed_actor_payload(&mut b, [1.0, 2.0, 3.0], (0, 0, 0), Some(c5));
+            b.set_payload(a5, a5_pay);
+
+            let a6 = b.add_export(cls_sp_mov, "SpotLightMovable_NegBright", vec![]);
+            b.set_outer(a6, pers);
+            let c6_pay = light_comp_payload(&mut b, 500.0, -5.0, [255, 255, 255, 255], Some(2.0), Some((5.0, 25.0)), None);
+            let c6 = b.add_export(cls_sp_comp, "SpotLightComponent_NegBright", c6_pay);
+            b.set_outer(c6, a6);
+            let a6_pay = placed_actor_payload(&mut b, [5.0, 6.0, 7.0], (0, 0, 0), Some(c6));
+            b.set_payload(a6, a6_pay);
+        } else {
+            // Streaming sublevel: SpotLightMovable pitched straight down (-16384 -> forward = [0, 0, -1])
+            // and SpotLightToggleable with inverted inner > outer cones (clamped cleanly).
+            let s1 = b.add_export(cls_sp_mov, "SpotLightMovable_Sub", vec![]);
+            b.set_outer(s1, pers);
+            let sc1_pay = light_comp_payload(&mut b, 900.0, 3.2, [255, 0, 128, 255], Some(2.25), Some((10.0, 35.0)), None);
+            let sc1 = b.add_export(cls_sp_comp, "SpotLightComponent_Sub", sc1_pay);
+            b.set_outer(sc1, s1);
+            let s1_pay = placed_actor_payload(&mut b, [-200.0, 350.0, 420.0], (-16384, 0, 0), Some(sc1));
+            b.set_payload(s1, s1_pay);
+
+            let s2 = b.add_export(cls_sp_tog, "SpotLightToggleable_Sub", vec![]);
+            b.set_outer(s2, pers);
+            let sc2_pay = light_comp_payload(&mut b, 700.0, 1.8, [128, 255, 64, 255], Some(0.0), Some((50.0, 40.0)), None);
+            let sc2 = b.add_export(cls_sp_comp, "SpotLightComponent_Sub2", sc2_pay);
+            b.set_outer(sc2, s2);
+            let s2_pay = placed_actor_payload(&mut b, [999.0, 111.0, 222.0], (0, 0, 0), None);
+            b.set_payload(s2, s2_pay);
+
+            // Infinite radius -> rejected cleanly without errors
+            let s3 = b.add_export(cls_pt_tog, "PointLightToggleable_Inf", vec![]);
+            b.set_outer(s3, pers);
+            let sc3_pay = light_comp_payload(&mut b, f32::INFINITY, 2.0, [255, 255, 255, 255], Some(2.0), None, None);
+            let sc3 = b.add_export(cls_pt_comp, "PointLightComponent_Inf", sc3_pay);
+            b.set_outer(sc3, s3);
+            let s3_pay = placed_actor_payload(&mut b, [10.0, 10.0, 10.0], (0, 0, 0), Some(sc3));
+            b.set_payload(s3, s3_pay);
+        }
+
+        container(&b.build(), 0x20000)
+    }
+
+    #[test]
+    fn extracts_point_spot_actor_variants_sublevels_and_sanitizes_bad_fields() {
+        let dir = std::env::temp_dir().join(format!(
+            "ow_wf4_lights_test_{}",
+            std::process::id()
+        ));
+        let main_bytes = build_level_with_lights(false);
+        let sub_bytes = build_level_with_lights(true);
+        let files: Vec<(&str, &[u8])> = vec![
+            ("SynthMain_P.upk", &main_bytes),
+            ("SynthSub_Light.upk", &sub_bytes),
+        ];
+        let mut defs = DefStore::from_synthetic(
+            &dir,
+            &files,
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .expect("synthetic DefStore");
+        let main_id = defs
+            .code_mut()
+            .1
+            .load(&PackageName::parse("SynthMain_P").unwrap())
+            .unwrap();
+        let sub_id = defs
+            .code_mut()
+            .1
+            .load(&PackageName::parse("SynthSub_Light").unwrap())
+            .unwrap();
+        let mut space = ObjectSpace::new();
+        let mut scene = Scene::empty("SynthMain_P", SceneAssets::new(&dir));
+        scene.levels.push(SceneLevel {
+            name: "SynthMain_P".into(),
+            package: main_id,
+        });
+        scene.levels.push(SceneLevel {
+            name: "SynthSub_Light".into(),
+            package: sub_id,
+        });
+
+        let extracted = SceneLights::read(&mut defs, &mut space, &scene);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            extracted.errors.is_empty(),
+            "unexpected extraction errors: {:?}",
+            extracted.errors
+        );
+        // 3 valid lights in SynthMain_P + 2 valid lights in SynthSub_Light = 5 unique lights.
+        assert_eq!(extracted.dynamic_lights.len(), 5, "{:?}", extracted.dynamic_lights);
+
+        let pt0 = extracted
+            .dynamic_lights
+            .iter()
+            .find(|l| l.path.contains("PointLight_0"))
+            .expect("PointLight_0");
+        assert_eq!(pt0.kind, DynamicLightKind::Point);
+        assert_eq!(pt0.position, [100.0, 200.0, 300.0]);
+        assert_eq!(pt0.radius, 450.0);
+        assert_eq!(pt0.brightness, 2.5);
+        assert_eq!(pt0.falloff_exponent, 1.75);
+        assert!((pt0.color[0] - 1.0).abs() < 1e-4 && pt0.color[2] == 0.0);
+
+        let pt_mov = extracted
+            .dynamic_lights
+            .iter()
+            .find(|l| l.path.contains("PointLightMovable_0"))
+            .expect("PointLightMovable_0");
+        assert_eq!(pt_mov.falloff_exponent, DEFAULT_FALLOFF_EXPONENT);
+
+        let sp0 = extracted
+            .dynamic_lights
+            .iter()
+            .find(|l| l.path.contains("SpotLight_0"))
+            .expect("SpotLight_0");
+        assert_eq!(sp0.kind, DynamicLightKind::Spot);
+        assert_eq!(sp0.falloff_exponent, 3.5);
+        assert_eq!(sp0.inner_cone_deg, 12.0);
+        assert_eq!(sp0.outer_cone_deg, 38.0);
+        assert!(
+            sp0.direction[1] > 0.999 && sp0.direction[0].abs() < 1e-5 && sp0.direction[2].abs() < 1e-5,
+            "Yaw +90 deg should aim +Y: {:?}",
+            sp0.direction
+        );
+
+        let sp_sub = extracted
+            .dynamic_lights
+            .iter()
+            .find(|l| l.level == "SynthSub_Light" && l.path.contains("SpotLightMovable_Sub"))
+            .expect("SpotLightMovable_Sub");
+        assert!(
+            sp_sub.direction[2] < -0.999 && sp_sub.direction[0].abs() < 1e-5,
+            "Pitch -90 deg should aim -Z: {:?}",
+            sp_sub.direction
+        );
+        assert_eq!(sp_sub.falloff_exponent, 2.25);
+
+        let sp_tog = extracted
+            .dynamic_lights
+            .iter()
+            .find(|l| l.level == "SynthSub_Light" && l.path.contains("SpotLightToggleable_Sub"))
+            .expect("SpotLightToggleable_Sub");
+        assert_eq!(sp_tog.falloff_exponent, DEFAULT_FALLOFF_EXPONENT);
+        assert_eq!(sp_tog.inner_cone_deg, 40.0);
+        assert_eq!(sp_tog.outer_cone_deg, 40.0);
+    }
+
+    #[test]
+    fn dynamic_light_sanitized_rejects_bad_and_clamps_falloff_and_cones() {
+        let mut l = DynamicLight::spot(
+            "S.Clamp",
+            [1.0, 2.0, 3.0],
+            [0.0, 5.0, 0.0],
+            [0.5, 0.5, 0.5],
+            2.0,
+            300.0,
+            60.0,
+            110.0,
+        )
+        .with_falloff_exponent(f32::NAN);
+        assert!(!l.is_valid());
+        let ok = l.sanitized().expect("sanitized spot");
+        assert!(ok.is_valid());
+        assert_eq!(ok.direction, [0.0, 1.0, 0.0]);
+        assert_eq!(ok.falloff_exponent, DEFAULT_FALLOFF_EXPONENT);
+        assert_eq!(ok.outer_cone_deg, 89.5);
+        assert_eq!(ok.inner_cone_deg, 60.0);
+
+        l.radius = -10.0;
+        assert!(l.sanitized().is_none());
+        l.radius = 300.0;
+        l.brightness = f32::INFINITY;
+        assert!(l.sanitized().is_none());
+    }
+
+    #[test]
+    fn transient_light_pool_spawns_decays_prunes_caps_and_handles_phaselock() {
+        let mut pool = TransientLightPool::new();
+        assert!(pool.is_empty());
+
+        // Reject invalid inputs cleanly.
+        assert!(!pool.spawn_muzzle_flash([f32::NAN, 0.0, 0.0], [1.0, 0.8, 0.4], 250.0, 0.08));
+        assert!(!pool.spawn_muzzle_flash([0.0; 3], [1.0, 0.8, 0.4], -10.0, 0.08));
+        assert!(!pool.spawn_elemental_burst([0.0; 3], [0.2, 1.0, 0.1], 300.0, 0.0, 0.25));
+        assert!(!pool.spawn_elemental_burst([0.0; 3], [0.0, 0.0, 0.0], 300.0, 3.0, 0.25));
+        assert!(pool.is_empty());
+
+        // Spawn muzzle flash + elemental burst.
+        assert!(pool.spawn_muzzle_flash([10.0, 0.0, 0.0], [1.0, 0.75, 0.3], 220.0, 0.10));
+        assert!(pool.spawn_elemental_burst([50.0, 0.0, 0.0], [0.1, 0.9, 1.0], 360.0, 5.0, 0.40));
+        assert_eq!(pool.len(), 2);
+
+        let initial = pool.active_lights();
+        assert_eq!(initial.len(), 2);
+        let burst_b0 = initial
+            .iter()
+            .find(|l| l.path.contains("ElementalBurst"))
+            .unwrap()
+            .brightness;
+        assert!((burst_b0 - 5.0).abs() < 1e-4);
+
+        // NaN / negative dt must not corrupt state.
+        pool.step(f32::NAN);
+        pool.step(f32::INFINITY);
+        pool.step(-0.5);
+        assert_eq!(pool.len(), 2);
+
+        // Halfway through muzzle flash (0.05 s): muzzle decays smoothly to 25% intensity, burst still active.
+        pool.step(0.05);
+        let mid = pool.active_lights();
+        assert_eq!(mid.len(), 2);
+        let muzzle_mid = mid
+            .iter()
+            .find(|l| l.path.contains("MuzzleFlash"))
+            .unwrap()
+            .brightness;
+        assert!(
+            (muzzle_mid - DEFAULT_MUZZLE_FLASH_INTENSITY * 0.25).abs() < 1e-3,
+            "expected smooth quadratic decay: {muzzle_mid}"
+        );
+
+        // Past muzzle duration (another 0.06 s -> 0.11 s total): muzzle pruned, burst remains.
+        pool.step(0.06);
+        assert_eq!(pool.len(), 1);
+        assert!(pool.active_lights()[0].path.contains("ElementalBurst"));
+
+        // Phaselock orb light gets vivid Siren glow and stays active across steps until cleared.
+        pool.set_phaselock_orb_light(Some([120.0, 40.0, 90.0]));
+        pool.step(1.0);
+        let orb_only = pool.active_lights();
+        assert_eq!(orb_only.len(), 1);
+        assert_eq!(orb_only[0].path, "Transient.PhaselockOrb");
+        assert_eq!(orb_only[0].position, [120.0, 40.0, 90.0]);
+        assert_eq!(orb_only[0].color, PHASELOCK_ORB_COLOR);
+
+        // Non-finite Phaselock position clears safely.
+        pool.set_phaselock_orb_light(Some([f32::NAN, 0.0, 0.0]));
+        assert!(pool.phaselock_orb_position().is_none());
+
+        // Bounded capacity test: spawning 25 bursts + Phaselock orb stays capped at MAX_TRANSIENT_LIGHTS (16).
+        pool.set_phaselock_orb_light(Some([0.0, 0.0, 100.0]));
+        for i in 0..25 {
+            assert!(pool.spawn_elemental_burst(
+                [i as f32 * 10.0, 0.0, 0.0],
+                [1.0, 0.3, 0.1],
+                250.0,
+                1.0 + i as f32 * 0.2,
+                0.5,
+            ));
+        }
+        assert_eq!(pool.len(), MAX_TRANSIENT_LIGHTS);
+        let capped = pool.active_lights();
+        assert_eq!(capped.len(), MAX_TRANSIENT_LIGHTS);
+        assert_eq!(capped[0].path, "Transient.PhaselockOrb");
+    }
+
+    #[test]
+    fn merge_frame_dynamic_lights_prioritizes_transient_and_ranks_static_by_camera_importance() {
+        let mut static_lights = Vec::new();
+        // Far bright light (distance 5000 uu) vs near moderate light (distance 50 uu) vs near bright light (distance 40 uu).
+        static_lights.push(DynamicLight::point("Static.FarBright", [5000.0, 0.0, 0.0], [1.0; 3], 6.0, 500.0));
+        static_lights.push(DynamicLight::point("Static.NearDim", [50.0, 0.0, 0.0], [1.0; 3], 1.5, 400.0));
+        static_lights.push(DynamicLight::point("Static.NearBright", [40.0, 0.0, 0.0], [1.0; 3], 5.0, 400.0));
+        static_lights.push(DynamicLight::point("Static.Invalid", [0.0; 3], [1.0; 3], f32::NAN, 400.0));
+
+        let mut pool = TransientLightPool::new();
+        pool.set_phaselock_orb_light(Some([200.0, 0.0, 50.0]));
+        pool.spawn_muzzle_flash([10.0, 0.0, 0.0], [1.0, 0.8, 0.3], 180.0, 0.08);
+        let transient = pool.active_lights();
+
+        // Cap of 4: both transient lights MUST be first, followed by NearBright and NearDim (FarBright dropped).
+        let merged = merge_frame_dynamic_lights(&static_lights, &transient, [0.0, 0.0, 0.0], 4);
+        let names: Vec<&str> = merged.iter().map(|l| l.path.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "Transient.PhaselockOrb",
+                "Transient.MuzzleFlash_1",
+                "Static.NearBright",
+                "Static.NearDim",
+            ]
+        );
+
+        // Moving camera to X = 5000 promotes FarBright ahead of lights back at the origin.
+        let merged_far = merge_frame_dynamic_lights(&static_lights, &transient, [5000.0, 0.0, 0.0], 3);
+        assert_eq!(merged_far.len(), 3);
+        assert_eq!(merged_far[0].path, "Transient.PhaselockOrb");
+        assert_eq!(merged_far[1].path, "Transient.MuzzleFlash_1");
+        assert_eq!(merged_far[2].path, "Static.FarBright");
+
+        // NaN camera position degrades cleanly to static score without panicking.
+        let merged_nan = merge_frame_dynamic_lights(&static_lights, &transient, [f32::NAN, 0.0, 0.0], 3);
+        assert_eq!(merged_nan.len(), 3);
+        assert_eq!(merged_nan[2].path, "Static.FarBright");
+
+        assert!(merge_frame_dynamic_lights(&static_lights, &transient, [0.0; 3], 0).is_empty());
+    }
+}
