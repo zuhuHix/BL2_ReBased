@@ -883,6 +883,10 @@ impl HudGroundLootStatRow {
 /// - `p1.outerequip.equipcard` (`cid=678`: `.bkgd`, `.manufacturer`, `.stat1..=.stat7`).
 /// - `p1.outerequip.equipcard.manufacturer` (`Manufacturer.SetManufacturer(label, tint_rgb)`).
 /// - `p1.outerequip.equipcard.stat1..=.stat7` (`TopStat.SetTopStat(label, mainValue, arrow, aux, icon)`).
+///
+/// Note: the compact `p1.outerequip.equipcard` clip exposes `.bkgd`, `.manufacturer`, and `.stat1..=.stat7`;
+/// `title`, `rarity_name`, `item_kind_label`, `level_req`, `value_credits`, and `element_label` are sanitized and
+/// retained as host metadata for callers / full card renderers (**UNVERIFIED** live).
 #[derive(Debug, Clone, PartialEq)]
 pub struct HudGroundLootCardView {
     /// Item display title (e.g. `"Iron Repeater"`).

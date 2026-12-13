@@ -2309,27 +2309,35 @@ impl LootContainer {
         }
     }
 
+    /// Backwards-compatible linear normalized lid open progress in `0.0..=1.0` (`0.0` closed -> `1.0` open).
+    ///
+    /// For containers opened via [`LootContainerRegistry::open_container_at`] (`OpeningSince`), prefer
+    /// [`Self::lid_open_fraction_at`] with the current world timestamp `now_s`.
+    pub fn lid_open_fraction(&self) -> f32 {
+        self.raw_open_fraction(0.0)
+    }
+
     /// Smooth ease-out lid/door open progress in `0.0..=1.0` (`0.0` closed -> `1.0` open over
     /// `kind.open_duration_s()`, NaN-safe and clamped; **UNVERIFIED** host stand-in).
-    pub fn lid_open_fraction(&self, now_s: f64) -> f32 {
+    pub fn lid_open_fraction_at(&self, now_s: f64) -> f32 {
         ease_out_cubic(self.raw_open_fraction(now_s))
     }
 
     /// Smooth lid/door swing angle in radians at world time `now_s` (maps [`LootContainerKind`] to
     /// realistic lid/door swing angles; NaN-safe, **UNVERIFIED** host stand-in).
     pub fn lid_pitch_rad(&self, now_s: f64) -> f32 {
-        self.lid_open_fraction(now_s) * self.kind.max_lid_pitch_rad()
+        self.lid_open_fraction_at(now_s) * self.kind.max_lid_pitch_rad()
     }
 
     /// Emissive interior/trim glow intensity in `0.0..=1.0` at world time `now_s` (nonzero for
     /// Golden/Red/White weapon chests; **UNVERIFIED** host stand-in).
     pub fn glow_intensity(&self, now_s: f64) -> f32 {
-        self.kind.glow_intensity_at(self.lid_open_fraction(now_s))
+        self.kind.glow_intensity_at(self.lid_open_fraction_at(now_s))
     }
 
     /// Computes a [`LootContainerTransformUpdate`] snapshot for this container at `now_s`.
     pub fn transform_update(&self, now_s: f64) -> LootContainerTransformUpdate {
-        let lid_open_fraction = self.lid_open_fraction(now_s);
+        let lid_open_fraction = self.lid_open_fraction_at(now_s);
         let lid_pitch_rad = lid_open_fraction * self.kind.max_lid_pitch_rad();
         let glow_intensity = self.kind.glow_intensity_at(lid_open_fraction);
         LootContainerTransformUpdate {
@@ -2838,9 +2846,43 @@ impl LootContainerRegistry {
         }
     }
 
+    /// Advances all [`LootContainerOpenState::OpeningSince`] animations to world time `now_s`, transitioning
+    /// completed containers to [`LootContainerOpenState::Open`]. Returns the number of containers that finished
+    /// opening. Ignores non-finite `now_s`.
+    pub fn step_at(&mut self, now_s: f64) -> usize {
+        if !now_s.is_finite() {
+            return 0;
+        }
+        let mut finished = 0usize;
+        for c in &mut self.containers {
+            if let LootContainerOpenState::OpeningSince(started_s) = c.state {
+                let dur = f64::from(c.kind.open_duration_s());
+                if !started_s.is_finite() || !dur.is_finite() || dur <= 0.0 {
+                    c.state = LootContainerOpenState::Open;
+                    finished += 1;
+                    continue;
+                }
+                let elapsed = now_s - started_s;
+                if elapsed.is_finite() && elapsed >= dur {
+                    c.state = LootContainerOpenState::Open;
+                    finished += 1;
+                }
+            }
+        }
+        finished
+    }
+
     /// Returns linear normalized lid open progress (`0.0..=1.0`) for container `id` (`0.0` if unknown or closed).
+    ///
+    /// For containers opened via [`Self::open_container_at`], call [`Self::lid_open_fraction_at`] (or finalize
+    /// via [`Self::step_at`]).
     pub fn lid_open_fraction(&self, id: u32) -> f32 {
-        self.get(id).map_or(0.0, |c| c.raw_open_fraction(0.0))
+        self.get(id).map_or(0.0, LootContainer::lid_open_fraction)
+    }
+
+    /// Returns smooth eased lid open progress (`0.0..=1.0`) for container `id` at world time `now_s`.
+    pub fn lid_open_fraction_at(&self, id: u32, now_s: f64) -> f32 {
+        self.get(id).map_or(0.0, |c| c.lid_open_fraction_at(now_s))
     }
 
     /// Collects smooth eased lid/door transform & glow updates for every tracked container at world time `now_s`
@@ -3912,14 +3954,15 @@ mod loot_container_tests {
 
         // Before start or NaN time -> safely clamped to 0.0, never NaN.
         let g = reg.get(1).unwrap();
-        assert_eq!(g.lid_open_fraction(9.5), 0.0);
-        assert_eq!(g.lid_open_fraction(f64::NAN), 0.0);
-        assert_eq!(g.lid_open_fraction(f64::INFINITY), 0.0);
+        assert_eq!(g.lid_open_fraction_at(9.5), 0.0);
+        assert_eq!(g.lid_open_fraction_at(f64::NAN), 0.0);
+        assert_eq!(g.lid_open_fraction_at(f64::INFINITY), 0.0);
         assert_eq!(g.lid_pitch_rad(f64::NAN), 0.0);
 
         // Mid-open (50% linear = 0.35s elapsed): cubic ease-out is 1 - 0.5^3 = 0.875 (> 0.5 linear).
-        let mid_frac = g.lid_open_fraction(10.35);
+        let mid_frac = g.lid_open_fraction_at(10.35);
         assert!((mid_frac - 0.875).abs() < 1e-4, "expected 0.875 ease-out, got {mid_frac}");
+        assert!((reg.lid_open_fraction_at(1, 10.35) - 0.875).abs() < 1e-4);
         let mid_pitch = g.lid_pitch_rad(10.35);
         assert!((mid_pitch - 0.875 * LootContainerKind::GoldenChest.max_lid_pitch_rad()).abs() < 1e-4);
 
@@ -3927,13 +3970,21 @@ mod loot_container_tests {
         let mut prev = -1.0_f32;
         for step in 0..=10 {
             let t = 10.0 + (step as f64) * 0.08;
-            let f = g.lid_open_fraction(t);
+            let f = g.lid_open_fraction_at(t);
             assert!(f.is_finite() && (0.0..=1.0).contains(&f));
             assert!(f >= prev, "ease-out must be monotonic: {prev} -> {f}");
             prev = f;
         }
-        assert_eq!(g.lid_open_fraction(11.0), 1.0);
+        assert_eq!(g.lid_open_fraction_at(11.0), 1.0);
         assert!((g.lid_pitch_rad(11.0) - LootContainerKind::GoldenChest.max_lid_pitch_rad()).abs() < 1e-5);
+
+        // step_at(now_s) transitions OpeningSince -> Open once open_duration_s elapses.
+        assert_eq!(reg.step_at(10.35), 0);
+        assert!(!reg.get(1).unwrap().is_open());
+        assert_eq!(reg.step_at(11.0), 1);
+        assert!(reg.get(1).unwrap().is_open());
+        assert_eq!(reg.lid_open_fraction(1), 1.0);
+        assert_eq!(reg.get(1).unwrap().lid_open_fraction(), 1.0);
 
         // Also test step()-driven Opening(elapsed) on RedWeaponChest + all other kinds.
         for id in 2..=6 {
