@@ -1,13 +1,14 @@
-//! Owner: lane H2-DRAW (extended by H8-MATERIALS, H9-LIGHTMAPS, and V4-PBR-NORMALS-LIGHTS-FOG). The scene renderer
+//! Owner: lane H2-DRAW (extended by H8-MATERIALS, H9-LIGHTMAPS, V4-PBR-NORMALS-LIGHTS-FOG, and WF4-SANCTUARY-LIGHTS). The scene renderer
 //! on wgpu: it uploads a [`DrawPlan`] once (LOD 0 vertex and index buffers, one instance buffer, the textures) and
 //! draws it alongside optional [`crate::terrain_draw::TerrainRenderer`] and [`crate::bsp_draw::BspRenderer`] passes:
 //! each opaque, masked or sky batch as one instanced, indexed draw, each blended instance on its own. Static meshes
 //! support diffuse tinting, tangent-space normal maps (via a guarded screen-space cotangent frame), emissive textures
-//! and glow colours, bounded dynamic point and spot lights, baked lightmaps/shadowmaps, and linear distance fog
-//! (bypassed on sky dome geometry). All visual shading approximations remain **UNVERIFIED** in the running game.
+//! and glow colours, bounded dynamic point and spot lights (with configurable distance falloff, smooth spot cones,
+//! and per-frame GPU updates), baked lightmaps/shadowmaps, and linear distance fog (bypassed on sky dome geometry).
+//! All visual shading approximations remain **UNVERIFIED** in the running game.
 //!
-//! AI-assisted (Claude Code). Written from the wgpu 30.0.1 API, not from any listing. Decision:
-//! `docs/decisions/2026-11/2026-11-16-51-*`.
+//! AI-assisted (Claude Code; extended by Antigravity / Gemini 4 Neon). Written from the wgpu 30.0.1 API, not from
+//! any listing. Decision: `docs/decisions/2026-11/2026-11-16-51-*`.
 //!
 //! **Depth** is reverse-Z with no far plane ([`crate::frame::perspective_reverse_z_infinite`]): a `Depth32Float`
 //! buffer cleared to 0, compare `Greater`.
@@ -69,6 +70,7 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -181,7 +183,7 @@ struct GpuLight {
     color_kind: vec4<f32>,
     // xyz = unit shine direction (spot), w = cos(outer_cone)
     dir_cos_outer: vec4<f32>,
-    // x = cos(inner_cone), y/z/w = unused
+    // x = cos(inner_cone), y = falloff_exponent, z/w = unused
     cone_params: vec4<f32>,
 };
 
@@ -470,7 +472,8 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 }
             }
         }
-        // Dynamic point and spot lights (clean-room smooth distance & spot cone attenuation + Blinn-Phong specular; UNVERIFIED).
+        // Dynamic point and spot lights (clean-room smooth pow(clamp(1 - d/r, 0, 1), falloff) distance &
+        // smooth inner/outer spot cone attenuation + Blinn-Phong specular; UNVERIFIED).
         var dynamic_sum = vec3<f32>(0.0, 0.0, 0.0);
         var dynamic_spec = vec3<f32>(0.0, 0.0, 0.0);
         let light_count = min(dynamic_lights.count.x, 128u);
@@ -479,28 +482,42 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             let to_light = dl.pos_inv_radius.xyz - in.world_pos;
             let dist_sq = dot(to_light, to_light);
             let inv_r = dl.pos_inv_radius.w;
-            let norm_d_sq = dist_sq * inv_r * inv_r;
-            if (norm_d_sq < 1.0 && dist_sq > 1e-8) {
+            if (inv_r > 0.0 && dist_sq > 1e-8) {
                 let dist = sqrt(dist_sq);
-                let l_dir = to_light / dist;
-                let ndotl = max(dot(shaded_n, l_dir), 0.0);
-                if (ndotl > 0.0) {
-                    let window = 1.0 - norm_d_sq;
-                    var atten = window * window;
-                    if (dl.color_kind.w > 0.5) {
-                        let cos_theta = dot(-l_dir, dl.dir_cos_outer.xyz);
-                        let cos_outer = dl.dir_cos_outer.w;
-                        let cos_inner = max(dl.cone_params.x, cos_outer + 1e-4);
-                        atten = atten * smoothstep(cos_outer, cos_inner, cos_theta);
-                    }
-                    dynamic_sum = dynamic_sum + dl.color_kind.rgb * (ndotl * atten);
-                    let half_raw = l_dir + view_dir;
-                    let half_len = length(half_raw);
-                    if (half_len > 1e-6) {
-                        let half_vec = half_raw / half_len;
-                        let ndoth = max(dot(shaded_n, half_vec), 0.0);
-                        let spec_lobe = pow(ndoth, spec_power);
-                        dynamic_spec = dynamic_spec + dl.color_kind.rgb * (spec_lobe * spec_norm * fresnel_factor * atten);
+                let norm_d = dist * inv_r;
+                if (norm_d < 1.0) {
+                    let l_dir = to_light / dist;
+                    let ndotl = max(dot(shaded_n, l_dir), 0.0);
+                    if (ndotl > 0.0) {
+                        let base_atten = clamp(1.0 - norm_d, 0.0, 1.0);
+                        let falloff = clamp(dl.cone_params.y, 0.25, 16.0);
+                        var atten = 0.0;
+                        if (base_atten > 0.0) {
+                            atten = pow(base_atten, falloff);
+                        }
+                        if (dl.color_kind.w > 0.5) {
+                            let spot_dir_len = length(dl.dir_cos_outer.xyz);
+                            if (spot_dir_len > 1e-6) {
+                                let spot_dir = dl.dir_cos_outer.xyz / spot_dir_len;
+                                let cos_theta = dot(-l_dir, spot_dir);
+                                let cos_outer = clamp(dl.dir_cos_outer.w, -1.0, 0.9999);
+                                let cos_inner = clamp(max(dl.cone_params.x, cos_outer + 1e-4), cos_outer + 1e-4, 1.0);
+                                atten = atten * smoothstep(cos_outer, cos_inner, cos_theta);
+                            } else {
+                                atten = 0.0;
+                            }
+                        }
+                        if (atten > 0.0) {
+                            dynamic_sum = dynamic_sum + dl.color_kind.rgb * (ndotl * atten);
+                            let half_raw = l_dir + view_dir;
+                            let half_len = length(half_raw);
+                            if (half_len > 1e-6) {
+                                let half_vec = half_raw / half_len;
+                                let ndoth = max(dot(shaded_n, half_vec), 0.0);
+                                let spec_lobe = pow(ndoth, spec_power);
+                                dynamic_spec = dynamic_spec + dl.color_kind.rgb * (spec_lobe * spec_norm * fresnel_factor * atten);
+                            }
+                        }
                     }
                 }
             }
@@ -725,11 +742,12 @@ pub fn pack_dynamic_lights(lights: &[DynamicLight]) -> (Vec<u8>, usize) {
         } else {
             (0.0f32, [0.0, 0.0, -1.0], -1.0, 1.0)
         };
+        let falloff = light.sanitized_falloff_exponent();
         let floats: [f32; 16] = [
             light.position[0], light.position[1], light.position[2], inv_radius,
             scaled_color[0], scaled_color[1], scaled_color[2], kind_f,
             dir[0], dir[1], dir[2], cos_outer,
-            cos_inner, 0.0, 0.0, 0.0,
+            cos_inner, falloff, 0.0, 0.0,
         ];
         for v in floats {
             out[offset..offset + 4].copy_from_slice(&v.to_le_bytes());
@@ -1526,7 +1544,7 @@ pub struct SceneRenderer {
     pipelines: DetMap<(Pass, bool, bool), wgpu::RenderPipeline>,
     globals: wgpu::Buffer,
     lights_buffer: wgpu::Buffer,
-    dynamic_light_count: usize,
+    dynamic_light_count: AtomicUsize,
     globals_group: wgpu::BindGroup,
     lighting: Lighting,
     material_groups: Vec<wgpu::BindGroup>,
@@ -2473,7 +2491,7 @@ impl SceneRenderer {
             pipelines,
             globals,
             lights_buffer,
-            dynamic_light_count: 0,
+            dynamic_light_count: AtomicUsize::new(0),
             globals_group,
             lighting,
             material_groups,
@@ -2604,16 +2622,26 @@ impl SceneRenderer {
         self.postprocess.config().ink_strength > 0.0
     }
 
-    /// Uploads up to [`MAX_DYNAMIC_LIGHTS`] finite point/spot lights into the scene's GPU light buffer.
-    pub fn set_dynamic_lights(&mut self, queue: &wgpu::Queue, lights: &[DynamicLight]) {
+    /// Packs and uploads up to [`MAX_DYNAMIC_LIGHTS`] finite point/spot lights into the scene's GPU light
+    /// buffer via `queue.write_buffer` with zero buffer reallocation, returning the active light count uploaded.
+    ///
+    /// Takes `&self` so callers such as `PlayDrawer` can push merged static + transient combat lights
+    /// ([`crate::lighting::merge_frame_dynamic_lights`]) every frame cleanly.
+    pub fn update_dynamic_lights(&self, queue: &wgpu::Queue, lights: &[DynamicLight]) -> usize {
         let (bytes, count) = pack_dynamic_lights(lights);
         queue.write_buffer(&self.lights_buffer, 0, &bytes);
-        self.dynamic_light_count = count;
+        self.dynamic_light_count.store(count, Ordering::Relaxed);
+        count
+    }
+
+    /// Uploads up to [`MAX_DYNAMIC_LIGHTS`] finite point/spot lights into the scene's GPU light buffer.
+    pub fn set_dynamic_lights(&mut self, queue: &wgpu::Queue, lights: &[DynamicLight]) {
+        let _ = self.update_dynamic_lights(queue, lights);
     }
 
     /// Number of active dynamic point/spot lights currently uploaded to the GPU.
     pub fn dynamic_light_count(&self) -> usize {
-        self.dynamic_light_count
+        self.dynamic_light_count.load(Ordering::Relaxed)
     }
 
     /// Attaches or detaches a [`TerrainRenderer`] drawn in the main opaque scene render pass.
@@ -3530,3 +3558,160 @@ impl Drawer for SceneDrawer {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod wf4_tests {
+    //! Lane WF4 unit tests for dynamic light GPU packing, WGSL shading constants, and frame-light merging
+    //! (AI-assisted: Antigravity / Gemini 4 Neon).
+
+    use super::*;
+    use crate::lighting::{
+        DEFAULT_FALLOFF_EXPONENT, MAX_FALLOFF_EXPONENT, MIN_FALLOFF_EXPONENT, TransientLightPool,
+        merge_frame_dynamic_lights,
+    };
+
+    #[test]
+    fn pack_dynamic_lights_packs_spot_point_falloff_and_16byte_alignment() {
+        assert_eq!(GPU_LIGHT_BYTES, 64);
+        assert_eq!(GPU_LIGHT_BYTES % 16, 0);
+        assert_eq!(LIGHTS_BUFFER_BYTES, (16 + MAX_DYNAMIC_LIGHTS * GPU_LIGHT_BYTES) as u64);
+
+        let lights = vec![
+            DynamicLight::point("Pt.CustomFalloff", [12.0, -34.0, 56.0], [1.0, 0.5, 0.25], 2.0, 250.0)
+                .with_falloff_exponent(1.5),
+            DynamicLight::spot(
+                "Spot.CustomFalloff",
+                [100.0, 200.0, 300.0],
+                [0.0, 0.0, -4.0],
+                [0.2, 0.6, 1.0],
+                4.0,
+                500.0,
+                10.0,
+                30.0,
+            )
+            .with_falloff_exponent(3.25),
+            // Out-of-bounds falloff (valid > 0, > MAX_FALLOFF_EXPONENT) is clamped cleanly during pack.
+            DynamicLight::point("Pt.HighFalloff", [0.0; 3], [0.5, 0.5, 0.5], 1.0, 100.0)
+                .with_falloff_exponent(99.0),
+            // Too-small positive falloff clamped to MIN_FALLOFF_EXPONENT.
+            DynamicLight::point("Pt.LowFalloff", [0.0; 3], [0.5, 0.5, 0.5], 0.5, 100.0)
+                .with_falloff_exponent(0.01),
+            // Invalid lights skipped cleanly.
+            DynamicLight::point("Pt.NanFalloff", [0.0; 3], [1.0; 3], 1.0, 100.0)
+                .with_falloff_exponent(f32::NAN),
+            DynamicLight::point("Pt.NegRadius", [0.0; 3], [1.0; 3], 1.0, -50.0),
+        ];
+        let (bytes, active) = pack_dynamic_lights(&lights);
+        assert_eq!(bytes.len(), LIGHTS_BUFFER_BYTES as usize);
+        assert_eq!(active, 4);
+        assert_eq!(u32::from_le_bytes(bytes[0..4].try_into().unwrap()), 4);
+
+        let read_f32 = |off: usize| f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+        // Slot 0: Spot.CustomFalloff (score = 4.0 * 500 = 2000)
+        let s0 = 16;
+        assert_eq!([read_f32(s0), read_f32(s0 + 4), read_f32(s0 + 8)], [100.0, 200.0, 300.0]);
+        assert!((read_f32(s0 + 12) - (1.0 / 500.0)).abs() < 1e-6);
+        assert!((read_f32(s0 + 16) - 0.8).abs() < 1e-5);
+        assert!((read_f32(s0 + 20) - 2.4).abs() < 1e-5);
+        assert!((read_f32(s0 + 24) - 4.0).abs() < 1e-5);
+        assert_eq!(read_f32(s0 + 28), 1.0); // spot kind
+        assert!((read_f32(s0 + 40) - (-1.0)).abs() < 1e-5); // normalized -Z direction
+        let expected_cos_outer = ow_core::num::cos_f64(30.0f64 * std::f64::consts::PI / 180.0) as f32;
+        let expected_cos_inner = ow_core::num::cos_f64(10.0f64 * std::f64::consts::PI / 180.0) as f32;
+        assert!((read_f32(s0 + 44) - expected_cos_outer).abs() < 1e-5);
+        assert!((read_f32(s0 + 48) - expected_cos_inner).abs() < 1e-5);
+        assert_eq!(read_f32(s0 + 52), 3.25); // cone_params.y = falloff_exponent
+
+        // Slot 1: Pt.CustomFalloff (score = 2.0 * 250 = 500)
+        let s1 = 16 + GPU_LIGHT_BYTES;
+        assert_eq!([read_f32(s1), read_f32(s1 + 4), read_f32(s1 + 8)], [12.0, -34.0, 56.0]);
+        assert!((read_f32(s1 + 12) - 0.004).abs() < 1e-6);
+        assert_eq!(read_f32(s1 + 28), 0.0); // point kind
+        assert_eq!(read_f32(s1 + 52), 1.5); // cone_params.y = falloff_exponent
+
+        // Slot 2: Pt.HighFalloff (clamped to MAX_FALLOFF_EXPONENT)
+        let s2 = 16 + 2 * GPU_LIGHT_BYTES;
+        assert_eq!(read_f32(s2 + 52), MAX_FALLOFF_EXPONENT);
+
+        // Slot 3: Pt.LowFalloff (clamped to MIN_FALLOFF_EXPONENT)
+        let s3 = 16 + 3 * GPU_LIGHT_BYTES;
+        assert_eq!(read_f32(s3 + 52), MIN_FALLOFF_EXPONENT);
+
+        // Every packed float across all active entries is finite.
+        for i in 0..active {
+            let base = 16 + i * GPU_LIGHT_BYTES;
+            for f_idx in 0..16 {
+                assert!(read_f32(base + f_idx * 4).is_finite());
+            }
+        }
+        assert_eq!(DEFAULT_FALLOFF_EXPONENT, 2.0);
+    }
+
+    #[test]
+    fn scene_wgsl_shader_defines_smooth_point_spot_attenuation_and_aligned_structs() {
+        assert!(SHADER.contains("struct GpuLight"));
+        assert!(SHADER.contains("struct LightBuffer"));
+        assert!(SHADER.contains("array<GpuLight, 128>"));
+        assert!(SHADER.contains("pos_inv_radius: vec4<f32>"));
+        assert!(SHADER.contains("color_kind: vec4<f32>"));
+        assert!(SHADER.contains("dir_cos_outer: vec4<f32>"));
+        assert!(SHADER.contains("cone_params: vec4<f32>"));
+        assert!(SHADER.contains("clamp(1.0 - norm_d, 0.0, 1.0)"));
+        assert!(SHADER.contains("clamp(dl.cone_params.y, 0.25, 16.0)"));
+        assert!(SHADER.contains("pow(base_atten, falloff)"));
+        assert!(SHADER.contains("smoothstep(cos_outer, cos_inner, cos_theta)"));
+        assert!(SHADER.contains("if (inv_r > 0.0 && dist_sq > 1e-8)"));
+        assert!(SHADER.contains("if (spot_dir_len > 1e-6)"));
+    }
+
+    #[test]
+    fn merge_frame_dynamic_lights_integrates_cleanly_with_pack_dynamic_lights() {
+        // 160 static lights scattered across the level (> MAX_DYNAMIC_LIGHTS).
+        let mut static_lights = Vec::with_capacity(160);
+        for i in 0..160 {
+            static_lights.push(DynamicLight::point(
+                format!("Map.Lamp_{i:03}"),
+                [(i as f32) * 150.0, 0.0, 120.0],
+                [1.0, 0.85, 0.6],
+                2.0,
+                400.0,
+            ));
+        }
+        let mut pool = TransientLightPool::new();
+        pool.set_phaselock_orb_light(Some([100.0, 20.0, 80.0]));
+        assert!(pool.spawn_muzzle_flash([5.0, 0.0, 60.0], [1.0, 0.75, 0.25], 160.0, 0.08));
+        assert!(pool.spawn_elemental_burst([60.0, -20.0, 50.0], [0.2, 1.0, 0.3], 280.0, 3.5, 0.3));
+        let transient = pool.active_lights();
+        assert_eq!(transient.len(), 3);
+
+        let merged = merge_frame_dynamic_lights(&static_lights, &transient, [0.0, 0.0, 60.0], MAX_DYNAMIC_LIGHTS);
+        assert_eq!(merged.len(), MAX_DYNAMIC_LIGHTS);
+        // Transient combat lights occupy the first 3 priority slots.
+        assert!(merged[0].path.starts_with("Transient."));
+        assert!(merged[1].path.starts_with("Transient."));
+        assert!(merged[2].path.starts_with("Transient."));
+
+        // Pack into GPU uniform buffer: every merged light (<= 128) is preserved and finite.
+        let (bytes, active) = pack_dynamic_lights(&merged);
+        assert_eq!(active, MAX_DYNAMIC_LIGHTS);
+        assert_eq!(u32::from_le_bytes(bytes[0..4].try_into().unwrap()) as usize, MAX_DYNAMIC_LIGHTS);
+        let read_f32 = |off: usize| f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+        let mut found_phaselock = false;
+        let mut found_muzzle = false;
+        for i in 0..active {
+            let base = 16 + i * GPU_LIGHT_BYTES;
+            let pos = [read_f32(base), read_f32(base + 4), read_f32(base + 8)];
+            if pos == [100.0, 20.0, 80.0] {
+                found_phaselock = true;
+            }
+            if pos == [5.0, 0.0, 60.0] {
+                found_muzzle = true;
+            }
+            for f_idx in 0..16 {
+                assert!(read_f32(base + f_idx * 4).is_finite());
+            }
+        }
+        assert!(found_phaselock, "Phaselock orb light missing from packed GPU buffer");
+        assert!(found_muzzle, "Muzzle flash light missing from packed GPU buffer");
+    }
+}
