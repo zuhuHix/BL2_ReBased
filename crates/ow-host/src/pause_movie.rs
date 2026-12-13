@@ -2,8 +2,9 @@
 //! P3-PAUSE-AND-VENDOR-PARITY (`lane/p3-pause-and-vendor-parity`), lane
 //! WB3-FRONTEND-MAIN-MENU-AND-CHARACTER-SELECT (`lane/wb3-frontend-main-menu-and-character-select`),
 //! lane WD4 (`lane/wd4-transparent-frontend-backdrop-and-podium`), lane WE3
-//! (`lane/we3-menumap-stage-extractor-and-camera`), and lane POLISH-UI
-//! (`lane/polish-home-menu-ui-focus-and-tilt`).
+//! (`lane/we3-menumap-stage-extractor-and-camera`), lane POLISH-UI
+//! (`lane/polish-home-menu-ui-focus-and-tilt`), and lane PARTY-FONT-FIX
+//! (`lane/polish-party-list-row-font-fix`).
 //! Native Borderlands 2 Scaleform `UI_FrontEnd_TitleMenusClik.TitleMenusClik` Pause Menu and
 //! Front-End Title Menu (`Continue`, `New Game`, `Select Character`, `Options`, `Quit`) driver
 //! for `ow-host` over embedded Ruffle 0.7.1 (`crate::ui::RuffleMoviePlayer`) using
@@ -30,7 +31,8 @@
 //!     `AddListItem(caption, bDisabled, bNew)`, `CommitListItems()`, `selectedIndex`,
 //!     `FocusFirstAvailableListItem()`, `_yrotation` (`15.0` deg in `menu.inner` DoAction).
 //!     Stock BL2 Pause entry order (live-confirmed 2026-12-12): `RESUME`, `NETWORK MODE`, `OPTIONS`,
-//!     `ACHIEVEMENTS`, `QUIT`.
+//!     `ACHIEVEMENTS`, `QUIT` (host displays `"SAVE & QUIT"` for `PauseMenuEntry::QuitToDesktop`
+//!     to match save-and-return-to-Main-Menu wiring; `UNVERIFIED` label alignment).
 //!   - `tooltips` (`EditText`): right-aligned bottom-right 2-line footer tooltips
 //!     (`[Enter] Select   [Escape] Back` / `[N] Network Mode`).
 //!   - `messageOfTheDay`: Main Menu only — hidden (`_visible = false`) in Pause Menu (live-confirmed
@@ -179,7 +181,9 @@ impl PauseMenuEntry {
     ];
 
     /// Stock Borderlands 2 Pause Menu entry list and order, live-confirmed 2026-12-12
-    /// (`03_real_pause_menu.png`: `RESUME`, `NETWORK MODE`, `OPTIONS`, `ACHIEVEMENTS`, `QUIT`).
+    /// (`03_real_pause_menu.png`: `RESUME`, `NETWORK MODE`, `OPTIONS`, `ACHIEVEMENTS`, `QUIT`;
+    /// host renders `QuitToDesktop` as `"SAVE & QUIT"` for Pause save-and-return clarity,
+    /// `UNVERIFIED`).
     pub const BL2_PAUSE_ENTRIES: [Self; 5] = [
         PauseMenuEntry::Resume,
         PauseMenuEntry::NetworkMode,
@@ -189,6 +193,10 @@ impl PauseMenuEntry {
     ];
 
     /// Display caption pushed to `WillowScrollingList.AddListItem`.
+    ///
+    /// Pause mode renders `QuitToDesktop` as `"SAVE & QUIT"` (matching save-and-return-to-Main-Menu
+    /// behaviour while keeping the `PauseMenuEntry::QuitToDesktop` / `PauseMenuAction::QuitToDesktop`
+    /// variants backwards-compatible; `UNVERIFIED`).
     pub const fn label(self) -> &'static str {
         match self {
             PauseMenuEntry::Resume => "RESUME",
@@ -196,7 +204,7 @@ impl PauseMenuEntry {
             PauseMenuEntry::Options => "OPTIONS",
             PauseMenuEntry::Achievements => "ACHIEVEMENTS",
             PauseMenuEntry::ReturnToSanctuary => "RETURN TO SANCTUARY",
-            PauseMenuEntry::QuitToDesktop => "QUIT",
+            PauseMenuEntry::QuitToDesktop => "SAVE & QUIT",
         }
     }
 
@@ -289,8 +297,8 @@ impl Default for PauseMenuState {
 }
 
 impl PauseMenuState {
-    /// Constructs a Pause Menu state populated with the live-confirmed 5-entry BL2 Pause list
-    /// (`RESUME`, `NETWORK MODE`, `OPTIONS`, `ACHIEVEMENTS`, `QUIT`) and `[1/4]` host defaults
+    /// Constructs a Pause Menu state populated with the 5-entry BL2 Pause list
+    /// (`RESUME`, `NETWORK MODE`, `OPTIONS`, `ACHIEVEMENTS`, `SAVE & QUIT`) and `[1/4]` host defaults
     /// (`UNVERIFIED` stand-in session values until Wave 2 supplies live mission/player state).
     pub fn bl2_default() -> Self {
         Self {
@@ -1388,6 +1396,36 @@ pub fn format_pause_slot_info(party_count: u8, party_capacity: u8) -> String {
     format!("[{count}/{cap}]")
 }
 
+/// Formats a `menu.inner.playerList` player-plate gamertag (`clipEntryN.playerInfo.gamertag`)
+/// with the exported `"$WillowBody"` font (`DefineFont3` id 65, 293 full glyphs) so Ruffle 0.7.1
+/// does not resolve plain `"WillowBody"` to `TitleMenusClik.swf`'s 11-glyph local subset
+/// (`DefineFont3` id 6, `" STaelmptx"`).
+///
+/// Matches `TitleMenusClik.swf` `DefineEditText` id 122 (`ALIGN="LEFT"`, `SIZE="15"`,
+/// `COLOR="#DBF3F6"`; Ruffle font-export disambiguation is `UNVERIFIED` in the running game;
+/// AI-assisted (Antigravity / Gemini 4 Neon)).
+pub fn format_player_list_gamertag_html(text: &str) -> String {
+    format!(
+        "<p align=\"left\"><font face=\"$WillowBody\" size=\"15\" color=\"#DBF3F6\">{}</font></p>",
+        escape_flash_html(text),
+    )
+}
+
+/// Formats a `menu.inner.playerList` message prompt row (`clipEntryN.messagePrompt.inner.dispText`)
+/// with the exported `"$WillowBody"` font (`DefineFont3` id 65, 293 full glyphs) so Ruffle 0.7.1
+/// does not resolve plain `"WillowBody"` to `TitleMenusClik.swf`'s 11-glyph local subset
+/// (`DefineFont3` id 6, `" STaelmptx"`).
+///
+/// Matches `TitleMenusClik.swf` `DefineEditText` id 145 (`ALIGN="CENTER"`, `SIZE="15"`,
+/// `COLOR="#FFFFFF"`; Ruffle font-export disambiguation is `UNVERIFIED` in the running game;
+/// AI-assisted (Antigravity / Gemini 4 Neon)).
+pub fn format_player_list_prompt_html(text: &str) -> String {
+    format!(
+        "<p align=\"center\"><font face=\"$WillowBody\" size=\"15\" color=\"#FFFFFF\">{}</font></p>",
+        escape_flash_html(text),
+    )
+}
+
 /// Formats the top-right lobby header line in `menu.inner.playerList` for Front-End mode
 /// (`UNVERIFIED` host stand-in).
 ///
@@ -2390,7 +2428,7 @@ impl Bl2PauseMovieDriver {
             &[
                 AsValue::Number(1.0),
                 AsValue::Number(1.0),
-                AsValue::String(player_tag),
+                AsValue::String(player_tag.clone()),
                 AsValue::Number(f64::from(level)),
                 AsValue::String(String::new()),
                 AsValue::Bool(true),
@@ -2409,10 +2447,11 @@ impl Bl2PauseMovieDriver {
             &[
                 AsValue::Number(2.0),
                 AsValue::Number(2.0),
-                AsValue::String(skill_line),
+                AsValue::String(skill_line.clone()),
             ],
         );
         let _ = self.invoke_raw(player, &format!("{pl}.endConfigureRows"), &[]);
+        self.apply_player_list_row_fonts(player, &player_tag, &[(2, skill_line.as_str())])?;
         for arrow in ["moreUp", "moreDown"] {
             let arrow_path = format!("{pl}.{arrow}");
             if self.clip_exists(player, &arrow_path)? {
@@ -2466,7 +2505,7 @@ impl Bl2PauseMovieDriver {
             &[
                 AsValue::Number(1.0),
                 AsValue::Number(1.0),
-                AsValue::String(player_name),
+                AsValue::String(player_name.clone()),
                 AsValue::Number(f64::from(player_level)),
                 AsValue::String(class_icon),
                 AsValue::Bool(state.is_host),
@@ -2480,23 +2519,60 @@ impl Bl2PauseMovieDriver {
             ],
         );
         // Rows 2..=4: open co-op slots (`"Invite friend..."`).
+        let mut prompt_rows: Vec<(u8, &str)> = Vec::with_capacity(usize::from(invite_rows));
         for idx in 0..invite_rows {
-            let row_idx = 2.0 + f64::from(idx);
+            let row_idx = 2u8.saturating_add(idx);
             let _ = self.invoke_raw(
                 player,
                 &format!("{pl}.configureMessagePromptRow"),
                 &[
-                    AsValue::Number(row_idx),
+                    AsValue::Number(f64::from(row_idx)),
                     AsValue::Number(2.0),
                     AsValue::String("Invite friend...".to_string()),
                 ],
             );
+            prompt_rows.push((row_idx, "Invite friend..."));
         }
         let _ = self.invoke_raw(player, &format!("{pl}.endConfigureRows"), &[]);
+        self.apply_player_list_row_fonts(player, &player_name, &prompt_rows)?;
         for arrow in ["moreUp", "moreDown"] {
             let arrow_path = format!("{pl}.{arrow}");
             if self.clip_exists(player, &arrow_path)? {
                 let _ = self.set_bool(player, &format!("{arrow_path}._visible"), false);
+            }
+        }
+        Ok(())
+    }
+
+    /// Re-applies `html = true`, `embedFonts = true`, and explicit `face="$WillowBody"` HTML onto
+    /// `playerList` rows (`clipEntry1.playerInfo.gamertag` and `clipEntryN.messagePrompt.inner.dispText`).
+    ///
+    /// Observed on installed `TitleMenusClik.swf` in Ruffle 0.7.1: `PlayerListClip`'s AS2 assigns
+    /// plain `.text`, which causes Ruffle to resolve the font family name `"WillowBody"` to the
+    /// SWF's first `DefineFont3` of that name (`id=6`, 11 glyphs `" STaelmptx"`) instead of the
+    /// full-charset exported font (`id=65`, `ExportAsset "$WillowBody"`, 293 glyphs). Explicitly
+    /// writing `face="$WillowBody"` via `htmlText` selects `id=65` directly so every glyph renders
+    /// crisply in BL2's native `WillowBody` font (`UNVERIFIED` in the running game; AI-assisted
+    /// (Antigravity / Gemini 4 Neon)).
+    fn apply_player_list_row_fonts(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        gamertag_text: &str,
+        prompt_rows: &[(u8, &str)],
+    ) -> Result<(), MovieError> {
+        let pl = "menu.inner.playerList";
+        let gamertag_path = format!("{pl}.clipEntry1.playerInfo.gamertag");
+        if self.clip_exists(player, &gamertag_path)? {
+            let _ = self.set_bool(player, &format!("{gamertag_path}.embedFonts"), true);
+            let html = format_player_list_gamertag_html(gamertag_text);
+            let _ = self.set_html_text(player, &gamertag_path, &html);
+        }
+        for &(row_idx, prompt_text) in prompt_rows {
+            let disp_path = format!("{pl}.clipEntry{row_idx}.messagePrompt.inner.dispText");
+            if self.clip_exists(player, &disp_path)? {
+                let _ = self.set_bool(player, &format!("{disp_path}.embedFonts"), true);
+                let html = format_player_list_prompt_html(prompt_text);
+                let _ = self.set_html_text(player, &disp_path, &html);
             }
         }
         Ok(())
@@ -2892,6 +2968,27 @@ mod tests {
         init_child(&mut asm, &["menu", "inner"], "playerList");
         init_child(&mut asm, &["menu", "inner", "playerList"], "moreUp");
         init_child(&mut asm, &["menu", "inner", "playerList"], "moreDown");
+        init_child(&mut asm, &["menu", "inner", "playerList"], "clipEntry1");
+        init_child(&mut asm, &["menu", "inner", "playerList", "clipEntry1"], "playerInfo");
+        init_child(
+            &mut asm,
+            &["menu", "inner", "playerList", "clipEntry1", "playerInfo"],
+            "gamertag",
+        );
+        for row in ["clipEntry2", "clipEntry3", "clipEntry4"] {
+            init_child(&mut asm, &["menu", "inner", "playerList"], row);
+            init_child(&mut asm, &["menu", "inner", "playerList", row], "messagePrompt");
+            init_child(
+                &mut asm,
+                &["menu", "inner", "playerList", row, "messagePrompt"],
+                "inner",
+            );
+            init_child(
+                &mut asm,
+                &["menu", "inner", "playerList", row, "messagePrompt", "inner"],
+                "dispText",
+            );
+        }
 
         define_recorder(
             &mut asm,
@@ -3168,12 +3265,12 @@ mod tests {
         assert_eq!(state.selected_entry(), Some(PauseMenuEntry::Resume));
         assert_eq!(state.activate_selected(), Some(PauseMenuAction::Resume));
 
-        // Wrap backwards from 0 -> 3 (`QuitToDesktop`, displayed as `"QUIT"`).
+        // Wrap backwards from 0 -> 3 (`QuitToDesktop`, displayed as `"SAVE & QUIT"`).
         state.move_selection(-1);
         assert_eq!(state.selected, 3);
         assert_eq!(state.selected_entry(), Some(PauseMenuEntry::QuitToDesktop));
         assert_eq!(state.activate_selected(), Some(PauseMenuAction::QuitToDesktop));
-        assert_eq!(PauseMenuEntry::QuitToDesktop.label(), "QUIT");
+        assert_eq!(PauseMenuEntry::QuitToDesktop.label(), "SAVE & QUIT");
 
         // Wrap forwards from 3 -> 0 (`Resume`).
         state.move_selection(1);
@@ -3187,14 +3284,14 @@ mod tests {
         assert_eq!(state.selected, 1);
         assert_eq!(state.activate_selected(), Some(PauseMenuAction::ToggleOptionsHint));
 
-        // Stock 5-entry BL2 Pause Menu list & order.
+        // 5-entry BL2 Pause Menu list & order (`SAVE & QUIT` for Pause save-and-return).
         let bl2_labels: Vec<&str> = PauseMenuEntry::BL2_PAUSE_ENTRIES
             .iter()
             .map(|e| e.label())
             .collect();
         assert_eq!(
             bl2_labels,
-            vec!["RESUME", "NETWORK MODE", "OPTIONS", "ACHIEVEMENTS", "QUIT"]
+            vec!["RESUME", "NETWORK MODE", "OPTIONS", "ACHIEVEMENTS", "SAVE & QUIT"]
         );
         let bl2_state = PauseMenuState::bl2_default();
         assert_eq!(bl2_state.entries.len(), 5);
@@ -3223,6 +3320,19 @@ mod tests {
         assert_eq!(format_pause_slot_info(1, 4), "[1/4]");
         assert_eq!(format_pause_slot_info(0, 4), "[1/4]");
         assert_eq!(format_pause_slot_info(5, 4), "[4/4]");
+
+        // Player-list row HTML helpers explicitly target exported `$WillowBody` & escape HTML.
+        let gt_html = format_player_list_gamertag_html("Synth <A&B>");
+        assert!(gt_html.contains("face=\"$WillowBody\""), "got {gt_html}");
+        assert!(gt_html.contains("size=\"15\""), "got {gt_html}");
+        assert!(gt_html.contains("color=\"#DBF3F6\""), "got {gt_html}");
+        assert!(gt_html.contains("Synth &lt;A&amp;B&gt;"), "got {gt_html}");
+        let pr_html = format_player_list_prompt_html("Action Skill: Phaselock");
+        assert!(pr_html.contains("align=\"center\""), "got {pr_html}");
+        assert!(pr_html.contains("face=\"$WillowBody\""), "got {pr_html}");
+        assert!(pr_html.contains("size=\"15\""), "got {pr_html}");
+        assert!(pr_html.contains("color=\"#FFFFFF\""), "got {pr_html}");
+        assert!(pr_html.contains("Action Skill: Phaselock"), "got {pr_html}");
 
         assert_eq!(
             parse_pause_player_summary("SynthAgent  |  Lv 12  |  $500  |  3 Eridium"),
@@ -3342,8 +3452,59 @@ mod tests {
         );
         assert_eq!(
             player.get_variable(handle, "rec_last_item").unwrap(),
-            AsValue::String("QUIT".to_string())
+            AsValue::String("SAVE & QUIT".to_string())
         );
+        // Pause playerList rows explicitly bind `$WillowBody` HTML with embedFonts=true.
+        assert_eq!(
+            player
+                .get_variable(
+                    handle,
+                    "menu.inner.playerList.clipEntry1.playerInfo.gamertag.embedFonts"
+                )
+                .unwrap(),
+            AsValue::Bool(true)
+        );
+        match player
+            .get_variable(
+                handle,
+                "menu.inner.playerList.clipEntry1.playerInfo.gamertag.htmlText",
+            )
+            .unwrap()
+        {
+            AsValue::String(s) => {
+                assert!(s.contains("face=\"$WillowBody\""), "got {s}");
+                assert!(s.contains("SynthRunner"), "got {s}");
+            }
+            other => panic!("expected gamertag htmlText, got {other:?}"),
+        }
+        for row in 2..=4 {
+            assert_eq!(
+                player
+                    .get_variable(
+                        handle,
+                        &format!(
+                            "menu.inner.playerList.clipEntry{row}.messagePrompt.inner.dispText.embedFonts"
+                        ),
+                    )
+                    .unwrap(),
+                AsValue::Bool(true)
+            );
+            match player
+                .get_variable(
+                    handle,
+                    &format!(
+                        "menu.inner.playerList.clipEntry{row}.messagePrompt.inner.dispText.htmlText"
+                    ),
+                )
+                .unwrap()
+            {
+                AsValue::String(s) => {
+                    assert!(s.contains("face=\"$WillowBody\""), "got {s}");
+                    assert!(s.contains("Invite friend..."), "got {s}");
+                }
+                other => panic!("expected row {row} dispText htmlText, got {other:?}"),
+            }
+        }
         match player
             .get_variable(handle, "menu.inner.menuHeader.menuHeaderText.htmlText")
             .unwrap()
@@ -3731,6 +3892,32 @@ mod tests {
             AsValue::String("Action Skill: Phaselock".to_string())
         );
         match player
+            .get_variable(
+                handle,
+                "menu.inner.playerList.clipEntry1.playerInfo.gamertag.htmlText",
+            )
+            .unwrap()
+        {
+            AsValue::String(s) => {
+                assert!(s.contains("face=\"$WillowBody\""), "got {s}");
+                assert!(s.contains("Maya (Siren)"), "got {s}");
+            }
+            other => panic!("expected Front-End gamertag htmlText, got {other:?}"),
+        }
+        match player
+            .get_variable(
+                handle,
+                "menu.inner.playerList.clipEntry2.messagePrompt.inner.dispText.htmlText",
+            )
+            .unwrap()
+        {
+            AsValue::String(s) => {
+                assert!(s.contains("face=\"$WillowBody\""), "got {s}");
+                assert!(s.contains("Action Skill: Phaselock"), "got {s}");
+            }
+            other => panic!("expected Front-End dispText htmlText, got {other:?}"),
+        }
+        match player
             .get_variable(handle, "menu.inner.tooltips.htmlText")
             .unwrap()
         {
@@ -3982,6 +4169,19 @@ mod tests {
         match player
             .get_variable(
                 handle,
+                "menu.inner.playerList.clipEntry1.playerInfo.gamertag.htmlText",
+            )
+            .unwrap()
+        {
+            AsValue::String(s) => {
+                assert!(s.contains("$WillowBody"), "expected $WillowBody gamertag font, got {s}");
+                assert!(s.contains("SynthHero"), "expected SynthHero gamertag, got {s}");
+            }
+            other => panic!("expected playerList gamertag htmlText, got {other:?}"),
+        }
+        match player
+            .get_variable(
+                handle,
                 "menu.inner.playerList.clipEntry2.messagePrompt.inner.dispText.text",
             )
             .unwrap()
@@ -3990,6 +4190,18 @@ mod tests {
                 assert!(s.contains("Invite friend..."), "expected Invite friend... row, got {s}")
             }
             other => panic!("expected invite prompt text, got {other:?}"),
+        }
+        match player
+            .get_variable(
+                handle,
+                "menu.inner.playerList.clipEntry2.messagePrompt.inner.dispText.htmlText",
+            )
+            .unwrap()
+        {
+            AsValue::String(s) => {
+                assert!(s.contains("$WillowBody"), "expected $WillowBody prompt font, got {s}");
+            }
+            other => panic!("expected invite prompt htmlText, got {other:?}"),
         }
     }
 
@@ -5465,7 +5677,75 @@ mod tests {
             );
         }
 
-        // 5. Switch to Pause mode and verify focus highlight + 5 playerList rows!
+        // 5. Verify playerList row TextFields use full-charset `$WillowBody` (not 11-glyph subset)
+        //    and render crisp lit pixels for Maya, Zer0, and Krieg in Front-End mode!
+        let count_bright_text_pixels = |rgba: &[u8], x0: usize, x1: usize, y0: usize, y1: usize| -> usize {
+            let mut n = 0usize;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let off = (y * (w as usize) + x) * 4;
+                    let (r, g, b, a) = (rgba[off], rgba[off + 1], rgba[off + 2], rgba[off + 3]);
+                    if a > 120 && r > 180 && g > 180 && b > 180 {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        };
+        let assert_tf_font = |player: &mut RuffleMoviePlayer, path: &str, expected_font: &str| {
+            let fmt = player
+                .invoke(handle, &format!("{path}.getTextFormat"), &[])
+                .expect("getTextFormat");
+            match fmt {
+                AsValue::Record(map) => {
+                    assert_eq!(
+                        map.get("font"),
+                        Some(&AsValue::String(expected_font.to_string())),
+                        "{path} must use font {expected_font:?}, got {:?}",
+                        map.get("font")
+                    );
+                }
+                other => panic!("expected TextFormat record for {path}, got {other:?}"),
+            }
+        };
+
+        fe.page = FrontEndPage::SelectCharacter;
+        for (class_idx, expected_name, min_gamertag_px, min_prompt_px) in [
+            (0usize, "Maya (Siren)", 220usize, 500usize),
+            (3usize, "Zer0 (Assassin)", 250usize, 500usize),
+            (5usize, "Krieg (Psycho)", 220usize, 600usize),
+        ] {
+            fe.selected_index = class_idx;
+            sync_and_settle(&mut driver, &mut player, &fe);
+            assert_tf_font(
+                &mut player,
+                "menu.inner.playerList.clipEntry1.playerInfo.gamertag",
+                "$WillowBody",
+            );
+            assert_tf_font(
+                &mut player,
+                "menu.inner.playerList.clipEntry2.messagePrompt.inner.dispText",
+                "$WillowBody",
+            );
+            let tex = player.render_to_texture(handle).expect("render_to_texture");
+            let rgba = readback_tex(&tex);
+            let gt_px = count_bright_text_pixels(&rgba, 900, 1120, 95, 128);
+            let pr_px = count_bright_text_pixels(&rgba, 900, 1180, 132, 168);
+            println!(
+                "PLAYERLIST FONT PIXEL CHECK [{expected_name}]: gamertag_px={gt_px} prompt_px={pr_px}"
+            );
+            assert!(
+                gt_px >= min_gamertag_px,
+                "{expected_name} gamertag must render full glyphs (>= {min_gamertag_px} bright px), got {gt_px}"
+            );
+            assert!(
+                pr_px >= min_prompt_px,
+                "{expected_name} prompt row must render full glyphs (>= {min_prompt_px} bright px), got {pr_px}"
+            );
+        }
+
+        // 6. Switch to Pause mode and verify focus highlight, `"SAVE & QUIT"` label, and full-glyph
+        //    `$WillowBody` rendering across all 5 playerList rows!
         let mut pause = PauseMenuState::bl2_default()
             .with_active_mission("Synth Objective")
             .with_player("SynthHero", 8)
@@ -5487,6 +5767,44 @@ mod tests {
                 .unwrap(),
             AsValue::String("over".to_string())
         );
+        assert_eq!(
+            player
+                .get_variable(handle, "menu.inner.list.renderers.4.inner.textField.text")
+                .unwrap(),
+            AsValue::String("SAVE & QUIT".to_string()),
+            "Pause menu quit entry must render as SAVE & QUIT"
+        );
+        assert_tf_font(
+            &mut player,
+            "menu.inner.playerList.clipEntry1.playerInfo.gamertag",
+            "$WillowBody",
+        );
+        for row in 2..=4 {
+            assert_tf_font(
+                &mut player,
+                &format!("menu.inner.playerList.clipEntry{row}.messagePrompt.inner.dispText"),
+                "$WillowBody",
+            );
+        }
+        let pause_tex = player.render_to_texture(handle).expect("render_to_texture");
+        let pause_rgba = readback_tex(&pause_tex);
+        let pause_gt_px = count_bright_text_pixels(&pause_rgba, 900, 1120, 95, 128);
+        let pause_r2_px = count_bright_text_pixels(&pause_rgba, 900, 1180, 132, 168);
+        let pause_r3_px = count_bright_text_pixels(&pause_rgba, 900, 1180, 168, 204);
+        let pause_r4_px = count_bright_text_pixels(&pause_rgba, 900, 1180, 204, 240);
+        println!(
+            "PAUSE PLAYERLIST FONT PIXEL CHECK: gamertag={pause_gt_px} r2={pause_r2_px} r3={pause_r3_px} r4={pause_r4_px}"
+        );
+        assert!(
+            pause_gt_px >= 180,
+            "Pause gamertag 'SynthHero' must render full glyphs (>= 180 bright px), got {pause_gt_px}"
+        );
+        for (row, px) in [(2, pause_r2_px), (3, pause_r3_px), (4, pause_r4_px)] {
+            assert!(
+                px >= 280,
+                "Pause invite row {row} ('Invite friend...') must render full glyphs (>= 280 bright px), got {px}"
+            );
+        }
 
         assert!(
             errors.lock().unwrap().is_empty(),
