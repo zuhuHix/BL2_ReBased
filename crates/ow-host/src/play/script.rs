@@ -312,18 +312,28 @@ impl PlayScript {
     /// [`parse_play_script`] (lane WG2; **UNVERIFIED** host format).
     pub fn to_script_text(&self) -> String {
         let mut out = String::new();
+        const MAX_REPEAT_TOKENS: u32 = 64;
         for (idx, seg) in self.segments.iter().enumerate() {
             let act = self.actions_for(idx);
-            let name_suffix = if seg.name.is_empty() {
+            let clean_name: String = seg
+                .name
+                .chars()
+                .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+                .collect();
+            let clean_name = clean_name.trim();
+            let name_suffix = if clean_name.is_empty() {
                 String::new()
             } else {
-                format!(" {}", seg.name)
+                format!(" {clean_name}")
             };
 
             let secs = fmt_f(seg.seconds, 6);
+            let has_motion =
+                seg.forward != 0.0 || seg.strafe != 0.0 || seg.yaw_per_tick != 0 || seg.jump || seg.fire;
 
-            // Parameterized directive-only segments serialize via their dedicated shorthand directives.
-            if let Some(vtab) = act.vendor_tab {
+            // Parameterized directive-only segments serialize via their dedicated shorthand directives
+            // only when no movement/fire/jump is present so combined directives are never silently dropped.
+            if !has_motion && let Some(vtab) = act.vendor_tab {
                 let tab_name = match vtab {
                     VendorMovieTab::Buy => "buy",
                     VendorMovieTab::BuyBack => "buyback",
@@ -332,7 +342,7 @@ impl PlayScript {
                 out.push_str(&format!("vendor_tab {tab_name} {secs}{name_suffix}\n"));
                 continue;
             }
-            if let Some(stab) = act.status_tab {
+            if !has_motion && let Some(stab) = act.status_tab {
                 let tab_name = match stab {
                     StatusMenuTab::MissionLog => "mission",
                     StatusMenuTab::Map => "map",
@@ -343,18 +353,18 @@ impl PlayScript {
                 out.push_str(&format!("status_tab {tab_name} {secs}{name_suffix}\n"));
                 continue;
             }
-            if let Some(tree) = act.skill_tree {
+            if !has_motion && let Some(tree) = act.skill_tree {
                 out.push_str(&format!("skill_tree {tree} {secs}{name_suffix}\n"));
                 continue;
             }
-            if act.skill_cursor != 0 {
+            if !has_motion && act.skill_cursor != 0 {
                 out.push_str(&format!(
                     "skill_cursor {} {secs}{name_suffix}\n",
                     act.skill_cursor
                 ));
                 continue;
             }
-            if let Some(class) = act.select_class {
+            if !has_motion && let Some(class) = act.select_class {
                 let cls_name = match class {
                     VaultHunterClass::Siren => "maya",
                     VaultHunterClass::Commando => "axton",
@@ -366,7 +376,7 @@ impl PlayScript {
                 out.push_str(&format!("select_class {cls_name} {secs}{name_suffix}\n"));
                 continue;
             }
-            if act.inv_orbit_yaw_deg != 0 || act.inv_orbit_pitch_deg != 0 {
+            if !has_motion && (act.inv_orbit_yaw_deg != 0 || act.inv_orbit_pitch_deg != 0) {
                 out.push_str(&format!(
                     "inv_orbit {} {} {secs}{name_suffix}\n",
                     act.inv_orbit_yaw_deg, act.inv_orbit_pitch_deg
@@ -406,11 +416,11 @@ impl PlayScript {
                 tokens.push("inv_compare");
             }
             if act.inv_nav < 0 {
-                for _ in 0..act.inv_nav.unsigned_abs() {
+                for _ in 0..act.inv_nav.unsigned_abs().min(MAX_REPEAT_TOKENS) {
                     tokens.push("inv_up");
                 }
             } else if act.inv_nav > 0 {
-                for _ in 0..act.inv_nav.unsigned_abs() {
+                for _ in 0..act.inv_nav.unsigned_abs().min(MAX_REPEAT_TOKENS) {
                     tokens.push("inv_down");
                 }
             }
@@ -420,9 +430,12 @@ impl PlayScript {
                 tokens.push("inv_right");
             }
             if act.inv_sort > 0 {
-                for _ in 0..act.inv_sort.unsigned_abs() {
+                for _ in 0..act.inv_sort.unsigned_abs().min(MAX_REPEAT_TOKENS) {
                     tokens.push("inv_sort");
                 }
+            }
+            if act.inv_orbit_yaw_deg != 0 || act.inv_orbit_pitch_deg != 0 {
+                tokens.push("inv_orbit");
             }
             if act.inv_equip {
                 tokens.push("inv_equip");

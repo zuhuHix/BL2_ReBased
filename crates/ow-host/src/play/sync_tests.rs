@@ -3454,3 +3454,104 @@ fn play_world_interactive_vertical_slice_gate_passes_14_of_14_links() {
     let decoded = PlayerSaveGame::decode_host_session(&encoded).expect("OWSV v1 decode");
     assert_eq!(decoded, exported);
 }
+
+#[test]
+fn play_world_idle_and_negative_guards_do_not_falsely_pass_slice_links() {
+    use crate::fast_travel_station::{
+        FastTravelStationsState, PlacedTravelStation, StationExitPoint, TravelStationKind,
+    };
+    use crate::interact::{LootContainerKind, LootContainerPlacement, LootContainerRegistry};
+    use crate::pause_movie::FrontEndMenuState;
+    use crate::sanctuary_slice::{
+        PlaySliceGateObserver, PlaySliceLink, SanctuaryFireMissionState,
+        SanctuaryRangeCombatState,
+    };
+    use crate::sim::Snapshot;
+
+    // 1. Idle PlayWorld with FastTravelStation, mission, and container must pass ONLY L1 (not L2..=L14).
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let containers = LootContainerRegistry::from_placements([LootContainerPlacement {
+        object_path: "Synth.Container_Idle".to_string(),
+        kind: LootContainerKind::CardboardBox,
+        pos: [120.0, 0.0, 0.0],
+        yaw_rad: 0.0,
+    }]);
+    let station = PlacedTravelStation::synthetic(
+        "Synth.FastTravel_Idle",
+        TravelStationKind::FastTravel,
+        [240.0, 0.0, 0.0],
+        rot_zero(),
+        vec![StationExitPoint {
+            path: "Synth.Exit_0".to_string(),
+            location: [200.0, 0.0, 82.0],
+            rotation: rot_zero(),
+            yaw_deg: 0.0,
+        }],
+    )
+    .expect("synthetic FastTravelStation");
+    let fast_travel = FastTravelStationsState::from_stations(vec![station]);
+    let idle_script = crate::play::script::parse_play_script("0.25 0 0 0 0 idle_wait\n")
+        .expect("parse idle script");
+    let mut sim = PlayWorld::new(
+        flat_arena(),
+        maya_mover([0.0, 0.0, 82.0], rot_zero()),
+        None,
+        Rc::clone(&stats),
+    )
+    .with_map_name("Sanctuary")
+    .with_sanctuary_mission(SanctuaryFireMissionState::from_definition(None))
+    .with_sanctuary_range(SanctuaryRangeCombatState::empty())
+    .with_loot_containers(containers)
+    .with_fast_travel_stations(fast_travel)
+    .with_play_script(idle_script);
+
+    let mut observer = PlaySliceGateObserver::new();
+    for _ in 0..20 {
+        let snap = sim.step(&[], FRAME_60).unwrap();
+        observer.observe_step(&sim, &snap);
+        if snap.finished {
+            break;
+        }
+    }
+    let idle_report = observer.finish();
+    assert!(idle_report.outcome(PlaySliceLink::L1SpawnMaya).unwrap().passed);
+    assert_eq!(
+        idle_report.passed_count(),
+        1,
+        "idle wait world must pass ONLY L1, got:\n{}",
+        idle_report.format_summary()
+    );
+
+    // 2. Front-end menu effective FOV must NOT pass L3, and Alive Fast-Travel tunnel must NOT pass L13.
+    let mut neg_obs = PlaySliceGateObserver::new();
+    let mut snap = Snapshot::default();
+    snap.view = Some(crate::sim::ViewPose {
+        eye: [0.0, 0.0, 152.0],
+        rotation: rot_zero(),
+        fly: false,
+    });
+    snap.front_end_menu = Some(FrontEndMenuState::new(false));
+    snap.effective_fov_deg = Some(90.0);
+    snap.down_phase = crate::down::DownPhase::Alive;
+    snap.down_post_process.new_u_tunnel_alpha = 0.85;
+    neg_obs.observe_snapshot(&snap);
+    assert!(!neg_obs.is_passed(PlaySliceLink::L3AimAndAds));
+    assert!(!neg_obs.is_passed(PlaySliceLink::L13NewURespawn));
+
+    // 3. Passing L2 then falling below the fall floor must revoke L2.
+    let mut walk_snap = Snapshot::default();
+    walk_snap.view = Some(crate::sim::ViewPose {
+        eye: [50.0, 0.0, 152.0],
+        rotation: rot_zero(),
+        fly: false,
+    });
+    neg_obs.observe_snapshot(&walk_snap);
+    assert!(neg_obs.is_passed(PlaySliceLink::L2WalkAndCollide));
+    walk_snap.view = Some(crate::sim::ViewPose {
+        eye: [50.0, 0.0, -60_000.0],
+        rotation: rot_zero(),
+        fly: false,
+    });
+    neg_obs.observe_snapshot(&walk_snap);
+    assert!(!neg_obs.is_passed(PlaySliceLink::L2WalkAndCollide));
+}

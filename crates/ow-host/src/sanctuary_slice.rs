@@ -4606,6 +4606,9 @@ pub struct PlaySliceGateObserver {
     saw_fast_travel_station: bool,
     saw_fast_travel_menu_open: bool,
     saw_valid_save_roundtrip: bool,
+    last_save_summary: Option<String>,
+    saw_fall_through: bool,
+    last_snapshot_fly: bool,
     last_down_phase: DownPhase,
 }
 
@@ -4636,6 +4639,9 @@ impl PlaySliceGateObserver {
             saw_fast_travel_station: false,
             saw_fast_travel_menu_open: false,
             saw_valid_save_roundtrip: false,
+            last_save_summary: None,
+            saw_fall_through: false,
+            last_snapshot_fly: false,
             last_down_phase: DownPhase::Alive,
         }
     }
@@ -4709,6 +4715,9 @@ impl PlaySliceGateObserver {
     }
 
     fn update_l14_save_and_fast_travel(&mut self, save_detail: Option<&str>) {
+        if let Some(s) = save_detail {
+            self.last_save_summary = Some(s.to_string());
+        }
         if self.saw_valid_save_roundtrip
             && (self.saw_fast_travel_station || self.saw_fast_travel_menu_open)
         {
@@ -4717,7 +4726,7 @@ impl PlaySliceGateObserver {
             } else {
                 "Fast Travel station registered"
             };
-            let detail = match save_detail {
+            let detail = match self.last_save_summary.as_deref() {
                 Some(s) => format!("{s}; {ft_desc}"),
                 None => format!("OWSV v{HOST_SESSION_VERSION} save round-trip ok; {ft_desc}"),
             };
@@ -4729,56 +4738,66 @@ impl PlaySliceGateObserver {
         }
     }
 
+    fn record_fall_through(&mut self) {
+        self.saw_fall_through = true;
+        self.outcomes[PlaySliceLink::L2WalkAndCollide.index()] = None;
+    }
+
     /// Observes one simulation [`Snapshot`] across all snapshot-visible vertical-slice links.
     pub fn observe_snapshot(&mut self, snap: &Snapshot) {
         self.observed_steps = self.observed_steps.saturating_add(1);
 
-        // L1 Spawn Maya & L2 Walk and Collide (strictly non-fly finite view poses).
-        if let Some(view) = snap.view
-            && !view.fly
-            && all_finite_v3_f32(view.eye)
-            && f64::from(view.eye[2]) > PLAY_SLICE_FALL_FLOOR_Z_UU
-        {
-            let eye = [
-                f64::from(view.eye[0]),
-                f64::from(view.eye[1]),
-                f64::from(view.eye[2]),
-            ];
-            if let Some(start) = self.initial_eye {
-                let dx = eye[0] - start[0];
-                let dy = eye[1] - start[1];
-                let sq = dx * dx + dy * dy;
-                if sq.is_finite() {
-                    let dist = sqrt_f64(sq);
-                    if dist >= PLAY_SLICE_WALK_MIN_DISPLACEMENT_UU {
+        // L1 Spawn Maya & L2 Walk and Collide (strictly non-fly finite view poses; fall-through revokes L2).
+        if let Some(view) = snap.view {
+            self.last_snapshot_fly = view.fly;
+            if !view.fly {
+                if !all_finite_v3_f32(view.eye) || f64::from(view.eye[2]) <= PLAY_SLICE_FALL_FLOOR_Z_UU {
+                    self.record_fall_through();
+                } else {
+                    let eye = [
+                        f64::from(view.eye[0]),
+                        f64::from(view.eye[1]),
+                        f64::from(view.eye[2]),
+                    ];
+                    if let Some(start) = self.initial_eye {
+                        let dx = eye[0] - start[0];
+                        let dy = eye[1] - start[1];
+                        let sq = dx * dx + dy * dy;
+                        if sq.is_finite() && !self.saw_fall_through {
+                            let dist = sqrt_f64(sq);
+                            if dist >= PLAY_SLICE_WALK_MIN_DISPLACEMENT_UU {
+                                self.mark_passed(
+                                    PlaySliceLink::L2WalkAndCollide,
+                                    format!(
+                                        "walked {} uu with finite grounded view Z={}",
+                                        fmt_f(dist, 1),
+                                        fmt_f(eye[2], 1)
+                                    ),
+                                );
+                            }
+                        }
+                    } else {
+                        self.initial_eye = Some(eye);
                         self.mark_passed(
-                            PlaySliceLink::L2WalkAndCollide,
+                            PlaySliceLink::L1SpawnMaya,
                             format!(
-                                "walked {} uu with finite grounded view Z={}",
-                                fmt_f(dist, 1),
+                                "spawned playable Maya view at [{}, {}, {}]",
+                                fmt_f(eye[0], 1),
+                                fmt_f(eye[1], 1),
                                 fmt_f(eye[2], 1)
                             ),
                         );
                     }
                 }
-            } else {
-                self.initial_eye = Some(eye);
-                self.mark_passed(
-                    PlaySliceLink::L1SpawnMaya,
-                    format!(
-                        "spawned playable Maya view at [{}, {}, {}]",
-                        fmt_f(eye[0], 1),
-                        fmt_f(eye[1], 1),
-                        fmt_f(eye[2], 1)
-                    ),
-                );
             }
         }
 
-        // L3 Aim and ADS.
-        let ads_active = snap
-            .effective_fov_deg
-            .is_some_and(|fov| fov.is_finite() && fov > 0.0)
+        // L3 Aim and ADS (ignore Front-End Main Menu stage camera FOV).
+        let gameplay_fov_active = snap.front_end_menu.is_none()
+            && snap
+                .effective_fov_deg
+                .is_some_and(|fov| fov.is_finite() && fov > 0.0);
+        let ads_active = gameplay_fov_active
             || (snap.combat_viewmodel_pose.ads_blend.is_finite()
                 && snap.combat_viewmodel_pose.ads_blend > 0.05)
             || snap.hide_hip_crosshair
@@ -4987,8 +5006,6 @@ impl PlaySliceGateObserver {
         self.update_l12_second_wind_or_bleed_out();
 
         if phase == DownPhase::Respawning
-            || (snap.down_post_process.new_u_tunnel_alpha.is_finite()
-                && snap.down_post_process.new_u_tunnel_alpha > 0.0)
             || snap.extra_audio_cues.contains(&PlayAudioCue::RespawnWarp)
         {
             self.saw_respawn_sequence = true;
@@ -5007,14 +5024,16 @@ impl PlaySliceGateObserver {
     /// loot containers/world, loadout, vendors, mission stage, down/respawn runtime, Fast Travel
     /// stations/menu, and in-memory OWSV v1 save round-trip readiness).
     pub fn observe_play_world(&mut self, sim: &PlayWorld) {
-        // L1 & L2 via live Mover coordinates.
-        let loc = sim.mover().location;
-        if all_finite_v3(loc) && loc[2] > PLAY_SLICE_FALL_FLOOR_Z_UU {
-            if let Some(start) = self.initial_mover_loc {
+        // L1 & L2 via live Mover coordinates (skipped during fly camera; fall-through revokes L2).
+        if !self.last_snapshot_fly {
+            let loc = sim.mover().location;
+            if !all_finite_v3(loc) || loc[2] <= PLAY_SLICE_FALL_FLOOR_Z_UU {
+                self.record_fall_through();
+            } else if let Some(start) = self.initial_mover_loc {
                 let dx = loc[0] - start[0];
                 let dy = loc[1] - start[1];
                 let sq = dx * dx + dy * dy;
-                if sq.is_finite() {
+                if sq.is_finite() && !self.saw_fall_through {
                     let dist = sqrt_f64(sq);
                     if dist >= PLAY_SLICE_WALK_MIN_DISPLACEMENT_UU {
                         self.mark_passed(
@@ -5160,22 +5179,19 @@ impl PlaySliceGateObserver {
             self.set_detail_passed(PlaySliceLink::L13NewURespawn, detail);
         }
 
-        // L14 Save (OWSV v1 encode/decode round-trip) & Fast Travel readiness.
+        // L14 Save (OWSV v1 encode/decode round-trip) & interactive Fast Travel menu readiness.
+        // Require the Fast Travel menu to actually open before validating the host save round-trip
+        // so an idle world with a static station cannot rubber-stamp L14 on tick 1.
         if !sim.fast_travel_stations().stations().is_empty() {
             self.saw_fast_travel_station = true;
         }
         if sim.fast_travel_menu().open {
             self.saw_fast_travel_menu_open = true;
         }
-        if !self.saw_valid_save_roundtrip
-            && (self.saw_fast_travel_station || self.saw_fast_travel_menu_open)
-        {
+        if !self.saw_valid_save_roundtrip && self.saw_fast_travel_menu_open {
             let save = sim.export_host_save(0, "Sanctuary");
-            self.observe_save_and_fast_travel_ready(
-                &save,
-                self.saw_fast_travel_station || self.saw_fast_travel_menu_open,
-            );
-        } else {
+            self.observe_save_and_fast_travel_ready(&save, true);
+        } else if self.saw_valid_save_roundtrip {
             self.update_l14_save_and_fast_travel(None);
         }
     }
