@@ -19,6 +19,8 @@
 
 use std::borrow::Cow;
 
+use ow_core::fmt::fmt_f;
+
 use crate::inventory_movie::StatusMenuTab;
 use crate::movement::walk::Segment;
 use crate::pause_movie::VaultHunterClass;
@@ -236,6 +238,45 @@ impl SegmentActions {
     }
 }
 
+/// Deterministic 14-link Sanctuary Phase 4 vertical-slice `--play-script` preset text
+/// (lane WG2, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host check).
+///
+/// Uses only existing `PlayScript` / [`SegmentActions`] directives to exercise:
+/// spawn settle, grounded walk, Sanctuary Fire Mission accept/range, ADS + fire, Phaselock cast,
+/// target kill + mission turn-in, interactive container opening, weapon slot/inventory equip,
+/// vending machine interaction, FFYL, Second Wind + bleed-out, New-U respawn, and Fast Travel
+/// station readiness.
+pub const SANCTUARY_VERTICAL_SLICE_14_LINKS_SCRIPT: &str = "\
+# Lane WG2: Deterministic 14-link interactive Sanctuary Phase 4 vertical-slice preset (UNVERIFIED)
+wait 0.15 l1_spawn_maya
+0.35 1 0 0 0 l2_walk_and_collide
+mission_accept 0.05 l9_mission_accept
+mission_go_range 0.05 l9_mission_enter_range
+ads_on 0.15 l3_aim_and_ads
+fire 0.15 l4_fight_fire
+ads_off 0.05 l3_ads_release
+phaselock 0.10 l5_phaselock_cast
+mission_kill_target 0.10 l4_fight_kill_target
+mission_turn_in 0.10 l10_mission_complete
+open_chest 0.10 l6_loot_open_container
+slot 2 0.05 l7_equip_slot2
+inventory 0.05 l7_inventory_open
+inv_right 0.05 l7_inventory_backpack
+inv_equip 0.05 l7_inventory_equip_stage
+inv_equip 0.05 l7_inventory_equip_confirm
+inventory 0.05 l7_inventory_close
+vendor_open 0.10 l8_vendor_open
+vendor_tab buy 0.05 l8_vendor_buy_tab
+interact 0.05 l8_vendor_transact
+force_down 0.10 l11_enter_ffyl
+second_wind 0.15 l12_second_wind
+force_down 0.10 l12_ffyl_bleed_out
+give_up 0.05 l12_give_up
+wait 2.60 l13_new_u_respawn
+face_fast_travel 0.05 l14_face_fast_travel
+fast_travel_open 0.10 l14_fast_travel_open
+";
+
 /// Parsed play script: standard movement/fire [`Segment`]s paired 1-to-1 with [`SegmentActions`].
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -251,6 +292,13 @@ impl PlayScript {
         Self { segments, actions }
     }
 
+    /// Builds the deterministic 14-link Sanctuary Phase 4 vertical-slice [`PlayScript`] preset
+    /// (lane WG2, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host check).
+    pub fn sanctuary_vertical_slice_14_links() -> Self {
+        parse_play_script(SANCTUARY_VERTICAL_SLICE_14_LINKS_SCRIPT)
+            .expect("built-in SANCTUARY_VERTICAL_SLICE_14_LINKS_SCRIPT must parse cleanly")
+    }
+
     pub fn push(&mut self, segment: Segment, action: SegmentActions) {
         self.segments.push(segment);
         self.actions.push(action);
@@ -258,6 +306,228 @@ impl PlayScript {
 
     pub fn actions_for(&self, segment: usize) -> SegmentActions {
         self.actions.get(segment).copied().unwrap_or_default()
+    }
+
+    /// Serializes this [`PlayScript`] into canonical `--play-script` text that round-trips through
+    /// [`parse_play_script`] (lane WG2; **UNVERIFIED** host format).
+    pub fn to_script_text(&self) -> String {
+        let mut out = String::new();
+        for (idx, seg) in self.segments.iter().enumerate() {
+            let act = self.actions_for(idx);
+            let name_suffix = if seg.name.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", seg.name)
+            };
+
+            let secs = fmt_f(seg.seconds, 6);
+
+            // Parameterized directive-only segments serialize via their dedicated shorthand directives.
+            if let Some(vtab) = act.vendor_tab {
+                let tab_name = match vtab {
+                    VendorMovieTab::Buy => "buy",
+                    VendorMovieTab::BuyBack => "buyback",
+                    VendorMovieTab::Sell => "sell",
+                };
+                out.push_str(&format!("vendor_tab {tab_name} {secs}{name_suffix}\n"));
+                continue;
+            }
+            if let Some(stab) = act.status_tab {
+                let tab_name = match stab {
+                    StatusMenuTab::MissionLog => "mission",
+                    StatusMenuTab::Map => "map",
+                    StatusMenuTab::Inventory => "inventory",
+                    StatusMenuTab::Skills => "skills",
+                    StatusMenuTab::BadassRank => "badass",
+                };
+                out.push_str(&format!("status_tab {tab_name} {secs}{name_suffix}\n"));
+                continue;
+            }
+            if let Some(tree) = act.skill_tree {
+                out.push_str(&format!("skill_tree {tree} {secs}{name_suffix}\n"));
+                continue;
+            }
+            if act.skill_cursor != 0 {
+                out.push_str(&format!(
+                    "skill_cursor {} {secs}{name_suffix}\n",
+                    act.skill_cursor
+                ));
+                continue;
+            }
+            if let Some(class) = act.select_class {
+                let cls_name = match class {
+                    VaultHunterClass::Siren => "maya",
+                    VaultHunterClass::Commando => "axton",
+                    VaultHunterClass::Gunzerker => "salvador",
+                    VaultHunterClass::Assassin => "zero",
+                    VaultHunterClass::Mechromancer => "gaige",
+                    VaultHunterClass::Psycho => "krieg",
+                };
+                out.push_str(&format!("select_class {cls_name} {secs}{name_suffix}\n"));
+                continue;
+            }
+            if act.inv_orbit_yaw_deg != 0 || act.inv_orbit_pitch_deg != 0 {
+                out.push_str(&format!(
+                    "inv_orbit {} {} {secs}{name_suffix}\n",
+                    act.inv_orbit_yaw_deg, act.inv_orbit_pitch_deg
+                ));
+                continue;
+            }
+
+            let mut tokens: Vec<&'static str> = Vec::new();
+            if seg.jump {
+                tokens.push("jump");
+            }
+            if seg.fire {
+                tokens.push("fire");
+            }
+            if act.interact {
+                tokens.push("interact");
+            }
+            if act.reload {
+                tokens.push("reload");
+            }
+            if act.phaselock {
+                tokens.push("phaselock");
+            }
+            if let Some(slot) = act.slot_select {
+                match slot {
+                    1 => tokens.push("slot1"),
+                    2 => tokens.push("slot2"),
+                    3 => tokens.push("slot3"),
+                    4 => tokens.push("slot4"),
+                    _ => {}
+                }
+            }
+            if act.inventory_toggle {
+                tokens.push("inventory");
+            }
+            if act.inv_compare {
+                tokens.push("inv_compare");
+            }
+            if act.inv_nav < 0 {
+                for _ in 0..act.inv_nav.unsigned_abs() {
+                    tokens.push("inv_up");
+                }
+            } else if act.inv_nav > 0 {
+                for _ in 0..act.inv_nav.unsigned_abs() {
+                    tokens.push("inv_down");
+                }
+            }
+            if act.inv_panel_dir < 0 {
+                tokens.push("inv_left");
+            } else if act.inv_panel_dir > 0 {
+                tokens.push("inv_right");
+            }
+            if act.inv_sort > 0 {
+                for _ in 0..act.inv_sort.unsigned_abs() {
+                    tokens.push("inv_sort");
+                }
+            }
+            if act.inv_equip {
+                tokens.push("inv_equip");
+            }
+            if act.inv_inspect {
+                tokens.push("inv_inspect");
+            }
+            if act.inv_unequip {
+                tokens.push("inv_unequip");
+            }
+            if act.skill_spend {
+                tokens.push("skill_spend");
+            }
+            if act.skill_respec {
+                tokens.push("skill_respec");
+            }
+            if act.skill_overview {
+                tokens.push("skill_overview");
+            }
+            if act.mission_accept {
+                tokens.push("mission_accept");
+            }
+            if act.mission_go_range {
+                tokens.push("mission_go_range");
+            }
+            if act.mission_kill_target {
+                tokens.push("mission_kill_target");
+            }
+            if act.mission_turn_in {
+                tokens.push("mission_turn_in");
+            }
+            if act.force_down {
+                tokens.push("force_down");
+            }
+            if act.second_wind {
+                tokens.push("second_wind");
+            }
+            if act.spawn_range_targets {
+                tokens.push("spawn_range_targets");
+            }
+            if act.give_up {
+                tokens.push("give_up");
+            }
+            if act.vendor_open {
+                tokens.push("vendor_open");
+            }
+            if act.vendor_open_weapons {
+                tokens.push("vendor_open_weapons");
+            }
+            if act.vendor_open_health {
+                tokens.push("vendor_open_health");
+            }
+            if act.pause_toggle {
+                tokens.push("pause");
+            }
+            if act.face_fast_travel {
+                tokens.push("face_fast_travel");
+            }
+            if act.face_vendor {
+                tokens.push("face_vendor");
+            }
+            if act.fast_travel_open {
+                tokens.push("fast_travel_open");
+            }
+            if act.force_rerez {
+                tokens.push("force_rerez");
+            }
+            if act.force_respawn_notice {
+                tokens.push("force_respawn_notice");
+            }
+            if act.front_end_open {
+                tokens.push("front_end_open");
+            }
+            if act.grenade {
+                tokens.push("grenade");
+            }
+            if act.melee {
+                tokens.push("melee");
+            }
+            if act.ads_on {
+                tokens.push("ads_on");
+            }
+            if act.ads_off {
+                tokens.push("ads_off");
+            }
+            if act.open_chest {
+                tokens.push("open_chest");
+            }
+            if act.spawn_encounters {
+                tokens.push("spawn_encounters");
+            }
+
+            let action_col = if tokens.is_empty() {
+                "0".to_string()
+            } else {
+                tokens.join(",")
+            };
+            out.push_str(&format!(
+                "{secs} {} {} {action_col} {}{name_suffix}\n",
+                fmt_f(seg.forward, 6),
+                fmt_f(seg.strafe, 6),
+                seg.yaw_per_tick
+            ));
+        }
+        out
     }
 }
 
@@ -1231,5 +1501,53 @@ second_wind 0.05 recover
         // Reject negative durations on new directives.
         assert!(parse_play_script("force_down -0.5").is_err());
         assert!(parse_play_script("mission_accept -1.0").is_err());
+    }
+
+    #[test]
+    fn sanctuary_vertical_slice_14_links_preset_is_deterministic_and_round_trips() {
+        let preset = PlayScript::sanctuary_vertical_slice_14_links();
+        let again = PlayScript::sanctuary_vertical_slice_14_links();
+        assert_eq!(preset, again, "14-link preset must be strictly deterministic");
+        assert_eq!(preset.segments.len(), 27);
+        assert_eq!(preset.segments.len(), preset.actions.len());
+        assert!(preset.segments.iter().all(|s| s.seconds.is_finite() && s.seconds > 0.0));
+
+        // Verify key directives covering all 14 vertical-slice links are present.
+        assert!(preset.segments.iter().any(|s| s.forward > 0.0));
+        assert!(preset.actions.iter().any(|a| a.ads_on));
+        assert!(preset.actions.iter().any(|a| a.ads_off));
+        assert!(preset.segments.iter().any(|s| s.fire));
+        assert!(preset.actions.iter().any(|a| a.phaselock));
+        assert!(preset.actions.iter().any(|a| a.open_chest));
+        assert!(preset.actions.iter().any(|a| a.slot_select == Some(2)));
+        assert!(preset.actions.iter().any(|a| a.inv_equip));
+        assert!(preset.actions.iter().any(|a| a.vendor_open));
+        assert!(preset.actions.iter().any(|a| a.vendor_tab == Some(VendorMovieTab::Buy)));
+        assert!(preset.actions.iter().any(|a| a.mission_accept));
+        assert!(preset.actions.iter().any(|a| a.mission_go_range));
+        assert!(preset.actions.iter().any(|a| a.mission_kill_target));
+        assert!(preset.actions.iter().any(|a| a.mission_turn_in));
+        assert!(preset.actions.iter().any(|a| a.force_down));
+        assert!(preset.actions.iter().any(|a| a.second_wind));
+        assert!(preset.actions.iter().any(|a| a.give_up));
+        assert!(preset.actions.iter().any(|a| a.face_fast_travel));
+        assert!(preset.actions.iter().any(|a| a.fast_travel_open));
+
+        // Serialize back to text and verify exact lossless parse round-trip!
+        let serialized = preset.to_script_text();
+        assert!(!serialized.trim().is_empty());
+        let reparsed = parse_play_script(&serialized)
+            .expect("serialized 14-link preset must parse back cleanly");
+        assert_eq!(reparsed.segments.len(), preset.segments.len());
+        assert_eq!(reparsed.actions, preset.actions);
+        for (orig, rt) in preset.segments.iter().zip(reparsed.segments.iter()) {
+            assert_eq!(orig.name, rt.name);
+            assert!((orig.seconds - rt.seconds).abs() < 1e-6);
+            assert!((orig.forward - rt.forward).abs() < 1e-6);
+            assert!((orig.strafe - rt.strafe).abs() < 1e-6);
+            assert_eq!(orig.jump, rt.jump);
+            assert_eq!(orig.yaw_per_tick, rt.yaw_per_tick);
+            assert_eq!(orig.fire, rt.fire);
+        }
     }
 }

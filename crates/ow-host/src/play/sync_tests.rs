@@ -3203,3 +3203,254 @@ fn a3_direct_gameplay_step_handles_case_insensitive_missing_and_already_dead_tar
     assert_eq!(*vm_kills.borrow(), 1);
     assert_eq!(rep3.combat_kills, 0);
 }
+
+#[test]
+fn play_world_interactive_vertical_slice_gate_passes_14_of_14_links() {
+    use ow_assets::mission_log::{ExtractedMissionDef, ExtractedObjectiveDef};
+    use ow_save::model::PlayerSaveGame;
+
+    use crate::down::{HostPlayDownConfig, HostPlayDownRuntime};
+    use crate::fast_travel_station::{
+        FastTravelStationsState, PlacedTravelStation, StationExitPoint, TravelStationKind,
+    };
+    use crate::interact::{LootContainerKind, LootContainerPlacement, LootContainerRegistry};
+    use crate::inventory::InventoryState;
+    use crate::loadout::{GestaltParts, LoadoutSlot, PlayLoadout, WeaponFamily};
+    use crate::loot::LootWorldState;
+    use crate::sanctuary_slice::{
+        PlaySliceGateObserver, PlaySliceLink, SanctuaryFireMissionStage, SanctuaryFireMissionState,
+        SanctuaryRangeCombatState,
+    };
+    use crate::vendors::{
+        VendorCurrency, VendorItemKind, VendorMachine, VendorStockItem, VendorsState,
+    };
+
+    let synth_gun = |name: &str, maker: &str, fam: WeaponFamily, rarity: &str, val: i32| {
+        let mut ws = WeaponStats::new(36.0, 0.16, Some(1.0), Some(5000.0));
+        ws.clip_size = Some(18);
+        ws.initial_clip = Some(18);
+        ws.initial_total_ammo = Some(180);
+        let mut slot = LoadoutSlot::new(name, maker, fam, rarity, 8, ws, GestaltParts::default());
+        slot.monetary_value = val;
+        slot
+    };
+
+    // Synthetic 4-slot loadout + backpack replacement weapon (invented values only; AGENTS.md rule 9).
+    let loadout = PlayLoadout::new(vec![
+        synth_gun("Synth Pistol", "Vladof", WeaponFamily::Pistol, "Common", 50),
+        synth_gun("Synth SMG", "Dahl", WeaponFamily::Smg, "Uncommon", 75),
+        synth_gun("Synth Rifle", "Jakobs", WeaponFamily::AssaultRifle, "Uncommon", 90),
+        synth_gun("Synth Shotgun", "Tediore", WeaponFamily::Shotgun, "Rare", 110),
+    ]);
+    let inventory = InventoryState::with_starter_items(
+        8,
+        vec![synth_gun(
+            "Synth Reserve SMG",
+            "Maliwan",
+            WeaponFamily::Smg,
+            "Rare",
+            145,
+        )],
+    );
+
+    // Synthetic Sanctuary Fire Mission definition (zero game prose; AGENTS.md rule 1).
+    let mission_def = ExtractedMissionDef {
+        id: "SynthSlice.M_SanctuaryRangeDrill".to_string(),
+        name: "Synthetic Range Drill".to_string(),
+        summary: "Test live combat, Phaselock, loot, and turn-in at the synthetic range.".to_string(),
+        description: "Enter the firing lane, clear the target dummy, and report back.".to_string(),
+        teaser: Some("Synthetic firing-range drill.".to_string()),
+        turn_in_description: Some("Return to the range officer to collect the payout.".to_string()),
+        level: 8,
+        xp: 450,
+        credits: 225,
+        objectives: vec![
+            ExtractedObjectiveDef {
+                name: "GoToRange".to_string(),
+                progress_message: "Enter Synthetic Range".to_string(),
+                count: 1,
+                optional: false,
+            },
+            ExtractedObjectiveDef {
+                name: "KillDummy".to_string(),
+                progress_message: "Defeat Target Dummy".to_string(),
+                count: 1,
+                optional: false,
+            },
+        ],
+    };
+    let mission = SanctuaryFireMissionState::new(
+        Some(mission_def),
+        [100.0, 120.0, 82.0],
+        [520.0, 0.0, 82.0],
+        260.0,
+    );
+
+    // Synthetic interactive loot container & world loot state.
+    let containers = LootContainerRegistry::from_placements([LootContainerPlacement {
+        object_path: "SynthSanctuary.RedWeaponChest_0".to_string(),
+        kind: LootContainerKind::RedWeaponChest,
+        pos: [240.0, 50.0, 24.0],
+        yaw_rad: std::f32::consts::PI,
+    }]);
+    let loot_world = LootWorldState::empty();
+
+    // Synthetic vending machine stocked with affordable Pistol Ammo + synthetic weapon.
+    let vendor_machine = VendorMachine {
+        id: "SynthSanctuary.WeaponsVendor_0".to_string(),
+        point: "SynthSanctuary.WeaponsVendor_0".to_string(),
+        display_name: "Synth Munitions".to_string(),
+        kind: ow_mission::vendors::ShopKind::Weapons,
+        location: [180.0, -140.0, 0.0],
+        rotation: rot_zero(),
+        world_min: [140.0, -180.0, 0.0],
+        world_max: [220.0, -100.0, 120.0],
+        stock: vec![
+            VendorStockItem {
+                title: "Pistol Ammo Pack".to_string(),
+                subtitle: "54 rounds".to_string(),
+                rarity_name: "Common".to_string(),
+                rarity_color: [1.0, 1.0, 1.0],
+                item_level: 8,
+                monetary_value: 20,
+                price: 50,
+                currency: VendorCurrency::Credits,
+                featured: false,
+                infinite_stock: true,
+                sold_out: false,
+                kind: VendorItemKind::Ammo {
+                    family: WeaponFamily::Pistol,
+                    amount: 54,
+                },
+            },
+            VendorStockItem {
+                title: "Synth Vendor Pistol".to_string(),
+                subtitle: "Pistol".to_string(),
+                rarity_name: "Rare".to_string(),
+                rarity_color: [0.15, 0.45, 1.0],
+                item_level: 8,
+                monetary_value: 120,
+                price: 380,
+                currency: VendorCurrency::Credits,
+                featured: true,
+                infinite_stock: false,
+                sold_out: false,
+                kind: VendorItemKind::Weapon {
+                    slot: Box::new(synth_gun(
+                        "Synth Vendor Pistol",
+                        "Hyperion",
+                        WeaponFamily::Pistol,
+                        "Rare",
+                        120,
+                    )),
+                },
+            },
+        ],
+        restock_count: 0,
+    };
+    let vendors = VendorsState::from_machines(vec![vendor_machine], 20.0, 8, Vec::new());
+
+    // Synthetic Fast Travel & New-U Respawn station.
+    let station = PlacedTravelStation::synthetic(
+        "SynthSanctuary.FastTravelStation_0",
+        TravelStationKind::FastTravel,
+        [280.0, -240.0, 40.0],
+        Rotator::new(0, 32768, 0),
+        vec![
+            StationExitPoint {
+                path: "SynthSanctuary.ExitPoint_0".to_string(),
+                location: [40.0, -40.0, 82.0],
+                rotation: rot_zero(),
+                yaw_deg: 0.0,
+            },
+            StationExitPoint {
+                path: "SynthSanctuary.ExitPoint_1".to_string(),
+                location: [80.0, -40.0, 82.0],
+                rotation: rot_zero(),
+                yaw_deg: 0.0,
+            },
+        ],
+    )
+    .expect("synthetic FastTravelStation");
+    let fast_travel = FastTravelStationsState::from_stations(vec![station]);
+
+    // Deterministic HostPlayDownRuntime paced to complete inside the preset's New-U wait window.
+    let down_runtime = HostPlayDownRuntime::new(HostPlayDownConfig {
+        base_ffyl_duration_sec: 12.0,
+        bleed_out_anim_sec: 0.25,
+        respawn_hold_sec: 0.35,
+        rerez_duration_sec: 0.45,
+        respawn_station_location: [40.0, -40.0, 82.0],
+        respawn_station_rotation: rot_zero(),
+        ..HostPlayDownConfig::default()
+    });
+
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let mut sim = PlayWorld::new(
+        flat_arena(),
+        maya_mover([0.0, 0.0, 82.0], rot_zero()),
+        None,
+        Rc::clone(&stats),
+    )
+    .with_map_name("Sanctuary")
+    .with_loadout(loadout)
+    .with_inventory(inventory)
+    .with_sanctuary_mission(mission)
+    .with_sanctuary_range(SanctuaryRangeCombatState::empty())
+    .with_loot_containers(containers)
+    .with_loot(loot_world)
+    .with_vendors(vendors)
+    .with_money(1000)
+    .with_fast_travel_stations(fast_travel)
+    .with_host_down_runtime(down_runtime)
+    .with_play_script(PlayScript::sanctuary_vertical_slice_14_links());
+
+    let mut observer = PlaySliceGateObserver::new();
+    let mut finished = false;
+    for _ in 0..450 {
+        let snap = sim.step(&[], FRAME_60).unwrap();
+        observer.observe_step(&sim, &snap);
+        if snap.finished {
+            finished = true;
+            break;
+        }
+    }
+
+    assert!(finished, "14-link vertical-slice preset script must run to completion");
+
+    let report = observer.finish();
+    assert_eq!(report.total_count(), 14);
+    assert_eq!(
+        report.passed_count(),
+        14,
+        "expected 14/14 interactive vertical-slice links to pass:\n{}",
+        report.format_summary()
+    );
+    assert!(
+        report.all_passed(),
+        "expected all_passed() == true:\n{}",
+        report.format_summary()
+    );
+    assert!(report.failed_links().is_empty());
+
+    // Sanity-check key live PlayWorld outcomes beyond the report summary.
+    assert!(stats.borrow().combat_kills >= 1, "expected at least one enemy kill");
+    assert!(stats.borrow().phaselock_casts >= 1, "expected at least one Phaselock cast");
+    assert!(stats.borrow().respawns >= 1, "expected at least one New-U respawn");
+    assert_eq!(
+        sim.sanctuary_mission().map(SanctuaryFireMissionState::stage),
+        Some(SanctuaryFireMissionStage::Complete),
+        "Sanctuary Fire Mission must finish Complete"
+    );
+    assert!(sim.fast_travel_menu().open, "Fast Travel menu must be open at end of preset");
+    assert!(
+        report.outcome(PlaySliceLink::L14SaveAndFastTravelReady).unwrap().passed,
+        "L14 save & fast-travel readiness must pass"
+    );
+
+    // Explicit OWSV v1 host save round-trip verification after the full 14-link run.
+    let exported = sim.export_host_save(0, "Sanctuary");
+    let encoded = exported.encode_host_session().expect("OWSV v1 encode");
+    let decoded = PlayerSaveGame::decode_host_session(&encoded).expect("OWSV v1 decode");
+    assert_eq!(decoded, exported);
+}
