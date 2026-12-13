@@ -1198,8 +1198,12 @@ impl WindowedUiLayer {
         self.front_end_open
     }
 
-    /// Controls visibility of the native Scaleform `UI_HUD.HUD` hip-fire crosshair (`p1.crosshairs._visible`)
-    /// during Aim Down Sights / magnifying scope zoom (lane WE-INT; **UNVERIFIED**).
+    /// Controls visibility of the native Scaleform `UI_HUD.HUD` outer hip-fire crosshair
+    /// (`p1.crosshairs.outer._visible`) during Aim Down Sights / magnifying scope zoom.
+    ///
+    /// Confirmed in running `Borderlands2.exe` (2026-12-13 `bl-sdk` live 16 ms zoom trace):
+    /// `p1.crosshairs._visible` stays `true` while `p1.crosshairs.outer._visible` flips `false`
+    /// once full ADS zoom settles (`ZST_Zoomed`).
     pub fn set_hide_hip_crosshair(&mut self, hide: bool) {
         if self.hide_hip_crosshair != hide {
             self.hide_hip_crosshair = hide;
@@ -3615,7 +3619,7 @@ impl WindowedUiLayer {
                 if driver.is_booted() {
                     let _ = player.set_variable(
                         handle,
-                        "p1.crosshairs._visible",
+                        "p1.crosshairs.outer._visible",
                         AsValue::Bool(!self.hide_hip_crosshair),
                     );
                 }

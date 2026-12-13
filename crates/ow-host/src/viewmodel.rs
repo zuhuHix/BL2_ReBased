@@ -2294,7 +2294,20 @@ impl WeaponVisualSlot {
     /// (lane WE1; **UNVERIFIED** host stand-in presentation).
     pub fn optic_kind(&self) -> WeaponOpticKind {
         if matches!(self.family, WeaponFamily::SniperRifle) {
-            return WeaponOpticKind::MagnifyingScope;
+            let key_frags = self
+                .key
+                .as_ref()
+                .map(|k| k.gestalt_fragments.as_slice())
+                .unwrap_or(&[]);
+            let has_unscoped = key_frags
+                .iter()
+                .chain(self.assembled.kept_fragments.iter())
+                .any(|f| infer_weapon_optic_kind(WeaponFamily::SniperRifle, Some(f)) == WeaponOpticKind::IronSights);
+            return if has_unscoped {
+                WeaponOpticKind::IronSights
+            } else {
+                WeaponOpticKind::MagnifyingScope
+            };
         }
         let is_sight_hint = |name: &str| {
             let lower = name.to_ascii_lowercase();

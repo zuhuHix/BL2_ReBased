@@ -2224,6 +2224,19 @@ pub fn dispatch_combat_shot(
 // Aim Down Sights (ADS) & Melee Strike (lane WD1; UNVERIFIED host stand-in)
 // ---------------------------------------------------------------------------------------------------------------
 
+/// Fraction of the `0.20 s` ADS raise transition over which world FOV narrows from hip FOV to
+/// `ZoomedEndFOV` (final 35% of the raise; confirmed in running `Borderlands2.exe` 2026-12-13
+/// `bl-sdk` 16 ms zoom trace & `WeaponPartDefinition.ZoomedFOVLerpPct = 0.35`).
+pub const ADS_FOV_LERP_PCT: f32 = 0.35;
+
+/// Per-grade divisor slope for `AttributeSlotUpgrades.WeaponZoomFOV` (`ZoomedEndFOV = base / (1 + 0.13 * grade)`).
+///
+/// Confirmed in running `Borderlands2.exe` (2026-12-13 `bl-sdk` live probe to 4 decimal places):
+/// - `Pistol_Sight_Dahl` (`grade = 7`): `50.0 / (1 + 7 * 0.13) = 26.1780°`
+/// - `Pistol_Sight_Hyperion` (`grade = 18`): `50.0 / (1 + 18 * 0.13) = 14.9701°`
+/// - `SG_Sight_Hyperion` (`grade = 18`): `60.0 / (1 + 18 * 0.13) = 17.9641°`
+pub const WEAPON_ZOOM_FOV_GRADE_SLOPE: f32 = 0.13;
+
 /// ADS transition duration when raising sights, seconds.
 ///
 /// Confirmed in running `Borderlands2.exe` (2026-12-13 `bl-sdk` live probe): `WillowWeapon.GetZoomTime()`
@@ -2288,17 +2301,20 @@ pub enum WeaponOpticKind {
 
 /// Infers a weapon's [`WeaponOpticKind`] from its [`WeaponFamily`] and an optional sight part name or title hint.
 ///
-/// Calibrated against `WeaponPartDefinition.bScoped` across 40 loaded sight parts in running `Borderlands2.exe`
+/// Calibrated against `WeaponPartDefinition.bScoped` across all 40 loaded sight parts in running `Borderlands2.exe`
 /// (2026-12-13 `bl-sdk` live probe):
-/// - [`WeaponFamily::SniperRifle`] always resolves to [`WeaponOpticKind::MagnifyingScope`].
+/// - [`WeaponFamily::SniperRifle`] resolves to [`WeaponOpticKind::IronSights`] for unscoped unique sniper sights
+///   (`Sniper_Sight_None_Buffalo`, `Sniper_Sight_None_Longbow`, `bScoped = false`) and
+///   [`WeaponOpticKind::MagnifyingScope`] otherwise.
 /// - [`WeaponFamily::Launcher`] resolves to [`WeaponOpticKind::ReflexSight`] for `Torgue` sight (`RL_Sight_Torgue`,
 ///   `bScoped = false`), and [`WeaponOpticKind::MagnifyingScope`] otherwise (`RL_Sight_{Bandit,Maliwan,Tediore,Vladof}`).
 /// - Explicit `"sight_none"` / `"ironsight"` hints resolve to [`WeaponOpticKind::IronSights`] for non-sniper/launcher.
 /// - Explicit `"scope"` hints resolve to [`WeaponOpticKind::MagnifyingScope`] for every family.
 /// - Explicit `"reflex"` / `"holo"` / `"reddot"` hints resolve to [`WeaponOpticKind::ReflexSight`].
-/// - Manufacturer sight parts follow the confirmed per-family `bScoped` split:
+/// - Manufacturer sight parts follow the confirmed per-family `bScoped` split across all 40 loaded sights:
 ///   - `AssaultRifle`: `Torgue` / `Vladof` -> `ReflexSight` (`bScoped = false`), other manufacturers -> `MagnifyingScope`.
-///   - `Smg`: `Dahl` -> `ReflexSight` (`bScoped = false`), other manufacturers -> `MagnifyingScope`.
+///   - `Smg`: `Bandit` / `Tediore` (`Tedior`) -> `MagnifyingScope` (`bScoped = true`),
+///     `Dahl` / `Hyperion` / `Maliwan` -> `ReflexSight` (`bScoped = false`).
 ///   - `Pistol`: `Bandit` / `Hyperion` / `Tediore` / `Vladof` -> `MagnifyingScope` (`bScoped = true`),
 ///     `Dahl` / `Jakobs` / `Maliwan` / `Torgue` -> `ReflexSight` (`bScoped = false`).
 ///   - `Shotgun`: `Bandit` / `Hyperion` / `Jakobs` / `Tediore` -> `MagnifyingScope` (`bScoped = true`),
@@ -2310,6 +2326,16 @@ pub fn infer_weapon_optic_kind(
 ) -> WeaponOpticKind {
     match family {
         WeaponFamily::SniperRifle => {
+            if let Some(raw) = sight_part_or_title_hint {
+                let lower = raw.trim().to_ascii_lowercase();
+                if lower.contains("sight_none_buffalo")
+                    || lower.contains("sight_none_longbow")
+                    || (lower.contains("sight_none")
+                        && (lower.contains("buffalo") || lower.contains("longbow")))
+                {
+                    return WeaponOpticKind::IronSights;
+                }
+            }
             return WeaponOpticKind::MagnifyingScope;
         }
         WeaponFamily::Launcher => {
@@ -2369,10 +2395,10 @@ pub fn infer_weapon_optic_kind(
                 }
             }
             WeaponFamily::Smg => {
-                if lower.contains("dahl") {
-                    WeaponOpticKind::ReflexSight
-                } else {
+                if lower.contains("bandit") || lower.contains("tedior") {
                     WeaponOpticKind::MagnifyingScope
+                } else {
+                    WeaponOpticKind::ReflexSight
                 }
             }
             WeaponFamily::Pistol => {
@@ -2402,6 +2428,78 @@ pub fn infer_weapon_optic_kind(
     }
 
     WeaponOpticKind::IronSights
+}
+
+/// Returns the confirmed Borderlands 2 `AttributeSlotUpgrades.WeaponZoomFOV` `GradeIncrease` for a
+/// weapon family and optional sight part name (confirmed across all 40 loaded sights in running
+/// `Borderlands2.exe` 2026-12-13 `bl-sdk` probe).
+pub fn sight_zoom_grade_increase(family: WeaponFamily, sight_part_hint: Option<&str>) -> u32 {
+    let Some(raw) = sight_part_hint else {
+        return 0;
+    };
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return 0;
+    }
+    if !(lower.contains("sight") || lower.contains("scope")) {
+        return 0;
+    }
+    if lower.contains("fremington") {
+        return 25;
+    }
+    if lower.contains("sight_none_buffalo")
+        || lower.contains("sight_none_longbow")
+        || (lower.contains("sight_none")
+            && (lower.contains("buffalo") || lower.contains("longbow")))
+    {
+        return 6;
+    }
+    if lower.contains("sight_none") || lower.contains("ironsight") || lower.contains("iron_sight") {
+        return 0;
+    }
+    if lower.contains("hyperion") {
+        18
+    } else if lower.contains("jakobs") {
+        14
+    } else if lower.contains("maliwan") {
+        if family == WeaponFamily::Launcher {
+            12
+        } else {
+            11
+        }
+    } else if lower.contains("vladof") {
+        8
+    } else if lower.contains("dahl") {
+        7
+    } else if lower.contains("tedior") {
+        6
+    } else if lower.contains("torgue") {
+        4
+    } else if lower.contains("bandit") {
+        3
+    } else {
+        0
+    }
+}
+
+/// Computes exact Borderlands 2 `WillowWeapon.ZoomedEndFOV` in degrees from `(family, sight_part_hint)`:
+/// `WeaponType.ZoomedEndFOV / (1.0 + 0.13 * GradeIncrease)`, clamped to `10.0..=120.0`.
+///
+/// Confirmed in running `Borderlands2.exe` (2026-12-13 `bl-sdk` live probe):
+/// - `Pistol_Sight_None` (`grade = 0`): `50.0°`
+/// - `Pistol_Sight_Dahl` (`grade = 7`): `26.178°`
+/// - `Pistol_Sight_Hyperion` (`grade = 18`): `14.970°`
+/// - `SG_Sight_Hyperion` (`grade = 18`): `17.964°`
+pub fn zoom_fov_for_sight(family: WeaponFamily, sight_part_hint: Option<&str>) -> f32 {
+    let base = AdsState::default_zoom_fov(family);
+    let grade = sight_zoom_grade_increase(family, sight_part_hint);
+    let divisor = 1.0 + WEAPON_ZOOM_FOV_GRADE_SLOPE * (grade as f32);
+    let fov = base / divisor;
+    if fov.is_finite() {
+        fov.clamp(10.0, 120.0)
+    } else {
+        base
+    }
 }
 
 /// Smooth Aim Down Sights (ADS) zoom, spread, recoil, and scoped-lens overlay controller
@@ -2556,16 +2654,22 @@ impl AdsState {
         smoothstep_01(t)
     }
 
-    /// Whether the 1st-person arms + weapon viewmodel should be hidden while looking through a magnifying scope
-    /// (`bHideWeaponInZoom` host stand-in, **UNVERIFIED**): true once [`AdsState::scope_overlay_alpha`] reaches `0.55`.
+    /// Whether the 1st-person arms + weapon viewmodel should be hidden while looking through a magnifying scope.
+    ///
+    /// Confirmed via `WillowWeapon.DisplayScope` in `WillowGame.upk`: when `IsScoped()` is true and zoom engages,
+    /// both `Weapon.FirstPersonMesh.SetHidden(true)` and `WillowPlayerPawn.Arms.SetHidden(true)` hide together
+    /// alongside `WeaponScopeGFxMovie.InitializeFromWeapon(self, true)`.
     pub fn should_hide_viewmodel(&self) -> bool {
         self.scope_overlay_alpha() >= 0.55
     }
 
-    /// Whether the hip-fire crosshair should be hidden while aiming down sights (`self.blend >= 0.45`;
-    /// **UNVERIFIED** host stand-in).
+    /// Whether the outer hip-fire crosshair (`p1.crosshairs.outer._visible`) should be hidden while aiming down sights.
+    ///
+    /// Confirmed in running `Borderlands2.exe` (2026-12-13 `bl-sdk` 16 ms zoom trace): `p1.crosshairs._visible`
+    /// remains `true` while `p1.crosshairs.outer._visible` flips `false` once full ADS zoom completes
+    /// (`ZST_Zoomed`, `self.blend >= 0.90`).
     pub fn should_hide_hip_crosshair(&self) -> bool {
-        self.blend.is_finite() && self.blend >= 0.45
+        self.blend.is_finite() && self.blend >= 0.90
     }
 
     /// Optical magnification ratio `(base_fov_deg / effective_fov_deg)` clamped to `1.0..=12.0` for scope HUD
@@ -2588,7 +2692,10 @@ impl AdsState {
         }
     }
 
-    /// Effective horizontal FOV in degrees, interpolating `base_fov_deg -> zoom_fov_deg` by smoothstep `blend`.
+    /// Effective horizontal FOV in degrees, following Borderlands 2's confirmed `ZoomedFOVLerpPct = 0.35` curve:
+    /// holds `base_fov_deg` during the initial 65% of the `0.20 s` weapon raise (`blend <= 0.65`), then smoothly
+    /// interpolates `base_fov_deg -> zoom_fov_deg` over the final 35% (`0.65..=1.0`; confirmed in running
+    /// `Borderlands2.exe` 2026-12-13 `bl-sdk` 16 ms zoom trace).
     pub fn effective_fov_deg(&self, base_fov_deg: f32) -> f32 {
         let base = if base_fov_deg.is_finite() && base_fov_deg > 0.0 {
             base_fov_deg
@@ -2600,7 +2707,14 @@ impl AdsState {
         } else {
             base
         };
-        let s = self.smooth_blend();
+        let b = if self.blend.is_finite() {
+            self.blend.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let start = 1.0 - ADS_FOV_LERP_PCT;
+        let fov_t = ((b - start) / ADS_FOV_LERP_PCT).clamp(0.0, 1.0);
+        let s = smoothstep_01(fov_t);
         base + (zoom - base) * s
     }
 
@@ -3116,16 +3230,22 @@ mod firing_profile_tests {
         assert!((ads.spread_multiplier() - 1.0).abs() < 1e-4);
         assert!((ads.recoil_multiplier() - 1.0).abs() < 1e-4);
 
-        // Halfway in (0.10 s of 0.20 s) -> blend == 0.5, smoothstep(0.5) == 0.5.
+        // Halfway in (0.10 s of 0.20 s) -> blend == 0.50 (<= 0.65): weapon raises while world FOV still holds at hip FOV
+        // per confirmed BL2 `ZoomedFOVLerpPct = 0.35`; spread/recoil already smoothly tighten.
         ads.set_aiming(true);
         ads.step(0.10);
         assert!((ads.blend - 0.5).abs() < 1e-4);
-        assert!((ads.effective_fov_deg(90.0) - 61.0).abs() < 1e-3);
+        assert!((ads.effective_fov_deg(90.0) - 90.0).abs() < 1e-3);
         assert!((ads.spread_multiplier() - 0.64).abs() < 1e-3);
         assert!((ads.recoil_multiplier() - 0.81).abs() < 1e-3);
 
-        // Full ADS after another 0.10 s -> blend == 1.0.
-        ads.step(0.10);
+        // Midpoint of the final 35% FOV lerp (blend = 0.65 + 0.175 = 0.825 -> 0.065 s further) -> smoothstep(0.5) = 0.5 -> FOV == 61.0.
+        ads.step(0.065);
+        assert!((ads.blend - 0.825).abs() < 1e-4);
+        assert!((ads.effective_fov_deg(90.0) - 61.0).abs() < 1e-3);
+
+        // Full ADS after remaining 0.035 s -> blend == 1.0.
+        ads.step(0.035);
         assert!((ads.blend - 1.0).abs() < 1e-5);
         assert!((ads.effective_fov_deg(90.0) - 32.0).abs() < 1e-4);
         assert!((ads.spread_multiplier() - 0.28).abs() < 1e-4);
@@ -3203,7 +3323,7 @@ mod firing_profile_tests {
 
     #[test]
     fn infer_weapon_optic_kind_covers_all_families_and_sight_hints() {
-        // Snipers and Launchers always resolve to MagnifyingScope regardless of hint.
+        // Snipers and Launchers default to MagnifyingScope (with confirmed unscoped exceptions tested below).
         for family in [WeaponFamily::SniperRifle, WeaponFamily::Launcher] {
             assert_eq!(infer_weapon_optic_kind(family, None), WeaponOpticKind::MagnifyingScope);
             assert_eq!(infer_weapon_optic_kind(family, Some("Sight_None")), WeaponOpticKind::MagnifyingScope);
@@ -3243,9 +3363,28 @@ mod firing_profile_tests {
                 "AR {mfg} unscoped reflex"
             );
         }
+        assert_eq!(infer_weapon_optic_kind(WeaponFamily::SniperRifle, Some("Sniper_Sight_None_Buffalo")), WeaponOpticKind::IronSights);
+        assert_eq!(infer_weapon_optic_kind(WeaponFamily::SniperRifle, Some("Sniper_Sight_None_Longbow")), WeaponOpticKind::IronSights);
         assert_eq!(infer_weapon_optic_kind(WeaponFamily::Smg, Some("SMG_Sight_Dahl")), WeaponOpticKind::ReflexSight);
+        assert_eq!(infer_weapon_optic_kind(WeaponFamily::Smg, Some("SMG_Sight_Hyperion")), WeaponOpticKind::ReflexSight);
+        assert_eq!(infer_weapon_optic_kind(WeaponFamily::Smg, Some("SMG_Sight_Maliwan")), WeaponOpticKind::ReflexSight);
         assert_eq!(infer_weapon_optic_kind(WeaponFamily::Smg, Some("SMG_Sight_Bandit")), WeaponOpticKind::MagnifyingScope);
         assert_eq!(infer_weapon_optic_kind(WeaponFamily::Smg, Some("SMG_Sight_Tedior")), WeaponOpticKind::MagnifyingScope);
+
+        // Confirmed per-sight `WeaponZoomFOV` GradeIncrease & exact `ZoomedEndFOV = base / (1 + 0.13 * grade)`.
+        assert_eq!(sight_zoom_grade_increase(WeaponFamily::Pistol, Some("Pistol_Sight_None")), 0);
+        assert_eq!(sight_zoom_grade_increase(WeaponFamily::Pistol, Some("Pistol_Sight_Dahl")), 7);
+        assert_eq!(sight_zoom_grade_increase(WeaponFamily::Pistol, Some("Pistol_Sight_Hyperion")), 18);
+        assert_eq!(sight_zoom_grade_increase(WeaponFamily::Launcher, Some("RL_Sight_Maliwan")), 12);
+        assert_eq!(sight_zoom_grade_increase(WeaponFamily::Pistol, Some("Pistol_Sight_Maliwan")), 11);
+        assert_eq!(sight_zoom_grade_increase(WeaponFamily::SniperRifle, Some("Sniper_Sight_Hyperion_FremingtonsEdge")), 25);
+        assert_eq!(sight_zoom_grade_increase(WeaponFamily::SniperRifle, Some("Body_FremingtonsEdge")), 0);
+        assert_eq!(sight_zoom_grade_increase(WeaponFamily::SniperRifle, Some("Sniper_Sight_None_Buffalo")), 6);
+        assert_eq!(sight_zoom_grade_increase(WeaponFamily::SniperRifle, Some("Buffalo_Sight_None")), 6);
+        assert!((zoom_fov_for_sight(WeaponFamily::Pistol, Some("Pistol_Sight_None")) - 50.0).abs() < 1e-3);
+        assert!((zoom_fov_for_sight(WeaponFamily::Pistol, Some("Pistol_Sight_Dahl")) - 26.1780).abs() < 1e-3);
+        assert!((zoom_fov_for_sight(WeaponFamily::Pistol, Some("Pistol_Sight_Hyperion")) - 14.9701).abs() < 1e-3);
+        assert!((zoom_fov_for_sight(WeaponFamily::Shotgun, Some("SG_Sight_Hyperion")) - 17.9641).abs() < 1e-3);
         for mfg in ["Bandit", "Hyperion", "Tediore", "Vladof"] {
             assert_eq!(
                 infer_weapon_optic_kind(WeaponFamily::Pistol, Some(&format!("Pistol_Sight_{mfg}"))),
@@ -3363,15 +3502,15 @@ mod firing_profile_tests {
         assert!(!scoped.should_hide_hip_crosshair());
         assert!((scoped.zoom_magnification(90.0) - 1.0).abs() < 1e-5);
 
-        scoped.blend = 0.44;
+        scoped.blend = 0.89;
         assert!(!scoped.should_hide_hip_crosshair());
-        scoped.blend = 0.45;
+        scoped.blend = 0.90;
         assert!(scoped.should_hide_hip_crosshair());
-        assert_eq!(scoped.scope_overlay_alpha(), 0.0);
 
         scoped.blend = 0.72;
         assert_eq!(scoped.scope_overlay_alpha(), 0.0);
         assert!(!scoped.should_hide_viewmodel());
+        assert!(!scoped.should_hide_hip_crosshair());
 
         scoped.blend = 0.82;
         assert!((scoped.scope_overlay_alpha() - 0.5).abs() < 1e-4);
