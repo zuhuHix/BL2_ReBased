@@ -485,6 +485,27 @@ pub struct Snapshot {
     /// `PlayDrawer::draw_world` (`None` during live play or when no `MenuStageLayout` is attached; lane WE-INT / WE3;
     /// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in presentation).
     pub menu_podium_avatar: Option<([f32; 3], Rotator)>,
+    /// Ground-loot comparison item card shown via native `UI_HUD.HUD` (`p1.outerequip.equipcard`) while
+    /// aiming at a ground pickup (lane WFG-INT / WF5; AI-assisted (Antigravity / Gemini 4 Neon);
+    /// **UNVERIFIED** host stand-in presentation).
+    pub ground_loot_card: Option<crate::hud_movie::HudGroundLootCardView>,
+    /// Active Vault Hunter class displayed on `Menumap`'s live 3D `PlayerStandIn_2` podium (defaults to
+    /// `VaultHunterClass::Siren`; lane WFG-INT / WF2; AI-assisted (Antigravity / Gemini 4 Neon);
+    /// **UNVERIFIED** host stand-in).
+    pub active_podium_class: crate::pause_movie::VaultHunterClass,
+    /// Active Wwise zone music track (`None`, `Menumap`, `Sanctuary`, `Combat`; lane WFG-INT / WF3;
+    /// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    pub zone_music_track: crate::audio::cues::ZoneMusicTrack,
+    /// Fast Travel blue warp-tunnel opacity in `0.0..=1.0` driven by `FastTravelWarpState` before
+    /// cross-map `MapTransitionRequest` handoff (lane WFG-INT / WG1; AI-assisted (Antigravity / Gemini 4 Neon);
+    /// **UNVERIFIED** host stand-in).
+    pub fast_travel_warp_alpha: f32,
+    /// Animated 3D loot-chest lid kinematic transform updates from `LootContainerRegistry::collect_transform_updates`
+    /// (lane WFG-INT / WF5; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    pub loot_container_updates: Vec<crate::interact::LootContainerTransformUpdate>,
+    /// One-shot transient GPU muzzle/elemental flash dynamic light `(world_pos_uu, linear_rgb)` emitted on
+    /// frames a weapon fires (lane WFG-INT / WF4; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+    pub muzzle_light_flash: Option<([f32; 3], [f32; 3])>,
 }
 
 fn default_down_camera() -> DownCameraOverlay {
@@ -560,6 +581,12 @@ impl Default for Snapshot {
             hide_viewmodel_for_scope: false,
             hide_hip_crosshair: false,
             menu_podium_avatar: None,
+            ground_loot_card: None,
+            active_podium_class: crate::pause_movie::VaultHunterClass::Siren,
+            zone_music_track: crate::audio::cues::ZoneMusicTrack::None,
+            fast_travel_warp_alpha: 0.0,
+            loot_container_updates: Vec::new(),
+            muzzle_light_flash: None,
         }
     }
 }
@@ -799,6 +826,12 @@ impl Simulation for StubWorld {
             hide_viewmodel_for_scope: false,
             hide_hip_crosshair: false,
             menu_podium_avatar: None,
+            ground_loot_card: None,
+            active_podium_class: crate::pause_movie::VaultHunterClass::Siren,
+            zone_music_track: crate::audio::cues::ZoneMusicTrack::None,
+            fast_travel_warp_alpha: 0.0,
+            loot_container_updates: Vec::new(),
+            muzzle_light_flash: None,
         })
     }
 }

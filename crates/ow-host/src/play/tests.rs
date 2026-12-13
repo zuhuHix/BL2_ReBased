@@ -6917,3 +6917,385 @@ fn we_int_scoped_ads_emits_scope_overlay_and_hides_viewmodel_and_crosshair() {
     assert!(!released_snap.hide_viewmodel_for_scope);
     assert!(!released_snap.hide_hip_crosshair);
 }
+
+// =================================================================================================
+// Lane WFG-INT synthetic regression tests (AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED)
+// =================================================================================================
+
+#[test]
+fn wfg_int_aiming_at_ground_loot_populates_and_clears_ground_loot_card() {
+    use crate::hud_movie::HudLootCompareArrow;
+    use crate::loadout::{GestaltParts, LoadoutSlot, PlayLoadout, WeaponFamily};
+    use crate::loot::LootWorldState;
+    use crate::weapon::WeaponStats;
+
+    let make_stats = |dmg: f64, spread: f64, interval: f64, clip: i32, reload: f64| {
+        let mut ws = WeaponStats::new(dmg, interval, Some(1.0), Some(4000.0));
+        ws.spread_degrees = spread;
+        ws.clip_size = Some(clip);
+        ws.initial_clip = Some(clip);
+        ws.initial_total_ammo = Some(clip * 6);
+        ws.reload_time = Some(reload);
+        ws
+    };
+
+    let equipped_slot = LoadoutSlot::new(
+        "Starter Repeater",
+        "Dahl",
+        WeaponFamily::Pistol,
+        "Common",
+        5,
+        make_stats(25.0, 2.5, 0.25, 12, 2.2),
+        GestaltParts::default(),
+    );
+    let ground_slot = LoadoutSlot::new(
+        "Twin Iron",
+        "Jakobs",
+        WeaponFamily::Pistol,
+        "Rare",
+        6,
+        make_stats(65.0, 1.2, 0.20, 8, 1.5),
+        GestaltParts::default(),
+    );
+
+    let w = world();
+    let mut loot = LootWorldState::empty();
+    let p = pawn();
+    let eye = p.eye();
+    // Place the ground weapon directly ahead of the pawn along +X within pickup aim cone/range.
+    let drop_pos = [(eye[0] + 120.0) as f32, eye[1] as f32, (eye[2] - 12.0) as f32];
+    let _ = loot.spawn_pickup(
+        drop_pos,
+        crate::loot::LootPickupKind::Weapon {
+            slot: Box::new(ground_slot),
+        },
+        None,
+    );
+
+    let mut sim = PlayWorld::new(w, p, None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_loadout(PlayLoadout::new(vec![equipped_slot]))
+        .with_loot(loot);
+
+    // 1. Looking directly at the ground weapon populates Snapshot::ground_loot_card with comparison arrows.
+    let s_aim = sim.step(&[], FRAME_60).unwrap();
+    let card = s_aim
+        .ground_loot_card
+        .as_ref()
+        .expect("aiming at ground weapon must populate Snapshot::ground_loot_card");
+    assert_eq!(card.title, "Jakobs Twin Iron");
+    assert_eq!(card.manufacturer, "Jakobs");
+    assert_eq!(card.rarity_name, "Rare");
+    assert_eq!(card.action_prompt.as_deref(), Some("[E] Pick Up"));
+    let dmg_row = card
+        .stat_rows
+        .iter()
+        .find(|r| r.label == "Damage")
+        .expect("ground loot card must carry Damage stat row");
+    assert_eq!(dmg_row.compare, HudLootCompareArrow::Better);
+    let mag_row = card
+        .stat_rows
+        .iter()
+        .find(|r| r.label == "Magazine Size")
+        .expect("ground loot card must carry Magazine Size stat row");
+    assert_eq!(mag_row.compare, HudLootCompareArrow::Worse);
+
+    // 2. Turning 180 degrees away clears Snapshot::ground_loot_card cleanly.
+    let turn_away = PlayInput {
+        yaw: 32_768,
+        ..PlayInput::default()
+    };
+    let s_away = sim.step(&[HostCommand::Play(turn_away)], FRAME_60).unwrap();
+    assert!(
+        s_away.ground_loot_card.is_none(),
+        "looking away from ground loot must clear Snapshot::ground_loot_card"
+    );
+}
+
+#[test]
+fn wfg_int_front_end_character_select_updates_active_podium_class_for_all_six_classes() {
+    use crate::pause_movie::{FRONT_END_MENU_MAP_NAME, FrontEndPage, VaultHunterClass};
+
+    let mut sim = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_map_name(FRONT_END_MENU_MAP_NAME)
+        .with_front_end_open(true, false, 1, None);
+
+    // Default active podium class is Siren.
+    let s0 = sim.step(&[], FRAME_60).unwrap();
+    assert_eq!(s0.active_podium_class, VaultHunterClass::Siren);
+
+    // Press [C] (`ui_compare`) on Main Front-End page to open Select Character.
+    let open_char = PlayActions {
+        ui_compare: true,
+        ..PlayActions::default()
+    };
+    let s_open = sim
+        .step(&[HostCommand::PlayActions(open_char)], FRAME_60)
+        .unwrap();
+    assert_eq!(sim.front_end_menu().page, FrontEndPage::SelectCharacter);
+    assert_eq!(s_open.active_podium_class, VaultHunterClass::Siren);
+
+    // Step through all 6 Vault Hunter classes on the live podium.
+    let mut seen = vec![s_open.active_podium_class];
+    for expected in VaultHunterClass::ALL.iter().copied().skip(1) {
+        let nav_down = PlayActions {
+            ui_nav: 1,
+            ..PlayActions::default()
+        };
+        let s = sim
+            .step(&[HostCommand::PlayActions(nav_down)], FRAME_60)
+            .unwrap();
+        assert_eq!(
+            s.active_podium_class, expected,
+            "browsing Select Character must update active_podium_class live to {expected:?}"
+        );
+        seen.push(s.active_podium_class);
+    }
+    assert_eq!(seen, VaultHunterClass::ALL.to_vec());
+
+    // Confirming Psycho updates selected_vault_hunter and persists on Return to Main.
+    let confirm = PlayActions {
+        ui_confirm: true,
+        ..PlayActions::default()
+    };
+    let s_confirmed = sim
+        .step(&[HostCommand::PlayActions(confirm)], FRAME_60)
+        .unwrap();
+    assert_eq!(sim.selected_vault_hunter(), VaultHunterClass::Psycho);
+    assert_eq!(s_confirmed.active_podium_class, VaultHunterClass::Psycho);
+}
+
+#[test]
+fn wfg_int_ads_foot_speed_scaling_spread_reduction_and_viewmodel_fov() {
+    use crate::loadout::{GestaltParts, LoadoutSlot, PlayLoadout, WeaponFamily};
+    use crate::weapon::{WeaponStats, ads_foot_speed_scale, foreground_fov_deg_for_family};
+
+    let mut ws = WeaponStats::new(45.0, 0.18, Some(1.0), Some(4000.0));
+    ws.spread_degrees = 3.0;
+    ws.clip_size = Some(24);
+    ws.initial_clip = Some(24);
+    ws.initial_total_ammo = Some(240);
+    ws.reload_time = Some(1.6);
+
+    let mut gestalt = GestaltParts::default();
+    gestalt.gestalt_fragments.push("AR_Sight_Jakobs".to_string());
+    let slot = LoadoutSlot::new(
+        "Jakobs Sighted Rifle",
+        "Jakobs",
+        WeaponFamily::AssaultRifle,
+        "Rare",
+        10,
+        ws,
+        gestalt,
+    );
+
+    let mut sim = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_loadout(PlayLoadout::new(vec![slot]));
+
+    assert_eq!(
+        sim.active_viewmodel_fov_deg(),
+        foreground_fov_deg_for_family(WeaponFamily::AssaultRifle)
+    );
+
+    let hip_speed = sim.mover().params.ground_speed;
+    let hip_spread = sim.effective_weapon_spread_degrees();
+    let _ = sim.step(&[], FRAME_60).unwrap();
+    assert!((sim.mover().params.ground_speed - hip_speed).abs() < 1e-4);
+
+    // Hold ADS for 16 ticks (~0.27 s) so ads_state.blend reaches 1.0.
+    let ads_on = PlayActions {
+        ads_held: Some(true),
+        ..PlayActions::default()
+    };
+    for _ in 0..16 {
+        let _ = sim.step(&[HostCommand::PlayActions(ads_on)], FRAME_60).unwrap();
+    }
+    let expected_scale = f64::from(ads_foot_speed_scale(Some("AR_Sight_Jakobs")));
+    assert!(
+        expected_scale < 0.99,
+        "Jakobs sight must reduce ADS foot speed (scale={expected_scale})"
+    );
+    assert!(
+        (sim.mover().params.ground_speed - hip_speed * expected_scale).abs() < 1e-2,
+        "ADS walk speed must scale by ads_foot_speed_scale: got {}, expected {}",
+        sim.mover().params.ground_speed,
+        hip_speed * expected_scale
+    );
+    let ads_spread = sim.effective_weapon_spread_degrees();
+    assert!(
+        ads_spread < hip_spread * 0.25,
+        "Jakobs sight ADS spread ({ads_spread}) must be markedly tighter than hip ({hip_spread})"
+    );
+
+    // Release ADS and verify walk speed + spread restore cleanly.
+    let ads_off = PlayActions {
+        ads_held: Some(false),
+        ..PlayActions::default()
+    };
+    for _ in 0..16 {
+        let _ = sim.step(&[HostCommand::PlayActions(ads_off)], FRAME_60).unwrap();
+    }
+    assert!(
+        (sim.mover().params.ground_speed - hip_speed).abs() < 1e-2,
+        "releasing ADS must restore standing walk speed"
+    );
+    assert!(
+        (sim.effective_weapon_spread_degrees() - hip_spread).abs() < 1e-4,
+        "releasing ADS must restore hip spread"
+    );
+}
+
+#[test]
+fn wfg_int_zone_music_track_switches_menumap_sanctuary_and_combat() {
+    use crate::audio::cues::ZoneMusicTrack;
+    use crate::pause_movie::FRONT_END_MENU_MAP_NAME;
+    use crate::sanctuary_slice::{SanctuaryRangeCombatState, SanctuaryRangeCombatant};
+
+    // 1. Menumap -> ZoneMusicTrack::Menumap
+    let mut menu_sim =
+        PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+            .with_map_name(FRONT_END_MENU_MAP_NAME)
+            .with_front_end_open(true, false, 1, None);
+    let s_menu = menu_sim.step(&[], FRAME_60).unwrap();
+    assert_eq!(s_menu.zone_music_track, ZoneMusicTrack::Menumap);
+
+    // 2. Peaceful Sanctuary -> ZoneMusicTrack::Sanctuary
+    let mut sanct_sim =
+        PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+            .with_map_name("Sanctuary_P");
+    let s_sanct = sanct_sim.step(&[], FRAME_60).unwrap();
+    assert_eq!(s_sanct.zone_music_track, ZoneMusicTrack::Sanctuary);
+
+    // 3. Active hostile combatant -> ZoneMusicTrack::Combat
+    let mut range = SanctuaryRangeCombatState::empty();
+    range.spawn_combatant(SanctuaryRangeCombatant::new_hostile_skirmisher([400.0, 0.0, 120.0]));
+    let mut combat_sim =
+        PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+            .with_map_name("Sanctuary_P")
+            .with_sanctuary_range(range);
+    let s_combat = combat_sim.step(&[], FRAME_60).unwrap();
+    assert_eq!(s_combat.zone_music_track, ZoneMusicTrack::Combat);
+}
+
+#[test]
+fn wfg_int_fast_travel_warp_tunnel_ramps_alpha_before_emitting_transition() {
+    use crate::down::RespawnSpeedMode;
+    use crate::fast_travel_station::InstalledTravelDestination;
+
+    let tmp_cooked =
+        std::env::temp_dir().join(format!("ow_wfg_int_ft_warp_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_cooked);
+    std::fs::create_dir_all(&tmp_cooked).unwrap();
+    let shelf_upk = tmp_cooked.join("SouthernShelf_P.upk");
+    std::fs::write(&shelf_upk, b"SYNTH_UPK").unwrap();
+
+    let destinations = vec![
+        InstalledTravelDestination {
+            station_id: "Sanctuary".to_string(),
+            display_name: "Sanctuary".to_string(),
+            map_package_name: "Sanctuary_P".to_string(),
+            upk_path: Some(tmp_cooked.join("Sanctuary_P.upk")),
+            installed: true,
+            is_current_map: true,
+        },
+        InstalledTravelDestination {
+            station_id: "SouthernShelf".to_string(),
+            display_name: "Southern Shelf".to_string(),
+            map_package_name: "SouthernShelf_P".to_string(),
+            upk_path: Some(shelf_upk.clone()),
+            installed: true,
+            is_current_map: false,
+        },
+    ];
+
+    let bridge = ActionBridge::default();
+    let mut sim = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_action_bridge(bridge.clone())
+        .with_map_name("Sanctuary_P")
+        .with_respawn_speed_mode(RespawnSpeedMode::FastWarp)
+        .with_installed_travel_destinations(destinations, Some(tmp_cooked.clone()));
+
+    sim.open_fast_travel_menu();
+    let _ = sim.step(&[], FRAME_60).unwrap();
+
+    // Verify sort cycling works via [Q] (`ui_skill_overview`).
+    let sort_before = sim.fast_travel_menu().sort_mode;
+    let sort_toggle = PlayActions {
+        ui_skill_overview: true,
+        ..PlayActions::default()
+    };
+    let _ = sim
+        .step(&[HostCommand::PlayActions(sort_toggle)], FRAME_60)
+        .unwrap();
+    assert_ne!(sim.fast_travel_menu().sort_mode, sort_before);
+
+    // Select Southern Shelf and confirm Fast Travel.
+    let target_idx = sim
+        .fast_travel_menu()
+        .locations
+        .iter()
+        .position(|l| !l.is_current && l.outpost_name.eq_ignore_ascii_case("SouthernShelf_P"))
+        .expect("SouthernShelf_P must be listed");
+    let delta = (target_idx as i32) - (sim.fast_travel_menu().selected as i32);
+    if delta != 0 {
+        let nav = PlayActions {
+            ui_nav: delta,
+            ..PlayActions::default()
+        };
+        let _ = sim.step(&[HostCommand::PlayActions(nav)], FRAME_60).unwrap();
+    }
+    let confirm = PlayActions {
+        ui_confirm: true,
+        ..PlayActions::default()
+    };
+    let s_start = sim
+        .step(&[HostCommand::PlayActions(confirm)], FRAME_60)
+        .unwrap();
+    assert!(!s_start.finished, "warp must not finish before tunnel ramps");
+    assert!(
+        sim.completed_map_transition().is_none(),
+        "completed_map_transition must wait until warp tunnel completes"
+    );
+    assert!(
+        bridge.take_map_transition().is_none(),
+        "ActionBridge map transition must not emit before warp tunnel completes"
+    );
+
+    // Step through the blue warp tunnel and confirm fast_travel_warp_alpha ramps cleanly before handoff.
+    let mut peak_alpha = s_start.fast_travel_warp_alpha;
+    let mut saw_positive_mid_warp = false;
+    let mut finished = false;
+    for _ in 0..60 {
+        let s = sim.step(&[], FRAME_60).unwrap();
+        if s.fast_travel_warp_alpha > peak_alpha {
+            peak_alpha = s.fast_travel_warp_alpha;
+        }
+        if !s.finished && s.fast_travel_warp_alpha > 0.1 {
+            saw_positive_mid_warp = true;
+            assert!(
+                s.down_post_process.new_u_tunnel_alpha >= s.fast_travel_warp_alpha - 1e-4,
+                "down_post_process.new_u_tunnel_alpha must mirror fast_travel_warp_alpha"
+            );
+            assert!(
+                sim.completed_map_transition().is_none(),
+                "completed transition must remain None while tunnel is still ramping"
+            );
+        }
+        if s.finished {
+            finished = true;
+            break;
+        }
+    }
+    assert!(saw_positive_mid_warp, "warp tunnel must ramp fast_travel_warp_alpha before transition");
+    assert!(peak_alpha >= 0.85, "warp tunnel alpha must approach full opacity (got {peak_alpha})");
+    assert!(finished, "warp tunnel completion must finish map session cleanly");
+    let completed = sim
+        .completed_map_transition()
+        .expect("completed_map_transition must be set once warp tunnel finishes");
+    assert_eq!(completed.target_map_name, "SouthernShelf_P");
+    let bridged = bridge
+        .take_map_transition()
+        .expect("ActionBridge must receive MapTransitionRequest after warp tunnel completes");
+    assert_eq!(bridged.target_map_name, "SouthernShelf_P");
+
+    let _ = std::fs::remove_dir_all(&tmp_cooked);
+}

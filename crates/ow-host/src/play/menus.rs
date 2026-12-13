@@ -343,6 +343,7 @@ impl PlayWorld {
                 RespawnStage::ReMaterializing { .. }
             )
             || self.fast_travel_tunnel_sec.is_some()
+            || self.fast_travel_warp.is_active()
     }
 
     /// Opens the interactive Fast Travel menu populated with clean-room BL2 station names and
@@ -486,7 +487,6 @@ impl PlayWorld {
                     None
                 };
 
-                self.pending_map_transition = planned.filter(|req| !req.is_same_map);
                 self.fast_travel_menu.open = false;
                 self.fast_travel_menu.status_note = None;
                 if self.vendors.is_open() {
@@ -496,9 +496,17 @@ impl PlayWorld {
                     let _ = self.inventory.close();
                 }
                 // Trigger cobalt-blue New-U hyperspace wormhole tunnel -> either cross-map handoff
-                // (`pending_map_transition.is_some()`) or 3rd-person `ReMaterializing` arrival at
-                // this map's Fast Travel station with zero death fee (UNVERIFIED).
-                self.fast_travel_tunnel_sec = Some(0.0);
+                // via `FastTravelWarpState` (WG1) or 3rd-person `ReMaterializing` arrival at this
+                // map's Fast Travel station with zero death fee (UNVERIFIED).
+                self.pending_map_transition = None;
+                if let Some(req) = planned.filter(|req| !req.is_same_map) {
+                    let ft_dur = self.host_down.speed_mode().travel_tunnel_duration_sec();
+                    self.fast_travel_warp.start_warp(req, ft_dur);
+                    self.fast_travel_tunnel_sec = None;
+                } else {
+                    self.fast_travel_warp.cancel();
+                    self.fast_travel_tunnel_sec = Some(0.0);
+                }
                 self.fast_travel_arrival_no_fee = true;
                 self.fire = false;
                 self.fire_latched = false;
@@ -513,6 +521,7 @@ impl PlayWorld {
                 self.fast_travel_menu.status_note = Some("Already at this location".to_string());
             }
             FastTravelAction::ToggleSort(mode) => {
+                let _ = self.fast_travel_menu.cycle_sort_mode();
                 self.fast_travel_menu.sort_mode = mode;
                 self.fast_travel_menu.status_note = None;
             }

@@ -10,6 +10,9 @@ pub struct PlayDrawer {
     pub(super) post_process: Option<PostProcessSettings>,
     pub(super) post_process_lut: Option<ow_assets::texture::TextureAsset>,
     pub(super) dynamic_lights: Vec<DynamicLight>,
+    /// Per-frame transient dynamic combat lights (muzzle flash, elemental bursts, Phaselock orb;
+    /// lane WFG-INT / WF4; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+    pub(super) transient_lights: TransientLightPool,
     pub(super) terrain_meshes: Vec<TerrainMesh>,
     pub(super) bsp_batches: Vec<BspSurfaceBatch>,
     pub(super) bsp_materials: DetMap<String, BspMaterialPaths>,
@@ -201,6 +204,11 @@ pub struct PlayDrawer {
     pub(super) hide_hip_crosshair: bool,
     /// Live `Menumap.upk` 3rd-person Vault Hunter podium placement `(feet_world_uu, rotation)` (lane WE-INT / WE3).
     pub(super) menu_podium_avatar: Option<([f32; 3], Rotator)>,
+    /// Active Vault Hunter class selected for `Menumap`'s live 3D `PlayerStandIn_2` podium (lane WFG-INT / WF2).
+    pub(super) active_podium_class: VaultHunterClass,
+    /// Last NPC subtitle speaker name routed through `PlayAudioBridge::try_play_npc_voice` so one line
+    /// triggers one voice attempt without per-frame spam (lane WFG-INT / WF3).
+    pub(super) last_npc_subtitle_speaker: Option<String>,
     /// Accumulator pacing periodic elemental status-tick VFX particles on afflicted enemies (lane WAB-INT; UNVERIFIED).
     pub(super) status_vfx_accum: f32,
     /// Horizontal world field of view in degrees at 16:9 (`MIN_FOV_DEG..=MAX_FOV_DEG`, default
@@ -226,6 +234,7 @@ impl PlayDrawer {
             post_process: None,
             post_process_lut: None,
             dynamic_lights: Vec::new(),
+            transient_lights: TransientLightPool::new(),
             terrain_meshes: Vec::new(),
             bsp_batches: Vec::new(),
             bsp_materials: DetMap::new(),
@@ -333,6 +342,8 @@ impl PlayDrawer {
             hide_viewmodel_for_scope: false,
             hide_hip_crosshair: false,
             menu_podium_avatar: None,
+            active_podium_class: VaultHunterClass::Siren,
+            last_npc_subtitle_speaker: None,
             status_vfx_accum: 0.0,
             fov_deg: PLAY_DEFAULT_FOV_DEG,
             format: None,
@@ -345,6 +356,19 @@ impl PlayDrawer {
         if fov_deg.is_finite() {
             self.fov_deg = fov_deg.clamp(MIN_FOV_DEG, MAX_FOV_DEG);
         }
+        self
+    }
+
+    /// Attaches a native BL2 `UI_Scopes.Scopes` [`ow_assets::swf_movie::ScopeSwfBundle`] to `PlayDrawer`'s
+    /// [`WindowedUiLayer`] for lazy Scaleform scope compositing during magnified ADS (lane WFG-INT / WF1;
+    /// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** live).
+    pub fn with_scope_swf_bundle(
+        mut self,
+        bundle: ow_assets::swf_movie::ScopeSwfBundle,
+    ) -> PlayDrawer {
+        let mut layer = self.ui.take().unwrap_or_else(WindowedUiLayer::new);
+        layer.queue_bl2_scope_bundle(bundle);
+        self.ui = Some(layer);
         self
     }
 
@@ -1078,6 +1102,18 @@ impl PlayDrawer {
         let vendor_thumb_payload = self.vendor_thumb_payload.as_ref();
         let rerez_visual = self.rerez_visual;
         let menu_podium_avatar = self.menu_podium_avatar;
+        let active_podium_class = self.active_podium_class;
+        let scope_overlay = self.scope_overlay;
+        let scope_family = self
+            .loadout_hud
+            .as_ref()
+            .map(|h| h.weapon_family)
+            .or_else(|| weapons.as_ref().map(LoadoutVisuals::active_family))
+            .unwrap_or(WeaponFamily::Pistol);
+        let scope_mfr = self
+            .loadout_hud
+            .as_ref()
+            .map(|h| h.manufacturer.clone());
         let rerez_maya = &mut self.rerez_maya;
         let podium_maya = &mut self.podium_maya;
         let active_respawn_notice = self.active_respawn_notice.as_ref();
@@ -1090,6 +1126,7 @@ impl PlayDrawer {
         let mut bl2_front_end_ready = false;
         let mut bl2_pause_ready = false;
         let mut bl2_fast_travel_ready = false;
+        let mut bl2_scope_ready = false;
         let has_vfx = vfx_renderer.is_some()
             && (!vfx_state.is_empty() || ambient_vfx.is_some_and(|a| !a.is_empty()));
         let shot_transition_t = if inventory_ui.is_some() && self.inv_presentation.transition_t() <= 0.001 {
@@ -1119,6 +1156,13 @@ impl PlayDrawer {
             || matches!(self.down_phase, DownPhase::BleedingOut | DownPhase::Respawning);
         let shot_sway_yaw = self.inv_presentation.sway_yaw_deg();
         let shot_sway_pitch = self.inv_presentation.sway_pitch_deg();
+        let merged_lights = merge_frame_dynamic_lights(
+            &self.dynamic_lights,
+            &self.transient_lights.active_lights(),
+            view.eye,
+            crate::lighting::MAX_DYNAMIC_LIGHTS,
+        );
+        renderer.update_dynamic_lights(queue, &merged_lights);
         renderer
             .post_process_mut()
             .set_down_post_process(self.down_post_process);
@@ -1162,6 +1206,7 @@ impl PlayDrawer {
                         podium_maya,
                         rerez_visual,
                         menu_podium_avatar,
+                        active_podium_class,
                         cooked.as_deref(),
                     )?;
                     if wants_inv_3d && let Some(inv_view) = inventory_ui {
@@ -1273,6 +1318,20 @@ impl PlayDrawer {
                                 v_view,
                             )?;
                         } else if !in_respawn_cinematic {
+                            if inventory_ui.is_none()
+                                && let Some(ref scope) = scope_overlay
+                                && scope.alpha > 0.01
+                            {
+                                bl2_scope_ready = ui_layer.encode_scope(
+                                    device,
+                                    encoder,
+                                    target,
+                                    size,
+                                    scope,
+                                    scope_family,
+                                    scope_mfr.as_deref(),
+                                )?;
+                            }
                             if inventory_ui.is_some() {
                                 ui_layer.set_inventory_presentation(
                                     shot_sway_yaw,
@@ -1429,7 +1488,9 @@ impl PlayDrawer {
                 r.extend(crate::overlay::rects_dialog_subtitle(size.0, size.1, sub));
             }
             let mut wd3 = OverlayRenderer::new();
-            if let Some(ref scope) = self.scope_overlay {
+            if !bl2_scope_ready
+                && let Some(ref scope) = self.scope_overlay
+            {
                 wd3.push_scope_overlay(size, scope);
             }
             if let Some(ref mm) = self.minimap {
@@ -1859,6 +1920,7 @@ pub(super) fn draw_world(
     podium_maya: &mut RerezMayaRenderer,
     rerez_visual: Option<RerezMayaVisual>,
     menu_podium_avatar: Option<([f32; 3], Rotator)>,
+    active_podium_class: VaultHunterClass,
     cooked: Option<&Path>,
 ) -> Result<(), String> {
     let mut draw_vfx = false;
@@ -1879,6 +1941,7 @@ pub(super) fn draw_world(
         podium_maya.ready_to_draw = false;
     } else if let Some((feet_pos, podium_rot)) = menu_podium_avatar {
         rerez_maya.ready_to_draw = false;
+        podium_maya.set_active_vault_hunter(active_podium_class);
         podium_maya.prepare_at_feet(
             device,
             queue,
@@ -2306,7 +2369,10 @@ impl Drawer for PlayDrawer {
             None => 0.0,
         };
         if let Some(audio) = &mut self.audio {
+            audio.set_zone_music(snapshot.zone_music_track);
             audio.sync_snapshot(snapshot, audio_dt);
+            let now_s = snapshot.sim_time.as_secs_f64();
+            let listener_pos = self.view.map(|v| v.eye);
             let world_has_chest_open = snapshot.world_audio_cues.contains(&WorldAudioCue::ChestOpen);
             let hud_tracks_level_up = snapshot.hud.as_ref().and_then(|h| h.exp_level).is_some();
             for &cue in &snapshot.extra_audio_cues {
@@ -2316,9 +2382,37 @@ impl Drawer for PlayDrawer {
                 if cue == PlayAudioCue::LevelUp && hud_tracks_level_up {
                     continue;
                 }
-                let _ = audio.trigger_cue(cue);
+                if cue.is_npc_voice() {
+                    let _ = audio.try_play_npc_voice(cue, now_s, listener_pos);
+                } else {
+                    let _ = audio.trigger_cue(cue);
+                }
+            }
+            if snapshot.world_audio_cues.iter().any(|c| {
+                matches!(c, WorldAudioCue::VendorOpen | WorldAudioCue::VendorBuy)
+            }) {
+                let _ = audio.try_play_npc_voice(PlayAudioCue::NpcVoiceMarcus, now_s, listener_pos);
+            }
+            let current_speaker = snapshot
+                .dialog_subtitle
+                .as_ref()
+                .map(|sub| sub.speaker.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if current_speaker != self.last_npc_subtitle_speaker {
+                if let Some(ref speaker) = current_speaker
+                    && let Some(voice_cue) = npc_voice_cue_for_speaker(speaker)
+                {
+                    let _ = audio.try_play_npc_voice(voice_cue, now_s, listener_pos);
+                }
+                self.last_npc_subtitle_speaker = current_speaker;
             }
             self.report.borrow_mut().audio = Some(audio.stats());
+        } else {
+            self.last_npc_subtitle_speaker = snapshot
+                .dialog_subtitle
+                .as_ref()
+                .map(|sub| sub.speaker.trim().to_string())
+                .filter(|s| !s.is_empty());
         }
         self.vfx_state.set_phaselock_orb(snapshot.phaselock_orb);
         self.vfx_state.set_loot_beams(&snapshot.loot_beams);
@@ -2335,6 +2429,31 @@ impl Drawer for PlayDrawer {
                 |w| w.active_muzzle_world(&view),
             )
         });
+        if clamped_vfx_dt > 0.0 {
+            self.transient_lights.step(clamped_vfx_dt);
+        }
+        if let Some((pos, rgb)) = snapshot.muzzle_light_flash {
+            let _ = self.transient_lights.spawn_muzzle_flash(pos, rgb, 320.0, 0.075);
+        } else if snapshot.shot.is_some_and(|s| s.this_frame)
+            && let Some(muzzle) = active_muzzle
+        {
+            let rgb = vfx_element_light_rgb(snapshot.vfx_element_hint.unwrap_or(VfxElement::Kinetic));
+            let _ = self.transient_lights.spawn_muzzle_flash(muzzle, rgb, 320.0, 0.075);
+        }
+        for &(center, elem, radius) in &snapshot.elemental_bursts {
+            if !radius.is_finite() || radius <= 0.0 {
+                continue;
+            }
+            let _ = self.transient_lights.spawn_elemental_burst(
+                center,
+                vfx_element_light_rgb(elem),
+                radius.max(260.0),
+                5.0,
+                0.35,
+            );
+        }
+        self.transient_lights
+            .set_phaselock_orb_light(snapshot.phaselock_orb.map(|o| o.position));
         if !snapshot.shot_vfx.is_empty()
             && let Some(muzzle) = active_muzzle
         {
@@ -2457,6 +2576,12 @@ impl Drawer for PlayDrawer {
         self.status_toast = snapshot.status_toast.clone();
         self.injured_tip = snapshot.injured_tip.clone();
         self.down_post_process = snapshot.down_post_process;
+        if snapshot.fast_travel_warp_alpha.is_finite() && snapshot.fast_travel_warp_alpha > 0.0 {
+            self.down_post_process.new_u_tunnel_alpha = self
+                .down_post_process
+                .new_u_tunnel_alpha
+                .max(snapshot.fast_travel_warp_alpha.clamp(0.0, 1.0));
+        }
         self.down_camera = snapshot.down_camera;
         self.pause_menu = snapshot.pause_menu.clone();
         self.floating_damage = snapshot.floating_damage.clone();
@@ -2476,8 +2601,12 @@ impl Drawer for PlayDrawer {
         self.hide_viewmodel_for_scope = snapshot.hide_viewmodel_for_scope;
         self.hide_hip_crosshair = snapshot.hide_hip_crosshair;
         self.menu_podium_avatar = snapshot.menu_podium_avatar;
+        self.active_podium_class = snapshot.active_podium_class;
+        self.podium_maya
+            .set_active_vault_hunter(snapshot.active_podium_class);
         if let Some(ui) = self.ui.as_mut() {
             ui.set_hud_skill_class_overlay(self.hud_skill_class.clone());
+            ui.set_hud_ground_loot_card(snapshot.ground_loot_card.clone());
             ui.set_front_end_open(self.front_end_menu.is_some());
             ui.set_hide_hip_crosshair(self.hide_hip_crosshair);
         }
@@ -2719,6 +2848,13 @@ impl Drawer for PlayDrawer {
             || in_respawn_cinematic
             || matches!(self.down_phase, DownPhase::BleedingOut | DownPhase::Respawning);
         let renderer = self.renderer.as_mut().ok_or("the scene is not attached")?;
+        let merged_lights = merge_frame_dynamic_lights(
+            &self.dynamic_lights,
+            &self.transient_lights.active_lights(),
+            view.eye,
+            crate::lighting::MAX_DYNAMIC_LIGHTS,
+        );
+        renderer.update_dynamic_lights(queue, &merged_lights);
         renderer
             .post_process_mut()
             .set_down_post_process(self.down_post_process);
@@ -2746,6 +2882,7 @@ impl Drawer for PlayDrawer {
             &mut self.podium_maya,
             self.rerez_visual,
             self.menu_podium_avatar,
+            self.active_podium_class,
             self.cooked.as_deref(),
         )?;
         if wants_inv_3d
@@ -2836,6 +2973,7 @@ impl Drawer for PlayDrawer {
         let mut bl2_front_end_ready = false;
         let mut bl2_pause_ready = false;
         let mut bl2_fast_travel_ready = false;
+        let mut bl2_scope_ready = false;
         if let Some(ui) = &mut self.ui {
             if let Some(ref fe_state) = self.front_end_menu {
                 bl2_front_end_ready =
@@ -2856,6 +2994,30 @@ impl Drawer for PlayDrawer {
                 bl2_vendor_ready =
                     ui.encode_vendor(device, queue, encoder, target, size, vendor_view)?;
             } else if !in_respawn_cinematic {
+                if self.inventory_ui.is_none()
+                    && let Some(ref scope) = self.scope_overlay
+                    && scope.alpha > 0.01
+                {
+                    let scope_family = self
+                        .loadout_hud
+                        .as_ref()
+                        .map(|h| h.weapon_family)
+                        .or_else(|| self.weapons.as_ref().map(LoadoutVisuals::active_family))
+                        .unwrap_or(WeaponFamily::Pistol);
+                    let scope_mfr = self
+                        .loadout_hud
+                        .as_ref()
+                        .map(|h| h.manufacturer.as_str());
+                    bl2_scope_ready = ui.encode_scope(
+                        device,
+                        encoder,
+                        target,
+                        size,
+                        scope,
+                        scope_family,
+                        scope_mfr,
+                    )?;
+                }
                 if self.inventory_ui.is_some() || self.inv_presentation.is_closing_fade(false) {
                     ui.set_inventory_presentation(
                         self.inv_presentation.sway_yaw_deg(),
@@ -3049,7 +3211,9 @@ impl Drawer for PlayDrawer {
                     r.extend(crate::overlay::rects_dialog_subtitle(size.0, size.1, sub));
                 }
                 let mut wd3 = OverlayRenderer::new();
-                if let Some(ref scope) = self.scope_overlay {
+                if !bl2_scope_ready
+                    && let Some(ref scope) = self.scope_overlay
+                {
                     wd3.push_scope_overlay(size, scope);
                 }
                 if let Some(ref mm) = self.minimap {
@@ -3143,4 +3307,39 @@ impl Drawer for PlayDrawer {
         Ok(())
     }
 }
+
+/// Linear RGB tint for transient GPU combat lights spawned from [`VfxElement`] flashes/bursts
+/// (lane WFG-INT / WF4; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+const fn vfx_element_light_rgb(elem: VfxElement) -> [f32; 3] {
+    match elem {
+        VfxElement::Kinetic => [1.0, 0.78, 0.45],
+        VfxElement::Fire => [1.0, 0.35, 0.08],
+        VfxElement::Shock => [0.25, 0.72, 1.0],
+        VfxElement::Corrosive => [0.35, 1.0, 0.22],
+        VfxElement::Explosive => [1.0, 0.65, 0.15],
+        VfxElement::Slag => [0.75, 0.22, 1.0],
+    }
+}
+
+/// Maps a Sanctuary NPC speaker label to its Wwise NPC voice bark cue (`NpcVoice*`), if recognized
+/// (lane WFG-INT / WF3; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+fn npc_voice_cue_for_speaker(speaker: &str) -> Option<PlayAudioCue> {
+    let lower = speaker.trim().to_ascii_lowercase();
+    if lower.contains("marcus") {
+        Some(PlayAudioCue::NpcVoiceMarcus)
+    } else if lower.contains("moxxi") {
+        Some(PlayAudioCue::NpcVoiceMoxxi)
+    } else if lower.contains("scooter") {
+        Some(PlayAudioCue::NpcVoiceScooter)
+    } else if lower.contains("claptrap") {
+        Some(PlayAudioCue::NpcVoiceClaptrap)
+    } else if lower.contains("roland") {
+        Some(PlayAudioCue::NpcVoiceRoland)
+    } else if lower.contains("lilith") {
+        Some(PlayAudioCue::NpcVoiceLilith)
+    } else {
+        None
+    }
+}
+
 
