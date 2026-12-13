@@ -2369,9 +2369,8 @@ impl Drawer for PlayDrawer {
             None => 0.0,
         };
         if let Some(audio) = &mut self.audio {
-            audio.sync_snapshot(snapshot, audio_dt);
             audio.set_zone_music(snapshot.zone_music_track);
-            audio.update_zone_music(audio_dt);
+            audio.sync_snapshot(snapshot, audio_dt);
             let now_s = snapshot.sim_time.as_secs_f64();
             let listener_pos = self.view.map(|v| v.eye);
             let world_has_chest_open = snapshot.world_audio_cues.contains(&WorldAudioCue::ChestOpen);
@@ -2430,6 +2429,9 @@ impl Drawer for PlayDrawer {
                 |w| w.active_muzzle_world(&view),
             )
         });
+        if clamped_vfx_dt > 0.0 {
+            self.transient_lights.step(clamped_vfx_dt);
+        }
         if let Some((pos, rgb)) = snapshot.muzzle_light_flash {
             let _ = self.transient_lights.spawn_muzzle_flash(pos, rgb, 320.0, 0.075);
         } else if snapshot.shot.is_some_and(|s| s.this_frame)
@@ -2439,6 +2441,9 @@ impl Drawer for PlayDrawer {
             let _ = self.transient_lights.spawn_muzzle_flash(muzzle, rgb, 320.0, 0.075);
         }
         for &(center, elem, radius) in &snapshot.elemental_bursts {
+            if !radius.is_finite() || radius <= 0.0 {
+                continue;
+            }
             let _ = self.transient_lights.spawn_elemental_burst(
                 center,
                 vfx_element_light_rgb(elem),
@@ -2449,9 +2454,6 @@ impl Drawer for PlayDrawer {
         }
         self.transient_lights
             .set_phaselock_orb_light(snapshot.phaselock_orb.map(|o| o.position));
-        if clamped_vfx_dt > 0.0 {
-            self.transient_lights.step(clamped_vfx_dt);
-        }
         if !snapshot.shot_vfx.is_empty()
             && let Some(muzzle) = active_muzzle
         {

@@ -2100,13 +2100,19 @@ impl PlayWorld {
                 .iter()
                 .find(|c| c.id == target_id)
                 .is_some_and(|c| {
+                    let half_h = if c.capsule_half_height_uu.is_finite() && c.capsule_half_height_uu > 0.0 {
+                        c.capsule_half_height_uu
+                    } else {
+                        82.0
+                    };
                     let enemy_pos = [
                         c.location[0] as f32,
                         c.location[1] as f32,
-                        c.location[2] as f32,
+                        (c.location[2] - half_h) as f32,
                     ];
+                    let enemy_height = (2.0 * half_h) as f32;
                     let hit_f = [hit_pt[0] as f32, hit_pt[1] as f32, hit_pt[2] as f32];
-                    is_crit_hit_position(enemy_pos, 164.0, hit_f)
+                    is_crit_hit_position(enemy_pos, enemy_height, hit_f)
                 });
             let is_melee_crit = was_stealth || crit_zone;
             // When `strike.stagger` is set without an actual critical hit, apply non-crit damage
@@ -2960,11 +2966,16 @@ impl PlayWorld {
                 }
                 existing.hp = if c.hp.is_finite() { c.hp.max(0.0) } else { 0.0 };
             } else if c.alive {
+                let safe_max_hp = if c.max_hp.is_finite() && c.max_hp > 0.0 {
+                    c.max_hp.max(1.0)
+                } else {
+                    1.0
+                };
                 let obj = self.target_registry.register(
                     c.id.clone(),
                     c.location,
                     crate::play::world_sync::FALLBACK_ENEMY_SHAPE,
-                    c.max_hp.max(1.0),
+                    safe_max_hp,
                     TargetSurface::Flesh,
                     true,
                 );
@@ -4082,29 +4093,60 @@ impl PlayWorld {
                     .and_then(PlayLoadout::active_slot)
                     .map(|s| &s.stats);
                 let s = &slot.stats;
-                let pellets = s.projectiles.unwrap_or(1.0).round().max(1.0) as u32;
-                let total_dmg = s.damage * f64::from(pellets);
-                let eq_total_dmg = eq_stats.map(|e| {
-                    let ep = e.projectiles.unwrap_or(1.0).round().max(1.0);
-                    e.damage * ep
+                let safe_pellets = s
+                    .projectiles
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .unwrap_or(1.0)
+                    .round()
+                    .clamp(1.0, 999.0);
+                let pellets = safe_pellets as u32;
+                let safe_dmg = if s.damage.is_finite() && s.damage >= 0.0 {
+                    s.damage.min(1.0e9)
+                } else {
+                    0.0
+                };
+                let total_dmg = safe_dmg * f64::from(pellets);
+                let eq_total_dmg = eq_stats.and_then(|e| {
+                    if !e.damage.is_finite() || e.damage < 0.0 {
+                        return None;
+                    }
+                    let ep = e
+                        .projectiles
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                        .unwrap_or(1.0)
+                        .round()
+                        .clamp(1.0, 999.0);
+                    let prod = e.damage * ep;
+                    prod.is_finite().then_some(prod)
                 });
                 let dmg_str = if pellets > 1 {
-                    format!("{}x{}", s.damage.round().max(0.0) as u32, pellets)
+                    format!("{}x{}", safe_dmg.round() as u32, pellets)
                 } else {
-                    format!("{}", s.damage.round().max(0.0) as u32)
+                    format!("{}", safe_dmg.round() as u32)
                 };
-                let accuracy = (100.0 - s.spread_degrees * 8.0).clamp(10.0, 99.9);
-                let eq_accuracy = eq_stats.map(|e| (100.0 - e.spread_degrees * 8.0).clamp(10.0, 99.9));
-                let fire_rate = if s.fire_interval > 1e-4 {
+                let accuracy = if s.spread_degrees.is_finite() {
+                    (100.0 - s.spread_degrees * 8.0).clamp(10.0, 99.9)
+                } else {
+                    10.0
+                };
+                let eq_accuracy = eq_stats
+                    .filter(|e| e.spread_degrees.is_finite())
+                    .map(|e| (100.0 - e.spread_degrees * 8.0).clamp(10.0, 99.9));
+                let fire_rate = if s.fire_interval.is_finite() && s.fire_interval > 1e-4 {
                     1.0 / s.fire_interval
                 } else {
                     0.0
                 };
                 let eq_fire_rate = eq_stats
-                    .filter(|e| e.fire_interval > 1e-4)
+                    .filter(|e| e.fire_interval.is_finite() && e.fire_interval > 1e-4)
                     .map(|e| 1.0 / e.fire_interval);
-                let reload_s = s.reload_time.unwrap_or(2.0);
-                let eq_reload_s = eq_stats.and_then(|e| e.reload_time);
+                let reload_s = s
+                    .reload_time
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .unwrap_or(2.0);
+                let eq_reload_s = eq_stats
+                    .and_then(|e| e.reload_time)
+                    .filter(|v| v.is_finite() && *v >= 0.0);
                 let mag = s.clip_size.unwrap_or(0).max(0) as f64;
                 let eq_mag = eq_stats.and_then(|e| e.clip_size).map(|m| m.max(0) as f64);
 
@@ -4135,8 +4177,11 @@ impl PlayWorld {
                     DamageElement::Normal => None,
                     other => Some(other.label().to_string()),
                 };
-                let value_credits = (slot.level.max(1) * 45)
-                    .saturating_add((total_dmg.round().max(0.0) as u32).saturating_mul(2));
+                let value_credits = slot
+                    .level
+                    .max(1)
+                    .saturating_mul(45)
+                    .saturating_add((total_dmg.round().clamp(0.0, f64::from(u32::MAX)) as u32).saturating_mul(2));
                 Some(HudGroundLootCardView {
                     title: slot.formatted_title(),
                     rarity_name: slot.rarity_name.clone(),
@@ -7027,6 +7072,16 @@ impl Simulation for PlayWorld {
                     ..DownPostProcessParams::default()
                 },
                 warp_alpha,
+            )
+        } else if self.quit_requested && self.pending_map_transition.is_some() {
+            let speed_mode = self.host_down.speed_mode();
+            (
+                DownPostProcessParams {
+                    new_u_tunnel_alpha: 1.0,
+                    new_u_tunnel_time: self.sim_time_sec * speed_mode.tunnel_visual_speed_scale(),
+                    ..DownPostProcessParams::default()
+                },
+                1.0,
             )
         } else if let Some(elapsed) = self.fast_travel_tunnel_sec {
             let speed_mode = self.host_down.speed_mode();
