@@ -2502,6 +2502,126 @@ pub fn zoom_fov_for_sight(family: WeaponFamily, sight_part_hint: Option<&str>) -
     }
 }
 
+/// Returns the live-confirmed Borderlands 2 ADS foot-speed attribute modifier
+/// (`ZoomExternalAttributeEffects`) for an optional weapon sight part name.
+///
+/// AI-assisted (Antigravity / Gemini 4 Neon). Lane WF1 (`lane/wf1-native-scopes-and-ads-parity`).
+///
+/// Confirmed in running `Borderlands2.exe` (`docs/verification/WAVE_DE_REALGAME_PARITY.md`,
+/// 2026-12-13 `bl-sdk` live probe across all 40 loaded sight parts):
+/// - `-3.0` on `FremingtonsEdge` (`Sniper_Sight_Hyperion_FremingtonsEdge`)
+/// - `-1.0` on `Buffalo` / `Longbow` (`Sniper_Sight_None_Buffalo`, `Sniper_Sight_None_Longbow`)
+/// - `0.0` on iron sights / `None` (`*_Sight_None`, `IronSight`, non-sight parts, or `None`)
+/// - `-2.0` on all other standard sights / scopes
+pub fn ads_foot_speed_modifier(sight_part: Option<&str>) -> f32 {
+    let Some(raw) = sight_part else {
+        return 0.0;
+    };
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() || !(lower.contains("sight") || lower.contains("scope")) {
+        return 0.0;
+    }
+    if lower.contains("fremington") {
+        return -3.0;
+    }
+    if lower.contains("buffalo") || lower.contains("longbow") {
+        return -1.0;
+    }
+    if lower.contains("sight_none") || lower.contains("ironsight") || lower.contains("iron_sight") {
+        return 0.0;
+    }
+    -2.0
+}
+
+/// Maps [`ads_foot_speed_modifier`] onto a safe host movement-speed multiplier clamped in
+/// `0.25..=1.0` (`1.0` for iron/none `0.0`, `0.75` for Buffalo/Longbow `-1.0`, `0.50` for
+/// standard sights `-2.0`, `0.25` for Fremington's Edge `-3.0`).
+///
+/// AI-assisted (Antigravity / Gemini 4 Neon). Lane WF1.
+///
+/// **Status (`AGENTS.md` rule 7):** Underlying modifier values (`0.0`, `-1.0`, `-2.0`, `-3.0`)
+/// are live-confirmed (`docs/verification/WAVE_DE_REALGAME_PARITY.md`); this linear host
+/// movement-speed scale curve (`(1.0 + 0.25 * modifier).clamp(0.25, 1.0)`) is **UNVERIFIED**
+/// in the running game.
+pub fn ads_foot_speed_scale(sight_part: Option<&str>) -> f32 {
+    let modifier = ads_foot_speed_modifier(sight_part);
+    if !modifier.is_finite() {
+        return 1.0;
+    }
+    (1.0 + 0.25 * modifier).clamp(0.25, 1.0)
+}
+
+/// Returns the live-confirmed Borderlands 2 ADS weapon spread attribute modifier
+/// (`ZoomWeaponAttributeEffects`) for an optional weapon sight part name.
+///
+/// AI-assisted (Antigravity / Gemini 4 Neon). Lane WF1 (`lane/wf1-native-scopes-and-ads-parity`).
+///
+/// Confirmed in running `Borderlands2.exe` (`docs/verification/WAVE_DE_REALGAME_PARITY.md`,
+/// 2026-12-13 `bl-sdk` live probe across all 40 loaded sight parts):
+/// - Jakobs sights: `-0.5`
+/// - Hyperion sights (including `FremingtonsEdge`): `-0.4`
+/// - Dahl sights: `-0.3`
+/// - Shotgun Bandit (`SG_Sight_Bandit`) and `SG_Sight_None`: `-0.25`
+/// - Maliwan and Torgue sights: `-0.2`
+/// - Vladof sights: `-0.15`
+/// - `0.0` otherwise (`None`, empty, non-sight parts, other `*_Sight_None`, non-shotgun Bandit, Tediore)
+pub fn ads_spread_modifier(sight_part: Option<&str>) -> f32 {
+    let Some(raw) = sight_part else {
+        return 0.0;
+    };
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.is_empty() || !(lower.contains("sight") || lower.contains("scope")) {
+        return 0.0;
+    }
+    let is_shotgun = lower.contains("sg_") || lower.contains("shotgun");
+    if lower.contains("sight_none") || lower.contains("ironsight") || lower.contains("iron_sight") {
+        return if is_shotgun && lower.contains("sight_none") {
+            -0.25
+        } else {
+            0.0
+        };
+    }
+    if lower.contains("jakobs") {
+        -0.5
+    } else if lower.contains("hyperion") || lower.contains("fremington") {
+        -0.4
+    } else if lower.contains("dahl") {
+        -0.3
+    } else if is_shotgun && lower.contains("bandit") {
+        -0.25
+    } else if lower.contains("maliwan") || lower.contains("torgue") {
+        -0.2
+    } else if lower.contains("vladof") {
+        -0.15
+    } else {
+        0.0
+    }
+}
+
+/// First-person foreground weapon/arms FOV (`pc.GetFOVAngleForeground()`) in degrees for each
+/// Borderlands 2 [`WeaponFamily`].
+///
+/// AI-assisted (Antigravity / Gemini 4 Neon). Lane WF1 (`lane/wf1-native-scopes-and-ads-parity`).
+///
+/// **Verification status (`AGENTS.md` rule 7):**
+/// - `WeaponFamily::Pistol` (`60.0°`) and `WeaponFamily::Shotgun` (`45.0°`): **live-confirmed** in
+///   running `Borderlands2.exe` (`docs/verification/WAVE_DE_REALGAME_PARITY.md`, 2026-12-13
+///   `bl-sdk` probe).
+/// - `WeaponFamily::Smg` (`55.0°`), `WeaponFamily::AssaultRifle` (`55.0°`),
+///   `WeaponFamily::SniperRifle` (`50.0°`), and `WeaponFamily::Launcher` (`50.0°`): **UNVERIFIED**
+///   host stand-in values in the `50.0°..=55.0°` band.
+pub const fn foreground_fov_deg_for_family(family: WeaponFamily) -> f32 {
+    match family {
+        WeaponFamily::Pistol => 60.0,
+        WeaponFamily::Shotgun => 45.0,
+        // UNVERIFIED host stand-ins (50.0..=55.0 deg; only Pistol 60.0 and Shotgun 45.0 confirmed live).
+        WeaponFamily::Smg => 55.0,
+        WeaponFamily::AssaultRifle => 55.0,
+        WeaponFamily::SniperRifle => 50.0,
+        WeaponFamily::Launcher => 50.0,
+    }
+}
+
 /// Smooth Aim Down Sights (ADS) zoom, spread, recoil, and scoped-lens overlay controller
 /// (lanes WD1 / WE1; **UNVERIFIED** host stand-in presentation).
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -3546,5 +3666,168 @@ mod firing_profile_tests {
             let mag = bad_ads.zoom_magnification(bad);
             assert!(mag.is_finite() && (1.0..=12.0).contains(&mag));
         }
+    }
+
+    #[test]
+    fn wf1_ads_foot_speed_modifier_and_scale_match_live_parity_and_edge_cases() {
+        // Iron / None / empty / whitespace / non-sight parts -> 0.0 modifier, 1.0 scale.
+        for iron in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("Pistol_Sight_None"),
+            Some("SG_Sight_None"),
+            Some("AR_Sight_None"),
+            Some("SMG_Sight_None"),
+            Some("AR_IronSight"),
+            Some("Iron_Sight"),
+            Some("Body_Hyperion"),
+            Some("Body_FremingtonsEdge"),
+            Some("Barrel_Buffalo"),
+        ] {
+            assert_eq!(
+                ads_foot_speed_modifier(iron),
+                0.0,
+                "expected 0.0 foot speed modifier for {iron:?}"
+            );
+            assert_eq!(
+                ads_foot_speed_scale(iron),
+                1.0,
+                "expected 1.0 foot speed scale for {iron:?}"
+            );
+        }
+
+        // Buffalo / Longbow unscoped sniper sights -> -1.0 modifier, 0.75 scale (case-insensitive).
+        for unique_iron in [
+            "Sniper_Sight_None_Buffalo",
+            "sniper_sight_none_longbow",
+            "  BUFFALO_SIGHT_NONE  ",
+            "LONGBOW_SIGHT",
+        ] {
+            assert_eq!(ads_foot_speed_modifier(Some(unique_iron)), -1.0);
+            assert!((ads_foot_speed_scale(Some(unique_iron)) - 0.75).abs() < 1e-6);
+        }
+
+        // Standard sights across all families -> -2.0 modifier, 0.50 scale.
+        for std_sight in [
+            "Pistol_Sight_Dahl",
+            "PISTOL_SIGHT_HYPERION",
+            "SG_Sight_Bandit",
+            "sg_sight_jakobs",
+            "AR_Sight_Torgue",
+            "SMG_Sight_Tedior",
+            "RL_Sight_Maliwan",
+            "Sniper_Sight_Vladof",
+            "Hyperion_Scope",
+            "Reflex_Sight",
+        ] {
+            assert_eq!(
+                ads_foot_speed_modifier(Some(std_sight)),
+                -2.0,
+                "expected -2.0 for {std_sight}"
+            );
+            assert!((ads_foot_speed_scale(Some(std_sight)) - 0.50).abs() < 1e-6);
+        }
+
+        // Fremington's Edge -> -3.0 modifier, 0.25 scale (clamped cleanly at lower bound).
+        for frem in [
+            "Sniper_Sight_Hyperion_FremingtonsEdge",
+            "  sniper_sight_hyperion_fremingtonsedge  ",
+            "Fremington_Scope",
+        ] {
+            assert_eq!(ads_foot_speed_modifier(Some(frem)), -3.0);
+            assert!((ads_foot_speed_scale(Some(frem)) - 0.25).abs() < 1e-6);
+        }
+
+        // Scale always stays finite and within 0.25..=1.0.
+        for sample in [
+            None,
+            Some("Pistol_Sight_None"),
+            Some("Sniper_Sight_None_Buffalo"),
+            Some("Pistol_Sight_Dahl"),
+            Some("Sniper_Sight_Hyperion_FremingtonsEdge"),
+        ] {
+            let s = ads_foot_speed_scale(sample);
+            assert!(s.is_finite() && (0.25..=1.0).contains(&s));
+        }
+    }
+
+    #[test]
+    fn wf1_ads_spread_modifier_matches_live_confirmed_manufacturers_and_shotgun_rules() {
+        // Confirmed per-manufacturer spread modifiers (`WAVE_DE_REALGAME_PARITY.md`).
+        assert!((ads_spread_modifier(Some("Sniper_Sight_Jakobs")) - (-0.5)).abs() < 1e-6);
+        assert!((ads_spread_modifier(Some("  AR_SIGHT_JAKOBS  ")) - (-0.5)).abs() < 1e-6);
+        assert!((ads_spread_modifier(Some("Pistol_Sight_Hyperion")) - (-0.4)).abs() < 1e-6);
+        assert!(
+            (ads_spread_modifier(Some("Sniper_Sight_Hyperion_FremingtonsEdge")) - (-0.4)).abs()
+                < 1e-6
+        );
+        assert!((ads_spread_modifier(Some("dahl_scope")) - (-0.3)).abs() < 1e-6);
+        assert!((ads_spread_modifier(Some("Pistol_Sight_Dahl")) - (-0.3)).abs() < 1e-6);
+        assert!((ads_spread_modifier(Some("SG_Sight_Bandit")) - (-0.25)).abs() < 1e-6);
+        assert!((ads_spread_modifier(Some("shotgun_sight_bandit")) - (-0.25)).abs() < 1e-6);
+        assert!((ads_spread_modifier(Some("SG_Sight_None")) - (-0.25)).abs() < 1e-6);
+        assert!((ads_spread_modifier(Some("  sg_sight_none  ")) - (-0.25)).abs() < 1e-6);
+        assert!((ads_spread_modifier(Some("Shotgun_Sight_None")) - (-0.25)).abs() < 1e-6);
+        assert!((ads_spread_modifier(Some("RL_Sight_Maliwan")) - (-0.2)).abs() < 1e-6);
+        assert!((ads_spread_modifier(Some("SG_Sight_Torgue")) - (-0.2)).abs() < 1e-6);
+        assert!((ads_spread_modifier(Some("AR_Sight_Vladof")) - (-0.15)).abs() < 1e-6);
+
+        // Non-shotgun Bandit, Tediore, non-shotgun Sight_None, iron sights, and non-sight parts -> 0.0.
+        for zero_case in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("Pistol_Sight_None"),
+            Some("AR_Sight_None"),
+            Some("SMG_Sight_None"),
+            Some("Sniper_Sight_None_Buffalo"),
+            Some("Sniper_Sight_None_Longbow"),
+            Some("AR_Sight_Bandit"),
+            Some("Pistol_Sight_Bandit"),
+            Some("SMG_Sight_Bandit"),
+            Some("RL_Sight_Bandit"),
+            Some("SMG_Sight_Tedior"),
+            Some("Pistol_Sight_Tediore"),
+            Some("Body_Jakobs"),
+            Some("Grip_Hyperion"),
+            Some("SG_Barrel_Bandit"),
+            Some("AR_IronSight"),
+        ] {
+            assert_eq!(
+                ads_spread_modifier(zero_case),
+                0.0,
+                "expected 0.0 spread modifier for {zero_case:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn wf1_foreground_fov_deg_for_family_matches_live_confirmed_and_unverified_bounds() {
+        // Live-confirmed (`WAVE_DE_REALGAME_PARITY.md`: pc.GetFOVAngleForeground()).
+        assert_eq!(foreground_fov_deg_for_family(WeaponFamily::Pistol), 60.0);
+        assert_eq!(foreground_fov_deg_for_family(WeaponFamily::Shotgun), 45.0);
+
+        // UNVERIFIED families remain finite and strictly in 50.0..=55.0 deg.
+        for family in [
+            WeaponFamily::Smg,
+            WeaponFamily::AssaultRifle,
+            WeaponFamily::SniperRifle,
+            WeaponFamily::Launcher,
+        ] {
+            let fov = foreground_fov_deg_for_family(family);
+            assert!(
+                fov.is_finite() && (50.0..=55.0).contains(&fov),
+                "expected {family:?} foreground FOV in 50.0..=55.0, got {fov}"
+            );
+        }
+
+        // Verify AdsState effective_fov_deg composes safely with foreground FOV and NaN/Inf inputs.
+        let mut ads = AdsState::new(WeaponFamily::Shotgun);
+        ads.set_zoom_fov_deg(zoom_fov_for_sight(WeaponFamily::Shotgun, Some("SG_Sight_Hyperion")));
+        ads.blend = 1.0;
+        assert!(ads.effective_fov_deg(foreground_fov_deg_for_family(WeaponFamily::Shotgun)).is_finite());
+        assert!(ads.effective_fov_deg(f32::NAN).is_finite());
+        assert!(ads.effective_fov_deg(f32::INFINITY).is_finite());
     }
 }

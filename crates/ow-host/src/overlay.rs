@@ -10,7 +10,9 @@
 //! conversion). [`Overlay`] draws them in one pass over the frame (load, no depth), and [`paint`] paints the same
 //! rectangles into a screenshot's pixels, since the scene capture draws the scene only.
 
+use ow_assets::swf_movie::ScopeSwfBundle;
 use ow_core::num::{cos_f64, pow_f64, sin_f64, sqrt_f64};
+use ow_ui::movie::{AsValue, MovieDescriptor, MovieError, MovieHandle, MoviePlayer};
 
 use crate::down::DownPhase;
 use crate::frame::Mat4;
@@ -18,7 +20,9 @@ use crate::inventory::{
     BACKPACK_VISIBLE_ROWS, CompareArrow, GearSlotKind, InventoryItemCardView, InventoryOverlayView,
     InventoryPanelFocus, ItemMark,
 };
+use crate::loadout::WeaponFamily;
 use crate::sim::{HudSnapshot, LoadoutHudView, ShotView};
+use crate::ui::{RuffleMoviePlayer, UiScaleMode, rewrite_swf_stage_rect};
 use crate::vendors::{VendorOverlayView, VendorTab};
 
 /// How long the impact marker stays, simulation steps (2 s at 1/60 s).
@@ -4784,6 +4788,1067 @@ pub fn rects_scope_overlay(width: u32, height: u32, state: &ScopeOverlayState) -
     out
 }
 
+// ------------------------------------------------------------------------------------------------
+// Lane WF1: Native BL2 Scaleform Weapon Scope Driver (`UI_Scopes.Scopes`, Ruffle 0.7.1)
+// ------------------------------------------------------------------------------------------------
+
+/// Clean-room verification record note for [`Bl2ScopeMovieDriver`].
+///
+/// AI-assisted (Antigravity / Gemini 4 Neon). Lane WF1 (`lane/wf1-native-scopes-and-ads-parity`).
+pub const SCOPE_MOVIE_RECORD: &str =
+    "observed UI_Scopes.Scopes & UI_Scopes.Scopes_Definition in Startup.upk and WeaponScopeGFxMovie.InitializeFromWeapon in WillowGame.upk; host frame sync and fallback mappings UNVERIFIED in live game";
+
+/// Reference stage width in pixels matching `UI_Scopes.Scopes` (`1280x720`).
+pub const SCOPE_STAGE_WIDTH: u32 = 1280;
+
+/// Reference stage height in pixels matching `UI_Scopes.Scopes` (`1280x720`).
+pub const SCOPE_STAGE_HEIGHT: u32 = 720;
+
+/// Virtual movie path used when staging `UI_Scopes.Scopes` inside [`RuffleMoviePlayer`].
+pub const SCOPE_VIRTUAL_PATH: &str = "UI_Scopes/Scopes.swf";
+
+/// Maximum pre-warm frames stepped at 24 fps while booting `UI_Scopes.Scopes`
+/// (**UNVERIFIED** host bound).
+pub const SCOPE_PREWARM_FRAMES: u32 = 16;
+
+/// Settle frames stepped after boot or state changes before returning to 0-AVM1-call idle caching
+/// (**UNVERIFIED** host choice).
+pub const SCOPE_SETTLE_FRAMES: u8 = 4;
+
+/// Settled open frame index in `UI_Scopes.Scopes` (root frame 1 `"in"` tweens into frame 4 `stop()`).
+const SCOPE_OPEN_SETTLED_FRAME: f64 = 4.0;
+
+/// Root frame label in `UI_Scopes.Scopes` that removes `scope` and overscan mask (frame 18 `stop()`).
+const SCOPE_OFF_FRAME_LABEL: &str = "off";
+
+/// Root frame label in `UI_Scopes.Scopes` that places `scope` (frame 1).
+const SCOPE_IN_FRAME_LABEL: &str = "in";
+
+/// Positive AVM1 `attachMovie` depth used when attaching modular scope parts onto `scope.*`
+/// containers (replaces any prior instance cleanly without clobbering depth-1 overscan border).
+const SCOPE_ATTACH_DEPTH: f64 = 10.0;
+
+/// Elemental badge frame selector for `scope.housing.MyScopeHousingInstance.elemental`
+/// (observed in `UI_Scopes.Scopes` and `WillowGame.upk` `WeaponScopeGFxMovie.GetElementalName`;
+/// live in-game display parity is **UNVERIFIED**).
+///
+/// AI-assisted (Antigravity / Gemini 4 Neon). Lane WF1.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum ScopeElementKind {
+    #[default]
+    None,
+    Fire,
+    Shock,
+    Corrosive,
+    Slag,
+    Explosive,
+}
+
+impl ScopeElementKind {
+    /// Frame label passed to `housing.elemental.gotoAndStop(...)` (observed in `UI_Scopes.Scopes`
+    /// and `WeaponScopeGFxMovie.GetElementalName`: `"none"`, `"fire"`, `"shock"`, `"corrosive"`,
+    /// `"slag"`, `"explosive"`).
+    pub const fn flash_label(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Fire => "fire",
+            Self::Shock => "shock",
+            Self::Corrosive => "corrosive",
+            Self::Slag => "slag",
+            Self::Explosive => "explosive",
+        }
+    }
+
+    /// Infers a best-effort [`ScopeElementKind`] from a linear RGB tint (`ScopeOverlayState::element_rgb`)
+    /// when no explicit element enum is supplied (**UNVERIFIED** host stand-in).
+    pub fn from_rgb(rgb: Option<[f32; 3]>) -> Self {
+        let Some([r, g, b]) = rgb else {
+            return Self::None;
+        };
+        if !(r.is_finite() && g.is_finite() && b.is_finite()) {
+            return Self::None;
+        }
+        let max_c = r.max(g).max(b);
+        if max_c <= 0.05 {
+            return Self::None;
+        }
+        if g > r * 1.25 && g > b * 1.25 {
+            Self::Corrosive
+        } else if r > 0.45 && b > 0.45 && g < r * 0.75 {
+            Self::Slag
+        } else if b > r * 1.2 && b >= g * 0.9 {
+            Self::Shock
+        } else if r > b * 1.4 && g > 0.55 * r {
+            Self::Explosive
+        } else if r > g * 1.2 && r > b * 1.2 {
+            Self::Fire
+        } else {
+            Self::None
+        }
+    }
+}
+
+/// Resolved `UI_Scopes.Scopes` `ExportAssets` linkage names matching
+/// `WeaponScopeGFxMovie.InitializeFromWeapon` (`WillowGame.upk`) and `UI_Scopes.Scopes_Definition`
+/// (`Startup.upk`).
+///
+/// AI-assisted (Antigravity / Gemini 4 Neon). Lane WF1.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopeLinkageSet {
+    /// Confirmed `WeaponScopeGFxDefinition.LinkageMappings_Manufacturers` value
+    /// (`"Bandit"`, `"Dahl"`, `"Hyperion"`, `"Jakobs"`, `"Maliwan"`, `"Tediore"`, `"Torgue"`, `"Vladof"`).
+    pub manufacturer_linkage: &'static str,
+    /// Confirmed `WeaponScopeGFxDefinition.LinkageMappings_WeaponTypes` value
+    /// (`"AR"`, `"Pistol"`, `"Shotgun"`, `"SMG"`, `"Sniper"`, `"Rocket"`).
+    pub weapon_type_linkage: &'static str,
+    /// `housing<Manufacturer><WeaponType>` export symbol attached to `scope.housing`.
+    pub housing: String,
+    /// `stock<Manufacturer><WeaponType>` export symbol attached to `scope.stock` (`None` for Pistols).
+    pub stock: Option<String>,
+    /// `grip<Manufacturer><WeaponType>` export symbol attached to `scope.grip`.
+    pub grip: String,
+    /// `collateral<Manufacturer>` export symbol attached to `scope.collateral`.
+    pub collateral: String,
+    /// `crosshairs<Manufacturer><WeaponType>` export symbol attached to `scope.crosshairs.outer`.
+    pub crosshairs: String,
+}
+
+/// Returns whether `UI_Scopes.Scopes` exports `housing`/`grip`/`crosshairs` symbols for
+/// `(manufacturer_linkage, weapon_type_linkage)` (observed across all 136 `ExportAssets` entries
+/// in `Startup.upk`'s `UI_Scopes.Scopes`).
+fn scope_export_pair_exists(mfg: &str, wtype: &str) -> bool {
+    match mfg {
+        "Bandit" => matches!(wtype, "AR" | "Pistol" | "Shotgun" | "SMG" | "Rocket"),
+        "Dahl" => matches!(wtype, "AR" | "Pistol" | "SMG" | "Sniper"),
+        "Hyperion" => matches!(wtype, "Pistol" | "Shotgun" | "SMG" | "Sniper"),
+        "Jakobs" => matches!(wtype, "AR" | "Pistol" | "Shotgun" | "Sniper"),
+        "Maliwan" => matches!(wtype, "Pistol" | "SMG" | "Sniper" | "Rocket"),
+        "Tediore" => matches!(wtype, "Pistol" | "Shotgun" | "SMG" | "Rocket"),
+        "Torgue" => matches!(wtype, "AR" | "Pistol" | "Shotgun" | "Rocket"),
+        "Vladof" => matches!(wtype, "AR" | "Pistol" | "Sniper" | "Rocket"),
+        _ => false,
+    }
+}
+
+/// Fallback weapon-type linkage for a manufacturer when the requested `(mfg, weapon_type)` does
+/// not exist in `UI_Scopes.Scopes` (preserves the requested manufacturer's distinctive scope
+/// housing & reticle aesthetic; **UNVERIFIED** host fallback).
+fn fallback_weapon_type_for_manufacturer(mfg: &str, requested: &str) -> &'static str {
+    let prefs: &[&str] = match requested {
+        "Sniper" => &["Sniper", "AR", "SMG", "Shotgun", "Rocket", "Pistol"],
+        "AR" => &["AR", "SMG", "Sniper", "Shotgun", "Pistol", "Rocket"],
+        "SMG" => &["SMG", "AR", "Pistol", "Shotgun", "Sniper", "Rocket"],
+        "Shotgun" => &["Shotgun", "AR", "SMG", "Pistol", "Rocket", "Sniper"],
+        "Rocket" => &["Rocket", "AR", "Shotgun", "Sniper", "Pistol", "SMG"],
+        _ => &["Pistol", "SMG", "AR", "Shotgun", "Sniper", "Rocket"],
+    };
+    for &cand in prefs {
+        if scope_export_pair_exists(mfg, cand) {
+            return cand;
+        }
+    }
+    "Pistol"
+}
+
+/// Maps a [`ScopeReticleStyle`] and optional manufacturer name (including BL2 `FlashLabelName`
+/// `"s_and_s"` -> `"Bandit"` and `"Tedior"` typo alias -> `"Tediore"`) to one of the 8 confirmed
+/// `WeaponScopeGFxDefinition.LinkageMappings_Manufacturers` values.
+pub fn scope_manufacturer_linkage(
+    style: ScopeReticleStyle,
+    manufacturer: Option<&str>,
+) -> &'static str {
+    if let Some(raw) = manufacturer {
+        let lower = raw.trim().to_ascii_lowercase();
+        if !lower.is_empty() {
+            if lower.contains("bandit") || lower.contains("s_and_s") || lower.contains("s&s") {
+                return "Bandit";
+            }
+            if lower.contains("dahl") {
+                return "Dahl";
+            }
+            if lower.contains("hyperion") {
+                return "Hyperion";
+            }
+            if lower.contains("jakobs") {
+                return "Jakobs";
+            }
+            if lower.contains("maliwan") {
+                return "Maliwan";
+            }
+            if lower.contains("tedior") {
+                return "Tediore";
+            }
+            if lower.contains("torgue") {
+                return "Torgue";
+            }
+            if lower.contains("vladof") {
+                return "Vladof";
+            }
+        }
+    }
+    match style {
+        ScopeReticleStyle::MaliwanElemental => "Maliwan",
+        ScopeReticleStyle::HyperionTech => "Hyperion",
+        ScopeReticleStyle::JakobsClassic => "Jakobs",
+        ScopeReticleStyle::DahlTactical => "Dahl",
+        ScopeReticleStyle::VladofSniper => "Vladof",
+        ScopeReticleStyle::TorgueHeavy => "Torgue",
+        ScopeReticleStyle::StandardCrosshair => "Dahl",
+    }
+}
+
+/// Maps a [`WeaponFamily`] to its confirmed `WeaponScopeGFxDefinition.LinkageMappings_WeaponTypes`
+/// linkage suffix (`"AR"`, `"Pistol"`, `"Shotgun"`, `"SMG"`, `"Sniper"`, `"Rocket"`).
+pub const fn scope_weapon_type_linkage(family: WeaponFamily) -> &'static str {
+    match family {
+        WeaponFamily::AssaultRifle => "AR",
+        WeaponFamily::Pistol => "Pistol",
+        WeaponFamily::Shotgun => "Shotgun",
+        WeaponFamily::Smg => "SMG",
+        WeaponFamily::SniperRifle => "Sniper",
+        WeaponFamily::Launcher => "Rocket",
+    }
+}
+
+/// Resolves guaranteed-existing `UI_Scopes.Scopes` modular clip linkage names for
+/// `(style, manufacturer, family)` matching `WeaponScopeGFxMovie.InitializeFromWeapon`.
+///
+/// AI-assisted (Antigravity / Gemini 4 Neon). Lane WF1.
+pub fn resolve_scope_linkages(
+    style: ScopeReticleStyle,
+    manufacturer: Option<&str>,
+    family: WeaponFamily,
+) -> ScopeLinkageSet {
+    let mfg = scope_manufacturer_linkage(style, manufacturer);
+    let requested_wt = scope_weapon_type_linkage(family);
+    let wt = if scope_export_pair_exists(mfg, requested_wt) {
+        requested_wt
+    } else {
+        fallback_weapon_type_for_manufacturer(mfg, requested_wt)
+    };
+    let stock = if wt == "Pistol" {
+        None
+    } else {
+        Some(format!("stock{mfg}{wt}"))
+    };
+    ScopeLinkageSet {
+        manufacturer_linkage: mfg,
+        weapon_type_linkage: wt,
+        housing: format!("housing{mfg}{wt}"),
+        stock,
+        grip: format!("grip{mfg}{wt}"),
+        collateral: format!("collateral{mfg}"),
+        crosshairs: format!("crosshairs{mfg}{wt}"),
+    }
+}
+
+/// Plain-data scope movie configuration pushed into [`Bl2ScopeMovieDriver::sync_state`].
+///
+/// AI-assisted (Antigravity / Gemini 4 Neon). Lane WF1 (**UNVERIFIED** host config).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScopeMovieConfig {
+    /// Whether the native scope overlay is open (`true` -> `"in"` settled, `false` -> `"off"`).
+    pub visible: bool,
+    /// Procedural/manufacturer style hint used when `manufacturer` is `None`.
+    pub style: ScopeReticleStyle,
+    /// Optional explicit BL2 manufacturer name (e.g. `"Hyperion"`, `"Maliwan"`, `"Bandit"`, `"Tediore"`).
+    pub manufacturer: Option<String>,
+    /// Active weapon family (maps to `AR`/`Pistol`/`Shotgun`/`SMG`/`Sniper`/`Rocket`).
+    pub weapon_family: WeaponFamily,
+    /// Elemental indicator frame on `scope.housing.MyScopeHousingInstance.elemental`.
+    pub element: ScopeElementKind,
+    /// Reticle spread frame on `scope.crosshairs.outer.weapon` (`1..=100`, `1` = tightest).
+    pub spread_frame: u32,
+    /// Crosshair directional tint frame (`"white"`, `"green"`, or `"red"`).
+    pub reticle_color: &'static str,
+    /// Scope opacity in `0.0..=1.0` (mapped to `scope._alpha` `0..=100`).
+    pub alpha: f32,
+}
+
+impl Default for ScopeMovieConfig {
+    fn default() -> Self {
+        Self {
+            visible: false,
+            style: ScopeReticleStyle::StandardCrosshair,
+            manufacturer: None,
+            weapon_family: WeaponFamily::SniperRifle,
+            element: ScopeElementKind::None,
+            spread_frame: 1,
+            reticle_color: "white",
+            alpha: 0.0,
+        }
+    }
+}
+
+impl ScopeMovieConfig {
+    /// Adapts an existing procedural [`ScopeOverlayState`] plus weapon family and optional
+    /// manufacturer into a [`ScopeMovieConfig`] for [`Bl2ScopeMovieDriver`].
+    pub fn from_overlay_state(
+        state: &ScopeOverlayState,
+        weapon_family: WeaponFamily,
+        manufacturer: Option<&str>,
+    ) -> Self {
+        let alpha = if state.alpha.is_finite() {
+            state.alpha.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        Self {
+            visible: alpha > 0.01,
+            style: state.style,
+            manufacturer: manufacturer.map(|s| s.to_string()),
+            weapon_family,
+            element: ScopeElementKind::from_rgb(state.element_rgb),
+            spread_frame: 1,
+            reticle_color: "white",
+            alpha,
+        }
+    }
+}
+
+/// Diagnostic summary of clips discovered during [`Bl2ScopeMovieDriver::boot`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScopeBootReport {
+    pub has_scope: bool,
+    pub has_housing: bool,
+    pub has_stock: bool,
+    pub has_grip: bool,
+    pub has_collateral: bool,
+    pub has_crosshairs: bool,
+    pub has_crosshairs_outer: bool,
+    pub has_feedback: bool,
+}
+
+/// Pixel transparency & reticle coverage statistics computed by [`analyze_scope_rgba_aperture`].
+///
+/// AI-assisted (Antigravity / Gemini 4 Neon). Lane WF1.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScopeApertureStats {
+    pub total_pixels: usize,
+    pub transparent_pixels: usize,
+    pub opaque_pixels: usize,
+    /// Pixels with `alpha > 0` (scope housing, bezel, reticle marks, or tinted glass).
+    pub reticle_pixels: usize,
+    /// Total pixels sampled inside the central viewport aperture disc (radius = `0.20 * min(w, h)`).
+    pub center_total_pixels: usize,
+    /// Fully transparent (`alpha == 0`) pixels inside the central aperture disc.
+    pub center_transparent_pixels: usize,
+    /// Unobstructed see-through (`alpha <= 64`, either `alpha == 0` or faint BL2 lens glass tint)
+    /// pixels inside the central aperture disc.
+    pub center_see_through_pixels: usize,
+    /// Opaque (`alpha >= 240`) pixels inside the central aperture disc.
+    pub center_opaque_pixels: usize,
+}
+
+impl ScopeApertureStats {
+    /// Fraction of pixels inside the central aperture disc that are fully transparent (`alpha == 0`).
+    pub fn center_transparent_ratio(&self) -> f32 {
+        if self.center_total_pixels == 0 {
+            0.0
+        } else {
+            self.center_transparent_pixels as f32 / self.center_total_pixels as f32
+        }
+    }
+
+    /// Fraction of pixels inside the central aperture disc that are unobstructed (`alpha <= 64`).
+    pub fn center_see_through_ratio(&self) -> f32 {
+        if self.center_total_pixels == 0 {
+            0.0
+        } else {
+            self.center_see_through_pixels as f32 / self.center_total_pixels as f32
+        }
+    }
+}
+
+/// Analyzes an RGBA8 frame rendered by [`Bl2ScopeMovieDriver`] to quantify scope housing/reticle
+/// pixels and verify that the central viewport aperture stays transparent (`alpha == 0`) over the
+/// live 3D world.
+///
+/// AI-assisted (Antigravity / Gemini 4 Neon). Lane WF1.
+pub fn analyze_scope_rgba_aperture(rgba: &[u8], width: u32, height: u32) -> ScopeApertureStats {
+    let total_pixels = (width as usize).saturating_mul(height as usize);
+    if width == 0 || height == 0 || rgba.len() < total_pixels.saturating_mul(4) {
+        return ScopeApertureStats::default();
+    }
+    let cx = (width as f32) * 0.5;
+    let cy = (height as f32) * 0.5;
+    let r = (width.min(height) as f32) * 0.20;
+    let r_sq = r * r;
+
+    let mut stats = ScopeApertureStats {
+        total_pixels,
+        ..ScopeApertureStats::default()
+    };
+
+    for y in 0..height {
+        let dy = (y as f32) + 0.5 - cy;
+        let dy_sq = dy * dy;
+        let row_base = (y as usize) * (width as usize) * 4;
+        for x in 0..width {
+            let px = row_base + (x as usize) * 4;
+            let a = rgba[px + 3];
+            if a == 0 {
+                stats.transparent_pixels += 1;
+            } else {
+                stats.reticle_pixels += 1;
+                if a >= 240 {
+                    stats.opaque_pixels += 1;
+                }
+            }
+
+            let dx = (x as f32) + 0.5 - cx;
+            if dx * dx + dy_sq <= r_sq {
+                stats.center_total_pixels += 1;
+                if a == 0 {
+                    stats.center_transparent_pixels += 1;
+                    stats.center_see_through_pixels += 1;
+                } else if a <= 64 {
+                    stats.center_see_through_pixels += 1;
+                } else if a >= 240 {
+                    stats.center_opaque_pixels += 1;
+                }
+            }
+        }
+    }
+    stats
+}
+
+fn hash_scope_config(config: &ScopeMovieConfig) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    mix(&mut h, &[u8::from(config.visible)]);
+    mix(
+        &mut h,
+        &[match config.style {
+            ScopeReticleStyle::StandardCrosshair => 1,
+            ScopeReticleStyle::MaliwanElemental => 2,
+            ScopeReticleStyle::HyperionTech => 3,
+            ScopeReticleStyle::JakobsClassic => 4,
+            ScopeReticleStyle::DahlTactical => 5,
+            ScopeReticleStyle::VladofSniper => 6,
+            ScopeReticleStyle::TorgueHeavy => 7,
+        }],
+    );
+    if let Some(m) = config.manufacturer.as_deref() {
+        mix(&mut h, &[1]);
+        mix(&mut h, m.as_bytes());
+    } else {
+        mix(&mut h, &[0]);
+    }
+    mix(&mut h, &[0xff]);
+    mix(
+        &mut h,
+        &[match config.weapon_family {
+            WeaponFamily::AssaultRifle => 1,
+            WeaponFamily::Pistol => 2,
+            WeaponFamily::Shotgun => 3,
+            WeaponFamily::Smg => 4,
+            WeaponFamily::SniperRifle => 5,
+            WeaponFamily::Launcher => 6,
+        }],
+    );
+    mix(&mut h, config.element.flash_label().as_bytes());
+    mix(&mut h, &[0xff]);
+    mix(&mut h, &config.spread_frame.to_le_bytes());
+    mix(&mut h, config.reticle_color.as_bytes());
+    mix(&mut h, &[0xff]);
+    let alpha_bits = if config.alpha.is_finite() {
+        config.alpha.clamp(0.0, 1.0).to_bits()
+    } else {
+        0
+    };
+    mix(&mut h, &alpha_bits.to_le_bytes());
+    h
+}
+
+/// Stateful diff-pushing Scaleform driver for Borderlands 2's native `UI_Scopes.Scopes`
+/// (`WillowGame.WeaponScopeGFxMovie`) running inside embedded Ruffle 0.7.1 ([`RuffleMoviePlayer`]).
+///
+/// AI-assisted (Antigravity / Gemini 4 Neon). Lane WF1 (`lane/wf1-native-scopes-and-ads-parity`).
+///
+/// Mirrors `WeaponScopeGFxMovie.InitializeFromWeapon` (`WillowGame.upk`):
+/// - Transitions root between `"in"` (frame 4 settled) and `"off"` (frame 18 closed).
+/// - Attaches modular `ExportAssets` clips onto `scope.housing` (`"MyScopeHousingInstance"`),
+///   `scope.stock` (`"MyScopeStockInstance"`, omitted on Pistols), `scope.grip`
+///   (`"MyScopeGripInstance"`), `scope.collateral` (`"MyScopeCollateralInstance"`), and
+///   `scope.crosshairs.outer` (`"weapon"`).
+/// - Synchronizes manufacturer accent frames on `scope.feedback`, `.bit` sub-clips, elemental badge
+///   frames (`"none"`, `"fire"`, `"shock"`, `"corrosive"`, `"slag"`, `"explosive"`), and reticle
+///   spread/color frames.
+/// - Ensures any opaque full-frame backing plate clip (if present in a custom/synthetic movie) is
+///   hidden so the center viewport aperture renders transparently (`alpha == 0`) over the live 3D
+///   world; `RuffleMoviePlayer` runs with `window_mode = "transparent"` so the SWF stage background
+///   never fills the center aperture.
+/// - Procedural [`ScopeOverlayState`] / [`rects_scope_overlay`] remains completely intact as fallback
+///   when no installed `ScopeSwfBundle` is loaded.
+///
+/// **Status (AGENTS.md rule 7):** Clip attachment sequence and linkage names were inspected in local
+/// `Startup.upk` (`UI_Scopes.Scopes`, `UI_Scopes.Scopes_Definition`) and `WillowGame.upk`
+/// (`WeaponScopeGFxMovie`); host frame-sync timings and fallback mappings are **UNVERIFIED** in the
+/// running game.
+pub struct Bl2ScopeMovieDriver {
+    movie: MovieHandle,
+    booted: bool,
+    boot_report: ScopeBootReport,
+    scope_open: bool,
+    active_linkages: Option<ScopeLinkageSet>,
+    last_config_hash: Option<u64>,
+    settle_frames_remaining: u8,
+    last_frames_stepped: u64,
+    avm_calls_total: u64,
+}
+
+impl Bl2ScopeMovieDriver {
+    /// Creates a new driver bound to an already-loaded `UI_Scopes/Scopes.swf` [`MovieHandle`].
+    pub fn new(movie: MovieHandle) -> Self {
+        Self {
+            movie,
+            booted: false,
+            boot_report: ScopeBootReport::default(),
+            scope_open: false,
+            active_linkages: None,
+            last_config_hash: None,
+            settle_frames_remaining: 0,
+            last_frames_stepped: 0,
+            avm_calls_total: 0,
+        }
+    }
+
+    /// Loads `bundle` (`UI_Scopes/Scopes.swf` + virtual assets) into `player` with
+    /// [`UiScaleMode::NoBorder`] (matching `UI_Scopes.Scopes_Definition.ScaleMode = SM_NoBorder`),
+    /// boots the movie, and returns the ready [`Bl2ScopeMovieDriver`].
+    pub fn load_bundle(
+        player: &mut RuffleMoviePlayer,
+        bundle: &ScopeSwfBundle,
+    ) -> Result<Self, MovieError> {
+        let swf = rewrite_swf_stage_rect(&bundle.scope_swf, SCOPE_STAGE_WIDTH, SCOPE_STAGE_HEIGHT)
+            .unwrap_or_else(|_| bundle.scope_swf.clone());
+        let handle = player.load_with_virtual_assets(
+            &MovieDescriptor::new(SCOPE_VIRTUAL_PATH, swf),
+            bundle.virtual_assets.clone(),
+        )?;
+        let _ = player.set_scale_mode(handle, UiScaleMode::NoBorder);
+        let mut driver = Self::new(handle);
+        driver.boot(player)?;
+        Ok(driver)
+    }
+
+    /// Underlying [`MovieHandle`] driven by this scope movie driver.
+    pub const fn movie(&self) -> MovieHandle {
+        self.movie
+    }
+
+    /// True once [`Self::boot`] has succeeded.
+    pub const fn is_booted(&self) -> bool {
+        self.booted
+    }
+
+    /// Clip availability detected during [`Self::boot`].
+    pub const fn boot_report(&self) -> ScopeBootReport {
+        self.boot_report
+    }
+
+    /// Active modular `ExportAssets` linkage set currently attached to `scope.*` (if open).
+    pub fn active_linkages(&self) -> Option<&ScopeLinkageSet> {
+        self.active_linkages.as_ref()
+    }
+
+    /// Cumulative AVM1 bridge calls issued by this driver (used by diff-skip unit tests).
+    pub const fn avm_calls_total(&self) -> u64 {
+        self.avm_calls_total
+    }
+
+    /// True while booting or settling before returning to 0-AVM1-call idle caching.
+    pub const fn needs_settle_frames(&self) -> bool {
+        !self.booted || self.settle_frames_remaining > 0
+    }
+
+    /// Boots `UI_Scopes.Scopes` within [`SCOPE_PREWARM_FRAMES`], advances to settled open frame 4
+    /// to probe all `scope.*` containers cleanly, strips any opaque full-frame backing plate if
+    /// present, and leaves the scope closed (`"off"`) until [`Self::sync_state`] enables it.
+    pub fn boot(&mut self, player: &mut RuffleMoviePlayer) -> Result<ScopeBootReport, MovieError> {
+        if self.booted {
+            return Ok(self.boot_report);
+        }
+
+        let mut loaded_ok = false;
+        for _ in 0..SCOPE_PREWARM_FRAMES {
+            let total = self.get_number(player, "_totalframes")?;
+            let loaded = self.get_number(player, "_framesloaded")?;
+            if total.is_finite() && total > 0.0 && loaded.is_finite() && loaded >= total {
+                loaded_ok = true;
+                break;
+            }
+            let _ = player.advance(self.movie, 1.0 / 24.0)?;
+        }
+        if !loaded_ok {
+            return Err(MovieError::Backend(
+                "UI_Scopes.Scopes movie did not finish loading frames within boot budget"
+                    .to_string(),
+            ));
+        }
+
+        self.enter_open_frame(player)?;
+        self.strip_opaque_backing_plates(player)?;
+
+        let has_scope = self.clip_exists(player, "scope")?;
+        let has_housing = has_scope && self.clip_exists(player, "scope.housing")?;
+        let has_stock = has_scope && self.clip_exists(player, "scope.stock")?;
+        let has_grip = has_scope && self.clip_exists(player, "scope.grip")?;
+        let has_collateral = has_scope && self.clip_exists(player, "scope.collateral")?;
+        let has_crosshairs = has_scope && self.clip_exists(player, "scope.crosshairs")?;
+        let has_crosshairs_outer =
+            has_crosshairs && self.clip_exists(player, "scope.crosshairs.outer")?;
+        let has_feedback = has_scope && self.clip_exists(player, "scope.feedback")?;
+
+        self.boot_report = ScopeBootReport {
+            has_scope,
+            has_housing,
+            has_stock,
+            has_grip,
+            has_collateral,
+            has_crosshairs,
+            has_crosshairs_outer,
+            has_feedback,
+        };
+
+        // Start cleanly closed (`"off"`) until ADS engages. Frame 18 `"off"` removes `scope` on
+        // real `UI_Scopes.Scopes`; only write `scope._visible = false` if `scope` still exists so
+        // AVM1 `set_variable` never creates a shadowing plain object `_root.scope = {}`.
+        let _ = self.invoke_raw(
+            player,
+            "gotoAndStop",
+            &[AsValue::String(SCOPE_OFF_FRAME_LABEL.to_string())],
+        );
+        let _ = player.advance(self.movie, 1.0 / 24.0)?;
+        if has_scope && self.clip_exists(player, "scope")? {
+            let _ = self.set_bool(player, "scope._visible", false);
+        }
+
+        self.scope_open = false;
+        self.active_linkages = None;
+        self.booted = true;
+        self.settle_frames_remaining = SCOPE_SETTLE_FRAMES;
+        self.last_frames_stepped = player.frames_stepped(self.movie).unwrap_or(0);
+        Ok(self.boot_report)
+    }
+
+    /// Diff-pushes `config` into `UI_Scopes.Scopes`.
+    ///
+    /// Returns `Ok(true)` when state changed and was pushed into AVM1, or `Ok(false)` when
+    /// skipped via diff-caching (issuing **0 AVM1 calls** once settled).
+    pub fn sync_state(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        config: &ScopeMovieConfig,
+    ) -> Result<bool, MovieError> {
+        if !self.booted {
+            self.boot(player)?;
+        }
+
+        let cfg_hash = hash_scope_config(config);
+        let changed = self.last_config_hash != Some(cfg_hash);
+        if !changed && self.settle_frames_remaining == 0 {
+            return Ok(false);
+        }
+
+        let stepped = player
+            .frames_stepped(self.movie)
+            .unwrap_or(self.last_frames_stepped);
+        let frame_advanced = stepped != self.last_frames_stepped;
+        self.last_frames_stepped = stepped;
+
+        if !changed {
+            if frame_advanced {
+                self.settle_frames_remaining = self.settle_frames_remaining.saturating_sub(1);
+            }
+            return Ok(false);
+        }
+
+        self.sync_state_inner(player, config)?;
+        self.last_config_hash = Some(cfg_hash);
+        self.settle_frames_remaining = SCOPE_SETTLE_FRAMES;
+        Ok(true)
+    }
+
+    /// Convenience wrapper synchronizing a procedural [`ScopeOverlayState`] plus weapon family and
+    /// optional manufacturer name into [`Bl2ScopeMovieDriver::sync_state`].
+    pub fn sync_overlay_state(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        state: &ScopeOverlayState,
+        weapon_family: WeaponFamily,
+        manufacturer: Option<&str>,
+    ) -> Result<bool, MovieError> {
+        let cfg = ScopeMovieConfig::from_overlay_state(state, weapon_family, manufacturer);
+        self.sync_state(player, &cfg)
+    }
+
+    /// Renders the active `UI_Scopes.Scopes` frame into Ruffle's `Rgba8Unorm` GPU texture for
+    /// alpha-blended compositing over the live 3D scene.
+    pub fn render_to_texture(
+        &self,
+        player: &mut RuffleMoviePlayer,
+    ) -> Result<wgpu::Texture, MovieError> {
+        player.render_to_texture(self.movie)
+    }
+
+    /// Renders `UI_Scopes.Scopes` on `player` (GPU wgpu mode) and reads back a tightly packed
+    /// `(width, height, rgba8)` frame buffer for CPU compositing or automated aperture verification.
+    pub fn render_rgba(
+        &self,
+        player: &mut RuffleMoviePlayer,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Result<(u32, u32, Vec<u8>), MovieError> {
+        let tex = player.render_to_texture(self.movie)?;
+        let size = tex.size();
+        let (w, h) = (size.width, size.height);
+        if w == 0 || h == 0 {
+            return Err(MovieError::Backend(
+                "scope render texture has zero dimensions".to_string(),
+            ));
+        }
+        let unpadded = w.checked_mul(4).ok_or_else(|| {
+            MovieError::Backend("scope texture row width overflow".to_string())
+        })?;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded = unpadded.div_ceil(align) * align;
+        let buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Bl2ScopeMovieDriver RGBA readback"),
+            size: u64::from(padded) * u64::from(h),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc =
+            device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        enc.copy_texture_to_buffer(
+            tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(Some(enc.finish()));
+        let slice = buf.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv()
+            .map_err(|e| MovieError::Backend(format!("scope readback channel closed: {e}")))?
+            .map_err(|e| MovieError::Backend(format!("scope readback map_async failed: {e}")))?;
+        let mapped = slice.get_mapped_range().map_err(|e| {
+            MovieError::Backend(format!("scope readback get_mapped_range failed: {e}"))
+        })?;
+        let mut rgba = Vec::with_capacity((w as usize) * (h as usize) * 4);
+        for y in 0..h as usize {
+            let start = y * (padded as usize);
+            rgba.extend_from_slice(&mapped[start..start + (unpadded as usize)]);
+        }
+        drop(mapped);
+        buf.unmap();
+        Ok((w, h, rgba))
+    }
+
+    // -------------------------------------------------------------------------------------------- internal sync
+
+    fn enter_open_frame(&mut self, player: &mut RuffleMoviePlayer) -> Result<(), MovieError> {
+        let total = self.get_number(player, "_totalframes")?;
+        if total.is_finite() && total >= SCOPE_OPEN_SETTLED_FRAME {
+            // Play `"in"` (frame 1) through frame 4 (`stop()` in `UI_Scopes.Scopes`), matching
+            // `WeaponScopeGFxMovie.InitializeFromWeapon`'s `GotoAndPlay('in')` so Ruffle commits
+            // frame 1's `PlaceObject2(depth=1, name='scope')` cleanly even after returning from
+            // frame 18 (`"off"`).
+            let _ = self.invoke_raw(
+                player,
+                "gotoAndPlay",
+                &[AsValue::String(SCOPE_IN_FRAME_LABEL.to_string())],
+            );
+            for _ in 0..(SCOPE_OPEN_SETTLED_FRAME as usize) {
+                let _ = player.advance(self.movie, 1.0 / 24.0)?;
+            }
+        } else {
+            let _ = self.invoke_raw(
+                player,
+                "gotoAndStop",
+                &[AsValue::String(SCOPE_IN_FRAME_LABEL.to_string())],
+            );
+            let _ = player.advance(self.movie, 1.0 / 24.0)?;
+        }
+        Ok(())
+    }
+
+    /// Strips/hides any opaque full-frame backing plate clip if present (defensive guard mirroring
+    /// `pause_movie.rs`'s `TitleMenusClik` `Shape 77` handling) so the center aperture stays
+    /// transparent (`alpha == 0`) over the live 3D scene.
+    fn strip_opaque_backing_plates(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+    ) -> Result<(), MovieError> {
+        for clip in [
+            "backdrop",
+            "bg",
+            "blackout",
+            "scope.backdrop",
+            "scope.bg",
+            "scope.blackout",
+        ] {
+            if self.clip_exists(player, clip)? {
+                let _ = self.set_bool(player, &format!("{clip}._visible"), false);
+            }
+        }
+        Ok(())
+    }
+
+    fn sync_state_inner(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        config: &ScopeMovieConfig,
+    ) -> Result<(), MovieError> {
+        let safe_alpha = if config.alpha.is_finite() {
+            config.alpha.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if !config.visible || safe_alpha <= 0.01 {
+            let _ = self.invoke_raw(
+                player,
+                "gotoAndStop",
+                &[AsValue::String(SCOPE_OFF_FRAME_LABEL.to_string())],
+            );
+            let _ = player.advance(self.movie, 1.0 / 24.0)?;
+            if self.boot_report.has_scope && self.clip_exists(player, "scope")? {
+                let _ = self.set_bool(player, "scope._visible", false);
+            }
+            self.scope_open = false;
+            self.active_linkages = None;
+            return Ok(());
+        }
+
+        let reopening = !self.scope_open;
+        if reopening {
+            self.enter_open_frame(player)?;
+            self.strip_opaque_backing_plates(player)?;
+            self.scope_open = true;
+            // Frame 18 `"off"` removes `scope` from depth 1, so reopening requires re-attaching parts.
+            self.active_linkages = None;
+        }
+
+        let linkages = resolve_scope_linkages(
+            config.style,
+            config.manufacturer.as_deref(),
+            config.weapon_family,
+        );
+        let need_reattach = reopening || self.active_linkages.as_ref() != Some(&linkages);
+        let mfg = linkages.manufacturer_linkage;
+
+        if need_reattach {
+            if self.boot_report.has_housing {
+                let _ = self.invoke_raw(
+                    player,
+                    "scope.housing.attachMovie",
+                    &[
+                        AsValue::String(linkages.housing.clone()),
+                        AsValue::String("MyScopeHousingInstance".to_string()),
+                        AsValue::Number(SCOPE_ATTACH_DEPTH),
+                    ],
+                );
+            }
+            if self.boot_report.has_stock {
+                if let Some(stock_linkage) = linkages.stock.as_ref() {
+                    let _ = self.invoke_raw(
+                        player,
+                        "scope.stock.attachMovie",
+                        &[
+                            AsValue::String(stock_linkage.clone()),
+                            AsValue::String("MyScopeStockInstance".to_string()),
+                            AsValue::Number(SCOPE_ATTACH_DEPTH),
+                        ],
+                    );
+                    let _ = self.invoke_raw(
+                        player,
+                        "scope.stock.MyScopeStockInstance.bit.gotoAndStop",
+                        &[AsValue::String(mfg.to_string())],
+                    );
+                } else {
+                    let _ = self.invoke_raw(
+                        player,
+                        "scope.stock.MyScopeStockInstance.removeMovieClip",
+                        &[],
+                    );
+                }
+            }
+            if self.boot_report.has_grip {
+                let _ = self.invoke_raw(
+                    player,
+                    "scope.grip.attachMovie",
+                    &[
+                        AsValue::String(linkages.grip.clone()),
+                        AsValue::String("MyScopeGripInstance".to_string()),
+                        AsValue::Number(SCOPE_ATTACH_DEPTH),
+                    ],
+                );
+                let _ = self.invoke_raw(
+                    player,
+                    "scope.grip.MyScopeGripInstance.bit.gotoAndStop",
+                    &[AsValue::String(mfg.to_string())],
+                );
+            }
+            if self.boot_report.has_collateral {
+                let _ = self.invoke_raw(
+                    player,
+                    "scope.collateral.attachMovie",
+                    &[
+                        AsValue::String(linkages.collateral.clone()),
+                        AsValue::String("MyScopeCollateralInstance".to_string()),
+                        AsValue::Number(SCOPE_ATTACH_DEPTH),
+                    ],
+                );
+            }
+            if self.boot_report.has_crosshairs_outer {
+                let _ = self.invoke_raw(
+                    player,
+                    "scope.crosshairs.outer.attachMovie",
+                    &[
+                        AsValue::String(linkages.crosshairs.clone()),
+                        AsValue::String("weapon".to_string()),
+                        AsValue::Number(SCOPE_ATTACH_DEPTH),
+                    ],
+                );
+                for dir in ["up", "down", "left", "right"] {
+                    let _ = self.invoke_raw(
+                        player,
+                        &format!("scope.crosshairs.outer.weapon.{dir}.bit.gotoAndStop"),
+                        &[AsValue::String(mfg.to_string())],
+                    );
+                }
+            }
+            if self.boot_report.has_feedback {
+                let _ = self.invoke_raw(
+                    player,
+                    "scope.feedback.gotoAndStop",
+                    &[AsValue::String(mfg.to_string())],
+                );
+            }
+            self.active_linkages = Some(linkages);
+        }
+
+        // Elemental badge frame on housing (`WeaponScopeGFxMovie.InitElemental`).
+        if self.boot_report.has_housing {
+            let _ = self.invoke_raw(
+                player,
+                "scope.housing.MyScopeHousingInstance.elemental.gotoAndStop",
+                &[AsValue::String(config.element.flash_label().to_string())],
+            );
+        }
+
+        // Crosshair spread frame (`1..=100`) and directional tint (`"white"` / `"green"` / `"red"`).
+        if self.boot_report.has_crosshairs_outer {
+            let spread = config.spread_frame.clamp(1, 100);
+            let _ = self.invoke_raw(
+                player,
+                "scope.crosshairs.outer.weapon.gotoAndStop",
+                &[AsValue::Number(f64::from(spread))],
+            );
+            let reticle_col = match config.reticle_color {
+                "green" | "red" => config.reticle_color,
+                _ => "white",
+            };
+            for dir in ["up", "down", "left", "right"] {
+                let _ = self.invoke_raw(
+                    player,
+                    &format!("scope.crosshairs.outer.weapon.{dir}.gotoAndStop"),
+                    &[AsValue::String(reticle_col.to_string())],
+                );
+            }
+        }
+
+        if self.boot_report.has_scope {
+            let _ = self.set_bool(player, "scope._visible", true);
+            let _ = self.set_number(player, "scope._alpha", f64::from(safe_alpha) * 100.0);
+        }
+        Ok(())
+    }
+
+    fn clip_exists(&mut self, player: &mut RuffleMoviePlayer, path: &str) -> Result<bool, MovieError> {
+        // Real Flash `MovieClip` instances serialize to `Undefined`/`Null` directly across
+        // `ExternalInterface`, so probe scalar `_name` first, then `_x`, then the object itself
+        // (for synthetic plain-Object mocks), matching `Bl2PauseMovieDriver::clip_exists`.
+        self.avm_calls_total = self.avm_calls_total.saturating_add(1);
+        if let AsValue::String(s) = player.get_variable(self.movie, &format!("{path}._name"))?
+            && !s.is_empty()
+        {
+            return Ok(true);
+        }
+        self.avm_calls_total = self.avm_calls_total.saturating_add(1);
+        if let AsValue::Number(n) = player.get_variable(self.movie, &format!("{path}._x"))?
+            && n.is_finite()
+        {
+            return Ok(true);
+        }
+        self.avm_calls_total = self.avm_calls_total.saturating_add(1);
+        match player.get_variable(self.movie, path)? {
+            AsValue::Undefined | AsValue::Null => Ok(false),
+            _ => Ok(true),
+        }
+    }
+
+    fn get_number(&mut self, player: &mut RuffleMoviePlayer, path: &str) -> Result<f64, MovieError> {
+        self.avm_calls_total = self.avm_calls_total.saturating_add(1);
+        match player.get_variable(self.movie, path)? {
+            AsValue::Number(n) => Ok(n),
+            _ => Ok(0.0),
+        }
+    }
+
+    fn set_bool(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        path: &str,
+        val: bool,
+    ) -> Result<(), MovieError> {
+        self.avm_calls_total = self.avm_calls_total.saturating_add(1);
+        player.set_variable(self.movie, path, AsValue::Bool(val))
+    }
+
+    fn set_number(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        path: &str,
+        val: f64,
+    ) -> Result<(), MovieError> {
+        self.avm_calls_total = self.avm_calls_total.saturating_add(1);
+        player.set_variable(self.movie, path, AsValue::Number(val))
+    }
+
+    fn invoke_raw(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        method: &str,
+        args: &[AsValue],
+    ) -> Result<AsValue, MovieError> {
+        self.avm_calls_total = self.avm_calls_total.saturating_add(1);
+        player.invoke(self.movie, method, args)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6152,5 +7217,816 @@ mod tests {
                 assert!(rs.len() <= GPU_MAX_RECTS);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod wf1_scope_driver_tests {
+    use super::*;
+
+    // Minimal synthetic AVM1 SWF builder (zero game payloads; AGENTS.md rule 9).
+    const OP_END: u8 = 0x00;
+    const OP_GET_VAR: u8 = 0x1C;
+    const OP_INIT_OBJECT: u8 = 0x43;
+    const OP_GET_MEMBER: u8 = 0x4E;
+    const OP_SET_MEMBER: u8 = 0x4F;
+    const OP_PUSH: u8 = 0x96;
+    const OP_DEFINE_FUNCTION: u8 = 0x9B;
+
+    fn push_str(out: &mut Vec<u8>, s: &str) {
+        out.push(OP_PUSH);
+        let len = (1 + s.len() + 1) as u16;
+        out.extend_from_slice(&len.to_le_bytes());
+        out.push(0);
+        out.extend_from_slice(s.as_bytes());
+        out.push(0);
+    }
+
+    fn push_int(out: &mut Vec<u8>, n: i32) {
+        out.push(OP_PUSH);
+        out.extend_from_slice(&5u16.to_le_bytes());
+        out.push(7);
+        out.extend_from_slice(&n.to_le_bytes());
+    }
+
+    fn push_bool(out: &mut Vec<u8>, b: bool) {
+        out.push(OP_PUSH);
+        out.extend_from_slice(&2u16.to_le_bytes());
+        out.push(5);
+        out.push(u8::from(b));
+    }
+
+    fn init_child(out: &mut Vec<u8>, parent: &[&str], name: &str) {
+        push_str(out, "_root");
+        out.push(OP_GET_VAR);
+        for seg in parent {
+            push_str(out, seg);
+            out.push(OP_GET_MEMBER);
+        }
+        push_str(out, name);
+        push_int(out, 0);
+        out.push(OP_INIT_OBJECT);
+        out.push(OP_SET_MEMBER);
+    }
+
+    fn set_bool_prop(out: &mut Vec<u8>, parent: &[&str], prop: &str, val: bool) {
+        push_str(out, "_root");
+        out.push(OP_GET_VAR);
+        for seg in parent {
+            push_str(out, seg);
+            out.push(OP_GET_MEMBER);
+        }
+        push_str(out, prop);
+        push_bool(out, val);
+        out.push(OP_SET_MEMBER);
+    }
+
+    fn define_recorder(
+        out: &mut Vec<u8>,
+        owner: &[&str],
+        method: &str,
+        params: &[&str],
+        record_pairs: &[(&str, &str)],
+    ) {
+        let mut body = Vec::new();
+        for &(root_key, param_name) in record_pairs {
+            push_str(&mut body, "_root");
+            body.push(OP_GET_VAR);
+            push_str(&mut body, root_key);
+            push_str(&mut body, param_name);
+            body.push(OP_GET_VAR);
+            body.push(OP_SET_MEMBER);
+        }
+        body.push(OP_END);
+
+        let mut hdr = Vec::new();
+        hdr.push(0); // anonymous function
+        hdr.extend_from_slice(&(params.len() as u16).to_le_bytes());
+        for p in params {
+            hdr.extend_from_slice(p.as_bytes());
+            hdr.push(0);
+        }
+        hdr.extend_from_slice(&(body.len() as u16).to_le_bytes());
+
+        push_str(out, "_root");
+        out.push(OP_GET_VAR);
+        for seg in owner {
+            push_str(out, seg);
+            out.push(OP_GET_MEMBER);
+        }
+        push_str(out, method);
+        out.push(OP_DEFINE_FUNCTION);
+        out.extend_from_slice(&(hdr.len() as u16).to_le_bytes());
+        out.extend_from_slice(&hdr);
+        out.extend_from_slice(&body);
+        out.push(OP_SET_MEMBER);
+    }
+
+    fn encode_swf_tag(code: u16, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        if body.len() < 0x3F {
+            let word = (code << 6) | (body.len() as u16);
+            out.extend_from_slice(&word.to_le_bytes());
+        } else {
+            let word = (code << 6) | 0x3F;
+            out.extend_from_slice(&word.to_le_bytes());
+            out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        }
+        out.extend_from_slice(body);
+        out
+    }
+
+    /// Builds a synthetic AVM1 SWF exposing the `scope.*` clip hierarchy and recorder hooks
+    /// mirroring `UI_Scopes.Scopes`, including an optional opaque `scope.backdrop` clip to verify
+    /// that [`Bl2ScopeMovieDriver`] hides any backing plate.
+    fn build_synthetic_scope_swf(include_backdrop: bool) -> Vec<u8> {
+        let mut asm = Vec::new();
+        init_child(&mut asm, &[], "scope");
+        set_bool_prop(&mut asm, &["scope"], "_visible", true);
+        init_child(&mut asm, &["scope"], "housing");
+        init_child(&mut asm, &["scope", "housing"], "MyScopeHousingInstance");
+        init_child(
+            &mut asm,
+            &["scope", "housing", "MyScopeHousingInstance"],
+            "elemental",
+        );
+        init_child(&mut asm, &["scope"], "stock");
+        init_child(&mut asm, &["scope", "stock"], "MyScopeStockInstance");
+        init_child(&mut asm, &["scope", "stock", "MyScopeStockInstance"], "bit");
+        init_child(&mut asm, &["scope"], "grip");
+        init_child(&mut asm, &["scope", "grip"], "MyScopeGripInstance");
+        init_child(&mut asm, &["scope", "grip", "MyScopeGripInstance"], "bit");
+        init_child(&mut asm, &["scope"], "collateral");
+        init_child(&mut asm, &["scope"], "crosshairs");
+        init_child(&mut asm, &["scope", "crosshairs"], "outer");
+        init_child(&mut asm, &["scope", "crosshairs", "outer"], "weapon");
+        for dir in ["up", "down", "left", "right"] {
+            init_child(&mut asm, &["scope", "crosshairs", "outer", "weapon"], dir);
+            init_child(
+                &mut asm,
+                &["scope", "crosshairs", "outer", "weapon", dir],
+                "bit",
+            );
+            define_recorder(
+                &mut asm,
+                &["scope", "crosshairs", "outer", "weapon", dir],
+                "gotoAndStop",
+                &["col"],
+                &[("rec_reticle_color", "col")],
+            );
+            define_recorder(
+                &mut asm,
+                &["scope", "crosshairs", "outer", "weapon", dir, "bit"],
+                "gotoAndStop",
+                &["mfg"],
+                &[("rec_crosshair_bit_mfg", "mfg")],
+            );
+        }
+        init_child(&mut asm, &["scope"], "feedback");
+        if include_backdrop {
+            init_child(&mut asm, &["scope"], "backdrop");
+            set_bool_prop(&mut asm, &["scope", "backdrop"], "_visible", true);
+        }
+
+        define_recorder(
+            &mut asm,
+            &["scope", "housing"],
+            "attachMovie",
+            &["id", "name", "depth"],
+            &[("rec_housing_id", "id"), ("rec_housing_name", "name")],
+        );
+        define_recorder(
+            &mut asm,
+            &["scope", "housing", "MyScopeHousingInstance", "elemental"],
+            "gotoAndStop",
+            &["el"],
+            &[("rec_elemental", "el")],
+        );
+        define_recorder(
+            &mut asm,
+            &["scope", "stock"],
+            "attachMovie",
+            &["id", "name", "depth"],
+            &[("rec_stock_id", "id")],
+        );
+        define_recorder(
+            &mut asm,
+            &["scope", "stock", "MyScopeStockInstance"],
+            "removeMovieClip",
+            &[],
+            &[],
+        );
+        define_recorder(
+            &mut asm,
+            &["scope", "stock", "MyScopeStockInstance", "bit"],
+            "gotoAndStop",
+            &["mfg"],
+            &[("rec_stock_bit", "mfg")],
+        );
+        define_recorder(
+            &mut asm,
+            &["scope", "grip"],
+            "attachMovie",
+            &["id", "name", "depth"],
+            &[("rec_grip_id", "id")],
+        );
+        define_recorder(
+            &mut asm,
+            &["scope", "grip", "MyScopeGripInstance", "bit"],
+            "gotoAndStop",
+            &["mfg"],
+            &[("rec_grip_bit", "mfg")],
+        );
+        define_recorder(
+            &mut asm,
+            &["scope", "collateral"],
+            "attachMovie",
+            &["id", "name", "depth"],
+            &[("rec_collateral_id", "id")],
+        );
+        define_recorder(
+            &mut asm,
+            &["scope", "crosshairs", "outer"],
+            "attachMovie",
+            &["id", "name", "depth"],
+            &[("rec_crosshairs_id", "id")],
+        );
+        define_recorder(
+            &mut asm,
+            &["scope", "crosshairs", "outer", "weapon"],
+            "gotoAndStop",
+            &["f"],
+            &[("rec_spread_frame", "f")],
+        );
+        define_recorder(
+            &mut asm,
+            &["scope", "feedback"],
+            "gotoAndStop",
+            &["mfg"],
+            &[("rec_feedback_mfg", "mfg")],
+        );
+        asm.push(OP_END);
+
+        let mut tags = Vec::new();
+        // Frame 1: label "in" + DoAction init + ShowFrame
+        tags.extend_from_slice(&encode_swf_tag(43, b"in\0"));
+        tags.extend_from_slice(&encode_swf_tag(12, &asm));
+        tags.extend_from_slice(&encode_swf_tag(1, &[]));
+        // Frames 2..=4: ShowFrame
+        for _ in 0..3 {
+            tags.extend_from_slice(&encode_swf_tag(1, &[]));
+        }
+        // Frame 5: label "off" + ShowFrame
+        tags.extend_from_slice(&encode_swf_tag(43, b"off\0"));
+        tags.extend_from_slice(&encode_swf_tag(1, &[]));
+        tags.extend_from_slice(&encode_swf_tag(0, &[]));
+
+        let mut body = Vec::new();
+        body.push(0x00); // empty RECT
+        body.extend_from_slice(&0x1800u16.to_le_bytes()); // 24 fps
+        body.extend_from_slice(&5u16.to_le_bytes()); // 5 frames
+        body.extend_from_slice(&tags);
+
+        let total_len = (8 + body.len()) as u32;
+        let mut swf = Vec::with_capacity(total_len as usize);
+        swf.extend_from_slice(b"FWS");
+        swf.push(9);
+        swf.extend_from_slice(&total_len.to_le_bytes());
+        swf.extend_from_slice(&body);
+        swf
+    }
+
+    #[test]
+    fn scope_linkage_resolution_covers_all_styles_manufacturers_and_families() {
+        let styles = [
+            ScopeReticleStyle::StandardCrosshair,
+            ScopeReticleStyle::MaliwanElemental,
+            ScopeReticleStyle::HyperionTech,
+            ScopeReticleStyle::JakobsClassic,
+            ScopeReticleStyle::DahlTactical,
+            ScopeReticleStyle::VladofSniper,
+            ScopeReticleStyle::TorgueHeavy,
+        ];
+        let families = [
+            WeaponFamily::AssaultRifle,
+            WeaponFamily::Pistol,
+            WeaponFamily::Shotgun,
+            WeaponFamily::Smg,
+            WeaponFamily::SniperRifle,
+            WeaponFamily::Launcher,
+        ];
+        for style in styles {
+            for family in families {
+                let set = resolve_scope_linkages(style, None, family);
+                assert!(
+                    scope_export_pair_exists(set.manufacturer_linkage, set.weapon_type_linkage),
+                    "resolved pair ({}, {}) for ({style:?}, {family:?}) must exist in UI_Scopes.Scopes",
+                    set.manufacturer_linkage,
+                    set.weapon_type_linkage
+                );
+                assert_eq!(
+                    set.housing,
+                    format!("housing{}{}", set.manufacturer_linkage, set.weapon_type_linkage)
+                );
+                assert_eq!(
+                    set.grip,
+                    format!("grip{}{}", set.manufacturer_linkage, set.weapon_type_linkage)
+                );
+                assert_eq!(set.collateral, format!("collateral{}", set.manufacturer_linkage));
+                assert_eq!(
+                    set.crosshairs,
+                    format!("crosshairs{}{}", set.manufacturer_linkage, set.weapon_type_linkage)
+                );
+                if set.weapon_type_linkage == "Pistol" {
+                    assert!(set.stock.is_none(), "Pistols must not attach a stock clip");
+                } else {
+                    assert_eq!(
+                        set.stock.as_deref(),
+                        Some(
+                            format!(
+                                "stock{}{}",
+                                set.manufacturer_linkage, set.weapon_type_linkage
+                            )
+                            .as_str()
+                        )
+                    );
+                }
+            }
+        }
+
+        // Explicit manufacturer name overrides style and handles BL2 `s_and_s` & `Tedior` aliases.
+        let s_and_s = resolve_scope_linkages(
+            ScopeReticleStyle::StandardCrosshair,
+            Some("s_and_s"),
+            WeaponFamily::AssaultRifle,
+        );
+        assert_eq!(s_and_s.manufacturer_linkage, "Bandit");
+        assert_eq!(s_and_s.housing, "housingBanditAR");
+        assert_eq!(s_and_s.stock.as_deref(), Some("stockBanditAR"));
+
+        let tedior = resolve_scope_linkages(
+            ScopeReticleStyle::StandardCrosshair,
+            Some("SMG_Sight_Tedior"),
+            WeaponFamily::Smg,
+        );
+        assert_eq!(tedior.manufacturer_linkage, "Tediore");
+        assert_eq!(tedior.housing, "housingTedioreSMG");
+
+        // Unsupported combo (Torgue Sniper) keeps Torgue manufacturer and falls back to valid Torgue scope.
+        let torgue_sniper = resolve_scope_linkages(
+            ScopeReticleStyle::TorgueHeavy,
+            Some("Torgue"),
+            WeaponFamily::SniperRifle,
+        );
+        assert_eq!(torgue_sniper.manufacturer_linkage, "Torgue");
+        assert!(scope_export_pair_exists("Torgue", torgue_sniper.weapon_type_linkage));
+        assert_eq!(torgue_sniper.housing, "housingTorgueAR");
+
+        // Pistol never attaches stock.
+        let hyp_pistol = resolve_scope_linkages(
+            ScopeReticleStyle::HyperionTech,
+            Some("Hyperion"),
+            WeaponFamily::Pistol,
+        );
+        assert_eq!(hyp_pistol.housing, "housingHyperionPistol");
+        assert!(hyp_pistol.stock.is_none());
+    }
+
+    #[test]
+    fn scope_element_kind_labels_and_rgb_inference_are_safe() {
+        assert_eq!(ScopeElementKind::None.flash_label(), "none");
+        assert_eq!(ScopeElementKind::Fire.flash_label(), "fire");
+        assert_eq!(ScopeElementKind::Shock.flash_label(), "shock");
+        assert_eq!(ScopeElementKind::Corrosive.flash_label(), "corrosive");
+        assert_eq!(ScopeElementKind::Slag.flash_label(), "slag");
+        assert_eq!(ScopeElementKind::Explosive.flash_label(), "explosive");
+
+        assert_eq!(ScopeElementKind::from_rgb(None), ScopeElementKind::None);
+        assert_eq!(
+            ScopeElementKind::from_rgb(Some([f32::NAN, 0.5, 0.5])),
+            ScopeElementKind::None
+        );
+        assert_eq!(
+            ScopeElementKind::from_rgb(Some([0.0, 0.0, 0.0])),
+            ScopeElementKind::None
+        );
+        assert_eq!(
+            ScopeElementKind::from_rgb(Some([0.95, 0.2, 0.05])),
+            ScopeElementKind::Fire
+        );
+        assert_eq!(
+            ScopeElementKind::from_rgb(Some([0.1, 0.4, 0.98])),
+            ScopeElementKind::Shock
+        );
+        assert_eq!(
+            ScopeElementKind::from_rgb(Some([0.08, 0.92, 0.1])),
+            ScopeElementKind::Corrosive
+        );
+        assert_eq!(
+            ScopeElementKind::from_rgb(Some([0.75, 0.15, 0.95])),
+            ScopeElementKind::Slag
+        );
+        assert_eq!(
+            ScopeElementKind::from_rgb(Some([0.98, 0.80, 0.12])),
+            ScopeElementKind::Explosive
+        );
+    }
+
+    #[test]
+    fn analyze_scope_rgba_aperture_measures_transparent_center_and_opaque_housing() {
+        // Zero / short buffers return default safely.
+        assert_eq!(analyze_scope_rgba_aperture(&[], 0, 0), ScopeApertureStats::default());
+        assert_eq!(
+            analyze_scope_rgba_aperture(&[0u8; 8], 10, 10),
+            ScopeApertureStats::default()
+        );
+
+        // Synthetic 100x100 frame: transparent center aperture (r <= 35), opaque dark housing outside.
+        let (w, h) = (100u32, 100u32);
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let dx = (x as f32) + 0.5 - 50.0;
+                let dy = (y as f32) + 0.5 - 50.0;
+                if dx * dx + dy * dy > 35.0 * 35.0 {
+                    let idx = ((y * w + x) * 4) as usize;
+                    rgba[idx..idx + 4].copy_from_slice(&[12, 14, 18, 255]);
+                }
+            }
+        }
+        let stats = analyze_scope_rgba_aperture(&rgba, w, h);
+        assert_eq!(stats.total_pixels, 10_000);
+        assert!(stats.reticle_pixels > 5_000);
+        assert!(stats.center_total_pixels > 1_000);
+        assert_eq!(stats.center_transparent_pixels, stats.center_total_pixels);
+        assert_eq!(stats.center_opaque_pixels, 0);
+        assert!((stats.center_transparent_ratio() - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn bl2_scope_movie_driver_boots_syncs_strips_backdrop_diff_skips_and_reopens_headlessly() {
+        let swf = build_synthetic_scope_swf(true);
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new(SCOPE_VIRTUAL_PATH, swf))
+            .expect("load synthetic scope SWF");
+
+        let mut driver = Bl2ScopeMovieDriver::new(handle);
+        let report = driver.boot(&mut player).expect("boot synthetic scope SWF");
+        assert!(driver.is_booted());
+        assert!(report.has_scope);
+        assert!(report.has_housing);
+        assert!(report.has_stock);
+        assert!(report.has_grip);
+        assert!(report.has_collateral);
+        assert!(report.has_crosshairs);
+        assert!(report.has_crosshairs_outer);
+        assert!(report.has_feedback);
+
+        // Any opaque backing plate (`scope.backdrop`) must be hidden during boot.
+        assert_eq!(
+            player.get_variable(handle, "scope.backdrop._visible").unwrap(),
+            AsValue::Bool(false)
+        );
+        // Starts closed on boot.
+        assert_eq!(
+            player.get_variable(handle, "scope._visible").unwrap(),
+            AsValue::Bool(false)
+        );
+
+        // Open Hyperion Shock Sniper scope.
+        let mut cfg = ScopeMovieConfig {
+            visible: true,
+            style: ScopeReticleStyle::HyperionTech,
+            manufacturer: Some("Hyperion".to_string()),
+            weapon_family: WeaponFamily::SniperRifle,
+            element: ScopeElementKind::Shock,
+            spread_frame: 12,
+            reticle_color: "green",
+            alpha: 1.0,
+        };
+        assert!(driver.sync_state(&mut player, &cfg).unwrap());
+        assert_eq!(
+            player.get_variable(handle, "scope._visible").unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player.get_variable(handle, "scope._alpha").unwrap(),
+            AsValue::Number(100.0)
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_housing_id").unwrap(),
+            AsValue::String("housingHyperionSniper".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_stock_id").unwrap(),
+            AsValue::String("stockHyperionSniper".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_grip_id").unwrap(),
+            AsValue::String("gripHyperionSniper".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_collateral_id").unwrap(),
+            AsValue::String("collateralHyperion".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_crosshairs_id").unwrap(),
+            AsValue::String("crosshairsHyperionSniper".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_feedback_mfg").unwrap(),
+            AsValue::String("Hyperion".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_elemental").unwrap(),
+            AsValue::String("shock".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_spread_frame").unwrap(),
+            AsValue::Number(12.0)
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_reticle_color").unwrap(),
+            AsValue::String("green".to_string())
+        );
+        assert_eq!(
+            driver.active_linkages().map(|l| l.housing.as_str()),
+            Some("housingHyperionSniper")
+        );
+
+        // Settle and verify 0 AVM1 calls on idle ticks.
+        for _ in 0..usize::from(SCOPE_SETTLE_FRAMES) + 2 {
+            let _ = player.advance(handle, 1.0 / 24.0).unwrap();
+            assert!(!driver.sync_state(&mut player, &cfg).unwrap());
+        }
+        assert!(!driver.needs_settle_frames());
+        let calls_settled = driver.avm_calls_total();
+        for _ in 0..5 {
+            assert!(!driver.sync_state(&mut player, &cfg).unwrap());
+        }
+        assert_eq!(
+            driver.avm_calls_total(),
+            calls_settled,
+            "idle settled scope driver must issue 0 AVM1 calls"
+        );
+
+        // Close scope -> hidden & active_linkages cleared.
+        cfg.visible = false;
+        assert!(driver.sync_state(&mut player, &cfg).unwrap());
+        assert_eq!(
+            player.get_variable(handle, "scope._visible").unwrap(),
+            AsValue::Bool(false)
+        );
+        assert!(driver.active_linkages().is_none());
+
+        // Reopen via procedural `ScopeOverlayState` adapter on Maliwan Pistol.
+        let overlay_st = ScopeOverlayState {
+            alpha: 0.85,
+            zoom_magnification: 3.4,
+            style: ScopeReticleStyle::MaliwanElemental,
+            element_rgb: Some([0.08, 0.92, 0.1]),
+            ammo_ratio: 0.75,
+        };
+        assert!(driver
+            .sync_overlay_state(&mut player, &overlay_st, WeaponFamily::Pistol, Some("Maliwan"))
+            .unwrap());
+        assert_eq!(
+            player.get_variable(handle, "rec_housing_id").unwrap(),
+            AsValue::String("housingMaliwanPistol".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_elemental").unwrap(),
+            AsValue::String("corrosive".to_string())
+        );
+        assert!(driver.active_linkages().unwrap().stock.is_none());
+    }
+
+    #[test]
+    #[ignore = "reads installed Borderlands 2 Startup.upk and renders UI_Scopes.Scopes via wgpu Ruffle"]
+    fn real_install_bl2_scope_movie_driver_renders_reticle_with_transparent_center_aperture() {
+        use std::path::PathBuf;
+        use std::sync::{Arc, Mutex};
+
+        let game_root = std::env::var_os("OW_BL2_ROOT")
+            .or_else(|| std::env::var_os("OPENWILLOW_BL2"))
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .or_else(|| {
+                [
+                    PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2"),
+                    PathBuf::from(r"D:\SteamLibrary\steamapps\common\Borderlands 2"),
+                ]
+                .into_iter()
+                .find(|p| p.is_dir())
+            })
+            .expect("Borderlands 2 install not found (set OW_BL2_ROOT or OPENWILLOW_BL2)");
+
+        let bundle = ow_assets::swf_movie::prepare_scope_swf_bundle(&game_root)
+            .expect("prepare_scope_swf_bundle must succeed on real install");
+
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let adapter = crate::executor::block_on(instance.request_adapter(
+            &wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+                ..Default::default()
+            },
+        ))
+        .or_else(|_| {
+            crate::executor::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: None,
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+        })
+        .expect("wgpu adapter required for scope render test");
+        let (device, queue) = crate::executor::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("WF1 UI_Scopes.Scopes verification"),
+                required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+                ..Default::default()
+            },
+        ))
+        .expect("wgpu device");
+        let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&errors);
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+            if let Ok(mut list) = sink.lock() {
+                list.push(e.to_string());
+            }
+        }));
+
+        let (w, h) = (SCOPE_STAGE_WIDTH, SCOPE_STAGE_HEIGHT);
+        let mut player = RuffleMoviePlayer::new_wgpu(
+            instance,
+            adapter,
+            device.clone(),
+            queue.clone(),
+            (w, h),
+        )
+        .expect("RuffleMoviePlayer::new_wgpu");
+
+        let mut driver = Bl2ScopeMovieDriver::load_bundle(&mut player, &bundle)
+            .expect("Bl2ScopeMovieDriver::load_bundle");
+        let report = driver.boot_report();
+        assert!(report.has_scope, "real UI_Scopes.Scopes must have scope clip");
+        assert!(report.has_housing, "real UI_Scopes.Scopes must have scope.housing");
+        assert!(report.has_stock, "real UI_Scopes.Scopes must have scope.stock");
+        assert!(report.has_grip, "real UI_Scopes.Scopes must have scope.grip");
+        assert!(report.has_collateral, "real UI_Scopes.Scopes must have scope.collateral");
+        assert!(report.has_crosshairs_outer, "real UI_Scopes.Scopes must have scope.crosshairs.outer");
+        assert!(report.has_feedback, "real UI_Scopes.Scopes must have scope.feedback");
+
+        // Test representative BL2 scopes across multiple manufacturers & weapon families.
+        let cases = [
+            (
+                "Hyperion Sniper (Shock)",
+                ScopeMovieConfig {
+                    visible: true,
+                    style: ScopeReticleStyle::HyperionTech,
+                    manufacturer: Some("Hyperion".to_string()),
+                    weapon_family: WeaponFamily::SniperRifle,
+                    element: ScopeElementKind::Shock,
+                    spread_frame: 1,
+                    reticle_color: "white",
+                    alpha: 1.0,
+                },
+            ),
+            (
+                "Maliwan Sniper (Corrosive)",
+                ScopeMovieConfig {
+                    visible: true,
+                    style: ScopeReticleStyle::MaliwanElemental,
+                    manufacturer: Some("Maliwan".to_string()),
+                    weapon_family: WeaponFamily::SniperRifle,
+                    element: ScopeElementKind::Corrosive,
+                    spread_frame: 1,
+                    reticle_color: "white",
+                    alpha: 1.0,
+                },
+            ),
+            (
+                "Jakobs Sniper (None)",
+                ScopeMovieConfig {
+                    visible: true,
+                    style: ScopeReticleStyle::JakobsClassic,
+                    manufacturer: Some("Jakobs".to_string()),
+                    weapon_family: WeaponFamily::SniperRifle,
+                    element: ScopeElementKind::None,
+                    spread_frame: 1,
+                    reticle_color: "white",
+                    alpha: 1.0,
+                },
+            ),
+            (
+                "Dahl AR (Fire)",
+                ScopeMovieConfig {
+                    visible: true,
+                    style: ScopeReticleStyle::DahlTactical,
+                    manufacturer: Some("Dahl".to_string()),
+                    weapon_family: WeaponFamily::AssaultRifle,
+                    element: ScopeElementKind::Fire,
+                    spread_frame: 1,
+                    reticle_color: "white",
+                    alpha: 1.0,
+                },
+            ),
+            (
+                "Vladof Sniper (Slag)",
+                ScopeMovieConfig {
+                    visible: true,
+                    style: ScopeReticleStyle::VladofSniper,
+                    manufacturer: Some("Vladof".to_string()),
+                    weapon_family: WeaponFamily::SniperRifle,
+                    element: ScopeElementKind::Slag,
+                    spread_frame: 1,
+                    reticle_color: "white",
+                    alpha: 1.0,
+                },
+            ),
+        ];
+
+        for (label, cfg) in &cases {
+            driver.sync_state(&mut player, cfg).expect("sync scope state");
+            for _ in 0..2 {
+                let _ = player.advance(driver.movie(), 1.0 / 24.0).expect("advance");
+            }
+            let (rw, rh, rgba) = driver
+                .render_rgba(&mut player, &device, &queue)
+                .expect("render_rgba");
+            assert_eq!((rw, rh), (w, h));
+            let stats = analyze_scope_rgba_aperture(&rgba, rw, rh);
+            let center_pct_bp =
+                (stats.center_transparent_pixels * 10_000) / stats.center_total_pixels.max(1);
+            let center_st_bp =
+                (stats.center_see_through_pixels * 10_000) / stats.center_total_pixels.max(1);
+            let center_op_bp =
+                (stats.center_opaque_pixels * 10_000) / stats.center_total_pixels.max(1);
+            println!(
+                "WF1 SCOPE [{label}]: total={} reticle={} opaque={} center_a0={}/{} ({}.{:02}%) center_see_through={}.{:02}% center_opaque={} ({}.{:02}%)",
+                stats.total_pixels,
+                stats.reticle_pixels,
+                stats.opaque_pixels,
+                stats.center_transparent_pixels,
+                stats.center_total_pixels,
+                center_pct_bp / 100,
+                center_pct_bp % 100,
+                center_st_bp / 100,
+                center_st_bp % 100,
+                stats.center_opaque_pixels,
+                center_op_bp / 100,
+                center_op_bp % 100,
+            );
+            assert!(
+                stats.reticle_pixels > 50_000,
+                "scope [{label}] must render visible scope housing & reticle pixels, got {}",
+                stats.reticle_pixels
+            );
+            // Center viewport aperture must expose fully-transparent (`alpha == 0`) glass pixels,
+            // stay overwhelmingly see-through (`alpha <= 64` >= 85%, allowing BL2's subtle tinted
+            // glass vignette on Jakobs/Hyperion), and never have an opaque backing plate (`< 5%`).
+            assert!(
+                stats.center_transparent_pixels > 0,
+                "scope [{label}] must have transparent (alpha == 0) center aperture pixels, got 0"
+            );
+            assert!(
+                stats.center_see_through_ratio() >= 0.85,
+                "scope [{label}] center aperture must stay >= 85% see-through over live 3D world, got {}.{:02}%",
+                center_st_bp / 100,
+                center_st_bp % 100
+            );
+            assert!(
+                (stats.center_opaque_pixels as f32 / stats.center_total_pixels.max(1) as f32) < 0.05,
+                "scope [{label}] center aperture must not be blocked by an opaque backing plate (opaque={}.{:02}%)",
+                center_op_bp / 100,
+                center_op_bp % 100
+            );
+        }
+
+        // Closing the scope (`visible = false` -> `"off"`) must leave the entire frame 100% transparent.
+        driver
+            .sync_state(&mut player, &ScopeMovieConfig::default())
+            .expect("close scope");
+        let _ = player.advance(driver.movie(), 1.0 / 24.0).expect("advance");
+        let (cw, ch, closed_rgba) = driver
+            .render_rgba(&mut player, &device, &queue)
+            .expect("render closed scope");
+        let closed_stats = analyze_scope_rgba_aperture(&closed_rgba, cw, ch);
+        println!(
+            "WF1 SCOPE [Closed]: total={} transparent={} reticle={}",
+            closed_stats.total_pixels, closed_stats.transparent_pixels, closed_stats.reticle_pixels
+        );
+        assert_eq!(
+            closed_stats.reticle_pixels, 0,
+            "closed scope must leave 0 visible pixels over 3D world"
+        );
+        assert!(
+            errors.lock().unwrap().is_empty(),
+            "unexpected wgpu validation errors: {:?}",
+            errors.lock().unwrap()
+        );
     }
 }

@@ -562,6 +562,44 @@ impl FastTravelSwfBundle {
     }
 }
 
+/// Complete converted Borderlands 2 Weapon Scope Flash movie bundle (`UI_Scopes.Scopes` +
+/// shared font library `gfxfontlib.swf`) ready for in-memory Ruffle 0.7.1 playback.
+///
+/// AI-assisted (Antigravity / Gemini 4 Neon). Lane WF1 (`lane/wf1-native-scopes-and-ads-parity`).
+///
+/// Observed in `Startup.upk` (`UI_Scopes.Scopes`, referenced by `UI_Scopes.Scopes_Definition` /
+/// `WillowGame.WeaponScopeGFxMovie`):
+/// - Self-contained `1280x720` (24 fps, 18 frames) Scaleform `CFX` movie with 6 `Texture2D`
+///   exports (`Scopes_I7`, `Scopes_I9C`, `Scopes_I27D`, `Scopes_I283`, `Scopes_I294`,
+///   `Scopes_I298`), 2 packed atlases + 4 standalone external images, 14 `DefineSubImage` crops,
+///   and 136 modular scope-part `ExportAssets` symbols (`housing*`, `stock*`, `grip*`,
+///   `crosshairs*`, `collateral*`).
+/// - Stock `UI_Scopes.Scopes` has no `ImportAssets` tags; `gfxfontlib.swf` and
+///   `UI_Scopes/gfxfontlib.swf` are bundled alongside `UI_Scopes/Scopes.swf` for uniform
+///   virtual-asset resolution.
+///
+/// **Status (AGENTS.md rule 7):** All Scaleform conversion rules and optional single-frame
+/// library import deferral are **UNVERIFIED** in the running game.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopeSwfBundle {
+    /// Main converted `UI_Scopes/Scopes.swf` uncompressed `FWS` bytes.
+    pub scope_swf: Vec<u8>,
+    /// Virtual URL / relative path -> standard uncompressed `FWS` bytes (including
+    /// `UI_Scopes/Scopes.swf`, `gfxfontlib.swf`, and `UI_Scopes/gfxfontlib.swf`).
+    pub virtual_assets: BTreeMap<String, Vec<u8>>,
+    /// Per-movie conversion metadata in conversion order.
+    pub movies: Vec<ConvertedMovieMeta>,
+}
+
+impl ScopeSwfBundle {
+    /// Resolves a virtual URL or relative path (normalizing `\` -> `/` and stripping leading `./`
+    /// or `../` prefixes when matching a bundled asset).
+    pub fn resolve_asset(&self, url: &str) -> Option<&[u8]> {
+        resolve_virtual_asset(&self.virtual_assets, url)
+    }
+}
+
 // ------------------------------------------------------------------------------------------------ 1. SwfMovie extraction
 
 struct SwfMovieArrayTyper;
@@ -4034,6 +4072,83 @@ pub fn prepare_fast_travel_swf_bundle(
     })
 }
 
+/// Loads and converts Borderlands 2's native Weapon Scope Flash movie bundle (`UI_Scopes.Scopes`,
+/// driven by `WillowGame.WeaponScopeGFxMovie` via `UI_Scopes.Scopes_Definition`) directly from
+/// the player's installed `Startup.upk` package in memory.
+///
+/// AI-assisted (Antigravity / Gemini 4 Neon). Lane WF1 (`lane/wf1-native-scopes-and-ads-parity`).
+///
+/// Converts:
+/// 1. `UI_FontsEn.FontsEn` (`Startup.upk`) -> `gfxfontlib.swf` (plus `UI_Scopes/gfxfontlib.swf`
+///    alias; [`defer_library_imports`] applied when single-frame for Ruffle 0.7.1)
+/// 2. `UI_Scopes.Scopes` (`Startup.upk`) -> `UI_Scopes/Scopes.swf` (all referenced & sibling
+///    `Texture2D` external images / packed atlases decoded and `DefineSubImage` crops inlined,
+///    fonts inlined if imported, `.int` localization applied if present, and
+///    [`defer_library_imports`] applied when single-frame for Ruffle 0.7.1)
+///
+/// **Status (AGENTS.md rule 7):** Scaleform GFX->FWS conversion rules and single-frame library
+/// import deferral are **UNVERIFIED** in the running game.
+pub fn prepare_scope_swf_bundle(game_root: &Path) -> Result<ScopeSwfBundle, SwfMovieError> {
+    let cooked = resolve_cooked_from_game_root(game_root)?;
+    let startup_path = install::resolve_or_join(&cooked, "Startup.upk")?;
+    let startup = Package::load(&startup_path)?;
+
+    let localization = load_auto_localization(&cooked, None)?;
+    let loc_opt = (!localization.is_empty()).then_some(&localization);
+
+    // 1. Font library (`UI_FontsEn.FontsEn` in `Startup.upk`) + single-frame import deferral.
+    let fonts_raw = convert_package_movie(&startup, "UI_FontsEn.FontsEn", &cooked, None, None)?;
+    let exported_fonts = extract_exported_fonts(&fonts_raw.bytes)?;
+    let mut font_libs: BTreeMap<String, BTreeMap<String, Vec<u8>>> = BTreeMap::new();
+    font_libs.insert(FONT_LIBRARY_NAME.to_string(), exported_fonts);
+    let fonts_bytes = match defer_library_imports(&fonts_raw.bytes) {
+        Ok((deferred, _)) => deferred,
+        Err(SwfMovieError::UnsupportedFrameCount { .. }) => fonts_raw.bytes,
+        Err(e) => return Err(e),
+    };
+
+    // 2. Weapon Scope movie (`UI_Scopes.Scopes` in `Startup.upk`), resolving all 6 Texture2D
+    //    references / siblings, atlases, sub-images, fonts, and optional localization.
+    let scope_raw = convert_package_movie(
+        &startup,
+        "UI_Scopes.Scopes",
+        &cooked,
+        loc_opt,
+        Some(&font_libs),
+    )?;
+    let scope_bytes = match defer_library_imports(&scope_raw.bytes) {
+        Ok((deferred, _)) => deferred,
+        Err(SwfMovieError::UnsupportedFrameCount { .. }) => scope_raw.bytes,
+        Err(e) => return Err(e),
+    };
+
+    let mut virtual_assets = BTreeMap::new();
+    virtual_assets.insert(FONT_LIBRARY_NAME.to_string(), fonts_bytes.clone());
+    virtual_assets.insert(format!("UI_Scopes/{FONT_LIBRARY_NAME}"), fonts_bytes);
+    virtual_assets.insert("UI_Scopes/Scopes.swf".to_string(), scope_bytes.clone());
+
+    let movies = vec![
+        ConvertedMovieMeta {
+            virtual_path: FONT_LIBRARY_NAME.to_string(),
+            export_path: "UI_FontsEn.FontsEn".to_string(),
+            source_package: "Startup.upk".to_string(),
+            report: fonts_raw.report,
+        },
+        ConvertedMovieMeta {
+            virtual_path: "UI_Scopes/Scopes.swf".to_string(),
+            export_path: "UI_Scopes.Scopes".to_string(),
+            source_package: "Startup.upk".to_string(),
+            report: scope_raw.report,
+        },
+    ];
+
+    Ok(ScopeSwfBundle {
+        scope_swf: scope_bytes,
+        virtual_assets,
+        movies,
+    })
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -4554,6 +4669,380 @@ mod we4_aa_icon_tests {
             staged_icons.len() >= 4,
             "expected at least 4 base class AA icons, got {}",
             staged_icons.len()
+        );
+    }
+}
+
+#[cfg(test)]
+mod wf1_scope_tests {
+    use super::*;
+    use ow_package::testkit::{Export, PackageBuilder, words};
+
+    fn find_real_game_root() -> Option<PathBuf> {
+        std::env::var_os("OW_BL2_ROOT")
+            .or_else(|| std::env::var_os("OPENWILLOW_BL2"))
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .or_else(|| {
+                [
+                    PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2"),
+                    PathBuf::from(r"D:\SteamLibrary\steamapps\common\Borderlands 2"),
+                ]
+                .into_iter()
+                .find(|p| p.is_dir())
+            })
+    }
+
+    fn make_tag(code: u16, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        write_tag(&mut out, code, body);
+        out
+    }
+
+    fn make_swf_with_frames(magic: &[u8; 3], version: u8, frame_count: u16, tags: &[Vec<u8>]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.push(0x00); // 1-byte empty RECT (nbits = 0)
+        body.extend_from_slice(&0x1800u16.to_le_bytes()); // 24.0 fps
+        body.extend_from_slice(&frame_count.to_le_bytes());
+        for t in tags {
+            body.extend_from_slice(t);
+        }
+        body.extend_from_slice(&make_tag(TAG_END, &[]));
+
+        let uncompressed_len = (8 + body.len()) as u32;
+        let mut out = Vec::new();
+        out.extend_from_slice(magic);
+        out.push(version);
+        out.extend_from_slice(&uncompressed_len.to_le_bytes());
+        if magic == b"CWS" || magic == b"CFX" {
+            out.extend_from_slice(&zlib_compress_stored(&body));
+        } else {
+            out.extend_from_slice(&body);
+        }
+        out
+    }
+
+    fn make_external_image2(
+        raw_id: [u8; 4],
+        width: u16,
+        height: u16,
+        export_name: &str,
+        file_name: &str,
+    ) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(&raw_id);
+        b.extend_from_slice(&13u16.to_le_bytes());
+        b.extend_from_slice(&width.to_le_bytes());
+        b.extend_from_slice(&height.to_le_bytes());
+        b.push(export_name.len() as u8);
+        b.extend_from_slice(export_name.as_bytes());
+        b.push(file_name.len() as u8);
+        b.extend_from_slice(file_name.as_bytes());
+        b
+    }
+
+    fn make_sub_image(character: u16, atlas: u16, x1: u16, y1: u16, x2: u16, y2: u16) -> Vec<u8> {
+        let mut b = Vec::new();
+        for v in [character, atlas, x1, y1, x2, y2] {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        b
+    }
+
+    fn make_import_assets2(url: &str, items: &[(u16, &str)]) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(url.as_bytes());
+        b.push(0);
+        b.push(1); // reserved
+        b.push(0); // reserved
+        b.extend_from_slice(&(items.len() as u16).to_le_bytes());
+        for &(id, name) in items {
+            b.extend_from_slice(&id.to_le_bytes());
+            b.extend_from_slice(name.as_bytes());
+            b.push(0);
+        }
+        b
+    }
+
+    /// Builds a minimal synthetic `Engine.Texture2D` export payload (`PF_A8R8G8B8`, 1 inline mip).
+    fn build_synthetic_texture2d_payload(b: &mut PackageBuilder, width: u32, height: u32, bgra: &[u8]) -> Vec<u8> {
+        assert_eq!(bgra.len(), (width as usize) * (height as usize) * 4);
+        let mut out = vec![0u8; SWF_MOVIE_PROPERTY_OFFSET];
+        out.extend_from_slice(&b.enum_tag("Format", "EPixelFormat", "PF_A8R8G8B8"));
+        out.extend_from_slice(&b.int_tag("SizeX", width as i32));
+        out.extend_from_slice(&b.int_tag("SizeY", height as i32));
+        out.extend_from_slice(&b.none());
+        // SourceArt empty bulk data (flags = 0x20 unused, 0 elems, 0 disk, 0 file offset).
+        out.extend_from_slice(&words(&[0x20, 0, 0, 0]));
+        // Mip count = 1.
+        out.extend_from_slice(&1i32.to_le_bytes());
+        // Inline mip 0 bulk data (flags = 0, elem_count = len, disk_size = len, file_offset = 0).
+        let n = bgra.len() as u32;
+        out.extend_from_slice(&words(&[0, n, n, 0]));
+        out.extend_from_slice(bgra);
+        out.extend_from_slice(&width.to_le_bytes());
+        out.extend_from_slice(&height.to_le_bytes());
+        out
+    }
+
+    fn build_synthetic_swf_export_payload(
+        b: &mut PackageBuilder,
+        raw_swf: &[u8],
+        tex_refs: &[i32],
+    ) -> Vec<u8> {
+        let mut out = vec![0u8; SWF_MOVIE_PROPERTY_OFFSET];
+        let mut raw_body = Vec::with_capacity(4 + raw_swf.len());
+        raw_body.extend_from_slice(&(raw_swf.len() as u32).to_le_bytes());
+        raw_body.extend_from_slice(raw_swf);
+        out.extend_from_slice(&b.tag("RawData", "ArrayProperty", &raw_body));
+        if !tex_refs.is_empty() {
+            let mut refs_body = Vec::with_capacity(4 + tex_refs.len() * 4);
+            refs_body.extend_from_slice(&(tex_refs.len() as u32).to_le_bytes());
+            for &r in tex_refs {
+                refs_body.extend_from_slice(&r.to_le_bytes());
+            }
+            out.extend_from_slice(&b.tag("References", "ArrayProperty", &refs_body));
+        }
+        out.extend_from_slice(&b.none());
+        out
+    }
+
+    #[test]
+    fn scope_bundle_resolves_normalized_virtual_assets() {
+        let mut assets = BTreeMap::new();
+        assets.insert("UI_Scopes/Scopes.swf".to_string(), b"FWS\x09scope".to_vec());
+        assets.insert(FONT_LIBRARY_NAME.to_string(), b"FWS\x09font".to_vec());
+        assets.insert(
+            format!("UI_Scopes/{FONT_LIBRARY_NAME}"),
+            b"FWS\x09font".to_vec(),
+        );
+
+        let bundle = ScopeSwfBundle {
+            scope_swf: b"FWS\x09scope".to_vec(),
+            virtual_assets: assets,
+            movies: Vec::new(),
+        };
+        assert_eq!(
+            bundle.resolve_asset("UI_Scopes/Scopes.swf"),
+            Some(b"FWS\x09scope".as_slice())
+        );
+        assert_eq!(
+            bundle.resolve_asset("..\\UI_Scopes\\Scopes.swf"),
+            Some(b"FWS\x09scope".as_slice())
+        );
+        assert_eq!(
+            bundle.resolve_asset("ui_scopes/scopes.swf"),
+            Some(b"FWS\x09scope".as_slice())
+        );
+        assert_eq!(
+            bundle.resolve_asset("./UI_Scopes/gfxfontlib.swf"),
+            Some(b"FWS\x09font".as_slice())
+        );
+        assert_eq!(
+            bundle.resolve_asset("../gfxfontlib.swf"),
+            Some(b"FWS\x09font".as_slice())
+        );
+        assert_eq!(bundle.resolve_asset("UI_Scopes/Missing.swf"), None);
+    }
+
+    #[test]
+    fn prepare_scope_swf_bundle_missing_game_root_returns_io_error() {
+        let bogus = std::env::temp_dir().join(format!(
+            "ow-wf1-missing-bl2-scope-root-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&bogus);
+        assert!(matches!(
+            prepare_scope_swf_bundle(&bogus),
+            Err(SwfMovieError::Io { .. })
+        ));
+    }
+
+    #[test]
+    fn prepare_scope_swf_bundle_converts_synthetic_startup_package() {
+        let base = std::env::temp_dir().join(format!("ow-wf1-synth-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let cooked = base.join("WillowGame").join("CookedPCConsole");
+        std::fs::create_dir_all(&cooked).unwrap();
+
+        let mut b = PackageBuilder::new_empty();
+        let pkg_core = b.add_import("Core", "Package", 0, "Core");
+        let pkg_engine = b.add_import("Core", "Package", 0, "Engine");
+        let pkg_gfx = b.add_import("Core", "Package", 0, "GFxUI");
+        let cls_pkg = b.add_import("Core", "Class", pkg_core, "Package");
+        let cls_swf = b.add_import("Core", "Class", pkg_gfx, "SwfMovie");
+        let cls_tex = b.add_import("Core", "Class", pkg_engine, "Texture2D");
+
+        let grp_fonts = b.add_export(cls_pkg, "UI_FontsEn", Vec::new());
+        let grp_scopes = b.add_export(cls_pkg, "UI_Scopes", Vec::new());
+
+        // Synthetic 4x4 atlas texture (`UI_Scopes.Scopes_SynthAtlas`) with cyan outer pixels.
+        let mut bgra = Vec::with_capacity(4 * 4 * 4);
+        for _ in 0..16 {
+            bgra.extend_from_slice(&[240, 200, 40, 255]); // B, G, R, A
+        }
+        let tex_payload = build_synthetic_texture2d_payload(&mut b, 4, 4, &bgra);
+        let mut tex_exp = Export::new(cls_tex, "Scopes_SynthAtlas", tex_payload);
+        tex_exp.outer = grp_scopes;
+        let tex_ref = b.add_export_with(tex_exp);
+
+        // Synthetic single-frame `UI_FontsEn.FontsEn` CFX movie.
+        let fonts_cfx = make_swf_with_frames(b"CFX", 9, 1, &[make_tag(1, &[])]);
+        let fonts_payload = build_synthetic_swf_export_payload(&mut b, &fonts_cfx, &[]);
+        let mut fonts_exp = Export::new(cls_swf, "FontsEn", fonts_payload);
+        fonts_exp.outer = grp_fonts;
+        b.add_export_with(fonts_exp);
+
+        // Synthetic single-frame `UI_Scopes.Scopes` CFX movie with:
+        // - an ImportAssets2 tag (verifying single-frame `defer_library_imports` reorders it right before End)
+        // - a packed atlas DefineExternalImage2 (`[0x00, 0x00, 0x09, 0x00]`)
+        // - a DefineSubImage crop from atlas 0
+        // - a ShowFrame tag
+        let import_tag = make_tag(
+            TAG_IMPORT_ASSETS2,
+            &make_import_assets2("..\\gfxfontlib.swf", &[(50, "SyntheticSymbol")]),
+        );
+        let atlas_tag = make_tag(
+            TAG_EXTERNAL_IMAGE2,
+            &make_external_image2([0, 0, 9, 0], 4, 4, "", "Scopes_SynthAtlas.tga"),
+        );
+        let sub_tag = make_tag(TAG_SUB_IMAGE, &make_sub_image(7, 0, 0, 0, 2, 2));
+        let show_frame = make_tag(1, &[]);
+        let scopes_cfx = make_swf_with_frames(
+            b"CFX",
+            9,
+            1,
+            &[import_tag, atlas_tag, sub_tag, show_frame],
+        );
+        let scopes_payload = build_synthetic_swf_export_payload(&mut b, &scopes_cfx, &[tex_ref]);
+        let mut scopes_exp = Export::new(cls_swf, "Scopes", scopes_payload);
+        scopes_exp.outer = grp_scopes;
+        b.add_export_with(scopes_exp);
+
+        std::fs::write(cooked.join("Startup.upk"), b.build()).unwrap();
+
+        let bundle = prepare_scope_swf_bundle(&base)
+            .expect("prepare_scope_swf_bundle must convert synthetic Startup.upk");
+        assert_eq!(&bundle.scope_swf[0..3], b"FWS");
+        assert_eq!(bundle.movies.len(), 2);
+        assert_eq!(bundle.movies[0].export_path, "UI_FontsEn.FontsEn");
+        assert_eq!(bundle.movies[1].export_path, "UI_Scopes.Scopes");
+        assert_eq!(bundle.movies[1].report.external_images.len(), 1);
+        assert!(bundle.movies[1].report.external_images[0].found);
+        assert!(bundle.movies[1].report.external_images[0].is_atlas);
+        assert_eq!(bundle.movies[1].report.sub_images, 1);
+
+        // Verify all Scaleform tags (>= 1000) were stripped, DefineBitsLossless2 was emitted,
+        // and the single-frame ImportAssets2 tag was deferred right before End (0).
+        let (_v, body, hdr_end) = unpack_movie_body(&bundle.scope_swf).unwrap();
+        let tags = read_tags(&body, hdr_end, body.len()).unwrap();
+        assert!(tags.iter().all(|(c, _)| *c < 1000));
+        assert!(tags.iter().any(|(c, _)| *c == TAG_BITS_LOSSLESS2));
+        assert!(tags.len() >= 2);
+        assert_eq!(tags[tags.len() - 1].0, TAG_END);
+        assert_eq!(
+            tags[tags.len() - 2].0,
+            TAG_IMPORT_ASSETS2,
+            "single-frame ImportAssets2 must be deferred directly before End for Ruffle 0.7.1"
+        );
+
+        // Virtual asset lookups work with normalized relative paths and aliases.
+        assert_eq!(
+            bundle.resolve_asset("UI_Scopes/Scopes.swf"),
+            Some(bundle.scope_swf.as_slice())
+        );
+        assert!(bundle.resolve_asset("../gfxfontlib.swf").is_some());
+        assert!(bundle.resolve_asset("./UI_Scopes/gfxfontlib.swf").is_some());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[ignore = "reads installed Borderlands 2 Startup.upk (UI_Scopes.Scopes)"]
+    fn real_install_prepare_scope_swf_bundle() {
+        let game_root = find_real_game_root()
+            .expect("Borderlands 2 install not found (set OW_BL2_ROOT or OPENWILLOW_BL2)");
+        let bundle = prepare_scope_swf_bundle(&game_root)
+            .expect("prepare_scope_swf_bundle must succeed on real Borderlands 2 install");
+
+        assert!(bundle.scope_swf.len() > 1024);
+        assert_eq!(&bundle.scope_swf[0..3], b"FWS");
+        let declared = u32::from_le_bytes([
+            bundle.scope_swf[4],
+            bundle.scope_swf[5],
+            bundle.scope_swf[6],
+            bundle.scope_swf[7],
+        ]) as usize;
+        assert_eq!(declared, bundle.scope_swf.len());
+        assert_eq!(bundle.movies.len(), 2);
+
+        let scope_meta = bundle
+            .movies
+            .iter()
+            .find(|m| m.export_path == "UI_Scopes.Scopes")
+            .expect("UI_Scopes.Scopes movie metadata");
+        let found_images = scope_meta
+            .report
+            .external_images
+            .iter()
+            .filter(|img| img.found)
+            .count();
+        assert_eq!(
+            scope_meta.report.external_images.len(),
+            6,
+            "expected 6 external images in UI_Scopes.Scopes"
+        );
+        assert_eq!(
+            found_images, 6,
+            "all 6 UI_Scopes.Scopes external textures must decode from Startup.upk"
+        );
+        assert_eq!(
+            scope_meta.report.sub_images, 14,
+            "expected 14 DefineSubImage crops in UI_Scopes.Scopes"
+        );
+
+        let (_v, body, hdr_end) = unpack_movie_body(&bundle.scope_swf).unwrap();
+        let tags = read_tags(&body, hdr_end, body.len()).unwrap();
+        assert!(
+            tags.iter().all(|(c, _)| *c < 1000),
+            "converted UI_Scopes.Scopes must contain zero Scaleform private tags (>= 1000)"
+        );
+        let lossless_count = tags.iter().filter(|(c, _)| *c == TAG_BITS_LOSSLESS2).count();
+        assert!(
+            lossless_count >= 18,
+            "expected >= 18 DefineBitsLossless2 bitmaps (14 sub-images + 4 standalone), got {lossless_count}"
+        );
+
+        let import_urls = list_swf_import_urls(&bundle.scope_swf)
+            .expect("list_swf_import_urls on converted Scopes.swf");
+        for url in &import_urls {
+            assert!(
+                bundle.resolve_asset(url).is_some(),
+                "every remaining ImportAssets URL must resolve in ScopeSwfBundle: {url}"
+            );
+        }
+
+        for key in [
+            "UI_Scopes/Scopes.swf",
+            "gfxfontlib.swf",
+            "UI_Scopes/gfxfontlib.swf",
+        ] {
+            let bytes = bundle
+                .resolve_asset(key)
+                .unwrap_or_else(|| panic!("missing virtual asset {key}"));
+            assert!(bytes.len() > 64, "asset {key} unexpectedly small");
+            assert_eq!(&bytes[0..3], b"FWS", "asset {key} must be FWS");
+        }
+
+        println!(
+            "WF1 UI_Scopes.Scopes: fws_bytes={} external_images={}/{} sub_images={} lossless_bitmaps={} imports={} virtual_assets={}",
+            bundle.scope_swf.len(),
+            found_images,
+            scope_meta.report.external_images.len(),
+            scope_meta.report.sub_images,
+            lossless_count,
+            import_urls.len(),
+            bundle.virtual_assets.len(),
         );
     }
 }
