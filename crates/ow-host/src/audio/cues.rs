@@ -16,12 +16,14 @@
 //! playback from per-frame [`Snapshot`] diffs via [`PlayAudioBridge`].
 //!
 //! ## Verification status
-//! - **Event identity, v62 `SwitchCntr` routing & decoding**: every primary, per-weapon, and fallback event name in
-//!   [`cue_candidates`], [`weapon_fire_candidates`], [`weapon_reload_candidates`], and [`weapon_equip_candidates`] was
-//!   scanned from installed BL2 `.upk` packages (`Startup.upk`, `WillowGame.upk`, `Sanctuary_P.upk`,
-//!   `Sanctuary_Dynamic.upk`, `Sanctuary_Audio.upk`, `GD_Siren_Streaming_SF.upk`) and verified to resolve in
-//!   `WwiseAudioStore` (following Play-only `0x0403` actions and parsed v62 `SwitchCntr` branches) and decode to
-//!   finite, non-silent PCM via `ww2ogg` (aoTuV 6.03 codebooks) + `lewton`.
+//! - **Event identity, v62 `SwitchCntr` routing & decoding (pre-WF3 cues)**: every primary, per-weapon, and fallback
+//!   event name in [`weapon_fire_candidates`], [`weapon_reload_candidates`], [`weapon_equip_candidates`], and the
+//!   pre-WF3 entries of [`cue_candidates`] was scanned from installed BL2 `.upk` packages (`Startup.upk`,
+//!   `WillowGame.upk`, `Sanctuary_P.upk`, `Sanctuary_Dynamic.upk`, `Sanctuary_Audio.upk`, `GD_Siren_Streaming_SF.upk`)
+//!   and verified to resolve in `WwiseAudioStore` (following Play-only `0x0403` actions and parsed v62 `SwitchCntr`
+//!   branches) and decode to finite, non-silent PCM via `ww2ogg` (aoTuV 6.03 codebooks) + `lewton`. The 11 WF3 cues
+//!   (`MenumapMusic`, `SanctuaryMusic`, `CombatMusic`, `NpcVoice*`, `ScopeZoom*`) use clean-room candidate names and
+//!   remain **UNVERIFIED** against installed Wwise banks until checked on a local install.
 //! - **Host stand-ins (UNVERIFIED in the running game)**:
 //!   - Relative per-cue mix gains ([`cue_default_gain`]) are tasteful host stand-ins (BL2's Wwise bus hierarchy,
 //!     attenuation curves, RTPCs, and voice ducking are not modelled here).
@@ -362,9 +364,10 @@ impl PlayAudioCue {
 
 /// Ordered candidate BL2 Wwise `AkEvent` names for `cue`.
 ///
-/// Every candidate below was verified against an installed Borderlands 2 base-game `.pck` archive set
-/// (`Startup_SFX`, `Sanctuary_P_SFX`, and shared player/UI banks). [`PlayAudioBridge`] tries candidates in order
-/// and caches the first event that resolves and decodes cleanly.
+/// Pre-WF3 candidates below were verified against an installed Borderlands 2 base-game `.pck` archive set
+/// (`Startup_SFX`, `Sanctuary_P_SFX`, and shared player/UI banks). WF3 zone-music, Sanctuary NPC voice, and scope
+/// zoom candidates are **UNVERIFIED** host stand-ins until checked against installed Wwise banks. [`PlayAudioBridge`]
+/// tries candidates in order and caches the first event that resolves and decodes cleanly.
 pub const fn cue_candidates(cue: PlayAudioCue) -> &'static [&'static str] {
     match cue {
         PlayAudioCue::WeaponFirePistol => &[
@@ -1279,7 +1282,8 @@ impl ZoneMusicTrack {
 pub enum ZoneMusicAction {
     /// No mixer change required this tick.
     None,
-    /// Start playing `track` (after switching from `None` or fading out another track) at normalized `gain` (`0.0..=1.0`).
+    /// Start playing `track` (after fading out a previously active track) at normalized `gain` (`0.0..=1.0`).
+    /// Initial `None -> Track` adoption occurs in [`ZoneMusicController::set_desired_track`] and fades in via `SetGain`.
     Start { track: ZoneMusicTrack, gain: f32 },
     /// Update the currently active `track`'s normalized crossfade `gain` (`0.0..=1.0`) without restarting playback.
     SetGain { track: ZoneMusicTrack, gain: f32 },
@@ -1416,14 +1420,6 @@ impl ZoneMusicController {
         }
 
         if self.active_track != self.desired_track {
-            if self.active_track == ZoneMusicTrack::None {
-                self.active_track = self.desired_track;
-                self.crossfade_gain = delta.clamp(0.0, 1.0);
-                return ZoneMusicAction::Start {
-                    track: self.active_track,
-                    gain: self.crossfade_gain,
-                };
-            }
             if delta < self.crossfade_gain {
                 self.crossfade_gain = (self.crossfade_gain - delta).clamp(0.0, 1.0);
                 return ZoneMusicAction::SetGain {
@@ -1546,7 +1542,11 @@ impl NpcVoiceDirector {
             return 0.0;
         }
         match self.last_played_s.get(&cue) {
-            Some(&prev_s) => (prev_s + self.cooldown_seconds - now_s).max(0.0),
+            Some(&prev_s) => {
+                let elapsed = now_s - prev_s;
+                let rem = self.cooldown_seconds - elapsed;
+                if rem.is_finite() { rem.max(0.0) } else { 0.0 }
+            }
             None => 0.0,
         }
     }
@@ -1559,10 +1559,11 @@ impl NpcVoiceDirector {
         if self.is_speaking(now_s) {
             return false;
         }
-        if let Some(&prev_s) = self.last_played_s.get(&cue)
-            && now_s < prev_s + self.cooldown_seconds
-        {
-            return false;
+        if let Some(&prev_s) = self.last_played_s.get(&cue) {
+            let elapsed = now_s - prev_s;
+            if elapsed.is_finite() && elapsed < self.cooldown_seconds {
+                return false;
+            }
         }
         true
     }
@@ -1584,8 +1585,12 @@ impl NpcVoiceDirector {
         } else {
             self.voice_lock_seconds
         };
+        let busy_until = now_s + lock;
+        if !busy_until.is_finite() {
+            return false;
+        }
         self.active_speaker = Some(cue);
-        self.voice_busy_until_s = now_s + lock;
+        self.voice_busy_until_s = busy_until;
         self.last_played_s.insert(cue, now_s);
         true
     }

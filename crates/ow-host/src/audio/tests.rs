@@ -1584,6 +1584,13 @@ fn npc_voice_director_enforces_per_npc_cooldown_and_single_voice_overlap_guard()
     let neg_dir = NpcVoiceDirector::with_timings(-3.0, -2.0);
     assert_eq!(neg_dir.cooldown_seconds(), 0.0);
     assert_eq!(neg_dir.voice_lock_seconds(), 0.0);
+
+    // Extreme-finite overflow guards: never permanently lock with +inf or return +inf cooldown.
+    let mut extreme = NpcVoiceDirector::with_timings(10.0, 4.0);
+    assert!(!extreme.try_begin_with_duration(PlayAudioCue::NpcVoiceMarcus, f64::MAX, f64::MAX));
+    assert!(!extreme.is_speaking(0.0));
+    assert!(extreme.try_begin(PlayAudioCue::NpcVoiceMarcus, 10.0));
+    assert!(extreme.remaining_cooldown_s(PlayAudioCue::NpcVoiceMarcus, -f64::MAX).is_finite());
 }
 
 #[test]
