@@ -417,8 +417,12 @@ pub struct HudSwfBundle {
     ///   `"SharedComponents/gfxfontlib.swf"`
     /// - `"SharedWillowComponents/SharedWillowComponents.swf"`
     /// - `"SharedComponents/ConsoleComponents.swf"`
-    /// - `"UI_HUD_AAIcons/AA-Siren.swf"`
-    /// - `"/ package/UI_HUD_AAIcons/AA-Siren"`
+    /// - `"UI_HUD_AAIcons/AA-Siren.swf"` and `"/ package/UI_HUD_AAIcons/AA-Siren"` (required)
+    /// - `"UI_HUD_AAIcons/AA-Commando.swf"` and `"/ package/UI_HUD_AAIcons/AA-Commando"` (optional, base `Startup.upk`; **UNVERIFIED** live)
+    /// - `"UI_HUD_AAIcons/AA-Gunzerker.swf"` and `"/ package/UI_HUD_AAIcons/AA-Gunzerker"` (optional, base `Startup.upk`; **UNVERIFIED** live)
+    /// - `"UI_HUD_AAIcons/AA-Assassin.swf"` and `"/ package/UI_HUD_AAIcons/AA-Assassin"` (optional, base `Startup.upk`; **UNVERIFIED** live)
+    /// - `"UI_Tulip_SharedSkillIcons_Mech/AAIcon-MechroAA.swf"` and `"/ package/UI_Tulip_SharedSkillIcons_Mech/AAIcon-MechroAA"` (optional, Tulip DLC when installed; **UNVERIFIED** live)
+    /// - `"UI_Lilac_SharedSkillIcons_Psyc/AAIcon-PsychoAA.swf"` and `"/ package/UI_Lilac_SharedSkillIcons_Psyc/AAIcon-PsychoAA"` (optional, Lilac DLC when installed; **UNVERIFIED** live)
     pub virtual_assets: BTreeMap<String, Vec<u8>>,
     /// Per-movie conversion reports in conversion order.
     pub reports: Vec<MovieConvertSummary>,
@@ -2843,14 +2847,185 @@ pub fn convert_package_movie(
 
 // ------------------------------------------------------------------------------------------------ 8. High-level HUD bundle loader
 
-/// Loads and converts all 5 real Borderlands 2 HUD Flash movies directly from the player's
-/// installed `CookedPCConsole` packages (`Startup.upk` and `WillowGame.upk`) in memory:
+/// Optional base-game Vault Hunter action-skill icon SWFs present in `Startup.upk` alongside
+/// required `UI_HUD_AAIcons.AA-Siren` (AI-assisted (Antigravity / Gemini 4 Neon), Lane WE4;
+/// live in-game parity for non-Siren classes is **UNVERIFIED**).
+const OPTIONAL_BASE_AA_ICONS: &[(&str, &str, &str)] = &[
+    (
+        "UI_HUD_AAIcons.AA-Commando",
+        "UI_HUD_AAIcons/AA-Commando.swf",
+        "/ package/UI_HUD_AAIcons/AA-Commando",
+    ),
+    (
+        "UI_HUD_AAIcons.AA-Gunzerker",
+        "UI_HUD_AAIcons/AA-Gunzerker.swf",
+        "/ package/UI_HUD_AAIcons/AA-Gunzerker",
+    ),
+    (
+        "UI_HUD_AAIcons.AA-Assassin",
+        "UI_HUD_AAIcons/AA-Assassin.swf",
+        "/ package/UI_HUD_AAIcons/AA-Assassin",
+    ),
+];
+
+/// Descriptor for an opportunistic DLC Vault Hunter action-skill icon SWF staged into
+/// [`HudSwfBundle::virtual_assets`] when the corresponding DLC package is installed.
+struct OptionalDlcAaIconSpec {
+    package_hints: &'static [&'static str],
+    export_path: &'static str,
+    virtual_path: &'static str,
+    package_alias: &'static str,
+}
+
+/// Optional DLC Vault Hunter action-skill icon SWFs (Mechromancer / Tulip and Psycho / Lilac;
+/// **UNVERIFIED** live in the running game). Missing DLCs are skipped silently.
+const OPTIONAL_DLC_AA_ICONS: &[OptionalDlcAaIconSpec] = &[
+    OptionalDlcAaIconSpec {
+        package_hints: &[
+            "GD_Tulip_Mechro_Streaming_SF.upk",
+            "DLC/Tulip/Compat/Content/GD_Tulip_Mechro_Streaming_SF.upk",
+            "Tulip_Startup_SF.upk",
+            "DLC/Tulip/Compat/Content/Tulip_Startup_SF.upk",
+        ],
+        export_path: "UI_Tulip_SharedSkillIcons_Mech.AAIcon-MechroAA",
+        virtual_path: "UI_Tulip_SharedSkillIcons_Mech/AAIcon-MechroAA.swf",
+        package_alias: "/ package/UI_Tulip_SharedSkillIcons_Mech/AAIcon-MechroAA",
+    },
+    OptionalDlcAaIconSpec {
+        package_hints: &[
+            "GD_Lilac_Psycho_Streaming_SF.upk",
+            "DLC/Lilac/Compat/Content/GD_Lilac_Psycho_Streaming_SF.upk",
+            "Lilac_Startup_SF.upk",
+            "DLC/Lilac/Compat/Content/Lilac_Startup_SF.upk",
+        ],
+        export_path: "UI_Lilac_SharedSkillIcons_Psyc.AAIcon-PsychoAA",
+        virtual_path: "UI_Lilac_SharedSkillIcons_Psyc/AAIcon-PsychoAA.swf",
+        package_alias: "/ package/UI_Lilac_SharedSkillIcons_Psyc/AAIcon-PsychoAA",
+    },
+];
+
+/// Opportunistically resolves an optional DLC `.upk` package relative to `cooked`, checking:
+/// 1. Direct children of `cooked` (supports flat synthetic test directories),
+/// 2. Relative subpaths under `cooked`'s ancestors (`WillowGame/`, game install root),
+/// 3. Case-insensitive filenames inside [`install::dlc_content_roots`] (supports Windows `DLC/`
+///    and lowercase Aspyr Linux `steamassets/dlc/` layouts).
 ///
+/// Never errors when DLC directories or packages are absent.
+fn resolve_optional_dlc_package(cooked: &Path, hints: &[&str]) -> Option<PathBuf> {
+    for hint in hints {
+        if let Ok(Some(found)) = install::resolve(cooked, hint)
+            && found.is_file()
+        {
+            return Some(found);
+        }
+    }
+    let mut ancestor = cooked.parent();
+    for _ in 0..3 {
+        let Some(dir) = ancestor else {
+            break;
+        };
+        for hint in hints {
+            if hint.contains('/')
+                && let Ok(Some(found)) = install::resolve(dir, hint)
+                && found.is_file()
+            {
+                return Some(found);
+            }
+        }
+        ancestor = dir.parent();
+    }
+    let dlc_roots = install::dlc_content_roots(cooked);
+    for dlc_root in &dlc_roots {
+        for hint in hints {
+            let file_name = hint.rsplit('/').next().unwrap_or(hint);
+            if let Ok(Some(found)) = install::resolve_child(dlc_root, file_name)
+                && found.is_file()
+            {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+/// Attempts to convert one optional action-skill icon `SwfMovie` from `package` and insert both
+/// its canonical `virtual_path` (`*.swf`) and Scaleform `"/ package/..."` alias into
+/// `virtual_assets`. Returns `true` if staged, or `false` cleanly if the export is absent or
+/// cannot be decoded.
+///
+/// When `movie.texture_exports` includes many unrelated sibling `Texture2D` exports from a shared
+/// outer group (such as DLC `UI_Tulip_SharedSkillIcons_Mech` / `UI_Lilac_SharedSkillIcons_Psyc`
+/// with 37 skill icons), narrows decoding to textures whose leaf name starts with this movie's
+/// leaf name (e.g. `AAIcon-MechroAA_I1`) when at least one matches, falling back to all collected
+/// texture exports otherwise.
+fn stage_optional_action_skill_icon(
+    package: &Package,
+    export_path: &str,
+    virtual_path: &str,
+    package_alias: &str,
+    tfc_root: &Path,
+    font_libs: &BTreeMap<String, BTreeMap<String, Vec<u8>>>,
+    virtual_assets: &mut BTreeMap<String, Vec<u8>>,
+) -> bool {
+    let Ok(Some(idx)) = find_swf_movie(package, export_path) else {
+        return false;
+    };
+    let Ok(mut movie) = extract_swf_movie(package, idx) else {
+        return false;
+    };
+    let movie_leaf = export_path
+        .rsplit('.')
+        .next()
+        .unwrap_or(export_path)
+        .to_ascii_lowercase();
+    let matching_textures: Vec<i32> = movie
+        .texture_exports
+        .iter()
+        .copied()
+        .filter(|&tex_idx| {
+            package
+                .object(tex_idx)
+                .map(|obj| obj.name.to_ascii_lowercase().starts_with(&movie_leaf))
+                .unwrap_or(false)
+        })
+        .collect();
+    if !matching_textures.is_empty() {
+        movie.texture_exports = matching_textures;
+    }
+    let Ok(textures) = extract_swf_movie_textures(package, &movie, tfc_root) else {
+        return false;
+    };
+    let opts = ConvertOptions {
+        textures: &textures,
+        localization: None,
+        font_libraries: Some(font_libs),
+    };
+    let Ok(converted) = convert_gfx_to_swf(&movie.raw_data, &opts) else {
+        return false;
+    };
+    virtual_assets.insert(virtual_path.to_string(), converted.bytes.clone());
+    virtual_assets.insert(package_alias.to_string(), converted.bytes);
+    true
+}
+
+/// Loads and converts Borderlands 2's core HUD Flash movies directly from the player's installed
+/// `CookedPCConsole` packages (`Startup.upk` and `WillowGame.upk`) in memory, plus all optional
+/// Vault Hunter action-skill icon SWFs present in `Startup.upk` and installed DLC packages:
+///
+/// Core required movies (recorded in [`HudSwfBundle::reports`]):
 /// 1. `UI_FontsEn.FontsEn` -> `gfxfontlib.swf`
 /// 2. `SharedWillowComponents.SharedWillowComponents` -> `SharedWillowComponents/SharedWillowComponents.swf` (fonts inlined)
 /// 3. `SharedComponents.ConsoleComponents` -> `SharedComponents/ConsoleComponents.swf` (fonts inlined)
 /// 4. `UI_HUD.HUD` -> `UI_HUD/HUD.swf` (fonts inlined + `.int` localization)
 /// 5. `UI_HUD_AAIcons.AA-Siren` -> `UI_HUD_AAIcons/AA-Siren.swf` (with `AA-Siren_I1` texture)
+///
+/// Optional Vault Hunter action-skill icons opportunistically staged into
+/// [`HudSwfBundle::virtual_assets`] (gracefully skipped when absent; **UNVERIFIED** live):
+/// - `UI_HUD_AAIcons.AA-Commando` -> `UI_HUD_AAIcons/AA-Commando.swf` (`Startup.upk`)
+/// - `UI_HUD_AAIcons.AA-Gunzerker` -> `UI_HUD_AAIcons/AA-Gunzerker.swf` (`Startup.upk`)
+/// - `UI_HUD_AAIcons.AA-Assassin` -> `UI_HUD_AAIcons/AA-Assassin.swf` (`Startup.upk`)
+/// - `UI_Tulip_SharedSkillIcons_Mech.AAIcon-MechroAA` -> `UI_Tulip_SharedSkillIcons_Mech/AAIcon-MechroAA.swf` (`DLC/Tulip`)
+/// - `UI_Lilac_SharedSkillIcons_Psyc.AAIcon-PsychoAA` -> `UI_Lilac_SharedSkillIcons_Psyc/AAIcon-PsychoAA.swf` (`DLC/Lilac`)
 ///
 /// If `loc_dir` is `Some(path)`, loads `.int` localization files from `path`. If `loc_dir` is
 /// `None`, attempts to resolve `<install>/WillowGame/Localization/INT` relative to `cooked` and
@@ -2949,6 +3124,40 @@ pub fn convert_hud_bundle(
         aa_siren.bytes.clone(),
     );
     virtual_assets.insert("/ package/UI_HUD_AAIcons/AA-Siren".to_string(), aa_siren.bytes);
+
+    // 6. Optional base-game Vault Hunter Action Skill icons in `Startup.upk`
+    //    (Commando, Gunzerker, Assassin; gracefully skipped if absent in synthetic/stripped packages).
+    for &(export_path, virtual_path, package_alias) in OPTIONAL_BASE_AA_ICONS {
+        let _ = stage_optional_action_skill_icon(
+            &startup,
+            export_path,
+            virtual_path,
+            package_alias,
+            cooked,
+            &font_libs,
+            &mut virtual_assets,
+        );
+    }
+
+    // 7. Opportunistic DLC Vault Hunter Action Skill icons (Mechromancer / Tulip, Psycho / Lilac).
+    //    Missing DLCs never fail `convert_hud_bundle`.
+    for spec in OPTIONAL_DLC_AA_ICONS {
+        let Some(pkg_path) = resolve_optional_dlc_package(cooked, spec.package_hints) else {
+            continue;
+        };
+        let Ok(dlc_pkg) = Package::load(&pkg_path) else {
+            continue;
+        };
+        let _ = stage_optional_action_skill_icon(
+            &dlc_pkg,
+            spec.export_path,
+            spec.virtual_path,
+            spec.package_alias,
+            cooked,
+            &font_libs,
+            &mut virtual_assets,
+        );
+    }
 
     let reports = vec![
         MovieConvertSummary {
@@ -4099,5 +4308,252 @@ mod menu_vp1_tests {
             assert!(bytes.len() > 64, "asset {key} unexpectedly small");
             assert_eq!(&bytes[0..3], b"FWS", "asset {key} must be FWS");
         }
+    }
+}
+
+#[cfg(test)]
+mod we4_aa_icon_tests {
+    use super::*;
+
+    fn find_real_game_root() -> Option<PathBuf> {
+        std::env::var_os("OW_BL2_ROOT")
+            .or_else(|| std::env::var_os("OPENWILLOW_BL2"))
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .or_else(|| {
+                [
+                    PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2"),
+                    PathBuf::from(r"D:\SteamLibrary\steamapps\common\Borderlands 2"),
+                ]
+                .into_iter()
+                .find(|p| p.is_dir())
+            })
+    }
+
+    #[test]
+    fn hud_bundle_resolves_all_six_vault_hunter_aa_icons_and_aliases() {
+        let icon_specs: &[(&str, &str, &[u8])] = &[
+            (
+                "UI_HUD_AAIcons/AA-Siren.swf",
+                "/ package/UI_HUD_AAIcons/AA-Siren",
+                b"FWS\x09siren",
+            ),
+            (
+                "UI_HUD_AAIcons/AA-Commando.swf",
+                "/ package/UI_HUD_AAIcons/AA-Commando",
+                b"FWS\x09commando",
+            ),
+            (
+                "UI_HUD_AAIcons/AA-Gunzerker.swf",
+                "/ package/UI_HUD_AAIcons/AA-Gunzerker",
+                b"FWS\x09gunzerker",
+            ),
+            (
+                "UI_HUD_AAIcons/AA-Assassin.swf",
+                "/ package/UI_HUD_AAIcons/AA-Assassin",
+                b"FWS\x09assassin",
+            ),
+            (
+                "UI_Tulip_SharedSkillIcons_Mech/AAIcon-MechroAA.swf",
+                "/ package/UI_Tulip_SharedSkillIcons_Mech/AAIcon-MechroAA",
+                b"FWS\x09mechro",
+            ),
+            (
+                "UI_Lilac_SharedSkillIcons_Psyc/AAIcon-PsychoAA.swf",
+                "/ package/UI_Lilac_SharedSkillIcons_Psyc/AAIcon-PsychoAA",
+                b"FWS\x09psycho",
+            ),
+        ];
+
+        let mut virtual_assets = BTreeMap::new();
+        for &(swf_key, pkg_key, payload) in icon_specs {
+            virtual_assets.insert(swf_key.to_string(), payload.to_vec());
+            virtual_assets.insert(pkg_key.to_string(), payload.to_vec());
+        }
+        let bundle = HudSwfBundle {
+            hud_swf: b"FWS\x09hud".to_vec(),
+            virtual_assets,
+            reports: Vec::new(),
+        };
+
+        for &(swf_key, pkg_key, payload) in icon_specs {
+            assert_eq!(bundle.resolve_asset(swf_key), Some(payload), "swf_key={swf_key}");
+            assert_eq!(bundle.resolve_asset(pkg_key), Some(payload), "pkg_key={pkg_key}");
+            let relative = format!("../{}", swf_key.replace('/', "\\"));
+            assert_eq!(bundle.resolve_asset(&relative), Some(payload), "rel={relative}");
+            assert_eq!(
+                bundle.resolve_asset(&swf_key.to_ascii_lowercase()),
+                Some(payload),
+                "lowercase={swf_key}"
+            );
+        }
+        assert_eq!(bundle.resolve_asset("UI_HUD_AAIcons/AA-Missing.swf"), None);
+    }
+
+    #[test]
+    fn resolve_optional_dlc_package_handles_missing_flat_windows_and_linux_layouts() {
+        let base = std::env::temp_dir().join(format!("ow-we4-dlc-resolve-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+
+        let tulip_hints = OPTIONAL_DLC_AA_ICONS[0].package_hints;
+        let lilac_hints = OPTIONAL_DLC_AA_ICONS[1].package_hints;
+
+        // 1. Missing DLC directories return None cleanly (never panic or error).
+        let empty_cooked = base.join("empty_install").join("WillowGame").join("CookedPCConsole");
+        std::fs::create_dir_all(&empty_cooked).unwrap();
+        assert_eq!(resolve_optional_dlc_package(&empty_cooked, tulip_hints), None);
+        assert_eq!(resolve_optional_dlc_package(&empty_cooked, lilac_hints), None);
+
+        // 2. Flat synthetic cooked directory resolves directly.
+        let flat_cooked = base.join("flat_cooked");
+        std::fs::create_dir_all(&flat_cooked).unwrap();
+        let flat_tulip = flat_cooked.join("GD_Tulip_Mechro_Streaming_SF.upk");
+        std::fs::write(&flat_tulip, b"synth").unwrap();
+        assert_eq!(
+            resolve_optional_dlc_package(&flat_cooked, tulip_hints),
+            Some(flat_tulip)
+        );
+        assert_eq!(resolve_optional_dlc_package(&flat_cooked, lilac_hints), None);
+
+        // 3. Windows layout: <root>/WillowGame/CookedPCConsole + <root>/DLC/{Tulip,Lilac}/Compat/Content/*.upk
+        let win_root = base.join("win_bl2");
+        let win_cooked = win_root.join("WillowGame").join("CookedPCConsole");
+        let win_tulip = win_root
+            .join("DLC")
+            .join("Tulip")
+            .join("Compat")
+            .join("Content")
+            .join("GD_Tulip_Mechro_Streaming_SF.upk");
+        let win_lilac = win_root
+            .join("DLC")
+            .join("Lilac")
+            .join("Compat")
+            .join("Content")
+            .join("GD_Lilac_Psycho_Streaming_SF.upk");
+        std::fs::create_dir_all(&win_cooked).unwrap();
+        std::fs::create_dir_all(win_tulip.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(win_lilac.parent().unwrap()).unwrap();
+        std::fs::write(&win_tulip, b"synth-tulip").unwrap();
+        std::fs::write(&win_lilac, b"synth-lilac").unwrap();
+        assert_eq!(
+            resolve_optional_dlc_package(&win_cooked, tulip_hints),
+            Some(win_tulip)
+        );
+        assert_eq!(
+            resolve_optional_dlc_package(&win_cooked, lilac_hints),
+            Some(win_lilac)
+        );
+
+        // 4. Lowercase Aspyr Linux layout: <root>/steamassets/willowgame/cookedpcconsole + dlc/lilac/compat/content/...
+        let linux_root = base.join("linux_bl2").join("steamassets");
+        let linux_cooked = linux_root.join("willowgame").join("cookedpcconsole");
+        let linux_lilac = linux_root
+            .join("dlc")
+            .join("lilac")
+            .join("compat")
+            .join("content")
+            .join("gd_lilac_psycho_streaming_sf.upk");
+        std::fs::create_dir_all(&linux_cooked).unwrap();
+        std::fs::create_dir_all(linux_lilac.parent().unwrap()).unwrap();
+        std::fs::write(&linux_lilac, b"synth-linux-lilac").unwrap();
+        assert_eq!(resolve_optional_dlc_package(&linux_cooked, tulip_hints), None);
+        let found_linux = resolve_optional_dlc_package(&linux_cooked, lilac_hints)
+            .expect("lowercase Aspyr Linux DLC layout must resolve");
+        assert_eq!(
+            std::fs::canonicalize(&found_linux).unwrap(),
+            std::fs::canonicalize(&linux_lilac).unwrap()
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[ignore = "reads installed Borderlands 2 packages (Startup.upk, WillowGame.upk, optional Tulip/Lilac DLCs)"]
+    fn real_install_convert_hud_bundle_stages_all_six_vault_hunter_aa_icons() {
+        let game_root = find_real_game_root()
+            .expect("Borderlands 2 install not found (set OW_BL2_ROOT or OPENWILLOW_BL2)");
+        let cooked = install::cooked_or_join(&game_root).expect("resolve CookedPCConsole");
+        assert!(cooked.is_dir(), "CookedPCConsole missing at {}", cooked.display());
+
+        let bundle =
+            convert_hud_bundle(&cooked, None).expect("convert_hud_bundle must succeed on BL2");
+        assert_eq!(
+            bundle.reports.len(),
+            5,
+            "core HUD reports length must stay 5 for backwards compatibility"
+        );
+
+        let verify_swf = |key: &str, bytes: &[u8]| {
+            assert_eq!(&bytes[0..3], b"FWS", "{key} must be FWS");
+            let declared = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) as usize;
+            assert_eq!(declared, bytes.len(), "{key} declared length mismatch");
+            let (_v, body, hdr_end) = unpack_movie_body(bytes).unwrap();
+            let tags = read_tags(&body, hdr_end, body.len()).unwrap();
+            assert!(
+                tags.iter().all(|(c, _)| *c < 1000),
+                "{key} still contains Scaleform private tags"
+            );
+            assert!(
+                tags.iter().any(|(c, _)| *c == TAG_BITS_LOSSLESS2),
+                "{key} must contain a decoded DefineBitsLossless2 icon bitmap"
+            );
+        };
+
+        let base_icons: &[(&str, &str)] = &[
+            ("UI_HUD_AAIcons/AA-Siren.swf", "/ package/UI_HUD_AAIcons/AA-Siren"),
+            ("UI_HUD_AAIcons/AA-Commando.swf", "/ package/UI_HUD_AAIcons/AA-Commando"),
+            ("UI_HUD_AAIcons/AA-Gunzerker.swf", "/ package/UI_HUD_AAIcons/AA-Gunzerker"),
+            ("UI_HUD_AAIcons/AA-Assassin.swf", "/ package/UI_HUD_AAIcons/AA-Assassin"),
+        ];
+
+        let mut staged_icons = Vec::new();
+        for &(swf_key, pkg_key) in base_icons {
+            let swf_bytes = bundle
+                .virtual_assets
+                .get(swf_key)
+                .unwrap_or_else(|| panic!("missing required base AA icon {swf_key}"));
+            let pkg_bytes = bundle
+                .virtual_assets
+                .get(pkg_key)
+                .unwrap_or_else(|| panic!("missing required base AA icon alias {pkg_key}"));
+            assert_eq!(swf_bytes, pkg_bytes, "{swf_key} alias bytes mismatch");
+            verify_swf(swf_key, swf_bytes);
+            staged_icons.push((swf_key, swf_bytes.len()));
+        }
+
+        for spec in OPTIONAL_DLC_AA_ICONS {
+            let dlc_installed = resolve_optional_dlc_package(&cooked, spec.package_hints).is_some();
+            if dlc_installed {
+                let swf_bytes = bundle
+                    .virtual_assets
+                    .get(spec.virtual_path)
+                    .unwrap_or_else(|| {
+                        panic!("DLC installed but missing AA icon {}", spec.virtual_path)
+                    });
+                let pkg_bytes = bundle
+                    .virtual_assets
+                    .get(spec.package_alias)
+                    .unwrap_or_else(|| {
+                        panic!("DLC installed but missing AA icon alias {}", spec.package_alias)
+                    });
+                assert_eq!(swf_bytes, pkg_bytes, "{} alias bytes mismatch", spec.virtual_path);
+                verify_swf(spec.virtual_path, swf_bytes);
+                staged_icons.push((spec.virtual_path, swf_bytes.len()));
+            }
+        }
+
+        println!(
+            "WE4 staged {} class AA icon SWFs (total virtual_assets entries = {}):",
+            staged_icons.len(),
+            bundle.virtual_assets.len()
+        );
+        for (key, len) in &staged_icons {
+            println!("  - {key}: {len} bytes");
+        }
+        assert!(
+            staged_icons.len() >= 4,
+            "expected at least 4 base class AA icons, got {}",
+            staged_icons.len()
+        );
     }
 }
