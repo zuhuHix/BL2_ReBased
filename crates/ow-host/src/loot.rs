@@ -723,58 +723,14 @@ impl LootWorldState {
         self
     }
 
+    /// Appends pre-extracted [`LootContainer`] entries (e.g. from [`extract_treasure_points`]) in deterministic order.
+    pub fn extend_containers(&mut self, containers: Vec<LootContainer>) {
+        self.containers.extend(containers);
+    }
+
     /// Appends every `GD_Population_Treasure.*` `WillowPopulationOpportunityPoint` across `map_view.levels`.
     pub fn add_treasure_points(&mut self, map_view: &MapView) {
-        for lvl in &map_view.levels {
-            for (path, class) in &lvl.exports {
-                if path.matches('.').count() != 2 || !path.starts_with("TheWorld.PersistentLevel.") {
-                    continue;
-                }
-                if class.rsplit('.').next() != Some("WillowPopulationOpportunityPoint") {
-                    continue;
-                }
-                let Ok(Some(pv)) = lvl.props(path) else {
-                    continue;
-                };
-                let Some(pop) = pv.at("PopulationDef").as_str() else {
-                    continue;
-                };
-                if !pop.starts_with(TREASURE_POPULATION_PREFIX) {
-                    continue;
-                }
-                let Some(loc) = read_pv_location(&pv) else {
-                    continue;
-                };
-                let rot = read_pv_rotation(&pv);
-                let kind = classify_treasure_population(pop);
-                let (local_min, local_max) = kind.approx_local_bounds();
-                let Some(rest_affine) = FramePlacement::new(loc, rot, 1.0, [1.0; 3]).affine() else {
-                    continue;
-                };
-                let (world_min, world_max) = transform_aabb(local_min, local_max, &rest_affine);
-                let [fwd_d, _, _] = rotator_axes(rot);
-                let forward = normalize_xy_or_default([fwd_d[0], fwd_d[1]], [1.0, 0.0, 0.0]);
-                let short_name = path.rsplit('.').next().unwrap_or(path);
-                let id = format!("{}:{short_name}", lvl.name);
-                self.containers.push(LootContainer {
-                    id,
-                    path: path.clone(),
-                    mesh: pop.to_string(),
-                    display_name: kind.display_name().to_string(),
-                    kind,
-                    placement_key: None,
-                    collision_source: None,
-                    rest_affine,
-                    local_min,
-                    local_max,
-                    world_min,
-                    world_max,
-                    forward,
-                    phase: ContainerPhase::Closed,
-                    progress: 0.0,
-                });
-            }
-        }
+        self.containers.extend(extract_treasure_points(map_view));
     }
 
     pub fn container_count(&self) -> usize {
@@ -1433,12 +1389,112 @@ fn build_placed_container(
     })
 }
 
-/// Builds a fast, scoped [`Census`] over only the active map's level packages plus `Startup.upk` and `WillowGame.upk`
-/// so [`MapView::open_for_mode`] opens in under a second instead of scanning all 600+ install packages.
-pub fn build_scoped_map_census(cooked: &Path, level_names: &[&str]) -> Census {
-    let mut files: Vec<PathBuf> = Vec::new();
+/// Extracts every `GD_Population_Treasure.*` `WillowPopulationOpportunityPoint` container across `map_view.levels`
+/// into plain `Send` [`LootContainer`] values so callers can drop `map_view` immediately after extraction.
+pub fn extract_treasure_points(map_view: &MapView) -> Vec<LootContainer> {
+    let mut containers = Vec::new();
+    for lvl in &map_view.levels {
+        for (path, class) in &lvl.exports {
+            if path.matches('.').count() != 2 || !path.starts_with("TheWorld.PersistentLevel.") {
+                continue;
+            }
+            if class.rsplit('.').next() != Some("WillowPopulationOpportunityPoint") {
+                continue;
+            }
+            let Ok(Some(pv)) = lvl.props(path) else {
+                continue;
+            };
+            let Some(pop) = pv.at("PopulationDef").as_str() else {
+                continue;
+            };
+            if !pop.starts_with(TREASURE_POPULATION_PREFIX) {
+                continue;
+            }
+            let Some(loc) = read_pv_location(&pv) else {
+                continue;
+            };
+            let rot = read_pv_rotation(&pv);
+            let kind = classify_treasure_population(pop);
+            let (local_min, local_max) = kind.approx_local_bounds();
+            let Some(rest_affine) = FramePlacement::new(loc, rot, 1.0, [1.0; 3]).affine() else {
+                continue;
+            };
+            let (world_min, world_max) = transform_aabb(local_min, local_max, &rest_affine);
+            let [fwd_d, _, _] = rotator_axes(rot);
+            let forward = normalize_xy_or_default([fwd_d[0], fwd_d[1]], [1.0, 0.0, 0.0]);
+            let short_name = path.rsplit('.').next().unwrap_or(path);
+            let id = format!("{}:{short_name}", lvl.name);
+            containers.push(LootContainer {
+                id,
+                path: path.clone(),
+                mesh: pop.to_string(),
+                display_name: kind.display_name().to_string(),
+                kind,
+                placement_key: None,
+                collision_source: None,
+                rest_affine,
+                local_min,
+                local_max,
+                world_min,
+                world_max,
+                forward,
+                phase: ContainerPhase::Closed,
+                progress: 0.0,
+            });
+        }
+    }
+    containers
+}
+
+/// Scans one package into `(file, has_interactive_points, rows)` and drops the `Package` buffer immediately.
+///
+/// When `skip_if_non_interactive` is true (streaming sublevels in [`build_scoped_interactive_map_census`]), checks the
+/// package's UE3 name table in O(|names|) before scanning exports: any sublevel lacking `GD_Population_Shopping`,
+/// `GD_Population_Treasure`, `PopulationFactoryVendingMachine`, and `PopulationFactoryBlackMarket` cannot hold any
+/// vending machine (`ow_mission::vendors::read_machine`) or treasure point (`extract_treasure_points`) and is skipped
+/// without allocating export rows or opening redundant `MapView` `TagLookup`/`PoolData` copies.
+fn scan_scoped_census_file(file: &Path, skip_if_non_interactive: bool) -> (PathBuf, bool, Vec<(String, bool, Owner)>) {
+    let Ok(pkg) = Package::load(file) else {
+        return (file.to_path_buf(), false, Vec::new());
+    };
+    let has_interactive = pkg.names.iter().any(|n| {
+        n.eq_ignore_ascii_case("GD_Population_Shopping")
+            || n.eq_ignore_ascii_case("GD_Population_Treasure")
+            || n.eq_ignore_ascii_case("PopulationFactoryVendingMachine")
+            || n.eq_ignore_ascii_case("PopulationFactoryBlackMarket")
+    });
+    if skip_if_non_interactive && !has_interactive {
+        return (file.to_path_buf(), false, Vec::new());
+    }
+    let stem = file
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut rows = Vec::with_capacity(pkg.exports.len());
+    for idx in 1..=pkg.exports.len() {
+        let Ok(export_i32) = i32::try_from(idx) else {
+            break;
+        };
+        let Ok(path) = pkg.path_of(export_i32) else {
+            continue;
+        };
+        let class_ref = pkg.exports[idx - 1].class;
+        let class = if class_ref == 0 {
+            "Class".to_string()
+        } else {
+            pkg.path_of(class_ref).unwrap_or_default()
+        };
+        let owner = Owner::new(stem.clone(), file.to_path_buf(), export_i32, class, None);
+        let is_def = path.split('.').any(|seg| seg.starts_with("Default__"));
+        rows.push((path, is_def, owner));
+    }
+    (file.to_path_buf(), has_interactive, rows)
+}
+
+fn build_scoped_map_census_impl(cooked: &Path, level_names: &[&str], filter_empty_sublevels: bool) -> Census {
+    let mut files: Vec<(PathBuf, bool)> = Vec::new();
     let mut seen_files: DetSet<PathBuf> = DetSet::new();
-    let mut push_pkg = |name: &str| {
+    let mut push_pkg = |name: &str, always_keep: bool| {
         let file_name = if name.ends_with(".upk") {
             name.to_string()
         } else {
@@ -1448,43 +1504,68 @@ pub fn build_scoped_map_census(cooked: &Path, level_names: &[&str]) -> Census {
             && path.is_file()
             && seen_files.insert(path.clone())
         {
-            files.push(path);
+            files.push((path, always_keep));
         }
     };
-    for &name in level_names {
-        push_pkg(name);
+    for (idx, &name) in level_names.iter().enumerate() {
+        // Always retain the persistent map (index 0); streaming sublevels can be pruned when they hold zero
+        // vending machines / treasure opportunity points.
+        push_pkg(name, idx == 0);
     }
-    push_pkg("Startup.upk");
-    push_pkg("WillowGame.upk");
+    push_pkg("Startup.upk", true);
+    push_pkg("WillowGame.upk", true);
+
+    let scanned: Vec<(bool, PathBuf, bool, Vec<(String, bool, Owner)>)> = if files.len() <= 2 {
+        files
+            .iter()
+            .map(|(f, always_keep)| {
+                let (p, has_i, rows) = scan_scoped_census_file(f, filter_empty_sublevels && !*always_keep);
+                (*always_keep, p, has_i, rows)
+            })
+            .collect()
+    } else {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(1, 4)
+            .min(files.len());
+        let chunk_size = files.len().div_ceil(workers);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = files
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    s.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|(f, always_keep)| {
+                                let (p, has_i, rows) =
+                                    scan_scoped_census_file(f, filter_empty_sublevels && !*always_keep);
+                                (*always_keep, p, has_i, rows)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            let mut merged = Vec::with_capacity(files.len());
+            for handle in handles {
+                if let Ok(chunk_rows) = handle.join() {
+                    merged.extend(chunk_rows);
+                }
+            }
+            merged
+        })
+    };
 
     let mut census = Census::default();
-    census.files = files.clone();
     let mut entry_idx: DetMap<String, usize> = DetMap::new();
     let mut default_idx: DetMap<String, usize> = DetMap::new();
 
-    for file in &files {
-        let Ok(pkg) = Package::load(file) else {
+    for (always_keep, file, has_interactive, rows) in scanned {
+        if filter_empty_sublevels && !always_keep && !has_interactive {
             continue;
-        };
-        let stem = file
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        for idx in 1..=pkg.exports.len() {
-            let Ok(export_i32) = i32::try_from(idx) else {
-                break;
-            };
-            let Ok(path) = pkg.path_of(export_i32) else {
-                continue;
-            };
-            let class_ref = pkg.exports[idx - 1].class;
-            let class = if class_ref == 0 {
-                "Class".to_string()
-            } else {
-                pkg.path_of(class_ref).unwrap_or_default()
-            };
-            let owner = Owner::new(stem.clone(), file.clone(), export_i32, class, None);
-            let is_def = path.split('.').any(|seg| seg.starts_with("Default__"));
+        }
+        census.files.push(file);
+        for (path, is_def, owner) in rows {
             if is_def {
                 if let Some(&i) = default_idx.get(&path) {
                     census.class_defaults[i].holders.push(owner);
@@ -1503,6 +1584,23 @@ pub fn build_scoped_map_census(cooked: &Path, level_names: &[&str]) -> Census {
         }
     }
     census
+}
+
+/// Builds a fast, scoped [`Census`] over only the active map's level packages plus `Startup.upk` and `WillowGame.upk`
+/// so [`MapView::open_for_mode`] opens in under a second instead of scanning all 600+ install packages.
+///
+/// Packages are decoded in bounded parallel chunks (at most 4 workers, dropping each `Package` buffer immediately)
+/// and merged in strict deterministic `files` order.
+pub fn build_scoped_map_census(cooked: &Path, level_names: &[&str]) -> Census {
+    build_scoped_map_census_impl(cooked, level_names, false)
+}
+
+/// Like [`build_scoped_map_census`], but prunes streaming sublevel packages (`level_names[1..]`) that export zero
+/// `WillowPopulationOpportunityPoint` or vending-machine objects so `MapView::open_for_mode` does not duplicate
+/// `Startup.upk` `TagLookup` and `PoolData` tables for pure geometry/lighting/FX/audio sublevels (lane
+/// PERF-FAST-LOAD-RAM, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+pub fn build_scoped_interactive_map_census(cooked: &Path, level_names: &[&str]) -> Census {
+    build_scoped_map_census_impl(cooked, level_names, true)
 }
 
 /// Deterministic BL2 container loot roll (1–3 drops) using package ammo pickup amounts (`VENDORS.md` §7)

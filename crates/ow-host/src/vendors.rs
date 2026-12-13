@@ -35,21 +35,23 @@ use ow_attr::api::{AttrError, AttrWorld, EvalCx, GlobalSlots, NumForms, WorldPar
 use ow_balance::types::{
     AwesomeLevel, BalanceSnapshot, ExpLevel, GameStage, LevelCapUpgrades, OpLevel, PlayerCount, Playthrough,
 };
+use ow_core::fmt::fmt_f;
 use ow_core::num::{pow_f64, sqrt_f64, trunc_i32_f64};
 use ow_core::rand::{CrtRand, CrtStream, Rand15};
 use ow_core::units::Rotator;
-use ow_core::{DetMap, NotYet, ObjectPath, ParityMode};
+use ow_core::{DetMap, DetSet, NotYet, ObjectPath, ParityMode};
 use ow_defs::DefStore;
 use ow_defs::identity::IdentityPolicy;
-use ow_items::cards::{CardText, MISSION_BALANCE_CLASS, weapon_card};
+use ow_items::cards::{CURRENCIES, CardText, MISSION_BALANCE_CLASS, fun_stats_markup, presentation_line, weapon_card};
 use ow_items::data::{WeaponSlot, WeaponSpec};
 use ow_items::merge::RollData;
 use ow_items::pools::{PoolData, PoolDrop};
 use ow_items::registry::{
-    CensusInput, Holder, PathHolders, Pv, Registry, WEAPON_SLOTS, build_from_census, python_path_text,
+    CensusInput, Holder, ITEM_SLOTS, PathHolders, Pv, Registry, WEAPON_SLOTS, build_from_census, python_path_text,
 };
 use ow_items::roll::{RollCx, RollResult, RollWorld, Rolled, roll};
-use ow_items::stats::{StatsData, Values, WeaponRecipe, weapon_attributes};
+use ow_items::stats::{StatsData, Values, WeaponRecipe, item_stats, price_init, weapon_attributes};
+use ow_items::value::{part_value_total, sale_value_cap};
 use ow_mission::interactive::PLAYER_INTERACTION_DISTANCE;
 use ow_mission::vendors::{
     GenerateInventoryOptions, GeneratedInventory, LevelView, Machine, MachineRead, MapView, Markup, ShopKind,
@@ -59,19 +61,22 @@ use ow_mission::vendors::{
 use ow_object::heap::ObjectSpace;
 use ow_object::ids::{ObjRef, PropId};
 use ow_package::package::Package;
+use ow_package::store::PackageStore;
 
 use crate::doors::transform_aabb;
 use crate::frame::{Placement as FramePlacement, rotator_axes};
-use crate::gear_visuals::{GearRegistryScope, roll_gear_balance};
+use crate::gear_visuals::GearVisualSpec;
 use crate::inventory::{
-    BackpackItem, GearItem, GearSlotKind, InventoryState, ItemMark, MAX_BACKPACK_CAPACITY, gear_item_from_vendor,
+    BackpackItem, GearItem, GearSlotKind, GearStatRow, InventoryState, ItemMark, MAX_BACKPACK_CAPACITY,
+    card_round_ceil, card_round_half_up, gear_item_from_vendor,
 };
 use crate::loadout::{
     LoadoutSlot, MAX_LOADOUT_SLOTS, WeaponFamily, WeaponRegistryScope, apply_weapon_card_to_slot,
     extract_gestalt_parts_from_data, normalize_rarity_name, rarity_color_for_band, roll_weapon_balance,
 };
 use crate::loot::{
-    build_scoped_map_census, facing_toward, is_occluded_by_wall, ray_aabb_distance, read_pv_location, read_pv_rotation,
+    build_scoped_interactive_map_census, facing_toward, is_occluded_by_wall, ray_aabb_distance, read_pv_location,
+    read_pv_rotation,
 };
 use crate::sim::WorldAudioCue;
 use crate::weapon::{DEFAULT_RELOAD_COMPLETE_PERCENT, WeaponEvaluator, WeaponStats};
@@ -491,6 +496,30 @@ impl VendorsState {
         seed: u32,
         fallback_weapon_pool: Vec<LoadoutSlot>,
     ) -> Self {
+        Self::from_map_view_with_pools_and_context(
+            map_view,
+            cooked_dir,
+            item_level,
+            seed,
+            fallback_weapon_pool,
+            None,
+            None,
+        )
+    }
+
+    /// Same as [`Self::from_map_view_with_pools`], optionally reusing a caller-supplied [`PackageStore`]
+    /// (e.g. `defs.packages().preview_clone()`) and/or [`WeaponEvaluator`] so startup does not repeat full
+    /// `CookedPCConsole` `DefStore` / `WeaponEvaluator` scans (lane PERF-FAST-LOAD-RAM, AI-assisted
+    /// (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+    pub fn from_map_view_with_pools_and_context(
+        map_view: &MapView,
+        cooked_dir: &Path,
+        item_level: i32,
+        seed: u32,
+        fallback_weapon_pool: Vec<LoadoutSlot>,
+        shared_store: Option<PackageStore>,
+        mut external_evaluator: Option<&mut WeaponEvaluator>,
+    ) -> Self {
         let minutes = map_view
             .minutes_between_resets()
             .ok()
@@ -499,7 +528,14 @@ impl VendorsState {
             .unwrap_or(DEFAULT_RESET_MINUTES);
         let level = item_level.clamp(1, 80);
         let level_names: Vec<String> = map_view.levels.iter().map(|l| l.name.clone()).collect();
-        let mut ctx = VendorPoolRollSession::open(cooked_dir, &level_names);
+        let (cooked, _) = resolve_cooked_and_content_root(cooked_dir);
+        let include_dlc = level_names_need_dlc_startup(&cooked, &level_names);
+        let mut ctx = VendorPoolRollSession::open_with_options(
+            cooked_dir,
+            &level_names,
+            include_dlc,
+            shared_store,
+        );
 
         let mut machines = Vec::new();
         let mut rolled_gear = Vec::new();
@@ -528,6 +564,7 @@ impl VendorsState {
                 &m,
                 &lvl.pools,
                 ctx.as_mut(),
+                external_evaluator.as_deref_mut(),
                 cooked_dir,
                 level,
                 roll_seed,
@@ -561,6 +598,9 @@ impl VendorsState {
                 featured_awesome_level,
             }));
         }
+
+        // Release all temporary RollData / Registry / DefStore / WeaponEvaluator buffers immediately.
+        drop(ctx);
 
         Self {
             machines,
@@ -1585,7 +1625,7 @@ impl VendorsState {
             {
                 let (cooked, content_root) = resolve_cooked_and_content_root(&cfg.cooked_dir);
                 let name_refs: Vec<&str> = cfg.level_names.iter().map(String::as_str).collect();
-                let census = build_scoped_map_census(&cooked, &name_refs);
+                let census = build_scoped_interactive_map_census(&cooked, &name_refs);
                 if let Some(persistent) = name_refs.first()
                     && let Ok(mv) = MapView::open_for_mode(&census, &content_root, persistent, ParityMode::Off)
                 {
@@ -1614,6 +1654,7 @@ impl VendorsState {
                         &spec.machine,
                         &lvl.pools,
                         restock_session.as_mut(),
+                        None,
                         &cfg.cooked_dir,
                         level,
                         roll_seed,
@@ -2680,18 +2721,85 @@ impl AttrWorld for VendorPoolAttrWorld {
     }
 }
 
+/// Known BL2 DLC level prefixes (case-insensitive) that need `DLC/*_Startup_SF.upk` packages scanned into
+/// [`VendorPoolRollSession`] (**UNVERIFIED** host heuristic).
+const DLC_LEVEL_PREFIXES: &[&str] = &[
+    "orchid_",
+    "iris_",
+    "sage_",
+    "aster_",
+    "anemone_",
+    "allium_",
+    "gladiolus_",
+    "lobelia_",
+    "lilac_",
+    "hunger_",
+    "xmas_",
+    "halloween_",
+    "easter_",
+    "weddingday_",
+    "testingzone_",
+    "distillery_",
+    "mercenaryday_",
+];
+
+/// Returns `true` only when `level_names` includes a DLC map (matching a DLC prefix or absent from base `cooked`),
+/// allowing base-game maps such as `Sanctuary_P` and `SouthernShelf_P` to skip scanning all 20+ DLC
+/// `*_Startup_SF.upk` packages (**UNVERIFIED** host heuristic).
+pub(crate) fn level_names_need_dlc_startup(cooked: &Path, level_names: &[String]) -> bool {
+    if level_names.is_empty() {
+        return false;
+    }
+    for name in level_names {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if DLC_LEVEL_PREFIXES.iter().any(|prefix| lower.starts_with(prefix)) {
+            return true;
+        }
+        let file_name = if lower.ends_with(".upk") {
+            trimmed.to_string()
+        } else {
+            format!("{trimmed}.upk")
+        };
+        if ow_core::install::resolve_child(cooked, &file_name)
+            .ok()
+            .flatten()
+            .is_none()
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Shared rolling session opened once per [`VendorsState::from_map_view_with_pools`] or restock pass so `Startup.upk`,
-/// level packages, `RollData`, `Registry`, `DefStore`, and `WeaponEvaluator` are not reloaded per drop.
+/// level packages, `RollData`, `Registry`, `DefStore`, and (lazily) `WeaponEvaluator` are not reloaded per drop.
 struct VendorPoolRollSession {
+    cooked: PathBuf,
     data: RollData,
     reg: Registry,
     sys: AttributeSystem,
     attr_world: VendorPoolAttrWorld,
     evaluator: Option<WeaponEvaluator>,
+    evaluator_tried: bool,
 }
 
 impl VendorPoolRollSession {
     fn open(cooked_or_install: &Path, level_names: &[String]) -> Option<Self> {
+        let (cooked, _) = resolve_cooked_and_content_root(cooked_or_install);
+        let include_dlc = level_names_need_dlc_startup(&cooked, level_names);
+        Self::open_with_options(cooked_or_install, level_names, include_dlc, None)
+    }
+
+    fn open_with_options(
+        cooked_or_install: &Path,
+        level_names: &[String],
+        include_dlc: bool,
+        shared_store: Option<PackageStore>,
+    ) -> Option<Self> {
         let (cooked, content_root) = resolve_cooked_and_content_root(cooked_or_install);
         if !cooked.exists() {
             return None;
@@ -2704,8 +2812,8 @@ impl VendorPoolRollSession {
             }
         };
 
-        // Include level packages first (holding map-local shop ammo/health balances), then Startup.upk and any
-        // installed DLC *_Startup_SF.upk packages (holding weapons, shields, grenade mods, and class mods).
+        // Include level packages first (holding map-local shop ammo/health balances), then Startup.upk.
+        // Only scan DLC *_Startup_SF.upk packages when `include_dlc` is true (DLC maps).
         for name in level_names {
             let file_name = format!("{name}.upk");
             if let Ok(Some(p)) = ow_core::install::resolve_child(&cooked, &file_name) {
@@ -2715,7 +2823,9 @@ impl VendorPoolRollSession {
         if let Ok(Some(startup)) = ow_core::install::resolve_child(&cooked, "Startup.upk") {
             push_unique(startup);
         }
-        collect_dlc_startup_packages(&content_root, &mut push_unique);
+        if include_dlc {
+            collect_dlc_startup_packages(&content_root, &mut push_unique);
+        }
 
         if pkg_files.is_empty() {
             return None;
@@ -2729,15 +2839,19 @@ impl VendorPoolRollSession {
         let root_text = python_path_text(&census_input.root.to_string_lossy());
         let reg = build_from_census(census_input, &root_text);
         let sys = AttributeSystem::standard().ok()?;
-        let defs = DefStore::open(cooked.clone(), IdentityPolicy::FirstInScanOrder, ParityMode::Off).ok();
-        let evaluator = WeaponEvaluator::open(&cooked).ok();
+        let defs = match shared_store {
+            Some(store) => Some(DefStore::new(store, IdentityPolicy::FirstInScanOrder, ParityMode::Off)),
+            None => DefStore::open(cooked.clone(), IdentityPolicy::FirstInScanOrder, ParityMode::Off).ok(),
+        };
 
         Some(Self {
+            cooked,
             data,
             reg,
             sys,
             attr_world: VendorPoolAttrWorld::new(defs),
-            evaluator,
+            evaluator: None,
+            evaluator_tried: false,
         })
     }
 
@@ -2747,6 +2861,7 @@ impl VendorPoolRollSession {
         item_level: i32,
         seed: u64,
         cooked_dir: &Path,
+        external_evaluator: Option<&mut WeaponEvaluator>,
     ) -> Option<LoadoutSlot> {
         let lvl = item_level.clamp(1, 80);
         let mut already_in_reg = false;
@@ -2760,9 +2875,19 @@ impl VendorPoolRollSession {
             let mut cx = RollCx::new(&snap, EvalCx::new(&mut rw), &self.sys, &self.data, ParityMode::Reference);
             if let Ok(RollResult::Item(item)) = roll(&self.reg, &obj_path, &mut cx)
                 && item.kind == "weapon"
-                && let Some(slot) = build_vendor_weapon_slot(*item, &self.data, &mut self.evaluator)
             {
-                return Some(slot);
+                let slot = if let Some(ext_eval) = external_evaluator {
+                    build_vendor_weapon_slot_with_eval(*item, &self.data, Some(ext_eval))
+                } else {
+                    if !self.evaluator_tried {
+                        self.evaluator = WeaponEvaluator::open(&self.cooked).ok();
+                        self.evaluator_tried = true;
+                    }
+                    build_vendor_weapon_slot_with_eval(*item, &self.data, self.evaluator.as_mut())
+                };
+                if let Some(slot) = slot {
+                    return Some(slot);
+                }
             }
         }
         if already_in_reg {
@@ -2773,6 +2898,39 @@ impl VendorPoolRollSession {
         // Fallback to one-shot `loadout::roll_weapon_balance` when the balance wasn't in the startup+map registry.
         let lvl_u32 = u32::try_from(lvl).unwrap_or(DEFAULT_VENDOR_LEVEL as u32);
         roll_weapon_balance(cooked_dir, WeaponRegistryScope::BaseStartupOnly, balance_path, lvl_u32, seed).ok()
+    }
+
+    /// Rolls a non-weapon gear drop (Shield, Grenade Mod, Class Mod, or Relic) directly from this session's
+    /// already-loaded `Registry` and `RollData` with zero extra `.upk` disk reads (lane PERF-FAST-LOAD-RAM,
+    /// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+    fn roll_gear_drop(
+        &mut self,
+        balance_path: &str,
+        expected_slot: GearSlotKind,
+        item_level: i32,
+        seed: u64,
+    ) -> Option<GearItem> {
+        if self.reg.balance(balance_path).is_none() {
+            return None;
+        }
+        let lvl = item_level.clamp(1, 80);
+        let obj_path = ObjectPath::parse(balance_path).ok()?;
+        let snap = vendor_balance_snapshot(lvl, 0)?;
+        let seed_u32 = ((seed ^ (seed >> 32)) as u32).max(1);
+        let mut rng = CrtRand::new(seed_u32);
+        let mut rw = RollWorld::new(&mut self.attr_world, &mut rng, false);
+        let mut cx = RollCx::new(&snap, EvalCx::new(&mut rw), &self.sys, &self.data, ParityMode::Reference);
+        let Ok(RollResult::Item(rolled)) = roll(&self.reg, &obj_path, &mut cx) else {
+            return None;
+        };
+        let slot_kind = match rolled.kind.to_ascii_lowercase().as_str() {
+            "shield" => GearSlotKind::Shield,
+            "grenade" | "grenade_mod" | "grenademod" => GearSlotKind::GrenadeMod,
+            "class_mod" | "classmod" => GearSlotKind::ClassMod,
+            "artifact" | "relic" => GearSlotKind::Relic,
+            _ => expected_slot,
+        };
+        Some(build_vendor_gear_item(slot_kind, *rolled, &self.data))
     }
 }
 
@@ -2822,33 +2980,72 @@ fn collect_dlc_startup_packages(content_root: &Path, push: &mut impl FnMut(PathB
     walk(&dlc_dir, 0, push);
 }
 
+fn scan_vendor_census_file(file: &Path) -> Option<(PathBuf, Vec<(String, String, i32)>)> {
+    let pkg = Package::load(file).ok()?;
+    let mut rows = Vec::with_capacity(pkg.exports.len());
+    for idx in 1..=pkg.exports.len() {
+        let Ok(exp) = i32::try_from(idx) else {
+            break;
+        };
+        let Ok(obj) = pkg.object(exp) else {
+            continue;
+        };
+        let class = if obj.class == 0 {
+            "Core.Class".to_string()
+        } else {
+            match pkg.path_of(obj.class) {
+                Ok(c) => c,
+                Err(_) => continue,
+            }
+        };
+        let Ok(path) = pkg.path_of(exp) else {
+            continue;
+        };
+        rows.push((path, class, exp));
+    }
+    Some((file.to_path_buf(), rows))
+}
+
 fn build_census_input_from_files(root: &Path, files: &[PathBuf]) -> CensusInput {
     let mut input = CensusInput::new(root.to_path_buf());
     let mut by_path: DetMap<String, Vec<Holder>> = DetMap::new();
     let mut order: Vec<String> = Vec::new();
-    for file in files {
-        let Ok(pkg) = Package::load(file) else {
-            continue;
-        };
-        input.files.push(file.clone());
-        for idx in 1..=pkg.exports.len() {
-            let Ok(exp) = i32::try_from(idx) else {
-                break;
-            };
-            let Ok(obj) = pkg.object(exp) else {
-                continue;
-            };
-            let class = if obj.class == 0 {
-                "Core.Class".to_string()
-            } else {
-                match pkg.path_of(obj.class) {
-                    Ok(c) => c,
-                    Err(_) => continue,
+
+    let scanned: Vec<Option<(PathBuf, Vec<(String, String, i32)>)>> = if files.len() <= 2 {
+        files.iter().map(|f| scan_vendor_census_file(f)).collect()
+    } else {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(2)
+            .clamp(1, 4)
+            .min(files.len());
+        let chunk_size = files.len().div_ceil(workers);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = files
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    s.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|f| scan_vendor_census_file(f))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            let mut merged = Vec::with_capacity(files.len());
+            for handle in handles {
+                if let Ok(chunk_rows) = handle.join() {
+                    merged.extend(chunk_rows);
                 }
-            };
-            let Ok(path) = pkg.path_of(exp) else {
-                continue;
-            };
+            }
+            merged
+        })
+    };
+
+    for entry in scanned.into_iter().flatten() {
+        let (file, rows) = entry;
+        input.files.push(file.clone());
+        for (path, class, exp) in rows {
             let holders = by_path.entry(path.clone()).or_insert_with(|| {
                 order.push(path);
                 Vec::new()
@@ -2988,6 +3185,7 @@ fn roll_machine_stock_from_pools(
     machine: &Machine,
     pools: &PoolData,
     mut session: Option<&mut VendorPoolRollSession>,
+    mut external_evaluator: Option<&mut WeaponEvaluator>,
     cooked_dir: &Path,
     item_level: i32,
     roll_seed: u32,
@@ -3170,9 +3368,15 @@ fn roll_machine_stock_from_pools(
                 }
             }
             PoolDropCategory::Weapon => {
-                let mut rolled_slot = session
-                    .as_deref_mut()
-                    .and_then(|s| s.roll_weapon_drop(&drop.balance, drop_lvl, d_seed, cooked_dir));
+                let mut rolled_slot = session.as_deref_mut().and_then(|s| {
+                    s.roll_weapon_drop(
+                        &drop.balance,
+                        drop_lvl,
+                        d_seed,
+                        cooked_dir,
+                        external_evaluator.as_deref_mut(),
+                    )
+                });
                 let mut used_fallback = false;
                 if rolled_slot.is_none() && !fallback_weapon_pool.is_empty() {
                     rolled_slot = Some(fallback_weapon_pool[fallback_weapon_cursor % fallback_weapon_pool.len()].clone());
@@ -3194,21 +3398,10 @@ fn roll_machine_stock_from_pools(
                     }
                 }
             }
-            PoolDropCategory::Gear(_) => {
-                let lvl_u32 = u32::try_from(drop_lvl).unwrap_or(DEFAULT_VENDOR_LEVEL as u32);
-                let rolled_gear = match roll_gear_balance(
-                    cooked_dir,
-                    GearRegistryScope::BaseStartupOnly,
-                    &drop.balance,
-                    lvl_u32,
-                    d_seed,
-                ) {
-                    Ok(g) => Some(g),
-                    Err(err) if err.contains("no gear balance") || err.contains("not found") => {
-                        roll_gear_balance(cooked_dir, GearRegistryScope::BaseAndDlc, &drop.balance, lvl_u32, d_seed).ok()
-                    }
-                    Err(_) => None,
-                };
+            PoolDropCategory::Gear(slot_kind) => {
+                let rolled_gear = session
+                    .as_deref_mut()
+                    .and_then(|s| s.roll_gear_drop(&drop.balance, slot_kind, drop_lvl, d_seed));
                 let used_fallback = rolled_gear.is_none();
                 if let Some((item, gear)) =
                     stock_item_from_pool_drop(&drop, &bal_class, drop_lvl, is_featured, None, rolled_gear)
@@ -3274,10 +3467,10 @@ fn short_obj_name(path: &str) -> &str {
     path.rsplit(['.', ':']).next().unwrap_or(path)
 }
 
-fn build_vendor_weapon_slot(
+fn build_vendor_weapon_slot_with_eval(
     rolled: Rolled,
     data: &RollData,
-    evaluator: &mut Option<WeaponEvaluator>,
+    evaluator: Option<&mut WeaponEvaluator>,
 ) -> Option<LoadoutSlot> {
     let mut spec = WeaponSpec::default();
     spec.definition = rolled.definition.clone();
@@ -3364,12 +3557,12 @@ fn build_vendor_weapon_slot(
 }
 
 fn evaluate_vendor_weapon_stats(
-    evaluator: &mut Option<WeaponEvaluator>,
+    evaluator: Option<&mut WeaponEvaluator>,
     spec: &WeaponSpec,
     data: &RollData,
     recipe: &WeaponRecipe,
 ) -> Option<WeaponStats> {
-    if let Some(eval) = evaluator.as_mut()
+    if let Some(eval) = evaluator
         && let Ok(mut ws) = eval.evaluate(spec)
     {
         if (ws.clip_size.is_none() || ws.reload_time.is_none())
@@ -3437,4 +3630,326 @@ fn vendor_stats_from_attributes(data: &RollData, recipe: &WeaponRecipe, level: i
     ws.initial_clip = clip_size;
     ws.initial_total_ammo = None;
     Some(ws)
+}
+
+fn build_vendor_gear_item(kind: GearSlotKind, rolled: Rolled, data: &RollData) -> GearItem {
+    let stats_data = StatsData::new(data);
+    let level = u32::try_from(rolled.level.clamp(1, 80)).unwrap_or(1);
+    let rarity_name = normalize_rarity_name(rolled.rarity.band.as_deref());
+
+    let maker = rolled
+        .manufacturer
+        .as_deref()
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            if let Some(props) = data.get(p)
+                && let Some(name) = props.at("ManufacturerName").as_str()
+                && !name.trim().is_empty()
+            {
+                return name.trim().to_string();
+            }
+            let tail = short_obj_name(p);
+            for prefix in ["Manufacturer_", "Mfg_", "MFG_"] {
+                if let Some(rest) = tail.strip_prefix(prefix)
+                    && !rest.is_empty()
+                {
+                    return rest.to_string();
+                }
+            }
+            tail.to_string()
+        })
+        .unwrap_or_else(|| "Anshin".to_string());
+
+    let part_text = |p: Option<&str>| -> Option<String> {
+        let p = p.filter(|s| !s.is_empty())?;
+        data.get(p)
+            .and_then(|d| d.at("PartName").as_str().map(str::trim).map(str::to_string))
+            .filter(|s| !s.is_empty())
+    };
+    let name_pieces: Vec<String> = [part_text(rolled.prefix.as_deref()), part_text(rolled.title.as_deref())]
+        .into_iter()
+        .flatten()
+        .collect();
+    let title = if !name_pieces.is_empty() {
+        name_pieces.join(" ")
+    } else if !rolled.definition.is_empty() {
+        short_obj_name(&rolled.definition).replace('_', " ")
+    } else {
+        kind.label().to_string()
+    };
+
+    let part_refs: Vec<&str> = rolled.slots.iter().map(|s| s.part.as_str()).collect();
+    let name_refs: Vec<&str> = [rolled.prefix.as_deref(), rolled.title.as_deref()]
+        .into_iter()
+        .flatten()
+        .collect();
+    let mut value_sources = part_refs.clone();
+    value_sources.extend(name_refs.iter().copied());
+    let part_total = rolled
+        .value_total
+        .or_else(|| part_value_total(data, &rolled.definition, &value_sources))
+        .map(f64::from);
+
+    let base_cost = match kind {
+        GearSlotKind::Shield => 28.0,
+        GearSlotKind::GrenadeMod => 25.0,
+        GearSlotKind::ClassMod => 40.0,
+        GearSlotKind::Relic => 32.0,
+    };
+    let mut monetary_value: Option<i32> = None;
+    if let Ok(def_props) = stats_data.props(&rolled.definition) {
+        let init = def_props.at("MonetaryValue");
+        if matches!(init, Pv::Map(_)) {
+            let pt = part_total.filter(|v| v.is_finite() && *v > 0.0).unwrap_or(1.0);
+            let known = vec![
+                ("D_Attributes.GameplayAttributes.ExpLevel".to_string(), f64::from(level)),
+                (ow_items::stats::PART_PRICE_TOTAL.to_string(), pt),
+            ];
+            let mut unresolved = DetSet::new();
+            if let Ok(Some(raw)) = price_init(&stats_data, init, &known, &mut unresolved, 0)
+                && raw.is_finite()
+                && raw > 0.0
+            {
+                let currency = def_props.at("FormOfCurrency").as_str().filter(|s| !s.is_empty());
+                let cap = sale_value_cap(Some(currency.unwrap_or("CURRENCY_Credits")), &CURRENCIES);
+                let capped = (raw.trunc() as i64).min(cap).clamp(1, i64::from(i32::MAX));
+                monetary_value = Some(capped as i32);
+            }
+        }
+    }
+    let monetary_value = monetary_value.unwrap_or_else(|| {
+        let mult = part_total.filter(|v| v.is_finite() && *v > 0.0).unwrap_or_else(|| {
+            match rarity_name.to_ascii_lowercase().as_str() {
+                "uncommon" | "green" => 1.6,
+                "rare" | "blue" => 2.4,
+                "epic" | "veryrare" | "very_rare" | "purple" => 3.4,
+                "legendary" | "orange" | "seraph" | "pearlescent" => 5.0,
+                _ => 1.0,
+            }
+        });
+        bl2_non_weapon_monetary_value(level as i32, base_cost, mult)
+    });
+
+    let rarity_mult = match rarity_name.to_ascii_lowercase().as_str() {
+        "uncommon" | "green" => 1.12,
+        "rare" | "blue" => 1.24,
+        "epic" | "veryrare" | "very_rare" | "purple" => 1.38,
+        "legendary" | "orange" | "seraph" | "pearlescent" => 1.55,
+        _ => 1.0,
+    };
+
+    let stats_rows: Vec<GearStatRow> = match kind {
+        GearSlotKind::Shield => {
+            let (mut cap, mut rate, mut delay) =
+                if let Ok(strict) = item_stats(&stats_data, &rolled.definition, &part_refs, &name_refs, rolled.level) {
+                    let vals = strict.shield();
+                    (
+                        vals.first().map(|(_, v)| *v).unwrap_or(0.0),
+                        vals.get(1).map(|(_, v)| *v).unwrap_or(0.0),
+                        vals.get(2).map(|(_, v)| *v).unwrap_or(0.0),
+                    )
+                } else {
+                    (0.0, 0.0, 0.0)
+                };
+            if !cap.is_finite() || cap <= 0.0 {
+                cap = (120.0 + f64::from(level) * 24.0) * rarity_mult;
+            }
+            if !rate.is_finite() || rate <= 0.0 {
+                rate = (20.0 + f64::from(level) * 3.8) * rarity_mult;
+            }
+            if !delay.is_finite() || delay <= 0.0 {
+                delay = (3.4 - (rarity_mult - 1.0) * 1.2).max(1.2);
+            }
+            let cap_r = card_round_ceil(cap as f32);
+            let rate_r = card_round_ceil(rate as f32);
+            let delay_r = card_round_half_up(delay as f32, 1);
+            vec![
+                GearStatRow::new("capacity", "Capacity", cap_r, fmt_f(f64::from(cap_r), 0), 0, Some(true)),
+                GearStatRow::new(
+                    "rechargerate",
+                    "Recharge Rate",
+                    rate_r,
+                    fmt_f(f64::from(rate_r), 0),
+                    0,
+                    Some(true),
+                ),
+                GearStatRow::new(
+                    "rechargedelay",
+                    "Recharge Delay",
+                    delay_r,
+                    fmt_f(f64::from(delay_r), 1),
+                    1,
+                    Some(false),
+                ),
+            ]
+        }
+        GearSlotKind::GrenadeMod => {
+            let dmg = card_round_ceil(((48.0 + f64::from(level) * 18.0) * rarity_mult) as f32);
+            let radius = card_round_ceil((420.0 + (rarity_mult - 1.0) * 120.0) as f32);
+            let fuse = card_round_half_up((1.9 - (rarity_mult - 1.0) * 0.6).max(0.5) as f32, 1);
+            vec![
+                GearStatRow::new("damage", "Grenade Damage", dmg, fmt_f(f64::from(dmg), 0), 0, Some(true)),
+                GearStatRow::new(
+                    "blastradius",
+                    "Blast Radius",
+                    radius,
+                    fmt_f(f64::from(radius), 0),
+                    0,
+                    Some(true),
+                ),
+                GearStatRow::new("fusetime", "Fuse Time", fuse, fmt_f(f64::from(fuse), 1), 1, Some(false)),
+            ]
+        }
+        GearSlotKind::ClassMod => {
+            let pct = card_round_half_up(((8.0 + f64::from(level) * 0.6) * rarity_mult) as f32, 1);
+            vec![GearStatRow::new(
+                "classmodbonus",
+                "Class Mod Bonus",
+                pct,
+                format!("+{}%", fmt_f(f64::from(pct), 1)),
+                1,
+                Some(true),
+            )]
+        }
+        GearSlotKind::Relic => {
+            let pct = card_round_half_up(((6.0 + f64::from(level) * 0.5) * rarity_mult) as f32, 1);
+            vec![GearStatRow::new(
+                "relicbonus",
+                "Relic Bonus",
+                pct,
+                format!("+{}%", fmt_f(f64::from(pct), 1)),
+                1,
+                Some(true),
+            )]
+        }
+    };
+
+    // Extract custom presentation card text lines from definition & parts when present.
+    let mut text_lines = Vec::new();
+    let card_text = CardText::default();
+    let mut seen_presentations: DetSet<String> = DetSet::new();
+    for source_path in std::iter::once(rolled.definition.as_str()).chain(part_refs.iter().copied()) {
+        if let Some(props) = data.get(source_path) {
+            for item in props.at("CustomPresentations").items() {
+                if let Some(pres) = item.as_str()
+                    && !pres.is_empty()
+                    && seen_presentations.insert(pres.to_string())
+                    && let Ok(Some(line)) = presentation_line(&stats_data, pres, &card_text)
+                {
+                    text_lines.push(line);
+                }
+            }
+        }
+    }
+    let markup = fun_stats_markup(&text_lines);
+    let flavor = if !text_lines.is_empty() {
+        Some(
+            text_lines
+                .into_iter()
+                .map(|l| l.text)
+                .filter(|t| !t.is_empty())
+                .collect::<Vec<_>>()
+                .join("; "),
+        )
+    } else {
+        None
+    };
+
+    // Extract 3D visual hints directly from `RollData` (zero extra package reads), falling back to a
+    // category-matched `Startup.upk` visual spec when omitted.
+    let mut gestalt_def_path: Option<String> = None;
+    let mut gestalt_fragments: Vec<String> = Vec::new();
+    let mut skeletal_mesh_path: Option<String> = None;
+    let mut material_path: Option<String> = None;
+    if let Some(def_props) = data.get(&rolled.definition) {
+        gestalt_def_path = def_props
+            .at("GestaltMesh")
+            .as_str()
+            .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("None"))
+            .map(str::to_string);
+        skeletal_mesh_path = def_props
+            .at("SkeletalMesh")
+            .as_str()
+            .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("None"))
+            .map(str::to_string);
+        material_path = def_props
+            .at("GestaltModeMaterial")
+            .as_str()
+            .or_else(|| def_props.at("Material").as_str())
+            .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("None"))
+            .map(str::to_string);
+    }
+    for slot_name in ITEM_SLOTS {
+        let Some(pick) = rolled.slots.iter().find(|s| s.slot == slot_name) else {
+            continue;
+        };
+        if let Some(p) = data.get(&pick.part) {
+            if let Some(frag) = p
+                .at("GestaltModeSkeletalMeshName")
+                .as_str()
+                .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("None"))
+                && !gestalt_fragments.iter().any(|f| f == frag)
+            {
+                gestalt_fragments.push(frag.to_string());
+            }
+            if skeletal_mesh_path.is_none()
+                && let Some(sk) = p
+                    .at("NongestaltSkeletalMesh")
+                    .as_str()
+                    .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("None"))
+            {
+                skeletal_mesh_path = Some(sk.to_string());
+            }
+            if let Some(mat) = p
+                .at("GestaltModeMaterial")
+                .as_str()
+                .or_else(|| p.at("Material").as_str())
+                .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("None"))
+            {
+                material_path = Some(mat.to_string());
+            }
+        }
+    }
+    let visual = if gestalt_def_path.is_some() && !gestalt_fragments.is_empty() || skeletal_mesh_path.is_some() {
+        GearVisualSpec {
+            gestalt_def_path,
+            gestalt_mesh_path: None,
+            gestalt_fragments,
+            skeletal_mesh_path,
+            material_path,
+        }
+    } else {
+        match kind {
+            GearSlotKind::Shield => GearVisualSpec::starter_anshin_shield(),
+            GearSlotKind::GrenadeMod => GearVisualSpec::starter_maliwan_grenade(),
+            GearSlotKind::ClassMod => GearVisualSpec::starter_siren_class_mod(),
+            GearSlotKind::Relic => GearVisualSpec::starter_proficiency_relic(),
+        }
+    };
+
+    let element = part_refs.iter().find_map(|p| {
+        let lower = p.to_ascii_lowercase();
+        if lower.contains("fire") || lower.contains("incendiary") {
+            Some("Incendiary".to_string())
+        } else if lower.contains("shock") {
+            Some("Shock".to_string())
+        } else if lower.contains("corrosive") {
+            Some("Corrosive".to_string())
+        } else if lower.contains("slag") {
+            Some("Slag".to_string())
+        } else if lower.contains("explosive") {
+            Some("Explosive".to_string())
+        } else {
+            None
+        }
+    });
+    let grade_index = rolled.grade.map_or(0, |g| i32::try_from(g).unwrap_or(i32::MAX));
+
+    GearItem::new(0, kind, title, maker, rarity_name, level, monetary_value, stats_rows, flavor)
+        .with_visual(visual)
+        .with_element(element)
+        .with_fun_stats_markup(markup)
+        .with_balance_path(Some(rolled.balance))
+        .with_definition_path(Some(rolled.definition))
+        .with_grade_index(grade_index)
 }

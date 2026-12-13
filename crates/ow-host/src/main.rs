@@ -677,6 +677,7 @@ struct PlayWindow {
 const MAX_MAP_TRANSITIONS: usize = 32;
 const CARRYOVER_SAVE_ENV: &str = "OW_CARRYOVER_SAVE_PATH";
 const TRANSITION_DEPTH_ENV: &str = "OW_MAP_TRANSITION_DEPTH";
+const SAVE_DIR_ENV: &str = "OW_SAVE_DIR";
 
 struct PlaySessionOutcome {
     exit_code: ExitCode,
@@ -694,10 +695,61 @@ impl PlaySessionOutcome {
     }
 }
 
+/// Resolves the host save directory deterministically across launch working directories:
+/// 1. `OW_SAVE_DIR` environment variable when set and non-empty;
+/// 2. `<repo_root>/local/saves` when `exe_path` sits inside `.../target/{release,debug,dev-play}/ow-host`
+///    (or `.../target/<triple>/{release,debug,dev-play}/ow-host`) and `<repo_root>/Cargo.toml` exists;
+/// 3. relative `local/saves` fallback (lane PERF-FAST-LOAD-RAM, AI-assisted (Antigravity / Gemini 4 Neon);
+///    **UNVERIFIED** host policy).
+fn resolve_host_saves_dir(
+    env_save_dir: Option<&std::ffi::OsStr>,
+    exe_path: Option<&Path>,
+) -> PathBuf {
+    if let Some(dir) = env_save_dir
+        && !dir.is_empty()
+    {
+        return PathBuf::from(dir);
+    }
+    if let Some(exe) = exe_path
+        && let Some(profile_dir) = exe.parent()
+        && let Some(profile_name) = profile_dir.file_name().and_then(|n| n.to_str())
+        && matches!(
+            profile_name.to_ascii_lowercase().as_str(),
+            "release" | "debug" | "dev-play"
+        )
+    {
+        let mut candidate_target = profile_dir.parent();
+        if let Some(p) = candidate_target
+            && !p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("target"))
+        {
+            candidate_target = p.parent();
+        }
+        if let Some(target_dir) = candidate_target
+            && target_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("target"))
+            && let Some(repo_root) = target_dir.parent()
+            && repo_root.join("Cargo.toml").is_file()
+        {
+            return repo_root.join("local").join("saves");
+        }
+    }
+    PathBuf::from("local").join("saves")
+}
+
+fn host_saves_dir() -> PathBuf {
+    resolve_host_saves_dir(
+        std::env::var_os(SAVE_DIR_ENV).as_deref(),
+        std::env::current_exe().ok().as_deref(),
+    )
+}
+
 fn host_save_slot_path(slot: u32) -> PathBuf {
-    PathBuf::from("local")
-        .join("saves")
-        .join(format!("slot_{slot}.owsv"))
+    host_saves_dir().join(format!("slot_{slot}.owsv"))
 }
 
 /// Rewrites the current process argv for a windowed cross-map transition:
@@ -964,8 +1016,7 @@ fn play(
                 let temp_carryover = if save_slot.is_none()
                     && let Some(ref save) = outcome.exported_save
                 {
-                    let tmp = PathBuf::from("local")
-                        .join("saves")
+                    let tmp = host_saves_dir()
                         .join(format!("_carryover_{}.owsv", std::process::id()));
                     match ow_save::model::write_host_session_file(&tmp, save) {
                         Ok(()) => Some(tmp),
@@ -991,6 +1042,517 @@ fn play(
         return outcome.exit_code;
     }
     ExitCode::SUCCESS
+}
+
+struct PreloadedUiSwfs {
+    hud: (Result<ow_assets::swf_movie::HudSwfBundle, String>, Duration),
+    status_menu: (Result<ow_assets::swf_movie::StatusMenuSwfBundle, String>, Duration),
+    skill_tree: Option<(Result<ow_assets::skill_tree::SkillTreeBundle, String>, Duration)>,
+    tactical_map: Option<(Result<ow_assets::tactical_map::TacticalMapBundle, String>, Duration)>,
+    mission_log: Option<(Result<ow_assets::mission_log::MissionLogBundle, String>, Duration)>,
+    vendor: (Result<ow_assets::swf_movie::VendingMachineSwfBundle, String>, Duration),
+    pause: (Result<ow_assets::swf_movie::PauseMenuSwfBundle, String>, Duration),
+    fast_travel: Option<(Result<ow_assets::swf_movie::FastTravelSwfBundle, String>, Duration)>,
+    scope: (Result<ow_assets::swf_movie::ScopeSwfBundle, String>, Duration),
+}
+
+struct PreloadedUiAndMeta {
+    ui_swfs: Option<PreloadedUiSwfs>,
+    challenges: Result<Vec<ow_assets::challenges::ExtractedChallengeDef>, String>,
+    travel_destinations: Vec<ow_host::fast_travel_station::InstalledTravelDestination>,
+    sanctuary_mission_def: Option<Result<Option<ow_assets::mission_log::ExtractedMissionDef>, String>>,
+    respawn_loc: Option<ow_host::down::RespawnDialogStrings>,
+}
+
+fn preload_ui_and_meta(
+    install_root: &Path,
+    cooked: &Path,
+    map: &str,
+    map_upk: Option<&Path>,
+    want_ui_swfs: bool,
+    is_sanctuary_map: bool,
+) -> Box<PreloadedUiAndMeta> {
+    let ui_swfs = if want_ui_swfs {
+        let loc_dir = cooked
+            .parent()
+            .and_then(|parent| ow_core::install::resolve(parent, "Localization/INT").ok().flatten())
+            .filter(|dir| dir.is_dir());
+        let hud_t = Instant::now();
+        let hud = (
+            ow_assets::swf_movie::convert_hud_bundle(cooked, loc_dir.as_deref()).map_err(|e| e.to_string()),
+            hud_t.elapsed(),
+        );
+        let inv_t = Instant::now();
+        let status_menu = (
+            ow_assets::swf_movie::convert_status_menu_bundle_with_loc(cooked, loc_dir.as_deref())
+                .map_err(|e| e.to_string()),
+            inv_t.elapsed(),
+        );
+        let (skill_tree, tactical_map, mission_log) = if status_menu.0.is_ok() {
+            let sk_t = Instant::now();
+            let sk = (
+                ow_assets::skill_tree::extract_siren_skill_tree_bundle(cooked, loc_dir.as_deref())
+                    .map_err(|e| e.to_string()),
+                sk_t.elapsed(),
+            );
+            let mp_t = Instant::now();
+            let mp = (
+                ow_assets::tactical_map::extract_tactical_map_bundle(cooked, map).map_err(|e| e.to_string()),
+                mp_t.elapsed(),
+            );
+            let ms_t = Instant::now();
+            let ms = (
+                ow_assets::mission_log::extract_mission_log_bundle(cooked, loc_dir.as_deref())
+                    .map_err(|e| e.to_string()),
+                ms_t.elapsed(),
+            );
+            (Some(sk), Some(mp), Some(ms))
+        } else {
+            (None, None, None)
+        };
+        let ven_t = Instant::now();
+        let vendor = (
+            ow_assets::swf_movie::prepare_vending_machine_swf_bundle(install_root, map_upk)
+                .map_err(|e| e.to_string()),
+            ven_t.elapsed(),
+        );
+        let pau_t = Instant::now();
+        let pause = (
+            ow_assets::swf_movie::prepare_pause_menu_swf_bundle(install_root).map_err(|e| e.to_string()),
+            pau_t.elapsed(),
+        );
+        let fast_travel = map_upk.map(|p| {
+            let ft_t = Instant::now();
+            (
+                ow_assets::swf_movie::prepare_fast_travel_swf_bundle(install_root, p)
+                    .map_err(|e| e.to_string()),
+                ft_t.elapsed(),
+            )
+        });
+        let sc_t = Instant::now();
+        let scope = (
+            ow_assets::swf_movie::prepare_scope_swf_bundle(install_root).map_err(|e| e.to_string()),
+            sc_t.elapsed(),
+        );
+        Some(PreloadedUiSwfs {
+            hud,
+            status_menu,
+            skill_tree,
+            tactical_map,
+            mission_log,
+            vendor,
+            pause,
+            fast_travel,
+            scope,
+        })
+    } else {
+        None
+    };
+
+    let challenges =
+        ow_assets::challenges::extract_challenges_from_cooked(cooked).map_err(|e| e.to_string());
+    let mut travel_destinations =
+        ow_host::fast_travel_station::discover_installed_travel_destinations_sorted(cooked);
+    let current_map_stem = map
+        .strip_suffix("_P")
+        .or_else(|| map.strip_suffix("_p"))
+        .unwrap_or(map);
+    for dest in &mut travel_destinations {
+        let pkg_stem = dest
+            .map_package_name
+            .strip_suffix("_P")
+            .or_else(|| dest.map_package_name.strip_suffix("_p"))
+            .unwrap_or(&dest.map_package_name);
+        dest.is_current_map = dest.map_package_name.eq_ignore_ascii_case(map)
+            || pkg_stem.eq_ignore_ascii_case(current_map_stem)
+            || dest.station_id.eq_ignore_ascii_case(current_map_stem);
+    }
+
+    let (sanctuary_mission_def, respawn_loc) = if is_sanctuary_map {
+        let def = ow_assets::mission_log::extract_mission_definition(
+            cooked,
+            ow_host::sanctuary_slice::SANCTUARY_FIRE_MISSION_PATH,
+        )
+        .map_err(|e| e.to_string());
+        let loc = ow_host::down::HostPlayDownRuntime::load_respawn_localization(install_root);
+        (Some(def), Some(loc))
+    } else {
+        (None, None)
+    };
+
+    Box::new(PreloadedUiAndMeta {
+        ui_swfs,
+        challenges,
+        travel_destinations,
+        sanctuary_mission_def,
+        respawn_loc,
+    })
+}
+
+struct ParallelLoadoutPhase1 {
+    play_loadout: Option<ow_host::loadout::PlayLoadout>,
+    gun: ow_host::weapon::Gun,
+    weapon_override: bool,
+    loadout_used_dlc_scope: bool,
+    log_lines: Vec<String>,
+    loot_weapon_pool: Vec<ow_host::loadout::LoadoutSlot>,
+    backpack_weapon_pool: Vec<ow_host::loadout::LoadoutSlot>,
+    rolled_gear: ow_host::inventory::RolledStarterGear,
+    gear_notes: Vec<String>,
+}
+
+struct ParallelVendorPhase2Req {
+    level_names: Vec<String>,
+    shared_store: ow_package::store::PackageStore,
+    wd2_pkg_paths: Vec<PathBuf>,
+}
+
+struct ParallelVendorPhase2Out {
+    loot_vendors: Result<
+        (
+            Vec<ow_host::loot::LootContainer>,
+            ow_host::vendors::VendorsState,
+            Duration,
+        ),
+        String,
+    >,
+    wd2_placements: Vec<ow_host::interact::LootContainerPlacement>,
+}
+
+fn format_loadout_slot_lines(loadout: &ow_host::loadout::PlayLoadout) -> Vec<String> {
+    let mut lines = Vec::with_capacity(loadout.slots.len());
+    for (i, slot) in loadout.slots.iter().enumerate() {
+        let stats_desc = match slot.gun.stats() {
+            Ok(ws) => {
+                let fk = ow_host::play::fire_kind_label(ws.firing_profile.fire_kind);
+                let elem = ws.firing_profile.element.label();
+                let splash = if ws.firing_profile.impact_splash.is_some() {
+                    ", splash"
+                } else {
+                    ""
+                };
+                format!(
+                    "Lv {}, {fk}/{elem}{splash}, dmg {}, rate {} s, clip {}",
+                    slot.level,
+                    ow_core::fmt::fmt_f(ws.damage, 1),
+                    ow_core::fmt::fmt_f(ws.fire_interval, 3),
+                    ws.clip_size.map_or_else(|| "--".to_string(), |c| c.to_string()),
+                )
+            }
+            Err(e) => format!("Lv {}, stats: {e}", slot.level),
+        };
+        lines.push(format!(
+            "  [{}] {} ({} {}, {}, {stats_desc})",
+            i + 1,
+            slot.formatted_title(),
+            slot.manufacturer,
+            slot.weapon_type.label(),
+            slot.rarity_name,
+        ));
+    }
+    lines
+}
+
+/// Background worker running Phase 1 (shared `WeaponRollSession` across starter 4 + loot 16 + backpack 6 + starter
+/// gear, releasing `Startup.upk` `RollData`/`Registry` immediately via `into_evaluator()`) and Phase 2 (scoped
+/// interactive `MapView` + `VendorsState` reusing the warm `WeaponEvaluator` + WD2 loot containers), then dropping
+/// all temporary buffers before returning (lane PERF-FAST-LOAD-RAM, AI-assisted (Antigravity / Gemini 4 Neon);
+/// **UNVERIFIED**).
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn run_weapon_and_vendor_worker(
+    install_root: PathBuf,
+    cooked: PathBuf,
+    map: String,
+    is_menu_map: bool,
+    roll_guns: Vec<String>,
+    parsed_weapon_spec: Option<ow_items::data::WeaponSpec>,
+    phase1_tx: std::sync::mpsc::Sender<Result<Box<ParallelLoadoutPhase1>, String>>,
+    phase2_rx: std::sync::mpsc::Receiver<ParallelVendorPhase2Req>,
+) -> Option<Box<ParallelVendorPhase2Out>> {
+    use ow_host::play;
+    let mut session = ow_host::loadout::WeaponRollSession::open(&cooked);
+    let spec_ref = parsed_weapon_spec.as_ref();
+    let phase1_res: Result<Box<ParallelLoadoutPhase1>, String> = (|| {
+        let mut log_lines: Vec<String> = Vec::new();
+        let (play_loadout, gun, weapon_override, loadout_used_dlc_scope) = if !roll_guns.is_empty() {
+            let roll_started = Instant::now();
+            let mut slots: Vec<ow_host::loadout::LoadoutSlot> =
+                Vec::with_capacity(ow_host::loadout::MAX_LOADOUT_SLOTS);
+            let mut weapon_override_applied = false;
+            if let Some(spec) = spec_ref {
+                let mut single_cfg = ow_host::loadout::LoadoutConfig::default();
+                single_cfg.max_slots = 1;
+                let (override_lo, notes) = session.roll_starter_with_report(&single_cfg, Some(spec));
+                let override_failed = notes.iter().any(|n| n.contains("weapon override"));
+                let matched_slot = if override_failed {
+                    None
+                } else {
+                    override_lo.slots.into_iter().next().filter(|first| {
+                        first
+                            .weapon_type_path
+                            .as_deref()
+                            .is_some_and(|wt| wt.eq_ignore_ascii_case(&spec.definition))
+                    })
+                };
+                if let Some(first) = matched_slot {
+                    slots.push(first);
+                    weapon_override_applied = true;
+                } else {
+                    match ow_host::weapon::evaluate(&cooked, spec) {
+                        Ok(stats) => {
+                            let fam = ow_host::loadout::WeaponFamily::infer_from_path(&spec.definition);
+                            let mfr = spec
+                                .manufacturer
+                                .clone()
+                                .unwrap_or_else(|| "Unknown".to_string());
+                            let mut slot = ow_host::loadout::LoadoutSlot::new(
+                                spec.definition.clone(),
+                                mfr,
+                                fam,
+                                "Common",
+                                u32::try_from(spec.level.clamp(1, 80)).unwrap_or(1),
+                                stats,
+                                ow_host::loadout::GestaltParts::default(),
+                            );
+                            slot.balance_path = spec.balance.clone();
+                            slot.weapon_type_path = Some(spec.definition.clone());
+                            slots.push(slot);
+                            weapon_override_applied = true;
+                        }
+                        Err(e) => {
+                            return Err(format!("ow-host: the weapon {}: {e}", spec.definition));
+                        }
+                    }
+                }
+            }
+            let mut used_dlc_scope = false;
+            for (idx, query) in roll_guns.iter().enumerate() {
+                if slots.len() >= ow_host::loadout::MAX_LOADOUT_SLOTS {
+                    log_lines.push(format!(
+                        "loadout: ignoring extra --roll-gun {query:?} ({}-slot cap reached)",
+                        ow_host::loadout::MAX_LOADOUT_SLOTS
+                    ));
+                    break;
+                }
+                let seed = ow_host::loadout::DEFAULT_LOADOUT_SEED
+                    ^ ((idx as u64).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                let rolled_slot = match ow_host::loadout::roll_weapon_balance(
+                    &cooked,
+                    ow_host::loadout::WeaponRegistryScope::BaseStartupOnly,
+                    query,
+                    ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
+                    seed,
+                ) {
+                    Ok(slot) => slot,
+                    Err(base_err)
+                        if base_err.contains("no weapon balance matched")
+                            || base_err.contains("no weapon balances discovered") =>
+                    {
+                        used_dlc_scope = true;
+                        match ow_host::loadout::roll_weapon_balance(
+                            &cooked,
+                            ow_host::loadout::WeaponRegistryScope::BaseAndDlc,
+                            query,
+                            ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
+                            seed,
+                        ) {
+                            Ok(slot) => slot,
+                            Err(e) => {
+                                return Err(format!("ow-host: --roll-gun {query:?}: {e}"));
+                            }
+                        }
+                    }
+                    Err(base_err) => {
+                        return Err(format!("ow-host: --roll-gun {query:?}: {base_err}"));
+                    }
+                };
+                slots.push(rolled_slot);
+            }
+            if slots.len() < ow_host::loadout::MAX_LOADOUT_SLOTS {
+                let (starter_lo, _) =
+                    session.roll_starter_with_report(&ow_host::loadout::LoadoutConfig::default(), None);
+                for filler in starter_lo.slots {
+                    if slots.len() >= ow_host::loadout::MAX_LOADOUT_SLOTS {
+                        break;
+                    }
+                    let dup = filler.balance_path.as_deref().is_some_and(|bp| {
+                        slots.iter().any(|s| {
+                            s.balance_path
+                                .as_deref()
+                                .is_some_and(|eb| eb.eq_ignore_ascii_case(bp))
+                        })
+                    });
+                    if !dup {
+                        slots.push(filler);
+                    }
+                }
+            }
+            let mut rolled_loadout = ow_host::loadout::PlayLoadout::new(slots);
+            let profile_scope = if used_dlc_scope {
+                ow_host::loadout::WeaponRegistryScope::BaseAndDlc
+            } else {
+                ow_host::loadout::WeaponRegistryScope::BaseStartupOnly
+            };
+            play::populate_loadout_firing_profiles(
+                &mut rolled_loadout,
+                &cooked,
+                profile_scope,
+                if weapon_override_applied { spec_ref } else { None },
+            );
+            log_lines.push(format!(
+                "loadout (--roll-gun): assembled {} weapon slot(s) in {} ms (scope {:?}, level {})",
+                rolled_loadout.len(),
+                millis(roll_started.elapsed()),
+                profile_scope,
+                ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
+            ));
+            log_lines.extend(format_loadout_slot_lines(&rolled_loadout));
+            let initial_gun = rolled_loadout
+                .active_slot()
+                .map(|s| s.gun.clone())
+                .unwrap_or_else(|| ow_host::weapon::Gun::new(Err(ow_host::weapon::equipped_weapon())));
+            (Some(rolled_loadout), initial_gun, true, used_dlc_scope)
+        } else {
+            let roll_started = Instant::now();
+            let (mut rolled_loadout, roll_report) =
+                session.roll_starter_with_report(&ow_host::loadout::LoadoutConfig::default(), spec_ref);
+            if !rolled_loadout.is_empty() {
+                let override_matched = spec_ref.filter(|spec| {
+                    !roll_report.iter().any(|n| n.contains("weapon override"))
+                        && rolled_loadout
+                            .slots
+                            .first()
+                            .and_then(|s| s.weapon_type_path.as_deref())
+                            .is_some_and(|wt| wt.eq_ignore_ascii_case(&spec.definition))
+                });
+                play::populate_loadout_firing_profiles(
+                    &mut rolled_loadout,
+                    &cooked,
+                    ow_host::loadout::WeaponRegistryScope::BaseStartupOnly,
+                    override_matched,
+                );
+                log_lines.push(format!(
+                    "loadout: rolled {} starter weapons in {} ms (seed 0x{:x}, level {})",
+                    rolled_loadout.len(),
+                    millis(roll_started.elapsed()),
+                    ow_host::loadout::DEFAULT_LOADOUT_SEED,
+                    ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
+                ));
+                log_lines.extend(format_loadout_slot_lines(&rolled_loadout));
+                let initial_gun = rolled_loadout
+                    .active_slot()
+                    .map(|s| s.gun.clone())
+                    .unwrap_or_else(|| ow_host::weapon::Gun::new(Err(ow_host::weapon::equipped_weapon())));
+                (Some(rolled_loadout), initial_gun, true, false)
+            } else {
+                for diag in &roll_report {
+                    log_lines.push(format!("loadout: {diag}"));
+                }
+                let fallback_gun = match spec_ref {
+                    Some(spec) => match ow_host::weapon::evaluate(&cooked, spec) {
+                        Ok(mut stats) => {
+                            stats.firing_profile =
+                                play::extract_weapon_spec_firing_profile(&cooked, spec, &stats);
+                            ow_host::weapon::Gun::new(Ok(stats))
+                        }
+                        Err(e) => {
+                            return Err(format!("ow-host: the weapon {}: {e}", spec.definition));
+                        }
+                    },
+                    None => {
+                        let not_yet = ow_host::weapon::equipped_weapon();
+                        log_lines.push(format!("weapon: {not_yet}"));
+                        ow_host::weapon::Gun::new(Err(not_yet))
+                    }
+                };
+                (None, fallback_gun, spec_ref.is_some(), false)
+            }
+        };
+
+        let loot_weapon_pool = session.roll_pool(
+            ow_host::loot::DEFAULT_LOOT_SEED,
+            ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
+            16,
+            &[],
+        );
+        let backpack_seed = ow_host::loadout::DEFAULT_LOADOUT_SEED ^ 0x4241_434B_5041_434B;
+        let backpack_weapon_pool = session.roll_pool(
+            backpack_seed,
+            ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
+            6,
+            &[],
+        );
+        let (rolled_gear, gear_notes) = ow_host::gear_visuals::roll_starter_gear_loadout(
+            &cooked,
+            ow_host::gear_visuals::DEFAULT_GEAR_SEED,
+            ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
+        );
+        Ok(Box::new(ParallelLoadoutPhase1 {
+            play_loadout,
+            gun,
+            weapon_override,
+            loadout_used_dlc_scope,
+            log_lines,
+            loot_weapon_pool,
+            backpack_weapon_pool,
+            rolled_gear,
+            gear_notes,
+        }))
+    })();
+
+    // Release `Startup.upk` RollData / Registry / PackageCache immediately while retaining only the warm
+    // `WeaponEvaluator` for Phase 2 vendor weapon evaluation!
+    let mut vendor_evaluator = session.into_evaluator();
+
+    let loot_pool_for_vendors = phase1_res
+        .as_ref()
+        .map(|p| p.loot_weapon_pool.clone())
+        .unwrap_or_default();
+    if phase1_tx.send(phase1_res).is_err() {
+        return None;
+    }
+
+    let Ok(req) = phase2_rx.recv() else {
+        return None;
+    };
+    let interact_started = Instant::now();
+    let level_refs: Vec<&str> = req.level_names.iter().map(String::as_str).collect();
+    let scoped_census = ow_host::loot::build_scoped_interactive_map_census(&cooked, &level_refs);
+    let loot_vendors = match ow_mission::vendors::MapView::open_for_mode(
+        &scoped_census,
+        &install_root,
+        &map,
+        ParityMode::Off,
+    ) {
+        Ok(map_view) => {
+            let treasure_containers = ow_host::loot::extract_treasure_points(&map_view);
+            let vendors = ow_host::vendors::VendorsState::from_map_view_with_pools_and_context(
+                &map_view,
+                &cooked,
+                ow_host::vendors::DEFAULT_VENDOR_LEVEL,
+                ow_host::loot::DEFAULT_LOOT_SEED as u32,
+                loot_pool_for_vendors,
+                Some(req.shared_store),
+                vendor_evaluator.as_mut(),
+            );
+            drop(map_view);
+            Ok((treasure_containers, vendors, interact_started.elapsed()))
+        }
+        Err(e) => Err(e.to_string()),
+    };
+    drop(scoped_census);
+    drop(vendor_evaluator);
+
+    let wd2_placements = if is_menu_map {
+        Vec::new()
+    } else {
+        ow_host::interact::extract_map_loot_containers_from_packages(&cooked, &req.wd2_pkg_paths)
+    };
+    Some(Box::new(ParallelVendorPhase2Out {
+        loot_vendors,
+        wd2_placements,
+    }))
 }
 
 /// Runs one map session (`--play` or headless `--play-script`) and returns its exit code, final
@@ -1030,6 +1592,19 @@ fn play_single_map(
         },
         None => None,
     };
+    let parsed_weapon_spec = match weapon {
+        Some(path) => match std::fs::read_to_string(path)
+            .map_err(|e| e.to_string())
+            .and_then(|t| ow_host::weapon::parse_spec(&t))
+        {
+            Ok(spec) => Some(spec),
+            Err(e) => {
+                eprintln!("ow-host: the weapon file {}: {e}", path.display());
+                return PlaySessionOutcome::exit(ExitCode::from(2));
+            }
+        },
+        None => None,
+    };
     let mut ui_movies = Vec::with_capacity(ui_swfs.len());
     for swf_path in ui_swfs {
         match load_movie_descriptor(swf_path) {
@@ -1047,6 +1622,67 @@ fn play_single_map(
             return PlaySessionOutcome::exit(ExitCode::from(1));
         }
     };
+    let is_menu_map = ow_host::pause_movie::is_front_end_menu_map(&map);
+    let fast_menu_mode =
+        should_use_fast_menumap_startup(window.is_some(), is_menu_map, front_end, weapon, roll_guns);
+    let map_upk_path = map_file.clone().or_else(|| {
+        ow_core::install::resolve(&install.cooked, &format!("{map}.upk"))
+            .ok()
+            .flatten()
+    });
+    let is_sanctuary_map =
+        map.eq_ignore_ascii_case("Sanctuary_P") || map.eq_ignore_ascii_case("SanctuaryAir_P");
+
+    // For windowed gameplay (`!fast_menu_mode`), launch independent startup workers concurrently with the scene load
+    // (lane PERF-FAST-LOAD-RAM, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+    let use_parallel_startup = window.is_some() && !fast_menu_mode;
+    let mut ui_meta_handle: Option<std::thread::JoinHandle<Box<PreloadedUiAndMeta>>> = None;
+    let mut weapon_vendor_handle: Option<std::thread::JoinHandle<Option<Box<ParallelVendorPhase2Out>>>> = None;
+    let mut phase1_rx_opt: Option<std::sync::mpsc::Receiver<Result<Box<ParallelLoadoutPhase1>, String>>> = None;
+    let mut phase2_tx_opt: Option<std::sync::mpsc::Sender<ParallelVendorPhase2Req>> = None;
+    if use_parallel_startup {
+        let want_bl2_ui = window.as_ref().is_some_and(|w| !w.no_ui) && ui_movies.is_empty();
+        let (ui_root, ui_cooked, ui_map, ui_map_upk) = (
+            install.root.clone(),
+            install.cooked.clone(),
+            map.clone(),
+            map_upk_path.clone(),
+        );
+        ui_meta_handle = Some(std::thread::spawn(move || {
+            preload_ui_and_meta(
+                &ui_root,
+                &ui_cooked,
+                &ui_map,
+                ui_map_upk.as_deref(),
+                want_bl2_ui,
+                is_sanctuary_map,
+            )
+        }));
+        let (p1_tx, p1_rx) = std::sync::mpsc::channel();
+        let (p2_tx, p2_rx) = std::sync::mpsc::channel();
+        phase1_rx_opt = Some(p1_rx);
+        phase2_tx_opt = Some(p2_tx);
+        let (wv_root, wv_cooked, wv_map, wv_roll_guns, wv_spec) = (
+            install.root.clone(),
+            install.cooked.clone(),
+            map.clone(),
+            roll_guns.to_vec(),
+            parsed_weapon_spec.clone(),
+        );
+        weapon_vendor_handle = Some(std::thread::spawn(move || {
+            run_weapon_and_vendor_worker(
+                wv_root,
+                wv_cooked,
+                wv_map,
+                is_menu_map,
+                wv_roll_guns,
+                wv_spec,
+                p1_tx,
+                p2_rx,
+            )
+        }));
+    }
+
     let loaded = match sanctuary::load_for_play_at(&install.cooked, &map, map_file.as_deref()) {
         Ok(loaded) => loaded,
         Err(e) => {
@@ -1055,26 +1691,20 @@ fn play_single_map(
         }
     };
     print!("{}", loaded.text);
-    let is_menu_map = ow_host::pause_movie::is_front_end_menu_map(&map);
-    let fast_menu_mode =
-        should_use_fast_menumap_startup(window.is_some(), is_menu_map, front_end, weapon, roll_guns);
     if fast_menu_mode {
         println!(
             "front-end (UNIFIED-BOOT): fast Menumap startup active (skipping gameplay-only arms, weapons, loot/vendors, doors, gameplay SWFs, and challenges)"
         );
     }
-    let map_upk_path = map_file.clone().or_else(|| {
-        ow_core::install::resolve(&install.cooked, &format!("{map}.upk"))
-            .ok()
-            .flatten()
-    });
-    let map_pkg = map_upk_path
-        .as_deref()
-        .and_then(|path| ow_package::package::Package::load(path).ok());
     let menu_stage = if is_menu_map || front_end {
-        map_pkg
+        let map_pkg = map_upk_path
             .as_deref()
-            .and_then(ow_host::pause_movie::extract_menu_stage_from_package)
+            .and_then(|path| ow_package::package::Package::load(path).ok());
+        let stage = map_pkg
+            .as_deref()
+            .and_then(ow_host::pause_movie::extract_menu_stage_from_package);
+        drop(map_pkg);
+        stage
     } else {
         None
     };
@@ -1160,47 +1790,34 @@ fn play_single_map(
     };
     print!("{spawn_text}");
     // The held weapon / Maya's 4-slot rolled loadout (lanes H4-WEAPON, G3, G4).
-    let parsed_weapon_spec = match weapon {
-        Some(path) => match std::fs::read_to_string(path)
-            .map_err(|e| e.to_string())
-            .and_then(|t| ow_host::weapon::parse_spec(&t))
-        {
-            Ok(spec) => Some(spec),
-            Err(e) => {
-                eprintln!("ow-host: the weapon file {}: {e}", path.display());
-                return PlaySessionOutcome::exit(ExitCode::from(2));
+    let mut pre_loot_weapon_pool: Option<Vec<ow_host::loadout::LoadoutSlot>> = None;
+    let mut pre_backpack_weapon_pool: Option<Vec<ow_host::loadout::LoadoutSlot>> = None;
+    let mut pre_starter_gear: Option<(ow_host::inventory::RolledStarterGear, Vec<String>)> = None;
+    let (play_loadout, gun, weapon_override, loadout_used_dlc_scope) = if let Some(p1_rx) = phase1_rx_opt.take() {
+        let phase1 = match p1_rx.recv() {
+            Ok(Ok(p1)) => *p1,
+            Ok(Err(err_msg)) => {
+                eprintln!("{err_msg}");
+                return PlaySessionOutcome::exit(ExitCode::from(1));
             }
-        },
-        None => None,
-    };
-    let print_loadout_slots = |loadout: &ow_host::loadout::PlayLoadout| {
-        for (i, slot) in loadout.slots.iter().enumerate() {
-            let stats_desc = match slot.gun.stats() {
-                Ok(ws) => {
-                    let fk = play::fire_kind_label(ws.firing_profile.fire_kind);
-                    let elem = ws.firing_profile.element.label();
-                    let splash = if ws.firing_profile.impact_splash.is_some() { ", splash" } else { "" };
-                    format!(
-                        "Lv {}, {fk}/{elem}{splash}, dmg {}, rate {} s, clip {}",
-                        slot.level,
-                        ow_core::fmt::fmt_f(ws.damage, 1),
-                        ow_core::fmt::fmt_f(ws.fire_interval, 3),
-                        ws.clip_size.map_or_else(|| "--".to_string(), |c| c.to_string()),
-                    )
-                }
-                Err(e) => format!("Lv {}, stats: {e}", slot.level),
-            };
-            println!(
-                "  [{}] {} ({} {}, {}, {stats_desc})",
-                i + 1,
-                slot.formatted_title(),
-                slot.manufacturer,
-                slot.weapon_type.label(),
-                slot.rarity_name,
-            );
+            Err(_) => {
+                eprintln!("ow-host: loadout worker exited unexpectedly");
+                return PlaySessionOutcome::exit(ExitCode::from(1));
+            }
+        };
+        for line in &phase1.log_lines {
+            println!("{line}");
         }
-    };
-    let (play_loadout, gun, weapon_override, loadout_used_dlc_scope) = if fast_menu_mode {
+        pre_loot_weapon_pool = Some(phase1.loot_weapon_pool);
+        pre_backpack_weapon_pool = Some(phase1.backpack_weapon_pool);
+        pre_starter_gear = Some((phase1.rolled_gear, phase1.gear_notes));
+        (
+            phase1.play_loadout,
+            phase1.gun,
+            phase1.weapon_override,
+            phase1.loadout_used_dlc_scope,
+        )
+    } else if fast_menu_mode {
         (
             None,
             ow_host::weapon::Gun::new(Err(ow_host::weapon::equipped_weapon())),
@@ -1305,27 +1922,6 @@ fn play_single_map(
             };
             slots.push(rolled_slot);
         }
-        // In windowed --play, top up any remaining slots up to 4 from the fast starter rollout.
-        if window.is_some() && slots.len() < ow_host::loadout::MAX_LOADOUT_SLOTS {
-            let (starter_lo, _) = ow_host::loadout::roll_starter_loadout_with_report(
-                &install.cooked,
-                &ow_host::loadout::LoadoutConfig::default(),
-                None,
-            );
-            for filler in starter_lo.slots {
-                if slots.len() >= ow_host::loadout::MAX_LOADOUT_SLOTS {
-                    break;
-                }
-                let dup = filler.balance_path.as_deref().is_some_and(|bp| {
-                    slots
-                        .iter()
-                        .any(|s| s.balance_path.as_deref().is_some_and(|eb| eb.eq_ignore_ascii_case(bp)))
-                });
-                if !dup {
-                    slots.push(filler);
-                }
-            }
-        }
         let mut rolled_loadout = ow_host::loadout::PlayLoadout::new(slots);
         let profile_scope = if used_dlc_scope {
             ow_host::loadout::WeaponRegistryScope::BaseAndDlc
@@ -1345,69 +1941,14 @@ fn play_single_map(
             profile_scope,
             ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
         );
-        print_loadout_slots(&rolled_loadout);
+        for line in format_loadout_slot_lines(&rolled_loadout) {
+            println!("{line}");
+        }
         let initial_gun = rolled_loadout
             .active_slot()
             .map(|s| s.gun.clone())
             .unwrap_or_else(|| ow_host::weapon::Gun::new(Err(ow_host::weapon::equipped_weapon())));
         (Some(rolled_loadout), initial_gun, true, used_dlc_scope)
-    } else if window.is_some() {
-        let roll_started = Instant::now();
-        let (mut rolled_loadout, roll_report) = ow_host::loadout::roll_starter_loadout_with_report(
-            &install.cooked,
-            &ow_host::loadout::LoadoutConfig::default(),
-            parsed_weapon_spec.as_ref(),
-        );
-        if !rolled_loadout.is_empty() {
-            let override_matched = parsed_weapon_spec.as_ref().filter(|spec| {
-                !roll_report.iter().any(|n| n.contains("weapon override"))
-                    && rolled_loadout.slots.first().and_then(|s| s.weapon_type_path.as_deref()).is_some_and(
-                        |wt| wt.eq_ignore_ascii_case(&spec.definition),
-                    )
-            });
-            play::populate_loadout_firing_profiles(
-                &mut rolled_loadout,
-                &install.cooked,
-                ow_host::loadout::WeaponRegistryScope::BaseStartupOnly,
-                override_matched,
-            );
-            println!(
-                "loadout: rolled {} starter weapons in {} ms (seed 0x{:x}, level {})",
-                rolled_loadout.len(),
-                millis(roll_started.elapsed()),
-                ow_host::loadout::DEFAULT_LOADOUT_SEED,
-                ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
-            );
-            print_loadout_slots(&rolled_loadout);
-            let initial_gun = rolled_loadout
-                .active_slot()
-                .map(|s| s.gun.clone())
-                .unwrap_or_else(|| ow_host::weapon::Gun::new(Err(ow_host::weapon::equipped_weapon())));
-            (Some(rolled_loadout), initial_gun, true, false)
-        } else {
-            for diag in &roll_report {
-                println!("loadout: {diag}");
-            }
-            let fallback_gun = match parsed_weapon_spec.as_ref() {
-                Some(spec) => match ow_host::weapon::evaluate(&install.cooked, spec) {
-                    Ok(mut stats) => {
-                        stats.firing_profile =
-                            play::extract_weapon_spec_firing_profile(&install.cooked, spec, &stats);
-                        ow_host::weapon::Gun::new(Ok(stats))
-                    }
-                    Err(e) => {
-                        eprintln!("ow-host: the weapon {}: {e}", spec.definition);
-                        return PlaySessionOutcome::exit(ExitCode::from(1));
-                    }
-                },
-                None => {
-                    let not_yet = ow_host::weapon::equipped_weapon();
-                    println!("weapon: {not_yet}");
-                    ow_host::weapon::Gun::new(Err(not_yet))
-                }
-            };
-            (None, fallback_gun, parsed_weapon_spec.is_some(), false)
-        }
     } else {
         let weapon_override = parsed_weapon_spec.is_some();
         let stats = match parsed_weapon_spec.as_ref() {
@@ -1517,9 +2058,39 @@ fn play_single_map(
             }
         }
     };
+    // Kick off Phase 2 on Worker 1 (loot & vendors + WD2 containers) concurrently with world + rendering prep!
+    if let Some(tx) = phase2_tx_opt.take() {
+        let mut wd2_pkg_paths: Vec<PathBuf> = Vec::new();
+        if !is_menu_map {
+            if let Some(ref p) = map_upk_path {
+                wd2_pkg_paths.push(p.clone());
+            }
+            for level in &scene.levels {
+                let level_name = level.name.trim();
+                if level_name.is_empty() {
+                    continue;
+                }
+                if let Ok(Some(resolved)) =
+                    ow_core::install::resolve(&install.cooked, &format!("{level_name}.upk"))
+                    && !wd2_pkg_paths.iter().any(|existing| existing == &resolved)
+                {
+                    wd2_pkg_paths.push(resolved);
+                }
+            }
+        }
+        let _ = tx.send(ParallelVendorPhase2Req {
+            level_names: scene.levels.iter().map(|l| l.name.clone()).collect(),
+            shared_store: defs.packages().preview_clone(),
+            wd2_pkg_paths,
+        });
+    }
+
     // The map as a Wave-2 GameplayWorld (lane H-PLAY-SYNC), on its own thread, in Off: the slice gate counts only there.
     let skip_menu_world = fast_menu_mode && window.as_ref().is_some_and(|w| w.world_pawns.is_empty());
-    let gameplay = if on_world && !skip_menu_world {
+    let mut async_world_handle: Option<
+        std::thread::JoinHandle<Result<(GameplayWorldLink, ow_host::world::LoadSummary), String>>,
+    > = None;
+    let mut gameplay = if on_world && !skip_menu_world {
         let (nav_map, nav_problems) = ow_host::nav::NavMap::from_scene(&scene, &defs);
         if !nav_problems.is_empty() {
             println!("navmesh: {} meshes loaded, {} read problems", nav_map.meshes().len(), nav_problems.len());
@@ -1541,21 +2112,27 @@ fn play_single_map(
             )?;
             Ok((gw.with_fov_deg(gameplay_fov_deg), summary))
         });
-        match GameplayWorldLink::spawn(build) {
-            Ok((link, summary)) => {
-                print!("{}", summary.text());
-                let pawns = summary.pawns.clone();
-                Some((Box::new(link) as Box<dyn GameplayStep>, pawns))
-            }
-            Err(e) => {
-                if window.is_some() {
-                    eprintln!(
-                        "world: bring-up stopped ({e}); continuing windowed --play on scene collision + loadout runtime (UNVERIFIED fallback)"
-                    );
-                    None
-                } else {
-                    eprintln!("ow-host: loading {map} as a world: {e}");
-                    return PlaySessionOutcome::exit(ExitCode::from(1));
+        if use_parallel_startup {
+            // Overlap 5s GameplayWorld bring-up with materials/lights/arms/3D weapons/DrawPlan on the main thread!
+            async_world_handle = Some(std::thread::spawn(move || GameplayWorldLink::spawn(build)));
+            None
+        } else {
+            match GameplayWorldLink::spawn(build) {
+                Ok((link, summary)) => {
+                    print!("{}", summary.text());
+                    let pawns = summary.pawns.clone();
+                    Some((Box::new(link) as Box<dyn GameplayStep>, pawns))
+                }
+                Err(e) => {
+                    if window.is_some() {
+                        eprintln!(
+                            "world: bring-up stopped ({e}); continuing windowed --play on scene collision + loadout runtime (UNVERIFIED fallback)"
+                        );
+                        None
+                    } else {
+                        eprintln!("ow-host: loading {map} as a world: {e}");
+                        return PlaySessionOutcome::exit(ExitCode::from(1));
+                    }
                 }
             }
         }
@@ -1826,6 +2403,28 @@ fn play_single_map(
         }
         visuals
     });
+    // Join background GameplayWorld bring-up before checking world_pawns / building PlayWorld.
+    if let Some(handle) = async_world_handle.take() {
+        gameplay = match handle.join() {
+            Ok(Ok((link, summary))) => {
+                print!("{}", summary.text());
+                let pawns = summary.pawns.clone();
+                Some((Box::new(link) as Box<dyn GameplayStep>, pawns))
+            }
+            Ok(Err(e)) => {
+                eprintln!(
+                    "world: bring-up stopped ({e}); continuing windowed --play on scene collision + loadout runtime (UNVERIFIED fallback)"
+                );
+                None
+            }
+            Err(_) => {
+                eprintln!(
+                    "world: bring-up thread panicked; continuing windowed --play on scene collision + loadout runtime (UNVERIFIED fallback)"
+                );
+                None
+            }
+        };
+    }
     // Third-person pawns, through the same store and object space (lane H-PAWNS), and the loaded world's placed
     // pawns from their archetypes (lane H-WORLD): the look is read through the scene's store, never the world's.
     let mut world_drawn = Vec::new();
@@ -1883,15 +2482,59 @@ fn play_single_map(
     };
     let ambient_vfx = ow_host::ambient_vfx::AmbientVfxState::from_scene_excluding(&defs, &scene, &excluded_levels);
     println!("{}", ambient_vfx.summary());
-    let (loot_state, vendors_state) = if fast_menu_mode {
+    let (loot_state, vendors_state, pre_wd2_placements) = if fast_menu_mode {
         (
             ow_host::loot::LootWorldState::empty(),
             ow_host::vendors::VendorsState::empty(),
+            None,
         )
+    } else if let Some(handle) = weapon_vendor_handle.take() {
+        let phase2_out = handle.join().ok().flatten().map(|b| *b);
+        match phase2_out {
+            Some(ParallelVendorPhase2Out {
+                loot_vendors: Ok((treasure_containers, vendors, elapsed)),
+                wd2_placements,
+            }) => {
+                let mut loot = ow_host::loot::LootWorldState::from_scene_with_collision(&scene, Some(&collision));
+                loot.extend_containers(treasure_containers);
+                let loot = loot.with_weapon_pool(pre_loot_weapon_pool.take().unwrap_or_default());
+                let pool_summaries = vendors.pool_roll_summaries();
+                let pool_machines = pool_summaries.iter().filter(|s| s.rolled_from_pools).count();
+                let total_pool_drops: usize = pool_summaries.iter().map(|s| s.pool_drop_count).sum();
+                let weapon_drops: usize = pool_summaries.iter().map(|s| s.weapon_drops).sum();
+                let gear_drops: usize = pool_summaries.iter().map(|s| s.gear_drops).sum();
+                let ammo_drops: usize = pool_summaries.iter().map(|s| s.ammo_drops).sum();
+                let health_drops: usize = pool_summaries.iter().map(|s| s.health_drops).sum();
+                println!(
+                    "loot & vendors in {} ms: {} loot container(s), {} vending machine(s) ({pool_machines} rolled from BL2 ItemPools: {total_pool_drops} drops [weapons={weapon_drops}, gear={gear_drops}, ammo={ammo_drops}, health={health_drops}]), restock {} s",
+                    millis(elapsed),
+                    loot.container_count(),
+                    vendors.len(),
+                    ow_core::fmt::fmt_f(f64::from(vendors.reset_interval_seconds()), 0),
+                );
+                (loot, vendors, Some(wd2_placements))
+            }
+            Some(ParallelVendorPhase2Out { loot_vendors: Err(e), wd2_placements }) => {
+                println!("loot & vendors: MapView unavailable ({e}); falling back to scene-only containers");
+                (
+                    ow_host::loot::LootWorldState::from_scene_with_collision(&scene, Some(&collision)),
+                    ow_host::vendors::VendorsState::empty(),
+                    Some(wd2_placements),
+                )
+            }
+            None => {
+                println!("loot & vendors: worker unavailable; falling back to scene-only containers");
+                (
+                    ow_host::loot::LootWorldState::from_scene_with_collision(&scene, Some(&collision)),
+                    ow_host::vendors::VendorsState::empty(),
+                    None,
+                )
+            }
+        }
     } else {
         let interact_started = Instant::now();
         let level_names: Vec<&str> = scene.levels.iter().map(|l| l.name.as_str()).collect();
-        let scoped_census = ow_host::loot::build_scoped_map_census(&install.cooked, &level_names);
+        let scoped_census = ow_host::loot::build_scoped_interactive_map_census(&install.cooked, &level_names);
         match ow_mission::vendors::MapView::open_for_mode(
             &scoped_census,
             &install.root,
@@ -1899,25 +2542,29 @@ fn play_single_map(
             ParityMode::Off,
         ) {
             Ok(map_view) => {
-                let weapon_pool = ow_host::loadout::roll_weapon_pool(
-                    &install.cooked,
-                    ow_host::loot::DEFAULT_LOOT_SEED,
-                    ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
-                    16,
-                    &[],
-                );
+                let weapon_pool = pre_loot_weapon_pool.take().unwrap_or_else(|| {
+                    ow_host::loadout::roll_weapon_pool(
+                        &install.cooked,
+                        ow_host::loot::DEFAULT_LOOT_SEED,
+                        ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
+                        16,
+                        &[],
+                    )
+                });
                 let loot = ow_host::loot::LootWorldState::from_scene_and_map(
                     &scene,
                     Some(&collision),
                     &map_view,
                 )
                 .with_weapon_pool(weapon_pool.clone());
-                let vendors = ow_host::vendors::VendorsState::from_map_view_with_pools(
+                let vendors = ow_host::vendors::VendorsState::from_map_view_with_pools_and_context(
                     &map_view,
                     &install.cooked,
                     ow_host::vendors::DEFAULT_VENDOR_LEVEL,
                     ow_host::loot::DEFAULT_LOOT_SEED as u32,
                     weapon_pool,
+                    Some(defs.packages().preview_clone()),
+                    None,
                 );
                 let pool_summaries = vendors.pool_roll_summaries();
                 let pool_machines = pool_summaries.iter().filter(|s| s.rolled_from_pools).count();
@@ -1933,11 +2580,15 @@ fn play_single_map(
                     vendors.len(),
                     ow_core::fmt::fmt_f(f64::from(vendors.reset_interval_seconds()), 0),
                 );
-                (loot, vendors)
+                (loot, vendors, None)
             }
             Err(e) => {
                 println!("loot & vendors: MapView unavailable ({e}); falling back to scene-only containers");
-                (ow_host::loot::LootWorldState::from_scene_with_collision(&scene, Some(&collision)), ow_host::vendors::VendorsState::empty())
+                (
+                    ow_host::loot::LootWorldState::from_scene_with_collision(&scene, Some(&collision)),
+                    ow_host::vendors::VendorsState::empty(),
+                    None,
+                )
             }
         }
     };
@@ -2183,6 +2834,7 @@ fn play_single_map(
             )
         }));
     }
+    let mut pre_ui_meta = ui_meta_handle.take().and_then(|h| h.join().ok());
     if window.no_ui {
         println!("hud: Ruffle UI disabled (--no-ui); using legacy overlay");
     } else if !ui_movies.is_empty() {
@@ -2211,6 +2863,235 @@ fn play_single_map(
             Err(e) => {
                 println!(
                     "pause ui (fast front-end): native BL2 TitleMenusClik unavailable ({e}); using fallback overlay"
+                );
+            }
+        }
+    } else if let Some(pre) = pre_ui_meta.as_mut().and_then(|m| m.ui_swfs.take()) {
+        let mut ui_layer = match pre.hud {
+            (Ok(bundle), elapsed) => {
+                println!(
+                    "hud: loaded native BL2 UI_HUD.HUD ({} movies, {} virtual SWF assets, {} KiB in {} ms)",
+                    bundle.reports.len(),
+                    bundle.virtual_assets.len(),
+                    bundle.hud_swf.len() / 1024,
+                    millis(elapsed),
+                );
+                Some(WindowedUiLayer::with_bl2_hud(bundle))
+            }
+            (Err(e), _) => {
+                println!(
+                    "hud: native BL2 UI_HUD.HUD unavailable ({e}); falling back to legacy overlay"
+                );
+                None
+            }
+        };
+        match pre.status_menu {
+            (Ok(inv_bundle), elapsed) => {
+                println!(
+                    "inventory ui: loaded native BL2 UI_StatusMenu.StatusMenu ({} movies, {} virtual SWF assets, {} KiB in {} ms)",
+                    inv_bundle.movies.len(),
+                    inv_bundle.virtual_assets.len(),
+                    inv_bundle.status_menu_swf.len() / 1024,
+                    millis(elapsed),
+                );
+                let status_swf_bytes = inv_bundle.status_menu_swf.clone();
+                let status_virtual_assets = inv_bundle.virtual_assets.clone();
+                let mut skills_virtual_assets = status_virtual_assets.clone();
+                let mut layer = match ui_layer {
+                    Some(layer) => layer.with_bl2_inventory(inv_bundle),
+                    None => WindowedUiLayer::new().with_bl2_inventory(inv_bundle),
+                };
+                if let Some((sk_res, sk_elapsed)) = pre.skill_tree {
+                    match sk_res {
+                        Ok(skill_bundle) => {
+                            let branch_count = skill_bundle.branches.len();
+                            let skill_count: usize = skill_bundle
+                                .branches
+                                .iter()
+                                .flat_map(|b| &b.tiers)
+                                .map(|t| t.skills.len())
+                                .sum();
+                            let asset_count = skill_bundle.virtual_assets.len();
+                            skills_virtual_assets.extend(skill_bundle.virtual_assets.clone());
+                            *layer.skill_tree_mut() =
+                                ow_host::inventory_movie::MayaSkillTreeState::from_skill_tree_bundle(
+                                    &skill_bundle,
+                                    ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
+                                );
+                            layer = layer.with_bl2_skills_movie(
+                                ow_ui::movie::MovieDescriptor::new(
+                                    "UI_StatusMenu/StatusMenu.swf",
+                                    status_swf_bytes.clone(),
+                                ),
+                                skills_virtual_assets,
+                                skill_bundle,
+                            );
+                            println!(
+                                "skills ui: extracted native Siren skill tree ({branch_count} branches, {skill_count} skills, {asset_count} virtual SWF assets in {} ms)",
+                                millis(sk_elapsed),
+                            );
+                        }
+                        Err(e) => {
+                            println!(
+                                "skills ui: native Siren skill tree unavailable ({e}); using fallback projection"
+                            );
+                        }
+                    }
+                }
+                if let Some((map_res, map_elapsed)) = pre.tactical_map {
+                    match map_res {
+                        Ok(map_bundle) => {
+                            let lm_count = map_bundle.landmarks.len();
+                            let blob_count = map_bundle.fog_blobs.len();
+                            let asset_count = map_bundle.virtual_assets.len();
+                            let mut map_virtual_assets = status_virtual_assets.clone();
+                            map_virtual_assets.extend(map_bundle.virtual_assets.clone());
+                            layer = layer.with_bl2_map_movie(
+                                ow_ui::movie::MovieDescriptor::new(
+                                    "UI_StatusMenu/StatusMenu.swf",
+                                    status_swf_bytes.clone(),
+                                ),
+                                map_virtual_assets,
+                                &map_bundle,
+                            );
+                            println!(
+                                "map ui: extracted native tactical map ({lm_count} landmarks, {blob_count} fog blobs, {asset_count} virtual SWF assets in {} ms)",
+                                millis(map_elapsed),
+                            );
+                        }
+                        Err(e) => {
+                            println!(
+                                "map ui: native tactical map unavailable ({e}); using fallback projection"
+                            );
+                        }
+                    }
+                }
+                if let Some((ms_res, ms_elapsed)) = pre.mission_log {
+                    match ms_res {
+                        Ok(mission_bundle) => {
+                            let entries = mission_bundle.list.entries;
+                            layer = layer.with_bl2_missions_movie(
+                                ow_ui::movie::MovieDescriptor::new(
+                                    "UI_StatusMenu/StatusMenu.swf",
+                                    status_swf_bytes.clone(),
+                                ),
+                                status_virtual_assets.clone(),
+                                mission_bundle,
+                            );
+                            println!(
+                                "missions ui: extracted native Mission Log presentation ({entries} visible rows in {} ms)",
+                                millis(ms_elapsed),
+                            );
+                        }
+                        Err(e) => {
+                            println!(
+                                "missions ui: native Mission Log unavailable ({e}); using fallback projection"
+                            );
+                        }
+                    }
+                }
+                layer = layer.with_bl2_challenges_movie(
+                    ow_ui::movie::MovieDescriptor::new(
+                        "UI_StatusMenu/StatusMenu.swf",
+                        status_swf_bytes,
+                    ),
+                    status_virtual_assets,
+                );
+                ui_layer = Some(layer);
+            }
+            (Err(e), _) => {
+                println!(
+                    "inventory ui: native BL2 UI_StatusMenu.StatusMenu unavailable ({e}); using ECHO overlay"
+                );
+            }
+        }
+        match pre.vendor {
+            (Ok(vendor_bundle), elapsed) => {
+                println!(
+                    "vendor ui: queued native BL2 UI_VendingMachine ({} movies, {} virtual SWF assets, {} KiB in {} ms)",
+                    vendor_bundle.movies.len(),
+                    vendor_bundle.virtual_assets.len(),
+                    vendor_bundle.vending_swf.len() / 1024,
+                    millis(elapsed),
+                );
+                let mut layer = ui_layer.unwrap_or_else(WindowedUiLayer::new);
+                layer.queue_bl2_vendor_movie(
+                    ow_ui::movie::MovieDescriptor::new(
+                        "UI_VendingMachine/VendingMachineInterface.swf",
+                        vendor_bundle.vending_swf,
+                    ),
+                    vendor_bundle.virtual_assets,
+                );
+                ui_layer = Some(layer);
+            }
+            (Err(e), _) => {
+                println!(
+                    "vendor ui: native BL2 UI_VendingMachine unavailable ({e}); using fallback overlay"
+                );
+            }
+        }
+        match pre.pause {
+            (Ok(pause_bundle), elapsed) => {
+                println!(
+                    "pause ui: queued native BL2 TitleMenusClik ({} movies, {} virtual SWF assets, {} KiB in {} ms)",
+                    pause_bundle.movies.len(),
+                    pause_bundle.virtual_assets.len(),
+                    pause_bundle.pause_swf.len() / 1024,
+                    millis(elapsed),
+                );
+                let mut layer = ui_layer.unwrap_or_else(WindowedUiLayer::new);
+                layer.queue_bl2_pause_movie(
+                    ow_ui::movie::MovieDescriptor::new(
+                        "UI_FrontEnd_TitleMenusClik/TitleMenusClik.swf",
+                        pause_bundle.pause_swf,
+                    ),
+                    pause_bundle.virtual_assets,
+                );
+                ui_layer = Some(layer);
+            }
+            (Err(e), _) => {
+                println!(
+                    "pause ui: native BL2 TitleMenusClik unavailable ({e}); using fallback overlay"
+                );
+            }
+        }
+        if let Some((ft_res, ft_elapsed)) = pre.fast_travel {
+            match ft_res {
+                Ok(ft_bundle) => {
+                    println!(
+                        "fast travel ui: queued native BL2 UI_FastTravelStation ({} virtual SWF assets, {} KiB in {} ms)",
+                        ft_bundle.virtual_assets.len(),
+                        ft_bundle.fast_travel_swf.len() / 1024,
+                        millis(ft_elapsed),
+                    );
+                    let layer = ui_layer
+                        .unwrap_or_else(WindowedUiLayer::new)
+                        .with_bl2_fast_travel(ft_bundle);
+                    ui_layer = Some(layer);
+                }
+                Err(e) => {
+                    println!(
+                        "fast travel ui: native BL2 UI_FastTravelStation unavailable ({e}); using fallback"
+                    );
+                }
+            }
+        }
+        if let Some(layer) = ui_layer {
+            drawer = drawer.with_ui(layer.with_cooked_dir(install.cooked.clone()));
+        }
+        match pre.scope {
+            (Ok(scope_bundle), elapsed) => {
+                println!(
+                    "scope ui: queued native BL2 UI_Scopes.Scopes ({} virtual SWF assets, {} KiB in {} ms)",
+                    scope_bundle.virtual_assets.len(),
+                    scope_bundle.scope_swf.len() / 1024,
+                    millis(elapsed),
+                );
+                drawer = drawer.with_scope_swf_bundle(scope_bundle);
+            }
+            (Err(e), _) => {
+                println!(
+                    "scope ui: native BL2 UI_Scopes.Scopes unavailable ({e}); using procedural scope fallback"
                 );
             }
         }
@@ -2495,14 +3376,16 @@ fn play_single_map(
             Vec::new(),
         )
     } else {
-        let backpack_seed = ow_host::loadout::DEFAULT_LOADOUT_SEED ^ 0x4241_434B_5041_434B;
-        let rolled_pool = ow_host::loadout::roll_weapon_pool(
-            &install.cooked,
-            backpack_seed,
-            ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
-            6,
-            &[],
-        );
+        let rolled_pool = pre_backpack_weapon_pool.take().unwrap_or_else(|| {
+            let backpack_seed = ow_host::loadout::DEFAULT_LOADOUT_SEED ^ 0x4241_434B_5041_434B;
+            ow_host::loadout::roll_weapon_pool(
+                &install.cooked,
+                backpack_seed,
+                ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
+                6,
+                &[],
+            )
+        });
         let mut starter_backpack_weapons = Vec::with_capacity(3);
         for wanted in [
             ow_host::loadout::WeaponFamily::SniperRifle,
@@ -2513,11 +3396,14 @@ fn play_single_map(
                 starter_backpack_weapons.push(slot.clone());
             }
         }
-        let (rolled_gear, gear_notes) = ow_host::gear_visuals::roll_starter_gear_loadout(
-            &install.cooked,
-            ow_host::gear_visuals::DEFAULT_GEAR_SEED,
-            ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
-        );
+        drop(rolled_pool);
+        let (rolled_gear, gear_notes) = pre_starter_gear.take().unwrap_or_else(|| {
+            ow_host::gear_visuals::roll_starter_gear_loadout(
+                &install.cooked,
+                ow_host::gear_visuals::DEFAULT_GEAR_SEED,
+                ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
+            )
+        });
         let gear_equipped_count = rolled_gear.equipped.len();
         let gear_backup_count = rolled_gear.backpack.len();
         let mut inventory_state = ow_host::inventory::InventoryState::with_starter_items(
@@ -2540,20 +3426,27 @@ fn play_single_map(
     };
     let spawn_location = mover.location;
     let spawn_rotation = mover.view;
-    let is_sanctuary_map =
-        map.eq_ignore_ascii_case("Sanctuary_P") || map.eq_ignore_ascii_case("SanctuaryAir_P");
     let sanctuary_slice_wiring = if is_sanctuary_map {
-        let extracted_mission = match ow_assets::mission_log::extract_mission_definition(
-            &install.cooked,
-            ow_host::sanctuary_slice::SANCTUARY_FIRE_MISSION_PATH,
-        ) {
-            Ok(def) => def,
-            Err(e) => {
+        let extracted_mission = match pre_ui_meta.as_mut().and_then(|m| m.sanctuary_mission_def.take()) {
+            Some(Ok(def)) => def,
+            Some(Err(e)) => {
                 println!(
                     "sanctuary slice: Fire Mission extraction unavailable ({e}); using neutral fallback labels"
                 );
                 None
             }
+            None => match ow_assets::mission_log::extract_mission_definition(
+                &install.cooked,
+                ow_host::sanctuary_slice::SANCTUARY_FIRE_MISSION_PATH,
+            ) {
+                Ok(def) => def,
+                Err(e) => {
+                    println!(
+                        "sanctuary slice: Fire Mission extraction unavailable ({e}); using neutral fallback labels"
+                    );
+                    None
+                }
+            },
         };
         let marcus_pawn_loc = gameplay.as_ref().and_then(|(_, pawns)| {
             pawns.iter().find_map(|p| {
@@ -2609,7 +3502,10 @@ fn play_single_map(
             respawn_station_rotation: spawn_rotation,
             ..ow_host::down::HostPlayDownConfig::bl2_live_timings()
         });
-        let respawn_loc = ow_host::down::HostPlayDownRuntime::load_respawn_localization(&install.root);
+        let respawn_loc = pre_ui_meta
+            .as_mut()
+            .and_then(|m| m.respawn_loc.take())
+            .unwrap_or_else(|| ow_host::down::HostPlayDownRuntime::load_respawn_localization(&install.root));
         let loc_from_game = respawn_loc.from_game_install;
         down_runtime.set_respawn_localization(respawn_loc);
         let respawn_mode_desc = match window.respawn_speed_mode {
@@ -2628,10 +3524,11 @@ fn play_single_map(
     } else {
         None
     };
-    let extracted_challenges = if fast_menu_mode {
-        Vec::new()
-    } else {
-        match ow_assets::challenges::extract_challenges_from_cooked(&install.cooked) {
+    let (extracted_challenges, travel_destinations) = if fast_menu_mode {
+        (Vec::new(), Vec::new())
+    } else if let Some(meta) = pre_ui_meta.take() {
+        let meta = *meta;
+        let ch = match meta.challenges {
             Ok(defs) => {
                 println!(
                     "challenges: extracted {} ChallengeDefinition entries from Startup.upk",
@@ -2645,18 +3542,36 @@ fn play_single_map(
                 );
                 Vec::new()
             }
-        }
-    };
-    let travel_destinations = if fast_menu_mode {
-        Vec::new()
+        };
+        let td = meta.travel_destinations;
+        println!(
+            "fast travel: discovered {} installed destination(s) for {map}",
+            td.len()
+        );
+        (ch, td)
     } else {
-        let mut travel_destinations =
+        let ch = match ow_assets::challenges::extract_challenges_from_cooked(&install.cooked) {
+            Ok(defs) => {
+                println!(
+                    "challenges: extracted {} ChallengeDefinition entries from Startup.upk",
+                    defs.len()
+                );
+                defs
+            }
+            Err(e) => {
+                println!(
+                    "challenges: Startup.upk challenge extraction unavailable ({e}); using empty fallback"
+                );
+                Vec::new()
+            }
+        };
+        let mut td =
             ow_host::fast_travel_station::discover_installed_travel_destinations_sorted(&install.cooked);
         let current_map_stem = map
             .strip_suffix("_P")
             .or_else(|| map.strip_suffix("_p"))
             .unwrap_or(&map);
-        for dest in &mut travel_destinations {
+        for dest in &mut td {
             let pkg_stem = dest
                 .map_package_name
                 .strip_suffix("_P")
@@ -2668,9 +3583,9 @@ fn play_single_map(
         }
         println!(
             "fast travel: discovered {} installed destination(s) for {map}",
-            travel_destinations.len()
+            td.len()
         );
-        travel_destinations
+        (ch, td)
     };
     let saved_summary = carryover_save.map(|s| {
         format!(
@@ -2691,33 +3606,40 @@ fn play_single_map(
     let (loot_containers, wd2_extracted_count) = if is_menu_map {
         (ow_host::interact::LootContainerRegistry::new(), 0)
     } else {
-        let mut pkg_paths: Vec<PathBuf> = Vec::new();
-        if let Some(ref p) = map_upk_path {
-            pkg_paths.push(p.clone());
-        }
-        for level in &scene_rc.levels {
-            let level_name = level.name.trim();
-            if level_name.is_empty() {
-                continue;
+        let placements = pre_wd2_placements.unwrap_or_else(|| {
+            let mut pkg_paths: Vec<PathBuf> = Vec::new();
+            if let Some(ref p) = map_upk_path {
+                pkg_paths.push(p.clone());
             }
-            if let Ok(Some(resolved)) =
-                ow_core::install::resolve(&install.cooked, &format!("{level_name}.upk"))
-                && !pkg_paths.iter().any(|existing| existing == &resolved)
-            {
-                pkg_paths.push(resolved);
+            for level in &scene_rc.levels {
+                let level_name = level.name.trim();
+                if level_name.is_empty() {
+                    continue;
+                }
+                if let Ok(Some(resolved)) =
+                    ow_core::install::resolve(&install.cooked, &format!("{level_name}.upk"))
+                    && !pkg_paths.iter().any(|existing| existing == &resolved)
+                {
+                    pkg_paths.push(resolved);
+                }
             }
-        }
-        let placements = ow_host::interact::extract_map_loot_containers_from_packages(
-            &install.cooked,
-            &pkg_paths,
-        );
+            ow_host::interact::extract_map_loot_containers_from_packages(
+                &install.cooked,
+                &pkg_paths,
+            )
+        });
         let mut regs = if !placements.is_empty() {
             ow_host::interact::LootContainerRegistry::from_placements(placements)
         } else {
-            map_pkg
+            let map_pkg = map_upk_path
+                .as_deref()
+                .and_then(|path| ow_package::package::Package::load(path).ok());
+            let r = map_pkg
                 .as_deref()
                 .map(ow_host::interact::LootContainerRegistry::extract_from_package)
-                .unwrap_or_default()
+                .unwrap_or_default();
+            drop(map_pkg);
+            r
         };
         let extracted_count = regs.len();
         if regs.is_empty() {
@@ -3145,5 +4067,39 @@ mod tests {
         assert!(is_supported_gpu_texture_class("engine.texture2d"));
         assert!(is_supported_gpu_texture_class("ENGINE.TERRAINWEIGHTMAPTEXTURE"));
         assert!(!is_supported_gpu_texture_class("Engine.TextureRenderTarget2D"));
+    }
+
+    #[test]
+    fn resolve_host_saves_dir_prefers_env_then_repo_target_then_relative_fallback() {
+        let env_dir = resolve_host_saves_dir(
+            Some(std::ffi::OsStr::new("/custom/ow/saves")),
+            Some(Path::new("/repo/target/release/ow-host")),
+        );
+        assert_eq!(env_dir, PathBuf::from("/custom/ow/saves"));
+
+        let fake_repo = std::env::temp_dir().join(format!("ow_save_dir_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&fake_repo);
+        std::fs::create_dir_all(fake_repo.join("target").join("release")).unwrap();
+        std::fs::create_dir_all(fake_repo.join("target").join("debug")).unwrap();
+        std::fs::create_dir_all(fake_repo.join("target").join("dev-play")).unwrap();
+        std::fs::write(fake_repo.join("Cargo.toml"), "[workspace]\n").unwrap();
+
+        for profile in ["release", "debug", "dev-play"] {
+            let exe = fake_repo.join("target").join(profile).join("ow-host");
+            let resolved = resolve_host_saves_dir(None, Some(&exe));
+            assert_eq!(resolved, fake_repo.join("local").join("saves"));
+        }
+
+        let orphan_dir = std::env::temp_dir().join(format!("ow_save_dir_orphan_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&orphan_dir);
+        std::fs::create_dir_all(orphan_dir.join("target").join("release")).unwrap();
+        let orphan_exe = orphan_dir.join("target").join("release").join("ow-host");
+        assert_eq!(
+            resolve_host_saves_dir(None, Some(&orphan_exe)),
+            PathBuf::from("local").join("saves")
+        );
+
+        let _ = std::fs::remove_dir_all(&fake_repo);
+        let _ = std::fs::remove_dir_all(&orphan_dir);
     }
 }
