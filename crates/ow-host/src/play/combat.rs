@@ -132,13 +132,13 @@ impl HostTargetRegistry {
             if let Some(existing) = self.targets.iter_mut().find(|t| t.from_snapshot && t.name == snap.actor.path) {
                 existing.location = loc;
                 existing.present = true;
-                if snap.pose_state == PawnPoseState::Dead {
+                if snap.pose_state.is_dead() {
                     existing.alive = false;
                 } else if !existing.alive {
                     // Preserve local projectile/splash/DOT kill across GameplayWorld snapshot refreshes.
                     snap.pose_state = PawnPoseState::Dead;
                 }
-            } else if snap.pose_state == PawnPoseState::Alive {
+            } else if !snap.pose_state.is_dead() && !matches!(snap.pose_state, PawnPoseState::Downed) {
                 self.register(
                     snap.actor.path.clone(),
                     loc,
@@ -181,7 +181,7 @@ impl HostTargetRegistry {
                 .iter()
                 .find(|(path, _, _)| path == &snap.actor.path)
                 .map(|(_, cur, max)| (f64::from(*cur).max(0.0), f64::from(*max).max(0.0)));
-            let vm_alive = snap.pose_state != PawnPoseState::Dead;
+            let vm_alive = !snap.pose_state.is_dead();
             if let Some(existing) = self.targets.iter_mut().find(|t| t.from_snapshot && t.name == snap.actor.path) {
                 existing.location = loc;
                 existing.present = true;
@@ -198,7 +198,7 @@ impl HostTargetRegistry {
                 } else {
                     existing.alive = true;
                 }
-            } else if snap.pose_state == PawnPoseState::Alive {
+            } else if vm_alive && !matches!(snap.pose_state, PawnPoseState::Downed) {
                 let max_hp = vm_hp.map(|(_, m)| m).filter(|&m| m > 0.0).unwrap_or(100.0);
                 let obj = self.register(
                     snap.actor.path.clone(),

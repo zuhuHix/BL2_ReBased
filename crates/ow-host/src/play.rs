@@ -4356,9 +4356,11 @@ impl PlayWorld {
         let mut candidates: Vec<PhaselockTargetCandidate> = Vec::new();
         if let Some(snaps) = self.last_pawn_snapshots.as_ref() {
             for (snap_idx, s) in snaps.iter().enumerate() {
-                // Strictly hostile enemy pawns ONLY: alive, visible, never friendly NPCs or loot markers.
+                // Strictly hostile enemy pawns ONLY: alive (including EnemyClip live clips), visible,
+                // never dead/downed, friendly NPCs, or loot markers.
                 if s.role != PawnRole::Enemy
-                    || s.pose_state != PawnPoseState::Alive
+                    || s.pose_state.is_dead()
+                    || matches!(s.pose_state, PawnPoseState::Downed)
                     || !s.visible.unwrap_or(true)
                     || world_sync::is_friendly_npc_hint(&s.actor.path, s.actor.archetype.as_deref())
                 {
@@ -5009,6 +5011,9 @@ impl Simulation for PlayWorld {
                 self.grenade_throw_latched = false;
                 self.melee_latched = false;
                 self.interact_held = false;
+                if let Some(class) = actions.select_class {
+                    self.select_vault_hunter(class);
+                }
                 for fe_act in fe_actions {
                     if !self.front_end_menu.open {
                         break;
