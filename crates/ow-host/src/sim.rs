@@ -31,7 +31,7 @@ use crate::loadout::{LoadoutSlot, WeaponFamily};
 use crate::loot::{LootBeamVisual, LootTransformUpdate};
 use crate::overlay::{
     DialogSubtitleView, DirectionalDamageArc, FloatingDamageView, HitmarkerOverlayState,
-    LevelUpBannerState, MinimapOverlayState, OverheadEnemyBarView, XpPopupEntry,
+    LevelUpBannerState, MinimapOverlayState, OverheadEnemyBarView, ScopeOverlayState, XpPopupEntry,
 };
 use crate::pause_movie::{FrontEndMenuState, PauseMenuState};
 use crate::postprocess::DownPostProcessParams;
@@ -472,6 +472,19 @@ pub struct Snapshot {
     pub effective_fov_deg: Option<f32>,
     /// Current / maximum player grenade counts `(current, max)` for live HUD synchronization (lane WD-INT; **UNVERIFIED**).
     pub grenade_counts: Option<(u32, u32)>,
+    /// Active full-screen magnifying scope optic overlay state (`None` when hip-firing, iron-sighting, or modal open;
+    /// lane WE-INT / WE2; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in presentation).
+    pub scope_overlay: Option<ScopeOverlayState>,
+    /// True when the 1st-person arms + weapon viewmodel should be hidden (Front-End menu or magnifying scope zoom;
+    /// lane WE-INT / WE1; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in presentation).
+    pub hide_viewmodel_for_scope: bool,
+    /// True when the hip-fire crosshair should be suppressed while aiming down sights
+    /// (`ads_state.should_hide_hip_crosshair()`; lane WE-INT / WE1; **UNVERIFIED** host stand-in presentation).
+    pub hide_hip_crosshair: bool,
+    /// Live Front-End `Menumap` 3rd-person Vault Hunter podium placement `(feet_world_uu, rotation)` for
+    /// `PlayDrawer::draw_world` (`None` during live play or when no `MenuStageLayout` is attached; lane WE-INT / WE3;
+    /// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in presentation).
+    pub menu_podium_avatar: Option<([f32; 3], Rotator)>,
 }
 
 fn default_down_camera() -> DownCameraOverlay {
@@ -543,6 +556,10 @@ impl Default for Snapshot {
             active_grenades: Vec::new(),
             effective_fov_deg: None,
             grenade_counts: None,
+            scope_overlay: None,
+            hide_viewmodel_for_scope: false,
+            hide_hip_crosshair: false,
+            menu_podium_avatar: None,
         }
     }
 }
@@ -778,6 +795,10 @@ impl Simulation for StubWorld {
             active_grenades: Vec::new(),
             effective_fov_deg: None,
             grenade_counts: None,
+            scope_overlay: None,
+            hide_viewmodel_for_scope: false,
+            hide_hip_crosshair: false,
+            menu_podium_avatar: None,
         })
     }
 }
@@ -822,6 +843,7 @@ const _: fn() = || {
     is_send::<LevelUpBannerState>();
     is_send::<CombatViewmodelPose>();
     is_send::<Bl2HudSkillClassOverlay>();
+    is_send::<ScopeOverlayState>();
     is_send::<SimError>();
 };
 

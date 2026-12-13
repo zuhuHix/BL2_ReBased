@@ -970,12 +970,100 @@ fn play_single_map(
         }
     };
     print!("{}", loaded.text);
+    let is_menu_map = ow_host::pause_movie::is_front_end_menu_map(&map);
+    let map_upk_path = map_file.clone().or_else(|| {
+        ow_core::install::resolve(&install.cooked, &format!("{map}.upk"))
+            .ok()
+            .flatten()
+    });
+    let map_pkg = map_upk_path
+        .as_deref()
+        .and_then(|path| ow_package::package::Package::load(path).ok());
+    let menu_stage = if is_menu_map || front_end {
+        map_pkg
+            .as_deref()
+            .and_then(ow_host::pause_movie::extract_menu_stage_from_package)
+    } else {
+        None
+    };
+    if let Some(ref stage) = menu_stage {
+        println!(
+            "front-end stage (WE-INT): {} camera={} ({} stand-in(s), primary={})",
+            map,
+            stage.camera.name,
+            stage.stand_ins.len(),
+            stage.primary_stand_in.name,
+        );
+    }
     let mut spawn_text = String::new();
-    let mover = match sanctuary::spawn(&loaded.scene, &loaded.collision.world, &mut spawn_text) {
-        Ok(mover) => mover,
-        Err(e) => {
-            eprintln!("ow-host: {e}");
-            return PlaySessionOutcome::exit(ExitCode::from(1));
+    let mover = if is_menu_map {
+        match (
+            sanctuary::spawn(&loaded.scene, &loaded.collision.world, &mut spawn_text),
+            menu_stage.as_ref(),
+        ) {
+            (Ok(mover), Some(stage)) => {
+                let podium = stage.primary_podium_feet_location();
+                let dx = mover.location[0] - podium[0];
+                let dy = mover.location[1] - podium[1];
+                let dz = mover.location[2] - podium[2];
+                let dist_sq = dx * dx + dy * dy + dz * dz;
+                if !dist_sq.is_finite() || dist_sq > 1000.0 * 1000.0 {
+                    let mut view = stage.primary_stand_in.rotation;
+                    view.pitch = 0;
+                    view.roll = 0;
+                    let mut m = ow_host::movement::mover::Mover::spawn(
+                        ow_host::movement::mover::MovementParams::maya(),
+                        podium,
+                        view,
+                    );
+                    let _ = m.lift_out_of_solid(&loaded.collision.world);
+                    spawn_text = format!(
+                        "spawn: Menumap primary stand-in {} at ({}, {}, {}) yaw {}\n",
+                        stage.primary_stand_in.name,
+                        ow_core::fmt::fmt_f(podium[0], 1),
+                        ow_core::fmt::fmt_f(podium[1], 1),
+                        ow_core::fmt::fmt_f(podium[2], 1),
+                        view.yaw,
+                    );
+                    m
+                } else {
+                    mover
+                }
+            }
+            (Err(_), Some(stage)) => {
+                let podium = stage.primary_podium_feet_location();
+                let mut view = stage.primary_stand_in.rotation;
+                view.pitch = 0;
+                view.roll = 0;
+                let mut m = ow_host::movement::mover::Mover::spawn(
+                    ow_host::movement::mover::MovementParams::maya(),
+                    podium,
+                    view,
+                );
+                let _ = m.lift_out_of_solid(&loaded.collision.world);
+                spawn_text = format!(
+                    "spawn: Menumap primary stand-in {} at ({}, {}, {}) yaw {} (no PlayerStart)\n",
+                    stage.primary_stand_in.name,
+                    ow_core::fmt::fmt_f(podium[0], 1),
+                    ow_core::fmt::fmt_f(podium[1], 1),
+                    ow_core::fmt::fmt_f(podium[2], 1),
+                    view.yaw,
+                );
+                m
+            }
+            (Ok(mover), None) => mover,
+            (Err(e), None) => {
+                eprintln!("ow-host: {e}");
+                return PlaySessionOutcome::exit(ExitCode::from(1));
+            }
+        }
+    } else {
+        match sanctuary::spawn(&loaded.scene, &loaded.collision.world, &mut spawn_text) {
+            Ok(mover) => mover,
+            Err(e) => {
+                eprintln!("ow-host: {e}");
+                return PlaySessionOutcome::exit(ExitCode::from(1));
+            }
         }
     };
     print!("{spawn_text}");
@@ -2401,31 +2489,30 @@ fn play_single_map(
             }
         )
     });
-    let wd2_map_upk = map_file.clone().or_else(|| {
-        ow_core::install::resolve(&install.cooked, &format!("{map}.upk"))
-            .ok()
-            .flatten()
-    });
-    let mut loot_containers = wd2_map_upk
-        .as_deref()
-        .and_then(|path| ow_package::package::Package::load(path).ok())
-        .map(|pkg| ow_host::interact::LootContainerRegistry::extract_from_package(&pkg))
-        .unwrap_or_default();
-    let wd2_extracted_count = loot_containers.len();
-    if loot_containers.is_empty() {
-        let spawn_pos_f32 = [
-            spawn_location[0] as f32,
-            spawn_location[1] as f32,
-            spawn_location[2] as f32,
-        ];
-        let spawn_yaw_rad =
-            (f64::from(spawn_rotation.yaw) * std::f64::consts::TAU / 65536.0) as f32;
-        loot_containers = loot_containers.with_fallback_sanctuary_and_map_containers(
-            &map,
-            spawn_pos_f32,
-            spawn_yaw_rad,
-        );
-    }
+    let (loot_containers, wd2_extracted_count) = if is_menu_map {
+        (ow_host::interact::LootContainerRegistry::new(), 0)
+    } else {
+        let mut regs = map_pkg
+            .as_deref()
+            .map(ow_host::interact::LootContainerRegistry::extract_from_package)
+            .unwrap_or_default();
+        let extracted_count = regs.len();
+        if regs.is_empty() {
+            let spawn_pos_f32 = [
+                spawn_location[0] as f32,
+                spawn_location[1] as f32,
+                spawn_location[2] as f32,
+            ];
+            let spawn_yaw_rad =
+                (f64::from(spawn_rotation.yaw) * std::f64::consts::TAU / 65536.0) as f32;
+            regs = regs.with_fallback_sanctuary_and_map_containers(
+                &map,
+                spawn_pos_f32,
+                spawn_yaw_rad,
+            );
+        }
+        (regs, extracted_count)
+    };
     println!(
         "loot containers (WD2): {} container(s) ready for {map} (extracted={wd2_extracted_count})",
         loot_containers.len(),
@@ -2453,6 +2540,7 @@ fn play_single_map(
     }
     sim = sim
         .with_respawn_speed_mode(window.respawn_speed_mode)
+        .with_menu_stage(menu_stage)
         .with_front_end_open(
             front_end,
             carryover_save.is_some(),

@@ -567,18 +567,20 @@ struct DiscreteHudKey {
     skill_class_active_frame: Option<u32>,
     skill_class_buff_count: usize,
     skill_class_shield_break: bool,
+    hide_hip_crosshair: bool,
 }
 
 impl DiscreteHudKey {
     #[cfg(test)]
     fn from_state(state: &Bl2HudState, hud: Option<&HudSnapshot>) -> Self {
-        Self::from_state_with_overlay(state, hud, None)
+        Self::from_state_with_overlay(state, hud, None, false)
     }
 
     fn from_state_with_overlay(
         state: &Bl2HudState,
         hud: Option<&HudSnapshot>,
         overlay: Option<&Bl2HudSkillClassOverlay>,
+        hide_hip_crosshair: bool,
     ) -> Self {
         let hp_fill = if state.max_health.is_finite() && state.max_health > 0.0 {
             state.health / state.max_health
@@ -642,6 +644,7 @@ impl DiscreteHudKey {
                 .map(bar_frame_down),
             skill_class_buff_count: overlay.map_or(0, |o| o.active_buffs.len().min(5)),
             skill_class_shield_break: overlay.is_some_and(|o| o.shield_breaking_pulse),
+            hide_hip_crosshair,
         }
     }
 }
@@ -1004,6 +1007,8 @@ pub struct WindowedUiLayer {
     cached_pause_layer: Option<CachedLayerEntry>,
     pause_last_size: (u32, u32),
     last_front_end_state: Option<FrontEndMenuState>,
+    front_end_open: bool,
+    hide_hip_crosshair: bool,
     pending_bl2_fast_travel: Option<PendingBl2FastTravel>,
     bl2_fast_travel: Option<Bl2FastTravelMovieDriver>,
     fast_travel_movie: Option<MovieHandle>,
@@ -1090,6 +1095,8 @@ impl WindowedUiLayer {
             cached_pause_layer: None,
             pause_last_size: DEFAULT_VIEWPORT_SIZE,
             last_front_end_state: None,
+            front_end_open: false,
+            hide_hip_crosshair: false,
             pending_bl2_fast_travel: None,
             bl2_fast_travel: None,
             fast_travel_movie: None,
@@ -1172,6 +1179,30 @@ impl WindowedUiLayer {
                 }
             }
             self.hud_skill_class_overlay = overlay;
+            self.hud_cache.cadence.invalidate();
+        }
+    }
+
+    /// Tracks whether the Front-End Main Menu (`TitleMenusClik.swf`) is currently open so
+    /// `UI_HUD/HUD.swf` (health/shield/ammo/XP) is never rendered behind or over the title screen
+    /// (lane WE-INT; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+    pub fn set_front_end_open(&mut self, open: bool) {
+        if self.front_end_open != open {
+            self.front_end_open = open;
+            self.hud_cache.invalidate();
+        }
+    }
+
+    /// True when the Front-End Main Menu is open and live in-game HUD movies are suppressed.
+    pub const fn is_front_end_open(&self) -> bool {
+        self.front_end_open
+    }
+
+    /// Controls visibility of the native Scaleform `UI_HUD.HUD` hip-fire crosshair (`p1.crosshairs._visible`)
+    /// during Aim Down Sights / magnifying scope zoom (lane WE-INT; **UNVERIFIED**).
+    pub fn set_hide_hip_crosshair(&mut self, hide: bool) {
+        if self.hide_hip_crosshair != hide {
+            self.hide_hip_crosshair = hide;
             self.hud_cache.cadence.invalidate();
         }
     }
@@ -3172,6 +3203,10 @@ impl WindowedUiLayer {
         bl2_state: Option<&Bl2HudState>,
         inventory_ui: Option<&InventoryOverlayView>,
     ) -> Result<Option<UiSnapshot>, String> {
+        if self.front_end_open {
+            self.hud_cache.invalidate();
+            return Ok(None);
+        }
         let inventory_open = inventory_ui.is_some();
         let active_tab = self.status_tabs.active_tab();
         let wants_native_skills = inventory_open
@@ -3423,8 +3458,9 @@ impl WindowedUiLayer {
             ))
         } else {
             let skill_ov = self.hud_skill_class_overlay.as_ref();
+            let hide_xhair = self.hide_hip_crosshair;
             Some(DiscreteUiKey::Hud(bl2_state.map(|state| {
-                DiscreteHudKey::from_state_with_overlay(state, hud, skill_ov)
+                DiscreteHudKey::from_state_with_overlay(state, hud, skill_ov, hide_xhair)
             })))
         };
 
@@ -3575,6 +3611,13 @@ impl WindowedUiLayer {
                 }
                 if let Err(e) = driver.sync_after_advance(player, state, advance_dt) {
                     self.last_error.get_or_insert_with(|| e.to_string());
+                }
+                if driver.is_booted() {
+                    let _ = player.set_variable(
+                        handle,
+                        "p1.crosshairs._visible",
+                        AsValue::Bool(!self.hide_hip_crosshair),
+                    );
                 }
             }
             match player.render_to_texture_with_generation(handle) {
@@ -3847,6 +3890,7 @@ impl WindowedUiLayer {
         if self.last_front_end_state.take().is_some() {
             self.cached_pause_layer = None;
         }
+        self.front_end_open = false;
         if self.pause_movie.is_none() && self.bl2_pause.is_none() {
             let (Some(player), Some(mut pending)) =
                 (self.player.as_mut(), self.pending_bl2_pause.take())
@@ -4007,6 +4051,7 @@ impl WindowedUiLayer {
         if self.pause_boot_failed || !state.open || size.0 == 0 || size.1 == 0 {
             return Ok(false);
         }
+        self.front_end_open = true;
         if self.pause_movie.is_none() && self.bl2_pause.is_none() {
             let (Some(player), Some(mut pending)) =
                 (self.player.as_mut(), self.pending_bl2_pause.take())

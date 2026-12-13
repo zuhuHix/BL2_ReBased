@@ -6652,3 +6652,268 @@ fn wd_int_r1_non_siren_hud_cooldown_krieg_speed_reset_and_pause_latch_clear() {
         "equipped_gear_stats.melee_damage_bonus must contain BAR melee bonus once"
     );
 }
+
+#[test]
+fn we_int_menumap_front_end_stage_camera_podium_and_live_transition() {
+    use crate::overlay::Rect;
+    use crate::pause_movie::{
+        DEFAULT_LIVE_PLAY_MAP_NAME, FRONT_END_MENU_MAP_NAME, FrontEndMenuAction, FrontEndPage,
+        MenuCameraPose, MenuStageLayout, MenuStandInSlot, VaultHunterClass,
+    };
+    use crate::play::ui_layer::WindowedUiLayer;
+    use ow_save::model::PlayerSaveGame;
+
+    let stage = MenuStageLayout {
+        camera: MenuCameraPose {
+            name: "CameraActor_2".to_string(),
+            location: [420.0, -180.0, 115.0],
+            rotation: Rotator::new(-250, 32768, 0),
+            fov_deg: 52.0,
+        },
+        primary_stand_in: MenuStandInSlot {
+            name: "PlayerStandIn_2".to_string(),
+            is_primary: true,
+            location: [280.0, -180.0, 35.0],
+            rotation: Rotator::new(0, 0, 0),
+        },
+        stand_ins: vec![MenuStandInSlot {
+            name: "PlayerStandIn_2".to_string(),
+            is_primary: true,
+            location: [280.0, -180.0, 35.0],
+            rotation: Rotator::new(0, 0, 0),
+        }],
+    };
+
+    // Case A: Menumap + Front-End Menu -> stage camera, podium avatar, no viewmodel, no outdoor
+    // encounters, and New Game triggers live transition to Sanctuary_P with chosen Vault Hunter.
+    let bridge_new = ActionBridge::default();
+    let mut sim_new = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_action_bridge(bridge_new.clone())
+        .with_map_name(FRONT_END_MENU_MAP_NAME)
+        .with_menu_stage(Some(stage.clone()))
+        .with_front_end_open(true, false, 1, None);
+    sim_new.maybe_seed_outdoor_encounters();
+    assert!(
+        sim_new.sanctuary_range.combatants().is_empty(),
+        "Menumap must never auto-spawn outdoor enemy encounters"
+    );
+
+    let snap_main = sim_new.step(&[], FRAME_60).unwrap();
+    assert!(!snap_main.finished);
+    assert!(snap_main.hide_viewmodel_for_scope, "Front-End menu must hide 1st-person viewmodel");
+    assert!(snap_main.scope_overlay.is_none());
+    assert!(!snap_main.hide_hip_crosshair);
+    let expected_podium = (
+        [280.0f32, -180.0, 35.0],
+        stage.primary_stand_in.rotation,
+    );
+    assert_eq!(snap_main.menu_podium_avatar, Some(expected_podium));
+    let (exp_loc, exp_rot, exp_fov) = stage.camera_for_front_end(
+        FrontEndPage::Main,
+        &sim_new.front_end_menu().podium_preview(),
+        snap_main.sim_time.as_secs_f64(),
+    );
+    let view_main = snap_main.view.expect("Menumap Front-End snapshot must carry view");
+    for axis in 0..3 {
+        assert!(
+            (f64::from(view_main.eye[axis]) - exp_loc[axis]).abs() < 1e-2,
+            "camera eye[{axis}] mismatch: got {}, want {}",
+            view_main.eye[axis],
+            exp_loc[axis]
+        );
+    }
+    assert_eq!(view_main.rotation, exp_rot);
+    assert!(
+        (f64::from(snap_main.effective_fov_deg.expect("stage fov")) - exp_fov).abs() < 1e-3
+    );
+
+    // Selecting Assassin on Character Select shifts camera into SelectCharacter hero framing.
+    sim_new.push_front_end_action(FrontEndMenuAction::OpenSelectCharacter);
+    sim_new.push_front_end_action(FrontEndMenuAction::SelectVaultHunter {
+        class: VaultHunterClass::Assassin,
+    });
+    let snap_char = sim_new.step(&[], FRAME_60).unwrap();
+    let (_, _, char_fov) = stage.camera_for_front_end(
+        FrontEndPage::SelectCharacter,
+        &sim_new.front_end_menu().podium_preview(),
+        snap_char.sim_time.as_secs_f64(),
+    );
+    assert!(
+        (f64::from(snap_char.effective_fov_deg.expect("char fov")) - char_fov).abs() < 1e-3
+    );
+
+    // StartNewGame from Menumap transitions to DEFAULT_LIVE_PLAY_MAP_NAME (Sanctuary_P) with carryover save.
+    sim_new.push_front_end_action(FrontEndMenuAction::StartNewGame {
+        class: VaultHunterClass::Assassin,
+    });
+    let snap_go = sim_new.step(&[], FRAME_60).unwrap();
+    assert!(snap_go.finished, "StartNewGame from Menumap must request transition quit");
+    let req = bridge_new
+        .take_map_transition()
+        .expect("StartNewGame from Menumap must publish MapTransitionRequest");
+    assert_eq!(req.target_map_name, DEFAULT_LIVE_PLAY_MAP_NAME);
+    assert!(!req.is_same_map);
+    let carryover = bridge_new
+        .take_session_save()
+        .expect("StartNewGame from Menumap must publish carryover PlayerSaveGame");
+    assert_eq!(carryover.world.last_map_name, DEFAULT_LIVE_PLAY_MAP_NAME);
+    assert!(
+        carryover.character.character_class.contains("Assassin"),
+        "expected Assassin class in carryover save, got {}",
+        carryover.character.character_class
+    );
+
+    // Case B: ContinueSession from Menumap restores saved last_map (non-Menumap) & carryover state.
+    let bridge_cont = ActionBridge::default();
+    let mut saved = PlayerSaveGame::default();
+    saved.character.level = 12;
+    saved.wallet.money = 4321;
+    saved.world.last_map_name = "SouthernShelf_P".to_string();
+    let mut sim_cont = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_action_bridge(bridge_cont.clone())
+        .with_map_name(FRONT_END_MENU_MAP_NAME)
+        .with_menu_stage(Some(stage))
+        .with_front_end_open(true, true, 2, Some("LV 12 Maya - SouthernShelf_P".to_string()))
+        .with_pending_continue_save(Some(saved));
+    sim_cont.push_front_end_action(FrontEndMenuAction::ContinueSession { save_slot: 2 });
+    let snap_cont = sim_cont.step(&[], FRAME_60).unwrap();
+    assert!(snap_cont.finished, "ContinueSession from Menumap must request transition quit");
+    let req_cont = bridge_cont
+        .take_map_transition()
+        .expect("ContinueSession from Menumap must publish MapTransitionRequest");
+    assert_eq!(req_cont.target_map_name, "SouthernShelf_P");
+    assert!(!req_cont.is_same_map);
+    let saved_out = bridge_cont
+        .take_session_save()
+        .expect("ContinueSession from Menumap must publish carryover PlayerSaveGame");
+    assert_eq!(saved_out.world.last_map_name, "SouthernShelf_P");
+    assert_eq!(saved_out.character.level, 12);
+    assert_eq!(saved_out.wallet.money, 4321);
+
+    // Case C: WindowedUiLayer tracks front_end_open flag & hip crosshair strip removes only center ticks.
+    let mut ui = WindowedUiLayer::new();
+    assert!(!ui.is_front_end_open());
+    ui.set_front_end_open(true);
+    assert!(ui.is_front_end_open());
+    ui.set_front_end_open(false);
+    assert!(!ui.is_front_end_open());
+
+    let mut rects = vec![
+        Rect::new(632.0, 359.0, 637.0, 361.0, [255, 255, 255, 255]),
+        Rect::new(643.0, 359.0, 648.0, 361.0, [255, 255, 255, 255]),
+        Rect::new(24.0, 660.0, 200.0, 680.0, [50, 204, 50, 255]),
+    ];
+    strip_center_hip_crosshair_rects(&mut rects, 1280, 720);
+    assert_eq!(rects.len(), 1, "only center hip-fire crosshair ticks should be stripped");
+    assert_eq!(rects[0].x0, 24.0);
+}
+
+#[test]
+fn we_int_scoped_ads_emits_scope_overlay_and_hides_viewmodel_and_crosshair() {
+    use crate::loadout::{GestaltParts, LoadoutSlot, PlayLoadout, WeaponFamily};
+    use crate::overlay::ScopeReticleStyle;
+    use crate::weapon::WeaponOpticKind;
+
+    let make_stats = |damage: f64, fire_interval: f64, clip_size: i32, reload_time: f64| {
+        let mut ws = WeaponStats::new(damage, fire_interval, Some(1.0), Some(3000.0));
+        ws.clip_size = Some(clip_size);
+        ws.initial_clip = Some(clip_size);
+        ws.initial_total_ammo = Some(200);
+        ws.reload_time = Some(reload_time);
+        ws
+    };
+
+    let mut sniper_slot = LoadoutSlot::new(
+        "Synth Scorching Sniper",
+        "Maliwan",
+        WeaponFamily::SniperRifle,
+        "Rare",
+        10,
+        make_stats(120.0, 0.8, 6, 2.2),
+        GestaltParts::default(),
+    );
+    sniper_slot.card_element = Some("fire".to_string());
+
+    let mut pistol_gestalt = GestaltParts::default();
+    pistol_gestalt.gestalt_fragments = vec!["Sight_None".to_string()];
+    let pistol_slot = LoadoutSlot::new(
+        "Synth Iron Pistol",
+        "Jakobs",
+        WeaponFamily::Pistol,
+        "Common",
+        10,
+        make_stats(40.0, 0.2, 8, 1.4),
+        pistol_gestalt,
+    );
+
+    let mut sim = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_loadout(PlayLoadout::new(vec![sniper_slot, pistol_slot]));
+
+    assert_eq!(sim.active_weapon_optic_kind(), WeaponOpticKind::MagnifyingScope);
+    assert_eq!(sim.ads_state().optic_kind(), WeaponOpticKind::MagnifyingScope);
+
+    // 1. Hip-fire: no scope overlay, viewmodel visible, hip crosshair visible.
+    let s_hip = sim.step(&[], FRAME_60).unwrap();
+    assert!(s_hip.scope_overlay.is_none());
+    assert!(!s_hip.hide_viewmodel_for_scope);
+    assert!(!s_hip.hide_hip_crosshair);
+
+    // 2. Aim Down Sights on scoped Maliwan SniperRifle: smoothly ramps scope_overlay, hides viewmodel & crosshair.
+    let ads_on = PlayActions {
+        ads_held: Some(true),
+        ..PlayActions::default()
+    };
+    let mut saw_ramping_alpha = false;
+    let mut last_snap = s_hip;
+    for _ in 0..16 {
+        last_snap = sim.step(&[HostCommand::PlayActions(ads_on)], FRAME_60).unwrap();
+        if let Some(ov) = last_snap.scope_overlay
+            && ov.alpha > 0.01
+            && ov.alpha < 0.99
+        {
+            saw_ramping_alpha = true;
+        }
+    }
+    assert!(saw_ramping_alpha, "scoped ADS must smoothly ramp scope_overlay.alpha before reaching 1.0");
+    let scope = last_snap
+        .scope_overlay
+        .expect("fully aimed MagnifyingScope must emit ScopeOverlayState");
+    assert!((scope.alpha - 1.0).abs() < 1e-4, "fully aimed scope alpha should reach 1.0, got {}", scope.alpha);
+    assert_eq!(scope.style, ScopeReticleStyle::MaliwanElemental);
+    assert!(scope.element_rgb.is_some(), "fire Maliwan sniper should populate scope element_rgb");
+    assert!(scope.zoom_magnification > 2.0, "sniper zoom magnification must exceed 2x, got {}", scope.zoom_magnification);
+    assert!(scope.ammo_ratio > 0.0 && scope.ammo_ratio <= 1.0);
+    assert!(last_snap.hide_viewmodel_for_scope, "fully scoped ADS must hide 1st-person viewmodel");
+    assert!(last_snap.hide_hip_crosshair, "scoped ADS must suppress hip-fire crosshair");
+
+    // 3. Switch to Slot 2 (iron-sight Jakobs Pistol) while aiming: NO scope overlay, viewmodel stays visible, hip crosshair stays hidden!
+    let swap_to_pistol = PlayActions {
+        slot_select: Some(2),
+        ads_held: Some(true),
+        ..PlayActions::default()
+    };
+    let mut pistol_snap = sim
+        .step(&[HostCommand::PlayActions(swap_to_pistol)], FRAME_60)
+        .unwrap();
+    for _ in 0..12 {
+        pistol_snap = sim.step(&[HostCommand::PlayActions(ads_on)], FRAME_60).unwrap();
+    }
+    assert_eq!(sim.active_weapon_optic_kind(), WeaponOpticKind::IronSights);
+    assert_eq!(sim.ads_state().optic_kind(), WeaponOpticKind::IronSights);
+    assert!(pistol_snap.scope_overlay.is_none(), "iron-sight weapon must NOT emit scope_overlay");
+    assert!(!pistol_snap.hide_viewmodel_for_scope, "iron-sight weapon must keep 1st-person viewmodel visible");
+    assert!(pistol_snap.hide_hip_crosshair, "iron-sight ADS must still suppress hip-fire crosshair");
+
+    // 4. Release ADS: restores hip-fire crosshair.
+    let ads_off = PlayActions {
+        ads_held: Some(false),
+        ..PlayActions::default()
+    };
+    let mut released_snap = pistol_snap;
+    for _ in 0..16 {
+        released_snap = sim.step(&[HostCommand::PlayActions(ads_off)], FRAME_60).unwrap();
+    }
+    assert!(released_snap.scope_overlay.is_none());
+    assert!(!released_snap.hide_viewmodel_for_scope);
+    assert!(!released_snap.hide_hip_crosshair);
+}
