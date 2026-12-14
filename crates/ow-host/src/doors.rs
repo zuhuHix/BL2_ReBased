@@ -1,16 +1,20 @@
-//! Owner: lane I1 (`lane/i1-sanctuary-doors`). Interactive Sanctuary door controller: discovers door
-//! `Engine.InterpActor` placements from a loaded [`Scene`], tracks animated open/close state with smoothstep
-//! easing, resolves player aim prompts within `PLAYER_INTERACTION_DISTANCE` (`350 uu`), emits per-frame GPU
-//! placement transform updates and collision source toggles, and surfaces audio cues for Track 2.
+//! Owner: lane I1 (`lane/i1-sanctuary-doors`) & lane STORY-B2 (`lane/story-b2-interactive-story-gates-switches`).
+//! Interactive door, story gate, switch, fuse box, story pickup, and cannon turret controller:
+//! - discovers door `Engine.InterpActor` placements from a loaded [`Scene`], tracks animated open/close state with
+//!   smoothstep easing, lockable story/barrier gates (`DoorLockState`), and tag-addressed Kismet/story door control;
+//! - resolves player aim prompts within `PLAYER_INTERACTION_DISTANCE` (`350 uu`), emits per-frame GPU placement
+//!   transform updates and collision source toggles, and surfaces audio cues for Track 2;
+//! - tracks interactive early-game story switches, destructible fuse boxes, quest pickups, and cannon turrets
+//!   (`StoryInteractablesState`) and links their events directly into [`DoorsState`].
 //!
 //! AI-assisted (Antigravity / Gemini 4 Neon). Decision:
 //! `docs/decisions/2026-12/2026-12-08-11-sanctuary-interactive-doors.md`.
 //!
 //! **UNVERIFIED host stand-in.** Door classification heuristics, swing/slide travel extents derived from local
-//! mesh bounds, travel duration (`0.85 s`), collision toggle threshold (`0.35`), and aim-cone tolerance are
-//! clean-room host stand-ins (the game drives doors through Kismet/Matinee `SeqAct_Interp` / `InterpTrackMove`
-//! tracks and `WillowInteractiveObject` links); every heuristic rule here remains **UNVERIFIED** in the running
-//! game.
+//! mesh bounds, travel duration (`0.85 s`), collision toggle threshold (`0.35`), aim-cone tolerances, and early-game
+//! seeded story interactable placements/stats are clean-room host stand-ins (the game drives doors and switches
+//! through Kismet/Matinee `SeqAct_Interp` / `InterpTrackMove` tracks and `WillowInteractiveObject` links); every
+//! heuristic rule and fallback placement here remains **UNVERIFIED** in the running game.
 
 use ow_assets::movement::collide::{CollisionWorld, Shape};
 use ow_assets::movement::geom::V3;
@@ -37,6 +41,12 @@ pub const DEFAULT_HINGE_OPEN_RAD: f32 = std::f32::consts::FRAC_PI_2;
 
 /// Minimum cosine between camera forward and vector to door bounds for cone fallback (~20 degrees; **UNVERIFIED**).
 const AIM_CONE_COS_MIN: f64 = 0.94;
+
+/// Minimum cosine between camera forward and vector to a story interactable for cone aim (~23 deg; **UNVERIFIED**).
+const STORY_INTERACT_AIM_CONE_COS_MIN: f64 = 0.92;
+
+/// Default spherical hit/aim radius (uu) for story switches, fuse boxes, pickups, and turrets (**UNVERIFIED**).
+const DEFAULT_STORY_HIT_RADIUS_UU: f32 = 42.0;
 
 /// Padding (uu) applied around door world AABBs during aim ray tests so thin door leaves are easy to target.
 const AIM_AABB_PAD: f64 = 10.0;
@@ -93,6 +103,74 @@ pub enum DoorAudioCue {
     Close,
 }
 
+/// Lock or barrier state gating player and script interaction on a [`Door`] (**UNVERIFIED** host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum DoorLockState {
+    /// Door can be opened and closed normally.
+    #[default]
+    Unlocked,
+    /// Door is locked by a story beat or Kismet trigger until unlocked remotely via [`DoorsState::unlock_by_tag`].
+    LockedByStory { reason: String },
+    /// Door is blocked by an energized barrier linked to a destructible fuse box (`fuse_box_id`) while `active`.
+    PoweredBarrier { fuse_box_id: String, active: bool },
+}
+
+impl DoorLockState {
+    /// True when this lock state currently blocks opening the door.
+    pub fn is_blocked(&self) -> bool {
+        match self {
+            DoorLockState::Unlocked => false,
+            DoorLockState::LockedByStory { .. } => true,
+            DoorLockState::PoweredBarrier { active, .. } => *active,
+        }
+    }
+
+    /// True when the door is currently free to open.
+    pub fn is_unlocked(&self) -> bool {
+        !self.is_blocked()
+    }
+
+    /// Human-readable reason while blocked, or `None` when unlocked.
+    pub fn lock_reason(&self) -> Option<&str> {
+        match self {
+            DoorLockState::Unlocked => None,
+            DoorLockState::LockedByStory { reason } => Some(reason.as_str()),
+            DoorLockState::PoweredBarrier { active: true, .. } => Some("Power Required"),
+            DoorLockState::PoweredBarrier { active: false, .. } => None,
+        }
+    }
+}
+
+/// Outcome of attempting to toggle a door, keeping locked refusal distinct from `Open` / `Close` audio cues
+/// without breaking existing exhaustive `DoorAudioCue` consumers.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DoorToggleOutcome {
+    /// Door started opening.
+    Opened,
+    /// Door started closing.
+    Closed,
+    /// Door refused to open because it is locked by story or blocked by an active powered barrier.
+    Locked,
+}
+
+impl DoorToggleOutcome {
+    /// Maps an open/close transition to its [`DoorAudioCue`], returning `None` when the door refused as locked.
+    pub fn audio_cue(self) -> Option<DoorAudioCue> {
+        match self {
+            DoorToggleOutcome::Opened => Some(DoorAudioCue::Open),
+            DoorToggleOutcome::Closed => Some(DoorAudioCue::Close),
+            DoorToggleOutcome::Locked => None,
+        }
+    }
+
+    /// True when the toggle was refused because the door is locked or barrier-blocked.
+    pub fn is_locked(self) -> bool {
+        matches!(self, DoorToggleOutcome::Locked)
+    }
+}
+
 /// Per-frame dynamic door update emitted across [`crate::sim::Snapshot`] to [`crate::render::SceneRenderer`]
 /// and [`ow_assets::movement::collide::CollisionWorld`].
 #[non_exhaustive]
@@ -125,9 +203,31 @@ pub struct Door {
     pub world_max: [f32; 3],
     pub rest_world_min: [f32; 3],
     pub rest_world_max: [f32; 3],
+    /// Lock or powered-barrier gating state (defaults to [`DoorLockState::Unlocked`]).
+    pub lock_state: DoorLockState,
+    /// Optional deterministic story/Kismet tag for remote unlock/open/close control (defaults to `None`).
+    pub story_tag: Option<String>,
 }
 
 impl Door {
+    /// True when this door is currently blocked by a story lock or active powered barrier.
+    pub fn is_locked(&self) -> bool {
+        self.lock_state.is_blocked()
+    }
+
+    /// Builder helper setting [`Self::lock_state`].
+    pub fn with_lock_state(mut self, lock_state: DoorLockState) -> Self {
+        self.lock_state = lock_state;
+        self
+    }
+
+    /// Builder helper setting [`Self::story_tag`].
+    pub fn with_story_tag(mut self, tag: impl Into<String>) -> Self {
+        let tag = tag.into();
+        self.story_tag = if tag.trim().is_empty() { None } else { Some(tag) };
+        self
+    }
+
     /// Evaluates the door's world affine transform at normalized eased progress `eased` in `0.0..=1.0`.
     pub fn affine_at(&self, eased: f32) -> Affine {
         let t = f64::from(eased.clamp(0.0, 1.0));
@@ -161,10 +261,25 @@ impl Door {
 
     /// Interaction prompt shown when the player aims at this door.
     pub fn prompt_text(&self) -> String {
-        if self.phase.is_open_or_opening() {
-            format!("[E] Close {}", self.display_name)
-        } else {
-            format!("[E] Open {}", self.display_name)
+        match &self.lock_state {
+            DoorLockState::LockedByStory { reason } => {
+                let trimmed = reason.trim();
+                if trimmed.is_empty() {
+                    "[LOCKED]".to_string()
+                } else {
+                    format!("[LOCKED] {trimmed}")
+                }
+            }
+            DoorLockState::PoweredBarrier { active: true, .. } => {
+                "[LOCKED] Power Required".to_string()
+            }
+            DoorLockState::Unlocked | DoorLockState::PoweredBarrier { active: false, .. } => {
+                if self.phase.is_open_or_opening() {
+                    format!("[E] Close {}", self.display_name)
+                } else {
+                    format!("[E] Open {}", self.display_name)
+                }
+            }
         }
     }
 
@@ -224,6 +339,20 @@ impl DoorsState {
 
     pub fn doors(&self) -> &[Door] {
         &self.doors
+    }
+
+    pub fn doors_mut(&mut self) -> &mut [Door] {
+        &mut self.doors
+    }
+
+    /// Looks up the first door matching `tag` (ASCII case-insensitive).
+    pub fn door_by_tag(&self, tag: &str) -> Option<&Door> {
+        if tag.trim().is_empty() {
+            return None;
+        }
+        self.doors
+            .iter()
+            .find(|d| d.story_tag.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(tag)))
     }
 
     pub fn aimed_index(&self) -> Option<usize> {
@@ -329,29 +458,158 @@ impl DoorsState {
         self.active_prompt.clone()
     }
 
-    /// Toggles the currently aimed door between opening and closing, returning the audio cue if a door toggled.
-    pub fn toggle_aimed(&mut self) -> Option<DoorAudioCue> {
+    /// Attempts to toggle the currently aimed door, keeping [`DoorToggleOutcome::Locked`] distinct from open/close.
+    pub fn try_toggle_aimed(&mut self) -> Option<DoorToggleOutcome> {
         let idx = self.aimed?;
-        self.toggle_index(idx)
+        self.try_toggle_index(idx)
     }
 
-    /// Toggles door `idx` between opening and closing, returning the audio cue emitted.
-    pub fn toggle_index(&mut self, idx: usize) -> Option<DoorAudioCue> {
+    /// Attempts to toggle door `idx`, refusing to open when locked or blocked by an active powered barrier.
+    pub fn try_toggle_index(&mut self, idx: usize) -> Option<DoorToggleOutcome> {
         let door = self.doors.get_mut(idx)?;
-        let cue = match door.phase {
+        if door.is_locked() {
+            if self.aimed == Some(idx) {
+                self.active_prompt = Some(door.prompt_text());
+            }
+            return Some(DoorToggleOutcome::Locked);
+        }
+        let outcome = match door.phase {
             DoorPhase::Closed | DoorPhase::Closing(_) => {
                 door.phase = DoorPhase::Opening(door.progress);
-                DoorAudioCue::Open
+                DoorToggleOutcome::Opened
             }
             DoorPhase::Open | DoorPhase::Opening(_) => {
                 door.phase = DoorPhase::Closing(door.progress);
-                DoorAudioCue::Close
+                DoorToggleOutcome::Closed
             }
         };
         if self.aimed == Some(idx) {
             self.active_prompt = Some(door.prompt_text());
         }
-        Some(cue)
+        Some(outcome)
+    }
+
+    /// Toggles the currently aimed door between opening and closing, returning the audio cue if a door toggled.
+    /// Locked or barrier-blocked doors refuse to open and return `None`.
+    pub fn toggle_aimed(&mut self) -> Option<DoorAudioCue> {
+        self.try_toggle_aimed().and_then(DoorToggleOutcome::audio_cue)
+    }
+
+    /// Toggles door `idx` between opening and closing, returning the audio cue emitted.
+    /// Locked or barrier-blocked doors refuse to open and return `None`.
+    pub fn toggle_index(&mut self, idx: usize) -> Option<DoorAudioCue> {
+        self.try_toggle_index(idx).and_then(DoorToggleOutcome::audio_cue)
+    }
+
+    /// Unlocks all doors matching `tag` (ASCII case-insensitive), returning how many blocked doors were unlocked.
+    pub fn unlock_by_tag(&mut self, tag: &str) -> usize {
+        if tag.trim().is_empty() {
+            return 0;
+        }
+        let mut unlocked = 0usize;
+        for door in &mut self.doors {
+            if door.story_tag.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(tag)) {
+                match &mut door.lock_state {
+                    DoorLockState::LockedByStory { .. } => {
+                        door.lock_state = DoorLockState::Unlocked;
+                        unlocked += 1;
+                    }
+                    DoorLockState::PoweredBarrier { active, .. } => {
+                        if *active {
+                            *active = false;
+                            unlocked += 1;
+                        }
+                    }
+                    DoorLockState::Unlocked => {}
+                }
+            }
+        }
+        if unlocked > 0 {
+            self.refresh_aimed_prompt();
+        }
+        unlocked
+    }
+
+    /// Applies `lock_state` to all doors matching `tag` (ASCII case-insensitive), returning how many doors matched.
+    pub fn lock_by_tag(&mut self, tag: &str, lock_state: DoorLockState) -> usize {
+        if tag.trim().is_empty() {
+            return 0;
+        }
+        let mut matched = 0usize;
+        for door in &mut self.doors {
+            if door.story_tag.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(tag)) {
+                door.lock_state = lock_state.clone();
+                matched += 1;
+            }
+        }
+        if matched > 0 {
+            self.refresh_aimed_prompt();
+        }
+        matched
+    }
+
+    /// Disables all active [`DoorLockState::PoweredBarrier`] gates linked to `fuse_box_id` (ASCII case-insensitive),
+    /// returning how many barriers were powered down.
+    pub fn disable_barrier_by_fuse_box(&mut self, fuse_box_id: &str) -> usize {
+        if fuse_box_id.trim().is_empty() {
+            return 0;
+        }
+        let mut disabled = 0usize;
+        for door in &mut self.doors {
+            if let DoorLockState::PoweredBarrier {
+                fuse_box_id: id,
+                active,
+            } = &mut door.lock_state
+                && *active
+                && id.eq_ignore_ascii_case(fuse_box_id)
+            {
+                *active = false;
+                disabled += 1;
+            }
+        }
+        if disabled > 0 {
+            self.refresh_aimed_prompt();
+        }
+        disabled
+    }
+
+    /// Remotely opens or closes all doors matching `tag` (ASCII case-insensitive) for Kismet/story scripts.
+    /// Opening respects lock state (locked doors remain closed until unlocked via [`Self::unlock_by_tag`]);
+    /// closing is always allowed. Returns every audio cue emitted by state transitions.
+    pub fn set_open_by_tag(&mut self, tag: &str, open: bool) -> Vec<DoorAudioCue> {
+        if tag.trim().is_empty() {
+            return Vec::new();
+        }
+        let mut cues = Vec::new();
+        for door in &mut self.doors {
+            if !door.story_tag.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(tag)) {
+                continue;
+            }
+            if open {
+                if door.is_locked() {
+                    continue;
+                }
+                if matches!(door.phase, DoorPhase::Closed | DoorPhase::Closing(_)) {
+                    door.phase = DoorPhase::Opening(door.progress);
+                    cues.push(DoorAudioCue::Open);
+                }
+            } else if matches!(door.phase, DoorPhase::Open | DoorPhase::Opening(_)) {
+                door.phase = DoorPhase::Closing(door.progress);
+                cues.push(DoorAudioCue::Close);
+            }
+        }
+        if !cues.is_empty() {
+            self.refresh_aimed_prompt();
+        }
+        cues
+    }
+
+    fn refresh_aimed_prompt(&mut self) {
+        if let Some(idx) = self.aimed
+            && let Some(door) = self.doors.get(idx)
+        {
+            self.active_prompt = Some(door.prompt_text());
+        }
     }
 
     /// Advances all animating doors by `dt` seconds and resolves collision toggling safely against the player's
@@ -537,6 +795,8 @@ fn build_door(
         world_max: rest_world_max,
         rest_world_min,
         rest_world_max,
+        lock_state: DoorLockState::Unlocked,
+        story_tag: None,
     })
 }
 
@@ -818,16 +1078,1412 @@ fn player_overlaps_aabb(player_location: V3, shape: &Shape, lo: [f32; 3], hi: [f
     true
 }
 
-// `DoorTransformUpdate` and `DoorAudioCue` cross the `Send` snapshot boundary (decision D18).
+// =============================================================================================================
+// Story switches, destructible fuse boxes, quest pickups, and cannon turrets (lane STORY-B2, UNVERIFIED stand-in)
+// =============================================================================================================
+
+/// Category of an interactive early-game story prop tracked by [`StoryInteractablesState`]
+/// (**UNVERIFIED** host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoryInteractableKind {
+    /// Lever, breaker, or power switch operated with `[E]` to toggle power and unlock a linked gate.
+    PowerSwitch,
+    /// Shootable or meleeable electrical fuse box (e.g., Liar's Berg electric barrier lock) destroyed by weapon damage.
+    DestructibleFuseBox,
+    /// One-shot `[E]` story quest object (e.g., Claptrap's Eye, Gun Cabinet, Power Core).
+    StoryPickupObject,
+    /// Interactive or hostile destructible cannon turret (e.g., Boom Bewm's Big Bertha or shipyard breach cannon).
+    CannonTurret,
+}
+
+/// Lifecycle state of a [`StoryInteractable`] (**UNVERIFIED** host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StoryInteractableState {
+    /// Available for `[E]` use (`PowerSwitch` unflipped or `StoryPickupObject` uncollected).
+    Ready,
+    /// Operated via `[E]` (`PowerSwitch` flipped on).
+    Activated,
+    /// Undamaged destructible (`DestructibleFuseBox` or `CannonTurret` with `health > 0`).
+    Intact,
+    /// One-shot story pickup already collected (idempotent: cannot be collected a second time).
+    Collected,
+    /// Destructible fuse box or cannon turret reduced to `0` HP.
+    Destroyed,
+}
+
+/// Firing-arc and cooldown configuration for a [`StoryInteractableKind::CannonTurret`] (**UNVERIFIED** host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TurretState {
+    /// Turret horizontal facing yaw in degrees (`0.0` = `+X`, `90.0` = `+Y`).
+    pub facing_yaw_deg: f32,
+    /// Total horizontal fire arc in degrees (clamped to `0.0..=360.0`; half-arc on each side of `facing_yaw_deg`).
+    pub fire_arc_deg: f32,
+    /// Maximum engagement distance in uu.
+    pub fire_range_uu: f32,
+    /// Minimum seconds between consecutive shots.
+    pub fire_interval_s: f32,
+    /// Remaining cooldown seconds before the turret can fire again.
+    pub cooldown_remaining_s: f32,
+    /// True when the player can operate the turret with `[E]` (e.g., shipyard cannon); false for hostile turrets.
+    pub player_operable: bool,
+}
+
+impl TurretState {
+    /// Creates a new turret state ready to fire (`cooldown_remaining_s == 0.0`).
+    pub fn new(
+        facing_yaw_deg: f32,
+        fire_arc_deg: f32,
+        fire_range_uu: f32,
+        fire_interval_s: f32,
+        player_operable: bool,
+    ) -> Self {
+        Self {
+            facing_yaw_deg: if facing_yaw_deg.is_finite() { facing_yaw_deg } else { 0.0 },
+            fire_arc_deg: if fire_arc_deg.is_finite() {
+                fire_arc_deg.clamp(0.0, 360.0)
+            } else {
+                90.0
+            },
+            fire_range_uu: if fire_range_uu.is_finite() && fire_range_uu > 0.0 {
+                fire_range_uu
+            } else {
+                1200.0
+            },
+            fire_interval_s: if fire_interval_s.is_finite() && fire_interval_s >= 0.0 {
+                fire_interval_s
+            } else {
+                2.5
+            },
+            cooldown_remaining_s: 0.0,
+            player_operable,
+        }
+    }
+}
+
+/// One interactive story switch, destructible fuse box, quest pickup, or cannon turret (**UNVERIFIED** host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoryInteractable {
+    pub id: String,
+    pub display_name: String,
+    pub prompt_override: Option<String>,
+    pub kind: StoryInteractableKind,
+    pub state: StoryInteractableState,
+    pub position_uu: [f32; 3],
+    pub hit_radius_uu: f32,
+    pub health: f32,
+    pub max_health: f32,
+    pub target_door_tag: Option<String>,
+    pub auto_open_door: bool,
+    pub item_tag: Option<String>,
+    pub repeatable: bool,
+    pub turret: Option<TurretState>,
+}
+
+impl StoryInteractable {
+    /// Creates a `[E]`-operable [`StoryInteractableKind::PowerSwitch`] starting in [`StoryInteractableState::Ready`].
+    pub fn power_switch(
+        id: impl Into<String>,
+        display_name: impl Into<String>,
+        position_uu: [f32; 3],
+        target_door_tag: Option<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            display_name: display_name.into(),
+            prompt_override: None,
+            kind: StoryInteractableKind::PowerSwitch,
+            state: StoryInteractableState::Ready,
+            position_uu,
+            hit_radius_uu: DEFAULT_STORY_HIT_RADIUS_UU,
+            health: 0.0,
+            max_health: 0.0,
+            target_door_tag,
+            auto_open_door: false,
+            item_tag: None,
+            repeatable: false,
+            turret: None,
+        }
+    }
+
+    /// Creates a weapon-damageable [`StoryInteractableKind::DestructibleFuseBox`] starting in
+    /// [`StoryInteractableState::Intact`].
+    pub fn destructible_fuse_box(
+        id: impl Into<String>,
+        display_name: impl Into<String>,
+        position_uu: [f32; 3],
+        max_health: f32,
+        target_door_tag: Option<String>,
+    ) -> Self {
+        let hp = if max_health.is_finite() && max_health > 0.0 {
+            max_health
+        } else {
+            100.0
+        };
+        Self {
+            id: id.into(),
+            display_name: display_name.into(),
+            prompt_override: None,
+            kind: StoryInteractableKind::DestructibleFuseBox,
+            state: StoryInteractableState::Intact,
+            position_uu,
+            hit_radius_uu: DEFAULT_STORY_HIT_RADIUS_UU,
+            health: hp,
+            max_health: hp,
+            target_door_tag,
+            auto_open_door: false,
+            item_tag: None,
+            repeatable: false,
+            turret: None,
+        }
+    }
+
+    /// Creates a one-shot `[E]` [`StoryInteractableKind::StoryPickupObject`] starting in
+    /// [`StoryInteractableState::Ready`].
+    pub fn story_pickup(
+        id: impl Into<String>,
+        display_name: impl Into<String>,
+        position_uu: [f32; 3],
+        item_tag: Option<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            display_name: display_name.into(),
+            prompt_override: None,
+            kind: StoryInteractableKind::StoryPickupObject,
+            state: StoryInteractableState::Ready,
+            position_uu,
+            hit_radius_uu: DEFAULT_STORY_HIT_RADIUS_UU,
+            health: 0.0,
+            max_health: 0.0,
+            target_door_tag: None,
+            auto_open_door: false,
+            item_tag,
+            repeatable: false,
+            turret: None,
+        }
+    }
+
+    /// Creates a destructible (and optionally player-operable) [`StoryInteractableKind::CannonTurret`]
+    /// starting in [`StoryInteractableState::Intact`].
+    pub fn cannon_turret(
+        id: impl Into<String>,
+        display_name: impl Into<String>,
+        position_uu: [f32; 3],
+        max_health: f32,
+        turret: TurretState,
+    ) -> Self {
+        let hp = if max_health.is_finite() && max_health > 0.0 {
+            max_health
+        } else {
+            400.0
+        };
+        Self {
+            id: id.into(),
+            display_name: display_name.into(),
+            prompt_override: None,
+            kind: StoryInteractableKind::CannonTurret,
+            state: StoryInteractableState::Intact,
+            position_uu,
+            hit_radius_uu: 64.0,
+            health: hp,
+            max_health: hp,
+            target_door_tag: None,
+            auto_open_door: false,
+            item_tag: None,
+            repeatable: false,
+            turret: Some(turret),
+        }
+    }
+
+    pub fn with_prompt(mut self, prompt: impl Into<String>) -> Self {
+        let prompt = prompt.into();
+        self.prompt_override = if prompt.trim().is_empty() { None } else { Some(prompt) };
+        self
+    }
+
+    pub fn with_target_door_tag(mut self, tag: impl Into<String>) -> Self {
+        let tag = tag.into();
+        self.target_door_tag = if tag.trim().is_empty() { None } else { Some(tag) };
+        self
+    }
+
+    pub fn with_auto_open_door(mut self, auto_open: bool) -> Self {
+        self.auto_open_door = auto_open;
+        self
+    }
+
+    pub fn with_hit_radius(mut self, radius_uu: f32) -> Self {
+        if radius_uu.is_finite() && radius_uu > 0.0 {
+            self.hit_radius_uu = radius_uu;
+        }
+        self
+    }
+
+    pub fn with_repeatable(mut self, repeatable: bool) -> Self {
+        self.repeatable = repeatable;
+        self
+    }
+
+    /// True when the player can currently press `[E]` on this object.
+    pub fn is_use_interactable(&self) -> bool {
+        match self.kind {
+            StoryInteractableKind::PowerSwitch => {
+                self.state == StoryInteractableState::Ready
+                    || (self.repeatable && self.state == StoryInteractableState::Activated)
+            }
+            StoryInteractableKind::StoryPickupObject => self.state == StoryInteractableState::Ready,
+            StoryInteractableKind::CannonTurret => {
+                self.state == StoryInteractableState::Intact
+                    && self.turret.is_some_and(|t| {
+                        t.player_operable
+                            && t.cooldown_remaining_s.is_finite()
+                            && t.cooldown_remaining_s <= 0.0
+                    })
+            }
+            StoryInteractableKind::DestructibleFuseBox => false,
+        }
+    }
+
+    /// True when this object can currently take weapon or melee damage.
+    pub fn is_destructible_intact(&self) -> bool {
+        matches!(
+            self.kind,
+            StoryInteractableKind::DestructibleFuseBox | StoryInteractableKind::CannonTurret
+        ) && self.state == StoryInteractableState::Intact
+            && self.health.is_finite()
+            && self.health > 0.0
+    }
+
+    /// Authentic `[E]` interaction prompt shown when aimed, or `None` when not currently usable.
+    pub fn prompt_text(&self) -> Option<String> {
+        if !self.is_use_interactable() {
+            return None;
+        }
+        if let Some(custom) = &self.prompt_override {
+            return Some(custom.clone());
+        }
+        match self.kind {
+            StoryInteractableKind::PowerSwitch => Some(format!("[E] Flip {}", self.display_name)),
+            StoryInteractableKind::StoryPickupObject => {
+                Some(format!("[E] Pick Up {}", self.display_name))
+            }
+            StoryInteractableKind::CannonTurret => Some(format!("[E] Fire {}", self.display_name)),
+            StoryInteractableKind::DestructibleFuseBox => None,
+        }
+    }
+
+    /// True when this intact turret is off cooldown and `target_pos` lies within its range and horizontal fire arc.
+    pub fn turret_can_fire_at(&self, target_pos: [f32; 3]) -> bool {
+        if self.kind != StoryInteractableKind::CannonTurret
+            || self.state != StoryInteractableState::Intact
+        {
+            return false;
+        }
+        let Some(turret) = self.turret else {
+            return false;
+        };
+        if !turret.cooldown_remaining_s.is_finite()
+            || turret.cooldown_remaining_s > 0.0
+            || !turret.fire_range_uu.is_finite()
+            || turret.fire_range_uu <= 0.0
+            || !turret.fire_arc_deg.is_finite()
+            || turret.fire_arc_deg <= 0.0
+            || !turret.facing_yaw_deg.is_finite()
+            || !self.position_uu.iter().all(|c| c.is_finite())
+            || !target_pos.iter().all(|c| c.is_finite())
+        {
+            return false;
+        }
+        let dx = f64::from(target_pos[0]) - f64::from(self.position_uu[0]);
+        let dy = f64::from(target_pos[1]) - f64::from(self.position_uu[1]);
+        let dz = f64::from(target_pos[2]) - f64::from(self.position_uu[2]);
+        let dist_sq = dx * dx + dy * dy + dz * dz;
+        let max_range = f64::from(turret.fire_range_uu);
+        if !dist_sq.is_finite() || dist_sq <= 1e-6 || dist_sq > max_range * max_range {
+            return false;
+        }
+        let arc = f64::from(turret.fire_arc_deg.clamp(0.0, 360.0));
+        if arc >= 360.0 {
+            return true;
+        }
+        let horiz_sq = dx * dx + dy * dy;
+        if horiz_sq <= 1e-9 {
+            return true;
+        }
+        let horiz_len = sqrt_f64(horiz_sq);
+        let yaw_rad = f64::from(turret.facing_yaw_deg) * (std::f64::consts::PI / 180.0);
+        let fwd_x = cos_f64(yaw_rad);
+        let fwd_y = sin_f64(yaw_rad);
+        let cos_angle = (dx * fwd_x + dy * fwd_y) / horiz_len;
+        let min_cos = cos_f64((arc * 0.5) * (std::f64::consts::PI / 180.0));
+        cos_angle >= min_cos
+    }
+}
+
+/// Typed event emitted when a [`StoryInteractable`] is activated, destroyed, collected, or fired.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub enum StoryInteractEvent {
+    /// A `PowerSwitch` was flipped via `[E]`.
+    Activated {
+        id: String,
+        kind: StoryInteractableKind,
+        target_door_tag: Option<String>,
+        auto_open_door: bool,
+    },
+    /// A `DestructibleFuseBox` or `CannonTurret` reached `0` HP.
+    Destroyed {
+        id: String,
+        kind: StoryInteractableKind,
+        target_door_tag: Option<String>,
+        auto_open_door: bool,
+    },
+    /// A `StoryPickupObject` was collected via `[E]`.
+    Collected {
+        id: String,
+        item_tag: Option<String>,
+        target_door_tag: Option<String>,
+    },
+    /// A `CannonTurret` fired a shot (via `[E]` operation or hostile fire-arc step).
+    TurretFired {
+        id: String,
+        origin: [f32; 3],
+        target_door_tag: Option<String>,
+    },
+}
+
+/// Controller for interactive early-game story switches, fuse boxes, quest pickups, and cannon turrets
+/// (**UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, Default)]
+pub struct StoryInteractablesState {
+    items: Vec<StoryInteractable>,
+    aimed: Option<usize>,
+    active_prompt: Option<String>,
+}
+
+impl StoryInteractablesState {
+    /// Empty controller (zero story interactables).
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Constructs a controller from caller-provided story interactables.
+    pub fn from_items(items: Vec<StoryInteractable>) -> Self {
+        Self {
+            items,
+            aimed: None,
+            active_prompt: None,
+        }
+    }
+
+    pub fn push(&mut self, item: StoryInteractable) {
+        self.items.push(item);
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn items(&self) -> &[StoryInteractable] {
+        &self.items
+    }
+
+    pub fn items_mut(&mut self) -> &mut [StoryInteractable] {
+        &mut self.items
+    }
+
+    /// Looks up an interactable by `id` (ASCII case-insensitive).
+    pub fn get_by_id(&self, id: &str) -> Option<&StoryInteractable> {
+        if id.trim().is_empty() {
+            return None;
+        }
+        self.items.iter().find(|it| it.id.eq_ignore_ascii_case(id))
+    }
+
+    pub fn aimed_index(&self) -> Option<usize> {
+        self.aimed
+    }
+
+    pub fn aimed_item(&self) -> Option<&StoryInteractable> {
+        self.aimed.and_then(|idx| self.items.get(idx))
+    }
+
+    pub fn active_prompt(&self) -> Option<&str> {
+        self.active_prompt.as_deref()
+    }
+
+    /// Finds the closest aimed `[E]`-usable story switch, pickup, or player-operable turret within `max_dist_uu`
+    /// using ray-sphere hit preference plus a forward view-cone fallback, and returns its prompt string.
+    pub fn update_aim(&mut self, eye: V3, rotation: Rotator, max_dist_uu: f64) -> Option<String> {
+        if self.items.is_empty()
+            || !eye.iter().all(|c| c.is_finite())
+            || !max_dist_uu.is_finite()
+            || max_dist_uu <= 0.0
+        {
+            self.aimed = None;
+            self.active_prompt = None;
+            return None;
+        }
+
+        let [fwd, _, _] = rotator_axes(rotation);
+        let mut best_ray: Option<(f64, usize)> = None;
+        let mut best_cone: Option<(f64, usize)> = None;
+
+        for (idx, item) in self.items.iter().enumerate() {
+            if !item.is_use_interactable() || !item.position_uu.iter().all(|c| c.is_finite()) {
+                continue;
+            }
+            let center = [
+                f64::from(item.position_uu[0]),
+                f64::from(item.position_uu[1]),
+                f64::from(item.position_uu[2]),
+            ];
+            let radius = if item.hit_radius_uu.is_finite() && item.hit_radius_uu > 0.0 {
+                f64::from(item.hit_radius_uu).max(12.0)
+            } else {
+                f64::from(DEFAULT_STORY_HIT_RADIUS_UU)
+            };
+
+            if let Some(dist) = ray_sphere_distance(eye, fwd, center, radius, max_dist_uu) {
+                let inside_ok = if dist <= 1e-4 {
+                    let dx = center[0] - eye[0];
+                    let dy = center[1] - eye[1];
+                    let dz = center[2] - eye[2];
+                    let len_sq = dx * dx + dy * dy + dz * dz;
+                    len_sq <= 1e-6 || (dx * fwd[0] + dy * fwd[1] + dz * fwd[2]) / sqrt_f64(len_sq) > 0.25
+                } else {
+                    true
+                };
+                if inside_ok && best_ray.is_none_or(|(best_d, _)| dist < best_d) {
+                    best_ray = Some((dist, idx));
+                    continue;
+                }
+            }
+
+            let dx = center[0] - eye[0];
+            let dy = center[1] - eye[1];
+            let dz = center[2] - eye[2];
+            let dist_sq = dx * dx + dy * dy + dz * dz;
+            if dist_sq <= max_dist_uu * max_dist_uu && dist_sq > 1e-6 {
+                let dist = sqrt_f64(dist_sq);
+                let cos_angle = (dx * fwd[0] + dy * fwd[1] + dz * fwd[2]) / dist;
+                if cos_angle >= STORY_INTERACT_AIM_CONE_COS_MIN
+                    && best_cone.is_none_or(|(best_d, _)| dist < best_d)
+                {
+                    best_cone = Some((dist, idx));
+                }
+            }
+        }
+
+        let winner = best_ray.or(best_cone).map(|(_, idx)| idx);
+        self.aimed = winner;
+        self.active_prompt = winner.and_then(|idx| self.items[idx].prompt_text());
+        self.active_prompt.clone()
+    }
+
+    /// Consumes a `[E]` interaction on the currently aimed story interactable, returning its emitted event.
+    pub fn interact_aimed(&mut self) -> Option<StoryInteractEvent> {
+        let idx = self.aimed?;
+        self.interact_index(idx)
+    }
+
+    /// Consumes a `[E]` interaction on the interactable matching `id` (ASCII case-insensitive).
+    pub fn interact_by_id(&mut self, id: &str) -> Option<StoryInteractEvent> {
+        if id.trim().is_empty() {
+            return None;
+        }
+        let idx = self.items.iter().position(|it| it.id.eq_ignore_ascii_case(id))?;
+        self.interact_index(idx)
+    }
+
+    /// Convenience helper: consumes `[E]` on the currently aimed interactable and immediately applies any
+    /// resulting unlock/open transitions to `doors`.
+    pub fn interact_aimed_with_doors(
+        &mut self,
+        doors: &mut DoorsState,
+    ) -> Option<(StoryInteractEvent, Vec<DoorAudioCue>)> {
+        let event = self.interact_aimed()?;
+        let cues = apply_events_to_doors(std::slice::from_ref(&event), doors);
+        Some((event, cues))
+    }
+
+    fn interact_index(&mut self, idx: usize) -> Option<StoryInteractEvent> {
+        let item = self.items.get_mut(idx)?;
+        if !item.is_use_interactable() {
+            if self.aimed == Some(idx) {
+                self.aimed = None;
+                self.active_prompt = None;
+            }
+            return None;
+        }
+
+        let event = match item.kind {
+            StoryInteractableKind::PowerSwitch => {
+                if item.state == StoryInteractableState::Ready {
+                    item.state = StoryInteractableState::Activated;
+                } else if item.repeatable {
+                    item.state = StoryInteractableState::Ready;
+                }
+                StoryInteractEvent::Activated {
+                    id: item.id.clone(),
+                    kind: item.kind,
+                    target_door_tag: item.target_door_tag.clone(),
+                    auto_open_door: item.auto_open_door,
+                }
+            }
+            StoryInteractableKind::StoryPickupObject => {
+                item.state = StoryInteractableState::Collected;
+                StoryInteractEvent::Collected {
+                    id: item.id.clone(),
+                    item_tag: item.item_tag.clone(),
+                    target_door_tag: item.target_door_tag.clone(),
+                }
+            }
+            StoryInteractableKind::CannonTurret => {
+                if let Some(turret) = &mut item.turret {
+                    turret.cooldown_remaining_s = turret.fire_interval_s.max(0.0);
+                }
+                StoryInteractEvent::TurretFired {
+                    id: item.id.clone(),
+                    origin: item.position_uu,
+                    target_door_tag: item.target_door_tag.clone(),
+                }
+            }
+            StoryInteractableKind::DestructibleFuseBox => return None,
+        };
+
+        if self.aimed == Some(idx) {
+            if let Some(prompt) = item.prompt_text() {
+                self.active_prompt = Some(prompt);
+            } else {
+                self.aimed = None;
+                self.active_prompt = None;
+            }
+        }
+        Some(event)
+    }
+
+    /// Applies direct weapon or melee damage to the destructible interactable matching `id` (ASCII case-insensitive).
+    /// Rejects non-finite, zero, or negative `damage`. Emits [`StoryInteractEvent::Destroyed`] when health reaches `0`.
+    pub fn apply_damage(&mut self, id: &str, damage: f32) -> Option<StoryInteractEvent> {
+        if id.trim().is_empty() || !damage.is_finite() || damage <= 0.0 {
+            return None;
+        }
+        let idx = self.items.iter().position(|it| it.id.eq_ignore_ascii_case(id))?;
+        let event = Self::damage_item(&mut self.items[idx], damage);
+        if event.is_some() && self.aimed == Some(idx) {
+            self.aimed = None;
+            self.active_prompt = None;
+        }
+        event
+    }
+
+    /// Applies projectile or splash hit damage at `hit_pos` within `radius_uu` (plus each target's `hit_radius_uu`)
+    /// to intact [`StoryInteractableKind::DestructibleFuseBox`] and [`StoryInteractableKind::CannonTurret`] props.
+    /// Rejects non-finite coordinates, negative radii, and non-finite or non-positive damage.
+    pub fn apply_projectile_hit(
+        &mut self,
+        hit_pos: [f32; 3],
+        radius_uu: f32,
+        damage: f32,
+    ) -> Vec<StoryInteractEvent> {
+        if !hit_pos.iter().all(|c| c.is_finite())
+            || !radius_uu.is_finite()
+            || radius_uu < 0.0
+            || !damage.is_finite()
+            || damage <= 0.0
+        {
+            return Vec::new();
+        }
+        let mut events = Vec::new();
+        let mut clear_aim = false;
+        for (idx, item) in self.items.iter_mut().enumerate() {
+            if !item.is_destructible_intact() || !item.position_uu.iter().all(|c| c.is_finite()) {
+                continue;
+            }
+            let item_r = if item.hit_radius_uu.is_finite() && item.hit_radius_uu > 0.0 {
+                f64::from(item.hit_radius_uu)
+            } else {
+                0.0
+            };
+            let eff_r = f64::from(radius_uu) + item_r;
+            let dx = f64::from(hit_pos[0]) - f64::from(item.position_uu[0]);
+            let dy = f64::from(hit_pos[1]) - f64::from(item.position_uu[1]);
+            let dz = f64::from(hit_pos[2]) - f64::from(item.position_uu[2]);
+            let dist_sq = dx * dx + dy * dy + dz * dz;
+            if dist_sq.is_finite()
+                && dist_sq <= eff_r * eff_r
+                && let Some(ev) = Self::damage_item(item, damage)
+            {
+                if self.aimed == Some(idx) {
+                    clear_aim = true;
+                }
+                events.push(ev);
+            }
+        }
+        if clear_aim {
+            self.aimed = None;
+            self.active_prompt = None;
+        }
+        events
+    }
+
+    fn damage_item(item: &mut StoryInteractable, damage: f32) -> Option<StoryInteractEvent> {
+        if !item.is_destructible_intact() || !damage.is_finite() || damage <= 0.0 {
+            return None;
+        }
+        item.health = (item.health - damage).max(0.0);
+        if item.health <= 0.0 {
+            item.state = StoryInteractableState::Destroyed;
+            Some(StoryInteractEvent::Destroyed {
+                id: item.id.clone(),
+                kind: item.kind,
+                target_door_tag: item.target_door_tag.clone(),
+                auto_open_door: item.auto_open_door,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Advances all intact [`StoryInteractableKind::CannonTurret`] cooldowns by `dt` seconds and fires hostile
+    /// turrets whose arc and range cover `hostile_target`.
+    pub fn step_turrets(
+        &mut self,
+        dt: f32,
+        hostile_target: Option<[f32; 3]>,
+    ) -> Vec<StoryInteractEvent> {
+        if self.items.is_empty() || !dt.is_finite() || dt <= 0.0 {
+            return Vec::new();
+        }
+        let mut events = Vec::new();
+        for item in &mut self.items {
+            if item.kind != StoryInteractableKind::CannonTurret
+                || item.state != StoryInteractableState::Intact
+            {
+                continue;
+            }
+            if let Some(turret) = &mut item.turret {
+                if turret.cooldown_remaining_s.is_finite() {
+                    turret.cooldown_remaining_s = (turret.cooldown_remaining_s - dt).max(0.0);
+                } else {
+                    turret.cooldown_remaining_s = 0.0;
+                }
+            }
+            if let Some(target) = hostile_target
+                && item.turret.is_some_and(|t| !t.player_operable)
+                && item.turret_can_fire_at(target)
+            {
+                if let Some(turret) = &mut item.turret {
+                    turret.cooldown_remaining_s = turret.fire_interval_s.max(0.0);
+                }
+                events.push(StoryInteractEvent::TurretFired {
+                    id: item.id.clone(),
+                    origin: item.position_uu,
+                    // Hostile turret shots must never unlock/open their own boss gate; only
+                    // player-operated breach shots or turret destruction unlock linked gates.
+                    target_door_tag: None,
+                });
+            }
+        }
+        events
+    }
+
+    /// Applies story interactable events to `doors`, automatically disabling powered barriers when fuse boxes are
+    /// destroyed and unlocking/opening linked gates when switches are flipped or cannons breach a barrier.
+    pub fn apply_events_to_doors(
+        events: &[StoryInteractEvent],
+        doors: &mut DoorsState,
+    ) -> Vec<DoorAudioCue> {
+        apply_events_to_doors(events, doors)
+    }
+}
+
+/// Applies [`StoryInteractEvent`] records to `doors`, unlocking story gates, disabling fuse-box powered barriers,
+/// and triggering smooth open transitions for auto-opening or cannon-breached gates.
+pub fn apply_events_to_doors(
+    events: &[StoryInteractEvent],
+    doors: &mut DoorsState,
+) -> Vec<DoorAudioCue> {
+    let mut cues = Vec::new();
+    for event in events {
+        match event {
+            StoryInteractEvent::Activated {
+                target_door_tag,
+                auto_open_door,
+                ..
+            } => {
+                if let Some(tag) = target_door_tag {
+                    doors.unlock_by_tag(tag);
+                    if *auto_open_door {
+                        cues.extend(doors.set_open_by_tag(tag, true));
+                    }
+                }
+            }
+            StoryInteractEvent::Destroyed {
+                id,
+                kind,
+                target_door_tag,
+                auto_open_door,
+            } => {
+                if *kind == StoryInteractableKind::DestructibleFuseBox {
+                    doors.disable_barrier_by_fuse_box(id);
+                }
+                if let Some(tag) = target_door_tag {
+                    doors.unlock_by_tag(tag);
+                    if *auto_open_door {
+                        cues.extend(doors.set_open_by_tag(tag, true));
+                    }
+                }
+            }
+            StoryInteractEvent::Collected {
+                target_door_tag, ..
+            } => {
+                if let Some(tag) = target_door_tag {
+                    doors.unlock_by_tag(tag);
+                }
+            }
+            StoryInteractEvent::TurretFired {
+                target_door_tag, ..
+            } => {
+                if let Some(tag) = target_door_tag {
+                    doors.unlock_by_tag(tag);
+                    cues.extend(doors.set_open_by_tag(tag, true));
+                }
+            }
+        }
+    }
+    cues
+}
+
+/// Seeds fallback early-game interactive story props for a map stem when Kismet bindings are not yet wired
+/// (**UNVERIFIED** host stand-in positions and stats; keyed by `GlacialIntro_P`, `Glacial_P`,
+/// `SouthernShelf_P`, `Ice_P`, and `Sanctuary_P`).
+pub fn seed_early_game_story_interactables(map_stem: &str) -> StoryInteractablesState {
+    let lower = map_stem.trim().to_ascii_lowercase();
+    let stem = lower.strip_suffix(".upk").unwrap_or(&lower);
+    let canonical = match stem {
+        "glacialintro_p" | "glacialintro" | "glacial_p" | "glacial" | "windshearwaste" => {
+            "glacial_p"
+        }
+        "southernshelf_p" | "southernshelf" => "southernshelf_p",
+        "ice_p" | "ice" | "threehornsdivide_p" | "threehornsdivide" => "ice_p",
+        "sanctuary_p" | "sanctuary" => "sanctuary_p",
+        _ => return StoryInteractablesState::empty(),
+    };
+
+    let items = match canonical {
+        "glacial_p" => vec![
+            // UNVERIFIED host stand-in positions aligned with early-game campaign waypoints.
+            StoryInteractable::power_switch(
+                "claptrap_place_switch",
+                "Breaker",
+                [180.0, 40.0, 120.0],
+                Some("claptrap_place_gate".to_string()),
+            )
+            .with_prompt("[E] Flip Breaker")
+            .with_auto_open_door(true),
+            StoryInteractable::story_pickup(
+                "claptrap_cabinet",
+                "Gun Cabinet",
+                [360.0, 120.0, 120.0],
+                Some("starter_pistol".to_string()),
+            )
+            .with_prompt("[E] Open Gun Cabinet"),
+            StoryInteractable::story_pickup(
+                "claptrap_eye",
+                "Claptrap's Eye",
+                [1450.0, -240.0, 140.0],
+                Some("claptrap_eye".to_string()),
+            )
+            .with_prompt("[E] Pick Up Claptrap's Eye")
+            .with_target_door_tag("windshear_exit_gate"),
+        ],
+        "southernshelf_p" => vec![
+            // UNVERIFIED host stand-in positions for Liar's Berg, Boom Bewm, and Flynt's ship.
+            StoryInteractable::destructible_fuse_box(
+                "liars_berg_fuse_box",
+                "Electric Fence Fuse Box",
+                [1350.0, 320.0, 190.0],
+                100.0,
+                Some("liars_berg_barrier".to_string()),
+            ),
+            StoryInteractable::power_switch(
+                "town_power_switch",
+                "Breaker",
+                [1920.0, 510.0, 180.0],
+                Some("liars_berg_gate".to_string()),
+            )
+            .with_prompt("[E] Flip Breaker")
+            .with_auto_open_door(true),
+            StoryInteractable::cannon_turret(
+                "big_bertha_turret",
+                "Big Bertha",
+                [2850.0, 740.0, 220.0],
+                450.0,
+                TurretState::new(180.0, 120.0, 1800.0, 2.5, false),
+            )
+            .with_target_door_tag("boom_bewm_gate")
+            .with_auto_open_door(true),
+            StoryInteractable::cannon_turret(
+                "shipyard_cannon",
+                "Shipyard Cannon",
+                [3100.0, 820.0, 220.0],
+                500.0,
+                TurretState::new(0.0, 90.0, 1600.0, 3.0, true),
+            )
+            .with_prompt("[E] Fire Cannon")
+            .with_target_door_tag("flynt_ship_gate")
+            .with_auto_open_door(true),
+            StoryInteractable::power_switch(
+                "flynt_ship_lift_switch",
+                "Ship Lift",
+                [4100.0, 1020.0, 260.0],
+                Some("flynt_ship_lift".to_string()),
+            )
+            .with_prompt("[E] Activate Ship Lift")
+            .with_auto_open_door(true),
+        ],
+        "ice_p" => vec![
+            // UNVERIFIED host stand-in positions for Three Horns Divide power core & barrier.
+            StoryInteractable::story_pickup(
+                "three_horns_power_core",
+                "Power Core",
+                [1200.0, -450.0, 160.0],
+                Some("power_core".to_string()),
+            )
+            .with_prompt("[E] Pick Up Power Core")
+            .with_target_door_tag("three_horns_gate"),
+            StoryInteractable::destructible_fuse_box(
+                "three_horns_fuse_box",
+                "Barrier Fuse Box",
+                [1680.0, -220.0, 170.0],
+                120.0,
+                Some("three_horns_barrier".to_string()),
+            ),
+        ],
+        "sanctuary_p" => vec![
+            // UNVERIFIED host stand-in positions for Sanctuary main gate controls.
+            StoryInteractable::story_pickup(
+                "sanctuary_power_core_socket",
+                "Power Core",
+                [-2950.0, 180.0, 140.0],
+                Some("sanctuary_power_core".to_string()),
+            )
+            .with_prompt("[E] Insert Power Core")
+            .with_target_door_tag("sanctuary_main_gate"),
+            StoryInteractable::power_switch(
+                "sanctuary_gate_switch",
+                "Main Gate Switch",
+                [-3200.0, 120.0, 140.0],
+                Some("sanctuary_main_gate".to_string()),
+            )
+            .with_prompt("[E] Open Main Gate")
+            .with_auto_open_door(true),
+        ],
+        _ => Vec::new(),
+    };
+
+    StoryInteractablesState::from_items(items)
+}
+
+/// Ray-vs-sphere nearest intersection distance in `[0.0, max_dist]`.
+fn ray_sphere_distance(
+    origin: V3,
+    dir: V3,
+    center: V3,
+    radius: f64,
+    max_dist: f64,
+) -> Option<f64> {
+    let oc = [
+        origin[0] - center[0],
+        origin[1] - center[1],
+        origin[2] - center[2],
+    ];
+    let b = oc[0] * dir[0] + oc[1] * dir[1] + oc[2] * dir[2];
+    let c = oc[0] * oc[0] + oc[1] * oc[1] + oc[2] * oc[2] - radius * radius;
+    if c <= 0.0 {
+        return Some(0.0);
+    }
+    if b > 0.0 {
+        return None;
+    }
+    let disc = b * b - c;
+    if disc < 0.0 {
+        return None;
+    }
+    let t = -b - sqrt_f64(disc);
+    (t >= 0.0 && t <= max_dist).then_some(t)
+}
+
+// `DoorTransformUpdate`, `DoorAudioCue`, and story interactable types cross the `Send` snapshot boundary (decision D18).
 const _: fn() = || {
     fn is_send<T: Send>() {}
     is_send::<DoorMotion>();
     is_send::<DoorPhase>();
     is_send::<DoorAudioCue>();
+    is_send::<DoorLockState>();
+    is_send::<DoorToggleOutcome>();
     is_send::<DoorTransformUpdate>();
     is_send::<Door>();
     is_send::<DoorsState>();
+    is_send::<StoryInteractableKind>();
+    is_send::<StoryInteractableState>();
+    is_send::<TurretState>();
+    is_send::<StoryInteractable>();
+    is_send::<StoryInteractEvent>();
+    is_send::<StoryInteractablesState>();
 };
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod story_tests {
+    use ow_assets::movement::collide::Shape;
+    use ow_assets::scene::ExportKey;
+    use ow_core::units::Rotator;
+
+    use super::*;
+
+    fn synthetic_story_door(
+        export: i32,
+        display_name: &str,
+        x_pos: f64,
+        tag: &str,
+        lock_state: DoorLockState,
+    ) -> Door {
+        let rest_affine = Affine {
+            rows: Affine::IDENTITY.rows,
+            translation: [x_pos, -50.0, 0.0],
+        };
+        let local_min = [0.0, 0.0, 0.0];
+        let local_max = [16.0, 100.0, 200.0];
+        let (wmin, wmax) = transform_aabb(local_min, local_max, &rest_affine);
+        Door {
+            key: ExportKey { level: 0, export },
+            path: format!("TheWorld.PersistentLevel.StoryGate_{export}.StaticMeshComponent_0"),
+            mesh: "Prop_Doors.Meshes.StoryGate_01".to_string(),
+            display_name: display_name.to_string(),
+            rest_affine,
+            local_min,
+            local_max,
+            motion: DoorMotion::Slide {
+                delta_local: [0.0, 0.0, 176.0],
+            },
+            travel_seconds: DEFAULT_DOOR_TRAVEL_SECONDS,
+            phase: DoorPhase::Closed,
+            progress: 0.0,
+            collision_source: Some(export as u32),
+            collision_enabled: true,
+            world_min: wmin,
+            world_max: wmax,
+            rest_world_min: wmin,
+            rest_world_max: wmax,
+            lock_state,
+            story_tag: Some(tag.to_string()),
+        }
+    }
+
+    #[test]
+    fn locked_door_refuses_open_then_unlock_and_set_open_by_tag_animates_smoothly() {
+        let gate = synthetic_story_door(
+            101,
+            "Gate",
+            200.0,
+            "windshear_exit_gate",
+            DoorLockState::LockedByStory {
+                reason: "Power Required".to_string(),
+            },
+        );
+        let key = gate.key;
+        let mut doors = DoorsState::from_doors(vec![gate]);
+        let empty_world = CollisionWorld::new(Vec::new());
+
+        // Aiming at a locked door surfaces the authentic [LOCKED] prompt.
+        let prompt = doors.update_aim(&empty_world, [50.0, 0.0, 100.0], Rotator::default());
+        assert_eq!(prompt.as_deref(), Some("[LOCKED] Power Required"));
+        assert!(doors.doors()[0].is_locked());
+
+        // Player toggle and remote open both refuse while locked.
+        assert_eq!(doors.try_toggle_aimed(), Some(DoorToggleOutcome::Locked));
+        assert_eq!(doors.toggle_index(0), None);
+        assert!(doors.set_open_by_tag("windshear_exit_gate", true).is_empty());
+        assert_eq!(doors.doors()[0].phase, DoorPhase::Closed);
+        assert!(doors.doors()[0].collision_enabled);
+
+        // Unlocking by tag (case-insensitive) clears the lock and refreshes the aimed prompt.
+        assert_eq!(doors.unlock_by_tag("WINDSHEAR_EXIT_GATE"), 1);
+        assert_eq!(doors.unlock_by_tag("windshear_exit_gate"), 0);
+        assert!(!doors.doors()[0].is_locked());
+        assert_eq!(doors.active_prompt(), Some("[E] Open Gate"));
+
+        // Remote script open starts smooth animation and disables collision once past threshold.
+        let open_cues = doors.set_open_by_tag("windshear_exit_gate", true);
+        assert_eq!(open_cues, vec![DoorAudioCue::Open]);
+        // Calling set_open_by_tag(true) again while already opening is idempotent.
+        assert!(doors.set_open_by_tag("windshear_exit_gate", true).is_empty());
+
+        let player_shape = Shape::Cylinder {
+            radius: 42.0,
+            half_height: 80.0,
+        };
+        let rest_mat = doors.doors()[0].world_matrix_at(0.0);
+        let mut mid_update = None;
+        for _ in 0..30 {
+            let updates = doors.step(1.0 / 60.0, [50.0, 0.0, 80.0], &player_shape);
+            if let Some(u) = updates.into_iter().find(|u| u.key == key) {
+                mid_update = Some(u);
+            }
+        }
+        let mid = mid_update.expect("remote open must emit transform updates");
+        assert!(!mid.collision_enabled, "collision disables past threshold");
+        assert_ne!(mid.world_matrix, rest_mat);
+
+        for _ in 0..40 {
+            doors.step(1.0 / 60.0, [50.0, 0.0, 80.0], &player_shape);
+        }
+        assert_eq!(doors.doors()[0].phase, DoorPhase::Open);
+
+        // Remote close re-enables collision once closed and clear of the player.
+        assert_eq!(
+            doors.set_open_by_tag("windshear_exit_gate", false),
+            vec![DoorAudioCue::Close]
+        );
+        for _ in 0..60 {
+            doors.step(1.0 / 60.0, [50.0, 0.0, 80.0], &player_shape);
+        }
+        assert_eq!(doors.doors()[0].phase, DoorPhase::Closed);
+        assert!(doors.doors()[0].collision_enabled);
+    }
+
+    #[test]
+    fn power_switch_use_unlocks_and_opens_linked_story_gate() {
+        let gate = synthetic_story_door(
+            102,
+            "Liar's Berg Gate",
+            400.0,
+            "liars_berg_gate",
+            DoorLockState::LockedByStory {
+                reason: "Power Required".to_string(),
+            },
+        );
+        let mut doors = DoorsState::from_doors(vec![gate]);
+
+        let breaker = StoryInteractable::power_switch(
+            "town_power_switch",
+            "Breaker",
+            [180.0, 0.0, 100.0],
+            Some("liars_berg_gate".to_string()),
+        )
+        .with_prompt("[E] Flip Breaker")
+        .with_auto_open_door(true);
+        let mut story = StoryInteractablesState::from_items(vec![breaker]);
+
+        // Out of range returns None.
+        assert_eq!(
+            story.update_aim([-300.0, 0.0, 100.0], Rotator::default(), DOOR_INTERACT_DISTANCE),
+            None
+        );
+
+        // Aiming within range returns authentic [E] Flip Breaker prompt.
+        let prompt = story.update_aim([50.0, 0.0, 100.0], Rotator::default(), DOOR_INTERACT_DISTANCE);
+        assert_eq!(prompt.as_deref(), Some("[E] Flip Breaker"));
+
+        // Pressing [E] activates the switch and unlocks/opens the linked gate.
+        let ev = story.interact_aimed().expect("switch must emit Activated");
+        assert!(matches!(
+            &ev,
+            StoryInteractEvent::Activated {
+                id,
+                kind: StoryInteractableKind::PowerSwitch,
+                target_door_tag: Some(tag),
+                auto_open_door: true,
+            } if id == "town_power_switch" && tag == "liars_berg_gate"
+        ));
+        assert_eq!(story.items()[0].state, StoryInteractableState::Activated);
+        // Non-repeatable switch cannot be activated a second time.
+        assert_eq!(story.interact_aimed(), None);
+        assert_eq!(story.interact_by_id("town_power_switch"), None);
+
+        let cues = StoryInteractablesState::apply_events_to_doors(&[ev], &mut doors);
+        assert_eq!(cues, vec![DoorAudioCue::Open]);
+        assert!(!doors.doors()[0].is_locked());
+        assert!(doors.doors()[0].phase.is_open_or_opening());
+    }
+
+    #[test]
+    fn destructible_fuse_box_damage_guards_and_powered_barrier_disable() {
+        let barrier_gate = synthetic_story_door(
+            103,
+            "Electric Barrier Gate",
+            600.0,
+            "liars_berg_barrier",
+            DoorLockState::PoweredBarrier {
+                fuse_box_id: "liars_berg_fuse_box".to_string(),
+                active: true,
+            },
+        );
+        let mut doors = DoorsState::from_doors(vec![barrier_gate]);
+        assert!(doors.doors()[0].is_locked());
+        assert_eq!(doors.doors()[0].prompt_text(), "[LOCKED] Power Required");
+        assert_eq!(doors.try_toggle_index(0), Some(DoorToggleOutcome::Locked));
+
+        let fuse_box = StoryInteractable::destructible_fuse_box(
+            "liars_berg_fuse_box",
+            "Fuse Box",
+            [250.0, 0.0, 140.0],
+            100.0,
+            None,
+        );
+        let mut story = StoryInteractablesState::from_items(vec![fuse_box]);
+
+        // Fuse box is shootable, not [E]-usable.
+        assert_eq!(
+            story.update_aim([100.0, 0.0, 140.0], Rotator::default(), DOOR_INTERACT_DISTANCE),
+            None
+        );
+
+        // NaN, Inf, zero, and negative damage are cleanly rejected without corrupting HP.
+        assert_eq!(story.apply_damage("liars_berg_fuse_box", f32::NAN), None);
+        assert_eq!(story.apply_damage("liars_berg_fuse_box", f32::INFINITY), None);
+        assert_eq!(story.apply_damage("liars_berg_fuse_box", f32::NEG_INFINITY), None);
+        assert_eq!(story.apply_damage("liars_berg_fuse_box", 0.0), None);
+        assert_eq!(story.apply_damage("liars_berg_fuse_box", -25.0), None);
+        assert!(story.apply_projectile_hit([f32::NAN, 0.0, 0.0], 20.0, 50.0).is_empty());
+        assert!(story.apply_projectile_hit([250.0, 0.0, 140.0], -5.0, 50.0).is_empty());
+        assert!(story.apply_projectile_hit([250.0, 0.0, 140.0], 10.0, -50.0).is_empty());
+        assert_eq!(story.items()[0].health, 100.0);
+        assert_eq!(story.items()[0].state, StoryInteractableState::Intact);
+
+        // Partial direct hit reduces health while staying Intact.
+        assert_eq!(story.apply_damage("liars_berg_fuse_box", 40.0), None);
+        assert_eq!(story.items()[0].health, 60.0);
+        assert_eq!(story.items()[0].state, StoryInteractableState::Intact);
+
+        // Far miss does not damage the fuse box.
+        assert!(story.apply_projectile_hit([900.0, 0.0, 140.0], 10.0, 100.0).is_empty());
+        assert_eq!(story.items()[0].health, 60.0);
+
+        // Lethal projectile hit transitions Intact -> Destroyed and disables the linked PoweredBarrier gate.
+        let events = story.apply_projectile_hit([260.0, 5.0, 140.0], 15.0, 75.0);
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            &events[0],
+            StoryInteractEvent::Destroyed {
+                id,
+                kind: StoryInteractableKind::DestructibleFuseBox,
+                ..
+            } if id == "liars_berg_fuse_box"
+        ));
+        assert_eq!(story.items()[0].health, 0.0);
+        assert_eq!(story.items()[0].state, StoryInteractableState::Destroyed);
+
+        // Already-destroyed fuse box emits no duplicate events on further hits.
+        assert_eq!(story.apply_damage("liars_berg_fuse_box", 50.0), None);
+        assert!(story.apply_projectile_hit([250.0, 0.0, 140.0], 20.0, 50.0).is_empty());
+
+        let cues = apply_events_to_doors(&events, &mut doors);
+        assert!(cues.is_empty(), "barrier disable unlocks door for player without forced auto-open");
+        assert!(!doors.doors()[0].is_locked());
+        assert_eq!(doors.doors()[0].prompt_text(), "[E] Open Electric Barrier Gate");
+        assert_eq!(doors.toggle_index(0), Some(DoorAudioCue::Open));
+    }
+
+    #[test]
+    fn story_pickup_object_collection_is_idempotent_and_clears_aim() {
+        let eye_pickup = StoryInteractable::story_pickup(
+            "claptrap_eye",
+            "Claptrap's Eye",
+            [180.0, 0.0, 100.0],
+            Some("claptrap_eye".to_string()),
+        )
+        .with_prompt("[E] Pick Up Claptrap's Eye")
+        .with_target_door_tag("windshear_exit_gate");
+        let mut story = StoryInteractablesState::from_items(vec![eye_pickup]);
+
+        let prompt = story.update_aim([50.0, 0.0, 100.0], Rotator::default(), DOOR_INTERACT_DISTANCE);
+        assert_eq!(prompt.as_deref(), Some("[E] Pick Up Claptrap's Eye"));
+
+        let first = story.interact_aimed().expect("first collect succeeds");
+        assert!(matches!(
+            &first,
+            StoryInteractEvent::Collected {
+                id,
+                item_tag: Some(item),
+                target_door_tag: Some(door_tag),
+            } if id == "claptrap_eye" && item == "claptrap_eye" && door_tag == "windshear_exit_gate"
+        ));
+        assert_eq!(story.items()[0].state, StoryInteractableState::Collected);
+        assert_eq!(story.aimed_index(), None);
+        assert_eq!(story.active_prompt(), None);
+
+        // Cannot collect twice through any entry point.
+        assert_eq!(story.interact_aimed(), None);
+        assert_eq!(story.interact_by_id("claptrap_eye"), None);
+        assert_eq!(
+            story.update_aim([50.0, 0.0, 100.0], Rotator::default(), DOOR_INTERACT_DISTANCE),
+            None
+        );
+    }
+
+    #[test]
+    fn cannon_turret_fire_arc_cooldown_and_destruction_lifecycle() {
+        let turret = StoryInteractable::cannon_turret(
+            "big_bertha_turret",
+            "Big Bertha",
+            [500.0, 0.0, 120.0],
+            300.0,
+            TurretState::new(180.0, 90.0, 800.0, 2.0, false),
+        )
+        .with_target_door_tag("boom_bewm_gate")
+        .with_auto_open_door(true);
+        let mut story = StoryInteractablesState::from_items(vec![turret]);
+
+        // Target behind the turret (+X, yaw 0 vs facing 180) is outside its 90-degree fire arc.
+        assert!(story.step_turrets(0.1, Some([700.0, 0.0, 120.0])).is_empty());
+
+        // Target in front (-X, 300 uu away) triggers a fire event and starts the 2.0 s cooldown,
+        // and applying hostile fire events to doors must keep the linked boss gate locked.
+        let mut doors = DoorsState::from_doors(vec![synthetic_story_door(
+            103,
+            "Boom Bewm Gate",
+            600.0,
+            "boom_bewm_gate",
+            DoorLockState::LockedByStory {
+                reason: "Defeat Big Bertha".to_string(),
+            },
+        )]);
+        let fired = story.step_turrets(0.1, Some([200.0, 0.0, 120.0]));
+        assert_eq!(fired.len(), 1);
+        assert!(matches!(
+            &fired[0],
+            StoryInteractEvent::TurretFired { id, target_door_tag: None, .. } if id == "big_bertha_turret"
+        ));
+        assert!(apply_events_to_doors(&fired, &mut doors).is_empty());
+        assert!(doors.door_by_tag("boom_bewm_gate").unwrap().is_locked());
+
+        // Non-finite or non-positive TurretState fields never allow firing.
+        let mut bad_turret = story.items()[0].clone();
+        bad_turret.turret.as_mut().unwrap().cooldown_remaining_s = 0.0;
+        bad_turret.turret.as_mut().unwrap().fire_range_uu = f32::NAN;
+        assert!(!bad_turret.turret_can_fire_at([200.0, 0.0, 120.0]));
+        bad_turret.turret.as_mut().unwrap().fire_range_uu = -500.0;
+        assert!(!bad_turret.turret_can_fire_at([200.0, 0.0, 120.0]));
+        bad_turret.turret.as_mut().unwrap().fire_range_uu = 800.0;
+        bad_turret.turret.as_mut().unwrap().fire_arc_deg = 0.0;
+        assert!(!bad_turret.turret_can_fire_at([500.0, 0.0, 220.0]));
+        assert!(!seed_early_game_story_interactables("Glacial_P.Upk").is_empty());
+
+        // While on cooldown, the turret does not fire again.
+        assert!(story.step_turrets(1.0, Some([200.0, 0.0, 120.0])).is_empty());
+        // Once cooldown elapses, it fires again.
+        assert_eq!(story.step_turrets(1.1, Some([200.0, 0.0, 120.0])).len(), 1);
+
+        // Weapon damage destroys the turret cleanly and stops all future fire.
+        assert_eq!(story.apply_damage("big_bertha_turret", 150.0), None);
+        assert_eq!(story.items()[0].health, 150.0);
+        let destroyed = story
+            .apply_projectile_hit([510.0, 0.0, 120.0], 20.0, 200.0);
+        assert_eq!(destroyed.len(), 1);
+        assert!(matches!(
+            &destroyed[0],
+            StoryInteractEvent::Destroyed {
+                id,
+                kind: StoryInteractableKind::CannonTurret,
+                target_door_tag: Some(tag),
+                auto_open_door: true,
+            } if id == "big_bertha_turret" && tag == "boom_bewm_gate"
+        ));
+        assert_eq!(story.items()[0].state, StoryInteractableState::Destroyed);
+        assert!(story.step_turrets(5.0, Some([200.0, 0.0, 120.0])).is_empty());
+        assert_eq!(story.apply_damage("big_bertha_turret", 100.0), None);
+    }
+
+    #[test]
+    fn player_operable_cannon_turret_breaches_linked_gate_and_respects_cooldown() {
+        let gate = synthetic_story_door(
+            104,
+            "Shipyard Gate",
+            800.0,
+            "flynt_ship_gate",
+            DoorLockState::LockedByStory {
+                reason: "Breach Required".to_string(),
+            },
+        );
+        let mut doors = DoorsState::from_doors(vec![gate]);
+        let cannon = StoryInteractable::cannon_turret(
+            "shipyard_cannon",
+            "Shipyard Cannon",
+            [180.0, 0.0, 100.0],
+            500.0,
+            TurretState::new(0.0, 90.0, 1600.0, 3.0, true),
+        )
+        .with_prompt("[E] Fire Cannon")
+        .with_target_door_tag("flynt_ship_gate")
+        .with_auto_open_door(true);
+        let mut story = StoryInteractablesState::from_items(vec![cannon]);
+
+        let prompt = story.update_aim([50.0, 0.0, 100.0], Rotator::default(), DOOR_INTERACT_DISTANCE);
+        assert_eq!(prompt.as_deref(), Some("[E] Fire Cannon"));
+
+        let (ev, cues) = story
+            .interact_aimed_with_doors(&mut doors)
+            .expect("firing cannon emits TurretFired and opens linked gate");
+        assert!(matches!(
+            ev,
+            StoryInteractEvent::TurretFired { ref id, .. } if id == "shipyard_cannon"
+        ));
+        assert_eq!(cues, vec![DoorAudioCue::Open]);
+        assert!(!doors.doors()[0].is_locked());
+        assert!(doors.doors()[0].phase.is_open_or_opening());
+
+        // Cannot re-fire while reloading; becomes usable again after cooldown completes.
+        assert_eq!(
+            story.update_aim([50.0, 0.0, 100.0], Rotator::default(), DOOR_INTERACT_DISTANCE),
+            None
+        );
+        assert!(story.step_turrets(3.1, None).is_empty());
+        assert_eq!(
+            story
+                .update_aim([50.0, 0.0, 100.0], Rotator::default(), DOOR_INTERACT_DISTANCE)
+                .as_deref(),
+            Some("[E] Fire Cannon")
+        );
+    }
+
+    #[test]
+    fn seed_early_game_story_interactables_covers_opening_maps_and_aliases() {
+        let glacial_intro = seed_early_game_story_interactables("GlacialIntro_P");
+        let glacial = seed_early_game_story_interactables("Glacial_P.upk");
+        assert_eq!(glacial_intro.len(), glacial.len());
+        assert!(glacial.get_by_id("claptrap_cabinet").is_some());
+        assert!(glacial.get_by_id("claptrap_eye").is_some());
+        assert!(glacial.get_by_id("claptrap_place_switch").is_some());
+
+        let shelf = seed_early_game_story_interactables("SouthernShelf_P");
+        assert!(shelf.get_by_id("liars_berg_fuse_box").is_some());
+        assert!(shelf.get_by_id("town_power_switch").is_some());
+        assert!(shelf.get_by_id("big_bertha_turret").is_some());
+        assert!(shelf.get_by_id("shipyard_cannon").is_some());
+        assert!(shelf.get_by_id("flynt_ship_lift_switch").is_some());
+
+        let ice = seed_early_game_story_interactables("Ice_P");
+        assert!(ice.get_by_id("three_horns_power_core").is_some());
+        assert!(ice.get_by_id("three_horns_fuse_box").is_some());
+
+        let sanctuary = seed_early_game_story_interactables("Sanctuary_P");
+        assert!(sanctuary.get_by_id("sanctuary_gate_switch").is_some());
+        assert!(sanctuary.get_by_id("sanctuary_power_core_socket").is_some());
+
+        assert!(seed_early_game_story_interactables("UnknownMap_P").is_empty());
+    }
+}
