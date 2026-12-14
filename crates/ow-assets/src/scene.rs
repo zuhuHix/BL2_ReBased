@@ -66,6 +66,8 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::mesh::{MeshAsset, read_mesh};
 use crate::texture::{AssetError, TextureAsset, read_texture};
@@ -126,6 +128,120 @@ const COLLECTION_ENTRY: usize = 84;
 const AFFINE_TOLERANCE: f32 = 1e-5;
 /// How many parents a material chain may have before it is a [`Gap`] (a cycle or a corrupt chain).
 const MAX_MATERIAL_CHAIN: usize = 32;
+/// Maximum worker threads for bounded parallel scene loading and decoding (`1..=4`; host heuristic, UNVERIFIED).
+const MAX_SCENE_WORKERS: usize = 4;
+
+/// Bounded worker count for `work_items` independent scene tasks (`1..=MAX_SCENE_WORKERS`; host heuristic,
+/// UNVERIFIED).
+fn scene_worker_count(work_items: usize) -> usize {
+    if work_items <= 1 {
+        return 1;
+    }
+    let cpus = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1);
+    cpus.clamp(1, MAX_SCENE_WORKERS).min(work_items)
+}
+
+/// Maps `f` over `items` using up to [`MAX_SCENE_WORKERS`] scoped threads (`std::thread::scope`) with dynamic
+/// work-stealing, returning results in the exact input order of `items` (100% deterministic).
+fn parallel_map<T, R, F>(items: &[T], f: F) -> Vec<R>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(&T) -> R + Sync,
+{
+    let workers = scene_worker_count(items.len());
+    if workers <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let f_ref = &f;
+    let next_ref = &next;
+    let per_worker: Vec<Vec<(usize, R)>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= items.len() {
+                            break;
+                        }
+                        local.push((idx, f_ref(&items[idx])));
+                    }
+                    local
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect()
+    });
+    let mut slots: Vec<Option<R>> = (0..items.len()).map(|_| None).collect();
+    for batch in per_worker {
+        for (idx, value) in batch {
+            slots[idx] = Some(value);
+        }
+    }
+    slots
+        .into_iter()
+        .map(|slot| slot.expect("every parallel_map item was processed"))
+        .collect()
+}
+
+/// Decodes static mesh exports `(package, export_index)` in parallel using bounded `std::thread::scope` workers
+/// (`1..=MAX_SCENE_WORKERS`), returning results in the exact input order of `jobs`.
+///
+/// Schedules larger mesh exports first (LPT) across the dynamic worker queue to reduce tail latency while preserving
+/// exact input order in the returned `Vec`. Pure read-only decoding over shared `Arc<Package>` references;
+/// bit-for-bit identical to calling `ow_assets::mesh::read_mesh` serially on each job.
+fn decode_meshes_parallel(jobs: &[(Arc<Package>, i32)]) -> Vec<Result<MeshAsset, AssetError>> {
+    let workers = scene_worker_count(jobs.len());
+    if workers <= 1 {
+        return jobs
+            .iter()
+            .map(|(pkg, export)| {
+                read_mesh(
+                    pkg,
+                    *export,
+                    // An ordinary object's prefix, as the tool passes it (`--property-offset 4`).
+                    PropertyPrefix::Ordinary.bytes(),
+                    &NoArrayTypes,
+                )
+            })
+            .collect();
+    }
+    // Longest-processing-time-first order by serialized export size (tie-broken by original index).
+    let mut order: Vec<usize> = (0..jobs.len()).collect();
+    order.sort_by(|&a, &b| {
+        let size_a = jobs[a].0.object(jobs[a].1).map_or(0, |e| e.size);
+        let size_b = jobs[b].0.object(jobs[b].1).map_or(0, |e| e.size);
+        size_b.cmp(&size_a).then_with(|| a.cmp(&b))
+    });
+    let ordered_results = parallel_map(&order, |&orig_idx| {
+        let (pkg, export) = &jobs[orig_idx];
+        (
+            orig_idx,
+            read_mesh(
+                pkg,
+                *export,
+                // An ordinary object's prefix, as the tool passes it (`--property-offset 4`).
+                PropertyPrefix::Ordinary.bytes(),
+                &NoArrayTypes,
+            ),
+        )
+    });
+    let mut slots: Vec<Option<Result<MeshAsset, AssetError>>> = (0..jobs.len()).map(|_| None).collect();
+    for (orig_idx, result) in ordered_results {
+        slots[orig_idx] = Some(result);
+    }
+    slots
+        .into_iter()
+        .map(|slot| slot.expect("every mesh job was decoded"))
+        .collect()
+}
 
 /// Why a scene could not be loaded at all. A part that cannot be read is not an error: it is a [`Gap`] or an
 /// [`Exclusion`] in the scene. This is the scene's error, not the host's: `ow-host` has no crate-wide error type.
@@ -555,8 +671,10 @@ impl Scene {
             resolved: DetMap::new(),
             level_paths: DetMap::new(),
             cooked_materials_done: DetSet::new(),
+            predecoded_meshes: DetMap::new(),
         };
         loader.levels(map, file)?;
+        loader.predecode_level_meshes();
         for level in 0..loader.scene.levels.len() {
             loader.level(level)?;
         }
@@ -1044,15 +1162,23 @@ struct Loader<'a> {
     level_paths: DetMap<PackageId, DetMap<String, Vec<i32>>>,
     /// Base `Material` objects whose cooked texture list has already been scanned into [`Scene::textures`].
     cooked_materials_done: DetSet<ObjRef>,
+    /// In-level `StaticMesh` exports pre-decoded in parallel via [`decode_meshes_parallel`] before level walks.
+    predecoded_meshes: DetMap<(PackageId, i32), Result<MeshAsset, AssetError>>,
 }
 
 impl Loader<'_> {
     // ------------------------------------------------------------------------------------------------- levels
 
     /// The persistent level and every level a `LevelStreaming*` object names, breadth first, each once (folded).
+    ///
+    /// Discovered streaming sublevels queued in `pending` are pre-read and LZO-decompressed concurrently via bounded
+    /// `std::thread::scope` workers (`1..=MAX_SCENE_WORKERS`), then adopted into `PackageStore` in exact BFS order
+    /// when popped so `PackageId` assignment, `Scene::levels` order, and error ordering are bit-for-bit identical to
+    /// serial loading.
     fn levels(&mut self, map: &PackageName, file: Option<&std::path::Path>) -> Result<(), SceneError> {
         let mut pending = VecDeque::from([map.as_str().to_string()]);
         let mut seen = DetSet::new();
+        let mut preloaded: DetMap<PathBuf, Arc<Package>> = DetMap::new();
         while let Some(name) = pending.pop_front() {
             if !seen.insert(name.to_ascii_lowercase()) {
                 continue;
@@ -1064,7 +1190,20 @@ impl Loader<'_> {
             let store = self.defs.code_mut().1;
             let package = match file {
                 Some(path) if self.scene.levels.is_empty() => store.load_path(path)?,
-                _ => store.load(&parsed)?,
+                _ => {
+                    let cached = {
+                        let paths = store.paths_named(parsed.as_str());
+                        if paths.len() == 1 {
+                            preloaded.remove(&paths[0])
+                        } else {
+                            None
+                        }
+                    };
+                    match cached {
+                        Some(pkg) => store.adopt(pkg)?,
+                        None => store.load(&parsed)?,
+                    }
+                }
             };
             self.scene.levels.push(SceneLevel {
                 name: name.clone(),
@@ -1098,8 +1237,166 @@ impl Loader<'_> {
                     pending.push_back(sub);
                 }
             }
+            // Pre-load any newly discovered, unique, unloaded streaming sublevels in parallel so LZO decompression
+            // runs across multiple cores while adoption stays strictly in BFS pop order above.
+            if pending.len() > 1 {
+                let store = self.defs.packages();
+                let mut to_load: Vec<PathBuf> = Vec::new();
+                let mut queued_paths: DetSet<PathBuf> = DetSet::new();
+                for candidate in &pending {
+                    if seen.contains(&candidate.to_ascii_lowercase()) {
+                        continue;
+                    }
+                    let Ok(parsed_cand) = PackageName::parse(candidate) else {
+                        continue;
+                    };
+                    let paths = store.paths_named(parsed_cand.as_str());
+                    if paths.len() != 1 {
+                        continue;
+                    }
+                    let path = &paths[0];
+                    if preloaded.contains_key(path) || !queued_paths.insert(path.clone()) {
+                        continue;
+                    }
+                    if matches!(store.loaded_named(&parsed_cand), Ok(None)) {
+                        to_load.push(path.clone());
+                    }
+                }
+                if to_load.len() > 1 {
+                    // Schedule largest streaming sublevels first (LPT) so big sublevels (e.g. Sanctuary_Dynamic)
+                    // overlap with smaller sublevels rather than creating a single-thread tail straggler.
+                    let mut sized: Vec<(u64, usize, PathBuf)> = to_load
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, p)| {
+                            let bytes = std::fs::metadata(&p).map_or(0, |m| m.len());
+                            (bytes, i, p)
+                        })
+                        .collect();
+                    sized.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                    let scheduled: Vec<PathBuf> = sized.into_iter().map(|(_, _, p)| p).collect();
+                    let loaded = parallel_map(&scheduled, |path| Package::load(path));
+                    for (path, res) in scheduled.into_iter().zip(loaded) {
+                        if let Ok(pkg) = res {
+                            preloaded.insert(path, pkg);
+                        }
+                    }
+                }
+            }
         }
         Ok(())
+    }
+
+    /// Pre-builds per-level path tables and decodes unique in-level `StaticMesh` exports referenced by placed or
+    /// collection `StaticMeshComponent`s concurrently across bounded `std::thread::scope` workers.
+    ///
+    /// Pure read-only pass over the already-loaded level `Arc<Package>`s: never mutates `PackageStore`, `DefStore`,
+    /// or `ObjectSpace`, and hands decoded `MeshAsset`s to [`Loader::mesh`] in exact original export order.
+    fn predecode_level_meshes(&mut self) {
+        if self.scene.levels.is_empty() {
+            return;
+        }
+        let level_pkgs: Vec<(PackageId, Arc<Package>)> = self
+            .scene
+            .levels
+            .iter()
+            .map(|l| (l.package, self.defs.packages().shared(l.package)))
+            .collect();
+
+        // Single fused read-only parallel pass over loaded levels: builds folded export path tables (`level_paths`)
+        // and collects StaticMeshComponent mesh references that will be placed.
+        let scanned: Vec<(Option<DetMap<String, Vec<i32>>>, Vec<(PackageId, i32)>)> =
+            parallel_map(&level_pkgs, |(pid, pkg)| {
+                let mut index_map: DetMap<String, Vec<i32>> = DetMap::new();
+                let mut path_table_ok = true;
+                let mut refs = Vec::new();
+                let count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
+                for index in 1..=count {
+                    let path = match pkg.path_of(index) {
+                        Ok(p) => {
+                            if path_table_ok {
+                                index_map.entry(p.to_ascii_lowercase()).or_default().push(index);
+                            }
+                            p
+                        }
+                        Err(_) => {
+                            path_table_ok = false;
+                            continue;
+                        }
+                    };
+                    if !path.starts_with(LEVEL_PREFIX) {
+                        continue;
+                    }
+                    let Ok(entry) = pkg.object(index) else {
+                        continue;
+                    };
+                    if entry.class == 0 || entry.outer <= 0 {
+                        continue;
+                    }
+                    let Ok(class) = pkg.path_of(entry.class) else {
+                        continue;
+                    };
+                    if class != STATIC_MESH_COMPONENT {
+                        continue;
+                    }
+                    let Ok(owner_entry) = pkg.object(entry.outer) else {
+                        continue;
+                    };
+                    if owner_entry.class == 0 {
+                        continue;
+                    }
+                    let Ok(owner_class) = pkg.path_of(owner_entry.class) else {
+                        continue;
+                    };
+                    if owner_class != MESH_COLLECTION
+                        && !PLACED_OWNER_CLASSES.contains(&owner_class.as_str())
+                    {
+                        continue;
+                    }
+                    if let Ok(tags) = own_tags(pkg, index) {
+                        if let Some(mesh_ref) = tags.static_mesh {
+                            if mesh_ref != 0 {
+                                refs.push((*pid, mesh_ref));
+                            }
+                        }
+                    }
+                }
+                (path_table_ok.then_some(index_map), refs)
+            });
+
+        let mut per_level_refs: Vec<Vec<(PackageId, i32)>> = Vec::with_capacity(scanned.len());
+        for ((id, _), (table, refs)) in level_pkgs.iter().zip(scanned) {
+            if let Some(table) = table {
+                self.level_paths.insert(*id, table);
+            }
+            per_level_refs.push(refs);
+        }
+
+        let mut seen: DetSet<(PackageId, i32)> = DetSet::new();
+        let mut keys: Vec<(PackageId, i32)> = Vec::new();
+        let mut jobs: Vec<(Arc<Package>, i32)> = Vec::new();
+        for level_refs in per_level_refs {
+            for (pid, mesh_ref) in level_refs {
+                let target = if mesh_ref > 0 {
+                    Some((pid, mesh_ref))
+                } else {
+                    self.in_levels(pid, mesh_ref).ok().flatten()
+                };
+                if let Some(key) = target {
+                    if seen.insert(key) {
+                        keys.push(key);
+                        jobs.push((self.defs.packages().shared(key.0), key.1));
+                    }
+                }
+            }
+        }
+        if jobs.is_empty() {
+            return;
+        }
+        let decoded = decode_meshes_parallel(&jobs);
+        for (key, result) in keys.into_iter().zip(decoded) {
+            self.predecoded_meshes.insert(key, result);
+        }
     }
 
     /// Everything of level `level`, in export order.
@@ -1569,13 +1866,16 @@ impl Loader<'_> {
             );
             return Ok(path);
         };
-        let decoded = read_mesh(
-            self.defs.packages().get(holder.package),
-            holder.export,
-            // An ordinary object's prefix, as the tool passes it (`--property-offset 4`).
-            PropertyPrefix::Ordinary.bytes(),
-            &NoArrayTypes,
-        );
+        let decoded = match self.predecoded_meshes.remove(&(holder.package, holder.export)) {
+            Some(predecoded) => predecoded,
+            None => read_mesh(
+                self.defs.packages().get(holder.package),
+                holder.export,
+                // An ordinary object's prefix, as the tool passes it (`--property-offset 4`).
+                PropertyPrefix::Ordinary.bytes(),
+                &NoArrayTypes,
+            ),
+        };
         let mut section_materials = Vec::new();
         let status = match decoded {
             Ok(mesh) => {
@@ -2263,5 +2563,476 @@ mod texture_class_tests {
         assert!(!is_texture_class("engine.TextureCube"));
         assert!(!is_texture_class("Texture2D"));
         assert!(!is_texture_class(""));
+    }
+}
+
+#[cfg(test)]
+mod parallel_scene_tests {
+    use super::{
+        DUPLICATE_FLAGS, MAX_SCENE_WORKERS, Scene, SceneAssets, decode_meshes_parallel,
+        scene_worker_count,
+    };
+    use crate::mesh::read_mesh;
+    use crate::texture::AssetError;
+    use ow_core::{PackageName, ParityMode};
+    use ow_defs::DefStore;
+    use ow_defs::identity::IdentityPolicy;
+    use ow_object::heap::ObjectSpace;
+    use ow_object::prefix::PropertyPrefix;
+    use ow_package::package::Package;
+    use ow_package::props::NoArrayTypes;
+    use ow_package::testkit::reflect::Declarations;
+    use ow_package::testkit::{Export, PackageBuilder, ints, words};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn f32s(values: &[f32]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    /// Synthetic static mesh payload with `scale` distinguishing each mesh's geometry and `extra_tris` varying its
+    /// serialized export size so LPT scheduling reorders work relative to input order.
+    fn synthetic_mesh_payload(p: &mut PackageBuilder, material: i32, scale: f32, extra_tris: u32) -> Vec<u8> {
+        let tri_count = 1u32 + extra_tris;
+        let vert_count = tri_count * 3;
+        let index_count = vert_count;
+        let mut native = vec![0u8; 28 + 4 + 24];
+        native.extend(words(&[6, 0, 8, 0, 18, 0, 0, 0, 1]));
+        native.extend(words(&[0, 0, 0, 0, 1]));
+        native.extend(material.to_le_bytes());
+        native.extend(words(&[0, 0, 1, 0, tri_count, 0, vert_count - 1, 0, 0]));
+        native.push(0);
+        native.extend(words(&[12, vert_count, 12, vert_count]));
+        for t in 0..tri_count {
+            let base = (t as f32) * 10.0 + scale;
+            native.extend(f32s(&[
+                base, 0.0, 0.0,
+                base + scale, 0.0, 0.0,
+                base, scale, 0.0,
+            ]));
+        }
+        native.extend(words(&[1, 16, vert_count, 1, 16, vert_count]));
+        for v in 0..vert_count {
+            let u = (v % 3) as f32 * 0.5;
+            let w = (v / 3) as f32 * 0.25;
+            native.extend([255, 128, 128, 255, 128, 128, 255, 255]);
+            native.extend(f32s(&[u, w]));
+        }
+        native.extend(words(&[0, 0]));
+        native.extend(words(&[index_count, 2, index_count]));
+        for i in 0..index_count {
+            native.extend((i as u16).to_le_bytes());
+        }
+        let mut out = ints(&[0]);
+        out.extend(p.none());
+        out.extend(native);
+        out
+    }
+
+    fn build_mesh_package(name: &str, specs: &[(f32, u32)]) -> (Arc<Package>, Vec<i32>, i32, i32) {
+        let mut p = PackageBuilder::new_empty();
+        let engine = p.add_import("Core", "Package", 0, "Engine");
+        let mesh_cls = p.add_import("Core", "Class", engine, "StaticMesh");
+        let mat_cls = p.add_import("Core", "Class", engine, "Material");
+        let mut mat_payload = ints(&[0]);
+        mat_payload.extend(p.none());
+        let mat_export = p.add_export(mat_cls, "Mat_0", mat_payload);
+
+        let mut mesh_exports = Vec::with_capacity(specs.len());
+        for (i, &(scale, extra_tris)) in specs.iter().enumerate() {
+            let payload = synthetic_mesh_payload(&mut p, mat_export, scale, extra_tris);
+            let idx = p.add_export(mesh_cls, &format!("Mesh_{i}"), payload);
+            mesh_exports.push(idx);
+        }
+        // Truncated StaticMesh export (triggers a decode error) and non-mesh export (NotStaticMesh).
+        let mut bad_mesh = ints(&[0]);
+        bad_mesh.extend(p.none());
+        bad_mesh.extend([0u8; 8]);
+        let truncated_export = p.add_export(mesh_cls, "BrokenMesh", bad_mesh);
+        let bytes = p.build();
+        let pkg = Arc::new(
+            Package::from_bytes(PathBuf::from(format!("{name}.upk")), name.to_string(), &bytes)
+                .expect("synthetic mesh package parses"),
+        );
+        (pkg, mesh_exports, mat_export, truncated_export)
+    }
+
+    #[test]
+    fn worker_count_is_bounded_between_one_and_max() {
+        assert_eq!(scene_worker_count(0), 1);
+        assert_eq!(scene_worker_count(1), 1);
+        assert!((1..=2).contains(&scene_worker_count(2)));
+        assert!((1..=MAX_SCENE_WORKERS).contains(&scene_worker_count(100)));
+    }
+
+    #[test]
+    fn parallel_mesh_decode_matches_serial_bit_for_bit() {
+        let (pkg_a, meshes_a, mat_a, trunc_a) = build_mesh_package(
+            "SynthMeshesA",
+            &[
+                (10.0, 0),
+                (20.0, 5),
+                (30.0, 1),
+                (40.0, 12),
+                (50.0, 2),
+                (60.0, 8),
+            ],
+        );
+        let (pkg_b, meshes_b, mat_b, trunc_b) = build_mesh_package(
+            "SynthMeshesB",
+            &[
+                (15.0, 3),
+                (25.0, 0),
+                (35.0, 9),
+                (45.0, 4),
+                (55.0, 15),
+                (65.0, 1),
+            ],
+        );
+
+        let serial = |jobs: &[(Arc<Package>, i32)]| -> Vec<Result<_, AssetError>> {
+            jobs.iter()
+                .map(|(pkg, idx)| {
+                    read_mesh(pkg, *idx, PropertyPrefix::Ordinary.bytes(), &NoArrayTypes)
+                })
+                .collect()
+        };
+
+        // 1. Empty job list.
+        let empty: Vec<(Arc<Package>, i32)> = Vec::new();
+        assert_eq!(decode_meshes_parallel(&empty), serial(&empty));
+
+        // 2. Single-mesh job list.
+        let one = vec![(Arc::clone(&pkg_a), meshes_a[0])];
+        let one_par = decode_meshes_parallel(&one);
+        assert_eq!(one_par, serial(&one));
+        assert!(one_par[0].is_ok());
+
+        // 3. Multi-mesh across two Arc<Package>s with mixed valid meshes, non-mesh exports, truncated exports, and
+        //    out-of-range export indices.
+        let mut mixed: Vec<(Arc<Package>, i32)> = Vec::new();
+        for (&a, &b) in meshes_a.iter().zip(&meshes_b) {
+            mixed.push((Arc::clone(&pkg_a), a));
+            mixed.push((Arc::clone(&pkg_b), b));
+        }
+        mixed.push((Arc::clone(&pkg_a), mat_a)); // NotStaticMesh error
+        mixed.push((Arc::clone(&pkg_a), trunc_a)); // truncated native header error
+        mixed.push((Arc::clone(&pkg_b), mat_b)); // NotStaticMesh error
+        mixed.push((Arc::clone(&pkg_b), trunc_b)); // truncated native header error
+        mixed.push((Arc::clone(&pkg_b), 9999)); // out-of-range export index error
+
+        let par_results = decode_meshes_parallel(&mixed);
+        let ser_results = serial(&mixed);
+        assert_eq!(par_results.len(), mixed.len());
+        assert_eq!(par_results, ser_results);
+        assert_eq!(
+            par_results.iter().filter(|r| r.is_ok()).count(),
+            meshes_a.len() + meshes_b.len()
+        );
+        assert!(matches!(par_results[12], Err(AssetError::NotStaticMesh)));
+        assert!(par_results[13].is_err());
+        assert!(matches!(par_results[14], Err(AssetError::NotStaticMesh)));
+        assert!(par_results[15].is_err());
+        assert!(par_results[16].is_err());
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicUsize = AtomicUsize::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "ow-scene-par-{label}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            TempDir(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn core_pkg() -> Vec<u8> {
+        let mut d = Declarations::new(&["Float", "Int"]);
+        let object = d.cls("Object", 0);
+        d.default_object(object, "Object");
+        let vector = d.struct_in(object, "Vector", 0, None);
+        for f in ["Z", "Y", "X"] {
+            d.prop("Float", vector, f, 0);
+        }
+        let rotator = d.struct_in(object, "Rotator", 0, None);
+        for f in ["Roll", "Yaw", "Pitch"] {
+            d.prop("Int", rotator, f, 0);
+        }
+        let component = d.cls("Component", object);
+        d.default_object(component, "Component");
+        let package = d.cls("Package", object);
+        d.default_object(package, "Package");
+        d.build()
+    }
+
+    fn engine_pkg() -> Vec<u8> {
+        let mut d = Declarations::new(&["Bool", "Float", "Struct", "Object", "Array", "Name"]);
+        let core = d.p.add_import("Core", "Package", 0, "Core");
+        let object = d.p.add_import("Core", "Class", core, "Object");
+        let component = d.p.add_import("Core", "Class", core, "Component");
+        let vector = d.p.add_import("Core", "ScriptStruct", object, "Vector");
+        let rotator = d.p.add_import("Core", "ScriptStruct", object, "Rotator");
+        let one = f32s(&[1.0, 1.0, 1.0]);
+
+        let actor = d.cls("Actor", object);
+        d.prop("Struct", actor, "Location", vector);
+        d.prop("Struct", actor, "Rotation", rotator);
+        d.prop("Float", actor, "DrawScale", 0);
+        d.prop("Struct", actor, "DrawScale3D", vector);
+        d.prop("Bool", actor, "bHidden", 0);
+        let mut cdo = ints(&[0]);
+        cdo.extend(d.p.float_tag("DrawScale", 1.0));
+        cdo.extend(d.p.struct_tag("DrawScale3D", "Vector", &one));
+        cdo.extend_from_slice(&d.none);
+        d.p.add_export(actor, "Default__Actor", cdo);
+
+        let actor_component = d.cls("ActorComponent", component);
+        d.default_object(actor_component, "ActorComponent");
+        let primitive = d.cls("PrimitiveComponent", actor_component);
+        for flag in DUPLICATE_FLAGS {
+            d.prop("Bool", primitive, flag, 0);
+        }
+        d.prop("Struct", primitive, "Translation", vector);
+        d.prop("Struct", primitive, "Rotation", rotator);
+        d.prop("Float", primitive, "Scale", 0);
+        d.prop("Struct", primitive, "Scale3D", vector);
+        let mut cdo = ints(&[0]);
+        cdo.extend(d.p.float_tag("Scale", 1.0));
+        cdo.extend(d.p.struct_tag("Scale3D", "Vector", &one));
+        cdo.extend_from_slice(&d.none);
+        d.p.add_export(primitive, "Default__PrimitiveComponent", cdo);
+
+        let mesh_component = d.cls("StaticMeshComponent", primitive);
+        d.prop("Object", mesh_component, "StaticMesh", object);
+        d.array_of(mesh_component, "Materials", "Object", object);
+        d.default_object(mesh_component, "StaticMeshComponent");
+
+        let streaming = d.cls("LevelStreaming", object);
+        d.prop("Name", streaming, "PackageName", 0);
+        d.default_object(streaming, "LevelStreaming");
+        let kismet = d.cls("LevelStreamingKismet", streaming);
+        d.default_object(kismet, "LevelStreamingKismet");
+        for (name, super_ref) in [
+            ("StaticMeshActor", actor),
+            ("PlayerStart", actor),
+            ("LightComponent", actor_component),
+            ("Terrain", actor),
+            ("Level", object),
+            ("World", object),
+        ] {
+            let cls = d.cls(name, super_ref);
+            d.default_object(cls, name);
+        }
+        let mat_if = d.cls("MaterialInterface", object);
+        d.default_object(mat_if, "MaterialInterface");
+        let mat = d.cls("Material", mat_if);
+        d.array_of(mat, "Expressions", "Object", object);
+        d.default_object(mat, "Material");
+        let mat_inst = d.cls("MaterialInstance", mat_if);
+        d.prop("Object", mat_inst, "Parent", mat_if);
+        d.default_object(mat_inst, "MaterialInstance");
+        d.build()
+    }
+
+    fn build_streaming_sublevel(mesh_name: &str, scale: f32, extra_tris: u32) -> Vec<u8> {
+        let mut p = PackageBuilder::new_empty();
+        let core = p.add_import("Core", "Package", 0, "Core");
+        let engine = p.add_import("Core", "Package", 0, "Engine");
+        let pkg_cls = p.add_import("Core", "Class", core, "Package");
+        let world_cls = p.add_import("Core", "Class", engine, "World");
+        let level_cls = p.add_import("Core", "Class", engine, "Level");
+        let sma_cls = p.add_import("Core", "Class", engine, "StaticMeshActor");
+        let smc_cls = p.add_import("Core", "Class", engine, "StaticMeshComponent");
+        let sm_cls = p.add_import("Core", "Class", engine, "StaticMesh");
+        let mat_cls = p.add_import("Core", "Class", engine, "Material");
+
+        fn make_exp(
+            p: &mut PackageBuilder,
+            cls: i32,
+            name: &str,
+            outer: i32,
+            data: Vec<u8>,
+        ) -> i32 {
+            let mut e = Export::new(cls, name, data);
+            e.outer = outer;
+            p.add_export_with(e)
+        }
+        let world_data = {
+            let mut b = vec![0u8; 4];
+            b.extend(p.none());
+            b
+        };
+        let world = make_exp(&mut p, world_cls, "TheWorld", 0, world_data);
+        let level_data = {
+            let mut b = vec![0u8; 4];
+            b.extend(p.none());
+            b
+        };
+        let level = make_exp(&mut p, level_cls, "PersistentLevel", world, level_data);
+        let actor_data = {
+            let mut b = vec![0u8; 26];
+            b.extend(p.none());
+            b
+        };
+        let actor = make_exp(&mut p, sma_cls, "StaticMeshActor_0", level, actor_data);
+        let group_data = {
+            let mut b = vec![0u8; 4];
+            b.extend(p.none());
+            b
+        };
+        let group = make_exp(&mut p, pkg_cls, "SubMeshes", 0, group_data);
+        let mat_data = {
+            let mut b = vec![0u8; 4];
+            b.extend(p.none());
+            b
+        };
+        let mat = make_exp(&mut p, mat_cls, &format!("Mat_{mesh_name}"), group, mat_data);
+        let mesh_data = synthetic_mesh_payload(&mut p, mat, scale, extra_tris);
+        let mesh = make_exp(&mut p, sm_cls, mesh_name, group, mesh_data);
+        let comp_data = {
+            let mut b = vec![0u8; 8];
+            b.extend(p.object_tag("StaticMesh", mesh));
+            b.extend(p.none());
+            b
+        };
+        make_exp(&mut p, smc_cls, "StaticMeshComponent_0", actor, comp_data);
+        p.build()
+    }
+
+    #[test]
+    fn parallel_streaming_sublevels_preserve_bfs_order_and_determinism() {
+        let dir = TempDir::new("sublevels");
+        let sub_names = [
+            "ParMap_SubA",
+            "ParMap_SubB",
+            "ParMap_SubC",
+            "ParMap_SubD",
+            "ParMap_SubE",
+            "ParMap_SubF",
+        ];
+
+        // Persistent level streams all 6 sublevels plus a duplicate entry ("ParMap_SubB") and "None".
+        let mut p = PackageBuilder::new_empty();
+        let engine = p.add_import("Core", "Package", 0, "Engine");
+        let world_cls = p.add_import("Core", "Class", engine, "World");
+        let level_cls = p.add_import("Core", "Class", engine, "Level");
+        let stream_cls = p.add_import("Core", "Class", engine, "LevelStreamingKismet");
+        let mut world_data = vec![0u8; 4];
+        world_data.extend(p.none());
+        let world = p.add_export(world_cls, "TheWorld", world_data);
+        let mut level_data = vec![0u8; 4];
+        level_data.extend(p.none());
+        let mut lvl_exp = Export::new(level_cls, "PersistentLevel", level_data);
+        lvl_exp.outer = world;
+        p.add_export_with(lvl_exp);
+
+        let stream_list = [
+            "ParMap_SubA",
+            "ParMap_SubB",
+            "ParMap_SubC",
+            "ParMap_SubB", // duplicate: must be deduplicated cleanly
+            "None",        // ignored
+            "ParMap_SubD",
+            "ParMap_SubE",
+            "ParMap_SubF",
+        ];
+        for (i, &sub) in stream_list.iter().enumerate() {
+            let mut data = vec![0u8; 4];
+            data.extend(p.name_tag("PackageName", sub));
+            data.extend(p.none());
+            let mut e = Export::new(stream_cls, &format!("LevelStreamingKismet_{i}"), data);
+            e.outer = world;
+            p.add_export_with(e);
+        }
+        let persistent = p.build();
+
+        let sub_bytes: Vec<(String, Vec<u8>)> = sub_names
+            .iter()
+            .enumerate()
+            .map(|(i, &name)| {
+                (
+                    format!("{name}.upk"),
+                    build_streaming_sublevel(
+                        &format!("Mesh_{i}"),
+                        10.0 * (i as f32 + 1.0),
+                        (i as u32) * 3,
+                    ),
+                )
+            })
+            .collect();
+
+        let core = core_pkg();
+        let engine = engine_pkg();
+        let mut files: Vec<(&str, &[u8])> = vec![
+            ("Core.upk", &core),
+            ("Engine.upk", &engine),
+            ("ParMap_P.upk", &persistent),
+        ];
+        for (fname, bytes) in &sub_bytes {
+            files.push((fname.as_str(), bytes.as_slice()));
+        }
+
+        let load_once = |subdir: &str| {
+            let root = dir.0.join(subdir);
+            let mut defs = DefStore::from_synthetic(
+                &root,
+                &files,
+                IdentityPolicy::FirstInScanOrder,
+                ParityMode::Off,
+            )
+            .expect("synthetic DefStore");
+            let mut space = ObjectSpace::new();
+            let map = PackageName::parse("ParMap_P").unwrap();
+            Scene::load(&mut defs, &mut space, &SceneAssets::new(root), &map)
+                .expect("Scene::load succeeds")
+        };
+
+        let first = load_once("run1");
+        let second = load_once("run2");
+        assert_eq!(first.levels, second.levels);
+        assert_eq!(first.placements, second.placements);
+        assert_eq!(first.meshes, second.meshes);
+        assert_eq!(first.materials, second.materials);
+        assert_eq!(first.textures, second.textures);
+        assert_eq!(first.gaps, second.gaps);
+
+        let level_names: Vec<&str> = first.levels.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(
+            level_names,
+            vec![
+                "ParMap_P",
+                "ParMap_SubA",
+                "ParMap_SubB",
+                "ParMap_SubC",
+                "ParMap_SubD",
+                "ParMap_SubE",
+                "ParMap_SubF",
+            ]
+        );
+        assert_eq!(first.placements.len(), sub_names.len());
+        assert_eq!(first.meshes.len(), sub_names.len());
+        let expected_tris: Vec<u64> = (0..sub_names.len()).map(|i| 1 + (i as u64) * 3).collect();
+        let actual_tris: Vec<Option<u64>> = first
+            .meshes
+            .values()
+            .map(super::SceneMesh::lod0_triangles)
+            .collect();
+        assert_eq!(
+            actual_tris,
+            expected_tris.into_iter().map(Some).collect::<Vec<_>>()
+        );
     }
 }
