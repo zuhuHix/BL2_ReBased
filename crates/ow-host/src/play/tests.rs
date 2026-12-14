@@ -3711,8 +3711,8 @@ fn ffyl_and_second_wind_hud_state_and_overlay_gating_avoid_duplicate_banners() {
         true,
     );
     assert!(
-        !r_native_ffyl_mission.is_empty(),
-        "non-duplicate mission toast must still render during FFYL"
+        r_native_ffyl_mission.is_empty(),
+        "real BL2 native HUD suppresses fake host status-toast boxes (NATIVE_HUD_RING_AND_NOTIFICATIONS.md)"
     );
 
     // 3. When Scaleform HUD is NOT ready, fallback FFYL bar still renders (without duplicating the toast),
@@ -3843,9 +3843,25 @@ fn ffyl_and_second_wind_hud_state_and_overlay_gating_avoid_duplicate_banners() {
         Some("Mission Complete: Synth (+17 XP)"),
         true,
     );
+    assert!(
+        r_sw_native_mission.is_empty(),
+        "native BL2 HUD suppresses host status-toast bars completely"
+    );
+
+    let mut r_fallback_mission = Vec::new();
+    append_down_and_toast_overlay_rects(
+        &mut r_fallback_mission,
+        1280,
+        720,
+        DownPhase::Alive,
+        None,
+        false,
+        Some("Mission Complete: Synth (+17 XP)"),
+        false,
+    );
     let expected_mission_toast =
         crate::overlay::rects_status_toast(1280, 720, "Mission Complete: Synth (+17 XP)");
-    assert_eq!(r_sw_native_mission.len(), expected_mission_toast.len());
+    assert_eq!(r_fallback_mission.len(), expected_mission_toast.len());
 
     let mut r_sw_fallback = Vec::new();
     append_down_and_toast_overlay_rects(
