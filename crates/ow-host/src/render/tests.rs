@@ -1074,6 +1074,7 @@ fn height_fog_math_handles_horizontal_upward_downward_and_non_finite_rays() {
         density: 7e-6,
         start_distance: 5_000.0,
         extinction_distance: 10_000_000.0,
+        ..Default::default()
     });
     let from_hf = FogParams::from_scene(&lights, 1.0);
     assert_eq!(from_hf.height, 4_321.25);
@@ -2721,5 +2722,193 @@ fn sanctuary_scooter_garage_lighting_and_emissives_verified() {
         );
     }
     assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+}
+
+#[test]
+fn fog_params_from_scene_calibrates_glacial_sanctuary_and_exponential_fog() {
+    use crate::lighting::{HeightFog, SceneLights, linear_color};
+
+    // 1. Sanctuary-like HeightFogComponent: low brightness (0.5), moderate density (7e-6), start 5000.
+    //    Must remain crystal-clear inside town (0% below 5000 uu) with unaltered muted blue horizon.
+    let mut sanctuary = SceneLights::default();
+    sanctuary.height_fog = Some(HeightFog {
+        path: "HeightFog_0".into(),
+        level: "Sanctuary_Light".into(),
+        height: 8_014.52,
+        color: [0.38, 0.58, 0.96],
+        brightness: 0.5,
+        density: 7e-6,
+        start_distance: 5_000.0,
+        extinction_distance: 100_000.0,
+        is_exponential: false,
+        height_falloff: None,
+        max_opacity: None,
+    });
+    let sanc_fog = FogParams::from_scene(&sanctuary, 1.0);
+    assert!((sanc_fog.color[0] - 0.19).abs() < 1e-4, "{:?}", sanc_fog.color);
+    assert!((sanc_fog.color[1] - 0.29).abs() < 1e-4, "{:?}", sanc_fog.color);
+    assert!((sanc_fog.color[2] - 0.48).abs() < 1e-4, "{:?}", sanc_fog.color);
+    assert_eq!(sanc_fog.start, 5_000.0);
+    assert!((sanc_fog.density - 7e-6).abs() < 1e-8);
+    assert!((sanc_fog.max_opacity - 0.56).abs() < 1e-4);
+    assert_eq!(sanc_fog.eval_height_fog_factor(2_000.0, 2_000.0, 4_500.0), 0.0);
+
+    // 2. Glacial-like HeightFogComponent: dense (2e-5) + bright luminous mist (brightness 2.0).
+    //    Must lift into bright white-blue mist, pull start inward (900..1500 uu), boost density
+    //    (1.1e-4..1.6e-4), and produce unmistakable midground & distant haze without crushing foreground.
+    let mut glacial = SceneLights::default();
+    glacial.height_fog = Some(HeightFog {
+        path: "HeightFog_0".into(),
+        level: "Glacial_Light".into(),
+        height: 9_835.98,
+        color: linear_color([166, 200, 251]),
+        brightness: 2.0,
+        density: 2e-5,
+        start_distance: 4_000.0,
+        extinction_distance: 100_000.0,
+        is_exponential: false,
+        height_falloff: None,
+        max_opacity: None,
+    });
+    let glac_fog = FogParams::from_scene(&glacial, 1.0);
+    assert!(
+        glac_fog.color[0] > 0.55 && glac_fog.color[1] > 0.74 && glac_fog.color[2] > 0.94,
+        "Glacial fog color must lift into luminous misty ice-white-blue: {:?}",
+        glac_fog.color
+    );
+    assert!(
+        glac_fog.color.iter().all(|c| c.is_finite() && *c <= 1.08),
+        "{:?}",
+        glac_fog.color
+    );
+    assert!(
+        (900.0..=1_500.0).contains(&glac_fog.start),
+        "Glacial start should pull inward smoothly: {}",
+        glac_fog.start
+    );
+    assert!(
+        (1.1e-4..=1.6e-4).contains(&glac_fog.density),
+        "Glacial effective density should boost cleanly: {}",
+        glac_fog.density
+    );
+    assert!(
+        (glac_fog.max_opacity - 0.86).abs() < 1e-4,
+        "Glacial max_opacity: {}",
+        glac_fog.max_opacity
+    );
+    let glac_near = glac_fog.eval_height_fog_factor(7_820.0, 7_820.0, 800.0);
+    let glac_mid = glac_fog.eval_height_fog_factor(7_820.0, 7_820.0, 5_000.0);
+    let glac_far = glac_fog.eval_height_fog_factor(7_820.0, 7_820.0, 10_000.0);
+    assert_eq!(glac_near, 0.0);
+    assert!(glac_mid >= 0.40 && glac_mid <= 0.75, "midground haze: {glac_mid}");
+    assert!(glac_far >= 0.70 && glac_far <= 0.86, "distant glacier haze: {glac_far}");
+
+    // 3. ExponentialHeightFogComponent: scales UE3 FogDensity [0.0001..0.05] cleanly into 1/uu,
+    //    preserves FogHeight, StartDistance (including 0.0), FogMaxOpacity, and scales FogHeightFalloff.
+    let mut exp_scene = SceneLights::default();
+    exp_scene.height_fog = Some(HeightFog {
+        path: "ExponentialHeightFogComponent_0".into(),
+        level: "Caverns_Light".into(),
+        height: 1_200.0,
+        color: [0.18, 0.28, 0.42],
+        brightness: 1.0,
+        density: 0.005,
+        start_distance: 0.0,
+        extinction_distance: 100_000.0,
+        is_exponential: true,
+        height_falloff: Some(0.2),
+        max_opacity: Some(0.75),
+    });
+    let exp_fog = FogParams::from_scene(&exp_scene, 1.0);
+    assert!((exp_fog.density - 7.5e-5).abs() < 1e-7, "{}", exp_fog.density);
+    assert_eq!(exp_fog.height, 1_200.0);
+    assert_eq!(exp_fog.start, 0.0);
+    assert!((exp_fog.height_falloff - 0.000_2).abs() < 1e-7, "{}", exp_fog.height_falloff);
+    assert!((exp_fog.max_opacity - 0.75).abs() < 1e-6);
+
+    // Extreme ExponentialHeightFog density clamps safely at 4e-4 / uu.
+    exp_scene.height_fog.as_mut().unwrap().density = 0.05;
+    let dense_exp = FogParams::from_scene(&exp_scene, 1.0);
+    assert!((dense_exp.density - 4e-4).abs() < 1e-7, "{}", dense_exp.density);
+}
+
+#[test]
+fn rim_shader_color_propagates_to_globals_terrain_and_bsp_uniforms() {
+    use crate::lighting::{PostProcessSettings, SceneLights, Sun};
+
+    let read_f32 = |bytes: &[u8], word_idx: usize| -> f32 {
+        f32::from_le_bytes(bytes[word_idx * 4..word_idx * 4 + 4].try_into().unwrap())
+    };
+
+    let mut lights = SceneLights::default();
+    lights.sun = Some(Sun {
+        path: "Sun".into(),
+        level: "Glacial_Light".into(),
+        rotation: Rotator::new(-8192, 0, 0),
+        color: [1.0, 0.96, 0.92],
+        brightness: 3.0,
+        tags_at: 0,
+        light_guid: None,
+    });
+    let mut pp = PostProcessSettings::default();
+    pp.rim_shader_color = Some([0.47, 0.586, 0.828]);
+    lights.post_process = Some(pp);
+
+    let lighting = Lighting::from_scene(&lights);
+    assert_eq!(lighting.rim_color(), Some([0.47, 0.586, 0.828]));
+
+    // Globals packs RimShader_Color into row 7 (words 44..48 of the 192-byte buffer).
+    let gb = globals_bytes(&Mat4::IDENTITY, [0.0; 3], &lighting);
+    assert_eq!(gb.len(), GLOBALS_BYTES as usize);
+    assert!((read_f32(&gb, 44) - 0.47).abs() < 1e-6);
+    assert!((read_f32(&gb, 45) - 0.586).abs() < 1e-6);
+    assert!((read_f32(&gb, 46) - 0.828).abs() < 1e-6);
+    assert!((read_f32(&gb, 47) - DEFAULT_RIM_COLOR_BLEND).abs() < 1e-6);
+
+    // Terrain and BSP uniforms receive exact same FogParams and RimShader_Color.
+    let terrain_u = lighting.to_terrain_uniform();
+    assert_eq!(terrain_u.rim_color, Some([0.47, 0.586, 0.828]));
+    assert_eq!(terrain_u.fog_color, lighting.fog.color);
+    let bsp_u = lighting.to_bsp_uniform();
+    assert_eq!(bsp_u.rim_color, Some([0.47, 0.586, 0.828]));
+    assert_eq!(bsp_u.fog.color, lighting.fog.color);
+
+    // Absent or non-finite RimShader_Color packs [0.0; 4] (override disabled).
+    let neutral = Lighting::viewer().with_rim_color(Some([f32::NAN, 0.5, 1.0]));
+    assert_eq!(neutral.rim_color(), None);
+    let gb_neutral = globals_bytes(&Mat4::IDENTITY, [0.0; 3], &neutral);
+    for w in 44..48 {
+        assert_eq!(read_f32(&gb_neutral, w), 0.0);
+    }
+}
+
+#[test]
+fn fog_from_scene_sanitizes_non_finite_and_extreme_height_fog_inputs() {
+    use crate::lighting::{HeightFog, SceneLights};
+
+    for is_exp in [false, true] {
+        let mut lights = SceneLights::default();
+        lights.height_fog = Some(HeightFog {
+            path: "BadFog".into(),
+            level: "Syn_Light".into(),
+            height: f32::NAN,
+            color: [f32::MAX, f32::NAN, f32::INFINITY],
+            brightness: 2.0,
+            density: f32::NAN,
+            start_distance: f32::INFINITY,
+            extinction_distance: f32::NAN,
+            is_exponential: is_exp,
+            height_falloff: Some(f32::NAN),
+            max_opacity: None,
+        });
+        let fog = FogParams::from_scene(&lights, f32::NAN);
+        assert!(fog.color.iter().all(|c| c.is_finite() && *c >= 0.0 && *c <= 1.08), "{fog:?}");
+        assert!(fog.start.is_finite() && fog.start >= 0.0, "{fog:?}");
+        assert!(fog.end.is_finite() && fog.end >= fog.start, "{fog:?}");
+        assert!(fog.density.is_finite() && fog.density > 0.0, "{fog:?}");
+        assert!(fog.height.is_finite(), "{fog:?}");
+        assert!(fog.height_falloff.is_finite() && fog.height_falloff >= 0.0, "{fog:?}");
+        assert!(fog.max_opacity.is_finite() && fog.max_opacity >= 0.0 && fog.max_opacity <= 1.0, "{fog:?}");
+    }
 }
 

@@ -365,6 +365,7 @@ fn renders_blended_two_layer_terrain_offscreen_with_reverse_z_and_fog() {
         fog_height_falloff: 0.0,
         fog_density: 0.0,
         fog_inscatter_strength: 0.0,
+        rim_color: None,
     };
 
     let rgba = renderer
@@ -404,4 +405,36 @@ fn renders_blended_two_layer_terrain_offscreen_with_reverse_z_and_fog() {
         .unwrap();
 
     assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+}
+
+#[test]
+fn terrain_uniforms_pack_shared_fog_params_and_rim_color() {
+    let fog = crate::render::FogParams::height_fog(
+        [0.60, 0.80, 1.05],
+        1_200.0,
+        1.35e-4,
+        9_836.0,
+        0.000_15,
+        0.86,
+        0.45,
+    );
+    let lighting = TerrainLightingUniform::viewer()
+        .with_fog_params(&fog)
+        .with_rim_color(Some([0.47, 0.586, 0.828]));
+    let cam = TerrainCameraUniform {
+        view_proj: Mat4::IDENTITY,
+        camera_pos: [0.0, 0.0, 7_820.0],
+    };
+    let bytes = pack_frame_uniforms(&cam, &lighting).unwrap();
+    assert_eq!(bytes.len(), TERRAIN_FRAME_UNIFORM_BYTES);
+    assert!((read_f32(&bytes, 176) - 0.47).abs() < 1e-6);
+    assert!((read_f32(&bytes, 180) - 0.586).abs() < 1e-6);
+    assert!((read_f32(&bytes, 184) - 0.828).abs() < 1e-6);
+    assert!((read_f32(&bytes, 188) - crate::render::DEFAULT_RIM_COLOR_BLEND).abs() < 1e-6);
+
+    let bad_rim = lighting.with_rim_color(Some([f32::NAN, 0.5, 0.5]));
+    assert!(matches!(
+        pack_frame_uniforms(&cam, &bad_rim),
+        Err(TerrainDrawError::NonFiniteData(_))
+    ));
 }

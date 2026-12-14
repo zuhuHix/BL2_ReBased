@@ -131,8 +131,8 @@ const VERTEX_LIGHT_BYTES: u64 = 8;
 /// Half the width of the band around one half over which a distance-field shadow map goes from shadowed to lit
 /// (a host choice: the game's penumbra scale is not read; UNVERIFIED).
 pub const DISTANCE_FIELD_HALF_WIDTH: f32 = 0.05;
-/// Bytes of the per-frame uniforms: view-projection (64) + 7 vec4 rows (112) = 176 bytes.
-const GLOBALS_BYTES: u64 = 176;
+/// Bytes of the per-frame uniforms: view-projection (64) + 8 vec4 rows (128) = 192 bytes.
+const GLOBALS_BYTES: u64 = 192;
 /// Bytes of one packed GPU dynamic light (4 `vec4<f32>` rows = 64 bytes).
 pub const GPU_LIGHT_BYTES: usize = 64;
 /// Bytes of the bounded GPU dynamic light uniform buffer: 16-byte header + `MAX_DYNAMIC_LIGHTS` entries.
@@ -172,6 +172,9 @@ pub const DEFAULT_FOG_HEIGHT_FALLOFF: f32 = 0.000_15;
 pub const DEFAULT_FOG_INSCATTER_STRENGTH: f32 = 0.45;
 /// Default Borderlands 2 comic rim-lighting strength on lit non-sky geometry (UNVERIFIED host approximation).
 pub const DEFAULT_RIM_STRENGTH: f32 = 0.22;
+/// Default blend weight for cooked `PostProcessSettings.RimShader_Color` into world comic rim lighting
+/// when present on the active map (UNVERIFIED host approximation).
+pub const DEFAULT_RIM_COLOR_BLEND: f32 = 0.55;
 /// Minimum upper-hemisphere sky-bounce indirect luminance relative to direct sun luminance for unlightmapped
 /// surfaces (`LightMode::None` movers/doors, BSP, and Terrain; clean-room approximation of UE3's missing
 /// `DynamicLightEnvironmentComponent` / `IndirectLightingCache` multi-bounce sky GI; UNVERIFIED).
@@ -201,6 +204,8 @@ struct Globals {
     camera_pos: vec4<f32>,
     // xyz = linear height-fog colour, w = unused
     fog_color: vec4<f32>,
+    // xyz = cooked PostProcessSettings.RimShader_Color linear RGB, w = blend weight (0.0 disables; UNVERIFIED)
+    rim_color: vec4<f32>,
 };
 
 struct GpuLight {
@@ -623,7 +628,13 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             let sun_rim = globals.sun.rgb * (sun_rim_weight * visible * 0.55);
             let lit_luma = max(dot(indirect + sun * visible, vec3<f32>(0.299, 0.587, 0.114)), 0.0);
             let ambient_gate = clamp(lit_luma * 2.0, 0.0, 1.0);
-            rim_out = (sky_rim + sun_rim) * (rim_pow * material.flags.w * ambient_gate * globals.params.x);
+            var rim_base = (sky_rim + sun_rim) * globals.params.x;
+            if (globals.rim_color.w > 0.0) {
+                let rim_w = clamp(globals.rim_color.w, 0.0, 1.0);
+                let rim_tint = globals.rim_color.rgb * (0.45 + 0.55 * up_weight);
+                rim_base = mix(rim_base, rim_tint, rim_w);
+            }
+            rim_out = rim_base * (rim_pow * material.flags.w * ambient_gate);
         }
     }
     // Emissive glow with HDR-friendly soft roll-off (cap ~6.67 linear) so landmark neon signs, string bulbs,
@@ -749,7 +760,30 @@ fn sanitize_rgb(rgb: [f32; 3], default: [f32; 3]) -> [f32; 3] {
     }
 }
 
-/// The per-frame uniforms for `view_proj`, `eye`, and `lighting` (including distance fog).
+/// Sanitizes an optional cooked `RimShader_Color` into finite non-negative `[0.0..=4.0]` linear RGB,
+/// returning `None` if any component is non-finite or all components are near zero.
+pub(crate) fn sanitize_rim_color(rgb: [f32; 3]) -> Option<[f32; 3]> {
+    if !rgb.iter().all(|c| c.is_finite()) {
+        return None;
+    }
+    let clamped = [
+        rgb[0].clamp(0.0, 4.0),
+        rgb[1].clamp(0.0, 4.0),
+        rgb[2].clamp(0.0, 4.0),
+    ];
+    (clamped[0].max(clamped[1]).max(clamped[2]) > 1e-4).then_some(clamped)
+}
+
+/// Hermite smoothstep in `0.0..=1.0`.
+fn smoothstep_f32(edge0: f32, edge1: f32, x: f32) -> f32 {
+    if !x.is_finite() || edge1 <= edge0 {
+        return 0.0;
+    }
+    let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// The per-frame uniforms for `view_proj`, `eye`, and `lighting` (including distance fog and optional rim colour).
 fn globals_bytes(view_proj: &Mat4, eye: [f32; 3], lighting: &Lighting) -> Vec<u8> {
     let fog = lighting.fog.sanitized();
     let eye = if eye.iter().all(|c| c.is_finite()) {
@@ -757,9 +791,13 @@ fn globals_bytes(view_proj: &Mat4, eye: [f32; 3], lighting: &Lighting) -> Vec<u8
     } else {
         [0.0; 3]
     };
+    let rim_row = match lighting.rim_color().and_then(sanitize_rim_color) {
+        Some(c) => [c[0], c[1], c[2], DEFAULT_RIM_COLOR_BLEND],
+        None => [0.0; 4],
+    };
     let mut out = Vec::with_capacity(GLOBALS_BYTES as usize);
     matrix_bytes(view_proj, &mut out);
-    let rows: [[f32; 4]; 7] = [
+    let rows: [[f32; 4]; 8] = [
         [lighting.sun_direction[0], lighting.sun_direction[1], lighting.sun_direction[2], fog.start],
         [lighting.sun[0], lighting.sun[1], lighting.sun[2], fog.end],
         [lighting.sky_upper[0], lighting.sky_upper[1], lighting.sky_upper[2], fog.max_opacity],
@@ -767,6 +805,7 @@ fn globals_bytes(view_proj: &Mat4, eye: [f32; 3], lighting: &Lighting) -> Vec<u8
         [lighting.exposure, fog.density, fog.height_falloff, fog.inscatter_strength],
         [eye[0], eye[1], eye[2], 0.0],
         [fog.color[0], fog.color[1], fog.color[2], 0.0],
+        rim_row,
     ];
     for row in rows {
         for v in row {
@@ -1000,6 +1039,9 @@ pub struct FogParams {
     pub density: f32,
     /// Warm directional sun inscattering blend weight in `0.0..=1.0`.
     pub inscatter_strength: f32,
+    /// Optional cooked `PostProcessSettings.RimShader_Color` carried alongside scene lighting
+    /// (stored here for backwards-compatibility with existing `Lighting` struct literals; **UNVERIFIED**).
+    pub(crate) rim_color: Option<[f32; 3]>,
 }
 
 impl FogParams {
@@ -1014,6 +1056,7 @@ impl FogParams {
             height_falloff: DEFAULT_FOG_HEIGHT_FALLOFF,
             density: 0.0,
             inscatter_strength: 0.0,
+            rim_color: None,
         }
     }
 
@@ -1028,6 +1071,7 @@ impl FogParams {
             height_falloff: 0.0,
             density: 0.0,
             inscatter_strength: 0.0,
+            rim_color: None,
         }
     }
 
@@ -1052,11 +1096,12 @@ impl FogParams {
             height_falloff,
             density,
             inscatter_strength,
+            rim_color: None,
         }
     }
 
-    /// Derives Sanctuary-balanced UE3 Exponential Height Fog from `lights` and `exposure`
-    /// (**UNVERIFIED** host approximation).
+    /// Derives UE3 Height Fog (`HeightFogComponent` or `ExponentialHeightFogComponent`) from `lights`
+    /// and `exposure` (**UNVERIFIED** clean-room host calibration).
     pub fn from_scene(lights: &SceneLights, exposure: f32) -> Self {
         let exp = if exposure.is_finite() && exposure > 0.0 {
             exposure
@@ -1064,20 +1109,96 @@ impl FogParams {
             1.0
         };
         if let Some(hf) = &lights.height_fog {
-            let scale = hf.brightness.clamp(0.30, 0.90);
-            let color = [
-                (hf.color[0] * scale).clamp(0.08, 0.85),
-                (hf.color[1] * scale).clamp(0.08, 0.85),
-                (hf.color[2] * scale).clamp(0.08, 0.85),
-            ];
-            let start = hf.start_distance.clamp(500.0, 12_000.0);
-            let density = hf.density.clamp(1e-6, 1e-3);
             let height = if hf.height.is_finite() {
                 hf.height
             } else {
                 DEFAULT_FOG_HEIGHT
             };
-            let max_opacity = (hf.density * 80_000.0).clamp(0.35, 0.72);
+            let raw_density = if hf.density.is_finite() && hf.density > 0.0 {
+                hf.density
+            } else {
+                1e-6
+            };
+            let raw_scale = if hf.brightness.is_finite() {
+                hf.brightness.clamp(0.30, 2.2)
+            } else {
+                1.0
+            };
+            // Gentle HDR shoulder only above brightness 1.0 (continuous at 1.0) so low-brightness maps
+            // like Sanctuary (0.5) stay bit-identical while bright glacial mist (2.0) lifts into
+            // luminous ice-white-blue instead of crushing to dim navy (UNVERIFIED).
+            let shoulder = (raw_scale - 1.0).max(0.0) * 0.38;
+            let color_floor = if hf.is_exponential { 0.02 } else { 0.08 };
+            let color = [0, 1, 2].map(|k| {
+                let c = if hf.color[k].is_finite() && hf.color[k] >= 0.0 {
+                    hf.color[k].min(1e6)
+                } else {
+                    0.5
+                };
+                let raw = c * raw_scale;
+                let rolled = raw / (1.0 + shoulder * raw);
+                if rolled.is_finite() {
+                    rolled.clamp(color_floor, 1.08)
+                } else {
+                    1.08
+                }
+            });
+
+            if hf.is_exponential {
+                // UE3 ExponentialHeightFogComponent.FogDensity lives in [0.0001..0.05]; scale into
+                // 1/uu optical depth and convert FogHeightFalloff into 1/uu (UNVERIFIED).
+                let density = (raw_density * 0.015).clamp(1e-6, 4e-4);
+                let start = if hf.start_distance.is_finite() {
+                    hf.start_distance.clamp(0.0, 12_000.0)
+                } else {
+                    0.0
+                };
+                let height_falloff = hf
+                    .height_falloff
+                    .filter(|f| f.is_finite() && *f >= 0.0)
+                    .map(|f| (f * 0.001).clamp(0.0, 0.005))
+                    .unwrap_or(DEFAULT_FOG_HEIGHT_FALLOFF);
+                let max_opacity = hf
+                    .max_opacity
+                    .filter(|m| m.is_finite())
+                    .map(|m| m.clamp(0.0, 0.92))
+                    .unwrap_or_else(|| (density * 2_500.0).clamp(0.35, 0.85));
+                return Self::height_fog(
+                    color,
+                    start,
+                    density,
+                    height,
+                    height_falloff,
+                    max_opacity,
+                    DEFAULT_FOG_INSCATTER_STRENGTH,
+                );
+            }
+
+            // HeightFogComponent: smoothly scale optical depth, start distance, and max opacity by
+            // cooked density + brightness so dense bright snow maps (e.g. Glacial_Light: density=2e-5,
+            // brightness=2.0) render unmistakable atmospheric haze while moderate maps (Sanctuary_Light:
+            // density=7e-6, brightness=0.5, start=5000) stay crystal-clear in town (UNVERIFIED).
+            let density_t = smoothstep_f32(8.0e-6, 2.0e-5, raw_density);
+            let bright_t = smoothstep_f32(0.8, 2.0, raw_scale);
+            let dense_t = (density_t * (0.55 + 0.45 * bright_t)).clamp(0.0, 1.0);
+            let bright_mist_t = bright_t * smoothstep_f32(3.5e-6, 1.2e-5, raw_density);
+
+            let raw_start = if hf.start_distance.is_finite() {
+                hf.start_distance.clamp(500.0, 12_000.0)
+            } else {
+                4_000.0
+            };
+            let start_scale = 1.0 - 0.70 * dense_t - 0.15 * bright_mist_t * (1.0 - dense_t);
+            let start = (raw_start * start_scale).clamp(500.0, 12_000.0);
+
+            let density_boost = 1.0 + 5.75 * dense_t + 1.5 * bright_mist_t * (1.0 - dense_t);
+            let density = (raw_density * density_boost).clamp(1e-6, 1e-3);
+
+            let base_max_opacity = (raw_density * 80_000.0).clamp(0.35, 0.72);
+            let max_opacity =
+                (base_max_opacity + 0.14 * dense_t + 0.06 * bright_mist_t * (1.0 - dense_t))
+                    .clamp(0.35, 0.86);
+
             return Self::height_fog(
                 color,
                 start,
@@ -1153,6 +1274,7 @@ impl FogParams {
         } else {
             0.0
         };
+        let rim_color = self.rim_color.and_then(sanitize_rim_color);
         Self {
             color,
             start,
@@ -1162,6 +1284,7 @@ impl FogParams {
             height_falloff,
             density,
             inscatter_strength,
+            rim_color,
         }
     }
 
@@ -1245,9 +1368,25 @@ impl Lighting {
         }
     }
 
-    /// Returns a copy of this lighting preset with `fog` applied.
-    pub fn with_fog(mut self, fog: FogParams) -> Lighting {
+    /// Returns a copy of this lighting preset with `fog` applied (preserving any existing `rim_color`
+    /// unless `fog` carries one).
+    pub fn with_fog(mut self, mut fog: FogParams) -> Lighting {
+        if fog.rim_color.is_none() {
+            fog.rim_color = self.fog.rim_color;
+        }
         self.fog = fog;
+        self
+    }
+
+    /// Returns the optional cooked `PostProcessSettings.RimShader_Color` linear RGB tint carried by
+    /// this lighting preset (**UNVERIFIED**).
+    pub fn rim_color(&self) -> Option<[f32; 3]> {
+        self.fog.rim_color.and_then(sanitize_rim_color)
+    }
+
+    /// Returns a copy of this lighting preset with `rim_color` (`RimShader_Color`) applied (**UNVERIFIED**).
+    pub fn with_rim_color(mut self, rim_color: Option<[f32; 3]>) -> Lighting {
+        self.fog.rim_color = rim_color.and_then(sanitize_rim_color);
         self
     }
 
@@ -1255,27 +1394,15 @@ impl Lighting {
     pub fn to_terrain_uniform(&self) -> TerrainLightingUniform {
         let fog = self.fog.sanitized();
         TerrainLightingUniform::from_lighting(self)
-            .with_fog(fog.color, fog.start, fog.end, fog.max_opacity)
-            .with_height_fog(
-                fog.height,
-                fog.height_falloff,
-                fog.density,
-                fog.inscatter_strength,
-            )
+            .with_fog_params(&fog)
+            .with_rim_color(self.rim_color())
     }
 
     /// Converts this lighting + fog preset into [`BspLightingUniform`] so BSP matches static meshes.
     pub fn to_bsp_uniform(&self) -> BspLightingUniform {
         let fog = self.fog.sanitized();
-        BspLightingUniform::from_scene_lighting(
-            self,
-            BspFogParams::linear(fog.color, fog.start, fog.end, fog.max_opacity).with_height_fog(
-                fog.height,
-                fog.height_falloff,
-                fog.density,
-                fog.inscatter_strength,
-            ),
-        )
+        BspLightingUniform::from_scene_lighting(self, BspFogParams::from_fog_params(&fog))
+            .with_rim_color(self.rim_color())
     }
 
     /// From the packages' lights: the sun's colour times brightness along its direction, the sky light's two
@@ -1308,6 +1435,11 @@ impl Lighting {
         };
         let (sky_upper, sky_lower) =
             calibrate_outdoor_gi_hemisphere(sun_light, raw_upper, raw_lower);
+        let rim_color = lights
+            .post_process
+            .as_ref()
+            .and_then(|pp| pp.rim_shader_color)
+            .and_then(sanitize_rim_color);
         Lighting {
             sun_direction: sun.toward(),
             sun: sun_light,
@@ -1316,6 +1448,7 @@ impl Lighting {
             exposure,
             fog: FogParams::from_scene(lights, exposure),
         }
+        .with_rim_color(rim_color)
     }
 }
 
@@ -2994,7 +3127,11 @@ impl SceneRenderer {
         settings: PostProcessSettings,
         lut: Option<&TextureAsset>,
     ) {
-        self.postprocess.config_mut().settings = settings.sanitized();
+        let sanitized = settings.sanitized();
+        if let Some(rim) = sanitized.rim_shader_color {
+            self.lighting = self.lighting.with_rim_color(Some(rim));
+        }
+        self.postprocess.config_mut().settings = sanitized;
         self.postprocess.config_mut().hdr_enabled = true;
         self.postprocess.set_lut(device, queue, lut);
     }

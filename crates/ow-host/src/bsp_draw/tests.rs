@@ -549,3 +549,35 @@ fn offscreen_wgpu_smoke_draws_front_wall_culls_back_and_applies_fog() {
     let errs = errors.lock().unwrap();
     assert!(errs.is_empty(), "wgpu validation errors: {:?}", *errs);
 }
+
+#[test]
+fn bsp_uniforms_pack_shared_fog_params_and_rim_color() {
+    let fog = crate::render::FogParams::height_fog(
+        [0.60, 0.80, 1.05],
+        1_200.0,
+        1.35e-4,
+        9_836.0,
+        0.000_15,
+        0.86,
+        0.45,
+    );
+    let bsp_fog = BspFogParams::from_fog_params(&fog);
+    assert_eq!(bsp_fog.color, fog.color);
+    assert_eq!(bsp_fog.exp_density, fog.density);
+    assert_eq!(bsp_fog.density, fog.max_opacity);
+
+    let light = BspLightingUniform::from_scene_lighting(&Lighting::viewer(), bsp_fog)
+        .with_rim_color(Some([0.47, 0.586, 0.828]));
+    let bytes = pack_lighting_uniform(&light).unwrap();
+    assert_eq!(bytes.len(), LIGHTING_UNIFORM_BYTES);
+    assert!((read_f32(&bytes, 112) - 0.47).abs() < 1e-6);
+    assert!((read_f32(&bytes, 116) - 0.586).abs() < 1e-6);
+    assert!((read_f32(&bytes, 120) - 0.828).abs() < 1e-6);
+    assert!((read_f32(&bytes, 124) - crate::render::DEFAULT_RIM_COLOR_BLEND).abs() < 1e-6);
+
+    let bad = light.with_rim_color(Some([0.5, f32::INFINITY, 0.5]));
+    assert!(matches!(
+        pack_lighting_uniform(&bad),
+        Err(BspDrawError::InvalidLighting(_))
+    ));
+}
