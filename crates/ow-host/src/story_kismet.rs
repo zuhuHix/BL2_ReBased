@@ -1037,10 +1037,14 @@ fn extract_matinee_track(
             .unwrap_or_else(|| op_path.to_string());
     }
 
+    keyframes.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
     if duration_sec <= 0.0
-        && let Some(last) = keyframes.last()
+        && let Some(max_t) = keyframes
+            .iter()
+            .filter_map(|k| k.time_sec.is_finite().then_some(k.time_sec))
+            .fold(None, |acc: Option<f32>, t| Some(acc.map_or(t, |m| m.max(t))))
     {
-        duration_sec = sanitize_duration(last.time_sec);
+        duration_sec = sanitize_duration(max_t);
     }
 
     StoryMatineeTrack {
@@ -1129,12 +1133,19 @@ fn extract_curve_points(entries: &[PropEntry], prop_name: &str) -> Vec<(f32, [f3
     out
 }
 
+fn strip_upk_suffix_ignore_case(s: &str) -> Option<&str> {
+    let bytes = s.as_bytes();
+    if bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".upk") {
+        // Safe UTF-8 boundary: `.upk` is 4 ASCII bytes.
+        Some(&s[..s.len() - 4])
+    } else {
+        None
+    }
+}
+
 fn canonical_level_stem(raw: &str) -> String {
     let trimmed = raw.trim();
-    let no_ext = trimmed
-        .strip_suffix(".upk")
-        .or_else(|| trimmed.strip_suffix(".UPK"))
-        .unwrap_or(trimmed);
+    let no_ext = strip_upk_suffix_ignore_case(trimmed).unwrap_or(trimmed);
     match no_ext.to_ascii_lowercase().as_str() {
         "glacialintro_p" | "glacialintro" | "glacial" | "windshearwaste" => "Glacial_P".to_string(),
         "southernshelf" | "liarsberg" => "SouthernShelf_P".to_string(),
@@ -1144,17 +1155,18 @@ fn canonical_level_stem(raw: &str) -> String {
 }
 
 fn resolve_level_upk(cooked: &Path, stem: &str) -> Option<PathBuf> {
-    let filename = if stem.ends_with(".upk") || stem.ends_with(".UPK") {
-        stem.to_string()
-    } else {
-        format!("{stem}.upk")
-    };
+    let trimmed = stem.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let base = strip_upk_suffix_ignore_case(trimmed).unwrap_or(trimmed);
+    let filename = format!("{base}.upk");
     let candidate = ow_core::install::resolve_or_join(cooked, &filename).ok()?;
     if candidate.is_file() {
         return Some(candidate);
     }
-    let aliased = canonical_level_stem(stem);
-    if !aliased.eq_ignore_ascii_case(stem) {
+    let aliased = canonical_level_stem(trimmed);
+    if !aliased.eq_ignore_ascii_case(base) {
         let alias_file = format!("{aliased}.upk");
         let alias_path = ow_core::install::resolve_or_join(cooked, &alias_file).ok()?;
         if alias_path.is_file() {
@@ -1577,10 +1589,14 @@ impl StoryKismetRunner {
                                 });
                             }
                             if dur <= 0.0 {
-                                if let Some(last) = keyframes.last()
-                                    && last.time_sec > 0.0
+                                let max_finite_t = keyframes
+                                    .iter()
+                                    .filter_map(|k| k.time_sec.is_finite().then_some(k.time_sec))
+                                    .fold(None, |acc: Option<f32>, t| Some(acc.map_or(t, |m| m.max(t))));
+                                if let Some(max_t) = max_finite_t
+                                    && max_t > 0.0
                                     && let Some((pos, yaw_deg)) =
-                                        sample_matinee_keyframes(&keyframes, last.time_sec)
+                                        sample_matinee_keyframes(&keyframes, max_t)
                                 {
                                     commands.push(StoryKismetCommand::MoveStoryActor {
                                         actor_tag,
@@ -1688,13 +1704,15 @@ impl StoryKismetRunner {
             }
             let delay = sanitize_duration(edge.delay_sec);
             if delay > 0.0 {
-                self.edge_order_seq = self.edge_order_seq.saturating_add(1);
-                self.delayed_edges.push(PendingDelayedEdge {
-                    due_sec: self.elapsed_total_sec + f64::from(delay),
-                    order: self.edge_order_seq,
-                    target_node: edge.target_node,
-                    target_input: edge.target_input,
-                });
+                if self.delayed_edges.len() < MAX_KISMET_NODES.saturating_mul(4) {
+                    self.edge_order_seq = self.edge_order_seq.saturating_add(1);
+                    self.delayed_edges.push(PendingDelayedEdge {
+                        due_sec: self.elapsed_total_sec + f64::from(delay),
+                        order: self.edge_order_seq,
+                        target_node: edge.target_node,
+                        target_input: edge.target_input,
+                    });
+                }
             } else {
                 queue.push_back((edge.target_node, edge.target_input));
             }
@@ -1782,18 +1800,20 @@ pub fn lerp_yaw_deg(a: f32, b: f32, t: f32) -> f32 {
     if !a.is_finite() || !b.is_finite() || !t.is_finite() {
         return 0.0;
     }
-    let t = t.clamp(0.0, 1.0);
+    let a = f64::from(a) % 360.0;
+    let b = f64::from(b) % 360.0;
+    let t = f64::from(t.clamp(0.0, 1.0));
     let mut delta = (b - a) % 360.0;
     if delta > 180.0 {
         delta -= 360.0;
     } else if delta < -180.0 {
         delta += 360.0;
     }
-    let mut out = (a + delta * t) % 360.0;
+    let mut out = ((a + delta * t) % 360.0) as f32;
     if out < 0.0 {
         out += 360.0;
     }
-    if out == 360.0 {
+    if !out.is_finite() || out == 360.0 || out == 0.0 {
         out = 0.0;
     }
     out
@@ -1801,7 +1821,7 @@ pub fn lerp_yaw_deg(a: f32, b: f32, t: f32) -> f32 {
 
 /// Evaluates `[pos, yaw_deg]` along a sorted or unsorted slice of [`MatineeKeyframe`]s at `time_sec`.
 pub fn sample_matinee_keyframes(keyframes: &[MatineeKeyframe], time_sec: f32) -> Option<([f32; 3], f32)> {
-    let valid: Vec<MatineeKeyframe> = keyframes
+    let mut valid: Vec<MatineeKeyframe> = keyframes
         .iter()
         .copied()
         .filter(|k| k.time_sec.is_finite() && is_finite_vec3(k.pos) && k.yaw_deg.is_finite())
@@ -1809,6 +1829,7 @@ pub fn sample_matinee_keyframes(keyframes: &[MatineeKeyframe], time_sec: f32) ->
     if valid.is_empty() {
         return None;
     }
+    valid.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
     let t = if time_sec.is_finite() { time_sec } else { 0.0 };
     if valid.len() == 1 || t <= valid[0].time_sec {
         let first = valid[0];
@@ -1824,17 +1845,17 @@ pub fn sample_matinee_keyframes(keyframes: &[MatineeKeyframe], time_sec: f32) ->
         .unwrap_or(valid.len() - 1);
     let a = valid[next_idx.saturating_sub(1)];
     let b = valid[next_idx];
-    let span = b.time_sec - a.time_sec;
-    if span <= 0.0 {
+    let span = f64::from(b.time_sec) - f64::from(a.time_sec);
+    if !span.is_finite() || span <= 0.0 {
         return Some((a.pos, lerp_yaw_deg(a.yaw_deg, a.yaw_deg, 0.0)));
     }
-    let frac = ((t - a.time_sec) / span).clamp(0.0, 1.0);
+    let frac = ((f64::from(t) - f64::from(a.time_sec)) / span).clamp(0.0, 1.0);
     let pos = [
-        a.pos[0] + (b.pos[0] - a.pos[0]) * frac,
-        a.pos[1] + (b.pos[1] - a.pos[1]) * frac,
-        a.pos[2] + (b.pos[2] - a.pos[2]) * frac,
+        (f64::from(a.pos[0]) + (f64::from(b.pos[0]) - f64::from(a.pos[0])) * frac) as f32,
+        (f64::from(a.pos[1]) + (f64::from(b.pos[1]) - f64::from(a.pos[1])) * frac) as f32,
+        (f64::from(a.pos[2]) + (f64::from(b.pos[2]) - f64::from(a.pos[2])) * frac) as f32,
     ];
-    let yaw = lerp_yaw_deg(a.yaw_deg, b.yaw_deg, frac);
+    let yaw = lerp_yaw_deg(a.yaw_deg, b.yaw_deg, frac as f32);
     Some((pos, yaw))
 }
 
@@ -3718,6 +3739,37 @@ mod tests {
             KismetNodeKind::EmitCommand(StoryKismetCommand::PlayDialog { line_key, .. })
             if line_key == "SynthDialogLine"
         )));
+    }
+
+    #[test]
+    fn matinee_unsorted_keyframes_extreme_f32_and_mixed_case_upk_stems_are_safe() {
+        // Unsorted keyframes interpolate in chronological order.
+        let unsorted = [
+            MatineeKeyframe::new(2.0, [200.0, 0.0, 0.0], 180.0),
+            MatineeKeyframe::new(0.0, [0.0, 0.0, 0.0], 0.0),
+            MatineeKeyframe::new(1.0, [100.0, 0.0, 0.0], 90.0),
+        ];
+        let (p_half, yaw_half) = sample_matinee_keyframes(&unsorted, 0.5).unwrap();
+        assert!((p_half[0] - 50.0).abs() < 1e-3);
+        assert!((yaw_half - 45.0).abs() < 1e-3);
+        let (p_late, yaw_late) = sample_matinee_keyframes(&unsorted, 1.5).unwrap();
+        assert!((p_late[0] - 150.0).abs() < 1e-3);
+        assert!((yaw_late - 135.0).abs() < 1e-3);
+
+        // Extreme finite f32 inputs never overflow to NaN in lerp_yaw_deg or sample_matinee_keyframes.
+        let extreme_yaw = lerp_yaw_deg(-f32::MAX, f32::MAX, 0.5);
+        assert!(extreme_yaw.is_finite() && (0.0..360.0).contains(&extreme_yaw));
+        let extreme_kf = [
+            MatineeKeyframe::new(-f32::MAX, [-f32::MAX, 0.0, 0.0], -f32::MAX),
+            MatineeKeyframe::new(f32::MAX, [f32::MAX, 0.0, 0.0], f32::MAX),
+        ];
+        let (ep, ey) = sample_matinee_keyframes(&extreme_kf, 0.0).unwrap();
+        assert!(is_finite_vec3(ep) && ey.is_finite());
+
+        // Mixed-case .Upk extension & whitespace trim cleanly.
+        assert_eq!(canonical_level_stem("  GlacialIntro_P.Upk "), "Glacial_P");
+        assert_eq!(canonical_level_stem("SouthernShelf_P.uPk"), "SouthernShelf_P");
+        assert_eq!(canonical_level_stem("€Map.Upk"), "€Map");
     }
 
     #[test]
