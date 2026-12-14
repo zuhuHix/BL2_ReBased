@@ -134,6 +134,7 @@ pub struct Gpu {
     /// False while the window has a zero-sized drawable area (minimised); nothing is acquired then.
     drawable: bool,
     faults: Arc<Faults>,
+    adapter_device_type: wgpu::DeviceType,
     pub adapter: AdapterSummary,
 }
 
@@ -148,7 +149,9 @@ impl Gpu {
             ..Default::default()
         }))
         .map_err(|e| GpuError::NoAdapter(e.to_string()))?;
-        let summary = AdapterSummary::from_info(&adapter.get_info());
+        let info = adapter.get_info();
+        let adapter_device_type = info.device_type;
+        let summary = AdapterSummary::from_info(&info);
         let mut required_features = wgpu::Features::empty();
         if adapter
             .features()
@@ -191,10 +194,17 @@ impl Gpu {
             config,
             drawable: size.width > 0 && size.height > 0,
             faults,
+            adapter_device_type,
             adapter: summary,
         };
         gpu.check()?;
         Ok(gpu)
+    }
+
+    /// The wgpu adapter's [`wgpu::DeviceType`] (integrated, discrete, virtual, CPU, or other), captured once when
+    /// the adapter was selected (lane PERF-R2-WIRE-IGPU-AND-RAM; AI-assisted (Antigravity / Gemini 4 Neon)).
+    pub fn adapter_device_type(&self) -> wgpu::DeviceType {
+        self.adapter_device_type
     }
 
     /// The present mode asked for (`AutoVsync` or `AutoNoVsync`); wgpu picks the concrete mode from it.
@@ -323,5 +333,29 @@ mod tests {
     fn errors_read_as_one_line() {
         assert_eq!(GpuError::NoAdapter("none found".into()).to_string(), "no GPU adapter: none found");
         assert_eq!(GpuError::DeviceLost("Unknown: reset".into()).to_string(), "device lost: Unknown: reset");
+    }
+
+    #[test]
+    fn adapter_summary_formats_integrated_and_discrete_device_types() {
+        let mut info = wgpu::AdapterInfo {
+            name: "Test GPU".into(),
+            vendor: 0,
+            device: 0,
+            device_type: wgpu::DeviceType::IntegratedGpu,
+            driver: "drv".into(),
+            driver_info: "1.0".into(),
+            backend: wgpu::Backend::Vulkan,
+            device_pci_bus_id: String::new(),
+            subgroup_min_size: 0,
+            subgroup_max_size: 0,
+            transient_saves_memory: Some(false),
+            limit_bucket: None,
+        };
+        let igpu = AdapterSummary::from_info(&info);
+        assert_eq!(igpu.device_type, "IntegratedGpu");
+        assert_eq!(igpu.driver, "drv 1.0");
+        info.device_type = wgpu::DeviceType::DiscreteGpu;
+        let dgpu = AdapterSummary::from_info(&info);
+        assert_eq!(dgpu.device_type, "DiscreteGpu");
     }
 }
