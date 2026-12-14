@@ -403,6 +403,181 @@ pub(crate) fn resolve_virtual_asset<'a>(
         .map(|(_, v)| v.as_slice())
 }
 
+/// Canonical virtual package prefix for BL2 ECHO caller portraits (`Startup.upk`).
+pub const ECHO_PORTRAIT_PACKAGE_PREFIX: &str = "UI_HUD_EchoPortraits";
+
+/// Canonical virtual path of the fallback generic ECHO caller portrait (`Startup.upk`, **UNVERIFIED** live).
+pub const ECHO_GENERIC_PORTRAIT_VIRTUAL_PATH: &str = "UI_HUD_EchoPortraits/Echo-Generic.swf";
+
+/// Scaleform `/ package/...` alias for the fallback generic ECHO caller portrait (**UNVERIFIED** live).
+pub const ECHO_GENERIC_PORTRAIT_PACKAGE_ALIAS: &str = "/ package/UI_HUD_EchoPortraits/Echo-Generic";
+
+/// Canonical lowercase relative virtual URL from `ui_hud/hud.swf` to the generic ECHO caller portrait.
+pub const ECHO_GENERIC_PORTRAIT_REL_URL: &str = "../ui_hud_echoportraits/echo-generic.swf";
+
+/// Maps a caller display name or portrait key (e.g. `"Claptrap"`, `"Handsome Jack"`,
+/// `"Sir Hammerlock"`, `"Marcus"`, `"Roland"`, `"Lilith"`, `"Echo-Claptrap"`) to the lowercase
+/// `UI_HUD_EchoPortraits` SWF stem observed in `Startup.upk` (falling back to `"echo-generic"` for
+/// callers without a `UI_HUD_EchoPortraits` SWF such as `"Angel"` or unknown speakers;
+/// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** live).
+pub fn echo_portrait_stem_for_caller(caller: &str) -> &'static str {
+    let mut norm = String::with_capacity(caller.len());
+    for ch in caller.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            norm.push(ch.to_ascii_lowercase());
+        }
+    }
+    let key = norm.strip_prefix("echo").unwrap_or(&norm);
+    match key {
+        "claptrap" | "cl4ptp" => "echo-claptrap",
+        "jack" | "handsomejack" => "echo-jack",
+        "hammerlock" | "sirhammerlock" => "echo-sirhammerlock",
+        // Observed exact export spelling in `Startup.upk`: `UI_HUD_EchoPortraits.Echo-Markus`.
+        "marcus" | "markus" | "marcuskincaid" | "markuskincaid" => "echo-markus",
+        "roland" => "echo-roland",
+        "lilith" => "echo-lilith",
+        "firehawk" | "thefirehawk" => "echo-firehawk",
+        "mordecai" => "echo-mordecai",
+        "bloodwing" => "echo-bloodwing",
+        "brick" => "echo-brick",
+        "kingslab" | "slabking" => "echo-kingslab",
+        "scooter" => "echo-scooter",
+        "moxxi" | "madmoxxi" => "echo-moxxi",
+        "zed" | "drzed" | "doctorzed" => "echo-zed",
+        "tannis" | "patriciatannis" => "echo-tannis",
+        "tinytina" | "tina" => "echo-tinytina",
+        "ellie" => "echo-ellie",
+        "crazyearl" | "earl" => "echo-crazyearl",
+        "flynt" | "captainflynt" => "echo-flynt",
+        "blake" => "echo-blake",
+        "helena" | "helenapierce" => "echo-helena",
+        "flanksteak" => "echo-flanksteak",
+        "loader1340" => "echo-loader1340",
+        "mal" => "echo-mal",
+        "sheriff" | "sheriffoflynchwood" => "echo-sheriff",
+        "taggart" => "echo-taggart",
+        "tector" | "tectorhodunk" => "echo-tector",
+        "mickzaford" => "echo-mickzaford",
+        "motherkarima" | "karima" => "echo-motherkarima",
+        "motherkarimamasked" => "echo-motherkarimamasked",
+        "marshallfriedman" => "echo-marshallfriedman",
+        "doctorsamuels" | "drsamuels" => "echo-doctorsamuels",
+        "mrsharcheck" => "echo-mrsharcheck",
+        "hyperionfemale" => "echo-hyperionfemale",
+        "securityofficer" => "echo-securityofficer",
+        "una" => "echo-una",
+        "will" => "echo-will",
+        // `Angel` uses live-action video rather than a `UI_HUD_EchoPortraits.*` SWF in `Startup.upk`.
+        _ => "echo-generic",
+    }
+}
+
+/// Resolves a caller name or key (e.g. `"Claptrap"`, `"Handsome Jack"`, `"Sir Hammerlock"`,
+/// `"Angel"`, `"Marcus"`) to its canonical lowercase relative virtual URL from `ui_hud/hud.swf`
+/// (e.g. `"../ui_hud_echoportraits/echo-claptrap.swf"`, falling back cleanly to
+/// `"../ui_hud_echoportraits/echo-generic.swf"`).
+///
+/// AI-assisted (Antigravity / Gemini 4 Neon). Lane STORY-A1.
+pub fn resolve_echo_portrait_url(caller: &str) -> String {
+    let stem = echo_portrait_stem_for_caller(caller);
+    format!("../ui_hud_echoportraits/{stem}.swf")
+}
+
+/// Validates and normalizes an explicit ECHO portrait virtual path or Scaleform `/ package/...`
+/// path into a safe lowercase relative virtual URL from `ui_hud/hud.swf`
+/// (e.g. `"UI_HUD_EchoPortraits/Echo-Claptrap.swf"` or
+/// `"/ package/UI_HUD_EchoPortraits/Echo-Claptrap"` ->
+/// `"../ui_hud_echoportraits/echo-claptrap.swf"`).
+///
+/// Rejects empty paths, schemes/drive letters (`:`), NUL/control characters, query/fragment
+/// suffixes (`?`, `#`), percent-encoded escapes of those characters, and `..` traversal above the
+/// virtual root.
+///
+/// AI-assisted (Antigravity / Gemini 4 Neon). Lane STORY-A1.
+pub fn validate_echo_portrait_rel_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed
+        .chars()
+        .any(|c| matches!(c, ':' | '\0' | '?' | '#') || c.is_control())
+    {
+        return None;
+    }
+    // Reject percent-encoding tricks (`%00`, `%2e`, `%2f`, `%3a`, `%3f`, `%23`, etc.).
+    if trimmed.contains('%') {
+        return None;
+    }
+
+    let slashed = trimmed.replace('\\', "/");
+    let is_hud_relative = slashed.starts_with("./") || slashed.starts_with("../");
+
+    let candidate: String = if let Some(pkg) = strip_scaleform_package_prefix_local(&slashed) {
+        pkg
+    } else if let Some(root_rel) = slashed.strip_prefix('/') {
+        root_rel.to_string()
+    } else {
+        slashed
+    };
+
+    let mut stack: Vec<String> = if is_hud_relative {
+        vec!["ui_hud".to_string()]
+    } else {
+        Vec::new()
+    };
+
+    for seg in candidate.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            stack.pop()?;
+            continue;
+        }
+        if seg.chars().any(|c| matches!(c, ':' | '\0' | '?' | '#') || c.is_control()) {
+            return None;
+        }
+        stack.push(seg.to_ascii_lowercase());
+    }
+    if stack.is_empty() {
+        return None;
+    }
+
+    let last = stack.last()?;
+    if !last.ends_with(".swf") {
+        return None;
+    }
+
+    // Compute canonical relative URL from `ui_hud/hud.swf` (base dir = ["ui_hud"]).
+    if stack.len() >= 2 && stack[0] == "ui_hud" {
+        Some(stack[1..].join("/"))
+    } else {
+        Some(format!("../{}", stack.join("/")))
+    }
+}
+
+fn strip_scaleform_package_prefix_local(slashed: &str) -> Option<String> {
+    let trimmed = slashed.strip_prefix('/').unwrap_or(slashed);
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = if lower.starts_with(" package/") {
+        &trimmed[" package/".len()..]
+    } else if lower.starts_with("package/") {
+        &trimmed["package/".len()..]
+    } else {
+        return None;
+    };
+    let rest = rest.trim_matches('/');
+    if rest.is_empty() {
+        return None;
+    }
+    if rest.to_ascii_lowercase().ends_with(".swf") {
+        Some(rest.to_string())
+    } else {
+        Some(format!("{rest}.swf"))
+    }
+}
+
 /// Complete converted Borderlands 2 HUD Flash movie bundle ready for in-memory Ruffle playback.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -423,6 +598,7 @@ pub struct HudSwfBundle {
     /// - `"UI_HUD_AAIcons/AA-Assassin.swf"` and `"/ package/UI_HUD_AAIcons/AA-Assassin"` (optional, base `Startup.upk`; **UNVERIFIED** live)
     /// - `"UI_Tulip_SharedSkillIcons_Mech/AAIcon-MechroAA.swf"` and `"/ package/UI_Tulip_SharedSkillIcons_Mech/AAIcon-MechroAA"` (optional, Tulip DLC when installed; **UNVERIFIED** live)
     /// - `"UI_Lilac_SharedSkillIcons_Psyc/AAIcon-PsychoAA.swf"` and `"/ package/UI_Lilac_SharedSkillIcons_Psyc/AAIcon-PsychoAA"` (optional, Lilac DLC when installed; **UNVERIFIED** live)
+    /// - `"UI_HUD_EchoPortraits/<Name>.swf"` and `"/ package/UI_HUD_EchoPortraits/<Name>"` (optional ECHO caller portraits from `Startup.upk`, including `Echo-Generic` fallback; **UNVERIFIED** live)
     pub virtual_assets: BTreeMap<String, Vec<u8>>,
     /// Per-movie conversion reports in conversion order.
     pub reports: Vec<MovieConvertSummary>,
@@ -433,6 +609,20 @@ impl HudSwfBundle {
     /// or `../` prefixes when matching a bundled asset).
     pub fn resolve_asset(&self, url: &str) -> Option<&[u8]> {
         resolve_virtual_asset(&self.virtual_assets, url)
+    }
+
+    /// Resolves a caller name or key (e.g. `"Claptrap"`, `"Handsome Jack"`, `"Sir Hammerlock"`,
+    /// `"Angel"`, `"Marcus"`) to its lowercase relative virtual URL from `ui_hud/hud.swf`
+    /// (e.g. `"../ui_hud_echoportraits/echo-claptrap.swf"`), falling back cleanly to
+    /// `"../ui_hud_echoportraits/echo-generic.swf"` when that character's portrait SWF is absent
+    /// from [`Self::virtual_assets`].
+    pub fn resolve_echo_portrait_url(&self, caller: &str) -> String {
+        let candidate = resolve_echo_portrait_url(caller);
+        if self.resolve_asset(&candidate).is_some() {
+            candidate
+        } else {
+            ECHO_GENERIC_PORTRAIT_REL_URL.to_string()
+        }
     }
 }
 
@@ -3106,6 +3296,100 @@ fn stage_optional_action_skill_icon(
     true
 }
 
+/// Opportunistically extracts and converts every `UI_HUD_EchoPortraits.<Name>` `SwfMovie` export
+/// present in `package` (e.g. `Startup.upk`'s 38 base-game ECHO caller portraits including
+/// `Echo-Generic`, `Echo-Claptrap`, `Echo-Jack`, `Echo-SirHammerlock`, `Echo-Markus`,
+/// `Echo-Roland`, `Echo-Lilith`), staging each under both `"UI_HUD_EchoPortraits/<Name>.swf"` and
+/// `"/ package/UI_HUD_EchoPortraits/<Name>"`.
+///
+/// Narrows each portrait's sibling `Texture2D` list to textures matching `<Name>_*` (e.g.
+/// `Echo-Claptrap_I1`) so sibling portraits sharing the `UI_HUD_EchoPortraits` outer group are not
+/// redundantly decoded, and silently skips any missing/unreadable portrait so [`convert_hud_bundle`]
+/// never fails on stripped or synthetic packages.
+///
+/// AI-assisted (Antigravity / Gemini 4 Neon). Lane STORY-A1. **UNVERIFIED** live.
+fn stage_optional_echo_portraits(
+    package: &Package,
+    tfc_root: &Path,
+    font_libs: &BTreeMap<String, BTreeMap<String, Vec<u8>>>,
+    virtual_assets: &mut BTreeMap<String, Vec<u8>>,
+) -> usize {
+    let prefix_lower = "ui_hud_echoportraits.";
+    let mut staged = 0usize;
+
+    for raw_idx in 1..=package.exports.len() {
+        let idx = raw_idx as i32;
+        let Ok(cls) = class_name(package, idx) else {
+            continue;
+        };
+        if cls != "SwfMovie" {
+            continue;
+        }
+        let Ok(export_path) = package.path_of(idx) else {
+            continue;
+        };
+        if !export_path.to_ascii_lowercase().starts_with(prefix_lower) {
+            continue;
+        }
+        let Some(leaf) = export_path.get(prefix_lower.len()..) else {
+            continue;
+        };
+        if leaf.is_empty()
+            || leaf.contains('/')
+            || leaf.contains('\\')
+            || leaf.contains("..")
+            || leaf
+                .chars()
+                .any(|c| matches!(c, ':' | '\0' | '?' | '#') || c.is_control())
+        {
+            continue;
+        }
+
+        let Ok(mut movie) = extract_swf_movie(package, idx) else {
+            continue;
+        };
+        let leaf_lower = leaf.to_ascii_lowercase();
+        let leaf_under = format!("{leaf_lower}_");
+        let matching_textures: Vec<i32> = movie
+            .texture_exports
+            .iter()
+            .copied()
+            .filter(|&tex_idx| {
+                package
+                    .object(tex_idx)
+                    .map(|obj| {
+                        let lower = obj.name.to_ascii_lowercase();
+                        lower == leaf_lower || lower.starts_with(&leaf_under)
+                    })
+                    .unwrap_or(false)
+            })
+            .collect();
+        if !matching_textures.is_empty() {
+            movie.texture_exports = matching_textures;
+        }
+
+        let Ok(textures) = extract_swf_movie_textures(package, &movie, tfc_root) else {
+            continue;
+        };
+        let opts = ConvertOptions {
+            textures: &textures,
+            localization: None,
+            font_libraries: Some(font_libs),
+        };
+        let Ok(converted) = convert_gfx_to_swf(&movie.raw_data, &opts) else {
+            continue;
+        };
+
+        let virtual_path = format!("{ECHO_PORTRAIT_PACKAGE_PREFIX}/{leaf}.swf");
+        let package_alias = format!("/ package/{ECHO_PORTRAIT_PACKAGE_PREFIX}/{leaf}");
+        virtual_assets.insert(virtual_path, converted.bytes.clone());
+        virtual_assets.insert(package_alias, converted.bytes);
+        staged += 1;
+    }
+
+    staged
+}
+
 /// Loads and converts Borderlands 2's core HUD Flash movies directly from the player's installed
 /// `CookedPCConsole` packages (`Startup.upk` and `WillowGame.upk`) in memory, plus all optional
 /// Vault Hunter action-skill icon SWFs present in `Startup.upk` and installed DLC packages:
@@ -3256,6 +3540,10 @@ pub fn convert_hud_bundle(
             &mut virtual_assets,
         );
     }
+
+    // 8. Opportunistic ECHO caller portrait SWFs in `Startup.upk` (`UI_HUD_EchoPortraits.*`,
+    //    including `Echo-Generic` fallback; gracefully skipped when absent in synthetic packages).
+    let _ = stage_optional_echo_portraits(&startup, cooked, &font_libs, &mut virtual_assets);
 
     let reports = vec![
         MovieConvertSummary {
@@ -5248,6 +5536,266 @@ mod wf1_scope_tests {
             lossless_count,
             import_urls.len(),
             bundle.virtual_assets.len(),
+        );
+    }
+}
+
+#[cfg(test)]
+mod story_a1_echo_portrait_tests {
+    use super::*;
+    use ow_package::testkit::{Export, PackageBuilder};
+
+    fn find_real_game_root() -> Option<PathBuf> {
+        std::env::var_os("OW_BL2_ROOT")
+            .or_else(|| std::env::var_os("OPENWILLOW_BL2"))
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .or_else(|| {
+                [
+                    PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2"),
+                    PathBuf::from(r"D:\SteamLibrary\steamapps\common\Borderlands 2"),
+                ]
+                .into_iter()
+                .find(|p| p.is_dir())
+            })
+    }
+
+    fn make_minimal_fws_swf() -> Vec<u8> {
+        let mut body = Vec::new();
+        body.push(0x00); // empty RECT
+        body.extend_from_slice(&0x1800u16.to_le_bytes()); // 24 fps
+        body.extend_from_slice(&1u16.to_le_bytes()); // 1 frame
+        write_tag(&mut body, TAG_END, &[]);
+        let declared_len = (8 + body.len()) as u32;
+        let mut out = Vec::with_capacity(8 + body.len());
+        out.extend_from_slice(b"FWS");
+        out.push(9);
+        out.extend_from_slice(&declared_len.to_le_bytes());
+        out.extend_from_slice(&body);
+        out
+    }
+
+    fn build_synthetic_echo_package(portrait_leaves: &[&str]) -> Package {
+        let swf_bytes = make_minimal_fws_swf();
+        let mut pb = PackageBuilder::new_empty();
+        let pkg_core = pb.add_import("Core", "Package", 0, "Core");
+        let pkg_gfx = pb.add_import("Core", "Package", 0, "GFxUI");
+        let cls_pkg = pb.add_import("Core", "Class", pkg_core, "Package");
+        let cls_swf = pb.add_import("Core", "Class", pkg_gfx, "SwfMovie");
+
+        let group_idx = pb.add_export(cls_pkg, "UI_HUD_EchoPortraits", Vec::new());
+
+        let mut raw_body = Vec::with_capacity(4 + swf_bytes.len());
+        raw_body.extend_from_slice(&(swf_bytes.len() as u32).to_le_bytes());
+        raw_body.extend_from_slice(&swf_bytes);
+        let mut raw_prop_payload = vec![0u8; SWF_MOVIE_PROPERTY_OFFSET];
+        raw_prop_payload.extend_from_slice(&pb.tag("RawData", "ArrayProperty", &raw_body));
+        raw_prop_payload.extend_from_slice(&pb.none());
+
+        for leaf in portrait_leaves {
+            let mut exp = Export::new(cls_swf, leaf, raw_prop_payload.clone());
+            exp.outer = group_idx;
+            pb.add_export_with(exp);
+        }
+
+        let raw = pb.build();
+        Package::from_bytes(PathBuf::from("SynthEcho.upk"), "SynthEcho".to_string(), &raw)
+            .expect("synthetic echo package must parse")
+    }
+
+    #[test]
+    fn resolve_echo_portrait_url_maps_known_callers_and_falls_back_to_generic() {
+        assert_eq!(
+            resolve_echo_portrait_url("Claptrap"),
+            "../ui_hud_echoportraits/echo-claptrap.swf"
+        );
+        assert_eq!(
+            resolve_echo_portrait_url("CL4P-TP"),
+            "../ui_hud_echoportraits/echo-claptrap.swf"
+        );
+        assert_eq!(
+            resolve_echo_portrait_url("Handsome Jack"),
+            "../ui_hud_echoportraits/echo-jack.swf"
+        );
+        assert_eq!(
+            resolve_echo_portrait_url("Sir Hammerlock"),
+            "../ui_hud_echoportraits/echo-sirhammerlock.swf"
+        );
+        assert_eq!(
+            resolve_echo_portrait_url("Marcus"),
+            "../ui_hud_echoportraits/echo-markus.swf"
+        );
+        assert_eq!(
+            resolve_echo_portrait_url("Roland"),
+            "../ui_hud_echoportraits/echo-roland.swf"
+        );
+        assert_eq!(
+            resolve_echo_portrait_url("Lilith"),
+            "../ui_hud_echoportraits/echo-lilith.swf"
+        );
+        assert_eq!(
+            resolve_echo_portrait_url("Angel"),
+            ECHO_GENERIC_PORTRAIT_REL_URL
+        );
+        assert_eq!(
+            resolve_echo_portrait_url("Unknown Synth Speaker"),
+            ECHO_GENERIC_PORTRAIT_REL_URL
+        );
+        assert_eq!(resolve_echo_portrait_url(""), ECHO_GENERIC_PORTRAIT_REL_URL);
+    }
+
+    #[test]
+    fn validate_echo_portrait_rel_url_normalizes_valid_and_rejects_traversal_or_schemes() {
+        assert_eq!(
+            validate_echo_portrait_rel_url("UI_HUD_EchoPortraits/Echo-Claptrap.swf").as_deref(),
+            Some("../ui_hud_echoportraits/echo-claptrap.swf")
+        );
+        assert_eq!(
+            validate_echo_portrait_rel_url("../UI_HUD_EchoPortraits/Echo-Jack.swf").as_deref(),
+            Some("../ui_hud_echoportraits/echo-jack.swf")
+        );
+        assert_eq!(
+            validate_echo_portrait_rel_url("/ package/UI_HUD_EchoPortraits/Echo-SirHammerlock")
+                .as_deref(),
+            Some("../ui_hud_echoportraits/echo-sirhammerlock.swf")
+        );
+        assert_eq!(
+            validate_echo_portrait_rel_url("/UI_HUD_EchoPortraits/Echo-Generic.swf").as_deref(),
+            Some("../ui_hud_echoportraits/echo-generic.swf")
+        );
+
+        // Traversal, schemes, NUL, query, fragment, percent-encoding, non-SWF must all be rejected.
+        for bad in [
+            "",
+            "   ",
+            "../../etc/passwd.swf",
+            "UI_HUD_EchoPortraits/../../escape.swf",
+            "http://example.com/Echo-Jack.swf",
+            "https://example.com/Echo-Jack.swf",
+            "file:///C:/secret.swf",
+            "C:\\Windows\\Echo-Jack.swf",
+            "UI_HUD_EchoPortraits/Echo-Jack.swf?x=1",
+            "UI_HUD_EchoPortraits/Echo-Jack.swf#frag",
+            "UI_HUD_EchoPortraits/Echo\0Jack.swf",
+            "UI_HUD_EchoPortraits/%2e%2e/escape.swf",
+            "UI_HUD_EchoPortraits/Echo-Jack.png",
+        ] {
+            assert_eq!(
+                validate_echo_portrait_rel_url(bad),
+                None,
+                "expected invalid portrait URL to be rejected: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stage_optional_echo_portraits_stages_both_aliases_and_bundle_falls_back_to_generic() {
+        let pkg = build_synthetic_echo_package(&["Echo-Generic", "Echo-Claptrap", "Echo-Jack"]);
+        let font_libs = BTreeMap::new();
+        let mut virtual_assets = BTreeMap::new();
+        let staged = stage_optional_echo_portraits(
+            &pkg,
+            Path::new("."),
+            &font_libs,
+            &mut virtual_assets,
+        );
+        assert_eq!(staged, 3);
+        for leaf in ["Echo-Generic", "Echo-Claptrap", "Echo-Jack"] {
+            let swf_key = format!("UI_HUD_EchoPortraits/{leaf}.swf");
+            let pkg_key = format!("/ package/UI_HUD_EchoPortraits/{leaf}");
+            let a = virtual_assets
+                .get(&swf_key)
+                .unwrap_or_else(|| panic!("missing {swf_key}"));
+            let b = virtual_assets
+                .get(&pkg_key)
+                .unwrap_or_else(|| panic!("missing {pkg_key}"));
+            assert_eq!(a, b);
+            assert_eq!(&a[0..3], b"FWS");
+        }
+
+        let bundle = HudSwfBundle {
+            hud_swf: make_minimal_fws_swf(),
+            virtual_assets,
+            reports: Vec::new(),
+        };
+        assert_eq!(
+            bundle.resolve_echo_portrait_url("Claptrap"),
+            "../ui_hud_echoportraits/echo-claptrap.swf"
+        );
+        assert_eq!(
+            bundle.resolve_echo_portrait_url("Handsome Jack"),
+            "../ui_hud_echoportraits/echo-jack.swf"
+        );
+        // `Echo-SirHammerlock` is not in this synthetic bundle -> falls back to `Echo-Generic`.
+        assert_eq!(
+            bundle.resolve_echo_portrait_url("Sir Hammerlock"),
+            ECHO_GENERIC_PORTRAIT_REL_URL
+        );
+
+        // Empty package stages 0 portraits without error.
+        let empty_pkg = build_synthetic_echo_package(&[]);
+        let mut empty_assets = BTreeMap::new();
+        assert_eq!(
+            stage_optional_echo_portraits(&empty_pkg, Path::new("."), &font_libs, &mut empty_assets),
+            0
+        );
+        assert!(empty_assets.is_empty());
+    }
+
+    #[test]
+    #[ignore = "reads installed Borderlands 2 Startup.upk and WillowGame.upk"]
+    fn real_install_convert_hud_bundle_stages_echo_portraits() {
+        let Some(game_root) = find_real_game_root() else {
+            return;
+        };
+        let cooked = install::cooked_or_join(&game_root).expect("resolve CookedPCConsole");
+        if !cooked.is_dir() {
+            return;
+        }
+        let bundle =
+            convert_hud_bundle(&cooked, None).expect("convert_hud_bundle must succeed on BL2");
+        assert_eq!(bundle.reports.len(), 5);
+        for leaf in [
+            "Echo-Generic",
+            "Echo-Claptrap",
+            "Echo-Jack",
+            "Echo-SirHammerlock",
+            "Echo-Markus",
+            "Echo-Roland",
+            "Echo-Lilith",
+        ] {
+            let swf_key = format!("UI_HUD_EchoPortraits/{leaf}.swf");
+            let pkg_key = format!("/ package/UI_HUD_EchoPortraits/{leaf}");
+            let a = bundle
+                .virtual_assets
+                .get(&swf_key)
+                .unwrap_or_else(|| panic!("missing staged portrait {swf_key}"));
+            let b = bundle
+                .virtual_assets
+                .get(&pkg_key)
+                .unwrap_or_else(|| panic!("missing staged portrait alias {pkg_key}"));
+            assert_eq!(a, b);
+            assert_eq!(&a[0..3], b"FWS");
+            let (_v, body, hdr_end) = unpack_movie_body(a).unwrap();
+            let tags = read_tags(&body, hdr_end, body.len()).unwrap();
+            assert!(tags.iter().all(|(c, _)| *c < 1000));
+            assert!(tags.iter().any(|(c, _)| *c == TAG_BITS_LOSSLESS2));
+        }
+        assert_eq!(
+            bundle.resolve_echo_portrait_url("Claptrap"),
+            "../ui_hud_echoportraits/echo-claptrap.swf"
+        );
+        assert_eq!(
+            bundle.resolve_echo_portrait_url("Sir Hammerlock"),
+            "../ui_hud_echoportraits/echo-sirhammerlock.swf"
+        );
+        assert_eq!(
+            bundle.resolve_echo_portrait_url("Marcus"),
+            "../ui_hud_echoportraits/echo-markus.swf"
+        );
+        assert_eq!(
+            bundle.resolve_echo_portrait_url("Angel"),
+            ECHO_GENERIC_PORTRAIT_REL_URL
         );
     }
 }
