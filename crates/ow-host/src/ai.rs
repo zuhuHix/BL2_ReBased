@@ -2692,8 +2692,15 @@ impl WorldEncounterDirector {
                 };
             }
             if sp.id.is_empty() || !used_ids.insert(sp.id.clone()) {
-                let disambiguated = format!("{}#{}", sp.id, clean_spawns.len());
-                used_ids.insert(disambiguated.clone());
+                let base = sp.id.clone();
+                let mut suffix = clean_spawns.len();
+                let disambiguated = loop {
+                    let cand = format!("{base}#{suffix}");
+                    if used_ids.insert(cand.clone()) {
+                        break cand;
+                    }
+                    suffix = suffix.saturating_add(1);
+                };
                 sp.id = disambiguated;
             }
             den_states.insert(sp.id.clone(), DenRuntimeState::default());
@@ -2990,12 +2997,16 @@ impl WorldEncounterDirector {
     /// Advances den proximity activation/respawn, elemental DoT ticks, shield recharge, and enemy combat AI by
     /// `dt_sec` seconds for the player at `player_location`.
     ///
-    /// Ignores non-finite coordinates or non-positive/non-finite `dt_sec` without mutating state.
+    /// Ignores non-finite coordinates or non-positive/non-finite `dt_sec` without mutating state, and clamps
+    /// finite `dt_sec` to `5.0` seconds (`UNVERIFIED` host guardrail) to prevent teleportation or overflow on
+    /// frame hitches.
     pub fn step(&mut self, player_location: [f64; 3], dt_sec: f32) -> WorldEncounterStepReport {
+        const MAX_ENCOUNTER_STEP_DT_SEC: f32 = 5.0;
         let mut report = WorldEncounterStepReport::default();
         if !dt_sec.is_finite() || dt_sec <= 0.0 || !player_location.iter().all(|c| c.is_finite()) {
             return report;
         }
+        let dt_sec = dt_sec.min(MAX_ENCOUNTER_STEP_DT_SEC);
 
         // 1. Proximity activation & timed den respawn.
         for den_idx in 0..self.spawns.len() {
@@ -3095,11 +3106,13 @@ impl WorldEncounterDirector {
                 enemy.active_dots.retain(|d| d.remaining_sec > 0.0);
 
                 if !took_dot_damage && enemy.max_shield > 0.0 && enemy.shield < enemy.max_shield {
-                    if enemy.shield_recharge_delay_sec > 0.0 {
-                        enemy.shield_recharge_delay_sec = (enemy.shield_recharge_delay_sec - dt_sec).max(0.0);
+                    let prev_delay = enemy.shield_recharge_delay_sec.max(0.0);
+                    if prev_delay > 0.0 {
+                        enemy.shield_recharge_delay_sec = (prev_delay - dt_sec).max(0.0);
                     }
-                    if enemy.shield_recharge_delay_sec <= 0.0 {
-                        let gain = enemy.max_shield * ENEMY_SHIELD_RECHARGE_RATE_FRAC * dt_sec;
+                    let recharge_dt = (dt_sec - prev_delay).max(0.0);
+                    if recharge_dt > 0.0 {
+                        let gain = enemy.max_shield * ENEMY_SHIELD_RECHARGE_RATE_FRAC * recharge_dt;
                         enemy.shield = (enemy.shield + gain).min(enemy.max_shield);
                     }
                 }
@@ -3136,6 +3149,8 @@ impl WorldEncounterDirector {
                         next.state = WorldEnemyAiState::Idle;
                         next.hp = next.max_hp;
                         next.shield = next.max_shield;
+                        next.shield_recharge_delay_sec = 0.0;
+                        next.active_dots.clear();
                     } else if let Some(dir) = unit_dir_3d(next.location, next.home_location) {
                         next.location = [
                             next.location[0] + dir[0] * step_dist,
@@ -3155,10 +3170,10 @@ impl WorldEncounterDirector {
                     }
                 }
                 WorldEnemyAiState::RushMelee => {
+                    let attack_range = f64::from(next.archetype.attack_range_uu());
+                    let mut cur_dist = dist_player;
                     if let Some(dir) = unit_dir_3d(next.location, player_location) {
                         next.yaw_deg = yaw_deg_from_xy(dir[0], dir[1]);
-                        let attack_range = f64::from(next.archetype.attack_range_uu());
-                        let mut cur_dist = dist_player;
                         if cur_dist > attack_range {
                             let is_leaper = matches!(
                                 next.archetype,
@@ -3181,19 +3196,19 @@ impl WorldEncounterDirector {
                             ];
                             cur_dist = dist_3d(next.location, player_location);
                         }
-                        if cur_dist <= attack_range && next.attack_cooldown_sec <= 0.0 {
-                            let dmg = next.archetype.damage();
-                            let elem = next.archetype.attack_element();
-                            report.player_melee_damage += dmg;
-                            report.melee_hits.push(EnemyMeleeHit {
-                                attacker_id: next.entity_id,
-                                archetype: next.archetype,
-                                origin: [next.location[0] as f32, next.location[1] as f32, next.location[2] as f32],
-                                damage: dmg,
-                                element: elem,
-                            });
-                            next.attack_cooldown_sec = next.archetype.attack_cooldown_sec();
-                        }
+                    }
+                    if cur_dist <= attack_range && next.attack_cooldown_sec <= 0.0 {
+                        let dmg = next.archetype.damage();
+                        let elem = next.archetype.attack_element();
+                        report.player_melee_damage += dmg;
+                        report.melee_hits.push(EnemyMeleeHit {
+                            attacker_id: next.entity_id,
+                            archetype: next.archetype,
+                            origin: [next.location[0] as f32, next.location[1] as f32, next.location[2] as f32],
+                            damage: dmg,
+                            element: elem,
+                        });
+                        next.attack_cooldown_sec = next.archetype.attack_cooldown_sec();
                     }
                 }
                 WorldEnemyAiState::StrafeCover => {
@@ -3202,9 +3217,9 @@ impl WorldEncounterDirector {
                         next.strafe_dir = -next.strafe_dir;
                         next.strafe_timer_sec = 1.4 + self.next_unit_f32() * 1.1;
                     }
+                    let attack_range = f64::from(next.archetype.attack_range_uu());
                     if let Some(dir) = unit_dir_3d(next.location, player_location) {
                         next.yaw_deg = yaw_deg_from_xy(dir[0], dir[1]);
-                        let attack_range = f64::from(next.archetype.attack_range_uu());
                         let min_pref = attack_range * 0.35;
                         let max_pref = attack_range * 0.85;
                         let speed = f64::from(next.archetype.move_speed_uu());
@@ -3237,21 +3252,21 @@ impl WorldEncounterDirector {
                                 ];
                             }
                         }
+                    }
 
-                        let post_dist = dist_3d(next.location, player_location);
-                        if post_dist <= attack_range && next.attack_cooldown_sec <= 0.0 {
-                            let muzzle = [next.location[0], next.location[1], next.location[2] + 64.0];
-                            let aim_target = [player_location[0], player_location[1], player_location[2] + 48.0];
-                            if let Some(shot_dir) = unit_dir_3d(muzzle, aim_target) {
-                                report.projectiles.push(EnemyProjectileShot {
-                                    origin: [muzzle[0] as f32, muzzle[1] as f32, muzzle[2] as f32],
-                                    direction: [shot_dir[0] as f32, shot_dir[1] as f32, shot_dir[2] as f32],
-                                    speed_uu: next.archetype.projectile_speed_uu(),
-                                    damage: next.archetype.damage(),
-                                    element: next.archetype.attack_element(),
-                                });
-                                next.attack_cooldown_sec = next.archetype.attack_cooldown_sec();
-                            }
+                    let post_dist = dist_3d(next.location, player_location);
+                    if post_dist <= attack_range && next.attack_cooldown_sec <= 0.0 {
+                        let muzzle = [next.location[0], next.location[1], next.location[2] + 64.0];
+                        let aim_target = [player_location[0], player_location[1], player_location[2] + 48.0];
+                        if let Some(shot_dir) = unit_dir_3d(muzzle, aim_target) {
+                            report.projectiles.push(EnemyProjectileShot {
+                                origin: [muzzle[0] as f32, muzzle[1] as f32, muzzle[2] as f32],
+                                direction: [shot_dir[0] as f32, shot_dir[1] as f32, shot_dir[2] as f32],
+                                speed_uu: next.archetype.projectile_speed_uu(),
+                                damage: next.archetype.damage(),
+                                element: next.archetype.attack_element(),
+                            });
+                            next.attack_cooldown_sec = next.archetype.attack_cooldown_sec();
                         }
                     }
                 }
@@ -3692,12 +3707,70 @@ mod world_enemy_tests {
     }
 
     #[test]
+    fn world_encounter_overlap_attack_exact_shield_delay_and_dt_clamp() {
+        // 1. Overlapping player position still allows melee hit (no freeze on zero distance).
+        let melee_sp = WorldEnemySpawnPoint {
+            id: "overlap_melee".to_string(),
+            location: [0.0, 0.0, 0.0],
+            yaw_deg: 0.0,
+            archetype: WorldEnemyKind::PsychoMelee,
+            den_radius_uu: 128.0,
+            max_active: 1,
+            respawn_delay_sec: 10.0,
+            is_boss: false,
+            level_name: String::new(),
+        };
+        let mut dir = WorldEncounterDirector::new(vec![melee_sp], 42);
+        dir.step([0.0, 0.0, 0.0], 0.1); // spawn + Idle -> RushMelee
+        let exact_pos = dir.enemies().values().next().unwrap().location;
+        let rep = dir.step(exact_pos, 0.1);
+        assert!(
+            rep.player_melee_damage > 0.0 && !rep.melee_hits.is_empty(),
+            "melee enemy overlapping exact player position must still attack"
+        );
+
+        // 2. Shield delay boundary consumes zero recharge on the exact tick delay hits 0.
+        let shielded_sp = WorldEnemySpawnPoint {
+            id: "shield_check".to_string(),
+            location: [0.0, 0.0, 0.0],
+            yaw_deg: 0.0,
+            archetype: WorldEnemyKind::MarauderRanged,
+            den_radius_uu: 128.0,
+            max_active: 1,
+            respawn_delay_sec: 10.0,
+            is_boss: false,
+            level_name: String::new(),
+        };
+        let mut sdir = WorldEncounterDirector::new(vec![shielded_sp], 7);
+        sdir.step([200.0, 0.0, 0.0], 0.1);
+        let eid = sdir.enemies().values().next().unwrap().entity_id;
+        let _ = sdir.apply_damage(eid, 10.0, None);
+        let damaged_shield = sdir.enemy(eid).unwrap().shield;
+        let delay = sdir.enemy(eid).unwrap().shield_recharge_delay_sec;
+        sdir.step([200.0, 0.0, 0.0], delay);
+        assert!(
+            (sdir.enemy(eid).unwrap().shield - damaged_shield).abs() < 1e-4,
+            "shield must not recharge during the exact delay window"
+        );
+
+        // 3. Huge finite dt_sec is clamped safely without NaN/Inf teleportation.
+        sdir.step([200.0, 0.0, 0.0], f32::MAX);
+        let e = sdir.enemy(eid).unwrap();
+        assert!(e.location.iter().all(|c| c.is_finite()));
+        assert!(e.shield.is_finite());
+    }
+
+    #[test]
     #[ignore = "needs installed Borderlands 2 CookedPCConsole"]
     fn extract_population_dens_finds_spawns_in_southern_shelf() {
-        let root = std::env::var_os("OW_BL2_ROOT")
+        let root = std::env::var_os("BL2_DIR")
+            .or_else(|| std::env::var_os("OW_BL2_ROOT"))
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2"));
-        let install = crate::find_install(&root).expect("installed Borderlands 2 folder");
+        let Ok(install) = crate::find_install(&root) else {
+            eprintln!("skipping extract_population_dens_finds_spawns_in_southern_shelf: no BL2 install at {}", root.display());
+            return;
+        };
 
         let shelf = extract_population_dens_from_packages(&install.cooked, &["SouthernShelf_P"]);
         let glacial = extract_population_dens_from_packages(&install.cooked, &["GlacialIntro_P"]);
