@@ -125,6 +125,7 @@ pub mod overlay;
 pub mod play;
 pub mod projectiles;
 pub mod slice_gate;
+pub mod vehicles;
 pub mod weapon;
 pub mod weapon_firing_data;
 pub mod world;
