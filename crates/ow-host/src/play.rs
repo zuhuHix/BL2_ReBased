@@ -1409,7 +1409,18 @@ impl PlayWorld {
         });
         let mut portals = self.story_portals.clone().unwrap_or_default();
         portals.mark_arrived_at(origin, 0.0);
-        let controller = EarlyCampaignController::for_map(&self.map_label, origin, save, portals);
+        // Anchor to PlayerStart's spawn yaw (`spawn_rotation.yaw`, initialized from `mover.view`
+        // at map spawn) so rebuilding after the player turns never rotates the map's actors/portals.
+        let raw_yaw =
+            (f64::from(self.spawn_rotation.yaw) * std::f64::consts::TAU / 65536.0) as f32;
+        let spawn_yaw_rad = if raw_yaw.is_finite() { raw_yaw } else { 0.0 };
+        let controller = EarlyCampaignController::for_map_with_yaw(
+            &self.map_label,
+            origin,
+            spawn_yaw_rad,
+            save,
+            portals,
+        );
         self.saved_campaign_state = Some(controller.save_state().clone());
         self.early_campaign = Some(controller);
         self.last_early_campaign_actors.clear();

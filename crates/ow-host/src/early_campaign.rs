@@ -496,6 +496,7 @@ pub struct EarlyCampaignController {
     map_name: String,
     mode: MapMode,
     spawn_origin_uu: [f32; 3],
+    spawn_yaw_rad: f32,
     save: CampaignSaveState,
     kismet: StoryKismetRunner,
     interactables: StoryInteractablesState,
@@ -527,15 +528,32 @@ pub struct EarlyCampaignController {
 
 impl EarlyCampaignController {
     /// Constructs a campaign controller for `map_name`, anchoring NPCs, enemies, bosses, and
-    /// story interactables relative to `spawn_origin_uu` while restoring exact mid-campaign state
-    /// from `save` and preserving cooked or caller-provided `portals`.
+    /// story interactables relative to `spawn_origin_uu` facing `+X` (`spawn_yaw_rad = 0.0`)
+    /// while restoring exact mid-campaign state from `save` and preserving cooked or
+    /// caller-provided `portals`.
     pub fn for_map(
         map_name: &str,
         spawn_origin_uu: [f32; 3],
+        save: CampaignSaveState,
+        portals: LevelTravelPortalSet,
+    ) -> Self {
+        Self::for_map_with_yaw(map_name, spawn_origin_uu, 0.0, save, portals)
+    }
+
+    /// Constructs a campaign controller for `map_name`, anchoring NPCs, enemies, bosses, and
+    /// story interactables relative to `spawn_origin_uu` rotated by `spawn_yaw_rad` around `+Z`
+    /// (matching UE3's `PlayerStart` yaw in left-handed Z-up coordinates) while restoring exact
+    /// mid-campaign state from `save` and preserving cooked or caller-provided `portals`
+    /// (AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in placement).
+    pub fn for_map_with_yaw(
+        map_name: &str,
+        spawn_origin_uu: [f32; 3],
+        spawn_yaw_rad: f32,
         mut save: CampaignSaveState,
         portals: LevelTravelPortalSet,
     ) -> Self {
         let origin = sanitize_pos(spawn_origin_uu);
+        let spawn_yaw = if spawn_yaw_rad.is_finite() { spawn_yaw_rad } else { 0.0 };
         let mode = MapMode::from_map_name(map_name);
         let clean_map_name = sanitize_map_label(map_name);
 
@@ -559,7 +577,7 @@ impl EarlyCampaignController {
         // Preserve caller-supplied / cooked portals when present; otherwise seed spawn-anchored
         // stand-in portals for known opening-campaign maps so transitions remain reachable.
         let portals = if portals.portals().is_empty() {
-            build_spawn_anchored_portals(mode, origin)
+            build_spawn_anchored_portals(mode, origin, spawn_yaw)
         } else {
             portals
         };
@@ -570,16 +588,28 @@ impl EarlyCampaignController {
 
         match mode {
             MapMode::Chapter1Glacial => {
-                init_chapter1_glacial(origin, &mut save, &mut actors, &mut interactables);
+                init_chapter1_glacial(origin, spawn_yaw, &mut save, &mut actors, &mut interactables);
             }
             MapMode::Chapter2SouthernShelf => {
-                init_chapter2_southern_shelf(origin, &mut save, &mut actors, &mut interactables);
+                init_chapter2_southern_shelf(
+                    origin,
+                    spawn_yaw,
+                    &mut save,
+                    &mut actors,
+                    &mut interactables,
+                );
             }
             MapMode::Chapter3ThreeHornsDivide => {
-                init_chapter3_three_horns(origin, &mut save, &mut actors, &mut interactables);
+                init_chapter3_three_horns(
+                    origin,
+                    spawn_yaw,
+                    &mut save,
+                    &mut actors,
+                    &mut interactables,
+                );
             }
             MapMode::SanctuaryHub => {
-                init_sanctuary_hub(origin, &mut save, &mut actors);
+                init_sanctuary_hub(origin, spawn_yaw, &mut save, &mut actors);
             }
             MapMode::Unknown => {}
         }
@@ -590,6 +620,7 @@ impl EarlyCampaignController {
             map_name: clean_map_name,
             mode,
             spawn_origin_uu: origin,
+            spawn_yaw_rad: spawn_yaw,
             save,
             kismet,
             interactables,
@@ -1382,7 +1413,7 @@ impl EarlyCampaignController {
             return;
         }
         // Move Claptrap toward the pistol cabinet and unlock the cabinet pickup.
-        let shelter_pos = anchor(self.spawn_origin_uu, [520.0, 90.0, 0.0]);
+        let shelter_pos = anchor_yaw(self.spawn_origin_uu, self.spawn_yaw_rad, [520.0, 90.0, 0.0]);
         if let Some(ct) = self.actors.iter_mut().find(|a| a.id == "claptrap") {
             ct.feet_pos_uu = shelter_pos;
             ct.talk_timer_sec = NPC_TALK_ANIM_SEC;
@@ -1413,7 +1444,7 @@ impl EarlyCampaignController {
         let mut cabinet = StoryInteractable::story_pickup(
             INTERACTABLE_PISTOL_CABINET,
             "Pistol Cabinet",
-            anchor(self.spawn_origin_uu, [600.0, 120.0, 45.0]),
+            anchor_yaw(self.spawn_origin_uu, self.spawn_yaw_rad, [600.0, 120.0, 45.0]),
             Some("starter_pistol".to_string()),
         )
         .with_prompt("[E] Loot Pistol Cabinet");
@@ -2381,10 +2412,12 @@ enum InteractCandidate {
 
 fn init_chapter1_glacial(
     origin: [f32; 3],
+    spawn_yaw_rad: f32,
     save: &mut CampaignSaveState,
     actors: &mut Vec<ManagedStoryActor>,
     interactables: &mut StoryInteractablesState,
 ) {
+    let face_player_yaw = spawn_yaw_rad + std::f32::consts::PI;
     if save.mission_status(MISSION_MY_FIRST_GUN) == MissionSaveStatus::NotStarted {
         save.start_mission(MISSION_MY_FIRST_GUN, true);
     }
@@ -2414,40 +2447,39 @@ fn init_chapter1_glacial(
         save.mark_story_flag(FLAG_GLACIAL_EXIT_UNLOCKED);
     }
 
-    // Friendly Claptrap placed visibly ahead of spawn facing back toward the player.
+    // Friendly Claptrap placed visibly ahead of spawn along PlayerStart yaw facing back toward the player.
     let claptrap_pos = if followed || got_gun {
-        anchor(origin, [520.0, 90.0, 0.0])
+        anchor_yaw(origin, spawn_yaw_rad, [520.0, 90.0, 0.0])
     } else {
-        anchor(origin, [240.0, 0.0, 0.0])
+        anchor_yaw(origin, spawn_yaw_rad, [260.0, 20.0, 0.0])
     };
     actors.push(ManagedStoryActor::friendly(
         "claptrap",
         StoryActorArchetype::Claptrap,
         claptrap_pos,
-        std::f32::consts::PI,
+        face_player_yaw,
         1u32,
     ));
 
-    // Pistol cabinet (ready after following Claptrap, or already collected on reload).
-    if followed || got_gun {
-        let mut cabinet = StoryInteractable::story_pickup(
-            INTERACTABLE_PISTOL_CABINET,
-            "Pistol Cabinet",
-            anchor(origin, [600.0, 120.0, 45.0]),
-            Some("starter_pistol".to_string()),
-        )
-        .with_prompt("[E] Loot Pistol Cabinet");
-        if got_gun {
-            cabinet.state = StoryInteractableState::Collected;
-        }
-        interactables.push(cabinet);
+    // Pistol cabinet at Claptrap's shelter (always physically present in the shelter so players
+    // can walk straight to it or follow Claptrap there; marked Collected on reload if looted).
+    let mut cabinet = StoryInteractable::story_pickup(
+        INTERACTABLE_PISTOL_CABINET,
+        "Pistol Cabinet",
+        anchor_yaw(origin, spawn_yaw_rad, [600.0, 120.0, 45.0]),
+        Some("starter_pistol".to_string()),
+    )
+    .with_prompt("[E] Loot Pistol Cabinet");
+    if got_gun {
+        cabinet.state = StoryInteractableState::Collected;
     }
+    interactables.push(cabinet);
 
     // Power breaker switch unlocking `"glacial_gate"`.
     let mut power_switch = StoryInteractable::power_switch(
         INTERACTABLE_CLAPTRAP_POWER_SWITCH,
         "Power Switch",
-        anchor(origin, [820.0, -100.0, 50.0]),
+        anchor_yaw(origin, spawn_yaw_rad, [820.0, -100.0, 50.0]),
         Some(DOOR_TAG_GLACIAL_GATE.to_string()),
     )
     .with_prompt("[E] Flip Power Switch")
@@ -2459,13 +2491,13 @@ fn init_chapter1_glacial(
 
     // Knuckle Dragger + 2 Bullymong Monglet escorts (visible once gate switch is flipped,
     // staying dead/inactive when already defeated in save).
-    let kd_pos = anchor(origin, [1800.0, 0.0, 0.0]);
+    let kd_pos = anchor_yaw(origin, spawn_yaw_rad, [1800.0, 0.0, 0.0]);
     let kd_visible = gate_flipped && !kd_defeated;
     actors.push(ManagedStoryActor::hostile(
         "knuckle_dragger",
         StoryActorArchetype::BossKnuckleDragger,
         kd_pos,
-        std::f32::consts::PI,
+        face_player_yaw,
         ActorVitals { level: 2, max_health: 240.0, max_shield: 0.0 },
         Some(BOSS_ID_KNUCKLE_DRAGGER),
         Some("knuckle_dragger_wave"),
@@ -2475,8 +2507,8 @@ fn init_chapter1_glacial(
     actors.push(ManagedStoryActor::hostile(
         "glacial_monglet_1",
         StoryActorArchetype::BullymongMonglet,
-        anchor(origin, [1680.0, -140.0, 0.0]),
-        std::f32::consts::PI,
+        anchor_yaw(origin, spawn_yaw_rad, [1680.0, -140.0, 0.0]),
+        face_player_yaw,
         ActorVitals { level: 1, max_health: 55.0, max_shield: 0.0 },
         None,
         Some("knuckle_dragger_wave"),
@@ -2486,8 +2518,8 @@ fn init_chapter1_glacial(
     actors.push(ManagedStoryActor::hostile(
         "glacial_monglet_2",
         StoryActorArchetype::BullymongMonglet,
-        anchor(origin, [1680.0, 140.0, 0.0]),
-        std::f32::consts::PI,
+        anchor_yaw(origin, spawn_yaw_rad, [1680.0, 140.0, 0.0]),
+        face_player_yaw,
         ActorVitals { level: 1, max_health: 55.0, max_shield: 0.0 },
         None,
         Some("knuckle_dragger_wave"),
@@ -2514,10 +2546,12 @@ fn init_chapter1_glacial(
 
 fn init_chapter2_southern_shelf(
     origin: [f32; 3],
+    spawn_yaw_rad: f32,
     save: &mut CampaignSaveState,
     actors: &mut Vec<ManagedStoryActor>,
     interactables: &mut StoryInteractablesState,
 ) {
+    let face_player_yaw = spawn_yaw_rad + std::f32::consts::PI;
     let berg_status = save.mission_status(MISSION_CLEANING_UP_THE_BERG);
     if berg_status == MissionSaveStatus::NotStarted {
         save.start_mission(MISSION_CLEANING_UP_THE_BERG, true);
@@ -2552,19 +2586,19 @@ fn init_chapter2_southern_shelf(
         save.mark_story_flag(FLAG_SOUTHERN_SHELF_EXIT_UNLOCKED);
     }
 
-    // Friendly Sir Hammerlock & Claptrap at Liar's Berg.
+    // Friendly Sir Hammerlock & Claptrap at Liar's Berg cleanly ahead of spawn.
     actors.push(ManagedStoryActor::friendly(
         "sir_hammerlock",
         StoryActorArchetype::SirHammerlock,
-        anchor(origin, [320.0, -90.0, 0.0]),
-        std::f32::consts::PI,
+        anchor_yaw(origin, spawn_yaw_rad, [340.0, -90.0, 0.0]),
+        face_player_yaw,
         4u32,
     ));
     actors.push(ManagedStoryActor::friendly(
         "claptrap",
         StoryActorArchetype::Claptrap,
-        anchor(origin, [260.0, 110.0, 0.0]),
-        std::f32::consts::PI,
+        anchor_yaw(origin, spawn_yaw_rad, [290.0, 110.0, 0.0]),
+        face_player_yaw,
         3u32,
     ));
 
@@ -2573,8 +2607,8 @@ fn init_chapter2_southern_shelf(
     actors.push(ManagedStoryActor::hostile(
         "liars_berg_monglet_1",
         StoryActorArchetype::BullymongMonglet,
-        anchor(origin, [740.0, -140.0, 0.0]),
-        std::f32::consts::PI,
+        anchor_yaw(origin, spawn_yaw_rad, [740.0, -140.0, 0.0]),
+        face_player_yaw,
         ActorVitals { level: 2, max_health: 65.0, max_shield: 0.0 },
         None,
         Some("liars_berg_wave"),
@@ -2584,8 +2618,8 @@ fn init_chapter2_southern_shelf(
     actors.push(ManagedStoryActor::hostile(
         "liars_berg_monglet_2",
         StoryActorArchetype::BullymongMonglet,
-        anchor(origin, [780.0, 150.0, 0.0]),
-        std::f32::consts::PI,
+        anchor_yaw(origin, spawn_yaw_rad, [780.0, 150.0, 0.0]),
+        face_player_yaw,
         ActorVitals { level: 2, max_health: 65.0, max_shield: 0.0 },
         None,
         Some("liars_berg_wave"),
@@ -2595,8 +2629,8 @@ fn init_chapter2_southern_shelf(
     actors.push(ManagedStoryActor::hostile(
         "liars_berg_adult_1",
         StoryActorArchetype::BullymongAdult,
-        anchor(origin, [920.0, 0.0, 0.0]),
-        std::f32::consts::PI,
+        anchor_yaw(origin, spawn_yaw_rad, [920.0, 0.0, 0.0]),
+        face_player_yaw,
         ActorVitals { level: 3, max_health: 140.0, max_shield: 0.0 },
         None,
         Some("liars_berg_wave"),
@@ -2608,7 +2642,7 @@ fn init_chapter2_southern_shelf(
     let mut fuse_box = StoryInteractable::destructible_fuse_box(
         INTERACTABLE_LIARS_BERG_FUSE_BOX,
         "Electric Fence Fuse Box",
-        anchor(origin, [1280.0, 140.0, 60.0]),
+        anchor_yaw(origin, spawn_yaw_rad, [1280.0, 140.0, 60.0]),
         LIARS_BERG_FUSE_BOX_HP,
         Some(DOOR_TAG_LIARS_BERG_BARRIER.to_string()),
     );
@@ -2623,7 +2657,7 @@ fn init_chapter2_southern_shelf(
     let mut big_bertha = StoryInteractable::cannon_turret(
         INTERACTABLE_BIG_BERTHA_TURRET,
         "Big Bertha",
-        anchor(origin, [2280.0, 260.0, 60.0]),
+        anchor_yaw(origin, spawn_yaw_rad, [2280.0, 260.0, 60.0]),
         BIG_BERTHA_TURRET_HP,
         TurretState::new(180.0, 120.0, 1600.0, 2.5, false),
     );
@@ -2638,8 +2672,8 @@ fn init_chapter2_southern_shelf(
     actors.push(ManagedStoryActor::hostile(
         "boom",
         StoryActorArchetype::BossBoom,
-        anchor(origin, [2100.0, -90.0, 0.0]),
-        std::f32::consts::PI,
+        anchor_yaw(origin, spawn_yaw_rad, [2100.0, -90.0, 0.0]),
+        face_player_yaw,
         ActorVitals { level: 4, max_health: 190.0, max_shield: 40.0 },
         Some(BOSS_ID_BOOM_BEWM),
         Some("boom_bewm_wave"),
@@ -2649,8 +2683,8 @@ fn init_chapter2_southern_shelf(
     actors.push(ManagedStoryActor::hostile(
         "bewm",
         StoryActorArchetype::BossBewm,
-        anchor(origin, [2200.0, 90.0, 0.0]),
-        std::f32::consts::PI,
+        anchor_yaw(origin, spawn_yaw_rad, [2200.0, 90.0, 0.0]),
+        face_player_yaw,
         ActorVitals { level: 4, max_health: 210.0, max_shield: 50.0 },
         Some(BOSS_ID_BOOM_BEWM),
         Some("boom_bewm_wave"),
@@ -2663,8 +2697,8 @@ fn init_chapter2_southern_shelf(
     actors.push(ManagedStoryActor::hostile(
         "captain_flynt",
         StoryActorArchetype::BossCaptainFlynt,
-        anchor(origin, [3050.0, 0.0, 0.0]),
-        std::f32::consts::PI,
+        anchor_yaw(origin, spawn_yaw_rad, [3050.0, 0.0, 0.0]),
+        face_player_yaw,
         ActorVitals { level: 5, max_health: 360.0, max_shield: 120.0 },
         Some(BOSS_ID_CAPTAIN_FLYNT),
         Some("captain_flynt_wave"),
@@ -2674,8 +2708,8 @@ fn init_chapter2_southern_shelf(
     actors.push(ManagedStoryActor::hostile(
         "flynt_psycho_1",
         StoryActorArchetype::BanditPsycho,
-        anchor(origin, [2920.0, -140.0, 0.0]),
-        std::f32::consts::PI,
+        anchor_yaw(origin, spawn_yaw_rad, [2920.0, -140.0, 0.0]),
+        face_player_yaw,
         ActorVitals { level: 4, max_health: 110.0, max_shield: 0.0 },
         None,
         Some("captain_flynt_wave"),
@@ -2685,8 +2719,8 @@ fn init_chapter2_southern_shelf(
     actors.push(ManagedStoryActor::hostile(
         "flynt_marauder_1",
         StoryActorArchetype::BanditMarauder,
-        anchor(origin, [2920.0, 140.0, 0.0]),
-        std::f32::consts::PI,
+        anchor_yaw(origin, spawn_yaw_rad, [2920.0, 140.0, 0.0]),
+        face_player_yaw,
         ActorVitals { level: 4, max_health: 125.0, max_shield: 30.0 },
         None,
         Some("captain_flynt_wave"),
@@ -2697,10 +2731,12 @@ fn init_chapter2_southern_shelf(
 
 fn init_chapter3_three_horns(
     origin: [f32; 3],
+    spawn_yaw_rad: f32,
     save: &mut CampaignSaveState,
     actors: &mut Vec<ManagedStoryActor>,
     interactables: &mut StoryInteractablesState,
 ) {
+    let face_player_yaw = spawn_yaw_rad + std::f32::consts::PI;
     if save.mission_status(MISSION_ROAD_TO_SANCTUARY) == MissionSaveStatus::NotStarted {
         save.start_mission(MISSION_ROAD_TO_SANCTUARY, true);
     }
@@ -2720,7 +2756,7 @@ fn init_chapter3_three_horns(
     let mut catch_a_ride = StoryInteractable::power_switch(
         INTERACTABLE_THREE_HORNS_CATCH_A_RIDE,
         "Catch-A-Ride Station",
-        anchor(origin, [420.0, -110.0, 50.0]),
+        anchor_yaw(origin, spawn_yaw_rad, [420.0, -110.0, 50.0]),
         None,
     )
     .with_prompt("[E] Activate Catch-A-Ride");
@@ -2733,8 +2769,8 @@ fn init_chapter3_three_horns(
     actors.push(ManagedStoryActor::hostile(
         "three_horns_skag_pup_1",
         StoryActorArchetype::SkagPup,
-        anchor(origin, [900.0, -240.0, 0.0]),
-        std::f32::consts::PI,
+        anchor_yaw(origin, spawn_yaw_rad, [900.0, -240.0, 0.0]),
+        face_player_yaw,
         ActorVitals { level: 6, max_health: 90.0, max_shield: 0.0 },
         None,
         Some("three_horns_wildlife"),
@@ -2744,8 +2780,8 @@ fn init_chapter3_three_horns(
     actors.push(ManagedStoryActor::hostile(
         "three_horns_skag_pup_2",
         StoryActorArchetype::SkagPup,
-        anchor(origin, [980.0, 220.0, 0.0]),
-        std::f32::consts::PI,
+        anchor_yaw(origin, spawn_yaw_rad, [980.0, 220.0, 0.0]),
+        face_player_yaw,
         ActorVitals { level: 6, max_health: 90.0, max_shield: 0.0 },
         None,
         Some("three_horns_wildlife"),
@@ -2754,12 +2790,12 @@ fn init_chapter3_three_horns(
     ));
 
     // Reiss ambush Bandits (`BanditPsycho` + `BanditMarauder`).
-    let camp_pos = anchor(origin, [1650.0, 0.0, 0.0]);
+    let camp_pos = anchor_yaw(origin, spawn_yaw_rad, [1650.0, 0.0, 0.0]);
     actors.push(ManagedStoryActor::hostile(
         "reiss_bandit_psycho",
         StoryActorArchetype::BanditPsycho,
-        anchor(origin, [1600.0, -110.0, 0.0]),
-        std::f32::consts::PI,
+        anchor_yaw(origin, spawn_yaw_rad, [1600.0, -110.0, 0.0]),
+        face_player_yaw,
         ActorVitals { level: 7, max_health: 140.0, max_shield: 0.0 },
         None,
         Some("reiss_bandit_wave"),
@@ -2770,7 +2806,7 @@ fn init_chapter3_three_horns(
         "reiss_bandit_marauder",
         StoryActorArchetype::BanditMarauder,
         camp_pos,
-        std::f32::consts::PI,
+        face_player_yaw,
         ActorVitals { level: 7, max_health: 160.0, max_shield: 40.0 },
         None,
         Some("reiss_bandit_wave"),
@@ -2796,44 +2832,51 @@ fn init_chapter3_three_horns(
 
 fn init_sanctuary_hub(
     origin: [f32; 3],
+    spawn_yaw_rad: f32,
     save: &mut CampaignSaveState,
     actors: &mut Vec<ManagedStoryActor>,
 ) {
+    let face_player_yaw = spawn_yaw_rad + std::f32::consts::PI;
     save.new_game_intro_completed = true;
     save.unlock_fast_travel("Station_Sanctuary");
 
-    // Visible friendly Sanctuary hub NPCs anchored cleanly near spawn (`UNVERIFIED` host stand-in).
+    // Visible friendly Sanctuary hub NPCs spaced cleanly across the plaza beyond immediate
+    // frame-1 interaction range (`UNVERIFIED` host stand-in).
     actors.push(ManagedStoryActor::friendly(
         "marcus",
         StoryActorArchetype::Marcus,
-        anchor(origin, [320.0, -160.0, 0.0]),
-        std::f32::consts::PI,
+        anchor_yaw(origin, spawn_yaw_rad, [360.0, 160.0, 0.0]),
+        face_player_yaw,
         8u32,
     ));
     actors.push(ManagedStoryActor::friendly(
         "scooter",
         StoryActorArchetype::Scooter,
-        anchor(origin, [360.0, 160.0, 0.0]),
-        std::f32::consts::PI,
+        anchor_yaw(origin, spawn_yaw_rad, [380.0, -140.0, 0.0]),
+        face_player_yaw,
         8u32,
     ));
     actors.push(ManagedStoryActor::friendly(
         "sir_hammerlock",
         StoryActorArchetype::SirHammerlock,
-        anchor(origin, [480.0, -80.0, 0.0]),
-        std::f32::consts::PI,
+        anchor_yaw(origin, spawn_yaw_rad, [480.0, -80.0, 0.0]),
+        face_player_yaw,
         8u32,
     ));
     actors.push(ManagedStoryActor::friendly(
         "claptrap",
         StoryActorArchetype::Claptrap,
-        anchor(origin, [220.0, 60.0, 0.0]),
-        std::f32::consts::PI,
+        anchor_yaw(origin, spawn_yaw_rad, [620.0, 220.0, 0.0]),
+        face_player_yaw,
         8u32,
     ));
 }
 
-fn build_spawn_anchored_portals(mode: MapMode, origin: [f32; 3]) -> LevelTravelPortalSet {
+fn build_spawn_anchored_portals(
+    mode: MapMode,
+    origin: [f32; 3],
+    spawn_yaw_rad: f32,
+) -> LevelTravelPortalSet {
     let portals = match mode {
         MapMode::Chapter1Glacial => vec![
             LevelTravelPortal::new(
@@ -2842,7 +2885,7 @@ fn build_spawn_anchored_portals(mode: MapMode, origin: [f32; 3]) -> LevelTravelP
                 "Glacial_P",
                 "SouthernShelf_P",
                 "SouthernShelfFromGlacial",
-                anchor(origin, [2200.0, 0.0, 40.0]),
+                anchor_yaw(origin, spawn_yaw_rad, [2200.0, 0.0, 40.0]),
                 DEFAULT_LEVEL_TRAVEL_TRIGGER_RADIUS_UU,
                 true,
                 Some(FLAG_KNUCKLE_DRAGGER_DEFEATED.to_string()),
@@ -2856,7 +2899,7 @@ fn build_spawn_anchored_portals(mode: MapMode, origin: [f32; 3]) -> LevelTravelP
                 "SouthernShelf_P",
                 "Ice_P",
                 "IceFromSouthernShelf",
-                anchor(origin, [3400.0, 120.0, 40.0]),
+                anchor_yaw(origin, spawn_yaw_rad, [3400.0, 120.0, 40.0]),
                 SHIP_PORTAL_TRIGGER_RADIUS_UU,
                 true,
                 Some(FLAG_CAPTAIN_FLYNT_DEFEATED.to_string()),
@@ -2870,7 +2913,7 @@ fn build_spawn_anchored_portals(mode: MapMode, origin: [f32; 3]) -> LevelTravelP
                 "Ice_P",
                 "Sanctuary_P",
                 "SanctuaryFromIce",
-                anchor(origin, [2600.0, 0.0, 40.0]),
+                anchor_yaw(origin, spawn_yaw_rad, [2600.0, 0.0, 40.0]),
                 SANCTUARY_PORTAL_TRIGGER_RADIUS_UU,
                 true,
                 Some(FLAG_SANCTUARY_POWER_CORE_INSTALLED.to_string()),
@@ -2883,7 +2926,7 @@ fn build_spawn_anchored_portals(mode: MapMode, origin: [f32; 3]) -> LevelTravelP
             "Sanctuary_P",
             "Ice_P",
             "IceFromSanctuary",
-            anchor(origin, [0.0, -900.0, 40.0]),
+            anchor_yaw(origin, spawn_yaw_rad, [0.0, -900.0, 40.0]),
             DEFAULT_LEVEL_TRAVEL_TRIGGER_RADIUS_UU,
             true,
             None,
@@ -2923,11 +2966,25 @@ fn sanitize_map_label(map_name: &str) -> String {
         .to_string()
 }
 
-fn anchor(origin: [f32; 3], offset: [f32; 3]) -> [f32; 3] {
+/// Places an offset `[forward, right, up]` relative to `origin` rotated by `spawn_yaw_rad` around
+/// `+Z` in UE3's left-handed Z-up frame (matching [`crate::frame::rotator_axes`]: forward =
+/// `(cos(yaw), sin(yaw), 0)`, right = `(-sin(yaw), cos(yaw), 0)`).
+///
+/// When `spawn_yaw_rad == 0.0`, produces `[origin[0] + fwd, origin[1] + right, origin[2] + dz]`.
+fn anchor_yaw(origin: [f32; 3], spawn_yaw_rad: f32, offset: [f32; 3]) -> [f32; 3] {
+    let yaw = if spawn_yaw_rad.is_finite() {
+        f64::from(spawn_yaw_rad)
+    } else {
+        0.0
+    };
+    let (sy, cy) = (sin_f64(yaw), cos_f64(yaw));
+    let fwd = f64::from(offset[0]);
+    let right = f64::from(offset[1]);
+    let dz = f64::from(offset[2]);
     [
-        origin[0] + offset[0],
-        origin[1] + offset[1],
-        origin[2] + offset[2],
+        (f64::from(origin[0]) + fwd * cy - right * sy) as f32,
+        (f64::from(origin[1]) + fwd * sy + right * cy) as f32,
+        (f64::from(origin[2]) + dz) as f32,
     ]
 }
 
@@ -4028,5 +4085,71 @@ mod tests {
         assert!(carryover.max_health.is_finite() && carryover.max_health > 0.0);
         assert!(carryover.shield.is_finite() && carryover.shield >= 0.0);
         assert!(carryover.max_shield.is_finite() && carryover.max_shield >= 0.0);
+    }
+
+    #[test]
+    fn for_map_with_yaw_places_claptrap_ahead_along_spawn_yaw_facing_back_toward_spawn() {
+        let origin = [1000.0, -500.0, 200.0];
+        let yaw: f32 = -2.6; // ~ -149 deg, matching Glacial_P PlayerStart orientation
+        let ctrl = EarlyCampaignController::for_map_with_yaw(
+            "Glacial_P",
+            origin,
+            yaw,
+            CampaignSaveState::new_game_opening(),
+            LevelTravelPortalSet::empty(),
+        );
+        let ct = ctrl
+            .actors
+            .iter()
+            .find(|a| a.id == "claptrap")
+            .expect("Claptrap spawned on Glacial_P");
+
+        // Exact rotated offset [fwd=260, right=20, dz=0] in LH Z-up frame matching rotator_axes.
+        let (sy, cy) = (sin_f64(f64::from(yaw)), cos_f64(f64::from(yaw)));
+        let expected_x = (f64::from(origin[0]) + 260.0 * cy - 20.0 * sy) as f32;
+        let expected_y = (f64::from(origin[1]) + 260.0 * sy + 20.0 * cy) as f32;
+        assert!(
+            (ct.feet_pos_uu[0] - expected_x).abs() < 1e-3,
+            "x={} expected={expected_x}",
+            ct.feet_pos_uu[0]
+        );
+        assert!(
+            (ct.feet_pos_uu[1] - expected_y).abs() < 1e-3,
+            "y={} expected={expected_y}",
+            ct.feet_pos_uu[1]
+        );
+        assert!((ct.feet_pos_uu[2] - origin[2]).abs() < 1e-3);
+
+        // Verify Claptrap stands cleanly in front of the player (forward projection = +260 uu,
+        // right projection = +20 uu) and initially faces straight back toward spawn (yaw + PI).
+        let dx = f64::from(ct.feet_pos_uu[0] - origin[0]);
+        let dy = f64::from(ct.feet_pos_uu[1] - origin[1]);
+        let fwd_proj = dx * cy + dy * sy;
+        let right_proj = -dx * sy + dy * cy;
+        assert!((fwd_proj - 260.0).abs() < 1e-2, "fwd_proj={fwd_proj}");
+        assert!((right_proj - 20.0).abs() < 1e-2, "right_proj={right_proj}");
+        assert!(
+            (ct.yaw_rad - (yaw + std::f32::consts::PI)).abs() < 1e-5,
+            "Claptrap yaw {} must face back toward spawn ({})",
+            ct.yaw_rad,
+            yaw + std::f32::consts::PI
+        );
+
+        // Verify Sanctuary_P hub places Scooter & Claptrap outside frame-1 interaction range
+        // so no `[E] Talk to Claptrap` prompt covers the crosshair on frame 1.
+        let mut sanc = EarlyCampaignController::for_map_with_yaw(
+            "Sanctuary_P",
+            origin,
+            -1.2,
+            CampaignSaveState::default(),
+            LevelTravelPortalSet::empty(),
+        );
+        let mut doors = DoorsState::empty();
+        let sanc_f1 = sanc.step(0.016, origin, -1.2, &mut doors);
+        assert!(
+            sanc_f1.interact_prompt.is_none(),
+            "frame-1 Sanctuary_P spawn must not show an immediate [E] prompt, got {:?}",
+            sanc_f1.interact_prompt
+        );
     }
 }
