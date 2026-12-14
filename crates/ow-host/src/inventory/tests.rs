@@ -1270,3 +1270,129 @@ fn apply_rolled_gear_replaces_slots_preserves_weapons_assigns_ids_and_publishes_
         assert!(all_ids.insert(item.id()), "duplicate backpack id {}", item.id());
     }
 }
+
+#[test]
+fn with_campaign_profile_and_apply_rolled_gear_for_profile_honor_all_four_maps() {
+    use crate::loadout::CampaignStartProfile;
+
+    let extra_weapons = vec![
+        synth_weapon("Snider", "Maliwan", WeaponFamily::SniperRifle, "Rare", 8, 120, 140.0, None, 0.9, 3.1, 6),
+    ];
+    let full_rolled = RolledStarterGear::new(
+        [
+            synth_gear(0, GearSlotKind::Shield, "Rolled Shield", "Anshin", "Common", 3, 45),
+            synth_gear(0, GearSlotKind::GrenadeMod, "Rolled Grenade", "Tediore", "Common", 6, 65),
+            synth_gear(0, GearSlotKind::ClassMod, "Rolled Mod", "Maliwan", "Uncommon", 8, 95),
+            synth_gear(0, GearSlotKind::Relic, "Rolled Relic", "Eridian", "Uncommon", 8, 110),
+        ],
+        vec![synth_gear(0, GearSlotKind::Shield, "Backup Shield", "Pangolin", "Rare", 8, 140)],
+    );
+
+    // 1. Glacial_P: 0 shield, 0 grenade mod, 0 class mod, 0 relic, 0 grenades, 0 eridium, $0, 2 unlocked slots, empty backpack.
+    let glacial_profile = CampaignStartProfile::for_map("Glacial_P");
+    let mut glacial_inv = InventoryState::with_campaign_profile(&glacial_profile, extra_weapons.clone());
+    assert_eq!(glacial_inv.unlocked_weapon_slots(), 2);
+    assert_eq!(glacial_inv.starting_money, 0);
+    assert_eq!(glacial_inv.starting_eridium, 0);
+    assert_eq!(glacial_inv.grenade_count, 0);
+    assert_eq!(glacial_inv.grenade_cap, 0);
+    assert_eq!(glacial_inv.used(), 0, "Glacial_P must not seed starter backpack weapons or gear");
+    for kind in GearSlotKind::ALL {
+        assert!(
+            glacial_inv.equipped_gear[kind.index()].is_none(),
+            "Glacial_P must leave {:?} empty",
+            kind
+        );
+    }
+    glacial_inv.open(Some(0));
+    let glacial_view = glacial_inv
+        .build_overlay_view(None, glacial_inv.starting_money, glacial_inv.starting_eridium, 1, &[24; 6], &[200; 6])
+        .unwrap();
+    assert_eq!(glacial_view.money, 0);
+    assert_eq!(glacial_view.eridium, 0);
+    assert_eq!(glacial_view.slots_unlocked, 2);
+    assert_eq!(glacial_view.ammo_pools[6].current, 0);
+    assert_eq!(glacial_view.ammo_pools[6].max, 0);
+
+    // Applying a 4-slot rolled gear bundle under Glacial_P still leaves all 4 gear slots empty!
+    glacial_inv.apply_rolled_gear_for_profile(full_rolled.clone(), &glacial_profile);
+    for kind in GearSlotKind::ALL {
+        assert!(glacial_inv.equipped_gear[kind.index()].is_none());
+    }
+    assert_eq!(glacial_inv.used(), 0);
+
+    // 2. SouthernShelf_P: Level 3 Common Shield ONLY, no grenade mod / class mod / relic, 0 grenades, 0 eridium, $120.
+    let shelf_profile = CampaignStartProfile::for_map("SouthernShelf_P");
+    let mut shelf_inv = InventoryState::with_campaign_profile(&shelf_profile, extra_weapons.clone());
+    assert_eq!(shelf_inv.unlocked_weapon_slots(), 2);
+    assert_eq!(shelf_inv.starting_money, 120);
+    assert_eq!(shelf_inv.starting_eridium, 0);
+    assert_eq!(shelf_inv.grenade_count, 0);
+    assert_eq!(shelf_inv.grenade_cap, 0);
+    assert_eq!(shelf_inv.used(), 0);
+    let shelf_shield = shelf_inv.equipped_gear[GearSlotKind::Shield.index()]
+        .as_ref()
+        .expect("SouthernShelf_P equips starter shield");
+    assert_eq!(shelf_shield.level, 3);
+    assert_eq!(shelf_shield.rarity_name, "Common");
+    assert!(shelf_inv.equipped_gear[GearSlotKind::GrenadeMod.index()].is_none());
+    assert!(shelf_inv.equipped_gear[GearSlotKind::ClassMod.index()].is_none());
+    assert!(shelf_inv.equipped_gear[GearSlotKind::Relic.index()].is_none());
+
+    shelf_inv.apply_rolled_gear_for_profile(full_rolled.clone(), &shelf_profile);
+    assert_eq!(
+        shelf_inv.equipped_gear[GearSlotKind::Shield.index()]
+            .as_ref()
+            .map(|g| g.title.as_str()),
+        Some("Rolled Shield")
+    );
+    assert!(shelf_inv.equipped_gear[GearSlotKind::GrenadeMod.index()].is_none());
+    assert!(shelf_inv.equipped_gear[GearSlotKind::ClassMod.index()].is_none());
+    assert!(shelf_inv.equipped_gear[GearSlotKind::Relic.index()].is_none());
+    assert_eq!(shelf_inv.used(), 0);
+
+    // 3. Ice_P: Level 6 Shield + GrenadeMod, 3/3 grenades, 2 eridium, $600, 3 slots, backpack weapons kept.
+    let ice_profile = CampaignStartProfile::for_map("Ice_P");
+    let mut ice_inv = InventoryState::with_campaign_profile(&ice_profile, extra_weapons.clone());
+    assert_eq!(ice_inv.unlocked_weapon_slots(), 3);
+    assert_eq!(ice_inv.starting_money, 600);
+    assert_eq!(ice_inv.starting_eridium, 2);
+    assert_eq!(ice_inv.grenade_count, 3);
+    assert_eq!(ice_inv.grenade_cap, 3);
+    assert_eq!(ice_inv.used(), 1, "Ice_P keeps passed starter backpack weapons");
+    assert!(ice_inv.equipped_gear[GearSlotKind::Shield.index()].is_some());
+    assert!(ice_inv.equipped_gear[GearSlotKind::GrenadeMod.index()].is_some());
+    assert!(ice_inv.equipped_gear[GearSlotKind::ClassMod.index()].is_none());
+    assert!(ice_inv.equipped_gear[GearSlotKind::Relic.index()].is_none());
+
+    ice_inv.apply_rolled_gear_for_profile(full_rolled.clone(), &ice_profile);
+    assert_eq!(
+        ice_inv.equipped_gear[GearSlotKind::Shield.index()].as_ref().map(|g| g.title.as_str()),
+        Some("Rolled Shield")
+    );
+    assert_eq!(
+        ice_inv.equipped_gear[GearSlotKind::GrenadeMod.index()].as_ref().map(|g| g.title.as_str()),
+        Some("Rolled Grenade")
+    );
+    assert!(ice_inv.equipped_gear[GearSlotKind::ClassMod.index()].is_none());
+    assert!(ice_inv.equipped_gear[GearSlotKind::Relic.index()].is_none());
+    assert_eq!(ice_inv.used(), 1, "backpack weapon preserved, backup gear not injected");
+
+    // 4. Sanctuary_P: byte-for-byte unchanged compared to with_starter_items(8, ...) and apply_rolled_gear.
+    let sanc_profile = CampaignStartProfile::for_map("Sanctuary_P");
+    let mut sanc_from_profile = InventoryState::with_campaign_profile(&sanc_profile, extra_weapons.clone());
+    let mut sanc_legacy = InventoryState::with_starter_items(8, extra_weapons);
+    assert_eq!(sanc_from_profile.equipped_gear, sanc_legacy.equipped_gear);
+    assert_eq!(sanc_from_profile.backpack, sanc_legacy.backpack);
+    assert_eq!(sanc_from_profile.slots_unlocked, sanc_legacy.slots_unlocked);
+    assert_eq!(sanc_from_profile.starting_money, sanc_legacy.starting_money);
+    assert_eq!(sanc_from_profile.starting_eridium, sanc_legacy.starting_eridium);
+    assert_eq!(sanc_from_profile.grenade_count, sanc_legacy.grenade_count);
+    assert_eq!(sanc_from_profile.grenade_cap, sanc_legacy.grenade_cap);
+    assert_eq!(sanc_from_profile.next_item_id, sanc_legacy.next_item_id);
+
+    sanc_from_profile.apply_rolled_gear_for_profile(full_rolled.clone(), &sanc_profile);
+    sanc_legacy.apply_rolled_gear(full_rolled);
+    assert_eq!(sanc_from_profile.equipped_gear, sanc_legacy.equipped_gear);
+    assert_eq!(sanc_from_profile.backpack, sanc_legacy.backpack);
+}

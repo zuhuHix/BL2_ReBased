@@ -60,8 +60,12 @@ use crate::hud_movie::{
     EchoCallerHudState, HudBootupHudState, MissionFanfareHudState, MissionFanfareKind,
     MissionTrackerLine, MissionTrackerState, WorldDiscoveryHudState,
 };
+use crate::loadout::{
+    CampaignStartProfile, GestaltParts, LoadoutSlot, PlayLoadout, WeaponFamily,
+};
 use crate::overlay::{BossIntroCardRuntime, BossIntroCardView, early_game_boss_intro_spec};
 use crate::story_kismet::{StoryKismetCommand, StoryKismetRunner, StoryKismetSignal};
+use crate::weapon::WeaponStats;
 
 // ------------------------------------------------------------------------------------------------
 // Canonical early-campaign identifiers & UNVERIFIED host tuning constants
@@ -106,6 +110,13 @@ pub const BOSS_ID_CAPTAIN_FLYNT: &str = "captain_flynt";
 
 /// Chapter 1 pistol cabinet interactable ID (`UNVERIFIED` host stand-in).
 pub const INTERACTABLE_PISTOL_CABINET: &str = "pistol_cabinet";
+/// Authentic Borderlands 2 Mission 1 (*My First Gun*) starter pistol `WeaponBalanceDefinition`
+/// object path in `Startup.upk` (`GD_Weap_Pistol.A_Weapons_Unique.Pistol_Dahl_Starter`, Level 1
+/// Common Dahl "Basic Repeater"; host usage **UNVERIFIED** in the running game).
+pub const STARTER_PISTOL_BALANCE_PATH: &str = crate::loadout::BL2_STARTER_PISTOL_BALANCE;
+/// Pistol reserve ammo granted when looting Claptrap's Chapter 1 pistol cabinet (`UNVERIFIED`
+/// host stand-in).
+pub const STARTER_PISTOL_CABINET_AMMO_BONUS: i32 = 36;
 /// Chapter 1 Claptrap power switch interactable ID (`UNVERIFIED` host stand-in).
 pub const INTERACTABLE_CLAPTRAP_POWER_SWITCH: &str = "claptrap_power_switch";
 /// Chapter 1 Claptrap's Eye pickup ID (`UNVERIFIED` host stand-in).
@@ -221,6 +232,103 @@ pub struct EarlyCampaignTravelTarget {
     pub destination_station: Option<String>,
     pub campaign_save: CampaignSaveState,
     pub serialized_campaign_kv: String,
+}
+
+/// Outcome of applying Chapter 1's pistol cabinet pickup to the player's live loadout and pistol
+/// reserve ammo pool (`UNVERIFIED` host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StarterPistolCabinetGrant {
+    /// `true` when the player was unarmed and the Level 1 starter pistol was placed into slot 0.
+    pub equipped_new_pistol: bool,
+    /// `true` when slot 0 was newly populated or became the active weapon slot.
+    pub selected_slot_zero: bool,
+    /// Actual pistol reserve ammo rounds added (clamped to `pistol_ammo_cap`).
+    pub ammo_added: i32,
+    /// Concise HUD toast text summarizing the pickup.
+    pub toast: String,
+}
+
+/// Applies Chapter 1 (*My First Gun*) pistol cabinet looting onto `loadout` and
+/// `pistol_ammo_reserve`, working seamlessly both when the player starts unarmed and when the
+/// player already starts holding the Level 1 `Basic Repeater` (**UNVERIFIED** host stand-in):
+///
+/// - **Unarmed start** (`loadout` is `None` or empty): equips `cooked_starter_pistol` (rolled from
+///   [`STARTER_PISTOL_BALANCE_PATH`]) into slot 0, falling back to a synthetic Level 1 Common Dahl
+///   `"Basic Repeater"` stand-in if no cooked slot was supplied, selects slot 0, and tops up
+///   `pistol_ammo_reserve` by [`STARTER_PISTOL_CABINET_AMMO_BONUS`] clamped to `pistol_ammo_cap`.
+/// - **Pre-equipped Level 1 `Basic Repeater` start** (`loadout` already holds a weapon in slot 0):
+///   preserves the existing slot 0 weapon without duplicating it, selects slot 0 if another slot
+///   was active, and grants up to [`STARTER_PISTOL_CABINET_AMMO_BONUS`] pistol reserve ammo.
+pub fn apply_starter_pistol_cabinet_grant(
+    loadout: &mut Option<PlayLoadout>,
+    cooked_starter_pistol: Option<LoadoutSlot>,
+    pistol_ammo_reserve: &mut i32,
+    pistol_ammo_cap: i32,
+) -> StarterPistolCabinetGrant {
+    let cap = pistol_ammo_cap.max(0);
+    let before = (*pistol_ammo_reserve).max(0);
+    let target = before
+        .saturating_add(STARTER_PISTOL_CABINET_AMMO_BONUS)
+        .min(cap.max(before));
+    let ammo_added = target.saturating_sub(before);
+    *pistol_ammo_reserve = target;
+
+    let unarmed = loadout.as_ref().is_none_or(PlayLoadout::is_empty);
+    if unarmed {
+        let slot = cooked_starter_pistol.unwrap_or_else(fallback_basic_repeater_slot);
+        let title = slot.formatted_title();
+        *loadout = Some(PlayLoadout::new(vec![slot]));
+        let toast = if ammo_added > 0 {
+            format!("Equipped {title} (+{ammo_added} Pistol Ammo)")
+        } else {
+            format!("Equipped {title}")
+        };
+        return StarterPistolCabinetGrant {
+            equipped_new_pistol: true,
+            selected_slot_zero: true,
+            ammo_added,
+            toast,
+        };
+    }
+
+    let selected_slot_zero = if let Some(lo) = loadout.as_mut() {
+        lo.active_index() != 0 && lo.select_slot(0)
+    } else {
+        false
+    };
+    let toast = if ammo_added > 0 {
+        format!("Looted Pistol Cabinet (+{ammo_added} Pistol Ammo)")
+    } else {
+        "Looted Pistol Cabinet (Pistol Ammo Full)".to_string()
+    };
+    StarterPistolCabinetGrant {
+        equipped_new_pistol: false,
+        selected_slot_zero,
+        ammo_added,
+        toast,
+    }
+}
+
+fn fallback_basic_repeater_slot() -> LoadoutSlot {
+    // Synthetic Level 1 Common Dahl "Basic Repeater" fallback used only when cooked packages are
+    // unavailable (host stand-in, UNVERIFIED in the running game).
+    let mut stats = WeaponStats::new(14.0, 0.22, Some(1.0), Some(6000.0));
+    stats.clip_size = Some(12);
+    stats.initial_clip = Some(12);
+    stats.reload_time = Some(1.6);
+    stats.spread_degrees = 1.8;
+    let mut slot = LoadoutSlot::new(
+        "Basic Repeater",
+        "Dahl",
+        WeaponFamily::Pistol,
+        "Common",
+        1,
+        stats,
+        GestaltParts::default(),
+    );
+    slot.balance_path = Some(STARTER_PISTOL_BALANCE_PATH.to_string());
+    slot
 }
 
 /// Category of `[E]` interaction resolved by [`EarlyCampaignController::interact`].
@@ -964,6 +1072,24 @@ impl EarlyCampaignController {
     /// Current persisted [`CampaignChapter`].
     pub fn active_chapter(&self) -> CampaignChapter {
         self.save.chapter
+    }
+
+    /// Returns the campaign-accurate [`CampaignStartProfile`] for the controller's active map
+    /// (`UNVERIFIED` host progression profile).
+    pub fn campaign_start_profile(&self) -> CampaignStartProfile {
+        CampaignStartProfile::for_map(&self.map_name)
+    }
+
+    /// Returns the authentic Mission 1 starter pistol balance path ([`STARTER_PISTOL_BALANCE_PATH`])
+    /// for chapters where Maya starts with the Level 1/3 `Basic Repeater` (`Glacial_P` and
+    /// `SouthernShelf_P`), or `None` on later chapters / Sanctuary.
+    pub fn starter_pistol_balance_path(&self) -> Option<&'static str> {
+        match self.mode {
+            MapMode::Chapter1Glacial | MapMode::Chapter2SouthernShelf => {
+                Some(STARTER_PISTOL_BALANCE_PATH)
+            }
+            MapMode::Chapter3ThreeHornsDivide | MapMode::SanctuaryHub | MapMode::Unknown => None,
+        }
     }
 
     /// Peeks at any pending [`EarlyCampaignTravelTarget`] staged by [`Self::interact`].
@@ -4188,5 +4314,121 @@ mod tests {
         let sh_dy = f64::from(shelf_ct.feet_pos_uu[1] - origin[1]);
         assert!((sh_dx * sh_cy + sh_dy * sh_sy - 280.0).abs() < 1e-2);
         assert!((-sh_dx * sh_sy + sh_dy * sh_cy - (-25.0)).abs() < 1e-2);
+    }
+
+    #[test]
+    fn chapter1_starter_pistol_balance_path_and_cabinet_grant_both_modes() {
+        assert_eq!(
+            STARTER_PISTOL_BALANCE_PATH,
+            crate::loadout::BL2_STARTER_PISTOL_BALANCE
+        );
+
+        let mut doors = DoorsState::empty();
+        let mut ch1 = EarlyCampaignController::for_map(
+            "Glacial_P",
+            [0.0, 0.0, 0.0],
+            CampaignSaveState::new_game_opening(),
+            LevelTravelPortalSet::empty(),
+        );
+        assert_eq!(
+            ch1.starter_pistol_balance_path(),
+            Some(STARTER_PISTOL_BALANCE_PATH)
+        );
+        let profile = ch1.campaign_start_profile();
+        assert_eq!(profile.level, 1);
+        assert_eq!(profile.max_health, 80.0);
+        assert!(!profile.equip_starter_shield);
+        assert_eq!(profile.starting_grenades, 0);
+        assert_eq!(profile.starting_eridium, 0);
+        assert_eq!(profile.starting_money, 0);
+
+        // Step 1 triggers Chapter 1 HUD bootup and My First Gun tracker cleanly.
+        let f1 = ch1.step(0.05, [0.0, 0.0, 0.0], 0.0, &mut doors);
+        assert!(f1.hud_bootup.is_some());
+        assert_eq!(
+            f1.mission_tracker.as_ref().map(|m| m.mission.as_str()),
+            Some("MY FIRST GUN")
+        );
+
+        // Loot Claptrap's pistol cabinet -> emits grant_starter_pistol.
+        let cab_pos = ch1
+            .interactables()
+            .get_by_id(INTERACTABLE_PISTOL_CABINET)
+            .expect("pistol_cabinet")
+            .position_uu;
+        let interact_out = ch1
+            .interact([cab_pos[0] - 20.0, cab_pos[1], cab_pos[2]], [1.0, 0.0, 0.0], &mut doors)
+            .expect("loot pistol cabinet");
+        assert!(interact_out.grant_starter_pistol);
+        assert!(ch1.save_state().has_story_flag(FLAG_GOT_FIRST_GUN));
+        assert!(ch1.save_state().has_story_flag(FLAG_FIRST_GUN_LOOTED));
+
+        // Mode A: Unarmed start -> equips cooked Level 1 Basic Repeater into slot 0 + pistol ammo.
+        let mut cooked_stats = WeaponStats::new(15.0, 0.21, Some(1.0), Some(5000.0));
+        cooked_stats.clip_size = Some(10);
+        cooked_stats.initial_clip = Some(10);
+        let mut cooked_pistol = LoadoutSlot::new(
+            "Basic Repeater",
+            "Dahl",
+            WeaponFamily::Pistol,
+            "Common",
+            1,
+            cooked_stats,
+            GestaltParts::default(),
+        );
+        cooked_pistol.balance_path = Some(STARTER_PISTOL_BALANCE_PATH.to_string());
+
+        let mut unarmed_loadout: Option<PlayLoadout> = None;
+        let mut reserve_a = 12;
+        let grant_a = apply_starter_pistol_cabinet_grant(
+            &mut unarmed_loadout,
+            Some(cooked_pistol.clone()),
+            &mut reserve_a,
+            200,
+        );
+        assert!(grant_a.equipped_new_pistol);
+        assert!(grant_a.selected_slot_zero);
+        assert_eq!(grant_a.ammo_added, STARTER_PISTOL_CABINET_AMMO_BONUS);
+        assert_eq!(reserve_a, 12 + STARTER_PISTOL_CABINET_AMMO_BONUS);
+        let lo_a = unarmed_loadout.as_ref().expect("unarmed loadout populated");
+        assert_eq!(lo_a.len(), 1);
+        assert_eq!(
+            lo_a.slots[0].balance_path.as_deref(),
+            Some(STARTER_PISTOL_BALANCE_PATH)
+        );
+
+        // Mode B: Already holding Level 1 Basic Repeater (+ second slot selected) -> no duplicate,
+        // selects slot 0, and tops up pistol ammo clamped to cap.
+        let second_slot = LoadoutSlot::new(
+            "Synth Sub",
+            "Dahl",
+            WeaponFamily::Smg,
+            "Common",
+            1,
+            WeaponStats::new(10.0, 0.12, Some(1.0), Some(4000.0)),
+            GestaltParts::default(),
+        );
+        let mut pre_equipped = Some(PlayLoadout::new(vec![cooked_pistol, second_slot]));
+        assert!(pre_equipped.as_mut().unwrap().select_slot(1));
+        let mut reserve_b = 180;
+        let grant_b = apply_starter_pistol_cabinet_grant(&mut pre_equipped, None, &mut reserve_b, 200);
+        assert!(!grant_b.equipped_new_pistol);
+        assert!(grant_b.selected_slot_zero);
+        assert_eq!(grant_b.ammo_added, 20, "clamped to cap 200");
+        assert_eq!(reserve_b, 200);
+        assert_eq!(pre_equipped.as_ref().unwrap().len(), 2, "must not duplicate weapon");
+        assert_eq!(pre_equipped.as_ref().unwrap().active_index(), 0);
+
+        // Mode C: Unarmed start with no cooked slot falls back to synthetic Level 1 Common Basic Repeater.
+        let mut fallback_lo: Option<PlayLoadout> = Some(PlayLoadout::empty());
+        let mut reserve_c = 0;
+        let grant_c = apply_starter_pistol_cabinet_grant(&mut fallback_lo, None, &mut reserve_c, 200);
+        assert!(grant_c.equipped_new_pistol);
+        assert_eq!(fallback_lo.as_ref().unwrap().slots[0].level, 1);
+        assert_eq!(fallback_lo.as_ref().unwrap().slots[0].rarity_name, "Common");
+        assert_eq!(
+            fallback_lo.as_ref().unwrap().slots[0].balance_path.as_deref(),
+            Some(STARTER_PISTOL_BALANCE_PATH)
+        );
     }
 }

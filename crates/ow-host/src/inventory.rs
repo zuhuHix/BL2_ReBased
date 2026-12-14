@@ -30,7 +30,8 @@ pub use crate::gear_visuals::{
     roll_starter_gear_loadout,
 };
 use crate::loadout::{
-    LoadoutSlot, MAX_LOADOUT_SLOTS, PlayLoadout, WeaponFamily, normalize_card_element, rarity_color_for_band,
+    CampaignStartProfile, LoadoutSlot, MAX_LOADOUT_SLOTS, PlayLoadout, WeaponFamily, normalize_card_element,
+    rarity_color_for_band,
 };
 use crate::sim::WorldAudioCue;
 use crate::vendors::bl2_non_weapon_monetary_value;
@@ -47,6 +48,9 @@ pub const MAX_BACKPACK_CAPACITY: usize = 39;
 
 /// Default starter Eridium balance so the player can test Crazy Earl's Backpack SDU immediately (**UNVERIFIED**).
 pub const DEFAULT_STARTING_ERIDIUM: u32 = 8;
+
+/// Default starter Credits balance for the Sanctuary sandbox loadout (**UNVERIFIED**).
+pub const DEFAULT_STARTING_MONEY: u32 = 1250;
 
 /// Number of equipped equipment cells (`0..4` weapons, `4..8` Shield / Grenade Mod / Class Mod / Relic).
 pub const EQUIPPED_SLOT_COUNT: usize = 8;
@@ -838,6 +842,14 @@ pub struct InventoryState {
     pub pending_equip_gear_slot: Option<GearSlotKind>,
     /// Number of unlocked weapon slots (`1..=4`, default `4`).
     pub slots_unlocked: usize,
+    /// Starting Credits balance recorded from the active [`CampaignStartProfile`] (`1250` default; **UNVERIFIED**).
+    pub starting_money: u32,
+    /// Starting Eridium balance recorded from the active [`CampaignStartProfile`] (`8` default; **UNVERIFIED**).
+    pub starting_eridium: u32,
+    /// Current grenade count shown in the inventory ammo footer (`3` default, `0` on `Glacial_P`; **UNVERIFIED**).
+    pub grenade_count: i32,
+    /// Maximum grenade capacity shown in the inventory ammo footer (`3` default, `0` without grenade mod; **UNVERIFIED**).
+    pub grenade_cap: i32,
     /// Strictly monotonic revision counter (starts at `1`, incremented on every state mutation).
     pub revision: u64,
     /// True while full-screen 3D Inspect mode (`[F]`) is active.
@@ -880,6 +892,10 @@ impl InventoryState {
             pending_equip_target_slot: None,
             pending_equip_gear_slot: None,
             slots_unlocked: MAX_LOADOUT_SLOTS,
+            starting_money: DEFAULT_STARTING_MONEY,
+            starting_eridium: DEFAULT_STARTING_ERIDIUM,
+            grenade_count: DEFAULT_GRENADE_COUNT,
+            grenade_cap: DEFAULT_GRENADE_CAP,
             revision: 1,
             inspect_open: false,
             inspect_yaw_deg: 0.0,
@@ -931,6 +947,88 @@ impl InventoryState {
         Self::with_starter_items(level, extra_weapons)
     }
 
+    /// Creates a campaign-accurate inventory for `profile`, honoring `unlocked_weapon_slots`, `starting_money`,
+    /// `starting_eridium`, `starting_grenades`, `include_starter_backpack_weapons`, and equipping only the
+    /// non-weapon gear slots enabled by `profile` (**UNVERIFIED** host progression stand-in).
+    ///
+    /// - When `profile.is_sanctuary_sandbox` is `true` (`Sanctuary_P` and unrecognized maps), delegates cleanly
+    ///   to [`Self::with_starter_items`] so Sanctuary behaviour is unchanged.
+    /// - For `Glacial_P`, leaves all 4 gear slots empty (`None`), `starting_money = 0`, `starting_eridium = 0`,
+    ///   `grenade_count = 0`, `grenade_cap = 0`, `slots_unlocked = 2`, and backpack empty.
+    pub fn with_campaign_profile(profile: &CampaignStartProfile, backpack_weapons: Vec<LoadoutSlot>) -> Self {
+        let unlocked = profile.unlocked_weapon_slots.clamp(1, MAX_LOADOUT_SLOTS);
+        let grenades = i32::try_from(profile.starting_grenades).unwrap_or(0).max(0);
+        let grenade_cap = if profile.equip_starter_grenade_mod || profile.starting_grenades > 0 {
+            DEFAULT_GRENADE_CAP.max(grenades)
+        } else {
+            0
+        };
+
+        if profile.is_sanctuary_sandbox {
+            let weapons = if profile.include_starter_backpack_weapons {
+                backpack_weapons
+            } else {
+                Vec::new()
+            };
+            let mut state = Self::with_starter_items(profile.level, weapons);
+            state.slots_unlocked = unlocked;
+            state.starting_money = profile.starting_money;
+            state.starting_eridium = profile.starting_eridium;
+            state.grenade_count = grenades;
+            state.grenade_cap = grenade_cap;
+            return state;
+        }
+
+        let mut state = Self::new();
+        state.slots_unlocked = unlocked;
+        state.starting_money = profile.starting_money;
+        state.starting_eridium = profile.starting_eridium;
+        state.grenade_count = grenades;
+        state.grenade_cap = grenade_cap;
+
+        let lvl = profile.level.clamp(1, 80);
+        let mut temp_id = state.next_item_id;
+        let starter_gear = starter_siren_gear(lvl, &mut temp_id);
+        for mut item in starter_gear {
+            if !profile.equips_gear_slot(item.slot) {
+                continue;
+            }
+            item.id = state.alloc_id();
+            if profile.prefer_common_rarity && lvl <= 4 {
+                item.rarity_name = "Common".to_string();
+                item.rarity_color = rarity_color_for_band("Common");
+            }
+            let idx = item.slot.index();
+            state.equipped_gear[idx] = Some(item);
+        }
+
+        if profile.include_starter_backpack_weapons {
+            for slot in backpack_weapons {
+                if state.backpack.len() >= state.capacity {
+                    break;
+                }
+                let id = state.alloc_id();
+                state.backpack.push(BackpackItem::Weapon {
+                    id,
+                    slot: Box::new(slot),
+                    mark: ItemMark::None,
+                });
+            }
+        }
+        state
+    }
+
+    /// Updates the grenade count and capacity displayed in the inventory ammo footer, bumping revision if changed.
+    pub fn set_grenades(&mut self, count: i32, cap: i32) {
+        let next_cap = cap.max(0);
+        let next_count = count.clamp(0, next_cap.max(count.max(0)));
+        if self.grenade_count != next_count || self.grenade_cap != next_cap {
+            self.grenade_count = next_count;
+            self.grenade_cap = next_cap;
+            self.bump_revision();
+        }
+    }
+
     /// Applies a package-rolled [`RolledStarterGear`] set onto Maya's equipped gear slots (and replaces any
     /// existing non-weapon gear in the backpack when `rolled.backpack` is non-empty, preserving all weapons
     /// already in the backpack). Assigns fresh monotonic IDs to any item with `id == 0` or a colliding ID,
@@ -976,6 +1074,83 @@ impl InventoryState {
             assign_id(&mut item, self);
             self.backpack.push(BackpackItem::Gear(item));
         }
+        self.clamp_backpack_cursor();
+        self.bump_revision();
+    }
+
+    /// Applies a package-rolled [`RolledStarterGear`] set filtered through `profile` (**UNVERIFIED** host stand-in):
+    ///
+    /// - When `profile.is_sanctuary_sandbox` is `true`, delegates identically to [`Self::apply_rolled_gear`].
+    /// - On early-campaign maps (`Glacial_P`, `SouthernShelf_P`, `Ice_P`), equips ONLY gear slots enabled by
+    ///   `profile` (leaving disabled slots `None`), removes non-weapon backup gear from the backpack, and
+    ///   synchronizes `slots_unlocked`, `starting_money`, `starting_eridium`, `grenade_count`, and `grenade_cap`.
+    pub fn apply_rolled_gear_for_profile(
+        &mut self,
+        rolled: RolledStarterGear,
+        profile: &CampaignStartProfile,
+    ) {
+        let unlocked = profile.unlocked_weapon_slots.clamp(1, MAX_LOADOUT_SLOTS);
+        let grenades = i32::try_from(profile.starting_grenades).unwrap_or(0).max(0);
+        let grenade_cap = if profile.equip_starter_grenade_mod || profile.starting_grenades > 0 {
+            DEFAULT_GRENADE_CAP.max(grenades)
+        } else {
+            0
+        };
+
+        self.slots_unlocked = unlocked;
+        self.starting_money = profile.starting_money;
+        self.starting_eridium = profile.starting_eridium;
+        self.grenade_count = grenades;
+        self.grenade_cap = grenade_cap;
+        if self.equipped_cursor < MAX_LOADOUT_SLOTS && self.equipped_cursor >= unlocked {
+            self.equipped_cursor = unlocked - 1;
+        }
+        if self.last_equipped_index < MAX_LOADOUT_SLOTS && self.last_equipped_index >= unlocked {
+            self.last_equipped_index = unlocked - 1;
+        }
+
+        if profile.is_sanctuary_sandbox {
+            self.apply_rolled_gear(rolled);
+            return;
+        }
+
+        self.clear_pending_transfers();
+        self.compare_active = false;
+        self.inspect_open = false;
+        self.inspect_yaw_deg = 0.0;
+        self.inspect_pitch_deg = 0.0;
+        self.inspect_zoom = INSPECT_ZOOM_DEFAULT;
+        self.equipped_gear = [None, None, None, None];
+        self.backpack.retain(BackpackItem::is_weapon);
+
+        let id_occupied = |state: &InventoryState, id: u64| -> bool {
+            id <= MAX_LOADOUT_SLOTS as u64
+                || state.equipped_gear.iter().flatten().any(|g| g.id == id)
+                || state.backpack.iter().any(|b| b.id() == id)
+        };
+        let assign_id = |item: &mut GearItem, state: &mut InventoryState| {
+            if id_occupied(state, item.id) {
+                loop {
+                    let fresh = state.alloc_id();
+                    if !id_occupied(state, fresh) {
+                        item.id = fresh;
+                        break;
+                    }
+                }
+            } else if item.id >= state.next_item_id {
+                state.next_item_id = item.id.saturating_add(1);
+            }
+        };
+
+        for mut item in rolled.equipped {
+            if !profile.equips_gear_slot(item.slot) {
+                continue;
+            }
+            assign_id(&mut item, self);
+            let idx = item.slot.index();
+            self.equipped_gear[idx] = Some(item);
+        }
+
         self.clamp_backpack_cursor();
         self.bump_revision();
     }
@@ -2829,7 +3004,13 @@ impl InventoryState {
             .and_then(|c| c.weapon_family)
             .or_else(|| loadout.and_then(PlayLoadout::active_slot).map(|s| s.weapon_type));
 
-        let ammo_pools = build_ammo_pool_views(ammo_reserves, ammo_caps, highlighted_family);
+        let ammo_pools = build_ammo_pool_views(
+            ammo_reserves,
+            ammo_caps,
+            highlighted_family,
+            self.grenade_count,
+            self.grenade_cap,
+        );
 
         Some(InventoryOverlayView {
             focus: self.focus,
@@ -3685,6 +3866,8 @@ fn build_ammo_pool_views(
     reserves: &[i32; 6],
     caps: &[i32; 6],
     highlighted_family: Option<WeaponFamily>,
+    grenade_count: i32,
+    grenade_cap: i32,
 ) -> Vec<InventoryAmmoView> {
     let entries: [(&str, &str, Option<WeaponFamily>, i32, i32); 7] = [
         ("pistol", "Pistol", Some(WeaponFamily::Pistol), reserves[0], caps[0]),
@@ -3693,7 +3876,7 @@ fn build_ammo_pool_views(
         ("shotgun", "Shotgun", Some(WeaponFamily::Shotgun), reserves[3], caps[3]),
         ("sniper", "Sniper", Some(WeaponFamily::SniperRifle), reserves[4], caps[4]),
         ("launcher", "Launcher", Some(WeaponFamily::Launcher), reserves[5], caps[5]),
-        ("grenade", "Grenades", None, DEFAULT_GRENADE_COUNT, DEFAULT_GRENADE_CAP),
+        ("grenade", "Grenades", None, grenade_count, grenade_cap),
     ];
     entries
         .into_iter()

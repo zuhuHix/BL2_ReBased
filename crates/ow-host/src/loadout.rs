@@ -93,6 +93,10 @@ pub const DEFAULT_LOADOUT_SEED: u64 = 0x5349_5245_4E01;
 /// Default item level / game stage for starter rolled weapons (Sanctuary arrival level 8; host choice, UNVERIFIED).
 pub const DEFAULT_LOADOUT_LEVEL: u32 = 8;
 
+/// Borderlands 2 Mission 1 (*My First Gun*) starter pistol `WeaponBalanceDefinition` object path in `Startup.upk`
+/// (Level 1 Common Dahl "Basic Repeater"; host starter-loadout selection is **UNVERIFIED** in the running game).
+pub const BL2_STARTER_PISTOL_BALANCE: &str = "GD_Weap_Pistol.A_Weapons_Unique.Pistol_Dahl_Starter";
+
 /// Default starter weapon families rolled across slots 1..4 (host choice, UNVERIFIED).
 pub const STARTER_FAMILIES: [WeaponFamily; 4] = [
     WeaponFamily::Pistol,
@@ -100,6 +104,140 @@ pub const STARTER_FAMILIES: [WeaponFamily; 4] = [
     WeaponFamily::AssaultRifle,
     WeaponFamily::Shotgun,
 ];
+
+/// Host stand-in Borderlands 2 player max health curve `round(80.0 * 1.13^(level - 1))` clamped to `level` in
+/// `1..=80` (Level 1 = `80.0`, Level 3 = `102.0`, Level 6 = `147.0`, Level 8 = `188.0`; **UNVERIFIED** in the
+/// running game).
+pub fn bl2_player_max_health_for_level(level: u32) -> f32 {
+    let exp = f64::from(level.clamp(1, 80) - 1);
+    (80.0 * pow_f64(1.13, exp)).round() as f32
+}
+
+/// Campaign-accurate per-map starting progression profile for `ow-host --play` (player level, max health, unlocked
+/// weapon slots, starter weapon balances/families, early-game rarity preference, non-weapon gear slot unlocks,
+/// starting grenades, currencies, and backpack seeding; host stand-in, **UNVERIFIED** in the running game).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct CampaignStartProfile {
+    pub level: u32,
+    pub max_health: f32,
+    pub unlocked_weapon_slots: usize,
+    pub starter_weapon_balances: Vec<&'static str>,
+    pub extra_common_families: Vec<WeaponFamily>,
+    pub prefer_common_rarity: bool,
+    pub equip_starter_shield: bool,
+    pub equip_starter_grenade_mod: bool,
+    pub equip_starter_class_mod: bool,
+    pub equip_starter_relic: bool,
+    pub starting_grenades: u32,
+    pub starting_eridium: u32,
+    pub starting_money: u32,
+    pub include_starter_backpack_weapons: bool,
+    pub is_sanctuary_sandbox: bool,
+}
+
+impl Default for CampaignStartProfile {
+    fn default() -> Self {
+        Self::for_map("Sanctuary_P")
+    }
+}
+
+impl CampaignStartProfile {
+    /// Returns the campaign-accurate starting profile for `map_name` (accepting bare map stems, `.upk` filenames,
+    /// or paths in any ASCII case). Unrecognized maps and `Sanctuary_P` preserve the exact Level 8 Sanctuary
+    /// sandbox defaults (**UNVERIFIED** host progression profile).
+    pub fn for_map(map_name: &str) -> Self {
+        let lower = map_name.trim().to_ascii_lowercase();
+        let leaf = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
+        let stem = leaf.strip_suffix(".upk").unwrap_or(leaf);
+        match stem {
+            "glacial_p" | "glacial" | "glacialintro_p" | "glacialintro" | "windshearwaste" => Self {
+                level: 1,
+                max_health: bl2_player_max_health_for_level(1),
+                unlocked_weapon_slots: 2,
+                starter_weapon_balances: vec![BL2_STARTER_PISTOL_BALANCE],
+                extra_common_families: Vec::new(),
+                prefer_common_rarity: true,
+                equip_starter_shield: false,
+                equip_starter_grenade_mod: false,
+                equip_starter_class_mod: false,
+                equip_starter_relic: false,
+                starting_grenades: 0,
+                starting_eridium: 0,
+                starting_money: 0,
+                include_starter_backpack_weapons: false,
+                is_sanctuary_sandbox: false,
+            },
+            "southernshelf_p" | "southernshelf" => Self {
+                level: 3,
+                max_health: bl2_player_max_health_for_level(3),
+                unlocked_weapon_slots: 2,
+                starter_weapon_balances: vec![BL2_STARTER_PISTOL_BALANCE],
+                extra_common_families: vec![WeaponFamily::Smg],
+                prefer_common_rarity: true,
+                equip_starter_shield: true,
+                equip_starter_grenade_mod: false,
+                equip_starter_class_mod: false,
+                equip_starter_relic: false,
+                starting_grenades: 0,
+                starting_eridium: 0,
+                starting_money: 120,
+                include_starter_backpack_weapons: false,
+                is_sanctuary_sandbox: false,
+            },
+            "ice_p" | "ice" | "threehornsdivide_p" | "threehornsdivide" => Self {
+                level: 6,
+                max_health: bl2_player_max_health_for_level(6),
+                unlocked_weapon_slots: 3,
+                starter_weapon_balances: Vec::new(),
+                extra_common_families: vec![WeaponFamily::Pistol, WeaponFamily::Smg, WeaponFamily::Shotgun],
+                prefer_common_rarity: true,
+                equip_starter_shield: true,
+                equip_starter_grenade_mod: true,
+                equip_starter_class_mod: false,
+                equip_starter_relic: false,
+                starting_grenades: 3,
+                starting_eridium: 2,
+                starting_money: 600,
+                include_starter_backpack_weapons: true,
+                is_sanctuary_sandbox: false,
+            },
+            _ => Self {
+                level: DEFAULT_LOADOUT_LEVEL,
+                max_health: bl2_player_max_health_for_level(DEFAULT_LOADOUT_LEVEL),
+                unlocked_weapon_slots: MAX_LOADOUT_SLOTS,
+                starter_weapon_balances: Vec::new(),
+                extra_common_families: STARTER_FAMILIES.to_vec(),
+                prefer_common_rarity: false,
+                equip_starter_shield: true,
+                equip_starter_grenade_mod: true,
+                equip_starter_class_mod: true,
+                equip_starter_relic: true,
+                starting_grenades: 3,
+                starting_eridium: 8,
+                starting_money: 1250,
+                include_starter_backpack_weapons: true,
+                is_sanctuary_sandbox: true,
+            },
+        }
+    }
+
+    /// Returns whether this campaign profile starts with the given non-weapon gear slot equipped.
+    pub const fn equips_gear_slot(&self, kind: GearSlotKind) -> bool {
+        match kind {
+            GearSlotKind::Shield => self.equip_starter_shield,
+            GearSlotKind::GrenadeMod => self.equip_starter_grenade_mod,
+            GearSlotKind::ClassMod => self.equip_starter_class_mod,
+            GearSlotKind::Relic => self.equip_starter_relic,
+        }
+    }
+
+    /// Returns the number of earned skill points at this profile's starting level (Action Skill unlocks at
+    /// Level 5, giving `0` at Levels 1–4, `1` at Level 5, `2` at Level 6, `4` at Level 8; **UNVERIFIED**).
+    pub const fn starting_skill_points(&self) -> u32 {
+        self.level.saturating_sub(4)
+    }
+}
 
 /// Host stand-in Phaselock active duration, seconds (UNVERIFIED in the running game).
 pub const PHASELOCK_DURATION_SECONDS: f32 = 5.0;
@@ -1814,6 +1952,100 @@ fn is_preferred_starter_balance(path: &str, record: &Pv) -> bool {
     true
 }
 
+fn is_high_rarity_balance_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    [
+        "_3_rare",
+        "_4_veryrare",
+        "_5_alien",
+        "_6_legendary",
+        "_legendary",
+        "weapons_legendary",
+        "weapons_unique",
+        "_unique",
+        "_veryrare",
+        "_epic",
+        "_etech",
+        "_e_tech",
+        "_seraph",
+        "_pearlescent",
+        "_rare",
+    ]
+    .iter()
+    .any(|tok| lower.contains(tok))
+}
+
+fn is_uncommon_balance_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.contains("_2_uncommon") || lower.contains("_uncommon")
+}
+
+fn is_explicit_common_balance_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.contains("_1_common") || lower.contains("_common")
+}
+
+/// Filters a weapon family's candidate balance paths for early-campaign `prefer_common_rarity` rolling, rejecting
+/// high-rarity tiers (`_3_Rare`, `_4_VeryRare`, `_5_Alien`, `_6_Legendary`, `_Legendary`, `_Unique`, `_ETech`, etc.).
+///
+/// - When `allow_uncommon` is `false` (Levels 1–4, e.g. `Glacial_P` / `SouthernShelf_P`), prefers explicit `_1_Common`
+///   balances first, falling back to untagged base balances, then `_2_Uncommon`, and finally the unfiltered list only
+///   if no lower-tier balance exists.
+/// - When `allow_uncommon` is `true` (Level 5+, e.g. `Ice_P`), combines explicit `_1_Common` and `_2_Uncommon`
+///   balances first, falling back to untagged base balances and finally the unfiltered list.
+///
+/// Host heuristic (**UNVERIFIED** in the running game).
+pub fn filter_early_campaign_balances(candidates: &[String], allow_uncommon: bool) -> Vec<String> {
+    let mut explicit_common: Vec<String> = Vec::new();
+    let mut untagged_base: Vec<String> = Vec::new();
+    let mut uncommon: Vec<String> = Vec::new();
+
+    for path in candidates {
+        if is_high_rarity_balance_path(path) {
+            continue;
+        }
+        if is_explicit_common_balance_path(path) {
+            explicit_common.push(path.clone());
+        } else if is_uncommon_balance_path(path) {
+            uncommon.push(path.clone());
+        } else {
+            untagged_base.push(path.clone());
+        }
+    }
+
+    if allow_uncommon {
+        let mut combined = explicit_common;
+        combined.extend(uncommon);
+        combined.sort();
+        if !combined.is_empty() {
+            return combined;
+        }
+        if !untagged_base.is_empty() {
+            return untagged_base;
+        }
+    } else {
+        if !explicit_common.is_empty() {
+            return explicit_common;
+        }
+        if !untagged_base.is_empty() {
+            return untagged_base;
+        }
+        if !uncommon.is_empty() {
+            return uncommon;
+        }
+    }
+
+    candidates.to_vec()
+}
+
+fn is_early_campaign_acceptable_rarity(rarity_name: &str, allow_uncommon: bool) -> bool {
+    match rarity_name.trim().to_ascii_lowercase().as_str() {
+        "common" | "white" => true,
+        "uncommon" | "green" => allow_uncommon,
+        _ => false,
+    }
+}
+
 /// Groups rollable weapon balance paths from `reg` by [`WeaponFamily`], placing preferred regular player weapon
 /// balances ahead of fallback weapon balances in deterministic sorted order.
 fn weapon_balances_by_family(reg: &Registry, data: Option<&RollData>) -> DetMap<WeaponFamily, Vec<String>> {
@@ -2238,6 +2470,321 @@ impl WeaponRollSession {
         (PlayLoadout::new(slots), notes)
     }
 
+    /// Resolves a single weapon balance path in this session's `Registry` (exact match, then case-insensitive exact
+    /// match, then case-insensitive short-name match).
+    fn resolve_session_balance_path(&self, query: &str) -> Option<String> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let reg = self.reg.as_ref()?;
+        let Pv::Map(balances) = reg.tree().at("balances") else {
+            return None;
+        };
+        if let Some(rec) = balances.get(trimmed)
+            && rec.at("kind").as_str() == Some("weapon")
+        {
+            return Some(trimmed.to_string());
+        }
+        let mut ci_match: Option<String> = None;
+        let mut short_match: Option<String> = None;
+        for (path, rec) in balances {
+            if rec.at("kind").as_str() != Some("weapon") {
+                continue;
+            }
+            if path.eq_ignore_ascii_case(trimmed) {
+                ci_match = Some(path.clone());
+                break;
+            }
+            if short_match.is_none() && short_name(path).eq_ignore_ascii_case(trimmed) {
+                short_match = Some(path.clone());
+            }
+        }
+        ci_match.or(short_match)
+    }
+
+    /// Rolls any single weapon balance by exact path (or case-insensitive path/short name) reusing this session's
+    /// loaded `Startup.upk` registry, [`RollData`], [`PackageCache`], and [`WeaponEvaluator`]
+    /// (**UNVERIFIED** host helper).
+    pub fn roll_balance_slot(
+        &mut self,
+        balance_path: &str,
+        level: u32,
+        seed: u64,
+    ) -> Result<LoadoutSlot, String> {
+        let trimmed = balance_path.trim();
+        if trimmed.is_empty() {
+            return Err("weapon balance path is empty".to_string());
+        }
+        if self.roll_data.is_none() {
+            return Err("could not initialize RollData from cooked packages".to_string());
+        }
+        if self.census_empty || !self.ensure_registry() {
+            return Err(format!("no .upk weapon exports found under {}", self.cooked.display()));
+        }
+        let canonical = self
+            .resolve_session_balance_path(trimmed)
+            .ok_or_else(|| format!("weapon balance {trimmed:?} not found in Startup registry"))?;
+        let level_i32 = i32::try_from(level.clamp(1, 80)).unwrap_or(1);
+        let snap = balance_snapshot(level_i32)
+            .map_err(|e| format!("invalid balance snapshot for level {level_i32}: {e}"))?;
+        let Some(sys) = self.sys.as_ref() else {
+            return Err("could not initialize AttributeSystem".to_string());
+        };
+        let Some(data) = self.roll_data.as_ref() else {
+            return Err("could not initialize RollData from cooked packages".to_string());
+        };
+        let Some(reg) = self.reg.as_ref() else {
+            return Err("weapon registry unavailable".to_string());
+        };
+        let obj_path = ObjectPath::parse(&canonical)
+            .map_err(|e| format!("invalid balance object path {canonical}: {e}"))?;
+
+        let seed_u32 = slot_seed(seed, 0, 0);
+        let mut rng = CrtRand::new(seed_u32);
+        let mut rw = RollWorld::new(&mut self.attr_world, &mut rng, false);
+        let mut cx = RollCx::new(&snap, EvalCx::new(&mut rw), sys, data, ParityMode::Reference);
+        let rolled = match roll(reg, &obj_path, &mut cx) {
+            Ok(RollResult::Item(item)) if item.kind == "weapon" => *item,
+            Ok(RollResult::Item(item)) => {
+                return Err(format!("balance {canonical} rolled non-weapon kind {:?}", item.kind));
+            }
+            Ok(RollResult::NotRollable(nr)) => {
+                return Err(format!(
+                    "balance {canonical} is not rollable at level {level_i32}: {} ({})",
+                    nr.reason, nr.detail
+                ));
+            }
+            Ok(other) => {
+                return Err(format!("balance {canonical} returned unsupported roll outcome: {other:?}"));
+            }
+            Err(e) => {
+                return Err(format!("rolling balance {canonical} failed: {e}"));
+            }
+        };
+
+        build_rolled_slot(
+            rolled,
+            data,
+            &mut self.evaluator,
+            &self.part_holders,
+            &mut self.loaded_packages,
+        )
+    }
+
+    /// Rolls Borderlands 2's Mission 1 starter pistol (`BL2_STARTER_PISTOL_BALANCE`,
+    /// `GD_Weap_Pistol.A_Weapons_Unique.Pistol_Dahl_Starter` — Level 1 Common "Basic Repeater") with full Gestalt
+    /// 3D parts, skin material, stats, and card metadata reusing this session's `Startup.upk` registry
+    /// (**UNVERIFIED** host helper).
+    pub fn roll_starter_pistol_slot(&mut self, level: u32, seed: u64) -> Result<LoadoutSlot, String> {
+        self.roll_balance_slot(BL2_STARTER_PISTOL_BALANCE, level, seed)
+    }
+
+    /// Rolls a single weapon from `family` at `level_i32`, honoring `prefer_common_rarity` and `allow_uncommon`.
+    fn roll_one_family_slot(
+        &mut self,
+        family: WeaponFamily,
+        level_i32: i32,
+        seed: u64,
+        slot_idx: usize,
+        prefer_common_rarity: bool,
+        allow_uncommon: bool,
+    ) -> Option<LoadoutSlot> {
+        let raw_candidates = self.by_family.get(&family)?;
+        if raw_candidates.is_empty() {
+            return None;
+        }
+        let candidates: Vec<String> = if prefer_common_rarity {
+            filter_early_campaign_balances(raw_candidates, allow_uncommon)
+        } else {
+            raw_candidates.clone()
+        };
+        if candidates.is_empty() {
+            return None;
+        }
+
+        let snap = balance_snapshot(level_i32).ok()?;
+        let sys = self.sys.as_ref()?;
+        let data = self.roll_data.as_ref()?;
+        let reg = self.reg.as_ref()?;
+
+        let start = (mix_u64(seed ^ (slot_idx as u64).wrapping_mul(0x9E37_79B9)) as usize) % candidates.len();
+        let max_attempts = candidates.len().min(12);
+        let mut fallback_slot: Option<LoadoutSlot> = None;
+
+        for attempt in 0..max_attempts {
+            let bal_path = &candidates[(start + attempt) % candidates.len()];
+            let Ok(obj_path) = ObjectPath::parse(bal_path) else {
+                continue;
+            };
+            let seed_u32 = slot_seed(seed, slot_idx, attempt);
+            let mut rng = CrtRand::new(seed_u32);
+            let mut rw = RollWorld::new(&mut self.attr_world, &mut rng, false);
+            let mut cx = RollCx::new(&snap, EvalCx::new(&mut rw), sys, data, ParityMode::Reference);
+            let rolled = match roll(reg, &obj_path, &mut cx) {
+                Ok(RollResult::Item(item)) if item.kind == "weapon" => *item,
+                _ => continue,
+            };
+
+            let Ok(mut slot) = build_rolled_slot(
+                rolled,
+                data,
+                &mut self.evaluator,
+                &self.part_holders,
+                &mut self.loaded_packages,
+            ) else {
+                continue;
+            };
+            slot.weapon_type = family;
+            if !prefer_common_rarity || is_early_campaign_acceptable_rarity(&slot.rarity_name, allow_uncommon) {
+                return Some(slot);
+            }
+            if fallback_slot.is_none() {
+                fallback_slot = Some(slot);
+            }
+        }
+        fallback_slot
+    }
+
+    /// Rolls Maya's campaign-accurate starting weapon loadout for `profile` reusing this session's loaded
+    /// `Startup.upk` registry and evaluator (**UNVERIFIED** host progression policy).
+    ///
+    /// - When `profile.is_sanctuary_sandbox` is `true` (`Sanctuary_P` and unrecognized maps), delegates identically
+    ///   to [`Self::roll_starter_with_report`] with [`LoadoutConfig::default`] (preserving `seed`) so Sanctuary
+    ///   behaviour is byte-for-byte unchanged.
+    /// - For `Glacial_P`, rolls ONLY slot 0 (`BL2_STARTER_PISTOL_BALANCE`, Level 1 Common "Basic Repeater", or
+    ///   `weapon_override` in slot 0 when explicitly passed).
+    /// - For `SouthernShelf_P`, rolls Level 3 `Pistol_Dahl_Starter` plus 1 Level 3 Common SMG.
+    /// - For `Ice_P`, rolls Level 6 Common/Uncommon Pistol + SMG + Shotgun across 3 slots.
+    pub fn roll_campaign_loadout_with_report(
+        &mut self,
+        profile: &CampaignStartProfile,
+        seed: u64,
+        weapon_override: Option<&WeaponSpec>,
+    ) -> (PlayLoadout, Vec<String>) {
+        if profile.is_sanctuary_sandbox {
+            let config = LoadoutConfig {
+                seed,
+                ..LoadoutConfig::default()
+            };
+            return self.roll_starter_with_report(&config, weapon_override);
+        }
+
+        let mut notes = self.init_notes.clone();
+        let unlocked = profile.unlocked_weapon_slots.clamp(1, MAX_LOADOUT_SLOTS);
+        let requested_count = profile.starter_weapon_balances.len() + profile.extra_common_families.len();
+        let target_slots = requested_count.min(unlocked);
+        if target_slots == 0 {
+            return (PlayLoadout::empty(), notes);
+        }
+
+        let level_u32 = profile.level.clamp(1, 80);
+        let level_i32 = i32::try_from(level_u32).unwrap_or(1);
+        let allow_uncommon = level_u32 >= 5;
+
+        let mut slots: Vec<LoadoutSlot> = Vec::with_capacity(target_slots);
+        let mut used_families: DetSet<WeaponFamily> = DetSet::new();
+
+        // Optional --weapon FILE override occupies slot 0.
+        if let Some(override_spec) = weapon_override {
+            match build_override_slot(
+                &mut self.evaluator,
+                override_spec,
+                self.roll_data.as_ref(),
+                &self.part_holders,
+                &mut self.loaded_packages,
+            ) {
+                Some(slot) => {
+                    used_families.insert(slot.weapon_type);
+                    slots.push(slot);
+                }
+                None => {
+                    notes.push(format!(
+                        "weapon override {} could not be evaluated; continuing with campaign profile slots",
+                        override_spec.definition
+                    ));
+                }
+            }
+        }
+
+        if slots.len() >= target_slots {
+            return (PlayLoadout::new(slots), notes);
+        }
+        if self.roll_data.is_none() {
+            notes.push("could not initialize RollData from cooked packages".to_string());
+            return (PlayLoadout::new(slots), notes);
+        }
+        if self.census_empty || !self.ensure_registry() {
+            notes.push(format!("no .upk weapon exports found under {}", self.cooked.display()));
+            return (PlayLoadout::new(slots), notes);
+        }
+
+        // 1. Roll explicit campaign starter balances (e.g. Pistol_Dahl_Starter for Glacial_P & SouthernShelf_P).
+        for &bal_path in &profile.starter_weapon_balances {
+            if slots.len() >= target_slots {
+                break;
+            }
+            let inferred_fam = WeaponFamily::infer_from_path(bal_path);
+            if weapon_override.is_some() && used_families.contains(&inferred_fam) {
+                continue;
+            }
+            let bal_seed = seed.wrapping_add(slots.len() as u64);
+            match self.roll_balance_slot(bal_path, level_u32, bal_seed) {
+                Ok(slot) => {
+                    used_families.insert(slot.weapon_type);
+                    slots.push(slot);
+                }
+                Err(err) => {
+                    notes.push(format!(
+                        "campaign starter balance {bal_path} failed ({err}); falling back to {} pool",
+                        inferred_fam.label()
+                    ));
+                    let slot_idx = slots.len();
+                    if let Some(fallback) = self.roll_one_family_slot(
+                        inferred_fam,
+                        level_i32,
+                        seed,
+                        slot_idx,
+                        profile.prefer_common_rarity,
+                        allow_uncommon,
+                    ) {
+                        used_families.insert(fallback.weapon_type);
+                        slots.push(fallback);
+                    }
+                }
+            }
+        }
+
+        // 2. Roll configured extra weapon families (preferring Common / Uncommon early-game balances).
+        for &family in &profile.extra_common_families {
+            if slots.len() >= target_slots {
+                break;
+            }
+            if used_families.contains(&family) {
+                continue;
+            }
+            let slot_idx = slots.len();
+            if let Some(slot) = self.roll_one_family_slot(
+                family,
+                level_i32,
+                seed,
+                slot_idx,
+                profile.prefer_common_rarity,
+                allow_uncommon,
+            ) {
+                used_families.insert(family);
+                slots.push(slot);
+            } else {
+                notes.push(format!(
+                    "no rollable early-campaign {} weapon found at level {level_i32}",
+                    family.label()
+                ));
+            }
+        }
+
+        (PlayLoadout::new(slots), notes)
+    }
+
     /// Rolls a deterministic batch of `count` weapons reusing this session's loaded `Startup.upk` registry and
     /// evaluator. Produces the exact same weapons as [`roll_weapon_pool`].
     pub fn roll_pool(
@@ -2362,6 +2909,30 @@ pub fn roll_starter_loadout(
         ..LoadoutConfig::default()
     };
     roll_starter_loadout_with_report(cooked_or_install, &config, weapon_override).0
+}
+
+/// Standalone helper rolling Borderlands 2's Mission 1 starter pistol (`BL2_STARTER_PISTOL_BALANCE`,
+/// `GD_Weap_Pistol.A_Weapons_Unique.Pistol_Dahl_Starter` — Level 1 Common "Basic Repeater") from `cooked_dir`'s
+/// `Startup.upk` with full Gestalt 3D parts, skin material, evaluated stats, and card metadata
+/// (**UNVERIFIED** host helper).
+pub fn roll_bl2_starter_pistol(cooked_dir: &Path, level: u32, seed: u64) -> Result<LoadoutSlot, String> {
+    if !cooked_dir.exists() {
+        return Err(format!("cooked/install path does not exist: {}", cooked_dir.display()));
+    }
+    let mut session = WeaponRollSession::open(cooked_dir);
+    session.roll_starter_pistol_slot(level, seed)
+}
+
+/// Standalone convenience entry point rolling a campaign-accurate starting weapon loadout for `profile` from
+/// `cooked_or_install` (delegating to [`WeaponRollSession::roll_campaign_loadout_with_report`]; **UNVERIFIED**).
+pub fn roll_campaign_loadout_with_report(
+    cooked_or_install: &Path,
+    profile: &CampaignStartProfile,
+    seed: u64,
+    weapon_override: Option<&WeaponSpec>,
+) -> (PlayLoadout, Vec<String>) {
+    let mut session = WeaponRollSession::open(cooked_or_install);
+    session.roll_campaign_loadout_with_report(profile, seed, weapon_override)
 }
 
 /// Rolls a deterministic batch of `count` real Borderlands 2 weapons across weapon families (or from explicit
