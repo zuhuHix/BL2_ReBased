@@ -49,6 +49,23 @@
 //!     `bossShield` Sprite 348 both 100-frame `bar_frame_down`): clip hierarchy, fill directions, and text colors
 //!     were verified in local `UI_HUD/HUD.swf`; host level-delta threat thresholds (`+3` / `+5`) and visibility/linger
 //!     timing remain **UNVERIFIED** live in-game.
+//!   - Native story HUD clips (Lane STORY-A1, `docs/verification/NATIVE_HUD_RING_AND_NOTIFICATIONS.md`):
+//!     - `p1.WorldDiscovery` (Sprite `693`, 348 frames: `1: "stop"`, `2: "go"` -> f90, `93: "revisit"` -> f185,
+//!       `186: "chapter"` -> f348; `youHaveDiscovered.discoveredText` EditText `682` `$WillowBody` 18px `#FFFFFF`;
+//!       `LocationName.inner.DispText` EditText `684` `$WillowCompact` 58px `#D6F5F5`, `+30.0` `_height` expansion).
+//!     - `p1.minimapEcho.echo` (Sprite `878`, 14 frames: `2: "go"` settling f8, `9: "out"` -> f1; `name` EditText `873`
+//!       `$WillowCompact` 19px `#B2E7F2`; `avatar.avatars` Sprite `866` `loadMovie`; `background` Sprite `872` 1-frame
+//!       in local `HUD.swf`, `"static"` vs frame `1` per `NATIVE_HUD_RING_AND_NOTIFICATIONS.md`).
+//!     - `p1.MissionNotifications` (Sprite `160`, registered as `__Packages.MissionFeedbackController` via
+//!       `Object.registerClass("MissionNotifications", MissionFeedbackController)` with `Module1..Module6` Sprite `159`
+//!       outer labels `"Off"` / `"NoMovement"` / `"Reveal"` / `"Complete"` / `"Remove"` / `"Failure"` / `"TurnIn"` /
+//!       `"NonTrackedFlip"` / `"Increment"` and `inner` Sprite `158` labels `"Complete"` / `"NotComplete"` / `"Failed"` /
+//!       `"Optional"` / `"MissionName"` / `"Timer"` / `"OrLabel"` / `"TurnIn"` / `"HealthBar"`; note `p1.MissionFeedbackController`
+//!       Sprite `694` is an empty 1-frame placeholder clip in local `HUD.swf`).
+//!     - `p1.init` (Sprite `926` on `16_9` `p1`, 918 frames: `1: "none"`, `2: "health"` playing `"BOOT SEQUENCE INITIATED"`
+//!       through `"READY..."` -> f368 `"none"`, plus `"weapon"` / `"grenade"` / `"skills"` / `"shield"` / `"objective"`;
+//!       also supports synthetic `p1.bootup` `"go"` / `"none"` when present).
+//!     Clip structures and frame labels were verified in local `UI_HUD/HUD.swf`; live in-game parity remains **UNVERIFIED**.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -1285,6 +1302,152 @@ fn format_willow_compact_html(text: &str, size_px: u32, color_hex: &str, align: 
     )
 }
 
+/// Formats an explicit `$WillowBody` HTML string for native HUD notification text fields
+/// (`p1.WorldDiscovery.youHaveDiscovered.discoveredText`, `p1.MissionNotifications.ModuleN.inner.text`).
+fn format_willow_body_html(text: &str, size_px: u32, color_hex: &str, align: &str) -> String {
+    format!(
+        "<p align=\"{align}\"><font face=\"$WillowBody\" size=\"{size_px}\" color=\"{color_hex}\">{}</font></p>",
+        escape_card_html(text)
+    )
+}
+
+/// Height expansion in pixels applied to `p1.WorldDiscovery.LocationName.inner.DispText._height`
+/// (`docs/verification/NATIVE_HUD_RING_AND_NOTIFICATIONS.md`; **UNVERIFIED** live).
+pub const WORLD_DISCOVERY_DISP_HEIGHT_PAD: f64 = 30.0;
+
+/// Default English banner header for first-time `p1.WorldDiscovery` when `discovered_label` is `None`
+/// (**UNVERIFIED** live; real game reads localized `WillowMenu.WorldDiscovery`).
+pub const DEFAULT_WORLD_DISCOVERY_LABEL: &str = "YOU HAVE DISCOVERED";
+
+/// Default English turn-in detail text for [`MissionFanfareKind::ReadyToTurnIn`] when `detail_text`
+/// is `None` (**UNVERIFIED** live).
+pub const DEFAULT_MISSION_TURN_IN_TEXT: &str = "TURN IN!";
+
+/// Native world / area discovery banner state driven onto `p1.WorldDiscovery` (`Sprite 693`, 348 frames
+/// in `UI_HUD/HUD.swf`: `1: "stop"`, `2: "go"` -> f90, `93: "revisit"` -> f185, `186: "chapter"` -> f348;
+/// AI-assisted (Antigravity / Gemini 4 Neon), Lane STORY-A1; **UNVERIFIED** live).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WorldDiscoveryHudState {
+    /// Area or zone title written to `p1.WorldDiscovery.LocationName.inner.DispText.htmlText`.
+    pub area_name: String,
+    /// Optional header label written to `p1.WorldDiscovery.youHaveDiscovered.discoveredText.htmlText`
+    /// on first discovery (`None` falls back to [`DEFAULT_WORLD_DISCOVERY_LABEL`]).
+    pub discovered_label: Option<String>,
+    /// `true` plays `"go"` (first discovery, with `youHaveDiscovered` banner); `false` plays `"revisit"`.
+    pub is_first_discovery: bool,
+    /// Monotonic trigger sequence ID (`0` = idle/inactive; changing ID re-triggers the animation).
+    pub sequence_id: u64,
+}
+
+/// Native ECHO caller popup state driven onto `p1.minimapEcho.echo` (`Sprite 878`, 14 frames in
+/// `UI_HUD/HUD.swf`: `2: "go"` settling at f8, `9: "out"` -> f1; `name` EditText `873`;
+/// `avatar.avatars` Sprite `866` `loadMovie`; `background` Sprite `872` `"static"` vs normal frame `1`;
+/// AI-assisted (Antigravity / Gemini 4 Neon), Lane STORY-A1; **UNVERIFIED** live).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct EchoCallerHudState {
+    /// Caller display name written to `p1.minimapEcho.echo.name.htmlText`.
+    pub caller_name: String,
+    /// Optional explicit virtual portrait SWF URL (validated via [`validate_echo_portrait_url`];
+    /// invalid/traversal/scheme URLs fall back cleanly to `../ui_hud_echoportraits/echo-generic.swf`;
+    /// `None` resolves automatically from `caller_name` via `ow_assets::swf_movie::resolve_echo_portrait_url`).
+    pub portrait_url: Option<String>,
+    /// Switches `p1.minimapEcho.echo.background` to `"static"` when `true`, or frame `1` when `false`
+    /// (`docs/verification/NATIVE_HUD_RING_AND_NOTIFICATIONS.md`; local `HUD.swf` Sprite `872` is 1-frame,
+    /// **UNVERIFIED** live).
+    pub static_interference: bool,
+    /// `true` shows/plays `p1.minimapEcho.echo` (`"go"`); `false` hides cleanly (`"out"` + `_visible = false`).
+    pub active: bool,
+}
+
+/// Mission status fanfare category driven onto `p1.MissionNotifications` (the verified
+/// `MissionFeedbackController` class instance in `UI_HUD/HUD.swf`, Sprite `160`, `Module1..Module6`
+/// Sprite `159`; AI-assisted (Antigravity / Gemini 4 Neon), Lane STORY-A1; **UNVERIFIED** live).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum MissionFanfareKind {
+    /// Plays `"Reveal"` (f16..52) on `Module1` (`inner` `"MissionName"`) and optional `Module2` (`"NotComplete"`).
+    #[default]
+    Accepted,
+    /// Shows `Module1` (`"NoMovement"` / `"MissionName"`) and plays `"Complete"` (f53..78) on `Module2` (`"Complete"`).
+    ObjectiveComplete,
+    /// Shows `Module1` (`"NoMovement"` / `"MissionName"`) and plays `"TurnIn"` (f116..149) on `Module2` (`"TurnIn"`).
+    ReadyToTurnIn,
+    /// Plays `"Complete"` (f53..78) on `Module1` (`"MissionName"`) and optional `Module2` (`"Complete"`).
+    Completed,
+    /// Plays `"Failure"` (f90..115) on `Module1` (`"Failed"`) and optional `Module2` (`"Failed"`).
+    Failed,
+}
+
+/// Native mission status fanfare trigger driven onto `p1.MissionNotifications`
+/// (`Object.registerClass("MissionNotifications", MissionFeedbackController)` in `UI_HUD/HUD.swf`;
+/// note `p1.MissionFeedbackController` Sprite `694` is an empty 1-frame placeholder clip;
+/// AI-assisted (Antigravity / Gemini 4 Neon), Lane STORY-A1; **UNVERIFIED** live).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MissionFanfareHudState {
+    pub kind: MissionFanfareKind,
+    pub mission_title: String,
+    pub detail_text: Option<String>,
+    /// Monotonic trigger sequence ID (`0` = idle/inactive; changing ID triggers a new fanfare).
+    pub sequence_id: u64,
+}
+
+/// Native Chapter 1 ECHO HUD digistruct bootup state driven onto `p1.init` (verified in `UI_HUD/HUD.swf`,
+/// Sprite `926`, 918 frames: `1: "none"`, `2: "health"` playing `"BOOT SEQUENCE INITIATED"` through
+/// `"READY..."` -> f368 `"none"`, plus `"weapon"`, `"grenade"`, `"skills"`, `"shield"`, `"objective"`)
+/// or synthetic `p1.bootup` (`"go"` / `"none"`). Stays stopped and hidden (`_visible = false`) during
+/// normal gameplay (AI-assisted (Antigravity / Gemini 4 Neon), Lane STORY-A1; **UNVERIFIED** live).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct HudBootupHudState {
+    pub active: bool,
+    pub sequence_id: u64,
+}
+
+/// Validates and normalizes an ECHO caller portrait URL for `p1.minimapEcho.echo.avatar.avatars.loadMovie`
+/// against `UI_HUD/HUD.swf` using [`crate::ui::resolve_virtual_asset_path`] /
+/// [`crate::ui::normalize_virtual_asset_key`] and [`crate::ui::VirtualAssetTable::relative_url_from`].
+///
+/// Strictly rejects empty strings, `:`, `\0`, `?`, `#`, control characters, percent-encoded smuggling
+/// (`%`), `..` escapes above the virtual root, and non-`.swf` paths (AI-assisted (Antigravity / Gemini 4 Neon),
+/// Lane STORY-A1).
+pub fn validate_echo_portrait_url(raw: &str) -> Result<String, MovieError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(MovieError::InvalidArgument {
+            operation: "echo_portrait_url",
+            reason: "empty ECHO portrait URL".to_string(),
+        });
+    }
+    if trimmed
+        .chars()
+        .any(|c| matches!(c, ':' | '\0' | '?' | '#' | '%') || c.is_control())
+    {
+        return Err(MovieError::InvalidArgument {
+            operation: "echo_portrait_url",
+            reason: format!("disallowed character or scheme in ECHO portrait URL {raw:?}"),
+        });
+    }
+    let slashed = trimmed.replace('\\', "/");
+    let key = if slashed.starts_with("./") || slashed.starts_with("../") {
+        crate::ui::resolve_virtual_asset_path("UI_HUD/HUD.swf", &slashed)?
+    } else {
+        crate::ui::normalize_virtual_asset_key(&slashed)?
+    };
+    if key
+        .chars()
+        .any(|c| matches!(c, ':' | '\0' | '?' | '#') || c.is_control())
+        || !key.ends_with(".swf")
+    {
+        return Err(MovieError::InvalidArgument {
+            operation: "echo_portrait_url",
+            reason: format!("ECHO portrait URL must resolve to a .swf asset, got {key:?}"),
+        });
+    }
+    Ok(crate::ui::VirtualAssetTable::relative_url_from(
+        "UI_HUD/HUD.swf",
+        &key,
+    ))
+}
+
 /// Complete typed gameplay state pushed into Borderlands 2's real `UI_HUD.HUD` movie via [`Bl2HudDriver`].
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
@@ -1373,6 +1536,16 @@ pub struct Bl2HudState {
     pub target_enemy: Option<TargetEnemyHudState>,
     /// Active engaged boss shown on `p1.bossModule` (`None` hides `p1.bossModule`; **UNVERIFIED** live).
     pub boss_enemy: Option<BossEnemyHudState>,
+
+    // Native BL2 story HUD clips (Lane STORY-A1; **UNVERIFIED** live)
+    /// Native world / area discovery banner (`p1.WorldDiscovery`; `None` stays stopped/hidden).
+    pub world_discovery: Option<WorldDiscoveryHudState>,
+    /// Native ECHO caller popup (`p1.minimapEcho.echo`; `None` or `active == false` stays hidden).
+    pub echo_caller: Option<EchoCallerHudState>,
+    /// Native mission status fanfare (`p1.MissionNotifications` / `MissionFeedbackController`; `None` = idle).
+    pub mission_fanfare: Option<MissionFanfareHudState>,
+    /// Native Chapter 1 HUD digistruct bootup (`p1.init` / `p1.bootup`; `None` or `active == false` stays hidden).
+    pub hud_bootup: Option<HudBootupHudState>,
 }
 
 impl Default for Bl2HudState {
@@ -1419,6 +1592,10 @@ impl Default for Bl2HudState {
             show_minimap: false,
             target_enemy: None,
             boss_enemy: None,
+            world_discovery: None,
+            echo_caller: None,
+            mission_fanfare: None,
+            hud_bootup: None,
         }
     }
 }
@@ -1744,6 +1921,35 @@ struct AppliedBossEnemy {
     shield_frame: Option<u32>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AppliedWorldDiscovery {
+    area_html: String,
+    discovered_html: String,
+    is_first_discovery: bool,
+    sequence_id: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AppliedEchoCaller {
+    name_html: String,
+    portrait_url: String,
+    static_interference: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AppliedMissionFanfare {
+    kind: MissionFanfareKind,
+    mission_title: String,
+    detail_text: Option<String>,
+    sequence_id: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct AppliedHudBootup {
+    active: bool,
+    sequence_id: u64,
+}
+
 #[derive(Debug, Clone, Default)]
 struct AppliedHudCache {
     class_icon: Option<HudVaultHunterIcon>,
@@ -1776,8 +1982,14 @@ struct AppliedHudCache {
     hit_count: Option<u32>,
     level_up_count: Option<u32>,
     show_minimap: Option<bool>,
+    show_minimap_inner: Option<bool>,
     target_enemy: Option<Option<AppliedTargetEnemy>>,
     boss_enemy: Option<Option<AppliedBossEnemy>>,
+    world_discovery: Option<Option<AppliedWorldDiscovery>>,
+    world_discovery_disp_base_height: Option<f64>,
+    echo_caller: Option<Option<AppliedEchoCaller>>,
+    mission_fanfare: Option<Option<AppliedMissionFanfare>>,
+    hud_bootup: Option<AppliedHudBootup>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2114,6 +2326,21 @@ impl Bl2HudDriver {
             self.goto_and_stop_label(player, Some("p1.ring"), "none")?;
             self.set_bool(player, "p1.ring._visible", false)?;
         }
+        // Keep Chapter 1 HUD digistruct bootup (`p1.init` in real `UI_HUD/HUD.swf`, or `p1.bootup`
+        // in synthetic clips) stopped and hidden during normal gameplay.
+        if self.p1_keys.contains("init") {
+            self.goto_and_stop_label(player, Some("p1.init"), "none")?;
+            self.set_bool(player, "p1.init._visible", false)?;
+        }
+        if self.p1_keys.contains("bootup") {
+            self.goto_and_stop_label(player, Some("p1.bootup"), "none")?;
+            self.set_bool(player, "p1.bootup._visible", false)?;
+        }
+        // Establish clean idle baselines for story HUD clips so default frames emit 0 extra AVM1 calls.
+        self.last.world_discovery = Some(None);
+        self.last.echo_caller = Some(None);
+        self.last.mission_fanfare = Some(None);
+        self.last.hud_bootup = Some(AppliedHudBootup::default());
         self.booted = true;
         Ok(true)
     }
@@ -2594,11 +2821,27 @@ impl Bl2HudDriver {
             _ => {}
         }
 
-        // 13. Minimap visibility toggle (hide until a tactical map movie is wired).
-        if self.last.show_minimap != Some(state.show_minimap) && self.p1_keys.contains("minimapEcho")
+        // 13. Minimap & ECHO container visibility toggle (`p1.minimapEcho` parents both `minimap` and `echo`).
+        //     Keep `p1.minimapEcho` visible whenever either `show_minimap` is enabled OR an ECHO call is active,
+        //     while hiding the inner `minimap` child when `show_minimap == false`.
+        let echo_active = state.echo_caller.as_ref().is_some_and(|e| e.active);
+        let minimap_container_visible = state.show_minimap || echo_active;
+        if self.last.show_minimap != Some(minimap_container_visible)
+            && self.p1_keys.contains("minimapEcho")
         {
-            self.set_bool(player, "p1.minimapEcho._visible", state.show_minimap)?;
-            self.last.show_minimap = Some(state.show_minimap);
+            self.set_bool(player, "p1.minimapEcho._visible", minimap_container_visible)?;
+            self.last.show_minimap = Some(minimap_container_visible);
+        }
+        if minimap_container_visible
+            && self.p1_keys.contains("minimapEcho")
+            && self.last.show_minimap_inner != Some(state.show_minimap)
+        {
+            // Only explicitly toggle `p1.minimapEcho.minimap._visible` when ECHO is active without minimap,
+            // or when restoring `minimap._visible = true` after hiding it.
+            if !state.show_minimap || self.last.show_minimap_inner == Some(false) {
+                self.set_bool(player, "p1.minimapEcho.minimap._visible", state.show_minimap)?;
+                self.last.show_minimap_inner = Some(state.show_minimap);
+            }
         }
 
         // 14. Native BL2 ECHO training text box (`p1.training`) & cash delta (`p1.slotmachine` + `p1.moneyRemoval`).
@@ -2625,6 +2868,16 @@ impl Bl2HudDriver {
         };
         self.sync_target_enemy_bar(player, effective_target)?;
         self.sync_boss_enemy_bar(player, state.boss_enemy.as_ref())?;
+
+        // 17. Native BL2 story HUD clips (Lane STORY-A1; diff-cached for 0 extra AVM1 calls when unchanged).
+        self.sync_world_discovery(player, state.world_discovery.as_ref())?;
+        self.sync_echo_caller(player, state.echo_caller.as_ref())?;
+        self.sync_mission_fanfare(
+            player,
+            state.mission_fanfare.as_ref(),
+            state.mission_tracker.as_ref(),
+        )?;
+        self.sync_hud_bootup(player, state.hud_bootup.as_ref())?;
 
         Ok(())
     }
@@ -2816,6 +3069,430 @@ impl Bl2HudDriver {
             }
         }
         self.last.boss_enemy = Some(desired);
+        Ok(())
+    }
+
+    fn sync_world_discovery(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        discovery: Option<&WorldDiscoveryHudState>,
+    ) -> Result<(), MovieError> {
+        let desired = discovery.and_then(|d| {
+            let area = d.area_name.trim();
+            if d.sequence_id == 0 || area.is_empty() {
+                return None;
+            }
+            let header = d
+                .discovered_label
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(DEFAULT_WORLD_DISCOVERY_LABEL);
+            Some(AppliedWorldDiscovery {
+                area_html: format_willow_compact_html(area, 58, "#D6F5F5", "center"),
+                discovered_html: format_willow_body_html(header, 18, "#FFFFFF", "left"),
+                is_first_discovery: d.is_first_discovery,
+                sequence_id: d.sequence_id,
+            })
+        });
+        if self.last.world_discovery.as_ref() == Some(&desired) {
+            return Ok(());
+        }
+
+        if self.p1_keys.contains("WorldDiscovery") {
+            let prev = self.last.world_discovery.as_ref().and_then(|o| o.as_ref());
+            match desired.as_ref() {
+                Some(cur) => {
+                    let frame_label = if cur.is_first_discovery { "go" } else { "revisit" };
+                    self.set_bool(player, "p1.WorldDiscovery._visible", true)?;
+                    self.goto_and_play_label(player, Some("p1.WorldDiscovery"), frame_label)?;
+                    self.set_bool(player, "p1.WorldDiscovery.LocationName._visible", true)?;
+                    if cur.is_first_discovery {
+                        self.set_bool(
+                            player,
+                            "p1.WorldDiscovery.youHaveDiscovered._visible",
+                            true,
+                        )?;
+                        self.set_bool(
+                            player,
+                            "p1.WorldDiscovery.youHaveDiscovered.discoveredText.html",
+                            true,
+                        )?;
+                        self.set_string(
+                            player,
+                            "p1.WorldDiscovery.youHaveDiscovered.discoveredText.htmlText",
+                            &cur.discovered_html,
+                        )?;
+                    }
+                    self.set_bool(
+                        player,
+                        "p1.WorldDiscovery.LocationName.inner.DispText.html",
+                        true,
+                    )?;
+                    self.set_string(
+                        player,
+                        "p1.WorldDiscovery.LocationName.inner.DispText.htmlText",
+                        &cur.area_html,
+                    )?;
+
+                    // Expand `LocationName.inner.DispText._height` by `+30.0` relative to its cached
+                    // baseline / `textHeight` (`docs/verification/NATIVE_HUD_RING_AND_NOTIFICATIONS.md`;
+                    // caching baseline avoids compounding `+30.0` across repeated triggers).
+                    let base_h = match self.last.world_discovery_disp_base_height {
+                        Some(h) => Some(h),
+                        None => {
+                            let h = self.get_number(
+                                player,
+                                "p1.WorldDiscovery.LocationName.inner.DispText._height",
+                            )?;
+                            if h.is_finite() && h > 0.0 {
+                                self.last.world_discovery_disp_base_height = Some(h);
+                                Some(h)
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                    let text_h = self.get_number(
+                        player,
+                        "p1.WorldDiscovery.LocationName.inner.DispText.textHeight",
+                    )?;
+                    let target_h = if text_h.is_finite() && text_h > 0.0 {
+                        let expanded = text_h + WORLD_DISCOVERY_DISP_HEIGHT_PAD;
+                        Some(base_h.map_or(expanded, |b| (b + WORLD_DISCOVERY_DISP_HEIGHT_PAD).max(expanded)))
+                    } else {
+                        base_h.map(|b| b + WORLD_DISCOVERY_DISP_HEIGHT_PAD)
+                    };
+                    if let Some(h) = target_h {
+                        self.set_number(
+                            player,
+                            "p1.WorldDiscovery.LocationName.inner.DispText._height",
+                            h,
+                        )?;
+                    }
+                }
+                None => {
+                    if prev.is_some() {
+                        self.goto_and_stop_label(player, Some("p1.WorldDiscovery"), "stop")?;
+                        self.set_bool(player, "p1.WorldDiscovery._visible", false)?;
+                    }
+                }
+            }
+        }
+        self.last.world_discovery = Some(desired);
+        Ok(())
+    }
+
+    fn sync_echo_caller(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        echo: Option<&EchoCallerHudState>,
+    ) -> Result<(), MovieError> {
+        let desired = echo.and_then(|e| {
+            if !e.active {
+                return None;
+            }
+            let caller_trimmed = e.caller_name.trim();
+            let portrait_url = match e.portrait_url.as_deref() {
+                Some(raw) => validate_echo_portrait_url(raw).unwrap_or_else(|_| {
+                    ow_assets::swf_movie::ECHO_GENERIC_PORTRAIT_REL_URL.to_string()
+                }),
+                None => ow_assets::swf_movie::resolve_echo_portrait_url(caller_trimmed),
+            };
+            Some(AppliedEchoCaller {
+                name_html: format_willow_compact_html(caller_trimmed, 19, "#B2E7F2", "center"),
+                portrait_url,
+                static_interference: e.static_interference,
+            })
+        });
+        if self.last.echo_caller.as_ref() == Some(&desired) {
+            return Ok(());
+        }
+
+        if self.p1_keys.contains("minimapEcho") {
+            let prev = self.last.echo_caller.as_ref().and_then(|o| o.as_ref());
+            match desired.as_ref() {
+                Some(cur) => {
+                    let was_active = prev.is_some();
+                    let name_changed = prev.is_none_or(|p| p.name_html != cur.name_html);
+                    let portrait_changed = prev.is_none_or(|p| p.portrait_url != cur.portrait_url);
+                    let static_changed =
+                        prev.is_none_or(|p| p.static_interference != cur.static_interference);
+
+                    if !was_active {
+                        self.set_bool(player, "p1.minimapEcho.echo._visible", true)?;
+                        self.goto_and_play_label(player, Some("p1.minimapEcho.echo"), "go")?;
+                    }
+                    if name_changed {
+                        self.set_bool(player, "p1.minimapEcho.echo.name.html", true)?;
+                        self.set_string(
+                            player,
+                            "p1.minimapEcho.echo.name.htmlText",
+                            &cur.name_html,
+                        )?;
+                    }
+                    if portrait_changed {
+                        self.invoke_raw(
+                            player,
+                            "p1.minimapEcho.echo.avatar.avatars.loadMovie",
+                            &[AsValue::String(cur.portrait_url.clone())],
+                        )?;
+                    }
+                    if static_changed {
+                        if cur.static_interference {
+                            self.goto_and_stop_label(
+                                player,
+                                Some("p1.minimapEcho.echo.background"),
+                                "static",
+                            )?;
+                        } else {
+                            self.goto_and_stop_frame(
+                                player,
+                                Some("p1.minimapEcho.echo.background"),
+                                1,
+                            )?;
+                        }
+                    }
+                }
+                None => {
+                    if prev.is_some() {
+                        self.goto_and_play_label(player, Some("p1.minimapEcho.echo"), "out")?;
+                        self.set_bool(player, "p1.minimapEcho.echo._visible", false)?;
+                    }
+                }
+            }
+        }
+        self.last.echo_caller = Some(desired);
+        Ok(())
+    }
+
+    fn sync_mission_fanfare(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        fanfare: Option<&MissionFanfareHudState>,
+        mission_tracker: Option<&MissionTrackerState>,
+    ) -> Result<(), MovieError> {
+        let desired = fanfare.and_then(|f| {
+            let title = f.mission_title.trim();
+            let detail = f
+                .detail_text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            if f.sequence_id == 0
+                || (title.is_empty()
+                    && detail.is_none()
+                    && f.kind != MissionFanfareKind::ReadyToTurnIn)
+            {
+                return None;
+            }
+            Some(AppliedMissionFanfare {
+                kind: f.kind,
+                mission_title: title.to_string(),
+                detail_text: detail,
+                sequence_id: f.sequence_id,
+            })
+        });
+        if self.last.mission_fanfare.as_ref() == Some(&desired) {
+            return Ok(());
+        }
+
+        // Verified in `local/ui/run/UI_HUD/HUD.swf`: `p1.MissionNotifications` (Sprite 160) is the
+        // `MissionFeedbackController` class instance (`Module1..Module6` Sprite 159), whereas
+        // `p1.MissionFeedbackController` (Sprite 694) is an empty 1-frame clip.
+        if self.p1_keys.contains("MissionNotifications") {
+            let prev = self.last.mission_fanfare.as_ref().and_then(|o| o.as_ref());
+            match desired.as_ref() {
+                Some(cur) => {
+                    self.set_bool(player, "p1.MissionNotifications._visible", true)?;
+
+                    // Build `(outer_label, play_outer, inner_label, html_text)` rows for Module1..2.
+                    // Mapping of `MissionFanfareKind` onto verified `Module1..6` / `inner` labels is
+                    // UNVERIFIED live in-game.
+                    let mut rows: Vec<(&'static str, bool, &'static str, String)> = Vec::new();
+                    match cur.kind {
+                        MissionFanfareKind::Accepted => {
+                            if !cur.mission_title.is_empty() {
+                                rows.push((
+                                    "Reveal",
+                                    true,
+                                    "MissionName",
+                                    format_willow_body_html(&cur.mission_title, 16, "#8BE3F0", "right"),
+                                ));
+                            }
+                            if let Some(ref detail) = cur.detail_text {
+                                rows.push((
+                                    "Reveal",
+                                    true,
+                                    "NotComplete",
+                                    format_willow_body_html(detail, 16, "#DFFBFF", "right"),
+                                ));
+                            }
+                        }
+                        MissionFanfareKind::ObjectiveComplete => {
+                            if !cur.mission_title.is_empty() && cur.detail_text.is_some() {
+                                rows.push((
+                                    "NoMovement",
+                                    false,
+                                    "MissionName",
+                                    format_willow_body_html(&cur.mission_title, 16, "#8BE3F0", "right"),
+                                ));
+                            }
+                            let obj_text = cur
+                                .detail_text
+                                .as_deref()
+                                .unwrap_or(cur.mission_title.as_str());
+                            rows.push((
+                                "Complete",
+                                true,
+                                "Complete",
+                                format_willow_body_html(obj_text, 16, "#DFFBFF", "right"),
+                            ));
+                        }
+                        MissionFanfareKind::ReadyToTurnIn => {
+                            if !cur.mission_title.is_empty() {
+                                rows.push((
+                                    "NoMovement",
+                                    false,
+                                    "MissionName",
+                                    format_willow_body_html(&cur.mission_title, 16, "#8BE3F0", "right"),
+                                ));
+                            }
+                            let turn_in_text = cur
+                                .detail_text
+                                .as_deref()
+                                .unwrap_or(DEFAULT_MISSION_TURN_IN_TEXT);
+                            rows.push((
+                                "TurnIn",
+                                true,
+                                "TurnIn",
+                                format_willow_compact_html(turn_in_text, 21, "#00FF00", "right"),
+                            ));
+                        }
+                        MissionFanfareKind::Completed => {
+                            if !cur.mission_title.is_empty() {
+                                rows.push((
+                                    "Complete",
+                                    true,
+                                    "MissionName",
+                                    format_willow_body_html(&cur.mission_title, 16, "#8BE3F0", "right"),
+                                ));
+                            }
+                            if let Some(ref detail) = cur.detail_text {
+                                rows.push((
+                                    "Complete",
+                                    true,
+                                    "Complete",
+                                    format_willow_body_html(detail, 16, "#DFFBFF", "right"),
+                                ));
+                            }
+                        }
+                        MissionFanfareKind::Failed => {
+                            if !cur.mission_title.is_empty() {
+                                rows.push((
+                                    "Failure",
+                                    true,
+                                    "Failed",
+                                    format_willow_body_html(&cur.mission_title, 16, "#DFFBFF", "right"),
+                                ));
+                            }
+                            if let Some(ref detail) = cur.detail_text {
+                                rows.push((
+                                    "Failure",
+                                    true,
+                                    "Failed",
+                                    format_willow_body_html(detail, 16, "#DFFBFF", "right"),
+                                ));
+                            }
+                        }
+                    }
+
+                    for k in 1..=TRACKER_MODULE_COUNT {
+                        let module = format!("p1.MissionNotifications.Module{k}");
+                        match rows.get(k - 1) {
+                            Some((outer_label, play_outer, inner_label, html_text)) => {
+                                if *play_outer {
+                                    self.goto_and_play_label(player, Some(&module), outer_label)?;
+                                } else {
+                                    self.goto_and_stop_label(player, Some(&module), outer_label)?;
+                                }
+                                let inner = format!("{module}.inner");
+                                self.set_bool(player, &format!("{inner}._visible"), true)?;
+                                self.goto_and_stop_label(player, Some(&inner), inner_label)?;
+                                self.set_bool(player, &format!("{inner}.text.html"), true)?;
+                                self.set_string(
+                                    player,
+                                    &format!("{inner}.text.htmlText"),
+                                    html_text,
+                                )?;
+                                let text_w = self.get_number(player, &format!("{inner}.text.textWidth"))?;
+                                if text_w.is_finite() && text_w > 0.0 {
+                                    self.set_number(
+                                        player,
+                                        &format!("{inner}.textbkgd._width"),
+                                        text_w + 75.0,
+                                    )?;
+                                }
+                            }
+                            None => {
+                                self.goto_and_stop_label(player, Some(&module), "Off")?;
+                            }
+                        }
+                    }
+                }
+                None => {
+                    if prev.is_some() {
+                        // Restore the active mission tracker cleanly (or turn Module1..6 `"Off"`
+                        // when `mission_tracker` is `None` or has an empty mission title).
+                        self.apply_mission_tracker(player, mission_tracker)?;
+                    }
+                }
+            }
+        }
+        self.last.mission_fanfare = Some(desired);
+        Ok(())
+    }
+
+    fn sync_hud_bootup(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        bootup: Option<&HudBootupHudState>,
+    ) -> Result<(), MovieError> {
+        let desired = bootup.map_or_else(AppliedHudBootup::default, |b| AppliedHudBootup {
+            active: b.active,
+            sequence_id: if b.active { b.sequence_id } else { 0 },
+        });
+        if self.last.hud_bootup == Some(desired) {
+            return Ok(());
+        }
+
+        // Real `UI_HUD/HUD.swf` places Claptrap's Chapter 1 HUD digistruct bootup on `p1.init`
+        // (Sprite 926, label `"health"` at f2 -> `"BOOT SEQUENCE INITIATED"` .. `"READY..."` -> f368 `"none"`).
+        // Also support synthetic `p1.bootup` (`"go"` / `"none"`) when present.
+        let target: Option<(&'static str, &'static str)> = if self.p1_keys.contains("bootup") {
+            Some(("p1.bootup", "go"))
+        } else if self.p1_keys.contains("init") {
+            Some(("p1.init", "health"))
+        } else {
+            None
+        };
+
+        if let Some((clip_path, play_label)) = target {
+            let prev = self.last.hud_bootup.unwrap_or_default();
+            if desired.active {
+                let retrigger = !prev.active
+                    || (desired.sequence_id != 0 && desired.sequence_id != prev.sequence_id);
+                if retrigger {
+                    self.set_bool(player, &format!("{clip_path}._visible"), true)?;
+                    self.goto_and_play_label(player, Some(clip_path), play_label)?;
+                }
+            } else if prev.active {
+                self.goto_and_stop_label(player, Some(clip_path), "none")?;
+                self.set_bool(player, &format!("{clip_path}._visible"), false)?;
+            }
+        }
+        self.last.hud_bootup = Some(desired);
         Ok(())
     }
 
@@ -5393,5 +6070,1060 @@ mod ui_parity_a_enemy_bar_tests {
         assert!((read_num(&mut gpu_player, gpu_handle, "p1.bullets._y") - 560.0).abs() < 0.1);
         assert!((read_num(&mut gpu_player, gpu_handle, "p1.bullets._xscale") - 100.0).abs() < 0.1);
         assert!((read_num(&mut gpu_player, gpu_handle, "p1.bullets._yscale") - 100.0).abs() < 0.1);
+    }
+}
+
+#[cfg(test)]
+mod story_a1_hud_tests {
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+
+    use ow_ui::movie::{AsValue, MovieDescriptor, MoviePlayer};
+    use ruffle_core::swf::{self, Compression, FileAttributes, Fixed8, Header, Rectangle, Tag, Twips};
+
+    use super::*;
+
+    /// Synthetic 1-frame `p1` SWF exposing `WorldDiscovery`, `minimapEcho.echo`,
+    /// `MissionNotifications.Module1..6`, and `init` (or `bootup`) with AVM1 method recorders
+    /// (AGENTS.md rule 9; zero game bytes; AI-assisted (Antigravity / Gemini 4 Neon)).
+    fn build_story_hud_swf(use_bootup_alias: bool) -> Vec<u8> {
+        const OP_END: u8 = 0x00;
+        const OP_POP: u8 = 0x17;
+        const OP_GET_VAR: u8 = 0x1C;
+        const OP_RETURN: u8 = 0x3E;
+        const OP_INIT_OBJECT: u8 = 0x43;
+        const OP_GET_MEMBER: u8 = 0x4E;
+        const OP_SET_MEMBER: u8 = 0x4F;
+        const OP_CALL_METHOD: u8 = 0x52;
+        const OP_PUSH: u8 = 0x96;
+        const OP_DEFINE_FUNCTION: u8 = 0x9B;
+
+        struct MiniAsm(Vec<u8>);
+        impl MiniAsm {
+            fn new() -> Self {
+                Self(Vec::new())
+            }
+            fn op(&mut self, c: u8) {
+                self.0.push(c);
+            }
+            fn push_str(&mut self, s: &str) {
+                let mut p = Vec::with_capacity(s.len() + 2);
+                p.push(0);
+                p.extend_from_slice(s.as_bytes());
+                p.push(0);
+                self.0.push(OP_PUSH);
+                self.0.extend_from_slice(&(p.len() as u16).to_le_bytes());
+                self.0.extend_from_slice(&p);
+            }
+            fn push_i32(&mut self, v: i32) {
+                let mut p = [0u8; 5];
+                p[0] = 7;
+                p[1..5].copy_from_slice(&v.to_le_bytes());
+                self.0.push(OP_PUSH);
+                self.0.extend_from_slice(&5u16.to_le_bytes());
+                self.0.extend_from_slice(&p);
+            }
+            fn define_fn(&mut self, params: &[&str], body: &[u8]) {
+                let mut p = Vec::new();
+                p.push(0);
+                p.extend_from_slice(&(params.len() as u16).to_le_bytes());
+                for name in params {
+                    p.extend_from_slice(name.as_bytes());
+                    p.push(0);
+                }
+                p.extend_from_slice(&(body.len() as u16).to_le_bytes());
+                self.0.push(OP_DEFINE_FUNCTION);
+                self.0.extend_from_slice(&(p.len() as u16).to_le_bytes());
+                self.0.extend_from_slice(&p);
+                self.0.extend_from_slice(body);
+            }
+            fn init_child_obj(&mut self, parent_path: &[&str], name: &str) {
+                self.push_str("_root");
+                self.op(OP_GET_VAR);
+                for seg in parent_path {
+                    self.push_str(seg);
+                    self.op(OP_GET_MEMBER);
+                }
+                self.push_str(name);
+                self.push_i32(0);
+                self.op(OP_INIT_OBJECT);
+                self.op(OP_SET_MEMBER);
+            }
+            fn set_num(&mut self, path: &[&str], prop: &str, val: i32) {
+                self.push_str("_root");
+                self.op(OP_GET_VAR);
+                for seg in path {
+                    self.push_str(seg);
+                    self.op(OP_GET_MEMBER);
+                }
+                self.push_str(prop);
+                self.push_i32(val);
+                self.op(OP_SET_MEMBER);
+            }
+            fn attach_recorder(&mut self, path: &[&str], method_name: &str, field_name: &str) {
+                let mut body = MiniAsm::new();
+                body.push_str("this");
+                body.op(OP_GET_VAR);
+                body.push_str(field_name);
+                body.push_str("arg");
+                body.op(OP_GET_VAR);
+                body.op(OP_SET_MEMBER);
+                body.op(OP_RETURN);
+
+                self.push_str("_root");
+                self.op(OP_GET_VAR);
+                for seg in path {
+                    self.push_str(seg);
+                    self.op(OP_GET_MEMBER);
+                }
+                self.push_str(method_name);
+                self.define_fn(&["arg"], &body.0);
+                self.op(OP_SET_MEMBER);
+            }
+        }
+
+        let mut a = MiniAsm::new();
+        // _root.createEmptyMovieClip("p1", 1)
+        a.push_i32(1);
+        a.push_str("p1");
+        a.push_i32(2);
+        a.push_str("_root");
+        a.op(OP_GET_VAR);
+        a.push_str("createEmptyMovieClip");
+        a.op(OP_CALL_METHOD);
+        a.op(OP_POP);
+
+        // 1. p1.WorldDiscovery
+        a.init_child_obj(&["p1"], "WorldDiscovery");
+        a.attach_recorder(&["p1", "WorldDiscovery"], "gotoAndPlay", "playFrame");
+        a.attach_recorder(&["p1", "WorldDiscovery"], "gotoAndStop", "stopFrame");
+        a.init_child_obj(&["p1", "WorldDiscovery"], "youHaveDiscovered");
+        a.init_child_obj(&["p1", "WorldDiscovery", "youHaveDiscovered"], "discoveredText");
+        a.init_child_obj(&["p1", "WorldDiscovery"], "LocationName");
+        a.init_child_obj(&["p1", "WorldDiscovery", "LocationName"], "inner");
+        a.init_child_obj(&["p1", "WorldDiscovery", "LocationName", "inner"], "DispText");
+        a.set_num(
+            &["p1", "WorldDiscovery", "LocationName", "inner", "DispText"],
+            "_height",
+            140,
+        );
+        a.set_num(
+            &["p1", "WorldDiscovery", "LocationName", "inner", "DispText"],
+            "textHeight",
+            0,
+        );
+
+        // 2. p1.minimapEcho + echo + minimap
+        a.init_child_obj(&["p1"], "minimapEcho");
+        a.init_child_obj(&["p1", "minimapEcho"], "minimap");
+        a.init_child_obj(&["p1", "minimapEcho"], "echo");
+        a.attach_recorder(&["p1", "minimapEcho", "echo"], "gotoAndPlay", "playFrame");
+        a.attach_recorder(&["p1", "minimapEcho", "echo"], "gotoAndStop", "stopFrame");
+        a.init_child_obj(&["p1", "minimapEcho", "echo"], "name");
+        a.init_child_obj(&["p1", "minimapEcho", "echo"], "avatar");
+        a.init_child_obj(&["p1", "minimapEcho", "echo", "avatar"], "avatars");
+        a.attach_recorder(
+            &["p1", "minimapEcho", "echo", "avatar", "avatars"],
+            "loadMovie",
+            "loadedUrl",
+        );
+        a.init_child_obj(&["p1", "minimapEcho", "echo"], "background");
+        a.attach_recorder(
+            &["p1", "minimapEcho", "echo", "background"],
+            "gotoAndStop",
+            "stopFrame",
+        );
+
+        // 3. p1.MissionNotifications.Module1..6
+        a.init_child_obj(&["p1"], "MissionNotifications");
+        for m in ["Module1", "Module2", "Module3", "Module4", "Module5", "Module6"] {
+            a.init_child_obj(&["p1", "MissionNotifications"], m);
+            a.attach_recorder(&["p1", "MissionNotifications", m], "gotoAndPlay", "playFrame");
+            a.attach_recorder(&["p1", "MissionNotifications", m], "gotoAndStop", "stopFrame");
+            a.init_child_obj(&["p1", "MissionNotifications", m], "inner");
+            a.attach_recorder(
+                &["p1", "MissionNotifications", m, "inner"],
+                "gotoAndStop",
+                "stopFrame",
+            );
+            a.init_child_obj(&["p1", "MissionNotifications", m, "inner"], "text");
+            a.set_num(
+                &["p1", "MissionNotifications", m, "inner", "text"],
+                "textWidth",
+                120,
+            );
+            a.init_child_obj(&["p1", "MissionNotifications", m, "inner"], "textbkgd");
+        }
+
+        // 4. p1.init or p1.bootup
+        let boot_clip = if use_bootup_alias { "bootup" } else { "init" };
+        a.init_child_obj(&["p1"], boot_clip);
+        a.attach_recorder(&["p1", boot_clip], "gotoAndPlay", "playFrame");
+        a.attach_recorder(&["p1", boot_clip], "gotoAndStop", "stopFrame");
+
+        a.op(OP_END);
+
+        let header = Header {
+            compression: Compression::None,
+            version: 9,
+            stage_size: Rectangle {
+                x_min: Twips::ZERO,
+                x_max: Twips::from_pixels(1280.0),
+                y_min: Twips::ZERO,
+                y_max: Twips::from_pixels(720.0),
+            },
+            frame_rate: Fixed8::from_f32(30.0),
+            num_frames: 1,
+        };
+        let tags = vec![
+            Tag::FileAttributes(FileAttributes::empty()),
+            Tag::DoAction(&a.0),
+            Tag::ShowFrame,
+        ];
+        let mut out = Vec::new();
+        swf::write_swf(&header, &tags, &mut out).expect("synthetic story HUD SWF must serialize");
+        out
+    }
+
+    #[test]
+    fn validate_echo_portrait_url_accepts_valid_virtual_paths_and_rejects_traversal_and_schemes() {
+        assert_eq!(
+            validate_echo_portrait_url("UI_HUD_EchoPortraits/Echo-Claptrap.swf").unwrap(),
+            "../ui_hud_echoportraits/echo-claptrap.swf"
+        );
+        assert_eq!(
+            validate_echo_portrait_url("../UI_HUD_EchoPortraits/Echo-Jack.swf").unwrap(),
+            "../ui_hud_echoportraits/echo-jack.swf"
+        );
+        assert_eq!(
+            validate_echo_portrait_url("/ package/UI_HUD_EchoPortraits/Echo-SirHammerlock").unwrap(),
+            "../ui_hud_echoportraits/echo-sirhammerlock.swf"
+        );
+        assert_eq!(
+            validate_echo_portrait_url("/UI_HUD_EchoPortraits/Echo-Markus.swf").unwrap(),
+            "../ui_hud_echoportraits/echo-markus.swf"
+        );
+
+        for bad in [
+            "",
+            "   ",
+            "../../escape.swf",
+            "../ui_hud_echoportraits/../../escape.swf",
+            "http://evil.invalid/echo.swf",
+            "https://evil.invalid/echo.swf",
+            "file:///C:/Windows/System32/echo.swf",
+            "C:\\Echo-Jack.swf",
+            "UI_HUD_EchoPortraits/Echo-Jack.swf?query=1",
+            "UI_HUD_EchoPortraits/Echo-Jack.swf#frag",
+            "UI_HUD_EchoPortraits/Echo\0Jack.swf",
+            "UI_HUD_EchoPortraits/%2e%2e/escape.swf",
+            "UI_HUD_EchoPortraits/Echo-Jack.png",
+        ] {
+            assert!(
+                validate_echo_portrait_url(bad).is_err(),
+                "expected invalid portrait URL to be rejected: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn world_discovery_driver_triggers_expands_height_diff_skips_escapes_html_and_hides() {
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new(
+                "UI_HUD/HUD.swf",
+                build_story_hud_swf(false),
+            ))
+            .unwrap();
+        let mut driver = Bl2HudDriver::new(handle);
+        driver.set_apply_3d_turn(false);
+
+        let mut state = Bl2HudState::default();
+        assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+
+        // Trigger first discovery with HTML-sensitive characters.
+        state.world_discovery = Some(WorldDiscoveryHudState {
+            area_name: "Windshear <Waste> & \"Ice\"".to_string(),
+            discovered_label: Some("YOU <DISCOVERED>".to_string()),
+            is_first_discovery: true,
+            sequence_id: 1,
+        });
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.WorldDiscovery.playFrame")
+                .unwrap(),
+            AsValue::String("go".to_string())
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.WorldDiscovery._visible")
+                .unwrap(),
+            AsValue::Bool(true)
+        );
+        let disp_html = match player
+            .get_variable(
+                handle,
+                "p1.WorldDiscovery.LocationName.inner.DispText.htmlText",
+            )
+            .unwrap()
+        {
+            AsValue::String(s) => s,
+            other => panic!("expected DispText.htmlText String, got {other:?}"),
+        };
+        assert!(disp_html.contains("Windshear &lt;Waste&gt; &amp; &quot;Ice&quot;"));
+        assert!(!disp_html.contains("<Waste>"));
+        let disc_html = match player
+            .get_variable(
+                handle,
+                "p1.WorldDiscovery.youHaveDiscovered.discoveredText.htmlText",
+            )
+            .unwrap()
+        {
+            AsValue::String(s) => s,
+            other => panic!("expected discoveredText.htmlText String, got {other:?}"),
+        };
+        assert!(disc_html.contains("YOU &lt;DISCOVERED&gt;"));
+        assert_eq!(
+            player
+                .get_variable(
+                    handle,
+                    "p1.WorldDiscovery.LocationName.inner.DispText._height"
+                )
+                .unwrap(),
+            AsValue::Number(170.0)
+        );
+
+        // Steady-state frame: 0 extra AVM1 calls.
+        let calls_before = driver.avm_calls_total();
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(driver.avm_calls_total(), calls_before);
+
+        // Revisit with new sequence_id: plays `"revisit"`, height stays 170.0 (does not compound!).
+        state.world_discovery = Some(WorldDiscoveryHudState {
+            area_name: "Liar's Berg".to_string(),
+            discovered_label: None,
+            is_first_discovery: false,
+            sequence_id: 2,
+        });
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.WorldDiscovery.playFrame")
+                .unwrap(),
+            AsValue::String("revisit".to_string())
+        );
+        assert_eq!(
+            player
+                .get_variable(
+                    handle,
+                    "p1.WorldDiscovery.LocationName.inner.DispText._height"
+                )
+                .unwrap(),
+            AsValue::Number(170.0)
+        );
+
+        // Hide cleanly -> `"stop"` + `_visible = false`, then diff-skip 0 extra calls.
+        state.world_discovery = None;
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.WorldDiscovery.stopFrame")
+                .unwrap(),
+            AsValue::String("stop".to_string())
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.WorldDiscovery._visible")
+                .unwrap(),
+            AsValue::Bool(false)
+        );
+        let calls_hidden = driver.avm_calls_total();
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(driver.avm_calls_total(), calls_hidden);
+    }
+
+    #[test]
+    fn echo_caller_driver_triggers_loads_portrait_toggles_static_rejects_bad_url_diff_skips_and_hides() {
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new(
+                "UI_HUD/HUD.swf",
+                build_story_hud_swf(false),
+            ))
+            .unwrap();
+        let mut driver = Bl2HudDriver::new(handle);
+        driver.set_apply_3d_turn(false);
+
+        let mut state = Bl2HudState::default();
+        assert!(!state.show_minimap);
+        assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.minimapEcho._visible")
+                .unwrap(),
+            AsValue::Bool(false)
+        );
+
+        // Activate ECHO caller with HTML-sensitive name and auto portrait resolution (`Claptrap`).
+        state.echo_caller = Some(EchoCallerHudState {
+            caller_name: "Claptrap <Unit> & \"Pal\"".to_string(),
+            portrait_url: Some("UI_HUD_EchoPortraits/Echo-Claptrap.swf".to_string()),
+            static_interference: false,
+            active: true,
+        });
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.minimapEcho._visible")
+                .unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.minimapEcho.minimap._visible")
+                .unwrap(),
+            AsValue::Bool(false)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.minimapEcho.echo._visible")
+                .unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.minimapEcho.echo.playFrame")
+                .unwrap(),
+            AsValue::String("go".to_string())
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.minimapEcho.echo.avatar.avatars.loadedUrl")
+                .unwrap(),
+            AsValue::String("../ui_hud_echoportraits/echo-claptrap.swf".to_string())
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.minimapEcho.echo.background.stopFrame")
+                .unwrap(),
+            AsValue::Number(1.0)
+        );
+        let name_html = match player
+            .get_variable(handle, "p1.minimapEcho.echo.name.htmlText")
+            .unwrap()
+        {
+            AsValue::String(s) => s,
+            other => panic!("expected echo.name.htmlText String, got {other:?}"),
+        };
+        assert!(name_html.contains("Claptrap &lt;Unit&gt; &amp; &quot;Pal&quot;"));
+        assert!(!name_html.contains("<Unit>"));
+
+        // Unchanged frame emits 0 extra AVM1 calls.
+        let calls_after_open = driver.avm_calls_total();
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(driver.avm_calls_total(), calls_after_open);
+
+        // Update static interference + malicious traversal/scheme portrait URL -> falls back safely to Echo-Generic!
+        state.echo_caller = Some(EchoCallerHudState {
+            caller_name: "Handsome Jack".to_string(),
+            portrait_url: Some("file:///C:/Windows/../../evil.swf?x=1#y".to_string()),
+            static_interference: true,
+            active: true,
+        });
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.minimapEcho.echo.avatar.avatars.loadedUrl")
+                .unwrap(),
+            AsValue::String("../ui_hud_echoportraits/echo-generic.swf".to_string())
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.minimapEcho.echo.background.stopFrame")
+                .unwrap(),
+            AsValue::String("static".to_string())
+        );
+
+        // Hide (`active: false`): plays `"out"`, hides echo and restores `minimapEcho._visible = false`.
+        state.echo_caller = Some(EchoCallerHudState {
+            caller_name: "Handsome Jack".to_string(),
+            portrait_url: None,
+            static_interference: false,
+            active: false,
+        });
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.minimapEcho.echo.playFrame")
+                .unwrap(),
+            AsValue::String("out".to_string())
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.minimapEcho.echo._visible")
+                .unwrap(),
+            AsValue::Bool(false)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.minimapEcho._visible")
+                .unwrap(),
+            AsValue::Bool(false)
+        );
+        let calls_hidden = driver.avm_calls_total();
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(driver.avm_calls_total(), calls_hidden);
+    }
+
+    #[test]
+    fn mission_fanfare_driver_covers_all_five_kinds_escapes_html_diff_skips_and_hides() {
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new(
+                "UI_HUD/HUD.swf",
+                build_story_hud_swf(false),
+            ))
+            .unwrap();
+        let mut driver = Bl2HudDriver::new(handle);
+        driver.set_apply_3d_turn(false);
+
+        let mut state = Bl2HudState::default();
+        assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+
+        // 1. Accepted
+        state.mission_fanfare = Some(MissionFanfareHudState {
+            kind: MissionFanfareKind::Accepted,
+            mission_title: "My <First> & \"Best\" Gun".to_string(),
+            detail_text: Some("Follow <Claptrap>".to_string()),
+            sequence_id: 1,
+        });
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.MissionNotifications.Module1.playFrame")
+                .unwrap(),
+            AsValue::String("Reveal".to_string())
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.MissionNotifications.Module1.inner.stopFrame")
+                .unwrap(),
+            AsValue::String("MissionName".to_string())
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.MissionNotifications.Module2.playFrame")
+                .unwrap(),
+            AsValue::String("Reveal".to_string())
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.MissionNotifications.Module2.inner.stopFrame")
+                .unwrap(),
+            AsValue::String("NotComplete".to_string())
+        );
+        let m1_html = match player
+            .get_variable(handle, "p1.MissionNotifications.Module1.inner.text.htmlText")
+            .unwrap()
+        {
+            AsValue::String(s) => s,
+            other => panic!("expected Module1 htmlText String, got {other:?}"),
+        };
+        assert!(m1_html.contains("My &lt;First&gt; &amp; &quot;Best&quot; Gun"));
+        assert_eq!(
+            player
+                .get_variable(
+                    handle,
+                    "p1.MissionNotifications.Module1.inner.textbkgd._width"
+                )
+                .unwrap(),
+            AsValue::Number(195.0)
+        );
+
+        // Steady frame -> 0 extra AVM1 calls.
+        let calls_before = driver.avm_calls_total();
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(driver.avm_calls_total(), calls_before);
+
+        // 2. ObjectiveComplete
+        state.mission_fanfare = Some(MissionFanfareHudState {
+            kind: MissionFanfareKind::ObjectiveComplete,
+            mission_title: "My First Gun".to_string(),
+            detail_text: Some("Open cabinet".to_string()),
+            sequence_id: 2,
+        });
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.MissionNotifications.Module1.stopFrame")
+                .unwrap(),
+            AsValue::String("NoMovement".to_string())
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.MissionNotifications.Module2.playFrame")
+                .unwrap(),
+            AsValue::String("Complete".to_string())
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.MissionNotifications.Module2.inner.stopFrame")
+                .unwrap(),
+            AsValue::String("Complete".to_string())
+        );
+
+        // 3. ReadyToTurnIn (uses default TURN IN! when detail_text is None)
+        state.mission_fanfare = Some(MissionFanfareHudState {
+            kind: MissionFanfareKind::ReadyToTurnIn,
+            mission_title: "My First Gun".to_string(),
+            detail_text: None,
+            sequence_id: 3,
+        });
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.MissionNotifications.Module2.playFrame")
+                .unwrap(),
+            AsValue::String("TurnIn".to_string())
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.MissionNotifications.Module2.inner.stopFrame")
+                .unwrap(),
+            AsValue::String("TurnIn".to_string())
+        );
+
+        // 4. Completed
+        state.mission_fanfare = Some(MissionFanfareHudState {
+            kind: MissionFanfareKind::Completed,
+            mission_title: "My First Gun".to_string(),
+            detail_text: Some("Mission Complete".to_string()),
+            sequence_id: 4,
+        });
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.MissionNotifications.Module1.playFrame")
+                .unwrap(),
+            AsValue::String("Complete".to_string())
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.MissionNotifications.Module2.playFrame")
+                .unwrap(),
+            AsValue::String("Complete".to_string())
+        );
+
+        // 5. Failed
+        state.mission_fanfare = Some(MissionFanfareHudState {
+            kind: MissionFanfareKind::Failed,
+            mission_title: "Timed Mission".to_string(),
+            detail_text: Some("Time expired".to_string()),
+            sequence_id: 5,
+        });
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.MissionNotifications.Module1.playFrame")
+                .unwrap(),
+            AsValue::String("Failure".to_string())
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.MissionNotifications.Module1.inner.stopFrame")
+                .unwrap(),
+            AsValue::String("Failed".to_string())
+        );
+
+        // Clear when no mission tracker is active -> resets Module1..6 to `"Off"` and diff-skips.
+        state.mission_fanfare = None;
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.MissionNotifications.Module1.stopFrame")
+                .unwrap(),
+            AsValue::String("Off".to_string())
+        );
+        let calls_cleared = driver.avm_calls_total();
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(driver.avm_calls_total(), calls_cleared);
+
+        // With an active mission tracker, a 1-row fanfare clears Module2..6 cleanly and clearing
+        // the fanfare restores the active mission tracker on Module1..6 (then diff-skips at 0 calls).
+        state.mission_tracker = Some(MissionTrackerState::new(
+            "Synth Tracker Mission",
+            vec![MissionTrackerLine::new("Synth Objective", false, false)],
+        ));
+        driver.sync_state(&mut player, &state).unwrap();
+        state.mission_fanfare = Some(MissionFanfareHudState {
+            kind: MissionFanfareKind::Completed,
+            mission_title: "Synth Fanfare".to_string(),
+            detail_text: None,
+            sequence_id: 99,
+        });
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.MissionNotifications.Module2.stopFrame")
+                .unwrap(),
+            AsValue::String("Off".to_string()),
+            "1-row fanfare must clear unused Module2 so stale tracker rows do not bleed through"
+        );
+        state.mission_fanfare = None;
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.MissionNotifications.Module1.inner.stopFrame")
+                .unwrap(),
+            AsValue::String("MissionName".to_string()),
+            "clearing expired fanfare must restore active mission_tracker on Module1"
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.MissionNotifications.Module2.inner.stopFrame")
+                .unwrap(),
+            AsValue::String("NotComplete".to_string()),
+            "clearing expired fanfare must restore active mission_tracker objective on Module2"
+        );
+        let calls_restored = driver.avm_calls_total();
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(driver.avm_calls_total(), calls_restored);
+    }
+
+    #[test]
+    fn hud_bootup_driver_stays_off_by_default_triggers_init_and_bootup_diff_skips_and_hides() {
+        for (use_bootup_alias, clip_name, expected_play_label) in [
+            (false, "init", "health"),
+            (true, "bootup", "go"),
+        ] {
+            let mut player = RuffleMoviePlayer::new_headless();
+            let handle = player
+                .load(&MovieDescriptor::new(
+                    "UI_HUD/HUD.swf",
+                    build_story_hud_swf(use_bootup_alias),
+                ))
+                .unwrap();
+            let mut driver = Bl2HudDriver::new(handle);
+            driver.set_apply_3d_turn(false);
+
+            let mut state = Bl2HudState::default();
+            assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+
+            // Boot keeps clip hidden and stopped on `"none"`.
+            assert_eq!(
+                player
+                    .get_variable(handle, &format!("p1.{clip_name}._visible"))
+                    .unwrap(),
+                AsValue::Bool(false)
+            );
+            assert_eq!(
+                player
+                    .get_variable(handle, &format!("p1.{clip_name}.stopFrame"))
+                    .unwrap(),
+                AsValue::String("none".to_string())
+            );
+            let calls_idle = driver.avm_calls_total();
+            driver.sync_state(&mut player, &state).unwrap();
+            assert_eq!(driver.avm_calls_total(), calls_idle);
+
+            // Trigger Chapter 1 bootup sequence.
+            state.hud_bootup = Some(HudBootupHudState {
+                active: true,
+                sequence_id: 1,
+            });
+            driver.sync_state(&mut player, &state).unwrap();
+            assert_eq!(
+                player
+                    .get_variable(handle, &format!("p1.{clip_name}._visible"))
+                    .unwrap(),
+                AsValue::Bool(true)
+            );
+            assert_eq!(
+                player
+                    .get_variable(handle, &format!("p1.{clip_name}.playFrame"))
+                    .unwrap(),
+                AsValue::String(expected_play_label.to_string())
+            );
+
+            // Steady frame while active -> 0 extra AVM1 calls.
+            let calls_active = driver.avm_calls_total();
+            driver.sync_state(&mut player, &state).unwrap();
+            assert_eq!(driver.avm_calls_total(), calls_active);
+
+            // Deactivate -> stops at `"none"` and hides `_visible = false`, then diff-skips.
+            state.hud_bootup = Some(HudBootupHudState {
+                active: false,
+                sequence_id: 1,
+            });
+            driver.sync_state(&mut player, &state).unwrap();
+            assert_eq!(
+                player
+                    .get_variable(handle, &format!("p1.{clip_name}._visible"))
+                    .unwrap(),
+                AsValue::Bool(false)
+            );
+            assert_eq!(
+                player
+                    .get_variable(handle, &format!("p1.{clip_name}.stopFrame"))
+                    .unwrap(),
+                AsValue::String("none".to_string())
+            );
+            let calls_after_hide = driver.avm_calls_total();
+            driver.sync_state(&mut player, &state).unwrap();
+            assert_eq!(driver.avm_calls_total(), calls_after_hide);
+        }
+    }
+
+    fn readback_rgba(device: &wgpu::Device, queue: &wgpu::Queue, tex: &wgpu::Texture) -> Vec<u8> {
+        let width = tex.width();
+        let height = tex.height();
+        let unpadded_bpr = width * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bpr = unpadded_bpr.div_ceil(align) * align;
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("story-a1-readback"),
+            size: u64::from(padded_bpr) * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("story-a1-readback-enc"),
+        });
+        encoder.copy_texture_to_buffer(
+            tex.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(Some(encoder.finish()));
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let data = slice.get_mapped_range().unwrap();
+        let mut rgba = Vec::with_capacity((unpadded_bpr * height) as usize);
+        for row in 0..height {
+            let start = (row * padded_bpr) as usize;
+            rgba.extend_from_slice(&data[start..start + unpadded_bpr as usize]);
+        }
+        drop(data);
+        staging.unmap();
+        rgba
+    }
+
+    fn count_diff_pixels(a: &[u8], b: &[u8]) -> usize {
+        a.chunks_exact(4)
+            .zip(b.chunks_exact(4))
+            .filter(|(pa, pb)| pa != pb)
+            .count()
+    }
+
+    /// Real-SWF wgpu Ruffle verification for Lane STORY-A1:
+    /// Loads `local/ui/run/UI_HUD/HUD.swf` (+ staged ECHO portraits from BL2 if available),
+    /// verifies `WorldDiscovery`, `minimapEcho.echo`, and `MissionNotifications`
+    /// (`MissionFeedbackController`) each render non-zero pixels with `0` wgpu validation errors.
+    #[test]
+    #[ignore = "requires locally converted local/ui/run/UI_HUD/HUD.swf"]
+    fn real_bl2_hud_swf_renders_world_discovery_echo_caller_and_mission_fanfare_pixels_cleanly() {
+        use crate::executor::block_on;
+
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let run_dir = manifest_dir
+            .parent()
+            .and_then(std::path::Path::parent)
+            .unwrap()
+            .join("local")
+            .join("ui")
+            .join("run");
+        let hud_path = run_dir.join("UI_HUD").join("HUD.swf");
+        if !hud_path.is_file() {
+            eprintln!(
+                "skipping real_bl2_hud_swf_renders_world_discovery_echo_caller_and_mission_fanfare_pixels_cleanly: missing {}",
+                hud_path.display()
+            );
+            return;
+        }
+
+        let mut virtual_assets = std::collections::BTreeMap::new();
+        for rel in [
+            "SharedWillowComponents/SharedWillowComponents.swf",
+            "SharedComponents/ConsoleComponents.swf",
+            "gfxfontlib.swf",
+            "UI_HUD/gfxfontlib.swf",
+            "UI_HUD_AAIcons/AA-Siren.swf",
+        ] {
+            let full = run_dir.join(rel);
+            if full.is_file() {
+                virtual_assets.insert(rel.to_string(), std::fs::read(&full).unwrap());
+            }
+        }
+        let hud_bytes = std::fs::read(&hud_path).unwrap();
+
+        // Opportunistically pull real ECHO portraits from installed BL2 if present.
+        if let Some(root) = std::env::var_os("OW_BL2_ROOT")
+            .or_else(|| std::env::var_os("OPENWILLOW_BL2"))
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .or_else(|| {
+                [
+                    PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2"),
+                    PathBuf::from(r"D:\SteamLibrary\steamapps\common\Borderlands 2"),
+                ]
+                .into_iter()
+                .find(|p| p.is_dir())
+            })
+            && let Ok(cooked) = ow_core::install::cooked_or_join(&root)
+            && let Ok(bundle) = ow_assets::swf_movie::convert_hud_bundle(&cooked, None)
+        {
+            for (k, v) in bundle.virtual_assets {
+                if k.to_ascii_lowercase().contains("ui_hud_echoportraits") {
+                    virtual_assets.insert(k, v);
+                }
+            }
+        }
+
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        })
+        .expect("no GPU or fallback adapter available");
+        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("ow-host story-a1 hud wgpu test"),
+            required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+            ..Default::default()
+        }))
+        .expect("request_device must succeed");
+        let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&errors);
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+            if let Ok(mut list) = sink.lock() {
+                list.push(e.to_string());
+            }
+        }));
+
+        let (w, h) = (1280u32, 720u32);
+        let mut player = RuffleMoviePlayer::new_wgpu(
+            instance,
+            adapter,
+            device.clone(),
+            queue.clone(),
+            (w, h),
+        )
+        .expect("new_wgpu must succeed");
+        player.register_virtual_assets(virtual_assets).unwrap();
+        let handle = player
+            .load(&MovieDescriptor::new("UI_HUD/HUD.swf", hud_bytes))
+            .unwrap();
+
+        let mut driver = Bl2HudDriver::new(handle);
+        let mut state = Bl2HudState::default();
+        for _ in 0..HUD_PREWARM_FRAMES {
+            driver.tick(&mut player, &state, 1.0 / 30.0).unwrap();
+        }
+        assert!(driver.is_booted());
+        assert_eq!(
+            player.get_variable(handle, "p1.init._visible").unwrap(),
+            AsValue::Bool(false)
+        );
+
+        let base_tex = player.render_to_texture(handle).unwrap();
+        let base_rgba = readback_rgba(&device, &queue, &base_tex);
+
+        // 1. WorldDiscovery first discovery banner (`"go"`).
+        state.world_discovery = Some(WorldDiscoveryHudState {
+            area_name: "SYNTH WINDSHEAR WASTE".to_string(),
+            discovered_label: Some("YOU HAVE DISCOVERED".to_string()),
+            is_first_discovery: true,
+            sequence_id: 1,
+        });
+        for _ in 0..12 {
+            driver.tick(&mut player, &state, 1.0 / 30.0).unwrap();
+        }
+        let disc_tex = player.render_to_texture(handle).unwrap();
+        let disc_rgba = readback_rgba(&device, &queue, &disc_tex);
+        let disc_diff = count_diff_pixels(&base_rgba, &disc_rgba);
+        state.world_discovery = None;
+        for _ in 0..2 {
+            driver.tick(&mut player, &state, 1.0 / 30.0).unwrap();
+        }
+
+        // 2. ECHO caller popup (`p1.minimapEcho.echo`, advances past f8 settle frame).
+        state.echo_caller = Some(EchoCallerHudState {
+            caller_name: "CLAPTRAP".to_string(),
+            portrait_url: None,
+            static_interference: false,
+            active: true,
+        });
+        for _ in 0..10 {
+            driver.tick(&mut player, &state, 1.0 / 30.0).unwrap();
+        }
+        let echo_tex = player.render_to_texture(handle).unwrap();
+        let echo_rgba = readback_rgba(&device, &queue, &echo_tex);
+        let echo_diff = count_diff_pixels(&base_rgba, &echo_rgba);
+        state.echo_caller = None;
+        for _ in 0..2 {
+            driver.tick(&mut player, &state, 1.0 / 30.0).unwrap();
+        }
+
+        // 3. MissionNotifications / MissionFeedbackController fanfare (`Accepted` `"Reveal"`).
+        state.mission_fanfare = Some(MissionFanfareHudState {
+            kind: MissionFanfareKind::Accepted,
+            mission_title: "SYNTH MY FIRST GUN".to_string(),
+            detail_text: Some("Follow Claptrap".to_string()),
+            sequence_id: 1,
+        });
+        for _ in 0..16 {
+            driver.tick(&mut player, &state, 1.0 / 30.0).unwrap();
+        }
+        let mission_tex = player.render_to_texture(handle).unwrap();
+        let mission_rgba = readback_rgba(&device, &queue, &mission_tex);
+        let mission_diff = count_diff_pixels(&base_rgba, &mission_rgba);
+
+        println!(
+            "STORY-A1 wgpu real HUD.swf: world_discovery_diff={disc_diff} echo_caller_diff={echo_diff} mission_fanfare_diff={mission_diff}"
+        );
+        assert!(
+            disc_diff > 500,
+            "expected >500 diff pixels for p1.WorldDiscovery, got {disc_diff}"
+        );
+        assert!(
+            echo_diff > 500,
+            "expected >500 diff pixels for p1.minimapEcho.echo, got {echo_diff}"
+        );
+        assert!(
+            mission_diff > 500,
+            "expected >500 diff pixels for p1.MissionNotifications fanfare, got {mission_diff}"
+        );
+
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        assert!(
+            errors.lock().unwrap().is_empty(),
+            "unexpected wgpu errors: {:?}",
+            errors.lock().unwrap()
+        );
     }
 }
