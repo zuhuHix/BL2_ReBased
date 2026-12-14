@@ -32,21 +32,26 @@
 //! though: a load after `scan`, and a package the global fallback matched, each get a new id. For file identity,
 //! compare `get(id).source`. Every package handed out stays alive for the store's lifetime.
 //!
-//! **Candidate files.** The global fallback keeps, per candidate file it has read (until the next
+//! **Candidate files.** The global fallback keeps, per readable file it has decoded (until the next
 //! [`scan`](PackageStore::scan)), a 64-bit hash of each folded export path up to the first path that cannot be built,
-//! with the file's size and modification time when it was read. A later lookup skips a file whose hashes do not hold
-//! its path, without loading it again; the C++ loads every candidate afresh on each lookup. A hash that does hold the
-//! path is confirmed by loading the file afresh (`try_file`), and that load is returned, as in the C++, so a hash
-//! collision only costs a load. On the first read the load just made is searched with `find_export` itself. So the
-//! answers are the C++'s, with two limits (decision 2026-11-16-63):
+//! with the file's size and modification time when it was read (`FileExports`). Both [`build_global_index`] and
+//! [`find_global`] populate this map. A later lookup skips a file whose hashes do not hold its path, without loading
+//! it again; the C++ loads every candidate afresh on each lookup. A hash that does hold the path is confirmed by
+//! loading the file afresh (`try_file`), and that load is returned, as in the C++, so a hash collision only costs a
+//! load. When a lookup still has multiple candidates to load (uncached, rewritten, or previously failed files),
+//! [`find_global`] scans them concurrently with `std::thread::scope` (bounded `1..=4` workers, `FIND_GLOBAL_THREADS`,
+//! host worker-count heuristic `UNVERIFIED`) using an atomic earliest-match cutoff and folds summaries and the winning
+//! match in exact scan order. So the answers are the C++'s, with two limits (decision 2026-11-16-63):
 //! - a file whose size or modification time has changed since it was read is read again, so a rewritten file is
 //!   searched as it now is (the C++ fallback and the review fix of PR #299 see rewrites too); a rewrite that keeps
 //!   both the size and the modification time is not noticed, and the file is skipped by its old paths;
 //! - a file that fails to load is not remembered: it is tried again on the next lookup, as the C++ tries it.
 //!
 //! **Global index build.** The index is built on the first global lookup by decoding every file of the scan once to
-//! learn its roots. The files are decoded on worker threads (at most `INDEX_THREADS`, 16) and their roots folded into the
-//! index in scan order, so the index is the one a single pass builds (lane FIX-SCENE-LOAD, decision 2026-11-16-68).
+//! learn its roots and `FileExports` path hashes. The files are decoded on worker threads (at most `INDEX_THREADS`, 16,
+//! dynamic work-stealing) and their roots and export summaries folded into the index and `global_files` in scan order,
+//! so the index is the one a single pass builds (lane FIX-SCENE-LOAD, decision 2026-11-16-68; lane
+//! PERF-R3-PARALLEL-FIND-GLOBAL).
 //!
 //! Status: a port. The fallback rule's evidence is the C++ record (PACKAGE_GLOBAL_INDEX.md); whether the game picks
 //! the same file for a path held by several packages is UNVERIFIED (object identity, W3-DEFS).
@@ -55,6 +60,7 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
 use ow_core::{DetMap, DetSet, FixedHashMap, FixedHashSet, NotYet, PackageName};
 
@@ -543,11 +549,11 @@ impl PackageStore {
         let mut by_root: FixedHashMap<String, Vec<u32>> = FixedHashMap::default();
         let mut any_root = Vec::new();
         let fail_in_build = self.check.as_ref().and_then(|c| c.fail_in_build.clone());
-        // Each file's roots, read on worker threads (lane FIX-SCENE-LOAD: the pass decodes every package of the tree,
-        // which dominated a scene load), then folded here in scan order, as the single pass did: the index is the
-        // same whatever the threads' order.
-        let roots = file_roots(&self.indexed, fail_in_build.as_deref());
-        for (position, roots) in roots.into_iter().enumerate() {
+        // Each file's roots and export-path hash summary, read once on worker threads (lanes FIX-SCENE-LOAD and
+        // PERF-R3-PARALLEL-FIND-GLOBAL), then folded here in scan order so the index and `global_files` cache match a
+        // single sequential pass regardless of worker completion order.
+        let indexed = index_files(&self.indexed, fail_in_build.as_deref());
+        for (position, (roots, exports)) in indexed.into_iter().enumerate() {
             let position = position as u32;
             match roots {
                 Some(roots) => {
@@ -556,6 +562,9 @@ impl PackageStore {
                     }
                 }
                 None => any_root.push(position),
+            }
+            if let Some(exports) = exports {
+                self.global_files.insert(position, exports);
             }
         }
         if self.check.is_some() {
@@ -578,17 +587,34 @@ impl PackageStore {
     /// collision costs one extra load), where it failed to load before (it is retried, as the C++ does), and where its
     /// size or modification time changed; the package returned is that fresh load, as the C++ returns its fresh
     /// candidate (module documentation, "Candidate files", review r2 of PR #362).
+    ///
+    /// When a lookup has multiple uncached or candidate files to load, waves up to each hash-matched candidate are
+    /// scanned concurrently across `1..=FIND_GLOBAL_THREADS` workers (`std::thread::scope`) and folded in exact scan
+    /// order so the winning `(Arc<Package>, i32)` is identical to sequential scanning.
     fn find_global(&mut self, global_path: &str) -> Option<(Arc<Package>, i32)> {
+        self.find_global_with_threads(global_path, find_global_worker_count())
+    }
+
+    fn find_global_with_threads(
+        &mut self,
+        global_path: &str,
+        max_threads: usize,
+    ) -> Option<(Arc<Package>, i32)> {
         if self.global_index.is_none() {
             self.build_global_index();
         }
-        let index = self.global_index.as_ref()?;
-        let rooted = index
-            .by_root
-            .get(&first_segment(global_path))
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
-        for position in merge(rooted, &index.any_root) {
+        let positions = {
+            let index = self.global_index.as_ref()?;
+            let rooted = index
+                .by_root
+                .get(&first_segment(global_path))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            merge(rooted, &index.any_root)
+        };
+
+        let mut work = Vec::new();
+        for position in positions {
             let path = self.indexed[position as usize].clone();
             let stamp = file_stamp(&path);
             if let Some(file) = self
@@ -599,27 +625,136 @@ impl PackageStore {
                 if !file.may_hold(global_path) {
                     continue;
                 }
-                // A hash that holds the path: the file loaded afresh says whether it does (a collision does not).
-                self.count_load(&path);
-                if let Some(found) = try_file(&path, global_path) {
-                    return Some(found);
-                }
-                continue;
-            }
-            self.count_load(&path);
-            let Ok(package) = Package::load(&path) else {
-                // Not remembered: the next lookup tries the file again, as the C++ does.
-                self.global_files.remove(&position);
-                continue;
-            };
-            let found = package.find_export(global_path).ok().flatten();
-            self.global_files
-                .insert(position, FileExports::read(&package, stamp));
-            if let Some(index) = found {
-                return Some((package, index));
+                work.push(CandidateWork::Verify { path });
+            } else {
+                work.push(CandidateWork::Load {
+                    position,
+                    path,
+                    stamp,
+                });
             }
         }
+
+        // Scan in waves ending at each `Verify` (a 64-bit hash hit is almost certain to match, so checking up to it
+        // avoids speculatively loading later files; if a collision misses, scanning continues in scan order).
+        let mut cursor = 0;
+        while cursor < work.len() {
+            let wave_end = work[cursor..]
+                .iter()
+                .position(|item| matches!(item, CandidateWork::Verify { .. }))
+                .map(|rel| cursor + rel + 1)
+                .unwrap_or(work.len());
+            let wave = &work[cursor..wave_end];
+            if let Some(found) = self.scan_candidate_wave(wave, global_path, max_threads) {
+                return Some(found);
+            }
+            cursor = wave_end;
+        }
         None
+    }
+
+    fn scan_candidate_wave(
+        &mut self,
+        wave: &[CandidateWork],
+        global_path: &str,
+        max_threads: usize,
+    ) -> Option<(Arc<Package>, i32)> {
+        if wave.is_empty() {
+            return None;
+        }
+        let workers = max_threads.clamp(1, FIND_GLOBAL_THREADS).min(wave.len());
+        if workers <= 1 {
+            for item in wave {
+                self.count_load(item.path());
+                match eval_candidate(item, global_path) {
+                    CandidateOutcome::VerifiedMatch { package, export } => {
+                        return Some((package, export));
+                    }
+                    CandidateOutcome::VerifiedMiss => {}
+                    CandidateOutcome::LoadFailed { position } => {
+                        self.global_files.remove(&position);
+                    }
+                    CandidateOutcome::Loaded {
+                        position,
+                        exports,
+                        matched,
+                    } => {
+                        self.global_files.insert(position, exports);
+                        if let Some(found) = matched {
+                            return Some(found);
+                        }
+                    }
+                }
+            }
+            return None;
+        }
+
+        let next = AtomicUsize::new(0);
+        let earliest_match = AtomicUsize::new(usize::MAX);
+        let mut outcomes: Vec<(usize, CandidateOutcome)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    let next = &next;
+                    let earliest_match = &earliest_match;
+                    scope.spawn(move || {
+                        let mut local = Vec::new();
+                        loop {
+                            let idx = next.fetch_add(1, AtomicOrdering::Relaxed);
+                            if idx >= wave.len()
+                                || idx >= earliest_match.load(AtomicOrdering::Acquire)
+                            {
+                                break;
+                            }
+                            let outcome = eval_candidate(&wave[idx], global_path);
+                            if outcome.is_match() {
+                                earliest_match.fetch_min(idx, AtomicOrdering::AcqRel);
+                            }
+                            local.push((idx, outcome));
+                        }
+                        local
+                    })
+                })
+                .collect();
+            let mut all = Vec::new();
+            for handle in handles {
+                // A worker that panicked is a reader bug: raise it again here, as sequential execution would.
+                let local = handle
+                    .join()
+                    .unwrap_or_else(|e| std::panic::resume_unwind(e));
+                all.extend(local);
+            }
+            all
+        });
+
+        outcomes.sort_unstable_by_key(|(idx, _)| *idx);
+        let mut winner: Option<(Arc<Package>, i32)> = None;
+        for (idx, outcome) in outcomes {
+            self.count_load(wave[idx].path());
+            match outcome {
+                CandidateOutcome::VerifiedMatch { package, export } => {
+                    if winner.is_none() {
+                        winner = Some((package, export));
+                    }
+                }
+                CandidateOutcome::VerifiedMiss => {}
+                CandidateOutcome::LoadFailed { position } => {
+                    self.global_files.remove(&position);
+                }
+                CandidateOutcome::Loaded {
+                    position,
+                    exports,
+                    matched,
+                } => {
+                    self.global_files.insert(position, exports);
+                    if winner.is_none() {
+                        if let Some(found) = matched {
+                            winner = Some(found);
+                        }
+                    }
+                }
+            }
+        }
+        winner
     }
 
     /// Counts a load of `path` by the global fallback (tests only).
@@ -639,9 +774,10 @@ impl PackageStore {
     /// from the global index (built on first use, as for the global fallback): the files whose roots include the
     /// path's first segment and the files whose roots are not known, merged. The first of them whose
     /// `Package::find_export(global_path)` matches is the global fallback's answer; a file not listed holds no export
-    /// at that path (`docs/verification/PACKAGE_GLOBAL_INDEX.md`). Nothing is loaded into the store and no cache
-    /// changes. Added for W3-DEFS (granted): the definition store's `FirstInScanOrder` lookup and `owners()` use it,
-    /// so there is one global index.
+    /// at that path (`docs/verification/PACKAGE_GLOBAL_INDEX.md`). No package is retained in `loaded`/`packages` and no
+    /// match cache (`global_matches`, `global_root_matches`, `global_misses`) changes (the index build records each
+    /// readable file's `FileExports` path hashes). Added for W3-DEFS (granted): the definition store's
+    /// `FirstInScanOrder` lookup and `owners()` use it, so there is one global index.
     pub fn global_candidates(&mut self, global_path: &str) -> Vec<PathBuf> {
         if self.global_index.is_none() {
             self.build_global_index();
@@ -731,43 +867,168 @@ fn try_file(path: &Path, global_path: &str) -> Option<(Arc<Package>, i32)> {
     Some((package, index))
 }
 
-/// The roots ([`roots_of`]) of every file of `files`, by scan position: `None` for a file that does not load, whose
-/// roots are not known, or whose stem is the check's `fail_in_build` seam. The files are split among worker threads
-/// (at most [`INDEX_THREADS`]); each loads its files one at a time and keeps only their roots.
-fn file_roots(files: &[PathBuf], fail_in_build: Option<&str>) -> Vec<Option<FixedHashSet<String>>> {
-    let roots_of_file = |path: &PathBuf| {
+/// One candidate file queued for a [`PackageStore::find_global`] scan wave.
+enum CandidateWork {
+    /// Cached `FileExports` hash matched: load afresh via `try_file` to confirm (guards against hash collisions and
+    /// returns a fresh package as the C++ fallback does).
+    Verify { path: PathBuf },
+    /// Uncached or stale-stamp candidate: load afresh, check `find_export`, and build `FileExports`.
+    Load {
+        position: u32,
+        path: PathBuf,
+        stamp: Option<FileStamp>,
+    },
+}
+
+impl CandidateWork {
+    fn path(&self) -> &Path {
+        match self {
+            CandidateWork::Verify { path } | CandidateWork::Load { path, .. } => path,
+        }
+    }
+}
+
+/// Read-only result of evaluating one [`CandidateWork`] item on a worker thread.
+enum CandidateOutcome {
+    VerifiedMatch {
+        package: Arc<Package>,
+        export: i32,
+    },
+    VerifiedMiss,
+    LoadFailed {
+        position: u32,
+    },
+    Loaded {
+        position: u32,
+        exports: FileExports,
+        matched: Option<(Arc<Package>, i32)>,
+    },
+}
+
+impl CandidateOutcome {
+    fn is_match(&self) -> bool {
+        matches!(
+            self,
+            CandidateOutcome::VerifiedMatch { .. }
+                | CandidateOutcome::Loaded {
+                    matched: Some(_),
+                    ..
+                }
+        )
+    }
+}
+
+fn eval_candidate(item: &CandidateWork, global_path: &str) -> CandidateOutcome {
+    match item {
+        CandidateWork::Verify { path } => match try_file(path, global_path) {
+            Some((package, export)) => CandidateOutcome::VerifiedMatch { package, export },
+            None => CandidateOutcome::VerifiedMiss,
+        },
+        CandidateWork::Load {
+            position,
+            path,
+            stamp,
+        } => {
+            let Ok(package) = Package::load(path) else {
+                return CandidateOutcome::LoadFailed {
+                    position: *position,
+                };
+            };
+            let found = package.find_export(global_path).ok().flatten();
+            let exports = FileExports::read(&package, *stamp);
+            let matched = found.map(|export| (package, export));
+            CandidateOutcome::Loaded {
+                position: *position,
+                exports,
+                matched,
+            }
+        }
+    }
+}
+
+/// The roots ([`roots_of`]) and export-path summary ([`FileExports`]) of every file of `files`, by scan position:
+/// `(None, None)` for a file that does not load or whose stem is the check's `fail_in_build` seam; `(None, Some(_))`
+/// for a file that loads cleanly but whose roots are not known (broken outer chain or empty outermost name). The files
+/// are distributed across worker threads (at most [`INDEX_THREADS`]) via dynamic work-stealing and placed back into
+/// scan order; each worker keeps only roots and 64-bit export hashes, dropping the decoded package immediately.
+fn index_files(
+    files: &[PathBuf],
+    fail_in_build: Option<&str>,
+) -> Vec<(Option<FixedHashSet<String>>, Option<FileExports>)> {
+    if files.is_empty() {
+        return Vec::new();
+    }
+    let index_one = |path: &PathBuf| {
         let seam = fail_in_build.is_some_and(|stem| {
             path.file_stem()
                 .is_some_and(|s| s.to_string_lossy() == stem)
         });
         if seam {
-            return None;
+            return (None, None);
         }
-        Package::load(path)
-            .ok()
-            .and_then(|package| roots_of(&package))
+        let stamp = file_stamp(path);
+        let Ok(package) = Package::load(path) else {
+            return (None, None);
+        };
+        let roots = roots_of(&package);
+        let exports = FileExports::read(&package, stamp);
+        (roots, Some(exports))
     };
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
-        .clamp(1, INDEX_THREADS);
-    let per_thread = files.len().div_ceil(threads).max(1);
+        .clamp(1, INDEX_THREADS)
+        .min(files.len());
+    if threads <= 1 {
+        return files.iter().map(index_one).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let mut out: Vec<(Option<FixedHashSet<String>>, Option<FileExports>)> =
+        (0..files.len()).map(|_| (None, None)).collect();
     std::thread::scope(|scope| {
-        let workers: Vec<_> = files
-            .chunks(per_thread)
-            .map(|chunk| scope.spawn(move || chunk.iter().map(roots_of_file).collect::<Vec<_>>()))
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                let next = &next;
+                scope.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        let idx = next.fetch_add(1, AtomicOrdering::Relaxed);
+                        if idx >= files.len() {
+                            break;
+                        }
+                        local.push((idx, index_one(&files[idx])));
+                    }
+                    local
+                })
+            })
             .collect();
-        workers
-            .into_iter()
+        for handle in handles {
             // A worker that panicked is a reader bug: its panic is raised again here, as the single pass would have
             // panicked (review r1 of PR #371; ow-defs' `parallel_map` does the same).
-            .flat_map(|worker| worker.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
-            .collect()
-    })
+            let local = handle
+                .join()
+                .unwrap_or_else(|e| std::panic::resume_unwind(e));
+            for (idx, entry) in local {
+                out[idx] = entry;
+            }
+        }
+    });
+    out
 }
 
-/// The most worker threads [`PackageStore`]'s global index build uses.
+/// The most worker threads [`PackageStore`]'s global index build uses. Host worker-count heuristic (`UNVERIFIED`).
 const INDEX_THREADS: usize = 16;
+
+/// The most worker threads [`PackageStore::find_global`] uses for parallel candidate scanning (`1..=4`). Host
+/// worker-count heuristic (`UNVERIFIED`).
+const FIND_GLOBAL_THREADS: usize = 4;
+
+fn find_global_worker_count() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .clamp(1, FIND_GLOBAL_THREADS)
+}
 
 /// The folded first segments a path matched in this package can start with: its stem's, and each export's
 /// outermost object's. `None` when they are not known: an outer chain that fails or does not end within the bound,
@@ -1184,16 +1445,15 @@ mod tests {
                 .count(),
             6
         );
-        // Scan order: Afile, Bfile, Broken, Cfile, Dfile. ObjA reads Afile and Bfile (a match). ObjB skips both, tries
-        // Broken (it does not load, and is not remembered) and reads Cfile; ObjC tries Broken again and reads Dfile;
-        // each readable file once. The miss and Gone only try Broken again. Extra's hash is in Bfile, read before:
-        // that one file is loaded afresh to confirm it, as the C++ returns a fresh candidate. ObjA again is the cached
-        // match.
-        assert_eq!(loads, [2, 4, 6, 7, 8, 9, 9]);
+        // Scan order: Afile, Bfile, Broken, Cfile, Dfile (plus Source). `build_global_index` already populated
+        // `FileExports` for every readable file (not Broken), so `find_global` skips Afile without reloading it:
+        // ObjA confirms Bfile directly (1); ObjB tries Broken and confirms Cfile (3); ObjC tries Broken and confirms
+        // Dfile (5); Missing tries only Broken (6); Extra confirms Bfile afresh (7); Gone tries only Broken (8);
+        // ObjA again hits `global_matches` (8).
+        assert_eq!(loads, [1, 3, 5, 6, 7, 8, 8]);
         let per_file: std::collections::BTreeMap<_, _> =
             store.global_file_loads.clone().into_iter().collect();
         let expected: std::collections::BTreeMap<String, usize> = [
-            ("Afile", 1),
             ("Bfile", 2),
             ("Broken", 4),
             ("Cfile", 1),
@@ -1203,7 +1463,11 @@ mod tests {
         .map(|(k, v)| (k.to_string(), v))
         .collect();
         assert_eq!(per_file, expected);
-        assert_eq!(store.global_files.len(), 4, "Broken is not remembered");
+        assert_eq!(
+            store.global_files.len(),
+            5,
+            "every readable file is summarized; Broken is not remembered"
+        );
         // A new scan forgets every file read.
         store.scan().unwrap();
         assert!(store.global_files.is_empty());
@@ -1234,12 +1498,12 @@ mod tests {
         let ccc = tree.write("Ccc.upk", &package(&[], &[("GDX", 0)]));
         let mut store = tree.store();
         store.set_resolve_check(Some(ResolveCheck::default()));
-        // A path no file holds: every file is tried, and Bbb and Ccc are read (Aaa does not load).
+        // A path no file holds: every readable file (Source, Bbb, Ccc) is summarized; Aaa does not load.
         assert!(matches!(
             resolve_in(&tree, &mut store, -5),
             Err(StoreError::ImportNotFound { .. })
         ));
-        assert_eq!(store.global_files.len(), 2);
+        assert_eq!(store.global_files.len(), 3);
         assert_eq!(
             resolve_in(&tree, &mut store, -2).unwrap(),
             ("Bbb".into(), 2)
@@ -1292,12 +1556,13 @@ mod tests {
         tree.write("Dfile.upk", &package(&[], &[("GDX", 0), ("Other", 1)]));
         let mut store = tree.store();
         store.set_resolve_check(Some(ResolveCheck::default()));
-        // Other reads every file (Afile up to its broken export) and matches Dfile; the root cache then points there.
+        // Other matches Dfile; all 5 readable files (Source, Afile up to its broken export, Bfile, Cfile, Dfile) are
+        // summarized in `global_files`, and the root cache points to Dfile.
         assert_eq!(
             resolve_in(&tree, &mut store, -4).unwrap(),
             ("Dfile".into(), 2)
         );
-        assert_eq!(store.global_files.len(), 4);
+        assert_eq!(store.global_files.len(), 5);
         // Late is past Afile's broken export: find_export fails there, so no file holds it (Afile is skipped by its
         // summary).
         assert!(matches!(
@@ -1686,5 +1951,175 @@ mod tests {
             store.loaded_named(&holder_name),
             Err(StoreError::AmbiguousName(_))
         ));
+    }
+
+    /// Lane PERF-R3-PARALLEL-FIND-GLOBAL: parallel `find_global` (`FIND_GLOBAL_THREADS`) returns the exact same
+    /// package source and export index as sequential (`1` worker) for a single match across many uncached candidates.
+    #[test]
+    fn parallel_find_global_matches_sequential_for_single_match() {
+        let tree = Tree::new("par-single");
+        for i in 0..16 {
+            let name = format!("Pkg{i:02}.upk");
+            if i == 11 {
+                tree.write(&name, &package(&[], &[("GDX", 0), ("UniqueTarget", 1)]));
+            } else if i % 5 == 2 {
+                tree.write(&name, &[0xDE, 0xAD, 0xBE, 0xEF]);
+            } else {
+                tree.write(&name, &package(&[], &[("GDX", 0), ("Other", 1)]));
+            }
+        }
+        let mut seq = tree.store();
+        let mut par = tree.store();
+        // Build index first, then clear `global_files` so both paths actually scan all uncached candidates.
+        let _ = seq.global_candidates("GDX.UniqueTarget");
+        let _ = par.global_candidates("GDX.UniqueTarget");
+        seq.global_files.clear();
+        par.global_files.clear();
+
+        let seq_ans = seq
+            .find_global_with_threads("GDX.UniqueTarget", 1)
+            .map(|(p, idx)| (p.source.clone(), p.name.clone(), idx));
+        let par_ans = par
+            .find_global_with_threads("GDX.UniqueTarget", FIND_GLOBAL_THREADS)
+            .map(|(p, idx)| (p.source.clone(), p.name.clone(), idx));
+
+        assert_eq!(seq_ans, par_ans);
+        assert_eq!(
+            par_ans.as_ref().map(|(_, n, idx)| (n.as_str(), *idx)),
+            Some(("Pkg11", 2))
+        );
+    }
+
+    /// Lane PERF-R3-PARALLEL-FIND-GLOBAL: when several packages hold the same export path, parallel `find_global`
+    /// always returns the first candidate in scan order — identical to sequential scanning even when later workers
+    /// finish first.
+    #[test]
+    fn parallel_find_global_matches_sequential_for_multiple_candidates() {
+        let tree = Tree::new("par-multi");
+        for i in 0..24 {
+            let name = format!("Cand{i:02}.upk");
+            let bytes = match i {
+                // First real holder at 7 (with an extra leading export so its index is 3), later holders at 10, 15, 22.
+                7 => package(&[], &[("Pad", 0), ("GDX", 0), ("Shared", 2)]),
+                10 | 15 | 22 => package(&[], &[("GDX", 0), ("Shared", 1)]),
+                3 | 6 => vec![1, 2, 3], // unreadable files before the winner
+                _ => package(&[], &[("GDX", 0), ("Noise", 1)]),
+            };
+            tree.write(&name, &bytes);
+        }
+        for round in 0..4 {
+            let mut seq = tree.store();
+            let mut par = tree.store();
+            let _ = seq.global_candidates("GDX.Shared");
+            let _ = par.global_candidates("GDX.Shared");
+            if round % 2 == 0 {
+                // Force uncached parallel scan wave across all 24 candidates.
+                seq.global_files.clear();
+                par.global_files.clear();
+            }
+            let seq_ans = seq
+                .find_global_with_threads("GDX.Shared", 1)
+                .map(|(p, idx)| (p.source.clone(), p.name.clone(), idx));
+            let par_ans = par
+                .find_global_with_threads("GDX.Shared", FIND_GLOBAL_THREADS)
+                .map(|(p, idx)| (p.source.clone(), p.name.clone(), idx));
+            assert_eq!(seq_ans, par_ans, "round {round}");
+            assert_eq!(
+                par_ans.as_ref().map(|(_, n, idx)| (n.as_str(), *idx)),
+                Some(("Cand07", 3)),
+                "round {round}"
+            );
+        }
+    }
+
+    /// Lane PERF-R3-PARALLEL-FIND-GLOBAL: parallel `find_global` returns `None` for a missing export, caches every
+    /// readable candidate's `FileExports`, and leaves unreadable files uncached.
+    #[test]
+    fn parallel_find_global_matches_sequential_for_missing_export() {
+        let tree = Tree::new("par-missing");
+        for i in 0..14 {
+            let name = format!("Miss{i:02}.upk");
+            if i == 4 || i == 9 {
+                tree.write(&name, b"corrupt");
+            } else {
+                tree.write(&name, &package(&[], &[("GDX", 0), ("Present", 1)]));
+            }
+        }
+        let mut seq = tree.store();
+        let mut par = tree.store();
+        let _ = seq.global_candidates("GDX.Absent");
+        let _ = par.global_candidates("GDX.Absent");
+        seq.global_files.clear();
+        par.global_files.clear();
+
+        assert!(seq.find_global_with_threads("GDX.Absent", 1).is_none());
+        assert!(
+            par.find_global_with_threads("GDX.Absent", FIND_GLOBAL_THREADS)
+                .is_none()
+        );
+        assert_eq!(seq.global_files.len(), 12);
+        assert_eq!(par.global_files.len(), 12);
+    }
+
+    /// Lane PERF-R3-PARALLEL-FIND-GLOBAL: repeated cached lookups via `resolve` and `find_global` reuse
+    /// `global_matches` / `global_files`, match sequential results, and keep `ResolveCheck` clean.
+    #[test]
+    fn parallel_find_global_repeated_cached_lookups_match_sequential() {
+        let tree = Tree::new("par-cached");
+        tree.write(
+            "Source.upk",
+            &package(
+                &[
+                    ("Core", "Package", 0, "GDX"),
+                    ("Core", "Object", -1, "Alpha"),
+                    ("Core", "Object", -1, "Beta"),
+                    ("Core", "Object", -1, "Missing"),
+                ],
+                &[],
+            ),
+        );
+        for i in 0..12 {
+            let name = format!("Pack{i:02}.upk");
+            let bytes = match i {
+                5 => package(&[], &[("GDX", 0), ("Alpha", 1)]),
+                9 => package(&[], &[("GDX", 0), ("Beta", 1)]),
+                _ => package(&[], &[("GDX", 0), ("Filler", 1)]),
+            };
+            tree.write(&name, &bytes);
+        }
+        let mut store = tree.store();
+        store.set_resolve_check(Some(ResolveCheck::default()));
+        // First resolution populates index + global_matches + global_root_matches + global_misses.
+        assert_eq!(resolve_in(&tree, &mut store, -2).unwrap(), ("Pack05".into(), 2));
+        assert_eq!(resolve_in(&tree, &mut store, -3).unwrap(), ("Pack09".into(), 2));
+        assert!(matches!(
+            resolve_in(&tree, &mut store, -4),
+            Err(StoreError::ImportNotFound { .. })
+        ));
+        let loads_after_first: usize = store.global_file_loads.values().sum();
+        assert_eq!(loads_after_first, 2, "only the two matched holders were confirmed");
+
+        // Repeated lookups hit `global_matches` / `global_misses` with zero extra `find_global` loads.
+        for _ in 0..3 {
+            assert_eq!(resolve_in(&tree, &mut store, -2).unwrap(), ("Pack05".into(), 2));
+            assert_eq!(resolve_in(&tree, &mut store, -3).unwrap(), ("Pack09".into(), 2));
+            assert!(matches!(
+                resolve_in(&tree, &mut store, -4),
+                Err(StoreError::ImportNotFound { .. })
+            ));
+        }
+        assert_eq!(
+            store.global_file_loads.values().sum::<usize>(),
+            loads_after_first,
+            "repeated cached lookups must perform zero extra candidate loads"
+        );
+        // Check oracle agreed on every global lookup.
+        let log = store.take_check_log();
+        assert_eq!(
+            log.iter()
+                .filter(|l| l.starts_with("OWRESOLVECHECK same"))
+                .count(),
+            3
+        );
     }
 }
