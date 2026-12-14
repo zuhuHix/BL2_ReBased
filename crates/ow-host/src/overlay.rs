@@ -3442,9 +3442,10 @@ pub fn rects_minimap(width: u32, height: u32, state: &MinimapOverlayState) -> Ve
 
     let (w, h) = (width as f32, height as f32);
     let vp_scale = (h / 720.0).clamp(0.55, 1.5);
-    let map_size = (168.0 * vp_scale).round().min(w * 0.42).min(h * 0.42).max(40.0);
+    // Match BL2's top-right radar footprint (~128px at 720p) so it clears `p1.mission` below it (UNVERIFIED).
+    let map_size = (128.0 * vp_scale).round().min(w * 0.42).min(h * 0.42).max(40.0);
     let margin_right = (18.0 * vp_scale).round().min(w * 0.08);
-    let margin_top = (18.0 * vp_scale).round().min(h * 0.08);
+    let margin_top = (14.0 * vp_scale).round().min(h * 0.08);
 
     let x1 = (w - margin_right).clamp(map_size.min(w), w);
     let x0 = (x1 - map_size).max(0.0);
@@ -6580,8 +6581,9 @@ mod tests {
         assert_eq!(bg.srgb, MINIMAP_BG);
         assert!(bg.x0 > 1050.0 && bg.x1 <= 1280.0, "expected top-right x, got {bg:?}");
         assert!(bg.y0 >= 10.0 && bg.y1 < 220.0, "expected top-right y, got {bg:?}");
-        assert!(((bg.x1 - bg.x0) - 168.0).abs() <= 1.0, "expected ~168px width, got {bg:?}");
-        assert!(((bg.y1 - bg.y0) - 168.0).abs() <= 1.0, "expected ~168px height, got {bg:?}");
+        assert!(((bg.x1 - bg.x0) - 128.0).abs() <= 1.0, "expected ~128px width, got {bg:?}");
+        assert!(((bg.y1 - bg.y0) - 128.0).abs() <= 1.0, "expected ~128px height, got {bg:?}");
+        assert!(bg.y1 <= 146.0, "minimap bottom ({}) must clear p1.mission tracker below it", bg.y1);
         let cx = 0.5 * (bg.x0 + bg.x1);
         let cy = 0.5 * (bg.y0 + bg.y1);
 
