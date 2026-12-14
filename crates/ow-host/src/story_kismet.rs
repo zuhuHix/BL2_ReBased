@@ -1,0 +1,3821 @@
+//! Owner: lane STORY-B1 (`lane/story-b1-live-kismet-story-runner`). Live Kismet / Matinee story
+//! sequence runner for early-game Borderlands 2 campaign events, bridging cooked UE3 Kismet graphs
+//! extracted from installed map `.upk` packages and clean-room early-game story sequences into
+//! `ow-host --play`.
+//!
+//! AI-assisted (Antigravity / Gemini 4 Neon).
+//!
+//! # Design & Verification Status
+//! - **Cooked map Kismet graph extractor ([`extract_map_kismet_graph`])**: reads `Sequence`,
+//!   `SeqEvent_LevelLoaded`, `SeqEvent_Touch` / `TriggerVolume`, `SeqAct_Gate`, `SeqAct_Delay`,
+//!   `SeqAct_Interp` (Matinee), `SeqAct_ToggleHidden`, `SeqAct_Teleport`, `SeqAct_ActivateRemoteEvent`,
+//!   `SeqEvent_RemoteEvent`, `WillowSeqAct_Mission*` / `SeqAct_UpdateMission*`, and
+//!   `SeqAct_PlayDialog*` / `WillowSeqAct_PlayDialog*` exports together with their `OutputLinks` and
+//!   `VariableLinks` via `ow_package::props::read_tagged`. Uses only the existing `PropertyPrefix`
+//!   offsets (zero invented offsets) with clean fallback when a property is absent or raw.
+//! - **Live execution engine ([`StoryKismetRunner`])**: deterministic, NaN/Inf-safe, strictly bounded
+//!   per-tick impulse evaluator (`MAX_KISMET_STEPS_PER_TICK`) using `ow_core::DetMap` / `DetSet`.
+//! - **Early-game campaign stand-in graphs ([`build_early_game_kismet_graph`])**: clean-room host
+//!   stand-in event graphs for `GlacialIntro_P` / `Glacial_P` (Windshear Waste), `SouthernShelf_P`
+//!   (Southern Shelf / Liar's Berg), and `Ice_P` (Three Horns Divide). All coordinates, trigger
+//!   extents, subtitles, and timing constants in those stand-in graphs are **UNVERIFIED** against the
+//!   running game (AGENTS.md rules 1 and 7); zero verbatim game text or payloads appear in this file.
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+
+use ow_core::{DetMap, DetSet};
+use ow_object::prefix::PropertyPrefix;
+use ow_package::package::Package;
+use ow_package::props::{self, ArrayScope, ArrayTyper, ElementType, NoArrayTypes, PropEntry, PropValue};
+
+/// Maximum number of Kismet nodes admitted into a single [`MapKismetGraph`].
+pub const MAX_KISMET_NODES: usize = 2048;
+
+/// Maximum number of trigger volumes extracted into a single [`MapKismetGraph`].
+pub const MAX_TRIGGER_VOLUMES: usize = 256;
+
+/// Maximum number of Matinee tracks extracted into a single [`MapKismetGraph`].
+pub const MAX_MATINEE_TRACKS: usize = 128;
+
+/// Maximum Kismet impulse evaluations permitted in a single [`StoryKismetRunner::step`] call.
+/// Prevents infinite loops in cyclic Kismet graphs.
+pub const MAX_KISMET_STEPS_PER_TICK: usize = 256;
+
+/// Maximum single-step delta time (seconds) accepted before clamping, preventing runaway timers
+/// on pathological finite deltas (`UNVERIFIED` host safety bound).
+pub const MAX_STEP_DT_SEC: f32 = 60.0;
+
+/// Default half-extents (uu) assigned to an extracted `TriggerVolume` / `SeqEvent_Touch` when its
+/// collision/brush bounds cannot be decoded from properties (`UNVERIFIED` host stand-in).
+pub const DEFAULT_TRIGGER_HALF_EXTENTS_UU: [f32; 3] = [180.0, 180.0, 150.0];
+
+/// UE3 `SeqAct_Gate` standard input pin indices.
+pub const GATE_INPUT_IN: usize = 0;
+pub const GATE_INPUT_OPEN: usize = 1;
+pub const GATE_INPUT_CLOSE: usize = 2;
+pub const GATE_INPUT_TOGGLE: usize = 3;
+
+/// UE3 `SeqAct_Delay` standard input pin indices.
+pub const DELAY_INPUT_START: usize = 0;
+pub const DELAY_INPUT_STOP: usize = 1;
+
+/// UE3 `SeqAct_Interp` (Matinee) standard input pin indices.
+pub const MATINEE_INPUT_PLAY: usize = 0;
+pub const MATINEE_INPUT_REVERSE: usize = 1;
+pub const MATINEE_INPUT_STOP: usize = 2;
+
+/// Counter node input pin indices (`UNVERIFIED` host stand-in).
+pub const COUNTER_INPUT_INCREMENT: usize = 0;
+pub const COUNTER_INPUT_RESET: usize = 1;
+
+/// Stable node identifier within a [`MapKismetGraph`].
+pub type NodeId = u32;
+
+// ------------------------------------------------------------------------------------------------
+// Graph data model
+// ------------------------------------------------------------------------------------------------
+
+/// One directed link from an output pin of a [`KismetNode`] to an input pin of another node.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct KismetOutputEdge {
+    /// Output pin index on the source node (`0` = primary output / `Out` / `Finished`).
+    pub output_idx: usize,
+    /// Target node ID in [`MapKismetGraph::nodes`].
+    pub target_node: NodeId,
+    /// Target input pin index (e.g. [`GATE_INPUT_IN`], [`GATE_INPUT_OPEN`], [`GATE_INPUT_TOGGLE`]).
+    pub target_input: usize,
+    /// Optional per-link activation delay in seconds (`ActivateDelay`).
+    pub delay_sec: f32,
+}
+
+impl KismetOutputEdge {
+    /// Convenience constructor for an immediate link from output `0` to `target_node` input `0`.
+    pub const fn to(target_node: NodeId) -> Self {
+        Self {
+            output_idx: 0,
+            target_node,
+            target_input: 0,
+            delay_sec: 0.0,
+        }
+    }
+
+    /// Convenience constructor targeting a specific input pin on `target_node`.
+    pub const fn to_input(target_node: NodeId, target_input: usize) -> Self {
+        Self {
+            output_idx: 0,
+            target_node,
+            target_input,
+            delay_sec: 0.0,
+        }
+    }
+
+    /// Convenience constructor specifying source output pin, target node, target input pin, and delay.
+    pub const fn new(output_idx: usize, target_node: NodeId, target_input: usize, delay_sec: f32) -> Self {
+        Self {
+            output_idx,
+            target_node,
+            target_input,
+            delay_sec,
+        }
+    }
+}
+
+/// One spatial trigger volume associated with a `SeqEvent_Touch` / `TriggerVolume`.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoryTriggerVolume {
+    pub volume_id: String,
+    pub center: [f32; 3],
+    pub half_extents: [f32; 3],
+    pub once_only: bool,
+}
+
+impl StoryTriggerVolume {
+    pub fn new(
+        volume_id: impl Into<String>,
+        center: [f32; 3],
+        half_extents: [f32; 3],
+        once_only: bool,
+    ) -> Self {
+        Self {
+            volume_id: volume_id.into(),
+            center,
+            half_extents,
+            once_only,
+        }
+    }
+
+    /// Returns true when `point` is finite and lies inside this trigger AABB.
+    pub fn contains_point(&self, point: [f32; 3]) -> bool {
+        if !is_finite_vec3(point) || !is_finite_vec3(self.center) || !is_finite_vec3(self.half_extents) {
+            return false;
+        }
+        for i in 0..3 {
+            let ext = self.half_extents[i];
+            if ext < 0.0 {
+                return false;
+            }
+            if (point[i] - self.center[i]).abs() > ext {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// One pose keyframe along a Matinee actor/door/lift/NPC path.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MatineeKeyframe {
+    /// Timestamp along the track in seconds.
+    pub time_sec: f32,
+    /// World-space position `[x, y, z]` in Unreal Units (uu).
+    pub pos: [f32; 3],
+    /// Facing yaw in degrees.
+    pub yaw_deg: f32,
+}
+
+impl MatineeKeyframe {
+    pub const fn new(time_sec: f32, pos: [f32; 3], yaw_deg: f32) -> Self {
+        Self {
+            time_sec,
+            pos,
+            yaw_deg,
+        }
+    }
+}
+
+/// One Matinee interpolation track describing an actor's waypoint path over time.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoryMatineeTrack {
+    pub track_id: String,
+    pub actor_tag: String,
+    pub keyframes: Vec<MatineeKeyframe>,
+    pub duration_sec: f32,
+}
+
+impl StoryMatineeTrack {
+    pub fn new(
+        track_id: impl Into<String>,
+        actor_tag: impl Into<String>,
+        keyframes: Vec<MatineeKeyframe>,
+        duration_sec: f32,
+    ) -> Self {
+        Self {
+            track_id: track_id.into(),
+            actor_tag: actor_tag.into(),
+            keyframes,
+            duration_sec,
+        }
+    }
+
+    /// Evaluates `[pos, yaw_deg]` at `time_sec` by linearly interpolating position and shortest-arc
+    /// interpolating yaw between surrounding keyframes. Returns `None` when no finite keyframes exist.
+    pub fn sample(&self, time_sec: f32) -> Option<([f32; 3], f32)> {
+        sample_matinee_keyframes(&self.keyframes, time_sec)
+    }
+}
+
+/// Commands emitted by [`StoryKismetRunner::step`] for `ow-host --play` subsystems (doors, dialog,
+/// world discovery banners, mission tracker, Chapter 1 HUD bootup, encounter director, story actors,
+/// and boss intro cards).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub enum StoryKismetCommand {
+    UnlockDoor {
+        tag: String,
+    },
+    SetDoorOpen {
+        tag: String,
+        open: bool,
+    },
+    PlayDialog {
+        speaker: String,
+        line_key: String,
+        subtitle: String,
+        portrait_hint: String,
+        is_echo: bool,
+    },
+    ShowWorldDiscovery {
+        area_name: String,
+        is_first: bool,
+    },
+    AdvanceMission {
+        mission_id: String,
+        objective_id: String,
+    },
+    /// Triggers the Chapter 1 Claptrap ECHO HUD digistruct bootup sequence (`UNVERIFIED`).
+    TriggerHudBootup,
+    SpawnEncounterWave {
+        wave_tag: String,
+        enemy_kind: String,
+        count: u32,
+        origin: [f32; 3],
+    },
+    MoveStoryActor {
+        actor_tag: String,
+        pos: [f32; 3],
+        yaw_deg: f32,
+    },
+    ShowBossIntro {
+        boss_name: String,
+        subtitle_tag: String,
+    },
+}
+
+/// External gameplay / host events fed into [`StoryKismetRunner::step`].
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoryKismetSignal {
+    /// Fires any `RemoteEvent` node listening for `event_name`.
+    RemoteEvent(String),
+    /// Fires when the player activates an interactive switch, cabinet, fuse box, or socket.
+    InteractableActivated { tag: String },
+    /// Fires when an enemy belonging to `wave_tag` is defeated.
+    EnemyDefeated { wave_tag: String },
+    /// Fires when a mission objective completes externally.
+    MissionObjectiveCompleted { mission_id: String, objective_id: String },
+    /// Directly pulses a node's input pin (host hooks and synthetic tests).
+    PulseNode { node_id: NodeId, input_idx: usize },
+}
+
+/// Semantic operation performed by one [`KismetNode`].
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub enum KismetNodeKind {
+    /// Fires once on the first tick after map load (`SeqEvent_LevelLoaded` / `SeqEvent_LevelStartup`).
+    LevelLoaded,
+    /// Fires when the player enters the trigger AABB (`SeqEvent_Touch` + `TriggerVolume`).
+    TriggerVolumeTouch {
+        volume_id: String,
+        center: [f32; 3],
+        half_extents: [f32; 3],
+        once_only: bool,
+    },
+    /// Fires when a matching [`StoryKismetSignal`] or internal `ActivateRemoteEvent` triggers it.
+    RemoteEvent {
+        event_name: String,
+        once_only: bool,
+    },
+    /// `SeqAct_Gate`: routes input `0` (`In`) to output `0` (`Out`) only when `open == true`.
+    /// Inputs `1` (`Open`), `2` (`Close`), `3` (`Toggle`) update the gate state.
+    Gate {
+        open: bool,
+        auto_close: bool,
+    },
+    /// `SeqAct_Delay`: accumulates `dt` for `duration_sec`, then fires output `0` (`Finished`).
+    Delay {
+        duration_sec: f32,
+    },
+    /// Counts impulses on input `0`; fires output `0` once `current >= target_count`. Input `1` resets.
+    Counter {
+        target_count: u32,
+        current: u32,
+    },
+    /// `SeqAct_Interp` (Matinee): interpolates `[x, y, z, yaw_deg]` across `keyframes` over `duration_sec`,
+    /// emitting [`StoryKismetCommand::MoveStoryActor`] each active tick and firing output `0` on finish.
+    MatineeInterp {
+        track_id: String,
+        actor_tag: String,
+        keyframes: Vec<MatineeKeyframe>,
+        duration_sec: f32,
+    },
+    /// Emits a [`StoryKismetCommand`] and immediately forwards the impulse to output `0`.
+    EmitCommand(StoryKismetCommand),
+    /// `SeqAct_ActivateRemoteEvent`: broadcasts an internal remote event and forwards to output `0`.
+    ActivateRemoteEvent {
+        event_name: String,
+    },
+    /// `SeqAct_ToggleHidden`: recorded from cooked UPKs; forwards impulse to output `0`.
+    ToggleHidden {
+        target_tag: String,
+        hidden: bool,
+    },
+    /// `SeqAct_Teleport`: recorded from cooked UPKs; forwards impulse to output `0`.
+    Teleport {
+        target_tag: String,
+        destination_tag: String,
+    },
+    /// Generic sequence container or extracted pass-through Kismet op (`Sequence`, etc.).
+    PassThrough,
+}
+
+/// One node in a [`MapKismetGraph`].
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct KismetNode {
+    pub id: NodeId,
+    pub name: String,
+    pub source_class: String,
+    pub kind: KismetNodeKind,
+    pub outputs: Vec<KismetOutputEdge>,
+    pub variable_links: Vec<String>,
+}
+
+impl KismetNode {
+    pub fn new(id: NodeId, name: impl Into<String>, source_class: impl Into<String>, kind: KismetNodeKind) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            source_class: source_class.into(),
+            kind,
+            outputs: Vec::new(),
+            variable_links: Vec::new(),
+        }
+    }
+
+    pub fn with_outputs(mut self, outputs: Vec<KismetOutputEdge>) -> Self {
+        self.outputs = outputs;
+        self
+    }
+
+    pub fn with_variable_links(mut self, variable_links: Vec<String>) -> Self {
+        self.variable_links = variable_links;
+        self
+    }
+}
+
+/// Extracted or stand-in Kismet graph for one map.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct MapKismetGraph {
+    pub map_stem: String,
+    pub nodes: Vec<KismetNode>,
+    pub triggers: Vec<StoryTriggerVolume>,
+    pub matinee_tracks: Vec<StoryMatineeTrack>,
+    /// True when generated by [`build_early_game_kismet_graph`] (`UNVERIFIED` host stand-in).
+    pub is_stand_in: bool,
+    /// True when extraction hit a safety cap (`MAX_KISMET_NODES`, `MAX_TRIGGER_VOLUMES`, or `MAX_MATINEE_TRACKS`).
+    pub truncated: bool,
+}
+
+impl MapKismetGraph {
+    /// Looks up a node by its [`NodeId`].
+    pub fn node(&self, id: NodeId) -> Option<&KismetNode> {
+        self.nodes.iter().find(|n| n.id == id)
+    }
+
+    /// Count of nodes whose [`KismetNodeKind`] is a `LevelLoaded` event.
+    pub fn level_loaded_count(&self) -> usize {
+        self.nodes
+            .iter()
+            .filter(|n| matches!(n.kind, KismetNodeKind::LevelLoaded))
+            .count()
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Cooked map Kismet graph extractor (read-only over ow_package::Package)
+// ------------------------------------------------------------------------------------------------
+
+/// Scoped `ArrayTyper` for UE3 Kismet / Matinee tagged property arrays.
+///
+/// Uses only documented UE3 struct/array property names (`OutputLinks`, `Links`, `InputLinks`,
+/// `VariableLinks`, `LinkedVariables`, `InterpGroups`, `InterpTracks`, `Points`). Any unknown array
+/// stays `None` (`PropValue::Raw`), and [`read_kismet_props`] falls back to [`NoArrayTypes`] if any
+/// BL2 subclass uses an unexpected array layout.
+struct KismetArrayTyper;
+
+impl ArrayTyper for KismetArrayTyper {
+    fn element(&self, scope: &ArrayScope<'_>, property: &str) -> Option<ElementType> {
+        match property {
+            "OutputLinks" => Some(ElementType::Struct("SeqOpOutputLink".to_string())),
+            "InputLinks" => Some(ElementType::Struct("SeqOpInputLink".to_string())),
+            "VariableLinks" => Some(ElementType::Struct("SeqVarLink".to_string())),
+            "Links" if scope.owner == "SeqOpOutputLink" => {
+                Some(ElementType::Struct("SeqOpOutputInputLink".to_string()))
+            }
+            "LinkedVariables" if scope.owner == "SeqVarLink" => Some(ElementType::Object),
+            "SequenceObjects" | "Targets" | "InterpGroups" | "InterpTracks" => Some(ElementType::Object),
+            "Points" if scope.owner == "InterpCurveVector" => {
+                Some(ElementType::Struct("InterpCurvePointVector".to_string()))
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Extracts a deterministic, bounded [`MapKismetGraph`] from a single loaded cooked `ow_package::Package`.
+///
+/// Inspects `Sequence`, `SeqEvent_*`, `SeqAct_*`, `WillowSeqEvent_*`, `WillowSeqAct_*`, and
+/// `TriggerVolume` / `Trigger` exports read-only using `ow_package::props::read_tagged`. Missing or
+/// unreadable properties fall back cleanly without panicking; graphs are capped at
+/// [`MAX_KISMET_NODES`], [`MAX_TRIGGER_VOLUMES`], and [`MAX_MATINEE_TRACKS`].
+pub fn extract_map_kismet_graph(pkg: &Package) -> MapKismetGraph {
+    let mut graph = MapKismetGraph {
+        map_stem: pkg.name.clone(),
+        nodes: Vec::new(),
+        triggers: Vec::new(),
+        matinee_tracks: Vec::new(),
+        is_stand_in: false,
+        truncated: false,
+    };
+
+    // Pass 1: collect TriggerVolume / Trigger actor placements so SeqEvent_Touch exports can resolve
+    // spatial bounds from their Originator reference (or stand-in fallback if absent).
+    let mut actor_locations: DetMap<i32, ([f32; 3], [f32; 3], String)> = DetMap::new();
+    let mut seq_exports: Vec<(i32, String, String)> = Vec::new();
+
+    for idx in 1..=pkg.exports.len() as i32 {
+        let Ok(exp) = pkg.object(idx) else {
+            continue;
+        };
+        if exp.class == 0 {
+            continue;
+        }
+        let Ok(class_path) = pkg.path_of(exp.class) else {
+            continue;
+        };
+        let leaf = class_leaf(&class_path);
+        let obj_path = pkg.path_of(idx).unwrap_or_else(|_| exp.name.clone());
+
+        if is_trigger_actor_class(leaf) {
+            if let Some(entries) = read_actor_props(pkg, idx) {
+                let center = find_vec3_prop(&entries, "Location").unwrap_or([0.0, 0.0, 0.0]);
+                let half_extents = extract_trigger_extents(pkg, &entries)
+                    .unwrap_or(DEFAULT_TRIGGER_HALF_EXTENTS_UU);
+                actor_locations.insert(idx, (center, half_extents, obj_path.clone()));
+                if graph.triggers.len() < MAX_TRIGGER_VOLUMES {
+                    graph.triggers.push(StoryTriggerVolume {
+                        volume_id: obj_path,
+                        center,
+                        half_extents,
+                        once_only: false,
+                    });
+                } else {
+                    graph.truncated = true;
+                }
+            }
+            continue;
+        }
+
+        if is_kismet_node_class(leaf) {
+            if seq_exports.len() < MAX_KISMET_NODES {
+                seq_exports.push((idx, obj_path, class_path));
+            } else {
+                graph.truncated = true;
+            }
+        }
+    }
+
+    // Map export index -> assigned deterministic NodeId (1-based sequential in export order).
+    let mut export_to_node: DetMap<i32, NodeId> = DetMap::new();
+    for (pos, (export_idx, _, _)) in seq_exports.iter().enumerate() {
+        export_to_node.insert(*export_idx, (pos + 1) as NodeId);
+    }
+
+    // Pass 2: decode each Kismet export's properties, variable links, and output edges.
+    for (export_idx, obj_path, class_path) in &seq_exports {
+        let node_id = export_to_node[export_idx];
+        let leaf = class_leaf(class_path);
+        let entries = read_kismet_props(pkg, *export_idx).unwrap_or_default();
+
+        let (var_links, var_refs) = extract_variable_links(pkg, &entries);
+        let outputs = extract_output_links(&entries, &export_to_node);
+        let kind = classify_extracted_node(
+            pkg,
+            *export_idx,
+            obj_path,
+            leaf,
+            &entries,
+            &var_links,
+            &var_refs,
+            &actor_locations,
+            &mut graph.triggers,
+            &mut graph.matinee_tracks,
+            &mut graph.truncated,
+        );
+
+        graph.nodes.push(KismetNode {
+            id: node_id,
+            name: obj_path.clone(),
+            source_class: class_path.clone(),
+            kind,
+            outputs,
+            variable_links: var_links,
+        });
+    }
+
+    graph
+}
+
+/// Loads a persistent map `.upk` (and any `LevelStreaming*` sublevels) from `cooked` and merges
+/// extracted Kismet nodes, triggers, and Matinee tracks into a single [`MapKismetGraph`].
+///
+/// Returns `None` if the persistent map package cannot be found or loaded.
+pub fn extract_map_kismet_graph_from_cooked(cooked: &Path, map_stem: &str) -> Option<MapKismetGraph> {
+    let root_path = resolve_level_upk(cooked, map_stem)?;
+    let root_pkg = Package::load(&root_path).ok()?;
+    let mut merged = extract_map_kismet_graph(&root_pkg);
+    let mut seen_packages: DetSet<String> = DetSet::new();
+    seen_packages.insert(root_pkg.name.to_ascii_lowercase());
+
+    let sublevels = discover_streaming_sublevels(&root_pkg);
+    for sub in sublevels {
+        if merged.nodes.len() >= MAX_KISMET_NODES {
+            merged.truncated = true;
+            break;
+        }
+        let Some(sub_path) = resolve_level_upk(cooked, &sub) else {
+            continue;
+        };
+        let key = sub_path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if !seen_packages.insert(key) {
+            continue;
+        }
+        let Ok(sub_pkg) = Package::load(&sub_path) else {
+            continue;
+        };
+        let sub_graph = extract_map_kismet_graph(&sub_pkg);
+        let id_offset = merged.nodes.len() as NodeId;
+        if sub_graph.truncated {
+            merged.truncated = true;
+        }
+        for mut node in sub_graph.nodes {
+            if merged.nodes.len() >= MAX_KISMET_NODES {
+                merged.truncated = true;
+                break;
+            }
+            node.id = node.id.saturating_add(id_offset);
+            for edge in &mut node.outputs {
+                edge.target_node = edge.target_node.saturating_add(id_offset);
+            }
+            merged.nodes.push(node);
+        }
+        for trig in sub_graph.triggers {
+            if merged.triggers.len() >= MAX_TRIGGER_VOLUMES {
+                merged.truncated = true;
+                break;
+            }
+            merged.triggers.push(trig);
+        }
+        for track in sub_graph.matinee_tracks {
+            if merged.matinee_tracks.len() >= MAX_MATINEE_TRACKS {
+                merged.truncated = true;
+                break;
+            }
+            merged.matinee_tracks.push(track);
+        }
+    }
+
+    Some(merged)
+}
+
+fn class_leaf(class_path: &str) -> &str {
+    class_path.rsplit('.').next().unwrap_or(class_path)
+}
+
+fn is_trigger_actor_class(leaf: &str) -> bool {
+    matches!(leaf, "TriggerVolume" | "Trigger" | "WillowTrigger" | "WillowTriggerVolume")
+        || leaf.ends_with("TriggerVolume")
+}
+
+fn is_kismet_node_class(leaf: &str) -> bool {
+    leaf == "Sequence"
+        || leaf.starts_with("SeqEvent_")
+        || leaf.starts_with("SeqAct_")
+        || leaf.starts_with("SeqCond_")
+        || leaf.starts_with("WillowSeqEvent_")
+        || leaf.starts_with("WillowSeqAct_")
+        || leaf.starts_with("WillowSeqCond_")
+        || leaf.starts_with("GearboxSeqEvent_")
+        || leaf.starts_with("GearboxSeqAct_")
+}
+
+fn read_kismet_props(pkg: &Package, export_idx: i32) -> Option<Vec<PropEntry>> {
+    for prefix in [
+        PropertyPrefix::Ordinary.bytes(),
+        PropertyPrefix::Component.bytes(),
+        PropertyPrefix::PlacedActor.bytes(),
+    ] {
+        if let Ok(stream) = props::read_tagged(pkg, export_idx, prefix, &KismetArrayTyper) {
+            return Some(stream.entries);
+        }
+        if let Ok(stream) = props::read_tagged(pkg, export_idx, prefix, &NoArrayTypes) {
+            return Some(stream.entries);
+        }
+    }
+    None
+}
+
+fn read_actor_props(pkg: &Package, export_idx: i32) -> Option<Vec<PropEntry>> {
+    for prefix in [
+        PropertyPrefix::PlacedActor.bytes(),
+        PropertyPrefix::Component.bytes(),
+        PropertyPrefix::Ordinary.bytes(),
+    ] {
+        if let Ok(stream) = props::read_tagged(pkg, export_idx, prefix, &NoArrayTypes)
+            && !stream.entries.is_empty()
+        {
+            return Some(stream.entries);
+        }
+    }
+    None
+}
+
+fn find_prop<'a>(entries: &'a [PropEntry], name: &str) -> Option<&'a PropValue> {
+    entries.iter().find(|e| e.name.eq_ignore_ascii_case(name)).map(|e| &e.value)
+}
+
+fn find_bool_prop(entries: &[PropEntry], name: &str) -> Option<bool> {
+    match find_prop(entries, name)? {
+        PropValue::Bool(b) => Some(*b),
+        PropValue::Int(i) => Some(*i != 0),
+        _ => None,
+    }
+}
+
+fn find_int_prop(entries: &[PropEntry], name: &str) -> Option<i32> {
+    match find_prop(entries, name)? {
+        PropValue::Int(i) => Some(*i),
+        PropValue::Byte(b) => Some(i32::from(*b)),
+        _ => None,
+    }
+}
+
+fn find_float_prop(entries: &[PropEntry], name: &str) -> Option<f32> {
+    match find_prop(entries, name)? {
+        PropValue::Float(v) if v.is_finite() => Some(*v),
+        PropValue::Int(i) => Some(*i as f32),
+        _ => None,
+    }
+}
+
+fn find_text_prop(entries: &[PropEntry], name: &str) -> Option<String> {
+    match find_prop(entries, name)? {
+        PropValue::Str(s) if !s.is_empty() => Some(s.clone()),
+        PropValue::Name(s) if !s.is_empty() && !s.eq_ignore_ascii_case("None") => Some(s.clone()),
+        _ => None,
+    }
+}
+
+fn find_object_prop(entries: &[PropEntry], name: &str) -> Option<i32> {
+    match find_prop(entries, name)? {
+        PropValue::Object(r) if *r != 0 => Some(*r),
+        _ => None,
+    }
+}
+
+fn find_vec3_prop(entries: &[PropEntry], name: &str) -> Option<[f32; 3]> {
+    let PropValue::Struct { fields, .. } = find_prop(entries, name)? else {
+        return None;
+    };
+    read_vec3_from_fields(fields)
+}
+
+fn read_vec3_from_fields(fields: &[PropEntry]) -> Option<[f32; 3]> {
+    let read_axis = |axis: &str, idx: usize| -> Option<f32> {
+        if let Some(f) = fields.iter().find(|f| f.name == axis)
+            && let PropValue::Float(v) = f.value
+        {
+            return Some(v);
+        }
+        if let Some(f) = fields.get(idx)
+            && let PropValue::Float(v) = f.value
+        {
+            return Some(v);
+        }
+        None
+    };
+    let x = read_axis("X", 0)?;
+    let y = read_axis("Y", 1)?;
+    let z = read_axis("Z", 2)?;
+    is_finite_vec3([x, y, z]).then_some([x, y, z])
+}
+
+fn extract_trigger_extents(pkg: &Package, entries: &[PropEntry]) -> Option<[f32; 3]> {
+    if let Some(comp_ref) = find_object_prop(entries, "CollisionComponent")
+        && comp_ref > 0
+        && let Some(comp_entries) = read_kismet_props(pkg, comp_ref)
+    {
+        if let (Some(radius), Some(height)) = (
+            find_float_prop(&comp_entries, "CollisionRadius"),
+            find_float_prop(&comp_entries, "CollisionHeight"),
+        ) && radius > 0.0
+            && height > 0.0
+        {
+            return Some([radius, radius, height]);
+        }
+        if let Some(ext) = find_vec3_prop(&comp_entries, "BoxExtent")
+            && ext[0] > 0.0
+            && ext[1] > 0.0
+            && ext[2] > 0.0
+        {
+            return Some(ext);
+        }
+    }
+    if let Some(ext) = find_vec3_prop(entries, "BoxExtent")
+        && ext[0] > 0.0
+        && ext[1] > 0.0
+        && ext[2] > 0.0
+    {
+        return Some(ext);
+    }
+    None
+}
+
+fn extract_output_links(entries: &[PropEntry], export_to_node: &DetMap<i32, NodeId>) -> Vec<KismetOutputEdge> {
+    let mut out = Vec::new();
+    let Some(PropValue::Array(output_links)) = find_prop(entries, "OutputLinks") else {
+        return out;
+    };
+    for (output_idx, link_val) in output_links.iter().enumerate() {
+        let PropValue::Struct { fields, .. } = link_val else {
+            continue;
+        };
+        let out_delay = find_float_prop(fields, "ActivateDelay")
+            .filter(|d| *d >= 0.0)
+            .unwrap_or(0.0);
+        let Some(PropValue::Array(links)) = find_prop(fields, "Links") else {
+            continue;
+        };
+        for target_val in links {
+            let PropValue::Struct { fields: tfields, .. } = target_val else {
+                continue;
+            };
+            let Some(linked_op) = find_object_prop(tfields, "LinkedOp") else {
+                continue;
+            };
+            let Some(&target_node) = export_to_node.get(&linked_op) else {
+                continue;
+            };
+            let target_input = find_int_prop(tfields, "InputLinkIdx")
+                .and_then(|i| usize::try_from(i).ok())
+                .unwrap_or(0);
+            let link_delay = find_float_prop(tfields, "ActivateDelay")
+                .filter(|d| *d >= 0.0)
+                .unwrap_or(0.0);
+            out.push(KismetOutputEdge {
+                output_idx,
+                target_node,
+                target_input,
+                delay_sec: (out_delay + link_delay).min(MAX_STEP_DT_SEC),
+            });
+        }
+    }
+    out
+}
+
+fn extract_variable_links(pkg: &Package, entries: &[PropEntry]) -> (Vec<String>, Vec<(String, i32)>) {
+    let mut labels = Vec::new();
+    let mut refs = Vec::new();
+    let Some(PropValue::Array(var_links)) = find_prop(entries, "VariableLinks") else {
+        return (labels, refs);
+    };
+    for link_val in var_links {
+        let PropValue::Struct { fields, .. } = link_val else {
+            continue;
+        };
+        let desc = find_text_prop(fields, "LinkDesc").unwrap_or_default();
+        let Some(PropValue::Array(linked_vars)) = find_prop(fields, "LinkedVariables") else {
+            continue;
+        };
+        for var in linked_vars {
+            let PropValue::Object(var_ref) = var else {
+                continue;
+            };
+            if *var_ref == 0 {
+                continue;
+            }
+            let resolved_label = resolve_seq_var_label(pkg, *var_ref)
+                .or_else(|| pkg.path_of(*var_ref).ok())
+                .unwrap_or_else(|| format!("ref:{var_ref}"));
+            labels.push(resolved_label);
+            refs.push((desc.clone(), *var_ref));
+        }
+    }
+    (labels, refs)
+}
+
+fn resolve_seq_var_label(pkg: &Package, var_ref: i32) -> Option<String> {
+    if var_ref <= 0 {
+        return pkg.path_of(var_ref).ok();
+    }
+    let entries = read_kismet_props(pkg, var_ref)?;
+    if let Some(obj_ref) = find_object_prop(&entries, "ObjValue")
+        && let Ok(path) = pkg.path_of(obj_ref)
+    {
+        return Some(path);
+    }
+    if let Some(s) = find_text_prop(&entries, "StrValue") {
+        return Some(s);
+    }
+    if let Some(s) = find_text_prop(&entries, "VarName") {
+        return Some(s);
+    }
+    pkg.path_of(var_ref).ok()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn classify_extracted_node(
+    pkg: &Package,
+    _export_idx: i32,
+    obj_path: &str,
+    leaf: &str,
+    entries: &[PropEntry],
+    var_links: &[String],
+    var_refs: &[(String, i32)],
+    actor_locations: &DetMap<i32, ([f32; 3], [f32; 3], String)>,
+    triggers: &mut Vec<StoryTriggerVolume>,
+    matinee_tracks: &mut Vec<StoryMatineeTrack>,
+    truncated: &mut bool,
+) -> KismetNodeKind {
+    if matches!(leaf, "SeqEvent_LevelLoaded" | "SeqEvent_LevelStartup") {
+        return KismetNodeKind::LevelLoaded;
+    }
+
+    if leaf == "SeqEvent_Touch" || leaf.ends_with("_Touch") {
+        let max_triggers = find_int_prop(entries, "MaxTriggerCount").unwrap_or(1);
+        let once_only = max_triggers == 1;
+        let (volume_id, center, half_extents) = find_object_prop(entries, "Originator")
+            .and_then(|orig| actor_locations.get(&orig))
+            .map(|(c, h, name)| (name.clone(), *c, *h))
+            .unwrap_or_else(|| (obj_path.to_string(), [0.0, 0.0, 0.0], DEFAULT_TRIGGER_HALF_EXTENTS_UU));
+        if !triggers.iter().any(|t| t.volume_id == volume_id) {
+            if triggers.len() < MAX_TRIGGER_VOLUMES {
+                triggers.push(StoryTriggerVolume {
+                    volume_id: volume_id.clone(),
+                    center,
+                    half_extents,
+                    once_only,
+                });
+            } else {
+                *truncated = true;
+            }
+        }
+        return KismetNodeKind::TriggerVolumeTouch {
+            volume_id,
+            center,
+            half_extents,
+            once_only,
+        };
+    }
+
+    if leaf == "SeqAct_Gate" || leaf.ends_with("_Gate") {
+        let open = find_bool_prop(entries, "bOpen").unwrap_or(true);
+        let auto_close = find_int_prop(entries, "AutoCloseCount").unwrap_or(0) > 0;
+        return KismetNodeKind::Gate { open, auto_close };
+    }
+
+    if leaf == "SeqAct_Delay" || leaf.ends_with("_Delay") {
+        let duration_sec = find_float_prop(entries, "Duration")
+            .map(sanitize_duration)
+            .unwrap_or(1.0);
+        return KismetNodeKind::Delay { duration_sec };
+    }
+
+    if leaf == "SeqAct_Interp" || leaf.ends_with("_Interp") {
+        let track = extract_matinee_track(pkg, obj_path, var_links, var_refs);
+        if matinee_tracks.len() < MAX_MATINEE_TRACKS {
+            matinee_tracks.push(track.clone());
+        } else {
+            *truncated = true;
+        }
+        return KismetNodeKind::MatineeInterp {
+            track_id: track.track_id,
+            actor_tag: track.actor_tag,
+            keyframes: track.keyframes,
+            duration_sec: track.duration_sec,
+        };
+    }
+
+    if leaf == "SeqAct_ToggleHidden" {
+        let target_tag = var_links.first().cloned().unwrap_or_else(|| obj_path.to_string());
+        let hidden = find_bool_prop(entries, "bHide").unwrap_or(false);
+        return KismetNodeKind::ToggleHidden { target_tag, hidden };
+    }
+
+    if leaf == "SeqAct_Teleport" {
+        let target_tag = var_links.first().cloned().unwrap_or_else(|| obj_path.to_string());
+        let destination_tag = var_links.get(1).cloned().unwrap_or_default();
+        return KismetNodeKind::Teleport {
+            target_tag,
+            destination_tag,
+        };
+    }
+
+    if leaf.contains("RemoteEvent") {
+        let event_name = find_text_prop(entries, "EventName").unwrap_or_else(|| obj_path.to_string());
+        if leaf.contains("Activate") {
+            return KismetNodeKind::ActivateRemoteEvent { event_name };
+        }
+        let once_only = find_int_prop(entries, "MaxTriggerCount").unwrap_or(0) == 1;
+        return KismetNodeKind::RemoteEvent {
+            event_name,
+            once_only,
+        };
+    }
+
+    if leaf.contains("UpdateMission") || leaf.contains("Mission") && leaf.contains("SeqAct_") {
+        let mission_id = find_object_prop(entries, "Mission")
+            .or_else(|| find_object_prop(entries, "AssociatedMissionDefinition"))
+            .and_then(|r| pkg.path_of(r).ok())
+            .or_else(|| var_links.first().cloned())
+            .unwrap_or_else(|| obj_path.to_string());
+        let objective_id = find_object_prop(entries, "MissionObjective")
+            .and_then(|r| pkg.path_of(r).ok())
+            .or_else(|| find_text_prop(entries, "ObjectiveName"))
+            .unwrap_or_else(|| leaf.to_string());
+        return KismetNodeKind::EmitCommand(StoryKismetCommand::AdvanceMission {
+            mission_id,
+            objective_id,
+        });
+    }
+
+    if leaf.contains("PlayDialog") || (leaf.contains("Dialog") && leaf.contains("SeqAct_")) {
+        let speaker = var_links
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "Narrator".to_string());
+        let line_key = find_object_prop(entries, "DialogEvent")
+            .and_then(|r| pkg.path_of(r).ok())
+            .or_else(|| find_text_prop(entries, "EventName"))
+            .unwrap_or_else(|| obj_path.to_string());
+        return KismetNodeKind::EmitCommand(StoryKismetCommand::PlayDialog {
+            speaker,
+            line_key,
+            subtitle: String::new(),
+            portrait_hint: String::new(),
+            is_echo: true,
+        });
+    }
+
+    KismetNodeKind::PassThrough
+}
+
+fn extract_matinee_track(
+    pkg: &Package,
+    op_path: &str,
+    var_links: &[String],
+    var_refs: &[(String, i32)],
+) -> StoryMatineeTrack {
+    let mut duration_sec: f32 = 0.0;
+    let mut keyframes: Vec<MatineeKeyframe> = Vec::new();
+    let mut actor_tag = String::new();
+
+    for (desc, var_ref) in var_refs {
+        if *var_ref <= 0 {
+            continue;
+        }
+        let class_leaf_name = pkg
+            .object(*var_ref)
+            .ok()
+            .and_then(|e| (e.class != 0).then(|| pkg.path_of(e.class).ok()).flatten())
+            .map(|p| class_leaf(&p).to_string())
+            .unwrap_or_default();
+
+        if class_leaf_name == "InterpData" || desc.eq_ignore_ascii_case("Data") {
+            if let Some(data_entries) = read_kismet_props(pkg, *var_ref) {
+                if let Some(len) = find_float_prop(&data_entries, "InterpLength")
+                    && len > 0.0
+                {
+                    duration_sec = sanitize_duration(len);
+                }
+                if keyframes.is_empty() {
+                    extract_move_keyframes_from_interp_data(pkg, &data_entries, &mut keyframes);
+                }
+            }
+        } else if actor_tag.is_empty()
+            && !desc.eq_ignore_ascii_case("Data")
+            && let Some(label) = resolve_seq_var_label(pkg, *var_ref)
+        {
+            actor_tag = label;
+        }
+    }
+
+    if actor_tag.is_empty() {
+        actor_tag = var_links
+            .iter()
+            .find(|l| !l.contains("InterpData"))
+            .cloned()
+            .unwrap_or_else(|| op_path.to_string());
+    }
+
+    keyframes.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+    if duration_sec <= 0.0
+        && let Some(max_t) = keyframes
+            .iter()
+            .filter_map(|k| k.time_sec.is_finite().then_some(k.time_sec))
+            .fold(None, |acc: Option<f32>, t| Some(acc.map_or(t, |m| m.max(t))))
+    {
+        duration_sec = sanitize_duration(max_t);
+    }
+
+    StoryMatineeTrack {
+        track_id: op_path.to_string(),
+        actor_tag,
+        keyframes,
+        duration_sec,
+    }
+}
+
+fn extract_move_keyframes_from_interp_data(
+    pkg: &Package,
+    data_entries: &[PropEntry],
+    out_keys: &mut Vec<MatineeKeyframe>,
+) {
+    let Some(PropValue::Array(groups)) = find_prop(data_entries, "InterpGroups") else {
+        return;
+    };
+    for grp_val in groups {
+        let PropValue::Object(grp_ref) = grp_val else {
+            continue;
+        };
+        if *grp_ref <= 0 {
+            continue;
+        }
+        let Some(grp_entries) = read_kismet_props(pkg, *grp_ref) else {
+            continue;
+        };
+        let Some(PropValue::Array(tracks)) = find_prop(&grp_entries, "InterpTracks") else {
+            continue;
+        };
+        for trk_val in tracks {
+            let PropValue::Object(trk_ref) = trk_val else {
+                continue;
+            };
+            if *trk_ref <= 0 {
+                continue;
+            }
+            let Some(trk_entries) = read_kismet_props(pkg, *trk_ref) else {
+                continue;
+            };
+            let pos_points = extract_curve_points(&trk_entries, "PosTrack");
+            if pos_points.is_empty() {
+                continue;
+            }
+            let euler_points = extract_curve_points(&trk_entries, "EulerTrack");
+            for (idx, (t, pos)) in pos_points.into_iter().enumerate() {
+                let yaw_deg = euler_points
+                    .get(idx)
+                    .map(|(_, e)| e[2])
+                    .filter(|y| y.is_finite())
+                    .unwrap_or(0.0);
+                out_keys.push(MatineeKeyframe {
+                    time_sec: sanitize_duration(t),
+                    pos,
+                    yaw_deg,
+                });
+            }
+            if !out_keys.is_empty() {
+                return;
+            }
+        }
+    }
+}
+
+fn extract_curve_points(entries: &[PropEntry], prop_name: &str) -> Vec<(f32, [f32; 3])> {
+    let mut out = Vec::new();
+    let Some(PropValue::Struct { fields, .. }) = find_prop(entries, prop_name) else {
+        return out;
+    };
+    let Some(PropValue::Array(points)) = find_prop(fields, "Points") else {
+        return out;
+    };
+    for pt in points {
+        let PropValue::Struct { fields: pfields, .. } = pt else {
+            continue;
+        };
+        let Some(time) = find_float_prop(pfields, "InVal") else {
+            continue;
+        };
+        let Some(val) = find_vec3_prop(pfields, "OutVal") else {
+            continue;
+        };
+        out.push((time, val));
+    }
+    out
+}
+
+fn strip_upk_suffix_ignore_case(s: &str) -> Option<&str> {
+    let bytes = s.as_bytes();
+    if bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".upk") {
+        // Safe UTF-8 boundary: `.upk` is 4 ASCII bytes.
+        Some(&s[..s.len() - 4])
+    } else {
+        None
+    }
+}
+
+fn canonical_level_stem(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let no_ext = strip_upk_suffix_ignore_case(trimmed).unwrap_or(trimmed);
+    match no_ext.to_ascii_lowercase().as_str() {
+        "glacialintro_p" | "glacialintro" | "glacial" | "windshearwaste" => "Glacial_P".to_string(),
+        "southernshelf" | "liarsberg" => "SouthernShelf_P".to_string(),
+        "ice" | "threehornsdivide_p" | "threehornsdivide" => "Ice_P".to_string(),
+        _ => no_ext.to_string(),
+    }
+}
+
+fn resolve_level_upk(cooked: &Path, stem: &str) -> Option<PathBuf> {
+    let trimmed = stem.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let base = strip_upk_suffix_ignore_case(trimmed).unwrap_or(trimmed);
+    let filename = format!("{base}.upk");
+    let candidate = ow_core::install::resolve_or_join(cooked, &filename).ok()?;
+    if candidate.is_file() {
+        return Some(candidate);
+    }
+    let aliased = canonical_level_stem(trimmed);
+    if !aliased.eq_ignore_ascii_case(base) {
+        let alias_file = format!("{aliased}.upk");
+        let alias_path = ow_core::install::resolve_or_join(cooked, &alias_file).ok()?;
+        if alias_path.is_file() {
+            return Some(alias_path);
+        }
+    }
+    None
+}
+
+fn discover_streaming_sublevels(pkg: &Package) -> Vec<String> {
+    let mut sublevels = Vec::new();
+    for idx in 1..=pkg.exports.len() as i32 {
+        let Ok(exp) = pkg.object(idx) else {
+            continue;
+        };
+        if exp.class == 0 {
+            continue;
+        }
+        let Ok(class_path) = pkg.path_of(exp.class) else {
+            continue;
+        };
+        if !class_leaf(&class_path).starts_with("LevelStreaming") {
+            continue;
+        }
+        if let Ok(stream) = props::read_tagged(pkg, idx, PropertyPrefix::Ordinary.bytes(), &NoArrayTypes)
+            && let Some(name) = find_text_prop(&stream.entries, "PackageName")
+        {
+            sublevels.push(name);
+        }
+    }
+    sublevels
+}
+
+// ------------------------------------------------------------------------------------------------
+// Live Story Sequence Execution Engine (StoryKismetRunner)
+// ------------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct MatineePlayState {
+    active: bool,
+    elapsed_sec: f32,
+    reverse: bool,
+    duration_sec: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PendingDelayedEdge {
+    due_sec: f64,
+    order: u64,
+    target_node: NodeId,
+    target_input: usize,
+}
+
+/// Deterministic, bounded Kismet / Matinee story sequence runner for `ow-host --play`.
+#[derive(Debug, Clone)]
+pub struct StoryKismetRunner {
+    graph: MapKismetGraph,
+    node_index: DetMap<NodeId, usize>,
+    level_loaded_fired: bool,
+    gate_open: DetMap<NodeId, bool>,
+    delay_remaining: DetMap<NodeId, f32>,
+    counter_state: DetMap<NodeId, (u32, bool)>,
+    trigger_state: DetMap<NodeId, (bool, bool)>,
+    signal_fired: DetSet<NodeId>,
+    matinee_state: DetMap<NodeId, MatineePlayState>,
+    delayed_edges: Vec<PendingDelayedEdge>,
+    elapsed_total_sec: f64,
+    edge_order_seq: u64,
+    total_steps_executed: u64,
+    step_budget_exceeded_count: u64,
+    max_steps_per_tick: usize,
+}
+
+impl StoryKismetRunner {
+    /// Constructs a live runner from `graph`, initializing deterministic per-node state.
+    pub fn new(graph: MapKismetGraph) -> Self {
+        let mut node_index = DetMap::new();
+        let mut gate_open = DetMap::new();
+        let mut counter_state = DetMap::new();
+        let mut trigger_state = DetMap::new();
+        let mut matinee_state = DetMap::new();
+
+        for (idx, node) in graph.nodes.iter().enumerate() {
+            node_index.insert(node.id, idx);
+            match &node.kind {
+                KismetNodeKind::Gate { open, .. } => {
+                    gate_open.insert(node.id, *open);
+                }
+                KismetNodeKind::Counter { current, .. } => {
+                    counter_state.insert(node.id, (*current, false));
+                }
+                KismetNodeKind::TriggerVolumeTouch { .. } => {
+                    trigger_state.insert(node.id, (false, false));
+                }
+                KismetNodeKind::MatineeInterp { duration_sec, .. } => {
+                    matinee_state.insert(
+                        node.id,
+                        MatineePlayState {
+                            active: false,
+                            elapsed_sec: 0.0,
+                            reverse: false,
+                            duration_sec: sanitize_duration(*duration_sec),
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+
+        Self {
+            graph,
+            node_index,
+            level_loaded_fired: false,
+            gate_open,
+            delay_remaining: DetMap::new(),
+            counter_state,
+            trigger_state,
+            signal_fired: DetSet::new(),
+            matinee_state,
+            delayed_edges: Vec::new(),
+            elapsed_total_sec: 0.0,
+            edge_order_seq: 0,
+            total_steps_executed: 0,
+            step_budget_exceeded_count: 0,
+            max_steps_per_tick: MAX_KISMET_STEPS_PER_TICK,
+        }
+    }
+
+    /// Convenience constructor loading the early-game stand-in story graph for `map_stem` (`UNVERIFIED`).
+    pub fn for_early_game_map(map_stem: &str) -> Self {
+        Self::new(build_early_game_kismet_graph(map_stem))
+    }
+
+    /// Borrows the underlying [`MapKismetGraph`].
+    pub fn graph(&self) -> &MapKismetGraph {
+        &self.graph
+    }
+
+    /// Total Kismet impulse steps executed across all calls to [`Self::step`].
+    pub fn total_steps_executed(&self) -> u64 {
+        self.total_steps_executed
+    }
+
+    /// Number of ticks on which [`MAX_KISMET_STEPS_PER_TICK`] halted runaway/cyclic execution.
+    pub fn step_budget_exceeded_count(&self) -> u64 {
+        self.step_budget_exceeded_count
+    }
+
+    /// Overrides the per-tick step cap (clamped to `1..=MAX_KISMET_STEPS_PER_TICK`).
+    pub fn set_max_steps_per_tick(&mut self, cap: usize) {
+        self.max_steps_per_tick = cap.clamp(1, MAX_KISMET_STEPS_PER_TICK);
+    }
+
+    /// Current open state of a `Gate` node, if present.
+    pub fn is_gate_open(&self, node_id: NodeId) -> Option<bool> {
+        self.gate_open.get(&node_id).copied()
+    }
+
+    /// Current count of a `Counter` node, if present.
+    pub fn counter_value(&self, node_id: NodeId) -> Option<u32> {
+        self.counter_state.get(&node_id).map(|(count, _)| *count)
+    }
+
+    /// True if a `MatineeInterp` node is currently playing.
+    pub fn is_matinee_active(&self, node_id: NodeId) -> bool {
+        self.matinee_state.get(&node_id).is_some_and(|s| s.active)
+    }
+
+    /// Advances the Kismet runner by `dt_sec` seconds given `player_pos` (world uu) and any
+    /// `external_signals` raised since the previous tick.
+    ///
+    /// Strictly deterministic, NaN/Inf-safe, and bounded to [`MAX_KISMET_STEPS_PER_TICK`] node
+    /// executions per call.
+    pub fn step(
+        &mut self,
+        dt_sec: f32,
+        player_pos: [f32; 3],
+        external_signals: &[StoryKismetSignal],
+    ) -> Vec<StoryKismetCommand> {
+        let dt = sanitize_dt(dt_sec);
+        self.elapsed_total_sec += f64::from(dt);
+
+        let mut commands: Vec<StoryKismetCommand> = Vec::new();
+        let mut queue: VecDeque<(NodeId, usize)> = VecDeque::new();
+
+        // 1. LevelLoaded fires once on the first step after map load.
+        if !self.level_loaded_fired {
+            self.level_loaded_fired = true;
+            for (&node_id, &idx) in &self.node_index {
+                if matches!(self.graph.nodes[idx].kind, KismetNodeKind::LevelLoaded) {
+                    queue.push_back((node_id, 0));
+                }
+            }
+        }
+
+        // 2. Advance active Delay nodes in deterministic NodeId order.
+        if !self.delay_remaining.is_empty() {
+            let mut finished_delays = Vec::new();
+            for (&node_id, remaining) in self.delay_remaining.iter_mut() {
+                *remaining -= dt;
+                if *remaining <= 0.0 {
+                    finished_delays.push(node_id);
+                }
+            }
+            for node_id in finished_delays {
+                self.delay_remaining.remove(&node_id);
+                self.enqueue_output_edges(node_id, 0, &mut queue);
+            }
+        }
+
+        // 3. Flush any pending link-level delayed edges whose due time has arrived.
+        if !self.delayed_edges.is_empty() {
+            let now = self.elapsed_total_sec;
+            let mut ready = Vec::new();
+            let mut still_pending = Vec::new();
+            for edge in self.delayed_edges.drain(..) {
+                if edge.due_sec <= now {
+                    ready.push(edge);
+                } else {
+                    still_pending.push(edge);
+                }
+            }
+            self.delayed_edges = still_pending;
+            ready.sort_by(|a, b| {
+                a.due_sec
+                    .total_cmp(&b.due_sec)
+                    .then_with(|| a.order.cmp(&b.order))
+            });
+            for edge in ready {
+                queue.push_back((edge.target_node, edge.target_input));
+            }
+        }
+
+        // 4. Advance active MatineeInterp tracks in deterministic NodeId order.
+        if dt > 0.0 {
+            let active_ids: Vec<NodeId> = self
+                .matinee_state
+                .iter()
+                .filter_map(|(&id, st)| st.active.then_some(id))
+                .collect();
+            for node_id in active_ids {
+                let Some(&idx) = self.node_index.get(&node_id) else {
+                    continue;
+                };
+                let (actor_tag, keyframes) = match &self.graph.nodes[idx].kind {
+                    KismetNodeKind::MatineeInterp {
+                        actor_tag,
+                        keyframes,
+                        ..
+                    } => (actor_tag.clone(), keyframes.clone()),
+                    _ => continue,
+                };
+                let Some(state) = self.matinee_state.get_mut(&node_id) else {
+                    continue;
+                };
+                let mut completed_output: Option<usize> = None;
+                if state.reverse {
+                    state.elapsed_sec = (state.elapsed_sec - dt).max(0.0);
+                    if state.elapsed_sec <= 0.0 {
+                        state.active = false;
+                        completed_output = Some(1);
+                    }
+                } else {
+                    state.elapsed_sec = (state.elapsed_sec + dt).min(state.duration_sec);
+                    if state.elapsed_sec >= state.duration_sec {
+                        state.active = false;
+                        completed_output = Some(0);
+                    }
+                }
+                let sample_time = state.elapsed_sec;
+                if let Some((pos, yaw_deg)) = sample_matinee_keyframes(&keyframes, sample_time) {
+                    commands.push(StoryKismetCommand::MoveStoryActor {
+                        actor_tag,
+                        pos,
+                        yaw_deg,
+                    });
+                }
+                if let Some(out_pin) = completed_output {
+                    self.enqueue_output_edges(node_id, out_pin, &mut queue);
+                }
+            }
+        }
+
+        // 5. Evaluate TriggerVolumeTouch nodes against player_pos (strictly NaN/Inf-guarded).
+        if is_finite_vec3(player_pos) {
+            let trigger_ids: Vec<NodeId> = self.trigger_state.keys().copied().collect();
+            for node_id in trigger_ids {
+                let Some(&idx) = self.node_index.get(&node_id) else {
+                    continue;
+                };
+                let KismetNodeKind::TriggerVolumeTouch {
+                    center,
+                    half_extents,
+                    once_only,
+                    ..
+                } = self.graph.nodes[idx].kind
+                else {
+                    continue;
+                };
+                let vol = StoryTriggerVolume {
+                    volume_id: String::new(),
+                    center,
+                    half_extents,
+                    once_only,
+                };
+                let inside = vol.contains_point(player_pos);
+                let Some((was_inside, has_fired)) = self.trigger_state.get_mut(&node_id) else {
+                    continue;
+                };
+                if inside && !*was_inside && (!once_only || !*has_fired) {
+                    *has_fired = true;
+                    queue.push_back((node_id, 0));
+                }
+                *was_inside = inside;
+            }
+        }
+
+        // 6. Dispatch external gameplay signals in arrival order.
+        for signal in external_signals {
+            match signal {
+                StoryKismetSignal::PulseNode { node_id, input_idx } => {
+                    if self.node_index.contains_key(node_id) {
+                        queue.push_back((*node_id, *input_idx));
+                    }
+                }
+                _ => {
+                    self.enqueue_matching_remote_events(signal, &mut queue);
+                }
+            }
+        }
+
+        // 7. Bounded impulse propagation loop.
+        let mut steps_this_tick = 0usize;
+        while let Some((node_id, input_idx)) = queue.pop_front() {
+            if steps_this_tick >= self.max_steps_per_tick {
+                self.step_budget_exceeded_count = self.step_budget_exceeded_count.saturating_add(1);
+                break;
+            }
+            let Some(&idx) = self.node_index.get(&node_id) else {
+                continue;
+            };
+            steps_this_tick += 1;
+            self.total_steps_executed = self.total_steps_executed.saturating_add(1);
+
+            let kind = self.graph.nodes[idx].kind.clone();
+            match kind {
+                KismetNodeKind::LevelLoaded
+                | KismetNodeKind::TriggerVolumeTouch { .. }
+                | KismetNodeKind::RemoteEvent { .. }
+                | KismetNodeKind::ToggleHidden { .. }
+                | KismetNodeKind::Teleport { .. }
+                | KismetNodeKind::PassThrough => {
+                    self.enqueue_output_edges(node_id, 0, &mut queue);
+                }
+                KismetNodeKind::Gate { auto_close, .. } => {
+                    let open = self.gate_open.entry(node_id).or_insert(false);
+                    match input_idx {
+                        GATE_INPUT_IN => {
+                            if *open {
+                                if auto_close {
+                                    *open = false;
+                                }
+                                self.enqueue_output_edges(node_id, 0, &mut queue);
+                            }
+                        }
+                        GATE_INPUT_OPEN => *open = true,
+                        GATE_INPUT_CLOSE => *open = false,
+                        GATE_INPUT_TOGGLE => *open = !*open,
+                        _ => {}
+                    }
+                }
+                KismetNodeKind::Delay { duration_sec } => match input_idx {
+                    DELAY_INPUT_START => {
+                        let dur = sanitize_duration(duration_sec);
+                        if dur <= 0.0 {
+                            self.delay_remaining.remove(&node_id);
+                            self.enqueue_output_edges(node_id, 0, &mut queue);
+                        } else {
+                            self.delay_remaining.insert(node_id, dur);
+                        }
+                    }
+                    DELAY_INPUT_STOP => {
+                        if self.delay_remaining.remove(&node_id).is_some() {
+                            self.enqueue_output_edges(node_id, 1, &mut queue);
+                        }
+                    }
+                    _ => {}
+                },
+                KismetNodeKind::Counter { target_count, .. } => {
+                    let entry = self.counter_state.entry(node_id).or_insert((0, false));
+                    match input_idx {
+                        COUNTER_INPUT_INCREMENT => {
+                            entry.0 = entry.0.saturating_add(1);
+                            if !entry.1 && entry.0 >= target_count {
+                                entry.1 = true;
+                                self.enqueue_output_edges(node_id, 0, &mut queue);
+                            }
+                        }
+                        COUNTER_INPUT_RESET => {
+                            entry.0 = 0;
+                            entry.1 = false;
+                        }
+                        _ => {}
+                    }
+                }
+                KismetNodeKind::MatineeInterp {
+                    actor_tag,
+                    keyframes,
+                    duration_sec,
+                    ..
+                } => {
+                    let dur = sanitize_duration(duration_sec);
+                    match input_idx {
+                        MATINEE_INPUT_PLAY => {
+                            if let Some((pos, yaw_deg)) = sample_matinee_keyframes(&keyframes, 0.0) {
+                                commands.push(StoryKismetCommand::MoveStoryActor {
+                                    actor_tag: actor_tag.clone(),
+                                    pos,
+                                    yaw_deg,
+                                });
+                            }
+                            if dur <= 0.0 {
+                                let max_finite_t = keyframes
+                                    .iter()
+                                    .filter_map(|k| k.time_sec.is_finite().then_some(k.time_sec))
+                                    .fold(None, |acc: Option<f32>, t| Some(acc.map_or(t, |m| m.max(t))));
+                                if let Some(max_t) = max_finite_t
+                                    && max_t > 0.0
+                                    && let Some((pos, yaw_deg)) =
+                                        sample_matinee_keyframes(&keyframes, max_t)
+                                {
+                                    commands.push(StoryKismetCommand::MoveStoryActor {
+                                        actor_tag,
+                                        pos,
+                                        yaw_deg,
+                                    });
+                                }
+                                self.matinee_state.insert(
+                                    node_id,
+                                    MatineePlayState {
+                                        active: false,
+                                        elapsed_sec: 0.0,
+                                        reverse: false,
+                                        duration_sec: 0.0,
+                                    },
+                                );
+                                self.enqueue_output_edges(node_id, 0, &mut queue);
+                            } else {
+                                self.matinee_state.insert(
+                                    node_id,
+                                    MatineePlayState {
+                                        active: true,
+                                        elapsed_sec: 0.0,
+                                        reverse: false,
+                                        duration_sec: dur,
+                                    },
+                                );
+                            }
+                        }
+                        MATINEE_INPUT_REVERSE => {
+                            let start_time = self
+                                .matinee_state
+                                .get(&node_id)
+                                .map(|s| if s.elapsed_sec > 0.0 { s.elapsed_sec } else { dur })
+                                .unwrap_or(dur);
+                            if let Some((pos, yaw_deg)) = sample_matinee_keyframes(&keyframes, start_time) {
+                                commands.push(StoryKismetCommand::MoveStoryActor {
+                                    actor_tag,
+                                    pos,
+                                    yaw_deg,
+                                });
+                            }
+                            if dur <= 0.0 || start_time <= 0.0 {
+                                self.matinee_state.insert(
+                                    node_id,
+                                    MatineePlayState {
+                                        active: false,
+                                        elapsed_sec: 0.0,
+                                        reverse: true,
+                                        duration_sec: dur,
+                                    },
+                                );
+                                self.enqueue_output_edges(node_id, 1, &mut queue);
+                            } else {
+                                self.matinee_state.insert(
+                                    node_id,
+                                    MatineePlayState {
+                                        active: true,
+                                        elapsed_sec: start_time,
+                                        reverse: true,
+                                        duration_sec: dur,
+                                    },
+                                );
+                            }
+                        }
+                        MATINEE_INPUT_STOP => {
+                            if let Some(st) = self.matinee_state.get_mut(&node_id) {
+                                st.active = false;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                KismetNodeKind::EmitCommand(cmd) => {
+                    commands.push(cmd);
+                    self.enqueue_output_edges(node_id, 0, &mut queue);
+                }
+                KismetNodeKind::ActivateRemoteEvent { event_name } => {
+                    let sig = StoryKismetSignal::RemoteEvent(event_name);
+                    self.enqueue_matching_remote_events(&sig, &mut queue);
+                    self.enqueue_output_edges(node_id, 0, &mut queue);
+                }
+            }
+        }
+
+        commands
+    }
+
+    fn enqueue_output_edges(
+        &mut self,
+        node_id: NodeId,
+        output_idx: usize,
+        queue: &mut VecDeque<(NodeId, usize)>,
+    ) {
+        let Some(&idx) = self.node_index.get(&node_id) else {
+            return;
+        };
+        let edges = self.graph.nodes[idx].outputs.clone();
+        for edge in edges {
+            if edge.output_idx != output_idx {
+                continue;
+            }
+            if !self.node_index.contains_key(&edge.target_node) {
+                continue;
+            }
+            let delay = sanitize_duration(edge.delay_sec);
+            if delay > 0.0 {
+                if self.delayed_edges.len() < MAX_KISMET_NODES.saturating_mul(4) {
+                    self.edge_order_seq = self.edge_order_seq.saturating_add(1);
+                    self.delayed_edges.push(PendingDelayedEdge {
+                        due_sec: self.elapsed_total_sec + f64::from(delay),
+                        order: self.edge_order_seq,
+                        target_node: edge.target_node,
+                        target_input: edge.target_input,
+                    });
+                }
+            } else {
+                queue.push_back((edge.target_node, edge.target_input));
+            }
+        }
+    }
+
+    fn enqueue_matching_remote_events(
+        &mut self,
+        signal: &StoryKismetSignal,
+        queue: &mut VecDeque<(NodeId, usize)>,
+    ) {
+        let matching_ids: Vec<(NodeId, bool)> = self
+            .node_index
+            .iter()
+            .filter_map(|(&node_id, &idx)| {
+                let KismetNodeKind::RemoteEvent {
+                    event_name,
+                    once_only,
+                } = &self.graph.nodes[idx].kind
+                else {
+                    return None;
+                };
+                signal_matches_event_name(signal, event_name).then_some((node_id, *once_only))
+            })
+            .collect();
+
+        for (node_id, once_only) in matching_ids {
+            if once_only && !self.signal_fired.insert(node_id) {
+                continue;
+            }
+            queue.push_back((node_id, 0));
+        }
+    }
+}
+
+fn signal_matches_event_name(signal: &StoryKismetSignal, event_name: &str) -> bool {
+    match signal {
+        StoryKismetSignal::RemoteEvent(name) => event_name.eq_ignore_ascii_case(name),
+        StoryKismetSignal::InteractableActivated { tag } => {
+            event_name.eq_ignore_ascii_case(tag)
+                || event_name
+                    .strip_prefix("interact:")
+                    .is_some_and(|rest| rest.eq_ignore_ascii_case(tag))
+        }
+        StoryKismetSignal::EnemyDefeated { wave_tag } => event_name
+            .strip_prefix("enemy_defeated:")
+            .is_some_and(|rest| rest.eq_ignore_ascii_case(wave_tag)),
+        StoryKismetSignal::MissionObjectiveCompleted {
+            mission_id,
+            objective_id,
+        } => {
+            let expected = format!("objective:{mission_id}:{objective_id}");
+            event_name.eq_ignore_ascii_case(&expected)
+        }
+        StoryKismetSignal::PulseNode { .. } => false,
+    }
+}
+
+// ------------------------------------------------------------------------------------------------
+// Math & interpolation helpers (deterministic, NaN/Inf-safe, N2/N3-compliant)
+// ------------------------------------------------------------------------------------------------
+
+fn is_finite_vec3(v: [f32; 3]) -> bool {
+    v[0].is_finite() && v[1].is_finite() && v[2].is_finite()
+}
+
+fn sanitize_dt(dt_sec: f32) -> f32 {
+    if !dt_sec.is_finite() || dt_sec <= 0.0 {
+        0.0
+    } else {
+        dt_sec.min(MAX_STEP_DT_SEC)
+    }
+}
+
+fn sanitize_duration(duration_sec: f32) -> f32 {
+    if !duration_sec.is_finite() || duration_sec <= 0.0 {
+        0.0
+    } else {
+        duration_sec.min(3600.0)
+    }
+}
+
+/// Shortest-arc linear interpolation between two angles in degrees, returning a value in `[0.0, 360.0)`.
+pub fn lerp_yaw_deg(a: f32, b: f32, t: f32) -> f32 {
+    if !a.is_finite() || !b.is_finite() || !t.is_finite() {
+        return 0.0;
+    }
+    let a = f64::from(a) % 360.0;
+    let b = f64::from(b) % 360.0;
+    let t = f64::from(t.clamp(0.0, 1.0));
+    let mut delta = (b - a) % 360.0;
+    if delta > 180.0 {
+        delta -= 360.0;
+    } else if delta < -180.0 {
+        delta += 360.0;
+    }
+    let mut out = ((a + delta * t) % 360.0) as f32;
+    if out < 0.0 {
+        out += 360.0;
+    }
+    if !out.is_finite() || out == 360.0 || out == 0.0 {
+        out = 0.0;
+    }
+    out
+}
+
+/// Evaluates `[pos, yaw_deg]` along a sorted or unsorted slice of [`MatineeKeyframe`]s at `time_sec`.
+pub fn sample_matinee_keyframes(keyframes: &[MatineeKeyframe], time_sec: f32) -> Option<([f32; 3], f32)> {
+    let mut valid: Vec<MatineeKeyframe> = keyframes
+        .iter()
+        .copied()
+        .filter(|k| k.time_sec.is_finite() && is_finite_vec3(k.pos) && k.yaw_deg.is_finite())
+        .collect();
+    if valid.is_empty() {
+        return None;
+    }
+    valid.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+    let t = if time_sec.is_finite() { time_sec } else { 0.0 };
+    if valid.len() == 1 || t <= valid[0].time_sec {
+        let first = valid[0];
+        return Some((first.pos, lerp_yaw_deg(first.yaw_deg, first.yaw_deg, 0.0)));
+    }
+    let last = valid[valid.len() - 1];
+    if t >= last.time_sec {
+        return Some((last.pos, lerp_yaw_deg(last.yaw_deg, last.yaw_deg, 0.0)));
+    }
+    let next_idx = valid
+        .iter()
+        .position(|k| t < k.time_sec)
+        .unwrap_or(valid.len() - 1);
+    let a = valid[next_idx.saturating_sub(1)];
+    let b = valid[next_idx];
+    let span = f64::from(b.time_sec) - f64::from(a.time_sec);
+    if !span.is_finite() || span <= 0.0 {
+        return Some((a.pos, lerp_yaw_deg(a.yaw_deg, a.yaw_deg, 0.0)));
+    }
+    let frac = ((f64::from(t) - f64::from(a.time_sec)) / span).clamp(0.0, 1.0);
+    let pos = [
+        (f64::from(a.pos[0]) + (f64::from(b.pos[0]) - f64::from(a.pos[0])) * frac) as f32,
+        (f64::from(a.pos[1]) + (f64::from(b.pos[1]) - f64::from(a.pos[1])) * frac) as f32,
+        (f64::from(a.pos[2]) + (f64::from(b.pos[2]) - f64::from(a.pos[2])) * frac) as f32,
+    ];
+    let yaw = lerp_yaw_deg(a.yaw_deg, b.yaw_deg, frac as f32);
+    Some((pos, yaw))
+}
+
+// ------------------------------------------------------------------------------------------------
+// Early-Game Story Graph Builder (UNVERIFIED host stand-in graphs)
+// ------------------------------------------------------------------------------------------------
+
+/// Builds a clean-room early-game Kismet story graph for `map_stem` (`UNVERIFIED` host stand-in).
+///
+/// Supported early-game maps:
+/// - **`GlacialIntro_P` / `Glacial_P`** (Windshear Waste): wake-up -> HUD bootup -> Claptrap escort
+///   -> pistol cabinet -> exit gate unlock -> Knuckle Dragger ambush -> eye recovery.
+/// - **`SouthernShelf_P`** (Southern Shelf / Liar's Berg): Liar's Berg discovery -> Hammerlock &
+///   raider clear -> electric fence fuse box -> Boom Bewm -> Captain Flynt ship lift.
+/// - **`Ice_P`** (Three Horns Divide): discovery -> Catch-A-Ride station -> Reiss power core ambush
+///   -> Sanctuary gate power-up & lift.
+///
+/// Unknown map stems yield a minimal stand-in graph containing a single `LevelLoaded` node.
+/// Every coordinate, trigger volume, duration, and own-words subtitle here is an **UNVERIFIED** host
+/// stand-in until full cooked Kismet property bindings are verified against the running game.
+pub fn build_early_game_kismet_graph(map_stem: &str) -> MapKismetGraph {
+    let canonical = canonical_level_stem(map_stem);
+    match canonical.to_ascii_lowercase().as_str() {
+        "glacial_p" => build_glacial_story_graph(),
+        "southernshelf_p" => build_southern_shelf_story_graph(),
+        "ice_p" => build_three_horns_divide_story_graph(),
+        _ => MapKismetGraph {
+            map_stem: canonical,
+            nodes: vec![KismetNode::new(
+                1,
+                "StandIn_LevelLoaded",
+                "Engine.SeqEvent_LevelLoaded",
+                KismetNodeKind::LevelLoaded,
+            )],
+            triggers: Vec::new(),
+            matinee_tracks: Vec::new(),
+            is_stand_in: true,
+            truncated: false,
+        },
+    }
+}
+
+struct StandInBuilder {
+    graph: MapKismetGraph,
+}
+
+impl StandInBuilder {
+    fn new(map_stem: &str) -> Self {
+        Self {
+            graph: MapKismetGraph {
+                map_stem: map_stem.to_string(),
+                nodes: Vec::new(),
+                triggers: Vec::new(),
+                matinee_tracks: Vec::new(),
+                is_stand_in: true,
+                truncated: false,
+            },
+        }
+    }
+
+    fn node(&mut self, id: NodeId, name: &str, cls: &str, kind: KismetNodeKind, next: Option<NodeId>) {
+        let outputs = next.map(|t| vec![KismetOutputEdge::to(t)]).unwrap_or_default();
+        self.graph
+            .nodes
+            .push(KismetNode::new(id, name, cls, kind).with_outputs(outputs));
+    }
+
+    fn trigger(
+        &mut self,
+        id: NodeId,
+        name: &str,
+        volume_id: &str,
+        center: [f32; 3],
+        half_extents: [f32; 3],
+        once_only: bool,
+        next: Option<NodeId>,
+    ) {
+        self.graph
+            .triggers
+            .push(StoryTriggerVolume::new(volume_id, center, half_extents, once_only));
+        self.node(
+            id,
+            name,
+            "Engine.SeqEvent_Touch",
+            KismetNodeKind::TriggerVolumeTouch {
+                volume_id: volume_id.to_string(),
+                center,
+                half_extents,
+                once_only,
+            },
+            next,
+        );
+    }
+
+    fn matinee(
+        &mut self,
+        id: NodeId,
+        name: &str,
+        track_id: &str,
+        actor_tag: &str,
+        keyframes: Vec<MatineeKeyframe>,
+        duration_sec: f32,
+        next: Option<NodeId>,
+    ) {
+        self.graph.matinee_tracks.push(StoryMatineeTrack::new(
+            track_id,
+            actor_tag,
+            keyframes.clone(),
+            duration_sec,
+        ));
+        self.node(
+            id,
+            name,
+            "Engine.SeqAct_Interp",
+            KismetNodeKind::MatineeInterp {
+                track_id: track_id.to_string(),
+                actor_tag: actor_tag.to_string(),
+                keyframes,
+                duration_sec,
+            },
+            next,
+        );
+    }
+
+    fn finish(self) -> MapKismetGraph {
+        self.graph
+    }
+}
+
+/// Chapter 1 (`GlacialIntro_P` / `Glacial_P` — Windshear Waste; **UNVERIFIED** host stand-in).
+fn build_glacial_story_graph() -> MapKismetGraph {
+    let mut b = StandInBuilder::new("Glacial_P");
+
+    // Beat 1: Map load -> Windshear Waste discovery -> Claptrap wake-up -> Mission start -> Delay -> HUD bootup -> Escort
+    b.node(1, "Glacial_LevelLoaded", "Engine.SeqEvent_LevelLoaded", KismetNodeKind::LevelLoaded, Some(2));
+    b.node(
+        2,
+        "Glacial_WorldDiscovery",
+        "WillowGame.WillowSeqAct_Discovery",
+        KismetNodeKind::EmitCommand(StoryKismetCommand::ShowWorldDiscovery {
+            area_name: "Windshear Waste".to_string(),
+            is_first: true,
+        }),
+        Some(3),
+    );
+    b.node(
+        3,
+        "Glacial_ClaptrapWakeupDialog",
+        "WillowGame.WillowSeqAct_PlayDialog",
+        KismetNodeKind::EmitCommand(StoryKismetCommand::PlayDialog {
+            speaker: "Claptrap".to_string(),
+            line_key: "story_glacial_wakeup".to_string(),
+            subtitle: "[Stand-in] Claptrap wakes the Vault Hunter in Windshear Waste.".to_string(),
+            portrait_hint: "claptrap".to_string(),
+            is_echo: false,
+        }),
+        Some(4),
+    );
+    b.node(
+        4,
+        "Glacial_MissionStart",
+        "WillowGame.WillowSeqAct_UpdateMission",
+        KismetNodeKind::EmitCommand(StoryKismetCommand::AdvanceMission {
+            mission_id: "my_first_gun".to_string(),
+            objective_id: "follow_claptrap_bootup".to_string(),
+        }),
+        Some(5),
+    );
+    b.node(5, "Glacial_HudBootupDelay", "Engine.SeqAct_Delay", KismetNodeKind::Delay { duration_sec: 1.5 }, Some(6));
+    b.node(
+        6,
+        "Glacial_TriggerHudBootup",
+        "WillowGame.WillowSeqAct_HudBootup",
+        KismetNodeKind::EmitCommand(StoryKismetCommand::TriggerHudBootup),
+        Some(7),
+    );
+    b.node(
+        7,
+        "Glacial_HudOnlineDialog",
+        "WillowGame.WillowSeqAct_PlayDialog",
+        KismetNodeKind::EmitCommand(StoryKismetCommand::PlayDialog {
+            speaker: "Claptrap".to_string(),
+            line_key: "story_glacial_hud_online".to_string(),
+            subtitle: "[Stand-in] ECHO HUD calibration complete; follow Claptrap to his shelter.".to_string(),
+            portrait_hint: "claptrap".to_string(),
+            is_echo: true,
+        }),
+        Some(8),
+    );
+    b.matinee(
+        8,
+        "Glacial_ClaptrapEscortToShelter",
+        "matinee_claptrap_escort_shelter",
+        "claptrap_escort",
+        vec![
+            MatineeKeyframe::new(0.0, [200.0, 0.0, 0.0], 0.0),
+            MatineeKeyframe::new(2.0, [900.0, 120.0, 0.0], 15.0),
+            MatineeKeyframe::new(4.0, [1600.0, 0.0, 0.0], 0.0),
+        ],
+        4.0,
+        None,
+    );
+
+    // Beat 2: Enter Claptrap's Place -> unlock pistol cabinet -> update objective
+    b.trigger(9, "Glacial_TouchClaptrapPlace", "claptrap_place_entry", [1600.0, 0.0, 0.0], [300.0, 300.0, 200.0], true, Some(10));
+    b.node(
+        10,
+        "Glacial_UnlockCabinet",
+        "WillowGame.WillowSeqAct_UnlockDoor",
+        KismetNodeKind::EmitCommand(StoryKismetCommand::UnlockDoor {
+            tag: "claptrap_pistol_cabinet".to_string(),
+        }),
+        Some(11),
+    );
+    b.node(
+        11,
+        "Glacial_MissionLootCabinet",
+        "WillowGame.WillowSeqAct_UpdateMission",
+        KismetNodeKind::EmitCommand(StoryKismetCommand::AdvanceMission {
+            mission_id: "my_first_gun".to_string(),
+            objective_id: "loot_pistol_cabinet".to_string(),
+        }),
+        None,
+    );
+
+    // Beat 3: Player opens pistol cabinet -> open cabinet & unlock Windshear exit gate -> escort to arena
+    b.node(
+        12,
+        "Glacial_OnCabinetInteract",
+        "Engine.SeqEvent_RemoteEvent",
+        KismetNodeKind::RemoteEvent {
+            event_name: "interact:claptrap_pistol_cabinet".to_string(),
+            once_only: true,
+        },
+        Some(13),
+    );
+    b.node(
+        13,
+        "Glacial_OpenCabinet",
+        "WillowGame.WillowSeqAct_SetDoorOpen",
+        KismetNodeKind::EmitCommand(StoryKismetCommand::SetDoorOpen {
+            tag: "claptrap_pistol_cabinet".to_string(),
+            open: true,
+        }),
+        Some(14),
+    );
+    b.node(
+        14,
+        "Glacial_UnlockExitGate",
+        "WillowGame.WillowSeqAct_UnlockDoor",
+        KismetNodeKind::EmitCommand(StoryKismetCommand::UnlockDoor {
+            tag: "windshear_exit_gate".to_string(),
+        }),
+        Some(15),
+    );
+    b.node(
+        15,
+        "Glacial_OpenExitGate",
+        "WillowGame.WillowSeqAct_SetDoorOpen",
+        KismetNodeKind::EmitCommand(StoryKismetCommand::SetDoorOpen {
+            tag: "windshear_exit_gate".to_string(),
+            open: true,
+        }),
+        Some(16),
+    );
+    b.node(
+        16,
+        "Glacial_MissionAdvanceToAmbush",
+        "WillowGame.WillowSeqAct_UpdateMission",
+        KismetNodeKind::EmitCommand(StoryKismetCommand::AdvanceMission {
+            mission_id: "my_first_gun".to_string(),
+            objective_id: "confront_knuckle_dragger".to_string(),
+        }),
+        Some(17),
+    );
+    b.matinee(
+        17,
+        "Glacial_ClaptrapEscortToGate",
+        "matinee_claptrap_escort_gate",
+        "claptrap_escort",
+        vec![
+            MatineeKeyframe::new(0.0, [1600.0, 0.0, 0.0], 0.0),
+            MatineeKeyframe::new(2.0, [2900.0, -80.0, 0.0], 350.0),
+        ],
+        2.0,
+        None,
+    );
+
+    // Beat 4: Knuckle Dragger arena trigger -> boss intro -> spawn Knuckle Dragger
+    b.trigger(18, "Glacial_TouchKnuckleDraggerArena", "knuckle_dragger_arena", [4200.0, 0.0, 0.0], [600.0, 600.0, 300.0], true, Some(19));
+    b.node(
+        19,
+        "Glacial_BossIntroKnuckleDragger",
+        "WillowGame.WillowSeqAct_BossIntro",
+        KismetNodeKind::EmitCommand(StoryKismetCommand::ShowBossIntro {
+            boss_name: "Knuckle Dragger".to_string(),
+            subtitle_tag: "bullymong_alpha_standin".to_string(),
+        }),
+        Some(20),
+    );
+    b.node(
+        20,
+        "Glacial_SpawnKnuckleDragger",
+        "WillowGame.WillowSeqAct_SpawnWave",
+        KismetNodeKind::EmitCommand(StoryKismetCommand::SpawnEncounterWave {
+            wave_tag: "knuckle_dragger_ambush".to_string(),
+            enemy_kind: "BossKnuckleDragger".to_string(),
+            count: 1,
+            origin: [4200.0, 0.0, 0.0],
+        }),
+        None,
+    );
+
+    // Beat 5: Defeat Knuckle Dragger -> Counter(1) -> Eye recovery objective & dialog
+    b.node(
+        21,
+        "Glacial_OnKnuckleDraggerDefeated",
+        "Engine.SeqEvent_RemoteEvent",
+        KismetNodeKind::RemoteEvent {
+            event_name: "enemy_defeated:knuckle_dragger_ambush".to_string(),
+            once_only: false,
+        },
+        Some(22),
+    );
+    b.node(22, "Glacial_KnuckleDraggerCounter", "Engine.SeqAct_Counter", KismetNodeKind::Counter { target_count: 1, current: 0 }, Some(23));
+    b.node(
+        23,
+        "Glacial_EyeRecoveryDialog",
+        "WillowGame.WillowSeqAct_PlayDialog",
+        KismetNodeKind::EmitCommand(StoryKismetCommand::PlayDialog {
+            speaker: "Claptrap".to_string(),
+            line_key: "story_glacial_recover_eye".to_string(),
+            subtitle: "[Stand-in] Knuckle Dragger is down; retrieve Claptrap's optical unit.".to_string(),
+            portrait_hint: "claptrap".to_string(),
+            is_echo: true,
+        }),
+        Some(24),
+    );
+    b.node(
+        24,
+        "Glacial_MissionRecoverEye",
+        "WillowGame.WillowSeqAct_UpdateMission",
+        KismetNodeKind::EmitCommand(StoryKismetCommand::AdvanceMission {
+            mission_id: "my_first_gun".to_string(),
+            objective_id: "recover_claptrap_eye".to_string(),
+        }),
+        None,
+    );
+
+    // Beat 6: Recover Claptrap's eye -> unlock transition gate to Southern Shelf
+    b.node(
+        25,
+        "Glacial_OnEyeRecovered",
+        "Engine.SeqEvent_RemoteEvent",
+        KismetNodeKind::RemoteEvent {
+            event_name: "interact:claptrap_eye_pickup".to_string(),
+            once_only: true,
+        },
+        Some(26),
+    );
+    b.node(
+        26,
+        "Glacial_UnlockSouthernShelfGate",
+        "WillowGame.WillowSeqAct_UnlockDoor",
+        KismetNodeKind::EmitCommand(StoryKismetCommand::UnlockDoor {
+            tag: "southern_shelf_transition_gate".to_string(),
+        }),
+        Some(27),
+    );
+    b.node(
+        27,
+        "Glacial_OpenSouthernShelfGate",
+        "WillowGame.WillowSeqAct_SetDoorOpen",
+        KismetNodeKind::EmitCommand(StoryKismetCommand::SetDoorOpen {
+            tag: "southern_shelf_transition_gate".to_string(),
+            open: true,
+        }),
+        Some(28),
+    );
+    b.node(
+        28,
+        "Glacial_MissionToSouthernShelf",
+        "WillowGame.WillowSeqAct_UpdateMission",
+        KismetNodeKind::EmitCommand(StoryKismetCommand::AdvanceMission {
+            mission_id: "my_first_gun".to_string(),
+            objective_id: "travel_to_southern_shelf".to_string(),
+        }),
+        None,
+    );
+
+    b.finish()
+}
+
+/// Chapter 2 (`SouthernShelf_P` — Liar's Berg / Boom Bewm / Captain Flynt; **UNVERIFIED** host stand-in).
+fn build_southern_shelf_story_graph() -> MapKismetGraph {
+    let mut b = StandInBuilder::new("SouthernShelf_P");
+
+    // Beat 1: Arrival -> Liar's Berg discovery + Hammerlock intro mission
+    b.node(1, "Shelf_LevelLoaded", "Engine.SeqEvent_LevelLoaded", KismetNodeKind::LevelLoaded, Some(2));
+    b.node(
+        2,
+        "Shelf_WorldDiscovery",
+        "WillowGame.WillowSeqAct_Discovery",
+        KismetNodeKind::EmitCommand(StoryKismetCommand::ShowWorldDiscovery {
+            area_name: "Liar's Berg".to_string(),
+            is_first: true,
+        }),
+        Some(3),
+    );
+    b.node(
+        3,
+        "Shelf_HammerlockIntroDialog",
+        "WillowGame.WillowSeqAct_PlayDialog",
+        KismetNodeKind::EmitCommand(StoryKismetCommand::PlayDialog {
+            speaker: "Sir Hammerlock".to_string(),
+            line_key: "story_shelf_hammerlock_intro".to_string(),
+            subtitle: "[Stand-in] Sir Hammerlock requests help clearing raiders from Liar's Berg.".to_string(),
+            portrait_hint: "hammerlock".to_string(),
+            is_echo: true,
+        }),
+        Some(4),
+    );
+    b.node(
+        4,
+        "Shelf_MissionReachBerg",
+        "WillowGame.WillowSeqAct_UpdateMission",
+        KismetNodeKind::EmitCommand(StoryKismetCommand::AdvanceMission {
+            mission_id: "cleaning_up_the_berg".to_string(),
+            objective_id: "clear_liars_berg".to_string(),
+        }),
+        None,
+    );
+
+    // Beat 2: Enter Liar's Berg -> spawn raider wave
+    b.trigger(5, "Shelf_TouchLiarsBerg", "liars_berg_town_gate", [2400.0, -300.0, 0.0], [500.0, 500.0, 300.0], true, Some(6));
+    b.node(
+        6,
+        "Shelf_SpawnBergRaiders",
+        "WillowGame.WillowSeqAct_SpawnWave",
+        KismetNodeKind::EmitCommand(StoryKismetCommand::SpawnEncounterWave {
+            wave_tag: "liars_berg_raiders".to_string(),
+            enemy_kind: "MarauderRanged".to_string(),
+            count: 3,
+            origin: [2400.0, -300.0, 0.0],
+        }),
+        None,
+    );
+
+    // Beat 3: Defeat 3 raiders -> Hammerlock objective to disable electric fence fuse box
+    b.node(
+        7,
+        "Shelf_OnBergRaiderDefeated",
+        "Engine.SeqEvent_RemoteEvent",
+        KismetNodeKind::RemoteEvent {
+            event_name: "enemy_defeated:liars_berg_raiders".to_string(),
+            once_only: false,
+        },
+        Some(8),
+    );
+    b.node(8, "Shelf_BergRaiderCounter", "Engine.SeqAct_Counter", KismetNodeKind::Counter { target_count: 3, current: 0 }, Some(9));
+    b.node(
+        9,
+        "Shelf_MissionDisableFence",
+        "WillowGame.WillowSeqAct_UpdateMission",
+        KismetNodeKind::EmitCommand(StoryKismetCommand::AdvanceMission {
+            mission_id: "best_minion_ever".to_string(),
+            objective_id: "disable_electric_fence".to_string(),
+        }),
+        None,
+    );
+
+    // Beat 4: Electric fence fuse box -> unlock & open electric fence gate -> proceed to Boom Bewm
+    b.node(
+        10,
+        "Shelf_OnFuseBoxDisabled",
+        "Engine.SeqEvent_RemoteEvent",
+        KismetNodeKind::RemoteEvent {
+            event_name: "interact:southern_shelf_fuse_box".to_string(),
+            once_only: true,
+        },
+        Some(11),
+    );
+    b.node(
+        11,
+        "Shelf_UnlockElectricFence",
+        "WillowGame.WillowSeqAct_UnlockDoor",
+        KismetNodeKind::EmitCommand(StoryKismetCommand::UnlockDoor {
+            tag: "electric_fence_gate".to_string(),
+        }),
+        Some(12),
+    );
+    b.node(
+        12,
+        "Shelf_OpenElectricFence",
+        "WillowGame.WillowSeqAct_SetDoorOpen",
+        KismetNodeKind::EmitCommand(StoryKismetCommand::SetDoorOpen {
+            tag: "electric_fence_gate".to_string(),
+            open: true,
+        }),
+        Some(13),
+    );
+    b.node(
+        13,
+        "Shelf_MissionBoomBewm",
+        "WillowGame.WillowSeqAct_UpdateMission",
+        KismetNodeKind::EmitCommand(StoryKismetCommand::AdvanceMission {
+            mission_id: "best_minion_ever".to_string(),
+            objective_id: "defeat_boom_bewm".to_string(),
+        }),
+        None,
+    );
+
+    // Beat 5: Boom Bewm courtyard trigger -> boss intro -> spawn Boom Bewm
+    b.trigger(14, "Shelf_TouchBoomBewmCourtyard", "boom_bewm_courtyard", [4800.0, -200.0, 0.0], [550.0, 550.0, 300.0], true, Some(15));
+    b.node(
+        15,
+        "Shelf_BossIntroBoomBewm",
+        "WillowGame.WillowSeqAct_BossIntro",
+        KismetNodeKind::EmitCommand(StoryKismetCommand::ShowBossIntro {
+            boss_name: "Boom Bewm".to_string(),
+            subtitle_tag: "bandit_artillery_standin".to_string(),
+        }),
+        Some(16),
+    );
+    b.node(
+        16,
+        "Shelf_SpawnBoomBewm",
+        "WillowGame.WillowSeqAct_SpawnWave",
+        KismetNodeKind::EmitCommand(StoryKismetCommand::SpawnEncounterWave {
+            wave_tag: "boom_bewm_encounter".to_string(),
+            enemy_kind: "BossBoomBewm".to_string(),
+            count: 1,
+            origin: [4800.0, -200.0, 0.0],
+        }),
+        None,
+    );
+
+    // Beat 6: Defeat Boom Bewm -> unlock Flynt ship gate
+    b.node(
+        17,
+        "Shelf_OnBoomBewmDefeated",
+        "Engine.SeqEvent_RemoteEvent",
+        KismetNodeKind::RemoteEvent {
+            event_name: "enemy_defeated:boom_bewm_encounter".to_string(),
+            once_only: false,
+        },
+        Some(18),
+    );
+    b.node(18, "Shelf_BoomBewmCounter", "Engine.SeqAct_Counter", KismetNodeKind::Counter { target_count: 1, current: 0 }, Some(19));
+    b.node(
+        19,
+        "Shelf_UnlockFlyntGate",
+        "WillowGame.WillowSeqAct_UnlockDoor",
+        KismetNodeKind::EmitCommand(StoryKismetCommand::UnlockDoor {
+            tag: "flynt_ship_gate".to_string(),
+        }),
+        Some(20),
+    );
+    b.node(
+        20,
+        "Shelf_OpenFlyntGate",
+        "WillowGame.WillowSeqAct_SetDoorOpen",
+        KismetNodeKind::EmitCommand(StoryKismetCommand::SetDoorOpen {
+            tag: "flynt_ship_gate".to_string(),
+            open: true,
+        }),
+        Some(21),
+    );
+    b.node(
+        21,
+        "Shelf_MissionBoardShip",
+        "WillowGame.WillowSeqAct_UpdateMission",
+        KismetNodeKind::EmitCommand(StoryKismetCommand::AdvanceMission {
+            mission_id: "best_minion_ever".to_string(),
+            objective_id: "ride_flynt_ship_lift".to_string(),
+        }),
+        None,
+    );
+
+    // Beat 7: Captain Flynt ship lift pad -> Matinee vertical lift -> Captain Flynt intro & spawn
+    b.trigger(22, "Shelf_TouchFlyntLift", "flynt_ship_lift_pad", [6200.0, 150.0, 0.0], [300.0, 300.0, 200.0], true, Some(23));
+    b.matinee(
+        23,
+        "Shelf_FlyntShipLiftMatinee",
+        "matinee_flynt_ship_lift",
+        "flynt_ship_lift",
+        vec![
+            MatineeKeyframe::new(0.0, [6200.0, 150.0, 0.0], 0.0),
+            MatineeKeyframe::new(3.0, [6200.0, 150.0, 720.0], 0.0),
+        ],
+        3.0,
+        Some(24),
+    );
+    b.node(
+        24,
+        "Shelf_BossIntroCaptainFlynt",
+        "WillowGame.WillowSeqAct_BossIntro",
+        KismetNodeKind::EmitCommand(StoryKismetCommand::ShowBossIntro {
+            boss_name: "Captain Flynt".to_string(),
+            subtitle_tag: "bandit_captain_standin".to_string(),
+        }),
+        Some(25),
+    );
+    b.node(
+        25,
+        "Shelf_SpawnCaptainFlynt",
+        "WillowGame.WillowSeqAct_SpawnWave",
+        KismetNodeKind::EmitCommand(StoryKismetCommand::SpawnEncounterWave {
+            wave_tag: "captain_flynt_encounter".to_string(),
+            enemy_kind: "BossCaptainFlynt".to_string(),
+            count: 1,
+            origin: [6400.0, 150.0, 720.0],
+        }),
+        Some(26),
+    );
+    b.node(
+        26,
+        "Shelf_MissionDefeatFlynt",
+        "WillowGame.WillowSeqAct_UpdateMission",
+        KismetNodeKind::EmitCommand(StoryKismetCommand::AdvanceMission {
+            mission_id: "best_minion_ever".to_string(),
+            objective_id: "defeat_captain_flynt".to_string(),
+        }),
+        None,
+    );
+
+    b.finish()
+}
+
+/// Chapter 3 (`Ice_P` — Three Horns Divide -> Catch-A-Ride -> Reiss power core -> Sanctuary gate;
+/// **UNVERIFIED** host stand-in).
+fn build_three_horns_divide_story_graph() -> MapKismetGraph {
+    let mut b = StandInBuilder::new("Ice_P");
+
+    // Beat 1: Map load -> Three Horns discovery + Road to Sanctuary mission
+    b.node(1, "Ice_LevelLoaded", "Engine.SeqEvent_LevelLoaded", KismetNodeKind::LevelLoaded, Some(2));
+    b.node(
+        2,
+        "Ice_WorldDiscovery",
+        "WillowGame.WillowSeqAct_Discovery",
+        KismetNodeKind::EmitCommand(StoryKismetCommand::ShowWorldDiscovery {
+            area_name: "Three Horns - Divide".to_string(),
+            is_first: true,
+        }),
+        Some(3),
+    );
+    b.node(
+        3,
+        "Ice_MissionRoadToSanctuary",
+        "WillowGame.WillowSeqAct_UpdateMission",
+        KismetNodeKind::EmitCommand(StoryKismetCommand::AdvanceMission {
+            mission_id: "the_road_to_sanctuary".to_string(),
+            objective_id: "reach_catch_a_ride".to_string(),
+        }),
+        None,
+    );
+
+    // Beat 2: Catch-A-Ride station trigger -> Scooter ECHO + unlock console
+    b.trigger(4, "Ice_TouchCatchARide", "catch_a_ride_station", [1000.0, 150.0, 0.0], [400.0, 400.0, 250.0], true, Some(5));
+    b.node(
+        5,
+        "Ice_ScooterDialog",
+        "WillowGame.WillowSeqAct_PlayDialog",
+        KismetNodeKind::EmitCommand(StoryKismetCommand::PlayDialog {
+            speaker: "Scooter".to_string(),
+            line_key: "story_ice_catch_a_ride".to_string(),
+            subtitle: "[Stand-in] Scooter notes the Catch-A-Ride station needs a power core.".to_string(),
+            portrait_hint: "scooter".to_string(),
+            is_echo: true,
+        }),
+        Some(6),
+    );
+    b.node(
+        6,
+        "Ice_UnlockCatchARide",
+        "WillowGame.WillowSeqAct_UnlockDoor",
+        KismetNodeKind::EmitCommand(StoryKismetCommand::UnlockDoor {
+            tag: "catch_a_ride_console".to_string(),
+        }),
+        Some(7),
+    );
+    b.node(
+        7,
+        "Ice_MissionFindPowerCore",
+        "WillowGame.WillowSeqAct_UpdateMission",
+        KismetNodeKind::EmitCommand(StoryKismetCommand::AdvanceMission {
+            mission_id: "the_road_to_sanctuary".to_string(),
+            objective_id: "locate_reiss_power_core".to_string(),
+        }),
+        None,
+    );
+
+    // Beat 3: Reiss ambush -> clear 2 bandits -> collect power core
+    b.trigger(8, "Ice_TouchReissSite", "reiss_ambush_site", [2300.0, -400.0, 0.0], [450.0, 450.0, 250.0], true, Some(9));
+    b.node(
+        9,
+        "Ice_SpawnReissBandits",
+        "WillowGame.WillowSeqAct_SpawnWave",
+        KismetNodeKind::EmitCommand(StoryKismetCommand::SpawnEncounterWave {
+            wave_tag: "reiss_bandits".to_string(),
+            enemy_kind: "PsychoMelee".to_string(),
+            count: 2,
+            origin: [2300.0, -400.0, 0.0],
+        }),
+        None,
+    );
+    b.node(
+        10,
+        "Ice_OnReissBanditDefeated",
+        "Engine.SeqEvent_RemoteEvent",
+        KismetNodeKind::RemoteEvent {
+            event_name: "enemy_defeated:reiss_bandits".to_string(),
+            once_only: false,
+        },
+        Some(11),
+    );
+    b.node(11, "Ice_ReissBanditCounter", "Engine.SeqAct_Counter", KismetNodeKind::Counter { target_count: 2, current: 0 }, Some(12));
+    b.node(
+        12,
+        "Ice_MissionCollectPowerCore",
+        "WillowGame.WillowSeqAct_UpdateMission",
+        KismetNodeKind::EmitCommand(StoryKismetCommand::AdvanceMission {
+            mission_id: "the_road_to_sanctuary".to_string(),
+            objective_id: "collect_reiss_power_core".to_string(),
+        }),
+        None,
+    );
+
+    // Beat 4: Install power core at Sanctuary gate -> unlock, open & animate gate
+    b.node(
+        13,
+        "Ice_OnPowerCoreInstalled",
+        "Engine.SeqEvent_RemoteEvent",
+        KismetNodeKind::RemoteEvent {
+            event_name: "interact:sanctuary_gate_power_socket".to_string(),
+            once_only: true,
+        },
+        Some(14),
+    );
+    b.node(
+        14,
+        "Ice_UnlockSanctuaryGate",
+        "WillowGame.WillowSeqAct_UnlockDoor",
+        KismetNodeKind::EmitCommand(StoryKismetCommand::UnlockDoor {
+            tag: "sanctuary_main_gate".to_string(),
+        }),
+        Some(15),
+    );
+    b.node(
+        15,
+        "Ice_OpenSanctuaryGate",
+        "WillowGame.WillowSeqAct_SetDoorOpen",
+        KismetNodeKind::EmitCommand(StoryKismetCommand::SetDoorOpen {
+            tag: "sanctuary_main_gate".to_string(),
+            open: true,
+        }),
+        Some(16),
+    );
+    b.matinee(
+        16,
+        "Ice_SanctuaryGateLiftMatinee",
+        "matinee_sanctuary_gate",
+        "sanctuary_main_gate",
+        vec![
+            MatineeKeyframe::new(0.0, [3800.0, 250.0, 0.0], 0.0),
+            MatineeKeyframe::new(2.5, [3800.0, 250.0, 420.0], 0.0),
+        ],
+        2.5,
+        Some(17),
+    );
+    b.node(
+        17,
+        "Ice_MissionEnterSanctuary",
+        "WillowGame.WillowSeqAct_UpdateMission",
+        KismetNodeKind::EmitCommand(StoryKismetCommand::AdvanceMission {
+            mission_id: "the_road_to_sanctuary".to_string(),
+            objective_id: "enter_sanctuary".to_string(),
+        }),
+        None,
+    );
+
+    b.finish()
+}
+
+// ------------------------------------------------------------------------------------------------
+// Unit & Local-Install Tests
+// ------------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ow_package::testkit::{Export, PackageBuilder, ints};
+
+    #[test]
+    fn level_loaded_delay_gate_counter_and_matinee_pipeline() {
+        // Synthetic graph exercising:
+        //   1: LevelLoaded -> 2: Delay(1.0s) -> 3: Gate(initially closed, auto_close=false)
+        //   4: RemoteEvent("open_gate") -> 3 (input Open)
+        //   5: RemoteEvent("close_gate") -> 3 (input Close)
+        //   6: RemoteEvent("toggle_gate") -> 3 (input Toggle)
+        //   7: RemoteEvent("pulse_gate") -> 3 (input In)
+        //   3 (Out) -> 8: Counter(target=2) -> 9: MatineeInterp(duration=2.0s, 350deg -> 10deg) -> 10: UnlockDoor
+        let graph = MapKismetGraph {
+            map_stem: "SynthTest_P".to_string(),
+            nodes: vec![
+                KismetNode::new(1, "LevelLoaded", "Engine.SeqEvent_LevelLoaded", KismetNodeKind::LevelLoaded)
+                    .with_outputs(vec![KismetOutputEdge::to(2)]),
+                KismetNode::new(
+                    2,
+                    "IntroDelay",
+                    "Engine.SeqAct_Delay",
+                    KismetNodeKind::Delay { duration_sec: 1.0 },
+                )
+                .with_outputs(vec![KismetOutputEdge::to_input(3, GATE_INPUT_IN)]),
+                KismetNode::new(
+                    3,
+                    "MainGate",
+                    "Engine.SeqAct_Gate",
+                    KismetNodeKind::Gate {
+                        open: false,
+                        auto_close: false,
+                    },
+                )
+                .with_outputs(vec![KismetOutputEdge::to(8)]),
+                KismetNode::new(
+                    4,
+                    "OpenEv",
+                    "Engine.SeqEvent_RemoteEvent",
+                    KismetNodeKind::RemoteEvent {
+                        event_name: "open_gate".to_string(),
+                        once_only: false,
+                    },
+                )
+                .with_outputs(vec![KismetOutputEdge::to_input(3, GATE_INPUT_OPEN)]),
+                KismetNode::new(
+                    5,
+                    "CloseEv",
+                    "Engine.SeqEvent_RemoteEvent",
+                    KismetNodeKind::RemoteEvent {
+                        event_name: "close_gate".to_string(),
+                        once_only: false,
+                    },
+                )
+                .with_outputs(vec![KismetOutputEdge::to_input(3, GATE_INPUT_CLOSE)]),
+                KismetNode::new(
+                    6,
+                    "ToggleEv",
+                    "Engine.SeqEvent_RemoteEvent",
+                    KismetNodeKind::RemoteEvent {
+                        event_name: "toggle_gate".to_string(),
+                        once_only: false,
+                    },
+                )
+                .with_outputs(vec![KismetOutputEdge::to_input(3, GATE_INPUT_TOGGLE)]),
+                KismetNode::new(
+                    7,
+                    "PulseEv",
+                    "Engine.SeqEvent_RemoteEvent",
+                    KismetNodeKind::RemoteEvent {
+                        event_name: "pulse_gate".to_string(),
+                        once_only: false,
+                    },
+                )
+                .with_outputs(vec![KismetOutputEdge::to_input(3, GATE_INPUT_IN)]),
+                KismetNode::new(
+                    8,
+                    "WaveCounter",
+                    "Engine.SeqAct_Counter",
+                    KismetNodeKind::Counter {
+                        target_count: 2,
+                        current: 0,
+                    },
+                )
+                .with_outputs(vec![KismetOutputEdge::to(9)]),
+                KismetNode::new(
+                    9,
+                    "LiftMatinee",
+                    "Engine.SeqAct_Interp",
+                    KismetNodeKind::MatineeInterp {
+                        track_id: "track_lift".to_string(),
+                        actor_tag: "test_lift".to_string(),
+                        keyframes: vec![
+                            MatineeKeyframe::new(0.0, [0.0, 0.0, 0.0], 350.0),
+                            MatineeKeyframe::new(2.0, [100.0, 200.0, 400.0], 10.0),
+                        ],
+                        duration_sec: 2.0,
+                    },
+                )
+                .with_outputs(vec![KismetOutputEdge::to(10)]),
+                KismetNode::new(
+                    10,
+                    "UnlockExit",
+                    "WillowGame.WillowSeqAct_UnlockDoor",
+                    KismetNodeKind::EmitCommand(StoryKismetCommand::UnlockDoor {
+                        tag: "exit_door".to_string(),
+                    }),
+                ),
+            ],
+            triggers: Vec::new(),
+            matinee_tracks: Vec::new(),
+            is_stand_in: true,
+            truncated: false,
+        };
+
+        let mut runner = StoryKismetRunner::new(graph);
+
+        // Tick 1: LevelLoaded arms Delay(1.0s), Gate starts closed.
+        assert!(runner.step(0.0, [0.0, 0.0, 0.0], &[]).is_empty());
+        assert_eq!(runner.is_gate_open(3), Some(false));
+
+        // Tick 2 (dt=0.5): Delay halfway; Open gate now so Delay completion passes through.
+        assert!(
+            runner
+                .step(0.5, [0.0, 0.0, 0.0], &[StoryKismetSignal::RemoteEvent("open_gate".to_string())])
+                .is_empty()
+        );
+        assert_eq!(runner.is_gate_open(3), Some(true));
+
+        // Tick 3 (dt=0.5): Delay finishes -> passes open Gate -> Counter becomes 1 (not yet 2).
+        assert!(runner.step(0.5, [0.0, 0.0, 0.0], &[]).is_empty());
+        assert_eq!(runner.counter_value(8), Some(1));
+
+        // Close gate and pulse -> blocked (Counter remains 1).
+        assert!(
+            runner
+                .step(
+                    0.1,
+                    [0.0, 0.0, 0.0],
+                    &[
+                        StoryKismetSignal::RemoteEvent("close_gate".to_string()),
+                        StoryKismetSignal::RemoteEvent("pulse_gate".to_string()),
+                    ],
+                )
+                .is_empty()
+        );
+        assert_eq!(runner.is_gate_open(3), Some(false));
+        assert_eq!(runner.counter_value(8), Some(1));
+
+        // Toggle gate open and pulse -> Counter reaches 2 -> Matinee starts and emits t=0 pose!
+        let start_cmds = runner.step(
+            0.1,
+            [0.0, 0.0, 0.0],
+            &[
+                StoryKismetSignal::RemoteEvent("toggle_gate".to_string()),
+                StoryKismetSignal::RemoteEvent("pulse_gate".to_string()),
+            ],
+        );
+        assert_eq!(runner.is_gate_open(3), Some(true));
+        assert_eq!(runner.counter_value(8), Some(2));
+        assert!(runner.is_matinee_active(9));
+        assert_eq!(
+            start_cmds,
+            vec![StoryKismetCommand::MoveStoryActor {
+                actor_tag: "test_lift".to_string(),
+                pos: [0.0, 0.0, 0.0],
+                yaw_deg: 350.0,
+            }]
+        );
+
+        // Advance Matinee halfway (dt=1.0 -> t=1.0): pos=[50, 100, 200], shortest-arc yaw 350->10 = 0 deg!
+        let mid_cmds = runner.step(1.0, [0.0, 0.0, 0.0], &[]);
+        assert!(runner.is_matinee_active(9));
+        assert_eq!(mid_cmds.len(), 1);
+        match &mid_cmds[0] {
+            StoryKismetCommand::MoveStoryActor {
+                actor_tag,
+                pos,
+                yaw_deg,
+            } => {
+                assert_eq!(actor_tag, "test_lift");
+                assert!((pos[0] - 50.0).abs() < 1e-4);
+                assert!((pos[1] - 100.0).abs() < 1e-4);
+                assert!((pos[2] - 200.0).abs() < 1e-4);
+                assert!(yaw_deg.abs() < 1e-4 || (360.0 - yaw_deg).abs() < 1e-4, "yaw={yaw_deg}");
+            }
+            other => panic!("expected MoveStoryActor, got {other:?}"),
+        }
+
+        // Advance Matinee to completion (dt=1.0 -> t=2.0): emits end pose AND fires UnlockDoor("exit_door").
+        let end_cmds = runner.step(1.0, [0.0, 0.0, 0.0], &[]);
+        assert!(!runner.is_matinee_active(9));
+        assert_eq!(
+            end_cmds,
+            vec![
+                StoryKismetCommand::MoveStoryActor {
+                    actor_tag: "test_lift".to_string(),
+                    pos: [100.0, 200.0, 400.0],
+                    yaw_deg: 10.0,
+                },
+                StoryKismetCommand::UnlockDoor {
+                    tag: "exit_door".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn trigger_volume_once_only_reentry_and_nan_inf_rejection() {
+        let graph = MapKismetGraph {
+            map_stem: "TriggerTest_P".to_string(),
+            nodes: vec![
+                KismetNode::new(
+                    1,
+                    "OnceTrigger",
+                    "Engine.SeqEvent_Touch",
+                    KismetNodeKind::TriggerVolumeTouch {
+                        volume_id: "vol_once".to_string(),
+                        center: [100.0, 0.0, 0.0],
+                        half_extents: [50.0, 50.0, 50.0],
+                        once_only: true,
+                    },
+                )
+                .with_outputs(vec![KismetOutputEdge::to(2)]),
+                KismetNode::new(
+                    2,
+                    "OnceAction",
+                    "WillowGame.WillowSeqAct_Discovery",
+                    KismetNodeKind::EmitCommand(StoryKismetCommand::ShowWorldDiscovery {
+                        area_name: "Zone Once".to_string(),
+                        is_first: true,
+                    }),
+                ),
+                KismetNode::new(
+                    3,
+                    "RepeatTrigger",
+                    "Engine.SeqEvent_Touch",
+                    KismetNodeKind::TriggerVolumeTouch {
+                        volume_id: "vol_repeat".to_string(),
+                        center: [500.0, 0.0, 0.0],
+                        half_extents: [50.0, 50.0, 50.0],
+                        once_only: false,
+                    },
+                )
+                .with_outputs(vec![KismetOutputEdge::to(4)]),
+                KismetNode::new(
+                    4,
+                    "RepeatAction",
+                    "WillowGame.WillowSeqAct_UnlockDoor",
+                    KismetNodeKind::EmitCommand(StoryKismetCommand::UnlockDoor {
+                        tag: "repeat_gate".to_string(),
+                    }),
+                ),
+            ],
+            triggers: Vec::new(),
+            matinee_tracks: Vec::new(),
+            is_stand_in: true,
+            truncated: false,
+        };
+
+        let mut runner = StoryKismetRunner::new(graph);
+
+        // NaN and Inf player positions must never trigger volumes or panic.
+        assert!(runner.step(0.016, [f32::NAN, 0.0, 0.0], &[]).is_empty());
+        assert!(runner.step(0.016, [100.0, f32::INFINITY, 0.0], &[]).is_empty());
+        assert!(runner.step(0.016, [100.0, 0.0, f32::NEG_INFINITY], &[]).is_empty());
+        assert!(runner.step(f32::NAN, [0.0, 0.0, 0.0], &[]).is_empty());
+
+        // Enter once_only volume -> fires once.
+        let cmds = runner.step(0.016, [100.0, 0.0, 0.0], &[]);
+        assert_eq!(
+            cmds,
+            vec![StoryKismetCommand::ShowWorldDiscovery {
+                area_name: "Zone Once".to_string(),
+                is_first: true,
+            }]
+        );
+
+        // Staying inside, leaving, and re-entering must NOT fire once_only again.
+        assert!(runner.step(0.016, [110.0, 0.0, 0.0], &[]).is_empty());
+        assert!(runner.step(0.016, [0.0, 0.0, 0.0], &[]).is_empty());
+        assert!(runner.step(0.016, [100.0, 0.0, 0.0], &[]).is_empty());
+
+        // Repeatable trigger fires on entry, not while staying inside, and fires again after exit+reentry.
+        assert_eq!(
+            runner.step(0.016, [500.0, 0.0, 0.0], &[]),
+            vec![StoryKismetCommand::UnlockDoor {
+                tag: "repeat_gate".to_string(),
+            }]
+        );
+        assert!(runner.step(0.016, [510.0, 0.0, 0.0], &[]).is_empty());
+        assert!(runner.step(0.016, [0.0, 0.0, 0.0], &[]).is_empty());
+        assert_eq!(
+            runner.step(0.016, [500.0, 0.0, 0.0], &[]),
+            vec![StoryKismetCommand::UnlockDoor {
+                tag: "repeat_gate".to_string(),
+            }]
+        );
+    }
+
+    #[test]
+    fn cyclic_kismet_graph_terminates_cleanly_at_step_budget() {
+        // 1 (LevelLoaded) -> 2 (PassThrough) -> 3 (PassThrough) -> 2 (cycle!)
+        let graph = MapKismetGraph {
+            map_stem: "CycleTest_P".to_string(),
+            nodes: vec![
+                KismetNode::new(1, "Start", "Engine.SeqEvent_LevelLoaded", KismetNodeKind::LevelLoaded)
+                    .with_outputs(vec![KismetOutputEdge::to(2)]),
+                KismetNode::new(2, "LoopA", "Engine.Sequence", KismetNodeKind::PassThrough)
+                    .with_outputs(vec![KismetOutputEdge::to(3)]),
+                KismetNode::new(3, "LoopB", "Engine.Sequence", KismetNodeKind::PassThrough)
+                    .with_outputs(vec![KismetOutputEdge::to(2)]),
+            ],
+            triggers: Vec::new(),
+            matinee_tracks: Vec::new(),
+            is_stand_in: true,
+            truncated: false,
+        };
+
+        let mut runner = StoryKismetRunner::new(graph);
+        let cmds = runner.step(0.016, [0.0, 0.0, 0.0], &[]);
+        assert!(cmds.is_empty());
+        assert_eq!(runner.total_steps_executed(), MAX_KISMET_STEPS_PER_TICK as u64);
+        assert_eq!(runner.step_budget_exceeded_count(), 1);
+    }
+
+    #[test]
+    fn chapter_1_glacial_intro_story_beats_progress_in_exact_order() {
+        let mut runner = StoryKismetRunner::for_early_game_map("GlacialIntro_P");
+        assert!(runner.graph().is_stand_in);
+        assert_eq!(runner.graph().map_stem, "Glacial_P");
+
+        // Beat 1a (map load): WorldDiscovery -> Claptrap wake-up dialog -> AdvanceMission("follow_claptrap_bootup")
+        let b1 = runner.step(0.0, [0.0, 0.0, 0.0], &[]);
+        assert_eq!(b1.len(), 3);
+        assert_eq!(
+            b1[0],
+            StoryKismetCommand::ShowWorldDiscovery {
+                area_name: "Windshear Waste".to_string(),
+                is_first: true,
+            }
+        );
+        assert!(matches!(
+            &b1[1],
+            StoryKismetCommand::PlayDialog { speaker, line_key, is_echo: false, .. }
+            if speaker == "Claptrap" && line_key == "story_glacial_wakeup"
+        ));
+        assert_eq!(
+            b1[2],
+            StoryKismetCommand::AdvanceMission {
+                mission_id: "my_first_gun".to_string(),
+                objective_id: "follow_claptrap_bootup".to_string(),
+            }
+        );
+
+        // Beat 1b (after 1.5s delay): TriggerHudBootup -> HUD online dialog -> Claptrap escort Matinee t=0
+        let b2 = runner.step(1.5, [0.0, 0.0, 0.0], &[]);
+        assert_eq!(b2.len(), 3);
+        assert_eq!(b2[0], StoryKismetCommand::TriggerHudBootup);
+        assert!(matches!(
+            &b2[1],
+            StoryKismetCommand::PlayDialog { line_key, is_echo: true, .. }
+            if line_key == "story_glacial_hud_online"
+        ));
+        assert!(matches!(
+            &b2[2],
+            StoryKismetCommand::MoveStoryActor { actor_tag, pos, .. }
+            if actor_tag == "claptrap_escort" && *pos == [200.0, 0.0, 0.0]
+        ));
+
+        // Beat 2: Enter Claptrap's Place trigger -> unlock pistol cabinet + mission update
+        let b3 = runner.step(2.0, [1600.0, 0.0, 0.0], &[]);
+        assert!(b3.iter().any(|c| matches!(
+            c,
+            StoryKismetCommand::MoveStoryActor { actor_tag, .. } if actor_tag == "claptrap_escort"
+        )));
+        let non_move_b3: Vec<_> = b3
+            .into_iter()
+            .filter(|c| !matches!(c, StoryKismetCommand::MoveStoryActor { .. }))
+            .collect();
+        assert_eq!(
+            non_move_b3,
+            vec![
+                StoryKismetCommand::UnlockDoor {
+                    tag: "claptrap_pistol_cabinet".to_string(),
+                },
+                StoryKismetCommand::AdvanceMission {
+                    mission_id: "my_first_gun".to_string(),
+                    objective_id: "loot_pistol_cabinet".to_string(),
+                },
+            ]
+        );
+
+        // Beat 3: Activate pistol cabinet -> open cabinet -> unlock & open exit gate -> mission advance -> escort move
+        let b4 = runner.step(
+            2.0,
+            [1600.0, 0.0, 0.0],
+            &[StoryKismetSignal::InteractableActivated {
+                tag: "claptrap_pistol_cabinet".to_string(),
+            }],
+        );
+        let non_move_b4: Vec<_> = b4
+            .into_iter()
+            .filter(|c| !matches!(c, StoryKismetCommand::MoveStoryActor { .. }))
+            .collect();
+        assert_eq!(
+            non_move_b4,
+            vec![
+                StoryKismetCommand::SetDoorOpen {
+                    tag: "claptrap_pistol_cabinet".to_string(),
+                    open: true,
+                },
+                StoryKismetCommand::UnlockDoor {
+                    tag: "windshear_exit_gate".to_string(),
+                },
+                StoryKismetCommand::SetDoorOpen {
+                    tag: "windshear_exit_gate".to_string(),
+                    open: true,
+                },
+                StoryKismetCommand::AdvanceMission {
+                    mission_id: "my_first_gun".to_string(),
+                    objective_id: "confront_knuckle_dragger".to_string(),
+                },
+            ]
+        );
+
+        // Beat 4: Enter Knuckle Dragger arena -> BossIntro + SpawnEncounterWave
+        let b5 = runner.step(2.0, [4200.0, 0.0, 0.0], &[]);
+        let non_move_b5: Vec<_> = b5
+            .into_iter()
+            .filter(|c| !matches!(c, StoryKismetCommand::MoveStoryActor { .. }))
+            .collect();
+        assert_eq!(
+            non_move_b5,
+            vec![
+                StoryKismetCommand::ShowBossIntro {
+                    boss_name: "Knuckle Dragger".to_string(),
+                    subtitle_tag: "bullymong_alpha_standin".to_string(),
+                },
+                StoryKismetCommand::SpawnEncounterWave {
+                    wave_tag: "knuckle_dragger_ambush".to_string(),
+                    enemy_kind: "BossKnuckleDragger".to_string(),
+                    count: 1,
+                    origin: [4200.0, 0.0, 0.0],
+                },
+            ]
+        );
+
+        // Beat 5: Defeat Knuckle Dragger -> eye recovery dialog + mission advance
+        let b6 = runner.step(
+            0.1,
+            [4200.0, 0.0, 0.0],
+            &[StoryKismetSignal::EnemyDefeated {
+                wave_tag: "knuckle_dragger_ambush".to_string(),
+            }],
+        );
+        assert_eq!(b6.len(), 2);
+        assert!(matches!(
+            &b6[0],
+            StoryKismetCommand::PlayDialog { line_key, .. } if line_key == "story_glacial_recover_eye"
+        ));
+        assert_eq!(
+            b6[1],
+            StoryKismetCommand::AdvanceMission {
+                mission_id: "my_first_gun".to_string(),
+                objective_id: "recover_claptrap_eye".to_string(),
+            }
+        );
+
+        // Beat 6: Recover Claptrap's eye -> unlock & open Southern Shelf transition gate
+        let b7 = runner.step(
+            0.1,
+            [4200.0, 0.0, 0.0],
+            &[StoryKismetSignal::InteractableActivated {
+                tag: "claptrap_eye_pickup".to_string(),
+            }],
+        );
+        assert_eq!(
+            b7,
+            vec![
+                StoryKismetCommand::UnlockDoor {
+                    tag: "southern_shelf_transition_gate".to_string(),
+                },
+                StoryKismetCommand::SetDoorOpen {
+                    tag: "southern_shelf_transition_gate".to_string(),
+                    open: true,
+                },
+                StoryKismetCommand::AdvanceMission {
+                    mission_id: "my_first_gun".to_string(),
+                    objective_id: "travel_to_southern_shelf".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn chapter_2_southern_shelf_story_beats_progress_in_exact_order() {
+        let mut runner = StoryKismetRunner::for_early_game_map("SouthernShelf_P");
+
+        // Beat 1: Liar's Berg discovery -> Hammerlock dialog -> mission start
+        let b1 = runner.step(0.0, [0.0, 0.0, 0.0], &[]);
+        assert_eq!(b1.len(), 3);
+        assert_eq!(
+            b1[0],
+            StoryKismetCommand::ShowWorldDiscovery {
+                area_name: "Liar's Berg".to_string(),
+                is_first: true,
+            }
+        );
+        assert!(matches!(
+            &b1[1],
+            StoryKismetCommand::PlayDialog { speaker, .. } if speaker == "Sir Hammerlock"
+        ));
+        assert_eq!(
+            b1[2],
+            StoryKismetCommand::AdvanceMission {
+                mission_id: "cleaning_up_the_berg".to_string(),
+                objective_id: "clear_liars_berg".to_string(),
+            }
+        );
+
+        // Beat 2: Enter Liar's Berg -> spawn 3 raiders
+        let b2 = runner.step(0.1, [2400.0, -300.0, 0.0], &[]);
+        assert_eq!(
+            b2,
+            vec![StoryKismetCommand::SpawnEncounterWave {
+                wave_tag: "liars_berg_raiders".to_string(),
+                enemy_kind: "MarauderRanged".to_string(),
+                count: 3,
+                origin: [2400.0, -300.0, 0.0],
+            }]
+        );
+
+        // Beat 3: Kill 2 raiders (not done yet), then 3rd completes wave -> disable electric fence objective
+        assert!(
+            runner
+                .step(
+                    0.1,
+                    [2400.0, -300.0, 0.0],
+                    &[
+                        StoryKismetSignal::EnemyDefeated {
+                            wave_tag: "liars_berg_raiders".to_string(),
+                        },
+                        StoryKismetSignal::EnemyDefeated {
+                            wave_tag: "liars_berg_raiders".to_string(),
+                        },
+                    ],
+                )
+                .is_empty()
+        );
+        let b3 = runner.step(
+            0.1,
+            [2400.0, -300.0, 0.0],
+            &[StoryKismetSignal::EnemyDefeated {
+                wave_tag: "liars_berg_raiders".to_string(),
+            }],
+        );
+        assert_eq!(
+            b3,
+            vec![StoryKismetCommand::AdvanceMission {
+                mission_id: "best_minion_ever".to_string(),
+                objective_id: "disable_electric_fence".to_string(),
+            }]
+        );
+
+        // Beat 4: Fuse box -> unlock & open electric fence gate
+        let b4 = runner.step(
+            0.1,
+            [2800.0, -250.0, 0.0],
+            &[StoryKismetSignal::InteractableActivated {
+                tag: "southern_shelf_fuse_box".to_string(),
+            }],
+        );
+        assert_eq!(
+            b4,
+            vec![
+                StoryKismetCommand::UnlockDoor {
+                    tag: "electric_fence_gate".to_string(),
+                },
+                StoryKismetCommand::SetDoorOpen {
+                    tag: "electric_fence_gate".to_string(),
+                    open: true,
+                },
+                StoryKismetCommand::AdvanceMission {
+                    mission_id: "best_minion_ever".to_string(),
+                    objective_id: "defeat_boom_bewm".to_string(),
+                },
+            ]
+        );
+
+        // Beat 5: Boom Bewm courtyard -> BossIntro + SpawnEncounterWave
+        let b5 = runner.step(0.1, [4800.0, -200.0, 0.0], &[]);
+        assert_eq!(
+            b5,
+            vec![
+                StoryKismetCommand::ShowBossIntro {
+                    boss_name: "Boom Bewm".to_string(),
+                    subtitle_tag: "bandit_artillery_standin".to_string(),
+                },
+                StoryKismetCommand::SpawnEncounterWave {
+                    wave_tag: "boom_bewm_encounter".to_string(),
+                    enemy_kind: "BossBoomBewm".to_string(),
+                    count: 1,
+                    origin: [4800.0, -200.0, 0.0],
+                },
+            ]
+        );
+
+        // Beat 6: Defeat Boom Bewm -> unlock & open Flynt ship gate
+        let b6 = runner.step(
+            0.1,
+            [4800.0, -200.0, 0.0],
+            &[StoryKismetSignal::EnemyDefeated {
+                wave_tag: "boom_bewm_encounter".to_string(),
+            }],
+        );
+        assert_eq!(
+            b6,
+            vec![
+                StoryKismetCommand::UnlockDoor {
+                    tag: "flynt_ship_gate".to_string(),
+                },
+                StoryKismetCommand::SetDoorOpen {
+                    tag: "flynt_ship_gate".to_string(),
+                    open: true,
+                },
+                StoryKismetCommand::AdvanceMission {
+                    mission_id: "best_minion_ever".to_string(),
+                    objective_id: "ride_flynt_ship_lift".to_string(),
+                },
+            ]
+        );
+
+        // Beat 7: Step onto Flynt ship lift -> Matinee ascends over 3.0s -> Captain Flynt intro & spawn
+        let b7_start = runner.step(0.1, [6200.0, 150.0, 0.0], &[]);
+        assert_eq!(
+            b7_start,
+            vec![StoryKismetCommand::MoveStoryActor {
+                actor_tag: "flynt_ship_lift".to_string(),
+                pos: [6200.0, 150.0, 0.0],
+                yaw_deg: 0.0,
+            }]
+        );
+        let b7_end = runner.step(3.0, [6200.0, 150.0, 0.0], &[]);
+        assert_eq!(
+            b7_end,
+            vec![
+                StoryKismetCommand::MoveStoryActor {
+                    actor_tag: "flynt_ship_lift".to_string(),
+                    pos: [6200.0, 150.0, 720.0],
+                    yaw_deg: 0.0,
+                },
+                StoryKismetCommand::ShowBossIntro {
+                    boss_name: "Captain Flynt".to_string(),
+                    subtitle_tag: "bandit_captain_standin".to_string(),
+                },
+                StoryKismetCommand::SpawnEncounterWave {
+                    wave_tag: "captain_flynt_encounter".to_string(),
+                    enemy_kind: "BossCaptainFlynt".to_string(),
+                    count: 1,
+                    origin: [6400.0, 150.0, 720.0],
+                },
+                StoryKismetCommand::AdvanceMission {
+                    mission_id: "best_minion_ever".to_string(),
+                    objective_id: "defeat_captain_flynt".to_string(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn chapter_3_three_horns_divide_story_graph_opens_sanctuary_gate() {
+        let mut runner = StoryKismetRunner::for_early_game_map("Ice_P");
+        let b1 = runner.step(0.0, [0.0, 0.0, 0.0], &[]);
+        assert!(matches!(
+            &b1[0],
+            StoryKismetCommand::ShowWorldDiscovery { area_name, is_first: true }
+            if area_name == "Three Horns - Divide"
+        ));
+        let b2 = runner.step(
+            0.1,
+            [1000.0, 150.0, 0.0],
+            &[StoryKismetSignal::InteractableActivated {
+                tag: "sanctuary_gate_power_socket".to_string(),
+            }],
+        );
+        assert!(b2.iter().any(|c| matches!(
+            c,
+            StoryKismetCommand::UnlockDoor { tag } if tag == "sanctuary_main_gate"
+        )));
+        let b3 = runner.step(2.5, [1000.0, 150.0, 0.0], &[]);
+        assert!(b3.iter().any(|c| matches!(
+            c,
+            StoryKismetCommand::AdvanceMission { objective_id, .. } if objective_id == "enter_sanctuary"
+        )));
+    }
+
+    #[test]
+    fn synthetic_package_extract_map_kismet_graph_decodes_ops_and_links() {
+        // Synthetic UPK with LevelLoaded -> Delay(Duration=2.5) -> Gate(bOpen=false, AutoCloseCount=1)
+        let mut b = PackageBuilder::new_empty();
+        let engine = b.add_import("Core", "Package", 0, "Engine");
+        let cls_loaded = b.add_import("Core", "Class", engine, "SeqEvent_LevelLoaded");
+        let cls_delay = b.add_import("Core", "Class", engine, "SeqAct_Delay");
+        let cls_gate = b.add_import("Core", "Class", engine, "SeqAct_Gate");
+
+        // Export 1 (Gate): bOpen=false, AutoCloseCount=1
+        let mut gate_payload = ints(&[0]);
+        gate_payload.extend(b.bool_tag("bOpen", false));
+        gate_payload.extend(b.int_tag("AutoCloseCount", 1));
+        gate_payload.extend(b.none());
+
+        let gate_ref = b.add_export_with(Export::new(cls_gate, "SeqAct_Gate_0", gate_payload));
+
+        let mut link_to_gate = Vec::new();
+        link_to_gate.extend(b.object_tag("LinkedOp", gate_ref));
+        link_to_gate.extend(b.int_tag("InputLinkIdx", 0));
+        link_to_gate.extend(b.none());
+        let mut out_link_delay = Vec::new();
+        out_link_delay.extend(b.array_tag("Links", 1, &link_to_gate));
+        out_link_delay.extend(b.none());
+
+        let mut delay_payload = ints(&[0]);
+        delay_payload.extend(b.float_tag("Duration", 2.5));
+        delay_payload.extend(b.array_tag("OutputLinks", 1, &out_link_delay));
+        delay_payload.extend(b.none());
+        let delay_ref = b.add_export_with(Export::new(cls_delay, "SeqAct_Delay_0", delay_payload));
+
+        let mut link_to_delay = Vec::new();
+        link_to_delay.extend(b.object_tag("LinkedOp", delay_ref));
+        link_to_delay.extend(b.int_tag("InputLinkIdx", 0));
+        link_to_delay.extend(b.none());
+        let mut out_link_loaded = Vec::new();
+        out_link_loaded.extend(b.array_tag("Links", 1, &link_to_delay));
+        out_link_loaded.extend(b.none());
+
+        let mut loaded_payload = ints(&[0]);
+        loaded_payload.extend(b.array_tag("OutputLinks", 1, &out_link_loaded));
+        loaded_payload.extend(b.none());
+        let _loaded_ref = b.add_export_with(Export::new(cls_loaded, "SeqEvent_LevelLoaded_0", loaded_payload));
+
+        let bytes = b.build();
+        let pkg = Package::from_decoded(PathBuf::new(), "SynthKismet_P".to_string(), bytes).expect("decode synthetic package");
+
+        let graph = extract_map_kismet_graph(&pkg);
+        assert!(!graph.is_stand_in);
+        assert!(!graph.truncated);
+        assert_eq!(graph.nodes.len(), 3);
+        assert_eq!(graph.level_loaded_count(), 1);
+
+        let loaded = graph
+            .nodes
+            .iter()
+            .find(|n| matches!(n.kind, KismetNodeKind::LevelLoaded))
+            .expect("LevelLoaded node");
+        let delay = graph
+            .nodes
+            .iter()
+            .find(|n| matches!(n.kind, KismetNodeKind::Delay { duration_sec } if (duration_sec - 2.5).abs() < 1e-4))
+            .expect("Delay(2.5) node");
+        let gate = graph
+            .nodes
+            .iter()
+            .find(|n| matches!(n.kind, KismetNodeKind::Gate { open: false, auto_close: true }))
+            .expect("Gate(closed, auto_close) node");
+
+        assert_eq!(loaded.outputs.len(), 1);
+        assert_eq!(loaded.outputs[0].target_node, delay.id);
+        assert_eq!(delay.outputs.len(), 1);
+        assert_eq!(delay.outputs[0].target_node, gate.id);
+    }
+
+    #[test]
+    fn gate_auto_close_delay_stop_counter_reset_and_matinee_reverse() {
+        let graph = MapKismetGraph {
+            map_stem: "ControlsTest_P".to_string(),
+            nodes: vec![
+                KismetNode::new(
+                    1,
+                    "AutoGate",
+                    "Engine.SeqAct_Gate",
+                    KismetNodeKind::Gate {
+                        open: true,
+                        auto_close: true,
+                    },
+                )
+                .with_outputs(vec![KismetOutputEdge::to(2)]),
+                KismetNode::new(
+                    2,
+                    "CancelDelay",
+                    "Engine.SeqAct_Delay",
+                    KismetNodeKind::Delay { duration_sec: 2.0 },
+                )
+                .with_outputs(vec![
+                    KismetOutputEdge::new(0, 3, COUNTER_INPUT_INCREMENT, 0.0),
+                    KismetOutputEdge::new(1, 4, 0, 0.0),
+                ]),
+                KismetNode::new(
+                    3,
+                    "ResettableCounter",
+                    "Engine.SeqAct_Counter",
+                    KismetNodeKind::Counter {
+                        target_count: 1,
+                        current: 0,
+                    },
+                )
+                .with_outputs(vec![KismetOutputEdge::to(5)]),
+                KismetNode::new(
+                    4,
+                    "DelayAbortedCmd",
+                    "WillowGame.WillowSeqAct_UnlockDoor",
+                    KismetNodeKind::EmitCommand(StoryKismetCommand::UnlockDoor {
+                        tag: "aborted_door".to_string(),
+                    }),
+                ),
+                KismetNode::new(
+                    5,
+                    "ReversibleLift",
+                    "Engine.SeqAct_Interp",
+                    KismetNodeKind::MatineeInterp {
+                        track_id: "rev_track".to_string(),
+                        actor_tag: "rev_lift".to_string(),
+                        keyframes: vec![
+                            MatineeKeyframe::new(0.0, [0.0, 0.0, 0.0], 0.0),
+                            MatineeKeyframe::new(2.0, [0.0, 0.0, 200.0], 90.0),
+                        ],
+                        duration_sec: 2.0,
+                    },
+                )
+                .with_outputs(vec![
+                    KismetOutputEdge::new(0, 6, 0, 0.0),
+                    KismetOutputEdge::new(1, 7, 0, 0.0),
+                ]),
+                KismetNode::new(
+                    6,
+                    "ForwardDone",
+                    "WillowGame.WillowSeqAct_SetDoorOpen",
+                    KismetNodeKind::EmitCommand(StoryKismetCommand::SetDoorOpen {
+                        tag: "lift_top".to_string(),
+                        open: true,
+                    }),
+                ),
+                KismetNode::new(
+                    7,
+                    "ReverseDone",
+                    "WillowGame.WillowSeqAct_SetDoorOpen",
+                    KismetNodeKind::EmitCommand(StoryKismetCommand::SetDoorOpen {
+                        tag: "lift_bottom".to_string(),
+                        open: false,
+                    }),
+                ),
+            ],
+            triggers: Vec::new(),
+            matinee_tracks: Vec::new(),
+            is_stand_in: true,
+            truncated: false,
+        };
+
+        let mut runner = StoryKismetRunner::new(graph);
+        // Pulse auto-close gate -> starts Delay(2.0) and closes gate automatically.
+        assert!(
+            runner
+                .step(
+                    0.0,
+                    [0.0, 0.0, 0.0],
+                    &[StoryKismetSignal::PulseNode {
+                        node_id: 1,
+                        input_idx: GATE_INPUT_IN,
+                    }],
+                )
+                .is_empty()
+        );
+        assert_eq!(runner.is_gate_open(1), Some(false));
+
+        // Stop Delay after 0.5s -> fires Aborted output (pin 1) and does not increment Counter.
+        let abort_cmds = runner.step(
+            0.5,
+            [0.0, 0.0, 0.0],
+            &[StoryKismetSignal::PulseNode {
+                node_id: 2,
+                input_idx: DELAY_INPUT_STOP,
+            }],
+        );
+        assert_eq!(
+            abort_cmds,
+            vec![StoryKismetCommand::UnlockDoor {
+                tag: "aborted_door".to_string(),
+            }]
+        );
+        assert_eq!(runner.counter_value(3), Some(0));
+
+        // Directly increment Counter -> starts Matinee forward, advance 1.0s (midpoint z=100), then Reverse!
+        let play_cmds = runner.step(
+            0.0,
+            [0.0, 0.0, 0.0],
+            &[StoryKismetSignal::PulseNode {
+                node_id: 3,
+                input_idx: COUNTER_INPUT_INCREMENT,
+            }],
+        );
+        assert_eq!(play_cmds.len(), 1);
+        let mid_cmds = runner.step(
+            1.0,
+            [0.0, 0.0, 0.0],
+            &[StoryKismetSignal::PulseNode {
+                node_id: 5,
+                input_idx: MATINEE_INPUT_REVERSE,
+            }],
+        );
+        assert!(mid_cmds.iter().any(|c| matches!(
+            c,
+            StoryKismetCommand::MoveStoryActor { pos, .. } if (pos[2] - 100.0).abs() < 1e-4
+        )));
+        let rev_done = runner.step(1.0, [0.0, 0.0, 0.0], &[]);
+        assert_eq!(
+            rev_done,
+            vec![
+                StoryKismetCommand::MoveStoryActor {
+                    actor_tag: "rev_lift".to_string(),
+                    pos: [0.0, 0.0, 0.0],
+                    yaw_deg: 0.0,
+                },
+                StoryKismetCommand::SetDoorOpen {
+                    tag: "lift_bottom".to_string(),
+                    open: false,
+                },
+            ]
+        );
+
+        // Reset Counter and verify it re-arms cleanly.
+        assert!(
+            runner
+                .step(
+                    0.0,
+                    [0.0, 0.0, 0.0],
+                    &[StoryKismetSignal::PulseNode {
+                        node_id: 3,
+                        input_idx: COUNTER_INPUT_RESET,
+                    }],
+                )
+                .is_empty()
+        );
+        assert_eq!(runner.counter_value(3), Some(0));
+    }
+
+    #[test]
+    fn synthetic_package_extracts_trigger_matinee_toggle_teleport_mission_and_dialog() {
+        let mut b = PackageBuilder::new_empty();
+        let engine = b.add_import("Core", "Package", 0, "Engine");
+        let willow = b.add_import("Core", "Package", 0, "WillowGame");
+        let cls_trigger_vol = b.add_import("Core", "Class", engine, "TriggerVolume");
+        let cls_touch = b.add_import("Core", "Class", engine, "SeqEvent_Touch");
+        let cls_interp = b.add_import("Core", "Class", engine, "SeqAct_Interp");
+        let cls_interp_data = b.add_import("Core", "Class", engine, "InterpData");
+        let cls_interp_grp = b.add_import("Core", "Class", engine, "InterpGroup");
+        let cls_interp_move = b.add_import("Core", "Class", engine, "InterpTrackMove");
+        let cls_var_obj = b.add_import("Core", "Class", engine, "SeqVar_Object");
+        let cls_toggle = b.add_import("Core", "Class", engine, "SeqAct_ToggleHidden");
+        let cls_teleport = b.add_import("Core", "Class", engine, "SeqAct_Teleport");
+        let cls_mission = b.add_import("Core", "Class", willow, "WillowSeqAct_UpdateMission");
+        let cls_dialog = b.add_import("Core", "Class", willow, "WillowSeqAct_PlayDialog");
+
+        // 1. Placed TriggerVolume actor (26-byte PlacedActor prefix + Location + BoxExtent).
+        let mut trig_payload = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+        let mut loc_vec = Vec::new();
+        for c in [120.0f32, -40.0, 15.0] {
+            loc_vec.extend_from_slice(&c.to_le_bytes());
+        }
+        let mut ext_vec = Vec::new();
+        for c in [200.0f32, 150.0, 100.0] {
+            ext_vec.extend_from_slice(&c.to_le_bytes());
+        }
+        trig_payload.extend(b.struct_tag("Location", "Vector", &loc_vec));
+        trig_payload.extend(b.struct_tag("BoxExtent", "Vector", &ext_vec));
+        trig_payload.extend(b.none());
+        let trig_ref = b.add_export_with(Export::new(cls_trigger_vol, "TriggerVolume_0", trig_payload));
+
+        // 2. SeqEvent_Touch referencing TriggerVolume_0 via Originator.
+        let mut touch_payload = ints(&[0]);
+        touch_payload.extend(b.object_tag("Originator", trig_ref));
+        touch_payload.extend(b.int_tag("MaxTriggerCount", 1));
+        touch_payload.extend(b.none());
+        b.add_export_with(Export::new(cls_touch, "SeqEvent_Touch_0", touch_payload));
+
+        // 3. InterpTrackMove -> InterpGroup -> InterpData -> SeqAct_Interp with VariableLinks.
+        let mut pt0 = Vec::new();
+        pt0.extend(b.float_tag("InVal", 0.0));
+        let p0_bytes: Vec<u8> = [0.0f32, 0.0, 0.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        pt0.extend(b.struct_tag("OutVal", "Vector", &p0_bytes));
+        pt0.extend(b.none());
+
+        let mut pt1 = Vec::new();
+        pt1.extend(b.float_tag("InVal", 3.0));
+        let p1_bytes: Vec<u8> = [300.0f32, 0.0, 50.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        pt1.extend(b.struct_tag("OutVal", "Vector", &p1_bytes));
+        pt1.extend(b.none());
+
+        let mut pts_body = pt0;
+        pts_body.extend(pt1);
+        let mut pos_track_body = Vec::new();
+        pos_track_body.extend(b.array_tag("Points", 2, &pts_body));
+        pos_track_body.extend(b.none());
+
+        let mut move_payload = ints(&[0]);
+        move_payload.extend(b.struct_tag("PosTrack", "InterpCurveVector", &pos_track_body));
+        move_payload.extend(b.none());
+        let move_ref = b.add_export_with(Export::new(cls_interp_move, "InterpTrackMove_0", move_payload));
+
+        let mut grp_payload = ints(&[0]);
+        grp_payload.extend(b.array_tag("InterpTracks", 1, &move_ref.to_le_bytes()));
+        grp_payload.extend(b.none());
+        let grp_ref = b.add_export_with(Export::new(cls_interp_grp, "InterpGroup_0", grp_payload));
+
+        let mut data_payload = ints(&[0]);
+        data_payload.extend(b.float_tag("InterpLength", 3.0));
+        data_payload.extend(b.array_tag("InterpGroups", 1, &grp_ref.to_le_bytes()));
+        data_payload.extend(b.none());
+        let data_ref = b.add_export_with(Export::new(cls_interp_data, "InterpData_0", data_payload));
+
+        let mut var_payload = ints(&[0]);
+        var_payload.extend(b.object_tag("ObjValue", trig_ref));
+        var_payload.extend(b.none());
+        let var_ref = b.add_export_with(Export::new(cls_var_obj, "SeqVar_Object_0", var_payload));
+
+        let mut vlink_data = Vec::new();
+        vlink_data.extend(b.str_tag("LinkDesc", "Data"));
+        vlink_data.extend(b.array_tag("LinkedVariables", 1, &data_ref.to_le_bytes()));
+        vlink_data.extend(b.none());
+
+        let mut vlink_actor = Vec::new();
+        vlink_actor.extend(b.str_tag("LinkDesc", "Mover"));
+        vlink_actor.extend(b.array_tag("LinkedVariables", 1, &var_ref.to_le_bytes()));
+        vlink_actor.extend(b.none());
+
+        let mut vlinks_body = vlink_data;
+        vlinks_body.extend(vlink_actor);
+        let mut interp_payload = ints(&[0]);
+        interp_payload.extend(b.array_tag("VariableLinks", 2, &vlinks_body));
+        interp_payload.extend(b.none());
+        b.add_export_with(Export::new(cls_interp, "SeqAct_Interp_0", interp_payload));
+
+        // 4. ToggleHidden, Teleport, UpdateMission, PlayDialog.
+        let mut toggle_payload = ints(&[0]);
+        toggle_payload.extend(b.bool_tag("bHide", true));
+        toggle_payload.extend(b.none());
+        b.add_export_with(Export::new(cls_toggle, "SeqAct_ToggleHidden_0", toggle_payload));
+
+        let mut teleport_payload = ints(&[0]);
+        teleport_payload.extend(b.none());
+        b.add_export_with(Export::new(cls_teleport, "SeqAct_Teleport_0", teleport_payload));
+
+        let mut mission_payload = ints(&[0]);
+        mission_payload.extend(b.str_tag("ObjectiveName", "SynthObjective"));
+        mission_payload.extend(b.none());
+        b.add_export_with(Export::new(cls_mission, "WillowSeqAct_UpdateMission_0", mission_payload));
+
+        let mut dialog_payload = ints(&[0]);
+        dialog_payload.extend(b.name_tag("EventName", "SynthDialogLine"));
+        dialog_payload.extend(b.none());
+        b.add_export_with(Export::new(cls_dialog, "WillowSeqAct_PlayDialog_0", dialog_payload));
+
+        let pkg = Package::from_decoded(PathBuf::new(), "SynthFull_P".to_string(), b.build())
+            .expect("decode synthetic package");
+        let graph = extract_map_kismet_graph(&pkg);
+
+        assert_eq!(graph.nodes.len(), 6);
+        assert_eq!(graph.matinee_tracks.len(), 1);
+        assert_eq!(graph.matinee_tracks[0].actor_tag, "TriggerVolume_0");
+        assert_eq!(graph.matinee_tracks[0].keyframes.len(), 2);
+        assert!((graph.matinee_tracks[0].duration_sec - 3.0).abs() < 1e-4);
+
+        assert!(graph.nodes.iter().any(|n| matches!(
+            &n.kind,
+            KismetNodeKind::TriggerVolumeTouch { volume_id, center, half_extents, once_only: true }
+            if volume_id == "TriggerVolume_0" && *center == [120.0, -40.0, 15.0] && *half_extents == [200.0, 150.0, 100.0]
+        )));
+        assert!(graph.nodes.iter().any(|n| matches!(
+            &n.kind,
+            KismetNodeKind::ToggleHidden { hidden: true, .. }
+        )));
+        assert!(graph.nodes.iter().any(|n| matches!(
+            &n.kind,
+            KismetNodeKind::Teleport { .. }
+        )));
+        assert!(graph.nodes.iter().any(|n| matches!(
+            &n.kind,
+            KismetNodeKind::EmitCommand(StoryKismetCommand::AdvanceMission { objective_id, .. })
+            if objective_id == "SynthObjective"
+        )));
+        assert!(graph.nodes.iter().any(|n| matches!(
+            &n.kind,
+            KismetNodeKind::EmitCommand(StoryKismetCommand::PlayDialog { line_key, .. })
+            if line_key == "SynthDialogLine"
+        )));
+    }
+
+    #[test]
+    fn matinee_unsorted_keyframes_extreme_f32_and_mixed_case_upk_stems_are_safe() {
+        // Unsorted keyframes interpolate in chronological order.
+        let unsorted = [
+            MatineeKeyframe::new(2.0, [200.0, 0.0, 0.0], 180.0),
+            MatineeKeyframe::new(0.0, [0.0, 0.0, 0.0], 0.0),
+            MatineeKeyframe::new(1.0, [100.0, 0.0, 0.0], 90.0),
+        ];
+        let (p_half, yaw_half) = sample_matinee_keyframes(&unsorted, 0.5).unwrap();
+        assert!((p_half[0] - 50.0).abs() < 1e-3);
+        assert!((yaw_half - 45.0).abs() < 1e-3);
+        let (p_late, yaw_late) = sample_matinee_keyframes(&unsorted, 1.5).unwrap();
+        assert!((p_late[0] - 150.0).abs() < 1e-3);
+        assert!((yaw_late - 135.0).abs() < 1e-3);
+
+        // Extreme finite f32 inputs never overflow to NaN in lerp_yaw_deg or sample_matinee_keyframes.
+        let extreme_yaw = lerp_yaw_deg(-f32::MAX, f32::MAX, 0.5);
+        assert!(extreme_yaw.is_finite() && (0.0..360.0).contains(&extreme_yaw));
+        let extreme_kf = [
+            MatineeKeyframe::new(-f32::MAX, [-f32::MAX, 0.0, 0.0], -f32::MAX),
+            MatineeKeyframe::new(f32::MAX, [f32::MAX, 0.0, 0.0], f32::MAX),
+        ];
+        let (ep, ey) = sample_matinee_keyframes(&extreme_kf, 0.0).unwrap();
+        assert!(is_finite_vec3(ep) && ey.is_finite());
+
+        // Mixed-case .Upk extension & whitespace trim cleanly.
+        assert_eq!(canonical_level_stem("  GlacialIntro_P.Upk "), "Glacial_P");
+        assert_eq!(canonical_level_stem("SouthernShelf_P.uPk"), "SouthernShelf_P");
+        assert_eq!(canonical_level_stem("€Map.Upk"), "€Map");
+    }
+
+    #[test]
+    #[ignore = "needs installed Borderlands 2 CookedPCConsole"]
+    fn real_install_extracts_early_game_kismet_graphs() {
+        let root = std::env::var_os("BL2_DIR")
+            .or_else(|| std::env::var_os("OW_BL2_ROOT"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2"));
+        let Ok(install) = crate::find_install(&root) else {
+            eprintln!(
+                "skipping real_install_extracts_early_game_kismet_graphs: no BL2 install at {}",
+                root.display()
+            );
+            return;
+        };
+
+        for stem in ["Glacial_P", "SouthernShelf_P", "Sanctuary_P"] {
+            // Exercise direct single-package extraction without panicking.
+            let pkg_path = resolve_level_upk(&install.cooked, stem)
+                .unwrap_or_else(|| panic!("expected installed map file for {stem}"));
+            let pkg = Package::load(&pkg_path).expect("load map package");
+            let single = extract_map_kismet_graph(&pkg);
+            assert_eq!(single.map_stem, pkg.name);
+
+            // Exercise persistent + streaming sublevel extraction.
+            let graph = extract_map_kismet_graph_from_cooked(&install.cooked, stem)
+                .unwrap_or_else(|| panic!("expected installed map package for {stem}"));
+            let edges: usize = graph.nodes.iter().map(|n| n.outputs.len()).sum();
+            println!(
+                "{stem}: persistent_nodes={}, total_nodes={}, edges={}, triggers={}, matinee_tracks={}, truncated={}",
+                single.nodes.len(),
+                graph.nodes.len(),
+                edges,
+                graph.triggers.len(),
+                graph.matinee_tracks.len(),
+                graph.truncated,
+            );
+            assert!(
+                !graph.nodes.is_empty(),
+                "{stem} should extract real SeqEvent_* / SeqAct_* Kismet nodes"
+            );
+            // Stepping the extracted graph with synthetic coordinates must never panic or hang.
+            let mut runner = StoryKismetRunner::new(graph);
+            let _ = runner.step(0.016, [0.0, 0.0, 0.0], &[]);
+            let _ = runner.step(1.0, [100.0, 0.0, 0.0], &[]);
+        }
+    }
+}
