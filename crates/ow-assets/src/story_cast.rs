@@ -1,0 +1,2260 @@
+//! Owner: lane STORY-A3. Opening-campaign story NPC, early-game enemy, and early-game boss
+//! `SkeletalMesh`, diffuse `Texture2D`, and `AnimSequence` clip loader for Borderlands 2's
+//! early campaign (`Glacial_P`, `SouthernShelf_P`, `Ice_P`, `Sanctuary_P` and their streaming
+//! sublevels).
+//!
+//! AI-assisted (Antigravity / Gemini 4 Neon).
+//!
+//! **Reuse & Clean-Room Status:** All binary decoding reuses the existing `ow-assets` readers
+//! ([`crate::skeletal_lods::lod0_to_skeletal_mesh`], [`crate::skeletal_lods::bind_sequence_by_bone_name`],
+//! [`crate::anim_seq::load_anim_set`], and [`crate::texture::read_texture`]) with zero duplicated
+//! decoders and zero third-party crates. Package names, `SkeletalMesh` export paths,
+//! `MaterialInstanceConstant` paths, `AnimSet` paths, `SkeletalMeshComponent.Scale`, and
+//! `CylinderComponent.CollisionHeight` values were observed read-only from installed cooked
+//! packages; animation role classification, diffuse material slot ranking, and cross-package
+//! resolution heuristics remain **UNVERIFIED** in the running game.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use ow_core::{DetMap, DetSet, install};
+use ow_package::package::Package;
+use ow_package::props::{self, ArrayScope, ArrayTyper, ElementType, PropEntry, PropValue};
+
+use crate::anim_seq::load_anim_set;
+use crate::animation::{AnimSequence, AnimSet, BoundClip};
+use crate::skeletal::SkeletalMesh;
+use crate::skeletal_lods::{
+    NativeSkeletalMesh, SKELETAL_MESH_PROPERTY_OFFSET, bind_sequence_by_bone_name,
+    lod0_to_skeletal_mesh,
+};
+use crate::texture::read_texture;
+
+/// Maximum `MaterialInstanceConstant.Parent` hops followed when resolving diffuse textures
+/// (guards against cyclic parent chains; host heuristic, **UNVERIFIED**).
+const MAX_MATERIAL_PARENT_DEPTH: usize = 16;
+
+/// Maximum worker threads used when loading multiple deduplicated map `.upk` packages in parallel
+/// (matches `crate::scene::MAX_SCENE_WORKERS`; host heuristic, **UNVERIFIED**).
+const MAX_CAST_LOAD_WORKERS: usize = 4;
+
+/// Sublevel suffixes skipped during map-wide story-cast package discovery because they contain
+/// audio, lighting, skyboxes, particles, or physics proxies rather than character meshes/clips
+/// (host heuristic, **UNVERIFIED**).
+const SKIPPED_SUBLEVEL_SUFFIXES: [&str; 5] = ["_audio", "_light", "_skybox", "_fx", "_px"];
+
+/// Opening-campaign story NPC, early-game enemy, and early-game boss archetypes covering
+/// *My First Gun* -> *Cleaning Up the Berg* -> *Best Minion Ever* -> *The Road to Sanctuary*.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum StoryActorArchetype {
+    // Story NPCs
+    Claptrap,
+    SirHammerlock,
+    Marcus,
+    Scooter,
+    // Early-Game Enemies
+    BullymongMonglet,
+    BullymongAdult,
+    BanditPsycho,
+    BanditMarauder,
+    SkagPup,
+    // Early-Game Bosses
+    BossKnuckleDragger,
+    BossBoom,
+    BossBewm,
+    BossCaptainFlynt,
+}
+
+/// Ordered package, `SkeletalMesh`, `MaterialInstanceConstant`, and `AnimSet` search hints for a
+/// [`StoryActorArchetype`]. All names are matched ASCII case-insensitively so both Windows
+/// mixed-case and Aspyr Linux lowercase installs resolve identically.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoryActorSearchHints {
+    /// Ordered candidate `.upk` filenames under `CookedPCConsole`.
+    pub packages: &'static [&'static str],
+    /// Ordered candidate `SkeletalMesh` export paths or leaf names.
+    pub mesh_exports: &'static [&'static str],
+    /// Ordered archetype-specific `MaterialInstanceConstant` paths checked before default mesh slots.
+    pub material_overrides: &'static [&'static str],
+    /// Ordered candidate `AnimSet` export paths or leaf names.
+    pub anim_sets: &'static [&'static str],
+}
+
+impl StoryActorArchetype {
+    /// All 13 opening-campaign story archetypes in deterministic canonical order.
+    pub const ALL: &'static [StoryActorArchetype] = &[
+        StoryActorArchetype::Claptrap,
+        StoryActorArchetype::SirHammerlock,
+        StoryActorArchetype::Marcus,
+        StoryActorArchetype::Scooter,
+        StoryActorArchetype::BullymongMonglet,
+        StoryActorArchetype::BullymongAdult,
+        StoryActorArchetype::BanditPsycho,
+        StoryActorArchetype::BanditMarauder,
+        StoryActorArchetype::SkagPup,
+        StoryActorArchetype::BossKnuckleDragger,
+        StoryActorArchetype::BossBoom,
+        StoryActorArchetype::BossBewm,
+        StoryActorArchetype::BossCaptainFlynt,
+    ];
+
+    /// Human-readable display name for UI, debug overlays, and reports.
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Claptrap => "Claptrap",
+            Self::SirHammerlock => "Sir Hammerlock",
+            Self::Marcus => "Marcus",
+            Self::Scooter => "Scooter",
+            Self::BullymongMonglet => "Bullymong Monglet",
+            Self::BullymongAdult => "Bullymong",
+            Self::BanditPsycho => "Bandit Psycho",
+            Self::BanditMarauder => "Bandit Marauder",
+            Self::SkagPup => "Skag Pup",
+            Self::BossKnuckleDragger => "Knuckle Dragger",
+            Self::BossBoom => "Boom",
+            Self::BossBewm => "Bewm",
+            Self::BossCaptainFlynt => "Captain Flynt",
+        }
+    }
+
+    /// Returns `true` for opening-campaign boss encounters (`Knuckle Dragger`, `Boom`, `Bewm`,
+    /// and `Captain Flynt`).
+    pub const fn is_boss(self) -> bool {
+        matches!(
+            self,
+            Self::BossKnuckleDragger | Self::BossBoom | Self::BossBewm | Self::BossCaptainFlynt
+        )
+    }
+
+    /// Returns `true` for friendly opening-campaign story NPCs (`Claptrap`, `Sir Hammerlock`,
+    /// `Marcus`, and `Scooter`).
+    pub const fn is_friendly_npc(self) -> bool {
+        matches!(
+            self,
+            Self::Claptrap | Self::SirHammerlock | Self::Marcus | Self::Scooter
+        )
+    }
+
+    /// Default skeletal mesh uniform draw scale observed on each archetype's cooked
+    /// `SkeletalMeshComponent.Scale` property (**UNVERIFIED** in the running game; defaults to
+    /// `1.0` where omitted on the cooked archetype).
+    pub const fn default_scale(self) -> f32 {
+        match self {
+            Self::Claptrap => 1.0,
+            Self::SirHammerlock => 1.0,
+            Self::Marcus => 1.0,
+            Self::Scooter => 1.0,
+            // Pawn_PrimalBeastBaby.SkeletalMeshComponent_986: Scale = 0.5
+            Self::BullymongMonglet => 0.5,
+            // Pawn_PrimalBeastAdult.SkeletalMeshComponent_978: default 1.0
+            Self::BullymongAdult => 1.0,
+            Self::BanditPsycho => 1.0,
+            Self::BanditMarauder => 1.0,
+            // Pawn_SkagPup.SkeletalMeshComponent_45: Scale = 0.75
+            Self::SkagPup => 0.75,
+            // Pawn_PrimalBeast_KnuckleDragger.SkeletalMeshComponent_183: default 1.0
+            Self::BossKnuckleDragger => 1.0,
+            // Pawn_Boom.SkeletalMeshComponent_564: Scale = 0.6 (midget marauder)
+            Self::BossBoom => 0.6,
+            // Pawn_BoomBoom.SkeletalMeshComponent_0: default 1.0
+            Self::BossBewm => 1.0,
+            // Pawn_Flynt.SkeletalMeshComponent_0: Scale = 1.5
+            Self::BossCaptainFlynt => 1.5,
+        }
+    }
+
+    /// Full collision capsule height in Unreal Units (`2.0 * CylinderComponent.CollisionHeight`
+    /// observed on each archetype's cooked `WillowAIPawn` cylinder; **UNVERIFIED** in the running
+    /// game).
+    pub const fn capsule_height_uu(self) -> f32 {
+        match self {
+            Self::Claptrap => 100.0,
+            Self::SirHammerlock => 160.0,
+            Self::Marcus => 160.0,
+            Self::Scooter => 160.0,
+            Self::BullymongMonglet => 96.0,
+            Self::BullymongAdult => 180.0,
+            Self::BanditPsycho => 160.0,
+            Self::BanditMarauder => 176.0,
+            Self::SkagPup => 80.0,
+            Self::BossKnuckleDragger => 180.0,
+            Self::BossBoom => 140.0,
+            Self::BossBewm => 160.0,
+            Self::BossCaptainFlynt => 190.0,
+        }
+    }
+
+    /// Ordered package, `SkeletalMesh`, material override, and `AnimSet` hints confirmed from
+    /// installed Borderlands 2 cooked packages (`Glacial`, `SouthernShelf`, `Ice`, `Sanctuary`).
+    pub const fn mesh_search_hints(self) -> StoryActorSearchHints {
+        match self {
+            Self::Claptrap => StoryActorSearchHints {
+                packages: &[
+                    "Glacial_Dynamic.upk",
+                    "Glacial_P.upk",
+                    "SouthernShelf_Dynamic.upk",
+                    "SouthernShelf_P.upk",
+                    "Sanctuary_Dynamic.upk",
+                    "Sanctuary_P.upk",
+                ],
+                mesh_exports: &["Char_ClapTrap.Meshes.Skel_ClapTrap", "Skel_ClapTrap"],
+                material_overrides: &["Char_ClapTrap.Materials.Mati_ClapTrapBody"],
+                anim_sets: &[
+                    "Anim_Claptrap.Anim_Claptrap",
+                    "Anim_Claptrap.Anim_Opening_Sequence_V3",
+                    "Anim_Glacial.Anim_Glacial_Claptrap",
+                    "Anim_IntroShared.Anim_IntroShared_Claptrap",
+                    "Anim_Sanctuary.Anim_Claptrap",
+                ],
+            },
+            Self::SirHammerlock => StoryActorSearchHints {
+                packages: &[
+                    "SouthernShelf_Dynamic.upk",
+                    "SouthernShelf_P.upk",
+                    "Sanctuary_Dynamic.upk",
+                    "Sanctuary_P.upk",
+                ],
+                mesh_exports: &[
+                    "Char_SirHammerlock.Mesh.Skel_SirHammerlock",
+                    "Skel_SirHammerlock",
+                ],
+                material_overrides: &[
+                    "Char_SirHammerlock.Materials.Mati_SirHammerlock_Body",
+                    "Char_SirHammerlock.Materials.Mati_SirHammerlock_Head",
+                ],
+                anim_sets: &[
+                    "Anim_Generic_NPC.Anim_Generic_NPC",
+                    "Anim_Generic_NPC.Gestures",
+                    "Anim_Sanctuary.Anim_SirHammerlock",
+                    "Anim_SouthernShelf.Anim_Hammerlock",
+                ],
+            },
+            Self::Marcus => StoryActorSearchHints {
+                packages: &["Sanctuary_Dynamic.upk", "Sanctuary_P.upk"],
+                mesh_exports: &["Char_Marcus.Meshes.Skel_Marcus", "Skel_Marcus"],
+                material_overrides: &[
+                    "Char_Marcus.Materials.Mati_Marcus_Body",
+                    "Char_Marcus.Materials.Mati_Marcus_Head",
+                ],
+                anim_sets: &[
+                    "Anim_Generic_NPC.Anim_Generic_NPC",
+                    "Anim_Generic_NPC.Gestures",
+                ],
+            },
+            Self::Scooter => StoryActorSearchHints {
+                packages: &["Sanctuary_Dynamic.upk", "Sanctuary_P.upk"],
+                mesh_exports: &["Char_Scooter.Meshes.Skel_Scooter", "Skel_Scooter"],
+                material_overrides: &[
+                    "Char_Scooter.Materials.Mati_ScooterBody",
+                    "Char_Scooter.Materials.Mati_ScooterHead",
+                ],
+                anim_sets: &[
+                    "Anim_Generic_NPC.Anim_Generic_NPC",
+                    "Anim_Generic_NPC.Gestures",
+                    "Anim_Sanctuary.Anim_FuelInjector_Scooter",
+                ],
+            },
+            Self::BullymongMonglet => StoryActorSearchHints {
+                packages: &[
+                    "Glacial_Dynamic.upk",
+                    "Glacial_P.upk",
+                    "SouthernShelf_Dynamic.upk",
+                    "SouthernShelf_P.upk",
+                    "Ice_Dynamic.upk",
+                    "Ice_P.upk",
+                ],
+                mesh_exports: &["Char_PrimalBeast.Mesh.Skel_PrimalBeast", "Skel_PrimalBeast"],
+                material_overrides: &[
+                    "Char_PrimalBeast.Materials.Mati_Monglet",
+                    "Char_PrimalBeast.Materials.Mati_PrimalBeast",
+                ],
+                anim_sets: &["Anim_PrimalBeast.Unarmed"],
+            },
+            Self::BullymongAdult => StoryActorSearchHints {
+                packages: &[
+                    "Glacial_Dynamic.upk",
+                    "Glacial_P.upk",
+                    "SouthernShelf_Dynamic.upk",
+                    "SouthernShelf_P.upk",
+                    "Ice_Dynamic.upk",
+                    "Ice_P.upk",
+                ],
+                mesh_exports: &["Char_PrimalBeast.Mesh.Skel_PrimalBeast", "Skel_PrimalBeast"],
+                material_overrides: &[
+                    "Char_PrimalBeast.Materials.Mati_BullymongAdult",
+                    "Char_PrimalBeast.Materials.Mati_Bullymong",
+                    "Char_PrimalBeast.Materials.Mati_PrimalBeast",
+                ],
+                anim_sets: &["Anim_PrimalBeast.Unarmed"],
+            },
+            Self::BanditPsycho => StoryActorSearchHints {
+                packages: &[
+                    "SouthernShelf_Dynamic.upk",
+                    "SouthernShelf_P.upk",
+                    "SouthernShelf_Freighter.upk",
+                    "Ice_Dynamic.upk",
+                    "Ice_P.upk",
+                ],
+                mesh_exports: &[
+                    "Char_Bandit_Psycho.Mesh.Skel_BanditPsycho",
+                    "Skel_BanditPsycho",
+                ],
+                material_overrides: &["Char_Bandit_Psycho.Materials.Mati_PsychoStandard"],
+                anim_sets: &["Anim_Psycho.Base_Pyscho", "Anim_Bandits.Base_Bandits"],
+            },
+            Self::BanditMarauder => StoryActorSearchHints {
+                packages: &[
+                    "SouthernShelf_Dynamic.upk",
+                    "SouthernShelf_P.upk",
+                    "SouthernShelf_Freighter.upk",
+                    "Ice_Dynamic.upk",
+                    "Ice_P.upk",
+                ],
+                mesh_exports: &[
+                    "Char_Bandit_Marauder.Mesh.Skel_BanditMarauder",
+                    "Skel_BanditMarauder",
+                ],
+                material_overrides: &["Char_Bandit_Marauder.Materials.Mati_BanditMarauder"],
+                anim_sets: &[
+                    "Anim_Bandits.Base_Bandits",
+                    "Anim_Bandits.Rifle_Bandits",
+                    "Anim_Bandits.Pistol_Bandits",
+                ],
+            },
+            Self::SkagPup => StoryActorSearchHints {
+                packages: &["Ice_Dynamic.upk", "Ice_P.upk"],
+                mesh_exports: &["Char_Skag.Mesh.Skel_Skag", "Skel_Skag"],
+                material_overrides: &[
+                    "Char_Skag.Materials.Mati_Skag_Pup",
+                    "Char_Skag.Materials.Mati_Skag_Adult",
+                ],
+                anim_sets: &["Anim_Skag.Skag_Shared"],
+            },
+            Self::BossKnuckleDragger => StoryActorSearchHints {
+                packages: &["Glacial_Dynamic.upk", "Glacial_P.upk"],
+                mesh_exports: &["Char_PrimalBeast.Mesh.Skel_PrimalBeast", "Skel_PrimalBeast"],
+                material_overrides: &[
+                    "Char_PrimalBeast.Materials.Mati_KnuckleDragger",
+                    "Char_PrimalBeast.Materials.Mati_PrimalBeast",
+                ],
+                anim_sets: &["Anim_PrimalBeast.Unarmed", "Anim_Glacial.Anim_Knuckledragger"],
+            },
+            Self::BossBoom => StoryActorSearchHints {
+                packages: &["SouthernShelf_Dynamic.upk", "SouthernShelf_P.upk"],
+                mesh_exports: &[
+                    "Char_Bandit_Marauder.Mesh.Skel_BanditMarauder",
+                    "Skel_BanditMarauder",
+                ],
+                material_overrides: &[
+                    "Char_Bandit_Marauder.Materials.Mati_BanditMarauder_Boom",
+                    "Char_Bandit_Marauder.Materials.Mati_BanditMarauder",
+                ],
+                anim_sets: &[
+                    "Anim_Bandits.Base_Bandits",
+                    "Anim_SouthernShelf.Anim_Cannon_Bandit",
+                ],
+            },
+            Self::BossBewm => StoryActorSearchHints {
+                packages: &["SouthernShelf_Dynamic.upk", "SouthernShelf_P.upk"],
+                mesh_exports: &[
+                    "Char_Bandit_Marauder.Mesh.Skel_BanditMarauder",
+                    "Skel_BanditMarauder",
+                ],
+                material_overrides: &[
+                    "Char_Bandit_Marauder.Materials.Mati_BanditMarauder_Gettle",
+                    "Char_Bandit_Marauder.Materials.Mati_BanditMarauder",
+                ],
+                anim_sets: &[
+                    "Anim_Bandits.Base_Bandits",
+                    "Anim_SouthernShelf.Anim_Cannon_Bandit",
+                ],
+            },
+            Self::BossCaptainFlynt => StoryActorSearchHints {
+                packages: &["SouthernShelf_Dynamic.upk", "SouthernShelf_P.upk"],
+                mesh_exports: &["Char_Nomad.Mesh.Skel_Nomad", "Skel_Nomad"],
+                material_overrides: &[
+                    "Char_Nomad.Materials.Mati_NomadFlint",
+                    "Char_Nomad.Materials.Mati_NomadRed",
+                ],
+                anim_sets: &["Anim_Nomad.Base_Nomad", "Anim_Nomad.Flynt"],
+            },
+        }
+    }
+}
+
+/// High-level gameplay animation role mapped from native `AnimSequence` clip names
+/// (host heuristic, **UNVERIFIED** in the running game).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum StoryAnimRole {
+    Idle,
+    Move,
+    Attack,
+    Death,
+    Talk,
+}
+
+impl StoryAnimRole {
+    /// All five animation roles in deterministic enum order.
+    pub const ALL: &'static [StoryAnimRole] = &[
+        StoryAnimRole::Idle,
+        StoryAnimRole::Move,
+        StoryAnimRole::Attack,
+        StoryAnimRole::Death,
+        StoryAnimRole::Talk,
+    ];
+}
+
+/// One decoded and skeleton-bound `AnimSequence` clip assigned to a [`StoryAnimRole`].
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoadedStoryActorClip {
+    pub role: StoryAnimRole,
+    pub name: String,
+    pub sequence: AnimSequence,
+    /// Bone-name-matched clip bound to the actor's [`SkeletalMesh`] via
+    /// [`crate::skeletal_lods::bind_sequence_by_bone_name`].
+    pub bound: BoundClip,
+    /// Clip duration in seconds (`frame_count / frame_rate`, or `0.0` if non-finite/non-positive).
+    pub duration_sec: f32,
+}
+
+/// Complete decoded opening-cast character asset: native LOD 0 skeletal mesh, optional RGBA8
+/// diffuse texture, bound animation clips keyed by [`StoryAnimRole`], and vertical bounds
+/// computed directly from decoded vertices for flush ground placement.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoadedStoryActorAsset {
+    pub archetype: StoryActorArchetype,
+    pub package_name: String,
+    pub mesh_export: String,
+    pub mesh: NativeSkeletalMesh,
+    /// Optional decoded RGBA8 diffuse texture `(width, height, rgba_bytes)` from the mesh's
+    /// dominant material or archetype override (`None` when unavailable or TFC is absent).
+    pub diffuse_rgba: Option<(u32, u32, Vec<u8>)>,
+    pub clips: DetMap<StoryAnimRole, LoadedStoryActorClip>,
+    /// Unscaled mesh height (`max_z - min_z` in uu) computed from decoded vertices.
+    pub bounds_height_uu: f32,
+    /// Unscaled lowest vertex Z coordinate (`min_z` in uu) so callers can place feet flush on
+    /// `ground_z` via `ground_z - ground_offset_z_uu * scale`.
+    pub ground_offset_z_uu: f32,
+}
+
+impl LoadedStoryActorAsset {
+    /// Lowest vertex Z offset scaled by [`StoryActorArchetype::default_scale`].
+    pub fn scaled_ground_offset_z_uu(&self) -> f32 {
+        self.ground_offset_z_uu * self.archetype.default_scale()
+    }
+
+    /// Total mesh height in uu scaled by [`StoryActorArchetype::default_scale`].
+    pub fn scaled_bounds_height_uu(&self) -> f32 {
+        self.bounds_height_uu * self.archetype.default_scale()
+    }
+}
+
+/// Computes `(ground_offset_z_uu, bounds_height_uu)` directly from decoded [`SkeletalMesh`] vertex
+/// Z positions, falling back cleanly to the mesh prefix's bounds when no finite vertices exist.
+///
+/// The returned `ground_offset_z_uu` is `min_z`, and `bounds_height_uu` is `(max_z - min_z).max(0.0)`.
+pub fn compute_mesh_vertical_bounds(
+    mesh: &SkeletalMesh,
+    fallback_origin_z: f32,
+    fallback_extent_z: f32,
+) -> (f32, f32) {
+    let mut min_z = f32::INFINITY;
+    let mut max_z = f32::NEG_INFINITY;
+    for v in &mesh.vertices {
+        let z = v.position[2];
+        if z.is_finite() {
+            if z < min_z {
+                min_z = z;
+            }
+            if z > max_z {
+                max_z = z;
+            }
+        }
+    }
+    if min_z.is_finite() && max_z.is_finite() {
+        let delta = f64::from(max_z) - f64::from(min_z);
+        let height = if delta.is_finite() && delta > 0.0 {
+            (delta as f32).min(f32::MAX)
+        } else {
+            0.0
+        };
+        if height.is_finite() {
+            (min_z, height)
+        } else {
+            (min_z, 0.0)
+        }
+    } else if fallback_origin_z.is_finite() && fallback_extent_z.is_finite() {
+        let ext = f64::from(fallback_extent_z).abs();
+        let ground = f64::from(fallback_origin_z) - ext;
+        let height = ext * 2.0;
+        let ground_f32 = ground as f32;
+        let height_f32 = height as f32;
+        if ground_f32.is_finite() && height_f32.is_finite() {
+            (ground_f32, height_f32)
+        } else {
+            (0.0, 0.0)
+        }
+    } else {
+        (0.0, 0.0)
+    }
+}
+
+/// Scores how well `sequence_name` fits `role` (`Some(score)` with higher being better, or `None`
+/// if the clip does not match `role`; host heuristic, **UNVERIFIED** in the running game).
+pub fn score_story_anim_for_role(sequence_name: &str, role: StoryAnimRole) -> Option<u32> {
+    let n = sequence_name.trim().to_ascii_lowercase();
+    if n.is_empty() || n.contains("titlecard") || n.contains("phaselock") || n.contains("phase_lock")
+    {
+        return None;
+    }
+
+    match role {
+        StoryAnimRole::Death => {
+            if n.contains("neardeath") {
+                return None;
+            }
+            if n == "death" || n == "death_var1" || n == "death_critical" || n == "death_critical_var1"
+            {
+                return Some(100);
+            }
+            if n == "death_head" || n.starts_with("death_var") || n.starts_with("death_left")
+                || n.starts_with("death_right")
+            {
+                return Some(90);
+            }
+            if n.starts_with("death_fire")
+                || n.starts_with("death_corrosive")
+                || n.starts_with("death_shock")
+                || n.starts_with("death_slag")
+            {
+                return Some(80);
+            }
+            if n.contains("death") {
+                return Some(75);
+            }
+            if n == "die" || n.starts_with("die_") || n.ends_with("_die") || n.ends_with("_dies") {
+                return Some(70);
+            }
+            if n == "dead" || n.starts_with("dead_") || n.starts_with("dead1") {
+                return Some(60);
+            }
+            if n == "explode" || n.starts_with("explode_") {
+                return Some(55);
+            }
+            None
+        }
+        StoryAnimRole::Attack => {
+            if n.contains("death")
+                || n.contains("dead")
+                || n.contains("cringe")
+                || n.contains("flinch")
+                || n.contains("dot_")
+                || n.contains("pokefire")
+                || n.contains("signal_")
+                || n.contains("hitwall")
+            {
+                return None;
+            }
+            if n == "boss_charge_strike" {
+                return Some(100);
+            }
+            if n == "attack_melee_var1"
+                || n == "attack_punch_var1"
+                || n == "attack_bite_01"
+                || n == "attack_charge_strike"
+            {
+                return Some(98);
+            }
+            if n == "attack"
+                || n == "melee"
+                || n == "shoot"
+                || n == "fire"
+                || n.starts_with("attack_melee")
+                || n.starts_with("attack_punch")
+                || n.starts_with("attack_bite")
+                || n.starts_with("attack_claw")
+                || n.starts_with("melee_weapon_var")
+                || n == "attack_headbutt"
+            {
+                return Some(92);
+            }
+            if n.starts_with("attack_") && !n.ends_with("_end") && !n.ends_with("_stop") {
+                return Some(85);
+            }
+            if n.contains("melee") || n.contains("throw_axe") || n.contains("throwrock") {
+                return Some(80);
+            }
+            if n == "add_firing" || n.contains("shoot") || n.contains("firing") {
+                return Some(72);
+            }
+            if (n.contains("attack") || n.contains("punch") || n.contains("bite") || n.contains("claw"))
+                && !n.starts_with("perch_")
+            {
+                return Some(68);
+            }
+            if n == "fire" || n.starts_with("fire_") || n.ends_with("_fire") {
+                return Some(65);
+            }
+            if n.starts_with("perch_attack") && !n.ends_with("_stop") && !n.ends_with("_end") {
+                return Some(30);
+            }
+            None
+        }
+        StoryAnimRole::Move => {
+            if n.contains("death")
+                || n.contains("dead")
+                || n.contains("turn")
+                || n.contains("injured")
+                || n.contains("spawn")
+                || n.contains("blind")
+                || n.contains("panic")
+                || n.contains("suicide")
+                || n.contains("crouch")
+                || n.contains("perch_")
+                || n.starts_with("add_")
+                || n.ends_with("_b")
+                || n.ends_with("_l")
+                || n.ends_with("_r")
+            {
+                return None;
+            }
+            if n == "run_f"
+                || n == "run_f_var1"
+                || n == "move_f_var1"
+                || n == "walk_f"
+                || n == "jog_f"
+            {
+                return Some(100);
+            }
+            if n == "run" || n == "walk" || n == "move" || n == "jog" || n == "sprint" {
+                return Some(92);
+            }
+            if n.starts_with("run_f")
+                || n.starts_with("move_f")
+                || n.starts_with("walk_f")
+                || n.starts_with("sprint_f")
+                || n.starts_with("jog_f")
+            {
+                return Some(88);
+            }
+            if n == "patrol_f" || n == "patrol_walk_f" {
+                return Some(78);
+            }
+            if n.contains("run") || n.contains("walk") || n.contains("sprint") || n.contains("jog")
+                || n.contains("move_f")
+            {
+                return Some(65);
+            }
+            None
+        }
+        StoryAnimRole::Talk => {
+            if n.contains("death")
+                || n.contains("dead")
+                || n.contains("cringe")
+                || n.contains("flinch")
+            {
+                return None;
+            }
+            let is_transition = n.ends_with("_start") || n.ends_with("_end") || n.ends_with("_stop");
+            if n == "talk" || n == "talk_loop" || n == "talking_var1" {
+                return Some(100);
+            }
+            if (n.contains("talk") || n.contains("speak") || n.contains("dialogue")) && !is_transition
+            {
+                return Some(90);
+            }
+            if (n == "casual_var1"
+                || n == "casual_var1_loop"
+                || n == "emphatic_var1"
+                || n == "emphatic_var1_loop")
+                && !is_transition
+            {
+                return Some(85);
+            }
+            if (n.starts_with("casual_var")
+                || n.starts_with("emphatic_var")
+                || n.contains("gesture"))
+                && !is_transition
+            {
+                return Some(75);
+            }
+            if n.starts_with("wave_var") {
+                return Some(65);
+            }
+            if n.contains("talk") {
+                return Some(35);
+            }
+            None
+        }
+        StoryAnimRole::Idle => {
+            if n.contains("death")
+                || n.contains("dead")
+                || n.contains("turn")
+                || n.contains("injured")
+                || n.contains("leap")
+                || n.contains("shutdown")
+                || n.contains("blind")
+                || n.contains("crouch")
+                || n.contains("gunner_")
+                || n.contains("driver_")
+                || n.contains("closed")
+                || n.contains("open")
+                || n.contains("perch_")
+                || n.contains("dance")
+                || n.contains("typing")
+                || n.contains("startled")
+                || n.contains("wipebrow")
+                || n.contains("debris")
+                || n.contains("stomped")
+                || n.contains("riding")
+                || n.starts_with("add_")
+            {
+                return None;
+            }
+            if n == "idle" {
+                return Some(100);
+            }
+            if n == "idle_var1" || n == "idle_stand" || n == "idle_combat" {
+                return Some(96);
+            }
+            if n.starts_with("idle_var") || n.starts_with("idle_attention") {
+                return Some(90);
+            }
+            if n == "idle_patrol" || n == "idle_patrol_var1" {
+                return Some(82);
+            }
+            if n.contains("idle") {
+                return Some(70);
+            }
+            None
+        }
+    }
+}
+
+/// Deterministically classifies `sequence_name` into its primary [`StoryAnimRole`], or `None` if
+/// it is an unrelated transition, additive aim-offset, perch, or cinematic clip (host heuristic,
+/// **UNVERIFIED** in the running game).
+pub fn classify_story_anim_role(sequence_name: &str) -> Option<StoryAnimRole> {
+    // Check Death before Attack so elemental deaths like `Death_Fire_var1` never classify as Attack.
+    const ORDER: [StoryAnimRole; 5] = [
+        StoryAnimRole::Death,
+        StoryAnimRole::Attack,
+        StoryAnimRole::Move,
+        StoryAnimRole::Talk,
+        StoryAnimRole::Idle,
+    ];
+    let mut best: Option<(StoryAnimRole, u32)> = None;
+    for role in ORDER {
+        if let Some(score) = score_story_anim_for_role(sequence_name, role)
+            && best.is_none_or(|(_, best_score)| score > best_score)
+        {
+            best = Some((role, score));
+        }
+    }
+    best.map(|(role, _)| role)
+}
+
+/// Array typer for `MaterialInstanceConstant` (`TextureParameterValues`) and base `Material`
+/// (`Expressions`) tagged property walks.
+struct MaterialArrayTyper;
+
+impl ArrayTyper for MaterialArrayTyper {
+    fn element(&self, scope: &ArrayScope<'_>, property: &str) -> Option<ElementType> {
+        if !scope.path.is_empty() {
+            return None;
+        }
+        if property.eq_ignore_ascii_case("TextureParameterValues") {
+            Some(ElementType::Struct("TextureParameterValue".into()))
+        } else if property.eq_ignore_ascii_case("Expressions") {
+            Some(ElementType::Object)
+        } else {
+            None
+        }
+    }
+}
+
+/// Array typer for `AnimSet.TrackBoneNames` fallback matching.
+struct AnimSetTrackTyper;
+
+impl ArrayTyper for AnimSetTrackTyper {
+    fn element(&self, scope: &ArrayScope<'_>, property: &str) -> Option<ElementType> {
+        if scope.path.is_empty() && property.eq_ignore_ascii_case("TrackBoneNames") {
+            Some(ElementType::Name)
+        } else {
+            None
+        }
+    }
+}
+
+fn export_class_leaf(pkg: &Package, exp: i32) -> Option<String> {
+    let obj = pkg.object(exp).ok()?;
+    if obj.class == 0 {
+        return None;
+    }
+    let cls = pkg.path_of(obj.class).ok()?;
+    Some(cls.rsplit('.').next().unwrap_or(&cls).to_string())
+}
+
+fn path_leaf(path: &str) -> &str {
+    path.rsplit('.').next().unwrap_or(path)
+}
+
+/// Finds a `SkeletalMesh` export in `pkg` matching `hints` (ASCII case-insensitive):
+/// exact full path first, then exact leaf name, then leaf substring fallback.
+fn find_skeletal_mesh_export(pkg: &Package, hints: &[&str]) -> Option<(i32, String)> {
+    let mut skel_exports: Vec<(i32, String)> = Vec::new();
+    for idx in 1..=pkg.exports.len() {
+        let Ok(exp) = i32::try_from(idx) else { break };
+        if export_class_leaf(pkg, exp).as_deref() != Some("SkeletalMesh") {
+            continue;
+        }
+        if let Ok(path) = pkg.path_of(exp) {
+            skel_exports.push((exp, path));
+        }
+    }
+    if skel_exports.is_empty() {
+        return None;
+    }
+
+    // Pass 1: exact full path match in hint order.
+    for &hint in hints {
+        if let Some((exp, path)) = skel_exports
+            .iter()
+            .find(|(_, p)| p.eq_ignore_ascii_case(hint))
+        {
+            return Some((*exp, path.clone()));
+        }
+    }
+    // Pass 2: exact leaf name match in hint order.
+    for &hint in hints {
+        let hint_leaf = path_leaf(hint);
+        if let Some((exp, path)) = skel_exports
+            .iter()
+            .find(|(_, p)| path_leaf(p).eq_ignore_ascii_case(hint_leaf))
+        {
+            return Some((*exp, path.clone()));
+        }
+    }
+    // Pass 3: ASCII case-insensitive substring match on leaf name.
+    for &hint in hints {
+        let hint_leaf = path_leaf(hint).to_ascii_lowercase();
+        if hint_leaf.is_empty() {
+            continue;
+        }
+        if let Some((exp, path)) = skel_exports
+            .iter()
+            .find(|(_, p)| path_leaf(p).to_ascii_lowercase().contains(&hint_leaf))
+        {
+            return Some((*exp, path.clone()));
+        }
+    }
+    None
+}
+
+fn find_export_by_path_and_classes(
+    pkgs: &[&Package],
+    wanted: &str,
+    classes: &[&str],
+) -> Option<(usize, i32)> {
+    let wanted_leaf = path_leaf(wanted);
+    // Pass 1: exact path across all packages.
+    for (pkg_idx, &pkg) in pkgs.iter().enumerate() {
+        for idx in 1..=pkg.exports.len() {
+            let Ok(exp) = i32::try_from(idx) else { break };
+            let Some(cls) = export_class_leaf(pkg, exp) else {
+                continue;
+            };
+            if !classes.iter().any(|c| cls.eq_ignore_ascii_case(c)) {
+                continue;
+            }
+            if pkg
+                .path_of(exp)
+                .is_ok_and(|p| p.eq_ignore_ascii_case(wanted))
+            {
+                return Some((pkg_idx, exp));
+            }
+        }
+    }
+    // Pass 2: leaf name match across all packages.
+    for (pkg_idx, &pkg) in pkgs.iter().enumerate() {
+        for idx in 1..=pkg.exports.len() {
+            let Ok(exp) = i32::try_from(idx) else { break };
+            let Some(cls) = export_class_leaf(pkg, exp) else {
+                continue;
+            };
+            if !classes.iter().any(|c| cls.eq_ignore_ascii_case(c)) {
+                continue;
+            }
+            if pkg
+                .path_of(exp)
+                .is_ok_and(|p| path_leaf(&p).eq_ignore_ascii_case(wanted_leaf))
+            {
+                return Some((pkg_idx, exp));
+            }
+        }
+    }
+    None
+}
+
+fn find_struct_field<'a>(fields: &'a [PropEntry], name: &str) -> Option<&'a PropValue> {
+    fields
+        .iter()
+        .find(|e| e.index == 0 && e.name.eq_ignore_ascii_case(name))
+        .map(|e| &e.value)
+}
+
+fn diffuse_param_priority(param_name: &str) -> Option<u32> {
+    let lower = param_name.to_ascii_lowercase();
+    if lower.contains("normal")
+        || lower.contains("nrm")
+        || lower.contains("mask")
+        || lower.contains("comp")
+        || lower.contains("emis")
+        || lower.contains("spec")
+        || lower.contains("pattern")
+        || lower.contains("fireeffect")
+    {
+        return None;
+    }
+    if lower == "p_diffuse" {
+        Some(100)
+    } else if lower == "diffuse" || lower == "diffusetexture" {
+        Some(95)
+    } else if lower == "basecolor" || lower == "color" || lower == "albedo" {
+        Some(85)
+    } else if lower.contains("diffuse") || lower.ends_with("_dif") || lower.ends_with("_diff") {
+        Some(75)
+    } else {
+        None
+    }
+}
+
+fn diffuse_tex_path_priority(tex_path: &str) -> Option<u32> {
+    let leaf = path_leaf(tex_path).to_ascii_lowercase();
+    if leaf.contains("normal")
+        || leaf.ends_with("_nrm")
+        || leaf.ends_with("_n")
+        || leaf.ends_with("_comp")
+        || leaf.ends_with("_msk")
+        || leaf.contains("mask")
+        || leaf.contains("emis")
+        || leaf.contains("stub")
+        || leaf.contains("missingtexture")
+    {
+        return None;
+    }
+    if leaf.ends_with("_dif") || leaf.ends_with("_diff") || leaf.ends_with("_d") {
+        Some(90)
+    } else if leaf.contains("dif") || leaf.contains("color") || leaf.contains("albedo") {
+        Some(70)
+    } else {
+        Some(40)
+    }
+}
+
+/// Resolves the diffuse `Texture2D` export path referenced by a `MaterialInstanceConstant` (walking
+/// its `Parent` chain up to [`MAX_MATERIAL_PARENT_DEPTH`], cycle-safe) or a base `Material`
+/// (`Expressions` -> `Texture`), searching across `pkgs`.
+fn resolve_diffuse_texture_path_from_material(
+    pkgs: &[&Package],
+    material_path: &str,
+) -> Option<String> {
+    let mut visited: DetSet<String> = DetSet::new();
+    let mut current = material_path.to_string();
+
+    for _ in 0..MAX_MATERIAL_PARENT_DEPTH {
+        let key = current.to_ascii_lowercase();
+        if key.is_empty() || key == "none" || !visited.insert(key) {
+            return None;
+        }
+        let Some((pkg_idx, exp)) = find_export_by_path_and_classes(
+            pkgs,
+            &current,
+            &["MaterialInstanceConstant", "Material"],
+        ) else {
+            return None;
+        };
+        let pkg = pkgs[pkg_idx];
+        let cls = export_class_leaf(pkg, exp)?;
+        let Ok(walked) = props::read_tagged(
+            pkg,
+            exp,
+            SKELETAL_MESH_PROPERTY_OFFSET,
+            &MaterialArrayTyper,
+        ) else {
+            return None;
+        };
+
+        if cls.eq_ignore_ascii_case("MaterialInstanceConstant") {
+            let mut best: Option<(u32, String)> = None;
+            let mut parent_path: Option<String> = None;
+
+            for entry in &walked.entries {
+                if entry.index != 0 {
+                    continue;
+                }
+                if entry.name.eq_ignore_ascii_case("Parent")
+                    && let PropValue::Object(parent_ref) = entry.value
+                    && parent_ref != 0
+                    && let Ok(p) = pkg.path_of(parent_ref)
+                {
+                    parent_path = Some(p);
+                } else if entry.name.eq_ignore_ascii_case("TextureParameterValues")
+                    && let PropValue::Array(items) = &entry.value
+                {
+                    for item in items {
+                        let PropValue::Struct { fields, .. } = item else {
+                            continue;
+                        };
+                        let Some(PropValue::Name(param_name)) =
+                            find_struct_field(fields, "ParameterName")
+                        else {
+                            continue;
+                        };
+                        let Some(PropValue::Object(tex_ref)) =
+                            find_struct_field(fields, "ParameterValue")
+                        else {
+                            continue;
+                        };
+                        if *tex_ref == 0 {
+                            continue;
+                        }
+                        let Some(score) = diffuse_param_priority(param_name) else {
+                            continue;
+                        };
+                        let Ok(tex_path) = pkg.path_of(*tex_ref) else {
+                            continue;
+                        };
+                        if best.as_ref().is_none_or(|(b, _)| score > *b) {
+                            best = Some((score, tex_path));
+                        }
+                    }
+                }
+            }
+            if let Some((_, tex_path)) = best {
+                return Some(tex_path);
+            }
+            if let Some(next_parent) = parent_path {
+                current = next_parent;
+                continue;
+            }
+            return None;
+        } else {
+            // Base `Material`: inspect `Expressions` for `Texture` properties on texture sample nodes.
+            let mut best: Option<(u32, String)> = None;
+            for entry in &walked.entries {
+                if entry.index != 0 || !entry.name.eq_ignore_ascii_case("Expressions") {
+                    continue;
+                }
+                let PropValue::Array(items) = &entry.value else {
+                    continue;
+                };
+                for item in items {
+                    let PropValue::Object(expr_ref) = *item else {
+                        continue;
+                    };
+                    if expr_ref <= 0 {
+                        continue;
+                    }
+                    let Ok(expr_walked) = props::read_tagged(
+                        pkg,
+                        expr_ref,
+                        SKELETAL_MESH_PROPERTY_OFFSET,
+                        &props::NoArrayTypes,
+                    ) else {
+                        continue;
+                    };
+                    let mut param_name: Option<&str> = None;
+                    let mut tex_ref: Option<i32> = None;
+                    for field in &expr_walked.entries {
+                        if field.index != 0 {
+                            continue;
+                        }
+                        if field.name.eq_ignore_ascii_case("ParameterName")
+                            && let PropValue::Name(ref s) = field.value
+                        {
+                            param_name = Some(s.as_str());
+                        } else if field.name.eq_ignore_ascii_case("Texture")
+                            && let PropValue::Object(r) = field.value
+                            && r != 0
+                        {
+                            tex_ref = Some(r);
+                        }
+                    }
+                    let Some(r) = tex_ref else { continue };
+                    let Ok(tex_path) = pkg.path_of(r) else {
+                        continue;
+                    };
+                    let score = param_name
+                        .and_then(diffuse_param_priority)
+                        .or_else(|| diffuse_tex_path_priority(&tex_path));
+                    if let Some(score) = score
+                        && best.as_ref().is_none_or(|(b, _)| score > *b)
+                    {
+                        best = Some((score, tex_path));
+                    }
+                }
+            }
+            return best.map(|(_, tex_path)| tex_path);
+        }
+    }
+    None
+}
+
+/// Orders `mesh.material_paths` by total triangle count in `mesh.mesh.sections` descending (tie-
+/// broken by material slot index ascending), so multi-material NPCs (such as Hammerlock, whose
+/// Head is slot 0 and Body is slot 1) prioritize their dominant body material first (**UNVERIFIED**).
+fn ranked_mesh_material_paths<'a>(
+    mesh: &'a NativeSkeletalMesh,
+    material_overrides: &'a [&'a str],
+) -> Vec<&'a str> {
+    let mut tri_totals = vec![0usize; mesh.material_paths.len()];
+    for section in &mesh.mesh.sections {
+        if let Some(slot) = tri_totals.get_mut(section.material) {
+            *slot = slot.saturating_add(section.triangle_count);
+        }
+    }
+    let mut slot_order: Vec<usize> = (0..mesh.material_paths.len()).collect();
+    slot_order.sort_by(|&a, &b| tri_totals[b].cmp(&tri_totals[a]).then_with(|| a.cmp(&b)));
+
+    let mut out: Vec<&'a str> = Vec::new();
+    let mut seen: DetSet<String> = DetSet::new();
+    for &override_path in material_overrides {
+        let trimmed = override_path.trim();
+        if !trimmed.is_empty()
+            && !trimmed.eq_ignore_ascii_case("none")
+            && seen.insert(trimmed.to_ascii_lowercase())
+        {
+            out.push(trimmed);
+        }
+    }
+    for slot in slot_order {
+        let p = mesh.material_paths[slot].as_str();
+        if !p.is_empty() && !p.eq_ignore_ascii_case("none") && seen.insert(p.to_ascii_lowercase()) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+fn decode_diffuse_rgba_with_cache(
+    pkgs: &[&Package],
+    tex_path: &str,
+    tfc_dir: Option<&Path>,
+    tex_cache: &mut DetMap<(usize, i32), Option<(u32, u32, Vec<u8>)>>,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let (tex_pkg_idx, tex_exp) = find_export_by_path_and_classes(pkgs, tex_path, &["Texture2D"])?;
+    let key = (tex_pkg_idx, tex_exp);
+    if let Some(cached) = tex_cache.get(&key) {
+        return cached.clone();
+    }
+    let tfc_root = tfc_dir.unwrap_or_else(|| Path::new(""));
+    let decoded = read_texture(
+        pkgs[tex_pkg_idx],
+        tex_exp,
+        SKELETAL_MESH_PROPERTY_OFFSET,
+        &props::NoArrayTypes,
+        tfc_root,
+    )
+    .ok()
+    .and_then(|asset| {
+        asset
+            .mips
+            .into_iter()
+            .max_by_key(|m| u64::from(m.width) * u64::from(m.height))
+            .map(|mip| (mip.width, mip.height, mip.rgba))
+    });
+    tex_cache.insert(key, decoded.clone());
+    decoded
+}
+
+/// Resolves and decodes the primary diffuse `Texture2D` for `mesh` from `pkg` via its
+/// `MaterialInstanceConstant` / `Material` chain and `ow-assets`'s [`read_texture`] + TFC
+/// pipeline. Returns `None` cleanly if no diffuse texture is found or if TFC-streamed mips are
+/// unavailable when `tfc_dir` is `None`.
+pub fn extract_diffuse_for_skeletal_mesh(
+    pkg: &Package,
+    mesh: &NativeSkeletalMesh,
+    tfc_dir: Option<&Path>,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let mut tex_cache = DetMap::new();
+    extract_diffuse_for_skeletal_mesh_cached(&[pkg], mesh, &[], tfc_dir, &mut tex_cache)
+}
+
+/// Cross-package variant of [`extract_diffuse_for_skeletal_mesh`] supporting archetype-specific
+/// material overrides and split map sublevels (for example `Glacial_Dynamic.upk` referencing
+/// `Mati_ClapTrapBody` / `ClapTrap_Dif` stored in `Glacial_P.upk`).
+pub fn extract_diffuse_for_skeletal_mesh_from_packages(
+    pkgs: &[&Package],
+    mesh: &NativeSkeletalMesh,
+    material_overrides: &[&str],
+    tfc_dir: Option<&Path>,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let mut tex_cache = DetMap::new();
+    extract_diffuse_for_skeletal_mesh_cached(pkgs, mesh, material_overrides, tfc_dir, &mut tex_cache)
+}
+
+fn extract_diffuse_for_skeletal_mesh_cached(
+    pkgs: &[&Package],
+    mesh: &NativeSkeletalMesh,
+    material_overrides: &[&str],
+    tfc_dir: Option<&Path>,
+    tex_cache: &mut DetMap<(usize, i32), Option<(u32, u32, Vec<u8>)>>,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let candidates = ranked_mesh_material_paths(mesh, material_overrides);
+    for mat_path in candidates {
+        let Some(tex_path) = resolve_diffuse_texture_path_from_material(pkgs, mat_path) else {
+            continue;
+        };
+        if let Some(rgba) = decode_diffuse_rgba_with_cache(pkgs, &tex_path, tfc_dir, tex_cache) {
+            return Some(rgba);
+        }
+    }
+    None
+}
+
+/// Finds `AnimSet` exports in `pkgs` matching `hints`, or falls back to any `AnimSet` export in
+/// `pkgs` whose `TrackBoneNames` shares at least one bone name with `mesh`.
+fn discover_candidate_anim_sets(
+    pkgs: &[&Package],
+    hints: &[&str],
+    mesh: &SkeletalMesh,
+) -> Vec<(usize, String)> {
+    let mut out: Vec<(usize, String)> = Vec::new();
+    let mut seen: DetSet<(usize, String)> = DetSet::new();
+
+    // Pass 1: hinted AnimSets in priority order across packages.
+    for &hint in hints {
+        let hint_leaf = path_leaf(hint);
+        for (pkg_idx, &pkg) in pkgs.iter().enumerate() {
+            for idx in 1..=pkg.exports.len() {
+                let Ok(exp) = i32::try_from(idx) else { break };
+                if export_class_leaf(pkg, exp).as_deref() != Some("AnimSet") {
+                    continue;
+                }
+                let Ok(path) = pkg.path_of(exp) else { continue };
+                if path.eq_ignore_ascii_case(hint) || path_leaf(&path).eq_ignore_ascii_case(hint_leaf)
+                {
+                    let key = (pkg_idx, path.to_ascii_lowercase());
+                    if seen.insert(key) {
+                        out.push((pkg_idx, path));
+                    }
+                }
+            }
+        }
+    }
+    if !out.is_empty() {
+        return out;
+    }
+
+    // Pass 2 (fallback for synthetic or unhinted packages): any AnimSet sharing at least one bone
+    // name (ASCII case-insensitive) with `mesh.bones`.
+    let mesh_bones: DetSet<String> = mesh
+        .bones
+        .iter()
+        .map(|b| b.name.to_ascii_lowercase())
+        .collect();
+    for (pkg_idx, &pkg) in pkgs.iter().enumerate() {
+        for idx in 1..=pkg.exports.len() {
+            let Ok(exp) = i32::try_from(idx) else { break };
+            if export_class_leaf(pkg, exp).as_deref() != Some("AnimSet") {
+                continue;
+            }
+            let Ok(walked) = props::read_tagged(
+                pkg,
+                exp,
+                SKELETAL_MESH_PROPERTY_OFFSET,
+                &AnimSetTrackTyper,
+            ) else {
+                continue;
+            };
+            let shares_bone = walked.entries.iter().any(|e| {
+                e.index == 0
+                    && e.name.eq_ignore_ascii_case("TrackBoneNames")
+                    && matches!(
+                        &e.value,
+                        PropValue::Array(items)
+                            if items.iter().any(|it| matches!(
+                                it,
+                                PropValue::Name(name) if mesh_bones.contains(&name.to_ascii_lowercase())
+                            ))
+                    )
+            });
+            if shares_bone && let Ok(path) = pkg.path_of(exp) {
+                let key = (pkg_idx, path.to_ascii_lowercase());
+                if seen.insert(key) {
+                    out.push((pkg_idx, path));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn load_clips_for_mesh(
+    pkgs: &[&Package],
+    mesh: &SkeletalMesh,
+    anim_set_hints: &[&str],
+    anim_cache: &mut DetMap<(usize, String), Option<AnimSet>>,
+) -> DetMap<StoryAnimRole, LoadedStoryActorClip> {
+    let candidates = discover_candidate_anim_sets(pkgs, anim_set_hints, mesh);
+    if candidates.is_empty() {
+        return DetMap::new();
+    }
+
+    // Decode each referenced AnimSet at most once across all actors in a map load.
+    let mut keys: Vec<(usize, String)> = Vec::with_capacity(candidates.len());
+    for (pkg_idx, set_path) in candidates {
+        let key = (pkg_idx, set_path.to_ascii_lowercase());
+        if !anim_cache.contains_key(&key) {
+            let decoded = load_anim_set(pkgs[pkg_idx], &set_path).ok();
+            anim_cache.insert(key.clone(), decoded);
+        }
+        if anim_cache.get(&key).is_some_and(Option::is_some) {
+            keys.push(key);
+        }
+    }
+
+    // Rank all candidate sequences per role so we only run `bind_sequence_by_bone_name` on the
+    // winning sequence(s) for each role (deterministic tie-breaking by score desc, set order asc,
+    // sequence index asc).
+    let mut per_role: DetMap<StoryAnimRole, Vec<(u32, usize, usize)>> = DetMap::new();
+    for (set_order, key) in keys.iter().enumerate() {
+        let Some(Some(anim_set)) = anim_cache.get(key) else {
+            continue;
+        };
+        for (seq_idx, seq) in anim_set.sequences.iter().enumerate() {
+            if let Some(role) = classify_story_anim_role(&seq.name)
+                && let Some(score) = score_story_anim_for_role(&seq.name, role)
+            {
+                per_role
+                    .entry(role)
+                    .or_default()
+                    .push((score, set_order, seq_idx));
+            }
+        }
+    }
+
+    let mut clips: DetMap<StoryAnimRole, LoadedStoryActorClip> = DetMap::new();
+    for (role, mut ranked) in per_role {
+        ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+        for (_, set_order, seq_idx) in ranked {
+            let Some(Some(anim_set)) = anim_cache.get(&keys[set_order]) else {
+                continue;
+            };
+            let Some(bound) = bind_sequence_by_bone_name(anim_set, seq_idx, mesh) else {
+                continue;
+            };
+            let sequence = anim_set.sequences[seq_idx].clone();
+            let duration_sec = if sequence.frame_rate.is_finite() && sequence.frame_rate > 0.0 {
+                let d = (sequence.frame_count as f64) / f64::from(sequence.frame_rate);
+                let d32 = d as f32;
+                if d32.is_finite() && d32 >= 0.0 { d32 } else { 0.0 }
+            } else {
+                0.0
+            };
+            let name = sequence.name.clone();
+            clips.insert(
+                role,
+                LoadedStoryActorClip {
+                    role,
+                    name,
+                    sequence,
+                    bound,
+                    duration_sec,
+                },
+            );
+            break;
+        }
+    }
+    clips
+}
+
+fn load_story_actor_from_packages_cached(
+    pkgs: &[&Package],
+    tfc_dir: Option<&Path>,
+    archetype: StoryActorArchetype,
+    tex_cache: &mut DetMap<(usize, i32), Option<(u32, u32, Vec<u8>)>>,
+    anim_cache: &mut DetMap<(usize, String), Option<AnimSet>>,
+) -> Option<LoadedStoryActorAsset> {
+    let hints = archetype.mesh_search_hints();
+    let mut found_mesh: Option<(usize, i32, String)> = None;
+    for (pkg_idx, &pkg) in pkgs.iter().enumerate() {
+        if let Some((exp, path)) = find_skeletal_mesh_export(pkg, hints.mesh_exports) {
+            found_mesh = Some((pkg_idx, exp, path));
+            break;
+        }
+    }
+    let (mesh_pkg_idx, mesh_exp, mesh_export) = found_mesh?;
+    let mesh_pkg = pkgs[mesh_pkg_idx];
+    let mesh = lod0_to_skeletal_mesh(mesh_pkg, mesh_exp).ok()?;
+    let (ground_offset_z_uu, bounds_height_uu) = compute_mesh_vertical_bounds(
+        &mesh.mesh,
+        mesh.bounds_origin[2],
+        mesh.bounds_extent[2],
+    );
+    let diffuse_rgba = extract_diffuse_for_skeletal_mesh_cached(
+        pkgs,
+        &mesh,
+        hints.material_overrides,
+        tfc_dir,
+        tex_cache,
+    );
+    let clips = load_clips_for_mesh(pkgs, &mesh.mesh, hints.anim_sets, anim_cache);
+
+    Some(LoadedStoryActorAsset {
+        archetype,
+        package_name: mesh_pkg.name.clone(),
+        mesh_export,
+        mesh,
+        diffuse_rgba,
+        clips,
+        bounds_height_uu,
+        ground_offset_z_uu,
+    })
+}
+
+/// Loads `archetype`'s LOD 0 [`NativeSkeletalMesh`], optional RGBA8 diffuse texture, bound
+/// [`StoryAnimRole`] clips, and vertical ground bounds from a single already-loaded [`Package`].
+///
+/// Returns `None` cleanly if `pkg` does not contain a matching `SkeletalMesh` export or if LOD 0
+/// decoding fails. Missing diffuse textures (including absent `.tfc` files when `tfc_dir` is
+/// `None`) and missing `AnimSet`s degrade gracefully to `None` / empty `clips`.
+pub fn load_story_actor_from_package(
+    pkg: &Package,
+    tfc_dir: Option<&Path>,
+    archetype: StoryActorArchetype,
+) -> Option<LoadedStoryActorAsset> {
+    let mut tex_cache = DetMap::new();
+    let mut anim_cache = DetMap::new();
+    load_story_actor_from_packages_cached(&[pkg], tfc_dir, archetype, &mut tex_cache, &mut anim_cache)
+}
+
+fn resolve_effective_cooked_dir(dir: &Path) -> PathBuf {
+    if let Ok(Some(cooked)) = install::cooked_folder(dir) {
+        return cooked;
+    }
+    dir.to_path_buf()
+}
+
+fn ends_with_ascii_ignore_case(s: &str, ascii_suffix: &str) -> bool {
+    let sb = s.as_bytes();
+    let suf = ascii_suffix.as_bytes();
+    sb.len() >= suf.len() && sb[sb.len() - suf.len()..].eq_ignore_ascii_case(suf)
+}
+
+fn strip_ascii_suffix_ignore_case<'a>(s: &'a str, ascii_suffix: &str) -> Option<&'a str> {
+    if ends_with_ascii_ignore_case(s, ascii_suffix) {
+        // Safe UTF-8 boundary: `ascii_suffix` is pure ASCII, so `s.len() - ascii_suffix.len()`
+        // always falls on a valid char boundary.
+        Some(&s[..s.len() - ascii_suffix.len()])
+    } else {
+        None
+    }
+}
+
+fn normalize_map_base_stem(map_stem: &str) -> String {
+    let trimmed = map_stem.trim();
+    let without_ext = strip_ascii_suffix_ignore_case(trimmed, ".upk").unwrap_or(trimmed);
+    strip_ascii_suffix_ignore_case(without_ext, "_p")
+        .unwrap_or(without_ext)
+        .to_string()
+}
+
+fn is_skipped_sublevel(stem: &str) -> bool {
+    let lower = stem.to_ascii_lowercase();
+    SKIPPED_SUBLEVEL_SUFFIXES
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
+}
+
+/// Reads `LevelStreaming*` `PackageName` properties from a persistent map package so streaming
+/// sublevels (such as `SouthernShelf_Dynamic`, `SouthernShelf_Freighter`, `Sanctuary_Combat`) are
+/// discovered automatically without hardcoding every sublevel suffix.
+fn discover_streaming_sublevel_filenames(persistent_pkg: &Package) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut seen: DetSet<String> = DetSet::new();
+    for idx in 1..=persistent_pkg.exports.len() {
+        let Ok(exp) = i32::try_from(idx) else { break };
+        let Some(cls) = export_class_leaf(persistent_pkg, exp) else {
+            continue;
+        };
+        if !cls.to_ascii_lowercase().starts_with("levelstreaming") {
+            continue;
+        }
+        let Ok(walked) = props::read_tagged(
+            persistent_pkg,
+            exp,
+            SKELETAL_MESH_PROPERTY_OFFSET,
+            &props::NoArrayTypes,
+        ) else {
+            continue;
+        };
+        for entry in &walked.entries {
+            if entry.index == 0
+                && entry.name.eq_ignore_ascii_case("PackageName")
+                && let PropValue::Name(ref sub) = entry.value
+            {
+                let sub_trim = sub.trim();
+                if sub_trim.is_empty()
+                    || sub_trim.eq_ignore_ascii_case("none")
+                    || is_skipped_sublevel(sub_trim)
+                {
+                    continue;
+                }
+                let filename = if ends_with_ascii_ignore_case(sub_trim, ".upk") {
+                    sub_trim.to_string()
+                } else {
+                    format!("{sub_trim}.upk")
+                };
+                if seen.insert(filename.to_ascii_lowercase()) {
+                    names.push(filename);
+                }
+            }
+        }
+    }
+    names
+}
+
+/// Loads `paths` concurrently using bounded `std::thread::scope` workers (`1..=MAX_CAST_LOAD_WORKERS`)
+/// while returning loaded packages in the exact deterministic input order of `paths`.
+fn load_packages_parallel(paths: &[PathBuf]) -> Vec<Option<Arc<Package>>> {
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    let cpus = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1);
+    let workers = cpus.clamp(1, MAX_CAST_LOAD_WORKERS).min(paths.len());
+    if workers <= 1 {
+        return paths.iter().map(|p| Package::load(p).ok()).collect();
+    }
+
+    let next = AtomicUsize::new(0);
+    let next_ref = &next;
+    let per_worker: Vec<Vec<(usize, Option<Arc<Package>>)>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= paths.len() {
+                            break;
+                        }
+                        local.push((idx, Package::load(&paths[idx]).ok()));
+                    }
+                    local
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect()
+    });
+
+    let mut slots: Vec<Option<Option<Arc<Package>>>> = (0..paths.len()).map(|_| None).collect();
+    for batch in per_worker {
+        for (idx, pkg) in batch {
+            slots[idx] = Some(pkg);
+        }
+    }
+    slots
+        .into_iter()
+        .map(|slot| slot.expect("every package path was processed"))
+        .collect()
+}
+
+fn queue_unique_upk(
+    cooked: &Path,
+    filename: &str,
+    seen_files: &mut DetSet<String>,
+    pending: &mut Vec<PathBuf>,
+) {
+    let key = filename.trim().to_ascii_lowercase();
+    if key.is_empty() || seen_files.contains(&key) {
+        return;
+    }
+    if let Ok(Some(path)) = install::resolve_child(cooked, filename.trim())
+        && path.is_file()
+        && seen_files.insert(key)
+    {
+        pending.push(path);
+    }
+}
+
+/// Loads all requested opening-campaign `archetypes` for `map_stem` (e.g. `"Glacial_P"`,
+/// `"SouthernShelf_P"`, `"Ice_P"`, `"Sanctuary_P"`) from `cooked_dir` (accepting either
+/// `WillowGame/CookedPCConsole` or a Borderlands 2 install root).
+///
+/// Each `.upk` package is loaded **at most once** (deduplicated case-insensitively for Windows and
+/// Aspyr Linux, with bounded `std::thread::scope` parallel package loading). Packages belonging to
+/// `map_stem` (its `_Dynamic`, `_P`, and discovered streaming sublevels) are searched first; any
+/// remaining requested archetypes fall back to their own [`StoryActorArchetype::mesh_search_hints`]
+/// packages, still loading every unique `.upk` file at most once.
+pub fn load_story_cast_for_map(
+    cooked_dir: &Path,
+    map_stem: &str,
+    archetypes: &[StoryActorArchetype],
+) -> DetMap<StoryActorArchetype, LoadedStoryActorAsset> {
+    if archetypes.is_empty() {
+        return DetMap::new();
+    }
+    let cooked = resolve_effective_cooked_dir(cooked_dir);
+    if !cooked.is_dir() {
+        return DetMap::new();
+    }
+
+    // Deduplicate requested archetypes while preserving deterministic order.
+    let mut unique_archetypes: Vec<StoryActorArchetype> = Vec::new();
+    let mut seen_arch: DetSet<StoryActorArchetype> = DetSet::new();
+    for &arch in archetypes {
+        if seen_arch.insert(arch) {
+            unique_archetypes.push(arch);
+        }
+    }
+
+    let mut seen_files: DetSet<String> = DetSet::new();
+    let mut loaded_pkgs: Vec<Arc<Package>> = Vec::new();
+
+    // Stage 1: Load the map's own _Dynamic and _P packages first (each at most once), plus any
+    // non-audio/light/fx/px streaming sublevels declared by the persistent map.
+    let base_stem = normalize_map_base_stem(map_stem);
+    if !base_stem.is_empty() {
+        let mut stage1_paths = Vec::new();
+        let dynamic_name = format!("{base_stem}_Dynamic.upk");
+        let persistent_name = format!("{base_stem}_P.upk");
+        queue_unique_upk(&cooked, &dynamic_name, &mut seen_files, &mut stage1_paths);
+        queue_unique_upk(&cooked, &persistent_name, &mut seen_files, &mut stage1_paths);
+        if !map_stem.trim().is_empty() {
+            let trimmed = map_stem.trim();
+            let exact = if ends_with_ascii_ignore_case(trimmed, ".upk") {
+                trimmed.to_string()
+            } else {
+                format!("{trimmed}.upk")
+            };
+            queue_unique_upk(&cooked, &exact, &mut seen_files, &mut stage1_paths);
+        }
+
+        let stage1_loaded = load_packages_parallel(&stage1_paths);
+        let mut extra_sublevel_names = Vec::new();
+        for pkg in stage1_loaded.into_iter().flatten() {
+            if pkg.name.to_ascii_lowercase().ends_with("_p") {
+                extra_sublevel_names.extend(discover_streaming_sublevel_filenames(&pkg));
+            }
+            loaded_pkgs.push(pkg);
+        }
+
+        let mut sublevel_paths = Vec::new();
+        for sub_name in extra_sublevel_names {
+            queue_unique_upk(&cooked, &sub_name, &mut seen_files, &mut sublevel_paths);
+        }
+        for pkg in load_packages_parallel(&sublevel_paths).into_iter().flatten() {
+            loaded_pkgs.push(pkg);
+        }
+    }
+
+    let mut result: DetMap<StoryActorArchetype, LoadedStoryActorAsset> = DetMap::new();
+    let mut tex_cache: DetMap<(usize, i32), Option<(u32, u32, Vec<u8>)>> = DetMap::new();
+    let mut anim_cache: DetMap<(usize, String), Option<AnimSet>> = DetMap::new();
+
+    if !loaded_pkgs.is_empty() {
+        let pkg_refs: Vec<&Package> = loaded_pkgs.iter().map(Arc::as_ref).collect();
+        for &arch in &unique_archetypes {
+            if let Some(asset) = load_story_actor_from_packages_cached(
+                &pkg_refs,
+                Some(&cooked),
+                arch,
+                &mut tex_cache,
+                &mut anim_cache,
+            ) {
+                result.insert(arch, asset);
+            }
+        }
+    }
+
+    // Stage 2: For any requested archetypes not yet resolved (or missing diffuse/clips because
+    // they live in another campaign map), load each remaining unique hinted UPK at most once.
+    let needs_fallback: Vec<StoryActorArchetype> = unique_archetypes
+        .iter()
+        .copied()
+        .filter(|a| match result.get(a) {
+            None => true,
+            Some(loaded) => loaded.diffuse_rgba.is_none() || loaded.clips.is_empty(),
+        })
+        .collect();
+
+    if !needs_fallback.is_empty() {
+        let mut fallback_paths = Vec::new();
+        for &arch in &needs_fallback {
+            for &pkg_hint in arch.mesh_search_hints().packages {
+                queue_unique_upk(&cooked, pkg_hint, &mut seen_files, &mut fallback_paths);
+            }
+        }
+        if !fallback_paths.is_empty() {
+            let newly_loaded = load_packages_parallel(&fallback_paths);
+            for pkg in newly_loaded.into_iter().flatten() {
+                loaded_pkgs.push(pkg);
+            }
+            let pkg_refs: Vec<&Package> = loaded_pkgs.iter().map(Arc::as_ref).collect();
+            for &arch in &needs_fallback {
+                if let Some(asset) = load_story_actor_from_packages_cached(
+                    &pkg_refs,
+                    Some(&cooked),
+                    arch,
+                    &mut tex_cache,
+                    &mut anim_cache,
+                ) {
+                    let replace = match result.get(&arch) {
+                        None => true,
+                        Some(prev) => {
+                            (asset.diffuse_rgba.is_some() && prev.diffuse_rgba.is_none())
+                                || asset.clips.len() > prev.clips.len()
+                        }
+                    };
+                    if replace {
+                        result.insert(arch, asset);
+                    }
+                }
+            }
+        }
+    }
+
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::skeletal::{Bone, BoneTransform, Influence, SkinSection, SkinVertex};
+    use ow_package::testkit::PackageBuilder;
+
+    #[test]
+    fn story_actor_archetype_metadata_covers_all_13_opening_cast_characters() {
+        assert_eq!(StoryActorArchetype::ALL.len(), 13);
+
+        let mut names = DetSet::new();
+        let mut friendly_count = 0usize;
+        let mut boss_count = 0usize;
+        let mut enemy_count = 0usize;
+
+        for &arch in StoryActorArchetype::ALL {
+            assert!(!arch.display_name().is_empty(), "{arch:?} display_name");
+            assert!(
+                names.insert(arch.display_name()),
+                "duplicate display_name {}",
+                arch.display_name()
+            );
+            assert!(
+                arch.default_scale() > 0.0 && arch.default_scale().is_finite(),
+                "{arch:?} scale"
+            );
+            assert!(
+                arch.capsule_height_uu() > 0.0 && arch.capsule_height_uu().is_finite(),
+                "{arch:?} capsule height"
+            );
+            assert!(
+                !(arch.is_boss() && arch.is_friendly_npc()),
+                "{arch:?} cannot be both boss and friendly NPC"
+            );
+
+            if arch.is_friendly_npc() {
+                friendly_count += 1;
+            } else if arch.is_boss() {
+                boss_count += 1;
+            } else {
+                enemy_count += 1;
+            }
+
+            let hints = arch.mesh_search_hints();
+            assert!(!hints.packages.is_empty(), "{arch:?} packages");
+            assert!(!hints.mesh_exports.is_empty(), "{arch:?} mesh_exports");
+            assert!(!hints.material_overrides.is_empty(), "{arch:?} material_overrides");
+            assert!(!hints.anim_sets.is_empty(), "{arch:?} anim_sets");
+        }
+
+        assert_eq!(friendly_count, 4, "Claptrap, Hammerlock, Marcus, Scooter");
+        assert_eq!(enemy_count, 5, "Monglet, Bullymong, Psycho, Marauder, SkagPup");
+        assert_eq!(boss_count, 4, "KnuckleDragger, Boom, Bewm, CaptainFlynt");
+
+        // Relative scale relationships observed from cooked archetypes.
+        assert!(
+            StoryActorArchetype::BullymongMonglet.default_scale()
+                < StoryActorArchetype::BullymongAdult.default_scale()
+        );
+        assert!(
+            StoryActorArchetype::BossBoom.default_scale()
+                < StoryActorArchetype::BossBewm.default_scale()
+        );
+        assert!(StoryActorArchetype::BossCaptainFlynt.default_scale() > 1.0);
+    }
+
+    #[test]
+    fn story_anim_role_classification_is_deterministic_and_accurate() {
+        // Primary roles across NPC, Bullymong, Bandit, Nomad, Skag, and generic clip names.
+        for clip in ["Idle", "Idle_var1", "Idle_Attention_var1", "Idle_Patrol", "idle"] {
+            assert_eq!(
+                classify_story_anim_role(clip),
+                Some(StoryAnimRole::Idle),
+                "expected Idle for {clip}"
+            );
+        }
+        for clip in [
+            "Run_F",
+            "Run_F_var1",
+            "move_F_var1",
+            "Walk_F",
+            "Jog_F",
+            "Sprint",
+            "Patrol_Walk_F",
+            "walk",
+            "run",
+        ] {
+            assert_eq!(
+                classify_story_anim_role(clip),
+                Some(StoryAnimRole::Move),
+                "expected Move for {clip}"
+            );
+        }
+        for clip in [
+            "Attack_Melee_var1",
+            "Attack_Punch_var1",
+            "Attack_Bite_01",
+            "Boss_Charge_Strike",
+            "Melee_Weapon_var1",
+            "Melee",
+            "ADD_Firing",
+            "shoot",
+            "attack",
+        ] {
+            assert_eq!(
+                classify_story_anim_role(clip),
+                Some(StoryAnimRole::Attack),
+                "expected Attack for {clip}"
+            );
+        }
+        for clip in [
+            "Death_Var1",
+            "Death_Critical",
+            "Death_Fire_var1",
+            "Death_Head",
+            "Death_Shield",
+            "death",
+            "Explode",
+        ] {
+            assert_eq!(
+                classify_story_anim_role(clip),
+                Some(StoryAnimRole::Death),
+                "expected Death for {clip}"
+            );
+        }
+        for clip in [
+            "Talk_Loop",
+            "Talking_Var1",
+            "Casual_Var1",
+            "Emphatic_var1",
+            "Perch_Talk1_Loop",
+            "Wave_var1",
+            "talk",
+        ] {
+            assert_eq!(
+                classify_story_anim_role(clip),
+                Some(StoryAnimRole::Talk),
+                "expected Talk for {clip}"
+            );
+        }
+
+        // Unrelated or excluded clips must not falsely match.
+        for ignored in [
+            "",
+            "Titlecard_Knuckledragger",
+            "PhaseLock_Loop",
+            "Aimoffset_Cc",
+            "HardFlinch_Crit_Head",
+            "Idle_Turn_90_L",
+            "pokefire_loop",
+        ] {
+            assert_eq!(
+                classify_story_anim_role(ignored),
+                None,
+                "expected None for {ignored}"
+            );
+        }
+
+        // Priority ordering: primary forward/loop clips outscore fallback variants.
+        assert!(
+            score_story_anim_for_role("Idle", StoryAnimRole::Idle).unwrap()
+                > score_story_anim_for_role("Idle_Patrol", StoryAnimRole::Idle).unwrap()
+        );
+        assert!(
+            score_story_anim_for_role("Run_F", StoryAnimRole::Move).unwrap()
+                > score_story_anim_for_role("Patrol_F", StoryAnimRole::Move).unwrap()
+        );
+        assert!(
+            score_story_anim_for_role("Attack_Melee_var1", StoryAnimRole::Attack).unwrap()
+                > score_story_anim_for_role("ADD_Firing", StoryAnimRole::Attack).unwrap()
+        );
+        assert!(
+            score_story_anim_for_role("Death_Critical", StoryAnimRole::Death).unwrap()
+                > score_story_anim_for_role("Death_Shield", StoryAnimRole::Death).unwrap()
+        );
+        assert!(
+            score_story_anim_for_role("Talk_Loop", StoryAnimRole::Talk).unwrap()
+                > score_story_anim_for_role("Wave_var1", StoryAnimRole::Talk).unwrap()
+        );
+    }
+
+    #[test]
+    fn mesh_vertical_bounds_and_ground_offset_handle_negative_feet_and_empty_meshes() {
+        let bone = Bone::new("Root", None, BoneTransform::IDENTITY);
+        let inf = vec![Influence::new(0, 1.0)];
+        let mesh = SkeletalMesh::new(
+            vec![bone],
+            vec![
+                SkinVertex::new([0.0, 0.0, -34.0], [0.0, 0.0], 0, inf.clone()),
+                SkinVertex::new([10.0, 0.0, 112.5], [0.5, 0.5], 1, inf.clone()),
+                SkinVertex::new([-5.0, 4.0, 240.0], [1.0, 1.0], 2, inf),
+            ],
+            vec![0, 1, 2],
+            vec![SkinSection::new(0, 0, 1)],
+            vec!["Synth.Mat".to_string()],
+        );
+        let (ground_z, height) = compute_mesh_vertical_bounds(&mesh, 100.0, 100.0);
+        assert!((ground_z - (-34.0)).abs() < 1e-5, "min_z={ground_z}");
+        assert!((height - 274.0).abs() < 1e-5, "height={height}");
+
+        // Empty mesh falls back cleanly to prefix bounds (origin +/- extent).
+        let empty = SkeletalMesh::new(Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (fb_ground, fb_height) = compute_mesh_vertical_bounds(&empty, 90.0, 80.0);
+        assert!((fb_ground - 10.0).abs() < 1e-5);
+        assert!((fb_height - 160.0).abs() < 1e-5);
+
+        // Non-finite fallback stays safe and finite.
+        let (nan_ground, nan_height) = compute_mesh_vertical_bounds(&empty, f32::NAN, f32::INFINITY);
+        assert_eq!((nan_ground, nan_height), (0.0, 0.0));
+    }
+
+    #[test]
+    fn missing_packages_and_missing_meshes_return_cleanly_without_panicking() {
+        // 1. Non-existent directory and empty directory return empty DetMap.
+        let missing_dir = std::env::temp_dir().join(format!(
+            "ow-story-a3-missing-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&missing_dir);
+        let empty_result = load_story_cast_for_map(
+            &missing_dir,
+            "Glacial_P",
+            &[StoryActorArchetype::Claptrap, StoryActorArchetype::BossKnuckleDragger],
+        );
+        assert!(empty_result.is_empty());
+
+        std::fs::create_dir_all(&missing_dir).unwrap();
+        let empty_dir_result = load_story_cast_for_map(
+            &missing_dir,
+            "SouthernShelf_P",
+            StoryActorArchetype::ALL,
+        );
+        assert!(empty_dir_result.is_empty());
+        let _ = std::fs::remove_dir_all(&missing_dir);
+
+        // 2. Valid synthetic package with no matching SkeletalMesh returns None cleanly.
+        let mut pb = PackageBuilder::new_empty();
+        let obj_cls = pb.add_import("Core", "Class", 0, "Object");
+        pb.add_export(obj_cls, "NotACharacter", vec![0, 0, 0, 0]);
+        let raw = pb.build();
+        let pkg = Package::from_bytes(
+            PathBuf::from("SynthEmpty.upk"),
+            "SynthEmpty".to_string(),
+            &raw,
+        )
+        .expect("valid synthetic pkg");
+        for &arch in StoryActorArchetype::ALL {
+            assert!(
+                load_story_actor_from_package(&pkg, None, arch).is_none(),
+                "{arch:?} should return None on package without SkeletalMesh"
+            );
+        }
+
+        // 3. Synthetic NativeSkeletalMesh with unresolved material returns None for diffuse.
+        let empty_native = NativeSkeletalMesh::new(
+            SkeletalMesh::new(Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+            Vec::new(),
+            vec!["Synth.MissingMat".to_string()],
+            Vec::new(),
+            [0.0; 3],
+            [1.0; 3],
+        );
+        assert!(extract_diffuse_for_skeletal_mesh(&pkg, &empty_native, None).is_none());
+    }
+
+    #[test]
+    fn extract_diffuse_walks_material_parent_chain_and_handles_cycles_safely() {
+        // Synthetic 2x2 inline PF_A8R8G8B8 texture (BGRA byte order on disk -> RGBA decoded).
+        let mut pb = PackageBuilder::new_empty();
+        let tex_cls = pb.add_import("Engine", "Class", 0, "Texture2D");
+        let mic_cls = pb.add_import("Engine", "Class", 0, "MaterialInstanceConstant");
+
+        // Build inline Texture2D payload: 4-byte prefix + Format tag + None + 16-byte header + 1 mip.
+        let mut tex_payload = vec![0u8; 4];
+        tex_payload.extend(pb.enum_tag("Format", "EPixelFormat", "PF_A8R8G8B8"));
+        tex_payload.extend(pb.none());
+        tex_payload.extend([0u8; 16]); // native prefix before mip count
+        tex_payload.extend(1i32.to_le_bytes()); // 1 mip
+        // Inline mip record: flags=0, decoded=16, stored=16, offset=0, 16 BGRA bytes, width=2, height=2
+        tex_payload.extend(0u32.to_le_bytes());
+        tex_payload.extend(16u32.to_le_bytes());
+        tex_payload.extend(16u32.to_le_bytes());
+        tex_payload.extend(0u32.to_le_bytes());
+        // 4 pixels of bright yellow (B=20, G=210, R=245, A=255)
+        for _ in 0..4 {
+            tex_payload.extend([20u8, 210, 245, 255]);
+        }
+        tex_payload.extend(2u32.to_le_bytes());
+        tex_payload.extend(2u32.to_le_bytes());
+        let tex_exp = pb.add_export(tex_cls, "SynthYellow_Dif", tex_payload);
+
+        // Parent MIC holding TextureParameterValues = [{ ParameterName = "p_Diffuse", ParameterValue = tex_exp }]
+        let mut param_struct = Vec::new();
+        param_struct.extend(pb.name_tag("ParameterName", "p_Diffuse"));
+        param_struct.extend(pb.object_tag("ParameterValue", tex_exp));
+        param_struct.extend(pb.none());
+        let mut parent_payload = vec![0u8; 4];
+        parent_payload.extend(pb.array_tag("TextureParameterValues", 1, &param_struct));
+        parent_payload.extend(pb.none());
+        let parent_exp = pb.add_export(mic_cls, "Mati_SynthParent", parent_payload);
+
+        // Child MIC overriding no texture parameters, pointing Parent -> Mati_SynthParent
+        let mut child_payload = vec![0u8; 4];
+        child_payload.extend(pb.object_tag("Parent", parent_exp));
+        child_payload.extend(pb.none());
+        let _child_exp = pb.add_export(mic_cls, "Mati_SynthChild", child_payload);
+
+        // Cyclic pair: CycleA -> CycleB -> CycleA
+        let cycle_a = pb.next_export();
+        let cycle_b = cycle_a + 1;
+        let mut cyc_a_payload = vec![0u8; 4];
+        cyc_a_payload.extend(pb.object_tag("Parent", cycle_b));
+        cyc_a_payload.extend(pb.none());
+        pb.add_export(mic_cls, "Mati_CycleA", cyc_a_payload);
+        let mut cyc_b_payload = vec![0u8; 4];
+        cyc_b_payload.extend(pb.object_tag("Parent", cycle_a));
+        cyc_b_payload.extend(pb.none());
+        pb.add_export(mic_cls, "Mati_CycleB", cyc_b_payload);
+
+        let raw = pb.build();
+        let pkg = Package::from_bytes(
+            PathBuf::from("SynthMats.upk"),
+            "SynthMats".to_string(),
+            &raw,
+        )
+        .expect("valid synth mat pkg");
+
+        let child_mesh = NativeSkeletalMesh::new(
+            SkeletalMesh::new(
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                vec![SkinSection::new(0, 0, 10)],
+                vec!["Mati_SynthChild".to_string()],
+            ),
+            Vec::new(),
+            vec!["Mati_SynthChild".to_string()],
+            Vec::new(),
+            [0.0; 3],
+            [1.0; 3],
+        );
+        let (w, h, rgba) =
+            extract_diffuse_for_skeletal_mesh(&pkg, &child_mesh, None).expect("resolved via parent");
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(rgba.len(), 16);
+        assert_eq!(&rgba[0..4], &[245, 210, 20, 255], "BGRA decoded to RGBA");
+
+        let cyclic_mesh = NativeSkeletalMesh::new(
+            SkeletalMesh::new(
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                vec![SkinSection::new(0, 0, 10)],
+                vec!["Mati_CycleA".to_string()],
+            ),
+            Vec::new(),
+            vec!["Mati_CycleA".to_string()],
+            Vec::new(),
+            [0.0; 3],
+            [1.0; 3],
+        );
+        assert!(extract_diffuse_for_skeletal_mesh(&pkg, &cyclic_mesh, None).is_none());
+    }
+
+    #[test]
+    fn multi_material_slot_ranking_prefers_dominant_triangle_section_and_overrides() {
+        let mesh = NativeSkeletalMesh::new(
+            SkeletalMesh::new(
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                vec![
+                    SkinSection::new(0, 0, 3703),
+                    SkinSection::new(1, 11109, 11002),
+                ],
+                vec!["Synth.HeadMat".to_string(), "Synth.BodyMat".to_string()],
+            ),
+            Vec::new(),
+            vec!["Synth.HeadMat".to_string(), "Synth.BodyMat".to_string()],
+            Vec::new(),
+            [0.0; 3],
+            [1.0; 3],
+        );
+
+        let ranked_default = ranked_mesh_material_paths(&mesh, &[]);
+        assert_eq!(ranked_default, vec!["Synth.BodyMat", "Synth.HeadMat"]);
+
+        let ranked_override = ranked_mesh_material_paths(&mesh, &["Synth.BossOverrideMat"]);
+        assert_eq!(
+            ranked_override,
+            vec!["Synth.BossOverrideMat", "Synth.BodyMat", "Synth.HeadMat"]
+        );
+    }
+
+    #[test]
+    fn utf8_multibyte_map_stems_and_extreme_or_non_finite_mesh_bounds_never_panic_or_overflow() {
+        // Multi-byte UTF-8 strings where `len() - 4` or `len() - 2` falls inside a char must never panic.
+        assert_eq!(normalize_map_base_stem("€abc"), "€abc");
+        assert_eq!(normalize_map_base_stem("€"), "€");
+        assert_eq!(normalize_map_base_stem("€Map_P.UPK"), "€Map");
+        assert!(!ends_with_ascii_ignore_case("€abc", ".upk"));
+        assert!(ends_with_ascii_ignore_case("€abc.UPK", ".upk"));
+
+        // Non-empty mesh with NaN/Inf plus extreme finite vertices must produce finite bounds.
+        let bone = Bone::new("Root", None, BoneTransform::IDENTITY);
+        let inf = vec![Influence::new(0, 1.0)];
+        let extreme = SkeletalMesh::new(
+            vec![bone],
+            vec![
+                SkinVertex::new([0.0, 0.0, f32::NAN], [0.0, 0.0], 0, inf.clone()),
+                SkinVertex::new([0.0, 0.0, -f32::MAX], [0.0, 0.0], 1, inf.clone()),
+                SkinVertex::new([0.0, 0.0, f32::MAX], [0.0, 0.0], 2, inf),
+            ],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let (gz, h) = compute_mesh_vertical_bounds(&extreme, 0.0, 0.0);
+        assert!(gz.is_finite() && h.is_finite());
+
+        // Extreme fallback bounds also stay finite instead of overflowing to +/-inf.
+        let empty = SkeletalMesh::new(Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (fgz, fh) = compute_mesh_vertical_bounds(&empty, -f32::MAX, f32::MAX);
+        assert_eq!((fgz, fh), (0.0, 0.0));
+    }
+
+    #[test]
+    #[ignore = "requires a local Borderlands 2 installation (OW_BL2_ROOT or Steam default)"]
+    fn real_install_loads_opening_story_cast_meshes_and_clips() {
+        let root = std::env::var_os("OW_BL2_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2")
+            });
+        let Some(cooked) = install::cooked_folder(&root).ok().flatten() else {
+            eprintln!(
+                "[STORY-A3] Skipping real-install check: Borderlands 2 CookedPCConsole not found under {}",
+                root.display()
+            );
+            return;
+        };
+
+        let target_cast = [
+            StoryActorArchetype::Claptrap,
+            StoryActorArchetype::BullymongMonglet,
+            StoryActorArchetype::BullymongAdult,
+            StoryActorArchetype::BanditPsycho,
+            StoryActorArchetype::BanditMarauder,
+            StoryActorArchetype::BossKnuckleDragger,
+            StoryActorArchetype::BossBoom,
+            StoryActorArchetype::BossBewm,
+            StoryActorArchetype::BossCaptainFlynt,
+            StoryActorArchetype::SirHammerlock,
+            StoryActorArchetype::SkagPup,
+            StoryActorArchetype::Marcus,
+            StoryActorArchetype::Scooter,
+        ];
+
+        let loaded = load_story_cast_for_map(&cooked, "Glacial_P", &target_cast);
+
+        for &arch in &target_cast {
+            let asset = loaded
+                .get(&arch)
+                .unwrap_or_else(|| panic!("failed to load opening cast archetype {arch:?}"));
+            let verts = asset.mesh.mesh.vertices.len();
+            let tris = asset.mesh.mesh.triangle_count();
+            let bones = asset.mesh.mesh.bones.len();
+            let tex_desc = match &asset.diffuse_rgba {
+                Some((w, h, bytes)) => format!("{w}x{h} ({} bytes)", bytes.len()),
+                None => "NONE".to_string(),
+            };
+            let roles: Vec<String> = asset
+                .clips
+                .iter()
+                .map(|(role, clip)| format!("{role:?}:{}({}f)", clip.name, clip.sequence.frame_count))
+                .collect();
+            let min_z_i = asset.ground_offset_z_uu as i32;
+            let height_i = asset.bounds_height_uu as i32;
+
+            eprintln!(
+                "[STORY-A3] {:<18} | pkg={:<25} | mesh={:<45} | verts={:<5} tris={:<5} bones={:<3} | diffuse={:<22} | z_min={:<4} h={:<4} | clips={} [{}]",
+                arch.display_name(),
+                asset.package_name,
+                asset.mesh_export,
+                verts,
+                tris,
+                bones,
+                tex_desc,
+                min_z_i,
+                height_i,
+                asset.clips.len(),
+                roles.join(", "),
+            );
+
+            assert!(verts > 0, "{arch:?} must have decoded vertices");
+            assert!(tris > 0, "{arch:?} must have decoded triangles");
+            assert!(bones > 0, "{arch:?} must have decoded bones");
+            assert!(
+                asset.bounds_height_uu > 10.0,
+                "{arch:?} bounds_height_uu too small: {}",
+                asset.bounds_height_uu
+            );
+            assert!(
+                asset.diffuse_rgba.is_some(),
+                "{arch:?} must decode a real diffuse texture"
+            );
+            assert!(
+                asset.clips.contains_key(&StoryAnimRole::Idle),
+                "{arch:?} must bind an Idle clip"
+            );
+            assert!(
+                asset.clips.contains_key(&StoryAnimRole::Move),
+                "{arch:?} must bind a Move clip"
+            );
+            if !arch.is_friendly_npc() {
+                assert!(
+                    asset.clips.contains_key(&StoryAnimRole::Attack),
+                    "{arch:?} enemy/boss must bind an Attack clip"
+                );
+                assert!(
+                    asset.clips.contains_key(&StoryAnimRole::Death),
+                    "{arch:?} enemy/boss must bind a Death clip"
+                );
+            }
+        }
+        assert_eq!(loaded.len(), target_cast.len());
+    }
+}

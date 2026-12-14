@@ -24,6 +24,7 @@ pub mod scene;
 pub mod skeletal;
 pub mod skeletal_lods;
 pub mod skill_tree;
+pub mod story_cast;
 pub mod tactical_map;
 pub mod terrain;
 pub mod texture;
