@@ -40,6 +40,15 @@
 //!     kill-skill buff slots (`p1.triggeredSkills.rush1..5`, labels `triggeredSkills` / `flaskBuff` / `none`,
 //!     100-frame downward `cooldown` veil), and shield-break pulse (`p1.shielddown` `"go"`): frame labels and
 //!     clip geometry were inspected in `UI_HUD.HUD`, but live in-game parity is **UNVERIFIED**.
+//!   - Native enemy target health bar (`p1.ring`, Sprite 735, 31 frames: `"none"` / `"go"` / `"full"` / `"fade"` /
+//!     `"fadein"`; `p1.ring.dangerous` Sprite 732 frames `1` / `"dangerous"` / `"deadly"` / `"friendly"` with
+//!     `ename`/`elevel` `$WillowCompact` HTML and `TextBkgd._width = 77 + ename.textWidth`; `p1.ring.health`
+//!     Sprite 713 100-frame `bar_frame_down` + inner `bar` Sprite 707 `"enemy"`/`"friendly"`/`"armor"`;
+//!     `p1.ring.shield` Sprite 726 101-frame `bar_frame_down` + `"none"` frame 101) and dedicated boss bar
+//!     (`p1.bossModule`, Sprite 355/938: `bossName`/`bossLevel` `$WillowCompact`, `bossBar` Sprite 352 and
+//!     `bossShield` Sprite 348 both 100-frame `bar_frame_down`): clip hierarchy, fill directions, and text colors
+//!     were verified in local `UI_HUD/HUD.swf`; host level-delta threat thresholds (`+3` / `+5`) and visibility/linger
+//!     timing remain **UNVERIFIED** live in-game.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -1160,6 +1169,122 @@ fn escape_card_html(text: &str) -> String {
     out
 }
 
+/// Health-bar fill palette for BL2's native `p1.ring.health.bar` clip (Sprite 707, 3 frames in `UI_HUD/HUD.swf`:
+/// frame 1 `"enemy"` red flesh, frame 2 `"friendly"` green, frame 3 `"armor"` yellow; lane UI-PARITY-A,
+/// AI-assisted (Antigravity / Gemini 4 Neon)).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum EnemyBarHealthKind {
+    #[default]
+    Flesh,
+    Armor,
+    Friendly,
+}
+
+impl EnemyBarHealthKind {
+    /// Verified frame label on `p1.ring.health.bar` (Sprite 707 in `UI_HUD/HUD.swf`).
+    pub const fn bar_frame_label(self) -> &'static str {
+        match self {
+            Self::Flesh => "enemy",
+            Self::Armor => "armor",
+            Self::Friendly => "friendly",
+        }
+    }
+}
+
+/// Threat / level-delta tier for BL2's native `p1.ring.dangerous` clip (Sprite 732, 4 frames in `UI_HUD/HUD.swf`:
+/// frame 1 normal, frame 2 `"dangerous"`, frame 3 `"deadly"` with animated `skull`, frame 4 `"friendly"`;
+/// lane UI-PARITY-A, AI-assisted (Antigravity / Gemini 4 Neon)).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum EnemyBarThreatKind {
+    #[default]
+    Normal,
+    Dangerous,
+    Deadly,
+    Friendly,
+}
+
+impl EnemyBarThreatKind {
+    /// Classifies threat tier from `(enemy_level - player_level)` (`>= +5` -> `Deadly` skull,
+    /// `+3..=+4` -> `Dangerous`, else `Normal`; **UNVERIFIED** host threshold stand-in).
+    pub fn from_level_delta(enemy_level: u32, player_level: u32) -> Self {
+        let delta = i64::from(enemy_level) - i64::from(player_level);
+        if delta >= 5 {
+            Self::Deadly
+        } else if delta >= 3 {
+            Self::Dangerous
+        } else {
+            Self::Normal
+        }
+    }
+
+    /// Verified `p1.ring.dangerous` text color hex from Sprite 732 DoAction bytecode in `UI_HUD/HUD.swf`
+    /// (`#DFFBFF` for normal/dangerous/deadly, `#B4F7A6` for friendly).
+    pub const fn text_color_hex(self) -> &'static str {
+        match self {
+            Self::Friendly => "#B4F7A6",
+            Self::Normal | Self::Dangerous | Self::Deadly => "#DFFBFF",
+        }
+    }
+
+    /// Verified frame label on `p1.ring.dangerous` (`None` means frame 1 normal, which has no label in `HUD.swf`).
+    pub const fn frame_label(self) -> Option<&'static str> {
+        match self {
+            Self::Normal => None,
+            Self::Dangerous => Some("dangerous"),
+            Self::Deadly => Some("deadly"),
+            Self::Friendly => Some("friendly"),
+        }
+    }
+}
+
+/// Native top-center enemy target health bar payload pushed into `UI_HUD.HUD`'s `p1.ring` (Sprite 735;
+/// lane UI-PARITY-A, AI-assisted (Antigravity / Gemini 4 Neon); host visibility/linger gating **UNVERIFIED** live).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TargetEnemyHudState {
+    pub display_name: String,
+    pub level: u32,
+    pub health_frac: f32,
+    pub shield_frac: f32,
+    pub has_shield: bool,
+    pub health_kind: EnemyBarHealthKind,
+    pub threat: EnemyBarThreatKind,
+}
+
+/// Native dedicated boss health bar payload pushed into `UI_HUD.HUD`'s `p1.bossModule` (Sprite 355/938;
+/// lane UI-PARITY-A, AI-assisted (Antigravity / Gemini 4 Neon); host engagement gating **UNVERIFIED** live).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BossEnemyHudState {
+    pub display_name: String,
+    pub level: u32,
+    pub health_frac: f32,
+    pub shield_frac: f32,
+    pub has_shield: bool,
+}
+
+/// Maps a `0.0..=1.0` fill fraction onto BL2's 100-frame enemy/boss health & shield bars
+/// (`p1.ring.health` Sprite 713, `p1.ring.shield` Sprite 726, `p1.bossModule.bossBar` Sprite 352,
+/// `p1.bossModule.bossShield` Sprite 348 — all verified `bar_frame_down` in `UI_HUD/HUD.swf`:
+/// frame `1` = 100% full, frame `100` = 0% empty). While `fill > 0.0`, clamps to `1..=99` so frame
+/// `100`'s empty/removal keyframe never hides a barely-alive enemy's health bar.
+pub fn enemy_bar_frame_down(fill: f32) -> u32 {
+    if !fill.is_finite() || fill <= 0.0 {
+        100
+    } else {
+        bar_frame_down(fill).min(99)
+    }
+}
+
+/// Formats an explicit `$WillowCompact` HTML string for `p1.ring.dangerous` / `p1.bossModule` text fields
+/// so Ruffle renders embedded glyphs cleanly without hitting missing font subsets.
+fn format_willow_compact_html(text: &str, size_px: u32, color_hex: &str, align: &str) -> String {
+    format!(
+        "<p align=\"{align}\"><font face=\"$WillowCompact\" size=\"{size_px}\" color=\"{color_hex}\">{}</font></p>",
+        escape_card_html(text)
+    )
+}
+
 /// Complete typed gameplay state pushed into Borderlands 2's real `UI_HUD.HUD` movie via [`Bl2HudDriver`].
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
@@ -1242,6 +1367,12 @@ pub struct Bl2HudState {
 
     /// Whether `p1.minimapEcho` stays visible (`false` hides it until a tactical map movie is wired; UNVERIFIED).
     pub show_minimap: bool,
+
+    // Native BL2 enemy target bar (`p1.ring`) & boss bar (`p1.bossModule`)
+    /// Active aimed or recently-damaged enemy target shown on `p1.ring` (`None` hides `p1.ring`; **UNVERIFIED** live).
+    pub target_enemy: Option<TargetEnemyHudState>,
+    /// Active engaged boss shown on `p1.bossModule` (`None` hides `p1.bossModule`; **UNVERIFIED** live).
+    pub boss_enemy: Option<BossEnemyHudState>,
 }
 
 impl Default for Bl2HudState {
@@ -1286,6 +1417,8 @@ impl Default for Bl2HudState {
             hit_side: None,
             level_up_count: 0,
             show_minimap: false,
+            target_enemy: None,
+            boss_enemy: None,
         }
     }
 }
@@ -1338,6 +1471,8 @@ impl Bl2HudState {
                     st.mission_tracker = Some(MissionTrackerState::new(mission.clone(), Vec::new()));
                 }
             }
+            st.target_enemy = h.target_enemy_hud.clone();
+            st.boss_enemy = h.boss_enemy_hud.clone();
             if let Some(ref pl) = h.phaselock {
                 if pl.lifted {
                     let frac = pl
@@ -1451,6 +1586,8 @@ impl Bl2HudState {
             {
                 st.mission_tracker = Some(MissionTrackerState::new(mission.clone(), Vec::new()));
             }
+            st.target_enemy = h.target_enemy_hud.clone();
+            st.boss_enemy = h.boss_enemy_hud.clone();
         }
 
         if let Some(lh) = loadout {
@@ -1589,6 +1726,24 @@ struct AppliedBuffSlot {
     icon_path: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AppliedTargetEnemy {
+    name_html: String,
+    level_html: String,
+    health_frame: u32,
+    health_kind: EnemyBarHealthKind,
+    shield_target: BarTarget,
+    threat: EnemyBarThreatKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AppliedBossEnemy {
+    name_html: String,
+    level_html: String,
+    health_frame: u32,
+    shield_frame: Option<u32>,
+}
+
 #[derive(Debug, Clone, Default)]
 struct AppliedHudCache {
     class_icon: Option<HudVaultHunterIcon>,
@@ -1621,6 +1776,8 @@ struct AppliedHudCache {
     hit_count: Option<u32>,
     level_up_count: Option<u32>,
     show_minimap: Option<bool>,
+    target_enemy: Option<Option<AppliedTargetEnemy>>,
+    boss_enemy: Option<Option<AppliedBossEnemy>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1930,6 +2087,11 @@ impl Bl2HudDriver {
             if self.p1_keys.contains(*clip) {
                 self.set_bool(player, &format!("p1.{clip}._visible"), false)?;
             }
+        }
+        // Hide native target enemy health bar (`p1.ring`) on boot until an enemy is aimed at or damaged.
+        if self.p1_keys.contains("ring") {
+            self.goto_and_stop_label(player, Some("p1.ring"), "none")?;
+            self.set_bool(player, "p1.ring._visible", false)?;
         }
         self.booted = true;
         Ok(true)
@@ -2425,6 +2587,191 @@ impl Bl2HudDriver {
         // 15. Native BL2 ground-loot comparison card (`p1.outerequip` / `p1.outerequip.equipcard`).
         self.sync_ground_loot_card_movie(player)?;
 
+        // 16. Native BL2 target enemy bar (`p1.ring`) & dedicated boss bar (`p1.bossModule`).
+        self.sync_target_enemy_bar(player, state.target_enemy.as_ref())?;
+        self.sync_boss_enemy_bar(player, state.boss_enemy.as_ref())?;
+
+        Ok(())
+    }
+
+    fn sync_target_enemy_bar(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        target: Option<&TargetEnemyHudState>,
+    ) -> Result<(), MovieError> {
+        let desired = target.map(|t| {
+            let color = t.threat.text_color_hex();
+            let name_trimmed = t.display_name.trim();
+            let level_str = t.level.max(1).to_string();
+            let shield_target = if t.has_shield && t.shield_frac.is_finite() && t.shield_frac > 0.0 {
+                BarTarget::Frame(enemy_bar_frame_down(t.shield_frac))
+            } else {
+                BarTarget::Label("none")
+            };
+            AppliedTargetEnemy {
+                name_html: format_willow_compact_html(name_trimmed, 18, color, "left"),
+                level_html: format_willow_compact_html(&level_str, 22, color, "right"),
+                health_frame: enemy_bar_frame_down(t.health_frac),
+                health_kind: t.health_kind,
+                shield_target,
+                threat: t.threat,
+            }
+        });
+        if self.last.target_enemy.as_ref() == Some(&desired) {
+            return Ok(());
+        }
+        if self.p1_keys.contains("ring") {
+            let had_prev = self.last.target_enemy.is_some();
+            let prev = self.last.target_enemy.as_ref().and_then(|o| o.as_ref());
+            match desired.as_ref() {
+                Some(cur) => {
+                    let was_shown = prev.is_some();
+                    let threat_changed = prev.is_none_or(|p| p.threat != cur.threat);
+                    let name_changed = threat_changed || prev.is_none_or(|p| p.name_html != cur.name_html);
+                    let level_changed = threat_changed || prev.is_none_or(|p| p.level_html != cur.level_html);
+                    let health_changed = prev.is_none_or(|p| p.health_frame != cur.health_frame);
+                    let health_kind_changed =
+                        health_changed || prev.is_none_or(|p| p.health_kind != cur.health_kind);
+                    let shield_changed = prev.is_none_or(|p| p.shield_target != cur.shield_target);
+
+                    if !was_shown {
+                        self.goto_and_stop_label(player, Some("p1.ring"), "full")?;
+                        self.set_bool(player, "p1.ring._visible", true)?;
+                        // Frame 1 (`"none"`) DoAction sets `health._visible = false`; jumping straight to
+                        // `"full"` skips Frame 2 (`"go"`), so restore `health._visible = true` synchronously.
+                        self.set_bool(player, "p1.ring.health._visible", true)?;
+                        self.set_bool(player, "p1.ring.npc._visible", false)?;
+                        self.set_bool(player, "p1.ring.minibar._visible", false)?;
+                    }
+                    if threat_changed {
+                        match cur.threat.frame_label() {
+                            Some(lbl) => {
+                                self.goto_and_stop_label(player, Some("p1.ring.dangerous"), lbl)?;
+                            }
+                            None => {
+                                self.goto_and_stop_frame(player, Some("p1.ring.dangerous"), 1)?;
+                            }
+                        }
+                    }
+                    if name_changed {
+                        self.set_bool(player, "p1.ring.dangerous.ename.html", true)?;
+                        self.set_string(player, "p1.ring.dangerous.ename.htmlText", &cur.name_html)?;
+                        let text_w = self.get_number(player, "p1.ring.dangerous.ename.textWidth")?;
+                        if text_w.is_finite() && text_w > 0.0 {
+                            self.set_number(player, "p1.ring.dangerous.TextBkgd._width", 77.0 + text_w)?;
+                        }
+                    }
+                    if level_changed {
+                        self.set_bool(player, "p1.ring.dangerous.elevel.html", true)?;
+                        self.set_string(player, "p1.ring.dangerous.elevel.htmlText", &cur.level_html)?;
+                    }
+                    if health_changed {
+                        self.goto_and_stop_frame(player, Some("p1.ring.health"), cur.health_frame)?;
+                    }
+                    if health_kind_changed && cur.health_frame < 100 {
+                        self.goto_and_stop_label(
+                            player,
+                            Some("p1.ring.health.bar"),
+                            cur.health_kind.bar_frame_label(),
+                        )?;
+                    }
+                    if shield_changed {
+                        self.apply_bar_target(player, "p1.ring.shield", &cur.shield_target)?;
+                        self.set_bool(
+                            player,
+                            "p1.ring.shield._visible",
+                            !matches!(cur.shield_target, BarTarget::Label("none")),
+                        )?;
+                    }
+                }
+                None => {
+                    if prev.is_some() || !had_prev {
+                        self.goto_and_stop_label(player, Some("p1.ring"), "none")?;
+                        self.set_bool(player, "p1.ring._visible", false)?;
+                    }
+                }
+            }
+        }
+        self.last.target_enemy = Some(desired);
+        Ok(())
+    }
+
+    fn sync_boss_enemy_bar(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        boss: Option<&BossEnemyHudState>,
+    ) -> Result<(), MovieError> {
+        let desired = boss.map(|b| {
+            let name_trimmed = b.display_name.trim();
+            let level_str = b.level.max(1).to_string();
+            let shield_frame = if b.has_shield && b.shield_frac.is_finite() && b.shield_frac > 0.0 {
+                Some(enemy_bar_frame_down(b.shield_frac))
+            } else {
+                None
+            };
+            AppliedBossEnemy {
+                name_html: format_willow_compact_html(name_trimmed, 21, "#FFFFFF", "left"),
+                level_html: format_willow_compact_html(&level_str, 21, "#FFFFFF", "right"),
+                health_frame: enemy_bar_frame_down(b.health_frac),
+                shield_frame,
+            }
+        });
+        if self.last.boss_enemy.as_ref() == Some(&desired) {
+            return Ok(());
+        }
+        if self.p1_keys.contains("bossModule") {
+            let had_prev = self.last.boss_enemy.is_some();
+            let prev = self.last.boss_enemy.as_ref().and_then(|o| o.as_ref());
+            match desired.as_ref() {
+                Some(cur) => {
+                    let was_shown = prev.is_some();
+                    let name_changed = prev.is_none_or(|p| p.name_html != cur.name_html);
+                    let level_changed = prev.is_none_or(|p| p.level_html != cur.level_html);
+                    let health_changed = prev.is_none_or(|p| p.health_frame != cur.health_frame);
+                    let shield_changed = prev.is_none_or(|p| p.shield_frame != cur.shield_frame);
+
+                    if !was_shown {
+                        self.set_bool(player, "p1.bossModule._visible", true)?;
+                    }
+                    if name_changed {
+                        self.set_bool(player, "p1.bossModule.bossName.html", true)?;
+                        self.set_string(player, "p1.bossModule.bossName.htmlText", &cur.name_html)?;
+                    }
+                    if level_changed {
+                        self.set_bool(player, "p1.bossModule.bossLevel.html", true)?;
+                        self.set_string(player, "p1.bossModule.bossLevel.htmlText", &cur.level_html)?;
+                    }
+                    if health_changed {
+                        self.goto_and_stop_frame(
+                            player,
+                            Some("p1.bossModule.bossBar"),
+                            cur.health_frame,
+                        )?;
+                    }
+                    if shield_changed {
+                        match cur.shield_frame {
+                            Some(frame) => {
+                                self.set_bool(player, "p1.bossModule.bossShield._visible", true)?;
+                                self.goto_and_stop_frame(
+                                    player,
+                                    Some("p1.bossModule.bossShield"),
+                                    frame,
+                                )?;
+                            }
+                            None => {
+                                self.set_bool(player, "p1.bossModule.bossShield._visible", false)?;
+                            }
+                        }
+                    }
+                }
+                None => {
+                    if prev.is_some() || !had_prev {
+                        self.set_bool(player, "p1.bossModule._visible", false)?;
+                    }
+                }
+            }
+        }
+        self.last.boss_enemy = Some(desired);
         Ok(())
     }
 
@@ -4031,6 +4378,740 @@ mod wf5_ground_loot_card_tests {
             hidden_card_residual, 0,
             "expected 0 residual card pixels after hide, got {hidden_card_residual}"
         );
+
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        assert!(
+            errors.lock().unwrap().is_empty(),
+            "unexpected wgpu errors: {:?}",
+            errors.lock().unwrap()
+        );
+    }
+}
+
+#[cfg(test)]
+mod ui_parity_a_enemy_bar_tests {
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+
+    use ow_ui::movie::{AsValue, MovieDescriptor, MoviePlayer};
+    use ruffle_core::swf::{self, Compression, FileAttributes, Fixed8, Header, Rectangle, Tag, Twips};
+
+    use super::*;
+
+    /// Synthetic 1-frame SWF exposing `p1.ring` (`dangerous`, `health.bar`, `shield`, `npc`, `minibar`)
+    /// and `p1.bossModule` (`bossName`, `bossLevel`, `bossBar`, `bossShield`) with zero game bytes
+    /// (AGENTS.md rule 9; lane UI-PARITY-A, AI-assisted (Antigravity / Gemini 4 Neon)).
+    fn build_enemy_boss_bars_mock_swf() -> Vec<u8> {
+        const OP_END: u8 = 0x00;
+        const OP_POP: u8 = 0x17;
+        const OP_GET_VAR: u8 = 0x1C;
+        const OP_RETURN: u8 = 0x3E;
+        const OP_INIT_OBJECT: u8 = 0x43;
+        const OP_GET_MEMBER: u8 = 0x4E;
+        const OP_SET_MEMBER: u8 = 0x4F;
+        const OP_CALL_METHOD: u8 = 0x52;
+        const OP_PUSH: u8 = 0x96;
+        const OP_DEFINE_FUNCTION: u8 = 0x9B;
+
+        struct MiniAsm(Vec<u8>);
+        impl MiniAsm {
+            fn new() -> Self {
+                Self(Vec::new())
+            }
+            fn op(&mut self, c: u8) {
+                self.0.push(c);
+            }
+            fn push_str(&mut self, s: &str) {
+                let mut p = Vec::with_capacity(s.len() + 2);
+                p.push(0);
+                p.extend_from_slice(s.as_bytes());
+                p.push(0);
+                self.0.push(OP_PUSH);
+                self.0.extend_from_slice(&(p.len() as u16).to_le_bytes());
+                self.0.extend_from_slice(&p);
+            }
+            fn push_i32(&mut self, v: i32) {
+                let mut p = [0u8; 5];
+                p[0] = 7;
+                p[1..5].copy_from_slice(&v.to_le_bytes());
+                self.0.push(OP_PUSH);
+                self.0.extend_from_slice(&5u16.to_le_bytes());
+                self.0.extend_from_slice(&p);
+            }
+            fn define_fn(&mut self, params: &[&str], body: &[u8]) {
+                let mut p = Vec::new();
+                p.push(0);
+                p.extend_from_slice(&(params.len() as u16).to_le_bytes());
+                for name in params {
+                    p.extend_from_slice(name.as_bytes());
+                    p.push(0);
+                }
+                p.extend_from_slice(&(body.len() as u16).to_le_bytes());
+                self.0.push(OP_DEFINE_FUNCTION);
+                self.0.extend_from_slice(&(p.len() as u16).to_le_bytes());
+                self.0.extend_from_slice(&p);
+                self.0.extend_from_slice(body);
+            }
+            fn init_child_obj(&mut self, parent_path: &[&str], name: &str) {
+                self.push_str("_root");
+                self.op(OP_GET_VAR);
+                for seg in parent_path {
+                    self.push_str(seg);
+                    self.op(OP_GET_MEMBER);
+                }
+                self.push_str(name);
+                self.push_i32(0);
+                self.op(OP_INIT_OBJECT);
+                self.op(OP_SET_MEMBER);
+            }
+            fn set_i32_field(&mut self, path: &[&str], field: &str, value: i32) {
+                self.push_str("_root");
+                self.op(OP_GET_VAR);
+                for seg in path {
+                    self.push_str(seg);
+                    self.op(OP_GET_MEMBER);
+                }
+                self.push_str(field);
+                self.push_i32(value);
+                self.op(OP_SET_MEMBER);
+            }
+            fn attach_recorder(&mut self, path: &[&str], method_name: &str, field_name: &str) {
+                let mut body = MiniAsm::new();
+                body.push_str("this");
+                body.op(OP_GET_VAR);
+                body.push_str(field_name);
+                body.push_str("arg");
+                body.op(OP_GET_VAR);
+                body.op(OP_SET_MEMBER);
+                body.op(OP_RETURN);
+
+                self.push_str("_root");
+                self.op(OP_GET_VAR);
+                for seg in path {
+                    self.push_str(seg);
+                    self.op(OP_GET_MEMBER);
+                }
+                self.push_str(method_name);
+                self.define_fn(&["arg"], &body.0);
+                self.op(OP_SET_MEMBER);
+            }
+        }
+
+        let mut a = MiniAsm::new();
+        a.push_i32(1);
+        a.push_str("p1");
+        a.push_i32(2);
+        a.push_str("_root");
+        a.op(OP_GET_VAR);
+        a.push_str("createEmptyMovieClip");
+        a.op(OP_CALL_METHOD);
+        a.op(OP_POP);
+
+        // `p1.ring` hierarchy
+        a.init_child_obj(&["p1"], "ring");
+        a.attach_recorder(&["p1", "ring"], "gotoAndStop", "frame");
+        a.init_child_obj(&["p1", "ring"], "dangerous");
+        a.attach_recorder(&["p1", "ring", "dangerous"], "gotoAndStop", "frame");
+        a.init_child_obj(&["p1", "ring", "dangerous"], "ename");
+        a.set_i32_field(&["p1", "ring", "dangerous", "ename"], "textWidth", 120);
+        a.init_child_obj(&["p1", "ring", "dangerous"], "elevel");
+        a.init_child_obj(&["p1", "ring", "dangerous"], "TextBkgd");
+        a.init_child_obj(&["p1", "ring"], "health");
+        a.attach_recorder(&["p1", "ring", "health"], "gotoAndStop", "frame");
+        a.init_child_obj(&["p1", "ring", "health"], "bar");
+        a.attach_recorder(&["p1", "ring", "health", "bar"], "gotoAndStop", "frame");
+        a.init_child_obj(&["p1", "ring"], "shield");
+        a.attach_recorder(&["p1", "ring", "shield"], "gotoAndStop", "frame");
+        a.init_child_obj(&["p1", "ring"], "npc");
+        a.init_child_obj(&["p1", "ring"], "minibar");
+
+        // `p1.bossModule` hierarchy
+        a.init_child_obj(&["p1"], "bossModule");
+        a.init_child_obj(&["p1", "bossModule"], "bossName");
+        a.init_child_obj(&["p1", "bossModule"], "bossLevel");
+        a.init_child_obj(&["p1", "bossModule"], "bossBar");
+        a.attach_recorder(&["p1", "bossModule", "bossBar"], "gotoAndStop", "frame");
+        a.init_child_obj(&["p1", "bossModule"], "bossShield");
+        a.attach_recorder(&["p1", "bossModule", "bossShield"], "gotoAndStop", "frame");
+
+        a.op(OP_END);
+
+        let header = Header {
+            compression: Compression::None,
+            version: 9,
+            stage_size: Rectangle {
+                x_min: Twips::ZERO,
+                x_max: Twips::from_pixels(1280.0),
+                y_min: Twips::ZERO,
+                y_max: Twips::from_pixels(720.0),
+            },
+            frame_rate: Fixed8::from_f32(30.0),
+            num_frames: 1,
+        };
+        let tags = vec![
+            Tag::FileAttributes(FileAttributes::empty()),
+            Tag::DoAction(&a.0),
+            Tag::ShowFrame,
+        ];
+        let mut out = Vec::new();
+        swf::write_swf(&header, &tags, &mut out).expect("enemy/boss bar mock SWF must serialize");
+        out
+    }
+
+    #[test]
+    fn enemy_bar_frame_direction_threat_tiers_and_snapshot_forwarding() {
+        // Verified `bar_frame_down` direction in `HUD.swf`: frame 1 = 100% full, frame 100 = 0% empty.
+        assert_eq!(enemy_bar_frame_down(1.0), 1);
+        assert_eq!(enemy_bar_frame_down(0.5), 51);
+        assert_eq!(enemy_bar_frame_down(0.001), 99);
+        assert_eq!(enemy_bar_frame_down(0.0), 100);
+        assert_eq!(enemy_bar_frame_down(-0.5), 100);
+        assert_eq!(enemy_bar_frame_down(f32::NAN), 100);
+
+        assert_eq!(EnemyBarHealthKind::Flesh.bar_frame_label(), "enemy");
+        assert_eq!(EnemyBarHealthKind::Armor.bar_frame_label(), "armor");
+        assert_eq!(EnemyBarHealthKind::Friendly.bar_frame_label(), "friendly");
+
+        assert_eq!(EnemyBarThreatKind::from_level_delta(8, 8), EnemyBarThreatKind::Normal);
+        assert_eq!(EnemyBarThreatKind::from_level_delta(10, 8), EnemyBarThreatKind::Normal);
+        assert_eq!(EnemyBarThreatKind::from_level_delta(11, 8), EnemyBarThreatKind::Dangerous);
+        assert_eq!(EnemyBarThreatKind::from_level_delta(12, 8), EnemyBarThreatKind::Dangerous);
+        assert_eq!(EnemyBarThreatKind::from_level_delta(13, 8), EnemyBarThreatKind::Deadly);
+        assert_eq!(EnemyBarThreatKind::Normal.text_color_hex(), "#DFFBFF");
+        assert_eq!(EnemyBarThreatKind::Friendly.text_color_hex(), "#B4F7A6");
+
+        let target = TargetEnemyHudState {
+            display_name: "Synth Marauder".to_string(),
+            level: 9,
+            health_frac: 0.75,
+            shield_frac: 0.4,
+            has_shield: true,
+            health_kind: EnemyBarHealthKind::Flesh,
+            threat: EnemyBarThreatKind::Normal,
+        };
+        let boss = BossEnemyHudState {
+            display_name: "Synth Warlord".to_string(),
+            level: 12,
+            health_frac: 0.6,
+            shield_frac: 0.25,
+            has_shield: true,
+        };
+        let hud_snap = HudSnapshot {
+            target_enemy_hud: Some(target.clone()),
+            boss_enemy_hud: Some(boss.clone()),
+            ..HudSnapshot::default()
+        };
+        let play_state = Bl2HudState::from_play_snapshots(Some(&hud_snap), None);
+        assert_eq!(play_state.target_enemy.as_ref(), Some(&target));
+        assert_eq!(play_state.boss_enemy.as_ref(), Some(&boss));
+
+        let snap_state = Bl2HudState::from_snapshots(Some(&hud_snap), None, WeaponFamily::Pistol);
+        assert_eq!(snap_state.target_enemy.as_ref(), Some(&target));
+        assert_eq!(snap_state.boss_enemy.as_ref(), Some(&boss));
+    }
+
+    #[test]
+    fn native_ring_and_boss_module_driver_sync_show_hide_threats_fonts_and_diff_skip() {
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new(
+                "SynthPkg.EnemyBossBars",
+                build_enemy_boss_bars_mock_swf(),
+            ))
+            .unwrap();
+        let mut driver = Bl2HudDriver::new(handle);
+        driver.set_apply_3d_turn(false);
+
+        // 1. Boot with neither target nor boss: both `p1.ring` and `p1.bossModule` stay hidden.
+        let mut st = Bl2HudState::default();
+        assert!(driver.tick(&mut player, &st, 1.0 / 30.0).unwrap());
+        assert_eq!(
+            player.get_variable(handle, "p1.ring._visible").unwrap(),
+            AsValue::Bool(false)
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.ring.frame").unwrap(),
+            AsValue::String("none".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.bossModule._visible").unwrap(),
+            AsValue::Bool(false)
+        );
+
+        // 2. Show shielded Flesh target enemy (Normal threat).
+        st.target_enemy = Some(TargetEnemyHudState {
+            display_name: "Synth <Raider>".to_string(),
+            level: 8,
+            health_frac: 0.75,
+            shield_frac: 0.50,
+            has_shield: true,
+            health_kind: EnemyBarHealthKind::Flesh,
+            threat: EnemyBarThreatKind::Normal,
+        });
+        driver.sync_state(&mut player, &st).unwrap();
+        assert_eq!(
+            player.get_variable(handle, "p1.ring._visible").unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.ring.frame").unwrap(),
+            AsValue::String("full".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.ring.health._visible").unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.ring.npc._visible").unwrap(),
+            AsValue::Bool(false)
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.ring.dangerous.frame").unwrap(),
+            AsValue::Number(1.0)
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.ring.dangerous.ename.html").unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.ring.dangerous.ename.htmlText").unwrap(),
+            AsValue::String(
+                "<p align=\"left\"><font face=\"$WillowCompact\" size=\"18\" color=\"#DFFBFF\">Synth &lt;Raider&gt;</font></p>"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.ring.dangerous.elevel.htmlText").unwrap(),
+            AsValue::String(
+                "<p align=\"right\"><font face=\"$WillowCompact\" size=\"22\" color=\"#DFFBFF\">8</font></p>"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.ring.dangerous.TextBkgd._width").unwrap(),
+            AsValue::Number(197.0)
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.ring.health.frame").unwrap(),
+            AsValue::Number(f64::from(enemy_bar_frame_down(0.75)))
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.ring.health.bar.frame").unwrap(),
+            AsValue::String("enemy".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.ring.shield._visible").unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.ring.shield.frame").unwrap(),
+            AsValue::Number(f64::from(enemy_bar_frame_down(0.50)))
+        );
+
+        // Diff-skip: unchanged steady sync issues ZERO extra AVM1 calls.
+        let calls_after_show = driver.avm_calls_total();
+        driver.sync_state(&mut player, &st).unwrap();
+        assert_eq!(driver.avm_calls_total(), calls_after_show);
+
+        // 3. Switch to Deadly Armored unshielded enemy (skull + yellow armor bar + shield "none").
+        st.target_enemy = Some(TargetEnemyHudState {
+            display_name: "Synth Loader".to_string(),
+            level: 15,
+            health_frac: 0.40,
+            shield_frac: 0.0,
+            has_shield: false,
+            health_kind: EnemyBarHealthKind::Armor,
+            threat: EnemyBarThreatKind::Deadly,
+        });
+        driver.sync_state(&mut player, &st).unwrap();
+        assert_eq!(
+            player.get_variable(handle, "p1.ring.dangerous.frame").unwrap(),
+            AsValue::String("deadly".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.ring.health.bar.frame").unwrap(),
+            AsValue::String("armor".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.ring.shield.frame").unwrap(),
+            AsValue::String("none".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.ring.shield._visible").unwrap(),
+            AsValue::Bool(false)
+        );
+
+        // 4. Switch to Friendly target (green `#B4F7A6` text & `"friendly"` bar).
+        st.target_enemy = Some(TargetEnemyHudState {
+            display_name: "Synth Ally".to_string(),
+            level: 8,
+            health_frac: 1.0,
+            shield_frac: 0.0,
+            has_shield: false,
+            health_kind: EnemyBarHealthKind::Friendly,
+            threat: EnemyBarThreatKind::Friendly,
+        });
+        driver.sync_state(&mut player, &st).unwrap();
+        assert_eq!(
+            player.get_variable(handle, "p1.ring.dangerous.frame").unwrap(),
+            AsValue::String("friendly".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.ring.health.bar.frame").unwrap(),
+            AsValue::String("friendly".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.ring.dangerous.ename.htmlText").unwrap(),
+            AsValue::String(
+                "<p align=\"left\"><font face=\"$WillowCompact\" size=\"18\" color=\"#B4F7A6\">Synth Ally</font></p>"
+                    .to_string()
+            )
+        );
+
+        // 5. Hide target enemy: `p1.ring` jumps to `"none"` and `_visible = false`.
+        st.target_enemy = None;
+        driver.sync_state(&mut player, &st).unwrap();
+        assert_eq!(
+            player.get_variable(handle, "p1.ring.frame").unwrap(),
+            AsValue::String("none".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.ring._visible").unwrap(),
+            AsValue::Bool(false)
+        );
+
+        // 6. Boss bar (`p1.bossModule`): shielded -> unshielded -> hidden.
+        st.boss_enemy = Some(BossEnemyHudState {
+            display_name: "Synth Boss".to_string(),
+            level: 10,
+            health_frac: 0.80,
+            shield_frac: 0.25,
+            has_shield: true,
+        });
+        driver.sync_state(&mut player, &st).unwrap();
+        assert_eq!(
+            player.get_variable(handle, "p1.bossModule._visible").unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.bossModule.bossName.htmlText").unwrap(),
+            AsValue::String(
+                "<p align=\"left\"><font face=\"$WillowCompact\" size=\"21\" color=\"#FFFFFF\">Synth Boss</font></p>"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.bossModule.bossLevel.htmlText").unwrap(),
+            AsValue::String(
+                "<p align=\"right\"><font face=\"$WillowCompact\" size=\"21\" color=\"#FFFFFF\">10</font></p>"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.bossModule.bossBar.frame").unwrap(),
+            AsValue::Number(f64::from(enemy_bar_frame_down(0.80)))
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.bossModule.bossShield._visible").unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.bossModule.bossShield.frame").unwrap(),
+            AsValue::Number(f64::from(enemy_bar_frame_down(0.25)))
+        );
+
+        st.boss_enemy.as_mut().unwrap().shield_frac = 0.0;
+        driver.sync_state(&mut player, &st).unwrap();
+        assert_eq!(
+            player.get_variable(handle, "p1.bossModule.bossShield._visible").unwrap(),
+            AsValue::Bool(false)
+        );
+
+        st.boss_enemy = None;
+        driver.sync_state(&mut player, &st).unwrap();
+        assert_eq!(
+            player.get_variable(handle, "p1.bossModule._visible").unwrap(),
+            AsValue::Bool(false)
+        );
+    }
+
+    fn readback_rgba(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture) -> Vec<u8> {
+        let width = texture.width();
+        let height = texture.height();
+        let unpadded_bpr = width * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bpr = unpadded_bpr.div_ceil(align) * align;
+        let buf_size = u64::from(padded_bpr) * u64::from(height);
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ui-parity-a enemy bar readback"),
+            size: buf_size,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("ui-parity-a enemy bar copy"),
+        });
+        encoder.copy_texture_to_buffer(
+            texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &staging,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([encoder.finish()]);
+        let slice = staging.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let data = slice.get_mapped_range().unwrap();
+        let mut rgba = Vec::with_capacity((unpadded_bpr * height) as usize);
+        for row in 0..height {
+            let start = (row * padded_bpr) as usize;
+            rgba.extend_from_slice(&data[start..start + unpadded_bpr as usize]);
+        }
+        drop(data);
+        staging.unmap();
+        rgba
+    }
+
+    fn count_diff_pixels(
+        a: &[u8],
+        b: &[u8],
+        width: u32,
+        x0: u32,
+        y0: u32,
+        x1: u32,
+        y1: u32,
+    ) -> usize {
+        let mut diff = 0usize;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = ((y * width + x) * 4) as usize;
+                if a[i..i + 4] != b[i..i + 4] {
+                    diff += 1;
+                }
+            }
+        }
+        diff
+    }
+
+    /// Real-SWF wgpu Ruffle verification for Lane UI-PARITY-A:
+    /// Loads `local/ui/run/UI_HUD/HUD.swf` + font library, confirms `p1.ring` and `p1.bossModule`
+    /// start hidden on boot, verifies live frame indices & crisp rendered pixels for both clips when
+    /// active, and verifies pixels clear cleanly when hidden.
+    #[test]
+    #[ignore = "requires locally converted local/ui/run/UI_HUD/HUD.swf"]
+    fn real_bl2_hud_swf_renders_p1_ring_and_boss_module_pixels_cleanly() {
+        use crate::executor::block_on;
+
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let run_dir = manifest_dir
+            .parent()
+            .and_then(std::path::Path::parent)
+            .unwrap()
+            .join("local")
+            .join("ui")
+            .join("run");
+        let hud_path = run_dir.join("UI_HUD").join("HUD.swf");
+        assert!(hud_path.is_file(), "expected local HUD.swf at {}", hud_path.display());
+
+        let mut virtual_assets = std::collections::BTreeMap::new();
+        for rel in [
+            "SharedWillowComponents/SharedWillowComponents.swf",
+            "SharedComponents/ConsoleComponents.swf",
+            "gfxfontlib.swf",
+            "UI_HUD/gfxfontlib.swf",
+            "UI_HUD_AAIcons/AA-Siren.swf",
+        ] {
+            let full = run_dir.join(rel);
+            if full.is_file() {
+                virtual_assets.insert(rel.to_string(), std::fs::read(&full).unwrap());
+            }
+        }
+        let hud_bytes = std::fs::read(&hud_path).unwrap();
+
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        })
+        .expect("no GPU or fallback adapter available");
+        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("ow-host ui-parity-a enemy bar wgpu test"),
+            required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+            ..Default::default()
+        }))
+        .expect("request_device must succeed");
+        let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&errors);
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+            if let Ok(mut list) = sink.lock() {
+                list.push(e.to_string());
+            }
+        }));
+
+        let (w, h) = (1280u32, 720u32);
+        let mut player = RuffleMoviePlayer::new_wgpu(
+            instance,
+            adapter,
+            device.clone(),
+            queue.clone(),
+            (w, h),
+        )
+        .expect("new_wgpu must succeed");
+        player.register_virtual_assets(virtual_assets).unwrap();
+        let handle = player
+            .load(&MovieDescriptor::new("UI_HUD/HUD.swf", hud_bytes))
+            .unwrap();
+
+        let mut driver = Bl2HudDriver::new(handle);
+        let mut state = Bl2HudState::default();
+        for _ in 0..HUD_PREWARM_FRAMES {
+            driver.tick(&mut player, &state, 1.0 / 30.0).unwrap();
+        }
+        assert!(driver.is_booted());
+        assert_eq!(
+            player.get_variable(handle, "p1.ring._visible").unwrap(),
+            AsValue::Bool(false)
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.bossModule._visible").unwrap(),
+            AsValue::Bool(false)
+        );
+
+        let base_tex = player.render_to_texture(handle).unwrap();
+        let base_rgba = readback_rgba(&device, &queue, &base_tex);
+
+        // Activate both `p1.ring` (Deadly shielded enemy) and `p1.bossModule` (shielded boss).
+        state.target_enemy = Some(TargetEnemyHudState {
+            display_name: "SYNTH MARAUDER".to_string(),
+            level: 14,
+            health_frac: 0.65,
+            shield_frac: 0.50,
+            has_shield: true,
+            health_kind: EnemyBarHealthKind::Flesh,
+            threat: EnemyBarThreatKind::Deadly,
+        });
+        state.boss_enemy = Some(BossEnemyHudState {
+            display_name: "SYNTH BOSS".to_string(),
+            level: 12,
+            health_frac: 0.75,
+            shield_frac: 0.40,
+            has_shield: true,
+        });
+        for _ in 0..4 {
+            driver.tick(&mut player, &state, 1.0 / 30.0).unwrap();
+        }
+
+        assert_eq!(
+            player.get_variable(handle, "p1.ring._visible").unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.ring._currentframe").unwrap(),
+            AsValue::Number(12.0)
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.ring.health._currentframe").unwrap(),
+            AsValue::Number(f64::from(enemy_bar_frame_down(0.65)))
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.ring.health.bar._currentframe").unwrap(),
+            AsValue::Number(1.0)
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.ring.shield._currentframe").unwrap(),
+            AsValue::Number(f64::from(enemy_bar_frame_down(0.50)))
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.ring.dangerous._currentframe").unwrap(),
+            AsValue::Number(3.0)
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.bossModule._visible").unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.bossModule.bossBar._currentframe").unwrap(),
+            AsValue::Number(f64::from(enemy_bar_frame_down(0.75)))
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.bossModule.bossShield._currentframe").unwrap(),
+            AsValue::Number(f64::from(enemy_bar_frame_down(0.40)))
+        );
+
+        let shown_tex = player.render_to_texture(handle).unwrap();
+        let shown_rgba = readback_rgba(&device, &queue, &shown_tex);
+        // `p1.bossModule` sits at the top edge (`y ~ 0..140`); `p1.ring` sits above crosshair (`y ~ 150..320`).
+        let boss_diff = count_diff_pixels(&base_rgba, &shown_rgba, w, 250, 0, 1030, 140);
+        let ring_diff = count_diff_pixels(&base_rgba, &shown_rgba, w, 360, 150, 920, 320);
+        println!(
+            "UI-PARITY-A wgpu real HUD.swf: boss_diff={boss_diff} ring_diff={ring_diff}"
+        );
+        assert!(
+            boss_diff > 500,
+            "expected >500 crisp pixels for p1.bossModule, got {boss_diff}"
+        );
+        assert!(
+            ring_diff > 500,
+            "expected >500 crisp pixels for p1.ring, got {ring_diff}"
+        );
+
+        // Hide both bars and verify clean return to baseline.
+        state.target_enemy = None;
+        state.boss_enemy = None;
+        for _ in 0..3 {
+            driver.tick(&mut player, &state, 1.0 / 30.0).unwrap();
+        }
+        assert_eq!(
+            player.get_variable(handle, "p1.ring._visible").unwrap(),
+            AsValue::Bool(false)
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.bossModule._visible").unwrap(),
+            AsValue::Bool(false)
+        );
+        let hidden_tex = player.render_to_texture(handle).unwrap();
+        let hidden_rgba = readback_rgba(&device, &queue, &hidden_tex);
+        let residual_boss = count_diff_pixels(&base_rgba, &hidden_rgba, w, 250, 0, 1030, 140);
+        let ring_cleared_diff = count_diff_pixels(&shown_rgba, &hidden_rgba, w, 360, 150, 920, 320);
+        let residual_ring_upper = count_diff_pixels(&base_rgba, &hidden_rgba, w, 360, 150, 920, 250);
+        // Step one more steady frame with both bars hidden: region must remain pixel-identical.
+        driver.tick(&mut player, &state, 1.0 / 30.0).unwrap();
+        let steady_tex = player.render_to_texture(handle).unwrap();
+        let steady_rgba = readback_rgba(&device, &queue, &steady_tex);
+        let steady_ring_diff = count_diff_pixels(&hidden_rgba, &steady_rgba, w, 360, 150, 920, 250);
+        println!(
+            "UI-PARITY-A wgpu after hide: residual_boss={residual_boss} residual_ring_upper={residual_ring_upper} ring_cleared_diff={ring_cleared_diff} steady_ring_diff={steady_ring_diff}"
+        );
+        assert_eq!(residual_boss, 0, "expected 0 residual boss bar pixels after hide");
+        assert_eq!(residual_ring_upper, 0, "expected 0 residual upper target bar pixels after hide");
+        assert!(
+            ring_cleared_diff > 500,
+            "hiding p1.ring must clear >500 rendered bar pixels, got {ring_cleared_diff}"
+        );
+        assert_eq!(steady_ring_diff, 0, "expected 0 pixel drift once p1.ring is hidden");
 
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
         assert!(

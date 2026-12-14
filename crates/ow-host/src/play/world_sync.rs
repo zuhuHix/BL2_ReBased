@@ -818,6 +818,7 @@ impl GameplayWorld {
             active_arms_action: self.last_arms_action,
             world_ticks: self.world_frame.ticks,
             world_halted: self.world_frame.halted.as_ref().map(|h| h.message.clone()),
+            ..HudSnapshot::default()
         }
     }
 

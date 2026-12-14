@@ -625,6 +625,15 @@ impl PlayDrawer {
         self.fov_deg
     }
 
+    /// Returns `true` when the native BL2 `UI_HUD.HUD` Scaleform movie is attached and booted,
+    /// in which case native `p1.ring` and `p1.bossModule` render enemy/boss health bars instead of
+    /// custom fallback 5x7-bitmap rectangles (lane UI-PARITY-A, AI-assisted (Antigravity / Gemini 4 Neon)).
+    pub fn has_native_hud_movie(&self) -> bool {
+        self.ui
+            .as_ref()
+            .is_some_and(WindowedUiLayer::is_bl2_hud_ready)
+    }
+
     /// Provides a GPU-native texture source (BC1/BC3 compressed blocks or RGBA8) for [`SceneRenderer`] upload.
     pub fn with_gpu_textures(mut self, gpu_textures: GpuTextureSource) -> PlayDrawer {
         self.gpu_textures = Some(gpu_textures);
@@ -1778,7 +1787,7 @@ impl PlayDrawer {
             if self.hide_hip_crosshair {
                 strip_center_hip_crosshair_rects(&mut r, size.0, size.1);
             }
-            if !self.enemy_health_bars.is_empty() {
+            if !bl2_hud_ready && !self.has_native_hud_movie() && !self.enemy_health_bars.is_empty() {
                 r.extend(crate::overlay::rects_enemy_health_bars(
                     size.0,
                     size.1,
@@ -3542,7 +3551,7 @@ impl Drawer for PlayDrawer {
                 if self.hide_hip_crosshair {
                     strip_center_hip_crosshair_rects(&mut r, size.0, size.1);
                 }
-                if !self.enemy_health_bars.is_empty() {
+                if !bl2_hud_ready && !self.has_native_hud_movie() && !self.enemy_health_bars.is_empty() {
                     r.extend(crate::overlay::rects_enemy_health_bars(
                         size.0,
                         size.1,

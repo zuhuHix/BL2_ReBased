@@ -46,6 +46,19 @@ pub struct ProjectileDamageEvent {
 /// Hard cap on retained [`ProjectileDamageEvent`] log entries in [`PlayWorld`] so long runs stay bounded.
 pub(super) const MAX_PROJECTILE_DAMAGE_LOG: usize = 512;
 
+/// Crosshair half-angle cone (degrees) for aiming onto an enemy to reveal native `p1.ring` (**UNVERIFIED**).
+pub(super) const TARGET_ENEMY_AIM_MAX_ANGLE_DEG: f64 = 6.0;
+/// Maximum crosshair aim distance (uu) for revealing native `p1.ring` (**UNVERIFIED**).
+pub(super) const TARGET_ENEMY_AIM_MAX_DIST_UU: f64 = 3200.0;
+/// Post-hit linger duration (seconds) keeping a recently damaged enemy visible on `p1.ring` (**UNVERIFIED**).
+pub(super) const TARGET_ENEMY_DAMAGE_LINGER_SEC: f32 = 3.0;
+/// Maximum distance (uu) at which a recently damaged enemy lingers on `p1.ring` (**UNVERIFIED**).
+pub(super) const TARGET_ENEMY_LINGER_MAX_DIST_UU: f64 = 4000.0;
+/// Maximum engagement distance (uu) for revealing native `p1.bossModule` (**UNVERIFIED**).
+pub(super) const BOSS_ENEMY_MAX_DIST_UU: f64 = 2800.0;
+/// Post-hit engagement duration (seconds) keeping a damaged boss visible on `p1.bossModule` (**UNVERIFIED**).
+pub(super) const BOSS_ENEMY_DAMAGE_LINGER_SEC: f32 = 6.0;
+
 /// Target-name prefix identifying live [`crate::ai::WorldEncounterDirector`] enemies inside [`HostTargetRegistry`]
 /// (lane PHASE-BC-LIVE-WIRE, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
 pub(super) const WORLD_ENEMY_TARGET_PREFIX: &str = "world_enemy:";
@@ -558,6 +571,7 @@ impl PlayWorld {
                 status_chance,
                 Some(hit.point),
             ) {
+                self.record_damaged_range_enemy(&name, dmg_ev.killed);
                 self.maybe_trigger_maya_cloud_kill(hit.point);
                 let tbl = self.sanctuary_range.pawn_health_table();
                 self.target_registry.sync_range_health(&tbl);
@@ -769,6 +783,7 @@ impl PlayWorld {
                 status_chance,
                 None,
             ) {
+                self.record_damaged_range_enemy(&name, dmg_ev.killed);
                 let tbl = self.sanctuary_range.pawn_health_table();
                 self.target_registry.sync_range_health(&tbl);
                 {
@@ -990,7 +1005,7 @@ impl PlayWorld {
                 let range_elem = weapon_element_to_range(tick.element);
                 // Pass raw `tick.damage` because `sanctuary_range.apply_elemental_damage` applies
                 // Slag and elemental surface multipliers internally (avoiding double-multiplied DoTs).
-                let _ = self.sanctuary_range.apply_elemental_damage(
+                if let Some(dmg_ev) = self.sanctuary_range.apply_elemental_damage(
                     &name,
                     tick.damage,
                     range_elem,
@@ -998,7 +1013,9 @@ impl PlayWorld {
                     0.0,
                     0.0,
                     None,
-                );
+                ) {
+                    self.record_damaged_range_enemy(&name, dmg_ev.killed);
+                }
                 let tbl = self.sanctuary_range.pawn_health_table();
                 self.target_registry.sync_range_health(&tbl);
                 for kill_ev in self.sanctuary_range.drain_kill_events() {
@@ -1340,14 +1357,14 @@ impl PlayWorld {
         if !raw_damage.is_finite() || raw_damage <= 0.0 {
             return None;
         }
-        let (archetype, enemy_loc, outcome) = {
+        let (archetype, is_boss, enemy_loc, outcome) = {
             let director = self.world_encounters.as_mut()?;
-            let (archetype, enemy_loc) = {
+            let (archetype, is_boss, enemy_loc) = {
                 let e = director.enemy(entity_id)?;
                 if !e.is_alive() {
                     return None;
                 }
-                (e.archetype, e.location)
+                (e.archetype, e.is_boss, e.location)
             };
             let outcome = director.apply_damage(entity_id, raw_damage, element)?;
             if !outcome.killed
@@ -1366,8 +1383,9 @@ impl PlayWorld {
                     },
                 );
             }
-            (archetype, enemy_loc, outcome)
+            (archetype, is_boss, enemy_loc, outcome)
         };
+        self.record_damaged_world_enemy(entity_id, is_boss, outcome.killed);
 
         if let Some(hp_pos) = hit_pos {
             self.maybe_trigger_maya_cloud_kill(hp_pos);
@@ -1929,7 +1947,7 @@ impl PlayWorld {
                         if let Some(c) = self.sanctuary_range.combatants().get(range_idx).cloned() {
                             let pos_f = [c.location[0] as f32, c.location[1] as f32, c.location[2] as f32];
                             if helios_burst_damage > 0.0 {
-                                let _ = self.sanctuary_range.apply_elemental_damage(
+                                if let Some(dmg_ev) = self.sanctuary_range.apply_elemental_damage(
                                     &c.id,
                                     f64::from(helios_burst_damage),
                                     RangeDamageElement::Fire,
@@ -1937,7 +1955,9 @@ impl PlayWorld {
                                     f64::from(helios_burst_damage) * 0.25,
                                     1.0,
                                     None,
-                                );
+                                ) {
+                                    self.record_damaged_range_enemy(&c.id, dmg_ev.killed);
+                                }
                                 self.pending_elemental_bursts.push((pos_f, VfxElement::Fire, 220.0));
                             }
                             if ruin_slag_corrode_shock {
@@ -1946,7 +1966,7 @@ impl PlayWorld {
                                     RangeDamageElement::Corrosive,
                                     RangeDamageElement::Shock,
                                 ] {
-                                    let _ = self.sanctuary_range.apply_elemental_damage(
+                                    if let Some(dmg_ev) = self.sanctuary_range.apply_elemental_damage(
                                         &c.id,
                                         10.0,
                                         el,
@@ -1954,7 +1974,9 @@ impl PlayWorld {
                                         12.0,
                                         1.0,
                                         None,
-                                    );
+                                    ) {
+                                        self.record_damaged_range_enemy(&c.id, dmg_ev.killed);
+                                    }
                                 }
                                 self.pending_elemental_bursts.push((pos_f, VfxElement::Slag, 240.0));
                             }
@@ -2027,7 +2049,7 @@ impl PlayWorld {
                             } else {
                                 RangeDamageElement::Shock
                             };
-                            let _ = self.sanctuary_range.apply_elemental_damage(
+                            if let Some(dmg_ev) = self.sanctuary_range.apply_elemental_damage(
                                 &c.id,
                                 f64::from(damage),
                                 range_elem,
@@ -2035,7 +2057,9 @@ impl PlayWorld {
                                 0.0,
                                 0.0,
                                 None,
-                            );
+                            ) {
+                                self.record_damaged_range_enemy(&c.id, dmg_ev.killed);
+                            }
                             let tbl = self.sanctuary_range.pawn_health_table();
                             self.target_registry.sync_range_health(&tbl);
                             for kill_ev in self.sanctuary_range.drain_kill_events() {
@@ -2130,18 +2154,20 @@ impl PlayWorld {
                     Some(crate::ai::ElementalDotKind::Slag) => RangeDamageElement::Slag,
                     None => RangeDamageElement::Kinetic,
                 };
-                let hit = self
+                let dmg_res = self
                     .sanctuary_range
-                    .apply_elemental_damage(&rid, f64::from(damage), re, false, 0.0, 0.0, None)
-                    .is_some();
-                if hit {
+                    .apply_elemental_damage(&rid, f64::from(damage), re, false, 0.0, 0.0, None);
+                if let Some(dmg_ev) = dmg_res {
+                    self.record_damaged_range_enemy(&rid, dmg_ev.killed);
                     let tbl = self.sanctuary_range.pawn_health_table();
                     self.target_registry.sync_range_health(&tbl);
                     for kill_ev in self.sanctuary_range.drain_kill_events() {
                         self.handle_range_kill_event(kill_ev);
                     }
+                    true
+                } else {
+                    false
                 }
-                hit
             }
             (None, None) => false,
         }
@@ -2203,7 +2229,7 @@ impl PlayWorld {
                 None => RangeDamageElement::Kinetic,
             };
             for rid in range_ids {
-                let _ = self.sanctuary_range.apply_elemental_damage(
+                if let Some(dmg_ev) = self.sanctuary_range.apply_elemental_damage(
                     &rid,
                     f64::from(damage),
                     re,
@@ -2211,7 +2237,9 @@ impl PlayWorld {
                     0.0,
                     0.0,
                     None,
-                );
+                ) {
+                    self.record_damaged_range_enemy(&rid, dmg_ev.killed);
+                }
             }
             let tbl = self.sanctuary_range.pawn_health_table();
             self.target_registry.sync_range_health(&tbl);
@@ -2323,7 +2351,7 @@ impl PlayWorld {
             } else if let Some(wid) = hit_world_id {
                 let _ = self.damage_world_enemy(wid, shot.damage, None, false, 0.0, 0.0, Some(impact));
             } else if let Some(rid) = hit_range_id {
-                let _ = self.sanctuary_range.apply_elemental_damage(
+                if let Some(dmg_ev) = self.sanctuary_range.apply_elemental_damage(
                     &rid,
                     f64::from(shot.damage),
                     RangeDamageElement::Kinetic,
@@ -2331,7 +2359,9 @@ impl PlayWorld {
                     0.0,
                     0.0,
                     Some(impact),
-                );
+                ) {
+                    self.record_damaged_range_enemy(&rid, dmg_ev.killed);
+                }
                 let tbl = self.sanctuary_range.pawn_health_table();
                 self.target_registry.sync_range_health(&tbl);
                 for kill_ev in self.sanctuary_range.drain_kill_events() {
@@ -2354,5 +2384,428 @@ impl PlayWorld {
                 }
             }
         }
+    }
+
+    /// Records a recently damaged [`crate::ai::WorldEncounterDirector`] enemy for native `p1.ring`
+    /// (`3.0` s) and `p1.bossModule` (`6.0` s) post-hit linger, clearing the tracked ID immediately on kill
+    /// (lane UI-PARITY-A, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host linger timer).
+    pub(super) fn record_damaged_world_enemy(&mut self, entity_id: u64, is_boss: bool, killed: bool) {
+        if killed {
+            if self.last_damaged_enemy_id == Some(entity_id) && !self.last_damaged_enemy_is_range {
+                self.last_damaged_enemy_id = None;
+                self.last_damaged_enemy_linger_sec = 0.0;
+            }
+            if self.last_damaged_boss_id == Some(entity_id) {
+                self.last_damaged_boss_id = None;
+                self.last_damaged_boss_linger_sec = 0.0;
+            }
+        } else {
+            self.last_damaged_enemy_id = Some(entity_id);
+            self.last_damaged_enemy_is_range = false;
+            self.last_damaged_enemy_linger_sec = TARGET_ENEMY_DAMAGE_LINGER_SEC;
+            if is_boss {
+                self.last_damaged_boss_id = Some(entity_id);
+                self.last_damaged_boss_linger_sec = BOSS_ENEMY_DAMAGE_LINGER_SEC;
+            }
+        }
+    }
+
+    /// Records a recently damaged `sanctuary_range` combatant for native `p1.ring` (`3.0` s) post-hit linger,
+    /// clearing the tracked ID immediately on kill (lane UI-PARITY-A, AI-assisted (Antigravity / Gemini 4 Neon);
+    /// **UNVERIFIED** host linger timer).
+    pub(super) fn record_damaged_range_enemy(&mut self, range_id: &str, killed: bool) {
+        let Some(idx) = self
+            .sanctuary_range
+            .combatants()
+            .iter()
+            .position(|c| c.id == range_id)
+        else {
+            return;
+        };
+        let key = idx as u64;
+        if killed {
+            if self.last_damaged_enemy_id == Some(key) && self.last_damaged_enemy_is_range {
+                self.last_damaged_enemy_id = None;
+                self.last_damaged_enemy_is_range = false;
+                self.last_damaged_enemy_linger_sec = 0.0;
+            }
+        } else {
+            self.last_damaged_enemy_id = Some(key);
+            self.last_damaged_enemy_is_range = true;
+            self.last_damaged_enemy_linger_sec = TARGET_ENEMY_DAMAGE_LINGER_SEC;
+        }
+    }
+
+    /// Decrements post-hit target & boss linger timers each fixed tick and clears expired or dead targets
+    /// (lane UI-PARITY-A, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host linger timer).
+    pub(super) fn tick_target_enemy_linger(&mut self, dt_sec: f32) {
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return;
+        }
+        if self.last_damaged_enemy_linger_sec > 0.0 {
+            self.last_damaged_enemy_linger_sec = (self.last_damaged_enemy_linger_sec - dt_sec).max(0.0);
+        }
+        let target_still_alive = match self.last_damaged_enemy_id {
+            Some(id) if self.last_damaged_enemy_linger_sec > 0.0 => {
+                if self.last_damaged_enemy_is_range {
+                    self.sanctuary_range
+                        .combatants()
+                        .get(id as usize)
+                        .is_some_and(|c| c.alive)
+                } else {
+                    self.world_encounters
+                        .as_ref()
+                        .and_then(|d| d.enemy(id))
+                        .is_some_and(crate::ai::WorldEnemyInstance::is_alive)
+                }
+            }
+            _ => false,
+        };
+        if !target_still_alive {
+            self.last_damaged_enemy_id = None;
+            self.last_damaged_enemy_is_range = false;
+            self.last_damaged_enemy_linger_sec = 0.0;
+        }
+
+        if self.last_damaged_boss_linger_sec > 0.0 {
+            self.last_damaged_boss_linger_sec = (self.last_damaged_boss_linger_sec - dt_sec).max(0.0);
+        }
+        let boss_still_alive = match self.last_damaged_boss_id {
+            Some(id) if self.last_damaged_boss_linger_sec > 0.0 => self
+                .world_encounters
+                .as_ref()
+                .and_then(|d| d.enemy(id))
+                .is_some_and(|e| e.is_alive() && e.is_boss),
+            _ => false,
+        };
+        if !boss_still_alive {
+            self.last_damaged_boss_id = None;
+            self.last_damaged_boss_linger_sec = 0.0;
+        }
+    }
+
+    /// Returns `true` when a zero-radius ray from `eye` to `target_pt` has unobstructed world collision LOS.
+    pub(super) fn has_clear_los_to_point(&self, eye: [f64; 3], target_pt: [f64; 3]) -> bool {
+        const RAY_SHAPE: Shape = Shape::Cylinder {
+            radius: 0.0,
+            half_height: 0.0,
+        };
+        let trace = self.world.trace(&RAY_SHAPE, eye, target_pt);
+        !trace.blocked() && !trace.start_solid
+    }
+
+    /// Evaluates whether an enemy at `loc` with vertical torso/head span `[loc.z + 16, loc.z + spine_top_offset]`
+    /// falls inside the crosshair aim cone (`dot >= min_cos`, `dist <= max_dist_uu`) with clear world LOS.
+    /// Returns `Some((dot, dist))` when aimed and unobstructed.
+    pub(super) fn enemy_aim_dot_and_los(
+        &self,
+        eye: [f64; 3],
+        fwd: [f64; 3],
+        loc: [f64; 3],
+        spine_top_offset: f64,
+        max_dist_uu: f64,
+        min_cos: f64,
+    ) -> Option<(f64, f64)> {
+        if !loc.iter().all(|c| c.is_finite()) {
+            return None;
+        }
+        let z_lo = loc[2] + 16.0;
+        let z_hi = loc[2] + spine_top_offset.max(32.0);
+        let z_mid = 0.5 * (z_lo + z_hi);
+        let dx = loc[0] - eye[0];
+        let dy = loc[1] - eye[1];
+        let dz_mid = z_mid - eye[2];
+        let t_proj = (dx * fwd[0] + dy * fwd[1] + dz_mid * fwd[2]).max(0.0);
+        let z_aim = (eye[2] + fwd[2] * t_proj).clamp(z_lo, z_hi);
+        let aim_pt = [loc[0], loc[1], z_aim];
+        let rx = aim_pt[0] - eye[0];
+        let ry = aim_pt[1] - eye[1];
+        let rz = aim_pt[2] - eye[2];
+        let dist = sqrt_f64(rx * rx + ry * ry + rz * rz);
+        if !dist.is_finite() || dist > max_dist_uu {
+            return None;
+        }
+        let dot = if dist <= 1e-4 {
+            1.0
+        } else {
+            (rx * fwd[0] + ry * fwd[1] + rz * fwd[2]) / dist
+        };
+        if !dot.is_finite() || dot < min_cos {
+            return None;
+        }
+        if !self.has_clear_los_to_point(eye, aim_pt) {
+            return None;
+        }
+        Some((dot, dist))
+    }
+
+    /// Selects at most ONE active target enemy for native `UI_HUD.HUD` `p1.ring` (crosshair aim with clear
+    /// world collision LOS within `<= 6.0` deg and `<= 3200.0` uu, else recently damaged linger for `3.0` s
+    /// within `<= 4000.0` uu), at most ONE engaged boss for `p1.bossModule` (`is_boss` within `<= 2800.0` uu
+    /// with LOS or damaged within `6.0` s), and the fallback `Snapshot::enemy_health_bars` containing at most
+    /// that single targeted enemy (lane UI-PARITY-A, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**
+    /// host visibility/timing stand-in).
+    pub(super) fn select_enemy_hud_bars(
+        &self,
+        view: ViewPose,
+        modal_active: bool,
+    ) -> (
+        Option<TargetEnemyHudState>,
+        Option<BossEnemyHudState>,
+        Vec<OverheadEnemyBarView>,
+    ) {
+        if modal_active {
+            return (None, None, Vec::new());
+        }
+        let eye = [
+            f64::from(view.eye[0]),
+            f64::from(view.eye[1]),
+            f64::from(view.eye[2]),
+        ];
+        if !eye.iter().all(|c| c.is_finite()) {
+            return (None, None, Vec::new());
+        }
+        let [fwd, _, _] = rotator_axes(view.rotation);
+        let min_cos = cos_f64(TARGET_ENEMY_AIM_MAX_ANGLE_DEG * (std::f64::consts::PI / 180.0));
+
+        #[derive(Clone, Copy)]
+        enum SelectedEnemy {
+            World(u64),
+            Range(usize),
+        }
+
+        // 1. Crosshair aim target with clear world collision LOS (`<= 6 deg`, `<= 3200 uu`),
+        //    preferring smallest angular offset from crosshair center (highest dot product).
+        let mut best_aim: Option<(SelectedEnemy, f64, f64)> = None;
+        let is_better_aim = |cand_dot: f64, cand_dist: f64, prev: Option<(SelectedEnemy, f64, f64)>| {
+            match prev {
+                None => true,
+                Some((_, best_dot, best_dist)) => {
+                    cand_dot > best_dot + 1e-6
+                        || ((cand_dot - best_dot).abs() <= 1e-6 && cand_dist < best_dist)
+                }
+            }
+        };
+
+        if let Some(director) = self.world_encounters.as_ref() {
+            for (&entity_id, enemy) in director.enemies() {
+                if !enemy.is_alive() {
+                    continue;
+                }
+                let spine_top = if enemy.is_boss { 140.0 } else { 100.0 };
+                if let Some((dot, dist)) = self.enemy_aim_dot_and_los(
+                    eye,
+                    fwd,
+                    enemy.location,
+                    spine_top,
+                    TARGET_ENEMY_AIM_MAX_DIST_UU,
+                    min_cos,
+                ) && is_better_aim(dot, dist, best_aim)
+                {
+                    best_aim = Some((SelectedEnemy::World(entity_id), dot, dist));
+                }
+            }
+        }
+        for (idx, c) in self.sanctuary_range.combatants().iter().enumerate() {
+            if !c.alive {
+                continue;
+            }
+            let spine_top = if c.capsule_half_height_uu.is_finite() && c.capsule_half_height_uu > 0.0 {
+                c.capsule_half_height_uu.max(64.0)
+            } else {
+                96.0
+            };
+            if let Some((dot, dist)) = self.enemy_aim_dot_and_los(
+                eye,
+                fwd,
+                c.location,
+                spine_top,
+                TARGET_ENEMY_AIM_MAX_DIST_UU,
+                min_cos,
+            ) && is_better_aim(dot, dist, best_aim)
+            {
+                best_aim = Some((SelectedEnemy::Range(idx), dot, dist));
+            }
+        }
+
+        // 2. Fallback to recently damaged enemy linger (`3.0` s, within `4000 uu`, still alive).
+        let selected: Option<SelectedEnemy> = best_aim.map(|(sel, _, _)| sel).or_else(|| {
+            let id = self.last_damaged_enemy_id?;
+            if self.last_damaged_enemy_linger_sec <= 0.0 {
+                return None;
+            }
+            if self.last_damaged_enemy_is_range {
+                let c = self.sanctuary_range.combatants().get(id as usize)?;
+                if !c.alive || !c.location.iter().all(|v| v.is_finite()) {
+                    return None;
+                }
+                let dx = c.location[0] - eye[0];
+                let dy = c.location[1] - eye[1];
+                let dz = c.location[2] - eye[2];
+                let dist = sqrt_f64(dx * dx + dy * dy + dz * dz);
+                (dist.is_finite() && dist <= TARGET_ENEMY_LINGER_MAX_DIST_UU)
+                    .then_some(SelectedEnemy::Range(id as usize))
+            } else {
+                let e = self.world_encounters.as_ref()?.enemy(id)?;
+                if !e.is_alive() || !e.location.iter().all(|v| v.is_finite()) {
+                    return None;
+                }
+                let dx = e.location[0] - eye[0];
+                let dy = e.location[1] - eye[1];
+                let dz = e.location[2] - eye[2];
+                let dist = sqrt_f64(dx * dx + dy * dy + dz * dz);
+                (dist.is_finite() && dist <= TARGET_ENEMY_LINGER_MAX_DIST_UU)
+                    .then_some(SelectedEnemy::World(id))
+            }
+        });
+
+        let mut target_enemy_hud: Option<TargetEnemyHudState> = None;
+        let mut fallback_bars: Vec<OverheadEnemyBarView> = Vec::new();
+        if let Some(sel) = selected {
+            match sel {
+                SelectedEnemy::World(entity_id) => {
+                    if let Some(enemy) = self.world_encounters.as_ref().and_then(|d| d.enemy(entity_id)) {
+                        let health_kind = if enemy.archetype.is_armored() {
+                            EnemyBarHealthKind::Armor
+                        } else {
+                            EnemyBarHealthKind::Flesh
+                        };
+                        let threat = EnemyBarThreatKind::from_level_delta(
+                            enemy.enemy_level.max(1),
+                            self.player_level,
+                        );
+                        target_enemy_hud = Some(TargetEnemyHudState {
+                            display_name: enemy.display_name().to_string(),
+                            level: enemy.enemy_level.max(1),
+                            health_frac: enemy.health_fraction(),
+                            shield_frac: enemy.shield_fraction(),
+                            has_shield: enemy.max_shield > 0.0,
+                            health_kind,
+                            threat,
+                        });
+                        let head_z = enemy.location[2] as f32 + if enemy.is_boss { 145.0 } else { 105.0 };
+                        let mut view_bar = OverheadEnemyBarView::new(
+                            [enemy.location[0] as f32, enemy.location[1] as f32, head_z],
+                            enemy.display_name().to_string(),
+                            enemy.enemy_level,
+                            enemy.health_fraction(),
+                            enemy.shield_fraction(),
+                            enemy.max_shield > 0.0,
+                        );
+                        let pl_id = self.skill_runtime.phaselock_target_id();
+                        view_bar.slagged = enemy.is_slagged();
+                        view_bar.burning = enemy.active_dots.iter().any(|d| {
+                            d.kind == crate::ai::ElementalDotKind::Fire && d.remaining_sec > 0.0
+                        });
+                        view_bar.electrocuted = enemy.active_dots.iter().any(|d| {
+                            d.kind == crate::ai::ElementalDotKind::Shock && d.remaining_sec > 0.0
+                        });
+                        view_bar.corroding = enemy.active_dots.iter().any(|d| {
+                            d.kind == crate::ai::ElementalDotKind::Corrosive && d.remaining_sec > 0.0
+                        });
+                        view_bar.phaselocked =
+                            pl_id == Some((entity_id as u32) & !SKILL_RANGE_TARGET_ID_BIT);
+                        fallback_bars.push(view_bar);
+                    }
+                }
+                SelectedEnemy::Range(idx) => {
+                    if let Some(c) = self.sanctuary_range.combatants().get(idx) {
+                        let health_frac = if c.max_hp.is_finite() && c.max_hp > 0.0 && c.hp.is_finite() {
+                            (c.hp / c.max_hp).clamp(0.0, 1.0) as f32
+                        } else {
+                            0.0
+                        };
+                        let shield_frac =
+                            if c.max_shield.is_finite() && c.max_shield > 0.0 && c.shield.is_finite() {
+                                (c.shield / c.max_shield).clamp(0.0, 1.0) as f32
+                            } else {
+                                0.0
+                            };
+                        let health_kind = match c.armor_kind {
+                            crate::sanctuary_slice::EnemyArmorKind::Armored => EnemyBarHealthKind::Armor,
+                            crate::sanctuary_slice::EnemyArmorKind::Flesh
+                            | crate::sanctuary_slice::EnemyArmorKind::Shielded => EnemyBarHealthKind::Flesh,
+                        };
+                        let threat =
+                            EnemyBarThreatKind::from_level_delta(c.level.max(1), self.player_level);
+                        target_enemy_hud = Some(TargetEnemyHudState {
+                            display_name: c.name.clone(),
+                            level: c.level.max(1),
+                            health_frac,
+                            shield_frac,
+                            has_shield: c.max_shield > 0.0,
+                            health_kind,
+                            threat,
+                        });
+                        let head_off = if c.capsule_half_height_uu.is_finite() && c.capsule_half_height_uu > 0.0 {
+                            (c.capsule_half_height_uu + 26.0) as f32
+                        } else {
+                            108.0
+                        };
+                        let mut view_bar = OverheadEnemyBarView::new(
+                            [c.location[0] as f32, c.location[1] as f32, c.location[2] as f32 + head_off],
+                            c.name.clone(),
+                            c.level.max(1),
+                            health_frac,
+                            shield_frac,
+                            c.max_shield > 0.0,
+                        );
+                        view_bar.slagged = c.slag_remaining_sec > 0.0;
+                        view_bar.burning = c.burn_dot.remaining_sec > 0.0;
+                        view_bar.electrocuted = c.electrocute_dot.remaining_sec > 0.0;
+                        view_bar.corroding = c.corrode_dot.remaining_sec > 0.0;
+                        view_bar.phaselocked = c.phaselocked;
+                        fallback_bars.push(view_bar);
+                    }
+                }
+            }
+        }
+
+        // 3. Dedicated boss bar (`p1.bossModule`): ONLY when an active `is_boss` enemy is alive
+        //    within `2800.0` uu AND (has clear LOS OR was recently damaged within `6.0` s).
+        let mut best_boss: Option<(bool, f64, BossEnemyHudState)> = None;
+        if let Some(director) = self.world_encounters.as_ref() {
+            for (&entity_id, enemy) in director.enemies() {
+                if !enemy.is_alive() || !enemy.is_boss || !enemy.location.iter().all(|c| c.is_finite()) {
+                    continue;
+                }
+                let dx = enemy.location[0] - eye[0];
+                let dy = enemy.location[1] - eye[1];
+                let dz = enemy.location[2] - eye[2];
+                let dist = sqrt_f64(dx * dx + dy * dy + dz * dz);
+                if !dist.is_finite() || dist > BOSS_ENEMY_MAX_DIST_UU {
+                    continue;
+                }
+                let recently_damaged = self.last_damaged_boss_id == Some(entity_id)
+                    && self.last_damaged_boss_linger_sec > 0.0;
+                let boss_chest = [enemy.location[0], enemy.location[1], enemy.location[2] + 56.0];
+                let has_los = self.has_clear_los_to_point(eye, boss_chest);
+                if !has_los && !recently_damaged {
+                    continue;
+                }
+                let replace = match best_boss.as_ref() {
+                    None => true,
+                    Some((prev_recent, prev_dist, _)) => {
+                        (recently_damaged && !*prev_recent)
+                            || (recently_damaged == *prev_recent && dist < *prev_dist)
+                    }
+                };
+                if replace {
+                    best_boss = Some((
+                        recently_damaged,
+                        dist,
+                        BossEnemyHudState {
+                            display_name: enemy.display_name().to_string(),
+                            level: enemy.enemy_level.max(1),
+                            health_frac: enemy.health_fraction(),
+                            shield_frac: enemy.shield_fraction(),
+                            has_shield: enemy.max_shield > 0.0,
+                        },
+                    ));
+                }
+            }
+        }
+        let boss_enemy_hud = best_boss.map(|(_, _, b)| b);
+        (target_enemy_hud, boss_enemy_hud, fallback_bars)
     }
 }
