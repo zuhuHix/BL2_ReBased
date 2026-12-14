@@ -146,16 +146,18 @@ const SUBTITLE_BORDER: [u8; 4] = [68, 204, 238, 220];
 const SUBTITLE_SPEAKER: [u8; 4] = [250, 204, 52, 255];
 const SUBTITLE_TEXT: [u8; 4] = [244, 246, 250, 255];
 
-// Lane WD3-MINIMAP-HITMARKER-AND-DAMAGE-INDICATORS (AI-assisted (Antigravity / Gemini 4 Neon);
-// UNVERIFIED host stand-in dimensions, colors, fade curves, radar scaling, and indicator geometry).
+// Lane WD3-MINIMAP-HITMARKER-AND-DAMAGE-INDICATORS & UI-PARITY-C
+// (AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED host stand-in dimensions, colors, fade curves,
+// radar scaling, and indicator geometry).
 const MAX_MINIMAP_BLIPS: usize = 128;
 const MINIMAP_ELEVATION_THRESHOLD_UU: f32 = 180.0;
-const MINIMAP_BG: [u8; 4] = [10, 18, 28, 206];
-const MINIMAP_BORDER: [u8; 4] = [64, 206, 244, 240];
-const MINIMAP_CORNER_ACCENT: [u8; 4] = [250, 204, 52, 245];
-const MINIMAP_GRID: [u8; 4] = [56, 148, 188, 72];
-const MINIMAP_RING: [u8; 4] = [74, 178, 218, 108];
-const MINIMAP_NORTH_BG: [u8; 4] = [8, 16, 26, 232];
+const MINIMAP_BG: [u8; 4] = [8, 16, 28, 184];
+const MINIMAP_INNER_SHADE: [u8; 4] = [4, 10, 18, 152];
+const MINIMAP_BORDER: [u8; 4] = [66, 202, 240, 224];
+const MINIMAP_CORNER_ACCENT: [u8; 4] = [126, 232, 255, 245];
+const MINIMAP_GRID: [u8; 4] = [56, 148, 188, 52];
+const MINIMAP_RING: [u8; 4] = [74, 182, 224, 96];
+const MINIMAP_NORTH_BG: [u8; 4] = [6, 14, 24, 224];
 const MINIMAP_NORTH_FG: [u8; 4] = [252, 214, 68, 255];
 const MINIMAP_PLAYER_CHEVRON: [u8; 4] = [244, 250, 255, 255];
 const MINIMAP_PLAYER_OUTLINE: [u8; 4] = [8, 14, 20, 230];
@@ -3086,8 +3088,11 @@ pub struct MinimapBlip {
 }
 
 /// Top-right live rotating Borderlands-style minimap state
-/// (lane WD3-MINIMAP-HITMARKER-AND-DAMAGE-INDICATORS; AI-assisted (Antigravity / Gemini 4 Neon);
+/// (lane WD3-MINIMAP-HITMARKER-AND-DAMAGE-INDICATORS & UI-PARITY-C; AI-assisted (Antigravity / Gemini 4 Neon);
 /// **UNVERIFIED** host stand-in presentation).
+///
+/// `area_label` is preserved for API compatibility; [`rects_minimap`] renders a clean BL2 ECHO radar frame
+/// without a raw package-stem footer banner underneath.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MinimapOverlayState {
     pub visible: bool,
@@ -3453,33 +3458,51 @@ pub fn rects_minimap(width: u32, height: u32, state: &MinimapOverlayState) -> Ve
 
     let mut out = Vec::with_capacity(256 + state.blips.len().min(MAX_MINIMAP_BLIPS) * 12);
 
-    // 1. Translucent dark slate interior + subtle angled BL2 bevel frame & corner accents.
+    // 1. Sleek translucent dark-blue ECHO slate interior + subtle radar rings & cardinal ticks.
     out.push(Rect::new(x0, y0, x1, y1, MINIMAP_BG));
+    // Subtle inner dark rim inset for clean separation over bright snow or dark interiors.
+    let inner_inset = (2.0 * vp_scale).clamp(1.0, 2.5);
+    if actual_w > inner_inset * 2.0 + 4.0 && actual_h > inner_inset * 2.0 + 4.0 {
+        push_frame_outline(
+            &mut out,
+            x0 + inner_inset,
+            y0 + inner_inset,
+            x1 - inner_inset,
+            y1 - inner_inset,
+            1.0,
+            MINIMAP_INNER_SHADE,
+        );
+    }
     // Subtle inner tactical crosshairs.
-    out.push(Rect::new(x0 + 4.0, cy - 0.5, x1 - 4.0, cy + 0.5, MINIMAP_GRID));
-    out.push(Rect::new(cx - 0.5, y0 + 4.0, cx + 0.5, y1 - 4.0, MINIMAP_GRID));
+    out.push(Rect::new(x0 + 6.0, cy - 0.5, x1 - 6.0, cy + 0.5, MINIMAP_GRID));
+    out.push(Rect::new(cx - 0.5, y0 + 6.0, cx + 0.5, y1 - 6.0, MINIMAP_GRID));
 
-    // Subtle range rings (inner 50% ring + outer radar rim ring).
+    // Subtle range rings (inner 50% ring + outer radar rim ring) & subtle cardinal rim ticks.
     let outer_ring_r = (half_map - 12.0 * vp_scale).max(6.0);
     let inner_ring_r = outer_ring_r * 0.52;
-    push_radar_circle_ring(&mut out, cx, cy, inner_ring_r, 1.25 * vp_scale, 36, MINIMAP_GRID);
-    push_radar_circle_ring(&mut out, cx, cy, outer_ring_r, 1.4 * vp_scale, 48, MINIMAP_RING);
+    push_radar_circle_ring(&mut out, cx, cy, inner_ring_r, 1.0 * vp_scale, 36, MINIMAP_GRID);
+    push_radar_circle_ring(&mut out, cx, cy, outer_ring_r, 1.2 * vp_scale, 48, MINIMAP_RING);
+    let tick_len = (4.0 * vp_scale).clamp(2.0, 5.0);
+    let tick_half = (0.75 * vp_scale).clamp(0.5, 1.0);
+    out.push(Rect::new(cx - tick_half, y0 + 3.0, cx + tick_half, y0 + 3.0 + tick_len, MINIMAP_RING));
+    out.push(Rect::new(cx - tick_half, y1 - 3.0 - tick_len, cx + tick_half, y1 - 3.0, MINIMAP_RING));
+    out.push(Rect::new(x0 + 3.0, cy - tick_half, x0 + 3.0 + tick_len, cy + tick_half, MINIMAP_RING));
+    out.push(Rect::new(x1 - 3.0 - tick_len, cy - tick_half, x1 - 3.0, cy + tick_half, MINIMAP_RING));
 
-    // Crisp cyan-blue BL2 outer border + iconic corner brackets & top-left angled tab accent.
-    let border_t = (2.0 * vp_scale).clamp(1.0, 3.0);
+    // Thin crisp cyan-blue BL2 ECHO border + sleek corner brackets.
+    let border_t = (1.5 * vp_scale).clamp(1.0, 2.0);
     push_frame_outline(&mut out, x0, y0, x1, y1, border_t, MINIMAP_BORDER);
-    let bracket_len = (14.0 * vp_scale).min(actual_w * 0.22);
-    let bracket_t = (3.0 * vp_scale).clamp(1.5, 4.0);
-    // Top-left & bottom-right amber/gold BL2 corner accents.
+    let bracket_len = (12.0 * vp_scale).min(actual_w * 0.20);
+    let bracket_t = (2.0 * vp_scale).clamp(1.0, 3.0);
+    // All 4 sleek luminous ECHO corner brackets.
     out.push(Rect::new(x0, y0, x0 + bracket_len, y0 + bracket_t, MINIMAP_CORNER_ACCENT));
     out.push(Rect::new(x0, y0, x0 + bracket_t, y0 + bracket_len, MINIMAP_CORNER_ACCENT));
+    out.push(Rect::new(x1 - bracket_len, y0, x1, y0 + bracket_t, MINIMAP_CORNER_ACCENT));
+    out.push(Rect::new(x1 - bracket_t, y0, x1, y0 + bracket_len, MINIMAP_CORNER_ACCENT));
+    out.push(Rect::new(x0, y1 - bracket_t, x0 + bracket_len, y1, MINIMAP_CORNER_ACCENT));
+    out.push(Rect::new(x0, y1 - bracket_len, x0 + bracket_t, y1, MINIMAP_CORNER_ACCENT));
     out.push(Rect::new(x1 - bracket_len, y1 - bracket_t, x1, y1, MINIMAP_CORNER_ACCENT));
     out.push(Rect::new(x1 - bracket_t, y1 - bracket_len, x1, y1, MINIMAP_CORNER_ACCENT));
-    // Top-right & bottom-left bright cyan corner notches.
-    out.push(Rect::new(x1 - bracket_len, y0, x1, y0 + bracket_t, MINIMAP_BORDER));
-    out.push(Rect::new(x1 - bracket_t, y0, x1, y0 + bracket_len, MINIMAP_BORDER));
-    out.push(Rect::new(x0, y1 - bracket_t, x0 + bracket_len, y1, MINIMAP_BORDER));
-    out.push(Rect::new(x0, y1 - bracket_len, x0 + bracket_t, y1, MINIMAP_BORDER));
 
     let cos_y = cos_f64(f64::from(state.player_yaw_rad));
     let sin_y = sin_f64(f64::from(state.player_yaw_rad));
@@ -3630,30 +3653,8 @@ pub fn rects_minimap(width: u32, height: u32, state: &MinimapOverlayState) -> Ve
         MINIMAP_PLAYER_OUTLINE,
     );
 
-    // 5. Optional sleek area label strip directly beneath the minimap frame.
-    let clean_area = state.area_label.trim();
-    if !clean_area.is_empty() {
-        let lbl_scale = (1.1 * vp_scale).clamp(0.85, 1.5);
-        let lbl_h = 7.0 * lbl_scale;
-        let lbl_char_w = 6.0 * lbl_scale;
-        let strip_h = lbl_h + (7.0 * vp_scale).max(4.0);
-        let sy0 = y1 + (2.0 * vp_scale).max(1.0);
-        let sy1 = sy0 + strip_h;
-        if sy1 <= h {
-            out.push(Rect::new(x0, sy0, x1, sy1, MINIMAP_BG));
-            out.push(Rect::new(x0, sy0, x1, sy0 + 1.0, MINIMAP_BORDER));
-            out.push(Rect::new(x0, sy0, x0 + 3.0, sy1, MINIMAP_CORNER_ACCENT));
-            let max_chars = (((actual_w - 12.0).max(lbl_char_w) + lbl_scale) / lbl_char_w)
-                .floor()
-                .max(1.0) as usize;
-            let fitted = fit_text(clean_area, max_chars);
-            let tw = text_width_5x7(&fitted, lbl_scale);
-            let tx = x0 + (actual_w - tw) * 0.5;
-            let ty = sy0 + (strip_h - lbl_h) * 0.5;
-            push_bitmap_text(&mut out, tx, ty, lbl_scale, &fitted, HUD_TEXT_MAIN);
-        }
-    }
-
+    // Lane UI-PARITY-C: intentionally omit any raw package-stem footer strip (`SOUTHERNSHELF_P`,
+    // `SANCTUARY_P`, etc.) below the minimap so the top-right ECHO radar stays sleek and uncluttered.
     clamp_rects_to_viewport(&mut out, width, height);
     out
 }
@@ -6734,6 +6735,46 @@ mod tests {
             let st = base_state(0.4, vec![blip_at([200.0, 100.0, 0.0], MinimapBlipKind::Enemy)]);
             let rs = rects_minimap(tw, th, &st);
             assert_valid_overlay_bounds(&rs, tw, th);
+        }
+    }
+
+    #[test]
+    fn ui_parity_c_minimap_omits_raw_package_footer_banner_and_stays_inside_frame() {
+        let with_pkg_stem = MinimapOverlayState {
+            visible: true,
+            player_pos: [0.0, 0.0, 0.0],
+            player_yaw_rad: 0.25,
+            radar_range_uu: 1200.0,
+            area_label: "SOUTHERNSHELF_P".to_string(),
+            blips: vec![
+                MinimapBlip {
+                    world_pos: [350.0, 120.0, 0.0],
+                    kind: MinimapBlipKind::Enemy,
+                    host_label: None,
+                },
+                MinimapBlip {
+                    world_pos: [-200.0, 300.0, 0.0],
+                    kind: MinimapBlipKind::MissionObjective,
+                    host_label: None,
+                },
+            ],
+        };
+        let mut without_label = with_pkg_stem.clone();
+        without_label.area_label.clear();
+
+        let rects_with = rects_minimap(1280, 720, &with_pkg_stem);
+        let rects_empty = rects_minimap(1280, 720, &without_label);
+        assert_eq!(
+            rects_with, rects_empty,
+            "raw package-stem area_label must not add a blocky footer strip below the minimap"
+        );
+        let bg = rects_with[0];
+        assert_eq!(bg.srgb, MINIMAP_BG);
+        for r in &rects_with {
+            assert!(
+                r.x0 >= bg.x0 - 0.5 && r.x1 <= bg.x1 + 0.5 && r.y0 >= bg.y0 - 0.5 && r.y1 <= bg.y1 + 0.5,
+                "every sleek minimap quad must stay inside the radar frame {bg:?}, got {r:?}"
+            );
         }
     }
 
