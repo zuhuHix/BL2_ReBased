@@ -777,13 +777,24 @@ impl Scene {
                 continue;
             }
             let pkg = packages.get(level.package);
-            let decoded = match crate::terrain::decode_terrain(pkg, key.export) {
+            let mut decoded = match crate::terrain::decode_terrain(pkg, key.export) {
                 Ok(t) => t,
                 Err(e) => {
                     out.errors.push(format!("{}:{}: {e}", level.name, actor.path));
                     continue;
                 }
             };
+            // Honor CDO-inherited ActorPose from ObjectSpace (e.g. Default__Terrain DrawScale3D = [256, 256, 256]
+            // or subclass overrides) whenever it forms a valid finite affine transform.
+            let pose_transform = crate::terrain::TerrainActorTransform {
+                location: actor.pose.location,
+                rotation: actor.pose.rotation,
+                draw_scale: actor.pose.draw_scale,
+                draw_scale3d: actor.pose.draw_scale3d,
+            };
+            if pose_transform.affine().is_ok() {
+                decoded.transform = pose_transform;
+            }
             let layers = match crate::terrain::resolve_terrain_layers_with(pkg, &decoded, |path| {
                 let folded = path.to_ascii_lowercase();
                 level_exports

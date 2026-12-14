@@ -1458,3 +1458,146 @@ fn sanctuary_materials_on_the_installed_game() {
     std::fs::write(out.join("materials.tsv"), &tsv).expect("materials.tsv");
     print!("{r}");
 }
+
+#[test]
+fn inspected_snow_and_igloo_fallbacks_pick_snow_textures_over_blue_ice() {
+    // AI-assisted (Antigravity / Gemini 4 Neon). Synthetic verification of inspected fallbacks
+    // for Master_IglooWalls, Mat_IciclesNoglow, Mat_GlacierLightEmissiveVertexPaintLight, and
+    // Mat_PatchySnow terrain materials.
+    let empty_mat = SceneMaterial {
+        class: "Engine.Material".into(),
+        parent: None,
+        textures: Vec::new(),
+        two_sided: None,
+        status: crate::scene::MaterialStatus::Read,
+    };
+    let tex2d = |_: &str| Some("Engine.Texture2D".to_string());
+
+    // 1. Master_IglooWalls & Master_IglooWallsNoGlow pick IceBlocks_Dif + IceBlocks_Nrm over Ice_Dif.
+    let mut igloo = MaterialInfo::empty();
+    igloo.base = Some("Prop_Igloo.Materials.Master_IglooWalls".into());
+    igloo.cooked_textures = vec![
+        "Prop_Igloo.Textures.IceBlocks_Nrm".into(),
+        "Prop_Skybox.MoveMe.Ice_Dif".into(),
+        "Prop_Igloo.Textures.IceBlocks_Dif".into(),
+        "Prop_Terrain.Textures.Snow_Dif".into(),
+    ];
+    assert_eq!(
+        diffuse_source_for("Prop_Igloo.Materials.Master_IglooWalls", &empty_mat, &igloo, &tex2d),
+        DiffuseSource::InspectedFallback("Prop_Igloo.Textures.IceBlocks_Dif".into())
+    );
+    assert_eq!(
+        diffuse_source_for("Prop_Igloo.Materials.Master_IglooWallsNoGlow", &empty_mat, &igloo, &tex2d),
+        DiffuseSource::InspectedFallback("Prop_Igloo.Textures.IceBlocks_Dif".into())
+    );
+    let nrms = resolve_normal_candidates(
+        "Prop_Igloo.Materials.Master_IglooWalls",
+        &empty_mat,
+        &igloo,
+        &tex2d,
+    );
+    assert_eq!(nrms.first().map(String::as_str), Some("Prop_Igloo.Textures.IceBlocks_Nrm"));
+
+    // 2. Mat_IciclesNoglow inherits Mat_Icicles' SnowDrift_01_Dif instead of blue Ice_Dif.
+    let mut icicles = MaterialInfo::empty();
+    icicles.base = Some("Prop_Icicles.Materials.Mat_Icicles".into());
+    icicles.cooked_textures = vec![
+        "Prop_Skybox.MoveMe.Ice_Dif".into(),
+        "Prop_Aliens.Textures.SnowDrift_01_Dif".into(),
+        "Prop_Icicles.Textures.IcicleMultiple_Nrm".into(),
+    ];
+    assert_eq!(
+        diffuse_source_for("Prop_Icicles.Materials.Mat_IciclesNoglow", &empty_mat, &icicles, &tex2d),
+        DiffuseSource::InspectedFallback("Prop_Aliens.Textures.SnowDrift_01_Dif".into())
+    );
+
+    // 3. Mat_GlacierLightEmissiveVertexPaintLight prefers GlacierFront_Dif over Ice_Dif.
+    let mut glac = MaterialInfo::empty();
+    glac.base = Some("Env_Glacial.Materials.Mat_GlacierLightEmissiveVertexPaintLight".into());
+    glac.cooked_textures = vec![
+        "Prop_Skybox.MoveMe.Ice_Dif".into(),
+        "Prop_Glacier.Textures.GlacierFront_Dif".into(),
+    ];
+    assert_eq!(
+        diffuse_source_for(
+            "Env_Glacial.Materials.Mat_GlacierLightEmissiveVertexPaintLight",
+            &empty_mat,
+            &glac,
+            &tex2d
+        ),
+        DiffuseSource::InspectedFallback("Prop_Glacier.Textures.GlacierFront_Dif".into())
+    );
+}
+
+#[test]
+fn resolve_snow_overlay_gates_strictly_on_sw_enablesnowontop_and_glacier_bases() {
+    // AI-assisted (Antigravity / Gemini 4 Neon). Synthetic verification of data-driven snow overlay.
+    let mat_with_snow_tex = SceneMaterial {
+        class: "Engine.MaterialInstanceConstant".into(),
+        parent: Some("Common_Materials.Environment.Master_Rocks".into()),
+        textures: vec![
+            crate::scene::MaterialTexture {
+                path: "Synth.Rock_Dif".into(),
+                parameter: Some("p_Diffuse".into()),
+                from: crate::scene::TextureSource::Instance,
+                depth: 0,
+            },
+            crate::scene::MaterialTexture {
+                path: "Prop_Terrain.Textures.Snow_Dif".into(),
+                parameter: Some("p_SnowDiffuse".into()),
+                from: crate::scene::TextureSource::Expression,
+                depth: 1,
+            },
+        ],
+        two_sided: None,
+        status: crate::scene::MaterialStatus::Read,
+    };
+
+    // 1. Non-snow prop with sw_EnableSnowOnTop = false stays completely untouched even with inherited p_SnowDiffuse.
+    let mut non_snow = MaterialInfo::empty();
+    non_snow.base = Some("Common_Materials.Environment.Master_World".into());
+    non_snow.static_switches.push(("sw_EnableSnowOnTop".into(), false));
+    non_snow.vectors.push(("p_SnowColor".into(), [1.0, 1.0, 1.0, 1.0]));
+    non_snow.vectors.push(("p_SnowAmount".into(), [1.0, 1.0, 1.0, 1.0]));
+    assert_eq!(resolve_snow_overlay(&mat_with_snow_tex, &non_snow), [0.0; 4]);
+
+    // 2. Snow rock with sw_EnableSnowOnTop = true + custom p_SnowAmount.z = 1.49 resolves snow overlay.
+    let mut snow_rock = non_snow.clone();
+    snow_rock.static_switches = vec![("sw_EnableSnowOnTop".into(), true)];
+    snow_rock.vectors = vec![
+        ("p_SnowColor".into(), [1.0, 0.95, 1.0, 1.0]),
+        ("p_SnowAmount".into(), [1.0, 1.0, 1.4914, 1.0]),
+    ];
+    let ov = resolve_snow_overlay(&mat_with_snow_tex, &snow_rock);
+    assert!((ov[0] - SNOW_OVERLAY_BASE_LINEAR[0]).abs() < 1e-5);
+    assert!((ov[1] - SNOW_OVERLAY_BASE_LINEAR[1] * 0.95).abs() < 1e-5);
+    assert!((ov[2] - SNOW_OVERLAY_BASE_LINEAR[2]).abs() < 1e-5);
+    assert!((ov[3] - 1.4914).abs() < 1e-5);
+
+    // 3. Unlit or translucent material never receives world-up snow overlay.
+    let mut unlit_snow = snow_rock.clone();
+    unlit_snow.lighting_model = Some("MLM_Unlit".into());
+    assert_eq!(resolve_snow_overlay(&mat_with_snow_tex, &unlit_snow), [0.0; 4]);
+    let mut trans_snow = snow_rock;
+    trans_snow.blend = Blend::Translucent;
+    assert_eq!(resolve_snow_overlay(&mat_with_snow_tex, &trans_snow), [0.0; 4]);
+
+    // 4. Cooked snow-capped glacier base with Snow_Dif enables snow cap; without Snow_Dif stays 0.
+    let empty_mat = SceneMaterial {
+        class: "Engine.Material".into(),
+        parent: None,
+        textures: Vec::new(),
+        two_sided: None,
+        status: crate::scene::MaterialStatus::Read,
+    };
+    let mut glacier = MaterialInfo::empty();
+    glacier.base = Some("Prop_Glacier.Materials.Mat_GlacierNoEmissive".into());
+    glacier.cooked_textures = vec![
+        "Prop_Glacier.Textures.GlacierFront_Dif".into(),
+        "Prop_Terrain.Textures.Snow_Dif".into(),
+    ];
+    let gov = resolve_snow_overlay(&empty_mat, &glacier);
+    assert_eq!(gov, [SNOW_OVERLAY_BASE_LINEAR[0], SNOW_OVERLAY_BASE_LINEAR[1], SNOW_OVERLAY_BASE_LINEAR[2], 1.0]);
+    glacier.cooked_textures.pop();
+    assert_eq!(resolve_snow_overlay(&empty_mat, &glacier), [0.0; 4]);
+}

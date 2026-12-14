@@ -233,6 +233,8 @@ struct Material {
     emissive: vec4<f32>,
     // xyz = linear specular colour, w = specular_power (clamped 4..128)
     specular: vec4<f32>,
+    // xyz = linear snow top-coat colour, w = snow coverage (0.0 disables; >0 enables world-up snow blend)
+    snow: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -452,6 +454,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     if (material.params.z > 0.5 && base.a < material.params.x) {
         discard;
     }
+    var base_rgb = base.rgb;
     var light = vec3<f32>(1.0, 1.0, 1.0);
     var spec_out = vec3<f32>(0.0, 0.0, 0.0);
     var rim_out = vec3<f32>(0.0, 0.0, 0.0);
@@ -479,7 +482,21 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         let one_minus_nv = 1.0 - ndotv;
         let one_minus_nv2 = one_minus_nv * one_minus_nv;
         let fresnel_schlick = 0.04 + 0.96 * (one_minus_nv2 * one_minus_nv2 * one_minus_nv);
-        let spec_albedo = max(specular_texel * material.specular.rgb, vec3<f32>(0.0));
+        var spec_albedo = max(specular_texel * material.specular.rgb, vec3<f32>(0.0));
+        // World-up snow top-coating driven by cooked sw_EnableSnowOnTop / glacier snow-cap metadata
+        // (zero effect when material.snow.w <= 0.0; UNVERIFIED host visual approximation).
+        if (material.snow.w > 0.0) {
+            let snow_cov = clamp(material.snow.w, 0.0, 2.0);
+            let up = clamp(shaded_n.z, 0.0, 1.0);
+            let p_xy = in.world_pos.xy;
+            let drift = (sin(p_xy.x * 0.017 + p_xy.y * 0.013) * cos(p_xy.x * 0.009 - p_xy.y * 0.021)) * 0.06;
+            let grain = (sin(p_xy.x * 0.13) * sin(p_xy.y * 0.13)) * 0.035;
+            let threshold = clamp(0.66 - 0.16 * (snow_cov - 1.0), 0.36, 0.76);
+            let snow_mask = smoothstep(threshold, threshold + 0.22, up + drift) * clamp(snow_cov, 0.0, 1.0);
+            let snow_rgb = max(material.snow.rgb * (1.0 + grain), vec3<f32>(0.0));
+            base_rgb = mix(base_rgb, snow_rgb, snow_mask);
+            spec_albedo = mix(spec_albedo, vec3<f32>(0.08, 0.08, 0.08), snow_mask * 0.65);
+        }
         let spec_power = clamp(material.specular.w, 4.0, 128.0);
         let spec_norm = (spec_power + 8.0) / 25.1327412;
         let fresnel_factor = mix(fresnel_schlick, 0.25 + 0.75 * fresnel_schlick, material.emissive.w);
@@ -613,7 +630,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     // and holographic consoles cross the HDR bloom threshold cleanly without blowing out to white (UNVERIFIED).
     let raw_emissive = max(emissive_texel * material.emissive.rgb, vec3<f32>(0.0));
     let emissive_out = raw_emissive / (vec3<f32>(1.0) + raw_emissive * 0.15);
-    var rgb = base.rgb * light + spec_out + rim_out + emissive_out;
+    var rgb = base_rgb * light + spec_out + rim_out + emissive_out;
 
     // Clean-room UE3 Exponential Height Fog + warm directional sun inscattering (matching terrain_draw.rs and
     // bsp_draw.rs; bypassed on Pass::Sky above; UNVERIFIED).
@@ -1423,8 +1440,9 @@ impl Pass {
 }
 
 /// Bytes of one material uniform: colour/tint, parameters, sky inputs, flags (incl. normal & rim strength),
-/// emissive colour (+ has_specular_map), and specular colour + power (6 x vec4 = 96 bytes, 16-byte aligned).
-const MATERIAL_BYTES: u64 = 96;
+/// emissive colour (+ has_specular_map), specular colour + power, and world-up snow top-coating
+/// (7 x vec4 = 112 bytes, 16-byte aligned).
+const MATERIAL_BYTES: u64 = 112;
 
 /// A slot's uniform (the shader's `Material`).
 fn material_bytes(
@@ -1494,6 +1512,24 @@ fn material_bytes(
     v[21] = spec_color[1];
     v[22] = spec_color[2];
     v[23] = spec_power;
+    let snow = if is_unlit {
+        [0.0; 4]
+    } else {
+        slot.map(|s| {
+            let rgb = sanitize_rgb([s.snow_overlay[0], s.snow_overlay[1], s.snow_overlay[2]], [0.0; 3]);
+            let cov = if s.snow_overlay[3].is_finite() && s.snow_overlay[3] > 0.0 {
+                s.snow_overlay[3].clamp(0.0, 2.0)
+            } else {
+                0.0
+            };
+            [rgb[0], rgb[1], rgb[2], cov]
+        })
+        .unwrap_or([0.0; 4])
+    };
+    v[24] = snow[0];
+    v[25] = snow[1];
+    v[26] = snow[2];
+    v[27] = snow[3];
     v.iter().flat_map(|f| f.to_le_bytes()).collect()
 }
 
@@ -4853,6 +4889,7 @@ mod perf_gpu_tests {
             emissive_color: [0.0; 3],
             specular_color: DEFAULT_DIELECTRIC_SPECULAR_COLOR,
             specular_power: DEFAULT_SPECULAR_POWER,
+            snow_overlay: [0.0; 4],
         };
         let plan = DrawPlan {
             meshes: vec![tiny_mesh.clone(), huge_mesh.clone()],
@@ -4947,6 +4984,7 @@ mod perf_gpu_tests {
             emissive_color: [0.0; 3],
             specular_color: DEFAULT_DIELECTRIC_SPECULAR_COLOR,
             specular_power: DEFAULT_SPECULAR_POWER,
+            snow_overlay: [0.0; 4],
         }
     }
 

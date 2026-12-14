@@ -66,6 +66,12 @@ const OPAQUE_BLOCK_BYTES: usize = 72;
 pub const HEIGHT_MIDPOINT: f64 = 32768.0;
 /// Height-grid vertical divisor (`local Z = (sample - 32768) / 128`).
 pub const HEIGHT_SCALE: f64 = 128.0;
+/// `Engine.Terrain` CDO (`Default__Terrain`) default `DrawScale3D` in UE3 uu per patch.
+///
+/// Corroborated to `0.0` uu error against cooked `TerrainComponent` root bounds on all 6 terrains
+/// in `Glacial_P` and all 15 terrains in `SouthernShelf_P` that omit `DrawScale3D` in their actor
+/// tags; full runtime transform semantics remain UNVERIFIED in the running game.
+pub const DEFAULT_DRAW_SCALE3D: [f32; 3] = [256.0, 256.0, 256.0];
 /// Maximum tolerated discrepancy (uu) between computed padded section bounds and component root bounds.
 pub const BOUNDS_TOLERANCE_UU: f64 = 0.02;
 /// InfoData flag bit 0: cell omitted as a visibility hole (corroborated by native index strip; full semantics UNVERIFIED).
@@ -345,7 +351,7 @@ impl Default for TerrainActorTransform {
             location: [0.0; 3],
             rotation: Rotator::default(),
             draw_scale: 1.0,
-            draw_scale3d: [1.0; 3],
+            draw_scale3d: DEFAULT_DRAW_SCALE3D,
         }
     }
 }
@@ -766,7 +772,7 @@ fn parse_actor_transform(entries: &[PropEntry]) -> Result<TerrainActorTransform,
         Some(PropValue::Float(v)) if v.is_finite() => *v,
         _ => return Err(TerrainError::NonFiniteTransform),
     };
-    let draw_scale3d = prop_vector(entries, "DrawScale3D", [1.0; 3])?;
+    let draw_scale3d = prop_vector(entries, "DrawScale3D", DEFAULT_DRAW_SCALE3D)?;
     let t = TerrainActorTransform {
         location,
         rotation,
@@ -1779,6 +1785,136 @@ fn is_stub_texture(path: &str) -> bool {
     path.to_ascii_lowercase().contains("common_textures.stub.")
 }
 
+fn ends_with_tex_suffix(path: &str, suffixes: &[&str]) -> bool {
+    let lower = path.to_ascii_lowercase();
+    let short = lower.rsplit('.').next().unwrap_or(&lower);
+    let mut forms = vec![short];
+    if let Some(at) = short.rfind('_') {
+        let digits = &short[at + 1..];
+        if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+            forms.push(&short[..at]);
+        }
+    }
+    forms
+        .iter()
+        .any(|form| suffixes.iter().any(|s| form.ends_with(s)))
+}
+
+fn is_cooked_diffuse_name(path: &str) -> bool {
+    ends_with_tex_suffix(path, &["_dif", "_diff"])
+}
+
+fn is_cooked_auxiliary_name(path: &str) -> bool {
+    ends_with_tex_suffix(
+        path,
+        &[
+            "_n", "_nm", "_nrm", "_norm", "normal", "_gray", "_grey", "_hs", "_spec", "_spc",
+            "_emis", "_emi", "_emissive", "_alpha", "_mask", "_comp", "_lm", "noise", "_cube",
+            "_detail", "_rough", "_height", "_bump", "_opacity", "_illum", "_lightmap", "_ao",
+        ],
+    )
+}
+
+fn is_cooked_secondary_name(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("common_textures.stub.") || lower.contains("fx_shared") {
+        return true;
+    }
+    let short = lower.rsplit('.').next().unwrap_or(&lower);
+    [
+        "smoke", "panner", "detail", "mask", "noise", "macro", "overlay", "splatter", "decal",
+        "grime", "dust", "cloud", "fog", "tiling_",
+    ]
+    .iter()
+    .any(|tok| short.contains(tok))
+}
+
+fn is_texture2d_ref(pkg: &Package, tex_ref: i32) -> bool {
+    if tex_ref > 0 {
+        class_name(pkg, tex_ref)
+            .is_ok_and(|c| c.eq_ignore_ascii_case("Texture2D"))
+    } else if tex_ref < 0 {
+        pkg.object(tex_ref)
+            .is_ok_and(|o| o.class_name.eq_ignore_ascii_case("Texture2D"))
+    } else {
+        false
+    }
+}
+
+/// Selects a deterministic primary diffuse `Texture2D` from a cooked base `Engine.Material`'s
+/// untagged resource tail (`crate::scene::cooked_texture_references`; UNVERIFIED host approximation).
+fn cooked_tail_diffuse(pkg: &Package, exp: i32, tail_offset: usize, mat_path: &str) -> Option<String> {
+    if !class_name(pkg, exp).is_ok_and(|c| c.eq_ignore_ascii_case("Material")) {
+        return None;
+    }
+    let payload = export_payload(pkg, exp).ok()?;
+    let tail = payload.get(tail_offset..)?;
+    let refs = crate::scene::cooked_texture_references(tail).ok()?;
+    let mut textures: Vec<String> = Vec::new();
+    for r in refs {
+        if r == 0 || !is_texture2d_ref(pkg, r) {
+            continue;
+        }
+        let Ok(path) = pkg.path_of(r) else {
+            continue;
+        };
+        if !is_stub_texture(&path) && !textures.contains(&path) {
+            textures.push(path);
+        }
+    }
+    if textures.is_empty() {
+        return None;
+    }
+    let difs: Vec<&str> = textures
+        .iter()
+        .map(String::as_str)
+        .filter(|t| is_cooked_diffuse_name(t))
+        .collect();
+    let pool: Vec<&str> = if !difs.is_empty() {
+        let non_sec: Vec<&str> = difs
+            .iter()
+            .copied()
+            .filter(|t| !is_cooked_secondary_name(t))
+            .collect();
+        if non_sec.is_empty() { difs } else { non_sec }
+    } else {
+        let plain: Vec<&str> = textures
+            .iter()
+            .map(String::as_str)
+            .filter(|t| !is_cooked_auxiliary_name(t) && !is_cooked_secondary_name(t))
+            .collect();
+        if plain.len() == 1 {
+            return Some(plain[0].to_string());
+        }
+        return None;
+    };
+    if pool.len() == 1 {
+        return Some(pool[0].to_string());
+    }
+    let mat_stem = mat_path
+        .rsplit('.')
+        .next()
+        .unwrap_or(mat_path)
+        .to_ascii_lowercase();
+    let mat_stem = mat_stem
+        .strip_prefix("mati_")
+        .or_else(|| mat_stem.strip_prefix("mat_"))
+        .unwrap_or(&mat_stem);
+    if mat_stem.len() >= 3
+        && let Some(&matched) = pool.iter().find(|t| {
+            let s = t.rsplit('.').next().unwrap_or(t).to_ascii_lowercase();
+            let s = s
+                .strip_suffix("_diff")
+                .or_else(|| s.strip_suffix("_dif"))
+                .unwrap_or(&s);
+            !s.is_empty() && (s == mat_stem || s.contains(mat_stem) || mat_stem.contains(s))
+        })
+    {
+        return Some(matched.to_string());
+    }
+    pool.first().map(|&s| s.to_string())
+}
+
 /// Walks a `Material` or `MaterialInstanceConstant` export chain inside `package` (or via
 /// `lookup_external` for cross-package imports) to find the best diffuse texture object path.
 fn resolve_material_diffuse<'a, F>(
@@ -1804,7 +1940,7 @@ where
     for _depth in 0..32 {
         let (pkg, exp) = current;
         let path = pkg.path_of(exp).ok()?;
-        if !visited.insert(path) {
+        if !visited.insert(path.clone()) {
             break;
         }
         let Ok(tagged) = props::read_tagged(pkg, exp, ORDINARY_PREFIX, &TerrainArrayTyper) else {
@@ -1886,6 +2022,13 @@ where
                     best = Some((prio, non_stub, tex_path));
                 }
             }
+        }
+
+        // 3. Cooked base Material untagged-tail texture references (when Expressions are stripped).
+        if best.is_none()
+            && let Some(cooked_path) = cooked_tail_diffuse(pkg, exp, tagged.end, &path)
+        {
+            best = Some((30, true, cooked_path));
         }
 
         if best

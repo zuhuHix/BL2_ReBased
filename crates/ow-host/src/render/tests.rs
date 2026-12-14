@@ -140,6 +140,7 @@ fn slot(diffuse: Vec<DiffuseCandidate>) -> MaterialSlot {
         emissive_color: [0.0, 0.0, 0.0],
         specular_color: crate::material::DEFAULT_DIELECTRIC_SPECULAR_COLOR,
         specular_power: crate::material::DEFAULT_SPECULAR_POWER,
+        snow_overlay: [0.0; 4],
     }
 }
 
@@ -988,6 +989,27 @@ fn material_bytes_applies_diffuse_tint_without_double_tinting_constant() {
     assert_eq!([read_f32(&sb, 16), read_f32(&sb, 17), read_f32(&sb, 18)], [0.0, 0.0, 0.0]);
     assert_eq!(read_f32(&sb, 19), 0.0);
     assert_eq!([read_f32(&sb, 20), read_f32(&sb, 21), read_f32(&sb, 22)], [0.0, 0.0, 0.0]);
+    assert_eq!([read_f32(&sb, 24), read_f32(&sb, 25), read_f32(&sb, 26), read_f32(&sb, 27)], [0.0; 4]);
+
+    // Snow overlay packs cleanly into floats 24..28, clamps coverage into [0, 2], sanitizes NaN, and zeroes on Sky/unlit.
+    let mut snowy = slot_of("Tex.Snow");
+    snowy.snow_overlay = [0.64, 0.68, 0.72, 3.5];
+    let snow_b = material_bytes(Some(&snowy), Pass::Opaque, 0.0, [0.0; 3], false);
+    assert_eq!(
+        [read_f32(&snow_b, 24), read_f32(&snow_b, 25), read_f32(&snow_b, 26), read_f32(&snow_b, 27)],
+        [0.64, 0.68, 0.72, 2.0]
+    );
+    let snow_sky = material_bytes(Some(&snowy), Pass::Sky, 0.0, [0.0; 3], false);
+    assert_eq!(
+        [read_f32(&snow_sky, 24), read_f32(&snow_sky, 25), read_f32(&snow_sky, 26), read_f32(&snow_sky, 27)],
+        [0.0; 4]
+    );
+    snowy.snow_overlay = [f32::NAN, 0.5, 0.5, -1.0];
+    let snow_bad = material_bytes(Some(&snowy), Pass::Opaque, 0.0, [0.0; 3], false);
+    assert_eq!(
+        [read_f32(&snow_bad, 24), read_f32(&snow_bad, 25), read_f32(&snow_bad, 26), read_f32(&snow_bad, 27)],
+        [0.0; 4]
+    );
 }
 
 #[test]

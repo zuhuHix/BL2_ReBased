@@ -878,3 +878,90 @@ fn component_vertex_oob_xy_returns_error_and_stub_diffuse_walks_parent() {
         Some("Parent_Real_Dif")
     );
 }
+
+#[test]
+fn omitted_draw_scale3d_defaults_to_ue3_terrain_cdo_256_and_cooked_tail_resolves_diffuse() {
+    // AI-assisted (Antigravity / Gemini 4 Neon). Synthetic regression test for:
+    // 1. Omitted DrawScale3D defaulting to Engine.Terrain's CDO [256, 256, 256].
+    // 2. Cooked Engine.Material with stripped Expressions resolving its _Dif Texture2D
+    //    from the untagged cooked_texture_references tail.
+    let mut b = PackageBuilder::new_empty();
+    b.names(["None"]);
+    let cls_terrain = b.add_import("Engine", "Class", 0, "Terrain");
+    let cls_setup = b.add_import("Engine", "Class", 0, "TerrainLayerSetup");
+    let cls_tmat = b.add_import("Engine", "Class", 0, "TerrainMaterial");
+    let cls_mat = b.add_import("Engine", "Class", 0, "Material");
+    let cls_tex = b.add_import("Engine", "Class", 0, "Texture2D");
+
+    let nrm_tex = b.add_export(cls_tex, "SnowGround_Nrm", vec![0u8; 4]);
+    let dif_tex = b.add_export(cls_tex, "SnowGround_Dif", vec![0u8; 4]);
+
+    // Base Engine.Material with no Expressions tags, only the 832/46 cooked_texture_references tail:
+    // two empty arrays (0, 0), resource int (0), 16-byte GUID, resource int (0), count (2), refs.
+    let mut mat_p = vec![0u8; ORDINARY_PREFIX];
+    mat_p.extend(b.none());
+    mat_p.extend(0i32.to_le_bytes());
+    mat_p.extend(0i32.to_le_bytes());
+    mat_p.extend(0i32.to_le_bytes());
+    mat_p.extend([0u8; 16]);
+    mat_p.extend(0i32.to_le_bytes());
+    mat_p.extend(2i32.to_le_bytes());
+    mat_p.extend(nrm_tex.to_le_bytes());
+    mat_p.extend(dif_tex.to_le_bytes());
+    let mat_ref = b.add_export(cls_mat, "Mat_SynthSnow", mat_p);
+
+    let mut tm_p = vec![0u8; ORDINARY_PREFIX];
+    tm_p.extend(b.object_tag("Material", mat_ref));
+    tm_p.extend(b.none());
+    let tm_ref = b.add_export(cls_tmat, "TMat_SynthSnow", tm_p);
+
+    let mut fm = Vec::new();
+    fm.extend(b.object_tag("Material", tm_ref));
+    fm.extend(b.none());
+    let mut setup_p = vec![0u8; ORDINARY_PREFIX];
+    setup_p.extend(b.array_tag("Materials", 1, &fm));
+    setup_p.extend(b.none());
+    let setup_ref = b.add_export(cls_setup, "TSetup_SynthSnow", setup_p);
+
+    let mut layer_body = Vec::new();
+    layer_body.extend(b.str_tag("Name", "SolidSnow"));
+    layer_body.extend(b.object_tag("Setup", setup_ref));
+    layer_body.extend(b.int_tag("AlphaMapIndex", 0));
+    layer_body.extend(b.bool_tag("Hidden", false));
+    layer_body.extend(b.none());
+
+    // Omit DrawScale3D intentionally so Engine.Terrain CDO default [256, 256, 256] applies.
+    let mut tp = vec![0u8; TERRAIN_PREFIX];
+    tp.extend(b.int_tag("NumPatchesX", 1));
+    tp.extend(b.int_tag("NumPatchesY", 1));
+    tp.extend(b.struct_tag("Location", "Vector", &vec3_bytes([1000.0, 2000.0, 500.0])));
+    tp.extend(b.array_tag("Layers", 1, &layer_body));
+    tp.extend(b.none());
+    tp.extend(4u32.to_le_bytes());
+    for _ in 0..4 {
+        tp.extend(32768u16.to_le_bytes());
+    }
+    tp.extend(4u32.to_le_bytes());
+    tp.extend([0u8; 4]);
+    let tref = b.add_export(cls_terrain, "Terrain_DefaultScale", tp);
+
+    let pkg = Package::from_decoded(Default::default(), "PkgSnowSynth".into(), b.build()).unwrap();
+    let dec = decode_terrain(&pkg, tref).unwrap();
+    assert_eq!(dec.transform.draw_scale3d, DEFAULT_DRAW_SCALE3D);
+    assert_eq!(dec.transform.effective_scale().unwrap(), [256.0, 256.0, 256.0]);
+
+    let layers = resolve_terrain_layers(&pkg, &dec).unwrap();
+    assert_eq!(
+        layers[0].materials[0].diffuse_texture_path.as_deref(),
+        Some("SnowGround_Dif"),
+        "cooked tail must skip _Nrm and pick _Dif Texture2D"
+    );
+
+    let mesh = build_terrain_mesh(Some(&pkg), &dec, &layers, None).unwrap();
+    assert_eq!(mesh.bounds_min, [1000.0, 2000.0, 500.0]);
+    assert_eq!(mesh.bounds_max, [1256.0, 2256.0, 500.0]);
+    assert_eq!(
+        mesh.layers[0].diffuse_texture_path.as_deref(),
+        Some("SnowGround_Dif")
+    );
+}

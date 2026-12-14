@@ -254,6 +254,77 @@ pub const INSPECTED_COLOR_FALLBACKS: &[InspectedColorFallback] = &[
         normal: Some("Prop_Glacier.Textures.GlacierFront_Nrm"),
         emissive: None,
     },
+    InspectedColorFallback {
+        material: "Prop_Glacier.Materials.Mati_Glacier3x",
+        base: Some("Prop_Glacier.Materials.Mat_Glacier"),
+        color: "Prop_Glacier.Textures.GlacierFront_Dif",
+        normal: Some("Prop_Glacier.Textures.GlacierFront_Nrm"),
+        emissive: None,
+    },
+    // Empirically inspected Glacial_P / SouthernShelf_P / Ice_P snow & ice materials (UNVERIFIED host
+    // visual approximations): Claptrap's igloo walls carry IceBlocks_Dif alongside Ice_Dif; icicle
+    // variants share Mat_Icicles' SnowDrift_01_Dif; glacier vertex-paint variants share GlacierFront_Dif;
+    // patchy-snow terrain materials resolve DirtySnow_Dif.
+    InspectedColorFallback {
+        material: "Prop_Igloo.Materials.Master_IglooWalls",
+        base: None,
+        color: "Prop_Igloo.Textures.IceBlocks_Dif",
+        normal: Some("Prop_Igloo.Textures.IceBlocks_Nrm"),
+        emissive: None,
+    },
+    InspectedColorFallback {
+        material: "Prop_Igloo.Materials.Master_IglooWallsNoGlow",
+        base: Some("Prop_Igloo.Materials.Master_IglooWalls"),
+        color: "Prop_Igloo.Textures.IceBlocks_Dif",
+        normal: Some("Prop_Igloo.Textures.IceBlocks_Nrm"),
+        emissive: None,
+    },
+    InspectedColorFallback {
+        material: "Prop_Icicles.Materials.Mat_IciclesNoglow",
+        base: Some("Prop_Icicles.Materials.Mat_Icicles"),
+        color: "Prop_Aliens.Textures.SnowDrift_01_Dif",
+        normal: Some("Prop_Icicles.Textures.IcicleMultiple_Nrm"),
+        emissive: None,
+    },
+    InspectedColorFallback {
+        material: "Env_Glacial.Materials.Mat_GlacierLightEmissiveVertexPaintLight",
+        base: None,
+        color: "Prop_Glacier.Textures.GlacierFront_Dif",
+        normal: None,
+        emissive: None,
+    },
+    InspectedColorFallback {
+        material: "Env_IceCanyon.TMats.Mat_PatchySnow",
+        base: None,
+        color: "Prop_Terrain.Textures.DirtySnow_Dif",
+        normal: None,
+        emissive: None,
+    },
+    InspectedColorFallback {
+        material: "Prop_Skybox.MoveMe.Mat_PatchySnow",
+        base: None,
+        color: "Prop_Terrain.Textures.DirtySnow_Dif",
+        normal: None,
+        emissive: None,
+    },
+];
+
+/// Base linear RGB snow albedo used when blending world-up snow top-coating on materials carrying
+/// cooked `sw_EnableSnowOnTop = true` or cooked glacier/ice-rock snow caps (UNVERIFIED host visual approximation).
+pub const SNOW_OVERLAY_BASE_LINEAR: [f32; 3] = [0.64, 0.68, 0.72];
+
+/// Empirically inspected glacier and ice-rock base materials whose stripped cooked graphs blend a
+/// snow diffuse (`Snow_Dif` / `SnowDrift_01_Dif`) onto upward-facing rock/ice tops (UNVERIFIED host approximation).
+const SNOW_CAPPED_GLACIER_BASES: &[&str] = &[
+    "Prop_Glacier.Materials.Mat_Glacier",
+    "Prop_Glacier.Materials.Mat_GlacierNoEmissive",
+    "Prop_Glacier.Materials.Mat_GlacierNoEmissive_2x",
+    "Prop_Glacier.Materials.Mat_Glacier_Rotate",
+    "Env_Glacial.Materials.Mat_GlacierLightEmissive",
+    "Env_Glacial.Materials.Mat_GlacierLightEmissiveVertexPaintLight",
+    "Prop_Skybox.MoveMe.Master_IceRock",
+    "Prop_Skybox.MoveMe.Mat_Ice",
+    "Test_Carl.Materials.Mat_Ice_NoEmissive",
 ];
 
 /// Ported from `tools/prepare_level.py` `INSPECTED_SCENE_MATERIAL_RECIPES` (UNVERIFIED host visual approximations).
@@ -803,6 +874,9 @@ pub struct MaterialInfo {
     /// The chain's named RGBA vectors (`VectorParameterValues` / `MaterialExpressionVectorParameter`), base defaults
     /// first, each nearer level replacing a name in place.
     pub vectors: Vec<(String, [f32; 4])>,
+    /// Decoded static switch parameters from leaf-to-parent `MaterialInstanceConstant` static permutations
+    /// (`sw_EnableSnowOnTop`, `sw_VertexPaint`, etc.; **UNVERIFIED**).
+    pub static_switches: Vec<(String, bool)>,
     /// Decoded static component masks from leaf-to-parent `MaterialInstanceConstant` static permutations
     /// (`p_WeapClassSelect`, `p_PatternChannel`, `p_DecalChannel`, etc.; **UNVERIFIED**).
     pub static_component_masks: Vec<(String, StaticComponentMask)>,
@@ -821,6 +895,10 @@ pub struct MaterialInfo {
     pub specular_color: [f32; 3],
     /// Blinn-Phong specular exponent clamped to `[4.0, 128.0]` (default `24.0`; UNVERIFIED).
     pub specular_power: f32,
+    /// World-up snow top-coating `[linear_r, linear_g, linear_b, coverage]` (`coverage == 0.0` disables;
+    /// driven strictly by cooked `sw_EnableSnowOnTop` / `p_SnowColor` / `p_SnowAmount` or cooked snow-capped
+    /// glacier/ice-rock bases; UNVERIFIED host approximation).
+    pub snow_overlay: [f32; 4],
     pub sky: Option<SkyInputs>,
     /// Why part of the material could not be read; the rest keeps what was read.
     pub error: Option<String>,
@@ -840,6 +918,7 @@ impl MaterialInfo {
             expression_classes: Vec::new(),
             scalars: Vec::new(),
             vectors: Vec::new(),
+            static_switches: Vec::new(),
             static_component_masks: Vec::new(),
             diffuse: DiffuseSource::None,
             normal_candidates: Vec::new(),
@@ -849,6 +928,7 @@ impl MaterialInfo {
             emissive_color: [0.0, 0.0, 0.0],
             specular_color: DEFAULT_DIELECTRIC_SPECULAR_COLOR,
             specular_power: DEFAULT_SPECULAR_POWER,
+            snow_overlay: [0.0, 0.0, 0.0, 0.0],
             sky: None,
             error: None,
         }
@@ -874,6 +954,15 @@ impl MaterialInfo {
         self.vectors
             .iter()
             .find(|(n, _)| n.to_lowercase() == folded)
+            .map(|&(_, v)| v)
+    }
+
+    /// A named static switch of the chain (`sw_EnableSnowOnTop`, `sw_VertexPaint`, ...).
+    pub fn static_switch(&self, name: &str) -> Option<bool> {
+        let folded = name.to_ascii_lowercase();
+        self.static_switches
+            .iter()
+            .find(|(n, _)| n.to_ascii_lowercase() == folded)
             .map(|&(_, v)| v)
     }
 
@@ -2962,6 +3051,7 @@ impl Reader<'_> {
         info.emissive_color = resolve_emissive_color(path, &info);
         info.specular_color = resolve_specular_color(&info);
         info.specular_power = resolve_specular_power(&info);
+        info.snow_overlay = resolve_snow_overlay(material, &info);
         if info.base.as_deref() == Some(SKY_MASTER) {
             info.sky = sky_inputs(material, &info);
         }
@@ -3030,14 +3120,23 @@ impl Reader<'_> {
                 scalar_levels.push(self.named_floats(m, "ScalarParameterValues", "ParameterValue")?);
                 vector_levels
                     .push(self.named_vectors(m, "VectorParameterValues", "ParameterValue")?);
-                // Leaf-to-parent static component masks (`tools/material_static_parameters.py`, UNVERIFIED):
-                // the nearest MIC carrying a static permutation wins for each parameter name.
+                // Leaf-to-parent static switches and component masks (`tools/material_static_parameters.py`,
+                // UNVERIFIED): the nearest MIC carrying a static permutation wins for each parameter name.
                 if read_bool(self.space, m, "bHasStaticPermutationResource").ok() == Some(true)
                     && let Some(tail) = self.defs.raw_tail(m)
                     && !tail.bytes().is_empty()
                     && let Ok(static_params) =
                         decode_mic_static_parameters(tail.bytes(), &tail.data.names)
                 {
+                    for (name, value, _override_flag) in static_params.switches {
+                        if !info
+                            .static_switches
+                            .iter()
+                            .any(|(n, _)| n.eq_ignore_ascii_case(&name))
+                        {
+                            info.static_switches.push((name, value));
+                        }
+                    }
                     for (name, mask, _override_flag) in static_params.component_masks {
                         if !info
                             .static_component_masks
@@ -4286,6 +4385,67 @@ pub fn resolve_specular_power(info: &MaterialInfo) -> f32 {
         return vec4[3].clamp(MIN_SPECULAR_POWER, MAX_SPECULAR_POWER);
     }
     DEFAULT_SPECULAR_POWER
+}
+
+/// Resolves world-up snow top-coating `[linear_r, linear_g, linear_b, coverage]` for `material`/`info`
+/// (`coverage == 0.0` disables; **UNVERIFIED** host visual approximation).
+///
+/// Strictly gated on cooked material evidence so non-snow props and Sanctuary interiors stay untouched:
+/// 1. Opaque/masked lit `MaterialInstanceConstant` chains carrying decoded static switch
+///    `sw_EnableSnowOnTop = true` (with a non-stub `p_SnowDiffuse`, `p_SnowColor`, or `p_SnowAmount`):
+///    tints [`SNOW_OVERLAY_BASE_LINEAR`] by `p_SnowColor` and uses `p_SnowAmount.z` (clamped `[0.25, 2.0]`,
+///    default `1.0`) as coverage strength.
+/// 2. Opaque lit glacier/ice-rock materials (`SNOW_CAPPED_GLACIER_BASES`) whose cooked texture list
+///    explicitly contains `Snow_Dif` or `SnowDrift_01_Dif`.
+pub fn resolve_snow_overlay(material: &SceneMaterial, info: &MaterialInfo) -> [f32; 4] {
+    if info.unlit() || !matches!(info.blend, Blend::Opaque | Blend::Masked) {
+        return [0.0; 4];
+    }
+    if info.static_switch("sw_EnableSnowOnTop") == Some(true) {
+        let has_snow_tex = material.textures.iter().any(|t| {
+            t.parameter
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case("p_SnowDiffuse"))
+                && !is_stub_texture(&t.path)
+        });
+        let snow_color_vec = info.vector("p_SnowColor").and_then(valid_rgb);
+        let snow_amt_vec = info.vector("p_SnowAmount");
+        if has_snow_tex || snow_color_vec.is_some() || snow_amt_vec.is_some() {
+            let tint = snow_color_vec.unwrap_or([1.0, 1.0, 1.0]);
+            let rgb = [
+                (SNOW_OVERLAY_BASE_LINEAR[0] * tint[0].clamp(0.0, 2.0)).clamp(0.0, 1.2),
+                (SNOW_OVERLAY_BASE_LINEAR[1] * tint[1].clamp(0.0, 2.0)).clamp(0.0, 1.2),
+                (SNOW_OVERLAY_BASE_LINEAR[2] * tint[2].clamp(0.0, 2.0)).clamp(0.0, 1.2),
+            ];
+            let coverage = snow_amt_vec
+                .map(|v| v[2])
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(|v| v.clamp(0.25, 2.0))
+                .unwrap_or(1.0);
+            return [rgb[0], rgb[1], rgb[2], coverage];
+        }
+    }
+    if info.blend == Blend::Opaque
+        && let Some(base) = info.base.as_deref().map(strip_package_prefix)
+        && SNOW_CAPPED_GLACIER_BASES
+            .iter()
+            .any(|b| base.eq_ignore_ascii_case(b))
+    {
+        let has_cooked_snow = info.cooked_textures.iter().any(|t| {
+            let short = strip_package_prefix(t);
+            short.eq_ignore_ascii_case("Prop_Terrain.Textures.Snow_Dif")
+                || short.eq_ignore_ascii_case("Prop_Aliens.Textures.SnowDrift_01_Dif")
+        });
+        if has_cooked_snow {
+            return [
+                SNOW_OVERLAY_BASE_LINEAR[0],
+                SNOW_OVERLAY_BASE_LINEAR[1],
+                SNOW_OVERLAY_BASE_LINEAR[2],
+                1.0,
+            ];
+        }
+    }
+    [0.0; 4]
 }
 
 /// `prepare_level.py` `AUXILIARY_TEXTURE`: a name that marks a normal, packed, mask, noise or utility map.
