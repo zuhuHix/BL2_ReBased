@@ -6855,4 +6855,878 @@ mod tests {
             assert!(plan.target_upk_path.is_file());
         }
     }
+
+    #[test]
+    #[ignore = "heavy: sweeps all installed Borderlands 2 maps"]
+    fn audit_all_installed_bl2_maps_breadth() {
+        use std::collections::BTreeMap;
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        use std::time::Instant;
+
+        use crate::lighting::SceneLights;
+        use crate::material::MaterialLibrary;
+        use crate::movement::level::{self, CollisionOptions};
+        use crate::movement::mover::{MoveInput, MovementParams, Mover, Physics};
+        use crate::movement::sanctuary;
+        use ow_assets::scene::{Scene as AssetsScene, SceneAssets};
+        use ow_core::{PackageName, ParityMode};
+        use ow_defs::identity::IdentityPolicy;
+        use ow_package::store::PackageStore;
+
+        #[derive(Debug, Clone)]
+        struct DiscoveredMap {
+            category: String,
+            is_dlc: bool,
+            is_special_menu_entry: bool,
+            stem: String,
+            upk_path: PathBuf,
+        }
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        enum WalkableSpawn {
+            PlayerStart,
+            FastTravelExit,
+            Falling,
+            NoSpawn,
+        }
+
+        impl WalkableSpawn {
+            const fn label(self) -> &'static str {
+                match self {
+                    WalkableSpawn::PlayerStart => "PlayerStart",
+                    WalkableSpawn::FastTravelExit => "FastTravelExit",
+                    WalkableSpawn::Falling => "Falling",
+                    WalkableSpawn::NoSpawn => "NoSpawn",
+                }
+            }
+        }
+
+        #[derive(Debug, Clone)]
+        enum LoadOutcome {
+            Ok(Box<MapMetrics>),
+            Err(String),
+            Panic(String),
+        }
+
+        #[derive(Debug, Clone)]
+        struct MapMetrics {
+            levels: usize,
+            placements: usize,
+            hidden: usize,
+            meshes_total: usize,
+            meshes_decoded: usize,
+            meshes_not_yet: usize,
+            meshes_refused: usize,
+            player_starts: usize,
+            brushes: usize,
+            body_hulls: usize,
+            per_poly_brushes: usize,
+            bsp_brushes: usize,
+            terrain_brushes: usize,
+            walkable_spawn: WalkableSpawn,
+            ps_settled_tick: Option<u32>,
+            ft_settled_tick: Option<u32>,
+            materials: usize,
+            material_errors: usize,
+            textures_total: usize,
+            textures_missing_holder: usize,
+            has_sun: bool,
+            has_sky: bool,
+            dynamic_lights: usize,
+            ft_interactive: usize,
+            ft_checkpoints: usize,
+            ft_exits: usize,
+            ft_error: Option<String>,
+            is_known_zone: bool,
+            biome_label: &'static str,
+            gaps: BTreeMap<(String, String), usize>,
+        }
+
+        #[derive(Debug, Clone)]
+        struct AuditRow {
+            entry: DiscoveredMap,
+            elapsed_ms: u128,
+            outcome: LoadOutcome,
+        }
+
+        fn is_upk_or_umap(path: &Path) -> bool {
+            path.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("upk") || ext.eq_ignore_ascii_case("umap"))
+        }
+
+        fn is_special_menu_entry_name(file_name: &str) -> bool {
+            file_name.eq_ignore_ascii_case("Menumap.upk")
+                || file_name.eq_ignore_ascii_case("FakeEntry.upk")
+                || file_name.eq_ignore_ascii_case("ExampleEntry.upk")
+        }
+
+        fn is_persistent_map_name(file_name: &str) -> bool {
+            let lower = file_name.to_ascii_lowercase();
+            lower.ends_with("_p.upk") || lower.ends_with("_p.umap")
+        }
+
+        fn collect_dlc_files(
+            dir: &Path,
+            category: &str,
+            total_packages: &mut usize,
+            maps: &mut Vec<DiscoveredMap>,
+        ) {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            paths.sort_by(|a, b| {
+                a.to_string_lossy()
+                    .to_ascii_lowercase()
+                    .cmp(&b.to_string_lossy().to_ascii_lowercase())
+            });
+            for path in paths {
+                if path.is_dir() {
+                    collect_dlc_files(&path, category, total_packages, maps);
+                } else if path.is_file() && is_upk_or_umap(&path) {
+                    *total_packages += 1;
+                    let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    if is_persistent_map_name(file_name) {
+                        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                            continue;
+                        };
+                        maps.push(DiscoveredMap {
+                            category: category.to_string(),
+                            is_dlc: true,
+                            is_special_menu_entry: false,
+                            stem: stem.to_string(),
+                            upk_path: path,
+                        });
+                    }
+                }
+            }
+        }
+
+        fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
+            if let Some(s) = payload.downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "non-string panic payload".to_string()
+            }
+        }
+
+        let Some(cooked) = ["BL2_DIR", "OW_BL2_ROOT", "OPENWILLOW_BL2"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .find_map(|r| ow_core::install::cooked_folder(Path::new(&r)).ok().flatten())
+            .or_else(|| {
+                [
+                    r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2",
+                    r"D:\SteamLibrary\steamapps\common\Borderlands 2",
+                    r"C:\SteamLibrary\steamapps\common\Borderlands 2",
+                ]
+                .into_iter()
+                .find_map(|root| ow_core::install::cooked_folder(Path::new(root)).ok().flatten())
+            })
+        else {
+            eprintln!("skipping audit_all_installed_bl2_maps_breadth: no BL2 CookedPCConsole found");
+            return;
+        };
+
+        let bl2_root = cooked.parent().and_then(Path::parent).map(Path::to_path_buf);
+
+        // 1. Discover base CookedPCConsole persistent + menu/entry maps and count skipped non-map packages.
+        let mut base_total_packages = 0usize;
+        let mut base_maps: Vec<DiscoveredMap> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&cooked) {
+            let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            paths.sort_by(|a, b| {
+                a.to_string_lossy()
+                    .to_ascii_lowercase()
+                    .cmp(&b.to_string_lossy().to_ascii_lowercase())
+            });
+            for path in paths {
+                if !path.is_file() || !is_upk_or_umap(&path) {
+                    continue;
+                }
+                base_total_packages += 1;
+                let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let special = is_special_menu_entry_name(file_name);
+                if is_persistent_map_name(file_name) || special {
+                    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                        continue;
+                    };
+                    base_maps.push(DiscoveredMap {
+                        category: "Base".to_string(),
+                        is_dlc: false,
+                        is_special_menu_entry: special,
+                        stem: stem.to_string(),
+                        upk_path: path,
+                    });
+                }
+            }
+        }
+        base_maps.sort_by(|a, b| {
+            a.stem
+                .to_ascii_lowercase()
+                .cmp(&b.stem.to_ascii_lowercase())
+                .then_with(|| a.stem.cmp(&b.stem))
+        });
+        let base_skipped_non_map = base_total_packages.saturating_sub(base_maps.len());
+
+        // 2. Discover DLC persistent maps under `<BL2_ROOT>/DLC/<DlcName>/**` if present.
+        let mut dlc_total_packages = 0usize;
+        let mut dlc_maps: Vec<DiscoveredMap> = Vec::new();
+        let mut dlc_packs_with_maps: BTreeMap<String, usize> = BTreeMap::new();
+        if let Some(root) = bl2_root.as_ref() {
+            let dlc_dir = root.join("DLC");
+            if dlc_dir.is_dir()
+                && let Ok(entries) = std::fs::read_dir(&dlc_dir)
+            {
+                let mut pack_dirs: Vec<PathBuf> = entries
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_dir())
+                    .collect();
+                pack_dirs.sort_by(|a, b| {
+                    a.file_name()
+                        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                        .cmp(&b.file_name().map(|n| n.to_string_lossy().to_ascii_lowercase()))
+                });
+                for pack_dir in pack_dirs {
+                    let Some(pack_name) = pack_dir.file_name().and_then(|n| n.to_str()) else {
+                        continue;
+                    };
+                    let category = format!("DLC/{pack_name}");
+                    let before = dlc_maps.len();
+                    collect_dlc_files(&pack_dir, &category, &mut dlc_total_packages, &mut dlc_maps);
+                    let found = dlc_maps.len().saturating_sub(before);
+                    if found > 0 {
+                        dlc_packs_with_maps.insert(category, found);
+                    }
+                }
+            }
+        }
+        dlc_maps.sort_by(|a, b| {
+            a.category
+                .to_ascii_lowercase()
+                .cmp(&b.category.to_ascii_lowercase())
+                .then_with(|| a.stem.to_ascii_lowercase().cmp(&b.stem.to_ascii_lowercase()))
+                .then_with(|| a.stem.cmp(&b.stem))
+        });
+        let dlc_skipped_non_map = dlc_total_packages.saturating_sub(dlc_maps.len());
+
+        let mut all_maps = Vec::with_capacity(base_maps.len() + dlc_maps.len());
+        all_maps.extend(base_maps);
+        all_maps.extend(dlc_maps);
+
+        let sweep_start = Instant::now();
+
+        // 3. Build warm PackageStore templates (zero loaded Arc<Package> buffers; global index warmed once).
+        let base_warm_start = Instant::now();
+        let mut base_store_template =
+            PackageStore::open(cooked.clone()).expect("open base CookedPCConsole PackageStore");
+        let _ = base_store_template.global_candidates("Engine.Object");
+        let base_warm_ms = base_warm_start.elapsed().as_millis();
+        assert_eq!(
+            base_store_template.loaded_count(),
+            0,
+            "base PackageStore template must retain 0 loaded packages after global index warmup"
+        );
+
+        let (dlc_store_template, dlc_warm_ms) = if all_maps.iter().any(|m| m.is_dlc) {
+            if let Some(root) = bl2_root.as_ref() {
+                let start = Instant::now();
+                let mut store =
+                    PackageStore::open(root.clone()).expect("open BL2 root PackageStore for DLC maps");
+                let _ = store.global_candidates("Engine.Object");
+                let ms = start.elapsed().as_millis();
+                assert_eq!(
+                    store.loaded_count(),
+                    0,
+                    "DLC PackageStore template must retain 0 loaded packages after global index warmup"
+                );
+                (Some(store), ms)
+            } else {
+                (None, 0)
+            }
+        } else {
+            (None, 0)
+        };
+
+        println!("# PHASE-5-80-MAP-AUDIT: Automated Breadth Audit Across Installed Borderlands 2 Maps");
+        println!(
+            "  packages_scanned: base={} (maps={}, skipped_non_map={}) | dlc={} (maps={}, skipped_non_map={}) | total_maps={}",
+            base_total_packages,
+            all_maps.iter().filter(|m| !m.is_dlc).count(),
+            base_skipped_non_map,
+            dlc_total_packages,
+            all_maps.iter().filter(|m| m.is_dlc).count(),
+            dlc_skipped_non_map,
+            all_maps.len()
+        );
+        println!(
+            "  store_warmup_ms: base_cooked={} (indexed={}), dlc_root={} (indexed={})",
+            base_warm_ms,
+            base_store_template.indexed_package_count(),
+            dlc_warm_ms,
+            dlc_store_template
+                .as_ref()
+                .map_or(0, PackageStore::indexed_package_count)
+        );
+        println!(
+            "{:<14} | {:<26} | {:<5} | {:>6} | {:>3} | {:>6} | {:>7} | {:>2} | {:>6} | {:<14} | {:>4} | {:>4} | {:<10} | {:<7} | {:<5}",
+            "Category",
+            "Map",
+            "Load",
+            "ms",
+            "Lvl",
+            "Places",
+            "MeshDec",
+            "PS",
+            "Brush",
+            "WalkableSpawn",
+            "Mats",
+            "TexM",
+            "Lights",
+            "FT(I/C)",
+            "Known"
+        );
+
+        let mut rows: Vec<AuditRow> = Vec::with_capacity(all_maps.len());
+        let dt = sanctuary::walk_dt();
+        let idle = MoveInput::default();
+
+        for entry in all_maps {
+            let map_start = Instant::now();
+            let store = if entry.is_dlc {
+                dlc_store_template
+                    .as_ref()
+                    .unwrap_or(&base_store_template)
+                    .preview_clone()
+            } else {
+                base_store_template.preview_clone()
+            };
+            let cooked_for_assets = cooked.clone();
+            let stem_for_run = entry.stem.clone();
+            let upk_for_run = entry.upk_path.clone();
+
+            let caught = catch_unwind(AssertUnwindSafe(move || -> Result<MapMetrics, String> {
+                let mut defs = DefStore::new(store, IdentityPolicy::FirstInScanOrder, ParityMode::Off);
+                let mut space = ObjectSpace::new();
+                let assets = SceneAssets::new(cooked_for_assets);
+                let pkg_name = PackageName::parse(&stem_for_run)
+                    .map_err(|e| format!("PackageName::parse: {e:?}"))?;
+
+                let scene = AssetsScene::load_at(
+                    &mut defs,
+                    &mut space,
+                    &assets,
+                    &pkg_name,
+                    Some(&upk_for_run),
+                )
+                .map_err(|e| e.to_string())?;
+
+                let summary = scene.summary();
+                let col_opts = CollisionOptions::full_play(sanctuary::landed_excluded_levels(&stem_for_run));
+                let collision = level::build_with_options(&scene, &mut defs, &mut space, &col_opts);
+                let brushes = collision.world.brushes().len();
+
+                let library = MaterialLibrary::read(&mut defs, &mut space, &scene);
+                let materials = library.materials.len();
+                let material_errors = library.materials.values().filter(|m| m.error.is_some()).count();
+                let mut tex_holders: BTreeMap<String, bool> = BTreeMap::new();
+                for (path, tex) in scene.textures.iter() {
+                    tex_holders.insert(path.clone(), tex.holder.is_some());
+                }
+                for (path, tex) in library.textures.iter() {
+                    tex_holders
+                        .entry(path.clone())
+                        .and_modify(|has| *has |= tex.holder.is_some())
+                        .or_insert(tex.holder.is_some());
+                }
+                let textures_total = tex_holders.len();
+                let textures_missing_holder = tex_holders.values().filter(|&&has| !has).count();
+
+                let lights = SceneLights::read(&mut defs, &mut space, &scene);
+                let has_sun = lights.sun.is_some();
+                let has_sky = lights.sky.is_some();
+                let dynamic_lights = lights.dynamic_lights.len();
+
+                let (ft_interactive, ft_checkpoints, ft_exits, ft_exit_point, ft_error) =
+                    match FastTravelStationsState::load_from_scene(&scene, &mut defs, &mut space) {
+                        Ok(ft) => {
+                            let interactive = ft
+                                .stations()
+                                .iter()
+                                .filter(|s| s.kind == TravelStationKind::FastTravel)
+                                .count();
+                            let checkpoints = ft
+                                .stations()
+                                .iter()
+                                .filter(|s| s.kind == TravelStationKind::ResurrectCheckpoint)
+                                .count();
+                            let exits: usize = ft.stations().iter().map(|s| s.exit_points.len()).sum();
+                            let exit_pt = ft.initial_spawn_exit_point();
+                            (interactive, checkpoints, exits, exit_pt, None)
+                        }
+                        Err(e) => (0, 0, 0, None, Some(e.to_string())),
+                    };
+
+                // Test PlayerStart spawn settlement within 180 ticks.
+                let mut spawn_log = String::new();
+                let mut ps_settled_tick: Option<u32> = None;
+                if let Ok(mut mover) = sanctuary::spawn(&scene, &collision.world, &mut spawn_log)
+                    && mover.location.iter().all(|v| v.is_finite())
+                {
+                    for tick in 1..=180u32 {
+                        let _ = mover.tick(&collision.world, &idle, dt);
+                        if !mover.location.iter().all(|v| v.is_finite()) {
+                            break;
+                        }
+                        if mover.physics == Physics::Walking {
+                            ps_settled_tick = Some(tick);
+                            break;
+                        }
+                    }
+                }
+
+                // Test Fast Travel exit spawn settlement within 180 ticks.
+                let mut ft_settled_tick: Option<u32> = None;
+                if let Some((exit_loc, exit_yaw_deg)) = ft_exit_point
+                    && exit_loc.iter().all(|v| v.is_finite())
+                {
+                    let yaw_units = trunc_i32_f64((f64::from(exit_yaw_deg) / 360.0) * 65536.0);
+                    let mut ft_mover = Mover::spawn(
+                        MovementParams::maya(),
+                        [
+                            f64::from(exit_loc[0]),
+                            f64::from(exit_loc[1]),
+                            f64::from(exit_loc[2]),
+                        ],
+                        Rotator {
+                            pitch: 0,
+                            yaw: yaw_units,
+                            roll: 0,
+                        },
+                    );
+                    let _ = ft_mover.lift_out_of_solid(&collision.world);
+                    for tick in 1..=180u32 {
+                        let _ = ft_mover.tick(&collision.world, &idle, dt);
+                        if !ft_mover.location.iter().all(|v| v.is_finite()) {
+                            break;
+                        }
+                        if ft_mover.physics == Physics::Walking {
+                            ft_settled_tick = Some(tick);
+                            break;
+                        }
+                    }
+                }
+
+                let walkable_spawn = if ps_settled_tick.is_some() {
+                    WalkableSpawn::PlayerStart
+                } else if ft_settled_tick.is_some() {
+                    WalkableSpawn::FastTravelExit
+                } else if !scene.player_starts.is_empty() || ft_exit_point.is_some() {
+                    WalkableSpawn::Falling
+                } else {
+                    WalkableSpawn::NoSpawn
+                };
+
+                let is_known_zone = is_known_map_zone(&stem_for_run);
+                let profile = map_zone_profile_for(&stem_for_run);
+
+                let mut gaps = BTreeMap::new();
+                for ((part, reason), count) in summary.gaps.iter() {
+                    gaps.insert((format!("{part:?}"), reason.clone()), *count);
+                }
+
+                Ok(MapMetrics {
+                    levels: scene.levels.len(),
+                    placements: summary.placements,
+                    hidden: summary.hidden,
+                    meshes_total: summary.meshes,
+                    meshes_decoded: summary.meshes_decoded,
+                    meshes_not_yet: summary.meshes_not_yet,
+                    meshes_refused: summary.meshes_refused,
+                    player_starts: scene.player_starts.len(),
+                    brushes,
+                    body_hulls: collision.census.body_hulls,
+                    per_poly_brushes: collision.census.per_poly_brushes,
+                    bsp_brushes: collision.census.bsp_brushes,
+                    terrain_brushes: collision.census.terrain_brushes,
+                    walkable_spawn,
+                    ps_settled_tick,
+                    ft_settled_tick,
+                    materials,
+                    material_errors,
+                    textures_total,
+                    textures_missing_holder,
+                    has_sun,
+                    has_sky,
+                    dynamic_lights,
+                    ft_interactive,
+                    ft_checkpoints,
+                    ft_exits,
+                    ft_error,
+                    is_known_zone,
+                    biome_label: profile.biome.label(),
+                    gaps,
+                })
+            }));
+
+            let elapsed_ms = map_start.elapsed().as_millis();
+            let outcome = match caught {
+                Ok(Ok(m)) => LoadOutcome::Ok(Box::new(m)),
+                Ok(Err(e)) => LoadOutcome::Err(e),
+                Err(payload) => LoadOutcome::Panic(panic_message(payload)),
+            };
+
+            match &outcome {
+                LoadOutcome::Ok(m) => {
+                    let mesh_col = format!("{}/{}", m.meshes_decoded, m.meshes_total);
+                    let lights_col = format!(
+                        "{}/{}/{}",
+                        usize::from(m.has_sun),
+                        usize::from(m.has_sky),
+                        m.dynamic_lights
+                    );
+                    let ft_col = format!("{}/{}", m.ft_interactive, m.ft_checkpoints);
+                    println!(
+                        "{:<14} | {:<26} | {:<5} | {:>6} | {:>3} | {:>6} | {:>7} | {:>2} | {:>6} | {:<14} | {:>4} | {:>4} | {:<10} | {:<7} | {:<5}",
+                        entry.category,
+                        entry.stem,
+                        "Ok",
+                        elapsed_ms,
+                        m.levels,
+                        m.placements,
+                        mesh_col,
+                        m.player_starts,
+                        m.brushes,
+                        m.walkable_spawn.label(),
+                        m.materials,
+                        m.textures_missing_holder,
+                        lights_col,
+                        ft_col,
+                        if m.is_known_zone { "yes" } else { "no" },
+                    );
+                }
+                LoadOutcome::Err(err) => {
+                    println!(
+                        "{:<14} | {:<26} | {:<5} | {:>6} | ERR: {}",
+                        entry.category, entry.stem, "Err", elapsed_ms, err
+                    );
+                }
+                LoadOutcome::Panic(msg) => {
+                    println!(
+                        "{:<14} | {:<26} | {:<5} | {:>6} | PANIC: {}",
+                        entry.category, entry.stem, "Panic", elapsed_ms, msg
+                    );
+                }
+            }
+
+            rows.push(AuditRow {
+                entry,
+                elapsed_ms,
+                outcome,
+            });
+        }
+
+        let total_elapsed_ms = sweep_start.elapsed().as_millis();
+
+        // 4. Compute deterministic aggregate summaries.
+        let mut ok_base_playable = 0usize;
+        let mut ok_base_special = 0usize;
+        let mut ok_dlc = 0usize;
+        let mut err_count = 0usize;
+        let mut panic_count = 0usize;
+
+        let mut spawn_counts_all: BTreeMap<WalkableSpawn, usize> = BTreeMap::new();
+        let mut spawn_counts_base_playable: BTreeMap<WalkableSpawn, usize> = BTreeMap::new();
+        let mut spawn_counts_dlc: BTreeMap<WalkableSpawn, usize> = BTreeMap::new();
+
+        let mut total_levels = 0usize;
+        let mut total_placements = 0usize;
+        let mut total_hidden = 0usize;
+        let mut total_meshes = 0usize;
+        let mut total_meshes_decoded = 0usize;
+        let mut total_meshes_not_yet = 0usize;
+        let mut total_meshes_refused = 0usize;
+        let mut total_brushes = 0usize;
+        let mut total_body_hulls = 0usize;
+        let mut total_per_poly = 0usize;
+        let mut total_bsp = 0usize;
+        let mut total_terrain = 0usize;
+        let mut total_materials = 0usize;
+        let mut total_material_errors = 0usize;
+        let mut total_textures = 0usize;
+        let mut total_textures_missing_holder = 0usize;
+        let mut maps_with_sun = 0usize;
+        let mut maps_with_sky = 0usize;
+        let mut total_dynamic_lights = 0usize;
+        let mut total_ft_interactive = 0usize;
+        let mut total_ft_checkpoints = 0usize;
+        let mut total_ft_exits = 0usize;
+        let mut maps_with_ft = 0usize;
+        let mut maps_known_zone = 0usize;
+        let mut zero_mesh_maps: Vec<String> = Vec::new();
+        let mut falling_maps: Vec<String> = Vec::new();
+        let mut no_spawn_maps: Vec<String> = Vec::new();
+        let mut ft_errors: Vec<(String, String)> = Vec::new();
+        let mut load_failures: Vec<(String, String, String)> = Vec::new();
+        let mut aggregate_gaps: BTreeMap<(String, String), usize> = BTreeMap::new();
+        let mut biome_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+        let mut sanctuary_ok = false;
+
+        for row in &rows {
+            match &row.outcome {
+                LoadOutcome::Ok(m) => {
+                    if row.entry.is_dlc {
+                        ok_dlc += 1;
+                    } else if row.entry.is_special_menu_entry {
+                        ok_base_special += 1;
+                    } else {
+                        ok_base_playable += 1;
+                    }
+                    *spawn_counts_all.entry(m.walkable_spawn).or_insert(0) += 1;
+                    if row.entry.is_dlc {
+                        *spawn_counts_dlc.entry(m.walkable_spawn).or_insert(0) += 1;
+                    } else if !row.entry.is_special_menu_entry {
+                        *spawn_counts_base_playable.entry(m.walkable_spawn).or_insert(0) += 1;
+                    }
+                    total_levels += m.levels;
+                    total_placements += m.placements;
+                    total_hidden += m.hidden;
+                    total_meshes += m.meshes_total;
+                    total_meshes_decoded += m.meshes_decoded;
+                    total_meshes_not_yet += m.meshes_not_yet;
+                    total_meshes_refused += m.meshes_refused;
+                    total_brushes += m.brushes;
+                    total_body_hulls += m.body_hulls;
+                    total_per_poly += m.per_poly_brushes;
+                    total_bsp += m.bsp_brushes;
+                    total_terrain += m.terrain_brushes;
+                    total_materials += m.materials;
+                    total_material_errors += m.material_errors;
+                    total_textures += m.textures_total;
+                    total_textures_missing_holder += m.textures_missing_holder;
+                    if m.has_sun {
+                        maps_with_sun += 1;
+                    }
+                    if m.has_sky {
+                        maps_with_sky += 1;
+                    }
+                    total_dynamic_lights += m.dynamic_lights;
+                    total_ft_interactive += m.ft_interactive;
+                    total_ft_checkpoints += m.ft_checkpoints;
+                    total_ft_exits += m.ft_exits;
+                    if m.ft_interactive > 0 {
+                        maps_with_ft += 1;
+                    }
+                    if m.is_known_zone {
+                        maps_known_zone += 1;
+                    }
+                    *biome_counts.entry(m.biome_label).or_insert(0) += 1;
+                    if m.meshes_decoded == 0 {
+                        zero_mesh_maps.push(format!("{} ({})", row.entry.stem, row.entry.category));
+                    }
+                    if m.walkable_spawn == WalkableSpawn::Falling {
+                        falling_maps.push(format!(
+                            "{} ({}, ps={}, ft_i={}, brushes={}, ps_tick={:?}, ft_tick={:?})",
+                            row.entry.stem,
+                            row.entry.category,
+                            m.player_starts,
+                            m.ft_interactive,
+                            m.brushes,
+                            m.ps_settled_tick,
+                            m.ft_settled_tick,
+                        ));
+                    }
+                    if m.walkable_spawn == WalkableSpawn::NoSpawn {
+                        no_spawn_maps.push(format!("{} ({})", row.entry.stem, row.entry.category));
+                    }
+                    if let Some(err) = &m.ft_error {
+                        ft_errors.push((row.entry.stem.clone(), err.clone()));
+                    }
+                    for ((part, reason), count) in &m.gaps {
+                        *aggregate_gaps
+                            .entry((part.clone(), reason.clone()))
+                            .or_insert(0) += count;
+                    }
+                    if row.entry.stem.eq_ignore_ascii_case("Sanctuary_P")
+                        && matches!(
+                            m.walkable_spawn,
+                            WalkableSpawn::PlayerStart | WalkableSpawn::FastTravelExit
+                        )
+                    {
+                        sanctuary_ok = true;
+                    }
+                }
+                LoadOutcome::Err(err) => {
+                    err_count += 1;
+                    load_failures.push((row.entry.category.clone(), row.entry.stem.clone(), format!("Err: {err}")));
+                }
+                LoadOutcome::Panic(msg) => {
+                    panic_count += 1;
+                    load_failures.push((row.entry.category.clone(), row.entry.stem.clone(), format!("Panic: {msg}")));
+                }
+            }
+        }
+
+        let ok_total = ok_base_playable + ok_base_special + ok_dlc;
+        let walkable_total = spawn_counts_all.get(&WalkableSpawn::PlayerStart).copied().unwrap_or(0)
+            + spawn_counts_all.get(&WalkableSpawn::FastTravelExit).copied().unwrap_or(0);
+        let walkable_base_playable = spawn_counts_base_playable
+            .get(&WalkableSpawn::PlayerStart)
+            .copied()
+            .unwrap_or(0)
+            + spawn_counts_base_playable
+                .get(&WalkableSpawn::FastTravelExit)
+                .copied()
+                .unwrap_or(0);
+        let walkable_dlc = spawn_counts_dlc.get(&WalkableSpawn::PlayerStart).copied().unwrap_or(0)
+            + spawn_counts_dlc
+                .get(&WalkableSpawn::FastTravelExit)
+                .copied()
+                .unwrap_or(0);
+
+        println!("\n=== SUMMARY TOTALS ===");
+        println!("total_elapsed_ms: {total_elapsed_ms}");
+        println!(
+            "discovered: total={} (base_playable_P={}, base_menu_entry={}, dlc_P={})",
+            rows.len(),
+            rows.iter().filter(|r| !r.entry.is_dlc && !r.entry.is_special_menu_entry).count(),
+            rows.iter().filter(|r| !r.entry.is_dlc && r.entry.is_special_menu_entry).count(),
+            rows.iter().filter(|r| r.entry.is_dlc).count(),
+        );
+        println!(
+            "skipped_non_map_packages: total={} (base={}, dlc={})",
+            base_skipped_non_map + dlc_skipped_non_map,
+            base_skipped_non_map,
+            dlc_skipped_non_map
+        );
+        println!(
+            "dlc_packs_with_maps ({}): {:?}",
+            dlc_packs_with_maps.len(),
+            dlc_packs_with_maps
+        );
+        println!(
+            "scene_load: ok={} (base_playable={}, base_menu_entry={}, dlc={}), err={}, panic={}",
+            ok_total, ok_base_playable, ok_base_special, ok_dlc, err_count, panic_count
+        );
+        println!(
+            "walkable_spawn_all: walkable={}/{} (PlayerStart={}, FastTravelExit={}, Falling={}, NoSpawn={})",
+            walkable_total,
+            ok_total,
+            spawn_counts_all.get(&WalkableSpawn::PlayerStart).copied().unwrap_or(0),
+            spawn_counts_all.get(&WalkableSpawn::FastTravelExit).copied().unwrap_or(0),
+            spawn_counts_all.get(&WalkableSpawn::Falling).copied().unwrap_or(0),
+            spawn_counts_all.get(&WalkableSpawn::NoSpawn).copied().unwrap_or(0),
+        );
+        println!(
+            "walkable_spawn_base_playable: walkable={}/{} (PlayerStart={}, FastTravelExit={}, Falling={}, NoSpawn={})",
+            walkable_base_playable,
+            ok_base_playable,
+            spawn_counts_base_playable
+                .get(&WalkableSpawn::PlayerStart)
+                .copied()
+                .unwrap_or(0),
+            spawn_counts_base_playable
+                .get(&WalkableSpawn::FastTravelExit)
+                .copied()
+                .unwrap_or(0),
+            spawn_counts_base_playable
+                .get(&WalkableSpawn::Falling)
+                .copied()
+                .unwrap_or(0),
+            spawn_counts_base_playable
+                .get(&WalkableSpawn::NoSpawn)
+                .copied()
+                .unwrap_or(0),
+        );
+        println!(
+            "walkable_spawn_dlc: walkable={}/{} (PlayerStart={}, FastTravelExit={}, Falling={}, NoSpawn={})",
+            walkable_dlc,
+            ok_dlc,
+            spawn_counts_dlc.get(&WalkableSpawn::PlayerStart).copied().unwrap_or(0),
+            spawn_counts_dlc.get(&WalkableSpawn::FastTravelExit).copied().unwrap_or(0),
+            spawn_counts_dlc.get(&WalkableSpawn::Falling).copied().unwrap_or(0),
+            spawn_counts_dlc.get(&WalkableSpawn::NoSpawn).copied().unwrap_or(0),
+        );
+        println!(
+            "geometry: levels={}, placements={} (hidden={}), meshes={} (decoded={}, not_yet={}, refused={})",
+            total_levels,
+            total_placements,
+            total_hidden,
+            total_meshes,
+            total_meshes_decoded,
+            total_meshes_not_yet,
+            total_meshes_refused
+        );
+        println!(
+            "collision: brushes={} (body_hulls={}, per_poly={}, bsp={}, terrain={})",
+            total_brushes, total_body_hulls, total_per_poly, total_bsp, total_terrain
+        );
+        println!(
+            "materials_and_textures: materials={} (read_errors={}), textures_referenced={} (missing_holder={})",
+            total_materials, total_material_errors, total_textures, total_textures_missing_holder
+        );
+        println!(
+            "lights: maps_with_sun={}, maps_with_sky={}, total_dynamic_lights={}",
+            maps_with_sun, maps_with_sky, total_dynamic_lights
+        );
+        println!(
+            "fast_travel: maps_with_interactive={}, total_interactive={}, total_checkpoints={}, total_exits={}, ft_errors={}",
+            maps_with_ft, total_ft_interactive, total_ft_checkpoints, total_ft_exits, ft_errors.len()
+        );
+        println!(
+            "zone_profiles: is_known_map_zone={}/{}, biomes={:?}",
+            maps_known_zone, ok_total, biome_counts
+        );
+        println!("zero_mesh_maps ({}): {:?}", zero_mesh_maps.len(), zero_mesh_maps);
+        println!("falling_maps ({}): {:?}", falling_maps.len(), falling_maps);
+        println!("no_spawn_maps ({}): {:?}", no_spawn_maps.len(), no_spawn_maps);
+        if !ft_errors.is_empty() {
+            println!("fast_travel_errors ({}): {:?}", ft_errors.len(), ft_errors);
+        }
+        if !load_failures.is_empty() {
+            println!("load_failures ({}):", load_failures.len());
+            for (cat, stem, msg) in &load_failures {
+                println!("  {cat} / {stem}: {msg}");
+            }
+        }
+        if !aggregate_gaps.is_empty() {
+            println!("scene_gaps_by_category ({}):", aggregate_gaps.len());
+            for ((part, reason), count) in &aggregate_gaps {
+                println!("  {part} | {reason}: {count}");
+            }
+        }
+
+        // Elapsed time stats.
+        let mut sorted_ms: Vec<u128> = rows.iter().map(|r| r.elapsed_ms).collect();
+        sorted_ms.sort();
+        if !sorted_ms.is_empty() {
+            let median_ms = sorted_ms[sorted_ms.len() / 2];
+            let max_ms = *sorted_ms.last().unwrap_or(&0);
+            let min_ms = *sorted_ms.first().unwrap_or(&0);
+            let sum_ms: u128 = sorted_ms.iter().sum();
+            println!(
+                "timing_ms: min={}, median={}, max={}, sum={}",
+                min_ms, median_ms, max_ms, sum_ms
+            );
+        }
+
+        assert!(
+            rows.len() >= 35,
+            "expected at least 35 installed maps, found {}",
+            rows.len()
+        );
+        assert_eq!(panic_count, 0, "no map load may panic");
+        assert!(
+            sanctuary_ok,
+            "Sanctuary_P must load and settle onto a walkable surface"
+        );
+    }
 }
