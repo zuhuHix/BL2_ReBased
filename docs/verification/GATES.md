@@ -60,6 +60,48 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**WAVE1-PERF-R3-PHASE-BC-LIVE-AND-85-MAP-AUDIT (2026-12-14, pc-hummer + zuhuPC, on main 78fd3074d / PRs #1150-#1172):**
+AI-assisted (Antigravity / Gemini 4 Neon). Visual polish, Linux Aspyr casing, unified Menumap boot, Mega-Optimization
+Rounds 1–3, Wave 1 CI/UX, Phase B+C live gameplay wiring, and full 85-map breadth audit:
+- **Visual polish, Linux Aspyr & boot (`PRs #1150-#1154`)**: `Master_Player` 3-zone default Vault Hunter skin paint
+  compositor (6/6 classes), crisp `#FFCC00` Pause/Front-End focus + `$WillowBody` full-charset party card + `"SAVE & QUIT"`,
+  unified `Menumap` boot & Pause return, and canonical lowercase Linux Aspyr `.upk` stem & class matching (`decision 2026-12-13-01`;
+  resolved `223/497` white Sanctuary textures on Linux Aspyr to `501/501`, `0` failed).
+- **Mega-Optimization Rounds 1–3 & Wave 1 (`PRs #1155-#1163, #1169`)**: dirty-cached Ruffle HUD & `OW_PERF_LOG=1`;
+  tuned `dev`/`dev-play` Cargo profiles (`Cargo.toml`); WGSL light early-outs & frustum light culling; shared `WeaponRollSession`
+  & parallel Sanctuary startup; auto-wired `DeviceType` (`0.75x` iGPU render scale + opaque Depth Pre-Pass + dropping map UPK
+  buffers before frame 1); parallel streaming sublevel & `StaticMesh` decoding; path-scoped/cached GitHub Actions CI (`CI-10X-FAST`);
+  instant-opening animated blue digistruct loading screen (`UX-LOADING-SCREEN`); and single-pass `build_global_index` + parallel
+  `PackageStore::find_global` (`decision 2026-12-14-01`, cutting `Sanctuary_P` `Scene::load` from `10,415 ms` to `5,489–5,779 ms`
+  with bit-for-bit identical scene/materials/lights digests).
+- **Phase B + Phase C live in `ow-host --play` (`PRs #1164-#1168, #1170, #1172`)**: opening combat maps (`Glacial_P`,
+  `SouthernShelf_P`, `Ice_P`) with walkable `FastTravelStationsState::initial_spawn_exit_point` fallback & biome atmosphere hints;
+  data-driven `PopulationOpportunityDen` world enemies (`WorldEncounterDirector`, combat AI, elemental DoTs & loot explosions);
+  `CampaignMissionRunner` hydrated from `Startup.upk` with NPC `!`/`?` markers & waypoints; all 6 Vault Hunter `ActionSkillRuntime`s
+  + Maya combat triggers; clean-room pure-Rust PC `.sav` (`WSG` v2) importer (`--import-bl2-save`); and Catch-A-Ride vehicle
+  driving physics, mounted turret & kiosk (`vehicles.rs`).
+- **Phase 5 Automated Breadth Audit (`PR #1171`, `docs/verification/MAP_BREADTH_AUDIT.md`)**: swept all **85** discovered
+  installed persistent/entry maps (`37` base playable `*_P`, `3` base entry, `45` DLC `*_P` across 9 DLC packs; `1,925` skipped
+  non-map packages) in `426.83 s` (`median 5,015 ms/map`): **85/85** `Scene::load_at` `Ok` (`0` `Err`, `0` `Panic`),
+  **19,385/19,385** distinct static meshes decoded, **74/85** walkable spawn settlement (**35/37** base playable; `10 Falling`,
+  `1 NoSpawn`), `7,627,591` collision brushes, `17,200` materials (`5` read errors), `30,041` dynamic lights, `73` interactive
+  Fast Travel stations (`0` errors).
+- **Automated checks (`pc-hummer`, main `78fd3074d`, 0 warnings)**: `cargo build --workspace`: exited 0; `cargo test --workspace --quiet`:
+  **6,229 passed / 0 failed / 154 ignored** (48 suites; `ow-host --lib`: **959 passed / 0 failed / 100 ignored**, `ow-host --bin`:
+  **5 passed / 0 failed**); `cargo build --release -p ow-host`: exited 0 (`62 s` Windows `pc-hummer`, `63.4 s` Linux `zuhuPC`);
+  `python tests/crate_edges_test.py`: **21/21 OK**; `python tools/verify_packages.py --reader target/debug/ow-package.exe`:
+  **9/9 core packages, 3,339/3,339 class bodies exact**; `ctest`: not run (`build/` absent in this checkout; no C++ files modified).
+- **Visual & host runtime checks (NVIDIA GeForce RTX 5070 Ti, Vulkan, `1280x720`, release `78fd3074d`, under `tools/ue_lock.ps1`)**:
+  (1) `SouthernShelf_P`: loaded in `5.7 s`, auto-fell back to walkable `FastTravelStationsState::initial_spawn_exit_point` (`Physics::Walking`),
+  `64` world enemy dens, `257` loot containers, `2,116` instanced draws, `494` textures / `0` failed, live `LV 1 MARAUDER` &
+  `LV 1 BULLYMONG` health/shield bars rendered over Liar's Berg;
+  (2) `Glacial_P`: loaded in `4.9 s`, `6` world enemy dens, `975` instanced draws, `380` textures / `0` failed;
+  (3) `Sanctuary_P` Pause Menu: loaded in `6.0 s`, `1,880` instanced draws, `501` textures / `0` failed, `play world halted: no`,
+  `stops 0`, crisp gold `RESUME`, `SAVE & QUIT`, and `$WillowBody` party card (`Maya 8`, `Invite friend...`).
+- **Honest parity note**: All newly added Phase B/C gameplay systems, `.sav` protobuf field mappings, vehicle physics,
+  loading screen stand-in, and headless 85-map audit results remain **`UNVERIFIED`** against the running `Borderlands2.exe`
+  (host checks do not claim real-game parity or "all maps work").
+
 **WAVE-FG-PLAY-SPLIT-SCOPES-PODIUM-AUDIO-LIGHTS-CHESTS-AI-GATE-COMPLETE (2026-12-13, pc-hummer + zuhuPC, on main 6117b3fb6 + animated-enemy pose_state fix / PRs #1137-#1149):**
 AI-assisted (Antigravity / Gemini 4 Neon). Real-game `bl-sdk` + `script_disasm.py` parity calibration (`PRs #1137-#1138`,
 recorded in `docs/verification/WAVE_DE_REALGAME_PARITY.md`: live `FrontendGFxMovie` layout with
