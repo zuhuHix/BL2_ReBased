@@ -1,17 +1,18 @@
-//! Owner: lane VP5 (Ambient Sanctuary Particles).
+//! Owner: lane VP5 (Ambient Sanctuary Particles), extended by lane PARITY-B (Snow/Blizzard Weather & World Emitters).
 //!
 //! AI-assisted (Antigravity / Gemini 4 Neon). Decision:
 //! `docs/decisions/2026-12/2026-12-09-13-ambient-sanctuary-particles.md`.
 //!
 //! Clean-room discovery of placed `Engine.Emitter` actors from loaded `.upk` level packages plus deterministic
-//! ambient atmospheric particles (steam vents, chimney smoke, electrical sparks, hologram projector wisps, and
-//! sunlit Pandora dust motes) rendered inside `ow-host`'s HDR `Rgba16Float` VFX pass.
+//! ambient atmospheric particles (steam vents, chimney smoke, electrical sparks, hologram projector wisps,
+//! sunlit Pandora dust motes, arctic snowfall/blowing snow spindrift, and furnace/barrel flames) rendered
+//! inside `ow-host`'s HDR `Rgba16Float` VFX pass.
 //!
 //! **Status: UNVERIFIED.** Emitter placements and template names are read directly from the installed game's
 //! cooked packages (`TheWorld.PersistentLevel.Emitter_*` actors and their `ParticleSystemComponent.Template`
-//! references), while emitter-to-kind classification, spawn cadence, trajectories, colours, sizes, and procedural
-//! quad visuals are clean-room host approximations; Borderlands 2's Cascade particle modules and shaders are not
-//! read here (AGENTS.md rules 4 & 7).
+//! references), while emitter-to-kind classification, weather-mode defaults, spawn cadence, trajectories,
+//! colours, sizes, and procedural quad visuals are clean-room host approximations; Borderlands 2's Cascade
+//! particle modules and shaders are not read here (AGENTS.md rules 4 & 7).
 
 use ow_assets::scene::Scene;
 use ow_core::num::{cos_f64, pow_f64, sin_f64, sqrt_f64};
@@ -25,10 +26,23 @@ const LEVEL_PREFIX: &str = "TheWorld.PersistentLevel.";
 
 /// Hard cap on simultaneously tracked world emitters so CPU particle evaluation stays strictly bounded (< 0.1 ms).
 pub const MAX_AMBIENT_EMITTERS: usize = 64;
-/// Hard cap on simultaneously rendered ambient particle quads across alpha-blended and additive pipelines.
-pub const MAX_AMBIENT_QUADS: usize = 512;
+/// Hard cap on simultaneously rendered ambient particle quads across alpha-blended and additive pipelines
+/// (must stay `<= crate::vfx::MAX_VFX_QUADS`).
+pub const MAX_AMBIENT_QUADS: usize = 640;
 /// Bounded count of camera-local sunlit Pandora dust motes floating in `[150..900]` uu around the player eye.
 pub const AMBIENT_DUST_MOTE_COUNT: usize = 48;
+
+/// Default camera-local snowfall intensity auto-enabled when a scene contains cooked snow emitters
+/// (**UNVERIFIED** host approximation).
+pub const DEFAULT_SNOWFALL_INTENSITY: f32 = 0.75;
+/// Minimum camera-local falling snowflake count when `snowfall_intensity > 0.0` (**UNVERIFIED** host approximation).
+pub const SNOWFLAKE_MIN_COUNT: usize = 64;
+/// Maximum camera-local falling snowflake count at `snowfall_intensity == 1.0` (**UNVERIFIED** host approximation).
+pub const SNOWFLAKE_MAX_COUNT: usize = 112;
+/// Minimum camera-local low-altitude blowing snow gust count when `snowfall_intensity > 0.0` (**UNVERIFIED**).
+pub const SNOW_GUST_MIN_COUNT: usize = 16;
+/// Maximum camera-local low-altitude blowing snow gust count at `snowfall_intensity == 1.0` (**UNVERIFIED**).
+pub const SNOW_GUST_MAX_COUNT: usize = 32;
 
 /// Inner radius (uu) inside which camera-local dust motes are completely faded out so they never obstruct vision.
 pub const DUST_MOTE_MIN_DIST: f32 = 150.0;
@@ -39,14 +53,41 @@ pub const DUST_MOTE_FADE_OUT_DIST: f32 = 720.0;
 /// Outer radius (uu) beyond which camera-local dust motes fade completely to zero.
 pub const DUST_MOTE_MAX_DIST: f32 = 900.0;
 
+/// Inner radius (uu) inside which camera-local falling snowflakes fade out so they never block the crosshair.
+pub const SNOWFLAKE_MIN_DIST: f32 = 110.0;
+/// Distance (uu) where camera-local falling snowflakes reach full opacity.
+pub const SNOWFLAKE_FADE_IN_DIST: f32 = 210.0;
+/// Distance (uu) where camera-local falling snowflakes begin fading out toward the outer shell.
+pub const SNOWFLAKE_FADE_OUT_DIST: f32 = 900.0;
+/// Outer radius (uu) beyond which camera-local falling snowflakes fade completely to zero.
+pub const SNOWFLAKE_MAX_DIST: f32 = 1150.0;
+
+/// Inner radius (uu) inside which camera-local blowing snow gusts fade out cleanly.
+pub const SNOW_GUST_MIN_DIST: f32 = 220.0;
+/// Distance (uu) where camera-local blowing snow gusts reach full translucent spindrift opacity.
+pub const SNOW_GUST_FADE_IN_DIST: f32 = 380.0;
+/// Distance (uu) where camera-local blowing snow gusts begin fading out toward the horizon.
+pub const SNOW_GUST_FADE_OUT_DIST: f32 = 1100.0;
+/// Outer radius (uu) beyond which camera-local blowing snow gusts fade completely to zero.
+pub const SNOW_GUST_MAX_DIST: f32 = 1400.0;
+
 /// Toroidal world-space wrap box spans (uu) for parallax-accurate camera-local dust motes
 /// (`>= 2.0 * DUST_MOTE_MAX_DIST` on every axis so wrapping always occurs where `far_fade == 0.0`).
 const DUST_BOX_XY: f64 = 1800.0;
 const DUST_BOX_Z: f64 = 1800.0;
 
-/// Maximum camera distance (uu) at which short-range emitters (steam, sparks, local dust) emit quads.
+/// Toroidal world-space wrap box spans (uu) for parallax-accurate falling snowflakes
+/// (`>= 2.0 * SNOWFLAKE_MAX_DIST` on every axis so wrapping always occurs where `far_fade == 0.0`).
+const SNOWFLAKE_BOX_XY: f64 = 2300.0;
+const SNOWFLAKE_BOX_Z: f64 = 2300.0;
+
+/// Toroidal horizontal wrap box span (uu) for ground-level blowing snow gusts
+/// (`>= 2.0 * SNOW_GUST_MAX_DIST` so X/Y wrapping always occurs where `far_fade == 0.0`).
+const SNOW_GUST_BOX_XY: f64 = 2800.0;
+
+/// Maximum camera distance (uu) at which short-range emitters (steam, sparks, local dust, furnace fire) emit quads.
 const LOCAL_EMITTER_MAX_DIST: f64 = 3200.0;
-/// Maximum camera distance (uu) at which tall skyline emitters (chimney smoke, dome/hologram beams) emit quads.
+/// Maximum camera distance (uu) at which tall/wide emitters (chimney smoke, hologram beams, snow weather) emit quads.
 const SKYLINE_EMITTER_MAX_DIST: f64 = 6500.0;
 
 /// Clean-room ambient classification for placed `Engine.Emitter` actors (**UNVERIFIED** host approximation).
@@ -58,14 +99,27 @@ pub enum AmbientEmitterKind {
     ElectricSpark,
     HologramBeam,
     AmbientDust,
+    Snowfall,
+    BlowingSnow,
+    FireFlame,
+}
+
+/// Camera-local atmospheric weather mode active on [`AmbientVfxState`] (**UNVERIFIED** host approximation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AmbientWeatherMode {
+    /// Warm sunlit Pandora dust motes (Sanctuary and arid/indoor maps).
+    #[default]
+    SunlitDust,
+    /// Arctic falling snowflakes + low-altitude blowing snow spindrift gusts (Glacial / Southern Shelf / Ice maps).
+    SnowBlizzard,
 }
 
 /// Blend mode for an emitted ambient atmospheric quad.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AmbientBlend {
-    /// Alpha-blended soft volumetric steam/smoke wisp.
+    /// Alpha-blended soft volumetric steam/smoke/snow wisp.
     Alpha,
-    /// HDR additive glowing spark, dust mote, or hologram projector wisp.
+    /// HDR additive glowing spark, dust mote, hologram projector wisp, or flame plume.
     Additive,
 }
 
@@ -74,12 +128,18 @@ pub enum AmbientBlend {
 pub enum AmbientQuadShape {
     /// Soft volumetric radial cloud/billow wisp (alpha-blended).
     SmokeWisp,
-    /// Crisp glowing electrical spark (additive).
+    /// Crisp glowing electrical spark or rising fire ember (additive).
     Spark,
     /// Soft warm-gold sunlit dust mote (additive).
     DustMote,
     /// Soft holographic projector shimmer wisp (additive).
     HoloWisp,
+    /// Crisp soft circular snowflake crystal (alpha-blended; **UNVERIFIED**).
+    Snowflake,
+    /// Elongated soft wind-swept translucent snow gust / spindrift wisp (alpha-blended; **UNVERIFIED**).
+    SnowGust,
+    /// Warm flickering HDR flame plume for furnaces and fire barrels (additive; **UNVERIFIED**).
+    FlameWisp,
 }
 
 /// One ready-to-upload ambient particle quad in world space (uu).
@@ -125,15 +185,26 @@ pub struct AmbientEmitterCounts {
     pub spark: usize,
     pub holo: usize,
     pub dust: usize,
+    pub snow: usize,
+    pub blowing_snow: usize,
+    pub fire: usize,
 }
 
 impl AmbientEmitterCounts {
     pub fn active_emitters(&self) -> usize {
-        self.steam + self.smoke + self.spark + self.holo + self.dust
+        self.steam
+            + self.smoke
+            + self.spark
+            + self.holo
+            + self.dust
+            + self.snow
+            + self.blowing_snow
+            + self.fire
     }
 }
 
-/// Deterministic CPU simulation state for ambient Sanctuary emitters + camera-local sunlit Pandora dust motes.
+/// Deterministic CPU simulation state for ambient world emitters + biome-aware camera-local weather
+/// (sunlit Pandora dust motes or arctic falling snowflakes + blowing snow spindrift gusts).
 ///
 /// Stepped strictly outside `PlayWorld` simulation ticks so `--walk` and `--slice-gate` stay bit-identical.
 #[derive(Debug, Clone)]
@@ -142,6 +213,7 @@ pub struct AmbientVfxState {
     counts: AmbientEmitterCounts,
     elapsed: f32,
     dust_motes_enabled: bool,
+    snowfall_intensity: f32,
 }
 
 impl Default for AmbientVfxState {
@@ -150,18 +222,53 @@ impl Default for AmbientVfxState {
     }
 }
 
+fn auto_snowfall_intensity_for_counts(counts: &AmbientEmitterCounts) -> f32 {
+    if counts.snow > 0 || counts.blowing_snow > 0 {
+        DEFAULT_SNOWFALL_INTENSITY
+    } else {
+        0.0
+    }
+}
+
+/// Returns the bounded camera-local falling snowflake count for `snowfall_intensity` in `0.0..=1.0`
+/// (`0` when `<= 0.0`, otherwise `64..=112`; **UNVERIFIED** host approximation).
+pub fn camera_snowflake_count(snowfall_intensity: f32) -> usize {
+    if !snowfall_intensity.is_finite() || snowfall_intensity <= 0.0 {
+        return 0;
+    }
+    let t = snowfall_intensity.clamp(0.0, 1.0);
+    let span = (SNOWFLAKE_MAX_COUNT - SNOWFLAKE_MIN_COUNT) as f32;
+    SNOWFLAKE_MIN_COUNT + (span * t).round() as usize
+}
+
+/// Returns the bounded camera-local low-altitude blowing snow gust count for `snowfall_intensity` in `0.0..=1.0`
+/// (`0` when `<= 0.0`, otherwise `16..=32`; **UNVERIFIED** host approximation).
+pub fn camera_snow_gust_count(snowfall_intensity: f32) -> usize {
+    if !snowfall_intensity.is_finite() || snowfall_intensity <= 0.0 {
+        return 0;
+    }
+    let t = snowfall_intensity.clamp(0.0, 1.0);
+    let span = (SNOW_GUST_MAX_COUNT - SNOW_GUST_MIN_COUNT) as f32;
+    SNOW_GUST_MIN_COUNT + (span * t).round() as usize
+}
+
 impl AmbientVfxState {
-    /// Empty ambient state with no world emitters and sunlit dust motes enabled.
+    /// Empty ambient state with no world emitters and sunlit dust motes enabled (`snowfall_intensity == 0.0`).
     pub fn empty() -> Self {
         Self {
             emitters: Vec::new(),
             counts: AmbientEmitterCounts::default(),
             elapsed: 0.0,
             dust_motes_enabled: true,
+            snowfall_intensity: 0.0,
         }
     }
 
     /// Builds an ambient VFX state from explicit synthetic emitters (for deterministic unit/GPU tests).
+    ///
+    /// Automatically enables [`DEFAULT_SNOWFALL_INTENSITY`] (`0.75`) when `dust_motes_enabled` is true and
+    /// `emitters` contains any [`AmbientEmitterKind::Snowfall`] or [`AmbientEmitterKind::BlowingSnow`] emitter;
+    /// callers may override via [`Self::with_snowfall_intensity`].
     pub fn from_emitters(emitters: Vec<AmbientEmitter>, dust_motes_enabled: bool) -> Self {
         let mut counts = AmbientEmitterCounts {
             total_discovered: emitters.len(),
@@ -180,13 +287,22 @@ impl AmbientVfxState {
                 AmbientEmitterKind::ElectricSpark => counts.spark += 1,
                 AmbientEmitterKind::HologramBeam => counts.holo += 1,
                 AmbientEmitterKind::AmbientDust => counts.dust += 1,
+                AmbientEmitterKind::Snowfall => counts.snow += 1,
+                AmbientEmitterKind::BlowingSnow => counts.blowing_snow += 1,
+                AmbientEmitterKind::FireFlame => counts.fire += 1,
             }
         }
+        let snowfall_intensity = if dust_motes_enabled {
+            auto_snowfall_intensity_for_counts(&counts)
+        } else {
+            0.0
+        };
         Self {
             emitters: bounded,
             counts,
             elapsed: 0.0,
             dust_motes_enabled,
+            snowfall_intensity,
         }
     }
 
@@ -198,6 +314,10 @@ impl AmbientVfxState {
 
     /// Like [`Self::from_scene`], skipping any streamed sublevel listed in `excluded_levels`
     /// (e.g. `Sanctuary_Outer` when Sanctuary is in its landed state).
+    ///
+    /// Automatically enables arctic snow weather ([`DEFAULT_SNOWFALL_INTENSITY`] = `0.75`) when the scene
+    /// contains any cooked [`AmbientEmitterKind::Snowfall`] or [`AmbientEmitterKind::BlowingSnow`] emitter;
+    /// callers may still override via [`Self::with_snowfall_intensity`].
     pub fn from_scene_excluding(defs: &DefStore, scene: &Scene, excluded_levels: &[String]) -> Self {
         let mut counts = AmbientEmitterCounts::default();
         let mut emitters = Vec::new();
@@ -251,21 +371,52 @@ impl AmbientVfxState {
                 AmbientEmitterKind::ElectricSpark => counts.spark += 1,
                 AmbientEmitterKind::HologramBeam => counts.holo += 1,
                 AmbientEmitterKind::AmbientDust => counts.dust += 1,
+                AmbientEmitterKind::Snowfall => counts.snow += 1,
+                AmbientEmitterKind::BlowingSnow => counts.blowing_snow += 1,
+                AmbientEmitterKind::FireFlame => counts.fire += 1,
             }
         }
+
+        let snowfall_intensity = auto_snowfall_intensity_for_counts(&counts);
 
         Self {
             emitters,
             counts,
             elapsed: 0.0,
             dust_motes_enabled: true,
+            snowfall_intensity,
         }
     }
 
-    /// Enables or disables the camera-local sunlit Pandora dust mote field.
+    /// Enables or disables the camera-local sunlit Pandora dust mote field (when `snowfall_intensity == 0.0`).
     pub fn with_dust_motes(mut self, enabled: bool) -> Self {
         self.dust_motes_enabled = enabled;
         self
+    }
+
+    /// Sets camera-local arctic snowfall & blowing snow intensity in `0.0..=1.0` (non-finite inputs clamp to `0.0`).
+    ///
+    /// When `intensity > 0.0`, warm sunlit Pandora dust motes are replaced by toroidal falling snowflakes and
+    /// low-altitude blowing snow gusts (**UNVERIFIED** host approximation).
+    pub fn with_snowfall_intensity(mut self, intensity: f32) -> Self {
+        self.snowfall_intensity = if intensity.is_finite() {
+            intensity.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self
+    }
+
+    pub fn snowfall_intensity(&self) -> f32 {
+        self.snowfall_intensity
+    }
+
+    pub fn weather_mode(&self) -> AmbientWeatherMode {
+        if self.snowfall_intensity > 0.0 {
+            AmbientWeatherMode::SnowBlizzard
+        } else {
+            AmbientWeatherMode::SunlitDust
+        }
     }
 
     pub fn emitters(&self) -> &[AmbientEmitter] {
@@ -285,30 +436,42 @@ impl AmbientVfxState {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.emitters.is_empty() && !self.dust_motes_enabled
+        self.emitters.is_empty() && !self.dust_motes_enabled && self.snowfall_intensity <= 0.0
     }
 
     /// Concise one-line startup log summary for `--play`.
     pub fn summary(&self) -> String {
         let c = self.counts;
         let active = c.active_emitters();
+        let mut parts = vec![
+            format!("{} steam", c.steam),
+            format!("{} smoke", c.smoke),
+            format!("{} sparks", c.spark),
+            format!("{} holo", c.holo),
+        ];
         if c.dust > 0 {
+            parts.push(format!("{} dust", c.dust));
+        }
+        if c.snow > 0 {
+            parts.push(format!("{} snow", c.snow));
+        }
+        if c.blowing_snow > 0 {
+            parts.push(format!("{} blowing_snow", c.blowing_snow));
+        }
+        if c.fire > 0 {
+            parts.push(format!("{} fire", c.fire));
+        }
+        let breakdown = parts.join(", ");
+        if self.snowfall_intensity > 0.0 {
+            let flakes = camera_snowflake_count(self.snowfall_intensity);
+            let gusts = camera_snow_gust_count(self.snowfall_intensity);
+            let pct = (self.snowfall_intensity * 100.0).round() as u32;
             format!(
-                "ambient vfx: {active} emitters ({} steam, {} smoke, {} sparks, {} holo, {} dust) + {} dust motes",
-                c.steam,
-                c.smoke,
-                c.spark,
-                c.holo,
-                c.dust,
-                if self.dust_motes_enabled { AMBIENT_DUST_MOTE_COUNT } else { 0 },
+                "ambient vfx: {active} emitters ({breakdown}) + snow weather ({pct}%: {flakes} flakes, {gusts} gusts)",
             )
         } else {
             format!(
-                "ambient vfx: {active} emitters ({} steam, {} smoke, {} sparks, {} holo) + {} dust motes",
-                c.steam,
-                c.smoke,
-                c.spark,
-                c.holo,
+                "ambient vfx: {active} emitters ({breakdown}) + {} dust motes",
                 if self.dust_motes_enabled { AMBIENT_DUST_MOTE_COUNT } else { 0 },
             )
         }
@@ -342,16 +505,22 @@ impl AmbientVfxState {
             f64::from(camera_pos[2]),
         ];
 
-        // Reserve space for camera-local sunlit dust motes first so Pandora air always feels alive,
-        // and split remaining budget cleanly across nearest active world emitters.
+        // Reserve space for biome-aware camera-local weather first (arctic snowfall + blowing snow gusts
+        // when snowfall_intensity > 0.0, or warm sunlit Pandora dust motes when snowfall_intensity == 0.0),
+        // then split remaining budget cleanly across nearest active world emitters.
         let mut alpha_quads: Vec<AmbientQuad> = Vec::with_capacity(256);
         let mut additive_quads: Vec<AmbientQuad> = Vec::with_capacity(192);
 
-        if self.dust_motes_enabled {
+        if self.snowfall_intensity > 0.0 {
+            let rem_flakes = MAX_AMBIENT_QUADS.saturating_sub(alpha_quads.len() + additive_quads.len());
+            emit_camera_snowfall(cam, self.elapsed, self.snowfall_intensity, rem_flakes, &mut alpha_quads);
+            let rem_gusts = MAX_AMBIENT_QUADS.saturating_sub(alpha_quads.len() + additive_quads.len());
+            emit_camera_snow_gusts(cam, self.elapsed, self.snowfall_intensity, rem_gusts, &mut alpha_quads);
+        } else if self.dust_motes_enabled {
             emit_sunlit_dust_motes(cam, self.elapsed, &mut additive_quads);
         }
 
-        // Order emitters by camera distance (deterministic tie-break on index) so nearby vents/sparks
+        // Order emitters by camera distance (deterministic tie-break on index) so nearby vents/sparks/fires
         // always take priority under the strict MAX_AMBIENT_QUADS budget.
         let mut near_emitters: Vec<(f64, usize)> = self
             .emitters
@@ -366,12 +535,14 @@ impl AmbientVfxState {
                     return None;
                 }
                 let max_d = match em.kind {
-                    AmbientEmitterKind::ChimneySmoke | AmbientEmitterKind::HologramBeam => {
-                        SKYLINE_EMITTER_MAX_DIST
-                    }
+                    AmbientEmitterKind::ChimneySmoke
+                    | AmbientEmitterKind::HologramBeam
+                    | AmbientEmitterKind::Snowfall
+                    | AmbientEmitterKind::BlowingSnow => SKYLINE_EMITTER_MAX_DIST,
                     AmbientEmitterKind::SteamVent
                     | AmbientEmitterKind::ElectricSpark
-                    | AmbientEmitterKind::AmbientDust => LOCAL_EMITTER_MAX_DIST,
+                    | AmbientEmitterKind::AmbientDust
+                    | AmbientEmitterKind::FireFlame => LOCAL_EMITTER_MAX_DIST,
                 };
                 (d2 <= max_d * max_d).then_some((d2, idx))
             })
@@ -401,6 +572,15 @@ impl AmbientVfxState {
                 }
                 AmbientEmitterKind::AmbientDust => {
                     emit_ambient_dust_emitter(em, cam, self.elapsed, remaining, &mut additive_quads);
+                }
+                AmbientEmitterKind::Snowfall => {
+                    emit_snowfall_emitter(em, cam, self.elapsed, remaining, &mut alpha_quads);
+                }
+                AmbientEmitterKind::BlowingSnow => {
+                    emit_blowing_snow_emitter(em, cam, self.elapsed, remaining, &mut alpha_quads);
+                }
+                AmbientEmitterKind::FireFlame => {
+                    emit_fire_flame_emitter(em, cam, self.elapsed, remaining, &mut additive_quads);
                 }
             }
         }
@@ -474,11 +654,35 @@ pub fn classify_emitter_template(template: &str) -> Option<AmbientEmitterKind> {
     {
         return Some(AmbientEmitterKind::HologramBeam);
     }
+    if lower.contains("blowing_snow")
+        || lower.contains("snowgust")
+        || lower.contains("snow_gust")
+        || lower.contains("snowsplash")
+        || lower.contains("snow_drift")
+    {
+        return Some(AmbientEmitterKind::BlowingSnow);
+    }
+    if lower.contains("weathersystem_snow")
+        || lower.contains("part_snow_slow")
+        || lower.contains("part_snow_cover")
+        || lower.contains("part_icep_snow")
+        || lower.contains("snowfall")
+    {
+        return Some(AmbientEmitterKind::Snowfall);
+    }
+    if lower.contains("furnace_fire")
+        || lower.contains("fire_barrel")
+        || lower.contains("fire_medium")
+        || lower.contains("fire_large")
+        || lower.contains("campfire")
+        || lower.contains("torch_fire")
+    {
+        return Some(AmbientEmitterKind::FireFlame);
+    }
     if lower.contains("ambientdust")
         || lower.contains("dustfalling")
         || lower.contains("crusherdust")
         || lower.contains("dust_linger")
-        || lower.contains("snow")
         || lower.contains("ash")
     {
         return Some(AmbientEmitterKind::AmbientDust);
@@ -1098,6 +1302,408 @@ fn emit_sunlit_dust_motes(cam: [f64; 3], elapsed: f32, out: &mut Vec<AmbientQuad
     }
 }
 
+/// Emits a toroidal world-space field of parallax-accurate falling snowflakes around `cam`
+/// (`64..=112` scaled by `snowfall_intensity`), fading smoothly outside `[110..1150]` uu so flakes never pop
+/// or obstruct the center crosshair (**UNVERIFIED** host approximation).
+fn emit_camera_snowfall(
+    cam: [f64; 3],
+    elapsed: f32,
+    snowfall_intensity: f32,
+    max_quads: usize,
+    out: &mut Vec<AmbientQuad>,
+) {
+    let target = camera_snowflake_count(snowfall_intensity).min(max_quads);
+    if target == 0 {
+        return;
+    }
+    let intensity = f64::from(snowfall_intensity.clamp(0.0, 1.0));
+    let t = f64::from(elapsed);
+    let wrap_around = |coord: f64, center: f64, span: f64| -> f64 {
+        let half = span * 0.5;
+        let rel = (coord - center + half).rem_euclid(span) - half;
+        center + rel
+    };
+    let wind_scale = 0.75 + 0.55 * intensity;
+
+    for i in 0..target {
+        let seed = 0x50F1_A401_u32.wrapping_add((i as u32).wrapping_mul(0x9E37_79B9));
+        let base_x = hash_unit(seed, 1) * SNOWFLAKE_BOX_XY;
+        let base_y = hash_unit(seed, 2) * SNOWFLAKE_BOX_XY;
+        let base_z = hash_unit(seed, 3) * SNOWFLAKE_BOX_Z;
+
+        // Gentle diagonal arctic wind drift + flutter + steady snowfall descent.
+        let fall_speed = (82.0 + hash_unit(seed, 4) * 68.0) * (0.85 + 0.30 * intensity);
+        let drift_x = t * (52.0 + hash_unit(seed, 5) * 44.0) * wind_scale
+            + sin_f64(t * (1.1 + hash_unit(seed, 6) * 0.9) + hash_unit(seed, 7) * std::f64::consts::TAU) * 20.0;
+        let drift_y = t * (28.0 + (hash_unit(seed, 8) - 0.35) * 32.0) * wind_scale
+            + cos_f64(t * (1.0 + hash_unit(seed, 9) * 0.85) + hash_unit(seed, 10) * std::f64::consts::TAU) * 18.0;
+        let drift_z = -t * fall_speed
+            + sin_f64(t * 0.85 + hash_unit(seed, 11) * std::f64::consts::TAU) * 8.0;
+
+        let wx = wrap_around(base_x + drift_x, cam[0], SNOWFLAKE_BOX_XY);
+        let wy = wrap_around(base_y + drift_y, cam[1], SNOWFLAKE_BOX_XY);
+        let wz = wrap_around(base_z + drift_z, cam[2], SNOWFLAKE_BOX_Z);
+
+        let pos = [wx as f32, wy as f32, wz as f32];
+        let dist = sqrt_f64(dist_sq_3(pos, cam));
+        if dist <= f64::from(SNOWFLAKE_MIN_DIST) || dist >= f64::from(SNOWFLAKE_MAX_DIST) {
+            continue;
+        }
+        let near_fade = smoothstep_f64(
+            f64::from(SNOWFLAKE_MIN_DIST),
+            f64::from(SNOWFLAKE_FADE_IN_DIST),
+            dist,
+        );
+        let far_fade = 1.0
+            - smoothstep_f64(
+                f64::from(SNOWFLAKE_FADE_OUT_DIST),
+                f64::from(SNOWFLAKE_MAX_DIST),
+                dist,
+            );
+        let glint = 0.78
+            + 0.22 * sin_f64(t * (1.8 + hash_unit(seed, 12) * 2.0) + hash_unit(seed, 13) * std::f64::consts::TAU);
+        let alpha = ((0.58 + 0.24 * intensity) * near_fade * far_fade * glint) as f32;
+        if alpha <= 0.005 {
+            continue;
+        }
+        let half_size = (2.4 + hash_unit(seed, 14) * 3.2) as f32;
+        let roll = (hash_unit(seed, 15) * std::f64::consts::TAU
+            + t * (hash_unit(seed, 16) - 0.5) * 2.2) as f32;
+        // Crisp icy-white / pale-blue flake tint.
+        let ice = hash_unit(seed, 17) as f32;
+        let color = [
+            0.84 + 0.14 * ice,
+            0.92 + 0.08 * ice,
+            1.02 + 0.06 * (1.0 - ice),
+            alpha,
+        ];
+        push_ambient_quad(
+            out,
+            pos,
+            half_size,
+            roll,
+            color,
+            AmbientQuadShape::Snowflake,
+            AmbientBlend::Alpha,
+            (t * 0.8 + hash_unit(seed, 18) * std::f64::consts::TAU) as f32,
+            cam,
+        );
+    }
+}
+
+/// Emits low-altitude wind-swept blowing snow spindrift gusts (`16..=32` scaled by `snowfall_intensity`)
+/// drifting horizontally near the snow floor at `[220..1400]` uu around `cam` (**UNVERIFIED** host approximation).
+fn emit_camera_snow_gusts(
+    cam: [f64; 3],
+    elapsed: f32,
+    snowfall_intensity: f32,
+    max_quads: usize,
+    out: &mut Vec<AmbientQuad>,
+) {
+    let target = camera_snow_gust_count(snowfall_intensity).min(max_quads);
+    if target == 0 {
+        return;
+    }
+    let intensity = f64::from(snowfall_intensity.clamp(0.0, 1.0));
+    let t = f64::from(elapsed);
+    let wrap_around = |coord: f64, center: f64, span: f64| -> f64 {
+        let half = span * 0.5;
+        let rel = (coord - center + half).rem_euclid(span) - half;
+        center + rel
+    };
+    let wind_scale = 0.70 + 0.55 * intensity;
+
+    for i in 0..target {
+        let seed = 0x5067_5701_u32.wrapping_add((i as u32).wrapping_mul(0x85EB_CA6B));
+        let base_x = hash_unit(seed, 1) * SNOW_GUST_BOX_XY;
+        let base_y = hash_unit(seed, 2) * SNOW_GUST_BOX_XY;
+
+        // Horizontal snow-floor spindrift sweep.
+        let drift_x = t * (165.0 + hash_unit(seed, 4) * 115.0) * wind_scale
+            + sin_f64(t * 0.90 + hash_unit(seed, 6) * std::f64::consts::TAU) * 28.0;
+        let drift_y = t * (75.0 + (hash_unit(seed, 5) - 0.35) * 70.0) * wind_scale
+            + cos_f64(t * 0.80 + hash_unit(seed, 7) * std::f64::consts::TAU) * 24.0;
+
+        let wx = wrap_around(base_x + drift_x, cam[0], SNOW_GUST_BOX_XY);
+        let wy = wrap_around(base_y + drift_y, cam[1], SNOW_GUST_BOX_XY);
+        // Low-altitude band hugging the snow floor below and slightly around eye level.
+        let wz = cam[2] - 68.0
+            + hash_unit(seed, 3) * 105.0
+            + sin_f64(t * 0.65 + hash_unit(seed, 10) * std::f64::consts::TAU) * 14.0;
+
+        let pos = [wx as f32, wy as f32, wz as f32];
+        let dist = sqrt_f64(dist_sq_3(pos, cam));
+        if dist <= f64::from(SNOW_GUST_MIN_DIST) || dist >= f64::from(SNOW_GUST_MAX_DIST) {
+            continue;
+        }
+        let near_fade = smoothstep_f64(
+            f64::from(SNOW_GUST_MIN_DIST),
+            f64::from(SNOW_GUST_FADE_IN_DIST),
+            dist,
+        );
+        let far_fade = 1.0
+            - smoothstep_f64(
+                f64::from(SNOW_GUST_FADE_OUT_DIST),
+                f64::from(SNOW_GUST_MAX_DIST),
+                dist,
+            );
+        let surge = 0.55
+            + 0.45 * sin_f64(t * (0.55 + hash_unit(seed, 8) * 0.55) + hash_unit(seed, 9) * std::f64::consts::TAU);
+        let alpha = ((0.14 + 0.14 * intensity) * near_fade * far_fade * surge) as f32;
+        if alpha <= 0.004 {
+            continue;
+        }
+        let half_size = ((68.0 + hash_unit(seed, 11) * 62.0) * (0.85 + 0.30 * intensity)) as f32;
+        let roll = ((hash_unit(seed, 12) - 0.5) * 0.24) as f32;
+        // Soft pale icy-white spindrift (sub-1.0 linear so it never clips into HDR bloom).
+        let shade = hash_unit(seed, 13) as f32;
+        let color = [
+            0.80 + 0.08 * shade,
+            0.88 + 0.06 * shade,
+            0.96 + 0.04 * (1.0 - shade),
+            alpha,
+        ];
+        push_ambient_quad(
+            out,
+            pos,
+            half_size,
+            roll,
+            color,
+            AmbientQuadShape::SnowGust,
+            AmbientBlend::Alpha,
+            (t * 1.3 + hash_unit(seed, 14) * std::f64::consts::TAU) as f32,
+            cam,
+        );
+    }
+}
+
+/// Emits a drifting local snowfall curtain around a placed `Snowfall` weather emitter (**UNVERIFIED** host approximation).
+fn emit_snowfall_emitter(
+    em: &AmbientEmitter,
+    cam: [f64; 3],
+    elapsed: f32,
+    max_quads: usize,
+    out: &mut Vec<AmbientQuad>,
+) {
+    const FLAKES: usize = 10;
+    let count = FLAKES.min(max_quads);
+    let scale = f64::from(em.scale);
+    let period = 5.2 + hash_unit(em.seed, 51) * 1.6;
+    let t_base = f64::from(elapsed) / period;
+
+    for i in 0..count {
+        let salt = (i as u32).wrapping_mul(53);
+        let phase_off = (i as f64 / FLAKES as f64) + hash_unit(em.seed, salt + 52) * 0.12;
+        let cycle = t_base + phase_off;
+        let u = cycle.rem_euclid(1.0);
+        let epoch = cycle.floor() as i64 as u32;
+        let p_seed = em.seed.wrapping_add(epoch.wrapping_mul(0x3C6E_F372)).wrapping_add(salt);
+
+        let ang = hash_unit(p_seed, 53) * std::f64::consts::TAU;
+        let rad = (35.0 + hash_unit(p_seed, 54) * 210.0) * scale;
+        let flutter = sin_f64(u * 6.0 + hash_unit(p_seed, 55) * std::f64::consts::TAU) * 18.0 * scale;
+        let wind_x = (85.0 + hash_unit(p_seed, 56) * 45.0) * u * scale;
+        let wind_y = (38.0 + (hash_unit(p_seed, 57) - 0.5) * 35.0) * u * scale;
+        let dz = (210.0 - 330.0 * u) * scale;
+
+        let pos = [
+            (f64::from(em.location[0]) + cos_f64(ang) * rad + wind_x + flutter) as f32,
+            (f64::from(em.location[1]) + sin_f64(ang) * rad + wind_y - flutter * 0.6) as f32,
+            (f64::from(em.location[2]) + dz) as f32,
+        ];
+        let dist = sqrt_f64(dist_sq_3(pos, cam));
+        let near_fade = smoothstep_f64(90.0, 200.0, dist);
+        let far_fade = 1.0 - smoothstep_f64(4200.0, SKYLINE_EMITTER_MAX_DIST, dist);
+        let life_fade = smoothstep_f64(0.0, 0.18, u) * (1.0 - smoothstep_f64(0.75, 1.0, u));
+        let alpha = (0.68 * life_fade * near_fade * far_fade) as f32;
+        if alpha <= 0.005 {
+            continue;
+        }
+        let half_size = ((2.8 + hash_unit(p_seed, 58) * 3.4) * pow_f64(scale, 0.45)) as f32;
+        let roll = (hash_unit(p_seed, 59) * std::f64::consts::TAU + u * 2.4) as f32;
+        let color = [0.86, 0.93, 1.02, alpha];
+        push_ambient_quad(
+            out,
+            pos,
+            half_size,
+            roll,
+            color,
+            AmbientQuadShape::Snowflake,
+            AmbientBlend::Alpha,
+            (hash_unit(p_seed, 60) * 6.28 + u * 2.0) as f32,
+            cam,
+        );
+    }
+}
+
+/// Emits sweeping wind-blown snow clouds around a placed `BlowingSnow` emitter (**UNVERIFIED** host approximation).
+fn emit_blowing_snow_emitter(
+    em: &AmbientEmitter,
+    cam: [f64; 3],
+    elapsed: f32,
+    max_quads: usize,
+    out: &mut Vec<AmbientQuad>,
+) {
+    const GUSTS: usize = 6;
+    let count = GUSTS.min(max_quads);
+    let scale = f64::from(em.scale);
+    let period = 4.4 + hash_unit(em.seed, 61) * 1.4;
+    let t_base = f64::from(elapsed) / period;
+
+    for i in 0..count {
+        let salt = (i as u32).wrapping_mul(67);
+        let phase_off = (i as f64 / GUSTS as f64) + hash_unit(em.seed, salt + 62) * 0.14;
+        let cycle = t_base + phase_off;
+        let u = cycle.rem_euclid(1.0);
+        let epoch = cycle.floor() as i64 as u32;
+        let p_seed = em.seed.wrapping_add(epoch.wrapping_mul(0x517C_C1B7)).wrapping_add(salt);
+
+        let lateral = (hash_unit(p_seed, 63) - 0.5) * 160.0 * scale;
+        let sweep_x = (240.0 + hash_unit(p_seed, 64) * 110.0) * (u - 0.25) * scale;
+        let sweep_y = (95.0 + (hash_unit(p_seed, 65) - 0.4) * 70.0) * (u - 0.25) * scale + lateral;
+        let wave_z = (15.0 + hash_unit(p_seed, 66) * 45.0 + sin_f64(u * 4.5 + hash_unit(p_seed, 67) * 6.28) * 18.0)
+            * scale;
+
+        let pos = [
+            (f64::from(em.location[0]) + sweep_x) as f32,
+            (f64::from(em.location[1]) + sweep_y) as f32,
+            (f64::from(em.location[2]) + wave_z) as f32,
+        ];
+        let dist = sqrt_f64(dist_sq_3(pos, cam));
+        let near_fade = smoothstep_f64(120.0, 280.0, dist);
+        let far_fade = 1.0 - smoothstep_f64(4500.0, SKYLINE_EMITTER_MAX_DIST, dist);
+        let life_fade = smoothstep_f64(0.0, 0.20, u) * (1.0 - smoothstep_f64(0.65, 1.0, u));
+        let alpha = (0.24 * life_fade * near_fade * far_fade) as f32;
+        if alpha <= 0.004 {
+            continue;
+        }
+        let half_size = ((48.0 + 58.0 * u) * pow_f64(scale, 0.55)) as f32;
+        let roll = ((hash_unit(p_seed, 68) - 0.5) * 0.28) as f32;
+        let color = [0.82, 0.90, 0.98, alpha];
+        push_ambient_quad(
+            out,
+            pos,
+            half_size,
+            roll,
+            color,
+            AmbientQuadShape::SnowGust,
+            AmbientBlend::Alpha,
+            (hash_unit(p_seed, 69) * 10.0 + u * 3.0) as f32,
+            cam,
+        );
+    }
+}
+
+/// Emits warm glowing HDR flames and rising embers for a placed `FireFlame` furnace/barrel emitter
+/// (**UNVERIFIED** host approximation).
+fn emit_fire_flame_emitter(
+    em: &AmbientEmitter,
+    cam: [f64; 3],
+    elapsed: f32,
+    max_quads: usize,
+    out: &mut Vec<AmbientQuad>,
+) {
+    const FLAMES: usize = 6;
+    const EMBERS: usize = 3;
+    let before = out.len();
+    let flame_count = FLAMES.min(max_quads);
+    let scale = f64::from(em.scale);
+    let flame_period = 1.15 + hash_unit(em.seed, 71) * 0.45;
+    let t_flame = f64::from(elapsed) / flame_period;
+
+    for i in 0..flame_count {
+        let salt = (i as u32).wrapping_mul(73);
+        let phase_off = (i as f64 / FLAMES as f64) + hash_unit(em.seed, salt + 72) * 0.14;
+        let cycle = t_flame + phase_off;
+        let u = cycle.rem_euclid(1.0);
+        let epoch = cycle.floor() as i64 as u32;
+        let p_seed = em.seed.wrapping_add(epoch.wrapping_mul(0x6C8E_9CF5)).wrapping_add(salt);
+
+        let ang = hash_unit(p_seed, 73) * std::f64::consts::TAU;
+        let spread = (4.0 + hash_unit(p_seed, 74) * 14.0) * scale;
+        let lick = sin_f64(u * 6.5 + hash_unit(p_seed, 75) * std::f64::consts::TAU) * 6.0 * scale;
+        let rise = u * (52.0 + hash_unit(p_seed, 76) * 32.0) * scale;
+
+        let pos = [
+            (f64::from(em.location[0]) + cos_f64(ang) * spread * (1.0 - 0.35 * u) + lick) as f32,
+            (f64::from(em.location[1]) + sin_f64(ang) * spread * (1.0 - 0.35 * u) - lick * 0.5) as f32,
+            (f64::from(em.location[2]) + rise) as f32,
+        ];
+        let dist = sqrt_f64(dist_sq_3(pos, cam));
+        let near_fade = smoothstep_f64(45.0, 130.0, dist);
+        let far_fade = 1.0 - smoothstep_f64(2000.0, LOCAL_EMITTER_MAX_DIST, dist);
+        let life_fade = smoothstep_f64(0.0, 0.18, u) * (1.0 - smoothstep_f64(0.55, 1.0, u));
+        let alpha = (0.68 * life_fade * near_fade * far_fade) as f32;
+        if alpha <= 0.005 {
+            continue;
+        }
+        let half_size = ((14.0 + 16.0 * (1.0 - u * 0.45)) * pow_f64(scale, 0.60)) as f32;
+        let roll = ((hash_unit(p_seed, 77) - 0.5) * 0.30) as f32;
+        let heat = (1.0 - u) as f32;
+        let color = [
+            2.10 + 1.10 * heat,
+            0.68 + 0.95 * heat,
+            0.12 + 0.24 * heat * heat,
+            alpha,
+        ];
+        push_ambient_quad(
+            out,
+            pos,
+            half_size,
+            roll,
+            color,
+            AmbientQuadShape::FlameWisp,
+            AmbientBlend::Additive,
+            (f64::from(elapsed) * 1.8 + hash_unit(p_seed, 78) * 6.28) as f32,
+            cam,
+        );
+    }
+
+    let remaining = max_quads.saturating_sub(out.len() - before);
+    let ember_count = EMBERS.min(remaining);
+    let ember_period = 2.4 + hash_unit(em.seed, 79) * 0.9;
+    let t_ember = f64::from(elapsed) / ember_period;
+
+    for i in 0..ember_count {
+        let salt = (i as u32).wrapping_mul(83);
+        let phase_off = (i as f64 / EMBERS as f64) + hash_unit(em.seed, salt + 80) * 0.18;
+        let cycle = t_ember + phase_off;
+        let u = cycle.rem_euclid(1.0);
+        let epoch = cycle.floor() as i64 as u32;
+        let p_seed = em.seed.wrapping_add(epoch.wrapping_mul(0x94D0_49BB)).wrapping_add(salt);
+
+        let orbit = hash_unit(p_seed, 81) * std::f64::consts::TAU + u * 4.2;
+        let rad = (8.0 + u * 28.0) * scale;
+        let rise = (18.0 + u * (95.0 + hash_unit(p_seed, 82) * 65.0)) * scale;
+
+        let pos = [
+            (f64::from(em.location[0]) + cos_f64(orbit) * rad) as f32,
+            (f64::from(em.location[1]) + sin_f64(orbit) * rad) as f32,
+            (f64::from(em.location[2]) + rise) as f32,
+        ];
+        let dist = sqrt_f64(dist_sq_3(pos, cam));
+        let far_fade = 1.0 - smoothstep_f64(1800.0, LOCAL_EMITTER_MAX_DIST, dist);
+        let life_fade = smoothstep_f64(0.0, 0.14, u) * (1.0 - smoothstep_f64(0.68, 1.0, u));
+        let alpha = (0.85 * life_fade * far_fade) as f32;
+        if alpha <= 0.008 {
+            continue;
+        }
+        let half_size = ((1.6 + hash_unit(p_seed, 83) * 1.4) * (1.0 - 0.35 * u)) as f32;
+        let color = [3.10, 1.35, 0.28, alpha];
+        push_ambient_quad(
+            out,
+            pos,
+            half_size,
+            0.0,
+            color,
+            AmbientQuadShape::Spark,
+            AmbientBlend::Additive,
+            u as f32,
+            cam,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1277,6 +1883,262 @@ mod tests {
             alpha.len() + add.len(),
             MAX_AMBIENT_QUADS
         );
+    }
+
+    #[test]
+    fn classifies_real_snow_weather_blowing_snow_and_furnace_fire_templates() {
+        // Real cooked BL2 snow weather / snowfall templates (Glacial_P, Glacial_FX, Glacial_Dynamic).
+        assert_eq!(
+            classify_emitter_template("FX_ENV_Weather.Particles.Snow.WeatherSystem_Snow_IceP"),
+            Some(AmbientEmitterKind::Snowfall)
+        );
+        assert_eq!(
+            classify_emitter_template("FX_ENV_Snow.Particles.Part_Snow_Slow_Large"),
+            Some(AmbientEmitterKind::Snowfall)
+        );
+        assert_eq!(
+            classify_emitter_template("FX_ENV_Snow.Particles.Part_Snow_Cover"),
+            Some(AmbientEmitterKind::Snowfall)
+        );
+        assert_eq!(
+            classify_emitter_template("FX_ENV_Snow.Particles.Part_IceP_Snow"),
+            Some(AmbientEmitterKind::Snowfall)
+        );
+        assert_eq!(
+            classify_emitter_template("FX_ENV_Weather.Particles.Part_Snowfall_Ambient"),
+            Some(AmbientEmitterKind::Snowfall)
+        );
+
+        // Real cooked blowing snow / wind spindrift templates.
+        assert_eq!(
+            classify_emitter_template("FX_MysteryMeat.Particles.Props.Part_World_Blowing_Snow_LightBlue"),
+            Some(AmbientEmitterKind::BlowingSnow)
+        );
+        assert_eq!(
+            classify_emitter_template("FX_ENV_Snow.Particles.Part_SnowGust_Ridge"),
+            Some(AmbientEmitterKind::BlowingSnow)
+        );
+        assert_eq!(
+            classify_emitter_template("FX_ENV_Snow.Particles.Part_Snow_Gust_Low"),
+            Some(AmbientEmitterKind::BlowingSnow)
+        );
+        assert_eq!(
+            classify_emitter_template("FX_ENV_Snow.Particles.Part_SnowSplash_Cliff"),
+            Some(AmbientEmitterKind::BlowingSnow)
+        );
+        assert_eq!(
+            classify_emitter_template("FX_ENV_Snow.Particles.Part_Snow_Drift"),
+            Some(AmbientEmitterKind::BlowingSnow)
+        );
+
+        // Real cooked furnace / fire barrel / camp fire templates.
+        assert_eq!(
+            classify_emitter_template("FX_ENV_Fire.Particles.Glacial.Part_Claptrap_Furnace_Fire"),
+            Some(AmbientEmitterKind::FireFlame)
+        );
+        assert_eq!(
+            classify_emitter_template("FX_ENV_Fire.Particles.Part_Fire_Barrel_Loop"),
+            Some(AmbientEmitterKind::FireFlame)
+        );
+        assert_eq!(
+            classify_emitter_template("FX_ENV_Fire.Particles.Part_Fire_Medium"),
+            Some(AmbientEmitterKind::FireFlame)
+        );
+        assert_eq!(
+            classify_emitter_template("FX_ENV_Fire.Particles.Part_Fire_Large"),
+            Some(AmbientEmitterKind::FireFlame)
+        );
+        assert_eq!(
+            classify_emitter_template("FX_ENV_Fire.Particles.Part_Campfire_Loop"),
+            Some(AmbientEmitterKind::FireFlame)
+        );
+        assert_eq!(
+            classify_emitter_template("FX_ENV_Fire.Particles.Part_Torch_Fire"),
+            Some(AmbientEmitterKind::FireFlame)
+        );
+
+        // Excluded skybox fire and combat impacts must remain rejected.
+        assert_eq!(
+            classify_emitter_template("FX_ENV_Fire.Particles.Part_Skybox_Fire"),
+            None
+        );
+        assert_eq!(
+            classify_emitter_template("FX_ENV_Fire.Particles.Part_Sky_Fire"),
+            None
+        );
+        assert_eq!(
+            classify_emitter_template("FX_ENV_Snow.Particles.Part_Snow_Impact"),
+            None
+        );
+    }
+
+    #[test]
+    fn auto_detects_snow_weather_vs_sanctuary_sunlit_dust_and_supports_overrides() {
+        // Sanctuary-like emitters stay in SunlitDust mode (snowfall_intensity == 0.0).
+        let sanctuary = AmbientVfxState::from_emitters(
+            vec![
+                synthetic_emitter("Emitter_Steam", "Part_SewerSteam", [300.0, 0.0, 0.0], AmbientEmitterKind::SteamVent),
+                synthetic_emitter("Emitter_Dust", "Part_AmbientDust", [260.0, 10.0, 15.0], AmbientEmitterKind::AmbientDust),
+            ],
+            true,
+        );
+        assert_eq!(sanctuary.snowfall_intensity(), 0.0);
+        assert_eq!(sanctuary.weather_mode(), AmbientWeatherMode::SunlitDust);
+        let (s_alpha, s_add) = sanctuary.collect_quads([0.0, 0.0, 60.0]);
+        assert!(s_add.iter().any(|q| q.shape == AmbientQuadShape::DustMote));
+        assert!(s_alpha.iter().all(|q| q.shape != AmbientQuadShape::Snowflake && q.shape != AmbientQuadShape::SnowGust));
+
+        // Glacial-like emitters auto-enable SnowBlizzard weather at DEFAULT_SNOWFALL_INTENSITY (0.75).
+        let mut glacial = AmbientVfxState::from_emitters(
+            vec![
+                synthetic_emitter(
+                    "Emitter_Weather",
+                    "FX_ENV_Weather.Particles.Snow.WeatherSystem_Snow_IceP",
+                    [360.0, 0.0, 60.0],
+                    AmbientEmitterKind::Snowfall,
+                ),
+                synthetic_emitter(
+                    "Emitter_Blow",
+                    "FX_MysteryMeat.Particles.Props.Part_World_Blowing_Snow_LightBlue",
+                    [420.0, -40.0, 20.0],
+                    AmbientEmitterKind::BlowingSnow,
+                ),
+                synthetic_emitter(
+                    "Emitter_Furnace",
+                    "FX_ENV_Fire.Particles.Glacial.Part_Claptrap_Furnace_Fire",
+                    [260.0, 30.0, 25.0],
+                    AmbientEmitterKind::FireFlame,
+                ),
+            ],
+            true,
+        );
+        assert_eq!(glacial.snowfall_intensity(), DEFAULT_SNOWFALL_INTENSITY);
+        assert_eq!(glacial.weather_mode(), AmbientWeatherMode::SnowBlizzard);
+        let counts = glacial.counts();
+        assert_eq!(counts.snow, 1);
+        assert_eq!(counts.blowing_snow, 1);
+        assert_eq!(counts.fire, 1);
+        assert_eq!(counts.active_emitters(), 3);
+        assert!(glacial.summary().contains("1 snow, 1 blowing_snow, 1 fire"));
+        assert!(glacial.summary().contains("snow weather (75%"));
+
+        glacial.step(0.35);
+        let (g_alpha, g_add) = glacial.collect_quads([0.0, 0.0, 60.0]);
+        assert!(g_alpha.iter().any(|q| q.shape == AmbientQuadShape::Snowflake));
+        assert!(g_alpha.iter().any(|q| q.shape == AmbientQuadShape::SnowGust));
+        assert!(g_add.iter().any(|q| q.shape == AmbientQuadShape::FlameWisp));
+        assert!(
+            g_add.iter().all(|q| q.shape != AmbientQuadShape::DustMote),
+            "warm golden dust motes must not emit during active snow weather"
+        );
+
+        // Explicit intensity overrides and clamping (including non-finite).
+        let disabled = glacial.clone().with_snowfall_intensity(0.0);
+        assert_eq!(disabled.snowfall_intensity(), 0.0);
+        assert_eq!(disabled.weather_mode(), AmbientWeatherMode::SunlitDust);
+        let (_, disabled_add) = disabled.collect_quads([0.0, 0.0, 60.0]);
+        assert!(disabled_add.iter().any(|q| q.shape == AmbientQuadShape::DustMote));
+
+        assert_eq!(AmbientVfxState::empty().with_snowfall_intensity(1.8).snowfall_intensity(), 1.0);
+        assert_eq!(AmbientVfxState::empty().with_snowfall_intensity(-0.4).snowfall_intensity(), 0.0);
+        assert_eq!(AmbientVfxState::empty().with_snowfall_intensity(f32::NAN).snowfall_intensity(), 0.0);
+        assert_eq!(AmbientVfxState::empty().with_snowfall_intensity(f32::INFINITY).snowfall_intensity(), 0.0);
+
+        let snow_only = AmbientVfxState::empty()
+            .with_dust_motes(false)
+            .with_snowfall_intensity(0.65);
+        assert!(!snow_only.is_empty());
+        assert_eq!(snow_only.weather_mode(), AmbientWeatherMode::SnowBlizzard);
+    }
+
+    #[test]
+    fn snow_weather_respects_distance_shells_wrap_spans_bounds_and_determinism() {
+        // Toroidal wrap spans must stay >= 2 * max_dist so wrapping always happens at far_fade == 0.
+        assert!(SNOWFLAKE_BOX_XY >= 2.0 * f64::from(SNOWFLAKE_MAX_DIST));
+        assert!(SNOWFLAKE_BOX_Z >= 2.0 * f64::from(SNOWFLAKE_MAX_DIST));
+        assert!(SNOW_GUST_BOX_XY >= 2.0 * f64::from(SNOW_GUST_MAX_DIST));
+
+        // Intensity-scaled camera particle counts stay within specification.
+        assert_eq!(camera_snowflake_count(0.0), 0);
+        assert_eq!(camera_snow_gust_count(0.0), 0);
+        for intensity in [0.45_f32, 0.65, 0.75, 1.0] {
+            let flakes = camera_snowflake_count(intensity);
+            let gusts = camera_snow_gust_count(intensity);
+            assert!((SNOWFLAKE_MIN_COUNT..=SNOWFLAKE_MAX_COUNT).contains(&flakes));
+            assert!((SNOW_GUST_MIN_COUNT..=SNOW_GUST_MAX_COUNT).contains(&gusts));
+        }
+
+        // Camera-only blizzard check: deterministic, alpha-only, distance shells enforced, finite quads.
+        let mut a = AmbientVfxState::empty().with_snowfall_intensity(0.75);
+        let mut b = AmbientVfxState::empty().with_snowfall_intensity(0.75);
+        a.step(0.42);
+        b.step(0.42);
+        let (alpha_a, add_a) = a.collect_quads([120.0, -80.0, 68.0]);
+        let (alpha_b, add_b) = b.collect_quads([120.0, -80.0, 68.0]);
+        assert_eq!(alpha_a, alpha_b);
+        assert_eq!(add_a, add_b);
+        assert!(add_a.is_empty(), "camera-only snow weather emits no warm additive dust motes");
+        assert!(alpha_a.iter().any(|q| q.shape == AmbientQuadShape::Snowflake));
+        assert!(alpha_a.iter().any(|q| q.shape == AmbientQuadShape::SnowGust));
+
+        for pair in alpha_a.windows(2) {
+            assert!(pair[0].dist_sq >= pair[1].dist_sq, "alpha quads must stay sorted back-to-front");
+        }
+        for q in &alpha_a {
+            assert!(q.position.iter().all(|v| v.is_finite()));
+            assert!(q.color.iter().all(|v| v.is_finite()) && q.color[3] > 0.0 && q.color[3] <= 1.0);
+            assert!(q.half_size.is_finite() && q.half_size > 0.0);
+            let d = sqrt_f64(q.dist_sq);
+            match q.shape {
+                AmbientQuadShape::Snowflake => {
+                    assert!(
+                        d > f64::from(SNOWFLAKE_MIN_DIST) && d < f64::from(SNOWFLAKE_MAX_DIST),
+                        "camera snowflake at {d} escaped 110..1150 uu shell"
+                    );
+                }
+                AmbientQuadShape::SnowGust => {
+                    assert!(
+                        d > f64::from(SNOW_GUST_MIN_DIST) && d < f64::from(SNOW_GUST_MAX_DIST),
+                        "camera snow gust at {d} escaped 220..1400 uu shell"
+                    );
+                }
+                other => panic!("unexpected camera snow shape {other:?}"),
+            }
+        }
+
+        // Stress test: 64 mixed snow/blowing-snow/fire emitters + max blizzard intensity stays <= MAX_AMBIENT_QUADS.
+        let mut stress = Vec::new();
+        for i in 0..90 {
+            let (tpl, kind) = match i % 3 {
+                0 => ("FX_ENV_Weather.Particles.Snow.WeatherSystem_Snow_IceP", AmbientEmitterKind::Snowfall),
+                1 => ("FX_MysteryMeat.Particles.Props.Part_World_Blowing_Snow_LightBlue", AmbientEmitterKind::BlowingSnow),
+                _ => ("FX_ENV_Fire.Particles.Glacial.Part_Claptrap_Furnace_Fire", AmbientEmitterKind::FireFlame),
+            };
+            stress.push(synthetic_emitter(
+                &format!("Emitter_Stress_{i:03}"),
+                tpl,
+                [260.0 + (i as f32) * 5.0, (i as f32 % 7.0) * 15.0, 20.0],
+                kind,
+            ));
+        }
+        let mut full = AmbientVfxState::from_emitters(stress, true).with_snowfall_intensity(1.0);
+        assert_eq!(full.emitters().len(), MAX_AMBIENT_EMITTERS);
+        full.step(0.25);
+        let (alpha, add) = full.collect_quads([0.0, 0.0, 60.0]);
+        assert!(
+            alpha.len() + add.len() <= MAX_AMBIENT_QUADS,
+            "total snow/fire quads {} exceeded cap {}",
+            alpha.len() + add.len(),
+            MAX_AMBIENT_QUADS
+        );
+        for q in alpha.iter().chain(add.iter()) {
+            assert!(q.position.iter().all(|v| v.is_finite()));
+            assert!(q.color.iter().all(|v| v.is_finite()));
+            assert!(q.half_size.is_finite() && q.half_size > 0.0);
+        }
+        for pair in alpha.windows(2) {
+            assert!(pair[0].dist_sq >= pair[1].dist_sq);
+        }
     }
 
     #[test]

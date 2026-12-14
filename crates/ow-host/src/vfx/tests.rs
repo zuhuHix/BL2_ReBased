@@ -482,6 +482,219 @@ fn ambient_vfx_vertices_pack_alpha_and_additive_streams_deterministically() {
 }
 
 #[test]
+fn ambient_vfx_vertices_pack_snow_gust_and_flame_shapes_deterministically() {
+    use crate::ambient_vfx::{AmbientEmitter, AmbientEmitterKind, AmbientVfxState, MAX_AMBIENT_QUADS};
+
+    let emitters = vec![
+        AmbientEmitter {
+            level: "Glacial_P".into(),
+            path: "TheWorld.PersistentLevel.Emitter_Snow".into(),
+            template: "FX_ENV_Weather.Particles.Snow.WeatherSystem_Snow_IceP".into(),
+            kind: AmbientEmitterKind::Snowfall,
+            location: [340.0, 0.0, 60.0],
+            rotation: Rotator::default(),
+            scale: 1.0,
+            seed: 101,
+        },
+        AmbientEmitter {
+            level: "Glacial_FX".into(),
+            path: "TheWorld.PersistentLevel.Emitter_Gust".into(),
+            template: "FX_MysteryMeat.Particles.Props.Part_World_Blowing_Snow_LightBlue".into(),
+            kind: AmbientEmitterKind::BlowingSnow,
+            location: [400.0, -30.0, 20.0],
+            rotation: Rotator::default(),
+            scale: 1.0,
+            seed: 202,
+        },
+        AmbientEmitter {
+            level: "Glacial_P".into(),
+            path: "TheWorld.PersistentLevel.Emitter_Furnace".into(),
+            template: "FX_ENV_Fire.Particles.Glacial.Part_Claptrap_Furnace_Fire".into(),
+            kind: AmbientEmitterKind::FireFlame,
+            location: [260.0, 25.0, 25.0],
+            rotation: Rotator::default(),
+            scale: 1.2,
+            seed: 303,
+        },
+    ];
+    let mut ambient = AmbientVfxState::from_emitters(emitters, true);
+    ambient.step(0.40);
+
+    let (alpha_a, alpha_n_a, add_a, add_n_a) = build_ambient_vfx_vertices(
+        [0.0, 0.0, 60.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        &ambient,
+    )
+    .unwrap();
+    let (alpha_b, alpha_n_b, add_b, add_n_b) = build_ambient_vfx_vertices(
+        [0.0, 0.0, 60.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        &ambient,
+    )
+    .unwrap();
+
+    assert_eq!((alpha_n_a, add_n_a), (alpha_n_b, add_n_b));
+    assert_eq!(alpha_a, alpha_b);
+    assert_eq!(add_a, add_b);
+    assert!(alpha_n_a > 0, "expected snowflakes + snow gusts in alpha stream");
+    assert!(add_n_a > 0, "expected furnace flames + embers in additive stream");
+    assert!(alpha_n_a + add_n_a <= MAX_AMBIENT_QUADS);
+    assert_eq!(alpha_a.len(), alpha_n_a * 4 * VFX_VERTEX_BYTES);
+    assert_eq!(add_a.len(), add_n_a * 4 * VFX_VERTEX_BYTES);
+
+    let extract_shapes = |bytes: &[u8]| -> Vec<f32> {
+        let mut shapes = Vec::new();
+        for vertex in bytes.chunks_exact(VFX_VERTEX_BYTES) {
+            for fchunk in vertex.chunks_exact(4) {
+                let val = f32::from_le_bytes([fchunk[0], fchunk[1], fchunk[2], fchunk[3]]);
+                assert!(val.is_finite(), "packed ambient VFX vertex float must be finite");
+            }
+            let shape = f32::from_le_bytes([vertex[36], vertex[37], vertex[38], vertex[39]]);
+            shapes.push(shape);
+        }
+        shapes
+    };
+
+    let alpha_shapes = extract_shapes(&alpha_a);
+    let add_shapes = extract_shapes(&add_a);
+    assert!(
+        alpha_shapes.iter().any(|&s| (s - SHAPE_SNOWFLAKE).abs() < 1e-5),
+        "expected SHAPE_SNOWFLAKE in packed alpha stream"
+    );
+    assert!(
+        alpha_shapes.iter().any(|&s| (s - SHAPE_SNOW_GUST).abs() < 1e-5),
+        "expected SHAPE_SNOW_GUST in packed alpha stream"
+    );
+    assert!(
+        add_shapes.iter().any(|&s| (s - SHAPE_FLAME_WISP).abs() < 1e-5),
+        "expected SHAPE_FLAME_WISP in packed additive stream"
+    );
+    assert!(
+        add_shapes.iter().all(|&s| (s - SHAPE_DUST_MOTE).abs() > 0.1),
+        "warm sunlit dust motes must not be packed in snow weather mode"
+    );
+}
+
+#[test]
+#[ignore = "needs a GPU adapter or the software fallback"]
+fn offscreen_wgpu_vfx_renders_snow_weather_and_furnace_fire_shapes() {
+    use crate::ambient_vfx::{AmbientEmitter, AmbientEmitterKind, AmbientVfxState};
+    use crate::render::SCENE_HDR_FORMAT;
+
+    let Some((device, queue, errors)) = headless() else {
+        panic!("no adapter, not even the software fallback");
+    };
+
+    let mut hdr_renderer = VfxRenderer::new(&device, SCENE_HDR_FORMAT).unwrap();
+    let mut srgb_renderer = VfxRenderer::new(&device, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+    let camera = FlyCamera::at([0.0, 0.0, 60.0], Rotator::default());
+    let vp = camera.view_projection(64, 64).unwrap();
+    let cam_pos = [0.0, 0.0, 60.0];
+    let cam_right = [0.0, 1.0, 0.0];
+    let cam_up = [0.0, 0.0, 1.0];
+
+    let emitters = vec![
+        AmbientEmitter {
+            level: "Glacial_P".into(),
+            path: "TheWorld.PersistentLevel.Emitter_Snow".into(),
+            template: "FX_ENV_Weather.Particles.Snow.WeatherSystem_Snow_IceP".into(),
+            kind: AmbientEmitterKind::Snowfall,
+            location: [240.0, 0.0, 50.0],
+            rotation: Rotator::default(),
+            scale: 1.2,
+            seed: 11,
+        },
+        AmbientEmitter {
+            level: "Glacial_FX".into(),
+            path: "TheWorld.PersistentLevel.Emitter_Gust".into(),
+            template: "FX_MysteryMeat.Particles.Props.Part_World_Blowing_Snow_LightBlue".into(),
+            kind: AmbientEmitterKind::BlowingSnow,
+            location: [280.0, 0.0, 30.0],
+            rotation: Rotator::default(),
+            scale: 1.2,
+            seed: 22,
+        },
+        AmbientEmitter {
+            level: "Glacial_P".into(),
+            path: "TheWorld.PersistentLevel.Emitter_Furnace".into(),
+            template: "FX_ENV_Fire.Particles.Glacial.Part_Claptrap_Furnace_Fire".into(),
+            kind: AmbientEmitterKind::FireFlame,
+            location: [210.0, 0.0, 35.0],
+            rotation: Rotator::default(),
+            scale: 1.4,
+            seed: 33,
+        },
+    ];
+    let mut ambient = AmbientVfxState::from_emitters(emitters, true);
+    ambient.step(0.45);
+    let empty_combat = VfxState::new();
+
+    let hdr_staged = hdr_renderer
+        .update_with_ambient(&queue, &vp, cam_pos, cam_right, cam_up, &empty_combat, Some(&ambient))
+        .unwrap();
+    assert!(hdr_staged > 0);
+    assert!(hdr_renderer.active_ambient_alpha_quad_count() > 0);
+    assert!(hdr_renderer.active_ambient_additive_quad_count() > 0);
+
+    let srgb_staged = srgb_renderer
+        .update_with_ambient(&queue, &vp, cam_pos, cam_right, cam_up, &empty_combat, Some(&ambient))
+        .unwrap();
+    assert_eq!(srgb_staged, hdr_staged);
+
+    let depth_view = device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some("snow weather vfx depth"),
+            size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        })
+        .create_view(&Default::default());
+
+    let rgba = capture_with(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        (64, 64),
+        &mut |encoder, view| {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("snow weather vfx pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            srgb_renderer.draw(&mut pass);
+            Ok(())
+        },
+    )
+    .unwrap();
+
+    let lit_pixels = rgba.chunks_exact(4).filter(|p| p[0] > 10 || p[1] > 10 || p[2] > 10).count();
+    assert!(lit_pixels > 20, "expected visible snow/fire ambient VFX pixels, found {lit_pixels}");
+    assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+}
+
+#[test]
 #[ignore = "needs a GPU adapter or the software fallback"]
 fn offscreen_wgpu_vfx_renders_ambient_alpha_steam_and_hdr_additive_particles() {
     use crate::ambient_vfx::{AmbientEmitter, AmbientEmitterKind, AmbientVfxState};
