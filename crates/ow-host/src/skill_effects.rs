@@ -1,10 +1,12 @@
 //! Owner: lane SM2-SKILLS-LIVE-AND-POLISH (`lane/sm2-live-maya-skill-effects-and-card-polish`);
 //! extended by lane WC3-VAULT-HUNTER-PROFILES-AND-CLASS-MODIFIERS
-//! (`lane/wc3-vault-hunter-profiles-and-class-modifiers`).
-//! Data-driven live skill effect modifiers and multi-class [`VaultHunterCombatProfile`] baselines for
-//! `ow-host --play`, computed dynamically at runtime from [`MayaSkillTreeState`] / extracted skill
-//! tree stat descriptions (`SkillNodeDesc::stats_by_grade` extracted from the player's installed
-//! Borderlands 2 packages) and combined via clean-room `ow-skills` / `ow-attr` rules.
+//! (`lane/wc3-vault-hunter-profiles-and-class-modifiers`) and lane PHASE-C1
+//! (`lane/phase-c1-six-vh-action-skills`).
+//! Data-driven live skill effect modifiers, multi-class [`VaultHunterCombatProfile`] baselines, and
+//! deterministic 6-Vault-Hunter [`ActionSkillRuntime`] state machines for `ow-host --play`, computed
+//! dynamically at runtime from [`MayaSkillTreeState`] / extracted skill tree stat descriptions
+//! (`SkillNodeDesc::stats_by_grade` extracted from the player's installed Borderlands 2 packages)
+//! and combined via clean-room `ow-skills` / `ow-attr` rules.
 //!
 //! AI-assisted (Antigravity / Gemini 4 Neon).
 //!
@@ -19,28 +21,32 @@
 //!     **reciprocal** shield recharge delay reduction (`delay = base / (1 + reduction)`, verified via `1/delay` delta
 //!     ratio `2.499:1 = 5:2` across `g0 -> g2 -> g5`).
 //!   - `Fleet` (`g5`): `GroundSpeed` scales by exact `1.50x` (`440 -> 660`) ONLY when shield is depleted (`0.0`);
-//!     remains `1.0x` (`440`) at full shield.
+//!     remains `1.0x` (`440`) at full shield (enforced by [`LiveMayaSkillModifiers::active_fleet_move_bonus`]).
 //!   - `Mind's Eye` (`g0 -> g3 -> g5`): linear per-grade critical hit damage scaling (`5:3` delta ratio).
 //!   - `Accelerate` (`g5`): increases active weapon `InstantHitDamage`.
 //!   - `Foresight` (`g5`): decreases active weapon `ReloadTime` reciprocally via reload speed bonus.
 //! - **Remaining `UNVERIFIED`**: cooldown-rate scaling (`Quicken`), `Suspension` runtime Phaselock duration,
-//!   `Wreck` Phaselock-active gating, `Elated` / `Sweet Release` healing, `Helios` / `Ruin` / `Converge` host
-//!   stand-ins, all [`VaultHunterCombatProfile`] class baselines / [`ActionSkillArchetype`] parameters
-//!   (non-Siren action skill durations/cooldowns and level-1 base health across classes),
-//!   [`GenericSkillBonusSummary`] percentage folding, and `MIN_*`/`MAX_*` host guardrails remain
-//!   **UNVERIFIED** in the running game.
+//!   `Wreck` Phaselock-active gating, `Elated` / `Sweet Release` healing, `Helios` / `Ruin` / `Converge` /
+//!   `Cloud Kill` / `Chain Reaction` host stand-ins, all [`VaultHunterCombatProfile`] class baselines /
+//!   [`ActionSkillArchetype`] parameters (non-Siren action skill durations/cooldowns and level-1 base health
+//!   across classes), all 6 Vault Hunter [`ActionSkillRuntime`] state-machine timings/ranges/damages/events
+//!   (Phaselock whiff refund, Sabre Turret fire cadence & early recall refund, Gunzerking buffs/regen/DR,
+//!   Decepti0n cloak ambush scaling & shock blast, Deathtrap chase/attack & Anarchy stack hooks, Buzz Axe
+//!   Rampage melee scaling/DR/kill heal), [`GenericSkillBonusSummary`] percentage folding, and `MIN_*`/`MAX_*`
+//!   host guardrails remain **UNVERIFIED** in the running game.
 
 use std::collections::BTreeSet;
 
 use ow_assets::skill_tree::SkillStatLine;
 use ow_attr::stack::ModifierType;
+use ow_core::num::{atan2_f64, cos_f64, pow_f64, sin_f64, sqrt_f64};
 
 use crate::inventory_movie::status_tabs::MayaSkillTreeState;
 use crate::pause_movie::VaultHunterClass;
 use crate::weapon::WeaponSkillModifiers;
 
 /// Clean-room verification record cited by this module.
-pub const RECORD: &str = "crates/ow-skills/src/phaselock.rs; docs/verification/NATIVE_ATTRIBUTES.md; docs/verification/NATIVE_PROGRESSION.md; lane SM2-SKILLS-LIVE-AND-POLISH; lane WC3-VAULT-HUNTER-PROFILES-AND-CLASS-MODIFIERS";
+pub const RECORD: &str = "crates/ow-skills/src/phaselock.rs; docs/verification/NATIVE_ATTRIBUTES.md; docs/verification/NATIVE_PROGRESSION.md; lane SM2-SKILLS-LIVE-AND-POLISH; lane WC3-VAULT-HUNTER-PROFILES-AND-CLASS-MODIFIERS; lane PHASE-C1";
 
 /// Safe lower/upper bounds for sanitized skill multipliers (**UNVERIFIED** host guardrails).
 const MIN_STAT_MULTIPLIER: f32 = 0.1;
@@ -63,6 +69,113 @@ const MIN_ACTION_DURATION_SEC: f32 = MIN_PHASELOCK_DURATION_SEC;
 const MAX_ACTION_DURATION_SEC: f32 = 120.0;
 const MIN_ACTION_COOLDOWN_SEC: f32 = MIN_PHASELOCK_COOLDOWN_SEC;
 const MAX_ACTION_COOLDOWN_SEC: f32 = 300.0;
+
+// ---------------------------------------------------------------------------------------------------------------
+// Action Skill runtime & Maya combat trigger constants (ALL UNVERIFIED host stand-ins)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Maya Converge pull radius, uu (`UNVERIFIED` host stand-in).
+const CONVERGE_PULL_RADIUS_UU: f32 = 650.0;
+/// Maya Cloud Kill base corrosive DPS at level 1 (`UNVERIFIED` host stand-in).
+const CLOUD_KILL_BASE_DPS: f32 = 18.0;
+/// Maya Cloud Kill active acid cloud duration, seconds (`UNVERIFIED` host stand-in).
+const CLOUD_KILL_DURATION_SEC: f32 = 5.0;
+/// Maya Cloud Kill re-trigger cooldown, seconds (`UNVERIFIED` host stand-in).
+const CLOUD_KILL_COOLDOWN_SEC: f32 = 7.0;
+/// Maya Cloud Kill acid cloud radius, uu (`UNVERIFIED` host stand-in).
+const CLOUD_KILL_RADIUS_UU: f32 = 250.0;
+/// Maya Cloud Kill damage tick cadence, seconds (`UNVERIFIED` host stand-in).
+const CLOUD_KILL_TICK_INTERVAL_SEC: f32 = 0.5;
+/// Maya Chain Reaction ricochet chance per effective rank (`UNVERIFIED` host stand-in).
+const CHAIN_REACTION_CHANCE_PER_RANK: f32 = 0.08;
+/// Maya Chain Reaction maximum ricochet chance cap (`UNVERIFIED` host stand-in).
+const CHAIN_REACTION_MAX_CHANCE: f32 = 0.80;
+/// Maya Phaselock whiff partial cooldown when no target is in range, seconds (`UNVERIFIED` host stand-in).
+const PHASELOCK_WHIFF_COOLDOWN_SEC: f32 = 3.0;
+/// Maya Helios level-1 base fiery burst damage per rank (`UNVERIFIED` host stand-in).
+const HELIOS_BASE_BURST_DAMAGE: f32 = 45.0;
+
+/// Axton Sabre Turret forward deploy distance, uu (`UNVERIFIED` host stand-in).
+const TURRET_DEPLOY_DISTANCE_UU: f32 = 150.0;
+/// Axton Sabre Turret target acquisition range, uu (`UNVERIFIED` host stand-in).
+const TURRET_RANGE_UU: f32 = 2200.0;
+/// Axton Sabre Turret fire cadence, shots per second (`UNVERIFIED` host stand-in).
+const TURRET_FIRE_RATE_HZ: f32 = 6.0;
+/// Axton Sabre Turret level-1 base shot damage (`UNVERIFIED` host stand-in).
+const TURRET_BASE_SHOT_DAMAGE: f32 = 14.0;
+/// Axton Sabre Turret level-1 base health (`UNVERIFIED` host stand-in).
+const TURRET_BASE_HEALTH: f32 = 180.0;
+/// Maximum cooldown fraction refundable by early Sabre Turret recall (`UNVERIFIED` host stand-in).
+const TURRET_MAX_RECALL_REFUND_FRAC: f32 = 0.95;
+
+/// Salvador Gunzerking incoming damage multiplier (`0.50` = 50% damage reduction; `UNVERIFIED` host stand-in).
+const GUNZERKING_DAMAGE_TAKEN_MULT: f32 = 0.50;
+/// Salvador Gunzerking active fire-rate multiplier (`UNVERIFIED` host stand-in).
+const GUNZERKING_FIRE_RATE_MULT: f32 = 1.25;
+/// Salvador Gunzerking active gun-damage multiplier (`UNVERIFIED` host stand-in).
+const GUNZERKING_GUN_DAMAGE_MULT: f32 = 1.20;
+/// Salvador Gunzerking active reload-speed multiplier (`UNVERIFIED` host stand-in).
+const GUNZERKING_RELOAD_SPEED_MULT: f32 = 1.25;
+/// Salvador Gunzerking instant activation health restore fraction (`UNVERIFIED` host stand-in).
+const GUNZERKING_ACTIVATION_HEAL_FRAC: f32 = 0.50;
+/// Salvador Gunzerking continuous health regeneration per second (fraction of max health; `UNVERIFIED`).
+const GUNZERKING_HEALTH_REGEN_PCT_PER_SEC: f32 = 0.025;
+/// Salvador Gunzerking continuous ammo regeneration fraction per second (`UNVERIFIED`).
+const GUNZERKING_AMMO_REGEN_FRAC_PER_SEC: f32 = 0.05;
+
+/// Zer0 Decepti0n active cloak movement speed multiplier (`UNVERIFIED` host stand-in).
+const DECEPTION_MOVE_SPEED_MULT: f32 = 1.35;
+/// Zer0 Decepti0n maximum ambush gun damage multiplier at end of cloak timer (`1.0 -> 3.0x`; `UNVERIFIED`).
+const DECEPTION_MAX_GUN_MULT: f32 = 3.0;
+/// Zer0 Decepti0n maximum ambush melee damage multiplier at end of cloak timer (`1.0 -> 6.5x`; `UNVERIFIED`).
+const DECEPTION_MAX_MELEE_MULT: f32 = 6.5;
+/// Zer0 holographic decoy level-1 base health (`UNVERIFIED` host stand-in).
+const DECOY_BASE_HEALTH: f32 = 120.0;
+/// Zer0 holographic decoy shock blast radius on cloak break / expiry, uu (`UNVERIFIED` host stand-in).
+const DECOY_BLAST_RADIUS_UU: f32 = 350.0;
+/// Zer0 holographic decoy level-1 base shock blast damage (`UNVERIFIED` host stand-in).
+const DECOY_BLAST_BASE_DAMAGE: f32 = 40.0;
+
+/// Gaige Deathtrap enemy acquisition range, uu (`UNVERIFIED` host stand-in).
+const DEATHTRAP_RANGE_UU: f32 = 2500.0;
+/// Gaige Deathtrap melee engagement reach, uu (`UNVERIFIED` host stand-in).
+const DEATHTRAP_MELEE_RANGE_UU: f32 = 180.0;
+/// Gaige Deathtrap ranged shock beam reach, uu (`UNVERIFIED` host stand-in).
+const DEATHTRAP_BEAM_RANGE_UU: f32 = 1400.0;
+/// Gaige Deathtrap pursuit flight speed, uu/s (`UNVERIFIED` host stand-in).
+const DEATHTRAP_SPEED_UU_PER_SEC: f32 = 550.0;
+/// Gaige Deathtrap idle hover orbit radius around player, uu (`UNVERIFIED` host stand-in).
+const DEATHTRAP_HOVER_OFFSET_XY_UU: f32 = 120.0;
+/// Gaige Deathtrap hover height offset above player, uu (`UNVERIFIED` host stand-in).
+const DEATHTRAP_HOVER_OFFSET_Z_UU: f32 = 80.0;
+/// Gaige Deathtrap level-1 base health (`UNVERIFIED` host stand-in).
+const DEATHTRAP_BASE_HEALTH: f32 = 220.0;
+/// Gaige Deathtrap level-1 base melee slash damage (`UNVERIFIED` host stand-in).
+const DEATHTRAP_MELEE_BASE_DAMAGE: f32 = 36.0;
+/// Gaige Deathtrap level-1 base ranged beam damage (`UNVERIFIED` host stand-in).
+const DEATHTRAP_BEAM_BASE_DAMAGE: f32 = 22.0;
+/// Gaige Deathtrap melee attack cadence, seconds (`UNVERIFIED` host stand-in).
+const DEATHTRAP_MELEE_COOLDOWN_SEC: f32 = 1.0;
+/// Gaige Deathtrap ranged beam cadence, seconds (`UNVERIFIED` host stand-in).
+const DEATHTRAP_BEAM_COOLDOWN_SEC: f32 = 1.5;
+/// Gaige Anarchy stack cap (`UNVERIFIED` host stand-in).
+const MAX_ANARCHY_STACKS: u16 = 400;
+/// Gaige Anarchy additive gun damage fraction per stack (`+1.75%`; `UNVERIFIED` host stand-in).
+const ANARCHY_DAMAGE_PER_STACK: f32 = 0.0175;
+
+/// Krieg Buzz Axe Rampage melee damage multiplier (`5.0x`; `UNVERIFIED` host stand-in).
+const BUZZ_AXE_MELEE_MULT: f32 = 5.0;
+/// Krieg Buzz Axe Rampage movement speed multiplier (`UNVERIFIED` host stand-in).
+const BUZZ_AXE_MOVE_SPEED_MULT: f32 = 1.33;
+/// Krieg Buzz Axe Rampage incoming damage multiplier (`0.50` = 50% damage reduction; `UNVERIFIED`).
+const BUZZ_AXE_DAMAGE_TAKEN_MULT: f32 = 0.50;
+
+/// Host safety guardrails for Action Skill level scaling & tick loops (`UNVERIFIED`).
+const MAX_ACTION_SKILL_DAMAGE: f32 = 1_000_000.0;
+const MAX_TICK_DT_SEC: f32 = 600.0;
+const MAX_SUB_TICKS_PER_STEP: usize = 32;
+const MAX_PLAYER_LEVEL: u8 = 80;
+const LEVEL_SCALING_BASE: f64 = 1.13;
 
 /// Live aggregated Maya skill bonuses computed dynamically from [`MayaSkillTreeState`] (`stats_by_grade` +
 /// Class Mod rank bonuses; **UNVERIFIED** host gameplay projection).
@@ -115,6 +228,10 @@ pub struct LiveMayaSkillModifiers {
     pub ruin_rank: u8,
     /// Effective rank (`invested + class_mod_bonus`) of Converge (`0` if untrained).
     pub converge_rank: u8,
+    /// Effective rank (`invested + class_mod_bonus`) of Cloud Kill (`0` if untrained; `UNVERIFIED`).
+    pub cloud_kill_rank: u8,
+    /// Effective rank (`invested + class_mod_bonus`) of Chain Reaction (`0` if untrained; `UNVERIFIED`).
+    pub chain_reaction_rank: u8,
     /// Source [`MayaSkillTreeState::revision`] snapshot that produced these modifiers.
     pub revision: u64,
 }
@@ -157,6 +274,18 @@ impl LiveMayaSkillModifiers {
                 }
                 if has_keyword(&id_lower, &name_lower, "converge") {
                     out.converge_rank = out.converge_rank.saturating_add(effective_rank_u8);
+                }
+                if has_keyword(&id_lower, &name_lower, "cloudkill")
+                    || has_keyword(&id_lower, &name_lower, "cloud kill")
+                    || has_keyword(&id_lower, &name_lower, "cloud_kill")
+                {
+                    out.cloud_kill_rank = out.cloud_kill_rank.saturating_add(effective_rank_u8);
+                }
+                if has_keyword(&id_lower, &name_lower, "chainreaction")
+                    || has_keyword(&id_lower, &name_lower, "chain reaction")
+                    || has_keyword(&id_lower, &name_lower, "chain_reaction")
+                {
+                    out.chain_reaction_rank = out.chain_reaction_rank.saturating_add(effective_rank_u8);
                 }
 
                 let lines = lines_for_effective_grade(&node.stats_by_grade, effective_grade);
@@ -289,6 +418,71 @@ impl LiveMayaSkillModifiers {
     pub fn shield_recharge_rate_multiplier(&self) -> f32 {
         let bonus = sanitize_f32(self.shield_recharge_rate_bonus, 0.0);
         (1.0 + bonus).clamp(MIN_STAT_MULTIPLIER, MAX_STAT_MULTIPLIER)
+    }
+
+    /// Converge pull radius in Unreal units (`0.0` when `converge_rank == 0`, else bounded finite
+    /// radius `650.0` uu; **UNVERIFIED** host stand-in).
+    pub fn converge_pull_radius_uu(&self) -> f32 {
+        if self.converge_rank == 0 {
+            0.0
+        } else {
+            CONVERGE_PULL_RADIUS_UU
+        }
+    }
+
+    /// Level-scaled corrosive damage-per-second for Maya's Cloud Kill acid cloud (`0.0` when
+    /// `cloud_kill_rank == 0`; **UNVERIFIED** host stand-in using `1.13^(level - 1)` scaling).
+    pub fn cloud_kill_dps(&self, player_level: u8) -> f32 {
+        if self.cloud_kill_rank == 0 {
+            return 0.0;
+        }
+        let base_scaled = level_scaled_skill_damage(CLOUD_KILL_BASE_DPS, player_level);
+        let rank_mult = 1.0 + 0.25 * f32::from(self.cloud_kill_rank.saturating_sub(1));
+        let dps = base_scaled * rank_mult;
+        if dps.is_finite() {
+            dps.clamp(0.0, MAX_ACTION_SKILL_DAMAGE)
+        } else {
+            0.0
+        }
+    }
+
+    /// Probability (`0.0..=0.80`) that a bullet ricochets via Chain Reaction while Phaselock is
+    /// active (`0.0` when `!phaselock_active` or `chain_reaction_rank == 0`; **UNVERIFIED** host stand-in).
+    pub fn chain_reaction_ricochet_chance(&self, phaselock_active: bool) -> f32 {
+        if !phaselock_active || self.chain_reaction_rank == 0 {
+            return 0.0;
+        }
+        (f32::from(self.chain_reaction_rank) * CHAIN_REACTION_CHANCE_PER_RANK)
+            .clamp(0.0, CHAIN_REACTION_MAX_CHANCE)
+    }
+
+    /// Bounded finite burst health restored by Sweet Release when a Phaselocked enemy dies
+    /// (**UNVERIFIED** host stand-in; clamped to `0.0..=max_health.min(MAX_BASE_HEALTH)`).
+    pub fn sweet_release_heal_amount(&self, max_health: f32) -> f32 {
+        if !max_health.is_finite() || max_health <= 0.0 {
+            return 0.0;
+        }
+        let clamped_max = max_health.clamp(0.0, MAX_BASE_HEALTH);
+        let pct = sanitize_f32(self.phaselock_kill_heal_pct, 0.0).clamp(0.0, 2.0);
+        let heal = clamped_max * pct;
+        if heal.is_finite() {
+            heal.clamp(0.0, clamped_max)
+        } else {
+            0.0
+        }
+    }
+
+    /// Active movement speed bonus from Maya's Fleet skill.
+    ///
+    /// Matches the live-game verified `Borderlands2.exe` Fleet rule (`bl-sdk`, Maya Level 8,
+    /// `Fleet g5`: `GroundSpeed` scales `1.50x` ONLY when shield is depleted at `<= 0.0`, and stays
+    /// `1.0x` whenever shield is positive). Non-finite shield readings safely return `0.0`.
+    pub fn active_fleet_move_bonus(&self, shield_current: f32) -> f32 {
+        if shield_current.is_finite() && shield_current <= 0.0 {
+            sanitize_f32(self.move_speed_bonus, 0.0).clamp(-0.5, 2.0)
+        } else {
+            0.0
+        }
     }
 
     fn sanitize_fields(&mut self) {
@@ -939,6 +1133,1147 @@ fn classify_generic_stat_line(out: &mut GenericSkillBonusSummary, label: &str, f
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// All-6 Vault Hunter Action Skill Runtime State Machine (lane PHASE-C1; UNVERIFIED host stand-ins)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Lifecycle phase of a Vault Hunter's Action Skill (`UNVERIFIED` host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ActionSkillPhase {
+    #[default]
+    Ready,
+    Active,
+    Cooldown,
+}
+
+/// Deterministic per-tick combat and world output emitted by [`ActionSkillRuntime`] so
+/// `play/combat.rs` can apply class action-skill effects cleanly (`UNVERIFIED` host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub enum ActionSkillEffectEvent {
+    PhaselockHold {
+        target_id: Option<u32>,
+        converge_pull_radius_uu: f32,
+        ruin_slag_corrode_shock: bool,
+        helios_burst_damage: f32,
+    },
+    TurretFire {
+        origin: [f32; 3],
+        target_pos: [f32; 3],
+        damage: f32,
+    },
+    CompanionAttack {
+        companion_pos: [f32; 3],
+        target_id: u32,
+        damage: f32,
+        is_melee: bool,
+    },
+    StealthDecoyPulse {
+        decoy_pos: [f32; 3],
+        remaining_sec: f32,
+    },
+    StealthDecoyShockBlast {
+        decoy_pos: [f32; 3],
+        radius_uu: f32,
+        shock_damage: f32,
+    },
+    CloudKillTick {
+        origin: [f32; 3],
+        radius_uu: f32,
+        corrosive_damage: f32,
+    },
+    HealPlayer {
+        amount: f32,
+    },
+    AmmoRegen {
+        fraction: f32,
+    },
+    DamageReduction {
+        multiplier: f32,
+    },
+    ActionSkillStarted {
+        class: VaultHunterClass,
+        archetype: ActionSkillArchetype,
+    },
+    ActionSkillEnded {
+        class: VaultHunterClass,
+        archetype: ActionSkillArchetype,
+        refunded_cooldown_frac: f32,
+    },
+}
+
+/// Deployed world-space actor state for Axton's Sabre Turret, Zer0's Holographic Decoy, and
+/// Gaige's Deathtrap companion (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DeployedActorState {
+    pub position: [f32; 3],
+    pub yaw_rad: f32,
+    pub active: bool,
+    pub fire_cooldown_sec: f32,
+    pub health: f32,
+    pub max_health: f32,
+    pub target_id: Option<u32>,
+}
+
+/// Active Maya Cloud Kill corrosive zone triggered on gun hit (`UNVERIFIED` host stand-in;
+/// `7.0 s` re-trigger cooldown).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ActiveCloudKillZone {
+    pub origin: [f32; 3],
+    pub remaining_sec: f32,
+    pub tick_accum_sec: f32,
+    pub dps: f32,
+    pub radius_uu: f32,
+}
+
+/// Deterministic runtime state machine driving ALL 6 Borderlands 2 Vault Hunter Action Skills from
+/// [`VaultHunterCombatProfile`] (`UNVERIFIED` host stand-ins; lane PHASE-C1).
+///
+/// AI-assisted (Antigravity / Gemini 4 Neon).
+///
+/// Supports:
+/// - **Siren (`Phaselock`)**: enemy lock, `PhaselockHold` with Converge/Helios/Ruin flags, Elated
+///   regen ticks, partial whiff cooldown refund (`3.0 s`), `on_target_killed()` Sweet Release heal,
+///   Wreck weapon buffs, Fleet shield-depleted move bonus, and `ActiveCloudKillZone` gun-hit trigger.
+/// - **Commando (`DeployTurret` — Sabre Turret)**: deploys turret `150.0` uu ahead of player,
+///   acquires nearest enemy within `2200.0` uu, fires `6.0` shots/sec `TurretFire` bursts, and
+///   supports early `recall_turret()` refunding remaining active duration fraction to cooldown.
+/// - **Gunzerker (`DualWield` — Gunzerking)**: activates dual-wield stance (`is_dual_wielding()`),
+///   boosts fire rate / gun damage / reload speed, grants `50%` damage reduction, and emits
+///   continuous `HealPlayer` and `AmmoRegen` ticks while active.
+/// - **Assassin (`StealthDecoy` — Decepti0n)**: spawns holographic decoy at cast position
+///   (`is_cloaked()`), grants move speed boost and rising ambush damage (`1.0 -> 3.0x` gun /
+///   `1.0 -> 6.5x` melee as timer counts down), breaks cloak on `on_player_attack()`
+///   (`break_cloak_bonus()`) and emits decoy shock blast.
+/// - **Mechromancer (`SummonCompanion` — Deathtrap)**: summons hovering companion that orbits
+///   the player or chases nearest enemy within `2500.0` uu, emits melee/beam `CompanionAttack`
+///   cadence, and tracks Anarchy stack hook (`anarchy_stacks`, `on_reload_or_kill()`).
+/// - **Psycho (`MeleeRampage` — Buzz Axe Rampage)**: refills health on activation, enters melee
+///   rampage (`is_melee_rampage()`), grants `5.0x` melee multiplier + move speed boost + `50%`
+///   damage reduction, and refills health on `on_melee_kill()`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActionSkillRuntime {
+    profile: VaultHunterCombatProfile,
+    phase: ActionSkillPhase,
+    active_remaining_sec: f32,
+    active_duration_sec: f32,
+    cooldown_remaining_sec: f32,
+    cooldown_duration_sec: f32,
+    player_level: u8,
+    player_max_health: f32,
+    shield_current: f32,
+    deployed_actor: Option<DeployedActorState>,
+    phaselock_target_id: Option<u32>,
+    phaselock_initial_burst_emitted: bool,
+    cloak_broken: bool,
+    orbit_angle_rad: f32,
+    /// Gaige Anarchy stack count (`0..=400`, incremented on empty-clip reload or kill and cleared
+    /// on premature reload via [`Self::on_reload_or_kill`]; `UNVERIFIED` host stand-in).
+    pub anarchy_stacks: u16,
+    cloud_kill_zone: Option<ActiveCloudKillZone>,
+    cloud_kill_cooldown_sec: f32,
+    cached_maya_mods: LiveMayaSkillModifiers,
+}
+
+impl Default for ActionSkillRuntime {
+    fn default() -> Self {
+        Self::for_class(VaultHunterClass::Siren)
+    }
+}
+
+impl ActionSkillRuntime {
+    /// Creates a new `Ready` runtime for the given [`VaultHunterCombatProfile`] (`UNVERIFIED`).
+    pub fn new(profile: VaultHunterCombatProfile) -> Self {
+        let clean = sanitize_profile(profile);
+        Self {
+            profile: clean,
+            phase: ActionSkillPhase::Ready,
+            active_remaining_sec: 0.0,
+            active_duration_sec: clean.base_action_duration_sec,
+            cooldown_remaining_sec: 0.0,
+            cooldown_duration_sec: clean.base_action_cooldown_sec,
+            player_level: 1,
+            player_max_health: clean.base_max_health_lv1,
+            shield_current: 1.0,
+            deployed_actor: None,
+            phaselock_target_id: None,
+            phaselock_initial_burst_emitted: false,
+            cloak_broken: false,
+            orbit_angle_rad: 0.0,
+            anarchy_stacks: 0,
+            cloud_kill_zone: None,
+            cloud_kill_cooldown_sec: 0.0,
+            cached_maya_mods: LiveMayaSkillModifiers::default(),
+        }
+    }
+
+    /// Creates a new `Ready` runtime for the default baseline profile of `class` (`UNVERIFIED`).
+    pub fn for_class(class: VaultHunterClass) -> Self {
+        Self::new(VaultHunterCombatProfile::for_class(class))
+    }
+
+    /// Returns the active [`VaultHunterCombatProfile`].
+    pub fn profile(&self) -> VaultHunterCombatProfile {
+        self.profile
+    }
+
+    /// Returns the active [`VaultHunterClass`].
+    pub fn class(&self) -> VaultHunterClass {
+        self.profile.class
+    }
+
+    /// Returns the active [`ActionSkillArchetype`].
+    pub fn archetype(&self) -> ActionSkillArchetype {
+        self.profile.archetype
+    }
+
+    /// Updates the runtime's [`VaultHunterCombatProfile`]; switching to a different class resets
+    /// active/deployed skill state cleanly back to [`ActionSkillPhase::Ready`].
+    pub fn set_profile(&mut self, profile: VaultHunterCombatProfile) {
+        let clean = sanitize_profile(profile);
+        let class_changed = clean.class != self.profile.class;
+        self.profile = clean;
+        if class_changed {
+            self.phase = ActionSkillPhase::Ready;
+            self.active_remaining_sec = 0.0;
+            self.active_duration_sec = clean.base_action_duration_sec;
+            self.cooldown_remaining_sec = 0.0;
+            self.cooldown_duration_sec = clean.base_action_cooldown_sec;
+            self.deployed_actor = None;
+            self.phaselock_target_id = None;
+            self.phaselock_initial_burst_emitted = false;
+            self.cloak_broken = false;
+            self.anarchy_stacks = 0;
+            self.cloud_kill_zone = None;
+            self.cloud_kill_cooldown_sec = 0.0;
+        }
+    }
+
+    /// Sets the player level (`1..=80`) used for level-scaled Action Skill damage (`UNVERIFIED`).
+    pub fn set_player_level(&mut self, level: u8) {
+        self.player_level = level.clamp(1, MAX_PLAYER_LEVEL);
+    }
+
+    /// Sets the player's current maximum health used for percentage-based skill heals (`UNVERIFIED`).
+    pub fn set_player_max_health(&mut self, max_health: f32) {
+        self.player_max_health = sanitize_positive_clamped(
+            max_health,
+            self.profile.base_max_health_lv1,
+            MIN_BASE_HEALTH,
+            MAX_BASE_HEALTH,
+        );
+    }
+
+    /// Updates the player's current shield amount used for Maya's Fleet depletion check
+    /// (live-game verified: Fleet triggers ONLY when `shield_current <= 0.0`; NaN defaults to `1.0`).
+    pub fn set_shield_current(&mut self, shield_current: f32) {
+        self.shield_current = if shield_current.is_finite() {
+            shield_current.max(0.0)
+        } else {
+            1.0
+        };
+    }
+
+    /// Caches the latest [`LiveMayaSkillModifiers`] snapshot for weapon/movement multiplier queries.
+    pub fn set_maya_modifiers(&mut self, mut mods: LiveMayaSkillModifiers) {
+        mods.sanitize_fields();
+        self.cached_maya_mods = mods;
+    }
+
+    /// Current lifecycle phase of the Action Skill.
+    pub fn phase(&self) -> ActionSkillPhase {
+        self.phase
+    }
+
+    /// Remaining cooldown seconds (`0.0` unless [`ActionSkillPhase::Cooldown`]).
+    pub fn cooldown_remaining_sec(&self) -> f32 {
+        if self.phase == ActionSkillPhase::Cooldown {
+            sanitize_f32(self.cooldown_remaining_sec, 0.0).max(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Remaining active seconds (`0.0` unless [`ActionSkillPhase::Active`]).
+    pub fn active_remaining_sec(&self) -> f32 {
+        if self.phase == ActionSkillPhase::Active {
+            sanitize_f32(self.active_remaining_sec, 0.0).max(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Cooldown progress fraction: `0.0` when ready (or active), `1.0` at full cooldown.
+    pub fn cooldown_fraction(&self) -> f32 {
+        if self.phase != ActionSkillPhase::Cooldown || self.cooldown_duration_sec <= 0.0 {
+            return 0.0;
+        }
+        let frac = self.cooldown_remaining_sec / self.cooldown_duration_sec;
+        sanitize_f32(frac, 0.0).clamp(0.0, 1.0)
+    }
+
+    /// Active duration remaining fraction: `1.0` just started, `0.0` ended or inactive.
+    pub fn active_fraction(&self) -> f32 {
+        if self.phase != ActionSkillPhase::Active || self.active_duration_sec <= 0.0 {
+            return 0.0;
+        }
+        let frac = self.active_remaining_sec / self.active_duration_sec;
+        sanitize_f32(frac, 0.0).clamp(0.0, 1.0)
+    }
+
+    /// Returns the currently deployed world actor (Sabre Turret, Holographic Decoy, or Deathtrap),
+    /// if active.
+    pub fn deployed_actor(&self) -> Option<&DeployedActorState> {
+        self.deployed_actor.as_ref().filter(|actor| actor.active)
+    }
+
+    /// Returns the currently Phaselocked enemy ID, if Siren's Phaselock is active.
+    pub fn phaselock_target_id(&self) -> Option<u32> {
+        if self.phase == ActionSkillPhase::Active
+            && self.profile.archetype == ActionSkillArchetype::Phaselock
+        {
+            self.phaselock_target_id
+        } else {
+            None
+        }
+    }
+
+    /// Returns the active Cloud Kill zone, if any.
+    pub fn active_cloud_kill_zone(&self) -> Option<&ActiveCloudKillZone> {
+        self.cloud_kill_zone.as_ref()
+    }
+
+    /// Remaining cooldown seconds before Maya's Cloud Kill can re-trigger (`0.0` when ready).
+    pub fn cloud_kill_cooldown_sec(&self) -> f32 {
+        sanitize_f32(self.cloud_kill_cooldown_sec, 0.0).max(0.0)
+    }
+
+    /// True while Salvador's Gunzerking dual-wield stance is active (`UNVERIFIED`).
+    pub fn is_dual_wielding(&self) -> bool {
+        self.phase == ActionSkillPhase::Active
+            && self.profile.archetype == ActionSkillArchetype::DualWield
+    }
+
+    /// True while Zer0's Decepti0n stealth cloak is active and unbroken (`UNVERIFIED`).
+    pub fn is_cloaked(&self) -> bool {
+        self.phase == ActionSkillPhase::Active
+            && self.profile.archetype == ActionSkillArchetype::StealthDecoy
+            && !self.cloak_broken
+    }
+
+    /// True while Krieg's Buzz Axe Rampage melee stance is active (`UNVERIFIED`).
+    pub fn is_melee_rampage(&self) -> bool {
+        self.phase == ActionSkillPhase::Active
+            && self.profile.archetype == ActionSkillArchetype::MeleeRampage
+    }
+
+    /// Returns the current Decepti0n ambush `(gun_damage_mult, melee_damage_mult)` earned as the
+    /// stealth timer counts down (`1.0 -> 3.0x` gun / `1.0 -> 6.5x` melee; `(1.0, 1.0)` when not
+    /// cloaked; `UNVERIFIED` host stand-in).
+    pub fn break_cloak_bonus(&self) -> (f32, f32) {
+        if !self.is_cloaked() {
+            return (1.0, 1.0);
+        }
+        let elapsed_frac = (1.0 - self.active_fraction()).clamp(0.0, 1.0);
+        let gun_mult = 1.0 + elapsed_frac * (DECEPTION_MAX_GUN_MULT - 1.0);
+        let melee_mult = 1.0 + elapsed_frac * (DECEPTION_MAX_MELEE_MULT - 1.0);
+        (
+            gun_mult.clamp(1.0, DECEPTION_MAX_GUN_MULT),
+            melee_mult.clamp(1.0, DECEPTION_MAX_MELEE_MULT),
+        )
+    }
+
+    /// Combines class baseline weapon scales, Maya's live skill modifiers (including Phaselock-gated
+    /// Wreck), active Action Skill buffs (Gunzerking, Decepti0n), and Gaige Anarchy stacks into
+    /// sanitized [`WeaponSkillModifiers`] (`UNVERIFIED` host stand-in).
+    pub fn live_weapon_multipliers(&self) -> WeaponSkillModifiers {
+        let mut out = if self.profile.class == VaultHunterClass::Siren {
+            let phaselock_active = self.phase == ActionSkillPhase::Active
+                && self.profile.archetype == ActionSkillArchetype::Phaselock;
+            self.cached_maya_mods.to_weapon_modifiers(phaselock_active)
+        } else {
+            WeaponSkillModifiers {
+                gun_damage_mult: sanitize_scale(self.profile.weapon_damage_scale),
+                elemental_chance_mult: sanitize_scale(self.profile.elemental_chance_scale),
+                ..WeaponSkillModifiers::default()
+            }
+        };
+
+        if self.is_dual_wielding() {
+            out.gun_damage_mult *= GUNZERKING_GUN_DAMAGE_MULT;
+            out.fire_rate_mult *= GUNZERKING_FIRE_RATE_MULT;
+            out.reload_speed_mult *= GUNZERKING_RELOAD_SPEED_MULT;
+        }
+
+        if self.is_cloaked() {
+            let (gun_mult, _) = self.break_cloak_bonus();
+            out.gun_damage_mult *= gun_mult;
+        }
+
+        if self.profile.class == VaultHunterClass::Mechromancer && self.anarchy_stacks > 0 {
+            let anarchy_mult = 1.0 + f32::from(self.anarchy_stacks.min(MAX_ANARCHY_STACKS)) * ANARCHY_DAMAGE_PER_STACK;
+            out.gun_damage_mult *= anarchy_mult;
+        }
+
+        out.sanitized()
+    }
+
+    /// Current live melee damage multiplier combining profile baseline with Decepti0n ambush
+    /// (`1.0 -> 6.5x`) and Buzz Axe Rampage (`5.0x`) (`UNVERIFIED` host stand-in).
+    pub fn live_melee_multiplier(&self) -> f32 {
+        let mut mult = sanitize_scale(self.profile.melee_damage_scale);
+        if self.is_cloaked() {
+            let (_, melee_mult) = self.break_cloak_bonus();
+            mult *= melee_mult;
+        }
+        if self.is_melee_rampage() {
+            mult *= BUZZ_AXE_MELEE_MULT;
+        }
+        sanitize_f32(mult, 1.0).clamp(MIN_STAT_MULTIPLIER, MAX_STAT_MULTIPLIER)
+    }
+
+    /// Current live movement speed multiplier combining profile baseline, Decepti0n cloak boost,
+    /// Buzz Axe Rampage boost (`UNVERIFIED`), and Maya's shield-depleted Fleet rule (live-game verified).
+    pub fn live_move_speed_multiplier(&self) -> f32 {
+        let mut mult = sanitize_scale(self.profile.move_speed_scale);
+        if self.profile.class == VaultHunterClass::Siren {
+            let fleet_bonus = self.cached_maya_mods.active_fleet_move_bonus(self.shield_current);
+            mult *= 1.0 + fleet_bonus;
+        }
+        if self.is_cloaked() {
+            mult *= DECEPTION_MOVE_SPEED_MULT;
+        }
+        if self.is_melee_rampage() {
+            mult *= BUZZ_AXE_MOVE_SPEED_MULT;
+        }
+        sanitize_f32(mult, 1.0).clamp(MIN_STAT_MULTIPLIER, MAX_STAT_MULTIPLIER)
+    }
+
+    /// Activates the Vault Hunter's Action Skill if [`ActionSkillPhase::Ready`], returning initial
+    /// combat/world [`ActionSkillEffectEvent`]s (`UNVERIFIED` host stand-in).
+    pub fn activate(
+        &mut self,
+        player_pos: [f32; 3],
+        player_forward: [f32; 3],
+        enemies: &[(u32, [f32; 3], bool)],
+        maya_mods: Option<&LiveMayaSkillModifiers>,
+    ) -> Vec<ActionSkillEffectEvent> {
+        if self.phase != ActionSkillPhase::Ready {
+            return Vec::new();
+        }
+        if let Some(m) = maya_mods {
+            self.set_maya_modifiers(*m);
+        }
+
+        let pos = sanitize_pos(player_pos);
+        let (fwd, yaw_rad) = horizontal_forward_and_yaw(player_forward);
+        let class = self.profile.class;
+        let archetype = self.profile.archetype;
+
+        let (duration, cooldown) = if archetype == ActionSkillArchetype::Phaselock {
+            let mods = self.cached_maya_mods;
+            (
+                mods.phaselock_duration(self.profile.base_action_duration_sec),
+                mods.phaselock_cooldown(self.profile.base_action_cooldown_sec),
+            )
+        } else {
+            let baseline = VaultHunterCombatProfile::for_class(class);
+            (
+                sanitize_positive_clamped(
+                    self.profile.base_action_duration_sec,
+                    baseline.base_action_duration_sec,
+                    MIN_ACTION_DURATION_SEC,
+                    MAX_ACTION_DURATION_SEC,
+                ),
+                sanitize_positive_clamped(
+                    self.profile.base_action_cooldown_sec,
+                    baseline.base_action_cooldown_sec,
+                    MIN_ACTION_COOLDOWN_SEC,
+                    MAX_ACTION_COOLDOWN_SEC,
+                ),
+            )
+        };
+
+        let mut events = Vec::new();
+
+        match archetype {
+            ActionSkillArchetype::Phaselock => {
+                if let Some((target_id, _, _)) =
+                    find_nearest_alive_enemy(pos, crate::loadout::PHASELOCK_RANGE_UU, enemies)
+                {
+                    self.phase = ActionSkillPhase::Active;
+                    self.active_duration_sec = duration;
+                    self.active_remaining_sec = duration;
+                    self.cooldown_duration_sec = cooldown;
+                    self.cooldown_remaining_sec = 0.0;
+                    self.phaselock_target_id = Some(target_id);
+                    self.phaselock_initial_burst_emitted = true;
+
+                    events.push(ActionSkillEffectEvent::ActionSkillStarted { class, archetype });
+                    let mods = self.cached_maya_mods;
+                    let helios_burst = if mods.helios_rank > 0 {
+                        (level_scaled_skill_damage(HELIOS_BASE_BURST_DAMAGE, self.player_level)
+                            * f32::from(mods.helios_rank))
+                        .clamp(0.0, MAX_ACTION_SKILL_DAMAGE)
+                    } else {
+                        0.0
+                    };
+                    events.push(ActionSkillEffectEvent::PhaselockHold {
+                        target_id: Some(target_id),
+                        converge_pull_radius_uu: mods.converge_pull_radius_uu(),
+                        ruin_slag_corrode_shock: mods.ruin_rank > 0,
+                        helios_burst_damage: helios_burst,
+                    });
+                } else {
+                    // Whiff: no alive target in range -> short partial cooldown refund (UNVERIFIED).
+                    let whiff_cd = PHASELOCK_WHIFF_COOLDOWN_SEC.min(cooldown);
+                    let refunded_frac = ((cooldown - whiff_cd) / cooldown).clamp(0.0, 1.0);
+                    self.phase = ActionSkillPhase::Cooldown;
+                    self.active_duration_sec = duration;
+                    self.active_remaining_sec = 0.0;
+                    self.cooldown_duration_sec = cooldown;
+                    self.cooldown_remaining_sec = whiff_cd;
+                    self.phaselock_target_id = None;
+                    self.phaselock_initial_burst_emitted = false;
+
+                    events.push(ActionSkillEffectEvent::ActionSkillStarted { class, archetype });
+                    events.push(ActionSkillEffectEvent::ActionSkillEnded {
+                        class,
+                        archetype,
+                        refunded_cooldown_frac: refunded_frac,
+                    });
+                }
+            }
+            ActionSkillArchetype::DeployTurret => {
+                let turret_pos = [
+                    pos[0] + fwd[0] * TURRET_DEPLOY_DISTANCE_UU,
+                    pos[1] + fwd[1] * TURRET_DEPLOY_DISTANCE_UU,
+                    pos[2],
+                ];
+                let turret_hp = level_scaled_skill_damage(TURRET_BASE_HEALTH, self.player_level);
+                self.phase = ActionSkillPhase::Active;
+                self.active_duration_sec = duration;
+                self.active_remaining_sec = duration;
+                self.cooldown_duration_sec = cooldown;
+                self.cooldown_remaining_sec = 0.0;
+                self.deployed_actor = Some(DeployedActorState {
+                    position: turret_pos,
+                    yaw_rad,
+                    active: true,
+                    fire_cooldown_sec: 0.0,
+                    health: turret_hp,
+                    max_health: turret_hp,
+                    target_id: None,
+                });
+                events.push(ActionSkillEffectEvent::ActionSkillStarted { class, archetype });
+            }
+            ActionSkillArchetype::DualWield => {
+                self.phase = ActionSkillPhase::Active;
+                self.active_duration_sec = duration;
+                self.active_remaining_sec = duration;
+                self.cooldown_duration_sec = cooldown;
+                self.cooldown_remaining_sec = 0.0;
+                events.push(ActionSkillEffectEvent::ActionSkillStarted { class, archetype });
+                events.push(ActionSkillEffectEvent::DamageReduction {
+                    multiplier: GUNZERKING_DAMAGE_TAKEN_MULT,
+                });
+                let heal = (self.player_max_health * GUNZERKING_ACTIVATION_HEAL_FRAC)
+                    .clamp(0.0, MAX_BASE_HEALTH);
+                if heal > 0.0 {
+                    events.push(ActionSkillEffectEvent::HealPlayer { amount: heal });
+                }
+            }
+            ActionSkillArchetype::StealthDecoy => {
+                let decoy_hp = level_scaled_skill_damage(DECOY_BASE_HEALTH, self.player_level);
+                self.phase = ActionSkillPhase::Active;
+                self.active_duration_sec = duration;
+                self.active_remaining_sec = duration;
+                self.cooldown_duration_sec = cooldown;
+                self.cooldown_remaining_sec = 0.0;
+                self.cloak_broken = false;
+                self.deployed_actor = Some(DeployedActorState {
+                    position: pos,
+                    yaw_rad,
+                    active: true,
+                    fire_cooldown_sec: 0.0,
+                    health: decoy_hp,
+                    max_health: decoy_hp,
+                    target_id: None,
+                });
+                events.push(ActionSkillEffectEvent::ActionSkillStarted { class, archetype });
+                events.push(ActionSkillEffectEvent::StealthDecoyPulse {
+                    decoy_pos: pos,
+                    remaining_sec: duration,
+                });
+            }
+            ActionSkillArchetype::SummonCompanion => {
+                let comp_pos = [
+                    pos[0] + fwd[0] * DEATHTRAP_HOVER_OFFSET_XY_UU,
+                    pos[1] + fwd[1] * DEATHTRAP_HOVER_OFFSET_XY_UU,
+                    pos[2] + DEATHTRAP_HOVER_OFFSET_Z_UU,
+                ];
+                let comp_hp = level_scaled_skill_damage(DEATHTRAP_BASE_HEALTH, self.player_level);
+                self.phase = ActionSkillPhase::Active;
+                self.active_duration_sec = duration;
+                self.active_remaining_sec = duration;
+                self.cooldown_duration_sec = cooldown;
+                self.cooldown_remaining_sec = 0.0;
+                self.orbit_angle_rad = yaw_rad;
+                self.deployed_actor = Some(DeployedActorState {
+                    position: comp_pos,
+                    yaw_rad,
+                    active: true,
+                    fire_cooldown_sec: 0.0,
+                    health: comp_hp,
+                    max_health: comp_hp,
+                    target_id: None,
+                });
+                events.push(ActionSkillEffectEvent::ActionSkillStarted { class, archetype });
+            }
+            ActionSkillArchetype::MeleeRampage => {
+                self.phase = ActionSkillPhase::Active;
+                self.active_duration_sec = duration;
+                self.active_remaining_sec = duration;
+                self.cooldown_duration_sec = cooldown;
+                self.cooldown_remaining_sec = 0.0;
+                events.push(ActionSkillEffectEvent::ActionSkillStarted { class, archetype });
+                events.push(ActionSkillEffectEvent::HealPlayer {
+                    amount: self.player_max_health,
+                });
+                events.push(ActionSkillEffectEvent::DamageReduction {
+                    multiplier: BUZZ_AXE_DAMAGE_TAKEN_MULT,
+                });
+            }
+        }
+
+        events
+    }
+
+    /// Triggers Maya's Cloud Kill corrosive acid zone on a gun hit when `mods.cloud_kill_rank > 0`
+    /// and the `7.0 s` Cloud Kill cooldown is ready (`UNVERIFIED` host stand-in).
+    pub fn trigger_cloud_kill(
+        &mut self,
+        impact_pos: [f32; 3],
+        mods: &LiveMayaSkillModifiers,
+        player_level: u8,
+    ) -> bool {
+        if mods.cloud_kill_rank == 0 || self.cloud_kill_cooldown_sec > 0.0 || !is_finite_pos(impact_pos) {
+            return false;
+        }
+        let dps = mods.cloud_kill_dps(player_level);
+        if !dps.is_finite() || dps <= 0.0 {
+            return false;
+        }
+        self.cloud_kill_zone = Some(ActiveCloudKillZone {
+            origin: impact_pos,
+            remaining_sec: CLOUD_KILL_DURATION_SEC,
+            tick_accum_sec: 0.0,
+            dps,
+            radius_uu: CLOUD_KILL_RADIUS_UU,
+        });
+        self.cloud_kill_cooldown_sec = CLOUD_KILL_COOLDOWN_SEC;
+        true
+    }
+
+    /// Called when Maya's Phaselocked target is killed: triggers Sweet Release burst healing (if
+    /// invested) and transitions Phaselock into cooldown (`UNVERIFIED` host stand-in).
+    pub fn on_target_killed(
+        &mut self,
+        maya_mods: Option<&LiveMayaSkillModifiers>,
+    ) -> Vec<ActionSkillEffectEvent> {
+        if let Some(m) = maya_mods {
+            self.set_maya_modifiers(*m);
+        }
+        if self.phase != ActionSkillPhase::Active
+            || self.profile.archetype != ActionSkillArchetype::Phaselock
+        {
+            return Vec::new();
+        }
+        let mut events = Vec::new();
+        let heal = self
+            .cached_maya_mods
+            .sweet_release_heal_amount(self.player_max_health);
+        if heal > 0.0 {
+            events.push(ActionSkillEffectEvent::HealPlayer { amount: heal });
+        }
+        self.enter_cooldown(0.0, &mut events);
+        events
+    }
+
+    /// Early recall for Axton's Sabre Turret (`DeployTurret`): despawns the turret and refunds the
+    /// remaining active duration fraction (clamped to `<= 0.95`) to the cooldown (`UNVERIFIED`).
+    pub fn recall_turret(&mut self) -> Vec<ActionSkillEffectEvent> {
+        if self.phase != ActionSkillPhase::Active
+            || self.profile.archetype != ActionSkillArchetype::DeployTurret
+        {
+            return Vec::new();
+        }
+        let refunded_frac = self.active_fraction().clamp(0.0, TURRET_MAX_RECALL_REFUND_FRAC);
+        let mut events = Vec::new();
+        self.enter_cooldown(refunded_frac, &mut events);
+        events
+    }
+
+    /// Called when Zer0 fires a weapon or performs a melee strike during Decepti0n: breaks cloak,
+    /// triggers the holographic decoy's shock blast, and enters cooldown (`UNVERIFIED`).
+    ///
+    /// Call [`Self::break_cloak_bonus`] immediately before calling this method to read the ambush
+    /// `(gun_mult, melee_mult)` earned for the breaking attack.
+    pub fn on_player_attack(&mut self) -> Vec<ActionSkillEffectEvent> {
+        if !self.is_cloaked() {
+            return Vec::new();
+        }
+        self.cloak_broken = true;
+        let decoy_pos = self
+            .deployed_actor
+            .as_ref()
+            .map(|a| a.position)
+            .unwrap_or([0.0; 3]);
+        let shock_damage = level_scaled_skill_damage(DECOY_BLAST_BASE_DAMAGE, self.player_level);
+        let mut events = vec![ActionSkillEffectEvent::StealthDecoyShockBlast {
+            decoy_pos,
+            radius_uu: DECOY_BLAST_RADIUS_UU,
+            shock_damage,
+        }];
+        self.enter_cooldown(0.0, &mut events);
+        events
+    }
+
+    /// Gaige Anarchy stack hook: increments `anarchy_stacks` (capped at `400`) on an empty-clip
+    /// reload or kill (`premature_reload == false`), or clears stacks on a premature reload
+    /// (`premature_reload == true`) (`UNVERIFIED` host stand-in).
+    pub fn on_reload_or_kill(&mut self, premature_reload: bool) -> u16 {
+        if self.profile.class != VaultHunterClass::Mechromancer {
+            return self.anarchy_stacks;
+        }
+        if premature_reload {
+            self.anarchy_stacks = 0;
+        } else {
+            self.anarchy_stacks = self.anarchy_stacks.saturating_add(1).min(MAX_ANARCHY_STACKS);
+        }
+        self.anarchy_stacks
+    }
+
+    /// Krieg Buzz Axe Rampage kill hook: refills the player's health upon scoring a melee kill
+    /// while Buzz Axe Rampage is active (`UNVERIFIED` host stand-in).
+    pub fn on_melee_kill(&mut self) -> Vec<ActionSkillEffectEvent> {
+        if !self.is_melee_rampage() {
+            return Vec::new();
+        }
+        vec![ActionSkillEffectEvent::HealPlayer {
+            amount: self.player_max_health,
+        }]
+    }
+
+    /// Advances the Action Skill runtime by `dt_sec`, stepping active class mechanics, deployed
+    /// actors, Cloud Kill corrosive ticks, and cooldown recovery (`UNVERIFIED` host stand-in).
+    ///
+    /// Hardened against `NaN`, infinite, zero, and negative `dt_sec` as well as non-finite
+    /// positions.
+    pub fn tick(
+        &mut self,
+        dt_sec: f32,
+        player_pos: [f32; 3],
+        enemies: &[(u32, [f32; 3], bool)],
+        maya_mods: Option<&LiveMayaSkillModifiers>,
+    ) -> Vec<ActionSkillEffectEvent> {
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return Vec::new();
+        }
+        let dt = dt_sec.clamp(0.0, MAX_TICK_DT_SEC);
+        let pos = sanitize_pos(player_pos);
+        if let Some(m) = maya_mods {
+            self.set_maya_modifiers(*m);
+        }
+
+        let mut events = Vec::new();
+
+        // 1. Step Maya's Cloud Kill cooldown and active corrosive zone in any phase.
+        self.cloud_kill_cooldown_sec = (self.cloud_kill_cooldown_sec - dt).max(0.0);
+        if let Some(zone) = self.cloud_kill_zone.as_mut() {
+            let zone_dt = dt.min(zone.remaining_sec.max(0.0));
+            zone.remaining_sec = (zone.remaining_sec - dt).max(0.0);
+            zone.tick_accum_sec += zone_dt;
+            let mut sub_ticks = 0usize;
+            while zone.tick_accum_sec >= CLOUD_KILL_TICK_INTERVAL_SEC
+                && sub_ticks < MAX_SUB_TICKS_PER_STEP
+            {
+                zone.tick_accum_sec -= CLOUD_KILL_TICK_INTERVAL_SEC;
+                sub_ticks += 1;
+                let dmg = (zone.dps * CLOUD_KILL_TICK_INTERVAL_SEC)
+                    .clamp(0.0, MAX_ACTION_SKILL_DAMAGE);
+                if dmg > 0.0 {
+                    events.push(ActionSkillEffectEvent::CloudKillTick {
+                        origin: zone.origin,
+                        radius_uu: zone.radius_uu,
+                        corrosive_damage: dmg,
+                    });
+                }
+            }
+            if zone.remaining_sec <= 0.0 {
+                self.cloud_kill_zone = None;
+            }
+        }
+
+        // 2. Step main Action Skill lifecycle phase.
+        match self.phase {
+            ActionSkillPhase::Ready => {}
+            ActionSkillPhase::Cooldown => {
+                self.cooldown_remaining_sec = (self.cooldown_remaining_sec - dt).max(0.0);
+                if self.cooldown_remaining_sec <= 0.0 {
+                    self.cooldown_remaining_sec = 0.0;
+                    self.phase = ActionSkillPhase::Ready;
+                }
+            }
+            ActionSkillPhase::Active => {
+                let active_dt = dt.min(self.active_remaining_sec.max(0.0));
+                self.active_remaining_sec = (self.active_remaining_sec - dt).max(0.0);
+
+                match self.profile.archetype {
+                    ActionSkillArchetype::Phaselock => {
+                        let mods = self.cached_maya_mods;
+                        let helios_burst = if !self.phaselock_initial_burst_emitted && mods.helios_rank > 0 {
+                            self.phaselock_initial_burst_emitted = true;
+                            (level_scaled_skill_damage(HELIOS_BASE_BURST_DAMAGE, self.player_level)
+                                * f32::from(mods.helios_rank))
+                            .clamp(0.0, MAX_ACTION_SKILL_DAMAGE)
+                        } else {
+                            0.0
+                        };
+                        events.push(ActionSkillEffectEvent::PhaselockHold {
+                            target_id: self.phaselock_target_id,
+                            converge_pull_radius_uu: mods.converge_pull_radius_uu(),
+                            ruin_slag_corrode_shock: mods.ruin_rank > 0,
+                            helios_burst_damage: helios_burst,
+                        });
+                        if mods.phaselock_health_regen_pct > 0.0 && active_dt > 0.0 {
+                            let heal = (self.player_max_health
+                                * mods.phaselock_health_regen_pct
+                                * active_dt)
+                                .clamp(0.0, MAX_BASE_HEALTH);
+                            if heal > 0.0 {
+                                events.push(ActionSkillEffectEvent::HealPlayer { amount: heal });
+                            }
+                        }
+                    }
+                    ActionSkillArchetype::DeployTurret => {
+                        let shot_damage =
+                            level_scaled_skill_damage(TURRET_BASE_SHOT_DAMAGE, self.player_level);
+                        let fire_interval = 1.0 / TURRET_FIRE_RATE_HZ;
+                        if let Some(turret) = self.deployed_actor.as_mut()
+                            && turret.active
+                        {
+                            if let Some((tid, tpos, _)) =
+                                find_nearest_alive_enemy(turret.position, TURRET_RANGE_UU, enemies)
+                            {
+                                turret.target_id = Some(tid);
+                                let dx = f64::from(tpos[0] - turret.position[0]);
+                                let dy = f64::from(tpos[1] - turret.position[1]);
+                                if dx * dx + dy * dy > 1e-9 {
+                                    turret.yaw_rad = atan2_f64(dy, dx) as f32;
+                                }
+                                turret.fire_cooldown_sec -= active_dt;
+                                let mut shots = 0usize;
+                                while turret.fire_cooldown_sec <= 0.0
+                                    && shots < MAX_SUB_TICKS_PER_STEP
+                                {
+                                    turret.fire_cooldown_sec += fire_interval;
+                                    shots += 1;
+                                    events.push(ActionSkillEffectEvent::TurretFire {
+                                        origin: turret.position,
+                                        target_pos: tpos,
+                                        damage: shot_damage,
+                                    });
+                                }
+                            } else {
+                                turret.target_id = None;
+                                turret.fire_cooldown_sec = (turret.fire_cooldown_sec - active_dt).max(0.0);
+                            }
+                        }
+                    }
+                    ActionSkillArchetype::DualWield => {
+                        events.push(ActionSkillEffectEvent::DamageReduction {
+                            multiplier: GUNZERKING_DAMAGE_TAKEN_MULT,
+                        });
+                        if active_dt > 0.0 {
+                            let heal = (self.player_max_health
+                                * GUNZERKING_HEALTH_REGEN_PCT_PER_SEC
+                                * active_dt)
+                                .clamp(0.0, MAX_BASE_HEALTH);
+                            if heal > 0.0 {
+                                events.push(ActionSkillEffectEvent::HealPlayer { amount: heal });
+                            }
+                            let ammo_frac =
+                                (GUNZERKING_AMMO_REGEN_FRAC_PER_SEC * active_dt).clamp(0.0, 1.0);
+                            if ammo_frac > 0.0 {
+                                events.push(ActionSkillEffectEvent::AmmoRegen {
+                                    fraction: ammo_frac,
+                                });
+                            }
+                        }
+                    }
+                    ActionSkillArchetype::StealthDecoy => {
+                        if let Some(decoy) = self.deployed_actor.as_ref()
+                            && decoy.active
+                        {
+                            events.push(ActionSkillEffectEvent::StealthDecoyPulse {
+                                decoy_pos: decoy.position,
+                                remaining_sec: self.active_remaining_sec,
+                            });
+                        }
+                    }
+                    ActionSkillArchetype::SummonCompanion => {
+                        let melee_dmg =
+                            level_scaled_skill_damage(DEATHTRAP_MELEE_BASE_DAMAGE, self.player_level);
+                        let beam_dmg =
+                            level_scaled_skill_damage(DEATHTRAP_BEAM_BASE_DAMAGE, self.player_level);
+                        if let Some(comp) = self.deployed_actor.as_mut()
+                            && comp.active
+                        {
+                            let target = find_nearest_alive_enemy(
+                                comp.position,
+                                DEATHTRAP_RANGE_UU,
+                                enemies,
+                            )
+                            .or_else(|| find_nearest_alive_enemy(pos, DEATHTRAP_RANGE_UU, enemies));
+
+                            if let Some((tid, tpos, _)) = target {
+                                comp.target_id = Some(tid);
+                                let dx = f64::from(tpos[0] - comp.position[0]);
+                                let dy = f64::from(tpos[1] - comp.position[1]);
+                                let dz = f64::from(tpos[2] - comp.position[2]);
+                                let dist = sqrt_f64(dx * dx + dy * dy + dz * dz) as f32;
+                                if dx * dx + dy * dy > 1e-9 {
+                                    comp.yaw_rad = atan2_f64(dy, dx) as f32;
+                                }
+                                if dist > DEATHTRAP_MELEE_RANGE_UU && dist.is_finite() && dist > 1e-4 {
+                                    let step = (DEATHTRAP_SPEED_UU_PER_SEC * active_dt)
+                                        .min(dist - DEATHTRAP_MELEE_RANGE_UU * 0.85)
+                                        .max(0.0);
+                                    let inv = step / dist;
+                                    comp.position[0] += (tpos[0] - comp.position[0]) * inv;
+                                    comp.position[1] += (tpos[1] - comp.position[1]) * inv;
+                                    comp.position[2] += (tpos[2] - comp.position[2]) * inv;
+                                }
+                                let post_dist = distance_3d(comp.position, tpos);
+                                comp.fire_cooldown_sec -= active_dt;
+                                if comp.fire_cooldown_sec <= 0.0 {
+                                    if post_dist <= DEATHTRAP_MELEE_RANGE_UU {
+                                        comp.fire_cooldown_sec = DEATHTRAP_MELEE_COOLDOWN_SEC;
+                                        events.push(ActionSkillEffectEvent::CompanionAttack {
+                                            companion_pos: comp.position,
+                                            target_id: tid,
+                                            damage: melee_dmg,
+                                            is_melee: true,
+                                        });
+                                    } else if post_dist <= DEATHTRAP_BEAM_RANGE_UU {
+                                        comp.fire_cooldown_sec = DEATHTRAP_BEAM_COOLDOWN_SEC;
+                                        events.push(ActionSkillEffectEvent::CompanionAttack {
+                                            companion_pos: comp.position,
+                                            target_id: tid,
+                                            damage: beam_dmg,
+                                            is_melee: false,
+                                        });
+                                    } else {
+                                        comp.fire_cooldown_sec = 0.0;
+                                    }
+                                }
+                            } else {
+                                comp.target_id = None;
+                                comp.fire_cooldown_sec = (comp.fire_cooldown_sec - active_dt).max(0.0);
+                                self.orbit_angle_rad += active_dt * 1.25;
+                                let desired = [
+                                    pos[0]
+                                        + DEATHTRAP_HOVER_OFFSET_XY_UU
+                                            * (cos_f64(f64::from(self.orbit_angle_rad)) as f32),
+                                    pos[1]
+                                        + DEATHTRAP_HOVER_OFFSET_XY_UU
+                                            * (sin_f64(f64::from(self.orbit_angle_rad)) as f32),
+                                    pos[2] + DEATHTRAP_HOVER_OFFSET_Z_UU,
+                                ];
+                                let dist = distance_3d(comp.position, desired);
+                                if dist > 1e-4 && dist.is_finite() {
+                                    let step = (DEATHTRAP_SPEED_UU_PER_SEC * active_dt).min(dist);
+                                    let inv = step / dist;
+                                    comp.position[0] += (desired[0] - comp.position[0]) * inv;
+                                    comp.position[1] += (desired[1] - comp.position[1]) * inv;
+                                    comp.position[2] += (desired[2] - comp.position[2]) * inv;
+                                }
+                                comp.yaw_rad = self.orbit_angle_rad;
+                            }
+                        }
+                    }
+                    ActionSkillArchetype::MeleeRampage => {
+                        events.push(ActionSkillEffectEvent::DamageReduction {
+                            multiplier: BUZZ_AXE_DAMAGE_TAKEN_MULT,
+                        });
+                    }
+                }
+
+                // Natural active-timer expiration.
+                if self.active_remaining_sec <= 0.0 {
+                    if self.profile.archetype == ActionSkillArchetype::StealthDecoy
+                        && let Some(decoy) = self.deployed_actor.as_ref()
+                        && decoy.active
+                    {
+                        events.push(ActionSkillEffectEvent::StealthDecoyShockBlast {
+                            decoy_pos: decoy.position,
+                            radius_uu: DECOY_BLAST_RADIUS_UU,
+                            shock_damage: level_scaled_skill_damage(
+                                DECOY_BLAST_BASE_DAMAGE,
+                                self.player_level,
+                            ),
+                        });
+                    }
+                    self.enter_cooldown(0.0, &mut events);
+                }
+            }
+        }
+
+        events
+    }
+
+    fn enter_cooldown(
+        &mut self,
+        refunded_cooldown_frac: f32,
+        events: &mut Vec<ActionSkillEffectEvent>,
+    ) {
+        let refunded = sanitize_f32(refunded_cooldown_frac, 0.0).clamp(0.0, 1.0);
+        let cd_total = sanitize_positive_clamped(
+            self.cooldown_duration_sec,
+            self.profile.base_action_cooldown_sec,
+            MIN_ACTION_COOLDOWN_SEC,
+            MAX_ACTION_COOLDOWN_SEC,
+        );
+        self.cooldown_duration_sec = cd_total;
+        self.cooldown_remaining_sec = (cd_total * (1.0 - refunded)).max(0.0);
+        self.active_remaining_sec = 0.0;
+        self.deployed_actor = None;
+        self.phaselock_target_id = None;
+        self.phaselock_initial_burst_emitted = false;
+        self.cloak_broken = false;
+        self.phase = if self.cooldown_remaining_sec > 0.0 {
+            ActionSkillPhase::Cooldown
+        } else {
+            ActionSkillPhase::Ready
+        };
+        events.push(ActionSkillEffectEvent::ActionSkillEnded {
+            class: self.profile.class,
+            archetype: self.profile.archetype,
+            refunded_cooldown_frac: refunded,
+        });
+    }
+}
+
+fn sanitize_profile(profile: VaultHunterCombatProfile) -> VaultHunterCombatProfile {
+    let baseline = VaultHunterCombatProfile::for_class(profile.class);
+    let max_dur = if profile.archetype == ActionSkillArchetype::Phaselock {
+        MAX_PHASELOCK_DURATION_SEC
+    } else {
+        MAX_ACTION_DURATION_SEC
+    };
+    VaultHunterCombatProfile {
+        class: profile.class,
+        archetype: profile.archetype,
+        base_max_health_lv1: sanitize_positive_clamped(
+            profile.base_max_health_lv1,
+            baseline.base_max_health_lv1,
+            MIN_BASE_HEALTH,
+            MAX_BASE_HEALTH,
+        ),
+        base_action_cooldown_sec: sanitize_positive_clamped(
+            profile.base_action_cooldown_sec,
+            baseline.base_action_cooldown_sec,
+            MIN_ACTION_COOLDOWN_SEC,
+            MAX_ACTION_COOLDOWN_SEC,
+        ),
+        base_action_duration_sec: sanitize_positive_clamped(
+            profile.base_action_duration_sec,
+            baseline.base_action_duration_sec,
+            MIN_ACTION_DURATION_SEC,
+            max_dur,
+        ),
+        move_speed_scale: sanitize_scale(profile.move_speed_scale),
+        melee_damage_scale: sanitize_scale(profile.melee_damage_scale),
+        weapon_damage_scale: sanitize_scale(profile.weapon_damage_scale),
+        shield_capacity_scale: sanitize_scale(profile.shield_capacity_scale),
+        shield_recharge_rate_scale: sanitize_scale(profile.shield_recharge_rate_scale),
+        elemental_chance_scale: sanitize_scale(profile.elemental_chance_scale),
+    }
+}
+
+fn level_scaled_skill_damage(base_damage: f32, player_level: u8) -> f32 {
+    if !base_damage.is_finite() || base_damage <= 0.0 {
+        return 0.0;
+    }
+    let exp = f64::from(player_level.clamp(1, MAX_PLAYER_LEVEL) - 1);
+    let scaled = f64::from(base_damage) * pow_f64(LEVEL_SCALING_BASE, exp);
+    if scaled.is_finite() {
+        (scaled as f32).clamp(0.0, MAX_ACTION_SKILL_DAMAGE)
+    } else {
+        MAX_ACTION_SKILL_DAMAGE
+    }
+}
+
+fn is_finite_pos(pos: [f32; 3]) -> bool {
+    pos[0].is_finite() && pos[1].is_finite() && pos[2].is_finite()
+}
+
+fn sanitize_pos(pos: [f32; 3]) -> [f32; 3] {
+    [
+        sanitize_f32(pos[0], 0.0),
+        sanitize_f32(pos[1], 0.0),
+        sanitize_f32(pos[2], 0.0),
+    ]
+}
+
+fn distance_3d(a: [f32; 3], b: [f32; 3]) -> f32 {
+    let dx = f64::from(b[0] - a[0]);
+    let dy = f64::from(b[1] - a[1]);
+    let dz = f64::from(b[2] - a[2]);
+    let d = sqrt_f64(dx * dx + dy * dy + dz * dz) as f32;
+    if d.is_finite() { d } else { f32::MAX }
+}
+
+fn horizontal_forward_and_yaw(forward: [f32; 3]) -> ([f32; 3], f32) {
+    let fx = f64::from(sanitize_f32(forward[0], 0.0));
+    let fy = f64::from(sanitize_f32(forward[1], 0.0));
+    let len = sqrt_f64(fx * fx + fy * fy);
+    if !len.is_finite() || len < 1e-6 {
+        ([1.0, 0.0, 0.0], 0.0)
+    } else {
+        let nx = fx / len;
+        let ny = fy / len;
+        ([nx as f32, ny as f32, 0.0], atan2_f64(ny, nx) as f32)
+    }
+}
+
+fn find_nearest_alive_enemy(
+    origin: [f32; 3],
+    max_range_uu: f32,
+    enemies: &[(u32, [f32; 3], bool)],
+) -> Option<(u32, [f32; 3], f32)> {
+    let mut best: Option<(u32, [f32; 3], f32)> = None;
+    for &(id, pos, alive) in enemies {
+        if !alive || !is_finite_pos(pos) {
+            continue;
+        }
+        let dist = distance_3d(origin, pos);
+        if !dist.is_finite() || dist > max_range_uu {
+            continue;
+        }
+        let replace = match best {
+            None => true,
+            Some((best_id, _, best_dist)) => dist < best_dist || (dist == best_dist && id < best_id),
+        };
+        if replace {
+            best = Some((id, pos, dist));
+        }
+    }
+    best
+}
+
 // Compile-time Send guarantee so `ActionBridge` can move modifiers across UI/sim thread boundaries.
 const _: fn() = || {
     fn is_send<T: Send>() {}
@@ -946,6 +2281,11 @@ const _: fn() = || {
     is_send::<ActionSkillArchetype>();
     is_send::<VaultHunterCombatProfile>();
     is_send::<GenericSkillBonusSummary>();
+    is_send::<ActionSkillPhase>();
+    is_send::<ActionSkillEffectEvent>();
+    is_send::<DeployedActorState>();
+    is_send::<ActiveCloudKillZone>();
+    is_send::<ActionSkillRuntime>();
 };
 
 #[cfg(test)]
@@ -1554,5 +2894,495 @@ mod tests {
         assert_eq!(poison.melee_damage_multiplier(), 1.0);
         assert_eq!(poison.crit_damage_multiplier(), 1.0);
         assert_eq!(poison.effective_cooldown(f32::NAN), crate::loadout::PHASELOCK_COOLDOWN_SECONDS);
+    }
+
+    #[test]
+    fn maya_live_combat_triggers_parse_ranks_and_enforce_bounds_and_fleet_rule() {
+        let mut tree = MayaSkillTreeState::with_points(20);
+        // Synthetic nodes testing camelCase, space, and underscore keyword matching + Class Mod bonuses.
+        configure_node(&mut tree, 0, 5, "converge", "Converge", 1, vec![]);
+        configure_node(
+            &mut tree,
+            0,
+            4,
+            "fleet",
+            "Fleet",
+            2,
+            vec![vec![], vec![], vec![stat("Movement Speed: ", "+20%", "")]],
+        );
+        configure_node(
+            &mut tree,
+            1,
+            0,
+            "sweet_release",
+            "Sweet Release",
+            1,
+            vec![vec![], vec![stat("Health Restored: ", "+18%", " per orb")]],
+        );
+        configure_node(&mut tree, 2, 4, "cloud_kill", "Cloud Kill", 1, vec![]);
+        configure_node(&mut tree, 2, 5, "chain_reaction", "Chain Reaction", 4, vec![]);
+        // Untrained Cloud Kill variant must not register even with Class Mod bonus.
+        configure_node(&mut tree, 2, 6, "untrained_cloudkill", "CloudKill Untrained", 0, vec![]);
+
+        let mut com = BTreeMap::new();
+        com.insert("chain_reaction".to_string(), 3);
+        com.insert("untrained_cloudkill".to_string(), 5);
+        assert!(tree.set_class_mod_context("Synthetic Trigger Mod", com));
+
+        let mods = LiveMayaSkillModifiers::from_skill_tree(&tree);
+        assert_eq!(mods.converge_rank, 1);
+        assert_eq!(mods.cloud_kill_rank, 1);
+        assert_eq!(mods.chain_reaction_rank, 7);
+
+        // Converge pull radius: 0 when rank 0, 650 uu when invested.
+        assert!((mods.converge_pull_radius_uu() - CONVERGE_PULL_RADIUS_UU).abs() < 1e-5);
+        assert_eq!(LiveMayaSkillModifiers::default().converge_pull_radius_uu(), 0.0);
+
+        // Cloud Kill DPS scales monotonically with player level and handles rank 0 / level 0 safely.
+        assert_eq!(LiveMayaSkillModifiers::default().cloud_kill_dps(10), 0.0);
+        let dps_lv1 = mods.cloud_kill_dps(1);
+        let dps_lv0 = mods.cloud_kill_dps(0);
+        let dps_lv20 = mods.cloud_kill_dps(20);
+        assert!((dps_lv1 - dps_lv0).abs() < 1e-5);
+        assert!(dps_lv1 > 0.0 && dps_lv20 > dps_lv1 && dps_lv20.is_finite());
+
+        // Chain Reaction ricochet chance gated on Phaselock active and capped at 0.80.
+        assert_eq!(mods.chain_reaction_ricochet_chance(false), 0.0);
+        assert!((mods.chain_reaction_ricochet_chance(true) - 0.56).abs() < 1e-5);
+        let capped_cr = LiveMayaSkillModifiers {
+            chain_reaction_rank: 20,
+            ..LiveMayaSkillModifiers::default()
+        };
+        assert!((capped_cr.chain_reaction_ricochet_chance(true) - 0.80).abs() < 1e-5);
+
+        // Sweet Release heal amount bounded and finite.
+        assert!((mods.sweet_release_heal_amount(200.0) - 36.0).abs() < 1e-5);
+        assert_eq!(mods.sweet_release_heal_amount(0.0), 0.0);
+        assert_eq!(mods.sweet_release_heal_amount(-50.0), 0.0);
+        assert_eq!(mods.sweet_release_heal_amount(f32::NAN), 0.0);
+        let high_sr = LiveMayaSkillModifiers {
+            phaselock_kill_heal_pct: 1.8,
+            ..LiveMayaSkillModifiers::default()
+        };
+        assert!((high_sr.sweet_release_heal_amount(100.0) - 100.0).abs() < 1e-5);
+
+        // Fleet move bonus: live-game verified depletion rule (active ONLY when shield <= 0.0).
+        assert_eq!(mods.active_fleet_move_bonus(100.0), 0.0);
+        assert_eq!(mods.active_fleet_move_bonus(0.01), 0.0);
+        assert_eq!(mods.active_fleet_move_bonus(f32::NAN), 0.0);
+        assert!((mods.active_fleet_move_bonus(0.0) - 0.20).abs() < 1e-5);
+        assert!((mods.active_fleet_move_bonus(-1.0) - 0.20).abs() < 1e-5);
+    }
+
+    #[test]
+    fn siren_phaselock_runtime_covers_lock_whiff_sweet_release_wreck_fleet_and_cloud_kill() {
+        let mods = LiveMayaSkillModifiers {
+            wreck_gun_damage_bonus: 0.30,
+            wreck_fire_rate_bonus: 0.25,
+            phaselock_health_regen_pct: 0.05,
+            phaselock_kill_heal_pct: 0.20,
+            move_speed_bonus: 0.50,
+            helios_rank: 2,
+            ruin_rank: 1,
+            converge_rank: 1,
+            cloud_kill_rank: 1,
+            chain_reaction_rank: 5,
+            ..LiveMayaSkillModifiers::default()
+        };
+
+        let mut rt = ActionSkillRuntime::for_class(VaultHunterClass::Siren);
+        rt.set_player_level(10);
+        rt.set_player_max_health(200.0);
+        rt.set_maya_modifiers(mods);
+
+        // Fleet inactive with shield > 0, active with shield == 0.
+        rt.set_shield_current(50.0);
+        assert!((rt.live_move_speed_multiplier() - 1.0).abs() < 1e-5);
+        rt.set_shield_current(0.0);
+        assert!((rt.live_move_speed_multiplier() - 1.50).abs() < 1e-5);
+
+        // Wreck inactive before Phaselock.
+        let pre_w = rt.live_weapon_multipliers();
+        assert!((pre_w.gun_damage_mult - 1.0).abs() < 1e-5);
+        assert!((pre_w.fire_rate_mult - 1.0).abs() < 1e-5);
+
+        // 1. Whiff with no enemy in range -> partial 3.0s whiff cooldown refund.
+        let whiff_ev = rt.activate([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], &[], Some(&mods));
+        assert_eq!(rt.phase(), ActionSkillPhase::Cooldown);
+        assert!((rt.cooldown_remaining_sec() - PHASELOCK_WHIFF_COOLDOWN_SEC).abs() < 1e-5);
+        assert!(whiff_ev.iter().any(|e| matches!(
+            e,
+            ActionSkillEffectEvent::ActionSkillEnded {
+                class: VaultHunterClass::Siren,
+                archetype: ActionSkillArchetype::Phaselock,
+                refunded_cooldown_frac,
+            } if *refunded_cooldown_frac > 0.70
+        )));
+
+        // Advance past whiff cooldown -> Ready.
+        let _ = rt.tick(3.5, [0.0, 0.0, 0.0], &[], Some(&mods));
+        assert_eq!(rt.phase(), ActionSkillPhase::Ready);
+        assert_eq!(rt.cooldown_fraction(), 0.0);
+
+        // 2. Successful Phaselock on nearest alive enemy within 2500 uu.
+        let enemies = [
+            (10, [100.0, 0.0, 0.0], false),  // dead -> ignored
+            (20, [900.0, 0.0, 0.0], true),   // alive farther
+            (30, [400.0, 0.0, 0.0], true),   // alive nearest -> selected
+        ];
+        let act_ev = rt.activate([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], &enemies, Some(&mods));
+        assert_eq!(rt.phase(), ActionSkillPhase::Active);
+        assert_eq!(rt.phaselock_target_id(), Some(30));
+        assert!((rt.active_fraction() - 1.0).abs() < 1e-5);
+        assert!(act_ev.iter().any(|e| matches!(
+            e,
+            ActionSkillEffectEvent::PhaselockHold {
+                target_id: Some(30),
+                converge_pull_radius_uu,
+                ruin_slag_corrode_shock: true,
+                helios_burst_damage,
+            } if (*converge_pull_radius_uu - CONVERGE_PULL_RADIUS_UU).abs() < 1e-5 && *helios_burst_damage > 0.0
+        )));
+
+        // Wreck active during Phaselock.
+        let active_w = rt.live_weapon_multipliers();
+        assert!((active_w.gun_damage_mult - 1.30).abs() < 1e-5);
+        assert!((active_w.fire_rate_mult - 1.25).abs() < 1e-5);
+
+        // Tick emits PhaselockHold and Elated heal (200 * 0.05 * 1.0 = 10.0).
+        let tick_ev = rt.tick(1.0, [0.0, 0.0, 0.0], &enemies, Some(&mods));
+        assert!(tick_ev.iter().any(|e| matches!(
+            e,
+            ActionSkillEffectEvent::PhaselockHold { target_id: Some(30), .. }
+        )));
+        assert!(tick_ev.iter().any(|e| matches!(
+            e,
+            ActionSkillEffectEvent::HealPlayer { amount } if (*amount - 10.0).abs() < 1e-4
+        )));
+
+        // Cloud Kill triggers on gun hit, enters 7.0s cooldown, ticks corrosive damage, then expires.
+        assert!(rt.trigger_cloud_kill([400.0, 0.0, 0.0], &mods, 10));
+        assert!(!rt.trigger_cloud_kill([400.0, 0.0, 0.0], &mods, 10)); // on 7.0s cooldown
+        assert!((rt.cloud_kill_cooldown_sec() - CLOUD_KILL_COOLDOWN_SEC).abs() < 1e-5);
+        let ck_ev = rt.tick(1.0, [0.0, 0.0, 0.0], &enemies, Some(&mods));
+        let ck_ticks = ck_ev
+            .iter()
+            .filter(|e| matches!(e, ActionSkillEffectEvent::CloudKillTick { corrosive_damage, .. } if *corrosive_damage > 0.0))
+            .count();
+        assert_eq!(ck_ticks, 2);
+
+        // Target killed triggers Sweet Release heal (200 * 0.20 = 40.0) and enters cooldown.
+        let kill_ev = rt.on_target_killed(Some(&mods));
+        assert_eq!(rt.phase(), ActionSkillPhase::Cooldown);
+        assert!(kill_ev.iter().any(|e| matches!(
+            e,
+            ActionSkillEffectEvent::HealPlayer { amount } if (*amount - 40.0).abs() < 1e-4
+        )));
+        assert!(kill_ev.iter().any(|e| matches!(
+            e,
+            ActionSkillEffectEvent::ActionSkillEnded { class: VaultHunterClass::Siren, .. }
+        )));
+
+        // After 6.0 more seconds Cloud Kill cooldown finishes (total 7.0s) and can re-trigger.
+        let _ = rt.tick(6.0, [0.0, 0.0, 0.0], &enemies, Some(&mods));
+        assert!(rt.active_cloud_kill_zone().is_none());
+        assert_eq!(rt.cloud_kill_cooldown_sec(), 0.0);
+        assert!(rt.trigger_cloud_kill([420.0, 0.0, 0.0], &mods, 10));
+    }
+
+    #[test]
+    fn commando_sabre_turret_deploys_fires_bursts_and_refunds_on_early_recall() {
+        let mut rt = ActionSkillRuntime::for_class(VaultHunterClass::Commando);
+        rt.set_player_level(5);
+
+        let act_ev = rt.activate([100.0, 200.0, 10.0], [0.0, 1.0, 0.0], &[], None);
+        assert_eq!(rt.phase(), ActionSkillPhase::Active);
+        assert!(act_ev.iter().any(|e| matches!(
+            e,
+            ActionSkillEffectEvent::ActionSkillStarted {
+                class: VaultHunterClass::Commando,
+                archetype: ActionSkillArchetype::DeployTurret,
+            }
+        )));
+
+        // Deployed at player_pos + forward * 150.0 uu -> [100.0, 350.0, 10.0].
+        let turret = rt.deployed_actor().expect("turret deployed");
+        assert!((turret.position[0] - 100.0).abs() < 1e-4);
+        assert!((turret.position[1] - 350.0).abs() < 1e-4);
+        assert!((turret.position[2] - 10.0).abs() < 1e-4);
+
+        // Enemies: one dead, one beyond 2200 uu, one in range -> turret acquires ID 2 and fires bursts.
+        let enemies = [
+            (1, [100.0, 500.0, 10.0], false),
+            (2, [100.0, 1200.0, 10.0], true),
+            (3, [100.0, 4000.0, 10.0], true),
+        ];
+        let fire_ev = rt.tick(0.5, [100.0, 200.0, 10.0], &enemies, None);
+        let turret_shots: Vec<_> = fire_ev
+            .iter()
+            .filter(|e| matches!(e, ActionSkillEffectEvent::TurretFire { target_pos, damage, .. } if *target_pos == [100.0, 1200.0, 10.0] && *damage > 0.0))
+            .collect();
+        assert!(turret_shots.len() >= 3, "expected 6 Hz burst over 0.5s, got {}", turret_shots.len());
+        assert_eq!(rt.deployed_actor().expect("turret active").target_id, Some(2));
+
+        // Tick to halfway (10.0s elapsed of 20.0s duration) then recall early -> 50% cooldown refund.
+        let _ = rt.tick(9.5, [100.0, 200.0, 10.0], &enemies, None);
+        assert!((rt.active_fraction() - 0.5).abs() < 1e-4);
+
+        let recall_ev = rt.recall_turret();
+        assert_eq!(rt.phase(), ActionSkillPhase::Cooldown);
+        assert!(rt.deployed_actor().is_none());
+        assert!((rt.cooldown_remaining_sec() - 21.0).abs() < 1e-3);
+        assert!((rt.cooldown_fraction() - 0.5).abs() < 1e-4);
+        assert!(recall_ev.iter().any(|e| matches!(
+            e,
+            ActionSkillEffectEvent::ActionSkillEnded {
+                class: VaultHunterClass::Commando,
+                archetype: ActionSkillArchetype::DeployTurret,
+                refunded_cooldown_frac,
+            } if (*refunded_cooldown_frac - 0.5).abs() < 1e-4
+        )));
+    }
+
+    #[test]
+    fn gunzerker_dual_wield_boosts_weapons_emits_dr_heal_and_ammo_regen() {
+        let mut rt = ActionSkillRuntime::for_class(VaultHunterClass::Gunzerker);
+        rt.set_player_max_health(200.0);
+        assert!(!rt.is_dual_wielding());
+
+        let act_ev = rt.activate([0.0; 3], [1.0, 0.0, 0.0], &[], None);
+        assert!(rt.is_dual_wielding());
+        assert_eq!(rt.phase(), ActionSkillPhase::Active);
+        assert!(act_ev.iter().any(|e| matches!(
+            e,
+            ActionSkillEffectEvent::DamageReduction { multiplier } if (*multiplier - 0.5).abs() < 1e-5
+        )));
+        assert!(act_ev.iter().any(|e| matches!(
+            e,
+            ActionSkillEffectEvent::HealPlayer { amount } if (*amount - 100.0).abs() < 1e-4
+        )));
+
+        let wm = rt.live_weapon_multipliers();
+        assert!(wm.gun_damage_mult > 1.0);
+        assert!(wm.fire_rate_mult > 1.0);
+        assert!(wm.reload_speed_mult > 1.0);
+
+        let tick_ev = rt.tick(2.0, [0.0; 3], &[], None);
+        assert!(tick_ev.iter().any(|e| matches!(e, ActionSkillEffectEvent::DamageReduction { multiplier } if (*multiplier - 0.5).abs() < 1e-5)));
+        assert!(tick_ev.iter().any(|e| matches!(e, ActionSkillEffectEvent::HealPlayer { amount } if *amount > 0.0)));
+        assert!(tick_ev.iter().any(|e| matches!(e, ActionSkillEffectEvent::AmmoRegen { fraction } if *fraction > 0.0)));
+
+        // Expire remaining 18s -> enters 42s cooldown and ends dual wielding.
+        let end_ev = rt.tick(18.0, [0.0; 3], &[], None);
+        assert!(!rt.is_dual_wielding());
+        assert_eq!(rt.phase(), ActionSkillPhase::Cooldown);
+        assert!((rt.cooldown_fraction() - 1.0).abs() < 1e-5);
+        assert!(end_ev.iter().any(|e| matches!(
+            e,
+            ActionSkillEffectEvent::ActionSkillEnded { class: VaultHunterClass::Gunzerker, .. }
+        )));
+
+        // Recover full cooldown -> Ready.
+        let _ = rt.tick(42.0, [0.0; 3], &[], None);
+        assert_eq!(rt.phase(), ActionSkillPhase::Ready);
+    }
+
+    #[test]
+    fn assassin_deception_ramps_ambush_bonus_breaks_cloak_and_blasts_decoy() {
+        let mut rt = ActionSkillRuntime::for_class(VaultHunterClass::Assassin);
+        rt.set_player_level(8);
+
+        let act_ev = rt.activate([10.0, 20.0, 0.0], [1.0, 0.0, 0.0], &[], None);
+        assert!(rt.is_cloaked());
+        assert!(rt.live_move_speed_multiplier() > 1.2);
+        let decoy = rt.deployed_actor().expect("decoy spawned");
+        assert_eq!(decoy.position, [10.0, 20.0, 0.0]);
+        assert!(act_ev.iter().any(|e| matches!(
+            e,
+            ActionSkillEffectEvent::StealthDecoyPulse { decoy_pos, .. } if *decoy_pos == [10.0, 20.0, 0.0]
+        )));
+
+        // At start (elapsed 0%), ambush bonus is 1.0x / 1.0x.
+        let (gun0, melee0) = rt.break_cloak_bonus();
+        assert!((gun0 - 1.0).abs() < 1e-5);
+        assert!((melee0 - 1.0).abs() < 1e-5);
+
+        // After 2.5s of 5.0s duration (50% elapsed), gun = 2.0x, melee = 3.75x.
+        let pulse_ev = rt.tick(2.5, [100.0, 20.0, 0.0], &[], None);
+        assert!(pulse_ev.iter().any(|e| matches!(
+            e,
+            ActionSkillEffectEvent::StealthDecoyPulse { remaining_sec, .. } if (*remaining_sec - 2.5).abs() < 1e-4
+        )));
+        let (gun_mid, melee_mid) = rt.break_cloak_bonus();
+        assert!((gun_mid - 2.0).abs() < 1e-4);
+        assert!((melee_mid - 3.75).abs() < 1e-4);
+        assert!((rt.live_weapon_multipliers().gun_damage_mult - 2.0).abs() < 1e-4);
+        assert!((rt.live_melee_multiplier() - 3.75).abs() < 1e-4);
+
+        // Near end (4.5s elapsed -> 90%), ambush approaches 3.0x gun / 6.5x melee.
+        let _ = rt.tick(2.0, [150.0, 20.0, 0.0], &[], None);
+        let (gun_late, melee_late) = rt.break_cloak_bonus();
+        assert!(gun_late > gun_mid && gun_late <= DECEPTION_MAX_GUN_MULT);
+        assert!(melee_late > melee_mid && melee_late <= DECEPTION_MAX_MELEE_MULT);
+
+        // Player attacks -> cloak breaks, emits decoy shock blast, enters cooldown.
+        let break_ev = rt.on_player_attack();
+        assert!(!rt.is_cloaked());
+        assert_eq!(rt.phase(), ActionSkillPhase::Cooldown);
+        assert!(rt.deployed_actor().is_none());
+        assert_eq!(rt.break_cloak_bonus(), (1.0, 1.0));
+        assert!(break_ev.iter().any(|e| matches!(
+            e,
+            ActionSkillEffectEvent::StealthDecoyShockBlast { decoy_pos, shock_damage, .. }
+            if *decoy_pos == [10.0, 20.0, 0.0] && *shock_damage > 0.0
+        )));
+        assert!(break_ev.iter().any(|e| matches!(
+            e,
+            ActionSkillEffectEvent::ActionSkillEnded { class: VaultHunterClass::Assassin, .. }
+        )));
+
+        // Natural expiration without attacking also blasts decoy.
+        let _ = rt.tick(15.0, [0.0; 3], &[], None);
+        assert_eq!(rt.phase(), ActionSkillPhase::Ready);
+        let _ = rt.activate([5.0, 5.0, 0.0], [1.0, 0.0, 0.0], &[], None);
+        let expire_ev = rt.tick(5.0, [5.0, 5.0, 0.0], &[], None);
+        assert!(expire_ev.iter().any(|e| matches!(e, ActionSkillEffectEvent::StealthDecoyShockBlast { .. })));
+        assert_eq!(rt.phase(), ActionSkillPhase::Cooldown);
+    }
+
+    #[test]
+    fn mechromancer_deathtrap_chases_attacks_orbits_and_tracks_anarchy_stacks() {
+        let mut rt = ActionSkillRuntime::for_class(VaultHunterClass::Mechromancer);
+        rt.set_player_level(6);
+
+        // Anarchy stacks grow on empty-clip reload/kill, boost gun damage, and clear on premature reload.
+        assert_eq!(rt.anarchy_stacks, 0);
+        for _ in 0..10 {
+            rt.on_reload_or_kill(false);
+        }
+        assert_eq!(rt.anarchy_stacks, 10);
+        assert!((rt.live_weapon_multipliers().gun_damage_mult - 1.175).abs() < 1e-4);
+        assert_eq!(rt.on_reload_or_kill(true), 0);
+        assert!((rt.live_weapon_multipliers().gun_damage_mult - 1.0).abs() < 1e-5);
+
+        // Activate Deathtrap.
+        let _ = rt.activate([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], &[], None);
+        assert_eq!(rt.phase(), ActionSkillPhase::Active);
+        let start_pos = rt.deployed_actor().expect("deathtrap active").position;
+
+        // With an enemy 900 uu away -> Deathtrap chases and fires a ranged beam (is_melee: false).
+        let far_enemy = [(42, [900.0, 0.0, 0.0], true)];
+        let beam_ev = rt.tick(0.5, [0.0; 3], &far_enemy, None);
+        let mid_pos = rt.deployed_actor().expect("deathtrap active").position;
+        assert!(mid_pos[0] > start_pos[0], "Deathtrap should chase toward enemy");
+        assert!(beam_ev.iter().any(|e| matches!(
+            e,
+            ActionSkillEffectEvent::CompanionAttack { target_id: 42, is_melee: false, damage, .. } if *damage > 0.0
+        )));
+
+        // Advance so Deathtrap closes into melee range and executes melee slash (is_melee: true).
+        let mut saw_melee = false;
+        for _ in 0..6 {
+            let ev = rt.tick(0.5, [0.0; 3], &far_enemy, None);
+            if ev.iter().any(|e| matches!(
+                e,
+                ActionSkillEffectEvent::CompanionAttack { target_id: 42, is_melee: true, damage, .. } if *damage > 0.0
+            )) {
+                saw_melee = true;
+                break;
+            }
+        }
+        assert!(saw_melee, "Deathtrap should close in and emit melee CompanionAttack");
+
+        // With no enemies alive -> Deathtrap clears target and hovers near player.
+        let _ = rt.tick(1.0, [0.0; 3], &[], None);
+        assert_eq!(rt.deployed_actor().expect("deathtrap hovering").target_id, None);
+    }
+
+    #[test]
+    fn psycho_buzz_axe_rampage_heals_on_activation_and_melee_kill_with_5x_melee_and_dr() {
+        let mut rt = ActionSkillRuntime::for_class(VaultHunterClass::Psycho);
+        rt.set_player_max_health(250.0);
+        assert!(!rt.is_melee_rampage());
+        assert!((rt.live_melee_multiplier() - 1.0).abs() < 1e-5);
+
+        let act_ev = rt.activate([0.0; 3], [1.0, 0.0, 0.0], &[], None);
+        assert!(rt.is_melee_rampage());
+        assert!((rt.live_melee_multiplier() - 5.0).abs() < 1e-5);
+        assert!(rt.live_move_speed_multiplier() > 1.2);
+        assert!(act_ev.iter().any(|e| matches!(
+            e,
+            ActionSkillEffectEvent::HealPlayer { amount } if (*amount - 250.0).abs() < 1e-4
+        )));
+        assert!(act_ev.iter().any(|e| matches!(
+            e,
+            ActionSkillEffectEvent::DamageReduction { multiplier } if (*multiplier - 0.5).abs() < 1e-5
+        )));
+
+        // Tick maintains 50% damage reduction.
+        let tick_ev = rt.tick(1.0, [0.0; 3], &[], None);
+        assert!(tick_ev.iter().any(|e| matches!(
+            e,
+            ActionSkillEffectEvent::DamageReduction { multiplier } if (*multiplier - 0.5).abs() < 1e-5
+        )));
+
+        // Melee kill during Buzz Axe Rampage refills full health.
+        let kill_ev = rt.on_melee_kill();
+        assert_eq!(
+            kill_ev,
+            vec![ActionSkillEffectEvent::HealPlayer { amount: 250.0 }]
+        );
+
+        // Expire Rampage -> cooldown, melee multiplier returns to 1.0, melee kill no longer heals.
+        let end_ev = rt.tick(14.0, [0.0; 3], &[], None);
+        assert!(!rt.is_melee_rampage());
+        assert_eq!(rt.phase(), ActionSkillPhase::Cooldown);
+        assert!((rt.live_melee_multiplier() - 1.0).abs() < 1e-5);
+        assert!(rt.on_melee_kill().is_empty());
+        assert!(end_ev.iter().any(|e| matches!(
+            e,
+            ActionSkillEffectEvent::ActionSkillEnded { class: VaultHunterClass::Psycho, .. }
+        )));
+    }
+
+    #[test]
+    fn action_skill_runtime_hardens_against_nan_negative_dt_and_non_finite_positions() {
+        for class in VaultHunterClass::ALL {
+            let mut rt = ActionSkillRuntime::for_class(class);
+            let bad_enemies = [
+                (1, [f32::NAN, 0.0, 0.0], true),
+                (2, [f32::INFINITY, 10.0, 0.0], true),
+                (3, [300.0, 0.0, 0.0], true),
+            ];
+            let _ = rt.activate(
+                [f32::NAN, f32::INFINITY, f32::NEG_INFINITY],
+                [f32::NAN, 0.0, 0.0],
+                &bad_enemies,
+                None,
+            );
+
+            // Second activation while active/cooldown is ignored.
+            assert!(rt.activate([0.0; 3], [1.0, 0.0, 0.0], &bad_enemies, None).is_empty());
+
+            // Non-finite, zero, and negative dt produce no events and corrupt no timers.
+            for bad_dt in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -1.0, -999.0] {
+                assert!(rt.tick(bad_dt, [f32::NAN; 3], &bad_enemies, None).is_empty());
+                assert!(rt.active_remaining_sec().is_finite());
+                assert!(rt.cooldown_remaining_sec().is_finite());
+                assert!((0.0..=1.0).contains(&rt.active_fraction()));
+                assert!((0.0..=1.0).contains(&rt.cooldown_fraction()));
+                assert!(rt.live_melee_multiplier().is_finite());
+                assert!(rt.live_move_speed_multiplier().is_finite());
+                let wm = rt.live_weapon_multipliers();
+                assert!(wm.gun_damage_mult.is_finite() && wm.fire_rate_mult.is_finite());
+            }
+
+            // Cloud Kill rejects non-finite impact coordinates.
+            let ck_mods = LiveMayaSkillModifiers {
+                cloud_kill_rank: 1,
+                ..LiveMayaSkillModifiers::default()
+            };
+            assert!(!rt.trigger_cloud_kill([f32::NAN, 0.0, 0.0], &ck_mods, 5));
+        }
     }
 }
