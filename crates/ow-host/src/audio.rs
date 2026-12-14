@@ -676,15 +676,13 @@ impl DialogQueueState {
                 let entry = QueuedDialogEntry { request, clip: usable_clip };
                 if self.pending.len() >= MAX_DIALOG_QUEUE_LEN {
                     // Evict the oldest lowest-priority queued item if the incoming line has >= priority.
-                    let mut lowest_idx = None;
-                    let mut lowest_prio = u8::MAX;
+                    let mut lowest: Option<(usize, u8)> = None;
                     for (idx, item) in self.pending.iter().enumerate() {
-                        if item.request.priority < lowest_prio {
-                            lowest_prio = item.request.priority;
-                            lowest_idx = Some(idx);
+                        if lowest.is_none_or(|(_, prio)| item.request.priority < prio) {
+                            lowest = Some((idx, item.request.priority));
                         }
                     }
-                    if let Some(idx) = lowest_idx
+                    if let Some((idx, lowest_prio)) = lowest
                         && entry.request.priority >= lowest_prio
                     {
                         self.pending.remove(idx);
@@ -1392,7 +1390,9 @@ impl AudioEngine {
         if let Some(next) = promoted {
             if let Ok(mut mixer) = self.mixer.lock() {
                 if let Some(clip) = next.clip {
-                    mixer.set_voice_over(next.line_id, clip, self.voice_over_gain);
+                    // `VoiceOverBus::bus_gain` already carries `self.voice_over_gain`; keep per-voice
+                    // gain at `1.0` so gain is applied linearly rather than squared.
+                    mixer.set_voice_over(next.line_id, clip, 1.0);
                 } else {
                     mixer.stop_voice_over();
                     mixer.set_voice_over_external_active(true);
@@ -1703,7 +1703,9 @@ impl AudioEngine {
         };
         if let Some(active) = self.dialog_queue.active_dialog() {
             if let Some(clip) = self.dialog_queue.active_clip() {
-                mixer.set_voice_over(active.line_id, Arc::clone(clip), self.voice_over_gain);
+                // `VoiceOverBus::bus_gain` already carries `self.voice_over_gain`; keep per-voice
+                // gain at `1.0` so gain is applied linearly rather than squared.
+                mixer.set_voice_over(active.line_id, Arc::clone(clip), 1.0);
             } else {
                 mixer.stop_voice_over();
                 mixer.set_voice_over_external_active(true);
@@ -2336,6 +2338,58 @@ mod dialog_tests {
         // Tick past duration -> returns to idle.
         assert!(engine.tick_dialog(0.15).is_none());
         assert!(engine.active_dialog().is_none());
+    }
+
+    #[test]
+    fn voice_over_gain_applies_linearly_and_queue_eviction_handles_u8_max_and_non_finite_dt() {
+        // 1. `AudioEngine::set_voice_over_gain` applies linearly (not squared) on active & promoted lines.
+        let dir = DialogTempDir::new("engine-vo-gain");
+        let en_dir = dir.0.join("WillowGame").join("CookedPCConsole").join("English(US)");
+        fs::create_dir_all(&en_dir).unwrap();
+        let pcm_i16 = vec![16_384i16; 2_400]; // constant +0.5 amplitude DC pulse (no ECHO filter)
+        let wem = synth_pcm16_wav_bytes(24_000, &pcm_i16);
+        fs::write(en_dir.join("Audio_Streaming.pck"), synth_stream_pck(&[(888_001, &wem)])).unwrap();
+
+        let mut engine = AudioEngine::new_headless(Some(&dir.0), 48_000);
+        engine.set_voice_over_gain(0.5);
+        let mut req = make_request(1, "Synth", 5, 1.0, false);
+        req.wem_source_id = Some(888_001);
+        assert_eq!(engine.enqueue_dialog(req), DialogEnqueueOutcome::StartedImmediately);
+        let mut stereo = vec![0.0f32; 64];
+        engine.mixer().lock().unwrap().mix_into_stereo(&mut stereo);
+        let peak = stereo.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
+        // 0.5 input * 0.5 linear gain = ~0.25 (squared would wrongly produce ~0.125).
+        assert!(
+            (peak - 0.25).abs() < 0.03,
+            "expected linear 0.5x voice_over_gain (~0.25 peak), got {peak}"
+        );
+
+        // 2. Queue-full eviction works consistently at priority `u8::MAX` and ignores non-finite dt/fallback.
+        let mut q = DialogQueueState::new();
+        assert_eq!(
+            q.enqueue(make_request(1, "Lead", u8::MAX, f32::NAN, false), None),
+            DialogEnqueueOutcome::StartedImmediately
+        );
+        assert!(q.active_dialog().unwrap().total_duration_sec.is_finite());
+        for i in 0..MAX_DIALOG_QUEUE_LEN {
+            assert_eq!(
+                q.enqueue(make_request(10 + i as u64, "Q", u8::MAX, f32::INFINITY, false), None),
+                DialogEnqueueOutcome::Queued
+            );
+        }
+        assert_eq!(q.pending_count(), MAX_DIALOG_QUEUE_LEN);
+        // Incoming u8::MAX evicts oldest u8::MAX (id=10) instead of wrongly returning DroppedQueueFull.
+        assert_eq!(
+            q.enqueue(make_request(999, "NewMax", u8::MAX, -5.0, false), None),
+            DialogEnqueueOutcome::Queued
+        );
+        assert_eq!(q.pending_count(), MAX_DIALOG_QUEUE_LEN);
+        // Non-finite and negative dt do not corrupt active timers or ducking.
+        for bad_dt in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0] {
+            assert!(q.advance(bad_dt).is_none());
+            assert!(q.dialog_duck_factor().is_finite());
+            assert!(q.active_dialog().unwrap().remaining_sec.is_finite());
+        }
     }
 
     #[test]
