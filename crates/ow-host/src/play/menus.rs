@@ -138,6 +138,7 @@ impl PlayWorld {
     /// [`PlayerSaveGame`] following [`PlayerSaveGame::canonical_load_order`] (lane WAB-INT,
     /// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
     pub fn import_host_save(&mut self, save: &PlayerSaveGame) {
+        let had_campaign_profile = self.campaign_start_profile.is_some();
         let mut normalized = save.clone();
         normalized.normalize_for_load();
         for stage in PlayerSaveGame::canonical_load_order() {
@@ -302,6 +303,52 @@ impl PlayWorld {
                         }
                     }
                 }
+            }
+        }
+        // Reconcile `campaign_start_profile` with the imported save (lane PARITY-WIRE, UNVERIFIED):
+        // - A fresh opening New Game handoff from `Menumap_P` -> `Glacial_P` keeps Chapter 1's Lv 1
+        //   profile (`80 HP`, `0` shield, `0/0` grenades, `$0`, `0` Eridium).
+        // - Any progressed / continued save clears `campaign_start_profile` and restores
+        //   level-scaled vitals & grenades so a continued save is never pinned to Chapter 1 stats.
+        let is_fresh_new_game_opening = normalized.character.level <= 1
+            && normalized.character.experience == 0
+            && normalized.wallet.money == 0
+            && normalized.wallet.eridium == 0
+            && normalized.campaign.chapter == ow_save::CampaignChapter::WindshearWaste
+            && !normalized.campaign.new_game_intro_completed
+            && !normalized
+                .campaign
+                .has_story_flag(ow_save::campaign::FLAG_FIRST_GUN_LOOTED);
+        if is_fresh_new_game_opening {
+            let opening_profile =
+                crate::loadout::CampaignStartProfile::for_map(NEW_GAME_OPENING_MAP_NAME);
+            self.apply_campaign_start_profile(&opening_profile);
+        } else if had_campaign_profile {
+            self.campaign_start_profile = None;
+            self.melee_state = MeleeState::new(self.player_level.clamp(1, 80) as u8);
+            let restored_hp = crate::loadout::bl2_player_max_health_for_level(self.player_level)
+                .max(crate::hud_movie::PLAY_FALLBACK_HEALTH);
+            self.host_max_health = restored_hp;
+            self.host_health = restored_hp;
+            self.host_base_max_shield = crate::hud_movie::PLAY_FALLBACK_SHIELD;
+            let restored_shield = (self.host_base_max_shield
+                * self.live_skill_mods.shield_capacity_multiplier())
+            .max(1.0);
+            self.host_max_shield = restored_shield;
+            self.host_shield = restored_shield;
+            self.sync_equipped_shield_base_stats(true);
+            self.recompute_equipped_gear_stats(true);
+            let default_grenades = crate::hud_movie::PLAY_FALLBACK_GRENADES;
+            self.grenade_max = default_grenades;
+            self.grenade_count = default_grenades;
+            let g_i32 = i32::try_from(default_grenades).unwrap_or(3);
+            self.inventory.set_grenades(g_i32, g_i32);
+            if let Some(hud) = self.last_hud.as_mut() {
+                hud.health = Some(self.host_health);
+                hud.max_health = Some(self.host_max_health);
+                hud.shield = Some(self.host_shield);
+                hud.max_shield = Some(self.host_max_shield);
+                hud.exp_level = Some(self.player_level as i32);
             }
         }
     }
@@ -1237,9 +1284,17 @@ impl PlayWorld {
                     } else {
                         NEW_GAME_OPENING_MAP_NAME.to_string()
                     };
+                    self.player_experience = 0;
+                    let opening_profile =
+                        crate::loadout::CampaignStartProfile::for_map(&target_map);
+                    self.apply_campaign_start_profile(&opening_profile);
                     self.trigger_menumap_live_transition(target_map);
                     return;
                 }
+                self.player_experience = 0;
+                let current_profile =
+                    crate::loadout::CampaignStartProfile::for_map(&self.map_label);
+                self.apply_campaign_start_profile(&current_profile);
                 if is_early_campaign_story_map(&self.map_label) {
                     self.rebuild_early_campaign_for_current_map();
                 }

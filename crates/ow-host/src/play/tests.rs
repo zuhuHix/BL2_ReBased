@@ -8528,3 +8528,108 @@ fn parity_wire_biome_atmosphere_preserves_bright_cooked_glacial_fog_and_rim_colo
         luma(after_dark.fog.color)
     );
 }
+
+#[test]
+fn parity_wire_continue_session_clears_glacial_profile_and_menumap_new_game_preserves_it() {
+    use crate::hud_movie::PLAY_FALLBACK_GRENADES;
+    use crate::loadout::{CampaignStartProfile, bl2_player_max_health_for_level};
+    use crate::pause_movie::{FrontEndMenuAction, VaultHunterClass};
+    use ow_save::{CampaignChapter, CampaignSaveState, PlayerSaveGame};
+
+    // 1. Deferred ContinueSession on Glacial_P booted with --front-end must NOT stay pinned to Lv 1.
+    let mut progressed = PlayerSaveGame::default();
+    progressed.character.level = 15;
+    progressed.character.experience = 42_000;
+    progressed.wallet.money = 9_500;
+    progressed.wallet.eridium = 14;
+    progressed.campaign.chapter = CampaignChapter::Sanctuary;
+    progressed.campaign.new_game_intro_completed = true;
+
+    let mut continued = PlayWorld::new(
+        world(),
+        pawn(),
+        None,
+        Rc::new(RefCell::new(PlayStats::default())),
+    )
+    .with_map_name("Glacial_P")
+    .with_front_end_open(true, true, 1, None)
+    .with_campaign_start_profile(&CampaignStartProfile::for_map("Glacial_P"))
+    .with_pending_continue_save(Some(progressed));
+
+    assert!(continued.campaign_start_profile().is_some());
+    assert_eq!(continued.player_level(), 1);
+    assert_eq!(continued.grenade_max(), 0);
+
+    continued.execute_front_end_action(FrontEndMenuAction::ContinueSession { save_slot: 1 });
+    assert!(
+        continued.campaign_start_profile().is_none(),
+        "ContinueSession with progressed save must clear Glacial_P CampaignStartProfile"
+    );
+    assert_eq!(continued.player_level(), 15);
+    assert_eq!(continued.player_money(), 9_500);
+    assert_eq!(continued.player_eridium(), 14);
+    assert_eq!(continued.grenade_max(), PLAY_FALLBACK_GRENADES);
+    assert!(
+        continued.host_health() >= bl2_player_max_health_for_level(15) - 1.0,
+        "continued save must not remain pinned to 80 HP: {}",
+        continued.host_health()
+    );
+    assert!(
+        continued.host_max_shield() > 0.0,
+        "continued save must restore non-zero shield capacity: {}",
+        continued.host_max_shield()
+    );
+    let snap = continued.step(&[], FRAME_60).unwrap();
+    assert_eq!(
+        snap.grenade_counts,
+        Some((PLAY_FALLBACK_GRENADES, PLAY_FALLBACK_GRENADES))
+    );
+    if let Some(hud) = snap.hud.as_ref() {
+        assert_eq!(hud.exp_level, Some(15));
+        assert!(hud.max_health.unwrap_or(0.0) >= bl2_player_max_health_for_level(15) - 1.0);
+        assert!(hud.max_shield.unwrap_or(0.0) > 0.0);
+    }
+
+    // 2. Clicking StartNewGame on Menumap_P must export a Lv 1 / $0 / 0 Eridium carryover save
+    //    that activates Glacial_P's CampaignStartProfile (80 HP, 0 shield, 0/0 grenades) on handoff.
+    let mut menu_world = PlayWorld::new(
+        world(),
+        pawn(),
+        None,
+        Rc::new(RefCell::new(PlayStats::default())),
+    )
+    .with_map_name("Menumap_P")
+    .with_front_end_open(true, false, 1, None);
+    menu_world.execute_front_end_action(FrontEndMenuAction::StartNewGame {
+        class: VaultHunterClass::Siren,
+    });
+    assert_eq!(menu_world.player_level(), 1);
+    assert_eq!(menu_world.player_money(), 0);
+    assert_eq!(menu_world.player_eridium(), 0);
+
+    let mut exported = menu_world.export_host_save(1, "Glacial_P");
+    exported.campaign = CampaignSaveState::new_game_opening();
+
+    let mut glacial_handoff = PlayWorld::new(
+        world(),
+        pawn(),
+        None,
+        Rc::new(RefCell::new(PlayStats::default())),
+    )
+    .with_map_name("Glacial_P")
+    .with_inventory(InventoryState::with_campaign_profile(
+        &CampaignStartProfile::for_map("Glacial_P"),
+        Vec::new(),
+    ));
+    glacial_handoff.import_host_save(&exported);
+    assert!(
+        glacial_handoff.campaign_start_profile().is_some(),
+        "fresh Menumap_P -> Glacial_P New Game carryover must activate Glacial_P profile"
+    );
+    let ng_snap = glacial_handoff.step(&[], FRAME_60).unwrap();
+    let ng_hud = ng_snap.hud.expect("new-game Glacial_P HUD snapshot");
+    assert_eq!(ng_hud.exp_level, Some(1));
+    assert!((ng_hud.max_health.unwrap_or(0.0) - 80.0).abs() < 1e-3);
+    assert!((ng_hud.max_shield.unwrap_or(-1.0)).abs() < 1e-3);
+    assert_eq!(ng_snap.grenade_counts, Some((0, 0)));
+}
