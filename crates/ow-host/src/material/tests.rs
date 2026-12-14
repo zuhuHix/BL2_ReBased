@@ -1601,3 +1601,334 @@ fn resolve_snow_overlay_gates_strictly_on_sw_enablesnowontop_and_glacier_bases()
     glacier.cooked_textures.pop();
     assert_eq!(resolve_snow_overlay(&empty_mat, &glacier), [0.0; 4]);
 }
+
+#[test]
+fn fogsheet_cloudlayer_volumetric_and_nodraw_material_rules() {
+    // AI-assisted (Antigravity / Gemini 4 Neon). Synthetic unit tests verifying translucent fogsheet,
+    // cloud-layer, volumetric-environment, light-cone, and Master_NoDraw resolution rules.
+    let empty_mat = scene_material(vec![]);
+    let tex2d = |_: &str| Some("Engine.Texture2D".to_string());
+
+    // 1. Shadow fogsheet (Color = [0, 0, 0, 1], empty cooked list) stays DiffuseSource::None so it
+    // never renders as an opaque solid black quad; non-black fogsheet still stays DiffuseSource::None
+    // while resolve_diffuse_tint preserves Color * Opacity.
+    let mut shadow_fog = MaterialInfo::empty();
+    shadow_fog.base = Some(FOGSHEET_MASTER.into());
+    shadow_fog.blend = Blend::Translucent;
+    shadow_fog.lighting_model = Some("MLM_Unlit".into());
+    shadow_fog.scalars = vec![("Opacity".into(), 1.0), ("DepthBias".into(), 100.0)];
+    shadow_fog.vectors = vec![("Color".into(), [0.0, 0.0, 0.0, 1.0])];
+    assert!(is_fogsheet_material(&shadow_fog));
+    assert_eq!(
+        diffuse_source_for(
+            "Common_Meshes.FogSheets.Mati_FogsheetShadowThick",
+            &empty_mat,
+            &shadow_fog,
+            &tex2d
+        ),
+        DiffuseSource::None
+    );
+    assert_eq!(
+        resolve_diffuse_tint("Common_Meshes.FogSheets.Mati_FogsheetShadowThick", &shadow_fog),
+        [1.0, 1.0, 1.0]
+    );
+
+    let mut tinted_fog = shadow_fog.clone();
+    tinted_fog.scalars = vec![("Opacity".into(), 0.5)];
+    tinted_fog.vectors = vec![("Color".into(), [0.6, 0.7, 0.8, 1.0])];
+    assert_eq!(
+        diffuse_source_for("Synth.Mati_FogsheetTinted", &empty_mat, &tinted_fog, &tex2d),
+        DiffuseSource::None
+    );
+    let fog_tint = resolve_diffuse_tint("Synth.Mati_FogsheetTinted", &tinted_fog);
+    assert!((fog_tint[0] - 0.30).abs() < 1e-5);
+    assert!((fog_tint[1] - 0.35).abs() < 1e-5);
+    assert!((fog_tint[2] - 0.40).abs() < 1e-5);
+
+    // 2. CloudLayer materials keep their translucent CookedDif Basic_Dust_Dif (skipped by render.rs
+    // translucent_without_alpha rather than turning into opaque yellow-brown cards).
+    let mut cloud = MaterialInfo::empty();
+    cloud.base = Some("Env_Ice.Materials.Mat_CloudLayer_01".into());
+    cloud.blend = Blend::Translucent;
+    cloud.lighting_model = Some("MLM_Unlit".into());
+    cloud.cooked_textures = vec!["FX_Shared_Smoke.Textures.Basic_Dust_Dif".into()];
+    assert_eq!(
+        diffuse_source_for("Env_Ice.Materials.Mat_CloudLayer_01", &empty_mat, &cloud, &tex2d),
+        DiffuseSource::CookedDif("FX_Shared_Smoke.Textures.Basic_Dust_Dif".into())
+    );
+
+    // 3. Mat_VolumetricEnvironment resolves soft radial Round_Sphere_Dif with cooked Color/Opacity/Brightness
+    // tint; disabled (Opacity <= 0) or black (Color = 0) stays DiffuseSource::None.
+    let mut vol = MaterialInfo::empty();
+    vol.base = Some(VOLUMETRIC_ENV_MASTER.into());
+    vol.blend = Blend::Additive;
+    vol.lighting_model = Some("MLM_Unlit".into());
+    vol.scalars = vec![("Opacity".into(), 0.25), ("Brightness".into(), 2.0)];
+    vol.vectors = vec![("Color".into(), [1.0, 0.8, 0.6, 1.0])];
+    vol.cooked_textures = vec![
+        "FX_Shared_Smoke.Textures.Tiling_DisturbanceC_Dif".into(),
+        "FX_Shared_Gradients.Textures.Grad_Y_Dif".into(),
+        "FX_Shared_Gradients.Textures.Round_Sphere_Dif".into(),
+    ];
+    assert_eq!(
+        diffuse_source_for(
+            "Env_Hyperion.Materials.Mat_VolumetricEnvironment_Yellow_INST",
+            &empty_mat,
+            &vol,
+            &tex2d
+        ),
+        DiffuseSource::InspectedFallback("FX_Shared_Gradients.Textures.Round_Sphere_Dif".into())
+    );
+    let vt = resolve_diffuse_tint("Env_Hyperion.Materials.Mat_VolumetricEnvironment_Yellow_INST", &vol);
+    let expected_scale = 0.25 * 2.0 * 0.22;
+    assert!((vt[0] - expected_scale).abs() < 1e-5);
+    assert!((vt[1] - 0.8 * expected_scale).abs() < 1e-5);
+    assert!((vt[2] - 0.6 * expected_scale).abs() < 1e-5);
+
+    let mut vol_zero = vol.clone();
+    vol_zero.scalars = vec![("Opacity".into(), 0.0), ("Brightness".into(), 2.0)];
+    assert_eq!(
+        diffuse_source_for("Synth.VolDisabled", &empty_mat, &vol_zero, &tex2d),
+        DiffuseSource::None
+    );
+    let mut vol_black = vol;
+    vol_black.vectors = vec![("Color".into(), [0.0, 0.0, 0.0, 1.0])];
+    assert_eq!(
+        diffuse_source_for("Synth.VolBlack", &empty_mat, &vol_black, &tex2d),
+        DiffuseSource::None
+    );
+
+    // 4. Mat_LightConeMod applies BeamColor * 0.40 soft additive tint.
+    let mut cone = MaterialInfo::empty();
+    cone.base = Some("Env_Fridge.Materials.Mat_LightConeMod".into());
+    cone.blend = Blend::Additive;
+    cone.lighting_model = Some("MLM_Unlit".into());
+    cone.vectors = vec![("BeamColor".into(), [1.0, 0.8, 1.2, 1.0])];
+    let ct = resolve_diffuse_tint("Env_Fridge.Materials.Mati_LightConeMod_LightBlue", &cone);
+    assert!((ct[0] - 0.40).abs() < 1e-5);
+    assert!((ct[1] - 0.32).abs() < 1e-5);
+    assert!((ct[2] - 0.48).abs() < 1e-5);
+
+    // 5. Master_NoDraw with empty cooked list stays DiffuseSource::None.
+    let mut nodraw = MaterialInfo::empty();
+    nodraw.base = Some(NO_DRAW_MASTER.into());
+    nodraw.blend = Blend::Masked;
+    nodraw.lighting_model = Some("MLM_Unlit".into());
+    assert_eq!(
+        diffuse_source_for("Env_Ice.Materials.Mati_IceRoad_Transparent", &empty_mat, &nodraw, &tex2d),
+        DiffuseSource::None
+    );
+}
+
+#[test]
+fn inspected_icerock_ice_glacier_swamp_branch_and_eye_fallbacks() {
+    // AI-assisted (Antigravity / Gemini 4 Neon). Synthetic unit tests for Master_IceRock, Mat_Ice,
+    // Mat_Ice_NoEmissive, Mat_IceFalls, Mat_SolidSnowDeco, glacier base variants, Mati_SwampBranch,
+    // and Master_HyperionEye / Mati_ClapTrapLensScripted.
+    let empty_mat = scene_material(vec![]);
+    let tex2d = |_: &str| Some("Engine.Texture2D".to_string());
+
+    // 1. Master_IceRock and its instances pick Snow_Dif instead of cyan Ice_Dif, preserve instance
+    // p_Normal overrides first, and apply p_DiffuseColor tint.
+    let den_mat = scene_material(vec![
+        texture("Prop_PrimalBeastDen.Textures.PrimalBeastDenBottom_Nrm", Some("p_Normal"), 0),
+        texture("Prop_Skybox.MoveMe.Ice_Dif", Some("p_InternalGlowTexture"), 1),
+    ]);
+    let mut ice_rock = MaterialInfo::empty();
+    ice_rock.base = Some("Prop_Skybox.MoveMe.Master_IceRock".into());
+    ice_rock.vectors = vec![("p_DiffuseColor".into(), [0.95, 0.99, 1.10, 1.0])];
+    ice_rock.cooked_textures = vec![
+        "Prop_Skybox.MoveMe.Ice_Nrm".into(),
+        "Prop_Skybox.MoveMe.Ice_Dif".into(),
+        "Prop_Terrain.Textures.Snow_Dif".into(),
+    ];
+    for inst in [
+        "Prop_Skybox.MoveMe.Master_IceRock",
+        "Prop_Skybox.MoveMe.MasterMati_IceRock",
+        "Prop_Skybox.MoveMe.Mati_IceRockDenBottom",
+        "Prop_Igloo.Materials.Mati_IceBlock",
+    ] {
+        assert_eq!(
+            diffuse_source_for(inst, &den_mat, &ice_rock, &tex2d),
+            DiffuseSource::InspectedFallback("Prop_Terrain.Textures.Snow_Dif".into()),
+            "{inst}"
+        );
+        assert_eq!(resolve_diffuse_tint(inst, &ice_rock), [0.95, 0.99, 1.10], "{inst}");
+    }
+    let nrms = resolve_normal_candidates(
+        "Prop_Skybox.MoveMe.Mati_IceRockDenBottom",
+        &den_mat,
+        &ice_rock,
+        &tex2d,
+    );
+    assert_eq!(
+        nrms.first().map(String::as_str),
+        Some("Prop_PrimalBeastDen.Textures.PrimalBeastDenBottom_Nrm")
+    );
+
+    // 2. Mat_Ice & Mat_Ice_NoEmissive pick SnowDrift_01_Dif over cyan Ice_Dif; Mat_Ice gets frosty tint.
+    let mut mat_ice = MaterialInfo::empty();
+    mat_ice.base = Some("Prop_Skybox.MoveMe.Mat_Ice".into());
+    mat_ice.cooked_textures = vec![
+        "Prop_Skybox.MoveMe.Ice_Dif".into(),
+        "Prop_Aliens.Textures.SnowDrift_01_Dif".into(),
+    ];
+    assert_eq!(
+        diffuse_source_for("Prop_Skybox.MoveMe.Mat_Ice", &empty_mat, &mat_ice, &tex2d),
+        DiffuseSource::InspectedFallback("Prop_Aliens.Textures.SnowDrift_01_Dif".into())
+    );
+    assert_eq!(
+        resolve_diffuse_tint("Prop_Skybox.MoveMe.Mat_Ice", &mat_ice),
+        [0.78, 0.88, 0.96]
+    );
+
+    let mut ice_no_em = MaterialInfo::empty();
+    ice_no_em.base = Some("Test_Carl.Materials.Mat_Ice_NoEmissive".into());
+    ice_no_em.cooked_textures = vec![
+        "Prop_Skybox.MoveMe.Ice_Dif".into(),
+        "Prop_Aliens.Textures.SnowDrift_01_Dif".into(),
+    ];
+    assert_eq!(
+        diffuse_source_for("Test_Carl.Materials.Mat_Ice_NoEmissive", &empty_mat, &ice_no_em, &tex2d),
+        DiffuseSource::InspectedFallback("Prop_Aliens.Textures.SnowDrift_01_Dif".into())
+    );
+
+    // 3. Mat_IceFalls picks DirtySnow_Dif + Falls_Nrm; Mat_SolidSnowDeco picks SnowDrift_01_Dif + WasteLandRock_Nrm.
+    let mut ice_falls = MaterialInfo::empty();
+    ice_falls.base = Some("Prop_IcePack.Material.Mat_IceFalls".into());
+    ice_falls.cooked_textures = vec![
+        "Prop_IcePack.Texture.Falls_Nrm".into(),
+        "Prop_Terrain.Textures.DirtySnow_Dif".into(),
+        "Prop_Skybox.MoveMe.Ice_Dif".into(),
+    ];
+    assert_eq!(
+        diffuse_source_for("Prop_IcePack.Material.Mat_IceFalls", &empty_mat, &ice_falls, &tex2d),
+        DiffuseSource::InspectedFallback("Prop_Terrain.Textures.DirtySnow_Dif".into())
+    );
+    assert_eq!(
+        resolve_normal_candidates("Prop_IcePack.Material.Mat_IceFalls", &empty_mat, &ice_falls, &tex2d)
+            .first()
+            .map(String::as_str),
+        Some("Prop_IcePack.Texture.Falls_Nrm")
+    );
+
+    let mut snow_deco = MaterialInfo::empty();
+    snow_deco.base = Some("Prop_Skybox.MoveMe.Mat_SolidSnowDeco".into());
+    snow_deco.cooked_textures = vec![
+        "Prop_Rocks_02.Textures.WasteLandRock_Nrm".into(),
+        "Prop_Aliens.Textures.SnowDrift_01_Dif".into(),
+        "Prop_Skybox.MoveMe.SlateGravel_Dif".into(),
+    ];
+    assert_eq!(
+        diffuse_source_for("Prop_Skybox.MoveMe.Mat_SolidSnowDeco", &empty_mat, &snow_deco, &tex2d),
+        DiffuseSource::InspectedFallback("Prop_Aliens.Textures.SnowDrift_01_Dif".into())
+    );
+
+    // 4. Glacier base variants (including Mati_Galcier_Rotate & Mat_GlacierLightEmissive* instances)
+    // lock in GlacierFront_Dif + GlacierFront_Nrm.
+    for (mat, base) in [
+        ("Prop_Glacier.Materials.Mat_GlacierNoEmissive", "Prop_Glacier.Materials.Mat_GlacierNoEmissive"),
+        ("Prop_Glacier.Materials.Mat_GlacierNoEmissive_2x", "Prop_Glacier.Materials.Mat_GlacierNoEmissive_2x"),
+        ("Prop_Glacier.Materials.Mati_Galcier_Rotate", "Prop_Glacier.Materials.Mat_Glacier_Rotate"),
+        ("Env_Glacial.Materials.Mat_GlacierLightEmissive2xFlip", "Env_Glacial.Materials.Mat_GlacierLightEmissive"),
+    ] {
+        let mut g = MaterialInfo::empty();
+        g.base = Some(base.into());
+        g.cooked_textures = vec![
+            "Prop_Glacier.Textures.GlacierFront_Nrm".into(),
+            "Prop_Glacier.Textures.GlacierFront_Dif".into(),
+            "Prop_Terrain.Textures.Snow_Dif".into(),
+        ];
+        assert_eq!(
+            diffuse_source_for(mat, &empty_mat, &g, &tex2d),
+            DiffuseSource::InspectedFallback("Prop_Glacier.Textures.GlacierFront_Dif".into()),
+            "{mat}"
+        );
+    }
+
+    // 5. Mati_SwampBranch picks WinterWillowRoot_Dif over GrasslandsBarrens_Dif.
+    let mut branch = MaterialInfo::empty();
+    branch.base = Some("Prop_Trees.Materials.Mat_SwampBranch".into());
+    branch.cooked_textures = vec![
+        "Prop_Terrain.Textures.GrasslandsBarrens_Dif".into(),
+        "Prop_Plants.Textures.WinterWillowRoot_Dif".into(),
+    ];
+    assert_eq!(
+        diffuse_source_for("Prop_Trees.Materials.Mati_SwampBranch", &empty_mat, &branch, &tex2d),
+        DiffuseSource::InspectedFallback("Prop_Plants.Textures.WinterWillowRoot_Dif".into())
+    );
+
+    // 6. Master_HyperionEye & Mati_ClapTrapLensScripted resolve VectorColor(p_EyeColorA) instead of Death_Dif.
+    for eye_path in [
+        "Common_Materials.Hyperion.Master_HyperionEye",
+        "Char_ClapTrap.Materials.Mati_ClapTrapLensScripted",
+    ] {
+        let mut eye = MaterialInfo::empty();
+        eye.base = Some("Common_Materials.Hyperion.Master_HyperionEye".into());
+        eye.blend = Blend::Masked;
+        eye.lighting_model = Some("MLM_Unlit".into());
+        eye.vectors = vec![("p_EyeColorA".into(), [0.10, 1.25, 1.30, 1.0])];
+        eye.cooked_textures = vec!["Common_Materials.Death_Dif".into()];
+        assert_eq!(
+            diffuse_source_for(eye_path, &empty_mat, &eye, &tex2d),
+            DiffuseSource::VectorColor([0.10, 1.25, 1.30]),
+            "{eye_path}"
+        );
+        assert_eq!(resolve_emissive_color(eye_path, &eye), [0.10, 1.25, 1.30]);
+    }
+}
+
+#[test]
+fn resolve_snow_overlay_supports_vertex_painted_snow_rocks_and_keeps_sanctuary_untouched() {
+    // AI-assisted (Antigravity / Gemini 4 Neon). Synthetic verification of Master_Rocks sw_VertexPaint
+    // snow overlay gating and non-snow Sanctuary material invariance.
+    let snow_vp_mat = scene_material(vec![
+        texture("Prop_Glacier.Textures.GlacierFront_Dif", Some("p_Diffuse"), 0),
+        texture("Prop_Terrain.Textures.Snow_Dif", Some("p_DiffuseVertexPaint"), 0),
+        texture("Common_Textures.Stub.StubGray_Gray", Some("p_DiffuseVertexPaint"), 1),
+    ]);
+    let mut vp_rock = MaterialInfo::empty();
+    vp_rock.base = Some("Common_Materials.Environment.Master_Rocks".into());
+    vp_rock.static_switches = vec![
+        ("sw_VertexPaint".into(), true),
+        ("sw_EnableSnowOnTop".into(), false),
+    ];
+    assert_eq!(
+        resolve_snow_overlay(&snow_vp_mat, &vp_rock),
+        [
+            SNOW_OVERLAY_BASE_LINEAR[0],
+            SNOW_OVERLAY_BASE_LINEAR[1],
+            SNOW_OVERLAY_BASE_LINEAR[2],
+            0.85,
+        ]
+    );
+
+    // Child overriding p_DiffuseVertexPaint to non-snow or stub stays [0.0; 4].
+    let stub_override_mat = scene_material(vec![
+        texture("Prop_Rocks.Textures.SlateRock_Dif", Some("p_Diffuse"), 0),
+        texture("Common_Textures.Stub.StubGray_Gray", Some("p_DiffuseVertexPaint"), 0),
+        texture("Prop_Terrain.Textures.Snow_Dif", Some("p_DiffuseVertexPaint"), 1),
+    ]);
+    assert_eq!(resolve_snow_overlay(&stub_override_mat, &vp_rock), [0.0; 4]);
+
+    // sw_VertexPaint = false stays [0.0; 4] even when Snow_Dif is attached.
+    let mut vp_off = vp_rock.clone();
+    vp_off.static_switches = vec![
+        ("sw_VertexPaint".into(), false),
+        ("sw_EnableSnowOnTop".into(), false),
+    ];
+    assert_eq!(resolve_snow_overlay(&snow_vp_mat, &vp_off), [0.0; 4]);
+
+    // Non-snow Sanctuary building on Master_World stays strictly [0.0; 4].
+    let sanc_building = scene_material(vec![
+        texture("Prop_SancBuildings.Textures.SancBuild1a_Dif", Some("p_Diffuse"), 0),
+        texture("Prop_Terrain.Textures.Snow_Dif", Some("p_SnowDiffuse"), 1),
+    ]);
+    let mut sanc_info = MaterialInfo::empty();
+    sanc_info.base = Some("Common_Materials.Environment.Master_World".into());
+    sanc_info.static_switches = vec![
+        ("sw_VertexPaint".into(), false),
+        ("sw_EnableSnowOnTop".into(), false),
+    ];
+    assert_eq!(resolve_snow_overlay(&sanc_building, &sanc_info), [0.0; 4]);
+}
