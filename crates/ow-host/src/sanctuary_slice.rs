@@ -5518,12 +5518,28 @@ impl CampaignMissionDef {
     }
 }
 
+fn canonical_campaign_map_name(map_name: &str) -> String {
+    let mut base = normalize_map_name(map_name);
+    if let Some(stripped) = base.strip_suffix(".umap") {
+        base = stripped.to_string();
+    }
+    match base.as_str() {
+        "glacialintro_p" | "glacialintro" | "glacial" | "glacialigloo" | "windshearwaste" => {
+            "glacial_p".to_string()
+        }
+        "southernshelf" | "southernshelftown" => "southernshelf_p".to_string(),
+        "sanctuary" => "sanctuary_p".to_string(),
+        "threehornsdivide_p" | "threehornsdivide" | "threehorns" | "ice" => "ice_p".to_string(),
+        _ => base,
+    }
+}
+
 fn campaign_map_matches(expected_map: &str, actual_map: &str) -> bool {
-    let expected = normalize_map_name(expected_map);
+    let expected = canonical_campaign_map_name(expected_map);
     if expected.is_empty() {
         return true;
     }
-    let actual = normalize_map_name(actual_map);
+    let actual = canonical_campaign_map_name(actual_map);
     !actual.is_empty() && expected == actual
 }
 
@@ -6420,10 +6436,10 @@ impl CampaignMissionRunner {
         }
     }
 
-    /// Returns the active HUD/minimap objective waypoint diamond `(location_uu, label)` for
-    /// `map_name`, scoped to the tracked active/turn-in mission (or the first active/turn-in
-    /// mission on `map_name` when no active mission is explicitly tracked).
-    pub fn active_waypoint_for_map(&self, map_name: &str) -> Option<([f64; 3], String)> {
+    fn active_waypoint_with_status_for_map(
+        &self,
+        map_name: &str,
+    ) -> Option<([f64; 3], String, CampaignMissionStatus)> {
         if map_name.trim().is_empty() {
             return None;
         }
@@ -6434,11 +6450,21 @@ impl CampaignMissionRunner {
                 CampaignMissionStatus::Active | CampaignMissionStatus::ReadyToTurnIn
             )
         {
-            return Self::mission_waypoint_for_map(tracked, map_name);
+            return Self::mission_waypoint_for_map(tracked, map_name)
+                .map(|(pos, label)| (pos, label, tracked.status));
         }
-        self.missions
-            .iter()
-            .find_map(|m| Self::mission_waypoint_for_map(m, map_name))
+        self.missions.iter().find_map(|m| {
+            Self::mission_waypoint_for_map(m, map_name)
+                .map(|(pos, label)| (pos, label, m.status))
+        })
+    }
+
+    /// Returns the active HUD/minimap objective waypoint diamond `(location_uu, label)` for
+    /// `map_name`, scoped to the tracked active/turn-in mission (or the first active/turn-in
+    /// mission on `map_name` when no active mission is explicitly tracked).
+    pub fn active_waypoint_for_map(&self, map_name: &str) -> Option<([f64; 3], String)> {
+        self.active_waypoint_with_status_for_map(map_name)
+            .map(|(pos, label, _)| (pos, label))
     }
 
     /// Returns all world-space NPC `!` (`Available`) and `?` (`ReadyToTurnIn`) markers for
@@ -6496,19 +6522,14 @@ impl CampaignMissionRunner {
                 position: v3_to_f32(marker.location_uu),
             })
             .collect();
-        if let Some((pos, label)) = self.active_waypoint_for_map(map_name) {
-            let is_turn_in = self
-                .active_mission_id
-                .as_deref()
-                .and_then(|id| self.mission(id))
-                .is_some_and(|m| m.status == CampaignMissionStatus::ReadyToTurnIn);
-            if !is_turn_in {
-                landmarks.push(MapLandmarkView {
-                    label,
-                    kind: "objective".to_string(),
-                    position: v3_to_f32(pos),
-                });
-            }
+        if let Some((pos, label, status)) = self.active_waypoint_with_status_for_map(map_name)
+            && status == CampaignMissionStatus::Active
+        {
+            landmarks.push(MapLandmarkView {
+                label,
+                kind: "objective".to_string(),
+                position: v3_to_f32(pos),
+            });
         }
         landmarks
     }
@@ -8912,5 +8933,33 @@ mod tests {
         assert!(!fallback_runner.mission("my_first_gun").unwrap().hydrated_from_game_data);
 
         let _ = std::fs::remove_dir_all(&unique_dir);
+    }
+
+    #[test]
+    fn campaign_map_aliases_and_no_duplicate_turnin_objective_landmark() {
+        let mut runner = CampaignMissionRunner::new();
+        // Map aliases match canonical cooked names across Windows/Linux/host labels.
+        assert!(!runner.npc_markers_for_map("GlacialIntro_P").is_empty());
+        assert!(!runner.npc_markers_for_map("GlacialIntro.UPK").is_empty());
+        assert!(!runner.npc_markers_for_map("Sanctuary").is_empty());
+        assert!(campaign_map_matches("SouthernShelf_P", "SouthernShelf"));
+        assert!(campaign_map_matches("Ice_P", "ThreeHornsDivide_P"));
+
+        // Accepting and finishing `rock_paper_genocide_fire` while `active_mission_id`
+        // points to an `Available` mission (`my_first_gun`) must NOT emit a duplicate
+        // "objective" landmark alongside the "turnin" landmark.
+        assert!(runner.accept_mission("rock_paper_genocide_fire").is_some());
+        runner.record_interact("sanctuary_firing_range", "Sanctuary");
+        runner.record_kill("range_target", "Sanctuary");
+        assert_eq!(
+            runner.mission("rock_paper_genocide_fire").unwrap().status,
+            CampaignMissionStatus::ReadyToTurnIn
+        );
+        let _ = runner.set_active_mission("my_first_gun");
+        let landmarks = runner.map_landmarks_for_map("Sanctuary");
+        let turnins = landmarks.iter().filter(|l| l.kind == "turnin").count();
+        let objectives = landmarks.iter().filter(|l| l.kind == "objective").count();
+        assert_eq!(turnins, 1);
+        assert_eq!(objectives, 0, "ReadyToTurnIn fallback must not emit duplicate objective landmark");
     }
 }
