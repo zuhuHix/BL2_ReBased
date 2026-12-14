@@ -1083,6 +1083,7 @@ impl PlayWorld {
                 *frame_arms_action = Some(ArmsAction::Reload);
                 if self.front_end_menu.selected_class == VaultHunterClass::Mechromancer {
                     let _ = self.skill_runtime.on_reload_or_kill(!was_empty_clip);
+                    self.sync_active_weapon_skill_modifiers();
                 }
             }
             self.spawn_tediore_throw_if_pending(throw_req);
@@ -1121,19 +1122,23 @@ impl PlayWorld {
             // Apply equipped gear / Badass Rank gun damage bonus + Gunzerking / Decepti0n multipliers
             // and Amp Shield bonus on full-shield shots (lane WD-INT / WD5 / WD6; UNVERIFIED host stand-in).
             let gear_gun_mult = (1.0 + f64::from(self.equipped_gear_stats.gun_damage_bonus)).max(0.1);
+            // Note: Gunzerking / Anarchy / Maya Wreck gun-damage multipliers are already synced into
+            // `self.gun` via `sync_active_weapon_skill_modifiers()`; apply only Zer0's cloak-breaking
+            // ambush multiplier here to avoid double-stacking.
             let skill_gun_mult = if self.skill_runtime.is_cloaked() || self.action_skill.stealth_active() {
                 let mult = if self.skill_runtime.is_cloaked() {
                     let (gun_mult, _) = self.skill_runtime.break_cloak_bonus();
                     let break_events = self.skill_runtime.on_player_attack();
                     self.process_skill_runtime_events(break_events, frame_visuals);
                     let _ = self.action_skill.break_deception_on_attack();
+                    self.sync_active_weapon_skill_modifiers();
                     gun_mult
                 } else {
                     self.action_skill.break_deception_on_attack().0
                 };
                 f64::from(mult)
             } else {
-                f64::from(self.action_skill.gun_damage_multiplier())
+                1.0
             };
             damage_val *= gear_gun_mult * skill_gun_mult;
             let (amp_dmg, amp_drain) = eval_amp_shot(
@@ -1427,13 +1432,19 @@ impl PlayWorld {
         self.push_audio_cue(PlayAudioCue::EnemyDeath);
         self.maybe_trigger_sweet_release_heal(&target_name);
 
-        if self.skill_runtime.phaselock_target_id() == Some(entity_id as u32) {
+        let masked_world_id = (entity_id as u32) & !SKILL_RANGE_TARGET_ID_BIT;
+        let siren_owned_by_phaselock_play =
+            self.front_end_menu.selected_class == VaultHunterClass::Siren && self.loadout.is_some();
+        if !siren_owned_by_phaselock_play
+            && self.skill_runtime.phaselock_target_id() == Some(masked_world_id)
+        {
             let mut dummy = ProjectileVisualFrame::default();
             let evs = self.skill_runtime.on_target_killed(Some(&self.live_skill_mods));
             self.process_skill_runtime_events(evs, &mut dummy);
         }
         if self.front_end_menu.selected_class == VaultHunterClass::Mechromancer {
             let _ = self.skill_runtime.on_reload_or_kill(false);
+            self.sync_active_weapon_skill_modifiers();
         }
         if self.action_skill.on_kill_during_skill() {
             self.heal_host_player(self.host_max_health);
@@ -1514,7 +1525,10 @@ impl PlayWorld {
                 let dismount = veh.exit_driver();
                 self.vehicles.active_vehicle_idx = None;
                 self.mover.location = dismount;
-                self.prev_location = dismount;
+                self.mover.velocity = ZERO;
+                let _ = self.mover.lift_out_of_solid(&self.world);
+                self.prev_location = self.mover.location;
+                self.prev_eye = self.mover.eye();
                 self.set_status_toast("Vehicle Destroyed!");
             }
             return;

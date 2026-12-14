@@ -1007,15 +1007,17 @@ fn ensure_combat_map_walkable_spawn(
                 break;
             }
         }
-        println!(
-            "spawn: PlayerStart did not settle on {map}; using FastTravelStationsState::initial_spawn_exit_point at ({}, {}, {}) yaw {} deg (physics {:?})",
-            ow_core::fmt::fmt_f(fallback.location[0], 1),
-            ow_core::fmt::fmt_f(fallback.location[1], 1),
-            ow_core::fmt::fmt_f(fallback.location[2], 1),
-            ow_core::fmt::fmt_f(f64::from(yaw_deg), 1),
-            fallback.physics,
-        );
-        *mover = fallback;
+        if fallback.location.iter().all(|c| c.is_finite()) && yaw_deg.is_finite() {
+            println!(
+                "spawn: PlayerStart did not settle on {map}; using FastTravelStationsState::initial_spawn_exit_point at ({}, {}, {}) yaw {} deg (physics {:?})",
+                ow_core::fmt::fmt_f(fallback.location[0], 1),
+                ow_core::fmt::fmt_f(fallback.location[1], 1),
+                ow_core::fmt::fmt_f(fallback.location[2], 1),
+                ow_core::fmt::fmt_f(f64::from(yaw_deg), 1),
+                fallback.physics,
+            );
+            *mover = fallback;
+        }
     }
 }
 
@@ -1038,7 +1040,7 @@ fn play(
     let mut current_map = map.to_string();
     if let Some(sav_path) = import_bl2_save {
         match ow_save::bl2_sav::import_bl2_sav_file(sav_path) {
-            Ok((_, summary)) => {
+            Ok((imported_save, summary)) => {
                 let map_display = if summary.last_traveled_teleporter.trim().is_empty() {
                     "<none>"
                 } else {
@@ -1051,7 +1053,6 @@ fn play(
                     summary.money,
                     map_display,
                 );
-                let imported_save = summary.to_player_save_game();
                 if let Some(slot) = save_slot {
                     let slot_path = host_save_slot_path(slot);
                     if let Err(e) = ow_save::model::write_host_session_file(&slot_path, &imported_save)
@@ -4532,10 +4533,12 @@ fn assemble_windowed_play_session(
         .with_fast_travel_stations(fast_travel_stations)
         .with_installed_travel_destinations(travel_destinations, Some(install.cooked.clone()))
         .with_inventory(inventory_state)
-        .with_cooked_campaign_missions(&install.cooked)
         .with_map_name(map)
         .with_save_slot(save_slot)
         .with_fov_deg(window.fov_deg);
+    if !fast_menu_mode {
+        sim = sim.with_cooked_campaign_missions(&install.cooked);
+    }
     if let Some(director) = world_encounters {
         sim = sim.with_world_encounters(director);
     }

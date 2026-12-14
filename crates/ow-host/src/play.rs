@@ -1283,7 +1283,7 @@ impl PlayWorld {
     pub(super) fn sync_skill_runtime_profile(&mut self) {
         let class = self.front_end_menu.selected_class;
         let base_profile = VaultHunterCombatProfile::for_class(class);
-        let profile = if class == VaultHunterClass::Siren {
+        let mut profile = if class == VaultHunterClass::Siren {
             let mut p = base_profile.with_maya_skill_modifiers(&self.live_skill_mods);
             // Fleet's shield-depleted move bonus is applied dynamically inside
             // `skill_runtime.live_move_speed_multiplier()` from `cached_maya_mods.active_fleet_move_bonus`,
@@ -1293,6 +1293,14 @@ impl PlayWorld {
         } else {
             base_profile
         };
+        if self.equipped_gear_stats.cooldown_rate_bonus.is_finite()
+            && self.equipped_gear_stats.cooldown_rate_bonus != 0.0
+        {
+            let cd_mult = (1.0 / (1.0 + self.equipped_gear_stats.cooldown_rate_bonus).max(0.25))
+                .clamp(0.25, 2.0);
+            profile.base_action_cooldown_sec =
+                (profile.base_action_cooldown_sec * cd_mult).clamp(0.5, 300.0);
+        }
         let class_changed = self.skill_runtime.class() != class;
         self.skill_runtime.set_profile(profile);
         if class_changed {
@@ -4637,21 +4645,27 @@ impl PlayWorld {
                     .action_skill_name()
                     .to_ascii_uppercase();
                 let mut hud = crate::sim::PhaselockHudState::default();
-                hud.cooldown_max = Some(self.action_skill.cooldown_duration_s);
-                let label = if self.action_skill.is_active() {
-                    hud.state_name = Some("Active".to_string());
-                    hud.duration_seconds = Some(self.action_skill.active_remaining_s);
-                    format!("{skill_name} ACTIVE")
-                } else if self.action_skill.cooldown_remaining_s > 0.0 {
-                    hud.state_name = Some("Cooldown".to_string());
-                    hud.on_cooldown = true;
-                    hud.cooldown_remaining = Some(self.action_skill.cooldown_remaining_s);
-                    let rem_secs = (self.action_skill.cooldown_remaining_s + 0.99).max(1.0) as u32;
-                    format!("{skill_name} ({rem_secs}S)")
-                } else {
-                    hud.state_name = Some("Ready".to_string());
-                    hud.cooldown_remaining = Some(0.0);
-                    format!("{skill_name} READY")
+                let cd_max = self.skill_runtime.profile().base_action_cooldown_sec;
+                hud.cooldown_max = Some(cd_max);
+                let label = match self.skill_runtime.phase() {
+                    SkillEffectsActionSkillPhase::Active => {
+                        hud.state_name = Some("Active".to_string());
+                        hud.duration_seconds = Some(self.skill_runtime.active_remaining_sec());
+                        format!("{skill_name} ACTIVE")
+                    }
+                    SkillEffectsActionSkillPhase::Cooldown => {
+                        let rem = self.skill_runtime.cooldown_remaining_sec();
+                        hud.state_name = Some("Cooldown".to_string());
+                        hud.on_cooldown = true;
+                        hud.cooldown_remaining = Some(rem);
+                        let rem_secs = (rem + 0.99).max(1.0) as u32;
+                        format!("{skill_name} ({rem_secs}S)")
+                    }
+                    _ => {
+                        hud.state_name = Some("Ready".to_string());
+                        hud.cooldown_remaining = Some(0.0);
+                        format!("{skill_name} READY")
+                    }
                 };
                 (label, hud)
             };
@@ -6687,7 +6701,13 @@ impl Simulation for PlayWorld {
             let player_fwd_f32 = [fwd_d[0] as f32, fwd_d[1] as f32, fwd_d[2] as f32];
             let skill_enemies = self.collect_skill_runtime_enemies();
             let prev_rt_phase = self.skill_runtime.phase();
-            if actions.phaselock && combat_actions_allowed {
+            // When Maya has an active live loadout, `self.phaselock_play` is the single authoritative
+            // Phaselock state machine (aim + LOS + Helios/Ruin/Elated/Sweet Release); keep `skill_runtime`
+            // out of Siren activation so Phaselock effects never double-fire or desync HUD/cooldown,
+            // while still ticking `skill_runtime` for Cloud Kill zones.
+            let siren_owned_by_phaselock_play =
+                active_class == VaultHunterClass::Siren && self.loadout.is_some();
+            if actions.phaselock && combat_actions_allowed && !siren_owned_by_phaselock_play {
                 let maya_mods_opt = (active_class == VaultHunterClass::Siren)
                     .then_some(&self.live_skill_mods);
                 let act_events = self.skill_runtime.activate(
@@ -6723,6 +6743,13 @@ impl Simulation for PlayWorld {
                 }
             }
             {
+                if active_class == VaultHunterClass::Assassin
+                    && self.skill_runtime.is_cloaked()
+                    && !self.action_skill.stealth_active()
+                {
+                    let break_evs = self.skill_runtime.on_player_attack();
+                    self.process_skill_runtime_events(break_evs, &mut frame_projectile_visuals);
+                }
                 let maya_mods_opt = (active_class == VaultHunterClass::Siren)
                     .then_some(&self.live_skill_mods);
                 let tick_events = self.skill_runtime.tick(
@@ -6762,7 +6789,7 @@ impl Simulation for PlayWorld {
                 let player_alive_for_range = self.host_down.phase() == DownPhase::Alive
                     && !self.is_player_downed_by_vm()
                     && !self.is_in_respawn_cinematic()
-                    && !self.action_skill.stealth_active();
+                    && !self.is_player_cloaked();
                 let attacks = self.sanctuary_range.step(
                     DEFAULT_STEP_SECONDS,
                     self.mover.location,
