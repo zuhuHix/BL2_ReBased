@@ -1338,9 +1338,11 @@ impl StoryInteractable {
             StoryInteractableKind::StoryPickupObject => self.state == StoryInteractableState::Ready,
             StoryInteractableKind::CannonTurret => {
                 self.state == StoryInteractableState::Intact
-                    && self
-                        .turret
-                        .is_some_and(|t| t.player_operable && t.cooldown_remaining_s <= 0.0)
+                    && self.turret.is_some_and(|t| {
+                        t.player_operable
+                            && t.cooldown_remaining_s.is_finite()
+                            && t.cooldown_remaining_s <= 0.0
+                    })
             }
             StoryInteractableKind::DestructibleFuseBox => false,
         }
@@ -1386,6 +1388,11 @@ impl StoryInteractable {
         };
         if !turret.cooldown_remaining_s.is_finite()
             || turret.cooldown_remaining_s > 0.0
+            || !turret.fire_range_uu.is_finite()
+            || turret.fire_range_uu <= 0.0
+            || !turret.fire_arc_deg.is_finite()
+            || turret.fire_arc_deg <= 0.0
+            || !turret.facing_yaw_deg.is_finite()
             || !self.position_uu.iter().all(|c| c.is_finite())
             || !target_pos.iter().all(|c| c.is_finite())
         {
@@ -1781,7 +1788,9 @@ impl StoryInteractablesState {
                 events.push(StoryInteractEvent::TurretFired {
                     id: item.id.clone(),
                     origin: item.position_uu,
-                    target_door_tag: item.target_door_tag.clone(),
+                    // Hostile turret shots must never unlock/open their own boss gate; only
+                    // player-operated breach shots or turret destruction unlock linked gates.
+                    target_door_tag: None,
                 });
             }
         }
@@ -1859,8 +1868,9 @@ pub fn apply_events_to_doors(
 /// (**UNVERIFIED** host stand-in positions and stats; keyed by `GlacialIntro_P`, `Glacial_P`,
 /// `SouthernShelf_P`, `Ice_P`, and `Sanctuary_P`).
 pub fn seed_early_game_story_interactables(map_stem: &str) -> StoryInteractablesState {
-    let stem = map_stem.trim().trim_end_matches(".upk").trim_end_matches(".UPK");
-    let canonical = match stem.to_ascii_lowercase().as_str() {
+    let lower = map_stem.trim().to_ascii_lowercase();
+    let stem = lower.strip_suffix(".upk").unwrap_or(&lower);
+    let canonical = match stem {
         "glacialintro_p" | "glacialintro" | "glacial_p" | "glacial" | "windshearwaste" => {
             "glacial_p"
         }
@@ -2341,13 +2351,37 @@ mod story_tests {
         // Target behind the turret (+X, yaw 0 vs facing 180) is outside its 90-degree fire arc.
         assert!(story.step_turrets(0.1, Some([700.0, 0.0, 120.0])).is_empty());
 
-        // Target in front (-X, 300 uu away) triggers a fire event and starts the 2.0 s cooldown.
+        // Target in front (-X, 300 uu away) triggers a fire event and starts the 2.0 s cooldown,
+        // and applying hostile fire events to doors must keep the linked boss gate locked.
+        let mut doors = DoorsState::from_doors(vec![synthetic_story_door(
+            103,
+            "Boom Bewm Gate",
+            600.0,
+            "boom_bewm_gate",
+            DoorLockState::LockedByStory {
+                reason: "Defeat Big Bertha".to_string(),
+            },
+        )]);
         let fired = story.step_turrets(0.1, Some([200.0, 0.0, 120.0]));
         assert_eq!(fired.len(), 1);
         assert!(matches!(
             &fired[0],
-            StoryInteractEvent::TurretFired { id, .. } if id == "big_bertha_turret"
+            StoryInteractEvent::TurretFired { id, target_door_tag: None, .. } if id == "big_bertha_turret"
         ));
+        assert!(apply_events_to_doors(&fired, &mut doors).is_empty());
+        assert!(doors.door_by_tag("boom_bewm_gate").unwrap().is_locked());
+
+        // Non-finite or non-positive TurretState fields never allow firing.
+        let mut bad_turret = story.items()[0].clone();
+        bad_turret.turret.as_mut().unwrap().cooldown_remaining_s = 0.0;
+        bad_turret.turret.as_mut().unwrap().fire_range_uu = f32::NAN;
+        assert!(!bad_turret.turret_can_fire_at([200.0, 0.0, 120.0]));
+        bad_turret.turret.as_mut().unwrap().fire_range_uu = -500.0;
+        assert!(!bad_turret.turret_can_fire_at([200.0, 0.0, 120.0]));
+        bad_turret.turret.as_mut().unwrap().fire_range_uu = 800.0;
+        bad_turret.turret.as_mut().unwrap().fire_arc_deg = 0.0;
+        assert!(!bad_turret.turret_can_fire_at([500.0, 0.0, 220.0]));
+        assert!(!seed_early_game_story_interactables("Glacial_P.Upk").is_empty());
 
         // While on cooldown, the turret does not fire again.
         assert!(story.step_turrets(1.0, Some([200.0, 0.0, 120.0])).is_empty());
