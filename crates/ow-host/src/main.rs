@@ -323,6 +323,8 @@ fn scene_window(
             ow_core::DetMap::new()
         }
     };
+    // `ObjectSpace` is no longer needed once materials, lights, terrain/BSP, and pillar are read.
+    drop(space);
     let planned = started.elapsed();
     let s = plan.stats;
     println!(
@@ -2501,6 +2503,14 @@ fn play_single_map(
         }
         Some(layer)
     };
+    // Release the map's `ObjectSpace` immediately when `--world-pawns` is unused (normal play case);
+    // runtime weapon/gear rebuilds use a dedicated lazy `RuntimeWeaponGearContext`.
+    let spawner_space = if window.world_pawns.is_empty() {
+        drop(space);
+        None
+    } else {
+        Some(Rc::new(RefCell::new(space)))
+    };
     let doors = if fast_menu_mode {
         ow_host::doors::DoorsState::empty()
     } else {
@@ -2641,17 +2651,18 @@ fn play_single_map(
         ow_core::fmt::fmt_f(play::step_seconds(), 6),
         play::MAX_STEPS_PER_FRAME
     );
+    let wd2_level_names: Vec<String> = scene.levels.iter().map(|l| l.name.clone()).collect();
     let defs_cell = Rc::new(RefCell::new(defs));
-    let space_cell = Rc::new(RefCell::new(space));
+    let spawner_defs = (!window.world_pawns.is_empty()).then(|| Rc::clone(&defs_cell));
     let scene_rc = Rc::new(scene);
-    let library_cell = Rc::new(RefCell::new(library));
+    let library_rc = Rc::new(library);
     let baked_rc = Rc::new(baked);
     let pillar_rc = Rc::new(pillar_textures);
     let ft_rc = Rc::new(ft_textures);
     let source = {
         let tex_defs = Rc::clone(&defs_cell);
         let tex_scene = Rc::clone(&scene_rc);
-        let tex_lib = Rc::clone(&library_cell);
+        let tex_lib = Rc::clone(&library_rc);
         let tex_baked = Rc::clone(&baked_rc);
         let tex_pillar = Rc::clone(&pillar_rc);
         let tex_ft = Rc::clone(&ft_rc);
@@ -2662,23 +2673,22 @@ fn play_single_map(
             if let Some(tex) = tex_ft.get(path) {
                 return Ok(tex.clone());
             }
-            texture_or_lighting(&tex_defs.borrow(), &tex_scene, &tex_lib.borrow(), &tex_baked, path)
+            texture_or_lighting(&tex_defs.borrow(), &tex_scene, &tex_lib, &tex_baked, path)
         })
     };
-    let gpu_source = {
-        let tex_defs = Rc::clone(&defs_cell);
-        let tex_scene = Rc::clone(&scene_rc);
-        let tex_lib = Rc::clone(&library_cell);
-        Box::new(move |path: &str| {
-            if let Some(tex) = pillar_rc.get(path) {
-                return Ok(ow_assets::texture::GpuTexture::Rgba(tex.clone()));
-            }
-            if let Some(tex) = ft_rc.get(path) {
-                return Ok(ow_assets::texture::GpuTexture::Rgba(tex.clone()));
-            }
-            texture_or_lighting_for_gpu(&tex_defs.borrow(), &tex_scene, &tex_lib.borrow(), &baked_rc, path)
-        })
-    };
+    // Move the final stack handles into `gpu_source` so `play_single_map` retains zero references to
+    // the map's `DefStore`, `Scene`, `MaterialLibrary`, `SceneLighting`, or baked pillar/FT textures:
+    // once `PlayDrawer::attach` finishes GPU upload and drops `textures` + `gpu_textures`, all decoded
+    // map UPK buffers are freed immediately before the first gameplay frame.
+    let gpu_source = Box::new(move |path: &str| {
+        if let Some(tex) = pillar_rc.get(path) {
+            return Ok(ow_assets::texture::GpuTexture::Rgba(tex.clone()));
+        }
+        if let Some(tex) = ft_rc.get(path) {
+            return Ok(ow_assets::texture::GpuTexture::Rgba(tex.clone()));
+        }
+        texture_or_lighting_for_gpu(&defs_cell.borrow(), &scene_rc, &library_rc, &baked_rc, path)
+    });
     let stats = Rc::new(RefCell::new(PlayStats::default()));
     let draw = Rc::new(RefCell::new(PlayDrawReport::default()));
     let end_shot = window.screenshot.as_ref().map(|p| {
@@ -2710,15 +2720,14 @@ fn play_single_map(
     if let Some(loadout) = play_loadout.as_ref() {
         drawer = drawer.with_prewarm_loadout_slots(loadout.slots.clone());
     }
+    let runtime_wg_ctx: Rc<RefCell<Option<Box<RuntimeWeaponGearContext>>>> = Rc::new(RefCell::new(None));
+    let runtime_wg_failed: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
     {
-        let wb_defs = Rc::clone(&defs_cell);
-        let wb_space = Rc::clone(&space_cell);
-        let wb_scene = Rc::clone(&scene_rc);
-        let wb_lib = Rc::clone(&library_cell);
         let wb_cooked = install.cooked.clone();
+        let wb_ctx = Rc::clone(&runtime_wg_ctx);
+        let wb_failed = Rc::clone(&runtime_wg_failed);
         let wb_dlc_ctx = Rc::clone(&dlc_weapon_ctx);
         let wb_dlc_failed = Rc::clone(&dlc_weapon_failed);
-        let mut base_cache = ow_core::DetMap::new();
         drawer = drawer.with_weapon_builder(Box::new(move |slot_idx, slot| {
             // If `DlcWeaponContext` is already open (e.g. from `--roll-gun` or a prior DLC weapon),
             // assemble against it directly so multi-section DLC weapons never pay a redundant base decode.
@@ -2734,15 +2743,17 @@ fn play_single_map(
             {
                 return Ok(visual);
             }
-            let base_res = ow_host::viewmodel::assemble_weapon_slot_visual(
-                slot_idx,
-                slot,
-                &mut wb_defs.borrow_mut(),
-                &mut wb_space.borrow_mut(),
-                &wb_scene,
-                &mut wb_lib.borrow_mut(),
-                &mut base_cache,
-            );
+            let base_res = with_runtime_weapon_gear_ctx(&wb_cooked, &wb_ctx, &wb_failed, |ctx| {
+                ow_host::viewmodel::assemble_weapon_slot_visual(
+                    slot_idx,
+                    slot,
+                    &mut ctx.defs,
+                    &mut ctx.space,
+                    &ctx.scene,
+                    &mut ctx.library,
+                    &mut ctx.base_cache,
+                )
+            });
             let needs_dlc = match &base_res {
                 Ok((visual, rep)) => slot_needs_dlc_fallback(slot, Some(visual), rep),
                 Err(_) => true,
@@ -2764,14 +2775,11 @@ fn play_single_map(
         }));
     }
     {
-        let tb_defs = Rc::clone(&defs_cell);
-        let tb_space = Rc::clone(&space_cell);
-        let tb_scene = Rc::clone(&scene_rc);
-        let tb_lib = Rc::clone(&library_cell);
         let tb_cooked = install.cooked.clone();
+        let tb_ctx = Rc::clone(&runtime_wg_ctx);
+        let tb_failed = Rc::clone(&runtime_wg_failed);
         let tb_dlc_ctx = Rc::clone(&dlc_weapon_ctx);
         let tb_dlc_failed = Rc::clone(&dlc_weapon_failed);
-        let mut base_cache = ow_core::DetMap::new();
         drawer = drawer.with_thumb_weapon_builder(Box::new(move |slot_idx, slot| {
             let max_mip = Some(ow_host::inventory_thumbs::WEAPON_THUMB_MAX_MIP_DIM);
             if tb_dlc_ctx.borrow().is_some()
@@ -2786,19 +2794,20 @@ fn play_single_map(
             {
                 return Ok(visual);
             }
-            let mut lib = tb_lib.borrow_mut();
-            let prev_cap = lib.set_max_decode_mip_dim(max_mip);
-            let base_res = ow_host::viewmodel::assemble_weapon_slot_visual(
-                slot_idx,
-                slot,
-                &mut tb_defs.borrow_mut(),
-                &mut tb_space.borrow_mut(),
-                &tb_scene,
-                &mut lib,
-                &mut base_cache,
-            );
-            lib.set_max_decode_mip_dim(prev_cap);
-            drop(lib);
+            let base_res = with_runtime_weapon_gear_ctx(&tb_cooked, &tb_ctx, &tb_failed, |ctx| {
+                let prev_cap = ctx.library.set_max_decode_mip_dim(max_mip);
+                let res = ow_host::viewmodel::assemble_weapon_slot_visual(
+                    slot_idx,
+                    slot,
+                    &mut ctx.defs,
+                    &mut ctx.space,
+                    &ctx.scene,
+                    &mut ctx.library,
+                    &mut ctx.base_cache,
+                );
+                ctx.library.set_max_decode_mip_dim(prev_cap);
+                res
+            });
             let needs_dlc = match &base_res {
                 Ok((visual, rep)) => slot_needs_dlc_fallback(slot, Some(visual), rep),
                 Err(_) => true,
@@ -2821,31 +2830,31 @@ fn play_single_map(
     }
     {
         let gb_cooked = install.cooked.clone();
-        let gb_defs = Rc::clone(&defs_cell);
-        let gb_space = Rc::clone(&space_cell);
-        let gb_scene = Rc::clone(&scene_rc);
-        let gb_lib = Rc::clone(&library_cell);
+        let gb_ctx = Rc::clone(&runtime_wg_ctx);
+        let gb_failed = Rc::clone(&runtime_wg_failed);
         drawer = drawer.with_gear_builder(Box::new(
             move |spec, rarity_color, max_mip_dim, prewarmed_startup, base_cache| {
-                ow_host::gear_visuals::assemble_gear_visual_with_cache(
-                    &gb_cooked,
-                    &mut gb_defs.borrow_mut(),
-                    &mut gb_space.borrow_mut(),
-                    &gb_scene,
-                    &mut gb_lib.borrow_mut(),
-                    spec,
-                    rarity_color,
-                    max_mip_dim,
-                    prewarmed_startup,
-                    base_cache,
-                )
+                with_runtime_weapon_gear_ctx(&gb_cooked, &gb_ctx, &gb_failed, |ctx| {
+                    ow_host::gear_visuals::assemble_gear_visual_with_cache(
+                        &gb_cooked,
+                        &mut ctx.defs,
+                        &mut ctx.space,
+                        &ctx.scene,
+                        &mut ctx.library,
+                        spec,
+                        rarity_color,
+                        max_mip_dim,
+                        prewarmed_startup,
+                        base_cache,
+                    )
+                })
             },
         ));
     }
-    if !window.world_pawns.is_empty() {
+    drop(runtime_wg_ctx);
+    drop(runtime_wg_failed);
+    if let (Some(spawner_defs), Some(spawner_space)) = (spawner_defs, spawner_space) {
         let roots = window.world_pawns.clone();
-        let spawner_defs = Rc::clone(&defs_cell);
-        let spawner_space = Rc::clone(&space_cell);
         drawer = drawer.with_pawn_spawner(Box::new(move |snap, placement| {
             let archetype = snap
                 .actor
@@ -3639,8 +3648,8 @@ fn play_single_map(
             if let Some(ref p) = map_upk_path {
                 pkg_paths.push(p.clone());
             }
-            for level in &scene_rc.levels {
-                let level_name = level.name.trim();
+            for level_name in &wd2_level_names {
+                let level_name = level_name.trim();
                 if level_name.is_empty() {
                     continue;
                 }
@@ -3706,6 +3715,12 @@ fn play_single_map(
     if !extracted_challenges.is_empty() {
         sim = sim.with_extracted_challenges(&extracted_challenges);
     }
+    drop(extracted_challenges);
+    drop(pre_ui_meta);
+    drop(startup_workers);
+    drop(wd2_level_names);
+    drop(dlc_weapon_ctx);
+    drop(dlc_weapon_failed);
     if let Some((sanctuary_mission, host_down_runtime)) = sanctuary_slice_wiring {
         sim = sim
             .with_sanctuary_mission(sanctuary_mission)
@@ -3743,7 +3758,7 @@ fn play_single_map(
     }
     let options = RunOptions { frames: None, vsync: window.vsync, time_limit: None };
     let input = InputCollector::new(!scripted).with_action_bridge(action_bridge.clone());
-    let code = match app::run_play(options, sim, Some(Box::new(drawer)), input) {
+    let code = match app::run_play_with_adapter(options, sim, drawer, input) {
         Ok(report) => print_run(&report, options),
         Err(e) => {
             eprintln!("ow-host: {e}");
@@ -3832,6 +3847,60 @@ fn play_single_map(
         exported_save,
         next_transition,
     }
+}
+
+/// Lazily opened `install.cooked` `DefStore` + `SceneAssets(cooked)` context for runtime weapon/gear
+/// rebuilds and 3D inventory/vendor thumbnails after the loaded map's UPK buffers are released before
+/// gameplay frame 1 (lane PERF-R2-WIRE-IGPU-AND-RAM; AI-assisted (Antigravity / Gemini 4 Neon);
+/// **UNVERIFIED** host memory optimization).
+struct RuntimeWeaponGearContext {
+    defs: DefStore,
+    space: ow_object::heap::ObjectSpace,
+    scene: Scene,
+    library: MaterialLibrary,
+    base_cache: ow_core::DetMap<String, ow_assets::skeletal_lods::NativeSkeletalMesh>,
+}
+
+impl RuntimeWeaponGearContext {
+    fn open(cooked: &Path) -> Result<Box<Self>, String> {
+        let defs = DefStore::open(cooked.to_path_buf(), IdentityPolicy::FirstInScanOrder, ParityMode::Off)
+            .map_err(|e| format!("opening runtime weapon/gear DefStore: {e}"))?;
+        let space = ow_object::heap::ObjectSpace::new();
+        let scene = Scene::empty("RuntimeWeaponGearVisuals", SceneAssets::new(cooked.to_path_buf()));
+        let library = MaterialLibrary::default();
+        Ok(Box::new(Self {
+            defs,
+            space,
+            scene,
+            library,
+            base_cache: ow_core::DetMap::new(),
+        }))
+    }
+}
+
+fn with_runtime_weapon_gear_ctx<T>(
+    cooked: &Path,
+    ctx_cell: &Rc<RefCell<Option<Box<RuntimeWeaponGearContext>>>>,
+    failed_cell: &Rc<RefCell<bool>>,
+    f: impl FnOnce(&mut RuntimeWeaponGearContext) -> Result<T, String>,
+) -> Result<T, String> {
+    if *failed_cell.borrow() {
+        return Err("runtime weapon/gear DefStore unavailable".into());
+    }
+    let mut guard = ctx_cell.borrow_mut();
+    if guard.is_none() {
+        match RuntimeWeaponGearContext::open(cooked) {
+            Ok(ctx) => *guard = Some(ctx),
+            Err(err) => {
+                *failed_cell.borrow_mut() = true;
+                return Err(err);
+            }
+        }
+    }
+    let ctx = guard
+        .as_deref_mut()
+        .ok_or_else(|| "runtime weapon/gear DefStore unavailable".to_string())?;
+    f(ctx)
 }
 
 /// Lazily opened `content_root` `DefStore` + `SceneAssets(cooked)` context for assembling DLC weapon meshes

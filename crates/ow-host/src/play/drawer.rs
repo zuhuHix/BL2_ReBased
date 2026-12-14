@@ -5,6 +5,12 @@
 //! static dynamic-light sorting/re-uploading when the camera moves `<= DYNAMIC_LIGHT_REUPLOAD_MOVE_UU`
 //! with no transient combat lights, adds zero-alloc fast paths in `encode`, and adds opt-in
 //! `OW_PERF_LOG=1` per-60-frame timing summaries (**UNVERIFIED** host performance heuristics).
+//!
+//! Lane PERF-R2-WIRE-IGPU-AND-RAM (AI-assisted (Antigravity / Gemini 4 Neon)): wires the real wgpu
+//! adapter [`wgpu::DeviceType`] (with optional `OW_GPU_PROFILE` override) into
+//! [`SceneRenderer::configure_for_device_type`], drops upload-only texture/plan/LUT buffers immediately
+//! inside [`PlayDrawer::attach`] before gameplay frame 1, and adds `prewarm_ms` / `other_ms` to
+//! `OW_PERF_LOG=1` (**UNVERIFIED** host performance heuristics).
 
 use std::sync::OnceLock;
 
@@ -64,6 +70,41 @@ pub(super) fn should_reupload_dynamic_lights(
     !dist_sq.is_finite() || dist_sq > threshold * threshold
 }
 
+/// Resolves the effective GPU [`wgpu::DeviceType`] profile from the detected wgpu adapter tier and
+/// an optional `OW_GPU_PROFILE` override (`"integrated"` / `"igpu"` / `"low"` -> [`wgpu::DeviceType::IntegratedGpu`],
+/// `"discrete"` / `"dgpu"` / `"high"` -> [`wgpu::DeviceType::DiscreteGpu`]; **UNVERIFIED** host performance profile).
+pub(super) fn resolve_effective_device_type(
+    detected: wgpu::DeviceType,
+    env_override: Option<&str>,
+) -> wgpu::DeviceType {
+    match env_override.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("integrated" | "igpu" | "low") => wgpu::DeviceType::IntegratedGpu,
+        Some("discrete" | "dgpu" | "high") => wgpu::DeviceType::DiscreteGpu,
+        _ => detected,
+    }
+}
+
+/// Resolves the effective GPU [`wgpu::DeviceType`] using the process `OW_GPU_PROFILE` environment
+/// variable if present.
+fn resolve_effective_device_type_from_env(detected: wgpu::DeviceType) -> wgpu::DeviceType {
+    let raw = std::env::var("OW_GPU_PROFILE").ok();
+    resolve_effective_device_type(detected, raw.as_deref())
+}
+
+/// Formats one concise startup notice describing the active GPU tier profile (**UNVERIFIED** host profile).
+pub(super) fn gpu_profile_startup_notice(effective: wgpu::DeviceType) -> String {
+    match effective {
+        wgpu::DeviceType::IntegratedGpu => {
+            "gpu profile: IntegratedGpu fast mode active (capped dynamic lights, detail culling)".to_string()
+        }
+        wgpu::DeviceType::Cpu | wgpu::DeviceType::VirtualGpu => format!(
+            "gpu profile: {effective:?} fast mode active (capped dynamic lights, detail culling)"
+        ),
+        wgpu::DeviceType::DiscreteGpu => "gpu profile: DiscreteGpu profile active".to_string(),
+        wgpu::DeviceType::Other => "gpu profile: Other balanced profile active".to_string(),
+    }
+}
+
 /// Per-60-frame rolling diagnostic accumulator for opt-in `OW_PERF_LOG=1` frame breakdown logging
 /// (**UNVERIFIED** host diagnostic; zero work when `OW_PERF_LOG` is unset).
 #[derive(Debug, Default)]
@@ -71,6 +112,7 @@ pub(super) struct PlayPerfLogState {
     frames: u32,
     scene_encode_ms_sum: f64,
     hud_ui_encode_ms_sum: f64,
+    prewarm_encode_ms_sum: f64,
     total_encode_ms_sum: f64,
     light_uploads_window: u32,
     last_hud_hits_base: u64,
@@ -87,6 +129,7 @@ impl PlayPerfLogState {
         culled_draws: usize,
         scene_encode_ms: f64,
         hud_ui_encode_ms: f64,
+        prewarm_encode_ms: f64,
         total_encode_ms: f64,
         light_uploaded: bool,
         last_light_count: usize,
@@ -100,6 +143,9 @@ impl PlayPerfLogState {
         if hud_ui_encode_ms.is_finite() && hud_ui_encode_ms >= 0.0 {
             self.hud_ui_encode_ms_sum += hud_ui_encode_ms;
         }
+        if prewarm_encode_ms.is_finite() && prewarm_encode_ms >= 0.0 {
+            self.prewarm_encode_ms_sum += prewarm_encode_ms;
+        }
         if total_encode_ms.is_finite() && total_encode_ms >= 0.0 {
             self.total_encode_ms_sum += total_encode_ms;
         }
@@ -112,6 +158,7 @@ impl PlayPerfLogState {
         let n = f64::from(self.frames);
         let avg_scene = self.scene_encode_ms_sum / n;
         let avg_ui = self.hud_ui_encode_ms_sum / n;
+        let avg_prewarm = self.prewarm_encode_ms_sum / n;
         let avg_total = self.total_encode_ms_sum / n;
         let window_hits = hud_hits_total.saturating_sub(self.last_hud_hits_base);
         let window_misses = hud_misses_total.saturating_sub(self.last_hud_misses_base);
@@ -127,6 +174,7 @@ impl PlayPerfLogState {
             culled_draws,
             avg_scene,
             avg_ui,
+            avg_prewarm,
             hud_hit_pct,
             self.light_uploads_window,
             last_light_count,
@@ -135,6 +183,7 @@ impl PlayPerfLogState {
         self.frames = 0;
         self.scene_encode_ms_sum = 0.0;
         self.hud_ui_encode_ms_sum = 0.0;
+        self.prewarm_encode_ms_sum = 0.0;
         self.total_encode_ms_sum = 0.0;
         self.light_uploads_window = 0;
         self.last_hud_hits_base = hud_hits_total;
@@ -151,17 +200,21 @@ pub(super) fn format_perf_log_line(
     culled_draws: usize,
     avg_scene_ms: f64,
     avg_ui_ms: f64,
+    avg_prewarm_ms: f64,
     hud_hit_pct: f64,
     light_uploads: u32,
     last_light_count: usize,
     avg_total_ms: f64,
 ) -> String {
     let total_draws = visible_draws.saturating_add(culled_draws);
+    let other_ms = (avg_total_ms - avg_scene_ms - avg_ui_ms - avg_prewarm_ms).max(0.0);
     format!(
-        "[OW_PERF] {frames}f: draws={visible_draws}/{total_draws}(culled={culled_draws}) scene={}ms ui={}ms(hud_hit={}%) lights_up={light_uploads}/{frames}(n={last_light_count}) total={}ms",
+        "[OW_PERF] {frames}f: draws={visible_draws}/{total_draws}(culled={culled_draws}) scene={}ms ui={}ms(hud_hit={}%) prewarm={}ms other={}ms lights_up={light_uploads}/{frames}(n={last_light_count}) total={}ms",
         fmt_f(avg_scene_ms, 2),
         fmt_f(avg_ui_ms, 2),
         fmt_f(hud_hit_pct, 1),
+        fmt_f(avg_prewarm_ms, 2),
+        fmt_f(other_ms, 2),
         fmt_f(avg_total_ms, 2),
     )
 }
@@ -189,8 +242,16 @@ pub struct PlayDrawer {
     pub(super) terrain_meshes: Vec<TerrainMesh>,
     pub(super) bsp_batches: Vec<BspSurfaceBatch>,
     pub(super) bsp_materials: DetMap<String, BspMaterialPaths>,
-    pub(super) textures: TextureSource,
+    /// Upload-only RGBA texture decoder closure; taken and dropped inside [`Drawer::attach`] right after GPU upload
+    /// completes so decoded UPK buffers and `DefStore`/`Scene`/`MaterialLibrary`/`SceneLighting` are freed before frame 1.
+    pub(super) textures: Option<TextureSource>,
+    /// Upload-only GPU-native texture decoder closure; taken and dropped inside [`Drawer::attach`] right after GPU upload.
     pub(super) gpu_textures: Option<GpuTextureSource>,
+    /// Effective wgpu adapter [`wgpu::DeviceType`] applied to [`SceneRenderer::configure_for_device_type`]
+    /// (detected from the real adapter, optionally overridden by `OW_GPU_PROFILE`; **UNVERIFIED** host profile).
+    pub(super) adapter_device_type: Option<wgpu::DeviceType>,
+    /// Ensures the startup GPU profile notice prints at most once per `PlayDrawer`.
+    pub(super) gpu_profile_logged: bool,
     pub(super) renderer: Option<SceneRenderer>,
     /// The placeholder first-person overlay (lane H4-WEAPON) and the last shot it draws.
     pub(super) overlay: Option<crate::overlay::Overlay>,
@@ -415,8 +476,10 @@ impl PlayDrawer {
             terrain_meshes: Vec::new(),
             bsp_batches: Vec::new(),
             bsp_materials: DetMap::new(),
-            textures,
+            textures: Some(textures),
             gpu_textures: None,
+            adapter_device_type: None,
+            gpu_profile_logged: false,
             renderer: None,
             overlay: None,
             shot: None,
@@ -558,6 +621,30 @@ impl PlayDrawer {
     pub fn with_gpu_textures(mut self, gpu_textures: GpuTextureSource) -> PlayDrawer {
         self.gpu_textures = Some(gpu_textures);
         self
+    }
+
+    /// Configures [`SceneRenderer`] for the active wgpu adapter's [`wgpu::DeviceType`] (honoring optional
+    /// `OW_GPU_PROFILE` override). Safe to call either before or after [`Drawer::attach`] (**UNVERIFIED** host profile).
+    pub fn configure_adapter(&mut self, device_type: wgpu::DeviceType) {
+        let effective = resolve_effective_device_type_from_env(device_type);
+        self.adapter_device_type = Some(effective);
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.configure_for_device_type(effective);
+        }
+        self.emit_gpu_profile_notice_once(effective);
+    }
+
+    /// Effective adapter [`wgpu::DeviceType`] configured on this drawer, if known.
+    pub fn adapter_device_type(&self) -> Option<wgpu::DeviceType> {
+        self.adapter_device_type
+    }
+
+    fn emit_gpu_profile_notice_once(&mut self, effective: wgpu::DeviceType) {
+        if self.gpu_profile_logged {
+            return;
+        }
+        self.gpu_profile_logged = true;
+        println!("{}", gpu_profile_startup_notice(effective));
     }
 
     /// Configures decoded level post-process settings and optional 256x16 colour-grading LUT (lane VP1).
@@ -2293,7 +2380,10 @@ impl Drawer for PlayDrawer {
     fn attach(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Result<(), String> {
         let started = Instant::now();
         let plan = self.plan.take().ok_or("the scene is attached already")?;
-        let mut renderer = if let Some(gpu_textures) = &mut self.gpu_textures {
+        let mut textures = self.textures.take().ok_or("the scene is attached already")?;
+        let mut gpu_textures = self.gpu_textures.take();
+        let post_process_lut = self.post_process_lut.take();
+        let mut renderer = if let Some(gpu_textures) = &mut gpu_textures {
             SceneRenderer::new_with_gpu_textures(
                 device,
                 queue,
@@ -2303,14 +2393,28 @@ impl Drawer for PlayDrawer {
                 gpu_textures,
             )?
         } else {
-            SceneRenderer::new(device, queue, format, &plan, self.lighting, &mut self.textures)?
+            SceneRenderer::new(device, queue, format, &plan, self.lighting, &mut textures)?
         };
+        // Release GPU texture decoder closure & CPU DrawPlan buffers immediately after static mesh upload!
+        drop(gpu_textures);
+        drop(plan);
+        // Auto-wire real GPU DeviceType (honoring OW_GPU_PROFILE) before initial dynamic-light upload.
+        if self.adapter_device_type.is_none()
+            && let Some(detected) = crate::app::attaching_adapter_device_type()
+        {
+            self.adapter_device_type = Some(resolve_effective_device_type_from_env(detected));
+        }
+        if let Some(effective) = self.adapter_device_type {
+            renderer.configure_for_device_type(effective);
+            self.emit_gpu_profile_notice_once(effective);
+        }
         renderer.set_post_process(
             device,
             queue,
             self.post_process.clone().unwrap_or_default(),
-            self.post_process_lut.as_ref(),
+            post_process_lut.as_ref(),
         );
+        drop(post_process_lut);
         if !self.dynamic_lights.is_empty() {
             renderer.set_dynamic_lights(queue, &self.dynamic_lights);
         }
@@ -2322,7 +2426,7 @@ impl Drawer for PlayDrawer {
                 queue,
                 scene_fmt,
                 &terrain_meshes,
-                &mut self.textures,
+                &mut textures,
             )
             .map_err(|e| format!("uploading terrain: {e}"))?;
             let stats = terrain.stats();
@@ -2331,10 +2435,11 @@ impl Drawer for PlayDrawer {
         } else {
             (0, 0)
         };
+        drop(terrain_meshes);
         let bsp_batches = std::mem::take(&mut self.bsp_batches);
         let bsp_materials = std::mem::take(&mut self.bsp_materials);
         let (uploaded_bsp_batches, uploaded_bsp_tris) = if !bsp_batches.is_empty() {
-            let textures = &mut self.textures;
+            let textures_ref = &mut textures;
             let bsp = BspRenderer::from_batches(
                 device,
                 queue,
@@ -2342,7 +2447,7 @@ impl Drawer for PlayDrawer {
                 &bsp_batches,
                 |mat_path| {
                     let paths = mat_path.and_then(|p| bsp_materials.get(p));
-                    resolve_bsp_material_input(paths, textures)
+                    resolve_bsp_material_input(paths, textures_ref)
                 },
             )
             .map_err(|e| format!("uploading BSP: {e}"))?;
@@ -2353,6 +2458,11 @@ impl Drawer for PlayDrawer {
         } else {
             (0, 0)
         };
+        drop(bsp_batches);
+        drop(bsp_materials);
+        // Release the remaining CPU texture decoder closure (and its captured DefStore/Scene/MaterialLibrary/
+        // SceneLighting/pillar/FT buffers) immediately before the first gameplay frame!
+        drop(textures);
         if let Some(arms) = &mut self.arms {
             arms.attach_with_queue(device, queue, format)?;
         }
@@ -3014,6 +3124,7 @@ impl Drawer for PlayDrawer {
         }
 
         // If the player opened Inventory before idle pre-warm finished, claim any ready off-thread results now.
+        let perf_prewarm_start = perf_log.then(Instant::now);
         if self.inventory_ui.is_some()
             && let Some(format) = self.format
         {
@@ -3030,6 +3141,7 @@ impl Drawer for PlayDrawer {
         {
             self.step_inventory_prewarm_slice(device, queue, format, size);
         }
+        let prewarm_encode_ms = perf_prewarm_start.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
 
         if let Some((_, rem)) = self.active_respawn_notice.as_mut() {
             let dt_s = dt.as_secs_f32();
@@ -3501,6 +3613,7 @@ impl Drawer for PlayDrawer {
                 culled_draws,
                 scene_encode_ms,
                 hud_ui_encode_ms,
+                prewarm_encode_ms,
                 total_encode_ms,
                 light_uploaded,
                 self.last_light_upload_count,
@@ -3552,6 +3665,12 @@ impl Drawer for PlayDrawer {
             self.report.borrow_mut().end_shot = Some(shot);
         }
         Ok(())
+    }
+}
+
+impl crate::app::AdapterDrawer for PlayDrawer {
+    fn configure_adapter(&mut self, device_type: wgpu::DeviceType) {
+        PlayDrawer::configure_adapter(self, device_type);
     }
 }
 
@@ -3686,6 +3805,59 @@ mod tests {
     }
 
     #[test]
+    fn resolve_effective_device_type_honors_env_overrides_and_falls_back_to_detected() {
+        // Integrated overrides win over DiscreteGpu detection (case- and whitespace-insensitive).
+        assert_eq!(
+            resolve_effective_device_type(wgpu::DeviceType::DiscreteGpu, Some("integrated")),
+            wgpu::DeviceType::IntegratedGpu
+        );
+        assert_eq!(
+            resolve_effective_device_type(wgpu::DeviceType::DiscreteGpu, Some(" IGPU ")),
+            wgpu::DeviceType::IntegratedGpu
+        );
+        assert_eq!(
+            resolve_effective_device_type(wgpu::DeviceType::Other, Some("LOW")),
+            wgpu::DeviceType::IntegratedGpu
+        );
+
+        // Discrete overrides win over IntegratedGpu / VirtualGpu / Cpu detection.
+        assert_eq!(
+            resolve_effective_device_type(wgpu::DeviceType::IntegratedGpu, Some("discrete")),
+            wgpu::DeviceType::DiscreteGpu
+        );
+        assert_eq!(
+            resolve_effective_device_type(wgpu::DeviceType::VirtualGpu, Some("DGPU")),
+            wgpu::DeviceType::DiscreteGpu
+        );
+        assert_eq!(
+            resolve_effective_device_type(wgpu::DeviceType::Cpu, Some(" high ")),
+            wgpu::DeviceType::DiscreteGpu
+        );
+
+        // Unset, empty, or unknown overrides fall back cleanly to the detected wgpu::DeviceType.
+        assert_eq!(
+            resolve_effective_device_type(wgpu::DeviceType::IntegratedGpu, None),
+            wgpu::DeviceType::IntegratedGpu
+        );
+        assert_eq!(
+            resolve_effective_device_type(wgpu::DeviceType::DiscreteGpu, Some("")),
+            wgpu::DeviceType::DiscreteGpu
+        );
+        assert_eq!(
+            resolve_effective_device_type(wgpu::DeviceType::VirtualGpu, Some("auto")),
+            wgpu::DeviceType::VirtualGpu
+        );
+        assert_eq!(
+            resolve_effective_device_type(wgpu::DeviceType::Other, Some("unknown")),
+            wgpu::DeviceType::Other
+        );
+
+        // Startup notices stay concise and clear.
+        assert!(gpu_profile_startup_notice(wgpu::DeviceType::IntegratedGpu).contains("IntegratedGpu fast mode active"));
+        assert!(gpu_profile_startup_notice(wgpu::DeviceType::DiscreteGpu).contains("DiscreteGpu"));
+    }
+
+    #[test]
     fn perf_log_state_emits_n6_summary_every_60_frames_with_hud_hit_rate() {
         let mut state = PlayPerfLogState::default();
         let mut hits = 0u64;
@@ -3699,28 +3871,34 @@ mod tests {
                 hits += 1;
             }
             let uploaded = i == 0;
-            let emitted = state.record_frame(400, 600, 1.5, 0.5, 2.25, uploaded, 128, hits, misses);
+            let emitted = state.record_frame(400, 600, 1.5, 0.5, 0.2, 2.25, uploaded, 128, hits, misses);
             assert!(emitted.is_none(), "frame {} should not emit early", i + 1);
         }
 
         // Frame 60 emits the concise N6-compliant summary line and resets the window.
         hits += 1;
         let line = state
-            .record_frame(400, 600, 1.5, 0.5, 2.25, true, 128, hits, misses)
+            .record_frame(400, 600, 1.5, 0.5, 0.2, 2.25, true, 128, hits, misses)
             .expect("60th frame must emit summary");
         assert!(line.contains("[OW_PERF] 60f:"), "line={line}");
         assert!(line.contains("draws=400/1000(culled=600)"), "line={line}");
         assert!(line.contains("scene=1.50ms"), "line={line}");
         assert!(line.contains("ui=0.50ms(hud_hit=75.0%)"), "line={line}");
+        assert!(line.contains("prewarm=0.20ms"), "line={line}");
+        assert!(line.contains("other=0.05ms"), "line={line}");
         assert!(line.contains("lights_up=2/60(n=128)"), "line={line}");
         assert!(line.contains("total=2.25ms"), "line={line}");
 
         // Next frame starts a fresh 60-frame window cleanly.
         assert!(
             state
-                .record_frame(400, 600, 1.0, 0.25, 1.5, false, 128, hits, misses)
+                .record_frame(400, 600, 1.0, 0.25, 0.1, 1.5, false, 128, hits, misses)
                 .is_none()
         );
+
+        // `other` clamps cleanly to 0.00ms if sub-timers slightly exceed total due to clock jitter.
+        let clamped = format_perf_log_line(60, 100, 50, 2.0, 1.0, 0.5, 50.0, 1, 16, 3.0);
+        assert!(clamped.contains("prewarm=0.50ms other=0.00ms"), "clamped={clamped}");
     }
 }
 

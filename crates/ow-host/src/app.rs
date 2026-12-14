@@ -21,6 +21,7 @@
 //! loop, not only on redraws, and the loop always asks to be woken by it: a minimised window may get no redraw at all,
 //! and the run must still end.
 
+use std::cell::Cell;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -123,6 +124,86 @@ pub struct RunReport {
     pub cursor: Vec<Grab>,
 }
 
+/// Optional adapter-configuration extension for [`Drawer`] implementations (lane PERF-R2-WIRE-IGPU-AND-RAM;
+/// AI-assisted (Antigravity / Gemini 4 Neon)). Defined here so callers can wire the active wgpu adapter's
+/// [`wgpu::DeviceType`] into drawers without modifying `crate::render::Drawer`.
+pub trait AdapterDrawer: Drawer {
+    /// Notifies the drawer of the active wgpu adapter's [`wgpu::DeviceType`]. Defaults to a no-op.
+    fn configure_adapter(&mut self, _device_type: wgpu::DeviceType) {}
+}
+
+struct PlainDrawer(Box<dyn Drawer>);
+
+impl Drawer for PlainDrawer {
+    fn window_size(&self) -> Option<(u32, u32)> {
+        self.0.window_size()
+    }
+
+    fn attach(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+    ) -> Result<(), String> {
+        self.0.attach(device, queue, format)
+    }
+
+    fn window_event(&mut self, event: &WindowEvent) {
+        self.0.window_event(event);
+    }
+
+    fn snapshot(&mut self, snapshot: &crate::sim::Snapshot) {
+        self.0.snapshot(snapshot);
+    }
+
+    fn mouse_motion(&mut self, dx: f64, dy: f64) {
+        self.0.mouse_motion(dx, dy);
+    }
+
+    fn encode(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        size: (u32, u32),
+        dt: Duration,
+    ) -> Result<(), String> {
+        self.0.encode(device, queue, encoder, target, size, dt)
+    }
+
+    fn presented(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Result<(), String> {
+        self.0.presented(device, queue)
+    }
+}
+
+impl AdapterDrawer for PlainDrawer {}
+
+thread_local! {
+    static ATTACHING_ADAPTER_DEVICE_TYPE: Cell<Option<wgpu::DeviceType>> = const { Cell::new(None) };
+}
+
+/// Returns the active wgpu adapter's [`wgpu::DeviceType`] while [`App::open`] is running [`Drawer::attach`],
+/// allowing [`Drawer`] implementations passed via [`run_play`] / [`run_with`] to observe the real adapter tier.
+pub fn attaching_adapter_device_type() -> Option<wgpu::DeviceType> {
+    ATTACHING_ADAPTER_DEVICE_TYPE.with(Cell::get)
+}
+
+struct AttachAdapterScope(Option<wgpu::DeviceType>);
+
+impl AttachAdapterScope {
+    fn enter(device_type: wgpu::DeviceType) -> Self {
+        let prev = ATTACHING_ADAPTER_DEVICE_TYPE.with(|cell| cell.replace(Some(device_type)));
+        Self(prev)
+    }
+}
+
+impl Drop for AttachAdapterScope {
+    fn drop(&mut self) {
+        ATTACHING_ADAPTER_DEVICE_TYPE.with(|cell| cell.set(self.0));
+    }
+}
+
 /// Runs the event loop on this (the main) thread until the run ends. Errors before the loop starts (no display, an
 /// event loop already made) come back as `Err`; everything after is in the report's [`Outcome`].
 pub fn run<S: Simulation>(options: RunOptions, sim: S) -> Result<RunReport, String> {
@@ -138,7 +219,7 @@ pub fn run_with<S: Simulation>(
 ) -> Result<RunReport, String> {
     let event_loop = EventLoop::new().map_err(|e| format!("cannot start the event loop: {e}"))?;
     let mut app = App::new(options, sim);
-    app.drawer = drawer;
+    app.drawer = drawer.map(|d| Box::new(PlainDrawer(d)) as Box<dyn AdapterDrawer>);
     event_loop.run_app(&mut app).map_err(|e| format!("event loop: {e}"))?;
     Ok(app.report)
 }
@@ -152,7 +233,23 @@ pub fn run_play<S: Simulation>(
 ) -> Result<RunReport, String> {
     let event_loop = EventLoop::new().map_err(|e| format!("cannot start the event loop: {e}"))?;
     let mut app = App::new(options, sim);
-    app.drawer = drawer;
+    app.drawer = drawer.map(|d| Box::new(PlainDrawer(d)) as Box<dyn AdapterDrawer>);
+    app.input = Some(input);
+    event_loop.run_app(&mut app).map_err(|e| format!("event loop: {e}"))?;
+    Ok(app.report)
+}
+
+/// [`run_play`] with an [`AdapterDrawer`] so [`AdapterDrawer::configure_adapter`] receives the real wgpu adapter's
+/// [`wgpu::DeviceType`] directly before and after [`Drawer::attach`].
+pub fn run_play_with_adapter<S: Simulation, D: AdapterDrawer + 'static>(
+    options: RunOptions,
+    sim: S,
+    drawer: D,
+    input: InputCollector,
+) -> Result<RunReport, String> {
+    let event_loop = EventLoop::new().map_err(|e| format!("cannot start the event loop: {e}"))?;
+    let mut app = App::new(options, sim);
+    app.drawer = Some(Box::new(drawer));
     app.input = Some(input);
     event_loop.run_app(&mut app).map_err(|e| format!("event loop: {e}"))?;
     Ok(app.report)
@@ -392,7 +489,7 @@ struct App<S> {
     window: Option<Arc<Window>>,
     gpu: Option<Gpu>,
     /// The renderer plugged in by [`run_with`], if any.
-    drawer: Option<Box<dyn Drawer>>,
+    drawer: Option<Box<dyn AdapterDrawer>>,
     /// The play mode's input ([`run_play`]), and the grab it has now.
     input: Option<InputCollector>,
     grab: Grab,
@@ -475,10 +572,15 @@ impl<S: Simulation> App<S> {
             Ok(gpu) => {
                 self.report.adapter = Some(gpu.adapter.clone());
                 self.report.present_mode = Some(format!("{:?}", gpu.present_mode()));
-                if let Some(drawer) = self.drawer.as_mut()
-                    && let Err(e) = drawer.attach(gpu.device(), gpu.queue(), gpu.format())
-                {
-                    return self.stop(event_loop, Outcome::Failed(format!("attaching the renderer: {e}")));
+                if let Some(drawer) = self.drawer.as_mut() {
+                    let device_type = gpu.adapter_device_type();
+                    drawer.configure_adapter(device_type);
+                    let _adapter_scope = AttachAdapterScope::enter(device_type);
+                    if let Err(e) = drawer.attach(gpu.device(), gpu.queue(), gpu.format()) {
+                        return self.stop(event_loop, Outcome::Failed(format!("attaching the renderer: {e}")));
+                    }
+                    drop(_adapter_scope);
+                    drawer.configure_adapter(device_type);
                 }
                 let size = window.inner_size();
                 self.pending.push(HostCommand::Resized { width: size.width, height: size.height });
@@ -973,5 +1075,20 @@ mod tests {
             select_control_flow(false, true, now, Some(later)),
             ControlFlow::WaitUntil(now + SKIP_WAIT)
         );
+    }
+
+    #[test]
+    fn attach_adapter_scope_sets_and_restores_device_type() {
+        assert_eq!(attaching_adapter_device_type(), None);
+        {
+            let _outer = AttachAdapterScope::enter(wgpu::DeviceType::IntegratedGpu);
+            assert_eq!(attaching_adapter_device_type(), Some(wgpu::DeviceType::IntegratedGpu));
+            {
+                let _inner = AttachAdapterScope::enter(wgpu::DeviceType::DiscreteGpu);
+                assert_eq!(attaching_adapter_device_type(), Some(wgpu::DeviceType::DiscreteGpu));
+            }
+            assert_eq!(attaching_adapter_device_type(), Some(wgpu::DeviceType::IntegratedGpu));
+        }
+        assert_eq!(attaching_adapter_device_type(), None);
     }
 }
