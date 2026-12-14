@@ -125,6 +125,7 @@ pub mod overlay;
 pub mod play;
 pub mod projectiles;
 pub mod slice_gate;
+pub mod story_actors;
 pub mod story_kismet;
 pub mod vehicles;
 pub mod weapon;
