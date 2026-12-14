@@ -1,7 +1,7 @@
 //! Clean-room Wwise `.pck` (`AKPK`) and `.bnk` (version 62) audio container reader.
 //!
-//! AI-assisted (Antigravity / Gemini 4 Neon). Lanes `A1` (`lane/a1-wwise-audio-crates`) and `WF3`
-//! (`lane/wf3-wwise-zone-music-and-npc-voice`).
+//! AI-assisted (Antigravity / Gemini 4 Neon). Lanes `A1` (`lane/a1-wwise-audio-crates`), `WF3`
+//! (`lane/wf3-wwise-zone-music-and-npc-voice`), and `STORY-A2` (`lane/story-a2-wwise-vo-dialog-audio`).
 //!
 //! Pure Rust using only `std` and `ow-core` (zero third-party dependencies). Implements the fitted container
 //! layouts and structural oracles documented in `docs/verification/SLICE_AUDIO_CHAIN.md` and
@@ -117,6 +117,12 @@ pub const BASE_PCK_PATHS: [&str; 4] = [
     "English(US)/Audio_Streaming.pck",
 ];
 
+/// Default localized voice-over language folder name observed in Borderlands 2 installs.
+pub const DEFAULT_VO_LANGUAGE: &str = "English(US)";
+
+/// Maximum number of `.pck` archives indexed by [`WwiseVoCatalog::discover`] (bounded memory/IO cap).
+pub const MAX_VO_DISCOVERY_ARCHIVES: usize = 256;
+
 /// Errors returned while reading or indexing Wwise `.pck` / `.bnk` archives.
 #[derive(Debug)]
 pub enum WwiseError {
@@ -227,6 +233,7 @@ pub struct PckArchive {
     externals: Vec<PckExternalEntry>,
     bank_index: DetMap<u32, usize>,
     stream_index: DetMap<u32, usize>,
+    external_index: DetMap<u64, usize>,
 }
 
 impl PckArchive {
@@ -327,6 +334,10 @@ impl PckArchive {
         for (idx, entry) in streams.iter().enumerate() {
             stream_index.entry(entry.id).or_insert(idx);
         }
+        let mut external_index = DetMap::default();
+        for (idx, entry) in externals.iter().enumerate() {
+            external_index.entry(entry.id).or_insert(idx);
+        }
 
         Ok(Self {
             path,
@@ -339,6 +350,7 @@ impl PckArchive {
             externals,
             bank_index,
             stream_index,
+            external_index,
         })
     }
 
@@ -382,6 +394,10 @@ impl PckArchive {
         self.stream_index.get(&source_id).map(|&idx| &self.streams[idx])
     }
 
+    pub fn find_external(&self, external_id: u64) -> Option<&PckExternalEntry> {
+        self.external_index.get(&external_id).map(|&idx| &self.externals[idx])
+    }
+
     /// Reads an exact byte slice from this `.pck` archive with strict bounds checking and no full-file copy.
     pub fn read_range(&self, offset: u64, size: u32) -> Result<Vec<u8>, WwiseError> {
         let end = offset.checked_add(u64::from(size)).ok_or_else(|| WwiseError::Malformed {
@@ -420,6 +436,15 @@ impl PckArchive {
         let entry = self
             .find_stream(source_id)
             .ok_or(WwiseError::NotFound { kind: "stream", id: source_id })?;
+        self.read_range(entry.offset, entry.size)
+    }
+
+    /// Reads the raw external `.wem` bytes for `external_id` directly from its byte span in the `.pck` file.
+    pub fn read_external(&self, external_id: u64) -> Result<Vec<u8>, WwiseError> {
+        let entry = self.find_external(external_id).ok_or(WwiseError::NotFound {
+            kind: "external",
+            id: external_id as u32,
+        })?;
         self.read_range(entry.offset, entry.size)
     }
 }
@@ -1334,6 +1359,543 @@ impl WwiseAudioStore {
         self.streams_by_lang_id.contains_key(&(lang_id, source_id))
             || self.streams_by_lang_id.contains_key(&(0, source_id))
             || self.streams_by_id.contains_key(&source_id)
+    }
+}
+
+/// Compact metadata about one `.pck` archive slot indexed by [`WwiseVoCatalog`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VoArchiveInfo {
+    pub path: PathBuf,
+    pub file_size: u64,
+    pub bank_count: usize,
+    pub stream_count: usize,
+    pub external_count: usize,
+    pub localized: bool,
+    pub is_dlc: bool,
+}
+
+#[derive(Debug, Clone)]
+struct VoArchiveSlot {
+    archive: PckArchive,
+    localized: bool,
+    is_dlc: bool,
+}
+
+/// Bounded-memory, case-insensitive Wwise voice-over and dialogue `.pck` catalog.
+///
+/// AI-assisted (Antigravity / Gemini 4 Neon). Lane `STORY-A2` (`lane/story-a2-wwise-vo-dialog-audio`).
+///
+/// Discovers base-game (`WillowGame/CookedPCConsole` on Windows, `steamassets/willowgame/cookedpcconsole` on
+/// Aspyr Linux, plus optional `Audio/` subfolders) and DLC (`DLC/*/{Lic,Compat}/Audio`) `.pck` archives using
+/// case-insensitive directory walking, never panicking when directories or files are absent.
+///
+/// Memory is strictly bounded: startup reads only `AKPK` headers and entry tables (`DetMap<u32, usize>` indices),
+/// keeping zero `.bnk` `DATA` or `.wem` media payloads resident. Voice lines and bank metadata are read on demand
+/// via [`PckArchive::read_range`].
+#[derive(Debug, Clone)]
+pub struct WwiseVoCatalog {
+    preferred_language: String,
+    archives: Vec<VoArchiveSlot>,
+    bank_index: DetMap<u32, usize>,
+    stream_index: DetMap<u32, usize>,
+    external_index: DetMap<u64, usize>,
+}
+
+impl WwiseVoCatalog {
+    /// Creates an empty catalog with the given preferred language (defaulting to [`DEFAULT_VO_LANGUAGE`]).
+    pub fn empty(preferred_language: Option<&str>) -> Self {
+        let lang = preferred_language
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_VO_LANGUAGE)
+            .to_string();
+        Self {
+            preferred_language: lang,
+            archives: Vec::new(),
+            bank_index: DetMap::default(),
+            stream_index: DetMap::default(),
+            external_index: DetMap::default(),
+        }
+    }
+
+    /// Discovers and indexes Wwise `.pck` archives under `game_root` for `preferred_language` (defaulting to
+    /// `"English(US)"`).
+    ///
+    /// Accepts either the Borderlands 2 install root (Windows `<root>/WillowGame/CookedPCConsole` or Aspyr Linux
+    /// `<root>/steamassets/willowgame/cookedpcconsole`) or a `CookedPCConsole` directory directly. Localized VO
+    /// archives are indexed before non-localized archives, and base-game archives before DLC archives.
+    /// Never panics on missing, empty, or unreadable paths.
+    pub fn discover(game_root: &Path, preferred_language: Option<&str>) -> Self {
+        let mut catalog = Self::empty(preferred_language);
+        let (cooked_dir, content_root) = match resolve_vo_roots(game_root) {
+            Some(roots) => roots,
+            None => return catalog,
+        };
+
+        let mut base_audio_roots = vec![cooked_dir.clone()];
+        if let Ok(Some(audio_sub)) = ow_core::install::resolve_child(&cooked_dir, "Audio")
+            && audio_sub.is_dir()
+        {
+            base_audio_roots.push(audio_sub);
+        }
+
+        let mut dlc_audio_roots = Vec::new();
+        if let Some(root) = content_root.as_deref() {
+            collect_dlc_audio_roots(root, &mut dlc_audio_roots);
+        }
+
+        let mut candidates: Vec<(PathBuf, bool, bool)> = Vec::new();
+        // Priority 1: Base localized VO archives (e.g. English(US)/Audio_Banks.pck, Audio_Streaming.pck).
+        for dir in &base_audio_roots {
+            if let Some(lang_dir) = find_vo_language_dir(dir, &catalog.preferred_language) {
+                for pck in collect_pck_files(&lang_dir) {
+                    candidates.push((pck, true, false));
+                }
+            }
+        }
+        // Priority 2: Base non-localized archives (e.g. Audio_Banks.pck, Audio_Streaming.pck, map .pck).
+        for dir in &base_audio_roots {
+            for pck in collect_pck_files(dir) {
+                candidates.push((pck, false, false));
+            }
+        }
+        // Priority 3: DLC localized VO archives (DLC/*/{Lic,Compat}/Audio/<lang>/*.pck).
+        for dir in &dlc_audio_roots {
+            if let Some(lang_dir) = find_vo_language_dir(dir, &catalog.preferred_language) {
+                for pck in collect_pck_files(&lang_dir) {
+                    candidates.push((pck, true, true));
+                }
+            }
+        }
+        // Priority 4: DLC non-localized archives (DLC/*/{Lic,Compat}/Audio/*.pck).
+        for dir in &dlc_audio_roots {
+            for pck in collect_pck_files(dir) {
+                candidates.push((pck, false, true));
+            }
+        }
+
+        let mut seen_paths = DetSet::default();
+        for (pck_path, localized, is_dlc) in candidates {
+            if catalog.archives.len() >= MAX_VO_DISCOVERY_ARCHIVES {
+                break;
+            }
+            let dedup_key = pck_path.to_string_lossy().to_ascii_lowercase();
+            if !seen_paths.insert(dedup_key) {
+                continue;
+            }
+            let Ok(archive) = PckArchive::open(&pck_path) else {
+                continue;
+            };
+            let slot_idx = catalog.archives.len();
+            for entry in archive.banks() {
+                catalog.bank_index.entry(entry.id).or_insert(slot_idx);
+            }
+            for entry in archive.streams() {
+                catalog.stream_index.entry(entry.id).or_insert(slot_idx);
+            }
+            for entry in archive.externals() {
+                catalog.external_index.entry(entry.id).or_insert(slot_idx);
+            }
+            catalog.archives.push(VoArchiveSlot { archive, localized, is_dlc });
+        }
+
+        catalog
+    }
+
+    pub fn preferred_language(&self) -> &str {
+        &self.preferred_language
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.archives.is_empty()
+    }
+
+    pub fn archive_count(&self) -> usize {
+        self.archives.len()
+    }
+
+    pub fn localized_archive_count(&self) -> usize {
+        self.archives.iter().filter(|slot| slot.localized).count()
+    }
+
+    pub fn dlc_archive_count(&self) -> usize {
+        self.archives.iter().filter(|slot| slot.is_dlc).count()
+    }
+
+    pub fn bank_count(&self) -> usize {
+        self.bank_index.len()
+    }
+
+    pub fn stream_count(&self) -> usize {
+        self.stream_index.len()
+    }
+
+    pub fn external_count(&self) -> usize {
+        self.external_index.len()
+    }
+
+    /// Returns compact metadata for every indexed `.pck` archive in discovery priority order.
+    pub fn archive_infos(&self) -> Vec<VoArchiveInfo> {
+        self.archives
+            .iter()
+            .map(|slot| VoArchiveInfo {
+                path: slot.archive.path().to_path_buf(),
+                file_size: slot.archive.file_size(),
+                bank_count: slot.archive.banks().len(),
+                stream_count: slot.archive.streams().len(),
+                external_count: slot.archive.externals().len(),
+                localized: slot.localized,
+                is_dlc: slot.is_dlc,
+            })
+            .collect()
+    }
+
+    /// Returns the indexed [`PckArchive`] at `slot`, if in bounds.
+    pub fn archive(&self, slot: usize) -> Option<&PckArchive> {
+        self.archives.get(slot).map(|s| &s.archive)
+    }
+
+    /// Finds an embedded bank entry by numeric `bank_id`, returning `(archive_slot, &PckEntry)`.
+    pub fn find_bank(&self, bank_id: u32) -> Option<(usize, &PckEntry)> {
+        let &slot = self.bank_index.get(&bank_id)?;
+        let entry = self.archives.get(slot)?.archive.find_bank(bank_id)?;
+        Some((slot, entry))
+    }
+
+    /// Finds an embedded bank entry by Wwise `bank_name` (hashed via [`fnv1_32`]).
+    pub fn find_bank_by_name(&self, bank_name: &str) -> Option<(usize, &PckEntry)> {
+        if bank_name.is_empty() {
+            return None;
+        }
+        self.find_bank(fnv1_32(bank_name))
+    }
+
+    /// Finds a streamed `.wem` entry by numeric `source_id`, returning `(archive_slot, &PckEntry)`.
+    pub fn find_stream(&self, source_id: u32) -> Option<(usize, &PckEntry)> {
+        let &slot = self.stream_index.get(&source_id)?;
+        let entry = self.archives.get(slot)?.archive.find_stream(source_id)?;
+        Some((slot, entry))
+    }
+
+    /// Finds an external `.wem` entry by 64-bit `external_id`, returning `(archive_slot, &PckExternalEntry)`.
+    pub fn find_external(&self, external_id: u64) -> Option<(usize, &PckExternalEntry)> {
+        let &slot = self.external_index.get(&external_id)?;
+        let entry = self.archives.get(slot)?.archive.find_external(external_id)?;
+        Some((slot, entry))
+    }
+
+    /// Returns the first streamed VO source ID from a localized `.pck` archive, if any.
+    pub fn first_localized_stream_id(&self) -> Option<u32> {
+        self.archives
+            .iter()
+            .filter(|slot| slot.localized)
+            .find_map(|slot| slot.archive.streams().first().map(|e| e.id))
+    }
+
+    /// Returns the first streamed source ID across all indexed `.pck` archives, if any.
+    pub fn first_stream_id(&self) -> Option<u32> {
+        self.archives
+            .iter()
+            .find_map(|slot| slot.archive.streams().first().map(|e| e.id))
+    }
+
+    /// Parses metadata (`BKHD`, `DIDX`, `HIRC`, `STID`, skipping `DATA`) for a single bank on demand.
+    pub fn read_bank_metadata(&self, bank_id: u32) -> Result<WwiseBank, WwiseError> {
+        let (slot, entry) = self
+            .find_bank(bank_id)
+            .ok_or(WwiseError::NotFound { kind: "bank", id: bank_id })?;
+        let pck = &self.archives[slot].archive;
+        let mut file = File::open(pck.path()).map_err(|source| WwiseError::Io {
+            path: pck.path().to_path_buf(),
+            source,
+        })?;
+        WwiseBank::parse_metadata_from_reader(&mut file, entry.offset, u64::from(entry.size), pck.path())
+    }
+
+    /// Parses metadata for a single named bank (`fnv1_32(bank_name)`) on demand, skipping `DATA`.
+    pub fn read_bank_metadata_by_name(&self, bank_name: &str) -> Result<WwiseBank, WwiseError> {
+        let bank_id = fnv1_32(bank_name);
+        self.read_bank_metadata(bank_id)
+    }
+
+    /// Reads the raw `.wem` bytes for a streamed VO `source_id` on demand via [`PckArchive::read_range`].
+    ///
+    /// Falls back to the 64-bit `externals` table (`u64::from(source_id)`) if not present in the streaming table.
+    pub fn read_vo_wem_by_source_id(&self, source_id: u32) -> Result<Vec<u8>, WwiseError> {
+        if let Some((slot, entry)) = self.find_stream(source_id) {
+            return self.archives[slot].archive.read_range(entry.offset, entry.size);
+        }
+        if let Some((slot, ext)) = self.find_external(u64::from(source_id)) {
+            return self.archives[slot].archive.read_range(ext.offset, ext.size);
+        }
+        Err(WwiseError::NotFound { kind: "VO stream", id: source_id })
+    }
+
+    /// Reads the raw `.wem` bytes for a 64-bit external `external_id` on demand via [`PckArchive::read_range`].
+    pub fn read_vo_wem_by_external_id(&self, external_id: u64) -> Result<Vec<u8>, WwiseError> {
+        let (slot, ext) = self.find_external(external_id).ok_or(WwiseError::NotFound {
+            kind: "VO external",
+            id: external_id as u32,
+        })?;
+        self.archives[slot].archive.read_range(ext.offset, ext.size)
+    }
+
+    /// Reads the raw `.wem` bytes for a resolved [`WwiseSourceRef`] on demand (streamed or in-bank `DIDX`/`DATA`).
+    pub fn read_wem_source(&self, src: &WwiseSourceRef) -> Result<Vec<u8>, WwiseError> {
+        if !src.in_bank {
+            return self.read_vo_wem_by_source_id(src.source_id);
+        }
+        let (slot, pck_entry) = self
+            .find_bank(src.bank_id)
+            .ok_or(WwiseError::NotFound { kind: "bank", id: src.bank_id })?;
+        let pck = &self.archives[slot].archive;
+        let mut file = File::open(pck.path()).map_err(|source| WwiseError::Io {
+            path: pck.path().to_path_buf(),
+            source,
+        })?;
+        let bank = WwiseBank::parse_metadata_from_reader(
+            &mut file,
+            pck_entry.offset,
+            u64::from(pck_entry.size),
+            pck.path(),
+        )?;
+        let didx_entry = bank
+            .didx
+            .get(&src.source_id)
+            .ok_or(WwiseError::NotFound { kind: "DIDX source", id: src.source_id })?;
+        let data_rel = bank.data_offset.ok_or_else(|| WwiseError::Malformed {
+            context: "WwiseVoCatalog::read_wem_source",
+            detail: format!("bank 0x{:08x} has no DATA chunk", src.bank_id),
+        })?;
+        let abs_offset = pck_entry
+            .offset
+            .checked_add(data_rel)
+            .and_then(|v| v.checked_add(u64::from(didx_entry.offset)))
+            .ok_or_else(|| WwiseError::Malformed {
+                context: "WwiseVoCatalog::read_wem_source",
+                detail: "in-bank wem offset overflow".to_string(),
+            })?;
+        pck.read_range(abs_offset, didx_entry.size)
+    }
+
+    /// Resolves playable `.wem` sources for `event_name` (via [`fnv1_32`], with `"Ak_"` prefix fallback) inside
+    /// a specific named bank (`bank_name`).
+    pub fn resolve_event_sources_in_bank(
+        &self,
+        bank_name: &str,
+        event_name: &str,
+    ) -> Result<Vec<WwiseSourceRef>, WwiseError> {
+        let bank_id = fnv1_32(bank_name);
+        let bank = self.read_bank_metadata(bank_id)?;
+        let direct = self.collect_bank_event_sources(&bank, fnv1_32(event_name));
+        if !direct.is_empty() {
+            return Ok(direct);
+        }
+        if event_name.len() > 3 && event_name.as_bytes()[..3].eq_ignore_ascii_case(b"ak_") {
+            return Ok(self.collect_bank_event_sources(&bank, fnv1_32(&event_name[3..])));
+        }
+        Ok(Vec::new())
+    }
+
+    /// Resolves playable `.wem` sources for numeric `event_id` inside a specific numeric `bank_id`.
+    pub fn resolve_event_id_sources_in_bank(
+        &self,
+        bank_id: u32,
+        event_id: u32,
+    ) -> Result<Vec<WwiseSourceRef>, WwiseError> {
+        let bank = self.read_bank_metadata(bank_id)?;
+        Ok(self.collect_bank_event_sources(&bank, event_id))
+    }
+
+    /// Resolves playable `.wem` sources for `event_name` (via [`fnv1_32`], with `"Ak_"` prefix fallback) across
+    /// indexed archives, searching localized VO banks first on demand without retaining `DATA` payloads.
+    pub fn resolve_event_sources(&self, event_name: &str) -> Vec<WwiseSourceRef> {
+        if event_name.is_empty() {
+            return Vec::new();
+        }
+        let direct = self.resolve_event_by_id(fnv1_32(event_name));
+        if !direct.is_empty() {
+            return direct;
+        }
+        if event_name.len() > 3 && event_name.as_bytes()[..3].eq_ignore_ascii_case(b"ak_") {
+            return self.resolve_event_by_id(fnv1_32(&event_name[3..]));
+        }
+        Vec::new()
+    }
+
+    /// Resolves playable `.wem` sources for numeric `event_id` across indexed archives, scanning localized VO banks
+    /// first and stopping on the first bank that yields playable sources.
+    pub fn resolve_event_by_id(&self, event_id: u32) -> Vec<WwiseSourceRef> {
+        for slot in &self.archives {
+            if slot.archive.banks().is_empty() {
+                continue;
+            }
+            let Ok(mut file) = File::open(slot.archive.path()) else {
+                continue;
+            };
+            for &entry in slot.archive.banks() {
+                let Ok(bank) = WwiseBank::parse_metadata_from_reader(
+                    &mut file,
+                    entry.offset,
+                    u64::from(entry.size),
+                    slot.archive.path(),
+                ) else {
+                    continue;
+                };
+                if !bank.events.contains_key(&event_id) {
+                    continue;
+                }
+                let sources = self.collect_bank_event_sources(&bank, event_id);
+                if !sources.is_empty() {
+                    return sources;
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    fn collect_bank_event_sources(&self, bank: &WwiseBank, event_id: u32) -> Vec<WwiseSourceRef> {
+        let sounds = bank.resolve_event_sounds(event_id);
+        let mut seen = DetSet::default();
+        let mut out = Vec::new();
+        for snd in sounds {
+            if let Some(src) = self.sound_to_source_ref(bank, snd)
+                && seen.insert((src.source_id, src.in_bank))
+            {
+                out.push(src);
+            }
+        }
+        out
+    }
+
+    fn sound_to_source_ref(&self, bank: &WwiseBank, snd: HircSound) -> Option<WwiseSourceRef> {
+        if snd.plugin_id == WWISE_PLUGIN_GENERATOR {
+            return None;
+        }
+        if snd.stream_type == 0 {
+            if bank.didx.contains_key(&snd.source_id) {
+                Some(WwiseSourceRef { bank_id: bank.bank_id, source_id: snd.source_id, in_bank: true })
+            } else {
+                None
+            }
+        } else if self.stream_index.contains_key(&snd.source_id)
+            || self.external_index.contains_key(&u64::from(snd.source_id))
+        {
+            Some(WwiseSourceRef { bank_id: bank.bank_id, source_id: snd.source_id, in_bank: false })
+        } else if bank.didx.contains_key(&snd.source_id) {
+            Some(WwiseSourceRef { bank_id: bank.bank_id, source_id: snd.source_id, in_bank: true })
+        } else {
+            None
+        }
+    }
+}
+
+fn vo_path_sort_key(path: &Path) -> (String, String) {
+    let exact = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+    (exact.to_ascii_lowercase(), exact)
+}
+
+fn resolve_vo_roots(game_root: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
+    if let Ok(Some(cooked)) = ow_core::install::cooked_folder(game_root) {
+        let content_root = cooked.parent().and_then(Path::parent).map(Path::to_path_buf);
+        return Some((cooked, content_root));
+    }
+    if !game_root.is_dir() {
+        return None;
+    }
+    // Caller passed CookedPCConsole (or a synthetic audio directory) directly.
+    let content_root = game_root.parent().and_then(Path::parent).map(Path::to_path_buf);
+    Some((game_root.to_path_buf(), content_root))
+}
+
+fn collect_pck_files(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("pck"))
+        })
+        .collect();
+    files.sort_by_key(|p| vo_path_sort_key(p));
+    files
+}
+
+fn find_vo_language_dir(audio_root: &Path, preferred_language: &str) -> Option<PathBuf> {
+    if let Ok(Some(exact)) = ow_core::install::resolve_child(audio_root, preferred_language)
+        && exact.is_dir()
+    {
+        return Some(exact);
+    }
+
+    let pref_lower = preferred_language.to_ascii_lowercase();
+    if pref_lower.len() >= 2
+        && let Ok(entries) = std::fs::read_dir(audio_root)
+    {
+        let mut subdirs: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        subdirs.sort_by_key(|p| vo_path_sort_key(p));
+        for sub in subdirs {
+            if let Some(name) = sub.file_name().and_then(|n| n.to_str()) {
+                let lower = name.to_ascii_lowercase();
+                if lower != "audio" && lower.starts_with(&pref_lower) {
+                    return Some(sub);
+                }
+            }
+        }
+    }
+
+    if !preferred_language.eq_ignore_ascii_case(DEFAULT_VO_LANGUAGE)
+        && let Ok(Some(default_dir)) = ow_core::install::resolve_child(audio_root, DEFAULT_VO_LANGUAGE)
+        && default_dir.is_dir()
+    {
+        return Some(default_dir);
+    }
+    None
+}
+
+fn collect_dlc_audio_roots(content_root: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(Some(dlc_dir)) = ow_core::install::resolve_child(content_root, "DLC") else {
+        return;
+    };
+    if !dlc_dir.is_dir() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(&dlc_dir) else {
+        return;
+    };
+    let mut dlcs: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    dlcs.sort_by_key(|p| vo_path_sort_key(p));
+
+    for dlc in dlcs {
+        for branch in ["Lic", "Compat"] {
+            let Ok(Some(branch_dir)) = ow_core::install::resolve_child(&dlc, branch) else {
+                continue;
+            };
+            if !branch_dir.is_dir() {
+                continue;
+            }
+            if let Ok(Some(audio_dir)) = ow_core::install::resolve_child(&branch_dir, "Audio")
+                && audio_dir.is_dir()
+            {
+                out.push(audio_dir);
+            }
+        }
     }
 }
 
@@ -2257,5 +2819,365 @@ mod discovery_tests {
             .expect("candidate within scan bound should resolve");
         assert_eq!(hit.0, "Play_Late_Candidate");
         assert_eq!(hit.1.source_id, 8101);
+    }
+}
+
+#[cfg(test)]
+mod vo_catalog_tests {
+    use super::*;
+    use std::fs;
+    use std::time::Instant;
+
+    struct VoTempDir(PathBuf);
+
+    impl VoTempDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("ow-assets-vo-story-a2-{tag}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for VoTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn chunk(tag: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + payload.len());
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn synth_pcm_wem(sample_rate: u32, payload: &[u8]) -> Vec<u8> {
+        let mut fmt = Vec::new();
+        fmt.extend_from_slice(&1u16.to_le_bytes());
+        fmt.extend_from_slice(&1u16.to_le_bytes());
+        fmt.extend_from_slice(&sample_rate.to_le_bytes());
+        fmt.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        fmt.extend_from_slice(&2u16.to_le_bytes());
+        fmt.extend_from_slice(&16u16.to_le_bytes());
+        let mut wave = Vec::new();
+        wave.extend_from_slice(b"WAVE");
+        wave.extend_from_slice(&chunk(b"fmt ", &fmt));
+        wave.extend_from_slice(&chunk(b"data", payload));
+        let mut riff = Vec::new();
+        riff.extend_from_slice(b"RIFF");
+        riff.extend_from_slice(&(wave.len() as u32).to_le_bytes());
+        riff.extend_from_slice(&wave);
+        riff
+    }
+
+    fn synth_streamed_vo_bank(bank_name: &str, events: &[(&str, u32)]) -> (u32, Vec<u8>) {
+        let bank_id = fnv1_32(bank_name);
+        let mut bkhd = Vec::new();
+        bkhd.extend_from_slice(&62u32.to_le_bytes());
+        bkhd.extend_from_slice(&bank_id.to_le_bytes());
+
+        let mut hirc_body = Vec::new();
+        let mut hirc_count = 0u32;
+        for (idx, &(ev_name, source_id)) in events.iter().enumerate() {
+            let sound_id = 500u32 + idx as u32;
+            let action_id = 600u32 + idx as u32;
+
+            // Streamed HIRC Sound (stream_type = 1)
+            hirc_body.push(HIRC_SOUND);
+            hirc_body.extend_from_slice(&16u32.to_le_bytes());
+            hirc_body.extend_from_slice(&sound_id.to_le_bytes());
+            hirc_body.extend_from_slice(&0x0004_0001u32.to_le_bytes());
+            hirc_body.extend_from_slice(&1u32.to_le_bytes());
+            hirc_body.extend_from_slice(&source_id.to_le_bytes());
+
+            // Play Action
+            hirc_body.push(HIRC_ACTION);
+            hirc_body.extend_from_slice(&17u32.to_le_bytes());
+            hirc_body.extend_from_slice(&action_id.to_le_bytes());
+            hirc_body.extend_from_slice(&HIRC_ACTION_PLAY.to_le_bytes());
+            hirc_body.extend_from_slice(&sound_id.to_le_bytes());
+            hirc_body.extend_from_slice(&[0, 0, 4]);
+            hirc_body.extend_from_slice(&bank_id.to_le_bytes());
+
+            // Event
+            hirc_body.push(HIRC_EVENT);
+            hirc_body.extend_from_slice(&12u32.to_le_bytes());
+            hirc_body.extend_from_slice(&fnv1_32(ev_name).to_le_bytes());
+            hirc_body.extend_from_slice(&1u32.to_le_bytes());
+            hirc_body.extend_from_slice(&action_id.to_le_bytes());
+
+            hirc_count += 3;
+        }
+
+        let mut hirc = Vec::with_capacity(4 + hirc_body.len());
+        hirc.extend_from_slice(&hirc_count.to_le_bytes());
+        hirc.extend_from_slice(&hirc_body);
+
+        let mut stid = Vec::new();
+        stid.extend_from_slice(&1u32.to_le_bytes());
+        stid.extend_from_slice(&1u32.to_le_bytes());
+        stid.extend_from_slice(&bank_id.to_le_bytes());
+        stid.push(bank_name.len() as u8);
+        stid.extend_from_slice(bank_name.as_bytes());
+
+        let mut bnk = Vec::new();
+        bnk.extend_from_slice(&chunk(b"BKHD", &bkhd));
+        bnk.extend_from_slice(&chunk(b"HIRC", &hirc));
+        bnk.extend_from_slice(&chunk(b"STID", &stid));
+        (bank_id, bnk)
+    }
+
+    fn synth_full_pck(
+        banks: &[(u32, &[u8])],
+        streams: &[(u32, &[u8])],
+        externals: &[(u64, &[u8])],
+    ) -> Vec<u8> {
+        let lang_size = 4u32;
+        let bank_size = 4u32 + (banks.len() as u32) * 20;
+        let stream_size = 4u32 + (streams.len() as u32) * 20;
+        let ext_size = 4u32 + (externals.len() as u32) * 24;
+        let header_size = 20 + lang_size + bank_size + stream_size + ext_size;
+        let mut cursor = (8 + header_size) as usize;
+
+        let mut pck = Vec::new();
+        pck.extend_from_slice(b"AKPK");
+        pck.extend_from_slice(&header_size.to_le_bytes());
+        pck.extend_from_slice(&1u32.to_le_bytes());
+        pck.extend_from_slice(&lang_size.to_le_bytes());
+        pck.extend_from_slice(&bank_size.to_le_bytes());
+        pck.extend_from_slice(&stream_size.to_le_bytes());
+        pck.extend_from_slice(&ext_size.to_le_bytes());
+        pck.extend_from_slice(&0u32.to_le_bytes()); // lang count
+
+        pck.extend_from_slice(&(banks.len() as u32).to_le_bytes());
+        for &(bank_id, bytes) in banks {
+            pck.extend_from_slice(&bank_id.to_le_bytes());
+            pck.extend_from_slice(&1u32.to_le_bytes());
+            pck.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            pck.extend_from_slice(&(cursor as u32).to_le_bytes());
+            pck.extend_from_slice(&0u32.to_le_bytes());
+            cursor += bytes.len();
+        }
+
+        pck.extend_from_slice(&(streams.len() as u32).to_le_bytes());
+        for &(source_id, bytes) in streams {
+            pck.extend_from_slice(&source_id.to_le_bytes());
+            pck.extend_from_slice(&1u32.to_le_bytes());
+            pck.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            pck.extend_from_slice(&(cursor as u32).to_le_bytes());
+            pck.extend_from_slice(&0u32.to_le_bytes());
+            cursor += bytes.len();
+        }
+
+        pck.extend_from_slice(&(externals.len() as u32).to_le_bytes());
+        for &(ext_id, bytes) in externals {
+            pck.extend_from_slice(&ext_id.to_le_bytes());
+            pck.extend_from_slice(&1u32.to_le_bytes());
+            pck.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            pck.extend_from_slice(&(cursor as u32).to_le_bytes());
+            pck.extend_from_slice(&0u32.to_le_bytes());
+            cursor += bytes.len();
+        }
+
+        for &(_, bytes) in banks {
+            pck.extend_from_slice(bytes);
+        }
+        for &(_, bytes) in streams {
+            pck.extend_from_slice(bytes);
+        }
+        for &(_, bytes) in externals {
+            pck.extend_from_slice(bytes);
+        }
+        pck
+    }
+
+    #[test]
+    fn vo_catalog_discovers_windows_base_audio_and_dlc_layout() {
+        let root = VoTempDir::new("windows-layout");
+        let cooked = root.0.join("WillowGame").join("CookedPCConsole");
+        let en_dir = cooked.join("English(US)");
+        let audio_sub = cooked.join("Audio");
+        let dlc_en = root.0.join("DLC").join("SynthPack").join("Lic").join("Audio").join("English(US)");
+        let dlc_fr = root.0.join("DLC").join("SynthPack").join("Compat").join("Audio").join("French(France)");
+        fs::create_dir_all(&en_dir).unwrap();
+        fs::create_dir_all(&audio_sub).unwrap();
+        fs::create_dir_all(&dlc_en).unwrap();
+        fs::create_dir_all(&dlc_fr).unwrap();
+
+        let (vo_bank_id, vo_bank) = synth_streamed_vo_bank(
+            "Startup_Voice",
+            &[("Play_VO_Synth_Echo_01", 900_001), ("Play_VO_Synth_Ext_02", 900_002)],
+        );
+        let (sfx_bank_id, sfx_bank) = synth_streamed_vo_bank("Startup_SFX", &[("Play_SFX_Synth", 900_003)]);
+        let wem_intro = synth_pcm_wem(24_000, &[10, 20, 30, 40]);
+        let wem_ext = synth_pcm_wem(24_000, &[50, 60, 70, 80]);
+        let wem_sfx = synth_pcm_wem(48_000, &[1, 2, 3, 4]);
+        let wem_dlc_en = synth_pcm_wem(24_000, &[91, 92, 93, 94]);
+        let wem_dlc_fr = synth_pcm_wem(24_000, &[11, 22, 33, 44]);
+
+        fs::write(en_dir.join("Audio_Banks.pck"), synth_full_pck(&[(vo_bank_id, &vo_bank)], &[], &[])).unwrap();
+        fs::write(
+            en_dir.join("Audio_Streaming.pck"),
+            synth_full_pck(&[], &[(900_001, &wem_intro)], &[(900_002, &wem_ext)]),
+        )
+        .unwrap();
+        fs::write(cooked.join("Audio_Banks.pck"), synth_full_pck(&[(sfx_bank_id, &sfx_bank)], &[], &[])).unwrap();
+        fs::write(audio_sub.join("Audio_Extra.pck"), synth_full_pck(&[], &[(900_003, &wem_sfx)], &[])).unwrap();
+        fs::write(
+            dlc_en.join("Audio_Streaming_synth.pck"),
+            synth_full_pck(&[], &[(900_010, &wem_dlc_en)], &[]),
+        )
+        .unwrap();
+        fs::write(
+            dlc_fr.join("Audio_Streaming_synth.pck"),
+            synth_full_pck(&[], &[(900_020, &wem_dlc_fr)], &[]),
+        )
+        .unwrap();
+
+        let catalog = WwiseVoCatalog::discover(&root.0, None);
+        assert_eq!(catalog.preferred_language(), DEFAULT_VO_LANGUAGE);
+        assert_eq!(catalog.archive_count(), 5);
+        assert_eq!(catalog.localized_archive_count(), 3);
+        assert_eq!(catalog.dlc_archive_count(), 1);
+        assert_eq!(catalog.bank_count(), 2);
+        assert_eq!(catalog.stream_count(), 3);
+        assert_eq!(catalog.external_count(), 1);
+
+        // French DLC archive was NOT loaded when preferred_language defaulted to English(US).
+        assert!(catalog.find_stream(900_020).is_none());
+        assert!(catalog.find_stream(900_010).is_some());
+
+        // Bank lookup by name and numeric ID.
+        assert!(catalog.find_bank_by_name("Startup_Voice").is_some());
+        assert!(catalog.find_bank(vo_bank_id).is_some());
+        assert!(catalog.find_bank_by_name("Missing_Bank").is_none());
+
+        // Streamed and external VO lookup via read_vo_wem_by_source_id.
+        assert_eq!(catalog.read_vo_wem_by_source_id(900_001).unwrap(), wem_intro);
+        assert_eq!(catalog.read_vo_wem_by_source_id(900_002).unwrap(), wem_ext);
+        assert_eq!(catalog.read_vo_wem_by_external_id(900_002).unwrap(), wem_ext);
+        assert_eq!(catalog.read_vo_wem_by_source_id(900_010).unwrap(), wem_dlc_en);
+        assert_eq!(catalog.first_localized_stream_id(), Some(900_001));
+
+        // Event resolution in named bank (exact + Ak_ prefix fallback) and across catalog.
+        let in_bank = catalog
+            .resolve_event_sources_in_bank("Startup_Voice", "Ak_Play_VO_Synth_Echo_01")
+            .expect("resolve in Startup_Voice");
+        assert_eq!(in_bank, vec![WwiseSourceRef { bank_id: vo_bank_id, source_id: 900_001, in_bank: false }]);
+        assert_eq!(catalog.read_wem_source(&in_bank[0]).unwrap(), wem_intro);
+
+        let by_id = catalog
+            .resolve_event_id_sources_in_bank(vo_bank_id, fnv1_32("Play_VO_Synth_Ext_02"))
+            .expect("resolve by id");
+        assert_eq!(by_id, vec![WwiseSourceRef { bank_id: vo_bank_id, source_id: 900_002, in_bank: false }]);
+
+        let global = catalog.resolve_event_sources("Play_VO_Synth_Echo_01");
+        assert_eq!(global, in_bank);
+
+        // Requesting French(France) selects French DLC archive while gracefully falling back to English(US) where French is absent.
+        let fr_catalog = WwiseVoCatalog::discover(&root.0, Some("French(France)"));
+        assert_eq!(fr_catalog.read_vo_wem_by_source_id(900_020).unwrap(), wem_dlc_fr);
+        assert_eq!(fr_catalog.read_vo_wem_by_source_id(900_001).unwrap(), wem_intro);
+    }
+
+    #[test]
+    fn vo_catalog_discovers_linux_aspyr_lowercase_layout() {
+        let root = VoTempDir::new("linux-aspyr");
+        let cooked = root.0.join("steamassets").join("willowgame").join("cookedpcconsole");
+        let en_dir = cooked.join("english(us)");
+        let dlc_en = root.0.join("steamassets").join("dlc").join("orchidsynth").join("lic").join("audio").join("english(us)");
+        fs::create_dir_all(&en_dir).unwrap();
+        fs::create_dir_all(&dlc_en).unwrap();
+
+        let (bank_id, bank) = synth_streamed_vo_bank("Sanctuary_P_Voice", &[("Play_VO_Linux_Test", 880_001)]);
+        let wem_base = synth_pcm_wem(24_000, &[7, 8, 9, 10]);
+        let wem_dlc = synth_pcm_wem(24_000, &[17, 18, 19, 20]);
+
+        fs::write(en_dir.join("audio_banks.pck"), synth_full_pck(&[(bank_id, &bank)], &[], &[])).unwrap();
+        fs::write(en_dir.join("audio_streaming.pck"), synth_full_pck(&[], &[(880_001, &wem_base)], &[])).unwrap();
+        fs::write(dlc_en.join("audio_streaming_orchid.pck"), synth_full_pck(&[], &[(880_002, &wem_dlc)], &[])).unwrap();
+
+        let catalog = WwiseVoCatalog::discover(&root.0, Some("English(US)"));
+        assert_eq!(catalog.archive_count(), 3);
+        assert_eq!(catalog.localized_archive_count(), 3);
+        assert_eq!(catalog.dlc_archive_count(), 1);
+        assert!(catalog.find_bank_by_name("Sanctuary_P_Voice").is_some());
+        assert_eq!(catalog.read_vo_wem_by_source_id(880_001).unwrap(), wem_base);
+        assert_eq!(catalog.read_vo_wem_by_source_id(880_002).unwrap(), wem_dlc);
+
+        let sources = catalog.resolve_event_sources("Ak_Play_VO_Linux_Test");
+        assert_eq!(sources, vec![WwiseSourceRef { bank_id, source_id: 880_001, in_bank: false }]);
+    }
+
+    #[test]
+    fn vo_catalog_handles_missing_paths_and_corrupt_pcks_cleanly() {
+        let missing = std::env::temp_dir().join(format!("ow-assets-missing-vo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&missing);
+        let empty = WwiseVoCatalog::discover(&missing, None);
+        assert!(empty.is_empty());
+        assert_eq!(empty.archive_count(), 0);
+        assert_eq!(empty.bank_count(), 0);
+        assert_eq!(empty.stream_count(), 0);
+        assert!(empty.find_bank(123).is_none());
+        assert!(empty.find_stream(456).is_none());
+        assert!(matches!(empty.read_vo_wem_by_source_id(456), Err(WwiseError::NotFound { .. })));
+        assert!(empty.resolve_event_sources("Play_Anything").is_empty());
+
+        // Corrupt .pck next to a valid .pck: skips corrupt file without panicking.
+        let dir = VoTempDir::new("corrupt-skip");
+        let wem = synth_pcm_wem(24_000, &[42, 43, 44, 45]);
+        fs::write(dir.0.join("Audio_Corrupt.pck"), b"NOT_AKPK_TRUNCATED").unwrap();
+        fs::write(dir.0.join("Audio_Valid.pck"), synth_full_pck(&[], &[(700_001, &wem)], &[])).unwrap();
+
+        let catalog = WwiseVoCatalog::discover(&dir.0, None);
+        assert_eq!(catalog.archive_count(), 1);
+        assert_eq!(catalog.stream_count(), 1);
+        assert_eq!(catalog.read_vo_wem_by_source_id(700_001).unwrap(), wem);
+    }
+
+    #[test]
+    #[ignore = "requires local Borderlands 2 installation"]
+    fn real_install_vo_catalog_discovers_and_reads_real_vo_wem() {
+        let root = std::env::var_os("OPENWILLOW_BL2")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2"));
+        if !root.is_dir() {
+            eprintln!("skipping real_install_vo_catalog_discovers_and_reads_real_vo_wem: BL2 not found at {}", root.display());
+            return;
+        }
+
+        let t0 = Instant::now();
+        let catalog = WwiseVoCatalog::discover(&root, None);
+        let elapsed_ms = t0.elapsed().as_millis();
+        eprintln!(
+            "WwiseVoCatalog::discover: {} archives ({} localized, {} DLC), {} banks, {} streams, {} externals in {} ms",
+            catalog.archive_count(),
+            catalog.localized_archive_count(),
+            catalog.dlc_archive_count(),
+            catalog.bank_count(),
+            catalog.stream_count(),
+            catalog.external_count(),
+            elapsed_ms
+        );
+
+        assert!(catalog.archive_count() >= 4, "expected at least 4 base-game .pck archives");
+        assert!(catalog.localized_archive_count() >= 2, "expected localized VO .pck archives");
+        assert!(catalog.bank_count() >= 100, "expected >= 100 banks, got {}", catalog.bank_count());
+        assert!(catalog.stream_count() >= 15_000, "expected >= 15,000 streams, got {}", catalog.stream_count());
+
+        // Resolve Startup_Voice event on demand without loading DATA payloads.
+        let sources = catalog
+            .resolve_event_sources_in_bank("Startup_Voice", "Ak_Play_VOSQ_RockPaperGeno_01_EchoX_Marcus")
+            .expect("resolve VO event in Startup_Voice");
+        assert!(!sources.is_empty(), "expected at least one VO source for Marcus ECHO event");
+        assert!(!sources[0].in_bank, "VO line should be streamed");
+
+        let wem = catalog.read_vo_wem_by_source_id(sources[0].source_id).expect("read streamed VO .wem");
+        let hdr = parse_wem_header(&wem).expect("parse VO .wem header");
+        assert_eq!(hdr.format_tag, 0xFFFF, "expected Wwise Vorbis 0xFFFF VO stream");
+        assert!(hdr.sample_rate >= 8_000 && hdr.sample_rate <= 96_000);
+        assert!(hdr.channels == 1 || hdr.channels == 2);
     }
 }

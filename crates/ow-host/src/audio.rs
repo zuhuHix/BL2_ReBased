@@ -1,8 +1,8 @@
 //! Real-time Wwise `.wem` audio decoder, software stereo mixer, and `cpal` output engine.
 //!
 //! AI-assisted (Antigravity / Gemini 4 Neon). Lanes `A1` (`lane/a1-wwise-audio-crates`), `WA2`
-//! (`lane/wa2-wwise-combat-shield-ffyl-and-spatial-audio`), and `WD8`
-//! (`lane/wd8-combat-surface-and-ambient-audio`).
+//! (`lane/wa2-wwise-combat-shield-ffyl-and-spatial-audio`), `WD8`
+//! (`lane/wd8-combat-surface-and-ambient-audio`), and `STORY-A2` (`lane/story-a2-wwise-vo-dialog-audio`).
 //!
 //! Uses the three maintainer-approved audio crates (2026-12-08, `THIRD_PARTY.md`):
 //! - `ww2ogg` (`0.1.0`, `BSD-3-Clause`): converts Wwise RIFF Vorbis `.wem` blobs (`fmt ` tag `0xFFFF`) to standard
@@ -25,7 +25,9 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, StreamConfig};
 use lewton::inside_ogg::OggStreamReader;
 use lewton::samples::InterleavedSamples;
-use ow_assets::wwise::{SWITCH_FIRST_PERSON, WwiseAudioStore, WwiseError, WwiseSourceRef, parse_wem_header};
+use ow_assets::wwise::{
+    SWITCH_FIRST_PERSON, WwiseAudioStore, WwiseError, WwiseSourceRef, WwiseVoCatalog, parse_wem_header,
+};
 use ow_core::num::sqrt_f64;
 use ww2ogg::{CodebookLibrary, ForcePacketFormat, WwiseRiffVorbis};
 
@@ -43,6 +45,46 @@ pub const MAX_CACHED_CLIP_BYTES: usize = 64 * 1024 * 1024;
 
 /// Maximum number of resolved event-name lookups cached in [`AudioEngine`].
 pub const MAX_CACHED_EVENTS: usize = 1024;
+
+/// Maximum number of pending dialogue lines buffered in [`DialogQueueState`].
+pub const MAX_DIALOG_QUEUE_LEN: usize = 32;
+
+/// Maximum number of decoded VO/ECHO clips retained in [`AudioEngine`]'s dialogue clip cache.
+pub const MAX_CACHED_VO_CLIPS: usize = 64;
+
+/// Maximum decoded VO/ECHO PCM memory (bytes) retained in [`AudioEngine`]'s dialogue clip cache (32 MiB).
+pub const MAX_CACHED_VO_BYTES: usize = 32 * 1024 * 1024;
+
+/// Music/ambient ducking gain applied while a voice-over or ECHO line is active (**UNVERIFIED** host tuning).
+pub const DIALOG_DUCK_GAIN: f32 = 0.55;
+
+/// Attack duration (seconds) for music/ambient ducking when dialogue begins (**UNVERIFIED** host tuning).
+pub const DIALOG_DUCK_ATTACK_SEC: f32 = 0.08;
+
+/// Release duration (seconds) for music/ambient ducking returning to `1.0` when dialogue ends (**UNVERIFIED** host tuning).
+pub const DIALOG_DUCK_RELEASE_SEC: f32 = 0.35;
+
+/// Fallback dialogue display duration (seconds) when a request specifies a non-positive or non-finite fallback
+/// (**UNVERIFIED** host stand-in).
+pub const DEFAULT_DIALOG_FALLBACK_SEC: f32 = 2.5;
+
+/// Minimum allowed dialogue duration in seconds.
+const MIN_DIALOG_DURATION_SEC: f32 = 0.05;
+
+/// Maximum allowed fallback dialogue duration in seconds.
+const MAX_DIALOG_FALLBACK_SEC: f32 = 120.0;
+
+/// 1-pole high-pass cutoff (Hz) for the optional ECHO radio filter (**UNVERIFIED** host DSP polish).
+const ECHO_HP_CUTOFF_HZ: f64 = 300.0;
+
+/// 1-pole low-pass split frequency (Hz) used to isolate upper-mid vocal presence (**UNVERIFIED** host DSP polish).
+const ECHO_PRESENCE_SPLIT_HZ: f64 = 1_800.0;
+
+/// Gentle upper-mid presence boost gain for the ECHO radio filter (**UNVERIFIED** host DSP polish).
+const ECHO_PRESENCE_BOOST: f64 = 0.35;
+
+/// 1-pole high-frequency rolloff (Hz) for the ECHO radio filter (**UNVERIFIED** host DSP polish).
+const ECHO_HF_ROLLOFF_HZ: f64 = 6_000.0;
 
 /// Maximum per-voice gain accepted by [`AudioMixer`].
 const MAX_VOICE_GAIN: f32 = 4.0;
@@ -407,13 +449,478 @@ struct ActiveVoice {
     pan: f32,
 }
 
-/// Stereo `f32` software mixer supporting up to 32 concurrent one-shot voices and named looping ambience voices.
+/// Applies a subtle ECHO radio voice filter (1-pole high-pass at ~300 Hz + gentle upper-mid presence boost +
+/// smooth 6 kHz HF rolloff) to a [`PcmClip`], returning a finite-clamped clip of identical length and format.
+///
+/// **UNVERIFIED** host DSP polish (pure Rust, zero external crates, unconditionally stable for any sample rate).
+pub fn apply_echo_radio_filter(clip: &PcmClip) -> PcmClip {
+    let ch = usize::from(clip.channels);
+    if ch == 0 || clip.sample_rate == 0 || clip.samples.is_empty() {
+        return clip.clone();
+    }
+    let dt = 1.0 / f64::from(clip.sample_rate);
+    let two_pi = 2.0 * std::f64::consts::PI;
+
+    let rc_hp = 1.0 / (two_pi * ECHO_HP_CUTOFF_HZ);
+    let alpha_hp = rc_hp / (rc_hp + dt);
+
+    let rc_mid = 1.0 / (two_pi * ECHO_PRESENCE_SPLIT_HZ);
+    let alpha_mid = dt / (rc_mid + dt);
+
+    let rc_hi = 1.0 / (two_pi * ECHO_HF_ROLLOFF_HZ);
+    let alpha_hi = dt / (rc_hi + dt);
+
+    let mut x_prev = vec![0.0f64; ch];
+    let mut hp_prev = vec![0.0f64; ch];
+    let mut mid_prev = vec![0.0f64; ch];
+    let mut hi_prev = vec![0.0f64; ch];
+
+    let frames = clip.frame_count();
+    let mut out = Vec::with_capacity(frames * ch);
+    for frame in 0..frames {
+        let base = frame * ch;
+        for c in 0..ch {
+            let x = f64::from(sanitize_sample(clip.samples[base + c]));
+            let hp = alpha_hp * (hp_prev[c] + x - x_prev[c]);
+            let mid_lp = mid_prev[c] + alpha_mid * (hp - mid_prev[c]);
+            let presence = hp - mid_lp;
+            let boosted = hp + ECHO_PRESENCE_BOOST * presence;
+            let smoothed = hi_prev[c] + alpha_hi * (boosted - hi_prev[c]);
+
+            x_prev[c] = x;
+            hp_prev[c] = hp;
+            mid_prev[c] = mid_lp;
+            hi_prev[c] = smoothed;
+
+            out.push(sanitize_sample(smoothed as f32).clamp(-1.0, 1.0));
+        }
+    }
+
+    PcmClip { sample_rate: clip.sample_rate, channels: clip.channels, samples: out }
+}
+
+/// Request to play a voice-over or ECHO dialogue line on the host dialogue queue.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DialogLineRequest {
+    pub line_id: u64,
+    pub speaker: String,
+    pub subtitle_text: String,
+    pub portrait_hint: Option<String>,
+    pub wem_source_id: Option<u32>,
+    pub event_name: Option<String>,
+    pub is_echo: bool,
+    pub priority: u8,
+    pub fallback_duration_sec: f32,
+}
+
+/// Active voice-over or ECHO line exposed so the HUD (`EchoCallerHudState`) can stay synchronized with exact
+/// voice playback duration.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ActiveDialogLine {
+    pub line_id: u64,
+    pub speaker: String,
+    pub subtitle_text: String,
+    pub portrait_hint: Option<String>,
+    pub wem_source_id: Option<u32>,
+    pub event_name: Option<String>,
+    pub is_echo: bool,
+    pub priority: u8,
+    /// Total duration in seconds (`clip.duration_seconds()` when real audio decoded, else sanitized fallback).
+    pub total_duration_sec: f32,
+    /// Remaining playback time in seconds (`0.0..=total_duration_sec`).
+    pub remaining_sec: f32,
+    /// Elapsed playback time in seconds (`0.0..=total_duration_sec`).
+    pub elapsed_sec: f32,
+    /// `true` when decoded `.wem` PCM audio drives this line; `false` when running on fallback duration.
+    pub has_audio: bool,
+}
+
+impl ActiveDialogLine {
+    /// Normalized playback progress in `[0.0, 1.0]`.
+    pub fn progress(&self) -> f32 {
+        if !self.total_duration_sec.is_finite() || self.total_duration_sec <= 0.0 {
+            1.0
+        } else {
+            (self.elapsed_sec / self.total_duration_sec).clamp(0.0, 1.0)
+        }
+    }
+
+    /// Returns `true` once remaining playback time has reached zero.
+    pub fn is_finished(&self) -> bool {
+        self.remaining_sec <= 0.0
+    }
+}
+
+/// Result returned by [`DialogQueueState::enqueue`] and [`AudioEngine::enqueue_dialog`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DialogEnqueueOutcome {
+    /// No line was active; the request started immediately.
+    StartedImmediately,
+    /// Higher-priority request immediately replaced the lower-priority active line.
+    Preempted { replaced_line_id: u64 },
+    /// Equal- or lower-priority request was queued in priority-FIFO order without overlapping.
+    Queued,
+    /// Queue was at [`MAX_DIALOG_QUEUE_LEN`] with strictly higher-priority lines; request was dropped.
+    DroppedQueueFull,
+}
+
+#[derive(Debug, Clone)]
+struct QueuedDialogEntry {
+    request: DialogLineRequest,
+    clip: Option<Arc<PcmClip>>,
+}
+
+/// Transition emitted when [`DialogQueueState::advance`] promotes a queued line to active playback.
+#[derive(Debug, Clone)]
+pub struct DialogStartTransition {
+    pub line_id: u64,
+    pub clip: Option<Arc<PcmClip>>,
+    pub is_echo: bool,
+}
+
+fn sanitize_dialog_fallback_sec(sec: f32) -> f32 {
+    if sec.is_finite() && sec > 0.0 {
+        sec.clamp(MIN_DIALOG_DURATION_SEC, MAX_DIALOG_FALLBACK_SEC)
+    } else {
+        DEFAULT_DIALOG_FALLBACK_SEC
+    }
+}
+
+fn step_duck_factor(current: f32, active: bool, dt_sec: f32) -> f32 {
+    let cur = if current.is_finite() { current.clamp(DIALOG_DUCK_GAIN, 1.0) } else { 1.0 };
+    if !dt_sec.is_finite() || dt_sec <= 0.0 {
+        return cur;
+    }
+    let span = 1.0 - DIALOG_DUCK_GAIN;
+    if active {
+        let rate = span / DIALOG_DUCK_ATTACK_SEC;
+        (cur - rate * dt_sec).max(DIALOG_DUCK_GAIN)
+    } else {
+        let rate = span / DIALOG_DUCK_RELEASE_SEC;
+        (cur + rate * dt_sec).min(1.0)
+    }
+}
+
+/// FIFO voice-over and ECHO dialogue queue with priority preemption and smooth music/ambient ducking tracking.
+///
+/// Higher-priority story/ECHO lines (`request.priority > active.priority`) cleanly replace lower-priority active
+/// lines immediately; equal-priority lines queue in strict FIFO order without overlapping.
+#[derive(Debug, Clone)]
+pub struct DialogQueueState {
+    active: Option<ActiveDialogLine>,
+    active_clip: Option<Arc<PcmClip>>,
+    pending: VecDeque<QueuedDialogEntry>,
+    duck_factor: f32,
+}
+
+impl Default for DialogQueueState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DialogQueueState {
+    pub fn new() -> Self {
+        Self {
+            active: None,
+            active_clip: None,
+            pending: VecDeque::new(),
+            duck_factor: 1.0,
+        }
+    }
+
+    /// Returns the currently active dialogue line (if any) for HUD synchronization (`EchoCallerHudState`).
+    pub fn active_dialog(&self) -> Option<&ActiveDialogLine> {
+        self.active.as_ref()
+    }
+
+    /// Returns the decoded stereo clip backing the active dialogue line, if real audio was decoded.
+    pub fn active_clip(&self) -> Option<&Arc<PcmClip>> {
+        self.active_clip.as_ref()
+    }
+
+    /// Returns `true` if a dialogue line is currently playing.
+    pub fn is_active(&self) -> bool {
+        self.active.is_some()
+    }
+
+    /// Number of dialogue lines waiting in the FIFO queue behind the active line.
+    pub fn pending_count(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Current smooth music/ambient ducking multiplier (`DIALOG_DUCK_GAIN` while speaking, `1.0` when idle;
+    /// **UNVERIFIED** host tuning).
+    pub fn dialog_duck_factor(&self) -> f32 {
+        self.duck_factor
+    }
+
+    /// Enqueues a dialogue line with an optional decoded PCM clip.
+    ///
+    /// - If idle, starts immediately.
+    /// - If `request.priority > active.priority`, immediately preempts the active line.
+    /// - Otherwise inserts into the bounded queue in stable priority-FIFO order (equal-priority lines strictly FIFO).
+    pub fn enqueue(&mut self, request: DialogLineRequest, clip: Option<Arc<PcmClip>>) -> DialogEnqueueOutcome {
+        let usable_clip = clip.filter(|c| c.frame_count() > 0 && c.sample_rate > 0);
+        match self.active.as_ref() {
+            None => {
+                self.activate(request, usable_clip);
+                DialogEnqueueOutcome::StartedImmediately
+            }
+            Some(cur) if request.priority > cur.priority => {
+                let replaced_line_id = cur.line_id;
+                self.activate(request, usable_clip);
+                DialogEnqueueOutcome::Preempted { replaced_line_id }
+            }
+            Some(_) => {
+                let entry = QueuedDialogEntry { request, clip: usable_clip };
+                if self.pending.len() >= MAX_DIALOG_QUEUE_LEN {
+                    // Evict the oldest lowest-priority queued item if the incoming line has >= priority.
+                    let mut lowest_idx = None;
+                    let mut lowest_prio = u8::MAX;
+                    for (idx, item) in self.pending.iter().enumerate() {
+                        if item.request.priority < lowest_prio {
+                            lowest_prio = item.request.priority;
+                            lowest_idx = Some(idx);
+                        }
+                    }
+                    if let Some(idx) = lowest_idx
+                        && entry.request.priority >= lowest_prio
+                    {
+                        self.pending.remove(idx);
+                    } else {
+                        return DialogEnqueueOutcome::DroppedQueueFull;
+                    }
+                }
+                // Stable priority-FIFO insertion: insert after all queued items with priority >= entry.priority.
+                let insert_at = self
+                    .pending
+                    .iter()
+                    .position(|item| item.request.priority < entry.request.priority)
+                    .unwrap_or(self.pending.len());
+                self.pending.insert(insert_at, entry);
+                DialogEnqueueOutcome::Queued
+            }
+        }
+    }
+
+    /// Advances dialogue playback timers and the smooth ducking ramp by `dt_sec`.
+    ///
+    /// When the active line finishes and a pending line is promoted, returns [`DialogStartTransition`] so the
+    /// caller can push the newly promoted clip onto [`VoiceOverBus`].
+    pub fn advance(&mut self, dt_sec: f32) -> Option<DialogStartTransition> {
+        let dt = if dt_sec.is_finite() && dt_sec > 0.0 { dt_sec } else { 0.0 };
+        let mut promoted = None;
+
+        if let Some(active) = self.active.as_mut() {
+            let rem_before = active.remaining_sec.max(0.0);
+            let active_dt = dt.min(rem_before);
+            let leftover_dt = (dt - active_dt).max(0.0);
+
+            active.elapsed_sec = (active.elapsed_sec + dt).min(active.total_duration_sec);
+            active.remaining_sec = (active.total_duration_sec - active.elapsed_sec).max(0.0);
+            self.duck_factor = step_duck_factor(self.duck_factor, true, active_dt);
+
+            if active.remaining_sec <= 0.0 {
+                self.active = None;
+                self.active_clip = None;
+                if let Some(next) = self.pending.pop_front() {
+                    let line_id = next.request.line_id;
+                    let is_echo = next.request.is_echo;
+                    let clip_out = next.clip.clone();
+                    self.activate(next.request, next.clip);
+                    promoted = Some(DialogStartTransition { line_id, clip: clip_out, is_echo });
+                }
+            }
+
+            if leftover_dt > 0.0 {
+                self.duck_factor = step_duck_factor(self.duck_factor, self.active.is_some(), leftover_dt);
+            }
+        } else if let Some(next) = self.pending.pop_front() {
+            let line_id = next.request.line_id;
+            let is_echo = next.request.is_echo;
+            let clip_out = next.clip.clone();
+            self.activate(next.request, next.clip);
+            promoted = Some(DialogStartTransition { line_id, clip: clip_out, is_echo });
+            self.duck_factor = step_duck_factor(self.duck_factor, true, dt);
+        } else {
+            self.duck_factor = step_duck_factor(self.duck_factor, false, dt);
+        }
+
+        promoted
+    }
+
+    /// Stops any active dialogue line and clears all pending queued lines.
+    pub fn clear(&mut self) {
+        self.active = None;
+        self.active_clip = None;
+        self.pending.clear();
+    }
+
+    fn activate(&mut self, request: DialogLineRequest, clip: Option<Arc<PcmClip>>) {
+        let (total_duration_sec, has_audio) = match clip.as_ref() {
+            Some(c) if c.frame_count() > 0 && c.sample_rate > 0 => {
+                let dur = (c.duration_seconds() as f32).max(MIN_DIALOG_DURATION_SEC);
+                (dur, true)
+            }
+            _ => (sanitize_dialog_fallback_sec(request.fallback_duration_sec), false),
+        };
+        self.active = Some(ActiveDialogLine {
+            line_id: request.line_id,
+            speaker: request.speaker,
+            subtitle_text: request.subtitle_text,
+            portrait_hint: request.portrait_hint,
+            wem_source_id: request.wem_source_id,
+            event_name: request.event_name,
+            is_echo: request.is_echo,
+            priority: request.priority,
+            total_duration_sec,
+            remaining_sec: total_duration_sec,
+            elapsed_sec: 0.0,
+            has_audio,
+        });
+        self.active_clip = clip;
+    }
+}
+
+/// Dedicated single-voice playback bus for voice-over and ECHO dialogue inside [`AudioMixer`].
+///
+/// Guarantees dialogue lines never overlap on the audio callback thread and applies smooth music/ambient ducking
+/// (`DIALOG_DUCK_GAIN = 0.55` while speaking, smoothly ramping back to `1.0` when idle; **UNVERIFIED** host tuning).
+#[derive(Debug, Clone)]
+pub struct VoiceOverBus {
+    active_voice: Option<ActiveVoice>,
+    active_line_id: Option<u64>,
+    external_active: bool,
+    bus_gain: f32,
+    duck_gain: f32,
+}
+
+impl Default for VoiceOverBus {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VoiceOverBus {
+    pub fn new() -> Self {
+        Self {
+            active_voice: None,
+            active_line_id: None,
+            external_active: false,
+            bus_gain: 1.0,
+            duck_gain: 1.0,
+        }
+    }
+
+    /// Starts or replaces the active VO clip on this bus (center-panned).
+    pub fn play(&mut self, line_id: u64, clip: Arc<PcmClip>, gain: f32) {
+        if clip.frame_count() == 0 {
+            self.active_voice = None;
+            self.active_line_id = Some(line_id);
+            self.external_active = true;
+            return;
+        }
+        self.active_voice = Some(ActiveVoice {
+            clip,
+            frame_cursor: 0,
+            gain: sanitize_gain(gain, MAX_VOICE_GAIN),
+            pan: 0.0,
+        });
+        self.active_line_id = Some(line_id);
+        self.external_active = false;
+    }
+
+    /// Stops any active voice clip immediately and clears the external-active ducking flag.
+    pub fn stop(&mut self) {
+        self.active_voice = None;
+        self.active_line_id = None;
+        self.external_active = false;
+    }
+
+    /// Marks whether a fallback-timed (subtitle-only) dialogue line is active so background music still ducks.
+    pub fn set_external_active(&mut self, active: bool) {
+        self.external_active = active;
+        if !active && self.active_voice.is_none() {
+            self.active_line_id = None;
+        }
+    }
+
+    /// Sets the voice-over bus output gain (`0.0..=4.0`).
+    pub fn set_bus_gain(&mut self, gain: f32) {
+        self.bus_gain = sanitize_gain(gain, MAX_VOICE_GAIN);
+    }
+
+    pub fn bus_gain(&self) -> f32 {
+        self.bus_gain
+    }
+
+    /// Returns `true` if a decoded voice-over clip is currently streaming on the bus.
+    pub fn is_playing(&self) -> bool {
+        self.active_voice
+            .as_ref()
+            .is_some_and(|v| v.frame_cursor < v.clip.frame_count())
+    }
+
+    /// Returns `true` if either a decoded voice clip or a fallback-timed dialogue line is active.
+    pub fn is_ducking_active(&self) -> bool {
+        self.is_playing() || self.external_active
+    }
+
+    /// Returns the active dialogue line ID currently assigned to this bus, if any.
+    pub fn active_line_id(&self) -> Option<u64> {
+        if self.is_ducking_active() { self.active_line_id } else { None }
+    }
+
+    /// Current smooth music/ambient ducking multiplier (`DIALOG_DUCK_GAIN..=1.0`; **UNVERIFIED** host tuning).
+    pub fn dialog_duck_factor(&self) -> f32 {
+        self.duck_gain
+    }
+
+    /// Steps the bus by one stereo sample frame at `sample_rate`, returning `(left, right, duck_gain)`.
+    fn next_frame(&mut self, sample_rate: u32) -> (f32, f32, f32) {
+        let mut out = (0.0f32, 0.0f32);
+        let mut voice_active = false;
+        if let Some(voice) = self.active_voice.as_mut() {
+            let total = voice.clip.frame_count();
+            if voice.frame_cursor < total {
+                let (l, r) = read_stereo_frame(&voice.clip, voice.frame_cursor);
+                let g = voice.gain * self.bus_gain;
+                out = (l * g, r * g);
+                voice.frame_cursor += 1;
+                voice_active = true;
+            }
+        }
+        let duck_active = voice_active || self.external_active;
+        let dt = 1.0 / (sample_rate.max(1) as f32);
+        self.duck_gain = step_duck_factor(self.duck_gain, duck_active, dt);
+        (out.0, out.1, self.duck_gain)
+    }
+
+    /// Retires the voice clip once its cursor reaches the end.
+    fn retire_finished(&mut self) {
+        if self
+            .active_voice
+            .as_ref()
+            .is_some_and(|v| v.frame_cursor >= v.clip.frame_count())
+        {
+            self.active_voice = None;
+            if !self.external_active {
+                self.active_line_id = None;
+            }
+        }
+    }
+}
+
+/// Stereo `f32` software mixer supporting up to 32 concurrent one-shot voices, named looping ambience voices,
+/// and a dedicated [`VoiceOverBus`] with smooth music/ambient ducking.
 #[derive(Debug)]
 pub struct AudioMixer {
     output_sample_rate: u32,
     master_gain: f32,
     oneshots: Vec<ActiveVoice>,
     loops: BTreeMap<String, ActiveVoice>,
+    voice_over: VoiceOverBus,
 }
 
 impl AudioMixer {
@@ -424,6 +931,7 @@ impl AudioMixer {
             master_gain: 1.0,
             oneshots: Vec::with_capacity(MAX_ONESHOT_VOICES),
             loops: BTreeMap::new(),
+            voice_over: VoiceOverBus::new(),
         }
     }
 
@@ -493,15 +1001,51 @@ impl AudioMixer {
         self.loops.remove(tag).is_some()
     }
 
-    /// Stops all one-shot and looping voices immediately.
+    /// Starts or replaces the active voice-over / ECHO dialogue clip on [`VoiceOverBus`].
+    pub fn set_voice_over(&mut self, line_id: u64, clip: Arc<PcmClip>, gain: f32) {
+        self.voice_over.play(line_id, clip, gain);
+    }
+
+    /// Stops any active voice-over / ECHO dialogue clip on [`VoiceOverBus`].
+    pub fn stop_voice_over(&mut self) {
+        self.voice_over.stop();
+    }
+
+    /// Marks whether a fallback-timed (subtitle-only) dialogue line is active for music/ambient ducking.
+    pub fn set_voice_over_external_active(&mut self, active: bool) {
+        self.voice_over.set_external_active(active);
+    }
+
+    /// Returns `true` if a decoded voice-over clip is currently playing on [`VoiceOverBus`].
+    pub fn is_voice_over_playing(&self) -> bool {
+        self.voice_over.is_playing()
+    }
+
+    /// Returns the current smooth music/ambient ducking gain (`DIALOG_DUCK_GAIN..=1.0`; **UNVERIFIED** host tuning).
+    pub fn dialog_duck_factor(&self) -> f32 {
+        self.voice_over.dialog_duck_factor()
+    }
+
+    /// Returns a shared reference to the dedicated [`VoiceOverBus`].
+    pub fn voice_over_bus(&self) -> &VoiceOverBus {
+        &self.voice_over
+    }
+
+    /// Returns a mutable reference to the dedicated [`VoiceOverBus`].
+    pub fn voice_over_bus_mut(&mut self) -> &mut VoiceOverBus {
+        &mut self.voice_over
+    }
+
+    /// Stops all one-shot, looping, and voice-over voices immediately.
     pub fn stop_all(&mut self) {
         self.oneshots.clear();
         self.loops.clear();
+        self.voice_over.stop();
     }
 
-    /// Total number of currently active voices (one-shots + loops).
+    /// Total number of currently active voices (one-shots + loops + active voice-over).
     pub fn active_voice_count(&self) -> usize {
-        self.oneshots.len() + self.loops.len()
+        self.oneshots.len() + self.loops.len() + usize::from(self.voice_over.is_playing())
     }
 
     /// Number of active one-shot voices.
@@ -529,10 +1073,12 @@ impl AudioMixer {
         }
         let frames = out.len() / channels;
         let master = self.master_gain;
+        let sample_rate = self.output_sample_rate;
 
         for frame in 0..frames {
-            let mut left = 0.0f32;
-            let mut right = 0.0f32;
+            let (vo_l, vo_r, duck_gain) = self.voice_over.next_frame(sample_rate);
+            let mut left = vo_l;
+            let mut right = vo_r;
 
             for voice in &mut self.oneshots {
                 let total = voice.clip.frame_count();
@@ -550,7 +1096,7 @@ impl AudioMixer {
                 if total > 0 {
                     let idx = voice.frame_cursor % total;
                     let (l, r) = read_stereo_frame(&voice.clip, idx);
-                    let (gl, gr) = pan_gains(voice.gain, voice.pan);
+                    let (gl, gr) = pan_gains(voice.gain * duck_gain, voice.pan);
                     left += l * gl;
                     right += r * gr;
                     voice.frame_cursor = (idx + 1) % total;
@@ -569,6 +1115,7 @@ impl AudioMixer {
         }
 
         self.oneshots.retain(|v| v.frame_cursor < v.clip.frame_count());
+        self.voice_over.retire_finished();
     }
 }
 
@@ -715,11 +1262,17 @@ pub struct AudioEngine {
     _stream: Option<cpal::Stream>,
     mixer: Arc<Mutex<AudioMixer>>,
     store: Option<WwiseAudioStore>,
+    vo_catalog: WwiseVoCatalog,
     clip_cache: BTreeMap<WwiseSourceRef, Arc<PcmClip>>,
     clip_cache_order: VecDeque<WwiseSourceRef>,
     clip_cache_bytes: usize,
+    vo_clip_cache: BTreeMap<(u32, bool), Arc<PcmClip>>,
+    vo_clip_cache_order: VecDeque<(u32, bool)>,
+    vo_clip_cache_bytes: usize,
     event_layers_cache: BTreeMap<(String, Vec<u32>), Vec<Vec<WwiseSourceRef>>>,
     event_cache_order: VecDeque<(String, Vec<u32>)>,
+    dialog_queue: DialogQueueState,
+    voice_over_gain: f32,
     pick_counter: u64,
     output_sample_rate: u32,
     has_output_device: bool,
@@ -732,15 +1285,22 @@ impl AudioEngine {
         let (stream, mixer, output_sample_rate) = open_optional_output_stream();
         let has_output_device = stream.is_some();
         let store = WwiseAudioStore::open(cooked_dir.as_ref()).ok();
+        let vo_catalog = WwiseVoCatalog::discover(cooked_dir.as_ref(), None);
         Self {
             _stream: stream,
             mixer,
             store,
+            vo_catalog,
             clip_cache: BTreeMap::new(),
             clip_cache_order: VecDeque::new(),
             clip_cache_bytes: 0,
+            vo_clip_cache: BTreeMap::new(),
+            vo_clip_cache_order: VecDeque::new(),
+            vo_clip_cache_bytes: 0,
             event_layers_cache: BTreeMap::new(),
             event_cache_order: VecDeque::new(),
+            dialog_queue: DialogQueueState::new(),
+            voice_over_gain: 1.0,
             pick_counter: 0,
             output_sample_rate,
             has_output_device,
@@ -751,18 +1311,106 @@ impl AudioEngine {
     pub fn new_headless(cooked_dir: Option<&Path>, sample_rate: u32) -> Self {
         let rate = sample_rate.max(1);
         let store = cooked_dir.and_then(|dir| WwiseAudioStore::open(dir).ok());
+        let vo_catalog = cooked_dir
+            .map(|dir| WwiseVoCatalog::discover(dir, None))
+            .unwrap_or_else(|| WwiseVoCatalog::empty(None));
         Self {
             _stream: None,
             mixer: Arc::new(Mutex::new(AudioMixer::new(rate))),
             store,
+            vo_catalog,
             clip_cache: BTreeMap::new(),
             clip_cache_order: VecDeque::new(),
             clip_cache_bytes: 0,
+            vo_clip_cache: BTreeMap::new(),
+            vo_clip_cache_order: VecDeque::new(),
+            vo_clip_cache_bytes: 0,
             event_layers_cache: BTreeMap::new(),
             event_cache_order: VecDeque::new(),
+            dialog_queue: DialogQueueState::new(),
+            voice_over_gain: 1.0,
             pick_counter: 0,
             output_sample_rate: rate,
             has_output_device: false,
+        }
+    }
+
+    /// Returns the discovered [`WwiseVoCatalog`] for localized voice-over and ECHO streams.
+    pub fn vo_catalog(&self) -> &WwiseVoCatalog {
+        &self.vo_catalog
+    }
+
+    /// Replaces the engine's [`WwiseVoCatalog`] (e.g. discovered for an alternate install root or language) and
+    /// clears cached VO clips so subsequent lines resolve against the new catalog.
+    pub fn set_vo_catalog(&mut self, catalog: WwiseVoCatalog) {
+        self.vo_catalog = catalog;
+        self.vo_clip_cache.clear();
+        self.vo_clip_cache_order.clear();
+        self.vo_clip_cache_bytes = 0;
+    }
+
+    /// Sets the playback gain applied to voice-over / ECHO lines on [`VoiceOverBus`] (`0.0..=4.0`).
+    pub fn set_voice_over_gain(&mut self, gain: f32) {
+        self.voice_over_gain = sanitize_gain(gain, MAX_VOICE_GAIN);
+        if let Ok(mut mixer) = self.mixer.lock() {
+            mixer.voice_over_bus_mut().set_bus_gain(self.voice_over_gain);
+        }
+    }
+
+    /// Returns the currently active dialogue / ECHO line (if any) so the HUD (`EchoCallerHudState`) can stay
+    /// synchronized with exact voice duration.
+    pub fn active_dialog(&self) -> Option<&ActiveDialogLine> {
+        self.dialog_queue.active_dialog()
+    }
+
+    /// Returns the underlying [`DialogQueueState`] for inspection and queue diagnostics.
+    pub fn dialog_queue(&self) -> &DialogQueueState {
+        &self.dialog_queue
+    }
+
+    /// Returns the current smooth music/ambient ducking multiplier (`DIALOG_DUCK_GAIN..=1.0`; **UNVERIFIED** tuning).
+    pub fn dialog_duck_factor(&self) -> f32 {
+        self.dialog_queue.dialog_duck_factor()
+    }
+
+    /// Enqueues a voice-over or ECHO dialogue request, decoding real `.wem` audio (when available) off the audio
+    /// callback thread, applying [`apply_echo_radio_filter`] when `request.is_echo` is `true`, and routing active
+    /// playback onto [`AudioMixer`]'s [`VoiceOverBus`].
+    pub fn enqueue_dialog(&mut self, request: DialogLineRequest) -> DialogEnqueueOutcome {
+        let clip = self.resolve_dialog_clip(&request);
+        let outcome = self.dialog_queue.enqueue(request, clip);
+        if matches!(outcome, DialogEnqueueOutcome::StartedImmediately | DialogEnqueueOutcome::Preempted { .. }) {
+            self.sync_active_dialog_to_mixer();
+        }
+        outcome
+    }
+
+    /// Advances dialogue queue playback timers and smooth ducking by `dt_sec`, promoting queued lines onto
+    /// [`VoiceOverBus`] as each line finishes, and returns the active line (if any).
+    pub fn tick_dialog(&mut self, dt_sec: f32) -> Option<&ActiveDialogLine> {
+        let promoted = self.dialog_queue.advance(dt_sec);
+        if let Some(next) = promoted {
+            if let Ok(mut mixer) = self.mixer.lock() {
+                if let Some(clip) = next.clip {
+                    mixer.set_voice_over(next.line_id, clip, self.voice_over_gain);
+                } else {
+                    mixer.stop_voice_over();
+                    mixer.set_voice_over_external_active(true);
+                }
+            }
+        } else if self.dialog_queue.active_dialog().is_none()
+            && let Ok(mut mixer) = self.mixer.lock()
+        {
+            mixer.set_voice_over_external_active(false);
+        }
+        self.dialog_queue.active_dialog()
+    }
+
+    /// Stops any active voice-over / ECHO dialogue and clears all queued dialogue lines.
+    pub fn clear_dialog(&mut self) {
+        self.dialog_queue.clear();
+        if let Ok(mut mixer) = self.mixer.lock() {
+            mixer.stop_voice_over();
         }
     }
 
@@ -1048,6 +1696,98 @@ impl AudioEngine {
         }
         Some(ready)
     }
+
+    fn sync_active_dialog_to_mixer(&mut self) {
+        let Ok(mut mixer) = self.mixer.lock() else {
+            return;
+        };
+        if let Some(active) = self.dialog_queue.active_dialog() {
+            if let Some(clip) = self.dialog_queue.active_clip() {
+                mixer.set_voice_over(active.line_id, Arc::clone(clip), self.voice_over_gain);
+            } else {
+                mixer.stop_voice_over();
+                mixer.set_voice_over_external_active(true);
+            }
+        } else {
+            mixer.stop_voice_over();
+        }
+    }
+
+    fn resolve_dialog_clip(&mut self, request: &DialogLineRequest) -> Option<Arc<PcmClip>> {
+        if let Some(source_id) = request.wem_source_id
+            && let Some(clip) = self.load_or_decode_vo_by_source_id(source_id, request.is_echo)
+        {
+            return Some(clip);
+        }
+        if let Some(event_name) = request.event_name.as_deref()
+            && !event_name.is_empty()
+        {
+            if let Some(clip) = self.resolve_and_decode_next_layers(event_name, &[SWITCH_FIRST_PERSON]).into_iter().next() {
+                if request.is_echo {
+                    return Some(Arc::new(apply_echo_radio_filter(&clip)));
+                }
+                return Some(clip);
+            }
+            let sources = self.vo_catalog.resolve_event_sources(event_name);
+            for src in sources {
+                if let Ok(wem) = self.vo_catalog.read_wem_source(&src)
+                    && let Ok(decoded) = decode_wem_to_pcm(&wem)
+                {
+                    let stereo = decoded.to_stereo_at_rate(self.output_sample_rate);
+                    let processed = if request.is_echo {
+                        apply_echo_radio_filter(&stereo)
+                    } else {
+                        stereo
+                    };
+                    return Some(Arc::new(processed));
+                }
+            }
+        }
+        None
+    }
+
+    fn load_or_decode_vo_by_source_id(&mut self, source_id: u32, is_echo: bool) -> Option<Arc<PcmClip>> {
+        let key = (source_id, is_echo);
+        if let Some(clip) = self.vo_clip_cache.get(&key) {
+            return Some(Arc::clone(clip));
+        }
+        let wem = self
+            .vo_catalog
+            .read_vo_wem_by_source_id(source_id)
+            .ok()
+            .or_else(|| {
+                self.store.as_ref().and_then(|store| {
+                    store
+                        .read_wem(&WwiseSourceRef { bank_id: 0, source_id, in_bank: false })
+                        .ok()
+                })
+            })?;
+        let decoded = decode_wem_to_pcm(&wem).ok()?;
+        let stereo = decoded.to_stereo_at_rate(self.output_sample_rate);
+        let ready = Arc::new(if is_echo {
+            apply_echo_radio_filter(&stereo)
+        } else {
+            stereo
+        });
+        let clip_bytes = ready.samples.len().saturating_mul(std::mem::size_of::<f32>());
+        if clip_bytes <= MAX_CACHED_VO_BYTES {
+            while self.vo_clip_cache.len() >= MAX_CACHED_VO_CLIPS
+                || self.vo_clip_cache_bytes.saturating_add(clip_bytes) > MAX_CACHED_VO_BYTES
+            {
+                let Some(evict) = self.vo_clip_cache_order.pop_front() else {
+                    break;
+                };
+                if let Some(removed) = self.vo_clip_cache.remove(&evict) {
+                    let removed_bytes = removed.samples.len().saturating_mul(std::mem::size_of::<f32>());
+                    self.vo_clip_cache_bytes = self.vo_clip_cache_bytes.saturating_sub(removed_bytes);
+                }
+            }
+            self.vo_clip_cache.insert(key, Arc::clone(&ready));
+            self.vo_clip_cache_order.push_back(key);
+            self.vo_clip_cache_bytes = self.vo_clip_cache_bytes.saturating_add(clip_bytes);
+        }
+        Some(ready)
+    }
 }
 
 fn open_optional_output_stream() -> (Option<cpal::Stream>, Arc<Mutex<AudioMixer>>, u32) {
@@ -1244,3 +1984,409 @@ pub mod cues;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod dialog_tests {
+    use super::*;
+    use ow_core::num::sin_f64;
+    use std::fs;
+    use std::path::PathBuf;
+
+    struct DialogTempDir(PathBuf);
+
+    impl DialogTempDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("ow-host-dialog-story-a2-{tag}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for DialogTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn make_request(line_id: u64, speaker: &str, priority: u8, fallback_sec: f32, is_echo: bool) -> DialogLineRequest {
+        DialogLineRequest {
+            line_id,
+            speaker: speaker.to_string(),
+            subtitle_text: format!("Synthetic line {line_id}"),
+            portrait_hint: Some(speaker.to_string()),
+            wem_source_id: None,
+            event_name: None,
+            is_echo,
+            priority,
+            fallback_duration_sec: fallback_sec,
+        }
+    }
+
+    fn make_tone_clip(sample_rate: u32, frames: usize, freq_hz: f64, amplitude: f32) -> Arc<PcmClip> {
+        let mut samples = Vec::with_capacity(frames * 2);
+        let two_pi = 2.0 * std::f64::consts::PI;
+        for i in 0..frames {
+            let t = (i as f64) / f64::from(sample_rate);
+            let s = (sin_f64(two_pi * freq_hz * t) as f32) * amplitude;
+            samples.push(s);
+            samples.push(s);
+        }
+        Arc::new(PcmClip { sample_rate, channels: 2, samples })
+    }
+
+    fn synth_pcm16_wav_bytes(sample_rate: u32, samples_i16: &[i16]) -> Vec<u8> {
+        let mut fmt_body = Vec::new();
+        fmt_body.extend_from_slice(&WAVE_FORMAT_PCM.to_le_bytes());
+        fmt_body.extend_from_slice(&1u16.to_le_bytes());
+        fmt_body.extend_from_slice(&sample_rate.to_le_bytes());
+        fmt_body.extend_from_slice(&(sample_rate * 2).to_le_bytes());
+        fmt_body.extend_from_slice(&2u16.to_le_bytes());
+        fmt_body.extend_from_slice(&16u16.to_le_bytes());
+
+        let mut data_body = Vec::with_capacity(samples_i16.len() * 2);
+        for &s in samples_i16 {
+            data_body.extend_from_slice(&s.to_le_bytes());
+        }
+
+        let mut wave = Vec::new();
+        wave.extend_from_slice(b"WAVE");
+        wave.extend_from_slice(b"fmt ");
+        wave.extend_from_slice(&(fmt_body.len() as u32).to_le_bytes());
+        wave.extend_from_slice(&fmt_body);
+        wave.extend_from_slice(b"data");
+        wave.extend_from_slice(&(data_body.len() as u32).to_le_bytes());
+        wave.extend_from_slice(&data_body);
+
+        let mut riff = Vec::new();
+        riff.extend_from_slice(b"RIFF");
+        riff.extend_from_slice(&(wave.len() as u32).to_le_bytes());
+        riff.extend_from_slice(&wave);
+        riff
+    }
+
+    fn synth_stream_pck(streams: &[(u32, &[u8])]) -> Vec<u8> {
+        let lang_size = 4u32;
+        let bank_size = 4u32;
+        let stream_size = 4u32 + (streams.len() as u32) * 20;
+        let ext_size = 4u32;
+        let header_size = 20 + lang_size + bank_size + stream_size + ext_size;
+        let mut cursor = (8 + header_size) as usize;
+
+        let mut pck = Vec::new();
+        pck.extend_from_slice(b"AKPK");
+        pck.extend_from_slice(&header_size.to_le_bytes());
+        pck.extend_from_slice(&1u32.to_le_bytes());
+        pck.extend_from_slice(&lang_size.to_le_bytes());
+        pck.extend_from_slice(&bank_size.to_le_bytes());
+        pck.extend_from_slice(&stream_size.to_le_bytes());
+        pck.extend_from_slice(&ext_size.to_le_bytes());
+        pck.extend_from_slice(&0u32.to_le_bytes());
+        pck.extend_from_slice(&0u32.to_le_bytes());
+        pck.extend_from_slice(&(streams.len() as u32).to_le_bytes());
+        for &(id, bytes) in streams {
+            pck.extend_from_slice(&id.to_le_bytes());
+            pck.extend_from_slice(&1u32.to_le_bytes());
+            pck.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            pck.extend_from_slice(&(cursor as u32).to_le_bytes());
+            pck.extend_from_slice(&0u32.to_le_bytes());
+            cursor += bytes.len();
+        }
+        pck.extend_from_slice(&0u32.to_le_bytes());
+        for &(_, bytes) in streams {
+            pck.extend_from_slice(bytes);
+        }
+        pck
+    }
+
+    #[test]
+    fn dialog_queue_fifo_sequencing_and_duration_tracking() {
+        let mut q = DialogQueueState::new();
+        assert!(!q.is_active());
+        assert_eq!(q.active_dialog(), None);
+
+        // Line 1 has a real 0.25 s clip (12,000 frames @ 48 kHz); Line 2 uses 1.5 s fallback.
+        let clip1 = make_tone_clip(48_000, 12_000, 1_000.0, 0.5);
+        assert_eq!(
+            q.enqueue(make_request(1, "Claptrap", 5, 9.0, true), Some(clip1)),
+            DialogEnqueueOutcome::StartedImmediately
+        );
+        assert_eq!(
+            q.enqueue(make_request(2, "Hammerlock", 5, 1.5, true), None),
+            DialogEnqueueOutcome::Queued
+        );
+        assert_eq!(q.pending_count(), 1);
+
+        let cur = q.active_dialog().expect("line 1 active");
+        assert_eq!(cur.line_id, 1);
+        assert!(cur.has_audio);
+        assert!((cur.total_duration_sec - 0.25).abs() < 1e-4);
+        assert!((cur.remaining_sec - 0.25).abs() < 1e-4);
+
+        // Advance halfway through line 1: no overlap, line 2 stays queued.
+        assert!(q.advance(0.10).is_none());
+        let mid = q.active_dialog().expect("line 1 still active");
+        assert_eq!(mid.line_id, 1);
+        assert!((mid.elapsed_sec - 0.10).abs() < 1e-4);
+        assert!((mid.remaining_sec - 0.15).abs() < 1e-4);
+        assert!((mid.progress() - 0.4).abs() < 1e-3);
+
+        // Finish line 1 -> promotes line 2 cleanly.
+        let promoted = q.advance(0.20).expect("line 2 promoted");
+        assert_eq!(promoted.line_id, 2);
+        assert!(promoted.clip.is_none());
+        assert_eq!(q.pending_count(), 0);
+        let cur2 = q.active_dialog().expect("line 2 active");
+        assert_eq!(cur2.line_id, 2);
+        assert!(!cur2.has_audio);
+        assert!((cur2.total_duration_sec - 1.5).abs() < 1e-4);
+
+        // Finish line 2 -> returns to idle.
+        assert!(q.advance(1.5).is_none());
+        assert!(q.active_dialog().is_none());
+        assert!(!q.is_active());
+    }
+
+    #[test]
+    fn dialog_queue_priority_preemption_replaces_lower_priority_bark() {
+        let mut q = DialogQueueState::new();
+        assert_eq!(
+            q.enqueue(make_request(10, "Bandit", 1, 3.0, false), None),
+            DialogEnqueueOutcome::StartedImmediately
+        );
+        assert_eq!(
+            q.enqueue(make_request(11, "Bandit", 1, 3.0, false), None),
+            DialogEnqueueOutcome::Queued
+        );
+
+        // Higher-priority story ECHO preempts active ambient bark immediately.
+        assert_eq!(
+            q.enqueue(make_request(20, "Angel", 10, 2.0, true), None),
+            DialogEnqueueOutcome::Preempted { replaced_line_id: 10 }
+        );
+        assert_eq!(q.active_dialog().map(|d| d.line_id), Some(20));
+
+        // Same-priority follow-up story ECHO queues FIFO behind line 20 and ahead of prio-1 line 11.
+        assert_eq!(
+            q.enqueue(make_request(21, "Angel", 10, 1.0, true), None),
+            DialogEnqueueOutcome::Queued
+        );
+        assert_eq!(q.pending_count(), 2);
+
+        let next1 = q.advance(2.0).expect("line 21 promoted next");
+        assert_eq!(next1.line_id, 21);
+        let next2 = q.advance(1.0).expect("line 11 promoted after higher-priority lines");
+        assert_eq!(next2.line_id, 11);
+        assert!(q.advance(3.0).is_none());
+        assert!(q.active_dialog().is_none());
+    }
+
+    #[test]
+    fn echo_radio_filter_is_finite_clamped_and_attenuates_low_rumble() {
+        let rate = 48_000u32;
+        let frames = 4_800usize;
+        let two_pi = 2.0 * std::f64::consts::PI;
+
+        // 1. Constant DC + 40 Hz rumble clip -> strongly attenuated by 300 Hz HPF.
+        let mut low_samples = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let t = (i as f64) / f64::from(rate);
+            let s = 0.5 + 0.4 * (sin_f64(two_pi * 40.0 * t) as f32);
+            low_samples.push(s);
+            low_samples.push(s);
+        }
+        let low_clip = PcmClip { sample_rate: rate, channels: 2, samples: low_samples };
+        let filtered_low = apply_echo_radio_filter(&low_clip);
+        assert_eq!(filtered_low.samples.len(), low_clip.samples.len());
+        let tail_low_peak = filtered_low.samples[frames..]
+            .iter()
+            .fold(0.0f32, |acc, &s| acc.max(s.abs()));
+        assert!(tail_low_peak < 0.15, "expected HPF to attenuate DC/40Hz rumble, got peak={tail_low_peak}");
+
+        // 2. 2 kHz vocal presence tone -> preserved clearly and strictly bounded.
+        let voice_clip = make_tone_clip(rate, frames, 2_000.0, 0.5);
+        let filtered_voice = apply_echo_radio_filter(&voice_clip);
+        let tail_voice_peak = filtered_voice.samples[frames..]
+            .iter()
+            .fold(0.0f32, |acc, &s| acc.max(s.abs()));
+        assert!(tail_voice_peak > 0.35 && tail_voice_peak <= 1.0, "expected audible 2kHz tone, got peak={tail_voice_peak}");
+
+        // 3. Pathological NaN/Inf/extreme spikes -> every output sample stays finite and within [-1.0, 1.0].
+        let dirty = PcmClip {
+            sample_rate: rate,
+            channels: 2,
+            samples: vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 100.0, -100.0, 0.5, -0.5, 0.0],
+        };
+        let clean = apply_echo_radio_filter(&dirty);
+        assert_eq!(clean.samples.len(), dirty.samples.len());
+        for &s in &clean.samples {
+            assert!(s.is_finite() && (-1.0..=1.0).contains(&s), "non-finite or out-of-range sample: {s}");
+        }
+    }
+
+    #[test]
+    fn dialog_ducking_ramps_smoothly_in_queue_and_mixer() {
+        // Queue ducking ramp: 1.0 -> DIALOG_DUCK_GAIN (0.55) -> 1.0.
+        let mut q = DialogQueueState::new();
+        assert!((q.dialog_duck_factor() - 1.0).abs() < 1e-6);
+        q.enqueue(make_request(1, "Roland", 8, 0.5, true), None);
+
+        q.advance(0.04);
+        let mid_attack = q.dialog_duck_factor();
+        assert!(
+            mid_attack < 1.0 && mid_attack > DIALOG_DUCK_GAIN,
+            "expected smooth partial attack ducking, got {mid_attack}"
+        );
+        q.advance(0.10);
+        assert!(
+            (q.dialog_duck_factor() - DIALOG_DUCK_GAIN).abs() < 1e-4,
+            "expected settled ducking at {DIALOG_DUCK_GAIN}, got {}",
+            q.dialog_duck_factor()
+        );
+
+        // Complete the line (0.5s total -> advance remaining 0.36s + 0.04s release).
+        q.advance(0.36);
+        assert!(q.active_dialog().is_none());
+        q.advance(0.15);
+        let mid_release = q.dialog_duck_factor();
+        assert!(
+            mid_release > DIALOG_DUCK_GAIN && mid_release < 1.0,
+            "expected smooth release ramp, got {mid_release}"
+        );
+        q.advance(0.30);
+        assert!((q.dialog_duck_factor() - 1.0).abs() < 1e-5);
+
+        // AudioMixer VoiceOverBus ducks looping background music cleanly and recovers after VO drains.
+        let mut mixer = AudioMixer::new(1_000);
+        let music = Arc::new(PcmClip {
+            sample_rate: 1_000,
+            channels: 2,
+            samples: vec![0.8, 0.8, 0.8, 0.8],
+        });
+        mixer.set_loop("music", music, 1.0, 0.0);
+
+        // Idle loop output is 0.8.
+        let mut idle_out = [0.0f32; 4];
+        mixer.mix_into_stereo(&mut idle_out);
+        assert!((idle_out[0] - 0.8).abs() < 1e-4);
+
+        // Start a 150-frame (0.15 s @ 1 kHz) silent VO clip so we observe pure music ducking.
+        let vo_silent = Arc::new(PcmClip {
+            sample_rate: 1_000,
+            channels: 2,
+            samples: vec![0.0; 300],
+        });
+        mixer.set_voice_over(99, vo_silent, 1.0);
+        let mut ducked_buf = vec![0.0f32; 300];
+        mixer.mix_into_stereo(&mut ducked_buf);
+        // After 0.08 s attack, end of 0.15 s buffer is settled at 0.8 * 0.55 = 0.44.
+        let settled_sample = ducked_buf[ducked_buf.len() - 2];
+        assert!(
+            (settled_sample - 0.8 * DIALOG_DUCK_GAIN).abs() < 1e-3,
+            "expected ducked loop sample ~0.44, got {settled_sample}"
+        );
+        assert!(!mixer.is_voice_over_playing());
+
+        // Mix 450 frames (0.45 s > 0.35 s release) -> ducking recovers to 1.0 (loop back to 0.8).
+        let mut release_buf = vec![0.0f32; 900];
+        mixer.mix_into_stereo(&mut release_buf);
+        let recovered = release_buf[release_buf.len() - 2];
+        assert!((recovered - 0.8).abs() < 1e-3, "expected recovered loop ~0.8, got {recovered}");
+        assert!((mixer.dialog_duck_factor() - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn audio_engine_dialog_plays_synthetic_vo_stream_with_echo_filter() {
+        let dir = DialogTempDir::new("engine-vo");
+        let en_dir = dir.0.join("WillowGame").join("CookedPCConsole").join("English(US)");
+        fs::create_dir_all(&en_dir).unwrap();
+
+        // Build a 0.1 s 1.5 kHz mono PCM16 .wem at 24 kHz inside English(US)/Audio_Streaming.pck.
+        let rate = 24_000u32;
+        let frames = 2_400usize;
+        let two_pi = 2.0 * std::f64::consts::PI;
+        let mut pcm_i16 = Vec::with_capacity(frames);
+        for i in 0..frames {
+            let t = (i as f64) / f64::from(rate);
+            let v = (sin_f64(two_pi * 1_500.0 * t) * 16_000.0) as i16;
+            pcm_i16.push(v);
+        }
+        let wem = synth_pcm16_wav_bytes(rate, &pcm_i16);
+        fs::write(en_dir.join("Audio_Streaming.pck"), synth_stream_pck(&[(777_001, &wem)])).unwrap();
+
+        let mut engine = AudioEngine::new_headless(Some(&dir.0), 48_000);
+        assert_eq!(engine.vo_catalog().stream_count(), 1);
+
+        let mut req = make_request(42, "Marcus", 8, 5.0, true);
+        req.wem_source_id = Some(777_001);
+        assert_eq!(engine.enqueue_dialog(req), DialogEnqueueOutcome::StartedImmediately);
+
+        let active = engine.active_dialog().expect("active VO dialog");
+        assert_eq!(active.line_id, 42);
+        assert!(active.has_audio);
+        assert!((active.total_duration_sec - 0.1).abs() < 0.01);
+
+        // Mixer outputs non-silent finite stereo PCM on VoiceOverBus.
+        let mut stereo = vec![0.0f32; 1024];
+        engine.mixer().lock().unwrap().mix_into_stereo(&mut stereo);
+        let peak = stereo.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
+        assert!(peak > 0.05 && peak <= 1.0, "expected audible VO PCM, got peak={peak}");
+        assert!(stereo.iter().all(|s| s.is_finite()));
+
+        // Tick past duration -> returns to idle.
+        assert!(engine.tick_dialog(0.15).is_none());
+        assert!(engine.active_dialog().is_none());
+    }
+
+    #[test]
+    #[ignore = "requires local Borderlands 2 installation"]
+    fn real_install_vo_catalog_decodes_real_vo_wem_to_finite_pcm() {
+        let root = std::env::var_os("OPENWILLOW_BL2")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2"));
+        if !root.is_dir() {
+            eprintln!("skipping real_install_vo_catalog_decodes_real_vo_wem_to_finite_pcm: BL2 not found at {}", root.display());
+            return;
+        }
+
+        let catalog = WwiseVoCatalog::discover(&root, None);
+        assert!(catalog.archive_count() >= 4);
+        assert!(catalog.localized_archive_count() >= 2);
+        let source_id = catalog
+            .first_localized_stream_id()
+            .expect("at least one localized VO stream in BL2 install");
+
+        let wem = catalog.read_vo_wem_by_source_id(source_id).expect("read real VO .wem stream");
+        let decoded = decode_wem_to_pcm(&wem).expect("decode real BL2 VO .wem to PCM");
+        assert!(decoded.frame_count() > 0);
+        assert!(decoded.samples.iter().all(|s| s.is_finite()));
+        assert!(decoded.peak_amplitude() > 0.001, "expected non-silent real VO clip");
+
+        let stereo = decoded.to_stereo_at_rate(DEFAULT_HEADLESS_SAMPLE_RATE);
+        let echo_filtered = apply_echo_radio_filter(&stereo);
+        assert_eq!(echo_filtered.samples.len(), stereo.samples.len());
+        assert!(echo_filtered.samples.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+
+        // Also verify end-to-end AudioEngine dialog enqueue & VoiceOverBus mixing on real BL2 VO stream.
+        let mut engine = AudioEngine::new_headless(Some(&root), DEFAULT_HEADLESS_SAMPLE_RATE);
+        let mut req = make_request(1, "BL2_VO_Test", 10, 2.0, true);
+        req.wem_source_id = Some(source_id);
+        assert_eq!(engine.enqueue_dialog(req), DialogEnqueueOutcome::StartedImmediately);
+        let active = engine.active_dialog().expect("active real BL2 dialog");
+        assert!(active.has_audio);
+        assert!(active.total_duration_sec > 0.05);
+
+        let mut buf = vec![0.0f32; 4096];
+        engine.mixer().lock().unwrap().mix_into_stereo(&mut buf);
+        assert!(buf.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
+        eprintln!(
+            "Real BL2 VO decode OK: source_id={} frames={} rate={}Hz ch={} dur={}s peak={}",
+            source_id,
+            decoded.frame_count(),
+            decoded.sample_rate,
+            decoded.channels,
+            ow_core::fmt::fmt_f(decoded.duration_seconds(), 3),
+            ow_core::fmt::fmt_f(f64::from(decoded.peak_amplitude()), 4)
+        );
+    }
+}
