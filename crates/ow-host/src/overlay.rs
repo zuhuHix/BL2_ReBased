@@ -223,6 +223,44 @@ const SCOPE_VLADOF_ACCENT_RGB: [u8; 3] = [252, 148, 64];
 const SCOPE_TORGUE_RIM_RGB: [u8; 3] = [246, 134, 38];
 const SCOPE_TORGUE_ACCENT_RGB: [u8; 3] = [255, 204, 54];
 
+// Lane STORY-D2: Freeze-Frame Boss Intro Title Cards (AI-assisted (Antigravity / Gemini 4 Neon);
+// UNVERIFIED host stand-in graphic-novel palettes, timings, letterbox proportions, and slanted banner layout).
+/// Default boss intro splash card duration in seconds (**UNVERIFIED** host timing).
+pub const BOSS_INTRO_DEFAULT_DURATION_SEC: f32 = 2.8;
+const BOSS_INTRO_SLIDE_IN_END: f32 = 0.18;
+const BOSS_INTRO_HOLD_END: f32 = 0.82;
+const BOSS_INTRO_SLANT_SLICES: usize = 20;
+const BOSS_INTRO_TAG_SLANT_SLICES: usize = 12;
+
+const BOSS_BAR_INK_RGB: [u8; 3] = [8, 8, 10];
+const BOSS_CRIMSON_INK_RGB: [u8; 3] = [18, 11, 13];
+const BOSS_CRIMSON_PRIMARY_RGB: [u8; 3] = [232, 42, 36];
+const BOSS_CRIMSON_SECONDARY_RGB: [u8; 3] = [252, 198, 46];
+const BOSS_CRIMSON_TITLE_RGB: [u8; 3] = [252, 246, 232];
+const BOSS_CRIMSON_TAG_BG_RGB: [u8; 3] = [208, 34, 30];
+const BOSS_CRIMSON_TAG_TEXT_RGB: [u8; 3] = [255, 244, 214];
+
+const BOSS_ARCTIC_INK_RGB: [u8; 3] = [10, 16, 24];
+const BOSS_ARCTIC_PRIMARY_RGB: [u8; 3] = [56, 202, 246];
+const BOSS_ARCTIC_SECONDARY_RGB: [u8; 3] = [246, 210, 62];
+const BOSS_ARCTIC_TITLE_RGB: [u8; 3] = [244, 250, 255];
+const BOSS_ARCTIC_TAG_BG_RGB: [u8; 3] = [26, 128, 172];
+const BOSS_ARCTIC_TAG_TEXT_RGB: [u8; 3] = [248, 252, 255];
+
+const BOSS_PYRO_INK_RGB: [u8; 3] = [20, 12, 8];
+const BOSS_PYRO_PRIMARY_RGB: [u8; 3] = [248, 118, 26];
+const BOSS_PYRO_SECONDARY_RGB: [u8; 3] = [255, 214, 52];
+const BOSS_PYRO_TITLE_RGB: [u8; 3] = [255, 242, 210];
+const BOSS_PYRO_TAG_BG_RGB: [u8; 3] = [194, 58, 18];
+const BOSS_PYRO_TAG_TEXT_RGB: [u8; 3] = [255, 244, 214];
+
+const BOSS_HYPERION_INK_RGB: [u8; 3] = [14, 15, 20];
+const BOSS_HYPERION_PRIMARY_RGB: [u8; 3] = [250, 196, 36];
+const BOSS_HYPERION_SECONDARY_RGB: [u8; 3] = [232, 238, 246];
+const BOSS_HYPERION_TITLE_RGB: [u8; 3] = [255, 224, 96];
+const BOSS_HYPERION_TAG_BG_RGB: [u8; 3] = [250, 196, 36];
+const BOSS_HYPERION_TAG_TEXT_RGB: [u8; 3] = [14, 15, 20];
+
 fn linear_channel_to_srgb_u8(linear: f32) -> u8 {
     if !linear.is_finite() || linear <= 0.0 {
         return 0;
@@ -297,6 +335,8 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         '=' => [0b00000, 0b00000, 0b11111, 0b00000, 0b11111, 0b00000, 0b00000],
         '^' => [0b00100, 0b01010, 0b10001, 0b00000, 0b00000, 0b00000, 0b00000],
         '?' => [0b01110, 0b10001, 0b00001, 0b00110, 0b00100, 0b00000, 0b00100],
+        '&' => [0b01100, 0b10010, 0b10100, 0b01000, 0b10101, 0b10010, 0b01101],
+        '"' => [0b01010, 0b01010, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000],
         _ => [0; 7],
     }
 }
@@ -3307,6 +3347,12 @@ impl OverlayRenderer {
     pub fn push_scope_overlay(&mut self, viewport: (u32, u32), state: &ScopeOverlayState) {
         self.rects.extend(rects_scope_overlay(viewport.0, viewport.1, state));
     }
+
+    /// Appends a Borderlands-style freeze-frame graphic-novel boss intro splash card
+    /// (lane STORY-D2; **UNVERIFIED** host stand-in presentation).
+    pub fn push_boss_intro_card(&mut self, viewport: (u32, u32), view: &BossIntroCardView) {
+        self.rects.extend(rects_boss_intro_card(viewport.0, viewport.1, view));
+    }
 }
 
 fn push_radar_circle_ring(
@@ -4784,6 +4830,745 @@ pub fn rects_scope_overlay(width: u32, height: u32, state: &ScopeOverlayState) -
         out.push(Rect::new(px0, py0, px1, py0 + (1.2 * scale).clamp(0.8, 2.0), rim_col));
         out.push(Rect::new(px0, py0, px0 + (2.5 * scale).clamp(1.2, 3.8), py1, rim_col));
         push_shadowed_bitmap_text(&mut out, px0 + pad_x, py0 + pad_y, z_scale, &zoom_text, accent_col);
+    }
+
+    clamp_rects_to_viewport(&mut out, width, height);
+    out
+}
+
+// ------------------------------------------------------------------------------------------------
+// Lane STORY-D2: Borderlands 2 Freeze-Frame Boss Intro Title Cards
+// ------------------------------------------------------------------------------------------------
+
+/// Graphic-novel splash card palette theme for Borderlands-style boss introductions
+/// (lane STORY-D2; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host palettes).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum BossIntroCardTheme {
+    /// Crimson bandit / psycho splash palette (deep ink, vivid crimson, hazard gold).
+    #[default]
+    CrimsonBandit,
+    /// Arctic frontier beast splash palette (glacier ink, ice cyan, warning amber).
+    ArcticBeast,
+    /// Incendiary bandit captain splash palette (charred soot ink, searing orange, molten yellow).
+    PyroCaptain,
+    /// Corporate Hyperion splash palette (slate ink, Hyperion gold, crisp silver trim).
+    HyperionGold,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct BossIntroPalette {
+    bar_ink_rgb: [u8; 3],
+    ink_bg_rgb: [u8; 3],
+    accent_primary_rgb: [u8; 3],
+    accent_secondary_rgb: [u8; 3],
+    title_rgb: [u8; 3],
+    tagline_bg_rgb: [u8; 3],
+    tagline_text_rgb: [u8; 3],
+}
+
+fn boss_intro_palette(theme: BossIntroCardTheme) -> BossIntroPalette {
+    match theme {
+        BossIntroCardTheme::CrimsonBandit => BossIntroPalette {
+            bar_ink_rgb: BOSS_BAR_INK_RGB,
+            ink_bg_rgb: BOSS_CRIMSON_INK_RGB,
+            accent_primary_rgb: BOSS_CRIMSON_PRIMARY_RGB,
+            accent_secondary_rgb: BOSS_CRIMSON_SECONDARY_RGB,
+            title_rgb: BOSS_CRIMSON_TITLE_RGB,
+            tagline_bg_rgb: BOSS_CRIMSON_TAG_BG_RGB,
+            tagline_text_rgb: BOSS_CRIMSON_TAG_TEXT_RGB,
+        },
+        BossIntroCardTheme::ArcticBeast => BossIntroPalette {
+            bar_ink_rgb: BOSS_BAR_INK_RGB,
+            ink_bg_rgb: BOSS_ARCTIC_INK_RGB,
+            accent_primary_rgb: BOSS_ARCTIC_PRIMARY_RGB,
+            accent_secondary_rgb: BOSS_ARCTIC_SECONDARY_RGB,
+            title_rgb: BOSS_ARCTIC_TITLE_RGB,
+            tagline_bg_rgb: BOSS_ARCTIC_TAG_BG_RGB,
+            tagline_text_rgb: BOSS_ARCTIC_TAG_TEXT_RGB,
+        },
+        BossIntroCardTheme::PyroCaptain => BossIntroPalette {
+            bar_ink_rgb: BOSS_BAR_INK_RGB,
+            ink_bg_rgb: BOSS_PYRO_INK_RGB,
+            accent_primary_rgb: BOSS_PYRO_PRIMARY_RGB,
+            accent_secondary_rgb: BOSS_PYRO_SECONDARY_RGB,
+            title_rgb: BOSS_PYRO_TITLE_RGB,
+            tagline_bg_rgb: BOSS_PYRO_TAG_BG_RGB,
+            tagline_text_rgb: BOSS_PYRO_TAG_TEXT_RGB,
+        },
+        BossIntroCardTheme::HyperionGold => BossIntroPalette {
+            bar_ink_rgb: BOSS_BAR_INK_RGB,
+            ink_bg_rgb: BOSS_HYPERION_INK_RGB,
+            accent_primary_rgb: BOSS_HYPERION_PRIMARY_RGB,
+            accent_secondary_rgb: BOSS_HYPERION_SECONDARY_RGB,
+            title_rgb: BOSS_HYPERION_TITLE_RGB,
+            tagline_bg_rgb: BOSS_HYPERION_TAG_BG_RGB,
+            tagline_text_rgb: BOSS_HYPERION_TAG_TEXT_RGB,
+        },
+    }
+}
+
+/// Specification for a Borderlands-style freeze-frame boss intro splash card
+/// (lane STORY-D2; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host timing & styling).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BossIntroCardSpec {
+    pub boss_id: String,
+    pub title: String,
+    pub tagline: String,
+    pub theme: BossIntroCardTheme,
+    /// Total splash duration in seconds (default `2.8` s; **UNVERIFIED** host timing).
+    pub duration_sec: f32,
+}
+
+impl BossIntroCardSpec {
+    pub fn new(
+        boss_id: impl Into<String>,
+        title: impl Into<String>,
+        tagline: impl Into<String>,
+        theme: BossIntroCardTheme,
+    ) -> Self {
+        Self {
+            boss_id: boss_id.into(),
+            title: title.into(),
+            tagline: tagline.into(),
+            theme,
+            duration_sec: BOSS_INTRO_DEFAULT_DURATION_SEC,
+        }
+    }
+
+    pub fn with_duration(mut self, duration_sec: f32) -> Self {
+        self.duration_sec = duration_sec;
+        self
+    }
+}
+
+/// Built-in early-game boss intro card specs with own-words stand-in taglines
+/// (lane STORY-D2; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-ins —
+/// taglines are own-words placeholders, not copied from localized game scripts).
+pub fn early_game_boss_intro_spec(boss_key: &str) -> Option<BossIntroCardSpec> {
+    match boss_key.trim().to_ascii_lowercase().as_str() {
+        "knuckle_dragger" => Some(BossIntroCardSpec::new(
+            "knuckle_dragger",
+            "KNUCKLE DRAGGER",
+            "FOUR-ARMED FROST BRAWLER",
+            BossIntroCardTheme::ArcticBeast,
+        )),
+        "boom_bewm" => Some(BossIntroCardSpec::new(
+            "boom_bewm",
+            "BOOM & BEWM",
+            "DOUBLE-BARREL DEMOLITION DUO",
+            BossIntroCardTheme::CrimsonBandit,
+        )),
+        "captain_flynt" => Some(BossIntroCardSpec::new(
+            "captain_flynt",
+            "CAPTAIN FLYNT",
+            "SCORCHING BANDIT WARLORD",
+            BossIntroCardTheme::PyroCaptain,
+        )),
+        _ => None,
+    }
+}
+
+/// Frame-level render view snapshot emitted by [`BossIntroCardRuntime::active_view`] and consumed by
+/// [`rects_boss_intro_card`] (lane STORY-D2; AI-assisted (Antigravity / Gemini 4 Neon);
+/// **UNVERIFIED** host stand-in presentation).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BossIntroCardView {
+    pub boss_id: String,
+    pub title: String,
+    pub tagline: String,
+    pub theme: BossIntroCardTheme,
+    /// Normalized playback progress in `0.0..=1.0` (`0.0..0.18` slide-in, `0.18..0.82` hold, `0.82..1.0` exit).
+    pub progress: f32,
+    /// Smooth `0.0..=1.0` intensity for optional combat slowdown / freeze-frame presentation during mid-card hold.
+    pub freeze_alpha: f32,
+}
+
+fn boss_intro_smoothstep(t: f32) -> f32 {
+    let u = t.clamp(0.0, 1.0);
+    u * u * (3.0 - 2.0 * u)
+}
+
+/// Stateful runtime driving a Borderlands-style freeze-frame boss intro splash card
+/// (lane STORY-D2; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host timing & freeze curve).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BossIntroCardRuntime {
+    spec: Option<BossIntroCardSpec>,
+    elapsed_sec: f32,
+    active: bool,
+}
+
+impl BossIntroCardRuntime {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Starts (or restarts) a boss intro splash card animation at `elapsed_sec = 0.0`.
+    /// Non-finite or non-positive `spec.duration_sec` falls back safely to [`BOSS_INTRO_DEFAULT_DURATION_SEC`].
+    pub fn trigger(&mut self, mut spec: BossIntroCardSpec) {
+        if !spec.duration_sec.is_finite() || spec.duration_sec <= 0.0 {
+            spec.duration_sec = BOSS_INTRO_DEFAULT_DURATION_SEC;
+        }
+        self.spec = Some(spec);
+        self.elapsed_sec = 0.0;
+        self.active = true;
+    }
+
+    /// Immediately cancels any active boss intro splash card.
+    pub fn clear(&mut self) {
+        self.spec = None;
+        self.elapsed_sec = 0.0;
+        self.active = false;
+    }
+
+    /// Advances the active splash card by `dt_sec`, ignoring non-finite or non-positive deltas and
+    /// deactivating cleanly once `elapsed_sec >= duration_sec`.
+    pub fn step(&mut self, dt_sec: f32) {
+        if !self.active || !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return;
+        }
+        let Some(spec) = self.spec.as_ref() else {
+            self.active = false;
+            return;
+        };
+        let duration = if spec.duration_sec.is_finite() && spec.duration_sec > 0.0 {
+            spec.duration_sec
+        } else {
+            BOSS_INTRO_DEFAULT_DURATION_SEC
+        };
+        self.elapsed_sec += dt_sec;
+        if !self.elapsed_sec.is_finite() || self.elapsed_sec >= duration {
+            self.elapsed_sec = duration;
+            self.active = false;
+            self.spec = None;
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active && self.spec.is_some()
+    }
+
+    pub fn elapsed_sec(&self) -> f32 {
+        self.elapsed_sec
+    }
+
+    /// Normalized progress in `0.0..=1.0` while active, or `0.0` when idle.
+    pub fn progress(&self) -> f32 {
+        let Some(spec) = self.spec.as_ref().filter(|_| self.active) else {
+            return 0.0;
+        };
+        let duration = if spec.duration_sec.is_finite() && spec.duration_sec > 0.0 {
+            spec.duration_sec
+        } else {
+            BOSS_INTRO_DEFAULT_DURATION_SEC
+        };
+        (self.elapsed_sec / duration).clamp(0.0, 1.0)
+    }
+
+    /// Smooth `0.0..=1.0` intensity for optional brief combat slowdown / freeze-frame presentation
+    /// peaking across the mid-card hold (`0.18..=0.82`).
+    pub fn freeze_frame_alpha(&self) -> f32 {
+        if !self.is_active() {
+            return 0.0;
+        }
+        let p = self.progress();
+        let raw = if p < BOSS_INTRO_SLIDE_IN_END {
+            boss_intro_smoothstep(p / BOSS_INTRO_SLIDE_IN_END)
+        } else if p <= BOSS_INTRO_HOLD_END {
+            1.0
+        } else if p < 1.0 {
+            1.0 - boss_intro_smoothstep((p - BOSS_INTRO_HOLD_END) / (1.0 - BOSS_INTRO_HOLD_END))
+        } else {
+            0.0
+        };
+        raw.clamp(0.0, 1.0)
+    }
+
+    /// Returns the current renderable view snapshot when active, or `None` when idle.
+    pub fn active_view(&self) -> Option<BossIntroCardView> {
+        let spec = self.spec.as_ref().filter(|_| self.active)?;
+        Some(BossIntroCardView {
+            boss_id: spec.boss_id.clone(),
+            title: spec.title.clone(),
+            tagline: spec.tagline.clone(),
+            theme: spec.theme,
+            progress: self.progress(),
+            freeze_alpha: self.freeze_frame_alpha(),
+        })
+    }
+}
+
+/// Emits a slanted/stepped graphic-novel parallelogram slab built from horizontal scanline bands.
+#[allow(clippy::too_many_arguments)]
+fn push_slanted_slab(
+    out: &mut Vec<Rect>,
+    x0_top: f32,
+    x1_top: f32,
+    x0_bot: f32,
+    x1_bot: f32,
+    y0: f32,
+    y1: f32,
+    slices: usize,
+    color: [u8; 4],
+) {
+    if slices == 0 || y1 <= y0 || color[3] == 0 {
+        return;
+    }
+    let span_y = y1 - y0;
+    let inv = 1.0 / (slices as f32);
+    for i in 0..slices {
+        let t0 = (i as f32) * inv;
+        let t1 = ((i + 1) as f32) * inv;
+        let tm = 0.5 * (t0 + t1);
+        let lx = x0_top + (x0_bot - x0_top) * tm;
+        let rx = x1_top + (x1_bot - x1_top) * tm;
+        if rx > lx {
+            out.push(Rect::new(lx, y0 + span_y * t0, rx, y0 + span_y * t1, color));
+        }
+    }
+}
+
+/// Emits bold comic-book inked drop-shadowed boss title glyphs.
+#[allow(clippy::too_many_arguments)]
+fn push_boss_title_text(
+    out: &mut Vec<Rect>,
+    x0: f32,
+    y0: f32,
+    scale: f32,
+    text: &str,
+    title_col: [u8; 4],
+    ink_rgb: [u8; 3],
+    accent_rgb: [u8; 3],
+    alpha_f: f32,
+) {
+    let deep_off = (scale * 0.85).clamp(1.5, 6.0);
+    let accent_off = (scale * 0.42).clamp(0.8, 3.0);
+    let shadow_a = scale_alpha(232, alpha_f);
+    let accent_a = scale_alpha(190, alpha_f);
+    if shadow_a > 0 {
+        push_bitmap_text(
+            out,
+            x0 + deep_off,
+            y0 + deep_off,
+            scale,
+            text,
+            [ink_rgb[0], ink_rgb[1], ink_rgb[2], shadow_a],
+        );
+    }
+    if accent_a > 0 {
+        push_bitmap_text(
+            out,
+            x0 + accent_off,
+            y0 + accent_off,
+            scale,
+            text,
+            [accent_rgb[0], accent_rgb[1], accent_rgb[2], accent_a],
+        );
+    }
+    push_bitmap_text(out, x0, y0, scale, text, title_col);
+}
+
+/// Builds a Borderlands-style graphic-novel freeze-frame boss intro splash card
+/// (lane STORY-D2; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in presentation).
+///
+/// Renders:
+/// - subtle freeze-frame comic vignette wash scaled by `view.freeze_alpha`;
+/// - widescreen top and bottom cinematic letterbox ink bars with theme accent edge rules;
+/// - a dramatic slanted/stepped comic-ink and saturated-accent title banner across the lower-left /
+///   mid-left third with oversized crisp drop-shadowed boss title and kinetic right speed lines;
+/// - a contrasting slanted tagline sub-strip when `view.tagline` is non-blank;
+/// - smooth slide-in (`0.0..0.18`), hold (`0.18..0.82`), and fade/slide-out (`0.82..1.0`).
+///
+/// Strictly clamps all emitted [`Rect`] coordinates inside `[0, width] x [0, height]` and returns an
+/// empty `Vec` on zero viewport, blank title, or non-finite / out-of-range progress.
+pub fn rects_boss_intro_card(width: u32, height: u32, view: &BossIntroCardView) -> Vec<Rect> {
+    let clean_title = view.title.trim();
+    if width == 0
+        || height == 0
+        || clean_title.is_empty()
+        || !view.progress.is_finite()
+        || !(0.0..=1.0).contains(&view.progress)
+    {
+        return Vec::new();
+    }
+
+    let p = view.progress;
+    let (slide_in_t, drift_t, exit_t, alpha_f, bar_slide) = if p < BOSS_INTRO_SLIDE_IN_END {
+        let u = (p / BOSS_INTRO_SLIDE_IN_END).clamp(0.0, 1.0);
+        let inv = 1.0 - u;
+        let ease_out = 1.0 - inv * inv * inv;
+        let alpha = boss_intro_smoothstep(u);
+        (ease_out, 0.0, 0.0, alpha, ease_out)
+    } else if p <= BOSS_INTRO_HOLD_END {
+        let hold_span = (BOSS_INTRO_HOLD_END - BOSS_INTRO_SLIDE_IN_END).max(1e-4);
+        let hold_u = ((p - BOSS_INTRO_SLIDE_IN_END) / hold_span).clamp(0.0, 1.0);
+        (1.0, hold_u, 0.0, 1.0, 1.0)
+    } else {
+        let u = ((p - BOSS_INTRO_HOLD_END) / (1.0 - BOSS_INTRO_HOLD_END)).clamp(0.0, 1.0);
+        let ease_in = u * u * u;
+        let alpha = 1.0 - boss_intro_smoothstep(u);
+        (1.0, 1.0, ease_in, alpha, 1.0 - ease_in)
+    };
+
+    if scale_alpha(255, alpha_f) == 0 {
+        return Vec::new();
+    }
+
+    let (w, h) = (width as f32, height as f32);
+    let vp_scale = (h / 720.0).clamp(0.25, 1.8);
+    let palette = boss_intro_palette(view.theme);
+
+    let bar_ink_col = [
+        palette.bar_ink_rgb[0],
+        palette.bar_ink_rgb[1],
+        palette.bar_ink_rgb[2],
+        scale_alpha(248, alpha_f),
+    ];
+    let ink_bg_col = [
+        palette.ink_bg_rgb[0],
+        palette.ink_bg_rgb[1],
+        palette.ink_bg_rgb[2],
+        scale_alpha(242, alpha_f),
+    ];
+    let drop_ink_col = [
+        palette.bar_ink_rgb[0],
+        palette.bar_ink_rgb[1],
+        palette.bar_ink_rgb[2],
+        scale_alpha(206, alpha_f),
+    ];
+    let accent_primary_col = [
+        palette.accent_primary_rgb[0],
+        palette.accent_primary_rgb[1],
+        palette.accent_primary_rgb[2],
+        scale_alpha(252, alpha_f),
+    ];
+    let accent_secondary_col = [
+        palette.accent_secondary_rgb[0],
+        palette.accent_secondary_rgb[1],
+        palette.accent_secondary_rgb[2],
+        scale_alpha(246, alpha_f),
+    ];
+    let title_col = [
+        palette.title_rgb[0],
+        palette.title_rgb[1],
+        palette.title_rgb[2],
+        scale_alpha(255, alpha_f),
+    ];
+    let tag_bg_col = [
+        palette.tagline_bg_rgb[0],
+        palette.tagline_bg_rgb[1],
+        palette.tagline_bg_rgb[2],
+        scale_alpha(244, alpha_f),
+    ];
+    let tag_text_col = [
+        palette.tagline_text_rgb[0],
+        palette.tagline_text_rgb[1],
+        palette.tagline_text_rgb[2],
+        scale_alpha(255, alpha_f),
+    ];
+
+    let mut out = Vec::with_capacity(512);
+
+    // 1. Subtle freeze-frame comic vignette wash so the frozen boss stays readable behind the splash card.
+    let freeze_f = if view.freeze_alpha.is_finite() {
+        view.freeze_alpha.clamp(0.0, 1.0)
+    } else {
+        0.0
+    } * alpha_f;
+    let wash_a = scale_alpha(40, freeze_f);
+    if wash_a > 0 {
+        out.push(Rect::new(
+            0.0,
+            0.0,
+            w,
+            h,
+            [palette.ink_bg_rgb[0], palette.ink_bg_rgb[1], palette.ink_bg_rgb[2], wash_a],
+        ));
+    }
+    let edge_a = scale_alpha(66, freeze_f);
+    if edge_a > 0 {
+        let edge_w = (w * 0.035).clamp(4.0, 48.0);
+        let edge_col = [palette.bar_ink_rgb[0], palette.bar_ink_rgb[1], palette.bar_ink_rgb[2], edge_a];
+        out.push(Rect::new(0.0, 0.0, edge_w, h, edge_col));
+        out.push(Rect::new(w - edge_w, 0.0, w, h, edge_col));
+    }
+
+    // 2. Iconic widescreen cinematic letterbox ink bars (top + bottom) with theme accent rules.
+    let bar_h_max = h * 0.18;
+    let bar_h_full = (h * 0.115).clamp(14.0_f32.min(bar_h_max), bar_h_max);
+    let bar_h = (bar_h_full * bar_slide).clamp(0.0, h * 0.22);
+    let rule_h = (2.5 * vp_scale).clamp(1.0, 4.5);
+    if bar_h >= 1.0 {
+        if bar_ink_col[3] > 0 {
+            out.push(Rect::new(0.0, 0.0, w, bar_h, bar_ink_col));
+            out.push(Rect::new(0.0, h - bar_h, w, h, bar_ink_col));
+        }
+        if accent_primary_col[3] > 0 {
+            let eff_rule = rule_h.min(bar_h);
+            out.push(Rect::new(0.0, bar_h - eff_rule, w, bar_h, accent_primary_col));
+            out.push(Rect::new(0.0, h - bar_h, w, h - bar_h + eff_rule, accent_primary_col));
+        }
+    }
+
+    // 3. Oversized boss title & tagline metrics (dynamically scaled so tiny viewports never clip).
+    let upper_title = clean_title.to_ascii_uppercase();
+    let clean_tagline = view.tagline.trim();
+    let upper_tagline = clean_tagline.to_ascii_uppercase();
+    let has_tagline = !upper_tagline.is_empty();
+
+    let pad_x = (22.0 * vp_scale).clamp(6.0, 40.0);
+    let pad_y = (14.0 * vp_scale).clamp(4.0, 26.0);
+    let left_stripe_w = (12.0 * vp_scale).clamp(3.0, 22.0);
+    let slant_dx = (28.0 * vp_scale).clamp(8.0, 50.0);
+    let flare_w = (14.0 * vp_scale).clamp(4.0, 24.0);
+    let bevel_w = (5.0 * vp_scale).clamp(1.5, 9.0);
+    let max_banner_w = (w * 0.68).max(64.0);
+    let max_title_inner_w = (max_banner_w - left_stripe_w - pad_x * 2.0 - slant_dx * 0.6).max(24.0);
+
+    let min_title_scale = (1.1 * vp_scale).max(1.0);
+    let mut title_scale = (5.2 * vp_scale).clamp(1.6, 9.2);
+    let raw_title_w = text_width_5x7(&upper_title, title_scale);
+    if raw_title_w > max_title_inner_w && raw_title_w > 0.0 {
+        title_scale = (title_scale * (max_title_inner_w / raw_title_w)).max(min_title_scale);
+    }
+    let title_char_adv = 6.0 * title_scale;
+    let max_title_chars = (((max_title_inner_w + title_scale) / title_char_adv).floor().max(3.0) as usize).min(64);
+    let fitted_title = fit_text(&upper_title, max_title_chars);
+    let title_w = text_width_5x7(&fitted_title, title_scale);
+    let title_h = 7.0 * title_scale;
+
+    let banner_h = (title_h + pad_y * 2.0).min(h * 0.24).max(title_h + 6.0);
+    let banner_w = (left_stripe_w + pad_x * 2.0 + title_w + slant_dx * 0.5).clamp((w * 0.28).min(max_banner_w), max_banner_w);
+
+    let tag_pad_x = (14.0 * vp_scale).clamp(4.0, 26.0);
+    let tag_pad_y = (6.0 * vp_scale).clamp(2.0, 12.0);
+    let tag_tab_w = (8.0 * vp_scale).clamp(2.5, 14.0);
+    let tag_slant_dx = (16.0 * vp_scale).clamp(5.0, 28.0);
+    let max_tag_banner_w = (w * 0.62).max(56.0);
+    let max_tag_inner_w = (max_tag_banner_w - tag_tab_w - tag_pad_x * 2.0 - tag_slant_dx * 0.6).max(20.0);
+
+    let min_tag_scale = (0.95 * vp_scale).max(1.0);
+    let mut tag_scale = (2.05 * vp_scale).clamp(1.0, 3.6);
+    if has_tagline {
+        let raw_tag_w = text_width_5x7(&upper_tagline, tag_scale);
+        if raw_tag_w > max_tag_inner_w && raw_tag_w > 0.0 {
+            tag_scale = (tag_scale * (max_tag_inner_w / raw_tag_w)).max(min_tag_scale);
+        }
+    }
+    let tag_char_adv = 6.0 * tag_scale;
+    let max_tag_chars = (((max_tag_inner_w + tag_scale) / tag_char_adv).floor().max(4.0) as usize).min(96);
+    let fitted_tagline = if has_tagline {
+        fit_text(&upper_tagline, max_tag_chars)
+    } else {
+        String::new()
+    };
+    let tag_w = text_width_5x7(&fitted_tagline, tag_scale);
+    let tag_h = 7.0 * tag_scale;
+    let tag_strip_h = if has_tagline { tag_h + tag_pad_y * 2.0 } else { 0.0 };
+    let tag_gap = if has_tagline { (5.0 * vp_scale).clamp(2.0, 9.0) } else { 0.0 };
+    let total_stack_h = banner_h + tag_gap + tag_strip_h;
+
+    // Anchor banner stack in lower-left / mid-left third safely inside the letterbox frame.
+    let min_y = bar_h_full + (8.0 * vp_scale).clamp(2.0, 14.0);
+    let max_y = (h - bar_h_full - total_stack_h - (10.0 * vp_scale).clamp(3.0, 18.0)).max(min_y);
+    let banner_y0 = (h * 0.56).clamp(min_y, max_y);
+    let banner_y1 = (banner_y0 + banner_h)
+        .min(h - bar_h_full.min(h * 0.15))
+        .max(banner_y0);
+    if banner_y1 <= banner_y0 {
+        clamp_rects_to_viewport(&mut out, width, height);
+        return out;
+    }
+
+    // Smooth horizontal slide-in from left, gentle kinetic drift during hold, crisp slide-out on exit.
+    let rest_x0 = (w * 0.045).clamp(6.0, 88.0);
+    let off_left_x = -(banner_w + slant_dx + flare_w + 18.0 * vp_scale);
+    let drift_px = drift_t * (8.0 * vp_scale).clamp(1.5, 14.0);
+    let exit_shift = exit_t * (banner_w * 0.65 + rest_x0 + slant_dx);
+    let banner_x0 = off_left_x + (rest_x0 - off_left_x) * slide_in_t + drift_px - exit_shift;
+
+    // 4. Dramatic slanted/stepped comic-ink and accent title banner.
+    let left_slant = slant_dx * 0.28;
+    let x0_top = banner_x0 + left_slant;
+    let x0_bot = banner_x0;
+    let x1_top = banner_x0 + banner_w + slant_dx;
+    let x1_bot = banner_x0 + banner_w;
+    let drop_off_x = (7.0 * vp_scale).clamp(2.0, 13.0);
+    let drop_off_y = (6.0 * vp_scale).clamp(2.0, 11.0);
+
+    // Offset heavy comic-ink drop-plate behind the banner.
+    push_slanted_slab(
+        &mut out,
+        x0_top + drop_off_x,
+        x1_top + flare_w + drop_off_x,
+        x0_bot + drop_off_x,
+        x1_bot + flare_w + drop_off_x,
+        banner_y0 + drop_off_y,
+        banner_y1 + drop_off_y,
+        BOSS_INTRO_SLANT_SLICES,
+        drop_ink_col,
+    );
+
+    // Saturated primary accent slash extending past the slanted right cut.
+    push_slanted_slab(
+        &mut out,
+        x0_top - (2.0 * vp_scale).clamp(1.0, 4.0),
+        x1_top + flare_w,
+        x0_bot - (2.0 * vp_scale).clamp(1.0, 4.0),
+        x1_bot + flare_w,
+        banner_y0 - (2.0 * vp_scale).clamp(1.0, 4.0),
+        banner_y1 + (2.0 * vp_scale).clamp(1.0, 4.0),
+        BOSS_INTRO_SLANT_SLICES,
+        accent_primary_col,
+    );
+
+    // Crisp secondary highlight slash tucked along the slanted leading edge.
+    push_slanted_slab(
+        &mut out,
+        x1_top - bevel_w,
+        x1_top + bevel_w,
+        x1_bot - bevel_w,
+        x1_bot + bevel_w,
+        banner_y0,
+        banner_y1,
+        BOSS_INTRO_SLANT_SLICES,
+        accent_secondary_col,
+    );
+
+    // Main deep-ink slanted banner body.
+    push_slanted_slab(
+        &mut out,
+        x0_top,
+        x1_top,
+        x0_bot,
+        x1_bot,
+        banner_y0,
+        banner_y1,
+        BOSS_INTRO_SLANT_SLICES,
+        ink_bg_col,
+    );
+
+    // Bold left anchor accent stripe + razor secondary inner edge.
+    push_slanted_slab(
+        &mut out,
+        x0_top,
+        x0_top + left_stripe_w,
+        x0_bot,
+        x0_bot + left_stripe_w,
+        banner_y0,
+        banner_y1,
+        BOSS_INTRO_SLANT_SLICES,
+        accent_primary_col,
+    );
+    let inner_trim = (2.5 * vp_scale).clamp(1.0, 4.5);
+    push_slanted_slab(
+        &mut out,
+        x0_top + left_stripe_w,
+        x0_top + left_stripe_w + inner_trim,
+        x0_bot + left_stripe_w,
+        x0_bot + left_stripe_w + inner_trim,
+        banner_y0,
+        banner_y1,
+        BOSS_INTRO_SLANT_SLICES,
+        accent_secondary_col,
+    );
+
+    // Graphic-novel kinetic speed lines trailing off the right slanted cut.
+    let speed_a = scale_alpha(205, alpha_f);
+    if speed_a > 0 {
+        let speed_col = [
+            palette.accent_secondary_rgb[0],
+            palette.accent_secondary_rgb[1],
+            palette.accent_secondary_rgb[2],
+            speed_a,
+        ];
+        let speed_h = (2.2 * vp_scale).clamp(1.0, 4.0);
+        let speed_rows = [
+            (0.22_f32, 54.0_f32 * vp_scale),
+            (0.50_f32, 34.0_f32 * vp_scale),
+            (0.76_f32, 46.0_f32 * vp_scale),
+        ];
+        for (frac_y, len) in speed_rows {
+            let sy = banner_y0 + (banner_y1 - banner_y0) * frac_y;
+            let edge_x = (x1_top + (x1_bot - x1_top) * frac_y) + flare_w + (5.0 * vp_scale).clamp(2.0, 9.0);
+            out.push(Rect::new(edge_x, sy - speed_h * 0.5, edge_x + len, sy + speed_h * 0.5, speed_col));
+        }
+    }
+
+    // 5. Oversized crisp drop-shadowed boss title inside the dark ink slab.
+    let title_x = x0_bot + left_stripe_w + pad_x;
+    let title_y = banner_y0 + ((banner_y1 - banner_y0) - title_h) * 0.5;
+    push_boss_title_text(
+        &mut out,
+        title_x,
+        title_y,
+        title_scale,
+        &fitted_title,
+        title_col,
+        palette.bar_ink_rgb,
+        palette.accent_primary_rgb,
+        alpha_f,
+    );
+
+    // 6. Contrasting slanted tagline sub-strip tucked tightly below the title banner.
+    if has_tagline && !fitted_tagline.is_empty() {
+        let tag_y0 = banner_y1 + tag_gap;
+        let tag_y1 = tag_y0 + tag_strip_h;
+        let tag_w_total = (tag_tab_w + tag_pad_x * 2.0 + tag_w + tag_slant_dx * 0.5)
+            .clamp((w * 0.20).min(max_tag_banner_w), max_tag_banner_w);
+        let tag_x0 = banner_x0 + left_stripe_w * 0.85;
+        let tag_left_slant = tag_slant_dx * 0.28;
+        let tx0_top = tag_x0 + tag_left_slant;
+        let tx0_bot = tag_x0;
+        let tx1_top = tag_x0 + tag_w_total + tag_slant_dx;
+        let tx1_bot = tag_x0 + tag_w_total;
+        let t_drop = (4.0 * vp_scale).clamp(1.5, 7.0);
+
+        push_slanted_slab(
+            &mut out,
+            tx0_top + t_drop,
+            tx1_top + t_drop,
+            tx0_bot + t_drop,
+            tx1_bot + t_drop,
+            tag_y0 + t_drop,
+            tag_y1 + t_drop,
+            BOSS_INTRO_TAG_SLANT_SLICES,
+            drop_ink_col,
+        );
+        push_slanted_slab(
+            &mut out,
+            tx0_top,
+            tx1_top,
+            tx0_bot,
+            tx1_bot,
+            tag_y0,
+            tag_y1,
+            BOSS_INTRO_TAG_SLANT_SLICES,
+            tag_bg_col,
+        );
+        push_slanted_slab(
+            &mut out,
+            tx0_top,
+            tx0_top + tag_tab_w,
+            tx0_bot,
+            tx0_bot + tag_tab_w,
+            tag_y0,
+            tag_y1,
+            BOSS_INTRO_TAG_SLANT_SLICES,
+            accent_secondary_col,
+        );
+
+        let tag_text_x = tx0_bot + tag_tab_w + tag_pad_x;
+        let tag_text_y = tag_y0 + (tag_strip_h - tag_h) * 0.5;
+        // Dark ink text on bright gold (HyperionGold) reads crisper without a muddy dark shadow.
+        let light_tagline_text = palette.tagline_text_rgb[0] > 128
+            || palette.tagline_text_rgb[1] > 128
+            || palette.tagline_text_rgb[2] > 128;
+        if light_tagline_text {
+            push_shadowed_bitmap_text(&mut out, tag_text_x, tag_text_y, tag_scale, &fitted_tagline, tag_text_col);
+        } else {
+            push_bitmap_text(&mut out, tag_text_x, tag_text_y, tag_scale, &fitted_tagline, tag_text_col);
+        }
     }
 
     clamp_rects_to_viewport(&mut out, width, height);
@@ -7260,6 +8045,275 @@ mod tests {
                 assert!(rs.len() <= GPU_MAX_RECTS);
             }
         }
+    }
+
+    // --------------------------------------------------------------------------------------------
+    // Lane STORY-D2: Freeze-Frame Boss Intro Title Cards unit tests (synthetic fixtures)
+    // --------------------------------------------------------------------------------------------
+
+    #[test]
+    fn boss_intro_card_runtime_lifecycle_dt_safety_and_freeze_alpha() {
+        let mut rt = BossIntroCardRuntime::new();
+        assert!(!rt.is_active());
+        assert!(rt.active_view().is_none());
+        assert_eq!(rt.freeze_frame_alpha(), 0.0);
+        assert_eq!(rt.progress(), 0.0);
+
+        // Stepping while idle is a safe no-op.
+        rt.step(0.5);
+        assert!(!rt.is_active());
+
+        let spec = BossIntroCardSpec::new(
+            "synth_iron_warden",
+            "IRON WARDEN",
+            "SYNTHETIC ARENA GUARDIAN",
+            BossIntroCardTheme::HyperionGold,
+        )
+        .with_duration(2.0);
+        rt.trigger(spec);
+        assert!(rt.is_active());
+        assert_eq!(rt.elapsed_sec(), 0.0);
+        assert_eq!(rt.progress(), 0.0);
+        assert_eq!(rt.freeze_frame_alpha(), 0.0);
+
+        // Non-finite and non-positive deltas must be ignored cleanly.
+        for bad_dt in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -1.0, -0.001, 0.0] {
+            rt.step(bad_dt);
+            assert!(rt.is_active());
+            assert_eq!(rt.elapsed_sec(), 0.0);
+        }
+
+        // Slide-in phase (0.0..0.18 of 2.0s = 0.0..0.36s): freeze_frame_alpha rises smoothly within [0, 1].
+        rt.step(0.10);
+        let a_in_1 = rt.freeze_frame_alpha();
+        rt.step(0.10);
+        let a_in_2 = rt.freeze_frame_alpha();
+        assert!(a_in_1 > 0.0 && a_in_1 < a_in_2 && a_in_2 < 1.0);
+
+        // Mid-card hold phase (0.18..0.82 of 2.0s = 0.36..1.64s): peak freeze intensity 1.0.
+        rt.step(0.80); // elapsed = 1.00s, progress = 0.50
+        assert!(rt.is_active());
+        assert!((rt.progress() - 0.50).abs() < 1e-5);
+        assert!((rt.freeze_frame_alpha() - 1.0).abs() < 1e-5);
+        let view = rt.active_view().expect("active boss intro view during hold");
+        assert_eq!(view.boss_id, "synth_iron_warden");
+        assert_eq!(view.title, "IRON WARDEN");
+        assert_eq!(view.tagline, "SYNTHETIC ARENA GUARDIAN");
+        assert_eq!(view.theme, BossIntroCardTheme::HyperionGold);
+        assert!((view.progress - 0.50).abs() < 1e-5);
+        assert!((view.freeze_alpha - 1.0).abs() < 1e-5);
+
+        // Fade/slide-out phase (0.82..1.0 of 2.0s = 1.64..2.00s): freeze_frame_alpha decays smoothly to 0.
+        rt.step(0.75); // elapsed = 1.75s, progress = 0.875
+        let a_out_1 = rt.freeze_frame_alpha();
+        rt.step(0.15); // elapsed = 1.90s, progress = 0.95
+        let a_out_2 = rt.freeze_frame_alpha();
+        assert!(a_out_1 < 1.0 && a_out_1 > a_out_2 && a_out_2 > 0.0);
+
+        // Reaching duration auto-completes cleanly.
+        rt.step(0.15);
+        assert!(!rt.is_active());
+        assert!(rt.active_view().is_none());
+        assert_eq!(rt.freeze_frame_alpha(), 0.0);
+
+        // Invalid spec durations (NaN / <= 0) fall back safely to BOSS_INTRO_DEFAULT_DURATION_SEC.
+        for bad_dur in [0.0, -2.0, f32::NAN, f32::INFINITY] {
+            rt.trigger(
+                BossIntroCardSpec::new(
+                    "synth_fallback",
+                    "SYNTH BOSS",
+                    "TEST",
+                    BossIntroCardTheme::CrimsonBandit,
+                )
+                .with_duration(bad_dur),
+            );
+            assert!(rt.is_active());
+            rt.step(BOSS_INTRO_DEFAULT_DURATION_SEC * 0.5);
+            assert!(rt.is_active());
+            assert!((rt.progress() - 0.5).abs() < 1e-4);
+            rt.clear();
+            assert!(!rt.is_active());
+        }
+    }
+
+    #[test]
+    fn rects_boss_intro_card_viewport_clamping_rejection_and_mid_hold_geometry() {
+        let base_view = BossIntroCardView {
+            boss_id: "synth_colossus".to_string(),
+            title: "CHROME COLOSSUS".to_string(),
+            tagline: "HEAVY SYNTHETIC BOSS STAND-IN".to_string(),
+            theme: BossIntroCardTheme::CrimsonBandit,
+            progress: 0.50,
+            freeze_alpha: 1.0,
+        };
+
+        // Zero viewports, blank title, and non-finite or out-of-range progress return empty.
+        assert!(rects_boss_intro_card(0, 720, &base_view).is_empty());
+        assert!(rects_boss_intro_card(1280, 0, &base_view).is_empty());
+        assert!(rects_boss_intro_card(0, 0, &base_view).is_empty());
+
+        let mut blank_title = base_view.clone();
+        blank_title.title = "   ".to_string();
+        assert!(rects_boss_intro_card(1280, 720, &blank_title).is_empty());
+
+        for bad_p in [-0.01, 1.01, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut bad_view = base_view.clone();
+            bad_view.progress = bad_p;
+            assert!(rects_boss_intro_card(1280, 720, &bad_view).is_empty());
+        }
+
+        // Start/end boundaries (0.0 and 1.0) have zero visibility alpha and emit no stray quads.
+        let mut at_zero = base_view.clone();
+        at_zero.progress = 0.0;
+        assert!(rects_boss_intro_card(1280, 720, &at_zero).is_empty());
+        let mut at_one = base_view.clone();
+        at_one.progress = 1.0;
+        assert!(rects_boss_intro_card(1280, 720, &at_one).is_empty());
+
+        // Viewport clamping across 1280x720, 1920x1080, and tiny 320x180 for all themes & animation phases.
+        let themes = [
+            BossIntroCardTheme::CrimsonBandit,
+            BossIntroCardTheme::ArcticBeast,
+            BossIntroCardTheme::PyroCaptain,
+            BossIntroCardTheme::HyperionGold,
+        ];
+        for (vw, vh) in [(1280u32, 720u32), (1920, 1080), (320, 180)] {
+            for theme in themes {
+                for &(prog, freeze) in &[(0.09_f32, 0.5_f32), (0.50, 1.0), (0.91, 0.5)] {
+                    let v = BossIntroCardView {
+                        boss_id: "synth_colossus".to_string(),
+                        title: "CHROME COLOSSUS & CO".to_string(),
+                        tagline: "HEAVY SYNTHETIC BOSS STAND-IN".to_string(),
+                        theme,
+                        progress: prog,
+                        freeze_alpha: freeze,
+                    };
+                    let rects = rects_boss_intro_card(vw, vh, &v);
+                    assert!(
+                        rects.len() > 40,
+                        "expected cinematic bars + slanted banner + title/tagline glyphs"
+                    );
+                    assert!(
+                        rects.len() <= GPU_MAX_RECTS,
+                        "boss intro card rect count must stay within GPU_MAX_RECTS"
+                    );
+                    assert_valid_overlay_bounds(&rects, vw, vh);
+                }
+            }
+        }
+
+        // Mid-hold at 1280x720 produces top & bottom letterbox bars and lower-left/mid-left banner geometry.
+        let hold_rects = rects_boss_intro_card(1280, 720, &base_view);
+        assert!(hold_rects.len() > 80);
+        assert_valid_overlay_bounds(&hold_rects, 1280, 720);
+        assert!(
+            hold_rects.iter().any(|r| r.y0 == 0.0 && r.x0 == 0.0 && r.x1 == 1280.0 && r.y1 > 40.0),
+            "expected top widescreen letterbox bar"
+        );
+        assert!(
+            hold_rects.iter().any(|r| r.y1 == 720.0 && r.x0 == 0.0 && r.x1 == 1280.0 && r.y0 < 680.0),
+            "expected bottom widescreen letterbox bar"
+        );
+        assert!(
+            hold_rects
+                .iter()
+                .any(|r| r.y0 > 300.0 && r.y1 < 640.0 && r.x0 < 200.0 && r.srgb[0] == BOSS_CRIMSON_PRIMARY_RGB[0]),
+            "expected lower-left/mid-left slanted accent banner geometry"
+        );
+
+        // Blank tagline and non-finite freeze_alpha remain safe and clamped.
+        let no_tag_view = BossIntroCardView {
+            boss_id: "synth_solo".to_string(),
+            title: "SOLO TITAN".to_string(),
+            tagline: "   ".to_string(),
+            theme: BossIntroCardTheme::ArcticBeast,
+            progress: 0.50,
+            freeze_alpha: f32::NAN,
+        };
+        let no_tag_rects = rects_boss_intro_card(1280, 720, &no_tag_view);
+        assert!(no_tag_rects.len() > 50);
+        assert_valid_overlay_bounds(&no_tag_rects, 1280, 720);
+
+        // OverlayRenderer::push_boss_intro_card matches rects_boss_intro_card identically.
+        let mut renderer = OverlayRenderer::new();
+        renderer.push_boss_intro_card((1280, 720), &base_view);
+        assert_eq!(renderer.rects(), hold_rects.as_slice());
+
+        // Regression: tiny (1x1, 64x64, 77x77), 4K (3840x2160), and extreme ultrawide viewports,
+        // plus oversized/non-ASCII title & tagline strings, never panic or exceed GPU_MAX_RECTS.
+        let extreme_view = BossIntroCardView {
+            boss_id: "synth_extreme".to_string(),
+            title: format!("{} \u{00C9}\u{2605} MEGA", "A".repeat(400)),
+            tagline: format!("{} \u{2014} TAG", "B".repeat(600)),
+            theme: BossIntroCardTheme::HyperionGold,
+            progress: 0.50,
+            freeze_alpha: 1.0,
+        };
+        for &(vw, vh) in &[(1_u32, 1_u32), (64, 64), (77, 77), (3840, 2160), (20000, 720)] {
+            let rects = rects_boss_intro_card(vw, vh, &extreme_view);
+            assert!(
+                rects.len() <= GPU_MAX_RECTS,
+                "viewport {vw}x{vh} exceeded GPU_MAX_RECTS ({})",
+                rects.len()
+            );
+            assert_valid_overlay_bounds(&rects, vw, vh);
+        }
+
+        // Re-triggering BossIntroCardRuntime mid-playback cleanly replaces spec and resets progress.
+        let mut retrigger_rt = BossIntroCardRuntime::new();
+        retrigger_rt.trigger(BossIntroCardSpec::new(
+            "synth_first",
+            "FIRST BOSS",
+            "INITIAL",
+            BossIntroCardTheme::CrimsonBandit,
+        ));
+        retrigger_rt.step(1.2);
+        assert!(retrigger_rt.is_active());
+        assert!(retrigger_rt.progress() > 0.4);
+        retrigger_rt.trigger(BossIntroCardSpec::new(
+            "synth_second",
+            "SECOND BOSS",
+            "OVERRIDE",
+            BossIntroCardTheme::PyroCaptain,
+        ));
+        assert!(retrigger_rt.is_active());
+        assert_eq!(retrigger_rt.elapsed_sec(), 0.0);
+        assert_eq!(retrigger_rt.active_view().unwrap().boss_id, "synth_second");
+    }
+
+    #[test]
+    fn early_game_boss_intro_spec_lookup_handles_early_bosses_and_unknown_keys() {
+        let kd = early_game_boss_intro_spec("knuckle_dragger").expect("knuckle_dragger spec");
+        assert_eq!(kd.boss_id, "knuckle_dragger");
+        assert_eq!(kd.theme, BossIntroCardTheme::ArcticBeast);
+        assert!(!kd.title.trim().is_empty());
+        assert!(!kd.tagline.trim().is_empty());
+        assert!((kd.duration_sec - BOSS_INTRO_DEFAULT_DURATION_SEC).abs() < 1e-6);
+
+        let bb = early_game_boss_intro_spec("boom_bewm").expect("boom_bewm spec");
+        assert_eq!(bb.boss_id, "boom_bewm");
+        assert_eq!(bb.theme, BossIntroCardTheme::CrimsonBandit);
+        assert!(!bb.title.trim().is_empty());
+        assert!(!bb.tagline.trim().is_empty());
+        assert!((bb.duration_sec - BOSS_INTRO_DEFAULT_DURATION_SEC).abs() < 1e-6);
+
+        let cf = early_game_boss_intro_spec("captain_flynt").expect("captain_flynt spec");
+        assert_eq!(cf.boss_id, "captain_flynt");
+        assert_eq!(cf.theme, BossIntroCardTheme::PyroCaptain);
+        assert!(!cf.title.trim().is_empty());
+        assert!(!cf.tagline.trim().is_empty());
+        assert!((cf.duration_sec - BOSS_INTRO_DEFAULT_DURATION_SEC).abs() < 1e-6);
+
+        // Case-insensitive and whitespace-trimmed lookup works cleanly.
+        assert_eq!(early_game_boss_intro_spec("  Knuckle_Dragger "), Some(kd));
+        assert_eq!(early_game_boss_intro_spec("BOOM_BEWM"), Some(bb));
+        assert_eq!(early_game_boss_intro_spec("Captain_Flynt"), Some(cf));
+
+        // Unknown keys return None.
+        assert!(early_game_boss_intro_spec("").is_none());
+        assert!(early_game_boss_intro_spec("   ").is_none());
+        assert!(early_game_boss_intro_spec("synth_unknown_boss").is_none());
+        assert!(early_game_boss_intro_spec("unregistered_encounter").is_none());
     }
 }
 
