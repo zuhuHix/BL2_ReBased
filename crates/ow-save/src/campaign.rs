@@ -24,35 +24,38 @@ pub const CAMPAIGN_KV_VERSION: u32 = 1;
 /// Section header line introducing a serialized campaign KV block (`UNVERIFIED`).
 pub const CAMPAIGN_KV_HEADER: &str = "[campaign]";
 
-/// Maximum UTF-8 byte length of a serialized `[campaign]` KV section (256 KiB).
-pub const MAX_CAMPAIGN_KV_BYTES: usize = 256 * 1024;
+/// Maximum UTF-8 byte length of a serialized `[campaign]` KV section (2 MiB, sized so even a
+/// maximally populated worst-case 2x-escaped sanitized [`CampaignSaveState`] fits cleanly inside
+/// both `MAX_CAMPAIGN_KV_BYTES` and `MAX_SESSION_BYTES`).
+pub const MAX_CAMPAIGN_KV_BYTES: usize = 2 * 1024 * 1024;
 
-/// Maximum number of lines accepted by [`decode_campaign_kv`].
-pub const MAX_CAMPAIGN_KV_LINES: usize = 16_384;
+/// Maximum number of lines accepted by [`decode_campaign_kv`] (comfortably above the 4,872-line
+/// maximum of a maximally populated sanitized [`CampaignSaveState`]).
+pub const MAX_CAMPAIGN_KV_LINES: usize = 8_192;
 
 /// Maximum UTF-8 byte length of any single string identifier inside [`CampaignSaveState`].
-pub const MAX_CAMPAIGN_STR_LEN: usize = 256;
+pub const MAX_CAMPAIGN_STR_LEN: usize = 96;
 
 /// Maximum number of tracked mission records inside [`CampaignSaveState`].
-pub const MAX_CAMPAIGN_MISSIONS: usize = 512;
+pub const MAX_CAMPAIGN_MISSIONS: usize = 128;
 
 /// Maximum number of objective counters or completed objective IDs per mission record.
-pub const MAX_OBJECTIVES_PER_CAMPAIGN_MISSION: usize = 64;
+pub const MAX_OBJECTIVES_PER_CAMPAIGN_MISSION: usize = 16;
 
 /// Maximum number of deduplicated story flags stored in [`CampaignSaveState`].
-pub const MAX_STORY_FLAGS: usize = 512;
+pub const MAX_STORY_FLAGS: usize = 256;
 
 /// Maximum number of discovered zone names stored in [`CampaignSaveState`].
-pub const MAX_DISCOVERED_ZONES: usize = 256;
+pub const MAX_DISCOVERED_ZONES: usize = 128;
 
 /// Maximum number of unlocked Fast Travel station identifiers stored in [`CampaignSaveState`].
 pub const MAX_FAST_TRAVEL_STATIONS: usize = 128;
 
 /// Maximum number of defeated boss identifiers stored in [`CampaignSaveState`].
-pub const MAX_DEFEATED_BOSSES: usize = 128;
+pub const MAX_DEFEATED_BOSSES: usize = 64;
 
 /// Maximum number of shown boss intro identifiers stored in [`CampaignSaveState`].
-pub const MAX_SHOWN_BOSS_INTROS: usize = 128;
+pub const MAX_SHOWN_BOSS_INTROS: usize = 64;
 
 /// Default opening map stem for a fresh new-game campaign (`UNVERIFIED` host stand-in).
 pub const OPENING_MAP_STEM: &str = "GlacialIntro_P";
@@ -834,13 +837,17 @@ pub fn decode_campaign_kv(input: &str) -> Result<CampaignSaveState, CampaignCode
         });
     }
 
-    // Reject NUL bytes and disallowed control characters anywhere in the buffer before parsing.
+    // Reject NUL bytes and disallowed control characters anywhere in the buffer before parsing;
+    // `\r` is accepted strictly as part of a `\r\n` CRLF pair (never bare `\r`).
     let mut scan_line: usize = 1;
-    for ch in input.chars() {
+    let mut scan_chars = input.chars().peekable();
+    while let Some(ch) = scan_chars.next() {
         if ch == '\n' {
             scan_line = scan_line.saturating_add(1);
         } else if ch == '\r' {
-            continue;
+            if scan_chars.peek() != Some(&'\n') {
+                return Err(CampaignCodecError::ControlCharacter { line: scan_line });
+            }
         } else if ch == '\0' || ch.is_control() {
             return Err(CampaignCodecError::ControlCharacter { line: scan_line });
         }
@@ -851,7 +858,8 @@ pub fn decode_campaign_kv(input: &str) -> Result<CampaignSaveState, CampaignCode
     let mut saw_version = false;
     let mut line_count: usize = 0;
 
-    for raw_line in input.split('\n') {
+    let trimmed_trailing_nl = input.strip_suffix('\n').unwrap_or(input);
+    for raw_line in trimmed_trailing_nl.split('\n') {
         line_count += 1;
         if line_count > MAX_CAMPAIGN_KV_LINES {
             return Err(CampaignCodecError::TooManyLines {
@@ -1172,6 +1180,7 @@ fn unescape_field(raw: &str, line: usize) -> Result<String, CampaignCodecError> 
 }
 
 fn split_escaped_pipes(raw: &str, line: usize) -> Result<Vec<String>, CampaignCodecError> {
+    const MAX_PIPE_PARTS: usize = 4;
     let mut parts = Vec::with_capacity(3);
     let mut cur = String::new();
     let mut chars = raw.chars();
@@ -1189,6 +1198,12 @@ fn split_escaped_pipes(raw: &str, line: usize) -> Result<Vec<String>, CampaignCo
                 }
             }
         } else if ch == '|' {
+            if parts.len() + 1 >= MAX_PIPE_PARTS {
+                return Err(CampaignCodecError::MalformedLine {
+                    line,
+                    reason: "too many pipe-delimited fields",
+                });
+            }
             parts.push(std::mem::take(&mut cur));
         } else {
             cur.push(ch);
@@ -1201,7 +1216,7 @@ fn split_escaped_pipes(raw: &str, line: usize) -> Result<Vec<String>, CampaignCo
 fn sanitize_token(raw: &str, max_bytes: usize) -> String {
     let stripped: String = raw.chars().filter(|c| !c.is_control()).collect();
     let trimmed = stripped.trim();
-    truncate_utf8(trimmed, max_bytes)
+    truncate_utf8(trimmed, max_bytes).trim_end().to_owned()
 }
 
 fn sanitize_optional_token(slot: &mut Option<String>, max_bytes: usize) {
@@ -1591,5 +1606,62 @@ mod tests {
                 ..
             })
         ));
+
+        // Bare '\r' (not followed by '\n') is rejected with exact line number.
+        assert!(matches!(
+            decode_campaign_kv("[campaign]\nversion=\r1\n"),
+            Err(CampaignCodecError::ControlCharacter { line: 2 })
+        ));
+        assert!(matches!(
+            decode_campaign_kv("[campaign]\nversion=1\nflag=foo\rbar\n"),
+            Err(CampaignCodecError::ControlCharacter { line: 3 })
+        ));
+
+        // Sanitize token truncation inside internal whitespace stays strictly idempotent.
+        let mut ws_state = CampaignSaveState::default();
+        ws_state.current_map = format!("{}   b", "a".repeat(MAX_CAMPAIGN_STR_LEN - 2));
+        ws_state.sanitize();
+        let once = ws_state.clone();
+        ws_state.sanitize();
+        assert_eq!(ws_state, once);
+        let decoded_ws = decode_campaign_kv(&encode_campaign_kv(&once)).unwrap();
+        assert_eq!(decoded_ws, once);
+
+        // Maximally populated worst-case sanitized state fits inside KV byte/line caps and round-trips.
+        let mut full = CampaignSaveState::new_game_opening();
+        let pad_id = |prefix: &str, idx: usize| -> String {
+            let head = format!("{prefix}_{idx:03}_");
+            let rem = MAX_CAMPAIGN_STR_LEN.saturating_sub(head.len());
+            format!("{head}{}", "x".repeat(rem))
+        };
+        for m in 0..MAX_CAMPAIGN_MISSIONS {
+            let mid = pad_id("m", m);
+            full.start_mission(&mid, false);
+            for o in 0..MAX_OBJECTIVES_PER_CAMPAIGN_MISSION {
+                let oid = pad_id("obj", o);
+                full.advance_mission_objective(&mid, &oid, 1, 1);
+            }
+        }
+        for i in 0..MAX_STORY_FLAGS {
+            full.mark_story_flag(&pad_id("flag", i));
+        }
+        for i in 0..MAX_DISCOVERED_ZONES {
+            full.record_zone_visit(&pad_id("zone", i));
+        }
+        for i in 0..MAX_FAST_TRAVEL_STATIONS {
+            full.unlock_fast_travel(&pad_id("ft", i));
+        }
+        for i in 0..MAX_DEFEATED_BOSSES {
+            full.record_boss_defeated(&pad_id("boss", i));
+        }
+        for i in 0..MAX_SHOWN_BOSS_INTROS {
+            full.record_boss_intro_shown(&pad_id("intro", i));
+        }
+        full.sanitize();
+        assert!(full.validate().is_ok());
+        let encoded_full = encode_campaign_kv(&full);
+        assert!(encoded_full.len() <= MAX_CAMPAIGN_KV_BYTES);
+        let decoded_full = decode_campaign_kv(&encoded_full).expect("max sanitized state must decode");
+        assert_eq!(decoded_full, full);
     }
 }

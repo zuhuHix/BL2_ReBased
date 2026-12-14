@@ -993,10 +993,12 @@ impl PlayerSaveGame {
         write_u32(&mut out, self.world.badass_tokens);
 
         // Optional additive campaign progression section (`OWCM`, lane STORY-D1, UNVERIFIED).
-        // Omitted when equal to `CampaignSaveState::default()` so saves without campaign state
-        // remain byte-identical to legacy `OWSV` v1 snapshots.
-        if !self.campaign.is_default_empty() {
-            let campaign_kv = encode_campaign_kv(&self.campaign);
+        // Omitted when equal to `CampaignSaveState::default()` after sanitization so saves without
+        // campaign state remain byte-identical to legacy `OWSV` v1 snapshots.
+        let mut clean_campaign = self.campaign.clone();
+        clean_campaign.sanitize();
+        if !clean_campaign.is_default_empty() {
+            let campaign_kv = encode_campaign_kv(&clean_campaign);
             if campaign_kv.len() > MAX_CAMPAIGN_KV_BYTES {
                 return Err(SaveError::InvalidCampaign(
                     CampaignCodecError::PayloadTooLarge {
