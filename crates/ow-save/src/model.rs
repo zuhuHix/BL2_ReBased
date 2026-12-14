@@ -24,9 +24,18 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::campaign::{
+    CampaignCodecError, CampaignSaveState, MAX_CAMPAIGN_KV_BYTES, decode_campaign_kv,
+    encode_campaign_kv,
+};
+
 /// Four-byte magic prefix for the OpenWillow host-session snapshot format (`UNVERIFIED` host
 /// stand-in, NOT the native BL2 `.sav` format).
 pub const HOST_SESSION_MAGIC: [u8; 4] = *b"OWSV";
+
+/// Four-byte section tag introducing the optional additive UTF-8 `[campaign]` KV extension inside
+/// an `OWSV` v1 host-session snapshot before the trailing CRC-32 (lane STORY-D1, `UNVERIFIED`).
+pub const CAMPAIGN_SECTION_MAGIC: [u8; 4] = *b"OWCM";
 
 /// Current schema and wire version of the OpenWillow host-session snapshot codec (`OWSV` v1).
 pub const HOST_SESSION_VERSION: u32 = 1;
@@ -162,6 +171,8 @@ pub enum SaveError {
     DuplicateEquippedWeaponSlot { slot: u8 },
     /// Two or more equipped gear records claim the same `SaveGearSlotKind`.
     DuplicateEquippedGearSlot { slot_kind: SaveGearSlotKind },
+    /// Optional campaign progression section failed validation or decoding.
+    InvalidCampaign(CampaignCodecError),
     /// Filesystem I/O failure during atomic host-session write or read.
     Io {
         operation: &'static str,
@@ -233,6 +244,9 @@ impl fmt::Display for SaveError {
             Self::DuplicateEquippedGearSlot { slot_kind } => {
                 write!(f, "duplicate equipped gear item in slot {slot_kind:?}")
             }
+            Self::InvalidCampaign(err) => {
+                write!(f, "host session campaign section error: {err}")
+            }
             Self::Io { operation, source } => {
                 write!(f, "host session I/O error during {operation}: {source}")
             }
@@ -243,6 +257,7 @@ impl fmt::Display for SaveError {
 impl Error for SaveError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            Self::InvalidCampaign(err) => Some(err),
             Self::Io { source, .. } => Some(source),
             _ => None,
         }
@@ -625,6 +640,10 @@ pub struct PlayerSaveGame {
     pub gear: Vec<SaveGearRecord>,
     pub missions: Vec<SaveMissionRecord>,
     pub world: SaveWorldState,
+    /// Optional early-game campaign progression state (lane STORY-D1; `UNVERIFIED` host
+    /// stand-in). Defaults to [`CampaignSaveState::default`] when absent in legacy `OWSV` v1
+    /// snapshots.
+    pub campaign: CampaignSaveState,
 }
 
 impl Default for PlayerSaveGame {
@@ -640,6 +659,7 @@ impl Default for PlayerSaveGame {
             gear: Vec::new(),
             missions: Vec::new(),
             world: SaveWorldState::default(),
+            campaign: CampaignSaveState::default(),
         }
     }
 }
@@ -793,6 +813,10 @@ impl PlayerSaveGame {
             });
         }
 
+        self.campaign
+            .validate()
+            .map_err(SaveError::InvalidCampaign)?;
+
         Ok(())
     }
 
@@ -841,6 +865,8 @@ impl PlayerSaveGame {
         if self.world.play_time_seconds == 0.0 {
             self.world.play_time_seconds = 0.0;
         }
+
+        self.campaign.sanitize();
     }
 
     /// Deterministically encode this save into the `OWSV` v1 OpenWillow host-session binary format
@@ -965,6 +991,26 @@ impl PlayerSaveGame {
         write_u64(&mut out, canonical_play_time.to_bits());
         write_u32(&mut out, self.world.badass_rank);
         write_u32(&mut out, self.world.badass_tokens);
+
+        // Optional additive campaign progression section (`OWCM`, lane STORY-D1, UNVERIFIED).
+        // Omitted when equal to `CampaignSaveState::default()` after sanitization so saves without
+        // campaign state remain byte-identical to legacy `OWSV` v1 snapshots.
+        let mut clean_campaign = self.campaign.clone();
+        clean_campaign.sanitize();
+        if !clean_campaign.is_default_empty() {
+            let campaign_kv = encode_campaign_kv(&clean_campaign);
+            if campaign_kv.len() > MAX_CAMPAIGN_KV_BYTES {
+                return Err(SaveError::InvalidCampaign(
+                    CampaignCodecError::PayloadTooLarge {
+                        size: campaign_kv.len(),
+                        max: MAX_CAMPAIGN_KV_BYTES,
+                    },
+                ));
+            }
+            out.extend_from_slice(&CAMPAIGN_SECTION_MAGIC);
+            write_len(&mut out, campaign_kv.len());
+            out.extend_from_slice(campaign_kv.as_bytes());
+        }
 
         let total_size = out.len().saturating_add(TRAILER_LEN);
         if total_size > MAX_SESSION_BYTES {
@@ -1215,6 +1261,38 @@ pub fn decode_host_session(bytes: &[u8]) -> Result<PlayerSaveGame, SaveError> {
     let badass_rank = cur.read_u32("world.badass_rank")?;
     let badass_tokens = cur.read_u32("world.badass_tokens")?;
 
+    // Optional additive campaign progression section (`OWCM`, lane STORY-D1, UNVERIFIED).
+    // Legacy `OWSV` v1 files end cleanly here and decode with `CampaignSaveState::default()`.
+    let campaign = if cur.remaining() == 0 {
+        CampaignSaveState::default()
+    } else if cur.peek_magic() == Some(CAMPAIGN_SECTION_MAGIC) {
+        let _ = cur.read_exact(4, "campaign.magic")?;
+        let kv_len_u32 = cur.read_u32("campaign.len")?;
+        let kv_len = usize::try_from(kv_len_u32).map_err(|_| {
+            SaveError::InvalidCampaign(CampaignCodecError::PayloadTooLarge {
+                size: usize::MAX,
+                max: MAX_CAMPAIGN_KV_BYTES,
+            })
+        })?;
+        if kv_len > MAX_CAMPAIGN_KV_BYTES {
+            return Err(SaveError::InvalidCampaign(
+                CampaignCodecError::PayloadTooLarge {
+                    size: kv_len,
+                    max: MAX_CAMPAIGN_KV_BYTES,
+                },
+            ));
+        }
+        let raw_kv = cur.read_exact(kv_len, "campaign.kv")?;
+        let kv_text = std::str::from_utf8(raw_kv).map_err(|_| SaveError::InvalidUtf8 {
+            field: "campaign.kv",
+        })?;
+        decode_campaign_kv(kv_text).map_err(SaveError::InvalidCampaign)?
+    } else {
+        return Err(SaveError::TrailingBytes {
+            remaining: cur.remaining(),
+        });
+    };
+
     if cur.remaining() != 0 {
         return Err(SaveError::TrailingBytes {
             remaining: cur.remaining(),
@@ -1242,6 +1320,7 @@ pub fn decode_host_session(bytes: &[u8]) -> Result<PlayerSaveGame, SaveError> {
             badass_rank,
             badass_tokens,
         },
+        campaign,
     };
     save.validate()?;
     Ok(save)
@@ -1412,6 +1491,12 @@ impl<'a> DecoderCursor<'a> {
 
     fn remaining(&self) -> usize {
         self.buf.len().saturating_sub(self.pos)
+    }
+
+    fn peek_magic(&self) -> Option<[u8; 4]> {
+        let end = self.pos.checked_add(4)?;
+        let slice = self.buf.get(self.pos..end)?;
+        Some([slice[0], slice[1], slice[2], slice[3]])
     }
 
     fn read_exact(&mut self, len: usize, context: &'static str) -> Result<&'a [u8], SaveError> {
@@ -1680,6 +1765,7 @@ mod tests {
                 badass_rank: 420,
                 badass_tokens: 4,
             },
+            campaign: CampaignSaveState::default(),
         }
     }
 
