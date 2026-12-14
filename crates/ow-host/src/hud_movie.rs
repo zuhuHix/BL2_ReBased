@@ -2609,7 +2609,21 @@ impl Bl2HudDriver {
         self.sync_ground_loot_card_movie(player)?;
 
         // 16. Native BL2 target enemy bar (`p1.ring`) & dedicated boss bar (`p1.bossModule`).
-        self.sync_target_enemy_bar(player, state.target_enemy.as_ref())?;
+        // Matches `WillowHUDGFxMovie.UpdateCurrentTarget` (`docs/verification/NATIVE_HUD_RING_AND_NOTIFICATIONS.md`):
+        // never duplicate an enemy in `p1.ring` while it is already displayed by `p1.bossModule`.
+        let boss_matches_target = match (state.target_enemy.as_ref(), state.boss_enemy.as_ref()) {
+            (Some(t), Some(b)) => {
+                !b.display_name.trim().is_empty()
+                    && t.display_name.trim().eq_ignore_ascii_case(b.display_name.trim())
+            }
+            _ => false,
+        };
+        let effective_target = if boss_matches_target {
+            None
+        } else {
+            state.target_enemy.as_ref()
+        };
+        self.sync_target_enemy_bar(player, effective_target)?;
         self.sync_boss_enemy_bar(player, state.boss_enemy.as_ref())?;
 
         Ok(())
@@ -2623,8 +2637,15 @@ impl Bl2HudDriver {
         let desired = target.map(|t| {
             let color = t.threat.text_color_hex();
             let name_trimmed = t.display_name.trim();
-            let level_str = t.level.max(1).to_string();
-            let shield_target = if t.has_shield && t.shield_frac.is_finite() && t.shield_frac > 0.0 {
+            // `WillowHUDGFxMovie.UpdateTargetInformation` formats `elevel` two-digit zero-padded (`%02d`;
+            // `docs/verification/NATIVE_HUD_RING_AND_NOTIFICATIONS.md`, UNVERIFIED live).
+            let level_str = format_level_text(t.level.max(1));
+            let health_frame = enemy_bar_frame_down(t.health_frac);
+            let shield_target = if health_frame < 100
+                && t.has_shield
+                && t.shield_frac.is_finite()
+                && t.shield_frac > 0.0
+            {
                 BarTarget::Frame(enemy_bar_frame_down(t.shield_frac))
             } else {
                 BarTarget::Label("none")
@@ -2632,7 +2653,7 @@ impl Bl2HudDriver {
             AppliedTargetEnemy {
                 name_html: format_willow_compact_html(name_trimmed, 18, color, "left"),
                 level_html: format_willow_compact_html(&level_str, 22, color, "right"),
-                health_frame: enemy_bar_frame_down(t.health_frac),
+                health_frame,
                 health_kind: t.health_kind,
                 shield_target,
                 threat: t.threat,
@@ -2663,6 +2684,8 @@ impl Bl2HudDriver {
                         self.set_bool(player, "p1.ring.health._visible", true)?;
                         self.set_bool(player, "p1.ring.npc._visible", false)?;
                         self.set_bool(player, "p1.ring.minibar._visible", false)?;
+                        self.set_bool(player, "p1.ring.champion._visible", false)?;
+                        let _ = self.goto_and_stop_frame(player, Some("p1.ring.health.enemyheal"), 1);
                     }
                     if threat_changed {
                         match cur.threat.frame_label() {
@@ -2724,7 +2747,7 @@ impl Bl2HudDriver {
     ) -> Result<(), MovieError> {
         let desired = boss.map(|b| {
             let name_trimmed = b.display_name.trim();
-            let level_str = b.level.max(1).to_string();
+            let level_str = format_level_text(b.level.max(1));
             let shield_frame = if b.has_shield && b.shield_frac.is_finite() && b.shield_frac > 0.0 {
                 Some(enemy_bar_frame_down(b.shield_frac))
             } else {
@@ -4713,9 +4736,13 @@ mod ui_parity_a_enemy_bar_tests {
         assert_eq!(
             player.get_variable(handle, "p1.ring.dangerous.elevel.htmlText").unwrap(),
             AsValue::String(
-                "<p align=\"right\"><font face=\"$WillowCompact\" size=\"22\" color=\"#DFFBFF\">8</font></p>"
+                "<p align=\"right\"><font face=\"$WillowCompact\" size=\"22\" color=\"#DFFBFF\">08</font></p>"
                     .to_string()
             )
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.ring.champion._visible").unwrap(),
+            AsValue::Bool(false)
         );
         assert_eq!(
             player.get_variable(handle, "p1.ring.dangerous.TextBkgd._width").unwrap(),
@@ -4810,7 +4837,16 @@ mod ui_parity_a_enemy_bar_tests {
             AsValue::Bool(false)
         );
 
-        // 6. Boss bar (`p1.bossModule`): shielded -> unshielded -> hidden.
+        // 6. Boss bar (`p1.bossModule`): shielded -> deduplicates matching `p1.ring` -> unshielded -> hidden.
+        st.target_enemy = Some(TargetEnemyHudState {
+            display_name: "Synth Boss".to_string(),
+            level: 10,
+            health_frac: 0.80,
+            shield_frac: 0.25,
+            has_shield: true,
+            health_kind: EnemyBarHealthKind::Flesh,
+            threat: EnemyBarThreatKind::Normal,
+        });
         st.boss_enemy = Some(BossEnemyHudState {
             display_name: "Synth Boss".to_string(),
             level: 10,
@@ -4819,6 +4855,12 @@ mod ui_parity_a_enemy_bar_tests {
             has_shield: true,
         });
         driver.sync_state(&mut player, &st).unwrap();
+        assert_eq!(
+            player.get_variable(handle, "p1.ring._visible").unwrap(),
+            AsValue::Bool(false),
+            "p1.ring must stay hidden when the aimed enemy is already shown on p1.bossModule"
+        );
+        st.target_enemy = None;
         assert_eq!(
             player.get_variable(handle, "p1.bossModule._visible").unwrap(),
             AsValue::Bool(true)

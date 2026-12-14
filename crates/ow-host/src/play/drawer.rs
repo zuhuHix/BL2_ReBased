@@ -1827,7 +1827,9 @@ impl PlayDrawer {
                     &self.floating_damage,
                 ));
             }
-            if let Some(ref sub) = self.dialog_subtitle {
+            if !bl2_hud_ready
+                && let Some(ref sub) = self.dialog_subtitle
+            {
                 r.extend(crate::overlay::rects_dialog_subtitle(size.0, size.1, sub));
             }
             let mut wd3 = OverlayRenderer::new();
@@ -1896,10 +1898,12 @@ impl PlayDrawer {
 /// host presentation gating).
 ///
 /// When native Scaleform `HUDMovie` (`bl2_hud_ready`) is active, `p1.dying1` renders BL2's authentic
-/// Fight For Your Life skull + bleed-out bar across `Downed | BleedingOut` and `p1.secondwind`
-/// renders BL2's animated Second Wind banner, so we restrict the fallback overlay banner to
-/// `DownPhase::Respawning` ("NEW-U RECONSTRUCTION...", where `p1.dying1` is `"off"`) and suppress
-/// redundant FFYL / Second Wind / New-U toasts while preserving distinct mission/loot status toasts.
+/// Fight For Your Life skull + bleed-out bar across `Downed | BleedingOut`, `p1.secondwind` renders
+/// BL2's animated Second Wind banner, and real BL2 (`docs/verification/NATIVE_HUD_RING_AND_NOTIFICATIONS.md`)
+/// has **no** top-center host status-toast bar (mission/discovery/ECHO notifications use native
+/// Scaleform clips). We therefore restrict the fallback overlay banner to `DownPhase::Respawning`
+/// ("NEW-U RECONSTRUCTION...", where `p1.dying1` is `"off"`) and suppress `rects_status_toast`
+/// completely while `bl2_hud_ready == true`, keeping toasts strictly as a `!bl2_hud_ready` fallback.
 pub(super) fn append_down_and_toast_overlay_rects(
     rects: &mut Vec<crate::overlay::Rect>,
     width: u32,
@@ -1924,7 +1928,9 @@ pub(super) fn append_down_and_toast_overlay_rects(
             second_wind_active,
         ));
     }
-    if let Some(toast) = status_toast.map(str::trim).filter(|s| !s.is_empty()) {
+    if !bl2_hud_ready
+        && let Some(toast) = status_toast.map(str::trim).filter(|s| !s.is_empty())
+    {
         // Always suppress the plain `"SECOND WIND!"` toast box (the dedicated Second Wind banner
         // owns it and outlasts/precedes the 3.5 s toast timer without a stray 1 s pop-in).
         let is_redundant_down_toast = toast.eq_ignore_ascii_case("SECOND WIND!")
@@ -3594,7 +3600,9 @@ impl Drawer for PlayDrawer {
                         &self.floating_damage,
                     ));
                 }
-                if let Some(ref sub) = self.dialog_subtitle {
+                if !bl2_hud_ready
+                    && let Some(ref sub) = self.dialog_subtitle
+                {
                     r.extend(crate::overlay::rects_dialog_subtitle(size.0, size.1, sub));
                 }
                 let has_wd3_scope = !bl2_scope_ready && self.scope_overlay.is_some();
