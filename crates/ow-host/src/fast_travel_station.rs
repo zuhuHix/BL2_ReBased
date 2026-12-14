@@ -1,5 +1,6 @@
 //! Owner: lane P1-FAST-TRAVEL-STATION-AND-MENU (extended by Q1-ACCURATE-FAST-TRAVEL-STATION,
-//! WB2-MULTIMAP-FAST-TRAVEL-AND-CARRYOVER, WG1-MULTIMAP-FAST-TRAVEL-STREAMING).
+//! WB2-MULTIMAP-FAST-TRAVEL-AND-CARRYOVER, WG1-MULTIMAP-FAST-TRAVEL-STREAMING,
+//! PHASE-B1-OPENING-MAPS).
 //!
 //! AI-assisted (Antigravity / Gemini 4 Neon).
 //!
@@ -51,11 +52,13 @@
 //!   approximations (**UNVERIFIED** in the running game).
 //! - Multi-map outpost-to-`.upk` resolution heuristics, installed `FastTravelStationDefinition`
 //!   discovery, sorted playable destination discovery (`discover_installed_travel_destinations_sorted`),
-//!   map zone biome/level/hint profiles ([`MapBiomeKind`], [`MapZoneProfile`], [`map_zone_profile_for`]),
-//!   warp-tunnel timer state machine ([`FastTravelWarpState`]), and cross-map
-//!   [`MapTransitionRequest`] planning / carryover validation are clean-room host stand-ins
-//!   (**UNVERIFIED** in the running game; map package filenames and Fast Travel station object
-//!   names are allowed per `AGENTS.md` rule 1).
+//!   map zone biome/level/hint/atmosphere profiles ([`MapBiomeKind`], [`BiomeAtmosphereHint`],
+//!   [`MapZoneProfile`], [`map_zone_profile_for`]), opening campaign progression chain and map
+//!   probing ([`CampaignZoneNode`], [`OPENING_CAMPAIGN_ZONES`], [`campaign_zone_for_map`],
+//!   [`resolve_opening_combat_map`]), warp-tunnel timer state machine ([`FastTravelWarpState`]),
+//!   and cross-map [`MapTransitionRequest`] planning / carryover validation are clean-room host
+//!   stand-ins (**UNVERIFIED** in the running game; map package filenames and Fast Travel station
+//!   object names are allowed per `AGENTS.md` rule 1).
 //! - Per `AGENTS.md` rule 1, no game-derived coordinates, strings, or asset payloads are embedded
 //!   in this module; unit tests use clean-room synthetic fixtures only (rule 9).
 
@@ -3320,6 +3323,23 @@ pub enum MapBiomeKind {
     FrontEnd,
 }
 
+/// Host-side linear lighting and atmosphere tint hints for a [`MapBiomeKind`]
+/// (**UNVERIFIED** host stand-in; lane PHASE-B1-OPENING-MAPS, AI-assisted (Antigravity / Gemini 4 Neon)).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BiomeAtmosphereHint {
+    /// Ambient sky/fill linear RGB tint (`UNVERIFIED`).
+    pub ambient_tint: [f32; 3],
+    /// Directional sunlight linear RGB tint (`UNVERIFIED`).
+    pub sun_tint: [f32; 3],
+    /// Distance / height fog linear RGB tint (`UNVERIFIED`).
+    pub fog_tint: [f32; 3],
+    /// Baseline fog density scalar in `[0.0, 1.0]` (`UNVERIFIED`).
+    pub fog_density: f32,
+    /// Snowfall / cold-air particle intensity in `[0.0, 1.0]` (`UNVERIFIED`).
+    pub snowfall_intensity: f32,
+}
+
 impl MapBiomeKind {
     /// Concise display label for menus and zone subtitles (`UNVERIFIED` host wording).
     pub const fn label(self) -> &'static str {
@@ -3333,14 +3353,69 @@ impl MapBiomeKind {
             MapBiomeKind::FrontEnd => "Front End",
         }
     }
+
+    /// Host-side biome lighting and atmosphere stand-in profile (`UNVERIFIED`).
+    pub const fn atmosphere_hint(self) -> BiomeAtmosphereHint {
+        match self {
+            MapBiomeKind::GlacialSnow => BiomeAtmosphereHint {
+                ambient_tint: [0.76, 0.86, 1.0],
+                sun_tint: [0.92, 0.96, 1.0],
+                fog_tint: [0.72, 0.82, 0.94],
+                fog_density: 0.35,
+                snowfall_intensity: 0.75,
+            },
+            MapBiomeKind::Tundra => BiomeAtmosphereHint {
+                ambient_tint: [0.78, 0.84, 0.92],
+                sun_tint: [0.95, 0.94, 0.90],
+                fog_tint: [0.68, 0.75, 0.82],
+                fog_density: 0.28,
+                snowfall_intensity: 0.30,
+            },
+            MapBiomeKind::AridBadlands => BiomeAtmosphereHint {
+                ambient_tint: [0.94, 0.84, 0.72],
+                sun_tint: [1.0, 0.92, 0.78],
+                fog_tint: [0.86, 0.74, 0.60],
+                fog_density: 0.22,
+                snowfall_intensity: 0.0,
+            },
+            MapBiomeKind::Industrial => BiomeAtmosphereHint {
+                ambient_tint: [0.80, 0.82, 0.86],
+                sun_tint: [0.98, 0.94, 0.88],
+                fog_tint: [0.64, 0.66, 0.70],
+                fog_density: 0.25,
+                snowfall_intensity: 0.0,
+            },
+            MapBiomeKind::CaveFacility => BiomeAtmosphereHint {
+                ambient_tint: [0.58, 0.66, 0.74],
+                sun_tint: [0.82, 0.86, 0.92],
+                fog_tint: [0.42, 0.48, 0.54],
+                fog_density: 0.42,
+                snowfall_intensity: 0.0,
+            },
+            MapBiomeKind::SanctuaryHub => BiomeAtmosphereHint {
+                ambient_tint: [0.88, 0.90, 0.94],
+                sun_tint: [1.0, 0.96, 0.90],
+                fog_tint: [0.78, 0.82, 0.88],
+                fog_density: 0.18,
+                snowfall_intensity: 0.0,
+            },
+            MapBiomeKind::FrontEnd => BiomeAtmosphereHint {
+                ambient_tint: [0.85, 0.88, 0.92],
+                sun_tint: [1.0, 0.95, 0.88],
+                fog_tint: [0.74, 0.78, 0.84],
+                fog_density: 0.20,
+                snowfall_intensity: 0.0,
+            },
+        }
+    }
 }
 
 /// Host-side zone profile metadata for a Borderlands 2 map (**UNVERIFIED** host stand-in;
-/// lane WG1, AI-assisted (Antigravity / Gemini 4 Neon)).
+/// lane WG1 / PHASE-B1-OPENING-MAPS, AI-assisted (Antigravity / Gemini 4 Neon)).
 ///
 /// Map package stems and zone names are permitted by `AGENTS.md` rule 1; biome buckets,
-/// recommended levels, music cues, and enemy archetype hints are own-words clean-room stand-ins
-/// (`UNVERIFIED` in the running game).
+/// recommended levels, music cues, vehicle/link flags, and enemy archetype hints are own-words
+/// clean-room stand-ins (`UNVERIFIED` in the running game).
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MapZoneProfile {
@@ -3354,6 +3429,10 @@ pub struct MapZoneProfile {
     pub recommended_level: u8,
     /// True for non-hostile hubs and front-end menus (`UNVERIFIED`).
     pub is_safe_hub: bool,
+    /// True when the zone supports Catch-A-Ride vehicles (`UNVERIFIED` host stand-in).
+    pub supports_vehicles: bool,
+    /// Ordered adjacent / Fast Travel linked map stems (`UNVERIFIED` host stand-in).
+    pub linked_travel_maps: Vec<String>,
     /// Clean-room host music track hint (`UNVERIFIED`).
     pub default_music_track_hint: String,
     /// Clean-room host enemy archetype hint, or `None` for safe hubs / front-end (`UNVERIFIED`).
@@ -3371,6 +3450,11 @@ impl MapZoneProfile {
             format!("{} • Lv. {}", self.biome.label(), self.recommended_level)
         }
     }
+
+    /// Host-side biome lighting and atmosphere stand-in profile (`UNVERIFIED`).
+    pub const fn atmosphere_hint(&self) -> BiomeAtmosphereHint {
+        self.biome.atmosphere_hint()
+    }
 }
 
 struct KnownZoneSpec {
@@ -3379,6 +3463,8 @@ struct KnownZoneSpec {
     biome: MapBiomeKind,
     recommended_level: u8,
     is_safe_hub: bool,
+    supports_vehicles: bool,
+    linked_maps: &'static [&'static str],
     music_hint: &'static str,
     enemy_hint: Option<&'static str>,
     story_rank: u16,
@@ -3394,12 +3480,15 @@ const KNOWN_MAP_ZONE_SPECS: &[KnownZoneSpec] = &[
         biome: MapBiomeKind::GlacialSnow,
         recommended_level: 1,
         is_safe_hub: false,
+        supports_vehicles: false,
+        linked_maps: &["SouthernShelf_P"],
         music_hint: "glacial_ambient",
         enemy_hint: Some("bullymong"),
         story_rank: 10,
         aliases: &[
             "Glacial_P",
             "Glacial",
+            "GlacialIntro_P",
             "GlacialIntro",
             "GlacialIgloo",
             "WindshearWaste",
@@ -3411,10 +3500,18 @@ const KNOWN_MAP_ZONE_SPECS: &[KnownZoneSpec] = &[
         biome: MapBiomeKind::GlacialSnow,
         recommended_level: 4,
         is_safe_hub: false,
+        supports_vehicles: false,
+        linked_maps: &["Glacial_P", "Cove_P", "Ice_P", "Sanctuary_P"],
         music_hint: "southern_shelf_ambient",
         enemy_hint: Some("bandit_marauder"),
         story_rank: 20,
-        aliases: &["SouthernShelf_P", "SouthernShelf", "SouthernShelfTown"],
+        aliases: &[
+            "SouthernShelf_P",
+            "SouthernShelf",
+            "SouthernShelfTown",
+            "LiarsBerg",
+            "Liar's Berg",
+        ],
     },
     KnownZoneSpec {
         map_stem: "Cove_P",
@@ -3422,6 +3519,8 @@ const KNOWN_MAP_ZONE_SPECS: &[KnownZoneSpec] = &[
         biome: MapBiomeKind::GlacialSnow,
         recommended_level: 6,
         is_safe_hub: false,
+        supports_vehicles: false,
+        linked_maps: &["SouthernShelf_P"],
         music_hint: "southern_shelf_bay_ambient",
         enemy_hint: Some("bandit_psycho"),
         story_rank: 30,
@@ -3433,10 +3532,20 @@ const KNOWN_MAP_ZONE_SPECS: &[KnownZoneSpec] = &[
         biome: MapBiomeKind::GlacialSnow,
         recommended_level: 7,
         is_safe_hub: false,
+        supports_vehicles: true,
+        linked_maps: &["SouthernShelf_P", "Sanctuary_P", "Frost_P"],
         music_hint: "three_horns_ambient",
         enemy_hint: Some("bullymong"),
         story_rank: 40,
-        aliases: &["Ice_P", "Ice", "IceEast", "IceEast_P", "ThreeHornsDivide"],
+        aliases: &[
+            "Ice_P",
+            "Ice",
+            "IceEast",
+            "IceEast_P",
+            "ThreeHornsDivide",
+            "ThreeHornsDivide_P",
+            "Three Horns - Divide",
+        ],
     },
     KnownZoneSpec {
         map_stem: "Sanctuary_P",
@@ -3444,6 +3553,8 @@ const KNOWN_MAP_ZONE_SPECS: &[KnownZoneSpec] = &[
         biome: MapBiomeKind::SanctuaryHub,
         recommended_level: 1,
         is_safe_hub: true,
+        supports_vehicles: false,
+        linked_maps: &["Ice_P", "SouthernShelf_P", "Glacial_P"],
         music_hint: "sanctuary_hub",
         enemy_hint: None,
         story_rank: 50,
@@ -3455,6 +3566,8 @@ const KNOWN_MAP_ZONE_SPECS: &[KnownZoneSpec] = &[
         biome: MapBiomeKind::CaveFacility,
         recommended_level: 9,
         is_safe_hub: false,
+        supports_vehicles: false,
+        linked_maps: &["Ice_P"],
         music_hint: "frostburn_canyon_ambient",
         enemy_hint: Some("bandit_psycho"),
         story_rank: 60,
@@ -3466,6 +3579,8 @@ const KNOWN_MAP_ZONE_SPECS: &[KnownZoneSpec] = &[
         biome: MapBiomeKind::GlacialSnow,
         recommended_level: 9,
         is_safe_hub: false,
+        supports_vehicles: true,
+        linked_maps: &["Ice_P", "Interlude_P"],
         music_hint: "three_horns_ambient",
         enemy_hint: Some("skag"),
         story_rank: 70,
@@ -3477,6 +3592,8 @@ const KNOWN_MAP_ZONE_SPECS: &[KnownZoneSpec] = &[
         biome: MapBiomeKind::Industrial,
         recommended_level: 11,
         is_safe_hub: false,
+        supports_vehicles: false,
+        linked_maps: &["Ice_P", "DamTop_P"],
         music_hint: "bloodshot_industrial",
         enemy_hint: Some("bandit_psycho"),
         story_rank: 80,
@@ -3488,6 +3605,8 @@ const KNOWN_MAP_ZONE_SPECS: &[KnownZoneSpec] = &[
         biome: MapBiomeKind::Industrial,
         recommended_level: 12,
         is_safe_hub: false,
+        supports_vehicles: false,
+        linked_maps: &["Dam_P"],
         music_hint: "bloodshot_industrial",
         enemy_hint: Some("hyperion_loader"),
         story_rank: 90,
@@ -3499,6 +3618,8 @@ const KNOWN_MAP_ZONE_SPECS: &[KnownZoneSpec] = &[
         biome: MapBiomeKind::Tundra,
         recommended_level: 13,
         is_safe_hub: false,
+        supports_vehicles: false,
+        linked_maps: &["Ice_P"],
         music_hint: "tundra_express_ambient",
         enemy_hint: Some("varkid"),
         story_rank: 100,
@@ -3510,6 +3631,8 @@ const KNOWN_MAP_ZONE_SPECS: &[KnownZoneSpec] = &[
         biome: MapBiomeKind::AridBadlands,
         recommended_level: 14,
         is_safe_hub: false,
+        supports_vehicles: true,
+        linked_maps: &["Frost_P"],
         music_hint: "dust_badlands_ambient",
         enemy_hint: Some("spiderant"),
         story_rank: 110,
@@ -3521,6 +3644,8 @@ const KNOWN_MAP_ZONE_SPECS: &[KnownZoneSpec] = &[
         biome: MapBiomeKind::CaveFacility,
         recommended_level: 16,
         is_safe_hub: false,
+        supports_vehicles: false,
+        linked_maps: &["Fridge_P"],
         music_hint: "cave_facility_ambient",
         enemy_hint: Some("bandit_marauder"),
         story_rank: 120,
@@ -3532,6 +3657,8 @@ const KNOWN_MAP_ZONE_SPECS: &[KnownZoneSpec] = &[
         biome: MapBiomeKind::CaveFacility,
         recommended_level: 17,
         is_safe_hub: false,
+        supports_vehicles: false,
+        linked_maps: &["Sanctuary_Hole_P", "Grass_P"],
         music_hint: "cave_facility_ambient",
         enemy_hint: Some("rat_scavenger"),
         story_rank: 130,
@@ -3543,6 +3670,8 @@ const KNOWN_MAP_ZONE_SPECS: &[KnownZoneSpec] = &[
         biome: MapBiomeKind::CaveFacility,
         recommended_level: 17,
         is_safe_hub: false,
+        supports_vehicles: false,
+        linked_maps: &["Sanctuary_Hole_P"],
         music_hint: "cave_facility_ambient",
         enemy_hint: Some("varkid"),
         story_rank: 140,
@@ -3554,6 +3683,8 @@ const KNOWN_MAP_ZONE_SPECS: &[KnownZoneSpec] = &[
         biome: MapBiomeKind::Tundra,
         recommended_level: 18,
         is_safe_hub: false,
+        supports_vehicles: true,
+        linked_maps: &["Fridge_P", "HyperionCity_P"],
         music_hint: "highlands_tundra_ambient",
         enemy_hint: Some("hyperion_loader"),
         story_rank: 150,
@@ -3565,6 +3696,8 @@ const KNOWN_MAP_ZONE_SPECS: &[KnownZoneSpec] = &[
         biome: MapBiomeKind::Industrial,
         recommended_level: 22,
         is_safe_hub: false,
+        supports_vehicles: false,
+        linked_maps: &["Grass_P"],
         music_hint: "hyperion_industrial",
         enemy_hint: Some("hyperion_loader"),
         story_rank: 160,
@@ -3576,6 +3709,8 @@ const KNOWN_MAP_ZONE_SPECS: &[KnownZoneSpec] = &[
         biome: MapBiomeKind::AridBadlands,
         recommended_level: 27,
         is_safe_hub: false,
+        supports_vehicles: true,
+        linked_maps: &[],
         music_hint: "arid_badlands_ambient",
         enemy_hint: Some("skag"),
         story_rank: 170,
@@ -3587,6 +3722,8 @@ const KNOWN_MAP_ZONE_SPECS: &[KnownZoneSpec] = &[
         biome: MapBiomeKind::FrontEnd,
         recommended_level: 1,
         is_safe_hub: true,
+        supports_vehicles: false,
+        linked_maps: &[],
         music_hint: "frontend_title",
         enemy_hint: None,
         story_rank: u16::MAX,
@@ -3607,11 +3744,13 @@ fn normalize_zone_lookup_token(raw: &str) -> Option<&str> {
     if after_sep.is_empty() {
         return None;
     }
-    let without_upk = strip_ascii_suffix_ignore_case(after_sep, ".upk").unwrap_or(after_sep);
-    let leaf = without_upk
+    let without_ext = strip_ascii_suffix_ignore_case(after_sep, ".upk")
+        .or_else(|| strip_ascii_suffix_ignore_case(after_sep, ".umap"))
+        .unwrap_or(after_sep);
+    let leaf = without_ext
         .rsplit('.')
         .next()
-        .unwrap_or(without_upk)
+        .unwrap_or(without_ext)
         .trim();
     (!leaf.is_empty()).then_some(leaf)
 }
@@ -3658,6 +3797,8 @@ pub fn map_zone_profile_for(map_name: &str) -> MapZoneProfile {
             biome: spec.biome,
             recommended_level: spec.recommended_level,
             is_safe_hub: spec.is_safe_hub,
+            supports_vehicles: spec.supports_vehicles,
+            linked_travel_maps: spec.linked_maps.iter().map(|s| (*s).to_string()).collect(),
             default_music_track_hint: spec.music_hint.to_string(),
             default_enemy_archetype_hint: spec.enemy_hint.map(str::to_string),
         };
@@ -3678,9 +3819,215 @@ pub fn map_zone_profile_for(map_name: &str) -> MapZoneProfile {
         biome: MapBiomeKind::AridBadlands,
         recommended_level: 1,
         is_safe_hub: false,
+        supports_vehicles: false,
+        linked_travel_maps: Vec::new(),
         default_music_track_hint: "pandora_ambient".to_string(),
         default_enemy_archetype_hint: Some("bandit_marauder".to_string()),
     }
+}
+
+// ------------------------------------------------------------------------------------------------ opening campaign progression chain & map resolver (lane PHASE-B1-OPENING-MAPS; UNVERIFIED host stand-in)
+
+/// One node in the opening Borderlands 2 campaign progression chain
+/// (**UNVERIFIED** host stand-in; lane PHASE-B1-OPENING-MAPS, AI-assisted (Antigravity / Gemini 4 Neon)).
+///
+/// Map package stems and zone display names are permitted by `AGENTS.md` rule 1; recommended
+/// levels, combat/vehicle flags, progression links, and `fallback_spawn_uu` are clean-room host
+/// stand-ins (`UNVERIFIED` in the running game — live spawns are always read dynamically from
+/// installed `PlayerStart` / `FastTravelStation` actors via `sanctuary::spawn`).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CampaignZoneNode {
+    /// Canonical persistent map package stem without `.upk` (`"Glacial_P"`, `"SouthernShelf_P"`,
+    /// `"Ice_P"`, `"Sanctuary_P"`).
+    pub map_name: &'static str,
+    /// Human-readable display name (`"Windshear Waste"`, `"Southern Shelf"`,
+    /// `"Three Horns - Divide"`, `"Sanctuary"`).
+    pub display_name: &'static str,
+    /// Recommended Normal Mode level (`UNVERIFIED` host stand-in).
+    pub recommended_level: u8,
+    /// True for active combat zones; false for safe hubs such as Sanctuary (`UNVERIFIED`).
+    pub is_combat_zone: bool,
+    /// True when the zone includes Catch-A-Ride vehicle stations (`UNVERIFIED`).
+    pub supports_vehicles: bool,
+    /// Previous map stem in the opening campaign progression chain, if any (`UNVERIFIED`).
+    pub prev_campaign_map: Option<&'static str>,
+    /// Next map stem in the opening campaign progression chain, if any (`UNVERIFIED`).
+    pub next_campaign_map: Option<&'static str>,
+    /// Linked adjacent / Fast Travel target map stems (`UNVERIFIED`).
+    pub linked_travel_maps: &'static [&'static str],
+    /// High-level biome classification (`UNVERIFIED`).
+    pub biome: MapBiomeKind,
+    /// Clean-room elevated origin spawn fallback in Unreal units used only when a map lacks
+    /// decoded `PlayerStart` / `FastTravelStation` spawns (`UNVERIFIED` host stand-in; never
+    /// game-derived coordinates per `AGENTS.md` rule 1).
+    pub fallback_spawn_uu: [f64; 3],
+    /// Accepted lookup aliases (matched case-insensitively with optional `_P` / `.upk` stripping).
+    pub aliases: &'static [&'static str],
+}
+
+impl CampaignZoneNode {
+    /// True when this zone exposes a Catch-A-Ride vehicle station (`UNVERIFIED` host stand-in).
+    pub const fn has_catch_a_ride(&self) -> bool {
+        self.supports_vehicles
+    }
+
+    /// Host-side biome lighting and atmosphere stand-in profile (`UNVERIFIED`).
+    pub const fn atmosphere_hint(&self) -> BiomeAtmosphereHint {
+        self.biome.atmosphere_hint()
+    }
+
+    /// Resolves the next [`CampaignZoneNode`] in the opening campaign sequence, if any (`UNVERIFIED`).
+    pub fn next_zone(&self) -> Option<&'static CampaignZoneNode> {
+        self.next_campaign_map.and_then(campaign_zone_for_map)
+    }
+
+    /// Resolves the previous [`CampaignZoneNode`] in the opening campaign sequence, if any (`UNVERIFIED`).
+    pub fn prev_zone(&self) -> Option<&'static CampaignZoneNode> {
+        self.prev_campaign_map.and_then(campaign_zone_for_map)
+    }
+}
+
+/// Ordered opening Borderlands 2 campaign zone progression chain:
+/// **Windshear Waste (`Glacial_P` / `GlacialIntro_P`) -> Southern Shelf (`SouthernShelf_P`) ->
+/// Three Horns - Divide (`Ice_P` / `ThreeHornsDivide_P`) -> Sanctuary (`Sanctuary_P`)**
+/// (**UNVERIFIED** host stand-in; lane PHASE-B1-OPENING-MAPS, AI-assisted (Antigravity / Gemini 4 Neon)).
+pub const OPENING_CAMPAIGN_ZONES: &[CampaignZoneNode] = &[
+    CampaignZoneNode {
+        map_name: "Glacial_P",
+        display_name: "Windshear Waste",
+        recommended_level: 1,
+        is_combat_zone: true,
+        supports_vehicles: false,
+        prev_campaign_map: None,
+        next_campaign_map: Some("SouthernShelf_P"),
+        linked_travel_maps: &["SouthernShelf_P"],
+        biome: MapBiomeKind::GlacialSnow,
+        fallback_spawn_uu: [0.0, 0.0, 128.0],
+        aliases: &[
+            "Glacial_P",
+            "Glacial",
+            "GlacialIntro_P",
+            "GlacialIntro",
+            "GlacialIgloo",
+            "WindshearWaste",
+            "Windshear Waste",
+        ],
+    },
+    CampaignZoneNode {
+        map_name: "SouthernShelf_P",
+        display_name: "Southern Shelf",
+        recommended_level: 4,
+        is_combat_zone: true,
+        supports_vehicles: false,
+        prev_campaign_map: Some("Glacial_P"),
+        next_campaign_map: Some("Ice_P"),
+        linked_travel_maps: &["Glacial_P", "Ice_P", "Sanctuary_P"],
+        biome: MapBiomeKind::GlacialSnow,
+        fallback_spawn_uu: [0.0, 0.0, 128.0],
+        aliases: &[
+            "SouthernShelf_P",
+            "SouthernShelf",
+            "SouthernShelfTown",
+            "LiarsBerg",
+            "Liar's Berg",
+            "Southern Shelf",
+        ],
+    },
+    CampaignZoneNode {
+        map_name: "Ice_P",
+        display_name: "Three Horns - Divide",
+        recommended_level: 7,
+        is_combat_zone: true,
+        supports_vehicles: true,
+        prev_campaign_map: Some("SouthernShelf_P"),
+        next_campaign_map: Some("Sanctuary_P"),
+        linked_travel_maps: &["SouthernShelf_P", "Sanctuary_P"],
+        biome: MapBiomeKind::GlacialSnow,
+        fallback_spawn_uu: [0.0, 0.0, 128.0],
+        aliases: &[
+            "Ice_P",
+            "Ice",
+            "IceEast",
+            "IceEast_P",
+            "ThreeHornsDivide_P",
+            "ThreeHornsDivide",
+            "Three Horns - Divide",
+            "Three Horns Divide",
+        ],
+    },
+    CampaignZoneNode {
+        map_name: "Sanctuary_P",
+        display_name: "Sanctuary",
+        recommended_level: 1,
+        is_combat_zone: false,
+        supports_vehicles: false,
+        prev_campaign_map: Some("Ice_P"),
+        next_campaign_map: None,
+        linked_travel_maps: &["Ice_P", "SouthernShelf_P", "Glacial_P"],
+        biome: MapBiomeKind::SanctuaryHub,
+        fallback_spawn_uu: [0.0, 0.0, 128.0],
+        aliases: &["Sanctuary_P", "Sanctuary", "SanctuaryAir_P", "SanctuaryAir"],
+    },
+];
+
+/// Looks up the opening campaign [`CampaignZoneNode`] for `map_name` with case-insensitive
+/// matching across canonical map stems, `.upk` paths, UE3 object paths, display names, and
+/// optional `_P` suffix normalization (**UNVERIFIED** host stand-in; lane PHASE-B1-OPENING-MAPS,
+/// AI-assisted (Antigravity / Gemini 4 Neon)).
+pub fn campaign_zone_for_map(map_name: &str) -> Option<&'static CampaignZoneNode> {
+    let token = normalize_zone_lookup_token(map_name)?;
+    let token_base = strip_ascii_suffix_ignore_case(token, "_P").unwrap_or(token);
+    if token_base.is_empty() {
+        return None;
+    }
+
+    OPENING_CAMPAIGN_ZONES.iter().find(|node| {
+        let map_base = strip_ascii_suffix_ignore_case(node.map_name, "_P").unwrap_or(node.map_name);
+        token.eq_ignore_ascii_case(node.map_name)
+            || token_base.eq_ignore_ascii_case(map_base)
+            || token.eq_ignore_ascii_case(node.display_name)
+            || node.aliases.iter().any(|alias| {
+                let alias_base = strip_ascii_suffix_ignore_case(alias, "_P").unwrap_or(alias);
+                token.eq_ignore_ascii_case(alias) || token_base.eq_ignore_ascii_case(alias_base)
+            })
+    })
+}
+
+/// Probes an installed Borderlands 2 `CookedPCConsole` directory case-insensitively via
+/// [`ow_core::install::resolve`] for the opening combat map packages (`SouthernShelf_P.upk`,
+/// `GlacialIntro_P.upk`, `Glacial_P.upk`) and returns the first installed map package stem
+/// (without `.upk`) so the host can safely jump into an installed opening combat zone
+/// (**UNVERIFIED** host stand-in; lane PHASE-B1-OPENING-MAPS, AI-assisted (Antigravity / Gemini 4 Neon)).
+pub fn resolve_opening_combat_map(cooked: &Path) -> Option<String> {
+    const CANDIDATES: [&str; 3] = ["SouthernShelf_P", "GlacialIntro_P", "Glacial_P"];
+    for stem in CANDIDATES {
+        let file_name = format!("{stem}.upk");
+        if let Ok(Some(path)) = ow_core::install::resolve(cooked, &file_name)
+            && path.is_file()
+        {
+            return Some(stem.to_string());
+        }
+    }
+    None
+}
+
+/// Probes an installed Borderlands 2 `CookedPCConsole` directory case-insensitively via
+/// [`ow_core::install::resolve`] starting from Windshear Waste (`GlacialIntro_P.upk`,
+/// `Glacial_P.upk`) and falling back to `SouthernShelf_P.upk`, returning the first installed map
+/// package stem (without `.upk`) (**UNVERIFIED** host stand-in; lane PHASE-B1-OPENING-MAPS,
+/// AI-assisted (Antigravity / Gemini 4 Neon)).
+pub fn resolve_opening_intro_map(cooked: &Path) -> Option<String> {
+    const CANDIDATES: [&str; 3] = ["GlacialIntro_P", "Glacial_P", "SouthernShelf_P"];
+    for stem in CANDIDATES {
+        let file_name = format!("{stem}.upk");
+        if let Ok(Some(path)) = ow_core::install::resolve(cooked, &file_name)
+            && path.is_file()
+        {
+            return Some(stem.to_string());
+        }
+    }
+    None
 }
 
 /// Default duration (seconds) of the Fast Travel blue warp-tunnel fade-in before map reload
@@ -5905,6 +6252,606 @@ mod tests {
                 .unwrap_or_else(|e| panic!("plan for {loc_id} failed: {e}"));
             assert!(!plan.is_same_map);
             assert_eq!(plan.target_map_name, expected_map);
+            assert!(plan.target_upk_path.is_file());
+        }
+    }
+
+    #[test]
+    fn opening_campaign_zones_progression_chain_and_invariants() {
+        assert_eq!(OPENING_CAMPAIGN_ZONES.len(), 4);
+
+        let winds = &OPENING_CAMPAIGN_ZONES[0];
+        let shelf = &OPENING_CAMPAIGN_ZONES[1];
+        let divide = &OPENING_CAMPAIGN_ZONES[2];
+        let sanctuary = &OPENING_CAMPAIGN_ZONES[3];
+
+        assert_eq!(winds.map_name, "Glacial_P");
+        assert_eq!(winds.display_name, "Windshear Waste");
+        assert_eq!(winds.recommended_level, 1);
+        assert!(winds.is_combat_zone);
+        assert!(!winds.supports_vehicles);
+        assert!(!winds.has_catch_a_ride());
+        assert_eq!(winds.prev_campaign_map, None);
+        assert_eq!(winds.next_campaign_map, Some("SouthernShelf_P"));
+        assert_eq!(winds.next_zone(), Some(shelf));
+        assert_eq!(winds.prev_zone(), None);
+        assert!(winds.linked_travel_maps.contains(&"SouthernShelf_P"));
+
+        assert_eq!(shelf.map_name, "SouthernShelf_P");
+        assert_eq!(shelf.display_name, "Southern Shelf");
+        assert_eq!(shelf.recommended_level, 4);
+        assert!(shelf.is_combat_zone);
+        assert!(!shelf.supports_vehicles);
+        assert_eq!(shelf.prev_campaign_map, Some("Glacial_P"));
+        assert_eq!(shelf.next_campaign_map, Some("Ice_P"));
+        assert_eq!(shelf.prev_zone(), Some(winds));
+        assert_eq!(shelf.next_zone(), Some(divide));
+        assert!(shelf.linked_travel_maps.contains(&"Glacial_P"));
+        assert!(shelf.linked_travel_maps.contains(&"Ice_P"));
+        assert!(shelf.linked_travel_maps.contains(&"Sanctuary_P"));
+
+        assert_eq!(divide.map_name, "Ice_P");
+        assert_eq!(divide.display_name, "Three Horns - Divide");
+        assert_eq!(divide.recommended_level, 7);
+        assert!(divide.is_combat_zone);
+        assert!(divide.supports_vehicles);
+        assert!(divide.has_catch_a_ride());
+        assert_eq!(divide.prev_campaign_map, Some("SouthernShelf_P"));
+        assert_eq!(divide.next_campaign_map, Some("Sanctuary_P"));
+        assert_eq!(divide.prev_zone(), Some(shelf));
+        assert_eq!(divide.next_zone(), Some(sanctuary));
+        assert!(divide.linked_travel_maps.contains(&"SouthernShelf_P"));
+        assert!(divide.linked_travel_maps.contains(&"Sanctuary_P"));
+
+        assert_eq!(sanctuary.map_name, "Sanctuary_P");
+        assert_eq!(sanctuary.display_name, "Sanctuary");
+        assert!(!sanctuary.is_combat_zone);
+        assert!(!sanctuary.supports_vehicles);
+        assert_eq!(sanctuary.prev_campaign_map, Some("Ice_P"));
+        assert_eq!(sanctuary.next_campaign_map, None);
+        assert_eq!(sanctuary.prev_zone(), Some(divide));
+        assert_eq!(sanctuary.next_zone(), None);
+        assert!(sanctuary.linked_travel_maps.contains(&"Ice_P"));
+        assert!(sanctuary.linked_travel_maps.contains(&"SouthernShelf_P"));
+        assert!(sanctuary.linked_travel_maps.contains(&"Glacial_P"));
+
+        // Walk the full chain starting from Windshear Waste to Sanctuary.
+        let mut walked = Vec::new();
+        let mut cur = campaign_zone_for_map("GlacialIntro_P");
+        while let Some(node) = cur {
+            walked.push(node.map_name);
+            cur = node.next_zone();
+        }
+        assert_eq!(
+            walked,
+            vec!["Glacial_P", "SouthernShelf_P", "Ice_P", "Sanctuary_P"]
+        );
+
+        // Verify structural invariants on every node.
+        let mut seen = DetMap::new();
+        for node in OPENING_CAMPAIGN_ZONES {
+            assert!(!node.map_name.is_empty());
+            assert!(!node.display_name.is_empty());
+            assert!(node.recommended_level >= 1);
+            assert!(
+                node.fallback_spawn_uu.iter().all(|v| v.is_finite()),
+                "fallback_spawn_uu must be finite for {}",
+                node.map_name
+            );
+            assert!(
+                seen.insert(node.map_name, ()).is_none(),
+                "duplicate campaign map_name: {}",
+                node.map_name
+            );
+            for &linked in node.linked_travel_maps {
+                assert!(
+                    campaign_zone_for_map(linked).is_some(),
+                    "linked map '{linked}' on {} must resolve to an opening campaign node",
+                    node.map_name
+                );
+                assert!(is_known_map_zone(linked));
+            }
+            let atm = node.atmosphere_hint();
+            for c in atm
+                .ambient_tint
+                .into_iter()
+                .chain(atm.sun_tint)
+                .chain(atm.fog_tint)
+                .chain([atm.fog_density, atm.snowfall_intensity])
+            {
+                assert!(c.is_finite() && (0.0..=1.0).contains(&c));
+            }
+        }
+    }
+
+    #[test]
+    fn campaign_zone_for_map_normalizes_case_suffix_and_aliases() {
+        let cases: &[(&str, &str)] = &[
+            ("Glacial_P", "Glacial_P"),
+            ("glacial_p", "Glacial_P"),
+            ("GLACIAL_P.UPK", "Glacial_P"),
+            ("glacial", "Glacial_P"),
+            ("GlacialIntro_P", "Glacial_P"),
+            ("glacialintro_p.upk", "Glacial_P"),
+            ("GlacialIntro", "Glacial_P"),
+            ("WindshearWaste", "Glacial_P"),
+            ("WindshearWaste_P", "Glacial_P"),
+            ("Windshear Waste", "Glacial_P"),
+            ("SouthernShelf_P", "SouthernShelf_P"),
+            ("southernshelf", "SouthernShelf_P"),
+            ("southernshelf_p.upk", "SouthernShelf_P"),
+            ("GD_FastTravelStations.SouthernShelf", "SouthernShelf_P"),
+            ("LiarsBerg", "SouthernShelf_P"),
+            ("Liar's Berg", "SouthernShelf_P"),
+            ("ThreeHornsDivide_P", "Ice_P"),
+            ("threehornsdivide", "Ice_P"),
+            ("ThreeHornsDivide_p.UPK", "Ice_P"),
+            ("Three Horns - Divide", "Ice_P"),
+            ("Ice_P", "Ice_P"),
+            ("ice", "Ice_P"),
+            ("IceEast_P", "Ice_P"),
+            ("Sanctuary_P", "Sanctuary_P"),
+            ("sanctuary", "Sanctuary_P"),
+            ("SANCTUARY_P.UPK", "Sanctuary_P"),
+            ("Sanctuary_P.UMAP", "Sanctuary_P"),
+            ("Glacial_P.umap", "Glacial_P"),
+            ("SouthernShelf_P.umap", "SouthernShelf_P"),
+            ("SanctuaryAir", "Sanctuary_P"),
+        ];
+
+        for &(input, expected_map) in cases {
+            let node = campaign_zone_for_map(input)
+                .unwrap_or_else(|| panic!("expected campaign zone for '{input}'"));
+            assert_eq!(node.map_name, expected_map, "input={input}");
+        }
+
+        // Unknown, empty, suffix-only, and non-ASCII inputs return None cleanly.
+        for unknown in ["", "   ", "_P", ".upk", ".umap", "Dam_P", "Menumap", "SynthMap_P", "日本語_P"] {
+            assert!(
+                campaign_zone_for_map(unknown).is_none(),
+                "expected None for '{unknown}'"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_opening_combat_map_probes_temp_dir_case_insensitively() {
+        let uniq = format!(
+            "ow_opening_combat_map_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let root = std::env::temp_dir().join(uniq);
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Missing directory returns None safely.
+        assert_eq!(resolve_opening_combat_map(&root.join("missing")), None);
+        assert_eq!(resolve_opening_intro_map(&root.join("missing")), None);
+
+        // Empty directory returns None.
+        let dir_empty = root.join("empty");
+        std::fs::create_dir_all(&dir_empty).expect("create empty dir");
+        assert_eq!(resolve_opening_combat_map(&dir_empty), None);
+        assert_eq!(resolve_opening_intro_map(&dir_empty), None);
+
+        // Lowercase glacial_p.upk resolves case-insensitively to "Glacial_P".
+        let dir_glacial = root.join("glacial_only");
+        std::fs::create_dir_all(&dir_glacial).expect("create glacial dir");
+        std::fs::write(dir_glacial.join("glacial_p.upk"), b"SYNTH").expect("write glacial_p.upk");
+        assert_eq!(
+            resolve_opening_combat_map(&dir_glacial).as_deref(),
+            Some("Glacial_P")
+        );
+        assert_eq!(
+            resolve_opening_intro_map(&dir_glacial).as_deref(),
+            Some("Glacial_P")
+        );
+
+        // GlacialIntro_P.upk takes priority over Glacial_P.upk when SouthernShelf_P.upk is absent.
+        let dir_intro = root.join("intro_and_glacial");
+        std::fs::create_dir_all(&dir_intro).expect("create intro dir");
+        std::fs::write(dir_intro.join("Glacial_P.upk"), b"SYNTH").expect("write Glacial_P.upk");
+        std::fs::write(dir_intro.join("glacialintro_p.upk"), b"SYNTH")
+            .expect("write glacialintro_p.upk");
+        assert_eq!(
+            resolve_opening_combat_map(&dir_intro).as_deref(),
+            Some("GlacialIntro_P")
+        );
+        assert_eq!(
+            resolve_opening_intro_map(&dir_intro).as_deref(),
+            Some("GlacialIntro_P")
+        );
+
+        // When SouthernShelf_P.upk and Glacial_P.upk both exist:
+        // - resolve_opening_combat_map picks "SouthernShelf_P"
+        // - resolve_opening_intro_map picks "Glacial_P"
+        let dir_both = root.join("both");
+        std::fs::create_dir_all(&dir_both).expect("create both dir");
+        std::fs::write(dir_both.join("southernshelf_p.upk"), b"SYNTH")
+            .expect("write southernshelf_p.upk");
+        std::fs::write(dir_both.join("Glacial_P.upk"), b"SYNTH").expect("write Glacial_P.upk");
+        assert_eq!(
+            resolve_opening_combat_map(&dir_both).as_deref(),
+            Some("SouthernShelf_P")
+        );
+        assert_eq!(
+            resolve_opening_intro_map(&dir_both).as_deref(),
+            Some("Glacial_P")
+        );
+
+        // A subdirectory mistakenly named SouthernShelf_P.upk is ignored in favor of real file Glacial_P.upk.
+        let dir_subdir = root.join("subdir_guard");
+        std::fs::create_dir_all(dir_subdir.join("SouthernShelf_P.upk")).expect("create fake dir");
+        std::fs::write(dir_subdir.join("Glacial_P.upk"), b"SYNTH").expect("write Glacial_P.upk");
+        assert_eq!(
+            resolve_opening_combat_map(&dir_subdir).as_deref(),
+            Some("Glacial_P")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn map_zone_profile_invariants_across_opening_zones_and_all_biomes() {
+        // Opening zone alias parity on MapZoneProfile.
+        let glacial_intro = map_zone_profile_for("GlacialIntro_P");
+        assert_eq!(glacial_intro.map_stem, "Glacial_P");
+        assert_eq!(glacial_intro.display_name, "Windshear Waste");
+        assert_eq!(glacial_intro.biome, MapBiomeKind::GlacialSnow);
+        assert!(!glacial_intro.is_safe_hub);
+        assert!(!glacial_intro.supports_vehicles);
+        assert!(glacial_intro
+            .linked_travel_maps
+            .iter()
+            .any(|m| m == "SouthernShelf_P"));
+
+        let shelf = map_zone_profile_for("SouthernShelf_P");
+        assert_eq!(shelf.biome, MapBiomeKind::GlacialSnow);
+        assert!(!shelf.supports_vehicles);
+        assert!(shelf.linked_travel_maps.iter().any(|m| m == "Glacial_P"));
+        assert!(shelf.linked_travel_maps.iter().any(|m| m == "Ice_P"));
+        assert!(shelf.linked_travel_maps.iter().any(|m| m == "Sanctuary_P"));
+
+        let divide = map_zone_profile_for("ThreeHornsDivide_P");
+        assert_eq!(divide.map_stem, "Ice_P");
+        assert!(divide.supports_vehicles);
+        assert!(divide.linked_travel_maps.iter().any(|m| m == "SouthernShelf_P"));
+        assert!(divide.linked_travel_maps.iter().any(|m| m == "Sanctuary_P"));
+
+        let sanctuary = map_zone_profile_for("Sanctuary_P");
+        assert!(sanctuary.is_safe_hub);
+        assert!(!sanctuary.supports_vehicles);
+        assert!(sanctuary.linked_travel_maps.iter().any(|m| m == "Ice_P"));
+        assert!(sanctuary
+            .linked_travel_maps
+            .iter()
+            .any(|m| m == "SouthernShelf_P"));
+        assert!(sanctuary.linked_travel_maps.iter().any(|m| m == "Glacial_P"));
+
+        // Every MapBiomeKind has valid labels and bounded linear atmosphere hints.
+        for biome in [
+            MapBiomeKind::SanctuaryHub,
+            MapBiomeKind::GlacialSnow,
+            MapBiomeKind::Tundra,
+            MapBiomeKind::AridBadlands,
+            MapBiomeKind::Industrial,
+            MapBiomeKind::CaveFacility,
+            MapBiomeKind::FrontEnd,
+        ] {
+            assert!(!biome.label().is_empty());
+            let atm = biome.atmosphere_hint();
+            for c in atm
+                .ambient_tint
+                .into_iter()
+                .chain(atm.sun_tint)
+                .chain(atm.fog_tint)
+                .chain([atm.fog_density, atm.snowfall_intensity])
+            {
+                assert!(
+                    c.is_finite() && (0.0..=1.0).contains(&c),
+                    "biome {biome:?} atmosphere value out of [0,1]: {c}"
+                );
+            }
+        }
+        assert!(MapBiomeKind::GlacialSnow.atmosphere_hint().snowfall_intensity > 0.0);
+        assert_eq!(
+            MapBiomeKind::SanctuaryHub.atmosphere_hint().snowfall_intensity,
+            0.0
+        );
+
+        // Every spec in KNOWN_MAP_ZONE_SPECS satisfies profile invariants.
+        for spec in KNOWN_MAP_ZONE_SPECS {
+            let profile = map_zone_profile_for(spec.map_stem);
+            assert_eq!(profile.map_stem, spec.map_stem);
+            assert!(!profile.display_name.is_empty());
+            assert!(profile.recommended_level >= 1);
+            assert!(!profile.default_music_track_hint.is_empty());
+            assert_eq!(
+                profile.is_safe_hub,
+                profile.default_enemy_archetype_hint.is_none(),
+                "safe hubs must have no enemy hint and combat maps must have one: {}",
+                profile.map_stem
+            );
+            for linked in &profile.linked_travel_maps {
+                assert!(
+                    is_known_map_zone(linked),
+                    "linked map '{linked}' in {} must be a known zone",
+                    profile.map_stem
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "needs installed Borderlands 2 CookedPCConsole"]
+    fn opening_combat_maps_load_cleanly_on_installed_bl2() {
+        use crate::lighting::SceneLights;
+        use crate::material::MaterialLibrary;
+        use crate::movement::mover::{MoveInput, Physics};
+        use crate::movement::sanctuary;
+        use ow_assets::scene::{Scene as AssetsScene, SceneAssets};
+        use ow_core::{PackageName, ParityMode};
+        use ow_defs::identity::IdentityPolicy;
+
+        let Some(cooked) = ["BL2_DIR", "OW_BL2_ROOT", "OPENWILLOW_BL2"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .find_map(|r| ow_core::install::cooked_folder(Path::new(&r)).ok().flatten())
+            .or_else(|| {
+                [
+                    r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2",
+                    r"D:\SteamLibrary\steamapps\common\Borderlands 2",
+                    r"C:\SteamLibrary\steamapps\common\Borderlands 2",
+                ]
+                .into_iter()
+                .find_map(|root| ow_core::install::cooked_folder(Path::new(root)).ok().flatten())
+            })
+        else {
+            eprintln!("skipping opening_combat_maps_load_cleanly_on_installed_bl2: no BL2 CookedPCConsole found");
+            return;
+        };
+
+        let resolved_combat = resolve_opening_combat_map(&cooked)
+            .expect("resolve_opening_combat_map must find an installed opening combat map");
+        let resolved_intro = resolve_opening_intro_map(&cooked)
+            .expect("resolve_opening_intro_map must find an installed opening intro map");
+        println!(
+            "# PHASE-B1-OPENING-MAPS real-install audit (cooked: {})",
+            cooked.display()
+        );
+        println!(
+            "  resolve_opening_combat_map='{}', resolve_opening_intro_map='{}'",
+            resolved_combat, resolved_intro
+        );
+
+        let glacial_map = ["GlacialIntro_P", "Glacial_P"]
+            .into_iter()
+            .find_map(|stem| {
+                ow_core::install::resolve(&cooked, &format!("{stem}.upk"))
+                    .ok()
+                    .flatten()
+                    .filter(|p| p.is_file())
+                    .map(|p| (stem.to_string(), p))
+            })
+            .expect("neither GlacialIntro_P.upk nor Glacial_P.upk found in CookedPCConsole");
+
+        let shelf_path = ow_core::install::resolve(&cooked, "SouthernShelf_P.upk")
+            .ok()
+            .flatten()
+            .filter(|p| p.is_file())
+            .expect("SouthernShelf_P.upk not found in CookedPCConsole");
+        let shelf_map = ("SouthernShelf_P".to_string(), shelf_path);
+
+        for (map_name, upk_path) in [glacial_map, shelf_map] {
+            let zone = campaign_zone_for_map(&map_name)
+                .unwrap_or_else(|| panic!("{map_name}: missing CampaignZoneNode"));
+            assert!(zone.is_combat_zone, "{map_name}: expected combat zone");
+            let profile = map_zone_profile_for(&map_name);
+            assert!(!profile.is_safe_hub, "{map_name}: expected non-safe-hub");
+            assert_eq!(profile.biome, MapBiomeKind::GlacialSnow);
+
+            // 1. Direct load through ow_assets::scene::Scene::load.
+            let direct_placements = {
+                let mut defs = DefStore::open(
+                    cooked.clone(),
+                    IdentityPolicy::FirstInScanOrder,
+                    ParityMode::Off,
+                )
+                .unwrap_or_else(|e| panic!("{map_name}: DefStore::open failed: {e}"));
+                let mut space = ObjectSpace::new();
+                let assets = SceneAssets::new(cooked.clone());
+                let pkg_name = PackageName::parse(&map_name)
+                    .unwrap_or_else(|e| panic!("{map_name}: PackageName::parse failed: {e:?}"));
+                let direct_scene = AssetsScene::load(&mut defs, &mut space, &assets, &pkg_name)
+                    .unwrap_or_else(|e| panic!("{map_name}: Scene::load failed: {e}"));
+                assert!(
+                    !direct_scene.placements.is_empty(),
+                    "{map_name}: Scene::load produced 0 placements"
+                );
+                direct_scene.placements.len()
+            };
+
+            // 2. Full play load (scene + collision) through movement::sanctuary::load_for_play_at.
+            let loaded = sanctuary::load_for_play_at(&cooked, &map_name, Some(&upk_path))
+                .unwrap_or_else(|e| panic!("{map_name}: load_for_play_at failed: {e}"));
+            let sanctuary::Loaded {
+                scene,
+                mut defs,
+                mut space,
+                collision,
+                ..
+            } = loaded;
+
+            let summary = scene.summary();
+            assert!(
+                summary.placements > 0,
+                "{map_name}: expected > 0 placements, got 0"
+            );
+            assert_eq!(
+                scene.placements.len(),
+                direct_placements,
+                "{map_name}: Scene::load and load_for_play_at placement counts must match"
+            );
+
+            // 3. Collision brushes & walkable spawn via sanctuary::spawn (plus Fast Travel exit check).
+            let brushes = collision.world.brushes();
+            let brush_count = brushes.len();
+            assert!(
+                brush_count > 0,
+                "{map_name}: expected > 0 collision brushes, got 0"
+            );
+            let mut col_min_z = f64::INFINITY;
+            let mut col_max_z = f64::NEG_INFINITY;
+            for b in brushes {
+                col_min_z = col_min_z.min(b.lo[2]);
+                col_max_z = col_max_z.max(b.hi[2]);
+            }
+            let mut spawn_log = String::new();
+            let mut mover = sanctuary::spawn(&scene, &collision.world, &mut spawn_log)
+                .unwrap_or_else(|e| panic!("{map_name}: sanctuary::spawn failed: {e}"));
+            assert!(
+                mover.location.iter().all(|v| v.is_finite()),
+                "{map_name}: non-finite spawn location {:?}",
+                mover.location
+            );
+            let initial_spawn = mover.location;
+            assert!(
+                initial_spawn[2] >= col_min_z - 2048.0 && initial_spawn[2] <= col_max_z + 2048.0,
+                "{map_name}: spawn Z {} outside collision Z [{}, {}]",
+                initial_spawn[2],
+                col_min_z,
+                col_max_z
+            );
+            let dt = sanctuary::walk_dt();
+            let idle = MoveInput::default();
+            let mut settled_tick: Option<u32> = None;
+            for tick in 1..=180u32 {
+                let _ = mover.tick(&collision.world, &idle, dt);
+                assert!(
+                    mover.location.iter().all(|v| v.is_finite()),
+                    "{map_name}: mover became non-finite on tick {tick}"
+                );
+                if mover.physics == Physics::Walking && settled_tick.is_none() {
+                    settled_tick = Some(tick);
+                    break;
+                }
+            }
+
+            // 4. Materials & SceneLights.
+            let library = MaterialLibrary::read(&mut defs, &mut space, &scene);
+            assert!(
+                !library.materials.is_empty(),
+                "{map_name}: expected > 0 materials, got 0"
+            );
+            let lights = SceneLights::read(&mut defs, &mut space, &scene);
+            let total_lights = usize::from(lights.sun.is_some())
+                + usize::from(lights.sky.is_some())
+                + lights.dynamic_lights.len();
+            assert!(
+                total_lights > 0,
+                "{map_name}: expected > 0 lights (sun/sky/dynamic), got 0"
+            );
+
+            // 5. Fast Travel & New-U checkpoint stations + Fast Travel exit walkable settle check.
+            let ft_state = FastTravelStationsState::load_from_scene(&scene, &mut defs, &mut space)
+                .unwrap_or_else(|e| panic!("{map_name}: FastTravelStationsState failed: {e}"));
+            let ft_interactive = ft_state
+                .stations()
+                .iter()
+                .filter(|s| s.kind == TravelStationKind::FastTravel)
+                .count();
+            let ft_checkpoints = ft_state
+                .stations()
+                .iter()
+                .filter(|s| s.kind == TravelStationKind::ResurrectCheckpoint)
+                .count();
+            let ft_exits: usize = ft_state
+                .stations()
+                .iter()
+                .map(|s| s.exit_points.len())
+                .sum();
+
+            let mut ft_exit_settled_tick: Option<u32> = None;
+            if let Some((exit_loc, exit_yaw_deg)) = ft_state.initial_spawn_exit_point() {
+                use crate::movement::mover::{MovementParams, Mover};
+                let yaw_units = trunc_i32_f64((f64::from(exit_yaw_deg) / 360.0) * 65536.0);
+                let mut ft_mover = Mover::spawn(
+                    MovementParams::maya(),
+                    [
+                        f64::from(exit_loc[0]),
+                        f64::from(exit_loc[1]),
+                        f64::from(exit_loc[2]),
+                    ],
+                    Rotator {
+                        pitch: 0,
+                        yaw: yaw_units,
+                        roll: 0,
+                    },
+                );
+                let _ = ft_mover.lift_out_of_solid(&collision.world);
+                for tick in 1..=180u32 {
+                    let _ = ft_mover.tick(&collision.world, &idle, dt);
+                    assert!(
+                        ft_mover.location.iter().all(|v| v.is_finite()),
+                        "{map_name}: Fast Travel exit mover became non-finite on tick {tick}"
+                    );
+                    if ft_mover.physics == Physics::Walking && ft_exit_settled_tick.is_none() {
+                        ft_exit_settled_tick = Some(tick);
+                        break;
+                    }
+                }
+            }
+            assert!(
+                settled_tick.is_some() || ft_exit_settled_tick.is_some(),
+                "{map_name}: neither PlayerStart nor FastTravelStation exit settled onto a walkable surface within 180 ticks"
+            );
+
+            println!(
+                "  map={map_name} ({}) | levels={} | placements={} (drawn={}, hidden={}) | meshes={} (decoded={}) | player_starts={} | collision_brushes={} (hulls={}, per_poly={}, bsp={}, terrain={}) | spawn=[{}, {}, {}] settled_tick={:?} final_z={} ft_exit_settled_tick={:?} | materials={} | lights={} (sun={}, sky={}, dynamic={}) | fast_travel={} (interactive={}, checkpoints={}, exits={})",
+                zone.display_name,
+                scene.levels.len(),
+                summary.placements,
+                summary.placements - summary.hidden,
+                summary.hidden,
+                summary.meshes,
+                summary.meshes_decoded,
+                scene.player_starts.len(),
+                brush_count,
+                collision.census.body_hulls,
+                collision.census.per_poly_brushes,
+                collision.census.bsp_brushes,
+                collision.census.terrain_brushes,
+                ow_core::fmt::fmt_f(initial_spawn[0], 1),
+                ow_core::fmt::fmt_f(initial_spawn[1], 1),
+                ow_core::fmt::fmt_f(initial_spawn[2], 1),
+                settled_tick,
+                ow_core::fmt::fmt_f(mover.location[2], 1),
+                ft_exit_settled_tick,
+                library.materials.len(),
+                total_lights,
+                lights.sun.is_some(),
+                lights.sky.is_some(),
+                lights.dynamic_lights.len(),
+                ft_state.stations().len(),
+                ft_interactive,
+                ft_checkpoints,
+                ft_exits,
+            );
+        }
+
+        // Verify opening campaign Fast Travel transition chain on installed CookedPCConsole.
+        for (from_map, to_loc, to_outpost, expected_target) in [
+            ("Glacial_P", "GD_FastTravelStations.SouthernShelf", "SouthernShelf", "SouthernShelf_P"),
+            ("SouthernShelf_P", "GD_FastTravelStations.ThreeHornsDivide", "ThreeHornsDivide", "Ice_P"),
+            ("Ice_P", "GD_FastTravelStations.Sanctuary", "Sanctuary", "Sanctuary_P"),
+        ] {
+            let plan = plan_fast_travel_transition(from_map, to_loc, to_outpost, &cooked)
+                .unwrap_or_else(|e| panic!("transition {from_map} -> {expected_target} failed: {e}"));
+            assert!(!plan.is_same_map);
+            assert_eq!(plan.target_map_name, expected_target);
             assert!(plan.target_upk_path.is_file());
         }
     }
