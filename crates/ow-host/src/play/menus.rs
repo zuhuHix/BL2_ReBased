@@ -153,6 +153,8 @@ impl PlayWorld {
                         });
                     if let Some(cls) = matched_cls {
                         self.select_vault_hunter(cls);
+                        self.pause_menu.class_icon =
+                            Some(cls.player_list_class_icon_url().to_string());
                     }
                     self.player_level = normalized.character.level.clamp(MIN_LEVEL, MAX_LEVEL);
                     self.player_experience = normalized.character.experience.max(0);
@@ -1155,6 +1157,12 @@ impl PlayWorld {
                 if let Some(save) = self.pending_continue_save.take() {
                     self.import_host_save(&save);
                 }
+                self.pause_menu.class_icon = Some(
+                    self.front_end_menu
+                        .selected_class
+                        .player_list_class_icon_url()
+                        .to_string(),
+                );
                 if is_front_end_menu_map(&self.map_label) {
                     let target_map = saved_target_map
                         .unwrap_or_else(|| DEFAULT_LIVE_PLAY_MAP_NAME.to_string());
@@ -1174,8 +1182,9 @@ impl PlayWorld {
                     bridge.request_grab_restore();
                 }
             }
-            FrontEndMenuAction::StartNewGame { .. } => {
+            FrontEndMenuAction::StartNewGame { class } => {
                 self.pending_continue_save = None;
+                self.pause_menu.class_icon = Some(class.player_list_class_icon_url().to_string());
                 if is_front_end_menu_map(&self.map_label) {
                     self.trigger_menumap_live_transition(DEFAULT_LIVE_PLAY_MAP_NAME.to_string());
                     return;
@@ -1202,6 +1211,7 @@ impl PlayWorld {
             }
             FrontEndMenuAction::SelectVaultHunter { class } => {
                 self.select_vault_hunter(class);
+                self.pause_menu.class_icon = Some(class.player_list_class_icon_url().to_string());
             }
             FrontEndMenuAction::OpenOptions => {
                 self.front_end_menu.page = FrontEndPage::Options;
