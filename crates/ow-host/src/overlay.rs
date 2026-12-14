@@ -5294,15 +5294,20 @@ pub fn rects_boss_intro_card(width: u32, height: u32, view: &BossIntroCardView) 
     }
 
     // 2. Iconic widescreen cinematic letterbox ink bars (top + bottom) with theme accent rules.
-    let bar_h_full = (h * 0.115).clamp(14.0, h * 0.18);
+    let bar_h_max = h * 0.18;
+    let bar_h_full = (h * 0.115).clamp(14.0_f32.min(bar_h_max), bar_h_max);
     let bar_h = (bar_h_full * bar_slide).clamp(0.0, h * 0.22);
     let rule_h = (2.5 * vp_scale).clamp(1.0, 4.5);
     if bar_h >= 1.0 {
-        out.push(Rect::new(0.0, 0.0, w, bar_h, bar_ink_col));
-        out.push(Rect::new(0.0, h - bar_h, w, h, bar_ink_col));
-        let eff_rule = rule_h.min(bar_h);
-        out.push(Rect::new(0.0, bar_h - eff_rule, w, bar_h, accent_primary_col));
-        out.push(Rect::new(0.0, h - bar_h, w, h - bar_h + eff_rule, accent_primary_col));
+        if bar_ink_col[3] > 0 {
+            out.push(Rect::new(0.0, 0.0, w, bar_h, bar_ink_col));
+            out.push(Rect::new(0.0, h - bar_h, w, h, bar_ink_col));
+        }
+        if accent_primary_col[3] > 0 {
+            let eff_rule = rule_h.min(bar_h);
+            out.push(Rect::new(0.0, bar_h - eff_rule, w, bar_h, accent_primary_col));
+            out.push(Rect::new(0.0, h - bar_h, w, h - bar_h + eff_rule, accent_primary_col));
+        }
     }
 
     // 3. Oversized boss title & tagline metrics (dynamically scaled so tiny viewports never clip).
@@ -5327,7 +5332,7 @@ pub fn rects_boss_intro_card(width: u32, height: u32, view: &BossIntroCardView) 
         title_scale = (title_scale * (max_title_inner_w / raw_title_w)).max(min_title_scale);
     }
     let title_char_adv = 6.0 * title_scale;
-    let max_title_chars = ((max_title_inner_w + title_scale) / title_char_adv).floor().max(3.0) as usize;
+    let max_title_chars = (((max_title_inner_w + title_scale) / title_char_adv).floor().max(3.0) as usize).min(64);
     let fitted_title = fit_text(&upper_title, max_title_chars);
     let title_w = text_width_5x7(&fitted_title, title_scale);
     let title_h = 7.0 * title_scale;
@@ -5351,7 +5356,7 @@ pub fn rects_boss_intro_card(width: u32, height: u32, view: &BossIntroCardView) 
         }
     }
     let tag_char_adv = 6.0 * tag_scale;
-    let max_tag_chars = ((max_tag_inner_w + tag_scale) / tag_char_adv).floor().max(4.0) as usize;
+    let max_tag_chars = (((max_tag_inner_w + tag_scale) / tag_char_adv).floor().max(4.0) as usize).min(96);
     let fitted_tagline = if has_tagline {
         fit_text(&upper_tagline, max_tag_chars)
     } else {
@@ -5367,7 +5372,13 @@ pub fn rects_boss_intro_card(width: u32, height: u32, view: &BossIntroCardView) 
     let min_y = bar_h_full + (8.0 * vp_scale).clamp(2.0, 14.0);
     let max_y = (h - bar_h_full - total_stack_h - (10.0 * vp_scale).clamp(3.0, 18.0)).max(min_y);
     let banner_y0 = (h * 0.56).clamp(min_y, max_y);
-    let banner_y1 = (banner_y0 + banner_h).min(h - bar_h_full.min(h * 0.15));
+    let banner_y1 = (banner_y0 + banner_h)
+        .min(h - bar_h_full.min(h * 0.15))
+        .max(banner_y0);
+    if banner_y1 <= banner_y0 {
+        clamp_rects_to_viewport(&mut out, width, height);
+        return out;
+    }
 
     // Smooth horizontal slide-in from left, gentle kinetic drift during hold, crisp slide-out on exit.
     let rest_x0 = (w * 0.045).clamp(6.0, 88.0);
@@ -8227,6 +8238,47 @@ mod tests {
         let mut renderer = OverlayRenderer::new();
         renderer.push_boss_intro_card((1280, 720), &base_view);
         assert_eq!(renderer.rects(), hold_rects.as_slice());
+
+        // Regression: tiny (1x1, 64x64, 77x77), 4K (3840x2160), and extreme ultrawide viewports,
+        // plus oversized/non-ASCII title & tagline strings, never panic or exceed GPU_MAX_RECTS.
+        let extreme_view = BossIntroCardView {
+            boss_id: "synth_extreme".to_string(),
+            title: format!("{} \u{00C9}\u{2605} MEGA", "A".repeat(400)),
+            tagline: format!("{} \u{2014} TAG", "B".repeat(600)),
+            theme: BossIntroCardTheme::HyperionGold,
+            progress: 0.50,
+            freeze_alpha: 1.0,
+        };
+        for &(vw, vh) in &[(1_u32, 1_u32), (64, 64), (77, 77), (3840, 2160), (20000, 720)] {
+            let rects = rects_boss_intro_card(vw, vh, &extreme_view);
+            assert!(
+                rects.len() <= GPU_MAX_RECTS,
+                "viewport {vw}x{vh} exceeded GPU_MAX_RECTS ({})",
+                rects.len()
+            );
+            assert_valid_overlay_bounds(&rects, vw, vh);
+        }
+
+        // Re-triggering BossIntroCardRuntime mid-playback cleanly replaces spec and resets progress.
+        let mut retrigger_rt = BossIntroCardRuntime::new();
+        retrigger_rt.trigger(BossIntroCardSpec::new(
+            "synth_first",
+            "FIRST BOSS",
+            "INITIAL",
+            BossIntroCardTheme::CrimsonBandit,
+        ));
+        retrigger_rt.step(1.2);
+        assert!(retrigger_rt.is_active());
+        assert!(retrigger_rt.progress() > 0.4);
+        retrigger_rt.trigger(BossIntroCardSpec::new(
+            "synth_second",
+            "SECOND BOSS",
+            "OVERRIDE",
+            BossIntroCardTheme::PyroCaptain,
+        ));
+        assert!(retrigger_rt.is_active());
+        assert_eq!(retrigger_rt.elapsed_sec(), 0.0);
+        assert_eq!(retrigger_rt.active_view().unwrap().boss_id, "synth_second");
     }
 
     #[test]
