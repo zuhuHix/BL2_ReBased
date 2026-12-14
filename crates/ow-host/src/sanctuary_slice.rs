@@ -1,7 +1,9 @@
 //! Owner: lane SL1-SANCTUARY-MISSION-LOOP (`lane/sl1-sanctuary-fire-mission-interactive`),
 //! lane WA1-COMBAT-AI-AND-ELEMENTAL-DOTS (`lane/wa1-combat-elemental-dots-crit-and-ai`),
 //! lane WD5-OUTDOOR-ENCOUNTERS-AND-6CLASS-ACTION-SKILLS (`lane/wd5-outdoor-encounters-and-6class-action-skills`),
-//! and lane WG2 (`lane/wg2-live-play-14link-phase4-gate`, interactive `--play` 14-link vertical-slice gate evaluator).
+//! lane WG2 (`lane/wg2-live-play-14link-phase4-gate`, interactive `--play` 14-link vertical-slice gate evaluator),
+//! and lane PHASE-B3-MULTI-MISSION (`lane/phase-b3-data-driven-multi-mission`, data-driven
+//! `CampaignMissionRunner` with NPC `!`/`?` markers, objective waypoints, and turn-in payouts).
 //! Self-contained interactive Sanctuary Fire Mission lifecycle, firing-range & outdoor multi-map
 //! enemy encounter spawner (`MapEncounterPack`), and 6-Vault-Hunter action skill runtime
 //! (`ActionSkillRuntime`) for `ow-host --play` (extended with elemental damage/DoTs, shields,
@@ -42,16 +44,27 @@
 //!     and Shock attack cadence, Buzz Axe Rampage melee/speed buffs, kill-heal, and damage-driven
 //!     cooldown reduction, and Phaselock active/cooldown HUD fractions.
 //!   - `WorldPawnSnapshot` class/archetype mapping (`WillowGame.WillowAIPawn`, `PawnRole::Enemy`).
+//!   - `CampaignMissionRunner` opening-campaign fallback titles, summaries, dialog toasts, waypoint
+//!     coordinates, NPC giver/turn-in coordinates, reward XP/money/eridium/weapon-query stand-ins,
+//!     and sequential objective tags (`UNVERIFIED` in the running game; real `MissionDefinition`
+//!     titles/summaries/rewards are hydrated at runtime from the player's installed `.upk`/`.int`
+//!     data via `CampaignMissionRunner::hydrate_from_cooked`).
 
+use std::collections::BTreeSet;
 use std::fmt;
+use std::path::Path;
 
-use ow_assets::mission_log::ExtractedMissionDef;
+use ow_assets::mission_log::{
+    ExtractedMissionDef, extract_mission_definition, extract_mission_definition_from_package,
+};
+use ow_core::PackageName;
 use ow_core::fmt::fmt_f;
 use ow_core::num::{
     atan2_f64, cos_f64, pow_f64, round_half_even, sin_f64, sqrt_f64, trunc_i64_wrap_i32,
 };
 use ow_core::units::Rotator;
 use ow_mission::interactive::PLAYER_INTERACTION_DISTANCE;
+use ow_package::store::PackageStore;
 use ow_save::model::{HOST_SESSION_VERSION, PlayerSaveGame};
 
 use crate::anim::arms::ArmsAction;
@@ -5251,6 +5264,1420 @@ impl PlaySliceGateObserver {
     }
 }
 
+// ------------------------------------------------------------------------------------------------ Part 6: Generic Data-Driven Campaign Multi-Mission Runner (lane PHASE-B3-MULTI-MISSION)
+
+/// Object path of Episode 01 opening mission in `Startup.upk` (object name only; `AGENTS.md` rule 1).
+pub const CAMPAIGN_EP1_MY_FIRST_GUN_PATH: &str = "GD_Episode01.M_Ep1_Champion";
+
+/// Object path of Episode 02 mission 1 in `Startup.upk` (object name only; `AGENTS.md` rule 1).
+pub const CAMPAIGN_EP2_BLINDSIDED_PATH: &str = "GD_Episode02.M_Ep2_Henchman";
+
+/// Object path of Episode 02 mission 2 in `Startup.upk` (object name only; `AGENTS.md` rule 1).
+pub const CAMPAIGN_EP2_CLEANING_UP_THE_BERG_PATH: &str = "GD_Episode02.M_Ep2a_MoreGuns";
+
+/// Object path of Episode 02 mission 3 in `Startup.upk` (object name only; `AGENTS.md` rule 1).
+pub const CAMPAIGN_EP2_BEST_MINION_EVER_PATH: &str = "GD_Episode02.M_Ep2c_Henchman";
+
+/// Maximum retained subtitle/dialog toasts buffered in [`CampaignMissionRunner`] (`UNVERIFIED` host guard).
+const MAX_CAMPAIGN_DIALOG_TOASTS: usize = 64;
+
+/// Generic objective predicate for a [`CampaignObjective`] (`UNVERIFIED` host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum CampaignObjectiveKind {
+    Kill { target_tag: String, required: u32 },
+    Collect { item_tag: String, required: u32 },
+    Interact { target_tag: String, required: u32 },
+    TravelToMap { map_name: String },
+    TalkToNpc { npc_name: String },
+}
+
+impl CampaignObjectiveKind {
+    /// Required completion count for this objective kind (always `>= 1`).
+    pub const fn required_count(&self) -> u32 {
+        match self {
+            Self::Kill { required, .. }
+            | Self::Collect { required, .. }
+            | Self::Interact { required, .. } => {
+                if *required == 0 {
+                    1
+                } else {
+                    *required
+                }
+            }
+            Self::TravelToMap { .. } | Self::TalkToNpc { .. } => 1,
+        }
+    }
+}
+
+/// One objective inside a [`CampaignMissionDef`] (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CampaignObjective {
+    pub id: String,
+    pub label: String,
+    pub kind: CampaignObjectiveKind,
+    pub progress: u32,
+    pub waypoint_uu: Option<[f64; 3]>,
+    pub map_name: String,
+}
+
+impl CampaignObjective {
+    /// Required progress target for this objective (always `>= 1`).
+    pub const fn required(&self) -> u32 {
+        self.kind.required_count()
+    }
+
+    /// True once `progress` has reached or exceeded [`Self::required`].
+    pub const fn is_complete(&self) -> bool {
+        self.progress >= self.required()
+    }
+
+    /// Formats a HUD tracker line with bracketed progress (e.g. `"Clear outpost raiders [2/4]"`).
+    pub fn tracker_line(&self) -> String {
+        let req = self.required();
+        let cur = self.progress.min(req);
+        format!("{} [{cur}/{req}]", self.label)
+    }
+}
+
+/// Lifecycle state of a mission in [`CampaignMissionRunner`] (`UNVERIFIED` host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum CampaignMissionStatus {
+    #[default]
+    Locked,
+    Available,
+    Active,
+    ReadyToTurnIn,
+    Completed,
+}
+
+/// Overhead NPC mission marker glyph kind (`!` available vs `?` ready to turn in; `UNVERIFIED`).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum NpcMarkerKind {
+    AvailableExclamation,
+    TurnInQuestion,
+}
+
+impl NpcMarkerKind {
+    /// Short overhead marker symbol (`"!"` or `"?"`).
+    pub const fn symbol(self) -> &'static str {
+        match self {
+            Self::AvailableExclamation => "!",
+            Self::TurnInQuestion => "?",
+        }
+    }
+
+    /// Tactical map landmark kind label (`"eligible"` or `"turnin"`).
+    pub const fn landmark_kind(self) -> &'static str {
+        match self {
+            Self::AvailableExclamation => "eligible",
+            Self::TurnInQuestion => "turnin",
+        }
+    }
+}
+
+/// World-space NPC mission marker (`!` or `?`) projected above a mission giver/turn-in NPC
+/// (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, PartialEq)]
+pub struct NpcWorldMarker {
+    pub mission_id: String,
+    pub npc_name: String,
+    pub location_uu: [f64; 3],
+    pub map_name: String,
+    pub kind: NpcMarkerKind,
+}
+
+/// Payout record returned by [`CampaignMissionRunner::turn_in_mission`] when a mission transitions
+/// `ReadyToTurnIn -> Completed` (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MissionRewardPayout {
+    pub mission_id: String,
+    pub mission_title: String,
+    pub xp: u32,
+    pub money: u32,
+    pub eridium: u32,
+    pub reward_weapon_query: Option<String>,
+    pub unlocked_missions: Vec<String>,
+}
+
+/// Data-driven mission definition executed by [`CampaignMissionRunner`].
+///
+/// AI-assisted (Antigravity / Gemini 4 Neon). Neutral own-words fallback labels, coordinates,
+/// toasts, and reward stand-ins are **UNVERIFIED** in the running game; real `MissionDefinition`
+/// titles, summaries, levels, XP, and credits are hydrated at runtime from the player's installed
+/// Borderlands 2 packages via [`CampaignMissionRunner::hydrate_from_cooked`] (`AGENTS.md` rules 1 & 7).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CampaignMissionDef {
+    pub id: String,
+    /// Optional Borderlands 2 `MissionDefinition` object path hydrated at runtime from installed
+    /// packages (e.g. `"GD_Episode01.M_Ep1_Champion"`).
+    pub package_object_path: Option<String>,
+    /// Optional extra package stems probed alongside `Startup.upk` / `Sanctuary_P.upk` during
+    /// [`CampaignMissionRunner::hydrate_from_cooked`].
+    pub source_packages: Vec<String>,
+    pub title: String,
+    pub summary: String,
+    pub turn_in_summary: String,
+    pub level: u32,
+    pub is_plot: bool,
+    pub status: CampaignMissionStatus,
+    pub prerequisite_ids: Vec<String>,
+    pub next_mission_ids: Vec<String>,
+    pub giver_npc: String,
+    pub giver_map: String,
+    pub giver_location_uu: [f64; 3],
+    pub turn_in_npc: String,
+    pub turn_in_map: String,
+    pub turn_in_location_uu: [f64; 3],
+    /// Own-words subtitle/dialog toast emitted on mission accept (`UNVERIFIED` host stand-in).
+    pub accept_dialog_toast: String,
+    /// Own-words subtitle/dialog toast emitted when all objectives finish (`UNVERIFIED` host stand-in).
+    pub ready_dialog_toast: String,
+    /// Own-words subtitle/dialog toast emitted on turn-in (`UNVERIFIED` host stand-in).
+    pub turn_in_dialog_toast: String,
+    pub objectives: Vec<CampaignObjective>,
+    pub reward_xp: u32,
+    pub reward_money: u32,
+    pub reward_eridium: u32,
+    pub reward_weapon_query: Option<String>,
+    /// True once hydrated from an installed `MissionDefinition` export via
+    /// [`CampaignMissionRunner::hydrate_from_cooked`] or [`Self::apply_extracted_definition`].
+    pub hydrated_from_game_data: bool,
+}
+
+impl CampaignMissionDef {
+    /// Returns the first incomplete objective while this mission is [`CampaignMissionStatus::Active`].
+    pub fn active_objective(&self) -> Option<&CampaignObjective> {
+        if self.status != CampaignMissionStatus::Active {
+            return None;
+        }
+        self.objectives.iter().find(|obj| !obj.is_complete())
+    }
+
+    /// True when every objective in this mission has reached its required count.
+    pub fn all_objectives_complete(&self) -> bool {
+        self.objectives.iter().all(CampaignObjective::is_complete)
+    }
+
+    /// Hydrates localized title, summaries, level, XP, credits, and matching objective labels from
+    /// an [`ExtractedMissionDef`] read at runtime from installed Borderlands 2 packages, while
+    /// preserving data-driven objective kinds, tags, map scopes, waypoints, and chain wiring.
+    pub fn apply_extracted_definition(&mut self, extracted: &ExtractedMissionDef) {
+        if !extracted.name.trim().is_empty() {
+            self.title = extracted.name.clone();
+        }
+        if !extracted.summary.trim().is_empty() {
+            self.summary = extracted.summary.clone();
+        } else if !extracted.description.trim().is_empty() {
+            self.summary = extracted.description.clone();
+        }
+        if let Some(turn_in) = extracted
+            .turn_in_description
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            self.turn_in_summary = turn_in.to_string();
+        }
+        if extracted.level > 0 {
+            self.level = extracted.level;
+        }
+        if extracted.xp > 0 {
+            self.reward_xp = extracted.xp;
+        }
+        if extracted.credits > 0 {
+            self.reward_money = extracted.credits;
+        }
+        for (dst, src) in self.objectives.iter_mut().zip(extracted.objectives.iter()) {
+            let label = if !src.progress_message.trim().is_empty() {
+                src.progress_message.trim()
+            } else {
+                src.name.trim()
+            };
+            if !label.is_empty() {
+                dst.label = label.to_string();
+            }
+        }
+        self.hydrated_from_game_data = true;
+    }
+
+    fn sanitized(mut self) -> Self {
+        self.giver_location_uu = sanitize_v3(self.giver_location_uu, DEFAULT_GIVER_LOCATION);
+        self.turn_in_location_uu = sanitize_v3(self.turn_in_location_uu, self.giver_location_uu);
+        self.level = self.level.max(1);
+        for obj in &mut self.objectives {
+            if let Some(wp) = obj.waypoint_uu
+                && !all_finite_v3(wp)
+            {
+                obj.waypoint_uu = None;
+            }
+            obj.progress = obj.progress.min(obj.required());
+        }
+        self
+    }
+}
+
+fn canonical_campaign_map_name(map_name: &str) -> String {
+    let mut base = normalize_map_name(map_name);
+    if let Some(stripped) = base.strip_suffix(".umap") {
+        base = stripped.to_string();
+    }
+    match base.as_str() {
+        "glacialintro_p" | "glacialintro" | "glacial" | "glacialigloo" | "windshearwaste" => {
+            "glacial_p".to_string()
+        }
+        "southernshelf" | "southernshelftown" => "southernshelf_p".to_string(),
+        "sanctuary" => "sanctuary_p".to_string(),
+        "threehornsdivide_p" | "threehornsdivide" | "threehorns" | "ice" => "ice_p".to_string(),
+        _ => base,
+    }
+}
+
+fn campaign_map_matches(expected_map: &str, actual_map: &str) -> bool {
+    let expected = canonical_campaign_map_name(expected_map);
+    if expected.is_empty() {
+        return true;
+    }
+    let actual = canonical_campaign_map_name(actual_map);
+    !actual.is_empty() && expected == actual
+}
+
+fn campaign_tag_matches(expected_tag: &str, actual_tag: &str) -> bool {
+    let expected = expected_tag.trim();
+    let actual = actual_tag.trim();
+    !expected.is_empty() && !actual.is_empty() && expected.eq_ignore_ascii_case(actual)
+}
+
+fn extracted_needs_int_expansion(def: &ExtractedMissionDef) -> bool {
+    let has_token = |s: &str| s.contains("<Strings:") || s.contains("<StringAliasMap:");
+    has_token(&def.name)
+        || has_token(&def.summary)
+        || has_token(&def.description)
+        || def.turn_in_description.as_deref().is_some_and(has_token)
+        || def
+            .objectives
+            .iter()
+            .any(|o| has_token(&o.progress_message))
+}
+
+/// Builds the default opening campaign chain (`my_first_gun` -> `blindsided` ->
+/// `cleaning_up_the_berg` -> `best_minion_ever`) alongside Sanctuary's Fire Mission
+/// (`rock_paper_genocide_fire`) using neutral own-words `UNVERIFIED` host stand-ins ready for
+/// runtime hydration via [`CampaignMissionRunner::hydrate_from_cooked`].
+fn default_campaign_missions() -> Vec<CampaignMissionDef> {
+    vec![
+        CampaignMissionDef {
+            id: "my_first_gun".to_string(),
+            package_object_path: Some(CAMPAIGN_EP1_MY_FIRST_GUN_PATH.to_string()),
+            source_packages: vec!["Startup".to_string(), "Glacial_P".to_string()],
+            // UNVERIFIED own-words fallback (hydrated from installed Startup.upk at runtime).
+            title: "Opening Sidearm".to_string(),
+            summary: "Recover a starter weapon from the glacier camp and clear the hostile beast."
+                .to_string(),
+            turn_in_summary: "Report back to Claptrap at the glacier camp.".to_string(),
+            level: 1,
+            is_plot: true,
+            status: CampaignMissionStatus::Available,
+            prerequisite_ids: Vec::new(),
+            next_mission_ids: vec!["blindsided".to_string()],
+            giver_npc: "Claptrap".to_string(),
+            giver_map: "Glacial_P".to_string(),
+            giver_location_uu: [0.0, 0.0, 120.0],
+            turn_in_npc: "Claptrap".to_string(),
+            turn_in_map: "Glacial_P".to_string(),
+            turn_in_location_uu: [420.0, 180.0, 120.0],
+            accept_dialog_toast: "Claptrap: Follow me to the supply locker for your first sidearm."
+                .to_string(),
+            ready_dialog_toast: "Claptrap: Threat cleared! Return to me to wrap up.".to_string(),
+            turn_in_dialog_toast: "Claptrap: Well done! Next stop is the coastal settlement."
+                .to_string(),
+            objectives: vec![
+                CampaignObjective {
+                    id: "open_weapon_cabinet".to_string(),
+                    label: "Open supply cabinet".to_string(),
+                    kind: CampaignObjectiveKind::Interact {
+                        target_tag: "claptrap_cabinet".to_string(),
+                        required: 1,
+                    },
+                    progress: 0,
+                    waypoint_uu: Some([360.0, 120.0, 120.0]),
+                    map_name: "Glacial_P".to_string(),
+                },
+                CampaignObjective {
+                    id: "collect_starter_pistol".to_string(),
+                    label: "Take starter sidearm".to_string(),
+                    kind: CampaignObjectiveKind::Collect {
+                        item_tag: "starter_pistol".to_string(),
+                        required: 1,
+                    },
+                    progress: 0,
+                    waypoint_uu: Some([380.0, 120.0, 120.0]),
+                    map_name: "Glacial_P".to_string(),
+                },
+                CampaignObjective {
+                    id: "defeat_knuckle_dragger".to_string(),
+                    label: "Defeat glacier beast leader".to_string(),
+                    kind: CampaignObjectiveKind::Kill {
+                        target_tag: "knuckle_dragger".to_string(),
+                        required: 1,
+                    },
+                    progress: 0,
+                    waypoint_uu: Some([1450.0, -240.0, 140.0]),
+                    map_name: "Glacial_P".to_string(),
+                },
+            ],
+            reward_xp: 150,
+            reward_money: 45,
+            reward_eridium: 0,
+            reward_weapon_query: Some("Pistol".to_string()),
+            hydrated_from_game_data: false,
+        },
+        CampaignMissionDef {
+            id: "blindsided".to_string(),
+            package_object_path: Some(CAMPAIGN_EP2_BLINDSIDED_PATH.to_string()),
+            source_packages: vec![
+                "Startup".to_string(),
+                "Glacial_P".to_string(),
+                "SouthernShelf_P".to_string(),
+            ],
+            // UNVERIFIED own-words fallback (hydrated from installed Startup.upk at runtime).
+            title: "Glacier Passage".to_string(),
+            summary: "Cross from the glacier wastes to the coastal outpost and contact the guide."
+                .to_string(),
+            turn_in_summary: "Speak with Sir Hammerlock to complete the briefing.".to_string(),
+            level: 2,
+            is_plot: true,
+            status: CampaignMissionStatus::Locked,
+            prerequisite_ids: vec!["my_first_gun".to_string()],
+            next_mission_ids: vec!["cleaning_up_the_berg".to_string()],
+            giver_npc: "Claptrap".to_string(),
+            giver_map: "Glacial_P".to_string(),
+            giver_location_uu: [420.0, 180.0, 120.0],
+            turn_in_npc: "Sir Hammerlock".to_string(),
+            turn_in_map: "SouthernShelf_P".to_string(),
+            turn_in_location_uu: [640.0, -320.0, 150.0],
+            accept_dialog_toast: "Claptrap: Head through the gate to reach the coastal outpost."
+                .to_string(),
+            ready_dialog_toast:
+                "Sir Hammerlock: Splendid, you made it. Turn in when you are ready.".to_string(),
+            turn_in_dialog_toast:
+                "Sir Hammerlock: Good timing; raiders have taken over the settlement.".to_string(),
+            objectives: vec![
+                CampaignObjective {
+                    id: "travel_southern_shelf".to_string(),
+                    label: "Travel to coastal outpost".to_string(),
+                    kind: CampaignObjectiveKind::TravelToMap {
+                        map_name: "SouthernShelf_P".to_string(),
+                    },
+                    progress: 0,
+                    waypoint_uu: Some([2200.0, 0.0, 140.0]),
+                    map_name: "Glacial_P".to_string(),
+                },
+                CampaignObjective {
+                    id: "talk_hammerlock".to_string(),
+                    label: "Speak with Sir Hammerlock".to_string(),
+                    kind: CampaignObjectiveKind::TalkToNpc {
+                        npc_name: "Sir Hammerlock".to_string(),
+                    },
+                    progress: 0,
+                    waypoint_uu: Some([640.0, -320.0, 150.0]),
+                    map_name: "SouthernShelf_P".to_string(),
+                },
+            ],
+            reward_xp: 220,
+            reward_money: 65,
+            reward_eridium: 0,
+            reward_weapon_query: Some("Repeater".to_string()),
+            hydrated_from_game_data: false,
+        },
+        CampaignMissionDef {
+            id: "cleaning_up_the_berg".to_string(),
+            package_object_path: Some(CAMPAIGN_EP2_CLEANING_UP_THE_BERG_PATH.to_string()),
+            source_packages: vec!["Startup".to_string(), "SouthernShelf_P".to_string()],
+            // UNVERIFIED own-words fallback (hydrated from installed Startup.upk at runtime).
+            title: "Outpost Cleanup".to_string(),
+            summary: "Clear the hostile raiders from the town perimeter and restore station power."
+                .to_string(),
+            turn_in_summary: "Report back to Sir Hammerlock in the coastal outpost.".to_string(),
+            level: 3,
+            is_plot: true,
+            status: CampaignMissionStatus::Locked,
+            prerequisite_ids: vec!["blindsided".to_string()],
+            next_mission_ids: vec!["best_minion_ever".to_string()],
+            giver_npc: "Sir Hammerlock".to_string(),
+            giver_map: "SouthernShelf_P".to_string(),
+            giver_location_uu: [640.0, -320.0, 150.0],
+            turn_in_npc: "Sir Hammerlock".to_string(),
+            turn_in_map: "SouthernShelf_P".to_string(),
+            turn_in_location_uu: [640.0, -320.0, 150.0],
+            accept_dialog_toast:
+                "Sir Hammerlock: Drive the raiders out and restore the town power switch."
+                    .to_string(),
+            ready_dialog_toast:
+                "Sir Hammerlock: Power is back online! Return to me for your reward.".to_string(),
+            turn_in_dialog_toast:
+                "Sir Hammerlock: The outpost is secure. Claptrap has your next route ready."
+                    .to_string(),
+            objectives: vec![
+                CampaignObjective {
+                    id: "clear_raiders".to_string(),
+                    label: "Clear outpost raiders".to_string(),
+                    kind: CampaignObjectiveKind::Kill {
+                        target_tag: "bandit".to_string(),
+                        required: 4,
+                    },
+                    progress: 0,
+                    waypoint_uu: Some([1650.0, 420.0, 180.0]),
+                    map_name: "SouthernShelf_P".to_string(),
+                },
+                CampaignObjective {
+                    id: "restore_power".to_string(),
+                    label: "Restore settlement power".to_string(),
+                    kind: CampaignObjectiveKind::Interact {
+                        target_tag: "town_power_switch".to_string(),
+                        required: 1,
+                    },
+                    progress: 0,
+                    waypoint_uu: Some([1920.0, 510.0, 180.0]),
+                    map_name: "SouthernShelf_P".to_string(),
+                },
+            ],
+            reward_xp: 360,
+            reward_money: 110,
+            reward_eridium: 1,
+            reward_weapon_query: Some("Shotgun".to_string()),
+            hydrated_from_game_data: false,
+        },
+        CampaignMissionDef {
+            id: "best_minion_ever".to_string(),
+            package_object_path: Some(CAMPAIGN_EP2_BEST_MINION_EVER_PATH.to_string()),
+            source_packages: vec!["Startup".to_string(), "SouthernShelf_P".to_string()],
+            // UNVERIFIED own-words fallback (hydrated from installed Startup.upk at runtime).
+            title: "Shipyard Assault".to_string(),
+            summary: "Breach the coastal fortress gate and defeat the shipyard warlord."
+                .to_string(),
+            turn_in_summary: "Meet Claptrap at the shipyard dock to claim your reward.".to_string(),
+            level: 4,
+            is_plot: true,
+            status: CampaignMissionStatus::Locked,
+            prerequisite_ids: vec!["cleaning_up_the_berg".to_string()],
+            next_mission_ids: Vec::new(),
+            giver_npc: "Claptrap".to_string(),
+            giver_map: "SouthernShelf_P".to_string(),
+            giver_location_uu: [720.0, -280.0, 150.0],
+            turn_in_npc: "Claptrap".to_string(),
+            turn_in_map: "SouthernShelf_P".to_string(),
+            turn_in_location_uu: [4800.0, 1200.0, 320.0],
+            accept_dialog_toast:
+                "Claptrap: Breach the fortress barrier and reclaim our vessel from the warlord."
+                    .to_string(),
+            ready_dialog_toast: "Claptrap: The warlord is down! Meet me at the dock.".to_string(),
+            turn_in_dialog_toast: "Claptrap: The route toward Sanctuary is open!".to_string(),
+            objectives: vec![
+                CampaignObjective {
+                    id: "breach_shipyard_gate".to_string(),
+                    label: "Breach shipyard barrier".to_string(),
+                    kind: CampaignObjectiveKind::Interact {
+                        target_tag: "shipyard_cannon".to_string(),
+                        required: 1,
+                    },
+                    progress: 0,
+                    waypoint_uu: Some([3100.0, 820.0, 220.0]),
+                    map_name: "SouthernShelf_P".to_string(),
+                },
+                CampaignObjective {
+                    id: "defeat_captain_flynt".to_string(),
+                    label: "Defeat shipyard warlord".to_string(),
+                    kind: CampaignObjectiveKind::Kill {
+                        target_tag: "captain_flynt".to_string(),
+                        required: 1,
+                    },
+                    progress: 0,
+                    waypoint_uu: Some([4450.0, 1140.0, 320.0]),
+                    map_name: "SouthernShelf_P".to_string(),
+                },
+            ],
+            reward_xp: 640,
+            reward_money: 240,
+            reward_eridium: 2,
+            reward_weapon_query: Some("SMG".to_string()),
+            hydrated_from_game_data: false,
+        },
+        CampaignMissionDef {
+            id: "rock_paper_genocide_fire".to_string(),
+            package_object_path: Some(SANCTUARY_FIRE_MISSION_PATH.to_string()),
+            source_packages: vec!["Startup".to_string(), "Sanctuary_P".to_string()],
+            // UNVERIFIED own-words fallback (hydrated from installed Startup.upk at runtime).
+            title: FALLBACK_MISSION_TITLE.to_string(),
+            summary: FALLBACK_MISSION_SUMMARY.to_string(),
+            turn_in_summary: FALLBACK_TURN_IN_DESCRIPTION.to_string(),
+            level: 8,
+            is_plot: false,
+            status: CampaignMissionStatus::Available,
+            prerequisite_ids: Vec::new(),
+            next_mission_ids: Vec::new(),
+            giver_npc: DEFAULT_GIVER_NAME.to_string(),
+            giver_map: "Sanctuary_P".to_string(),
+            giver_location_uu: DEFAULT_GIVER_LOCATION,
+            turn_in_npc: DEFAULT_GIVER_NAME.to_string(),
+            turn_in_map: "Sanctuary_P".to_string(),
+            turn_in_location_uu: DEFAULT_GIVER_LOCATION,
+            accept_dialog_toast:
+                "Marcus: Step into the range and test incendiary rounds on the target.".to_string(),
+            ready_dialog_toast: "Marcus: Target neutralized. Come back to collect your payout."
+                .to_string(),
+            turn_in_dialog_toast: "Marcus: Training complete. Keep that fire power handy."
+                .to_string(),
+            objectives: vec![
+                CampaignObjective {
+                    id: "enter_firing_range".to_string(),
+                    label: FALLBACK_GO_TO_RANGE_LABEL.to_string(),
+                    kind: CampaignObjectiveKind::Interact {
+                        target_tag: "sanctuary_firing_range".to_string(),
+                        required: 1,
+                    },
+                    progress: 0,
+                    waypoint_uu: Some(DEFAULT_RANGE_CENTER),
+                    map_name: "Sanctuary_P".to_string(),
+                },
+                CampaignObjective {
+                    id: "defeat_range_target".to_string(),
+                    label: FALLBACK_KILL_TARGET_LABEL.to_string(),
+                    kind: CampaignObjectiveKind::Kill {
+                        target_tag: "range_target".to_string(),
+                        required: 1,
+                    },
+                    progress: 0,
+                    waypoint_uu: Some(DEFAULT_RANGE_CENTER),
+                    map_name: "Sanctuary_P".to_string(),
+                },
+            ],
+            reward_xp: 395,
+            reward_money: 0,
+            reward_eridium: 0,
+            reward_weapon_query: Some("Fire Pistol".to_string()),
+            hydrated_from_game_data: false,
+        },
+    ]
+}
+
+/// Reusable, data-driven campaign multi-mission engine driving Borderlands 2's opening campaign
+/// chain (`my_first_gun` -> `blindsided` -> `cleaning_up_the_berg` -> `best_minion_ever`)
+/// alongside Sanctuary's Fire Mission (`rock_paper_genocide_fire`).
+///
+/// AI-assisted (Antigravity / Gemini 4 Neon). All default coordinates, own-words fallback strings,
+/// and objective tags are **UNVERIFIED** host stand-ins (`AGENTS.md` rule 7). Real
+/// `MissionDefinition` titles, summaries, levels, XP, and credits are hydrated at runtime from the
+/// player's installed `.upk`/`.int` files via [`Self::hydrate_from_cooked`] without embedding any
+/// game prose in tracked source (`AGENTS.md` rule 1).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CampaignMissionRunner {
+    missions: Vec<CampaignMissionDef>,
+    active_mission_id: Option<String>,
+    dialog_toasts: Vec<String>,
+    revision: u64,
+}
+
+impl Default for CampaignMissionRunner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CampaignMissionRunner {
+    /// Creates a new runner loaded with the default opening campaign chain and Sanctuary Fire
+    /// Mission definitions (`UNVERIFIED` host stand-ins until [`Self::hydrate_from_cooked`] runs).
+    pub fn new() -> Self {
+        Self::from_missions(default_campaign_missions())
+    }
+
+    /// Creates a new runner from [`Self::new`] and immediately hydrates available
+    /// `MissionDefinition` metadata from the player's installed `CookedPCConsole` directory.
+    pub fn from_cooked(cooked: &Path) -> Self {
+        let mut runner = Self::new();
+        runner.hydrate_from_cooked(cooked);
+        runner
+    }
+
+    /// Creates a data-driven runner from caller-supplied [`CampaignMissionDef`] definitions.
+    pub fn from_missions(missions: Vec<CampaignMissionDef>) -> Self {
+        let missions: Vec<CampaignMissionDef> = missions
+            .into_iter()
+            .map(CampaignMissionDef::sanitized)
+            .collect();
+        let active_mission_id = Self::pick_initial_tracked_id(&missions);
+        Self {
+            missions,
+            active_mission_id,
+            dialog_toasts: Vec::new(),
+            revision: 1,
+        }
+    }
+
+    fn pick_initial_tracked_id(missions: &[CampaignMissionDef]) -> Option<String> {
+        missions
+            .iter()
+            .find(|m| {
+                matches!(
+                    m.status,
+                    CampaignMissionStatus::Active | CampaignMissionStatus::ReadyToTurnIn
+                )
+            })
+            .or_else(|| {
+                missions
+                    .iter()
+                    .find(|m| m.is_plot && m.status == CampaignMissionStatus::Available)
+            })
+            .or_else(|| {
+                missions
+                    .iter()
+                    .find(|m| m.status == CampaignMissionStatus::Available)
+            })
+            .map(|m| m.id.clone())
+    }
+
+    /// Hydrates localized titles, summaries, levels, XP, credits, and objective labels for every
+    /// mission with a `package_object_path` from the player's installed `CookedPCConsole` folder
+    /// using [`PackageStore`] and [`ow_assets::mission_log`].
+    ///
+    /// Gracefully skips absent directories or missing packages, retaining clean own-words
+    /// `UNVERIFIED` fallback labels when game data is unavailable. Returns the number of missions
+    /// hydrated.
+    pub fn hydrate_from_cooked(&mut self, cooked: &Path) -> usize {
+        if !cooked.is_dir() {
+            return 0;
+        }
+        let mut store = PackageStore::open(cooked.to_path_buf()).ok();
+        let mut hydrated_count = 0usize;
+
+        for mission in &mut self.missions {
+            let Some(obj_path) = mission.package_object_path.clone() else {
+                continue;
+            };
+            let mut extracted: Option<ExtractedMissionDef> = None;
+
+            // Fast cached PackageStore path (avoids re-parsing Startup.upk per mission).
+            if let Some(ref mut pkg_store) = store {
+                let mut candidate_stems: Vec<String> = Vec::new();
+                for stem in &mission.source_packages {
+                    if !stem.trim().is_empty()
+                        && !candidate_stems
+                            .iter()
+                            .any(|s| s.eq_ignore_ascii_case(stem))
+                    {
+                        candidate_stems.push(stem.clone());
+                    }
+                }
+                for default_stem in ["Startup", "Sanctuary_P"] {
+                    if !candidate_stems
+                        .iter()
+                        .any(|s| s.eq_ignore_ascii_case(default_stem))
+                    {
+                        candidate_stems.push(default_stem.to_string());
+                    }
+                }
+                for map_stem in [&mission.giver_map, &mission.turn_in_map] {
+                    if !map_stem.trim().is_empty()
+                        && !candidate_stems
+                            .iter()
+                            .any(|s| s.eq_ignore_ascii_case(map_stem))
+                    {
+                        candidate_stems.push(map_stem.clone());
+                    }
+                }
+
+                for stem in &candidate_stems {
+                    let Ok(pkg_name) = PackageName::parse(stem) else {
+                        continue;
+                    };
+                    let Ok(pkg_id) = pkg_store.load(&pkg_name) else {
+                        continue;
+                    };
+                    let pkg = pkg_store.get(pkg_id);
+                    if let Ok(Some(def)) = extract_mission_definition_from_package(pkg, &obj_path) {
+                        extracted = Some(def);
+                        break;
+                    }
+                }
+            }
+
+            // Fall back to `extract_mission_definition` when not found above OR when `.int`
+            // `<Strings:...>` / `<StringAliasMap:...>` localization tokens need expansion.
+            if extracted.is_none() || extracted.as_ref().is_some_and(extracted_needs_int_expansion)
+            {
+                if let Ok(Some(expanded)) = extract_mission_definition(cooked, &obj_path) {
+                    extracted = Some(expanded);
+                }
+            }
+
+            if let Some(def) = extracted {
+                mission.apply_extracted_definition(&def);
+                hydrated_count += 1;
+            }
+        }
+
+        if hydrated_count > 0 {
+            self.bump_revision();
+        }
+        hydrated_count
+    }
+
+    /// Monotonically increasing revision counter bumped on every state mutation.
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// All mission definitions managed by this runner in deterministic order.
+    pub fn missions(&self) -> &[CampaignMissionDef] {
+        &self.missions
+    }
+
+    /// Looks up a mission by ID (case-insensitive).
+    pub fn mission(&self, mission_id: &str) -> Option<&CampaignMissionDef> {
+        let needle = mission_id.trim();
+        self.missions
+            .iter()
+            .find(|m| m.id.eq_ignore_ascii_case(needle))
+    }
+
+    /// Looks up a mutable mission by ID (case-insensitive).
+    pub fn mission_mut(&mut self, mission_id: &str) -> Option<&mut CampaignMissionDef> {
+        let needle = mission_id.trim();
+        self.missions
+            .iter_mut()
+            .find(|m| m.id.eq_ignore_ascii_case(needle))
+    }
+
+    /// ID of the currently tracked HUD/waypoint mission, if any.
+    pub fn active_mission_id(&self) -> Option<&str> {
+        self.active_mission_id.as_deref()
+    }
+
+    /// Selects a non-`Locked`, non-`Completed` mission as the active tracked HUD mission.
+    pub fn set_active_mission(&mut self, mission_id: &str) -> bool {
+        let needle = mission_id.trim();
+        let Some(found) = self.missions.iter().find(|m| {
+            m.id.eq_ignore_ascii_case(needle)
+                && matches!(
+                    m.status,
+                    CampaignMissionStatus::Available
+                        | CampaignMissionStatus::Active
+                        | CampaignMissionStatus::ReadyToTurnIn
+                )
+        }) else {
+            return false;
+        };
+        let next_id = found.id.clone();
+        if self.active_mission_id.as_deref() != Some(next_id.as_str()) {
+            self.active_mission_id = Some(next_id);
+            self.bump_revision();
+        }
+        true
+    }
+
+    /// Drains buffered subtitle/dialog toasts emitted across recent mission transitions.
+    pub fn drain_dialog_toasts(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.dialog_toasts)
+    }
+
+    fn bump_revision(&mut self) {
+        self.revision = self.revision.saturating_add(1);
+    }
+
+    fn push_dialog_toast(&mut self, toast: String) {
+        if toast.is_empty() {
+            return;
+        }
+        if self.dialog_toasts.len() >= MAX_CAMPAIGN_DIALOG_TOASTS {
+            self.dialog_toasts.remove(0);
+        }
+        self.dialog_toasts.push(toast);
+    }
+
+    /// Accepts an [`CampaignMissionStatus::Available`] mission (`Available -> Active`), tracks it
+    /// on the HUD, and returns its accept subtitle/dialog toast.
+    ///
+    /// Returns `None` without mutating state if `mission_id` is unknown or not `Available`.
+    pub fn accept_mission(&mut self, mission_id: &str) -> Option<String> {
+        let needle = mission_id.trim();
+        let idx = self
+            .missions
+            .iter()
+            .position(|m| m.id.eq_ignore_ascii_case(needle))?;
+        if self.missions[idx].status != CampaignMissionStatus::Available {
+            return None;
+        }
+        for obj in &mut self.missions[idx].objectives {
+            obj.progress = 0;
+        }
+        self.missions[idx].status = if self.missions[idx].objectives.is_empty() {
+            CampaignMissionStatus::ReadyToTurnIn
+        } else {
+            CampaignMissionStatus::Active
+        };
+        let canonical_id = self.missions[idx].id.clone();
+        let title = self.missions[idx].title.clone();
+        let dialog = self.missions[idx].accept_dialog_toast.clone();
+        self.active_mission_id = Some(canonical_id);
+
+        let toast = if dialog.trim().is_empty() {
+            format!("Mission Accepted: {title}")
+        } else {
+            format!("Mission Accepted: {title} - {dialog}")
+        };
+        self.push_dialog_toast(toast.clone());
+        self.bump_revision();
+        Some(toast)
+    }
+
+    /// Internal sequential objective advancement across all [`CampaignMissionStatus::Active`]
+    /// missions. Only each active mission's **first incomplete objective** may advance, rejecting
+    /// out-of-order and duplicate/excess progress deterministically.
+    fn advance_active_objectives<F>(&mut self, mut try_advance: F) -> Vec<String>
+    where
+        F: FnMut(&CampaignObjective) -> Option<u32>,
+    {
+        let mut emitted = Vec::new();
+        let mut mutated = false;
+
+        for mission in &mut self.missions {
+            if mission.status != CampaignMissionStatus::Active {
+                continue;
+            }
+            let Some(obj_idx) = mission.objectives.iter().position(|o| !o.is_complete()) else {
+                continue;
+            };
+            let delta = {
+                let obj = &mission.objectives[obj_idx];
+                match try_advance(obj) {
+                    Some(d) if d > 0 => d,
+                    _ => continue,
+                }
+            };
+            let req = mission.objectives[obj_idx].required();
+            let before = mission.objectives[obj_idx].progress;
+            if before >= req {
+                continue;
+            }
+            let after = before.saturating_add(delta).min(req);
+            if after == before {
+                continue;
+            }
+            mission.objectives[obj_idx].progress = after;
+            mutated = true;
+
+            let obj_line = mission.objectives[obj_idx].tracker_line();
+            let progress_toast = if after >= req {
+                format!("Objective Complete: {obj_line}")
+            } else {
+                format!("Objective Updated: {obj_line}")
+            };
+            emitted.push(progress_toast);
+
+            if mission.all_objectives_complete() {
+                mission.status = CampaignMissionStatus::ReadyToTurnIn;
+                let ready_toast = if mission.ready_dialog_toast.trim().is_empty() {
+                    format!(
+                        "Mission Ready to Turn In: {} ({})",
+                        mission.title, mission.turn_in_npc
+                    )
+                } else {
+                    format!(
+                        "Mission Ready to Turn In: {} - {}",
+                        mission.title, mission.ready_dialog_toast
+                    )
+                };
+                emitted.push(ready_toast);
+            }
+        }
+
+        if mutated {
+            for toast in &emitted {
+                self.push_dialog_toast(toast.clone());
+            }
+            self.bump_revision();
+        }
+        emitted
+    }
+
+    /// Credits one enemy kill matching `target_tag` on `current_map` against active sequential
+    /// [`CampaignObjectiveKind::Kill`] objectives, returning emitted subtitle/progress toasts.
+    pub fn record_kill(&mut self, target_tag: &str, current_map: &str) -> Vec<String> {
+        if target_tag.trim().is_empty() {
+            return Vec::new();
+        }
+        self.advance_active_objectives(|obj| match &obj.kind {
+            CampaignObjectiveKind::Kill {
+                target_tag: expected,
+                ..
+            } if campaign_map_matches(&obj.map_name, current_map)
+                && campaign_tag_matches(expected, target_tag) =>
+            {
+                Some(1)
+            }
+            _ => None,
+        })
+    }
+
+    /// Credits `count` collected items matching `item_tag` on `current_map` against active
+    /// sequential [`CampaignObjectiveKind::Collect`] objectives, returning emitted toasts.
+    pub fn record_collect(
+        &mut self,
+        item_tag: &str,
+        count: u32,
+        current_map: &str,
+    ) -> Vec<String> {
+        if item_tag.trim().is_empty() || count == 0 {
+            return Vec::new();
+        }
+        self.advance_active_objectives(|obj| match &obj.kind {
+            CampaignObjectiveKind::Collect {
+                item_tag: expected, ..
+            } if campaign_map_matches(&obj.map_name, current_map)
+                && campaign_tag_matches(expected, item_tag) =>
+            {
+                Some(count)
+            }
+            _ => None,
+        })
+    }
+
+    /// Credits one world interaction matching `target_tag` on `current_map` against active
+    /// sequential [`CampaignObjectiveKind::Interact`] (or matching [`CampaignObjectiveKind::TalkToNpc`])
+    /// objectives, returning emitted toasts.
+    pub fn record_interact(&mut self, target_tag: &str, current_map: &str) -> Vec<String> {
+        if target_tag.trim().is_empty() {
+            return Vec::new();
+        }
+        self.advance_active_objectives(|obj| match &obj.kind {
+            CampaignObjectiveKind::Interact {
+                target_tag: expected,
+                ..
+            } if campaign_map_matches(&obj.map_name, current_map)
+                && campaign_tag_matches(expected, target_tag) =>
+            {
+                Some(1)
+            }
+            CampaignObjectiveKind::TalkToNpc { npc_name }
+                if campaign_map_matches(&obj.map_name, current_map)
+                    && campaign_tag_matches(npc_name, target_tag) =>
+            {
+                Some(1)
+            }
+            _ => None,
+        })
+    }
+
+    /// Credits speaking with `npc_name` on `current_map` against active sequential
+    /// [`CampaignObjectiveKind::TalkToNpc`] objectives, returning emitted toasts.
+    pub fn record_talk_to_npc(&mut self, npc_name: &str, current_map: &str) -> Vec<String> {
+        if npc_name.trim().is_empty() {
+            return Vec::new();
+        }
+        self.advance_active_objectives(|obj| match &obj.kind {
+            CampaignObjectiveKind::TalkToNpc { npc_name: expected }
+                if campaign_map_matches(&obj.map_name, current_map)
+                    && campaign_tag_matches(expected, npc_name) =>
+            {
+                Some(1)
+            }
+            _ => None,
+        })
+    }
+
+    /// Credits arriving on `map_name` against active sequential
+    /// [`CampaignObjectiveKind::TravelToMap`] objectives, returning emitted toasts.
+    pub fn record_map_arrival(&mut self, map_name: &str) -> Vec<String> {
+        if map_name.trim().is_empty() {
+            return Vec::new();
+        }
+        self.advance_active_objectives(|obj| match &obj.kind {
+            CampaignObjectiveKind::TravelToMap {
+                map_name: destination,
+            } if campaign_map_matches(destination, map_name) => Some(1),
+            _ => None,
+        })
+    }
+
+    fn all_prerequisites_completed(&self, prereqs: &[String]) -> bool {
+        prereqs.iter().all(|req_id| {
+            self.missions.iter().any(|m| {
+                m.id.eq_ignore_ascii_case(req_id) && m.status == CampaignMissionStatus::Completed
+            })
+        })
+    }
+
+    /// Turns in a [`CampaignMissionStatus::ReadyToTurnIn`] mission (`ReadyToTurnIn -> Completed`),
+    /// unlocks any dependent next missions in the chain, automatically advances the tracked HUD
+    /// mission, emits a turn-in subtitle toast, and returns the [`MissionRewardPayout`].
+    ///
+    /// Returns `None` without mutating state if `mission_id` is unknown or not `ReadyToTurnIn`.
+    pub fn turn_in_mission(&mut self, mission_id: &str) -> Option<MissionRewardPayout> {
+        let needle = mission_id.trim();
+        let idx = self
+            .missions
+            .iter()
+            .position(|m| m.id.eq_ignore_ascii_case(needle))?;
+        if self.missions[idx].status != CampaignMissionStatus::ReadyToTurnIn {
+            return None;
+        }
+
+        self.missions[idx].status = CampaignMissionStatus::Completed;
+        for obj in &mut self.missions[idx].objectives {
+            obj.progress = obj.required();
+        }
+
+        let canonical_id = self.missions[idx].id.clone();
+        let mission_title = self.missions[idx].title.clone();
+        let xp = self.missions[idx].reward_xp;
+        let money = self.missions[idx].reward_money;
+        let eridium = self.missions[idx].reward_eridium;
+        let reward_weapon_query = self.missions[idx].reward_weapon_query.clone();
+        let explicit_next = self.missions[idx].next_mission_ids.clone();
+        let turn_in_dialog = self.missions[idx].turn_in_dialog_toast.clone();
+
+        // Determine which locked missions now have all prerequisites satisfied or are explicitly chained.
+        let mut to_unlock = Vec::new();
+        for (i, candidate) in self.missions.iter().enumerate() {
+            if candidate.status != CampaignMissionStatus::Locked {
+                continue;
+            }
+            let explicitly_chained = explicit_next
+                .iter()
+                .any(|next_id| next_id.eq_ignore_ascii_case(&candidate.id));
+            let prereqs_met = if candidate.prerequisite_ids.is_empty() {
+                explicitly_chained
+            } else {
+                self.all_prerequisites_completed(&candidate.prerequisite_ids)
+            };
+            if prereqs_met {
+                to_unlock.push(i);
+            }
+        }
+
+        let mut unlocked_missions = Vec::with_capacity(to_unlock.len());
+        for i in to_unlock {
+            self.missions[i].status = CampaignMissionStatus::Available;
+            unlocked_missions.push(self.missions[i].id.clone());
+        }
+
+        // Automatically advance the active tracked mission if the turned-in mission was tracked.
+        let was_tracked = self
+            .active_mission_id
+            .as_deref()
+            .is_none_or(|id| id.eq_ignore_ascii_case(&canonical_id));
+        if was_tracked {
+            self.active_mission_id = unlocked_missions
+                .first()
+                .cloned()
+                .or_else(|| Self::pick_initial_tracked_id(&self.missions));
+        }
+
+        let mut payout_toast = format!("Mission Complete: {mission_title} (+{xp} XP");
+        if money > 0 {
+            payout_toast.push_str(&format!(", +${money}"));
+        }
+        if eridium > 0 {
+            payout_toast.push_str(&format!(", +{eridium} Eridium"));
+        }
+        payout_toast.push(')');
+        if !turn_in_dialog.trim().is_empty() {
+            payout_toast.push_str(" - ");
+            payout_toast.push_str(turn_in_dialog.trim());
+        }
+        self.push_dialog_toast(payout_toast);
+        self.bump_revision();
+
+        Some(MissionRewardPayout {
+            mission_id: canonical_id,
+            mission_title,
+            xp,
+            money,
+            eridium,
+            reward_weapon_query,
+            unlocked_missions,
+        })
+    }
+
+    fn mission_waypoint_for_map(
+        mission: &CampaignMissionDef,
+        map_name: &str,
+    ) -> Option<([f64; 3], String)> {
+        match mission.status {
+            CampaignMissionStatus::Active => {
+                let obj = mission.active_objective()?;
+                if !campaign_map_matches(&obj.map_name, map_name) {
+                    return None;
+                }
+                let wp = obj.waypoint_uu?;
+                if all_finite_v3(wp) {
+                    Some((wp, obj.label.clone()))
+                } else {
+                    None
+                }
+            }
+            CampaignMissionStatus::ReadyToTurnIn => {
+                if !campaign_map_matches(&mission.turn_in_map, map_name) {
+                    return None;
+                }
+                if all_finite_v3(mission.turn_in_location_uu) {
+                    Some((
+                        mission.turn_in_location_uu,
+                        format!("Turn In: {}", mission.turn_in_npc),
+                    ))
+                } else {
+                    None
+                }
+            }
+            CampaignMissionStatus::Locked
+            | CampaignMissionStatus::Available
+            | CampaignMissionStatus::Completed => None,
+        }
+    }
+
+    fn active_waypoint_with_status_for_map(
+        &self,
+        map_name: &str,
+    ) -> Option<([f64; 3], String, CampaignMissionStatus)> {
+        if map_name.trim().is_empty() {
+            return None;
+        }
+        if let Some(tracked_id) = self.active_mission_id.as_deref()
+            && let Some(tracked) = self.mission(tracked_id)
+            && matches!(
+                tracked.status,
+                CampaignMissionStatus::Active | CampaignMissionStatus::ReadyToTurnIn
+            )
+        {
+            return Self::mission_waypoint_for_map(tracked, map_name)
+                .map(|(pos, label)| (pos, label, tracked.status));
+        }
+        self.missions.iter().find_map(|m| {
+            Self::mission_waypoint_for_map(m, map_name)
+                .map(|(pos, label)| (pos, label, m.status))
+        })
+    }
+
+    /// Returns the active HUD/minimap objective waypoint diamond `(location_uu, label)` for
+    /// `map_name`, scoped to the tracked active/turn-in mission (or the first active/turn-in
+    /// mission on `map_name` when no active mission is explicitly tracked).
+    pub fn active_waypoint_for_map(&self, map_name: &str) -> Option<([f64; 3], String)> {
+        self.active_waypoint_with_status_for_map(map_name)
+            .map(|(pos, label, _)| (pos, label))
+    }
+
+    /// Returns all world-space NPC `!` (`Available`) and `?` (`ReadyToTurnIn`) markers for
+    /// `map_name` in deterministic mission order.
+    pub fn npc_markers_for_map(&self, map_name: &str) -> Vec<NpcWorldMarker> {
+        if map_name.trim().is_empty() {
+            return Vec::new();
+        }
+        let mut markers = Vec::new();
+        for mission in &self.missions {
+            match mission.status {
+                CampaignMissionStatus::Available => {
+                    if campaign_map_matches(&mission.giver_map, map_name)
+                        && all_finite_v3(mission.giver_location_uu)
+                    {
+                        markers.push(NpcWorldMarker {
+                            mission_id: mission.id.clone(),
+                            npc_name: mission.giver_npc.clone(),
+                            location_uu: mission.giver_location_uu,
+                            map_name: mission.giver_map.clone(),
+                            kind: NpcMarkerKind::AvailableExclamation,
+                        });
+                    }
+                }
+                CampaignMissionStatus::ReadyToTurnIn => {
+                    if campaign_map_matches(&mission.turn_in_map, map_name)
+                        && all_finite_v3(mission.turn_in_location_uu)
+                    {
+                        markers.push(NpcWorldMarker {
+                            mission_id: mission.id.clone(),
+                            npc_name: mission.turn_in_npc.clone(),
+                            location_uu: mission.turn_in_location_uu,
+                            map_name: mission.turn_in_map.clone(),
+                            kind: NpcMarkerKind::TurnInQuestion,
+                        });
+                    }
+                }
+                CampaignMissionStatus::Locked
+                | CampaignMissionStatus::Active
+                | CampaignMissionStatus::Completed => {}
+            }
+        }
+        markers
+    }
+
+    /// Projects [`Self::npc_markers_for_map`] and [`Self::active_waypoint_for_map`] into
+    /// [`MapLandmark`] entries for `Bl2MapDriver` / `MapTabView`.
+    pub fn map_landmarks_for_map(&self, map_name: &str) -> Vec<MapLandmark> {
+        let mut landmarks: Vec<MapLandmark> = self
+            .npc_markers_for_map(map_name)
+            .into_iter()
+            .map(|marker| MapLandmarkView {
+                label: marker.npc_name,
+                kind: marker.kind.landmark_kind().to_string(),
+                position: v3_to_f32(marker.location_uu),
+            })
+            .collect();
+        if let Some((pos, label, status)) = self.active_waypoint_with_status_for_map(map_name)
+            && status == CampaignMissionStatus::Active
+        {
+            landmarks.push(MapLandmarkView {
+                label,
+                kind: "objective".to_string(),
+                position: v3_to_f32(pos),
+            });
+        }
+        landmarks
+    }
+
+    /// Returns `(mission_title, objective_progress_lines)` for the HUD mission tracker (e.g.
+    /// `("Outpost Cleanup", vec!["Clear outpost raiders [2/4]", "Restore settlement power [0/1]"])`).
+    pub fn hud_tracker_lines(&self) -> (String, Vec<String>) {
+        let tracked = self
+            .active_mission_id
+            .as_deref()
+            .and_then(|id| self.mission(id))
+            .filter(|m| {
+                matches!(
+                    m.status,
+                    CampaignMissionStatus::Available
+                        | CampaignMissionStatus::Active
+                        | CampaignMissionStatus::ReadyToTurnIn
+                )
+            })
+            .or_else(|| {
+                self.missions.iter().find(|m| {
+                    matches!(
+                        m.status,
+                        CampaignMissionStatus::Active
+                            | CampaignMissionStatus::ReadyToTurnIn
+                            | CampaignMissionStatus::Available
+                    )
+                })
+            });
+
+        let Some(mission) = tracked else {
+            return (String::new(), Vec::new());
+        };
+
+        match mission.status {
+            CampaignMissionStatus::Available => (
+                mission.title.clone(),
+                vec![format!("Accept mission from {}", mission.giver_npc)],
+            ),
+            CampaignMissionStatus::Active => (
+                mission.title.clone(),
+                mission
+                    .objectives
+                    .iter()
+                    .map(CampaignObjective::tracker_line)
+                    .collect(),
+            ),
+            CampaignMissionStatus::ReadyToTurnIn => {
+                let mut lines: Vec<String> = mission
+                    .objectives
+                    .iter()
+                    .map(CampaignObjective::tracker_line)
+                    .collect();
+                lines.push(format!("Turn in to {}", mission.turn_in_npc));
+                (mission.title.clone(), lines)
+            }
+            CampaignMissionStatus::Locked | CampaignMissionStatus::Completed => {
+                (String::new(), Vec::new())
+            }
+        }
+    }
+
+    /// Builds a [`MissionTrackerState`] snapshot for `Bl2HudDriver` from the currently tracked
+    /// mission while it is [`CampaignMissionStatus::Active`] or
+    /// [`CampaignMissionStatus::ReadyToTurnIn`].
+    pub fn to_hud_tracker(&self) -> Option<MissionTrackerState> {
+        let mission = self
+            .active_mission_id
+            .as_deref()
+            .and_then(|id| self.mission(id))?;
+        match mission.status {
+            CampaignMissionStatus::Active => {
+                let lines = mission
+                    .objectives
+                    .iter()
+                    .map(|obj| MissionTrackerLine::new(obj.tracker_line(), obj.is_complete(), false))
+                    .collect();
+                Some(MissionTrackerState::new(mission.title.clone(), lines))
+            }
+            CampaignMissionStatus::ReadyToTurnIn => {
+                let lines = mission
+                    .objectives
+                    .iter()
+                    .map(|obj| MissionTrackerLine::new(obj.tracker_line(), true, false))
+                    .collect();
+                let mut state = MissionTrackerState::new(mission.title.clone(), lines);
+                state.turn_in = true;
+                Some(state)
+            }
+            CampaignMissionStatus::Locked
+            | CampaignMissionStatus::Available
+            | CampaignMissionStatus::Completed => None,
+        }
+    }
+
+    /// Exports completed mission IDs in deterministic definition order for save-slot persistence.
+    pub fn export_completed_ids(&self) -> Vec<String> {
+        self.missions
+            .iter()
+            .filter(|m| m.status == CampaignMissionStatus::Completed)
+            .map(|m| m.id.clone())
+            .collect()
+    }
+
+    /// Restores campaign completion state from a saved list of completed mission IDs, unlocking
+    /// every mission whose prerequisites are satisfied and selecting the next tracked mission.
+    pub fn import_completed_ids(&mut self, ids: &[String]) {
+        let completed_set: BTreeSet<String> = ids
+            .iter()
+            .map(|id| id.trim().to_ascii_lowercase())
+            .filter(|id| !id.is_empty())
+            .collect();
+
+        for mission in &mut self.missions {
+            if completed_set.contains(&mission.id.to_ascii_lowercase()) {
+                mission.status = CampaignMissionStatus::Completed;
+                for obj in &mut mission.objectives {
+                    obj.progress = obj.required();
+                }
+            } else {
+                mission.status = CampaignMissionStatus::Locked;
+                for obj in &mut mission.objectives {
+                    obj.progress = 0;
+                }
+            }
+        }
+
+        let mut unlock_indices = Vec::new();
+        for (idx, mission) in self.missions.iter().enumerate() {
+            if mission.status == CampaignMissionStatus::Completed {
+                continue;
+            }
+            let unlocked = mission.prerequisite_ids.is_empty()
+                || self.all_prerequisites_completed(&mission.prerequisite_ids);
+            if unlocked {
+                unlock_indices.push(idx);
+            }
+        }
+        for idx in unlock_indices {
+            self.missions[idx].status = CampaignMissionStatus::Available;
+        }
+
+        self.active_mission_id = Self::pick_initial_tracked_id(&self.missions);
+        self.dialog_toasts.clear();
+        self.bump_revision();
+    }
+}
+
 // ------------------------------------------------------------------------------------------------ Unit tests
 
 #[cfg(test)]
@@ -7015,5 +8442,524 @@ mod tests {
         let summary = report.format_summary();
         assert!(summary.contains("14/14 PASS"));
         assert!(summary.contains("L14 save_and_fast_travel_ready"));
+    }
+
+    #[test]
+    fn campaign_opening_chain_full_progression_markers_waypoints_rejection_and_payouts() {
+        let mut runner = CampaignMissionRunner::new();
+
+        // Initial campaign state: my_first_gun & rock_paper_genocide_fire Available; rest Locked.
+        assert_eq!(
+            runner.mission("my_first_gun").unwrap().status,
+            CampaignMissionStatus::Available
+        );
+        assert_eq!(
+            runner.mission("blindsided").unwrap().status,
+            CampaignMissionStatus::Locked
+        );
+        assert_eq!(
+            runner.mission("cleaning_up_the_berg").unwrap().status,
+            CampaignMissionStatus::Locked
+        );
+        assert_eq!(
+            runner.mission("best_minion_ever").unwrap().status,
+            CampaignMissionStatus::Locked
+        );
+        assert_eq!(
+            runner.mission("rock_paper_genocide_fire").unwrap().status,
+            CampaignMissionStatus::Available
+        );
+        assert_eq!(runner.active_mission_id(), Some("my_first_gun"));
+
+        // Locked / unaccepted missions reject accept, kills, and turn-ins.
+        assert!(runner.accept_mission("blindsided").is_none());
+        assert!(runner.accept_mission("unknown_mission").is_none());
+        assert!(runner.turn_in_mission("my_first_gun").is_none());
+        assert!(runner.record_kill("knuckle_dragger", "Glacial_P").is_empty());
+        assert!(runner.record_kill("bandit", "SouthernShelf_P").is_empty());
+
+        // Before accept: Claptrap has `!` on Glacial_P; no active objective waypoint diamond yet.
+        let glacial_markers0 = runner.npc_markers_for_map("Glacial_P");
+        assert_eq!(glacial_markers0.len(), 1);
+        assert_eq!(glacial_markers0[0].mission_id, "my_first_gun");
+        assert_eq!(glacial_markers0[0].npc_name, "Claptrap");
+        assert_eq!(glacial_markers0[0].kind, NpcMarkerKind::AvailableExclamation);
+        assert_eq!(glacial_markers0[0].kind.symbol(), "!");
+        assert!(runner.active_waypoint_for_map("Glacial_P").is_none());
+
+        // --- Mission 1: my_first_gun ---
+        let accept1 = runner
+            .accept_mission("my_first_gun")
+            .expect("accept my_first_gun");
+        assert!(accept1.contains("Mission Accepted:"));
+        assert_eq!(
+            runner.mission("my_first_gun").unwrap().status,
+            CampaignMissionStatus::Active
+        );
+        // Accepting twice is rejected.
+        assert!(runner.accept_mission("my_first_gun").is_none());
+        // `!` disappears while Active, and waypoint diamond points to Obj 1 (cabinet).
+        assert!(runner.npc_markers_for_map("Glacial_P").is_empty());
+        let (wp1, lbl1) = runner
+            .active_waypoint_for_map("Glacial_P")
+            .expect("cabinet waypoint");
+        assert_eq!(wp1, [360.0, 120.0, 120.0]);
+        assert!(!lbl1.is_empty());
+        assert!(runner.active_waypoint_for_map("SouthernShelf_P").is_none());
+
+        // Out-of-order kill / collect and wrong-map interact must be rejected.
+        assert!(runner.record_kill("knuckle_dragger", "Glacial_P").is_empty());
+        assert!(runner.record_collect("starter_pistol", 1, "Glacial_P").is_empty());
+        assert!(runner.record_interact("claptrap_cabinet", "Sanctuary_P").is_empty());
+        assert_eq!(runner.mission("my_first_gun").unwrap().objectives[2].progress, 0);
+
+        // Obj 1: Interact cabinet -> waypoint switches to Obj 2 (starter pistol).
+        let t_cab = runner.record_interact("claptrap_cabinet", "Glacial_P");
+        assert_eq!(t_cab.len(), 1);
+        assert!(t_cab[0].contains("[1/1]"));
+        assert!(runner.record_interact("claptrap_cabinet", "Glacial_P").is_empty());
+        let (wp2, _) = runner
+            .active_waypoint_for_map("Glacial_P")
+            .expect("pistol waypoint");
+        assert_eq!(wp2, [380.0, 120.0, 120.0]);
+
+        // Obj 2: Collect starter pistol (zero count rejected; valid count advances to Obj 3).
+        assert!(runner.record_collect("starter_pistol", 0, "Glacial_P").is_empty());
+        let t_pistol = runner.record_collect("starter_pistol", 1, "Glacial_P");
+        assert_eq!(t_pistol.len(), 1);
+        let (wp3, _) = runner
+            .active_waypoint_for_map("Glacial_P")
+            .expect("boss waypoint");
+        assert_eq!(wp3, [1450.0, -240.0, 140.0]);
+        assert!(runner.turn_in_mission("my_first_gun").is_none());
+
+        // Obj 3: Kill Knuckle Dragger -> ReadyToTurnIn, `?` appears on Claptrap, waypoint moves to turn-in.
+        let t_boss = runner.record_kill("knuckle_dragger", "Glacial_P");
+        assert_eq!(t_boss.len(), 2); // objective complete + ready to turn in dialog toast
+        assert_eq!(
+            runner.mission("my_first_gun").unwrap().status,
+            CampaignMissionStatus::ReadyToTurnIn
+        );
+        // Duplicate kill after ReadyToTurnIn is rejected.
+        assert!(runner.record_kill("knuckle_dragger", "Glacial_P").is_empty());
+        let glacial_turnin = runner.npc_markers_for_map("Glacial_P");
+        assert_eq!(glacial_turnin.len(), 1);
+        assert_eq!(glacial_turnin[0].mission_id, "my_first_gun");
+        assert_eq!(glacial_turnin[0].kind, NpcMarkerKind::TurnInQuestion);
+        assert_eq!(glacial_turnin[0].kind.symbol(), "?");
+        let (wp_turnin, turnin_lbl) = runner
+            .active_waypoint_for_map("Glacial_P")
+            .expect("turn-in waypoint");
+        assert_eq!(wp_turnin, [420.0, 180.0, 120.0]);
+        assert!(turnin_lbl.contains("Claptrap"));
+
+        // Turn in Mission 1 -> payout + unlocks blindsided + auto-tracks blindsided + `?` -> `!`.
+        let payout1 = runner
+            .turn_in_mission("my_first_gun")
+            .expect("turn in my_first_gun");
+        assert_eq!(payout1.mission_id, "my_first_gun");
+        assert_eq!(payout1.xp, 150);
+        assert_eq!(payout1.money, 45);
+        assert_eq!(payout1.eridium, 0);
+        assert_eq!(payout1.reward_weapon_query.as_deref(), Some("Pistol"));
+        assert_eq!(payout1.unlocked_missions, vec!["blindsided".to_string()]);
+        assert_eq!(
+            runner.mission("my_first_gun").unwrap().status,
+            CampaignMissionStatus::Completed
+        );
+        assert_eq!(
+            runner.mission("blindsided").unwrap().status,
+            CampaignMissionStatus::Available
+        );
+        assert_eq!(runner.active_mission_id(), Some("blindsided"));
+        // Duplicate turn-in rejected.
+        assert!(runner.turn_in_mission("my_first_gun").is_none());
+        let glacial_next = runner.npc_markers_for_map("Glacial_P");
+        assert_eq!(glacial_next.len(), 1);
+        assert_eq!(glacial_next[0].mission_id, "blindsided");
+        assert_eq!(glacial_next[0].kind, NpcMarkerKind::AvailableExclamation);
+
+        // --- Mission 2: blindsided ---
+        assert!(runner.accept_mission("blindsided").is_some());
+        assert_eq!(
+            runner.active_waypoint_for_map("Glacial_P").unwrap().0,
+            [2200.0, 0.0, 140.0]
+        );
+        assert!(runner.active_waypoint_for_map("SouthernShelf_P").is_none());
+        // Out-of-order talk before map arrival rejected; wrong map arrival rejected.
+        assert!(
+            runner
+                .record_talk_to_npc("Sir Hammerlock", "SouthernShelf_P")
+                .is_empty()
+        );
+        assert!(runner.record_map_arrival("Sanctuary_P").is_empty());
+
+        // Arrive at SouthernShelf_P -> waypoint switches across maps to Sir Hammerlock.
+        let t_arr = runner.record_map_arrival("SouthernShelf_P");
+        assert_eq!(t_arr.len(), 1);
+        assert!(runner.active_waypoint_for_map("Glacial_P").is_none());
+        assert_eq!(
+            runner.active_waypoint_for_map("SouthernShelf_P").unwrap().0,
+            [640.0, -320.0, 150.0]
+        );
+
+        // Speak with Sir Hammerlock via record_interact -> ReadyToTurnIn.
+        let t_talk = runner.record_interact("Sir Hammerlock", "SouthernShelf_P");
+        assert_eq!(t_talk.len(), 2);
+        assert_eq!(
+            runner.mission("blindsided").unwrap().status,
+            CampaignMissionStatus::ReadyToTurnIn
+        );
+        let shelf_q = runner.npc_markers_for_map("SouthernShelf_P");
+        assert_eq!(shelf_q.len(), 1);
+        assert_eq!(shelf_q[0].npc_name, "Sir Hammerlock");
+        assert_eq!(shelf_q[0].kind, NpcMarkerKind::TurnInQuestion);
+
+        let payout2 = runner
+            .turn_in_mission("blindsided")
+            .expect("turn in blindsided");
+        assert_eq!(payout2.xp, 220);
+        assert_eq!(payout2.money, 65);
+        assert_eq!(payout2.unlocked_missions, vec!["cleaning_up_the_berg".to_string()]);
+        assert_eq!(runner.active_mission_id(), Some("cleaning_up_the_berg"));
+
+        // --- Mission 3: cleaning_up_the_berg ---
+        assert!(runner.accept_mission("cleaning_up_the_berg").is_some());
+        // Out-of-order power switch before kills rejected.
+        assert!(
+            runner
+                .record_interact("town_power_switch", "SouthernShelf_P")
+                .is_empty()
+        );
+        // Wrong-tag and wrong-map kills rejected.
+        assert!(runner.record_kill("bullymong", "SouthernShelf_P").is_empty());
+        assert!(runner.record_kill("bandit", "Glacial_P").is_empty());
+
+        assert_eq!(runner.record_kill("bandit", "SouthernShelf_P").len(), 1);
+        assert_eq!(runner.record_kill("BANDIT", "SouthernShelf_P").len(), 1);
+        let (hud_title, hud_lines) = runner.hud_tracker_lines();
+        assert_eq!(hud_title, runner.mission("cleaning_up_the_berg").unwrap().title);
+        assert!(hud_lines[0].contains("[2/4]"), "got lines: {:?}", hud_lines);
+        assert!(hud_lines[1].contains("[0/1]"));
+
+        assert_eq!(runner.record_kill("bandit", "SouthernShelf_P").len(), 1);
+        assert_eq!(runner.record_kill("bandit", "SouthernShelf_P").len(), 1);
+        // Duplicate/excess 5th bandit kill rejected without overflowing progress!
+        assert!(runner.record_kill("bandit", "SouthernShelf_P").is_empty());
+        assert_eq!(
+            runner.mission("cleaning_up_the_berg").unwrap().objectives[0].progress,
+            4
+        );
+        // Waypoint switches to power switch.
+        assert_eq!(
+            runner.active_waypoint_for_map("SouthernShelf_P").unwrap().0,
+            [1920.0, 510.0, 180.0]
+        );
+
+        let t_pwr = runner.record_interact("town_power_switch", "SouthernShelf_P");
+        assert_eq!(t_pwr.len(), 2);
+        let payout3 = runner
+            .turn_in_mission("cleaning_up_the_berg")
+            .expect("turn in cleaning_up_the_berg");
+        assert_eq!(payout3.xp, 360);
+        assert_eq!(payout3.money, 110);
+        assert_eq!(payout3.eridium, 1);
+        assert_eq!(payout3.reward_weapon_query.as_deref(), Some("Shotgun"));
+        assert_eq!(payout3.unlocked_missions, vec!["best_minion_ever".to_string()]);
+        assert_eq!(runner.active_mission_id(), Some("best_minion_ever"));
+
+        // --- Mission 4: best_minion_ever ---
+        let shelf_m4 = runner.npc_markers_for_map("SouthernShelf_P");
+        assert_eq!(shelf_m4.len(), 1);
+        assert_eq!(shelf_m4[0].mission_id, "best_minion_ever");
+        assert_eq!(shelf_m4[0].kind, NpcMarkerKind::AvailableExclamation);
+
+        assert!(runner.accept_mission("best_minion_ever").is_some());
+        // Out-of-order boss kill before cannon breach rejected!
+        assert!(
+            runner
+                .record_kill("captain_flynt", "SouthernShelf_P")
+                .is_empty()
+        );
+        assert_eq!(
+            runner.active_waypoint_for_map("SouthernShelf_P").unwrap().0,
+            [3100.0, 820.0, 220.0]
+        );
+        assert_eq!(
+            runner
+                .record_interact("shipyard_cannon", "SouthernShelf_P")
+                .len(),
+            1
+        );
+        assert_eq!(
+            runner.active_waypoint_for_map("SouthernShelf_P").unwrap().0,
+            [4450.0, 1140.0, 320.0]
+        );
+        assert_eq!(
+            runner.record_kill("captain_flynt", "SouthernShelf_P").len(),
+            2
+        );
+        assert_eq!(
+            runner.active_waypoint_for_map("SouthernShelf_P").unwrap().0,
+            [4800.0, 1200.0, 320.0]
+        );
+
+        let payout4 = runner
+            .turn_in_mission("best_minion_ever")
+            .expect("turn in best_minion_ever");
+        assert_eq!(payout4.xp, 640);
+        assert_eq!(payout4.money, 240);
+        assert_eq!(payout4.eridium, 2);
+        assert_eq!(payout4.reward_weapon_query.as_deref(), Some("SMG"));
+        assert!(payout4.unlocked_missions.is_empty());
+
+        assert_eq!(
+            runner.export_completed_ids(),
+            vec![
+                "my_first_gun".to_string(),
+                "blindsided".to_string(),
+                "cleaning_up_the_berg".to_string(),
+                "best_minion_ever".to_string(),
+            ]
+        );
+        // Buffered dialog/subtitle toasts were emitted throughout the chain.
+        assert!(!runner.drain_dialog_toasts().is_empty());
+        assert!(runner.drain_dialog_toasts().is_empty());
+    }
+
+    #[test]
+    fn campaign_runner_sanctuary_fire_mission_coexists_with_campaign_chain() {
+        let mut runner = CampaignMissionRunner::new();
+
+        // Marcus shows `!` in Sanctuary_P while Claptrap shows `!` in Glacial_P.
+        let sanc_markers = runner.npc_markers_for_map("Sanctuary_P");
+        assert_eq!(sanc_markers.len(), 1);
+        assert_eq!(sanc_markers[0].mission_id, "rock_paper_genocide_fire");
+        assert_eq!(sanc_markers[0].npc_name, "Marcus");
+        assert_eq!(sanc_markers[0].kind, NpcMarkerKind::AvailableExclamation);
+
+        assert!(runner.accept_mission("rock_paper_genocide_fire").is_some());
+        assert_eq!(runner.active_mission_id(), Some("rock_paper_genocide_fire"));
+        assert_eq!(
+            runner.active_waypoint_for_map("Sanctuary_P").unwrap().0,
+            DEFAULT_RANGE_CENTER
+        );
+        let hud = runner.to_hud_tracker().expect("active fire mission HUD");
+        assert!(!hud.turn_in);
+        assert_eq!(hud.lines.len(), 2);
+
+        let landmarks = runner.map_landmarks_for_map("Sanctuary_P");
+        assert_eq!(landmarks.len(), 1);
+        assert_eq!(landmarks[0].kind, "objective");
+
+        // Out-of-order range kill before entering range is rejected.
+        assert!(runner.record_kill("range_target", "Sanctuary_P").is_empty());
+        assert_eq!(
+            runner
+                .record_interact("sanctuary_firing_range", "Sanctuary_P")
+                .len(),
+            1
+        );
+        assert_eq!(
+            runner.record_kill("range_target", "Sanctuary_P").len(),
+            2
+        );
+        let hud_turnin = runner.to_hud_tracker().expect("turn-in HUD");
+        assert!(hud_turnin.turn_in);
+
+        let sanc_q = runner.npc_markers_for_map("Sanctuary_P");
+        assert_eq!(sanc_q.len(), 1);
+        assert_eq!(sanc_q[0].kind, NpcMarkerKind::TurnInQuestion);
+
+        let payout = runner
+            .turn_in_mission("rock_paper_genocide_fire")
+            .expect("turn in fire mission");
+        assert_eq!(payout.xp, 395);
+        assert_eq!(payout.reward_weapon_query.as_deref(), Some("Fire Pistol"));
+        // Opening campaign chain remains cleanly available and auto-tracked.
+        assert_eq!(
+            runner.mission("my_first_gun").unwrap().status,
+            CampaignMissionStatus::Available
+        );
+        assert_eq!(runner.active_mission_id(), Some("my_first_gun"));
+    }
+
+    #[test]
+    fn campaign_runner_save_restore_completed_ids_round_trip() {
+        let mut runner = CampaignMissionRunner::new();
+
+        // Complete my_first_gun + blindsided.
+        assert!(runner.accept_mission("my_first_gun").is_some());
+        assert!(!runner.record_interact("claptrap_cabinet", "Glacial_P").is_empty());
+        assert!(!runner.record_collect("starter_pistol", 1, "Glacial_P").is_empty());
+        assert!(!runner.record_kill("knuckle_dragger", "Glacial_P").is_empty());
+        assert!(runner.turn_in_mission("my_first_gun").is_some());
+
+        assert!(runner.accept_mission("blindsided").is_some());
+        assert!(!runner.record_map_arrival("SouthernShelf_P").is_empty());
+        assert!(!runner.record_talk_to_npc("Sir Hammerlock", "SouthernShelf_P").is_empty());
+        assert!(runner.turn_in_mission("blindsided").is_some());
+
+        let saved = runner.export_completed_ids();
+        assert_eq!(saved, vec!["my_first_gun".to_string(), "blindsided".to_string()]);
+
+        // Restore into a fresh runner (also including an unknown/stale ID that must be ignored).
+        let mut restored = CampaignMissionRunner::new();
+        let mut with_unknown = saved.clone();
+        with_unknown.push("nonexistent_dlc_mission".to_string());
+        restored.import_completed_ids(&with_unknown);
+
+        assert_eq!(restored.export_completed_ids(), saved);
+        assert_eq!(
+            restored.mission("my_first_gun").unwrap().status,
+            CampaignMissionStatus::Completed
+        );
+        assert!(restored.mission("my_first_gun").unwrap().all_objectives_complete());
+        assert_eq!(
+            restored.mission("blindsided").unwrap().status,
+            CampaignMissionStatus::Completed
+        );
+        assert_eq!(
+            restored.mission("cleaning_up_the_berg").unwrap().status,
+            CampaignMissionStatus::Available
+        );
+        assert_eq!(
+            restored.mission("cleaning_up_the_berg").unwrap().objectives[0].progress,
+            0
+        );
+        assert_eq!(
+            restored.mission("best_minion_ever").unwrap().status,
+            CampaignMissionStatus::Locked
+        );
+        assert_eq!(
+            restored.mission("rock_paper_genocide_fire").unwrap().status,
+            CampaignMissionStatus::Available
+        );
+        assert_eq!(restored.active_mission_id(), Some("cleaning_up_the_berg"));
+
+        let shelf_markers = restored.npc_markers_for_map("SouthernShelf_P");
+        assert_eq!(shelf_markers.len(), 1);
+        assert_eq!(shelf_markers[0].mission_id, "cleaning_up_the_berg");
+        assert_eq!(shelf_markers[0].kind, NpcMarkerKind::AvailableExclamation);
+
+        // Importing an empty list cleanly resets the chain back to initial unlock state.
+        restored.import_completed_ids(&[]);
+        assert!(restored.export_completed_ids().is_empty());
+        assert_eq!(
+            restored.mission("my_first_gun").unwrap().status,
+            CampaignMissionStatus::Available
+        );
+        assert_eq!(
+            restored.mission("blindsided").unwrap().status,
+            CampaignMissionStatus::Locked
+        );
+        assert_eq!(restored.active_mission_id(), Some("my_first_gun"));
+    }
+
+    #[test]
+    fn campaign_runner_hydrates_from_synthetic_cooked_package_and_gracefully_falls_back() {
+        use ow_package::testkit::{Export, PackageBuilder};
+
+        let mut b = PackageBuilder::new_empty();
+        let pkg_core = b.add_import("Core", "Package", 0, "Core");
+        let cls_pkg = b.add_import("Core", "Class", pkg_core, "Package");
+        let pkg_game = b.add_import("Core", "Package", 0, "SyntheticGame");
+        let cls_mission = b.add_import("Core", "Class", pkg_game, "MissionDefinition");
+        let cls_obj = b.add_import("Core", "Class", pkg_game, "MissionObjectiveDefinition");
+
+        let grp = b.add_export(cls_pkg, "GD_Episode01", Vec::new());
+
+        let mut obj_payload = Vec::new();
+        obj_payload.extend_from_slice(&0i32.to_le_bytes());
+        obj_payload.extend_from_slice(&b.str_tag("ObjectiveName", "SynthOpenLocker"));
+        obj_payload.extend_from_slice(&b.str_tag("ProgressMessage", "Unlock synthetic locker"));
+        obj_payload.extend_from_slice(&b.int_tag("ObjectiveCount", 1));
+        obj_payload.extend_from_slice(&b.none());
+        let obj1 = b.add_export_with(Export {
+            outer: grp,
+            ..Export::new(cls_obj, "Obj_SynthOpenLocker", obj_payload)
+        });
+
+        let mut mission_payload = Vec::new();
+        mission_payload.extend_from_slice(&0i32.to_le_bytes());
+        mission_payload.extend_from_slice(&b.str_tag("MissionName", "Synthetic Opening Trial"));
+        mission_payload.extend_from_slice(&b.str_tag("MissionSummary", "Synthetic glacier summary."));
+        mission_payload.extend_from_slice(&b.str_tag("TurnInDescription", "Return to synthetic guide."));
+        mission_payload.extend_from_slice(&b.int_tag("GameStage", 2));
+        mission_payload.extend_from_slice(&b.int_tag("RewardExperience", 185));
+        mission_payload.extend_from_slice(&b.int_tag("RewardCredits", 70));
+        mission_payload.extend_from_slice(&b.array_tag("ObjectiveDefs", 1, &obj1.to_le_bytes()));
+        mission_payload.extend_from_slice(&b.none());
+        let _m = b.add_export_with(Export {
+            outer: grp,
+            ..Export::new(cls_mission, "M_Ep1_Champion", mission_payload)
+        });
+
+        let unique_dir = std::env::temp_dir().join(format!(
+            "ow_campaign_hydrate_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&unique_dir);
+        std::fs::create_dir_all(&unique_dir).expect("create temp cooked dir");
+        std::fs::write(unique_dir.join("Startup.upk"), b.build()).expect("write synthetic Startup.upk");
+
+        let mut runner = CampaignMissionRunner::new();
+        let rev_before = runner.revision();
+        let hydrated = runner.hydrate_from_cooked(&unique_dir);
+        assert_eq!(hydrated, 1);
+        assert!(runner.revision() > rev_before);
+
+        let m1 = runner.mission("my_first_gun").unwrap();
+        assert!(m1.hydrated_from_game_data);
+        assert_eq!(m1.title, "Synthetic Opening Trial");
+        assert_eq!(m1.summary, "Synthetic glacier summary.");
+        assert_eq!(m1.turn_in_summary, "Return to synthetic guide.");
+        assert_eq!(m1.level, 2);
+        assert_eq!(m1.reward_xp, 185);
+        assert_eq!(m1.reward_money, 70);
+        assert_eq!(m1.objectives[0].label, "Unlock synthetic locker");
+        // Waypoints and objective kinds stay intact after hydration.
+        assert_eq!(m1.objectives[0].waypoint_uu, Some([360.0, 120.0, 120.0]));
+
+        // Unmatched missions cleanly keep neutral fallbacks.
+        let m2 = runner.mission("blindsided").unwrap();
+        assert!(!m2.hydrated_from_game_data);
+        assert_eq!(m2.title, "Glacier Passage");
+
+        // Missing cooked folder gracefully returns 0 without panicking.
+        let missing_dir = unique_dir.join("does_not_exist");
+        let mut fallback_runner = CampaignMissionRunner::new();
+        assert_eq!(fallback_runner.hydrate_from_cooked(&missing_dir), 0);
+        assert!(!fallback_runner.mission("my_first_gun").unwrap().hydrated_from_game_data);
+
+        let _ = std::fs::remove_dir_all(&unique_dir);
+    }
+
+    #[test]
+    fn campaign_map_aliases_and_no_duplicate_turnin_objective_landmark() {
+        let mut runner = CampaignMissionRunner::new();
+        // Map aliases match canonical cooked names across Windows/Linux/host labels.
+        assert!(!runner.npc_markers_for_map("GlacialIntro_P").is_empty());
+        assert!(!runner.npc_markers_for_map("GlacialIntro.UPK").is_empty());
+        assert!(!runner.npc_markers_for_map("Sanctuary").is_empty());
+        assert!(campaign_map_matches("SouthernShelf_P", "SouthernShelf"));
+        assert!(campaign_map_matches("Ice_P", "ThreeHornsDivide_P"));
+
+        // Accepting and finishing `rock_paper_genocide_fire` while `active_mission_id`
+        // points to an `Available` mission (`my_first_gun`) must NOT emit a duplicate
+        // "objective" landmark alongside the "turnin" landmark.
+        assert!(runner.accept_mission("rock_paper_genocide_fire").is_some());
+        runner.record_interact("sanctuary_firing_range", "Sanctuary");
+        runner.record_kill("range_target", "Sanctuary");
+        assert_eq!(
+            runner.mission("rock_paper_genocide_fire").unwrap().status,
+            CampaignMissionStatus::ReadyToTurnIn
+        );
+        let _ = runner.set_active_mission("my_first_gun");
+        let landmarks = runner.map_landmarks_for_map("Sanctuary");
+        let turnins = landmarks.iter().filter(|l| l.kind == "turnin").count();
+        let objectives = landmarks.iter().filter(|l| l.kind == "objective").count();
+        assert_eq!(turnins, 1);
+        assert_eq!(objectives, 0, "ReadyToTurnIn fallback must not emit duplicate objective landmark");
     }
 }
