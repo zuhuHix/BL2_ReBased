@@ -713,6 +713,11 @@ impl PlayDrawer {
         settings: Option<PostProcessSettings>,
         lut: Option<ow_assets::texture::TextureAsset>,
     ) -> PlayDrawer {
+        if self.lighting.rim_color().is_none()
+            && let Some(rim) = settings.as_ref().and_then(|pp| pp.rim_shader_color)
+        {
+            self.lighting = self.lighting.with_rim_color(Some(rim));
+        }
         self.post_process = settings;
         self.post_process_lut = lut;
         self
@@ -2527,12 +2532,13 @@ impl Drawer for PlayDrawer {
             renderer.configure_for_device_type(effective);
             self.emit_gpu_profile_notice_once(effective);
         }
-        renderer.set_post_process(
-            device,
-            queue,
-            self.post_process.clone().unwrap_or_default(),
-            post_process_lut.as_ref(),
-        );
+        let pp = self.post_process.clone().unwrap_or_default();
+        if self.lighting.rim_color().is_none()
+            && let Some(rim) = pp.rim_shader_color
+        {
+            self.lighting = self.lighting.with_rim_color(Some(rim));
+        }
+        renderer.set_post_process(device, queue, pp, post_process_lut.as_ref());
         drop(post_process_lut);
         if !self.dynamic_lights.is_empty() {
             renderer.set_dynamic_lights(queue, &self.dynamic_lights);
@@ -3924,7 +3930,19 @@ pub(super) fn apply_biome_atmosphere_to_lighting(
             base.fog.end = 18_000.0;
             base.fog.max_opacity = (h.fog_density * 0.55).clamp(0.05, 0.45);
         } else {
-            base.fog.color = blend(base.fog.color, h.fog_tint, 0.25);
+            // Preserve valid cooked FogParams (e.g. Glacial_Light luminous fog) without ever
+            // overriding start/end/max_opacity or darkening bright cooked fog luminance
+            // (lanes PARITY-A / PARITY-WIRE; UNVERIFIED host stand-in).
+            let luma = |c: [f32; 3]| -> f32 { 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2] };
+            let orig_luma = luma(base.fog.color);
+            let tinted = blend(base.fog.color, h.fog_tint, 0.15);
+            let tinted_luma = luma(tinted);
+            base.fog.color = if orig_luma > 1e-4 && tinted_luma > 1e-4 && tinted_luma < orig_luma {
+                let scale = (orig_luma / tinted_luma).min(1.25);
+                [tinted[0] * scale, tinted[1] * scale, tinted[2] * scale]
+            } else {
+                tinted
+            };
         }
     }
     base

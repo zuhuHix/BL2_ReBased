@@ -133,8 +133,8 @@ use crate::pause_movie::{
 };
 use crate::postprocess::{DownPostProcessParams, InventoryBackdropParams};
 use crate::loadout::{
-    BadassRankProfile, BadassStat, EquippedGearCombatStats, LoadoutSlot, MAX_LOADOUT_SLOTS,
-    PHASELOCK_COOLDOWN_SECONDS, PHASELOCK_DURATION_SECONDS, PhaselockCastResult,
+    BadassRankProfile, BadassStat, CampaignStartProfile, EquippedGearCombatStats, LoadoutSlot,
+    MAX_LOADOUT_SLOTS, PHASELOCK_COOLDOWN_SECONDS, PHASELOCK_DURATION_SECONDS, PhaselockCastResult,
     PhaselockPlayState, PhaselockTargetCandidate, PlayLoadout, WeaponFamily, WeaponFeel,
     WeaponRegistryScope, eval_amp_shot, eval_roid_melee_bonus, eval_shield_break_nova,
 };
@@ -719,6 +719,9 @@ pub struct PlayWorld {
     /// Authoritative host-tracked player level & XP persisted across OWSV v1 saves and map travel (lane WAB-INT; UNVERIFIED).
     player_level: u32,
     player_experience: i64,
+    /// Active non-Sanctuary campaign start profile (`None` on `Sanctuary_P` / default sandbox so
+    /// Sanctuary defaults and tests remain 100% unchanged; lane PARITY-WIRE, **UNVERIFIED**).
+    campaign_start_profile: Option<CampaignStartProfile>,
     /// Host-tracked skill points & allocations bridged with `WindowedUiLayer::skill_tree()` for OWSV v1 persistence (lane WAB-INT; UNVERIFIED).
     saved_skill_points_unspent: u32,
     saved_skill_allocations: Vec<SaveSkillAllocation>,
@@ -1201,6 +1204,7 @@ impl PlayWorld {
             last_respawn_cost_notice: None,
             player_level: crate::loadout::DEFAULT_LOADOUT_LEVEL,
             player_experience: 0,
+            campaign_start_profile: None,
             saved_skill_points_unspent: earned_points_for_level(crate::loadout::DEFAULT_LOADOUT_LEVEL),
             saved_skill_allocations: Vec::new(),
             saved_sanctuary_mission_state: None,
@@ -1452,50 +1456,59 @@ impl PlayWorld {
     }
 
     /// Ensures the player holds a usable starter pistol in loadout slot 0 when Chapter 1's pistol
-    /// cabinet is looted (lane STORY-C3, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+    /// cabinet is looted, delegating to [`crate::early_campaign::apply_starter_pistol_cabinet_grant`]
+    /// and rolling a cooked `Pistol_Dahl_Starter` from `self.cooked_dir` when unarmed (lanes STORY-C3 /
+    /// PARITY-WIRE, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
     fn ensure_starter_pistol_equipped(&mut self, frame_arms_action: &mut Option<ArmsAction>) {
-        let unarmed = self.loadout.as_ref().is_none_or(|lo| lo.slots.is_empty());
-        if unarmed {
-            let mut stats = WeaponStats::new(18.0, 0.22, Some(1.0), Some(6000.0));
-            stats.clip_size = Some(12);
-            stats.reload_time = Some(1.6);
-            stats.spread_degrees = 1.8;
-            let slot = LoadoutSlot::new(
-                "Starter Repeater",
-                "Dahl",
-                WeaponFamily::Pistol,
-                "Common",
-                1,
-                stats,
-                crate::loadout::GestaltParts::default(),
-            );
-            let gun = slot.gun.clone();
-            self.loadout = Some(PlayLoadout::new(vec![slot]));
-            self.gun = gun.clone();
-            self.pending_gun_swap = Some(gun);
+        let unarmed = self.loadout.as_ref().is_none_or(PlayLoadout::is_empty);
+        let cooked_starter_pistol = if unarmed {
+            self.cooked_dir.as_deref().and_then(|cooked| {
+                let slot = crate::loadout::roll_bl2_starter_pistol(
+                    cooked,
+                    1,
+                    crate::loadout::DEFAULT_LOADOUT_SEED,
+                )
+                .ok()?;
+                let mut single = PlayLoadout::new(vec![slot]);
+                populate_loadout_firing_profiles(
+                    &mut single,
+                    cooked,
+                    WeaponRegistryScope::BaseStartupOnly,
+                    None,
+                );
+                single.slots.into_iter().next()
+            })
+        } else {
+            None
+        };
+        let grant = crate::early_campaign::apply_starter_pistol_cabinet_grant(
+            &mut self.loadout,
+            cooked_starter_pistol,
+            &mut self.ammo_reserves[0],
+            self.ammo_caps[0],
+        );
+        self.apply_ammo_reserve_to_loadout(WeaponFamily::Pistol);
+        if grant.equipped_new_pistol {
+            if let Some(slot) = self.loadout.as_ref().and_then(PlayLoadout::active_slot) {
+                let gun = slot.gun.clone();
+                self.gun = gun.clone();
+                self.pending_gun_swap = Some(gun);
+            }
             self.loadout_revision = self.loadout_revision.wrapping_add(1);
             self.sync_ads_weapon_optic();
             self.sync_active_weapon_skill_modifiers();
             *frame_arms_action = Some(ArmsAction::Equip);
-            self.set_status_toast("Equipped Starter Repeater");
-        } else {
-            // Top up pistol reserve ammo and focus slot 0 if currently empty.
-            self.ammo_reserves[0] = (self.ammo_reserves[0] + 36).min(self.ammo_caps[0]);
-            self.apply_ammo_reserve_to_loadout(WeaponFamily::Pistol);
-            if let Some(loadout) = self.loadout.as_mut()
-                && loadout.active_index() != 0
-            {
-                loadout.select_key(1);
-                if let Some(slot) = loadout.active_slot() {
-                    self.gun = slot.gun.clone();
-                    self.pending_gun_swap = Some(slot.gun.clone());
-                }
-                self.sync_ads_weapon_optic();
-                self.sync_active_weapon_skill_modifiers();
-                *frame_arms_action = Some(ArmsAction::Equip);
+        } else if grant.selected_slot_zero {
+            if let Some(slot) = self.loadout.as_ref().and_then(PlayLoadout::active_slot) {
+                let gun = slot.gun.clone();
+                self.gun = gun.clone();
+                self.pending_gun_swap = Some(gun);
             }
-            self.set_status_toast("Looted Starter Pistol (+36 Pistol Ammo)");
+            self.sync_ads_weapon_optic();
+            self.sync_active_weapon_skill_modifiers();
+            *frame_arms_action = Some(ArmsAction::Equip);
         }
+        self.set_status_toast(grant.toast);
     }
 
     /// Exports synchronized [`PlayerSaveGame`] (carrying the target [`CampaignSaveState`]) and
@@ -2435,6 +2448,92 @@ impl PlayWorld {
     }
 
     /// Attaches Maya's equipped gear and expandable backpack inventory state (lane INV2; UNVERIFIED host stand-in).
+    /// Applies a per-chapter [`CampaignStartProfile`] (`Glacial_P`, `SouthernShelf_P`, `Ice_P`)
+    /// to player level, skill points, melee scaling, grenades, currencies, health, shield, and
+    /// HUD vitals. When `profile.is_sanctuary_sandbox` is `true` (`Sanctuary_P` and unrecognized
+    /// maps), this is a complete no-op so Sanctuary defaults and tests remain 100% untouched
+    /// (lane PARITY-WIRE, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    pub fn apply_campaign_start_profile(&mut self, profile: &CampaignStartProfile) {
+        if profile.is_sanctuary_sandbox {
+            return;
+        }
+        self.campaign_start_profile = Some(profile.clone());
+
+        let level = profile.level.clamp(1, 80);
+        self.player_level = level;
+        self.saved_skill_points_unspent = profile.starting_skill_points();
+        self.melee_state = MeleeState::new(level as u8);
+
+        self.grenade_count = profile.starting_grenades;
+        self.grenade_max = profile.starting_grenades;
+        let g_i32 = i32::try_from(profile.starting_grenades).unwrap_or(0);
+        self.inventory.set_grenades(g_i32, g_i32);
+
+        self.player_money = profile.starting_money;
+        self.player_eridium = profile.starting_eridium;
+
+        let max_hp = if profile.max_health.is_finite() && profile.max_health > 0.0 {
+            profile.max_health
+        } else {
+            crate::loadout::bl2_player_max_health_for_level(level)
+        };
+        self.host_max_health = max_hp;
+        self.host_health = max_hp;
+        self.host_heal_bonus = 0.0;
+
+        if !profile.equip_starter_shield
+            && self.inventory.equipped_gear[GearSlotKind::Shield.index()].is_none()
+        {
+            self.host_base_max_shield = 0.0;
+            self.host_max_shield = 0.0;
+            self.host_shield = 0.0;
+            self.host_shield_delay_timer = 0.0;
+        } else {
+            self.sync_equipped_shield_base_stats(true);
+            self.recompute_equipped_gear_stats(true);
+        }
+
+        if let Some(director) = self.world_encounters.as_mut() {
+            director.set_enemy_level(level);
+        }
+        self.sync_skill_runtime_profile();
+        if let Some(mut hud) = self.last_hud.take() {
+            self.apply_campaign_vitals_to_hud(&mut hud);
+            self.last_hud = Some(hud);
+        }
+    }
+
+    /// Builder wrapper around [`Self::apply_campaign_start_profile`] (no-op on `Sanctuary_P`
+    /// sandbox profiles; lane PARITY-WIRE, **UNVERIFIED**).
+    pub fn with_campaign_start_profile(mut self, profile: &CampaignStartProfile) -> PlayWorld {
+        self.apply_campaign_start_profile(profile);
+        self
+    }
+
+    /// Active non-Sanctuary [`CampaignStartProfile`], if one was applied.
+    pub fn campaign_start_profile(&self) -> Option<&CampaignStartProfile> {
+        self.campaign_start_profile.as_ref()
+    }
+
+    /// Synchronizes authoritative campaign-profile host vitals & player level onto `hud` when a
+    /// non-Sanctuary [`CampaignStartProfile`] is active (complete no-op on `Sanctuary_P`).
+    fn apply_campaign_vitals_to_hud(&self, hud: &mut HudSnapshot) {
+        if self.campaign_start_profile.is_none() {
+            return;
+        }
+        hud.health = Some(self.host_health);
+        hud.max_health = Some(self.host_max_health);
+        hud.shield = Some(self.host_shield);
+        hud.max_shield = Some(self.host_max_shield);
+        hud.exp_level = Some(i32::try_from(self.player_level.clamp(1, 80)).unwrap_or(1));
+        if let Some(ammo) = self.gun.ammo() {
+            hud.ammo_in_clip = Some(ammo.in_clip);
+            hud.ammo_clip_size = Some(ammo.clip_size);
+            hud.ammo_total = ammo.total_ammo;
+        }
+        hud.reloading = self.gun.is_reloading();
+    }
+
     /// Builds a one-off initial [`InventoryOverlayView`] matching [`PlayWorld::step`]'s starting loadout,
     /// wallet, eridium, and ammo pools so `PlayDrawer`'s idle pre-warm can warm `StatusMenu.swf` before
     /// the player ever presses `Tab`/`I` with zero diff on first open (lane T1-WIRE).
@@ -2446,7 +2545,7 @@ impl PlayWorld {
             self.loadout.as_ref(),
             self.player_money,
             self.player_eridium,
-            crate::loadout::DEFAULT_LOADOUT_LEVEL,
+            self.player_level,
             &self.ammo_reserves,
             &self.ammo_caps,
         )
@@ -2569,9 +2668,21 @@ impl PlayWorld {
     fn recompute_equipped_gear_stats(&mut self, preserve_shield_ratio: bool) {
         let stats = EquippedGearCombatStats::from_equipped_cards(&self.inventory.equipped_gear)
             .with_badass_rank(&self.badass_rank);
-        let next_max_grenades = crate::hud_movie::PLAY_FALLBACK_GRENADES
-            .saturating_add(u32::from(stats.grenade.max_grenades_bonus))
-            .clamp(1, 30);
+        let has_grenade_mod =
+            self.inventory.equipped_gear[GearSlotKind::GrenadeMod.index()].is_some();
+        let base_grenades = match self.campaign_start_profile.as_ref() {
+            Some(p) if !p.is_sanctuary_sandbox && !p.equip_starter_grenade_mod && !has_grenade_mod => {
+                p.starting_grenades
+            }
+            _ => crate::hud_movie::PLAY_FALLBACK_GRENADES,
+        };
+        let next_max_grenades = if base_grenades == 0 && stats.grenade.max_grenades_bonus == 0 {
+            0
+        } else {
+            base_grenades
+                .saturating_add(u32::from(stats.grenade.max_grenades_bonus))
+                .clamp(1, 30)
+        };
         let prev_max_grenades = self.grenade_max;
         self.grenade_max = next_max_grenades;
         if next_max_grenades > prev_max_grenades && self.grenade_count == prev_max_grenades {
@@ -2579,6 +2690,10 @@ impl PlayWorld {
         } else {
             self.grenade_count = self.grenade_count.min(self.grenade_max);
         }
+        self.inventory.set_grenades(
+            i32::try_from(self.grenade_count).unwrap_or(0),
+            i32::try_from(self.grenade_max).unwrap_or(0),
+        );
 
         let has_equipped_shield =
             self.inventory.equipped_gear[GearSlotKind::Shield.index()].is_some();
@@ -2609,6 +2724,16 @@ impl PlayWorld {
                     * self.live_skill_mods.shield_recharge_rate_multiplier())
                 .max(1.0);
             }
+        } else if !has_equipped_shield
+            && self
+                .campaign_start_profile
+                .as_ref()
+                .is_some_and(|p| !p.equip_starter_shield)
+        {
+            self.host_base_max_shield = 0.0;
+            self.host_max_shield = 0.0;
+            self.host_shield = 0.0;
+            self.host_shield_delay_timer = 0.0;
         }
         self.equipped_gear_stats = stats;
         self.sync_fleet_move_speed();
@@ -2714,6 +2839,10 @@ impl PlayWorld {
         if leveled_up {
             self.melee_state
                 .set_player_level(self.player_level.clamp(1, 80) as u8);
+            if self.campaign_start_profile.is_some() {
+                self.host_max_health =
+                    crate::loadout::bl2_player_max_health_for_level(self.player_level);
+            }
             self.host_health = self.host_max_health;
             self.host_shield = self.host_max_shield;
             self.level_up_banner = Some((
@@ -4835,7 +4964,8 @@ impl PlayWorld {
         let initial_frame = gameplay.initial_frame();
         let initial_pawns = gameplay.initial_pawn_snapshots();
         let initial_constraints = gameplay.initial_down_constraints();
-        let initial_hud = gameplay.initial_hud();
+        let mut initial_hud = gameplay.initial_hud();
+        self.apply_campaign_vitals_to_hud(&mut initial_hud);
         let initial_ui = gameplay.initial_ui();
         self.down_constraints = initial_constraints;
         self.down_constraints_active = true;
@@ -7272,7 +7402,15 @@ impl Simulation for PlayWorld {
                     self.stats.borrow_mut().gameplay_stops.extend(reply.diagnostics);
                 }
                 let mut hud = reply.hud;
-                if let (Some(vm_hp), Some(vm_max)) = (hud.health, hud.max_health)
+                if self.campaign_start_profile.is_some() {
+                    if self.host_down.phase() != DownPhase::Alive {
+                        self.host_health = 0.0;
+                        hud.down_phase = self.host_down.phase();
+                    } else {
+                        self.host_health = self.host_health.clamp(0.0, self.host_max_health.max(1.0));
+                    }
+                    self.apply_campaign_vitals_to_hud(&mut hud);
+                } else if let (Some(vm_hp), Some(vm_max)) = (hud.health, hud.max_health)
                     && vm_hp.is_finite()
                     && vm_max.is_finite()
                     && vm_max > 0.0
@@ -8334,14 +8472,15 @@ impl Simulation for PlayWorld {
             self.loadout.as_ref(),
             Some(&self.inventory),
         );
-        let player_level = self
-            .last_hud
-            .as_ref()
-            .and_then(|h| h.exp_level)
-            .filter(|&lvl| lvl > 0)
-            .map_or(crate::loadout::DEFAULT_LOADOUT_LEVEL, |lvl| {
-                (lvl as u32).max(crate::loadout::DEFAULT_LOADOUT_LEVEL)
-            });
+        let player_level = if self.campaign_start_profile.is_some() {
+            self.player_level
+        } else {
+            self.last_hud
+                .as_ref()
+                .and_then(|h| h.exp_level)
+                .filter(|&lvl| lvl > 0)
+                .map_or(self.player_level, |lvl| (lvl as u32).max(self.player_level))
+        };
         let inventory_ui = self.inventory.build_overlay_view_arc(
             self.loadout.as_ref(),
             self.player_money,
@@ -8663,15 +8802,23 @@ impl Simulation for PlayWorld {
         }
         let snapshot_hud = match self.last_hud.clone() {
             Some(mut hud) => {
+                self.apply_campaign_vitals_to_hud(&mut hud);
                 hud.target_enemy_hud = target_enemy_hud;
                 hud.boss_enemy_hud = boss_enemy_hud;
                 Some(hud)
             }
-            None if target_enemy_hud.is_some() || boss_enemy_hud.is_some() => Some(HudSnapshot {
-                target_enemy_hud,
-                boss_enemy_hud,
-                ..HudSnapshot::default()
-            }),
+            None if self.campaign_start_profile.is_some()
+                || target_enemy_hud.is_some()
+                || boss_enemy_hud.is_some() =>
+            {
+                let mut hud = HudSnapshot {
+                    target_enemy_hud,
+                    boss_enemy_hud,
+                    ..HudSnapshot::default()
+                };
+                self.apply_campaign_vitals_to_hud(&mut hud);
+                Some(hud)
+            }
             None => None,
         };
         let dialog_subtitle = self.dialog_subtitle.clone();

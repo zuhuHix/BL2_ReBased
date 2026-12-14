@@ -8244,8 +8244,8 @@ fn story_c3_glacial_combat_pistol_pickup_boss_hud_and_level_travel_carryover() {
     );
     assert_eq!(
         s_pistol.status_toast.as_deref(),
-        Some("Equipped Starter Repeater"),
-        "starter pistol pickup must fire once per step without double-granting bonus ammo"
+        Some("Equipped Dahl Basic Repeater (+36 Pistol Ammo)"),
+        "starter pistol pickup must fire once per step via apply_starter_pistol_cabinet_grant"
     );
     assert!(
         sim.early_campaign()
@@ -8370,4 +8370,266 @@ fn story_c3_glacial_combat_pistol_pickup_boss_hud_and_level_travel_carryover() {
         .expect("level travel portal must publish carryover PlayerSaveGame");
     assert_eq!(save_out.campaign.current_map, "SouthernShelf_P");
     assert!(save_out.campaign.is_boss_defeated("knuckle_dragger"));
+}
+
+#[test]
+fn parity_wire_campaign_start_profile_glacial_hud_and_sanctuary_preservation() {
+    use crate::fast_travel_station::map_zone_profile_for;
+    use crate::hud_movie::{PLAY_FALLBACK_GRENADES, PLAY_FALLBACK_HEALTH, PLAY_FALLBACK_SHIELD};
+    use crate::inventory::InventoryState;
+    use crate::loadout::{CampaignStartProfile, DEFAULT_LOADOUT_LEVEL};
+    use crate::play::ui_layer::bl2_hud_state_from_sim_snapshot;
+
+    // 1. Glacial_P campaign start profile: Lv 1, 80 HP, 0 shield (no blue shield bar), 0/0 grenades, $0, 0 Eridium.
+    let glacial_profile = CampaignStartProfile::for_map("Glacial_P");
+    let glacial_inv = InventoryState::with_campaign_profile(&glacial_profile, Vec::new());
+    let mut glacial_sim = PlayWorld::new(
+        world(),
+        pawn(),
+        None,
+        Rc::new(RefCell::new(PlayStats::default())),
+    )
+    .with_inventory(glacial_inv)
+    .with_map_name("Glacial_P")
+    .with_campaign_start_profile(&glacial_profile);
+
+    assert_eq!(glacial_sim.player_level(), 1);
+    assert_eq!(glacial_sim.host_health(), 80.0);
+    assert_eq!(glacial_sim.host_max_shield(), 0.0);
+    assert_eq!(glacial_sim.host_shield(), 0.0);
+    assert_eq!(glacial_sim.grenade_count(), 0);
+    assert_eq!(glacial_sim.grenade_max(), 0);
+    assert_eq!(glacial_sim.player_money(), 0);
+    assert_eq!(glacial_sim.player_eridium(), 0);
+    assert_eq!(glacial_sim.inventory().grenade_count, 0);
+    assert_eq!(glacial_sim.inventory().grenade_cap, 0);
+
+    let snap = glacial_sim.step(&[], FRAME_60).unwrap();
+    let hud = snap
+        .hud
+        .as_ref()
+        .expect("non-Sanctuary CampaignStartProfile must emit authoritative HudSnapshot");
+    assert_eq!(hud.exp_level, Some(1));
+    assert_eq!(hud.health, Some(80.0));
+    assert_eq!(hud.max_health, Some(80.0));
+    assert_eq!(hud.shield, Some(0.0));
+    assert_eq!(hud.max_shield, Some(0.0));
+    assert_eq!(snap.grenade_counts, Some((0, 0)));
+
+    let bl2_hud = bl2_hud_state_from_sim_snapshot(&snap);
+    assert_eq!(bl2_hud.level, 1);
+    assert_eq!(bl2_hud.health, 80.0);
+    assert_eq!(bl2_hud.max_health, 80.0);
+    assert_eq!(bl2_hud.shield, None, "Glacial_P without shield must suppress HUD shield bar");
+    assert_eq!(bl2_hud.max_shield, None);
+    assert_eq!(bl2_hud.grenades, 0);
+    assert_eq!(bl2_hud.grenades_max, 0);
+
+    // 2. Sanctuary_P sandbox profile: applying it is a complete no-op preserving all defaults.
+    let sanctuary_profile = CampaignStartProfile::for_map("Sanctuary_P");
+    assert!(sanctuary_profile.is_sanctuary_sandbox);
+    let mut sanctuary_sim = PlayWorld::new(
+        world(),
+        pawn(),
+        None,
+        Rc::new(RefCell::new(PlayStats::default())),
+    )
+    .with_map_name("Sanctuary_P")
+    .with_campaign_start_profile(&sanctuary_profile);
+
+    assert!(sanctuary_sim.campaign_start_profile().is_none());
+    assert_eq!(sanctuary_sim.player_level(), DEFAULT_LOADOUT_LEVEL);
+    assert_eq!(sanctuary_sim.host_health(), PLAY_FALLBACK_HEALTH);
+    assert_eq!(sanctuary_sim.host_max_shield(), PLAY_FALLBACK_SHIELD);
+    assert_eq!(sanctuary_sim.grenade_count(), PLAY_FALLBACK_GRENADES);
+    assert_eq!(sanctuary_sim.grenade_max(), PLAY_FALLBACK_GRENADES);
+    assert_eq!(sanctuary_sim.player_money(), crate::loot::DEFAULT_STARTING_MONEY);
+    assert_eq!(
+        sanctuary_sim.player_eridium(),
+        crate::inventory::DEFAULT_STARTING_ERIDIUM
+    );
+    let s_sanct = sanctuary_sim.step(&[], FRAME_60).unwrap();
+    assert_eq!(
+        s_sanct.grenade_counts,
+        Some((PLAY_FALLBACK_GRENADES, PLAY_FALLBACK_GRENADES))
+    );
+
+    // 3. AmbientVfxState snowfall wiring across chapters vs Sanctuary sunlit dust.
+    for (map, want_snow) in [
+        ("Glacial_P", true),
+        ("SouthernShelf_P", true),
+        ("Ice_P", true),
+        ("Sanctuary_P", false),
+    ] {
+        let biome_snow = map_zone_profile_for(map).atmosphere_hint().snowfall_intensity;
+        let state = crate::ambient_vfx::AmbientVfxState::empty();
+        let snow = state.snowfall_intensity().max(biome_snow);
+        let wired = state.with_snowfall_intensity(snow);
+        assert_eq!(
+            wired.weather_mode() == crate::ambient_vfx::AmbientWeatherMode::SnowBlizzard,
+            want_snow,
+            "unexpected ambient weather mode for {map}"
+        );
+    }
+}
+
+#[test]
+fn parity_wire_biome_atmosphere_preserves_bright_cooked_glacial_fog_and_rim_color() {
+    use crate::fast_travel_station::{BiomeAtmosphereHint, MapBiomeKind};
+    use crate::render::FogParams;
+
+    let cooked_fog = FogParams {
+        color: [0.60, 0.78, 0.98],
+        start: 1200.0,
+        end: 14_000.0,
+        max_opacity: 0.86,
+        height: 7500.0,
+        height_falloff: 0.000_25,
+        rim_color: Some([0.45, 0.72, 1.0]),
+        ..FogParams::disabled()
+    };
+    let base = Lighting::viewer().with_fog(cooked_fog);
+    let luma = |c: [f32; 3]| 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    let orig_luma = luma(base.fog.color);
+
+    // Applying GlacialSnow hint must preserve cooked start/end/max_opacity/rim_color and luminance.
+    let glacial = drawer::apply_biome_atmosphere_to_lighting(
+        base,
+        Some(MapBiomeKind::GlacialSnow.atmosphere_hint()),
+    );
+    assert_eq!(glacial.fog.start, cooked_fog.start);
+    assert_eq!(glacial.fog.end, cooked_fog.end);
+    assert_eq!(glacial.fog.max_opacity, cooked_fog.max_opacity);
+    assert_eq!(glacial.fog.height, cooked_fog.height);
+    assert_eq!(glacial.fog.height_falloff, cooked_fog.height_falloff);
+    assert_eq!(glacial.rim_color(), cooked_fog.rim_color);
+    assert!(
+        luma(glacial.fog.color) + 1e-4 >= orig_luma,
+        "bright cooked Glacial fog luminance must not darken ({} -> {})",
+        orig_luma,
+        luma(glacial.fog.color)
+    );
+
+    // Even a deliberately dark biome hint must never darken bright cooked fog luminance.
+    let dark_hint = BiomeAtmosphereHint {
+        ambient_tint: [0.2, 0.2, 0.25],
+        sun_tint: [0.3, 0.3, 0.35],
+        fog_tint: [0.18, 0.22, 0.28],
+        fog_density: 0.40,
+        snowfall_intensity: 0.50,
+    };
+    let after_dark = drawer::apply_biome_atmosphere_to_lighting(base, Some(dark_hint));
+    assert_eq!(after_dark.fog.start, cooked_fog.start);
+    assert_eq!(after_dark.fog.max_opacity, cooked_fog.max_opacity);
+    assert!(
+        luma(after_dark.fog.color) + 1e-4 >= orig_luma,
+        "dark biome hint must not darken bright cooked fog ({} -> {})",
+        orig_luma,
+        luma(after_dark.fog.color)
+    );
+}
+
+#[test]
+fn parity_wire_continue_session_clears_glacial_profile_and_menumap_new_game_preserves_it() {
+    use crate::hud_movie::PLAY_FALLBACK_GRENADES;
+    use crate::loadout::{CampaignStartProfile, bl2_player_max_health_for_level};
+    use crate::pause_movie::{FrontEndMenuAction, VaultHunterClass};
+    use ow_save::{CampaignChapter, CampaignSaveState, PlayerSaveGame};
+
+    // 1. Deferred ContinueSession on Glacial_P booted with --front-end must NOT stay pinned to Lv 1.
+    let mut progressed = PlayerSaveGame::default();
+    progressed.character.level = 15;
+    progressed.character.experience = 42_000;
+    progressed.wallet.money = 9_500;
+    progressed.wallet.eridium = 14;
+    progressed.campaign.chapter = CampaignChapter::Sanctuary;
+    progressed.campaign.new_game_intro_completed = true;
+
+    let mut continued = PlayWorld::new(
+        world(),
+        pawn(),
+        None,
+        Rc::new(RefCell::new(PlayStats::default())),
+    )
+    .with_map_name("Glacial_P")
+    .with_front_end_open(true, true, 1, None)
+    .with_campaign_start_profile(&CampaignStartProfile::for_map("Glacial_P"))
+    .with_pending_continue_save(Some(progressed));
+
+    assert!(continued.campaign_start_profile().is_some());
+    assert_eq!(continued.player_level(), 1);
+    assert_eq!(continued.grenade_max(), 0);
+
+    continued.execute_front_end_action(FrontEndMenuAction::ContinueSession { save_slot: 1 });
+    assert!(
+        continued.campaign_start_profile().is_none(),
+        "ContinueSession with progressed save must clear Glacial_P CampaignStartProfile"
+    );
+    assert_eq!(continued.player_level(), 15);
+    assert_eq!(continued.player_money(), 9_500);
+    assert_eq!(continued.player_eridium(), 14);
+    assert_eq!(continued.grenade_max(), PLAY_FALLBACK_GRENADES);
+    assert!(
+        continued.host_health() >= bl2_player_max_health_for_level(15) - 1.0,
+        "continued save must not remain pinned to 80 HP: {}",
+        continued.host_health()
+    );
+    assert!(
+        continued.host_max_shield() > 0.0,
+        "continued save must restore non-zero shield capacity: {}",
+        continued.host_max_shield()
+    );
+    let snap = continued.step(&[], FRAME_60).unwrap();
+    assert_eq!(
+        snap.grenade_counts,
+        Some((PLAY_FALLBACK_GRENADES, PLAY_FALLBACK_GRENADES))
+    );
+    if let Some(hud) = snap.hud.as_ref() {
+        assert_eq!(hud.exp_level, Some(15));
+        assert!(hud.max_health.unwrap_or(0.0) >= bl2_player_max_health_for_level(15) - 1.0);
+        assert!(hud.max_shield.unwrap_or(0.0) > 0.0);
+    }
+
+    // 2. Clicking StartNewGame on Menumap_P must export a Lv 1 / $0 / 0 Eridium carryover save
+    //    that activates Glacial_P's CampaignStartProfile (80 HP, 0 shield, 0/0 grenades) on handoff.
+    let mut menu_world = PlayWorld::new(
+        world(),
+        pawn(),
+        None,
+        Rc::new(RefCell::new(PlayStats::default())),
+    )
+    .with_map_name("Menumap_P")
+    .with_front_end_open(true, false, 1, None);
+    menu_world.execute_front_end_action(FrontEndMenuAction::StartNewGame {
+        class: VaultHunterClass::Siren,
+    });
+    assert_eq!(menu_world.player_level(), 1);
+    assert_eq!(menu_world.player_money(), 0);
+    assert_eq!(menu_world.player_eridium(), 0);
+
+    let mut exported = menu_world.export_host_save(1, "Glacial_P");
+    exported.campaign = CampaignSaveState::new_game_opening();
+
+    let mut glacial_handoff = PlayWorld::new(
+        world(),
+        pawn(),
+        None,
+        Rc::new(RefCell::new(PlayStats::default())),
+    )
+    .with_map_name("Glacial_P")
+    .with_inventory(InventoryState::with_campaign_profile(
+        &CampaignStartProfile::for_map("Glacial_P"),
+        Vec::new(),
+    ));
+    glacial_handoff.import_host_save(&exported);
+    assert!(
+        glacial_handoff.campaign_start_profile().is_some(),
+        "fresh Menumap_P -> Glacial_P New Game carryover must activate Glacial_P profile"
+    );
+    let ng_snap = glacial_handoff.step(&[], FRAME_60).unwrap();
+    let ng_hud = ng_snap.hud.expect("new-game Glacial_P HUD snapshot");
+    assert_eq!(ng_hud.exp_level, Some(1));
+    assert!((ng_hud.max_health.unwrap_or(0.0) - 80.0).abs() < 1e-3);
+    assert!((ng_hud.max_shield.unwrap_or(-1.0)).abs() < 1e-3);
+    assert_eq!(ng_snap.grenade_counts, Some((0, 0)));
 }

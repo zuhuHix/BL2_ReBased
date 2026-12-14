@@ -1463,6 +1463,7 @@ fn run_weapon_and_vendor_worker(
     phase2_rx: std::sync::mpsc::Receiver<ParallelVendorPhase2Req>,
 ) -> Option<Box<ParallelVendorPhase2Out>> {
     use ow_host::play;
+    let campaign_profile = ow_host::loadout::CampaignStartProfile::for_map(&map);
     let mut session = ow_host::loadout::WeaponRollSession::open(&cooked);
     let spec_ref = parsed_weapon_spec.as_ref();
     let phase1_res: Result<Box<ParallelLoadoutPhase1>, String> = (|| {
@@ -1607,8 +1608,11 @@ fn run_weapon_and_vendor_worker(
             (Some(rolled_loadout), initial_gun, true, used_dlc_scope)
         } else {
             let roll_started = Instant::now();
-            let (mut rolled_loadout, roll_report) =
-                session.roll_starter_with_report(&ow_host::loadout::LoadoutConfig::default(), spec_ref);
+            let (mut rolled_loadout, roll_report) = session.roll_campaign_loadout_with_report(
+                &campaign_profile,
+                ow_host::loadout::DEFAULT_LOADOUT_SEED,
+                spec_ref,
+            );
             if !rolled_loadout.is_empty() {
                 let override_matched = spec_ref.filter(|spec| {
                     !roll_report.iter().any(|n| n.contains("weapon override"))
@@ -1629,7 +1633,7 @@ fn run_weapon_and_vendor_worker(
                     rolled_loadout.len(),
                     millis(roll_started.elapsed()),
                     ow_host::loadout::DEFAULT_LOADOUT_SEED,
-                    ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
+                    campaign_profile.level,
                 ));
                 log_lines.extend(format_loadout_slot_lines(&rolled_loadout));
                 let initial_gun = rolled_loadout
@@ -1664,21 +1668,20 @@ fn run_weapon_and_vendor_worker(
 
         let loot_weapon_pool = session.roll_pool(
             ow_host::loot::DEFAULT_LOOT_SEED,
-            ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
+            campaign_profile.level,
             16,
             &[],
         );
-        let backpack_seed = ow_host::loadout::DEFAULT_LOADOUT_SEED ^ 0x4241_434B_5041_434B;
-        let backpack_weapon_pool = session.roll_pool(
-            backpack_seed,
-            ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
-            6,
-            &[],
-        );
+        let backpack_weapon_pool = if campaign_profile.include_starter_backpack_weapons {
+            let backpack_seed = ow_host::loadout::DEFAULT_LOADOUT_SEED ^ 0x4241_434B_5041_434B;
+            session.roll_pool(backpack_seed, campaign_profile.level, 6, &[])
+        } else {
+            Vec::new()
+        };
         let (rolled_gear, gear_notes) = ow_host::gear_visuals::roll_starter_gear_loadout(
             &cooked,
             ow_host::gear_visuals::DEFAULT_GEAR_SEED,
-            ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
+            campaign_profile.level,
         );
         Ok(Box::new(ParallelLoadoutPhase1 {
             play_loadout,
@@ -1809,6 +1812,7 @@ struct WindowedPlayLoadReq {
 struct PreparedWindowedPlayMap {
     install: ow_host::Install,
     map: String,
+    campaign_profile: ow_host::loadout::CampaignStartProfile,
     fast_menu_mode: bool,
     front_end: bool,
     save_slot: Option<u32>,
@@ -2592,6 +2596,19 @@ fn prepare_windowed_play_map(
         return Err((ExitCode::SUCCESS, String::new()));
     }
 
+    let campaign_profile = ow_host::loadout::CampaignStartProfile::for_map(&map);
+    if !fast_menu_mode {
+        println!(
+            "campaign start profile: {map} (Lv {}, {} HP, shield={}, grenades={}, eridium={}, ${})",
+            campaign_profile.level,
+            ow_core::fmt::fmt_f(f64::from(campaign_profile.max_health), 0),
+            campaign_profile.equip_starter_shield,
+            campaign_profile.starting_grenades,
+            campaign_profile.starting_eridium,
+            campaign_profile.starting_money,
+        );
+    }
+
     // For windowed gameplay (`!fast_menu_mode`), launch independent startup workers concurrently with the scene load
     // (lane PERF-FAST-LOAD-RAM, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
     let use_parallel_startup = !fast_menu_mode;
@@ -3048,7 +3065,7 @@ fn prepare_windowed_play_map(
             let level = carryover_save
                 .as_ref()
                 .map(|s| s.character.level.max(1))
-                .unwrap_or(1);
+                .unwrap_or(campaign_profile.level);
             println!(
                 "world encounters: initialized {} den/spawn point(s) on {map} (level {level})",
                 spawns.len()
@@ -3451,6 +3468,11 @@ fn prepare_windowed_play_map(
         doors
     };
     let ambient_vfx = ow_host::ambient_vfx::AmbientVfxState::from_scene_excluding(&defs, &scene, &excluded_levels);
+    let biome_snow = ow_host::fast_travel_station::map_zone_profile_for(&map)
+        .atmosphere_hint()
+        .snowfall_intensity;
+    let snow = ambient_vfx.snowfall_intensity().max(biome_snow);
+    let ambient_vfx = ambient_vfx.with_snowfall_intensity(snow);
     println!("{}", ambient_vfx.summary());
     let (loot_state, vendors_state, pre_wd2_placements) = if fast_menu_mode {
         (
@@ -3516,7 +3538,7 @@ fn prepare_windowed_play_map(
                     ow_host::loadout::roll_weapon_pool(
                         &install.cooked,
                         ow_host::loot::DEFAULT_LOOT_SEED,
-                        ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
+                        campaign_profile.level,
                         16,
                         &[],
                     )
@@ -3601,46 +3623,51 @@ fn prepare_windowed_play_map(
     }
     update_loading_stage(progress, 0.80, "Finalizing world & inventory...");
     let inventory_state = if fast_menu_mode {
-        ow_host::inventory::InventoryState::with_starter_items(
-            ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
-            Vec::new(),
-        )
+        ow_host::inventory::InventoryState::with_campaign_profile(&campaign_profile, Vec::new())
     } else {
-        let rolled_pool = pre_backpack_weapon_pool.take().unwrap_or_else(|| {
-            let backpack_seed = ow_host::loadout::DEFAULT_LOADOUT_SEED ^ 0x4241_434B_5041_434B;
-            ow_host::loadout::roll_weapon_pool(
-                &install.cooked,
-                backpack_seed,
-                ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
-                6,
-                &[],
-            )
-        });
-        let mut starter_backpack_weapons = Vec::with_capacity(3);
-        for wanted in [
-            ow_host::loadout::WeaponFamily::SniperRifle,
-            ow_host::loadout::WeaponFamily::Launcher,
-            ow_host::loadout::WeaponFamily::Pistol,
-        ] {
-            if let Some(slot) = rolled_pool.iter().find(|s| s.weapon_type == wanted) {
-                starter_backpack_weapons.push(slot.clone());
+        let mut starter_backpack_weapons = Vec::new();
+        if campaign_profile.include_starter_backpack_weapons {
+            let rolled_pool = pre_backpack_weapon_pool.take().unwrap_or_else(|| {
+                let backpack_seed = ow_host::loadout::DEFAULT_LOADOUT_SEED ^ 0x4241_434B_5041_434B;
+                ow_host::loadout::roll_weapon_pool(
+                    &install.cooked,
+                    backpack_seed,
+                    campaign_profile.level,
+                    6,
+                    &[],
+                )
+            });
+            for wanted in [
+                ow_host::loadout::WeaponFamily::SniperRifle,
+                ow_host::loadout::WeaponFamily::Launcher,
+                ow_host::loadout::WeaponFamily::Pistol,
+            ] {
+                if let Some(slot) = rolled_pool.iter().find(|s| s.weapon_type == wanted) {
+                    starter_backpack_weapons.push(slot.clone());
+                }
             }
+            drop(rolled_pool);
+        } else {
+            let _ = pre_backpack_weapon_pool.take();
         }
-        drop(rolled_pool);
         let (rolled_gear, gear_notes) = pre_starter_gear.take().unwrap_or_else(|| {
             ow_host::gear_visuals::roll_starter_gear_loadout(
                 &install.cooked,
                 ow_host::gear_visuals::DEFAULT_GEAR_SEED,
-                ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
+                campaign_profile.level,
             )
         });
-        let gear_equipped_count = rolled_gear.equipped.len();
-        let gear_backup_count = rolled_gear.backpack.len();
-        let mut inventory_state = ow_host::inventory::InventoryState::with_starter_items(
-            ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
+        let gear_backup_count = if campaign_profile.is_sanctuary_sandbox {
+            rolled_gear.backpack.len()
+        } else {
+            0
+        };
+        let mut inventory_state = ow_host::inventory::InventoryState::with_campaign_profile(
+            &campaign_profile,
             starter_backpack_weapons,
         );
-        inventory_state.apply_rolled_gear(rolled_gear);
+        inventory_state.apply_rolled_gear_for_profile(rolled_gear, &campaign_profile);
+        let gear_equipped_count = inventory_state.equipped_gear.iter().flatten().count();
         println!(
             "starter gear (BaseStartupOnly): {gear_equipped_count} equipped, {gear_backup_count} backup ({} fallback notes)",
             gear_notes.len(),
@@ -3650,7 +3677,7 @@ fn prepare_windowed_play_map(
             play_loadout.as_ref().map_or(0, ow_host::loadout::PlayLoadout::len),
             inventory_state.used(),
             inventory_state.capacity(),
-            ow_host::inventory::DEFAULT_STARTING_ERIDIUM,
+            campaign_profile.starting_eridium,
         );
         inventory_state
     };
@@ -3927,6 +3954,7 @@ fn prepare_windowed_play_map(
     Ok(Box::new(PreparedWindowedPlayMap {
         install,
         map,
+        campaign_profile,
         fast_menu_mode,
         front_end,
         save_slot,
@@ -4001,6 +4029,7 @@ fn assemble_windowed_play_session(
     let PreparedWindowedPlayMap {
         install,
         map,
+        campaign_profile,
         fast_menu_mode,
         front_end,
         save_slot,
@@ -4361,10 +4390,17 @@ fn assemble_windowed_play_session(
                                 .sum();
                             let asset_count = skill_bundle.virtual_assets.len();
                             skills_virtual_assets.extend(skill_bundle.virtual_assets.clone());
+                            let skill_level = if !front_end {
+                                carryover_save
+                                    .as_ref()
+                                    .map_or(campaign_profile.level, |s| s.character.level.max(1))
+                            } else {
+                                campaign_profile.level
+                            };
                             *layer.skill_tree_mut() =
                                 ow_host::inventory_movie::MayaSkillTreeState::from_skill_tree_bundle(
                                     &skill_bundle,
-                                    ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
+                                    skill_level,
                                 );
                             layer = layer.with_bl2_skills_movie(
                                 ow_ui::movie::MovieDescriptor::new(
@@ -4607,6 +4643,9 @@ fn assemble_windowed_play_session(
         );
     if let Some(loadout) = play_loadout {
         sim = sim.with_loadout(loadout);
+    }
+    if carryover_save.is_none() || front_end {
+        sim = sim.with_campaign_start_profile(&campaign_profile);
     }
     if let Some(ref save) = carryover_save {
         if front_end {
