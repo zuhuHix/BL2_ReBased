@@ -84,11 +84,23 @@ pub(super) fn resolve_effective_device_type(
     }
 }
 
-/// Resolves the effective GPU [`wgpu::DeviceType`] using the process `OW_GPU_PROFILE` environment
-/// variable if present.
+/// Resolves the effective GPU [`wgpu::DeviceType`] using the process `OW_GPU_PROFILE` (or legacy
+/// alias `OW_GPU_TIER`) environment variable if present.
 fn resolve_effective_device_type_from_env(detected: wgpu::DeviceType) -> wgpu::DeviceType {
-    let raw = std::env::var("OW_GPU_PROFILE").ok();
+    let raw = std::env::var("OW_GPU_PROFILE")
+        .ok()
+        .or_else(|| std::env::var("OW_GPU_TIER").ok());
     resolve_effective_device_type(detected, raw.as_deref())
+}
+
+/// True when the active adapter tier should run `1x` UI offscreen targets for fast integrated/CPU
+/// frame times instead of `2x` discrete-GPU UI supersampling (lane UI-PARITY-WIRE, AI-assisted
+/// (Antigravity / Gemini 4 Neon)).
+const fn is_integrated_or_cpu_device(device_type: wgpu::DeviceType) -> bool {
+    matches!(
+        device_type,
+        wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::Cpu
+    )
 }
 
 /// Formats one concise startup notice describing the active GPU tier profile (**UNVERIFIED** host profile).
@@ -615,6 +627,9 @@ impl PlayDrawer {
         bundle: ow_assets::swf_movie::ScopeSwfBundle,
     ) -> PlayDrawer {
         let mut layer = self.ui.take().unwrap_or_else(WindowedUiLayer::new);
+        if let Some(effective) = self.adapter_device_type {
+            layer.set_integrated_gpu(is_integrated_or_cpu_device(effective));
+        }
         layer.queue_bl2_scope_bundle(bundle);
         self.ui = Some(layer);
         self
@@ -647,6 +662,9 @@ impl PlayDrawer {
         self.adapter_device_type = Some(effective);
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.configure_for_device_type(effective);
+        }
+        if let Some(ui) = self.ui.as_mut() {
+            ui.set_integrated_gpu(is_integrated_or_cpu_device(effective));
         }
         self.emit_gpu_profile_notice_once(effective);
     }
@@ -846,6 +864,9 @@ impl PlayDrawer {
     pub fn with_ui(mut self, mut ui: WindowedUiLayer) -> PlayDrawer {
         if let Some(view) = self.extracted_badass_rank_view.clone() {
             let _ = ui.set_badass_rank_view(view);
+        }
+        if let Some(effective) = self.adapter_device_type {
+            ui.set_integrated_gpu(is_integrated_or_cpu_device(effective));
         }
         self.active_status_tab = ui.active_status_tab();
         self.ui = Some(ui);
@@ -1594,6 +1615,9 @@ impl PlayDrawer {
                         );
                     }
                     if let Some(ui_layer) = ui.as_mut() {
+                        if let Some(effective) = self.adapter_device_type {
+                            ui_layer.set_integrated_gpu(is_integrated_or_cpu_device(effective));
+                        }
                         if let Some(fe_state) = front_end_menu {
                             bl2_front_end_ready = ui_layer.encode_front_end(
                                 device,
@@ -2493,6 +2517,9 @@ impl Drawer for PlayDrawer {
             pawns.attach(device, scene_fmt)?;
         }
         if let Some(ui) = &mut self.ui {
+            if let Some(effective) = self.adapter_device_type {
+                ui.set_integrated_gpu(is_integrated_or_cpu_device(effective));
+            }
             let initial_size = self.window.unwrap_or(crate::ui::DEFAULT_VIEWPORT_SIZE);
             ui.attach(device, queue, format, initial_size)?;
         }
@@ -4097,6 +4124,25 @@ mod tests {
         // `other` clamps cleanly to 0.00ms if sub-timers slightly exceed total due to clock jitter.
         let clamped = format_perf_log_line(60, 100, 50, 2.0, 1.0, 0.5, 50.0, 1, 16, 3.0);
         assert!(clamped.contains("prewarm=0.50ms other=0.00ms"), "clamped={clamped}");
+    }
+
+    #[test]
+    fn integrated_or_cpu_device_classification_and_ui_propagation_contract() {
+        assert!(is_integrated_or_cpu_device(wgpu::DeviceType::IntegratedGpu));
+        assert!(is_integrated_or_cpu_device(wgpu::DeviceType::Cpu));
+        assert!(!is_integrated_or_cpu_device(wgpu::DeviceType::DiscreteGpu));
+        assert!(!is_integrated_or_cpu_device(wgpu::DeviceType::VirtualGpu));
+        assert!(!is_integrated_or_cpu_device(wgpu::DeviceType::Other));
+
+        let mut layer = WindowedUiLayer::new();
+        assert!(!layer.is_integrated_gpu());
+        assert_eq!(layer.ui_render_size((1280, 720)), (2560, 1440));
+        layer.set_integrated_gpu(is_integrated_or_cpu_device(wgpu::DeviceType::IntegratedGpu));
+        assert!(layer.is_integrated_gpu());
+        assert_eq!(layer.ui_render_size((1280, 720)), (1280, 720));
+        layer.set_integrated_gpu(is_integrated_or_cpu_device(wgpu::DeviceType::DiscreteGpu));
+        assert!(!layer.is_integrated_gpu());
+        assert_eq!(layer.ui_render_size((1280, 720)), (2560, 1440));
     }
 }
 
