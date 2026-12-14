@@ -1,0 +1,4032 @@
+//! Owner: lane STORY-C1 (Opening Campaign Controller — Chapters 1, 2 & 3 State Machine +
+//! End-to-End Story Regression Gate).
+//! AI-assisted (Antigravity / Gemini 4 Neon).
+//!
+//! Clean-room, deterministic, engine-agnostic gameplay state machine orchestrating Borderlands 2's
+//! opening story arc from **Chapter 1 (Windshear Waste / `Glacial_P`)** -> **Chapter 2 (Southern
+//! Shelf / `SouthernShelf_P`)** -> **Chapter 3 (Three Horns Divide / `Ice_P`)** -> **Sanctuary
+//! hub hand-off (`Sanctuary_P`)**.
+//!
+//! Unifies all merged opening-campaign building blocks into a single authoritative controller
+//! without coupling directly to `wgpu` or `PlayWorld`:
+//! - [`ow_save::CampaignSaveState`] (`encode_campaign_kv` / `decode_campaign_kv`) for bit-exact
+//!   mid-campaign `SAVE & QUIT` / `CONTINUE` persistence and boss intro / defeat deduplication;
+//! - [`ow_assets::story_cast::StoryActorArchetype`] & [`ow_assets::story_cast::StoryAnimRole`] for
+//!   live 3D story NPCs, enemies, and early-game bosses;
+//! - [`crate::story_kismet::StoryKismetRunner`] for early-game Kismet event stepping and remote
+//!   door unlocks;
+//! - [`crate::doors::DoorsState`] & [`crate::doors::StoryInteractablesState`] for story switches,
+//!   quest pickups, destructible fuse boxes, powered barriers, and cannon turrets;
+//! - [`crate::fast_travel_station::LevelTravelPortalSet`] &
+//!   [`crate::fast_travel_station::CampaignTravelCarryover`] for story-gated zone transitions and
+//!   player carryover snapshots;
+//! - [`crate::hud_movie::WorldDiscoveryHudState`], [`crate::hud_movie::EchoCallerHudState`],
+//!   [`crate::hud_movie::MissionFanfareHudState`], [`crate::hud_movie::HudBootupHudState`], and
+//!   [`crate::hud_movie::MissionTrackerState`] for native HUD presentation;
+//! - [`crate::overlay::BossIntroCardRuntime`] & [`crate::overlay::early_game_boss_intro_spec`] for
+//!   graphic-novel freeze-frame boss intro title cards;
+//! - [`crate::audio::DialogLineRequest`] for VO / ECHO dialogue queueing.
+//!
+//! ## Verification Status (`UNVERIFIED` host stand-ins)
+//!
+//! All spawn-relative NPC/enemy/boss/interactable offsets, health/shield pools, aggro/interaction
+//! radii, HUD display durations, and own-words stand-in captions/subtitles in this module are
+//! **`UNVERIFIED`** clean-room host stand-ins (AGENTS.md rules 1 and 7). Zero game-derived
+//! payloads, verbatim Gearbox dialogue lines, or invented binary offsets appear in this file.
+
+use std::collections::VecDeque;
+
+use ow_assets::story_cast::{StoryActorArchetype, StoryAnimRole};
+use ow_assets::swf_movie::resolve_echo_portrait_url;
+use ow_core::num::{atan2_f64, cos_f64, sin_f64, sqrt_f64};
+use ow_mission::interactive::PLAYER_INTERACTION_DISTANCE;
+use ow_save::campaign::{
+    FLAG_BOOM_BEWM_DEFEATED, FLAG_CAPTAIN_FLYNT_DEFEATED, FLAG_CLAPTRAP_EYE_RETURNED,
+    FLAG_FIRST_GUN_LOOTED, FLAG_HUD_BOOTED, FLAG_KNUCKLE_DRAGGER_DEFEATED,
+    FLAG_LIARS_BERG_POWER_ON, FLAG_SANCTUARY_POWER_CORE_INSTALLED,
+};
+use ow_save::{CampaignChapter, CampaignSaveState, MissionSaveStatus, encode_campaign_kv};
+
+use crate::audio::DialogLineRequest;
+use crate::doors::{
+    DoorsState, StoryInteractEvent, StoryInteractable, StoryInteractableKind,
+    StoryInteractableState, StoryInteractablesState, TurretState, apply_events_to_doors,
+};
+use crate::fast_travel_station::{
+    CampaignTravelCarryover, DEFAULT_LEVEL_TRAVEL_TRIGGER_RADIUS_UU, LevelTravelPortal,
+    LevelTravelPortalSet, LevelTravelRequest, map_zone_profile_for,
+};
+use crate::hud_movie::{
+    EchoCallerHudState, HudBootupHudState, MissionFanfareHudState, MissionFanfareKind,
+    MissionTrackerLine, MissionTrackerState, WorldDiscoveryHudState,
+};
+use crate::overlay::{BossIntroCardRuntime, BossIntroCardView, early_game_boss_intro_spec};
+use crate::story_kismet::{StoryKismetCommand, StoryKismetRunner, StoryKismetSignal};
+
+// ------------------------------------------------------------------------------------------------
+// Canonical early-campaign identifiers & UNVERIFIED host tuning constants
+// ------------------------------------------------------------------------------------------------
+
+/// Chapter 1 mission ID (*My First Gun*; `UNVERIFIED` host stand-in).
+pub const MISSION_MY_FIRST_GUN: &str = "my_first_gun";
+/// Chapter 2 opening mission ID (*Cleaning Up the Berg*; `UNVERIFIED` host stand-in).
+pub const MISSION_CLEANING_UP_THE_BERG: &str = "cleaning_up_the_berg";
+/// Chapter 2 main mission ID (*Best Minion Ever*; `UNVERIFIED` host stand-in).
+pub const MISSION_BEST_MINION_EVER: &str = "best_minion_ever";
+/// Chapter 3 mission ID (*The Road to Sanctuary*; `UNVERIFIED` host stand-in).
+pub const MISSION_ROAD_TO_SANCTUARY: &str = "road_to_sanctuary";
+
+/// Chapter 1 pistol pickup milestone flag (`UNVERIFIED` host stand-in).
+pub const FLAG_GOT_FIRST_GUN: &str = "got_first_gun";
+/// Chapter 1 power switch / gate unlocked flag (`UNVERIFIED` host stand-in).
+pub const FLAG_GLACIAL_GATE_UNLOCKED: &str = "glacial_gate_unlocked";
+/// Chapter 1 Knuckle Dragger defeated short alias flag (`UNVERIFIED` host stand-in).
+pub const FLAG_KNUCKLE_DRAGGER_DEFEATED_ALIAS: &str = "knuckle_dragger_defeated";
+/// Chapter 1 Windshear Waste exit unlocked flag (`UNVERIFIED` host stand-in).
+pub const FLAG_GLACIAL_EXIT_UNLOCKED: &str = "glacial_exit_unlocked";
+/// Chapter 2 Captain Flynt defeated short alias flag (`UNVERIFIED` host stand-in).
+pub const FLAG_CAPTAIN_FLYNT_DEFEATED_ALIAS: &str = "captain_flynt_defeated";
+/// Chapter 2 Southern Shelf exit unlocked flag (`UNVERIFIED` host stand-in).
+pub const FLAG_SOUTHERN_SHELF_EXIT_UNLOCKED: &str = "southern_shelf_exit_unlocked";
+/// Chapter 3 Catch-A-Ride activation flag (`UNVERIFIED` host stand-in).
+pub const FLAG_CATCH_A_RIDE_ACTIVATED: &str = "catch_a_ride_activated";
+/// Chapter 3 Reiss bandit camp cleared flag (`UNVERIFIED` host stand-in).
+pub const FLAG_REISS_BANDITS_DEFEATED: &str = "reiss_bandits_defeated";
+/// Chapter 3 power core recovered flag (`UNVERIFIED` host stand-in).
+pub const FLAG_POWER_CORE_RECOVERED: &str = "power_core_recovered";
+/// Chapter 3 Three Horns Divide Sanctuary gate unlocked flag (`UNVERIFIED` host stand-in).
+pub const FLAG_ICE_SANCTUARY_GATE_UNLOCKED: &str = "ice_sanctuary_gate_unlocked";
+
+/// Boss identifier for Knuckle Dragger (matches [`early_game_boss_intro_spec`]).
+pub const BOSS_ID_KNUCKLE_DRAGGER: &str = "knuckle_dragger";
+/// Boss identifier for Boom & Bewm (matches [`early_game_boss_intro_spec`]).
+pub const BOSS_ID_BOOM_BEWM: &str = "boom_bewm";
+/// Boss identifier for Captain Flynt (matches [`early_game_boss_intro_spec`]).
+pub const BOSS_ID_CAPTAIN_FLYNT: &str = "captain_flynt";
+
+/// Chapter 1 pistol cabinet interactable ID (`UNVERIFIED` host stand-in).
+pub const INTERACTABLE_PISTOL_CABINET: &str = "pistol_cabinet";
+/// Chapter 1 Claptrap power switch interactable ID (`UNVERIFIED` host stand-in).
+pub const INTERACTABLE_CLAPTRAP_POWER_SWITCH: &str = "claptrap_power_switch";
+/// Chapter 1 Claptrap's Eye pickup ID (`UNVERIFIED` host stand-in).
+pub const INTERACTABLE_CLAPTRAP_EYE: &str = "claptrap_eye";
+/// Chapter 2 Liar's Berg electric fence fuse box ID (`UNVERIFIED` host stand-in).
+pub const INTERACTABLE_LIARS_BERG_FUSE_BOX: &str = "liars_berg_fuse_box";
+/// Chapter 2 Boom & Bewm hostile cannon turret ID (`UNVERIFIED` host stand-in).
+pub const INTERACTABLE_BIG_BERTHA_TURRET: &str = "big_bertha_turret";
+/// Chapter 3 Three Horns Divide Catch-A-Ride terminal ID (`UNVERIFIED` host stand-in).
+pub const INTERACTABLE_THREE_HORNS_CATCH_A_RIDE: &str = "three_horns_catch_a_ride";
+/// Chapter 3 Reiss Power Core pickup ID (`UNVERIFIED` host stand-in).
+pub const INTERACTABLE_REISS_POWER_CORE: &str = "reiss_power_core";
+
+/// Chapter 1 exit gate door tag (`UNVERIFIED` host stand-in).
+pub const DOOR_TAG_GLACIAL_GATE: &str = "glacial_gate";
+/// Chapter 2 Liar's Berg powered barrier door tag (`UNVERIFIED` host stand-in).
+pub const DOOR_TAG_LIARS_BERG_BARRIER: &str = "liars_berg_barrier";
+/// Chapter 2 Boom & Bewm arena exit gate door tag (`UNVERIFIED` host stand-in).
+pub const DOOR_TAG_BOOM_BEWM_GATE: &str = "boom_bewm_gate";
+
+/// Maximum `[E]` interaction range in Unreal units (matches `PLAYER_INTERACTION_DISTANCE`).
+pub const STORY_INTERACT_RANGE_UU: f32 = PLAYER_INTERACTION_DISTANCE;
+/// Proximity distance (uu) at which approaching Claptrap completes `"follow_claptrap"` (`UNVERIFIED`).
+const CLAPTRAP_FOLLOW_PROXIMITY_UU: f32 = 260.0;
+/// Sight/aggro trigger distance (uu) for one-shot boss intro cards (`UNVERIFIED`).
+const BOSS_INTRO_TRIGGER_RANGE_UU: f32 = 1_200.0;
+/// Distance (uu) within which hostile story actors orient and engage the player (`UNVERIFIED`).
+const ENEMY_AGGRO_RANGE_UU: f32 = 1_500.0;
+/// Distance (uu) within which hostile story actors enter melee attack animation (`UNVERIFIED`).
+const ENEMY_MELEE_RANGE_UU: f32 = 220.0;
+/// Distance (uu) within which friendly NPCs turn to face the player (`UNVERIFIED`).
+const NPC_LOOK_AT_RANGE_UU: f32 = 900.0;
+/// Maximum single-tick `dt_sec` accepted before clamping (`UNVERIFIED` safety bound).
+const MAX_STEP_DT_SEC: f32 = 10.0;
+/// Active display duration (seconds) for world discovery banners (`UNVERIFIED`).
+const WORLD_DISCOVERY_DISPLAY_SEC: f32 = 4.0;
+/// Active display duration (seconds) for mission acceptance/completion fanfares (`UNVERIFIED`).
+const MISSION_FANFARE_DISPLAY_SEC: f32 = 3.0;
+/// Active display duration (seconds) for the Chapter 1 HUD bootup sequence (`UNVERIFIED`).
+const HUD_BOOTUP_DURATION_SEC: f32 = 3.5;
+/// Friendly NPC talk-gesture animation duration (seconds) after interaction (`UNVERIFIED`).
+const NPC_TALK_ANIM_SEC: f32 = 2.5;
+/// Minimum cosine alignment for directional aim preference during `[E]` interact (`UNVERIFIED`).
+const INTERACT_AIM_DOT_MIN: f64 = 0.25;
+/// Close-range proximity distance (uu) allowing `[E]` interact regardless of exact pitch (`UNVERIFIED`).
+const INTERACT_CLOSE_PROXIMITY_UU: f64 = 180.0;
+/// Number of Bullymongs in Chapter 2's Liar's Berg opening wave (`UNVERIFIED`).
+const LIARS_BERG_BULLYMONG_WAVE_COUNT: u32 = 3;
+/// Destructible HP for Chapter 2's Liar's Berg electric fence fuse box (`UNVERIFIED`).
+const LIARS_BERG_FUSE_BOX_HP: f32 = 100.0;
+/// Destructible HP for Chapter 2's hostile Big Bertha cannon turret (`UNVERIFIED`).
+const BIG_BERTHA_TURRET_HP: f32 = 350.0;
+/// Trigger radius (uu) for Southern Shelf ship exit portal (`UNVERIFIED`).
+const SHIP_PORTAL_TRIGGER_RADIUS_UU: f32 = 320.0;
+/// Trigger radius (uu) for Three Horns Divide Sanctuary gate portal (`UNVERIFIED`).
+const SANCTUARY_PORTAL_TRIGGER_RADIUS_UU: f32 = 300.0;
+
+// ------------------------------------------------------------------------------------------------
+// Public Presentation & Outcome Types
+// ------------------------------------------------------------------------------------------------
+
+/// Overhead mission status marker above a friendly story NPC (`UNVERIFIED` host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StoryNpcMarker {
+    /// New mission available to accept (`[!]`).
+    Available,
+    /// Completed objective / mission ready to turn in (`[?]`).
+    TurnIn,
+}
+
+impl StoryNpcMarker {
+    /// Short ASCII badge string for HUD/world markers.
+    pub const fn badge(self) -> &'static str {
+        match self {
+            Self::Available => "[!]",
+            Self::TurnIn => "[?]",
+        }
+    }
+}
+
+/// Live 3D pose, animation role, combat vitals, and NPC marker for one visible opening-campaign
+/// story character, enemy, or boss (`UNVERIFIED` host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct EarlyCampaignActorPose {
+    pub id: String,
+    pub archetype: StoryActorArchetype,
+    pub display_name: String,
+    pub feet_pos_uu: [f32; 3],
+    pub yaw_rad: f32,
+    pub anim_role: StoryAnimRole,
+    pub anim_time_sec: f32,
+    pub hostile: bool,
+    pub is_boss: bool,
+    pub level: u32,
+    pub health: f32,
+    pub max_health: f32,
+    pub shield: f32,
+    pub max_shield: f32,
+    pub alive: bool,
+    pub mission_giver_marker: Option<StoryNpcMarker>,
+}
+
+/// Emitted when the player activates an unlocked physical [`LevelTravelPortal`], bundling the
+/// destination map/station together with the synchronized [`CampaignSaveState`] and its encoded
+/// `[campaign]` KV text snapshot for [`CampaignTravelCarryover`] (`UNVERIFIED` host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EarlyCampaignTravelTarget {
+    pub portal_id: String,
+    pub destination_map: String,
+    pub destination_station: Option<String>,
+    pub campaign_save: CampaignSaveState,
+    pub serialized_campaign_kv: String,
+}
+
+/// Category of `[E]` interaction resolved by [`EarlyCampaignController::interact`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EarlyCampaignInteractKind {
+    TalkedToNpc,
+    CollectedStoryPickup,
+    FlippedPowerSwitch,
+    ActivatedCatchARide,
+    FiredPlayerTurret,
+    ActivatedLevelTravel,
+    PortalLocked,
+}
+
+/// Result returned by [`EarlyCampaignController::interact`].
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EarlyCampaignInteractOutcome {
+    pub target_id: String,
+    pub kind: EarlyCampaignInteractKind,
+    /// `true` on the one-shot interaction when the player loots the Chapter 1 starter pistol.
+    pub grant_starter_pistol: bool,
+    pub unlocked_door_tags: Vec<String>,
+    pub level_travel: Option<EarlyCampaignTravelTarget>,
+}
+
+/// Result returned by [`EarlyCampaignController::apply_weapon_damage_at`].
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct EarlyCampaignDamageOutcome {
+    pub hit_actor_ids: Vec<String>,
+    pub defeated_actor_ids: Vec<String>,
+    pub defeated_boss_ids: Vec<String>,
+    pub destroyed_interactable_ids: Vec<String>,
+    pub unlocked_door_tags: Vec<String>,
+    pub total_damage_dealt: f32,
+}
+
+/// Complete per-frame world, HUD, audio, boss-card, and level-travel presentation snapshot emitted
+/// by [`EarlyCampaignController::step`] (`UNVERIFIED` host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct EarlyCampaignFrameOutput {
+    pub world_discovery: Option<WorldDiscoveryHudState>,
+    pub echo_caller: Option<EchoCallerHudState>,
+    pub mission_fanfare: Option<MissionFanfareHudState>,
+    pub hud_bootup: Option<HudBootupHudState>,
+    pub mission_tracker: Option<MissionTrackerState>,
+    pub boss_intro_card: Option<BossIntroCardView>,
+    pub freeze_frame_alpha: f32,
+    pub dialog_requests: Vec<DialogLineRequest>,
+    pub actors: Vec<EarlyCampaignActorPose>,
+    pub waypoint_world_uu: Option<[f32; 3]>,
+    pub interact_prompt: Option<String>,
+    pub pending_level_travel: Option<EarlyCampaignTravelTarget>,
+    /// Edge-triggered `true` on the tick immediately following Chapter 1 pistol cabinet pickup.
+    pub grant_starter_pistol: bool,
+}
+
+// ------------------------------------------------------------------------------------------------
+// Internal Chapter & Actor State
+// ------------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MapMode {
+    Chapter1Glacial,
+    Chapter2SouthernShelf,
+    Chapter3ThreeHornsDivide,
+    SanctuaryHub,
+    Unknown,
+}
+
+impl MapMode {
+    fn from_map_name(map_name: &str) -> Self {
+        let lower = map_name.trim().to_ascii_lowercase();
+        let leaf = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
+        let stem = leaf.strip_suffix(".upk").unwrap_or(leaf);
+        match stem {
+            "glacial_p" | "glacial" | "glacialintro_p" | "glacialintro" | "windshearwaste" => {
+                Self::Chapter1Glacial
+            }
+            "southernshelf_p" | "southernshelf" => Self::Chapter2SouthernShelf,
+            "ice_p" | "ice" | "threehornsdivide_p" | "threehornsdivide" => {
+                Self::Chapter3ThreeHornsDivide
+            }
+            "sanctuary_p" | "sanctuary" | "sanctuaryair_p" | "sanctuaryair" => Self::SanctuaryHub,
+            _ => Self::Unknown,
+        }
+    }
+
+    fn zone_banner_title(self, map_name: &str) -> Option<String> {
+        match self {
+            Self::Chapter1Glacial => Some("WINDSHEAR WASTE".to_string()),
+            Self::Chapter2SouthernShelf => Some("SOUTHERN SHELF".to_string()),
+            Self::Chapter3ThreeHornsDivide => Some("THREE HORNS DIVIDE".to_string()),
+            Self::SanctuaryHub => Some("SANCTUARY".to_string()),
+            Self::Unknown => {
+                let trimmed = map_name.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(map_zone_profile_for(trimmed).display_name.to_ascii_uppercase())
+                }
+            }
+        }
+    }
+
+    fn canonical_chapter(self) -> Option<CampaignChapter> {
+        match self {
+            Self::Chapter1Glacial => Some(CampaignChapter::WindshearWaste),
+            Self::Chapter2SouthernShelf => Some(CampaignChapter::SouthernShelf),
+            Self::Chapter3ThreeHornsDivide => Some(CampaignChapter::ThreeHornsDivide),
+            Self::SanctuaryHub => Some(CampaignChapter::Sanctuary),
+            Self::Unknown => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ManagedStoryActor {
+    id: String,
+    archetype: StoryActorArchetype,
+    display_name: String,
+    feet_pos_uu: [f32; 3],
+    yaw_rad: f32,
+    anim_role: StoryAnimRole,
+    anim_time_sec: f32,
+    hostile: bool,
+    is_boss: bool,
+    boss_key: Option<&'static str>,
+    encounter_tag: Option<&'static str>,
+    level: u32,
+    health: f32,
+    max_health: f32,
+    shield: f32,
+    max_shield: f32,
+    alive: bool,
+    visible: bool,
+    talk_timer_sec: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ActorVitals {
+    level: u32,
+    max_health: f32,
+    max_shield: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DialogDelivery {
+    is_echo: bool,
+    priority: u8,
+    duration_sec: f32,
+}
+
+impl ManagedStoryActor {
+    fn friendly(
+        id: &str,
+        archetype: StoryActorArchetype,
+        feet_pos_uu: [f32; 3],
+        yaw_rad: f32,
+        level: u32,
+    ) -> Self {
+        Self {
+            id: id.to_string(),
+            archetype,
+            display_name: archetype.display_name().to_string(),
+            feet_pos_uu,
+            yaw_rad,
+            anim_role: StoryAnimRole::Idle,
+            anim_time_sec: 0.0,
+            hostile: false,
+            is_boss: false,
+            boss_key: None,
+            encounter_tag: None,
+            level,
+            health: 100.0,
+            max_health: 100.0,
+            shield: 0.0,
+            max_shield: 0.0,
+            alive: true,
+            visible: true,
+            talk_timer_sec: 0.0,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn hostile(
+        id: &str,
+        archetype: StoryActorArchetype,
+        feet_pos_uu: [f32; 3],
+        yaw_rad: f32,
+        vitals: ActorVitals,
+        boss_key: Option<&'static str>,
+        encounter_tag: Option<&'static str>,
+        visible: bool,
+        alive: bool,
+    ) -> Self {
+        let hp = if alive { vitals.max_health } else { 0.0 };
+        let sh = if alive { vitals.max_shield } else { 0.0 };
+        Self {
+            id: id.to_string(),
+            archetype,
+            display_name: archetype.display_name().to_string(),
+            feet_pos_uu,
+            yaw_rad,
+            anim_role: if alive { StoryAnimRole::Idle } else { StoryAnimRole::Death },
+            anim_time_sec: 0.0,
+            hostile: true,
+            is_boss: boss_key.is_some() || archetype.is_boss(),
+            boss_key,
+            encounter_tag,
+            level: vitals.level,
+            health: hp,
+            max_health: vitals.max_health,
+            shield: sh,
+            max_shield: vitals.max_shield,
+            alive,
+            visible,
+            talk_timer_sec: 0.0,
+        }
+    }
+
+    fn hit_center_uu(&self) -> [f32; 3] {
+        [
+            self.feet_pos_uu[0],
+            self.feet_pos_uu[1],
+            self.feet_pos_uu[2] + 0.5 * self.archetype.capsule_height_uu(),
+        ]
+    }
+
+    fn hit_radius_uu(&self) -> f32 {
+        (0.45 * self.archetype.capsule_height_uu()).max(48.0)
+    }
+
+    fn to_pose(&self, marker: Option<StoryNpcMarker>) -> EarlyCampaignActorPose {
+        EarlyCampaignActorPose {
+            id: self.id.clone(),
+            archetype: self.archetype,
+            display_name: self.display_name.clone(),
+            feet_pos_uu: self.feet_pos_uu,
+            yaw_rad: self.yaw_rad,
+            anim_role: self.anim_role,
+            anim_time_sec: self.anim_time_sec,
+            hostile: self.hostile,
+            is_boss: self.is_boss,
+            level: self.level,
+            health: self.health,
+            max_health: self.max_health,
+            shield: self.shield,
+            max_shield: self.max_shield,
+            alive: self.alive,
+            mission_giver_marker: marker,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ActiveEchoBanner {
+    state: EchoCallerHudState,
+    remaining_sec: f32,
+}
+
+// ------------------------------------------------------------------------------------------------
+// EarlyCampaignController
+// ------------------------------------------------------------------------------------------------
+
+/// Authoritative opening-campaign state machine unifying Chapters 1, 2, 3, and the Sanctuary hub
+/// hand-off (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone)]
+pub struct EarlyCampaignController {
+    map_name: String,
+    mode: MapMode,
+    spawn_origin_uu: [f32; 3],
+    save: CampaignSaveState,
+    kismet: StoryKismetRunner,
+    interactables: StoryInteractablesState,
+    portals: LevelTravelPortalSet,
+    boss_intro: BossIntroCardRuntime,
+    actors: Vec<ManagedStoryActor>,
+    entry_events_emitted: bool,
+
+    // Timed HUD states
+    world_discovery: Option<WorldDiscoveryHudState>,
+    world_discovery_remaining_sec: f32,
+    mission_fanfare: Option<MissionFanfareHudState>,
+    mission_fanfare_remaining_sec: f32,
+    hud_bootup: Option<HudBootupHudState>,
+    hud_bootup_remaining_sec: f32,
+    active_echo: Option<ActiveEchoBanner>,
+    pending_echo_queue: VecDeque<ActiveEchoBanner>,
+
+    // Per-step outbound queues & monotonic IDs
+    pending_dialogs: Vec<DialogLineRequest>,
+    pending_kismet_signals: Vec<StoryKismetSignal>,
+    pending_level_travel: Option<EarlyCampaignTravelTarget>,
+    pending_grant_starter_pistol: bool,
+    next_dialog_line_id: u64,
+    next_discovery_seq: u64,
+    next_fanfare_seq: u64,
+    next_bootup_seq: u64,
+}
+
+impl EarlyCampaignController {
+    /// Constructs a campaign controller for `map_name`, anchoring NPCs, enemies, bosses, and
+    /// story interactables relative to `spawn_origin_uu` while restoring exact mid-campaign state
+    /// from `save` and preserving cooked or caller-provided `portals`.
+    pub fn for_map(
+        map_name: &str,
+        spawn_origin_uu: [f32; 3],
+        mut save: CampaignSaveState,
+        portals: LevelTravelPortalSet,
+    ) -> Self {
+        let origin = sanitize_pos(spawn_origin_uu);
+        let mode = MapMode::from_map_name(map_name);
+        let clean_map_name = sanitize_map_label(map_name);
+
+        save.sanitize();
+
+        // Advance campaign chapter monotonically and record current map stem.
+        if let Some(target_chapter) = mode.canonical_chapter() {
+            let next_chapter = if save.chapter < target_chapter {
+                target_chapter
+            } else {
+                save.chapter
+            };
+            let existing_spawn = save.last_spawn_tag.clone();
+            save.set_chapter_and_map(next_chapter, &clean_map_name, existing_spawn.as_deref());
+        } else if !clean_map_name.is_empty() {
+            let existing_spawn = save.last_spawn_tag.clone();
+            let chapter = save.chapter;
+            save.set_chapter_and_map(chapter, &clean_map_name, existing_spawn.as_deref());
+        }
+
+        // Preserve caller-supplied / cooked portals when present; otherwise seed spawn-anchored
+        // stand-in portals for known opening-campaign maps so transitions remain reachable.
+        let portals = if portals.portals().is_empty() {
+            build_spawn_anchored_portals(mode, origin)
+        } else {
+            portals
+        };
+
+        let kismet = StoryKismetRunner::for_early_game_map(&clean_map_name);
+        let mut interactables = StoryInteractablesState::empty();
+        let mut actors = Vec::new();
+
+        match mode {
+            MapMode::Chapter1Glacial => {
+                init_chapter1_glacial(origin, &mut save, &mut actors, &mut interactables);
+            }
+            MapMode::Chapter2SouthernShelf => {
+                init_chapter2_southern_shelf(origin, &mut save, &mut actors, &mut interactables);
+            }
+            MapMode::Chapter3ThreeHornsDivide => {
+                init_chapter3_three_horns(origin, &mut save, &mut actors, &mut interactables);
+            }
+            MapMode::SanctuaryHub => {
+                init_sanctuary_hub(origin, &mut save, &mut actors);
+            }
+            MapMode::Unknown => {}
+        }
+
+        save.sanitize();
+
+        Self {
+            map_name: clean_map_name,
+            mode,
+            spawn_origin_uu: origin,
+            save,
+            kismet,
+            interactables,
+            portals,
+            boss_intro: BossIntroCardRuntime::new(),
+            actors,
+            entry_events_emitted: false,
+            world_discovery: None,
+            world_discovery_remaining_sec: 0.0,
+            mission_fanfare: None,
+            mission_fanfare_remaining_sec: 0.0,
+            hud_bootup: None,
+            hud_bootup_remaining_sec: 0.0,
+            active_echo: None,
+            pending_echo_queue: VecDeque::new(),
+            pending_dialogs: Vec::new(),
+            pending_kismet_signals: Vec::new(),
+            pending_level_travel: None,
+            pending_grant_starter_pistol: false,
+            next_dialog_line_id: 1,
+            next_discovery_seq: 1,
+            next_fanfare_seq: 1,
+            next_bootup_seq: 1,
+        }
+    }
+
+    /// Advances story triggers, timers, Kismet signals, boss intro cards, NPC facing/animations,
+    /// turret firing arcs, and contextual prompts by `dt_sec`.
+    ///
+    /// Strictly deterministic and NaN/Inf-safe: non-finite or `<= 0.0` `dt_sec` and non-finite
+    /// player positions never corrupt state or panic.
+    pub fn step(
+        &mut self,
+        dt_sec: f32,
+        player_pos_uu: [f32; 3],
+        player_yaw_rad: f32,
+        doors: &mut DoorsState,
+    ) -> EarlyCampaignFrameOutput {
+        let dt = sanitize_dt(dt_sec);
+        let player_pos_valid = is_finite_vec3(player_pos_uu);
+        let safe_player_pos = if player_pos_valid {
+            player_pos_uu
+        } else {
+            self.spawn_origin_uu
+        };
+        let safe_yaw = if player_yaw_rad.is_finite() { player_yaw_rad } else { 0.0 };
+
+        // 1. Advance existing HUD, ECHO, boss intro card, and portal debounce timers before
+        //    emitting first-tick map arrival beats so a large initial `dt` never expires arrival
+        //    banners before the caller observes them.
+        self.advance_hud_timers(dt);
+        self.boss_intro.step(dt);
+        self.portals.tick(dt);
+
+        // 2. First-tick map arrival beats (world discovery, Chapter 1 bootup, arrival ECHO lines).
+        if !self.entry_events_emitted {
+            self.entry_events_emitted = true;
+            self.emit_map_entry_events(doors);
+        }
+
+        // 3. Advance hostile turret fire-arc cooldowns. Hostile turret shots emit
+        //    `target_door_tag: None` and therefore never unlock player gates.
+        if dt > 0.0 {
+            let hostile_target = player_pos_valid.then_some(safe_player_pos);
+            let turret_events = self.interactables.step_turrets(dt, hostile_target);
+            if !turret_events.is_empty() {
+                let _ = apply_events_to_doors(&turret_events, doors);
+            }
+        }
+
+        // 4. Step Kismet story runner and apply any remote door commands.
+        let signals = std::mem::take(&mut self.pending_kismet_signals);
+        let kismet_cmds = self.kismet.step(dt, safe_player_pos, &signals);
+        for cmd in kismet_cmds {
+            match cmd {
+                StoryKismetCommand::UnlockDoor { tag } => {
+                    doors.unlock_by_tag(&tag);
+                }
+                StoryKismetCommand::SetDoorOpen { tag, open } => {
+                    let _ = doors.set_open_by_tag(&tag, open);
+                }
+                _ => {}
+            }
+        }
+
+        // 5. Proximity story beats (Chapter 1 follow Claptrap, boss intro triggers).
+        if player_pos_valid {
+            self.evaluate_proximity_story_beats(safe_player_pos);
+        }
+
+        // 6. Update actor animations & facing (freeze hostile animation during boss card hold).
+        let freeze_alpha = self.boss_intro.freeze_frame_alpha();
+        self.update_actors(dt, safe_player_pos, player_pos_valid, freeze_alpha);
+
+        // 7. Evaluate physical travel portals (prompts + optional walk-in portal triggers).
+        let portal_trigger = if player_pos_valid {
+            self.portals
+                .update(safe_player_pos, false, &self.save.story_flags)
+        } else {
+            crate::fast_travel_station::LevelTravelTrigger::empty()
+        };
+        if let Some(req) = portal_trigger.request {
+            let target = self.build_travel_target(&req);
+            self.pending_level_travel = Some(target);
+        }
+
+        // 8. Compute contextual `[E]` prompt and active objective diamond waypoint.
+        let forward_uu = yaw_to_forward_vec3(safe_yaw);
+        let interact_prompt = if player_pos_valid {
+            self.resolve_interact_prompt(safe_player_pos, forward_uu, portal_trigger.prompt)
+        } else {
+            None
+        };
+        let waypoint_world_uu = self.compute_active_waypoint();
+
+        // 9. Build outbound frame snapshot.
+        let actors = self.build_actor_poses();
+        let mission_tracker = self.build_mission_tracker();
+        let dialog_requests = std::mem::take(&mut self.pending_dialogs);
+        let pending_level_travel = self.pending_level_travel.take();
+        let grant_starter_pistol = std::mem::take(&mut self.pending_grant_starter_pistol);
+
+        EarlyCampaignFrameOutput {
+            world_discovery: self.world_discovery.clone(),
+            echo_caller: self.active_echo.as_ref().map(|e| e.state.clone()),
+            mission_fanfare: self.mission_fanfare.clone(),
+            hud_bootup: self.hud_bootup,
+            mission_tracker,
+            boss_intro_card: self.boss_intro.active_view(),
+            freeze_frame_alpha: freeze_alpha,
+            dialog_requests,
+            actors,
+            waypoint_world_uu,
+            interact_prompt,
+            pending_level_travel,
+            grant_starter_pistol,
+        }
+    }
+
+    /// Resolves a player `[E]` interaction near `player_pos_uu` looking along `player_forward_uu`:
+    /// talks to story NPCs, collects story pickups (pistol cabinet, Claptrap's Eye, Power Core),
+    /// flips switches, activates Catch-A-Ride, fires player-operable turrets, or activates unlocked
+    /// [`LevelTravelPortal`]s (refusing locked portals until required story flags are set).
+    pub fn interact(
+        &mut self,
+        player_pos_uu: [f32; 3],
+        player_forward_uu: [f32; 3],
+        doors: &mut DoorsState,
+    ) -> Option<EarlyCampaignInteractOutcome> {
+        if !is_finite_vec3(player_pos_uu) || !is_finite_vec3(player_forward_uu) {
+            return None;
+        }
+
+        // Priority 1: Check eligible `[E]` story interactables (pickups, switches, Catch-A-Ride,
+        // player-operable turrets) and friendly interactive NPCs, picking the best aimed / closest.
+        let candidate = self.pick_best_interact_candidate(player_pos_uu, player_forward_uu);
+        match candidate {
+            Some(InteractCandidate::StoryProp(idx)) => {
+                let id = self.interactables.items()[idx].id.clone();
+                if let Some(event) = self.interactables.interact_by_id(&id) {
+                    return Some(self.handle_story_interact_event(event, doors));
+                }
+            }
+            Some(InteractCandidate::Npc(idx)) => {
+                return Some(self.handle_npc_interact(idx));
+            }
+            None => {}
+        }
+
+        // Priority 2: Physical `LevelTravelPortal` in trigger range.
+        let trigger = self
+            .portals
+            .update(player_pos_uu, true, &self.save.story_flags);
+        if let Some(req) = trigger.request {
+            let target = self.build_travel_target(&req);
+            self.pending_level_travel = Some(target.clone());
+            return Some(EarlyCampaignInteractOutcome {
+                target_id: req.portal_id,
+                kind: EarlyCampaignInteractKind::ActivatedLevelTravel,
+                grant_starter_pistol: false,
+                unlocked_door_tags: Vec::new(),
+                level_travel: Some(target),
+            });
+        }
+        if trigger.locked
+            && let Some(portal_id) = trigger.nearby_portal_id
+        {
+            return Some(EarlyCampaignInteractOutcome {
+                target_id: portal_id,
+                kind: EarlyCampaignInteractKind::PortalLocked,
+                grant_starter_pistol: false,
+                unlocked_door_tags: Vec::new(),
+                level_travel: None,
+            });
+        }
+
+        None
+    }
+
+    /// Applies weapon or splash damage at `hit_pos_uu` with `radius_uu` and `damage` to visible
+    /// hostile story actors (enemies & bosses) and intact destructible story props
+    /// (`DestructibleFuseBox`, `CannonTurret`), updating boss defeats, objective progress,
+    /// quest drops, and linked door barriers.
+    pub fn apply_weapon_damage_at(
+        &mut self,
+        hit_pos_uu: [f32; 3],
+        radius_uu: f32,
+        damage: f32,
+        doors: &mut DoorsState,
+    ) -> EarlyCampaignDamageOutcome {
+        let mut outcome = EarlyCampaignDamageOutcome::default();
+        if !is_finite_vec3(hit_pos_uu)
+            || !radius_uu.is_finite()
+            || radius_uu < 0.0
+            || !damage.is_finite()
+            || damage <= 0.0
+        {
+            return outcome;
+        }
+
+        // 1. Damage intact destructible story props (fuse boxes, cannon turrets).
+        let prop_events = self
+            .interactables
+            .apply_projectile_hit(hit_pos_uu, radius_uu, damage);
+        if !prop_events.is_empty() {
+            let _ = apply_events_to_doors(&prop_events, doors);
+            for ev in prop_events {
+                if let StoryInteractEvent::Destroyed {
+                    id,
+                    kind,
+                    target_door_tag,
+                    ..
+                } = ev
+                {
+                    outcome.destroyed_interactable_ids.push(id.clone());
+                    if let Some(tag) = target_door_tag
+                        && kind != StoryInteractableKind::CannonTurret
+                    {
+                        outcome.unlocked_door_tags.push(tag);
+                    }
+                    self.on_interactable_destroyed(&id, kind, doors, &mut outcome.unlocked_door_tags);
+                }
+            }
+        }
+
+        // 2. Damage visible alive hostile story actors (enemies and bosses).
+        let mut newly_defeated_encounters: Vec<(&'static str, [f32; 3])> = Vec::new();
+        let mut newly_defeated_boss_keys: Vec<(&'static str, [f32; 3])> = Vec::new();
+
+        for actor in &mut self.actors {
+            if !actor.visible || !actor.hostile || !actor.alive {
+                continue;
+            }
+            let eff_r = f64::from(radius_uu) + f64::from(actor.hit_radius_uu());
+            let hit_center = actor.hit_center_uu();
+            let hits_torso = dist_sq_f64(hit_pos_uu, hit_center)
+                .is_some_and(|d2| d2 <= eff_r * eff_r);
+            let hits_feet = dist_sq_f64(hit_pos_uu, actor.feet_pos_uu)
+                .is_some_and(|d2| d2 <= eff_r * eff_r);
+            if !hits_torso && !hits_feet {
+                continue;
+            }
+
+            let mut remaining = damage;
+            let mut dealt = 0.0f32;
+            if actor.shield > 0.0 {
+                let absorbed = actor.shield.min(remaining);
+                actor.shield = (actor.shield - absorbed).max(0.0);
+                remaining -= absorbed;
+                dealt += absorbed;
+            }
+            if remaining > 0.0 && actor.health > 0.0 {
+                let hp_loss = actor.health.min(remaining);
+                actor.health = (actor.health - hp_loss).max(0.0);
+                dealt += hp_loss;
+            }
+
+            outcome.hit_actor_ids.push(actor.id.clone());
+            outcome.total_damage_dealt += dealt;
+
+            if actor.health <= 0.0 {
+                actor.alive = false;
+                actor.anim_role = StoryAnimRole::Death;
+                actor.anim_time_sec = 0.0;
+                outcome.defeated_actor_ids.push(actor.id.clone());
+                if let Some(tag) = actor.encounter_tag {
+                    newly_defeated_encounters.push((tag, actor.feet_pos_uu));
+                }
+                if let Some(boss_key) = actor.boss_key {
+                    newly_defeated_boss_keys.push((boss_key, actor.feet_pos_uu));
+                }
+            }
+        }
+
+        // 3. Process wave & boss defeats cleanly after releasing the mutable actor borrow.
+        for (boss_key, pos) in newly_defeated_boss_keys {
+            self.handle_boss_member_defeated(
+                boss_key,
+                pos,
+                doors,
+                &mut outcome.defeated_boss_ids,
+                &mut outcome.unlocked_door_tags,
+            );
+        }
+        for (wave_tag, pos) in newly_defeated_encounters {
+            self.handle_encounter_member_defeated(wave_tag, pos);
+        }
+
+        outcome
+    }
+
+    /// Satisfies Chapter 3's Catch-A-Ride objective cleanly when the player enters an Outrunner or
+    /// other vehicle in Three Horns Divide (`Ice_P`).
+    pub fn notify_vehicle_entered(&mut self) {
+        if self.mode != MapMode::Chapter3ThreeHornsDivide {
+            return;
+        }
+        self.complete_catch_a_ride_objective();
+    }
+
+    /// Returns the always-synchronized [`CampaignSaveState`] for `SAVE & QUIT` or travel carryover.
+    pub fn save_state(&self) -> &CampaignSaveState {
+        &self.save
+    }
+
+    /// Borrows the current map's [`StoryInteractablesState`].
+    pub fn interactables(&self) -> &StoryInteractablesState {
+        &self.interactables
+    }
+
+    /// Borrows the current map's [`LevelTravelPortalSet`].
+    pub fn portals(&self) -> &LevelTravelPortalSet {
+        &self.portals
+    }
+
+    /// Borrows the live [`StoryKismetRunner`] for diagnostics and testing.
+    pub fn kismet(&self) -> &StoryKismetRunner {
+        &self.kismet
+    }
+
+    /// Current persisted [`CampaignChapter`].
+    pub fn active_chapter(&self) -> CampaignChapter {
+        self.save.chapter
+    }
+
+    /// Peeks at any pending [`EarlyCampaignTravelTarget`] staged by [`Self::interact`].
+    pub fn pending_level_travel(&self) -> Option<&EarlyCampaignTravelTarget> {
+        self.pending_level_travel.as_ref()
+    }
+
+    /// Consumes and returns any staged [`EarlyCampaignTravelTarget`].
+    pub fn take_pending_level_travel(&mut self) -> Option<EarlyCampaignTravelTarget> {
+        self.pending_level_travel.take()
+    }
+
+    /// Builds a sanitized [`CampaignTravelCarryover`] snapshot combining player combat/wallet stats
+    /// with the controller's live story flags, discovered zones, active mission, and completed
+    /// missions for cross-map travel (`UNVERIFIED` host stand-in).
+    #[allow(clippy::too_many_arguments)]
+    pub fn export_carryover(
+        &self,
+        destination_map: &str,
+        destination_station: Option<&str>,
+        player_level: u32,
+        player_xp: u32,
+        health: f32,
+        max_health: f32,
+        shield: f32,
+        max_shield: f32,
+        money: u32,
+        eridium: u32,
+    ) -> CampaignTravelCarryover {
+        let mut completed_missions: Vec<String> = self
+            .save
+            .mission_progress
+            .iter()
+            .filter(|(_, record)| record.status == MissionSaveStatus::Completed)
+            .map(|(id, _)| id.clone())
+            .collect();
+        completed_missions.sort();
+
+        let fallback_spawn = destination_station
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                let dest = destination_map.trim();
+                if dest.is_empty() {
+                    self.save.last_spawn_tag.clone()
+                } else {
+                    Some(format!("Spawn_{dest}"))
+                }
+            });
+
+        let mut carryover = CampaignTravelCarryover {
+            level: player_level,
+            xp: player_xp,
+            health,
+            max_health,
+            shield,
+            max_shield,
+            money,
+            eridium,
+            active_mission_id: self.save.active_mission_id.clone(),
+            completed_missions,
+            story_flags: self.save.story_flags.clone(),
+            discovered_zones: self.save.discovered_zones.clone(),
+            target_spawn_tag: fallback_spawn,
+            ..CampaignTravelCarryover::default()
+        };
+        carryover.sanitize();
+        carryover
+    }
+
+    // --------------------------------------------------------------------------------------------
+    // Internal: Map Entry & Timed HUD Management
+    // --------------------------------------------------------------------------------------------
+
+    fn emit_map_entry_events(&mut self, doors: &mut DoorsState) {
+        if let Some(zone_title) = self.mode.zone_banner_title(&self.map_name) {
+            let is_first = self.save.record_zone_visit(&zone_title);
+            self.trigger_world_discovery(zone_title, is_first);
+        }
+
+        match self.mode {
+            MapMode::Chapter1Glacial => {
+                // Re-apply already-unlocked gates on reload.
+                if self.save.has_story_flag(FLAG_GLACIAL_GATE_UNLOCKED) {
+                    doors.unlock_by_tag(DOOR_TAG_GLACIAL_GATE);
+                    let _ = doors.set_open_by_tag(DOOR_TAG_GLACIAL_GATE, true);
+                }
+                if self.save.has_story_flag(FLAG_GLACIAL_EXIT_UNLOCKED)
+                    || self.save.has_story_flag(FLAG_CLAPTRAP_EYE_RETURNED)
+                    || self.save.has_story_flag(FLAG_KNUCKLE_DRAGGER_DEFEATED)
+                {
+                    doors.unlock_by_tag("windshear_exit_gate");
+                    let _ = doors.set_open_by_tag("windshear_exit_gate", true);
+                }
+
+                // One-shot Chapter 1 Claptrap HUD digistruct bootup sequence (`p1.init`).
+                if !self.save.has_story_flag(FLAG_HUD_BOOTED) {
+                    self.save.mark_story_flag(FLAG_HUD_BOOTED);
+                    self.trigger_hud_bootup();
+                    self.queue_dialog_and_echo(
+                        "Claptrap",
+                        "Echo-Claptrap",
+                        "[UNVERIFIED] Claptrap welcomes the Vault Hunter to Windshear Waste and starts ECHO HUD calibration.",
+                        DialogDelivery { is_echo: true, priority: 90, duration_sec: 4.0 },
+                    );
+                    if self.save.mission_status(MISSION_MY_FIRST_GUN) == MissionSaveStatus::Active {
+                        self.trigger_mission_fanfare(
+                            MissionFanfareKind::Accepted,
+                            "MY FIRST GUN",
+                            Some("Follow Claptrap"),
+                        );
+                    }
+                }
+            }
+            MapMode::Chapter2SouthernShelf => {
+                // Re-apply already-disabled barrier / unlocked Boom Bewm gate on reload.
+                if self.save.has_story_flag(FLAG_LIARS_BERG_POWER_ON) {
+                    doors.disable_barrier_by_fuse_box(INTERACTABLE_LIARS_BERG_FUSE_BOX);
+                    doors.unlock_by_tag(DOOR_TAG_LIARS_BERG_BARRIER);
+                }
+                if self.save.is_boss_defeated(BOSS_ID_BOOM_BEWM)
+                    || self.save.has_story_flag(FLAG_BOOM_BEWM_DEFEATED)
+                {
+                    doors.unlock_by_tag(DOOR_TAG_BOOM_BEWM_GATE);
+                    let _ = doors.set_open_by_tag(DOOR_TAG_BOOM_BEWM_GATE, true);
+                }
+
+                if self.save.mission_status(MISSION_CLEANING_UP_THE_BERG)
+                    == MissionSaveStatus::Active
+                    && !self.has_completed_objective(MISSION_CLEANING_UP_THE_BERG, "clear_liars_berg")
+                {
+                    self.queue_dialog_and_echo(
+                        "Sir Hammerlock",
+                        "Echo-SirHammerlock",
+                        "[UNVERIFIED] Sir Hammerlock reports Bullymongs attacking Liar's Berg.",
+                        DialogDelivery { is_echo: true, priority: 80, duration_sec: 3.5 },
+                    );
+                    self.trigger_mission_fanfare(
+                        MissionFanfareKind::Accepted,
+                        "CLEANING UP THE BERG",
+                        Some("Clear Bullymong attackers in Liar's Berg"),
+                    );
+                }
+            }
+            MapMode::Chapter3ThreeHornsDivide => {
+                if self.save.mission_status(MISSION_ROAD_TO_SANCTUARY) == MissionSaveStatus::Active
+                {
+                    self.queue_dialog_and_echo(
+                        "Scooter",
+                        "Echo-Scooter",
+                        "[UNVERIFIED] Scooter hails the Vault Hunter over ECHO to fire up the Catch-A-Ride station.",
+                        DialogDelivery { is_echo: true, priority: 85, duration_sec: 4.0 },
+                    );
+                    self.trigger_mission_fanfare(
+                        MissionFanfareKind::Accepted,
+                        "THE ROAD TO SANCTUARY",
+                        Some("Activate the Catch-A-Ride station"),
+                    );
+                }
+            }
+            MapMode::SanctuaryHub => {
+                self.save.new_game_intro_completed = true;
+                self.save.unlock_fast_travel("Station_Sanctuary");
+                if self.save.has_story_flag(FLAG_SANCTUARY_POWER_CORE_INSTALLED)
+                    && self.save.mission_status(MISSION_ROAD_TO_SANCTUARY)
+                        != MissionSaveStatus::Completed
+                {
+                    self.save.complete_mission(MISSION_ROAD_TO_SANCTUARY);
+                }
+            }
+            MapMode::Unknown => {}
+        }
+    }
+
+    fn advance_hud_timers(&mut self, dt: f32) {
+        if dt <= 0.0 {
+            return;
+        }
+        if self.world_discovery_remaining_sec > 0.0 {
+            self.world_discovery_remaining_sec = (self.world_discovery_remaining_sec - dt).max(0.0);
+            if self.world_discovery_remaining_sec <= 0.0 {
+                self.world_discovery = None;
+            }
+        }
+        if self.mission_fanfare_remaining_sec > 0.0 {
+            self.mission_fanfare_remaining_sec = (self.mission_fanfare_remaining_sec - dt).max(0.0);
+            if self.mission_fanfare_remaining_sec <= 0.0 {
+                self.mission_fanfare = None;
+            }
+        }
+        if self.hud_bootup_remaining_sec > 0.0 {
+            self.hud_bootup_remaining_sec = (self.hud_bootup_remaining_sec - dt).max(0.0);
+            if self.hud_bootup_remaining_sec <= 0.0 {
+                self.hud_bootup = None;
+            }
+        }
+        if let Some(active) = self.active_echo.as_mut() {
+            active.remaining_sec = (active.remaining_sec - dt).max(0.0);
+            if active.remaining_sec <= 0.0 {
+                self.active_echo = self.pending_echo_queue.pop_front();
+            }
+        } else if let Some(next) = self.pending_echo_queue.pop_front() {
+            self.active_echo = Some(next);
+        }
+    }
+
+    fn trigger_world_discovery(&mut self, area_name: String, is_first_discovery: bool) {
+        let seq = self.next_discovery_seq;
+        self.next_discovery_seq = self.next_discovery_seq.saturating_add(1);
+        self.world_discovery = Some(WorldDiscoveryHudState {
+            area_name,
+            discovered_label: None,
+            is_first_discovery,
+            sequence_id: seq,
+        });
+        self.world_discovery_remaining_sec = WORLD_DISCOVERY_DISPLAY_SEC;
+    }
+
+    fn trigger_mission_fanfare(
+        &mut self,
+        kind: MissionFanfareKind,
+        mission_title: &str,
+        detail_text: Option<&str>,
+    ) {
+        let seq = self.next_fanfare_seq;
+        self.next_fanfare_seq = self.next_fanfare_seq.saturating_add(1);
+        self.mission_fanfare = Some(MissionFanfareHudState {
+            kind,
+            mission_title: mission_title.to_string(),
+            detail_text: detail_text.map(str::to_string),
+            sequence_id: seq,
+        });
+        self.mission_fanfare_remaining_sec = MISSION_FANFARE_DISPLAY_SEC;
+    }
+
+    fn trigger_hud_bootup(&mut self) {
+        let seq = self.next_bootup_seq;
+        self.next_bootup_seq = self.next_bootup_seq.saturating_add(1);
+        self.hud_bootup = Some(HudBootupHudState {
+            active: true,
+            sequence_id: seq,
+        });
+        self.hud_bootup_remaining_sec = HUD_BOOTUP_DURATION_SEC;
+    }
+
+    fn queue_dialog_and_echo(
+        &mut self,
+        speaker: &str,
+        portrait_key: &str,
+        subtitle: &str,
+        delivery: DialogDelivery,
+    ) {
+        let line_id = self.next_dialog_line_id;
+        self.next_dialog_line_id = self.next_dialog_line_id.saturating_add(1);
+
+        let safe_dur = if delivery.duration_sec.is_finite() && delivery.duration_sec > 0.1 {
+            delivery.duration_sec
+        } else {
+            3.0_f32
+        };
+
+        self.pending_dialogs.push(DialogLineRequest {
+            line_id,
+            speaker: speaker.to_string(),
+            subtitle_text: subtitle.to_string(),
+            portrait_hint: Some(portrait_key.to_string()),
+            wem_source_id: None,
+            event_name: None,
+            is_echo: delivery.is_echo,
+            priority: delivery.priority,
+            fallback_duration_sec: safe_dur,
+        });
+
+        if delivery.is_echo {
+            let banner = ActiveEchoBanner {
+                state: EchoCallerHudState {
+                    caller_name: speaker.to_string(),
+                    portrait_url: Some(resolve_echo_portrait_url(portrait_key)),
+                    static_interference: false,
+                    active: true,
+                },
+                remaining_sec: safe_dur,
+            };
+            if self.active_echo.is_none() {
+                self.active_echo = Some(banner);
+            } else {
+                const MAX_PENDING_ECHO_QUEUE: usize = 12;
+                while self.pending_echo_queue.len() >= MAX_PENDING_ECHO_QUEUE {
+                    self.pending_echo_queue.pop_front();
+                }
+                self.pending_echo_queue.push_back(banner);
+            }
+        }
+    }
+
+    // --------------------------------------------------------------------------------------------
+    // Internal: Proximity Story Beats & Boss Intros
+    // --------------------------------------------------------------------------------------------
+
+    fn evaluate_proximity_story_beats(&mut self, player_pos_uu: [f32; 3]) {
+        // Chapter 1: approaching Claptrap satisfies `"follow_claptrap"` automatically.
+        if self.mode == MapMode::Chapter1Glacial
+            && self.save.mission_status(MISSION_MY_FIRST_GUN) == MissionSaveStatus::Active
+            && !self.has_completed_objective(MISSION_MY_FIRST_GUN, "follow_claptrap")
+            && let Some(ct_pos) = self
+                .actors
+                .iter()
+                .find(|a| a.id == "claptrap" && a.visible)
+                .map(|a| a.feet_pos_uu)
+            && dist_sq_f64(player_pos_uu, ct_pos).is_some_and(|d2| {
+                let r = f64::from(CLAPTRAP_FOLLOW_PROXIMITY_UU);
+                d2 <= r * r
+            })
+        {
+            self.complete_follow_claptrap();
+        }
+
+        // Boss intro card triggers: fire ONCE per boss_key when entering aggro/sight radius.
+        let mut boss_to_trigger: Option<&'static str> = None;
+        let aggro_r_sq = f64::from(BOSS_INTRO_TRIGGER_RANGE_UU) * f64::from(BOSS_INTRO_TRIGGER_RANGE_UU);
+        for actor in &self.actors {
+            let Some(boss_key) = actor.boss_key else {
+                continue;
+            };
+            if !actor.visible || !actor.alive {
+                continue;
+            }
+            if self.save.is_boss_defeated(boss_key) || self.save.has_shown_boss_intro(boss_key) {
+                continue;
+            }
+            if dist_sq_f64(player_pos_uu, actor.feet_pos_uu).is_some_and(|d2| d2 <= aggro_r_sq) {
+                boss_to_trigger = Some(boss_key);
+                break;
+            }
+        }
+
+        if let Some(boss_key) = boss_to_trigger {
+            self.trigger_boss_intro_once(boss_key);
+        }
+    }
+
+    fn trigger_boss_intro_once(&mut self, boss_key: &'static str) {
+        if !self.save.record_boss_intro_shown(boss_key) {
+            return;
+        }
+        if let Some(spec) = early_game_boss_intro_spec(boss_key) {
+            self.boss_intro.trigger(spec);
+        }
+        match boss_key {
+            BOSS_ID_KNUCKLE_DRAGGER => {
+                self.queue_dialog_and_echo(
+                    "Claptrap",
+                    "Echo-Claptrap",
+                    "[UNVERIFIED] Claptrap warns that Knuckle Dragger is charging in Windshear Waste.",
+                    DialogDelivery { is_echo: true, priority: 95, duration_sec: 3.2 },
+                );
+            }
+            BOSS_ID_BOOM_BEWM => {
+                self.queue_dialog_and_echo(
+                    "Sir Hammerlock",
+                    "Echo-SirHammerlock",
+                    "[UNVERIFIED] Sir Hammerlock warns of Boom and Bewm manning the cannon battery ahead.",
+                    DialogDelivery { is_echo: true, priority: 95, duration_sec: 3.2 },
+                );
+            }
+            BOSS_ID_CAPTAIN_FLYNT => {
+                self.queue_dialog_and_echo(
+                    "Captain Flynt",
+                    "Echo-Flynt",
+                    "[UNVERIFIED] Captain Flynt taunts the Vault Hunter from his ship deck over ECHO.",
+                    DialogDelivery { is_echo: true, priority: 98, duration_sec: 3.5 },
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn update_actors(
+        &mut self,
+        dt: f32,
+        player_pos_uu: [f32; 3],
+        player_pos_valid: bool,
+        freeze_alpha: f32,
+    ) {
+        let hostile_frozen = freeze_alpha > 0.5;
+        let aggro_sq = f64::from(ENEMY_AGGRO_RANGE_UU) * f64::from(ENEMY_AGGRO_RANGE_UU);
+        let melee_sq = f64::from(ENEMY_MELEE_RANGE_UU) * f64::from(ENEMY_MELEE_RANGE_UU);
+        let npc_look_sq = f64::from(NPC_LOOK_AT_RANGE_UU) * f64::from(NPC_LOOK_AT_RANGE_UU);
+
+        for actor in &mut self.actors {
+            if !actor.visible {
+                continue;
+            }
+            if !actor.alive {
+                actor.anim_role = StoryAnimRole::Death;
+                actor.anim_time_sec = (actor.anim_time_sec + dt).min(30.0);
+                continue;
+            }
+
+            if actor.hostile {
+                if hostile_frozen {
+                    continue;
+                }
+                actor.anim_time_sec = wrap_anim_time(actor.anim_time_sec + dt);
+                if player_pos_valid
+                    && let Some(d2) = dist_sq_f64(actor.feet_pos_uu, player_pos_uu)
+                    && d2 <= aggro_sq
+                {
+                    actor.yaw_rad = yaw_toward_f32(actor.feet_pos_uu, player_pos_uu, actor.yaw_rad);
+                    actor.anim_role = if d2 <= melee_sq {
+                        StoryAnimRole::Attack
+                    } else {
+                        StoryAnimRole::Move
+                    };
+                } else {
+                    actor.anim_role = StoryAnimRole::Idle;
+                }
+            } else {
+                actor.anim_time_sec = wrap_anim_time(actor.anim_time_sec + dt);
+                if actor.talk_timer_sec > 0.0 {
+                    actor.talk_timer_sec = (actor.talk_timer_sec - dt).max(0.0);
+                }
+                if player_pos_valid
+                    && dist_sq_f64(actor.feet_pos_uu, player_pos_uu).is_some_and(|d2| d2 <= npc_look_sq)
+                {
+                    actor.yaw_rad = yaw_toward_f32(actor.feet_pos_uu, player_pos_uu, actor.yaw_rad);
+                }
+                actor.anim_role = if actor.talk_timer_sec > 0.0 {
+                    StoryAnimRole::Talk
+                } else {
+                    StoryAnimRole::Idle
+                };
+            }
+        }
+    }
+
+    // --------------------------------------------------------------------------------------------
+    // Internal: Story Objective Transitions
+    // --------------------------------------------------------------------------------------------
+
+    fn complete_follow_claptrap(&mut self) {
+        let newly_done =
+            self.save
+                .advance_mission_objective(MISSION_MY_FIRST_GUN, "follow_claptrap", 1, 1);
+        if !newly_done {
+            return;
+        }
+        // Move Claptrap toward the pistol cabinet and unlock the cabinet pickup.
+        let shelter_pos = anchor(self.spawn_origin_uu, [520.0, 90.0, 0.0]);
+        if let Some(ct) = self.actors.iter_mut().find(|a| a.id == "claptrap") {
+            ct.feet_pos_uu = shelter_pos;
+            ct.talk_timer_sec = NPC_TALK_ANIM_SEC;
+        }
+        self.ensure_pistol_cabinet_spawned();
+        self.trigger_mission_fanfare(
+            MissionFanfareKind::ObjectiveComplete,
+            "MY FIRST GUN",
+            Some("Loot starter pistol from cabinet"),
+        );
+        self.queue_dialog_and_echo(
+            "Claptrap",
+            "Echo-Claptrap",
+            "[UNVERIFIED] Claptrap directs the Vault Hunter to open the pistol cabinet.",
+            DialogDelivery { is_echo: true, priority: 85, duration_sec: 3.0 },
+        );
+        self.pending_kismet_signals
+            .push(StoryKismetSignal::MissionObjectiveCompleted {
+                mission_id: MISSION_MY_FIRST_GUN.to_string(),
+                objective_id: "follow_claptrap".to_string(),
+            });
+    }
+
+    fn ensure_pistol_cabinet_spawned(&mut self) {
+        if self.interactables.get_by_id(INTERACTABLE_PISTOL_CABINET).is_some() {
+            return;
+        }
+        let mut cabinet = StoryInteractable::story_pickup(
+            INTERACTABLE_PISTOL_CABINET,
+            "Pistol Cabinet",
+            anchor(self.spawn_origin_uu, [600.0, 120.0, 45.0]),
+            Some("starter_pistol".to_string()),
+        )
+        .with_prompt("[E] Loot Pistol Cabinet");
+        if self.save.has_story_flag(FLAG_GOT_FIRST_GUN)
+            || self.save.has_story_flag(FLAG_FIRST_GUN_LOOTED)
+        {
+            cabinet.state = StoryInteractableState::Collected;
+        }
+        self.interactables.push(cabinet);
+    }
+
+    fn ensure_claptrap_eye_spawned(&mut self, pos_uu: [f32; 3]) {
+        if self.interactables.get_by_id(INTERACTABLE_CLAPTRAP_EYE).is_some() {
+            return;
+        }
+        let mut eye = StoryInteractable::story_pickup(
+            INTERACTABLE_CLAPTRAP_EYE,
+            "Claptrap's Eye",
+            [pos_uu[0], pos_uu[1], pos_uu[2] + 25.0],
+            Some("claptrap_eye".to_string()),
+        )
+        .with_prompt("[E] Pick Up Claptrap's Eye");
+        if self.save.has_story_flag(FLAG_CLAPTRAP_EYE_RETURNED)
+            || self.save.mission_status(MISSION_MY_FIRST_GUN) == MissionSaveStatus::Completed
+        {
+            eye.state = StoryInteractableState::Collected;
+        }
+        self.interactables.push(eye);
+    }
+
+    fn ensure_reiss_power_core_spawned(&mut self, pos_uu: [f32; 3]) {
+        if self.interactables.get_by_id(INTERACTABLE_REISS_POWER_CORE).is_some() {
+            return;
+        }
+        let mut core = StoryInteractable::story_pickup(
+            INTERACTABLE_REISS_POWER_CORE,
+            "Power Core",
+            [pos_uu[0], pos_uu[1], pos_uu[2] + 25.0],
+            Some("reiss_power_core".to_string()),
+        )
+        .with_prompt("[E] Pick Up Power Core");
+        if self.save.has_story_flag(FLAG_POWER_CORE_RECOVERED)
+            || self.save.has_story_flag(FLAG_SANCTUARY_POWER_CORE_INSTALLED)
+        {
+            core.state = StoryInteractableState::Collected;
+        }
+        self.interactables.push(core);
+    }
+
+    fn handle_story_interact_event(
+        &mut self,
+        event: StoryInteractEvent,
+        doors: &mut DoorsState,
+    ) -> EarlyCampaignInteractOutcome {
+        let _ = apply_events_to_doors(std::slice::from_ref(&event), doors);
+
+        match event {
+            StoryInteractEvent::Collected { id, .. } => {
+                let mut grant_starter_pistol = false;
+                let mut unlocked_door_tags = Vec::new();
+
+                if id.eq_ignore_ascii_case(INTERACTABLE_PISTOL_CABINET) {
+                    self.save.mark_story_flag(FLAG_GOT_FIRST_GUN);
+                    self.save.mark_story_flag(FLAG_FIRST_GUN_LOOTED);
+                    self.save
+                        .advance_mission_objective(MISSION_MY_FIRST_GUN, "follow_claptrap", 1, 1);
+                    self.save
+                        .advance_mission_objective(MISSION_MY_FIRST_GUN, "loot_pistol", 1, 1);
+                    grant_starter_pistol = true;
+                    self.pending_grant_starter_pistol = true;
+                    self.trigger_mission_fanfare(
+                        MissionFanfareKind::ObjectiveComplete,
+                        "MY FIRST GUN",
+                        Some("Flip the power breaker switch"),
+                    );
+                    self.queue_dialog_and_echo(
+                        "Handsome Jack",
+                        "Echo-Jack",
+                        "[UNVERIFIED] Handsome Jack breaks into the ECHO channel to mock the Vault Hunter.",
+                        DialogDelivery { is_echo: true, priority: 88, duration_sec: 3.5 },
+                    );
+                    self.pending_kismet_signals
+                        .push(StoryKismetSignal::InteractableActivated {
+                            tag: INTERACTABLE_PISTOL_CABINET.to_string(),
+                        });
+                } else if id.eq_ignore_ascii_case(INTERACTABLE_CLAPTRAP_EYE) {
+                    self.complete_single_objective(MISSION_MY_FIRST_GUN, "recover_claptrap_eye");
+                    self.save.complete_mission(MISSION_MY_FIRST_GUN);
+                    self.save.mark_story_flag(FLAG_KNUCKLE_DRAGGER_DEFEATED);
+                    self.save.mark_story_flag(FLAG_KNUCKLE_DRAGGER_DEFEATED_ALIAS);
+                    self.save.mark_story_flag(FLAG_CLAPTRAP_EYE_RETURNED);
+                    self.save.mark_story_flag(FLAG_GLACIAL_EXIT_UNLOCKED);
+                    doors.unlock_by_tag("windshear_exit_gate");
+                    let _ = doors.set_open_by_tag("windshear_exit_gate", true);
+                    unlocked_door_tags.push("windshear_exit_gate".to_string());
+                    self.trigger_mission_fanfare(
+                        MissionFanfareKind::Completed,
+                        "MY FIRST GUN",
+                        Some("Travel to Southern Shelf"),
+                    );
+                    self.queue_dialog_and_echo(
+                        "Claptrap",
+                        "Echo-Claptrap",
+                        "[UNVERIFIED] Claptrap celebrates getting his eye back and opens the path to Southern Shelf.",
+                        DialogDelivery { is_echo: true, priority: 92, duration_sec: 3.5 },
+                    );
+                    self.pending_kismet_signals
+                        .push(StoryKismetSignal::InteractableActivated {
+                            tag: INTERACTABLE_CLAPTRAP_EYE.to_string(),
+                        });
+                } else if id.eq_ignore_ascii_case(INTERACTABLE_REISS_POWER_CORE) {
+                    self.complete_single_objective(MISSION_ROAD_TO_SANCTUARY, "recover_power_core");
+                    self.save.mark_story_flag(FLAG_POWER_CORE_RECOVERED);
+                    self.save.mark_story_flag(FLAG_SANCTUARY_POWER_CORE_INSTALLED);
+                    self.save.mark_story_flag(FLAG_ICE_SANCTUARY_GATE_UNLOCKED);
+                    self.save.complete_mission(MISSION_ROAD_TO_SANCTUARY);
+                    self.save.unlock_fast_travel("Station_ThreeHornsDivide");
+                    self.trigger_mission_fanfare(
+                        MissionFanfareKind::Completed,
+                        "THE ROAD TO SANCTUARY",
+                        Some("Travel to Sanctuary"),
+                    );
+                    self.queue_dialog_and_echo(
+                        "Scooter",
+                        "Echo-Scooter",
+                        "[UNVERIFIED] Scooter confirms the Power Core is online and Sanctuary's gate is ready.",
+                        DialogDelivery { is_echo: true, priority: 92, duration_sec: 3.5 },
+                    );
+                    self.pending_kismet_signals
+                        .push(StoryKismetSignal::InteractableActivated {
+                            tag: INTERACTABLE_REISS_POWER_CORE.to_string(),
+                        });
+                }
+
+                EarlyCampaignInteractOutcome {
+                    target_id: id,
+                    kind: EarlyCampaignInteractKind::CollectedStoryPickup,
+                    grant_starter_pistol,
+                    unlocked_door_tags,
+                    level_travel: None,
+                }
+            }
+            StoryInteractEvent::Activated {
+                id,
+                target_door_tag,
+                ..
+            } => {
+                let mut unlocked_door_tags = Vec::new();
+                if let Some(tag) = target_door_tag {
+                    unlocked_door_tags.push(tag);
+                }
+                let kind = if id.eq_ignore_ascii_case(INTERACTABLE_THREE_HORNS_CATCH_A_RIDE) {
+                    self.complete_catch_a_ride_objective();
+                    EarlyCampaignInteractKind::ActivatedCatchARide
+                } else {
+                    if id.eq_ignore_ascii_case(INTERACTABLE_CLAPTRAP_POWER_SWITCH) {
+                        self.save.mark_story_flag(FLAG_GLACIAL_GATE_UNLOCKED);
+                        self.complete_single_objective(MISSION_MY_FIRST_GUN, "flip_power_switch");
+                        doors.unlock_by_tag(DOOR_TAG_GLACIAL_GATE);
+                        let _ = doors.set_open_by_tag(DOOR_TAG_GLACIAL_GATE, true);
+                        if !unlocked_door_tags
+                            .iter()
+                            .any(|t| t.eq_ignore_ascii_case(DOOR_TAG_GLACIAL_GATE))
+                        {
+                            unlocked_door_tags.push(DOOR_TAG_GLACIAL_GATE.to_string());
+                        }
+                        self.activate_encounter_actors("knuckle_dragger_wave");
+                        self.trigger_mission_fanfare(
+                            MissionFanfareKind::ObjectiveComplete,
+                            "MY FIRST GUN",
+                            Some("Defeat Knuckle Dragger"),
+                        );
+                        self.pending_kismet_signals
+                            .push(StoryKismetSignal::InteractableActivated {
+                                tag: INTERACTABLE_CLAPTRAP_POWER_SWITCH.to_string(),
+                            });
+                        self.pending_kismet_signals
+                            .push(StoryKismetSignal::RemoteEvent("glacial_gate_open".to_string()));
+                    }
+                    EarlyCampaignInteractKind::FlippedPowerSwitch
+                };
+
+                EarlyCampaignInteractOutcome {
+                    target_id: id,
+                    kind,
+                    grant_starter_pistol: false,
+                    unlocked_door_tags,
+                    level_travel: None,
+                }
+            }
+            StoryInteractEvent::TurretFired {
+                id,
+                target_door_tag,
+                ..
+            } => EarlyCampaignInteractOutcome {
+                target_id: id,
+                kind: EarlyCampaignInteractKind::FiredPlayerTurret,
+                grant_starter_pistol: false,
+                unlocked_door_tags: target_door_tag.into_iter().collect(),
+                level_travel: None,
+            },
+            StoryInteractEvent::Destroyed { id, .. } => EarlyCampaignInteractOutcome {
+                target_id: id,
+                kind: EarlyCampaignInteractKind::FlippedPowerSwitch,
+                grant_starter_pistol: false,
+                unlocked_door_tags: Vec::new(),
+                level_travel: None,
+            },
+        }
+    }
+
+    fn handle_npc_interact(&mut self, actor_idx: usize) -> EarlyCampaignInteractOutcome {
+        let actor_id = self.actors[actor_idx].id.clone();
+        self.actors[actor_idx].talk_timer_sec = NPC_TALK_ANIM_SEC;
+
+        match (self.mode, actor_id.as_str()) {
+            (MapMode::Chapter1Glacial, "claptrap") => {
+                if !self.has_completed_objective(MISSION_MY_FIRST_GUN, "follow_claptrap") {
+                    self.complete_follow_claptrap();
+                } else {
+                    self.queue_dialog_and_echo(
+                        "Claptrap",
+                        "Echo-Claptrap",
+                        "[UNVERIFIED] Claptrap urges the Vault Hunter forward through Windshear Waste.",
+                        DialogDelivery { is_echo: true, priority: 70, duration_sec: 2.5 },
+                    );
+                }
+            }
+            (MapMode::Chapter2SouthernShelf, "sir_hammerlock") => {
+                let berg_status = self.save.mission_status(MISSION_CLEANING_UP_THE_BERG);
+                let minion_status = self.save.mission_status(MISSION_BEST_MINION_EVER);
+                if berg_status == MissionSaveStatus::ReadyToTurnIn {
+                    self.complete_single_objective(
+                        MISSION_CLEANING_UP_THE_BERG,
+                        "talk_to_hammerlock",
+                    );
+                    self.save.complete_mission(MISSION_CLEANING_UP_THE_BERG);
+                    self.save.unlock_fast_travel("Station_LiarsBerg");
+                    self.trigger_mission_fanfare(
+                        MissionFanfareKind::Completed,
+                        "CLEANING UP THE BERG",
+                        Some("Speak with Sir Hammerlock for next assignment"),
+                    );
+                    self.queue_dialog_and_echo(
+                        "Sir Hammerlock",
+                        "Echo-SirHammerlock",
+                        "[UNVERIFIED] Sir Hammerlock thanks the Vault Hunter for clearing Liar's Berg.",
+                        DialogDelivery { is_echo: true, priority: 88, duration_sec: 3.0 },
+                    );
+                } else if berg_status == MissionSaveStatus::Completed
+                    && minion_status == MissionSaveStatus::NotStarted
+                {
+                    self.save.start_mission(MISSION_BEST_MINION_EVER, true);
+                    self.trigger_mission_fanfare(
+                        MissionFanfareKind::Accepted,
+                        "BEST MINION EVER",
+                        Some("Destroy the electric fence fuse box"),
+                    );
+                    self.queue_dialog_and_echo(
+                        "Sir Hammerlock",
+                        "Echo-SirHammerlock",
+                        "[UNVERIFIED] Sir Hammerlock outlines the route past Boom, Bewm, and Captain Flynt.",
+                        DialogDelivery { is_echo: true, priority: 88, duration_sec: 3.5 },
+                    );
+                } else {
+                    self.queue_dialog_and_echo(
+                        "Sir Hammerlock",
+                        "Echo-SirHammerlock",
+                        "[UNVERIFIED] Sir Hammerlock monitors Liar's Berg from his outpost.",
+                        DialogDelivery { is_echo: true, priority: 60, duration_sec: 2.5 },
+                    );
+                }
+            }
+            (MapMode::SanctuaryHub, "marcus") => {
+                self.queue_dialog_and_echo(
+                    "Marcus",
+                    "Echo-Generic",
+                    "[UNVERIFIED] Marcus welcomes the Vault Hunter to his Sanctuary munitions counter.",
+                    DialogDelivery { is_echo: false, priority: 65, duration_sec: 2.5 },
+                );
+            }
+            (MapMode::SanctuaryHub, "scooter") => {
+                self.queue_dialog_and_echo(
+                    "Scooter",
+                    "Echo-Scooter",
+                    "[UNVERIFIED] Scooter greets the Vault Hunter from his Sanctuary garage.",
+                    DialogDelivery { is_echo: false, priority: 65, duration_sec: 2.5 },
+                );
+            }
+            (MapMode::SanctuaryHub, "sir_hammerlock") => {
+                self.queue_dialog_and_echo(
+                    "Sir Hammerlock",
+                    "Echo-SirHammerlock",
+                    "[UNVERIFIED] Sir Hammerlock greets the Vault Hunter in Sanctuary.",
+                    DialogDelivery { is_echo: false, priority: 65, duration_sec: 2.5 },
+                );
+            }
+            (_, "claptrap") => {
+                self.queue_dialog_and_echo(
+                    "Claptrap",
+                    "Echo-Claptrap",
+                    "[UNVERIFIED] Claptrap waves enthusiastically at the Vault Hunter.",
+                    DialogDelivery { is_echo: false, priority: 60, duration_sec: 2.5 },
+                );
+            }
+            _ => {}
+        }
+
+        EarlyCampaignInteractOutcome {
+            target_id: actor_id,
+            kind: EarlyCampaignInteractKind::TalkedToNpc,
+            grant_starter_pistol: false,
+            unlocked_door_tags: Vec::new(),
+            level_travel: None,
+        }
+    }
+
+    fn on_interactable_destroyed(
+        &mut self,
+        id: &str,
+        kind: StoryInteractableKind,
+        doors: &mut DoorsState,
+        unlocked_door_tags: &mut Vec<String>,
+    ) {
+        if kind == StoryInteractableKind::DestructibleFuseBox
+            && id.eq_ignore_ascii_case(INTERACTABLE_LIARS_BERG_FUSE_BOX)
+        {
+            self.save.mark_story_flag(FLAG_LIARS_BERG_POWER_ON);
+            doors.disable_barrier_by_fuse_box(INTERACTABLE_LIARS_BERG_FUSE_BOX);
+            doors.unlock_by_tag(DOOR_TAG_LIARS_BERG_BARRIER);
+            if !unlocked_door_tags
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(DOOR_TAG_LIARS_BERG_BARRIER))
+            {
+                unlocked_door_tags.push(DOOR_TAG_LIARS_BERG_BARRIER.to_string());
+            }
+            if self.save.mission_status(MISSION_BEST_MINION_EVER) == MissionSaveStatus::Active {
+                self.complete_single_objective(MISSION_BEST_MINION_EVER, "destroy_fuse_box");
+                self.trigger_mission_fanfare(
+                    MissionFanfareKind::ObjectiveComplete,
+                    "BEST MINION EVER",
+                    Some("Defeat Boom & Bewm"),
+                );
+            }
+            self.activate_encounter_actors("boom_bewm_wave");
+            self.pending_kismet_signals
+                .push(StoryKismetSignal::InteractableActivated {
+                    tag: INTERACTABLE_LIARS_BERG_FUSE_BOX.to_string(),
+                });
+        }
+    }
+
+    fn handle_boss_member_defeated(
+        &mut self,
+        boss_key: &'static str,
+        pos: [f32; 3],
+        doors: &mut DoorsState,
+        defeated_boss_ids: &mut Vec<String>,
+        unlocked_door_tags: &mut Vec<String>,
+    ) {
+        // Multi-actor boss check (e.g. Boom AND Bewm must both be defeated).
+        let any_alive = self
+            .actors
+            .iter()
+            .any(|a| a.boss_key == Some(boss_key) && a.alive);
+        if any_alive {
+            return;
+        }
+
+        if !self.save.record_boss_defeated(boss_key) {
+            return;
+        }
+        if !defeated_boss_ids.iter().any(|b| b == boss_key) {
+            defeated_boss_ids.push(boss_key.to_string());
+        }
+
+        match boss_key {
+            BOSS_ID_KNUCKLE_DRAGGER => {
+                self.complete_single_objective(MISSION_MY_FIRST_GUN, "defeat_knuckle_dragger");
+                self.ensure_claptrap_eye_spawned(pos);
+                self.trigger_mission_fanfare(
+                    MissionFanfareKind::ObjectiveComplete,
+                    "MY FIRST GUN",
+                    Some("Recover Claptrap's Eye"),
+                );
+                self.queue_dialog_and_echo(
+                    "Claptrap",
+                    "Echo-Claptrap",
+                    "[UNVERIFIED] Knuckle Dragger dropped Claptrap's eye; pick it up to continue.",
+                    DialogDelivery { is_echo: true, priority: 92, duration_sec: 3.0 },
+                );
+                self.pending_kismet_signals
+                    .push(StoryKismetSignal::EnemyDefeated {
+                        wave_tag: "knuckle_dragger_ambush".to_string(),
+                    });
+            }
+            BOSS_ID_BOOM_BEWM => {
+                self.save.mark_story_flag(FLAG_BOOM_BEWM_DEFEATED);
+                if self.save.mission_status(MISSION_BEST_MINION_EVER) == MissionSaveStatus::Active {
+                    self.complete_single_objective(MISSION_BEST_MINION_EVER, "defeat_boom_bewm");
+                }
+                doors.unlock_by_tag(DOOR_TAG_BOOM_BEWM_GATE);
+                let _ = doors.set_open_by_tag(DOOR_TAG_BOOM_BEWM_GATE, true);
+                if !unlocked_door_tags
+                    .iter()
+                    .any(|t| t.eq_ignore_ascii_case(DOOR_TAG_BOOM_BEWM_GATE))
+                {
+                    unlocked_door_tags.push(DOOR_TAG_BOOM_BEWM_GATE.to_string());
+                }
+                self.activate_encounter_actors("captain_flynt_wave");
+                self.trigger_mission_fanfare(
+                    MissionFanfareKind::ObjectiveComplete,
+                    "BEST MINION EVER",
+                    Some("Defeat Captain Flynt"),
+                );
+                self.pending_kismet_signals
+                    .push(StoryKismetSignal::EnemyDefeated {
+                        wave_tag: "boom_bewm_wave".to_string(),
+                    });
+            }
+            BOSS_ID_CAPTAIN_FLYNT => {
+                self.complete_single_objective(MISSION_BEST_MINION_EVER, "defeat_captain_flynt");
+                self.save.complete_mission(MISSION_BEST_MINION_EVER);
+                self.save.mark_story_flag(FLAG_CAPTAIN_FLYNT_DEFEATED);
+                self.save.mark_story_flag(FLAG_CAPTAIN_FLYNT_DEFEATED_ALIAS);
+                self.save.mark_story_flag(FLAG_SOUTHERN_SHELF_EXIT_UNLOCKED);
+                self.trigger_mission_fanfare(
+                    MissionFanfareKind::Completed,
+                    "BEST MINION EVER",
+                    Some("Board ship to Three Horns Divide"),
+                );
+                self.queue_dialog_and_echo(
+                    "Claptrap",
+                    "Echo-Claptrap",
+                    "[UNVERIFIED] Captain Flynt is defeated; Claptrap readies the ship for Three Horns Divide.",
+                    DialogDelivery { is_echo: true, priority: 92, duration_sec: 3.5 },
+                );
+                self.pending_kismet_signals
+                    .push(StoryKismetSignal::EnemyDefeated {
+                        wave_tag: "captain_flynt_wave".to_string(),
+                    });
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_encounter_member_defeated(&mut self, wave_tag: &'static str, pos: [f32; 3]) {
+        match wave_tag {
+            "liars_berg_wave" => {
+                if self.save.mission_status(MISSION_CLEANING_UP_THE_BERG)
+                    == MissionSaveStatus::Active
+                {
+                    let completed = self.save.advance_mission_objective(
+                        MISSION_CLEANING_UP_THE_BERG,
+                        "clear_liars_berg",
+                        1u32,
+                        LIARS_BERG_BULLYMONG_WAVE_COUNT,
+                    );
+                    if completed {
+                        self.save
+                            .mark_mission_ready_to_turn_in(MISSION_CLEANING_UP_THE_BERG);
+                        self.trigger_mission_fanfare(
+                            MissionFanfareKind::ReadyToTurnIn,
+                            "CLEANING UP THE BERG",
+                            Some("Turn in to Sir Hammerlock"),
+                        );
+                    }
+                }
+            }
+            "reiss_bandit_wave" => {
+                let remaining = self
+                    .actors
+                    .iter()
+                    .any(|a| a.encounter_tag == Some("reiss_bandit_wave") && a.alive);
+                if !remaining {
+                    self.ensure_reiss_power_core_spawned(pos);
+                    if self.save.mark_story_flag(FLAG_REISS_BANDITS_DEFEATED) {
+                        self.queue_dialog_and_echo(
+                            "Scooter",
+                            "Echo-Scooter",
+                            "[UNVERIFIED] Bandits cleared; grab the Power Core and head for Sanctuary.",
+                            DialogDelivery { is_echo: true, priority: 88, duration_sec: 3.0 },
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn complete_single_objective(&mut self, mission_id: &str, objective_id: &str) -> bool {
+        self.save
+            .advance_mission_objective(mission_id, objective_id, 1, 1)
+    }
+
+    fn complete_catch_a_ride_objective(&mut self) {
+        let newly_flag = self.save.mark_story_flag(FLAG_CATCH_A_RIDE_ACTIVATED);
+        let newly_obj =
+            self.complete_single_objective(MISSION_ROAD_TO_SANCTUARY, "activate_catch_a_ride");
+        if let Some(item) = self
+            .interactables
+            .items_mut()
+            .iter_mut()
+            .find(|it| it.id.eq_ignore_ascii_case(INTERACTABLE_THREE_HORNS_CATCH_A_RIDE))
+        {
+            item.state = StoryInteractableState::Activated;
+        }
+        if newly_flag || newly_obj {
+            self.trigger_mission_fanfare(
+                MissionFanfareKind::ObjectiveComplete,
+                "THE ROAD TO SANCTUARY",
+                Some("Recover the Power Core from bandits"),
+            );
+            self.pending_kismet_signals
+                .push(StoryKismetSignal::MissionObjectiveCompleted {
+                    mission_id: MISSION_ROAD_TO_SANCTUARY.to_string(),
+                    objective_id: "activate_catch_a_ride".to_string(),
+                });
+        }
+    }
+
+    fn activate_encounter_actors(&mut self, wave_tag: &'static str) {
+        for actor in &mut self.actors {
+            if actor.encounter_tag == Some(wave_tag) {
+                let defeated = actor
+                    .boss_key
+                    .is_some_and(|bk| self.save.is_boss_defeated(bk));
+                if !defeated {
+                    actor.visible = true;
+                }
+            }
+        }
+    }
+
+    // --------------------------------------------------------------------------------------------
+    // Internal: Prompts, Candidates, Waypoints, Mission Tracker & Travel Targets
+    // --------------------------------------------------------------------------------------------
+
+    fn pick_best_interact_candidate(
+        &self,
+        player_pos_uu: [f32; 3],
+        player_forward_uu: [f32; 3],
+    ) -> Option<InteractCandidate> {
+        let max_r_sq = f64::from(STORY_INTERACT_RANGE_UU) * f64::from(STORY_INTERACT_RANGE_UU);
+        let close_r_sq = INTERACT_CLOSE_PROXIMITY_UU * INTERACT_CLOSE_PROXIMITY_UU;
+        let fwd_unit = normalize_vec3(player_forward_uu);
+
+        let mut best: Option<(InteractCandidate, f64)> = None;
+
+        // 1. Usable story interactables (`PowerSwitch`, `StoryPickupObject`, player-operable `CannonTurret`).
+        for (idx, item) in self.interactables.items().iter().enumerate() {
+            if !item.is_use_interactable() {
+                continue;
+            }
+            let Some(score) =
+                score_interact_target(player_pos_uu, fwd_unit, item.position_uu, max_r_sq, close_r_sq)
+            else {
+                continue;
+            };
+            if best.is_none_or(|(_, best_score)| score < best_score) {
+                best = Some((InteractCandidate::StoryProp(idx), score));
+            }
+        }
+
+        // 2. Friendly visible interactive NPCs.
+        for (idx, actor) in self.actors.iter().enumerate() {
+            if !actor.visible || actor.hostile || !actor.alive {
+                continue;
+            }
+            if self.npc_interact_prompt(actor).is_none() {
+                continue;
+            }
+            let target_pos = [
+                actor.feet_pos_uu[0],
+                actor.feet_pos_uu[1],
+                actor.feet_pos_uu[2] + 0.5 * actor.archetype.capsule_height_uu(),
+            ];
+            let Some(score) =
+                score_interact_target(player_pos_uu, fwd_unit, target_pos, max_r_sq, close_r_sq)
+            else {
+                continue;
+            };
+            if best.is_none_or(|(_, best_score)| score < best_score) {
+                best = Some((InteractCandidate::Npc(idx), score));
+            }
+        }
+
+        best.map(|(candidate, _)| candidate)
+    }
+
+    fn resolve_interact_prompt(
+        &self,
+        player_pos_uu: [f32; 3],
+        player_forward_uu: [f32; 3],
+        portal_prompt: Option<String>,
+    ) -> Option<String> {
+        match self.pick_best_interact_candidate(player_pos_uu, player_forward_uu) {
+            Some(InteractCandidate::StoryProp(idx)) => {
+                self.interactables.items()[idx].prompt_text()
+            }
+            Some(InteractCandidate::Npc(idx)) => self.npc_interact_prompt(&self.actors[idx]),
+            None => portal_prompt,
+        }
+    }
+
+    fn npc_interact_prompt(&self, actor: &ManagedStoryActor) -> Option<String> {
+        match (self.mode, actor.id.as_str()) {
+            (MapMode::Chapter1Glacial, "claptrap") => Some("[E] Talk to Claptrap".to_string()),
+            (MapMode::Chapter2SouthernShelf, "sir_hammerlock") => {
+                match self.npc_marker_for(actor) {
+                    Some(StoryNpcMarker::TurnIn) => {
+                        Some("[E] Turn In: Cleaning Up the Berg".to_string())
+                    }
+                    Some(StoryNpcMarker::Available) => {
+                        Some("[E] Accept: Best Minion Ever".to_string())
+                    }
+                    None => Some("[E] Talk to Sir Hammerlock".to_string()),
+                }
+            }
+            (MapMode::Chapter2SouthernShelf, "claptrap") => {
+                Some("[E] Talk to Claptrap".to_string())
+            }
+            (MapMode::SanctuaryHub, _) => Some(format!("[E] Talk to {}", actor.display_name)),
+            _ => None,
+        }
+    }
+
+    fn npc_marker_for(&self, actor: &ManagedStoryActor) -> Option<StoryNpcMarker> {
+        if actor.hostile || !actor.visible {
+            return None;
+        }
+        match (self.mode, actor.id.as_str()) {
+            (MapMode::Chapter1Glacial, "claptrap") => {
+                if !self.has_completed_objective(MISSION_MY_FIRST_GUN, "follow_claptrap") {
+                    Some(StoryNpcMarker::Available)
+                } else {
+                    None
+                }
+            }
+            (MapMode::Chapter2SouthernShelf, "sir_hammerlock") => {
+                let berg = self.save.mission_status(MISSION_CLEANING_UP_THE_BERG);
+                let minion = self.save.mission_status(MISSION_BEST_MINION_EVER);
+                if berg == MissionSaveStatus::ReadyToTurnIn {
+                    Some(StoryNpcMarker::TurnIn)
+                } else if berg == MissionSaveStatus::Completed
+                    && minion == MissionSaveStatus::NotStarted
+                {
+                    Some(StoryNpcMarker::Available)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn build_actor_poses(&self) -> Vec<EarlyCampaignActorPose> {
+        self.actors
+            .iter()
+            .filter(|a| a.visible)
+            .map(|a| a.to_pose(self.npc_marker_for(a)))
+            .collect()
+    }
+
+    fn compute_active_waypoint(&self) -> Option<[f32; 3]> {
+        match self.mode {
+            MapMode::Chapter1Glacial => {
+                if self.save.mission_status(MISSION_MY_FIRST_GUN) == MissionSaveStatus::Completed {
+                    return self.portal_position_for_destination("SouthernShelf_P");
+                }
+                if !self.has_completed_objective(MISSION_MY_FIRST_GUN, "follow_claptrap") {
+                    return self.actor_position("claptrap");
+                }
+                if !self.save.has_story_flag(FLAG_GOT_FIRST_GUN) {
+                    return self
+                        .interactables
+                        .get_by_id(INTERACTABLE_PISTOL_CABINET)
+                        .map(|it| it.position_uu);
+                }
+                if !self.save.has_story_flag(FLAG_GLACIAL_GATE_UNLOCKED) {
+                    return self
+                        .interactables
+                        .get_by_id(INTERACTABLE_CLAPTRAP_POWER_SWITCH)
+                        .map(|it| it.position_uu);
+                }
+                if !self.save.is_boss_defeated(BOSS_ID_KNUCKLE_DRAGGER) {
+                    return self.actor_position("knuckle_dragger");
+                }
+                self.interactables
+                    .get_by_id(INTERACTABLE_CLAPTRAP_EYE)
+                    .map(|it| it.position_uu)
+                    .or_else(|| self.portal_position_for_destination("SouthernShelf_P"))
+            }
+            MapMode::Chapter2SouthernShelf => {
+                let berg = self.save.mission_status(MISSION_CLEANING_UP_THE_BERG);
+                if berg == MissionSaveStatus::Active {
+                    return self
+                        .actors
+                        .iter()
+                        .find(|a| a.encounter_tag == Some("liars_berg_wave") && a.alive)
+                        .map(|a| a.feet_pos_uu);
+                }
+                if berg == MissionSaveStatus::ReadyToTurnIn {
+                    return self.actor_position("sir_hammerlock");
+                }
+                let minion = self.save.mission_status(MISSION_BEST_MINION_EVER);
+                if minion == MissionSaveStatus::NotStarted {
+                    return self.actor_position("sir_hammerlock");
+                }
+                if minion == MissionSaveStatus::Completed {
+                    return self.portal_position_for_destination("Ice_P");
+                }
+                if !self.save.has_story_flag(FLAG_LIARS_BERG_POWER_ON) {
+                    return self
+                        .interactables
+                        .get_by_id(INTERACTABLE_LIARS_BERG_FUSE_BOX)
+                        .map(|it| it.position_uu);
+                }
+                if !self.save.is_boss_defeated(BOSS_ID_BOOM_BEWM) {
+                    return self
+                        .actors
+                        .iter()
+                        .find(|a| a.boss_key == Some(BOSS_ID_BOOM_BEWM) && a.alive)
+                        .map(|a| a.feet_pos_uu);
+                }
+                if !self.save.is_boss_defeated(BOSS_ID_CAPTAIN_FLYNT) {
+                    return self.actor_position("captain_flynt");
+                }
+                self.portal_position_for_destination("Ice_P")
+            }
+            MapMode::Chapter3ThreeHornsDivide => {
+                if self.save.mission_status(MISSION_ROAD_TO_SANCTUARY)
+                    == MissionSaveStatus::Completed
+                {
+                    return self.portal_position_for_destination("Sanctuary_P");
+                }
+                if !self.save.has_story_flag(FLAG_CATCH_A_RIDE_ACTIVATED) {
+                    return self
+                        .interactables
+                        .get_by_id(INTERACTABLE_THREE_HORNS_CATCH_A_RIDE)
+                        .map(|it| it.position_uu);
+                }
+                if !self.save.has_story_flag(FLAG_REISS_BANDITS_DEFEATED) {
+                    return self
+                        .actors
+                        .iter()
+                        .find(|a| a.encounter_tag == Some("reiss_bandit_wave") && a.alive)
+                        .map(|a| a.feet_pos_uu);
+                }
+                self.interactables
+                    .get_by_id(INTERACTABLE_REISS_POWER_CORE)
+                    .map(|it| it.position_uu)
+                    .or_else(|| self.portal_position_for_destination("Sanctuary_P"))
+            }
+            MapMode::SanctuaryHub | MapMode::Unknown => None,
+        }
+    }
+
+    fn build_mission_tracker(&self) -> Option<MissionTrackerState> {
+        match self.mode {
+            MapMode::Chapter1Glacial => {
+                let done =
+                    self.save.mission_status(MISSION_MY_FIRST_GUN) == MissionSaveStatus::Completed;
+                if done {
+                    return Some(MissionTrackerState::new(
+                        "MY FIRST GUN",
+                        vec![MissionTrackerLine::new(
+                            "Travel to Southern Shelf",
+                            false,
+                            false,
+                        )],
+                    ));
+                }
+                let lines = vec![
+                    MissionTrackerLine::new(
+                        "Follow Claptrap",
+                        self.has_completed_objective(MISSION_MY_FIRST_GUN, "follow_claptrap"),
+                        false,
+                    ),
+                    MissionTrackerLine::new(
+                        "Loot pistol from cabinet",
+                        self.save.has_story_flag(FLAG_GOT_FIRST_GUN),
+                        false,
+                    ),
+                    MissionTrackerLine::new(
+                        "Flip power breaker switch",
+                        self.save.has_story_flag(FLAG_GLACIAL_GATE_UNLOCKED),
+                        false,
+                    ),
+                    MissionTrackerLine::new(
+                        "Defeat Knuckle Dragger",
+                        self.save.is_boss_defeated(BOSS_ID_KNUCKLE_DRAGGER),
+                        false,
+                    ),
+                    MissionTrackerLine::new(
+                        "Recover Claptrap's Eye",
+                        self.save.has_story_flag(FLAG_CLAPTRAP_EYE_RETURNED),
+                        false,
+                    ),
+                ];
+                Some(MissionTrackerState::new("MY FIRST GUN", lines))
+            }
+            MapMode::Chapter2SouthernShelf => {
+                let berg = self.save.mission_status(MISSION_CLEANING_UP_THE_BERG);
+                if matches!(
+                    berg,
+                    MissionSaveStatus::Active | MissionSaveStatus::ReadyToTurnIn
+                ) {
+                    let kills = self.objective_count(MISSION_CLEANING_UP_THE_BERG, "clear_liars_berg");
+                    let cleared = berg == MissionSaveStatus::ReadyToTurnIn;
+                    let mut tracker = MissionTrackerState::new(
+                        "CLEANING UP THE BERG",
+                        vec![
+                            MissionTrackerLine::new(
+                                format!(
+                                    "Clear Bullymongs at Liar's Berg ({kills}/{LIARS_BERG_BULLYMONG_WAVE_COUNT})"
+                                ),
+                                cleared,
+                                false,
+                            ),
+                            MissionTrackerLine::new("Return to Sir Hammerlock", false, false),
+                        ],
+                    );
+                    tracker.turn_in = cleared;
+                    return Some(tracker);
+                }
+
+                let minion = self.save.mission_status(MISSION_BEST_MINION_EVER);
+                if minion == MissionSaveStatus::NotStarted {
+                    return Some(MissionTrackerState::new(
+                        "BEST MINION EVER",
+                        vec![MissionTrackerLine::new(
+                            "Speak with Sir Hammerlock",
+                            false,
+                            false,
+                        )],
+                    ));
+                }
+                if minion == MissionSaveStatus::Completed {
+                    return Some(MissionTrackerState::new(
+                        "BEST MINION EVER",
+                        vec![MissionTrackerLine::new(
+                            "Travel to Three Horns Divide",
+                            false,
+                            false,
+                        )],
+                    ));
+                }
+                let lines = vec![
+                    MissionTrackerLine::new(
+                        "Destroy electric fence fuse box",
+                        self.save.has_story_flag(FLAG_LIARS_BERG_POWER_ON),
+                        false,
+                    ),
+                    MissionTrackerLine::new(
+                        "Defeat Boom & Bewm",
+                        self.save.is_boss_defeated(BOSS_ID_BOOM_BEWM),
+                        false,
+                    ),
+                    MissionTrackerLine::new(
+                        "Defeat Captain Flynt",
+                        self.save.is_boss_defeated(BOSS_ID_CAPTAIN_FLYNT),
+                        false,
+                    ),
+                ];
+                Some(MissionTrackerState::new("BEST MINION EVER", lines))
+            }
+            MapMode::Chapter3ThreeHornsDivide => {
+                let done = self.save.mission_status(MISSION_ROAD_TO_SANCTUARY)
+                    == MissionSaveStatus::Completed;
+                if done {
+                    return Some(MissionTrackerState::new(
+                        "THE ROAD TO SANCTUARY",
+                        vec![MissionTrackerLine::new("Enter Sanctuary", false, false)],
+                    ));
+                }
+                let lines = vec![
+                    MissionTrackerLine::new(
+                        "Activate Catch-A-Ride station",
+                        self.save.has_story_flag(FLAG_CATCH_A_RIDE_ACTIVATED),
+                        false,
+                    ),
+                    MissionTrackerLine::new(
+                        "Recover Power Core from bandits",
+                        self.save.has_story_flag(FLAG_POWER_CORE_RECOVERED),
+                        false,
+                    ),
+                ];
+                Some(MissionTrackerState::new("THE ROAD TO SANCTUARY", lines))
+            }
+            MapMode::SanctuaryHub | MapMode::Unknown => None,
+        }
+    }
+
+    fn build_travel_target(&self, req: &LevelTravelRequest) -> EarlyCampaignTravelTarget {
+        let mut next_save = self.save.clone();
+        let dest_mode = MapMode::from_map_name(&req.destination_map);
+        let next_chapter = match dest_mode.canonical_chapter() {
+            Some(ch) if ch > next_save.chapter => ch,
+            _ => next_save.chapter,
+        };
+        let dest_station = {
+            let trimmed = req.destination_spawn_tag.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
+        next_save.set_chapter_and_map(next_chapter, &req.destination_map, dest_station.as_deref());
+        if dest_mode == MapMode::SanctuaryHub {
+            next_save.new_game_intro_completed = true;
+            next_save.unlock_fast_travel("Station_Sanctuary");
+        }
+        next_save.sanitize();
+        let serialized_campaign_kv = encode_campaign_kv(&next_save);
+
+        EarlyCampaignTravelTarget {
+            portal_id: req.portal_id.clone(),
+            destination_map: req.destination_map.clone(),
+            destination_station: dest_station,
+            campaign_save: next_save,
+            serialized_campaign_kv,
+        }
+    }
+
+    fn actor_position(&self, id: &str) -> Option<[f32; 3]> {
+        self.actors
+            .iter()
+            .find(|a| a.id == id && a.visible)
+            .map(|a| a.feet_pos_uu)
+    }
+
+    fn portal_position_for_destination(&self, dest_map: &str) -> Option<[f32; 3]> {
+        self.portals
+            .portals()
+            .iter()
+            .find(|p| p.destination_map.eq_ignore_ascii_case(dest_map))
+            .map(|p| p.position)
+    }
+
+    fn has_completed_objective(&self, mission_id: &str, objective_id: &str) -> bool {
+        self.save.mission_progress.get(mission_id).is_some_and(|r| {
+            r.completed_objectives
+                .iter()
+                .any(|o| o.eq_ignore_ascii_case(objective_id))
+        })
+    }
+
+    fn objective_count(&self, mission_id: &str, objective_id: &str) -> u32 {
+        self.save
+            .mission_progress
+            .get(mission_id)
+            .and_then(|r| r.objective_counts.get(objective_id))
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InteractCandidate {
+    StoryProp(usize),
+    Npc(usize),
+}
+
+// ------------------------------------------------------------------------------------------------
+// Chapter Initializers (UNVERIFIED spawn-anchored clean-room placements)
+// ------------------------------------------------------------------------------------------------
+
+fn init_chapter1_glacial(
+    origin: [f32; 3],
+    save: &mut CampaignSaveState,
+    actors: &mut Vec<ManagedStoryActor>,
+    interactables: &mut StoryInteractablesState,
+) {
+    if save.mission_status(MISSION_MY_FIRST_GUN) == MissionSaveStatus::NotStarted {
+        save.start_mission(MISSION_MY_FIRST_GUN, true);
+    }
+
+    let followed = save
+        .mission_progress
+        .get(MISSION_MY_FIRST_GUN)
+        .is_some_and(|r| r.completed_objectives.iter().any(|o| o == "follow_claptrap"));
+    let got_gun =
+        save.has_story_flag(FLAG_GOT_FIRST_GUN) || save.has_story_flag(FLAG_FIRST_GUN_LOOTED);
+    if got_gun {
+        save.mark_story_flag(FLAG_GOT_FIRST_GUN);
+        save.mark_story_flag(FLAG_FIRST_GUN_LOOTED);
+    }
+    let gate_flipped = save.has_story_flag(FLAG_GLACIAL_GATE_UNLOCKED);
+    let eye_collected = save.has_story_flag(FLAG_CLAPTRAP_EYE_RETURNED)
+        || save.mission_status(MISSION_MY_FIRST_GUN) == MissionSaveStatus::Completed;
+    let kd_defeated = save.is_boss_defeated(BOSS_ID_KNUCKLE_DRAGGER)
+        || save.has_story_flag(FLAG_KNUCKLE_DRAGGER_DEFEATED)
+        || eye_collected;
+    if kd_defeated {
+        save.record_boss_defeated(BOSS_ID_KNUCKLE_DRAGGER);
+    }
+    if eye_collected {
+        save.mark_story_flag(FLAG_CLAPTRAP_EYE_RETURNED);
+        save.mark_story_flag(FLAG_KNUCKLE_DRAGGER_DEFEATED);
+        save.mark_story_flag(FLAG_GLACIAL_EXIT_UNLOCKED);
+    }
+
+    // Friendly Claptrap placed visibly ahead of spawn facing back toward the player.
+    let claptrap_pos = if followed || got_gun {
+        anchor(origin, [520.0, 90.0, 0.0])
+    } else {
+        anchor(origin, [240.0, 0.0, 0.0])
+    };
+    actors.push(ManagedStoryActor::friendly(
+        "claptrap",
+        StoryActorArchetype::Claptrap,
+        claptrap_pos,
+        std::f32::consts::PI,
+        1u32,
+    ));
+
+    // Pistol cabinet (ready after following Claptrap, or already collected on reload).
+    if followed || got_gun {
+        let mut cabinet = StoryInteractable::story_pickup(
+            INTERACTABLE_PISTOL_CABINET,
+            "Pistol Cabinet",
+            anchor(origin, [600.0, 120.0, 45.0]),
+            Some("starter_pistol".to_string()),
+        )
+        .with_prompt("[E] Loot Pistol Cabinet");
+        if got_gun {
+            cabinet.state = StoryInteractableState::Collected;
+        }
+        interactables.push(cabinet);
+    }
+
+    // Power breaker switch unlocking `"glacial_gate"`.
+    let mut power_switch = StoryInteractable::power_switch(
+        INTERACTABLE_CLAPTRAP_POWER_SWITCH,
+        "Power Switch",
+        anchor(origin, [820.0, -100.0, 50.0]),
+        Some(DOOR_TAG_GLACIAL_GATE.to_string()),
+    )
+    .with_prompt("[E] Flip Power Switch")
+    .with_auto_open_door(true);
+    if gate_flipped {
+        power_switch.state = StoryInteractableState::Activated;
+    }
+    interactables.push(power_switch);
+
+    // Knuckle Dragger + 2 Bullymong Monglet escorts (visible once gate switch is flipped,
+    // staying dead/inactive when already defeated in save).
+    let kd_pos = anchor(origin, [1800.0, 0.0, 0.0]);
+    let kd_visible = gate_flipped && !kd_defeated;
+    actors.push(ManagedStoryActor::hostile(
+        "knuckle_dragger",
+        StoryActorArchetype::BossKnuckleDragger,
+        kd_pos,
+        std::f32::consts::PI,
+        ActorVitals { level: 2, max_health: 240.0, max_shield: 0.0 },
+        Some(BOSS_ID_KNUCKLE_DRAGGER),
+        Some("knuckle_dragger_wave"),
+        kd_visible,
+        !kd_defeated,
+    ));
+    actors.push(ManagedStoryActor::hostile(
+        "glacial_monglet_1",
+        StoryActorArchetype::BullymongMonglet,
+        anchor(origin, [1680.0, -140.0, 0.0]),
+        std::f32::consts::PI,
+        ActorVitals { level: 1, max_health: 55.0, max_shield: 0.0 },
+        None,
+        Some("knuckle_dragger_wave"),
+        kd_visible,
+        !kd_defeated,
+    ));
+    actors.push(ManagedStoryActor::hostile(
+        "glacial_monglet_2",
+        StoryActorArchetype::BullymongMonglet,
+        anchor(origin, [1680.0, 140.0, 0.0]),
+        std::f32::consts::PI,
+        ActorVitals { level: 1, max_health: 55.0, max_shield: 0.0 },
+        None,
+        Some("knuckle_dragger_wave"),
+        kd_visible,
+        !kd_defeated,
+    ));
+
+    // Claptrap's Eye drop (available immediately on reload if Knuckle Dragger was defeated but
+    // the player has not picked up the eye yet).
+    if kd_defeated {
+        let mut eye = StoryInteractable::story_pickup(
+            INTERACTABLE_CLAPTRAP_EYE,
+            "Claptrap's Eye",
+            [kd_pos[0], kd_pos[1], kd_pos[2] + 25.0],
+            Some("claptrap_eye".to_string()),
+        )
+        .with_prompt("[E] Pick Up Claptrap's Eye");
+        if eye_collected {
+            eye.state = StoryInteractableState::Collected;
+        }
+        interactables.push(eye);
+    }
+}
+
+fn init_chapter2_southern_shelf(
+    origin: [f32; 3],
+    save: &mut CampaignSaveState,
+    actors: &mut Vec<ManagedStoryActor>,
+    interactables: &mut StoryInteractablesState,
+) {
+    let berg_status = save.mission_status(MISSION_CLEANING_UP_THE_BERG);
+    if berg_status == MissionSaveStatus::NotStarted {
+        save.start_mission(MISSION_CLEANING_UP_THE_BERG, true);
+    } else if berg_status == MissionSaveStatus::Active
+        && save
+            .mission_progress
+            .get(MISSION_CLEANING_UP_THE_BERG)
+            .is_some_and(|r| r.completed_objectives.iter().any(|o| o == "clear_liars_berg"))
+    {
+        save.mark_mission_ready_to_turn_in(MISSION_CLEANING_UP_THE_BERG);
+    }
+
+    let berg_cleared = matches!(
+        save.mission_status(MISSION_CLEANING_UP_THE_BERG),
+        MissionSaveStatus::ReadyToTurnIn | MissionSaveStatus::Completed
+    );
+    let fuse_destroyed = save.has_story_flag(FLAG_LIARS_BERG_POWER_ON);
+    let boom_bewm_defeated = save.is_boss_defeated(BOSS_ID_BOOM_BEWM)
+        || save.has_story_flag(FLAG_BOOM_BEWM_DEFEATED);
+    if boom_bewm_defeated {
+        save.record_boss_defeated(BOSS_ID_BOOM_BEWM);
+        save.mark_story_flag(FLAG_BOOM_BEWM_DEFEATED);
+    }
+    let flynt_defeated = save.is_boss_defeated(BOSS_ID_CAPTAIN_FLYNT)
+        || save.has_story_flag(FLAG_CAPTAIN_FLYNT_DEFEATED)
+        || save.has_story_flag(FLAG_CAPTAIN_FLYNT_DEFEATED_ALIAS)
+        || save.mission_status(MISSION_BEST_MINION_EVER) == MissionSaveStatus::Completed;
+    if flynt_defeated {
+        save.record_boss_defeated(BOSS_ID_CAPTAIN_FLYNT);
+        save.mark_story_flag(FLAG_CAPTAIN_FLYNT_DEFEATED);
+        save.mark_story_flag(FLAG_CAPTAIN_FLYNT_DEFEATED_ALIAS);
+        save.mark_story_flag(FLAG_SOUTHERN_SHELF_EXIT_UNLOCKED);
+    }
+
+    // Friendly Sir Hammerlock & Claptrap at Liar's Berg.
+    actors.push(ManagedStoryActor::friendly(
+        "sir_hammerlock",
+        StoryActorArchetype::SirHammerlock,
+        anchor(origin, [320.0, -90.0, 0.0]),
+        std::f32::consts::PI,
+        4u32,
+    ));
+    actors.push(ManagedStoryActor::friendly(
+        "claptrap",
+        StoryActorArchetype::Claptrap,
+        anchor(origin, [260.0, 110.0, 0.0]),
+        std::f32::consts::PI,
+        3u32,
+    ));
+
+    // Liar's Berg Bullymong wave (2 Monglets + 1 Adult = 3).
+    let wave_alive = !berg_cleared;
+    actors.push(ManagedStoryActor::hostile(
+        "liars_berg_monglet_1",
+        StoryActorArchetype::BullymongMonglet,
+        anchor(origin, [740.0, -140.0, 0.0]),
+        std::f32::consts::PI,
+        ActorVitals { level: 2, max_health: 65.0, max_shield: 0.0 },
+        None,
+        Some("liars_berg_wave"),
+        wave_alive,
+        wave_alive,
+    ));
+    actors.push(ManagedStoryActor::hostile(
+        "liars_berg_monglet_2",
+        StoryActorArchetype::BullymongMonglet,
+        anchor(origin, [780.0, 150.0, 0.0]),
+        std::f32::consts::PI,
+        ActorVitals { level: 2, max_health: 65.0, max_shield: 0.0 },
+        None,
+        Some("liars_berg_wave"),
+        wave_alive,
+        wave_alive,
+    ));
+    actors.push(ManagedStoryActor::hostile(
+        "liars_berg_adult_1",
+        StoryActorArchetype::BullymongAdult,
+        anchor(origin, [920.0, 0.0, 0.0]),
+        std::f32::consts::PI,
+        ActorVitals { level: 3, max_health: 140.0, max_shield: 0.0 },
+        None,
+        Some("liars_berg_wave"),
+        wave_alive,
+        wave_alive,
+    ));
+
+    // Liar's Berg electric fence fuse box (`DestructibleFuseBox`).
+    let mut fuse_box = StoryInteractable::destructible_fuse_box(
+        INTERACTABLE_LIARS_BERG_FUSE_BOX,
+        "Electric Fence Fuse Box",
+        anchor(origin, [1280.0, 140.0, 60.0]),
+        LIARS_BERG_FUSE_BOX_HP,
+        Some(DOOR_TAG_LIARS_BERG_BARRIER.to_string()),
+    );
+    if fuse_destroyed {
+        fuse_box.health = 0.0;
+        fuse_box.state = StoryInteractableState::Destroyed;
+    }
+    interactables.push(fuse_box);
+
+    // Hostile `"big_bertha_turret"` (`CannonTurret`, `player_operable = false`, no door unlock tag
+    // so damaging/destroying the turret never prematurely unlocks `"boom_bewm_gate"`).
+    let mut big_bertha = StoryInteractable::cannon_turret(
+        INTERACTABLE_BIG_BERTHA_TURRET,
+        "Big Bertha",
+        anchor(origin, [2280.0, 260.0, 60.0]),
+        BIG_BERTHA_TURRET_HP,
+        TurretState::new(180.0, 120.0, 1600.0, 2.5, false),
+    );
+    if boom_bewm_defeated {
+        big_bertha.health = 0.0;
+        big_bertha.state = StoryInteractableState::Destroyed;
+    }
+    interactables.push(big_bertha);
+
+    // Boom & Bewm (active once fuse box is destroyed, unless already defeated).
+    let bb_visible = fuse_destroyed && !boom_bewm_defeated;
+    actors.push(ManagedStoryActor::hostile(
+        "boom",
+        StoryActorArchetype::BossBoom,
+        anchor(origin, [2100.0, -90.0, 0.0]),
+        std::f32::consts::PI,
+        ActorVitals { level: 4, max_health: 190.0, max_shield: 40.0 },
+        Some(BOSS_ID_BOOM_BEWM),
+        Some("boom_bewm_wave"),
+        bb_visible,
+        !boom_bewm_defeated,
+    ));
+    actors.push(ManagedStoryActor::hostile(
+        "bewm",
+        StoryActorArchetype::BossBewm,
+        anchor(origin, [2200.0, 90.0, 0.0]),
+        std::f32::consts::PI,
+        ActorVitals { level: 4, max_health: 210.0, max_shield: 50.0 },
+        Some(BOSS_ID_BOOM_BEWM),
+        Some("boom_bewm_wave"),
+        bb_visible,
+        !boom_bewm_defeated,
+    ));
+
+    // Captain Flynt + Bandit Psycho & Bandit Marauder escorts (active once Boom & Bewm defeated).
+    let flynt_visible = boom_bewm_defeated && !flynt_defeated;
+    actors.push(ManagedStoryActor::hostile(
+        "captain_flynt",
+        StoryActorArchetype::BossCaptainFlynt,
+        anchor(origin, [3050.0, 0.0, 0.0]),
+        std::f32::consts::PI,
+        ActorVitals { level: 5, max_health: 360.0, max_shield: 120.0 },
+        Some(BOSS_ID_CAPTAIN_FLYNT),
+        Some("captain_flynt_wave"),
+        flynt_visible,
+        !flynt_defeated,
+    ));
+    actors.push(ManagedStoryActor::hostile(
+        "flynt_psycho_1",
+        StoryActorArchetype::BanditPsycho,
+        anchor(origin, [2920.0, -140.0, 0.0]),
+        std::f32::consts::PI,
+        ActorVitals { level: 4, max_health: 110.0, max_shield: 0.0 },
+        None,
+        Some("captain_flynt_wave"),
+        flynt_visible,
+        !flynt_defeated,
+    ));
+    actors.push(ManagedStoryActor::hostile(
+        "flynt_marauder_1",
+        StoryActorArchetype::BanditMarauder,
+        anchor(origin, [2920.0, 140.0, 0.0]),
+        std::f32::consts::PI,
+        ActorVitals { level: 4, max_health: 125.0, max_shield: 30.0 },
+        None,
+        Some("captain_flynt_wave"),
+        flynt_visible,
+        !flynt_defeated,
+    ));
+}
+
+fn init_chapter3_three_horns(
+    origin: [f32; 3],
+    save: &mut CampaignSaveState,
+    actors: &mut Vec<ManagedStoryActor>,
+    interactables: &mut StoryInteractablesState,
+) {
+    if save.mission_status(MISSION_ROAD_TO_SANCTUARY) == MissionSaveStatus::NotStarted {
+        save.start_mission(MISSION_ROAD_TO_SANCTUARY, true);
+    }
+
+    let catch_a_ride_done = save.has_story_flag(FLAG_CATCH_A_RIDE_ACTIVATED);
+    let bandits_done = save.has_story_flag(FLAG_REISS_BANDITS_DEFEATED);
+    let core_done = save.has_story_flag(FLAG_POWER_CORE_RECOVERED)
+        || save.has_story_flag(FLAG_SANCTUARY_POWER_CORE_INSTALLED)
+        || save.mission_status(MISSION_ROAD_TO_SANCTUARY) == MissionSaveStatus::Completed;
+    if core_done {
+        save.mark_story_flag(FLAG_POWER_CORE_RECOVERED);
+        save.mark_story_flag(FLAG_SANCTUARY_POWER_CORE_INSTALLED);
+        save.mark_story_flag(FLAG_ICE_SANCTUARY_GATE_UNLOCKED);
+    }
+
+    // Three Horns Catch-A-Ride station (`PowerSwitch` interactable).
+    let mut catch_a_ride = StoryInteractable::power_switch(
+        INTERACTABLE_THREE_HORNS_CATCH_A_RIDE,
+        "Catch-A-Ride Station",
+        anchor(origin, [420.0, -110.0, 50.0]),
+        None,
+    )
+    .with_prompt("[E] Activate Catch-A-Ride");
+    if catch_a_ride_done {
+        catch_a_ride.state = StoryInteractableState::Activated;
+    }
+    interactables.push(catch_a_ride);
+
+    // Wildlife Skag Pups in Three Horns Divide.
+    actors.push(ManagedStoryActor::hostile(
+        "three_horns_skag_pup_1",
+        StoryActorArchetype::SkagPup,
+        anchor(origin, [900.0, -240.0, 0.0]),
+        std::f32::consts::PI,
+        ActorVitals { level: 6, max_health: 90.0, max_shield: 0.0 },
+        None,
+        Some("three_horns_wildlife"),
+        true,
+        true,
+    ));
+    actors.push(ManagedStoryActor::hostile(
+        "three_horns_skag_pup_2",
+        StoryActorArchetype::SkagPup,
+        anchor(origin, [980.0, 220.0, 0.0]),
+        std::f32::consts::PI,
+        ActorVitals { level: 6, max_health: 90.0, max_shield: 0.0 },
+        None,
+        Some("three_horns_wildlife"),
+        true,
+        true,
+    ));
+
+    // Reiss ambush Bandits (`BanditPsycho` + `BanditMarauder`).
+    let camp_pos = anchor(origin, [1650.0, 0.0, 0.0]);
+    actors.push(ManagedStoryActor::hostile(
+        "reiss_bandit_psycho",
+        StoryActorArchetype::BanditPsycho,
+        anchor(origin, [1600.0, -110.0, 0.0]),
+        std::f32::consts::PI,
+        ActorVitals { level: 7, max_health: 140.0, max_shield: 0.0 },
+        None,
+        Some("reiss_bandit_wave"),
+        !bandits_done,
+        !bandits_done,
+    ));
+    actors.push(ManagedStoryActor::hostile(
+        "reiss_bandit_marauder",
+        StoryActorArchetype::BanditMarauder,
+        camp_pos,
+        std::f32::consts::PI,
+        ActorVitals { level: 7, max_health: 160.0, max_shield: 40.0 },
+        None,
+        Some("reiss_bandit_wave"),
+        !bandits_done,
+        !bandits_done,
+    ));
+
+    // Reiss Power Core pickup (available once bandits are defeated or already collected).
+    if bandits_done || core_done {
+        let mut core = StoryInteractable::story_pickup(
+            INTERACTABLE_REISS_POWER_CORE,
+            "Power Core",
+            [camp_pos[0], camp_pos[1], camp_pos[2] + 25.0],
+            Some("reiss_power_core".to_string()),
+        )
+        .with_prompt("[E] Pick Up Power Core");
+        if core_done {
+            core.state = StoryInteractableState::Collected;
+        }
+        interactables.push(core);
+    }
+}
+
+fn init_sanctuary_hub(
+    origin: [f32; 3],
+    save: &mut CampaignSaveState,
+    actors: &mut Vec<ManagedStoryActor>,
+) {
+    save.new_game_intro_completed = true;
+    save.unlock_fast_travel("Station_Sanctuary");
+
+    // Visible friendly Sanctuary hub NPCs anchored cleanly near spawn (`UNVERIFIED` host stand-in).
+    actors.push(ManagedStoryActor::friendly(
+        "marcus",
+        StoryActorArchetype::Marcus,
+        anchor(origin, [320.0, -160.0, 0.0]),
+        std::f32::consts::PI,
+        8u32,
+    ));
+    actors.push(ManagedStoryActor::friendly(
+        "scooter",
+        StoryActorArchetype::Scooter,
+        anchor(origin, [360.0, 160.0, 0.0]),
+        std::f32::consts::PI,
+        8u32,
+    ));
+    actors.push(ManagedStoryActor::friendly(
+        "sir_hammerlock",
+        StoryActorArchetype::SirHammerlock,
+        anchor(origin, [480.0, -80.0, 0.0]),
+        std::f32::consts::PI,
+        8u32,
+    ));
+    actors.push(ManagedStoryActor::friendly(
+        "claptrap",
+        StoryActorArchetype::Claptrap,
+        anchor(origin, [220.0, 60.0, 0.0]),
+        std::f32::consts::PI,
+        8u32,
+    ));
+}
+
+fn build_spawn_anchored_portals(mode: MapMode, origin: [f32; 3]) -> LevelTravelPortalSet {
+    let portals = match mode {
+        MapMode::Chapter1Glacial => vec![
+            LevelTravelPortal::new(
+                "GlacialToWaterfront",
+                "Travel to Southern Shelf",
+                "Glacial_P",
+                "SouthernShelf_P",
+                "SouthernShelfFromGlacial",
+                anchor(origin, [2200.0, 0.0, 40.0]),
+                DEFAULT_LEVEL_TRAVEL_TRIGGER_RADIUS_UU,
+                true,
+                Some(FLAG_KNUCKLE_DRAGGER_DEFEATED.to_string()),
+            )
+            .with_locked_hint("Recover Claptrap's Eye"),
+        ],
+        MapMode::Chapter2SouthernShelf => vec![
+            LevelTravelPortal::new(
+                "SouthernShelfShipToIce",
+                "Travel to Three Horns Divide",
+                "SouthernShelf_P",
+                "Ice_P",
+                "IceFromSouthernShelf",
+                anchor(origin, [3400.0, 120.0, 40.0]),
+                SHIP_PORTAL_TRIGGER_RADIUS_UU,
+                true,
+                Some(FLAG_CAPTAIN_FLYNT_DEFEATED.to_string()),
+            )
+            .with_locked_hint("Defeat Captain Flynt"),
+        ],
+        MapMode::Chapter3ThreeHornsDivide => vec![
+            LevelTravelPortal::new(
+                "IceToSanctuary",
+                "Travel to Sanctuary",
+                "Ice_P",
+                "Sanctuary_P",
+                "SanctuaryFromIce",
+                anchor(origin, [2600.0, 0.0, 40.0]),
+                SANCTUARY_PORTAL_TRIGGER_RADIUS_UU,
+                true,
+                Some(FLAG_SANCTUARY_POWER_CORE_INSTALLED.to_string()),
+            )
+            .with_locked_hint("Recover Power Core"),
+        ],
+        MapMode::SanctuaryHub => vec![LevelTravelPortal::new(
+            "SanctuaryToIce",
+            "Travel to Three Horns Divide",
+            "Sanctuary_P",
+            "Ice_P",
+            "IceFromSanctuary",
+            anchor(origin, [0.0, -900.0, 40.0]),
+            DEFAULT_LEVEL_TRAVEL_TRIGGER_RADIUS_UU,
+            true,
+            None,
+        )],
+        MapMode::Unknown => Vec::new(),
+    };
+    LevelTravelPortalSet::new(portals)
+}
+
+// ------------------------------------------------------------------------------------------------
+// Deterministic Pure Math Helpers (using ow_core::num only)
+// ------------------------------------------------------------------------------------------------
+
+fn is_finite_vec3(v: [f32; 3]) -> bool {
+    v[0].is_finite() && v[1].is_finite() && v[2].is_finite()
+}
+
+fn sanitize_pos(v: [f32; 3]) -> [f32; 3] {
+    if is_finite_vec3(v) { v } else { [0.0, 0.0, 0.0] }
+}
+
+fn sanitize_dt(dt_sec: f32) -> f32 {
+    if dt_sec.is_finite() && dt_sec > 0.0 { dt_sec.min(MAX_STEP_DT_SEC) } else { 0.0 }
+}
+
+fn sanitize_map_label(map_name: &str) -> String {
+    let trimmed = map_name.trim();
+    let leaf = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    let stem = leaf
+        .strip_suffix(".upk")
+        .or_else(|| leaf.strip_suffix(".UPK"))
+        .unwrap_or(leaf);
+    stem.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn anchor(origin: [f32; 3], offset: [f32; 3]) -> [f32; 3] {
+    [
+        origin[0] + offset[0],
+        origin[1] + offset[1],
+        origin[2] + offset[2],
+    ]
+}
+
+fn dist_sq_f64(a: [f32; 3], b: [f32; 3]) -> Option<f64> {
+    if !is_finite_vec3(a) || !is_finite_vec3(b) {
+        return None;
+    }
+    let dx = f64::from(a[0]) - f64::from(b[0]);
+    let dy = f64::from(a[1]) - f64::from(b[1]);
+    let dz = f64::from(a[2]) - f64::from(b[2]);
+    let d2 = dx * dx + dy * dy + dz * dz;
+    d2.is_finite().then_some(d2)
+}
+
+fn normalize_vec3(v: [f32; 3]) -> Option<[f64; 3]> {
+    if !is_finite_vec3(v) {
+        return None;
+    }
+    let x = f64::from(v[0]);
+    let y = f64::from(v[1]);
+    let z = f64::from(v[2]);
+    let len_sq = x * x + y * y + z * z;
+    if !len_sq.is_finite() || len_sq <= 1e-9 {
+        return None;
+    }
+    let inv = 1.0 / sqrt_f64(len_sq);
+    Some([x * inv, y * inv, z * inv])
+}
+
+fn yaw_to_forward_vec3(yaw_rad: f32) -> [f32; 3] {
+    let r = f64::from(yaw_rad);
+    [cos_f64(r) as f32, sin_f64(r) as f32, 0.0]
+}
+
+fn yaw_toward_f32(from: [f32; 3], to: [f32; 3], fallback: f32) -> f32 {
+    let dx = f64::from(to[0]) - f64::from(from[0]);
+    let dy = f64::from(to[1]) - f64::from(from[1]);
+    if dx * dx + dy * dy <= 1e-6 {
+        return fallback;
+    }
+    let yaw = atan2_f64(dy, dx) as f32;
+    if yaw.is_finite() { yaw } else { fallback }
+}
+
+fn wrap_anim_time(t: f32) -> f32 {
+    if !t.is_finite() || t < 0.0 { return 0.0; }
+    if t >= 3_600.0 { t - 3_600.0 } else { t }
+}
+
+/// Scores a candidate interact target (lower is better), returning `None` when out of range or
+/// outside the player's forward cone beyond close proximity.
+fn score_interact_target(
+    player_pos_uu: [f32; 3],
+    fwd_unit: Option<[f64; 3]>,
+    target_pos_uu: [f32; 3],
+    max_r_sq: f64,
+    close_r_sq: f64,
+) -> Option<f64> {
+    let d2 = dist_sq_f64(player_pos_uu, target_pos_uu)?;
+    if d2 > max_r_sq {
+        return None;
+    }
+    let dist = sqrt_f64(d2);
+    let Some(fwd) = fwd_unit else {
+        return Some(dist);
+    };
+    if dist <= 1e-4 {
+        return Some(0.0);
+    }
+    let dx = (f64::from(target_pos_uu[0]) - f64::from(player_pos_uu[0])) / dist;
+    let dy = (f64::from(target_pos_uu[1]) - f64::from(player_pos_uu[1])) / dist;
+    let dz = (f64::from(target_pos_uu[2]) - f64::from(player_pos_uu[2])) / dist;
+    let dot = dx * fwd[0] + dy * fwd[1] + dz * fwd[2];
+    if d2 > close_r_sq && dot < INTERACT_AIM_DOT_MIN {
+        return None;
+    }
+    // Strongly prefer targets closer to the crosshair ray while still breaking ties by distance.
+    Some(dist * (1.5 - 0.5 * dot.clamp(-1.0, 1.0)))
+}
+
+// ------------------------------------------------------------------------------------------------
+// End-to-End Automated Campaign Regression Gate Tests (Synthetic Fixtures Only)
+// ------------------------------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ow_assets::scene::ExportKey;
+    use ow_save::{decode_campaign_kv, encode_campaign_kv};
+
+    use crate::doors::{Door, DoorLockState, DoorMotion, DoorPhase};
+    use crate::frame::Affine;
+
+    fn make_synthetic_locked_door(tag: &str, lock_state: DoorLockState) -> Door {
+        let mut door = Door {
+            key: ExportKey { level: 0, export: 1 },
+            path: format!("Synth.{tag}"),
+            mesh: format!("Synth_Mesh_{tag}"),
+            display_name: format!("Synth Gate {tag}"),
+            rest_affine: Affine::IDENTITY,
+            local_min: [-20.0, -80.0, 0.0],
+            local_max: [20.0, 80.0, 200.0],
+            motion: DoorMotion::Slide {
+                delta_local: [0.0, 0.0, 200.0],
+            },
+            travel_seconds: 0.5,
+            phase: DoorPhase::Closed,
+            progress: 0.0,
+            collision_source: None,
+            collision_enabled: true,
+            world_min: [-20.0, -80.0, 0.0],
+            world_max: [20.0, 80.0, 200.0],
+            rest_world_min: [-20.0, -80.0, 0.0],
+            rest_world_max: [20.0, 80.0, 200.0],
+            lock_state,
+            story_tag: Some(tag.to_string()),
+        };
+        door.story_tag = Some(tag.to_string());
+        door
+    }
+
+    #[test]
+    fn full_new_game_playthrough_glacial_to_sanctuary_handoff() {
+        // =========================================================================
+        // CHAPTER 1: Windshear Waste (`Glacial_P`) — Mission "my_first_gun"
+        // =========================================================================
+        let ch1_spawn = [100.0, 200.0, 50.0];
+        let mut ch1_doors = DoorsState::from_doors(vec![make_synthetic_locked_door(
+            DOOR_TAG_GLACIAL_GATE,
+            DoorLockState::LockedByStory {
+                reason: "Power Switch Required".to_string(),
+            },
+        )]);
+
+        let mut ch1 = EarlyCampaignController::for_map(
+            "Glacial_P",
+            ch1_spawn,
+            CampaignSaveState::new_game_opening(),
+            LevelTravelPortalSet::empty(),
+        );
+
+        // Tick 1: WorldDiscovery("WINDSHEAR WASTE"), HUD bootup, Claptrap ECHO, Claptrap visible.
+        let frame1 = ch1.step(0.016, ch1_spawn, 0.0, &mut ch1_doors);
+        let wd = frame1
+            .world_discovery
+            .as_ref()
+            .expect("Chapter 1 world discovery banner");
+        assert_eq!(wd.area_name, "WINDSHEAR WASTE");
+        assert!(wd.is_first_discovery);
+        assert!(
+            frame1.hud_bootup.is_some_and(|b| b.active),
+            "Chapter 1 must trigger HUD digistruct bootup"
+        );
+        assert_eq!(
+            frame1.echo_caller.as_ref().map(|e| e.caller_name.as_str()),
+            Some("Claptrap")
+        );
+        assert!(
+            frame1
+                .echo_caller
+                .as_ref()
+                .and_then(|e| e.portrait_url.as_deref())
+                .is_some_and(|u| u.contains("echo-claptrap.swf"))
+        );
+        assert!(!frame1.dialog_requests.is_empty());
+        assert!(
+            frame1
+                .actors
+                .iter()
+                .any(|a| a.id == "claptrap" && a.archetype == StoryActorArchetype::Claptrap)
+        );
+        assert_eq!(
+            frame1.mission_tracker.as_ref().map(|m| m.mission.as_str()),
+            Some("MY FIRST GUN")
+        );
+
+        // Objective 1 ("follow_claptrap"): approach Claptrap -> unlocks pistol cabinet.
+        let ct_pos = frame1
+            .actors
+            .iter()
+            .find(|a| a.id == "claptrap")
+            .expect("Claptrap present")
+            .feet_pos_uu;
+        let frame_follow = ch1.step(0.1, [ct_pos[0] - 50.0, ct_pos[1], ct_pos[2]], 0.0, &mut ch1_doors);
+        assert!(
+            ch1.interactables()
+                .get_by_id(INTERACTABLE_PISTOL_CABINET)
+                .is_some(),
+            "pistol cabinet must spawn after following Claptrap"
+        );
+        assert!(frame_follow.waypoint_world_uu.is_some());
+
+        // Objective 2 ("loot_pistol"): activate pistol cabinet -> grants starter pistol.
+        let cab_pos = ch1
+            .interactables()
+            .get_by_id(INTERACTABLE_PISTOL_CABINET)
+            .expect("cabinet")
+            .position_uu;
+        let loot_out = ch1
+            .interact([cab_pos[0] - 40.0, cab_pos[1], cab_pos[2]], [1.0, 0.0, 0.0], &mut ch1_doors)
+            .expect("loot pistol cabinet");
+        assert_eq!(loot_out.kind, EarlyCampaignInteractKind::CollectedStoryPickup);
+        assert!(loot_out.grant_starter_pistol);
+        assert!(ch1.save_state().has_story_flag(FLAG_GOT_FIRST_GUN));
+        assert!(ch1.save_state().has_story_flag(FLAG_FIRST_GUN_LOOTED));
+        let frame_after_loot = ch1.step(0.016, cab_pos, 0.0, &mut ch1_doors);
+        assert!(frame_after_loot.grant_starter_pistol);
+
+        // Objective 3 ("flip_power_switch"): activate switch -> unlocks glacial_gate & spawns Knuckle Dragger.
+        assert!(
+            ch1_doors
+                .door_by_tag(DOOR_TAG_GLACIAL_GATE)
+                .expect("glacial_gate")
+                .is_locked()
+        );
+        let sw_pos = ch1
+            .interactables()
+            .get_by_id(INTERACTABLE_CLAPTRAP_POWER_SWITCH)
+            .expect("power switch")
+            .position_uu;
+        let sw_out = ch1
+            .interact([sw_pos[0] - 30.0, sw_pos[1], sw_pos[2]], [1.0, 0.0, 0.0], &mut ch1_doors)
+            .expect("flip power switch");
+        assert_eq!(sw_out.kind, EarlyCampaignInteractKind::FlippedPowerSwitch);
+        assert!(sw_out.unlocked_door_tags.iter().any(|t| t == DOOR_TAG_GLACIAL_GATE));
+        assert!(
+            !ch1_doors
+                .door_by_tag(DOOR_TAG_GLACIAL_GATE)
+                .expect("glacial_gate")
+                .is_locked(),
+            "glacial_gate must unlock after power switch"
+        );
+
+        // Objective 4 ("defeat_knuckle_dragger"): enter boss sight range -> boss intro fires once.
+        let frame_kd_spawn = ch1.step(0.05, sw_pos, 0.0, &mut ch1_doors);
+        let kd_actor = frame_kd_spawn
+            .actors
+            .iter()
+            .find(|a| a.id == "knuckle_dragger")
+            .expect("Knuckle Dragger visible");
+        assert!(kd_actor.is_boss);
+        assert_eq!(kd_actor.archetype, StoryActorArchetype::BossKnuckleDragger);
+        let monglet_count = frame_kd_spawn
+            .actors
+            .iter()
+            .filter(|a| a.archetype == StoryActorArchetype::BullymongMonglet)
+            .count();
+        assert_eq!(monglet_count, 2);
+
+        let kd_pos = kd_actor.feet_pos_uu;
+        let kd_approach = [kd_pos[0] - 400.0, kd_pos[1], kd_pos[2]];
+        let frame_kd_intro = ch1.step(0.5, kd_approach, 0.0, &mut ch1_doors);
+        let card = frame_kd_intro
+            .boss_intro_card
+            .as_ref()
+            .expect("Knuckle Dragger boss intro card must trigger");
+        assert_eq!(card.boss_id, BOSS_ID_KNUCKLE_DRAGGER);
+        assert!(ch1.save_state().has_shown_boss_intro(BOSS_ID_KNUCKLE_DRAGGER));
+
+        // Portal must still refuse travel before Knuckle Dragger & Eye recovery.
+        let ch1_portal_pos = ch1
+            .portals()
+            .find_portal("GlacialToWaterfront")
+            .expect("GlacialToWaterfront portal")
+            .position;
+        let locked_try = ch1
+            .interact(ch1_portal_pos, [1.0, 0.0, 0.0], &mut ch1_doors)
+            .expect("locked portal feedback");
+        assert_eq!(locked_try.kind, EarlyCampaignInteractKind::PortalLocked);
+        assert!(locked_try.level_travel.is_none());
+
+        // Defeat Knuckle Dragger -> drops Claptrap's Eye.
+        let dmg_kd = ch1.apply_weapon_damage_at(kd_pos, 90.0, 500.0, &mut ch1_doors);
+        assert!(dmg_kd.defeated_boss_ids.iter().any(|b| b == BOSS_ID_KNUCKLE_DRAGGER));
+        assert!(ch1.save_state().is_boss_defeated(BOSS_ID_KNUCKLE_DRAGGER));
+        let eye_pos = ch1
+            .interactables()
+            .get_by_id(INTERACTABLE_CLAPTRAP_EYE)
+            .expect("claptrap_eye dropped")
+            .position_uu;
+
+        // Objective 5 ("recover_claptrap_eye"): pick up eye -> completes my_first_gun & unlocks portal.
+        let eye_out = ch1
+            .interact([eye_pos[0] - 30.0, eye_pos[1], eye_pos[2]], [1.0, 0.0, 0.0], &mut ch1_doors)
+            .expect("pick up eye");
+        assert_eq!(eye_out.kind, EarlyCampaignInteractKind::CollectedStoryPickup);
+        assert_eq!(
+            ch1.save_state().mission_status(MISSION_MY_FIRST_GUN),
+            MissionSaveStatus::Completed
+        );
+        assert!(ch1.save_state().has_story_flag(FLAG_KNUCKLE_DRAGGER_DEFEATED_ALIAS));
+        assert!(ch1.save_state().has_story_flag(FLAG_GLACIAL_EXIT_UNLOCKED));
+
+        // Activate unlocked GlacialToWaterfront portal -> SouthernShelf_P!
+        let travel_ch2 = ch1
+            .interact(ch1_portal_pos, [1.0, 0.0, 0.0], &mut ch1_doors)
+            .expect("activate GlacialToWaterfront")
+            .level_travel
+            .expect("level travel target to SouthernShelf_P");
+        assert_eq!(travel_ch2.destination_map, "SouthernShelf_P");
+        assert_eq!(travel_ch2.campaign_save.chapter, CampaignChapter::SouthernShelf);
+        assert!(!travel_ch2.serialized_campaign_kv.is_empty());
+
+        // =========================================================================
+        // CHAPTER 2: Southern Shelf (`SouthernShelf_P`)
+        // =========================================================================
+        let ch2_spawn = [0.0, 0.0, 100.0];
+        let mut ch2_doors = DoorsState::from_doors(vec![
+            make_synthetic_locked_door(
+                DOOR_TAG_LIARS_BERG_BARRIER,
+                DoorLockState::PoweredBarrier {
+                    fuse_box_id: INTERACTABLE_LIARS_BERG_FUSE_BOX.to_string(),
+                    active: true,
+                },
+            ),
+            make_synthetic_locked_door(
+                DOOR_TAG_BOOM_BEWM_GATE,
+                DoorLockState::LockedByStory {
+                    reason: "Defeat Boom & Bewm".to_string(),
+                },
+            ),
+        ]);
+
+        let mut ch2 = EarlyCampaignController::for_map(
+            &travel_ch2.destination_map,
+            ch2_spawn,
+            travel_ch2.campaign_save,
+            LevelTravelPortalSet::empty(),
+        );
+        let ch2_f1 = ch2.step(0.016, ch2_spawn, 0.0, &mut ch2_doors);
+        assert_eq!(
+            ch2_f1.world_discovery.as_ref().map(|w| w.area_name.as_str()),
+            Some("SOUTHERN SHELF")
+        );
+        assert!(
+            ch2_f1
+                .actors
+                .iter()
+                .any(|a| a.archetype == StoryActorArchetype::SirHammerlock)
+        );
+        assert!(
+            ch2_f1
+                .actors
+                .iter()
+                .any(|a| a.archetype == StoryActorArchetype::Claptrap)
+        );
+
+        // Clear all 3 Liar's Berg Bullymongs.
+        let wave_positions: Vec<[f32; 3]> = ch2_f1
+            .actors
+            .iter()
+            .filter(|a| a.hostile && a.alive)
+            .map(|a| a.feet_pos_uu)
+            .collect();
+        assert_eq!(wave_positions.len(), 3);
+        for pos in wave_positions {
+            let res = ch2.apply_weapon_damage_at(pos, 80.0, 400.0, &mut ch2_doors);
+            assert!(!res.defeated_actor_ids.is_empty());
+        }
+        assert_eq!(
+            ch2.save_state().mission_status(MISSION_CLEANING_UP_THE_BERG),
+            MissionSaveStatus::ReadyToTurnIn
+        );
+
+        // Hammerlock shows [?] TurnIn -> interact turns in cleaning_up_the_berg -> shows [!] Available.
+        let ch2_turnin_frame = ch2.step(0.05, ch2_spawn, 0.0, &mut ch2_doors);
+        let hl = ch2_turnin_frame
+            .actors
+            .iter()
+            .find(|a| a.id == "sir_hammerlock")
+            .expect("Hammerlock");
+        assert_eq!(hl.mission_giver_marker, Some(StoryNpcMarker::TurnIn));
+        let hl_pos = hl.feet_pos_uu;
+
+        let turnin_out = ch2
+            .interact([hl_pos[0] - 50.0, hl_pos[1], hl_pos[2]], [1.0, 0.0, 0.0], &mut ch2_doors)
+            .expect("turn in to Hammerlock");
+        assert_eq!(turnin_out.kind, EarlyCampaignInteractKind::TalkedToNpc);
+        assert_eq!(
+            ch2.save_state().mission_status(MISSION_CLEANING_UP_THE_BERG),
+            MissionSaveStatus::Completed
+        );
+
+        let ch2_offer_frame = ch2.step(0.05, hl_pos, 0.0, &mut ch2_doors);
+        let hl_offer = ch2_offer_frame
+            .actors
+            .iter()
+            .find(|a| a.id == "sir_hammerlock")
+            .expect("Hammerlock");
+        assert_eq!(hl_offer.mission_giver_marker, Some(StoryNpcMarker::Available));
+
+        // Second interact accepts "best_minion_ever".
+        let _ = ch2
+            .interact([hl_pos[0] - 50.0, hl_pos[1], hl_pos[2]], [1.0, 0.0, 0.0], &mut ch2_doors)
+            .expect("accept best_minion_ever");
+        assert_eq!(
+            ch2.save_state().mission_status(MISSION_BEST_MINION_EVER),
+            MissionSaveStatus::Active
+        );
+
+        // Destroy liars_berg_fuse_box -> disables powered barrier door & activates Boom & Bewm.
+        let fuse_pos = ch2
+            .interactables()
+            .get_by_id(INTERACTABLE_LIARS_BERG_FUSE_BOX)
+            .expect("fuse box")
+            .position_uu;
+        let fuse_dmg = ch2.apply_weapon_damage_at(fuse_pos, 60.0, 150.0, &mut ch2_doors);
+        assert!(
+            fuse_dmg
+                .destroyed_interactable_ids
+                .iter()
+                .any(|id| id == INTERACTABLE_LIARS_BERG_FUSE_BOX)
+        );
+        assert!(
+            !ch2_doors
+                .door_by_tag(DOOR_TAG_LIARS_BERG_BARRIER)
+                .expect("barrier")
+                .is_locked(),
+            "powered barrier must drop when fuse box is destroyed"
+        );
+
+        // Destroying hostile Big Bertha turret must NOT unlock boom_bewm_gate before Boom & Bewm die.
+        let turret_pos = ch2
+            .interactables()
+            .get_by_id(INTERACTABLE_BIG_BERTHA_TURRET)
+            .expect("big bertha")
+            .position_uu;
+        let _ = ch2.apply_weapon_damage_at(turret_pos, 30.0, 500.0, &mut ch2_doors);
+        assert!(
+            ch2_doors
+                .door_by_tag(DOOR_TAG_BOOM_BEWM_GATE)
+                .expect("boom_bewm_gate")
+                .is_locked(),
+            "hostile turret destruction must not prematurely unlock boom_bewm_gate"
+        );
+
+        // Approach Boom & Bewm -> boom_bewm boss intro card fires once.
+        let ch2_bb_frame = ch2.step(0.1, [turret_pos[0] - 300.0, 0.0, 100.0], 0.0, &mut ch2_doors);
+        assert_eq!(
+            ch2_bb_frame
+                .boss_intro_card
+                .as_ref()
+                .map(|c| c.boss_id.as_str()),
+            Some(BOSS_ID_BOOM_BEWM)
+        );
+        let boom_pos = ch2_bb_frame
+            .actors
+            .iter()
+            .find(|a| a.id == "boom")
+            .expect("boom")
+            .feet_pos_uu;
+        let bewm_pos = ch2_bb_frame
+            .actors
+            .iter()
+            .find(|a| a.id == "bewm")
+            .expect("bewm")
+            .feet_pos_uu;
+        let _ = ch2.apply_weapon_damage_at(boom_pos, 30.0, 500.0, &mut ch2_doors);
+        assert!(!ch2.save_state().is_boss_defeated(BOSS_ID_BOOM_BEWM));
+        let bb_kill = ch2.apply_weapon_damage_at(bewm_pos, 30.0, 500.0, &mut ch2_doors);
+        assert!(bb_kill.defeated_boss_ids.iter().any(|b| b == BOSS_ID_BOOM_BEWM));
+        assert!(
+            !ch2_doors
+                .door_by_tag(DOOR_TAG_BOOM_BEWM_GATE)
+                .expect("boom_bewm_gate")
+                .is_locked(),
+            "boom_bewm_gate must unlock once both Boom and Bewm are defeated"
+        );
+
+        // Clear boss intro timer, then approach Captain Flynt -> captain_flynt intro + kill.
+        let _ = ch2.step(3.0, bewm_pos, 0.0, &mut ch2_doors);
+        let flynt_preview = ch2.step(0.05, bewm_pos, 0.0, &mut ch2_doors);
+        let flynt_pos = flynt_preview
+            .actors
+            .iter()
+            .find(|a| a.id == "captain_flynt")
+            .expect("Captain Flynt visible")
+            .feet_pos_uu;
+        let flynt_approach = [flynt_pos[0] - 400.0, flynt_pos[1], flynt_pos[2]];
+        let flynt_intro_frame = ch2.step(0.1, flynt_approach, 0.0, &mut ch2_doors);
+        assert_eq!(
+            flynt_intro_frame
+                .boss_intro_card
+                .as_ref()
+                .map(|c| c.boss_id.as_str()),
+            Some(BOSS_ID_CAPTAIN_FLYNT)
+        );
+        let flynt_kill = ch2.apply_weapon_damage_at(flynt_pos, 90.0, 1000.0, &mut ch2_doors);
+        assert!(flynt_kill.defeated_boss_ids.iter().any(|b| b == BOSS_ID_CAPTAIN_FLYNT));
+        assert_eq!(
+            ch2.save_state().mission_status(MISSION_BEST_MINION_EVER),
+            MissionSaveStatus::Completed
+        );
+        assert!(ch2.save_state().has_story_flag(FLAG_SOUTHERN_SHELF_EXIT_UNLOCKED));
+
+        // Activate ship LevelTravelPortal -> Ice_P!
+        let ship_pos = ch2
+            .portals()
+            .find_portal("SouthernShelfShipToIce")
+            .expect("SouthernShelfShipToIce")
+            .position;
+        let travel_ch3 = ch2
+            .interact(ship_pos, [1.0, 0.0, 0.0], &mut ch2_doors)
+            .expect("travel to Ice_P")
+            .level_travel
+            .expect("level travel target to Ice_P");
+        assert_eq!(travel_ch3.destination_map, "Ice_P");
+        assert_eq!(
+            travel_ch3.campaign_save.chapter,
+            CampaignChapter::ThreeHornsDivide
+        );
+
+        // =========================================================================
+        // CHAPTER 3: Three Horns Divide (`Ice_P`) -> `Sanctuary_P`
+        // =========================================================================
+        let ch3_spawn = [0.0, 0.0, 0.0];
+        let mut ch3_doors = DoorsState::empty();
+        let mut ch3 = EarlyCampaignController::for_map(
+            &travel_ch3.destination_map,
+            ch3_spawn,
+            travel_ch3.campaign_save,
+            LevelTravelPortalSet::empty(),
+        );
+        let ch3_f1 = ch3.step(0.016, ch3_spawn, 0.0, &mut ch3_doors);
+        assert_eq!(
+            ch3_f1.world_discovery.as_ref().map(|w| w.area_name.as_str()),
+            Some("THREE HORNS DIVIDE")
+        );
+        assert_eq!(
+            ch3_f1.echo_caller.as_ref().map(|e| e.caller_name.as_str()),
+            Some("Scooter")
+        );
+
+        // Objective 1: satisfy Catch-A-Ride via vehicle entry hook.
+        ch3.notify_vehicle_entered();
+        assert!(ch3.save_state().has_story_flag(FLAG_CATCH_A_RIDE_ACTIVATED));
+
+        // Objective 2: defeat Reiss Bandits & pick up reiss_power_core.
+        let bandit_positions: Vec<[f32; 3]> = ch3_f1
+            .actors
+            .iter()
+            .filter(|a| a.id.starts_with("reiss_bandit_"))
+            .map(|a| a.feet_pos_uu)
+            .collect();
+        assert_eq!(bandit_positions.len(), 2);
+        for pos in bandit_positions {
+            let _ = ch3.apply_weapon_damage_at(pos, 80.0, 400.0, &mut ch3_doors);
+        }
+        assert!(ch3.save_state().has_story_flag(FLAG_REISS_BANDITS_DEFEATED));
+
+        let core_pos = ch3
+            .interactables()
+            .get_by_id(INTERACTABLE_REISS_POWER_CORE)
+            .expect("reiss_power_core spawned")
+            .position_uu;
+        let _ = ch3
+            .interact([core_pos[0] - 30.0, core_pos[1], core_pos[2]], [1.0, 0.0, 0.0], &mut ch3_doors)
+            .expect("pick up power core");
+        assert!(ch3.save_state().has_story_flag(FLAG_POWER_CORE_RECOVERED));
+        assert!(ch3.save_state().has_story_flag(FLAG_ICE_SANCTUARY_GATE_UNLOCKED));
+        assert_eq!(
+            ch3.save_state().mission_status(MISSION_ROAD_TO_SANCTUARY),
+            MissionSaveStatus::Completed
+        );
+
+        // Carryover export sanity check before transitioning to Sanctuary.
+        let carryover = ch3.export_carryover(
+            "Sanctuary_P",
+            Some("SanctuaryFromIce"),
+            8u32,
+            9_400u32,
+            220.0f32,
+            220.0f32,
+            180.0f32,
+            180.0f32,
+            1_250u32,
+            12u32,
+        );
+        assert_eq!(carryover.level, 8);
+        assert_eq!(carryover.money, 1_250);
+        assert!(carryover.has_story_flag(FLAG_SANCTUARY_POWER_CORE_INSTALLED));
+        assert!(carryover.completed_missions.iter().any(|m| m == MISSION_MY_FIRST_GUN));
+        assert!(carryover.completed_missions.iter().any(|m| m == MISSION_BEST_MINION_EVER));
+        assert!(carryover.completed_missions.iter().any(|m| m == MISSION_ROAD_TO_SANCTUARY));
+
+        // Activate unlocked IceToSanctuary portal -> Sanctuary_P!
+        let gate_pos = ch3
+            .portals()
+            .find_portal("IceToSanctuary")
+            .expect("IceToSanctuary")
+            .position;
+        let travel_sanctuary = ch3
+            .interact(gate_pos, [1.0, 0.0, 0.0], &mut ch3_doors)
+            .expect("travel to Sanctuary_P")
+            .level_travel
+            .expect("level travel target to Sanctuary_P");
+        assert_eq!(travel_sanctuary.destination_map, "Sanctuary_P");
+        assert_eq!(
+            travel_sanctuary.campaign_save.chapter,
+            CampaignChapter::Sanctuary
+        );
+
+        // =========================================================================
+        // HUB HAND-OFF: Sanctuary (`Sanctuary_P`)
+        // =========================================================================
+        let mut sanc_doors = DoorsState::empty();
+        let mut sanc = EarlyCampaignController::for_map(
+            &travel_sanctuary.destination_map,
+            [0.0, 0.0, 0.0],
+            travel_sanctuary.campaign_save,
+            LevelTravelPortalSet::empty(),
+        );
+        let sanc_f1 = sanc.step(0.016, [0.0, 0.0, 0.0], 0.0, &mut sanc_doors);
+        assert_eq!(sanc.active_chapter(), CampaignChapter::Sanctuary);
+        assert!(sanc.save_state().new_game_intro_completed);
+        assert_eq!(
+            sanc_f1.world_discovery.as_ref().map(|w| w.area_name.as_str()),
+            Some("SANCTUARY")
+        );
+        for required_npc in [
+            StoryActorArchetype::Marcus,
+            StoryActorArchetype::Scooter,
+            StoryActorArchetype::SirHammerlock,
+            StoryActorArchetype::Claptrap,
+        ] {
+            assert!(
+                sanc_f1.actors.iter().any(|a| a.archetype == required_npc && !a.hostile),
+                "Sanctuary hub must spawn {required_npc:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mid_campaign_save_and_reload_round_trip_never_replays_boss_intros_or_resets_progress() {
+        let origin = [0.0, 0.0, 0.0];
+        let mut doors = DoorsState::empty();
+        let mut ctrl = EarlyCampaignController::for_map(
+            "Glacial_P",
+            origin,
+            CampaignSaveState::new_game_opening(),
+            LevelTravelPortalSet::empty(),
+        );
+
+        // Progress through bootup -> Claptrap -> pistol -> power switch -> Knuckle Dragger intro & defeat.
+        let f1 = ctrl.step(0.05, origin, 0.0, &mut doors);
+        assert!(f1.hud_bootup.is_some());
+        let ct_pos = f1.actors.iter().find(|a| a.id == "claptrap").unwrap().feet_pos_uu;
+        let _ = ctrl.step(0.05, ct_pos, 0.0, &mut doors);
+
+        let cab_pos = ctrl
+            .interactables()
+            .get_by_id(INTERACTABLE_PISTOL_CABINET)
+            .unwrap()
+            .position_uu;
+        let _ = ctrl.interact(cab_pos, [1.0, 0.0, 0.0], &mut doors);
+
+        let sw_pos = ctrl
+            .interactables()
+            .get_by_id(INTERACTABLE_CLAPTRAP_POWER_SWITCH)
+            .unwrap()
+            .position_uu;
+        let _ = ctrl.interact(sw_pos, [1.0, 0.0, 0.0], &mut doors);
+
+        let f_kd = ctrl.step(0.05, sw_pos, 0.0, &mut doors);
+        let kd_pos = f_kd
+            .actors
+            .iter()
+            .find(|a| a.id == "knuckle_dragger")
+            .unwrap()
+            .feet_pos_uu;
+        let f_intro = ctrl.step(0.1, [kd_pos[0] - 300.0, 0.0, 0.0], 0.0, &mut doors);
+        assert!(f_intro.boss_intro_card.is_some());
+
+        // Defeat Knuckle Dragger and save BEFORE picking up Claptrap's Eye.
+        let _ = ctrl.apply_weapon_damage_at(kd_pos, 100.0, 500.0, &mut doors);
+        let encoded_kv = encode_campaign_kv(ctrl.save_state());
+        let decoded_save = decode_campaign_kv(&encoded_kv).expect("decode campaign KV");
+        assert_eq!(&decoded_save, ctrl.save_state());
+
+        // Reload controller from decoded save (simulating SAVE & QUIT -> CONTINUE).
+        let mut reloaded = EarlyCampaignController::for_map(
+            &decoded_save.current_map,
+            origin,
+            decoded_save.clone(),
+            LevelTravelPortalSet::empty(),
+        );
+        let r_f1 = reloaded.step(0.05, [kd_pos[0] - 200.0, 0.0, 0.0], 0.0, &mut doors);
+
+        // Must NOT replay HUD bootup, must show revisit discovery, must NOT replay boss intro,
+        // Knuckle Dragger stays defeated, and Claptrap's Eye is ready on the ground!
+        assert!(r_f1.hud_bootup.is_none(), "HUD bootup must not replay after reload");
+        assert_eq!(
+            r_f1.world_discovery.as_ref().map(|w| w.is_first_discovery),
+            Some(false),
+            "reloaded zone must report revisit, not first discovery"
+        );
+        assert!(
+            r_f1.boss_intro_card.is_none(),
+            "boss intro card must never replay after reload"
+        );
+        assert!(reloaded.save_state().is_boss_defeated(BOSS_ID_KNUCKLE_DRAGGER));
+        assert!(
+            !r_f1
+                .actors
+                .iter()
+                .any(|a| a.id == "knuckle_dragger" && a.alive),
+            "defeated boss must remain dead after reload"
+        );
+        assert!(
+            reloaded
+                .interactables()
+                .get_by_id(INTERACTABLE_CLAPTRAP_EYE)
+                .is_some_and(|it| it.state == StoryInteractableState::Ready),
+            "Claptrap's Eye pickup must persist on reload"
+        );
+        assert_eq!(reloaded.save_state().current_map, decoded_save.current_map);
+        assert_eq!(
+            reloaded.save_state().active_mission_id,
+            decoded_save.active_mission_id
+        );
+
+        // Also test reload AFTER eye recovery: unlocked portal stays unlocked bit-for-bit!
+        let eye_pos = reloaded
+            .interactables()
+            .get_by_id(INTERACTABLE_CLAPTRAP_EYE)
+            .unwrap()
+            .position_uu;
+        let _ = reloaded.interact(eye_pos, [1.0, 0.0, 0.0], &mut doors);
+        let kv2 = encode_campaign_kv(reloaded.save_state());
+        let decoded2 = decode_campaign_kv(&kv2).expect("decode post-eye KV");
+        let map2 = decoded2.current_map.clone();
+        let mut reloaded2 = EarlyCampaignController::for_map(
+            &map2,
+            origin,
+            decoded2,
+            LevelTravelPortalSet::empty(),
+        );
+        let portal_pos = reloaded2
+            .portals()
+            .find_portal("GlacialToWaterfront")
+            .unwrap()
+            .position;
+        let travel = reloaded2
+            .interact(portal_pos, [1.0, 0.0, 0.0], &mut doors)
+            .expect("unlocked portal after reload");
+        assert_eq!(travel.kind, EarlyCampaignInteractKind::ActivatedLevelTravel);
+        assert!(travel.level_travel.is_some());
+
+        // Pending travel is surfaced once on the next `step()` and cleared afterward (no loop).
+        let step_once = reloaded2.step(0.016, portal_pos, 0.0, &mut doors);
+        assert!(step_once.pending_level_travel.is_some());
+        let step_twice = reloaded2.step(0.016, portal_pos, 0.0, &mut doors);
+        assert!(step_twice.pending_level_travel.is_none());
+    }
+
+    #[test]
+    fn chapter2_mid_boss_reload_and_freeze_frame_alpha_lifecycle() {
+        let mut doors = DoorsState::empty();
+        let mut save = CampaignSaveState::default();
+        save.set_chapter_and_map(CampaignChapter::SouthernShelf, "SouthernShelf_P", None);
+        save.complete_mission(MISSION_CLEANING_UP_THE_BERG);
+        save.start_mission(MISSION_BEST_MINION_EVER, true);
+        save.mark_story_flag(FLAG_LIARS_BERG_POWER_ON);
+        save.record_boss_intro_shown(BOSS_ID_BOOM_BEWM);
+        save.record_boss_defeated(BOSS_ID_BOOM_BEWM);
+        save.mark_story_flag(FLAG_BOOM_BEWM_DEFEATED);
+
+        let kv = encode_campaign_kv(&save);
+        let restored = decode_campaign_kv(&kv).expect("decode chapter 2 save");
+
+        let mut ch2 = EarlyCampaignController::for_map(
+            "SouthernShelf_P",
+            [0.0, 0.0, 0.0],
+            restored,
+            LevelTravelPortalSet::empty(),
+        );
+        let f1 = ch2.step(0.016, [0.0, 0.0, 0.0], 0.0, &mut doors);
+        assert!(
+            !f1.actors.iter().any(|a| a.id == "boom" || a.id == "bewm"),
+            "defeated Boom & Bewm must not respawn on reload"
+        );
+        let flynt_pos = f1
+            .actors
+            .iter()
+            .find(|a| a.id == "captain_flynt" && a.alive)
+            .expect("Captain Flynt active after Boom & Bewm defeat")
+            .feet_pos_uu;
+
+        // Approach Captain Flynt -> boss intro card triggers and freeze_frame_alpha peaks mid-hold.
+        let f_trigger = ch2.step(0.016, [flynt_pos[0] - 400.0, 0.0, 0.0], 0.0, &mut doors);
+        assert_eq!(
+            f_trigger
+                .boss_intro_card
+                .as_ref()
+                .map(|c| c.boss_id.as_str()),
+            Some(BOSS_ID_CAPTAIN_FLYNT)
+        );
+        let f_hold = ch2.step(1.0, [flynt_pos[0] - 400.0, 0.0, 0.0], 0.0, &mut doors);
+        assert!(
+            f_hold.freeze_frame_alpha >= 0.99,
+            "freeze_frame_alpha should peak during mid-card hold"
+        );
+        let f_done = ch2.step(3.0, [flynt_pos[0] - 400.0, 0.0, 0.0], 0.0, &mut doors);
+        assert!(f_done.boss_intro_card.is_none());
+        assert_eq!(f_done.freeze_frame_alpha, 0.0);
+    }
+
+    #[test]
+    fn nan_inf_negative_dt_locked_portals_hostile_turrets_and_unknown_maps_are_safe() {
+        let mut doors = DoorsState::from_doors(vec![make_synthetic_locked_door(
+            DOOR_TAG_BOOM_BEWM_GATE,
+            DoorLockState::LockedByStory {
+                reason: "Defeat Boom & Bewm".to_string(),
+            },
+        )]);
+
+        // 1. Non-finite spawn origin and unknown map never panic.
+        let mut unknown = EarlyCampaignController::for_map(
+            "Synth_Unknown_Zone_P",
+            [f32::NAN, f32::INFINITY, f32::NEG_INFINITY],
+            CampaignSaveState::default(),
+            LevelTravelPortalSet::empty(),
+        );
+        let u_frame = unknown.step(f32::NAN, [f32::NAN, 0.0, 0.0], f32::INFINITY, &mut doors);
+        assert!(u_frame.actors.is_empty());
+        assert!(u_frame.pending_level_travel.is_none());
+        assert!(unknown.interact([f32::NAN, 0.0, 0.0], [1.0, 0.0, 0.0], &mut doors).is_none());
+        assert!(unknown.interact([0.0, 0.0, 0.0], [f32::INFINITY, 0.0, 0.0], &mut doors).is_none());
+
+        // 2. Non-finite/non-positive dt and damage are ignored cleanly on active chapter.
+        let mut ch2 = EarlyCampaignController::for_map(
+            "SouthernShelf_P",
+            [0.0, 0.0, 0.0],
+            CampaignSaveState::default(),
+            LevelTravelPortalSet::empty(),
+        );
+        let _ = ch2.step(-1.0, [0.0, 0.0, 0.0], 0.0, &mut doors);
+        let _ = ch2.step(0.0, [0.0, 0.0, 0.0], 0.0, &mut doors);
+        let _ = ch2.step(f32::INFINITY, [0.0, 0.0, 0.0], 0.0, &mut doors);
+
+        let bad_dmg1 = ch2.apply_weapon_damage_at([f32::NAN, 0.0, 0.0], 100.0, 50.0, &mut doors);
+        let bad_dmg2 = ch2.apply_weapon_damage_at([0.0, 0.0, 0.0], -5.0, 50.0, &mut doors);
+        let bad_dmg3 = ch2.apply_weapon_damage_at([0.0, 0.0, 0.0], 100.0, f32::NAN, &mut doors);
+        let bad_dmg4 = ch2.apply_weapon_damage_at([0.0, 0.0, 0.0], 100.0, -10.0, &mut doors);
+        assert_eq!(bad_dmg1.total_damage_dealt, 0.0);
+        assert_eq!(bad_dmg2.total_damage_dealt, 0.0);
+        assert_eq!(bad_dmg3.total_damage_dealt, 0.0);
+        assert_eq!(bad_dmg4.total_damage_dealt, 0.0);
+
+        // 3. Hostile turret firing and damage must NOT unlock player gates.
+        let turret_pos = ch2
+            .interactables()
+            .get_by_id(INTERACTABLE_BIG_BERTHA_TURRET)
+            .expect("big_bertha_turret")
+            .position_uu;
+        // Stand inside Big Bertha's firing arc (`facing_yaw_deg = 180` -> `-X` from turret).
+        let _ = ch2.step(0.5, [turret_pos[0] - 400.0, turret_pos[1], turret_pos[2]], 0.0, &mut doors);
+        let _ = ch2.apply_weapon_damage_at(turret_pos, 50.0, 1000.0, &mut doors);
+        assert!(
+            doors
+                .door_by_tag(DOOR_TAG_BOOM_BEWM_GATE)
+                .expect("boom_bewm_gate")
+                .is_locked(),
+            "hostile turret firing or destruction must never unlock player boss gate"
+        );
+
+        // 4. Locked portal refuses travel before story flags are met.
+        let ship_pos = ch2
+            .portals()
+            .find_portal("SouthernShelfShipToIce")
+            .expect("SouthernShelfShipToIce")
+            .position;
+        let locked = ch2
+            .interact(ship_pos, [1.0, 0.0, 0.0], &mut doors)
+            .expect("locked portal outcome");
+        assert_eq!(locked.kind, EarlyCampaignInteractKind::PortalLocked);
+        assert!(locked.level_travel.is_none());
+        assert!(ch2.pending_level_travel().is_none());
+    }
+
+    #[test]
+    fn catch_a_ride_switch_interaction_and_builtin_portal_flag_compatibility() {
+        let mut doors = DoorsState::empty();
+        // Use `LevelTravelPortalSet::for_map_builtin("Ice_P")` to verify full compatibility with
+        // STORY-B3's built-in portal locks (`STORY_FLAG_SANCTUARY_POWER_CORE_INSTALLED`).
+        let mut ch3 = EarlyCampaignController::for_map(
+            "Ice_P",
+            [0.0, 0.0, 0.0],
+            CampaignSaveState::default(),
+            LevelTravelPortalSet::for_map_builtin("Ice_P"),
+        );
+        let f1 = ch3.step(0.05, [0.0, 0.0, 0.0], 0.0, &mut doors);
+
+        // Interact with the Catch-A-Ride switch directly via `[E]`.
+        let car_pos = ch3
+            .interactables()
+            .get_by_id(INTERACTABLE_THREE_HORNS_CATCH_A_RIDE)
+            .expect("catch_a_ride")
+            .position_uu;
+        let car_out = ch3
+            .interact([car_pos[0] - 30.0, car_pos[1], car_pos[2]], [1.0, 0.0, 0.0], &mut doors)
+            .expect("activate catch-a-ride");
+        assert_eq!(car_out.kind, EarlyCampaignInteractKind::ActivatedCatchARide);
+        assert!(ch3.save_state().has_story_flag(FLAG_CATCH_A_RIDE_ACTIVATED));
+
+        // Built-in `ice_to_sanctuary` portal is locked before power core recovery.
+        let sanc_portal_pos = ch3
+            .portals()
+            .find_portal("ice_to_sanctuary")
+            .expect("builtin ice_to_sanctuary")
+            .position;
+        let locked = ch3
+            .interact(sanc_portal_pos, [1.0, 0.0, 0.0], &mut doors)
+            .expect("locked builtin portal");
+        assert_eq!(locked.kind, EarlyCampaignInteractKind::PortalLocked);
+
+        // Clear bandits & pick up power core -> unlocks built-in `ice_to_sanctuary` portal!
+        for actor in f1.actors.iter().filter(|a| a.id.starts_with("reiss_bandit_")) {
+            let _ = ch3.apply_weapon_damage_at(actor.feet_pos_uu, 80.0, 400.0, &mut doors);
+        }
+        let core_pos = ch3
+            .interactables()
+            .get_by_id(INTERACTABLE_REISS_POWER_CORE)
+            .expect("power core")
+            .position_uu;
+        let _ = ch3.interact(core_pos, [1.0, 0.0, 0.0], &mut doors);
+
+        let unlocked = ch3
+            .interact(sanc_portal_pos, [1.0, 0.0, 0.0], &mut doors)
+            .expect("unlocked builtin portal");
+        assert_eq!(unlocked.kind, EarlyCampaignInteractKind::ActivatedLevelTravel);
+        assert_eq!(
+            unlocked.level_travel.as_ref().map(|t| t.destination_map.as_str()),
+            Some("Sanctuary_P")
+        );
+    }
+
+    #[test]
+    fn splash_kills_partial_flag_reloads_exit_gate_and_carryover_sanitize() {
+        // 1. Simultaneous splash-kill of Boom + Bewm fires defeat fanfare/unlocks exactly once.
+        let mut ss_save = CampaignSaveState::default();
+        ss_save.start_mission(MISSION_CLEANING_UP_THE_BERG, false);
+        ss_save.complete_mission(MISSION_CLEANING_UP_THE_BERG);
+        ss_save.start_mission(MISSION_BEST_MINION_EVER, true);
+        ss_save.mark_story_flag(FLAG_LIARS_BERG_POWER_ON);
+
+        let mut doors = DoorsState::empty();
+        let mut ch2 = EarlyCampaignController::for_map(
+            "SouthernShelf_P",
+            [0.0, 0.0, 0.0],
+            ss_save,
+            LevelTravelPortalSet::empty(),
+        );
+        // Large first-tick dt must still surface map-entry WorldDiscovery banner.
+        let first_frame = ch2.step(5.0, [0.0, 0.0, 0.0], 0.0, &mut doors);
+        assert!(first_frame.world_discovery.is_some());
+
+        let dmg_bb = ch2.apply_weapon_damage_at([2150.0, 0.0, 0.0], 400.0, 900.0, &mut doors);
+        assert_eq!(dmg_bb.defeated_boss_ids, vec![BOSS_ID_BOOM_BEWM.to_string()]);
+        assert_eq!(dmg_bb.unlocked_door_tags, vec![DOOR_TAG_BOOM_BEWM_GATE.to_string()]);
+        let after_bb = ch2.step(0.05, [2150.0, 0.0, 0.0], 0.0, &mut doors);
+        assert!(ch2.save_state().is_boss_defeated(BOSS_ID_BOOM_BEWM));
+        assert!(after_bb.mission_fanfare.is_some());
+
+        // 2. Simultaneous splash-kill of both Reiss bandits emits Scooter ECHO dialog once.
+        let mut ch3 = EarlyCampaignController::for_map(
+            "Ice_P",
+            [0.0, 0.0, 0.0],
+            CampaignSaveState::default(),
+            LevelTravelPortalSet::for_map_builtin("Ice_P"),
+        );
+        let _ = ch3.step(0.05, [0.0, 0.0, 0.0], 0.0, &mut doors);
+        let _ = ch3.apply_weapon_damage_at([1625.0, -55.0, 0.0], 350.0, 900.0, &mut doors);
+        let after_reiss = ch3.step(0.05, [1625.0, -55.0, 0.0], 0.0, &mut doors);
+        let scooter_lines = after_reiss
+            .dialog_requests
+            .iter()
+            .filter(|d| d.speaker == "Scooter")
+            .count();
+        assert_eq!(scooter_lines, 1, "simultaneous bandit splash-kill must announce once");
+
+        // 3. Glacial_P reload re-unlocks `"windshear_exit_gate"` when exit flag is set.
+        let mut gl_save = CampaignSaveState::new_game_opening();
+        gl_save.mark_story_flag(FLAG_GLACIAL_EXIT_UNLOCKED);
+        let mut gl_doors = DoorsState::from_doors(vec![
+            crate::doors::Door {
+                key: ow_assets::scene::ExportKey {
+                    level: 0,
+                    export: 1,
+                },
+                path: "Glacial_P.PersistentLevel.WindshearExitGate".to_string(),
+                mesh: "SynthGate".to_string(),
+                display_name: "Windshear Exit Gate".to_string(),
+                rest_affine: crate::frame::Affine::IDENTITY,
+                local_min: [-10.0, -50.0, 0.0],
+                local_max: [10.0, 50.0, 120.0],
+                motion: crate::doors::DoorMotion::Slide {
+                    delta_local: [0.0, 0.0, 120.0],
+                },
+                travel_seconds: 1.0,
+                phase: crate::doors::DoorPhase::Closed,
+                progress: 0.0,
+                collision_source: None,
+                collision_enabled: true,
+                world_min: [1890.0, -50.0, 0.0],
+                world_max: [1910.0, 50.0, 120.0],
+                rest_world_min: [1890.0, -50.0, 0.0],
+                rest_world_max: [1910.0, 50.0, 120.0],
+                lock_state: crate::doors::DoorLockState::LockedByStory {
+                    reason: "Defeat Knuckle Dragger".to_string(),
+                },
+                story_tag: Some("windshear_exit_gate".to_string()),
+            },
+        ]);
+        let mut ch1_reload = EarlyCampaignController::for_map(
+            "Glacial_P",
+            [0.0, 0.0, 0.0],
+            gl_save,
+            LevelTravelPortalSet::for_map_builtin("Glacial_P"),
+        );
+        let _ = ch1_reload.step(0.05, [0.0, 0.0, 0.0], 0.0, &mut gl_doors);
+        assert!(
+            !gl_doors.doors()[0].is_locked(),
+            "Glacial_P reload must re-unlock windshear_exit_gate"
+        );
+
+        // 4. Partial-flag reloads reconcile canonical flags so portals & waypoints never soft-lock.
+        let mut partial_ch1 = CampaignSaveState::new_game_opening();
+        partial_ch1.advance_mission_objective(MISSION_MY_FIRST_GUN, "follow_claptrap", 1, 1);
+        partial_ch1.mark_story_flag(FLAG_FIRST_GUN_LOOTED);
+        partial_ch1.mark_story_flag(FLAG_CLAPTRAP_EYE_RETURNED);
+        let mut ch1_partial = EarlyCampaignController::for_map(
+            "Glacial_P",
+            [0.0, 0.0, 0.0],
+            partial_ch1,
+            LevelTravelPortalSet::for_map_builtin("Glacial_P"),
+        );
+        assert!(ch1_partial.save_state().has_story_flag(FLAG_GOT_FIRST_GUN));
+        assert!(ch1_partial.save_state().has_story_flag(FLAG_KNUCKLE_DRAGGER_DEFEATED));
+        let ch1_out = ch1_partial.step(0.05, [0.0, 0.0, 0.0], 0.0, &mut doors);
+        assert_ne!(
+            ch1_out.waypoint_world_uu,
+            ch1_partial
+                .interactables()
+                .get_by_id(INTERACTABLE_PISTOL_CABINET)
+                .map(|i| i.position_uu)
+        );
+
+        let mut partial_ch2 = CampaignSaveState::default();
+        partial_ch2.start_mission(MISSION_CLEANING_UP_THE_BERG, true);
+        partial_ch2.advance_mission_objective(
+            MISSION_CLEANING_UP_THE_BERG,
+            "clear_liars_berg",
+            LIARS_BERG_BULLYMONG_WAVE_COUNT,
+            LIARS_BERG_BULLYMONG_WAVE_COUNT,
+        );
+        partial_ch2.record_boss_defeated(BOSS_ID_CAPTAIN_FLYNT);
+        let ch2_partial = EarlyCampaignController::for_map(
+            "SouthernShelf_P",
+            [0.0, 0.0, 0.0],
+            partial_ch2,
+            LevelTravelPortalSet::for_map_builtin("SouthernShelf_P"),
+        );
+        assert_eq!(
+            ch2_partial.save_state().mission_status(MISSION_CLEANING_UP_THE_BERG),
+            MissionSaveStatus::ReadyToTurnIn
+        );
+        assert!(ch2_partial.save_state().has_story_flag(FLAG_CAPTAIN_FLYNT_DEFEATED));
+
+        let mut partial_ch3 = CampaignSaveState::default();
+        partial_ch3.mark_story_flag(FLAG_POWER_CORE_RECOVERED);
+        let ch3_partial = EarlyCampaignController::for_map(
+            "Ice_P",
+            [0.0, 0.0, 0.0],
+            partial_ch3,
+            LevelTravelPortalSet::for_map_builtin("Ice_P"),
+        );
+        assert!(
+            ch3_partial
+                .save_state()
+                .has_story_flag(FLAG_SANCTUARY_POWER_CORE_INSTALLED)
+        );
+
+        // 5. export_carryover sanitizes NaN / Inf / negative vitals cleanly.
+        let carryover = ch3_partial.export_carryover(
+            "Sanctuary_P",
+            Some("IceToSanctuary"),
+            5,
+            1200,
+            f32::NAN,
+            f32::INFINITY,
+            -20.0,
+            f32::NEG_INFINITY,
+            500,
+            10,
+        );
+        assert!(carryover.health.is_finite() && carryover.health >= 0.0);
+        assert!(carryover.max_health.is_finite() && carryover.max_health > 0.0);
+        assert!(carryover.shield.is_finite() && carryover.shield >= 0.0);
+        assert!(carryover.max_shield.is_finite() && carryover.max_shield >= 0.0);
+    }
+}

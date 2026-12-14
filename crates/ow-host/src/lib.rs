@@ -12,6 +12,7 @@ pub mod ambient_vfx;
 pub mod app;
 pub mod args;
 pub mod audio;
+pub mod early_campaign;
 pub mod executor;
 pub mod gear_visuals;
 pub mod gpu;
