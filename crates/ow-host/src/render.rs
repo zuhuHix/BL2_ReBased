@@ -1114,6 +1114,11 @@ impl FogParams {
             } else {
                 DEFAULT_FOG_HEIGHT
             };
+            let raw_density = if hf.density.is_finite() && hf.density > 0.0 {
+                hf.density
+            } else {
+                1e-6
+            };
             let raw_scale = if hf.brightness.is_finite() {
                 hf.brightness.clamp(0.30, 2.2)
             } else {
@@ -1126,19 +1131,23 @@ impl FogParams {
             let color_floor = if hf.is_exponential { 0.02 } else { 0.08 };
             let color = [0, 1, 2].map(|k| {
                 let c = if hf.color[k].is_finite() && hf.color[k] >= 0.0 {
-                    hf.color[k]
+                    hf.color[k].min(1e6)
                 } else {
                     0.5
                 };
                 let raw = c * raw_scale;
                 let rolled = raw / (1.0 + shoulder * raw);
-                rolled.clamp(color_floor, 1.08)
+                if rolled.is_finite() {
+                    rolled.clamp(color_floor, 1.08)
+                } else {
+                    1.08
+                }
             });
 
             if hf.is_exponential {
                 // UE3 ExponentialHeightFogComponent.FogDensity lives in [0.0001..0.05]; scale into
                 // 1/uu optical depth and convert FogHeightFalloff into 1/uu (UNVERIFIED).
-                let density = (hf.density * 0.015).clamp(1e-6, 4e-4);
+                let density = (raw_density * 0.015).clamp(1e-6, 4e-4);
                 let start = if hf.start_distance.is_finite() {
                     hf.start_distance.clamp(0.0, 12_000.0)
                 } else {
@@ -1169,10 +1178,10 @@ impl FogParams {
             // cooked density + brightness so dense bright snow maps (e.g. Glacial_Light: density=2e-5,
             // brightness=2.0) render unmistakable atmospheric haze while moderate maps (Sanctuary_Light:
             // density=7e-6, brightness=0.5, start=5000) stay crystal-clear in town (UNVERIFIED).
-            let density_t = smoothstep_f32(8.0e-6, 2.0e-5, hf.density);
-            let bright_t = smoothstep_f32(0.8, 2.0, hf.brightness);
+            let density_t = smoothstep_f32(8.0e-6, 2.0e-5, raw_density);
+            let bright_t = smoothstep_f32(0.8, 2.0, raw_scale);
             let dense_t = (density_t * (0.55 + 0.45 * bright_t)).clamp(0.0, 1.0);
-            let bright_mist_t = bright_t * smoothstep_f32(3.5e-6, 1.2e-5, hf.density);
+            let bright_mist_t = bright_t * smoothstep_f32(3.5e-6, 1.2e-5, raw_density);
 
             let raw_start = if hf.start_distance.is_finite() {
                 hf.start_distance.clamp(500.0, 12_000.0)
@@ -1183,9 +1192,9 @@ impl FogParams {
             let start = (raw_start * start_scale).clamp(500.0, 12_000.0);
 
             let density_boost = 1.0 + 5.75 * dense_t + 1.5 * bright_mist_t * (1.0 - dense_t);
-            let density = (hf.density * density_boost).clamp(1e-6, 1e-3);
+            let density = (raw_density * density_boost).clamp(1e-6, 1e-3);
 
-            let base_max_opacity = (hf.density * 80_000.0).clamp(0.35, 0.72);
+            let base_max_opacity = (raw_density * 80_000.0).clamp(0.35, 0.72);
             let max_opacity =
                 (base_max_opacity + 0.14 * dense_t + 0.06 * bright_mist_t * (1.0 - dense_t))
                     .clamp(0.35, 0.86);

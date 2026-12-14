@@ -2882,3 +2882,33 @@ fn rim_shader_color_propagates_to_globals_terrain_and_bsp_uniforms() {
     }
 }
 
+#[test]
+fn fog_from_scene_sanitizes_non_finite_and_extreme_height_fog_inputs() {
+    use crate::lighting::{HeightFog, SceneLights};
+
+    for is_exp in [false, true] {
+        let mut lights = SceneLights::default();
+        lights.height_fog = Some(HeightFog {
+            path: "BadFog".into(),
+            level: "Syn_Light".into(),
+            height: f32::NAN,
+            color: [f32::MAX, f32::NAN, f32::INFINITY],
+            brightness: 2.0,
+            density: f32::NAN,
+            start_distance: f32::INFINITY,
+            extinction_distance: f32::NAN,
+            is_exponential: is_exp,
+            height_falloff: Some(f32::NAN),
+            max_opacity: None,
+        });
+        let fog = FogParams::from_scene(&lights, f32::NAN);
+        assert!(fog.color.iter().all(|c| c.is_finite() && *c >= 0.0 && *c <= 1.08), "{fog:?}");
+        assert!(fog.start.is_finite() && fog.start >= 0.0, "{fog:?}");
+        assert!(fog.end.is_finite() && fog.end >= fog.start, "{fog:?}");
+        assert!(fog.density.is_finite() && fog.density > 0.0, "{fog:?}");
+        assert!(fog.height.is_finite(), "{fog:?}");
+        assert!(fog.height_falloff.is_finite() && fog.height_falloff >= 0.0, "{fog:?}");
+        assert!(fog.max_opacity.is_finite() && fog.max_opacity >= 0.0 && fog.max_opacity <= 1.0, "{fog:?}");
+    }
+}
+

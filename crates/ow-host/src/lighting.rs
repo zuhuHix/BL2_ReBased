@@ -2571,6 +2571,10 @@ fn parse_post_process_tagged_fields(
 /// impersonate authored overrides.
 fn apply_raw_pp_metadata(settings: &mut PostProcessSettings, raw: &RawPostProcessTags) {
     if !raw.parsed_tags {
+        settings.has_explicit_settings = true;
+        if settings.colorize[0].max(settings.colorize[1]).max(settings.colorize[2]) <= 1e-4 {
+            settings.colorize = [1.0, 1.0, 1.0];
+        }
         return;
     }
     settings.has_explicit_settings = raw.has_explicit_settings;
