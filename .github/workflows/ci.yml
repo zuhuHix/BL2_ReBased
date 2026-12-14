@@ -23,21 +23,31 @@ concurrency:
 
 jobs:
   changes:
-    # Decides whether the Windows jobs run. Only a pull request whose every changed path is documentation skips them:
-    # a path under docs/ other than docs/TOOLING.md (tests/real_game_migration_test.py reads that one), or a *.md file
-    # at the top level. Pushes to main, manual runs, an empty diff and any other path run everything. Plain git, no
-    # third-party action. The leak gate does not depend on this job.
+    # Classifies changed paths so pull requests run only the Windows jobs they can affect:
+    # - docs-only (under docs/ other than docs/TOOLING.md, or top-level *.md): skips all Windows jobs.
+    # - cxx_or_tools: runs Windows / MSVC (LZO=ON and LZO=OFF) on non-PR runs, empty diffs, or any path outside
+    #   docs/ (except docs/TOOLING.md), top-level *.md, and pure-Rust library/host crates (anything under src/,
+    #   tests/, tools/, CMakeLists.txt, docs/TOOLING.md, .github/workflows/ci.yml, crates/ow-cli/,
+    #   crates/ow-package/, crates/ow-container/, Cargo.toml, Cargo.lock, rust-toolchain.toml, etc.).
+    # - rust: runs Windows / Rust workspace on non-PR runs, empty diffs, or any change under crates/, Cargo.toml,
+    #   Cargo.lock, rust-toolchain.toml, .github/workflows/ci.yml, or tests/crate_edges_test.py.
+    # - rust_host_only: true on a pull request when every changed path is under crates/ow-host/ or docs (with at
+    #   least one file under crates/ow-host/), allowing the Rust job to run the targeted ow-host test pass.
+    # Plain git, no third-party action. The leak gate does not depend on this job.
     name: Changed paths
     runs-on: ubuntu-latest
     outputs:
       code: ${{ steps.diff.outputs.code }}
+      cxx_or_tools: ${{ steps.diff.outputs.cxx_or_tools }}
+      rust: ${{ steps.diff.outputs.rust }}
+      rust_host_only: ${{ steps.diff.outputs.rust_host_only }}
     steps:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
           filter: blob:none
 
-      - name: Docs-only or code
+      - name: Classify changed paths
         id: diff
         shell: bash
         env:
@@ -47,22 +57,94 @@ jobs:
         run: |
           if [ "$EVENT" != pull_request ]; then
             echo "a $EVENT run: every job runs"
-            echo "code=true" >> "$GITHUB_OUTPUT"
+            {
+              echo "code=true"
+              echo "cxx_or_tools=true"
+              echo "rust=true"
+              echo "rust_host_only=false"
+            } >> "$GITHUB_OUTPUT"
             exit 0
           fi
           # Three dots: the paths the pull request changes since it left its base, as the pull request page lists them.
           # --no-renames lists both sides of a rename, so moving a file into docs/ (or docs/TOOLING.md away) is code.
-          git diff --no-renames --name-only "$BASE_SHA...$HEAD_SHA" > "$RUNNER_TEMP/changed.txt"
-          total=$(wc -l < "$RUNNER_TEMP/changed.txt")
-          code=$(grep -v -E '^docs/|^[^/]+\.md$' "$RUNNER_TEMP/changed.txt" | wc -l || true)
-          tooling=$(grep -c -x 'docs/TOOLING.md' "$RUNNER_TEMP/changed.txt" || true)
-          echo "$total changed path(s); $code outside docs/ and the top-level *.md files; docs/TOOLING.md changed: $tooling"
-          if [ "$total" -gt 0 ] && [ "$code" -eq 0 ] && [ "$tooling" -eq 0 ]; then
-            echo "docs-only: the Windows jobs are skipped, the leak gate runs"
-            echo "code=false" >> "$GITHUB_OUTPUT"
+          git -c core.quotepath=false diff --no-renames --name-only "$BASE_SHA...$HEAD_SHA" > "$RUNNER_TEMP/changed.txt"
+          total=0
+          non_doc=0
+          cxx_or_tools=0
+          rust=0
+          host=0
+          non_host_non_doc=0
+          while IFS= read -r p || [ -n "$p" ]; do
+            [ -z "$p" ] && continue
+            total=$((total + 1))
+
+            is_doc=0
+            case "$p" in
+              docs/TOOLING.md) is_doc=0 ;;
+              docs/*) is_doc=1 ;;
+              */*) is_doc=0 ;;
+              *.md) is_doc=1 ;;
+            esac
+
+            if [ "$is_doc" -eq 0 ]; then
+              non_doc=$((non_doc + 1))
+            fi
+
+            case "$p" in
+              crates/ow-cli/*|crates/ow-package/*|crates/ow-container/*)
+                cxx_or_tools=$((cxx_or_tools + 1))
+                ;;
+              crates/*)
+                ;;
+              *)
+                if [ "$is_doc" -eq 0 ]; then
+                  cxx_or_tools=$((cxx_or_tools + 1))
+                fi
+                ;;
+            esac
+
+            case "$p" in
+              crates/*|Cargo.toml|Cargo.lock|rust-toolchain.toml|.github/workflows/ci.yml|tests/crate_edges_test.py)
+                rust=$((rust + 1))
+                ;;
+            esac
+
+            case "$p" in
+              crates/ow-host/*)
+                host=$((host + 1))
+                ;;
+              *)
+                if [ "$is_doc" -eq 0 ]; then
+                  non_host_non_doc=$((non_host_non_doc + 1))
+                fi
+                ;;
+            esac
+          done < "$RUNNER_TEMP/changed.txt"
+
+          echo "$total changed path(s); non_doc=$non_doc cxx_or_tools=$cxx_or_tools rust=$rust host=$host non_host_non_doc=$non_host_non_doc"
+          if [ "$total" -eq 0 ]; then
+            echo "empty diff: every job runs"
+            out_code=true
+            out_cxx_or_tools=true
+            out_rust=true
+            out_rust_host_only=false
           else
-            echo "code=true" >> "$GITHUB_OUTPUT"
+            [ "$non_doc" -gt 0 ] && out_code=true || out_code=false
+            [ "$cxx_or_tools" -gt 0 ] && out_cxx_or_tools=true || out_cxx_or_tools=false
+            [ "$rust" -gt 0 ] && out_rust=true || out_rust=false
+            if [ "$host" -gt 0 ] && [ "$non_host_non_doc" -eq 0 ]; then
+              out_rust_host_only=true
+            else
+              out_rust_host_only=false
+            fi
           fi
+          echo "outputs: code=$out_code cxx_or_tools=$out_cxx_or_tools rust=$out_rust rust_host_only=$out_rust_host_only"
+          {
+            echo "code=$out_code"
+            echo "cxx_or_tools=$out_cxx_or_tools"
+            echo "rust=$out_rust"
+            echo "rust_host_only=$out_rust_host_only"
+          } >> "$GITHUB_OUTPUT"
 
   build-and-test:
     # The two legs split ctest (labels in tests/CMakeLists.txt). LZO=ON runs every entry. LZO=OFF runs only the entries
@@ -70,7 +152,7 @@ jobs:
     # and Rust-only entries do not depend on it and run once, in the LZO=ON leg.
     name: Windows / MSVC / LZO=${{ matrix.lzo }}
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.cxx_or_tools == 'true'
     runs-on: windows-latest
     strategy:
       fail-fast: false
@@ -210,54 +292,190 @@ jobs:
     # Cargo.lock is out of date.
     name: Windows / Rust workspace
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: needs.changes.outputs.rust == 'true'
     runs-on: windows-latest
     env:
-      # No incremental-compilation data: a checkout's new time stamps make cargo rebuild the workspace crates in full
-      # anyway, and that data (several GB) would not fit the cache. It changes how cargo compiles, not what it builds.
+      # No incremental-compilation data: keeping per-crate .rlib artifacts warm with deterministic commit timestamps
+      # avoids rebuilding unchanged workspace crates without bloating the cache with multi-GB incremental blobs.
+      # It changes how cargo compiles, not what it builds.
       CARGO_INCREMENTAL: 0
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          filter: blob:none
 
-      # Same cache as the MSVC legs' (see there), under this job's own key: a debug build of the whole workspace and its
-      # tests.
-      - name: Cargo cache
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      # Cache ~/.cargo and target/ across runs. Cargo.toml is in the key prefix so [profile.dev] changes bust the
+      # cache cleanly. Pushes to main and manual runs save an updated cache keyed by the workspace sources so
+      # unchanged libow_*.rlib artifacts stay warm; pull requests restore the latest main cache without uploading
+      # PR-only copies.
+      - name: Cargo cache (restore and save)
+        if: github.event_name != 'pull_request'
         uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-rust-workspace-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          key: ${{ runner.os }}-cargo-rust-workspace-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'Cargo.toml') }}-${{ hashFiles('crates/**/*.rs', 'crates/**/Cargo.toml') }}
           restore-keys: |
+            ${{ runner.os }}-cargo-rust-workspace-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'Cargo.toml') }}-
             ${{ runner.os }}-cargo-rust-workspace-
+
+      - name: Cargo cache (restore only)
+        if: github.event_name == 'pull_request'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-rust-workspace-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'Cargo.toml') }}-${{ hashFiles('crates/**/*.rs', 'crates/**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-rust-workspace-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', 'Cargo.toml') }}-
+            ${{ runner.os }}-cargo-rust-workspace-
+
+      - name: Restore deterministic git commit timestamps on crates/
+        shell: bash
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python - <<'PY'
+          import os
+          import pathlib
+          import subprocess
+          import time
+
+          t0 = time.perf_counter()
+          tracked = {
+              p
+              for p in subprocess.check_output(["git", "ls-files", "-z", "crates/"]).decode("utf-8", "surrogateescape").split("\0")
+              if p
+          }
+
+          # Any file that differs from the commit that populated the restored cache (or from the PR base) keeps its
+          # fresh checkout mtime so Cargo always recompiles modified crates, even under clock skew or reverts.
+          changed = set()
+          marker = pathlib.Path("target/.ow-ci-cache-sha")
+          cache_mtime = None
+          if marker.is_file():
+              cache_sha = marker.read_text(encoding="utf-8").strip()
+              if cache_sha and subprocess.run(
+                  ["git", "cat-file", "-e", f"{cache_sha}^{{commit}}"],
+                  stdout=subprocess.DEVNULL,
+                  stderr=subprocess.DEVNULL,
+              ).returncode == 0:
+                  cache_mtime = int(marker.stat().st_mtime)
+                  diff = subprocess.check_output(
+                      ["git", "diff", "--no-renames", "--name-only", "-z", cache_sha, "HEAD", "--", "crates/"]
+                  )
+                  changed.update(p for p in diff.decode("utf-8", "surrogateescape").split("\0") if p)
+
+          if os.environ.get("EVENT") == "pull_request":
+              base_sha = os.environ.get("BASE_SHA", "")
+              head_sha = os.environ.get("HEAD_SHA", "")
+              if base_sha and head_sha:
+                  diff = subprocess.check_output(
+                      ["git", "diff", "--no-renames", "--name-only", "-z", f"{base_sha}...{head_sha}", "--", "crates/"]
+                  )
+                  changed.update(p for p in diff.decode("utf-8", "surrogateescape").split("\0") if p)
+
+          to_restore = tracked - changed
+          restored = 0
+          if to_restore:
+              proc = subprocess.Popen(
+                  [
+                      "git",
+                      "log",
+                      "--no-renames",
+                      "--first-parent",
+                      "-m",
+                      "--format=%x00__TS__%ct",
+                      "--name-only",
+                      "-z",
+                      "--",
+                      "crates/",
+                  ],
+                  stdout=subprocess.PIPE,
+              )
+              ts = None
+              buf = b""
+              remaining = set(to_restore)
+              assert proc.stdout is not None
+              for chunk in iter(lambda: proc.stdout.read(65536), b""):
+                  buf += chunk
+                  parts = buf.split(b"\0")
+                  buf = parts.pop()
+                  for raw in parts:
+                      if not raw:
+                          continue
+                      s = raw.decode("utf-8", "surrogateescape").lstrip("\n")
+                      if s.startswith("__TS__"):
+                          ts = int(s[6:])
+                      elif ts is not None and s in remaining:
+                          t = min(ts, cache_mtime) if cache_mtime is not None else ts
+                          os.utime(s, (t, t))
+                          remaining.remove(s)
+                          restored += 1
+                          if not remaining:
+                              proc.terminate()
+                              break
+                  if not remaining:
+                      break
+              if remaining and buf:
+                  s = buf.decode("utf-8", "surrogateescape").lstrip("\n")
+                  if ts is not None and s in remaining:
+                      t = min(ts, cache_mtime) if cache_mtime is not None else ts
+                      os.utime(s, (t, t))
+                      remaining.remove(s)
+                      restored += 1
+              proc.stdout.close()
+              proc.wait()
+
+          dt = time.perf_counter() - t0
+          print(f"crates/ mtimes: tracked={len(tracked)} restored={restored} fresh_changed={len(changed & tracked)} elapsed={dt:.3f}s")
+          PY
 
       - name: Toolchain
         run: |
           rustup show active-toolchain
           cargo --version
 
-      - name: Build
-        run: cargo build --workspace --locked
+      - name: Crate edges and banned patterns
+        run: python tests/crate_edges_test.py
 
-      - name: Tests
-        run: cargo test --workspace --locked
+      - name: Tests (ow-host only)
+        if: needs.changes.outputs.rust_host_only == 'true'
+        run: cargo test -p ow-host --locked --lib --bins
+
+      - name: Tests (full workspace)
+        if: needs.changes.outputs.rust_host_only != 'true'
+        run: cargo test --workspace --locked --all-targets
 
       - name: ow-host refuses to start without the game
         shell: bash
         run: |
-          if cargo run --locked -q -p ow-host -- --game "$RUNNER_TEMP/no-game-here"; then
+          cargo build --locked -p ow-host --bin ow-host
+          test -x target/debug/ow-host.exe
+          if ./target/debug/ow-host.exe --game "$RUNNER_TEMP/no-game-here"; then
             echo "expected ow-host to refuse a folder that is not a Borderlands 2 install"; exit 1
           fi
 
-      # The last step: the cache step above saves target/ after it, at the end of the job. The workspace crates' own
-      # artifacts (about 3 GB of the 4 GB in target/debug/deps on the zuhu desktop) are rebuilt after every checkout,
-      # so only the third-party crates are kept. Workspace artifacts are named ow_* / libow_* (deps), ow-* (fingerprints
-      # and the binaries); the one third-party crate whose name starts with "ow", owned_ttf_parser, matches neither.
-      - name: Keep only the third-party crates in target/ for the cache
+      # The last step on cache-saving runs: record the commit SHA that built target/ and prune large executables,
+      # PDBs and incremental data so the cache stays compact while keeping third-party crates and unchanged
+      # workspace libow_*.rlib + .fingerprint/ow-* warm across runs.
+      - name: Prune large binaries and PDBs before saving cache
+        if: github.event_name != 'pull_request'
         shell: pwsh
         run: |
-          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue target/debug/deps/ow_*, target/debug/deps/libow_*, target/debug/.fingerprint/ow-*, target/debug/ow-*
+          git rev-parse HEAD | Set-Content -NoNewline -Encoding ascii target/.ow-ci-cache-sha
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue target/debug/ow-*.exe, target/debug/*.pdb, target/debug/deps/ow_host*.exe, target/debug/deps/*.pdb, target/debug/incremental
           "target/debug after pruning: {0:N0} MB" -f ((Get-ChildItem target/debug -Recurse -File | Measure-Object Length -Sum).Sum / 1MB)
 
   leak-gate:
