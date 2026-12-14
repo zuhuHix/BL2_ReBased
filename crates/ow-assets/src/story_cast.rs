@@ -478,10 +478,28 @@ pub fn compute_mesh_vertical_bounds(
         }
     }
     if min_z.is_finite() && max_z.is_finite() {
-        (min_z, (max_z - min_z).max(0.0))
+        let delta = f64::from(max_z) - f64::from(min_z);
+        let height = if delta.is_finite() && delta > 0.0 {
+            (delta as f32).min(f32::MAX)
+        } else {
+            0.0
+        };
+        if height.is_finite() {
+            (min_z, height)
+        } else {
+            (min_z, 0.0)
+        }
     } else if fallback_origin_z.is_finite() && fallback_extent_z.is_finite() {
-        let ext = fallback_extent_z.abs();
-        (fallback_origin_z - ext, ext * 2.0)
+        let ext = f64::from(fallback_extent_z).abs();
+        let ground = f64::from(fallback_origin_z) - ext;
+        let height = ext * 2.0;
+        let ground_f32 = ground as f32;
+        let height_f32 = height as f32;
+        if ground_f32.is_finite() && height_f32.is_finite() {
+            (ground_f32, height_f32)
+        } else {
+            (0.0, 0.0)
+        }
     } else {
         (0.0, 0.0)
     }
@@ -1335,7 +1353,9 @@ fn load_clips_for_mesh(
             };
             let sequence = anim_set.sequences[seq_idx].clone();
             let duration_sec = if sequence.frame_rate.is_finite() && sequence.frame_rate > 0.0 {
-                sequence.frame_count as f32 / sequence.frame_rate
+                let d = (sequence.frame_count as f64) / f64::from(sequence.frame_rate);
+                let d32 = d as f32;
+                if d32.is_finite() && d32 >= 0.0 { d32 } else { 0.0 }
             } else {
                 0.0
             };
@@ -1423,20 +1443,28 @@ fn resolve_effective_cooked_dir(dir: &Path) -> PathBuf {
     dir.to_path_buf()
 }
 
+fn ends_with_ascii_ignore_case(s: &str, ascii_suffix: &str) -> bool {
+    let sb = s.as_bytes();
+    let suf = ascii_suffix.as_bytes();
+    sb.len() >= suf.len() && sb[sb.len() - suf.len()..].eq_ignore_ascii_case(suf)
+}
+
+fn strip_ascii_suffix_ignore_case<'a>(s: &'a str, ascii_suffix: &str) -> Option<&'a str> {
+    if ends_with_ascii_ignore_case(s, ascii_suffix) {
+        // Safe UTF-8 boundary: `ascii_suffix` is pure ASCII, so `s.len() - ascii_suffix.len()`
+        // always falls on a valid char boundary.
+        Some(&s[..s.len() - ascii_suffix.len()])
+    } else {
+        None
+    }
+}
+
 fn normalize_map_base_stem(map_stem: &str) -> String {
     let trimmed = map_stem.trim();
-    let without_ext = if trimmed.len() >= 4 && trimmed[trimmed.len() - 4..].eq_ignore_ascii_case(".upk") {
-        &trimmed[..trimmed.len() - 4]
-    } else {
-        trimmed
-    };
-    if without_ext.len() >= 2
-        && without_ext[without_ext.len() - 2..].eq_ignore_ascii_case("_p")
-    {
-        without_ext[..without_ext.len() - 2].to_string()
-    } else {
-        without_ext.to_string()
-    }
+    let without_ext = strip_ascii_suffix_ignore_case(trimmed, ".upk").unwrap_or(trimmed);
+    strip_ascii_suffix_ignore_case(without_ext, "_p")
+        .unwrap_or(without_ext)
+        .to_string()
 }
 
 fn is_skipped_sublevel(stem: &str) -> bool {
@@ -1480,9 +1508,7 @@ fn discover_streaming_sublevel_filenames(persistent_pkg: &Package) -> Vec<String
                 {
                     continue;
                 }
-                let filename = if sub_trim.len() >= 4
-                    && sub_trim[sub_trim.len() - 4..].eq_ignore_ascii_case(".upk")
-                {
+                let filename = if ends_with_ascii_ignore_case(sub_trim, ".upk") {
                     sub_trim.to_string()
                 } else {
                     format!("{sub_trim}.upk")
@@ -1608,12 +1634,11 @@ pub fn load_story_cast_for_map(
         queue_unique_upk(&cooked, &dynamic_name, &mut seen_files, &mut stage1_paths);
         queue_unique_upk(&cooked, &persistent_name, &mut seen_files, &mut stage1_paths);
         if !map_stem.trim().is_empty() {
-            let exact = if map_stem.trim().len() >= 4
-                && map_stem.trim()[map_stem.trim().len() - 4..].eq_ignore_ascii_case(".upk")
-            {
-                map_stem.trim().to_string()
+            let trimmed = map_stem.trim();
+            let exact = if ends_with_ascii_ignore_case(trimmed, ".upk") {
+                trimmed.to_string()
             } else {
-                format!("{}.upk", map_stem.trim())
+                format!("{trimmed}.upk")
             };
             queue_unique_upk(&cooked, &exact, &mut seen_files, &mut stage1_paths);
         }
@@ -2097,6 +2122,38 @@ mod tests {
             ranked_override,
             vec!["Synth.BossOverrideMat", "Synth.BodyMat", "Synth.HeadMat"]
         );
+    }
+
+    #[test]
+    fn utf8_multibyte_map_stems_and_extreme_or_non_finite_mesh_bounds_never_panic_or_overflow() {
+        // Multi-byte UTF-8 strings where `len() - 4` or `len() - 2` falls inside a char must never panic.
+        assert_eq!(normalize_map_base_stem("€abc"), "€abc");
+        assert_eq!(normalize_map_base_stem("€"), "€");
+        assert_eq!(normalize_map_base_stem("€Map_P.UPK"), "€Map");
+        assert!(!ends_with_ascii_ignore_case("€abc", ".upk"));
+        assert!(ends_with_ascii_ignore_case("€abc.UPK", ".upk"));
+
+        // Non-empty mesh with NaN/Inf plus extreme finite vertices must produce finite bounds.
+        let bone = Bone::new("Root", None, BoneTransform::IDENTITY);
+        let inf = vec![Influence::new(0, 1.0)];
+        let extreme = SkeletalMesh::new(
+            vec![bone],
+            vec![
+                SkinVertex::new([0.0, 0.0, f32::NAN], [0.0, 0.0], 0, inf.clone()),
+                SkinVertex::new([0.0, 0.0, -f32::MAX], [0.0, 0.0], 1, inf.clone()),
+                SkinVertex::new([0.0, 0.0, f32::MAX], [0.0, 0.0], 2, inf),
+            ],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let (gz, h) = compute_mesh_vertical_bounds(&extreme, 0.0, 0.0);
+        assert!(gz.is_finite() && h.is_finite());
+
+        // Extreme fallback bounds also stay finite instead of overflowing to +/-inf.
+        let empty = SkeletalMesh::new(Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (fgz, fh) = compute_mesh_vertical_bounds(&empty, -f32::MAX, f32::MAX);
+        assert_eq!((fgz, fh), (0.0, 0.0));
     }
 
     #[test]
