@@ -1,6 +1,6 @@
 //! Owner: lane P1-FAST-TRAVEL-STATION-AND-MENU (extended by Q1-ACCURATE-FAST-TRAVEL-STATION,
 //! WB2-MULTIMAP-FAST-TRAVEL-AND-CARRYOVER, WG1-MULTIMAP-FAST-TRAVEL-STREAMING,
-//! PHASE-B1-OPENING-MAPS).
+//! PHASE-B1-OPENING-MAPS, STORY-B3-LEVEL-TRAVEL-PORTALS-CARRYOVER).
 //!
 //! AI-assisted (Antigravity / Gemini 4 Neon).
 //!
@@ -56,9 +56,13 @@
 //!   [`MapZoneProfile`], [`map_zone_profile_for`]), opening campaign progression chain and map
 //!   probing ([`CampaignZoneNode`], [`OPENING_CAMPAIGN_ZONES`], [`campaign_zone_for_map`],
 //!   [`resolve_opening_combat_map`]), warp-tunnel timer state machine ([`FastTravelWarpState`]),
-//!   and cross-map [`MapTransitionRequest`] planning / carryover validation are clean-room host
-//!   stand-ins (**UNVERIFIED** in the running game; map package filenames and Fast Travel station
-//!   object names are allowed per `AGENTS.md` rule 1).
+//!   and cross-map [`MapTransitionRequest`] planning / carryover validation, plus physical
+//!   zone-to-zone [`LevelTravelPortal`] / [`LevelTravelPortalSet`] / [`LevelTravelTrigger`] /
+//!   [`LevelTravelRequest`] gateways (`early_game_level_portals_for_map`,
+//!   `extract_level_travel_portals_from_package`) and cross-map [`CampaignTravelCarryover`]
+//!   encoding/sanitization are clean-room host stand-ins (**UNVERIFIED** in the running game;
+//!   map package filenames and Fast Travel / Level Travel station object names are allowed per
+//!   `AGENTS.md` rule 1).
 //! - Per `AGENTS.md` rule 1, no game-derived coordinates, strings, or asset payloads are embedded
 //!   in this module; unit tests use clean-room synthetic fixtures only (rule 9).
 
@@ -72,7 +76,7 @@ use ow_assets::skeletal::SkeletalMesh;
 use ow_assets::skeletal_lods::{self, NativeSkeletalMesh};
 use ow_assets::swf_movie::RgbaImage;
 use ow_assets::texture::{PixelFormat, TextureAsset, TextureMip, read_texture};
-use ow_core::DetMap;
+use ow_core::{DetMap, DetSet};
 use ow_core::num::{cos_f64, exp_f64, pow_f32, sin_f64, sqrt_f64, trunc_i32_f64};
 use ow_core::units::Rotator;
 use ow_defs::DefStore;
@@ -111,6 +115,12 @@ pub const STATION_TELEPORTER_DEST_CLASS: &str = "WillowGame.StationTeleporterDes
 pub const STATION_TELEPORTER_EXIT_CLASS: &str = "WillowGame.StationTeleporterExitPoint";
 /// UE3 class path for Fast Travel station definition data assets (`Startup.upk` / `GD_FastTravelStations_SF.upk`).
 pub const FAST_TRAVEL_STATION_DEF_CLASS: &str = "WillowGame.FastTravelStationDefinition";
+/// UE3 class path for physical zone-to-zone Level Travel station actors.
+pub const LEVEL_TRAVEL_STATION_CLASS: &str = "WillowGame.LevelTravelStation";
+/// UE3 class path for Level Travel station definition data assets.
+pub const LEVEL_TRAVEL_STATION_DEF_CLASS: &str = "WillowGame.LevelTravelStationDefinition";
+/// UE3 class path for physical Level Travel trigger actors.
+pub const LEVEL_TRAVEL_TRIGGER_CLASS: &str = "WillowGame.LevelTravelTrigger";
 
 /// `SkeletalMesh` object path for Fast Travel & New-U Checkpoint pedestals.
 pub const FAST_TRAVEL_MESH_PATH: &str = "Prop_FastTravel.Mesh.Skel_FastTravel";
@@ -5068,6 +5078,1662 @@ fn best_mip(tex: &TextureAsset) -> Option<&TextureMip> {
         .max_by_key(|m| u64::from(m.width) * u64::from(m.height))
 }
 
+// ------------------------------------------------------------------------------------------------ physical level travel portals (lane STORY-B3; UNVERIFIED host stand-in)
+
+/// Clean-room host story flag unlocked once Knuckle Dragger is defeated and Claptrap's eye is
+/// recovered in Windshear Waste (`Glacial_P`; **UNVERIFIED** host stand-in).
+pub const STORY_FLAG_KNUCKLE_DRAGGER_DEFEATED: &str = "story_knuckle_dragger_defeated";
+/// Clean-room host story flag unlocked once Captain Flynt is defeated at Claptrap's Ship dock in
+/// Southern Shelf (`SouthernShelf_P`; **UNVERIFIED** host stand-in).
+pub const STORY_FLAG_CAPTAIN_FLYNT_DEFEATED: &str = "story_captain_flynt_defeated";
+/// Clean-room host story flag unlocked once the Sanctuary Power Core is installed at the Three
+/// Horns Divide gate (`Ice_P`; **UNVERIFIED** host stand-in).
+pub const STORY_FLAG_SANCTUARY_POWER_CORE_INSTALLED: &str = "story_sanctuary_power_core_installed";
+
+/// Default trigger radius (uu) for physical zone-transition gateways (**UNVERIFIED** host calibration).
+pub const DEFAULT_LEVEL_TRAVEL_TRIGGER_RADIUS_UU: f32 = 280.0;
+/// Default post-arrival debounce cooldown (seconds) preventing immediate bounce-back upon zone
+/// entry (**UNVERIFIED** host calibration).
+pub const DEFAULT_LEVEL_TRAVEL_ARRIVAL_DEBOUNCE_SECS: f32 = 2.0;
+/// Default post-trigger cooldown (seconds) preventing duplicate travel requests across consecutive
+/// frames (**UNVERIFIED** host calibration).
+pub const DEFAULT_LEVEL_TRAVEL_TRIGGER_COOLDOWN_SECS: f32 = 1.5;
+
+/// Exit hysteresis factor for walk-in portal arrival latches (`UNVERIFIED` host calibration).
+const WALKIN_EXIT_HYSTERESIS_FACTOR: f64 = 1.15;
+
+/// Maximum accepted radius (uu) for a single level travel trigger (**UNVERIFIED** safety cap).
+const MAX_LEVEL_TRAVEL_TRIGGER_RADIUS_UU: f32 = 10_000.0;
+
+/// One physical zone-to-zone travel gateway (e.g. a glowing blue `LevelTravelStation` doorway,
+/// gate, or ship dock between adjacent Borderlands 2 maps).
+///
+/// **Status: UNVERIFIED** in the running game (lane STORY-B3, AI-assisted (Antigravity / Gemini 4
+/// Neon)). When extracted from a cooked `.upk` package via
+/// [`extract_level_travel_portals_from_package`], `position` and `source_export_path` come from
+/// the package; built-in entries from [`early_game_level_portals_for_map`] use clean-room
+/// `UNVERIFIED` stand-in coordinates only (never game-derived coordinates per `AGENTS.md` rule 1).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct LevelTravelPortal {
+    /// Deterministic unique portal identifier within a map (e.g. `"glacial_to_southern_shelf"`).
+    pub id: String,
+    /// Human-readable portal action label (e.g. `"Travel to Southern Shelf"`).
+    pub label: String,
+    /// Canonical source map package stem without `.upk` (e.g. `"Glacial_P"`).
+    pub source_map: String,
+    /// Canonical destination map package stem without `.upk` (e.g. `"SouthernShelf_P"`).
+    pub destination_map: String,
+    /// Logical arrival spawn tag on the destination map (e.g. `"SouthernShelfFromGlacial"`).
+    pub destination_spawn_tag: String,
+    /// World-space portal trigger origin `[x, y, z]` in Unreal units.
+    pub position: [f32; 3],
+    /// Spherical trigger radius in Unreal units (`> 0.0`).
+    pub trigger_radius_uu: f32,
+    /// True when the player must press `[E]` inside range; false for walk-in proximity triggers.
+    pub interact_required: bool,
+    /// Optional story progression flag that must be present in `completed_story_flags` to unlock
+    /// this gateway (e.g. `Some("story_knuckle_dragger_defeated")`).
+    pub locked_by_story_flag: Option<String>,
+    /// Optional human-readable lock reason shown when `locked_by_story_flag` is unmet
+    /// (e.g. `Some("Defeat Knuckle Dragger")`).
+    pub locked_hint: Option<String>,
+    /// True when decoded from a cooked `ow_package::Package`; false for built-in stand-ins.
+    pub from_cooked_package: bool,
+    /// Full UE3 export path when decoded from a cooked package.
+    pub source_export_path: Option<String>,
+}
+
+impl LevelTravelPortal {
+    /// Constructs a clean-room synthetic or built-in [`LevelTravelPortal`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        id: impl Into<String>,
+        label: impl Into<String>,
+        source_map: impl Into<String>,
+        destination_map: impl Into<String>,
+        destination_spawn_tag: impl Into<String>,
+        position: [f32; 3],
+        trigger_radius_uu: f32,
+        interact_required: bool,
+        locked_by_story_flag: Option<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+            source_map: source_map.into(),
+            destination_map: destination_map.into(),
+            destination_spawn_tag: destination_spawn_tag.into(),
+            position,
+            trigger_radius_uu,
+            interact_required,
+            locked_by_story_flag,
+            locked_hint: None,
+            from_cooked_package: false,
+            source_export_path: None,
+        }
+    }
+
+    /// Attaches an explicit human-readable lock hint (e.g. `"Defeat Knuckle Dragger"`).
+    pub fn with_locked_hint(mut self, hint: impl Into<String>) -> Self {
+        let trimmed = hint.into().trim().to_string();
+        self.locked_hint = (!trimmed.is_empty()).then_some(trimmed);
+        self
+    }
+
+    /// Returns true when the portal has finite geometry, a positive bounded trigger radius, and
+    /// safe non-empty identifiers.
+    pub fn is_valid(&self) -> bool {
+        !self.id.trim().is_empty()
+            && !self.destination_map.trim().is_empty()
+            && is_safe_package_stem(self.destination_map.trim())
+            && self.position.iter().all(|c| c.is_finite())
+            && self.trigger_radius_uu.is_finite()
+            && self.trigger_radius_uu > 0.0
+            && self.trigger_radius_uu <= MAX_LEVEL_TRAVEL_TRIGGER_RADIUS_UU
+    }
+
+    /// Returns true when `completed_story_flags` satisfies this portal's optional story lock.
+    pub fn is_unlocked<I, S>(&self, completed_story_flags: I) -> bool
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let Some(required) = self.locked_by_story_flag.as_deref().map(str::trim) else {
+            return true;
+        };
+        if required.is_empty() {
+            return true;
+        }
+        completed_story_flags
+            .into_iter()
+            .any(|flag| flag.as_ref().trim().eq_ignore_ascii_case(required))
+    }
+
+    fn is_unlocked_normalized(&self, normalized_flags: &DetSet<String>) -> bool {
+        let Some(required) = self.locked_by_story_flag.as_deref().map(str::trim) else {
+            return true;
+        };
+        if required.is_empty() {
+            return true;
+        }
+        normalized_flags.contains(&required.to_ascii_lowercase())
+    }
+
+    /// Computes squared Euclidean distance in `f64` from `player_pos` to this portal's origin,
+    /// returning `None` if either position contains NaN or infinity.
+    pub fn distance_sq_to(&self, player_pos: [f32; 3]) -> Option<f64> {
+        if !player_pos.iter().all(|c| c.is_finite()) || !self.position.iter().all(|c| c.is_finite())
+        {
+            return None;
+        }
+        let dx = f64::from(player_pos[0]) - f64::from(self.position[0]);
+        let dy = f64::from(player_pos[1]) - f64::from(self.position[1]);
+        let dz = f64::from(player_pos[2]) - f64::from(self.position[2]);
+        let dist_sq = dx * dx + dy * dy + dz * dz;
+        dist_sq.is_finite().then_some(dist_sq)
+    }
+
+    /// Computes Euclidean distance in Unreal units from `player_pos` to this portal's origin via
+    /// `ow_core::num::sqrt_f64`, returning `None` for non-finite inputs.
+    pub fn distance_to(&self, player_pos: [f32; 3]) -> Option<f32> {
+        let d2 = self.distance_sq_to(player_pos)?;
+        let d = sqrt_f64(d2) as f32;
+        d.is_finite().then_some(d)
+    }
+
+    /// Formats the active HUD prompt when the player is within this portal's trigger radius
+    /// (`UNVERIFIED` host wording):
+    /// - Locked: `"LOCKED: <reason>"`
+    /// - Unlocked & interact-required: `"[E] <label>"` (unless `label` already begins with `[E]`)
+    /// - Unlocked & walk-in: `"<label>"`
+    pub fn hud_prompt(&self, unlocked: bool) -> String {
+        if !unlocked {
+            let reason = self
+                .locked_hint
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    self.locked_by_story_flag
+                        .as_deref()
+                        .map(humanize_story_flag)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "Story Progression Required".to_string())
+                });
+            return format!("LOCKED: {reason}");
+        }
+
+        let label = self.label.trim();
+        if self.interact_required {
+            if label.len() >= 3 && label.as_bytes()[..3].eq_ignore_ascii_case(b"[e]") {
+                label.to_string()
+            } else if label.is_empty() {
+                format!("[E] Travel to {}", map_display_name(&self.destination_map))
+            } else {
+                format!("[E] {label}")
+            }
+        } else if label.is_empty() {
+            format!("Travel to {}", map_display_name(&self.destination_map))
+        } else {
+            label.to_string()
+        }
+    }
+}
+
+/// Emitted when the player activates an unlocked physical [`LevelTravelPortal`]
+/// (**UNVERIFIED** host stand-in; lane STORY-B3, AI-assisted (Antigravity / Gemini 4 Neon)).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LevelTravelRequest {
+    /// Canonical destination persistent map stem without `.upk` (e.g. `"SouthernShelf_P"`).
+    pub destination_map: String,
+    /// Logical arrival spawn tag on the destination map (e.g. `"SouthernShelfFromGlacial"`).
+    pub destination_spawn_tag: String,
+    /// Triggered portal's unique identifier.
+    pub portal_id: String,
+    /// Triggered portal's human-readable label.
+    pub portal_label: String,
+}
+
+impl LevelTravelRequest {
+    /// Converts this physical portal request into a validated [`MapTransitionRequest`] against
+    /// `cooked_dir` so `ow-host` can reuse its cross-map transition and warp-tunnel pipeline
+    /// (**UNVERIFIED** host stand-in).
+    pub fn to_map_transition_request(
+        &self,
+        current_map: &str,
+        cooked_dir: &Path,
+    ) -> Result<MapTransitionRequest, String> {
+        let display = map_zone_profile_for(&self.destination_map).display_name;
+        plan_fast_travel_transition(current_map, &self.destination_map, &display, cooked_dir)
+    }
+}
+
+/// Per-frame proximity & activation evaluation returned by [`LevelTravelPortalSet::update`]
+/// (**UNVERIFIED** host stand-in; lane STORY-B3, AI-assisted (Antigravity / Gemini 4 Neon)).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LevelTravelTrigger {
+    /// Active HUD prompt when inside a portal's trigger radius
+    /// (e.g. `Some("[E] Travel to Southern Shelf")` or `Some("LOCKED: Defeat Knuckle Dragger")`).
+    pub prompt: Option<String>,
+    /// Emitted zone-transition request when an unlocked portal was activated and not debounced.
+    pub request: Option<LevelTravelRequest>,
+    /// Identifier of the closest portal currently inside trigger radius, if any.
+    pub nearby_portal_id: Option<String>,
+    /// True when the nearby portal is currently locked by an unmet story flag.
+    pub locked: bool,
+    /// True when activation is currently suppressed by arrival or trigger debounce.
+    pub debounced: bool,
+}
+
+impl LevelTravelTrigger {
+    /// Empty trigger result (no portal in range).
+    pub const fn empty() -> Self {
+        Self {
+            prompt: None,
+            request: None,
+            nearby_portal_id: None,
+            locked: false,
+            debounced: false,
+        }
+    }
+
+    /// True when this update emitted a [`LevelTravelRequest`].
+    pub const fn has_request(&self) -> bool {
+        self.request.is_some()
+    }
+
+    /// Splits this trigger result into `(active_hud_prompt, level_travel_request)`.
+    pub fn into_pair(self) -> (Option<String>, Option<LevelTravelRequest>) {
+        (self.prompt, self.request)
+    }
+}
+
+/// Active set of physical [`LevelTravelPortal`] gateways for the current map, managing proximity
+/// prompts, story-flag locks, NaN/Inf position guards, and post-arrival / post-trigger debounce
+/// (**UNVERIFIED** host stand-in; lane STORY-B3, AI-assisted (Antigravity / Gemini 4 Neon)).
+#[derive(Debug, Clone)]
+pub struct LevelTravelPortalSet {
+    portals: Vec<LevelTravelPortal>,
+    cooldown_remaining_s: f32,
+    trigger_cooldown_s: f32,
+    arrival_suppressed_portals: DetSet<usize>,
+}
+
+impl Default for LevelTravelPortalSet {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl LevelTravelPortalSet {
+    /// Empty portal set with no gateways.
+    pub fn empty() -> Self {
+        Self {
+            portals: Vec::new(),
+            cooldown_remaining_s: 0.0,
+            trigger_cooldown_s: DEFAULT_LEVEL_TRAVEL_TRIGGER_COOLDOWN_SECS,
+            arrival_suppressed_portals: DetSet::new(),
+        }
+    }
+
+    /// Builds a deterministic portal set from caller-supplied portals, discarding invalid or
+    /// non-finite entries and sorting deterministically by `id`.
+    pub fn new(portals: Vec<LevelTravelPortal>) -> Self {
+        let mut valid: Vec<LevelTravelPortal> =
+            portals.into_iter().filter(LevelTravelPortal::is_valid).collect();
+        valid.sort_by(|a, b| {
+            a.id.to_ascii_lowercase()
+                .cmp(&b.id.to_ascii_lowercase())
+                .then_with(|| a.id.cmp(&b.id))
+                .then_with(|| a.destination_map.cmp(&b.destination_map))
+        });
+        Self {
+            portals: valid,
+            cooldown_remaining_s: 0.0,
+            trigger_cooldown_s: DEFAULT_LEVEL_TRAVEL_TRIGGER_COOLDOWN_SECS,
+            arrival_suppressed_portals: DetSet::new(),
+        }
+    }
+
+    /// Builds a portal set from built-in early-game campaign portal stand-ins for `map_stem`
+    /// (**UNVERIFIED** host stand-in coordinates).
+    pub fn for_map_builtin(map_stem: &str) -> Self {
+        Self::new(early_game_level_portals_for_map(map_stem))
+    }
+
+    /// Extracts cooked `LevelTravelStation` / `LevelTravelTrigger` actors from `pkg` when present,
+    /// merging known early-game story-flag locks onto matching routes and falling back cleanly to
+    /// [`early_game_level_portals_for_map`] when `pkg` is `None` or contains no usable portals
+    /// (**UNVERIFIED** host stand-in).
+    pub fn from_package_or_builtin(pkg: Option<&Package>, map_stem: &str) -> Self {
+        let extracted = pkg
+            .map(|p| extract_level_travel_portals_from_package(p, map_stem))
+            .unwrap_or_default();
+        if extracted.is_empty() {
+            return Self::for_map_builtin(map_stem);
+        }
+        Self::new(merge_builtin_story_locks(extracted, map_stem))
+    }
+
+    /// Extracts cooked `LevelTravelStation` / `LevelTravelTrigger` actors across every loaded
+    /// level in `scene`, falling back cleanly to [`early_game_level_portals_for_map`] if none are
+    /// present (**UNVERIFIED** host stand-in).
+    pub fn from_scene_or_builtin(scene: &Scene, defs: &DefStore, map_stem: &str) -> Self {
+        let mut extracted = Vec::new();
+        for level in &scene.levels {
+            let pkg = defs.packages().get(level.package);
+            extracted.extend(extract_level_travel_portals_from_package(pkg, map_stem));
+        }
+        if extracted.is_empty() {
+            return Self::for_map_builtin(map_stem);
+        }
+        Self::new(merge_builtin_story_locks(extracted, map_stem))
+    }
+
+    /// Sets an initial post-arrival debounce cooldown (seconds), falling back cleanly to
+    /// [`DEFAULT_LEVEL_TRAVEL_ARRIVAL_DEBOUNCE_SECS`] on non-finite or negative input.
+    pub fn with_arrival_debounce(mut self, seconds: f32) -> Self {
+        self.cooldown_remaining_s =
+            sanitize_nonneg_secs(seconds, DEFAULT_LEVEL_TRAVEL_ARRIVAL_DEBOUNCE_SECS);
+        self
+    }
+
+    /// Configures the cooldown applied after a portal triggers a [`LevelTravelRequest`].
+    pub fn with_trigger_cooldown(mut self, seconds: f32) -> Self {
+        self.trigger_cooldown_s = sanitize_nonneg_secs(seconds, DEFAULT_LEVEL_TRAVEL_TRIGGER_COOLDOWN_SECS);
+        self
+    }
+
+    /// Records that the player just arrived at `spawn_pos` on this map: starts a time-based
+    /// debounce cooldown AND latches any walk-in portal currently enclosing `spawn_pos` until the
+    /// player exits its trigger volume (preventing accidental bounce-back on spawn).
+    pub fn mark_arrived_at(&mut self, spawn_pos: [f32; 3], debounce_s: f32) {
+        let safe_debounce = sanitize_nonneg_secs(debounce_s, DEFAULT_LEVEL_TRAVEL_ARRIVAL_DEBOUNCE_SECS);
+        if safe_debounce > self.cooldown_remaining_s {
+            self.cooldown_remaining_s = safe_debounce;
+        }
+        if !spawn_pos.iter().all(|c| c.is_finite()) {
+            return;
+        }
+        for (idx, portal) in self.portals.iter().enumerate() {
+            if !portal.interact_required
+                && let Some(dist_sq) = portal.distance_sq_to(spawn_pos)
+            {
+                let r = f64::from(portal.trigger_radius_uu) * WALKIN_EXIT_HYSTERESIS_FACTOR;
+                if dist_sq <= r * r {
+                    self.arrival_suppressed_portals.insert(idx);
+                }
+            }
+        }
+    }
+
+    /// Sets the debounce cooldown directly (non-finite or negative values clamp to `0.0`).
+    pub fn set_cooldown(&mut self, seconds: f32) {
+        self.cooldown_remaining_s = if seconds.is_finite() && seconds > 0.0 {
+            seconds.min(60.0)
+        } else {
+            0.0
+        };
+    }
+
+    /// Remaining debounce cooldown in seconds (`0.0` when clear).
+    pub fn cooldown_remaining_s(&self) -> f32 {
+        self.cooldown_remaining_s
+    }
+
+    /// Advances the debounce timer by `dt_s` seconds (NaN, infinity, and non-positive values are
+    /// ignored safely).
+    pub fn tick(&mut self, dt_s: f32) {
+        if !dt_s.is_finite() || dt_s <= 0.0 {
+            return;
+        }
+        let next = self.cooldown_remaining_s - dt_s;
+        self.cooldown_remaining_s = if next.is_finite() && next > 0.0 {
+            next
+        } else {
+            0.0
+        };
+    }
+
+    /// Read-only view of all active portals in deterministic order.
+    pub fn portals(&self) -> &[LevelTravelPortal] {
+        &self.portals
+    }
+
+    /// Looks up a portal by `id` (case-insensitive).
+    pub fn find_portal(&self, id: &str) -> Option<&LevelTravelPortal> {
+        let trimmed = id.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.portals
+            .iter()
+            .find(|p| p.id.eq_ignore_ascii_case(trimmed))
+    }
+
+    /// Evaluates proximity to all portals for `player_pos`, returning the active HUD prompt
+    /// (`Some("[E] Travel to Southern Shelf")` or `Some("LOCKED: Defeat Knuckle Dragger")`) and,
+    /// when an unlocked portal is activated and debounce is clear, a [`LevelTravelRequest`].
+    ///
+    /// Non-finite (`NaN`/`Inf`) `player_pos` inputs return [`LevelTravelTrigger::empty`] cleanly
+    /// without panicking or mutating debounce state.
+    pub fn update<I, S>(
+        &mut self,
+        player_pos: [f32; 3],
+        interact_pressed: bool,
+        completed_story_flags: I,
+    ) -> LevelTravelTrigger
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        if !player_pos.iter().all(|c| c.is_finite()) {
+            return LevelTravelTrigger::empty();
+        }
+
+        // Release any walk-in arrival latch once the player steps clearly outside its trigger zone.
+        if !self.arrival_suppressed_portals.is_empty() {
+            let mut to_release = Vec::new();
+            for (idx, portal) in self.portals.iter().enumerate() {
+                if self.arrival_suppressed_portals.contains(&idx)
+                    && let Some(dist_sq) = portal.distance_sq_to(player_pos)
+                {
+                    let release_r = f64::from(portal.trigger_radius_uu) * WALKIN_EXIT_HYSTERESIS_FACTOR;
+                    if dist_sq > release_r * release_r {
+                        to_release.push(idx);
+                    }
+                }
+            }
+            for idx in to_release {
+                self.arrival_suppressed_portals.remove(&idx);
+            }
+        }
+
+        // Pick the closest valid portal whose spherical trigger encloses `player_pos`.
+        let mut best: Option<(usize, f64)> = None;
+        for (idx, portal) in self.portals.iter().enumerate() {
+            if !portal.is_valid() {
+                continue;
+            }
+            let Some(dist_sq) = portal.distance_sq_to(player_pos) else {
+                continue;
+            };
+            let radius = f64::from(portal.trigger_radius_uu);
+            if dist_sq <= radius * radius {
+                let replace = match best {
+                    None => true,
+                    Some((best_idx, best_d2)) => {
+                        dist_sq < best_d2
+                            || (dist_sq == best_d2 && portal.id < self.portals[best_idx].id)
+                    }
+                };
+                if replace {
+                    best = Some((idx, dist_sq));
+                }
+            }
+        }
+
+        let Some((portal_idx, _)) = best else {
+            return LevelTravelTrigger::empty();
+        };
+
+        let normalized_flags: DetSet<String> = completed_story_flags
+            .into_iter()
+            .filter_map(|f| {
+                let trimmed = f.as_ref().trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_ascii_lowercase())
+            })
+            .collect();
+
+        let portal = &self.portals[portal_idx];
+        let unlocked = portal.is_unlocked_normalized(&normalized_flags);
+        let prompt = Some(portal.hud_prompt(unlocked));
+        let portal_id = portal.id.clone();
+
+        if !unlocked {
+            return LevelTravelTrigger {
+                prompt,
+                request: None,
+                nearby_portal_id: Some(portal_id),
+                locked: true,
+                debounced: false,
+            };
+        }
+
+        let timer_debounced = self.cooldown_remaining_s > 0.0;
+        let walkin_suppressed =
+            !portal.interact_required && self.arrival_suppressed_portals.contains(&portal_idx);
+        if timer_debounced || walkin_suppressed {
+            return LevelTravelTrigger {
+                prompt,
+                request: None,
+                nearby_portal_id: Some(portal_id),
+                locked: false,
+                debounced: true,
+            };
+        }
+
+        let activated = if portal.interact_required {
+            interact_pressed
+        } else {
+            true
+        };
+
+        if !activated {
+            return LevelTravelTrigger {
+                prompt,
+                request: None,
+                nearby_portal_id: Some(portal_id),
+                locked: false,
+                debounced: false,
+            };
+        }
+
+        let request = LevelTravelRequest {
+            destination_map: portal.destination_map.clone(),
+            destination_spawn_tag: portal.destination_spawn_tag.clone(),
+            portal_id: portal.id.clone(),
+            portal_label: portal.label.clone(),
+        };
+        let is_walkin = !portal.interact_required;
+        self.cooldown_remaining_s = self.trigger_cooldown_s;
+        if is_walkin {
+            self.arrival_suppressed_portals.insert(portal_idx);
+        }
+
+        LevelTravelTrigger {
+            prompt,
+            request: Some(request),
+            nearby_portal_id: Some(portal_id),
+            locked: false,
+            debounced: false,
+        }
+    }
+}
+
+/// Returns the built-in early-game campaign [`LevelTravelPortal`] stand-ins for `map_stem`
+/// (**UNVERIFIED** stand-in coordinates until matched against cooked `LevelTravelStation` actors;
+/// lane STORY-B3, AI-assisted (Antigravity / Gemini 4 Neon)).
+///
+/// Covers the opening Borderlands 2 progression graph:
+/// - `GlacialIntro_P` / `Glacial_P` (Windshear Waste) <-> `SouthernShelf_P` (Southern Shelf)
+/// - `SouthernShelf_P` (Claptrap's Ship dock) -> `Ice_P` (Three Horns Divide)
+/// - `Ice_P` (Three Horns Divide Sanctuary Gate) <-> `Sanctuary_P` (Sanctuary)
+/// - `SouthernShelf_P` <-> `Frost_P` (Three Horns Valley, optional) and `Ice_P` <-> `Frost_P`
+///
+/// Per `AGENTS.md` rule 1, coordinates below are clean-room synthetic host stand-ins (never
+/// game-derived coordinates).
+pub fn early_game_level_portals_for_map(map_stem: &str) -> Vec<LevelTravelPortal> {
+    let canonical = canonicalize_portal_map_stem(map_stem);
+    match canonical.as_str() {
+        "Glacial_P" => vec![
+            LevelTravelPortal::new(
+                "glacial_to_southern_shelf",
+                "Travel to Southern Shelf",
+                "Glacial_P",
+                "SouthernShelf_P",
+                "SouthernShelfFromGlacial",
+                // UNVERIFIED clean-room stand-in coordinate (not game-derived).
+                [4600.0, 0.0, 120.0],
+                DEFAULT_LEVEL_TRAVEL_TRIGGER_RADIUS_UU,
+                true,
+                Some(STORY_FLAG_KNUCKLE_DRAGGER_DEFEATED.to_string()),
+            )
+            .with_locked_hint("Defeat Knuckle Dragger"),
+        ],
+        "SouthernShelf_P" => vec![
+            LevelTravelPortal::new(
+                "southern_shelf_ship_to_ice",
+                "Travel to Three Horns Divide",
+                "SouthernShelf_P",
+                "Ice_P",
+                "IceFromSouthernShelf",
+                // UNVERIFIED clean-room stand-in coordinate (not game-derived).
+                [7000.0, 200.0, 120.0],
+                320.0,
+                true,
+                Some(STORY_FLAG_CAPTAIN_FLYNT_DEFEATED.to_string()),
+            )
+            .with_locked_hint("Defeat Captain Flynt"),
+            LevelTravelPortal::new(
+                "southern_shelf_to_frost",
+                "Travel to Three Horns Valley",
+                "SouthernShelf_P",
+                "Frost_P",
+                "FrostFromSouthernShelf",
+                // UNVERIFIED clean-room stand-in coordinate (not game-derived).
+                [5200.0, -1400.0, 120.0],
+                DEFAULT_LEVEL_TRAVEL_TRIGGER_RADIUS_UU,
+                true,
+                Some(STORY_FLAG_CAPTAIN_FLYNT_DEFEATED.to_string()),
+            )
+            .with_locked_hint("Defeat Captain Flynt"),
+            LevelTravelPortal::new(
+                "southern_shelf_to_glacial",
+                "Travel to Windshear Waste",
+                "SouthernShelf_P",
+                "Glacial_P",
+                "GlacialFromSouthernShelf",
+                // UNVERIFIED clean-room stand-in coordinate (not game-derived).
+                [-600.0, 0.0, 120.0],
+                DEFAULT_LEVEL_TRAVEL_TRIGGER_RADIUS_UU,
+                true,
+                None,
+            ),
+        ],
+        "Ice_P" => vec![
+            LevelTravelPortal::new(
+                "ice_to_frost",
+                "Travel to Three Horns Valley",
+                "Ice_P",
+                "Frost_P",
+                "FrostFromIce",
+                // UNVERIFIED clean-room stand-in coordinate (not game-derived).
+                [1400.0, -2400.0, 120.0],
+                DEFAULT_LEVEL_TRAVEL_TRIGGER_RADIUS_UU,
+                true,
+                None,
+            ),
+            LevelTravelPortal::new(
+                "ice_to_sanctuary",
+                "Travel to Sanctuary",
+                "Ice_P",
+                "Sanctuary_P",
+                "SanctuaryFromIce",
+                // UNVERIFIED clean-room stand-in coordinate (not game-derived).
+                [3600.0, 0.0, 120.0],
+                300.0,
+                true,
+                Some(STORY_FLAG_SANCTUARY_POWER_CORE_INSTALLED.to_string()),
+            )
+            .with_locked_hint("Install Sanctuary Power Core"),
+            LevelTravelPortal::new(
+                "ice_to_southern_shelf",
+                "Travel to Southern Shelf",
+                "Ice_P",
+                "SouthernShelf_P",
+                "SouthernShelfFromIce",
+                // UNVERIFIED clean-room stand-in coordinate (not game-derived).
+                [-800.0, 0.0, 120.0],
+                DEFAULT_LEVEL_TRAVEL_TRIGGER_RADIUS_UU,
+                true,
+                None,
+            ),
+        ],
+        "Sanctuary_P" => vec![LevelTravelPortal::new(
+            "sanctuary_to_ice",
+            "Travel to Three Horns Divide",
+            "Sanctuary_P",
+            "Ice_P",
+            "IceFromSanctuary",
+            // UNVERIFIED clean-room stand-in coordinate (not game-derived).
+            [0.0, -1800.0, 120.0],
+            DEFAULT_LEVEL_TRAVEL_TRIGGER_RADIUS_UU,
+            true,
+            None,
+        )],
+        "Frost_P" => vec![
+            LevelTravelPortal::new(
+                "frost_to_ice",
+                "Travel to Three Horns Divide",
+                "Frost_P",
+                "Ice_P",
+                "IceFromFrost",
+                // UNVERIFIED clean-room stand-in coordinate (not game-derived).
+                [2200.0, 0.0, 120.0],
+                DEFAULT_LEVEL_TRAVEL_TRIGGER_RADIUS_UU,
+                true,
+                None,
+            ),
+            LevelTravelPortal::new(
+                "frost_to_southern_shelf",
+                "Travel to Southern Shelf",
+                "Frost_P",
+                "SouthernShelf_P",
+                "SouthernShelfFromFrost",
+                // UNVERIFIED clean-room stand-in coordinate (not game-derived).
+                [-600.0, 400.0, 120.0],
+                DEFAULT_LEVEL_TRAVEL_TRIGGER_RADIUS_UU,
+                true,
+                None,
+            ),
+        ],
+        _ => Vec::new(),
+    }
+}
+
+/// Extracts physical `LevelTravelStation` / `WillowLevelTravelStation` / `LevelTravelTrigger`
+/// actors from a decoded [`Package`] in deterministic order (**UNVERIFIED** in the running game;
+/// clean-room structural property read, lane STORY-B3, AI-assisted (Antigravity / Gemini 4 Neon)).
+///
+/// Returns an empty vector cleanly if `pkg` contains no level-travel portal exports or if required
+/// transform / destination properties are missing or unsafe.
+pub fn extract_level_travel_portals_from_package(
+    pkg: &Package,
+    source_map: &str,
+) -> Vec<LevelTravelPortal> {
+    let export_count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
+    let canonical_source = canonicalize_portal_map_stem(source_map);
+    let mut portals = Vec::new();
+
+    for idx in 1..=export_count {
+        let Ok(entry) = pkg.object(idx) else {
+            continue;
+        };
+        if entry.class == 0 || entry.name.starts_with("Default__") {
+            continue;
+        }
+        let Ok(cls) = pkg.path_of(entry.class) else {
+            continue;
+        };
+        if !is_level_travel_actor_class(&cls) {
+            continue;
+        }
+        let Ok(export_path) = pkg.path_of(idx) else {
+            continue;
+        };
+        let Some(entries) = read_actor_props(pkg, idx) else {
+            continue;
+        };
+        let Some(location) = find_vec3_prop(&entries, "Location") else {
+            continue;
+        };
+
+        // Optional linked `LevelTravelStationDefinition` export inside the same package.
+        let travel_def_ref = find_object_prop(&entries, "TravelDefinition").unwrap_or(0);
+        let travel_def_path = (travel_def_ref != 0)
+            .then(|| pkg.path_of(travel_def_ref).ok())
+            .flatten()
+            .or_else(|| find_text_prop(&entries, "TravelDefinition").map(str::to_string));
+        let def_entries = (travel_def_ref > 0)
+            .then(|| read_travel_def_props(pkg, travel_def_ref))
+            .flatten();
+
+        let dest_station_path = find_object_prop(&entries, "DestinationStation")
+            .and_then(|r| (r != 0).then(|| pkg.path_of(r).ok()).flatten())
+            .or_else(|| find_text_prop(&entries, "DestinationStation").map(str::to_string))
+            .or_else(|| {
+                def_entries.as_deref().and_then(|d| {
+                    find_object_prop(d, "DestinationStation")
+                        .and_then(|r| (r != 0).then(|| pkg.path_of(r).ok()).flatten())
+                        .or_else(|| find_text_prop(d, "DestinationStation").map(str::to_string))
+                })
+            });
+
+        let raw_dest_level = find_text_prop(&entries, "DestinationMap")
+            .or_else(|| find_text_prop(&entries, "DestinationLevel"))
+            .or_else(|| {
+                def_entries.as_deref().and_then(|d| {
+                    find_text_prop(d, "DestinationMap")
+                        .or_else(|| find_text_prop(d, "DestinationLevel"))
+                })
+            })
+            .or_else(|| {
+                // Only use `StationLevelName` / `LevelName` on the actor itself if it differs from
+                // the current source map (in UE3 `TravelDefinition.LevelName` names the station's
+                // own host map rather than its destination).
+                find_text_prop(&entries, "StationLevelName")
+                    .or_else(|| find_text_prop(&entries, "LevelName"))
+                    .filter(|lvl| !canonicalize_portal_map_stem(lvl).eq_ignore_ascii_case(&canonical_source))
+            });
+
+        let destination_map = infer_portal_destination_map(
+            raw_dest_level,
+            dest_station_path.as_deref(),
+            travel_def_path.as_deref(),
+            &entry.name,
+            &canonical_source,
+        );
+        let Some(destination_map) = destination_map else {
+            continue;
+        };
+        if !is_safe_package_stem(&destination_map)
+            || destination_map.eq_ignore_ascii_case(&canonical_source)
+        {
+            continue;
+        }
+
+        let radius = find_f32_prop(&entries, "StationTouchRadius")
+            .or_else(|| find_f32_prop(&entries, "TriggerRadius"))
+            .or_else(|| find_f32_prop(&entries, "TouchRadius"))
+            .filter(|r| r.is_finite() && *r > 0.0 && *r <= MAX_LEVEL_TRAVEL_TRIGGER_RADIUS_UU)
+            .unwrap_or(DEFAULT_LEVEL_TRAVEL_TRIGGER_RADIUS_UU);
+
+        let is_trigger_class = cls.to_ascii_lowercase().contains("trigger");
+        let interact_required = find_bool_prop(&entries, "bInteractRequired")
+            .or_else(|| find_bool_prop(&entries, "bRequireInteract"))
+            .unwrap_or(!is_trigger_class);
+
+        let locked_by_story_flag = find_text_prop(&entries, "LockedByStoryFlag")
+            .or_else(|| find_text_prop(&entries, "RequiredStoryFlag"))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let locked_hint = find_text_prop(&entries, "LockedHint")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let destination_spawn_tag = find_text_prop(&entries, "DestinationSpawnTag")
+            .or_else(|| find_text_prop(&entries, "DestinationTag"))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                dest_station_path
+                    .as_deref()
+                    .and_then(extract_safe_leaf_token)
+                    .map(str::to_string)
+            })
+            .or_else(|| {
+                travel_def_path
+                    .as_deref()
+                    .and_then(extract_safe_leaf_token)
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| {
+                let dest_base = strip_ascii_suffix_ignore_case(&destination_map, "_P")
+                    .unwrap_or(&destination_map);
+                let src_base = strip_ascii_suffix_ignore_case(&canonical_source, "_P")
+                    .unwrap_or(&canonical_source);
+                format!("{dest_base}From{src_base}")
+            });
+
+        let dest_display = map_zone_profile_for(&destination_map).display_name;
+        let label = find_text_prop(&entries, "PortalLabel")
+            .or_else(|| find_text_prop(&entries, "Label"))
+            .or_else(|| find_text_prop(&entries, "StationDisplayName"))
+            .or_else(|| find_text_prop(&entries, "OutpostDisplayName"))
+            .or_else(|| {
+                def_entries.as_deref().and_then(|d| {
+                    find_text_prop(d, "StationDisplayName")
+                        .or_else(|| find_text_prop(d, "OutpostDisplayName"))
+                })
+            })
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("Travel to {dest_display}"));
+
+        let id = travel_def_path
+            .as_deref()
+            .and_then(extract_safe_leaf_token)
+            .map(|leaf| format!("{}_{}", entry.name, leaf))
+            .unwrap_or_else(|| entry.name.clone());
+
+        let portal = LevelTravelPortal {
+            id,
+            label,
+            source_map: canonical_source.clone(),
+            destination_map,
+            destination_spawn_tag,
+            position: location,
+            trigger_radius_uu: radius,
+            interact_required,
+            locked_by_story_flag,
+            locked_hint,
+            from_cooked_package: true,
+            source_export_path: Some(export_path),
+        };
+        if portal.is_valid() {
+            portals.push(portal);
+        }
+    }
+
+    portals.sort_by(|a, b| {
+        a.id.to_ascii_lowercase()
+            .cmp(&b.id.to_ascii_lowercase())
+            .then_with(|| a.source_export_path.cmp(&b.source_export_path))
+    });
+    portals
+}
+
+fn is_level_travel_actor_class(cls: &str) -> bool {
+    let leaf = cls.rsplit('.').next().unwrap_or(cls);
+    leaf.eq_ignore_ascii_case("LevelTravelStation")
+        || leaf.eq_ignore_ascii_case("WillowLevelTravelStation")
+        || leaf.eq_ignore_ascii_case("LevelTravelTrigger")
+        || leaf.eq_ignore_ascii_case("WillowLevelTravelTrigger")
+}
+
+fn canonicalize_portal_map_stem(map_stem: &str) -> String {
+    if let Some(spec) = lookup_known_zone_spec(map_stem) {
+        return spec.map_stem.to_string();
+    }
+    if let Some(tok) = normalize_zone_lookup_token(map_stem)
+        && is_safe_package_stem(tok)
+    {
+        return normalize_map_stem_casing(tok);
+    }
+    "Unknown".to_string()
+}
+
+fn infer_portal_destination_map(
+    raw_dest_level: Option<&str>,
+    dest_station_path: Option<&str>,
+    travel_def_path: Option<&str>,
+    export_name: &str,
+    canonical_source: &str,
+) -> Option<String> {
+    if let Some(raw) = raw_dest_level {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            if has_unsafe_path_chars(trimmed) {
+                return None;
+            }
+            if let Some(known) = lookup_portal_destination_alias(trimmed) {
+                return Some(known.to_string());
+            }
+            if let Some(spec) = lookup_known_zone_spec(trimmed) {
+                return Some(spec.map_stem.to_string());
+            }
+            if let Some(dest) = resolve_travel_map_package(trimmed, "", None) {
+                return Some(dest.map_package_name);
+            }
+            let stem = strip_ascii_suffix_ignore_case(trimmed, ".upk").unwrap_or(trimmed);
+            if is_safe_package_stem(stem) {
+                return Some(normalize_map_stem_casing(stem));
+            }
+            return None;
+        }
+    }
+
+    // Try `<Source>To<Dest>` naming conventions (e.g. `SanctuaryToIce`, `GlacialToWaterfront`,
+    // `IceToFrost2`) preferring `TravelDefinition` and actor export name before `DestinationStation`
+    // (which often names the return station on the destination map, e.g. `IceToSanctuary`), and
+    // skipping any candidate that would self-loop back to `canonical_source`.
+    for candidate in [travel_def_path, Some(export_name), dest_station_path]
+        .into_iter()
+        .flatten()
+    {
+        let Some(leaf) = extract_safe_leaf_token(candidate) else {
+            continue;
+        };
+        let resolved = if let Some(after_to) = extract_destination_after_to(leaf) {
+            if let Some(known) = lookup_portal_destination_alias(after_to) {
+                Some(known.to_string())
+            } else if let Some(spec) = lookup_known_zone_spec(after_to) {
+                Some(spec.map_stem.to_string())
+            } else if let Some(known) = lookup_known_station_map(after_to) {
+                Some(known.to_string())
+            } else if is_safe_package_stem(after_to) {
+                Some(normalize_map_stem_casing(&format!("{after_to}_P")))
+            } else {
+                None
+            }
+        } else if let Some(known) = lookup_portal_destination_alias(leaf) {
+            Some(known.to_string())
+        } else if let Some(spec) = lookup_known_zone_spec(leaf) {
+            Some(spec.map_stem.to_string())
+        } else {
+            lookup_known_station_map(leaf).map(str::to_string)
+        };
+        if let Some(dest) = resolved
+            && !dest.eq_ignore_ascii_case(canonical_source)
+        {
+            return Some(dest);
+        }
+    }
+
+    None
+}
+
+/// Maps BL2 internal `LevelTravelStationDefinition` destination codenames (object names allowed
+/// per `AGENTS.md` rule 1) to their canonical persistent map package stems (`UNVERIFIED`).
+fn lookup_portal_destination_alias(token: &str) -> Option<&'static str> {
+    let base = strip_ascii_suffix_ignore_case(token.trim(), "_P").unwrap_or(token.trim());
+    let base = trim_trailing_digits_underscore(base);
+    if base.eq_ignore_ascii_case("Waterfront") {
+        Some("SouthernShelf_P")
+    } else {
+        None
+    }
+}
+
+fn extract_destination_after_to(token: &str) -> Option<&str> {
+    // Handle underscore form (`glacial_to_southernshelf`) first.
+    let lower = token.to_ascii_lowercase();
+    if let Some(pos) = lower.find("_to_") {
+        let rest = token.get(pos + 4..)?;
+        let cleaned = trim_trailing_digits_underscore(rest);
+        if !cleaned.is_empty() {
+            return Some(cleaned);
+        }
+    }
+    // Handle PascalCase form (`SanctuaryToIce`, `GlacialToWaterfront`, `IceToFrost2`).
+    let bytes = token.as_bytes();
+    for i in 1..bytes.len().saturating_sub(2) {
+        if bytes[i] == b'T'
+            && bytes[i + 1] == b'o'
+            && bytes[i + 2].is_ascii_uppercase()
+        {
+            let rest = token.get(i + 2..)?;
+            let cleaned = trim_trailing_digits_underscore(rest);
+            if !cleaned.is_empty() {
+                return Some(cleaned);
+            }
+        }
+    }
+    None
+}
+
+fn trim_trailing_digits_underscore(s: &str) -> &str {
+    let mut trimmed = s.trim_end_matches(|c: char| c.is_ascii_digit());
+    if let Some(stripped) = trimmed.strip_suffix('_') {
+        trimmed = stripped;
+    }
+    if trimmed.is_empty() { s } else { trimmed }
+}
+
+fn merge_builtin_story_locks(
+    mut extracted: Vec<LevelTravelPortal>,
+    map_stem: &str,
+) -> Vec<LevelTravelPortal> {
+    let builtins = early_game_level_portals_for_map(map_stem);
+    for portal in &mut extracted {
+        if portal.locked_by_story_flag.is_none()
+            && let Some(matched) = builtins.iter().find(|b| {
+                b.source_map.eq_ignore_ascii_case(&portal.source_map)
+                    && b.destination_map
+                        .eq_ignore_ascii_case(&portal.destination_map)
+            })
+        {
+            portal.locked_by_story_flag = matched.locked_by_story_flag.clone();
+            if portal.locked_hint.is_none() {
+                portal.locked_hint = matched.locked_hint.clone();
+            }
+        }
+    }
+    extracted
+}
+
+fn humanize_story_flag(flag: &str) -> String {
+    let trimmed = flag.trim();
+    let stripped = trimmed
+        .strip_prefix("story_")
+        .or_else(|| trimmed.strip_prefix("STORY_"))
+        .unwrap_or(trimmed);
+    let mut out = String::new();
+    for part in stripped.split(['_', '-', ' ']).filter(|p| !p.is_empty()) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        let mut chars = part.chars();
+        if let Some(first) = chars.next() {
+            for up in first.to_uppercase() {
+                out.push(up);
+            }
+            for ch in chars {
+                for lo in ch.to_lowercase() {
+                    out.push(lo);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn sanitize_nonneg_secs(val: f32, default_val: f32) -> f32 {
+    if val.is_finite() && val >= 0.0 {
+        val.min(60.0)
+    } else {
+        default_val
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ persistent cross-map campaign carryover (lane STORY-B3; UNVERIFIED host stand-in)
+
+/// Header version line for [`CampaignTravelCarryover::encode_kv_text`] / `decode_kv_text`.
+const CARRYOVER_KV_HEADER: &str = "ow_carryover_v1";
+/// Strict byte cap accepted by [`CampaignTravelCarryover::decode_kv_text`] (128 KiB).
+const MAX_CARRYOVER_TEXT_BYTES: usize = 128 * 1024;
+/// Strict line cap accepted by [`CampaignTravelCarryover::decode_kv_text`] (covers a maximally
+/// populated sanitized bundle: 5 * 512 list items + 64 ammo pools + 4 weapons + 17 scalar/header lines).
+const MAX_CARRYOVER_TEXT_LINES: usize = 4096;
+/// Maximum byte length for any single sanitized string token in [`CampaignTravelCarryover`].
+const MAX_CARRYOVER_TOKEN_BYTES: usize = 256;
+/// Maximum entries in repeated list fields (`allocated_skill_ranks`, `backpack_item_ids`,
+/// `completed_missions`, `story_flags`, `discovered_zones`).
+const MAX_CARRYOVER_LIST_ITEMS: usize = 512;
+/// Maximum distinct ammo reserve pools preserved in [`CampaignTravelCarryover`].
+const MAX_CARRYOVER_AMMO_TYPES: usize = 64;
+/// Maximum equipped weapon slots in Borderlands 2 (`UNVERIFIED` host cap).
+const MAX_CARRYOVER_EQUIPPED_WEAPONS: usize = 4;
+/// Maximum player level accepted by [`CampaignTravelCarryover::sanitize`] (`UNVERIFIED`).
+const MAX_CARRYOVER_LEVEL: u32 = 80;
+/// Maximum grenades capacity accepted by [`CampaignTravelCarryover::sanitize`] (`UNVERIFIED`).
+const MAX_CARRYOVER_GRENADES: u32 = 255;
+/// Upper bound on finite health/shield capacities accepted by [`CampaignTravelCarryover::sanitize`].
+const MAX_CARRYOVER_VITAL_CAP: f32 = 10_000_000.0;
+/// Fallback `max_health` used when an input carryover has NaN, infinity, or non-positive capacity.
+const DEFAULT_CARRYOVER_MAX_HEALTH: f32 = 100.0;
+
+/// Persistent cross-map campaign carryover bundle capturing player stats, skills, resources,
+/// inventory IDs, mission state, story flags, discovered zones, and destination spawn tag across
+/// both Fast Travel and physical [`LevelTravelPortal`] map transitions.
+///
+/// **Status: UNVERIFIED** in the running game (clean-room deterministic host representation using
+/// plain Rust fields and zero third-party serialization crates; lane STORY-B3, AI-assisted
+/// (Antigravity / Gemini 4 Neon)).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct CampaignTravelCarryover {
+    pub vault_hunter_class: String,
+    pub player_name: String,
+    pub level: u32,
+    pub xp: u32,
+    pub skill_points: u32,
+    pub allocated_skill_ranks: Vec<(String, u8)>,
+    pub health: f32,
+    pub max_health: f32,
+    pub shield: f32,
+    pub max_shield: f32,
+    pub money: u32,
+    pub eridium: u32,
+    pub grenades: u32,
+    pub max_grenades: u32,
+    pub ammo_reserves: DetMap<String, u32>,
+    pub equipped_weapon_slot: usize,
+    pub equipped_weapon_ids: Vec<String>,
+    pub backpack_item_ids: Vec<String>,
+    pub active_mission_id: Option<String>,
+    pub completed_missions: Vec<String>,
+    pub story_flags: Vec<String>,
+    pub discovered_zones: Vec<String>,
+    pub target_spawn_tag: Option<String>,
+}
+
+impl Default for CampaignTravelCarryover {
+    fn default() -> Self {
+        Self {
+            vault_hunter_class: "Siren".to_string(),
+            player_name: "Maya".to_string(),
+            level: 1,
+            xp: 0,
+            skill_points: 0,
+            allocated_skill_ranks: Vec::new(),
+            health: DEFAULT_CARRYOVER_MAX_HEALTH,
+            max_health: DEFAULT_CARRYOVER_MAX_HEALTH,
+            shield: 0.0,
+            max_shield: 0.0,
+            money: 0,
+            eridium: 0,
+            grenades: 3,
+            max_grenades: 3,
+            ammo_reserves: DetMap::new(),
+            equipped_weapon_slot: 0,
+            equipped_weapon_ids: Vec::new(),
+            backpack_item_ids: Vec::new(),
+            active_mission_id: None,
+            completed_missions: Vec::new(),
+            story_flags: Vec::new(),
+            discovered_zones: Vec::new(),
+            target_spawn_tag: None,
+        }
+    }
+}
+
+impl CampaignTravelCarryover {
+    /// Creates a baseline carryover bundle for the given Vault Hunter class and player name.
+    pub fn new(vault_hunter_class: impl Into<String>, player_name: impl Into<String>) -> Self {
+        let mut out = Self {
+            vault_hunter_class: vault_hunter_class.into(),
+            player_name: player_name.into(),
+            ..Self::default()
+        };
+        out.sanitize();
+        out
+    }
+
+    /// Returns true if `story_flags` contains `flag` (case-insensitive, trimmed).
+    pub fn has_story_flag(&self, flag: &str) -> bool {
+        let target = flag.trim();
+        !target.is_empty()
+            && self
+                .story_flags
+                .iter()
+                .any(|f| f.trim().eq_ignore_ascii_case(target))
+    }
+
+    /// Records a story progression flag (sanitized and deduplicated deterministically).
+    pub fn add_story_flag(&mut self, flag: impl Into<String>) {
+        self.story_flags.push(flag.into());
+        self.story_flags = dedup_sorted_tokens(&self.story_flags, MAX_CARRYOVER_LIST_ITEMS);
+    }
+
+    /// Records a completed mission ID (sanitized and deduplicated deterministically).
+    pub fn mark_mission_completed(&mut self, mission_id: impl Into<String>) {
+        self.completed_missions.push(mission_id.into());
+        self.completed_missions =
+            dedup_sorted_tokens(&self.completed_missions, MAX_CARRYOVER_LIST_ITEMS);
+    }
+
+    /// Records a discovered zone stem (sanitized and deduplicated deterministically).
+    pub fn mark_zone_discovered(&mut self, zone_stem: impl Into<String>) {
+        self.discovered_zones.push(zone_stem.into());
+        self.discovered_zones =
+            dedup_sorted_tokens(&self.discovered_zones, MAX_CARRYOVER_LIST_ITEMS);
+    }
+
+    /// Clamped `[0.0, 1.0]` health ratio (NaN-safe).
+    pub fn health_ratio(&self) -> f32 {
+        safe_vital_ratio(self.health, self.max_health)
+    }
+
+    /// Clamped `[0.0, 1.0]` shield ratio (NaN-safe).
+    pub fn shield_ratio(&self) -> f32 {
+        safe_vital_ratio(self.shield, self.max_shield)
+    }
+
+    /// Deterministically sanitizes every field in place:
+    /// - strips ASCII control characters and trims/caps all strings;
+    /// - clamps NaN, infinity, and negative health/shield values into valid finite ranges;
+    /// - clamps level, grenade count, and equipped weapon slot index;
+    /// - deduplicates and sorts `allocated_skill_ranks`, `completed_missions`, `story_flags`, and
+    ///   `discovered_zones` deterministically.
+    pub fn sanitize(&mut self) {
+        self.vault_hunter_class =
+            sanitize_carryover_token(&self.vault_hunter_class, MAX_CARRYOVER_TOKEN_BYTES);
+        if self.vault_hunter_class.is_empty() {
+            self.vault_hunter_class = "Siren".to_string();
+        }
+        self.player_name = sanitize_carryover_token(&self.player_name, MAX_CARRYOVER_TOKEN_BYTES);
+        if self.player_name.is_empty() {
+            self.player_name = "VaultHunter".to_string();
+        }
+
+        self.level = self.level.clamp(1, MAX_CARRYOVER_LEVEL);
+        self.max_grenades = self.max_grenades.min(MAX_CARRYOVER_GRENADES);
+        self.grenades = self.grenades.min(self.max_grenades);
+
+        let canon_nonneg = |v: f32, hi: f32| -> f32 {
+            if v.is_finite() && v >= 0.0 {
+                let c = v.clamp(0.0, hi);
+                if c == 0.0 { 0.0 } else { c }
+            } else {
+                0.0
+            }
+        };
+        self.max_health = if self.max_health.is_finite() && self.max_health > 0.0 {
+            self.max_health.clamp(1.0, MAX_CARRYOVER_VITAL_CAP)
+        } else {
+            DEFAULT_CARRYOVER_MAX_HEALTH
+        };
+        self.health = canon_nonneg(self.health, self.max_health);
+        self.max_shield = canon_nonneg(self.max_shield, MAX_CARRYOVER_VITAL_CAP);
+        self.shield = canon_nonneg(self.shield, self.max_shield);
+
+        // Deduplicate and deterministically sort allocated skills (dropping rank 0 / empty names).
+        let mut skill_map: DetMap<String, u8> = DetMap::new();
+        for (skill_name, rank) in &self.allocated_skill_ranks {
+            if *rank == 0 {
+                continue;
+            }
+            let clean = sanitize_carryover_token(skill_name, MAX_CARRYOVER_TOKEN_BYTES);
+            if clean.is_empty() {
+                continue;
+            }
+            let entry = skill_map.entry(clean).or_insert(0);
+            if *rank > *entry {
+                *entry = *rank;
+            }
+        }
+        self.allocated_skill_ranks = skill_map
+            .into_iter()
+            .take(MAX_CARRYOVER_LIST_ITEMS)
+            .collect();
+
+        // Sanitize ammo reserve pool names deterministically.
+        let mut clean_ammo: DetMap<String, u32> = DetMap::new();
+        for (ammo_type, count) in &self.ammo_reserves {
+            let clean = sanitize_carryover_token(ammo_type, MAX_CARRYOVER_TOKEN_BYTES);
+            if clean.is_empty() {
+                continue;
+            }
+            if clean_ammo.len() >= MAX_CARRYOVER_AMMO_TYPES && !clean_ammo.contains_key(&clean) {
+                continue;
+            }
+            let entry = clean_ammo.entry(clean).or_insert(0);
+            *entry = (*entry).max(*count);
+        }
+        self.ammo_reserves = clean_ammo;
+
+        // Preserve order and duplicates for equipped weapons and backpack items, while sanitizing
+        // each ID and capping sizes.
+        self.equipped_weapon_ids = self
+            .equipped_weapon_ids
+            .iter()
+            .map(|id| sanitize_carryover_token(id, MAX_CARRYOVER_TOKEN_BYTES))
+            .filter(|id| !id.is_empty())
+            .take(MAX_CARRYOVER_EQUIPPED_WEAPONS)
+            .collect();
+        self.equipped_weapon_slot = if self.equipped_weapon_ids.is_empty() {
+            0
+        } else {
+            self.equipped_weapon_slot
+                .min(self.equipped_weapon_ids.len() - 1)
+        };
+
+        self.backpack_item_ids = self
+            .backpack_item_ids
+            .iter()
+            .map(|id| sanitize_carryover_token(id, MAX_CARRYOVER_TOKEN_BYTES))
+            .filter(|id| !id.is_empty())
+            .take(MAX_CARRYOVER_LIST_ITEMS)
+            .collect();
+
+        self.active_mission_id = self
+            .active_mission_id
+            .as_deref()
+            .map(|s| sanitize_carryover_token(s, MAX_CARRYOVER_TOKEN_BYTES))
+            .filter(|s| !s.is_empty());
+
+        self.target_spawn_tag = self
+            .target_spawn_tag
+            .as_deref()
+            .map(|s| sanitize_carryover_token(s, MAX_CARRYOVER_TOKEN_BYTES))
+            .filter(|s| !s.is_empty());
+
+        self.completed_missions =
+            dedup_sorted_tokens(&self.completed_missions, MAX_CARRYOVER_LIST_ITEMS);
+        self.story_flags = dedup_sorted_tokens(&self.story_flags, MAX_CARRYOVER_LIST_ITEMS);
+        self.discovered_zones =
+            dedup_sorted_tokens(&self.discovered_zones, MAX_CARRYOVER_LIST_ITEMS);
+    }
+
+    /// Encodes a sanitized copy of this carryover bundle into a deterministic clean-room
+    /// line-oriented `key=value` text format (zero third-party serialization crates).
+    pub fn encode_kv_text(&self) -> String {
+        let mut clean = self.clone();
+        clean.sanitize();
+
+        let mut out = String::with_capacity(512);
+        out.push_str(CARRYOVER_KV_HEADER);
+        out.push('\n');
+        push_kv_escaped(&mut out, "vault_hunter_class", &clean.vault_hunter_class);
+        push_kv_escaped(&mut out, "player_name", &clean.player_name);
+        push_kv_plain(&mut out, "level", clean.level);
+        push_kv_plain(&mut out, "xp", clean.xp);
+        push_kv_plain(&mut out, "skill_points", clean.skill_points);
+        push_kv_escaped(&mut out, "health", &ow_core::fmt::fmt_g(f64::from(clean.health), 9));
+        push_kv_escaped(&mut out, "max_health", &ow_core::fmt::fmt_g(f64::from(clean.max_health), 9));
+        push_kv_escaped(&mut out, "shield", &ow_core::fmt::fmt_g(f64::from(clean.shield), 9));
+        push_kv_escaped(&mut out, "max_shield", &ow_core::fmt::fmt_g(f64::from(clean.max_shield), 9));
+        push_kv_plain(&mut out, "money", clean.money);
+        push_kv_plain(&mut out, "eridium", clean.eridium);
+        push_kv_plain(&mut out, "grenades", clean.grenades);
+        push_kv_plain(&mut out, "max_grenades", clean.max_grenades);
+        push_kv_plain(&mut out, "equipped_weapon_slot", clean.equipped_weapon_slot);
+
+        if let Some(mission_id) = &clean.active_mission_id {
+            push_kv_escaped(&mut out, "active_mission_id", mission_id);
+        }
+        if let Some(spawn_tag) = &clean.target_spawn_tag {
+            push_kv_escaped(&mut out, "target_spawn_tag", spawn_tag);
+        }
+        for (skill_name, rank) in &clean.allocated_skill_ranks {
+            out.push_str("skill=");
+            out.push_str(&escape_carryover_value(skill_name));
+            out.push('|');
+            out.push_str(&rank.to_string());
+            out.push('\n');
+        }
+        for (ammo_type, count) in &clean.ammo_reserves {
+            out.push_str("ammo=");
+            out.push_str(&escape_carryover_value(ammo_type));
+            out.push('|');
+            out.push_str(&count.to_string());
+            out.push('\n');
+        }
+        for weapon_id in &clean.equipped_weapon_ids {
+            push_kv_escaped(&mut out, "equipped_weapon", weapon_id);
+        }
+        for item_id in &clean.backpack_item_ids {
+            push_kv_escaped(&mut out, "backpack_item", item_id);
+        }
+        for mission_id in &clean.completed_missions {
+            push_kv_escaped(&mut out, "completed_mission", mission_id);
+        }
+        for flag in &clean.story_flags {
+            push_kv_escaped(&mut out, "story_flag", flag);
+        }
+        for zone in &clean.discovered_zones {
+            push_kv_escaped(&mut out, "discovered_zone", zone);
+        }
+        out
+    }
+
+    /// Decodes a carryover bundle produced by [`Self::encode_kv_text`], enforcing strict byte/line
+    /// caps, rejecting NUL bytes, non-finite floats, unknown keys, and malformed escapes, and
+    /// applying [`Self::sanitize`] before returning.
+    pub fn decode_kv_text(s: &str) -> Option<Self> {
+        if s.is_empty() || s.len() > MAX_CARRYOVER_TEXT_BYTES || s.contains('\0') {
+            return None;
+        }
+
+        let mut lines_seen = 0usize;
+        let mut saw_header = false;
+        let mut saw_class = false;
+        let mut saw_level = false;
+        let mut out = Self::default();
+
+        for raw_line in s.lines() {
+            lines_seen += 1;
+            if lines_seen > MAX_CARRYOVER_TEXT_LINES {
+                return None;
+            }
+            let line = raw_line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            if !saw_header {
+                if line != CARRYOVER_KV_HEADER {
+                    return None;
+                }
+                saw_header = true;
+                continue;
+            }
+
+            let (key, val) = line.split_once('=')?;
+            match key {
+                "vault_hunter_class" => {
+                    out.vault_hunter_class = unescape_carryover_value(val)?;
+                    saw_class = true;
+                }
+                "player_name" => {
+                    out.player_name = unescape_carryover_value(val)?;
+                }
+                "level" => {
+                    out.level = val.parse::<u32>().ok()?;
+                    saw_level = true;
+                }
+                "xp" => out.xp = val.parse::<u32>().ok()?,
+                "skill_points" => out.skill_points = val.parse::<u32>().ok()?,
+                "health" => out.health = parse_finite_f32(val)?,
+                "max_health" => out.max_health = parse_finite_f32(val)?,
+                "shield" => out.shield = parse_finite_f32(val)?,
+                "max_shield" => out.max_shield = parse_finite_f32(val)?,
+                "money" => out.money = val.parse::<u32>().ok()?,
+                "eridium" => out.eridium = val.parse::<u32>().ok()?,
+                "grenades" => out.grenades = val.parse::<u32>().ok()?,
+                "max_grenades" => out.max_grenades = val.parse::<u32>().ok()?,
+                "equipped_weapon_slot" => out.equipped_weapon_slot = val.parse::<usize>().ok()?,
+                "active_mission_id" => {
+                    out.active_mission_id = Some(unescape_carryover_value(val)?);
+                }
+                "target_spawn_tag" => {
+                    out.target_spawn_tag = Some(unescape_carryover_value(val)?);
+                }
+                "skill" => {
+                    if out.allocated_skill_ranks.len() >= MAX_CARRYOVER_LIST_ITEMS {
+                        return None;
+                    }
+                    let (raw_name, raw_rank) = split_unescaped_pipe(val)?;
+                    let name = unescape_carryover_value(raw_name)?;
+                    let rank = raw_rank.parse::<u8>().ok()?;
+                    out.allocated_skill_ranks.push((name, rank));
+                }
+                "ammo" => {
+                    if out.ammo_reserves.len() >= MAX_CARRYOVER_AMMO_TYPES {
+                        return None;
+                    }
+                    let (raw_type, raw_count) = split_unescaped_pipe(val)?;
+                    let ammo_type = unescape_carryover_value(raw_type)?;
+                    let count = raw_count.parse::<u32>().ok()?;
+                    out.ammo_reserves.insert(ammo_type, count);
+                }
+                "equipped_weapon" => {
+                    if out.equipped_weapon_ids.len() >= MAX_CARRYOVER_EQUIPPED_WEAPONS {
+                        return None;
+                    }
+                    out.equipped_weapon_ids.push(unescape_carryover_value(val)?);
+                }
+                "backpack_item" => {
+                    if out.backpack_item_ids.len() >= MAX_CARRYOVER_LIST_ITEMS {
+                        return None;
+                    }
+                    out.backpack_item_ids.push(unescape_carryover_value(val)?);
+                }
+                "completed_mission" => {
+                    if out.completed_missions.len() >= MAX_CARRYOVER_LIST_ITEMS {
+                        return None;
+                    }
+                    out.completed_missions.push(unescape_carryover_value(val)?);
+                }
+                "story_flag" => {
+                    if out.story_flags.len() >= MAX_CARRYOVER_LIST_ITEMS {
+                        return None;
+                    }
+                    out.story_flags.push(unescape_carryover_value(val)?);
+                }
+                "discovered_zone" => {
+                    if out.discovered_zones.len() >= MAX_CARRYOVER_LIST_ITEMS {
+                        return None;
+                    }
+                    out.discovered_zones.push(unescape_carryover_value(val)?);
+                }
+                _ => return None,
+            }
+        }
+
+        if !saw_header || !saw_class || !saw_level {
+            return None;
+        }
+        out.sanitize();
+        Some(out)
+    }
+}
+
+fn safe_vital_ratio(current: f32, max_val: f32) -> f32 {
+    if !current.is_finite() || !max_val.is_finite() || max_val <= 0.0 || current <= 0.0 {
+        return 0.0;
+    }
+    let ratio = current / max_val;
+    if ratio.is_finite() {
+        ratio.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn sanitize_carryover_token(raw: &str, max_bytes: usize) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    trimmed[..end].trim_end().to_string()
+}
+
+fn dedup_sorted_tokens(items: &[String], cap: usize) -> Vec<String> {
+    let mut set: DetSet<String> = DetSet::new();
+    for item in items {
+        let clean = sanitize_carryover_token(item, MAX_CARRYOVER_TOKEN_BYTES);
+        if !clean.is_empty() {
+            set.insert(clean);
+        }
+    }
+    set.into_iter().take(cap).collect()
+}
+
+fn escape_carryover_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '|' => out.push_str("\\p"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn unescape_carryover_value(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next()? {
+                '\\' => out.push('\\'),
+                'p' => out.push('|'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                _ => return None,
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Some(out)
+}
+
+fn split_unescaped_pipe(raw: &str) -> Option<(&str, &str)> {
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'|' {
+            return Some((raw.get(..i)?, raw.get(i + 1..)?));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn parse_finite_f32(raw: &str) -> Option<f32> {
+    let v = raw.parse::<f32>().ok()?;
+    v.is_finite().then_some(v)
+}
+
+fn push_kv_escaped(out: &mut String, key: &str, value: &str) {
+    out.push_str(key);
+    out.push('=');
+    out.push_str(&escape_carryover_value(value));
+    out.push('\n');
+}
+
+fn push_kv_plain<T: fmt::Display>(out: &mut String, key: &str, value: T) {
+    out.push_str(key);
+    out.push('=');
+    out.push_str(&value.to_string());
+    out.push('\n');
+}
+
 // ------------------------------------------------------------------------------------------------ unit tests
 
 #[cfg(test)]
@@ -7728,5 +9394,700 @@ mod tests {
             sanctuary_ok,
             "Sanctuary_P must load and settle onto a walkable surface"
         );
+    }
+
+    // -------------------------------------------------------------------------------------------- lane STORY-B3: physical level travel portals & campaign carryover unit tests
+
+    fn make_synthetic_level_travel_package() -> Vec<u8> {
+        use ow_package::testkit::{Export, PackageBuilder};
+
+        fn vec3_bytes(x: f32, y: f32, z: f32) -> [u8; 12] {
+            let mut buf = [0u8; 12];
+            buf[0..4].copy_from_slice(&x.to_le_bytes());
+            buf[4..8].copy_from_slice(&y.to_le_bytes());
+            buf[8..12].copy_from_slice(&z.to_le_bytes());
+            buf
+        }
+
+        let mut b = PackageBuilder::new_empty();
+        let pkg_core = b.add_import("Core", "Package", 0, "Core");
+        let pkg_engine = b.add_import("Core", "Package", 0, "Engine");
+        let pkg_willow = b.add_import("Core", "Package", 0, "WillowGame");
+        let pkg_lt_defs = b.add_import("Core", "Package", 0, "SynthLevelTravel");
+        let _cls_pkg = b.add_import("Core", "Class", pkg_core, "Package");
+        let cls_world = b.add_import("Core", "Class", pkg_engine, "World");
+        let cls_level = b.add_import("Core", "Class", pkg_engine, "Level");
+        let cls_lt_station = b.add_import("Core", "Class", pkg_willow, "LevelTravelStation");
+        let cls_lt_trigger = b.add_import("Core", "Class", pkg_willow, "LevelTravelTrigger");
+        let cls_lt_def = b.add_import("Core", "Class", pkg_willow, "LevelTravelStationDefinition");
+
+        let def_glacial_to_shelf = b.add_import(
+            "WillowGame",
+            "LevelTravelStationDefinition",
+            pkg_lt_defs,
+            "GlacialToSouthernShelf",
+        );
+
+        let world_exp = b.add_export(cls_world, "TheWorld", vec![0u8; 4]);
+        let mut level_e = Export::new(cls_level, "PersistentLevel", vec![0u8; 4]);
+        level_e.outer = world_exp;
+        let level_exp = b.add_export_with(level_e);
+
+        // 1. Valid placed LevelTravelStation with TravelDefinition (`GlacialToSouthernShelf`).
+        let mut p1 = vec![0u8; 4];
+        p1.extend_from_slice(&b.struct_tag("Location", "Vector", &vec3_bytes(1250.0, -400.0, 96.0)));
+        p1.extend_from_slice(&b.object_tag("TravelDefinition", def_glacial_to_shelf));
+        p1.extend_from_slice(&b.float_tag("StationTouchRadius", 310.0));
+        p1.extend_from_slice(&b.bool_tag("bInteractRequired", true));
+        p1.extend_from_slice(&b.none());
+        let mut e1 = Export::new(cls_lt_station, "LevelTravelStation_0", p1);
+        e1.outer = level_exp;
+        b.add_export_with(e1);
+
+        // 2. Valid placed LevelTravelTrigger (walk-in, explicit DestinationMap + DestinationSpawnTag).
+        let mut p2 = vec![0u8; 4];
+        p2.extend_from_slice(&b.struct_tag("Location", "Vector", &vec3_bytes(-900.0, 320.0, 64.0)));
+        p2.extend_from_slice(&b.str_tag("DestinationMap", "Ice_P"));
+        p2.extend_from_slice(&b.str_tag("DestinationSpawnTag", "IceFromSynthDock"));
+        p2.extend_from_slice(&b.str_tag("PortalLabel", "Board Ship to Three Horns Divide"));
+        p2.extend_from_slice(&b.float_tag("TriggerRadius", 260.0));
+        p2.extend_from_slice(&b.bool_tag("bInteractRequired", false));
+        p2.extend_from_slice(&b.none());
+        let mut e2 = Export::new(cls_lt_trigger, "LevelTravelTrigger_0", p2);
+        e2.outer = level_exp;
+        b.add_export_with(e2);
+
+        // 3. Default__ template export must be skipped cleanly.
+        let mut p3 = vec![0u8; 4];
+        p3.extend_from_slice(&b.struct_tag("Location", "Vector", &vec3_bytes(0.0, 0.0, 0.0)));
+        p3.extend_from_slice(&b.str_tag("DestinationMap", "Sanctuary_P"));
+        p3.extend_from_slice(&b.none());
+        let mut e3 = Export::new(cls_lt_station, "Default__LevelTravelStation", p3);
+        e3.outer = level_exp;
+        b.add_export_with(e3);
+
+        // 4. Unsafe path-traversal DestinationMap must be rejected cleanly.
+        let mut p4 = vec![0u8; 4];
+        p4.extend_from_slice(&b.struct_tag("Location", "Vector", &vec3_bytes(400.0, 400.0, 50.0)));
+        p4.extend_from_slice(&b.str_tag("DestinationMap", "../EvilMap_P"));
+        p4.extend_from_slice(&b.none());
+        let mut e4 = Export::new(cls_lt_station, "LevelTravelStation_Bad", p4);
+        e4.outer = level_exp;
+        b.add_export_with(e4);
+
+        // Unused import reference kept for clarity of synthetic schema.
+        let _ = cls_lt_def;
+
+        b.build()
+    }
+
+    #[test]
+    fn level_travel_portals_early_game_routes_and_story_locks_unlock_cleanly() {
+        // Alias normalization: GlacialIntro_P and Glacial_P produce the same Windshear Waste portal.
+        let glacial_intro = early_game_level_portals_for_map("GlacialIntro_P");
+        let glacial = early_game_level_portals_for_map("glacial_p.upk");
+        assert_eq!(glacial_intro, glacial);
+        assert_eq!(glacial.len(), 1);
+        assert_eq!(glacial[0].destination_map, "SouthernShelf_P");
+        assert_eq!(
+            glacial[0].locked_by_story_flag.as_deref(),
+            Some(STORY_FLAG_KNUCKLE_DRAGGER_DEFEATED)
+        );
+
+        let shelf = early_game_level_portals_for_map("SouthernShelf_P");
+        assert!(shelf.iter().any(|p| p.destination_map == "Glacial_P" && p.locked_by_story_flag.is_none()));
+        assert!(shelf.iter().any(|p| {
+            p.destination_map == "Ice_P"
+                && p.locked_by_story_flag.as_deref() == Some(STORY_FLAG_CAPTAIN_FLYNT_DEFEATED)
+        }));
+        assert!(shelf.iter().any(|p| p.destination_map == "Frost_P"));
+
+        let ice = early_game_level_portals_for_map("Ice_P");
+        assert!(ice.iter().any(|p| {
+            p.destination_map == "Sanctuary_P"
+                && p.locked_by_story_flag.as_deref()
+                    == Some(STORY_FLAG_SANCTUARY_POWER_CORE_INSTALLED)
+        }));
+        assert!(ice.iter().any(|p| p.destination_map == "SouthernShelf_P"));
+
+        let sanctuary = early_game_level_portals_for_map("Sanctuary_P");
+        assert!(sanctuary.iter().any(|p| p.destination_map == "Ice_P" && p.locked_by_story_flag.is_none()));
+
+        assert!(early_game_level_portals_for_map("UnknownSynthMap_P").is_empty());
+
+        // Interactive lock -> unlock -> trigger flow on Windshear Waste exit gate.
+        let mut set = LevelTravelPortalSet::for_map_builtin("Glacial_P");
+        let gate_pos = set.portals()[0].position;
+        let far_pos = [gate_pos[0] - 2000.0, gate_pos[1], gate_pos[2]];
+
+        // Far away: no prompt, no request.
+        let empty_flags: &[&str] = &[];
+        let far = set.update(far_pos, true, empty_flags);
+        assert_eq!(far, LevelTravelTrigger::empty());
+
+        // Inside range but missing Knuckle Dragger story flag -> LOCKED prompt & refusal even with [E].
+        let locked = set.update(gate_pos, true, empty_flags);
+        assert!(locked.locked);
+        assert!(!locked.debounced);
+        assert_eq!(locked.prompt.as_deref(), Some("LOCKED: Defeat Knuckle Dragger"));
+        assert!(locked.request.is_none());
+
+        // Once Knuckle Dragger flag is present, prompt switches to `[E] Travel to Southern Shelf`.
+        let flags = vec![STORY_FLAG_KNUCKLE_DRAGGER_DEFEATED.to_string()];
+        let ready = set.update(gate_pos, false, &flags);
+        assert!(!ready.locked);
+        assert!(!ready.debounced);
+        assert_eq!(ready.prompt.as_deref(), Some("[E] Travel to Southern Shelf"));
+        assert!(ready.request.is_none());
+
+        // Pressing [E] emits the exact LevelTravelRequest.
+        let triggered = set.update(gate_pos, true, &flags);
+        assert!(!triggered.locked);
+        assert!(!triggered.debounced);
+        assert_eq!(triggered.prompt.as_deref(), Some("[E] Travel to Southern Shelf"));
+        let req = triggered
+            .request
+            .expect("unlocked portal must emit LevelTravelRequest on [E]");
+        assert_eq!(req.destination_map, "SouthernShelf_P");
+        assert_eq!(req.destination_spawn_tag, "SouthernShelfFromGlacial");
+        assert_eq!(req.portal_id, "glacial_to_southern_shelf");
+        assert_eq!(req.portal_label, "Travel to Southern Shelf");
+
+        // Immediate repeat [E] press on the next frame is debounced so it never double-triggers.
+        let repeat = set.update(gate_pos, true, &flags);
+        assert!(repeat.debounced);
+        assert!(repeat.request.is_none());
+    }
+
+    #[test]
+    fn level_travel_portal_arrival_debounce_and_walkin_latch_prevent_bounce_back() {
+        let interact_portal = LevelTravelPortal::new(
+            "gate_interact",
+            "Travel to Windshear Waste",
+            "SouthernShelf_P",
+            "Glacial_P",
+            "GlacialFromSouthernShelf",
+            [100.0, 0.0, 0.0],
+            200.0,
+            true,
+            None,
+        );
+        let walkin_portal = LevelTravelPortal::new(
+            "gate_walkin",
+            "Enter Three Horns Divide",
+            "SouthernShelf_P",
+            "Ice_P",
+            "IceFromSouthernShelf",
+            [2000.0, 0.0, 0.0],
+            200.0,
+            false,
+            None,
+        );
+
+        let mut set = LevelTravelPortalSet::new(vec![interact_portal, walkin_portal]);
+        let no_flags: &[&str] = &[];
+
+        // 1. Arrive inside the walk-in portal with 2.0s arrival debounce.
+        set.mark_arrived_at([2000.0, 0.0, 0.0], 2.0);
+        assert_eq!(set.cooldown_remaining_s(), 2.0);
+
+        // Non-finite and negative dt_s ticks must be ignored cleanly.
+        for bad_dt in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -1.0] {
+            set.tick(bad_dt);
+            assert_eq!(set.cooldown_remaining_s(), 2.0);
+        }
+
+        // During cooldown while standing inside the walk-in arrival portal, it may not fire.
+        let blocked_walkin = set.update([2000.0, 0.0, 0.0], false, no_flags);
+        assert!(blocked_walkin.debounced);
+        assert!(blocked_walkin.request.is_none());
+
+        // Advance past cooldown while still standing inside the walk-in spawn zone:
+        // spatial arrival latch STILL prevents automatic bounce-back until the player exits.
+        set.tick(2.5);
+        assert_eq!(set.cooldown_remaining_s(), 0.0);
+        let still_latched = set.update([2000.0, 0.0, 0.0], false, no_flags);
+        assert!(still_latched.debounced);
+        assert!(still_latched.request.is_none());
+
+        // Step well outside walk-in radius (beyond 200 * 1.15 = 230 uu) -> latch releases.
+        let outside = set.update([2400.0, 0.0, 0.0], false, no_flags);
+        assert_eq!(outside, LevelTravelTrigger::empty());
+
+        // Walk back into walk-in portal -> triggers cleanly without needing [E].
+        let entered = set.update([2050.0, 0.0, 0.0], false, no_flags);
+        assert!(!entered.debounced);
+        let req = entered
+            .request
+            .expect("walk-in portal must trigger once player exits and re-enters after debounce");
+        assert_eq!(req.destination_map, "Ice_P");
+        assert_eq!(req.portal_id, "gate_walkin");
+
+        // While post-trigger cooldown is active, interact portal at [100, 0, 0] is debounced too.
+        let blocked_interact = set.update([100.0, 0.0, 0.0], true, no_flags);
+        assert!(blocked_interact.debounced);
+        assert!(blocked_interact.request.is_none());
+
+        // After trigger cooldown expires, interact portal at [100, 0, 0] triggers on [E].
+        set.tick(2.0);
+        let fired_interact = set.update([100.0, 0.0, 0.0], true, no_flags);
+        let req2 = fired_interact
+            .request
+            .expect("interact portal must fire on [E] after cooldown expires");
+        assert_eq!(req2.destination_map, "Glacial_P");
+        assert_eq!(req2.portal_id, "gate_interact");
+    }
+
+    #[test]
+    fn level_travel_portal_nan_inf_player_position_and_invalid_portals_handled_safely() {
+        let valid = LevelTravelPortal::new(
+            "valid_gate",
+            "Travel to Sanctuary",
+            "Ice_P",
+            "Sanctuary_P",
+            "SanctuaryFromIce",
+            [500.0, 500.0, 0.0],
+            250.0,
+            false,
+            None,
+        );
+        let nan_pos = LevelTravelPortal::new(
+            "bad_nan",
+            "Bad NaN",
+            "Ice_P",
+            "Sanctuary_P",
+            "Bad",
+            [f32::NAN, 0.0, 0.0],
+            250.0,
+            false,
+            None,
+        );
+        let zero_rad = LevelTravelPortal::new(
+            "bad_radius",
+            "Bad Radius",
+            "Ice_P",
+            "Sanctuary_P",
+            "Bad",
+            [0.0, 0.0, 0.0],
+            0.0,
+            false,
+            None,
+        );
+        let traversal = LevelTravelPortal::new(
+            "bad_dest",
+            "Bad Dest",
+            "Ice_P",
+            "../Evil_P",
+            "Bad",
+            [0.0, 0.0, 0.0],
+            250.0,
+            false,
+            None,
+        );
+
+        let mut set = LevelTravelPortalSet::new(vec![valid, nan_pos, zero_rad, traversal]);
+        assert_eq!(set.portals().len(), 1, "only valid portal may be retained");
+        assert_eq!(set.portals()[0].id, "valid_gate");
+
+        let no_flags: &[&str] = &[];
+        for bad_pos in [
+            [f32::NAN, 500.0, 0.0],
+            [500.0, f32::INFINITY, 0.0],
+            [500.0, 500.0, f32::NEG_INFINITY],
+            [f32::NAN, f32::NAN, f32::NAN],
+        ] {
+            let res = set.update(bad_pos, true, no_flags);
+            assert_eq!(res, LevelTravelTrigger::empty(), "bad pos {bad_pos:?} must be ignored");
+            assert!(set.portals()[0].distance_to(bad_pos).is_none());
+        }
+    }
+
+    #[test]
+    fn extract_level_travel_portals_from_synthetic_package_and_builtin_fallback() {
+        let bytes = make_synthetic_level_travel_package();
+        let pkg = Package::from_decoded(PathBuf::new(), "Glacial_P".to_string(), bytes)
+            .expect("synthetic level-travel package must parse");
+
+        let portals = extract_level_travel_portals_from_package(&pkg, "Glacial_P");
+        assert_eq!(
+            portals.len(),
+            2,
+            "Default__ template and ../EvilMap_P traversal must be skipped: {portals:?}"
+        );
+
+        let station = portals
+            .iter()
+            .find(|p| p.destination_map == "SouthernShelf_P")
+            .expect("LevelTravelStation_0 must decode to SouthernShelf_P");
+        assert!(station.from_cooked_package);
+        assert_eq!(station.position, [1250.0, -400.0, 96.0]);
+        assert_eq!(station.trigger_radius_uu, 310.0);
+        assert!(station.interact_required);
+        assert_eq!(station.destination_spawn_tag, "GlacialToSouthernShelf");
+        assert_eq!(
+            station.source_export_path.as_deref(),
+            Some("TheWorld.PersistentLevel.LevelTravelStation_0")
+        );
+
+        let trigger = portals
+            .iter()
+            .find(|p| p.destination_map == "Ice_P")
+            .expect("LevelTravelTrigger_0 must decode to Ice_P");
+        assert!(trigger.from_cooked_package);
+        assert_eq!(trigger.position, [-900.0, 320.0, 64.0]);
+        assert_eq!(trigger.trigger_radius_uu, 260.0);
+        assert!(!trigger.interact_required);
+        assert_eq!(trigger.destination_spawn_tag, "IceFromSynthDock");
+        assert_eq!(trigger.label, "Board Ship to Three Horns Divide");
+
+        // `from_package_or_builtin` inherits early-game story-lock metadata for matching cooked routes.
+        let mut set = LevelTravelPortalSet::from_package_or_builtin(Some(&pkg), "Glacial_P");
+        let cooked_shelf_gate = set
+            .portals()
+            .iter()
+            .find(|p| p.destination_map == "SouthernShelf_P")
+            .expect("cooked SouthernShelf_P portal must remain present");
+        assert_eq!(
+            cooked_shelf_gate.locked_by_story_flag.as_deref(),
+            Some(STORY_FLAG_KNUCKLE_DRAGGER_DEFEATED)
+        );
+        let locked_res = set.update([1250.0, -400.0, 96.0], true, &[] as &[&str]);
+        assert!(locked_res.locked);
+        assert_eq!(locked_res.prompt.as_deref(), Some("LOCKED: Defeat Knuckle Dragger"));
+
+        // `from_package_or_builtin(None, ...)` cleanly falls back to built-in portals.
+        let fallback = LevelTravelPortalSet::from_package_or_builtin(None, "Sanctuary_P");
+        assert_eq!(fallback.portals().len(), 1);
+        assert!(!fallback.portals()[0].from_cooked_package);
+        assert_eq!(fallback.portals()[0].destination_map, "Ice_P");
+
+        // Destination inference handles BL2 internal `Waterfront` alias and trailing numeric suffixes.
+        assert_eq!(
+            infer_portal_destination_map(None, None, Some("GD_LevelTravel.GlacialToWaterfront"), "LT_0", "Glacial_P")
+                .as_deref(),
+            Some("SouthernShelf_P")
+        );
+        assert_eq!(
+            infer_portal_destination_map(None, None, Some("GD_LevelTravel.IceToFrost2"), "LT_1", "Ice_P")
+                .as_deref(),
+            Some("Frost_P")
+        );
+    }
+
+    #[test]
+    fn campaign_travel_carryover_kv_round_trip_preserves_all_fields() {
+        let mut ammo = DetMap::new();
+        ammo.insert("Pistol".to_string(), 144);
+        ammo.insert("SMG".to_string(), 320);
+        ammo.insert("Shotgun".to_string(), 48);
+
+        let mut bundle = CampaignTravelCarryover {
+            vault_hunter_class: "Siren".to_string(),
+            player_name: "Maya | Siren \\ One".to_string(),
+            level: 9,
+            xp: 18_450,
+            skill_points: 2,
+            allocated_skill_ranks: vec![
+                ("Wreck".to_string(), 3),
+                ("Accelerate".to_string(), 5),
+            ],
+            health: 245.5,
+            max_health: 310.25,
+            shield: 120.75,
+            max_shield: 190.5,
+            money: 4_820,
+            eridium: 14,
+            grenades: 4,
+            max_grenades: 6,
+            ammo_reserves: ammo,
+            equipped_weapon_slot: 1,
+            equipped_weapon_ids: vec![
+                "wpn_synth_pistol_01".to_string(),
+                "wpn_synth_smg_02".to_string(),
+                "wpn_synth_shotgun_03".to_string(),
+            ],
+            backpack_item_ids: vec![
+                "item_synth_mod_a".to_string(),
+                "item_synth_shield_b".to_string(),
+                "item_synth_mod_a".to_string(),
+            ],
+            active_mission_id: Some("M_BestMinionEver".to_string()),
+            completed_missions: vec![
+                "M_CleaningUpTheBerg".to_string(),
+                "M_MyFirstGun".to_string(),
+            ],
+            story_flags: vec![
+                STORY_FLAG_KNUCKLE_DRAGGER_DEFEATED.to_string(),
+                STORY_FLAG_CAPTAIN_FLYNT_DEFEATED.to_string(),
+            ],
+            discovered_zones: vec![
+                "Glacial_P".to_string(),
+                "SouthernShelf_P".to_string(),
+                "Ice_P".to_string(),
+            ],
+            target_spawn_tag: Some("IceFromSouthernShelf".to_string()),
+        };
+
+        let encoded_a = bundle.encode_kv_text();
+        let encoded_b = bundle.encode_kv_text();
+        assert_eq!(encoded_a, encoded_b, "KV encoding must be 100% deterministic");
+        assert!(encoded_a.starts_with("ow_carryover_v1\n"));
+
+        let decoded = CampaignTravelCarryover::decode_kv_text(&encoded_a)
+            .expect("encoded carryover bundle must decode cleanly");
+
+        // `encode_kv_text` encodes a sanitized copy (sorted skills, missions, flags, zones).
+        bundle.sanitize();
+        assert_eq!(decoded, bundle);
+        assert_eq!(decoded.player_name, "Maya | Siren \\ One");
+        assert_eq!(decoded.backpack_item_ids.len(), 3, "backpack duplicates must be preserved");
+        assert!(decoded.has_story_flag(STORY_FLAG_KNUCKLE_DRAGGER_DEFEATED));
+        assert!(decoded.has_story_flag(STORY_FLAG_CAPTAIN_FLYNT_DEFEATED));
+        assert!(!decoded.has_story_flag(STORY_FLAG_SANCTUARY_POWER_CORE_INSTALLED));
+    }
+
+    #[test]
+    fn campaign_travel_carryover_sanitize_and_decode_reject_nan_inf_and_malformed_inputs() {
+        let mut dirty = CampaignTravelCarryover {
+            vault_hunter_class: "  \n\t ".to_string(),
+            player_name: "\x07  Maya\r\n  ".to_string(),
+            level: 0,
+            xp: 500,
+            skill_points: 1,
+            allocated_skill_ranks: vec![
+                ("Wreck".to_string(), 2),
+                ("Wreck".to_string(), 4),
+                ("ZeroSkill".to_string(), 0),
+                ("Accelerate".to_string(), 5),
+                ("   ".to_string(), 3),
+            ],
+            health: f32::NAN,
+            max_health: f32::INFINITY,
+            shield: -50.0,
+            max_shield: f32::NEG_INFINITY,
+            money: 100,
+            eridium: 5,
+            grenades: 99,
+            max_grenades: 4,
+            ammo_reserves: DetMap::new(),
+            equipped_weapon_slot: 9,
+            equipped_weapon_ids: vec![
+                "wpn_1".to_string(),
+                "wpn_2".to_string(),
+                "wpn_3".to_string(),
+                "wpn_4".to_string(),
+                "wpn_5_overflow".to_string(),
+            ],
+            backpack_item_ids: vec!["  ".to_string(), "item_a".to_string()],
+            active_mission_id: Some("   \t ".to_string()),
+            completed_missions: vec![
+                "M_B".to_string(),
+                "M_A".to_string(),
+                "M_B".to_string(),
+                "".to_string(),
+            ],
+            story_flags: vec![
+                "flag_z".to_string(),
+                "flag_a".to_string(),
+                "flag_z".to_string(),
+            ],
+            discovered_zones: vec![
+                "SouthernShelf_P".to_string(),
+                "Glacial_P".to_string(),
+                "Glacial_P".to_string(),
+            ],
+            target_spawn_tag: Some("  SpawnTag_1\n".to_string()),
+        };
+
+        dirty.sanitize();
+
+        assert_eq!(dirty.vault_hunter_class, "Siren");
+        assert_eq!(dirty.player_name, "Maya");
+        assert_eq!(dirty.level, 1);
+        assert_eq!(dirty.max_health, DEFAULT_CARRYOVER_MAX_HEALTH);
+        assert_eq!(dirty.health, 0.0);
+        assert_eq!(dirty.max_shield, 0.0);
+        assert_eq!(dirty.shield, 0.0);
+        assert_eq!(dirty.health_ratio(), 0.0);
+        assert_eq!(dirty.shield_ratio(), 0.0);
+        assert_eq!(dirty.grenades, 4);
+        assert_eq!(dirty.max_grenades, 4);
+        assert_eq!(dirty.equipped_weapon_ids.len(), 4);
+        assert_eq!(dirty.equipped_weapon_slot, 3);
+        assert_eq!(dirty.backpack_item_ids, vec!["item_a".to_string()]);
+        assert_eq!(dirty.active_mission_id, None);
+        assert_eq!(dirty.target_spawn_tag.as_deref(), Some("SpawnTag_1"));
+        assert_eq!(
+            dirty.allocated_skill_ranks,
+            vec![("Accelerate".to_string(), 5), ("Wreck".to_string(), 4)]
+        );
+        assert_eq!(dirty.completed_missions, vec!["M_A".to_string(), "M_B".to_string()]);
+        assert_eq!(dirty.story_flags, vec!["flag_a".to_string(), "flag_z".to_string()]);
+        assert_eq!(
+            dirty.discovered_zones,
+            vec!["Glacial_P".to_string(), "SouthernShelf_P".to_string()]
+        );
+
+        // Over-max health/shield & high level clamp cleanly.
+        dirty.level = 999;
+        dirty.max_health = 200.0;
+        dirty.health = 500.0;
+        dirty.max_shield = 150.0;
+        dirty.shield = 999.0;
+        dirty.sanitize();
+        assert_eq!(dirty.level, MAX_CARRYOVER_LEVEL);
+        assert_eq!(dirty.health, 200.0);
+        assert_eq!(dirty.shield, 150.0);
+        assert_eq!(dirty.health_ratio(), 1.0);
+        assert_eq!(dirty.shield_ratio(), 1.0);
+
+        // Malformed / adversarial KV text inputs must return None cleanly.
+        let malformed_cases = [
+            "",
+            "not_a_carryover_header\nvault_hunter_class=Siren\nlevel=1\n",
+            "ow_carryover_v1\n",
+            "ow_carryover_v1\nvault_hunter_class=Siren\nlevel=1\nunknown_key=123\n",
+            "ow_carryover_v1\nvault_hunter_class=Siren\nlevel=1\nline_without_equals\n",
+            "ow_carryover_v1\nvault_hunter_class=Siren\nlevel=1\nhealth=NaN\n",
+            "ow_carryover_v1\nvault_hunter_class=Siren\nlevel=1\nmax_health=inf\n",
+            "ow_carryover_v1\nvault_hunter_class=Siren\nlevel=1\nshield=-inf\n",
+            "ow_carryover_v1\nvault_hunter_class=Siren\nlevel=not_an_int\n",
+            "ow_carryover_v1\nvault_hunter_class=Siren\nlevel=1\nplayer_name=bad\\xescape\n",
+            "ow_carryover_v1\nvault_hunter_class=Siren\nlevel=1\nplayer_name=trailing\\\n",
+            "ow_carryover_v1\nvault_hunter_class=Siren\nlevel=1\nskill=NoPipeSeparator\n",
+            "ow_carryover_v1\nvault_hunter_class=Siren\0\nlevel=1\n",
+        ];
+        for bad in malformed_cases {
+            assert!(
+                CampaignTravelCarryover::decode_kv_text(bad).is_none(),
+                "decode_kv_text must reject malformed input: {bad:?}"
+            );
+        }
+
+        // Canonical `-0.0` vital sanitization + `=` inside values round-trip cleanly.
+        let mut neg_zero = CampaignTravelCarryover::default();
+        neg_zero.player_name = "Maya = Siren".to_string();
+        neg_zero.health = -0.0;
+        neg_zero.shield = -0.0;
+        neg_zero.max_shield = -0.0;
+        let encoded_nz = neg_zero.encode_kv_text();
+        assert!(!encoded_nz.contains("=-0"), "negative zero must be canonicalized: {encoded_nz}");
+        let decoded_nz = CampaignTravelCarryover::decode_kv_text(&encoded_nz).expect("decode = in value");
+        assert_eq!(decoded_nz.player_name, "Maya = Siren");
+        assert_eq!(decoded_nz.health.to_bits(), 0.0f32.to_bits());
+
+        // Unsafe explicit DestinationMap must be rejected (not fall through) and self-loops filtered.
+        assert_eq!(
+            infer_portal_destination_map(
+                Some("../EvilMap_P"),
+                Some("GlacialToWaterfront"),
+                Some("GlacialToWaterfront"),
+                "GlacialToWaterfront",
+                "Glacial_P",
+            ),
+            None
+        );
+        assert_eq!(
+            infer_portal_destination_map(
+                None,
+                Some("IceToSanctuary"),
+                Some("SanctuaryToIce"),
+                "SanctuaryToIce",
+                "Sanctuary_P",
+            ),
+            Some("Ice_P".to_string())
+        );
+
+        // Duplicate walk-in portal IDs must not clear arrival suppression on distant sibling portal.
+        let dup_a = LevelTravelPortal::new(
+            "dup_gate",
+            "A",
+            "Glacial_P",
+            "SouthernShelf_P",
+            "spawn_a",
+            [0.0, 0.0, 0.0],
+            200.0,
+            false,
+            None,
+        );
+        let dup_b = LevelTravelPortal::new(
+            "dup_gate",
+            "B",
+            "Glacial_P",
+            "Ice_P",
+            "spawn_b",
+            [5000.0, 0.0, 0.0],
+            200.0,
+            false,
+            None,
+        );
+        let mut dup_set = LevelTravelPortalSet::new(vec![dup_a, dup_b]);
+        dup_set.mark_arrived_at([0.0, 0.0, 0.0], 0.0);
+        let t_dup = dup_set.update([0.0, 0.0, 0.0], false, std::iter::empty::<&str>());
+        assert!(t_dup.request.is_none() && t_dup.debounced, "duplicate portal ID must keep arrival latch");
+
+        // Oversized input (> 128 KiB) and excessive line count (> 2048 lines) must be rejected.
+        let huge_payload = format!(
+            "ow_carryover_v1\nvault_hunter_class=Siren\nlevel=1\nplayer_name={}\n",
+            "A".repeat(MAX_CARRYOVER_TEXT_BYTES + 16)
+        );
+        assert!(CampaignTravelCarryover::decode_kv_text(&huge_payload).is_none());
+
+        let mut too_many_lines = String::from("ow_carryover_v1\nvault_hunter_class=Siren\nlevel=1\n");
+        for i in 0..=MAX_CARRYOVER_TEXT_LINES {
+            too_many_lines.push_str(&format!("story_flag=f_{i}\n"));
+        }
+        assert!(CampaignTravelCarryover::decode_kv_text(&too_many_lines).is_none());
+    }
+
+    #[test]
+    #[ignore = "requires local Borderlands 2 installation"]
+    fn real_install_inspects_early_game_level_travel_stations() {
+        let Some(cooked) = std::env::var_os("OPENWILLOW_BL2")
+            .or_else(|| std::env::var_os("OW_BL2_ROOT"))
+            .map(|r| PathBuf::from(r).join("WillowGame").join("CookedPCConsole"))
+            .filter(|p| p.is_dir())
+            .or_else(|| {
+                [
+                    PathBuf::from(
+                        r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2\WillowGame\CookedPCConsole",
+                    ),
+                    PathBuf::from(
+                        r"D:\SteamLibrary\steamapps\common\Borderlands 2\WillowGame\CookedPCConsole",
+                    ),
+                ]
+                .into_iter()
+                .find(|p| p.is_dir())
+            })
+        else {
+            println!("skipping real_install_inspects_early_game_level_travel_stations: BL2 not installed");
+            return;
+        };
+
+        for map_stem in ["Glacial_P", "SouthernShelf_P", "Ice_P", "Sanctuary_P"] {
+            let upk_path = cooked.join(format!("{map_stem}.upk"));
+            if !upk_path.is_file() {
+                continue;
+            }
+            let pkg = Package::load(&upk_path)
+                .unwrap_or_else(|e| panic!("failed to load {map_stem}.upk: {e}"));
+            let extracted = extract_level_travel_portals_from_package(&pkg, map_stem);
+            let set = LevelTravelPortalSet::from_package_or_builtin(Some(&pkg), map_stem);
+            println!(
+                "{map_stem}: extracted={} cooked level-travel portals, active_set={}",
+                extracted.len(),
+                set.portals().len()
+            );
+            for p in set.portals() {
+                println!(
+                    "  id={} dest={} tag={} cooked={} lock={:?}",
+                    p.id, p.destination_map, p.destination_spawn_tag, p.from_cooked_package, p.locked_by_story_flag
+                );
+            }
+            assert!(
+                !set.portals().is_empty(),
+                "{map_stem} must have at least one active portal (cooked or built-in)"
+            );
+        }
     }
 }
