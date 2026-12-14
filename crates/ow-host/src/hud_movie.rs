@@ -1810,6 +1810,7 @@ pub struct Bl2HudDriver {
     booted: bool,
     layout_3d_applied: bool,
     apply_3d_turn: bool,
+    use_gpu_hud_warp: bool,
     post_boot_seconds: f32,
     p1_keys: BTreeSet<String>,
     last: AppliedHudCache,
@@ -1831,6 +1832,7 @@ impl Bl2HudDriver {
             booted: false,
             layout_3d_applied: false,
             apply_3d_turn: true,
+            use_gpu_hud_warp: false,
             post_boot_seconds: 0.0,
             p1_keys: BTreeSet::new(),
             last: AppliedHudCache::default(),
@@ -1863,6 +1865,25 @@ impl Bl2HudDriver {
     /// Enables or disables the 2D 3D-cluster-turn approximation (`true` by default).
     pub fn set_apply_3d_turn(&mut self, enabled: bool) {
         self.apply_3d_turn = enabled;
+    }
+
+    /// Enables or disables GPU perspective-warp mode ([`crate::ui::Hud3dWarp`]; default `false`
+    /// so headless and legacy 2D affine callers keep exact backwards compatibility; lane
+    /// UI-PARITY-WIRE, AI-assisted (Antigravity / Gemini 4 Neon)).
+    ///
+    /// When enabled, [`Self::apply_hud_3d_turn`] follows `tools/hud_overlay/hud_warp.js`'s
+    /// flat-canvas contract: it scales `p1` by [`HUD_3D_SCALE`] (`1.095`, **UNVERIFIED**) about
+    /// `(HUD_STAGE_CX, HUD_STAGE_CY)` and skips the 2D affine `project_turned_clip` shrink/reposition
+    /// on individual turned child clips, letting the GPU homography shader perform the true 3D
+    /// `_yrotation` warp without double-transforming the HUD.
+    pub fn set_gpu_hud_warp(&mut self, enabled: bool) {
+        self.use_gpu_hud_warp = enabled;
+    }
+
+    /// True when [`Self::apply_hud_3d_turn`] leaves turned child clips flat inside `p1` for GPU
+    /// perspective warping ([`crate::ui::Hud3dWarp`]).
+    pub fn gpu_hud_warp(&self) -> bool {
+        self.use_gpu_hud_warp
     }
 
     /// Cumulative count of AVM1 bridge calls issued by this driver (for diagnostics and diff-skip tests).
@@ -2968,8 +2989,15 @@ impl Bl2HudDriver {
         Ok(())
     }
 
-    /// Applies the Scaleform 3D cluster-turn 2D stand-in (`tools/hud_overlay/hud3d.js`, **UNVERIFIED**)
-    /// once after `p1` and `p1.character` have settled.
+    /// Applies the Scaleform 3D cluster-turn layout once after `p1` and `p1.character` have settled
+    /// (**UNVERIFIED** `HUD_3D_SCALE = 1.095` stand-in):
+    /// - When [`Self::gpu_hud_warp`] is `false` (default): applies `tools/hud_overlay/hud3d.js`'s
+    ///   2D affine stand-in to turned child clips (`_yrotation != 0`) and scales `p1` by
+    ///   [`HUD_3D_SCALE`] about `(HUD_STAGE_CX, HUD_STAGE_CY)`.
+    /// - When [`Self::gpu_hud_warp`] is `true`: follows `tools/hud_overlay/hud_warp.js`'s exact
+    ///   flat-canvas contract — scales ONLY `p1` by [`HUD_3D_SCALE`] about `(HUD_STAGE_CX, HUD_STAGE_CY)`
+    ///   and leaves turned child clips flat so `UiCompositor`'s GPU 3x3 homography shader performs
+    ///   the true 3D perspective warp without double-transforming the HUD.
     pub fn apply_hud_3d_turn(&mut self, player: &mut RuffleMoviePlayer) -> Result<Vec<String>, MovieError> {
         if !self.booted || self.layout_3d_applied {
             return Ok(Vec::new());
@@ -2983,60 +3011,62 @@ impl Bl2HudDriver {
         let p1y = HUD_STAGE_CY + (py - HUD_STAGE_CY) * HUD_3D_SCALE;
 
         let mut turned = Vec::new();
-        let keys: Vec<String> = self.p1_keys.iter().cloned().collect();
-        for name in keys {
-            // Skip `minimapEcho` because its getBounds includes parked library template icons far to
-            // the right (`tools/hud_overlay/minimap.js:184`).
-            if name == "minimapEcho" {
-                continue;
-            }
-            let clip = format!("p1.{name}");
-            let angle = self.get_number(player, &format!("{clip}._yrotation"))?;
-            if !angle.is_finite() || angle == 0.0 {
-                continue;
-            }
-            let rot = self.get_number(player, &format!("{clip}._rotation"))?;
-            if rot.is_finite() && rot != 0.0 {
-                continue;
-            }
-            let Some(bounds) = player.get_bounds(self.movie, &clip)? else {
-                continue;
-            };
-            self.avm_calls_total += 1;
-            let x = self.get_number(player, &format!("{clip}._x"))?;
-            let y = self.get_number(player, &format!("{clip}._y"))?;
-            let xs = self.get_number(player, &format!("{clip}._xscale"))? / 100.0;
-            let ys = self.get_number(player, &format!("{clip}._yscale"))? / 100.0;
-            if ![x, y, xs, ys].into_iter().all(f64::is_finite) {
-                continue;
-            }
+        if !self.use_gpu_hud_warp {
+            let keys: Vec<String> = self.p1_keys.iter().cloned().collect();
+            for name in keys {
+                // Skip `minimapEcho` because its getBounds includes parked library template icons far to
+                // the right (`tools/hud_overlay/minimap.js:184`).
+                if name == "minimapEcho" {
+                    continue;
+                }
+                let clip = format!("p1.{name}");
+                let angle = self.get_number(player, &format!("{clip}._yrotation"))?;
+                if !angle.is_finite() || angle == 0.0 {
+                    continue;
+                }
+                let rot = self.get_number(player, &format!("{clip}._rotation"))?;
+                if rot.is_finite() && rot != 0.0 {
+                    continue;
+                }
+                let Some(bounds) = player.get_bounds(self.movie, &clip)? else {
+                    continue;
+                };
+                self.avm_calls_total += 1;
+                let x = self.get_number(player, &format!("{clip}._x"))?;
+                let y = self.get_number(player, &format!("{clip}._y"))?;
+                let xs = self.get_number(player, &format!("{clip}._xscale"))? / 100.0;
+                let ys = self.get_number(player, &format!("{clip}._yscale"))? / 100.0;
+                if ![x, y, xs, ys].into_iter().all(f64::is_finite) {
+                    continue;
+                }
 
-            let proj = project_turned_clip(
-                angle,
-                px + x,
-                py + y,
-                xs * bounds.x_min,
-                xs * bounds.x_max,
-            );
-            if ![proj.x0, proj.y0, proj.sx, proj.sy].into_iter().all(f64::is_finite)
-                || proj.sx <= 0.0
-                || proj.sy <= 0.0
-            {
-                continue;
+                let proj = project_turned_clip(
+                    angle,
+                    px + x,
+                    py + y,
+                    xs * bounds.x_min,
+                    xs * bounds.x_max,
+                );
+                if ![proj.x0, proj.y0, proj.sx, proj.sy].into_iter().all(f64::is_finite)
+                    || proj.sx <= 0.0
+                    || proj.sy <= 0.0
+                {
+                    continue;
+                }
+                self.set_number(player, &format!("{clip}._x"), (proj.x0 - p1x) / HUD_3D_SCALE)?;
+                self.set_number(player, &format!("{clip}._y"), (proj.y0 - p1y) / HUD_3D_SCALE)?;
+                self.set_number(
+                    player,
+                    &format!("{clip}._xscale"),
+                    100.0 * xs * proj.sx / HUD_3D_SCALE,
+                )?;
+                self.set_number(
+                    player,
+                    &format!("{clip}._yscale"),
+                    100.0 * ys * proj.sy / HUD_3D_SCALE,
+                )?;
+                turned.push(name);
             }
-            self.set_number(player, &format!("{clip}._x"), (proj.x0 - p1x) / HUD_3D_SCALE)?;
-            self.set_number(player, &format!("{clip}._y"), (proj.y0 - p1y) / HUD_3D_SCALE)?;
-            self.set_number(
-                player,
-                &format!("{clip}._xscale"),
-                100.0 * xs * proj.sx / HUD_3D_SCALE,
-            )?;
-            self.set_number(
-                player,
-                &format!("{clip}._yscale"),
-                100.0 * ys * proj.sy / HUD_3D_SCALE,
-            )?;
-            turned.push(name);
         }
 
         self.set_number(player, "p1._x", p1x)?;
@@ -5125,5 +5155,201 @@ mod ui_parity_a_enemy_bar_tests {
             "unexpected wgpu errors: {:?}",
             errors.lock().unwrap()
         );
+    }
+
+    /// Builds a minimal synthetic 1-frame `p1` SWF with two turned child MovieClips (`p1.health` at
+    /// `_yrotation = +25` and `p1.bullets` at `_yrotation = -25`) carrying real vector fills so
+    /// `getBounds` is valid for testing [`Bl2HudDriver::apply_hud_3d_turn`] (AGENTS.md rule 9).
+    fn build_turned_p1_clusters_swf() -> Vec<u8> {
+        use ruffle_core::swf::{self, Compression, FileAttributes, Fixed8, Header, Rectangle, Tag, Twips};
+
+        const OP_END: u8 = 0x00;
+        const OP_POP: u8 = 0x17;
+        const OP_GET_VAR: u8 = 0x1C;
+        const OP_GET_MEMBER: u8 = 0x4E;
+        const OP_SET_MEMBER: u8 = 0x4F;
+        const OP_CALL_METHOD: u8 = 0x52;
+        const OP_PUSH: u8 = 0x96;
+
+        let push_str = |buf: &mut Vec<u8>, s: &str| {
+            let mut p = Vec::with_capacity(s.len() + 2);
+            p.push(0);
+            p.extend_from_slice(s.as_bytes());
+            p.push(0);
+            buf.push(OP_PUSH);
+            buf.extend_from_slice(&(p.len() as u16).to_le_bytes());
+            buf.extend_from_slice(&p);
+        };
+        let push_i32 = |buf: &mut Vec<u8>, v: i32| {
+            let mut p = [0u8; 5];
+            p[0] = 7;
+            p[1..5].copy_from_slice(&v.to_le_bytes());
+            buf.push(OP_PUSH);
+            buf.extend_from_slice(&5u16.to_le_bytes());
+            buf.extend_from_slice(&p);
+        };
+        let set_prop = |buf: &mut Vec<u8>, path: &[&str], prop: &str, val: i32| {
+            push_str(buf, "_root");
+            buf.push(OP_GET_VAR);
+            for seg in path {
+                push_str(buf, seg);
+                buf.push(OP_GET_MEMBER);
+            }
+            push_str(buf, prop);
+            push_i32(buf, val);
+            buf.push(OP_SET_MEMBER);
+        };
+        let call_clip_method = |buf: &mut Vec<u8>, path: &[&str], method: &str, args: &[i32]| {
+            // AVM1 CallMethod pops arguments in reverse order (first arg on top of stack).
+            for &arg in args.iter().rev() {
+                push_i32(buf, arg);
+            }
+            push_i32(buf, args.len() as i32);
+            push_str(buf, "_root");
+            buf.push(OP_GET_VAR);
+            for seg in path {
+                push_str(buf, seg);
+                buf.push(OP_GET_MEMBER);
+            }
+            push_str(buf, method);
+            buf.push(OP_CALL_METHOD);
+            buf.push(OP_POP);
+        };
+
+        let mut a = Vec::new();
+        // _root.createEmptyMovieClip("p1", 1)
+        push_i32(&mut a, 1);
+        push_str(&mut a, "p1");
+        push_i32(&mut a, 2);
+        push_str(&mut a, "_root");
+        a.push(OP_GET_VAR);
+        push_str(&mut a, "createEmptyMovieClip");
+        a.push(OP_CALL_METHOD);
+        a.push(OP_POP);
+        set_prop(&mut a, &["p1"], "_x", 216);
+        set_prop(&mut a, &["p1"], "_y", 30);
+
+        for (depth, name, x, y, yrot) in [
+            (1, "health", -120, 560, 25),
+            (2, "bullets", 760, 560, -25),
+        ] {
+            push_i32(&mut a, depth);
+            push_str(&mut a, name);
+            push_i32(&mut a, 2);
+            push_str(&mut a, "_root");
+            a.push(OP_GET_VAR);
+            push_str(&mut a, "p1");
+            a.push(OP_GET_MEMBER);
+            push_str(&mut a, "createEmptyMovieClip");
+            a.push(OP_CALL_METHOD);
+            a.push(OP_POP);
+
+            // Draw a 200x40 filled rectangle so `getBounds` returns non-empty local bounds.
+            call_clip_method(&mut a, &["p1", name], "beginFill", &[0x00FF_0000, 100]);
+            call_clip_method(&mut a, &["p1", name], "moveTo", &[0, 0]);
+            call_clip_method(&mut a, &["p1", name], "lineTo", &[200, 0]);
+            call_clip_method(&mut a, &["p1", name], "lineTo", &[200, 40]);
+            call_clip_method(&mut a, &["p1", name], "lineTo", &[0, 40]);
+            call_clip_method(&mut a, &["p1", name], "endFill", &[]);
+
+            set_prop(&mut a, &["p1", name], "_x", x);
+            set_prop(&mut a, &["p1", name], "_y", y);
+            set_prop(&mut a, &["p1", name], "_yrotation", yrot);
+        }
+        a.push(OP_END);
+
+        let header = Header {
+            compression: Compression::None,
+            version: 9,
+            stage_size: Rectangle {
+                x_min: Twips::ZERO,
+                x_max: Twips::from_pixels(1280.0),
+                y_min: Twips::ZERO,
+                y_max: Twips::from_pixels(720.0),
+            },
+            frame_rate: Fixed8::from_f32(30.0),
+            num_frames: 1,
+        };
+        let tags = vec![
+            Tag::FileAttributes(FileAttributes::empty()),
+            Tag::DoAction(&a),
+            Tag::ShowFrame,
+        ];
+        let mut out = Vec::new();
+        swf::write_swf(&header, &tags, &mut out).expect("synthetic turned-p1 SWF must serialize");
+        out
+    }
+
+    #[test]
+    fn apply_hud_3d_turn_gpu_warp_scales_p1_only_while_legacy_affine_turns_children() {
+        let swf = build_turned_p1_clusters_swf();
+        let expected_p1x = HUD_STAGE_CX + (216.0 - HUD_STAGE_CX) * HUD_3D_SCALE;
+        let expected_p1y = HUD_STAGE_CY + (30.0 - HUD_STAGE_CY) * HUD_3D_SCALE;
+        let expected_scale = 100.0 * HUD_3D_SCALE;
+
+        let read_num = |player: &mut RuffleMoviePlayer, handle: MovieHandle, path: &str| -> f64 {
+            match player.get_variable(handle, path).expect("read variable") {
+                AsValue::Number(n) => n,
+                other => panic!("expected Number at {path}, got {other:?}"),
+            }
+        };
+
+        // 1. Default legacy affine mode (`gpu_hud_warp == false`) keeps existing child clip shrinking/shifting.
+        let mut legacy_player = RuffleMoviePlayer::new_headless();
+        let legacy_handle = legacy_player
+            .load(&MovieDescriptor::new("UI_HUD/HUD.swf", swf.clone()))
+            .expect("load legacy synthetic HUD");
+        let mut legacy_driver = Bl2HudDriver::new(legacy_handle);
+        assert!(!legacy_driver.gpu_hud_warp(), "gpu_hud_warp must default to false");
+        assert!(legacy_driver.try_boot(&mut legacy_player).expect("boot legacy"));
+        let turned_legacy = legacy_driver
+            .apply_hud_3d_turn(&mut legacy_player)
+            .expect("legacy apply_hud_3d_turn");
+        assert!(legacy_driver.is_3d_turn_applied());
+        assert_eq!(turned_legacy, vec!["bullets".to_string(), "health".to_string()]);
+        assert!((read_num(&mut legacy_player, legacy_handle, "p1._x") - expected_p1x).abs() < 0.25);
+        assert!((read_num(&mut legacy_player, legacy_handle, "p1._y") - expected_p1y).abs() < 0.25);
+        assert!((read_num(&mut legacy_player, legacy_handle, "p1._xscale") - expected_scale).abs() < 0.1);
+        assert!((read_num(&mut legacy_player, legacy_handle, "p1._yscale") - expected_scale).abs() < 0.1);
+        assert!(
+            (read_num(&mut legacy_player, legacy_handle, "p1.health._xscale") - 100.0).abs() > 1.0,
+            "legacy affine mode must shrink turned p1.health._xscale"
+        );
+        assert!(
+            (read_num(&mut legacy_player, legacy_handle, "p1.bullets._xscale") - 100.0).abs() > 1.0,
+            "legacy affine mode must shrink turned p1.bullets._xscale"
+        );
+
+        // 2. GPU warp mode (`set_gpu_hud_warp(true)`) scales ONLY `p1` by `HUD_3D_SCALE` about stage center
+        //    and leaves individual turned child clips completely flat so `Hud3dWarp` does not double-transform.
+        let mut gpu_player = RuffleMoviePlayer::new_headless();
+        let gpu_handle = gpu_player
+            .load(&MovieDescriptor::new("UI_HUD/HUD.swf", swf))
+            .expect("load gpu-warp synthetic HUD");
+        let mut gpu_driver = Bl2HudDriver::new(gpu_handle);
+        gpu_driver.set_gpu_hud_warp(true);
+        assert!(gpu_driver.gpu_hud_warp());
+        assert!(gpu_driver.try_boot(&mut gpu_player).expect("boot gpu-warp"));
+        let turned_gpu = gpu_driver
+            .apply_hud_3d_turn(&mut gpu_player)
+            .expect("gpu-warp apply_hud_3d_turn");
+        assert!(gpu_driver.is_3d_turn_applied());
+        assert!(
+            turned_gpu.is_empty(),
+            "GPU warp mode must not affine-turn individual child clips, got {turned_gpu:?}"
+        );
+        assert!((read_num(&mut gpu_player, gpu_handle, "p1._x") - expected_p1x).abs() < 0.25);
+        assert!((read_num(&mut gpu_player, gpu_handle, "p1._y") - expected_p1y).abs() < 0.25);
+        assert!((read_num(&mut gpu_player, gpu_handle, "p1._xscale") - expected_scale).abs() < 0.1);
+        assert!((read_num(&mut gpu_player, gpu_handle, "p1._yscale") - expected_scale).abs() < 0.1);
+        // Child clips remain at exact authored flat position & 100% scale.
+        assert!((read_num(&mut gpu_player, gpu_handle, "p1.health._x") - (-120.0)).abs() < 0.1);
+        assert!((read_num(&mut gpu_player, gpu_handle, "p1.health._y") - 560.0).abs() < 0.1);
+        assert!((read_num(&mut gpu_player, gpu_handle, "p1.health._xscale") - 100.0).abs() < 0.1);
+        assert!((read_num(&mut gpu_player, gpu_handle, "p1.health._yscale") - 100.0).abs() < 0.1);
+        assert!((read_num(&mut gpu_player, gpu_handle, "p1.bullets._x") - 760.0).abs() < 0.1);
+        assert!((read_num(&mut gpu_player, gpu_handle, "p1.bullets._y") - 560.0).abs() < 0.1);
+        assert!((read_num(&mut gpu_player, gpu_handle, "p1.bullets._xscale") - 100.0).abs() < 0.1);
+        assert!((read_num(&mut gpu_player, gpu_handle, "p1.bullets._yscale") - 100.0).abs() < 0.1);
     }
 }

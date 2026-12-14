@@ -60,8 +60,8 @@ use crate::skills_movie::{
     Bl2SkillsDriver, SKILLS_PREWARM_FRAMES, SkillsHitTarget, SkillsMovieMetadata,
 };
 use crate::ui::{
-    CachedLayerRef, DEFAULT_VIEWPORT_SIZE, Menu3dTilt, RuffleMoviePlayer, UiCompositor,
-    UiScaleMode, rewrite_swf_stage_rect,
+    CachedLayerRef, DEFAULT_VIEWPORT_SIZE, Hud3dWarp, Menu3dTilt, RuffleMoviePlayer, UiCompositor,
+    UiScaleMode, recommended_ui_render_size, rewrite_swf_stage_rect,
 };
 use crate::vendor_movie::{
     Bl2VendorMovieDriver, VENDOR_STAGE_HEIGHT, VENDOR_STAGE_WIDTH, VendorClickAction,
@@ -1037,8 +1037,77 @@ struct CachedLayerEntry {
     texture_gen: u64,
     flat_bind_group: wgpu::BindGroup,
     tilted_bind_group: wgpu::BindGroup,
+    hud_warp_bind_group: Option<wgpu::BindGroup>,
     tilt: Option<Menu3dTilt>,
     right_fade: bool,
+}
+
+/// Composites cached UI layers over `target` in slice order, routing gameplay BL2 HUD entries with
+/// a persistent [`Hud3dWarp`] bind group through [`UiCompositor::encode_hud_warp_bind_group`] (zero
+/// per-frame GPU buffer allocations) and batching all flat / 3D-tilted layers through
+/// [`UiCompositor::encode_cached_layers`] (lane UI-PARITY-WIRE, AI-assisted (Antigravity / Gemini 4 Neon)).
+#[allow(clippy::too_many_arguments)]
+fn composite_cached_entries(
+    compositor: &mut UiCompositor,
+    queue: Option<&wgpu::Queue>,
+    encoder: &mut wgpu::CommandEncoder,
+    target: &wgpu::TextureView,
+    entries: &[CachedLayerEntry],
+    hud_warp: &Hud3dWarp,
+    resolve_entry: &impl Fn(&CachedLayerEntry) -> (Option<Menu3dTilt>, bool),
+) {
+    if entries.is_empty() {
+        return;
+    }
+    if let [entry] = entries {
+        if let Some(ref warp_bg) = entry.hud_warp_bind_group
+            && hud_warp.is_active()
+            && let Some(q) = queue
+        {
+            let _ = compositor.update_hud_warp_uniform(q, hud_warp);
+            compositor.encode_hud_warp_bind_group(encoder, target, warp_bg);
+            return;
+        }
+        let (effective_tilt, use_tilted) = resolve_entry(entry);
+        if use_tilted && let Some(q) = queue {
+            let tilt = effective_tilt.unwrap_or_else(Menu3dTilt::identity);
+            let _ = compositor.update_tilt_uniform(q, tilt, entry.right_fade);
+        }
+        let single_ref = [entry.bind_group_for(use_tilted)];
+        compositor.encode_cached_layers(encoder, target, &single_ref);
+        return;
+    }
+
+    let mut tilt_uniform_updated = false;
+    let mut warp_uniform_updated = false;
+    let mut pending_batch: Vec<(&wgpu::BindGroup, bool)> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if let Some(ref warp_bg) = entry.hud_warp_bind_group
+            && hud_warp.is_active()
+            && let Some(q) = queue
+        {
+            if !pending_batch.is_empty() {
+                compositor.encode_cached_layers(encoder, target, &pending_batch);
+                pending_batch.clear();
+            }
+            if !warp_uniform_updated {
+                let _ = compositor.update_hud_warp_uniform(q, hud_warp);
+                warp_uniform_updated = true;
+            }
+            compositor.encode_hud_warp_bind_group(encoder, target, warp_bg);
+            continue;
+        }
+        let (effective_tilt, use_tilted) = resolve_entry(entry);
+        if use_tilted && !tilt_uniform_updated && let Some(q) = queue {
+            let tilt = effective_tilt.unwrap_or_else(Menu3dTilt::identity);
+            let _ = compositor.update_tilt_uniform(q, tilt, entry.right_fade);
+            tilt_uniform_updated = true;
+        }
+        pending_batch.push(entry.bind_group_for(use_tilted));
+    }
+    if !pending_batch.is_empty() {
+        compositor.encode_cached_layers(encoder, target, &pending_batch);
+    }
 }
 
 impl CachedLayerEntry {
@@ -1199,6 +1268,8 @@ pub struct WindowedUiLayer {
     hud_movie: Option<MovieHandle>,
     watched_vars: Vec<(MovieHandle, String)>,
     last_size: (u32, u32),
+    is_integrated_gpu: bool,
+    hud_warp: Hud3dWarp,
     total_callbacks: u64,
     last_step_callbacks: u64,
     post_widget_init_due: bool,
@@ -1296,6 +1367,8 @@ impl WindowedUiLayer {
             hud_movie: None,
             watched_vars: Vec::new(),
             last_size: DEFAULT_VIEWPORT_SIZE,
+            is_integrated_gpu: false,
+            hud_warp: Hud3dWarp::default_bl2_gameplay(),
             total_callbacks: 0,
             last_step_callbacks: 0,
             post_widget_init_due: false,
@@ -1304,6 +1377,56 @@ impl WindowedUiLayer {
             hud_cache_hits_total: 0,
             hud_cache_misses_total: 0,
             hud_cache: HudTextureCache::default(),
+        }
+    }
+
+    /// Configures whether the active GPU adapter is an integrated or software GPU (`true` -> `1x`
+    /// UI render targets for fast iGPU frame times; `false` -> `2x` crisp UI supersampling capped
+    /// at `2560x1440` for discrete GPUs; lane UI-PARITY-WIRE, AI-assisted (Antigravity / Gemini 4 Neon)).
+    ///
+    /// Invalidates cached offscreen textures whenever the setting flips so the next rendered frame
+    /// resizes Ruffle's backing textures cleanly without stale bind groups.
+    pub fn set_integrated_gpu(&mut self, is_integrated: bool) {
+        if self.is_integrated_gpu == is_integrated {
+            return;
+        }
+        self.is_integrated_gpu = is_integrated;
+        self.hud_cache.invalidate();
+        self.cached_inventory_layer = None;
+        self.cached_skills_layer = None;
+        self.cached_map_layer = None;
+        self.cached_missions_layer = None;
+        self.cached_challenges_layer = None;
+        self.cached_vendor_layer = None;
+        self.cached_pause_layer = None;
+        self.cached_fast_travel_layer = None;
+        self.cached_scope_layer = None;
+        self.prewarm_inventory_key = None;
+    }
+
+    /// True when this UI layer is configured for an integrated/software GPU (`1x` offscreen UI
+    /// targets) rather than `2x` crisp UI supersampling (capped at `2560x1440`) on discrete GPUs.
+    pub const fn is_integrated_gpu(&self) -> bool {
+        self.is_integrated_gpu
+    }
+
+    /// Computes the recommended offscreen Ruffle texture render size `(width, height)` for a
+    /// logical swapchain `target_size` via [`crate::ui::recommended_ui_render_size`].
+    pub fn ui_render_size(&self, target_size: (u32, u32)) -> (u32, u32) {
+        recommended_ui_render_size(target_size.0, target_size.1, self.is_integrated_gpu)
+    }
+
+    /// Active GPU 3D perspective [`Hud3dWarp`] applied when compositing `UI_HUD/HUD.swf`.
+    pub fn hud_warp(&self) -> &Hud3dWarp {
+        &self.hud_warp
+    }
+
+    /// Replaces the GPU 3D perspective [`Hud3dWarp`] applied when compositing `UI_HUD/HUD.swf`
+    /// and invalidates cached HUD bind groups so the new warp takes effect immediately.
+    pub fn set_hud_warp(&mut self, warp: Hud3dWarp) {
+        if self.hud_warp != warp {
+            self.hud_warp = warp;
+            self.hud_cache.invalidate();
         }
     }
 
@@ -2650,6 +2773,7 @@ impl WindowedUiLayer {
                         texture_gen,
                         flat_bind_group,
                         tilted_bind_group,
+                        hud_warp_bind_group: None,
                         tilt: Some(driver.menu_tilt()),
                         right_fade: self.status_tabs.active_tab().is_inventory()
                             && !driver.is_compare_or_inspect(),
@@ -2731,13 +2855,13 @@ impl WindowedUiLayer {
         if self.inventory_boot_failed || self.player.is_none() {
             return false;
         }
-        let target_size = if viewport_size.0 > 0 && viewport_size.1 > 0 {
-            viewport_size
+        let render_size = if viewport_size.0 > 0 && viewport_size.1 > 0 {
+            self.ui_render_size(viewport_size)
         } else {
             self.last_size
         };
         if self.inventory_movie.is_none() {
-            let _ = self.load_inventory_movie_only(target_size);
+            let _ = self.load_inventory_movie_only(render_size);
             return false;
         }
         let (Some(player), Some(driver)) = (self.player.as_mut(), self.bl2_inventory.as_mut()) else {
@@ -2747,8 +2871,8 @@ impl WindowedUiLayer {
         if !player.is_loaded(handle) {
             return false;
         }
-        if target_size.0 > 0 && target_size.1 > 0 {
-            let _ = player.resize(handle, target_size.0, target_size.1);
+        if render_size.0 > 0 && render_size.1 > 0 {
+            let _ = player.resize(handle, render_size.0, render_size.1);
         }
         if driver.is_booted() {
             return !driver.needs_settle_frames();
@@ -2917,10 +3041,15 @@ impl WindowedUiLayer {
         self.prewarm_inventory_key = None;
         self.compositor = Some(UiCompositor::new(device, format));
         self.queue = Some(queue.clone());
-        let size = (initial_size.0.max(1), initial_size.1.max(1));
-        self.last_size = size;
+        let target_size = (initial_size.0.max(1), initial_size.1.max(1));
+        let render_size = self.ui_render_size(target_size);
+        self.last_size = render_size;
+        self.vendor_last_size = render_size;
+        self.pause_last_size = render_size;
+        self.fast_travel_last_size = render_size;
+        self.scope_last_size = render_size;
 
-        if self.player.is_none()
+        let created_wgpu_player = self.player.is_none()
             && (!self.pending_movies.is_empty()
                 || self.pending_bl2_hud.is_some()
                 || self.pending_bl2_inventory.is_some()
@@ -2931,8 +3060,8 @@ impl WindowedUiLayer {
                 || self.pending_bl2_vendor.is_some()
                 || self.pending_bl2_pause.is_some()
                 || self.pending_bl2_fast_travel.is_some()
-                || self.pending_bl2_scope.is_some())
-        {
+                || self.pending_bl2_scope.is_some());
+        if created_wgpu_player {
             let instance = wgpu::Instance::new(
                 wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
             );
@@ -2954,21 +3083,28 @@ impl WindowedUiLayer {
                 adapter,
                 device.clone(),
                 queue.clone(),
-                size,
+                render_size,
             )
             .map_err(|e| format!("creating wgpu Ruffle movie player: {e}"))?;
             self.player = Some(player);
         }
 
         if let Some(player) = self.player.as_mut() {
+            if !created_wgpu_player && player.is_wgpu() {
+                let _ = player.resize_all(render_size.0, render_size.1);
+            }
             if let Some(pending) = self.pending_bl2_hud.take() {
                 let handle = player
                     .load_with_virtual_assets(&pending.descriptor, pending.virtual_assets)
                     .map_err(|e| format!("loading native BL2 HUD movie {}: {e}", pending.descriptor.path))?;
                 let _ = player.set_scale_mode(handle, UiScaleMode::ExactFit);
                 let mut driver = Bl2HudDriver::new(handle);
+                // Keep turned side clusters flat inside `p1` (scaled only by `HUD_3D_SCALE`) so
+                // `UiCompositor::encode_hud_warp_bind_group` performs the true 3x3 GPU perspective
+                // warp without double-transforming the HUD (lane UI-PARITY-WIRE).
+                driver.set_gpu_hud_warp(true);
                 // Pre-warm `UI_HUD.HUD` past its `"INITIALIZING..."` + `p1.character` boot-in flare so
-                // `AA-Siren.swf` loads and `apply_hud_3d_turn` reads steady-state bounds before frame 1.
+                // `AA-Siren.swf` loads and `apply_hud_3d_turn` settles `p1` before frame 1.
                 let initial_state = Bl2HudState::from_play_snapshots(None, None);
                 for _ in 0..HUD_PREWARM_FRAMES {
                     if driver.tick(player, &initial_state, 1.0 / 30.0).is_err() {
@@ -3473,13 +3609,18 @@ impl WindowedUiLayer {
             || wants_native_missions
             || wants_native_challenges;
 
+        let render_size = if size.0 > 0 && size.1 > 0 {
+            self.ui_render_size(size)
+        } else {
+            (0, 0)
+        };
         let combined_hover = self.combined_status_hover_gen();
         if inventory_open != self.last_inventory_open {
             self.last_inventory_open = inventory_open;
             let seeded_from_prewarm = if !wants_dedicated_tab
                 && active_tab.is_inventory()
                 && let Some(inv_view) = inventory_ui
-                && size == self.last_size
+                && render_size == self.last_size
                 && let Some(prewarm_key) = self.prewarm_inventory_key
                 && DiscreteInventoryKey::from_view_and_tabs(
                     inv_view,
@@ -3513,13 +3654,13 @@ impl WindowedUiLayer {
             }
         }
         if wants_native_skills {
-            self.ensure_skills_loaded(size);
+            self.ensure_skills_loaded(render_size);
         } else if wants_native_map {
-            self.ensure_map_loaded(size);
+            self.ensure_map_loaded(render_size);
         } else if wants_native_missions {
-            self.ensure_missions_loaded(size);
+            self.ensure_missions_loaded(render_size);
         } else if wants_native_challenges {
-            self.ensure_challenges_loaded(size);
+            self.ensure_challenges_loaded(render_size);
         }
 
         let skills_active = wants_native_skills
@@ -3548,7 +3689,7 @@ impl WindowedUiLayer {
         if let Some(inv_view) = inventory_ui
             && !dedicated_tab_active
         {
-            self.ensure_inventory_loaded(inv_view, size);
+            self.ensure_inventory_loaded(inv_view, render_size);
         }
 
         let (Some(compositor), Some(player)) = (self.compositor.as_mut(), self.player.as_mut()) else {
@@ -3567,7 +3708,7 @@ impl WindowedUiLayer {
             )));
         }
 
-        let size_changed = size != self.last_size;
+        let size_changed = render_size != self.last_size;
         let mut resize_error = None;
         if size_changed {
             // Release cached TextureViews BEFORE resizing Ruffle's offscreen targets.
@@ -3577,11 +3718,19 @@ impl WindowedUiLayer {
             self.cached_map_layer = None;
             self.cached_missions_layer = None;
             self.cached_challenges_layer = None;
+            self.cached_vendor_layer = None;
+            self.cached_pause_layer = None;
+            self.cached_fast_travel_layer = None;
+            self.cached_scope_layer = None;
             self.prewarm_inventory_key = None;
-            if let Err(e) = player.resize_all(size.0, size.1) {
+            if let Err(e) = player.resize_all(render_size.0, render_size.1) {
                 resize_error = Some(e.to_string());
             } else {
-                self.last_size = size;
+                self.last_size = render_size;
+                self.vendor_last_size = render_size;
+                self.pause_last_size = render_size;
+                self.fast_travel_last_size = render_size;
+                self.scope_last_size = render_size;
             }
         }
 
@@ -3760,28 +3909,15 @@ impl WindowedUiLayer {
                 if is_hud_throttled {
                     self.hud_cache_hits_total = self.hud_cache_hits_total.saturating_add(1);
                 }
-                if let [entry] = self.hud_cache.entries.as_slice() {
-                    let (effective_tilt, use_tilted) = resolve_entry(entry);
-                    if use_tilted && let Some(q) = queue {
-                        let tilt = effective_tilt.unwrap_or_else(Menu3dTilt::identity);
-                        let _ = compositor.update_tilt_uniform(q, tilt, entry.right_fade);
-                    }
-                    let single_ref = [entry.bind_group_for(use_tilted)];
-                    compositor.encode_cached_layers(encoder, target, &single_ref);
-                } else {
-                    let mut uniform_updated = false;
-                    let mut cached_refs = Vec::with_capacity(self.hud_cache.entries.len());
-                    for entry in &self.hud_cache.entries {
-                        let (effective_tilt, use_tilted) = resolve_entry(entry);
-                        if use_tilted && !uniform_updated && let Some(q) = queue {
-                            let tilt = effective_tilt.unwrap_or_else(Menu3dTilt::identity);
-                            let _ = compositor.update_tilt_uniform(q, tilt, entry.right_fade);
-                            uniform_updated = true;
-                        }
-                        cached_refs.push(entry.bind_group_for(use_tilted));
-                    }
-                    compositor.encode_cached_layers(encoder, target, &cached_refs);
-                }
+                composite_cached_entries(
+                    compositor,
+                    queue,
+                    encoder,
+                    target,
+                    &self.hud_cache.entries,
+                    &self.hud_warp,
+                    &resolve_entry,
+                );
                 return Ok(self.hud_cache.last_snapshot.clone());
             }
             HudFrameAction::Render { advance_dt } => {
@@ -3909,11 +4045,20 @@ impl WindowedUiLayer {
                     );
                 }
             }
+            let wants_hud_warp = !inventory_open
+                && self.hud_warp.is_active()
+                && self
+                    .bl2_hud
+                    .as_ref()
+                    .is_some_and(|d| d.movie() == handle && d.is_booted() && d.gpu_hud_warp());
             match player.render_to_texture_with_generation(handle) {
                 Ok((texture, texture_gen)) => {
                     self.ruffle_renders_total = self.ruffle_renders_total.saturating_add(1);
                     let entry = match prev_by_handle.remove(&handle) {
-                        Some(mut existing) if existing.texture_gen == texture_gen => {
+                        Some(mut existing)
+                            if existing.texture_gen == texture_gen
+                                && existing.hud_warp_bind_group.is_some() == wants_hud_warp =>
+                        {
                             existing.tilt = layer_tilt;
                             existing.right_fade = layer_right_fade;
                             existing
@@ -3922,11 +4067,14 @@ impl WindowedUiLayer {
                             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
                             let flat_bind_group = compositor.create_bind_group(device, &view);
                             let tilted_bind_group = compositor.create_tilted_bind_group(device, &view);
+                            let hud_warp_bind_group = wants_hud_warp
+                                .then(|| compositor.create_hud_warp_bind_group(device, &view));
                             CachedLayerEntry {
                                 handle,
                                 texture_gen,
                                 flat_bind_group,
                                 tilted_bind_group,
+                                hud_warp_bind_group,
                                 tilt: layer_tilt,
                                 right_fade: layer_right_fade,
                             }
@@ -3955,18 +4103,15 @@ impl WindowedUiLayer {
         self.post_widget_init_due = widget_init;
 
         if !next_entries.is_empty() {
-            let mut uniform_updated = false;
-            let mut layer_refs = Vec::with_capacity(next_entries.len());
-            for entry in &next_entries {
-                let (effective_tilt, use_tilted) = resolve_entry(entry);
-                if use_tilted && !uniform_updated && let Some(q) = queue {
-                    let tilt = effective_tilt.unwrap_or_else(Menu3dTilt::identity);
-                    let _ = compositor.update_tilt_uniform(q, tilt, entry.right_fade);
-                    uniform_updated = true;
-                }
-                layer_refs.push(entry.bind_group_for(use_tilted));
-            }
-            compositor.encode_cached_layers(encoder, target, &layer_refs);
+            composite_cached_entries(
+                compositor,
+                queue,
+                encoder,
+                target,
+                &next_entries,
+                &self.hud_warp,
+                &resolve_entry,
+            );
         }
 
         let snapshot = collect_ui_snapshot(
@@ -4018,6 +4163,7 @@ impl WindowedUiLayer {
         if self.vendor_boot_failed || size.0 == 0 || size.1 == 0 {
             return Ok(false);
         }
+        let render_size = self.ui_render_size(size);
         if self.vendor_movie.is_none() && self.bl2_vendor.is_none() {
             let (Some(player), Some(mut pending)) =
                 (self.player.as_mut(), self.pending_bl2_vendor.take())
@@ -4034,14 +4180,14 @@ impl WindowedUiLayer {
             match player.load_with_virtual_assets(&pending.descriptor, pending.virtual_assets) {
                 Ok(handle) => {
                     let _ = player.set_scale_mode(handle, UiScaleMode::ExactFit);
-                    let _ = player.resize(handle, size.0, size.1);
+                    let _ = player.resize(handle, render_size.0, render_size.1);
                     self.vendor_movie = Some(handle);
                     let mut driver = Bl2VendorMovieDriver::new(handle);
                     if let Some(details) = self.pending_vendor_details.clone() {
                         driver.set_movie_details(Some(details));
                     }
                     self.bl2_vendor = Some(driver);
-                    self.vendor_last_size = size;
+                    self.vendor_last_size = render_size;
                 }
                 Err(e) => {
                     self.vendor_boot_failed = true;
@@ -4067,13 +4213,13 @@ impl WindowedUiLayer {
         if !player.is_loaded(handle) {
             return Ok(false);
         }
-        if self.vendor_last_size != size {
+        if self.vendor_last_size != render_size {
             self.cached_vendor_layer = None;
-            if let Err(e) = player.resize(handle, size.0, size.1) {
+            if let Err(e) = player.resize(handle, render_size.0, render_size.1) {
                 self.last_error = Some(e.to_string());
                 return Ok(false);
             }
-            self.vendor_last_size = size;
+            self.vendor_last_size = render_size;
         }
         if !driver.is_booted() {
             if let Err(e) = driver.boot(player) {
@@ -4123,6 +4269,7 @@ impl WindowedUiLayer {
                                 texture_gen,
                                 flat_bind_group,
                                 tilted_bind_group,
+                                hud_warp_bind_group: None,
                                 tilt: layer_tilt,
                                 right_fade: false,
                             }
@@ -4185,6 +4332,7 @@ impl WindowedUiLayer {
         if self.pause_boot_failed || !state.open || size.0 == 0 || size.1 == 0 {
             return Ok(false);
         }
+        let render_size = self.ui_render_size(size);
         if self.last_front_end_state.take().is_some() {
             self.cached_pause_layer = None;
         }
@@ -4205,10 +4353,10 @@ impl WindowedUiLayer {
             match player.load_with_virtual_assets(&pending.descriptor, pending.virtual_assets) {
                 Ok(handle) => {
                     let _ = player.set_scale_mode(handle, UiScaleMode::ExactFit);
-                    let _ = player.resize(handle, size.0, size.1);
+                    let _ = player.resize(handle, render_size.0, render_size.1);
                     self.pause_movie = Some(handle);
                     self.bl2_pause = Some(Bl2PauseMovieDriver::new(handle));
-                    self.pause_last_size = size;
+                    self.pause_last_size = render_size;
                 }
                 Err(e) => {
                     self.pause_boot_failed = true;
@@ -4234,13 +4382,13 @@ impl WindowedUiLayer {
         if !player.is_loaded(handle) {
             return Ok(false);
         }
-        if self.pause_last_size != size {
+        if self.pause_last_size != render_size {
             self.cached_pause_layer = None;
-            if let Err(e) = player.resize(handle, size.0, size.1) {
+            if let Err(e) = player.resize(handle, render_size.0, render_size.1) {
                 self.last_error = Some(e.to_string());
                 return Ok(false);
             }
-            self.pause_last_size = size;
+            self.pause_last_size = render_size;
         }
         if !driver.is_booted() {
             if let Err(e) = driver.boot(player) {
@@ -4290,6 +4438,7 @@ impl WindowedUiLayer {
                                 texture_gen,
                                 flat_bind_group,
                                 tilted_bind_group,
+                                hud_warp_bind_group: None,
                                 tilt: layer_tilt,
                                 right_fade: false,
                             }
@@ -4358,6 +4507,7 @@ impl WindowedUiLayer {
         if self.pause_boot_failed || !state.open || size.0 == 0 || size.1 == 0 {
             return Ok(false);
         }
+        let render_size = self.ui_render_size(size);
         self.front_end_open = true;
         if self.pause_movie.is_none() && self.bl2_pause.is_none() {
             let (Some(player), Some(mut pending)) =
@@ -4375,10 +4525,10 @@ impl WindowedUiLayer {
             match player.load_with_virtual_assets(&pending.descriptor, pending.virtual_assets) {
                 Ok(handle) => {
                     let _ = player.set_scale_mode(handle, UiScaleMode::ExactFit);
-                    let _ = player.resize(handle, size.0, size.1);
+                    let _ = player.resize(handle, render_size.0, render_size.1);
                     self.pause_movie = Some(handle);
                     self.bl2_pause = Some(Bl2PauseMovieDriver::new(handle));
-                    self.pause_last_size = size;
+                    self.pause_last_size = render_size;
                 }
                 Err(e) => {
                     self.pause_boot_failed = true;
@@ -4404,13 +4554,13 @@ impl WindowedUiLayer {
         if !player.is_loaded(handle) {
             return Ok(false);
         }
-        if self.pause_last_size != size {
+        if self.pause_last_size != render_size {
             self.cached_pause_layer = None;
-            if let Err(e) = player.resize(handle, size.0, size.1) {
+            if let Err(e) = player.resize(handle, render_size.0, render_size.1) {
                 self.last_error = Some(e.to_string());
                 return Ok(false);
             }
-            self.pause_last_size = size;
+            self.pause_last_size = render_size;
         }
         if !driver.is_booted() {
             if let Err(e) = driver.boot(player) {
@@ -4460,6 +4610,7 @@ impl WindowedUiLayer {
                                 texture_gen,
                                 flat_bind_group,
                                 tilted_bind_group,
+                                hud_warp_bind_group: None,
                                 tilt: layer_tilt,
                                 right_fade: false,
                             }
@@ -4531,6 +4682,7 @@ impl WindowedUiLayer {
         if self.fast_travel_boot_failed || !state.open || size.0 == 0 || size.1 == 0 {
             return Ok(false);
         }
+        let render_size = self.ui_render_size(size);
         if self.fast_travel_movie.is_none() && self.bl2_fast_travel.is_none() {
             let (Some(player), Some(mut pending)) =
                 (self.player.as_mut(), self.pending_bl2_fast_travel.take())
@@ -4547,10 +4699,10 @@ impl WindowedUiLayer {
             match player.load_with_virtual_assets(&pending.descriptor, pending.virtual_assets) {
                 Ok(handle) => {
                     let _ = player.set_scale_mode(handle, UiScaleMode::ExactFit);
-                    let _ = player.resize(handle, size.0, size.1);
+                    let _ = player.resize(handle, render_size.0, render_size.1);
                     self.fast_travel_movie = Some(handle);
                     self.bl2_fast_travel = Some(Bl2FastTravelMovieDriver::new(handle));
-                    self.fast_travel_last_size = size;
+                    self.fast_travel_last_size = render_size;
                 }
                 Err(e) => {
                     self.fast_travel_boot_failed = true;
@@ -4576,13 +4728,13 @@ impl WindowedUiLayer {
         if !player.is_loaded(handle) {
             return Ok(false);
         }
-        if self.fast_travel_last_size != size {
+        if self.fast_travel_last_size != render_size {
             self.cached_fast_travel_layer = None;
-            if let Err(e) = player.resize(handle, size.0, size.1) {
+            if let Err(e) = player.resize(handle, render_size.0, render_size.1) {
                 self.last_error = Some(e.to_string());
                 return Ok(false);
             }
-            self.fast_travel_last_size = size;
+            self.fast_travel_last_size = render_size;
         }
         if !driver.is_booted() {
             if let Err(e) = driver.boot(player) {
@@ -4632,6 +4784,7 @@ impl WindowedUiLayer {
                                 texture_gen,
                                 flat_bind_group,
                                 tilted_bind_group,
+                                hud_warp_bind_group: None,
                                 tilt: layer_tilt,
                                 right_fade: false,
                             }
@@ -4692,6 +4845,7 @@ impl WindowedUiLayer {
         if self.scope_boot_failed || !state.alpha.is_finite() || state.alpha <= 0.01 || size.0 == 0 || size.1 == 0 {
             return Ok(false);
         }
+        let render_size = self.ui_render_size(size);
         if self.scope_movie.is_none() && self.bl2_scope.is_none() {
             let (Some(player), Some(bundle)) = (self.player.as_mut(), self.pending_bl2_scope.take()) else {
                 return Ok(false);
@@ -4699,10 +4853,10 @@ impl WindowedUiLayer {
             match Bl2ScopeMovieDriver::load_bundle(player, &bundle) {
                 Ok(driver) => {
                     let handle = driver.movie();
-                    let _ = player.resize(handle, size.0, size.1);
+                    let _ = player.resize(handle, render_size.0, render_size.1);
                     self.scope_movie = Some(handle);
                     self.bl2_scope = Some(driver);
-                    self.scope_last_size = size;
+                    self.scope_last_size = render_size;
                 }
                 Err(e) => {
                     self.scope_boot_failed = true;
@@ -4725,13 +4879,13 @@ impl WindowedUiLayer {
         if !player.is_loaded(handle) {
             return Ok(false);
         }
-        if self.scope_last_size != size {
+        if self.scope_last_size != render_size {
             self.cached_scope_layer = None;
-            if let Err(e) = player.resize(handle, size.0, size.1) {
+            if let Err(e) = player.resize(handle, render_size.0, render_size.1) {
                 self.last_error = Some(e.to_string());
                 return Ok(false);
             }
-            self.scope_last_size = size;
+            self.scope_last_size = render_size;
         }
         if !driver.is_booted()
             && let Err(e) = driver.boot(player)
@@ -4778,6 +4932,7 @@ impl WindowedUiLayer {
                                 texture_gen,
                                 flat_bind_group,
                                 tilted_bind_group,
+                                hud_warp_bind_group: None,
                                 tilt: None,
                                 right_fade: false,
                             }
@@ -6215,5 +6370,461 @@ mod tests {
         st.target_enemy = None;
         st.boss_enemy = None;
         assert_eq!(DiscreteHudKey::from_state(&st, None), k_none);
+    }
+
+    /// Minimal synthetic 1-frame HUD SWF (`p1` at `(216, 30)` with turned `p1.health` / `p1.bullets`
+    /// children carrying real vector fills) for verifying `UI-PARITY-WIRE` GPU HUD warp + 2x sizing.
+    fn build_synthetic_hud_swf_for_warp() -> Vec<u8> {
+        use ruffle_core::swf::{self, Compression, FileAttributes, Fixed8, Header, Rectangle, Tag, Twips};
+
+        const OP_END: u8 = 0x00;
+        const OP_POP: u8 = 0x17;
+        const OP_GET_VAR: u8 = 0x1C;
+        const OP_GET_MEMBER: u8 = 0x4E;
+        const OP_SET_MEMBER: u8 = 0x4F;
+        const OP_CALL_METHOD: u8 = 0x52;
+        const OP_PUSH: u8 = 0x96;
+
+        let push_str = |buf: &mut Vec<u8>, s: &str| {
+            let mut p = Vec::with_capacity(s.len() + 2);
+            p.push(0);
+            p.extend_from_slice(s.as_bytes());
+            p.push(0);
+            buf.push(OP_PUSH);
+            buf.extend_from_slice(&(p.len() as u16).to_le_bytes());
+            buf.extend_from_slice(&p);
+        };
+        let push_i32 = |buf: &mut Vec<u8>, v: i32| {
+            let mut p = [0u8; 5];
+            p[0] = 7;
+            p[1..5].copy_from_slice(&v.to_le_bytes());
+            buf.push(OP_PUSH);
+            buf.extend_from_slice(&5u16.to_le_bytes());
+            buf.extend_from_slice(&p);
+        };
+        let set_prop = |buf: &mut Vec<u8>, path: &[&str], prop: &str, val: i32| {
+            push_str(buf, "_root");
+            buf.push(OP_GET_VAR);
+            for seg in path {
+                push_str(buf, seg);
+                buf.push(OP_GET_MEMBER);
+            }
+            push_str(buf, prop);
+            push_i32(buf, val);
+            buf.push(OP_SET_MEMBER);
+        };
+        let call_clip_method = |buf: &mut Vec<u8>, path: &[&str], method: &str, args: &[i32]| {
+            for &arg in args.iter().rev() {
+                push_i32(buf, arg);
+            }
+            push_i32(buf, args.len() as i32);
+            push_str(buf, "_root");
+            buf.push(OP_GET_VAR);
+            for seg in path {
+                push_str(buf, seg);
+                buf.push(OP_GET_MEMBER);
+            }
+            push_str(buf, method);
+            buf.push(OP_CALL_METHOD);
+            buf.push(OP_POP);
+        };
+
+        let mut a = Vec::new();
+        push_i32(&mut a, 1);
+        push_str(&mut a, "p1");
+        push_i32(&mut a, 2);
+        push_str(&mut a, "_root");
+        a.push(OP_GET_VAR);
+        push_str(&mut a, "createEmptyMovieClip");
+        a.push(OP_CALL_METHOD);
+        a.push(OP_POP);
+        set_prop(&mut a, &["p1"], "_x", 216);
+        set_prop(&mut a, &["p1"], "_y", 30);
+
+        for (depth, name, x, y, yrot) in [
+            (1, "health", -120, 560, 25),
+            (2, "bullets", 760, 560, -25),
+        ] {
+            push_i32(&mut a, depth);
+            push_str(&mut a, name);
+            push_i32(&mut a, 2);
+            push_str(&mut a, "_root");
+            a.push(OP_GET_VAR);
+            push_str(&mut a, "p1");
+            a.push(OP_GET_MEMBER);
+            push_str(&mut a, "createEmptyMovieClip");
+            a.push(OP_CALL_METHOD);
+            a.push(OP_POP);
+
+            call_clip_method(&mut a, &["p1", name], "beginFill", &[0x00FF_0000, 100]);
+            call_clip_method(&mut a, &["p1", name], "moveTo", &[0, 0]);
+            call_clip_method(&mut a, &["p1", name], "lineTo", &[200, 0]);
+            call_clip_method(&mut a, &["p1", name], "lineTo", &[200, 40]);
+            call_clip_method(&mut a, &["p1", name], "lineTo", &[0, 40]);
+            call_clip_method(&mut a, &["p1", name], "endFill", &[]);
+
+            set_prop(&mut a, &["p1", name], "_x", x);
+            set_prop(&mut a, &["p1", name], "_y", y);
+            set_prop(&mut a, &["p1", name], "_yrotation", yrot);
+        }
+        a.push(OP_END);
+
+        let header = Header {
+            compression: Compression::None,
+            version: 9,
+            stage_size: Rectangle {
+                x_min: Twips::ZERO,
+                x_max: Twips::from_pixels(1280.0),
+                y_min: Twips::ZERO,
+                y_max: Twips::from_pixels(720.0),
+            },
+            frame_rate: Fixed8::from_f32(30.0),
+            num_frames: 1,
+        };
+        let tags = vec![
+            Tag::FileAttributes(FileAttributes::empty()),
+            Tag::DoAction(&a),
+            Tag::ShowFrame,
+        ];
+        let mut out = Vec::new();
+        swf::write_swf(&header, &tags, &mut out).expect("synthetic HUD SWF must serialize");
+        out
+    }
+
+    /// Minimal synthetic `TitleMenusClik.swf` (`menu.inner` with `_yrotation = 12`) so both
+    /// `encode_front_end` and `encode_pause` exercise the split-scissor tilted + flat 2x path.
+    fn build_synthetic_title_menu_swf() -> Vec<u8> {
+        use ruffle_core::swf::{self, Compression, FileAttributes, Fixed8, Header, Rectangle, Tag, Twips};
+
+        const OP_END: u8 = 0x00;
+        const OP_POP: u8 = 0x17;
+        const OP_GET_VAR: u8 = 0x1C;
+        const OP_GET_MEMBER: u8 = 0x4E;
+        const OP_SET_MEMBER: u8 = 0x4F;
+        const OP_CALL_METHOD: u8 = 0x52;
+        const OP_PUSH: u8 = 0x96;
+
+        let push_str = |buf: &mut Vec<u8>, s: &str| {
+            let mut p = Vec::with_capacity(s.len() + 2);
+            p.push(0);
+            p.extend_from_slice(s.as_bytes());
+            p.push(0);
+            buf.push(OP_PUSH);
+            buf.extend_from_slice(&(p.len() as u16).to_le_bytes());
+            buf.extend_from_slice(&p);
+        };
+        let push_i32 = |buf: &mut Vec<u8>, v: i32| {
+            let mut p = [0u8; 5];
+            p[0] = 7;
+            p[1..5].copy_from_slice(&v.to_le_bytes());
+            buf.push(OP_PUSH);
+            buf.extend_from_slice(&5u16.to_le_bytes());
+            buf.extend_from_slice(&p);
+        };
+
+        let mut a = Vec::new();
+        // _root.createEmptyMovieClip("menu", 1)
+        push_i32(&mut a, 1);
+        push_str(&mut a, "menu");
+        push_i32(&mut a, 2);
+        push_str(&mut a, "_root");
+        a.push(OP_GET_VAR);
+        push_str(&mut a, "createEmptyMovieClip");
+        a.push(OP_CALL_METHOD);
+        a.push(OP_POP);
+        // _root.menu.createEmptyMovieClip("inner", 1)
+        push_i32(&mut a, 1);
+        push_str(&mut a, "inner");
+        push_i32(&mut a, 2);
+        push_str(&mut a, "_root");
+        a.push(OP_GET_VAR);
+        push_str(&mut a, "menu");
+        a.push(OP_GET_MEMBER);
+        push_str(&mut a, "createEmptyMovieClip");
+        a.push(OP_CALL_METHOD);
+        a.push(OP_POP);
+        // _root.menu._yrotation = 12; _root.menu._x = 120; _root.menu._y = 360;
+        for (prop, val) in [("_yrotation", 12), ("_x", 120), ("_y", 360)] {
+            push_str(&mut a, "_root");
+            a.push(OP_GET_VAR);
+            push_str(&mut a, "menu");
+            a.push(OP_GET_MEMBER);
+            push_str(&mut a, prop);
+            push_i32(&mut a, val);
+            a.push(OP_SET_MEMBER);
+        }
+        a.push(OP_END);
+
+        let header = Header {
+            compression: Compression::None,
+            version: 9,
+            stage_size: Rectangle {
+                x_min: Twips::ZERO,
+                x_max: Twips::from_pixels(1280.0),
+                y_min: Twips::ZERO,
+                y_max: Twips::from_pixels(720.0),
+            },
+            frame_rate: Fixed8::from_f32(24.0),
+            num_frames: 1,
+        };
+        let tags = vec![
+            Tag::FileAttributes(FileAttributes::empty()),
+            Tag::DoAction(&a),
+            Tag::ShowFrame,
+        ];
+        let mut out = Vec::new();
+        swf::write_swf(&header, &tags, &mut out).expect("synthetic TitleMenusClik SWF must serialize");
+        out
+    }
+
+    #[test]
+    fn play_ui_layer_supersampling_size_hud_warp_regions_and_hit_testing_exact_under_2x() {
+        let mut layer: PlayUiLayer = WindowedUiLayer::new();
+
+        // Discrete GPU (default): 2x supersampled UI capped at 2560x1440.
+        assert!(!layer.is_integrated_gpu());
+        assert_eq!(layer.ui_render_size((1280, 720)), (2560, 1440));
+        assert_eq!(layer.ui_render_size((1920, 1080)), (2560, 1440));
+
+        // Integrated GPU: 1x native render size for fast iGPU frame times.
+        layer.set_integrated_gpu(true);
+        assert!(layer.is_integrated_gpu());
+        assert_eq!(layer.ui_render_size((1280, 720)), (1280, 720));
+        assert_eq!(layer.ui_render_size((1920, 1080)), (1920, 1080));
+
+        // Default BL2 gameplay Hud3dWarp warps bottom-left (+25 deg) & bottom-right (-25 deg)
+        // while keeping center crosshair, bottom XP bar, `p1.ring`, and `p1.bossModule` unturned.
+        let warp = layer.hud_warp();
+        assert!(warp.is_active());
+        assert_eq!(warp.regions().len(), 2);
+        let in_any_warp = |sx: f64, sy: f64| -> bool {
+            let u = sx / 1280.0;
+            let v = sy / 720.0;
+            warp.regions().iter().any(|r| r.contains_src_uv(u, v))
+        };
+        assert!(in_any_warp(160.0, 600.0), "bottom-left health/shield/action-skill must warp");
+        assert!(in_any_warp(1120.0, 600.0), "bottom-right ammo/grenades must warp");
+        assert!(!in_any_warp(640.0, 360.0), "center crosshair must stay unturned");
+        assert!(!in_any_warp(640.0, 690.0), "bottom center XP bar must stay unturned");
+        assert!(!in_any_warp(640.0, 220.0), "p1.ring top-center enemy bar must stay unturned");
+        assert!(!in_any_warp(640.0, 70.0), "p1.bossModule top boss bar must stay unturned");
+
+        // Mouse hit-testing in logical 1280x720 window coordinates must remain identical under
+        // BOTH 2x discrete supersampling (`is_integrated_gpu = false`) and 1x (`true`).
+        let skills_rect = status_tabs::default_nav_tab_rect(StatusMenuTab::Skills);
+        let skills_cx = (skills_rect[0] + skills_rect[2]) * 0.5;
+        let skills_cy = (skills_rect[1] + skills_rect[3]) * 0.5;
+        let inv_rect = status_tabs::default_nav_tab_rect(StatusMenuTab::Inventory);
+        let inv_cx = (inv_rect[0] + inv_rect[2]) * 0.5;
+        let inv_cy = (inv_rect[1] + inv_rect[3]) * 0.5;
+
+        for is_igpu in [false, true] {
+            layer.set_integrated_gpu(is_igpu);
+            assert_eq!(
+                layer.hit_test_status_tab(skills_cx, skills_cy, (1280, 720)),
+                Some(StatusMenuTab::Skills),
+                "1280x720 tab hit-test must stay exact with is_integrated_gpu={is_igpu}"
+            );
+            assert!(layer.handle_status_tab_click(skills_cx, skills_cy, (1280, 720)));
+            assert_eq!(layer.active_status_tab(), StatusMenuTab::Skills);
+            assert!(layer.handle_status_tab_click(inv_cx, inv_cy, (1280, 720)));
+            assert_eq!(layer.active_status_tab(), StatusMenuTab::Inventory);
+        }
+    }
+
+    #[test]
+    fn wgpu_hud_warp_and_2x_supersampling_encode_with_zero_validation_errors() {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        });
+        let Some(adapter) = adapter else {
+            return;
+        };
+        let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("ui_layer hud warp & 2x supersampling test"),
+            required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+            ..Default::default()
+        })) else {
+            return;
+        };
+
+        let validation_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let (w, h) = (128u32, 72u32);
+        let hud_swf = build_synthetic_hud_swf_for_warp();
+        let pause_swf = build_synthetic_title_menu_swf();
+
+        let mut layer = WindowedUiLayer::with_bl2_hud_movie(
+            MovieDescriptor::new("UI_HUD/HUD.swf", hud_swf),
+            BTreeMap::new(),
+        );
+        layer.queue_bl2_pause_movie(
+            MovieDescriptor::new("UI_FrontEnd_TitleMenusClik/TitleMenusClik.swf", pause_swf),
+            BTreeMap::new(),
+        );
+        assert!(!layer.is_integrated_gpu(), "default discrete mode uses 2x supersampling");
+        layer
+            .attach(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb, (w, h))
+            .expect("attach windowed UI layer");
+
+        // Verify `Bl2HudDriver` enabled GPU warp BEFORE prewarm so `p1` scaled by `HUD_3D_SCALE`
+        // while `p1.health` stayed completely flat (no double-transform).
+        let hud_driver = layer.bl2_hud_driver().expect("bl2_hud driver must exist");
+        assert!(hud_driver.is_booted());
+        assert!(hud_driver.gpu_hud_warp());
+        assert!(hud_driver.is_3d_turn_applied());
+        let hud_handle = hud_driver.movie();
+        {
+            let player = layer.player_mut().expect("wgpu player");
+            let p1_xs = match player.get_variable(hud_handle, "p1._xscale").unwrap() {
+                AsValue::Number(n) => n,
+                other => panic!("expected Number for p1._xscale, got {other:?}"),
+            };
+            let hp_xs = match player.get_variable(hud_handle, "p1.health._xscale").unwrap() {
+                AsValue::Number(n) => n,
+                other => panic!("expected Number for p1.health._xscale, got {other:?}"),
+            };
+            assert!(
+                (p1_xs - 100.0 * crate::hud_movie::HUD_3D_SCALE).abs() < 0.1,
+                "p1._xscale must equal 100 * HUD_3D_SCALE, got {p1_xs}"
+            );
+            assert!(
+                (hp_xs - 100.0).abs() < 0.1,
+                "p1.health._xscale must remain flat 100.0 under GPU warp, got {hp_xs}"
+            );
+            let tex = player.render_to_texture(hud_handle).unwrap();
+            assert_eq!(
+                (tex.width(), tex.height()),
+                (w * 2, h * 2),
+                "discrete GPU HUD texture must be 2x supersampled"
+            );
+        }
+
+        let dst_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ui_layer 2x warp composite target"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let dst_view = dst_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let hud_state = sample_state();
+
+        // 1. Encode HUD at 2x (Render + ReuseCache) via GPU `Hud3dWarp`.
+        for (idx, dt) in [(0, 0.0f32), (1, 0.016f32)] {
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("hud warp 2x pass"),
+            });
+            layer
+                .encode_with_bl2_ui(&device, &mut encoder, &dst_view, (w, h), dt, None, Some(&hud_state), None)
+                .unwrap_or_else(|e| panic!("encode HUD frame {idx} failed: {e}"));
+            queue.submit([encoder.finish()]);
+        }
+        assert!(
+            layer
+                .hud_cache
+                .entries
+                .first()
+                .is_some_and(|e| e.hud_warp_bind_group.is_some()),
+            "cached BL2 HUD layer must carry persistent hud_warp_bind_group"
+        );
+        assert!(
+            layer.hud_cache_stats().0 >= 1,
+            "second idle HUD frame must hit ReuseCache via encode_hud_warp_bind_group"
+        );
+
+        // 2. Encode Front-End and Pause menus (`TitleMenusClik`) at 2x (`256x144` -> `128x72` target
+        //    with split-scissor rects clamped to logical target `(w, h)`).
+        let fe_state = FrontEndMenuState::default();
+        {
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("front-end 2x pass"),
+            });
+            assert!(
+                layer
+                    .encode_front_end(&device, &queue, &mut encoder, &dst_view, (w, h), &fe_state)
+                    .expect("encode_front_end 2x")
+            );
+            queue.submit([encoder.finish()]);
+        }
+        let pause_handle = layer.pause_movie.expect("pause/front-end movie handle");
+        {
+            let tex = layer
+                .player_mut()
+                .unwrap()
+                .render_to_texture(pause_handle)
+                .unwrap();
+            assert_eq!(
+                (tex.width(), tex.height()),
+                (w * 2, h * 2),
+                "discrete GPU TitleMenusClik texture must be 2x supersampled"
+            );
+        }
+
+        let mut pause_state = PauseMenuState::default();
+        pause_state.open = true;
+        {
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("pause 2x pass"),
+            });
+            assert!(
+                layer
+                    .encode_pause(&device, &queue, &mut encoder, &dst_view, (w, h), &pause_state)
+                    .expect("encode_pause 2x")
+            );
+            queue.submit([encoder.finish()]);
+        }
+
+        // 3. Switch to integrated GPU mode -> offscreen textures resize down to 1x (`128x72`) cleanly.
+        layer.set_integrated_gpu(true);
+        {
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("hud + pause 1x igpu pass"),
+            });
+            layer
+                .encode_with_bl2_ui(&device, &mut encoder, &dst_view, (w, h), 0.0, None, Some(&hud_state), None)
+                .expect("encode_with_bl2_ui 1x");
+            assert!(
+                layer
+                    .encode_pause(&device, &queue, &mut encoder, &dst_view, (w, h), &pause_state)
+                    .expect("encode_pause 1x")
+            );
+            queue.submit([encoder.finish()]);
+        }
+        {
+            let player = layer.player_mut().unwrap();
+            let hud_tex = player.render_to_texture(hud_handle).unwrap();
+            let pause_tex = player.render_to_texture(pause_handle).unwrap();
+            assert_eq!((hud_tex.width(), hud_tex.height()), (w, h), "iGPU HUD texture must be 1x");
+            assert_eq!(
+                (pause_tex.width(), pause_tex.height()),
+                (w, h),
+                "iGPU TitleMenusClik texture must be 1x"
+            );
+        }
+
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let validation_err = block_on(validation_scope.pop());
+        assert!(
+            validation_err.is_none(),
+            "expected 0 wgpu validation errors, got {validation_err:?}"
+        );
     }
 }
