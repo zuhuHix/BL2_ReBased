@@ -349,6 +349,7 @@ jobs:
           python - <<'PY'
           import os
           import pathlib
+          import re
           import subprocess
           import time
 
@@ -366,16 +367,16 @@ jobs:
           cache_mtime = None
           if marker.is_file():
               cache_sha = marker.read_text(encoding="utf-8").strip()
-              if cache_sha and subprocess.run(
+              if re.fullmatch(r"[0-9a-f]{40}", cache_sha) and subprocess.run(
                   ["git", "cat-file", "-e", f"{cache_sha}^{{commit}}"],
                   stdout=subprocess.DEVNULL,
                   stderr=subprocess.DEVNULL,
               ).returncode == 0:
-                  cache_mtime = int(marker.stat().st_mtime)
                   diff = subprocess.check_output(
                       ["git", "diff", "--no-renames", "--name-only", "-z", cache_sha, "HEAD", "--", "crates/"]
                   )
                   changed.update(p for p in diff.decode("utf-8", "surrogateescape").split("\0") if p)
+                  cache_mtime = int(marker.stat().st_mtime)
 
           if os.environ.get("EVENT") == "pull_request":
               base_sha = os.environ.get("BASE_SHA", "")
@@ -386,7 +387,9 @@ jobs:
                   )
                   changed.update(p for p in diff.decode("utf-8", "surrogateescape").split("\0") if p)
 
-          to_restore = tracked - changed
+          # Only backdate crates/ mtimes when target/.ow-ci-cache-sha is present and verified in git history;
+          # otherwise keep fresh checkout mtimes so Cargo safely recompiles all workspace crates.
+          to_restore = (tracked - changed) if cache_mtime is not None else set()
           restored = 0
           if to_restore:
               proc = subprocess.Popen(
@@ -439,7 +442,7 @@ jobs:
               proc.wait()
 
           dt = time.perf_counter() - t0
-          print(f"crates/ mtimes: tracked={len(tracked)} restored={restored} fresh_changed={len(changed & tracked)} elapsed={dt:.3f}s")
+          print(f"crates/ mtimes: cache_verified={cache_mtime is not None} tracked={len(tracked)} restored={restored} fresh_changed={len(changed & tracked)} elapsed={dt:.3f}s")
           PY
 
       - name: Toolchain
@@ -452,7 +455,7 @@ jobs:
 
       - name: Tests (ow-host only)
         if: needs.changes.outputs.rust_host_only == 'true'
-        run: cargo test -p ow-host --locked --lib --bins
+        run: cargo test -p ow-host --locked --all-targets
 
       - name: Tests (full workspace)
         if: needs.changes.outputs.rust_host_only != 'true'
