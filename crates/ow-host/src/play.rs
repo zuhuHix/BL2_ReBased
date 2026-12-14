@@ -61,6 +61,9 @@ use ow_save::model::{
     SaveMissionRecord, SaveMissionStatus, SaveSkillAllocation,
 };
 
+use crate::ai::{
+    WorldEncounterDirector, fallback_opening_zone_spawns,
+};
 use crate::ambient_vfx::AmbientVfxState;
 use crate::anim::arms::ArmsAction;
 use crate::anim::gpu::{SkinnedMaterialSpec, SkinnedMesh, SkinnedSharedPipelines, bind_normals};
@@ -83,8 +86,8 @@ use crate::fast_travel_movie::{
     FastTravelMissionEntry, FastTravelMissionIcon, FastTravelSortMode,
 };
 use crate::fast_travel_station::{
-    FastTravelStationsState, FastTravelWarpState, InstalledTravelDestination, MapTransitionRequest,
-    plan_fast_travel_transition,
+    FastTravelStationsState, FastTravelWarpState, InstalledTravelDestination, MapBiomeKind,
+    MapTransitionRequest, map_zone_profile_for, plan_fast_travel_transition,
 };
 use crate::frame::{self, Affine, Mat4, Placement, ToEngine, rotator_axes};
 use crate::gear_visuals::GearVisualSpec;
@@ -155,19 +158,27 @@ use crate::render::{
     resolve_bsp_material_input,
 };
 use crate::sanctuary_slice::{
-    ActionSkillRuntime, ActiveActionSkillKind, DEFAULT_RANGE_CENTER,
+    ActionSkillRuntime, ActiveActionSkillKind, CampaignMissionRunner, DEFAULT_RANGE_CENTER,
     DamageElement as RangeDamageElement, RANGE_SKIRMISHER_ID, RANGE_TARGET_DUMMY_ID,
     RangeKillEvent, SANCTUARY_FIRE_MISSION_PATH, SanctuaryFireMissionStage,
     SanctuaryFireMissionState, SanctuaryRangeCombatState, SanctuaryRangeCombatant,
     is_crit_hit_position, is_headshot_hit,
 };
 use crate::sim::{
-    GameplayStop, HostCommand, HudSnapshot, InventoryMouseCommand, LoadoutHudView, PlayActions,
-    PlayInput, ShotVfxEvent, ShotView, SimError, Simulation, Snapshot, StatusMenuAction, UiSnapshot,
-    ViewPose, WorldAudioCue,
+    DrivingVehicleHudSnapshot, GameplayStop, HostCommand, HudSnapshot, InventoryMouseCommand,
+    LoadoutHudView, PlayActions, PlayInput, ShotVfxEvent, ShotView, SimError, Simulation, Snapshot,
+    StatusMenuAction, UiSnapshot, ViewPose, WorldAudioCue,
 };
-use crate::skill_effects::LiveMayaSkillModifiers;
+use crate::skill_effects::{
+    ActionSkillPhase as SkillEffectsActionSkillPhase,
+    ActionSkillRuntime as SkillEffectsActionSkillRuntime, LiveMayaSkillModifiers,
+    VaultHunterCombatProfile,
+};
 use crate::terrain_draw::TerrainRenderer;
+use crate::vehicles::{
+    DEFAULT_VEHICLE_ENTER_RADIUS_UU, VehicleControlInput, VehicleSeatTransition,
+    VehicleWorldManager,
+};
 use crate::vendor_movie::{
     VendorAmmoPanelSnapshot, VendorAmmoPoolEntry, VendorCardDetail, VendorCardStat,
     VendorClickAction, VendorCompareArrow, VendorFunStatLine, VendorHealthShieldSnapshot,
@@ -759,6 +770,25 @@ pub struct PlayWorld {
     equipped_gear_stats: EquippedGearCombatStats,
     /// Account-wide toggleable Badass Rank combat profile (lane WD-INT / WD6; **UNVERIFIED**).
     badass_rank: BadassRankProfile,
+    /// Data-driven open-world enemy encounter director for combat maps (lane PHASE-BC-LIVE-WIRE,
+    /// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in; `None` on Sanctuary hub).
+    world_encounters: Option<WorldEncounterDirector>,
+    /// Active in-flight enemy projectiles fired by [`WorldEncounterDirector`] ranged enemies (`UNVERIFIED`).
+    enemy_projectiles: Vec<ActiveEnemyProjectile>,
+    /// Data-driven multi-mission campaign runner with NPC `!`/`?` markers and turn-in payouts
+    /// (lane PHASE-BC-LIVE-WIRE, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    campaign_missions: CampaignMissionRunner,
+    /// Authoritative 6-Vault-Hunter [`crate::skill_effects::ActionSkillRuntime`] driving Phaselock
+    /// (Converge/Helios/Ruin/Cloud Kill), Sabre Turret, Gunzerking, Decepti0n, Deathtrap, and Buzz Axe Rampage
+    /// (lane PHASE-BC-LIVE-WIRE, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    skill_runtime: SkillEffectsActionSkillRuntime,
+    /// Active incoming damage multiplier granted by Gunzerking / Buzz Axe Rampage (`0.5` active, `1.0` normal; `UNVERIFIED`).
+    skill_damage_taken_mult: f32,
+    /// Per-map Catch-A-Ride station kiosk and vehicle driving physics coordinator
+    /// (lane PHASE-BC-LIVE-WIRE, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    vehicles: VehicleWorldManager,
+    /// Cooldown (s) preventing repeated per-tick vehicle roadkill damage spam (`UNVERIFIED`).
+    vehicle_ram_cooldown_sec: f32,
 }
 
 /// Canonical 6-pool ammo keys matching `PlayWorld::ammo_reserves` (`[Pistol, SMG, AR, Shotgun, Sniper, Launcher]`).
@@ -1144,10 +1174,19 @@ impl PlayWorld {
             outdoor_encounters_seeded: false,
             equipped_gear_stats: EquippedGearCombatStats::default(),
             badass_rank: BadassRankProfile::default(),
+            world_encounters: None,
+            enemy_projectiles: Vec::new(),
+            campaign_missions: CampaignMissionRunner::new(),
+            skill_runtime: SkillEffectsActionSkillRuntime::for_class(VaultHunterClass::Siren),
+            skill_damage_taken_mult: 1.0,
+            vehicles: VehicleWorldManager::for_map("Sanctuary_P", false),
+            vehicle_ram_cooldown_sec: 0.0,
         }
     }
 
-    /// Configures the map display label surfaced in the Pause Menu header (Wave 2).
+    /// Configures the map display label surfaced in the Pause Menu header (Wave 2), initializes
+    /// Catch-A-Ride vehicle support from [`map_zone_profile_for`], and advances any matching
+    /// [`CampaignMissionRunner::record_map_arrival`] travel objectives (lane PHASE-BC-LIVE-WIRE; **UNVERIFIED**).
     pub fn with_map_name(mut self, name: impl Into<String>) -> Self {
         let trimmed = name.into();
         if !trimmed.trim().is_empty() {
@@ -1160,9 +1199,119 @@ impl PlayWorld {
                 self.visited_teleporters.push(clean.clone());
             }
             self.last_travel_station = clean.clone();
+            let zone_profile = map_zone_profile_for(&clean);
+            self.vehicles = VehicleWorldManager::for_map(&clean, zone_profile.supports_vehicles);
+            let arrival_toasts = self.campaign_missions.record_map_arrival(&clean);
+            if let Some(toast) = arrival_toasts.last() {
+                self.set_status_toast(toast.clone());
+            }
             self.map_label = clean;
         }
         self
+    }
+
+    /// Attaches a data-driven [`WorldEncounterDirector`] for combat maps (lane PHASE-BC-LIVE-WIRE,
+    /// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    pub fn with_world_encounters(mut self, director: WorldEncounterDirector) -> Self {
+        self.world_encounters = Some(director);
+        self
+    }
+
+    /// Read-only access to the attached [`WorldEncounterDirector`], if any.
+    pub fn world_encounters(&self) -> Option<&WorldEncounterDirector> {
+        self.world_encounters.as_ref()
+    }
+
+    /// Mutable access to the attached [`WorldEncounterDirector`], if any.
+    pub fn world_encounters_mut(&mut self) -> Option<&mut WorldEncounterDirector> {
+        self.world_encounters.as_mut()
+    }
+
+    /// Replaces the [`CampaignMissionRunner`] (lane PHASE-BC-LIVE-WIRE; **UNVERIFIED**).
+    pub fn with_campaign_missions(mut self, runner: CampaignMissionRunner) -> Self {
+        self.campaign_missions = runner;
+        let _ = self.campaign_missions.record_map_arrival(&self.map_label);
+        self
+    }
+
+    /// Hydrates `PlayWorld`'s [`CampaignMissionRunner`] from installed `CookedPCConsole` packages
+    /// (gracefully retaining clean-room fallbacks if absent; lane PHASE-BC-LIVE-WIRE; **UNVERIFIED**).
+    pub fn with_cooked_campaign_missions(mut self, cooked: &Path) -> Self {
+        let _ = self.campaign_missions.hydrate_from_cooked(cooked);
+        let _ = self.campaign_missions.record_map_arrival(&self.map_label);
+        self
+    }
+
+    /// Read-only access to the data-driven [`CampaignMissionRunner`].
+    pub fn campaign_missions(&self) -> &CampaignMissionRunner {
+        &self.campaign_missions
+    }
+
+    /// Mutable access to the data-driven [`CampaignMissionRunner`].
+    pub fn campaign_missions_mut(&mut self) -> &mut CampaignMissionRunner {
+        &mut self.campaign_missions
+    }
+
+    /// Read-only access to the 6-Vault-Hunter [`crate::skill_effects::ActionSkillRuntime`].
+    pub fn skill_runtime(&self) -> &SkillEffectsActionSkillRuntime {
+        &self.skill_runtime
+    }
+
+    /// Mutable access to the 6-Vault-Hunter [`crate::skill_effects::ActionSkillRuntime`].
+    pub fn skill_runtime_mut(&mut self) -> &mut SkillEffectsActionSkillRuntime {
+        &mut self.skill_runtime
+    }
+
+    /// Replaces the map's [`VehicleWorldManager`] (lane PHASE-BC-LIVE-WIRE; **UNVERIFIED**).
+    pub fn with_vehicles(mut self, manager: VehicleWorldManager) -> Self {
+        self.vehicles = manager;
+        self
+    }
+
+    /// Read-only access to the map's [`VehicleWorldManager`].
+    pub fn vehicles(&self) -> &VehicleWorldManager {
+        &self.vehicles
+    }
+
+    /// Mutable access to the map's [`VehicleWorldManager`].
+    pub fn vehicles_mut(&mut self) -> &mut VehicleWorldManager {
+        &mut self.vehicles
+    }
+
+    /// Synchronizes `skill_runtime` with the selected [`VaultHunterClass`], level, max health,
+    /// shield amount, and [`LiveMayaSkillModifiers`] (lane PHASE-BC-LIVE-WIRE; **UNVERIFIED**).
+    pub(super) fn sync_skill_runtime_profile(&mut self) {
+        let class = self.front_end_menu.selected_class;
+        let base_profile = VaultHunterCombatProfile::for_class(class);
+        let mut profile = if class == VaultHunterClass::Siren {
+            let mut p = base_profile.with_maya_skill_modifiers(&self.live_skill_mods);
+            // Fleet's shield-depleted move bonus is applied dynamically inside
+            // `skill_runtime.live_move_speed_multiplier()` from `cached_maya_mods.active_fleet_move_bonus`,
+            // so keep `profile.move_speed_scale` at the Siren baseline to avoid double-applying Fleet.
+            p.move_speed_scale = base_profile.move_speed_scale;
+            p
+        } else {
+            base_profile
+        };
+        if self.equipped_gear_stats.cooldown_rate_bonus.is_finite()
+            && self.equipped_gear_stats.cooldown_rate_bonus != 0.0
+        {
+            let cd_mult = (1.0 / (1.0 + self.equipped_gear_stats.cooldown_rate_bonus).max(0.25))
+                .clamp(0.25, 2.0);
+            profile.base_action_cooldown_sec =
+                (profile.base_action_cooldown_sec * cd_mult).clamp(0.5, 300.0);
+        }
+        let class_changed = self.skill_runtime.class() != class;
+        self.skill_runtime.set_profile(profile);
+        if class_changed {
+            self.skill_damage_taken_mult = 1.0;
+        }
+        self.skill_runtime
+            .set_player_level(self.player_level.clamp(1, 80) as u8);
+        self.skill_runtime
+            .set_player_max_health(self.host_max_health.max(1.0));
+        self.skill_runtime.set_shield_current(self.host_shield);
+        self.skill_runtime.set_maya_modifiers(self.live_skill_mods);
     }
 
     /// Configures the optional OWSV v1 save slot index for session persistence (lane WAB-INT; **UNVERIFIED**).
@@ -1454,6 +1603,8 @@ impl PlayWorld {
             self.action_skill = ActionSkillRuntime::new(kind);
             self.gunzerk_ammo_accum = 0.0;
         }
+        self.sync_skill_runtime_profile();
+        self.sync_active_weapon_skill_modifiers();
         self.sync_fleet_move_speed();
         if let Some(bridge) = self.action_bridge.as_ref() {
             bridge.set_selected_vault_hunter(vault_hunter_to_asset_id(class));
@@ -1848,6 +1999,20 @@ impl PlayWorld {
                     self.handle_range_kill_event(kill_ev);
                 }
             }
+            // Also apply Shield Break Nova to live `WorldEncounterDirector` enemies (lane PHASE-BC-LIVE-WIRE; UNVERIFIED).
+            let world_elem = match vfx_elem {
+                VfxElement::Fire => Some(crate::ai::ElementalDotKind::Fire),
+                VfxElement::Shock => Some(crate::ai::ElementalDotKind::Shock),
+                VfxElement::Corrosive => Some(crate::ai::ElementalDotKind::Corrosive),
+                VfxElement::Slag => Some(crate::ai::ElementalDotKind::Slag),
+                VfxElement::Kinetic | VfxElement::Explosive => None,
+            };
+            self.damage_enemies_in_radius(
+                self.mover.location,
+                f64::from(nova_rad),
+                nova_dmg,
+                world_elem,
+            );
         }
     }
 
@@ -1927,13 +2092,20 @@ impl PlayWorld {
             .iter()
             .map(|g| u32::from(g.bounce_count))
             .sum();
-        let enemy_positions: Vec<[f32; 3]> = self
+        let mut enemy_positions: Vec<[f32; 3]> = self
             .sanctuary_range
             .combatants()
             .iter()
             .filter(|c| c.alive)
             .map(|c| [c.location[0] as f32, c.location[1] as f32, c.location[2] as f32])
             .collect();
+        if let Some(director) = self.world_encounters.as_ref() {
+            for e in director.enemies().values() {
+                if e.is_alive() && e.location.iter().all(|c| c.is_finite()) {
+                    enemy_positions.push([e.location[0] as f32, e.location[1] as f32, e.location[2] as f32]);
+                }
+            }
+        }
         const RAY_SHAPE: Shape = Shape::Cylinder { radius: 4.0, half_height: 4.0 };
         let world = &self.world;
         let detonations = self.grenade_pool.step(dt, &enemy_positions, |from, to| {
@@ -2017,6 +2189,39 @@ impl PlayWorld {
                     self.handle_range_kill_event(kill_ev);
                 }
             }
+            // Also apply grenade AoE detonation to live `WorldEncounterDirector` enemies (lane PHASE-BC-LIVE-WIRE; UNVERIFIED).
+            let world_targets: Vec<(u64, [f64; 3])> = self
+                .world_encounters
+                .as_ref()
+                .map(|d| {
+                    d.enemies()
+                        .iter()
+                        .filter_map(|(&id, e)| e.is_alive().then_some((id, e.location)))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let world_elem = match det.element {
+                VfxElement::Fire => Some(crate::ai::ElementalDotKind::Fire),
+                VfxElement::Shock => Some(crate::ai::ElementalDotKind::Shock),
+                VfxElement::Corrosive => Some(crate::ai::ElementalDotKind::Corrosive),
+                VfxElement::Slag => Some(crate::ai::ElementalDotKind::Slag),
+                VfxElement::Kinetic | VfxElement::Explosive => None,
+            };
+            for (eid, loc) in world_targets {
+                let target_f32 = [loc[0] as f32, loc[1] as f32, loc[2] as f32];
+                let dmg = grenade_aoe_damage(&det, target_f32);
+                if dmg > 0.0 {
+                    let _ = self.damage_world_enemy(
+                        eid,
+                        dmg,
+                        world_elem,
+                        false,
+                        dmg * 0.25,
+                        3.0,
+                        Some(loc),
+                    );
+                }
+            }
         }
     }
 
@@ -2055,11 +2260,23 @@ impl PlayWorld {
             return;
         };
         let roid_bonus = std::mem::take(&mut self.pending_melee_roid_bonus);
-        let was_stealth = self.action_skill.stealth_active();
+        let was_stealth = self.skill_runtime.is_cloaked() || self.action_skill.stealth_active();
         let action_melee_mult = if was_stealth {
-            self.action_skill.break_deception_on_attack().1
+            let m = if self.skill_runtime.is_cloaked() {
+                let (_, melee_mult) = self.skill_runtime.break_cloak_bonus();
+                let mut dummy = ProjectileVisualFrame::default();
+                let evs = self.skill_runtime.on_player_attack();
+                self.process_skill_runtime_events(evs, &mut dummy);
+                let _ = self.action_skill.break_deception_on_attack();
+                melee_mult
+            } else {
+                self.action_skill.break_deception_on_attack().1
+            };
+            m
         } else {
-            self.action_skill.melee_damage_multiplier()
+            self.skill_runtime
+                .live_melee_multiplier()
+                .max(self.action_skill.melee_damage_multiplier())
         };
         let total_damage = ((strike.damage + roid_bonus) * action_melee_mult).max(1.0);
 
@@ -2142,9 +2359,61 @@ impl PlayWorld {
                 }
                 self.push_audio_cue(PlayAudioCue::MeleeImpact);
                 self.trigger_hitmarker(is_melee_crit, dmg_ev.killed, None);
+                if dmg_ev.killed && self.skill_runtime.is_melee_rampage() {
+                    let mut dummy = ProjectileVisualFrame::default();
+                    let evs = self.skill_runtime.on_melee_kill();
+                    self.process_skill_runtime_events(evs, &mut dummy);
+                }
                 for kill_ev in self.sanctuary_range.drain_kill_events() {
                     self.handle_range_kill_event(kill_ev);
                 }
+            }
+            return;
+        }
+        // Check `WorldEncounterDirector` enemies inside melee cone when no Sanctuary range target was hit.
+        let mut best_world: Option<(u64, [f64; 3], f64)> = None;
+        if let Some(director) = self.world_encounters.as_ref() {
+            for (&eid, e) in director.enemies() {
+                if !e.is_alive() || !e.location.iter().all(|v| v.is_finite()) {
+                    continue;
+                }
+                let target_pt = [e.location[0], e.location[1], e.location[2] + 32.0];
+                let dx = target_pt[0] - eye[0];
+                let dy = target_pt[1] - eye[1];
+                let dz = target_pt[2] - eye[2];
+                let dist = sqrt_f64(dx * dx + dy * dy + dz * dz);
+                if !dist.is_finite() || dist > max_range {
+                    continue;
+                }
+                let dot = if dist <= 1e-4 {
+                    1.0
+                } else {
+                    (dx * fwd[0] + dy * fwd[1] + dz * fwd[2]) / dist
+                };
+                if dot < MELEE_AIM_CONE_MIN_DOT {
+                    continue;
+                }
+                if best_world.as_ref().is_none_or(|(_, _, bd)| dist < *bd) {
+                    best_world = Some((eid, target_pt, dist));
+                }
+            }
+        }
+        if let Some((eid, hit_pt, _)) = best_world
+            && let Some(outcome) = self.damage_world_enemy(
+                eid,
+                total_damage,
+                None,
+                was_stealth,
+                0.0,
+                0.0,
+                Some(hit_pt),
+            )
+        {
+            self.push_audio_cue(PlayAudioCue::MeleeImpact);
+            if outcome.killed && self.skill_runtime.is_melee_rampage() {
+                let mut dummy = ProjectileVisualFrame::default();
+                let evs = self.skill_runtime.on_melee_kill();
+                self.process_skill_runtime_events(evs, &mut dummy);
             }
         }
     }
@@ -2381,24 +2650,37 @@ impl PlayWorld {
         if self.outdoor_encounters_seeded
             || is_sanctuary_map_label(&self.map_label)
             || is_front_end_menu_map(&self.map_label)
-            || !self.sanctuary_range.combatants().is_empty()
         {
             return;
         }
         self.outdoor_encounters_seeded = true;
-        let pos = [
-            self.spawn_location[0] as f32,
-            self.spawn_location[1] as f32,
-            self.spawn_location[2] as f32,
-        ];
-        let yaw_rad =
-            (f64::from(self.spawn_rotation.yaw) * std::f64::consts::TAU / 65536.0) as f32;
-        let level = self.player_level.clamp(1, 80) as u8;
-        let count = self
-            .sanctuary_range
-            .spawn_map_encounters(&self.map_label, pos, yaw_rad, level);
-        if count > 0 {
-            self.sync_sanctuary_range_snapshots();
+        // If `main.rs` (or a test) already attached a real `WorldEncounterDirector`, do not duplicate
+        // synthetic enemies into `sanctuary_range`. Otherwise seed both `sanctuary_range` (for WD-INT
+        // compatibility) and a fallback `WorldEncounterDirector` for the zone (`UNVERIFIED`).
+        if self.world_encounters.is_none() {
+            if self.sanctuary_range.combatants().is_empty() {
+                let pos = [
+                    self.spawn_location[0] as f32,
+                    self.spawn_location[1] as f32,
+                    self.spawn_location[2] as f32,
+                ];
+                let yaw_rad =
+                    (f64::from(self.spawn_rotation.yaw) * std::f64::consts::TAU / 65536.0) as f32;
+                let level = self.player_level.clamp(1, 80) as u8;
+                let count = self
+                    .sanctuary_range
+                    .spawn_map_encounters(&self.map_label, pos, yaw_rad, level);
+                if count > 0 {
+                    self.sync_sanctuary_range_snapshots();
+                }
+            }
+            let spawns = fallback_opening_zone_spawns(&self.map_label);
+            if !spawns.is_empty() {
+                self.world_encounters = Some(
+                    WorldEncounterDirector::new(spawns, 0x574F_524C_445F_4149)
+                        .with_enemy_level(self.player_level.max(1)),
+                );
+            }
         }
     }
 
@@ -2416,7 +2698,30 @@ impl PlayWorld {
                 });
             }
         }
-        if self.action_skill.is_active()
+        if let Some(director) = self.world_encounters.as_ref() {
+            for enemy in director.enemies().values() {
+                if enemy.is_alive() && enemy.location.iter().all(|v| v.is_finite()) {
+                    blips.push(MinimapBlip {
+                        world_pos: [
+                            enemy.location[0] as f32,
+                            enemy.location[1] as f32,
+                            enemy.location[2] as f32,
+                        ],
+                        kind: MinimapBlipKind::Enemy,
+                        host_label: Some(enemy.display_name().to_string()),
+                    });
+                }
+            }
+        }
+        if let Some(actor) = self.skill_runtime.deployed_actor()
+            && actor.position.iter().all(|v| v.is_finite())
+        {
+            blips.push(MinimapBlip {
+                world_pos: actor.position,
+                kind: MinimapBlipKind::TurretOrCompanion,
+                host_label: Some(self.skill_runtime.class().action_skill_name().to_string()),
+            });
+        } else if self.action_skill.is_active()
             && let Some(pos) = self.action_skill.deployable_pos
             && pos.iter().all(|v| v.is_finite())
         {
@@ -2461,6 +2766,33 @@ impl PlayWorld {
                     host_label: Some(mission.mission_title().to_string()),
                 });
             }
+        }
+        for marker in self.campaign_missions.npc_markers_for_map(&self.map_label) {
+            if (self.sanctuary_mission.is_some() || is_sanctuary_map_label(&self.map_label))
+                && marker.mission_id.eq_ignore_ascii_case("rock_paper_genocide_fire")
+            {
+                continue;
+            }
+            if marker.location_uu.iter().all(|v| v.is_finite()) {
+                blips.push(MinimapBlip {
+                    world_pos: [
+                        marker.location_uu[0] as f32,
+                        marker.location_uu[1] as f32,
+                        marker.location_uu[2] as f32,
+                    ],
+                    kind: MinimapBlipKind::MissionObjective,
+                    host_label: Some(marker.npc_name),
+                });
+            }
+        }
+        if let Some((wp_loc, wp_label)) = self.campaign_missions.active_waypoint_for_map(&self.map_label)
+            && wp_loc.iter().all(|v| v.is_finite())
+        {
+            blips.push(MinimapBlip {
+                world_pos: [wp_loc[0] as f32, wp_loc[1] as f32, wp_loc[2] as f32],
+                kind: MinimapBlipKind::MissionObjective,
+                host_label: Some(wp_label),
+            });
         }
         for p in self.loot.pickups() {
             if !p.position.iter().all(|v| v.is_finite()) {
@@ -2539,9 +2871,13 @@ impl PlayWorld {
                     (self.phaselock_play.active_remaining / self.phaselock_play.duration)
                         .clamp(0.0, 1.0),
                 )
+            } else if self.skill_runtime.phase() == SkillEffectsActionSkillPhase::Active {
+                Some(self.skill_runtime.active_fraction())
             } else {
                 None
             }
+        } else if self.skill_runtime.phase() == SkillEffectsActionSkillPhase::Active {
+            Some(self.skill_runtime.active_fraction())
         } else {
             self.action_skill.active_fraction()
         };
@@ -2631,6 +2967,7 @@ impl PlayWorld {
         let pl_duration = mods.phaselock_duration(PHASELOCK_DURATION_SECONDS);
         let pl_cooldown = mods.phaselock_cooldown(PHASELOCK_COOLDOWN_SECONDS);
         self.phaselock_play.apply_skill_tuning(pl_duration, pl_cooldown);
+        self.sync_skill_runtime_profile();
         self.sync_active_weapon_skill_modifiers();
         self.sync_fleet_move_speed();
     }
@@ -2692,9 +3029,15 @@ impl PlayWorld {
     /// `self.gun`, every slot in `self.loadout`, and any queued `pending_gun_swap` (also queuing a VM
     /// hitscan gun swap whenever modifiers change on a VM-handled hitscan weapon).
     fn sync_active_weapon_skill_modifiers(&mut self) {
-        let pl_active = self.phaselock_play.is_active();
+        let pl_active = self.phaselock_play.is_active()
+            || (self.front_end_menu.selected_class == VaultHunterClass::Siren
+                && self.skill_runtime.phase() == SkillEffectsActionSkillPhase::Active);
         let prev_wmods = self.gun.skill_modifiers();
-        let wmods = self.live_skill_mods.to_weapon_modifiers(pl_active);
+        let wmods = if self.front_end_menu.selected_class == VaultHunterClass::Siren {
+            self.live_skill_mods.to_weapon_modifiers(pl_active)
+        } else {
+            self.skill_runtime.live_weapon_multipliers()
+        };
         self.last_phaselock_active_for_skills = pl_active;
         self.gun.set_skill_modifiers(wmods);
         if let Some(loadout) = self.loadout.as_mut() {
@@ -2770,20 +3113,21 @@ impl PlayWorld {
         if self.down_constraints_active && self.down_constraints.phase != DownPhase::Alive {
             return;
         }
-        let bonus = self.live_skill_mods.move_speed_bonus;
-        let fleet_mult = if bonus.is_finite() && bonus > 0.0 && self.host_shield <= 0.0 {
-            f64::from((1.0 + bonus).clamp(0.5, 3.0))
+        self.skill_runtime.set_shield_current(self.host_shield);
+        self.skill_runtime.set_maya_modifiers(self.live_skill_mods);
+        let rt_move_mult = f64::from(self.skill_runtime.live_move_speed_multiplier().clamp(0.5, 3.0));
+        let legacy_skill_mult = f64::from(self.action_skill.move_speed_multiplier().clamp(0.5, 3.0));
+        let combined_skill_mult = if self.front_end_menu.selected_class == VaultHunterClass::Siren {
+            rt_move_mult
         } else {
-            1.0
+            rt_move_mult.max(legacy_skill_mult)
         };
-        let skill_speed_mult = f64::from(self.action_skill.move_speed_multiplier().clamp(0.5, 3.0));
         let ads_speed_mult = if self.ads_state.blend.is_finite() && self.ads_state.blend > 0.1 {
             f64::from(ads_foot_speed_scale(self.active_weapon_sight_part()))
         } else {
             1.0
         };
-        let target_speed =
-            self.standing_params.ground_speed * fleet_mult * skill_speed_mult * ads_speed_mult;
+        let target_speed = self.standing_params.ground_speed * combined_skill_mult * ads_speed_mult;
         if target_speed.is_finite() && target_speed > 0.0 {
             self.mover.params.ground_speed = target_speed;
         }
@@ -4301,21 +4645,27 @@ impl PlayWorld {
                     .action_skill_name()
                     .to_ascii_uppercase();
                 let mut hud = crate::sim::PhaselockHudState::default();
-                hud.cooldown_max = Some(self.action_skill.cooldown_duration_s);
-                let label = if self.action_skill.is_active() {
-                    hud.state_name = Some("Active".to_string());
-                    hud.duration_seconds = Some(self.action_skill.active_remaining_s);
-                    format!("{skill_name} ACTIVE")
-                } else if self.action_skill.cooldown_remaining_s > 0.0 {
-                    hud.state_name = Some("Cooldown".to_string());
-                    hud.on_cooldown = true;
-                    hud.cooldown_remaining = Some(self.action_skill.cooldown_remaining_s);
-                    let rem_secs = (self.action_skill.cooldown_remaining_s + 0.99).max(1.0) as u32;
-                    format!("{skill_name} ({rem_secs}S)")
-                } else {
-                    hud.state_name = Some("Ready".to_string());
-                    hud.cooldown_remaining = Some(0.0);
-                    format!("{skill_name} READY")
+                let cd_max = self.skill_runtime.profile().base_action_cooldown_sec;
+                hud.cooldown_max = Some(cd_max);
+                let label = match self.skill_runtime.phase() {
+                    SkillEffectsActionSkillPhase::Active => {
+                        hud.state_name = Some("Active".to_string());
+                        hud.duration_seconds = Some(self.skill_runtime.active_remaining_sec());
+                        format!("{skill_name} ACTIVE")
+                    }
+                    SkillEffectsActionSkillPhase::Cooldown => {
+                        let rem = self.skill_runtime.cooldown_remaining_sec();
+                        hud.state_name = Some("Cooldown".to_string());
+                        hud.on_cooldown = true;
+                        hud.cooldown_remaining = Some(rem);
+                        let rem_secs = (rem + 0.99).max(1.0) as u32;
+                        format!("{skill_name} ({rem_secs}S)")
+                    }
+                    _ => {
+                        hud.state_name = Some("Ready".to_string());
+                        hud.cooldown_remaining = Some(0.0);
+                        format!("{skill_name} READY")
+                    }
                 };
                 (label, hud)
             };
@@ -5808,7 +6158,78 @@ impl Simulation for PlayWorld {
             self.sync_fleet_move_speed();
             self.prev_location = self.mover.location;
             self.prev_eye = self.mover.eye();
-            self.mover.tick(&self.world, &input, dt);
+            self.vehicle_ram_cooldown_sec =
+                (self.vehicle_ram_cooldown_sec - DEFAULT_STEP_SECONDS).max(0.0);
+            let driving_active = self.vehicles.is_driving()
+                && self.fly.is_none()
+                && !self.is_in_respawn_cinematic()
+                && self.host_down.phase() == DownPhase::Alive;
+            if driving_active {
+                // Apply pending mouse turn to turret/chase camera aim while driving.
+                if input.yaw != 0 || input.pitch != 0 {
+                    self.mover.view.yaw = frame::normalize_axis(self.mover.view.yaw.wrapping_add(input.yaw));
+                    let next_pitch = self.mover.view.pitch.wrapping_add(input.pitch);
+                    self.mover.view.pitch = next_pitch.clamp(-14000, 14000);
+                }
+                let throttle = (if self.held.forward { 1.0 } else { 0.0 })
+                    - (if self.held.back { 1.0 } else { 0.0 });
+                let steer = (if self.held.right { 1.0 } else { 0.0 })
+                    - (if self.held.left { 1.0 } else { 0.0 });
+                let turret_yaw_rad =
+                    (f64::from(self.mover.view.yaw) * std::f64::consts::TAU / 65536.0) as f32;
+                let turret_pitch_rad =
+                    (f64::from(self.mover.view.pitch) * std::f64::consts::TAU / 65536.0) as f32;
+                let veh_input = VehicleControlInput {
+                    throttle,
+                    steer,
+                    handbrake: input.jump || self.held.jump,
+                    boost: self.held.fast,
+                    fire_turret: held,
+                    turret_yaw_rad,
+                    turret_pitch_rad,
+                };
+                // Query live collision ground Z & normal beneath the active vehicle (UNVERIFIED).
+                let (ground_z, ground_normal) = if let Some(v) = self.vehicles.active_vehicle()
+                    && !self.world.brushes().is_empty()
+                {
+                    const GROUND_PROBE: Shape = Shape::Cylinder { radius: 0.0, half_height: 0.0 };
+                    let start = [v.position[0], v.position[1], v.position[2] + 80.0];
+                    let end = [v.position[0], v.position[1], v.position[2] - 600.0];
+                    let tr = self.world.trace(&GROUND_PROBE, start, end);
+                    if tr.fraction < 1.0 && !tr.start_solid && tr.end[2].is_finite() {
+                        (Some(tr.end[2]), Some(tr.normal))
+                    } else {
+                        (None, None)
+                    }
+                } else {
+                    (None, None)
+                };
+                let veh_report = self.vehicles.step_all(
+                    veh_input,
+                    ground_z,
+                    ground_normal,
+                    DEFAULT_STEP_SECONDS,
+                );
+                if let Some(v) = self.vehicles.active_vehicle() {
+                    self.mover.location = v.position;
+                    self.mover.velocity = v.velocity;
+                }
+                if let Some(ref rep) = veh_report {
+                    self.apply_vehicle_combat_step(rep, &mut frame_projectile_visuals);
+                }
+                // Suppress on-foot weapon trigger while LMB fires the vehicle mounted turret.
+                held = false;
+            } else {
+                if !self.vehicles.vehicles.is_empty() {
+                    let _ = self.vehicles.step_all(
+                        VehicleControlInput::default(),
+                        None,
+                        None,
+                        DEFAULT_STEP_SECONDS,
+                    );
+                }
+                self.mover.tick(&self.world, &input, dt);
+            }
             self.sim_time_sec += DEFAULT_STEP_SECONDS;
             self.accumulator -= dt;
             taken += 1;
@@ -6178,11 +6599,17 @@ impl Simulation for PlayWorld {
                     self.target_registry.sync_range_health(tbl);
                 }
                 self.sync_sanctuary_range_targets_into_registry();
+                self.sync_world_encounters_snapshots_and_registry();
                 let pawn_targets = self.target_registry.collect_pawn_targets();
                 let dmg_log_before = self.projectile_damage_log.len();
                 if self.loadout.is_some()
                     || gun_uses_projectile_pipeline(&self.gun)
                     || (!self.sanctuary_range.combatants().is_empty() && self.gun.stats().is_ok())
+                    || (self
+                        .world_encounters
+                        .as_ref()
+                        .is_some_and(|w| w.active_enemy_count() > 0)
+                        && self.gun.stats().is_ok())
                 {
                     self.step_local_gun_and_spawn_projectiles(
                         step,
@@ -6261,86 +6688,100 @@ impl Simulation for PlayWorld {
                 self.sync_active_weapon_skill_modifiers();
             }
 
-            // 6-Vault-Hunter ActionSkillRuntime activation & ticking for non-Siren classes (lane WD-INT / WD5; UNVERIFIED).
+            // Unified 6-Vault-Hunter `skill_effects::ActionSkillRuntime` activation & ticking for ALL 6 classes
+            // (lane PHASE-BC-LIVE-WIRE, AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED host stand-in).
             let active_class = self.front_end_menu.selected_class;
-            if active_class != VaultHunterClass::Siren {
-                let player_pos_f32 = [
-                    self.mover.location[0] as f32,
-                    self.mover.location[1] as f32,
-                    self.mover.location[2] as f32,
-                ];
-                let player_yaw_rad =
-                    (f64::from(self.mover.view.yaw) * std::f64::consts::TAU / 65536.0) as f32;
-                if actions.phaselock && combat_actions_allowed {
+            self.sync_skill_runtime_profile();
+            let player_pos_f32 = [
+                self.mover.location[0] as f32,
+                self.mover.location[1] as f32,
+                self.mover.location[2] as f32,
+            ];
+            let [fwd_d, _, _] = rotator_axes(self.mover.view);
+            let player_fwd_f32 = [fwd_d[0] as f32, fwd_d[1] as f32, fwd_d[2] as f32];
+            let skill_enemies = self.collect_skill_runtime_enemies();
+            let prev_rt_phase = self.skill_runtime.phase();
+            // When Maya has an active live loadout, `self.phaselock_play` is the single authoritative
+            // Phaselock state machine (aim + LOS + Helios/Ruin/Elated/Sweet Release); keep `skill_runtime`
+            // out of Siren activation so Phaselock effects never double-fire or desync HUD/cooldown,
+            // while still ticking `skill_runtime` for Cloud Kill zones.
+            let siren_owned_by_phaselock_play =
+                active_class == VaultHunterClass::Siren && self.loadout.is_some();
+            if actions.phaselock && combat_actions_allowed && !siren_owned_by_phaselock_play {
+                let maya_mods_opt = (active_class == VaultHunterClass::Siren)
+                    .then_some(&self.live_skill_mods);
+                let act_events = self.skill_runtime.activate(
+                    player_pos_f32,
+                    player_fwd_f32,
+                    &skill_enemies,
+                    maya_mods_opt,
+                );
+                if active_class == VaultHunterClass::Siren
+                    && self.loadout.is_none()
+                    && self.gameplay.is_none()
+                    && self.skill_runtime.phase() == SkillEffectsActionSkillPhase::Active
+                {
+                    let mut stats = self.stats.borrow_mut();
+                    stats.phaselock_casts = stats.phaselock_casts.saturating_add(1);
+                }
+                self.process_skill_runtime_events(act_events, &mut frame_projectile_visuals);
+                // Mirror-activate legacy `sanctuary_slice::ActionSkillRuntime` for non-Siren WD-INT test parity
+                // (audio/toast/heal/cast count already emitted cleanly by `process_skill_runtime_events`).
+                if active_class != VaultHunterClass::Siren {
+                    let player_yaw_rad =
+                        (f64::from(self.mover.view.yaw) * std::f64::consts::TAU / 65536.0) as f32;
                     let kind = vault_hunter_to_action_skill(active_class);
                     let cd_mult = (1.0 / (1.0 + self.equipped_gear_stats.cooldown_rate_bonus).max(0.25))
                         .clamp(0.25, 2.0);
-                    if let Ok(ev) = self.action_skill.activate(
+                    let _ = self.action_skill.activate(
                         kind,
                         player_pos_f32,
                         player_yaw_rad,
                         cd_mult,
                         0.0,
-                    ) {
-                        self.push_audio_cue(action_skill_cue_for_class(vault_hunter_class_key(
-                            active_class,
-                        )));
-                        if ev.instant_heal_fraction > 0.0 {
-                            self.heal_host_player(self.host_max_health * ev.instant_heal_fraction);
-                        }
-                        self.set_status_toast(ev.status_toast);
-                        let mut stats = self.stats.borrow_mut();
-                        stats.phaselock_casts = stats.phaselock_casts.saturating_add(1);
-                    }
+                    );
                 }
-                let skill_rep = self.action_skill.step(
+            }
+            {
+                if active_class == VaultHunterClass::Assassin
+                    && self.skill_runtime.is_cloaked()
+                    && !self.action_skill.stealth_active()
+                {
+                    let break_evs = self.skill_runtime.on_player_attack();
+                    self.process_skill_runtime_events(break_evs, &mut frame_projectile_visuals);
+                }
+                let maya_mods_opt = (active_class == VaultHunterClass::Siren)
+                    .then_some(&self.live_skill_mods);
+                let tick_events = self.skill_runtime.tick(
                     DEFAULT_STEP_SECONDS,
                     player_pos_f32,
-                    &mut self.sanctuary_range,
+                    &skill_enemies,
+                    maya_mods_opt,
                 );
-                for [origin, target] in skill_rep.tracers {
-                    let tracer_elem = match self.action_skill.kind {
-                        ActiveActionSkillKind::Deathtrap => DamageElement::Shock,
-                        _ => DamageElement::Normal,
-                    };
-                    frame_projectile_visuals
-                        .elemental_tracers
-                        .push((origin, target, tracer_elem));
-                }
-                if skill_rep.shots_fired > 0 || skill_rep.damage_dealt > 0.0 {
-                    let tbl = self.sanctuary_range.pawn_health_table();
-                    self.target_registry.sync_range_health(&tbl);
-                    {
-                        let mut stats = self.stats.borrow_mut();
-                        stats.combat_hits = stats
-                            .combat_hits
-                            .saturating_add(u64::from(skill_rep.shots_fired.max(1)));
-                        stats.combat_kills =
-                            stats.combat_kills.saturating_add(u64::from(skill_rep.kills));
-                    }
-                    let elem_rgb = (self.action_skill.kind == ActiveActionSkillKind::Deathtrap)
-                        .then(|| RangeDamageElement::Shock.color_rgb());
-                    self.trigger_hitmarker(false, skill_rep.kills > 0, elem_rgb);
-                    for kill_ev in self.sanctuary_range.drain_kill_events() {
-                        self.handle_range_kill_event(kill_ev);
-                    }
-                }
-                if skill_rep.health_regen_fraction > 0.0 {
-                    self.heal_host_player(self.host_max_health * skill_rep.health_regen_fraction);
-                }
-                if skill_rep.ammo_regen_delta > 0.0 {
-                    self.gunzerk_ammo_accum += skill_rep.ammo_regen_delta;
-                    let whole = self.gunzerk_ammo_accum.floor() as i32;
-                    if whole > 0 {
-                        self.gunzerk_ammo_accum -= whole as f32;
-                        let fam = self.active_weapon_family();
-                        let fi = family_index(fam);
-                        self.ammo_reserves[fi] =
-                            self.ammo_reserves[fi].saturating_add(whole).min(self.ammo_caps[fi]);
-                        self.apply_ammo_reserve_to_loadout(fam);
-                    }
-                }
-                self.sync_fleet_move_speed();
+                self.process_skill_runtime_events(tick_events, &mut frame_projectile_visuals);
+            }
+            if active_class != VaultHunterClass::Siren {
+                // Keep legacy `action_skill` timers mirrored without double-dealing damage or double-healing.
+                let mut empty_range = SanctuaryRangeCombatState::empty();
+                let _ = self.action_skill.step(
+                    DEFAULT_STEP_SECONDS,
+                    player_pos_f32,
+                    &mut empty_range,
+                );
+            }
+            if self.skill_runtime.phase() != prev_rt_phase {
+                self.sync_active_weapon_skill_modifiers();
+            }
+            self.sync_fleet_move_speed();
+
+            // Step open-world `WorldEncounterDirector` enemies & incoming melee/projectile combat
+            // (lane PHASE-BC-LIVE-WIRE, AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED).
+            if self.world_encounters.is_some() {
+                self.step_world_encounters_and_enemy_projectiles(
+                    DEFAULT_STEP_SECONDS,
+                    &mut frame_projectile_visuals,
+                );
+                self.sync_world_encounters_snapshots_and_registry();
             }
 
             // Step hostile Sanctuary range combatants and route attacks into HostPlayDownRuntime (lane SL3; UNVERIFIED).
@@ -6348,7 +6789,7 @@ impl Simulation for PlayWorld {
                 let player_alive_for_range = self.host_down.phase() == DownPhase::Alive
                     && !self.is_player_downed_by_vm()
                     && !self.is_in_respawn_cinematic()
-                    && !self.action_skill.stealth_active();
+                    && !self.is_player_cloaked();
                 let attacks = self.sanctuary_range.step(
                     DEFAULT_STEP_SECONDS,
                     self.mover.location,
@@ -6596,8 +7037,69 @@ impl Simulation for PlayWorld {
                     };
 
                     if actions.interact && !interact_consumed {
+                        // Priority #2b: Catch-A-Ride vehicle exit / enter / station deploy (lane PHASE-BC-LIVE-WIRE; UNVERIFIED).
+                        if self.vehicles.is_driving() {
+                            if let Some(VehicleSeatTransition::Exited(dismount)) =
+                                self.vehicles.toggle_enter_exit(self.mover.location)
+                            {
+                                self.mover.location = dismount;
+                                self.mover.velocity = ZERO;
+                                let _ = self.mover.lift_out_of_solid(&self.world);
+                                self.prev_location = self.mover.location;
+                                self.prev_eye = self.mover.eye();
+                                self.set_status_toast("Exited Vehicle");
+                                let mut stats = self.stats.borrow_mut();
+                                stats.interact_uses = stats.interact_uses.saturating_add(1);
+                                interact_consumed = true;
+                            }
+                        } else if self.vehicles.supports_vehicles
+                            && self
+                                .vehicles
+                                .nearest_enterable_vehicle(
+                                    self.mover.location,
+                                    DEFAULT_VEHICLE_ENTER_RADIUS_UU,
+                                )
+                                .is_some()
+                        {
+                            if let Some(VehicleSeatTransition::Entered(v_idx)) =
+                                self.vehicles.toggle_enter_exit(self.mover.location)
+                            {
+                                let label = self
+                                    .vehicles
+                                    .vehicles
+                                    .get(v_idx)
+                                    .map_or("Vehicle", |v| v.chassis.label());
+                                self.set_status_toast(format!("Driving {label}"));
+                                let mut stats = self.stats.borrow_mut();
+                                stats.interact_uses = stats.interact_uses.saturating_add(1);
+                                interact_consumed = true;
+                            }
+                        } else if self.vehicles.supports_vehicles
+                            && let Some(st_idx) =
+                                self.vehicles.nearest_station_in_range(self.mover.location)
+                        {
+                            let chassis = self.vehicles.menu.selected_chassis;
+                            let turret = self.vehicles.menu.selected_turret;
+                            let skin = self.vehicles.menu.selected_skin_idx;
+                            let level = self.player_level.clamp(1, 80) as u8;
+                            if self
+                                .vehicles
+                                .deploy_vehicle(st_idx, chassis, turret, skin, level)
+                                .is_some()
+                            {
+                                self.vehicles.menu.cycle_chassis();
+                                self.set_status_toast(format!(
+                                    "Catch-A-Ride: Deployed {} ({})",
+                                    chassis.label(),
+                                    turret.label()
+                                ));
+                                let mut stats = self.stats.borrow_mut();
+                                stats.interact_uses = stats.interact_uses.saturating_add(1);
+                                interact_consumed = true;
+                            }
+                        }
                         // Priority #3: live ground loot pickup (checks backpack capacity before removing item!).
-                        if matches!(loot_aim, Some(LootAimTarget::Pickup(_))) {
+                        else if matches!(loot_aim, Some(LootAimTarget::Pickup(_))) {
                             let aimed_flavor = self.loot.peek_aimed_pickup().and_then(|p| p.flavor);
                             let blocked_by_full_backpack = self.loot.peek_aimed_pickup().is_some_and(|p| match &p.kind {
                                 LootPickupKind::Weapon { .. } => {
@@ -6692,6 +7194,15 @@ impl Simulation for PlayWorld {
                         // Priority #5b: Fast Travel Station (`[E] TRAVEL`).
                         else if ft_aim {
                             self.open_fast_travel_menu();
+                            {
+                                let mut stats = self.stats.borrow_mut();
+                                stats.interact_uses = stats.interact_uses.saturating_add(1);
+                            }
+                            interact_consumed = true;
+                        }
+                        // Priority #5c: Data-driven CampaignMissionRunner NPC `!`/`?` marker accept/turn-in
+                        // (lane PHASE-BC-LIVE-WIRE; UNVERIFIED).
+                        else if self.try_interact_campaign_npc_marker() {
                             {
                                 let mut stats = self.stats.borrow_mut();
                                 stats.interact_uses = stats.interact_uses.saturating_add(1);
@@ -6830,6 +7341,22 @@ impl Simulation for PlayWorld {
         let mut view = self.view(self.accumulator / dt);
         let mut menu_stage_fov_deg: Option<f32> = None;
         let mut menu_podium_avatar: Option<([f32; 3], Rotator)> = None;
+        if self.vehicles.is_driving()
+            && self.fly.is_none()
+            && !self.front_end_menu.open
+            && let Some(veh) = self.vehicles.active_vehicle()
+        {
+            let aim_yaw_rad = f64::from(self.mover.view.yaw) * std::f64::consts::TAU / 65536.0;
+            let aim_pitch_rad = f64::from(self.mover.view.pitch) * std::f64::consts::TAU / 65536.0;
+            let (cam_pos, cam_yaw, cam_pitch) = veh.chase_camera_pose(aim_yaw_rad, aim_pitch_rad);
+            let yaw_ru = (cam_yaw * 65536.0 / std::f64::consts::TAU).round() as i32;
+            let pitch_ru = (cam_pitch * 65536.0 / std::f64::consts::TAU).round() as i32;
+            view = ViewPose {
+                eye: [cam_pos[0] as f32, cam_pos[1] as f32, cam_pos[2] as f32],
+                rotation: Rotator::new(pitch_ru, frame::normalize_axis(yaw_ru), 0),
+                fly: false,
+            };
+        }
         if self.front_end_menu.open
             && self.fly.is_none()
             && let Some(stage) = self.menu_stage.as_ref()
@@ -6970,6 +7497,8 @@ impl Simulation for PlayWorld {
         };
         let interact_prompt = if !can_interact_in_world {
             None
+        } else if self.vehicles.is_driving() {
+            Some("[E] EXIT VEHICLE".to_string())
         } else {
             let hud_prompt = self
                 .last_hud
@@ -6977,6 +7506,27 @@ impl Simulation for PlayWorld {
                 .and_then(|h| h.target_prompt.clone());
             if hud_prompt.is_some() {
                 hud_prompt
+            } else if self.vehicles.supports_vehicles
+                && let Some(v_idx) = self
+                    .vehicles
+                    .nearest_enterable_vehicle(self.mover.location, DEFAULT_VEHICLE_ENTER_RADIUS_UU)
+            {
+                let label = self
+                    .vehicles
+                    .vehicles
+                    .get(v_idx)
+                    .map_or("VEHICLE", |v| v.chassis.label());
+                Some(format!("[E] ENTER {}", label.to_ascii_uppercase()))
+            } else if self.vehicles.supports_vehicles
+                && self
+                    .vehicles
+                    .nearest_station_in_range(self.mover.location)
+                    .is_some()
+            {
+                Some(format!(
+                    "[E] CATCH-A-RIDE: DEPLOY {}",
+                    self.vehicles.menu.selected_chassis.label().to_ascii_uppercase()
+                ))
             } else {
                 let eye = [f64::from(view.eye[0]), f64::from(view.eye[1]), f64::from(view.eye[2])];
                 let loot_aim = world_loot_aim;
@@ -6988,6 +7538,8 @@ impl Simulation for PlayWorld {
                     .and_then(|m| m.aim_prompt(eye, view.rotation))
                 {
                     Some(format!("[E] {prompt}"))
+                } else if let Some(prompt) = self.campaign_npc_interact_prompt() {
+                    Some(prompt)
                 } else if let Some((_, prompt)) = if !self.vendors.is_empty() {
                     self.vendors.update_aim(&self.world, eye, view.rotation)
                 } else {
@@ -7042,7 +7594,8 @@ impl Simulation for PlayWorld {
         let mission_tracker = self
             .sanctuary_mission
             .as_ref()
-            .and_then(SanctuaryFireMissionState::to_hud_tracker);
+            .and_then(SanctuaryFireMissionState::to_hud_tracker)
+            .or_else(|| self.campaign_missions.to_hud_tracker());
         let (down_phase, ffyl_remaining_ratio) = if self.host_down.phase() != DownPhase::Alive {
             (self.host_down.phase(), self.host_down.ffyl_remaining_ratio())
         } else if let Some(hud) = self.last_hud.as_ref()
@@ -7142,7 +7695,7 @@ impl Simulation for PlayWorld {
                 )
             })
             .collect();
-        let enemy_health_bars: Vec<OverheadEnemyBarView> = self
+        let mut enemy_health_bars: Vec<OverheadEnemyBarView> = self
             .sanctuary_range
             .enemy_health_bars()
             .into_iter()
@@ -7163,6 +7716,37 @@ impl Simulation for PlayWorld {
                 view
             })
             .collect();
+        if let Some(director) = self.world_encounters.as_ref() {
+            let pl_id = self.skill_runtime.phaselock_target_id();
+            for (&entity_id, enemy) in director.enemies() {
+                if !enemy.is_alive() || !enemy.location.iter().all(|c| c.is_finite()) {
+                    continue;
+                }
+                let head_z = enemy.location[2] as f32 + if enemy.is_boss { 145.0 } else { 105.0 };
+                let mut view = OverheadEnemyBarView::new(
+                    [enemy.location[0] as f32, enemy.location[1] as f32, head_z],
+                    enemy.display_name().to_string(),
+                    enemy.enemy_level,
+                    enemy.health_fraction(),
+                    enemy.shield_fraction(),
+                    enemy.max_shield > 0.0,
+                );
+                view.slagged = enemy.is_slagged();
+                view.burning = enemy
+                    .active_dots
+                    .iter()
+                    .any(|d| d.kind == crate::ai::ElementalDotKind::Fire && d.remaining_sec > 0.0);
+                view.electrocuted = enemy
+                    .active_dots
+                    .iter()
+                    .any(|d| d.kind == crate::ai::ElementalDotKind::Shock && d.remaining_sec > 0.0);
+                view.corroding = enemy.active_dots.iter().any(|d| {
+                    d.kind == crate::ai::ElementalDotKind::Corrosive && d.remaining_sec > 0.0
+                });
+                view.phaselocked = pl_id == Some((entity_id as u32) & !SKILL_RANGE_TARGET_ID_BIT);
+                enemy_health_bars.push(view);
+            }
+        }
         let dialog_subtitle = self.dialog_subtitle.clone();
         let front_end_menu = self
             .front_end_menu
@@ -7253,6 +7837,7 @@ impl Simulation for PlayWorld {
             }
         });
         let hide_viewmodel_for_scope = self.front_end_menu.open
+            || self.vehicles.is_driving()
             || (!modal_active && self.ads_state.should_hide_viewmodel());
         let hide_hip_crosshair = !modal_active && self.ads_state.should_hide_hip_crosshair();
         let grenade_counts = Some((self.grenade_count, self.grenade_max));
@@ -7302,11 +7887,44 @@ impl Simulation for PlayWorld {
             };
             (muzzle_pos, linear_rgb)
         });
+        let zone_profile = map_zone_profile_for(&self.map_label);
+        let biome_atmosphere = match zone_profile.biome {
+            MapBiomeKind::SanctuaryHub | MapBiomeKind::FrontEnd => None,
+            _ => Some(zone_profile.atmosphere_hint()),
+        };
+        let clear = if let Some(atmo) = biome_atmosphere {
+            [
+                f64::from(atmo.fog_tint[0].clamp(0.0, 1.0)) * 0.45 + crate::sim::STUB_CLEAR[0] * 0.55,
+                f64::from(atmo.fog_tint[1].clamp(0.0, 1.0)) * 0.45 + crate::sim::STUB_CLEAR[1] * 0.55,
+                f64::from(atmo.fog_tint[2].clamp(0.0, 1.0)) * 0.45 + crate::sim::STUB_CLEAR[2] * 0.55,
+                1.0,
+            ]
+        } else {
+            crate::sim::STUB_CLEAR
+        };
+        let campaign_npc_markers = self.campaign_missions.npc_markers_for_map(&self.map_label);
+        let (camp_title, camp_lines) = self.campaign_missions.hud_tracker_lines();
+        let campaign_tracker_lines = (!camp_title.is_empty()).then_some((camp_title, camp_lines));
+        let deployed_actor = self
+            .skill_runtime
+            .deployed_actor()
+            .cloned()
+            .map(|actor| (self.skill_runtime.archetype(), actor));
+        let vehicle_proxies = self.vehicles.render_proxies();
+        let driving_vehicle_hud = self.vehicles.active_vehicle().map(|v| DrivingVehicleHudSnapshot {
+            chassis_label: v.chassis.label().to_string(),
+            turret_label: v.turret.label().to_string(),
+            speed_uu: v.speed_uu,
+            boost_fuel: v.boost_fuel,
+            boost_active: v.boost_active,
+            health: v.health,
+            max_health: v.max_health,
+        });
         Ok(Snapshot {
             step: self.stats.borrow().steps,
             sim_time: self.sim_time,
             viewport: self.viewport,
-            clear: crate::sim::STUB_CLEAR,
+            clear,
             view: Some(view),
             finished,
             shot: self.last_shot.map(|(step, impact, damage_known)| ShotView {
@@ -7378,6 +7996,12 @@ impl Simulation for PlayWorld {
             fast_travel_warp_alpha,
             loot_container_updates,
             muzzle_light_flash,
+            biome_atmosphere,
+            campaign_npc_markers,
+            campaign_tracker_lines,
+            deployed_actor,
+            vehicle_proxies,
+            driving_vehicle_hud,
         })
     }
 }

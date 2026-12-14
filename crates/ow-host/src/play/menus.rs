@@ -69,6 +69,28 @@ impl PlayWorld {
             rec.active_tracked = tracked;
             save.missions.push(rec);
         }
+        // Persist completed data-driven CampaignMissionRunner IDs without duplicating Sanctuary Fire Mission
+        // (lane PHASE-BC-LIVE-WIRE, AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED).
+        for completed_id in self.campaign_missions.export_completed_ids() {
+            if completed_id.eq_ignore_ascii_case("rock_paper_genocide_fire")
+                && save
+                    .missions
+                    .iter()
+                    .any(|m| m.mission_path.eq_ignore_ascii_case(SANCTUARY_FIRE_MISSION_PATH))
+            {
+                continue;
+            }
+            if !save
+                .missions
+                .iter()
+                .any(|m| m.mission_path.eq_ignore_ascii_case(&completed_id))
+            {
+                let mut rec = SaveMissionRecord::default();
+                rec.mission_path = completed_id;
+                rec.status = SaveMissionStatus::Complete;
+                save.missions.push(rec);
+            }
+        }
         let clean_map = map_name.trim();
         let last_map_name = if clean_map.is_empty() {
             self.map_label.clone()
@@ -108,19 +130,37 @@ impl PlayWorld {
         for stage in PlayerSaveGame::canonical_load_order() {
             match stage {
                 LoadStage::IdentityAndLevel => {
-                    if let Some(cls) = VaultHunterClass::ALL.iter().copied().find(|c| {
-                        c.character_class_path()
-                            .eq_ignore_ascii_case(normalized.character.character_class.trim())
-                            || c.class_title()
-                                .eq_ignore_ascii_case(normalized.character.character_class.trim())
-                            || c.display_name()
-                                .eq_ignore_ascii_case(normalized.character.character_class.trim())
-                    }) {
-                        self.front_end_menu.selected_class = cls;
+                    let raw_cls = normalized.character.character_class.trim();
+                    let matched_cls = VaultHunterClass::ALL
+                        .iter()
+                        .copied()
+                        .find(|c| {
+                            c.character_class_path().eq_ignore_ascii_case(raw_cls)
+                                || c.class_title().eq_ignore_ascii_case(raw_cls)
+                                || c.display_name().eq_ignore_ascii_case(raw_cls)
+                        })
+                        .or_else(|| {
+                            use ow_save::bl2_sav::CharacterClass;
+                            match CharacterClass::from_player_class_path(raw_cls) {
+                                CharacterClass::Siren => Some(VaultHunterClass::Siren),
+                                CharacterClass::Soldier => Some(VaultHunterClass::Commando),
+                                CharacterClass::Mercenary => Some(VaultHunterClass::Gunzerker),
+                                CharacterClass::Assassin => Some(VaultHunterClass::Assassin),
+                                CharacterClass::Mechromancer => Some(VaultHunterClass::Mechromancer),
+                                CharacterClass::Psycho => Some(VaultHunterClass::Psycho),
+                                CharacterClass::Unknown => None,
+                            }
+                        });
+                    if let Some(cls) = matched_cls {
+                        self.select_vault_hunter(cls);
                     }
                     self.player_level = normalized.character.level.clamp(MIN_LEVEL, MAX_LEVEL);
                     self.player_experience = normalized.character.experience.max(0);
                     self.saved_skill_points_unspent = normalized.character.skill_points_unspent;
+                    if let Some(director) = self.world_encounters.as_mut() {
+                        director.set_enemy_level(self.player_level.max(1));
+                    }
+                    self.sync_skill_runtime_profile();
                     if let Some(mission) = self.sanctuary_mission.as_mut() {
                         let xp_pct = ((self.player_experience.rem_euclid(1000)) / 10) as u8;
                         mission.set_player_progression(self.player_level, xp_pct);
@@ -201,6 +241,30 @@ impl PlayWorld {
                             mission.set_tracked(rec.active_tracked);
                         }
                     }
+                    // Restore completed campaign missions from both OWSV and imported PC BL2 `.sav` paths
+                    // (lane PHASE-BC-LIVE-WIRE, AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED).
+                    let completed_campaign_ids: Vec<String> = normalized
+                        .missions
+                        .iter()
+                        .filter(|m| m.status == SaveMissionStatus::Complete)
+                        .filter_map(|m| {
+                            let path = m.mission_path.trim();
+                            self.campaign_missions
+                                .missions()
+                                .iter()
+                                .find(|def| {
+                                    def.id.eq_ignore_ascii_case(path)
+                                        || def
+                                            .package_object_path
+                                            .as_deref()
+                                            .is_some_and(|p| p.eq_ignore_ascii_case(path))
+                                })
+                                .map(|def| def.id.clone())
+                        })
+                        .collect();
+                    if !completed_campaign_ids.is_empty() {
+                        self.campaign_missions.import_completed_ids(&completed_campaign_ids);
+                    }
                 }
                 LoadStage::WorldAndTeleporters => {
                     if !normalized.world.visited_teleporters.is_empty() {
@@ -265,6 +329,104 @@ impl PlayWorld {
     /// Sets player credits balance directly (for synthetic host tests).
     pub fn set_player_money(&mut self, money: u32) {
         self.player_money = money;
+    }
+
+    /// Finds the nearest interactive [`crate::sanctuary_slice::NpcWorldMarker`] (`!` Available or `?` ReadyToTurnIn)
+    /// within interaction distance (`350 uu`), skipping `rock_paper_genocide_fire` when `sanctuary_mission`
+    /// already owns Marcus on `Sanctuary_P` (lane PHASE-BC-LIVE-WIRE, AI-assisted
+    /// (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    pub(super) fn nearest_campaign_npc_marker_in_range(
+        &self,
+    ) -> Option<crate::sanctuary_slice::NpcWorldMarker> {
+        let pos = self.mover.location;
+        if !pos.iter().all(|c| c.is_finite()) {
+            return None;
+        }
+        let max_dist = f64::from(ow_mission::interactive::PLAYER_INTERACTION_DISTANCE);
+        let markers = self.campaign_missions.npc_markers_for_map(&self.map_label);
+        let mut best: Option<(crate::sanctuary_slice::NpcWorldMarker, f64)> = None;
+        for marker in markers {
+            if (self.sanctuary_mission.is_some() || is_sanctuary_map_label(&self.map_label))
+                && marker.mission_id.eq_ignore_ascii_case("rock_paper_genocide_fire")
+            {
+                continue;
+            }
+            let dx = marker.location_uu[0] - pos[0];
+            let dy = marker.location_uu[1] - pos[1];
+            let dz = marker.location_uu[2] - pos[2];
+            let dist = sqrt_f64(dx * dx + dy * dy + dz * dz);
+            if dist.is_finite()
+                && dist <= max_dist
+                && best.as_ref().is_none_or(|(_, bd)| dist < *bd)
+            {
+                best = Some((marker, dist));
+            }
+        }
+        best.map(|(m, _)| m)
+    }
+
+    /// Formats the `[E]` HUD interact prompt for a nearby campaign NPC `!` or `?` marker (`UNVERIFIED`).
+    pub(super) fn campaign_npc_interact_prompt(&self) -> Option<String> {
+        let marker = self.nearest_campaign_npc_marker_in_range()?;
+        match marker.kind {
+            crate::sanctuary_slice::NpcMarkerKind::AvailableExclamation => {
+                Some(format!("[E] Talk to {} (!)", marker.npc_name))
+            }
+            crate::sanctuary_slice::NpcMarkerKind::TurnInQuestion => {
+                Some(format!("[E] Turn In to {} (?)", marker.npc_name))
+            }
+        }
+    }
+
+    /// Handles `[E]` interaction with the nearest campaign NPC `!`/`?` marker: accepts an `Available`
+    /// mission or turns in a `ReadyToTurnIn` mission, awarding XP/money/Eridium and surfacing dialog
+    /// toasts as HUD notifications (lane PHASE-BC-LIVE-WIRE, AI-assisted (Antigravity / Gemini 4 Neon);
+    /// **UNVERIFIED** host stand-in).
+    pub(super) fn try_interact_campaign_npc_marker(&mut self) -> bool {
+        let Some(marker) = self.nearest_campaign_npc_marker_in_range() else {
+            return false;
+        };
+        match marker.kind {
+            crate::sanctuary_slice::NpcMarkerKind::AvailableExclamation => {
+                if let Some(toast) = self.campaign_missions.accept_mission(&marker.mission_id) {
+                    let drained = self.campaign_missions.drain_dialog_toasts();
+                    let display = drained.last().cloned().unwrap_or(toast);
+                    self.push_audio_cue(PlayAudioCue::MissionAccept);
+                    self.set_dialog_subtitle(
+                        marker.npc_name,
+                        display.clone(),
+                        Self::DIALOG_SUBTITLE_DURATION_SEC,
+                    );
+                    self.set_status_toast(display);
+                    return true;
+                }
+            }
+            crate::sanctuary_slice::NpcMarkerKind::TurnInQuestion => {
+                if let Some(payout) = self.campaign_missions.turn_in_mission(&marker.mission_id) {
+                    self.player_money = self.player_money.saturating_add(payout.money);
+                    self.player_eridium = self.player_eridium.saturating_add(payout.eridium);
+                    if payout.xp > 0 {
+                        self.award_player_xp(payout.xp);
+                    }
+                    let drained = self.campaign_missions.drain_dialog_toasts();
+                    let display = drained.last().cloned().unwrap_or_else(|| {
+                        format!(
+                            "Mission Complete: {} (+{} XP, +${})",
+                            payout.mission_title, payout.xp, payout.money
+                        )
+                    });
+                    self.push_audio_cue(PlayAudioCue::MissionComplete);
+                    self.set_dialog_subtitle(
+                        marker.npc_name,
+                        display.clone(),
+                        Self::DIALOG_SUBTITLE_DURATION_SEC,
+                    );
+                    self.set_status_toast(display);
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Attaches loaded Sanctuary Fast Travel stations and New-U respawn exit points

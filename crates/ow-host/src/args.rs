@@ -17,8 +17,13 @@
 //!   of an early frame.
 //! - `ow-host --game <install> --play` (lane UNIFIED-BOOT; **UNVERIFIED**): unified real-BL2 default boot
 //!   into `Menumap` with `--front-end` active and `--save-slot 1` (when `--map`, `--front-end`, `--save-slot`,
-//!   `--play-script`, and `--screenshot` are omitted), so `CONTINUE` lights up automatically whenever
-//!   `local/saves/slot_1.owsv` exists and `NEW GAME` starts fresh in `Sanctuary_P`.
+//!   `--play-script`, `--screenshot`, and `--import-bl2-save` are omitted), so `CONTINUE` lights up automatically
+//!   whenever `local/saves/slot_1.owsv` exists and `NEW GAME` starts fresh in `Sanctuary_P`.
+//! - `--import-bl2-save FILE` (with `--play` or `--play-script`, lane PHASE-BC-LIVE-WIRE, AI-assisted
+//!   (Antigravity / Gemini 4 Neon); **UNVERIFIED**): imports a player's own PC Borderlands 2 `.sav` (`WSG`) file
+//!   via `ow_save::bl2_sav::import_bl2_sav_file`, applies its class, level, XP, money, Eridium, skills, and
+//!   missions live into `PlayWorld` (and persists to `--save-slot N` when given), launching into the save's
+//!   installed map when `--map` is not explicitly provided.
 //! - `ow-host --game <install> --map NAME --play` (lane H4-PLAY): walks the map as the pawn in the window, first
 //!   person, from its player start: WASD, the mouse, space to jump, Escape to let go of the cursor (a click takes it
 //!   again), F1 for the fly camera. Runs until the window is closed. `--play-script FILE` drives the pawn from a
@@ -60,8 +65,8 @@ pub const DEFAULT_UNIFIED_SAVE_SLOT: u32 = 1;
 pub const USAGE: &str = "usage: ow-host --game <Borderlands 2 install folder> [--window | --frames N [--time-limit S]] [--no-vsync]\n       \
                          [--map NAME [--size WxH] [--screenshot PATH]]\n       \
                          ow-host --game <Borderlands 2 install folder> --walk\n       \
-                         ow-host --game <Borderlands 2 install folder> [--map NAME] --play [--play-script FILE] [--weapon FILE] [--roll-gun QUERY]... [--arms DIR] [--pawn NAME DIR X Y Z YAW]... [--world-pawns DIR]... [--ui-swf FILE]... [--no-ui] [--no-world] [--fov DEG] [--save-slot N] [--front-end] [--size WxH] [--screenshot PATH] [--no-vsync]\n       \
-                         ow-host --game <Borderlands 2 install folder> --map NAME --play-script FILE [--weapon FILE] [--roll-gun QUERY]... [--ui-swf FILE]... [--no-world] [--save-slot N] [--front-end]\n       \
+                         ow-host --game <Borderlands 2 install folder> [--map NAME] --play [--play-script FILE] [--weapon FILE] [--roll-gun QUERY]... [--arms DIR] [--pawn NAME DIR X Y Z YAW]... [--world-pawns DIR]... [--ui-swf FILE]... [--no-ui] [--no-world] [--fov DEG] [--save-slot N] [--import-bl2-save FILE] [--front-end] [--size WxH] [--screenshot PATH] [--no-vsync]\n       \
+                         ow-host --game <Borderlands 2 install folder> --map NAME --play-script FILE [--weapon FILE] [--roll-gun QUERY]... [--ui-swf FILE]... [--no-world] [--save-slot N] [--import-bl2-save FILE] [--front-end]\n       \
                          ow-host --slice-gate [--cooked DIR | --game DIR] [--windowed [--size WxH] [--no-vsync]] [--past-errors] [--ui-swf FILE]...\n       \
                          ow-host --headless-probe";
 
@@ -127,6 +132,9 @@ pub enum Command {
         /// Optional OWSV v1 host-session persistence slot under ignored `local/saves/slot_<N>.owsv`
         /// (default `None` = stateless; lane WAB-INT, UNVERIFIED).
         save_slot: Option<u32>,
+        /// Optional PC Borderlands 2 `.sav` (`WSG`) file to import into `PlayWorld` on launch
+        /// (lane PHASE-BC-LIVE-WIRE, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+        import_bl2_save: Option<PathBuf>,
         /// Start in the native BL2 Front-End Main Menu / Character Select (`TitleMenusClik.swf`;
         /// default `false`; lane WAB-INT, UNVERIFIED).
         front_end: bool,
@@ -144,6 +152,9 @@ pub enum Command {
         /// Optional OWSV v1 host-session persistence slot under ignored `local/saves/slot_<N>.owsv`
         /// (default `None` = stateless; lane WAB-INT, UNVERIFIED).
         save_slot: Option<u32>,
+        /// Optional PC Borderlands 2 `.sav` (`WSG`) file to import into `PlayWorld` on launch
+        /// (lane PHASE-BC-LIVE-WIRE, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+        import_bl2_save: Option<PathBuf>,
         /// Start in the native Front-End Main Menu state (default `false`; lane WAB-INT, UNVERIFIED).
         front_end: bool,
     },
@@ -191,6 +202,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
     let mut no_ui = false;
     let mut fov_deg: Option<f64> = None;
     let mut save_slot: Option<u32> = None;
+    let mut import_bl2_save: Option<PathBuf> = None;
     let mut front_end = false;
     let mut slice_gate = false;
     let mut cooked: Option<PathBuf> = None;
@@ -342,6 +354,15 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
                     return Err("--save-slot given twice".into());
                 }
             }
+            "--import-bl2-save" => {
+                let path = it.next().ok_or("--import-bl2-save needs a .sav file")?;
+                if path.is_empty() {
+                    return Err("--import-bl2-save needs a non-empty file path".into());
+                }
+                if import_bl2_save.replace(PathBuf::from(path)).is_some() {
+                    return Err("--import-bl2-save given twice".into());
+                }
+            }
             "--front-end" => front_end = set_once(front_end, "--front-end")?,
             "--slice-gate" => slice_gate = set_once(slice_gate, "--slice-gate")?,
             "--windowed" => windowed = set_once(windowed, "--windowed")?,
@@ -386,6 +407,9 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
     if save_slot.is_some() && !play {
         return Err("--save-slot needs --play".into());
     }
+    if import_bl2_save.is_some() && !(play || play_script.is_some()) {
+        return Err("--import-bl2-save needs --play or --play-script".into());
+    }
     if front_end && !play {
         return Err("--front-end needs --play".into());
     }
@@ -416,6 +440,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
             || past_errors
             || fov_deg.is_some()
             || save_slot.is_some()
+            || import_bl2_save.is_some()
             || front_end
         {
             return Err("--headless-probe takes no other argument".into());
@@ -439,6 +464,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
             || screenshot.is_some()
             || fov_deg.is_some()
             || save_slot.is_some()
+            || import_bl2_save.is_some()
             || front_end
         {
             return Err("--slice-gate takes only --cooked/--game, --windowed, --past-errors, --ui-swf, --size and --no-vsync".into());
@@ -467,14 +493,26 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
         return Ok(Command::Walk { game });
     }
     if play || play_script.is_some() {
-        let unified_default_boot = play && map.is_none() && !front_end;
-        let effective_front_end = front_end || (play && map.is_none());
+        let unified_default_boot =
+            play && map.is_none() && !front_end && import_bl2_save.is_none();
+        let effective_front_end =
+            front_end || (play && map.is_none() && import_bl2_save.is_none());
         let effective_save_slot = save_slot.or_else(|| {
             (unified_default_boot && play_script.is_none() && screenshot.is_none())
                 .then_some(DEFAULT_UNIFIED_SAVE_SLOT)
         });
         let map = map
-            .or_else(|| play.then(|| crate::pause_movie::FRONT_END_MENU_MAP_NAME.to_string()))
+            .or_else(|| {
+                if play {
+                    Some(if effective_front_end {
+                        crate::pause_movie::FRONT_END_MENU_MAP_NAME.to_string()
+                    } else {
+                        crate::pause_movie::DEFAULT_LIVE_PLAY_MAP_NAME.to_string()
+                    })
+                } else {
+                    None
+                }
+            })
             .ok_or("--play-script without --play needs --map")?;
         if window || frames.is_some() || time_limit.is_some() {
             return Err("--play runs until it is closed or its script ends: no --window, --frames or --time-limit".into());
@@ -497,6 +535,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
                 no_ui,
                 fov_deg: fov_deg.unwrap_or(crate::play::PLAY_DEFAULT_FOV_DEG),
                 save_slot: effective_save_slot,
+                import_bl2_save,
                 front_end: effective_front_end,
             });
         }
@@ -513,6 +552,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
             world: !no_world,
             ui_swfs,
             save_slot,
+            import_bl2_save,
             front_end,
         });
     }
@@ -651,6 +691,7 @@ mod tests {
                 no_ui: false,
                 fov_deg: crate::play::PLAY_DEFAULT_FOV_DEG,
                 save_slot: None,
+                import_bl2_save: None,
                 front_end: false,
             })
         );
@@ -673,6 +714,7 @@ mod tests {
                 no_ui: false,
                 fov_deg: crate::play::PLAY_DEFAULT_FOV_DEG,
                 save_slot: None,
+                import_bl2_save: None,
                 front_end: false,
             })
         );
@@ -695,6 +737,7 @@ mod tests {
                 no_ui: false,
                 fov_deg: crate::play::PLAY_DEFAULT_FOV_DEG,
                 save_slot: None,
+                import_bl2_save: None,
                 front_end: false,
             })
         );
@@ -709,6 +752,7 @@ mod tests {
                 world: true,
                 ui_swfs: Vec::new(),
                 save_slot: None,
+                import_bl2_save: None,
                 front_end: false,
             })
         );
@@ -723,6 +767,7 @@ mod tests {
                 world: true,
                 ui_swfs: vec!["hud.swf".into()],
                 save_slot: None,
+                import_bl2_save: None,
                 front_end: false,
             })
         );
@@ -763,6 +808,7 @@ mod tests {
                 no_ui: false,
                 fov_deg: crate::play::PLAY_DEFAULT_FOV_DEG,
                 save_slot: None,
+                import_bl2_save: None,
                 front_end: false,
             })
         );
@@ -940,6 +986,7 @@ mod tests {
                 no_ui: false,
                 fov_deg: crate::play::PLAY_DEFAULT_FOV_DEG,
                 save_slot: None,
+                import_bl2_save: None,
                 front_end: true,
             })
         );
@@ -979,6 +1026,7 @@ mod tests {
                 no_ui: false,
                 fov_deg: crate::play::PLAY_DEFAULT_FOV_DEG,
                 save_slot: Some(DEFAULT_UNIFIED_SAVE_SLOT),
+                import_bl2_save: None,
                 front_end: true,
             })
         );
@@ -1020,6 +1068,57 @@ mod tests {
         ));
         // Headless `--play-script` without `--play` still requires `--map`.
         assert!(p(&["--game", "X", "--play-script", "w.txt"]).is_err());
+    }
+
+    #[test]
+    fn import_bl2_save_flag_parses_and_rejects_invalid_combinations() {
+        assert!(matches!(
+            p(&["--game", "X", "--play", "--import-bl2-save", "Save0001.sav"]),
+            Ok(Command::Play {
+                ref map,
+                import_bl2_save: Some(ref path),
+                front_end: false,
+                save_slot: None,
+                ..
+            }) if map == crate::pause_movie::DEFAULT_LIVE_PLAY_MAP_NAME
+                && path == &PathBuf::from("Save0001.sav")
+        ));
+        assert!(matches!(
+            p(&[
+                "--game", "X", "--map", "SouthernShelf_P", "--play",
+                "--save-slot", "3", "--import-bl2-save", "my_save.sav",
+            ]),
+            Ok(Command::Play {
+                ref map,
+                save_slot: Some(3),
+                import_bl2_save: Some(ref path),
+                front_end: false,
+                ..
+            }) if map == "SouthernShelf_P" && path == &PathBuf::from("my_save.sav")
+        ));
+        assert!(matches!(
+            p(&[
+                "--game", "X", "--map", "Glacial_P", "--play-script", "walk.txt",
+                "--import-bl2-save", "synth.sav",
+            ]),
+            Ok(Command::PlayHeadless {
+                ref map,
+                import_bl2_save: Some(ref path),
+                ..
+            }) if map == "Glacial_P" && path == &PathBuf::from("synth.sav")
+        ));
+        for bad in [
+            &["--game", "X", "--import-bl2-save", "a.sav"][..],
+            &["--game", "X", "--window", "--import-bl2-save", "a.sav"],
+            &["--game", "X", "--walk", "--import-bl2-save", "a.sav"],
+            &["--slice-gate", "--import-bl2-save", "a.sav"],
+            &["--headless-probe", "--import-bl2-save", "a.sav"],
+            &["--game", "X", "--play", "--import-bl2-save"],
+            &["--game", "X", "--play", "--import-bl2-save", ""],
+            &["--game", "X", "--play", "--import-bl2-save", "a.sav", "--import-bl2-save", "b.sav"],
+        ] {
+            assert!(p(bad).is_err(), "{bad:?} was accepted");
+        }
     }
 
     #[test]
