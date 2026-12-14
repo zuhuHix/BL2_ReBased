@@ -1329,10 +1329,20 @@ impl PlayWorld {
     }
 
     /// Snaps a story actor's ground-contact Z coordinate (`feet_pos_uu[2]`) onto real walkable
-    /// collision geometry beneath `(x, y)` using a downward ray probe `(feet_z + 180) -> (feet_z - 360)`
-    /// whenever `self.world` has collision brushes; falls back cleanly to `feet_pos_uu[2]` when no
-    /// surface is hit or in headless/synthetic runs without collision geometry (lane STORY-C3,
-    /// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host ground-snap heuristic).
+    /// collision geometry beneath `(x, y)` using a bounded two-stage downward cylinder sweep
+    /// `(feet_z + 90) -> (feet_z - 140)` whenever `self.world` has collision brushes:
+    /// 1. Center-line probe (`Shape::Cylinder { radius: 0.0, half_height: 8.0 }`) for exact
+    ///    slope-free contact on flat/sloped brushes and zero-thickness terrain triangles
+    ///    (`Brush::from_triangle`, which a zero-half-height ray tunnels through because
+    ///    `enter == leave` in `clip()`).
+    /// 2. Character-footprint fallback (`Shape::Cylinder { radius: 24.0, half_height: 8.0 }`)
+    ///    when the center-line falls through a narrow seam between discrete static-mesh
+    ///    floor/ice plates (such as `Glacial_P`'s snow/ice plates over the deep canyon floor).
+    ///
+    /// Falls back cleanly to `feet_pos_uu[2]` when no walkable surface (`normal.z >= 0.5`) lies
+    /// within `[feet_z - 140, feet_z + 90]` or in headless/synthetic runs without collision
+    /// geometry (lanes STORY-C3 / STORY-CLAPTRAP-FRAMING, AI-assisted (Antigravity / Gemini 4 Neon);
+    /// **UNVERIFIED** host ground-snap heuristic).
     pub(super) fn snap_story_actor_feet_z(&self, feet_pos_uu: [f32; 3]) -> f32 {
         if !feet_pos_uu.iter().all(|c| c.is_finite()) {
             return if feet_pos_uu[2].is_finite() { feet_pos_uu[2] } else { 0.0 };
@@ -1340,28 +1350,33 @@ impl PlayWorld {
         if self.world.brushes().is_empty() {
             return feet_pos_uu[2];
         }
-        const GROUND_PROBE: Shape = Shape::Cylinder { radius: 0.0, half_height: 0.0 };
-        let start = [
-            f64::from(feet_pos_uu[0]),
-            f64::from(feet_pos_uu[1]),
-            f64::from(feet_pos_uu[2]) + 180.0,
+        const PROBE_HALF_HEIGHT_UU: f64 = 8.0;
+        const PROBE_UP_UU: f64 = 90.0;
+        const PROBE_DOWN_UU: f64 = 140.0;
+        const PROBES: [Shape; 2] = [
+            Shape::Cylinder { radius: 0.0, half_height: PROBE_HALF_HEIGHT_UU },
+            Shape::Cylinder { radius: 24.0, half_height: PROBE_HALF_HEIGHT_UU },
         ];
-        let end = [
-            f64::from(feet_pos_uu[0]),
-            f64::from(feet_pos_uu[1]),
-            f64::from(feet_pos_uu[2]) - 360.0,
-        ];
-        let tr = self.world.trace(&GROUND_PROBE, start, end);
-        if tr.fraction < 1.0
-            && !tr.start_solid
-            && tr.end[2].is_finite()
-            && tr.normal[2].is_finite()
-            && tr.normal[2] >= 0.5
-        {
-            tr.end[2] as f32
-        } else {
-            feet_pos_uu[2]
+        let x = f64::from(feet_pos_uu[0]);
+        let y = f64::from(feet_pos_uu[1]);
+        let z = f64::from(feet_pos_uu[2]);
+        let start = [x, y, z + PROBE_UP_UU + PROBE_HALF_HEIGHT_UU];
+        let end = [x, y, z - PROBE_DOWN_UU + PROBE_HALF_HEIGHT_UU];
+        for probe in &PROBES {
+            let tr = self.world.trace(probe, start, end);
+            if tr.fraction < 1.0
+                && !tr.start_solid
+                && tr.end[2].is_finite()
+                && tr.normal[2].is_finite()
+                && tr.normal[2] >= 0.5
+            {
+                let snapped = tr.end[2] - PROBE_HALF_HEIGHT_UU;
+                if snapped.is_finite() {
+                    return snapped as f32;
+                }
+            }
         }
+        feet_pos_uu[2]
     }
 
     /// Returns the player capsule half-height in UE3 uu (falling back to `78.0` if non-finite).
@@ -10586,6 +10601,75 @@ mod ui_parity_a_enemy_gating_tests {
         assert!(
             s_los.hud.as_ref().and_then(|h| h.target_enemy_hud.as_ref()).is_none(),
             "looking away from boss must still keep target_enemy_hud None"
+        );
+    }
+
+    #[test]
+    fn story_c3_snap_story_actor_feet_z_handles_terrain_triangles_plate_seams_and_deep_voids() {
+        // 1. Zero-thickness terrain triangle (`Brush::from_triangle`) at Z = 120.0 must be caught
+        //    instead of tunneled through (a zero-half-height probe gives `enter == leave` in clip()).
+        let tri = Brush::from_triangle(
+            [-200.0, -200.0, 120.0],
+            [200.0, -200.0, 120.0],
+            [0.0, 200.0, 120.0],
+            1,
+        )
+        .expect("synthetic terrain triangle");
+        let sim_tri = PlayWorld::new(
+            CollisionWorld::new(vec![tri]),
+            Mover::spawn(MovementParams::maya(), [0.0, 0.0, 200.0], Rotator::new(0, 0, 0)),
+            None,
+            Rc::new(RefCell::new(PlayStats::default())),
+        );
+        let z_tri = sim_tri.snap_story_actor_feet_z([0.0, 0.0, 150.0]);
+        assert!(
+            (z_tri - 120.0).abs() < 1.0,
+            "expected terrain triangle snap near Z=120.0, got {z_tri}"
+        );
+
+        // 2. Narrow seam (10 uu) beside a discrete snow/ice plate at Z=100 over a buried canyon
+        //    floor at Z=-175 (-275 uu below): Stage-2 footprint probe catches the upper plate
+        //    at Z=100 and never drops the actor -275 uu into the canyon below.
+        let seam_world = CollisionWorld::new(vec![
+            synth_box([10.0, -100.0, 85.0], [200.0, 100.0, 100.0], 10),
+            synth_box([-500.0, -500.0, -210.0], [500.0, 500.0, -175.0], 11),
+        ]);
+        let sim_seam = PlayWorld::new(
+            seam_world,
+            Mover::spawn(MovementParams::maya(), [0.0, 0.0, 180.0], Rotator::new(0, 0, 0)),
+            None,
+            Rc::new(RefCell::new(PlayStats::default())),
+        );
+        let z_seam = sim_seam.snap_story_actor_feet_z([0.0, 0.0, 100.0]);
+        assert!(
+            (z_seam - 100.0).abs() < 1.0,
+            "expected character-footprint fallback to catch plate at Z=100.0 across 10 uu seam, got {z_seam}"
+        );
+
+        // 3. Open gap above a deep floor (-275 uu below, outside the -140 uu downward bound):
+        //    must keep input feet_z (100.0) instead of plunging to -175.0.
+        let z_deep_void = sim_seam.snap_story_actor_feet_z([-200.0, 0.0, 100.0]);
+        assert!(
+            (z_deep_void - 100.0).abs() < 1e-3,
+            "must not drop actor -275 uu past the -140 uu downward snap bound, got {z_deep_void}"
+        );
+
+        // 4. Overhead roof at Z=[140..180] above floor at Z=0: starting at feet_z + 90 + 8 = 98
+        //    avoids `start_solid` inside the ceiling and snaps cleanly to Z=0.0.
+        let roofed_world = CollisionWorld::new(vec![
+            synth_box([-500.0, -500.0, -40.0], [500.0, 500.0, 0.0], 20),
+            synth_box([-500.0, -500.0, 140.0], [500.0, 500.0, 180.0], 21),
+        ]);
+        let sim_roofed = PlayWorld::new(
+            roofed_world,
+            Mover::spawn(MovementParams::maya(), [0.0, 0.0, 80.0], Rotator::new(0, 0, 0)),
+            None,
+            Rc::new(RefCell::new(PlayStats::default())),
+        );
+        let z_roofed = sim_roofed.snap_story_actor_feet_z([0.0, 0.0, 4.0]);
+        assert!(
+            z_roofed.abs() < 1.0,
+            "expected roofed snap to clear ceiling at Z=140 and land on Z=0.0, got {z_roofed}"
         );
     }
 }
