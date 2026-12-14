@@ -3,8 +3,9 @@
 //! WB3-FRONTEND-MAIN-MENU-AND-CHARACTER-SELECT (`lane/wb3-frontend-main-menu-and-character-select`),
 //! lane WD4 (`lane/wd4-transparent-frontend-backdrop-and-podium`), lane WE3
 //! (`lane/we3-menumap-stage-extractor-and-camera`), lane POLISH-UI
-//! (`lane/polish-home-menu-ui-focus-and-tilt`), and lane PARTY-FONT-FIX
-//! (`lane/polish-party-list-row-font-fix`).
+//! (`lane/polish-home-menu-ui-focus-and-tilt`), lane PARTY-FONT-FIX
+//! (`lane/polish-party-list-row-font-fix`), and lane UI-PARITY-B
+//! (`lane/ui-parity-b-title-menus-text-parity`).
 //! Native Borderlands 2 Scaleform `UI_FrontEnd_TitleMenusClik.TitleMenusClik` Pause Menu and
 //! Front-End Title Menu (`Continue`, `New Game`, `Select Character`, `Options`, `Quit`) driver
 //! for `ow-host` over embedded Ruffle 0.7.1 (`crate::ui::RuffleMoviePlayer`) using
@@ -129,8 +130,21 @@ const MENU_CAMERA_FACING_DOT_MIN: f64 = 0.25;
 /// stand-in).
 const FALLBACK_MENU_CAMERA_DISTANCE_UU: f64 = 125.0;
 
-/// Universal footer tooltip text colour and size (`#A4E8F3` at `SIZE="15"`, matching StatusMenu;
-/// exact point size inside `TitleMenusClik` remains `UNVERIFIED`).
+/// Observed `TitleMenusClik.swf` `DefineEditText` id 168 (`menu.inner.menuHeader.menuHeaderText`,
+/// placed in Sprite 169 at `(2.0, -15.55)` scale `1.0`): `font_id = 65` (`$WillowBody`, 293 full
+/// glyphs imported from `gfxfontlib.swf`; `UI_FontsEn.FontsEn` exports `$WillowBody`,
+/// `$WillowCompact`, and `$WillowTechNumbers` — there is no `$WillowHead` alias in `FontsEn`),
+/// `font_height = 360 twips` (`18px`), `color = #A4E8F3`, `align = LEFT`, `use_outlines = true`.
+/// Visual match confirmed against real BL2 captures `03_real_pause_menu.png` & `00b_menu.png`;
+/// explicit Ruffle `htmlText` font disambiguation is `UNVERIFIED` in the running game (AI-assisted
+/// (Antigravity / Gemini 4 Neon), Lane UI-PARITY-B).
+const MENU_HEADER_FONT: &str = "$WillowBody";
+const MENU_HEADER_COLOR: &str = "#A4E8F3";
+const MENU_HEADER_SIZE: u32 = 18;
+
+/// Universal footer tooltip text colour and size matching `TitleMenusClik.swf` `DefineEditText`
+/// ids 165 (`16x9`) and 170 (`4x3`): `font_id = 65` (`$WillowBody`), `size = 15px` (300 twips),
+/// `color = #A4E8F3`, `align = RIGHT`.
 const TOOLTIP_COLOR: &str = "#A4E8F3";
 const TOOLTIP_SIZE: u32 = 15;
 
@@ -306,8 +320,17 @@ impl PauseMenuState {
             active_mission: Some("Plan B".to_string()),
             player_name: Some("Maya".to_string()),
             player_level: Some(8),
+            class_icon: Some(VaultHunterClass::Siren.player_list_class_icon_url().to_string()),
             ..Self::default()
         }
+    }
+
+    /// Builder helper setting the `PlayerInfoClip` class icon movie path shown next to player
+    /// level in top-right `playerList` (AI-assisted (Antigravity / Gemini 4 Neon), Lane
+    /// UI-PARITY-B; `UNVERIFIED` live).
+    pub fn with_class_icon(mut self, class_icon: impl Into<String>) -> Self {
+        self.class_icon = Some(class_icon.into());
+        self
     }
 
     /// Builder helper setting the active mission title displayed in top-right `playerList`.
@@ -469,6 +492,28 @@ impl VaultHunterClass {
     /// other Vault Hunters are preview-only per `AGENTS.md` vertical-slice priority; `UNVERIFIED`).
     pub const fn playable_in_vertical_slice(self) -> bool {
         matches!(self, Self::Siren)
+    }
+
+    /// Relative lowercase virtual SWF URL passed to `TitleMenusClik.swf`'s
+    /// `PlayerInfoClip.setClassIcon` (`clip.loadMovie(...)`, resolved relative to
+    /// `ui_front_end_titlemenusclik/titlemenusclik.swf` inside `RuffleMoviePlayer`'s virtual asset
+    /// sandbox so both Windows and case-sensitive Linux resolve cleanly).
+    ///
+    /// Observed in `Startup.upk` (`UI_CharacterIcons.{Siren,Soldier,Gunzerker,Assassin}Icon`),
+    /// `DLC/Tulip/.../Tulip_Startup_SF.upk` (`UI_Tulip_CharacterIcons.MechromancerIcon`), and
+    /// `DLC/Lilac/.../Lilac_Startup_SF.upk` (`UI_Lilac_CharacterIcons.PsychoIcon`); live
+    /// `03_real_pause_menu.png` & `00b_menu.png` confirm `SirenIcon` (`52x44`) next to level;
+    /// Ruffle relative URL loading is `UNVERIFIED` in the running game (AI-assisted (Antigravity /
+    /// Gemini 4 Neon), Lane UI-PARITY-B).
+    pub const fn player_list_class_icon_url(self) -> &'static str {
+        match self {
+            Self::Siren => "../ui_charactericons/sirenicon.swf",
+            Self::Commando => "../ui_charactericons/soldiericon.swf",
+            Self::Gunzerker => "../ui_charactericons/gunzerkericon.swf",
+            Self::Assassin => "../ui_charactericons/assassinicon.swf",
+            Self::Mechromancer => "../ui_tulip_charactericons/mechromancericon.swf",
+            Self::Psycho => "../ui_lilac_charactericons/psychoicon.swf",
+        }
     }
 
     /// Returns Front-End 3D character podium preview metadata (skill tree names, host accent RGB,
@@ -1333,22 +1378,82 @@ pub fn format_pause_tooltip_html(status_note: Option<&str>) -> String {
 }
 
 /// Formats the clean `"PAUSE"` heading for `menu.inner.menuHeader.menuHeaderText`, matching BL2's
-/// 2026-12-12 real-game Pause capture (`03_real_pause_menu.png`: `"PAUSE"` with cyan rule, without
-/// appending map names).
+/// `TitleMenusClik.swf` `DefineEditText` id 168 (`$WillowBody`, `size="18"`, `color="#A4E8F3"`,
+/// `align="left"`) and 2026-12-12 real-game Pause capture (`03_real_pause_menu.png`).
+///
+/// AI-assisted (Antigravity / Gemini 4 Neon), Lane UI-PARITY-B.
 pub fn format_pause_header_html(_map_label: &str) -> String {
-    "<font face=\"$WillowCompact\" size=\"26\" color=\"#E6F2FA\">PAUSE</font>".to_string()
+    format!(
+        "<p align=\"left\"><font face=\"{MENU_HEADER_FONT}\" size=\"{MENU_HEADER_SIZE}\" color=\"{MENU_HEADER_COLOR}\">PAUSE</font></p>"
+    )
 }
 
 /// Formats the Front-End Title Menu heading (`"MAIN MENU"`, `"SELECT CHARACTER"`, or `"OPTIONS"`)
-/// for `menu.inner.menuHeader.menuHeaderText`.
+/// for `menu.inner.menuHeader.menuHeaderText`, matching `TitleMenusClik.swf` `DefineEditText` id
+/// 168 (`$WillowBody`, `size="18"`, `color="#A4E8F3"`, `align="left"`) and `00b_menu.png`.
 ///
 /// Confirmed in running `Borderlands2.exe` (2026-12-13 `bl-sdk` live probe on `FrontendGFxMovie`):
-/// `"MAIN MENU"`.
+/// `"MAIN MENU"`. AI-assisted (Antigravity / Gemini 4 Neon), Lane UI-PARITY-B.
 pub fn format_front_end_header_html(page: FrontEndPage) -> String {
     format!(
-        "<font face=\"$WillowCompact\" size=\"26\" color=\"#E6F2FA\">{}</font>",
+        "<p align=\"left\"><font face=\"{MENU_HEADER_FONT}\" size=\"{MENU_HEADER_SIZE}\" color=\"{MENU_HEADER_COLOR}\">{}</font></p>",
         escape_flash_html(page.header_title()),
     )
+}
+
+/// Normalizes a caller-supplied `PlayerInfoClip` class-icon movie path (`"UI_CharacterIcons/SirenIcon.swf"`,
+/// `"/ package/UI_CharacterIcons/SirenIcon"`, or `"../ui_charactericons/sirenicon.swf"`) into a
+/// lowercase relative URL from `ui_front_end_titlemenusclik/` for Ruffle's `NullNavigatorBackend`
+/// (preserving `"default"` and empty strings verbatim; AI-assisted (Antigravity / Gemini 4 Neon),
+/// Lane UI-PARITY-B; `UNVERIFIED` live).
+pub fn normalize_class_icon_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.eq_ignore_ascii_case("default") {
+        return "default".to_string();
+    }
+    if trimmed.contains(':')
+        || trimmed.contains('\0')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+    {
+        return String::new();
+    }
+    const BASE_MOVIE: &str = "UI_FrontEnd_TitleMenusClik/TitleMenusClik.swf";
+    let resolved = if trimmed.starts_with("../") || trimmed.starts_with("..\\") {
+        crate::ui::resolve_virtual_asset_path(BASE_MOVIE, trimmed)
+    } else {
+        crate::ui::normalize_virtual_asset_key(trimmed)
+    };
+    let Ok(mut key) = resolved else {
+        return String::new();
+    };
+    if !key.ends_with(".swf") {
+        key.push_str(".swf");
+    }
+    crate::ui::VirtualAssetTable::relative_url_from(BASE_MOVIE, &key)
+}
+
+/// Infers a Vault Hunter `PlayerInfoClip` class-icon SWF URL from a player/character display label
+/// when `PauseMenuState::class_icon` is `None`, defaulting cleanly to Maya (`SirenIcon`) for the
+/// vertical slice (AI-assisted (Antigravity / Gemini 4 Neon), Lane UI-PARITY-B; `UNVERIFIED`).
+pub fn infer_class_icon_url_from_name(name: &str) -> &'static str {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("axton") || lower.contains("commando") || lower.contains("soldier") {
+        VaultHunterClass::Commando.player_list_class_icon_url()
+    } else if lower.contains("salvador") || lower.contains("gunzerker") || lower.contains("merc") {
+        VaultHunterClass::Gunzerker.player_list_class_icon_url()
+    } else if lower.contains("zer0") || lower.contains("zero") || lower.contains("assassin") {
+        VaultHunterClass::Assassin.player_list_class_icon_url()
+    } else if lower.contains("gaige") || lower.contains("mechro") {
+        VaultHunterClass::Mechromancer.player_list_class_icon_url()
+    } else if lower.contains("krieg") || lower.contains("psycho") {
+        VaultHunterClass::Psycho.player_list_class_icon_url()
+    } else {
+        VaultHunterClass::Siren.player_list_class_icon_url()
+    }
 }
 
 /// Formats the right-aligned 2-line `#A4E8F3` `SIZE="15"` footer tooltip HTML for
@@ -1581,12 +1686,10 @@ fn resolve_player_list_values(state: &PauseMenuState) -> (String, String, String
         .filter(|s| !s.is_empty())
         .unwrap_or(DEFAULT_NETWORK_ICON_FRAME)
         .to_string();
-    let class_icon = state
-        .class_icon
-        .as_deref()
-        .map(str::trim)
-        .unwrap_or("")
-        .to_string();
+    let class_icon = match state.class_icon.as_deref().map(str::trim) {
+        Some(raw) if !raw.is_empty() => normalize_class_icon_url(raw),
+        _ => infer_class_icon_url_from_name(&player_name).to_string(),
+    };
 
     (
         mission,
@@ -2194,9 +2297,11 @@ impl Bl2PauseMovieDriver {
             return Ok(());
         }
 
-        // 1. Header (`menu.inner.menuHeader.menuHeaderText`): clean "PAUSE" with cyan rule.
+        // 1. Header (`menu.inner.menuHeader.menuHeaderText`): clean "PAUSE" in `$WillowBody`
+        //    (`size="18"`, `#A4E8F3`, matching `DefineEditText` id 168 & `03_real_pause_menu.png`).
         if self.boot_report.has_header {
             let header_html = format_pause_header_html(&state.map_label);
+            let _ = self.set_bool(player, "menu.inner.menuHeader.menuHeaderText.embedFonts", true);
             let _ = self.set_html_text(player, "menu.inner.menuHeader.menuHeaderText", &header_html);
         }
 
@@ -2241,6 +2346,7 @@ impl Bl2PauseMovieDriver {
         // 5. Right-aligned 2-line `#A4E8F3` `SIZE="15"` footer tooltips (`menu.inner.tooltips`).
         if self.boot_report.has_tooltips {
             let tip_html = format_pause_tooltip_html(state.status_note.as_deref());
+            let _ = self.set_bool(player, "menu.inner.tooltips.embedFonts", true);
             let _ = self.set_html_text(player, "menu.inner.tooltips", &tip_html);
         }
 
@@ -2278,9 +2384,11 @@ impl Bl2PauseMovieDriver {
             return Ok(());
         }
 
-        // 1. Header (`menu.inner.menuHeader.menuHeaderText`): page heading.
+        // 1. Header (`menu.inner.menuHeader.menuHeaderText`): page heading in `$WillowBody`
+        //    (`size="18"`, `#A4E8F3`, matching `DefineEditText` id 168 & `00b_menu.png`).
         if self.boot_report.has_header {
             let header_html = format_front_end_header_html(state.page);
+            let _ = self.set_bool(player, "menu.inner.menuHeader.menuHeaderText.embedFonts", true);
             let _ = self.set_html_text(player, "menu.inner.menuHeader.menuHeaderText", &header_html);
         }
 
@@ -2338,6 +2446,7 @@ impl Bl2PauseMovieDriver {
                 state.status_hint.as_deref()
             };
             let tip_html = format_front_end_tooltip_html(tip_hint);
+            let _ = self.set_bool(player, "menu.inner.tooltips.embedFonts", true);
             let _ = self.set_html_text(player, "menu.inner.tooltips", &tip_html);
         }
 
@@ -2388,6 +2497,8 @@ impl Bl2PauseMovieDriver {
             parsed_level.unwrap_or(1)
         };
         let player_tag = format!("{} ({})", preview.display_name, preview.class_title);
+        let class_icon = display_class.player_list_class_icon_url();
+        let is_char_select = matches!(state.page, FrontEndPage::SelectCharacter);
         let skill_line = if display_class.playable_in_vertical_slice() {
             format!("Action Skill: {}", preview.action_skill_name)
         } else {
@@ -2402,13 +2513,20 @@ impl Bl2PauseMovieDriver {
             &format!("{pl}.setConnectionQuality"),
             &[AsValue::String("none".to_string())],
         );
-        // Configure all 3 Front-End rows (header + player plate + action skill prompt) so
-        // `PlayerListClip` displays rows 0..=2 instead of hiding rows 1..=2 behind sticky=1
-        // (observed on installed `TitleMenusClik.swf` in Ruffle 0.7.1; `UNVERIFIED` live rule).
+        // Live-confirmed BL2 `00b_menu.png`: Front-End `MAIN MENU` displays the exact 4-slot party
+        // card (header + active player row with glowing class icon & level + 3 `"Invite friend..."`
+        // rows = 5 total rows). On `SELECT CHARACTER`, keep a compact 3-row preview card showing
+        // the highlighted Vault Hunter's Action Skill cleanly (AI-assisted (Antigravity / Gemini 4
+        // Neon), Lane UI-PARITY-B; `SelectCharacter` card layout is `UNVERIFIED`).
+        let total_rows = if is_char_select {
+            3.0
+        } else {
+            f64::from(2u8.saturating_add(MAX_PLAYER_LIST_INVITE_ROWS))
+        };
         let _ = self.invoke_raw(
             player,
             &format!("{pl}.beginConfigureRows"),
-            &[AsValue::Bool(true), AsValue::Number(3.0)],
+            &[AsValue::Bool(true), AsValue::Number(total_rows)],
         );
         let _ = self.invoke_raw(
             player,
@@ -2430,7 +2548,7 @@ impl Bl2PauseMovieDriver {
                 AsValue::Number(1.0),
                 AsValue::String(player_tag.clone()),
                 AsValue::Number(f64::from(level)),
-                AsValue::String(String::new()),
+                AsValue::String(class_icon.to_string()),
                 AsValue::Bool(true),
                 AsValue::Bool(false),
                 AsValue::Bool(false),
@@ -2441,17 +2559,35 @@ impl Bl2PauseMovieDriver {
                 AsValue::Bool(false),
             ],
         );
-        let _ = self.invoke_raw(
-            player,
-            &format!("{pl}.configureMessagePromptRow"),
-            &[
-                AsValue::Number(2.0),
-                AsValue::Number(2.0),
-                AsValue::String(skill_line.clone()),
-            ],
-        );
+        let mut prompt_rows: Vec<(u8, &str)> = Vec::new();
+        if is_char_select {
+            let _ = self.invoke_raw(
+                player,
+                &format!("{pl}.configureMessagePromptRow"),
+                &[
+                    AsValue::Number(2.0),
+                    AsValue::Number(2.0),
+                    AsValue::String(skill_line.clone()),
+                ],
+            );
+            prompt_rows.push((2, skill_line.as_str()));
+        } else {
+            for idx in 0..MAX_PLAYER_LIST_INVITE_ROWS {
+                let row_idx = 2u8.saturating_add(idx);
+                let _ = self.invoke_raw(
+                    player,
+                    &format!("{pl}.configureMessagePromptRow"),
+                    &[
+                        AsValue::Number(f64::from(row_idx)),
+                        AsValue::Number(2.0),
+                        AsValue::String("Invite friend...".to_string()),
+                    ],
+                );
+                prompt_rows.push((row_idx, "Invite friend..."));
+            }
+        }
         let _ = self.invoke_raw(player, &format!("{pl}.endConfigureRows"), &[]);
-        self.apply_player_list_row_fonts(player, &player_tag, &[(2, skill_line.as_str())])?;
+        self.apply_player_list_row_fonts(player, &player_tag, &prompt_rows)?;
         for arrow in ["moreUp", "moreDown"] {
             let arrow_path = format!("{pl}.{arrow}");
             if self.clip_exists(player, &arrow_path)? {
@@ -3100,6 +3236,7 @@ mod tests {
             &[
                 ("rec_pl_name", "tag"),
                 ("rec_pl_level", "lv"),
+                ("rec_pl_class_icon", "cls"),
                 ("rec_pl_host", "host"),
             ],
         );
@@ -3306,10 +3443,26 @@ mod tests {
 
     #[test]
     fn pause_format_helpers_match_bl2_layout_and_summary_parser() {
-        // Header always reads clean "PAUSE" without map suffix.
+        // Header always reads clean "PAUSE" without map suffix, matching `DefineEditText` id 168
+        // (`$WillowBody`, `size="18"`, `color="#A4E8F3"`, `align="left"`).
         let hdr = format_pause_header_html("SynthSector_P");
         assert!(hdr.contains(">PAUSE<"), "expected clean PAUSE header, got {hdr}");
+        assert!(hdr.contains("face=\"$WillowBody\""), "expected $WillowBody header font, got {hdr}");
+        assert!(hdr.contains("size=\"18\""), "expected size=18 header, got {hdr}");
+        assert!(hdr.contains("color=\"#A4E8F3\""), "expected #A4E8F3 header color, got {hdr}");
         assert!(!hdr.contains("SYNTHSECTOR"), "must not append map name: {hdr}");
+
+        for (page, expected) in [
+            (FrontEndPage::Main, "MAIN MENU"),
+            (FrontEndPage::SelectCharacter, "SELECT CHARACTER"),
+            (FrontEndPage::Options, "OPTIONS"),
+        ] {
+            let fe_hdr = format_front_end_header_html(page);
+            assert!(fe_hdr.contains("face=\"$WillowBody\""), "got {fe_hdr}");
+            assert!(fe_hdr.contains("size=\"18\""), "got {fe_hdr}");
+            assert!(fe_hdr.contains("color=\"#A4E8F3\""), "got {fe_hdr}");
+            assert!(fe_hdr.contains(&format!(">{expected}<")), "got {fe_hdr}");
+        }
 
         // Right-aligned 2-line tooltips.
         let tip = format_pause_tooltip_html(None);
@@ -3888,8 +4041,21 @@ mod tests {
             AsValue::String("Maya (Siren)".to_string())
         );
         assert_eq!(
+            player.get_variable(handle, "rec_pl_class_icon").unwrap(),
+            AsValue::String("../ui_charactericons/sirenicon.swf".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_pl_sticky").unwrap(),
+            AsValue::Number(5.0),
+            "Front-End Main playerList must configure header + host + 3 invite rows (5 total)"
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_pl_last_invite_idx").unwrap(),
+            AsValue::Number(4.0)
+        );
+        assert_eq!(
             player.get_variable(handle, "rec_pl_invite_txt").unwrap(),
-            AsValue::String("Action Skill: Phaselock".to_string())
+            AsValue::String("Invite friend...".to_string())
         );
         match player
             .get_variable(
@@ -3904,18 +4070,22 @@ mod tests {
             }
             other => panic!("expected Front-End gamertag htmlText, got {other:?}"),
         }
-        match player
-            .get_variable(
-                handle,
-                "menu.inner.playerList.clipEntry2.messagePrompt.inner.dispText.htmlText",
-            )
-            .unwrap()
-        {
-            AsValue::String(s) => {
-                assert!(s.contains("face=\"$WillowBody\""), "got {s}");
-                assert!(s.contains("Action Skill: Phaselock"), "got {s}");
+        for row in 2..=4 {
+            match player
+                .get_variable(
+                    handle,
+                    &format!(
+                        "menu.inner.playerList.clipEntry{row}.messagePrompt.inner.dispText.htmlText"
+                    ),
+                )
+                .unwrap()
+            {
+                AsValue::String(s) => {
+                    assert!(s.contains("face=\"$WillowBody\""), "got {s}");
+                    assert!(s.contains("Invite friend..."), "got {s}");
+                }
+                other => panic!("expected Front-End row {row} dispText htmlText, got {other:?}"),
             }
-            other => panic!("expected Front-End dispText htmlText, got {other:?}"),
         }
         match player
             .get_variable(handle, "menu.inner.tooltips.htmlText")
@@ -5238,8 +5408,8 @@ mod tests {
         );
         assert_eq!(
             player.get_variable(handle, "rec_pl_sticky").unwrap(),
-            AsValue::Number(3.0),
-            "Front-End playerList must configure all 3 rows visibly"
+            AsValue::Number(5.0),
+            "Front-End Main playerList must configure header + host + 3 invite rows (5 total)"
         );
         match player
             .get_variable(handle, "menu.inner.tooltips.htmlText")
@@ -5308,14 +5478,23 @@ mod tests {
             .map(PathBuf::from)
             .filter(|p| p.is_dir())
             .or_else(|| {
-                [
+                let mut candidates = vec![
                     PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2"),
                     PathBuf::from(r"D:\SteamLibrary\steamapps\common\Borderlands 2"),
-                ]
-                .into_iter()
-                .find(|p| p.is_dir())
-            })
-            .expect("Borderlands 2 install not found (set OPENWILLOW_BL2)");
+                ];
+                if let Some(home) = std::env::var_os("HOME") {
+                    let h = PathBuf::from(home);
+                    candidates.push(h.join(".steam/debian-installation/steamapps/common/Borderlands 2"));
+                    candidates.push(h.join(".local/share/Steam/steamapps/common/Borderlands 2"));
+                }
+                candidates.into_iter().find(|p| p.is_dir())
+            });
+        let Some(game_root) = game_root else {
+            eprintln!(
+                "skipping real_install_front_end_focus_highlight_moves_and_split_composition_keeps_tooltips_flat: Borderlands 2 install not found (set OPENWILLOW_BL2)"
+            );
+            return;
+        };
         let bundle = ow_assets::swf_movie::prepare_pause_menu_swf_bundle(&game_root)
             .expect("prepare_pause_menu_swf_bundle");
         let rewritten = crate::ui::rewrite_swf_stage_rect(
@@ -5677,8 +5856,10 @@ mod tests {
             );
         }
 
-        // 5. Verify playerList row TextFields use full-charset `$WillowBody` (not 11-glyph subset)
-        //    and render crisp lit pixels for Maya, Zer0, and Krieg in Front-End mode!
+        // 5. Verify `$WillowBody` header typography (`DefineEditText` id 168: size 18, #A4E8F3),
+        //    list/tooltip/headerInfo/playerInfo font crispness, glowing class icon next to level,
+        //    3 `"Invite friend..."` rows on Front-End Main, and full-charset `$WillowBody` across
+        //    all 6 Vault Hunter previews!
         let count_bright_text_pixels = |rgba: &[u8], x0: usize, x1: usize, y0: usize, y1: usize| -> usize {
             let mut n = 0usize;
             for y in y0..y1 {
@@ -5692,47 +5873,162 @@ mod tests {
             }
             n
         };
-        let assert_tf_font = |player: &mut RuffleMoviePlayer, path: &str, expected_font: &str| {
-            let fmt = player
-                .invoke(handle, &format!("{path}.getTextFormat"), &[])
-                .expect("getTextFormat");
-            match fmt {
-                AsValue::Record(map) => {
-                    assert_eq!(
-                        map.get("font"),
-                        Some(&AsValue::String(expected_font.to_string())),
-                        "{path} must use font {expected_font:?}, got {:?}",
-                        map.get("font")
-                    );
+        let count_cyan_pixels = |rgba: &[u8], x0: usize, x1: usize, y0: usize, y1: usize| -> usize {
+            let mut n = 0usize;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let off = (y * (w as usize) + x) * 4;
+                    let (r, g, b, a) = (rgba[off], rgba[off + 1], rgba[off + 2], rgba[off + 3]);
+                    if a > 80 && g > 130 && b > 150 && b >= r {
+                        n += 1;
+                    }
                 }
-                other => panic!("expected TextFormat record for {path}, got {other:?}"),
             }
+            n
         };
+        let assert_tf_font_and_size =
+            |player: &mut RuffleMoviePlayer,
+             path: &str,
+             expected_fonts: &[&str],
+             expected_size: Option<f64>| {
+                let fmt = player
+                    .invoke(handle, &format!("{path}.getTextFormat"), &[])
+                    .expect("getTextFormat");
+                match fmt {
+                    AsValue::Record(map) => {
+                        let got_font = match map.get("font") {
+                            Some(AsValue::String(s)) => s.as_str(),
+                            other => panic!("expected font string for {path}, got {other:?}"),
+                        };
+                        assert!(
+                            expected_fonts.iter().any(|&f| f == got_font),
+                            "{path} must use one of {expected_fonts:?}, got {got_font:?}"
+                        );
+                        if let Some(sz) = expected_size {
+                            assert_eq!(
+                                map.get("size"),
+                                Some(&AsValue::Number(sz)),
+                                "{path} must use size {sz}, got {:?}",
+                                map.get("size")
+                            );
+                        }
+                    }
+                    other => panic!("expected TextFormat record for {path}, got {other:?}"),
+                }
+            };
+
+        // Front-End Main: verify EVERY TitleMenusClik text field uses its exact real-BL2 font & size
+        // without hitting `DefineFont3` id 6 (11-glyph local `WillowBody` subset), plus 3 invite rows
+        // and glowing Siren class icon next to level!
+        assert_tf_font_and_size(
+            &mut player,
+            "menu.inner.menuHeader.menuHeaderText",
+            &["$WillowBody"],
+            Some(18.0),
+        );
+        assert_tf_font_and_size(
+            &mut player,
+            "menu.inner.list.renderers.1.inner.textField",
+            &["$WillowCompact", "Compacta Bd BT"],
+            Some(30.0),
+        );
+        assert_tf_font_and_size(
+            &mut player,
+            "menu.inner.tooltips",
+            &["$WillowBody"],
+            Some(15.0),
+        );
+        assert_tf_font_and_size(
+            &mut player,
+            "menu.inner.playerList.clipEntry0.headerInfo.missionName.long.textBox",
+            &["$WillowCompact", "Compacta Bd BT"],
+            Some(22.0),
+        );
+        assert_tf_font_and_size(
+            &mut player,
+            "menu.inner.playerList.clipEntry0.headerInfo.slotInfo",
+            &["$WillowCompact", "Compacta Bd BT"],
+            Some(16.0),
+        );
+        assert_tf_font_and_size(
+            &mut player,
+            "menu.inner.playerList.clipEntry1.playerInfo.gamertag",
+            &["$WillowBody"],
+            Some(15.0),
+        );
+        assert_tf_font_and_size(
+            &mut player,
+            "menu.inner.playerList.clipEntry1.playerInfo.level",
+            &["$WillowCompact", "Compacta Bd BT"],
+            Some(20.0),
+        );
+        for row in 2..=4 {
+            assert_tf_font_and_size(
+                &mut player,
+                &format!("menu.inner.playerList.clipEntry{row}.messagePrompt.inner.dispText"),
+                &["$WillowBody"],
+                Some(15.0),
+            );
+        }
+        let fe_header_px = count_cyan_pixels(&src_rgba, 80, 260, 40, 82);
+        let fe_icon_px = count_cyan_pixels(&src_rgba, 1085, 1165, 88, 134);
+        let fe_r2_px = count_bright_text_pixels(&src_rgba, 900, 1180, 132, 168);
+        let fe_r3_px = count_bright_text_pixels(&src_rgba, 900, 1180, 168, 204);
+        let fe_r4_px = count_bright_text_pixels(&src_rgba, 900, 1180, 204, 240);
+        println!(
+            "FRONTEND MAIN PARITY CHECK: header_cyan={fe_header_px} class_icon_cyan={fe_icon_px} invites=({fe_r2_px}, {fe_r3_px}, {fe_r4_px})"
+        );
+        assert!(
+            fe_header_px >= 120,
+            "Front-End MAIN MENU header ($WillowBody 18px #A4E8F3) must render >= 120 cyan px, got {fe_header_px}"
+        );
+        assert!(
+            fe_icon_px >= 80,
+            "Front-End active player row must render glowing Siren class icon (>= 80 cyan px), got {fe_icon_px}"
+        );
+        for (row, px) in [(2, fe_r2_px), (3, fe_r3_px), (4, fe_r4_px)] {
+            assert!(
+                px >= 280,
+                "Front-End Main invite row {row} ('Invite friend...') must render full glyphs (>= 280 bright px), got {px}"
+            );
+        }
 
         fe.page = FrontEndPage::SelectCharacter;
         for (class_idx, expected_name, min_gamertag_px, min_prompt_px) in [
             (0usize, "Maya (Siren)", 220usize, 500usize),
+            (1usize, "Axton (Commando)", 220usize, 500usize),
+            (2usize, "Salvador (Gunzerker)", 250usize, 500usize),
             (3usize, "Zer0 (Assassin)", 250usize, 500usize),
+            (4usize, "Gaige (Mechromancer)", 220usize, 500usize),
             (5usize, "Krieg (Psycho)", 220usize, 600usize),
         ] {
             fe.selected_index = class_idx;
             sync_and_settle(&mut driver, &mut player, &fe);
-            assert_tf_font(
+            assert_tf_font_and_size(
+                &mut player,
+                "menu.inner.menuHeader.menuHeaderText",
+                &["$WillowBody"],
+                Some(18.0),
+            );
+            assert_tf_font_and_size(
                 &mut player,
                 "menu.inner.playerList.clipEntry1.playerInfo.gamertag",
-                "$WillowBody",
+                &["$WillowBody"],
+                Some(15.0),
             );
-            assert_tf_font(
+            assert_tf_font_and_size(
                 &mut player,
                 "menu.inner.playerList.clipEntry2.messagePrompt.inner.dispText",
-                "$WillowBody",
+                &["$WillowBody"],
+                Some(15.0),
             );
             let tex = player.render_to_texture(handle).expect("render_to_texture");
             let rgba = readback_tex(&tex);
             let gt_px = count_bright_text_pixels(&rgba, 900, 1120, 95, 128);
             let pr_px = count_bright_text_pixels(&rgba, 900, 1180, 132, 168);
+            let icon_px = count_cyan_pixels(&rgba, 1085, 1165, 88, 134);
             println!(
-                "PLAYERLIST FONT PIXEL CHECK [{expected_name}]: gamertag_px={gt_px} prompt_px={pr_px}"
+                "PLAYERLIST FONT+ICON CHECK [{expected_name}]: gamertag_px={gt_px} prompt_px={pr_px} class_icon_cyan={icon_px}"
             );
             assert!(
                 gt_px >= min_gamertag_px,
@@ -5742,10 +6038,14 @@ mod tests {
                 pr_px >= min_prompt_px,
                 "{expected_name} prompt row must render full glyphs (>= {min_prompt_px} bright px), got {pr_px}"
             );
+            assert!(
+                icon_px >= 60,
+                "{expected_name} class icon must render glowing cyan pixels (>= 60), got {icon_px}"
+            );
         }
 
-        // 6. Switch to Pause mode and verify focus highlight, `"SAVE & QUIT"` label, and full-glyph
-        //    `$WillowBody` rendering across all 5 playerList rows!
+        // 6. Switch to Pause mode and verify `$WillowBody` header, focus highlight, `"SAVE & QUIT"`,
+        //    glowing Siren class icon next to level, and full-glyph `$WillowBody` across all 5 rows!
         let mut pause = PauseMenuState::bl2_default()
             .with_active_mission("Synth Objective")
             .with_player("SynthHero", 8)
@@ -5774,26 +6074,56 @@ mod tests {
             AsValue::String("SAVE & QUIT".to_string()),
             "Pause menu quit entry must render as SAVE & QUIT"
         );
-        assert_tf_font(
+        assert_tf_font_and_size(
+            &mut player,
+            "menu.inner.menuHeader.menuHeaderText",
+            &["$WillowBody"],
+            Some(18.0),
+        );
+        assert_tf_font_and_size(
+            &mut player,
+            "menu.inner.tooltips",
+            &["$WillowBody"],
+            Some(15.0),
+        );
+        assert_tf_font_and_size(
             &mut player,
             "menu.inner.playerList.clipEntry1.playerInfo.gamertag",
-            "$WillowBody",
+            &["$WillowBody"],
+            Some(15.0),
+        );
+        assert_tf_font_and_size(
+            &mut player,
+            "menu.inner.playerList.clipEntry1.playerInfo.level",
+            &["$WillowCompact", "Compacta Bd BT"],
+            Some(20.0),
         );
         for row in 2..=4 {
-            assert_tf_font(
+            assert_tf_font_and_size(
                 &mut player,
                 &format!("menu.inner.playerList.clipEntry{row}.messagePrompt.inner.dispText"),
-                "$WillowBody",
+                &["$WillowBody"],
+                Some(15.0),
             );
         }
         let pause_tex = player.render_to_texture(handle).expect("render_to_texture");
         let pause_rgba = readback_tex(&pause_tex);
+        let pause_hdr_px = count_cyan_pixels(&pause_rgba, 80, 260, 40, 82);
+        let pause_icon_px = count_cyan_pixels(&pause_rgba, 1085, 1165, 88, 134);
         let pause_gt_px = count_bright_text_pixels(&pause_rgba, 900, 1120, 95, 128);
         let pause_r2_px = count_bright_text_pixels(&pause_rgba, 900, 1180, 132, 168);
         let pause_r3_px = count_bright_text_pixels(&pause_rgba, 900, 1180, 168, 204);
         let pause_r4_px = count_bright_text_pixels(&pause_rgba, 900, 1180, 204, 240);
         println!(
-            "PAUSE PLAYERLIST FONT PIXEL CHECK: gamertag={pause_gt_px} r2={pause_r2_px} r3={pause_r3_px} r4={pause_r4_px}"
+            "PAUSE PARITY CHECK: header_cyan={pause_hdr_px} class_icon_cyan={pause_icon_px} gamertag={pause_gt_px} r2={pause_r2_px} r3={pause_r3_px} r4={pause_r4_px}"
+        );
+        assert!(
+            pause_hdr_px >= 90,
+            "Pause header ('PAUSE' in $WillowBody 18px #A4E8F3) must render >= 90 cyan px, got {pause_hdr_px}"
+        );
+        assert!(
+            pause_icon_px >= 80,
+            "Pause active player row must render glowing Siren class icon (>= 80 cyan px), got {pause_icon_px}"
         );
         assert!(
             pause_gt_px >= 180,
@@ -5810,6 +6140,154 @@ mod tests {
             errors.lock().unwrap().is_empty(),
             "unexpected wgpu validation errors: {:?}",
             errors.lock().unwrap()
+        );
+    }
+
+    #[test]
+    fn synthetic_class_icon_resolution_header_font_and_six_vh_party_card() {
+        // 1. All 6 Vault Hunters map to deterministic lowercase relative CharacterIcons URLs.
+        let expected_icons = [
+            (VaultHunterClass::Siren, "../ui_charactericons/sirenicon.swf"),
+            (VaultHunterClass::Commando, "../ui_charactericons/soldiericon.swf"),
+            (VaultHunterClass::Gunzerker, "../ui_charactericons/gunzerkericon.swf"),
+            (VaultHunterClass::Assassin, "../ui_charactericons/assassinicon.swf"),
+            (
+                VaultHunterClass::Mechromancer,
+                "../ui_tulip_charactericons/mechromancericon.swf",
+            ),
+            (
+                VaultHunterClass::Psycho,
+                "../ui_lilac_charactericons/psychoicon.swf",
+            ),
+        ];
+        for (cls, expected_url) in expected_icons {
+            assert_eq!(cls.player_list_class_icon_url(), expected_url);
+            assert_eq!(
+                infer_class_icon_url_from_name(cls.display_name()),
+                expected_url
+            );
+            assert_eq!(
+                infer_class_icon_url_from_name(cls.class_title()),
+                expected_url
+            );
+        }
+
+        // 2. Normalization handles canonical paths, Scaleform `/ package/...` aliases, and relative URLs.
+        assert_eq!(
+            normalize_class_icon_url("UI_CharacterIcons/SirenIcon.swf"),
+            "../ui_charactericons/sirenicon.swf"
+        );
+        assert_eq!(
+            normalize_class_icon_url("/ package/UI_CharacterIcons/SoldierIcon"),
+            "../ui_charactericons/soldiericon.swf"
+        );
+        assert_eq!(
+            normalize_class_icon_url("/package/UI_CharacterIcons/SirenIcon"),
+            "../ui_charactericons/sirenicon.swf"
+        );
+        assert_eq!(
+            normalize_class_icon_url("../UI_CharacterIcons/SirenIcon"),
+            "../ui_charactericons/sirenicon.swf"
+        );
+        assert_eq!(
+            normalize_class_icon_url("../ui_lilac_charactericons/psychoicon.swf"),
+            "../ui_lilac_charactericons/psychoicon.swf"
+        );
+        assert_eq!(normalize_class_icon_url("default"), "default");
+        assert_eq!(normalize_class_icon_url("DEFAULT"), "default");
+        assert_eq!(normalize_class_icon_url(""), "");
+        // Traversal, URL scheme, drive prefix, and NUL inputs must be rejected cleanly.
+        for bad in [
+            "../../secret.swf",
+            "../foo/../../secret.swf",
+            "UI_CharacterIcons/../../secret.swf",
+            "/ package/../../secret",
+            "file:///C:/foo.swf",
+            "file:///etc/passwd",
+            "http://example.invalid/icon.swf",
+            r"C:\foo\icon.swf",
+            "UI_CharacterIcons/SirenIcon\0.swf",
+        ] {
+            assert_eq!(
+                normalize_class_icon_url(bad),
+                "",
+                "malicious/invalid class icon URL {bad:?} must be rejected"
+            );
+        }
+
+        // 3. PauseMenuState::bl2_default sets SirenIcon and synthetic driver passes classIcon on both
+        //    Front-End Main (3 invites), SelectCharacter (all 6 classes), and Pause (3 invites).
+        let swf = build_synthetic_pause_swf(true);
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new(
+                "UI_FrontEnd_TitleMenusClik/TitleMenusClik.swf",
+                swf,
+            ))
+            .expect("load synthetic pause SWF");
+        let mut driver = Bl2PauseMovieDriver::new(handle);
+
+        let mut fe = FrontEndMenuState::new(true);
+        fe.page = FrontEndPage::SelectCharacter;
+        for (idx, (cls, expected_url)) in expected_icons.iter().enumerate() {
+            fe.selected_index = idx;
+            driver
+                .sync_front_end(&mut player, &fe)
+                .expect("sync SelectCharacter class");
+            assert_eq!(
+                player.get_variable(handle, "rec_pl_class_icon").unwrap(),
+                AsValue::String((*expected_url).to_string()),
+                "class {cls:?} must pass {expected_url}"
+            );
+            assert_eq!(
+                player.get_variable(handle, "rec_pl_sticky").unwrap(),
+                AsValue::Number(3.0)
+            );
+        }
+
+        // Return to Main with Krieg selected -> 3 invite rows + PsychoIcon + `$WillowBody` header.
+        fe.selected_class = VaultHunterClass::Psycho;
+        fe.page = FrontEndPage::Main;
+        fe.selected_index = 0;
+        driver
+            .sync_front_end(&mut player, &fe)
+            .expect("sync Main with Krieg");
+        assert_eq!(
+            player.get_variable(handle, "rec_pl_class_icon").unwrap(),
+            AsValue::String("../ui_lilac_charactericons/psychoicon.swf".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_pl_sticky").unwrap(),
+            AsValue::Number(5.0)
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_pl_last_invite_idx").unwrap(),
+            AsValue::Number(4.0)
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_pl_invite_txt").unwrap(),
+            AsValue::String("Invite friend...".to_string())
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "menu.inner.menuHeader.menuHeaderText.embedFonts")
+                .unwrap(),
+            AsValue::Bool(true)
+        );
+
+        // Pause menu with custom class_icon normalized from canonical path.
+        let mut pause = PauseMenuState::bl2_default()
+            .with_player("SynthRunner", 12)
+            .with_class_icon("/ package/UI_CharacterIcons/AssassinIcon");
+        pause.open = true;
+        assert!(driver.sync_state(&mut player, &pause).unwrap());
+        assert_eq!(
+            player.get_variable(handle, "rec_pl_class_icon").unwrap(),
+            AsValue::String("../ui_charactericons/assassinicon.swf".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_pl_sticky").unwrap(),
+            AsValue::Number(5.0)
         );
     }
 }

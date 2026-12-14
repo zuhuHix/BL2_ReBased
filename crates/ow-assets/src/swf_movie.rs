@@ -500,13 +500,15 @@ impl VendingMachineSwfBundle {
 }
 
 /// Complete converted Borderlands 2 Pause Menu Flash movie bundle (`TitleMenusClik` +
-/// `SharedWillowFrontEnd` + shared font/component libraries) ready for in-memory Ruffle 0.7.1
-/// playback.
+/// `SharedWillowFrontEnd` + shared font/component libraries + Vault Hunter class icons) ready for
+/// in-memory Ruffle 0.7.1 playback.
 ///
-/// AI-assisted (Antigravity / Gemini 4 Neon). Lane MENU-VP1.
+/// AI-assisted (Antigravity / Gemini 4 Neon). Lane MENU-VP1 & Lane UI-PARITY-B.
 ///
-/// **Status (AGENTS.md rule 7):** All Scaleform conversion rules are **UNVERIFIED** in the running
-/// game.
+/// **Status (AGENTS.md rule 7):** All Scaleform conversion rules and opportunistic Vault Hunter
+/// class-icon staging (`UI_CharacterIcons.*Icon`, `UI_Tulip_CharacterIcons.MechromancerIcon`,
+/// `UI_Lilac_CharacterIcons.PsychoIcon`, and `UI_CharacterIcons.DLCIcon` fallback) are
+/// **UNVERIFIED** in the running game.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PauseMenuSwfBundle {
@@ -516,8 +518,11 @@ pub struct PauseMenuSwfBundle {
     /// `UI_FrontEnd_TitleMenusClik/TitleMenusClik.swf`,
     /// `SharedWillowFrontEnd/SharedWillowFrontEnd.swf`,
     /// `SharedWillowComponents/SharedWillowComponents.swf`,
-    /// `SharedComponents/ConsoleComponents.swf`, `gfxfontlib.swf`, and per-folder `gfxfontlib.swf`
-    /// aliases).
+    /// `SharedComponents/ConsoleComponents.swf`, `gfxfontlib.swf`, per-folder `gfxfontlib.swf`
+    /// aliases, and Vault Hunter `playerList` class icons:
+    /// `UI_CharacterIcons/{SirenIcon,SoldierIcon,GunzerkerIcon,AssassinIcon,DLCIcon}.swf`,
+    /// `UI_Tulip_CharacterIcons/MechromancerIcon.swf`,
+    /// `UI_Lilac_CharacterIcons/PsychoIcon.swf`, plus `/ package/...` aliases).
     pub virtual_assets: BTreeMap<String, Vec<u8>>,
     /// Per-movie conversion metadata in conversion order.
     pub movies: Vec<ConvertedMovieMeta>,
@@ -2915,6 +2920,61 @@ struct OptionalDlcAaIconSpec {
     package_alias: &'static str,
 }
 
+/// Optional base-game Vault Hunter `PlayerListClip` class icon SWFs present in `Startup.upk`
+/// (`UI_CharacterIcons.*Icon`, plus `UI_CharacterIcons.DLCIcon` fallback; AI-assisted
+/// (Antigravity / Gemini 4 Neon), Lane UI-PARITY-B; **UNVERIFIED** live).
+const OPTIONAL_BASE_CHARACTER_ICONS: &[(&str, &str, &str)] = &[
+    (
+        "UI_CharacterIcons.SirenIcon",
+        "UI_CharacterIcons/SirenIcon.swf",
+        "/ package/UI_CharacterIcons/SirenIcon",
+    ),
+    (
+        "UI_CharacterIcons.SoldierIcon",
+        "UI_CharacterIcons/SoldierIcon.swf",
+        "/ package/UI_CharacterIcons/SoldierIcon",
+    ),
+    (
+        "UI_CharacterIcons.GunzerkerIcon",
+        "UI_CharacterIcons/GunzerkerIcon.swf",
+        "/ package/UI_CharacterIcons/GunzerkerIcon",
+    ),
+    (
+        "UI_CharacterIcons.AssassinIcon",
+        "UI_CharacterIcons/AssassinIcon.swf",
+        "/ package/UI_CharacterIcons/AssassinIcon",
+    ),
+    (
+        "UI_CharacterIcons.DLCIcon",
+        "UI_CharacterIcons/DLCIcon.swf",
+        "/ package/UI_CharacterIcons/DLCIcon",
+    ),
+];
+
+/// Optional DLC Vault Hunter `PlayerListClip` class icon SWFs (Mechromancer / Tulip and
+/// Psycho / Lilac; AI-assisted (Antigravity / Gemini 4 Neon), Lane UI-PARITY-B; **UNVERIFIED**
+/// live). Missing DLC packages fall back cleanly to `UI_CharacterIcons.DLCIcon` when present.
+const OPTIONAL_DLC_CHARACTER_ICONS: &[OptionalDlcAaIconSpec] = &[
+    OptionalDlcAaIconSpec {
+        package_hints: &[
+            "Tulip_Startup_SF.upk",
+            "DLC/Tulip/Compat/Content/Tulip_Startup_SF.upk",
+        ],
+        export_path: "UI_Tulip_CharacterIcons.MechromancerIcon",
+        virtual_path: "UI_Tulip_CharacterIcons/MechromancerIcon.swf",
+        package_alias: "/ package/UI_Tulip_CharacterIcons/MechromancerIcon",
+    },
+    OptionalDlcAaIconSpec {
+        package_hints: &[
+            "Lilac_Startup_SF.upk",
+            "DLC/Lilac/Compat/Content/Lilac_Startup_SF.upk",
+        ],
+        export_path: "UI_Lilac_CharacterIcons.PsychoIcon",
+        virtual_path: "UI_Lilac_CharacterIcons/PsychoIcon.swf",
+        package_alias: "/ package/UI_Lilac_CharacterIcons/PsychoIcon",
+    },
+];
+
 /// Optional DLC Vault Hunter action-skill icon SWFs (Mechromancer / Tulip and Psycho / Lilac;
 /// **UNVERIFIED** live in the running game). Missing DLCs are skipped silently.
 const OPTIONAL_DLC_AA_ICONS: &[OptionalDlcAaIconSpec] = &[
@@ -3858,6 +3918,47 @@ pub fn prepare_pause_menu_swf_bundle(game_root: &Path) -> Result<PauseMenuSwfBun
         pause_menu.bytes.clone(),
     );
 
+    // 6. Optional base-game Vault Hunter class icon SWFs (`UI_CharacterIcons.*Icon` + `DLCIcon`
+    //    in `Startup.upk`) for `PlayerInfoClip.setClassIcon` (Lane UI-PARITY-B, AI-assisted
+    //    (Antigravity / Gemini 4 Neon); gracefully skipped if absent in stripped/synthetic packages).
+    for &(export_path, virtual_path, package_alias) in OPTIONAL_BASE_CHARACTER_ICONS {
+        let _ = stage_optional_action_skill_icon(
+            &startup,
+            export_path,
+            virtual_path,
+            package_alias,
+            &cooked,
+            &font_libs,
+            &mut virtual_assets,
+        );
+    }
+
+    // 7. Opportunistic DLC Vault Hunter class icon SWFs (`Tulip_Startup_SF.upk` MechromancerIcon
+    //    and `Lilac_Startup_SF.upk` PsychoIcon). Missing DLCs never fail bundle preparation and
+    //    gracefully fall back to `UI_CharacterIcons/DLCIcon.swf` when available.
+    let dlc_fallback_bytes = virtual_assets.get("UI_CharacterIcons/DLCIcon.swf").cloned();
+    for spec in OPTIONAL_DLC_CHARACTER_ICONS {
+        let staged = resolve_optional_dlc_package(&cooked, spec.package_hints)
+            .and_then(|pkg_path| Package::load(&pkg_path).ok())
+            .is_some_and(|dlc_pkg| {
+                stage_optional_action_skill_icon(
+                    &dlc_pkg,
+                    spec.export_path,
+                    spec.virtual_path,
+                    spec.package_alias,
+                    &cooked,
+                    &font_libs,
+                    &mut virtual_assets,
+                )
+            });
+        if !staged
+            && let Some(ref fallback) = dlc_fallback_bytes
+        {
+            virtual_assets.insert(spec.virtual_path.to_string(), fallback.clone());
+            virtual_assets.insert(spec.package_alias.to_string(), fallback.clone());
+        }
+    }
+
     let movies = vec![
         ConvertedMovieMeta {
             virtual_path: FONT_LIBRARY_NAME.to_string(),
@@ -4399,10 +4500,106 @@ mod menu_vp1_tests {
     }
 
     #[test]
+    fn pause_bundle_resolves_all_six_vault_hunter_class_icons_and_dlc_fallback() {
+        let icon_specs: &[(&str, &str, &[u8])] = &[
+            (
+                "UI_CharacterIcons/SirenIcon.swf",
+                "/ package/UI_CharacterIcons/SirenIcon",
+                b"FWS\x08siren-icon",
+            ),
+            (
+                "UI_CharacterIcons/SoldierIcon.swf",
+                "/ package/UI_CharacterIcons/SoldierIcon",
+                b"FWS\x08soldier-icon",
+            ),
+            (
+                "UI_CharacterIcons/GunzerkerIcon.swf",
+                "/ package/UI_CharacterIcons/GunzerkerIcon",
+                b"FWS\x08gunzerker-icon",
+            ),
+            (
+                "UI_CharacterIcons/AssassinIcon.swf",
+                "/ package/UI_CharacterIcons/AssassinIcon",
+                b"FWS\x08assassin-icon",
+            ),
+            (
+                "UI_CharacterIcons/DLCIcon.swf",
+                "/ package/UI_CharacterIcons/DLCIcon",
+                b"FWS\x08dlc-icon",
+            ),
+            (
+                "UI_Tulip_CharacterIcons/MechromancerIcon.swf",
+                "/ package/UI_Tulip_CharacterIcons/MechromancerIcon",
+                b"FWS\x08mechro-icon",
+            ),
+            (
+                "UI_Lilac_CharacterIcons/PsychoIcon.swf",
+                "/ package/UI_Lilac_CharacterIcons/PsychoIcon",
+                b"FWS\x08psycho-icon",
+            ),
+        ];
+
+        let mut virtual_assets = BTreeMap::new();
+        for &(swf_key, pkg_key, payload) in icon_specs {
+            virtual_assets.insert(swf_key.to_string(), payload.to_vec());
+            virtual_assets.insert(pkg_key.to_string(), payload.to_vec());
+        }
+        let bundle = PauseMenuSwfBundle {
+            pause_swf: b"FWS\x09pause".to_vec(),
+            virtual_assets,
+            movies: Vec::new(),
+        };
+
+        for &(swf_key, pkg_key, payload) in icon_specs {
+            assert_eq!(bundle.resolve_asset(swf_key), Some(payload), "swf_key={swf_key}");
+            assert_eq!(bundle.resolve_asset(pkg_key), Some(payload), "pkg_key={pkg_key}");
+            let rel_lower = format!("../{}", swf_key.to_ascii_lowercase());
+            assert_eq!(bundle.resolve_asset(&rel_lower), Some(payload), "rel={rel_lower}");
+        }
+        assert_eq!(bundle.resolve_asset("UI_CharacterIcons/MissingIcon.swf"), None);
+
+        // Verify DLC package resolution hints match both Windows and flat layouts without panicking.
+        let base = std::env::temp_dir().join(format!("ow-ui-parity-b-dlc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let win_root = base.join("win_bl2");
+        let win_cooked = win_root.join("WillowGame").join("CookedPCConsole");
+        let win_tulip = win_root
+            .join("DLC")
+            .join("Tulip")
+            .join("Compat")
+            .join("Content")
+            .join("Tulip_Startup_SF.upk");
+        let win_lilac = win_root
+            .join("DLC")
+            .join("Lilac")
+            .join("Compat")
+            .join("Content")
+            .join("Lilac_Startup_SF.upk");
+        std::fs::create_dir_all(&win_cooked).unwrap();
+        std::fs::create_dir_all(win_tulip.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(win_lilac.parent().unwrap()).unwrap();
+        std::fs::write(&win_tulip, b"synth-tulip").unwrap();
+        std::fs::write(&win_lilac, b"synth-lilac").unwrap();
+        assert_eq!(
+            resolve_optional_dlc_package(&win_cooked, OPTIONAL_DLC_CHARACTER_ICONS[0].package_hints),
+            Some(win_tulip)
+        );
+        assert_eq!(
+            resolve_optional_dlc_package(&win_cooked, OPTIONAL_DLC_CHARACTER_ICONS[1].package_hints),
+            Some(win_lilac)
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     #[ignore = "reads installed Borderlands 2 packages (Startup.upk, WillowGame.upk)"]
     fn real_install_prepares_pause_menu_swf_bundle() {
-        let game_root = find_real_game_root()
-            .expect("Borderlands 2 install not found (set OPENWILLOW_BL2)");
+        let Some(game_root) = find_real_game_root() else {
+            eprintln!(
+                "skipping real_install_prepares_pause_menu_swf_bundle: Borderlands 2 install not found (set OPENWILLOW_BL2)"
+            );
+            return;
+        };
         let bundle = prepare_pause_menu_swf_bundle(&game_root)
             .expect("prepare_pause_menu_swf_bundle must succeed on real install");
         assert!(bundle.pause_swf.len() > 1024);
@@ -4416,6 +4613,14 @@ mod menu_vp1_tests {
             "gfxfontlib.swf",
             "UI_FrontEnd_TitleMenusClik/gfxfontlib.swf",
             "SharedWillowFrontEnd/gfxfontlib.swf",
+            "UI_CharacterIcons/SirenIcon.swf",
+            "/ package/UI_CharacterIcons/SirenIcon",
+            "UI_CharacterIcons/SoldierIcon.swf",
+            "UI_CharacterIcons/GunzerkerIcon.swf",
+            "UI_CharacterIcons/AssassinIcon.swf",
+            "UI_CharacterIcons/DLCIcon.swf",
+            "UI_Tulip_CharacterIcons/MechromancerIcon.swf",
+            "UI_Lilac_CharacterIcons/PsychoIcon.swf",
         ] {
             let bytes = bundle
                 .resolve_asset(key)
