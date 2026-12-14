@@ -53,6 +53,7 @@ fn main() -> ExitCode {
             raw.push(arg);
         }
     }
+    let explicit_map = raw.iter().any(|a| a == "--map");
     let command = match args::parse(&raw) {
         Ok(command) => command,
         Err(reason) => {
@@ -112,6 +113,7 @@ fn main() -> ExitCode {
             no_ui,
             fov_deg,
             save_slot,
+            import_bl2_save,
             front_end,
         } => match check(&game) {
             Ok(()) => play(
@@ -134,6 +136,8 @@ fn main() -> ExitCode {
                     respawn_speed_mode,
                 }),
                 save_slot,
+                import_bl2_save.as_deref(),
+                explicit_map,
                 front_end,
             ),
             Err(code) => code,
@@ -147,6 +151,7 @@ fn main() -> ExitCode {
             world,
             ui_swfs,
             save_slot,
+            import_bl2_save,
             front_end,
         } => match check(&game) {
             Ok(()) => play(
@@ -159,6 +164,8 @@ fn main() -> ExitCode {
                 &ui_swfs,
                 None,
                 save_slot,
+                import_bl2_save.as_deref(),
+                explicit_map,
                 front_end,
             ),
             Err(code) => code,
@@ -800,7 +807,7 @@ where
                     replaced_save_slot = true;
                 }
             }
-            Some("--play-script") => {
+            Some("--play-script") | Some("--import-bl2-save") => {
                 let _ = it.next();
             }
             _ => next_args.push(arg),
@@ -912,6 +919,106 @@ fn loading_cancelled(progress: Option<&LoadingProgress>) -> bool {
 /// `on_world` is off (lane H-WORLD / H-PLAY-SYNC), with optional `OWSV` v1 save-slot persistence, Front-End
 /// Main Menu, and bounded multi-map Fast Travel transition loop (lane WAB-INT, AI-assisted
 /// (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+/// Resolves a `.sav` `last_traveled_teleporter` token to an installed playable map package name
+/// under `cooked` (`None` if unknown or not installed; lane PHASE-BC-LIVE-WIRE, AI-assisted
+/// (Antigravity / Gemini 4 Neon); **UNVERIFIED** host heuristic).
+fn resolve_imported_bl2_save_map(cooked: &Path, raw_map_hint: &str) -> Option<String> {
+    let trimmed = raw_map_hint.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let profile = ow_host::fast_travel_station::map_zone_profile_for(trimmed);
+    if !profile.map_stem.is_empty()
+        && !ow_host::pause_movie::is_front_end_menu_map(&profile.map_stem)
+        && ow_core::install::resolve(cooked, &format!("{}.upk", profile.map_stem))
+            .ok()
+            .flatten()
+            .is_some()
+    {
+        return Some(profile.map_stem);
+    }
+    let destinations =
+        ow_host::fast_travel_station::discover_installed_travel_destinations_sorted(cooked);
+    let lower = trimmed.to_ascii_lowercase();
+    for dest in destinations {
+        if dest.station_id.eq_ignore_ascii_case(trimmed)
+            || dest.display_name.eq_ignore_ascii_case(trimmed)
+            || dest.map_package_name.eq_ignore_ascii_case(trimmed)
+            || dest
+                .map_package_name
+                .trim_end_matches("_P")
+                .eq_ignore_ascii_case(trimmed.trim_end_matches("_P"))
+            || dest.station_id.to_ascii_lowercase().contains(&lower)
+        {
+            if !ow_host::pause_movie::is_front_end_menu_map(&dest.map_package_name) {
+                return Some(dest.map_package_name);
+            }
+        }
+    }
+    None
+}
+
+/// Ensures non-Sanctuary, non-Menumap combat maps (such as `SouthernShelf_P`, `Glacial_P`, `Ice_P`)
+/// land on solid walkable ground: probes the default `PlayerStart` spawn and falls back cleanly to
+/// [`ow_host::fast_travel_station::FastTravelStationsState::initial_spawn_exit_point`] whenever bare
+/// `PlayerStart` does not settle onto `Physics::Walking` (lane PHASE-BC-LIVE-WIRE, AI-assisted
+/// (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+fn ensure_combat_map_walkable_spawn(
+    mover: &mut ow_host::movement::mover::Mover,
+    collision: &ow_host::movement::collide::CollisionWorld,
+    fast_travel_stations: &ow_host::fast_travel_station::FastTravelStationsState,
+    map: &str,
+) {
+    use ow_host::movement::mover::{MoveInput, Physics};
+    let settles_on_walkable = |candidate: &ow_host::movement::mover::Mover| -> bool {
+        let mut probe = candidate.clone();
+        let dt = ow_host::play::step_seconds();
+        for _ in 0..60 {
+            probe.tick(collision, &MoveInput::default(), dt);
+            if !probe.location.iter().all(|c| c.is_finite()) {
+                return false;
+            }
+            if probe.physics == Physics::Walking {
+                return true;
+            }
+        }
+        probe.physics == Physics::Walking
+    };
+    if settles_on_walkable(mover) {
+        return;
+    }
+    if let Some((exit_loc, yaw_deg)) = fast_travel_stations.initial_spawn_exit_point() {
+        let yaw_ru = (f64::from(yaw_deg) * 65536.0 / 360.0).round() as i32;
+        let rot = ow_core::units::Rotator::new(0, ow_host::frame::normalize_axis(yaw_ru), 0);
+        let mut fallback = ow_host::movement::mover::Mover::spawn(
+            mover.params,
+            [
+                f64::from(exit_loc[0]),
+                f64::from(exit_loc[1]),
+                f64::from(exit_loc[2]),
+            ],
+            rot,
+        );
+        let _ = fallback.lift_out_of_solid(collision);
+        let dt = ow_host::play::step_seconds();
+        for _ in 0..45 {
+            fallback.tick(collision, &MoveInput::default(), dt);
+            if fallback.physics == Physics::Walking {
+                break;
+            }
+        }
+        println!(
+            "spawn: PlayerStart did not settle on {map}; using FastTravelStationsState::initial_spawn_exit_point at ({}, {}, {}) yaw {} deg (physics {:?})",
+            ow_core::fmt::fmt_f(fallback.location[0], 1),
+            ow_core::fmt::fmt_f(fallback.location[1], 1),
+            ow_core::fmt::fmt_f(fallback.location[2], 1),
+            ow_core::fmt::fmt_f(f64::from(yaw_deg), 1),
+            fallback.physics,
+        );
+        *mover = fallback;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn play(
     game: &Path,
@@ -923,10 +1030,56 @@ fn play(
     ui_swfs: &[PathBuf],
     window: Option<PlayWindow>,
     save_slot: Option<u32>,
+    import_bl2_save: Option<&Path>,
+    explicit_map: bool,
     front_end: bool,
 ) -> ExitCode {
     let mut carryover_save: Option<ow_save::model::PlayerSaveGame> = None;
-    if let Some(carryover_path) = std::env::var_os(CARRYOVER_SAVE_ENV).map(PathBuf::from) {
+    let mut current_map = map.to_string();
+    if let Some(sav_path) = import_bl2_save {
+        match ow_save::bl2_sav::import_bl2_sav_file(sav_path) {
+            Ok((_, summary)) => {
+                let map_display = if summary.last_traveled_teleporter.trim().is_empty() {
+                    "<none>"
+                } else {
+                    summary.last_traveled_teleporter.trim()
+                };
+                eprintln!(
+                    "imported BL2 save: class={} level={} money={} map={}",
+                    summary.character_class.key(),
+                    summary.exp_level,
+                    summary.money,
+                    map_display,
+                );
+                let imported_save = summary.to_player_save_game();
+                if let Some(slot) = save_slot {
+                    let slot_path = host_save_slot_path(slot);
+                    if let Err(e) = ow_save::model::write_host_session_file(&slot_path, &imported_save)
+                    {
+                        eprintln!(
+                            "ow-host: failed to persist imported save into slot {slot} ({}): {e}",
+                            slot_path.display()
+                        );
+                    }
+                }
+                if !explicit_map
+                    && !front_end
+                    && let Ok(install) = ow_host::find_install(game)
+                    && let Some(resolved_map) = resolve_imported_bl2_save_map(
+                        &install.cooked,
+                        &summary.last_traveled_teleporter,
+                    )
+                {
+                    current_map = resolved_map;
+                }
+                carryover_save = Some(imported_save);
+            }
+            Err(err) => {
+                eprintln!("ow-host: --import-bl2-save: {err}");
+                return ExitCode::from(1);
+            }
+        }
+    } else if let Some(carryover_path) = std::env::var_os(CARRYOVER_SAVE_ENV).map(PathBuf::from) {
         match ow_save::model::read_host_session_file(&carryover_path) {
             Ok(save) => {
                 println!(
@@ -946,25 +1099,34 @@ fn play(
             }
         }
         let _ = std::fs::remove_file(&carryover_path);
-    } else if let Some(slot) = save_slot {
-        let path = host_save_slot_path(slot);
-        match ow_save::model::read_host_session_file(&path) {
-            Ok(save) => {
-                println!(
-                    "save: loaded slot {slot} from {} (Lv {}, ${}, {} Eridium, map {})",
-                    path.display(),
-                    save.character.level,
-                    save.wallet.money,
-                    save.wallet.eridium,
-                    save.world.last_map_name,
-                );
-                carryover_save = Some(save);
-            }
-            Err(e) => {
-                println!(
-                    "save: slot {slot} at {} not loaded ({e}); starting fresh session",
-                    path.display()
-                );
+    } else {
+        let discovered_bl2 = ow_save::bl2_sav::discover_installed_bl2_saves();
+        if !discovered_bl2.is_empty() {
+            println!(
+                "bl2 saves: discovered {} installed PC .sav file(s) (pass --import-bl2-save <PATH> to import)",
+                discovered_bl2.len(),
+            );
+        }
+        if let Some(slot) = save_slot {
+            let path = host_save_slot_path(slot);
+            match ow_save::model::read_host_session_file(&path) {
+                Ok(save) => {
+                    println!(
+                        "save: loaded slot {slot} from {} (Lv {}, ${}, {} Eridium, map {})",
+                        path.display(),
+                        save.character.level,
+                        save.wallet.money,
+                        save.wallet.eridium,
+                        save.world.last_map_name,
+                    );
+                    carryover_save = Some(save);
+                }
+                Err(e) => {
+                    println!(
+                        "save: slot {slot} at {} not loaded ({e}); starting fresh session",
+                        path.display()
+                    );
+                }
             }
         }
     }
@@ -973,7 +1135,6 @@ fn play(
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(0);
-    let mut current_map = map.to_string();
 
     for hop in 0..=MAX_MAP_TRANSITIONS {
         let hop_script = if hop == 0 { script } else { None };
@@ -1693,6 +1854,7 @@ struct PreparedWindowedPlayMap {
         ow_host::down::HostPlayDownRuntime,
     )>,
     extracted_challenges: Vec<ow_assets::challenges::ExtractedChallengeDef>,
+    world_encounters: Option<ow_host::ai::WorldEncounterDirector>,
     travel_destinations: Vec<ow_host::fast_travel_station::InstalledTravelDestination>,
     loot_containers: ow_host::interact::LootContainerRegistry,
     scripted: bool,
@@ -2032,7 +2194,7 @@ fn play_single_map_headless(
         );
     }
     let mut spawn_text = String::new();
-    let mover = if is_menu_map {
+    let mut mover = if is_menu_map {
         match (
             sanctuary::spawn(&loaded.scene, &loaded.collision.world, &mut spawn_text),
             menu_stage.as_ref(),
@@ -2310,6 +2472,12 @@ fn play_single_map_headless(
         println!(
             "fast travel stations: {st_count} station(s), {verts} verts, {tris} tris, {texs} texture(s), {exit_count} exit point(s), {ft_brush_count} collision brush(es)",
         );
+        if !is_menu_map
+            && !map.eq_ignore_ascii_case("Sanctuary_P")
+            && !map.eq_ignore_ascii_case("Sanctuary")
+        {
+            ensure_combat_map_walkable_spawn(&mut mover, &collision.world, &ft, map);
+        }
     }
 
     let gameplay = if on_world {
@@ -2506,7 +2674,7 @@ fn prepare_windowed_play_map(
         );
     }
     let mut spawn_text = String::new();
-    let mover = if is_menu_map {
+    let mut mover = if is_menu_map {
         match (
             sanctuary::spawn(&loaded.scene, &loaded.collision.world, &mut spawn_text),
             menu_stage.as_ref(),
@@ -2840,6 +3008,38 @@ fn prepare_windowed_play_map(
                 ow_host::fast_travel_station::FastTravelStationsState::empty()
             }
         }
+    };
+    // Opening combat map walkable spawn fallback + data-driven world enemy encounter extraction
+    // (lane PHASE-BC-LIVE-WIRE, AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED host stand-in).
+    let is_sanctuary_hub =
+        map.eq_ignore_ascii_case("Sanctuary_P") || map.eq_ignore_ascii_case("Sanctuary");
+    if !is_menu_map && !is_sanctuary_hub {
+        ensure_combat_map_walkable_spawn(&mut mover, &collision.world, &fast_travel_stations, &map);
+    }
+    let world_encounters = if !is_menu_map && !is_sanctuary_hub {
+        let mut spawns =
+            ow_host::ai::extract_world_enemy_spawns_from_scene(&install.cooked, &scene);
+        if spawns.is_empty() {
+            spawns = ow_host::ai::fallback_opening_zone_spawns(&map);
+        }
+        if spawns.is_empty() {
+            None
+        } else {
+            let level = carryover_save
+                .as_ref()
+                .map(|s| s.character.level.max(1))
+                .unwrap_or(1);
+            println!(
+                "world encounters: initialized {} den/spawn point(s) on {map} (level {level})",
+                spawns.len()
+            );
+            Some(
+                ow_host::ai::WorldEncounterDirector::new(spawns, 0x574F_524C_445F_4149)
+                    .with_enemy_level(level),
+            )
+        }
+    } else {
+        None
     };
     // Kick off Phase 2 on Worker 1 (loot & vendors + WD2 containers) concurrently with world + rendering prep!
     if let Some(tx) = startup_workers.phase2_tx.take() {
@@ -3731,6 +3931,7 @@ fn prepare_windowed_play_map(
         inventory_state,
         sanctuary_slice_wiring,
         extracted_challenges,
+        world_encounters,
         travel_destinations,
         loot_containers,
         scripted,
@@ -3802,6 +4003,7 @@ fn assemble_windowed_play_session(
         inventory_state,
         sanctuary_slice_wiring,
         extracted_challenges,
+        world_encounters,
         travel_destinations,
         loot_containers,
         scripted,
@@ -4330,9 +4532,13 @@ fn assemble_windowed_play_session(
         .with_fast_travel_stations(fast_travel_stations)
         .with_installed_travel_destinations(travel_destinations, Some(install.cooked.clone()))
         .with_inventory(inventory_state)
+        .with_cooked_campaign_missions(&install.cooked)
         .with_map_name(map)
         .with_save_slot(save_slot)
         .with_fov_deg(window.fov_deg);
+    if let Some(director) = world_encounters {
+        sim = sim.with_world_encounters(director);
+    }
     if !extracted_challenges.is_empty() {
         sim = sim.with_extracted_challenges(&extracted_challenges);
     }

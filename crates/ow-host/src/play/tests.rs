@@ -7354,3 +7354,635 @@ fn unified_boot_pause_save_and_quit_returns_to_menumap_preserving_gameplay_save(
     );
     assert!(sim_menu.pending_map_transition().is_none());
 }
+
+// =================================================================================================
+// Lane PHASE-BC-LIVE-WIRE Integration Tests (AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED)
+// =================================================================================================
+
+/// Builds a minimal clean-room synthetic uncompressed PC BL2 `.sav` (`WSG` v2 + balanced 8-bit
+/// Huffman tree + IEEE CRC-32 + FIPS 180-4 SHA-1) from a raw protobuf payload for integration tests.
+fn build_synthetic_bl2_sav_bytes(protobuf_payload: &[u8]) -> Vec<u8> {
+    struct BitBuf {
+        out: Vec<u8>,
+        cur: u8,
+        used: u8,
+    }
+    impl BitBuf {
+        fn push_bit(&mut self, bit: bool) {
+            self.cur = (self.cur << 1) | u8::from(bit);
+            self.used += 1;
+            if self.used == 8 {
+                self.out.push(self.cur);
+                self.cur = 0;
+                self.used = 0;
+            }
+        }
+        fn push_u8(&mut self, b: u8) {
+            for s in (0..8).rev() {
+                self.push_bit(((b >> s) & 1) != 0);
+            }
+        }
+        fn write_full_tree(&mut self, depth: u8, prefix: u8) {
+            if depth == 8 {
+                self.push_bit(true);
+                self.push_u8(prefix);
+            } else {
+                self.push_bit(false);
+                self.write_full_tree(depth + 1, prefix << 1);
+                self.write_full_tree(depth + 1, (prefix << 1) | 1);
+            }
+        }
+        fn finish(mut self) -> Vec<u8> {
+            if self.used > 0 {
+                self.cur <<= 8 - self.used;
+                self.out.push(self.cur);
+            }
+            self.out
+        }
+    }
+
+    let mut bits = BitBuf { out: Vec::new(), cur: 0, used: 0 };
+    bits.write_full_tree(0, 0);
+    for &b in protobuf_payload {
+        bits.push_u8(b);
+    }
+    let huffman = bits.finish();
+    let crc = ow_save::model::crc32_ieee(protobuf_payload);
+
+    let mut wsg = Vec::with_capacity(15 + huffman.len());
+    wsg.extend_from_slice(&ow_save::bl2_sav::WSG_MAGIC);
+    wsg.extend_from_slice(&ow_save::bl2_sav::WSG_VERSION.to_le_bytes());
+    wsg.extend_from_slice(&crc.to_le_bytes());
+    wsg.extend_from_slice(&(protobuf_payload.len() as u32).to_le_bytes());
+    wsg.extend_from_slice(&huffman);
+
+    let digest = ow_save::bl2_sav::sha1(&wsg);
+    let mut sav = Vec::with_capacity(20 + wsg.len());
+    sav.extend_from_slice(&digest);
+    sav.extend_from_slice(&wsg);
+    sav
+}
+
+fn pb_varint(out: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let mut b = (v & 0x7F) as u8;
+        v >>= 7;
+        if v != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+fn pb_tag_varint(out: &mut Vec<u8>, field: u32, val: u64) {
+    pb_varint(out, u64::from(field) << 3);
+    pb_varint(out, val);
+}
+
+fn pb_tag_bytes(out: &mut Vec<u8>, field: u32, data: &[u8]) {
+    pb_varint(out, (u64::from(field) << 3) | 2);
+    pb_varint(out, data.len() as u64);
+    out.extend_from_slice(data);
+}
+
+#[test]
+fn phase_bc_live_wire_synthetic_bl2_sav_import_applies_to_play_world() {
+    // Build a purely synthetic PC BL2 `.sav` file (AGENTS.md rule 9: invented synthetic values).
+    let mut pb = Vec::new();
+    pb_tag_bytes(&mut pb, 1, b"GD_Assassin.Character.CharClass_Assassin");
+    pb_tag_varint(&mut pb, 2, 14); // exp_level
+    pb_tag_varint(&mut pb, 3, 25_400); // exp_points
+    pb_tag_varint(&mut pb, 4, 3); // general_skill_points
+    // Field 6: packed currency_on_hand [money=4321, eridium=17]
+    let mut currency_packed = Vec::new();
+    pb_varint(&mut currency_packed, 4_321);
+    pb_varint(&mut currency_packed, 17);
+    pb_tag_bytes(&mut pb, 6, &currency_packed);
+    // Field 8: skill_data submessage
+    let mut skill_msg = Vec::new();
+    pb_tag_bytes(&mut skill_msg, 1, b"Synth.Skill.Headshot");
+    pb_tag_varint(&mut skill_msg, 2, 5);
+    pb_tag_bytes(&mut pb, 8, &skill_msg);
+    // Field 18: mission_playthroughs with completed opening mission `my_first_gun`
+    let mut mission_entry = Vec::new();
+    pb_tag_bytes(&mut mission_entry, 1, b"my_first_gun");
+    pb_tag_varint(&mut mission_entry, 2, 4); // Complete
+    let mut pt_msg = Vec::new();
+    pb_tag_varint(&mut pt_msg, 1, 0);
+    pb_tag_bytes(&mut pt_msg, 3, &mission_entry);
+    pb_tag_bytes(&mut pb, 18, &pt_msg);
+    // Field 24: last_traveled_teleporter
+    pb_tag_bytes(&mut pb, 24, b"SouthernShelf_P");
+
+    let sav_bytes = build_synthetic_bl2_sav_bytes(&pb);
+    let tmp_path = std::env::temp_dir().join(format!(
+        "ow_phase_bc_synth_import_{}.sav",
+        std::process::id()
+    ));
+    std::fs::write(&tmp_path, &sav_bytes).expect("write synthetic .sav");
+
+    let (_, summary) = ow_save::bl2_sav::import_bl2_sav_file(&tmp_path).expect("import synthetic .sav");
+    let _ = std::fs::remove_file(&tmp_path);
+
+    assert_eq!(summary.character_class, ow_save::bl2_sav::CharacterClass::Assassin);
+    assert_eq!(summary.exp_level, 14);
+    assert_eq!(summary.money, 4_321);
+    assert_eq!(summary.eridium, 17);
+    assert_eq!(summary.last_traveled_teleporter, "SouthernShelf_P");
+
+    let save_game = summary.to_player_save_game();
+    let mut sim = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_map_name("SouthernShelf_P");
+    sim.import_host_save(&save_game);
+
+    assert_eq!(sim.selected_vault_hunter(), VaultHunterClass::Assassin);
+    assert_eq!(sim.skill_runtime().class(), VaultHunterClass::Assassin);
+    assert_eq!(sim.player_level, 14);
+    assert_eq!(sim.player_experience, 25_400);
+    assert_eq!(sim.player_money(), 4_321);
+    assert_eq!(sim.player_eridium, 17);
+    assert_eq!(sim.saved_skill_allocations.len(), 1);
+    assert_eq!(sim.saved_skill_allocations[0].grade, 5);
+    assert_eq!(
+        sim.campaign_missions()
+            .mission("my_first_gun")
+            .map(|m| m.status),
+        Some(crate::sanctuary_slice::CampaignMissionStatus::Completed)
+    );
+    assert_eq!(
+        sim.campaign_missions()
+            .mission("blindsided")
+            .map(|m| m.status),
+        Some(crate::sanctuary_slice::CampaignMissionStatus::Available),
+        "completing my_first_gun in imported .sav must unlock dependent blindsided mission"
+    );
+}
+
+#[test]
+fn phase_bc_live_wire_opening_combat_map_encounters_loot_xp_and_campaign_turn_in() {
+    use crate::ai::{WorldEncounterDirector, WorldEnemyKind, WorldEnemySpawnPoint};
+    use crate::sanctuary_slice::{
+        CampaignMissionDef, CampaignMissionRunner, CampaignMissionStatus, CampaignObjective,
+        CampaignObjectiveKind,
+    };
+
+    // 1. Sanctuary_P keeps biome_atmosphere = None (visually identical hub).
+    let mut sanctuary_sim =
+        PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+            .with_map_name("Sanctuary_P");
+    let sanc_snap = sanctuary_sim.step(&[], FRAME_60).unwrap();
+    assert!(
+        sanc_snap.biome_atmosphere.is_none(),
+        "Sanctuary_P must not alter lighting/atmosphere"
+    );
+
+    // 2. Glacial_P combat map with a single Bullymong den directly ahead + synthetic campaign mission.
+    let spawn = WorldEnemySpawnPoint {
+        id: "synth.glacial.den0".to_string(),
+        level_name: "Glacial_P".to_string(),
+        location: [420.0, 0.0, 44.0],
+        yaw_deg: 180.0,
+        archetype: WorldEnemyKind::BullymongMonglet,
+        is_boss: false,
+        den_radius_uu: 80.0,
+        max_active: 1,
+        respawn_delay_sec: 300.0,
+    };
+    let director = WorldEncounterDirector::new(vec![spawn], 0x1234_5678).with_enemy_level(1);
+    let mission = CampaignMissionDef {
+        id: "synth_glacial_hunt".to_string(),
+        package_object_path: None,
+        source_packages: Vec::new(),
+        title: "Glacial Scout Hunt".to_string(),
+        summary: "Clear the bullymong scout.".to_string(),
+        turn_in_summary: "Report back to Claptrap.".to_string(),
+        level: 1,
+        is_plot: true,
+        status: CampaignMissionStatus::Available,
+        prerequisite_ids: Vec::new(),
+        next_mission_ids: Vec::new(),
+        giver_npc: "Claptrap".to_string(),
+        giver_map: "Glacial_P".to_string(),
+        giver_location_uu: [80.0, 0.0, 44.0],
+        turn_in_npc: "Claptrap".to_string(),
+        turn_in_map: "Glacial_P".to_string(),
+        turn_in_location_uu: [80.0, 0.0, 44.0],
+        accept_dialog_toast: "Claptrap: Clear that bullymong!".to_string(),
+        ready_dialog_toast: "Claptrap: Nice shot! Come turn it in.".to_string(),
+        turn_in_dialog_toast: "Claptrap: Onward to the Southern Shelf!".to_string(),
+        objectives: vec![CampaignObjective {
+            id: "kill_monglet".to_string(),
+            label: "Defeat Bullymong".to_string(),
+            kind: CampaignObjectiveKind::Kill {
+                target_tag: "bullymong".to_string(),
+                required: 1,
+            },
+            progress: 0,
+            waypoint_uu: Some([420.0, 0.0, 44.0]),
+            map_name: "Glacial_P".to_string(),
+        }],
+        reward_xp: 250,
+        reward_money: 120,
+        reward_eridium: 2,
+        reward_weapon_query: None,
+        hydrated_from_game_data: false,
+    };
+
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let high_dmg_slot = synthetic_test_slot(250.0, 0.15, 12, 1.5);
+    let aimed_mover = Mover::spawn(MovementParams::maya(), [0.0, 0.0, 44.0], Rotator::new(0, 0, 0));
+    let mut sim = PlayWorld::new(world(), aimed_mover, None, Rc::clone(&stats))
+        .with_map_name("Glacial_P")
+        .with_loadout(PlayLoadout::new(vec![high_dmg_slot]))
+        .with_world_encounters(director)
+        .with_campaign_missions(CampaignMissionRunner::from_missions(vec![mission]));
+
+    // Initial step (>= 1/60s) activates biome atmosphere, spawns enemy, and exposes Claptrap `!` marker.
+    let tick_dt = Duration::from_millis(20);
+    let s0 = sim.step(&[], tick_dt).unwrap();
+    assert!(
+        s0.biome_atmosphere.is_some(),
+        "Glacial_P must emit non-Sanctuary biome atmosphere hint"
+    );
+    assert_eq!(sim.world_encounters().unwrap().active_enemy_count(), 1);
+    assert!(
+        s0.enemy_health_bars.iter().any(|b| b.display_name.contains("Bullymong")),
+        "live world enemy must project an overhead health bar"
+    );
+    assert_eq!(s0.campaign_npc_markers.len(), 1);
+    assert!(
+        s0.interact_prompt
+            .as_deref()
+            .is_some_and(|p| p.contains("Talk to Claptrap")),
+        "nearby Available campaign NPC must surface [E] prompt, got {:?}",
+        s0.interact_prompt
+    );
+
+    // Press [E] near Claptrap to accept the mission.
+    let s_acc = sim
+        .step(&[HostCommand::PlayActions(PlayActions::new(true, false, false))], tick_dt)
+        .unwrap();
+    assert_eq!(
+        sim.campaign_missions().mission("synth_glacial_hunt").unwrap().status,
+        CampaignMissionStatus::Active
+    );
+    assert!(s_acc.mission_tracker.is_some());
+
+    // Fire straight ahead at the Bullymong until dead.
+    let xp_before = sim.player_experience;
+    let money_before = sim.player_money();
+    let fire = PlayInput { fire: true, ..PlayInput::default() };
+    for _ in 0..8 {
+        let _ = sim.step(&[HostCommand::Play(fire)], tick_dt).unwrap();
+        if sim.world_encounters().unwrap().total_kills() > 0 {
+            break;
+        }
+    }
+    assert_eq!(
+        sim.world_encounters().unwrap().total_kills(),
+        1,
+        "player weapon shot must damage and kill WorldEncounterDirector enemy"
+    );
+    assert!(sim.player_experience > xp_before, "enemy kill must award XP");
+    assert!(
+        !sim.loot().pickups().is_empty(),
+        "enemy death loot explosion must spawn ground pickups"
+    );
+    assert_eq!(
+        sim.campaign_missions().mission("synth_glacial_hunt").unwrap().status,
+        CampaignMissionStatus::ReadyToTurnIn,
+        "killing tagged world enemy must advance CampaignMissionRunner to ReadyToTurnIn"
+    );
+
+    // Press [E] near Claptrap `?` marker to turn in and collect payout.
+    let xp_pre_turn_in = sim.player_experience;
+    let eridium_pre_turn_in = sim.player_eridium;
+    let s_turn = sim
+        .step(&[HostCommand::PlayActions(PlayActions::new(true, false, false))], tick_dt)
+        .unwrap();
+    assert_eq!(
+        sim.campaign_missions().mission("synth_glacial_hunt").unwrap().status,
+        CampaignMissionStatus::Completed
+    );
+    assert_eq!(sim.player_money(), money_before + 120);
+    assert_eq!(sim.player_eridium, eridium_pre_turn_in + 2);
+    assert_eq!(sim.player_experience, xp_pre_turn_in + 250);
+    assert!(
+        s_turn
+            .status_toast
+            .as_deref()
+            .is_some_and(|t| t.contains("Mission Complete")),
+        "turn-in must surface completion toast, got {:?}",
+        s_turn.status_toast
+    );
+}
+
+#[test]
+fn phase_bc_live_wire_all_six_vault_hunter_action_skills_trigger_live_on_f() {
+    use crate::ai::{WorldEncounterDirector, WorldEnemyKind, WorldEnemySpawnPoint};
+    use crate::skill_effects::{ActionSkillArchetype, ActionSkillPhase, LiveMayaSkillModifiers};
+
+    let make_enemy_director = || {
+        WorldEncounterDirector::new(
+            vec![WorldEnemySpawnPoint {
+                id: "synth.vh.enemy0".to_string(),
+                level_name: "Glacial_P".to_string(),
+                location: [400.0, 0.0, 44.0],
+                yaw_deg: 180.0,
+                archetype: WorldEnemyKind::BossKnuckleDragger,
+                is_boss: true,
+                den_radius_uu: 64.0,
+                max_active: 1,
+                respawn_delay_sec: 300.0,
+            }],
+            0xABCDEF01,
+        )
+        .with_enemy_level(8)
+    };
+    let press_f = HostCommand::PlayActions(PlayActions::new(false, false, true));
+    let tick_dt = Duration::from_millis(20);
+
+    // 1. Maya (Siren): Phaselock with Helios + Ruin + Cloud Kill trigger + Fleet speed boost.
+    let mut maya = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_map_name("Glacial_P")
+        .with_world_encounters(make_enemy_director());
+    maya.apply_skill_modifiers(LiveMayaSkillModifiers {
+        phaselock_unlocked: true,
+        helios_rank: 2,
+        ruin_rank: 1,
+        converge_rank: 1,
+        cloud_kill_rank: 1,
+        move_speed_bonus: 0.40,
+        ..LiveMayaSkillModifiers::default()
+    });
+    let _ = maya.step(&[], tick_dt).unwrap(); // spawn enemy
+    let sm = maya.step(&[press_f], tick_dt).unwrap();
+    assert_eq!(maya.skill_runtime().archetype(), ActionSkillArchetype::Phaselock);
+    assert_eq!(maya.skill_runtime().phase(), ActionSkillPhase::Active);
+    assert!(
+        !sm.elemental_bursts.is_empty(),
+        "Maya Phaselock with Helios/Ruin/Converge must emit elemental burst VFX"
+    );
+    let enemy_after_pl = maya
+        .world_encounters()
+        .unwrap()
+        .enemies()
+        .values()
+        .next()
+        .unwrap();
+    assert!(enemy_after_pl.is_slagged(), "Ruin must Slag Phaselocked world enemy");
+    assert!(enemy_after_pl.hp < enemy_after_pl.max_hp, "Helios must damage Phaselocked enemy");
+
+    // 2. Axton (Commando): Sabre Turret deploys actor proxy and auto-fires on world enemy.
+    let mut axton = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_map_name("Glacial_P")
+        .with_world_encounters(make_enemy_director());
+    axton.select_vault_hunter(VaultHunterClass::Commando);
+    let _ = axton.step(&[], FRAME_60).unwrap();
+    let sa = axton.step(&[press_f], FRAME_60).unwrap();
+    assert_eq!(axton.skill_runtime().archetype(), ActionSkillArchetype::DeployTurret);
+    assert_eq!(axton.skill_runtime().phase(), ActionSkillPhase::Active);
+    assert!(sa.deployed_actor.is_some(), "Axton Sabre Turret must surface deployed_actor proxy");
+    for _ in 0..30 {
+        let _ = axton.step(&[], FRAME_60).unwrap();
+    }
+    let axton_enemy = axton.world_encounters().unwrap().enemies().values().next().unwrap();
+    assert!(
+        axton_enemy.hp < axton_enemy.max_hp,
+        "Axton Sabre Turret must auto-fire and damage WorldEncounterDirector enemy"
+    );
+
+    // 3. Salvador (Gunzerker): Gunzerking heals, grants 50% DR, and boosts weapon multipliers.
+    let mut sal = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_host_health(50.0, 200.0);
+    sal.select_vault_hunter(VaultHunterClass::Gunzerker);
+    let _ = sal.step(&[press_f], FRAME_60).unwrap();
+    assert!(sal.skill_runtime().is_dual_wielding());
+    assert!(sal.host_health() > 100.0, "Gunzerking must heal player on activation");
+    assert!(
+        sal.active_damage_reduction_mult() <= 0.51,
+        "Gunzerking must apply incoming damage reduction"
+    );
+    assert!(sal.skill_runtime().live_weapon_multipliers().fire_rate_mult > 1.1);
+
+    // 4. Zer0 (Assassin): Decepti0n cloaks player, deploys decoy proxy, ignores enemy damage while cloaked.
+    let mut zero = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_host_health(100.0, 100.0);
+    zero.select_vault_hunter(VaultHunterClass::Assassin);
+    let sz = zero.step(&[press_f], FRAME_60).unwrap();
+    assert!(zero.skill_runtime().is_cloaked());
+    assert!(sz.deployed_actor.is_some(), "Zer0 Decepti0n must surface decoy deployed_actor proxy");
+    zero.apply_incoming_world_enemy_damage(40.0, [200.0, 0.0, 44.0]);
+    assert!(
+        (zero.host_health() - 100.0).abs() < 1e-3,
+        "Zer0 must ignore incoming enemy damage while cloaked in Decepti0n"
+    );
+
+    // 5. Gaige (Mechromancer): Deathtrap deploys hovering companion proxy and attacks world enemy.
+    let mut gaige = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_map_name("Glacial_P")
+        .with_world_encounters(make_enemy_director());
+    gaige.select_vault_hunter(VaultHunterClass::Mechromancer);
+    let _ = gaige.step(&[], FRAME_60).unwrap();
+    let sg = gaige.step(&[press_f], FRAME_60).unwrap();
+    assert_eq!(gaige.skill_runtime().archetype(), ActionSkillArchetype::SummonCompanion);
+    assert_eq!(gaige.skill_runtime().phase(), ActionSkillPhase::Active);
+    assert!(sg.deployed_actor.is_some(), "Gaige Deathtrap must surface deployed_actor proxy");
+    for _ in 0..90 {
+        let _ = gaige.step(&[], FRAME_60).unwrap();
+    }
+    let gaige_enemy = gaige.world_encounters().unwrap().enemies().values().next().unwrap();
+    assert!(
+        gaige_enemy.hp < gaige_enemy.max_hp,
+        "Gaige Deathtrap must attack nearby WorldEncounterDirector enemy"
+    );
+
+    // 6. Krieg (Psycho): Buzz Axe Rampage refills health, grants 5x melee multiplier and 50% DR.
+    let mut krieg = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_host_health(20.0, 200.0);
+    krieg.select_vault_hunter(VaultHunterClass::Psycho);
+    let _ = krieg.step(&[press_f], FRAME_60).unwrap();
+    assert!(krieg.skill_runtime().is_melee_rampage());
+    assert!(
+        (krieg.host_health() - 200.0).abs() < 1e-3,
+        "Buzz Axe Rampage must refill health on activation"
+    );
+    assert!(krieg.skill_runtime().live_melee_multiplier() >= 4.9);
+    assert!(krieg.active_damage_reduction_mult() <= 0.51);
+}
+
+#[test]
+fn phase_bc_live_wire_catch_a_ride_deploy_enter_drive_turret_exit_and_sanctuary_guard() {
+    use crate::ai::{WorldEncounterDirector, WorldEnemyKind, WorldEnemySpawnPoint};
+
+    // 1. Vehicles must remain disabled on Sanctuary_P.
+    let mut sanc = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_map_name("Sanctuary_P");
+    assert!(!sanc.vehicles().supports_vehicles);
+    assert!(sanc.vehicles().stations.is_empty());
+    let s_sanc = sanc
+        .step(&[HostCommand::PlayActions(PlayActions::new(true, false, false))], FRAME_60)
+        .unwrap();
+    assert!(s_sanc.vehicle_proxies.is_empty());
+    assert!(s_sanc.driving_vehicle_hud.is_none());
+
+    // 2. Ice_P (Three Horns Divide) enables Catch-A-Ride station -> deploy -> enter -> drive/boost/turret -> exit.
+    let station_mover = Mover::spawn(MovementParams::maya(), [320.0, 0.0, 44.0], Rotator::new(0, 0, 0));
+    let enemy_ahead = WorldEncounterDirector::new(
+        vec![WorldEnemySpawnPoint {
+            id: "synth.ice.turret_target".to_string(),
+            level_name: "Ice_P".to_string(),
+            location: [1450.0, 0.0, 44.0],
+            yaw_deg: 180.0,
+            archetype: WorldEnemyKind::BullymongAdult,
+            is_boss: false,
+            den_radius_uu: 64.0,
+            max_active: 1,
+            respawn_delay_sec: 300.0,
+        }],
+        0xCAFE_BABE,
+    );
+    let mut ice = PlayWorld::new(
+        world(),
+        station_mover,
+        None,
+        Rc::new(RefCell::new(PlayStats::default())),
+    )
+    .with_map_name("Ice_P")
+    .with_world_encounters(enemy_ahead);
+    assert!(ice.vehicles().supports_vehicles);
+    assert_eq!(ice.vehicles().stations.len(), 1);
+
+    let s_near = ice.step(&[], FRAME_60).unwrap();
+    assert!(
+        s_near
+            .interact_prompt
+            .as_deref()
+            .is_some_and(|p| p.contains("CATCH-A-RIDE")),
+        "standing near Catch-A-Ride station must show deploy prompt, got {:?}",
+        s_near.interact_prompt
+    );
+
+    // Press [E] at Catch-A-Ride station to deploy vehicle on the spawn pad.
+    let s_dep = ice
+        .step(&[HostCommand::PlayActions(PlayActions::new(true, false, false))], FRAME_60)
+        .unwrap();
+    assert_eq!(ice.vehicles().vehicles.len(), 1);
+    assert_eq!(s_dep.vehicle_proxies.len(), 1);
+
+    // Move next to the deployed vehicle on the spawn pad and press [E] to enter driver seat.
+    let pad_pos = ice.vehicles().vehicles[0].position;
+    ice.mover.location = [pad_pos[0], pad_pos[1], pad_pos[2] + 44.0];
+    let s_enter = ice
+        .step(&[HostCommand::PlayActions(PlayActions::new(true, false, false))], FRAME_60)
+        .unwrap();
+    assert!(ice.vehicles().is_driving());
+    assert!(s_enter.driving_vehicle_hud.is_some());
+    assert!(s_enter.hide_viewmodel_for_scope);
+
+    // Drive forward with turbo boost + mounted turret firing toward enemy ahead.
+    let drive_input = PlayInput {
+        forward: true,
+        fast: true,
+        fire: true,
+        ..PlayInput::default()
+    };
+    let mut last_snap = s_enter;
+    for _ in 0..24 {
+        last_snap = ice.step(&[HostCommand::Play(drive_input)], FRAME_60).unwrap();
+    }
+    let vhud = last_snap
+        .driving_vehicle_hud
+        .as_ref()
+        .expect("driving_vehicle_hud must stay active while seated");
+    assert!(vhud.speed_uu > 200.0, "vehicle must accelerate forward (got {})", vhud.speed_uu);
+    assert!(vhud.boost_fuel < 1.0, "holding Shift must drain turbo boost fuel");
+    let enemy_hp_after = ice
+        .world_encounters()
+        .unwrap()
+        .enemies()
+        .values()
+        .next()
+        .map(|e| (e.hp, e.max_hp))
+        .unwrap();
+    assert!(
+        enemy_hp_after.0 < enemy_hp_after.1,
+        "vehicle mounted turret shots must damage WorldEncounterDirector enemy"
+    );
+
+    // Press [E] to exit vehicle cleanly to safe dismount offset.
+    let veh_pos_before_exit = ice.vehicles().active_vehicle().unwrap().position;
+    let s_exit = ice
+        .step(&[HostCommand::PlayActions(PlayActions::new(true, false, false))], FRAME_60)
+        .unwrap();
+    assert!(!ice.vehicles().is_driving());
+    assert!(s_exit.driving_vehicle_hud.is_none());
+    let dx = ice.mover.location[0] - veh_pos_before_exit[0];
+    let dy = ice.mover.location[1] - veh_pos_before_exit[1];
+    assert!(
+        sqrt_f64(dx * dx + dy * dy) > 80.0,
+        "exiting vehicle must dismount player outside the vehicle hull"
+    );
+}
+
+#[test]
+fn phase_bc_live_wire_drawer_biome_atmosphere_and_proxy_helpers() {
+    use crate::fast_travel_station::MapBiomeKind;
+    use crate::skill_effects::{ActionSkillArchetype, DeployedActorState};
+    use crate::vehicles::VehicleInstance;
+
+    // Sanctuary / Menumap (`None`) leaves Lighting byte-identical.
+    let base = Lighting::viewer();
+    assert_eq!(drawer::apply_biome_atmosphere_to_lighting(base, None), base);
+
+    // GlacialSnow biome subtly enables cool fog & sky/sun atmosphere tint.
+    let glacial = drawer::apply_biome_atmosphere_to_lighting(
+        base,
+        Some(MapBiomeKind::GlacialSnow.atmosphere_hint()),
+    );
+    assert!(glacial.fog.max_opacity > 0.0);
+    assert_ne!(glacial.sky_upper, base.sky_upper);
+
+    // Deployed actor and vehicle 3D digistruct proxies emit tracer primitives cleanly.
+    let mut vfx = VfxState::new();
+    let turret = DeployedActorState {
+        position: [100.0, 0.0, 44.0],
+        yaw_rad: 0.0,
+        active: true,
+        fire_cooldown_sec: 0.0,
+        health: 180.0,
+        max_health: 180.0,
+        target_id: None,
+    };
+    drawer::render_deployed_actor_proxy(&mut vfx, ActionSkillArchetype::DeployTurret, &turret);
+    assert!(vfx.tracer_count() >= 8);
+
+    let before_veh = vfx.tracer_count();
+    let mut veh = VehicleInstance::new(
+        crate::vehicles::VehicleChassisKind::LightRunner,
+        crate::vehicles::VehicleTurretKind::MachineGun,
+        0,
+        1,
+        [400.0, 0.0, 44.0],
+        0.0,
+    );
+    veh.boost_glow = 0.8;
+    drawer::render_vehicle_proxy(&mut vfx, &veh.render_proxy());
+    assert!(vfx.tracer_count() > before_veh + 10);
+
+    let hud_line = drawer::format_driving_vehicle_hud(&DrivingVehicleHudSnapshot {
+        chassis_label: "Light Runner".to_string(),
+        turret_label: "Machine Gun".to_string(),
+        speed_uu: 1200.0,
+        boost_fuel: 0.75,
+        boost_active: true,
+        health: 500.0,
+        max_health: 600.0,
+    });
+    assert!(hud_line.contains("Light Runner"));
+    assert!(hud_line.contains("SPD 1200"));
+    assert!(hud_line.contains("BOOST 75% TURBO"));
+}

@@ -440,6 +440,12 @@ pub struct PlayDrawer {
     pub(super) menu_podium_avatar: Option<([f32; 3], Rotator)>,
     /// Active Vault Hunter class selected for `Menumap`'s live 3D `PlayerStandIn_2` podium (lane WFG-INT / WF2).
     pub(super) active_podium_class: VaultHunterClass,
+    /// Optional non-Sanctuary biome atmosphere lighting/fog tint (`None` on Sanctuary & Menumap;
+    /// lane PHASE-BC-LIVE-WIRE, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+    pub(super) biome_atmosphere: Option<crate::fast_travel_station::BiomeAtmosphereHint>,
+    /// Compact Catch-A-Ride driving HUD telemetry while seated in a vehicle (`None` on foot;
+    /// lane PHASE-BC-LIVE-WIRE, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+    pub(super) driving_vehicle_hud: Option<crate::sim::DrivingVehicleHudSnapshot>,
     /// Last NPC subtitle speaker name routed through `PlayAudioBridge::try_play_npc_voice` so one line
     /// triggers one voice attempt without per-frame spam (lane WFG-INT / WF3).
     pub(super) last_npc_subtitle_speaker: Option<String>,
@@ -583,6 +589,8 @@ impl PlayDrawer {
             hide_hip_crosshair: false,
             menu_podium_avatar: None,
             active_podium_class: VaultHunterClass::Siren,
+            biome_atmosphere: None,
+            driving_vehicle_hud: None,
             last_npc_subtitle_speaker: None,
             status_vfx_accum: 0.0,
             fov_deg: PLAY_DEFAULT_FOV_DEG,
@@ -1335,7 +1343,7 @@ impl PlayDrawer {
                 }
             }
         }
-        let lighting = self.lighting;
+        let lighting = apply_biome_atmosphere_to_lighting(self.lighting, self.biome_atmosphere);
         let feel_offset = self.feel_offset;
         let combat_viewmodel_pose = self.combat_viewmodel_pose;
         let has_3d_viewmodel = self.arms.is_some() || self.weapons.is_some();
@@ -2811,6 +2819,12 @@ impl Drawer for PlayDrawer {
         for &(pos, elem, _is_child) in &snapshot.active_grenades {
             let _ = self.vfx_state.spawn_status_tick_fx(pos, elem);
         }
+        if let Some((archetype, ref actor)) = snapshot.deployed_actor {
+            render_deployed_actor_proxy(&mut self.vfx_state, archetype, actor);
+        }
+        for proxy in &snapshot.vehicle_proxies {
+            render_vehicle_proxy(&mut self.vfx_state, proxy);
+        }
         if !snapshot.enemy_health_bars.is_empty() {
             self.status_vfx_accum += clamped_vfx_dt;
             if self.status_vfx_accum >= 0.25 {
@@ -2898,7 +2912,14 @@ impl Drawer for PlayDrawer {
         self.down_phase = snapshot.down_phase;
         self.ffyl_remaining_ratio = snapshot.ffyl_remaining_ratio;
         self.second_wind_active = snapshot.second_wind_active;
-        self.status_toast = snapshot.status_toast.clone();
+        self.status_toast = snapshot.status_toast.clone().or_else(|| {
+            snapshot
+                .driving_vehicle_hud
+                .as_ref()
+                .map(format_driving_vehicle_hud)
+        });
+        self.biome_atmosphere = snapshot.biome_atmosphere;
+        self.driving_vehicle_hud = snapshot.driving_vehicle_hud.clone();
         self.injured_tip = snapshot.injured_tip.clone();
         self.down_post_process = snapshot.down_post_process;
         if snapshot.fast_travel_warp_alpha.is_finite() && snapshot.fast_travel_warp_alpha > 0.0 {
@@ -3102,7 +3123,7 @@ impl Drawer for PlayDrawer {
                 }
             }
         }
-        let lighting = self.lighting;
+        let lighting = apply_biome_atmosphere_to_lighting(self.lighting, self.biome_atmosphere);
         let feel_offset = self.feel_offset;
         let combat_viewmodel_pose = self.combat_viewmodel_pose;
         let has_3d_viewmodel = self.arms.is_some() || self.weapons.is_some();
@@ -3706,6 +3727,174 @@ fn npc_voice_cue_for_speaker(speaker: &str) -> Option<PlayAudioCue> {
     } else {
         None
     }
+}
+
+/// Blends a non-Sanctuary [`crate::fast_travel_station::BiomeAtmosphereHint`] subtly into the
+/// active scene [`Lighting`] without altering `Sanctuary_P` or `Menumap` (where `hint` is `None`;
+/// lane PHASE-BC-LIVE-WIRE, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+pub(super) fn apply_biome_atmosphere_to_lighting(
+    mut base: Lighting,
+    hint: Option<crate::fast_travel_station::BiomeAtmosphereHint>,
+) -> Lighting {
+    let Some(h) = hint else {
+        return base;
+    };
+    let blend = |a: [f32; 3], b: [f32; 3], t: f32| -> [f32; 3] {
+        let w = t.clamp(0.0, 1.0);
+        [
+            a[0] * (1.0 - w) + b[0] * w,
+            a[1] * (1.0 - w) + b[1] * w,
+            a[2] * (1.0 - w) + b[2] * w,
+        ]
+    };
+    base.sky_upper = blend(base.sky_upper, h.ambient_tint, 0.25);
+    base.sky_lower = blend(base.sky_lower, h.fog_tint, 0.20);
+    base.sun = blend(base.sun, h.sun_tint, 0.20);
+    if h.fog_density.is_finite() && h.fog_density > 0.0 {
+        if base.fog.max_opacity <= 0.0 {
+            base.fog.color = h.fog_tint;
+            base.fog.start = 1800.0;
+            base.fog.end = 18_000.0;
+            base.fog.max_opacity = (h.fog_density * 0.55).clamp(0.05, 0.45);
+        } else {
+            base.fog.color = blend(base.fog.color, h.fog_tint, 0.25);
+        }
+    }
+    base
+}
+
+/// Renders a clean colored 3D digistruct wireframe proxy for deployed Action Skill actors
+/// (Axton Sabre Turret, Zer0 Holographic Decoy, Gaige Deathtrap; lane PHASE-BC-LIVE-WIRE,
+/// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+pub(super) fn render_deployed_actor_proxy(
+    vfx: &mut VfxState,
+    archetype: crate::skill_effects::ActionSkillArchetype,
+    actor: &crate::skill_effects::DeployedActorState,
+) {
+    if !actor.active || !actor.position.iter().all(|c| c.is_finite()) {
+        return;
+    }
+    let p = actor.position;
+    let (color, half_w, height) = match archetype {
+        crate::skill_effects::ActionSkillArchetype::DeployTurret => ([2.2, 1.85, 0.45], 26.0f32, 68.0f32),
+        crate::skill_effects::ActionSkillArchetype::StealthDecoy => ([0.35, 2.2, 2.8], 22.0f32, 118.0f32),
+        crate::skill_effects::ActionSkillArchetype::SummonCompanion => ([1.65, 0.55, 2.9], 32.0f32, 92.0f32),
+        _ => ([0.6, 2.0, 2.6], 24.0f32, 80.0f32),
+    };
+    let top = [p[0], p[1], p[2] + height];
+    let c0 = [p[0] - half_w, p[1] - half_w, p[2]];
+    let c1 = [p[0] + half_w, p[1] - half_w, p[2]];
+    let c2 = [p[0] + half_w, p[1] + half_w, p[2]];
+    let c3 = [p[0] - half_w, p[1] + half_w, p[2]];
+    let _ = vfx.spawn_tracer(c0, c1, color);
+    let _ = vfx.spawn_tracer(c1, c2, color);
+    let _ = vfx.spawn_tracer(c2, c3, color);
+    let _ = vfx.spawn_tracer(c3, c0, color);
+    let _ = vfx.spawn_tracer(c0, top, color);
+    let _ = vfx.spawn_tracer(c1, top, color);
+    let _ = vfx.spawn_tracer(c2, top, color);
+    let _ = vfx.spawn_tracer(c3, top, color);
+}
+
+/// Renders a clean colored 3D digistruct wireframe proxy for a deployed Catch-A-Ride vehicle
+/// plus glowing afterburner thruster trails while boosting (lane PHASE-BC-LIVE-WIRE, AI-assisted
+/// (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+pub(super) fn render_vehicle_proxy(
+    vfx: &mut VfxState,
+    proxy: &crate::vehicles::VehicleRenderProxy,
+) {
+    if !proxy.position.iter().all(|c| c.is_finite())
+        || !proxy.half_extents.iter().all(|c| c.is_finite())
+    {
+        return;
+    }
+    let cy = cos_f64(proxy.yaw_rad);
+    let sy = sin_f64(proxy.yaw_rad);
+    let fwd = [cy, sy, 0.0];
+    let right = [-sy, cy, 0.0];
+    let hx = f64::from(proxy.half_extents[0].max(20.0));
+    let hy = f64::from(proxy.half_extents[1].max(20.0));
+    let hz = f64::from(proxy.half_extents[2].max(20.0));
+    let to_world = |lx: f64, ly: f64, lz: f64| -> [f32; 3] {
+        [
+            (proxy.position[0] + fwd[0] * lx + right[0] * ly) as f32,
+            (proxy.position[1] + fwd[1] * lx + right[1] * ly) as f32,
+            (proxy.position[2] + lz) as f32,
+        ]
+    };
+    let primary = [
+        proxy.primary_rgb[0] * 2.2,
+        proxy.primary_rgb[1] * 2.2,
+        proxy.primary_rgb[2] * 2.2,
+    ];
+    let accent = [
+        proxy.accent_rgb[0] * 2.6,
+        proxy.accent_rgb[1] * 2.6,
+        proxy.accent_rgb[2] * 2.6,
+    ];
+    let b0 = to_world(hx, -hy, 12.0);
+    let b1 = to_world(hx, hy, 12.0);
+    let b2 = to_world(-hx, hy, 12.0);
+    let b3 = to_world(-hx, -hy, 12.0);
+    let t0 = to_world(hx * 0.65, -hy * 0.8, hz * 1.6);
+    let t1 = to_world(hx * 0.65, hy * 0.8, hz * 1.6);
+    let t2 = to_world(-hx * 0.85, hy * 0.8, hz * 1.6);
+    let t3 = to_world(-hx * 0.85, -hy * 0.8, hz * 1.6);
+    // Lower chassis frame.
+    let _ = vfx.spawn_tracer(b0, b1, primary);
+    let _ = vfx.spawn_tracer(b1, b2, primary);
+    let _ = vfx.spawn_tracer(b2, b3, primary);
+    let _ = vfx.spawn_tracer(b3, b0, primary);
+    // Upper rollcage frame.
+    let _ = vfx.spawn_tracer(t0, t1, accent);
+    let _ = vfx.spawn_tracer(t1, t2, accent);
+    let _ = vfx.spawn_tracer(t2, t3, accent);
+    let _ = vfx.spawn_tracer(t3, t0, accent);
+    // Corner pillars.
+    let _ = vfx.spawn_tracer(b0, t0, primary);
+    let _ = vfx.spawn_tracer(b1, t1, primary);
+    let _ = vfx.spawn_tracer(b2, t2, primary);
+    let _ = vfx.spawn_tracer(b3, t3, primary);
+    // Afterburner boost exhaust trails behind rear bumper when boosting.
+    if proxy.boost_glow.is_finite() && proxy.boost_glow > 0.05 {
+        let trail_len = 90.0 + f64::from(proxy.boost_glow.clamp(0.0, 1.0)) * 180.0;
+        let flame = [0.45, 2.25, 3.6];
+        let l_start = to_world(-hx, -hy * 0.45, hz * 0.6);
+        let l_end = to_world(-hx - trail_len, -hy * 0.45, hz * 0.6);
+        let r_start = to_world(-hx, hy * 0.45, hz * 0.6);
+        let r_end = to_world(-hx - trail_len, hy * 0.45, hz * 0.6);
+        let _ = vfx.spawn_tracer(l_start, l_end, flame);
+        let _ = vfx.spawn_tracer(r_start, r_end, flame);
+    }
+}
+
+/// Formats a compact Catch-A-Ride driving HUD indicator line (`UNVERIFIED` host stand-in).
+pub(super) fn format_driving_vehicle_hud(hud: &crate::sim::DrivingVehicleHudSnapshot) -> String {
+    let spd = if hud.speed_uu.is_finite() {
+        hud.speed_uu.max(0.0).round() as i32
+    } else {
+        0
+    };
+    let boost_pct = if hud.boost_fuel.is_finite() {
+        (hud.boost_fuel.clamp(0.0, 1.0) * 100.0).round() as i32
+    } else {
+        0
+    };
+    let hp = if hud.health.is_finite() {
+        hud.health.max(0.0).round() as i32
+    } else {
+        0
+    };
+    let max_hp = if hud.max_health.is_finite() {
+        hud.max_health.max(1.0).round() as i32
+    } else {
+        1
+    };
+    let turbo = if hud.boost_active { " TURBO" } else { "" };
+    format!(
+        "{} [{}]  |  SPD {spd}  |  BOOST {boost_pct}%{turbo}  |  HP {hp}/{max_hp}",
+        hud.chassis_label, hud.turret_label
+    )
 }
 
 #[cfg(test)]

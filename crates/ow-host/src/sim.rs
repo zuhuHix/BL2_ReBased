@@ -24,6 +24,7 @@ use crate::anim::pawns::WorldPawnSnapshot;
 use crate::audio::cues::PlayAudioCue;
 use crate::doors::{DoorAudioCue, DoorTransformUpdate};
 use crate::down::{DownCameraOverlay, DownPhase, STANDING_EYE_HEIGHT};
+use crate::fast_travel_station::BiomeAtmosphereHint;
 use crate::hud_movie::{Bl2HudSkillClassOverlay, MissionTrackerState};
 use crate::inventory::{InventoryDragTarget, InventoryOverlayView};
 use crate::inventory_movie::{BadassRankTabView, MissionLogTabView, StatusMenuTab};
@@ -35,6 +36,9 @@ use crate::overlay::{
 };
 use crate::pause_movie::{FrontEndMenuState, PauseMenuState};
 use crate::postprocess::DownPostProcessParams;
+use crate::sanctuary_slice::NpcWorldMarker;
+use crate::skill_effects::{ActionSkillArchetype, DeployedActorState};
+use crate::vehicles::VehicleRenderProxy;
 use crate::vendors::VendorOverlayView;
 use crate::vfx::{PhaselockOrb, VfxElement};
 use crate::viewmodel::CombatViewmodelPose;
@@ -506,6 +510,40 @@ pub struct Snapshot {
     /// One-shot transient GPU muzzle/elemental flash dynamic light `(world_pos_uu, linear_rgb)` emitted on
     /// frames a weapon fires (lane WFG-INT / WF4; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
     pub muzzle_light_flash: Option<([f32; 3], [f32; 3])>,
+    /// Optional non-Sanctuary biome atmosphere lighting/fog tint hint (`None` on `Sanctuary_P` and `Menumap`
+    /// so hub & title screen visuals stay byte-identical; lane PHASE-BC-LIVE-WIRE, AI-assisted
+    /// (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    pub biome_atmosphere: Option<BiomeAtmosphereHint>,
+    /// World-space campaign NPC `!`/`?` markers for the active map from `CampaignMissionRunner`
+    /// (lane PHASE-BC-LIVE-WIRE, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    pub campaign_npc_markers: Vec<NpcWorldMarker>,
+    /// Active campaign mission tracker `(title, objective_lines)` from `CampaignMissionRunner`
+    /// (lane PHASE-BC-LIVE-WIRE, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    pub campaign_tracker_lines: Option<(String, Vec<String>)>,
+    /// Deployed Action Skill world actor (Axton Sabre Turret, Zer0 Decoy, or Gaige Deathtrap) from
+    /// `skill_effects::ActionSkillRuntime::deployed_actor()` for 3D digistruct proxy rendering
+    /// (lane PHASE-BC-LIVE-WIRE, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    pub deployed_actor: Option<(ActionSkillArchetype, DeployedActorState)>,
+    /// Procedural 3D render proxies for all Catch-A-Ride vehicles deployed on the active map
+    /// (lane PHASE-BC-LIVE-WIRE, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    pub vehicle_proxies: Vec<VehicleRenderProxy>,
+    /// Compact driving HUD readout while seated in a Catch-A-Ride vehicle, or `None` on foot
+    /// (lane PHASE-BC-LIVE-WIRE, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    pub driving_vehicle_hud: Option<DrivingVehicleHudSnapshot>,
+}
+
+/// Compact driving telemetry HUD snapshot emitted while the player is driving a Catch-A-Ride vehicle
+/// (lane PHASE-BC-LIVE-WIRE, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct DrivingVehicleHudSnapshot {
+    pub chassis_label: String,
+    pub turret_label: String,
+    pub speed_uu: f32,
+    pub boost_fuel: f32,
+    pub boost_active: bool,
+    pub health: f32,
+    pub max_health: f32,
 }
 
 fn default_down_camera() -> DownCameraOverlay {
@@ -587,6 +625,12 @@ impl Default for Snapshot {
             fast_travel_warp_alpha: 0.0,
             loot_container_updates: Vec::new(),
             muzzle_light_flash: None,
+            biome_atmosphere: None,
+            campaign_npc_markers: Vec::new(),
+            campaign_tracker_lines: None,
+            deployed_actor: None,
+            vehicle_proxies: Vec::new(),
+            driving_vehicle_hud: None,
         }
     }
 }
@@ -832,6 +876,12 @@ impl Simulation for StubWorld {
             fast_travel_warp_alpha: 0.0,
             loot_container_updates: Vec::new(),
             muzzle_light_flash: None,
+            biome_atmosphere: None,
+            campaign_npc_markers: Vec::new(),
+            campaign_tracker_lines: None,
+            deployed_actor: None,
+            vehicle_proxies: Vec::new(),
+            driving_vehicle_hud: None,
         })
     }
 }
@@ -877,6 +927,12 @@ const _: fn() = || {
     is_send::<CombatViewmodelPose>();
     is_send::<Bl2HudSkillClassOverlay>();
     is_send::<ScopeOverlayState>();
+    is_send::<BiomeAtmosphereHint>();
+    is_send::<NpcWorldMarker>();
+    is_send::<ActionSkillArchetype>();
+    is_send::<DeployedActorState>();
+    is_send::<VehicleRenderProxy>();
+    is_send::<DrivingVehicleHudSnapshot>();
     is_send::<SimError>();
 };
 

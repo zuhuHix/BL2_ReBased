@@ -46,6 +46,71 @@ pub struct ProjectileDamageEvent {
 /// Hard cap on retained [`ProjectileDamageEvent`] log entries in [`PlayWorld`] so long runs stay bounded.
 pub(super) const MAX_PROJECTILE_DAMAGE_LOG: usize = 512;
 
+/// Target-name prefix identifying live [`crate::ai::WorldEncounterDirector`] enemies inside [`HostTargetRegistry`]
+/// (lane PHASE-BC-LIVE-WIRE, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+pub(super) const WORLD_ENEMY_TARGET_PREFIX: &str = "world_enemy:";
+
+/// Maximum simultaneous in-flight enemy projectiles simulated by `PlayWorld` (`UNVERIFIED` guardrail).
+const MAX_ACTIVE_ENEMY_PROJECTILES: usize = 64;
+/// Player collision hit radius (uu) for incoming world enemy projectiles (`UNVERIFIED` host stand-in).
+const PLAYER_ENEMY_PROJ_HIT_RADIUS_UU: f64 = 56.0;
+/// Maximum lifetime (seconds) for an enemy ranged projectile before despawning (`UNVERIFIED`).
+const ENEMY_PROJ_MAX_LIFETIME_SEC: f32 = 4.0;
+
+/// One live in-flight projectile fired by a [`crate::ai::WorldEncounterDirector`] ranged enemy
+/// (lane PHASE-BC-LIVE-WIRE, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct ActiveEnemyProjectile {
+    pub(super) origin: [f32; 3],
+    pub(super) position: [f64; 3],
+    pub(super) velocity: [f64; 3],
+    pub(super) damage: f32,
+    pub(super) element: Option<crate::ai::ElementalDotKind>,
+    pub(super) remaining_sec: f32,
+}
+
+/// Parses a `world_enemy:<entity_id>` target key back into its [`crate::ai::WorldEncounterDirector`] entity ID.
+pub(super) fn parse_world_enemy_target_id(name: &str) -> Option<u64> {
+    name.strip_prefix(WORLD_ENEMY_TARGET_PREFIX)?.parse::<u64>().ok()
+}
+
+/// Formats a [`crate::ai::WorldEncounterDirector`] entity ID into its deterministic `HostTargetRegistry` name.
+pub(super) fn world_enemy_target_name(entity_id: u64) -> String {
+    format!("{WORLD_ENEMY_TARGET_PREFIX}{entity_id}")
+}
+
+/// Maps a weapon [`DamageElement`] into [`crate::ai::ElementalDotKind`] (`None` for Kinetic/Explosive).
+pub(super) const fn weapon_element_to_world_dot(
+    element: DamageElement,
+) -> Option<crate::ai::ElementalDotKind> {
+    match element {
+        DamageElement::Fire => Some(crate::ai::ElementalDotKind::Fire),
+        DamageElement::Shock => Some(crate::ai::ElementalDotKind::Shock),
+        DamageElement::Corrosive => Some(crate::ai::ElementalDotKind::Corrosive),
+        DamageElement::Slag => Some(crate::ai::ElementalDotKind::Slag),
+        DamageElement::Normal | DamageElement::Explosive => None,
+    }
+}
+
+/// Maps a [`crate::ai::WorldEnemyKind`] into its campaign objective kill tag for [`CampaignMissionRunner::record_kill`]
+/// (`UNVERIFIED` host stand-in mapping).
+pub(super) const fn world_enemy_kind_campaign_tag(kind: crate::ai::WorldEnemyKind) -> &'static str {
+    use crate::ai::WorldEnemyKind;
+    match kind {
+        WorldEnemyKind::BullymongMonglet | WorldEnemyKind::BullymongAdult => "bullymong",
+        WorldEnemyKind::BossKnuckleDragger => "knuckledragger",
+        WorldEnemyKind::PsychoMelee | WorldEnemyKind::MarauderRanged => "bandit",
+        WorldEnemyKind::BossBoomBewm => "boom_bewm",
+        WorldEnemyKind::BossCaptainFlynt => "captain_flynt",
+        WorldEnemyKind::SkagPup => "skag",
+        WorldEnemyKind::LoaderBot => "loader",
+    }
+}
+
+/// Bit flag separating `sanctuary_range` target IDs (`>= 0x8000_0000`) from `WorldEncounterDirector`
+/// entity IDs (`1..=0x7FFF_FFFF`) inside `skill_effects::ActionSkillRuntime` enemy lists (`UNVERIFIED`).
+pub(super) const SKILL_RANGE_TARGET_ID_BIT: u32 = 0x8000_0000;
+
 /// Host-side combat target registry mapping live enemy snapshots and synthetic test targets to deterministic
 /// [`ObjRef`] handles for [`ProjectileWorld`] and [`TargetStatusTracker`] (host stand-in, **UNVERIFIED**).
 pub(super) struct HostCombatTarget {
@@ -413,10 +478,50 @@ impl PlayWorld {
             }
             spec
         });
-        let is_range_target = self
-            .target_registry
-            .alive_target_info(target)
-            .is_some_and(|(name, _, _)| self.is_sanctuary_range_target(&name));
+        let target_info = self.target_registry.alive_target_info(target);
+        if let Some((name, _, _)) = target_info.as_ref()
+            && let Some(entity_id) = parse_world_enemy_target_id(name)
+            && self.world_encounters.is_some()
+        {
+            let name = name.clone();
+            let world_elem = weapon_element_to_world_dot(hit.element);
+            let (status_dps, status_dur) = scaled_status.map_or((0.0, 0.0), |spec| {
+                let dur = if spec.duration_s.is_finite() && spec.duration_s > 0.0 {
+                    spec.duration_s as f32
+                } else {
+                    default_status_duration_s(hit.element) as f32
+                };
+                (spec.dps as f32, dur)
+            });
+            let raw_scaled = (hit.damage * crit_mult) as f32;
+            if let Some(outcome) = self.damage_world_enemy(
+                entity_id,
+                raw_scaled,
+                world_elem,
+                hit.is_crit,
+                status_dps,
+                status_dur,
+                Some(hit.point),
+            ) {
+                if outcome.killed {
+                    self.status_tracker.clear_target(target);
+                }
+                self.push_damage_event(ProjectileDamageEvent {
+                    step,
+                    target,
+                    target_name: name,
+                    kind: ProjectileDamageKind::Direct,
+                    element: hit.element,
+                    damage: f64::from(outcome.total_damage),
+                    is_crit: hit.is_crit,
+                    killed: outcome.killed,
+                });
+            }
+            return;
+        }
+        let is_range_target = target_info
+            .as_ref()
+            .is_some_and(|(name, _, _)| self.is_sanctuary_range_target(name));
         if is_range_target
             && let Some((name, _, _)) = self.target_registry.alive_target_info(target)
         {
@@ -453,6 +558,7 @@ impl PlayWorld {
                 status_chance,
                 Some(hit.point),
             ) {
+                self.maybe_trigger_maya_cloud_kill(hit.point);
                 let tbl = self.sanctuary_range.pawn_health_table();
                 self.target_registry.sync_range_health(&tbl);
                 {
@@ -602,10 +708,49 @@ impl PlayWorld {
             }
             spec
         });
-        let is_range_target = self
-            .target_registry
-            .alive_target_info(hit.target)
-            .is_some_and(|(name, _, _)| self.is_sanctuary_range_target(&name));
+        let splash_target_info = self.target_registry.alive_target_info(hit.target);
+        if let Some((name, _, _)) = splash_target_info.as_ref()
+            && let Some(entity_id) = parse_world_enemy_target_id(name)
+            && self.world_encounters.is_some()
+        {
+            let name = name.clone();
+            let world_elem = weapon_element_to_world_dot(hit.element);
+            let (status_dps, status_dur) = scaled_status.map_or((0.0, 0.0), |spec| {
+                let dur = if spec.duration_s.is_finite() && spec.duration_s > 0.0 {
+                    spec.duration_s as f32
+                } else {
+                    default_status_duration_s(hit.element) as f32
+                };
+                (spec.dps as f32, dur)
+            });
+            if let Some(outcome) = self.damage_world_enemy(
+                entity_id,
+                hit.damage as f32,
+                world_elem,
+                false,
+                status_dps,
+                status_dur,
+                None,
+            ) {
+                if outcome.killed {
+                    self.status_tracker.clear_target(hit.target);
+                }
+                self.push_damage_event(ProjectileDamageEvent {
+                    step,
+                    target: hit.target,
+                    target_name: name,
+                    kind: ProjectileDamageKind::Splash,
+                    element: hit.element,
+                    damage: f64::from(outcome.total_damage),
+                    is_crit: false,
+                    killed: outcome.killed,
+                });
+            }
+            return;
+        }
+        let is_range_target = splash_target_info
+            .as_ref()
+            .is_some_and(|(name, _, _)| self.is_sanctuary_range_target(name));
         if is_range_target
             && let Some((name, _, _)) = self.target_registry.alive_target_info(hit.target)
         {
@@ -758,10 +903,41 @@ impl PlayWorld {
         let slag_mult = self.status_tracker.slag_damage_multiplier(tick.target, tick.element);
         let surf_mult = element_surface_multiplier(tick.element, surface);
         let final_dmg = tick.damage * slag_mult * surf_mult;
-        let is_range_target = self
-            .target_registry
-            .alive_target_info(tick.target)
-            .is_some_and(|(name, _, _)| self.is_sanctuary_range_target(&name));
+        let tick_target_info = self.target_registry.alive_target_info(tick.target);
+        if let Some((name, _, _)) = tick_target_info.as_ref()
+            && let Some(entity_id) = parse_world_enemy_target_id(name)
+            && self.world_encounters.is_some()
+        {
+            let name = name.clone();
+            let world_elem = weapon_element_to_world_dot(tick.element);
+            if let Some(outcome) = self.damage_world_enemy(
+                entity_id,
+                tick.damage as f32,
+                world_elem,
+                false,
+                0.0,
+                0.0,
+                None,
+            ) {
+                if outcome.killed {
+                    self.status_tracker.clear_target(tick.target);
+                }
+                self.push_damage_event(ProjectileDamageEvent {
+                    step,
+                    target: tick.target,
+                    target_name: name,
+                    kind: ProjectileDamageKind::StatusDot,
+                    element: tick.element,
+                    damage: f64::from(outcome.total_damage),
+                    is_crit: false,
+                    killed: outcome.killed,
+                });
+            }
+            return;
+        }
+        let is_range_target = tick_target_info
+            .as_ref()
+            .is_some_and(|(name, _, _)| self.is_sanctuary_range_target(name));
         let vm_backed = !is_range_target && self.gameplay.is_some() && self.target_registry.is_from_snapshot(tick.target);
         if vm_backed {
             if !(final_dmg.is_finite() && final_dmg > 0.0) {
@@ -898,9 +1074,16 @@ impl PlayWorld {
     ) {
         self.gun.set_aiming_down_sights(self.ads_held);
         if reload_pressed {
+            let was_empty_clip = self
+                .gun
+                .ammo()
+                .is_some_and(|a| a.in_clip <= 0 && a.clip_size > 0);
             let (started, throw_req) = self.gun.begin_reload_with_throw();
             if started {
                 *frame_arms_action = Some(ArmsAction::Reload);
+                if self.front_end_menu.selected_class == VaultHunterClass::Mechromancer {
+                    let _ = self.skill_runtime.on_reload_or_kill(!was_empty_clip);
+                }
             }
             self.spawn_tediore_throw_if_pending(throw_req);
         }
@@ -938,8 +1121,17 @@ impl PlayWorld {
             // Apply equipped gear / Badass Rank gun damage bonus + Gunzerking / Decepti0n multipliers
             // and Amp Shield bonus on full-shield shots (lane WD-INT / WD5 / WD6; UNVERIFIED host stand-in).
             let gear_gun_mult = (1.0 + f64::from(self.equipped_gear_stats.gun_damage_bonus)).max(0.1);
-            let skill_gun_mult = if self.action_skill.stealth_active() {
-                f64::from(self.action_skill.break_deception_on_attack().0)
+            let skill_gun_mult = if self.skill_runtime.is_cloaked() || self.action_skill.stealth_active() {
+                let mult = if self.skill_runtime.is_cloaked() {
+                    let (gun_mult, _) = self.skill_runtime.break_cloak_bonus();
+                    let break_events = self.skill_runtime.on_player_attack();
+                    self.process_skill_runtime_events(break_events, frame_visuals);
+                    let _ = self.action_skill.break_deception_on_attack();
+                    gun_mult
+                } else {
+                    self.action_skill.break_deception_on_attack().0
+                };
+                f64::from(mult)
             } else {
                 f64::from(self.action_skill.gun_damage_multiplier())
             };
@@ -1102,6 +1294,1051 @@ impl PlayWorld {
         let dot_ticks = self.status_tracker.step(dt);
         for tick in &dot_ticks {
             self.apply_status_tick(step, tick);
+        }
+    }
+
+    /// Triggers Maya's Cloud Kill corrosive acid zone on gun hit when `cloud_kill_rank > 0`
+    /// (lane PHASE-BC-LIVE-WIRE, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    pub(super) fn maybe_trigger_maya_cloud_kill(&mut self, impact_pos: [f64; 3]) {
+        if self.front_end_menu.selected_class != VaultHunterClass::Siren
+            || self.live_skill_mods.cloud_kill_rank == 0
+            || !impact_pos.iter().all(|c| c.is_finite())
+        {
+            return;
+        }
+        let pos = [impact_pos[0] as f32, impact_pos[1] as f32, impact_pos[2] as f32];
+        let level = self.player_level.clamp(1, 80) as u8;
+        if self
+            .skill_runtime
+            .trigger_cloud_kill(pos, &self.live_skill_mods, level)
+        {
+            self.pending_elemental_bursts
+                .push((pos, VfxElement::Corrosive, 180.0));
+        }
+    }
+
+    /// Routes direct, splash, melee, turret, companion, or vehicle damage into a live
+    /// [`crate::ai::WorldEncounterDirector`] enemy, syncing `target_registry`, spawning loot & XP on kill,
+    /// and advancing [`CampaignMissionRunner`] kill objectives (lane PHASE-BC-LIVE-WIRE, AI-assisted
+    /// (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn damage_world_enemy(
+        &mut self,
+        entity_id: u64,
+        raw_damage: f32,
+        element: Option<crate::ai::ElementalDotKind>,
+        is_crit: bool,
+        status_dps: f32,
+        status_duration: f32,
+        hit_pos: Option<[f64; 3]>,
+    ) -> Option<crate::ai::WorldEnemyDamageOutcome> {
+        if !raw_damage.is_finite() || raw_damage <= 0.0 {
+            return None;
+        }
+        let (archetype, enemy_loc, outcome) = {
+            let director = self.world_encounters.as_mut()?;
+            let (archetype, enemy_loc) = {
+                let e = director.enemy(entity_id)?;
+                if !e.is_alive() {
+                    return None;
+                }
+                (e.archetype, e.location)
+            };
+            let outcome = director.apply_damage(entity_id, raw_damage, element)?;
+            if !outcome.killed
+                && let Some(dot_kind) = element
+                && status_duration.is_finite()
+                && status_duration > 0.0
+                && status_dps.is_finite()
+                && status_dps >= 0.0
+            {
+                let _ = director.apply_elemental_dot(
+                    entity_id,
+                    crate::ai::ActiveElementalDot {
+                        kind: dot_kind,
+                        dps: status_dps,
+                        remaining_sec: status_duration,
+                    },
+                );
+            }
+            (archetype, enemy_loc, outcome)
+        };
+
+        if let Some(hp_pos) = hit_pos {
+            self.maybe_trigger_maya_cloud_kill(hp_pos);
+        }
+        let target_name = world_enemy_target_name(entity_id);
+        if let Some(entry) = self
+            .target_registry
+            .targets
+            .iter_mut()
+            .find(|t| t.name == target_name)
+        {
+            if let Some(e) = self.world_encounters.as_ref().and_then(|d| d.enemy(entity_id)) {
+                entry.hp = f64::from(e.hp.max(0.0));
+                entry.max_hp = f64::from(e.max_hp.max(1.0));
+                entry.alive = e.is_alive();
+                entry.present = e.is_alive();
+            } else {
+                entry.hp = 0.0;
+                entry.alive = false;
+                entry.present = false;
+            }
+        }
+        {
+            let mut stats = self.stats.borrow_mut();
+            stats.combat_hits = stats.combat_hits.saturating_add(1);
+        }
+        if is_crit {
+            self.push_audio_cue(PlayAudioCue::CritHit);
+        } else {
+            self.push_audio_cue(PlayAudioCue::EnemyHit);
+        }
+        let elem_rgb = element.map(|el| match el {
+            crate::ai::ElementalDotKind::Fire => [1.0, 0.42, 0.12],
+            crate::ai::ElementalDotKind::Shock => [0.24, 0.72, 1.0],
+            crate::ai::ElementalDotKind::Corrosive => [0.44, 0.96, 0.24],
+            crate::ai::ElementalDotKind::Slag => [0.74, 0.26, 0.98],
+        });
+        self.trigger_hitmarker(is_crit, outcome.killed, elem_rgb);
+
+        if outcome.killed {
+            self.handle_world_enemy_kill(entity_id, archetype, enemy_loc, outcome.loot.clone());
+        }
+        Some(outcome)
+    }
+
+    /// Processes a world enemy kill: spawns cash & weapon loot pickups, awards XP, advances
+    /// [`CampaignMissionRunner::record_kill`], and fires Action Skill kill hooks
+    /// (lane PHASE-BC-LIVE-WIRE, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    pub(super) fn handle_world_enemy_kill(
+        &mut self,
+        entity_id: u64,
+        archetype: crate::ai::WorldEnemyKind,
+        enemy_loc: [f64; 3],
+        loot: Option<crate::ai::EnemyLootExplosion>,
+    ) {
+        let target_name = world_enemy_target_name(entity_id);
+        {
+            let mut stats = self.stats.borrow_mut();
+            stats.combat_kills = stats.combat_kills.saturating_add(1);
+        }
+        self.mark_snapshot_dead_if_needed(&target_name);
+        self.push_audio_cue(PlayAudioCue::EnemyDeath);
+        self.maybe_trigger_sweet_release_heal(&target_name);
+
+        if self.skill_runtime.phaselock_target_id() == Some(entity_id as u32) {
+            let mut dummy = ProjectileVisualFrame::default();
+            let evs = self.skill_runtime.on_target_killed(Some(&self.live_skill_mods));
+            self.process_skill_runtime_events(evs, &mut dummy);
+        }
+        if self.front_end_menu.selected_class == VaultHunterClass::Mechromancer {
+            let _ = self.skill_runtime.on_reload_or_kill(false);
+        }
+        if self.action_skill.on_kill_during_skill() {
+            self.heal_host_player(self.host_max_health);
+        }
+
+        if let Some(exp) = loot {
+            self.award_player_xp(exp.xp_awarded);
+            if exp.cash_amount > 0 && exp.origin.iter().all(|c| c.is_finite()) {
+                let _ = self
+                    .loot
+                    .spawn_pickup(exp.origin, LootPickupKind::Cash { amount: exp.cash_amount }, None);
+            }
+            for idx in 0..exp.drop_count.min(3) {
+                let offset = (idx as f64) * 26.0;
+                self.spawn_range_weapon_drop([
+                    enemy_loc[0] + offset,
+                    enemy_loc[1] - offset * 0.5,
+                    enemy_loc[2],
+                ]);
+            }
+        } else {
+            self.award_player_xp(archetype.xp_reward());
+        }
+
+        let tag = world_enemy_kind_campaign_tag(archetype);
+        let mut toasts = self.campaign_missions.record_kill(tag, &self.map_label);
+        if toasts.is_empty() {
+            toasts = self
+                .campaign_missions
+                .record_kill(archetype.display_name(), &self.map_label);
+        }
+        if let Some(last_toast) = toasts.last() {
+            self.push_audio_cue(PlayAudioCue::MissionObjective);
+            self.set_status_toast(last_toast.clone());
+        }
+
+        self.maybe_trigger_host_second_wind();
+    }
+
+    /// Returns true while Zer0's Decepti0n stealth cloak is active in either skill runtime (`UNVERIFIED`).
+    pub(super) fn is_player_cloaked(&self) -> bool {
+        self.skill_runtime.is_cloaked() || self.action_skill.stealth_active()
+    }
+
+    /// Active incoming-damage multiplier (`0.5` during Gunzerking / Buzz Axe Rampage, `1.0` otherwise; `UNVERIFIED`).
+    pub(super) fn active_damage_reduction_mult(&self) -> f32 {
+        if self.skill_runtime.is_dual_wielding()
+            || self.skill_runtime.is_melee_rampage()
+            || self.action_skill.is_dual_wielding()
+        {
+            self.skill_damage_taken_mult.clamp(0.1, 1.0)
+        } else {
+            1.0
+        }
+    }
+
+    /// Applies incoming world enemy damage to player shield/health, honoring stealth cloak and active
+    /// Gunzerking / Buzz Axe Rampage damage reduction (`UNVERIFIED` host stand-in).
+    pub(super) fn apply_incoming_world_enemy_damage(&mut self, raw_damage: f32, attacker_pos: [f64; 3]) {
+        if !raw_damage.is_finite() || raw_damage <= 0.0 {
+            return;
+        }
+        let player_vulnerable = self.host_down.phase() == DownPhase::Alive
+            && !self.is_player_downed_by_vm()
+            && !self.is_in_respawn_cinematic()
+            && !self.is_player_cloaked();
+        if !player_vulnerable {
+            return;
+        }
+        let reduced_damage = (raw_damage * self.active_damage_reduction_mult()).max(0.0);
+        if reduced_damage <= 0.0 {
+            return;
+        }
+        // If driving an intact vehicle, absorb incoming damage into the vehicle hull first (UNVERIFIED).
+        if let Some(veh) = self.vehicles.active_vehicle_mut() {
+            let destroyed = veh.apply_damage(reduced_damage);
+            if destroyed {
+                let dismount = veh.exit_driver();
+                self.vehicles.active_vehicle_idx = None;
+                self.mover.location = dismount;
+                self.prev_location = dismount;
+                self.set_status_toast("Vehicle Destroyed!");
+            }
+            return;
+        }
+        let prev_shield = self.host_shield;
+        let hp_before = self.host_health;
+        let ev = self.host_down.apply_incoming_damage(
+            reduced_damage,
+            &mut self.host_shield,
+            &mut self.host_health,
+            self.host_max_health,
+        );
+        self.host_shield_delay_timer = self.host_shield_recharge_delay;
+        self.on_player_shield_damaged(prev_shield);
+        let _ = self.action_skill.on_player_damaged(reduced_damage);
+        if attacker_pos.iter().all(|c| c.is_finite()) {
+            let is_shield_hit = prev_shield > 0.0 && self.host_health >= hp_before;
+            self.push_directional_damage_arc(attacker_pos, is_shield_hit);
+        }
+        if self.host_health < hp_before {
+            self.host_down_health_override = true;
+        }
+        if let Some(hud) = self.last_hud.as_mut() {
+            hud.health = Some(self.host_health);
+            hud.max_health = Some(self.host_max_health);
+            hud.shield = Some(self.host_shield);
+            hud.max_shield = Some(self.host_max_shield);
+        }
+        if ev.entered_ffyl {
+            self.host_down_health_override = true;
+            if let Some(hud) = self.last_hud.as_mut() {
+                hud.down_phase = DownPhase::Downed;
+            }
+            self.set_status_toast("FIGHT FOR YOUR LIFE!");
+        }
+    }
+
+    /// Steps [`crate::ai::WorldEncounterDirector`] and in-flight enemy projectiles each fixed tick
+    /// (lane PHASE-BC-LIVE-WIRE, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    pub(super) fn step_world_encounters_and_enemy_projectiles(
+        &mut self,
+        dt_sec: f32,
+        frame_visuals: &mut ProjectileVisualFrame,
+    ) {
+        let player_loc = self.mover.location;
+        let Some(report) = self
+            .world_encounters
+            .as_mut()
+            .map(|d| d.step(player_loc, dt_sec))
+        else {
+            return;
+        };
+
+        // Process any DoT-triggered kills emitted during `director.step(...)`.
+        for exp in report.loot_explosions {
+            let origin_f64 = [f64::from(exp.origin[0]), f64::from(exp.origin[1]), f64::from(exp.origin[2])];
+            self.award_player_xp(exp.xp_awarded);
+            if exp.cash_amount > 0 && exp.origin.iter().all(|c| c.is_finite()) {
+                let _ = self
+                    .loot
+                    .spawn_pickup(exp.origin, LootPickupKind::Cash { amount: exp.cash_amount }, None);
+            }
+            if exp.drop_count > 0 {
+                self.spawn_range_weapon_drop(origin_f64);
+            }
+            {
+                let mut stats = self.stats.borrow_mut();
+                stats.combat_kills = stats.combat_kills.saturating_add(1);
+            }
+            self.push_audio_cue(PlayAudioCue::EnemyDeath);
+            self.maybe_trigger_host_second_wind();
+        }
+
+        // Apply melee hits against the player.
+        for hit in report.melee_hits {
+            let origin = [f64::from(hit.origin[0]), f64::from(hit.origin[1]), f64::from(hit.origin[2])];
+            self.apply_incoming_world_enemy_damage(hit.damage, origin);
+        }
+
+        // Spawn in-flight projectiles fired by ranged enemies.
+        for shot in report.projectiles {
+            if !shot.origin.iter().all(|c| c.is_finite())
+                || !shot.direction.iter().all(|c| c.is_finite())
+                || !shot.speed_uu.is_finite()
+                || shot.speed_uu <= 0.0
+            {
+                continue;
+            }
+            if self.enemy_projectiles.len() >= MAX_ACTIVE_ENEMY_PROJECTILES {
+                self.enemy_projectiles.remove(0);
+            }
+            let end = [
+                shot.origin[0] + shot.direction[0] * 240.0,
+                shot.origin[1] + shot.direction[1] * 240.0,
+                shot.origin[2] + shot.direction[2] * 240.0,
+            ];
+            let tracer_elem = match shot.element {
+                Some(crate::ai::ElementalDotKind::Fire) => DamageElement::Fire,
+                Some(crate::ai::ElementalDotKind::Shock) => DamageElement::Shock,
+                Some(crate::ai::ElementalDotKind::Corrosive) => DamageElement::Corrosive,
+                Some(crate::ai::ElementalDotKind::Slag) => DamageElement::Slag,
+                None => DamageElement::Normal,
+            };
+            frame_visuals
+                .elemental_tracers
+                .push((shot.origin, end, tracer_elem));
+            self.enemy_projectiles.push(ActiveEnemyProjectile {
+                origin: shot.origin,
+                position: [
+                    f64::from(shot.origin[0]),
+                    f64::from(shot.origin[1]),
+                    f64::from(shot.origin[2]),
+                ],
+                velocity: [
+                    f64::from(shot.direction[0]) * f64::from(shot.speed_uu),
+                    f64::from(shot.direction[1]) * f64::from(shot.speed_uu),
+                    f64::from(shot.direction[2]) * f64::from(shot.speed_uu),
+                ],
+                damage: shot.damage,
+                element: shot.element,
+                remaining_sec: ENEMY_PROJ_MAX_LIFETIME_SEC,
+            });
+        }
+
+        // Advance active enemy projectiles and check player collision.
+        let mut hits_to_apply: Vec<(f32, [f64; 3])> = Vec::new();
+        let dt_f64 = f64::from(dt_sec);
+        let player_center = [player_loc[0], player_loc[1], player_loc[2] + 40.0];
+        let hit_r2 = PLAYER_ENEMY_PROJ_HIT_RADIUS_UU * PLAYER_ENEMY_PROJ_HIT_RADIUS_UU;
+        self.enemy_projectiles.retain_mut(|proj| {
+            proj.remaining_sec -= dt_sec;
+            if proj.remaining_sec <= 0.0 {
+                return false;
+            }
+            let next = [
+                proj.position[0] + proj.velocity[0] * dt_f64,
+                proj.position[1] + proj.velocity[1] * dt_f64,
+                proj.position[2] + proj.velocity[2] * dt_f64,
+            ];
+            let dx = next[0] - player_center[0];
+            let dy = next[1] - player_center[1];
+            let dz = next[2] - player_center[2];
+            if dx * dx + dy * dy + dz * dz <= hit_r2 {
+                hits_to_apply.push((
+                    proj.damage,
+                    [f64::from(proj.origin[0]), f64::from(proj.origin[1]), f64::from(proj.origin[2])],
+                ));
+                return false;
+            }
+            proj.position = next;
+            true
+        });
+        for (dmg, orig) in hits_to_apply {
+            self.apply_incoming_world_enemy_damage(dmg, orig);
+        }
+    }
+
+    /// Synchronizes live [`crate::ai::WorldEncounterDirector`] enemies into `target_registry` and
+    /// `last_pawn_snapshots` so weapons, Phaselock, and the 3D pawn layer see them automatically
+    /// (lane PHASE-BC-LIVE-WIRE, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    pub(super) fn sync_world_encounters_snapshots_and_registry(&mut self) {
+        let Some(director) = self.world_encounters.as_ref() else {
+            return;
+        };
+        let mut world_snaps: Vec<WorldPawnSnapshot> = Vec::new();
+        let mut seen_names: Vec<String> = Vec::new();
+        for (&entity_id, enemy) in director.enemies() {
+            if !enemy.location.iter().all(|c| c.is_finite()) {
+                continue;
+            }
+            let name = world_enemy_target_name(entity_id);
+            seen_names.push(name.clone());
+            let surface = if enemy.archetype.is_armored() {
+                TargetSurface::Armor
+            } else {
+                TargetSurface::Flesh
+            };
+            if let Some(existing) = self
+                .target_registry
+                .targets
+                .iter_mut()
+                .find(|t| t.name == name)
+            {
+                existing.location = enemy.location;
+                existing.hp = f64::from(enemy.hp.max(0.0));
+                existing.max_hp = f64::from(enemy.max_hp.max(1.0));
+                existing.alive = enemy.is_alive();
+                existing.present = enemy.is_alive();
+                existing.surface = surface;
+            } else if enemy.is_alive() {
+                let obj = self.target_registry.register(
+                    name.clone(),
+                    enemy.location,
+                    crate::play::world_sync::FALLBACK_ENEMY_SHAPE,
+                    f64::from(enemy.max_hp.max(1.0)),
+                    surface,
+                    true,
+                );
+                if let Some(added) = self
+                    .target_registry
+                    .targets
+                    .iter_mut()
+                    .find(|t| t.obj == obj)
+                {
+                    added.hp = f64::from(enemy.hp.max(0.0));
+                }
+            }
+
+            let yaw_ru = (f64::from(enemy.yaw_deg) * 65536.0 / 360.0).round() as i32;
+            let actor = crate::world::PawnActor {
+                path: name,
+                class: "WillowGame.WillowAIPawn".to_string(),
+                archetype: Some(enemy.archetype.display_name().to_string()),
+                location: [
+                    enemy.location[0] as f32,
+                    enemy.location[1] as f32,
+                    enemy.location[2] as f32,
+                ],
+                rotation: Rotator::new(0, frame::normalize_axis(yaw_ru), 0),
+            };
+            let pose_state = if enemy.is_alive() {
+                PawnPoseState::Alive
+            } else {
+                PawnPoseState::Dead
+            };
+            world_snaps.push(WorldPawnSnapshot {
+                actor,
+                role: PawnRole::Enemy,
+                pose_state,
+                visible: Some(true),
+            });
+        }
+        // Mark removed world enemies non-present in target_registry.
+        for target in &mut self.target_registry.targets {
+            if target.name.starts_with(WORLD_ENEMY_TARGET_PREFIX)
+                && !seen_names.iter().any(|n| n == &target.name)
+            {
+                target.present = false;
+                target.alive = false;
+            }
+        }
+        let snaps = self.last_pawn_snapshots.get_or_insert_with(Vec::new);
+        snaps.retain(|existing| !existing.actor.path.starts_with(WORLD_ENEMY_TARGET_PREFIX));
+        snaps.extend(world_snaps);
+    }
+
+    /// Builds the combined `(id, pos, alive)` enemy list consumed by [`crate::skill_effects::ActionSkillRuntime`]
+    /// across both [`crate::ai::WorldEncounterDirector`] and `sanctuary_range` (`UNVERIFIED`).
+    pub(super) fn collect_skill_runtime_enemies(&self) -> Vec<(u32, [f32; 3], bool)> {
+        let mut out = Vec::new();
+        if let Some(director) = self.world_encounters.as_ref() {
+            for (&entity_id, enemy) in director.enemies() {
+                if enemy.location.iter().all(|c| c.is_finite()) {
+                    let id = (entity_id as u32) & !SKILL_RANGE_TARGET_ID_BIT;
+                    out.push((
+                        id.max(1),
+                        [
+                            enemy.location[0] as f32,
+                            enemy.location[1] as f32,
+                            enemy.location[2] as f32,
+                        ],
+                        enemy.is_alive(),
+                    ));
+                }
+            }
+        }
+        for (idx, c) in self.sanctuary_range.combatants().iter().enumerate() {
+            if c.location.iter().all(|v| v.is_finite()) {
+                let id = SKILL_RANGE_TARGET_ID_BIT | ((idx as u32) & 0x7FFF_FFFF);
+                out.push((
+                    id,
+                    [c.location[0] as f32, c.location[1] as f32, c.location[2] as f32],
+                    c.alive,
+                ));
+            }
+        }
+        out
+    }
+
+    /// Processes every [`crate::skill_effects::ActionSkillEffectEvent`] emitted by `skill_runtime.activate()`
+    /// or `skill_runtime.tick()` across all 6 Vault Hunter classes (lane PHASE-BC-LIVE-WIRE, AI-assisted
+    /// (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    pub(super) fn process_skill_runtime_events(
+        &mut self,
+        events: Vec<crate::skill_effects::ActionSkillEffectEvent>,
+        frame_visuals: &mut ProjectileVisualFrame,
+    ) {
+        use crate::skill_effects::{ActionSkillArchetype, ActionSkillEffectEvent};
+        for ev in events {
+            match ev {
+                ActionSkillEffectEvent::ActionSkillStarted { class, archetype } => {
+                    if archetype != ActionSkillArchetype::Phaselock {
+                        self.push_audio_cue(action_skill_cue_for_class(vault_hunter_class_key(class)));
+                        self.set_status_toast(format!(
+                            "{} Activated!",
+                            class.action_skill_name()
+                        ));
+                        let mut stats = self.stats.borrow_mut();
+                        stats.phaselock_casts = stats.phaselock_casts.saturating_add(1);
+                    }
+                    if matches!(
+                        archetype,
+                        ActionSkillArchetype::DualWield | ActionSkillArchetype::MeleeRampage
+                    ) {
+                        self.skill_damage_taken_mult = 0.5;
+                    }
+                }
+                ActionSkillEffectEvent::ActionSkillEnded { .. } => {
+                    self.skill_damage_taken_mult = 1.0;
+                }
+                ActionSkillEffectEvent::DamageReduction { multiplier } => {
+                    if multiplier.is_finite() && multiplier > 0.0 {
+                        self.skill_damage_taken_mult = multiplier.clamp(0.1, 1.0);
+                    }
+                }
+                ActionSkillEffectEvent::HealPlayer { amount } => {
+                    self.heal_host_player(amount);
+                }
+                ActionSkillEffectEvent::AmmoRegen { fraction } => {
+                    if fraction.is_finite() && fraction > 0.0 {
+                        let fam = self.active_weapon_family();
+                        let fi = family_index(fam);
+                        let cap = self.ammo_caps[fi].max(1) as f32;
+                        self.gunzerk_ammo_accum += cap * fraction;
+                        let whole = self.gunzerk_ammo_accum.floor() as i32;
+                        if whole > 0 {
+                            self.gunzerk_ammo_accum -= whole as f32;
+                            self.ammo_reserves[fi] = self.ammo_reserves[fi]
+                                .saturating_add(whole)
+                                .min(self.ammo_caps[fi]);
+                            self.apply_ammo_reserve_to_loadout(fam);
+                        }
+                    }
+                }
+                ActionSkillEffectEvent::PhaselockHold {
+                    target_id,
+                    converge_pull_radius_uu,
+                    ruin_slag_corrode_shock,
+                    helios_burst_damage,
+                } => {
+                    let Some(tid) = target_id else {
+                        continue;
+                    };
+                    if (tid & SKILL_RANGE_TARGET_ID_BIT) == 0 {
+                        let entity_id = u64::from(tid);
+                        if let Some(target_pos) = self
+                            .world_encounters
+                            .as_ref()
+                            .and_then(|d| d.enemy(entity_id))
+                            .map(|e| e.location)
+                        {
+                            let pos_f = [
+                                target_pos[0] as f32,
+                                target_pos[1] as f32,
+                                target_pos[2] as f32,
+                            ];
+                            if converge_pull_radius_uu > 0.0 {
+                                self.pending_elemental_bursts.push((
+                                    pos_f,
+                                    VfxElement::Slag,
+                                    converge_pull_radius_uu.min(400.0),
+                                ));
+                            }
+                            if helios_burst_damage > 0.0 {
+                                let _ = self.damage_world_enemy(
+                                    entity_id,
+                                    helios_burst_damage,
+                                    Some(crate::ai::ElementalDotKind::Fire),
+                                    false,
+                                    helios_burst_damage * 0.25,
+                                    3.0,
+                                    None,
+                                );
+                                self.pending_elemental_bursts.push((pos_f, VfxElement::Fire, 220.0));
+                            }
+                            if ruin_slag_corrode_shock {
+                                if let Some(d) = self.world_encounters.as_mut() {
+                                    for kind in [
+                                        crate::ai::ElementalDotKind::Slag,
+                                        crate::ai::ElementalDotKind::Corrosive,
+                                        crate::ai::ElementalDotKind::Shock,
+                                    ] {
+                                        let _ = d.apply_elemental_dot(
+                                            entity_id,
+                                            crate::ai::ActiveElementalDot {
+                                                kind,
+                                                dps: 14.0,
+                                                remaining_sec: 5.0,
+                                            },
+                                        );
+                                    }
+                                }
+                                self.pending_elemental_bursts.push((pos_f, VfxElement::Slag, 240.0));
+                            }
+                        }
+                    } else {
+                        let range_idx = (tid & !SKILL_RANGE_TARGET_ID_BIT) as usize;
+                        if let Some(c) = self.sanctuary_range.combatants().get(range_idx).cloned() {
+                            let pos_f = [c.location[0] as f32, c.location[1] as f32, c.location[2] as f32];
+                            if helios_burst_damage > 0.0 {
+                                let _ = self.sanctuary_range.apply_elemental_damage(
+                                    &c.id,
+                                    f64::from(helios_burst_damage),
+                                    RangeDamageElement::Fire,
+                                    false,
+                                    f64::from(helios_burst_damage) * 0.25,
+                                    1.0,
+                                    None,
+                                );
+                                self.pending_elemental_bursts.push((pos_f, VfxElement::Fire, 220.0));
+                            }
+                            if ruin_slag_corrode_shock {
+                                for el in [
+                                    RangeDamageElement::Slag,
+                                    RangeDamageElement::Corrosive,
+                                    RangeDamageElement::Shock,
+                                ] {
+                                    let _ = self.sanctuary_range.apply_elemental_damage(
+                                        &c.id,
+                                        10.0,
+                                        el,
+                                        false,
+                                        12.0,
+                                        1.0,
+                                        None,
+                                    );
+                                }
+                                self.pending_elemental_bursts.push((pos_f, VfxElement::Slag, 240.0));
+                            }
+                            for kill_ev in self.sanctuary_range.drain_kill_events() {
+                                self.handle_range_kill_event(kill_ev);
+                            }
+                        }
+                    }
+                }
+                ActionSkillEffectEvent::TurretFire {
+                    origin,
+                    target_pos,
+                    damage,
+                } => {
+                    frame_visuals
+                        .elemental_tracers
+                        .push((origin, target_pos, DamageElement::Normal));
+                    self.damage_nearest_enemy_at(
+                        [f64::from(target_pos[0]), f64::from(target_pos[1]), f64::from(target_pos[2])],
+                        220.0,
+                        damage,
+                        None,
+                    );
+                }
+                ActionSkillEffectEvent::CompanionAttack {
+                    companion_pos,
+                    target_id,
+                    damage,
+                    is_melee,
+                } => {
+                    let elem = if is_melee {
+                        None
+                    } else {
+                        Some(crate::ai::ElementalDotKind::Shock)
+                    };
+                    if (target_id & SKILL_RANGE_TARGET_ID_BIT) == 0 {
+                        let entity_id = u64::from(target_id);
+                        if let Some(tpos) = self
+                            .world_encounters
+                            .as_ref()
+                            .and_then(|d| d.enemy(entity_id))
+                            .map(|e| [e.location[0] as f32, e.location[1] as f32, e.location[2] as f32])
+                        {
+                            frame_visuals.elemental_tracers.push((
+                                companion_pos,
+                                tpos,
+                                if is_melee {
+                                    DamageElement::Normal
+                                } else {
+                                    DamageElement::Shock
+                                },
+                            ));
+                        }
+                        let _ = self.damage_world_enemy(entity_id, damage, elem, false, 0.0, 0.0, None);
+                    } else {
+                        let range_idx = (target_id & !SKILL_RANGE_TARGET_ID_BIT) as usize;
+                        if let Some(c) = self.sanctuary_range.combatants().get(range_idx).cloned() {
+                            let tpos = [c.location[0] as f32, c.location[1] as f32, c.location[2] as f32];
+                            frame_visuals.elemental_tracers.push((
+                                companion_pos,
+                                tpos,
+                                if is_melee {
+                                    DamageElement::Normal
+                                } else {
+                                    DamageElement::Shock
+                                },
+                            ));
+                            let range_elem = if is_melee {
+                                RangeDamageElement::Kinetic
+                            } else {
+                                RangeDamageElement::Shock
+                            };
+                            let _ = self.sanctuary_range.apply_elemental_damage(
+                                &c.id,
+                                f64::from(damage),
+                                range_elem,
+                                false,
+                                0.0,
+                                0.0,
+                                None,
+                            );
+                            let tbl = self.sanctuary_range.pawn_health_table();
+                            self.target_registry.sync_range_health(&tbl);
+                            for kill_ev in self.sanctuary_range.drain_kill_events() {
+                                self.handle_range_kill_event(kill_ev);
+                            }
+                        }
+                    }
+                }
+                ActionSkillEffectEvent::StealthDecoyPulse { .. } => {}
+                ActionSkillEffectEvent::StealthDecoyShockBlast {
+                    decoy_pos,
+                    radius_uu,
+                    shock_damage,
+                } => {
+                    self.pending_elemental_bursts
+                        .push((decoy_pos, VfxElement::Shock, radius_uu));
+                    self.damage_enemies_in_radius(
+                        [f64::from(decoy_pos[0]), f64::from(decoy_pos[1]), f64::from(decoy_pos[2])],
+                        f64::from(radius_uu),
+                        shock_damage,
+                        Some(crate::ai::ElementalDotKind::Shock),
+                    );
+                }
+                ActionSkillEffectEvent::CloudKillTick {
+                    origin,
+                    radius_uu,
+                    corrosive_damage,
+                } => {
+                    self.pending_elemental_bursts
+                        .push((origin, VfxElement::Corrosive, radius_uu * 0.65));
+                    self.damage_enemies_in_radius(
+                        [f64::from(origin[0]), f64::from(origin[1]), f64::from(origin[2])],
+                        f64::from(radius_uu),
+                        corrosive_damage,
+                        Some(crate::ai::ElementalDotKind::Corrosive),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Deals damage to the nearest alive enemy (world encounter or Sanctuary range) within `max_radius_uu`
+    /// of `point` (`UNVERIFIED` host stand-in).
+    pub(super) fn damage_nearest_enemy_at(
+        &mut self,
+        point: [f64; 3],
+        max_radius_uu: f64,
+        damage: f32,
+        element: Option<crate::ai::ElementalDotKind>,
+    ) -> bool {
+        let mut best_world: Option<(u64, f64)> = None;
+        if let Some(director) = self.world_encounters.as_ref() {
+            for (&id, e) in director.enemies() {
+                if !e.is_alive() {
+                    continue;
+                }
+                let dx = e.location[0] - point[0];
+                let dy = e.location[1] - point[1];
+                let dz = e.location[2] - point[2];
+                let d = sqrt_f64(dx * dx + dy * dy + dz * dz);
+                if d <= max_radius_uu && best_world.is_none_or(|(_, bd)| d < bd) {
+                    best_world = Some((id, d));
+                }
+            }
+        }
+        let mut best_range: Option<(String, f64)> = None;
+        for c in self.sanctuary_range.combatants() {
+            if !c.alive {
+                continue;
+            }
+            let dx = c.location[0] - point[0];
+            let dy = c.location[1] - point[1];
+            let dz = c.location[2] - point[2];
+            let d = sqrt_f64(dx * dx + dy * dy + dz * dz);
+            if d <= max_radius_uu && best_range.as_ref().is_none_or(|(_, bd)| d < *bd) {
+                best_range = Some((c.id.clone(), d));
+            }
+        }
+        match (best_world, best_range) {
+            (Some((wid, wd)), Some((_, rd))) if wd <= rd => {
+                self.damage_world_enemy(wid, damage, element, false, 0.0, 0.0, None)
+                    .is_some()
+            }
+            (Some((wid, _)), None) => self
+                .damage_world_enemy(wid, damage, element, false, 0.0, 0.0, None)
+                .is_some(),
+            (_, Some((rid, _))) => {
+                let re = match element {
+                    Some(crate::ai::ElementalDotKind::Fire) => RangeDamageElement::Fire,
+                    Some(crate::ai::ElementalDotKind::Shock) => RangeDamageElement::Shock,
+                    Some(crate::ai::ElementalDotKind::Corrosive) => RangeDamageElement::Corrosive,
+                    Some(crate::ai::ElementalDotKind::Slag) => RangeDamageElement::Slag,
+                    None => RangeDamageElement::Kinetic,
+                };
+                let hit = self
+                    .sanctuary_range
+                    .apply_elemental_damage(&rid, f64::from(damage), re, false, 0.0, 0.0, None)
+                    .is_some();
+                if hit {
+                    let tbl = self.sanctuary_range.pawn_health_table();
+                    self.target_registry.sync_range_health(&tbl);
+                    for kill_ev in self.sanctuary_range.drain_kill_events() {
+                        self.handle_range_kill_event(kill_ev);
+                    }
+                }
+                hit
+            }
+            (None, None) => false,
+        }
+    }
+
+    /// Deals AoE damage to all alive enemies (world encounters + Sanctuary range) within `radius_uu`
+    /// of `center` (`UNVERIFIED` host stand-in).
+    pub(super) fn damage_enemies_in_radius(
+        &mut self,
+        center: [f64; 3],
+        radius_uu: f64,
+        damage: f32,
+        element: Option<crate::ai::ElementalDotKind>,
+    ) {
+        if !radius_uu.is_finite() || radius_uu <= 0.0 || !damage.is_finite() || damage <= 0.0 {
+            return;
+        }
+        let world_ids: Vec<u64> = self
+            .world_encounters
+            .as_ref()
+            .map(|d| {
+                d.enemies()
+                    .iter()
+                    .filter_map(|(&id, e)| {
+                        if !e.is_alive() {
+                            return None;
+                        }
+                        let dx = e.location[0] - center[0];
+                        let dy = e.location[1] - center[1];
+                        let dz = e.location[2] - center[2];
+                        (sqrt_f64(dx * dx + dy * dy + dz * dz) <= radius_uu).then_some(id)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        for id in world_ids {
+            let _ = self.damage_world_enemy(id, damage, element, false, 0.0, 0.0, None);
+        }
+        let range_ids: Vec<String> = self
+            .sanctuary_range
+            .combatants()
+            .iter()
+            .filter_map(|c| {
+                if !c.alive {
+                    return None;
+                }
+                let dx = c.location[0] - center[0];
+                let dy = c.location[1] - center[1];
+                let dz = c.location[2] - center[2];
+                (sqrt_f64(dx * dx + dy * dy + dz * dz) <= radius_uu).then(|| c.id.clone())
+            })
+            .collect();
+        if !range_ids.is_empty() {
+            let re = match element {
+                Some(crate::ai::ElementalDotKind::Fire) => RangeDamageElement::Fire,
+                Some(crate::ai::ElementalDotKind::Shock) => RangeDamageElement::Shock,
+                Some(crate::ai::ElementalDotKind::Corrosive) => RangeDamageElement::Corrosive,
+                Some(crate::ai::ElementalDotKind::Slag) => RangeDamageElement::Slag,
+                None => RangeDamageElement::Kinetic,
+            };
+            for rid in range_ids {
+                let _ = self.sanctuary_range.apply_elemental_damage(
+                    &rid,
+                    f64::from(damage),
+                    re,
+                    false,
+                    0.0,
+                    0.0,
+                    None,
+                );
+            }
+            let tbl = self.sanctuary_range.pawn_health_table();
+            self.target_registry.sync_range_health(&tbl);
+            for kill_ev in self.sanctuary_range.drain_kill_events() {
+                self.handle_range_kill_event(kill_ev);
+            }
+        }
+    }
+
+    /// Routes Catch-A-Ride mounted turret shots and high-speed roadkill ram impacts into live
+    /// `world_encounters` and `sanctuary_range` enemies (lane PHASE-BC-LIVE-WIRE, AI-assisted
+    /// (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    pub(super) fn apply_vehicle_combat_step(
+        &mut self,
+        report: &crate::vehicles::VehicleStepReport,
+        frame_visuals: &mut ProjectileVisualFrame,
+    ) {
+        const VEHICLE_TURRET_RANGE_UU: f64 = 4500.0;
+        const VEHICLE_TURRET_HIT_PAD_UU: f64 = 96.0;
+        for shot in &report.shots_fired {
+            let orig = [
+                f64::from(shot.origin[0]),
+                f64::from(shot.origin[1]),
+                f64::from(shot.origin[2]),
+            ];
+            let dir = [
+                f64::from(shot.direction[0]),
+                f64::from(shot.direction[1]),
+                f64::from(shot.direction[2]),
+            ];
+            let mut best_t = VEHICLE_TURRET_RANGE_UU;
+            let mut hit_world_id: Option<u64> = None;
+            let mut hit_range_id: Option<String> = None;
+
+            if let Some(director) = self.world_encounters.as_ref() {
+                for (&id, e) in director.enemies() {
+                    if !e.is_alive() {
+                        continue;
+                    }
+                    let rel = [
+                        e.location[0] - orig[0],
+                        e.location[1] - orig[1],
+                        e.location[2] + 40.0 - orig[2],
+                    ];
+                    let t = rel[0] * dir[0] + rel[1] * dir[1] + rel[2] * dir[2];
+                    if t <= 0.0 || t >= best_t {
+                        continue;
+                    }
+                    let px = rel[0] - dir[0] * t;
+                    let py = rel[1] - dir[1] * t;
+                    let pz = rel[2] - dir[2] * t;
+                    if sqrt_f64(px * px + py * py + pz * pz) <= VEHICLE_TURRET_HIT_PAD_UU {
+                        best_t = t;
+                        hit_world_id = Some(id);
+                        hit_range_id = None;
+                    }
+                }
+            }
+            for c in self.sanctuary_range.combatants() {
+                if !c.alive {
+                    continue;
+                }
+                let rel = [
+                    c.location[0] - orig[0],
+                    c.location[1] - orig[1],
+                    c.location[2] + 40.0 - orig[2],
+                ];
+                let t = rel[0] * dir[0] + rel[1] * dir[1] + rel[2] * dir[2];
+                if t <= 0.0 || t >= best_t {
+                    continue;
+                }
+                let px = rel[0] - dir[0] * t;
+                let py = rel[1] - dir[1] * t;
+                let pz = rel[2] - dir[2] * t;
+                if sqrt_f64(px * px + py * py + pz * pz) <= VEHICLE_TURRET_HIT_PAD_UU {
+                    best_t = t;
+                    hit_world_id = None;
+                    hit_range_id = Some(c.id.clone());
+                }
+            }
+
+            let impact = [
+                orig[0] + dir[0] * best_t,
+                orig[1] + dir[1] * best_t,
+                orig[2] + dir[2] * best_t,
+            ];
+            let impact_f = [impact[0] as f32, impact[1] as f32, impact[2] as f32];
+            let tracer_elem = if shot.explosive_radius_uu > 0.0 {
+                DamageElement::Explosive
+            } else {
+                DamageElement::Normal
+            };
+            frame_visuals
+                .elemental_tracers
+                .push((shot.origin, impact_f, tracer_elem));
+
+            if shot.explosive_radius_uu > 0.0 {
+                self.pending_elemental_bursts.push((
+                    impact_f,
+                    VfxElement::Explosive,
+                    shot.explosive_radius_uu,
+                ));
+                self.damage_enemies_in_radius(
+                    impact,
+                    f64::from(shot.explosive_radius_uu),
+                    shot.damage,
+                    None,
+                );
+            } else if let Some(wid) = hit_world_id {
+                let _ = self.damage_world_enemy(wid, shot.damage, None, false, 0.0, 0.0, Some(impact));
+            } else if let Some(rid) = hit_range_id {
+                let _ = self.sanctuary_range.apply_elemental_damage(
+                    &rid,
+                    f64::from(shot.damage),
+                    RangeDamageElement::Kinetic,
+                    false,
+                    0.0,
+                    0.0,
+                    Some(impact),
+                );
+                let tbl = self.sanctuary_range.pawn_health_table();
+                self.target_registry.sync_range_health(&tbl);
+                for kill_ev in self.sanctuary_range.drain_kill_events() {
+                    self.handle_range_kill_event(kill_ev);
+                }
+            }
+        }
+
+        // Roadkill ram damage when driving above `RAM_DAMAGE_MIN_SPEED_UU`.
+        if self.vehicle_ram_cooldown_sec <= 0.0
+            && let Some(veh) = self.vehicles.active_vehicle()
+        {
+            let ram_dmg = veh.ram_damage_at_current_speed();
+            if ram_dmg > 0.0 {
+                let pos = veh.position;
+                let ram_radius = f64::from(veh.chassis.half_extents_uu()[0]) + 56.0;
+                if self.damage_nearest_enemy_at(pos, ram_radius, ram_dmg, None) {
+                    self.vehicle_ram_cooldown_sec = 0.35;
+                    self.set_status_toast("ROADKILL!");
+                }
+            }
         }
     }
 }
