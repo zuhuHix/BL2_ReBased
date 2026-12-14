@@ -8,7 +8,7 @@
 //! `--walk` that could not load or did not pass its checks);
 //! 2 bad command line; 4 `--headless-probe` found no adapter (no GPU or driver: not a fault of the build).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::rc::Rc;
@@ -17,6 +17,7 @@ use std::time::Instant;
 use ow_host::app::{self, Outcome, RunOptions};
 use ow_host::args::{self, Command};
 use ow_host::gpu;
+use ow_host::loading_screen::{LoadingProgress, friendly_map_title};
 use ow_host::sim::StubWorld;
 use ow_host::stats::millis;
 
@@ -880,6 +881,33 @@ fn should_use_fast_menumap_startup(
     has_window && is_menu_map && front_end && weapon.is_none() && roll_guns.is_empty()
 }
 
+/// True when `--play` opens an interactive window without `--play-script` or `--screenshot`,
+/// enabling the instant-opening live animated blue digistruct loading screen
+/// (lane UX-ANIMATED-LOADING-SCREEN; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+fn should_use_animated_loading_screen(window: Option<&PlayWindow>, scripted: bool) -> bool {
+    window.is_some_and(|w| w.screenshot.is_none()) && !scripted
+}
+
+fn loading_screen_subtitle(is_menu_map: bool, front_end: bool, transition_depth: usize) -> &'static str {
+    if is_menu_map || front_end {
+        "OPENWILLOW ENGINE — FRONT-END"
+    } else if transition_depth > 0 {
+        "DIGISTRUCT FAST TRAVEL"
+    } else {
+        "BORDERLANDS 2 — DIGISTRUCT LOADING"
+    }
+}
+
+fn update_loading_stage(progress: Option<&LoadingProgress>, fraction: f32, stage: &str) {
+    if let Some(p) = progress {
+        p.set_stage(fraction, stage);
+    }
+}
+
+fn loading_cancelled(progress: Option<&LoadingProgress>) -> bool {
+    progress.is_some_and(LoadingProgress::is_cancelled)
+}
+
 /// `--play` (with `window`) or a headless `--play-script` (lane H4-PLAY), on the map loaded as a world unless
 /// `on_world` is off (lane H-WORLD / H-PLAY-SYNC), with optional `OWSV` v1 save-slot persistence, Front-End
 /// Main Menu, and bounded multi-map Fast Travel transition loop (lane WAB-INT, AI-assisted
@@ -1591,6 +1619,91 @@ impl Drop for StartupWorkersGuard {
     }
 }
 
+/// Sendable inputs for preparing one windowed `--play` map on either the background loading thread
+/// (interactive runs) or synchronously on the main thread (scripted / `--screenshot` runs).
+struct WindowedPlayLoadReq {
+    install: ow_host::Install,
+    map: String,
+    map_file: Option<PathBuf>,
+    map_upk_path: Option<PathBuf>,
+    is_menu_map: bool,
+    fast_menu_mode: bool,
+    is_sanctuary_map: bool,
+    roll_guns: Vec<String>,
+    parsed_weapon_spec: Option<ow_items::data::WeaponSpec>,
+    on_world: bool,
+    ui_movies: Vec<ow_ui::movie::MovieDescriptor>,
+    window: PlayWindow,
+    save_slot: Option<u32>,
+    front_end: bool,
+    carryover_save: Option<ow_save::model::PlayerSaveGame>,
+    scripted: bool,
+}
+
+/// 100% `Send + 'static` payload produced by [`prepare_windowed_play_map`] and handed off to
+/// [`assemble_windowed_play_session`] on the main thread so `!Send` `Rc`/audio handles construct in
+/// `< 5 ms` without blocking the animated loading screen (lane UX-ANIMATED-LOADING-SCREEN;
+/// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+struct PreparedWindowedPlayMap {
+    install: ow_host::Install,
+    map: String,
+    fast_menu_mode: bool,
+    front_end: bool,
+    save_slot: Option<u32>,
+    carryover_save: Option<ow_save::model::PlayerSaveGame>,
+    saved_summary: Option<String>,
+    menu_stage: Option<ow_host::pause_movie::MenuStageLayout>,
+    mover: ow_host::movement::mover::Mover,
+    collision_world: ow_host::movement::collide::CollisionWorld,
+    labels: Vec<String>,
+    play_loadout: Option<ow_host::loadout::PlayLoadout>,
+    gun: ow_host::weapon::Gun,
+    fast_travel_stations: ow_host::fast_travel_station::FastTravelStationsState,
+    gameplay_link: Option<ow_host::play::world_sync::GameplayWorldLink>,
+    package_store: ow_package::store::PackageStore,
+    scene: Scene,
+    library: MaterialLibrary,
+    lighting: Lighting,
+    post_process: Option<ow_host::lighting::PostProcessSettings>,
+    post_process_lut: Option<ow_assets::texture::TextureAsset>,
+    baked: SceneLighting,
+    terrain_meshes: Vec<ow_assets::terrain::TerrainMesh>,
+    bsp_batches: Vec<ow_assets::bsp::BspSurfaceBatch>,
+    bsp_materials: std::collections::BTreeMap<String, ow_host::material::BspMaterialPaths>,
+    dynamic_lights: Vec<ow_host::lighting::DynamicLight>,
+    arms: Option<ow_host::anim::arms::ArmsLayer>,
+    has_dlc_roots: bool,
+    dlc_packages: Option<ow_package::store::PackageStore>,
+    dlc_weapon_failed: bool,
+    weapon_visuals: Option<ow_host::viewmodel::LoadoutVisuals>,
+    pawns: Option<ow_host::anim::pawns::PawnLayer>,
+    doors: ow_host::doors::DoorsState,
+    ambient_vfx: ow_host::ambient_vfx::AmbientVfxState,
+    loot_state: ow_host::loot::LootWorldState,
+    vendors_state: ow_host::vendors::VendorsState,
+    plan: DrawPlan,
+    pillar_textures: ow_core::DetMap<String, ow_assets::texture::TextureAsset>,
+    ft_textures: ow_core::DetMap<String, ow_assets::texture::TextureAsset>,
+    ui_movies: Vec<ow_ui::movie::MovieDescriptor>,
+    pre_ui_swfs: Option<PreloadedUiSwfs>,
+    fast_menu_pause_bundle: Option<Result<(ow_assets::swf_movie::PauseMenuSwfBundle, Duration), String>>,
+    inventory_state: ow_host::inventory::InventoryState,
+    sanctuary_slice_wiring: Option<(
+        ow_host::sanctuary_slice::SanctuaryFireMissionState,
+        ow_host::down::HostPlayDownRuntime,
+    )>,
+    extracted_challenges: Vec<ow_assets::challenges::ExtractedChallengeDef>,
+    travel_destinations: Vec<ow_host::fast_travel_station::InstalledTravelDestination>,
+    loot_containers: ow_host::interact::LootContainerRegistry,
+    scripted: bool,
+}
+
+const _: fn() = || {
+    fn assert_send_static<T: Send + 'static>() {}
+    assert_send_static::<WindowedPlayLoadReq>();
+    assert_send_static::<PreparedWindowedPlayMap>();
+};
+
 /// Runs one map session (`--play` or headless `--play-script`) and returns its exit code, final
 /// exported `PlayerSaveGame`, and any pending cross-map [`MapTransitionRequest`].
 #[allow(clippy::too_many_arguments)]
@@ -1609,9 +1722,8 @@ fn play_single_map(
 ) -> PlaySessionOutcome {
     use ow_host::movement::sanctuary;
     use ow_host::play::script::parse_play_script;
-    use ow_host::play::ui_layer::{HeadlessUiHost, WindowedUiLayer, load_movie_descriptor};
-    use ow_host::play::world_sync::{GameplayBuilder, GameplayStep, GameplayWorldLink, build_installed_gameplay};
-    use ow_host::play::{self, ActionBridge, InputCollector, PlayDrawReport, PlayDrawer, PlayStats, PlayWorld};
+    use ow_host::play::ui_layer::load_movie_descriptor;
+    use ow_host::play::{self, ActionBridge, PlayDrawReport, PlayStats};
     let Ok(install) = ow_host::find_install(game) else {
         return PlaySessionOutcome::exit(ExitCode::from(1));
     };
@@ -1669,54 +1781,229 @@ fn play_single_map(
     let is_sanctuary_map =
         map.eq_ignore_ascii_case("Sanctuary_P") || map.eq_ignore_ascii_case("SanctuaryAir_P");
 
-    // For windowed gameplay (`!fast_menu_mode`), launch independent startup workers concurrently with the scene load
-    // (lane PERF-FAST-LOAD-RAM, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
-    let use_parallel_startup = window.is_some() && !fast_menu_mode;
-    let mut startup_workers = StartupWorkersGuard::default();
-    if use_parallel_startup {
-        let want_bl2_ui = window.as_ref().is_some_and(|w| !w.no_ui) && ui_movies.is_empty();
-        let (ui_root, ui_cooked, ui_map, ui_map_upk) = (
-            install.root.clone(),
-            install.cooked.clone(),
-            map.clone(),
-            map_upk_path.clone(),
+    let Some(window) = window else {
+        return play_single_map_headless(
+            &install,
+            &map,
+            map_file.as_deref(),
+            map_upk_path.as_deref(),
+            is_menu_map,
+            front_end,
+            script,
+            parsed_weapon_spec.as_ref(),
+            roll_guns,
+            on_world,
+            ui_movies,
         );
-        startup_workers.ui_meta_handle = Some(std::thread::spawn(move || {
-            preload_ui_and_meta(
-                &ui_root,
-                &ui_cooked,
-                &ui_map,
-                ui_map_upk.as_deref(),
-                want_bl2_ui,
-                is_sanctuary_map,
-            )
-        }));
-        let (p1_tx, p1_rx) = std::sync::mpsc::channel();
-        let (p2_tx, p2_rx) = std::sync::mpsc::channel();
-        startup_workers.phase1_rx = Some(p1_rx);
-        startup_workers.phase2_tx = Some(p2_tx);
-        let (wv_root, wv_cooked, wv_map, wv_roll_guns, wv_spec) = (
-            install.root.clone(),
-            install.cooked.clone(),
-            map.clone(),
-            roll_guns.to_vec(),
-            parsed_weapon_spec.clone(),
+    };
+
+    let scripted = script.is_some();
+    let use_animated_loading = should_use_animated_loading_screen(Some(&window), scripted);
+    let req = WindowedPlayLoadReq {
+        install,
+        map: map.clone(),
+        map_file,
+        map_upk_path,
+        is_menu_map,
+        fast_menu_mode,
+        is_sanctuary_map,
+        roll_guns: roll_guns.to_vec(),
+        parsed_weapon_spec,
+        on_world,
+        ui_movies,
+        window: window.clone(),
+        save_slot,
+        front_end,
+        carryover_save: carryover_save.cloned(),
+        scripted,
+    };
+
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let draw = Rc::new(RefCell::new(PlayDrawReport::default()));
+    let action_bridge = ActionBridge::default();
+    let session_attached = Rc::new(Cell::new(false));
+    let options = RunOptions { frames: None, vsync: window.vsync, time_limit: None };
+
+    let code = if use_animated_loading {
+        let env_depth = std::env::var(TRANSITION_DEPTH_ENV)
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+        let progress = LoadingProgress::new(
+            friendly_map_title(&map),
+            loading_screen_subtitle(is_menu_map, front_end, env_depth),
         );
-        startup_workers.weapon_vendor_handle = Some(std::thread::spawn(move || {
-            run_weapon_and_vendor_worker(
-                wv_root,
-                wv_cooked,
-                wv_map,
-                is_menu_map,
-                wv_roll_guns,
-                wv_spec,
-                p1_tx,
-                p2_rx,
-            )
-        }));
+        progress.set_stage(0.05, "Loading level geometry...");
+        let window_for_build = window.clone();
+        let stats_for_build = Rc::clone(&stats);
+        let draw_for_build = Rc::clone(&draw);
+        let bridge_for_build = action_bridge.clone();
+        let attached_for_build = Rc::clone(&session_attached);
+        match app::run_play_with_loading(
+            options,
+            window.size,
+            progress,
+            move |prog| {
+                prepare_windowed_play_map(req, Some(&prog)).map_err(|(_, msg)| msg)
+            },
+            move |prepared| {
+                attached_for_build.set(true);
+                Ok(assemble_windowed_play_session(
+                    prepared,
+                    &window_for_build,
+                    None,
+                    stats_for_build,
+                    draw_for_build,
+                    bridge_for_build,
+                ))
+            },
+        ) {
+            Ok(report) => print_run(&report, options),
+            Err(e) => {
+                eprintln!("ow-host: {e}");
+                ExitCode::from(1)
+            }
+        }
+    } else {
+        let prepared = match prepare_windowed_play_map(req, None) {
+            Ok(prepared) => prepared,
+            Err((code, msg)) => {
+                if !msg.is_empty() {
+                    eprintln!("{msg}");
+                }
+                return PlaySessionOutcome::exit(code);
+            }
+        };
+        session_attached.set(true);
+        let (sim, drawer, input) = assemble_windowed_play_session(
+            prepared,
+            &window,
+            script,
+            Rc::clone(&stats),
+            Rc::clone(&draw),
+            action_bridge.clone(),
+        );
+        match app::run_play_with_adapter(options, sim, drawer, input) {
+            Ok(report) => print_run(&report, options),
+            Err(e) => {
+                eprintln!("ow-host: {e}");
+                ExitCode::from(1)
+            }
+        }
+    };
+
+    if !session_attached.get() {
+        return PlaySessionOutcome::exit(code);
     }
 
-    let loaded = match sanctuary::load_for_play_at(&install.cooked, &map, map_file.as_deref()) {
+    let d = draw.borrow();
+    let u = d.draw.upload;
+    println!(
+        "upload in {} ms, {} instanced draws per frame; {} textures, {} failed; {} lighting slots ({} with a lighting \
+         texture that failed), {} per-vertex light bytes",
+        millis(d.draw.upload_time),
+        d.draw.draw_calls,
+        u.textures,
+        u.textures_failed,
+        u.lightings,
+        u.lighting_failed,
+        u.vertex_light_bytes
+    );
+    if let (Some(median), Some(p95), Some(max)) = (d.draw.quantile(0.5), d.draw.quantile(0.95), d.draw.quantile(1.0)) {
+        println!(
+            "frame time over {} intervals (nearest rank): median {} ms, p95 {} ms, max {} ms",
+            d.draw.intervals.len(),
+            millis(median),
+            millis(p95),
+            millis(max)
+        );
+    }
+    if d.first_inventory_open_ms.is_some() || d.inventory_prewarm_done_frame.is_some() {
+        let prewarm_str = d
+            .inventory_prewarm_done_frame
+            .map_or_else(|| "pending".to_string(), |f| format!("done@frame {f}"));
+        let first_open_str = d
+            .first_inventory_open_ms
+            .map_or_else(|| "n/a".to_string(), |ms| format!("{} ms", ow_core::fmt::fmt_f(ms, 2)));
+        let steady_str = if d.inventory_open_intervals.is_empty() {
+            "n/a".to_string()
+        } else {
+            let mut sorted = d.inventory_open_intervals.clone();
+            sorted.sort();
+            let med = sorted[sorted.len() / 2];
+            let p95 = sorted[((sorted.len() * 95) / 100).min(sorted.len() - 1)];
+            let fps = if med.as_secs_f64() > 0.0 {
+                1.0 / med.as_secs_f64()
+            } else {
+                0.0
+            };
+            format!(
+                "median {} ms ({} FPS), p95 {} ms over {} frames",
+                millis(med),
+                ow_core::fmt::fmt_f(fps, 1),
+                millis(p95),
+                sorted.len()
+            )
+        };
+        println!(
+            "inventory perf: prewarm={prewarm_str}, first_open={first_open_str}, steady_open={steady_str}"
+        );
+    }
+    let mut failed = false;
+    for (what, shot) in [("start", &d.start_shot), ("end", &d.end_shot)] {
+        match (shot, &window.screenshot) {
+            (Some(Ok(path)), _) => println!("screenshot {what}: {}", path.display()),
+            (Some(Err(e)), _) => {
+                eprintln!("ow-host: the {what} screenshot failed: {e}");
+                failed = true;
+            }
+            (None, Some(_)) if what == "start" || scripted => {
+                eprintln!("ow-host: no {what} screenshot was taken");
+                failed = true;
+            }
+            _ => {}
+        }
+    }
+    let s = stats.borrow();
+    print!("{}", play::stats_text(&s));
+    // A scripted run passes only when its script ran to the end.
+    if scripted && !s.finished {
+        eprintln!("ow-host: the play script did not finish");
+        failed = true;
+    }
+    let exported_save = action_bridge.take_session_save();
+    let next_transition = action_bridge.take_map_transition();
+    PlaySessionOutcome {
+        exit_code: if failed { ExitCode::from(1) } else { code },
+        exported_save,
+        next_transition,
+    }
+}
+
+/// Runs headless `--play-script` (no window), preserving exact deterministic behaviour.
+#[allow(clippy::too_many_arguments)]
+fn play_single_map_headless(
+    install: &ow_host::Install,
+    map: &str,
+    map_file: Option<&Path>,
+    map_upk_path: Option<&Path>,
+    is_menu_map: bool,
+    front_end: bool,
+    script: Option<ow_host::play::script::PlayScript>,
+    parsed_weapon_spec: Option<&ow_items::data::WeaponSpec>,
+    roll_guns: &[String],
+    on_world: bool,
+    ui_movies: Vec<ow_ui::movie::MovieDescriptor>,
+) -> PlaySessionOutcome {
+    use ow_host::movement::sanctuary;
+    use ow_host::play::ui_layer::HeadlessUiHost;
+    use ow_host::play::world_sync::{GameplayBuilder, GameplayStep, GameplayWorldLink, build_installed_gameplay};
+    use ow_host::play;
+
+    let Some(script) = script else {
+        return PlaySessionOutcome::exit(ExitCode::from(2));
+    };
+    let loaded = match sanctuary::load_for_play_at(&install.cooked, map, map_file) {
         Ok(loaded) => loaded,
         Err(e) => {
             eprintln!("ow-host: loading {map}: {e}");
@@ -1724,14 +2011,8 @@ fn play_single_map(
         }
     };
     print!("{}", loaded.text);
-    if fast_menu_mode {
-        println!(
-            "front-end (UNIFIED-BOOT): fast Menumap startup active (skipping gameplay-only arms, weapons, loot/vendors, doors, gameplay SWFs, and challenges)"
-        );
-    }
     let menu_stage = if is_menu_map || front_end {
         let map_pkg = map_upk_path
-            .as_deref()
             .and_then(|path| ow_package::package::Package::load(path).ok());
         let stage = map_pkg
             .as_deref()
@@ -1822,47 +2103,13 @@ fn play_single_map(
         }
     };
     print!("{spawn_text}");
-    // The held weapon / Maya's 4-slot rolled loadout (lanes H4-WEAPON, G3, G4).
-    let mut pre_loot_weapon_pool: Option<Vec<ow_host::loadout::LoadoutSlot>> = None;
-    let mut pre_backpack_weapon_pool: Option<Vec<ow_host::loadout::LoadoutSlot>> = None;
-    let mut pre_starter_gear: Option<(ow_host::inventory::RolledStarterGear, Vec<String>)> = None;
-    let (play_loadout, gun, weapon_override, loadout_used_dlc_scope) = if let Some(p1_rx) = startup_workers.phase1_rx.take() {
-        let phase1 = match p1_rx.recv() {
-            Ok(Ok(p1)) => *p1,
-            Ok(Err(err_msg)) => {
-                eprintln!("{err_msg}");
-                return PlaySessionOutcome::exit(ExitCode::from(1));
-            }
-            Err(_) => {
-                eprintln!("ow-host: loadout worker exited unexpectedly");
-                return PlaySessionOutcome::exit(ExitCode::from(1));
-            }
-        };
-        for line in &phase1.log_lines {
-            println!("{line}");
-        }
-        pre_loot_weapon_pool = Some(phase1.loot_weapon_pool);
-        pre_backpack_weapon_pool = Some(phase1.backpack_weapon_pool);
-        pre_starter_gear = Some((phase1.rolled_gear, phase1.gear_notes));
-        (
-            phase1.play_loadout,
-            phase1.gun,
-            phase1.weapon_override,
-            phase1.loadout_used_dlc_scope,
-        )
-    } else if fast_menu_mode {
-        (
-            None,
-            ow_host::weapon::Gun::new(Err(ow_host::weapon::equipped_weapon())),
-            false,
-            false,
-        )
-    } else if !roll_guns.is_empty() {
+
+    let (play_loadout, gun, weapon_override) = if !roll_guns.is_empty() {
         let roll_started = Instant::now();
-        let mut slots: Vec<ow_host::loadout::LoadoutSlot> = Vec::with_capacity(ow_host::loadout::MAX_LOADOUT_SLOTS);
-        // Deterministic ordering: --weapon FILE occupies slot 0 when combined with --roll-gun.
+        let mut slots: Vec<ow_host::loadout::LoadoutSlot> =
+            Vec::with_capacity(ow_host::loadout::MAX_LOADOUT_SLOTS);
         let mut weapon_override_applied = false;
-        if let Some(spec) = parsed_weapon_spec.as_ref() {
+        if let Some(spec) = parsed_weapon_spec {
             let mut single_cfg = ow_host::loadout::LoadoutConfig::default();
             single_cfg.max_slots = 1;
             let (override_lo, notes) = ow_host::loadout::roll_starter_loadout_with_report(
@@ -1965,6 +2212,510 @@ fn play_single_map(
             &mut rolled_loadout,
             &install.cooked,
             profile_scope,
+            if weapon_override_applied { parsed_weapon_spec } else { None },
+        );
+        println!(
+            "loadout (--roll-gun): assembled {} weapon slot(s) in {} ms (scope {:?}, level {})",
+            rolled_loadout.len(),
+            millis(roll_started.elapsed()),
+            profile_scope,
+            ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
+        );
+        for line in format_loadout_slot_lines(&rolled_loadout) {
+            println!("{line}");
+        }
+        let initial_gun = rolled_loadout
+            .active_slot()
+            .map(|s| s.gun.clone())
+            .unwrap_or_else(|| ow_host::weapon::Gun::new(Err(ow_host::weapon::equipped_weapon())));
+        (Some(rolled_loadout), initial_gun, true)
+    } else {
+        let weapon_override = parsed_weapon_spec.is_some();
+        let stats = match parsed_weapon_spec {
+            Some(spec) => {
+                let started = Instant::now();
+                match ow_host::weapon::evaluate(&install.cooked, spec) {
+                    Ok(mut stats) => {
+                        stats.firing_profile =
+                            play::extract_weapon_spec_firing_profile(&install.cooked, spec, &stats);
+                        println!(
+                            "weapon {} (level {}, {}): damage {}, fire interval {} s, projectiles {}, range {}; {} (evaluated in {} ms)",
+                            spec.definition,
+                            spec.level,
+                            play::fire_kind_label(stats.firing_profile.fire_kind),
+                            ow_core::fmt::fmt_f(stats.damage, 2),
+                            ow_core::fmt::fmt_f(stats.fire_interval, 4),
+                            stats.projectiles.map_or_else(|| "unresolved".to_string(), |p| ow_core::fmt::fmt_f(p, 0)),
+                            stats.range.map_or_else(|| "none".to_string(), |r| format!("{} uu", ow_core::fmt::fmt_f(r, 0))),
+                            stats.notifications_text(),
+                            millis(started.elapsed())
+                        );
+                        Ok(stats)
+                    }
+                    Err(e) => {
+                        eprintln!("ow-host: the weapon {}: {e}", spec.definition);
+                        return PlaySessionOutcome::exit(ExitCode::from(1));
+                    }
+                }
+            }
+            None => {
+                let not_yet = ow_host::weapon::equipped_weapon();
+                println!("weapon: {not_yet}");
+                Err(not_yet)
+            }
+        };
+        (None, ow_host::weapon::Gun::new(stats), weapon_override)
+    };
+
+    let mut labels: Vec<String> = loaded.collision.source_labels(&loaded.scene);
+    let sanctuary::Loaded { scene, mut defs, mut space, mut collision, .. } = loaded;
+    if let Ok(Some(pillar)) = ow_host::sanctuary_pillar::load_if_sanctuary(&scene, &mut defs, &mut space) {
+        let pillar_source = u32::try_from(labels.len()).unwrap_or(u32::MAX);
+        let pillar_brushes = pillar.collision_brushes(pillar_source);
+        let brush_count = pillar_brushes.len();
+        labels.push(ow_host::sanctuary_pillar::PILLAR_COMPONENT_PATH.to_string());
+        let mut all_brushes = collision.world.brushes().to_vec();
+        all_brushes.extend(pillar_brushes);
+        collision.world = ow_host::movement::collide::CollisionWorld::new(all_brushes);
+        let (verts, tris, texs) = pillar.counts();
+        println!(
+            "central pillar: {} verts, {} tris, {} baked textures, {} collision brushes, world Z [{}..{}]",
+            verts,
+            tris,
+            texs,
+            brush_count,
+            ow_core::fmt::fmt_f(f64::from(pillar.world_aabb.min[2]), 1),
+            ow_core::fmt::fmt_f(f64::from(pillar.world_aabb.max[2]), 1),
+        );
+    }
+    if let Ok(ft) = ow_host::fast_travel_station::FastTravelStationsState::load_from_scene(
+        &scene,
+        &mut defs,
+        &mut space,
+    ) {
+        let (st_count, verts, tris, texs) = ft.counts();
+        let exit_count: usize = ft.stations().iter().map(|s| s.exit_points.len()).sum();
+        let mut ft_brush_count = 0usize;
+        if st_count > 0 {
+            let ft_source = u32::try_from(labels.len()).unwrap_or(u32::MAX);
+            let ft_brushes = ft.collision_brushes(ft_source);
+            ft_brush_count = ft_brushes.len();
+            if ft_brush_count > 0 {
+                labels.push(ow_host::fast_travel_station::FAST_TRAVEL_MESH_PATH.to_string());
+                let mut all_brushes = collision.world.brushes().to_vec();
+                all_brushes.extend(ft_brushes);
+                collision.world = ow_host::movement::collide::CollisionWorld::new(all_brushes);
+            }
+        }
+        println!(
+            "fast travel stations: {st_count} station(s), {verts} verts, {tris} tris, {texs} texture(s), {exit_count} exit point(s), {ft_brush_count} collision brush(es)",
+        );
+    }
+
+    let gameplay = if on_world {
+        let (nav_map, nav_problems) = ow_host::nav::NavMap::from_scene(&scene, &defs);
+        if !nav_problems.is_empty() {
+            println!("navmesh: {} meshes loaded, {} read problems", nav_map.meshes().len(), nav_problems.len());
+        }
+        let (cooked, name) = (install.cooked.clone(), map.to_string());
+        let world_collision = collision.world.clone();
+        let world_gun = gun.clone();
+        let headless_movies = ui_movies.clone();
+        let build: GameplayBuilder = Box::new(move || {
+            let (gw, summary) = build_installed_gameplay(
+                cooked,
+                name,
+                world_collision,
+                nav_map,
+                world_gun,
+                weapon_override,
+                headless_movies,
+            )?;
+            Ok((gw.with_fov_deg(play::DEFAULT_FOV_DEG), summary))
+        });
+        match GameplayWorldLink::spawn(build) {
+            Ok((link, summary)) => {
+                print!("{}", summary.text());
+                Some(Box::new(link) as Box<dyn GameplayStep>)
+            }
+            Err(e) => {
+                eprintln!("ow-host: loading {map} as a world: {e}");
+                return PlaySessionOutcome::exit(ExitCode::from(1));
+            }
+        }
+    } else {
+        eprintln!("world: not loaded (--no-world): the play mode runs on the scene alone");
+        None
+    };
+
+    let standalone_ui = if !on_world && !ui_movies.is_empty() {
+        let mut host = HeadlessUiHost::new();
+        for desc in &ui_movies {
+            if let Err(e) = host.load_movie(desc) {
+                eprintln!("ow-host: loading headless UI movie {}: {e}", desc.path);
+                return PlaySessionOutcome::exit(ExitCode::from(1));
+            }
+        }
+        Some(host)
+    } else {
+        None
+    };
+    let started = Instant::now();
+    match play::run_headless_gameplay_with_loadout(
+        collision.world,
+        mover,
+        script,
+        &play::HEADLESS_FRAMES,
+        gun,
+        play_loadout,
+        labels,
+        gameplay,
+        standalone_ui,
+    ) {
+        Ok(stats) => {
+            print!("{}", play::stats_text(&stats));
+            println!("headless play in {} ms", millis(started.elapsed()));
+            let code = if stats.finished { ExitCode::SUCCESS } else { ExitCode::from(1) };
+            PlaySessionOutcome::exit(code)
+        }
+        Err(e) => {
+            eprintln!("ow-host: {e}");
+            PlaySessionOutcome::exit(ExitCode::from(1))
+        }
+    }
+}
+
+/// Prepares all heavy CPU map/asset/world/UI data for windowed `--play` and returns a `Send + 'static`
+/// [`PreparedWindowedPlayMap`]. Runs on the background loader thread for interactive runs (reporting
+/// live stage progress to the animated loading screen) and synchronously on the main thread for
+/// scripted / `--screenshot` runs.
+fn prepare_windowed_play_map(
+    req: WindowedPlayLoadReq,
+    progress: Option<&LoadingProgress>,
+) -> Result<Box<PreparedWindowedPlayMap>, (ExitCode, String)> {
+    use ow_host::movement::sanctuary;
+    use ow_host::play::world_sync::{GameplayBuilder, GameplayWorldLink, build_installed_gameplay};
+    use ow_host::play;
+
+    let WindowedPlayLoadReq {
+        install,
+        map,
+        map_file,
+        map_upk_path,
+        is_menu_map,
+        fast_menu_mode,
+        is_sanctuary_map,
+        roll_guns,
+        parsed_weapon_spec,
+        on_world,
+        ui_movies,
+        window,
+        save_slot,
+        front_end,
+        carryover_save,
+        scripted,
+    } = req;
+
+    update_loading_stage(progress, 0.05, "Loading level geometry...");
+    if loading_cancelled(progress) {
+        return Err((ExitCode::SUCCESS, String::new()));
+    }
+
+    // For windowed gameplay (`!fast_menu_mode`), launch independent startup workers concurrently with the scene load
+    // (lane PERF-FAST-LOAD-RAM, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+    let use_parallel_startup = !fast_menu_mode;
+    let mut startup_workers = StartupWorkersGuard::default();
+    if use_parallel_startup {
+        let want_bl2_ui = !window.no_ui && ui_movies.is_empty();
+        let (ui_root, ui_cooked, ui_map, ui_map_upk) = (
+            install.root.clone(),
+            install.cooked.clone(),
+            map.clone(),
+            map_upk_path.clone(),
+        );
+        startup_workers.ui_meta_handle = Some(std::thread::spawn(move || {
+            preload_ui_and_meta(
+                &ui_root,
+                &ui_cooked,
+                &ui_map,
+                ui_map_upk.as_deref(),
+                want_bl2_ui,
+                is_sanctuary_map,
+            )
+        }));
+        let (p1_tx, p1_rx) = std::sync::mpsc::channel();
+        let (p2_tx, p2_rx) = std::sync::mpsc::channel();
+        startup_workers.phase1_rx = Some(p1_rx);
+        startup_workers.phase2_tx = Some(p2_tx);
+        let (wv_root, wv_cooked, wv_map, wv_roll_guns, wv_spec) = (
+            install.root.clone(),
+            install.cooked.clone(),
+            map.clone(),
+            roll_guns.clone(),
+            parsed_weapon_spec.clone(),
+        );
+        startup_workers.weapon_vendor_handle = Some(std::thread::spawn(move || {
+            run_weapon_and_vendor_worker(
+                wv_root,
+                wv_cooked,
+                wv_map,
+                is_menu_map,
+                wv_roll_guns,
+                wv_spec,
+                p1_tx,
+                p2_rx,
+            )
+        }));
+    }
+
+    let loaded = match sanctuary::load_for_play_at(&install.cooked, &map, map_file.as_deref()) {
+        Ok(loaded) => loaded,
+        Err(e) => {
+            return Err((ExitCode::from(1), format!("ow-host: loading {map}: {e}")));
+        }
+    };
+    if loading_cancelled(progress) {
+        return Err((ExitCode::SUCCESS, String::new()));
+    }
+    print!("{}", loaded.text);
+    if fast_menu_mode {
+        println!(
+            "front-end (UNIFIED-BOOT): fast Menumap startup active (skipping gameplay-only arms, weapons, loot/vendors, doors, gameplay SWFs, and challenges)"
+        );
+    }
+    update_loading_stage(progress, 0.22, "Rolling weapons & loot...");
+    let menu_stage = if is_menu_map || front_end {
+        let map_pkg = map_upk_path
+            .as_deref()
+            .and_then(|path| ow_package::package::Package::load(path).ok());
+        let stage = map_pkg
+            .as_deref()
+            .and_then(ow_host::pause_movie::extract_menu_stage_from_package);
+        drop(map_pkg);
+        stage
+    } else {
+        None
+    };
+    if let Some(ref stage) = menu_stage {
+        println!(
+            "front-end stage (WE-INT): {} camera={} ({} stand-in(s), primary={})",
+            map,
+            stage.camera.name,
+            stage.stand_ins.len(),
+            stage.primary_stand_in.name,
+        );
+    }
+    let mut spawn_text = String::new();
+    let mover = if is_menu_map {
+        match (
+            sanctuary::spawn(&loaded.scene, &loaded.collision.world, &mut spawn_text),
+            menu_stage.as_ref(),
+        ) {
+            (Ok(mover), Some(stage)) => {
+                let podium = stage.primary_podium_feet_location();
+                let dx = mover.location[0] - podium[0];
+                let dy = mover.location[1] - podium[1];
+                let dz = mover.location[2] - podium[2];
+                let dist_sq = dx * dx + dy * dy + dz * dz;
+                if !dist_sq.is_finite() || dist_sq > 1000.0 * 1000.0 {
+                    let mut view = stage.primary_stand_in.rotation;
+                    view.pitch = 0;
+                    view.roll = 0;
+                    let mut m = ow_host::movement::mover::Mover::spawn(
+                        ow_host::movement::mover::MovementParams::maya(),
+                        podium,
+                        view,
+                    );
+                    let _ = m.lift_out_of_solid(&loaded.collision.world);
+                    spawn_text = format!(
+                        "spawn: Menumap primary stand-in {} at ({}, {}, {}) yaw {}\n",
+                        stage.primary_stand_in.name,
+                        ow_core::fmt::fmt_f(podium[0], 1),
+                        ow_core::fmt::fmt_f(podium[1], 1),
+                        ow_core::fmt::fmt_f(podium[2], 1),
+                        view.yaw,
+                    );
+                    m
+                } else {
+                    mover
+                }
+            }
+            (Err(_), Some(stage)) => {
+                let podium = stage.primary_podium_feet_location();
+                let mut view = stage.primary_stand_in.rotation;
+                view.pitch = 0;
+                view.roll = 0;
+                let mut m = ow_host::movement::mover::Mover::spawn(
+                    ow_host::movement::mover::MovementParams::maya(),
+                    podium,
+                    view,
+                );
+                let _ = m.lift_out_of_solid(&loaded.collision.world);
+                spawn_text = format!(
+                    "spawn: Menumap primary stand-in {} at ({}, {}, {}) yaw {} (no PlayerStart)\n",
+                    stage.primary_stand_in.name,
+                    ow_core::fmt::fmt_f(podium[0], 1),
+                    ow_core::fmt::fmt_f(podium[1], 1),
+                    ow_core::fmt::fmt_f(podium[2], 1),
+                    view.yaw,
+                );
+                m
+            }
+            (Ok(mover), None) => mover,
+            (Err(e), None) => {
+                return Err((ExitCode::from(1), format!("ow-host: {e}")));
+            }
+        }
+    } else {
+        match sanctuary::spawn(&loaded.scene, &loaded.collision.world, &mut spawn_text) {
+            Ok(mover) => mover,
+            Err(e) => {
+                return Err((ExitCode::from(1), format!("ow-host: {e}")));
+            }
+        }
+    };
+    print!("{spawn_text}");
+    // The held weapon / Maya's 4-slot rolled loadout (lanes H4-WEAPON, G3, G4).
+    let mut pre_loot_weapon_pool: Option<Vec<ow_host::loadout::LoadoutSlot>> = None;
+    let mut pre_backpack_weapon_pool: Option<Vec<ow_host::loadout::LoadoutSlot>> = None;
+    let mut pre_starter_gear: Option<(ow_host::inventory::RolledStarterGear, Vec<String>)> = None;
+    let (play_loadout, gun, weapon_override, loadout_used_dlc_scope) = if let Some(p1_rx) = startup_workers.phase1_rx.take() {
+        let phase1 = match p1_rx.recv() {
+            Ok(Ok(p1)) => *p1,
+            Ok(Err(err_msg)) => {
+                return Err((ExitCode::from(1), err_msg));
+            }
+            Err(_) => {
+                return Err((
+                    ExitCode::from(1),
+                    "ow-host: loadout worker exited unexpectedly".to_string(),
+                ));
+            }
+        };
+        for line in &phase1.log_lines {
+            println!("{line}");
+        }
+        pre_loot_weapon_pool = Some(phase1.loot_weapon_pool);
+        pre_backpack_weapon_pool = Some(phase1.backpack_weapon_pool);
+        pre_starter_gear = Some((phase1.rolled_gear, phase1.gear_notes));
+        (
+            phase1.play_loadout,
+            phase1.gun,
+            phase1.weapon_override,
+            phase1.loadout_used_dlc_scope,
+        )
+    } else if fast_menu_mode {
+        (
+            None,
+            ow_host::weapon::Gun::new(Err(ow_host::weapon::equipped_weapon())),
+            false,
+            false,
+        )
+    } else if !roll_guns.is_empty() {
+        let roll_started = Instant::now();
+        let mut slots: Vec<ow_host::loadout::LoadoutSlot> = Vec::with_capacity(ow_host::loadout::MAX_LOADOUT_SLOTS);
+        // Deterministic ordering: --weapon FILE occupies slot 0 when combined with --roll-gun.
+        let mut weapon_override_applied = false;
+        if let Some(spec) = parsed_weapon_spec.as_ref() {
+            let mut single_cfg = ow_host::loadout::LoadoutConfig::default();
+            single_cfg.max_slots = 1;
+            let (override_lo, notes) = ow_host::loadout::roll_starter_loadout_with_report(
+                &install.cooked,
+                &single_cfg,
+                Some(spec),
+            );
+            let override_failed = notes.iter().any(|n| n.contains("weapon override"));
+            let matched_slot = if override_failed {
+                None
+            } else {
+                override_lo.slots.into_iter().next().filter(|first| {
+                    first
+                        .weapon_type_path
+                        .as_deref()
+                        .is_some_and(|wt| wt.eq_ignore_ascii_case(&spec.definition))
+                })
+            };
+            if let Some(first) = matched_slot {
+                slots.push(first);
+                weapon_override_applied = true;
+            } else {
+                match ow_host::weapon::evaluate(&install.cooked, spec) {
+                    Ok(stats) => {
+                        let fam = ow_host::loadout::WeaponFamily::infer_from_path(&spec.definition);
+                        let mfr = spec.manufacturer.clone().unwrap_or_else(|| "Unknown".to_string());
+                        let mut slot = ow_host::loadout::LoadoutSlot::new(
+                            spec.definition.clone(),
+                            mfr,
+                            fam,
+                            "Common",
+                            u32::try_from(spec.level.clamp(1, 80)).unwrap_or(1),
+                            stats,
+                            ow_host::loadout::GestaltParts::default(),
+                        );
+                        slot.balance_path = spec.balance.clone();
+                        slot.weapon_type_path = Some(spec.definition.clone());
+                        slots.push(slot);
+                        weapon_override_applied = true;
+                    }
+                    Err(e) => {
+                        return Err((ExitCode::from(1), format!("ow-host: the weapon {}: {e}", spec.definition)));
+                    }
+                }
+            }
+        }
+        let mut used_dlc_scope = false;
+        for (idx, query) in roll_guns.iter().enumerate() {
+            if slots.len() >= ow_host::loadout::MAX_LOADOUT_SLOTS {
+                println!(
+                    "loadout: ignoring extra --roll-gun {query:?} ({}-slot cap reached)",
+                    ow_host::loadout::MAX_LOADOUT_SLOTS
+                );
+                break;
+            }
+            let seed = ow_host::loadout::DEFAULT_LOADOUT_SEED
+                ^ ((idx as u64).wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            let rolled_slot = match ow_host::loadout::roll_weapon_balance(
+                &install.cooked,
+                ow_host::loadout::WeaponRegistryScope::BaseStartupOnly,
+                query,
+                ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
+                seed,
+            ) {
+                Ok(slot) => slot,
+                Err(base_err)
+                    if base_err.contains("no weapon balance matched")
+                        || base_err.contains("no weapon balances discovered") =>
+                {
+                    used_dlc_scope = true;
+                    match ow_host::loadout::roll_weapon_balance(
+                        &install.cooked,
+                        ow_host::loadout::WeaponRegistryScope::BaseAndDlc,
+                        query,
+                        ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
+                        seed,
+                    ) {
+                        Ok(slot) => slot,
+                        Err(e) => {
+                            return Err((ExitCode::from(1), format!("ow-host: --roll-gun {query:?}: {e}")));
+                        }
+                    }
+                }
+                Err(base_err) => {
+                    return Err((ExitCode::from(1), format!("ow-host: --roll-gun {query:?}: {base_err}")));
+                }
+            };
+            slots.push(rolled_slot);
+        }
+        let mut rolled_loadout = ow_host::loadout::PlayLoadout::new(slots);
+        let profile_scope = if used_dlc_scope {
+            ow_host::loadout::WeaponRegistryScope::BaseAndDlc
+        } else {
+            ow_host::loadout::WeaponRegistryScope::BaseStartupOnly
+        };
+        play::populate_loadout_firing_profiles(
+            &mut rolled_loadout,
+            &install.cooked,
+            profile_scope,
             if weapon_override_applied { parsed_weapon_spec.as_ref() } else { None },
         );
         println!(
@@ -2006,8 +2757,7 @@ fn play_single_map(
                         Ok(stats)
                     }
                     Err(e) => {
-                        eprintln!("ow-host: the weapon {}: {e}", spec.definition);
-                        return PlaySessionOutcome::exit(ExitCode::from(1));
+                        return Err((ExitCode::from(1), format!("ow-host: the weapon {}: {e}", spec.definition)));
                     }
                 }
             }
@@ -2119,7 +2869,7 @@ fn play_single_map(
     }
 
     // The map as a Wave-2 GameplayWorld (lane H-PLAY-SYNC), on its own thread, in Off: the slice gate counts only there.
-    let skip_menu_world = fast_menu_mode && window.as_ref().is_some_and(|w| w.world_pawns.is_empty());
+    let skip_menu_world = fast_menu_mode && window.world_pawns.is_empty();
     let mut gameplay = if on_world && !skip_menu_world {
         let (nav_map, nav_problems) = ow_host::nav::NavMap::from_scene(&scene, &defs);
         if !nav_problems.is_empty() {
@@ -2128,8 +2878,7 @@ fn play_single_map(
         let (cooked, name) = (install.cooked.clone(), map.clone());
         let world_collision = collision.world.clone();
         let world_gun = gun.clone();
-        let headless_movies = if window.is_none() { ui_movies.clone() } else { Vec::new() };
-        let gameplay_fov_deg = window.as_ref().map_or(play::DEFAULT_FOV_DEG, |w| w.fov_deg);
+        let gameplay_fov_deg = window.fov_deg;
         let build: GameplayBuilder = Box::new(move || {
             let (gw, summary) = build_installed_gameplay(
                 cooked,
@@ -2138,12 +2887,12 @@ fn play_single_map(
                 nav_map,
                 world_gun,
                 weapon_override,
-                headless_movies,
+                Vec::new(),
             )?;
             Ok((gw.with_fov_deg(gameplay_fov_deg), summary))
         });
         if use_parallel_startup {
-            // Overlap 5s GameplayWorld bring-up with materials/lights/arms/3D weapons/DrawPlan on the main thread!
+            // Overlap 5s GameplayWorld bring-up with materials/lights/arms/3D weapons/DrawPlan on the loader thread!
             startup_workers.async_world_handle = Some(std::thread::spawn(move || GameplayWorldLink::spawn(build)));
             None
         } else {
@@ -2151,18 +2900,13 @@ fn play_single_map(
                 Ok((link, summary)) => {
                     print!("{}", summary.text());
                     let pawns = summary.pawns.clone();
-                    Some((Box::new(link) as Box<dyn GameplayStep>, pawns))
+                    Some((link, pawns))
                 }
                 Err(e) => {
-                    if window.is_some() {
-                        eprintln!(
-                            "world: bring-up stopped ({e}); continuing windowed --play on scene collision + loadout runtime (UNVERIFIED fallback)"
-                        );
-                        None
-                    } else {
-                        eprintln!("ow-host: loading {map} as a world: {e}");
-                        return PlaySessionOutcome::exit(ExitCode::from(1));
-                    }
+                    eprintln!(
+                        "world: bring-up stopped ({e}); continuing windowed --play on scene collision + loadout runtime (UNVERIFIED fallback)"
+                    );
+                    None
                 }
             }
         }
@@ -2173,45 +2917,11 @@ fn play_single_map(
         eprintln!("world: not loaded (--no-world): the play mode runs on the scene alone");
         None
     };
-    let Some(window) = window else {
-        let Some(script) = script else { return PlaySessionOutcome::exit(ExitCode::from(2)) };
-        let standalone_ui = if !on_world && !ui_movies.is_empty() {
-            let mut host = HeadlessUiHost::new();
-            for desc in &ui_movies {
-                if let Err(e) = host.load_movie(desc) {
-                    eprintln!("ow-host: loading headless UI movie {}: {e}", desc.path);
-                    return PlaySessionOutcome::exit(ExitCode::from(1));
-                }
-            }
-            Some(host)
-        } else {
-            None
-        };
-        let started = Instant::now();
-        return match play::run_headless_gameplay_with_loadout(
-            collision.world,
-            mover,
-            script,
-            &play::HEADLESS_FRAMES,
-            gun,
-            play_loadout,
-            labels,
-            gameplay.map(|(link, _)| link),
-            standalone_ui,
-        ) {
-            Ok(stats) => {
-                print!("{}", play::stats_text(&stats));
-                println!("headless play in {} ms", millis(started.elapsed()));
-                let code = if stats.finished { ExitCode::SUCCESS } else { ExitCode::from(1) };
-                PlaySessionOutcome::exit(code)
-            }
-            Err(e) => {
-                eprintln!("ow-host: {e}");
-                PlaySessionOutcome::exit(ExitCode::from(1))
-            }
-        };
-    };
-    let scripted = script.is_some();
+
+    if loading_cancelled(progress) {
+        return Err((ExitCode::SUCCESS, String::new()));
+    }
+    update_loading_stage(progress, 0.35, "Building lighting & materials...");
     // Drawn with the materials, lights, terrain, and BSP as `scene_window` draws them (lanes H8/V4/F1); drawing never feeds the simulation.
     let excluded_levels = sanctuary::landed_excluded_levels(&map);
     let read_started = Instant::now();
@@ -2294,8 +3004,7 @@ fn play_single_map(
                 Some(ow_host::anim::arms::ArmsLayer::new(arms).with_materials(arm_mats))
             }
             Err(e) => {
-                eprintln!("ow-host: loading the arms from {}: {e}", dir.display());
-                return PlaySessionOutcome::exit(ExitCode::from(1));
+                return Err((ExitCode::from(1), format!("ow-host: loading the arms from {}: {e}", dir.display())));
             }
         },
         None if fast_menu_mode => None,
@@ -2330,14 +3039,18 @@ fn play_single_map(
             }
         }
     };
+    if loading_cancelled(progress) {
+        return Err((ExitCode::SUCCESS, String::new()));
+    }
+    update_loading_stage(progress, 0.52, "Preparing world, weapons & UI...");
     // Assemble 3D Gestalt weapons for Maya's rolled loadout (lane G4 / A1).
     // Default `--play` (Startup-only, no DLC weapons) stays on Sanctuary's `install.cooked` `DefStore` so
     // startup time never regresses; when DLC weapons are present (or a slot with a skin material resolves to
     // 0 diffuse textures on `install.cooked`), lazily open a dedicated `content_root` `DefStore` +
     // `SceneAssets(install.cooked)` context (matching `inventory_thumbs.rs`).
     let has_dlc_roots = !ow_core::install::dlc_content_roots(&install.cooked).is_empty();
-    let dlc_weapon_ctx: Rc<RefCell<Option<Box<DlcWeaponContext>>>> = Rc::new(RefCell::new(None));
-    let dlc_weapon_failed: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
+    let mut dlc_weapon_ctx: Option<Box<DlcWeaponContext>> = None;
+    let mut dlc_weapon_failed = false;
     let weapon_visuals = play_loadout.as_ref().map(|loadout| {
         let weap_started = Instant::now();
         let (visuals, reports) = if loadout_used_dlc_scope && has_dlc_roots {
@@ -2350,12 +3063,12 @@ fn play_single_map(
                         &ctx.scene,
                         &mut ctx.library,
                     );
-                    *dlc_weapon_ctx.borrow_mut() = Some(ctx);
+                    dlc_weapon_ctx = Some(ctx);
                     res
                 }
                 Err(e) => {
                     println!("weapons (DLC DefStore fallback unavailable): {e}");
-                    *dlc_weapon_failed.borrow_mut() = true;
+                    dlc_weapon_failed = true;
                     ow_host::viewmodel::load_loadout_visuals(
                         loadout,
                         &mut defs,
@@ -2390,12 +3103,12 @@ fn play_single_map(
                             &ctx.scene,
                             &mut ctx.library,
                         );
-                        *dlc_weapon_ctx.borrow_mut() = Some(ctx);
+                        dlc_weapon_ctx = Some(ctx);
                         res
                     }
                     Err(e) => {
                         println!("weapons (DLC DefStore fallback unavailable): {e}");
-                        *dlc_weapon_failed.borrow_mut() = true;
+                        dlc_weapon_failed = true;
                         (base_visuals, base_reports)
                     }
                 }
@@ -2439,7 +3152,7 @@ fn play_single_map(
             Ok(Ok((link, summary))) => {
                 print!("{}", summary.text());
                 let pawns = summary.pawns.clone();
-                Some((Box::new(link) as Box<dyn GameplayStep>, pawns))
+                Some((link, pawns))
             }
             Ok(Err(e)) => {
                 eprintln!(
@@ -2482,18 +3195,18 @@ fn play_single_map(
         let mut loaded = world_drawn;
         for arg in &window.pawns {
             let Some(kind) = ow_host::anim::pawns::kind(&arg.kind) else {
-                eprintln!("ow-host: --pawn {}: not a known pawn (bullymong, maya)", arg.kind);
-                return PlaySessionOutcome::exit(ExitCode::from(2));
+                return Err((ExitCode::from(2), format!("ow-host: --pawn {}: not a known pawn (bullymong, maya)", arg.kind)));
             };
             let Some(actor) = ow_host::anim::pawns::actor_placement(arg.location, arg.yaw_degrees) else {
-                eprintln!("ow-host: --pawn {}: the placement is not finite", arg.kind);
-                return PlaySessionOutcome::exit(ExitCode::from(2));
+                return Err((ExitCode::from(2), format!("ow-host: --pawn {}: the placement is not finite", arg.kind)));
             };
             match ow_host::anim::pawns::load(&mut defs, &mut space, kind, std::slice::from_ref(&arg.dir), actor) {
                 Ok(pawn) => loaded.push(pawn),
                 Err(e) => {
-                    eprintln!("ow-host: loading pawn {} from {}: {e}", arg.kind, arg.dir.display());
-                    return PlaySessionOutcome::exit(ExitCode::from(1));
+                    return Err((
+                        ExitCode::from(1),
+                        format!("ow-host: loading pawn {} from {}: {e}", arg.kind, arg.dir.display()),
+                    ));
                 }
             }
         }
@@ -2503,14 +3216,13 @@ fn play_single_map(
         }
         Some(layer)
     };
-    // Release the map's `ObjectSpace` immediately when `--world-pawns` is unused (normal play case);
-    // runtime weapon/gear rebuilds use a dedicated lazy `RuntimeWeaponGearContext`.
-    let spawner_space = if window.world_pawns.is_empty() {
-        drop(space);
-        None
-    } else {
-        Some(Rc::new(RefCell::new(space)))
-    };
+    // Release the map's `ObjectSpace` immediately on the loader thread; any `--world-pawns` runtime
+    // spawner starts with a clean `ObjectSpace` on the main thread alongside the shared `PackageStore`.
+    drop(space);
+    if loading_cancelled(progress) {
+        return Err((ExitCode::SUCCESS, String::new()));
+    }
+    update_loading_stage(progress, 0.65, "Preparing world, weapons & UI...");
     let doors = if fast_menu_mode {
         ow_host::doors::DoorsState::empty()
     } else {
@@ -2652,8 +3364,454 @@ fn play_single_map(
         play::MAX_STEPS_PER_FRAME
     );
     let wd2_level_names: Vec<String> = scene.levels.iter().map(|l| l.name.clone()).collect();
+    let mut pre_ui_meta = startup_workers.ui_meta_handle.take().and_then(|h| h.join().ok());
+    let fast_menu_pause_bundle = if !window.no_ui && ui_movies.is_empty() && fast_menu_mode {
+        let pause_started = Instant::now();
+        Some(
+            ow_assets::swf_movie::prepare_pause_menu_swf_bundle(&install.root)
+                .map(|bundle| (bundle, pause_started.elapsed()))
+                .map_err(|e| e.to_string()),
+        )
+    } else {
+        None
+    };
+    let pre_ui_swfs = pre_ui_meta.as_mut().and_then(|m| m.ui_swfs.take());
+    if loading_cancelled(progress) {
+        return Err((ExitCode::SUCCESS, String::new()));
+    }
+    update_loading_stage(progress, 0.80, "Finalizing world & inventory...");
+    let inventory_state = if fast_menu_mode {
+        ow_host::inventory::InventoryState::with_starter_items(
+            ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
+            Vec::new(),
+        )
+    } else {
+        let rolled_pool = pre_backpack_weapon_pool.take().unwrap_or_else(|| {
+            let backpack_seed = ow_host::loadout::DEFAULT_LOADOUT_SEED ^ 0x4241_434B_5041_434B;
+            ow_host::loadout::roll_weapon_pool(
+                &install.cooked,
+                backpack_seed,
+                ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
+                6,
+                &[],
+            )
+        });
+        let mut starter_backpack_weapons = Vec::with_capacity(3);
+        for wanted in [
+            ow_host::loadout::WeaponFamily::SniperRifle,
+            ow_host::loadout::WeaponFamily::Launcher,
+            ow_host::loadout::WeaponFamily::Pistol,
+        ] {
+            if let Some(slot) = rolled_pool.iter().find(|s| s.weapon_type == wanted) {
+                starter_backpack_weapons.push(slot.clone());
+            }
+        }
+        drop(rolled_pool);
+        let (rolled_gear, gear_notes) = pre_starter_gear.take().unwrap_or_else(|| {
+            ow_host::gear_visuals::roll_starter_gear_loadout(
+                &install.cooked,
+                ow_host::gear_visuals::DEFAULT_GEAR_SEED,
+                ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
+            )
+        });
+        let gear_equipped_count = rolled_gear.equipped.len();
+        let gear_backup_count = rolled_gear.backpack.len();
+        let mut inventory_state = ow_host::inventory::InventoryState::with_starter_items(
+            ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
+            starter_backpack_weapons,
+        );
+        inventory_state.apply_rolled_gear(rolled_gear);
+        println!(
+            "starter gear (BaseStartupOnly): {gear_equipped_count} equipped, {gear_backup_count} backup ({} fallback notes)",
+            gear_notes.len(),
+        );
+        println!(
+            "inventory: {} equipped, {}/{} backpack ({} eridium)",
+            play_loadout.as_ref().map_or(0, ow_host::loadout::PlayLoadout::len),
+            inventory_state.used(),
+            inventory_state.capacity(),
+            ow_host::inventory::DEFAULT_STARTING_ERIDIUM,
+        );
+        inventory_state
+    };
+    let spawn_location = mover.location;
+    let spawn_rotation = mover.view;
+    let sanctuary_slice_wiring = if is_sanctuary_map {
+        let extracted_mission = match pre_ui_meta.as_mut().and_then(|m| m.sanctuary_mission_def.take()) {
+            Some(Ok(def)) => def,
+            Some(Err(e)) => {
+                println!(
+                    "sanctuary slice: Fire Mission extraction unavailable ({e}); using neutral fallback labels"
+                );
+                None
+            }
+            None => match ow_assets::mission_log::extract_mission_definition(
+                &install.cooked,
+                ow_host::sanctuary_slice::SANCTUARY_FIRE_MISSION_PATH,
+            ) {
+                Ok(def) => def,
+                Err(e) => {
+                    println!(
+                        "sanctuary slice: Fire Mission extraction unavailable ({e}); using neutral fallback labels"
+                    );
+                    None
+                }
+            },
+        };
+        let marcus_pawn_loc = gameplay.as_ref().and_then(|(_, pawns)| {
+            pawns.iter().find_map(|p| {
+                let is_marcus = p.path.to_ascii_lowercase().contains("marcus")
+                    || p.archetype
+                        .as_deref()
+                        .is_some_and(|a| a.to_ascii_lowercase().contains("marcus"));
+                if is_marcus && p.location.iter().all(|c| c.is_finite()) {
+                    Some([
+                        f64::from(p.location[0]),
+                        f64::from(p.location[1]),
+                        f64::from(p.location[2]),
+                    ])
+                } else {
+                    None
+                }
+            })
+        });
+        let weapons_vendor_loc = vendors_state.machines().iter().find_map(|m| {
+            if m.kind == ow_mission::vendors::ShopKind::Weapons
+                && m.location.iter().all(|c| c.is_finite())
+            {
+                // Offset beside Marcus Munitions so Marcus's aim prompt stays distinct from the shop terminal (UNVERIFIED).
+                Some([
+                    f64::from(m.location[0]) + 120.0,
+                    f64::from(m.location[1]),
+                    f64::from(m.location[2]),
+                ])
+            } else {
+                None
+            }
+        });
+        let (marcus_loc, marcus_source) = if let Some(loc) = marcus_pawn_loc {
+            (loc, "Marcus NPC pawn")
+        } else if let Some(loc) = weapons_vendor_loc {
+            (loc, "Weapons vending machine")
+        } else {
+            (
+                [spawn_location[0] + 220.0, spawn_location[1], spawn_location[2]],
+                "spawn fallback",
+            )
+        };
+        // Host stand-in firing range zone beside Marcus's shop (UNVERIFIED).
+        let range_center = [marcus_loc[0] + 380.0, marcus_loc[1] - 160.0, marcus_loc[2]];
+        let mission = ow_host::sanctuary_slice::SanctuaryFireMissionState::new(
+            extracted_mission,
+            marcus_loc,
+            range_center,
+            ow_host::sanctuary_slice::DEFAULT_RANGE_RADIUS_UU,
+        );
+        let mut down_runtime = ow_host::down::HostPlayDownRuntime::new(ow_host::down::HostPlayDownConfig {
+            respawn_station_location: spawn_location,
+            respawn_station_rotation: spawn_rotation,
+            ..ow_host::down::HostPlayDownConfig::bl2_live_timings()
+        });
+        let respawn_loc = pre_ui_meta
+            .as_mut()
+            .and_then(|m| m.respawn_loc.take())
+            .unwrap_or_else(|| ow_host::down::HostPlayDownRuntime::load_respawn_localization(&install.root));
+        let loc_from_game = respawn_loc.from_game_install;
+        down_runtime.set_respawn_localization(respawn_loc);
+        let respawn_mode_desc = match window.respawn_speed_mode {
+            ow_host::down::RespawnSpeedMode::FastWarp => "FastWarp 2.4s / 0.55s (UNVERIFIED QOL)",
+            ow_host::down::RespawnSpeedMode::ClassicBl2 => "Classic BL2 12.3s / 1.8s",
+            _ => "Classic BL2",
+        };
+        println!(
+            "sanctuary slice: Fire Mission {:?} (extracted={}) wired at {} + New-U respawn at spawn ({respawn_mode_desc}, localization_from_game={})",
+            mission.mission_title(),
+            mission.definition().is_some(),
+            marcus_source,
+            loc_from_game,
+        );
+        Some((mission, down_runtime))
+    } else {
+        None
+    };
+    let (extracted_challenges, travel_destinations) = if fast_menu_mode {
+        (Vec::new(), Vec::new())
+    } else if let Some(meta) = pre_ui_meta.take() {
+        let meta = *meta;
+        let ch = match meta.challenges {
+            Ok(defs) => {
+                println!(
+                    "challenges: extracted {} ChallengeDefinition entries from Startup.upk",
+                    defs.len()
+                );
+                defs
+            }
+            Err(e) => {
+                println!(
+                    "challenges: Startup.upk challenge extraction unavailable ({e}); using empty fallback"
+                );
+                Vec::new()
+            }
+        };
+        let td = meta.travel_destinations;
+        println!(
+            "fast travel: discovered {} installed destination(s) for {map}",
+            td.len()
+        );
+        (ch, td)
+    } else {
+        let ch = match ow_assets::challenges::extract_challenges_from_cooked(&install.cooked) {
+            Ok(defs) => {
+                println!(
+                    "challenges: extracted {} ChallengeDefinition entries from Startup.upk",
+                    defs.len()
+                );
+                defs
+            }
+            Err(e) => {
+                println!(
+                    "challenges: Startup.upk challenge extraction unavailable ({e}); using empty fallback"
+                );
+                Vec::new()
+            }
+        };
+        let mut td =
+            ow_host::fast_travel_station::discover_installed_travel_destinations_sorted(&install.cooked);
+        let current_map_stem = map
+            .strip_suffix("_P")
+            .or_else(|| map.strip_suffix("_p"))
+            .unwrap_or(&map);
+        for dest in &mut td {
+            let pkg_stem = dest
+                .map_package_name
+                .strip_suffix("_P")
+                .or_else(|| dest.map_package_name.strip_suffix("_p"))
+                .unwrap_or(&dest.map_package_name);
+            dest.is_current_map = dest.map_package_name.eq_ignore_ascii_case(&map)
+                || pkg_stem.eq_ignore_ascii_case(current_map_stem)
+                || dest.station_id.eq_ignore_ascii_case(current_map_stem);
+        }
+        println!(
+            "fast travel: discovered {} installed destination(s) for {map}",
+            td.len()
+        );
+        (ch, td)
+    };
+    let saved_summary = carryover_save.as_ref().map(|s| {
+        format!(
+            "LV {} {} - {}",
+            s.character.level,
+            if s.character.character_name.is_empty() {
+                "Maya"
+            } else {
+                s.character.character_name.as_str()
+            },
+            if s.world.last_map_name.is_empty() {
+                map.as_str()
+            } else {
+                s.world.last_map_name.as_str()
+            }
+        )
+    });
+    let (loot_containers, wd2_extracted_count) = if is_menu_map {
+        (ow_host::interact::LootContainerRegistry::new(), 0)
+    } else {
+        let placements = pre_wd2_placements.unwrap_or_else(|| {
+            let mut pkg_paths: Vec<PathBuf> = Vec::new();
+            if let Some(ref p) = map_upk_path {
+                pkg_paths.push(p.clone());
+            }
+            for level_name in &wd2_level_names {
+                let level_name = level_name.trim();
+                if level_name.is_empty() {
+                    continue;
+                }
+                if let Ok(Some(resolved)) =
+                    ow_core::install::resolve(&install.cooked, &format!("{level_name}.upk"))
+                    && !pkg_paths.iter().any(|existing| existing == &resolved)
+                {
+                    pkg_paths.push(resolved);
+                }
+            }
+            ow_host::interact::extract_map_loot_containers_from_packages(
+                &install.cooked,
+                &pkg_paths,
+            )
+        });
+        let mut regs = if !placements.is_empty() {
+            ow_host::interact::LootContainerRegistry::from_placements(placements)
+        } else {
+            let map_pkg = map_upk_path
+                .as_deref()
+                .and_then(|path| ow_package::package::Package::load(path).ok());
+            let r = map_pkg
+                .as_deref()
+                .map(ow_host::interact::LootContainerRegistry::extract_from_package)
+                .unwrap_or_default();
+            drop(map_pkg);
+            r
+        };
+        let extracted_count = regs.len();
+        if regs.is_empty() {
+            let spawn_pos_f32 = [
+                spawn_location[0] as f32,
+                spawn_location[1] as f32,
+                spawn_location[2] as f32,
+            ];
+            let spawn_yaw_rad =
+                (f64::from(spawn_rotation.yaw) * std::f64::consts::TAU / 65536.0) as f32;
+            regs = regs.with_fallback_sanctuary_and_map_containers(
+                &map,
+                spawn_pos_f32,
+                spawn_yaw_rad,
+            );
+        }
+        (regs, extracted_count)
+    };
+    println!(
+        "loot containers (WD2): {} container(s) ready for {map} (extracted={wd2_extracted_count})",
+        loot_containers.len(),
+    );
+
+    // Move warm `PackageStore` handles (`Arc<Package>` refs) across the thread boundary while
+    // dropping `!Send` `DefStore` instances right here on the loader thread.
+    let package_store = defs.packages().preview_clone();
+    drop(defs);
+    let dlc_packages = dlc_weapon_ctx
+        .take()
+        .map(|ctx| ctx.defs.packages().preview_clone());
+    drop(pre_ui_meta);
+    drop(startup_workers);
+    drop(wd2_level_names);
+
+    update_loading_stage(progress, 0.90, "Uploading to GPU...");
+    Ok(Box::new(PreparedWindowedPlayMap {
+        install,
+        map,
+        fast_menu_mode,
+        front_end,
+        save_slot,
+        carryover_save,
+        saved_summary,
+        menu_stage,
+        mover,
+        collision_world: collision.world,
+        labels,
+        play_loadout,
+        gun,
+        fast_travel_stations,
+        gameplay_link: gameplay.map(|(link, _)| link),
+        package_store,
+        scene,
+        library,
+        lighting,
+        post_process,
+        post_process_lut,
+        baked,
+        terrain_meshes: terrains.meshes,
+        bsp_batches: bsp.batches,
+        bsp_materials,
+        dynamic_lights,
+        arms,
+        has_dlc_roots,
+        dlc_packages,
+        dlc_weapon_failed,
+        weapon_visuals,
+        pawns,
+        doors,
+        ambient_vfx,
+        loot_state,
+        vendors_state,
+        plan,
+        pillar_textures,
+        ft_textures,
+        ui_movies,
+        pre_ui_swfs,
+        fast_menu_pause_bundle,
+        inventory_state,
+        sanctuary_slice_wiring,
+        extracted_challenges,
+        travel_destinations,
+        loot_containers,
+        scripted,
+    }))
+}
+
+/// Main-thread `< 5 ms` handoff converting a `Send` [`PreparedWindowedPlayMap`] into the live
+/// `(PlayWorld, PlayDrawer, InputCollector)` session, constructing `!Send` `Rc` texture/weapon
+/// closures, Ruffle UI layer queues, and live audio output stream on the event-loop thread.
+fn assemble_windowed_play_session(
+    prepared: Box<PreparedWindowedPlayMap>,
+    window: &PlayWindow,
+    script: Option<ow_host::play::script::PlayScript>,
+    stats: Rc<RefCell<ow_host::play::PlayStats>>,
+    draw: Rc<RefCell<ow_host::play::PlayDrawReport>>,
+    action_bridge: ow_host::play::ActionBridge,
+) -> (
+    ow_host::play::PlayWorld,
+    ow_host::play::PlayDrawer,
+    ow_host::play::InputCollector,
+) {
+    use ow_host::play::ui_layer::WindowedUiLayer;
+    use ow_host::play::world_sync::GameplayStep;
+    use ow_host::play::{InputCollector, PlayDrawer, PlayWorld};
+
+    let PreparedWindowedPlayMap {
+        install,
+        map,
+        fast_menu_mode,
+        front_end,
+        save_slot,
+        carryover_save,
+        saved_summary,
+        menu_stage,
+        mover,
+        collision_world,
+        labels,
+        play_loadout,
+        gun,
+        fast_travel_stations,
+        gameplay_link,
+        package_store,
+        scene,
+        library,
+        lighting,
+        post_process,
+        post_process_lut,
+        baked,
+        terrain_meshes,
+        bsp_batches,
+        bsp_materials,
+        dynamic_lights,
+        arms,
+        has_dlc_roots,
+        dlc_packages,
+        dlc_weapon_failed,
+        weapon_visuals,
+        pawns,
+        doors,
+        ambient_vfx,
+        loot_state,
+        vendors_state,
+        plan,
+        pillar_textures,
+        ft_textures,
+        ui_movies,
+        pre_ui_swfs,
+        fast_menu_pause_bundle,
+        inventory_state,
+        sanctuary_slice_wiring,
+        extracted_challenges,
+        travel_destinations,
+        loot_containers,
+        scripted,
+    } = *prepared;
+
+    let defs = DefStore::new(package_store, IdentityPolicy::FirstInScanOrder, ParityMode::Off);
     let defs_cell = Rc::new(RefCell::new(defs));
     let spawner_defs = (!window.world_pawns.is_empty()).then(|| Rc::clone(&defs_cell));
+    let spawner_space = (!window.world_pawns.is_empty())
+        .then(|| Rc::new(RefCell::new(ow_object::heap::ObjectSpace::new())));
     let scene_rc = Rc::new(scene);
     let library_rc = Rc::new(library);
     let baked_rc = Rc::new(baked);
@@ -2676,10 +3834,10 @@ fn play_single_map(
             texture_or_lighting(&tex_defs.borrow(), &tex_scene, &tex_lib, &tex_baked, path)
         })
     };
-    // Move the final stack handles into `gpu_source` so `play_single_map` retains zero references to
-    // the map's `DefStore`, `Scene`, `MaterialLibrary`, `SceneLighting`, or baked pillar/FT textures:
-    // once `PlayDrawer::attach` finishes GPU upload and drops `textures` + `gpu_textures`, all decoded
-    // map UPK buffers are freed immediately before the first gameplay frame.
+    // Move the final stack handles into `gpu_source` so nothing outside `PlayDrawer` retains
+    // references to the map's `DefStore`, `Scene`, `MaterialLibrary`, `SceneLighting`, or baked
+    // pillar/FT textures: once `PlayDrawer::attach` finishes GPU upload and drops `textures` +
+    // `gpu_textures`, all decoded map UPK buffers are freed immediately before gameplay frame 1.
     let gpu_source = Box::new(move |path: &str| {
         if let Some(tex) = pillar_rc.get(path) {
             return Ok(ow_assets::texture::GpuTexture::Rgba(tex.clone()));
@@ -2689,8 +3847,7 @@ fn play_single_map(
         }
         texture_or_lighting_for_gpu(&defs_cell.borrow(), &scene_rc, &library_rc, &baked_rc, path)
     });
-    let stats = Rc::new(RefCell::new(PlayStats::default()));
-    let draw = Rc::new(RefCell::new(PlayDrawReport::default()));
+
     let end_shot = window.screenshot.as_ref().map(|p| {
         let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         p.with_file_name(format!("{stem}_end.png"))
@@ -2707,8 +3864,8 @@ fn play_single_map(
     .with_post_process(post_process, post_process_lut)
     .with_gpu_textures(gpu_source)
     .with_dynamic_lights(dynamic_lights)
-    .with_terrain(terrains.meshes)
-    .with_bsp(bsp.batches, bsp_materials)
+    .with_terrain(terrain_meshes)
+    .with_bsp(bsp_batches, bsp_materials)
     .with_arms(arms)
     .with_weapons(weapon_visuals)
     .with_pawns(pawns)
@@ -2720,6 +3877,11 @@ fn play_single_map(
     if let Some(loadout) = play_loadout.as_ref() {
         drawer = drawer.with_prewarm_loadout_slots(loadout.slots.clone());
     }
+
+    let dlc_weapon_ctx: Rc<RefCell<Option<Box<DlcWeaponContext>>>> = Rc::new(RefCell::new(
+        dlc_packages.map(|pkgs| DlcWeaponContext::from_packages(&install.cooked, pkgs)),
+    ));
+    let dlc_weapon_failed: Rc<RefCell<bool>> = Rc::new(RefCell::new(dlc_weapon_failed));
     let runtime_wg_ctx: Rc<RefCell<Option<Box<RuntimeWeaponGearContext>>>> = Rc::new(RefCell::new(None));
     let runtime_wg_failed: Rc<RefCell<bool>> = Rc::new(RefCell::new(false));
     {
@@ -2729,8 +3891,6 @@ fn play_single_map(
         let wb_dlc_ctx = Rc::clone(&dlc_weapon_ctx);
         let wb_dlc_failed = Rc::clone(&dlc_weapon_failed);
         drawer = drawer.with_weapon_builder(Box::new(move |slot_idx, slot| {
-            // If `DlcWeaponContext` is already open (e.g. from `--roll-gun` or a prior DLC weapon),
-            // assemble against it directly so multi-section DLC weapons never pay a redundant base decode.
             if wb_dlc_ctx.borrow().is_some()
                 && let Some(visual) = try_assemble_dlc_weapon_slot(
                     &wb_cooked,
@@ -2853,6 +4013,8 @@ fn play_single_map(
     }
     drop(runtime_wg_ctx);
     drop(runtime_wg_failed);
+    drop(dlc_weapon_ctx);
+    drop(dlc_weapon_failed);
     if let (Some(spawner_defs), Some(spawner_space)) = (spawner_defs, spawner_space) {
         let roots = window.world_pawns.clone();
         drawer = drawer.with_pawn_spawner(Box::new(move |snap, placement| {
@@ -2871,39 +4033,40 @@ fn play_single_map(
             )
         }));
     }
-    let mut pre_ui_meta = startup_workers.ui_meta_handle.take().and_then(|h| h.join().ok());
+
     if window.no_ui {
         println!("hud: Ruffle UI disabled (--no-ui); using legacy overlay");
     } else if !ui_movies.is_empty() {
         drawer = drawer.with_ui(WindowedUiLayer::with_movies(ui_movies));
     } else if fast_menu_mode {
-        let pause_started = Instant::now();
-        match ow_assets::swf_movie::prepare_pause_menu_swf_bundle(&install.root) {
-            Ok(pause_bundle) => {
-                println!(
-                    "pause ui (fast front-end): queued native BL2 TitleMenusClik ({} movies, {} virtual SWF assets, {} KiB in {} ms)",
-                    pause_bundle.movies.len(),
-                    pause_bundle.virtual_assets.len(),
-                    pause_bundle.pause_swf.len() / 1024,
-                    millis(pause_started.elapsed()),
-                );
-                let mut layer = WindowedUiLayer::new();
-                layer.queue_bl2_pause_movie(
-                    ow_ui::movie::MovieDescriptor::new(
-                        "UI_FrontEnd_TitleMenusClik/TitleMenusClik.swf",
-                        pause_bundle.pause_swf,
-                    ),
-                    pause_bundle.virtual_assets,
-                );
-                drawer = drawer.with_ui(layer.with_cooked_dir(install.cooked.clone()));
-            }
-            Err(e) => {
-                println!(
-                    "pause ui (fast front-end): native BL2 TitleMenusClik unavailable ({e}); using fallback overlay"
-                );
+        if let Some(pause_res) = fast_menu_pause_bundle {
+            match pause_res {
+                Ok((pause_bundle, elapsed)) => {
+                    println!(
+                        "pause ui (fast front-end): queued native BL2 TitleMenusClik ({} movies, {} virtual SWF assets, {} KiB in {} ms)",
+                        pause_bundle.movies.len(),
+                        pause_bundle.virtual_assets.len(),
+                        pause_bundle.pause_swf.len() / 1024,
+                        millis(elapsed),
+                    );
+                    let mut layer = WindowedUiLayer::new();
+                    layer.queue_bl2_pause_movie(
+                        ow_ui::movie::MovieDescriptor::new(
+                            "UI_FrontEnd_TitleMenusClik/TitleMenusClik.swf",
+                            pause_bundle.pause_swf,
+                        ),
+                        pause_bundle.virtual_assets,
+                    );
+                    drawer = drawer.with_ui(layer.with_cooked_dir(install.cooked.clone()));
+                }
+                Err(e) => {
+                    println!(
+                        "pause ui (fast front-end): native BL2 TitleMenusClik unavailable ({e}); using fallback overlay"
+                    );
+                }
             }
         }
-    } else if let Some(pre) = pre_ui_meta.as_mut().and_then(|m| m.ui_swfs.take()) {
+    } else if let Some(pre) = pre_ui_swfs {
         let mut ui_layer = match pre.hud {
             (Ok(bundle), elapsed) => {
                 println!(
@@ -3132,258 +4295,8 @@ fn play_single_map(
                 );
             }
         }
-    } else {
-        let hud_started = Instant::now();
-        let loc_dir = install
-            .cooked
-            .parent()
-            .and_then(|parent| ow_core::install::resolve(parent, "Localization/INT").ok().flatten())
-            .filter(|dir| dir.is_dir());
-        let mut ui_layer = match ow_assets::swf_movie::convert_hud_bundle(&install.cooked, loc_dir.as_deref()) {
-            Ok(bundle) => {
-                println!(
-                    "hud: loaded native BL2 UI_HUD.HUD ({} movies, {} virtual SWF assets, {} KiB in {} ms)",
-                    bundle.reports.len(),
-                    bundle.virtual_assets.len(),
-                    bundle.hud_swf.len() / 1024,
-                    millis(hud_started.elapsed()),
-                );
-                Some(WindowedUiLayer::with_bl2_hud(bundle))
-            }
-            Err(e) => {
-                println!(
-                    "hud: native BL2 UI_HUD.HUD unavailable ({e}); falling back to legacy overlay"
-                );
-                None
-            }
-        };
-        let inv_started = Instant::now();
-        match ow_assets::swf_movie::convert_status_menu_bundle_with_loc(&install.cooked, loc_dir.as_deref()) {
-            Ok(inv_bundle) => {
-                println!(
-                    "inventory ui: loaded native BL2 UI_StatusMenu.StatusMenu ({} movies, {} virtual SWF assets, {} KiB in {} ms)",
-                    inv_bundle.movies.len(),
-                    inv_bundle.virtual_assets.len(),
-                    inv_bundle.status_menu_swf.len() / 1024,
-                    millis(inv_started.elapsed()),
-                );
-                let status_swf_bytes = inv_bundle.status_menu_swf.clone();
-                let status_virtual_assets = inv_bundle.virtual_assets.clone();
-                let mut skills_virtual_assets = status_virtual_assets.clone();
-                let mut layer = match ui_layer {
-                    Some(layer) => layer.with_bl2_inventory(inv_bundle),
-                    None => WindowedUiLayer::new().with_bl2_inventory(inv_bundle),
-                };
-                let skills_started = Instant::now();
-                match ow_assets::skill_tree::extract_siren_skill_tree_bundle(
-                    &install.cooked,
-                    loc_dir.as_deref(),
-                ) {
-                    Ok(skill_bundle) => {
-                        let branch_count = skill_bundle.branches.len();
-                        let skill_count: usize = skill_bundle
-                            .branches
-                            .iter()
-                            .flat_map(|b| &b.tiers)
-                            .map(|t| t.skills.len())
-                            .sum();
-                        let asset_count = skill_bundle.virtual_assets.len();
-                        skills_virtual_assets.extend(skill_bundle.virtual_assets.clone());
-                        *layer.skill_tree_mut() =
-                            ow_host::inventory_movie::MayaSkillTreeState::from_skill_tree_bundle(
-                                &skill_bundle,
-                                ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
-                            );
-                        layer = layer.with_bl2_skills_movie(
-                            ow_ui::movie::MovieDescriptor::new(
-                                "UI_StatusMenu/StatusMenu.swf",
-                                status_swf_bytes.clone(),
-                            ),
-                            skills_virtual_assets,
-                            skill_bundle,
-                        );
-                        println!(
-                            "skills ui: extracted native Siren skill tree ({branch_count} branches, {skill_count} skills, {asset_count} virtual SWF assets in {} ms)",
-                            millis(skills_started.elapsed()),
-                        );
-                    }
-                    Err(e) => {
-                        println!(
-                            "skills ui: native Siren skill tree unavailable ({e}); using fallback projection"
-                        );
-                    }
-                }
-                let map_started = Instant::now();
-                match ow_assets::tactical_map::extract_tactical_map_bundle(&install.cooked, &map) {
-                    Ok(map_bundle) => {
-                        let lm_count = map_bundle.landmarks.len();
-                        let blob_count = map_bundle.fog_blobs.len();
-                        let asset_count = map_bundle.virtual_assets.len();
-                        let mut map_virtual_assets = status_virtual_assets.clone();
-                        map_virtual_assets.extend(map_bundle.virtual_assets.clone());
-                        layer = layer.with_bl2_map_movie(
-                            ow_ui::movie::MovieDescriptor::new(
-                                "UI_StatusMenu/StatusMenu.swf",
-                                status_swf_bytes.clone(),
-                            ),
-                            map_virtual_assets,
-                            &map_bundle,
-                        );
-                        println!(
-                            "map ui: extracted native tactical map ({lm_count} landmarks, {blob_count} fog blobs, {asset_count} virtual SWF assets in {} ms)",
-                            millis(map_started.elapsed()),
-                        );
-                    }
-                    Err(e) => {
-                        println!(
-                            "map ui: native tactical map unavailable ({e}); using fallback projection"
-                        );
-                    }
-                }
-                let missions_started = Instant::now();
-                match ow_assets::mission_log::extract_mission_log_bundle(
-                    &install.cooked,
-                    loc_dir.as_deref(),
-                ) {
-                    Ok(mission_bundle) => {
-                        let entries = mission_bundle.list.entries;
-                        layer = layer.with_bl2_missions_movie(
-                            ow_ui::movie::MovieDescriptor::new(
-                                "UI_StatusMenu/StatusMenu.swf",
-                                status_swf_bytes.clone(),
-                            ),
-                            status_virtual_assets.clone(),
-                            mission_bundle,
-                        );
-                        println!(
-                            "missions ui: extracted native Mission Log presentation ({entries} visible rows in {} ms)",
-                            millis(missions_started.elapsed()),
-                        );
-                    }
-                    Err(e) => {
-                        println!(
-                            "missions ui: native Mission Log unavailable ({e}); using fallback projection"
-                        );
-                    }
-                }
-                layer = layer.with_bl2_challenges_movie(
-                    ow_ui::movie::MovieDescriptor::new(
-                        "UI_StatusMenu/StatusMenu.swf",
-                        status_swf_bytes,
-                    ),
-                    status_virtual_assets,
-                );
-                ui_layer = Some(layer);
-            }
-            Err(e) => {
-                println!(
-                    "inventory ui: native BL2 UI_StatusMenu.StatusMenu unavailable ({e}); using ECHO overlay"
-                );
-            }
-        }
-        let map_upk = map_file.clone().or_else(|| {
-            ow_core::install::resolve(&install.cooked, &format!("{map}.upk"))
-                .ok()
-                .flatten()
-        });
-        let vendor_started = Instant::now();
-        match ow_assets::swf_movie::prepare_vending_machine_swf_bundle(
-            &install.root,
-            map_upk.as_deref(),
-        ) {
-            Ok(vendor_bundle) => {
-                println!(
-                    "vendor ui: queued native BL2 UI_VendingMachine ({} movies, {} virtual SWF assets, {} KiB in {} ms)",
-                    vendor_bundle.movies.len(),
-                    vendor_bundle.virtual_assets.len(),
-                    vendor_bundle.vending_swf.len() / 1024,
-                    millis(vendor_started.elapsed()),
-                );
-                let mut layer = ui_layer.unwrap_or_else(WindowedUiLayer::new);
-                layer.queue_bl2_vendor_movie(
-                    ow_ui::movie::MovieDescriptor::new(
-                        "UI_VendingMachine/VendingMachineInterface.swf",
-                        vendor_bundle.vending_swf,
-                    ),
-                    vendor_bundle.virtual_assets,
-                );
-                ui_layer = Some(layer);
-            }
-            Err(e) => {
-                println!(
-                    "vendor ui: native BL2 UI_VendingMachine unavailable ({e}); using fallback overlay"
-                );
-            }
-        }
-        let pause_started = Instant::now();
-        match ow_assets::swf_movie::prepare_pause_menu_swf_bundle(&install.root) {
-            Ok(pause_bundle) => {
-                println!(
-                    "pause ui: queued native BL2 TitleMenusClik ({} movies, {} virtual SWF assets, {} KiB in {} ms)",
-                    pause_bundle.movies.len(),
-                    pause_bundle.virtual_assets.len(),
-                    pause_bundle.pause_swf.len() / 1024,
-                    millis(pause_started.elapsed()),
-                );
-                let mut layer = ui_layer.unwrap_or_else(WindowedUiLayer::new);
-                layer.queue_bl2_pause_movie(
-                    ow_ui::movie::MovieDescriptor::new(
-                        "UI_FrontEnd_TitleMenusClik/TitleMenusClik.swf",
-                        pause_bundle.pause_swf,
-                    ),
-                    pause_bundle.virtual_assets,
-                );
-                ui_layer = Some(layer);
-            }
-            Err(e) => {
-                println!(
-                    "pause ui: native BL2 TitleMenusClik unavailable ({e}); using fallback overlay"
-                );
-            }
-        }
-        if let Some(map_upk_path) = map_upk.as_deref() {
-            let ft_started = Instant::now();
-            match ow_assets::swf_movie::prepare_fast_travel_swf_bundle(&install.root, map_upk_path) {
-                Ok(ft_bundle) => {
-                    println!(
-                        "fast travel ui: queued native BL2 UI_FastTravelStation ({} virtual SWF assets, {} KiB in {} ms)",
-                        ft_bundle.virtual_assets.len(),
-                        ft_bundle.fast_travel_swf.len() / 1024,
-                        millis(ft_started.elapsed()),
-                    );
-                    let layer = ui_layer
-                        .unwrap_or_else(WindowedUiLayer::new)
-                        .with_bl2_fast_travel(ft_bundle);
-                    ui_layer = Some(layer);
-                }
-                Err(e) => {
-                    println!(
-                        "fast travel ui: native BL2 UI_FastTravelStation unavailable ({e}); using fallback"
-                    );
-                }
-            }
-        }
-        if let Some(layer) = ui_layer {
-            drawer = drawer.with_ui(layer.with_cooked_dir(install.cooked.clone()));
-        }
-        let scope_started = Instant::now();
-        match ow_assets::swf_movie::prepare_scope_swf_bundle(&install.root) {
-            Ok(scope_bundle) => {
-                println!(
-                    "scope ui: queued native BL2 UI_Scopes.Scopes ({} virtual SWF assets, {} KiB in {} ms)",
-                    scope_bundle.virtual_assets.len(),
-                    scope_bundle.scope_swf.len() / 1024,
-                    millis(scope_started.elapsed()),
-                );
-                drawer = drawer.with_scope_swf_bundle(scope_bundle);
-            }
-            Err(e) => {
-                println!(
-                    "scope ui: native BL2 UI_Scopes.Scopes unavailable ({e}); using procedural scope fallback"
-                );
-            }
-        }
     }
+
     let audio = if scripted {
         ow_host::audio::cues::PlayAudioBridge::new_headless(Some(&install.cooked), 48_000, &map)
     } else {
@@ -3403,303 +4316,11 @@ fn play_single_map(
         audio_stats.prewarmed_clips,
         if audio_stats.ambience_active { "on" } else { "off" },
     );
-    let action_bridge = ActionBridge::default();
     drawer = drawer
         .with_audio(audio)
         .with_action_bridge(action_bridge.clone());
-    let inventory_state = if fast_menu_mode {
-        ow_host::inventory::InventoryState::with_starter_items(
-            ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
-            Vec::new(),
-        )
-    } else {
-        let rolled_pool = pre_backpack_weapon_pool.take().unwrap_or_else(|| {
-            let backpack_seed = ow_host::loadout::DEFAULT_LOADOUT_SEED ^ 0x4241_434B_5041_434B;
-            ow_host::loadout::roll_weapon_pool(
-                &install.cooked,
-                backpack_seed,
-                ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
-                6,
-                &[],
-            )
-        });
-        let mut starter_backpack_weapons = Vec::with_capacity(3);
-        for wanted in [
-            ow_host::loadout::WeaponFamily::SniperRifle,
-            ow_host::loadout::WeaponFamily::Launcher,
-            ow_host::loadout::WeaponFamily::Pistol,
-        ] {
-            if let Some(slot) = rolled_pool.iter().find(|s| s.weapon_type == wanted) {
-                starter_backpack_weapons.push(slot.clone());
-            }
-        }
-        drop(rolled_pool);
-        let (rolled_gear, gear_notes) = pre_starter_gear.take().unwrap_or_else(|| {
-            ow_host::gear_visuals::roll_starter_gear_loadout(
-                &install.cooked,
-                ow_host::gear_visuals::DEFAULT_GEAR_SEED,
-                ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
-            )
-        });
-        let gear_equipped_count = rolled_gear.equipped.len();
-        let gear_backup_count = rolled_gear.backpack.len();
-        let mut inventory_state = ow_host::inventory::InventoryState::with_starter_items(
-            ow_host::loadout::DEFAULT_LOADOUT_LEVEL,
-            starter_backpack_weapons,
-        );
-        inventory_state.apply_rolled_gear(rolled_gear);
-        println!(
-            "starter gear (BaseStartupOnly): {gear_equipped_count} equipped, {gear_backup_count} backup ({} fallback notes)",
-            gear_notes.len(),
-        );
-        println!(
-            "inventory: {} equipped, {}/{} backpack ({} eridium)",
-            play_loadout.as_ref().map_or(0, ow_host::loadout::PlayLoadout::len),
-            inventory_state.used(),
-            inventory_state.capacity(),
-            ow_host::inventory::DEFAULT_STARTING_ERIDIUM,
-        );
-        inventory_state
-    };
-    let spawn_location = mover.location;
-    let spawn_rotation = mover.view;
-    let sanctuary_slice_wiring = if is_sanctuary_map {
-        let extracted_mission = match pre_ui_meta.as_mut().and_then(|m| m.sanctuary_mission_def.take()) {
-            Some(Ok(def)) => def,
-            Some(Err(e)) => {
-                println!(
-                    "sanctuary slice: Fire Mission extraction unavailable ({e}); using neutral fallback labels"
-                );
-                None
-            }
-            None => match ow_assets::mission_log::extract_mission_definition(
-                &install.cooked,
-                ow_host::sanctuary_slice::SANCTUARY_FIRE_MISSION_PATH,
-            ) {
-                Ok(def) => def,
-                Err(e) => {
-                    println!(
-                        "sanctuary slice: Fire Mission extraction unavailable ({e}); using neutral fallback labels"
-                    );
-                    None
-                }
-            },
-        };
-        let marcus_pawn_loc = gameplay.as_ref().and_then(|(_, pawns)| {
-            pawns.iter().find_map(|p| {
-                let is_marcus = p.path.to_ascii_lowercase().contains("marcus")
-                    || p.archetype
-                        .as_deref()
-                        .is_some_and(|a| a.to_ascii_lowercase().contains("marcus"));
-                if is_marcus && p.location.iter().all(|c| c.is_finite()) {
-                    Some([
-                        f64::from(p.location[0]),
-                        f64::from(p.location[1]),
-                        f64::from(p.location[2]),
-                    ])
-                } else {
-                    None
-                }
-            })
-        });
-        let weapons_vendor_loc = vendors_state.machines().iter().find_map(|m| {
-            if m.kind == ow_mission::vendors::ShopKind::Weapons
-                && m.location.iter().all(|c| c.is_finite())
-            {
-                // Offset beside Marcus Munitions so Marcus's aim prompt stays distinct from the shop terminal (UNVERIFIED).
-                Some([
-                    f64::from(m.location[0]) + 120.0,
-                    f64::from(m.location[1]),
-                    f64::from(m.location[2]),
-                ])
-            } else {
-                None
-            }
-        });
-        let (marcus_loc, marcus_source) = if let Some(loc) = marcus_pawn_loc {
-            (loc, "Marcus NPC pawn")
-        } else if let Some(loc) = weapons_vendor_loc {
-            (loc, "Weapons vending machine")
-        } else {
-            (
-                [spawn_location[0] + 220.0, spawn_location[1], spawn_location[2]],
-                "spawn fallback",
-            )
-        };
-        // Host stand-in firing range zone beside Marcus's shop (UNVERIFIED).
-        let range_center = [marcus_loc[0] + 380.0, marcus_loc[1] - 160.0, marcus_loc[2]];
-        let mission = ow_host::sanctuary_slice::SanctuaryFireMissionState::new(
-            extracted_mission,
-            marcus_loc,
-            range_center,
-            ow_host::sanctuary_slice::DEFAULT_RANGE_RADIUS_UU,
-        );
-        let mut down_runtime = ow_host::down::HostPlayDownRuntime::new(ow_host::down::HostPlayDownConfig {
-            respawn_station_location: spawn_location,
-            respawn_station_rotation: spawn_rotation,
-            ..ow_host::down::HostPlayDownConfig::bl2_live_timings()
-        });
-        let respawn_loc = pre_ui_meta
-            .as_mut()
-            .and_then(|m| m.respawn_loc.take())
-            .unwrap_or_else(|| ow_host::down::HostPlayDownRuntime::load_respawn_localization(&install.root));
-        let loc_from_game = respawn_loc.from_game_install;
-        down_runtime.set_respawn_localization(respawn_loc);
-        let respawn_mode_desc = match window.respawn_speed_mode {
-            ow_host::down::RespawnSpeedMode::FastWarp => "FastWarp 2.4s / 0.55s (UNVERIFIED QOL)",
-            ow_host::down::RespawnSpeedMode::ClassicBl2 => "Classic BL2 12.3s / 1.8s",
-            _ => "Classic BL2",
-        };
-        println!(
-            "sanctuary slice: Fire Mission {:?} (extracted={}) wired at {} + New-U respawn at spawn ({respawn_mode_desc}, localization_from_game={})",
-            mission.mission_title(),
-            mission.definition().is_some(),
-            marcus_source,
-            loc_from_game,
-        );
-        Some((mission, down_runtime))
-    } else {
-        None
-    };
-    let (extracted_challenges, travel_destinations) = if fast_menu_mode {
-        (Vec::new(), Vec::new())
-    } else if let Some(meta) = pre_ui_meta.take() {
-        let meta = *meta;
-        let ch = match meta.challenges {
-            Ok(defs) => {
-                println!(
-                    "challenges: extracted {} ChallengeDefinition entries from Startup.upk",
-                    defs.len()
-                );
-                defs
-            }
-            Err(e) => {
-                println!(
-                    "challenges: Startup.upk challenge extraction unavailable ({e}); using empty fallback"
-                );
-                Vec::new()
-            }
-        };
-        let td = meta.travel_destinations;
-        println!(
-            "fast travel: discovered {} installed destination(s) for {map}",
-            td.len()
-        );
-        (ch, td)
-    } else {
-        let ch = match ow_assets::challenges::extract_challenges_from_cooked(&install.cooked) {
-            Ok(defs) => {
-                println!(
-                    "challenges: extracted {} ChallengeDefinition entries from Startup.upk",
-                    defs.len()
-                );
-                defs
-            }
-            Err(e) => {
-                println!(
-                    "challenges: Startup.upk challenge extraction unavailable ({e}); using empty fallback"
-                );
-                Vec::new()
-            }
-        };
-        let mut td =
-            ow_host::fast_travel_station::discover_installed_travel_destinations_sorted(&install.cooked);
-        let current_map_stem = map
-            .strip_suffix("_P")
-            .or_else(|| map.strip_suffix("_p"))
-            .unwrap_or(&map);
-        for dest in &mut td {
-            let pkg_stem = dest
-                .map_package_name
-                .strip_suffix("_P")
-                .or_else(|| dest.map_package_name.strip_suffix("_p"))
-                .unwrap_or(&dest.map_package_name);
-            dest.is_current_map = dest.map_package_name.eq_ignore_ascii_case(&map)
-                || pkg_stem.eq_ignore_ascii_case(current_map_stem)
-                || dest.station_id.eq_ignore_ascii_case(current_map_stem);
-        }
-        println!(
-            "fast travel: discovered {} installed destination(s) for {map}",
-            td.len()
-        );
-        (ch, td)
-    };
-    let saved_summary = carryover_save.map(|s| {
-        format!(
-            "LV {} {} - {}",
-            s.character.level,
-            if s.character.character_name.is_empty() {
-                "Maya"
-            } else {
-                s.character.character_name.as_str()
-            },
-            if s.world.last_map_name.is_empty() {
-                map.as_str()
-            } else {
-                s.world.last_map_name.as_str()
-            }
-        )
-    });
-    let (loot_containers, wd2_extracted_count) = if is_menu_map {
-        (ow_host::interact::LootContainerRegistry::new(), 0)
-    } else {
-        let placements = pre_wd2_placements.unwrap_or_else(|| {
-            let mut pkg_paths: Vec<PathBuf> = Vec::new();
-            if let Some(ref p) = map_upk_path {
-                pkg_paths.push(p.clone());
-            }
-            for level_name in &wd2_level_names {
-                let level_name = level_name.trim();
-                if level_name.is_empty() {
-                    continue;
-                }
-                if let Ok(Some(resolved)) =
-                    ow_core::install::resolve(&install.cooked, &format!("{level_name}.upk"))
-                    && !pkg_paths.iter().any(|existing| existing == &resolved)
-                {
-                    pkg_paths.push(resolved);
-                }
-            }
-            ow_host::interact::extract_map_loot_containers_from_packages(
-                &install.cooked,
-                &pkg_paths,
-            )
-        });
-        let mut regs = if !placements.is_empty() {
-            ow_host::interact::LootContainerRegistry::from_placements(placements)
-        } else {
-            let map_pkg = map_upk_path
-                .as_deref()
-                .and_then(|path| ow_package::package::Package::load(path).ok());
-            let r = map_pkg
-                .as_deref()
-                .map(ow_host::interact::LootContainerRegistry::extract_from_package)
-                .unwrap_or_default();
-            drop(map_pkg);
-            r
-        };
-        let extracted_count = regs.len();
-        if regs.is_empty() {
-            let spawn_pos_f32 = [
-                spawn_location[0] as f32,
-                spawn_location[1] as f32,
-                spawn_location[2] as f32,
-            ];
-            let spawn_yaw_rad =
-                (f64::from(spawn_rotation.yaw) * std::f64::consts::TAU / 65536.0) as f32;
-            regs = regs.with_fallback_sanctuary_and_map_containers(
-                &map,
-                spawn_pos_f32,
-                spawn_yaw_rad,
-            );
-        }
-        (regs, extracted_count)
-    };
-    println!(
-        "loot containers (WD2): {} container(s) ready for {map} (extracted={wd2_extracted_count})",
-        loot_containers.len(),
-    );
-    let mut sim = PlayWorld::new(collision.world, mover, None, Rc::clone(&stats))
+
+    let mut sim = PlayWorld::new(collision_world, mover, None, stats)
         .with_gun(gun, labels, !scripted)
         .with_action_bridge(action_bridge.clone())
         .with_doors(doors)
@@ -3709,18 +4330,12 @@ fn play_single_map(
         .with_fast_travel_stations(fast_travel_stations)
         .with_installed_travel_destinations(travel_destinations, Some(install.cooked.clone()))
         .with_inventory(inventory_state)
-        .with_map_name(map.clone())
+        .with_map_name(map)
         .with_save_slot(save_slot)
         .with_fov_deg(window.fov_deg);
     if !extracted_challenges.is_empty() {
         sim = sim.with_extracted_challenges(&extracted_challenges);
     }
-    drop(extracted_challenges);
-    drop(pre_ui_meta);
-    drop(startup_workers);
-    drop(wd2_level_names);
-    drop(dlc_weapon_ctx);
-    drop(dlc_weapon_failed);
     if let Some((sanctuary_mission, host_down_runtime)) = sanctuary_slice_wiring {
         sim = sim
             .with_sanctuary_mission(sanctuary_mission)
@@ -3738,7 +4353,7 @@ fn play_single_map(
     if let Some(loadout) = play_loadout {
         sim = sim.with_loadout(loadout);
     }
-    if let Some(save) = carryover_save {
+    if let Some(ref save) = carryover_save {
         if front_end {
             sim = sim.with_pending_continue_save(Some(save.clone()));
         } else {
@@ -3753,100 +4368,11 @@ fn play_single_map(
     if let Some(script) = script {
         sim = sim.with_play_script(script);
     }
-    if let Some((link, _)) = gameplay {
-        sim = sim.with_gameplay_world(link);
+    if let Some(link) = gameplay_link {
+        sim = sim.with_gameplay_world(Box::new(link) as Box<dyn GameplayStep>);
     }
-    let options = RunOptions { frames: None, vsync: window.vsync, time_limit: None };
-    let input = InputCollector::new(!scripted).with_action_bridge(action_bridge.clone());
-    let code = match app::run_play_with_adapter(options, sim, drawer, input) {
-        Ok(report) => print_run(&report, options),
-        Err(e) => {
-            eprintln!("ow-host: {e}");
-            ExitCode::from(1)
-        }
-    };
-    let d = draw.borrow();
-    let u = d.draw.upload;
-    println!(
-        "upload in {} ms, {} instanced draws per frame; {} textures, {} failed; {} lighting slots ({} with a lighting \
-         texture that failed), {} per-vertex light bytes",
-        millis(d.draw.upload_time),
-        d.draw.draw_calls,
-        u.textures,
-        u.textures_failed,
-        u.lightings,
-        u.lighting_failed,
-        u.vertex_light_bytes
-    );
-    if let (Some(median), Some(p95), Some(max)) = (d.draw.quantile(0.5), d.draw.quantile(0.95), d.draw.quantile(1.0)) {
-        println!(
-            "frame time over {} intervals (nearest rank): median {} ms, p95 {} ms, max {} ms",
-            d.draw.intervals.len(),
-            millis(median),
-            millis(p95),
-            millis(max)
-        );
-    }
-    if d.first_inventory_open_ms.is_some() || d.inventory_prewarm_done_frame.is_some() {
-        let prewarm_str = d
-            .inventory_prewarm_done_frame
-            .map_or_else(|| "pending".to_string(), |f| format!("done@frame {f}"));
-        let first_open_str = d
-            .first_inventory_open_ms
-            .map_or_else(|| "n/a".to_string(), |ms| format!("{} ms", ow_core::fmt::fmt_f(ms, 2)));
-        let steady_str = if d.inventory_open_intervals.is_empty() {
-            "n/a".to_string()
-        } else {
-            let mut sorted = d.inventory_open_intervals.clone();
-            sorted.sort();
-            let med = sorted[sorted.len() / 2];
-            let p95 = sorted[((sorted.len() * 95) / 100).min(sorted.len() - 1)];
-            let fps = if med.as_secs_f64() > 0.0 {
-                1.0 / med.as_secs_f64()
-            } else {
-                0.0
-            };
-            format!(
-                "median {} ms ({} FPS), p95 {} ms over {} frames",
-                millis(med),
-                ow_core::fmt::fmt_f(fps, 1),
-                millis(p95),
-                sorted.len()
-            )
-        };
-        println!(
-            "inventory perf: prewarm={prewarm_str}, first_open={first_open_str}, steady_open={steady_str}"
-        );
-    }
-    let mut failed = false;
-    for (what, shot) in [("start", &d.start_shot), ("end", &d.end_shot)] {
-        match (shot, &window.screenshot) {
-            (Some(Ok(path)), _) => println!("screenshot {what}: {}", path.display()),
-            (Some(Err(e)), _) => {
-                eprintln!("ow-host: the {what} screenshot failed: {e}");
-                failed = true;
-            }
-            (None, Some(_)) if what == "start" || scripted => {
-                eprintln!("ow-host: no {what} screenshot was taken");
-                failed = true;
-            }
-            _ => {}
-        }
-    }
-    let s = stats.borrow();
-    print!("{}", play::stats_text(&s));
-    // A scripted run passes only when its script ran to the end.
-    if scripted && !s.finished {
-        eprintln!("ow-host: the play script did not finish");
-        failed = true;
-    }
-    let exported_save = action_bridge.take_session_save();
-    let next_transition = action_bridge.take_map_transition();
-    PlaySessionOutcome {
-        exit_code: if failed { ExitCode::from(1) } else { code },
-        exported_save,
-        next_transition,
-    }
+    let input = InputCollector::new(!scripted).with_action_bridge(action_bridge);
+    (sim, drawer, input)
 }
 
 /// Lazily opened `install.cooked` `DefStore` + `SceneAssets(cooked)` context for runtime weapon/gear
@@ -3938,6 +4464,20 @@ impl DlcWeaponContext {
             library,
             base_cache: ow_core::DetMap::new(),
         }))
+    }
+
+    fn from_packages(cooked: &Path, packages: ow_package::store::PackageStore) -> Box<Self> {
+        let defs = DefStore::new(packages, IdentityPolicy::FirstInScanOrder, ParityMode::Off);
+        let space = ow_object::heap::ObjectSpace::new();
+        let scene = Scene::empty("DlcWeaponVisuals", SceneAssets::new(cooked.to_path_buf()));
+        let library = MaterialLibrary::default();
+        Box::new(Self {
+            defs,
+            space,
+            scene,
+            library,
+            base_cache: ow_core::DetMap::new(),
+        })
     }
 
     fn assemble_slot(
@@ -4198,5 +4738,44 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&fake_repo);
         let _ = std::fs::remove_dir_all(&orphan_dir);
+    }
+
+    #[test]
+    fn animated_loading_screen_gate_only_activates_for_interactive_windowed_play() {
+        let interactive_window = PlayWindow {
+            vsync: true,
+            size: Some((1280, 720)),
+            screenshot: None,
+            arms: None,
+            pawns: Vec::new(),
+            world_pawns: Vec::new(),
+            no_ui: false,
+            fov_deg: 90.0,
+            respawn_speed_mode: ow_host::down::RespawnSpeedMode::FastWarp,
+        };
+        let screenshot_window = PlayWindow {
+            screenshot: Some(PathBuf::from("shot.png")),
+            ..interactive_window.clone()
+        };
+
+        assert!(should_use_animated_loading_screen(Some(&interactive_window), false));
+        assert!(!should_use_animated_loading_screen(Some(&interactive_window), true));
+        assert!(!should_use_animated_loading_screen(Some(&screenshot_window), false));
+        assert!(!should_use_animated_loading_screen(Some(&screenshot_window), true));
+        assert!(!should_use_animated_loading_screen(None, false));
+        assert!(!should_use_animated_loading_screen(None, true));
+
+        assert_eq!(
+            loading_screen_subtitle(true, true, 0),
+            "OPENWILLOW ENGINE — FRONT-END"
+        );
+        assert_eq!(
+            loading_screen_subtitle(false, false, 1),
+            "DIGISTRUCT FAST TRAVEL"
+        );
+        assert_eq!(
+            loading_screen_subtitle(false, false, 0),
+            "BORDERLANDS 2 — DIGISTRUCT LOADING"
+        );
     }
 }

@@ -15,6 +15,7 @@ pub mod audio;
 pub mod executor;
 pub mod gear_visuals;
 pub mod gpu;
+pub mod loading_screen;
 pub mod sim;
 pub mod stats;
 pub mod ui;

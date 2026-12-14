@@ -22,6 +22,8 @@
 //! and the run must still end.
 
 use std::cell::Cell;
+use std::marker::PhantomData;
+use std::sync::mpsc::{self, TryRecvError};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -32,6 +34,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{CursorGrabMode, Window, WindowId};
 
 use crate::gpu::{AdapterSummary, FrameOutcome, Gpu};
+use crate::loading_screen::{LoadingProgress, LoadingScreenRenderer};
 use crate::play::InputCollector;
 use crate::render::Drawer;
 use crate::sim::{HostCommand, Simulation};
@@ -253,6 +256,162 @@ pub fn run_play_with_adapter<S: Simulation, D: AdapterDrawer + 'static>(
     app.input = Some(input);
     event_loop.run_app(&mut app).map_err(|e| format!("event loop: {e}"))?;
     Ok(app.report)
+}
+
+/// Result produced on the main thread when background map loading completes: the live [`Simulation`],
+/// its [`AdapterDrawer`], and its [`InputCollector`].
+pub type LoadedPlaySession<S, D> = (S, D, InputCollector);
+
+/// Opens the window immediately and renders the live animated blue digistruct loading screen
+/// ([`crate::loading_screen`]) at 60 FPS while `loader` prepares `T` on a background thread.
+///
+/// Once `loader` completes, `build_session` runs on the main thread (allowing `!Send` types such as
+/// `PlayDrawer`'s `Rc` handles and audio streams), attaches the resulting drawer to the exact same
+/// live [`Gpu`] and [`Window`], and enters gameplay with zero window close/reopen flicker
+/// (lane UX-ANIMATED-LOADING-SCREEN; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**
+/// host loading presentation).
+pub fn run_play_with_loading<T, S, D, L, B>(
+    options: RunOptions,
+    window_size: Option<(u32, u32)>,
+    progress: LoadingProgress,
+    loader: L,
+    build_session: B,
+) -> Result<RunReport, String>
+where
+    T: Send + 'static,
+    S: Simulation + 'static,
+    D: AdapterDrawer + 'static,
+    L: FnOnce(LoadingProgress) -> Result<T, String> + Send + 'static,
+    B: FnOnce(T) -> Result<LoadedPlaySession<S, D>, String> + 'static,
+{
+    let event_loop = EventLoop::new().map_err(|e| format!("cannot start the event loop: {e}"))?;
+    let (tx, rx) = mpsc::channel::<Result<T, String>>();
+    let worker_progress = progress.clone();
+    let worker = std::thread::Builder::new()
+        .name("ow-host-map-loader".to_string())
+        .spawn(move || {
+            let result = loader(worker_progress);
+            let _ = tx.send(result);
+        })
+        .map_err(|e| format!("cannot start the map loader thread: {e}"))?;
+    let driver = ChannelLoadingDriver::<T, S, D, B> {
+        rx: Some(rx),
+        payload: None,
+        builder: Some(build_session),
+        _marker: PhantomData,
+    };
+    let mut app = App::new_loading(
+        options,
+        window_size,
+        LoadingPhase {
+            progress,
+            renderer: None,
+            driver: Box::new(driver),
+            upload_frame_shown: false,
+            worker: Some(worker),
+            last_frame: None,
+        },
+    );
+    let run_res = event_loop.run_app(&mut app).map_err(|e| format!("event loop: {e}"));
+    // Drop the window/GPU before joining so a user close disappears immediately and the worker is
+    // always joined cleanly (never detached).
+    app.gpu = None;
+    app.window = None;
+    if let Some(mut loading) = app.loading.take() {
+        loading.join_worker();
+    }
+    run_res?;
+    Ok(app.report)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LoadingCheck {
+    Pending,
+    Ready,
+    Failed(String),
+}
+
+trait LoadingDriver<S> {
+    fn try_take_ready(&mut self) -> LoadingCheck;
+    fn build_session(&mut self) -> Result<(S, Box<dyn AdapterDrawer>, InputCollector), String>;
+}
+
+struct ChannelLoadingDriver<T, S, D, B> {
+    rx: Option<mpsc::Receiver<Result<T, String>>>,
+    payload: Option<T>,
+    builder: Option<B>,
+    _marker: PhantomData<(S, D)>,
+}
+
+impl<T, S, D, B> LoadingDriver<S> for ChannelLoadingDriver<T, S, D, B>
+where
+    S: Simulation,
+    D: AdapterDrawer + 'static,
+    B: FnOnce(T) -> Result<LoadedPlaySession<S, D>, String>,
+{
+    fn try_take_ready(&mut self) -> LoadingCheck {
+        if self.payload.is_some() {
+            return LoadingCheck::Ready;
+        }
+        let Some(rx) = self.rx.as_ref() else {
+            return LoadingCheck::Failed("map loader channel already closed".into());
+        };
+        match rx.try_recv() {
+            Ok(Ok(payload)) => {
+                self.payload = Some(payload);
+                self.rx = None;
+                LoadingCheck::Ready
+            }
+            Ok(Err(msg)) => {
+                self.rx = None;
+                LoadingCheck::Failed(msg)
+            }
+            Err(TryRecvError::Empty) => LoadingCheck::Pending,
+            Err(TryRecvError::Disconnected) => {
+                self.rx = None;
+                LoadingCheck::Failed("map loader thread exited unexpectedly".into())
+            }
+        }
+    }
+
+    fn build_session(&mut self) -> Result<(S, Box<dyn AdapterDrawer>, InputCollector), String> {
+        let payload = self
+            .payload
+            .take()
+            .ok_or_else(|| "map loader payload missing".to_string())?;
+        let builder = self
+            .builder
+            .take()
+            .ok_or_else(|| "map session builder already consumed".to_string())?;
+        let (sim, drawer, input) = builder(payload)?;
+        Ok((sim, Box::new(drawer), input))
+    }
+}
+
+struct LoadingPhase<S> {
+    progress: LoadingProgress,
+    renderer: Option<LoadingScreenRenderer>,
+    driver: Box<dyn LoadingDriver<S>>,
+    /// Set once the background payload arrives so one 95% "Uploading scene to GPU..." frame renders
+    /// before `Drawer::attach` blocks the main thread on GPU uploads.
+    upload_frame_shown: bool,
+    worker: Option<std::thread::JoinHandle<()>>,
+    last_frame: Option<Instant>,
+}
+
+impl<S> LoadingPhase<S> {
+    fn join_worker(&mut self) {
+        self.progress.request_cancel();
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl<S> Drop for LoadingPhase<S> {
+    fn drop(&mut self) {
+        self.join_worker();
+    }
 }
 
 /// How long after a raw `DeviceEvent::MouseMotion` event absolute `CursorMoved` deltas stay suppressed so local
@@ -485,7 +644,11 @@ fn select_control_flow(
 
 struct App<S> {
     options: RunOptions,
-    sim: S,
+    sim: Option<S>,
+    /// Active async loading phase (`run_play_with_loading`), if any; cleared once gameplay attaches.
+    loading: Option<LoadingPhase<S>>,
+    /// Explicit physical initial window size requested before a drawer exists (`run_play_with_loading`).
+    initial_window_size: Option<(u32, u32)>,
     window: Option<Arc<Window>>,
     gpu: Option<Gpu>,
     /// The renderer plugged in by [`run_with`], if any.
@@ -514,7 +677,46 @@ impl<S: Simulation> App<S> {
     fn new(options: RunOptions, sim: S) -> Self {
         App {
             options,
-            sim,
+            sim: Some(sim),
+            loading: None,
+            initial_window_size: None,
+            window: None,
+            gpu: None,
+            drawer: None,
+            input: None,
+            grab: Grab::Released,
+            cursor_fallback: CursorFallback::default(),
+            pending: Vec::new(),
+            deadline: None,
+            last_step: None,
+            first_present: None,
+            last_present: None,
+            backing_off: false,
+            stopped: false,
+            skips_since_finished: 0,
+            report: RunReport {
+                outcome: Outcome::Closed,
+                adapter: None,
+                present_mode: None,
+                presented: 0,
+                skipped: 0,
+                timer: FrameTimer::new(if options.frames.is_some() { MAX_SAMPLES } else { 0 }),
+                elapsed: Duration::ZERO,
+                cursor: Vec::new(),
+            },
+        }
+    }
+
+    fn new_loading(
+        options: RunOptions,
+        initial_window_size: Option<(u32, u32)>,
+        loading: LoadingPhase<S>,
+    ) -> Self {
+        App {
+            options,
+            sim: None,
+            loading: Some(loading),
+            initial_window_size,
             window: None,
             gpu: None,
             drawer: None,
@@ -560,7 +762,12 @@ impl<S: Simulation> App<S> {
 
     fn open(&mut self, event_loop: &ActiveEventLoop) {
         let attributes = Window::default_attributes().with_title(WINDOW_TITLE);
-        let attributes = match self.drawer.as_ref().and_then(|d| d.window_size()) {
+        let requested_size = self
+            .drawer
+            .as_ref()
+            .and_then(|d| d.window_size())
+            .or(self.initial_window_size);
+        let attributes = match requested_size {
             Some((w, h)) => attributes.with_inner_size(PhysicalSize::new(w, h)),
             None => attributes.with_inner_size(LogicalSize::new(WINDOW_SIZE.0, WINDOW_SIZE.1)),
         };
@@ -572,7 +779,9 @@ impl<S: Simulation> App<S> {
             Ok(gpu) => {
                 self.report.adapter = Some(gpu.adapter.clone());
                 self.report.present_mode = Some(format!("{:?}", gpu.present_mode()));
-                if let Some(drawer) = self.drawer.as_mut() {
+                if let Some(loading) = self.loading.as_mut() {
+                    loading.renderer = Some(LoadingScreenRenderer::new(gpu.device(), gpu.format()));
+                } else if let Some(drawer) = self.drawer.as_mut() {
                     let device_type = gpu.adapter_device_type();
                     drawer.configure_adapter(device_type);
                     let _adapter_scope = AttachAdapterScope::enter(device_type);
@@ -634,9 +843,109 @@ impl<S: Simulation> App<S> {
         input.set_look(!matches!(self.grab, Grab::Released));
     }
 
+    fn finish_loading_and_attach(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(mut loading) = self.loading.take() else {
+            return;
+        };
+        // Worker has already delivered its payload; join it cleanly and release the loading renderer
+        // before uploading the full scene to the live wgpu device.
+        loading.join_worker();
+        loading.renderer = None;
+        let (sim, mut drawer, input) = match loading.driver.build_session() {
+            Ok(session) => session,
+            Err(e) => return self.stop(event_loop, Outcome::Failed(e)),
+        };
+        let Some(gpu) = self.gpu.as_ref() else {
+            return self.stop(event_loop, Outcome::Failed("GPU unavailable after loading".into()));
+        };
+        let device_type = gpu.adapter_device_type();
+        drawer.configure_adapter(device_type);
+        let _adapter_scope = AttachAdapterScope::enter(device_type);
+        if let Err(e) = drawer.attach(gpu.device(), gpu.queue(), gpu.format()) {
+            return self.stop(event_loop, Outcome::Failed(format!("attaching the renderer: {e}")));
+        }
+        drop(_adapter_scope);
+        drawer.configure_adapter(device_type);
+        self.sim = Some(sim);
+        self.drawer = Some(drawer);
+        self.input = Some(input);
+        self.last_step = None;
+        self.pending.clear();
+        if let Some(window) = self.window.as_ref() {
+            let size = window.inner_size();
+            self.pending.push(HostCommand::Resized { width: size.width, height: size.height });
+        }
+        // Immediately render and present the first live gameplay frame on the same window/device.
+        self.frame(event_loop);
+    }
+
+    fn frame_loading(&mut self, event_loop: &ActiveEventLoop) {
+        let ready_to_attach = self
+            .loading
+            .as_ref()
+            .is_some_and(|loading| loading.upload_frame_shown);
+        if ready_to_attach {
+            self.finish_loading_and_attach(event_loop);
+            return;
+        }
+        let check = match self.loading.as_mut() {
+            Some(loading) => loading.driver.try_take_ready(),
+            None => return,
+        };
+        match check {
+            LoadingCheck::Failed(msg) => {
+                if let Some(mut loading) = self.loading.take() {
+                    loading.join_worker();
+                }
+                return self.stop(event_loop, Outcome::Failed(msg));
+            }
+            LoadingCheck::Ready => {
+                if let Some(loading) = self.loading.as_mut() {
+                    loading.progress.set_stage(0.95, "Uploading scene to GPU...");
+                    loading.upload_frame_shown = true;
+                }
+            }
+            LoadingCheck::Pending => {}
+        }
+        let now = Instant::now();
+        let (Some(loading), Some(gpu)) = (self.loading.as_mut(), self.gpu.as_mut()) else {
+            return;
+        };
+        let dt = loading
+            .last_frame
+            .map_or(Duration::ZERO, |last| now.duration_since(last));
+        loading.last_frame = Some(now);
+        let progress = loading.progress.clone();
+        let rendered = match loading.renderer.as_mut() {
+            Some(renderer) => gpu.render_with(&mut |_device, queue, encoder, view, size| {
+                renderer.encode(queue, encoder, view, size, dt, &progress);
+                Ok(())
+            }),
+            None => gpu.render([0.006, 0.022, 0.072, 1.0]),
+        };
+        match rendered {
+            Ok(FrameOutcome::Presented) => {
+                self.backing_off = false;
+                if loading.upload_frame_shown
+                    && let Some(window) = self.window.as_ref()
+                {
+                    window.request_redraw();
+                }
+            }
+            Ok(_) => {
+                self.backing_off = true;
+            }
+            Err(e) => self.stop(event_loop, Outcome::Failed(e.to_string())),
+        }
+    }
+
     fn frame(&mut self, event_loop: &ActiveEventLoop) {
         // A redraw queued before the run was stopped draws nothing.
         if event_loop.exiting() || self.past_deadline(event_loop) {
+            return;
+        }
+        if self.loading.is_some() {
+            self.frame_loading(event_loop);
             return;
         }
         let now = Instant::now();
@@ -646,7 +955,10 @@ impl<S: Simulation> App<S> {
         if let Some(input) = self.input.as_mut() {
             self.pending.push(HostCommand::Play(input.take_with_dt(dt)));
         }
-        let snapshot = match self.sim.step(&self.pending, dt) {
+        let Some(sim) = self.sim.as_mut() else {
+            return;
+        };
+        let snapshot = match sim.step(&self.pending, dt) {
             Ok(snapshot) => snapshot,
             Err(e) => return self.stop(event_loop, Outcome::Failed(e.to_string())),
         };
@@ -730,13 +1042,22 @@ impl<S: Simulation> ApplicationHandler for App<S> {
         }
         match event {
             WindowEvent::CloseRequested => {
-                self.pending.push(HostCommand::CloseRequested);
-                // The simulation hears of the close in one last step; its snapshot is not drawn.
-                let dt = self.last_step.map_or(Duration::ZERO, |last| last.elapsed());
-                if let Err(e) = self.sim.step(&self.pending, dt) {
-                    return self.stop(event_loop, Outcome::Failed(e.to_string()));
+                if let Some(loading) = self.loading.as_mut() {
+                    loading.progress.request_cancel();
                 }
-                self.pending.clear();
+                if let Some(sim) = self.sim.as_mut() {
+                    self.pending.push(HostCommand::CloseRequested);
+                    // The simulation hears of the close in one last step; its snapshot is not drawn.
+                    let dt = self.last_step.map_or(Duration::ZERO, |last| last.elapsed());
+                    if let Err(e) = sim.step(&self.pending, dt) {
+                        return self.stop(event_loop, Outcome::Failed(e.to_string()));
+                    }
+                    self.pending.clear();
+                }
+                if self.loading.is_some() {
+                    self.gpu = None;
+                    self.window = None;
+                }
                 self.stop(event_loop, Outcome::Closed);
             }
             WindowEvent::Focused(false) => {
@@ -1090,5 +1411,135 @@ mod tests {
             assert_eq!(attaching_adapter_device_type(), Some(wgpu::DeviceType::IntegratedGpu));
         }
         assert_eq!(attaching_adapter_device_type(), None);
+    }
+
+    #[derive(Default)]
+    struct DummyDrawer;
+    impl Drawer for DummyDrawer {
+        fn attach(
+            &mut self,
+            _device: &wgpu::Device,
+            _queue: &wgpu::Queue,
+            _format: wgpu::TextureFormat,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn window_event(&mut self, _event: &WindowEvent) {}
+
+        fn mouse_motion(&mut self, _dx: f64, _dy: f64) {}
+
+        fn encode(
+            &mut self,
+            _device: &wgpu::Device,
+            _queue: &wgpu::Queue,
+            _encoder: &mut wgpu::CommandEncoder,
+            _target: &wgpu::TextureView,
+            _size: (u32, u32),
+            _dt: Duration,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn presented(&mut self, _device: &wgpu::Device, _queue: &wgpu::Queue) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    impl AdapterDrawer for DummyDrawer {}
+
+    #[test]
+    fn channel_loading_driver_handles_pending_ready_and_build() {
+        let (tx, rx) = mpsc::channel::<Result<u32, String>>();
+        let mut driver = ChannelLoadingDriver::<u32, crate::sim::StubWorld, DummyDrawer, _> {
+            rx: Some(rx),
+            payload: None,
+            builder: Some(|val: u32| {
+                assert_eq!(val, 42);
+                Ok((
+                    crate::sim::StubWorld::new(),
+                    DummyDrawer,
+                    InputCollector::new(false),
+                ))
+            }),
+            _marker: PhantomData,
+        };
+        assert_eq!(driver.try_take_ready(), LoadingCheck::Pending);
+        tx.send(Ok(42)).unwrap();
+        assert_eq!(driver.try_take_ready(), LoadingCheck::Ready);
+        assert_eq!(driver.try_take_ready(), LoadingCheck::Ready);
+        assert!(driver.build_session().is_ok());
+        assert!(driver.build_session().is_err());
+    }
+
+    #[test]
+    fn channel_loading_driver_propagates_loader_error_and_disconnect() {
+        let (tx, rx) = mpsc::channel::<Result<u32, String>>();
+        let mut err_driver = ChannelLoadingDriver::<u32, crate::sim::StubWorld, DummyDrawer, _> {
+            rx: Some(rx),
+            payload: None,
+            builder: Some(|_: u32| {
+                Ok((
+                    crate::sim::StubWorld::new(),
+                    DummyDrawer,
+                    InputCollector::new(false),
+                ))
+            }),
+            _marker: PhantomData,
+        };
+        tx.send(Err("boom".into())).unwrap();
+        assert_eq!(err_driver.try_take_ready(), LoadingCheck::Failed("boom".into()));
+
+        let (tx2, rx2) = mpsc::channel::<Result<u32, String>>();
+        drop(tx2);
+        let mut disc_driver = ChannelLoadingDriver::<u32, crate::sim::StubWorld, DummyDrawer, _> {
+            rx: Some(rx2),
+            payload: None,
+            builder: Some(|_: u32| {
+                Ok((
+                    crate::sim::StubWorld::new(),
+                    DummyDrawer,
+                    InputCollector::new(false),
+                ))
+            }),
+            _marker: PhantomData,
+        };
+        assert!(matches!(disc_driver.try_take_ready(), LoadingCheck::Failed(_)));
+    }
+
+    #[test]
+    fn loading_phase_requests_cancel_and_joins_worker_cleanly_on_drop() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let progress = LoadingProgress::new("SANCTUARY", "TEST");
+        let worker_progress = progress.clone();
+        let observed_cancel = Arc::new(AtomicBool::new(false));
+        let observed_clone = Arc::clone(&observed_cancel);
+        let (_tx, rx) = mpsc::channel::<Result<(), String>>();
+        let worker = std::thread::spawn(move || {
+            while !worker_progress.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            observed_clone.store(true, Ordering::SeqCst);
+        });
+        let phase = LoadingPhase {
+            progress,
+            renderer: None,
+            driver: Box::new(ChannelLoadingDriver::<(), crate::sim::StubWorld, DummyDrawer, _> {
+                rx: Some(rx),
+                payload: None,
+                builder: Some(|()| {
+                    Ok((
+                        crate::sim::StubWorld::new(),
+                        DummyDrawer,
+                        InputCollector::new(false),
+                    ))
+                }),
+                _marker: PhantomData,
+            }),
+            upload_frame_shown: false,
+            worker: Some(worker),
+            last_frame: None,
+        };
+        drop(phase);
+        assert!(observed_cancel.load(Ordering::SeqCst));
     }
 }
