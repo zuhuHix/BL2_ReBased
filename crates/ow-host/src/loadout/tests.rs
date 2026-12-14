@@ -1842,3 +1842,443 @@ fn installed_all_base_and_dlc_balances_roll_and_extract_parts() {
         assert!(count > 0, "expected rolled weapons in family {:?}", fam);
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Campaign-accurate progression profiles, early-game rarity filtering & BL2 starter pistol tests (PARITY-C)
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn bl2_player_max_health_for_level_matches_campaign_progression_and_clamps() {
+    assert_eq!(bl2_player_max_health_for_level(0), 80.0);
+    assert_eq!(bl2_player_max_health_for_level(1), 80.0);
+    assert_eq!(bl2_player_max_health_for_level(3), 102.0);
+    assert_eq!(bl2_player_max_health_for_level(6), 147.0);
+    assert_eq!(bl2_player_max_health_for_level(8), 188.0);
+
+    let lv80 = bl2_player_max_health_for_level(80);
+    assert!(lv80.is_finite() && lv80 > 188.0);
+    assert_eq!(bl2_player_max_health_for_level(999), lv80);
+
+    let mut prev = 0.0f32;
+    for lv in 1..=80 {
+        let hp = bl2_player_max_health_for_level(lv);
+        assert!(hp.is_finite() && hp > prev, "level {lv} hp {hp} must increase strictly over {prev}");
+        prev = hp;
+    }
+}
+
+#[test]
+fn campaign_start_profile_for_map_covers_glacial_southern_shelf_ice_and_sanctuary() {
+    let glacial = CampaignStartProfile::for_map("Glacial_P");
+    assert_eq!(glacial.level, 1);
+    assert_eq!(glacial.max_health, 80.0);
+    assert_eq!(glacial.unlocked_weapon_slots, 2);
+    assert_eq!(glacial.starter_weapon_balances, vec![BL2_STARTER_PISTOL_BALANCE]);
+    assert!(glacial.extra_common_families.is_empty());
+    assert!(glacial.prefer_common_rarity);
+    assert!(!glacial.equip_starter_shield);
+    assert!(!glacial.equip_starter_grenade_mod);
+    assert!(!glacial.equip_starter_class_mod);
+    assert!(!glacial.equip_starter_relic);
+    assert_eq!(glacial.starting_grenades, 0);
+    assert_eq!(glacial.starting_eridium, 0);
+    assert_eq!(glacial.starting_money, 0);
+    assert!(!glacial.include_starter_backpack_weapons);
+    assert!(!glacial.is_sanctuary_sandbox);
+    assert_eq!(glacial.starting_skill_points(), 0);
+    for kind in GearSlotKind::ALL {
+        assert!(!glacial.equips_gear_slot(kind));
+    }
+    assert_eq!(
+        CampaignStartProfile::for_map(r"CookedPCConsole\GLACIAL_P.upk"),
+        glacial
+    );
+
+    let shelf = CampaignStartProfile::for_map("SouthernShelf_P");
+    assert_eq!(shelf.level, 3);
+    assert_eq!(shelf.max_health, 102.0);
+    assert_eq!(shelf.unlocked_weapon_slots, 2);
+    assert_eq!(shelf.starter_weapon_balances, vec![BL2_STARTER_PISTOL_BALANCE]);
+    assert_eq!(shelf.extra_common_families, vec![WeaponFamily::Smg]);
+    assert!(shelf.prefer_common_rarity);
+    assert!(shelf.equip_starter_shield);
+    assert!(!shelf.equip_starter_grenade_mod);
+    assert!(!shelf.equip_starter_class_mod);
+    assert!(!shelf.equip_starter_relic);
+    assert_eq!(shelf.starting_grenades, 0);
+    assert_eq!(shelf.starting_eridium, 0);
+    assert_eq!(shelf.starting_money, 120);
+    assert!(!shelf.include_starter_backpack_weapons);
+    assert!(!shelf.is_sanctuary_sandbox);
+    assert_eq!(shelf.starting_skill_points(), 0);
+
+    let ice = CampaignStartProfile::for_map("Ice_P");
+    assert_eq!(ice.level, 6);
+    assert_eq!(ice.max_health, 147.0);
+    assert_eq!(ice.unlocked_weapon_slots, 3);
+    assert!(ice.starter_weapon_balances.is_empty());
+    assert_eq!(
+        ice.extra_common_families,
+        vec![WeaponFamily::Pistol, WeaponFamily::Smg, WeaponFamily::Shotgun]
+    );
+    assert!(ice.prefer_common_rarity);
+    assert!(ice.equip_starter_shield);
+    assert!(ice.equip_starter_grenade_mod);
+    assert!(!ice.equip_starter_class_mod);
+    assert!(!ice.equip_starter_relic);
+    assert_eq!(ice.starting_grenades, 3);
+    assert_eq!(ice.starting_eridium, 2);
+    assert_eq!(ice.starting_money, 600);
+    assert!(ice.include_starter_backpack_weapons);
+    assert!(!ice.is_sanctuary_sandbox);
+    assert_eq!(ice.starting_skill_points(), 2);
+
+    let sanctuary = CampaignStartProfile::for_map("Sanctuary_P");
+    assert_eq!(sanctuary.level, DEFAULT_LOADOUT_LEVEL);
+    assert_eq!(sanctuary.max_health, 188.0);
+    assert_eq!(sanctuary.unlocked_weapon_slots, MAX_LOADOUT_SLOTS);
+    assert!(sanctuary.starter_weapon_balances.is_empty());
+    assert_eq!(sanctuary.extra_common_families, STARTER_FAMILIES.to_vec());
+    assert!(!sanctuary.prefer_common_rarity);
+    assert!(sanctuary.equip_starter_shield);
+    assert!(sanctuary.equip_starter_grenade_mod);
+    assert!(sanctuary.equip_starter_class_mod);
+    assert!(sanctuary.equip_starter_relic);
+    assert_eq!(sanctuary.starting_grenades, 3);
+    assert_eq!(sanctuary.starting_eridium, 8);
+    assert_eq!(sanctuary.starting_money, 1250);
+    assert!(sanctuary.include_starter_backpack_weapons);
+    assert!(sanctuary.is_sanctuary_sandbox);
+    assert_eq!(CampaignStartProfile::for_map("Synth_Other_Map_P"), sanctuary);
+    assert_eq!(CampaignStartProfile::default(), sanctuary);
+}
+
+#[test]
+fn filter_early_campaign_balances_rejects_high_rarity_tiers_and_respects_uncommon_flag() {
+    let candidates = vec![
+        "Syn.SMG_Brand_1_Common".to_string(),
+        "Syn.SMG_Brand_2_Uncommon".to_string(),
+        "Syn.SMG_Brand_3_Rare".to_string(),
+        "Syn.SMG_Brand_4_VeryRare".to_string(),
+        "Syn.SMG_Brand_5_Alien".to_string(),
+        "Syn.SMG_Brand_6_Legendary".to_string(),
+        "Syn.A_Weapons_Unique.SMG_Brand_Special".to_string(),
+        "Syn.SMG_Brand_Base".to_string(),
+    ];
+
+    let strict_common = filter_early_campaign_balances(&candidates, false);
+    assert_eq!(strict_common, vec!["Syn.SMG_Brand_1_Common".to_string()]);
+
+    let common_or_uncommon = filter_early_campaign_balances(&candidates, true);
+    assert_eq!(
+        common_or_uncommon,
+        vec![
+            "Syn.SMG_Brand_1_Common".to_string(),
+            "Syn.SMG_Brand_2_Uncommon".to_string(),
+        ]
+    );
+
+    // When no explicit _1_Common balance exists, falls back to untagged base balance while still rejecting Rare+.
+    let base_and_high = vec![
+        "Syn.Pistol_Base".to_string(),
+        "Syn.Pistol_3_Rare".to_string(),
+        "Syn.Pistol_5_Alien".to_string(),
+        "Syn.Pistol_Legendary".to_string(),
+    ];
+    assert_eq!(
+        filter_early_campaign_balances(&base_and_high, false),
+        vec!["Syn.Pistol_Base".to_string()]
+    );
+    assert_eq!(
+        filter_early_campaign_balances(&base_and_high, true),
+        vec!["Syn.Pistol_Base".to_string()]
+    );
+}
+
+/// Synthetic `Startup.upk` containing an invented weapon at the exact `BL2_STARTER_PISTOL_BALANCE` object path
+/// plus Common and VeryRare SMG / Shotgun / Pistol balances so campaign loadout progression can be verified
+/// end-to-end without any game files (AGENTS.md rule 9: synthetic fixtures only).
+fn build_synthetic_campaign_startup_package() -> Vec<u8> {
+    let mut p = PackageBuilder::new_empty();
+    let core_pkg = p.add_import("Core", "Package", 0, "Core");
+    let willow_pkg = p.add_import("Core", "Package", 0, "WillowGame");
+    let engine_pkg = p.add_import("Core", "Package", 0, "Engine");
+
+    let cls_package = p.add_import("Core", "Class", core_pkg, "Package");
+    let cls_wbal = p.add_import("Core", "Class", willow_pkg, "WeaponBalanceDefinition");
+    let cls_wcoll = p.add_import("Core", "Class", willow_pkg, "WeaponPartListCollectionDefinition");
+    let cls_wtype = p.add_import("Core", "Class", willow_pkg, "WeaponTypeDefinition");
+    let cls_wpart = p.add_import("Core", "Class", willow_pkg, "WeaponPartDefinition");
+    let cls_wname = p.add_import("Core", "Class", willow_pkg, "WeaponNamePartDefinition");
+    let cls_mfg = p.add_import("Core", "Class", willow_pkg, "ManufacturerDefinition");
+    let cls_gestalt = p.add_import("Core", "Class", willow_pkg, "GestaltSkeletalMeshDefinition");
+    let cls_mic = p.add_import("Core", "Class", engine_pkg, "MaterialInstanceConstant");
+
+    let empty = tagged_payload(&mut p, &[]);
+    let root_pistol = p.add_export(cls_package, "GD_Weap_Pistol", empty.clone());
+    let unique_pistol_grp = add_child_export(&mut p, cls_package, root_pistol, "A_Weapons_Unique", empty.clone());
+    let syn_root = p.add_export(cls_package, "SynCamp", empty.clone());
+
+    let mfg_tags = [p.str_tag("ManufacturerName", "SynMaker")];
+    let mfg_payload = tagged_payload(&mut p, &mfg_tags);
+    let mfg = add_child_export(&mut p, cls_mfg, syn_root, "Mfg_SynMaker", mfg_payload);
+
+    let make_name = |p: &mut PackageBuilder, export_name: &str, text: &str| -> i32 {
+        let tags = [p.str_tag("PartName", text)];
+        let payload = tagged_payload(p, &tags);
+        add_child_export(p, cls_wname, syn_root, export_name, payload)
+    };
+    let title_starter = make_name(&mut p, "Title_SynStarter", "Basic SynthSidearm");
+    let title_common_smg = make_name(&mut p, "Title_SynCommonSmg", "Common SynthSub");
+    let title_epic_smg = make_name(&mut p, "Title_SynEpicSmg", "Epic SynthSub");
+    let title_common_sg = make_name(&mut p, "Title_SynCommonSg", "Common SynthScatter");
+    let title_common_pi = make_name(&mut p, "Title_SynCommonPi", "Common SynthPistol");
+
+    let gestalt_pi = add_child_export(&mut p, cls_gestalt, syn_root, "GestaltDef_SynPi", empty.clone());
+    let gestalt_smg = add_child_export(&mut p, cls_gestalt, syn_root, "GestaltDef_SynSmg", empty.clone());
+    let gestalt_sg = add_child_export(&mut p, cls_gestalt, syn_root, "GestaltDef_SynSg", empty.clone());
+    let mic_common = add_child_export(&mut p, cls_mic, syn_root, "MIC_SynCommon", empty);
+
+    let make_part = |p: &mut PackageBuilder, name: &str, frag: &str, title: Option<i32>, mat: Option<i32>| -> i32 {
+        let mut tags = Vec::new();
+        if !frag.is_empty() {
+            tags.push(p.name_tag("GestaltModeSkeletalMeshName", frag));
+        }
+        if let Some(t) = title {
+            tags.push(p.array_tag("TitleList", 1, &t.to_le_bytes()));
+        }
+        if let Some(m) = mat {
+            tags.push(p.object_tag("GestaltModeMaterial", m));
+        }
+        let payload = tagged_payload(p, &tags);
+        add_child_export(p, cls_wpart, syn_root, name, payload)
+    };
+
+    let body_starter = make_part(&mut p, "Part_StarterBody", "SynStarter_Body", Some(title_starter), None);
+    let body_common_smg = make_part(&mut p, "Part_CommonSmgBody", "SynSmg_Body", Some(title_common_smg), None);
+    let body_epic_smg = make_part(&mut p, "Part_EpicSmgBody", "SynEpicSmg_Body", Some(title_epic_smg), None);
+    let body_common_sg = make_part(&mut p, "Part_CommonSgBody", "SynSg_Body", Some(title_common_sg), None);
+    let body_common_pi = make_part(&mut p, "Part_CommonPiBody", "SynPi_Body", Some(title_common_pi), None);
+    let mat_part = make_part(&mut p, "Part_SynMat", "", None, Some(mic_common));
+
+    let make_wtype = |p: &mut PackageBuilder, name: &str, wt_enum: &str, gestalt: i32, dmg: f32, clip: i32| -> i32 {
+        let tags = [
+            p.enum_tag("WeaponType", "EWeaponType", wt_enum),
+            p.object_tag("GestaltMesh", gestalt),
+            p.float_tag("InstantHitDamage", dmg),
+            p.float_tag("FireRate", 5.0),
+            p.int_tag("ClipSize", clip),
+            p.float_tag("ReloadTime", 1.6),
+            p.float_tag("WeaponRange", 5000.0),
+        ];
+        let payload = tagged_payload(p, &tags);
+        add_child_export(p, cls_wtype, syn_root, name, payload)
+    };
+    let wt_pistol = make_wtype(&mut p, "SynType_Pistol", "WT_Pistol", gestalt_pi, 14.0, 12);
+    let wt_smg = make_wtype(&mut p, "SynType_SMG", "WT_SMG", gestalt_smg, 11.0, 24);
+    let wt_sg = make_wtype(&mut p, "SynType_Shotgun", "WT_Shotgun", gestalt_sg, 22.0, 6);
+
+    let make_part_data = |p: &mut PackageBuilder, field: &str, part_export: i32| -> Vec<u8> {
+        let mut entry = Vec::new();
+        entry.extend_from_slice(&p.object_tag("Part", part_export));
+        entry.extend_from_slice(&p.none());
+        let mut s = Vec::new();
+        s.extend_from_slice(&p.bool_tag("bEnabled", true));
+        s.extend_from_slice(&p.array_tag("WeightedParts", 1, &entry));
+        s.extend_from_slice(&p.none());
+        p.struct_tag(field, "WeaponPartListData", &s)
+    };
+    let make_mfgs = |p: &mut PackageBuilder, mfg_exp: i32| -> Vec<u8> {
+        let mut grade = Vec::new();
+        grade.extend_from_slice(&p.int_tag("MinGameStage", 1));
+        grade.extend_from_slice(&p.int_tag("MaxGameStage", 100));
+        grade.extend_from_slice(&p.int_tag("ExpLevel", 1));
+        grade.extend_from_slice(&p.none());
+        let grades_arr = p.array_tag("Grades", 1, &grade);
+        let mut inner = Vec::new();
+        inner.extend_from_slice(&p.object_tag("Manufacturer", mfg_exp));
+        inner.extend_from_slice(&grades_arr);
+        inner.extend_from_slice(&p.none());
+        p.array_tag("Manufacturers", 1, &inner)
+    };
+
+    let add_bal = |p: &mut PackageBuilder,
+                   parent: i32,
+                   bal_name: &str,
+                   coll_name: &str,
+                   wt: i32,
+                   body: i32| {
+        let coll_tags = [
+            make_part_data(p, "BodyPartData", body),
+            make_part_data(p, "MaterialPartData", mat_part),
+        ];
+        let coll_payload = tagged_payload(p, &coll_tags);
+        let coll = add_child_export(p, cls_wcoll, syn_root, coll_name, coll_payload);
+        let mfgs_arr = make_mfgs(p, mfg);
+        let bal_tags = [
+            p.object_tag("InventoryDefinition", wt),
+            mfgs_arr,
+            p.object_tag("WeaponPartListCollection", coll),
+        ];
+        let bal_payload = tagged_payload(p, &bal_tags);
+        let _ = add_child_export(p, cls_wbal, parent, bal_name, bal_payload);
+    };
+
+    // Exact Mission 1 starter balance path: GD_Weap_Pistol.A_Weapons_Unique.Pistol_Dahl_Starter
+    add_bal(
+        &mut p,
+        unique_pistol_grp,
+        "Pistol_Dahl_Starter",
+        "Coll_Starter",
+        wt_pistol,
+        body_starter,
+    );
+    add_bal(&mut p, syn_root, "Pistol_Syn_1_Common", "Coll_PiCommon", wt_pistol, body_common_pi);
+    add_bal(&mut p, syn_root, "SMG_Syn_1_Common", "Coll_SmgCommon", wt_smg, body_common_smg);
+    add_bal(&mut p, syn_root, "SMG_Syn_4_VeryRare", "Coll_SmgEpic", wt_smg, body_epic_smg);
+    add_bal(&mut p, syn_root, "Shotgun_Syn_1_Common", "Coll_SgCommon", wt_sg, body_common_sg);
+
+    p.build()
+}
+
+#[test]
+fn roll_campaign_loadout_and_starter_pistol_on_synthetic_startup_package() {
+    let tmp = TempDir::new("campaign_loadout_roll");
+    let _startup = tmp.write(
+        "WillowGame/CookedPCConsole/Startup.upk",
+        &build_synthetic_campaign_startup_package(),
+    );
+
+    // 1. Standalone and session starter pistol roll cleanly with Gestalt parts & skin material.
+    let standalone = roll_bl2_starter_pistol(&tmp.0, 1, DEFAULT_LOADOUT_SEED).expect("standalone starter roll");
+    assert_eq!(standalone.balance_path.as_deref(), Some(BL2_STARTER_PISTOL_BALANCE));
+    assert_eq!(standalone.level, 1);
+    assert_eq!(standalone.weapon_type, WeaponFamily::Pistol);
+    assert_eq!(standalone.rarity_name, "Common");
+    assert_eq!(standalone.gestalt_fragments, vec!["SynStarter_Body"]);
+    assert_eq!(standalone.skin_material_path.as_deref(), Some("SynCamp.MIC_SynCommon"));
+
+    let mut session = WeaponRollSession::open(&tmp.0);
+    let via_session = session
+        .roll_starter_pistol_slot(1, DEFAULT_LOADOUT_SEED)
+        .expect("session starter roll");
+    assert_eq!(via_session, standalone);
+
+    // 2. Glacial_P rolls ONLY slot 0 (Level 1 Pistol_Dahl_Starter).
+    let glacial_profile = CampaignStartProfile::for_map("Glacial_P");
+    let (glacial_lo, _notes) = session.roll_campaign_loadout_with_report(&glacial_profile, DEFAULT_LOADOUT_SEED, None);
+    assert_eq!(glacial_lo.len(), 1, "Glacial_P must start with only 1 weapon slot filled");
+    assert_eq!(glacial_lo.slots[0].balance_path.as_deref(), Some(BL2_STARTER_PISTOL_BALANCE));
+    assert_eq!(glacial_lo.slots[0].level, 1);
+    assert_eq!(glacial_lo.slots[0].rarity_name, "Common");
+
+    // 3. SouthernShelf_P rolls Level 3 starter pistol + Level 3 Common SMG (skipping _4_VeryRare).
+    let shelf_profile = CampaignStartProfile::for_map("SouthernShelf_P");
+    let (shelf_lo, _notes) = session.roll_campaign_loadout_with_report(&shelf_profile, DEFAULT_LOADOUT_SEED, None);
+    assert_eq!(shelf_lo.len(), 2, "SouthernShelf_P must start with 2 weapons");
+    assert_eq!(shelf_lo.slots[0].balance_path.as_deref(), Some(BL2_STARTER_PISTOL_BALANCE));
+    assert_eq!(shelf_lo.slots[0].level, 3);
+    assert_eq!(shelf_lo.slots[1].weapon_type, WeaponFamily::Smg);
+    assert_eq!(shelf_lo.slots[1].level, 3);
+    assert_eq!(
+        shelf_lo.slots[1].balance_path.as_deref(),
+        Some("SynCamp.SMG_Syn_1_Common"),
+        "prefer_common_rarity must select _1_Common instead of _4_VeryRare"
+    );
+
+    // 4. Ice_P rolls Level 6 Pistol + SMG + Shotgun across 3 slots (skipping _4_VeryRare).
+    let ice_profile = CampaignStartProfile::for_map("Ice_P");
+    let (ice_lo, _notes) = session.roll_campaign_loadout_with_report(&ice_profile, DEFAULT_LOADOUT_SEED, None);
+    assert_eq!(ice_lo.len(), 3, "Ice_P must start with 3 weapons");
+    assert_eq!(ice_lo.slots[0].weapon_type, WeaponFamily::Pistol);
+    assert_eq!(ice_lo.slots[1].weapon_type, WeaponFamily::Smg);
+    assert_eq!(ice_lo.slots[2].weapon_type, WeaponFamily::Shotgun);
+    assert!(ice_lo.slots.iter().all(|s| s.level == 6));
+    assert_eq!(ice_lo.slots[1].balance_path.as_deref(), Some("SynCamp.SMG_Syn_1_Common"));
+
+    // 5. Sanctuary_P delegates identically to roll_starter_with_report(&LoadoutConfig::default(), None).
+    let sanctuary_profile = CampaignStartProfile::for_map("Sanctuary_P");
+    let (sanc_campaign, sanc_campaign_notes) =
+        session.roll_campaign_loadout_with_report(&sanctuary_profile, DEFAULT_LOADOUT_SEED, None);
+    let (sanc_default, sanc_default_notes) =
+        session.roll_starter_with_report(&LoadoutConfig::default(), None);
+    assert_eq!(sanc_campaign, sanc_default);
+    assert_eq!(sanc_campaign_notes, sanc_default_notes);
+}
+
+#[test]
+#[ignore = "reads the installed Borderlands 2 Startup.upk"]
+fn installed_bl2_starter_pistol_and_campaign_profiles_roll_cleanly() {
+    let root = find_installed_bl2_root()
+        .expect("installed Borderlands 2 folder not found (set OW_BL2_ROOT or OPENWILLOW_BL2)");
+
+    let mut session = WeaponRollSession::open(&root);
+    let starter = session
+        .roll_starter_pistol_slot(1, DEFAULT_LOADOUT_SEED)
+        .expect("GD_Weap_Pistol.A_Weapons_Unique.Pistol_Dahl_Starter must roll cleanly from Startup.upk");
+    assert_eq!(starter.balance_path.as_deref(), Some(BL2_STARTER_PISTOL_BALANCE));
+    assert_eq!(starter.weapon_type, WeaponFamily::Pistol);
+    assert_eq!(starter.level, 1);
+    assert_eq!(starter.rarity_name, "Common");
+    assert!(starter.stats.damage.is_finite() && starter.stats.damage > 0.0);
+    assert!(starter.stats.clip_size.unwrap_or(0) > 0);
+    assert!(!starter.gestalt_fragments.is_empty(), "starter pistol must have gestalt 3D fragments");
+
+    println!(
+        "[PARITY-C Startup.upk] title={:?} manufacturer={:?} rarity={} level={} damage={} clip={:?} gestalt_parts={} skin={:?}",
+        starter.formatted_title(),
+        starter.manufacturer,
+        starter.rarity_name,
+        starter.level,
+        fmt_f(starter.stats.damage, 2),
+        starter.stats.clip_size,
+        starter.gestalt_fragments.len(),
+        starter.skin_material_path,
+    );
+
+    let (gl_lo, _) = session.roll_campaign_loadout_with_report(
+        &CampaignStartProfile::for_map("Glacial_P"),
+        DEFAULT_LOADOUT_SEED,
+        None,
+    );
+    assert_eq!(gl_lo.len(), 1);
+    assert_eq!(gl_lo.slots[0].balance_path.as_deref(), Some(BL2_STARTER_PISTOL_BALANCE));
+    assert_eq!(gl_lo.slots[0].level, 1);
+    assert_eq!(gl_lo.slots[0].rarity_name, "Common");
+
+    let (ss_lo, _) = session.roll_campaign_loadout_with_report(
+        &CampaignStartProfile::for_map("SouthernShelf_P"),
+        DEFAULT_LOADOUT_SEED,
+        None,
+    );
+    assert_eq!(ss_lo.len(), 2);
+    assert_eq!(ss_lo.slots[0].balance_path.as_deref(), Some(BL2_STARTER_PISTOL_BALANCE));
+    assert_eq!(ss_lo.slots[0].level, 3);
+    assert_eq!(ss_lo.slots[1].weapon_type, WeaponFamily::Smg);
+    assert_eq!(ss_lo.slots[1].level, 3);
+    assert_eq!(ss_lo.slots[1].rarity_name, "Common");
+
+    let (ice_lo, _) = session.roll_campaign_loadout_with_report(
+        &CampaignStartProfile::for_map("Ice_P"),
+        DEFAULT_LOADOUT_SEED,
+        None,
+    );
+    assert_eq!(ice_lo.len(), 3);
+    assert!(ice_lo.slots.iter().all(|s| s.level == 6));
+    assert!(
+        ice_lo
+            .slots
+            .iter()
+            .all(|s| matches!(s.rarity_name.as_str(), "Common" | "Uncommon")),
+        "Ice_P weapons must stay Common/Uncommon, got {:?}",
+        ice_lo.slots.iter().map(|s| &s.rarity_name).collect::<Vec<_>>()
+    );
+
+    let (sanc_lo, _) = session.roll_campaign_loadout_with_report(
+        &CampaignStartProfile::for_map("Sanctuary_P"),
+        DEFAULT_LOADOUT_SEED,
+        None,
+    );
+    let (default_lo, _) = session.roll_starter_with_report(&LoadoutConfig::default(), None);
+    assert_eq!(sanc_lo, default_lo);
+}
