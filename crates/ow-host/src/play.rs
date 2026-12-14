@@ -1334,7 +1334,10 @@ impl PlayWorld {
     /// surface is hit or in headless/synthetic runs without collision geometry (lane STORY-C3,
     /// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host ground-snap heuristic).
     pub(super) fn snap_story_actor_feet_z(&self, feet_pos_uu: [f32; 3]) -> f32 {
-        if !feet_pos_uu.iter().all(|c| c.is_finite()) || self.world.brushes().is_empty() {
+        if !feet_pos_uu.iter().all(|c| c.is_finite()) {
+            return if feet_pos_uu[2].is_finite() { feet_pos_uu[2] } else { 0.0 };
+        }
+        if self.world.brushes().is_empty() {
             return feet_pos_uu[2];
         }
         const GROUND_PROBE: Shape = Shape::Cylinder { radius: 0.0, half_height: 0.0 };
@@ -1349,7 +1352,12 @@ impl PlayWorld {
             f64::from(feet_pos_uu[2]) - 360.0,
         ];
         let tr = self.world.trace(&GROUND_PROBE, start, end);
-        if tr.fraction < 1.0 && !tr.start_solid && tr.end[2].is_finite() {
+        if tr.fraction < 1.0
+            && !tr.start_solid
+            && tr.end[2].is_finite()
+            && tr.normal[2].is_finite()
+            && tr.normal[2] >= 0.5
+        {
             tr.end[2] as f32
         } else {
             feet_pos_uu[2]
@@ -1399,7 +1407,8 @@ impl PlayWorld {
                 CampaignSaveState::default()
             }
         });
-        let portals = self.story_portals.clone().unwrap_or_default();
+        let mut portals = self.story_portals.clone().unwrap_or_default();
+        portals.mark_arrived_at(origin, 0.0);
         let controller = EarlyCampaignController::for_map(&self.map_label, origin, save, portals);
         self.saved_campaign_state = Some(controller.save_state().clone());
         self.early_campaign = Some(controller);
@@ -1808,7 +1817,11 @@ impl PlayWorld {
     /// Resolves `[E]` interaction with [`Self::early_campaign`] NPCs, story pickups, switches,
     /// Catch-A-Ride consoles, turrets, and unlocked physical [`LevelTravelPortal`]s (lane STORY-C3;
     /// **UNVERIFIED**).
-    fn try_interact_early_campaign(&mut self, frame_arms_action: &mut Option<ArmsAction>) -> bool {
+    fn try_interact_early_campaign(
+        &mut self,
+        frame_arms_action: &mut Option<ArmsAction>,
+        starter_pistol_granted_this_step: &mut bool,
+    ) -> bool {
         if self.early_campaign.is_none() {
             return false;
         }
@@ -1831,10 +1844,13 @@ impl PlayWorld {
             let mut stats = self.stats.borrow_mut();
             stats.interact_uses = stats.interact_uses.saturating_add(1);
         }
-        if outcome.grant_starter_pistol {
+        if outcome.grant_starter_pistol && !*starter_pistol_granted_this_step {
+            *starter_pistol_granted_this_step = true;
             self.ensure_starter_pistol_equipped(frame_arms_action);
         }
-        if let Some(target) = outcome.level_travel {
+        if let Some(target) = outcome.level_travel
+            && !self.quit_requested
+        {
             self.trigger_early_campaign_level_travel(target);
         }
         true
@@ -6049,6 +6065,7 @@ impl Simulation for PlayWorld {
         let mut taken = 0u32;
         let shots_before = self.stats.borrow().shots.len();
         let mut frame_arms_action: Option<ArmsAction> = None;
+        let mut starter_pistol_granted_this_step = false;
         let mut frame_diagnostics: Vec<GameplayStop> = Vec::new();
         let mut frame_shot_vfx: Vec<ShotVfxEvent> = Vec::new();
         let mut frame_projectile_visuals = ProjectileVisualFrame::default();
@@ -8077,7 +8094,10 @@ impl Simulation for PlayWorld {
                     // Priority #8: Early-campaign story NPCs, pickups, switches, turrets, & travel portals
                     // (lane STORY-C3, AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED).
                     if actions.interact && !interact_consumed {
-                        let _ = self.try_interact_early_campaign(&mut frame_arms_action);
+                        let _ = self.try_interact_early_campaign(
+                            &mut frame_arms_action,
+                            &mut starter_pistol_granted_this_step,
+                        );
                     }
                 }
             }
@@ -8164,10 +8184,12 @@ impl Simulation for PlayWorld {
                 if let Some(ec) = self.early_campaign.as_ref() {
                     self.saved_campaign_state = Some(ec.save_state().clone());
                 }
-                if frame_out.grant_starter_pistol {
+                if frame_out.grant_starter_pistol && !starter_pistol_granted_this_step {
                     self.ensure_starter_pistol_equipped(&mut frame_arms_action);
                 }
-                if let Some(target) = frame_out.pending_level_travel.take() {
+                if !self.quit_requested
+                    && let Some(target) = frame_out.pending_level_travel.take()
+                {
                     self.trigger_early_campaign_level_travel(target);
                 }
                 world_discovery = frame_out.world_discovery;

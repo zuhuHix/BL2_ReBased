@@ -8235,12 +8235,17 @@ fn story_c3_glacial_combat_pistol_pickup_boss_hud_and_level_travel_carryover() {
         f64::from(cabinet_pos[2]) + half_h,
     ];
     sim.mover.view = Rotator::new(0, 0, 0);
-    let _ = sim
+    let s_pistol = sim
         .step(&[HostCommand::PlayActions(PlayActions::new(true, false, false))], FRAME_60)
         .unwrap();
     assert!(
         sim.loadout().is_some_and(|lo| !lo.slots.is_empty()),
         "looting Chapter 1 pistol cabinet must equip a starter pistol in loadout slot 0"
+    );
+    assert_eq!(
+        s_pistol.status_toast.as_deref(),
+        Some("Equipped Starter Repeater"),
+        "starter pistol pickup must fire once per step without double-granting bonus ammo"
     );
     assert!(
         sim.early_campaign()
@@ -8250,35 +8255,83 @@ fn story_c3_glacial_combat_pistol_pickup_boss_hud_and_level_travel_carryover() {
         "pistol pickup must mark FLAG_GOT_FIRST_GUN"
     );
 
-    // 3. Approach Knuckle Dragger & verify boss intro card + boss_enemy_hud + weapon damage!
-    let kd_pos = sim
-        .step(&[], FRAME_60)
+    // 2b. Flip Claptrap's power switch via [E] so Knuckle Dragger's arena wave activates.
+    let switch_pos = sim
+        .early_campaign()
         .unwrap()
+        .interactables()
+        .items()
+        .iter()
+        .find(|i| i.id == crate::early_campaign::INTERACTABLE_CLAPTRAP_POWER_SWITCH)
+        .expect("Chapter 1 must have Claptrap power switch interactable")
+        .position_uu;
+    sim.mover.location = [
+        f64::from(switch_pos[0]) - 60.0,
+        f64::from(switch_pos[1]),
+        f64::from(switch_pos[2]) + half_h,
+    ];
+    sim.mover.view = Rotator::new(0, 0, 0);
+    let s_switch = sim
+        .step(&[HostCommand::PlayActions(PlayActions::new(true, false, false))], FRAME_60)
+        .unwrap();
+    assert!(
+        sim.early_campaign()
+            .unwrap()
+            .save_state()
+            .has_story_flag(crate::early_campaign::FLAG_GLACIAL_GATE_UNLOCKED),
+        "flipping Claptrap power switch must unlock the Glacial gate and spawn Knuckle Dragger"
+    );
+
+    // 3. Approach Knuckle Dragger & verify boss intro card + boss_enemy_hud + live weapon damage!
+    let kd = s_switch
         .story_actors
         .iter()
         .find(|a| a.archetype == ow_assets::story_cast::StoryActorArchetype::BossKnuckleDragger)
-        .map(|a| a.feet_pos_uu);
-    if let Some(kd) = kd_pos {
-        sim.mover.location = [
-            f64::from(kd[0]) - 220.0,
-            f64::from(kd[1]),
-            f64::from(kd[2]) + half_h,
-        ];
-        sim.mover.view = Rotator::new(0, 0, 0);
-        let s_boss = sim.step(&[], FRAME_60).unwrap();
-        assert!(
-            s_boss.boss_intro_card.is_some(),
-            "approaching Knuckle Dragger must trigger BossIntroCardView"
-        );
-        assert!(
-            s_boss
-                .hud
-                .as_ref()
-                .and_then(|h| h.boss_enemy_hud.as_ref())
-                .is_some(),
-            "engaged Knuckle Dragger must populate HudSnapshot::boss_enemy_hud"
-        );
-    }
+        .expect("Knuckle Dragger must be visible after flipping power switch")
+        .feet_pos_uu;
+    sim.mover.location = [
+        f64::from(kd[0]) - 220.0,
+        f64::from(kd[1]),
+        f64::from(kd[2]) + half_h,
+    ];
+    sim.mover.view = Rotator::new(0, 0, 0);
+    let s_boss = sim.step(&[], FRAME_60).unwrap();
+    assert!(
+        s_boss.boss_intro_card.is_some(),
+        "approaching Knuckle Dragger must trigger BossIntroCardView"
+    );
+    let boss_before = s_boss
+        .hud
+        .as_ref()
+        .and_then(|h| h.boss_enemy_hud.as_ref())
+        .expect("engaged Knuckle Dragger must populate HudSnapshot::boss_enemy_hud")
+        .clone();
+    assert!(boss_before.health_frac > 0.99);
+
+    // Fire the newly equipped starter pistol directly at Knuckle Dragger and verify HP drops + target HUD activates.
+    let mut fire_in = PlayInput::default();
+    fire_in.fire = true;
+    let _ = sim.step(&[HostCommand::Play(fire_in)], FRAME_60).unwrap();
+    let s_after_hit = sim.step(&[HostCommand::Play(PlayInput::default())], FRAME_60).unwrap();
+    let boss_after = s_after_hit
+        .hud
+        .as_ref()
+        .and_then(|h| h.boss_enemy_hud.as_ref())
+        .expect("damaged Knuckle Dragger must remain in HudSnapshot::boss_enemy_hud");
+    assert!(
+        boss_after.health_frac < boss_before.health_frac,
+        "firing at Knuckle Dragger must reduce boss health via apply_early_campaign_weapon_hits ({} -> {})",
+        boss_before.health_frac,
+        boss_after.health_frac
+    );
+    assert!(
+        s_after_hit
+            .hud
+            .as_ref()
+            .and_then(|h| h.target_enemy_hud.as_ref())
+            .is_some(),
+        "aiming/firing at Knuckle Dragger must populate HudSnapshot::target_enemy_hud"
+    );
 
     // 4. Mark Chapter 1 exit unlocked, stand at the Southern Shelf portal, and press [E] to travel.
     let portal_pos = sim
