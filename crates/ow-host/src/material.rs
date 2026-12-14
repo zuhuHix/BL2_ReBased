@@ -67,6 +67,32 @@ pub const SKY_MASTER: &str = "Common_Materials.Sky.Mat_SkyTimeOfDay_Master";
 /// The stripped aurora borealis master graph placed on `Common_Materials.Sky.BorealisMesh` in `Sanctuary_Light`;
 /// controlled at runtime by `WillowSeqAct_DayNightCycle_0` via scalar `p_EnableAurara` (0.0 in daytime; UNVERIFIED).
 pub const AURORA_MASTER: &str = "Common_Materials.Sky.Master_ArauraBorealis";
+/// Untextured depth-faded fogsheet master (`Color` + `Opacity`, `BLEND_Translucent`, `MLM_Unlit`); shadow instances
+/// (`Mati_FogsheetShadowThick`, etc.) carry `Color = (0, 0, 0)` and zero cooked textures (UNVERIFIED).
+pub const FOGSHEET_MASTER: &str = "Common_Meshes.FogSheets.Mat_Fogsheet";
+/// Volumetric light glow master (`Color`, `Opacity`, `Brightness`, cooked `Round_Sphere_Dif` with zero-black border;
+/// UNVERIFIED host visual approximation).
+pub const VOLUMETRIC_ENV_MASTER: &str = "FX_ENV_Lights.Materials.Mat_VolumetricEnvironment";
+/// Unreal Engine invisible `NoDraw` master (`BLEND_Masked`, zero cooked textures, stripped `OpacityMask = 0.0`;
+/// UNVERIFIED host policy).
+pub const NO_DRAW_MASTER: &str = "Common_Materials.Environment.Master_NoDraw";
+/// Volumetric spotlight cone master (`BeamColor` vector parameter, `BLEND_Additive`; UNVERIFIED).
+const LIGHT_CONE_MOD_MASTER: &str = "Env_Fridge.Materials.Mat_LightConeMod";
+/// Ice-rock master whose cooked `p_InternalGlowTexture` is `Ice_Dif` while its primary surface is `Snow_Dif`
+/// tinted by `p_DiffuseColor` (UNVERIFIED host visual approximation).
+const ICE_ROCK_MASTER: &str = "Prop_Skybox.MoveMe.Master_IceRock";
+/// Glacial ice-pack material whose cooked textures include bright cyan `Ice_Dif` alongside `SnowDrift_01_Dif`
+/// (UNVERIFIED host visual approximation).
+const MAT_ICE_PATH: &str = "Prop_Skybox.MoveMe.Mat_Ice";
+/// Radial sphere falloff texture (`border_max_rgb == 0`, white center) used to approximate
+/// [`VOLUMETRIC_ENV_MASTER`] additively without hard quad edges (UNVERIFIED).
+const VOLUMETRIC_ENV_SPHERE_TEX: &str = "FX_Shared_Gradients.Textures.Round_Sphere_Dif";
+/// Subtle cool icy linear tint applied to `Prop_Skybox.MoveMe.Mat_Ice` over `SnowDrift_01_Dif` so ice packs read
+/// as frosty glacial ice rather than bright neon cyan `Ice_Dif` (UNVERIFIED host visual approximation).
+const MAT_ICE_TINT_LINEAR: [f32; 3] = [0.78, 0.88, 0.96];
+/// World-up snow overlay coverage used for `Master_Rocks` instances with cooked `sw_VertexPaint = true` and an
+/// explicit snow `p_DiffuseVertexPaint` override (UNVERIFIED host visual approximation).
+const SNOW_VERTEX_PAINT_COVERAGE: f32 = 0.85;
 /// The strip's width: `Time_of_Day / 256` is the column (`prepare_level.py` `SKY_TIME_AXIS`; UNVERIFIED as the
 /// graph's mapping, which is stripped).
 pub const SKY_TIME_AXIS: f32 = 256.0;
@@ -307,6 +333,89 @@ pub const INSPECTED_COLOR_FALLBACKS: &[InspectedColorFallback] = &[
         normal: None,
         emissive: None,
     },
+    InspectedColorFallback {
+        material: "Prop_Skybox.MoveMe.Mat_SolidSnowDeco",
+        base: None,
+        color: "Prop_Aliens.Textures.SnowDrift_01_Dif",
+        normal: Some("Prop_Rocks_02.Textures.WasteLandRock_Nrm"),
+        emissive: None,
+    },
+    // Empirically inspected snow/ice/tree fallbacks (Glacial_P / SouthernShelf_P / Ice_P; UNVERIFIED host
+    // visual approximations): Mat_Ice and Mat_Ice_NoEmissive carry SnowDrift_01_Dif alongside saturated cyan
+    // Ice_Dif (placed on Snowpile02/03, Icicles, and IcePack); Mat_IceFalls shares DirtySnow_Dif with its child
+    // Mati_Icicles; Mati_SwampBranch carries WinterWillowRoot_Dif alongside GrasslandsBarrens_Dif.
+    InspectedColorFallback {
+        material: "Prop_Skybox.MoveMe.Mat_Ice",
+        base: None,
+        color: "Prop_Aliens.Textures.SnowDrift_01_Dif",
+        normal: None,
+        emissive: None,
+    },
+    InspectedColorFallback {
+        material: "Test_Carl.Materials.Mat_Ice_NoEmissive",
+        base: None,
+        color: "Prop_Aliens.Textures.SnowDrift_01_Dif",
+        normal: None,
+        emissive: None,
+    },
+    InspectedColorFallback {
+        material: "Prop_IcePack.Material.Mat_IceFalls",
+        base: None,
+        color: "Prop_Terrain.Textures.DirtySnow_Dif",
+        normal: Some("Prop_IcePack.Texture.Falls_Nrm"),
+        emissive: None,
+    },
+    InspectedColorFallback {
+        material: "Prop_Trees.Materials.Mati_SwampBranch",
+        base: Some("Prop_Trees.Materials.Mat_SwampBranch"),
+        color: "Prop_Plants.Textures.WinterWillowRoot_Dif",
+        normal: None,
+        emissive: None,
+    },
+];
+
+/// Base-material fallback table for opaque material families where every child instance shares the same stripped
+/// graph and primary cooked diffuse (`UNVERIFIED` host visual approximations):
+/// - `Master_IceRock` (and all `MasterMati_IceRock` / `Mati_IceRock*` / `Mati_IceBlock` instances) binds saturated
+///   cyan `Ice_Dif` to `p_InternalGlowTexture` while its primary cooked surface is `Snow_Dif`;
+/// - glacier base variants (`Mat_GlacierNoEmissive*`, `Mat_Glacier_Rotate` / `Mati_Galcier_Rotate`,
+///   `Mat_GlacierLightEmissive*`) share `GlacierFront_Dif` + `GlacierFront_Nrm`.
+const INSPECTED_BASE_COLOR_FALLBACKS: &[InspectedColorFallback] = &[
+    InspectedColorFallback {
+        material: ICE_ROCK_MASTER,
+        base: Some(ICE_ROCK_MASTER),
+        color: "Prop_Terrain.Textures.Snow_Dif",
+        normal: Some("Prop_Skybox.MoveMe.Ice_Nrm"),
+        emissive: None,
+    },
+    InspectedColorFallback {
+        material: "Prop_Glacier.Materials.Mat_GlacierNoEmissive",
+        base: Some("Prop_Glacier.Materials.Mat_GlacierNoEmissive"),
+        color: "Prop_Glacier.Textures.GlacierFront_Dif",
+        normal: Some("Prop_Glacier.Textures.GlacierFront_Nrm"),
+        emissive: None,
+    },
+    InspectedColorFallback {
+        material: "Prop_Glacier.Materials.Mat_GlacierNoEmissive_2x",
+        base: Some("Prop_Glacier.Materials.Mat_GlacierNoEmissive_2x"),
+        color: "Prop_Glacier.Textures.GlacierFront_Dif",
+        normal: Some("Prop_Glacier.Textures.GlacierFront_Nrm"),
+        emissive: None,
+    },
+    InspectedColorFallback {
+        material: "Prop_Glacier.Materials.Mat_Glacier_Rotate",
+        base: Some("Prop_Glacier.Materials.Mat_Glacier_Rotate"),
+        color: "Prop_Glacier.Textures.GlacierFront_Dif",
+        normal: Some("Prop_Glacier.Textures.GlacierFront_Nrm"),
+        emissive: None,
+    },
+    InspectedColorFallback {
+        material: "Env_Glacial.Materials.Mat_GlacierLightEmissive",
+        base: Some("Env_Glacial.Materials.Mat_GlacierLightEmissive"),
+        color: "Prop_Glacier.Textures.GlacierFront_Dif",
+        normal: Some("Prop_Glacier.Textures.GlacierFront_Nrm"),
+        emissive: None,
+    },
 ];
 
 /// Base linear RGB snow albedo used when blending world-up snow top-coating on materials carrying
@@ -396,12 +505,22 @@ const INSPECTED_DIFFUSE_TINTS: &[(&str, &str, &str)] = &[(
 /// Ported from `tools/prepare_level.py` `INSPECTED_UNLIT_CONSTANT_COLORS` (UNVERIFIED host approximation).
 const INSPECTED_UNLIT_CONSTANT_COLORS: &[(&str, &str, &str)] = &[
     (
+        "Common_Materials.Hyperion.Master_HyperionEye",
+        "Common_Materials.Hyperion.Master_HyperionEye",
+        "p_EyeColorA",
+    ),
+    (
         "Common_Materials.Hyperion.Master_HyperionEye_INST",
         "Common_Materials.Hyperion.Master_HyperionEye",
         "p_EyeColorA",
     ),
     (
         "Char_ClapTrap.Materials.Mati_ClapTrapLensTeal",
+        "Common_Materials.Hyperion.Master_HyperionEye",
+        "p_EyeColorA",
+    ),
+    (
+        "Char_ClapTrap.Materials.Mati_ClapTrapLensScripted",
         "Common_Materials.Hyperion.Master_HyperionEye",
         "p_EyeColorA",
     ),
@@ -3016,7 +3135,26 @@ impl Reader<'_> {
                 (None, None)
             }
         };
-        if let Some(regular_tex) = self.regular_diffuse_fallback(path, immediate_parent.as_deref())
+        if is_no_draw_material(&info) {
+            // `Master_NoDraw` is cooked `BLEND_Masked` with zero textures and stripped `OpacityMask = 0.0`;
+            // routing its effective blend to `Translucent` with `DiffuseSource::None` lets `DrawPlan` skip it
+            // cleanly instead of drawing solid grey placeholder geometry (UNVERIFIED host visual policy).
+            info.blend = Blend::Translucent;
+            info.diffuse = DiffuseSource::None;
+        } else if is_volumetric_env_material(&info)
+            && volumetric_env_tint(&info).is_some()
+            && find_cooked_texture(&info, VOLUMETRIC_ENV_SPHERE_TEX, &|t| {
+                self.texture_class(t)
+            })
+            .is_some()
+        {
+            // `Mat_VolumetricEnvironment` is cooked `BLEND_Translucent` with opaque DXT1 `Round_Sphere_Dif`
+            // (border_max_rgb == 0, white center); approximating it as `Blend::Additive` renders a soft tinted
+            // glow halo driven by cooked `Color` / `Opacity` / `Brightness` with zero hard quad edges (UNVERIFIED).
+            info.blend = Blend::Additive;
+            info.diffuse = diffuse_source_for(path, material, &info, &|t| self.texture_class(t));
+        } else if let Some(regular_tex) =
+            self.regular_diffuse_fallback(path, immediate_parent.as_deref())
         {
             info.diffuse = DiffuseSource::RegularFallback(regular_tex);
         } else {
@@ -3940,6 +4078,73 @@ pub fn is_disabled_aurora(info: &MaterialInfo) -> bool {
     }
 }
 
+/// Whether `info` is an untextured depth-faded fogsheet (`Common_Meshes.FogSheets.Mat_Fogsheet`) whose stripped
+/// UE3 shader computes procedural depth/distance fade with no alpha texture. Keeping `DiffuseSource::None` ensures
+/// shadow fogsheets (`Mati_FogsheetShadowThick`, `Color = (0, 0, 0)`) are skipped cleanly by `DrawPlan` rather than
+/// rendering as opaque solid black quads (UNVERIFIED host visual policy).
+pub fn is_fogsheet_material(info: &MaterialInfo) -> bool {
+    info.base
+        .as_deref()
+        .map(strip_package_prefix)
+        .is_some_and(|b| b.eq_ignore_ascii_case(FOGSHEET_MASTER))
+        && info.cooked_textures.is_empty()
+}
+
+/// Whether `info` is an invisible `Common_Materials.Environment.Master_NoDraw` material with no cooked textures
+/// (stripped UE3 `OpacityMask = 0.0`, e.g. `Env_Ice.Materials.Mati_IceRoad_Transparent`; UNVERIFIED host policy).
+fn is_no_draw_material(info: &MaterialInfo) -> bool {
+    info.base
+        .as_deref()
+        .map(strip_package_prefix)
+        .is_some_and(|b| b.eq_ignore_ascii_case(NO_DRAW_MASTER))
+        && info.cooked_textures.is_empty()
+}
+
+/// Whether `info`'s base material is [`VOLUMETRIC_ENV_MASTER`].
+fn is_volumetric_env_material(info: &MaterialInfo) -> bool {
+    info.base
+        .as_deref()
+        .map(strip_package_prefix)
+        .is_some_and(|b| b.eq_ignore_ascii_case(VOLUMETRIC_ENV_MASTER))
+}
+
+/// Computes the soft additive linear RGB glow tint for [`VOLUMETRIC_ENV_MASTER`] from its cooked `Color`,
+/// `Opacity`, and `Brightness` parameters. Returns `None` when disabled (`Opacity <= 0.0`) or black
+/// (`Color <= 0.001`) so invisible/black volumetric cards stay skipped (UNVERIFIED host visual approximation).
+fn volumetric_env_tint(info: &MaterialInfo) -> Option<[f32; 3]> {
+    if !is_volumetric_env_material(info) {
+        return None;
+    }
+    let opacity = info
+        .scalar("Opacity")
+        .filter(|v| v.is_finite())
+        .unwrap_or(1.0);
+    if opacity <= 0.0 {
+        return None;
+    }
+    let color = info.vector("Color").and_then(valid_rgb)?;
+    if color[0].max(color[1]).max(color[2]) <= 0.001 {
+        return None;
+    }
+    let brightness = info
+        .scalar("Brightness")
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(1.0);
+    let scale = (opacity.clamp(0.0, 1.0) * brightness.clamp(0.0, 4.0) * 0.22).clamp(0.0, 0.85);
+    if scale <= 0.001 {
+        return None;
+    }
+    Some([color[0] * scale, color[1] * scale, color[2] * scale])
+}
+
+/// Whether `path` names one of the cooked snow diffuse textures used by glacier and snow-rock shaders.
+fn is_cooked_snow_texture(path: &str) -> bool {
+    let short = strip_package_prefix(path);
+    short.eq_ignore_ascii_case("Prop_Terrain.Textures.Snow_Dif")
+        || short.eq_ignore_ascii_case("Prop_Terrain.Textures.DirtySnow_Dif")
+        || short.eq_ignore_ascii_case("Prop_Aliens.Textures.SnowDrift_01_Dif")
+}
+
 /// Secondary overlay/FX/detail/stub texture names that should not beat a surface's own primary texture when a
 /// cooked material lists several `_Dif` or plain textures (UNVERIFIED host heuristic).
 fn is_secondary_overlay_name(path: &str) -> bool {
@@ -4046,21 +4251,26 @@ fn find_cooked_texture<'a>(
         })
 }
 
-/// Matches `INSPECTED_COLOR_FALLBACKS` for `path` (opaque materials only, matching `prepare_level.py`).
+/// Matches `INSPECTED_COLOR_FALLBACKS` (exact material path) or `INSPECTED_BASE_COLOR_FALLBACKS` (base material
+/// family) for `path` (opaque materials only, matching `prepare_level.py`).
 fn inspected_color_fallback(path: &str, info: &MaterialInfo) -> Option<&'static InspectedColorFallback> {
     if info.blend != Blend::Opaque {
         return None;
     }
-    let short = strip_package_prefix(path);
-    let entry = INSPECTED_COLOR_FALLBACKS
-        .iter()
-        .find(|e| e.material.eq_ignore_ascii_case(short))?;
-    let expected_base = entry.base.unwrap_or(entry.material);
     let actual_base = info.base.as_deref().map(strip_package_prefix)?;
-    if !actual_base.eq_ignore_ascii_case(expected_base) {
-        return None;
+    let short = strip_package_prefix(path);
+    if let Some(entry) = INSPECTED_COLOR_FALLBACKS
+        .iter()
+        .find(|e| e.material.eq_ignore_ascii_case(short))
+    {
+        let expected_base = entry.base.unwrap_or(entry.material);
+        if actual_base.eq_ignore_ascii_case(expected_base) {
+            return Some(entry);
+        }
     }
-    Some(entry)
+    INSPECTED_BASE_COLOR_FALLBACKS
+        .iter()
+        .find(|e| actual_base.eq_ignore_ascii_case(e.base.unwrap_or(e.material)))
 }
 
 /// Matches `INSPECTED_SCENE_RECIPES` for `path`.
@@ -4247,6 +4457,39 @@ pub fn resolve_diffuse_tint(path: &str, info: &MaterialInfo) -> [f32; 3] {
             }
         }
     }
+    if let Some(tint) = volumetric_env_tint(info) {
+        return tint;
+    }
+    if is_fogsheet_material(info) {
+        if let Some(rgb) = info.vector("Color").and_then(valid_rgb)
+            && rgb[0].max(rgb[1]).max(rgb[2]) > 0.001
+            && let Some(op) = info.scalar("Opacity").filter(|v| v.is_finite() && *v > 0.0)
+        {
+            let s = op.clamp(0.0, 1.0);
+            return [rgb[0] * s, rgb[1] * s, rgb[2] * s];
+        }
+        return [1.0, 1.0, 1.0];
+    }
+    if let Some(actual_base) = info.base.as_deref().map(strip_package_prefix) {
+        if actual_base.eq_ignore_ascii_case(LIGHT_CONE_MOD_MASTER)
+            && let Some(rgb) = info.vector("BeamColor").and_then(valid_rgb)
+            && rgb[0].max(rgb[1]).max(rgb[2]) > 0.001
+        {
+            // Soft additive tint for volumetric light cone beams (UNVERIFIED host calibration).
+            return [rgb[0] * 0.40, rgb[1] * 0.40, rgb[2] * 0.40];
+        }
+        if actual_base.eq_ignore_ascii_case(ICE_ROCK_MASTER)
+            && let Some(rgb) = info.vector("p_DiffuseColor").and_then(valid_rgb)
+            && rgb.iter().all(|&c| (0.05..=2.0).contains(&c))
+        {
+            return rgb;
+        }
+        if short.eq_ignore_ascii_case(MAT_ICE_PATH)
+            && actual_base.eq_ignore_ascii_case(MAT_ICE_PATH)
+        {
+            return MAT_ICE_TINT_LINEAR;
+        }
+    }
     for &param in DIFFUSE_TINT_PARAMS {
         if let Some(rgb) = info.vector(param).and_then(valid_rgb)
             && rgb.iter().all(|&c| (0.05..=2.0).contains(&c))
@@ -4397,6 +4640,9 @@ pub fn resolve_specular_power(info: &MaterialInfo) -> f32 {
 ///    default `1.0`) as coverage strength.
 /// 2. Opaque lit glacier/ice-rock materials (`SNOW_CAPPED_GLACIER_BASES`) whose cooked texture list
 ///    explicitly contains `Snow_Dif` or `SnowDrift_01_Dif`.
+/// 3. Opaque/masked lit `Master_Rocks` instances carrying decoded static switch `sw_VertexPaint = true`
+///    and an explicit nearest non-stub `p_DiffuseVertexPaint` override naming a cooked snow diffuse
+///    (`Mati_GlacierTrim`, `Mati_GlacierRocks*VertexPaint`, `Mati_BugBuilding_Snow`, `Mati_DoorTire_Snow`).
 pub fn resolve_snow_overlay(material: &SceneMaterial, info: &MaterialInfo) -> [f32; 4] {
     if info.unlit() || !matches!(info.blend, Blend::Opaque | Blend::Masked) {
         return [0.0; 4];
@@ -4423,6 +4669,28 @@ pub fn resolve_snow_overlay(material: &SceneMaterial, info: &MaterialInfo) -> [f
                 .map(|v| v.clamp(0.25, 2.0))
                 .unwrap_or(1.0);
             return [rgb[0], rgb[1], rgb[2], coverage];
+        }
+    }
+    if info.static_switch("sw_VertexPaint") == Some(true) {
+        let nearest_vp_tex = material
+            .textures
+            .iter()
+            .filter(|t| {
+                t.parameter
+                    .as_deref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case("p_DiffuseVertexPaint"))
+            })
+            .min_by_key(|t| t.depth);
+        if let Some(vp) = nearest_vp_tex
+            && !is_stub_texture(&vp.path)
+            && is_cooked_snow_texture(&vp.path)
+        {
+            return [
+                SNOW_OVERLAY_BASE_LINEAR[0],
+                SNOW_OVERLAY_BASE_LINEAR[1],
+                SNOW_OVERLAY_BASE_LINEAR[2],
+                SNOW_VERTEX_PAINT_COVERAGE,
+            ];
         }
     }
     if info.blend == Blend::Opaque
@@ -4517,8 +4785,17 @@ pub fn diffuse_source_for(
     info: &MaterialInfo,
     class_of: &dyn Fn(&str) -> Option<String>,
 ) -> DiffuseSource {
-    if is_disabled_aurora(info) {
+    if is_disabled_aurora(info) || is_fogsheet_material(info) || is_no_draw_material(info) {
         return DiffuseSource::None;
+    }
+    if is_volumetric_env_material(info) {
+        return if volumetric_env_tint(info).is_some()
+            && let Some(found) = find_cooked_texture(info, VOLUMETRIC_ENV_SPHERE_TEX, class_of)
+        {
+            DiffuseSource::InspectedFallback(found.to_string())
+        } else {
+            DiffuseSource::None
+        };
     }
     if !diffuse_candidates(material).is_empty() {
         return DiffuseSource::Named;
