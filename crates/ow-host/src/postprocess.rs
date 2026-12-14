@@ -11,6 +11,8 @@
 //! ink weights are clean-room host visual approximations written from the `wgpu` 30.0.1 API and
 //! public rendering maths, not confirmed against live `Borderlands2.exe` captures.
 
+use std::sync::OnceLock;
+
 use ow_assets::texture::TextureAsset;
 use ow_core::num::pow_f32;
 
@@ -52,6 +54,55 @@ pub const MIN_EFFECTIVE_BLOOM_THRESHOLD: f32 = 0.90;
 /// and `.g = linear view-space depth in uu` (`0.0` sentinel for sky) so the resolve pass executes a
 /// fast 2x2 depth-aware bilateral upsample without bleeding across depth discontinuities.
 pub const SSAO_TARGET_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
+
+/// Minimum supported internal 3D render scale (`0.5x`; **UNVERIFIED** host performance profile).
+pub const MIN_RENDER_SCALE: f32 = 0.5;
+/// Maximum supported internal 3D render scale (`1.0x` native; **UNVERIFIED** host performance profile).
+pub const MAX_RENDER_SCALE: f32 = 1.0;
+/// Default internal 3D render scale (`1.0x` native; **UNVERIFIED** host performance profile).
+pub const DEFAULT_RENDER_SCALE: f32 = 1.0;
+/// Integrated/software/virtual GPU internal 3D render scale (`0.75x`, e.g. `960x540` for `1280x720`,
+/// bilinearly upscaled to native target before HUD compositing; **UNVERIFIED** host performance profile).
+pub const INTEGRATED_GPU_RENDER_SCALE: f32 = 0.75;
+
+/// Parses and clamps an `OW_RENDER_SCALE` override string into [`MIN_RENDER_SCALE`]..=[`MAX_RENDER_SCALE`].
+fn parse_render_scale(raw: &str) -> Option<f32> {
+    let v: f32 = raw.trim().parse().ok()?;
+    if v.is_finite() {
+        Some(v.clamp(MIN_RENDER_SCALE, MAX_RENDER_SCALE))
+    } else {
+        None
+    }
+}
+
+/// Returns the cached `OW_RENDER_SCALE` environment override (parsed once via [`OnceLock`], clamped
+/// to `0.5..=1.0`), or `None` when unset or invalid (**UNVERIFIED** host performance override).
+pub fn env_render_scale_override() -> Option<f32> {
+    static OVERRIDE: OnceLock<Option<f32>> = OnceLock::new();
+    *OVERRIDE.get_or_init(|| {
+        let raw = std::env::var("OW_RENDER_SCALE").ok()?;
+        parse_render_scale(&raw)
+    })
+}
+
+/// Computes the internal 3D offscreen target dimensions `(scene_w, scene_h)` for a native
+/// `(target_w, target_h)` surface at `render_scale` (clamped to `0.5..=1.0`; each dimension is
+/// `>= 1` and `<= target.max(1)`).
+pub fn scaled_size(target_w: u32, target_h: u32, render_scale: f32) -> (u32, u32) {
+    let tw = target_w.max(1);
+    let th = target_h.max(1);
+    let scale = if render_scale.is_finite() {
+        render_scale.clamp(MIN_RENDER_SCALE, MAX_RENDER_SCALE)
+    } else {
+        DEFAULT_RENDER_SCALE
+    };
+    if scale >= MAX_RENDER_SCALE - 1e-4 {
+        return (tw, th);
+    }
+    let sw = ((f64::from(tw) * f64::from(scale)).round() as u32).clamp(1, tw);
+    let sh = ((f64::from(th) * f64::from(scale)).round() as u32).clamp(1, th);
+    (sw, sh)
+}
 
 /// Bytes of `BloomParams` uniform (`2 x vec4<f32>`).
 const BLOOM_PARAMS_BYTES: u64 = 32;
@@ -807,9 +858,12 @@ fn apply_down_post_process(linear_rgb: vec3<f32>, uv: vec2<f32>) -> vec3<f32> {
 const RESOLVE_SHADER_ENTRY: &str = r#"
 @fragment
 fn fs_resolve(in: VsOut) -> @location(0) vec4<f32> {
-    let max_c = vec2<i32>(max(i32(pp.size_near_ink.x) - 1, 0), max(i32(pp.size_near_ink.y) - 1, 0));
-    let c = clamp_coord(vec2<i32>(in.pos.xy), max_c);
-    let center = textureLoad(scene_color, c, 0);
+    let scene_dim = vec2<f32>(max(pp.size_near_ink.x, 1.0), max(pp.size_near_ink.y, 1.0));
+    let max_c = vec2<i32>(max(i32(scene_dim.x) - 1, 0), max(i32(scene_dim.y) - 1, 0));
+    let c = clamp_coord(vec2<i32>(floor(in.uv * scene_dim)), max_c);
+    // Bilinearly sample offscreen HDR scene colour so render_scale < 1.0 upscales cleanly to native
+    // target resolution while hitting exact texel centres at render_scale == 1.0.
+    let center = textureSampleLevel(scene_color, linear_sampler, in.uv, 0.0);
     let d_c = load_depth(c, max_c);
 
     var rgb = center.rgb;
@@ -1238,6 +1292,14 @@ pub struct PostProcessConfig {
     pub hdr_enabled: bool,
     /// Screen-space reverse-Z ambient occlusion strength (`0.0` disables SSAO).
     pub ssao_strength: f32,
+    /// Master toggle for the half-resolution reverse-Z SSAO pass (`false` skips the SSAO render
+    /// pass completely and forces `ssao_strength = 0.0` in resolve; **UNVERIFIED** host performance
+    /// toggle).
+    pub ssao_enabled: bool,
+    /// Internal 3D offscreen render scale in `0.5..=1.0` (`1.0` = native resolution; `< 1.0`
+    /// renders HDR + depth at [`scaled_size`] and bilinearly upscales during resolve while HUD/UI
+    /// compositing stays at full native resolution; **UNVERIFIED** host performance toggle).
+    pub render_scale: f32,
     /// Comic ink outline strength (`0.0` disables ink outlines).
     pub ink_strength: f32,
     /// Pre-tonemap HDR exposure gain for world geometry.
@@ -1256,6 +1318,8 @@ impl Default for PostProcessConfig {
             settings: PostProcessSettings::default(),
             hdr_enabled: false,
             ssao_strength: DEFAULT_SSAO_STRENGTH,
+            ssao_enabled: true,
+            render_scale: DEFAULT_RENDER_SCALE,
             ink_strength: DEFAULT_WORLD_INK_STRENGTH,
             hdr_exposure_gain: DEFAULT_HDR_EXPOSURE_GAIN,
             sky_exposure_gain: DEFAULT_SKY_EXPOSURE_GAIN,
@@ -1466,7 +1530,7 @@ pub fn pack_resolve_params_with_ink(
     let finite = |v: f32, fb: f32| if v.is_finite() { v } else { fb };
     let hdr_flag = if config.hdr_enabled { 1.0 } else { 0.0 };
     let lut_flag = if config.hdr_enabled && has_lut { 1.0 } else { 0.0 };
-    let ssao = if config.hdr_enabled {
+    let ssao = if config.hdr_enabled && config.ssao_enabled {
         finite(config.ssao_strength, DEFAULT_SSAO_STRENGTH).clamp(0.0, 1.0)
     } else {
         0.0
@@ -1572,6 +1636,7 @@ pub struct PostProcessPass {
     ssao_params: wgpu::Buffer,
     resolve_params: wgpu::Buffer,
     last_dof_pass_count: u32,
+    last_ssao_pass_count: u32,
     targets: Option<Targets>,
 }
 
@@ -1880,9 +1945,14 @@ impl PostProcessPass {
         let ssao_params = make_uniform("postprocess ssao params", SSAO_PARAMS_BYTES);
         let resolve_params = make_uniform("postprocess resolve params", RESOLVE_PARAMS_BYTES);
 
+        let mut config = PostProcessConfig::default();
+        if let Some(scale) = env_render_scale_override() {
+            config.render_scale = scale;
+        }
+
         Ok(Self {
             output_format,
-            config: PostProcessConfig::default(),
+            config,
             has_lut: false,
             linear_sampler,
             lut_view,
@@ -1903,6 +1973,7 @@ impl PostProcessPass {
             ssao_params,
             resolve_params,
             last_dof_pass_count: 0,
+            last_ssao_pass_count: 0,
             targets: None,
         })
     }
@@ -1945,9 +2016,65 @@ impl PostProcessPass {
         self.config.down_post_process = params.sanitized();
     }
 
+    /// Sets the internal 3D render scale (clamped to `0.5..=1.0`; non-finite falls back to `1.0`;
+    /// **UNVERIFIED** host performance setting).
+    pub fn set_render_scale(&mut self, scale: f32) {
+        self.config.render_scale = if scale.is_finite() {
+            scale.clamp(MIN_RENDER_SCALE, MAX_RENDER_SCALE)
+        } else {
+            DEFAULT_RENDER_SCALE
+        };
+    }
+
+    /// Current effective internal 3D render scale in `0.5..=1.0`.
+    pub fn render_scale(&self) -> f32 {
+        if self.config.render_scale.is_finite() {
+            self.config
+                .render_scale
+                .clamp(MIN_RENDER_SCALE, MAX_RENDER_SCALE)
+        } else {
+            DEFAULT_RENDER_SCALE
+        }
+    }
+
+    /// Enables or disables the half-resolution reverse-Z SSAO pass (`false` skips the SSAO render
+    /// pass and forces `ssao_strength = 0.0` during resolve; **UNVERIFIED** host performance setting).
+    pub fn set_ssao_enabled(&mut self, enabled: bool) {
+        self.config.ssao_enabled = enabled;
+    }
+
+    /// Whether the half-resolution reverse-Z SSAO pass is enabled.
+    pub fn ssao_enabled(&self) -> bool {
+        self.config.ssao_enabled
+    }
+
+    /// Applies the integrated/software GPU (`true`: `0.75x` internal 3D render scale unless
+    /// overridden by `OW_RENDER_SCALE`, SSAO disabled while keeping ACES tonemap, BL2 grading,
+    /// bloom, and comic ink intact) or discrete GPU (`false`: `1.0x` unless overridden by
+    /// `OW_RENDER_SCALE`, SSAO enabled) post-process profile (**UNVERIFIED** host performance profile).
+    pub fn set_integrated_gpu_profile(&mut self, integrated: bool) {
+        let base_scale = if integrated {
+            INTEGRATED_GPU_RENDER_SCALE
+        } else {
+            DEFAULT_RENDER_SCALE
+        };
+        self.config.render_scale = env_render_scale_override().unwrap_or(base_scale);
+        self.config.ssao_enabled = !integrated;
+    }
+
+    /// Current allocated offscreen HDR/depth scene texture dimensions, if initialized.
+    pub fn scene_size(&self) -> Option<(u32, u32)> {
+        self.targets.as_ref().map(|t| (t.width, t.height))
+    }
+
     #[cfg(test)]
     pub(crate) fn last_dof_pass_count(&self) -> u32 {
         self.last_dof_pass_count
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_ssao_pass_count(&self) -> u32 {
+        self.last_ssao_pass_count
     }
 
     /// Whether a decoded 256x16 colour-grading LUT texture is currently active.
@@ -1997,15 +2124,17 @@ impl PostProcessPass {
     }
 
     /// Ensures the offscreen `Rgba16Float` HDR colour target, sampleable reverse-Z `Depth32Float`
-    /// depth target, and quarter-res bloom ping-pong targets exist for `(width, height)`, returning
-    /// `(scene_color_view, scene_depth_view)` for the main scene render pass.
+    /// depth target, and quarter-res bloom ping-pong targets exist for `(width, height)` scaled by
+    /// [`Self::render_scale`], returning `(scene_color_view, scene_depth_view)` for the main scene
+    /// render pass.
     pub fn begin_scene(
         &mut self,
         device: &wgpu::Device,
         width: u32,
         height: u32,
     ) -> (wgpu::TextureView, wgpu::TextureView) {
-        self.ensure_targets(device, width, height);
+        let (scene_w, scene_h) = scaled_size(width, height, self.render_scale());
+        self.ensure_targets(device, scene_w, scene_h);
         let t = self.targets.as_ref().expect("targets initialized");
         (t.scene_color.clone(), t.scene_depth.clone())
     }
@@ -2052,7 +2181,7 @@ impl PostProcessPass {
         let bloom_thresh = self.config.effective_bloom_threshold();
         let bloom_knee = bloom_thresh * 0.45;
         let hdr_exp = self.config.effective_hdr_exposure();
-        let ssao_strength = if self.config.hdr_enabled {
+        let ssao_strength = if self.config.hdr_enabled && self.config.ssao_enabled {
             if self.config.ssao_strength.is_finite() {
                 self.config.ssao_strength.clamp(0.0, 1.0)
             } else {
@@ -2061,20 +2190,22 @@ impl PostProcessPass {
         } else {
             0.0
         };
-        let run_ssao = self.config.hdr_enabled && ssao_strength > 1e-4;
+        let run_ssao = self.config.hdr_enabled && self.config.ssao_enabled && ssao_strength > 1e-4;
         let bd = self.config.inventory_backdrop.sanitized();
         let down = self.config.down_post_process.sanitized();
         let run_dof = (bd.enabled && bd.blur_strength > 1e-4) || down.blur_strength > 1e-4;
         self.last_dof_pass_count = 0;
+        self.last_ssao_pass_count = 0;
+        let scene_size = scaled_size(size.0, size.1, self.render_scale());
         let ink_params = InkParams::from_view_proj(
-            size.0,
-            size.1,
+            scene_size.0,
+            scene_size.1,
             view_proj,
             near_plane,
             self.config.ink_strength,
         );
 
-        self.ensure_targets(device, size.0, size.1);
+        self.ensure_targets(device, scene_size.0, scene_size.1);
         let t = self.targets.as_ref().expect("targets initialized");
         let bw = t.bloom_width;
         let bh = t.bloom_height;
@@ -2082,7 +2213,7 @@ impl PostProcessPass {
         let sh = t.ssao_height;
 
         if run_ssao {
-            let ssao_bytes = pack_ssao_params(size, (sw, sh), ink_params.near_plane, ssao_strength);
+            let ssao_bytes = pack_ssao_params(scene_size, (sw, sh), ink_params.near_plane, ssao_strength);
             queue.write_buffer(&self.ssao_params, 0, &ssao_bytes);
             // Half-resolution reverse-Z SSAO pass (scene_depth -> ssao_view at 1/4 pixel count)
             {
@@ -2109,11 +2240,12 @@ impl PostProcessPass {
                 pass.set_bind_group(0, &t.ssao_group, &[]);
                 pass.draw(0..3, 0..1);
             }
+            self.last_ssao_pass_count = 1;
         }
 
         if run_bloom {
             let bright_bytes = pack_bloom_params(
-                size,
+                scene_size,
                 bloom_thresh,
                 bloom_knee,
                 [0.0, 0.0],
@@ -2207,7 +2339,7 @@ impl PostProcessPass {
         // Quarter-res world DOF blur (strictly gated on active inventory backdrop blur or down-state
         // blur > 1e-4; zero passes and 0.00 ms GPU overhead when both are inactive).
         if run_dof {
-            let dof_down_bytes = pack_bloom_params(size, 0.1, 0.01, [0.0, 0.0], 1.0, 64.0);
+            let dof_down_bytes = pack_bloom_params(scene_size, 0.1, 0.01, [0.0, 0.0], 1.0, 64.0);
             let dof_blur_h_bytes = pack_bloom_params(
                 (bw, bh),
                 0.1,
@@ -3457,6 +3589,275 @@ mod down_post_process_tests {
             queue.submit([enc.finish()]);
         }
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        let errs = errors.lock().unwrap();
+        assert!(errs.is_empty(), "unexpected wgpu errors: {errs:?}");
+    }
+}
+
+#[cfg(test)]
+mod igpu_render_scale_tests {
+    //! Lane PERF-R2-DEPTH-PREPASS-IGPU synthetic unit and live `wgpu` tests for internal 3D
+    //! render scaling (`0.5..=1.0`), `OW_RENDER_SCALE` parsing, SSAO bypass, and integrated GPU
+    //! post-process profiles (AI-assisted: Antigravity / Gemini 4 Neon).
+
+    use super::*;
+    use crate::executor::block_on;
+
+    fn read_word(bytes: &[u8], idx: usize) -> f32 {
+        f32::from_le_bytes(bytes[idx * 4..idx * 4 + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn scaled_size_and_env_parser_clamp_safely() {
+        assert_eq!(scaled_size(1280, 720, 1.0), (1280, 720));
+        assert_eq!(scaled_size(1280, 720, 0.75), (960, 540));
+        assert_eq!(scaled_size(1280, 720, 0.5), (640, 360));
+        // Clamps out-of-range scales to 0.5..=1.0 and handles non-finite safely.
+        assert_eq!(scaled_size(1280, 720, 0.1), (640, 360));
+        assert_eq!(scaled_size(1280, 720, 2.5), (1280, 720));
+        assert_eq!(scaled_size(1280, 720, f32::NAN), (1280, 720));
+        assert_eq!(scaled_size(1, 1, 0.5), (1, 1));
+        assert_eq!(scaled_size(0, 0, 0.75), (1, 1));
+
+        assert_eq!(parse_render_scale("1.0"), Some(1.0));
+        assert_eq!(parse_render_scale(" 0.65 "), Some(0.65));
+        assert_eq!(parse_render_scale("0.25"), Some(0.5));
+        assert_eq!(parse_render_scale("1.8"), Some(1.0));
+        assert_eq!(parse_render_scale("NaN"), None);
+        assert_eq!(parse_render_scale("inf"), None);
+        assert_eq!(parse_render_scale("bad"), None);
+    }
+
+    #[test]
+    fn ssao_disabled_packs_zero_ssao_strength_in_resolve_params() {
+        let mut cfg = PostProcessConfig::hdr(PostProcessSettings::default());
+        assert!(cfg.ssao_enabled);
+        assert_eq!(cfg.render_scale, 1.0);
+        let on_bytes = pack_resolve_params((960, 540), 10.0, &cfg, false);
+        assert!((read_word(&on_bytes, 6) - DEFAULT_SSAO_STRENGTH).abs() < 1e-6);
+
+        cfg.ssao_enabled = false;
+        let off_bytes = pack_resolve_params((960, 540), 10.0, &cfg, false);
+        assert_eq!(read_word(&off_bytes, 6), 0.0);
+        assert_eq!(read_word(&off_bytes, 0), 960.0);
+        assert_eq!(read_word(&off_bytes, 1), 540.0);
+    }
+
+    #[test]
+    fn render_scale_075_resolves_to_native_1280x720_with_zero_wgpu_errors_and_skips_ssao_on_igpu() {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        });
+        let Some(adapter) = adapter else {
+            return;
+        };
+        let Ok((device, queue)) =
+            block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            return;
+        };
+        let errors = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = std::sync::Arc::clone(&errors);
+        device.on_uncaptured_error(std::sync::Arc::new(move |e: wgpu::Error| {
+            if let Ok(mut list) = sink.lock() {
+                list.push(e.to_string());
+            }
+        }));
+
+        let mut pass =
+            PostProcessPass::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+        *pass.config_mut() = PostProcessConfig::hdr(PostProcessSettings::default());
+        pass.set_integrated_gpu_profile(true);
+        assert!(!pass.ssao_enabled());
+        if env_render_scale_override().is_none() {
+            assert_eq!(pass.render_scale(), 0.75);
+        }
+        // Explicitly force 0.75x for deterministic target allocation check even if env var is set.
+        pass.set_render_scale(0.75);
+        assert_eq!(pass.render_scale(), 0.75);
+
+        let (target_w, target_h) = (1280u32, 720u32);
+        let (hdr_color, hdr_depth) = pass.begin_scene(&device, target_w, target_h);
+        assert_eq!(
+            pass.scene_size(),
+            Some((960, 540)),
+            "0.75x render scale on 1280x720 must allocate 960x540 offscreen HDR+depth targets"
+        );
+
+        let out_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("igpu scale test out"),
+            size: wgpu::Extent3d {
+                width: target_w,
+                height: target_h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let out_view = out_tex.create_view(&Default::default());
+        let vp =
+            crate::frame::perspective_reverse_z_infinite(60.0, 16.0 / 9.0, 10.0).unwrap();
+
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("igpu render scale resolve test"),
+        });
+        {
+            let _seed = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("seed scaled hdr"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &hdr_color,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.65,
+                            g: 0.42,
+                            b: 0.22,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &hdr_depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.05),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+        }
+        pass.encode_resolve_with_backdrop(
+            &device,
+            &queue,
+            &mut enc,
+            &out_view,
+            (target_w, target_h),
+            &vp,
+            10.0,
+            InventoryBackdropParams::disabled(),
+        );
+        assert_eq!(
+            pass.last_ssao_pass_count(),
+            0,
+            "integrated GPU profile must skip half-res SSAO pass completely"
+        );
+        queue.submit([enc.finish()]);
+
+        // Read back full 1280x720 resolved target and confirm valid non-zero upscaled output
+        // across all 4 quadrants (especially bottom-right beyond 960x540!).
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let unpadded = target_w * 4;
+        let padded = unpadded.div_ceil(align) * align;
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("igpu scale readback"),
+            size: (padded * target_h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut copy_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("igpu scale copy"),
+        });
+        copy_enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &out_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(target_h),
+                },
+            },
+            wgpu::Extent3d {
+                width: target_w,
+                height: target_h,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([copy_enc.finish()]);
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let data = slice.get_mapped_range().unwrap();
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let off = (y * padded + x * 4) as usize;
+            [data[off], data[off + 1], data[off + 2], data[off + 3]]
+        };
+        let top_left = px(64, 64);
+        let center = px(640, 360);
+        let bottom_right = px(1200, 680);
+        for (label, c) in [
+            ("top_left", top_left),
+            ("center", center),
+            ("bottom_right", bottom_right),
+        ] {
+            assert!(
+                c[0] > 40 && c[1] > 20 && c[2] > 10 && c[3] == 255,
+                "expected valid non-zero upscaled HDR colour at {label}, got {c:?}"
+            );
+        }
+        // Uniform HDR clear must upscale uniformly across the entire 1280x720 frame.
+        assert_eq!(top_left, center);
+        assert_eq!(center, bottom_right);
+        drop(data);
+        readback.unmap();
+
+        // Switching back to discrete GPU profile re-enables SSAO and executes 1 SSAO pass.
+        pass.set_integrated_gpu_profile(false);
+        assert!(pass.ssao_enabled());
+        if env_render_scale_override().is_none() {
+            assert_eq!(pass.render_scale(), 1.0);
+        }
+        let (_c2, _d2) = pass.begin_scene(&device, 64, 64);
+        let small_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("dgpu test out"),
+            size: wgpu::Extent3d {
+                width: 64,
+                height: 64,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let small_view = small_tex.create_view(&Default::default());
+        let mut enc2 = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("dgpu ssao re-enable"),
+        });
+        pass.encode_resolve(&device, &queue, &mut enc2, &small_view, (64, 64), &vp, 10.0);
+        assert_eq!(pass.last_ssao_pass_count(), 1);
+        queue.submit([enc2.finish()]);
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+
         let errs = errors.lock().unwrap();
         assert!(errs.is_empty(), "unexpected wgpu errors: {errs:?}");
     }
