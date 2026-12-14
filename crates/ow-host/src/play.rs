@@ -56,6 +56,7 @@ use ow_package::package::Package;
 use ow_package::props::{self, PropEntry, PropValue};
 use ow_package::schema::SchemaTyper;
 
+use ow_save::CampaignSaveState;
 use ow_save::model::{
     HOST_SESSION_VERSION, LoadStage, MAX_LEVEL, MIN_LEVEL, PlayerSaveGame, SaveAmmoPool,
     SaveMissionRecord, SaveMissionStatus, SaveSkillAllocation,
@@ -70,7 +71,7 @@ use crate::anim::gpu::{SkinnedMaterialSpec, SkinnedMesh, SkinnedSharedPipelines,
 use crate::anim::pawns::{Pawn, PawnLayer, PawnPoseState, PawnRole, SyncReport, WorldPawnSnapshot, loot_marker_pawn};
 use crate::anim::pose::Skeleton;
 use crate::anim::skin::skin_matrices;
-use crate::audio::action_skill_cue_for_class;
+use crate::audio::{DialogLineRequest, action_skill_cue_for_class};
 use crate::audio::cues::{AudioBridgeStats, PlayAudioBridge, PlayAudioCue, ZoneMusicTrack};
 use crate::bsp_draw::BspRenderer;
 use crate::camera::{Controls, FlyCamera, PITCH_LIMIT};
@@ -81,20 +82,25 @@ use crate::down::{
     compute_respawn_ammo_refill,
 };
 use crate::draw::DrawPlan;
+use crate::early_campaign::{
+    EarlyCampaignActorPose, EarlyCampaignController, EarlyCampaignTravelTarget,
+};
 use crate::fast_travel_movie::{
     FastTravelAction, FastTravelClickTarget, FastTravelLocationEntry, FastTravelMenuState,
     FastTravelMissionEntry, FastTravelMissionIcon, FastTravelSortMode,
 };
 use crate::fast_travel_station::{
-    FastTravelStationsState, FastTravelWarpState, InstalledTravelDestination, MapBiomeKind,
-    MapTransitionRequest, map_zone_profile_for, plan_fast_travel_transition,
+    FastTravelStationsState, FastTravelWarpState, InstalledTravelDestination, LevelTravelPortalSet,
+    MapBiomeKind, MapTransitionRequest, map_display_name, map_zone_profile_for,
+    plan_fast_travel_transition,
 };
 use crate::frame::{self, Affine, Mat4, Placement, ToEngine, rotator_axes};
 use crate::gear_visuals::GearVisualSpec;
 use crate::hud_movie::{
-    Bl2HudSkillClassOverlay, BossEnemyHudState, EnemyBarHealthKind, EnemyBarThreatKind,
-    HudGroundLootCardView, HudGroundLootStatRow, HudLootCompareArrow, HudSkillBuffSlot,
-    HudVaultHunterIcon, MissionTrackerState, TargetEnemyHudState,
+    Bl2HudSkillClassOverlay, BossEnemyHudState, EchoCallerHudState, EnemyBarHealthKind,
+    EnemyBarThreatKind, HudBootupHudState, HudGroundLootCardView, HudGroundLootStatRow,
+    HudLootCompareArrow, HudSkillBuffSlot, HudVaultHunterIcon, MissionFanfareHudState,
+    MissionTrackerState, TargetEnemyHudState, WorldDiscoveryHudState,
 };
 use crate::interact::{ContainerDropItemKind, LootContainerKind, LootContainerRegistry};
 use crate::inventory::{
@@ -116,9 +122,9 @@ use crate::lighting::{
     DynamicLight, PostProcessSettings, TransientLightPool, merge_frame_dynamic_lights,
 };
 use crate::overlay::{
-    DialogSubtitleView, DirectionalDamageArc, FloatingDamageView, HitmarkerOverlayState,
-    LevelUpBannerState, MinimapBlip, MinimapBlipKind, MinimapOverlayState, OverheadEnemyBarView,
-    OverlayRenderer, ScopeOverlayState, ScopeReticleStyle, XpPopupEntry,
+    BossIntroCardView, DialogSubtitleView, DirectionalDamageArc, FloatingDamageView,
+    HitmarkerOverlayState, LevelUpBannerState, MinimapBlip, MinimapBlipKind, MinimapOverlayState,
+    OverheadEnemyBarView, OverlayRenderer, ScopeOverlayState, ScopeReticleStyle, XpPopupEntry,
 };
 use crate::pause_movie::{
     DEFAULT_LIVE_PLAY_MAP_NAME, FrontEndMenuAction, FrontEndMenuState, FrontEndPage,
@@ -175,6 +181,7 @@ use crate::skill_effects::{
     ActionSkillRuntime as SkillEffectsActionSkillRuntime, LiveMayaSkillModifiers,
     VaultHunterCombatProfile,
 };
+use crate::story_actors::StoryActorDrawInstance;
 use crate::terrain_draw::TerrainRenderer;
 use crate::vehicles::{
     DEFAULT_VEHICLE_ENTER_RADIUS_UU, VehicleControlInput, VehicleSeatTransition,
@@ -209,6 +216,30 @@ pub mod world_sync;
 /// The simulation step: `--walk`'s, decision D13's default 1/60 s, as `f64`.
 pub fn step_seconds() -> f64 {
     f64::from(DEFAULT_STEP_SECONDS)
+}
+
+/// Canonical opening-campaign map loaded when clicking `NEW GAME` on `Menumap`
+/// (Windshear Waste / Chapter 1; lane STORY-C3, AI-assisted (Antigravity / Gemini 4 Neon);
+/// **UNVERIFIED** host flow stand-in).
+pub const NEW_GAME_OPENING_MAP_NAME: &str = "Glacial_P";
+
+/// Returns `true` when `map_name` is an opening-campaign story map orchestrated by
+/// [`EarlyCampaignController`] (`Glacial_P`, `GlacialIntro_P`, `SouthernShelf_P`, `Ice_P`,
+/// `Sanctuary_P`, `SanctuaryAir_P`; lane STORY-C3, AI-assisted (Antigravity / Gemini 4 Neon);
+/// **UNVERIFIED** host stand-in).
+pub fn is_early_campaign_story_map(map_name: &str) -> bool {
+    let lower = map_name.trim().to_ascii_lowercase();
+    let leaf = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
+    let stem = leaf.strip_suffix(".upk").unwrap_or(leaf);
+    matches!(
+        stem,
+        "glacial_p"
+            | "glacialintro_p"
+            | "southernshelf_p"
+            | "ice_p"
+            | "sanctuary_p"
+            | "sanctuaryair_p"
+    )
 }
 
 /// The most steps one frame may take; frame time beyond them is dropped ([`PlayStats::dropped_steps`]).
@@ -802,6 +833,33 @@ pub struct PlayWorld {
     last_damaged_boss_id: Option<u64>,
     /// Remaining seconds (`6.0` s initial) to keep an engaged boss visible on `p1.bossModule` (**UNVERIFIED**).
     last_damaged_boss_linger_sec: f32,
+    /// Opening-campaign story state machine for Chapters 1–3 (`Glacial_P` -> `SouthernShelf_P` ->
+    /// `Ice_P` -> `Sanctuary_P`; lane STORY-C3, AI-assisted (Antigravity / Gemini 4 Neon);
+    /// **UNVERIFIED** host stand-in).
+    early_campaign: Option<EarlyCampaignController>,
+    /// Cooked or built-in physical level-travel portals attached to `PlayWorld` for
+    /// [`EarlyCampaignController`] (lane STORY-C3; **UNVERIFIED**).
+    story_portals: Option<LevelTravelPortalSet>,
+    /// Synchronized [`CampaignSaveState`] carried across `NEW GAME`, `SAVE & QUIT`, `CONTINUE`,
+    /// and cross-map travel before or without an active `early_campaign` controller (lane STORY-C3;
+    /// **UNVERIFIED**).
+    saved_campaign_state: Option<CampaignSaveState>,
+    /// Most recent visible `early_campaign` actor poses (used for weapon/melee ray hits and
+    /// `p1.ring` / `p1.bossModule` HUD targeting; lane STORY-C3; **UNVERIFIED**).
+    last_early_campaign_actors: Vec<EarlyCampaignActorPose>,
+    /// Per-actor emissive hit-flash timers (s) after damaging an `early_campaign` actor
+    /// (lane STORY-C3; **UNVERIFIED**).
+    early_campaign_hit_flash_timers: DetMap<String, f32>,
+    /// Most recently damaged `early_campaign` hostile actor ID for `p1.ring` linger (`3.0` s; **UNVERIFIED**).
+    last_damaged_early_actor_id: Option<String>,
+    /// Remaining linger seconds (`3.0` s initial) for `last_damaged_early_actor_id` (**UNVERIFIED**).
+    last_damaged_early_actor_linger_sec: f32,
+    /// Most recently damaged `early_campaign` boss actor ID for `p1.bossModule` linger (`6.0` s; **UNVERIFIED**).
+    last_damaged_early_boss_id: Option<String>,
+    /// Remaining linger seconds (`6.0` s initial) for `last_damaged_early_boss_id` (**UNVERIFIED**).
+    last_damaged_early_boss_linger_sec: f32,
+    /// Floating damage popups emitted when hitting `early_campaign` enemies/bosses (decays over `0.9` s; **UNVERIFIED**).
+    early_campaign_floating_damage: Vec<FloatingDamageView>,
 }
 
 /// Canonical 6-pool ammo keys matching `PlayWorld::ammo_reserves` (`[Pistol, SMG, AR, Shotgun, Sniper, Launcher]`).
@@ -1199,6 +1257,16 @@ impl PlayWorld {
             last_damaged_enemy_linger_sec: 0.0,
             last_damaged_boss_id: None,
             last_damaged_boss_linger_sec: 0.0,
+            early_campaign: None,
+            story_portals: None,
+            saved_campaign_state: None,
+            last_early_campaign_actors: Vec::new(),
+            early_campaign_hit_flash_timers: DetMap::new(),
+            last_damaged_early_actor_id: None,
+            last_damaged_early_actor_linger_sec: 0.0,
+            last_damaged_early_boss_id: None,
+            last_damaged_early_boss_linger_sec: 0.0,
+            early_campaign_floating_damage: Vec::new(),
         }
     }
 
@@ -1226,6 +1294,689 @@ impl PlayWorld {
             self.map_label = clean;
         }
         self
+    }
+
+    /// Attaches cooked or built-in [`LevelTravelPortalSet`] gateways for opening-campaign travel
+    /// (lane STORY-C3, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    pub fn with_story_portals(mut self, portals: LevelTravelPortalSet) -> Self {
+        self.story_portals = Some(portals);
+        if self.early_campaign.is_some() {
+            self.rebuild_early_campaign_for_current_map();
+        }
+        self
+    }
+
+    /// Attaches an explicit [`CampaignSaveState`] for opening-campaign progression and initializes
+    /// or re-syncs [`EarlyCampaignController`] when on a story map (lane STORY-C3, AI-assisted
+    /// (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    pub fn with_campaign_save(mut self, mut save: CampaignSaveState) -> Self {
+        save.sanitize();
+        self.saved_campaign_state = Some(save);
+        if is_early_campaign_story_map(&self.map_label) && !is_front_end_menu_map(&self.map_label) {
+            self.rebuild_early_campaign_for_current_map();
+        }
+        self
+    }
+
+    /// Read-only view of the live [`EarlyCampaignController`], when active on a story map.
+    pub fn early_campaign(&self) -> Option<&EarlyCampaignController> {
+        self.early_campaign.as_ref()
+    }
+
+    /// Mutable access to the live [`EarlyCampaignController`], when active on a story map.
+    pub fn early_campaign_mut(&mut self) -> Option<&mut EarlyCampaignController> {
+        self.early_campaign.as_mut()
+    }
+
+    /// Snaps a story actor's ground-contact Z coordinate (`feet_pos_uu[2]`) onto real walkable
+    /// collision geometry beneath `(x, y)` using a downward ray probe `(feet_z + 180) -> (feet_z - 360)`
+    /// whenever `self.world` has collision brushes; falls back cleanly to `feet_pos_uu[2]` when no
+    /// surface is hit or in headless/synthetic runs without collision geometry (lane STORY-C3,
+    /// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host ground-snap heuristic).
+    pub(super) fn snap_story_actor_feet_z(&self, feet_pos_uu: [f32; 3]) -> f32 {
+        if !feet_pos_uu.iter().all(|c| c.is_finite()) {
+            return if feet_pos_uu[2].is_finite() { feet_pos_uu[2] } else { 0.0 };
+        }
+        if self.world.brushes().is_empty() {
+            return feet_pos_uu[2];
+        }
+        const GROUND_PROBE: Shape = Shape::Cylinder { radius: 0.0, half_height: 0.0 };
+        let start = [
+            f64::from(feet_pos_uu[0]),
+            f64::from(feet_pos_uu[1]),
+            f64::from(feet_pos_uu[2]) + 180.0,
+        ];
+        let end = [
+            f64::from(feet_pos_uu[0]),
+            f64::from(feet_pos_uu[1]),
+            f64::from(feet_pos_uu[2]) - 360.0,
+        ];
+        let tr = self.world.trace(&GROUND_PROBE, start, end);
+        if tr.fraction < 1.0
+            && !tr.start_solid
+            && tr.end[2].is_finite()
+            && tr.normal[2].is_finite()
+            && tr.normal[2] >= 0.5
+        {
+            tr.end[2] as f32
+        } else {
+            feet_pos_uu[2]
+        }
+    }
+
+    /// Returns the player capsule half-height in UE3 uu (falling back to `78.0` if non-finite).
+    fn player_capsule_half_height(&self) -> f64 {
+        match self.mover.params.shape {
+            Shape::Cylinder { half_height, .. } if half_height.is_finite() && half_height > 0.0 => {
+                half_height
+            }
+            _ => 78.0,
+        }
+    }
+
+    /// Computes the player's actual ground-contact spawn origin `[x, y, feet_z]` (never `[0, 0, 0]`
+    /// unless the player actually spawned there; snapped onto floor collision when available).
+    fn early_campaign_spawn_feet_origin(&self) -> [f32; 3] {
+        let loc = if self.spawn_location.iter().all(|c| c.is_finite()) {
+            self.spawn_location
+        } else {
+            self.mover.location
+        };
+        let half_h = self.player_capsule_half_height();
+        let raw = [loc[0] as f32, loc[1] as f32, (loc[2] - half_h) as f32];
+        let snapped_z = self.snap_story_actor_feet_z(raw);
+        [raw[0], raw[1], snapped_z]
+    }
+
+    /// Builds or rebuilds [`Self::early_campaign`] for [`Self::map_label`] anchored at the player's
+    /// actual ground-contact spawn origin with any saved [`CampaignSaveState`] and [`LevelTravelPortalSet`].
+    pub(super) fn rebuild_early_campaign_for_current_map(&mut self) {
+        if !is_early_campaign_story_map(&self.map_label) || is_front_end_menu_map(&self.map_label) {
+            self.early_campaign = None;
+            self.last_early_campaign_actors.clear();
+            return;
+        }
+        let origin = self.early_campaign_spawn_feet_origin();
+        let lower = self.map_label.trim().to_ascii_lowercase();
+        let leaf = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
+        let stem = leaf.strip_suffix(".upk").unwrap_or(leaf);
+        let save = self.saved_campaign_state.clone().unwrap_or_else(|| {
+            if matches!(stem, "glacial_p" | "glacialintro_p") {
+                CampaignSaveState::new_game_opening()
+            } else {
+                CampaignSaveState::default()
+            }
+        });
+        let mut portals = self.story_portals.clone().unwrap_or_default();
+        portals.mark_arrived_at(origin, 0.0);
+        let controller = EarlyCampaignController::for_map(&self.map_label, origin, save, portals);
+        self.saved_campaign_state = Some(controller.save_state().clone());
+        self.early_campaign = Some(controller);
+        self.last_early_campaign_actors.clear();
+    }
+
+    /// Lazily initializes [`Self::early_campaign`] on the first live gameplay step of a story map.
+    fn ensure_early_campaign_initialized(&mut self) {
+        if self.early_campaign.is_none()
+            && is_early_campaign_story_map(&self.map_label)
+            && !is_front_end_menu_map(&self.map_label)
+        {
+            self.rebuild_early_campaign_for_current_map();
+        }
+    }
+
+    /// Ensures the player holds a usable starter pistol in loadout slot 0 when Chapter 1's pistol
+    /// cabinet is looted (lane STORY-C3, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+    fn ensure_starter_pistol_equipped(&mut self, frame_arms_action: &mut Option<ArmsAction>) {
+        let unarmed = self.loadout.as_ref().is_none_or(|lo| lo.slots.is_empty());
+        if unarmed {
+            let mut stats = WeaponStats::new(18.0, 0.22, Some(1.0), Some(6000.0));
+            stats.clip_size = Some(12);
+            stats.reload_time = Some(1.6);
+            stats.spread_degrees = 1.8;
+            let slot = LoadoutSlot::new(
+                "Starter Repeater",
+                "Dahl",
+                WeaponFamily::Pistol,
+                "Common",
+                1,
+                stats,
+                crate::loadout::GestaltParts::default(),
+            );
+            let gun = slot.gun.clone();
+            self.loadout = Some(PlayLoadout::new(vec![slot]));
+            self.gun = gun.clone();
+            self.pending_gun_swap = Some(gun);
+            self.loadout_revision = self.loadout_revision.wrapping_add(1);
+            self.sync_ads_weapon_optic();
+            self.sync_active_weapon_skill_modifiers();
+            *frame_arms_action = Some(ArmsAction::Equip);
+            self.set_status_toast("Equipped Starter Repeater");
+        } else {
+            // Top up pistol reserve ammo and focus slot 0 if currently empty.
+            self.ammo_reserves[0] = (self.ammo_reserves[0] + 36).min(self.ammo_caps[0]);
+            self.apply_ammo_reserve_to_loadout(WeaponFamily::Pistol);
+            if let Some(loadout) = self.loadout.as_mut()
+                && loadout.active_index() != 0
+            {
+                loadout.select_key(1);
+                if let Some(slot) = loadout.active_slot() {
+                    self.gun = slot.gun.clone();
+                    self.pending_gun_swap = Some(slot.gun.clone());
+                }
+                self.sync_ads_weapon_optic();
+                self.sync_active_weapon_skill_modifiers();
+                *frame_arms_action = Some(ArmsAction::Equip);
+            }
+            self.set_status_toast("Looted Starter Pistol (+36 Pistol Ammo)");
+        }
+    }
+
+    /// Exports synchronized [`PlayerSaveGame`] (carrying the target [`CampaignSaveState`]) and
+    /// triggers a seamless cross-map [`MapTransitionRequest`] onto [`ActionBridge`] (lane STORY-C3,
+    /// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    fn trigger_early_campaign_level_travel(&mut self, target: EarlyCampaignTravelTarget) {
+        self.entered_live_play = true;
+        self.saved_campaign_state = Some(target.campaign_save.clone());
+        let dest_map = target.destination_map.clone();
+        let target_upk_path = self
+            .cooked_dir
+            .as_deref()
+            .and_then(|dir| {
+                ow_core::install::resolve(dir, &format!("{dest_map}.upk"))
+                    .ok()
+                    .flatten()
+            })
+            .unwrap_or_else(|| PathBuf::from(format!("{dest_map}.upk")));
+        let station_id = target
+            .destination_station
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| dest_map.clone());
+        let display_name = map_display_name(&dest_map);
+        let req = MapTransitionRequest {
+            target_map_name: dest_map.clone(),
+            target_station_id: station_id,
+            target_display_name: display_name,
+            target_upk_path,
+            is_same_map: false,
+        };
+        let mut carryover = self.export_host_save(self.save_slot_id.unwrap_or(0), &dest_map);
+        carryover.campaign = target.campaign_save;
+        carryover.normalize_for_load();
+        self.pending_map_transition = Some(req.clone());
+        if let Some(bridge) = self.action_bridge.as_ref() {
+            bridge.set_session_save(carryover);
+            bridge.set_map_transition(req);
+        }
+        self.fire = false;
+        self.fire_latched = false;
+        self.jump = false;
+        self.turn = (0, 0);
+        self.ads_held = false;
+        self.interact_held = false;
+        self.quit_requested = true;
+    }
+
+    /// Processes hits, kills, destructible unlocks, hitmarkers, floating damage numbers, and HUD
+    /// linger timers from [`EarlyCampaignController::apply_weapon_damage_at`] (lane STORY-C3; **UNVERIFIED**).
+    fn apply_early_campaign_damage_outcome(
+        &mut self,
+        outcome: &crate::early_campaign::EarlyCampaignDamageOutcome,
+        impact_hint: [f32; 3],
+    ) {
+        if outcome.hit_actor_ids.is_empty() && outcome.destroyed_interactable_ids.is_empty() {
+            return;
+        }
+        let killed_any = !outcome.defeated_actor_ids.is_empty();
+        self.trigger_hitmarker(false, killed_any, None);
+        if killed_any {
+            self.push_audio_cue(PlayAudioCue::EnemyDeath);
+        } else {
+            self.push_audio_cue(PlayAudioCue::EnemyHit);
+        }
+        {
+            let mut stats = self.stats.borrow_mut();
+            stats.combat_hits = stats
+                .combat_hits
+                .saturating_add(outcome.hit_actor_ids.len().max(1) as u64);
+            stats.combat_kills = stats
+                .combat_kills
+                .saturating_add(outcome.defeated_actor_ids.len() as u64);
+        }
+        if outcome.total_damage_dealt > 0.0 && impact_hint.iter().all(|c| c.is_finite()) {
+            let popup = FloatingDamageView::new(
+                [impact_hint[0], impact_hint[1], impact_hint[2] + 42.0],
+                outcome.total_damage_dealt.round().max(1.0),
+                [255, 245, 224, 255],
+                false,
+                false,
+                0.0,
+            );
+            if self.early_campaign_floating_damage.len() >= 24 {
+                self.early_campaign_floating_damage.remove(0);
+            }
+            self.early_campaign_floating_damage.push(popup);
+        }
+        for id in &outcome.hit_actor_ids {
+            self.early_campaign_hit_flash_timers.insert(id.clone(), 0.14);
+            let is_defeated = outcome.defeated_actor_ids.iter().any(|d| d == id);
+            if is_defeated {
+                if self.last_damaged_early_actor_id.as_deref() == Some(id.as_str()) {
+                    self.last_damaged_early_actor_id = None;
+                    self.last_damaged_early_actor_linger_sec = 0.0;
+                }
+                if self.last_damaged_early_boss_id.as_deref() == Some(id.as_str()) {
+                    self.last_damaged_early_boss_id = None;
+                    self.last_damaged_early_boss_linger_sec = 0.0;
+                }
+            } else {
+                self.last_damaged_early_actor_id = Some(id.clone());
+                self.last_damaged_early_actor_linger_sec = 3.0;
+                let is_boss = self
+                    .last_early_campaign_actors
+                    .iter()
+                    .any(|a| a.id == *id && a.is_boss);
+                if is_boss {
+                    self.last_damaged_early_boss_id = Some(id.clone());
+                    self.last_damaged_early_boss_linger_sec = 6.0;
+                }
+            }
+        }
+        if killed_any {
+            self.maybe_trigger_host_second_wind();
+        }
+    }
+
+    /// Routes newly fired weapon rays and projectile impacts/explosions into
+    /// [`EarlyCampaignController::apply_weapon_damage_at`] using ground-snapped actor hit spheres
+    /// so players can shoot enemies, bosses, fuse boxes, and turrets accurately even on sloped
+    /// terrain (lane STORY-C3, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+    fn apply_early_campaign_weapon_hits(
+        &mut self,
+        eye: [f64; 3],
+        new_shots: &[ShotVfxEvent],
+        visuals: &ProjectileVisualFrame,
+        impacts_before: usize,
+        explosions_before: usize,
+    ) {
+        if self.early_campaign.is_none() {
+            return;
+        }
+        let weapon_dmg = self
+            .gun
+            .stats()
+            .as_ref()
+            .ok()
+            .map(|s| s.damage as f32)
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .unwrap_or(24.0);
+        let eye_f = [eye[0] as f32, eye[1] as f32, eye[2] as f32];
+
+        // 1. Test each new shot ray segment `[eye, end_point]` against ground-snapped visible
+        //    hostile story actors and intact destructible story props, falling back to `end_point`.
+        for shot in new_shots {
+            let end_f = shot.end_point;
+            if !eye_f.iter().all(|c| c.is_finite()) || !end_f.iter().all(|c| c.is_finite()) {
+                continue;
+            }
+            let seg = [
+                f64::from(end_f[0] - eye_f[0]),
+                f64::from(end_f[1] - eye_f[1]),
+                f64::from(end_f[2] - eye_f[2]),
+            ];
+            let seg_len_sq = seg[0] * seg[0] + seg[1] * seg[1] + seg[2] * seg[2];
+            let mut best_ray_target: Option<(f64, [f32; 3], [f32; 3])> = None;
+
+            if seg_len_sq > 1.0 {
+                // Check visible alive hostile story actors (at their ground-snapped visual torso).
+                for actor in &self.last_early_campaign_actors {
+                    if !actor.hostile || !actor.alive {
+                        continue;
+                    }
+                    let snapped_z = self.snap_story_actor_feet_z(actor.feet_pos_uu);
+                    let torso_height = if actor.is_boss { 75.0f32 } else { 52.0f32 };
+                    let hit_r = if actor.is_boss { 96.0f64 } else { 64.0f64 };
+                    let vis_center = [
+                        actor.feet_pos_uu[0],
+                        actor.feet_pos_uu[1],
+                        snapped_z + torso_height,
+                    ];
+                    let to_c = [
+                        f64::from(vis_center[0] - eye_f[0]),
+                        f64::from(vis_center[1] - eye_f[1]),
+                        f64::from(vis_center[2] - eye_f[2]),
+                    ];
+                    let t = ((to_c[0] * seg[0] + to_c[1] * seg[1] + to_c[2] * seg[2]) / seg_len_sq)
+                        .clamp(0.0, 1.0);
+                    let closest = [
+                        f64::from(eye_f[0]) + seg[0] * t,
+                        f64::from(eye_f[1]) + seg[1] * t,
+                        f64::from(eye_f[2]) + seg[2] * t,
+                    ];
+                    let dx = closest[0] - f64::from(vis_center[0]);
+                    let dy = closest[1] - f64::from(vis_center[1]);
+                    let dz = closest[2] - f64::from(vis_center[2]);
+                    let perp_sq = dx * dx + dy * dy + dz * dz;
+                    if perp_sq <= hit_r * hit_r
+                        && best_ray_target.as_ref().is_none_or(|(bt, _, _)| t < *bt)
+                    {
+                        let logical_hit = [
+                            actor.feet_pos_uu[0],
+                            actor.feet_pos_uu[1],
+                            actor.feet_pos_uu[2] + torso_height,
+                        ];
+                        best_ray_target = Some((t, logical_hit, vis_center));
+                    }
+                }
+                // Check intact destructible story interactables (fuse boxes, cannon turrets).
+                if let Some(ec) = self.early_campaign.as_ref() {
+                    for item in ec.interactables().items() {
+                        if !matches!(
+                            item.kind,
+                            crate::doors::StoryInteractableKind::DestructibleFuseBox
+                                | crate::doors::StoryInteractableKind::CannonTurret
+                        ) || item.state == crate::doors::StoryInteractableState::Destroyed
+                        {
+                            continue;
+                        }
+                        let pos = item.position_uu;
+                        let to_c = [
+                            f64::from(pos[0] - eye_f[0]),
+                            f64::from(pos[1] - eye_f[1]),
+                            f64::from(pos[2] - eye_f[2]),
+                        ];
+                        let t = ((to_c[0] * seg[0] + to_c[1] * seg[1] + to_c[2] * seg[2])
+                            / seg_len_sq)
+                            .clamp(0.0, 1.0);
+                        let closest = [
+                            f64::from(eye_f[0]) + seg[0] * t,
+                            f64::from(eye_f[1]) + seg[1] * t,
+                            f64::from(eye_f[2]) + seg[2] * t,
+                        ];
+                        let dx = closest[0] - f64::from(pos[0]);
+                        let dy = closest[1] - f64::from(pos[1]);
+                        let dz = closest[2] - f64::from(pos[2]);
+                        let hit_r = f64::from(item.hit_radius_uu.clamp(48.0, 120.0));
+                        if dx * dx + dy * dy + dz * dz <= hit_r * hit_r
+                            && best_ray_target.as_ref().is_none_or(|(bt, _, _)| t < *bt)
+                        {
+                            best_ray_target = Some((t, pos, pos));
+                        }
+                    }
+                }
+            }
+
+            let (query_pos, visual_pos, radius) = match best_ray_target {
+                Some((_, logical, vis)) => (logical, vis, 56.0f32),
+                None => (end_f, end_f, 48.0f32),
+            };
+            let outcome = if let Some(ec) = self.early_campaign.as_mut() {
+                ec.apply_weapon_damage_at(query_pos, radius, weapon_dmg, &mut self.doors)
+            } else {
+                continue;
+            };
+            self.apply_early_campaign_damage_outcome(&outcome, visual_pos);
+        }
+
+        // 2. Route projectile impact points & splash explosions into `early_campaign`.
+        for &(pos, _, _) in visuals.impacts.get(impacts_before..).unwrap_or(&[]) {
+            if let Some(ec) = self.early_campaign.as_mut() {
+                let outcome = ec.apply_weapon_damage_at(pos, 52.0, weapon_dmg, &mut self.doors);
+                self.apply_early_campaign_damage_outcome(&outcome, pos);
+            }
+        }
+        for exp in visuals.explosions.get(explosions_before..).unwrap_or(&[]) {
+            let pos = [exp.origin[0] as f32, exp.origin[1] as f32, exp.origin[2] as f32];
+            let radius = if exp.radius.is_finite() && exp.radius > 0.0 {
+                (exp.radius as f32).clamp(64.0, 600.0)
+            } else {
+                220.0
+            };
+            if let Some(ec) = self.early_campaign.as_mut() {
+                let outcome =
+                    ec.apply_weapon_damage_at(pos, radius, (weapon_dmg * 1.5).max(30.0), &mut self.doors);
+                self.apply_early_campaign_damage_outcome(&outcome, pos);
+            }
+        }
+    }
+
+    /// Routes front-cone melee strikes into [`EarlyCampaignController::apply_weapon_damage_at`]
+    /// when no Sanctuary range or open-world encounter enemy was struck (lane STORY-C3; **UNVERIFIED**).
+    fn apply_early_campaign_melee_hit(
+        &mut self,
+        eye: [f64; 3],
+        fwd: [f64; 3],
+        max_range: f64,
+        total_damage: f32,
+    ) {
+        if self.early_campaign.is_none() || !total_damage.is_finite() || total_damage <= 0.0 {
+            return;
+        }
+        let mut best: Option<([f32; 3], [f32; 3], f64)> = None;
+        for actor in &self.last_early_campaign_actors {
+            if !actor.hostile || !actor.alive {
+                continue;
+            }
+            let snapped_z = self.snap_story_actor_feet_z(actor.feet_pos_uu);
+            let vis_pt = [
+                f64::from(actor.feet_pos_uu[0]),
+                f64::from(actor.feet_pos_uu[1]),
+                f64::from(snapped_z + 52.0),
+            ];
+            let dx = vis_pt[0] - eye[0];
+            let dy = vis_pt[1] - eye[1];
+            let dz = vis_pt[2] - eye[2];
+            let dist = sqrt_f64(dx * dx + dy * dy + dz * dz);
+            if !dist.is_finite() || dist > max_range + 64.0 {
+                continue;
+            }
+            let dot = if dist <= 1e-4 {
+                1.0
+            } else {
+                (dx * fwd[0] + dy * fwd[1] + dz * fwd[2]) / dist
+            };
+            if dot < MELEE_AIM_CONE_MIN_DOT {
+                continue;
+            }
+            if best.as_ref().is_none_or(|(_, _, bd)| dist < *bd) {
+                best = Some((
+                    [
+                        actor.feet_pos_uu[0],
+                        actor.feet_pos_uu[1],
+                        actor.feet_pos_uu[2] + 52.0,
+                    ],
+                    [vis_pt[0] as f32, vis_pt[1] as f32, vis_pt[2] as f32],
+                    dist,
+                ));
+            }
+        }
+        let (hit_pos, vis_pos, radius) = match best {
+            Some((logical, vis, _)) => (logical, vis, 64.0f32),
+            None => {
+                let reach = (max_range * 0.65).clamp(80.0, 160.0);
+                let pt = [
+                    (eye[0] + fwd[0] * reach) as f32,
+                    (eye[1] + fwd[1] * reach) as f32,
+                    (eye[2] + fwd[2] * reach) as f32,
+                ];
+                (pt, pt, 110.0f32)
+            }
+        };
+        let outcome = if let Some(ec) = self.early_campaign.as_mut() {
+            ec.apply_weapon_damage_at(hit_pos, radius, total_damage, &mut self.doors)
+        } else {
+            return;
+        };
+        if !outcome.hit_actor_ids.is_empty() || !outcome.destroyed_interactable_ids.is_empty() {
+            self.push_audio_cue(PlayAudioCue::MeleeImpact);
+            self.apply_early_campaign_damage_outcome(&outcome, vis_pos);
+        }
+    }
+
+    /// Resolves `[E]` interaction with [`Self::early_campaign`] NPCs, story pickups, switches,
+    /// Catch-A-Ride consoles, turrets, and unlocked physical [`LevelTravelPortal`]s (lane STORY-C3;
+    /// **UNVERIFIED**).
+    fn try_interact_early_campaign(
+        &mut self,
+        frame_arms_action: &mut Option<ArmsAction>,
+        starter_pistol_granted_this_step: &mut bool,
+    ) -> bool {
+        if self.early_campaign.is_none() {
+            return false;
+        }
+        let half_h = self.player_capsule_half_height();
+        let player_feet = [
+            self.mover.location[0] as f32,
+            self.mover.location[1] as f32,
+            (self.mover.location[2] - half_h) as f32,
+        ];
+        let [fwd_d, _, _] = rotator_axes(self.mover.view);
+        let forward = [fwd_d[0] as f32, fwd_d[1] as f32, fwd_d[2] as f32];
+        let outcome = match self.early_campaign.as_mut() {
+            Some(ec) => ec.interact(player_feet, forward, &mut self.doors),
+            None => None,
+        };
+        let Some(outcome) = outcome else {
+            return false;
+        };
+        {
+            let mut stats = self.stats.borrow_mut();
+            stats.interact_uses = stats.interact_uses.saturating_add(1);
+        }
+        if outcome.grant_starter_pistol && !*starter_pistol_granted_this_step {
+            *starter_pistol_granted_this_step = true;
+            self.ensure_starter_pistol_equipped(frame_arms_action);
+        }
+        if let Some(target) = outcome.level_travel
+            && !self.quit_requested
+        {
+            self.trigger_early_campaign_level_travel(target);
+        }
+        true
+    }
+
+    /// Selects fallback native `p1.ring` ([`TargetEnemyHudState`]) and `p1.bossModule`
+    /// ([`BossEnemyHudState`]) payloads from visible alive hostile `early_campaign` actors when
+    /// `world_encounters` / `sanctuary_range` did not already claim the bar (lane STORY-C3,
+    /// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+    fn select_early_campaign_enemy_hud_bars(
+        &self,
+        view: ViewPose,
+    ) -> (Option<TargetEnemyHudState>, Option<BossEnemyHudState>) {
+        if self.last_early_campaign_actors.is_empty() {
+            return (None, None);
+        }
+        let eye = [
+            f64::from(view.eye[0]),
+            f64::from(view.eye[1]),
+            f64::from(view.eye[2]),
+        ];
+        if !eye.iter().all(|c| c.is_finite()) {
+            return (None, None);
+        }
+        let [fwd, _, _] = rotator_axes(view.rotation);
+        let min_cos = cos_f64(6.0 * (std::f64::consts::PI / 180.0));
+
+        let mut best_aim: Option<(&EarlyCampaignActorPose, f64, f64)> = None;
+        let mut best_boss: Option<(&EarlyCampaignActorPose, f64)> = None;
+
+        for actor in &self.last_early_campaign_actors {
+            if !actor.hostile || !actor.alive || actor.max_health <= 0.0 {
+                continue;
+            }
+            let snapped_z = self.snap_story_actor_feet_z(actor.feet_pos_uu);
+            let chest_z = snapped_z + if actor.is_boss { 75.0 } else { 52.0 };
+            let dx = f64::from(actor.feet_pos_uu[0]) - eye[0];
+            let dy = f64::from(actor.feet_pos_uu[1]) - eye[1];
+            let dz = f64::from(chest_z) - eye[2];
+            let dist = sqrt_f64(dx * dx + dy * dy + dz * dz);
+            if !dist.is_finite() || dist > 3200.0 {
+                continue;
+            }
+            let dot = if dist <= 1e-4 {
+                1.0
+            } else {
+                (dx * fwd[0] + dy * fwd[1] + dz * fwd[2]) / dist
+            };
+            if dot >= min_cos
+                && best_aim
+                    .as_ref()
+                    .is_none_or(|(_, bd, bdist)| dot > *bd + 1e-6 || ((dot - *bd).abs() <= 1e-6 && dist < *bdist))
+            {
+                best_aim = Some((actor, dot, dist));
+            }
+            if actor.is_boss
+                && dist <= 2800.0
+                && best_boss.as_ref().is_none_or(|(_, bdist)| dist < *bdist)
+            {
+                best_boss = Some((actor, dist));
+            }
+        }
+
+        let target_actor = best_aim.map(|(a, _, _)| a).or_else(|| {
+            if self.last_damaged_early_actor_linger_sec <= 0.0 {
+                return None;
+            }
+            let id = self.last_damaged_early_actor_id.as_deref()?;
+            self.last_early_campaign_actors
+                .iter()
+                .find(|a| a.id == id && a.hostile && a.alive && a.max_health > 0.0)
+        });
+        let target_hud = target_actor.map(|a| {
+            let hp_frac = (a.health / a.max_health).clamp(0.0, 1.0);
+            let has_shield = a.max_shield > 0.0 && a.shield > 0.0;
+            let shield_frac = if a.max_shield > 0.0 {
+                (a.shield / a.max_shield).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let diff = a.level as i32 - self.player_level as i32;
+            let threat = if diff >= 5 {
+                EnemyBarThreatKind::Deadly
+            } else if diff >= 3 {
+                EnemyBarThreatKind::Dangerous
+            } else {
+                EnemyBarThreatKind::Normal
+            };
+            TargetEnemyHudState {
+                display_name: a.display_name.clone(),
+                level: a.level.max(1),
+                health_frac: hp_frac,
+                shield_frac,
+                has_shield,
+                health_kind: EnemyBarHealthKind::Flesh,
+                threat,
+            }
+        });
+
+        let boss_actor = best_boss.map(|(a, _)| a).or_else(|| {
+            if self.last_damaged_early_boss_linger_sec <= 0.0 {
+                return None;
+            }
+            let id = self.last_damaged_early_boss_id.as_deref()?;
+            self.last_early_campaign_actors
+                .iter()
+                .find(|a| a.id == id && a.hostile && a.is_boss && a.alive && a.max_health > 0.0)
+        });
+        let boss_hud = boss_actor.map(|b| {
+            let hp_frac = (b.health / b.max_health).clamp(0.0, 1.0);
+            let has_shield = b.max_shield > 0.0 && b.shield > 0.0;
+            let shield_frac = if b.max_shield > 0.0 {
+                (b.shield / b.max_shield).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            BossEnemyHudState {
+                display_name: b.display_name.clone(),
+                level: b.level.max(1),
+                health_frac: hp_frac,
+                shield_frac,
+                has_shield,
+            }
+        });
+
+        (target_hud, boss_hud)
     }
 
     /// Attaches a data-driven [`WorldEncounterDirector`] for combat maps (lane PHASE-BC-LIVE-WIRE,
@@ -2436,7 +3187,10 @@ impl PlayWorld {
                 let evs = self.skill_runtime.on_melee_kill();
                 self.process_skill_runtime_events(evs, &mut dummy);
             }
+            return;
         }
+        // Check `EarlyCampaignController` hostile actors & destructibles when no range/world enemy was hit.
+        self.apply_early_campaign_melee_hit(eye, fwd, max_range, total_damage);
     }
 
     /// Spawns real 3D pop-out [`LootPickup`] items from WD2 [`ContainerLootDropSpec`] entries
@@ -5311,6 +6065,7 @@ impl Simulation for PlayWorld {
         let mut taken = 0u32;
         let shots_before = self.stats.borrow().shots.len();
         let mut frame_arms_action: Option<ArmsAction> = None;
+        let mut starter_pistol_granted_this_step = false;
         let mut frame_diagnostics: Vec<GameplayStop> = Vec::new();
         let mut frame_shot_vfx: Vec<ShotVfxEvent> = Vec::new();
         let mut frame_projectile_visuals = ProjectileVisualFrame::default();
@@ -6183,6 +6938,35 @@ impl Simulation for PlayWorld {
             self.prev_eye = self.mover.eye();
             self.vehicle_ram_cooldown_sec =
                 (self.vehicle_ram_cooldown_sec - DEFAULT_STEP_SECONDS).max(0.0);
+            if !self.early_campaign_hit_flash_timers.is_empty() {
+                self.early_campaign_hit_flash_timers.retain(|_, rem| {
+                    *rem = (*rem - DEFAULT_STEP_SECONDS).max(0.0);
+                    *rem > 0.0
+                });
+            }
+            if self.last_damaged_early_actor_linger_sec > 0.0 {
+                self.last_damaged_early_actor_linger_sec =
+                    (self.last_damaged_early_actor_linger_sec - DEFAULT_STEP_SECONDS).max(0.0);
+                if self.last_damaged_early_actor_linger_sec <= 0.0 {
+                    self.last_damaged_early_actor_id = None;
+                }
+            }
+            if self.last_damaged_early_boss_linger_sec > 0.0 {
+                self.last_damaged_early_boss_linger_sec =
+                    (self.last_damaged_early_boss_linger_sec - DEFAULT_STEP_SECONDS).max(0.0);
+                if self.last_damaged_early_boss_linger_sec <= 0.0 {
+                    self.last_damaged_early_boss_id = None;
+                }
+            }
+            if !self.early_campaign_floating_damage.is_empty() {
+                self.early_campaign_floating_damage.retain_mut(|ev| {
+                    ev.age_sec += DEFAULT_STEP_SECONDS;
+                    ev.age_sec < 0.90
+                });
+            }
+            let shot_vfx_before_tick = frame_shot_vfx.len();
+            let impacts_before_tick = frame_projectile_visuals.impacts.len();
+            let explosions_before_tick = frame_projectile_visuals.explosions.len();
             let driving_active = self.vehicles.is_driving()
                 && self.fly.is_none()
                 && !self.is_in_respawn_cinematic()
@@ -6710,6 +7494,20 @@ impl Simulation for PlayWorld {
             if self.phaselock_play.is_active() != self.last_phaselock_active_for_skills {
                 self.sync_active_weapon_skill_modifiers();
             }
+            if self.early_campaign.is_some()
+                && (frame_shot_vfx.len() > shot_vfx_before_tick
+                    || frame_projectile_visuals.impacts.len() > impacts_before_tick
+                    || frame_projectile_visuals.explosions.len() > explosions_before_tick)
+            {
+                let eye = self.mover.eye();
+                self.apply_early_campaign_weapon_hits(
+                    eye,
+                    &frame_shot_vfx[shot_vfx_before_tick..],
+                    &frame_projectile_visuals,
+                    impacts_before_tick,
+                    explosions_before_tick,
+                );
+            }
 
             // Unified 6-Vault-Hunter `skill_effects::ActionSkillRuntime` activation & ticking for ALL 6 classes
             // (lane PHASE-BC-LIVE-WIRE, AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED host stand-in).
@@ -7088,6 +7886,9 @@ impl Simulation for PlayWorld {
                             if let Some(VehicleSeatTransition::Entered(v_idx)) =
                                 self.vehicles.toggle_enter_exit(self.mover.location)
                             {
+                                if let Some(ec) = self.early_campaign.as_mut() {
+                                    ec.notify_vehicle_entered();
+                                }
                                 let label = self
                                     .vehicles
                                     .vehicles
@@ -7271,6 +8072,7 @@ impl Simulation for PlayWorld {
                         if let Some((cid, _, _)) = wd2_container_aim
                             && self.open_loot_container_by_id(cid, &mut frame_world_audio_cues)
                         {
+                            interact_consumed = true;
                         } else if matches!(loot_aim, Some(LootAimTarget::Container(_)))
                             && let Some(opened) = self.loot.open_aimed_container()
                         {
@@ -7286,7 +8088,16 @@ impl Simulation for PlayWorld {
                                     opened.spawned_pickup_ids.len()
                                 );
                             }
+                            interact_consumed = true;
                         }
+                    }
+                    // Priority #8: Early-campaign story NPCs, pickups, switches, turrets, & travel portals
+                    // (lane STORY-C3, AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED).
+                    if actions.interact && !interact_consumed {
+                        let _ = self.try_interact_early_campaign(
+                            &mut frame_arms_action,
+                            &mut starter_pistol_granted_this_step,
+                        );
                     }
                 }
             }
@@ -7328,6 +8139,92 @@ impl Simulation for PlayWorld {
                 self.report_segments_before(segment.saturating_add(1));
             }
         }
+        // Step opening-campaign story state machine during live gameplay ONLY (never during
+        // Front-End `Menumap` or Pause; lane STORY-C3, AI-assisted (Antigravity / Gemini 4 Neon);
+        // UNVERIFIED host stand-in).
+        let mut world_discovery: Option<WorldDiscoveryHudState> = None;
+        let mut echo_caller: Option<EchoCallerHudState> = None;
+        let mut mission_fanfare: Option<MissionFanfareHudState> = None;
+        let mut hud_bootup: Option<HudBootupHudState> = None;
+        let mut boss_intro_card: Option<BossIntroCardView> = None;
+        let mut story_actors: Vec<StoryActorDrawInstance> = Vec::new();
+        let mut story_dialog_requests: Vec<DialogLineRequest> = Vec::new();
+        let mut early_campaign_mission_tracker: Option<MissionTrackerState> = None;
+        let mut early_campaign_interact_prompt: Option<String> = None;
+
+        if !self.front_end_menu.open
+            && !self.pause_menu.open
+            && !is_front_end_menu_map(&self.map_label)
+        {
+            self.ensure_early_campaign_initialized();
+            if self.early_campaign.is_some() {
+                let ec_dt = if taken > 0 {
+                    (taken as f32) * DEFAULT_STEP_SECONDS
+                } else {
+                    let raw = real_dt.as_secs_f32();
+                    if raw.is_finite() && raw >= 0.0 {
+                        raw.min(0.1)
+                    } else {
+                        0.0
+                    }
+                };
+                let half_h = self.player_capsule_half_height();
+                let player_feet = [
+                    self.mover.location[0] as f32,
+                    self.mover.location[1] as f32,
+                    (self.mover.location[2] - half_h) as f32,
+                ];
+                let player_yaw_rad =
+                    (f64::from(self.mover.view.yaw) * std::f64::consts::TAU / 65536.0) as f32;
+                let mut frame_out = self
+                    .early_campaign
+                    .as_mut()
+                    .expect("early_campaign checked above")
+                    .step(ec_dt, player_feet, player_yaw_rad, &mut self.doors);
+                if let Some(ec) = self.early_campaign.as_ref() {
+                    self.saved_campaign_state = Some(ec.save_state().clone());
+                }
+                if frame_out.grant_starter_pistol && !starter_pistol_granted_this_step {
+                    self.ensure_starter_pistol_equipped(&mut frame_arms_action);
+                }
+                if !self.quit_requested
+                    && let Some(target) = frame_out.pending_level_travel.take()
+                {
+                    self.trigger_early_campaign_level_travel(target);
+                }
+                world_discovery = frame_out.world_discovery;
+                echo_caller = frame_out.echo_caller;
+                mission_fanfare = frame_out.mission_fanfare;
+                hud_bootup = frame_out.hud_bootup;
+                boss_intro_card = frame_out.boss_intro_card;
+                early_campaign_mission_tracker = frame_out.mission_tracker;
+                early_campaign_interact_prompt = frame_out.interact_prompt;
+                story_dialog_requests = frame_out.dialog_requests;
+                story_actors.reserve(frame_out.actors.len());
+                for pose in &frame_out.actors {
+                    let snapped_z = self.snap_story_actor_feet_z(pose.feet_pos_uu);
+                    let mut inst = StoryActorDrawInstance::new(
+                        pose.id.clone(),
+                        pose.archetype,
+                        [pose.feet_pos_uu[0], pose.feet_pos_uu[1], snapped_z],
+                        pose.yaw_rad,
+                    );
+                    inst.anim_role = pose.anim_role;
+                    inst.anim_time_sec = pose.anim_time_sec;
+                    inst.visible = true;
+                    if self
+                        .early_campaign_hit_flash_timers
+                        .get(&pose.id)
+                        .is_some_and(|&rem| rem > 0.0)
+                    {
+                        inst.emissive_tint = [1.4, 0.45, 0.15];
+                    }
+                    story_actors.push(inst);
+                }
+                self.last_early_campaign_actors = frame_out.actors;
+            }
+        }
+
         let finished = self.finished();
         if finished {
             // Trailing segments of no tick.
@@ -7600,7 +8497,7 @@ impl Simulation for PlayWorld {
                 } else if let Some((LootAimTarget::Container(_), prompt)) = loot_aim {
                     Some(prompt)
                 } else {
-                    None
+                    early_campaign_interact_prompt
                 }
             }
         };
@@ -7619,6 +8516,7 @@ impl Simulation for PlayWorld {
             .sanctuary_mission
             .as_ref()
             .and_then(SanctuaryFireMissionState::to_hud_tracker)
+            .or(early_campaign_mission_tracker)
             .or_else(|| self.campaign_missions.to_hud_tracker());
         let (down_phase, ffyl_remaining_ratio) = if self.host_down.phase() != DownPhase::Alive {
             (self.host_down.phase(), self.host_down.ffyl_remaining_ratio())
@@ -7704,7 +8602,7 @@ impl Simulation for PlayWorld {
         } else {
             self.loot.loot_beams()
         };
-        let floating_damage: Vec<FloatingDamageView> = self
+        let mut floating_damage: Vec<FloatingDamageView> = self
             .sanctuary_range
             .recent_damage_events()
             .iter()
@@ -7719,14 +8617,24 @@ impl Simulation for PlayWorld {
                 )
             })
             .collect();
+        floating_damage.extend(self.early_campaign_floating_damage.iter().cloned());
         let modal_active = self.front_end_menu.open
             || self.pause_menu.open
             || self.fast_travel_menu.open
             || self.inventory.is_open()
             || self.vendors.is_open()
             || self.is_in_respawn_cinematic();
-        let (target_enemy_hud, boss_enemy_hud, enemy_health_bars) =
+        let (mut target_enemy_hud, mut boss_enemy_hud, enemy_health_bars) =
             self.select_enemy_hud_bars(view, modal_active);
+        if !modal_active && (target_enemy_hud.is_none() || boss_enemy_hud.is_none()) {
+            let (ec_target, ec_boss) = self.select_early_campaign_enemy_hud_bars(view);
+            if target_enemy_hud.is_none() {
+                target_enemy_hud = ec_target;
+            }
+            if boss_enemy_hud.is_none() {
+                boss_enemy_hud = ec_boss;
+            }
+        }
         let snapshot_hud = match self.last_hud.clone() {
             Some(mut hud) => {
                 hud.target_enemy_hud = target_enemy_hud;
@@ -7989,6 +8897,13 @@ impl Simulation for PlayWorld {
             deployed_actor,
             vehicle_proxies,
             driving_vehicle_hud,
+            world_discovery,
+            echo_caller,
+            mission_fanfare,
+            hud_bootup,
+            boss_intro_card,
+            story_actors,
+            story_dialog_requests,
         })
     }
 }

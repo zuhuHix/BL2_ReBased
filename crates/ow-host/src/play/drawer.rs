@@ -412,6 +412,23 @@ pub struct PlayDrawer {
     pub(super) rerez_maya: RerezMayaRenderer,
     /// Strictly lazy natural cel-shaded 3rd-person Maya podium renderer for `Menumap.upk` (lane WE-POLISH).
     pub(super) podium_maya: RerezMayaRenderer,
+    /// GPU-skinned 3D cooked opening-campaign story NPC, enemy, and boss renderer (lane STORY-C3,
+    /// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    pub(super) story_actors: crate::story_actors::StoryActorLayer,
+    /// Optional pre-spawned background cast load handle passed from `main.rs` (`None` once ingested).
+    pub(super) story_cast_handle: Option<crate::story_actors::StoryCastLoadHandle>,
+    /// Visible story actor draw instances copied from the latest `Snapshot::story_actors`.
+    pub(super) pending_story_actors: Vec<crate::story_actors::StoryActorDrawInstance>,
+    /// Active graphic-novel freeze-frame boss intro splash card from `Snapshot::boss_intro_card`.
+    pub(super) boss_intro_card: Option<crate::overlay::BossIntroCardView>,
+    /// Native `p1.WorldDiscovery` state from `Snapshot::world_discovery`.
+    pub(super) world_discovery: Option<crate::hud_movie::WorldDiscoveryHudState>,
+    /// Native `p1.minimapEcho.echo` state from `Snapshot::echo_caller`.
+    pub(super) echo_caller: Option<crate::hud_movie::EchoCallerHudState>,
+    /// Native `p1.MissionNotifications` state from `Snapshot::mission_fanfare`.
+    pub(super) mission_fanfare: Option<crate::hud_movie::MissionFanfareHudState>,
+    /// Native `p1.init` HUD bootup state from `Snapshot::hud_bootup`.
+    pub(super) hud_bootup: Option<crate::hud_movie::HudBootupHudState>,
     /// Active post-respawn `Reconstruction` cost notice fallback timer when native HUD is absent (Wave 2).
     pub(super) active_respawn_notice: Option<(RespawnCostNotice, f32)>,
     /// Extracted `Startup.upk` Badass Rank / Challenges view cached for `WindowedUiLayer` sync (Wave 2).
@@ -581,6 +598,14 @@ impl PlayDrawer {
             rerez_visual: None,
             rerez_maya: RerezMayaRenderer::new(),
             podium_maya: RerezMayaRenderer::new(),
+            story_actors: crate::story_actors::StoryActorLayer::new(),
+            story_cast_handle: None,
+            pending_story_actors: Vec::new(),
+            boss_intro_card: None,
+            world_discovery: None,
+            echo_caller: None,
+            mission_fanfare: None,
+            hud_bootup: None,
             active_respawn_notice: None,
             extracted_badass_rank_view: None,
             floating_damage: Vec::new(),
@@ -908,6 +933,17 @@ impl PlayDrawer {
     pub fn with_audio(mut self, audio: PlayAudioBridge) -> PlayDrawer {
         self.report.borrow_mut().audio = Some(audio.stats());
         self.audio = Some(audio);
+        self
+    }
+
+    /// Attaches a pre-spawned background [`crate::story_actors::StoryCastLoadHandle`] so cooked 3D
+    /// opening-campaign story characters load concurrently with `Scene::load` and upload as soon as
+    /// ready (lane STORY-C3, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+    pub fn with_story_cast_handle(
+        mut self,
+        handle: crate::story_actors::StoryCastLoadHandle,
+    ) -> PlayDrawer {
+        self.story_cast_handle = Some(handle);
         self
     }
 
@@ -1439,6 +1475,10 @@ impl PlayDrawer {
                     st.grenades = cur.min(max);
                     st.grenades_max = max;
                 }
+                st.world_discovery = self.world_discovery.clone();
+                st.echo_caller = self.echo_caller.clone();
+                st.mission_fanfare = self.mission_fanfare.clone();
+                st.hud_bootup = self.hud_bootup;
                 st
             });
         let vendor_ui = self.vendor_ui.as_ref();
@@ -1463,6 +1503,16 @@ impl PlayDrawer {
             .map(|h| h.manufacturer.clone());
         let rerez_maya = &mut self.rerez_maya;
         let podium_maya = &mut self.podium_maya;
+        if let Some(handle) = self.story_cast_handle.as_mut() {
+            if let Some(cast) = handle.try_take() {
+                self.story_actors.ingest_loaded_cast(cast);
+                self.story_cast_handle = None;
+            } else if !handle.is_pending() {
+                self.story_cast_handle = None;
+            }
+        }
+        let story_actors = &mut self.story_actors;
+        let pending_story_actors = &self.pending_story_actors;
         let active_respawn_notice = self.active_respawn_notice.as_ref();
         let in_respawn_cinematic = self.down_phase == DownPhase::Respawning
             || rerez_visual.is_some()
@@ -1519,7 +1569,8 @@ impl PlayDrawer {
                     || pause_menu.is_some()
                     || fast_travel_menu.is_some()
                     || rerez_visual.is_some()
-                    || menu_podium_avatar.is_some() =>
+                    || menu_podium_avatar.is_some()
+                    || !pending_story_actors.is_empty() =>
             {
                 crate::anim::arms::capture_with(device, queue, format, size, &mut |encoder, target| {
                     draw_world(
@@ -1544,6 +1595,8 @@ impl PlayDrawer {
                         pawns,
                         rerez_maya,
                         podium_maya,
+                        story_actors,
+                        pending_story_actors,
                         rerez_visual,
                         menu_podium_avatar,
                         active_podium_class,
@@ -1849,6 +1902,9 @@ impl PlayDrawer {
             }
             if !self.xp_popups.is_empty() || self.level_up_banner.is_some() {
                 wd3.push_xp_and_level_up(size, &self.xp_popups, self.level_up_banner.as_ref());
+            }
+            if let Some(ref card) = self.boss_intro_card {
+                wd3.push_boss_intro_card(size, card);
             }
             r.extend(wd3.into_rects());
             if !bl2_hud_ready
@@ -2267,6 +2323,8 @@ pub(super) fn draw_world(
     pawns: &mut Option<PawnLayer>,
     rerez_maya: &mut RerezMayaRenderer,
     podium_maya: &mut RerezMayaRenderer,
+    story_actors: &mut crate::story_actors::StoryActorLayer,
+    story_actor_instances: &[crate::story_actors::StoryActorDrawInstance],
     rerez_visual: Option<RerezMayaVisual>,
     menu_podium_avatar: Option<([f32; 3], Rotator)>,
     active_podium_class: VaultHunterClass,
@@ -2307,12 +2365,23 @@ pub(super) fn draw_world(
         rerez_maya.ready_to_draw = false;
         podium_maya.ready_to_draw = false;
     }
+    story_actors.prepare(
+        device,
+        queue,
+        encoder,
+        scene_fmt,
+        vp,
+        lighting,
+        story_actor_instances,
+    );
     let draw_rerez = rerez_maya.ready_to_draw;
     let draw_podium = podium_maya.ready_to_draw;
-    if pawns.is_some() || draw_vfx || draw_rerez || draw_podium {
+    let draw_story_actors = story_actors.has_ready_draws();
+    if pawns.is_some() || draw_vfx || draw_rerez || draw_podium || draw_story_actors {
         let vfx_ref = vfx_renderer.as_ref();
         let rerez_ref: &RerezMayaRenderer = rerez_maya;
         let podium_ref: &RerezMayaRenderer = podium_maya;
+        let story_actors_ref: &crate::story_actors::StoryActorLayer = story_actors;
         renderer.encode_with_backdrop(
             device,
             queue,
@@ -2331,6 +2400,9 @@ pub(super) fn draw_world(
                 }
                 if draw_podium {
                     podium_ref.draw(pass);
+                }
+                if draw_story_actors {
+                    story_actors_ref.draw(pass);
                 }
                 if draw_vfx && let Some(vfx) = vfx_ref {
                     vfx.draw(pass);
@@ -2542,6 +2614,17 @@ impl Drawer for PlayDrawer {
         report.draw.dynamic_lights = renderer.dynamic_light_count();
         self.renderer = Some(renderer);
         self.overlay = Some(crate::overlay::Overlay::new(device, format));
+        // Auto-start background cooked 3D story actor cast loading if not already spawned in `main.rs`
+        // (lane STORY-C3, AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED).
+        if self.story_cast_handle.is_none()
+            && !self.story_actors.is_loading()
+            && self.story_actors.loaded_archetype_count() == 0
+            && !self.map_name.is_empty()
+            && !is_front_end_menu_map(&self.map_name)
+            && let Some(cooked_dir) = self.cooked.as_deref()
+        {
+            self.story_actors.start_background_load(cooked_dir, &self.map_name);
+        }
         if self.inventory_prewarm_enabled
             && self.prewarm_maya_rx.is_none()
             && self.prewarm_startup_rx.is_none()
@@ -2781,6 +2864,22 @@ impl Drawer for PlayDrawer {
                 }
                 self.last_npc_subtitle_speaker = current_speaker;
             }
+            // Drive Wwise ECHO / story VO dialog queue & VoiceOverBus cleanly without stalling
+            // (lane STORY-C3, AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED).
+            let _ = audio.engine_mut().tick_dialog(audio_dt);
+            for req in &snapshot.story_dialog_requests {
+                let speaker = req.speaker.clone();
+                let _ = audio.engine_mut().enqueue_dialog(req.clone());
+                let has_wem_vo = audio
+                    .engine()
+                    .active_dialog()
+                    .is_some_and(|line| line.wem_source_id.is_some());
+                if !has_wem_vo
+                    && let Some(voice_cue) = npc_voice_cue_for_speaker(&speaker)
+                {
+                    let _ = audio.try_play_npc_voice(voice_cue, now_s, listener_pos);
+                }
+            }
             self.report.borrow_mut().audio = Some(audio.stats());
         } else {
             self.last_npc_subtitle_speaker = snapshot
@@ -2992,6 +3091,12 @@ impl Drawer for PlayDrawer {
         self.active_podium_class = snapshot.active_podium_class;
         self.podium_maya
             .set_active_vault_hunter(snapshot.active_podium_class);
+        self.pending_story_actors = snapshot.story_actors.clone();
+        self.boss_intro_card = snapshot.boss_intro_card.clone();
+        self.world_discovery = snapshot.world_discovery.clone();
+        self.echo_caller = snapshot.echo_caller.clone();
+        self.mission_fanfare = snapshot.mission_fanfare.clone();
+        self.hud_bootup = snapshot.hud_bootup;
         if let Some(ui) = self.ui.as_mut() {
             ui.set_hud_skill_class_overlay(self.hud_skill_class.clone());
             ui.set_hud_ground_loot_card(snapshot.ground_loot_card.clone());
@@ -3245,6 +3350,14 @@ impl Drawer for PlayDrawer {
         renderer
             .post_process_mut()
             .set_down_post_process(self.down_post_process);
+        if let Some(handle) = self.story_cast_handle.as_mut() {
+            if let Some(cast) = handle.try_take() {
+                self.story_actors.ingest_loaded_cast(cast);
+                self.story_cast_handle = None;
+            } else if !handle.is_pending() {
+                self.story_cast_handle = None;
+            }
+        }
         draw_world(
             device,
             queue,
@@ -3267,6 +3380,8 @@ impl Drawer for PlayDrawer {
             &mut self.pawns,
             &mut self.rerez_maya,
             &mut self.podium_maya,
+            &mut self.story_actors,
+            &self.pending_story_actors,
             self.rerez_visual,
             self.menu_podium_avatar,
             self.active_podium_class,
@@ -3435,6 +3550,10 @@ impl Drawer for PlayDrawer {
                         st.grenades = cur.min(max);
                         st.grenades_max = max;
                     }
+                    st.world_discovery = self.world_discovery.clone();
+                    st.echo_caller = self.echo_caller.clone();
+                    st.mission_fanfare = self.mission_fanfare.clone();
+                    st.hud_bootup = self.hud_bootup;
                     st
                 });
                 if let Some(ui_snap) = ui.encode_with_bl2_ui(
@@ -3612,6 +3731,7 @@ impl Drawer for PlayDrawer {
                     || !self.directional_damage.is_empty()
                     || !self.xp_popups.is_empty()
                     || self.level_up_banner.is_some()
+                    || self.boss_intro_card.is_some()
                 {
                     let mut wd3 = OverlayRenderer::new();
                     if !bl2_scope_ready
@@ -3630,6 +3750,9 @@ impl Drawer for PlayDrawer {
                     }
                     if !self.xp_popups.is_empty() || self.level_up_banner.is_some() {
                         wd3.push_xp_and_level_up(size, &self.xp_popups, self.level_up_banner.as_ref());
+                    }
+                    if let Some(ref card) = self.boss_intro_card {
+                        wd3.push_boss_intro_card(size, card);
                     }
                     r.extend(wd3.into_rects());
                 }
