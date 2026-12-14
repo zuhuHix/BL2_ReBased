@@ -92,8 +92,9 @@ use crate::fast_travel_station::{
 use crate::frame::{self, Affine, Mat4, Placement, ToEngine, rotator_axes};
 use crate::gear_visuals::GearVisualSpec;
 use crate::hud_movie::{
-    Bl2HudSkillClassOverlay, HudGroundLootCardView, HudGroundLootStatRow, HudLootCompareArrow,
-    HudSkillBuffSlot, HudVaultHunterIcon, MissionTrackerState,
+    Bl2HudSkillClassOverlay, BossEnemyHudState, EnemyBarHealthKind, EnemyBarThreatKind,
+    HudGroundLootCardView, HudGroundLootStatRow, HudLootCompareArrow, HudSkillBuffSlot,
+    HudVaultHunterIcon, MissionTrackerState, TargetEnemyHudState,
 };
 use crate::interact::{ContainerDropItemKind, LootContainerKind, LootContainerRegistry};
 use crate::inventory::{
@@ -789,6 +790,18 @@ pub struct PlayWorld {
     vehicles: VehicleWorldManager,
     /// Cooldown (s) preventing repeated per-tick vehicle roadkill damage spam (`UNVERIFIED`).
     vehicle_ram_cooldown_sec: f32,
+    /// Entity ID (or `sanctuary_range` index when `last_damaged_enemy_is_range` is true) of the most
+    /// recently damaged enemy for native `p1.ring` post-hit linger (lane UI-PARITY-A, AI-assisted
+    /// (Antigravity / Gemini 4 Neon); **UNVERIFIED** host gating).
+    last_damaged_enemy_id: Option<u64>,
+    /// True when `last_damaged_enemy_id` indexes `self.sanctuary_range.combatants()`.
+    last_damaged_enemy_is_range: bool,
+    /// Remaining seconds (`3.0` s initial) to keep `last_damaged_enemy_id` visible on `p1.ring` (**UNVERIFIED**).
+    last_damaged_enemy_linger_sec: f32,
+    /// Most recently damaged boss entity ID in `WorldEncounterDirector` (`6.0` s linger for `p1.bossModule`; **UNVERIFIED**).
+    last_damaged_boss_id: Option<u64>,
+    /// Remaining seconds (`6.0` s initial) to keep an engaged boss visible on `p1.bossModule` (**UNVERIFIED**).
+    last_damaged_boss_linger_sec: f32,
 }
 
 /// Canonical 6-pool ammo keys matching `PlayWorld::ammo_reserves` (`[Pistol, SMG, AR, Shotgun, Sniper, Launcher]`).
@@ -1181,6 +1194,11 @@ impl PlayWorld {
             skill_damage_taken_mult: 1.0,
             vehicles: VehicleWorldManager::for_map("Sanctuary_P", false),
             vehicle_ram_cooldown_sec: 0.0,
+            last_damaged_enemy_id: None,
+            last_damaged_enemy_is_range: false,
+            last_damaged_enemy_linger_sec: 0.0,
+            last_damaged_boss_id: None,
+            last_damaged_boss_linger_sec: 0.0,
         }
     }
 
@@ -1979,6 +1997,7 @@ impl PlayWorld {
                         Some(loc),
                     )
                 {
+                    self.record_damaged_range_enemy(&id, dmg_ev.killed);
                     hit_any = true;
                     killed_any |= dmg_ev.killed;
                     if !dmg_ev.killed {
@@ -2169,6 +2188,7 @@ impl PlayWorld {
                         Some(loc),
                     )
                 {
+                    self.record_damaged_range_enemy(&id, dmg_ev.killed);
                     hit_any = true;
                     killed_any |= dmg_ev.killed;
                     if !dmg_ev.killed {
@@ -2345,6 +2365,7 @@ impl PlayWorld {
                 0.0,
                 Some(hit_pt),
             ) {
+                self.record_damaged_range_enemy(&target_id, dmg_ev.killed);
                 if strike.stagger && !dmg_ev.killed {
                     let _ = self.sanctuary_range.notify_enemy_hit_stagger(&target_id, 0.45);
                 }
@@ -3875,7 +3896,7 @@ impl PlayWorld {
                     (RangeDamageElement::Shock, 10.0 * rank),
                     (RangeDamageElement::Corrosive, 10.0 * rank),
                 ] {
-                    let _ = self.sanctuary_range.apply_elemental_damage(
+                    if let Some(dmg_ev) = self.sanctuary_range.apply_elemental_damage(
                         target_path,
                         5.0 * rank,
                         elem,
@@ -3883,7 +3904,9 @@ impl PlayWorld {
                         dps,
                         1.0,
                         Some(point),
-                    );
+                    ) {
+                        self.record_damaged_range_enemy(target_path, dmg_ev.killed);
+                    }
                 }
                 let tbl = self.sanctuary_range.pawn_health_table();
                 self.target_registry.sync_range_health(&tbl);
@@ -6849,7 +6872,8 @@ impl Simulation for PlayWorld {
                 }
             }
 
-            // Decay WD3 hitmarker, directional damage arcs, +XP popups, and LEVEL UP! banner timers.
+            // Decay WD3 hitmarker, directional damage arcs, +XP popups, LEVEL UP! banner, and enemy bar linger timers.
+            self.tick_target_enemy_linger(DEFAULT_STEP_SECONDS);
             if let Some((_, rem)) = self.hitmarker.as_mut() {
                 *rem -= DEFAULT_STEP_SECONDS;
                 if !rem.is_finite() || *rem <= 0.0 {
@@ -7695,58 +7719,27 @@ impl Simulation for PlayWorld {
                 )
             })
             .collect();
-        let mut enemy_health_bars: Vec<OverheadEnemyBarView> = self
-            .sanctuary_range
-            .enemy_health_bars()
-            .into_iter()
-            .map(|bar| {
-                let mut view = OverheadEnemyBarView::new(
-                    bar.world_head_pos,
-                    bar.display_name,
-                    bar.level,
-                    bar.health_frac,
-                    bar.shield_frac,
-                    bar.has_shield,
-                );
-                view.slagged = bar.slagged;
-                view.burning = bar.burning;
-                view.electrocuted = bar.electrocuted;
-                view.corroding = bar.corroding;
-                view.phaselocked = bar.phaselocked;
-                view
-            })
-            .collect();
-        if let Some(director) = self.world_encounters.as_ref() {
-            let pl_id = self.skill_runtime.phaselock_target_id();
-            for (&entity_id, enemy) in director.enemies() {
-                if !enemy.is_alive() || !enemy.location.iter().all(|c| c.is_finite()) {
-                    continue;
-                }
-                let head_z = enemy.location[2] as f32 + if enemy.is_boss { 145.0 } else { 105.0 };
-                let mut view = OverheadEnemyBarView::new(
-                    [enemy.location[0] as f32, enemy.location[1] as f32, head_z],
-                    enemy.display_name().to_string(),
-                    enemy.enemy_level,
-                    enemy.health_fraction(),
-                    enemy.shield_fraction(),
-                    enemy.max_shield > 0.0,
-                );
-                view.slagged = enemy.is_slagged();
-                view.burning = enemy
-                    .active_dots
-                    .iter()
-                    .any(|d| d.kind == crate::ai::ElementalDotKind::Fire && d.remaining_sec > 0.0);
-                view.electrocuted = enemy
-                    .active_dots
-                    .iter()
-                    .any(|d| d.kind == crate::ai::ElementalDotKind::Shock && d.remaining_sec > 0.0);
-                view.corroding = enemy.active_dots.iter().any(|d| {
-                    d.kind == crate::ai::ElementalDotKind::Corrosive && d.remaining_sec > 0.0
-                });
-                view.phaselocked = pl_id == Some((entity_id as u32) & !SKILL_RANGE_TARGET_ID_BIT);
-                enemy_health_bars.push(view);
+        let modal_active = self.front_end_menu.open
+            || self.pause_menu.open
+            || self.fast_travel_menu.open
+            || self.inventory.is_open()
+            || self.vendors.is_open()
+            || self.is_in_respawn_cinematic();
+        let (target_enemy_hud, boss_enemy_hud, enemy_health_bars) =
+            self.select_enemy_hud_bars(view, modal_active);
+        let snapshot_hud = match self.last_hud.clone() {
+            Some(mut hud) => {
+                hud.target_enemy_hud = target_enemy_hud;
+                hud.boss_enemy_hud = boss_enemy_hud;
+                Some(hud)
             }
-        }
+            None if target_enemy_hud.is_some() || boss_enemy_hud.is_some() => Some(HudSnapshot {
+                target_enemy_hud,
+                boss_enemy_hud,
+                ..HudSnapshot::default()
+            }),
+            None => None,
+        };
         let dialog_subtitle = self.dialog_subtitle.clone();
         let front_end_menu = self
             .front_end_menu
@@ -7792,12 +7785,6 @@ impl Simulation for PlayWorld {
         );
         let hud_skill_class = Some(self.build_hud_skill_class_overlay());
         let active_grenades = self.grenade_pool.active_render_positions();
-        let modal_active = self.front_end_menu.open
-            || self.pause_menu.open
-            || self.fast_travel_menu.open
-            || self.inventory.is_open()
-            || self.vendors.is_open()
-            || self.is_in_respawn_cinematic();
         let effective_fov_deg = menu_stage_fov_deg
             .or_else(|| (self.ads_state.blend > 1e-4).then(|| self.effective_fov_deg()));
         let scope_alpha = if modal_active {
@@ -7936,7 +7923,7 @@ impl Simulation for PlayWorld {
             pawns: self.stats.borrow().world.as_ref().map(|w| w.last.pawns.clone()),
             arms_action: frame_arms_action,
             pawn_snapshots: self.last_pawn_snapshots.clone(),
-            hud: self.last_hud.clone(),
+            hud: snapshot_hud,
             ui: self.last_ui.clone(),
             diagnostics: frame_diagnostics,
             active_weapon_slot: self.loadout.as_ref().map(PlayLoadout::active_index),
@@ -9385,5 +9372,294 @@ mod projectile_play_tests {
 
         let renderer = RerezMayaRenderer::new();
         assert!(!renderer.ready_to_draw);
+    }
+}
+
+#[cfg(test)]
+mod ui_parity_a_enemy_gating_tests {
+    use super::*;
+    use crate::ai::{WorldEnemyKind, WorldEnemySpawnPoint};
+    use crate::movement::collide::Brush;
+
+    fn synth_box(lo: V3, hi: V3, source: u32) -> Brush {
+        let mut pts = Vec::new();
+        for i in 0..8 {
+            pts.push([
+                if i & 4 == 0 { lo[0] } else { hi[0] },
+                if i & 2 == 0 { lo[1] } else { hi[1] },
+                if i & 1 == 0 { lo[2] } else { hi[2] },
+            ]);
+        }
+        Brush::from_hull(&pts, &[], source).expect("synthetic cuboid brush")
+    }
+
+    fn open_floor_world() -> CollisionWorld {
+        CollisionWorld::new(vec![synth_box(
+            [-5000.0, -5000.0, -100.0],
+            [5000.0, 5000.0, 0.0],
+            0,
+        )])
+    }
+
+    fn walled_world() -> CollisionWorld {
+        CollisionWorld::new(vec![
+            synth_box([-5000.0, -5000.0, -100.0], [5000.0, 5000.0, 0.0], 0),
+            // Solid opaque wall between player at x=0 and enemy at x=420.
+            synth_box([200.0, -500.0, 0.0], [240.0, 500.0, 350.0], 1),
+        ])
+    }
+
+    fn single_enemy_director(loc: [f64; 3], archetype: WorldEnemyKind, is_boss: bool, level: u32) -> WorldEncounterDirector {
+        let spawn = WorldEnemySpawnPoint {
+            id: "synth.den0".to_string(),
+            level_name: "Synth_P".to_string(),
+            location: loc,
+            yaw_deg: 180.0,
+            archetype,
+            is_boss,
+            den_radius_uu: 80.0,
+            max_active: 1,
+            respawn_delay_sec: 300.0,
+        };
+        WorldEncounterDirector::new(vec![spawn], 0xABCD_1234).with_enemy_level(level)
+    }
+
+    #[test]
+    fn looking_away_or_occluded_behind_wall_emits_zero_enemy_bars() {
+        let dt = Duration::from_millis(20);
+
+        // 1. Enemy at +X (420, 0, 44), player looking -X (yaw = 32768 = 180 deg): ZERO enemy bars!
+        let stats = Rc::new(RefCell::new(PlayStats::default()));
+        let mover = Mover::spawn(MovementParams::maya(), [0.0, 0.0, 44.0], Rotator::new(0, 32768, 0));
+        let mut sim = PlayWorld::new(open_floor_world(), mover, None, stats)
+            .with_world_encounters(single_enemy_director(
+                [420.0, 0.0, 44.0],
+                WorldEnemyKind::MarauderRanged,
+                false,
+                8,
+            ));
+        let snap = sim.step(&[], dt).unwrap();
+        assert_eq!(sim.world_encounters().unwrap().active_enemy_count(), 1);
+        assert!(
+            snap.hud.as_ref().and_then(|h| h.target_enemy_hud.as_ref()).is_none(),
+            "looking away from an undamaged enemy must keep target_enemy_hud None"
+        );
+        assert!(
+            snap.enemy_health_bars.is_empty(),
+            "looking away must emit zero fallback enemy_health_bars"
+        );
+
+        // 2. Enemy at +X (420, 0, 44), player aiming straight +X, solid wall at x=200..240: ZERO enemy bars!
+        let stats_wall = Rc::new(RefCell::new(PlayStats::default()));
+        let mover_wall = Mover::spawn(MovementParams::maya(), [0.0, 0.0, 44.0], Rotator::new(0, 0, 0));
+        let mut sim_wall = PlayWorld::new(walled_world(), mover_wall, None, stats_wall)
+            .with_world_encounters(single_enemy_director(
+                [420.0, 0.0, 44.0],
+                WorldEnemyKind::MarauderRanged,
+                false,
+                8,
+            ));
+        let snap_wall = sim_wall.step(&[], dt).unwrap();
+        assert_eq!(sim_wall.world_encounters().unwrap().active_enemy_count(), 1);
+        assert!(
+            snap_wall.hud.as_ref().and_then(|h| h.target_enemy_hud.as_ref()).is_none(),
+            "enemy occluded behind a collision wall must NOT appear on target_enemy_hud"
+        );
+        assert!(
+            snap_wall.enemy_health_bars.is_empty(),
+            "occluded enemy must emit zero fallback enemy_health_bars"
+        );
+    }
+
+    #[test]
+    fn aiming_with_clear_los_picks_single_closest_angular_enemy_and_respects_3s_damage_linger() {
+        let dt = Duration::from_millis(20);
+        let spawns = vec![
+            // Enemy A: directly on crosshair (+X, 0 deg offset, armored LoaderBot).
+            WorldEnemySpawnPoint {
+                id: "synth.center".to_string(),
+                level_name: "Synth_P".to_string(),
+                location: [500.0, 0.0, 44.0],
+                yaw_deg: 180.0,
+                archetype: WorldEnemyKind::LoaderBot,
+                is_boss: false,
+                den_radius_uu: 40.0,
+                max_active: 1,
+                respawn_delay_sec: 300.0,
+            },
+            // Enemy B: ~4 deg off crosshair inside the 6-deg cone.
+            WorldEnemySpawnPoint {
+                id: "synth.offaxis".to_string(),
+                level_name: "Synth_P".to_string(),
+                location: [500.0, 35.0, 44.0],
+                yaw_deg: 180.0,
+                archetype: WorldEnemyKind::PsychoMelee,
+                is_boss: false,
+                den_radius_uu: 40.0,
+                max_active: 1,
+                respawn_delay_sec: 300.0,
+            },
+        ];
+        let director = WorldEncounterDirector::new(spawns, 0x5555_1111).with_enemy_level(14);
+        let stats = Rc::new(RefCell::new(PlayStats::default()));
+        let mover = Mover::spawn(MovementParams::maya(), [0.0, 0.0, 44.0], Rotator::new(0, 0, 0));
+        let mut sim = PlayWorld::new(open_floor_world(), mover, None, stats)
+            .with_world_encounters(director);
+
+        let snap = sim.step(&[], dt).unwrap();
+        let target = snap
+            .hud
+            .as_ref()
+            .and_then(|h| h.target_enemy_hud.as_ref())
+            .expect("aimed enemy with clear LOS must populate target_enemy_hud");
+        assert_eq!(target.display_name, "Loader Bot");
+        assert_eq!(target.health_kind, EnemyBarHealthKind::Armor);
+        assert_eq!(target.threat, EnemyBarThreatKind::Deadly);
+        assert_eq!(
+            snap.enemy_health_bars.len(),
+            1,
+            "at most ONE targeted enemy may populate fallback enemy_health_bars"
+        );
+        assert_eq!(snap.enemy_health_bars[0].display_name, "Loader Bot");
+
+        // Damage the LoaderBot, then turn 180 degrees away: bar must linger for ~3.0 s then clear!
+        let loader_id = *sim
+            .world_encounters()
+            .unwrap()
+            .enemies()
+            .iter()
+            .find(|(_, e)| e.archetype == WorldEnemyKind::LoaderBot)
+            .unwrap()
+            .0;
+        let outcome = sim
+            .damage_world_enemy(loader_id, 5.0, None, false, 0.0, 0.0, None)
+            .expect("non-lethal hit must apply");
+        assert!(!outcome.killed);
+
+        // Turn 180 deg away (`yaw = 32768`).
+        sim.mover.view = Rotator::new(0, 32768, 0);
+        // Step ~1.5 s (90 ticks at 1/60 s): still lingering!
+        let mut snap_mid = Snapshot::default();
+        for _ in 0..90 {
+            snap_mid = sim.step(&[], Duration::from_micros(16_667)).unwrap();
+        }
+        assert_eq!(
+            snap_mid
+                .hud
+                .as_ref()
+                .and_then(|h| h.target_enemy_hud.as_ref())
+                .map(|t| t.display_name.as_str()),
+            Some("Loader Bot"),
+            "recently damaged enemy must linger on target_enemy_hud at 1.5s while looking away"
+        );
+
+        // Step another ~1.7 s (total > 3.0 s): linger must expire and clear to None!
+        let mut snap_expired = Snapshot::default();
+        for _ in 0..105 {
+            snap_expired = sim.step(&[], Duration::from_micros(16_667)).unwrap();
+        }
+        assert!(
+            snap_expired
+                .hud
+                .as_ref()
+                .and_then(|h| h.target_enemy_hud.as_ref())
+                .is_none(),
+            "target_enemy_hud must clear after 3.0s linger expires"
+        );
+        assert!(snap_expired.enemy_health_bars.is_empty());
+
+        // Killing a lingering enemy clears target_enemy_hud immediately.
+        let _ = sim.damage_world_enemy(loader_id, 5.0, None, false, 0.0, 0.0, None);
+        let kill_out = sim
+            .damage_world_enemy(loader_id, 999_999.0, None, false, 0.0, 0.0, None)
+            .unwrap();
+        assert!(kill_out.killed);
+        let snap_dead = sim.step(&[], dt).unwrap();
+        assert!(
+            snap_dead
+                .hud
+                .as_ref()
+                .and_then(|h| h.target_enemy_hud.as_ref())
+                .is_none(),
+            "killed enemy must clear target_enemy_hud immediately"
+        );
+    }
+
+    #[test]
+    fn boss_enemy_hud_requires_range_and_los_or_recent_damage() {
+        let dt = Duration::from_millis(20);
+
+        // 1. Boss behind wall & undamaged: boss_enemy_hud must be None.
+        let stats = Rc::new(RefCell::new(PlayStats::default()));
+        let mover = Mover::spawn(MovementParams::maya(), [0.0, 0.0, 44.0], Rotator::new(0, 0, 0));
+        let mut sim_wall = PlayWorld::new(walled_world(), mover, None, stats)
+            .with_world_encounters(single_enemy_director(
+                [600.0, 0.0, 44.0],
+                WorldEnemyKind::BossKnuckleDragger,
+                true,
+                10,
+            ));
+        let s_hidden = sim_wall.step(&[], dt).unwrap();
+        assert_eq!(sim_wall.world_encounters().unwrap().active_enemy_count(), 1);
+        assert!(
+            s_hidden.hud.as_ref().and_then(|h| h.boss_enemy_hud.as_ref()).is_none(),
+            "undamaged boss occluded behind wall must NOT show boss_enemy_hud"
+        );
+
+        // 2. Damage the boss (now engaged): boss_enemy_hud turns ON even behind wall for 6.0 s!
+        let boss_id = *sim_wall
+            .world_encounters()
+            .unwrap()
+            .enemies()
+            .keys()
+            .next()
+            .unwrap();
+        let hit = sim_wall
+            .damage_world_enemy(boss_id, 10.0, None, false, 0.0, 0.0, None)
+            .unwrap();
+        assert!(!hit.killed);
+        let s_engaged = sim_wall.step(&[], dt).unwrap();
+        let boss_hud = s_engaged
+            .hud
+            .as_ref()
+            .and_then(|h| h.boss_enemy_hud.as_ref())
+            .expect("recently damaged boss within 2800 uu must populate boss_enemy_hud");
+        assert_eq!(boss_hud.display_name, "Knuckle Dragger");
+        assert_eq!(boss_hud.level, 10);
+
+        // After > 6.0 s behind wall without LOS, boss_enemy_hud clears.
+        let mut s_after = Snapshot::default();
+        for _ in 0..375 {
+            s_after = sim_wall.step(&[], Duration::from_micros(16_667)).unwrap();
+        }
+        assert!(
+            s_after.hud.as_ref().and_then(|h| h.boss_enemy_hud.as_ref()).is_none(),
+            "occluded boss_enemy_hud must clear once 6.0s post-hit window expires"
+        );
+
+        // 3. Boss in clear LOS within 2800 uu turns ON even before damaging it (and even when looking away).
+        let stats_los = Rc::new(RefCell::new(PlayStats::default()));
+        let mover_los = Mover::spawn(MovementParams::maya(), [0.0, 0.0, 44.0], Rotator::new(0, 32768, 0));
+        let mut sim_los = PlayWorld::new(open_floor_world(), mover_los, None, stats_los)
+            .with_world_encounters(single_enemy_director(
+                [900.0, 0.0, 44.0],
+                WorldEnemyKind::BossCaptainFlynt,
+                true,
+                11,
+            ));
+        let s_los = sim_los.step(&[], dt).unwrap();
+        assert_eq!(
+            s_los
+                .hud
+                .as_ref()
+                .and_then(|h| h.boss_enemy_hud.as_ref())
+                .map(|b| b.display_name.as_str()),
+            Some("Captain Flynt"),
+            "boss within 2800 uu with clear LOS must populate boss_enemy_hud"
+        );
+        assert!(
+            s_los.hud.as_ref().and_then(|h| h.target_enemy_hud.as_ref()).is_none(),
+            "looking away from boss must still keep target_enemy_hud None"
+        );
     }
 }

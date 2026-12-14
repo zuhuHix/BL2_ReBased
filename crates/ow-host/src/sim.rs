@@ -25,7 +25,9 @@ use crate::audio::cues::PlayAudioCue;
 use crate::doors::{DoorAudioCue, DoorTransformUpdate};
 use crate::down::{DownCameraOverlay, DownPhase, STANDING_EYE_HEIGHT};
 use crate::fast_travel_station::BiomeAtmosphereHint;
-use crate::hud_movie::{Bl2HudSkillClassOverlay, MissionTrackerState};
+use crate::hud_movie::{
+    Bl2HudSkillClassOverlay, BossEnemyHudState, MissionTrackerState, TargetEnemyHudState,
+};
 use crate::inventory::{InventoryDragTarget, InventoryOverlayView};
 use crate::inventory_movie::{BadassRankTabView, MissionLogTabView, StatusMenuTab};
 use crate::loadout::{LoadoutSlot, WeaponFamily};
@@ -710,6 +712,12 @@ pub struct HudSnapshot {
     pub active_arms_action: Option<ArmsAction>,
     pub world_ticks: u64,
     pub world_halted: Option<String>,
+    /// Active aimed or recently-damaged enemy target bar for native `UI_HUD.HUD` `p1.ring`
+    /// (lane UI-PARITY-A, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host gating).
+    pub target_enemy_hud: Option<TargetEnemyHudState>,
+    /// Active engaged boss bar for native `UI_HUD.HUD` `p1.bossModule`
+    /// (lane UI-PARITY-A, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host gating).
+    pub boss_enemy_hud: Option<BossEnemyHudState>,
 }
 
 /// One loaded Ruffle movie's status in [`UiSnapshot`] (lane H-PLAY-SYNC).
@@ -926,6 +934,8 @@ const _: fn() = || {
     is_send::<LevelUpBannerState>();
     is_send::<CombatViewmodelPose>();
     is_send::<Bl2HudSkillClassOverlay>();
+    is_send::<TargetEnemyHudState>();
+    is_send::<BossEnemyHudState>();
     is_send::<ScopeOverlayState>();
     is_send::<BiomeAtmosphereHint>();
     is_send::<NpcWorldMarker>();

@@ -35,8 +35,9 @@ use crate::fast_travel_movie::{
     FastTravelClickTarget, FastTravelMenuState,
 };
 use crate::hud_movie::{
-    Bl2HudDriver, Bl2HudSkillClassOverlay, Bl2HudState, HUD_PREWARM_FRAMES, HudGroundLootCardView,
-    HudVaultHunterIcon, MissionTrackerState, UsePromptState, bar_frame_down, xp_frame,
+    Bl2HudDriver, Bl2HudSkillClassOverlay, Bl2HudState, EnemyBarHealthKind, EnemyBarThreatKind,
+    HUD_PREWARM_FRAMES, HudGroundLootCardView, HudVaultHunterIcon, MissionTrackerState,
+    UsePromptState, bar_frame_down, enemy_bar_frame_down, xp_frame,
 };
 use crate::inventory::{InventoryAmmoView, InventoryOverlayView, InventoryPanelFocus};
 use crate::inventory_movie::{
@@ -611,6 +612,8 @@ struct DiscreteHudKey {
     skill_class_shield_break: bool,
     hide_hip_crosshair: bool,
     ground_loot_card_title: Option<String>,
+    target_enemy: Option<(String, u32, u32, Option<u32>, EnemyBarHealthKind, EnemyBarThreatKind)>,
+    boss_enemy: Option<(String, u32, u32, Option<u32>)>,
 }
 
 impl DiscreteHudKey {
@@ -693,6 +696,28 @@ impl DiscreteHudKey {
             skill_class_shield_break: overlay.is_some_and(|o| o.shield_breaking_pulse),
             hide_hip_crosshair,
             ground_loot_card_title: ground_loot_card.map(|c| c.title.clone()),
+            target_enemy: state.target_enemy.as_ref().map(|t| {
+                let shield_f = (t.has_shield && t.shield_frac.is_finite() && t.shield_frac > 0.0)
+                    .then(|| enemy_bar_frame_down(t.shield_frac));
+                (
+                    t.display_name.clone(),
+                    t.level,
+                    enemy_bar_frame_down(t.health_frac),
+                    shield_f,
+                    t.health_kind,
+                    t.threat,
+                )
+            }),
+            boss_enemy: state.boss_enemy.as_ref().map(|b| {
+                let shield_f = (b.has_shield && b.shield_frac.is_finite() && b.shield_frac > 0.0)
+                    .then(|| enemy_bar_frame_down(b.shield_frac));
+                (
+                    b.display_name.clone(),
+                    b.level,
+                    enemy_bar_frame_down(b.health_frac),
+                    shield_f,
+                )
+            }),
         }
     }
 }
@@ -6150,5 +6175,45 @@ mod tests {
             title_menu_split_scissor_rects((1280, 0)),
             ([0, 0, 0, 0], [0, 0, 0, 0])
         );
+    }
+
+    #[test]
+    fn discrete_hud_key_tracks_target_enemy_and_boss_bar_transitions_immediately() {
+        use crate::hud_movie::{
+            BossEnemyHudState, EnemyBarHealthKind, EnemyBarThreatKind, TargetEnemyHudState,
+        };
+
+        let mut st = Bl2HudState::default();
+        let k_none = DiscreteHudKey::from_state(&st, None);
+
+        st.target_enemy = Some(TargetEnemyHudState {
+            display_name: "Synth Marauder".to_string(),
+            level: 9,
+            health_frac: 1.0,
+            shield_frac: 1.0,
+            has_shield: true,
+            health_kind: EnemyBarHealthKind::Flesh,
+            threat: EnemyBarThreatKind::Normal,
+        });
+        let k_aimed = DiscreteHudKey::from_state(&st, None);
+        assert_ne!(k_none, k_aimed, "aiming onto enemy must invalidate HUD cache immediately");
+
+        st.target_enemy.as_mut().unwrap().health_frac = 0.5;
+        let k_damaged = DiscreteHudKey::from_state(&st, None);
+        assert_ne!(k_aimed, k_damaged, "damaging target enemy must invalidate HUD cache immediately");
+
+        st.boss_enemy = Some(BossEnemyHudState {
+            display_name: "Synth Boss".to_string(),
+            level: 11,
+            health_frac: 0.8,
+            shield_frac: 0.0,
+            has_shield: false,
+        });
+        let k_boss = DiscreteHudKey::from_state(&st, None);
+        assert_ne!(k_damaged, k_boss, "boss bar activation must invalidate HUD cache immediately");
+
+        st.target_enemy = None;
+        st.boss_enemy = None;
+        assert_eq!(DiscreteHudKey::from_state(&st, None), k_none);
     }
 }
