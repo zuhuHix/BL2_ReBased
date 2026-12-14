@@ -2875,7 +2875,7 @@ impl Bl2HudDriver {
         self.sync_mission_fanfare(
             player,
             state.mission_fanfare.as_ref(),
-            state.mission_tracker.is_some(),
+            state.mission_tracker.as_ref(),
         )?;
         self.sync_hud_bootup(player, state.hud_bootup.as_ref())?;
 
@@ -3270,7 +3270,7 @@ impl Bl2HudDriver {
         &mut self,
         player: &mut RuffleMoviePlayer,
         fanfare: Option<&MissionFanfareHudState>,
-        has_active_tracker: bool,
+        mission_tracker: Option<&MissionTrackerState>,
     ) -> Result<(), MovieError> {
         let desired = fanfare.and_then(|f| {
             let title = f.mission_title.trim();
@@ -3436,19 +3436,16 @@ impl Bl2HudDriver {
                                 }
                             }
                             None => {
-                                if !has_active_tracker {
-                                    self.goto_and_stop_label(player, Some(&module), "Off")?;
-                                }
+                                self.goto_and_stop_label(player, Some(&module), "Off")?;
                             }
                         }
                     }
                 }
                 None => {
-                    if prev.is_some() && !has_active_tracker {
-                        for k in 1..=TRACKER_MODULE_COUNT {
-                            let module = format!("p1.MissionNotifications.Module{k}");
-                            self.goto_and_stop_label(player, Some(&module), "Off")?;
-                        }
+                    if prev.is_some() {
+                        // Restore the active mission tracker cleanly (or turn Module1..6 `"Off"`
+                        // when `mission_tracker` is `None` or has an empty mission title).
+                        self.apply_mission_tracker(player, mission_tracker)?;
                     }
                 }
             }
@@ -6751,6 +6748,47 @@ mod story_a1_hud_tests {
         let calls_cleared = driver.avm_calls_total();
         driver.sync_state(&mut player, &state).unwrap();
         assert_eq!(driver.avm_calls_total(), calls_cleared);
+
+        // With an active mission tracker, a 1-row fanfare clears Module2..6 cleanly and clearing
+        // the fanfare restores the active mission tracker on Module1..6 (then diff-skips at 0 calls).
+        state.mission_tracker = Some(MissionTrackerState::new(
+            "Synth Tracker Mission",
+            vec![MissionTrackerLine::new("Synth Objective", false, false)],
+        ));
+        driver.sync_state(&mut player, &state).unwrap();
+        state.mission_fanfare = Some(MissionFanfareHudState {
+            kind: MissionFanfareKind::Completed,
+            mission_title: "Synth Fanfare".to_string(),
+            detail_text: None,
+            sequence_id: 99,
+        });
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.MissionNotifications.Module2.stopFrame")
+                .unwrap(),
+            AsValue::String("Off".to_string()),
+            "1-row fanfare must clear unused Module2 so stale tracker rows do not bleed through"
+        );
+        state.mission_fanfare = None;
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.MissionNotifications.Module1.inner.stopFrame")
+                .unwrap(),
+            AsValue::String("MissionName".to_string()),
+            "clearing expired fanfare must restore active mission_tracker on Module1"
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.MissionNotifications.Module2.inner.stopFrame")
+                .unwrap(),
+            AsValue::String("NotComplete".to_string()),
+            "clearing expired fanfare must restore active mission_tracker objective on Module2"
+        );
+        let calls_restored = driver.avm_calls_total();
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(driver.avm_calls_total(), calls_restored);
     }
 
     #[test]
