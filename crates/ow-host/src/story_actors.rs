@@ -24,7 +24,8 @@ use std::sync::{Arc, mpsc};
 use ow_assets::animation::BoundClip;
 use ow_assets::skeletal::SkeletalMesh;
 use ow_assets::story_cast::{
-    LoadedStoryActorAsset, StoryActorArchetype, StoryAnimRole, load_story_cast_for_map,
+    LoadedStoryActorAsset, StoryActorArchetype, StoryAnimRole, align_root_track_to_bind_convention,
+    load_story_cast_for_map,
 };
 use ow_assets::texture::{GpuTexture, read_texture};
 use ow_core::DetMap;
@@ -559,11 +560,16 @@ impl StoryActorTemplate {
         mesh: SkeletalMesh,
         diffuse_rgba: Option<(u32, u32, Vec<u8>)>,
         material_diffuses_rgba: Vec<Option<(u32, u32, Vec<u8>)>>,
-        clips: DetMap<StoryAnimRole, BoundClip>,
+        mut clips: DetMap<StoryAnimRole, BoundClip>,
         ground_offset_z_uu: f32,
     ) -> Option<Self> {
         if mesh.vertices.is_empty() || mesh.bones.is_empty() || mesh.bones.len() > MAX_BONES {
             return None;
+        }
+        // Align any inverted non-identity root-bone clip track (e.g. Claptrap's Bone_ROOT)
+        // with the skeleton's bind-pose conjugation convention (idempotent; **UNVERIFIED**).
+        for clip in clips.values_mut() {
+            let _ = align_root_track_to_bind_convention(&mesh, clip);
         }
         let skeleton = Skeleton::new(&mesh).ok()?;
         let normals = bind_normals(&mesh);
@@ -1729,5 +1735,396 @@ mod tests {
         let _bone_check = Bone::new("Check", None, BoneTransform::IDENTITY);
         let _vert_check = SkinVertex::new([0.0; 3], [0.0; 2], 0, vec![Influence::new(0, 1.0)]);
         let _sec_check = SkinSection::new(0, 0, 1);
+    }
+
+    #[test]
+    fn story_actor_template_aligns_inverted_non_identity_root_clip_upright() {
+        // Synthetic 2-bone character with non-identity axis-conversion root `[0.5, -0.5, 0.5, -0.5]`
+        // (mapping child local `-Y` to model `+Z` upright) and a clip whose track-0 rotation is
+        // conjugated (`[0.5, -0.5, 0.5, +0.5]`), matching the UE3 `Skel_ClapTrap` root convention
+        // mismatch (AGENTS.md rule 9: synthetic values only).
+        let mesh = SkeletalMesh::new(
+            vec![
+                Bone::new(
+                    "SynthAxisRoot",
+                    None,
+                    BoneTransform::new([0.5, -0.5, 0.5, -0.5], [0.0, 0.0, 0.0]),
+                ),
+                Bone::new(
+                    "SynthBody",
+                    Some(0),
+                    BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0, -60.0, 0.0]),
+                ),
+            ],
+            vec![
+                SkinVertex::new([-20.0, 0.0, 0.0], [0.0, 0.0], 0, vec![Influence::new(0, 1.0)]),
+                SkinVertex::new([20.0, 0.0, 0.0], [1.0, 0.0], 1, vec![Influence::new(0, 1.0)]),
+                SkinVertex::new([0.0, 0.0, 140.0], [0.5, 1.0], 2, vec![Influence::new(1, 1.0)]),
+            ],
+            vec![0, 1, 2],
+            vec![SkinSection::new(0, 0, 1)],
+            vec!["SynthBodyMat".to_string()],
+        );
+        let mut clips = DetMap::new();
+        clips.insert(
+            StoryAnimRole::Idle,
+            BoundClip::new(
+                "SynthIdle",
+                30.0,
+                2,
+                vec![
+                    // Inverted root quaternion: without alignment, `SynthBody` tips onto `+X` (Z ~ 0).
+                    Some(vec![
+                        BoneTransform::new([0.5, -0.5, 0.5, 0.5], [0.0, 0.0, 0.0]),
+                        BoneTransform::new([0.5, -0.5, 0.5, 0.5], [0.0, 0.0, 0.0]),
+                    ]),
+                    Some(vec![
+                        BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0, -60.0, 0.0]),
+                        BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0, -65.0, 0.0]),
+                    ]),
+                ],
+            ),
+        );
+
+        let tmpl = StoryActorTemplate::from_parts(
+            StoryActorArchetype::Claptrap,
+            mesh,
+            None,
+            Vec::new(),
+            clips,
+            0.0,
+        )
+        .expect("template builds cleanly");
+
+        let palette = tmpl
+            .sample_palette(StoryAnimRole::Idle, 0.0)
+            .expect("idle palette samples cleanly");
+        // Apply body bone's skin matrix to the top vertex `[0, 0, 140]` in engine coordinates:
+        // upright alignment keeps Z at ~140 uu (instead of tipping onto X ~ 140, Z ~ 0).
+        let top = palette[1].apply([0.0, 0.0, 140.0, 1.0]);
+        assert!(
+            (top[2] - 140.0).abs() < 1e-3,
+            "aligned root must keep top vertex upright at Z=140, got {top:?}"
+        );
+        assert!(
+            top[0].abs() < 1e-3 && top[1].abs() < 1e-3,
+            "aligned root must not tip vertex onto X/Y, got {top:?}"
+        );
+    }
+
+    #[test]
+    #[ignore]
+    fn real_install_glacial_story_actors_gpu_render_diagnostic() {
+        let root = std::env::var_os("OPENWILLOW_BL2")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2")
+            });
+        let cooked = ow_core::install::cooked_folder(&root)
+            .ok()
+            .flatten()
+            .expect("BL2 CookedPCConsole must be installed for ignored real-install test");
+        let cast = load_story_cast_for_map(&cooked, "Glacial_P", GLACIAL_ARCHETYPES);
+        assert_eq!(
+            cast.len(),
+            GLACIAL_ARCHETYPES.len(),
+            "all 4 Glacial_P archetypes must load"
+        );
+
+        let aabb = |pts: &[[f32; 3]]| -> ([f32; 3], [f32; 3]) {
+            let mut mn = [f32::INFINITY; 3];
+            let mut mx = [f32::NEG_INFINITY; 3];
+            for p in pts {
+                for k in 0..3 {
+                    if p[k] < mn[k] {
+                        mn[k] = p[k];
+                    }
+                    if p[k] > mx[k] {
+                        mx[k] = p[k];
+                    }
+                }
+            }
+            (mn, mx)
+        };
+
+        let (device, queue, errors) = headless_device().expect("headless wgpu device");
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let shared = Arc::new(SkinnedSharedPipelines::new(&device, format));
+
+        for &arch in GLACIAL_ARCHETYPES {
+            let asset = cast
+                .get(&arch)
+                .unwrap_or_else(|| panic!("missing {arch:?} from Glacial_P cast"));
+            let mesh = &asset.mesh.mesh;
+            let skel = Skeleton::new(mesh)
+                .unwrap_or_else(|e| panic!("[{arch:?}] Skeleton::new failed: {e}"));
+            let clips: DetMap<StoryAnimRole, BoundClip> = asset
+                .clips
+                .iter()
+                .map(|(r, c)| (*r, c.bound.clone()))
+                .collect();
+            let tmpl = StoryActorTemplate::from_parts(
+                arch,
+                mesh.clone(),
+                asset.diffuse_rgba.clone(),
+                asset.material_diffuses.clone(),
+                clips,
+                asset.ground_offset_z_uu,
+            )
+            .unwrap_or_else(|| panic!("[{arch:?}] StoryActorTemplate::from_parts returned None"));
+            tmpl.build_skinned_slot(&device, &queue, Arc::clone(&shared))
+                .unwrap_or_else(|e| panic!("[{arch:?}] build_skinned_slot failed: {e}"));
+
+            if arch == StoryActorArchetype::Claptrap {
+                for role in [StoryAnimRole::Idle, StoryAnimRole::Move, StoryAnimRole::Talk] {
+                    let clip = select_story_clip(&tmpl.clips, role)
+                        .unwrap_or_else(|| panic!("Claptrap missing {role:?} clip"));
+                    for t in [0.0f32, 2.5f32] {
+                        let (ts, wrap) = story_anim_playback(role, t);
+                        let pose = skel.sample(clip, ts, wrap).expect("sample Claptrap clip");
+                        let pts = crate::anim::skin::skin(mesh, &skin_matrices(&skel, &pose))
+                            .expect("skin Claptrap");
+                        let (mn, mx) = aabb(&pts);
+                        eprintln!(
+                            "[Claptrap] {role:?} ({}) t={t}: AABB min={mn:?} max={mx:?}",
+                            clip.name
+                        );
+                        assert!(
+                            mn[2] >= -5.0 && mx[2] >= 140.0,
+                            "Claptrap {role:?} t={t} must stand upright on ground (Z in ~0..156), got Z={}..{}",
+                            mn[2],
+                            mx[2]
+                        );
+                    }
+                }
+            }
+        }
+
+        // Verify all 4 Glacial_P archetypes prepare cleanly in one StoryActorLayer pass.
+        let mut layer = StoryActorLayer::new();
+        layer.ingest_loaded_cast(cast);
+        assert_eq!(layer.loaded_archetype_count(), GLACIAL_ARCHETYPES.len());
+
+        let w = 128u32;
+        let h = 128u32;
+        let color_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("claptrap_gpu_verify_color"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let color_view = color_tex.create_view(&Default::default());
+        let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("claptrap_gpu_verify_depth"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let depth_view = depth_tex.create_view(&Default::default());
+
+        let view = view_matrix([0.0, 0.0, 75.0], Rotator::default()).unwrap();
+        let proj = perspective_reverse_z(70.0, 1.0, 5.0, 5000.0).unwrap();
+        let vp = proj.mul(&view);
+        let lighting = Lighting::viewer();
+
+        // 1. Prepare all 4 Glacial_P archetypes together.
+        let all_four = [
+            StoryActorDrawInstance::new(
+                "claptrap",
+                StoryActorArchetype::Claptrap,
+                [260.0, -55.0, 0.0],
+                std::f32::consts::PI,
+            ),
+            StoryActorDrawInstance::new(
+                "monglet",
+                StoryActorArchetype::BullymongMonglet,
+                [500.0, -160.0, 0.0],
+                std::f32::consts::PI,
+            ),
+            StoryActorDrawInstance::new(
+                "adult",
+                StoryActorArchetype::BullymongAdult,
+                [650.0, 160.0, 0.0],
+                std::f32::consts::PI,
+            ),
+            StoryActorDrawInstance::new(
+                "knuckle_dragger",
+                StoryActorArchetype::BossKnuckleDragger,
+                [900.0, 0.0, 0.0],
+                std::f32::consts::PI,
+            ),
+        ];
+        let mut enc_all = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("glacial_all4_enc"),
+        });
+        let prepared_all = layer.prepare(
+            &device,
+            &queue,
+            &mut enc_all,
+            format,
+            &vp,
+            &lighting,
+            &all_four,
+        );
+        assert_eq!(prepared_all, 4, "all 4 Glacial_P archetypes must prepare");
+        queue.submit([enc_all.finish()]);
+
+        // 2. Render Claptrap alone centered at 260 uu ahead facing the camera and verify bright
+        // visible pixels (yellow chassis / grey wheel) in front of the camera.
+        let claptrap_only = [StoryActorDrawInstance {
+            id: "claptrap_front".to_string(),
+            archetype: StoryActorArchetype::Claptrap,
+            feet_pos_uu: [260.0, 0.0, 0.0],
+            yaw_rad: std::f32::consts::PI,
+            scale_mul: 1.0,
+            anim_role: StoryAnimRole::Idle,
+            anim_time_sec: 0.0,
+            visible: true,
+            emissive_tint: [0.0, 0.0, 0.0],
+        }];
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("claptrap_gpu_verify_enc"),
+        });
+        let prepared = layer.prepare(
+            &device,
+            &queue,
+            &mut encoder,
+            format,
+            &vp,
+            &lighting,
+            &claptrap_only,
+        );
+        assert_eq!(prepared, 1, "Claptrap must prepare 1 drawable");
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("claptrap_gpu_verify_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &color_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: 0.0,
+                            g: 0.0,
+                            b: 0.0,
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            layer.draw(&mut pass);
+        }
+
+        let bytes_per_row = w * 4;
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("claptrap_gpu_verify_rb"),
+            size: u64::from(bytes_per_row * h),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &color_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([encoder.finish()]);
+        let (tx, rx) = mpsc::channel();
+        readback.slice(..).map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let data = readback.slice(..).get_mapped_range().unwrap();
+        let mut non_bg = 0usize;
+        let mut min_x = w;
+        let mut max_x = 0u32;
+        let mut min_y = h;
+        let mut max_y = 0u32;
+        let mut r_sum = 0u64;
+        let mut g_sum = 0u64;
+        let mut b_sum = 0u64;
+        for (idx, px) in data.chunks_exact(4).enumerate() {
+            if px[0] > 4 || px[1] > 4 || px[2] > 4 {
+                let x = (idx as u32) % w;
+                let y = (idx as u32) / w;
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+                non_bg += 1;
+                r_sum += u64::from(px[0]);
+                g_sum += u64::from(px[1]);
+                b_sum += u64::from(px[2]);
+            }
+        }
+        let span_x = max_x.saturating_sub(min_x);
+        let span_y = max_y.saturating_sub(min_y);
+        eprintln!(
+            "[Claptrap] upright GPU render: non_bg = {non_bg} / {} bbox=({min_x}..{max_x}, {min_y}..{max_y}) span=({span_x}x{span_y}) avg RGB = {:?}",
+            w * h,
+            if non_bg > 0 {
+                (
+                    r_sum / non_bg as u64,
+                    g_sum / non_bg as u64,
+                    b_sum / non_bg as u64,
+                )
+            } else {
+                (0, 0, 0)
+            }
+        );
+        drop(data);
+        readback.unmap();
+        let errs = errors.lock().unwrap();
+        assert!(errs.is_empty(), "wgpu validation errors: {:?}", *errs);
+        assert!(
+            non_bg > 500,
+            "upright Claptrap at 260 uu must cover substantial screen pixels, got {non_bg}"
+        );
+        assert!(
+            span_y > span_x,
+            "upright Claptrap silhouette must be taller than wide, got {span_x}x{span_y}"
+        );
     }
 }

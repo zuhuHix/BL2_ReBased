@@ -2447,11 +2447,13 @@ fn init_chapter1_glacial(
         save.mark_story_flag(FLAG_GLACIAL_EXIT_UNLOCKED);
     }
 
-    // Friendly Claptrap placed visibly ahead of spawn along PlayerStart yaw facing back toward the player.
+    // Friendly Claptrap placed visibly ahead of spawn slightly left of the right-hand weapon
+    // viewmodel (`-55 uu` right = `55 uu` left) facing back toward the player (AI-assisted
+    // (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
     let claptrap_pos = if followed || got_gun {
         anchor_yaw(origin, spawn_yaw_rad, [520.0, 90.0, 0.0])
     } else {
-        anchor_yaw(origin, spawn_yaw_rad, [260.0, 20.0, 0.0])
+        anchor_yaw(origin, spawn_yaw_rad, [260.0, -55.0, 0.0])
     };
     actors.push(ManagedStoryActor::friendly(
         "claptrap",
@@ -4104,10 +4106,10 @@ mod tests {
             .find(|a| a.id == "claptrap")
             .expect("Claptrap spawned on Glacial_P");
 
-        // Exact rotated offset [fwd=260, right=20, dz=0] in LH Z-up frame matching rotator_axes.
+        // Exact rotated offset [fwd=260, right=-55, dz=0] in LH Z-up frame matching rotator_axes.
         let (sy, cy) = (sin_f64(f64::from(yaw)), cos_f64(f64::from(yaw)));
-        let expected_x = (f64::from(origin[0]) + 260.0 * cy - 20.0 * sy) as f32;
-        let expected_y = (f64::from(origin[1]) + 260.0 * sy + 20.0 * cy) as f32;
+        let expected_x = (f64::from(origin[0]) + 260.0 * cy - (-55.0) * sy) as f32;
+        let expected_y = (f64::from(origin[1]) + 260.0 * sy + (-55.0) * cy) as f32;
         assert!(
             (ct.feet_pos_uu[0] - expected_x).abs() < 1e-3,
             "x={} expected={expected_x}",
@@ -4127,7 +4129,7 @@ mod tests {
         let fwd_proj = dx * cy + dy * sy;
         let right_proj = -dx * sy + dy * cy;
         assert!((fwd_proj - 260.0).abs() < 1e-2, "fwd_proj={fwd_proj}");
-        assert!((right_proj - 20.0).abs() < 1e-2, "right_proj={right_proj}");
+        assert!((right_proj - (-55.0)).abs() < 1e-2, "right_proj={right_proj}");
         assert!(
             (ct.yaw_rad - (yaw + std::f32::consts::PI)).abs() < 1e-5,
             "Claptrap yaw {} must face back toward spawn ({})",

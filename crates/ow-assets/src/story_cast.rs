@@ -24,7 +24,7 @@ use ow_package::props::{self, ArrayScope, ArrayTyper, ElementType, PropEntry, Pr
 
 use crate::anim_seq::load_anim_set;
 use crate::animation::{AnimSequence, AnimSet, BoundClip};
-use crate::skeletal::SkeletalMesh;
+use crate::skeletal::{SkeletalMesh, conjugate};
 use crate::skeletal_lods::{
     NativeSkeletalMesh, SKELETAL_MESH_PROPERTY_OFFSET, bind_sequence_by_bone_name,
     lod0_to_skeletal_mesh,
@@ -457,6 +457,80 @@ impl LoadedStoryActorAsset {
     /// Total mesh height in uu scaled by [`StoryActorArchetype::default_scale`].
     pub fn scaled_bounds_height_uu(&self) -> f32 {
         self.bounds_height_uu * self.archetype.default_scale()
+    }
+}
+
+/// Aligns a bound clip's root bone track (bone 0) quaternion conjugation convention with
+/// `mesh.bones[0].bind.rotation` (**UNVERIFIED** in the running game; AI-assisted
+/// (Antigravity / Gemini 4 Neon)).
+///
+/// Cooked UE3 `SkeletalMesh` `RefSkeleton` bone 0 can carry a non-identity axis-conversion
+/// quaternion (for example `Char_ClapTrap.Meshes.Skel_ClapTrap`'s `Bone_ROOT` bind rotation
+/// `[0.5, -0.5, 0.5, -0.5]`) whose native `AnimSequence` track-0 keys decode in the conjugate
+/// convention (`[0.5, -0.5, 0.5, +0.5]`, 120 deg off, tipping the character horizontal and
+/// half-buried underground). Identity-root skeletons (`[0, 0, 0, ±1]`) are invariant under
+/// conjugation and are returned unchanged.
+///
+/// Returns `true` if track 0 was conjugated, `false` otherwise.
+pub fn align_root_track_to_bind_convention(mesh: &SkeletalMesh, clip: &mut BoundClip) -> bool {
+    let Some(root_bone) = mesh.bones.first() else {
+        return false;
+    };
+    if root_bone.parent.is_some() {
+        return false;
+    }
+    let Some(Some(keys)) = clip.tracks.first_mut() else {
+        return false;
+    };
+    if keys.is_empty() {
+        return false;
+    }
+    let b = root_bone.bind.rotation;
+    if !b.iter().all(|c| c.is_finite()) {
+        return false;
+    }
+    // Identity roots (`|b.xyz| ~ 0`) are invariant under conjugation.
+    let b_xyz_sq = f64::from(b[0]) * f64::from(b[0])
+        + f64::from(b[1]) * f64::from(b[1])
+        + f64::from(b[2]) * f64::from(b[2]);
+    if b_xyz_sq < 1e-6 {
+        return false;
+    }
+
+    let mut sum_raw = 0.0f64;
+    let mut sum_conj = 0.0f64;
+    let mut finite_keys = 0usize;
+    for k in keys.iter() {
+        let r = k.rotation;
+        if !r.iter().all(|c| c.is_finite()) {
+            continue;
+        }
+        let dot_raw = (f64::from(b[0]) * f64::from(r[0])
+            + f64::from(b[1]) * f64::from(r[1])
+            + f64::from(b[2]) * f64::from(r[2])
+            + f64::from(b[3]) * f64::from(r[3]))
+        .abs();
+        let dot_conj = (f64::from(b[0]) * -f64::from(r[0])
+            + f64::from(b[1]) * -f64::from(r[1])
+            + f64::from(b[2]) * -f64::from(r[2])
+            + f64::from(b[3]) * f64::from(r[3]))
+        .abs();
+        sum_raw += dot_raw;
+        sum_conj += dot_conj;
+        finite_keys += 1;
+    }
+    if finite_keys == 0 {
+        return false;
+    }
+    let mean_raw = sum_raw / (finite_keys as f64);
+    let mean_conj = sum_conj / (finite_keys as f64);
+    if mean_conj > mean_raw + 0.1 && mean_conj >= 0.85 {
+        for k in keys.iter_mut() {
+            k.rotation = conjugate(k.rotation);
+        }
+        true
+    } else {
+        false
     }
 }
 
@@ -1509,9 +1583,10 @@ fn load_clips_for_mesh(
             let Some(Some(anim_set)) = anim_cache.get(&keys[set_order]) else {
                 continue;
             };
-            let Some(bound) = bind_sequence_by_bone_name(anim_set, seq_idx, mesh) else {
+            let Some(mut bound) = bind_sequence_by_bone_name(anim_set, seq_idx, mesh) else {
                 continue;
             };
+            let _ = align_root_track_to_bind_convention(mesh, &mut bound);
             let sequence = anim_set.sequences[seq_idx].clone();
             let duration_sec = if sequence.frame_rate.is_finite() && sequence.frame_rate > 0.0 {
                 let d = (sequence.frame_count as f64) / f64::from(sequence.frame_rate);
@@ -2558,5 +2633,80 @@ mod tests {
             }
         }
         assert_eq!(loaded.len(), target_cast.len());
+    }
+
+    #[test]
+    fn align_root_track_conjugates_inverted_non_identity_root_and_preserves_identity_root() {
+        use crate::skeletal::{Bone, BoneTransform, Influence, SkinSection, SkinVertex};
+
+        // 1. Synthetic non-identity axis-conversion root (like Claptrap's Bone_ROOT = [0.5, -0.5, 0.5, -0.5])
+        // with clip track 0 in the conjugate convention ([0.5, -0.5, 0.5, +0.5]).
+        let non_id_mesh = SkeletalMesh::new(
+            vec![Bone::new(
+                "SynthAxisRoot",
+                None,
+                BoneTransform::new([0.5, -0.5, 0.5, -0.5], [0.0, 0.0, 0.0]),
+            )],
+            vec![SkinVertex::new(
+                [0.0, 0.0, 100.0],
+                [0.0, 0.0],
+                0,
+                vec![Influence::new(0, 1.0)],
+            )],
+            vec![0, 0, 0],
+            vec![SkinSection::new(0, 0, 1)],
+            vec!["SynthMat".to_string()],
+        );
+        let mut inverted_clip = BoundClip::new(
+            "SynthIdle",
+            30.0,
+            2,
+            vec![Some(vec![
+                BoneTransform::new([0.5, -0.5, 0.5, 0.5], [0.0, 0.0, 0.0]),
+                BoneTransform::new([0.5, -0.5, 0.5, 0.5], [1.0, 0.0, 0.0]),
+            ])],
+        );
+        assert!(
+            align_root_track_to_bind_convention(&non_id_mesh, &mut inverted_clip),
+            "inverted non-identity root clip must be conjugated"
+        );
+        for key in inverted_clip.tracks[0].as_ref().unwrap() {
+            assert_eq!(key.rotation, [-0.5, 0.5, -0.5, 0.5]);
+        }
+        // Calling again is strictly idempotent.
+        assert!(
+            !align_root_track_to_bind_convention(&non_id_mesh, &mut inverted_clip),
+            "already-aligned root clip must not be re-conjugated"
+        );
+
+        // 2. Identity-root skeleton (`[0, 0, 0, -1]`) with a rotated clip must never be altered.
+        let id_mesh = SkeletalMesh::new(
+            vec![Bone::new(
+                "SynthIdentityRoot",
+                None,
+                BoneTransform::new([0.0, 0.0, 0.0, -1.0], [0.0, 0.0, 0.0]),
+            )],
+            vec![SkinVertex::new(
+                [0.0, 0.0, 100.0],
+                [0.0, 0.0],
+                0,
+                vec![Influence::new(0, 1.0)],
+            )],
+            vec![0, 0, 0],
+            vec![SkinSection::new(0, 0, 1)],
+            vec!["SynthMat".to_string()],
+        );
+        let orig_rot = [0.0, 0.0, 0.70710677, 0.70710677];
+        let mut id_clip = BoundClip::new(
+            "SynthTurn",
+            30.0,
+            1,
+            vec![Some(vec![BoneTransform::new(orig_rot, [0.0, 0.0, 0.0])])],
+        );
+        assert!(
+            !align_root_track_to_bind_convention(&id_mesh, &mut id_clip),
+            "identity-root skeleton clip must remain untouched"
+        );
+        assert_eq!(id_clip.tracks[0].as_ref().unwrap()[0].rotation, orig_rot);
     }
 }
