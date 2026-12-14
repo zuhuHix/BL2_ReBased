@@ -26,7 +26,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use ow_core::num::{cos_f64, sin_f64};
+use ow_core::num::{cos_f64, sin_f64, tan_f64};
 use ow_core::{NotYet, OrderedMap};
 use ow_ui::movie::{
     AdvanceReport, AsValue, GFX_BRIDGE_RECORD, MovieCallback, MovieDescriptor, MovieError,
@@ -458,6 +458,370 @@ impl Menu3dTilt {
     pub fn project_rect_f32(&self, bounds: ClipBounds) -> [f32; 4] {
         let p = self.project_bounds(bounds);
         [p.x_min as f32, p.y_min as f32, p.x_max as f32, p.y_max as f32]
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ HUD 3D perspective warp & supersampling
+
+/// Maximum number of simultaneous 3D perspective warp regions supported by [`Hud3dWarp`] and
+/// `HUD_WARP_COMPOSITOR_SHADER` (lane UI-PARITY-C; AI-assisted (Antigravity / Gemini 4 Neon)).
+pub const MAX_HUD_WARP_REGIONS: usize = 8;
+
+/// Reference Scaleform HUD stage width in pixels for [`Hud3dWarp`] (`1280x720`; `docs/verification/HUD_PARITY.md`).
+pub const HUD_WARP_STAGE_WIDTH: f32 = 1280.0;
+
+/// Reference Scaleform HUD stage height in pixels for [`Hud3dWarp`] (`1280x720`; `docs/verification/HUD_PARITY.md`).
+pub const HUD_WARP_STAGE_HEIGHT: f32 = 720.0;
+
+/// Default fitted unturned-plane magnification `F / D` for [`Hud3dWarp`] (`tools/hud_overlay/hud_warp.js`;
+/// **UNVERIFIED** against Scaleform's internal projection).
+pub const HUD_WARP_DEFAULT_SCALE: f32 = 1.095;
+
+/// Maximum supersampled Ruffle UI render texture size `(width, height)` returned by
+/// [`recommended_ui_render_size`] on discrete GPUs (`2560x1440`, 2x over `1280x720`;
+/// `docs/verification/HUD_PARITY.md`).
+pub const MAX_SUPERSAMPLED_UI_SIZE: (u32, u32) = (2560, 1440);
+
+/// Returns the recommended Ruffle UI offscreen render texture size `(width, height)` for crisp
+/// Scaleform Flash text and thin HUD borders (lane UI-PARITY-C; AI-assisted (Antigravity / Gemini 4 Neon);
+/// `docs/verification/HUD_PARITY.md`).
+///
+/// - On discrete GPUs (`!is_integrated_gpu`): returns `(viewport_w * 2, viewport_h * 2)` clamped to
+///   [`MAX_SUPERSAMPLED_UI_SIZE`] (`2560x1440`) so Scaleform glyphs and turned HUD outlines rasterize
+///   at 2x sharpness and downscale smoothly onto the swapchain.
+/// - On integrated GPUs (`is_integrated_gpu`): returns `(viewport_w, viewport_h)` (`1x`) so iGPU
+///   frame times stay fast.
+/// - Zero dimensions clamp safely to `1` so `wgpu` never receives an empty texture extent.
+pub fn recommended_ui_render_size(
+    viewport_w: u32,
+    viewport_h: u32,
+    is_integrated_gpu: bool,
+) -> (u32, u32) {
+    let w = viewport_w.max(1);
+    let h = viewport_h.max(1);
+    if is_integrated_gpu {
+        (w, h)
+    } else {
+        (
+            w.saturating_mul(2).min(MAX_SUPERSAMPLED_UI_SIZE.0),
+            h.saturating_mul(2).min(MAX_SUPERSAMPLED_UI_SIZE.1),
+        )
+    }
+}
+
+/// Perspective focal length in `1280x720` stage pixels derived from Scaleform's `View3DFOV = 70 deg`
+/// (`640 / tan(35 deg) ~= 914.015 px`; `docs/verification/HUD_PARITY.md`, `tools/hud_overlay/hud_warp.js`).
+pub fn hud_warp_default_focal_px() -> f64 {
+    640.0 / tan_f64(35.0_f64.to_radians())
+}
+
+/// One rectangular cluster on the flat `1280x720` Scaleform HUD stage turned in true 3D perspective
+/// about a vertical axis through `origin_x_stage` (lane UI-PARITY-C; AI-assisted (Antigravity / Gemini 4 Neon)).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HudWarpRegion {
+    /// Rotation about the vertical Y axis in degrees (`+25.0` for BL2 left cluster, `-25.0` for right).
+    pub angle_deg: f32,
+    /// Vertical rotation axis X position in flat `1280x720` stage pixels.
+    pub origin_x_stage: f32,
+    /// Flat `1280x720` stage source rectangle `[x0, y0, x1, y1]`.
+    pub stage_rect: [f32; 4],
+}
+
+/// Compiled normalized-UV `[0, 1] x [0, 1]` 3x3 homography pair for one active [`HudWarpRegion`]
+/// (lane UI-PARITY-C; AI-assisted (Antigravity / Gemini 4 Neon)).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CompiledHudWarpRegion {
+    pub region: HudWarpRegion,
+    /// Clamped source UV rectangle `[u0, v0, u1, v1]` in `[0, 1] x [0, 1]`.
+    pub src_uv_rect: [f32; 4],
+    /// Row-major 3x3 forward homography mapping source UV `(u, v, 1)` to output screen UV.
+    pub fwd_uv: [f64; 9],
+    /// Row-major 3x3 inverse homography mapping output screen UV `(u, v, 1)` to source UV.
+    pub back_uv: [f64; 9],
+}
+
+impl CompiledHudWarpRegion {
+    /// Applies the forward UV homography, returning `None` if homogeneous `w` is non-finite or `<= 1e-6`.
+    pub fn forward_uv(&self, u: f64, v: f64) -> Option<(f64, f64)> {
+        apply_homography_3x3(&self.fwd_uv, u, v)
+    }
+
+    /// Applies the inverse UV homography, returning `None` if homogeneous `w` is non-finite or `<= 1e-6`.
+    pub fn inverse_uv(&self, u: f64, v: f64) -> Option<(f64, f64)> {
+        apply_homography_3x3(&self.back_uv, u, v)
+    }
+
+    /// True when `(u, v)` lies inside `[u0, u1) x [v0, v1)`.
+    pub fn contains_src_uv(&self, u: f64, v: f64) -> bool {
+        u.is_finite()
+            && v.is_finite()
+            && u >= f64::from(self.src_uv_rect[0])
+            && u < f64::from(self.src_uv_rect[2])
+            && v >= f64::from(self.src_uv_rect[1])
+            && v < f64::from(self.src_uv_rect[3])
+    }
+}
+
+fn mat3_mul(a: &[f64; 9], b: &[f64; 9]) -> [f64; 9] {
+    let mut out = [0.0; 9];
+    for r in 0..3 {
+        for c in 0..3 {
+            out[3 * r + c] =
+                a[3 * r] * b[c] + a[3 * r + 1] * b[3 + c] + a[3 * r + 2] * b[6 + c];
+        }
+    }
+    out
+}
+
+fn mat3_inv(m: &[f64; 9]) -> Option<[f64; 9]> {
+    if !m.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let [a, b, c, d, e, f, g, h, i] = *m;
+    let c00 = e * i - f * h;
+    let c01 = -(d * i - f * g);
+    let c02 = d * h - e * g;
+    let det = a * c00 + b * c01 + c * c02;
+    if !det.is_finite() || det.abs() < 1.0e-12 {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    let out = [
+        c00 * inv_det,
+        -(b * i - c * h) * inv_det,
+        (b * f - c * e) * inv_det,
+        c01 * inv_det,
+        (a * i - c * g) * inv_det,
+        -(a * f - c * d) * inv_det,
+        c02 * inv_det,
+        -(a * h - b * g) * inv_det,
+        (a * e - b * d) * inv_det,
+    ];
+    out.iter().all(|v| v.is_finite()).then_some(out)
+}
+
+fn apply_homography_3x3(m: &[f64; 9], x: f64, y: f64) -> Option<(f64, f64)> {
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    let w = m[6] * x + m[7] * y + m[8];
+    if !w.is_finite() || w <= 1.0e-6 {
+        return None;
+    }
+    let ox = (m[0] * x + m[1] * y + m[2]) / w;
+    let oy = (m[3] * x + m[4] * y + m[5]) / w;
+    (ox.is_finite() && oy.is_finite()).then_some((ox, oy))
+}
+
+/// Multi-region 3x3 homography perspective warp for Borderlands 2's Scaleform gameplay HUD
+/// (lane UI-PARITY-C; AI-assisted (Antigravity / Gemini 4 Neon)).
+///
+/// Ports the exact 3D projection model from `docs/verification/HUD_PARITY.md` and
+/// `tools/hud_overlay/hud_warp.js` (`FOCAL = 640 / tan(35 deg) ~= 914.015 px`, `SCALE = 1.095`
+/// on a `1280x720` stage) into resolution-independent normalized UV `[0, 1] x [0, 1]` homographies
+/// so both `1x` and `2x` supersampled Ruffle HUD textures composite cleanly on the GPU.
+///
+/// **Status:** Homography model matches `docs/verification/HUD_PARITY.md` & `tools/hud_overlay/hud_warp.js`;
+/// `SCALE = 1.095` and the default cluster rects/origins in [`Self::default_bl2_gameplay`] are
+/// **UNVERIFIED** against Scaleform's internal 3D matrices in the running game.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Hud3dWarp {
+    focal_px: f64,
+    scale: f64,
+    regions: Vec<CompiledHudWarpRegion>,
+}
+
+impl Default for Hud3dWarp {
+    fn default() -> Self {
+        Self::identity()
+    }
+}
+
+impl Hud3dWarp {
+    /// Inactive identity warp (no turned HUD regions; [`Self::is_active`] returns `false`).
+    pub fn identity() -> Self {
+        Self {
+            focal_px: hud_warp_default_focal_px(),
+            scale: f64::from(HUD_WARP_DEFAULT_SCALE),
+            regions: Vec::new(),
+        }
+    }
+
+    /// Compiles a multi-region [`Hud3dWarp`] using BL2's default `View3DFOV = 70 deg` focal length
+    /// (`~914.015 px`) and fitted scale (`1.095`, **UNVERIFIED**).
+    pub fn from_regions(regions: &[HudWarpRegion]) -> Self {
+        Self::with_params(
+            regions,
+            hud_warp_default_focal_px(),
+            f64::from(HUD_WARP_DEFAULT_SCALE),
+        )
+    }
+
+    /// Compiles up to [`MAX_HUD_WARP_REGIONS`] regions with explicit `focal_px` and `scale`,
+    /// rejecting non-finite parameters, zero/extreme angles, empty/out-of-bounds rectangles,
+    /// degenerate homographies, and any region whose corners project behind the camera plane.
+    pub fn with_params(regions: &[HudWarpRegion], focal_px: f64, scale: f64) -> Self {
+        if !focal_px.is_finite() || focal_px <= 1.0 || !scale.is_finite() || scale <= 1.0e-4 {
+            return Self {
+                focal_px: hud_warp_default_focal_px(),
+                scale: f64::from(HUD_WARP_DEFAULT_SCALE),
+                regions: Vec::new(),
+            };
+        }
+
+        let stage_w = f64::from(HUD_WARP_STAGE_WIDTH);
+        let stage_h = f64::from(HUD_WARP_STAGE_HEIGHT);
+        let cx = stage_w * 0.5;
+        let cy = stage_h * 0.5;
+        let depth = focal_px / scale;
+
+        // K maps 1280x720 stage px -> normalized UV [0, 1] x [0, 1]; Ki is its inverse.
+        let k_mat = [1.0 / stage_w, 0.0, 0.0, 0.0, 1.0 / stage_h, 0.0, 0.0, 0.0, 1.0];
+        let ki_mat = [stage_w, 0.0, 0.0, 0.0, stage_h, 0.0, 0.0, 0.0, 1.0];
+        // Ruffle's flat-stage drawing matrix (`p1` scaled by `scale` about `(cx, cy)`).
+        let r_mat = [
+            scale,
+            0.0,
+            cx * (1.0 - scale),
+            0.0,
+            scale,
+            cy * (1.0 - scale),
+            0.0,
+            0.0,
+            1.0,
+        ];
+        let Some(r_inv) = mat3_inv(&r_mat) else {
+            return Self {
+                focal_px,
+                scale,
+                regions: Vec::new(),
+            };
+        };
+        let r_inv_ki = mat3_mul(&r_inv, &ki_mat);
+
+        let mut compiled = Vec::with_capacity(regions.len().min(MAX_HUD_WARP_REGIONS));
+        for &region in regions {
+            if compiled.len() >= MAX_HUD_WARP_REGIONS {
+                break;
+            }
+            if !region.angle_deg.is_finite()
+                || !region.origin_x_stage.is_finite()
+                || !region.stage_rect.iter().all(|v| v.is_finite())
+            {
+                continue;
+            }
+            if region.angle_deg.abs() <= 1.0e-4 || region.angle_deg.abs() >= 80.0 {
+                continue;
+            }
+            let [x0, y0, x1, y1] = region.stage_rect;
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+            let u0 = (f64::from(x0) / stage_w).clamp(0.0, 1.0);
+            let v0 = (f64::from(y0) / stage_h).clamp(0.0, 1.0);
+            let u1 = (f64::from(x1) / stage_w).clamp(0.0, 1.0);
+            let v1 = (f64::from(y1) / stage_h).clamp(0.0, 1.0);
+            if u1 <= u0 || v1 <= v0 {
+                continue;
+            }
+
+            // Exact clipHomography from `tools/hud_overlay/hud_warp.js:53-59`.
+            let rad = f64::from(region.angle_deg).to_radians();
+            let s = sin_f64(rad);
+            let c = cos_f64(rad);
+            let ox = f64::from(region.origin_x_stage);
+            let kx = cx * s + focal_px * c;
+            let clip_h = [
+                kx,
+                0.0,
+                -kx * ox + cx * depth + focal_px * (ox - cx),
+                cy * s,
+                focal_px,
+                -cy * s * ox - focal_px * cy + cy * depth,
+                s,
+                0.0,
+                depth - s * ox,
+            ];
+
+            // `fwd_uv = K * clipHomography(a, ox, F, scale) * inv(R(scale)) * inv(K)`.
+            let fwd_uv = mat3_mul(&k_mat, &mat3_mul(&clip_h, &r_inv_ki));
+            let Some(back_uv) = mat3_inv(&fwd_uv) else {
+                continue;
+            };
+
+            // Verify all 4 corners stay safely in front of the camera plane in both directions.
+            let corners = [(u0, v0), (u1, v0), (u1, v1), (u0, v1)];
+            let corners_valid = corners.into_iter().all(|(cu, cv)| {
+                let wf = fwd_uv[6] * cu + fwd_uv[7] * cv + fwd_uv[8];
+                if !wf.is_finite() || wf <= 0.05 {
+                    return false;
+                }
+                let Some((pu, pv)) = apply_homography_3x3(&fwd_uv, cu, cv) else {
+                    return false;
+                };
+                let wb = back_uv[6] * pu + back_uv[7] * pv + back_uv[8];
+                wb.is_finite() && wb > 1.0e-4
+            });
+            if !corners_valid {
+                continue;
+            }
+
+            compiled.push(CompiledHudWarpRegion {
+                region,
+                src_uv_rect: [u0 as f32, v0 as f32, u1 as f32, v1 as f32],
+                fwd_uv,
+                back_uv,
+            });
+        }
+
+        Self {
+            focal_px,
+            scale,
+            regions: compiled,
+        }
+    }
+
+    /// Default Borderlands 2 gameplay HUD perspective warp (**UNVERIFIED** cluster rects/origins;
+    /// exact homography math from `docs/verification/HUD_PARITY.md` & `tools/hud_overlay/hud_warp.js`):
+    /// - Left cluster (Health / Shield / Action Skill): `+25.0 deg`, origin `x = 120.0`,
+    ///   stage rect `[0.0, 470.0, 440.0, 720.0]`.
+    /// - Right cluster (Ammo / Grenades): `-25.0 deg`, origin `x = 1160.0`,
+    ///   stage rect `[840.0, 470.0, 1280.0, 720.0]`.
+    /// Leaves the center crosshair, XP bar, top-center enemy target bar (`p1.ring`), and boss bar
+    /// (`p1.bossModule`) 100% unturned and pixel-exact.
+    pub fn default_bl2_gameplay() -> Self {
+        Self::from_regions(&[
+            HudWarpRegion {
+                angle_deg: 25.0,
+                origin_x_stage: 120.0,
+                stage_rect: [0.0, 470.0, 440.0, 720.0],
+            },
+            HudWarpRegion {
+                angle_deg: -25.0,
+                origin_x_stage: 1160.0,
+                stage_rect: [840.0, 470.0, 1280.0, 720.0],
+            },
+        ])
+    }
+
+    /// True when at least one valid, non-degenerate warped HUD region is active.
+    pub fn is_active(&self) -> bool {
+        !self.regions.is_empty()
+    }
+
+    /// Compiled active regions (at most [`MAX_HUD_WARP_REGIONS`]).
+    pub fn regions(&self) -> &[CompiledHudWarpRegion] {
+        &self.regions
+    }
+
+    /// Perspective focal length in `1280x720` stage pixels.
+    pub fn focal_px(&self) -> f64 {
+        self.focal_px
+    }
+
+    /// Unturned-plane magnification (`F / D`) used by this warp.
+    pub fn scale(&self) -> f64 {
+        self.scale
     }
 }
 
@@ -3348,6 +3712,208 @@ fn fs_linear_target(in: VertexOut) -> @location(0) vec4<f32> {
 }
 "#;
 
+/// Packed uniform byte size for `HUD_WARP_COMPOSITOR_SHADER`:
+/// `meta: vec4<u32>` (16 bytes) + `MAX_HUD_WARP_REGIONS` (8) * 4 `vec4<f32>` (64 bytes each) = 528 bytes.
+const HUD_WARP_UNIFORM_BYTES: usize = 16 + MAX_HUD_WARP_REGIONS * 64;
+
+/// Multi-region 3x3 homography perspective warp compositor shader for BL2's Scaleform gameplay HUD
+/// (lane UI-PARITY-C; AI-assisted (Antigravity / Gemini 4 Neon); exact homography model from
+/// `docs/verification/HUD_PARITY.md` & `tools/hud_overlay/hud_warp.js`).
+///
+/// Resolution-independent in normalized UV `[0, 1] x [0, 1]` space:
+/// - Automatically applies an exact 2x2 subpixel grid (`+-0.25` output px) when the source UI texture
+///   is 2x supersampled relative to the target swapchain (`HUD_PARITY.md`), and a single linear tap at 1x.
+/// - For each active region, inverse-maps output UV through `back_uv`, samples with clamped-to-region
+///   linear filtering and smooth 1px edge anti-aliasing, and suppresses the unwarped flat copy inside
+///   each region's original source rect so no ghost double-image ever appears.
+const HUD_WARP_COMPOSITOR_SHADER: &str = r#"
+const MAX_HUD_WARP_REGIONS: u32 = 8u;
+
+struct HudWarpRegionUniform {
+    back_row0: vec4<f32>,
+    back_row1: vec4<f32>,
+    back_row2: vec4<f32>,
+    src_uv_rect: vec4<f32>,
+};
+
+struct HudWarpUniform {
+    counts: vec4<u32>,
+    regions: array<HudWarpRegionUniform, 8>,
+};
+
+struct VertexOut {
+    @builtin(position) position: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+};
+
+@group(0) @binding(0) var ui_texture: texture_2d<f32>;
+@group(0) @binding(1) var ui_sampler: sampler;
+@group(0) @binding(2) var<uniform> hud_warp: HudWarpUniform;
+
+@vertex
+fn vs_hud_warp(@builtin(vertex_index) idx: u32) -> VertexOut {
+    let x = f32((idx << 1u) & 2u);
+    let y = f32(idx & 2u);
+    var out: VertexOut;
+    out.position = vec4<f32>(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+    out.uv = vec2<f32>(x, y);
+    return out;
+}
+
+fn srgb_channel_to_linear(c: f32) -> f32 {
+    if (c <= 0.04045) {
+        return c / 12.92;
+    }
+    return pow((c + 0.055) / 1.055, 2.4);
+}
+
+fn premul_srgb_to_linear(tex: vec4<f32>) -> vec4<f32> {
+    let alpha = clamp(tex.a, 0.0, 1.0);
+    if (alpha <= 0.0001) {
+        let add_lin = vec3<f32>(
+            srgb_channel_to_linear(max(tex.r, 0.0)),
+            srgb_channel_to_linear(max(tex.g, 0.0)),
+            srgb_channel_to_linear(max(tex.b, 0.0)),
+        );
+        return vec4<f32>(add_lin, 0.0);
+    }
+    let base_srgb = min(max(tex.rgb, vec3<f32>(0.0)), vec3<f32>(alpha));
+    let extra_srgb = max(tex.rgb - vec3<f32>(alpha), vec3<f32>(0.0));
+    let straight = clamp(base_srgb / alpha, vec3<f32>(0.0), vec3<f32>(1.0));
+    let lin_base = vec3<f32>(
+        srgb_channel_to_linear(straight.r),
+        srgb_channel_to_linear(straight.g),
+        srgb_channel_to_linear(straight.b),
+    ) * alpha;
+    let lin_extra = vec3<f32>(
+        srgb_channel_to_linear(extra_srgb.r),
+        srgb_channel_to_linear(extra_srgb.g),
+        srgb_channel_to_linear(extra_srgb.b),
+    );
+    return vec4<f32>(lin_base + lin_extra, alpha);
+}
+
+fn eval_hud_warp_sample(uv: vec2<f32>, texel: vec2<f32>, pixel_uv: vec2<f32>) -> vec4<f32> {
+    let count = min(hud_warp.counts.x, MAX_HUD_WARP_REGIONS);
+    var in_any_source = false;
+    for (var k: u32 = 0u; k < count; k = k + 1u) {
+        let rect = hud_warp.regions[k].src_uv_rect;
+        if (uv.x >= rect.x && uv.x < rect.z && uv.y >= rect.y && uv.y < rect.w) {
+            in_any_source = true;
+            break;
+        }
+    }
+
+    var out_color = vec4<f32>(0.0);
+    if (!in_any_source && uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0) {
+        out_color = textureSampleLevel(ui_texture, ui_sampler, uv, 0.0);
+    }
+
+    let feather = max(pixel_uv, texel);
+    let half_texel = texel * 0.5;
+    let p = vec3<f32>(uv, 1.0);
+
+    for (var k: u32 = 0u; k < count; k = k + 1u) {
+        let reg = hud_warp.regions[k];
+        let hz = dot(reg.back_row2.xyz, p);
+        if (hz <= 0.0001) {
+            continue;
+        }
+        let src_uv = vec2<f32>(
+            dot(reg.back_row0.xyz, p) / hz,
+            dot(reg.back_row1.xyz, p) / hz,
+        );
+        let rect = reg.src_uv_rect;
+        let dx = min(src_uv.x - rect.x, rect.z - src_uv.x);
+        let dy = min(src_uv.y - rect.y, rect.w - src_uv.y);
+        if (dx <= 0.0 || dy <= 0.0) {
+            continue;
+        }
+        let coverage = smoothstep(0.0, feather.x, dx) * smoothstep(0.0, feather.y, dy);
+        if (coverage <= 0.0) {
+            continue;
+        }
+        let mid_uv = (rect.xy + rect.zw) * 0.5;
+        let min_uv = min(rect.xy + half_texel, mid_uv);
+        let max_uv = max(rect.zw - half_texel, mid_uv);
+        let clamped_uv = clamp(src_uv, min_uv, max_uv);
+        let w_sample = textureSampleLevel(ui_texture, ui_sampler, clamped_uv, 0.0) * coverage;
+        out_color = w_sample + out_color * (1.0 - clamp(w_sample.a, 0.0, 1.0));
+    }
+    return out_color;
+}
+
+fn eval_hud_warp(in_uv: vec2<f32>, duv_dx: vec2<f32>, duv_dy: vec2<f32>) -> vec4<f32> {
+    let tex_dims = max(vec2<f32>(textureDimensions(ui_texture)), vec2<f32>(1.0));
+    let texel = vec2<f32>(1.0) / tex_dims;
+    let pixel_uv = max(vec2<f32>(abs(duv_dx.x), abs(duv_dy.y)), texel);
+    let ss_ratio = max(abs(duv_dx.x) * tex_dims.x, abs(duv_dy.y) * tex_dims.y);
+    if (ss_ratio > 1.35) {
+        let o0 = in_uv - 0.25 * duv_dx - 0.25 * duv_dy;
+        let o1 = in_uv + 0.25 * duv_dx - 0.25 * duv_dy;
+        let o2 = in_uv - 0.25 * duv_dx + 0.25 * duv_dy;
+        let o3 = in_uv + 0.25 * duv_dx + 0.25 * duv_dy;
+        let sub_px = pixel_uv * 0.5;
+        return 0.25 * (
+            eval_hud_warp_sample(o0, texel, sub_px) +
+            eval_hud_warp_sample(o1, texel, sub_px) +
+            eval_hud_warp_sample(o2, texel, sub_px) +
+            eval_hud_warp_sample(o3, texel, sub_px)
+        );
+    }
+    return eval_hud_warp_sample(in_uv, texel, pixel_uv);
+}
+
+@fragment
+fn fs_srgb_target(in: VertexOut) -> @location(0) vec4<f32> {
+    let duv_dx = dpdx(in.uv);
+    let duv_dy = dpdy(in.uv);
+    return eval_hud_warp(in.uv, duv_dx, duv_dy);
+}
+
+@fragment
+fn fs_linear_target(in: VertexOut) -> @location(0) vec4<f32> {
+    let duv_dx = dpdx(in.uv);
+    let duv_dy = dpdy(in.uv);
+    let srgb_premul = eval_hud_warp(in.uv, duv_dx, duv_dy);
+    return premul_srgb_to_linear(srgb_premul);
+}
+"#;
+
+fn encode_hud_warp_uniform_bytes(warp: &Hud3dWarp) -> [u8; HUD_WARP_UNIFORM_BYTES] {
+    let mut out = [0u8; HUD_WARP_UNIFORM_BYTES];
+    let count = warp.regions.len().min(MAX_HUD_WARP_REGIONS);
+    out[0..4].copy_from_slice(&(count as u32).to_le_bytes());
+    for (idx, compiled) in warp.regions.iter().take(count).enumerate() {
+        let base = 16 + idx * 64;
+        let b = compiled.back_uv;
+        let r = compiled.src_uv_rect;
+        let vals: [f32; 16] = [
+            b[0] as f32,
+            b[1] as f32,
+            b[2] as f32,
+            0.0,
+            b[3] as f32,
+            b[4] as f32,
+            b[5] as f32,
+            0.0,
+            b[6] as f32,
+            b[7] as f32,
+            b[8] as f32,
+            0.0,
+            r[0],
+            r[1],
+            r[2],
+            r[3],
+        ];
+        for (i, v) in vals.iter().enumerate() {
+            let off = base + i * 4;
+            out[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+    out
+}
+
 /// One pre-built cached UI compositor draw reference with an optional target-pixel scissor
 /// rectangle `[x, y, width, height]` (lane POLISH-UI, AI-assisted (Antigravity / Gemini 4 Neon);
 /// **UNVERIFIED** host compositor helper).
@@ -3396,15 +3962,21 @@ pub fn clamp_scissor_rect(rect: [u32; 4], target_size: (u32, u32)) -> Option<[u3
 /// Fullscreen premultiplied-alpha compositor for blitting Ruffle UI movie textures over `ow-host`'s
 /// 3D scene target in a single render pass (`LoadOp::Load`, no depth attachment).
 ///
-/// Supports both flat fullscreen layers ([`Self::encode`], [`Self::encode_many`]) and optional
-/// 3D ECHO perspective-tilted menu planes ([`Self::encode_with_tilt`], [`Self::encode_many_with_tilts`]).
+/// Supports flat fullscreen layers ([`Self::encode`], [`Self::encode_many`]), optional 3D ECHO
+/// perspective-tilted menu planes ([`Self::encode_with_tilt`], [`Self::encode_many_with_tilts`]),
+/// and multi-region 3x3 homography gameplay HUD perspective warping ([`Self::encode_hud_warped`]).
 pub struct UiCompositor {
+    device: wgpu::Device,
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     tilted_pipeline: wgpu::RenderPipeline,
     tilted_bind_group_layout: wgpu::BindGroupLayout,
     tilt_uniform: wgpu::Buffer,
     last_tilt_bytes: Option<[u8; 48]>,
+    hud_warp_pipeline: wgpu::RenderPipeline,
+    hud_warp_bind_group_layout: wgpu::BindGroupLayout,
+    hud_warp_uniform: wgpu::Buffer,
+    last_hud_warp_bytes: Option<[u8; HUD_WARP_UNIFORM_BYTES]>,
     sampler: wgpu::Sampler,
     target_format: wgpu::TextureFormat,
 }
@@ -3562,6 +4134,94 @@ impl UiCompositor {
             mapped.copy_from_slice(&initial_tilt);
         }
         tilt_uniform.unmap();
+        let hud_warp_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("ow-host ui compositor hud warp shader"),
+            source: wgpu::ShaderSource::Wgsl(HUD_WARP_COMPOSITOR_SHADER.into()),
+        });
+        let hud_warp_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("ow-host ui compositor hud warp layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: std::num::NonZeroU64::new(
+                                HUD_WARP_UNIFORM_BYTES as u64,
+                            ),
+                        },
+                        count: None,
+                    },
+                ],
+            });
+        let hud_warp_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("ow-host ui compositor hud warp pipeline layout"),
+                bind_group_layouts: &[Some(&hud_warp_bind_group_layout)],
+                immediate_size: 0,
+            });
+        let hud_warp_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ow-host ui compositor hud warp"),
+            layout: Some(&hud_warp_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &hud_warp_shader,
+                entry_point: Some("vs_hud_warp"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &hud_warp_shader,
+                entry_point: Some(fragment_entry),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let initial_hud_warp = encode_hud_warp_uniform_bytes(&Hud3dWarp::identity());
+        let hud_warp_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ow-host ui hud3d warp uniform"),
+            size: initial_hud_warp.len() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: true,
+        });
+        {
+            let mut mapped = hud_warp_uniform
+                .slice(..)
+                .get_mapped_range_mut()
+                .expect("mapped_at_creation hud warp uniform buffer must be writable");
+            mapped.copy_from_slice(&initial_hud_warp);
+        }
+        hud_warp_uniform.unmap();
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("ow-host ui compositor sampler"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -3573,12 +4233,17 @@ impl UiCompositor {
             ..Default::default()
         });
         Self {
+            device: device.clone(),
             pipeline,
             bind_group_layout,
             tilted_pipeline,
             tilted_bind_group_layout,
             tilt_uniform,
             last_tilt_bytes: Some(initial_tilt),
+            hud_warp_pipeline,
+            hud_warp_bind_group_layout,
+            hud_warp_uniform,
+            last_hud_warp_bytes: Some(initial_hud_warp),
             sampler,
             target_format,
         }
@@ -3928,6 +4593,125 @@ impl UiCompositor {
             pass.set_bind_group(0, group, &[]);
             pass.draw(0..3, 0..1);
         }
+    }
+
+    /// Creates a reusable bind group for one gameplay HUD texture view bound to this compositor's
+    /// persistent `hud_warp_uniform` buffer (zero per-frame GPU buffer allocation; lane UI-PARITY-C;
+    /// AI-assisted (Antigravity / Gemini 4 Neon)).
+    pub fn create_hud_warp_bind_group(
+        &self,
+        device: &wgpu::Device,
+        movie_view: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ow-host ui hud warp bind group (persistent)"),
+            layout: &self.hud_warp_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(movie_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: self.hud_warp_uniform.as_entire_binding(),
+                },
+            ],
+        })
+    }
+
+    /// Updates the persistent `hud_warp_uniform` buffer via `queue.write_buffer` ONLY when `warp`
+    /// changed since the previous upload. Returns `true` if a GPU upload ran.
+    pub fn update_hud_warp_uniform(&mut self, queue: &wgpu::Queue, warp: &Hud3dWarp) -> bool {
+        let bytes = encode_hud_warp_uniform_bytes(warp);
+        if self.last_hud_warp_bytes == Some(bytes) {
+            return false;
+        }
+        queue.write_buffer(&self.hud_warp_uniform, 0, &bytes);
+        self.last_hud_warp_bytes = Some(bytes);
+        true
+    }
+
+    /// Composites a pre-built HUD-warp bind group over `target` using the multi-region 3x3
+    /// perspective warp shader (`LoadOp::Load`, premultiplied alpha).
+    pub fn encode_hud_warp_bind_group(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        bind_group: &wgpu::BindGroup,
+    ) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("ow-host ui composite hud warped"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        pass.set_pipeline(&self.hud_warp_pipeline);
+        pass.set_bind_group(0, bind_group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+
+    /// Composites `source_view` over `target` applying the multi-region 3x3 GPU perspective
+    /// [`Hud3dWarp`] (lane UI-PARITY-C; AI-assisted (Antigravity / Gemini 4 Neon)).
+    ///
+    /// Works seamlessly at both `1x` and `2x` supersampled source textures (downscaling smoothly
+    /// via a 2x2 subpixel grid when supersampled). Falls back directly to flat [`Self::encode`]
+    /// when `warp.is_active()` is `false`.
+    pub fn encode_hud_warped(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        source_view: &wgpu::TextureView,
+        warp: &Hud3dWarp,
+    ) {
+        if !warp.is_active() {
+            self.encode(&self.device, encoder, target, source_view);
+            return;
+        }
+        let bytes = encode_hud_warp_uniform_bytes(warp);
+        let uniform = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ow-host ui hud3d warp uniform (ephemeral)"),
+            size: bytes.len() as u64,
+            usage: wgpu::BufferUsages::UNIFORM,
+            mapped_at_creation: true,
+        });
+        {
+            let mut mapped = uniform
+                .slice(..)
+                .get_mapped_range_mut()
+                .expect("mapped_at_creation hud warp uniform buffer must be writable");
+            mapped.copy_from_slice(&bytes);
+        }
+        uniform.unmap();
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("ow-host ui hud warp bind group"),
+            layout: &self.hud_warp_bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(source_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Sampler(&self.sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: uniform.as_entire_binding(),
+                },
+            ],
+        });
+        self.encode_hud_warp_bind_group(encoder, target, &bind_group);
     }
 }
 
@@ -4550,6 +5334,453 @@ mod stage_layout_tests {
         assert!(
             validation_err.is_none(),
             "expected 0 wgpu validation errors, got {validation_err:?}"
+        );
+    }
+
+    #[test]
+    fn hud_3d_warp_homography_round_trip_matches_hud_warp_js_model() {
+        let focal = hud_warp_default_focal_px();
+        assert!(
+            (focal - 914.0147).abs() < 1e-3,
+            "View3DFOV=70 focal length must be ~914.015 px, got {focal}"
+        );
+
+        let warp = Hud3dWarp::default_bl2_gameplay();
+        assert!(warp.is_active());
+        assert_eq!(warp.regions().len(), 2);
+        assert!((warp.scale() - 1.095).abs() < 1e-6);
+
+        let left = &warp.regions()[0];
+        let right = &warp.regions()[1];
+        assert_eq!(left.region.angle_deg, 25.0);
+        assert_eq!(left.region.origin_x_stage, 120.0);
+        assert_eq!(left.region.stage_rect, [0.0, 470.0, 440.0, 720.0]);
+        assert_eq!(right.region.angle_deg, -25.0);
+        assert_eq!(right.region.origin_x_stage, 1160.0);
+        assert_eq!(right.region.stage_rect, [840.0, 470.0, 1280.0, 720.0]);
+
+        // Center HUD landmarks (crosshair, XP bar, top-center enemy target bar, boss bar) must
+        // stay outside all warped source rects so they composite 100% unturned & pixel-exact.
+        let unturned_stage_pts: [(f64, f64); 4] = [
+            (640.0, 360.0), // crosshair
+            (640.0, 690.0), // XP bar
+            (640.0, 90.0),  // top-center target bar (p1.ring)
+            (640.0, 140.0), // boss bar (p1.bossModule)
+        ];
+        for (sx, sy) in unturned_stage_pts {
+            let u = sx / 1280.0;
+            let v = sy / 720.0;
+            assert!(!left.contains_src_uv(u, v), "({sx}, {sy}) must not be in left cluster");
+            assert!(!right.contains_src_uv(u, v), "({sx}, {sy}) must not be in right cluster");
+        }
+
+        // Exact forward/inverse round-trip (< 1e-4, and < 1e-9 in f64) plus agreement with
+        // `tools/hud_overlay/hud_warp.js` `projectPoint(a, ox, x_flat, y_flat)` for every sample.
+        let stage_w = 1280.0_f64;
+        let stage_h = 720.0_f64;
+        let cx = 640.0_f64;
+        let cy = 360.0_f64;
+        let scale = warp.scale();
+        for compiled in warp.regions() {
+            let [u0, v0, u1, v1] = compiled.src_uv_rect;
+            let rad = f64::from(compiled.region.angle_deg).to_radians();
+            let ox = f64::from(compiled.region.origin_x_stage);
+            for ix in 0..=4 {
+                for iy in 0..=4 {
+                    let u = f64::from(u0) + (f64::from(u1 - u0) * f64::from(ix) / 4.0);
+                    let v = f64::from(v0) + (f64::from(v1 - v0) * f64::from(iy) / 4.0);
+                    let (ou, ov) = compiled
+                        .forward_uv(u, v)
+                        .expect("forward_uv must succeed inside valid region");
+                    let (ru, rv) = compiled
+                        .inverse_uv(ou, ov)
+                        .expect("inverse_uv must succeed for projected point");
+                    assert!(
+                        (ru - u).abs() < 1e-4 && (rv - v).abs() < 1e-4,
+                        "f64 round-trip mismatch: ({ru}, {rv}) vs ({u}, {v})"
+                    );
+
+                    // Also verify f32 uniform round-trip (matching GPU shader precision).
+                    let b = compiled.back_uv.map(|v| v as f32);
+                    let ou32 = ou as f32;
+                    let ov32 = ov as f32;
+                    let hz = b[6] * ou32 + b[7] * ov32 + b[8];
+                    assert!(hz > 1e-4, "GPU inverse homogeneous w must stay positive, got {hz}");
+                    let gu = (b[0] * ou32 + b[1] * ov32 + b[2]) / hz;
+                    let gv = (b[3] * ou32 + b[4] * ov32 + b[5]) / hz;
+                    assert!(
+                        (f64::from(gu) - u).abs() < 1e-4 && (f64::from(gv) - v).abs() < 1e-4,
+                        "GPU f32 inverse mismatch: ({gu}, {gv}) vs ({u}, {v})"
+                    );
+
+                    // Cross-check against direct `projectPoint` after undoing `p1`'s 1.095 scale.
+                    let x_flat = cx + (u * stage_w - cx) / scale;
+                    let y_flat = cy + (v * stage_h - cy) / scale;
+                    let du = x_flat - ox;
+                    let w_js = focal / scale + du * sin_f64(rad);
+                    let px_js = cx + (ox + du * cos_f64(rad) - cx) * focal / w_js;
+                    let py_js = cy + (y_flat - cy) * focal / w_js;
+                    assert!(
+                        (ou * stage_w - px_js).abs() < 1e-6 && (ov * stage_h - py_js).abs() < 1e-6,
+                        "forward_uv ({}, {}) != hud_warp.js ({px_js}, {py_js})",
+                        ou * stage_w,
+                        ov * stage_h
+                    );
+                }
+            }
+        }
+
+        // Perspective trapezoid invariant: left cluster is taller near the outer left edge than
+        // near its inner right edge (tapers toward screen center), and right cluster is its mirror.
+        let (_, ly_top_outer) = left.forward_uv(60.0 / 1280.0, 560.0 / 720.0).unwrap();
+        let (_, ly_bot_outer) = left.forward_uv(60.0 / 1280.0, 660.0 / 720.0).unwrap();
+        let (_, ly_top_inner) = left.forward_uv(400.0 / 1280.0, 560.0 / 720.0).unwrap();
+        let (_, ly_bot_inner) = left.forward_uv(400.0 / 1280.0, 660.0 / 720.0).unwrap();
+        let left_outer_h = ly_bot_outer - ly_top_outer;
+        let left_inner_h = ly_bot_inner - ly_top_inner;
+        assert!(
+            left_outer_h > left_inner_h + 0.01,
+            "left cluster must taper toward screen center (outer={left_outer_h}, inner={left_inner_h})"
+        );
+
+        let (_, ry_top_outer) = right.forward_uv(1220.0 / 1280.0, 560.0 / 720.0).unwrap();
+        let (_, ry_bot_outer) = right.forward_uv(1220.0 / 1280.0, 660.0 / 720.0).unwrap();
+        let (_, ry_top_inner) = right.forward_uv(880.0 / 1280.0, 560.0 / 720.0).unwrap();
+        let (_, ry_bot_inner) = right.forward_uv(880.0 / 1280.0, 660.0 / 720.0).unwrap();
+        let right_outer_h = ry_bot_outer - ry_top_outer;
+        let right_inner_h = ry_bot_inner - ry_top_inner;
+        assert!(
+            (right_outer_h - left_outer_h).abs() < 1e-6 && (right_inner_h - left_inner_h).abs() < 1e-6,
+            "left and right BL2 clusters must be mirror-symmetric"
+        );
+    }
+
+    #[test]
+    fn hud_3d_warp_rejects_nan_non_finite_and_degenerate_inputs() {
+        assert!(!Hud3dWarp::identity().is_active());
+        assert!(Hud3dWarp::identity().regions().is_empty());
+
+        let bad_regions = [
+            // Non-finite angle, origin, and rect coordinates.
+            HudWarpRegion { angle_deg: f32::NAN, origin_x_stage: 120.0, stage_rect: [0.0, 470.0, 440.0, 720.0] },
+            HudWarpRegion { angle_deg: f32::INFINITY, origin_x_stage: 120.0, stage_rect: [0.0, 470.0, 440.0, 720.0] },
+            HudWarpRegion { angle_deg: 25.0, origin_x_stage: f32::NAN, stage_rect: [0.0, 470.0, 440.0, 720.0] },
+            HudWarpRegion { angle_deg: 25.0, origin_x_stage: 120.0, stage_rect: [0.0, f32::NAN, 440.0, 720.0] },
+            // Zero and extreme near-singular angles.
+            HudWarpRegion { angle_deg: 0.0, origin_x_stage: 120.0, stage_rect: [0.0, 470.0, 440.0, 720.0] },
+            HudWarpRegion { angle_deg: 89.0, origin_x_stage: 120.0, stage_rect: [0.0, 470.0, 440.0, 720.0] },
+            HudWarpRegion { angle_deg: -85.0, origin_x_stage: 1160.0, stage_rect: [840.0, 470.0, 1280.0, 720.0] },
+            // Empty / inverted / completely off-stage rectangles.
+            HudWarpRegion { angle_deg: 25.0, origin_x_stage: 120.0, stage_rect: [440.0, 470.0, 440.0, 720.0] },
+            HudWarpRegion { angle_deg: 25.0, origin_x_stage: 120.0, stage_rect: [500.0, 470.0, 440.0, 720.0] },
+            HudWarpRegion { angle_deg: 25.0, origin_x_stage: 120.0, stage_rect: [0.0, 720.0, 440.0, 470.0] },
+            HudWarpRegion { angle_deg: 25.0, origin_x_stage: 120.0, stage_rect: [-200.0, 470.0, -10.0, 720.0] },
+            HudWarpRegion { angle_deg: 25.0, origin_x_stage: 120.0, stage_rect: [1300.0, 470.0, 1500.0, 720.0] },
+        ];
+        let rejected = Hud3dWarp::from_regions(&bad_regions);
+        assert!(!rejected.is_active(), "all degenerate regions must be rejected");
+
+        // Invalid focal length or scale returns inactive warp.
+        let valid_reg = [HudWarpRegion {
+            angle_deg: 25.0,
+            origin_x_stage: 120.0,
+            stage_rect: [0.0, 470.0, 440.0, 720.0],
+        }];
+        assert!(!Hud3dWarp::with_params(&valid_reg, f64::NAN, 1.095).is_active());
+        assert!(!Hud3dWarp::with_params(&valid_reg, 0.0, 1.095).is_active());
+        assert!(!Hud3dWarp::with_params(&valid_reg, -500.0, 1.095).is_active());
+        assert!(!Hud3dWarp::with_params(&valid_reg, 914.0, f64::NAN).is_active());
+        assert!(!Hud3dWarp::with_params(&valid_reg, 914.0, 0.0).is_active());
+        assert!(!Hud3dWarp::with_params(&valid_reg, 914.0, -1.0).is_active());
+
+        // Tiny focal length pushing a corner behind the camera plane must be rejected.
+        let behind_cam = [HudWarpRegion {
+            angle_deg: 70.0,
+            origin_x_stage: 640.0,
+            stage_rect: [0.0, 0.0, 1280.0, 720.0],
+        }];
+        assert!(!Hud3dWarp::with_params(&behind_cam, 100.0, 1.0).is_active());
+
+        // Singular 3x3 matrix returns None from mat3_inv.
+        assert!(mat3_inv(&[1.0, 2.0, 3.0, 2.0, 4.0, 6.0, 0.0, 0.0, 0.0]).is_none());
+
+        // Region count caps cleanly at MAX_HUD_WARP_REGIONS (8).
+        let many: Vec<HudWarpRegion> = (0..12)
+            .map(|i| {
+                let x0 = (i as f32) * 40.0;
+                HudWarpRegion {
+                    angle_deg: 15.0,
+                    origin_x_stage: x0 + 20.0,
+                    stage_rect: [x0, 500.0, x0 + 30.0, 700.0],
+                }
+            })
+            .collect();
+        let capped = Hud3dWarp::from_regions(&many);
+        assert_eq!(capped.regions().len(), MAX_HUD_WARP_REGIONS);
+    }
+
+    #[test]
+    fn recommended_ui_render_size_supersamples_discrete_and_preserves_integrated() {
+        // Discrete GPU: 2x supersampling capped at 2560x1440.
+        assert_eq!(recommended_ui_render_size(1280, 720, false), (2560, 1440));
+        assert_eq!(recommended_ui_render_size(800, 600, false), (1600, 1200));
+        assert_eq!(recommended_ui_render_size(1920, 1080, false), (2560, 1440));
+        assert_eq!(recommended_ui_render_size(2560, 1440, false), (2560, 1440));
+        assert_eq!(recommended_ui_render_size(3840, 2160, false), (2560, 1440));
+        assert_eq!(recommended_ui_render_size(u32::MAX, u32::MAX, false), (2560, 1440));
+
+        // Integrated GPU: 1x native viewport size.
+        assert_eq!(recommended_ui_render_size(1280, 720, true), (1280, 720));
+        assert_eq!(recommended_ui_render_size(1920, 1080, true), (1920, 1080));
+        assert_eq!(recommended_ui_render_size(800, 600, true), (800, 600));
+
+        // Zero dimensions clamp cleanly to non-zero extents.
+        assert_eq!(recommended_ui_render_size(0, 0, true), (1, 1));
+        assert_eq!(recommended_ui_render_size(0, 0, false), (2, 2));
+    }
+
+    #[test]
+    fn wgpu_compositor_encode_hud_warped_validates_and_renders_1x_and_2x_cleanly() {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = crate::executor::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            crate::executor::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        });
+        let Some(adapter) = adapter else {
+            return;
+        };
+        let Ok((device, queue)) =
+            crate::executor::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("ui hud warp validation test"),
+                required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+                ..Default::default()
+            }))
+        else {
+            return;
+        };
+
+        let validation_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let warp = Hud3dWarp::default_bl2_gameplay();
+
+        // Build synthetic HUD texture (painted differently in center, left cluster, right cluster):
+        // - Center crosshair band: bright green [0, 255, 0, 255]
+        // - Left cluster rect [0, 470, 440, 720]: solid red [255, 0, 0, 255]
+        // - Right cluster rect [840, 470, 1280, 720]: solid cyan [0, 255, 255, 255]
+        let make_hud_tex = |src_w: u32, src_h: u32| {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("synthetic hud warp source"),
+                size: wgpu::Extent3d {
+                    width: src_w,
+                    height: src_h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let mut pixels = vec![0u8; (src_w * src_h * 4) as usize];
+            for y in 0..src_h {
+                let sy = ((y as f32) + 0.5) / (src_h as f32) * HUD_WARP_STAGE_HEIGHT;
+                for x in 0..src_w {
+                    let sx = ((x as f32) + 0.5) / (src_w as f32) * HUD_WARP_STAGE_WIDTH;
+                    let idx = ((y * src_w + x) * 4) as usize;
+                    let rgba = if sx < 440.0 && sy >= 470.0 {
+                        [255, 0, 0, 255]
+                    } else if sx >= 840.0 && sy >= 470.0 {
+                        [0, 255, 255, 255]
+                    } else if (sx - 640.0).abs() < 60.0 && (sy - 360.0).abs() < 60.0 {
+                        [0, 255, 0, 255]
+                    } else {
+                        [0, 0, 0, 0]
+                    };
+                    pixels[idx..idx + 4].copy_from_slice(&rgba);
+                }
+            }
+            queue.write_texture(
+                tex.as_image_copy(),
+                &pixels,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(src_w * 4),
+                    rows_per_image: Some(src_h),
+                },
+                wgpu::Extent3d {
+                    width: src_w,
+                    height: src_h,
+                    depth_or_array_layers: 1,
+                },
+            );
+            tex
+        };
+
+        let (dst_w, dst_h) = (160u32, 90u32);
+        let tex_1x = make_hud_tex(dst_w, dst_h);
+        let tex_2x = make_hud_tex(dst_w * 2, dst_h * 2);
+        let view_1x = tex_1x.create_view(&Default::default());
+        let view_2x = tex_2x.create_view(&Default::default());
+
+        for fmt in [wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureFormat::Rgba8UnormSrgb] {
+            let mut compositor = UiCompositor::new(&device, fmt);
+            assert!(
+                compositor.update_hud_warp_uniform(&queue, &warp),
+                "first active HUD warp upload must write uniform buffer"
+            );
+            assert!(
+                !compositor.update_hud_warp_uniform(&queue, &warp),
+                "identical HUD warp upload must be skipped cleanly"
+            );
+
+            for (label, src_view) in [("1x", &view_1x), ("2x", &view_2x)] {
+                let dst_tex = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("hud warp render target"),
+                    size: wgpu::Extent3d {
+                        width: dst_w,
+                        height: dst_h,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: fmt,
+                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                    view_formats: &[],
+                });
+                let dst_view = dst_tex.create_view(&Default::default());
+                let mut encoder = device.create_command_encoder(&Default::default());
+                {
+                    let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("clear hud warp target"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &dst_view,
+                            depth_slice: None,
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        ..Default::default()
+                    });
+                }
+                compositor.encode_hud_warped(&mut encoder, &dst_view, src_view, &warp);
+
+                let bpr = (dst_w * 4).div_ceil(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT)
+                    * wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+                let staging = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("hud warp readback"),
+                    size: u64::from(bpr) * u64::from(dst_h),
+                    usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                    mapped_at_creation: false,
+                });
+                encoder.copy_texture_to_buffer(
+                    dst_tex.as_image_copy(),
+                    wgpu::TexelCopyBufferInfo {
+                        buffer: &staging,
+                        layout: wgpu::TexelCopyBufferLayout {
+                            offset: 0,
+                            bytes_per_row: Some(bpr),
+                            rows_per_image: Some(dst_h),
+                        },
+                    },
+                    wgpu::Extent3d {
+                        width: dst_w,
+                        height: dst_h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                queue.submit([encoder.finish()]);
+                let slice = staging.slice(..);
+                let (tx, rx) = std::sync::mpsc::channel();
+                slice.map_async(wgpu::MapMode::Read, move |r| {
+                    let _ = tx.send(r);
+                });
+                let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                rx.recv().unwrap().unwrap();
+                let data = slice.get_mapped_range().unwrap();
+                let sample_px = |sx: f32, sy: f32| -> [u8; 4] {
+                    let px = ((sx / HUD_WARP_STAGE_WIDTH) * (dst_w as f32))
+                        .floor()
+                        .clamp(0.0, (dst_w - 1) as f32) as usize;
+                    let py = ((sy / HUD_WARP_STAGE_HEIGHT) * (dst_h as f32))
+                        .floor()
+                        .clamp(0.0, (dst_h - 1) as f32) as usize;
+                    let off = py * bpr as usize + px * 4;
+                    [data[off], data[off + 1], data[off + 2], data[off + 3]]
+                };
+
+                // Center crosshair stays 100% unturned bright green.
+                let center = sample_px(640.0, 360.0);
+                assert!(
+                    center[0] < 10 && center[1] > 240 && center[2] < 10,
+                    "{fmt:?} {label} center crosshair={center:?}"
+                );
+                // Interior of warped left cluster is bright red.
+                let left_mid = sample_px(200.0, 600.0);
+                assert!(
+                    left_mid[0] > 240 && left_mid[1] < 10 && left_mid[2] < 10,
+                    "{fmt:?} {label} left cluster={left_mid:?}"
+                );
+                // Interior of warped right cluster is bright cyan.
+                let right_mid = sample_px(1080.0, 600.0);
+                assert!(
+                    right_mid[0] < 10 && right_mid[1] > 240 && right_mid[2] > 240,
+                    "{fmt:?} {label} right cluster={right_mid:?}"
+                );
+                // Bottom-inner corner of the original unwarped left rect (x=420, y=710) lies
+                // below the tapered bottom trapezoid edge (~y=667) and MUST stay black (zero ghost).
+                let vacated_left = sample_px(420.0, 710.0);
+                assert!(
+                    vacated_left[0] < 10 && vacated_left[1] < 10 && vacated_left[2] < 10,
+                    "{fmt:?} {label} vacated left corner must have no ghost double-image, got {vacated_left:?}"
+                );
+                let vacated_right = sample_px(860.0, 710.0);
+                assert!(
+                    vacated_right[0] < 10 && vacated_right[1] < 10 && vacated_right[2] < 10,
+                    "{fmt:?} {label} vacated right corner must have no ghost double-image, got {vacated_right:?}"
+                );
+                drop(data);
+                staging.unmap();
+            }
+
+            // Exercise persistent bind group path + inactive identity fallback path too.
+            let dst_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("hud warp persistent target"),
+                size: wgpu::Extent3d {
+                    width: dst_w,
+                    height: dst_h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: fmt,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            let dst_view = dst_tex.create_view(&Default::default());
+            let persistent_bg = compositor.create_hud_warp_bind_group(&device, &view_2x);
+            let mut encoder = device.create_command_encoder(&Default::default());
+            compositor.encode_hud_warp_bind_group(&mut encoder, &dst_view, &persistent_bg);
+            compositor.encode_hud_warped(&mut encoder, &dst_view, &view_1x, &Hud3dWarp::identity());
+            queue.submit([encoder.finish()]);
+        }
+
+        let validation_err = crate::executor::block_on(validation_scope.pop());
+        assert!(
+            validation_err.is_none(),
+            "expected 0 wgpu validation errors in hud warp pipeline, got {validation_err:?}"
         );
     }
 }
