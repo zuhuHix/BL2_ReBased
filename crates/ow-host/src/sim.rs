@@ -21,25 +21,29 @@ use ow_ui::movie::AsValue;
 
 use crate::anim::arms::ArmsAction;
 use crate::anim::pawns::WorldPawnSnapshot;
+use crate::audio::DialogLineRequest;
 use crate::audio::cues::PlayAudioCue;
 use crate::doors::{DoorAudioCue, DoorTransformUpdate};
 use crate::down::{DownCameraOverlay, DownPhase, STANDING_EYE_HEIGHT};
 use crate::fast_travel_station::BiomeAtmosphereHint;
 use crate::hud_movie::{
-    Bl2HudSkillClassOverlay, BossEnemyHudState, MissionTrackerState, TargetEnemyHudState,
+    Bl2HudSkillClassOverlay, BossEnemyHudState, EchoCallerHudState, HudBootupHudState,
+    MissionFanfareHudState, MissionTrackerState, TargetEnemyHudState, WorldDiscoveryHudState,
 };
 use crate::inventory::{InventoryDragTarget, InventoryOverlayView};
 use crate::inventory_movie::{BadassRankTabView, MissionLogTabView, StatusMenuTab};
 use crate::loadout::{LoadoutSlot, WeaponFamily};
 use crate::loot::{LootBeamVisual, LootTransformUpdate};
 use crate::overlay::{
-    DialogSubtitleView, DirectionalDamageArc, FloatingDamageView, HitmarkerOverlayState,
-    LevelUpBannerState, MinimapOverlayState, OverheadEnemyBarView, ScopeOverlayState, XpPopupEntry,
+    BossIntroCardView, DialogSubtitleView, DirectionalDamageArc, FloatingDamageView,
+    HitmarkerOverlayState, LevelUpBannerState, MinimapOverlayState, OverheadEnemyBarView,
+    ScopeOverlayState, XpPopupEntry,
 };
 use crate::pause_movie::{FrontEndMenuState, PauseMenuState};
 use crate::postprocess::DownPostProcessParams;
 use crate::sanctuary_slice::NpcWorldMarker;
 use crate::skill_effects::{ActionSkillArchetype, DeployedActorState};
+use crate::story_actors::StoryActorDrawInstance;
 use crate::vehicles::VehicleRenderProxy;
 use crate::vendors::VendorOverlayView;
 use crate::vfx::{PhaselockOrb, VfxElement};
@@ -532,6 +536,27 @@ pub struct Snapshot {
     /// Compact driving HUD readout while seated in a Catch-A-Ride vehicle, or `None` on foot
     /// (lane PHASE-BC-LIVE-WIRE, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
     pub driving_vehicle_hud: Option<DrivingVehicleHudSnapshot>,
+    /// Native `p1.WorldDiscovery` zone arrival banner state (lane STORY-C3, AI-assisted
+    /// (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    pub world_discovery: Option<WorldDiscoveryHudState>,
+    /// Native `p1.minimapEcho.echo` ECHO caller portrait popup state (lane STORY-C3, AI-assisted
+    /// (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    pub echo_caller: Option<EchoCallerHudState>,
+    /// Native `p1.MissionNotifications` mission acceptance/update/completion fanfare state
+    /// (lane STORY-C3, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    pub mission_fanfare: Option<MissionFanfareHudState>,
+    /// Native `p1.init` Chapter 1 ECHO HUD digistruct bootup state (lane STORY-C3, AI-assisted
+    /// (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    pub hud_bootup: Option<HudBootupHudState>,
+    /// Graphic-novel freeze-frame boss intro splash card overlay view (lane STORY-C3, AI-assisted
+    /// (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    pub boss_intro_card: Option<BossIntroCardView>,
+    /// Visible cooked 3D opening-campaign story NPCs, enemies, and bosses for `StoryActorLayer`
+    /// (lane STORY-C3, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    pub story_actors: Vec<StoryActorDrawInstance>,
+    /// Queued Wwise ECHO / NPC voice-over dialog requests emitted this step (lane STORY-C3,
+    /// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    pub story_dialog_requests: Vec<DialogLineRequest>,
 }
 
 /// Compact driving telemetry HUD snapshot emitted while the player is driving a Catch-A-Ride vehicle
@@ -633,6 +658,13 @@ impl Default for Snapshot {
             deployed_actor: None,
             vehicle_proxies: Vec::new(),
             driving_vehicle_hud: None,
+            world_discovery: None,
+            echo_caller: None,
+            mission_fanfare: None,
+            hud_bootup: None,
+            boss_intro_card: None,
+            story_actors: Vec::new(),
+            story_dialog_requests: Vec::new(),
         }
     }
 }
@@ -890,6 +922,13 @@ impl Simulation for StubWorld {
             deployed_actor: None,
             vehicle_proxies: Vec::new(),
             driving_vehicle_hud: None,
+            world_discovery: None,
+            echo_caller: None,
+            mission_fanfare: None,
+            hud_bootup: None,
+            boss_intro_card: None,
+            story_actors: Vec::new(),
+            story_dialog_requests: Vec::new(),
         })
     }
 }
@@ -943,6 +982,13 @@ const _: fn() = || {
     is_send::<DeployedActorState>();
     is_send::<VehicleRenderProxy>();
     is_send::<DrivingVehicleHudSnapshot>();
+    is_send::<WorldDiscoveryHudState>();
+    is_send::<EchoCallerHudState>();
+    is_send::<MissionFanfareHudState>();
+    is_send::<HudBootupHudState>();
+    is_send::<BossIntroCardView>();
+    is_send::<StoryActorDrawInstance>();
+    is_send::<DialogLineRequest>();
     is_send::<SimError>();
 };
 

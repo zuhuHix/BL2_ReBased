@@ -1858,6 +1858,8 @@ struct PreparedWindowedPlayMap {
     world_encounters: Option<ow_host::ai::WorldEncounterDirector>,
     travel_destinations: Vec<ow_host::fast_travel_station::InstalledTravelDestination>,
     loot_containers: ow_host::interact::LootContainerRegistry,
+    story_cast_handle: Option<ow_host::story_actors::StoryCastLoadHandle>,
+    story_portals: ow_host::fast_travel_station::LevelTravelPortalSet,
     scripted: bool,
 }
 
@@ -2636,6 +2638,23 @@ fn prepare_windowed_play_map(
             )
         }));
     }
+    // Spawn non-blocking cooked 3D opening-campaign story actor cast loader concurrently with
+    // `Scene::load` on windowed non-Menumap play (lane STORY-C3, AI-assisted (Antigravity /
+    // Gemini 4 Neon); UNVERIFIED).
+    let story_cast_handle = if !is_menu_map {
+        let archetypes = ow_host::story_actors::story_archetypes_for_map(&map);
+        if !archetypes.is_empty() {
+            Some(ow_host::story_actors::spawn_story_cast_loader(
+                install.cooked.clone(),
+                map.clone(),
+                archetypes.to_vec(),
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     let loaded = match sanctuary::load_for_play_at(&install.cooked, &map, map_file.as_deref()) {
         Ok(loaded) => loaded,
@@ -3874,6 +3893,25 @@ fn prepare_windowed_play_map(
         loot_containers.len(),
     );
 
+    // Extract cooked physical level-travel portals before dropping `defs` (falling back cleanly to
+    // built-in early-game portals when absent; lane STORY-C3, AI-assisted (Antigravity / Gemini 4
+    // Neon); UNVERIFIED).
+    let story_portals = if !is_menu_map {
+        ow_host::fast_travel_station::LevelTravelPortalSet::from_scene_or_builtin(
+            &scene,
+            &defs,
+            &map,
+        )
+    } else {
+        ow_host::fast_travel_station::LevelTravelPortalSet::empty()
+    };
+    if !story_portals.portals().is_empty() {
+        println!(
+            "story portals (STORY-C3): {} portal(s) ready for {map}",
+            story_portals.portals().len(),
+        );
+    }
+
     // Move warm `PackageStore` handles (`Arc<Package>` refs) across the thread boundary while
     // dropping `!Send` `DefStore` instances right here on the loader thread.
     let package_store = defs.packages().preview_clone();
@@ -3935,6 +3973,8 @@ fn prepare_windowed_play_map(
         world_encounters,
         travel_destinations,
         loot_containers,
+        story_cast_handle,
+        story_portals,
         scripted,
     }))
 }
@@ -4007,6 +4047,8 @@ fn assemble_windowed_play_session(
         world_encounters,
         travel_destinations,
         loot_containers,
+        story_cast_handle,
+        story_portals,
         scripted,
     } = *prepared;
 
@@ -4079,6 +4121,9 @@ fn assemble_windowed_play_session(
     .with_inventory_prewarm(!fast_menu_mode);
     if let Some(loadout) = play_loadout.as_ref() {
         drawer = drawer.with_prewarm_loadout_slots(loadout.slots.clone());
+    }
+    if let Some(handle) = story_cast_handle {
+        drawer = drawer.with_story_cast_handle(handle);
     }
 
     let dlc_weapon_ctx: Rc<RefCell<Option<Box<DlcWeaponContext>>>> = Rc::new(RefCell::new(
@@ -4531,6 +4576,7 @@ fn assemble_windowed_play_session(
         .with_loot_containers(loot_containers)
         .with_vendors(vendors_state)
         .with_fast_travel_stations(fast_travel_stations)
+        .with_story_portals(story_portals)
         .with_installed_travel_destinations(travel_destinations, Some(install.cooked.clone()))
         .with_inventory(inventory_state)
         .with_map_name(map)

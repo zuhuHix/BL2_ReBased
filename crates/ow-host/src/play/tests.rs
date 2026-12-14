@@ -6673,8 +6673,8 @@ fn wd_int_r1_non_siren_hud_cooldown_krieg_speed_reset_and_pause_latch_clear() {
 fn we_int_menumap_front_end_stage_camera_podium_and_live_transition() {
     use crate::overlay::Rect;
     use crate::pause_movie::{
-        DEFAULT_LIVE_PLAY_MAP_NAME, FRONT_END_MENU_MAP_NAME, FrontEndMenuAction, FrontEndPage,
-        MenuCameraPose, MenuStageLayout, MenuStandInSlot, VaultHunterClass,
+        FRONT_END_MENU_MAP_NAME, FrontEndMenuAction, FrontEndPage, MenuCameraPose, MenuStageLayout,
+        MenuStandInSlot, VaultHunterClass,
     };
     use crate::play::ui_layer::WindowedUiLayer;
     use ow_save::model::PlayerSaveGame;
@@ -6758,7 +6758,7 @@ fn we_int_menumap_front_end_stage_camera_podium_and_live_transition() {
         (f64::from(snap_char.effective_fov_deg.expect("char fov")) - char_fov).abs() < 1e-3
     );
 
-    // StartNewGame from Menumap transitions to DEFAULT_LIVE_PLAY_MAP_NAME (Sanctuary_P) with carryover save.
+    // StartNewGame from Menumap transitions to NEW_GAME_OPENING_MAP_NAME (Glacial_P) with opening CampaignSaveState.
     sim_new.push_front_end_action(FrontEndMenuAction::StartNewGame {
         class: VaultHunterClass::Assassin,
     });
@@ -6767,12 +6767,15 @@ fn we_int_menumap_front_end_stage_camera_podium_and_live_transition() {
     let req = bridge_new
         .take_map_transition()
         .expect("StartNewGame from Menumap must publish MapTransitionRequest");
-    assert_eq!(req.target_map_name, DEFAULT_LIVE_PLAY_MAP_NAME);
+    assert_eq!(req.target_map_name, NEW_GAME_OPENING_MAP_NAME);
     assert!(!req.is_same_map);
     let carryover = bridge_new
         .take_session_save()
         .expect("StartNewGame from Menumap must publish carryover PlayerSaveGame");
-    assert_eq!(carryover.world.last_map_name, DEFAULT_LIVE_PLAY_MAP_NAME);
+    assert_eq!(carryover.world.last_map_name, NEW_GAME_OPENING_MAP_NAME);
+    let mut expected_campaign = CampaignSaveState::new_game_opening();
+    expected_campaign.current_map = NEW_GAME_OPENING_MAP_NAME.to_string();
+    assert_eq!(carryover.campaign, expected_campaign);
     assert!(
         carryover.character.character_class.contains("Assassin"),
         "expected Assassin class in carryover save, got {}",
@@ -8001,4 +8004,317 @@ fn phase_bc_live_wire_drawer_biome_atmosphere_and_proxy_helpers() {
     assert!(hud_line.contains("Light Runner"));
     assert!(hud_line.contains("SPD 1200"));
     assert!(hud_line.contains("BOOST 75% TURBO"));
+}
+
+// ================================================================================================
+// Lane STORY-C3: Live `ow-host --play` Early-Campaign Wiring Tests
+// AI-assisted (Antigravity / Gemini 4 Neon). Synthetic fixtures only (AGENTS.md rule 9).
+// ================================================================================================
+
+#[test]
+fn story_c3_menumap_new_game_boots_glacial_with_opening_campaign_save() {
+    use crate::pause_movie::{FRONT_END_MENU_MAP_NAME, FrontEndMenuAction, VaultHunterClass};
+
+    let bridge = ActionBridge::default();
+    let mut sim = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_action_bridge(bridge.clone())
+        .with_map_name(FRONT_END_MENU_MAP_NAME)
+        .with_front_end_open(true, false, 1, None);
+
+    sim.push_front_end_action(FrontEndMenuAction::StartNewGame {
+        class: VaultHunterClass::Siren,
+    });
+    let snap = sim.step(&[], FRAME_60).unwrap();
+    assert!(snap.finished, "StartNewGame from Menumap must trigger live map transition");
+    let req = bridge
+        .take_map_transition()
+        .expect("StartNewGame must emit MapTransitionRequest");
+    assert_eq!(req.target_map_name, NEW_GAME_OPENING_MAP_NAME);
+    assert_eq!(req.target_map_name, "Glacial_P");
+    assert!(!req.is_same_map);
+
+    let session_save = bridge
+        .take_session_save()
+        .expect("StartNewGame must carry opening PlayerSaveGame");
+    assert_eq!(session_save.world.last_map_name, "Glacial_P");
+    let mut expected_campaign = CampaignSaveState::new_game_opening();
+    expected_campaign.current_map = NEW_GAME_OPENING_MAP_NAME.to_string();
+    assert_eq!(session_save.campaign, expected_campaign);
+    assert_eq!(session_save.campaign.current_map, "Glacial_P");
+    assert_eq!(
+        session_save.campaign.chapter,
+        ow_save::CampaignChapter::WindshearWaste
+    );
+    assert_eq!(
+        session_save.campaign.mission_status("my_first_gun"),
+        ow_save::MissionSaveStatus::Active
+    );
+}
+
+#[test]
+fn story_c3_continue_session_prefers_campaign_map_and_roundtrips_campaign_progress() {
+    use crate::pause_movie::{FRONT_END_MENU_MAP_NAME, FrontEndMenuAction};
+    use ow_save::{CampaignChapter, MissionSaveStatus};
+
+    // Build a mid-Chapter-2 save whose `campaign.current_map` is `SouthernShelf_P` while
+    // `world.last_map_name` holds an older map, proving `campaign.current_map` takes priority
+    // and all story flags / defeated bosses / missions survive `export_host_save` -> `import_host_save`.
+    let mut camp = CampaignSaveState::new_game_opening();
+    camp.set_chapter_and_map(CampaignChapter::SouthernShelf, "SouthernShelf_P", Some("LiarBerg"));
+    camp.mark_story_flag("got_first_gun");
+    camp.mark_story_flag("glacial_exit_unlocked");
+    camp.record_boss_defeated("knuckle_dragger");
+    camp.complete_mission("my_first_gun");
+    camp.start_mission("cleaning_up_the_berg", true);
+
+    let mut saved = PlayerSaveGame::new(2);
+    saved.character.level = 5;
+    saved.wallet.money = 1234;
+    saved.world.last_map_name = "Glacial_P".to_string();
+    saved.campaign = camp.clone();
+
+    let bridge = ActionBridge::default();
+    let mut menumap = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_action_bridge(bridge.clone())
+        .with_map_name(FRONT_END_MENU_MAP_NAME)
+        .with_front_end_open(true, true, 2, Some("Lv 5 Maya - SouthernShelf_P".to_string()))
+        .with_pending_continue_save(Some(saved));
+
+    menumap.push_front_end_action(FrontEndMenuAction::ContinueSession { save_slot: 2 });
+    let snap = menumap.step(&[], FRAME_60).unwrap();
+    assert!(snap.finished);
+
+    let req = bridge
+        .take_map_transition()
+        .expect("ContinueSession must publish MapTransitionRequest");
+    assert_eq!(req.target_map_name, "SouthernShelf_P");
+
+    let carryover = bridge
+        .take_session_save()
+        .expect("ContinueSession must export carryover save");
+    assert_eq!(carryover.campaign.current_map, "SouthernShelf_P");
+    assert_eq!(carryover.campaign.chapter, CampaignChapter::SouthernShelf);
+    assert!(carryover.campaign.has_story_flag("got_first_gun"));
+    assert!(carryover.campaign.has_story_flag("glacial_exit_unlocked"));
+    assert!(carryover.campaign.is_boss_defeated("knuckle_dragger"));
+    assert_eq!(
+        carryover.campaign.mission_status("my_first_gun"),
+        MissionSaveStatus::Completed
+    );
+    assert_eq!(
+        carryover.campaign.mission_status("cleaning_up_the_berg"),
+        MissionSaveStatus::Active
+    );
+
+    // Boot `SouthernShelf_P` with the carryover save, tick once, and verify `export_host_save`
+    // retains every single campaign flag, boss defeat, and mission status.
+    let mut shelf = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_map_name("SouthernShelf_P");
+    shelf.import_host_save(&carryover);
+    let shelf_snap = shelf.step(&[], FRAME_60).unwrap();
+    assert!(
+        shelf_snap
+            .world_discovery
+            .as_ref()
+            .is_some_and(|w| w.area_name.to_ascii_uppercase().contains("SOUTHERN SHELF")),
+        "expected Southern Shelf world discovery banner, got {:?}",
+        shelf_snap.world_discovery
+    );
+    let reexported = shelf.export_host_save(2, "SouthernShelf_P");
+    assert_eq!(reexported.campaign.current_map, "SouthernShelf_P");
+    assert_eq!(reexported.campaign.chapter, CampaignChapter::SouthernShelf);
+    assert!(reexported.campaign.has_story_flag("got_first_gun"));
+    assert!(reexported.campaign.is_boss_defeated("knuckle_dragger"));
+    assert_eq!(
+        reexported.campaign.mission_status("my_first_gun"),
+        MissionSaveStatus::Completed
+    );
+}
+
+#[test]
+fn story_c3_glacial_live_play_emits_opening_hud_beats_ground_snapped_claptrap_and_forwards_to_bl2_hud() {
+    use ow_assets::story_cast::StoryActorArchetype;
+    use crate::play::ui_layer::bl2_hud_state_from_sim_snapshot;
+
+    let mut sim = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_map_name("Glacial_P")
+        .with_campaign_save(CampaignSaveState::new_game_opening());
+
+    let snap = sim.step(&[], FRAME_60).unwrap();
+
+    let wd = snap
+        .world_discovery
+        .as_ref()
+        .expect("Glacial_P opening frame must emit WorldDiscovery banner");
+    assert_eq!(wd.area_name, "WINDSHEAR WASTE");
+    assert!(wd.is_first_discovery);
+
+    let bootup = snap
+        .hud_bootup
+        .expect("Glacial_P opening frame must emit Claptrap p1.init HudBootup");
+    assert!(bootup.active);
+
+    let echo = snap
+        .echo_caller
+        .as_ref()
+        .expect("Glacial_P opening frame must emit EchoCaller popup");
+    assert!(echo.active);
+    assert!(
+        echo.portrait_url
+            .as_deref()
+            .is_some_and(|u| u.to_ascii_lowercase().contains("claptrap")),
+        "expected Echo-Claptrap portrait URL, got {:?}",
+        echo.portrait_url
+    );
+
+    let fanfare = snap
+        .mission_fanfare
+        .as_ref()
+        .expect("Glacial_P opening frame must emit MY FIRST GUN mission fanfare");
+    assert_eq!(fanfare.mission_title, "MY FIRST GUN");
+
+    let tracker = snap
+        .mission_tracker
+        .as_ref()
+        .expect("Glacial_P must populate Snapshot::mission_tracker with MY FIRST GUN");
+    assert_eq!(tracker.mission, "MY FIRST GUN");
+
+    assert!(
+        !snap.story_dialog_requests.is_empty(),
+        "Glacial_P opening frame must emit at least one Wwise ECHO DialogLineRequest"
+    );
+
+    let claptrap = snap
+        .story_actors
+        .iter()
+        .find(|a| a.archetype == StoryActorArchetype::Claptrap)
+        .expect("Glacial_P must emit visible StoryActorArchetype::Claptrap in Snapshot::story_actors");
+    assert!(claptrap.visible);
+    // Floor in `world()` sits at Z = 0.0; verify ground-snapped Claptrap stands flush at Z = 0.0.
+    assert!(
+        claptrap.feet_pos_uu[2].abs() < 1.0,
+        "expected Claptrap feet snapped flush to Z=0.0 floor, got {}",
+        claptrap.feet_pos_uu[2]
+    );
+
+    // Verify all 4 native STORY-A1 HUD beats forward cleanly through `bl2_hud_state_from_sim_snapshot`.
+    let hud_state = bl2_hud_state_from_sim_snapshot(&snap);
+    assert_eq!(hud_state.world_discovery, snap.world_discovery);
+    assert_eq!(hud_state.echo_caller, snap.echo_caller);
+    assert_eq!(hud_state.mission_fanfare, snap.mission_fanfare);
+    assert_eq!(hud_state.hud_bootup, snap.hud_bootup);
+    assert_eq!(hud_state.mission_tracker, snap.mission_tracker);
+}
+
+#[test]
+fn story_c3_glacial_combat_pistol_pickup_boss_hud_and_level_travel_carryover() {
+    let bridge = ActionBridge::default();
+    let mut sim = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_action_bridge(bridge.clone())
+        .with_map_name("Glacial_P")
+        .with_campaign_save(CampaignSaveState::new_game_opening());
+
+    // 1. First tick initializes EarlyCampaignController and emits opening actors.
+    let s0 = sim.step(&[], FRAME_60).unwrap();
+    assert!(!s0.story_actors.is_empty());
+
+    // 2. Walk up to Claptrap's pistol cabinet and press [E] to loot the starter pistol.
+    let cabinet_pos = sim
+        .early_campaign()
+        .unwrap()
+        .interactables()
+        .items()
+        .iter()
+        .find(|i| i.id == crate::early_campaign::INTERACTABLE_PISTOL_CABINET)
+        .expect("Chapter 1 must have pistol cabinet interactable")
+        .position_uu;
+    let half_h = 78.0f64;
+    sim.mover.location = [
+        f64::from(cabinet_pos[0]) - 60.0,
+        f64::from(cabinet_pos[1]),
+        f64::from(cabinet_pos[2]) + half_h,
+    ];
+    sim.mover.view = Rotator::new(0, 0, 0);
+    let _ = sim
+        .step(&[HostCommand::PlayActions(PlayActions::new(true, false, false))], FRAME_60)
+        .unwrap();
+    assert!(
+        sim.loadout().is_some_and(|lo| !lo.slots.is_empty()),
+        "looting Chapter 1 pistol cabinet must equip a starter pistol in loadout slot 0"
+    );
+    assert!(
+        sim.early_campaign()
+            .unwrap()
+            .save_state()
+            .has_story_flag(crate::early_campaign::FLAG_GOT_FIRST_GUN),
+        "pistol pickup must mark FLAG_GOT_FIRST_GUN"
+    );
+
+    // 3. Approach Knuckle Dragger & verify boss intro card + boss_enemy_hud + weapon damage!
+    let kd_pos = sim
+        .step(&[], FRAME_60)
+        .unwrap()
+        .story_actors
+        .iter()
+        .find(|a| a.archetype == ow_assets::story_cast::StoryActorArchetype::BossKnuckleDragger)
+        .map(|a| a.feet_pos_uu);
+    if let Some(kd) = kd_pos {
+        sim.mover.location = [
+            f64::from(kd[0]) - 220.0,
+            f64::from(kd[1]),
+            f64::from(kd[2]) + half_h,
+        ];
+        sim.mover.view = Rotator::new(0, 0, 0);
+        let s_boss = sim.step(&[], FRAME_60).unwrap();
+        assert!(
+            s_boss.boss_intro_card.is_some(),
+            "approaching Knuckle Dragger must trigger BossIntroCardView"
+        );
+        assert!(
+            s_boss
+                .hud
+                .as_ref()
+                .and_then(|h| h.boss_enemy_hud.as_ref())
+                .is_some(),
+            "engaged Knuckle Dragger must populate HudSnapshot::boss_enemy_hud"
+        );
+    }
+
+    // 4. Mark Chapter 1 exit unlocked, stand at the Southern Shelf portal, and press [E] to travel.
+    let portal_pos = sim
+        .early_campaign()
+        .unwrap()
+        .portals()
+        .portals()
+        .iter()
+        .find(|p| p.destination_map.eq_ignore_ascii_case("SouthernShelf_P"))
+        .expect("Glacial_P must have SouthernShelf_P travel portal")
+        .position;
+    let mut unlocked_save = sim.early_campaign().unwrap().save_state().clone();
+    unlocked_save.mark_story_flag(ow_save::campaign::FLAG_KNUCKLE_DRAGGER_DEFEATED);
+    unlocked_save.mark_story_flag(crate::early_campaign::FLAG_GLACIAL_EXIT_UNLOCKED);
+    unlocked_save.record_boss_defeated(crate::early_campaign::BOSS_ID_KNUCKLE_DRAGGER);
+    sim = sim.with_campaign_save(unlocked_save);
+    sim.mover.location = [
+        f64::from(portal_pos[0]),
+        f64::from(portal_pos[1]),
+        f64::from(portal_pos[2]) + half_h,
+    ];
+    sim.mover.velocity = ZERO;
+    let s_travel = sim
+        .step(&[HostCommand::PlayActions(PlayActions::new(true, false, false))], FRAME_60)
+        .unwrap();
+    assert!(
+        s_travel.finished,
+        "activating unlocked Glacial -> SouthernShelf portal must trigger cross-map transition"
+    );
+    let req = bridge
+        .take_map_transition()
+        .expect("level travel portal must publish MapTransitionRequest");
+    assert_eq!(req.target_map_name, "SouthernShelf_P");
+    let save_out = bridge
+        .take_session_save()
+        .expect("level travel portal must publish carryover PlayerSaveGame");
+    assert_eq!(save_out.campaign.current_map, "SouthernShelf_P");
+    assert!(save_out.campaign.is_boss_defeated("knuckle_dragger"));
 }

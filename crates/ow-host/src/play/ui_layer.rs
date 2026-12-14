@@ -35,9 +35,10 @@ use crate::fast_travel_movie::{
     FastTravelClickTarget, FastTravelMenuState,
 };
 use crate::hud_movie::{
-    Bl2HudDriver, Bl2HudSkillClassOverlay, Bl2HudState, EnemyBarHealthKind, EnemyBarThreatKind,
-    HUD_PREWARM_FRAMES, HudGroundLootCardView, HudVaultHunterIcon, MissionTrackerState,
-    UsePromptState, bar_frame_down, enemy_bar_frame_down, xp_frame,
+    Bl2HudDriver, Bl2HudSkillClassOverlay, Bl2HudState, EchoCallerHudState, EnemyBarHealthKind,
+    EnemyBarThreatKind, HUD_PREWARM_FRAMES, HudBootupHudState, HudGroundLootCardView,
+    HudVaultHunterIcon, MissionFanfareHudState, MissionTrackerState, UsePromptState,
+    WorldDiscoveryHudState, bar_frame_down, enemy_bar_frame_down, xp_frame,
 };
 use crate::inventory::{InventoryAmmoView, InventoryOverlayView, InventoryPanelFocus};
 use crate::inventory_movie::{
@@ -214,6 +215,12 @@ pub fn bl2_hud_state_from_sim_snapshot(snapshot: &Snapshot) -> Bl2HudState {
         state.grenades = cur.min(max);
         state.grenades_max = max;
     }
+    // Forward early-campaign native HUD beats (lane STORY-C3, AI-assisted
+    // (Antigravity / Gemini 4 Neon); UNVERIFIED host stand-in).
+    state.world_discovery = snapshot.world_discovery.clone();
+    state.echo_caller = snapshot.echo_caller.clone();
+    state.mission_fanfare = snapshot.mission_fanfare.clone();
+    state.hud_bootup = snapshot.hud_bootup;
     state
 }
 
@@ -614,6 +621,10 @@ struct DiscreteHudKey {
     ground_loot_card_title: Option<String>,
     target_enemy: Option<(String, u32, u32, Option<u32>, EnemyBarHealthKind, EnemyBarThreatKind)>,
     boss_enemy: Option<(String, u32, u32, Option<u32>)>,
+    world_discovery: Option<WorldDiscoveryHudState>,
+    echo_caller: Option<EchoCallerHudState>,
+    mission_fanfare: Option<MissionFanfareHudState>,
+    hud_bootup: Option<HudBootupHudState>,
 }
 
 impl DiscreteHudKey {
@@ -718,6 +729,10 @@ impl DiscreteHudKey {
                     shield_f,
                 )
             }),
+            world_discovery: state.world_discovery.clone(),
+            echo_caller: state.echo_caller.clone(),
+            mission_fanfare: state.mission_fanfare.clone(),
+            hud_bootup: state.hud_bootup,
         }
     }
 }
@@ -864,6 +879,10 @@ fn hud_has_active_animation(
                 || matches!(cur.down_phase, DownPhase::Downed | DownPhase::BleedingOut)
                 || cur.second_wind_active
                 || cur.shield_breaking_pulse
+                || cur.world_discovery.is_some()
+                || cur.echo_caller.as_ref().is_some_and(|e| e.active)
+                || cur.mission_fanfare.is_some()
+                || cur.hud_bootup.is_some_and(|b| b.active)
         }
         (None, Some(_)) => true,
         (None, None) => false,

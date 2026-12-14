@@ -116,6 +116,19 @@ impl PlayWorld {
         save.world.play_time_seconds = play_time_seconds;
         save.world.badass_rank = 0;
         save.world.badass_tokens = 0;
+        // Persist opening-campaign progression (`OWCM`, lane STORY-C3, AI-assisted
+        // (Antigravity / Gemini 4 Neon); UNVERIFIED host stand-in).
+        if let Some(ec) = self.early_campaign.as_ref() {
+            save.campaign = ec.save_state().clone();
+        } else if let Some(ref camp) = self.saved_campaign_state {
+            save.campaign = camp.clone();
+        }
+        if !save.campaign.is_default_empty()
+            && !save.world.last_map_name.is_empty()
+            && !is_front_end_menu_map(&save.world.last_map_name)
+        {
+            save.campaign.current_map = save.world.last_map_name.clone();
+        }
         save.normalize_for_load();
         save
     }
@@ -279,6 +292,14 @@ impl PlayWorld {
                         && normalized.world.play_time_seconds >= 0.0
                     {
                         self.saved_play_time_offset_sec = normalized.world.play_time_seconds;
+                    }
+                    // Restore opening-campaign progression (`OWCM`, lane STORY-C3, AI-assisted
+                    // (Antigravity / Gemini 4 Neon); UNVERIFIED host stand-in).
+                    if !normalized.campaign.is_default_empty() {
+                        self.saved_campaign_state = Some(normalized.campaign.clone());
+                        if self.early_campaign.is_some() {
+                            self.rebuild_early_campaign_for_current_map();
+                        }
                     }
                 }
             }
@@ -1149,11 +1170,19 @@ impl PlayWorld {
     pub(super) fn execute_front_end_action(&mut self, action: FrontEndMenuAction) {
         match action {
             FrontEndMenuAction::ContinueSession { .. } => {
-                let saved_target_map = self
-                    .pending_continue_save
-                    .as_ref()
-                    .map(|s| s.world.last_map_name.trim().to_string())
-                    .filter(|m| !m.is_empty() && !is_front_end_menu_map(m));
+                // Prefer non-empty non-Menumap `save.campaign.current_map` first, then
+                // `save.world.last_map_name`, then `DEFAULT_LIVE_PLAY_MAP_NAME` (lane STORY-C3;
+                // AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED).
+                let saved_target_map = self.pending_continue_save.as_ref().and_then(|s| {
+                    let camp_map = s.campaign.current_map.trim();
+                    if !camp_map.is_empty() && !is_front_end_menu_map(camp_map) {
+                        Some(camp_map.to_string())
+                    } else {
+                        let world_map = s.world.last_map_name.trim();
+                        (!world_map.is_empty() && !is_front_end_menu_map(world_map))
+                            .then(|| world_map.to_string())
+                    }
+                });
                 if let Some(save) = self.pending_continue_save.take() {
                     self.import_host_save(&save);
                 }
@@ -1184,10 +1213,35 @@ impl PlayWorld {
             }
             FrontEndMenuAction::StartNewGame { class } => {
                 self.pending_continue_save = None;
+                self.select_vault_hunter(class);
+                self.saved_campaign_state = Some(CampaignSaveState::new_game_opening());
                 self.pause_menu.class_icon = Some(class.player_list_class_icon_url().to_string());
                 if is_front_end_menu_map(&self.map_label) {
-                    self.trigger_menumap_live_transition(DEFAULT_LIVE_PLAY_MAP_NAME.to_string());
+                    // Boot straight into Windshear Waste (`Glacial_P`), falling back to
+                    // `DEFAULT_LIVE_PLAY_MAP_NAME` ONLY if `cooked_dir` is attached AND
+                    // `Glacial_P.upk` is missing on disk (lane STORY-C3, AI-assisted
+                    // (Antigravity / Gemini 4 Neon); UNVERIFIED).
+                    let target_map = if let Some(cooked) = self.cooked_dir.as_deref() {
+                        if ow_core::install::resolve(
+                            cooked,
+                            &format!("{NEW_GAME_OPENING_MAP_NAME}.upk"),
+                        )
+                        .ok()
+                        .flatten()
+                        .is_some()
+                        {
+                            NEW_GAME_OPENING_MAP_NAME.to_string()
+                        } else {
+                            DEFAULT_LIVE_PLAY_MAP_NAME.to_string()
+                        }
+                    } else {
+                        NEW_GAME_OPENING_MAP_NAME.to_string()
+                    };
+                    self.trigger_menumap_live_transition(target_map);
                     return;
+                }
+                if is_early_campaign_story_map(&self.map_label) {
+                    self.rebuild_early_campaign_for_current_map();
                 }
                 self.front_end_menu.open = false;
                 self.front_end_menu.status_hint = None;
