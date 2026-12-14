@@ -2486,6 +2486,9 @@ impl PlayWorld {
 
     /// Returns `true` when a zero-radius ray from `eye` to `target_pt` has unobstructed world collision LOS.
     pub(super) fn has_clear_los_to_point(&self, eye: [f64; 3], target_pt: [f64; 3]) -> bool {
+        if !eye.iter().all(|c| c.is_finite()) || !target_pt.iter().all(|c| c.is_finite()) {
+            return false;
+        }
         const RAY_SHAPE: Shape = Shape::Cylinder {
             radius: 0.0,
             half_height: 0.0,

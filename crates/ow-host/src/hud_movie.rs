@@ -4925,7 +4925,13 @@ mod ui_parity_a_enemy_bar_tests {
             .join("ui")
             .join("run");
         let hud_path = run_dir.join("UI_HUD").join("HUD.swf");
-        assert!(hud_path.is_file(), "expected local HUD.swf at {}", hud_path.display());
+        if !hud_path.is_file() {
+            eprintln!(
+                "skipping real_bl2_hud_swf_renders_p1_ring_and_boss_module_pixels_cleanly: missing {}",
+                hud_path.display()
+            );
+            return;
+        }
 
         let mut virtual_assets = std::collections::BTreeMap::new();
         for rel in [
