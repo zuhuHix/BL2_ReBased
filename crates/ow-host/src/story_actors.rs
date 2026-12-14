@@ -544,6 +544,9 @@ struct StoryActorTemplate {
     skeleton: Skeleton,
     bind_palette: Vec<Mat4>,
     diffuse: Option<GpuTexture>,
+    /// Per-material-slot mip-capped diffuse textures parallel to `mesh.materials`
+    /// (AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host presentation).
+    material_diffuses: Vec<Option<GpuTexture>>,
     clips: DetMap<StoryAnimRole, BoundClip>,
     ground_offset_z_uu: f32,
     default_scale: f32,
@@ -555,6 +558,7 @@ impl StoryActorTemplate {
         archetype: StoryActorArchetype,
         mesh: SkeletalMesh,
         diffuse_rgba: Option<(u32, u32, Vec<u8>)>,
+        material_diffuses_rgba: Vec<Option<(u32, u32, Vec<u8>)>>,
         clips: DetMap<StoryAnimRole, BoundClip>,
         ground_offset_z_uu: f32,
     ) -> Option<Self> {
@@ -568,10 +572,52 @@ impl StoryActorTemplate {
             .iter()
             .map(Affine::to_engine)
             .collect();
-        // Downsample and pack into a compact mip-capped GpuTexture, then drop raw RGBA Vec immediately.
-        let diffuse = diffuse_rgba.and_then(|(w, h, rgba)| {
-            rgba_to_gpu_texture(archetype.display_name(), w, h, &rgba, STORY_ACTOR_MIP_CAP)
-        });
+        // Downsample and pack per-slot and fallback RGBA8 buffers into compact mip-capped
+        // GpuTextures, reusing identical buffers to avoid redundant downsampling, then drop
+        // raw RGBA Vecs immediately.
+        let mut converted_slots: Vec<Option<((u32, u32, Vec<u8>), GpuTexture)>> =
+            Vec::with_capacity(material_diffuses_rgba.len());
+        let mut material_diffuses: Vec<Option<GpuTexture>> =
+            Vec::with_capacity(material_diffuses_rgba.len());
+        for (slot_idx, slot_rgba) in material_diffuses_rgba.into_iter().enumerate() {
+            let gpu = match slot_rgba {
+                Some((w, h, rgba)) => {
+                    let reused = converted_slots.iter().flatten().find_map(|((cw, ch, crgba), tex)| {
+                        (*cw == w && *ch == h && *crgba == rgba).then(|| tex.clone())
+                    });
+                    if let Some(tex) = reused {
+                        converted_slots.push(None);
+                        Some(tex)
+                    } else {
+                        let label = format!("{}_mat{slot_idx}", archetype.display_name());
+                        let built =
+                            rgba_to_gpu_texture(&label, w, h, &rgba, STORY_ACTOR_MIP_CAP);
+                        if let Some(ref tex) = built {
+                            converted_slots.push(Some(((w, h, rgba), tex.clone())));
+                        } else {
+                            converted_slots.push(None);
+                        }
+                        built
+                    }
+                }
+                None => {
+                    converted_slots.push(None);
+                    None
+                }
+            };
+            material_diffuses.push(gpu);
+        }
+        let diffuse = diffuse_rgba
+            .and_then(|(w, h, rgba)| {
+                let reused = converted_slots.iter().flatten().find_map(|((cw, ch, crgba), tex)| {
+                    (*cw == w && *ch == h && *crgba == rgba).then(|| tex.clone())
+                });
+                reused.or_else(|| {
+                    rgba_to_gpu_texture(archetype.display_name(), w, h, &rgba, STORY_ACTOR_MIP_CAP)
+                })
+            })
+            .or_else(|| material_diffuses.iter().find_map(Clone::clone));
+        drop(converted_slots);
         let safe_ground = if ground_offset_z_uu.is_finite() {
             ground_offset_z_uu
         } else {
@@ -589,6 +635,7 @@ impl StoryActorTemplate {
             skeleton,
             bind_palette,
             diffuse,
+            material_diffuses,
             clips,
             ground_offset_z_uu: safe_ground,
             default_scale,
@@ -607,27 +654,38 @@ impl StoryActorTemplate {
         max_section_mat.max(self.mesh.materials.len()).max(1)
     }
 
+    fn material_specs(&self) -> Vec<SkinnedMaterialSpec> {
+        let count = self.material_slot_count();
+        (0..count)
+            .map(|i| {
+                let slot_diffuse = self
+                    .material_diffuses
+                    .get(i)
+                    .and_then(|t| t.clone())
+                    .or_else(|| self.diffuse.clone());
+                SkinnedMaterialSpec {
+                    base: SkinnedMaterialInput {
+                        color_fallback: self.fallback_color,
+                        ..SkinnedMaterialInput::default()
+                    },
+                    gpu_diffuse: slot_diffuse,
+                    ink_strength: STORY_ACTOR_INK_STRENGTH,
+                    rim_strength: STORY_ACTOR_RIM_STRENGTH,
+                    specular_intensity: STORY_ACTOR_SPECULAR_INTENSITY,
+                    specular_power: STORY_ACTOR_SPECULAR_POWER,
+                    ..SkinnedMaterialSpec::default()
+                }
+            })
+            .collect()
+    }
+
     fn build_skinned_slot(
         &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         shared: Arc<SkinnedSharedPipelines>,
     ) -> Result<SkinnedMesh, String> {
-        let count = self.material_slot_count();
-        let specs: Vec<SkinnedMaterialSpec> = (0..count)
-            .map(|_| SkinnedMaterialSpec {
-                base: SkinnedMaterialInput {
-                    color_fallback: self.fallback_color,
-                    ..SkinnedMaterialInput::default()
-                },
-                gpu_diffuse: self.diffuse.clone(),
-                ink_strength: STORY_ACTOR_INK_STRENGTH,
-                rim_strength: STORY_ACTOR_RIM_STRENGTH,
-                specular_intensity: STORY_ACTOR_SPECULAR_INTENSITY,
-                specular_power: STORY_ACTOR_SPECULAR_POWER,
-                ..SkinnedMaterialSpec::default()
-            })
-            .collect();
+        let specs = self.material_specs();
         SkinnedMesh::new_with_shared_pipelines_and_mip_cap(
             device,
             queue,
@@ -738,6 +796,7 @@ impl StoryActorLayer {
                 archetype,
                 asset.mesh.mesh,
                 asset.diffuse_rgba,
+                asset.material_diffuses,
                 clips,
                 asset.ground_offset_z_uu,
             ) {
@@ -1304,6 +1363,7 @@ mod tests {
                 StoryActorArchetype::Marcus,
                 empty_mesh,
                 None,
+                Vec::new(),
                 DetMap::new(),
                 0.0,
             )
@@ -1332,6 +1392,95 @@ mod tests {
         assert!(received.expect("background loader responded").is_empty());
         assert!(!handle.is_pending());
         assert!(handle.try_take().is_none());
+    }
+
+    #[test]
+    fn multi_material_template_binds_distinct_slot_textures_and_falls_back_cleanly() {
+        let bone = Bone::new("SynthRoot", None, BoneTransform::IDENTITY);
+        let inf = vec![Influence::new(0, 1.0)];
+        let mesh = SkeletalMesh::new(
+            vec![bone],
+            vec![
+                SkinVertex::new([-10.0, 0.0, 0.0], [0.0, 0.0], 0, inf.clone()),
+                SkinVertex::new([10.0, 0.0, 0.0], [1.0, 0.0], 1, inf.clone()),
+                SkinVertex::new([0.0, 0.0, 40.0], [0.5, 1.0], 2, inf.clone()),
+                SkinVertex::new([-6.0, 0.0, 40.0], [0.0, 0.0], 3, inf.clone()),
+                SkinVertex::new([6.0, 0.0, 40.0], [1.0, 0.0], 4, inf.clone()),
+                SkinVertex::new([0.0, 0.0, 60.0], [0.5, 1.0], 5, inf),
+            ],
+            vec![0, 1, 2, 3, 4, 5],
+            vec![
+                SkinSection::new(0, 0, 1),
+                SkinSection::new(1, 3, 1),
+                SkinSection::new(2, 3, 1),
+            ],
+            vec![
+                "Synth.Body".to_string(),
+                "Synth.Head".to_string(),
+                "Synth.MissingAcc".to_string(),
+            ],
+        );
+
+        let solid_2x2 = |rgba: [u8; 4]| -> (u32, u32, Vec<u8>) {
+            let mut buf = Vec::with_capacity(16);
+            for _ in 0..4 {
+                buf.extend_from_slice(&rgba);
+            }
+            (2, 2, buf)
+        };
+        let body_rgba = solid_2x2([40, 110, 210, 255]);
+        let head_rgba = solid_2x2([235, 185, 145, 255]);
+
+        let tmpl = StoryActorTemplate::from_parts(
+            StoryActorArchetype::Scooter,
+            mesh,
+            Some(body_rgba.clone()),
+            vec![Some(body_rgba), Some(head_rgba), None],
+            DetMap::new(),
+            0.0,
+        )
+        .expect("valid 3-slot multi-material template");
+
+        assert_eq!(tmpl.material_diffuses.len(), 3);
+        assert!(tmpl.material_diffuses[0].is_some());
+        assert!(tmpl.material_diffuses[1].is_some());
+        assert!(tmpl.material_diffuses[2].is_none());
+
+        let specs = tmpl.material_specs();
+        assert_eq!(specs.len(), 3);
+
+        let px0 = specs[0]
+            .gpu_diffuse
+            .clone()
+            .expect("slot 0 diffuse")
+            .to_rgba()
+            .expect("slot 0 rgba")
+            .mips[0]
+            .rgba[0..4]
+            .to_vec();
+        let px1 = specs[1]
+            .gpu_diffuse
+            .clone()
+            .expect("slot 1 diffuse")
+            .to_rgba()
+            .expect("slot 1 rgba")
+            .mips[0]
+            .rgba[0..4]
+            .to_vec();
+        let px2 = specs[2]
+            .gpu_diffuse
+            .clone()
+            .expect("slot 2 falls back to primary diffuse")
+            .to_rgba()
+            .expect("slot 2 rgba")
+            .mips[0]
+            .rgba[0..4]
+            .to_vec();
+
+        assert_eq!(px0, vec![40, 110, 210, 255], "slot 0 gets body texture");
+        assert_eq!(px1, vec![235, 185, 145, 255], "slot 1 gets distinct head texture");
+        assert_eq!(px2, vec![40, 110, 210, 255], "None slot 2 falls back cleanly to primary diffuse");
+        assert_ne!(px0, px1, "body and head material slots must carry distinct textures");
     }
 
     #[test]

@@ -422,9 +422,10 @@ pub struct LoadedStoryActorClip {
     pub duration_sec: f32,
 }
 
-/// Complete decoded opening-cast character asset: native LOD 0 skeletal mesh, optional RGBA8
-/// diffuse texture, bound animation clips keyed by [`StoryAnimRole`], and vertical bounds
-/// computed directly from decoded vertices for flush ground placement.
+/// Complete decoded opening-cast character asset: native LOD 0 skeletal mesh, optional primary
+/// and per-material-slot RGBA8 diffuse textures, bound animation clips keyed by
+/// [`StoryAnimRole`], and vertical bounds computed directly from decoded vertices for flush
+/// ground placement.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoadedStoryActorAsset {
@@ -435,6 +436,10 @@ pub struct LoadedStoryActorAsset {
     /// Optional decoded RGBA8 diffuse texture `(width, height, rgba_bytes)` from the mesh's
     /// dominant material or archetype override (`None` when unavailable or TFC is absent).
     pub diffuse_rgba: Option<(u32, u32, Vec<u8>)>,
+    /// Per-material-slot decoded RGBA8 diffuse textures parallel to `mesh.mesh.materials`
+    /// (one optional `(width, height, rgba_bytes)` per slot so multi-material characters bind
+    /// distinct body/head/accessory textures; slot-role override matching is **UNVERIFIED**).
+    pub material_diffuses: Vec<Option<(u32, u32, Vec<u8>)>>,
     pub clips: DetMap<StoryAnimRole, LoadedStoryActorClip>,
     /// Unscaled mesh height (`max_z - min_z` in uu) computed from decoded vertices.
     pub bounds_height_uu: f32,
@@ -1219,6 +1224,162 @@ fn extract_diffuse_for_skeletal_mesh_cached(
     None
 }
 
+fn mat_path_is_head_or_face(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.contains("head") || lower.contains("face")
+}
+
+fn mat_path_is_body(path: &str) -> bool {
+    path.to_ascii_lowercase().contains("body")
+}
+
+fn mat_path_is_secondary_detail(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.contains("head")
+        || lower.contains("face")
+        || lower.contains("hair")
+        || lower.contains("eye")
+        || lower.contains("glass")
+        || lower.contains("lens")
+        || lower.contains("hat")
+        || lower.contains("helmet")
+        || lower.contains("mask")
+        || lower.contains("beard")
+        || lower.contains("teeth")
+        || lower.contains("gear")
+        || lower.contains("acc")
+}
+
+/// Builds the ordered material-path candidates to resolve for material slot `slot_idx` of `mesh`,
+/// pairing head/face or body overrides with matching slots on multi-material characters while
+/// preferring all overrides on single-slot meshes (host heuristic, **UNVERIFIED**).
+fn slot_material_candidates<'a>(
+    slot_paths: &'a [String],
+    slot_idx: usize,
+    dominant_slot: usize,
+    material_overrides: &'a [&'a str],
+) -> Vec<&'a str> {
+    let mut out: Vec<&'a str> = Vec::new();
+    let mut seen: DetSet<String> = DetSet::new();
+    let mut push_unique = |raw: &'a str| {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty()
+            && !trimmed.eq_ignore_ascii_case("none")
+            && seen.insert(trimmed.to_ascii_lowercase())
+        {
+            out.push(trimmed);
+        }
+    };
+
+    let slot_path = slot_paths[slot_idx].as_str();
+    if slot_paths.len() <= 1 {
+        for &ov in material_overrides {
+            push_unique(ov);
+        }
+        push_unique(slot_path);
+        return out;
+    }
+
+    if mat_path_is_head_or_face(slot_path) {
+        for &ov in material_overrides {
+            if mat_path_is_head_or_face(ov) {
+                push_unique(ov);
+            }
+        }
+        push_unique(slot_path);
+    } else if mat_path_is_body(slot_path) {
+        for &ov in material_overrides {
+            if mat_path_is_body(ov) {
+                push_unique(ov);
+            }
+        }
+        for &ov in material_overrides {
+            if !mat_path_is_head_or_face(ov) && !mat_path_is_body(ov) {
+                push_unique(ov);
+            }
+        }
+        push_unique(slot_path);
+    } else if slot_idx == dominant_slot && !mat_path_is_secondary_detail(slot_path) {
+        for &ov in material_overrides {
+            if !mat_path_is_head_or_face(ov) {
+                push_unique(ov);
+            }
+        }
+        push_unique(slot_path);
+    } else {
+        push_unique(slot_path);
+    }
+    out
+}
+
+/// Resolves and decodes one optional RGBA8 diffuse texture per material slot of `mesh` (parallel
+/// to `mesh.material_paths` / `mesh.mesh.materials`), reusing `tex_cache` so shared `Texture2D`
+/// exports are decoded at most once (AI-assisted (Antigravity / Gemini 4 Neon); slot-role
+/// override matching is **UNVERIFIED** in the running game).
+fn extract_material_diffuses_for_skeletal_mesh_cached(
+    pkgs: &[&Package],
+    mesh: &NativeSkeletalMesh,
+    material_overrides: &[&str],
+    tfc_dir: Option<&Path>,
+    tex_cache: &mut DetMap<(usize, i32), Option<(u32, u32, Vec<u8>)>>,
+) -> Vec<Option<(u32, u32, Vec<u8>)>> {
+    let slot_paths: &[String] = if !mesh.material_paths.is_empty() {
+        &mesh.material_paths
+    } else {
+        &mesh.mesh.materials
+    };
+    if slot_paths.is_empty() {
+        return Vec::new();
+    }
+
+    let mut tri_totals = vec![0usize; slot_paths.len()];
+    for section in &mesh.mesh.sections {
+        if let Some(total) = tri_totals.get_mut(section.material) {
+            *total = total.saturating_add(section.triangle_count);
+        }
+    }
+    let dominant_slot = (0..slot_paths.len())
+        .max_by(|&a, &b| tri_totals[a].cmp(&tri_totals[b]).then_with(|| b.cmp(&a)))
+        .unwrap_or(0);
+
+    let mut result = Vec::with_capacity(slot_paths.len());
+    for slot_idx in 0..slot_paths.len() {
+        let candidates =
+            slot_material_candidates(slot_paths, slot_idx, dominant_slot, material_overrides);
+        let mut resolved = None;
+        for mat_path in candidates {
+            let Some(tex_path) = resolve_diffuse_texture_path_from_material(pkgs, mat_path) else {
+                continue;
+            };
+            if let Some(rgba) = decode_diffuse_rgba_with_cache(pkgs, &tex_path, tfc_dir, tex_cache)
+            {
+                resolved = Some(rgba);
+                break;
+            }
+        }
+        result.push(resolved);
+    }
+    result
+}
+
+/// Cross-package helper returning per-material-slot decoded RGBA8 diffuse textures parallel to
+/// `mesh.mesh.materials` (one optional texture per slot; **UNVERIFIED** slot-role matching).
+pub fn extract_material_diffuses_for_skeletal_mesh_from_packages(
+    pkgs: &[&Package],
+    mesh: &NativeSkeletalMesh,
+    material_overrides: &[&str],
+    tfc_dir: Option<&Path>,
+) -> Vec<Option<(u32, u32, Vec<u8>)>> {
+    let mut tex_cache = DetMap::new();
+    extract_material_diffuses_for_skeletal_mesh_cached(
+        pkgs,
+        mesh,
+        material_overrides,
+        tfc_dir,
+        &mut tex_cache,
+    )
+}
+
 /// Finds `AnimSet` exports in `pkgs` matching `hints`, or falls back to any `AnimSet` export in
 /// `pkgs` whose `TrackBoneNames` shares at least one bone name with `mesh`.
 fn discover_candidate_anim_sets(
@@ -1399,13 +1560,21 @@ fn load_story_actor_from_packages_cached(
         mesh.bounds_origin[2],
         mesh.bounds_extent[2],
     );
-    let diffuse_rgba = extract_diffuse_for_skeletal_mesh_cached(
+    let material_diffuses = extract_material_diffuses_for_skeletal_mesh_cached(
         pkgs,
         &mesh,
         hints.material_overrides,
         tfc_dir,
         tex_cache,
     );
+    let diffuse_rgba = extract_diffuse_for_skeletal_mesh_cached(
+        pkgs,
+        &mesh,
+        hints.material_overrides,
+        tfc_dir,
+        tex_cache,
+    )
+    .or_else(|| material_diffuses.iter().find_map(Clone::clone));
     let clips = load_clips_for_mesh(pkgs, &mesh.mesh, hints.anim_sets, anim_cache);
 
     Some(LoadedStoryActorAsset {
@@ -1414,6 +1583,7 @@ fn load_story_actor_from_packages_cached(
         mesh_export,
         mesh,
         diffuse_rgba,
+        material_diffuses,
         clips,
         bounds_height_uu,
         ground_offset_z_uu,
@@ -1715,7 +1885,12 @@ pub fn load_story_cast_for_map(
                     let replace = match result.get(&arch) {
                         None => true,
                         Some(prev) => {
+                            let prev_slots =
+                                prev.material_diffuses.iter().filter(|d| d.is_some()).count();
+                            let next_slots =
+                                asset.material_diffuses.iter().filter(|d| d.is_some()).count();
                             (asset.diffuse_rgba.is_some() && prev.diffuse_rgba.is_none())
+                                || next_slots > prev_slots
                                 || asset.clips.len() > prev.clips.len()
                         }
                     };
@@ -2095,6 +2270,120 @@ mod tests {
     }
 
     #[test]
+    fn extract_material_diffuses_resolves_distinct_per_slot_textures_and_role_overrides() {
+        let mut pb = PackageBuilder::new_empty();
+        let tex_cls = pb.add_import("Engine", "Class", 0, "Texture2D");
+        let mic_cls = pb.add_import("Engine", "Class", 0, "MaterialInstanceConstant");
+
+        let add_inline_tex = |pb: &mut PackageBuilder, name: &str, bgra: [u8; 4]| -> i32 {
+            let mut tex_payload = vec![0u8; 4];
+            tex_payload.extend(pb.enum_tag("Format", "EPixelFormat", "PF_A8R8G8B8"));
+            tex_payload.extend(pb.none());
+            tex_payload.extend([0u8; 16]);
+            tex_payload.extend(1i32.to_le_bytes());
+            tex_payload.extend(0u32.to_le_bytes());
+            tex_payload.extend(16u32.to_le_bytes());
+            tex_payload.extend(16u32.to_le_bytes());
+            tex_payload.extend(0u32.to_le_bytes());
+            for _ in 0..4 {
+                tex_payload.extend(bgra);
+            }
+            tex_payload.extend(2u32.to_le_bytes());
+            tex_payload.extend(2u32.to_le_bytes());
+            pb.add_export(tex_cls, name, tex_payload)
+        };
+        let add_mic = |pb: &mut PackageBuilder, name: &str, tex_exp: i32| -> i32 {
+            let mut param_struct = Vec::new();
+            param_struct.extend(pb.name_tag("ParameterName", "p_Diffuse"));
+            param_struct.extend(pb.object_tag("ParameterValue", tex_exp));
+            param_struct.extend(pb.none());
+            let mut payload = vec![0u8; 4];
+            payload.extend(pb.array_tag("TextureParameterValues", 1, &param_struct));
+            payload.extend(pb.none());
+            pb.add_export(mic_cls, name, payload)
+        };
+
+        // BGRA pixels on disk -> decoded RGBA:
+        // Body: blue-tinted (R=30, G=90, B=210, A=255)
+        // Head: warm peach (R=235, G=180, B=140, A=255)
+        // OverrideHead: green-tinted (R=60, G=220, B=80, A=255)
+        let body_tex = add_inline_tex(&mut pb, "SynthNpc_Body_Dif", [210, 90, 30, 255]);
+        let head_tex = add_inline_tex(&mut pb, "SynthNpc_Head_Dif", [140, 180, 235, 255]);
+        let ov_head_tex = add_inline_tex(&mut pb, "SynthNpc_HeadOv_Dif", [80, 220, 60, 255]);
+
+        add_mic(&mut pb, "Mati_SynthNpc_Body", body_tex);
+        add_mic(&mut pb, "Mati_SynthNpc_Head", head_tex);
+        add_mic(&mut pb, "Mati_SynthNpc_HeadOverride", ov_head_tex);
+
+        let raw = pb.build();
+        let pkg = Package::from_bytes(
+            PathBuf::from("SynthMultiMat.upk"),
+            "SynthMultiMat".to_string(),
+            &raw,
+        )
+        .expect("valid synth multi-mat pkg");
+
+        // 3-slot mesh: slot 0 = Head, slot 1 = Body (dominant), slot 2 = MissingAccessory.
+        let mat_paths = vec![
+            "Mati_SynthNpc_Head".to_string(),
+            "Mati_SynthNpc_Body".to_string(),
+            "Mati_SynthNpc_Missing".to_string(),
+        ];
+        let mesh = NativeSkeletalMesh::new(
+            SkeletalMesh::new(
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                vec![
+                    SkinSection::new(0, 0, 500),
+                    SkinSection::new(1, 1500, 3000),
+                    SkinSection::new(2, 10500, 100),
+                ],
+                mat_paths.clone(),
+            ),
+            Vec::new(),
+            mat_paths,
+            Vec::new(),
+            [0.0; 3],
+            [1.0; 3],
+        );
+
+        let mut cache = DetMap::new();
+        let per_slot = extract_material_diffuses_for_skeletal_mesh_cached(
+            &[&pkg],
+            &mesh,
+            &["Mati_SynthNpc_Body", "Mati_SynthNpc_HeadOverride"],
+            None,
+            &mut cache,
+        );
+        assert_eq!(per_slot.len(), 3);
+        let head_rgba = per_slot[0].as_ref().expect("slot 0 head override resolved");
+        let body_rgba = per_slot[1].as_ref().expect("slot 1 body resolved");
+        assert!(per_slot[2].is_none(), "missing slot 2 stays None");
+        assert_eq!(&head_rgba.2[0..4], &[60, 220, 80, 255], "head slot prefers head override");
+        assert_eq!(&body_rgba.2[0..4], &[30, 90, 210, 255], "body slot keeps body diffuse");
+        assert_ne!(head_rgba.2, body_rgba.2, "head and body slots must resolve distinct textures");
+
+        // Without head override, slot 0 falls back cleanly to its own Head material (NOT Body!).
+        let per_slot_no_head_ov = extract_material_diffuses_for_skeletal_mesh_cached(
+            &[&pkg],
+            &mesh,
+            &["Mati_SynthNpc_Body"],
+            None,
+            &mut cache,
+        );
+        assert_eq!(
+            &per_slot_no_head_ov[0].as_ref().unwrap().2[0..4],
+            &[235, 180, 140, 255],
+            "head slot must not be overwritten by body-only override"
+        );
+        assert_eq!(
+            &per_slot_no_head_ov[1].as_ref().unwrap().2[0..4],
+            &[30, 90, 210, 255]
+        );
+    }
+
+    #[test]
     fn multi_material_slot_ranking_prefers_dominant_triangle_section_and_overrides() {
         let mesh = NativeSkeletalMesh::new(
             SkeletalMesh::new(
@@ -2206,11 +2495,21 @@ mod tests {
                 .iter()
                 .map(|(role, clip)| format!("{role:?}:{}({}f)", clip.name, clip.sequence.frame_count))
                 .collect();
+            let resolved_slots = asset
+                .material_diffuses
+                .iter()
+                .filter(|d| d.is_some())
+                .count();
+            let mut distinct_hashes: DetSet<(u32, u32, usize, Vec<u8>)> = DetSet::new();
+            for slot in asset.material_diffuses.iter().flatten() {
+                let sample: Vec<u8> = slot.2.iter().take(64).copied().collect();
+                distinct_hashes.insert((slot.0, slot.1, slot.2.len(), sample));
+            }
             let min_z_i = asset.ground_offset_z_uu as i32;
             let height_i = asset.bounds_height_uu as i32;
 
             eprintln!(
-                "[STORY-A3] {:<18} | pkg={:<25} | mesh={:<45} | verts={:<5} tris={:<5} bones={:<3} | diffuse={:<22} | z_min={:<4} h={:<4} | clips={} [{}]",
+                "[STORY-A3] {:<18} | pkg={:<25} | mesh={:<45} | verts={:<5} tris={:<5} bones={:<3} | diffuse={:<22} | slots={}/{} (distinct={}) | z_min={:<4} h={:<4} | clips={} [{}]",
                 arch.display_name(),
                 asset.package_name,
                 asset.mesh_export,
@@ -2218,6 +2517,9 @@ mod tests {
                 tris,
                 bones,
                 tex_desc,
+                resolved_slots,
+                asset.material_diffuses.len(),
+                distinct_hashes.len(),
                 min_z_i,
                 height_i,
                 asset.clips.len(),
