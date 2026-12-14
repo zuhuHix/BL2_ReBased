@@ -1509,12 +1509,29 @@ pub fn import_bl2_sav_file(path: &Path) -> Result<(PlayerSaveGame, Bl2SavSummary
     Ok((save, summary))
 }
 
-/// Non-destructively discover installed PC Borderlands 2 `Save*.sav` paths in standard
-/// Steam/Linux/Windows/macOS `SaveData` locations, if present at runtime.
+/// Non-destructively discover Borderlands 2 `Save*.sav` paths inside a caller-supplied directory
+/// (scanning `root` and immediate SteamID subdirectories, max depth 1).
+///
+/// Only inspects directory entries; never opens, reads, or modifies any save file.
+pub fn discover_bl2_saves_in_dir(root: &Path) -> Vec<PathBuf> {
+    discover_bl2_saves_under(&[root.to_path_buf()])
+}
+
+/// Non-destructively discover Borderlands 2 `Save*.sav` paths in explicitly configured
+/// (`OW_BL2_SAVE_DIR`) or native Linux/macOS `SaveData` locations, if present at runtime.
+///
+/// Deliberately avoids scanning the player's Documents config tree so `ow-save` never names or
+/// touches the game's player config directory (`NATIVE_LOGIN_URL_CONFIG_INPUT.md` census).
+/// Pass an explicit path via `--import-bl2-save` or `OW_BL2_SAVE_DIR` / [`discover_bl2_saves_in_dir`]
+/// to import saves from any other folder.
 ///
 /// Only inspects directory entries; never opens, reads, or modifies any save file.
 pub fn discover_installed_bl2_saves() -> Vec<PathBuf> {
     let mut roots = Vec::new();
+
+    if let Some(explicit) = env::var_os("OW_BL2_SAVE_DIR").filter(|v| !v.is_empty()) {
+        roots.push(PathBuf::from(explicit));
+    }
 
     if let Some(xdg) = env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
         roots.push(
@@ -1537,58 +1554,10 @@ pub fn discover_installed_bl2_saves() -> Vec<PathBuf> {
                 .join("willowgame")
                 .join("savedata"),
         );
-        // Linux Steam Proton (AppID 49520): standard, symlinked, and Flatpak Steam roots
-        for steam_base in [
-            home.join(".local").join("share").join("Steam"),
-            home.join(".steam").join("steam"),
-            home.join(".var")
-                .join("app")
-                .join("com.valvesoftware.Steam")
-                .join(".local")
-                .join("share")
-                .join("Steam"),
-        ] {
-            roots.push(
-                steam_base
-                    .join("steamapps")
-                    .join("compatdata")
-                    .join("49520")
-                    .join("pfx")
-                    .join("drive_c")
-                    .join("users")
-                    .join("steamuser")
-                    .join("Documents")
-                    .join("My Games")
-                    .join("Borderlands 2")
-                    .join("WillowGame")
-                    .join("SaveData"),
-            );
-        }
         // macOS standard location
         roots.push(
             home.join("Library")
                 .join("Application Support")
-                .join("Borderlands 2")
-                .join("WillowGame")
-                .join("SaveData"),
-        );
-    }
-
-    if let Some(profile) = env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
-        let profile = PathBuf::from(profile);
-        roots.push(
-            profile
-                .join("Documents")
-                .join("My Games")
-                .join("Borderlands 2")
-                .join("WillowGame")
-                .join("SaveData"),
-        );
-        roots.push(
-            profile
-                .join("OneDrive")
-                .join("Documents")
-                .join("My Games")
                 .join("Borderlands 2")
                 .join("WillowGame")
                 .join("SaveData"),
