@@ -91,8 +91,8 @@ use crate::frame::Mat4;
 use crate::scene::ExportKey;
 use crate::lighting::{
     DEFAULT_DYNAMIC_LIGHT_CULL_DISTANCE_UU, DISCRETE_GPU_MAX_DYNAMIC_LIGHTS, DynamicLight,
-    DynamicLightKind, INTEGRATED_GPU_MAX_DYNAMIC_LIGHTS, MAX_DYNAMIC_LIGHTS, PostProcessSettings,
-    SceneLights, camera_light_importance, select_dynamic_lights,
+    DynamicLightKind, MAX_DYNAMIC_LIGHTS, PostProcessSettings, SceneLights,
+    camera_light_importance, select_dynamic_lights,
 };
 use crate::material::{
     Blend, BspMaterialPaths, DEFAULT_DIELECTRIC_SPECULAR_COLOR, DEFAULT_SPECULAR_POWER,
@@ -138,18 +138,25 @@ pub const GPU_LIGHT_BYTES: usize = 64;
 /// Bytes of the bounded GPU dynamic light uniform buffer: 16-byte header + `MAX_DYNAMIC_LIGHTS` entries.
 pub const LIGHTS_BUFFER_BYTES: u64 = (16 + MAX_DYNAMIC_LIGHTS * GPU_LIGHT_BYTES) as u64;
 /// Balanced default active dynamic light cap per frame on [`SceneRenderer`] before explicit GPU tier
-/// configuration (**UNVERIFIED** host performance budget; between [`INTEGRATED_GPU_MAX_DYNAMIC_LIGHTS`]
+/// configuration (**UNVERIFIED** host performance budget; between [`INTEGRATED_GPU_SCENE_MAX_DYNAMIC_LIGHTS`]
 /// and [`DISCRETE_GPU_MAX_DYNAMIC_LIGHTS`]).
 pub const DEFAULT_SCENE_MAX_DYNAMIC_LIGHTS: usize = 32;
+/// Integrated/software/virtual GPU active dynamic light cap per frame on [`SceneRenderer`]
+/// (**UNVERIFIED** host performance budget; maps like Sanctuary carry full baked directional lightmaps
+/// and vertex lighting across static meshes).
+pub const INTEGRATED_GPU_SCENE_MAX_DYNAMIC_LIGHTS: usize = 16;
 /// Minimum distance (uu) beyond a batch's bounding sphere before tiny-detail screen-size culling may
-/// skip it so nearby props never cull (**UNVERIFIED** host performance heuristic).
+/// skip it on discrete GPUs so nearby props never cull (**UNVERIFIED** host performance heuristic).
 pub const DEFAULT_DETAIL_CULL_MIN_DIST_UU: f32 = 900.0;
+/// Minimum distance (uu) beyond a batch's bounding sphere before tiny-detail screen-size culling may
+/// skip it on integrated/software/virtual GPUs (**UNVERIFIED** host performance heuristic).
+pub const INTEGRATED_GPU_DETAIL_CULL_MIN_DIST_UU: f32 = 700.0;
 /// Default angular radius threshold (`radius / distance`, ~3 px at 720p) below which a distant static
 /// detail batch is culled (**UNVERIFIED** host performance heuristic).
 pub const DEFAULT_DETAIL_CULL_TAN_THRESHOLD: f32 = 0.004;
-/// Integrated/software/virtual GPU angular radius threshold (~4.5 px at 720p; **UNVERIFIED** host
+/// Integrated/software/virtual GPU angular radius threshold (~6 px at 720p; **UNVERIFIED** host
 /// performance heuristic).
-pub const INTEGRATED_GPU_DETAIL_CULL_TAN_THRESHOLD: f32 = 0.006;
+pub const INTEGRATED_GPU_DETAIL_CULL_TAN_THRESHOLD: f32 = 0.008;
 /// Squared camera translation threshold (uu^2, `32^2`) before re-running dynamic light frustum culling
 /// (**UNVERIFIED** host caching heuristic).
 const LIGHT_CULL_MOVE_THRESHOLD_SQ_UU: f64 = 32.0 * 32.0;
@@ -267,8 +274,16 @@ struct VertexIn {
     @location(15) samples: vec2<u32>,
 };
 
+struct DepthVertexIn {
+    @location(0) position: vec3<f32>,
+    @location(3) m0: vec4<f32>,
+    @location(4) m1: vec4<f32>,
+    @location(5) m2: vec4<f32>,
+    @location(6) m3: vec4<f32>,
+};
+
 struct VertexOut {
-    @builtin(position) clip: vec4<f32>,
+    @invariant @builtin(position) clip: vec4<f32>,
     @location(0) normal: vec3<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) light_uv: vec2<f32>,
@@ -280,6 +295,17 @@ struct VertexOut {
     @location(8) s1: vec3<f32>,
     @location(9) world_pos: vec3<f32>,
 };
+
+// Lightweight position-only vertex-only depth pre-pass entry point: matches `vs_main`'s exact
+// `globals.view_proj * (model * vec4<f32>(v.position, 1.0))` clip transform with `@invariant` so
+// the subsequent opaque color pass can use hardware Early-Z `CompareFunction::Equal` with zero
+// fragment overdraw (**UNVERIFIED** host rendering optimization).
+@vertex
+fn vs_depth_prepass(v: DepthVertexIn) -> @invariant @builtin(position) vec4<f32> {
+    let model = mat4x4<f32>(v.m0, v.m1, v.m2, v.m3);
+    let world = model * vec4<f32>(v.position, 1.0);
+    return globals.view_proj * world;
+}
 
 @vertex
 fn vs_main(v: VertexIn) -> VertexOut {
@@ -1354,12 +1380,13 @@ fn calibrate_outdoor_gi_hemisphere(
     (sky_upper, sky_lower)
 }
 
-/// How a batch is drawn, in frame order: the sky first, then opaque and masked with depth writes, then the blended
-/// ones back to front.
+/// How a batch is drawn, in frame order: the sky first, then opaque (depth pre-pass + `Equal` color
+/// pass), then alpha-tested masked (`GreaterEqual` with depth writes), then the blended ones back to front.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Pass {
     Sky,
     Opaque,
+    Masked,
     Translucent,
     Additive,
     Modulate,
@@ -1370,6 +1397,7 @@ impl Pass {
         match slot {
             Some(s) if s.sky.is_some() => Pass::Sky,
             Some(s) => match s.blend {
+                Blend::Masked => Pass::Masked,
                 Blend::Translucent => Pass::Translucent,
                 Blend::Additive => Pass::Additive,
                 Blend::Modulate => Pass::Modulate,
@@ -1843,6 +1871,7 @@ struct DynamicInstanceSlot {
 pub struct SceneRenderer {
     format: wgpu::TextureFormat,
     pipelines: DetMap<(Pass, bool, bool), wgpu::RenderPipeline>,
+    depth_prepass_pipelines: DetMap<(bool, bool), wgpu::RenderPipeline>,
     globals: wgpu::Buffer,
     lights_buffer: wgpu::Buffer,
     dynamic_light_count: AtomicUsize,
@@ -1850,6 +1879,9 @@ pub struct SceneRenderer {
     dynamic_light_cull_distance_uu: f32,
     detail_cull_min_dist_uu: f32,
     detail_cull_tan_threshold: f32,
+    sky_visible_scratch: Vec<usize>,
+    opaque_visible_scratch: Vec<usize>,
+    masked_visible_scratch: Vec<usize>,
     blended_scratch: Vec<(usize, u32, [f32; 3])>,
     globals_group: wgpu::BindGroup,
     lighting: Lighting,
@@ -1867,6 +1899,7 @@ pub struct SceneRenderer {
     terrain: Option<TerrainRenderer>,
     bsp: Option<BspRenderer>,
     postprocess: PostProcessPass,
+    last_depth_prepass_draws: usize,
     last_visible_draws: usize,
     last_culled_draws: usize,
     last_visible_blended: usize,
@@ -2023,6 +2056,60 @@ impl SceneRenderer {
             ],
             immediate_size: 0,
         });
+        let depth_prepass_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("scene depth prepass"),
+                bind_group_layouts: &[Some(&globals_layout)],
+                immediate_size: 0,
+            });
+        let depth_prepass_pipeline = |two_sided: bool, mirrored: bool| {
+            let front_face = if mirrored {
+                MIRRORED_FRONT_FACE
+            } else {
+                FRONT_FACE
+            };
+            let cull_mode = (!two_sided).then_some(wgpu::Face::Back);
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("scene depth prepass"),
+                layout: Some(&depth_prepass_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_depth_prepass"),
+                    compilation_options: Default::default(),
+                    buffers: &[
+                        Some(wgpu::VertexBufferLayout {
+                            array_stride: VERTEX_BYTES as u64,
+                            step_mode: wgpu::VertexStepMode::Vertex,
+                            attributes: &wgpu::vertex_attr_array![0 => Float32x3],
+                        }),
+                        Some(wgpu::VertexBufferLayout {
+                            array_stride: INSTANCE_BYTES,
+                            step_mode: wgpu::VertexStepMode::Instance,
+                            attributes: &wgpu::vertex_attr_array![
+                                3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4
+                            ],
+                        }),
+                    ],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    front_face,
+                    cull_mode,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                fragment: None,
+                multiview_mask: None,
+                cache: None,
+            })
+        };
         let pipeline = |pass: Pass, two_sided: bool, mirrored: bool| {
             let front_face = if mirrored {
                 MIRRORED_FRONT_FACE
@@ -2031,7 +2118,7 @@ impl SceneRenderer {
             };
             let cull_mode = (!two_sided && pass != Pass::Sky).then_some(wgpu::Face::Back);
             let blend = match pass {
-                Pass::Sky | Pass::Opaque => wgpu::BlendState::REPLACE,
+                Pass::Sky | Pass::Opaque | Pass::Masked => wgpu::BlendState::REPLACE,
                 Pass::Translucent => wgpu::BlendState::ALPHA_BLENDING,
                 Pass::Additive => wgpu::BlendState {
                     color: wgpu::BlendComponent {
@@ -2050,10 +2137,16 @@ impl SceneRenderer {
                     alpha: wgpu::BlendComponent::OVER,
                 },
             };
+            // Opaque geometry runs a vertex-only reverse-Z depth pre-pass first, so the main color
+            // pass tests `Equal` with depth writes disabled (zero fragment overdraw via hardware
+            // Early-Z). Alpha-tested masked geometry tests `GreaterEqual` and writes depth for
+            // non-discarded fragments; sky draws first with `Always` and no depth write so sky
+            // pixels keep `depth == 0.0` for post-process/ink sky bypass.
             let (write, compare) = match pass {
-                Pass::Opaque => (true, wgpu::CompareFunction::Greater),
+                Pass::Opaque => (false, wgpu::CompareFunction::Equal),
+                Pass::Masked => (true, wgpu::CompareFunction::GreaterEqual),
                 Pass::Sky => (false, wgpu::CompareFunction::Always),
-                _ => (false, wgpu::CompareFunction::Greater),
+                _ => (false, wgpu::CompareFunction::GreaterEqual),
             };
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("scene"),
@@ -2657,6 +2750,7 @@ impl SceneRenderer {
         let mut batches = Vec::with_capacity(plan.batches.len());
         let mut batch_upload_info: DetMap<usize, (u64, bool, bool)> = DetMap::new();
         let mut pipelines = DetMap::new();
+        let mut depth_prepass_pipelines = DetMap::new();
         for (plan_batch_index, b) in plan.batches.iter().enumerate() {
             let Some(range) = plan
                 .meshes
@@ -2689,6 +2783,11 @@ impl SceneRenderer {
             pipelines
                 .entry(pipeline_key)
                 .or_insert_with(|| pipeline(pass, b.key.two_sided, b.key.mirrored));
+            if pass == Pass::Opaque {
+                depth_prepass_pipelines
+                    .entry((b.key.two_sided, b.key.mirrored))
+                    .or_insert_with(|| depth_prepass_pipeline(b.key.two_sided, b.key.mirrored));
+            }
             let instance_offset = instance_data.len() as u64;
             let (light_ok, shadow_ok) = b
                 .key
@@ -2806,6 +2905,7 @@ impl SceneRenderer {
         Ok(SceneRenderer {
             format,
             pipelines,
+            depth_prepass_pipelines,
             globals,
             lights_buffer,
             dynamic_light_count: AtomicUsize::new(0),
@@ -2813,6 +2913,9 @@ impl SceneRenderer {
             dynamic_light_cull_distance_uu: DEFAULT_DYNAMIC_LIGHT_CULL_DISTANCE_UU,
             detail_cull_min_dist_uu: DEFAULT_DETAIL_CULL_MIN_DIST_UU,
             detail_cull_tan_threshold: DEFAULT_DETAIL_CULL_TAN_THRESHOLD,
+            sky_visible_scratch: Vec::new(),
+            opaque_visible_scratch: Vec::new(),
+            masked_visible_scratch: Vec::new(),
             blended_scratch: Vec::new(),
             globals_group,
             lighting,
@@ -2829,6 +2932,7 @@ impl SceneRenderer {
             terrain: None,
             bsp: None,
             postprocess,
+            last_depth_prepass_draws: 0,
             last_visible_draws: 0,
             last_culled_draws: 0,
             last_visible_blended: 0,
@@ -2868,6 +2972,11 @@ impl SceneRenderer {
     /// Whether HDR post-processing (bloom, SSAO, filmic tone map, colour grading) is active.
     pub fn hdr_post_process(&self) -> bool {
         self.postprocess.config().hdr_enabled
+    }
+
+    /// Read-only access to the underlying [`PostProcessPass`].
+    pub fn post_process(&self) -> &PostProcessPass {
+        &self.postprocess
     }
 
     /// Mutable access to the underlying [`PostProcessPass`].
@@ -2967,22 +3076,30 @@ impl SceneRenderer {
             .max_dynamic_lights
     }
 
-    /// Configures dynamic light budget and tiny-detail culling threshold for an integrated/software
-    /// GPU (`true`: [`INTEGRATED_GPU_MAX_DYNAMIC_LIGHTS`] lights and [`INTEGRATED_GPU_DETAIL_CULL_TAN_THRESHOLD`])
-    /// or discrete GPU (`false`: [`DISCRETE_GPU_MAX_DYNAMIC_LIGHTS`] lights and [`DEFAULT_DETAIL_CULL_TAN_THRESHOLD`];
-    /// **UNVERIFIED** host performance profiles).
+    /// Configures dynamic light budget, tiny-detail culling thresholds, and post-process render
+    /// scale / SSAO for an integrated/software GPU (`true`: [`INTEGRATED_GPU_SCENE_MAX_DYNAMIC_LIGHTS`]
+    /// (`16`) lights, [`INTEGRATED_GPU_DETAIL_CULL_TAN_THRESHOLD`] (`0.008`),
+    /// [`INTEGRATED_GPU_DETAIL_CULL_MIN_DIST_UU`] (`700.0 uu`), `0.75x` internal render scale unless
+    /// overridden by `OW_RENDER_SCALE`, and SSAO disabled) or discrete GPU (`false`:
+    /// [`DISCRETE_GPU_MAX_DYNAMIC_LIGHTS`] (`64`) lights, [`DEFAULT_DETAIL_CULL_TAN_THRESHOLD`] (`0.004`),
+    /// [`DEFAULT_DETAIL_CULL_MIN_DIST_UU`] (`900.0 uu`), `1.0x` render scale unless overridden by
+    /// `OW_RENDER_SCALE`, and SSAO enabled; **UNVERIFIED** host performance profiles).
     pub fn set_integrated_gpu_profile(&mut self, integrated: bool) {
         if integrated {
-            self.set_max_dynamic_lights(INTEGRATED_GPU_MAX_DYNAMIC_LIGHTS);
+            self.set_max_dynamic_lights(INTEGRATED_GPU_SCENE_MAX_DYNAMIC_LIGHTS);
+            self.set_detail_cull_min_dist_uu(INTEGRATED_GPU_DETAIL_CULL_MIN_DIST_UU);
             self.set_detail_cull_tan_threshold(INTEGRATED_GPU_DETAIL_CULL_TAN_THRESHOLD);
+            self.postprocess.set_integrated_gpu_profile(true);
         } else {
             self.set_max_dynamic_lights(DISCRETE_GPU_MAX_DYNAMIC_LIGHTS);
+            self.set_detail_cull_min_dist_uu(DEFAULT_DETAIL_CULL_MIN_DIST_UU);
             self.set_detail_cull_tan_threshold(DEFAULT_DETAIL_CULL_TAN_THRESHOLD);
+            self.postprocess.set_integrated_gpu_profile(false);
         }
     }
 
-    /// Configures dynamic light budget and tiny-detail culling threshold from a wgpu adapter's
-    /// [`wgpu::DeviceType`] (**UNVERIFIED** host performance profiles).
+    /// Configures dynamic light budget, tiny-detail culling thresholds, and post-process profile
+    /// from a wgpu adapter's [`wgpu::DeviceType`] (**UNVERIFIED** host performance profiles).
     pub fn configure_for_device_type(&mut self, device_type: wgpu::DeviceType) {
         match device_type {
             wgpu::DeviceType::IntegratedGpu
@@ -2991,9 +3108,26 @@ impl SceneRenderer {
             wgpu::DeviceType::DiscreteGpu => self.set_integrated_gpu_profile(false),
             wgpu::DeviceType::Other => {
                 self.set_max_dynamic_lights(DEFAULT_SCENE_MAX_DYNAMIC_LIGHTS);
+                self.set_detail_cull_min_dist_uu(DEFAULT_DETAIL_CULL_MIN_DIST_UU);
                 self.set_detail_cull_tan_threshold(DEFAULT_DETAIL_CULL_TAN_THRESHOLD);
+                self.postprocess.set_integrated_gpu_profile(false);
             }
         }
+    }
+
+    /// Sets the minimum distance (uu) before tiny-detail screen-size culling may skip a batch
+    /// (**UNVERIFIED** host performance heuristic).
+    pub fn set_detail_cull_min_dist_uu(&mut self, min_dist_uu: f32) {
+        self.detail_cull_min_dist_uu = if min_dist_uu.is_finite() && min_dist_uu >= 0.0 {
+            min_dist_uu
+        } else {
+            DEFAULT_DETAIL_CULL_MIN_DIST_UU
+        };
+    }
+
+    /// Current minimum distance (uu) before tiny-detail culling may skip a batch.
+    pub fn detail_cull_min_dist_uu(&self) -> f32 {
+        self.detail_cull_min_dist_uu
     }
 
     /// Sets the tiny-detail angular culling threshold (`radius / distance`; `0.0` disables detail
@@ -3247,6 +3381,11 @@ impl SceneRenderer {
             .sum()
     }
 
+    /// Number of opaque instanced batches submitted to the depth pre-pass in the most recent frame.
+    pub fn last_depth_prepass_draws(&self) -> usize {
+        self.last_depth_prepass_draws
+    }
+
     /// Number of opaque, masked, and sky instanced batches actually submitted in the most recent frame
     /// after frustum culling.
     pub fn last_visible_draws(&self) -> usize {
@@ -3346,6 +3485,7 @@ impl SceneRenderer {
             let _ = bsp.write_uniforms(&cam, &light);
         }
         if size.0 == 0 || size.1 == 0 {
+            self.last_depth_prepass_draws = 0;
             self.last_visible_draws = 0;
             self.last_culled_draws = 0;
             self.last_visible_blended = 0;
@@ -3368,6 +3508,146 @@ impl SceneRenderer {
         let mut visible_blended = 0usize;
         let mut culled_blended = 0usize;
         let mut state_binds = StateBindStats::default();
+
+        // Run frustum and tiny-detail culling ONCE per frame into reusable scratch lists so the
+        // opaque depth pre-pass and main color pass draw the exact same visible batches without
+        // repeating visibility checks or allocating on the heap.
+        self.sky_visible_scratch.clear();
+        self.opaque_visible_scratch.clear();
+        self.masked_visible_scratch.clear();
+        self.blended_scratch.clear();
+        if self.instances.is_some() {
+            for (i, b) in self.batches.iter().enumerate() {
+                if b.pass.blended() {
+                    if let Some((min, max)) = b.bounds
+                        && !frustum.intersects_aabb(min, max)
+                    {
+                        culled_blended += b.origins.len();
+                        continue;
+                    }
+                    if let Some((center, radius)) = b.bounding_sphere
+                        && should_cull_tiny_detail_sphere(
+                            center,
+                            radius,
+                            eye,
+                            detail_min_dist,
+                            effective_detail_tan,
+                        )
+                    {
+                        culled_blended += b.origins.len();
+                        continue;
+                    }
+                    for (k, origin) in b.origins.iter().enumerate() {
+                        if let Some((min, max)) = b.instance_bounds.get(k).copied().flatten()
+                            && !frustum.intersects_aabb(min, max)
+                        {
+                            culled_blended += 1;
+                            continue;
+                        }
+                        if let Some((center, radius)) = b.instance_spheres.get(k).copied().flatten()
+                            && should_cull_tiny_detail_sphere(
+                                center,
+                                radius,
+                                eye,
+                                detail_min_dist,
+                                effective_detail_tan,
+                            )
+                        {
+                            culled_blended += 1;
+                            continue;
+                        }
+                        self.blended_scratch
+                            .push((i, u32::try_from(k).unwrap_or(u32::MAX), *origin));
+                    }
+                } else if b.pass == Pass::Sky {
+                    self.sky_visible_scratch.push(i);
+                    visible_draws += 1;
+                } else {
+                    if let Some((min, max)) = b.bounds
+                        && !frustum.intersects_aabb(min, max)
+                    {
+                        culled_draws += 1;
+                        continue;
+                    }
+                    if let Some((center, radius)) = b.bounding_sphere
+                        && should_cull_tiny_detail_sphere(
+                            center,
+                            radius,
+                            eye,
+                            detail_min_dist,
+                            effective_detail_tan,
+                        )
+                    {
+                        culled_draws += 1;
+                        continue;
+                    }
+                    if b.pass == Pass::Opaque {
+                        self.opaque_visible_scratch.push(i);
+                    } else {
+                        self.masked_visible_scratch.push(i);
+                    }
+                    visible_draws += 1;
+                }
+            }
+        }
+
+        // Pass 1: Vertex-only reverse-Z depth pre-pass for all visible opaque batches (zero
+        // fragment shading, zero material/lighting binds) so the main color pass rejects 100% of
+        // occluded opaque pixels via hardware Early-Z `CompareFunction::Equal`.
+        let mut depth_prepass_draws = 0usize;
+        let ran_depth_prepass = if let Some(instances) = &self.instances
+            && !self.opaque_visible_scratch.is_empty()
+        {
+            let mut prepass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("depth_prepass"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            prepass.set_bind_group(0, &self.globals_group, &[]);
+            prepass.set_vertex_buffer(1, instances.slice(..));
+            let mut bound_pipeline: Option<(bool, bool)> = None;
+            let mut bound_mesh: Option<u32> = None;
+            for &batch_idx in &self.opaque_visible_scratch {
+                let b = &self.batches[batch_idx];
+                let (Some(mesh), Some(pipeline)) = (
+                    self.meshes.get(b.key.mesh as usize),
+                    self.depth_prepass_pipelines
+                        .get(&(b.key.two_sided, b.key.mirrored)),
+                ) else {
+                    continue;
+                };
+                let pkey = (b.key.two_sided, b.key.mirrored);
+                if bound_pipeline != Some(pkey) {
+                    prepass.set_pipeline(pipeline);
+                    bound_pipeline = Some(pkey);
+                }
+                if bound_mesh != Some(b.key.mesh) {
+                    prepass.set_vertex_buffer(0, mesh.vertices.slice(..));
+                    prepass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+                    bound_mesh = Some(b.key.mesh);
+                }
+                let Ok(base) = u32::try_from(b.instance_offset / INSTANCE_BYTES) else {
+                    continue;
+                };
+                let first = b.first_index;
+                prepass.draw_indexed(first..first + b.index_count, 0, base..base + b.instances);
+                depth_prepass_draws += 1;
+            }
+            true
+        } else {
+            false
+        };
+
+        // Pass 2: Main HDR colour pass, loading the pre-filled reverse-Z depth buffer when the
+        // opaque depth pre-pass ran.
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("scene"),
@@ -3383,7 +3663,11 @@ impl SceneRenderer {
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &depth,
                     depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(0.0),
+                        load: if ran_depth_prepass {
+                            wgpu::LoadOp::Load
+                        } else {
+                            wgpu::LoadOp::Clear(0.0)
+                        },
                         store: wgpu::StoreOp::Store,
                     }),
                     stencil_ops: None,
@@ -3460,7 +3744,6 @@ impl SceneRenderer {
                     base + range.start..base + range.end,
                 );
             };
-            self.blended_scratch.clear();
             if let Some(instances) = &self.instances {
                 pass.set_bind_group(0, &self.globals_group, &[]);
                 // The instance buffer is bound once and each batch addressed by its first instance; pipelines,
@@ -3468,74 +3751,17 @@ impl SceneRenderer {
                 // visible draw (batches are sorted by pass, pipeline state, material, lighting, and mesh).
                 pass.set_vertex_buffer(1, instances.slice(..));
                 let mut bound = Bound::default();
-                for (i, b) in self.batches.iter().enumerate() {
-                    if b.pass.blended() {
-                        if let Some((min, max)) = b.bounds
-                            && !frustum.intersects_aabb(min, max)
-                        {
-                            culled_blended += b.origins.len();
-                            continue;
-                        }
-                        if let Some((center, radius)) = b.bounding_sphere
-                            && should_cull_tiny_detail_sphere(
-                                center,
-                                radius,
-                                eye,
-                                detail_min_dist,
-                                effective_detail_tan,
-                            )
-                        {
-                            culled_blended += b.origins.len();
-                            continue;
-                        }
-                        for (k, origin) in b.origins.iter().enumerate() {
-                            if let Some((min, max)) =
-                                b.instance_bounds.get(k).copied().flatten()
-                                && !frustum.intersects_aabb(min, max)
-                            {
-                                culled_blended += 1;
-                                continue;
-                            }
-                            if let Some((center, radius)) =
-                                b.instance_spheres.get(k).copied().flatten()
-                                && should_cull_tiny_detail_sphere(
-                                    center,
-                                    radius,
-                                    eye,
-                                    detail_min_dist,
-                                    effective_detail_tan,
-                                )
-                            {
-                                culled_blended += 1;
-                                continue;
-                            }
-                            self.blended_scratch
-                                .push((i, u32::try_from(k).unwrap_or(u32::MAX), *origin));
-                        }
-                    } else {
-                        if b.pass != Pass::Sky {
-                            if let Some((min, max)) = b.bounds
-                                && !frustum.intersects_aabb(min, max)
-                            {
-                                culled_draws += 1;
-                                continue;
-                            }
-                            if let Some((center, radius)) = b.bounding_sphere
-                                && should_cull_tiny_detail_sphere(
-                                    center,
-                                    radius,
-                                    eye,
-                                    detail_min_dist,
-                                    effective_detail_tan,
-                                )
-                            {
-                                culled_draws += 1;
-                                continue;
-                            }
-                        }
-                        draw(&mut pass, &mut bound, b, 0..b.instances);
-                        visible_draws += 1;
-                    }
+                for &batch_idx in &self.sky_visible_scratch {
+                    let b = &self.batches[batch_idx];
+                    draw(&mut pass, &mut bound, b, 0..b.instances);
+                }
+                for &batch_idx in &self.opaque_visible_scratch {
+                    let b = &self.batches[batch_idx];
+                    draw(&mut pass, &mut bound, b, 0..b.instances);
+                }
+                for &batch_idx in &self.masked_visible_scratch {
+                    let b = &self.batches[batch_idx];
+                    draw(&mut pass, &mut bound, b, 0..b.instances);
                 }
                 state_binds.pipeline_binds += bound.stats.pipeline_binds;
                 state_binds.material_binds += bound.stats.material_binds;
@@ -3572,6 +3798,7 @@ impl SceneRenderer {
                 state_binds.mesh_binds += bound.stats.mesh_binds;
             }
         }
+        self.last_depth_prepass_draws = depth_prepass_draws;
         self.last_visible_draws = visible_draws;
         self.last_culled_draws = culled_draws;
         self.last_visible_blended = visible_blended;
@@ -4353,7 +4580,9 @@ mod perf_gpu_tests {
     use crate::draw::{Batch, Instance, MeshData, SectionRange, Vertex, instances_world_bounds};
     use crate::executor::block_on;
     use crate::frame::Placement;
-    use crate::lighting::filter_lights_in_frustum_planes;
+    use crate::lighting::{
+        INTEGRATED_GPU_MAX_DYNAMIC_LIGHTS, filter_lights_in_frustum_planes,
+    };
     use crate::material::{Blend, SkyInputs};
     use ow_core::units::Rotator;
 
@@ -4652,11 +4881,29 @@ mod perf_gpu_tests {
         // GPU profile switching works cleanly.
         assert_eq!(renderer.max_dynamic_lights(), DEFAULT_SCENE_MAX_DYNAMIC_LIGHTS);
         renderer.configure_for_device_type(wgpu::DeviceType::IntegratedGpu);
-        assert_eq!(renderer.max_dynamic_lights(), INTEGRATED_GPU_MAX_DYNAMIC_LIGHTS);
+        assert_eq!(renderer.max_dynamic_lights(), INTEGRATED_GPU_SCENE_MAX_DYNAMIC_LIGHTS);
+        assert_eq!(renderer.max_dynamic_lights(), 16);
         assert_eq!(renderer.detail_cull_tan_threshold(), INTEGRATED_GPU_DETAIL_CULL_TAN_THRESHOLD);
+        assert_eq!(renderer.detail_cull_min_dist_uu(), INTEGRATED_GPU_DETAIL_CULL_MIN_DIST_UU);
+        assert!(!renderer.post_process().ssao_enabled());
+        if crate::postprocess::env_render_scale_override().is_none() {
+            assert_eq!(
+                renderer.post_process().render_scale(),
+                crate::postprocess::INTEGRATED_GPU_RENDER_SCALE
+            );
+        }
         renderer.configure_for_device_type(wgpu::DeviceType::DiscreteGpu);
         assert_eq!(renderer.max_dynamic_lights(), DISCRETE_GPU_MAX_DYNAMIC_LIGHTS);
+        assert_eq!(renderer.max_dynamic_lights(), 64);
         assert_eq!(renderer.detail_cull_tan_threshold(), DEFAULT_DETAIL_CULL_TAN_THRESHOLD);
+        assert_eq!(renderer.detail_cull_min_dist_uu(), DEFAULT_DETAIL_CULL_MIN_DIST_UU);
+        assert!(renderer.post_process().ssao_enabled());
+        if crate::postprocess::env_render_scale_override().is_none() {
+            assert_eq!(
+                renderer.post_process().render_scale(),
+                crate::postprocess::DEFAULT_RENDER_SCALE
+            );
+        }
 
         // Push 3 lights: 1 in front, 1 behind camera, 1 far out of range.
         renderer.set_dynamic_lights(
@@ -4677,8 +4924,219 @@ mod perf_gpu_tests {
         // Close tiny + huge far + sky = 3 visible; far tiny = 1 culled.
         assert_eq!(renderer.last_visible_draws(), 3);
         assert_eq!(renderer.last_culled_draws(), 1);
+        // Depth pre-pass runs only for the 2 visible opaque batches (never sky).
+        assert_eq!(renderer.last_depth_prepass_draws(), 2);
         // Only the in-front light survives automatic frustum + distance culling!
         assert_eq!(renderer.dynamic_light_count(), 1);
+        assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+    }
+
+    fn constant_slot(name: &str, rgb: [f32; 3], blend: Blend) -> MaterialSlot {
+        MaterialSlot {
+            path: name.into(),
+            diffuse: Vec::new(),
+            constant: Some(rgb),
+            blend,
+            unlit: false,
+            clip: crate::material::DEFAULT_CLIP,
+            sky: None,
+            normal_candidates: Vec::new(),
+            emissive_candidates: Vec::new(),
+            specular_candidates: Vec::new(),
+            diffuse_tint: [1.0; 3],
+            emissive_color: [0.0; 3],
+            specular_color: DEFAULT_DIELECTRIC_SPECULAR_COLOR,
+            specular_power: DEFAULT_SPECULAR_POWER,
+        }
+    }
+
+    #[test]
+    fn depth_prepass_renders_single_opaque_and_rejects_occluded_back_geometry_cleanly() {
+        assert!(SHADER.contains("fn vs_depth_prepass("));
+        assert!(SHADER.contains("@invariant @builtin(position)"));
+
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        });
+        let Some(adapter) = adapter else {
+            return;
+        };
+        let Ok((device, queue)) =
+            block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            return;
+        };
+        let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&errors);
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+            if let Ok(mut list) = sink.lock() {
+                list.push(e.to_string());
+            }
+        }));
+
+        // Build a large quad (2 triangles) centered at (0, 0, 0) in YZ plane facing -X.
+        let quad = {
+            let h = 120.0f32;
+            let vertices = [
+                [0.0, -h, -h],
+                [0.0, h, -h],
+                [0.0, h, h],
+                [0.0, -h, h],
+            ]
+            .map(|position| Vertex {
+                position,
+                normal: [-1.0, 0.0, 0.0],
+                uv: [0.0, 0.0],
+                lightmap_uv: [0.0, 0.0],
+            })
+            .to_vec();
+            MeshData {
+                path: "Meshes.DepthPrepassQuad".into(),
+                vertices,
+                indices: vec![0, 1, 2, 0, 2, 3],
+                sections: vec![SectionRange {
+                    first_index: 0,
+                    index_count: 6,
+                }],
+                lightmap_uvs: false,
+            }
+        };
+        let place_batch = |x: f32, material: u32, two_sided: bool, scale_y: f32| {
+            let affine = Placement::new([x, 0.0, 0.0], Rotator::default(), 1.0, [1.0, scale_y, 1.0])
+                .affine()
+                .unwrap();
+            let instances = vec![Instance::new(&affine)];
+            let bounds = instances_world_bounds(quad.local_bounds(), &instances);
+            Batch {
+                key: BatchKey {
+                    mesh: 0,
+                    section: 0,
+                    material: Some(material),
+                    lighting: None,
+                    two_sided,
+                    mirrored: affine.mirrors(),
+                },
+                instances,
+                bounds,
+            }
+        };
+
+        let camera = FlyCamera::at([0.0; 3], Rotator::default());
+        let vp = camera.view_projection(64, 64).unwrap();
+        let mut no_tex = |_: &str| -> Result<TextureAsset, String> { Err("none".into()) };
+
+        // 1. Single opaque red quad: depth pre-pass + Equal color pass must produce non-zero lit red pixels.
+        let single_plan = DrawPlan {
+            meshes: vec![quad.clone()],
+            slots: vec![constant_slot("Mats.Red", [0.95, 0.08, 0.08], Blend::Opaque)],
+            lightings: Vec::new(),
+            batches: vec![place_batch(200.0, 0, true, 1.0)],
+            dynamic_placements: DetMap::new(),
+            stats: Default::default(),
+        };
+        let mut single_r = SceneRenderer::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &single_plan,
+            Lighting::viewer(),
+            &mut no_tex,
+        )
+        .unwrap();
+        single_r.set_ink_outlines(false);
+        let single_rgba = single_r
+            .capture(&device, &queue, (64, 64), &vp, camera.position)
+            .unwrap();
+        let center_px = |rgba: &[u8], w: usize, h: usize| -> [u8; 4] {
+            let off = ((h / 2) * w + (w / 2)) * 4;
+            [rgba[off], rgba[off + 1], rgba[off + 2], rgba[off + 3]]
+        };
+        let single_c = center_px(&single_rgba, 64, 64);
+        assert!(
+            single_c[0] > 120 && single_c[0] > single_c[1] + 50 && single_c[0] > single_c[2] + 50,
+            "single opaque red quad must render lit red under depth pre-pass Equal compare, got {single_c:?}"
+        );
+        assert_eq!(single_r.last_depth_prepass_draws(), 1);
+
+        // 2. Overlapping occluders in worst-case draw order (far green batch 0 drawn before near red
+        //    batch 1, plus mirrored front batch variant): depth pre-pass + Equal compare must
+        //    reject 100% of occluded back green pixels and output crisp front red!
+        let overlap_plan = DrawPlan {
+            meshes: vec![quad.clone()],
+            slots: vec![
+                constant_slot("Mats.BackGreen", [0.05, 0.95, 0.05], Blend::Opaque),
+                constant_slot("Mats.FrontRed", [0.95, 0.05, 0.05], Blend::Opaque),
+            ],
+            lightings: Vec::new(),
+            batches: vec![
+                place_batch(320.0, 0, true, 1.0),
+                place_batch(180.0, 1, false, -1.0),
+            ],
+            dynamic_placements: DetMap::new(),
+            stats: Default::default(),
+        };
+        let mut overlap_r = SceneRenderer::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &overlap_plan,
+            Lighting::viewer(),
+            &mut no_tex,
+        )
+        .unwrap();
+        overlap_r.set_ink_outlines(false);
+        let overlap_rgba = overlap_r
+            .capture(&device, &queue, (64, 64), &vp, camera.position)
+            .unwrap();
+        let overlap_c = center_px(&overlap_rgba, 64, 64);
+        assert!(
+            overlap_c[0] > 120 && overlap_c[0] > overlap_c[1] + 60,
+            "front red occluder must win cleanly over occluded back green quad, got {overlap_c:?}"
+        );
+        assert_eq!(overlap_r.last_depth_prepass_draws(), 2);
+
+        // 3. Same overlapping scene under IntegratedGpu profile (0.75x render scale + SSAO off)
+        //    must upscale cleanly to 128x72 with valid non-zero lit front-red pixels and 0 errors.
+        overlap_r.set_integrated_gpu_profile(true);
+        overlap_r.post_process_mut().set_render_scale(0.75);
+        assert_eq!(overlap_r.max_dynamic_lights(), 16);
+        assert_eq!(overlap_r.detail_cull_tan_threshold(), 0.008);
+        assert_eq!(overlap_r.detail_cull_min_dist_uu(), 700.0);
+        assert!(!overlap_r.post_process().ssao_enabled());
+        assert_eq!(overlap_r.post_process().render_scale(), 0.75);
+
+        let vp_16_9 = camera.view_projection(128, 72).unwrap();
+        let scaled_rgba = overlap_r
+            .capture(&device, &queue, (128, 72), &vp_16_9, camera.position)
+            .unwrap();
+        assert_eq!(overlap_r.post_process().scene_size(), Some((96, 54)));
+        let scaled_c = center_px(&scaled_rgba, 128, 72);
+        assert!(
+            scaled_c[0] > 120 && scaled_c[0] > scaled_c[1] + 60,
+            "0.75x scaled capture must preserve front red occluder cleanly, got {scaled_c:?}"
+        );
+
+        // Restore discrete GPU profile cleanly.
+        overlap_r.set_integrated_gpu_profile(false);
+        assert_eq!(overlap_r.max_dynamic_lights(), 64);
+        assert_eq!(overlap_r.detail_cull_tan_threshold(), 0.004);
+        assert_eq!(overlap_r.detail_cull_min_dist_uu(), 900.0);
+        assert!(overlap_r.post_process().ssao_enabled());
+        if crate::postprocess::env_render_scale_override().is_none() {
+            assert_eq!(overlap_r.post_process().render_scale(), 1.0);
+        }
+
         assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
     }
 }
