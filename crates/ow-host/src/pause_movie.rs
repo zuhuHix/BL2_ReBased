@@ -1408,25 +1408,32 @@ pub fn format_front_end_header_html(page: FrontEndPage) -> String {
 /// Lane UI-PARITY-B; `UNVERIFIED` live).
 pub fn normalize_class_icon_url(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
-        return trimmed.to_string();
+    if trimmed.is_empty() {
+        return String::new();
     }
-    let slashed = trimmed.replace('\\', "/");
-    let lower = slashed.to_ascii_lowercase();
-    if lower.starts_with("../") {
-        return lower;
+    if trimmed.eq_ignore_ascii_case("default") {
+        return "default".to_string();
     }
-    let stripped = lower
-        .strip_prefix("/ package/")
-        .or_else(|| lower.strip_prefix("package/"))
-        .or_else(|| lower.strip_prefix('/'))
-        .or_else(|| lower.strip_prefix("./"))
-        .unwrap_or(&lower);
-    if stripped.ends_with(".swf") {
-        format!("../{stripped}")
+    if trimmed.contains(':')
+        || trimmed.contains('\0')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+    {
+        return String::new();
+    }
+    const BASE_MOVIE: &str = "UI_FrontEnd_TitleMenusClik/TitleMenusClik.swf";
+    let resolved = if trimmed.starts_with("../") || trimmed.starts_with("..\\") {
+        crate::ui::resolve_virtual_asset_path(BASE_MOVIE, trimmed)
     } else {
-        format!("../{stripped}.swf")
+        crate::ui::normalize_virtual_asset_key(trimmed)
+    };
+    let Ok(mut key) = resolved else {
+        return String::new();
+    };
+    if !key.ends_with(".swf") {
+        key.push_str(".swf");
     }
+    crate::ui::VirtualAssetTable::relative_url_from(BASE_MOVIE, &key)
 }
 
 /// Infers a Vault Hunter `PlayerInfoClip` class-icon SWF URL from a player/character display label
@@ -5471,14 +5478,23 @@ mod tests {
             .map(PathBuf::from)
             .filter(|p| p.is_dir())
             .or_else(|| {
-                [
+                let mut candidates = vec![
                     PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2"),
                     PathBuf::from(r"D:\SteamLibrary\steamapps\common\Borderlands 2"),
-                ]
-                .into_iter()
-                .find(|p| p.is_dir())
-            })
-            .expect("Borderlands 2 install not found (set OPENWILLOW_BL2)");
+                ];
+                if let Some(home) = std::env::var_os("HOME") {
+                    let h = PathBuf::from(home);
+                    candidates.push(h.join(".steam/debian-installation/steamapps/common/Borderlands 2"));
+                    candidates.push(h.join(".local/share/Steam/steamapps/common/Borderlands 2"));
+                }
+                candidates.into_iter().find(|p| p.is_dir())
+            });
+        let Some(game_root) = game_root else {
+            eprintln!(
+                "skipping real_install_front_end_focus_highlight_moves_and_split_composition_keeps_tooltips_flat: Borderlands 2 install not found (set OPENWILLOW_BL2)"
+            );
+            return;
+        };
         let bundle = ow_assets::swf_movie::prepare_pause_menu_swf_bundle(&game_root)
             .expect("prepare_pause_menu_swf_bundle");
         let rewritten = crate::ui::rewrite_swf_stage_rect(
@@ -6166,11 +6182,38 @@ mod tests {
             "../ui_charactericons/soldiericon.swf"
         );
         assert_eq!(
+            normalize_class_icon_url("/package/UI_CharacterIcons/SirenIcon"),
+            "../ui_charactericons/sirenicon.swf"
+        );
+        assert_eq!(
+            normalize_class_icon_url("../UI_CharacterIcons/SirenIcon"),
+            "../ui_charactericons/sirenicon.swf"
+        );
+        assert_eq!(
             normalize_class_icon_url("../ui_lilac_charactericons/psychoicon.swf"),
             "../ui_lilac_charactericons/psychoicon.swf"
         );
         assert_eq!(normalize_class_icon_url("default"), "default");
+        assert_eq!(normalize_class_icon_url("DEFAULT"), "default");
         assert_eq!(normalize_class_icon_url(""), "");
+        // Traversal, URL scheme, drive prefix, and NUL inputs must be rejected cleanly.
+        for bad in [
+            "../../secret.swf",
+            "../foo/../../secret.swf",
+            "UI_CharacterIcons/../../secret.swf",
+            "/ package/../../secret",
+            "file:///C:/foo.swf",
+            "file:///etc/passwd",
+            "http://example.invalid/icon.swf",
+            r"C:\foo\icon.swf",
+            "UI_CharacterIcons/SirenIcon\0.swf",
+        ] {
+            assert_eq!(
+                normalize_class_icon_url(bad),
+                "",
+                "malicious/invalid class icon URL {bad:?} must be rejected"
+            );
+        }
 
         // 3. PauseMenuState::bl2_default sets SirenIcon and synthetic driver passes classIcon on both
         //    Front-End Main (3 invites), SelectCharacter (all 6 classes), and Pause (3 invites).
