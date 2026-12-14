@@ -2588,7 +2588,8 @@ fn init_chapter2_southern_shelf(
         save.mark_story_flag(FLAG_SOUTHERN_SHELF_EXIT_UNLOCKED);
     }
 
-    // Friendly Sir Hammerlock & Claptrap at Liar's Berg cleanly ahead of spawn.
+    // Friendly Sir Hammerlock & Claptrap at Liar's Berg cleanly ahead-left of spawn, clear of
+    // the right-hand weapon viewmodel (`UNVERIFIED` host stand-in).
     actors.push(ManagedStoryActor::friendly(
         "sir_hammerlock",
         StoryActorArchetype::SirHammerlock,
@@ -2599,7 +2600,7 @@ fn init_chapter2_southern_shelf(
     actors.push(ManagedStoryActor::friendly(
         "claptrap",
         StoryActorArchetype::Claptrap,
-        anchor_yaw(origin, spawn_yaw_rad, [290.0, 110.0, 0.0]),
+        anchor_yaw(origin, spawn_yaw_rad, [280.0, -25.0, 0.0]),
         face_player_yaw,
         3u32,
     ));
@@ -2868,7 +2869,7 @@ fn init_sanctuary_hub(
     actors.push(ManagedStoryActor::friendly(
         "claptrap",
         StoryActorArchetype::Claptrap,
-        anchor_yaw(origin, spawn_yaw_rad, [620.0, 220.0, 0.0]),
+        anchor_yaw(origin, spawn_yaw_rad, [440.0, 15.0, 0.0]),
         face_player_yaw,
         8u32,
     ));
@@ -4137,21 +4138,55 @@ mod tests {
             yaw + std::f32::consts::PI
         );
 
-        // Verify Sanctuary_P hub places Scooter & Claptrap outside frame-1 interaction range
-        // so no `[E] Talk to Claptrap` prompt covers the crosshair on frame 1.
+        // Verify Sanctuary_P hub places Claptrap cleanly in the open plaza (`[440, +15]`)
+        // between Sir Hammerlock (`[480, -80]`) and Marcus (`[360, +160]`) outside frame-1
+        // interaction range (`440.3 uu > STORY_INTERACT_RANGE_UU = 350 uu`) so no immediate
+        // `[E]` prompt covers the crosshair on frame 1.
+        let sanc_yaw = -1.2f32;
         let mut sanc = EarlyCampaignController::for_map_with_yaw(
             "Sanctuary_P",
             origin,
-            -1.2,
+            sanc_yaw,
             CampaignSaveState::default(),
             LevelTravelPortalSet::empty(),
         );
+        let sanc_ct = sanc
+            .actors
+            .iter()
+            .find(|a| a.id == "claptrap")
+            .expect("Claptrap spawned on Sanctuary_P");
+        let (s_sy, s_cy) = (sin_f64(f64::from(sanc_yaw)), cos_f64(f64::from(sanc_yaw)));
+        let s_dx = f64::from(sanc_ct.feet_pos_uu[0] - origin[0]);
+        let s_dy = f64::from(sanc_ct.feet_pos_uu[1] - origin[1]);
+        assert!((s_dx * s_cy + s_dy * s_sy - 440.0).abs() < 1e-2);
+        assert!((-s_dx * s_sy + s_dy * s_cy - 15.0).abs() < 1e-2);
         let mut doors = DoorsState::empty();
-        let sanc_f1 = sanc.step(0.016, origin, -1.2, &mut doors);
+        let sanc_f1 = sanc.step(0.016, origin, sanc_yaw, &mut doors);
         assert!(
             sanc_f1.interact_prompt.is_none(),
             "frame-1 Sanctuary_P spawn must not show an immediate [E] prompt, got {:?}",
             sanc_f1.interact_prompt
         );
+
+        // Verify SouthernShelf_P places Claptrap at `[280, -25]` right beside Sir Hammerlock
+        // (`[340, -90]`) and clear of the right-hand weapon viewmodel.
+        let shelf_yaw = -2.377f32;
+        let shelf = EarlyCampaignController::for_map_with_yaw(
+            "SouthernShelf_P",
+            origin,
+            shelf_yaw,
+            CampaignSaveState::default(),
+            LevelTravelPortalSet::empty(),
+        );
+        let shelf_ct = shelf
+            .actors
+            .iter()
+            .find(|a| a.id == "claptrap")
+            .expect("Claptrap spawned on SouthernShelf_P");
+        let (sh_sy, sh_cy) = (sin_f64(f64::from(shelf_yaw)), cos_f64(f64::from(shelf_yaw)));
+        let sh_dx = f64::from(shelf_ct.feet_pos_uu[0] - origin[0]);
+        let sh_dy = f64::from(shelf_ct.feet_pos_uu[1] - origin[1]);
+        assert!((sh_dx * sh_cy + sh_dy * sh_sy - 280.0).abs() < 1e-2);
+        assert!((-sh_dx * sh_sy + sh_dy * sh_cy - (-25.0)).abs() < 1e-2);
     }
 }
