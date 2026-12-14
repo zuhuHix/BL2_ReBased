@@ -348,11 +348,11 @@ struct ResolveParams {
     bloom_tint_exp: vec4<f32>,
     // x = tonemapper_scale, y = desaturation, z = sky_exposure_gain, w = unused
     grade_params: vec4<f32>,
-    // xyz = Scene_Shadows, w = unused
+    // xyz = Scene_Shadows, w = Scene_Colorize.r (clamped 0.5..1.5, identity 1.0)
     shadows: vec4<f32>,
-    // xyz = Scene_MidTones, w = unused
+    // xyz = Scene_MidTones, w = Scene_Colorize.g (clamped 0.5..1.5, identity 1.0)
     mid_tones: vec4<f32>,
-    // xyz = Scene_HighLights, w = unused
+    // xyz = Scene_HighLights, w = Scene_Colorize.b (clamped 0.5..1.5, identity 1.0)
     high_lights: vec4<f32>,
     // x = inv_fx, y = inv_fy, z = normal_weight, w = detail_weight (from crate::ink::InkParams)
     ink_proj_weights: vec4<f32>,
@@ -910,6 +910,9 @@ fn fs_resolve(in: VsOut) -> @location(0) vec4<f32> {
         } else {
             rgb = apply_procedural_grade(rgb);
         }
+        // Apply decoded Scene_Colorize tint multiplier (sanitized to [0.5..1.5], exact identity at [1, 1, 1]; UNVERIFIED).
+        let colorize = clamp(vec3<f32>(pp.shadows.w, pp.mid_tones.w, pp.high_lights.w), vec3<f32>(0.5), vec3<f32>(1.5));
+        rgb = clamp(rgb * colorize, vec3<f32>(0.0), vec3<f32>(1.0));
     }
 
     var ink_alpha = compute_bl2_ink_alpha(
@@ -1444,9 +1447,9 @@ pub fn eval_tonemap_and_grade_rgb(linear_rgb: [f32; 3], config: &PostProcessConf
         }
     }
     [
-        pow_f32(graded_srgb[0].clamp(0.0, 1.0), 2.2),
-        pow_f32(graded_srgb[1].clamp(0.0, 1.0), 2.2),
-        pow_f32(graded_srgb[2].clamp(0.0, 1.0), 2.2),
+        (pow_f32(graded_srgb[0].clamp(0.0, 1.0), 2.2) * s.colorize[0]).clamp(0.0, 1.0),
+        (pow_f32(graded_srgb[1].clamp(0.0, 1.0), 2.2) * s.colorize[1]).clamp(0.0, 1.0),
+        (pow_f32(graded_srgb[2].clamp(0.0, 1.0), 2.2) * s.colorize[2]).clamp(0.0, 1.0),
     ]
 }
 
@@ -1551,9 +1554,9 @@ pub fn pack_resolve_params_with_ink(
         flags: [hdr_flag, lut_flag, ssao, bloom_scale],
         bloom_tint_exp: [s.bloom_tint[0], s.bloom_tint[1], s.bloom_tint[2], hdr_exp],
         grade_params: [tm_scale, s.desaturation, sky_exp, 0.0],
-        shadows: [s.shadows[0], s.shadows[1], s.shadows[2], 0.0],
-        mid_tones: [s.mid_tones[0], s.mid_tones[1], s.mid_tones[2], 0.0],
-        high_lights: [s.high_lights[0], s.high_lights[1], s.high_lights[2], 0.0],
+        shadows: [s.shadows[0], s.shadows[1], s.shadows[2], s.colorize[0]],
+        mid_tones: [s.mid_tones[0], s.mid_tones[1], s.mid_tones[2], s.colorize[1]],
+        high_lights: [s.high_lights[0], s.high_lights[1], s.high_lights[2], s.colorize[2]],
         ink_proj_weights: [ink.inv_fx, ink.inv_fy, ink.normal_weight, ink.detail_weight],
         backdrop_flags: [bd_enabled, bd_glass_alpha, bd_inspect, bd.glass_opacity],
         backdrop_grade: [bd.world_gain, bd.desaturation, bd.vignette_strength, bd.blur_strength],

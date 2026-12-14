@@ -23,15 +23,18 @@ use ow_core::num::{cos_f64, sin_f64};
 use wgpu::util::DeviceExt;
 
 use crate::frame::Mat4;
-use crate::render::{CLEAR, DEPTH_FORMAT, FRONT_FACE, Lighting, capture_order, supports_scene_target};
+use crate::render::{
+    CLEAR, DEFAULT_RIM_COLOR_BLEND, DEPTH_FORMAT, FRONT_FACE, FogParams, Lighting, capture_order,
+    sanitize_rim_color, supports_scene_target,
+};
 
 /// Bytes per packed GPU terrain vertex:
 /// `position: vec3<f32>` (12) + `normal: vec3<f32>` (12) + `uv: vec2<f32>` (8)
 /// + `layer_weights: vec4<f32>` (16) + `layer_indices: vec4<u32>` (16) = 64 bytes.
 pub const TERRAIN_VERTEX_BYTES: usize = 64;
 
-/// Bytes of the per-frame terrain uniform buffer (`view_proj` + 7 `vec4<f32>` rows = 176 bytes).
-pub const TERRAIN_FRAME_UNIFORM_BYTES: usize = 176;
+/// Bytes of the per-frame terrain uniform buffer (`view_proj` + 8 `vec4<f32>` rows = 192 bytes).
+pub const TERRAIN_FRAME_UNIFORM_BYTES: usize = 192;
 
 /// Bytes of the per-mesh layer UV parameter uniform buffer (8 `vec4<f32>` rows = 128 bytes).
 pub const TERRAIN_LAYER_PARAMS_BYTES: usize = 128;
@@ -62,6 +65,8 @@ struct FrameUniforms {
     fog_color: vec4<f32>,
     // x = fog_height_falloff (1/uu), y = fog_inscatter_strength, z = unused, w = unused
     fog_height_params: vec4<f32>,
+    // xyz = cooked PostProcessSettings.RimShader_Color linear RGB, w = blend weight (0.0 disables; UNVERIFIED)
+    rim_color: vec4<f32>,
 };
 
 struct LayerParams {
@@ -251,9 +256,15 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let up_weight = clamp(unit_n.z * 0.5 + 0.5, 0.0, 1.0);
     let lit_luma = max(dot(sky_term + sun_term, vec3<f32>(0.299, 0.587, 0.114)), 0.0);
     let ambient_gate = clamp(lit_luma * 2.0, 0.0, 1.0);
-    let rim_term = (frame.sky_upper_fog_max.rgb * (up_weight * 0.45)
+    var rim_base = (frame.sky_upper_fog_max.rgb * (up_weight * 0.45)
         + frame.sun_color_fog_end.rgb * (sun_rim_weight * 0.55))
-        * (rim_pow * 0.14 * ambient_gate * exposure);
+        * exposure;
+    if (frame.rim_color.w > 0.0) {
+        let rim_w = clamp(frame.rim_color.w, 0.0, 1.0);
+        let rim_tint = frame.rim_color.rgb * (0.45 + 0.55 * up_weight);
+        rim_base = mix(rim_base, rim_tint, rim_w);
+    }
+    let rim_term = rim_base * (rim_pow * 0.14 * ambient_gate);
     var lit = albedo * (sky_term + sun_term) * exposure + spec_term * exposure + rim_term;
 
     let fog_start = frame.sun_dir_fog_start.w;
@@ -387,6 +398,8 @@ pub struct TerrainLightingUniform {
     pub fog_density: f32,
     /// Warm directional sun inscattering weight in `0.0..=1.0`.
     pub fog_inscatter_strength: f32,
+    /// Optional cooked `PostProcessSettings.RimShader_Color` linear RGB tint (**UNVERIFIED**).
+    pub rim_color: Option<[f32; 3]>,
 }
 
 impl TerrainLightingUniform {
@@ -406,12 +419,31 @@ impl TerrainLightingUniform {
             fog_height_falloff: 0.0,
             fog_density: 0.0,
             fog_inscatter_strength: 0.0,
+            rim_color: lighting.rim_color(),
         }
     }
 
     /// Stage-2 viewer defaults (`Lighting::viewer()`), fog disabled.
     pub fn viewer() -> Self {
         Self::from_lighting(&Lighting::viewer())
+    }
+
+    /// Applies shared [`FogParams`] verbatim so terrain matches static meshes and BSP (**UNVERIFIED**).
+    pub fn with_fog_params(self, fog: &FogParams) -> Self {
+        let fog = fog.sanitized();
+        self.with_fog(fog.color, fog.start, fog.end, fog.max_opacity)
+            .with_height_fog(
+                fog.height,
+                fog.height_falloff,
+                fog.density,
+                fog.inscatter_strength,
+            )
+    }
+
+    /// Attaches an optional cooked `PostProcessSettings.RimShader_Color` tint (**UNVERIFIED**).
+    pub fn with_rim_color(mut self, rim_color: Option<[f32; 3]>) -> Self {
+        self.rim_color = rim_color;
+        self
     }
 
     /// Enables linear distance fog on top of this lighting preset.
@@ -531,6 +563,9 @@ pub fn pack_frame_uniforms(
         || !lighting.fog_height_falloff.is_finite()
         || !lighting.fog_density.is_finite()
         || !lighting.fog_inscatter_strength.is_finite()
+        || lighting
+            .rim_color
+            .is_some_and(|c| !c.iter().all(|v| v.is_finite()))
     {
         return Err(TerrainDrawError::NonFiniteData("frame uniform"));
     }
@@ -579,6 +614,21 @@ pub fn pack_frame_uniforms(
     push(lighting.fog_inscatter_strength.clamp(0.0, 1.0));
     push(0.0);
     push(0.0);
+
+    match lighting.rim_color.and_then(sanitize_rim_color) {
+        Some(c) => {
+            push(c[0]);
+            push(c[1]);
+            push(c[2]);
+            push(DEFAULT_RIM_COLOR_BLEND);
+        }
+        None => {
+            push(0.0);
+            push(0.0);
+            push(0.0);
+            push(0.0);
+        }
+    }
 
     debug_assert_eq!(pos, TERRAIN_FRAME_UNIFORM_BYTES);
     Ok(out)

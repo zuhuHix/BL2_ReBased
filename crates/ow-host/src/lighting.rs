@@ -23,7 +23,8 @@
 //!   prefix 4, each component loaded at prefix 8 through the store so CDO defaults apply, transform from
 //!   `CachedParentToWorld` or the 64-byte collection tail matrix) and standalone `Engine.PointLightComponent` /
 //!   `Engine.SpotLightComponent` actors under `TheWorld.PersistentLevel.`;
-//! - height fog comes from `Engine.HeightFogComponent` under `TheWorld.PersistentLevel.` (prefix 8).
+//! - height fog comes from `Engine.HeightFogComponent` or `Engine.ExponentialHeightFogComponent` under
+//!   `TheWorld.PersistentLevel.` (prefix 8).
 //!
 //! A light's direction is its actor's forward axis ([`crate::frame::rotator_forward`]): UE3 lights shine along it, so
 //! the direction toward the light is its negative. `FColor` bytes become linear colour as UE3's `FLinearColor` does it,
@@ -767,20 +768,45 @@ pub fn merge_frame_dynamic_lights(
     out
 }
 
-/// Decoded `Engine.HeightFogComponent` parameters (UNVERIFIED host fog approximation).
+/// Decoded `Engine.HeightFogComponent` or `Engine.ExponentialHeightFogComponent` parameters
+/// (UNVERIFIED host fog approximation).
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct HeightFog {
     pub path: String,
     pub level: String,
-    /// World Z reference height in UE3 uu (`HeightFogComponent.Height`).
+    /// World Z reference height in UE3 uu (`HeightFogComponent.Height` or `ExponentialHeightFogComponent.FogHeight`).
     pub height: f32,
-    /// Linear RGB fog light colour.
+    /// Linear RGB fog light colour (`LightColor`, or `LightInscatteringColor` / `OppositeLightColor`).
     pub color: [f32; 3],
     pub brightness: f32,
     pub density: f32,
     pub start_distance: f32,
     pub extinction_distance: f32,
+    /// `false` for `Engine.HeightFogComponent`, `true` for `Engine.ExponentialHeightFogComponent`.
+    pub is_exponential: bool,
+    /// Optional vertical falloff (`ExponentialHeightFogComponent.FogHeightFalloff`).
+    pub height_falloff: Option<f32>,
+    /// Optional maximum opacity (`ExponentialHeightFogComponent.FogMaxOpacity`).
+    pub max_opacity: Option<f32>,
+}
+
+impl Default for HeightFog {
+    fn default() -> Self {
+        Self {
+            path: String::new(),
+            level: String::new(),
+            height: 0.0,
+            color: [0.5, 0.6, 0.75],
+            brightness: 1.0,
+            density: 0.0,
+            start_distance: 0.0,
+            extinction_distance: 100_000.0,
+            is_exponential: false,
+            height_falloff: None,
+            max_opacity: None,
+        }
+    }
 }
 
 /// Decoded `WorldInfo.DefaultPostProcessSettings` or `PostProcessVolume.Settings` parameters
@@ -812,6 +838,12 @@ pub struct PostProcessSettings {
     pub mid_tones: [f32; 3],
     /// Highlight gain (`Scene_HighLights`, default `[1.0, 1.0, 1.0]`).
     pub high_lights: [f32; 3],
+    /// Multiplicative colour-grade tint (`Scene_Colorize`, default `[1.0, 1.0, 1.0]`; **UNVERIFIED**).
+    pub colorize: [f32; 3],
+    /// Optional cooked world comic rim tint (`RimShader_Color`; **UNVERIFIED**).
+    pub rim_shader_color: Option<[f32; 3]>,
+    /// `true` when `DefaultPostProcessSettings` or `Settings` actually serialized at least one override/field.
+    pub has_explicit_settings: bool,
     /// Optional 256x16 colour-grading lookup table texture path (`ColorGrading_LookupTable`).
     pub color_grading_lut: Option<String>,
     /// Optional resolved `(package, export)` holding the colour-grading `Texture2D` so it can be decoded
@@ -834,6 +866,9 @@ impl Default for PostProcessSettings {
             shadows: [0.0, 0.0, 0.0],
             mid_tones: [1.0, 1.0, 1.0],
             high_lights: [1.0, 1.0, 1.0],
+            colorize: [1.0, 1.0, 1.0],
+            rim_shader_color: None,
+            has_explicit_settings: false,
             color_grading_lut: None,
             color_grading_lut_holder: None,
         }
@@ -851,6 +886,18 @@ impl PostProcessSettings {
                 finite_or(rgb[2], fallback[2]).clamp(lo, hi),
             ]
         };
+        let rim_shader_color = self.rim_shader_color.and_then(|rgb| {
+            if rgb.iter().all(|c| c.is_finite()) {
+                let clamped = [
+                    rgb[0].clamp(0.0, 4.0),
+                    rgb[1].clamp(0.0, 4.0),
+                    rgb[2].clamp(0.0, 4.0),
+                ];
+                (clamped[0].max(clamped[1]).max(clamped[2]) > 1e-4).then_some(clamped)
+            } else {
+                None
+            }
+        });
         Self {
             source: self.source.clone(),
             b_unbound: self.b_unbound,
@@ -864,6 +911,9 @@ impl PostProcessSettings {
             shadows: clamp_rgb(self.shadows, -0.5, 0.5, [0.0, 0.0, 0.0]),
             mid_tones: clamp_rgb(self.mid_tones, 0.25, 4.0, [1.0, 1.0, 1.0]),
             high_lights: clamp_rgb(self.high_lights, 0.25, 4.0, [1.0, 1.0, 1.0]),
+            colorize: clamp_rgb(self.colorize, 0.5, 1.5, [1.0, 1.0, 1.0]),
+            rim_shader_color,
+            has_explicit_settings: self.has_explicit_settings,
             color_grading_lut: self.color_grading_lut.clone(),
             color_grading_lut_holder: self.color_grading_lut_holder,
         }
@@ -1185,6 +1235,21 @@ impl SceneLights {
                             }
                         }
                     }
+                    "Engine.ExponentialHeightFogComponent" if path.starts_with("TheWorld.PersistentLevel.") => {
+                        if lights.height_fog.is_none() {
+                            match read_exponential_height_fog(defs, space, package, index) {
+                                Ok(Some(fog)) => {
+                                    lights.height_fog = Some(HeightFog {
+                                        path,
+                                        level: level.name.clone(),
+                                        ..fog
+                                    });
+                                }
+                                Ok(None) => {}
+                                Err(e) => lights.errors.push(format!("{}:{path}: {e}", level.name)),
+                            }
+                        }
+                    }
                     _ if is_static_light_collection_class(&class) && is_placed_level_path(&path) => {
                         match read_light_collection(
                             defs,
@@ -1251,9 +1316,13 @@ impl SceneLights {
                             Some("WorldInfo" | "WillowWorldInfo")
                         ) =>
                     {
-                        if world_info_pp.is_none() {
+                        if world_info_pp.as_ref().is_none_or(|cur| !cur.has_explicit_settings) {
                             match read_world_info_post_process(defs, space, scene, package, index, &level.name, &path) {
-                                Ok(Some(pp)) => world_info_pp = Some(pp),
+                                Ok(Some(pp)) => {
+                                    if world_info_pp.is_none() || pp.has_explicit_settings {
+                                        world_info_pp = Some(pp);
+                                    }
+                                }
                                 Ok(None) => {}
                                 Err(e) => lights.errors.push(format!("{}:{path}: {e}", level.name)),
                             }
@@ -1483,19 +1552,75 @@ fn read_height_fog(
     package: PackageId,
     index: i32,
 ) -> Result<Option<HeightFog>, String> {
-    let o = defs
-        .load_export(space, package, index, PropertyPrefix::Component)
-        .map_err(|e| e.to_string())?;
-    if matches!(read_bool(space, o, "bEnabled"), Ok(false)) {
-        return Ok(None);
+    if let Ok(o) = defs.load_export(space, package, index, PropertyPrefix::Component) {
+        if matches!(read_bool(space, o, "bEnabled"), Ok(false)) {
+            return Ok(None);
+        }
+        let height = read_float(space, o, "Height").unwrap_or(0.0);
+        let color = read_color_prop(space, o, "LightColor")?;
+        let brightness = read_float(space, o, "LightBrightness").unwrap_or(1.0);
+        let density = read_float(space, o, "Density")?;
+        let start_distance = read_float(space, o, "StartDistance").unwrap_or(0.0);
+        let extinction_distance = read_float(space, o, "ExtinctionDistance").unwrap_or(100_000.0);
+        if !height.is_finite()
+            || !color.iter().all(|c| c.is_finite())
+            || !brightness.is_finite()
+            || !density.is_finite()
+            || !start_distance.is_finite()
+            || !extinction_distance.is_finite()
+            || density <= 0.0
+        {
+            return Ok(None);
+        }
+        let start_distance = start_distance.max(0.0);
+        return Ok(Some(HeightFog {
+            path: String::new(),
+            level: String::new(),
+            height,
+            color,
+            brightness: brightness.max(0.0),
+            density,
+            start_distance,
+            extinction_distance: extinction_distance.max(start_distance),
+            is_exponential: false,
+            height_falloff: None,
+            max_opacity: None,
+        }));
     }
-    let height = read_float(space, o, "Height").unwrap_or(0.0);
-    let color = read_color_prop(space, o, "LightColor")?;
-    let brightness = read_float(space, o, "LightBrightness").unwrap_or(1.0);
-    let density = read_float(space, o, "Density")?;
-    let start_distance = read_float(space, o, "StartDistance").unwrap_or(0.0);
-    let extinction_distance = read_float(space, o, "ExtinctionDistance").unwrap_or(100_000.0);
-    if !height.is_finite()
+
+    // Raw tagged fallback for minimal/synthetic packages without full Engine CDO schemas.
+    let pkg = defs.packages().get(package);
+    let tagged = match props::read_tagged(pkg, index, PropertyPrefix::Component.bytes(), &NoArrayTypes) {
+        Ok(t) => t,
+        Err(e) if is_non_finite_prop_error(&e) => return Ok(None),
+        Err(e) => return Err(e.to_string()),
+    };
+    let mut enabled = true;
+    let mut height = 0.0f32;
+    let mut color: Option<[f32; 3]> = None;
+    let mut brightness = 1.0f32;
+    let mut density: Option<f32> = None;
+    let mut start_distance = 0.0f32;
+    let mut extinction_distance = 100_000.0f32;
+    for e in &tagged.entries {
+        match (e.name.as_str(), &e.value) {
+            ("bEnabled", PropValue::Bool(b)) => enabled = *b,
+            ("Height", PropValue::Float(f)) => height = *f,
+            ("LightColor", PropValue::Struct { fields, .. }) => {
+                color = tagged_color_fields(fields);
+            }
+            ("LightBrightness", PropValue::Float(f)) => brightness = *f,
+            ("Density", PropValue::Float(f)) => density = Some(*f),
+            ("StartDistance", PropValue::Float(f)) => start_distance = *f,
+            ("ExtinctionDistance", PropValue::Float(f)) => extinction_distance = *f,
+            _ => {}
+        }
+    }
+    let (Some(color), Some(density)) = (color, density) else {
+        return Ok(None);
+    };
+    if !enabled
+        || !height.is_finite()
         || !color.iter().all(|c| c.is_finite())
         || !brightness.is_finite()
         || !density.is_finite()
@@ -1515,6 +1640,160 @@ fn read_height_fog(
         density,
         start_distance,
         extinction_distance: extinction_distance.max(start_distance),
+        is_exponential: false,
+        height_falloff: None,
+        max_opacity: None,
+    }))
+}
+
+/// Reads an enabled `Engine.ExponentialHeightFogComponent` (prefix 8); returns `Ok(None)` when disabled.
+/// Prefers `LightInscatteringColor` (falling back to `OppositeLightColor`) and captures `FogDensity`,
+/// `FogHeight`, `FogHeightFalloff`, `FogMaxOpacity`, and `StartDistance` (**UNVERIFIED**).
+fn read_exponential_height_fog(
+    defs: &mut DefStore,
+    space: &mut ObjectSpace,
+    package: PackageId,
+    index: i32,
+) -> Result<Option<HeightFog>, String> {
+    // Inspect explicit serialized color properties so an export setting OppositeLightColor isn't
+    // shadowed by a CDO default LightInscatteringColor.
+    let (raw_inscatter_color, raw_opposite_color, raw_entries) = {
+        let pkg = defs.packages().get(package);
+        match props::read_tagged(pkg, index, PropertyPrefix::Component.bytes(), &NoArrayTypes) {
+            Ok(tagged) => {
+                let mut insc = None;
+                let mut opp = None;
+                for e in &tagged.entries {
+                    match (e.name.as_str(), &e.value) {
+                        ("LightInscatteringColor", PropValue::Struct { fields, .. }) => {
+                            insc = tagged_color_or_vec3_fields(fields);
+                        }
+                        ("OppositeLightColor", PropValue::Struct { fields, .. }) => {
+                            opp = tagged_color_or_vec3_fields(fields);
+                        }
+                        _ => {}
+                    }
+                }
+                (insc, opp, Some(tagged.entries))
+            }
+            Err(e) if is_non_finite_prop_error(&e) => return Ok(None),
+            Err(_) => (None, None, None),
+        }
+    };
+
+    if let Ok(o) = defs.load_export(space, package, index, PropertyPrefix::Component) {
+        if matches!(read_bool(space, o, "bEnabled"), Ok(false)) {
+            return Ok(None);
+        }
+        let density = read_float(space, o, "FogDensity").unwrap_or(0.02);
+        let height = read_float(space, o, "FogHeight").unwrap_or(0.0);
+        let height_falloff = read_float(space, o, "FogHeightFalloff")
+            .ok()
+            .filter(|f| f.is_finite() && *f >= 0.0);
+        let max_opacity = read_float(space, o, "FogMaxOpacity")
+            .ok()
+            .filter(|f| f.is_finite())
+            .map(|f| f.clamp(0.0, 1.0));
+        let start_distance = read_float(space, o, "StartDistance").unwrap_or(0.0);
+        let (color, brightness) = if let Some(c) = raw_inscatter_color {
+            let b = read_float(space, o, "LightInscatteringBrightness").unwrap_or(1.0);
+            (c, b)
+        } else if let Some(c) = raw_opposite_color {
+            let b = read_float(space, o, "OppositeLightBrightness").unwrap_or(1.0);
+            (c, b)
+        } else if let Ok(Some(c)) = read_color_prop_or_linear(space, o, "LightInscatteringColor") {
+            let b = read_float(space, o, "LightInscatteringBrightness").unwrap_or(1.0);
+            (c, b)
+        } else if let Ok(Some(c)) = read_color_prop_or_linear(space, o, "OppositeLightColor") {
+            let b = read_float(space, o, "OppositeLightBrightness").unwrap_or(1.0);
+            (c, b)
+        } else {
+            ([0.5, 0.6, 0.75], 1.0)
+        };
+        if !height.is_finite()
+            || !color.iter().all(|c| c.is_finite() && *c >= 0.0)
+            || !brightness.is_finite()
+            || !density.is_finite()
+            || !start_distance.is_finite()
+            || density <= 0.0
+        {
+            return Ok(None);
+        }
+        let start_distance = start_distance.max(0.0);
+        return Ok(Some(HeightFog {
+            path: String::new(),
+            level: String::new(),
+            height,
+            color,
+            brightness: brightness.max(0.0),
+            density,
+            start_distance,
+            extinction_distance: 100_000.0_f32.max(start_distance),
+            is_exponential: true,
+            height_falloff,
+            max_opacity,
+        }));
+    }
+
+    // Raw tagged fallback for minimal/synthetic packages without full Engine CDO schemas.
+    let Some(entries) = raw_entries else {
+        return Ok(None);
+    };
+    let mut enabled = true;
+    let mut density = 0.02f32;
+    let mut height = 0.0f32;
+    let mut height_falloff: Option<f32> = None;
+    let mut max_opacity: Option<f32> = None;
+    let mut start_distance = 0.0f32;
+    let mut inscatter_brightness: Option<f32> = None;
+    let mut opposite_brightness: Option<f32> = None;
+    for e in &entries {
+        match (e.name.as_str(), &e.value) {
+            ("bEnabled", PropValue::Bool(b)) => enabled = *b,
+            ("FogDensity", PropValue::Float(f)) => density = *f,
+            ("FogHeight", PropValue::Float(f)) => height = *f,
+            ("FogHeightFalloff", PropValue::Float(f)) if f.is_finite() && *f >= 0.0 => {
+                height_falloff = Some(*f);
+            }
+            ("FogMaxOpacity", PropValue::Float(f)) if f.is_finite() => {
+                max_opacity = Some(f.clamp(0.0, 1.0));
+            }
+            ("StartDistance", PropValue::Float(f)) => start_distance = *f,
+            ("LightInscatteringBrightness", PropValue::Float(f)) => inscatter_brightness = Some(*f),
+            ("OppositeLightBrightness", PropValue::Float(f)) => opposite_brightness = Some(*f),
+            _ => {}
+        }
+    }
+    let (color, brightness) = if let Some(c) = raw_inscatter_color {
+        (c, inscatter_brightness.unwrap_or(1.0))
+    } else if let Some(c) = raw_opposite_color {
+        (c, opposite_brightness.unwrap_or(1.0))
+    } else {
+        ([0.5, 0.6, 0.75], 1.0)
+    };
+    if !enabled
+        || !height.is_finite()
+        || !color.iter().all(|c| c.is_finite() && *c >= 0.0)
+        || !brightness.is_finite()
+        || !density.is_finite()
+        || !start_distance.is_finite()
+        || density <= 0.0
+    {
+        return Ok(None);
+    }
+    let start_distance = start_distance.max(0.0);
+    Ok(Some(HeightFog {
+        path: String::new(),
+        level: String::new(),
+        height,
+        color,
+        brightness: brightness.max(0.0),
+        density,
+        start_distance,
+        extinction_distance: 100_000.0_f32.max(start_distance),
+        is_exponential: true,
+        height_falloff,
+        max_opacity,
     }))
 }
 
@@ -1566,6 +1845,34 @@ fn tagged_color_fields(fields: &[PropEntry]) -> Option<[f32; 3]> {
     let flt = |axis: &str| {
         fields.iter().find_map(|e| match (e.name.as_str(), &e.value) {
             (n, PropValue::Float(v)) if n == axis && v.is_finite() && *v >= 0.0 => Some(*v),
+            _ => None,
+        })
+    };
+    Some([flt("R")?, flt("G")?, flt("B")?])
+}
+
+/// Reads an `FColor` (byte R/G/B -> linear RGB), `FLinearColor` (float R/G/B), or `Vector` (float X/Y/Z)
+/// from tagged `PropEntry` fields, accepting only finite non-negative components.
+fn tagged_color_or_vec3_fields(fields: &[PropEntry]) -> Option<[f32; 3]> {
+    if let Some(rgb) = tagged_color_fields(fields) {
+        return Some(rgb);
+    }
+    let v = tagged_vec3_fields(fields)?;
+    if v.iter().all(|c| c.is_finite() && *c >= 0.0) {
+        Some(v)
+    } else {
+        None
+    }
+}
+
+/// Reads a `(X, Y, Z)` or `(R, G, B)` finite float triple from tagged `PropEntry` fields.
+fn tagged_vec3_or_linear_fields(fields: &[PropEntry]) -> Option<[f32; 3]> {
+    if let Some(v) = tagged_vec3_fields(fields) {
+        return Some(v);
+    }
+    let flt = |axis: &str| {
+        fields.iter().find_map(|e| match (e.name.as_str(), &e.value) {
+            (n, PropValue::Float(v)) if n == axis && v.is_finite() => Some(*v),
             _ => None,
         })
     };
@@ -2024,8 +2331,19 @@ fn read_standalone_light(
     read_component_light(defs, space, package, index, kind, actor_xf, false, level, path)
 }
 
-/// Selects the active global [`PostProcessSettings`]: highest-priority unbound `PostProcessVolume` when one
-/// exists (inheriting `WorldInfo`'s LUT if the volume does not name one), otherwise `WorldInfo.DefaultPostProcessSettings`.
+/// Whether a `PostProcessSettings::source` (`"<level>:<path>"`) belongs to a `*_Light` lighting sublevel.
+fn is_light_level_source(source: &str) -> bool {
+    let level = source.split(':').next().unwrap_or("");
+    level.to_ascii_lowercase().ends_with("_light")
+}
+
+/// Selects the active global [`PostProcessSettings`]:
+/// 1. Highest-priority `b_unbound == true` `PostProcessVolume` (inheriting `WorldInfo`'s LUT if absent).
+/// 2. Otherwise, `WorldInfo.DefaultPostProcessSettings` when it carries explicit serialized settings
+///    (`has_explicit_settings == true`, e.g. `Sanctuary_P:WorldInfo_2`).
+/// 3. Otherwise (empty `WorldInfo`, as in `Glacial_P`, `SouthernShelf_P`, `Ice_P`), the enabled base
+///    `PostProcessVolume` (preferring explicit settings, then a `*_Light` level volume with lowest
+///    `priority`, else lowest-priority enabled volume), inheriting any `WorldInfo` LUT if present.
 pub fn select_global_post_process(
     world_info: Option<PostProcessSettings>,
     volumes: &[PostProcessSettings],
@@ -2054,19 +2372,214 @@ pub fn select_global_post_process(
             }
         }
     }
-    match (best_unbound, world_info) {
-        (Some(vol), Some(wi)) => {
-            let mut out = vol.clone();
-            if out.color_grading_lut.is_none() && wi.color_grading_lut.is_some() {
-                out.color_grading_lut = wi.color_grading_lut;
-                out.color_grading_lut_holder = wi.color_grading_lut_holder;
-            }
-            Some(out)
+    let inherit_lut = |vol: &PostProcessSettings, wi: Option<PostProcessSettings>| -> PostProcessSettings {
+        let mut out = vol.clone();
+        if out.color_grading_lut.is_none()
+            && let Some(wi) = wi
+            && wi.color_grading_lut.is_some()
+        {
+            out.color_grading_lut = wi.color_grading_lut;
+            out.color_grading_lut_holder = wi.color_grading_lut_holder;
         }
-        (Some(vol), None) => Some(vol.clone()),
-        (None, Some(wi)) => Some(wi),
-        (None, None) => None,
+        out
+    };
+    if let Some(vol) = best_unbound {
+        return Some(inherit_lut(vol, world_info));
     }
+    if let Some(wi) = &world_info
+        && wi.has_explicit_settings
+    {
+        return world_info;
+    }
+
+    // Empty or absent WorldInfo: choose the enabled base PostProcessVolume (preferring explicit
+    // settings, then `*_Light` lighting sublevels, then lowest finite priority).
+    let mut best_base: Option<&PostProcessSettings> = None;
+    for vol in volumes {
+        let better = match best_base {
+            None => true,
+            Some(cur) => {
+                let vol_key = (
+                    vol.has_explicit_settings,
+                    is_light_level_source(&vol.source),
+                );
+                let cur_key = (
+                    cur.has_explicit_settings,
+                    is_light_level_source(&cur.source),
+                );
+                if vol_key != cur_key {
+                    vol_key > cur_key
+                } else {
+                    let vp = if vol.priority.is_finite() {
+                        vol.priority
+                    } else {
+                        f32::INFINITY
+                    };
+                    let cp = if cur.priority.is_finite() {
+                        cur.priority
+                    } else {
+                        f32::INFINITY
+                    };
+                    vp < cp
+                }
+            }
+        };
+        if better {
+            best_base = Some(vol);
+        }
+    }
+    if let Some(vol) = best_base {
+        return Some(inherit_lut(vol, world_info));
+    }
+    world_info
+}
+
+/// Summary of the raw serialized tag stream of a `PostProcessSettings` struct property on an export.
+struct RawPostProcessTags {
+    parsed_tags: bool,
+    has_explicit_settings: bool,
+    explicit_colorize: Option<[f32; 3]>,
+    explicit_rim_shader_color: Option<[f32; 3]>,
+    actor_entries: Option<Vec<PropEntry>>,
+}
+
+/// Inspects the raw serialized tag stream of placed actor `index` for `prop_name`
+/// (`"DefaultPostProcessSettings"` or `"Settings"`).
+fn inspect_serialized_pp_tags(pkg: &Package, index: i32, prop_name: &str) -> RawPostProcessTags {
+    let Ok(tagged) = props::read_tagged(pkg, index, PropertyPrefix::PlacedActor.bytes(), &NoArrayTypes) else {
+        return RawPostProcessTags {
+            parsed_tags: false,
+            has_explicit_settings: false,
+            explicit_colorize: None,
+            explicit_rim_shader_color: None,
+            actor_entries: None,
+        };
+    };
+    let mut has_explicit_settings = false;
+    let mut explicit_colorize = None;
+    let mut explicit_rim_shader_color = None;
+    for e in &tagged.entries {
+        if e.name == prop_name
+            && let PropValue::Struct { fields, .. } = &e.value
+        {
+            has_explicit_settings = !fields.is_empty();
+            for f in fields {
+                match (f.name.as_str(), &f.value) {
+                    ("Scene_Colorize", PropValue::Struct { fields: cf, .. }) => {
+                        if let Some(rgb) = tagged_color_or_vec3_fields(cf)
+                            && rgb[0].max(rgb[1]).max(rgb[2]) > 1e-4
+                        {
+                            explicit_colorize = Some(rgb);
+                        }
+                    }
+                    ("RimShader_Color", PropValue::Struct { fields: rf, .. }) => {
+                        if let Some(rgb) = tagged_color_or_vec3_fields(rf)
+                            && rgb[0].max(rgb[1]).max(rgb[2]) > 1e-4
+                        {
+                            explicit_rim_shader_color = Some(rgb);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            break;
+        }
+    }
+    RawPostProcessTags {
+        parsed_tags: true,
+        has_explicit_settings,
+        explicit_colorize,
+        explicit_rim_shader_color,
+        actor_entries: Some(tagged.entries),
+    }
+}
+
+/// Parses a `PostProcessSettings` struct directly from raw tagged `PropEntry` fields (fallback for
+/// minimal/synthetic packages without full Engine CDO schemas).
+fn parse_post_process_tagged_fields(
+    defs: &DefStore,
+    scene: &Scene,
+    package: PackageId,
+    fields: &[PropEntry],
+) -> PostProcessSettings {
+    let mut out = PostProcessSettings::default();
+    out.has_explicit_settings = !fields.is_empty();
+    for f in fields {
+        match (f.name.as_str(), &f.value) {
+            ("bEnableBloom", PropValue::Bool(b)) => out.enable_bloom = *b,
+            ("Bloom_Scale", PropValue::Float(v)) if v.is_finite() => out.bloom_scale = *v,
+            ("Bloom_Threshold", PropValue::Float(v)) if v.is_finite() => out.bloom_threshold = *v,
+            ("Bloom_Tint", PropValue::Struct { fields: cf, .. }) => {
+                if let Some(rgb) = tagged_color_or_vec3_fields(cf) {
+                    out.bloom_tint = rgb;
+                }
+            }
+            ("Scene_TonemapperScale", PropValue::Float(v)) if v.is_finite() => out.tonemapper_scale = *v,
+            ("Scene_Desaturation", PropValue::Float(v)) if v.is_finite() => out.desaturation = *v,
+            ("Scene_Shadows", PropValue::Struct { fields: vf, .. }) => {
+                if let Some(rgb) = tagged_vec3_or_linear_fields(vf) {
+                    out.shadows = rgb;
+                }
+            }
+            ("Scene_MidTones", PropValue::Struct { fields: vf, .. }) => {
+                if let Some(rgb) = tagged_vec3_or_linear_fields(vf) {
+                    out.mid_tones = rgb;
+                }
+            }
+            ("Scene_HighLights", PropValue::Struct { fields: vf, .. }) => {
+                if let Some(rgb) = tagged_vec3_or_linear_fields(vf) {
+                    out.high_lights = rgb;
+                }
+            }
+            ("Scene_Colorize", PropValue::Struct { fields: cf, .. }) => {
+                if let Some(rgb) = tagged_color_or_vec3_fields(cf)
+                    && rgb[0].max(rgb[1]).max(rgb[2]) > 1e-4
+                {
+                    out.colorize = rgb;
+                }
+            }
+            ("RimShader_Color", PropValue::Struct { fields: rf, .. }) => {
+                if let Some(rgb) = tagged_color_or_vec3_fields(rf)
+                    && rgb[0].max(rgb[1]).max(rgb[2]) > 1e-4
+                {
+                    out.rim_shader_color = Some(rgb);
+                }
+            }
+            ("ColorGrading_LookupTable", PropValue::Object(obj_idx)) if *obj_idx != 0 => {
+                let pkg = defs.packages().get(package);
+                let path = if *obj_idx > 0 {
+                    scene::full_path(pkg, *obj_idx).ok()
+                } else {
+                    pkg.path_of(*obj_idx).ok()
+                };
+                out.color_grading_lut = path;
+                out.color_grading_lut_holder = if *obj_idx > 0 {
+                    Some((package, *obj_idx))
+                } else {
+                    None
+                };
+                let _ = scene;
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Applies explicit serialized tag metadata (`has_explicit_settings`, `Scene_Colorize`, and
+/// `RimShader_Color`) on top of a `DefStore`-decoded `PostProcessSettings` so CDO defaults never
+/// impersonate authored overrides.
+fn apply_raw_pp_metadata(settings: &mut PostProcessSettings, raw: &RawPostProcessTags) {
+    if !raw.parsed_tags {
+        return;
+    }
+    settings.has_explicit_settings = raw.has_explicit_settings;
+    if let Some(c) = raw.explicit_colorize {
+        settings.colorize = c;
+    } else if settings.colorize[0].max(settings.colorize[1]).max(settings.colorize[2]) <= 1e-4 {
+        settings.colorize = [1.0, 1.0, 1.0];
+    }
+    settings.rim_shader_color = raw.explicit_rim_shader_color;
 }
 
 /// Reads `WorldInfo.DefaultPostProcessSettings` from export `index` at `PropertyPrefix::PlacedActor`.
@@ -2079,13 +2592,32 @@ fn read_world_info_post_process(
     level: &str,
     path: &str,
 ) -> Result<Option<PostProcessSettings>, String> {
-    let actor = defs
-        .load_export(space, package, index, PropertyPrefix::PlacedActor)
-        .map_err(|e| e.to_string())?;
-    let Some(pp_val) = read(space, actor, "DefaultPostProcessSettings")? else {
+    let raw = inspect_serialized_pp_tags(defs.packages().get(package), index, "DefaultPostProcessSettings");
+    if let Ok(actor) = defs.load_export(space, package, index, PropertyPrefix::PlacedActor) {
+        let Some(pp_val) = read(space, actor, "DefaultPostProcessSettings")? else {
+            return Ok(None);
+        };
+        let mut settings = parse_post_process_struct(defs, space, scene, pp_val);
+        apply_raw_pp_metadata(&mut settings, &raw);
+        settings.source = format!("{level}:{path}");
+        settings.b_unbound = true;
+        settings.priority = 0.0;
+        return Ok(Some(settings));
+    }
+
+    // Raw tagged fallback for minimal/synthetic packages without Engine CDO schemas.
+    let Some(entries) = raw.actor_entries.as_deref() else {
         return Ok(None);
     };
-    let mut settings = parse_post_process_struct(defs, space, scene, pp_val);
+    let mut settings = entries
+        .iter()
+        .find_map(|e| match (e.name.as_str(), &e.value) {
+            ("DefaultPostProcessSettings", PropValue::Struct { fields, .. }) => {
+                Some(parse_post_process_tagged_fields(defs, scene, package, fields))
+            }
+            _ => None,
+        })
+        .unwrap_or_default();
     settings.source = format!("{level}:{path}");
     settings.b_unbound = true;
     settings.priority = 0.0;
@@ -2102,21 +2634,52 @@ fn read_post_process_volume(
     level: &str,
     path: &str,
 ) -> Result<Option<PostProcessSettings>, String> {
-    let actor = defs
-        .load_export(space, package, index, PropertyPrefix::PlacedActor)
-        .map_err(|e| e.to_string())?;
-    if matches!(read_bool(space, actor, "bEnabled"), Ok(false)) {
-        return Ok(None);
+    let raw = inspect_serialized_pp_tags(defs.packages().get(package), index, "Settings");
+    if let Ok(actor) = defs.load_export(space, package, index, PropertyPrefix::PlacedActor) {
+        if matches!(read_bool(space, actor, "bEnabled"), Ok(false)) {
+            return Ok(None);
+        }
+        let b_unbound = read_bool(space, actor, "bUnbound").unwrap_or(false);
+        let priority = read_float(space, actor, "Priority").unwrap_or(0.0);
+        let Some(pp_val) = read(space, actor, "Settings")? else {
+            return Ok(None);
+        };
+        let mut settings = parse_post_process_struct(defs, space, scene, pp_val);
+        apply_raw_pp_metadata(&mut settings, &raw);
+        settings.source = format!("{level}:{path}");
+        settings.b_unbound = b_unbound;
+        settings.priority = if priority.is_finite() { priority } else { 0.0 };
+        return Ok(Some(settings));
     }
-    let b_unbound = read_bool(space, actor, "bUnbound").unwrap_or(false);
-    let priority = read_float(space, actor, "Priority").unwrap_or(0.0);
-    let Some(pp_val) = read(space, actor, "Settings")? else {
+
+    // Raw tagged fallback for minimal/synthetic packages without Engine CDO schemas.
+    let Some(entries) = raw.actor_entries.as_deref() else {
         return Ok(None);
     };
-    let mut settings = parse_post_process_struct(defs, space, scene, pp_val);
+    let mut enabled = true;
+    let mut b_unbound = false;
+    let mut priority = 0.0f32;
+    let mut parsed_settings: Option<PostProcessSettings> = None;
+    for e in entries {
+        match (e.name.as_str(), &e.value) {
+            ("bEnabled", PropValue::Bool(b)) => enabled = *b,
+            ("bUnbound", PropValue::Bool(b)) => b_unbound = *b,
+            ("Priority", PropValue::Float(f)) if f.is_finite() => priority = *f,
+            ("Settings", PropValue::Struct { fields, .. }) => {
+                parsed_settings = Some(parse_post_process_tagged_fields(defs, scene, package, fields));
+            }
+            _ => {}
+        }
+    }
+    if !enabled {
+        return Ok(None);
+    }
+    let Some(mut settings) = parsed_settings else {
+        return Ok(None);
+    };
     settings.source = format!("{level}:{path}");
     settings.b_unbound = b_unbound;
-    settings.priority = if priority.is_finite() { priority } else { 0.0 };
+    settings.priority = priority;
     Ok(Some(settings))
 }
 
@@ -2170,6 +2733,20 @@ fn parse_post_process_struct(
         && let Some(rgb) = read_struct_vec3(space, v)
     {
         out.high_lights = rgb;
+    }
+    if let Some(v) = struct_field(space, pp_val, "Scene_Colorize")
+        && let Some(rgb) = read_struct_color_or_linear(space, v).or_else(|| read_struct_vec3(space, v))
+        && rgb.iter().all(|c| c.is_finite() && *c >= 0.0)
+        && rgb[0].max(rgb[1]).max(rgb[2]) > 1e-4
+    {
+        out.colorize = rgb;
+    }
+    if let Some(v) = struct_field(space, pp_val, "RimShader_Color")
+        && let Some(rgb) = read_struct_color_or_linear(space, v).or_else(|| read_struct_vec3(space, v))
+        && rgb.iter().all(|c| c.is_finite() && *c >= 0.0)
+        && rgb[0].max(rgb[1]).max(rgb[2]) > 1e-4
+    {
+        out.rim_shader_color = Some(rgb);
     }
     if let Some(Value::Object(Some(lut_ref))) = struct_field(space, pp_val, "ColorGrading_LookupTable") {
         let (path, holder) = resolve_lut_object(defs, space, scene, *lut_ref);

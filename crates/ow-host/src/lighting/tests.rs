@@ -135,6 +135,9 @@ fn post_process_settings_sanitizes_and_selects_highest_priority_unbound_volume()
         shadows: [-2.0, f32::NAN, 3.0],
         mid_tones: [0.0, 1.0, 99.0],
         high_lights: [f32::NAN, 0.1, 10.0],
+        colorize: [0.1, f32::NAN, 5.0],
+        rim_shader_color: Some([f32::NAN, 0.5, 1.0]),
+        has_explicit_settings: true,
         color_grading_lut: Some("Tex.Lut".into()),
         color_grading_lut_holder: None,
     };
@@ -148,6 +151,9 @@ fn post_process_settings_sanitizes_and_selects_highest_priority_unbound_volume()
     assert_eq!(s.shadows, [-0.5, 0.0, 0.5]);
     assert_eq!(s.mid_tones, [0.25, 1.0, 4.0]);
     assert_eq!(s.high_lights, [1.0, 0.25, 4.0]);
+    assert_eq!(s.colorize, [0.5, 1.0, 1.5]);
+    assert_eq!(s.rim_shader_color, None);
+    assert!(s.has_explicit_settings);
     assert!(s.summary().contains("Tex.Lut"));
 
     // Selection prefers highest-priority unbound PostProcessVolume over bounded volumes and WorldInfo,
@@ -157,6 +163,7 @@ fn post_process_settings_sanitizes_and_selects_highest_priority_unbound_volume()
         b_unbound: true,
         priority: 0.0,
         bloom_scale: 0.5,
+        has_explicit_settings: true,
         color_grading_lut: Some("Tex.WorldLut".into()),
         ..Default::default()
     };
@@ -191,9 +198,272 @@ fn post_process_settings_sanitizes_and_selects_highest_priority_unbound_volume()
     assert_eq!(picked.bloom_scale, 1.25);
     assert_eq!(picked.color_grading_lut.as_deref(), Some("Tex.WorldLut"));
 
-    // With only bounded volumes, WorldInfo default wins.
+    // With only bounded volumes, WorldInfo default wins when it has explicit settings.
     let fallback = select_global_post_process(Some(wi), &[bounded_high]).unwrap();
     assert_eq!(fallback.source, "Test:WorldInfo_0");
+}
+
+#[test]
+fn select_global_post_process_falls_back_to_light_level_volume_when_world_info_empty() {
+    // Empty WorldInfo (as in Glacial_P / SouthernShelf_P / Ice_P): must prefer lowest-priority
+    // enabled `*_Light` PostProcessVolume over non-light and higher-priority volumes.
+    let empty_wi = PostProcessSettings {
+        source: "SynthSnow_P:TheWorld.PersistentLevel.WorldInfo_0".into(),
+        b_unbound: true,
+        priority: 0.0,
+        has_explicit_settings: false,
+        color_grading_lut: Some("Tex.InheritedLut".into()),
+        ..Default::default()
+    };
+    let non_light_base = PostProcessSettings {
+        source: "SynthSnow_P:TheWorld.PersistentLevel.PostProcessVolume_0".into(),
+        b_unbound: false,
+        priority: 0.0,
+        mid_tones: [0.9, 0.9, 0.9],
+        has_explicit_settings: true,
+        ..Default::default()
+    };
+    let light_high_prio = PostProcessSettings {
+        source: "SynthSnow_Light:TheWorld.PersistentLevel.PostProcessVolume_Cave".into(),
+        b_unbound: false,
+        priority: 5.0,
+        bloom_scale: 2.0,
+        has_explicit_settings: true,
+        ..Default::default()
+    };
+    let light_base = PostProcessSettings {
+        source: "SynthSnow_Light:TheWorld.PersistentLevel.PostProcessVolume_0".into(),
+        b_unbound: false,
+        priority: 0.0,
+        mid_tones: [1.0, 0.8, 0.6],
+        high_lights: [1.05, 1.05, 1.0],
+        desaturation: 0.05,
+        bloom_scale: 0.5,
+        colorize: [0.95, 1.0, 1.08],
+        rim_shader_color: Some([0.47, 0.586, 0.828]),
+        has_explicit_settings: true,
+        ..Default::default()
+    };
+
+    let picked = select_global_post_process(
+        Some(empty_wi.clone()),
+        &[non_light_base.clone(), light_high_prio, light_base.clone()],
+    )
+    .expect("should pick SynthSnow_Light base volume");
+    assert_eq!(picked.source, light_base.source);
+    assert_eq!(picked.mid_tones, [1.0, 0.8, 0.6]);
+    assert_eq!(picked.colorize, [0.95, 1.0, 1.08]);
+    assert_eq!(picked.rim_shader_color, Some([0.47, 0.586, 0.828]));
+    assert_eq!(picked.color_grading_lut.as_deref(), Some("Tex.InheritedLut"));
+
+    // Without any `*_Light` volume, picks lowest-priority enabled bounded volume (e.g. Ice_P).
+    let non_light_cave = PostProcessSettings {
+        source: "SynthIce_P:TheWorld.PersistentLevel.PostProcessVolume_Cave".into(),
+        b_unbound: false,
+        priority: 10.0,
+        has_explicit_settings: true,
+        ..Default::default()
+    };
+    let picked_ice = select_global_post_process(
+        Some(empty_wi),
+        &[non_light_cave, non_light_base.clone()],
+    )
+    .expect("should pick lowest-priority enabled volume");
+    assert_eq!(picked_ice.source, non_light_base.source);
+
+    // Explicit WorldInfo (like Sanctuary_P:WorldInfo_2) still wins over bounded `*_Light` volumes.
+    let explicit_wi = PostProcessSettings {
+        source: "SynthTown_P:TheWorld.PersistentLevel.WorldInfo_2".into(),
+        b_unbound: true,
+        priority: 0.0,
+        has_explicit_settings: true,
+        shadows: [0.025, 0.025, 0.025],
+        ..Default::default()
+    };
+    let picked_town = select_global_post_process(Some(explicit_wi.clone()), &[light_base]).unwrap();
+    assert_eq!(picked_town.source, explicit_wi.source);
+    assert_eq!(picked_town.shadows, [0.025, 0.025, 0.025]);
+}
+
+#[test]
+fn decodes_exponential_height_fog_skips_disabled_and_parses_colorize_and_rim() {
+    use crate::scene::{Scene, SceneAssets, SceneLevel};
+    use ow_core::{PackageName, ParityMode};
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::{PackageBuilder, container};
+
+    fn linear_color_bytes(r: f32, g: f32, b: f32, a: f32) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        out[0..4].copy_from_slice(&r.to_le_bytes());
+        out[4..8].copy_from_slice(&g.to_le_bytes());
+        out[8..12].copy_from_slice(&b.to_le_bytes());
+        out[12..16].copy_from_slice(&a.to_le_bytes());
+        out
+    }
+
+    fn vec3_bytes(x: f32, y: f32, z: f32) -> [u8; 12] {
+        let mut out = [0u8; 12];
+        out[0..4].copy_from_slice(&x.to_le_bytes());
+        out[4..8].copy_from_slice(&y.to_le_bytes());
+        out[8..12].copy_from_slice(&z.to_le_bytes());
+        out
+    }
+
+    // Helper to build a synthetic package with ExponentialHeightFogComponent, optional HeightFogComponent,
+    // empty WorldInfo, and bounded PostProcessVolume carrying Scene_Colorize and RimShader_Color.
+    let build_pkg = |exp_enabled: bool, include_height_fog: bool, use_opposite_color: bool| -> Vec<u8> {
+        let mut b = PackageBuilder::new_empty();
+        b.names(["None"]);
+        let pkg_engine = b.add_import("Core", "Package", 0, "Engine");
+        let cls_world = b.add_import("Core", "Class", pkg_engine, "World");
+        let cls_level = b.add_import("Core", "Class", pkg_engine, "Level");
+        let cls_exp_fog = b.add_import("Core", "Class", pkg_engine, "ExponentialHeightFogComponent");
+        let cls_hf = b.add_import("Core", "Class", pkg_engine, "HeightFogComponent");
+        let cls_wi = b.add_import("Core", "Class", pkg_engine, "WorldInfo");
+        let cls_ppv = b.add_import("Core", "Class", pkg_engine, "PostProcessVolume");
+
+        let world = b.add_export(cls_world, "TheWorld", vec![0u8; 8]);
+        let pers = b.add_export(cls_level, "PersistentLevel", vec![0u8; 8]);
+        b.set_outer(pers, world);
+
+        // 1. ExponentialHeightFogComponent (either enabled or disabled)
+        let mut exp_pay = vec![0u8; PropertyPrefix::Component.bytes()];
+        exp_pay.extend(b.bool_tag("bEnabled", exp_enabled));
+        exp_pay.extend(b.float_tag("FogDensity", 0.012));
+        exp_pay.extend(b.float_tag("FogHeight", 1_450.0));
+        exp_pay.extend(b.float_tag("FogHeightFalloff", 0.25));
+        exp_pay.extend(b.float_tag("FogMaxOpacity", 0.78));
+        exp_pay.extend(b.float_tag("StartDistance", 320.0));
+        if use_opposite_color {
+            exp_pay.extend(b.struct_tag(
+                "OppositeLightColor",
+                "LinearColor",
+                &linear_color_bytes(0.22, 0.34, 0.52, 1.0),
+            ));
+        } else {
+            exp_pay.extend(b.struct_tag(
+                "LightInscatteringColor",
+                "LinearColor",
+                &linear_color_bytes(0.40, 0.62, 0.88, 1.0),
+            ));
+        }
+        exp_pay.extend(b.none());
+        let exp_fog = b.add_export(cls_exp_fog, "ExponentialHeightFogComponent_0", exp_pay);
+        b.set_outer(exp_fog, pers);
+
+        // 2. Optional enabled HeightFogComponent
+        if include_height_fog {
+            let mut hf_pay = vec![0u8; PropertyPrefix::Component.bytes()];
+            hf_pay.extend(b.bool_tag("bEnabled", true));
+            hf_pay.extend(b.float_tag("Height", 9_836.0));
+            hf_pay.extend(b.float_tag("Density", 2e-5));
+            hf_pay.extend(b.float_tag("LightBrightness", 2.0));
+            hf_pay.extend(b.float_tag("StartDistance", 4_000.0));
+            // FColor bytes are B, G, R, A.
+            hf_pay.extend(b.struct_tag("LightColor", "Color", &[251, 200, 166, 255]));
+            hf_pay.extend(b.none());
+            let hf = b.add_export(cls_hf, "HeightFogComponent_0", hf_pay);
+            b.set_outer(hf, pers);
+        }
+
+        // 3. Empty WorldInfo_0 (empty DefaultPostProcessSettings -> has_explicit_settings == false)
+        let mut wi_pay = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+        let empty_struct = b.none();
+        wi_pay.extend(b.struct_tag("DefaultPostProcessSettings", "PostProcessSettings", &empty_struct));
+        wi_pay.extend(b.none());
+        let wi = b.add_export(cls_wi, "WorldInfo_0", wi_pay);
+        b.set_outer(wi, pers);
+
+        // 4. Bounded PostProcessVolume_0 with Scene_MidTones, Scene_Colorize, and RimShader_Color
+        let mut pp_inner = Vec::new();
+        pp_inner.extend(b.float_tag("Bloom_Scale", 0.5));
+        pp_inner.extend(b.float_tag("Scene_Desaturation", 0.05));
+        pp_inner.extend(b.struct_tag("Scene_MidTones", "Vector", &vec3_bytes(1.0, 0.8, 0.6)));
+        pp_inner.extend(b.struct_tag("Scene_Colorize", "Vector", &vec3_bytes(0.92, 1.0, 1.12)));
+        pp_inner.extend(b.struct_tag(
+            "RimShader_Color",
+            "LinearColor",
+            &linear_color_bytes(0.47, 0.586, 0.828, 1.0),
+        ));
+        pp_inner.extend(b.none());
+
+        let mut ppv_pay = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+        ppv_pay.extend(b.bool_tag("bEnabled", true));
+        ppv_pay.extend(b.float_tag("Priority", 0.0));
+        ppv_pay.extend(b.struct_tag("Settings", "PostProcessSettings", &pp_inner));
+        ppv_pay.extend(b.none());
+        let ppv = b.add_export(cls_ppv, "PostProcessVolume_0", ppv_pay);
+        b.set_outer(ppv, pers);
+
+        container(&b.build(), 0x20000)
+    };
+
+    let run_case = |tag: &str, level_name: &str, bytes: &[u8]| -> SceneLights {
+        let dir = std::env::temp_dir().join(format!(
+            "ow_parity_a_fog_pp_{tag}_{}",
+            std::process::id()
+        ));
+        let fname = format!("{level_name}.upk");
+        let files: Vec<(&str, &[u8])> = vec![(&fname, bytes)];
+        let mut defs = DefStore::from_synthetic(
+            &dir,
+            &files,
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .expect("synthetic DefStore");
+        let pkg_id = defs
+            .code_mut()
+            .1
+            .load(&PackageName::parse(level_name).unwrap())
+            .unwrap();
+        let mut space = ObjectSpace::new();
+        let mut scene = Scene::empty(level_name, SceneAssets::new(&dir));
+        scene.levels.push(SceneLevel {
+            name: level_name.into(),
+            package: pkg_id,
+        });
+        let extracted = SceneLights::read(&mut defs, &mut space, &scene);
+        let _ = std::fs::remove_dir_all(&dir);
+        extracted
+    };
+
+    // Case A: Enabled ExponentialHeightFogComponent using LightInscatteringColor.
+    let case_a = run_case("exp_on", "SynthCavern_Light", &build_pkg(true, false, false));
+    assert!(case_a.errors.is_empty(), "{:?}", case_a.errors);
+    let fog_a = case_a.height_fog.expect("enabled ExponentialHeightFogComponent");
+    assert!(fog_a.is_exponential);
+    assert!((fog_a.density - 0.012).abs() < 1e-6);
+    assert!((fog_a.height - 1_450.0).abs() < 1e-4);
+    assert_eq!(fog_a.height_falloff, Some(0.25));
+    assert_eq!(fog_a.max_opacity, Some(0.78));
+    assert_eq!(fog_a.start_distance, 320.0);
+    assert!((fog_a.color[0] - 0.40).abs() < 1e-5 && (fog_a.color[2] - 0.88).abs() < 1e-5);
+
+    // PostProcessVolume selected over empty WorldInfo_0, with Scene_Colorize & RimShader_Color decoded.
+    let pp_a = case_a.post_process.expect("selected post process");
+    assert!(pp_a.source.contains("PostProcessVolume_0"), "{}", pp_a.source);
+    assert!(pp_a.has_explicit_settings);
+    assert_eq!(pp_a.mid_tones, [1.0, 0.8, 0.6]);
+    assert_eq!(pp_a.colorize, [0.92, 1.0, 1.12]);
+    assert_eq!(pp_a.rim_shader_color, Some([0.47, 0.586, 0.828]));
+
+    // Case B: Enabled ExponentialHeightFogComponent falling back to OppositeLightColor.
+    let case_b = run_case("exp_opp", "SynthFridge_Light", &build_pkg(true, false, true));
+    let fog_b = case_b.height_fog.expect("OppositeLightColor fallback");
+    assert!(fog_b.is_exponential);
+    assert!((fog_b.color[0] - 0.22).abs() < 1e-5 && (fog_b.color[2] - 0.52).abs() < 1e-5);
+
+    // Case C: Disabled ExponentialHeightFogComponent skipped so enabled HeightFogComponent wins
+    // (mirrors Glacial_Light / SouthernShelf_Light / Ice_Light).
+    let case_c = run_case("exp_off_hf_on", "SynthGlacial_Light", &build_pkg(false, true, false));
+    let fog_c = case_c.height_fog.expect("enabled HeightFogComponent");
+    assert!(!fog_c.is_exponential);
+    assert_eq!(fog_c.height_falloff, None);
+    assert_eq!(fog_c.max_opacity, None);
+    assert!((fog_c.density - 2e-5).abs() < 1e-8);
+    assert_eq!(fog_c.brightness, 2.0);
+    assert_eq!(fog_c.start_distance, 4_000.0);
 }
 
 #[test]

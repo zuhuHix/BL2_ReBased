@@ -19,14 +19,17 @@ use ow_assets::texture::TextureAsset;
 use wgpu::util::DeviceExt;
 
 use crate::frame::Mat4;
-use crate::render::{DEPTH_FORMAT, FRONT_FACE, GREY, Lighting, supports_scene_target};
+use crate::render::{
+    DEFAULT_RIM_COLOR_BLEND, DEPTH_FORMAT, FRONT_FACE, FogParams, GREY, Lighting,
+    sanitize_rim_color, supports_scene_target,
+};
 
 /// Bytes per GPU BSP vertex: `position: vec3<f32>`, `normal: vec3<f32>`, `uv: vec2<f32>`.
 pub const BSP_VERTEX_BYTES: usize = 32;
 /// Bytes of the camera uniform buffer: `view_proj: mat4x4<f32>` (64) + `eye_pos: vec4<f32>` (16).
 pub const CAMERA_UNIFORM_BYTES: usize = 80;
-/// Bytes of the lighting + fog uniform buffer: seven `vec4<f32>` registers (112 bytes).
-pub const LIGHTING_UNIFORM_BYTES: usize = 112;
+/// Bytes of the lighting + fog uniform buffer: eight `vec4<f32>` registers (128 bytes).
+pub const LIGHTING_UNIFORM_BYTES: usize = 128;
 /// Bytes of the per-material uniform buffer: `tint_and_strength: vec4<f32>`.
 pub const MATERIAL_UNIFORM_BYTES: usize = 16;
 /// Flat tangent-space normal texel `(0, 0, 1)` encoded as RGBA8 linear bytes.
@@ -49,6 +52,8 @@ struct LightingUniform {
     params: vec4<f32>,
     // x fog_height_falloff (1/uu), y fog_exp_density (1/uu; >0 enables UE3 height fog), z fog_inscatter_strength, w unused
     fog_height_params: vec4<f32>,
+    // xyz cooked PostProcessSettings.RimShader_Color linear RGB, w blend weight (0.0 disables; UNVERIFIED)
+    rim_color: vec4<f32>,
 };
 
 struct MaterialUniform {
@@ -249,9 +254,15 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let up_weight = clamp(shaded_n.z * 0.5 + 0.5, 0.0, 1.0);
     let lit_luma = max(dot(sky_term + sun_term, vec3<f32>(0.299, 0.587, 0.114)), 0.0);
     let ambient_gate = clamp(lit_luma * 2.0, 0.0, 1.0);
-    let rim_term = (lighting.sky_upper.rgb * (up_weight * 0.45)
+    var rim_base = (lighting.sky_upper.rgb * (up_weight * 0.45)
         + lighting.sun_color.rgb * (sun_rim_weight * 0.55))
-        * (rim_pow * 0.18 * ambient_gate * exposure);
+        * exposure;
+    if (lighting.rim_color.w > 0.0) {
+        let rim_w = clamp(lighting.rim_color.w, 0.0, 1.0);
+        let rim_tint = lighting.rim_color.rgb * (0.45 + 0.55 * up_weight);
+        rim_base = mix(rim_base, rim_tint, rim_w);
+    }
+    let rim_term = rim_base * (rim_pow * 0.18 * ambient_gate);
     let lit_rgb = diffuse.rgb * material.tint_and_strength.xyz * (sky_term + sun_term) * exposure
         + spec_term * exposure
         + rim_term;
@@ -435,6 +446,17 @@ impl BspFogParams {
         }
     }
 
+    /// Converts shared [`FogParams`] verbatim so BSP fog matches static meshes and terrain (**UNVERIFIED**).
+    pub fn from_fog_params(fog: &FogParams) -> Self {
+        let fog = fog.sanitized();
+        Self::linear(fog.color, fog.start, fog.end, fog.max_opacity).with_height_fog(
+            fog.height,
+            fog.height_falloff,
+            fog.density,
+            fog.inscatter_strength,
+        )
+    }
+
     /// Attaches UE3 Exponential Height Fog + directional sun inscattering parameters matching `render.rs`.
     pub fn with_height_fog(
         mut self,
@@ -472,6 +494,8 @@ pub struct BspLightingUniform {
     pub exposure: f32,
     /// Distance fog parameters.
     pub fog: BspFogParams,
+    /// Optional cooked `PostProcessSettings.RimShader_Color` linear RGB tint (**UNVERIFIED**).
+    pub rim_color: Option<[f32; 3]>,
 }
 
 impl BspLightingUniform {
@@ -484,7 +508,14 @@ impl BspLightingUniform {
             sky_lower: lighting.sky_lower,
             exposure: lighting.exposure,
             fog,
+            rim_color: lighting.rim_color(),
         }
+    }
+
+    /// Attaches an optional cooked `PostProcessSettings.RimShader_Color` tint (**UNVERIFIED**).
+    pub fn with_rim_color(mut self, rim_color: Option<[f32; 3]>) -> Self {
+        self.rim_color = rim_color;
+        self
     }
 
     /// Default viewer lighting matching [`Lighting::viewer`] with fog disabled.
@@ -634,7 +665,7 @@ pub fn pack_camera_uniform(
     Ok(fixed)
 }
 
-/// Validates and packs [`BspLightingUniform`] into its 96-byte GPU layout.
+/// Validates and packs [`BspLightingUniform`] into its 128-byte GPU layout.
 pub fn pack_lighting_uniform(
     lighting: &BspLightingUniform,
 ) -> Result<[u8; LIGHTING_UNIFORM_BYTES], BspDrawError> {
@@ -642,6 +673,7 @@ pub fn pack_lighting_uniform(
         || !is_finite_3(lighting.sun_color)
         || !is_finite_3(lighting.sky_upper)
         || !is_finite_3(lighting.sky_lower)
+        || lighting.rim_color.is_some_and(|c| !is_finite_3(c))
     {
         return Err(BspDrawError::InvalidLighting("non-finite light vector"));
     }
@@ -692,6 +724,11 @@ pub fn pack_lighting_uniform(
             0.0,
         ],
     );
+    let rim_row = match lighting.rim_color.and_then(sanitize_rim_color) {
+        Some(c) => [c[0], c[1], c[2], DEFAULT_RIM_COLOR_BLEND],
+        None => [0.0; 4],
+    };
+    push_f32s(&mut out, &rim_row);
 
     let mut fixed = [0u8; LIGHTING_UNIFORM_BYTES];
     fixed.copy_from_slice(&out);

@@ -660,3 +660,39 @@ fn sanctuary_shadow_lift_and_half_res_ssao_render_cleanly_across_sizes() {
 
     assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
 }
+
+#[test]
+fn scene_colorize_packs_clamps_and_multiplies_grade_with_unit_identity() {
+    let read_word = |bytes: &[u8], idx: usize| -> f32 {
+        f32::from_le_bytes(bytes[idx * 4..idx * 4 + 4].try_into().unwrap())
+    };
+
+    // Identity [1.0, 1.0, 1.0] packs into shadows.w (19), mid_tones.w (23), high_lights.w (27).
+    let base_cfg = PostProcessConfig::hdr(PostProcessSettings::default());
+    let base_bytes = pack_resolve_params((1280, 720), 10.0, &base_cfg, false);
+    assert_eq!(read_word(&base_bytes, 19), 1.0);
+    assert_eq!(read_word(&base_bytes, 23), 1.0);
+    assert_eq!(read_word(&base_bytes, 27), 1.0);
+    let base_rgb = eval_tonemap_and_grade_rgb([0.5, 0.5, 0.5], &base_cfg);
+
+    // Cool glacial tint [0.85, 1.0, 1.15] multiplies graded output cleanly (R < G < B).
+    let mut cool = PostProcessSettings::default();
+    cool.colorize = [0.85, 1.0, 1.15];
+    let cool_cfg = PostProcessConfig::hdr(cool);
+    let cool_bytes = pack_resolve_params((1280, 720), 10.0, &cool_cfg, false);
+    assert!((read_word(&cool_bytes, 19) - 0.85).abs() < 1e-6);
+    assert!((read_word(&cool_bytes, 23) - 1.0).abs() < 1e-6);
+    assert!((read_word(&cool_bytes, 27) - 1.15).abs() < 1e-6);
+    let cool_rgb = eval_tonemap_and_grade_rgb([0.5, 0.5, 0.5], &cool_cfg);
+    assert!((cool_rgb[1] - base_rgb[1]).abs() < 1e-6, "green=1.0 must stay identical");
+    assert!(cool_rgb[0] < cool_rgb[1] && cool_rgb[2] > cool_rgb[1], "{cool_rgb:?}");
+
+    // Out-of-range and NaN Scene_Colorize clamps strictly to [0.5..=1.5] (NaN -> 1.0).
+    let mut bad = PostProcessSettings::default();
+    bad.colorize = [0.05, f32::NAN, 4.0];
+    let bad_cfg = PostProcessConfig::hdr(bad);
+    let bad_bytes = pack_resolve_params((1280, 720), 10.0, &bad_cfg, false);
+    assert_eq!(read_word(&bad_bytes, 19), 0.5);
+    assert_eq!(read_word(&bad_bytes, 23), 1.0);
+    assert_eq!(read_word(&bad_bytes, 27), 1.5);
+}
