@@ -272,6 +272,7 @@ impl SanctuaryPillar {
                 emissive_color: [0.0, 0.0, 0.0],
                 specular_color: crate::material::DEFAULT_DIELECTRIC_SPECULAR_COLOR,
                 specular_power: crate::material::DEFAULT_SPECULAR_POWER,
+                snow_overlay: [0.0; 4],
             });
         }
 

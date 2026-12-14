@@ -863,6 +863,8 @@ pub struct MaterialSlot {
     pub specular_color: [f32; 3],
     /// Blinn-Phong specular exponent clamped to `[4.0, 128.0]` (default `24.0`; UNVERIFIED).
     pub specular_power: f32,
+    /// World-up snow top-coating `[linear_r, linear_g, linear_b, coverage]` (`coverage == 0.0` disables; UNVERIFIED).
+    pub snow_overlay: [f32; 4],
 }
 
 impl MaterialSlot {
@@ -897,6 +899,7 @@ impl MaterialSlot {
                 DEFAULT_DIELECTRIC_SPECULAR_COLOR
             },
             specular_power: DEFAULT_SPECULAR_POWER,
+            snow_overlay: [0.0, 0.0, 0.0, 0.0],
         };
         if let Some(info) = info {
             slot.blend = info.blend;
@@ -907,6 +910,7 @@ impl MaterialSlot {
             slot.emissive_color = info.emissive_color;
             slot.specular_color = info.specular_color;
             slot.specular_power = info.specular_power;
+            slot.snow_overlay = info.snow_overlay;
             for nrm in &info.normal_candidates {
                 if !slot.normal_candidates.iter().any(|c| c.path == *nrm) {
                     slot.normal_candidates.push(DiffuseCandidate {
