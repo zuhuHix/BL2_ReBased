@@ -1383,6 +1383,7 @@ fn preload_ui_and_meta(
 
 struct ParallelLoadoutPhase1 {
     play_loadout: Option<ow_host::loadout::PlayLoadout>,
+    starter_pistol_slot: Option<ow_host::loadout::LoadoutSlot>,
     gun: ow_host::weapon::Gun,
     weapon_override: bool,
     loadout_used_dlc_scope: bool,
@@ -1457,6 +1458,7 @@ fn run_weapon_and_vendor_worker(
     cooked: PathBuf,
     map: String,
     is_menu_map: bool,
+    already_has_first_gun: bool,
     roll_guns: Vec<String>,
     parsed_weapon_spec: Option<ow_items::data::WeaponSpec>,
     phase1_tx: std::sync::mpsc::Sender<Result<Box<ParallelLoadoutPhase1>, String>>,
@@ -1468,6 +1470,30 @@ fn run_weapon_and_vendor_worker(
     let spec_ref = parsed_weapon_spec.as_ref();
     let phase1_res: Result<Box<ParallelLoadoutPhase1>, String> = (|| {
         let mut log_lines: Vec<String> = Vec::new();
+        let starter_pistol_slot = if campaign_profile.starts_unarmed {
+            let bal = campaign_profile
+                .starter_weapon_balances
+                .first()
+                .copied()
+                .unwrap_or(ow_host::loadout::BL2_STARTER_PISTOL_BALANCE);
+            let lvl = campaign_profile.level.clamp(1, 80);
+            session
+                .roll_balance_slot(bal, lvl, ow_host::loadout::DEFAULT_LOADOUT_SEED)
+                .or_else(|_| session.roll_starter_pistol_slot(lvl, ow_host::loadout::DEFAULT_LOADOUT_SEED))
+                .ok()
+                .map(|slot| {
+                    let mut single = ow_host::loadout::PlayLoadout::new(vec![slot]);
+                    play::populate_loadout_firing_profiles(
+                        &mut single,
+                        &cooked,
+                        ow_host::loadout::WeaponRegistryScope::BaseStartupOnly,
+                        None,
+                    );
+                    single.slots.into_iter().next().expect("single-slot loadout is non-empty")
+                })
+        } else {
+            None
+        };
         let (play_loadout, gun, weapon_override, loadout_used_dlc_scope) = if !roll_guns.is_empty() {
             let roll_started = Instant::now();
             let mut slots: Vec<ow_host::loadout::LoadoutSlot> =
@@ -1606,6 +1632,33 @@ fn run_weapon_and_vendor_worker(
                 .map(|s| s.gun.clone())
                 .unwrap_or_else(|| ow_host::weapon::Gun::new(Err(ow_host::weapon::equipped_weapon())));
             (Some(rolled_loadout), initial_gun, true, used_dlc_scope)
+        } else if campaign_profile.starts_unarmed && spec_ref.is_none() && already_has_first_gun {
+            let roll_started = Instant::now();
+            if let Some(slot) = starter_pistol_slot.clone() {
+                let rolled_loadout = ow_host::loadout::PlayLoadout::new(vec![slot]);
+                log_lines.push(format!(
+                    "loadout: restored starter pistol from save flag in {} ms (level {})",
+                    millis(roll_started.elapsed()),
+                    campaign_profile.level,
+                ));
+                log_lines.extend(format_loadout_slot_lines(&rolled_loadout));
+                let initial_gun = rolled_loadout
+                    .active_slot()
+                    .map(|s| s.gun.clone())
+                    .unwrap_or_else(|| ow_host::weapon::Gun::new(Err(ow_host::weapon::equipped_weapon())));
+                (Some(rolled_loadout), initial_gun, true, false)
+            } else {
+                log_lines.push(
+                    "loadout: save has first-gun flag but cooked starter pistol roll failed; starting unarmed"
+                        .to_string(),
+                );
+                (
+                    Some(ow_host::loadout::PlayLoadout::new(Vec::new())),
+                    ow_host::weapon::Gun::new(Err(ow_host::weapon::equipped_weapon())),
+                    false,
+                    false,
+                )
+            }
         } else {
             let roll_started = Instant::now();
             let (mut rolled_loadout, roll_report) = session.roll_campaign_loadout_with_report(
@@ -1641,6 +1694,24 @@ fn run_weapon_and_vendor_worker(
                     .map(|s| s.gun.clone())
                     .unwrap_or_else(|| ow_host::weapon::Gun::new(Err(ow_host::weapon::equipped_weapon())));
                 (Some(rolled_loadout), initial_gun, true, false)
+            } else if campaign_profile.starts_unarmed && spec_ref.is_none() {
+                for diag in &roll_report {
+                    log_lines.push(format!("loadout: {diag}"));
+                }
+                if let Some(ref slot) = starter_pistol_slot {
+                    log_lines.push(format!(
+                        "loadout: pre-rolled {} for Ep1_WeaponLocker pickup (level {}, {})",
+                        slot.formatted_title(),
+                        slot.level,
+                        slot.rarity_name,
+                    ));
+                }
+                (
+                    Some(rolled_loadout),
+                    ow_host::weapon::Gun::new(Err(ow_host::weapon::equipped_weapon())),
+                    false,
+                    false,
+                )
             } else {
                 for diag in &roll_report {
                     log_lines.push(format!("loadout: {diag}"));
@@ -1685,6 +1756,7 @@ fn run_weapon_and_vendor_worker(
         );
         Ok(Box::new(ParallelLoadoutPhase1 {
             play_loadout,
+            starter_pistol_slot,
             gun,
             weapon_override,
             loadout_used_dlc_scope,
@@ -1823,6 +1895,7 @@ struct PreparedWindowedPlayMap {
     collision_world: ow_host::movement::collide::CollisionWorld,
     labels: Vec<String>,
     play_loadout: Option<ow_host::loadout::PlayLoadout>,
+    starter_pistol_slot: Option<ow_host::loadout::LoadoutSlot>,
     gun: ow_host::weapon::Gun,
     fast_travel_stations: ow_host::fast_travel_station::FastTravelStationsState,
     gameplay_link: Option<ow_host::play::world_sync::GameplayWorldLink>,
@@ -1864,6 +1937,7 @@ struct PreparedWindowedPlayMap {
     loot_containers: ow_host::interact::LootContainerRegistry,
     story_cast_handle: Option<ow_host::story_actors::StoryCastLoadHandle>,
     story_portals: ow_host::fast_travel_station::LevelTravelPortalSet,
+    cooked_ch1_anchors: Option<ow_host::early_campaign::CookedChapter1Anchors>,
     scripted: bool,
 }
 
@@ -2597,11 +2671,23 @@ fn prepare_windowed_play_map(
     }
 
     let campaign_profile = ow_host::loadout::CampaignStartProfile::for_map(&map);
+    let already_has_first_gun = !front_end
+        && carryover_save.as_ref().is_some_and(|s| {
+            s.campaign
+                .has_story_flag(ow_host::early_campaign::FLAG_GOT_FIRST_GUN)
+                || s.campaign
+                    .has_story_flag(ow_save::campaign::FLAG_FIRST_GUN_LOOTED)
+        });
     if !fast_menu_mode {
+        let starts_unarmed_effective = campaign_profile.starts_unarmed
+            && !already_has_first_gun
+            && parsed_weapon_spec.is_none()
+            && roll_guns.is_empty();
         println!(
-            "campaign start profile: {map} (Lv {}, {} HP, shield={}, grenades={}, eridium={}, ${})",
+            "campaign start profile: {map} (Lv {}, {} HP, unarmed={}, shield={}, grenades={}, eridium={}, ${})",
             campaign_profile.level,
             ow_core::fmt::fmt_f(f64::from(campaign_profile.max_health), 0),
+            starts_unarmed_effective,
             campaign_profile.equip_starter_shield,
             campaign_profile.starting_grenades,
             campaign_profile.starting_eridium,
@@ -2648,6 +2734,7 @@ fn prepare_windowed_play_map(
                 wv_cooked,
                 wv_map,
                 is_menu_map,
+                already_has_first_gun,
                 wv_roll_guns,
                 wv_spec,
                 p1_tx,
@@ -2784,6 +2871,7 @@ fn prepare_windowed_play_map(
     let mut pre_loot_weapon_pool: Option<Vec<ow_host::loadout::LoadoutSlot>> = None;
     let mut pre_backpack_weapon_pool: Option<Vec<ow_host::loadout::LoadoutSlot>> = None;
     let mut pre_starter_gear: Option<(ow_host::inventory::RolledStarterGear, Vec<String>)> = None;
+    let mut starter_pistol_slot: Option<ow_host::loadout::LoadoutSlot> = None;
     let (play_loadout, gun, weapon_override, loadout_used_dlc_scope) = if let Some(p1_rx) = startup_workers.phase1_rx.take() {
         let phase1 = match p1_rx.recv() {
             Ok(Ok(p1)) => *p1,
@@ -2803,6 +2891,7 @@ fn prepare_windowed_play_map(
         pre_loot_weapon_pool = Some(phase1.loot_weapon_pool);
         pre_backpack_weapon_pool = Some(phase1.backpack_weapon_pool);
         pre_starter_gear = Some((phase1.rolled_gear, phase1.gear_notes));
+        starter_pistol_slot = phase1.starter_pistol_slot;
         (
             phase1.play_loadout,
             phase1.gun,
@@ -3214,7 +3303,7 @@ fn prepare_windowed_play_map(
     );
     // Maya's first-person arms (lane H6-SKIN / G4): `--arms DIR` loads UModel `.psk`/`.psa` clips + Siren textures;
     // with no `--arms` flag, decodes `GD_Siren_Streaming_SF.upk` -> `Char_Siren.Hands_Siren` natively with textures.
-    let arms = match &window.arms {
+    let mut arms = match &window.arms {
         Some(dir) => match ow_host::anim::arms::load(&mut defs, &mut space, std::slice::from_ref(dir)) {
             Ok(arms) => {
                 let arm_mats = ow_host::viewmodel::resolve_arms_materials(
@@ -3276,6 +3365,11 @@ fn prepare_windowed_play_map(
             }
         }
     };
+    if play_loadout.as_ref().is_some_and(ow_host::loadout::PlayLoadout::is_empty)
+        && let Some(ref mut a) = arms
+    {
+        a.set_unarmed(true);
+    }
     if loading_cancelled(progress) {
         return Err((ExitCode::SUCCESS, String::new()));
     }
@@ -3289,6 +3383,10 @@ fn prepare_windowed_play_map(
     let mut dlc_weapon_ctx: Option<Box<DlcWeaponContext>> = None;
     let mut dlc_weapon_failed = false;
     let weapon_visuals = play_loadout.as_ref().map(|loadout| {
+        if loadout.is_empty() {
+            println!("weapons (3D Gestalt): unarmed start (waiting for Ep1_WeaponLocker pickup)");
+            return ow_host::viewmodel::LoadoutVisuals::new(Vec::new());
+        }
         let weap_started = Instant::now();
         let (visuals, reports) = if loadout_used_dlc_scope && has_dlc_roots {
             match DlcWeaponContext::open(&install.cooked) {
@@ -3939,6 +4037,33 @@ fn prepare_windowed_play_map(
         );
     }
 
+    let map_leaf_lower = map
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(&map)
+        .to_ascii_lowercase();
+    let map_stem_lower = map_leaf_lower
+        .strip_suffix(".upk")
+        .unwrap_or(&map_leaf_lower);
+    let cooked_ch1_anchors = if !is_menu_map
+        && matches!(
+            map_stem_lower,
+            "glacial_p" | "glacial" | "glacialintro_p" | "glacialintro" | "windshearwaste"
+        ) {
+        let anchors = ow_host::early_campaign::discover_cooked_chapter1_anchors(&scene);
+        println!(
+            "chapter1 anchors: claptrap_hub={}, pistol_cabinet={}, power_switch={}, knuckle_dragger={}",
+            anchors.claptrap_hub.is_some(),
+            anchors.pistol_cabinet.is_some(),
+            anchors.power_switch.is_some(),
+            anchors.knuckle_dragger.is_some(),
+        );
+        Some(anchors)
+    } else {
+        None
+    };
+
     // Move warm `PackageStore` handles (`Arc<Package>` refs) across the thread boundary while
     // dropping `!Send` `DefStore` instances right here on the loader thread.
     let package_store = defs.packages().preview_clone();
@@ -3965,6 +4090,7 @@ fn prepare_windowed_play_map(
         collision_world: collision.world,
         labels,
         play_loadout,
+        starter_pistol_slot,
         gun,
         fast_travel_stations,
         gameplay_link: gameplay.map(|(link, _)| link),
@@ -4003,6 +4129,7 @@ fn prepare_windowed_play_map(
         loot_containers,
         story_cast_handle,
         story_portals,
+        cooked_ch1_anchors,
         scripted,
     }))
 }
@@ -4040,6 +4167,7 @@ fn assemble_windowed_play_session(
         collision_world,
         labels,
         play_loadout,
+        starter_pistol_slot,
         gun,
         fast_travel_stations,
         gameplay_link,
@@ -4078,6 +4206,7 @@ fn assemble_windowed_play_session(
         loot_containers,
         story_cast_handle,
         story_portals,
+        cooked_ch1_anchors,
         scripted,
     } = *prepared;
 
@@ -4643,6 +4772,12 @@ fn assemble_windowed_play_session(
         );
     if let Some(loadout) = play_loadout {
         sim = sim.with_loadout(loadout);
+    }
+    if let Some(anchors) = cooked_ch1_anchors {
+        sim = sim.with_cooked_chapter1_anchors(anchors);
+    }
+    if starter_pistol_slot.is_some() {
+        sim = sim.with_starter_pistol_slot(starter_pistol_slot);
     }
     if carryover_save.is_none() || front_end {
         sim = sim.with_campaign_start_profile(&campaign_profile);
