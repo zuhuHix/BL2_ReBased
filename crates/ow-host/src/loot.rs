@@ -32,7 +32,10 @@ use crate::draw::world_affine;
 use crate::frame::{Affine, Placement as FramePlacement, ToEngine, rotator_axes};
 use crate::gear_visuals::GearVisualSpec;
 use crate::inventory::{GearItem, GearSlotKind};
-use crate::loadout::{LoadoutSlot, WeaponFamily, rarity_color_for_band};
+use crate::loadout::{
+    CookedGlobalsData, LoadoutSlot, WeaponFamily, installed_cooked_globals, rarity_color_for_band,
+    rarity_color_for_band_with,
+};
 use crate::sim::WorldAudioCue;
 
 #[cfg(test)]
@@ -258,21 +261,34 @@ impl LootPickupKind {
         }
     }
 
-    /// Borderlands rarity beam visual style `(color_rgb, height_uu, radius_uu, rarity_label)` (**UNVERIFIED**).
-    pub fn beam_style(&self) -> ([f32; 3], f32, f32, String) {
+    /// Borderlands rarity beam visual style `(color_rgb, height_uu, radius_uu, rarity_label)` evaluated against an
+    /// explicit optional [`CookedGlobalsData`] table (falls back to the `UNVERIFIED` stand-in palette when `None` or
+    /// unmatched; Lane PERF-2, **UNVERIFIED**).
+    pub fn beam_style_with(
+        &self,
+        globals: Option<&CookedGlobalsData>,
+    ) -> ([f32; 3], f32, f32, String) {
         match self {
             LootPickupKind::Cash { .. } => (LOOT_BEAM_COLOR_CASH, 94.0, 3.2, "Cash".to_string()),
             LootPickupKind::Ammo { .. } => (LOOT_BEAM_COLOR_AMMO, 90.0, 3.0, "Ammo".to_string()),
             LootPickupKind::Health { .. } => (LOOT_BEAM_COLOR_HEALTH, 90.0, 3.0, "Health".to_string()),
             LootPickupKind::Weapon { slot } => {
-                let (color, height, radius) = beam_style_for_rarity(&slot.rarity_name);
+                let (color, height, radius) = beam_style_for_rarity_with(globals, &slot.rarity_name);
                 (color, height, radius, slot.rarity_name.clone())
             }
             LootPickupKind::Gear { item } => {
-                let (color, height, radius) = beam_style_for_rarity(&item.rarity_name);
+                let (color, height, radius) = beam_style_for_rarity_with(globals, &item.rarity_name);
                 (color, height, radius, item.rarity_name.clone())
             }
         }
+    }
+
+    /// Borderlands rarity beam visual style `(color_rgb, height_uu, radius_uu, rarity_label)`, querying the
+    /// runtime-installed [`CookedGlobalsData`] when present and falling back cleanly to the `UNVERIFIED` stand-in
+    /// palette when absent.
+    pub fn beam_style(&self) -> ([f32; 3], f32, f32, String) {
+        let installed = installed_cooked_globals();
+        self.beam_style_with(installed.as_deref())
     }
 
     /// One-shot audio cue played when collecting this pickup.
@@ -286,8 +302,11 @@ impl LootPickupKind {
     }
 }
 
-fn beam_style_for_rarity(rarity_name: &str) -> ([f32; 3], f32, f32) {
-    let base = rarity_color_for_band(rarity_name);
+fn beam_style_for_rarity_with(
+    globals: Option<&CookedGlobalsData>,
+    rarity_name: &str,
+) -> ([f32; 3], f32, f32) {
+    let base = rarity_color_for_band_with(globals, rarity_name);
     let norm = rarity_name.trim().strip_prefix("RARITY_").unwrap_or(rarity_name.trim());
     let (height, radius, boost) = match norm.to_ascii_lowercase().as_str() {
         "uncommon" | "green" => (136.0, 3.9, 1.04),
@@ -300,6 +319,22 @@ fn beam_style_for_rarity(rarity_name: &str) -> ([f32; 3], f32, f32) {
         _ => (118.0, 3.5, 1.00),
     };
     ([base[0] * boost, base[1] * boost, base[2] * boost], height, radius)
+}
+
+/// Computes the HDR linear RGB loot beam pillar colour for `rarity_name` using an explicit optional
+/// [`CookedGlobalsData`] table (falls back to the `UNVERIFIED` stand-in palette when `None` or unmatched; Lane PERF-2).
+pub fn beam_color_for_rarity_with(
+    globals: Option<&CookedGlobalsData>,
+    rarity_name: &str,
+) -> [f32; 3] {
+    beam_style_for_rarity_with(globals, rarity_name).0
+}
+
+/// Computes the HDR linear RGB loot beam pillar colour for `rarity_name`, preferring the runtime-installed
+/// [`CookedGlobalsData`] rarity table and falling back cleanly when absent (Lane PERF-2).
+pub fn beam_color_for_rarity(rarity_name: &str) -> [f32; 3] {
+    let installed = installed_cooked_globals();
+    beam_color_for_rarity_with(installed.as_deref(), rarity_name)
 }
 
 /// Optional static-mesh & beam flavor override for ground pickups (Ammo Boxes, Grenade Pickups, Health Vials,
@@ -524,12 +559,14 @@ impl LootPickup {
         }
     }
 
-    pub fn beam_visual(&self) -> LootBeamVisual {
+    /// Builds the vertical rarity light pillar descriptor evaluated against an explicit optional
+    /// [`CookedGlobalsData`] table (falls back cleanly to `UNVERIFIED` stand-in colours when absent; Lane PERF-2).
+    pub fn beam_visual_with(&self, globals: Option<&CookedGlobalsData>) -> LootBeamVisual {
         let (color_rgb, height, radius, rarity_label) = if let Some(flavor) = self.flavor {
             let (c, h, r, lbl) = flavor.beam_style();
             (c, h, r, lbl.to_string())
         } else {
-            self.kind.beam_style()
+            self.kind.beam_style_with(globals)
         };
         LootBeamVisual {
             position: self.position,
@@ -538,6 +575,11 @@ impl LootPickup {
             radius,
             rarity_label,
         }
+    }
+
+    pub fn beam_visual(&self) -> LootBeamVisual {
+        let installed = installed_cooked_globals();
+        self.beam_visual_with(installed.as_deref())
     }
 
     /// Builds a ready-to-render 3D ground mesh visual recipe for this pickup (**UNVERIFIED** host stand-in).
@@ -1885,5 +1927,76 @@ mod perf_fast_load_tests {
         assert!(census.entries.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod cooked_globals_tests {
+    use super::*;
+    use crate::loadout::{CookedRarityColorEntry, GestaltParts};
+    use crate::weapon::WeaponStats;
+
+    fn synthetic_weapon_pickup(rarity: &str) -> LootPickup {
+        let stats = WeaponStats::new(24.0, 0.18, Some(1.0), Some(4000.0));
+        let slot = LoadoutSlot::new(
+            "ToyRepeater",
+            "Synth",
+            WeaponFamily::Pistol,
+            rarity,
+            4,
+            stats,
+            GestaltParts::default(),
+        );
+        LootPickup {
+            id: 42,
+            position: [10.0, 20.0, 30.0],
+            kind: LootPickupKind::Weapon { slot: Box::new(slot) },
+            source_container: None,
+            yaw_deg: 0.0,
+            flavor: None,
+            bounce_arc: None,
+        }
+    }
+
+    #[test]
+    fn loot_beam_color_uses_cooked_globals_when_present_and_falls_back_when_absent() {
+        let cooked = CookedGlobalsData {
+            rarity_colors: vec![
+                CookedRarityColorEntry {
+                    min_level: 3,
+                    max_level: 3,
+                    linear_rgb: [0.05, 0.25, 0.85],
+                    srgb_rgba: [64, 136, 238, 255],
+                },
+                CookedRarityColorEntry {
+                    min_level: 5,
+                    max_level: 5,
+                    linear_rgb: [0.90, 0.40, 0.04],
+                    srgb_rgba: [244, 169, 57, 255],
+                },
+            ],
+            player_damage_by_level_diff: Vec::new(),
+            ai_damage_by_level_diff: Vec::new(),
+        };
+
+        let rare_pickup = synthetic_weapon_pickup("Rare");
+        let default_beam = rare_pickup.beam_visual_with(None);
+        let cooked_beam = rare_pickup.beam_visual_with(Some(&cooked));
+        assert!(default_beam.is_valid());
+        assert!(cooked_beam.is_valid());
+        assert_ne!(default_beam.color_rgb, cooked_beam.color_rgb);
+        // Rare pillar applies 1.10 HDR boost to cooked linear RGB.
+        assert!((cooked_beam.color_rgb[0] - 0.05 * 1.10).abs() < 1e-5);
+        assert!((cooked_beam.color_rgb[1] - 0.25 * 1.10).abs() < 1e-5);
+        assert!((cooked_beam.color_rgb[2] - 0.85 * 1.10).abs() < 1e-5);
+
+        // Unmatched tier ("Epic", level 4) falls back cleanly to default stand-in beam color.
+        let epic_default = beam_color_for_rarity_with(None, "Epic");
+        let epic_with_partial = beam_color_for_rarity_with(Some(&cooked), "Epic");
+        assert_eq!(epic_default, epic_with_partial);
+
+        // Cash/Ammo/Health static pickups stay unchanged regardless of cooked rarity table.
+        let cash = LootPickupKind::Cash { amount: 50 };
+        assert_eq!(cash.beam_style_with(None), cash.beam_style_with(Some(&cooked)));
     }
 }

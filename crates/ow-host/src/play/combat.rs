@@ -380,6 +380,38 @@ impl HostTargetRegistry {
     }
 }
 
+/// Evaluates the level-difference combat damage multiplier against an explicit runtime-extracted
+/// [`crate::loadout::CookedGlobalsData`] table, clamped safely to `0.01..=10.0` (returns `1.0` if the table is empty
+/// or yields a non-finite scale; Lane PERF-2, **UNVERIFIED**).
+pub fn level_difference_damage_multiplier_with(
+    globals: &crate::loadout::CookedGlobalsData,
+    attacker_level: u32,
+    target_level: u32,
+    attacker_is_player: bool,
+) -> f32 {
+    crate::loadout::level_difference_damage_multiplier_with(
+        globals,
+        attacker_level,
+        target_level,
+        attacker_is_player,
+    )
+}
+
+/// Evaluates the level-difference combat damage multiplier using the runtime-installed
+/// [`crate::loadout::CookedGlobalsData`] (`PlayerDamageScaleByLevelDifference` / `AIDamageScaleByLevelDifference`),
+/// returning `1.0` when cooked globals are not installed so synthetic combat tests and `--slice-gate` stay identical
+/// (Lane PERF-2, **UNVERIFIED**).
+pub fn level_difference_damage_multiplier(
+    attacker_level: u32,
+    target_level: u32,
+    attacker_is_player: bool,
+) -> f32 {
+    let Some(globals) = crate::loadout::installed_cooked_globals() else {
+        return 1.0;
+    };
+    level_difference_damage_multiplier_with(&globals, attacker_level, target_level, attacker_is_player)
+}
+
 /// Linear HDR RGB glow color for each Borderlands 2 damage element (clean-room host approximation, **UNVERIFIED**).
 pub const fn element_vfx_color(element: DamageElement) -> [f32; 3] {
     match element {
@@ -1357,16 +1389,19 @@ impl PlayWorld {
         if !raw_damage.is_finite() || raw_damage <= 0.0 {
             return None;
         }
+        let player_level = self.player_level;
         let (archetype, is_boss, enemy_loc, outcome) = {
             let director = self.world_encounters.as_mut()?;
-            let (archetype, is_boss, enemy_loc) = {
+            let (archetype, is_boss, enemy_loc, enemy_level) = {
                 let e = director.enemy(entity_id)?;
                 if !e.is_alive() {
                     return None;
                 }
-                (e.archetype, e.is_boss, e.location)
+                (e.archetype, e.is_boss, e.location, e.enemy_level)
             };
-            let outcome = director.apply_damage(entity_id, raw_damage, element)?;
+            let level_mult = level_difference_damage_multiplier(player_level, enemy_level, true);
+            let scaled_damage = raw_damage * level_mult;
+            let outcome = director.apply_damage(entity_id, scaled_damage, element)?;
             if !outcome.killed
                 && let Some(dot_kind) = element
                 && status_duration.is_finite()
@@ -1620,10 +1655,16 @@ impl PlayWorld {
             self.maybe_trigger_host_second_wind();
         }
 
-        // Apply melee hits against the player.
+        // Apply melee hits against the player (scaled by cooked AIDamageScaleByLevelDifference when installed).
         for hit in report.melee_hits {
             let origin = [f64::from(hit.origin[0]), f64::from(hit.origin[1]), f64::from(hit.origin[2])];
-            self.apply_incoming_world_enemy_damage(hit.damage, origin);
+            let attacker_level = self
+                .world_encounters
+                .as_ref()
+                .and_then(|d| d.enemy(hit.attacker_id))
+                .map_or(self.player_level, |e| e.enemy_level);
+            let level_mult = level_difference_damage_multiplier(attacker_level, self.player_level, false);
+            self.apply_incoming_world_enemy_damage(hit.damage * level_mult, origin);
         }
 
         // Spawn in-flight projectiles fired by ranged enemies.
@@ -2810,5 +2851,87 @@ impl PlayWorld {
         }
         let boss_enemy_hud = best_boss.map(|(_, _, b)| b);
         (target_enemy_hud, boss_enemy_hud, fallback_bars)
+    }
+}
+
+#[cfg(test)]
+mod level_damage_tests {
+    use super::*;
+    use crate::loadout::{
+        CookedGlobalsData, CookedLevelDamageEntry, LEVEL_DIFF_DAMAGE_MAX_MULT,
+        LEVEL_DIFF_DAMAGE_MIN_MULT,
+    };
+
+    fn synthetic_damage_globals() -> CookedGlobalsData {
+        CookedGlobalsData {
+            rarity_colors: Vec::new(),
+            player_damage_by_level_diff: vec![
+                CookedLevelDamageEntry {
+                    level_diff: 2,
+                    higher_level_attacker_scale: 1.4,
+                    lower_level_attacker_scale: 0.7,
+                },
+                CookedLevelDamageEntry {
+                    level_diff: 6,
+                    higher_level_attacker_scale: 2.2,
+                    lower_level_attacker_scale: 0.2,
+                },
+                CookedLevelDamageEntry {
+                    level_diff: 12,
+                    higher_level_attacker_scale: 40.0, // tests upper safety clamp (10.0)
+                    lower_level_attacker_scale: 0.002, // tests lower safety clamp (0.01)
+                },
+            ],
+            ai_damage_by_level_diff: vec![
+                CookedLevelDamageEntry {
+                    level_diff: 1,
+                    higher_level_attacker_scale: 1.25,
+                    lower_level_attacker_scale: 0.85,
+                },
+                CookedLevelDamageEntry {
+                    level_diff: 4,
+                    higher_level_attacker_scale: 2.0,
+                    lower_level_attacker_scale: 0.5,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn level_difference_damage_multiplier_with_evaluates_player_and_ai_tables_with_interpolation_and_clamps() {
+        let g = synthetic_damage_globals();
+
+        // Equal levels always yield 1.0 for both player and AI attackers.
+        assert!((level_difference_damage_multiplier_with(&g, 8, 8, true) - 1.0).abs() < 1e-6);
+        assert!((level_difference_damage_multiplier_with(&g, 8, 8, false) - 1.0).abs() < 1e-6);
+
+        // Exact player entries: higher attacker vs lower attacker.
+        assert!((level_difference_damage_multiplier_with(&g, 10, 8, true) - 1.4).abs() < 1e-6);
+        assert!((level_difference_damage_multiplier_with(&g, 8, 10, true) - 0.7).abs() < 1e-6);
+
+        // Sparse midpoint interpolation (diff = 4 midway between 2 and 6).
+        assert!((level_difference_damage_multiplier_with(&g, 12, 8, true) - 1.8).abs() < 1e-5);
+        assert!((level_difference_damage_multiplier_with(&g, 8, 12, true) - 0.45).abs() < 1e-5);
+
+        // Extreme synthetic entries clamp cleanly to 0.01..=10.0 (including diffs past max table entry).
+        assert!(
+            (level_difference_damage_multiplier_with(&g, 30, 8, true) - LEVEL_DIFF_DAMAGE_MAX_MULT).abs()
+                < 1e-6
+        );
+        assert!(
+            (level_difference_damage_multiplier_with(&g, 8, 30, true) - LEVEL_DIFF_DAMAGE_MIN_MULT).abs()
+                < 1e-6
+        );
+
+        // AI attacker table (attacker_is_player = false).
+        assert!((level_difference_damage_multiplier_with(&g, 9, 8, false) - 1.25).abs() < 1e-6);
+        assert!((level_difference_damage_multiplier_with(&g, 8, 9, false) - 0.85).abs() < 1e-6);
+        assert!((level_difference_damage_multiplier_with(&g, 20, 8, false) - 2.0).abs() < 1e-6);
+        assert!((level_difference_damage_multiplier_with(&g, 8, 20, false) - 0.5).abs() < 1e-6);
+
+        // Empty table returns 1.0 safely.
+        let empty = CookedGlobalsData::default();
+        assert!((level_difference_damage_multiplier_with(&empty, 15, 3, true) - 1.0).abs() < 1e-6);
+        assert!((level_difference_damage_multiplier_with(&empty, 15, 3, false) - 1.0).abs() < 1e-6);
     }
 }
