@@ -54,7 +54,9 @@
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
+#[cfg(not(test))]
+use std::sync::RwLock;
 
 use ow_attr::AttributeSystem;
 use ow_attr::api::{AttrError, AttrWorld, EvalCx, GlobalSlots, NumForms, WorldParts};
@@ -656,8 +658,23 @@ impl CookedGlobalsData {
             .map(|e| e.srgb_rgba)
     }
 
+    /// Returns the cooked normalized sRGB `[r, g, b]` (`0.0..=1.0`) for `rarity_level` from the first matching
+    /// `RarityLevelColors` entry (matches the sRGB `[0..1]` contract of UI/card/gear callers).
+    pub fn rarity_srgb_f32_for_level(&self, rarity_level: i32) -> Option<[f32; 3]> {
+        self.rarity_srgb_for_level(rarity_level)
+            .map(|[r, g, b, _]| [f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0])
+    }
+
     /// Resolves a rarity tier name (`"Common"`, `"Uncommon"`, `"Rare"`, `"Epic"`, `"Legendary"`, `"E-Tech"`,
-    /// `"Seraph"`, `"Pearlescent"`, `"Rainbow"`, or `"RARITY_*"`) through this table's cooked `RarityLevelColors`.
+    /// `"Seraph"`, `"Pearlescent"`, `"Rainbow"`, or `"RARITY_*"`) to normalized sRGB `[0.0..=1.0]` through this
+    /// table's cooked `RarityLevelColors`.
+    pub fn rarity_srgb_f32_for_band(&self, rarity_name: &str) -> Option<[f32; 3]> {
+        self.rarity_srgb_f32_for_level(rarity_level_for_band(rarity_name))
+    }
+
+    /// Resolves a rarity tier name (`"Common"`, `"Uncommon"`, `"Rare"`, `"Epic"`, `"Legendary"`, `"E-Tech"`,
+    /// `"Seraph"`, `"Pearlescent"`, `"Rainbow"`, or `"RARITY_*"`) to linear RGB through this table's cooked
+    /// `RarityLevelColors` (for HDR 3D VFX such as loot beams).
     pub fn rarity_color_for_band(&self, rarity_name: &str) -> Option<[f32; 3]> {
         self.rarity_color_for_level(rarity_level_for_band(rarity_name))
     }
@@ -690,33 +707,60 @@ impl CookedGlobalsData {
     }
 }
 
+#[cfg(not(test))]
 static COOKED_GLOBALS_CACHE: RwLock<Option<Arc<CookedGlobalsData>>> = RwLock::new(None);
 
-/// Installs runtime-loaded [`CookedGlobalsData`] into the process-wide cache so `rarity_color_for_band`, loot beams,
-/// and combat level-difference damage scaling use real cooked `Startup.upk` data.
+#[cfg(test)]
+thread_local! {
+    /// Thread-isolated runtime cache under `#[cfg(test)]` so parallel unit tests calling
+    /// `install_cooked_globals` / `clear_cooked_globals` never leak into sibling test threads.
+    static TEST_COOKED_GLOBALS_CACHE: std::cell::RefCell<Option<Arc<CookedGlobalsData>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Installs runtime-loaded [`CookedGlobalsData`] into the process-wide cache (thread-local under `#[cfg(test)]`)
+/// so `rarity_color_for_band`, loot beams, and combat level-difference damage scaling use real cooked `Startup.upk`
+/// data.
 pub fn install_cooked_globals(data: CookedGlobalsData) -> Arc<CookedGlobalsData> {
     let arc = Arc::new(data);
+    #[cfg(not(test))]
     match COOKED_GLOBALS_CACHE.write() {
         Ok(mut guard) => *guard = Some(Arc::clone(&arc)),
         Err(poisoned) => *poisoned.into_inner() = Some(Arc::clone(&arc)),
     }
+    #[cfg(test)]
+    TEST_COOKED_GLOBALS_CACHE.with(|cell| {
+        *cell.borrow_mut() = Some(Arc::clone(&arc));
+    });
     arc
 }
 
-/// Clears the process-wide [`CookedGlobalsData`] runtime cache (reverting callers to `UNVERIFIED` stand-in fallbacks).
+/// Clears the [`CookedGlobalsData`] runtime cache (reverting callers to `UNVERIFIED` stand-in fallbacks).
 pub fn clear_cooked_globals() {
+    #[cfg(not(test))]
     match COOKED_GLOBALS_CACHE.write() {
         Ok(mut guard) => *guard = None,
         Err(poisoned) => *poisoned.into_inner() = None,
     }
+    #[cfg(test)]
+    TEST_COOKED_GLOBALS_CACHE.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
 }
 
-/// Returns the currently installed process-wide [`CookedGlobalsData`], or `None` when running without installed
-/// cooked globals (e.g. offline synthetic unit tests).
+/// Returns the currently installed [`CookedGlobalsData`], or `None` when running without installed cooked globals
+/// (e.g. offline synthetic unit tests).
 pub fn installed_cooked_globals() -> Option<Arc<CookedGlobalsData>> {
-    match COOKED_GLOBALS_CACHE.read() {
-        Ok(guard) => guard.as_ref().map(Arc::clone),
-        Err(poisoned) => poisoned.into_inner().as_ref().map(Arc::clone),
+    #[cfg(not(test))]
+    {
+        match COOKED_GLOBALS_CACHE.read() {
+            Ok(guard) => guard.as_ref().map(Arc::clone),
+            Err(poisoned) => poisoned.into_inner().as_ref().map(Arc::clone),
+        }
+    }
+    #[cfg(test)]
+    {
+        TEST_COOKED_GLOBALS_CACHE.with(|cell| cell.borrow().as_ref().map(Arc::clone))
     }
 }
 
@@ -833,7 +877,9 @@ fn parse_level_damage_from_prop_items(items: &[PropValue]) -> Vec<CookedLevelDam
 pub fn load_cooked_globals_from_package(pkg: &Package) -> Result<CookedGlobalsData, String> {
     let mut globals_export: Option<i32> = None;
     for raw_idx in 1..=pkg.exports.len() {
-        let idx = raw_idx as i32;
+        let Ok(idx) = i32::try_from(raw_idx) else {
+            break;
+        };
         if let Ok(path) = pkg.path_of(idx)
             && path.eq_ignore_ascii_case(COOKED_GLOBALS_PATH)
         {
@@ -877,8 +923,9 @@ pub fn load_cooked_globals_from_package(pkg: &Package) -> Result<CookedGlobalsDa
                             None
                         }
                     });
-                    if let (Some(min_level), Some(max_level), Some((linear_rgb, srgb_rgba))) =
-                        (int_field("MinLevel"), int_field("MaxLevel"), color)
+                    let min_level = int_field("MinLevel").unwrap_or(0);
+                    let max_level = int_field("MaxLevel").unwrap_or(0);
+                    if let Some((linear_rgb, srgb_rgba)) = color
                         && min_level <= max_level
                     {
                         data.rarity_colors.push(CookedRarityColorEntry {
@@ -1143,10 +1190,22 @@ fn fallback_rarity_color_for_band(rarity_name: &str) -> [f32; 3] {
     }
 }
 
-/// Resolves display colour (`[r, g, b]` in `0.0..=1.0`) for `rarity_name`, preferring explicit runtime-extracted
-/// `CookedGlobalsData::rarity_color_for_band` when present and falling back to the `UNVERIFIED` host stand-in palette
-/// when absent or unmatched.
+/// Resolves normalized sRGB display colour (`[r, g, b]` in `0.0..=1.0`) for `rarity_name`, preferring explicit
+/// runtime-extracted `CookedGlobalsData::rarity_srgb_f32_for_band` when present and falling back to the `UNVERIFIED`
+/// host stand-in sRGB palette when absent or unmatched (matches UI/card/gear sRGB callers with zero double-gamma).
 pub fn rarity_color_for_band_with(globals: Option<&CookedGlobalsData>, rarity_name: &str) -> [f32; 3] {
+    if let Some(cooked) = globals
+        && let Some(rgb) = cooked.rarity_srgb_f32_for_band(rarity_name)
+    {
+        return rgb;
+    }
+    fallback_rarity_color_for_band(rarity_name)
+}
+
+/// Resolves linear RGB colour for `rarity_name` (for HDR 3D VFX such as loot beams), preferring explicit
+/// runtime-extracted `CookedGlobalsData::rarity_color_for_band` when present and falling back to the `UNVERIFIED`
+/// host stand-in palette when absent or unmatched.
+pub fn rarity_linear_color_for_band_with(globals: Option<&CookedGlobalsData>, rarity_name: &str) -> [f32; 3] {
     if let Some(cooked) = globals
         && let Some(rgb) = cooked.rarity_color_for_band(rarity_name)
     {
@@ -1155,7 +1214,7 @@ pub fn rarity_color_for_band_with(globals: Option<&CookedGlobalsData>, rarity_na
     fallback_rarity_color_for_band(rarity_name)
 }
 
-/// Display colour (`[r, g, b]` in `0.0..=1.0`) for a rarity tier: uses runtime-loaded
+/// Normalized sRGB display colour (`[r, g, b]` in `0.0..=1.0`) for a rarity tier: uses runtime-loaded
 /// `GD_Globals.General.Globals.RarityLevelColors` whenever [`install_cooked_globals`] has been called, falling back
 /// to the **UNVERIFIED** host stand-in palette only when no cooked globals are installed.
 pub fn rarity_color_for_band(rarity_name: &str) -> [f32; 3] {

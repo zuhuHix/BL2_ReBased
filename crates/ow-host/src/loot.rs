@@ -34,7 +34,7 @@ use crate::gear_visuals::GearVisualSpec;
 use crate::inventory::{GearItem, GearSlotKind};
 use crate::loadout::{
     CookedGlobalsData, LoadoutSlot, WeaponFamily, installed_cooked_globals, rarity_color_for_band,
-    rarity_color_for_band_with,
+    rarity_linear_color_for_band_with,
 };
 use crate::sim::WorldAudioCue;
 
@@ -306,7 +306,7 @@ fn beam_style_for_rarity_with(
     globals: Option<&CookedGlobalsData>,
     rarity_name: &str,
 ) -> ([f32; 3], f32, f32) {
-    let base = rarity_color_for_band_with(globals, rarity_name);
+    let base = rarity_linear_color_for_band_with(globals, rarity_name);
     let norm = rarity_name.trim().strip_prefix("RARITY_").unwrap_or(rarity_name.trim());
     let (height, radius, boost) = match norm.to_ascii_lowercase().as_str() {
         "uncommon" | "green" => (136.0, 3.9, 1.04),

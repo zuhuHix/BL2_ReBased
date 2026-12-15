@@ -2342,9 +2342,23 @@ fn cooked_globals_rarity_lookup_range_matching_and_band_fallback() {
     assert_eq!(globals.rarity_color_for_level(99), None);
     assert_eq!(globals.rarity_srgb_for_level(99), None);
 
-    // Band lookup uses cooked table when matched and falls back cleanly when unmatched or absent.
-    assert_eq!(rarity_color_for_band_with(Some(&globals), "RARITY_Uncommon"), [0.10, 0.70, 0.20]);
-    assert_eq!(rarity_color_for_band_with(Some(&globals), "Epic"), [0.50, 0.15, 0.85]);
+    // Band lookup returns normalized sRGB [0..1] for UI/card callers and linear RGB via the linear accessor.
+    let uncommon_srgb = rarity_color_for_band_with(Some(&globals), "RARITY_Uncommon");
+    assert!((uncommon_srgb[0] - 89.0 / 255.0).abs() < 1e-6);
+    assert!((uncommon_srgb[1] - 218.0 / 255.0).abs() < 1e-6);
+    assert!((uncommon_srgb[2] - 123.0 / 255.0).abs() < 1e-6);
+    let epic_srgb = rarity_color_for_band_with(Some(&globals), "Epic");
+    assert!((epic_srgb[0] - 187.0 / 255.0).abs() < 1e-6);
+    assert!((epic_srgb[1] - 108.0 / 255.0).abs() < 1e-6);
+    assert!((epic_srgb[2] - 238.0 / 255.0).abs() < 1e-6);
+    assert_eq!(
+        rarity_linear_color_for_band_with(Some(&globals), "RARITY_Uncommon"),
+        [0.10, 0.70, 0.20]
+    );
+    assert_eq!(
+        rarity_linear_color_for_band_with(Some(&globals), "Epic"),
+        [0.50, 0.15, 0.85]
+    );
     assert_eq!(
         rarity_color_for_band_with(Some(&globals), "Legendary"),
         rarity_color_for_band_with(None, "Legendary"),
@@ -2560,7 +2574,16 @@ fn install_and_clear_cooked_globals_runtime_cache_roundtrip() {
     let installed = install_cooked_globals(synthetic.clone());
     assert_eq!(*installed, synthetic);
     assert!(installed_cooked_globals().is_some());
-    assert_eq!(rarity_color_for_band("Seraph"), [0.88, 0.12, 0.44]);
+    // `rarity_color_for_band` preserves the normalized sRGB [0..1] UI contract (no double-gamma darkening),
+    // while `rarity_linear_color_for_band_with` provides HDR linear RGB for 3D VFX beams.
+    let seraph_srgb = rarity_color_for_band("Seraph");
+    assert!((seraph_srgb[0] - 241.0 / 255.0).abs() < 1e-6);
+    assert!((seraph_srgb[1] - 97.0 / 255.0).abs() < 1e-6);
+    assert!((seraph_srgb[2] - 176.0 / 255.0).abs() < 1e-6);
+    assert_eq!(
+        rarity_linear_color_for_band_with(Some(&synthetic), "Seraph"),
+        [0.88, 0.12, 0.44]
+    );
     assert!((level_difference_damage_multiplier(10, 8, true) - 1.5).abs() < 1e-6);
 
     clear_cooked_globals();
