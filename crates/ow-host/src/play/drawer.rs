@@ -1618,8 +1618,8 @@ impl PlayDrawer {
         let backdrop = if let Some(inv_view) = inventory_ui {
             inventory_backdrop_for_tab(Some(inv_view), wants_inv_3d).with_transition(shot_transition_t)
         } else if front_end_menu.is_some() {
-            // WD4: transparent TitleMenusClik composites directly over the live 3D Sanctuary/world scene.
-            InventoryBackdropParams::disabled()
+            // Moody overcast vignette behind transparent TitleMenusClik on the live 3D Menumap stage.
+            front_end_menu_backdrop()
         } else if pause_menu.is_some() {
             pause_menu_backdrop()
         } else if vendor_ui.is_some() || fast_travel_menu.is_some() {
@@ -3461,8 +3461,8 @@ impl Drawer for PlayDrawer {
             self.inv_presentation
                 .backdrop_for_tab(self.inventory_ui.as_deref(), wants_inv_3d)
         } else if self.front_end_menu.is_some() {
-            // WD4: transparent TitleMenusClik composites directly over the live 3D Sanctuary/world scene.
-            InventoryBackdropParams::disabled()
+            // Moody overcast vignette behind transparent TitleMenusClik on the live 3D Menumap stage.
+            front_end_menu_backdrop()
         } else if self.pause_menu.is_some() {
             pause_menu_backdrop()
         } else if self.vendor_ui.is_some() || self.fast_travel_menu.is_some() {

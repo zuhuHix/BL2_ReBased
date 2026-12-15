@@ -83,6 +83,13 @@ pub const FAST_TRAVEL_MAX_MISSION_LINES: usize = 4;
 /// Opacity (`_alpha`) applied to the decorative background `ring` (`UNVERIFIED` host calibration).
 const FAST_TRAVEL_RING_ALPHA: f64 = 32.0;
 
+/// Stage-space scale (%) and `(dx, dy)` offset applied to `teleport` on boot so the Pandora map
+/// panel clears the 3rd-person profile Vault Hunter on the right (`x ~ 0.895`) matching
+/// `02_real_fast_travel_menu.png` (`UNVERIFIED` host layout calibration).
+const FAST_TRAVEL_TELEPORT_SCALE_PCT: f64 = 86.0;
+const FAST_TRAVEL_TELEPORT_SHIFT_X: f64 = -46.0;
+const FAST_TRAVEL_TELEPORT_SHIFT_Y: f64 = 36.0;
+
 /// Universal footer tooltip colour and size (`#A4E8F3` at `SIZE="15"`, matching StatusMenu /
 /// Vendor / Pause menus; layout inside `FastTravelStation` remains `UNVERIFIED`).
 const TOOLTIP_COLOR: &str = "#A4E8F3";
@@ -960,6 +967,16 @@ impl Bl2FastTravelMovieDriver {
         }
         if has_teleport {
             self.finish_intro_tweens(player)?;
+            // Scale and shift `teleport` slightly left so the Pandora map clears 3rd-person Maya
+            // standing in profile on the right (`02_real_fast_travel_menu.png`; UNVERIFIED).
+            let cur_x = self.get_number(player, "teleport._x")?;
+            let cur_y = self.get_number(player, "teleport._y")?;
+            if cur_x.is_finite() && cur_y.is_finite() {
+                let _ = self.set_number(player, "teleport._xscale", FAST_TRAVEL_TELEPORT_SCALE_PCT);
+                let _ = self.set_number(player, "teleport._yscale", FAST_TRAVEL_TELEPORT_SCALE_PCT);
+                let _ = self.set_number(player, "teleport._x", cur_x + FAST_TRAVEL_TELEPORT_SHIFT_X);
+                let _ = self.set_number(player, "teleport._y", cur_y + FAST_TRAVEL_TELEPORT_SHIFT_Y);
+            }
             // Initialize header labels only when empty or unresolved `$<StringAliasMap:...>`
             // placeholders remain, preserving any `.int` localization already resolved into the SWF.
             if self.clip_exists(player, "teleport.fastTravelTab")?

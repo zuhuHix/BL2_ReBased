@@ -1359,3 +1359,106 @@ fn virtual_load_movie_list_keys_and_get_bounds_work_in_headless_player() {
         AsValue::String("siren".to_string())
     );
 }
+
+#[test]
+fn scaleform_package_url_argument_rewrites_on_custom_method_when_virtual_asset_registered() {
+    // Minimal synthetic SWF defining `p1.SetPortrait = function(u) { this.lastUrl = u; }`.
+    let mut a = Avm1Asm::new();
+    a.push_i32(1);
+    a.push_str("p1");
+    a.push_i32(2);
+    a.push_str("_root");
+    a.op(OP_GET_VAR);
+    a.push_str("createEmptyMovieClip");
+    a.op(OP_CALL_METHOD);
+    a.store_reg(0);
+    a.op(OP_POP);
+
+    // Define `p1.SetPortrait(url)` storing `p1.lastUrl = url`.
+    let mut body = Avm1Asm::new();
+    body.push_str("p1");
+    body.op(OP_GET_VAR);
+    body.push_str("lastUrl");
+    body.push_str("url");
+    body.op(OP_GET_VAR);
+    body.op(OP_SET_MEMBER);
+    let body_bytes = body.finish();
+
+    a.push_reg(0);
+    a.push_str("SetPortrait");
+    let mut fn_payload = Vec::new();
+    fn_payload.push(0); // anonymous function
+    fn_payload.extend_from_slice(&1u16.to_le_bytes()); // 1 param
+    fn_payload.extend_from_slice(b"url\0");
+    fn_payload.extend_from_slice(&(body_bytes.len() as u16).to_le_bytes());
+    a.op_payload(OP_DEFINE_FUNCTION, &fn_payload);
+    a.code.extend_from_slice(&body_bytes);
+    a.op(OP_SET_MEMBER);
+    a.op(OP_END);
+    let root_swf = build_synthetic_swf(Compression::None, 9, 24.0, Some(&a.finish()));
+
+    let child_swf = build_synthetic_swf(Compression::None, 9, 24.0, None);
+
+    // 1. With virtual asset registered, Scaleform `/ package/...` arg is rewritten to canonical relative path.
+    let mut player_vfs = RuffleMoviePlayer::new_headless();
+    let mut vfs = BTreeMap::new();
+    vfs.insert("UI_CharacterPortraits/Siren.swf".to_string(), child_swf);
+    player_vfs.register_virtual_assets(vfs).unwrap();
+    let h_vfs = player_vfs
+        .load(&MovieDescriptor::new("UI_StatusMenu/StatusMenu.swf", root_swf.clone()))
+        .unwrap();
+    player_vfs
+        .invoke(
+            h_vfs,
+            "p1.SetPortrait",
+            &[AsValue::String("/ package/UI_CharacterPortraits/Siren".to_string())],
+        )
+        .unwrap();
+    assert_eq!(
+        player_vfs.get_variable(h_vfs, "p1.lastUrl").unwrap(),
+        AsValue::String("../ui_characterportraits/siren.swf".to_string())
+    );
+    // Percent-encoded `/%20package/...` also resolves cleanly.
+    player_vfs
+        .invoke(
+            h_vfs,
+            "p1.SetPortrait",
+            &[AsValue::String("/%20package/UI_CharacterPortraits/Siren".to_string())],
+        )
+        .unwrap();
+    assert_eq!(
+        player_vfs.get_variable(h_vfs, "p1.lastUrl").unwrap(),
+        AsValue::String("../ui_characterportraits/siren.swf".to_string())
+    );
+    // Missing or path-traversal `/ package/...` URLs are redirected to the missing sentinel so
+    // `NullNavigatorBackend` can never escape the virtual staging directory.
+    for blocked in [
+        "/ package/UI_CharacterPortraits/DoesNotExist",
+        "/ package/../../Windows/win.ini",
+    ] {
+        player_vfs
+            .invoke(h_vfs, "p1.SetPortrait", &[AsValue::String(blocked.to_string())])
+            .unwrap();
+        assert_eq!(
+            player_vfs.get_variable(h_vfs, "p1.lastUrl").unwrap(),
+            AsValue::String(MISSING_VIRTUAL_ASSET_SENTINEL.to_string())
+        );
+    }
+
+    // 2. Without virtual assets (synthetic mock), raw `/ package/...` string is preserved unchanged.
+    let mut player_bare = RuffleMoviePlayer::new_headless();
+    let h_bare = player_bare
+        .load(&MovieDescriptor::new("UI_StatusMenu/StatusMenu.swf", root_swf))
+        .unwrap();
+    player_bare
+        .invoke(
+            h_bare,
+            "p1.SetPortrait",
+            &[AsValue::String("/ package/UI_CharacterPortraits/Siren".to_string())],
+        )
+        .unwrap();
+    assert_eq!(
+        player_bare.get_variable(h_bare, "p1.lastUrl").unwrap(),
+        AsValue::String("/ package/UI_CharacterPortraits/Siren".to_string())
+    );
+}

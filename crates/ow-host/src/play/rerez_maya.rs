@@ -14,8 +14,8 @@ pub(super) struct LoadedRerezMaya {
     pub(super) body_palette: Vec<Mat4>,
     pub(super) body_gpu: SkinnedMesh,
     pub(super) head: Option<(Skeleton, Vec<Mat4>, SkinnedMesh)>,
-    /// Bound `Idle_Inventory` (or fallback idle) clip for live podium animation (`None` for
-    /// hologram mode or when no clip bound).
+    /// Bound `Idle_Inventory` (or fallback idle) clip for live podium & New-U Re-Rez hologram
+    /// animation (`None` when no clip bound).
     pub(super) idle_clip: Option<ow_assets::animation::BoundClip>,
     /// Master-pose bone-name transfer map from `head` skeleton bones to `body_skeleton` bones.
     pub(super) head_master_map: Vec<Option<usize>>,
@@ -89,12 +89,12 @@ pub(super) struct MayaRendererStyle {
 pub(super) fn maya_renderer_style(hologram: bool) -> MayaRendererStyle {
     if hologram {
         MayaRendererStyle {
-            emissive_color: [0.06, 0.38, 0.58],
-            ink_strength: 0.62,
-            specular_intensity: 0.24,
-            specular_power: 24.0,
-            metallic: 0.12,
-            rim_strength: 0.85,
+            emissive_color: [0.02, 0.24, 0.44],
+            ink_strength: 0.68,
+            specular_intensity: 0.28,
+            specular_power: 28.0,
+            metallic: 0.16,
+            rim_strength: 0.95,
         }
     } else {
         MayaRendererStyle {
@@ -275,7 +275,7 @@ impl RerezMayaRenderer {
         )
         .map_err(|e| format!("uploading {:?} body mesh: {e}", podium.id))?;
 
-        let idle_clip = if !hologram { podium.idle_clip } else { None };
+        let idle_clip = podium.idle_clip;
         let body_pose = if let Some(ref clip) = idle_clip {
             body_skeleton
                 .sample(clip, 0.0, crate::anim::pose::Wrap::Loop)
@@ -309,11 +309,8 @@ impl RerezMayaRenderer {
             .ok()?;
             let bone_map =
                 crate::inventory_scene::build_master_pose_map(&body_skeleton, &head_skel);
-            let head_pose = if !hologram {
-                crate::inventory_scene::evaluate_master_pose(&head_skel, &bone_map, &body_pose)
-            } else {
-                head_skel.bind_pose()
-            };
+            let head_pose =
+                crate::inventory_scene::evaluate_master_pose(&head_skel, &bone_map, &body_pose);
             let head_palette: Vec<Mat4> = skin_matrices(&head_skel, &head_pose)
                 .iter()
                 .map(Affine::to_engine)
@@ -413,6 +410,8 @@ impl RerezMayaRenderer {
             return;
         };
         let world_mat = world_affine.to_engine();
+        let elapsed = loaded.anim_origin.elapsed().as_secs_f64();
+        loaded.update_pose_at(elapsed);
         if loaded
             .body_gpu
             .skin(queue, encoder, &loaded.body_palette, &world_mat)
@@ -422,9 +421,9 @@ impl RerezMayaRenderer {
         }
         let mut rerez_lighting = *lighting;
         rerez_lighting.sky_upper = [
-            (rerez_lighting.sky_upper[0] * 0.5 + 0.18).min(1.5),
-            (rerez_lighting.sky_upper[1] * 0.5 + 0.85).min(1.5),
-            (rerez_lighting.sky_upper[2] * 0.5 + 1.10).min(1.5),
+            (rerez_lighting.sky_upper[0] * 0.45 + 0.06).min(1.4),
+            (rerez_lighting.sky_upper[1] * 0.45 + 0.36).min(1.4),
+            (rerez_lighting.sky_upper[2] * 0.45 + 0.68).min(1.4),
         ];
         loaded.body_gpu.set_view(queue, vp, &rerez_lighting);
         if let Some((_, head_palette, head_gpu)) = loaded.head.as_mut()
@@ -439,7 +438,7 @@ impl RerezMayaRenderer {
     /// Skins the active Vault Hunter's 3rd-person body + head at a `PlayerStandIn` actor location
     /// `feet_pos` (subtracting the live-confirmed `86.0 UU` `SkeletalMeshComponent.Translation.Z`
     /// offset so boots ground cleanly on the Pandora dirt) facing `rotation.yaw` under natural
-    /// scene `lighting`, animated in `Idle_Inventory` when `!hologram`, used for the live
+    /// scene `lighting`, animated in `Idle_Inventory`, used for the live
     /// `Menumap.upk` Front-End podium (`PlayerStandIn`; lane WE-INT / WE3 / WE-POLISH / WF2;
     /// AI-assisted (Antigravity / Gemini 4 Neon)).
     ///
@@ -670,8 +669,8 @@ mod tests {
     #[test]
     fn hologram_and_podium_styles_and_feet_offsets_remain_backwards_compatible() {
         let holo = maya_renderer_style(true);
-        assert_eq!(holo.emissive_color, [0.06, 0.38, 0.58]);
-        assert!((holo.rim_strength - 0.85).abs() < 1e-6);
+        assert_eq!(holo.emissive_color, [0.02, 0.24, 0.44]);
+        assert!((holo.rim_strength - 0.95).abs() < 1e-6);
 
         let podium = maya_renderer_style(false);
         assert_eq!(podium.emissive_color, [0.0, 0.0, 0.0]);
