@@ -333,7 +333,7 @@ impl DayNightCycle {
             let rem = time_sec % dur;
             let pos = if rem < 0.0 { rem + dur } else { rem };
             // Guard against `-0.0` or floating rounding reaching `dur`.
-            if pos >= dur || !pos.is_finite() {
+            if pos == 0.0 || pos >= dur || !pos.is_finite() {
                 0.0
             } else {
                 pos
@@ -532,7 +532,8 @@ fn strip_upk_suffix(name: &str) -> &str {
 }
 
 fn is_light_level_name(name: &str) -> bool {
-    strip_upk_suffix(name).to_ascii_lowercase().ends_with("_light")
+    let stem = strip_upk_suffix(name);
+    stem.len() >= 6 && stem.as_bytes()[stem.len() - 6..].eq_ignore_ascii_case(b"_light")
 }
 
 fn is_glacial_map(map_name: &str) -> bool {

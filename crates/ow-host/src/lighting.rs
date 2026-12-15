@@ -1403,10 +1403,11 @@ impl SceneLights {
         lights.post_process = select_global_post_process(world_info_pp, &lights.post_process_volumes);
         lights.day_night = crate::daynight::DayNightCycle::extract(defs, space, scene);
         if crate::daynight::should_apply_initial_on_load(&scene.map)
-            && let Some(cycle) = lights.day_night.clone()
+            && let Some(sample) = lights
+                .day_night
+                .as_ref()
+                .map(|c| c.sample_at(c.initial_time_for_map(&scene.map)))
         {
-            let t0 = cycle.initial_time_for_map(&scene.map);
-            let sample = cycle.sample_at(t0);
             crate::daynight::apply_daynight_sample(&mut lights, &sample);
         }
         lights
@@ -2569,12 +2570,12 @@ pub fn select_global_post_process(
                     vol.has_explicit_settings && !cur.has_explicit_settings
                 } else {
                     let vp = if vol.priority.is_finite() {
-                        vol.priority
+                        vol.priority + 0.0
                     } else {
                         f32::NEG_INFINITY
                     };
                     let cp = if cur.priority.is_finite() {
-                        cur.priority
+                        cur.priority + 0.0
                     } else {
                         f32::NEG_INFINITY
                     };
