@@ -674,17 +674,7 @@ pub fn discover_cooked_chapter1_anchors_in_packages(packages: &[&Package]) -> Co
     candidates.finalize()
 }
 
-/// Dynamically scans the loaded [`Scene`]'s persistent and streamed level `.upk` packages
-/// read-only at runtime for Chapter 1 (`Glacial_P` / Windshear Waste) landmark anchors:
-/// - `WillowInteractiveObject` -> `InteractiveObjectDefinition` matching `Ep1_WeaponLocker` (`pistol_cabinet`)
-/// - `WillowInteractiveObject` -> `InteractiveObjectDefinition` matching `GenericButton` (`power_switch`)
-/// - `WillowAIPawn` matching `ClapTrap` (`Pawn_ClapTrap`) (`claptrap_hub`)
-/// - `PopulationOpportunityDen` / `WillowAIPawn` matching `KnuckleDragger` (`PopDef_PrimalBeastKnuckleDragger`) (`knuckle_dragger`)
-///
-/// Skips `Default__` exports, rejects non-finite coordinates, and resolves duplicates via
-/// deterministic first-sorted-path selection (**UNVERIFIED** host extraction; zero hardcoded map
-/// coordinates).
-pub fn discover_cooked_chapter1_anchors(scene: &Scene) -> CookedChapter1Anchors {
+fn visit_scene_level_packages(scene: &Scene, mut visit: impl FnMut(&Package)) {
     let cooked = &scene.assets.tfc_root;
     let mut queue: Vec<String> = scene.levels.iter().map(|lvl| lvl.name.clone()).collect();
     if queue.is_empty() && !scene.map.trim().is_empty() {
@@ -692,7 +682,6 @@ pub fn discover_cooked_chapter1_anchors(scene: &Scene) -> CookedChapter1Anchors 
     }
 
     let mut seen_packages: DetSet<String> = DetSet::new();
-    let mut candidates = Chapter1AnchorCandidates::default();
     let mut cursor = 0usize;
 
     while cursor < queue.len() {
@@ -717,9 +706,413 @@ pub fn discover_cooked_chapter1_anchors(scene: &Scene) -> CookedChapter1Anchors 
                 queue.push(sub);
             }
         }
-        scan_package_for_chapter1_anchors(&pkg, &mut candidates);
+        visit(&pkg);
+    }
+}
+
+/// Dynamically scans the loaded [`Scene`]'s persistent and streamed level `.upk` packages
+/// read-only at runtime for Chapter 1 (`Glacial_P` / Windshear Waste) landmark anchors:
+/// - `WillowInteractiveObject` -> `InteractiveObjectDefinition` matching `Ep1_WeaponLocker` (`pistol_cabinet`)
+/// - `WillowInteractiveObject` -> `InteractiveObjectDefinition` matching `GenericButton` (`power_switch`)
+/// - `WillowAIPawn` matching `ClapTrap` (`Pawn_ClapTrap`) (`claptrap_hub`)
+/// - `PopulationOpportunityDen` / `WillowAIPawn` matching `KnuckleDragger` (`PopDef_PrimalBeastKnuckleDragger`) (`knuckle_dragger`)
+///
+/// Skips `Default__` exports, rejects non-finite coordinates, and resolves duplicates via
+/// deterministic first-sorted-path selection (**UNVERIFIED** host extraction; zero hardcoded map
+/// coordinates).
+pub fn discover_cooked_chapter1_anchors(scene: &Scene) -> CookedChapter1Anchors {
+    let mut candidates = Chapter1AnchorCandidates::default();
+    visit_scene_level_packages(scene, |pkg| {
+        scan_package_for_chapter1_anchors(pkg, &mut candidates);
+    });
+    candidates.finalize()
+}
+
+/// Dynamically discovered runtime world-space coordinates (`[x, y, z]` uu) for Chapter 2
+/// (`SouthernShelf_P` / Southern Shelf) story landmarks read from the loaded [`Scene`]'s `.upk`
+/// packages (lane PERF-4, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host anchor
+/// mapping; zero hardcoded map coordinates).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CookedChapter2Anchors {
+    /// Placed `WillowAIPawn` whose class, archetype, or path matches `Hammerlock` (`Pawn_Hammerlock`).
+    pub hammerlock: Option<[f32; 3]>,
+    /// Placed `PopulationOpportunityDen` or `WillowAIPawn` whose references match Boom & Bewm
+    /// (`PopDef_BoomBoom` / `PopDef_Boom`).
+    pub boom_bewm_arena: Option<[f32; 3]>,
+    /// Placed `PopulationOpportunityDen` or `WillowAIPawn` whose references match Captain Flynt
+    /// (`PopDef_Flynt`).
+    pub captain_flynt_arena: Option<[f32; 3]>,
+    /// Placed `WillowInteractiveObject` whose `InteractiveObjectDefinition` matches Liar's Berg's
+    /// fuse box / power switch (`MO_Ep2_FuseBox`, `MO_Ep2b_ElectricalFuse`, or fallback
+    /// `GenericSwitch` / `GenericFloorLever`).
+    pub liars_berg_switch: Option<[f32; 3]>,
+}
+
+impl CookedChapter2Anchors {
+    /// Returns a copy with any non-finite coordinate cleared to `None`.
+    pub fn sanitized(self) -> Self {
+        Self {
+            hammerlock: self.hammerlock.filter(|p| is_finite_vec3(*p)),
+            boom_bewm_arena: self.boom_bewm_arena.filter(|p| is_finite_vec3(*p)),
+            captain_flynt_arena: self.captain_flynt_arena.filter(|p| is_finite_vec3(*p)),
+            liars_berg_switch: self.liars_berg_switch.filter(|p| is_finite_vec3(*p)),
+        }
     }
 
+    /// Returns `true` when at least one finite Chapter 2 anchor coordinate is populated.
+    pub fn has_any(&self) -> bool {
+        self.hammerlock.is_some_and(is_finite_vec3)
+            || self.boom_bewm_arena.is_some_and(is_finite_vec3)
+            || self.captain_flynt_arena.is_some_and(is_finite_vec3)
+            || self.liars_berg_switch.is_some_and(is_finite_vec3)
+    }
+}
+
+#[derive(Default)]
+struct Chapter2AnchorCandidates {
+    hammerlock: Vec<(String, [f32; 3])>,
+    boom_bewm_arena: Vec<(String, [f32; 3])>,
+    captain_flynt_arena: Vec<(String, [f32; 3])>,
+    liars_berg_fuse_box: Vec<(String, [f32; 3])>,
+    liars_berg_switch_fallback: Vec<(String, [f32; 3])>,
+}
+
+impl Chapter2AnchorCandidates {
+    fn finalize(mut self) -> CookedChapter2Anchors {
+        let pick = |list: &mut Vec<(String, [f32; 3])>| -> Option<[f32; 3]> {
+            list.sort_by(|a, b| a.0.cmp(&b.0));
+            list.first().map(|(_, pos)| *pos)
+        };
+        let liars_berg_switch =
+            pick(&mut self.liars_berg_fuse_box).or_else(|| pick(&mut self.liars_berg_switch_fallback));
+        CookedChapter2Anchors {
+            hammerlock: pick(&mut self.hammerlock),
+            boom_bewm_arena: pick(&mut self.boom_bewm_arena),
+            captain_flynt_arena: pick(&mut self.captain_flynt_arena),
+            liars_berg_switch,
+        }
+        .sanitized()
+    }
+}
+
+fn scan_package_for_chapter2_anchors(pkg: &Package, out: &mut Chapter2AnchorCandidates) {
+    let pkg_key = pkg.name.to_ascii_lowercase();
+    let count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
+    for idx in 1..=count {
+        let Ok(exp) = pkg.object(idx) else {
+            continue;
+        };
+        if exp.class == 0 {
+            continue;
+        }
+        let Ok(obj_path) = pkg.path_of(idx) else {
+            continue;
+        };
+        if is_default_subobject_path(&obj_path) {
+            continue;
+        }
+        let Ok(class_path) = pkg.path_of(exp.class) else {
+            continue;
+        };
+        let class_short = class_path.rsplit('.').next().unwrap_or(&class_path);
+        let is_interactive = class_short.eq_ignore_ascii_case("WillowInteractiveObject");
+        let is_ai_pawn = class_short.eq_ignore_ascii_case("WillowAIPawn");
+        let is_pop_den = matches!(
+            class_short,
+            "PopulationOpportunityDen"
+                | "WillowPopulationOpportunityDen"
+                | "WillowPopulationPoint"
+                | "PopulationPoint"
+        );
+        if !is_interactive && !is_ai_pawn && !is_pop_den {
+            continue;
+        }
+
+        let Some(entries) = read_placed_actor_props(pkg, idx) else {
+            continue;
+        };
+        let Some(location) = anchor_prop_vec3(&entries, "Location") else {
+            continue;
+        };
+        let sort_key = format!("{pkg_key}:{}", obj_path.to_ascii_lowercase());
+
+        if is_interactive {
+            if let Some(def_ref) = anchor_prop_object(&entries, "InteractiveObjectDefinition")
+                && let Ok(def_path) = pkg.path_of(def_ref)
+            {
+                let def_lower = def_path.to_ascii_lowercase();
+                if def_lower.contains("mo_ep2_fusebox")
+                    || def_lower.contains("mo_ep2b_electricalfuse")
+                    || def_lower.contains("fusebox")
+                    || def_lower.contains("electricalfuse")
+                {
+                    out.liars_berg_fuse_box.push((sort_key, location));
+                } else if def_lower.contains("genericswitch")
+                    || def_lower.contains("genericfloorlever")
+                    || def_lower.contains("genericbutton")
+                {
+                    out.liars_berg_switch_fallback.push((sort_key, location));
+                }
+            }
+            continue;
+        }
+
+        let mut hints = vec![obj_path.clone(), class_path.clone()];
+        if exp.archetype != 0
+            && let Ok(arch_path) = pkg.path_of(exp.archetype)
+        {
+            hints.push(arch_path);
+        }
+        collect_object_ref_paths(pkg, idx, &entries, &mut hints);
+
+        let hints_lower: Vec<String> = hints.iter().map(|h| h.to_ascii_lowercase()).collect();
+        let matches_any = |needle: &str| hints_lower.iter().any(|h| h.contains(needle));
+
+        if is_ai_pawn && matches_any("hammerlock") {
+            out.hammerlock.push((sort_key.clone(), location));
+        }
+        if (is_pop_den || is_ai_pawn)
+            && (matches_any("popdef_boom")
+                || matches_any("pawn_boom")
+                || matches_any("boom_bewm")
+                || matches_any("boombewm")
+                || matches_any("bewm"))
+        {
+            out.boom_bewm_arena.push((sort_key.clone(), location));
+        }
+        if (is_pop_den || is_ai_pawn)
+            && (matches_any("popdef_flynt")
+                || matches_any("pawn_flynt")
+                || matches_any("captainflynt")
+                || matches_any("captain_flynt"))
+        {
+            out.captain_flynt_arena.push((sort_key, location));
+        }
+    }
+}
+
+/// Scans an explicit slice of already-loaded `.upk` packages read-only for Chapter 2 landmark
+/// anchors (`Pawn_Hammerlock`, `PopDef_Boom`/`PopDef_BoomBoom`, `PopDef_Flynt`, `MO_Ep2_FuseBox`)
+/// using deterministic first-sorted-path selection (lane PERF-4; **UNVERIFIED** host extraction).
+pub fn discover_cooked_chapter2_anchors_in_packages(packages: &[&Package]) -> CookedChapter2Anchors {
+    let mut candidates = Chapter2AnchorCandidates::default();
+    for pkg in packages {
+        scan_package_for_chapter2_anchors(pkg, &mut candidates);
+    }
+    candidates.finalize()
+}
+
+/// Dynamically scans the loaded [`Scene`]'s persistent and streamed level `.upk` packages
+/// read-only at runtime for Chapter 2 (`SouthernShelf_P` / Southern Shelf) landmark anchors:
+/// - `WillowAIPawn` matching `Pawn_Hammerlock` (`hammerlock`)
+/// - `PopulationOpportunityDen` / `WillowAIPawn` matching `PopDef_BoomBoom` / `PopDef_Boom` (`boom_bewm_arena`)
+/// - `PopulationOpportunityDen` / `WillowAIPawn` matching `PopDef_Flynt` (`captain_flynt_arena`)
+/// - `WillowInteractiveObject` -> `InteractiveObjectDefinition` matching `MO_Ep2_FuseBox` /
+///   `MO_Ep2b_ElectricalFuse` (with fallback to `GenericSwitch` / `GenericFloorLever`) (`liars_berg_switch`)
+///
+/// Skips `Default__` exports, rejects non-finite coordinates, and resolves duplicates via
+/// deterministic first-sorted-path selection (lane PERF-4, AI-assisted (Antigravity / Gemini 4
+/// Neon); **UNVERIFIED** host extraction; zero hardcoded map coordinates).
+pub fn discover_cooked_chapter2_anchors(scene: &Scene) -> CookedChapter2Anchors {
+    let mut candidates = Chapter2AnchorCandidates::default();
+    visit_scene_level_packages(scene, |pkg| {
+        scan_package_for_chapter2_anchors(pkg, &mut candidates);
+    });
+    candidates.finalize()
+}
+
+/// Dynamically discovered runtime world-space coordinates (`[x, y, z]` uu) for Chapter 3
+/// (`Ice_P` / Three Horns Divide) story landmarks read from the loaded [`Scene`]'s `.upk`
+/// packages (lane PERF-4, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host anchor
+/// mapping; zero hardcoded map coordinates).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CookedChapter3Anchors {
+    /// Placed `VehicleSpawnStationTerminal` (or `WillowInteractiveObject` matching
+    /// `CatchARideTerminal`).
+    pub catch_a_ride_terminal: Option<[f32; 3]>,
+    /// Placed `PopulationOpportunityDen` or `WillowAIPawn` whose references match the Reiss
+    /// ambush bandit camp (`PopDef_ReissAttackers` / `Ep3_BanditBeatingReiss`).
+    pub reiss_camp: Option<[f32; 3]>,
+    /// Placed `WillowInteractiveObject` matching `MO_Ep3_OuterGateComm` (or `LevelTravelStation`
+    /// / `PopulationOpportunityDen` matching the Sanctuary outer gate).
+    pub sanctuary_gate: Option<[f32; 3]>,
+}
+
+impl CookedChapter3Anchors {
+    /// Returns a copy with any non-finite coordinate cleared to `None`.
+    pub fn sanitized(self) -> Self {
+        Self {
+            catch_a_ride_terminal: self.catch_a_ride_terminal.filter(|p| is_finite_vec3(*p)),
+            reiss_camp: self.reiss_camp.filter(|p| is_finite_vec3(*p)),
+            sanctuary_gate: self.sanctuary_gate.filter(|p| is_finite_vec3(*p)),
+        }
+    }
+
+    /// Returns `true` when at least one finite Chapter 3 anchor coordinate is populated.
+    pub fn has_any(&self) -> bool {
+        self.catch_a_ride_terminal.is_some_and(is_finite_vec3)
+            || self.reiss_camp.is_some_and(is_finite_vec3)
+            || self.sanctuary_gate.is_some_and(is_finite_vec3)
+    }
+}
+
+#[derive(Default)]
+struct Chapter3AnchorCandidates {
+    catch_a_ride_primary: Vec<(String, [f32; 3])>,
+    catch_a_ride_fallback: Vec<(String, [f32; 3])>,
+    reiss_camp: Vec<(String, [f32; 3])>,
+    sanctuary_gate_primary: Vec<(String, [f32; 3])>,
+    sanctuary_gate_fallback: Vec<(String, [f32; 3])>,
+}
+
+impl Chapter3AnchorCandidates {
+    fn finalize(mut self) -> CookedChapter3Anchors {
+        let pick = |list: &mut Vec<(String, [f32; 3])>| -> Option<[f32; 3]> {
+            list.sort_by(|a, b| a.0.cmp(&b.0));
+            list.first().map(|(_, pos)| *pos)
+        };
+        let catch_a_ride_terminal = pick(&mut self.catch_a_ride_primary)
+            .or_else(|| pick(&mut self.catch_a_ride_fallback));
+        let sanctuary_gate = pick(&mut self.sanctuary_gate_primary)
+            .or_else(|| pick(&mut self.sanctuary_gate_fallback));
+        CookedChapter3Anchors {
+            catch_a_ride_terminal,
+            reiss_camp: pick(&mut self.reiss_camp),
+            sanctuary_gate,
+        }
+        .sanitized()
+    }
+}
+
+fn scan_package_for_chapter3_anchors(pkg: &Package, out: &mut Chapter3AnchorCandidates) {
+    let pkg_key = pkg.name.to_ascii_lowercase();
+    let count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
+    for idx in 1..=count {
+        let Ok(exp) = pkg.object(idx) else {
+            continue;
+        };
+        if exp.class == 0 {
+            continue;
+        }
+        let Ok(obj_path) = pkg.path_of(idx) else {
+            continue;
+        };
+        if is_default_subobject_path(&obj_path) {
+            continue;
+        }
+        let Ok(class_path) = pkg.path_of(exp.class) else {
+            continue;
+        };
+        let class_short = class_path.rsplit('.').next().unwrap_or(&class_path);
+        let is_vehicle_terminal = class_short.eq_ignore_ascii_case("VehicleSpawnStationTerminal");
+        let is_interactive = class_short.eq_ignore_ascii_case("WillowInteractiveObject");
+        let is_level_travel = class_short.eq_ignore_ascii_case("LevelTravelStation");
+        let is_ai_pawn = class_short.eq_ignore_ascii_case("WillowAIPawn");
+        let is_pop_den = matches!(
+            class_short,
+            "PopulationOpportunityDen"
+                | "WillowPopulationOpportunityDen"
+                | "WillowPopulationPoint"
+                | "PopulationPoint"
+        );
+        if !is_vehicle_terminal
+            && !is_interactive
+            && !is_level_travel
+            && !is_ai_pawn
+            && !is_pop_den
+        {
+            continue;
+        }
+
+        let Some(entries) = read_placed_actor_props(pkg, idx) else {
+            continue;
+        };
+        let Some(location) = anchor_prop_vec3(&entries, "Location") else {
+            continue;
+        };
+        let sort_key = format!("{pkg_key}:{}", obj_path.to_ascii_lowercase());
+
+        if is_vehicle_terminal {
+            out.catch_a_ride_primary.push((sort_key, location));
+            continue;
+        }
+
+        if is_interactive {
+            if let Some(def_ref) = anchor_prop_object(&entries, "InteractiveObjectDefinition")
+                && let Ok(def_path) = pkg.path_of(def_ref)
+            {
+                let def_lower = def_path.to_ascii_lowercase();
+                if def_lower.contains("catcharideterminal") || def_lower.contains("catcharide") {
+                    out.catch_a_ride_fallback.push((sort_key.clone(), location));
+                }
+                if def_lower.contains("mo_ep3_outergatecomm")
+                    || def_lower.contains("outergatecomm")
+                    || def_lower.contains("sanctuarygate")
+                {
+                    out.sanctuary_gate_primary.push((sort_key, location));
+                }
+            }
+            continue;
+        }
+
+        let mut hints = vec![obj_path.clone(), class_path.clone()];
+        if exp.archetype != 0
+            && let Ok(arch_path) = pkg.path_of(exp.archetype)
+        {
+            hints.push(arch_path);
+        }
+        collect_object_ref_paths(pkg, idx, &entries, &mut hints);
+
+        let hints_lower: Vec<String> = hints.iter().map(|h| h.to_ascii_lowercase()).collect();
+        let matches_any = |needle: &str| hints_lower.iter().any(|h| h.contains(needle));
+
+        if is_level_travel {
+            if matches_any("icetosanctuary") || matches_any("sanctuary") {
+                out.sanctuary_gate_primary.push((sort_key, location));
+            }
+            continue;
+        }
+
+        if (is_pop_den || is_ai_pawn)
+            && (matches_any("popdef_reiss")
+                || matches_any("reissattackers")
+                || matches_any("beatingreiss")
+                || matches_any("pawn_reiss"))
+        {
+            out.reiss_camp.push((sort_key.clone(), location));
+        }
+        if (is_pop_den || is_ai_pawn) && matches_any("sanctuarygate") {
+            out.sanctuary_gate_fallback.push((sort_key, location));
+        }
+    }
+}
+
+/// Scans an explicit slice of already-loaded `.upk` packages read-only for Chapter 3 landmark
+/// anchors (`VehicleSpawnStationTerminal`, `PopDef_ReissAttackers`, `MO_Ep3_OuterGateComm`) using
+/// deterministic first-sorted-path selection (lane PERF-4; **UNVERIFIED** host extraction).
+pub fn discover_cooked_chapter3_anchors_in_packages(packages: &[&Package]) -> CookedChapter3Anchors {
+    let mut candidates = Chapter3AnchorCandidates::default();
+    for pkg in packages {
+        scan_package_for_chapter3_anchors(pkg, &mut candidates);
+    }
+    candidates.finalize()
+}
+
+/// Dynamically scans the loaded [`Scene`]'s persistent and streamed level `.upk` packages
+/// read-only at runtime for Chapter 3 (`Ice_P` / Three Horns Divide) landmark anchors:
+/// - `VehicleSpawnStationTerminal` (or `WillowInteractiveObject` matching `CatchARideTerminal`) (`catch_a_ride_terminal`)
+/// - `PopulationOpportunityDen` / `WillowAIPawn` matching `PopDef_ReissAttackers` / `Ep3_BanditBeatingReiss` (`reiss_camp`)
+/// - `WillowInteractiveObject` matching `MO_Ep3_OuterGateComm` (or `LevelTravelStation` /
+///   `PopulationOpportunityDen` matching the Sanctuary outer gate) (`sanctuary_gate`)
+///
+/// Skips `Default__` exports, rejects non-finite coordinates, and resolves duplicates via
+/// deterministic first-sorted-path selection (lane PERF-4, AI-assisted (Antigravity / Gemini 4
+/// Neon); **UNVERIFIED** host extraction; zero hardcoded map coordinates).
+pub fn discover_cooked_chapter3_anchors(scene: &Scene) -> CookedChapter3Anchors {
+    let mut candidates = Chapter3AnchorCandidates::default();
+    visit_scene_level_packages(scene, |pkg| {
+        scan_package_for_chapter3_anchors(pkg, &mut candidates);
+    });
     candidates.finalize()
 }
 
@@ -961,6 +1354,8 @@ pub struct EarlyCampaignController {
     spawn_origin_uu: [f32; 3],
     spawn_yaw_rad: f32,
     cooked_ch1_anchors: CookedChapter1Anchors,
+    cooked_ch2_anchors: CookedChapter2Anchors,
+    cooked_ch3_anchors: CookedChapter3Anchors,
     save: CampaignSaveState,
     kismet: StoryKismetRunner,
     interactables: StoryInteractablesState,
@@ -1086,6 +1481,8 @@ impl EarlyCampaignController {
             spawn_origin_uu: origin,
             spawn_yaw_rad: spawn_yaw,
             cooked_ch1_anchors: CookedChapter1Anchors::default(),
+            cooked_ch2_anchors: CookedChapter2Anchors::default(),
+            cooked_ch3_anchors: CookedChapter3Anchors::default(),
             save,
             kismet,
             interactables,
@@ -1180,6 +1577,142 @@ impl EarlyCampaignController {
     /// Returns the active Chapter 1 cooked landmark anchors attached to this controller.
     pub fn cooked_chapter1_anchors(&self) -> CookedChapter1Anchors {
         self.cooked_ch1_anchors
+    }
+
+    /// Overrides Chapter 2 (`SouthernShelf_P` / Southern Shelf) landmark placements with
+    /// dynamically discovered runtime [`CookedChapter2Anchors`] (`hammerlock`,
+    /// `boom_bewm_arena`, `captain_flynt_arena`, and `liars_berg_switch`), preserving
+    /// spawn-relative fallbacks for any `None` or non-finite anchor (lane PERF-4, AI-assisted
+    /// (Antigravity / Gemini 4 Neon); **UNVERIFIED** host placement).
+    pub fn with_cooked_chapter2_anchors(mut self, anchors: CookedChapter2Anchors) -> Self {
+        let sanitized = anchors.sanitized();
+        self.cooked_ch2_anchors = sanitized;
+        if self.mode != MapMode::Chapter2SouthernShelf {
+            return self;
+        }
+
+        if let Some(pos) = sanitized.hammerlock
+            && let Some(hl) = self.actors.iter_mut().find(|a| a.id == "sir_hammerlock")
+        {
+            hl.feet_pos_uu = pos;
+        }
+
+        if let Some(pos) = sanitized.liars_berg_switch
+            && let Some(fuse_box) = self
+                .interactables
+                .items_mut()
+                .iter_mut()
+                .find(|it| it.id.eq_ignore_ascii_case(INTERACTABLE_LIARS_BERG_FUSE_BOX))
+        {
+            fuse_box.position_uu = pos;
+        }
+
+        if let Some(pos) = sanitized.boom_bewm_arena {
+            if let Some(boom) = self.actors.iter_mut().find(|a| a.id == "boom") {
+                boom.feet_pos_uu = pos;
+            }
+            if let Some(bewm) = self.actors.iter_mut().find(|a| a.id == "bewm") {
+                bewm.feet_pos_uu = anchor_yaw(pos, self.spawn_yaw_rad, [100.0, 180.0, 0.0]);
+            }
+            if let Some(turret) = self
+                .interactables
+                .items_mut()
+                .iter_mut()
+                .find(|it| it.id.eq_ignore_ascii_case(INTERACTABLE_BIG_BERTHA_TURRET))
+            {
+                turret.position_uu = anchor_yaw(pos, self.spawn_yaw_rad, [180.0, 350.0, 60.0]);
+            }
+        }
+
+        if let Some(pos) = sanitized.captain_flynt_arena {
+            if let Some(flynt) = self.actors.iter_mut().find(|a| a.id == "captain_flynt") {
+                flynt.feet_pos_uu = pos;
+            }
+            if let Some(p1) = self.actors.iter_mut().find(|a| a.id == "flynt_psycho_1") {
+                p1.feet_pos_uu = anchor_yaw(pos, self.spawn_yaw_rad, [-130.0, -140.0, 0.0]);
+            }
+            if let Some(m1) = self.actors.iter_mut().find(|a| a.id == "flynt_marauder_1") {
+                m1.feet_pos_uu = anchor_yaw(pos, self.spawn_yaw_rad, [-130.0, 140.0, 0.0]);
+            }
+        }
+
+        self
+    }
+
+    /// Returns the active Chapter 2 cooked landmark anchors attached to this controller.
+    pub fn cooked_chapter2_anchors(&self) -> CookedChapter2Anchors {
+        self.cooked_ch2_anchors
+    }
+
+    /// Overrides Chapter 3 (`Ice_P` / Three Horns Divide) landmark placements with dynamically
+    /// discovered runtime [`CookedChapter3Anchors`] (`catch_a_ride_terminal`, `reiss_camp`, and
+    /// `sanctuary_gate`), preserving spawn-relative fallbacks for any `None` or non-finite anchor
+    /// (lane PERF-4, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host placement).
+    pub fn with_cooked_chapter3_anchors(mut self, anchors: CookedChapter3Anchors) -> Self {
+        let sanitized = anchors.sanitized();
+        self.cooked_ch3_anchors = sanitized;
+        if self.mode != MapMode::Chapter3ThreeHornsDivide {
+            return self;
+        }
+
+        if let Some(pos) = sanitized.catch_a_ride_terminal
+            && let Some(car) = self
+                .interactables
+                .items_mut()
+                .iter_mut()
+                .find(|it| it.id.eq_ignore_ascii_case(INTERACTABLE_THREE_HORNS_CATCH_A_RIDE))
+        {
+            car.position_uu = pos;
+        }
+
+        if let Some(pos) = sanitized.reiss_camp {
+            if let Some(marauder) = self
+                .actors
+                .iter_mut()
+                .find(|a| a.id == "reiss_bandit_marauder")
+            {
+                marauder.feet_pos_uu = pos;
+            }
+            if let Some(psycho) = self
+                .actors
+                .iter_mut()
+                .find(|a| a.id == "reiss_bandit_psycho")
+            {
+                psycho.feet_pos_uu = anchor_yaw(pos, self.spawn_yaw_rad, [-50.0, -110.0, 0.0]);
+            }
+            if let Some(core) = self
+                .interactables
+                .items_mut()
+                .iter_mut()
+                .find(|it| it.id.eq_ignore_ascii_case(INTERACTABLE_REISS_POWER_CORE))
+            {
+                core.position_uu = [pos[0], pos[1], pos[2] + 25.0];
+            }
+        }
+
+        if let Some(pos) = sanitized.sanctuary_gate {
+            let mut updated_portals: Vec<LevelTravelPortal> = self.portals.portals().to_vec();
+            let mut moved = false;
+            for portal in &mut updated_portals {
+                if portal.destination_map.eq_ignore_ascii_case("Sanctuary_P")
+                    || portal.id.eq_ignore_ascii_case("IceToSanctuary")
+                {
+                    portal.position = pos;
+                    moved = true;
+                }
+            }
+            if moved {
+                self.portals = LevelTravelPortalSet::new(updated_portals);
+                self.portals.mark_arrived_at(self.spawn_origin_uu, 0.0);
+            }
+        }
+
+        self
+    }
+
+    /// Returns the active Chapter 3 cooked landmark anchors attached to this controller.
+    pub fn cooked_chapter3_anchors(&self) -> CookedChapter3Anchors {
+        self.cooked_ch3_anchors
     }
 
     /// Advances story triggers, timers, Kismet signals, boss intro cards, NPC facing/animations,
@@ -5100,5 +5633,472 @@ mod tests {
         assert_eq!(discovered.power_switch, Some([333.0, -444.0, 55.0]));
         assert_eq!(discovered.claptrap_hub, Some([777.0, 888.0, 99.0]));
         assert_eq!(discovered.knuckle_dragger, Some([1234.0, -567.0, 89.0]));
+    }
+
+    #[test]
+    fn cooked_chapter2_anchors_override_landmarks_and_preserve_fallbacks() {
+        let origin = [200.0, 100.0, 40.0];
+        let baseline = EarlyCampaignController::for_map(
+            "SouthernShelf_P",
+            origin,
+            CampaignSaveState::default(),
+            LevelTravelPortalSet::empty(),
+        );
+        let default_hl = baseline
+            .actors
+            .iter()
+            .find(|a| a.id == "sir_hammerlock")
+            .unwrap()
+            .feet_pos_uu;
+        let default_fuse = baseline
+            .interactables()
+            .get_by_id(INTERACTABLE_LIARS_BERG_FUSE_BOX)
+            .unwrap()
+            .position_uu;
+        let default_boom = baseline
+            .actors
+            .iter()
+            .find(|a| a.id == "boom")
+            .unwrap()
+            .feet_pos_uu;
+        let default_flynt = baseline
+            .actors
+            .iter()
+            .find(|a| a.id == "captain_flynt")
+            .unwrap()
+            .feet_pos_uu;
+
+        // Synthetic coordinates only (never real map coordinates).
+        let syn_hl = [950.0, -180.0, 75.0];
+        let syn_bb = [2600.0, 450.0, 120.0];
+        let syn_flynt = [4400.0, -320.0, 210.0];
+        let syn_sw = [1540.0, 220.0, 95.0];
+        let anchors = CookedChapter2Anchors {
+            hammerlock: Some(syn_hl),
+            boom_bewm_arena: Some(syn_bb),
+            captain_flynt_arena: Some(syn_flynt),
+            liars_berg_switch: Some(syn_sw),
+        };
+        assert!(anchors.has_any());
+
+        let anchored = EarlyCampaignController::for_map(
+            "SouthernShelf_P",
+            origin,
+            CampaignSaveState::default(),
+            LevelTravelPortalSet::empty(),
+        )
+        .with_cooked_chapter2_anchors(anchors);
+        assert_eq!(anchored.cooked_chapter2_anchors(), anchors);
+        assert_eq!(
+            anchored
+                .actors
+                .iter()
+                .find(|a| a.id == "sir_hammerlock")
+                .unwrap()
+                .feet_pos_uu,
+            syn_hl
+        );
+        assert_eq!(
+            anchored
+                .interactables()
+                .get_by_id(INTERACTABLE_LIARS_BERG_FUSE_BOX)
+                .unwrap()
+                .position_uu,
+            syn_sw
+        );
+        assert_eq!(
+            anchored
+                .actors
+                .iter()
+                .find(|a| a.id == "boom")
+                .unwrap()
+                .feet_pos_uu,
+            syn_bb
+        );
+        assert_eq!(
+            anchored
+                .actors
+                .iter()
+                .find(|a| a.id == "bewm")
+                .unwrap()
+                .feet_pos_uu,
+            [syn_bb[0] + 100.0, syn_bb[1] + 180.0, syn_bb[2]]
+        );
+        assert_eq!(
+            anchored
+                .actors
+                .iter()
+                .find(|a| a.id == "captain_flynt")
+                .unwrap()
+                .feet_pos_uu,
+            syn_flynt
+        );
+
+        // Partial anchors (`None` and non-finite entries) preserve spawn-relative fallbacks.
+        let partial = EarlyCampaignController::for_map(
+            "SouthernShelf_P",
+            origin,
+            CampaignSaveState::default(),
+            LevelTravelPortalSet::empty(),
+        )
+        .with_cooked_chapter2_anchors(CookedChapter2Anchors {
+            hammerlock: Some([f32::NAN, 0.0, 0.0]),
+            boom_bewm_arena: None,
+            captain_flynt_arena: Some([f32::INFINITY, 1.0, 2.0]),
+            liars_berg_switch: Some(syn_sw),
+        });
+        assert_eq!(
+            partial
+                .actors
+                .iter()
+                .find(|a| a.id == "sir_hammerlock")
+                .unwrap()
+                .feet_pos_uu,
+            default_hl
+        );
+        assert_eq!(
+            partial
+                .actors
+                .iter()
+                .find(|a| a.id == "boom")
+                .unwrap()
+                .feet_pos_uu,
+            default_boom
+        );
+        assert_eq!(
+            partial
+                .actors
+                .iter()
+                .find(|a| a.id == "captain_flynt")
+                .unwrap()
+                .feet_pos_uu,
+            default_flynt
+        );
+        assert_eq!(
+            partial
+                .interactables()
+                .get_by_id(INTERACTABLE_LIARS_BERG_FUSE_BOX)
+                .unwrap()
+                .position_uu,
+            syn_sw
+        );
+        assert_ne!(default_fuse, syn_sw);
+    }
+
+    #[test]
+    fn discover_cooked_chapter2_anchors_scans_synthetic_scene_packages_deterministically() {
+        use ow_assets::scene::{Scene, SceneAssets};
+        use ow_package::testkit::{Export, PackageBuilder};
+
+        let mut b = PackageBuilder::new_empty();
+        let core_pkg = b.add_import("Core", "Package", 0, "WillowGame");
+        let cls_io = b.add_import("Core", "Class", core_pkg, "WillowInteractiveObject");
+        let cls_ai = b.add_import("Core", "Class", core_pkg, "WillowAIPawn");
+        let cls_den = b.add_import("Core", "Class", core_pkg, "PopulationOpportunityDen");
+        let def_pkg = b.add_import("Core", "Package", 0, "SynCh2Def");
+        let arch_hl = b.add_import("WillowGame", "WillowAIPawn", def_pkg, "Pawn_Hammerlock_Syn");
+        let def_boom = b.add_import("WillowGame", "PopulationDefinition", def_pkg, "PopDef_BoomBoom_Syn");
+        let def_flynt = b.add_import("WillowGame", "PopulationDefinition", def_pkg, "PopDef_Flynt_Syn");
+        let def_psycho = b.add_import("WillowGame", "PopulationDefinition", def_pkg, "PopDef_Psycho_Syn");
+        let def_fuse = b.add_import("WillowGame", "InteractiveObjectDefinition", def_pkg, "MO_Ep2_FuseBox_Syn");
+        let def_lever = b.add_import("WillowGame", "InteractiveObjectDefinition", def_pkg, "GenericFloorLever_Syn");
+
+        let vec_bytes = |v: [f32; 3]| -> Vec<u8> {
+            v.iter().flat_map(|c| c.to_le_bytes()).collect()
+        };
+
+        // 1. Default__ export must be skipped even with valid Location + MO_Ep2_FuseBox.
+        let mut def_pl = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+        def_pl.extend(b.struct_tag("Location", "Vector", &vec_bytes([9999.0, 9999.0, 9999.0])));
+        def_pl.extend(b.object_tag("InteractiveObjectDefinition", def_fuse));
+        def_pl.extend(b.none());
+        b.add_export_with(Export::new(cls_io, "Default__WillowInteractiveObject", def_pl));
+
+        // 2. GenericFloorLever sorted alphabetically BEFORE MO_Ep2_FuseBox, yet MO_Ep2_FuseBox must win.
+        let mut lever_pl = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+        lever_pl.extend(b.struct_tag("Location", "Vector", &vec_bytes([10.0, 20.0, 30.0])));
+        lever_pl.extend(b.object_tag("InteractiveObjectDefinition", def_lever));
+        lever_pl.extend(b.none());
+        b.add_export_with(Export::new(cls_io, "AA_GenericLever_0", lever_pl));
+
+        let mut fuse_z = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+        fuse_z.extend(b.struct_tag("Location", "Vector", &vec_bytes([800.0, 900.0, 40.0])));
+        fuse_z.extend(b.object_tag("InteractiveObjectDefinition", def_fuse));
+        fuse_z.extend(b.none());
+        b.add_export_with(Export::new(cls_io, "FuseBox_Z", fuse_z));
+
+        let mut fuse_a = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+        fuse_a.extend(b.struct_tag("Location", "Vector", &vec_bytes([410.0, -220.0, 55.0])));
+        fuse_a.extend(b.object_tag("InteractiveObjectDefinition", def_fuse));
+        fuse_a.extend(b.none());
+        b.add_export_with(Export::new(cls_io, "FuseBox_A", fuse_a));
+
+        // 3. Hammerlock WillowAIPawn with Pawn_Hammerlock archetype + NaN duplicate skipped.
+        let mut hl_nan = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+        hl_nan.extend(b.struct_tag("Location", "Vector", &vec_bytes([f32::NAN, 0.0, 0.0])));
+        hl_nan.extend(b.none());
+        let mut hl_nan_exp = Export::new(cls_ai, "Hammerlock_0_Bad", hl_nan);
+        hl_nan_exp.archetype = arch_hl;
+        b.add_export_with(hl_nan_exp);
+
+        let mut hl_ok = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+        hl_ok.extend(b.struct_tag("Location", "Vector", &vec_bytes([120.0, 340.0, 60.0])));
+        hl_ok.extend(b.none());
+        let mut hl_ok_exp = Export::new(cls_ai, "Hammerlock_1_Ok", hl_ok);
+        hl_ok_exp.archetype = arch_hl;
+        b.add_export_with(hl_ok_exp);
+
+        // 4. Generic Psycho den tagged `boomboomboat` must NOT hijack Boom & Bewm arena.
+        let mut psycho_pl = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+        psycho_pl.extend(b.struct_tag("Location", "Vector", &vec_bytes([1.0, 2.0, 3.0])));
+        psycho_pl.extend(b.object_tag("PopulationDef", def_psycho));
+        psycho_pl.extend(b.name_tag("Tag", "boomboomboat"));
+        psycho_pl.extend(b.none());
+        b.add_export_with(Export::new(cls_den, "Den_0_PsychoBoat", psycho_pl));
+
+        // 5. Boom & Bewm den and Captain Flynt den.
+        let mut bb_pl = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+        bb_pl.extend(b.struct_tag("Location", "Vector", &vec_bytes([1110.0, 2220.0, 77.0])));
+        bb_pl.extend(b.object_tag("PopulationDef", def_boom));
+        bb_pl.extend(b.none());
+        b.add_export_with(Export::new(cls_den, "Den_BoomBoom_1", bb_pl));
+
+        let mut flynt_pl = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+        flynt_pl.extend(b.struct_tag("Location", "Vector", &vec_bytes([3330.0, -4440.0, 188.0])));
+        flynt_pl.extend(b.object_tag("PopulationDef", def_flynt));
+        flynt_pl.extend(b.none());
+        b.add_export_with(Export::new(cls_den, "Den_Flynt_1", flynt_pl));
+
+        let bytes = b.build();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "ow_ch2_anchors_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let pkg_path = tmp_dir.join("SynSouthernShelf_P.upk");
+        std::fs::write(&pkg_path, &bytes).unwrap();
+
+        let scene = Scene::empty("SynSouthernShelf_P", SceneAssets::new(&tmp_dir));
+        let discovered = discover_cooked_chapter2_anchors(&scene);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        assert_eq!(discovered.hammerlock, Some([120.0, 340.0, 60.0]));
+        assert_eq!(discovered.boom_bewm_arena, Some([1110.0, 2220.0, 77.0]));
+        assert_eq!(discovered.captain_flynt_arena, Some([3330.0, -4440.0, 188.0]));
+        assert_eq!(discovered.liars_berg_switch, Some([410.0, -220.0, 55.0]));
+    }
+
+    #[test]
+    fn cooked_chapter3_anchors_override_landmarks_and_preserve_fallbacks() {
+        let origin = [-100.0, 250.0, 30.0];
+        let baseline = EarlyCampaignController::for_map(
+            "Ice_P",
+            origin,
+            CampaignSaveState::default(),
+            LevelTravelPortalSet::empty(),
+        );
+        let default_car = baseline
+            .interactables()
+            .get_by_id(INTERACTABLE_THREE_HORNS_CATCH_A_RIDE)
+            .unwrap()
+            .position_uu;
+        let default_reiss = baseline
+            .actors
+            .iter()
+            .find(|a| a.id == "reiss_bandit_marauder")
+            .unwrap()
+            .feet_pos_uu;
+        let default_gate = baseline
+            .portals()
+            .find_portal("IceToSanctuary")
+            .unwrap()
+            .position;
+
+        // Synthetic coordinates only (never real map coordinates).
+        let syn_car = [680.0, -420.0, 65.0];
+        let syn_reiss = [2350.0, 910.0, 115.0];
+        let syn_gate = [5200.0, -1400.0, 180.0];
+        let anchors = CookedChapter3Anchors {
+            catch_a_ride_terminal: Some(syn_car),
+            reiss_camp: Some(syn_reiss),
+            sanctuary_gate: Some(syn_gate),
+        };
+        assert!(anchors.has_any());
+
+        let anchored = EarlyCampaignController::for_map(
+            "Ice_P",
+            origin,
+            CampaignSaveState::default(),
+            LevelTravelPortalSet::empty(),
+        )
+        .with_cooked_chapter3_anchors(anchors);
+        assert_eq!(anchored.cooked_chapter3_anchors(), anchors);
+        assert_eq!(
+            anchored
+                .interactables()
+                .get_by_id(INTERACTABLE_THREE_HORNS_CATCH_A_RIDE)
+                .unwrap()
+                .position_uu,
+            syn_car
+        );
+        assert_eq!(
+            anchored
+                .actors
+                .iter()
+                .find(|a| a.id == "reiss_bandit_marauder")
+                .unwrap()
+                .feet_pos_uu,
+            syn_reiss
+        );
+        assert_eq!(
+            anchored
+                .actors
+                .iter()
+                .find(|a| a.id == "reiss_bandit_psycho")
+                .unwrap()
+                .feet_pos_uu,
+            [syn_reiss[0] - 50.0, syn_reiss[1] - 110.0, syn_reiss[2]]
+        );
+        assert_eq!(
+            anchored
+                .portals()
+                .find_portal("IceToSanctuary")
+                .unwrap()
+                .position,
+            syn_gate
+        );
+
+        // Partial / non-finite anchors preserve spawn-relative fallbacks.
+        let partial = EarlyCampaignController::for_map(
+            "Ice_P",
+            origin,
+            CampaignSaveState::default(),
+            LevelTravelPortalSet::empty(),
+        )
+        .with_cooked_chapter3_anchors(CookedChapter3Anchors {
+            catch_a_ride_terminal: Some(syn_car),
+            reiss_camp: Some([f32::NAN, 0.0, 0.0]),
+            sanctuary_gate: None,
+        });
+        assert_eq!(
+            partial
+                .interactables()
+                .get_by_id(INTERACTABLE_THREE_HORNS_CATCH_A_RIDE)
+                .unwrap()
+                .position_uu,
+            syn_car
+        );
+        assert_eq!(
+            partial
+                .actors
+                .iter()
+                .find(|a| a.id == "reiss_bandit_marauder")
+                .unwrap()
+                .feet_pos_uu,
+            default_reiss
+        );
+        assert_eq!(
+            partial
+                .portals()
+                .find_portal("IceToSanctuary")
+                .unwrap()
+                .position,
+            default_gate
+        );
+        assert_ne!(default_car, syn_car);
+    }
+
+    #[test]
+    fn discover_cooked_chapter3_anchors_scans_synthetic_scene_packages_deterministically() {
+        use ow_assets::scene::{Scene, SceneAssets};
+        use ow_package::testkit::{Export, PackageBuilder};
+
+        let mut b = PackageBuilder::new_empty();
+        let core_pkg = b.add_import("Core", "Package", 0, "WillowGame");
+        let cls_vterm = b.add_import("Core", "Class", core_pkg, "VehicleSpawnStationTerminal");
+        let cls_io = b.add_import("Core", "Class", core_pkg, "WillowInteractiveObject");
+        let cls_den = b.add_import("Core", "Class", core_pkg, "PopulationOpportunityDen");
+        let def_pkg = b.add_import("Core", "Package", 0, "SynCh3Def");
+        let def_car = b.add_import(
+            "WillowGame",
+            "InteractiveObjectDefinition",
+            def_pkg,
+            "CatchARideTerminal_Syn",
+        );
+        let def_reiss = b.add_import(
+            "WillowGame",
+            "PopulationDefinition",
+            def_pkg,
+            "PopDef_ReissAttackers_Syn",
+        );
+        let def_gate = b.add_import(
+            "WillowGame",
+            "InteractiveObjectDefinition",
+            def_pkg,
+            "MO_Ep3_OuterGateComm_Syn",
+        );
+
+        let vec_bytes = |v: [f32; 3]| -> Vec<u8> {
+            v.iter().flat_map(|c| c.to_le_bytes()).collect()
+        };
+
+        // 1. Default__ VehicleSpawnStationTerminal must be skipped.
+        let mut def_pl = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+        def_pl.extend(b.struct_tag("Location", "Vector", &vec_bytes([9999.0, 9999.0, 9999.0])));
+        def_pl.extend(b.object_tag("InteractiveObjectDefinition", def_car));
+        def_pl.extend(b.none());
+        b.add_export_with(Export::new(cls_vterm, "Default__VehicleSpawnStationTerminal", def_pl));
+
+        // 2. Two VehicleSpawnStationTerminals out of sorted order -> `Terminal_A` wins.
+        let mut term_z = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+        term_z.extend(b.struct_tag("Location", "Vector", &vec_bytes([900.0, 800.0, 50.0])));
+        term_z.extend(b.object_tag("InteractiveObjectDefinition", def_car));
+        term_z.extend(b.none());
+        b.add_export_with(Export::new(cls_vterm, "VehicleSpawnStationTerminal_Z", term_z));
+
+        let mut term_a = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+        term_a.extend(b.struct_tag("Location", "Vector", &vec_bytes([250.0, -350.0, 45.0])));
+        term_a.extend(b.object_tag("InteractiveObjectDefinition", def_car));
+        term_a.extend(b.none());
+        b.add_export_with(Export::new(cls_vterm, "VehicleSpawnStationTerminal_A", term_a));
+
+        // 3. Reiss attackers den + NaN duplicate skipped.
+        let mut reiss_nan = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+        reiss_nan.extend(b.struct_tag("Location", "Vector", &vec_bytes([f32::INFINITY, 0.0, 0.0])));
+        reiss_nan.extend(b.object_tag("PopulationDef", def_reiss));
+        reiss_nan.extend(b.none());
+        b.add_export_with(Export::new(cls_den, "ReissDen_0_Bad", reiss_nan));
+
+        let mut reiss_ok = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+        reiss_ok.extend(b.struct_tag("Location", "Vector", &vec_bytes([1820.0, 640.0, 110.0])));
+        reiss_ok.extend(b.object_tag("PopulationDef", def_reiss));
+        reiss_ok.extend(b.none());
+        b.add_export_with(Export::new(cls_den, "ReissDen_1_Ok", reiss_ok));
+
+        // 4. Sanctuary outer gate intercom (`MO_Ep3_OuterGateComm`).
+        let mut gate_pl = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+        gate_pl.extend(b.struct_tag("Location", "Vector", &vec_bytes([4100.0, -1250.0, 175.0])));
+        gate_pl.extend(b.object_tag("InteractiveObjectDefinition", def_gate));
+        gate_pl.extend(b.none());
+        b.add_export_with(Export::new(cls_io, "WillowInteractiveObject_Gate", gate_pl));
+
+        let bytes = b.build();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "ow_ch3_anchors_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let pkg_path = tmp_dir.join("SynIce_P.upk");
+        std::fs::write(&pkg_path, &bytes).unwrap();
+
+        let scene = Scene::empty("SynIce_P", SceneAssets::new(&tmp_dir));
+        let discovered = discover_cooked_chapter3_anchors(&scene);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        assert_eq!(discovered.catch_a_ride_terminal, Some([250.0, -350.0, 45.0]));
+        assert_eq!(discovered.reiss_camp, Some([1820.0, 640.0, 110.0]));
+        assert_eq!(discovered.sanctuary_gate, Some([4100.0, -1250.0, 175.0]));
     }
 }

@@ -61,8 +61,8 @@ use crate::skills_movie::{
     Bl2SkillsDriver, SKILLS_PREWARM_FRAMES, SkillsHitTarget, SkillsMovieMetadata,
 };
 use crate::ui::{
-    CachedLayerRef, DEFAULT_VIEWPORT_SIZE, Hud3dWarp, Menu3dTilt, RuffleMoviePlayer, UiCompositor,
-    UiScaleMode, recommended_ui_render_size, rewrite_swf_stage_rect,
+    CachedLayerRef, DEFAULT_VIEWPORT_SIZE, Hud3dWarp, HudWarpRegion, Menu3dTilt, RuffleMoviePlayer,
+    UiCompositor, UiScaleMode, recommended_ui_render_size, rewrite_swf_stage_rect,
 };
 use crate::vendor_movie::{
     Bl2VendorMovieDriver, VENDOR_STAGE_HEIGHT, VENDOR_STAGE_WIDTH, VendorClickAction,
@@ -1387,7 +1387,7 @@ impl WindowedUiLayer {
             watched_vars: Vec::new(),
             last_size: DEFAULT_VIEWPORT_SIZE,
             is_integrated_gpu: false,
-            hud_warp: Hud3dWarp::default_bl2_gameplay(),
+            hud_warp: Self::gameplay_hud_warp(),
             total_callbacks: 0,
             last_step_callbacks: 0,
             post_widget_init_due: false,
@@ -1433,6 +1433,28 @@ impl WindowedUiLayer {
     /// logical swapchain `target_size` via [`crate::ui::recommended_ui_render_size`].
     pub fn ui_render_size(&self, target_size: (u32, u32)) -> (u32, u32) {
         recommended_ui_render_size(target_size.0, target_size.1, self.is_integrated_gpu)
+    }
+
+    /// Gameplay BL2 HUD 3D perspective warp used by [`WindowedUiLayer`]: warps the bottom-left
+    /// (`p1.health` / `p1.shield` / `p1.character`, `+25 deg`) and bottom-right (`p1.bullets` /
+    /// grenades, `-25 deg`) clusters while keeping `p1.tools` / `p1.toolsSecondary` interaction
+    /// prompts (which slope downward across `y ~= 420..515` right of center in `UI_HUD.HUD`)
+    /// cleanly above the right-cluster warp box (`y >= 520.0`) so trailing characters like the
+    /// `'p'` in `[E] Talk to Claptrap` are never clipped (lane PERF-4, AI-assisted (Antigravity
+    /// / Gemini 4 Neon); **UNVERIFIED** against Scaleform's internal 3D matrices).
+    pub fn gameplay_hud_warp() -> Hud3dWarp {
+        Hud3dWarp::from_regions(&[
+            HudWarpRegion {
+                angle_deg: 25.0,
+                origin_x_stage: 120.0,
+                stage_rect: [0.0, 470.0, 440.0, 720.0],
+            },
+            HudWarpRegion {
+                angle_deg: -25.0,
+                origin_x_stage: 1160.0,
+                stage_rect: [860.0, 520.0, 1280.0, 720.0],
+            },
+        ])
     }
 
     /// Active GPU 3D perspective [`Hud3dWarp`] applied when compositing `UI_HUD/HUD.swf`.
@@ -6627,6 +6649,10 @@ mod tests {
         assert!(!in_any_warp(640.0, 690.0), "bottom center XP bar must stay unturned");
         assert!(!in_any_warp(640.0, 220.0), "p1.ring top-center enemy bar must stay unturned");
         assert!(!in_any_warp(640.0, 70.0), "p1.bossModule top boss bar must stay unturned");
+        assert!(
+            !in_any_warp(884.0, 482.0) && !in_any_warp(950.0, 500.0),
+            "p1.tools interaction prompt text must stay unturned and unclipped above bottom-right ammo warp"
+        );
 
         // Mouse hit-testing in logical 1280x720 window coordinates must remain identical under
         // BOTH 2x discrete supersampling (`is_integrated_gpu = false`) and 1x (`true`).

@@ -1606,6 +1606,7 @@ const OP_END: u8 = 0x00;
 const OP_NOT: u8 = 0x12;
 const OP_POP: u8 = 0x17;
 const OP_GET_VAR: u8 = 0x1C;
+const OP_DELETE: u8 = 0x3A;
 const OP_RETURN: u8 = 0x3E;
 const OP_INIT_ARRAY: u8 = 0x42;
 const OP_INIT_OBJECT: u8 = 0x43;
@@ -2160,6 +2161,12 @@ fn build_bridge_fn_body() -> Vec<u8> {
     a.op(OP_EQUALS2);
     a.branch(OP_IF, "ret_undef");
 
+    // if (op == "delete") goto do_delete (deletes own property segments[last_idx] on parent r4)
+    a.push_reg(1);
+    a.push_str("delete");
+    a.op(OP_EQUALS2);
+    a.branch(OP_IF, "do_delete");
+
     // r7 = cur[segments[last_idx]]
     a.push_reg(4);
     a.push_reg(2);
@@ -2356,6 +2363,16 @@ fn build_bridge_fn_body() -> Vec<u8> {
 
     a.label("keys_done");
     a.push_reg(8);
+    a.op(OP_RETURN);
+
+    a.label("do_delete");
+    // ActionDelete (0x3A): pops property name, then target object; deletes own property on parent
+    // object `r4` while leaving any same-named DisplayObject child exposed, and pushes `bool`.
+    a.push_reg(4);
+    a.push_reg(2);
+    a.push_reg(6);
+    a.op(OP_GET_MEMBER);
+    a.op(OP_DELETE);
     a.op(OP_RETURN);
 
     a.label("do_bounds");
@@ -2933,6 +2950,21 @@ impl RuffleMoviePlayer {
                 .collect()),
             _ => Ok(Vec::new()),
         }
+    }
+
+    /// Deletes an own ActionScript property at `path` via AVM1 `ActionDelete` (`0x3A`), leaving any
+    /// DisplayObject child with the same instance name exposed again.
+    pub fn delete_variable(
+        &mut self,
+        movie: MovieHandle,
+        path: &str,
+    ) -> Result<bool, MovieError> {
+        let segments = parse_dotted_path(path, "RuffleMoviePlayer::delete_variable")?;
+        let Some(entry) = self.movies.get(&movie) else {
+            return Err(MovieError::InvalidMovie(movie));
+        };
+        let val = Self::call_bridge(entry, "delete", segments, ExternalValue::Undefined)?;
+        Ok(matches!(val, AsValue::Bool(true)))
     }
 
     /// Calls `getBounds()` on the MovieClip at `path`, returning `Ok(Some(bounds))` when the clip

@@ -8425,9 +8425,42 @@ fn parity_wire_campaign_start_profile_glacial_hud_and_sanctuary_preservation() {
     assert_eq!(bl2_hud.grenades, 0);
     assert_eq!(bl2_hud.grenades_max, 0);
 
-    // 2. Sanctuary_P sandbox profile: applying it is a complete no-op preserving all defaults.
+    // 2. Bare `PlayWorld::new` on `Sanctuary_P` (used by `--slice-gate` / `--walk` without a
+    //    CampaignStartProfile) remains 100% untouched at fallback defaults.
+    let mut bare_sanctuary_sim = PlayWorld::new(
+        world(),
+        pawn(),
+        None,
+        Rc::new(RefCell::new(PlayStats::default())),
+    )
+    .with_map_name("Sanctuary_P");
+    assert!(bare_sanctuary_sim.campaign_start_profile().is_none());
+    assert_eq!(bare_sanctuary_sim.player_level(), DEFAULT_LOADOUT_LEVEL);
+    assert_eq!(bare_sanctuary_sim.host_health(), PLAY_FALLBACK_HEALTH);
+    assert_eq!(bare_sanctuary_sim.host_max_shield(), PLAY_FALLBACK_SHIELD);
+    assert_eq!(bare_sanctuary_sim.grenade_count(), PLAY_FALLBACK_GRENADES);
+    assert_eq!(bare_sanctuary_sim.grenade_max(), PLAY_FALLBACK_GRENADES);
+    assert_eq!(
+        bare_sanctuary_sim.player_money(),
+        crate::loot::DEFAULT_STARTING_MONEY
+    );
+    assert_eq!(
+        bare_sanctuary_sim.player_eridium(),
+        crate::inventory::DEFAULT_STARTING_ERIDIUM
+    );
+    let s_bare = bare_sanctuary_sim.step(&[], FRAME_60).unwrap();
+    assert_eq!(
+        s_bare.grenade_counts,
+        Some((PLAY_FALLBACK_GRENADES, PLAY_FALLBACK_GRENADES))
+    );
+
+    // 3. `Sanctuary_P` with `with_campaign_start_profile` syncs HUD level & HP to Lv 8 / 213 HP
+    //    (matching Sanctuary's rolled Level 8 weapons, eliminating the `LV 01 / 90 HP` mismatch;
+    //    lane PERF-4).
     let sanctuary_profile = CampaignStartProfile::for_map("Sanctuary_P");
     assert!(sanctuary_profile.is_sanctuary_sandbox);
+    assert_eq!(sanctuary_profile.level, 8);
+    assert!((sanctuary_profile.max_health - 213.0).abs() < 1e-3);
     let mut sanctuary_sim = PlayWorld::new(
         world(),
         pawn(),
@@ -8437,24 +8470,88 @@ fn parity_wire_campaign_start_profile_glacial_hud_and_sanctuary_preservation() {
     .with_map_name("Sanctuary_P")
     .with_campaign_start_profile(&sanctuary_profile);
 
-    assert!(sanctuary_sim.campaign_start_profile().is_none());
-    assert_eq!(sanctuary_sim.player_level(), DEFAULT_LOADOUT_LEVEL);
-    assert_eq!(sanctuary_sim.host_health(), PLAY_FALLBACK_HEALTH);
+    assert!(sanctuary_sim.campaign_start_profile().is_some());
+    assert_eq!(sanctuary_sim.player_level(), 8);
+    assert!((sanctuary_sim.host_health() - 213.0).abs() < 1e-3);
+    assert!((sanctuary_sim.host_max_health - 213.0).abs() < 1e-3);
     assert_eq!(sanctuary_sim.host_max_shield(), PLAY_FALLBACK_SHIELD);
     assert_eq!(sanctuary_sim.grenade_count(), PLAY_FALLBACK_GRENADES);
     assert_eq!(sanctuary_sim.grenade_max(), PLAY_FALLBACK_GRENADES);
-    assert_eq!(sanctuary_sim.player_money(), crate::loot::DEFAULT_STARTING_MONEY);
+    assert_eq!(
+        sanctuary_sim.player_money(),
+        sanctuary_profile.starting_money
+    );
     assert_eq!(
         sanctuary_sim.player_eridium(),
-        crate::inventory::DEFAULT_STARTING_ERIDIUM
+        sanctuary_profile.starting_eridium
     );
     let s_sanct = sanctuary_sim.step(&[], FRAME_60).unwrap();
     assert_eq!(
         s_sanct.grenade_counts,
         Some((PLAY_FALLBACK_GRENADES, PLAY_FALLBACK_GRENADES))
     );
+    let sanct_hud = s_sanct
+        .hud
+        .as_ref()
+        .expect("Sanctuary_P CampaignStartProfile must emit authoritative Lv 8 / 213 HP HudSnapshot");
+    assert_eq!(sanct_hud.exp_level, Some(8));
+    assert!((sanct_hud.health.unwrap_or(0.0) - 213.0).abs() < 1e-3);
+    assert!((sanct_hud.max_health.unwrap_or(0.0) - 213.0).abs() < 1e-3);
+    let sanct_bl2 = bl2_hud_state_from_sim_snapshot(&s_sanct);
+    assert_eq!(sanct_bl2.level, 8);
+    assert!((sanct_bl2.health - 213.0).abs() < 1e-3);
+    assert!((sanct_bl2.max_health - 213.0).abs() < 1e-3);
+    assert!(sanct_bl2.shield.unwrap_or(0.0) > 0.0);
+    assert_eq!(sanct_bl2.grenades, PLAY_FALLBACK_GRENADES);
+    assert_eq!(sanct_bl2.grenades_max, PLAY_FALLBACK_GRENADES);
 
-    // 3. AmbientVfxState snowfall wiring across chapters vs Sanctuary sunlit dust.
+    // 4. PlayWorld forwards Chapter 2 & Chapter 3 cooked anchors cleanly into EarlyCampaignController.
+    let syn_ch2 = crate::early_campaign::CookedChapter2Anchors {
+        hammerlock: Some([720.0, -140.0, 20.0]),
+        boom_bewm_arena: Some([1850.0, 320.0, 45.0]),
+        captain_flynt_arena: Some([3200.0, -260.0, 90.0]),
+        liars_berg_switch: Some([1150.0, 180.0, 50.0]),
+    };
+    let mut ch2_sim = PlayWorld::new(
+        world(),
+        pawn(),
+        None,
+        Rc::new(RefCell::new(PlayStats::default())),
+    )
+    .with_map_name("SouthernShelf_P")
+    .with_cooked_chapter2_anchors(syn_ch2);
+    let _ = ch2_sim.step(&[], FRAME_60).unwrap();
+    assert_eq!(
+        ch2_sim
+            .early_campaign()
+            .expect("SouthernShelf_P early campaign")
+            .cooked_chapter2_anchors(),
+        syn_ch2
+    );
+
+    let syn_ch3 = crate::early_campaign::CookedChapter3Anchors {
+        catch_a_ride_terminal: Some([540.0, -280.0, 35.0]),
+        reiss_camp: Some([1920.0, 410.0, 60.0]),
+        sanctuary_gate: Some([4250.0, -780.0, 100.0]),
+    };
+    let mut ch3_sim = PlayWorld::new(
+        world(),
+        pawn(),
+        None,
+        Rc::new(RefCell::new(PlayStats::default())),
+    )
+    .with_map_name("Ice_P")
+    .with_cooked_chapter3_anchors(syn_ch3);
+    let _ = ch3_sim.step(&[], FRAME_60).unwrap();
+    assert_eq!(
+        ch3_sim
+            .early_campaign()
+            .expect("Ice_P early campaign")
+            .cooked_chapter3_anchors(),
+        syn_ch3
+    );
+
+    // 5. AmbientVfxState snowfall wiring across chapters vs Sanctuary sunlit dust.
     for (map, want_snow) in [
         ("Glacial_P", true),
         ("SouthernShelf_P", true),
