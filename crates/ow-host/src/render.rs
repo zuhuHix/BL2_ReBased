@@ -131,8 +131,8 @@ const VERTEX_LIGHT_BYTES: u64 = 8;
 /// Half the width of the band around one half over which a distance-field shadow map goes from shadowed to lit
 /// (a host choice: the game's penumbra scale is not read; UNVERIFIED).
 pub const DISTANCE_FIELD_HALF_WIDTH: f32 = 0.05;
-/// Bytes of the per-frame uniforms: view-projection (64) + 11 vec4 rows (176) = 240 bytes.
-const GLOBALS_BYTES: u64 = 240;
+/// Bytes of the per-frame uniforms: view-projection (64) + 12 vec4 rows (192) = 256 bytes.
+const GLOBALS_BYTES: u64 = 256;
 /// Bytes of one packed GPU dynamic light (4 `vec4<f32>` rows = 64 bytes).
 pub const GPU_LIGHT_BYTES: usize = 64;
 /// Bytes of the bounded GPU dynamic light uniform buffer: 16-byte header + `MAX_DYNAMIC_LIGHTS` entries.
@@ -221,6 +221,9 @@ struct Globals {
     fog2_params: vec4<f32>,
     // x = fog2_is_slab (0/1), y = fog2_extinction_distance (uu), z/w = unused
     fog2_extra: vec4<f32>,
+    // xyz = dynamic Day/Night chromaticity tint for baked static lightmaps ([1,1,1] on static maps),
+    // w = cool twilight sky atmospheric deepen weight (0.0 disables; UNVERIFIED)
+    lightmap_tint: vec4<f32>,
 };
 
 struct GpuLight {
@@ -589,6 +592,19 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         let cloud_colour = strip_cloud.rgb * material.sky.y * material.sky.z;
         let coverage = clamp(cloud * material.sky.w, 0.0, 1.0);
         var sky_rgb = mix(sky, cloud_colour, coverage);
+        // When a dynamic Day/Night twilight cycle is active (`lightmap_tint.w > 0`), harmonize the
+        // cooked sky-strip zenith & upper dome with the live twilight skylight chromaticity so the
+        // upper sky matches real Borderlands 2's vibrant arctic twilight instead of flat slate-grey
+        // (zero effect on static maps such as Sanctuary_P where lightmap_tint.w == 0; UNVERIFIED).
+        let sky_twilight = clamp(globals.lightmap_tint.w, 0.0, 1.0);
+        if (sky_twilight > 0.0) {
+            let sky_luma = max(dot(sky_rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.05);
+            let twilight_hue = clamp(globals.lightmap_tint.rgb, vec3<f32>(0.05), vec3<f32>(1.6));
+            // Cool periwinkle twilight sky zenith matching live BL2 Glacial_P (~[78, 135, 231]).
+            let twilight_sky = vec3<f32>(twilight_hue.r * 0.98, twilight_hue.g * 0.85, twilight_hue.b * 1.18)
+                * (sky_luma * 1.16);
+            sky_rgb = mix(sky_rgb, twilight_sky, sky_twilight * 0.78);
+        }
         let fog_max_sky = clamp(globals.sky_upper.w, 0.0, 1.0);
         let fog2_max_sky = clamp(globals.fog2_color_max.w, 0.0, 1.0);
         if (fog_max_sky > 0.0 || fog2_max_sky > 0.0) {
@@ -602,7 +618,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             let sky_fog = eval_combined_height_fog(globals.camera_pos.z, sky_end_z, SKY_FOG_DIST, ray_dir);
             let is_linear_only = globals.params.y <= 0.0 && fog2_max_sky <= 0.0;
             let zenith_clear = select(
-                1.0 - smoothstep(0.28, 0.68, ray_dir.z) * 0.65,
+                1.0 - smoothstep(0.18, 0.56, ray_dir.z) * 0.78,
                 1.0 - smoothstep(-0.02, 0.35, ray_dir.z),
                 is_linear_only,
             );
@@ -648,14 +664,20 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         var spec_albedo = max(specular_texel * material.specular.rgb, vec3<f32>(0.0));
         // World-up snow top-coating driven by cooked sw_EnableSnowOnTop / glacier snow-cap metadata
         // (zero effect when material.snow.w <= 0.0; UNVERIFIED host visual approximation).
+        // Confine dusting to true upward-facing crests with organic frost breakup and preserve dark
+        // crevices from `base_rgb` so corpses, skulls, and wreckage keep their real BL2 textures.
         if (material.snow.w > 0.0) {
             let snow_cov = clamp(material.snow.w, 0.0, 2.0);
             let up = clamp(shaded_n.z, 0.0, 1.0);
             let p_xy = in.world_pos.xy;
-            let drift = (sin(p_xy.x * 0.017 + p_xy.y * 0.013) * cos(p_xy.x * 0.009 - p_xy.y * 0.021)) * 0.06;
-            let grain = (sin(p_xy.x * 0.13) * sin(p_xy.y * 0.13)) * 0.035;
-            let threshold = clamp(0.66 - 0.16 * (snow_cov - 1.0), 0.36, 0.76);
-            let snow_mask = smoothstep(threshold, threshold + 0.22, up + drift) * clamp(snow_cov, 0.0, 1.0);
+            let drift = (sin(p_xy.x * 0.023 + p_xy.y * 0.019) * cos(p_xy.x * 0.013 - p_xy.y * 0.027)) * 0.075
+                + (sin(p_xy.x * 0.071 - p_xy.y * 0.059)) * 0.04;
+            let grain = (sin(p_xy.x * 0.13) * sin(p_xy.y * 0.13)) * 0.045;
+            let threshold = clamp(0.80 - 0.12 * (snow_cov - 1.0), 0.56, 0.86);
+            let raw_mask = smoothstep(threshold, threshold + 0.16, up + drift);
+            let base_luma = dot(base_rgb, vec3<f32>(0.299, 0.587, 0.114));
+            let crevice_keep = mix(0.62, 1.0, smoothstep(0.015, 0.14, base_luma));
+            let snow_mask = raw_mask * clamp(snow_cov, 0.0, 1.0) * 0.78 * crevice_keep;
             let snow_rgb = max(material.snow.rgb * (1.0 + grain), vec3<f32>(0.0));
             base_rgb = mix(base_rgb, snow_rgb, snow_mask);
             spec_albedo = mix(spec_albedo, vec3<f32>(0.08, 0.08, 0.08), snow_mask * 0.65);
@@ -666,9 +688,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
 
         var indirect = mix(globals.sky_lower.rgb, globals.sky_upper.rgb, shaded_n.z * 0.5 + 0.5);
         if (in.l2.w > 1.5) {
-            indirect = coefficient_0 * in.l2.xyz + coefficient_1 * in.l3.xyz;
+            indirect = (coefficient_0 * in.l2.xyz + coefficient_1 * in.l3.xyz) * globals.lightmap_tint.rgb;
         } else if (in.l2.w > 0.5) {
-            indirect = in.s0 * in.l2.xyz + in.s1 * in.l3.xyz;
+            indirect = (in.s0 * in.l2.xyz + in.s1 * in.l3.xyz) * globals.lightmap_tint.rgb;
         }
         var visible = 1.0;
         if (in.l3.w > 1.5) {
@@ -909,6 +931,35 @@ pub(crate) fn sanitize_rim_color(rgb: [f32; 3]) -> Option<[f32; 3]> {
     (clamped[0].max(clamped[1]).max(clamped[2]) > 1e-4).then_some(clamped)
 }
 
+/// Computes `(lightmap_tint_rgb, sky_twilight_weight)` from active Day/Night Matinee `(sun, sky_upper)`
+/// linear lighting so baked neutral static-mesh lightmaps (e.g. `Glacial_P` snow drifts) seamlessly
+/// match dynamic terrain lighting and cool twilight skies under active Day/Night cycles
+/// (**UNVERIFIED** host approximation; never applied on static daytime maps like `Sanctuary_P`).
+fn compute_daynight_lightmap_tint(sun_light: [f32; 3], sky_upper: [f32; 3]) -> ([f32; 3], f32) {
+    let combined = [0, 1, 2].map(|k| {
+        let s = if sun_light[k].is_finite() { sun_light[k].max(0.0) } else { 0.0 };
+        let u = if sky_upper[k].is_finite() { sky_upper[k].max(0.0) } else { 0.0 };
+        s + u
+    });
+    let peak = combined[0].max(combined[1]).max(combined[2]);
+    if !peak.is_finite() || peak <= 1e-4 {
+        return ([1.0, 1.0, 1.0], 0.0);
+    }
+    let chroma = combined.map(|c| (c / peak).clamp(0.0, 1.0));
+    let cool_excess = (chroma[2] - chroma[0]).clamp(0.0, 1.0);
+    // Preserve full dynamic range on the dominant channel while pulling neutral baked indirect
+    // lightmaps toward the live twilight chromaticity (eliminating stark white static-mesh patches
+    // on blue snow terrain) and slightly matching daytime-baked indirect energy down to twilight.
+    let energy_scale = 1.0 - 0.14 * cool_excess;
+    let tint = [
+        ((0.05 + 0.95 * chroma[0]) * energy_scale).clamp(0.05, 1.0),
+        ((0.05 + 0.95 * chroma[1]) * energy_scale * (1.0 - 0.08 * cool_excess)).clamp(0.05, 1.0),
+        ((0.05 + 0.95 * chroma[2]) * energy_scale).clamp(0.05, 1.0),
+    ];
+    let sky_twilight = (cool_excess * 0.88).clamp(0.0, 1.0);
+    (tint, sky_twilight)
+}
+
 /// Hermite smoothstep in `0.0..=1.0`.
 fn smoothstep_f32(edge0: f32, edge1: f32, x: f32) -> f32 {
     if !x.is_finite() || edge1 <= edge0 {
@@ -938,9 +989,18 @@ fn globals_bytes(view_proj: &Mat4, eye: [f32; 3], lighting: &Lighting) -> Vec<u8
         ),
         None => ([0.0; 4], [0.0; 4], [0.0; 4]),
     };
+    let lightmap_tint_row = match fog.lightmap_tint {
+        Some(t) if t.iter().all(|c| c.is_finite() && *c >= 0.0) => [
+            t[0].clamp(0.05, 2.0),
+            t[1].clamp(0.05, 2.0),
+            t[2].clamp(0.05, 2.0),
+            fog.sky_twilight_weight.clamp(0.0, 1.0),
+        ],
+        _ => [1.0, 1.0, 1.0, 0.0],
+    };
     let mut out = Vec::with_capacity(GLOBALS_BYTES as usize);
     matrix_bytes(view_proj, &mut out);
-    let rows: [[f32; 4]; 11] = [
+    let rows: [[f32; 4]; 12] = [
         [lighting.sun_direction[0], lighting.sun_direction[1], lighting.sun_direction[2], fog.start],
         [lighting.sun[0], lighting.sun[1], lighting.sun[2], fog.end],
         [lighting.sky_upper[0], lighting.sky_upper[1], lighting.sky_upper[2], fog.max_opacity],
@@ -952,6 +1012,7 @@ fn globals_bytes(view_proj: &Mat4, eye: [f32; 3], lighting: &Lighting) -> Vec<u8
         fog2_color_max,
         fog2_params,
         fog2_extra,
+        lightmap_tint_row,
     ];
     for row in rows {
         for v in row {
@@ -1256,6 +1317,13 @@ pub struct FogParams {
     /// Optional cooked `PostProcessSettings.RimShader_Color` carried alongside scene lighting
     /// (stored here for backwards-compatibility with existing `Lighting` struct literals; **UNVERIFIED**).
     pub(crate) rim_color: Option<[f32; 3]>,
+    /// Optional dynamic Day/Night chromaticity tint applied to baked static-mesh lightmaps so static
+    /// meshes (e.g. `Glacial_P` snow drifts) match dynamic terrain lighting under twilight Matinee
+    /// lighting (`None` => `[1, 1, 1]` on static daytime maps like `Sanctuary_P`; **UNVERIFIED**).
+    pub(crate) lightmap_tint: Option<[f32; 3]>,
+    /// Optional twilight sky dome chromaticity harmonization weight in `0.0..=1.0` (`0.0` on static
+    /// maps like `Sanctuary_P`; **UNVERIFIED**).
+    pub(crate) sky_twilight_weight: f32,
 }
 
 /// Evaluates one height-fog layer's opacity factor on CPU (mirroring WGSL `eval_height_fog_factor`).
@@ -1483,15 +1551,18 @@ fn calibrate_height_fog_layer_values(hf: HeightFogValues, is_secondary: bool) ->
         } else {
             0.0
         };
-        let density = (raw_density * 0.45).clamp(5.0e-5, 2.5e-4);
+        let density = (raw_density * 0.65).clamp(5.0e-5, 3.2e-4);
         let max_opacity =
-            (0.65 + smoothstep_f32(5.0e-5, 3.0e-4, raw_density) * 0.17).clamp(0.65, 0.82);
-        // Gentle luminous sky-scatter lift for saturated cool-blue high-density arctic fog.
+            (0.72 + smoothstep_f32(5.0e-5, 3.0e-4, raw_density) * 0.20).clamp(0.72, 0.92);
+        // Preserve luminous HDR in-scattering radiance and true periwinkle chromaticity (no excess
+        // green lift) for saturated cool-blue high-density arctic fog (e.g. live-confirmed
+        // Glacial_P.HeightFog_0 `[85, 145, 251]`, StartDistance=0) so ACES filmic + Scene_MidTones
+        // hit real BL2's glowing periwinkle horizon (`~[99, 170, 255]`; UNVERIFIED host calibration).
         if color[2] > 0.70 && color[2] > color[0] * 1.8 {
             color = [
-                (color[0] * 0.85 + 0.09).clamp(color_floor, 1.08),
-                (color[1] * 0.92 + 0.14).clamp(color_floor, 1.08),
-                (color[2] * 0.98 + 0.04).clamp(color_floor, 1.08),
+                (color[0] * 1.16 + 0.022).clamp(color_floor, 2.0),
+                (color[1] * 1.30 + 0.022).clamp(color_floor, 2.0),
+                (color[2] * 2.55 + 0.190).clamp(color_floor, 2.8),
             ];
         }
         return FogLayerParams {
@@ -1562,6 +1633,8 @@ impl FogParams {
             extinction_distance: 100_000.0,
             secondary: None,
             rim_color: None,
+            lightmap_tint: None,
+            sky_twilight_weight: 0.0,
         }
     }
 
@@ -1580,6 +1653,8 @@ impl FogParams {
             extinction_distance: 100_000.0,
             secondary: None,
             rim_color: None,
+            lightmap_tint: None,
+            sky_twilight_weight: 0.0,
         }
     }
 
@@ -1608,6 +1683,8 @@ impl FogParams {
             extinction_distance: 100_000.0_f32.max(start),
             secondary: None,
             rim_color: None,
+            lightmap_tint: None,
+            sky_twilight_weight: 0.0,
         }
     }
 
@@ -1677,6 +1754,8 @@ impl FogParams {
                 extinction_distance: l1.extinction_distance,
                 secondary,
                 rim_color: None,
+                lightmap_tint: None,
+                sky_twilight_weight: 0.0,
             };
         }
         let color = match sampled_sky {
@@ -1762,6 +1841,12 @@ impl FogParams {
         };
         let secondary = self.secondary.map(FogLayerParams::sanitized).filter(|l| l.max_opacity > 0.0);
         let rim_color = self.rim_color.and_then(sanitize_rim_color);
+        let lightmap_tint = self.lightmap_tint.filter(|t| t.iter().all(|c| c.is_finite() && *c >= 0.0));
+        let sky_twilight_weight = if self.sky_twilight_weight.is_finite() {
+            self.sky_twilight_weight.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         Self {
             color,
             start,
@@ -1775,6 +1860,8 @@ impl FogParams {
             extinction_distance,
             secondary,
             rim_color,
+            lightmap_tint,
+            sky_twilight_weight,
         }
     }
 
@@ -1835,7 +1922,7 @@ impl FogParams {
         let zenith_clear = if is_linear_only {
             1.0 - smoothstep_f32(-0.02, 0.35, rz)
         } else {
-            1.0 - smoothstep_f32(0.28, 0.68, rz) * 0.65
+            1.0 - smoothstep_f32(0.18, 0.56, rz) * 0.78
         };
         (base * zenith_clear).clamp(0.0, 0.98)
     }
@@ -1879,10 +1966,14 @@ impl Lighting {
     }
 
     /// Returns a copy of this lighting preset with `fog` applied (preserving any existing `rim_color`
-    /// unless `fog` carries one).
+    /// and dynamic Day/Night `lightmap_tint` unless `fog` carries them).
     pub fn with_fog(mut self, mut fog: FogParams) -> Lighting {
         if fog.rim_color.is_none() {
             fog.rim_color = self.fog.rim_color;
+        }
+        if fog.lightmap_tint.is_none() {
+            fog.lightmap_tint = self.fog.lightmap_tint;
+            fog.sky_twilight_weight = self.fog.sky_twilight_weight;
         }
         self.fog = fog;
         self
@@ -1943,7 +2034,12 @@ impl Lighting {
         } else {
             1.0
         };
-        let fog = FogParams::from_scene(lights, exposure);
+        let mut fog = FogParams::from_scene(lights, exposure);
+        if lights.day_night_applied {
+            let (lm_tint, sky_tw) = compute_daynight_lightmap_tint(sun_light, raw_upper);
+            fog.lightmap_tint = Some(lm_tint);
+            fog.sky_twilight_weight = sky_tw;
+        }
         let (sky_upper, sky_lower) = calibrate_outdoor_gi_hemisphere_with_fog(
             sun_light,
             raw_upper,
@@ -2016,7 +2112,23 @@ impl Lighting {
         } else {
             1.0
         };
-        let fog = FogParams::from_scene_with_daynight(lights, exposure, Some(sample), sampled_sky);
+        let mut fog = FogParams::from_scene_with_daynight(lights, exposure, Some(sample), sampled_sky);
+        let sample_has_valid_light = sample
+            .sun_color
+            .is_some_and(|c| c.iter().all(|v| v.is_finite()))
+            || sample.sun_brightness.is_some_and(|v| v.is_finite() && v >= 0.0)
+            || sample
+                .sky_upper_color
+                .is_some_and(|c| c.iter().all(|v| v.is_finite()))
+            || sample.sky_upper_brightness.is_some_and(|v| v.is_finite() && v >= 0.0);
+        if lights.day_night_applied || sample_has_valid_light {
+            let (lm_tint, sky_tw) = compute_daynight_lightmap_tint(sun_light, raw_upper);
+            fog.lightmap_tint = Some(lm_tint);
+            fog.sky_twilight_weight = sky_tw;
+        } else {
+            fog.lightmap_tint = self.fog.lightmap_tint;
+            fog.sky_twilight_weight = self.fog.sky_twilight_weight;
+        }
         let (sky_upper, sky_lower) = calibrate_outdoor_gi_hemisphere_with_fog(
             sun_light,
             raw_upper,
@@ -4640,6 +4752,17 @@ impl SceneRenderer {
         self.last_visible_blended = visible_blended;
         self.last_culled_blended = culled_blended;
         self.last_state_binds = state_binds;
+        let fog_ink_density = if self.lighting.fog.density.is_finite()
+            && self.lighting.fog.density > 0.0
+            && self.lighting.fog.max_opacity.is_finite()
+            && self.lighting.fog.max_opacity > 0.0
+        {
+            (self.lighting.fog.density * self.lighting.fog.max_opacity.clamp(0.0, 1.0))
+                .clamp(0.0, 0.01)
+        } else {
+            0.0
+        };
+        self.postprocess.set_ink_fog_density(fog_ink_density);
         self.postprocess.encode_resolve_with_backdrop(
             device,
             queue,

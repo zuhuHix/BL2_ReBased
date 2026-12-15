@@ -457,6 +457,7 @@ pub(crate) fn target_height_fog_index(height_fogs: &[HeightFog]) -> Option<usize
 /// in `lights.height_fogs` / `lights.height_fog`, leaving Kismet-activated persistent layers
 /// (`kismet_activated == true`, e.g. `Glacial_P.HeightFog_0`) strictly untouched.
 pub fn apply_daynight_sample(lights: &mut SceneLights, sample: &DayNightSample) {
+    lights.day_night_applied = true;
     if let Some(sun) = lights.sun.as_mut() {
         if let Some(rgb) = sanitize_nonneg_rgb(sample.sun_color) {
             sun.color = rgb;

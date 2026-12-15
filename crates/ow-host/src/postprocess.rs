@@ -346,7 +346,7 @@ struct ResolveParams {
     flags: vec4<f32>,
     // xyz = bloom_tint, w = hdr_exposure_gain
     bloom_tint_exp: vec4<f32>,
-    // x = tonemapper_scale, y = desaturation, z = sky_exposure_gain, w = unused
+    // x = tonemapper_scale, y = desaturation, z = sky_exposure_gain, w = ink_fog_density (0 disables)
     grade_params: vec4<f32>,
     // xyz = Scene_Shadows, w = Scene_Colorize.r (clamped 0.5..1.5, identity 1.0)
     shadows: vec4<f32>,
@@ -456,8 +456,12 @@ fn apply_procedural_grade(linear_rgb: vec3<f32>) -> vec3<f32> {
     let graded_lin = clamp(lin_toe / range, vec3<f32>(0.0), vec3<f32>(1.0));
 
     let srgb = linear_to_srgb_approx(graded_lin);
-    let inv_mid = 1.0 / clamp(pp.mid_tones.rgb, vec3<f32>(0.25), vec3<f32>(4.0));
-    var graded_srgb = pow(srgb, inv_mid);
+    // UE3 UberPostProcess Scene_MidTones gamma exponent (`pow(color, SceneMidTones)`: values < 1.0
+    // brighten that channel, e.g. Glacial_P's [1.0, 1.0, 0.8] boosts arctic blue midtones;
+    // identity [1.0, 1.0, 1.0] is a no-op and Sanctuary_P's [1.1, 1.0, 1.0] stays monotonic;
+    // confirmed vs live BL2 2026-12-15).
+    let mid = clamp(pp.mid_tones.rgb, vec3<f32>(0.25), vec3<f32>(4.0));
+    var graded_srgb = pow(srgb, mid);
     let desat = clamp(pp.grade_params.y, 0.0, 1.0);
     if (desat > 1e-4) {
         let luma = dot(graded_srgb, vec3<f32>(0.2126, 0.7152, 0.0722));
@@ -928,6 +932,15 @@ fn fs_resolve(in: VsOut) -> @location(0) vec4<f32> {
         pp.ink_proj_weights.z,
         pp.ink_proj_weights.w,
     );
+    let fog_ink_density = max(pp.grade_params.w, 0.0);
+    if (fog_ink_density > 1e-6 && d_c > 1e-6) {
+        let z_ink = min(pp.size_near_ink.z / d_c, 12000.0);
+        // Dissolve comic ink outlines into dense height/exponential fog so distant fogged wreckage
+        // and terrain silhouettes stay soft misty shapes matching real BL2 (zero effect when
+        // fog_ink_density == 0; UNVERIFIED host visual approximation).
+        let fog_ink_atten = exp(-min(fog_ink_density * z_ink * 2.4, 20.0));
+        ink_alpha = ink_alpha * fog_ink_atten;
+    }
     if (dof_blur > 1e-4) {
         ink_alpha = ink_alpha * (1.0 - dof_blur * 0.85);
     }
@@ -1305,6 +1318,9 @@ pub struct PostProcessConfig {
     pub render_scale: f32,
     /// Comic ink outline strength (`0.0` disables ink outlines).
     pub ink_strength: f32,
+    /// Active volumetric/height fog density (`1/uu`) used to dissolve distant comic ink outlines
+    /// smoothly into dense atmospheric fog (`0.0` disables fog-based ink fade; **UNVERIFIED**).
+    pub ink_fog_density: f32,
     /// Pre-tonemap HDR exposure gain for world geometry.
     pub hdr_exposure_gain: f32,
     /// Pre-tonemap HDR exposure gain for sky pixels.
@@ -1324,6 +1340,7 @@ impl Default for PostProcessConfig {
             ssao_enabled: true,
             render_scale: DEFAULT_RENDER_SCALE,
             ink_strength: DEFAULT_WORLD_INK_STRENGTH,
+            ink_fog_density: 0.0,
             hdr_exposure_gain: DEFAULT_HDR_EXPOSURE_GAIN,
             sky_exposure_gain: DEFAULT_SKY_EXPOSURE_GAIN,
             inventory_backdrop: InventoryBackdropParams::disabled(),
@@ -1436,8 +1453,8 @@ pub fn eval_tonemap_and_grade_rgb(linear_rgb: [f32; 3], config: &PostProcessConf
         let graded_lin = (lin_toe / range).clamp(0.0, 1.0);
 
         let srgb = pow_f32(graded_lin, 1.0 / 2.2);
-        let inv_mid = 1.0 / s.mid_tones[i].clamp(0.25, 4.0);
-        graded_srgb[i] = pow_f32(srgb, inv_mid);
+        let mid = s.mid_tones[i].clamp(0.25, 4.0);
+        graded_srgb[i] = pow_f32(srgb, mid);
     }
     let desat = s.desaturation.clamp(0.0, 1.0);
     if desat > 1e-4 {
@@ -1549,11 +1566,16 @@ pub fn pack_resolve_params_with_ink(
         0.0
     };
     let bd_inspect = if bd.inspect_mode { 1.0 } else { 0.0 };
+    let ink_fog_density = if config.ink_fog_density.is_finite() && config.ink_fog_density > 0.0 {
+        config.ink_fog_density.clamp(0.0, 0.01)
+    } else {
+        0.0
+    };
     let params = ResolveParams {
         size_near_ink: [ink.width as f32, ink.height as f32, ink.near_plane, ink.strength],
         flags: [hdr_flag, lut_flag, ssao, bloom_scale],
         bloom_tint_exp: [s.bloom_tint[0], s.bloom_tint[1], s.bloom_tint[2], hdr_exp],
-        grade_params: [tm_scale, s.desaturation, sky_exp, 0.0],
+        grade_params: [tm_scale, s.desaturation, sky_exp, ink_fog_density],
         shadows: [s.shadows[0], s.shadows[1], s.shadows[2], s.colorize[0]],
         mid_tones: [s.mid_tones[0], s.mid_tones[1], s.mid_tones[2], s.colorize[1]],
         high_lights: [s.high_lights[0], s.high_lights[1], s.high_lights[2], s.colorize[2]],
@@ -2017,6 +2039,16 @@ impl PostProcessPass {
     /// zero DOF passes while healthy).
     pub fn set_down_post_process(&mut self, params: DownPostProcessParams) {
         self.config.down_post_process = params.sanitized();
+    }
+
+    /// Sets active volumetric/height fog density (`1/uu`) for dissolving distant comic ink outlines
+    /// into heavy fog (`0.0` disables; **UNVERIFIED**).
+    pub fn set_ink_fog_density(&mut self, density: f32) {
+        self.config.ink_fog_density = if density.is_finite() && density > 0.0 {
+            density.clamp(0.0, 0.01)
+        } else {
+            0.0
+        };
     }
 
     /// Sets the internal 3D render scale (clamped to `0.5..=1.0`; non-finite falls back to `1.0`;

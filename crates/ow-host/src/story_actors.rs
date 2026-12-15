@@ -79,9 +79,10 @@ pub const CLAPTRAP_ANTENNA_EMISSIVE: [f32; 3] = [0.55, 5.4, 5.0];
 /// (**UNVERIFIED** host presentation).
 pub const CLAPTRAP_ANTENNA_BEACON_EMISSIVE: [f32; 3] = CLAPTRAP_ANTENNA_EMISSIVE;
 
-/// Octahedron radius (uu) for Claptrap's synthesized antenna-tip beacon core so it stays crisply visible
+/// Octahedron radius (uu) for Claptrap's synthesized antenna-tip beacon core so it sits cleanly
+/// inside the un-inked additive cyan optical flare without casting a blocky black diamond outline
 /// at spawn framing distance (`~200-350 uu`; **UNVERIFIED** host presentation).
-pub const CLAPTRAP_ANTENNA_BEACON_RADIUS_UU: f32 = 4.4;
+pub const CLAPTRAP_ANTENNA_BEACON_RADIUS_UU: f32 = 1.8;
 
 /// Synthetic material name appended when Claptrap's cooked mesh has an antenna bone without a
 /// dedicated antenna-beacon material slot (**UNVERIFIED** host presentation).
@@ -710,10 +711,122 @@ struct StoryActorTemplate {
     /// Per-material-slot mip-capped diffuse textures parallel to `mesh.materials`
     /// (AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host presentation).
     material_diffuses: Vec<Option<GpuTexture>>,
+    /// Bind-space `(bone_index, local_xyz)` of Claptrap's antenna tip for emitting his un-inked
+    /// additive emerald-cyan beacon flare (**UNVERIFIED** host presentation).
+    claptrap_beacon_anchor: Option<(usize, [f32; 3])>,
+    /// Bind-space `(bone_index, local_xyz)` of Claptrap's eye lens for emitting a soft cyan bloom
+    /// flare (**UNVERIFIED** host presentation).
+    claptrap_eye_anchor: Option<(usize, [f32; 3])>,
     clips: DetMap<StoryAnimRole, BoundClip>,
     ground_offset_z_uu: f32,
     default_scale: f32,
     fallback_color: [f32; 3],
+}
+
+/// Locates a Claptrap skeletal mesh's antenna tip `(bone_index, bind_xyz)` for un-inked additive
+/// beacon flare placement (**UNVERIFIED** host presentation).
+fn locate_claptrap_beacon_anchor(mesh: &SkeletalMesh) -> Option<(usize, [f32; 3])> {
+    let mut best_bone: Option<(usize, usize)> = None;
+    for (idx, bone) in mesh.bones.iter().enumerate() {
+        if !bone.name.to_ascii_lowercase().contains("antenna") {
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut cur = bone.parent;
+        let mut guard = 0usize;
+        while let Some(p) = cur {
+            depth += 1;
+            guard += 1;
+            if guard > mesh.bones.len() {
+                break;
+            }
+            cur = mesh.bones.get(p).and_then(|b| b.parent);
+        }
+        if best_bone.is_none_or(|(_, best_d)| depth >= best_d) {
+            best_bone = Some((idx, depth));
+        }
+    }
+    let (tip_bone, _) = best_bone?;
+    let mut tip_pos: Option<[f32; 3]> = None;
+    for v in &mesh.vertices {
+        if v.influences
+            .iter()
+            .any(|inf| inf.bone == tip_bone && inf.weight > 0.25)
+            && v.position.iter().all(|c| c.is_finite())
+            && tip_pos.is_none_or(|cur| v.position[2] > cur[2])
+        {
+            tip_pos = Some(v.position);
+        }
+    }
+    let pos = tip_pos.or_else(|| {
+        let skel = Skeleton::new(mesh).ok()?;
+        let pose = skel.bind_pose();
+        let p = pose.bone_position(tip_bone)?;
+        p.iter()
+            .all(|c| c.is_finite())
+            .then_some([p[0] as f32, p[1] as f32, p[2] as f32])
+    })?;
+    Some((tip_bone, [pos[0], pos[1], pos[2] + 1.5]))
+}
+
+/// Locates Claptrap's eye lens `(bone_index, bind_xyz)` from eye/lens section vertices for subtle
+/// cyan lens bloom (**UNVERIFIED** host presentation).
+fn locate_claptrap_eye_anchor(mesh: &SkeletalMesh) -> Option<(usize, [f32; 3])> {
+    let mut sum = [0.0f64; 3];
+    let mut count = 0usize;
+    let mut best_bone = 0usize;
+    for sec in &mesh.sections {
+        let Some(mat_name) = mesh.materials.get(sec.material) else {
+            continue;
+        };
+        let lower = mat_name.to_ascii_lowercase();
+        if !(lower.contains("lens") || lower.contains("eye")) {
+            continue;
+        }
+        let start = sec.first_index.min(mesh.indices.len());
+        let end = start
+            .saturating_add(sec.triangle_count.saturating_mul(3))
+            .min(mesh.indices.len());
+        for &vi in &mesh.indices[start..end] {
+            if let Some(v) = mesh.vertices.get(vi as usize)
+                && v.position.iter().all(|c| c.is_finite())
+            {
+                sum[0] += f64::from(v.position[0]);
+                sum[1] += f64::from(v.position[1]);
+                sum[2] += f64::from(v.position[2]);
+                if let Some(inf) = v.influences.first() {
+                    best_bone = inf.bone;
+                }
+                count += 1;
+            }
+        }
+    }
+    if count == 0 {
+        return None;
+    }
+    let inv = 1.0 / (count as f64);
+    Some((
+        best_bone,
+        [(sum[0] * inv) as f32, (sum[1] * inv) as f32, (sum[2] * inv) as f32],
+    ))
+}
+
+/// Transforms a bind-space point `p` by `world_mat * skin_palette[bone]`.
+fn transform_skinned_point(world_mat: &Mat4, palette: &[Mat4], bone: usize, p: [f32; 3]) -> Option<[f32; 3]> {
+    let skin = palette.get(bone)?;
+    let combined = world_mat.mul(skin);
+    let m = combined.cols;
+    let x = f64::from(p[0]);
+    let y = f64::from(p[1]);
+    let z = f64::from(p[2]);
+    let wx = f64::from(m[0][0]) * x + f64::from(m[1][0]) * y + f64::from(m[2][0]) * z + f64::from(m[3][0]);
+    let wy = f64::from(m[0][1]) * x + f64::from(m[1][1]) * y + f64::from(m[2][1]) * z + f64::from(m[3][1]);
+    let wz = f64::from(m[0][2]) * x + f64::from(m[1][2]) * y + f64::from(m[2][2]) * z + f64::from(m[3][2]);
+    if wx.is_finite() && wy.is_finite() && wz.is_finite() {
+        Some([wx as f32, wy as f32, wz as f32])
+    } else {
+        None
+    }
 }
 
 impl StoryActorTemplate {
@@ -728,9 +841,21 @@ impl StoryActorTemplate {
         if mesh.vertices.is_empty() || mesh.bones.is_empty() || mesh.bones.len() > MAX_BONES {
             return None;
         }
+        // Locate Claptrap's antenna tip BEFORE appending the octahedron beacon mesh so the
+        // additive optical flare centers dead-on the antenna tip instead of floating above it.
+        let claptrap_beacon_anchor = if archetype == StoryActorArchetype::Claptrap {
+            locate_claptrap_beacon_anchor(&mesh)
+        } else {
+            None
+        };
         if archetype == StoryActorArchetype::Claptrap {
             let _ = append_claptrap_antenna_beacon(&mut mesh);
         }
+        let claptrap_eye_anchor = if archetype == StoryActorArchetype::Claptrap {
+            locate_claptrap_eye_anchor(&mesh)
+        } else {
+            None
+        };
         // Align any inverted non-identity root-bone clip track (e.g. Claptrap's Bone_ROOT)
         // with the skeleton's bind-pose conjugation convention (idempotent; **UNVERIFIED**).
         for clip in clips.values_mut() {
@@ -808,6 +933,8 @@ impl StoryActorTemplate {
             bind_palette,
             diffuse,
             material_diffuses,
+            claptrap_beacon_anchor,
+            claptrap_eye_anchor,
             clips,
             ground_offset_z_uu: safe_ground,
             default_scale,
@@ -926,6 +1053,8 @@ pub struct StoryActorLayer {
     shared_pipelines: Option<Arc<SkinnedSharedPipelines>>,
     pools: DetMap<StoryActorArchetype, Vec<SkinnedMesh>>,
     active_draws: Vec<(StoryActorArchetype, usize)>,
+    active_glow_flares: Vec<crate::vfx::GlowFlareVisual>,
+    active_ground_shadows: Vec<crate::vfx::GroundShadowVisual>,
 }
 
 impl Default for StoryActorLayer {
@@ -944,6 +1073,8 @@ impl StoryActorLayer {
             shared_pipelines: None,
             pools: DetMap::new(),
             active_draws: Vec::new(),
+            active_glow_flares: Vec::new(),
+            active_ground_shadows: Vec::new(),
         }
     }
 
@@ -1025,6 +1156,8 @@ impl StoryActorLayer {
         instances: &[StoryActorDrawInstance],
     ) -> usize {
         self.active_draws.clear();
+        self.active_glow_flares.clear();
+        self.active_ground_shadows.clear();
         self.poll_background_load();
 
         if instances.is_empty() || self.templates.is_empty() {
@@ -1100,11 +1233,79 @@ impl StoryActorLayer {
             let inst_lighting = apply_emissive_tint_to_lighting(lighting, inst.emissive_tint);
             slot.set_view(queue, vp, &inst_lighting);
 
+            // Collect per-frame un-inked additive optical flares (Claptrap antenna beacon halo +
+            // eye bloom) and directional ground contact shadow ellipses for `VfxRenderer`
+            // (**UNVERIFIED** host presentation).
+            if inst.archetype == StoryActorArchetype::Claptrap {
+                if let Some((bone, local)) = template.claptrap_beacon_anchor
+                    && let Some(world_tip) = transform_skinned_point(&world_mat, palette, bone, local)
+                {
+                    self.active_glow_flares.push(crate::vfx::GlowFlareVisual {
+                        position: world_tip,
+                        radius_uu: 13.5 * effective_scale,
+                        color_rgb: [0.16, 2.85, 2.35],
+                        alpha: 0.92,
+                    });
+                }
+                if let Some((bone, local)) = template.claptrap_eye_anchor
+                    && let Some(world_eye) = transform_skinned_point(&world_mat, palette, bone, local)
+                {
+                    self.active_glow_flares.push(crate::vfx::GlowFlareVisual {
+                        position: world_eye,
+                        radius_uu: 8.5 * effective_scale,
+                        color_rgb: [0.14, 1.20, 1.35],
+                        alpha: 0.65,
+                    });
+                }
+            }
+            let sun = lighting.sun_direction;
+            let away_x = if sun[0].is_finite() { -sun[0] } else { -0.6 };
+            let away_y = if sun[1].is_finite() { -sun[1] } else { -0.8 };
+            let away_len = ow_core::num::sqrt_f64(
+                f64::from(away_x) * f64::from(away_x) + f64::from(away_y) * f64::from(away_y),
+            ) as f32;
+            let (dir_x, dir_y) = if away_len > 1e-4 {
+                (away_x / away_len, away_y / away_len)
+            } else {
+                (-0.6, -0.8)
+            };
+            let base_r = match inst.archetype {
+                StoryActorArchetype::Claptrap => 28.0,
+                StoryActorArchetype::BossKnuckleDragger | StoryActorArchetype::BossCaptainFlynt => 56.0,
+                StoryActorArchetype::BullymongAdult => 44.0,
+                StoryActorArchetype::BullymongMonglet | StoryActorArchetype::SkagPup => 26.0,
+                _ => 32.0,
+            } * effective_scale;
+            let shift = base_r * 0.90;
+            self.active_ground_shadows.push(crate::vfx::GroundShadowVisual {
+                center: [
+                    inst.feet_pos_uu[0] + dir_x * shift,
+                    inst.feet_pos_uu[1] + dir_y * shift,
+                    inst.feet_pos_uu[2] + 1.5,
+                ],
+                dir_xy: [dir_x, dir_y],
+                radius_major_uu: base_r * 2.05,
+                radius_minor_uu: base_r * 1.00,
+                color_rgb: [0.02, 0.04, 0.10],
+                opacity: 0.64,
+            });
+
             *used_slots.entry(inst.archetype).or_insert(0) = slot_idx + 1;
             self.active_draws.push((inst.archetype, slot_idx));
         }
 
         self.active_draws.len()
+    }
+
+    /// Un-inked additive optical glow flares collected during the most recent [`Self::prepare`]
+    /// (e.g. Claptrap's antenna beacon aura & eye bloom).
+    pub fn active_glow_flares(&self) -> &[crate::vfx::GlowFlareVisual] {
+        &self.active_glow_flares
+    }
+
+    /// Directional grounded contact shadow ellipses collected during the most recent [`Self::prepare`].
+    pub fn active_ground_shadows(&self) -> &[crate::vfx::GroundShadowVisual] {
+        &self.active_ground_shadows
     }
 
     /// Draws every story actor prepared during the most recent [`Self::prepare`] call into the

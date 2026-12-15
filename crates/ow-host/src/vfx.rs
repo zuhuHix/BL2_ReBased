@@ -158,6 +158,8 @@ const SHAPE_SNOWFLAKE: f32 = 11.0;
 const SHAPE_SNOW_GUST: f32 = 12.0;
 const SHAPE_FLAME_WISP: f32 = 13.0;
 const SHAPE_DRIP: f32 = 14.0;
+const SHAPE_BEACON_FLARE: f32 = 15.0;
+const SHAPE_GROUND_SHADOW: f32 = 16.0;
 
 const _: () = assert!(MAX_AMBIENT_QUADS <= MAX_VFX_QUADS);
 
@@ -382,7 +384,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         mask = clamp(body * bottom_fade * top_fade * lick * edge, 0.0, 1.0);
         let hot_core = vec3<f32>(3.4, 2.55, 1.15);
         rgb = mix(in.color.rgb, hot_core, clamp(core * 0.65, 0.0, 1.0));
-    } else {
+    } else if (shape < 14.5) {
         // Vertical falling icicle-melt water or oil droplet teardrop with soft specular glint (UNVERIFIED).
         let t_h = clamp((uv.y + 1.0) * 0.5, 0.0, 1.0);
         let half_w = mix(0.42, 0.12, pow(t_h, 1.35));
@@ -396,6 +398,31 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let glint = exp(-dot(uv - vec2<f32>(-0.10, -0.18), uv - vec2<f32>(-0.10, -0.18)) * 32.0);
         mask = clamp(body, 0.0, 1.0);
         rgb = in.color.rgb + vec3<f32>(0.55, 0.68, 0.78) * (glint * 0.65);
+    } else if (shape < 15.5) {
+        // Radiant un-inked additive optical beacon flare (e.g. Claptrap antenna cyan-emerald orb +
+        // eye lens bloom; crisp glowing core + silky circular Gaussian aura, guaranteed zero
+        // square quad border even over bright sunlit concrete; UNVERIFIED host presentation).
+        if (r >= 0.92) {
+            discard;
+        }
+        let rn = r / 0.92;
+        let core = exp(-rn * rn * 28.0);
+        let mid_halo = exp(-rn * rn * 7.5) * 0.62;
+        let outer_aura = exp(-rn * rn * 3.2) * 0.24;
+        let edge_fade = pow(clamp(1.0 - rn * rn, 0.0, 1.0), 2.0);
+        mask = clamp((core + mid_halo + outer_aura) * edge_fade, 0.0, 1.0);
+        let hot_core = vec3<f32>(1.4, 3.8, 3.2);
+        rgb = mix(in.color.rgb, hot_core, clamp(core * 0.72, 0.0, 1.0));
+    } else {
+        // Soft directional grounded contact shadow ellipse on the ground plane (rendered through
+        // alpha_quad_pipeline; UNVERIFIED host presentation).
+        if (r >= 1.0) {
+            discard;
+        }
+        let edge = 1.0 - smoothstep(0.25, 1.0, r);
+        let inner = exp(-r * r * 2.6);
+        mask = clamp(inner * edge, 0.0, 1.0);
+        rgb = in.color.rgb;
     }
 
     let alpha = clamp(mask * in.color.a, 0.0, 1.0);
@@ -916,6 +943,59 @@ struct StatusParticleEffect {
     phase_seed: f32,
     age: f32,
     duration: f32,
+}
+
+/// Per-frame world-space un-inked additive optical glow flare billboard (e.g. Claptrap's
+/// emerald-cyan antenna beacon halo and eye lens bloom; **UNVERIFIED** host presentation).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GlowFlareVisual {
+    pub position: [f32; 3],
+    pub radius_uu: f32,
+    pub color_rgb: [f32; 3],
+    pub alpha: f32,
+}
+
+impl GlowFlareVisual {
+    pub fn is_valid(&self) -> bool {
+        is_finite_3(self.position)
+            && is_finite_3(self.color_rgb)
+            && self.radius_uu.is_finite()
+            && self.radius_uu > 0.0
+            && self.alpha.is_finite()
+            && self.alpha > 0.0
+    }
+}
+
+/// Per-frame horizontal directional grounded contact shadow ellipse cast on the ground plane
+/// beneath a story actor (**UNVERIFIED** host presentation).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GroundShadowVisual {
+    /// Center of the shadow ellipse in world space (slightly offset along `-sun_dir.xy`, `z + 1.5 uu`).
+    pub center: [f32; 3],
+    /// Unit horizontal shadow elongation axis `[dx, dy]` (pointing away from the sun).
+    pub dir_xy: [f32; 2],
+    /// Semi-major radius along `dir_xy` (uu).
+    pub radius_major_uu: f32,
+    /// Semi-minor radius perpendicular to `dir_xy` (uu).
+    pub radius_minor_uu: f32,
+    /// Linear RGB shadow tint (deep cool slate/indigo).
+    pub color_rgb: [f32; 3],
+    /// Peak center opacity in `0.0..=1.0`.
+    pub opacity: f32,
+}
+
+impl GroundShadowVisual {
+    pub fn is_valid(&self) -> bool {
+        is_finite_3(self.center)
+            && self.dir_xy.iter().all(|c| c.is_finite())
+            && is_finite_3(self.color_rgb)
+            && self.radius_major_uu.is_finite()
+            && self.radius_major_uu > 0.0
+            && self.radius_minor_uu.is_finite()
+            && self.radius_minor_uu > 0.0
+            && self.opacity.is_finite()
+            && self.opacity > 0.0
+    }
 }
 
 /// Deterministic CPU-side simulation state for active 3D gameplay VFX.
@@ -2001,6 +2081,113 @@ fn encode_phaselock_uniform(
     bytes
 }
 
+/// Appends horizontal ground-plane directional contact shadow ellipses into an alpha-blended VFX
+/// vertex byte buffer (strictly capped at [`MAX_AMBIENT_QUADS`]).
+fn append_ground_shadow_vertices(
+    alpha_bytes: &mut Vec<u8>,
+    alpha_quads: &mut usize,
+    shadows: &[GroundShadowVisual],
+) {
+    for sh in shadows {
+        if *alpha_quads >= MAX_AMBIENT_QUADS {
+            break;
+        }
+        if !sh.is_valid() {
+            continue;
+        }
+        let len_sq = f64::from(sh.dir_xy[0]) * f64::from(sh.dir_xy[0])
+            + f64::from(sh.dir_xy[1]) * f64::from(sh.dir_xy[1]);
+        let (dx, dy) = if len_sq > 1e-8 {
+            let inv = 1.0 / sqrt_f64(len_sq);
+            (f64::from(sh.dir_xy[0]) * inv, f64::from(sh.dir_xy[1]) * inv)
+        } else {
+            (1.0, 0.0)
+        };
+        let major_axis = [dx, dy, 0.0];
+        let minor_axis = [-dy, dx, 0.0];
+        let r_maj = f64::from(sh.radius_major_uu.clamp(4.0, 260.0));
+        let r_min = f64::from(sh.radius_minor_uu.clamp(4.0, 180.0));
+        let c = [
+            f64::from(sh.center[0]),
+            f64::from(sh.center[1]),
+            f64::from(sh.center[2]),
+        ];
+        let color = [
+            sh.color_rgb[0].clamp(0.0, 1.0),
+            sh.color_rgb[1].clamp(0.0, 1.0),
+            sh.color_rgb[2].clamp(0.0, 1.0),
+            sh.opacity.clamp(0.0, 0.85),
+        ];
+        let style = [SHAPE_GROUND_SHADOW, 0.0];
+        let corners = [(-1.0f64, -1.0f64), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
+        let corner_positions: [[f32; 3]; 4] = corners.map(|(u, v)| {
+            [
+                (c[0] + major_axis[0] * (u * r_maj) + minor_axis[0] * (v * r_min)) as f32,
+                (c[1] + major_axis[1] * (u * r_maj) + minor_axis[1] * (v * r_min)) as f32,
+                c[2] as f32,
+            ]
+        });
+        if !corner_positions.iter().all(|p| is_finite_3(*p)) {
+            continue;
+        }
+        for ((u, v), pos) in corners.into_iter().zip(corner_positions) {
+            push_vertex(alpha_bytes, pos, [u as f32, v as f32], color, style);
+        }
+        *alpha_quads += 1;
+    }
+}
+
+/// Appends un-inked additive optical glow flare billboards into an additive VFX vertex buffer
+/// (strictly capped at [`MAX_AMBIENT_QUADS`]).
+fn append_glow_flare_vertices(
+    add_bytes: &mut Vec<u8>,
+    add_quads: &mut usize,
+    camera_right: [f32; 3],
+    camera_up: [f32; 3],
+    flares: &[GlowFlareVisual],
+) -> Result<(), String> {
+    if flares.is_empty() {
+        return Ok(());
+    }
+    let right = normalize_f64([
+        f64::from(camera_right[0]),
+        f64::from(camera_right[1]),
+        f64::from(camera_right[2]),
+    ])
+    .ok_or_else(|| "VFX camera_right must be non-zero".to_string())?;
+    let up = normalize_f64([
+        f64::from(camera_up[0]),
+        f64::from(camera_up[1]),
+        f64::from(camera_up[2]),
+    ])
+    .ok_or_else(|| "VFX camera_up must be non-zero".to_string())?;
+    for f in flares {
+        if *add_quads >= MAX_AMBIENT_QUADS {
+            break;
+        }
+        if !f.is_valid() {
+            continue;
+        }
+        push_billboard(
+            add_bytes,
+            add_quads,
+            f.position,
+            f.radius_uu.clamp(1.0, 120.0),
+            right,
+            up,
+            0.0,
+            [
+                f.color_rgb[0].clamp(0.0, 12.0),
+                f.color_rgb[1].clamp(0.0, 12.0),
+                f.color_rgb[2].clamp(0.0, 12.0),
+                f.alpha.clamp(0.0, 1.0),
+            ],
+            [SHAPE_BEACON_FLARE, 0.0],
+        );
+    }
+    Ok(())
+}
+
 /// Self-contained `wgpu 30.0.1` renderer for glowing 3D VFX drawn inside the scene's reverse-Z render pass
 /// (quad tracers/muzzle/sparks + procedural 3D Phaselock vortex mesh).
 pub struct VfxRenderer {
@@ -2413,6 +2600,35 @@ impl VfxRenderer {
         state: &VfxState,
         ambient: Option<&AmbientVfxState>,
     ) -> Result<usize, String> {
+        self.update_with_ambient_and_actor_fx(
+            queue,
+            view_proj,
+            camera_pos,
+            camera_right,
+            camera_up,
+            state,
+            ambient,
+            &[],
+            &[],
+        )
+    }
+
+    /// Like [`Self::update_with_ambient`], additionally staging un-inked additive optical glow flares
+    /// (e.g. Claptrap's antenna beacon aura) and directional ground contact shadows into the existing
+    /// alpha and additive VFX vertex buffers with zero GPU reallocation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_with_ambient_and_actor_fx(
+        &mut self,
+        queue: &wgpu::Queue,
+        view_proj: &Mat4,
+        camera_pos: [f32; 3],
+        camera_right: [f32; 3],
+        camera_up: [f32; 3],
+        state: &VfxState,
+        ambient: Option<&AmbientVfxState>,
+        glow_flares: &[GlowFlareVisual],
+        ground_shadows: &[GroundShadowVisual],
+    ) -> Result<usize, String> {
         if !view_proj.is_finite() {
             return Err("VFX view_proj matrix is not finite".into());
         }
@@ -2429,25 +2645,28 @@ impl VfxRenderer {
         }
         self.active_quad_index_count = u32::try_from(quad_count * 6).unwrap_or(0);
 
-        let (ambient_alpha_quads, ambient_add_quads) = if let Some(amb) = ambient
+        let (mut alpha_bytes, mut alpha_n, mut add_bytes, mut add_n) = if let Some(amb) = ambient
             && !amb.is_empty()
         {
-            let (alpha_bytes, alpha_n, add_bytes, add_n) =
-                build_ambient_vfx_vertices(camera_pos, camera_right, camera_up, amb)?;
-            if !alpha_bytes.is_empty() {
-                queue.write_buffer(&self.ambient_alpha_vertex_buffer, 0, &alpha_bytes);
-            }
-            if !add_bytes.is_empty() {
-                queue.write_buffer(&self.ambient_add_vertex_buffer, 0, &add_bytes);
-            }
-            self.active_ambient_alpha_index_count = u32::try_from(alpha_n * 6).unwrap_or(0);
-            self.active_ambient_add_index_count = u32::try_from(add_n * 6).unwrap_or(0);
-            (alpha_n, add_n)
+            build_ambient_vfx_vertices(camera_pos, camera_right, camera_up, amb)?
         } else {
-            self.active_ambient_alpha_index_count = 0;
-            self.active_ambient_add_index_count = 0;
-            (0, 0)
+            (Vec::new(), 0usize, Vec::new(), 0usize)
         };
+        if !ground_shadows.is_empty() {
+            append_ground_shadow_vertices(&mut alpha_bytes, &mut alpha_n, ground_shadows);
+        }
+        if !glow_flares.is_empty() {
+            append_glow_flare_vertices(&mut add_bytes, &mut add_n, camera_right, camera_up, glow_flares)?;
+        }
+        if !alpha_bytes.is_empty() {
+            queue.write_buffer(&self.ambient_alpha_vertex_buffer, 0, &alpha_bytes);
+        }
+        if !add_bytes.is_empty() {
+            queue.write_buffer(&self.ambient_add_vertex_buffer, 0, &add_bytes);
+        }
+        self.active_ambient_alpha_index_count = u32::try_from(alpha_n * 6).unwrap_or(0);
+        self.active_ambient_add_index_count = u32::try_from(add_n * 6).unwrap_or(0);
+        let (ambient_alpha_quads, ambient_add_quads) = (alpha_n, add_n);
 
         if let Some(orb) = &state.phaselock
             && orb.is_valid()
@@ -2588,5 +2807,44 @@ mod glacial_vfx_tests {
         assert!(saw_drip, "expected SHAPE_DRIP in packed alpha vertices");
         assert!(saw_flake, "expected SHAPE_SNOWFLAKE in packed alpha vertices");
         assert!(saw_gust, "expected SHAPE_SNOW_GUST in packed alpha vertices");
+    }
+
+    #[test]
+    fn glow_flare_and_ground_shadow_pack_into_additive_and_alpha_quads() {
+        let flares = [GlowFlareVisual {
+            position: [120.0, 0.0, 80.0],
+            radius_uu: 12.0,
+            color_rgb: [0.2, 2.5, 2.2],
+            alpha: 0.9,
+        }];
+        let shadows = [GroundShadowVisual {
+            center: [120.0, 0.0, 0.0],
+            radius_major_uu: 45.0,
+            radius_minor_uu: 30.0,
+            dir_xy: [0.8, 0.6],
+            color_rgb: [0.02, 0.05, 0.10],
+            opacity: 0.55,
+        }];
+        let mut alpha_bytes = Vec::new();
+        let mut alpha_quads = 0usize;
+        append_ground_shadow_vertices(&mut alpha_bytes, &mut alpha_quads, &shadows);
+
+        let mut add_bytes = Vec::new();
+        let mut add_quads = 0usize;
+        append_glow_flare_vertices(
+            &mut add_bytes,
+            &mut add_quads,
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            &flares,
+        )
+        .expect("glow flare packing must succeed");
+
+        assert_eq!(alpha_quads, 1);
+        assert_eq!(add_quads, 1);
+        let shadow_shape = f32::from_le_bytes(alpha_bytes[36..40].try_into().unwrap());
+        let flare_shape = f32::from_le_bytes(add_bytes[36..40].try_into().unwrap());
+        assert!((shadow_shape - SHAPE_GROUND_SHADOW).abs() < 1e-4);
+        assert!((flare_shape - SHAPE_BEACON_FLARE).abs() < 1e-4);
     }
 }
