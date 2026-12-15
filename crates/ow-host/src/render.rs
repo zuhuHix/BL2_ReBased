@@ -131,7 +131,7 @@ const VERTEX_LIGHT_BYTES: u64 = 8;
 /// Half the width of the band around one half over which a distance-field shadow map goes from shadowed to lit
 /// (a host choice: the game's penumbra scale is not read; UNVERIFIED).
 pub const DISTANCE_FIELD_HALF_WIDTH: f32 = 0.05;
-/// Bytes of the per-frame uniforms: view-projection (64) + 11 vec4 rows (176) = 240 bytes.
+/// Bytes of the per-frame uniforms: view-projection (64) + 12 vec4 rows (192) = 256 bytes.
 const GLOBALS_BYTES: u64 = 256;
 /// Bytes of one packed GPU dynamic light (4 `vec4<f32>` rows = 64 bytes).
 pub const GPU_LIGHT_BYTES: usize = 64;
@@ -1922,7 +1922,7 @@ impl FogParams {
         let zenith_clear = if is_linear_only {
             1.0 - smoothstep_f32(-0.02, 0.35, rz)
         } else {
-            1.0 - smoothstep_f32(0.28, 0.68, rz) * 0.65
+            1.0 - smoothstep_f32(0.18, 0.56, rz) * 0.78
         };
         (base * zenith_clear).clamp(0.0, 0.98)
     }

@@ -2082,7 +2082,7 @@ fn encode_phaselock_uniform(
 }
 
 /// Appends horizontal ground-plane directional contact shadow ellipses into an alpha-blended VFX
-/// vertex byte buffer (strictly capped at [`MAX_AMBIENT_ALPHA_QUADS`]).
+/// vertex byte buffer (strictly capped at [`MAX_AMBIENT_QUADS`]).
 fn append_ground_shadow_vertices(
     alpha_bytes: &mut Vec<u8>,
     alpha_quads: &mut usize,
@@ -2120,12 +2120,17 @@ fn append_ground_shadow_vertices(
         ];
         let style = [SHAPE_GROUND_SHADOW, 0.0];
         let corners = [(-1.0f64, -1.0f64), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)];
-        for (u, v) in corners {
-            let pos = [
+        let corner_positions: [[f32; 3]; 4] = corners.map(|(u, v)| {
+            [
                 (c[0] + major_axis[0] * (u * r_maj) + minor_axis[0] * (v * r_min)) as f32,
                 (c[1] + major_axis[1] * (u * r_maj) + minor_axis[1] * (v * r_min)) as f32,
                 c[2] as f32,
-            ];
+            ]
+        });
+        if !corner_positions.iter().all(|p| is_finite_3(*p)) {
+            continue;
+        }
+        for ((u, v), pos) in corners.into_iter().zip(corner_positions) {
             push_vertex(alpha_bytes, pos, [u as f32, v as f32], color, style);
         }
         *alpha_quads += 1;
@@ -2133,7 +2138,7 @@ fn append_ground_shadow_vertices(
 }
 
 /// Appends un-inked additive optical glow flare billboards into an additive VFX vertex buffer
-/// (strictly capped at [`MAX_AMBIENT_ADD_QUADS`]).
+/// (strictly capped at [`MAX_AMBIENT_QUADS`]).
 fn append_glow_flare_vertices(
     add_bytes: &mut Vec<u8>,
     add_quads: &mut usize,

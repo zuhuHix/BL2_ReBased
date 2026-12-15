@@ -783,8 +783,11 @@ fn locate_claptrap_eye_anchor(mesh: &SkeletalMesh) -> Option<(usize, [f32; 3])> 
         if !(lower.contains("lens") || lower.contains("eye")) {
             continue;
         }
-        let end = (sec.first_index + sec.triangle_count * 3).min(mesh.indices.len());
-        for &vi in &mesh.indices[sec.first_index..end] {
+        let start = sec.first_index.min(mesh.indices.len());
+        let end = start
+            .saturating_add(sec.triangle_count.saturating_mul(3))
+            .min(mesh.indices.len());
+        for &vi in &mesh.indices[start..end] {
             if let Some(v) = mesh.vertices.get(vi as usize)
                 && v.position.iter().all(|c| c.is_finite())
             {

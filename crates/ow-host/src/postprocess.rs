@@ -458,7 +458,8 @@ fn apply_procedural_grade(linear_rgb: vec3<f32>) -> vec3<f32> {
     let srgb = linear_to_srgb_approx(graded_lin);
     // UE3 UberPostProcess Scene_MidTones gamma exponent (`pow(color, SceneMidTones)`: values < 1.0
     // brighten that channel, e.g. Glacial_P's [1.0, 1.0, 0.8] boosts arctic blue midtones;
-    // identity [1.0, 1.0, 1.0] leaves Sanctuary_P untouched; confirmed vs live BL2 2026-12-15).
+    // identity [1.0, 1.0, 1.0] is a no-op and Sanctuary_P's [1.1, 1.0, 1.0] stays monotonic;
+    // confirmed vs live BL2 2026-12-15).
     let mid = clamp(pp.mid_tones.rgb, vec3<f32>(0.25), vec3<f32>(4.0));
     var graded_srgb = pow(srgb, mid);
     let desat = clamp(pp.grade_params.y, 0.0, 1.0);
