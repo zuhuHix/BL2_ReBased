@@ -204,9 +204,11 @@ fn post_process_settings_sanitizes_and_selects_highest_priority_unbound_volume()
 }
 
 #[test]
-fn select_global_post_process_falls_back_to_light_level_volume_when_world_info_empty() {
-    // Empty WorldInfo (as in Glacial_P / SouthernShelf_P / Ice_P): must prefer lowest-priority
-    // enabled `*_Light` PostProcessVolume over non-light and higher-priority volumes.
+fn select_global_post_process_prefers_highest_priority_and_tiebreaks_to_light_level_when_world_info_empty() {
+    // Empty WorldInfo (as in Glacial_P / SouthernShelf_P / Ice_P): among explicit PostProcessVolumes,
+    // highest finite `priority` wins (matching UE3 PostProcessVolume.Priority semantics, confirmed
+    // live on Glacial_P where priority 1.0 persistent volume overrides priority 0.0 *_Light volume),
+    // with `*_Light` breaking equal-priority ties.
     let empty_wi = PostProcessSettings {
         source: "SynthSnow_P:TheWorld.PersistentLevel.WorldInfo_0".into(),
         b_unbound: true,
@@ -215,23 +217,25 @@ fn select_global_post_process_falls_back_to_light_level_volume_when_world_info_e
         color_grading_lut: Some("Tex.InheritedLut".into()),
         ..Default::default()
     };
-    let non_light_base = PostProcessSettings {
-        source: "SynthSnow_P:TheWorld.PersistentLevel.PostProcessVolume_0".into(),
+    let non_light_prio0 = PostProcessSettings {
+        source: "SynthSnow_P:TheWorld.PersistentLevel.PostProcessVolume_Base".into(),
         b_unbound: false,
         priority: 0.0,
         mid_tones: [0.9, 0.9, 0.9],
         has_explicit_settings: true,
         ..Default::default()
     };
-    let light_high_prio = PostProcessSettings {
-        source: "SynthSnow_Light:TheWorld.PersistentLevel.PostProcessVolume_Cave".into(),
+    let persistent_prio1 = PostProcessSettings {
+        source: "SynthSnow_P:TheWorld.PersistentLevel.PostProcessVolume_0".into(),
         b_unbound: false,
-        priority: 5.0,
-        bloom_scale: 2.0,
+        priority: 1.0,
+        desaturation: 0.0,
+        mid_tones: [1.0, 1.0, 0.8],
+        bloom_scale: 0.4,
         has_explicit_settings: true,
         ..Default::default()
     };
-    let light_base = PostProcessSettings {
+    let light_prio0 = PostProcessSettings {
         source: "SynthSnow_Light:TheWorld.PersistentLevel.PostProcessVolume_0".into(),
         b_unbound: false,
         priority: 0.0,
@@ -244,34 +248,55 @@ fn select_global_post_process_falls_back_to_light_level_volume_when_world_info_e
         has_explicit_settings: true,
         ..Default::default()
     };
-
-    let picked = select_global_post_process(
-        Some(empty_wi.clone()),
-        &[non_light_base.clone(), light_high_prio, light_base.clone()],
-    )
-    .expect("should pick SynthSnow_Light base volume");
-    assert_eq!(picked.source, light_base.source);
-    assert_eq!(picked.mid_tones, [1.0, 0.8, 0.6]);
-    assert_eq!(picked.colorize, [0.95, 1.0, 1.08]);
-    assert_eq!(picked.rim_shader_color, Some([0.47, 0.586, 0.828]));
-    assert_eq!(picked.color_grading_lut.as_deref(), Some("Tex.InheritedLut"));
-
-    // Without any `*_Light` volume, picks lowest-priority enabled bounded volume (e.g. Ice_P).
-    let non_light_cave = PostProcessSettings {
-        source: "SynthIce_P:TheWorld.PersistentLevel.PostProcessVolume_Cave".into(),
+    let nan_prio = PostProcessSettings {
+        source: "SynthSnow_Light:TheWorld.PersistentLevel.PostProcessVolume_Nan".into(),
         b_unbound: false,
-        priority: 10.0,
+        priority: f32::NAN,
         has_explicit_settings: true,
         ..Default::default()
     };
-    let picked_ice = select_global_post_process(
-        Some(empty_wi),
-        &[non_light_cave, non_light_base.clone()],
-    )
-    .expect("should pick lowest-priority enabled volume");
-    assert_eq!(picked_ice.source, non_light_base.source);
 
-    // Explicit WorldInfo (like Sanctuary_P:WorldInfo_2) still wins over bounded `*_Light` volumes.
+    // 1. Higher priority (1.0) persistent volume beats priority 0.0 *_Light volume and NaN volume,
+    //    and inherits WorldInfo's LUT.
+    let picked_high = select_global_post_process(
+        Some(empty_wi.clone()),
+        &[light_prio0.clone(), nan_prio.clone(), persistent_prio1.clone()],
+    )
+    .expect("should pick priority 1.0 persistent volume");
+    assert_eq!(picked_high.source, persistent_prio1.source);
+    assert_eq!(picked_high.priority, 1.0);
+    assert_eq!(picked_high.desaturation, 0.0);
+    assert_eq!(picked_high.mid_tones, [1.0, 1.0, 0.8]);
+    assert_eq!(picked_high.color_grading_lut.as_deref(), Some("Tex.InheritedLut"));
+
+    // 2. Equal priority (0.0 vs 0.0): `*_Light` sublevel volume wins the tie-breaker.
+    let picked_tie = select_global_post_process(
+        Some(empty_wi.clone()),
+        &[non_light_prio0.clone(), light_prio0.clone(), nan_prio],
+    )
+    .expect("should tie-break equal priority in favor of *_Light volume");
+    assert_eq!(picked_tie.source, light_prio0.source);
+    assert_eq!(picked_tie.mid_tones, [1.0, 0.8, 0.6]);
+    assert_eq!(picked_tie.colorize, [0.95, 1.0, 1.08]);
+    assert_eq!(picked_tie.rim_shader_color, Some([0.47, 0.586, 0.828]));
+    assert_eq!(picked_tie.color_grading_lut.as_deref(), Some("Tex.InheritedLut"));
+
+    // 3. Explicit settings always beat empty volumes regardless of priority.
+    let empty_high_prio = PostProcessSettings {
+        source: "SynthSnow_P:TheWorld.PersistentLevel.PostProcessVolume_Empty".into(),
+        b_unbound: false,
+        priority: 99.0,
+        has_explicit_settings: false,
+        ..Default::default()
+    };
+    let picked_explicit = select_global_post_process(
+        Some(empty_wi),
+        &[empty_high_prio, non_light_prio0.clone()],
+    )
+    .expect("explicit volume must beat empty higher-priority volume");
+    assert_eq!(picked_explicit.source, non_light_prio0.source);
+
+    // 4. Explicit WorldInfo (like Sanctuary_P:WorldInfo_2) still wins over bounded volumes.
     let explicit_wi = PostProcessSettings {
         source: "SynthTown_P:TheWorld.PersistentLevel.WorldInfo_2".into(),
         b_unbound: true,
@@ -280,7 +305,8 @@ fn select_global_post_process_falls_back_to_light_level_volume_when_world_info_e
         shadows: [0.025, 0.025, 0.025],
         ..Default::default()
     };
-    let picked_town = select_global_post_process(Some(explicit_wi.clone()), &[light_base]).unwrap();
+    let picked_town =
+        select_global_post_process(Some(explicit_wi.clone()), &[persistent_prio1, light_prio0]).unwrap();
     assert_eq!(picked_town.source, explicit_wi.source);
     assert_eq!(picked_town.shadows, [0.025, 0.025, 0.025]);
 }

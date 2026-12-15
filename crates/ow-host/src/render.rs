@@ -1346,9 +1346,64 @@ fn eval_single_fog_layer_cpu(
     }
 }
 
+/// Stack-only numeric parameters of one decoded `HeightFog` layer, allowing zero-allocation
+/// per-frame Day/Night fog calibration in [`calibrate_height_fog_layer_values`].
+#[derive(Debug, Clone, Copy)]
+struct HeightFogValues {
+    height: f32,
+    color: [f32; 3],
+    brightness: f32,
+    density: f32,
+    start_distance: f32,
+    extinction_distance: f32,
+    is_exponential: bool,
+    height_falloff: Option<f32>,
+    max_opacity: Option<f32>,
+}
+
+impl HeightFogValues {
+    fn from_height_fog(hf: &crate::lighting::HeightFog) -> Self {
+        Self {
+            height: hf.height,
+            color: hf.color,
+            brightness: hf.brightness,
+            density: hf.density,
+            start_distance: hf.start_distance,
+            extinction_distance: hf.extinction_distance,
+            is_exponential: hf.is_exponential,
+            height_falloff: hf.height_falloff,
+            max_opacity: hf.max_opacity,
+        }
+    }
+
+    fn with_daynight_sample(mut self, sample: &crate::daynight::DayNightSample) -> Self {
+        if let Some(rgb) = sample.fog_color
+            && rgb.iter().all(|c| c.is_finite())
+        {
+            self.color = [rgb[0].max(0.0), rgb[1].max(0.0), rgb[2].max(0.0)];
+        }
+        if let Some(d) = sample.fog_density.filter(|v| v.is_finite() && *v > 0.0) {
+            self.density = d;
+        }
+        if let Some(b) = sample.fog_brightness.filter(|v| v.is_finite() && *v >= 0.0) {
+            self.brightness = b;
+        }
+        if let Some(start) = sample.fog_start.filter(|v| v.is_finite() && *v >= 0.0) {
+            self.start_distance = start;
+            if self.extinction_distance.is_finite() {
+                self.extinction_distance = self.extinction_distance.max(start);
+            }
+        }
+        if let Some(h) = sample.fog_height.filter(|v| v.is_finite()) {
+            self.height = h;
+        }
+        self
+    }
+}
+
 /// Calibrates one decoded `HeightFog` (`HeightFogComponent` or `ExponentialHeightFogComponent`) into a
 /// clean-room [`FogLayerParams`] (**UNVERIFIED** host calibration).
-fn calibrate_height_fog_layer(hf: &crate::lighting::HeightFog, is_secondary: bool) -> FogLayerParams {
+fn calibrate_height_fog_layer_values(hf: HeightFogValues, is_secondary: bool) -> FogLayerParams {
     let height = if hf.height.is_finite() {
         hf.height
     } else {
@@ -1559,23 +1614,56 @@ impl FogParams {
     /// Derives single- or dual-layer UE3 Height Fog (`HeightFogComponent` or `ExponentialHeightFogComponent`)
     /// from `lights` and `exposure` (**UNVERIFIED** clean-room host calibration).
     pub fn from_scene(lights: &SceneLights, exposure: f32) -> Self {
+        Self::from_scene_with_daynight(lights, exposure, None, None)
+    }
+
+    /// Zero-allocation stack-only [`FogParams`] builder supporting an optional live [`crate::daynight::DayNightSample`]
+    /// and pre-computed `(sky_upper_linear, sky_lower_linear)` for the fallback sky-tinted fog case.
+    fn from_scene_with_daynight(
+        lights: &SceneLights,
+        exposure: f32,
+        sample: Option<&crate::daynight::DayNightSample>,
+        sampled_sky: Option<([f32; 3], [f32; 3])>,
+    ) -> Self {
         let exp = if exposure.is_finite() && exposure > 0.0 {
             exposure
         } else {
             1.0
         };
-        let active_layers: Vec<&crate::lighting::HeightFog> = if !lights.height_fogs.is_empty() {
-            lights.height_fogs.iter().take(2).collect()
-        } else if let Some(hf) = lights.height_fog.as_ref() {
-            vec![hf]
-        } else {
-            Vec::new()
-        };
-        if let Some(&primary_hf) = active_layers.first() {
-            let l1 = calibrate_height_fog_layer(primary_hf, false);
-            let secondary = active_layers
-                .get(1)
-                .map(|&hf2| calibrate_height_fog_layer(hf2, true));
+        let (layer0, layer1): (Option<HeightFogValues>, Option<HeightFogValues>) =
+            if !lights.height_fogs.is_empty() {
+                let target_idx = sample.and_then(|_| crate::daynight::target_height_fog_index(&lights.height_fogs));
+                let l0 = lights.height_fogs.first().map(|hf| {
+                    let v = HeightFogValues::from_height_fog(hf);
+                    match (sample, target_idx) {
+                        (Some(s), Some(0)) => v.with_daynight_sample(s),
+                        _ => v,
+                    }
+                });
+                let l1 = lights.height_fogs.get(1).map(|hf| {
+                    let v = HeightFogValues::from_height_fog(hf);
+                    match (sample, target_idx) {
+                        (Some(s), Some(1)) => v.with_daynight_sample(s),
+                        _ => v,
+                    }
+                });
+                (l0, l1)
+            } else if let Some(hf) = lights.height_fog.as_ref() {
+                let mut v = HeightFogValues::from_height_fog(hf);
+                if let Some(s) = sample
+                    && !hf.kismet_activated
+                    && !hf.is_exponential
+                {
+                    v = v.with_daynight_sample(s);
+                }
+                (Some(v), None)
+            } else {
+                (None, None)
+            };
+
+        if let Some(primary_hf) = layer0 {
+            let l1 = calibrate_height_fog_layer_values(primary_hf, false);
+            let secondary = layer1.map(|hf2| calibrate_height_fog_layer_values(hf2, true));
             return Self {
                 color: l1.color,
                 start: l1.start,
@@ -1591,13 +1679,9 @@ impl FogParams {
                 rim_color: None,
             };
         }
-        let color = match &lights.sky {
-            Some(sky) => {
-                let raw = [0, 1, 2].map(|k| {
-                    (sky.color[k] * sky.brightness * 0.65
-                        + sky.lower_color[k] * sky.lower_brightness * 0.35)
-                        * exp
-                });
+        let color = match sampled_sky {
+            Some((raw_upper, raw_lower)) => {
+                let raw = [0, 1, 2].map(|k| (raw_upper[k] * 0.65 + raw_lower[k] * 0.35) * exp);
                 let peak = raw[0].max(raw[1]).max(raw[2]);
                 if peak > 0.02 && raw.iter().all(|c| c.is_finite()) {
                     raw.map(|c| c.clamp(0.08, 0.82))
@@ -1605,7 +1689,22 @@ impl FogParams {
                     [0.45, 0.58, 0.74]
                 }
             }
-            None => [0.45, 0.58, 0.74],
+            None => match &lights.sky {
+                Some(sky) => {
+                    let raw = [0, 1, 2].map(|k| {
+                        (sky.color[k] * sky.brightness * 0.65
+                            + sky.lower_color[k] * sky.lower_brightness * 0.35)
+                            * exp
+                    });
+                    let peak = raw[0].max(raw[1]).max(raw[2]);
+                    if peak > 0.02 && raw.iter().all(|c| c.is_finite()) {
+                        raw.map(|c| c.clamp(0.08, 0.82))
+                    } else {
+                        [0.45, 0.58, 0.74]
+                    }
+                }
+                None => [0.45, 0.58, 0.74],
+            },
         };
         Self::height_fog(
             color,
@@ -1856,6 +1955,80 @@ impl Lighting {
             .as_ref()
             .and_then(|pp| pp.rim_shader_color)
             .and_then(sanitize_rim_color);
+        Lighting {
+            sun_direction: sun.toward(),
+            sun: sun_light,
+            sky_upper,
+            sky_lower,
+            exposure,
+            fog,
+        }
+        .with_rim_color(rim_color)
+    }
+
+    /// Re-evaluates [`Lighting`] from `lights` with a live [`crate::daynight::DayNightSample`]
+    /// applied on the stack (**zero heap allocations**), matching
+    /// `apply_daynight_sample(&mut lights_clone, sample); Lighting::from_scene(&lights_clone)`
+    /// while preserving any existing `rim_color` and Kismet-activated persistent `HeightFog` layer
+    /// (**UNVERIFIED** live runtime progression).
+    pub fn with_daynight_sample(
+        &self,
+        lights: &SceneLights,
+        sample: &crate::daynight::DayNightSample,
+    ) -> Lighting {
+        let Some(sun) = &lights.sun else {
+            return *self;
+        };
+        let finite_rgb = |opt: Option<[f32; 3]>, fallback: [f32; 3]| match opt {
+            Some(rgb) if rgb.iter().all(|c| c.is_finite()) => {
+                [rgb[0].max(0.0), rgb[1].max(0.0), rgb[2].max(0.0)]
+            }
+            _ => fallback,
+        };
+        let finite_nonneg = |opt: Option<f32>, fallback: f32| match opt {
+            Some(v) if v.is_finite() && v >= 0.0 => v,
+            _ => fallback,
+        };
+        let scale = |c: [f32; 3], b: f32| c.map(|v| v * b);
+
+        let sun_color = finite_rgb(sample.sun_color, sun.color);
+        let sun_brightness = finite_nonneg(sample.sun_brightness, sun.brightness);
+        let sun_light = scale(sun_color, sun_brightness);
+
+        let (raw_upper, raw_lower, sampled_sky) = match &lights.sky {
+            Some(s) => {
+                let uc = finite_rgb(sample.sky_upper_color, s.color);
+                let ub = finite_nonneg(sample.sky_upper_brightness, s.brightness);
+                let lc = finite_rgb(sample.sky_lower_color, s.lower_color);
+                let lb = finite_nonneg(sample.sky_lower_brightness, s.lower_brightness);
+                let u = scale(uc, ub);
+                let l = scale(lc, lb);
+                (u, l, Some((u, l)))
+            }
+            None => ([0.0; 3], [0.0; 3], None),
+        };
+
+        let peak = (0..3)
+            .map(|k| sun_light[k] + raw_upper[k])
+            .fold(0.0f32, f32::max);
+        let exposure = if peak > 0.0 && peak.is_finite() {
+            1.0 / peak
+        } else {
+            1.0
+        };
+        let fog = FogParams::from_scene_with_daynight(lights, exposure, Some(sample), sampled_sky);
+        let (sky_upper, sky_lower) = calibrate_outdoor_gi_hemisphere_with_fog(
+            sun_light,
+            raw_upper,
+            raw_lower,
+            (fog.max_opacity > 0.0).then_some(fog.color),
+        );
+        let rim_color = lights
+            .post_process
+            .as_ref()
+            .and_then(|pp| pp.rim_shader_color)
+            .and_then(sanitize_rim_color)
+            .or_else(|| self.rim_color());
         Lighting {
             sun_direction: sun.toward(),
             sun: sun_light,

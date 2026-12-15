@@ -48,6 +48,7 @@ pub mod down;
 pub mod postprocess;
 pub mod render;
 pub mod camera;
+pub mod daynight;
 pub mod material;
 pub mod lighting;
 pub mod lightmap;
