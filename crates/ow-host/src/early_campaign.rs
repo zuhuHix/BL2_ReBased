@@ -761,10 +761,10 @@ impl CookedChapter2Anchors {
 
     /// Returns `true` when at least one finite Chapter 2 anchor coordinate is populated.
     pub fn has_any(&self) -> bool {
-        self.hammerlock.is_some()
-            || self.boom_bewm_arena.is_some()
-            || self.captain_flynt_arena.is_some()
-            || self.liars_berg_switch.is_some()
+        self.hammerlock.is_some_and(is_finite_vec3)
+            || self.boom_bewm_arena.is_some_and(is_finite_vec3)
+            || self.captain_flynt_arena.is_some_and(is_finite_vec3)
+            || self.liars_berg_switch.is_some_and(is_finite_vec3)
     }
 }
 
@@ -865,19 +865,14 @@ fn scan_package_for_chapter2_anchors(pkg: &Package, out: &mut Chapter2AnchorCand
         }
         collect_object_ref_paths(pkg, idx, &entries, &mut hints);
 
-        let matches_any = |needle: &str| {
-            hints
-                .iter()
-                .any(|h| h.to_ascii_lowercase().contains(needle))
-        };
+        let hints_lower: Vec<String> = hints.iter().map(|h| h.to_ascii_lowercase()).collect();
+        let matches_any = |needle: &str| hints_lower.iter().any(|h| h.contains(needle));
 
-        if is_ai_pawn && (matches_any("pawn_hammerlock") || matches_any("hammerlock")) {
+        if is_ai_pawn && matches_any("hammerlock") {
             out.hammerlock.push((sort_key.clone(), location));
         }
         if (is_pop_den || is_ai_pawn)
-            && (matches_any("popdef_boomboom")
-                || matches_any("popdef_boom")
-                || matches_any("pawn_boomboom")
+            && (matches_any("popdef_boom")
                 || matches_any("pawn_boom")
                 || matches_any("boom_bewm")
                 || matches_any("boombewm")
@@ -955,15 +950,16 @@ impl CookedChapter3Anchors {
 
     /// Returns `true` when at least one finite Chapter 3 anchor coordinate is populated.
     pub fn has_any(&self) -> bool {
-        self.catch_a_ride_terminal.is_some()
-            || self.reiss_camp.is_some()
-            || self.sanctuary_gate.is_some()
+        self.catch_a_ride_terminal.is_some_and(is_finite_vec3)
+            || self.reiss_camp.is_some_and(is_finite_vec3)
+            || self.sanctuary_gate.is_some_and(is_finite_vec3)
     }
 }
 
 #[derive(Default)]
 struct Chapter3AnchorCandidates {
-    catch_a_ride_terminal: Vec<(String, [f32; 3])>,
+    catch_a_ride_primary: Vec<(String, [f32; 3])>,
+    catch_a_ride_fallback: Vec<(String, [f32; 3])>,
     reiss_camp: Vec<(String, [f32; 3])>,
     sanctuary_gate_primary: Vec<(String, [f32; 3])>,
     sanctuary_gate_fallback: Vec<(String, [f32; 3])>,
@@ -975,10 +971,12 @@ impl Chapter3AnchorCandidates {
             list.sort_by(|a, b| a.0.cmp(&b.0));
             list.first().map(|(_, pos)| *pos)
         };
+        let catch_a_ride_terminal = pick(&mut self.catch_a_ride_primary)
+            .or_else(|| pick(&mut self.catch_a_ride_fallback));
         let sanctuary_gate = pick(&mut self.sanctuary_gate_primary)
             .or_else(|| pick(&mut self.sanctuary_gate_fallback));
         CookedChapter3Anchors {
-            catch_a_ride_terminal: pick(&mut self.catch_a_ride_terminal),
+            catch_a_ride_terminal,
             reiss_camp: pick(&mut self.reiss_camp),
             sanctuary_gate,
         }
@@ -1035,7 +1033,7 @@ fn scan_package_for_chapter3_anchors(pkg: &Package, out: &mut Chapter3AnchorCand
         let sort_key = format!("{pkg_key}:{}", obj_path.to_ascii_lowercase());
 
         if is_vehicle_terminal {
-            out.catch_a_ride_terminal.push((sort_key, location));
+            out.catch_a_ride_primary.push((sort_key, location));
             continue;
         }
 
@@ -1045,7 +1043,7 @@ fn scan_package_for_chapter3_anchors(pkg: &Package, out: &mut Chapter3AnchorCand
             {
                 let def_lower = def_path.to_ascii_lowercase();
                 if def_lower.contains("catcharideterminal") || def_lower.contains("catcharide") {
-                    out.catch_a_ride_terminal.push((sort_key.clone(), location));
+                    out.catch_a_ride_fallback.push((sort_key.clone(), location));
                 }
                 if def_lower.contains("mo_ep3_outergatecomm")
                     || def_lower.contains("outergatecomm")
@@ -1065,11 +1063,8 @@ fn scan_package_for_chapter3_anchors(pkg: &Package, out: &mut Chapter3AnchorCand
         }
         collect_object_ref_paths(pkg, idx, &entries, &mut hints);
 
-        let matches_any = |needle: &str| {
-            hints
-                .iter()
-                .any(|h| h.to_ascii_lowercase().contains(needle))
-        };
+        let hints_lower: Vec<String> = hints.iter().map(|h| h.to_ascii_lowercase()).collect();
+        let matches_any = |needle: &str| hints_lower.iter().any(|h| h.contains(needle));
 
         if is_level_travel {
             if matches_any("icetosanctuary") || matches_any("sanctuary") {
@@ -1079,18 +1074,14 @@ fn scan_package_for_chapter3_anchors(pkg: &Package, out: &mut Chapter3AnchorCand
         }
 
         if (is_pop_den || is_ai_pawn)
-            && (matches_any("popdef_reissattackers")
+            && (matches_any("popdef_reiss")
                 || matches_any("reissattackers")
-                || matches_any("ep3_banditbeatingreiss")
-                || matches_any("reiss"))
+                || matches_any("beatingreiss")
+                || matches_any("pawn_reiss"))
         {
             out.reiss_camp.push((sort_key.clone(), location));
         }
-        if (is_pop_den || is_ai_pawn)
-            && (matches_any("sanctuarygateraiders")
-                || matches_any("sanctuarygatebadass")
-                || matches_any("sanctuarygate"))
-        {
+        if (is_pop_den || is_ai_pawn) && matches_any("sanctuarygate") {
             out.sanctuary_gate_fallback.push((sort_key, location));
         }
     }
