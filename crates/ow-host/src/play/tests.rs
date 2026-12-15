@@ -5882,7 +5882,25 @@ fn wab_front_end_script_directive_keyboard_navigation_and_quit() {
         FrontEndPage::SelectCharacter
     );
     assert!(s_new_char.front_end_menu.as_ref().unwrap().new_game_select);
-    // Confirm Siren on the New Game character-select sub-page -> closes Front-End into live play!
+    // Pressing Escape from New Game character select returns to Main with NEW GAME (index 1) focused!
+    let s_back_ng = sim.step(&[HostCommand::PlayActions(cancel)], FRAME_60).unwrap();
+    assert_eq!(s_back_ng.front_end_menu.as_ref().unwrap().page, FrontEndPage::Main);
+    assert_eq!(s_back_ng.front_end_menu.as_ref().unwrap().selected_index, 1);
+    assert!(!s_back_ng.front_end_menu.as_ref().unwrap().new_game_select);
+    // Navigate down to Options (3), open it, and verify Escape returns to Main on Options (3).
+    let mut down2 = PlayActions::default();
+    down2.ui_nav = 2;
+    let _ = sim.step(&[HostCommand::PlayActions(down2)], FRAME_60).unwrap();
+    let s_opt = sim.step(&[HostCommand::PlayActions(confirm)], FRAME_60).unwrap();
+    assert_eq!(s_opt.front_end_menu.as_ref().unwrap().page, FrontEndPage::Options);
+    let s_back_opt = sim.step(&[HostCommand::PlayActions(cancel)], FRAME_60).unwrap();
+    assert_eq!(s_back_opt.front_end_menu.as_ref().unwrap().page, FrontEndPage::Main);
+    assert_eq!(s_back_opt.front_end_menu.as_ref().unwrap().selected_index, 3);
+    // Move back up to New Game (1), enter New Game character select, and confirm Siren -> live play!
+    let mut up2 = PlayActions::default();
+    up2.ui_nav = -2;
+    let _ = sim.step(&[HostCommand::PlayActions(up2)], FRAME_60).unwrap();
+    let _ = sim.step(&[HostCommand::PlayActions(confirm)], FRAME_60).unwrap();
     let s_play = sim.step(&[HostCommand::PlayActions(confirm)], FRAME_60).unwrap();
     assert!(
         s_play.front_end_menu.is_none(),
@@ -8836,4 +8854,34 @@ fn player_sprint_shift_toggle_hold_speed_fov_and_cancel_rules() {
     inp.left = true;
     sim.step(&[HostCommand::Play(inp)], FRAME_60).unwrap();
     assert!(!sim.is_sprinting(), "pure strafe without forward input must stop sprint");
+
+    // 6. Tapping Shift while stationary must NOT latch sprint_wanted indefinitely for a later W press.
+    inp.left = false;
+    inp.fast = false;
+    sim.step(&[HostCommand::Play(inp)], FRAME_60).unwrap();
+    inp.fast = true;
+    sim.step(&[HostCommand::Play(inp)], FRAME_60).unwrap();
+    inp.fast = false;
+    sim.step(&[HostCommand::Play(inp)], FRAME_60).unwrap();
+    inp.forward = true;
+    sim.step(&[HostCommand::Play(inp)], FRAME_60).unwrap();
+    assert!(!sim.is_sprinting(), "stationary Shift tap must not unexpectedly trigger sprint later");
+
+    // 7. Opening the Pause Menu while sprinting immediately cancels sprint & FOV kick, and resuming
+    //    while holding W does not auto-resume sprint.
+    inp.fast = true;
+    sim.step(&[HostCommand::Play(inp)], FRAME_60).unwrap();
+    inp.fast = false;
+    for _ in 0..8 {
+        sim.step(&[HostCommand::Play(inp)], FRAME_60).unwrap();
+    }
+    assert!(sim.is_sprinting());
+    let mut pause_act = PlayActions::default();
+    pause_act.ui_cancel = true;
+    sim.step(&[HostCommand::Play(inp), HostCommand::PlayActions(pause_act)], FRAME_60).unwrap();
+    assert!(!sim.is_sprinting(), "Pause Menu must cancel active sprint immediately");
+    assert!((sim.effective_fov_deg() - PLAY_DEFAULT_FOV_DEG as f32).abs() < 1e-3);
+    sim.step(&[HostCommand::Play(inp), HostCommand::PlayActions(pause_act)], FRAME_60).unwrap();
+    sim.step(&[HostCommand::Play(inp)], FRAME_60).unwrap();
+    assert!(!sim.is_sprinting(), "resuming from Pause while holding W must not auto-resume sprint");
 }

@@ -921,7 +921,7 @@ fn attach_door_insets(scene: &Scene, collision: Option<&LevelCollision>, doors: 
         "ramp",
         "rug",
         "carpet",
-        "mat",
+        "doormat",
         "sill",
         "threshold",
         "jamb",

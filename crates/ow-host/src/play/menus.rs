@@ -1336,6 +1336,7 @@ impl PlayWorld {
             }
             FrontEndMenuAction::OpenOptions => {
                 self.front_end_menu.page = FrontEndPage::Options;
+                self.front_end_menu.new_game_select = false;
                 self.front_end_menu.selected_index = 0;
             }
             FrontEndMenuAction::ToggleFastWarpRespawn => {
@@ -1345,11 +1346,12 @@ impl PlayWorld {
                 self.pause_menu.fast_warp_respawn = is_fast;
             }
             FrontEndMenuAction::BackToMain => {
-                let was_new_game = self.front_end_menu.new_game_select;
-                self.front_end_menu.page = FrontEndPage::Main;
-                self.front_end_menu.new_game_select = false;
-                self.front_end_menu.status_hint = None;
-                self.front_end_menu.selected_index = if was_new_game { 1 } else { 2 };
+                if self.front_end_menu.page != FrontEndPage::Main {
+                    let _ = self.front_end_menu.back();
+                } else {
+                    self.front_end_menu.new_game_select = false;
+                    self.front_end_menu.status_hint = None;
+                }
                 self.front_end_menu.move_selection(0);
             }
             FrontEndMenuAction::Quit => {

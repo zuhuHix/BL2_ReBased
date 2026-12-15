@@ -2586,7 +2586,9 @@ impl EarlyCampaignController {
                     let dy = f64::from(target[1]) - f64::from(actor.feet_pos_uu[1]);
                     let dz = f64::from(target[2]) - f64::from(actor.feet_pos_uu[2]);
                     let dist = sqrt_f64(dx * dx + dy * dy + dz * dz);
-                    if !dist.is_finite() || dist <= NPC_ARRIVE_DIST_UU {
+                    if !dist.is_finite() {
+                        actor.move_target_uu = None;
+                    } else if dist <= NPC_ARRIVE_DIST_UU {
                         actor.feet_pos_uu = target;
                         actor.move_target_uu = None;
                     } else {

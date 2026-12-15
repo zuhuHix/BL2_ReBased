@@ -4227,6 +4227,16 @@ impl PlayWorld {
     /// - Forward cone: `input.forward > 0.0` (`W`, `W+A`, `W+D` — dot >= `0.7071` with forward).
     /// - Entry requires walking on ground (`Physics::Walking`), alive, no modal/fly/vehicle/fire/ADS/melee.
     /// - Once active, continues through a jump (`Physics::Falling`) until forward input stops or a blocker occurs.
+    /// Immediately cancels any active or queued sprint state (used when entering modal overlays
+    /// such as Pause or Front-End menus that skip gameplay movement stepping).
+    fn cancel_sprint_immediately(&mut self) {
+        self.sprint_active = false;
+        self.sprint_wanted = false;
+        self.sprint_press_latched = false;
+        self.sprint_suppressed_until_release = false;
+        self.sprint_blend = 0.0;
+    }
+
     fn step_sprint_state(&mut self, input: MoveInput, fire_held: bool, dt: f32) {
         let fast_held = self.held.fast;
         let fast_pressed = std::mem::take(&mut self.sprint_press_latched);
@@ -4251,6 +4261,7 @@ impl PlayWorld {
             || self.fire
             || self.fire_latched
             || self.ads_held
+            || self.melee_latched
             || self.melee_state.swing_t > 0.0;
 
         let forward_cone = input.forward.is_finite() && input.forward > 0.0;
@@ -4259,35 +4270,37 @@ impl PlayWorld {
             self.sprint_active = false;
             self.sprint_wanted = false;
         } else {
-            if fast_pressed {
-                if self.sprint_active {
-                    self.sprint_active = false;
-                    self.sprint_wanted = false;
-                    if fast_held {
-                        self.sprint_suppressed_until_release = true;
-                    }
-                } else {
-                    self.sprint_wanted = true;
-                }
-            }
-            if self.sprint_active {
-                if !forward_cone {
-                    self.sprint_active = false;
-                    self.sprint_wanted = false;
-                }
-            } else if !self.sprint_suppressed_until_release
-                && (self.sprint_wanted || fast_held)
-                && forward_cone
-                && self.mover.physics == Physics::Walking
-            {
-                self.sprint_active = true;
+            if !forward_cone {
+                self.sprint_active = false;
                 self.sprint_wanted = false;
+            } else {
+                if fast_pressed {
+                    if self.sprint_active {
+                        self.sprint_active = false;
+                        self.sprint_wanted = false;
+                        if fast_held {
+                            self.sprint_suppressed_until_release = true;
+                        }
+                    } else {
+                        self.sprint_wanted = true;
+                    }
+                }
+                if !self.sprint_active
+                    && !self.sprint_suppressed_until_release
+                    && (self.sprint_wanted || fast_held)
+                    && self.mover.physics == Physics::Walking
+                {
+                    self.sprint_active = true;
+                    self.sprint_wanted = false;
+                }
             }
         }
 
         let target_blend = if self.sprint_active { 1.0 } else { 0.0 };
-        let alpha = (dt * SPRINT_BLEND_RATE_PER_SEC).clamp(0.0, 1.0);
-        self.sprint_blend = (self.sprint_blend + (target_blend - self.sprint_blend) * alpha).clamp(0.0, 1.0);
+        if dt.is_finite() && dt > 0.0 {
+            let alpha = (dt * SPRINT_BLEND_RATE_PER_SEC).clamp(0.0, 1.0);
+            self.sprint_blend = (self.sprint_blend + (target_blend - self.sprint_blend) * alpha).clamp(0.0, 1.0);
+        }
         if self.sprint_blend < 1e-4 && target_blend == 0.0 {
             self.sprint_blend = 0.0;
         }
@@ -6524,6 +6537,7 @@ impl Simulation for PlayWorld {
             // Interaction priority #-1: Front-End Main Menu / Character Select (`TitleMenusClik.swf`)
             // pauses live play cleanly and routes Up/Down/W/S/Enter/Escape + mouse clicks (lane WAB-INT; UNVERIFIED).
             if self.front_end_menu.open && self.fly.is_none() {
+                self.cancel_sprint_immediately();
                 self.fire = false;
                 self.fire_latched = false;
                 self.turn = (0, 0);
@@ -6571,6 +6585,7 @@ impl Simulation for PlayWorld {
             // Interaction priority #0: Pause Menu pauses combat, movement, and FFYL stepping cleanly
             // while still consuming Escape/W/S/Up/Down/Enter/Space/clicks and scripted `pause` toggles.
             if self.pause_menu.open && self.fly.is_none() {
+                self.cancel_sprint_immediately();
                 self.fire = false;
                 self.fire_latched = false;
                 self.turn = (0, 0);
@@ -7209,6 +7224,7 @@ impl Simulation for PlayWorld {
                 self.pause_menu.open = true;
                 self.pause_menu.selected = 0;
                 self.pause_menu.status_note = None;
+                self.cancel_sprint_immediately();
                 self.fire = false;
                 self.fire_latched = false;
                 self.turn = (0, 0);

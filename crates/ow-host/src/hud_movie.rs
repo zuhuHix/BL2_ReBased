@@ -33,7 +33,7 @@
 //!     arrows (`p1.dmg_u/r/d/l`), level-up banner (`p1.levelup`), and unused panel visibility defaults (`bossModule`,
 //!     `coop1..3`, `minimapEcho`).
 //!   - Keyword-based `UsePromptState::infer_from_prompt` frame classification (`"pickup"` frame 55 for ground
-//!     pickups, `"guns"` frame 8 for equip prompts, `"open"` for doors/close/loot, `"talk"` for turn-in/accept).
+//!     pickups, `"guns"` frame 8 for equip prompts, `"use"` for doors/switches, `"open"` for loot containers, `"talk"` for turn-in/accept).
 //!   - Non-Siren Vault Hunter action-skill HUD frames & icons (`Commando`/`soldier` frame 2, `Gunzerker`/`merc`
 //!     frame 3, `Assassin`/`assassin` frame 4, DLC `Mechromancer`/`Psycho` on generic `aa` frame 6),
 //!     `p1.activeAbility` non-Siren labels (`soldier_action` 5, `assassin_action` 7, `merc_action` 9, `dlc` 11),
@@ -2385,6 +2385,7 @@ pub struct Bl2HudDriver {
     minimap_meta: Option<HudMinimapMetadata>,
     minimap_movie_sent: Option<String>,
     minimap_fog_applied: bool,
+    minimap_fog_wait_ticks: u8,
     minimap_scale_sent: bool,
     minimap_attached_icons: BTreeSet<String>,
     last_minimap_pose: Option<(f64, f64, f64, f64, f64)>,
@@ -2414,6 +2415,7 @@ impl Bl2HudDriver {
             minimap_meta: None,
             minimap_movie_sent: None,
             minimap_fog_applied: false,
+            minimap_fog_wait_ticks: 0,
             minimap_scale_sent: false,
             minimap_attached_icons: BTreeSet::new(),
             last_minimap_pose: None,
@@ -2428,6 +2430,7 @@ impl Bl2HudDriver {
         self.minimap_meta = Some(meta);
         self.minimap_movie_sent = None;
         self.minimap_fog_applied = false;
+        self.minimap_fog_wait_ticks = 0;
         self.minimap_scale_sent = false;
         self.last_minimap_pose = None;
     }
@@ -2442,8 +2445,10 @@ impl Bl2HudDriver {
     /// True while `p1.minimapEcho.minimap` has requested its tactical map SWF and is still
     /// waiting for `mapPlaceholder` to finish loading so fog-of-war blobs can be uncovered.
     pub fn needs_minimap_fog_tick(&self) -> bool {
+        const MAX_MINIMAP_FOG_WAIT_TICKS: u8 = 60;
         self.minimap_movie_sent.is_some()
             && !self.minimap_fog_applied
+            && self.minimap_fog_wait_ticks < MAX_MINIMAP_FOG_WAIT_TICKS
             && self
                 .minimap_meta
                 .as_ref()
@@ -3316,6 +3321,7 @@ impl Bl2HudDriver {
             );
             self.minimap_movie_sent = Some(meta.movie_url.clone());
             self.minimap_fog_applied = false;
+            self.minimap_fog_wait_ticks = 0;
             self.minimap_scale_sent = false;
             self.last_minimap_pose = None;
         }
@@ -3331,6 +3337,8 @@ impl Bl2HudDriver {
                     );
                 }
                 self.minimap_fog_applied = true;
+            } else {
+                self.minimap_fog_wait_ticks = self.minimap_fog_wait_ticks.saturating_add(1);
             }
         }
 
