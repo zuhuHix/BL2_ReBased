@@ -2771,6 +2771,13 @@ impl Bl2HudDriver {
                             && !prompt.frame.eq_ignore_ascii_case("none") =>
                     {
                         self.goto_and_stop_label(player, Some("p1.tools"), &prompt.frame)?;
+                        // Configure `p1.tools.desc` (`EditText 572` in `UI_HUD.HUD`, authored with
+                        // `wordWrap = true`, `autoSize = "none"`, fixed width `351.2 px`) before
+                        // updating the same-named bound variable `p1.tools.desc` so long prompts
+                        // expand horizontally without wrapping or clipping (lane PERF-4,
+                        // AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED live).
+                        self.set_bool(player, "p1.tools.desc.wordWrap", false)?;
+                        self.set_string(player, "p1.tools.desc.autoSize", "left")?;
                         self.set_string(player, "p1.tools.desc", &prompt.text)?;
                         self.set_bool(player, "p1.tools._visible", true)?;
                         // In real `UI_HUD.HUD`, Frame 1 (`"none"`) sets `use._visible = false` and
@@ -7124,6 +7131,196 @@ mod story_a1_hud_tests {
             errors.lock().unwrap().is_empty(),
             "unexpected wgpu errors: {:?}",
             errors.lock().unwrap()
+        );
+    }
+
+    #[test]
+    fn tools_use_prompt_configures_autosize_and_wordwrap_before_setting_desc() {
+        // Synthetic 1-frame SWF where `p1.tools` has a `desc` child object recording `wordWrap`
+        // and `autoSize` before `p1.tools.desc` receives the bound prompt string (AGENTS.md rule 9;
+        // lane PERF-4, AI-assisted (Antigravity / Gemini 4 Neon)).
+        const OP_END: u8 = 0x00;
+        const OP_POP: u8 = 0x17;
+        const OP_GET_VAR: u8 = 0x1C;
+        const OP_RETURN: u8 = 0x3E;
+        const OP_INIT_OBJECT: u8 = 0x43;
+        const OP_GET_MEMBER: u8 = 0x4E;
+        const OP_SET_MEMBER: u8 = 0x4F;
+        const OP_CALL_METHOD: u8 = 0x52;
+        const OP_PUSH: u8 = 0x96;
+        const OP_DEFINE_FUNCTION: u8 = 0x9B;
+
+        fn push_str(buf: &mut Vec<u8>, s: &str) {
+            let mut p = Vec::with_capacity(s.len() + 2);
+            p.push(0);
+            p.extend_from_slice(s.as_bytes());
+            p.push(0);
+            buf.push(OP_PUSH);
+            buf.extend_from_slice(&(p.len() as u16).to_le_bytes());
+            buf.extend_from_slice(&p);
+        }
+        fn push_i32(buf: &mut Vec<u8>, v: i32) {
+            let mut p = [0u8; 5];
+            p[0] = 7;
+            p[1..5].copy_from_slice(&v.to_le_bytes());
+            buf.push(OP_PUSH);
+            buf.extend_from_slice(&5u16.to_le_bytes());
+            buf.extend_from_slice(&p);
+        }
+
+        let mut a = Vec::new();
+        // _root.createEmptyMovieClip("p1", 1)
+        push_i32(&mut a, 1);
+        push_str(&mut a, "p1");
+        push_i32(&mut a, 2);
+        push_str(&mut a, "_root");
+        a.push(OP_GET_VAR);
+        push_str(&mut a, "createEmptyMovieClip");
+        a.push(OP_CALL_METHOD);
+        a.push(OP_POP);
+
+        // _root.p1.tools = { desc: { wordWrap: true, autoSize: "none" }, use: {} }
+        push_str(&mut a, "_root");
+        a.push(OP_GET_VAR);
+        push_str(&mut a, "p1");
+        a.push(OP_GET_MEMBER);
+        push_str(&mut a, "tools");
+        push_i32(&mut a, 0);
+        a.push(OP_INIT_OBJECT);
+        a.push(OP_SET_MEMBER);
+
+        for child in ["desc", "use"] {
+            push_str(&mut a, "_root");
+            a.push(OP_GET_VAR);
+            push_str(&mut a, "p1");
+            a.push(OP_GET_MEMBER);
+            push_str(&mut a, "tools");
+            a.push(OP_GET_MEMBER);
+            push_str(&mut a, child);
+            push_i32(&mut a, 0);
+            a.push(OP_INIT_OBJECT);
+            a.push(OP_SET_MEMBER);
+        }
+
+        // Attach gotoAndStop(f) recorder on p1.tools (saves `frame = f` and mirrors desc props).
+        let mut body = Vec::new();
+        push_str(&mut body, "this");
+        body.push(OP_GET_VAR);
+        push_str(&mut body, "frame");
+        push_str(&mut body, "f");
+        body.push(OP_GET_VAR);
+        body.push(OP_SET_MEMBER);
+        body.push(OP_RETURN);
+
+        push_str(&mut a, "_root");
+        a.push(OP_GET_VAR);
+        push_str(&mut a, "p1");
+        a.push(OP_GET_MEMBER);
+        push_str(&mut a, "tools");
+        a.push(OP_GET_MEMBER);
+        push_str(&mut a, "gotoAndStop");
+        let mut fn_hdr = Vec::new();
+        fn_hdr.push(0);
+        fn_hdr.extend_from_slice(&1u16.to_le_bytes());
+        fn_hdr.extend_from_slice(b"f\0");
+        fn_hdr.extend_from_slice(&(body.len() as u16).to_le_bytes());
+        a.push(OP_DEFINE_FUNCTION);
+        a.extend_from_slice(&(fn_hdr.len() as u16).to_le_bytes());
+        a.extend_from_slice(&fn_hdr);
+        a.extend_from_slice(&body);
+        a.push(OP_SET_MEMBER);
+
+        // Mirror `p1.tools.desc` object in `p1.tools.desc_ref` so we can verify `wordWrap` and
+        // `autoSize` were written to the TextField object BEFORE `p1.tools.desc` was bound to the
+        // prompt String!
+        push_str(&mut a, "_root");
+        a.push(OP_GET_VAR);
+        push_str(&mut a, "p1");
+        a.push(OP_GET_MEMBER);
+        push_str(&mut a, "tools");
+        a.push(OP_GET_MEMBER);
+        push_str(&mut a, "desc_ref");
+        push_str(&mut a, "_root");
+        a.push(OP_GET_VAR);
+        push_str(&mut a, "p1");
+        a.push(OP_GET_MEMBER);
+        push_str(&mut a, "tools");
+        a.push(OP_GET_MEMBER);
+        push_str(&mut a, "desc");
+        a.push(OP_GET_MEMBER);
+        a.push(OP_SET_MEMBER);
+        a.push(OP_END);
+
+        let header = Header {
+            compression: Compression::None,
+            version: 9,
+            stage_size: Rectangle {
+                x_min: Twips::ZERO,
+                x_max: Twips::from_pixels(1280.0),
+                y_min: Twips::ZERO,
+                y_max: Twips::from_pixels(720.0),
+            },
+            frame_rate: Fixed8::from_f32(30.0),
+            num_frames: 1,
+        };
+        let tags = vec![
+            Tag::FileAttributes(FileAttributes::empty()),
+            Tag::DoAction(&a),
+            Tag::ShowFrame,
+        ];
+        let mut swf_bytes = Vec::new();
+        swf::write_swf(&header, &tags, &mut swf_bytes).expect("synthetic tools SWF");
+
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new("UI_HUD/HUD.swf", swf_bytes))
+            .unwrap();
+        let mut driver = Bl2HudDriver::new(handle);
+        driver.set_apply_3d_turn(false);
+
+        // Showing `[E] Talk to Claptrap` on initial prompt configures `wordWrap = false` and
+        // `autoSize = "left"` on the TextField BEFORE binding `p1.tools.desc` to the full prompt text.
+        let mut talk_state = Bl2HudState::default();
+        talk_state.set_interact_prompt_text(Some("[E] Talk to Claptrap"));
+        assert!(driver.tick(&mut player, &talk_state, 1.0 / 30.0).unwrap());
+        assert_eq!(
+            player.get_variable(handle, "p1.tools.frame").unwrap(),
+            AsValue::String("talk".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.tools.desc_ref.wordWrap").unwrap(),
+            AsValue::Bool(false)
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.tools.desc_ref.autoSize").unwrap(),
+            AsValue::String("left".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.tools.desc").unwrap(),
+            AsValue::String("[E] Talk to Claptrap".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.tools._visible").unwrap(),
+            AsValue::Bool(true)
+        );
+
+        // Updating to a longer prompt preserves full text cleanly and clearing hides `p1.tools`.
+        talk_state.set_interact_prompt_text(Some("[E] Catch-A-Ride: Deploy Outrunner"));
+        assert!(driver.tick(&mut player, &talk_state, 1.0 / 30.0).unwrap());
+        assert_eq!(
+            player.get_variable(handle, "p1.tools.desc").unwrap(),
+            AsValue::String("[E] Catch-A-Ride: Deploy Outrunner".to_string())
+        );
+
+        talk_state.set_interact_prompt_text(None);
+        assert!(driver.tick(&mut player, &talk_state, 1.0 / 30.0).unwrap());
+        assert_eq!(
+            player.get_variable(handle, "p1.tools.frame").unwrap(),
+            AsValue::String("none".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.tools._visible").unwrap(),
+            AsValue::Bool(false)
         );
     }
 }

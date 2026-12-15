@@ -83,8 +83,8 @@ use crate::down::{
 };
 use crate::draw::DrawPlan;
 use crate::early_campaign::{
-    CookedChapter1Anchors, EarlyCampaignActorPose, EarlyCampaignController,
-    EarlyCampaignTravelTarget,
+    CookedChapter1Anchors, CookedChapter2Anchors, CookedChapter3Anchors, EarlyCampaignActorPose,
+    EarlyCampaignController, EarlyCampaignTravelTarget,
 };
 use crate::fast_travel_movie::{
     FastTravelAction, FastTravelClickTarget, FastTravelLocationEntry, FastTravelMenuState,
@@ -720,8 +720,10 @@ pub struct PlayWorld {
     /// Authoritative host-tracked player level & XP persisted across OWSV v1 saves and map travel (lane WAB-INT; UNVERIFIED).
     player_level: u32,
     player_experience: i64,
-    /// Active non-Sanctuary campaign start profile (`None` on `Sanctuary_P` / default sandbox so
-    /// Sanctuary defaults and tests remain 100% unchanged; lane PARITY-WIRE, **UNVERIFIED**).
+    /// Active campaign start profile (`None` in bare `PlayWorld::new` / `--slice-gate` / `--walk`
+    /// runs so default sandbox & gate tests remain 100% unchanged; when set, keeps HUD level, HP,
+    /// shield, and grenades synchronized with the map's [`CampaignStartProfile`], including
+    /// `Sanctuary_P`'s Lv 8 / 213 HP profile; lanes PARITY-WIRE / PERF-4, **UNVERIFIED**).
     campaign_start_profile: Option<CampaignStartProfile>,
     /// Host-tracked skill points & allocations bridged with `WindowedUiLayer::skill_tree()` for OWSV v1 persistence (lane WAB-INT; UNVERIFIED).
     saved_skill_points_unspent: u32,
@@ -847,6 +849,12 @@ pub struct PlayWorld {
     /// Dynamically discovered Chapter 1 (`Glacial_P`) landmark anchors read from the loaded
     /// `Scene`'s packages at runtime (lane REAL-PARITY-UNARMED-ANCHORS; **UNVERIFIED**).
     cooked_ch1_anchors: Option<CookedChapter1Anchors>,
+    /// Dynamically discovered Chapter 2 (`SouthernShelf_P`) landmark anchors read from the loaded
+    /// `Scene`'s packages at runtime (lane PERF-4; **UNVERIFIED**).
+    cooked_ch2_anchors: Option<CookedChapter2Anchors>,
+    /// Dynamically discovered Chapter 3 (`Ice_P`) landmark anchors read from the loaded
+    /// `Scene`'s packages at runtime (lane PERF-4; **UNVERIFIED**).
+    cooked_ch3_anchors: Option<CookedChapter3Anchors>,
     /// Pre-rolled cooked Level 1 Common Dahl `Basic Repeater` (`Pistol_Dahl_Starter`) held in
     /// reserve for zero-hitch Chapter 1 `Ep1_WeaponLocker` pickup when starting unarmed
     /// (lane REAL-PARITY-UNARMED-ANCHORS; **UNVERIFIED**).
@@ -1272,6 +1280,8 @@ impl PlayWorld {
             early_campaign: None,
             story_portals: None,
             cooked_ch1_anchors: None,
+            cooked_ch2_anchors: None,
+            cooked_ch3_anchors: None,
             pre_rolled_starter_pistol: None,
             saved_campaign_state: None,
             last_early_campaign_actors: Vec::new(),
@@ -1325,6 +1335,28 @@ impl PlayWorld {
     /// Gemini 4 Neon); **UNVERIFIED** host placement).
     pub fn with_cooked_chapter1_anchors(mut self, anchors: CookedChapter1Anchors) -> Self {
         self.cooked_ch1_anchors = Some(anchors.sanitized());
+        if self.early_campaign.is_some() {
+            self.rebuild_early_campaign_for_current_map();
+        }
+        self
+    }
+
+    /// Attaches dynamically discovered Chapter 2 (`SouthernShelf_P`) cooked landmark anchors to
+    /// [`EarlyCampaignController`] (lane PERF-4, AI-assisted (Antigravity / Gemini 4 Neon);
+    /// **UNVERIFIED** host placement).
+    pub fn with_cooked_chapter2_anchors(mut self, anchors: CookedChapter2Anchors) -> Self {
+        self.cooked_ch2_anchors = Some(anchors.sanitized());
+        if self.early_campaign.is_some() {
+            self.rebuild_early_campaign_for_current_map();
+        }
+        self
+    }
+
+    /// Attaches dynamically discovered Chapter 3 (`Ice_P`) cooked landmark anchors to
+    /// [`EarlyCampaignController`] (lane PERF-4, AI-assisted (Antigravity / Gemini 4 Neon);
+    /// **UNVERIFIED** host placement).
+    pub fn with_cooked_chapter3_anchors(mut self, anchors: CookedChapter3Anchors) -> Self {
+        self.cooked_ch3_anchors = Some(anchors.sanitized());
         if self.early_campaign.is_some() {
             self.rebuild_early_campaign_for_current_map();
         }
@@ -1485,6 +1517,12 @@ impl PlayWorld {
         );
         if let Some(anchors) = self.cooked_ch1_anchors {
             controller = controller.with_cooked_chapter1_anchors(anchors);
+        }
+        if let Some(anchors) = self.cooked_ch2_anchors {
+            controller = controller.with_cooked_chapter2_anchors(anchors);
+        }
+        if let Some(anchors) = self.cooked_ch3_anchors {
+            controller = controller.with_cooked_chapter3_anchors(anchors);
         }
         let already_got_first_gun = controller
             .save_state()
@@ -2505,16 +2543,14 @@ impl PlayWorld {
         self.player_money
     }
 
-    /// Attaches Maya's equipped gear and expandable backpack inventory state (lane INV2; UNVERIFIED host stand-in).
-    /// Applies a per-chapter [`CampaignStartProfile`] (`Glacial_P`, `SouthernShelf_P`, `Ice_P`)
-    /// to player level, skill points, melee scaling, grenades, currencies, health, shield, and
-    /// HUD vitals. When `profile.is_sanctuary_sandbox` is `true` (`Sanctuary_P` and unrecognized
-    /// maps), this is a complete no-op so Sanctuary defaults and tests remain 100% untouched
-    /// (lane PARITY-WIRE, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    /// Applies a per-chapter [`CampaignStartProfile`] (`Glacial_P`, `SouthernShelf_P`, `Ice_P`,
+    /// or `Sanctuary_P`) to player level, skill points, melee scaling, grenades, currencies,
+    /// health, shield, and HUD vitals so HUD display matches the map's rolled weapon level &
+    /// profile (including `Sanctuary_P`'s Lv 8 / 213 HP sandbox profile). Bare [`PlayWorld::new`]
+    /// callers (`--slice-gate`, `--walk`, and synthetic tests that do not apply a campaign
+    /// profile) remain 100% untouched (lanes PARITY-WIRE / PERF-4, AI-assisted (Antigravity /
+    /// Gemini 4 Neon); **UNVERIFIED** host stand-in).
     pub fn apply_campaign_start_profile(&mut self, profile: &CampaignStartProfile) {
-        if profile.is_sanctuary_sandbox {
-            return;
-        }
         self.campaign_start_profile = Some(profile.clone());
 
         let level = profile.level.clamp(1, 80);
@@ -2561,20 +2597,20 @@ impl PlayWorld {
         }
     }
 
-    /// Builder wrapper around [`Self::apply_campaign_start_profile`] (no-op on `Sanctuary_P`
-    /// sandbox profiles; lane PARITY-WIRE, **UNVERIFIED**).
+    /// Builder wrapper around [`Self::apply_campaign_start_profile`] (lanes PARITY-WIRE / PERF-4,
+    /// **UNVERIFIED**).
     pub fn with_campaign_start_profile(mut self, profile: &CampaignStartProfile) -> PlayWorld {
         self.apply_campaign_start_profile(profile);
         self
     }
 
-    /// Active non-Sanctuary [`CampaignStartProfile`], if one was applied.
+    /// Active [`CampaignStartProfile`], if one was applied (`None` on bare `PlayWorld::new`).
     pub fn campaign_start_profile(&self) -> Option<&CampaignStartProfile> {
         self.campaign_start_profile.as_ref()
     }
 
     /// Synchronizes authoritative campaign-profile host vitals & player level onto `hud` when a
-    /// non-Sanctuary [`CampaignStartProfile`] is active (complete no-op on `Sanctuary_P`).
+    /// [`CampaignStartProfile`] is active (complete no-op on bare `PlayWorld::new` / `--slice-gate`).
     fn apply_campaign_vitals_to_hud(&self, hud: &mut HudSnapshot) {
         if self.campaign_start_profile.is_none() {
             return;
