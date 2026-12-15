@@ -476,7 +476,7 @@ fn collects_multi_layer_height_fogs_kismet_toggled_persistent_fog_and_sky_light_
     // Persistent level: disabled HeightFog_0.HeightFogComponent_0 (Density = 0.0003, Start = 0)
     // + Kismet SeqAct_Toggle + SeqVar_Object pointing to HeightFog_0
     // + SkyLightToggleable_0.SkyLightComponent_0.
-    let build_persistent = |include_kismet_toggle: bool| -> Vec<u8> {
+    let build_persistent = |include_kismet_toggle: bool, include_fog_ref: bool| -> Vec<u8> {
         let mut b = PackageBuilder::new_empty();
         b.names(["None"]);
         let pkg_engine = b.add_import("Core", "Package", 0, "Engine");
@@ -524,7 +524,8 @@ fn collects_multi_layer_height_fogs_kismet_toggled_persistent_fog_and_sky_light_
             tog_pay.extend(b.none());
             let tog = b.add_export(cls_toggle, "SeqAct_Toggle_0", tog_pay);
             b.set_outer(tog, pers);
-
+        }
+        if include_fog_ref {
             let mut var_pay = vec![0u8; PropertyPrefix::Ordinary.bytes()];
             var_pay.extend(b.object_tag("ObjValue", hf_actor));
             var_pay.extend(b.none());
@@ -562,9 +563,9 @@ fn collects_multi_layer_height_fogs_kismet_toggled_persistent_fog_and_sky_light_
         container(&b.build(), 0x20000)
     };
 
-    let run = |tag: &str, with_toggle: bool| -> SceneLights {
+    let run = |tag: &str, with_toggle: bool, with_fog_ref: bool| -> SceneLights {
         let dir = std::env::temp_dir().join(format!("ow_multifog_{tag}_{}", std::process::id()));
-        let p_bytes = build_persistent(with_toggle);
+        let p_bytes = build_persistent(with_toggle, with_fog_ref);
         let l_bytes = build_light_sublevel();
         let files: Vec<(&str, &[u8])> = vec![
             ("SynthSnow_P.upk", &p_bytes),
@@ -602,8 +603,8 @@ fn collects_multi_layer_height_fogs_kismet_toggled_persistent_fog_and_sky_light_
         lights
     };
 
-    // With Kismet toggle: BOTH persistent Kismet-activated layer and streaming light layer are collected.
-    let dual = run("with_toggle", true);
+    // With Kismet toggle + explicit HeightFog reference: BOTH layers are collected.
+    let dual = run("with_toggle", true, true);
     assert!(dual.errors.is_empty(), "{:?}", dual.errors);
     assert_eq!(dual.height_fogs.len(), 2);
     assert!(dual.height_fogs[0].kismet_activated);
@@ -622,8 +623,14 @@ fn collects_multi_layer_height_fogs_kismet_toggled_persistent_fog_and_sky_light_
     assert!((sky.lower_brightness - 0.12).abs() < 1e-5);
     assert!(sky.lower_color[2] > sky.lower_color[0], "{:?}", sky.lower_color);
 
+    // Unrelated SeqAct_Toggle WITHOUT a HeightFog target ref: disabled persistent HeightFog stays excluded!
+    let unrelated = run("unrelated_toggle", true, false);
+    assert_eq!(unrelated.height_fogs.len(), 1);
+    assert_eq!(unrelated.height_fogs[0].level, "SynthSnow_Light");
+    assert!(!unrelated.height_fogs[0].kismet_activated);
+
     // Without Kismet toggle: disabled persistent HeightFog stays excluded; only enabled sublevel fog survives.
-    let single = run("no_toggle", false);
+    let single = run("no_toggle", false, false);
     assert_eq!(single.height_fogs.len(), 1);
     assert_eq!(single.height_fogs[0].level, "SynthSnow_Light");
     assert!(!single.height_fogs[0].kismet_activated);

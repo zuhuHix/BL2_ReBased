@@ -149,33 +149,17 @@ fn append_claptrap_antenna_beacon(mesh: &mut SkeletalMesh) -> bool {
             tip_pos = Some(v.position);
         }
     }
+    if mesh.sections.is_empty() {
+        return false;
+    }
     let tip_pos = tip_pos.or_else(|| {
         let skel = Skeleton::new(mesh).ok()?;
         let pose = skel.bind_pose();
-        let mats = skin_matrices(&skel, &pose);
-        // Bind-pose origin of `tip_bone`: walk parent chain translations via Skeleton::world_pose.
-        let _ = mats;
-        let mut pos = [0.0f64; 3];
-        let mut chain = Vec::new();
-        let mut cur = Some(tip_bone);
-        let mut guard = 0usize;
-        while let Some(b) = cur {
-            chain.push(b);
-            guard += 1;
-            if guard > mesh.bones.len() {
-                break;
-            }
-            cur = mesh.bones.get(b).and_then(|bn| bn.parent);
+        let p = pose.bone_position(tip_bone)?;
+        if !p.iter().all(|c| c.is_finite()) {
+            return None;
         }
-        for &b in chain.iter().rev() {
-            let t = mesh.bones[b].bind.translation;
-            if t.iter().all(|c| c.is_finite()) {
-                pos[0] += f64::from(t[0]);
-                pos[1] += f64::from(t[1]);
-                pos[2] += f64::from(t[2]);
-            }
-        }
-        Some([pos[0] as f32, pos[1] as f32, pos[2] as f32])
+        Some([p[0] as f32, p[1] as f32, p[2] as f32])
     });
     let Some(center_raw) = tip_pos else {
         return false;

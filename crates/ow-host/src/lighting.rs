@@ -1375,13 +1375,13 @@ impl SceneLights {
                 }
             }
         }
-        // Activate persistent-level disabled HeightFogComponents toggled live by Kismet
-        // (confirmed live in Borderlands2.exe on Glacial_P via 2026-12-15 bl-sdk session;
-        // UNVERIFIED heuristic for non-Glacial maps).
+        // Activate persistent-level disabled HeightFogComponents explicitly referenced by persistent Kismet
+        // alongside a SeqAct_Toggle/SeqAct_Interp (confirmed live in Borderlands2.exe on Glacial_P via
+        // 2026-12-15 bl-sdk session where SeqVar_Object targets HeightFog_0; UNVERIFIED for non-Glacial maps).
         for (pkg, comp_idx, outer_idx, mut fog) in persistent_disabled_fogs {
             let referenced = persistent_kismet_fog_targets.contains(&(pkg, comp_idx))
                 || (outer_idx > 0 && persistent_kismet_fog_targets.contains(&(pkg, outer_idx)));
-            if referenced || persistent_has_kismet_toggle {
+            if referenced && persistent_has_kismet_toggle {
                 fog.kismet_activated = true;
                 collected_fogs.push(fog);
             }

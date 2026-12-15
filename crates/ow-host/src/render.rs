@@ -434,9 +434,11 @@ fn eval_height_fog_factor(
                 seg = (1.0 - exp(-x)) / x;
             }
             avg_weight = base_atten * seg;
+        } else if (dz_abs < 1e-4) {
+            avg_weight = 1.0;
         } else {
-            let w_below = (fog_height - z_min) / max(dz_abs, 1e-4);
-            let w_above = (z_max - fog_height) / max(dz_abs, 1e-4);
+            let w_below = (fog_height - z_min) / dz_abs;
+            let w_above = (z_max - fog_height) / dz_abs;
             let x = clamp(SLAB_TAPER_RATE * (z_max - fog_height), 0.0, 20.0);
             var seg = 1.0;
             if (x < 1e-4) {
@@ -1309,9 +1311,11 @@ fn eval_single_fog_layer_cpu(
                 (1.0 - ow_core::num::exp_f64(-x)) / x
             };
             base_atten * seg
+        } else if dz_abs < 1e-4 {
+            1.0
         } else {
-            let w_below = (h - z_min) / dz_abs.max(1e-4);
-            let w_above = (z_max - h) / dz_abs.max(1e-4);
+            let w_below = (h - z_min) / dz_abs;
+            let w_above = (z_max - h) / dz_abs;
             let x = (alpha * (z_max - h)).clamp(0.0, 20.0);
             let seg = if x < 1e-4 {
                 1.0 - 0.5 * x + (x * x) / 6.0
