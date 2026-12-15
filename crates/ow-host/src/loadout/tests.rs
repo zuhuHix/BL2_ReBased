@@ -2297,3 +2297,355 @@ fn installed_bl2_starter_pistol_and_campaign_profiles_roll_cleanly() {
     let (default_lo, _) = session.roll_starter_with_report(&LoadoutConfig::default(), None);
     assert_eq!(sanc_lo, default_lo);
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Lane PERF-2: Runtime Cooked `GlobalsDefinition` (`RarityLevelColors` & Level-Difference Damage Scaling) tests
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn cooked_globals_rarity_lookup_range_matching_and_band_fallback() {
+    let globals = CookedGlobalsData {
+        rarity_colors: vec![
+            CookedRarityColorEntry {
+                min_level: 1,
+                max_level: 1,
+                linear_rgb: [0.80, 0.80, 0.80],
+                srgb_rgba: [231, 231, 231, 255],
+            },
+            CookedRarityColorEntry {
+                min_level: 2,
+                max_level: 3,
+                linear_rgb: [0.10, 0.70, 0.20],
+                srgb_rgba: [89, 218, 123, 255],
+            },
+            // Overlapping range after [2, 3]: first-match ordering must pick [2, 3] for level 3.
+            CookedRarityColorEntry {
+                min_level: 3,
+                max_level: 4,
+                linear_rgb: [0.50, 0.15, 0.85],
+                srgb_rgba: [187, 108, 238, 255],
+            },
+        ],
+        player_damage_by_level_diff: Vec::new(),
+        ai_damage_by_level_diff: Vec::new(),
+    };
+
+    assert_eq!(globals.rarity_color_for_level(1), Some([0.80, 0.80, 0.80]));
+    assert_eq!(globals.rarity_srgb_for_level(1), Some([231, 231, 231, 255]));
+    assert_eq!(globals.rarity_color_for_level(2), Some([0.10, 0.70, 0.20]));
+    assert_eq!(
+        globals.rarity_color_for_level(3),
+        Some([0.10, 0.70, 0.20]),
+        "first matching RarityLevelColors range must win"
+    );
+    assert_eq!(globals.rarity_color_for_level(4), Some([0.50, 0.15, 0.85]));
+    assert_eq!(globals.rarity_color_for_level(99), None);
+    assert_eq!(globals.rarity_srgb_for_level(99), None);
+
+    // Band lookup returns normalized sRGB [0..1] for UI/card callers and linear RGB via the linear accessor.
+    let uncommon_srgb = rarity_color_for_band_with(Some(&globals), "RARITY_Uncommon");
+    assert!((uncommon_srgb[0] - 89.0 / 255.0).abs() < 1e-6);
+    assert!((uncommon_srgb[1] - 218.0 / 255.0).abs() < 1e-6);
+    assert!((uncommon_srgb[2] - 123.0 / 255.0).abs() < 1e-6);
+    let epic_srgb = rarity_color_for_band_with(Some(&globals), "Epic");
+    assert!((epic_srgb[0] - 187.0 / 255.0).abs() < 1e-6);
+    assert!((epic_srgb[1] - 108.0 / 255.0).abs() < 1e-6);
+    assert!((epic_srgb[2] - 238.0 / 255.0).abs() < 1e-6);
+    assert_eq!(
+        rarity_linear_color_for_band_with(Some(&globals), "RARITY_Uncommon"),
+        [0.10, 0.70, 0.20]
+    );
+    assert_eq!(
+        rarity_linear_color_for_band_with(Some(&globals), "Epic"),
+        [0.50, 0.15, 0.85]
+    );
+    assert_eq!(
+        rarity_color_for_band_with(Some(&globals), "Legendary"),
+        rarity_color_for_band_with(None, "Legendary"),
+        "missing tier in cooked table must fall back to stand-in palette"
+    );
+}
+
+#[test]
+fn cooked_globals_damage_scale_lookup_interpolation_and_clamping() {
+    // Deliberately unsorted entries to verify order-independent evaluation.
+    let globals = CookedGlobalsData {
+        rarity_colors: Vec::new(),
+        player_damage_by_level_diff: vec![
+            CookedLevelDamageEntry {
+                level_diff: 6,
+                higher_level_attacker_scale: 2.2,
+                lower_level_attacker_scale: 0.2,
+            },
+            CookedLevelDamageEntry {
+                level_diff: 2,
+                higher_level_attacker_scale: 1.4,
+                lower_level_attacker_scale: 0.6,
+            },
+        ],
+        ai_damage_by_level_diff: vec![
+            CookedLevelDamageEntry {
+                level_diff: 1,
+                higher_level_attacker_scale: 1.2,
+                lower_level_attacker_scale: 0.9,
+            },
+            CookedLevelDamageEntry {
+                level_diff: 5,
+                higher_level_attacker_scale: 3.0,
+                lower_level_attacker_scale: 0.4,
+            },
+        ],
+    };
+
+    // Equal levels always return 1.0.
+    assert_eq!(globals.player_damage_scale(10, 10), Some(1.0));
+    assert_eq!(globals.ai_damage_scale(10, 10), Some(1.0));
+
+    // Exact matches.
+    assert!((globals.player_damage_scale(12, 10).unwrap() - 1.4).abs() < 1e-6);
+    assert!((globals.player_damage_scale(10, 12).unwrap() - 0.6).abs() < 1e-6);
+
+    // Below-first entry interpolates linearly from (0, 1.0) to (2, 1.4 / 0.6).
+    assert!((globals.player_damage_scale(11, 10).unwrap() - 1.2).abs() < 1e-6);
+    assert!((globals.player_damage_scale(10, 11).unwrap() - 0.8).abs() < 1e-6);
+
+    // Midpoint between 2 and 6 (diff = 4).
+    assert!((globals.player_damage_scale(14, 10).unwrap() - 1.8).abs() < 1e-6);
+    assert!((globals.player_damage_scale(10, 14).unwrap() - 0.4).abs() < 1e-6);
+
+    // Above max entry clamps to max entry.
+    assert!((globals.player_damage_scale(30, 10).unwrap() - 2.2).abs() < 1e-6);
+    assert!((globals.player_damage_scale(10, 30).unwrap() - 0.2).abs() < 1e-6);
+
+    // AI table checks.
+    assert!((globals.ai_damage_scale(11, 10).unwrap() - 1.2).abs() < 1e-6);
+    assert!((globals.ai_damage_scale(10, 11).unwrap() - 0.9).abs() < 1e-6);
+    assert!((globals.ai_damage_scale(13, 10).unwrap() - 2.1).abs() < 1e-5);
+    assert!((globals.ai_damage_scale(20, 10).unwrap() - 3.0).abs() < 1e-6);
+
+    // Clamping bounds in `level_difference_damage_multiplier_with`.
+    let extreme = CookedGlobalsData {
+        rarity_colors: Vec::new(),
+        player_damage_by_level_diff: vec![CookedLevelDamageEntry {
+            level_diff: 1,
+            higher_level_attacker_scale: 99.0,
+            lower_level_attacker_scale: 0.0005,
+        }],
+        ai_damage_by_level_diff: Vec::new(),
+    };
+    assert_eq!(
+        level_difference_damage_multiplier_with(&extreme, 5, 4, true),
+        LEVEL_DIFF_DAMAGE_MAX_MULT
+    );
+    assert_eq!(
+        level_difference_damage_multiplier_with(&extreme, 4, 5, true),
+        LEVEL_DIFF_DAMAGE_MIN_MULT
+    );
+    assert_eq!(level_difference_damage_multiplier_with(&extreme, 5, 4, false), 1.0);
+}
+
+#[test]
+fn load_cooked_globals_data_decodes_synthetic_startup_package() {
+    let mut b = PackageBuilder::new_empty();
+    let pkg_cls = b.add_import("Core", "Class", 0, "Package");
+    let gd_cls = b.add_import("WillowGame", "Class", 0, "GlobalsDefinition");
+
+    let outer_root = b.add_export(pkg_cls, "GD_Globals", Vec::new());
+    let outer_general = b.add_export(pkg_cls, "General", Vec::new());
+    b.set_outer(outer_general, outer_root);
+
+    // Build 2 synthetic RarityLevelColors entries (UE3 Color byte layout is B, G, R, A).
+    let mut rarity_body = Vec::new();
+    for (min_lvl, max_lvl, bgra) in [
+        (1i32, 1i32, [200u8, 210u8, 220u8, 255u8]),
+        (3i32, 3i32, [240u8, 128u8, 32u8, 255u8]),
+    ] {
+        rarity_body.extend(b.int_tag("MinLevel", min_lvl));
+        rarity_body.extend(b.int_tag("MaxLevel", max_lvl));
+        rarity_body.extend(b.struct_tag("Color", "Color", &bgra));
+        rarity_body.extend(b.none());
+    }
+    let rarity_arr = b.array_tag("RarityLevelColors", 2, &rarity_body);
+
+    // Build 2 synthetic PlayerDamageScaleByLevelDifference entries (unsorted to verify sorting).
+    let mut player_dmg_body = Vec::new();
+    for (diff, hi, lo) in [(3i32, 1.75f32, 0.55f32), (1i32, 1.15f32, 0.90f32)] {
+        player_dmg_body.extend(b.int_tag("LevelDifference", diff));
+        player_dmg_body.extend(b.float_tag("HigherLevelAttackerDmgScale", hi));
+        player_dmg_body.extend(b.float_tag("LowerLevelAttackerDmgScale", lo));
+        player_dmg_body.extend(b.none());
+    }
+    let player_dmg_arr = b.array_tag("PlayerDamageScaleByLevelDifference", 2, &player_dmg_body);
+
+    // Build 1 synthetic AIDamageScaleByLevelDifference entry.
+    let mut ai_dmg_body = Vec::new();
+    ai_dmg_body.extend(b.int_tag("LevelDifference", 2));
+    ai_dmg_body.extend(b.float_tag("HigherLevelAttackerDmgScale", 1.35));
+    ai_dmg_body.extend(b.float_tag("LowerLevelAttackerDmgScale", 0.80));
+    ai_dmg_body.extend(b.none());
+    let ai_dmg_arr = b.array_tag("AIDamageScaleByLevelDifference", 1, &ai_dmg_body);
+
+    let payload = tagged_payload(&mut b, &[rarity_arr, player_dmg_arr, ai_dmg_arr]);
+    let globals_exp = b.add_export(gd_cls, "Globals", payload);
+    b.set_outer(globals_exp, outer_general);
+
+    let tmp = TempDir::new("perf2_synthetic_globals");
+    tmp.write("Startup.upk", &b.build());
+
+    let decoded = load_cooked_globals_data(&tmp.0)
+        .expect("load_cooked_globals_data must decode synthetic Startup.upk");
+    assert_eq!(decoded.rarity_colors.len(), 2);
+    assert_eq!(decoded.rarity_srgb_for_level(1), Some([220, 210, 200, 255]));
+    assert_eq!(decoded.rarity_srgb_for_level(3), Some([32, 128, 240, 255]));
+    let rare_lin = decoded.rarity_color_for_level(3).unwrap();
+    assert!(rare_lin[2] > rare_lin[1] && rare_lin[1] > rare_lin[0]);
+
+    // Player damage entries must be deterministically sorted by level_diff ascending.
+    assert_eq!(decoded.player_damage_by_level_diff.len(), 2);
+    assert_eq!(decoded.player_damage_by_level_diff[0].level_diff, 1);
+    assert_eq!(decoded.player_damage_by_level_diff[1].level_diff, 3);
+    assert!((decoded.player_damage_scale(6, 5).unwrap() - 1.15).abs() < 1e-6);
+    assert!((decoded.player_damage_scale(5, 8).unwrap() - 0.55).abs() < 1e-6);
+
+    assert_eq!(decoded.ai_damage_by_level_diff.len(), 1);
+    assert!((decoded.ai_damage_scale(7, 5).unwrap() - 1.35).abs() < 1e-6);
+    assert!((decoded.ai_damage_scale(5, 7).unwrap() - 0.80).abs() < 1e-6);
+}
+
+#[test]
+fn install_and_clear_cooked_globals_runtime_cache_roundtrip() {
+    struct ResetGuard;
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            clear_cooked_globals();
+        }
+    }
+
+    let _guard = ResetGuard;
+    // Populate distinct valid colours for tiers 1..=5 plus a distinctive synthetic Seraph (501) tier so any
+    // concurrent test querying primary tiers still sees valid distinct colours.
+    let synthetic = CookedGlobalsData {
+        rarity_colors: vec![
+            CookedRarityColorEntry {
+                min_level: 1,
+                max_level: 1,
+                linear_rgb: [0.85, 0.85, 0.85],
+                srgb_rgba: [238, 238, 238, 255],
+            },
+            CookedRarityColorEntry {
+                min_level: 2,
+                max_level: 2,
+                linear_rgb: [0.15, 0.78, 0.22],
+                srgb_rgba: [108, 229, 129, 255],
+            },
+            CookedRarityColorEntry {
+                min_level: 3,
+                max_level: 3,
+                linear_rgb: [0.14, 0.48, 0.92],
+                srgb_rgba: [104, 183, 246, 255],
+            },
+            CookedRarityColorEntry {
+                min_level: 4,
+                max_level: 4,
+                linear_rgb: [0.60, 0.24, 0.90],
+                srgb_rgba: [203, 134, 244, 255],
+            },
+            CookedRarityColorEntry {
+                min_level: 5,
+                max_level: 5,
+                linear_rgb: [0.94, 0.56, 0.08],
+                srgb_rgba: [248, 197, 81, 255],
+            },
+            CookedRarityColorEntry {
+                min_level: 501,
+                max_level: 501,
+                linear_rgb: [0.88, 0.12, 0.44],
+                srgb_rgba: [241, 97, 176, 255],
+            },
+        ],
+        player_damage_by_level_diff: vec![CookedLevelDamageEntry {
+            level_diff: 2,
+            higher_level_attacker_scale: 1.5,
+            lower_level_attacker_scale: 0.65,
+        }],
+        ai_damage_by_level_diff: Vec::new(),
+    };
+
+    let installed = install_cooked_globals(synthetic.clone());
+    assert_eq!(*installed, synthetic);
+    assert!(installed_cooked_globals().is_some());
+    // `rarity_color_for_band` preserves the normalized sRGB [0..1] UI contract (no double-gamma darkening),
+    // while `rarity_linear_color_for_band_with` provides HDR linear RGB for 3D VFX beams.
+    let seraph_srgb = rarity_color_for_band("Seraph");
+    assert!((seraph_srgb[0] - 241.0 / 255.0).abs() < 1e-6);
+    assert!((seraph_srgb[1] - 97.0 / 255.0).abs() < 1e-6);
+    assert!((seraph_srgb[2] - 176.0 / 255.0).abs() < 1e-6);
+    assert_eq!(
+        rarity_linear_color_for_band_with(Some(&synthetic), "Seraph"),
+        [0.88, 0.12, 0.44]
+    );
+    assert!((level_difference_damage_multiplier(10, 8, true) - 1.5).abs() < 1e-6);
+
+    clear_cooked_globals();
+    assert!(installed_cooked_globals().is_none());
+    assert!((level_difference_damage_multiplier(10, 8, true) - 1.0).abs() < 1e-6);
+}
+
+#[test]
+#[ignore = "reads the installed Borderlands 2 Startup.upk"]
+fn installed_bl2_cooked_globals_extracts_rarity_and_level_damage_tables() {
+    let root = find_installed_bl2_root()
+        .expect("installed Borderlands 2 folder not found (set OW_BL2_ROOT or OPENWILLOW_BL2)");
+    let (cooked_dir, _) = resolve_cooked_and_content_root(&root);
+
+    let via_package = load_cooked_globals_data(&root)
+        .expect("load_cooked_globals_data must decode installed Startup.upk");
+    assert!(
+        !via_package.rarity_colors.is_empty(),
+        "RarityLevelColors must be non-empty"
+    );
+    assert!(
+        !via_package.player_damage_by_level_diff.is_empty(),
+        "PlayerDamageScaleByLevelDifference must be non-empty"
+    );
+    assert!(
+        !via_package.ai_damage_by_level_diff.is_empty(),
+        "AIDamageScaleByLevelDifference must be non-empty"
+    );
+
+    // Cross-check against full DefStore + ObjectSpace extraction.
+    let mut defs = DefStore::open(cooked_dir, IdentityPolicy::FirstInScanOrder, ParityMode::Off)
+        .expect("open DefStore on installed CookedPCConsole");
+    let mut space = ObjectSpace::new();
+    let via_store = load_cooked_globals_from_store(&mut defs, &mut space)
+        .expect("load_cooked_globals_from_store must decode GD_Globals.General.Globals");
+    assert_eq!(
+        via_package, via_store,
+        "SchemaTyper fast path and DefStore reflection path must match identically"
+    );
+
+    // Structural sanity checks without hardcoding any game payload values.
+    let tiers = ["Common", "Uncommon", "Rare", "Epic", "Legendary"];
+    let tier_colors: Vec<[f32; 3]> = tiers
+        .iter()
+        .map(|t| via_package.rarity_color_for_band(t).expect("tier must resolve"))
+        .collect();
+    for pair in tier_colors.windows(2) {
+        assert_ne!(pair[0], pair[1], "adjacent rarity tiers must have distinct cooked colours");
+    }
+    assert!(via_package.player_damage_by_level_diff.windows(2).all(|w| w[0].level_diff < w[1].level_diff));
+    assert!(via_package.ai_damage_by_level_diff.windows(2).all(|w| w[0].level_diff < w[1].level_diff));
+    assert_eq!(via_package.player_damage_scale(10, 10), Some(1.0));
+    assert_eq!(via_package.ai_damage_scale(10, 10), Some(1.0));
+    let player_up = via_package.player_damage_scale(15, 10).unwrap();
+    let player_down = via_package.player_damage_scale(10, 15).unwrap();
+    assert!(player_up.is_finite() && player_up > 0.0);
+    assert!(player_down.is_finite() && player_down > 0.0 && player_down < player_up);
+
+    println!(
+        "[PERF-2 Startup.upk] rarity_colors={} player_damage_entries={} ai_damage_entries={} (DefStore parity exact)",
+        via_package.rarity_colors.len(),
+        via_package.player_damage_by_level_diff.len(),
+        via_package.ai_damage_by_level_diff.len(),
+    );
+}

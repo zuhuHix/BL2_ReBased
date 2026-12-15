@@ -30,8 +30,15 @@
 //!   `NongestaltSkeletalMesh` (when `bIsGestaltMode == false`), and `AdditionalGestaltModeSkeletalMeshNames`, and
 //!   reads `MaterialPartDefinition`'s `GestaltModeMaterial` (falling back to `Material`). Multi-package rolling resolves
 //!   each weapon type and part through its owning `.upk` in `PathHolders` rather than assuming `Startup.upk`.
-//! - **Rarity display colours (`rarity_color_for_band`)**: host stand-in RGB palette (**UNVERIFIED**; the game's
-//!   `GlobalsDefinition.RarityLevelColors` RGBA bytes are not shipped in the repository).
+//! - **Rarity display colours & level-difference damage scaling (Lane PERF-2; `CookedGlobalsData`,
+//!   `load_cooked_globals_data`, `load_cooked_globals_from_store`, `install_cooked_globals`, `rarity_color_for_band`,
+//!   `level_difference_damage_multiplier`)**: dynamically extracts `GD_Globals.General.Globals`
+//!   (`WillowGame.GlobalsDefinition`) `RarityLevelColors`, `PlayerDamageScaleByLevelDifference`, and
+//!   `AIDamageScaleByLevelDifference` at runtime from the player's installed `Startup.upk` via `SchemaTyper` /
+//!   `DefStore` (zero game-derived colour or damage-table payloads are shipped in the repository). When installed at
+//!   runtime, `rarity_color_for_band` returns linear RGB decoded from cooked `RarityLevelColors` and falls back to the
+//!   host stand-in RGB palette (**UNVERIFIED**) only when cooked globals have not been installed (e.g. synthetic tests).
+//!   Host wiring and display-space mapping remain **UNVERIFIED** in the running game.
 //! - **First-person weapon feel (`WeaponFeel`)**: deterministic critically-damped springs for fire kickback, equip
 //!   dip, walk bob, and reload tilt with strict finite-float clamping (host stand-in, **UNVERIFIED**).
 //! - **Phaselock play controller (`PhaselockPlayState`)**: host-side `F` Action Skill timer and targeting helper
@@ -48,6 +55,8 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(not(test))]
+use std::sync::RwLock;
 
 use ow_attr::AttributeSystem;
 use ow_attr::api::{AttrError, AttrWorld, EvalCx, GlobalSlots, NumForms, WorldParts};
@@ -58,6 +67,8 @@ use ow_core::fmt::fmt_f;
 use ow_core::num::{cos_f64, exp_f64, pow_f64, sin_f64, sqrt_f64, tan_f64, trunc_i32_f64};
 use ow_core::rand::{CrtRand, CrtStream, Rand15};
 use ow_core::{DetMap, DetSet, NotYet, ObjectPath, ParityMode};
+use ow_defs::identity::IdentityPolicy;
+use ow_defs::store::DefStore;
 use ow_inventory::equip::natives::WEAPON_ALL_PARTS;
 use ow_items::cards::{CardText, MISSION_BALANCE_CLASS, WeaponCard, fun_stats_markup, weapon_card};
 use ow_items::data::{WeaponSlot, WeaponSpec};
@@ -68,7 +79,8 @@ use ow_items::registry::{
 use ow_items::roll::{RollCx, RollResult, RollWorld, Rolled, roll};
 use ow_items::stats::{StatsData, Values, WeaponRecipe, weapon_attributes};
 use ow_object::heap::ObjectSpace;
-use ow_object::ids::{ObjRef, PropId};
+use ow_object::ids::{ObjRef, PropAddr, PropId};
+use ow_object::value::Value;
 use ow_package::package::Package;
 use ow_package::props::{self, PropValue};
 use ow_package::schema::SchemaTyper;
@@ -490,8 +502,681 @@ pub fn normalize_card_element(raw: &str) -> Option<String> {
     }
 }
 
-/// Host stand-in display colour (`[r, g, b]` in `0.0..=1.0`) for a rarity tier (**UNVERIFIED** host display palette).
-pub fn rarity_color_for_band(rarity_name: &str) -> [f32; 3] {
+/// Object path of Borderlands 2's cooked `WillowGame.GlobalsDefinition` in `Startup.upk`.
+pub const COOKED_GLOBALS_PATH: &str = "GD_Globals.General.Globals";
+
+/// Minimum finite positive clamp for host combat level-difference damage scaling (Lane PERF-2, **UNVERIFIED**).
+pub const LEVEL_DIFF_DAMAGE_MIN_MULT: f32 = 0.01;
+
+/// Maximum finite positive clamp for host combat level-difference damage scaling (Lane PERF-2, **UNVERIFIED**).
+pub const LEVEL_DIFF_DAMAGE_MAX_MULT: f32 = 10.0;
+
+/// One decoded `WillowGame.GlobalsDefinition.RarityLevelColor` row extracted at runtime from `Startup.upk`.
+///
+/// AI-assisted (Antigravity / Gemini 4 Neon). Lane PERF-2.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CookedRarityColorEntry {
+    pub min_level: i32,
+    pub max_level: i32,
+    pub linear_rgb: [f32; 3],
+    pub srgb_rgba: [u8; 4],
+}
+
+/// One decoded `PlayerDamageScaleByLevelDifference` / `AIDamageScaleByLevelDifference` row extracted at runtime from
+/// `GD_Globals.General.Globals` in `Startup.upk` (`LevelDifference`, `HigherLevelAttackerDmgScale`,
+/// `LowerLevelAttackerDmgScale`; matches `ow_combat::damage` stage 2).
+///
+/// AI-assisted (Antigravity / Gemini 4 Neon). Lane PERF-2.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CookedLevelDamageEntry {
+    pub level_diff: i32,
+    pub higher_level_attacker_scale: f32,
+    pub lower_level_attacker_scale: f32,
+}
+
+/// Runtime-extracted `GD_Globals.General.Globals` (`WillowGame.GlobalsDefinition`) rarity colour and level-difference
+/// damage scaling tables from the player's installed `Startup.upk` (zero game-derived values shipped in source).
+///
+/// AI-assisted (Antigravity / Gemini 4 Neon). Lane PERF-2.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CookedGlobalsData {
+    pub rarity_colors: Vec<CookedRarityColorEntry>,
+    pub player_damage_by_level_diff: Vec<CookedLevelDamageEntry>,
+    pub ai_damage_by_level_diff: Vec<CookedLevelDamageEntry>,
+}
+
+fn srgb_byte_to_linear(channel: u8) -> f32 {
+    let s = f64::from(channel) / 255.0;
+    let lin = if s <= 0.04045 {
+        s / 12.92
+    } else {
+        pow_f64((s + 0.055) / 1.055, 2.4)
+    };
+    (lin as f32).clamp(0.0, 1.0)
+}
+
+fn linear_to_srgb_byte(channel: f32) -> u8 {
+    if !channel.is_finite() || channel <= 0.0 {
+        return 0;
+    }
+    let c = f64::from(channel.clamp(0.0, 1.0));
+    let s = if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * pow_f64(c, 1.0 / 2.4) - 0.055
+    };
+    (s.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+fn srgb_bytes_to_linear_rgb(rgb: [u8; 3]) -> [f32; 3] {
+    [
+        srgb_byte_to_linear(rgb[0]),
+        srgb_byte_to_linear(rgb[1]),
+        srgb_byte_to_linear(rgb[2]),
+    ]
+}
+
+fn eval_level_damage_table(
+    entries: &[CookedLevelDamageEntry],
+    attacker_level: i32,
+    target_level: i32,
+) -> Option<f32> {
+    if entries.is_empty() {
+        return None;
+    }
+    if attacker_level == target_level {
+        return Some(1.0);
+    }
+    let higher_attacker = attacker_level > target_level;
+    let diff = i32::try_from(attacker_level.abs_diff(target_level)).unwrap_or(i32::MAX);
+
+    let mut exact: Option<f32> = None;
+    let mut below: Option<(i32, f32)> = None;
+    let mut above: Option<(i32, f32)> = None;
+
+    for entry in entries {
+        if entry.level_diff <= 0 {
+            continue;
+        }
+        let scale = if higher_attacker {
+            entry.higher_level_attacker_scale
+        } else {
+            entry.lower_level_attacker_scale
+        };
+        if !scale.is_finite() || scale <= 0.0 {
+            continue;
+        }
+        if entry.level_diff == diff {
+            exact = Some(scale);
+            break;
+        }
+        if entry.level_diff < diff {
+            if below.is_none_or(|(best_d, _)| entry.level_diff > best_d) {
+                below = Some((entry.level_diff, scale));
+            }
+        } else if above.is_none_or(|(best_d, _)| entry.level_diff < best_d) {
+            above = Some((entry.level_diff, scale));
+        }
+    }
+
+    if let Some(scale) = exact {
+        return Some(scale);
+    }
+    match (below, above) {
+        (Some((d0, s0)), Some((d1, s1))) => {
+            let t = f64::from(diff - d0) / f64::from(d1 - d0);
+            let interp = (f64::from(s0) + (f64::from(s1) - f64::from(s0)) * t) as f32;
+            interp.is_finite().then_some(interp)
+        }
+        (Some((_, s_max)), None) => Some(s_max),
+        (None, Some((d1, s1))) => {
+            let t = f64::from(diff) / f64::from(d1);
+            let interp = (1.0 + (f64::from(s1) - 1.0) * t) as f32;
+            interp.is_finite().then_some(interp)
+        }
+        (None, None) => None,
+    }
+}
+
+impl CookedGlobalsData {
+    /// Returns the cooked linear RGB rarity colour for `rarity_level`, selecting the first `RarityLevelColors` entry
+    /// whose `[min_level, max_level]` interval contains `rarity_level` (matches BL2 first-match ordering).
+    pub fn rarity_color_for_level(&self, rarity_level: i32) -> Option<[f32; 3]> {
+        self.rarity_colors
+            .iter()
+            .find(|e| e.min_level <= rarity_level && rarity_level <= e.max_level)
+            .filter(|e| e.linear_rgb.iter().all(|c| c.is_finite() && *c >= 0.0))
+            .map(|e| e.linear_rgb)
+    }
+
+    /// Returns the cooked sRGB `[R, G, B, A]` bytes for `rarity_level` from the first matching `RarityLevelColors`
+    /// entry.
+    pub fn rarity_srgb_for_level(&self, rarity_level: i32) -> Option<[u8; 4]> {
+        self.rarity_colors
+            .iter()
+            .find(|e| e.min_level <= rarity_level && rarity_level <= e.max_level)
+            .map(|e| e.srgb_rgba)
+    }
+
+    /// Returns the cooked normalized sRGB `[r, g, b]` (`0.0..=1.0`) for `rarity_level` from the first matching
+    /// `RarityLevelColors` entry (matches the sRGB `[0..1]` contract of UI/card/gear callers).
+    pub fn rarity_srgb_f32_for_level(&self, rarity_level: i32) -> Option<[f32; 3]> {
+        self.rarity_srgb_for_level(rarity_level)
+            .map(|[r, g, b, _]| [f32::from(r) / 255.0, f32::from(g) / 255.0, f32::from(b) / 255.0])
+    }
+
+    /// Resolves a rarity tier name (`"Common"`, `"Uncommon"`, `"Rare"`, `"Epic"`, `"Legendary"`, `"E-Tech"`,
+    /// `"Seraph"`, `"Pearlescent"`, `"Rainbow"`, or `"RARITY_*"`) to normalized sRGB `[0.0..=1.0]` through this
+    /// table's cooked `RarityLevelColors`.
+    pub fn rarity_srgb_f32_for_band(&self, rarity_name: &str) -> Option<[f32; 3]> {
+        self.rarity_srgb_f32_for_level(rarity_level_for_band(rarity_name))
+    }
+
+    /// Resolves a rarity tier name (`"Common"`, `"Uncommon"`, `"Rare"`, `"Epic"`, `"Legendary"`, `"E-Tech"`,
+    /// `"Seraph"`, `"Pearlescent"`, `"Rainbow"`, or `"RARITY_*"`) to linear RGB through this table's cooked
+    /// `RarityLevelColors` (for HDR 3D VFX such as loot beams).
+    pub fn rarity_color_for_band(&self, rarity_name: &str) -> Option<[f32; 3]> {
+        self.rarity_color_for_level(rarity_level_for_band(rarity_name))
+    }
+
+    /// Evaluates cooked `PlayerDamageScaleByLevelDifference` for a player of `attacker_level` hitting a target of
+    /// `target_level` (`Some(1.0)` when equal; exact lookup when present; clamps above max table delta; linearly
+    /// interpolates sparse tables).
+    pub fn player_damage_scale(&self, attacker_level: i32, target_level: i32) -> Option<f32> {
+        eval_level_damage_table(&self.player_damage_by_level_diff, attacker_level, target_level)
+    }
+
+    /// Evaluates cooked `AIDamageScaleByLevelDifference` for an AI attacker of `attacker_level` hitting a target of
+    /// `target_level` (`Some(1.0)` when equal; exact lookup when present; clamps above max table delta; linearly
+    /// interpolates sparse tables).
+    pub fn ai_damage_scale(&self, attacker_level: i32, target_level: i32) -> Option<f32> {
+        eval_level_damage_table(&self.ai_damage_by_level_diff, attacker_level, target_level)
+    }
+
+    /// True when at least one of the three cooked tables decoded cleanly.
+    pub fn has_any_data(&self) -> bool {
+        !self.rarity_colors.is_empty()
+            || !self.player_damage_by_level_diff.is_empty()
+            || !self.ai_damage_by_level_diff.is_empty()
+    }
+
+    fn is_complete(&self) -> bool {
+        !self.rarity_colors.is_empty()
+            && !self.player_damage_by_level_diff.is_empty()
+            && !self.ai_damage_by_level_diff.is_empty()
+    }
+}
+
+#[cfg(not(test))]
+static COOKED_GLOBALS_CACHE: RwLock<Option<Arc<CookedGlobalsData>>> = RwLock::new(None);
+
+#[cfg(test)]
+thread_local! {
+    /// Thread-isolated runtime cache under `#[cfg(test)]` so parallel unit tests calling
+    /// `install_cooked_globals` / `clear_cooked_globals` never leak into sibling test threads.
+    static TEST_COOKED_GLOBALS_CACHE: std::cell::RefCell<Option<Arc<CookedGlobalsData>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Installs runtime-loaded [`CookedGlobalsData`] into the process-wide cache (thread-local under `#[cfg(test)]`)
+/// so `rarity_color_for_band`, loot beams, and combat level-difference damage scaling use real cooked `Startup.upk`
+/// data.
+pub fn install_cooked_globals(data: CookedGlobalsData) -> Arc<CookedGlobalsData> {
+    let arc = Arc::new(data);
+    #[cfg(not(test))]
+    match COOKED_GLOBALS_CACHE.write() {
+        Ok(mut guard) => *guard = Some(Arc::clone(&arc)),
+        Err(poisoned) => *poisoned.into_inner() = Some(Arc::clone(&arc)),
+    }
+    #[cfg(test)]
+    TEST_COOKED_GLOBALS_CACHE.with(|cell| {
+        *cell.borrow_mut() = Some(Arc::clone(&arc));
+    });
+    arc
+}
+
+/// Clears the [`CookedGlobalsData`] runtime cache (reverting callers to `UNVERIFIED` stand-in fallbacks).
+pub fn clear_cooked_globals() {
+    #[cfg(not(test))]
+    match COOKED_GLOBALS_CACHE.write() {
+        Ok(mut guard) => *guard = None,
+        Err(poisoned) => *poisoned.into_inner() = None,
+    }
+    #[cfg(test)]
+    TEST_COOKED_GLOBALS_CACHE.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+}
+
+/// Returns the currently installed [`CookedGlobalsData`], or `None` when running without installed cooked globals
+/// (e.g. offline synthetic unit tests).
+pub fn installed_cooked_globals() -> Option<Arc<CookedGlobalsData>> {
+    #[cfg(not(test))]
+    {
+        match COOKED_GLOBALS_CACHE.read() {
+            Ok(guard) => guard.as_ref().map(Arc::clone),
+            Err(poisoned) => poisoned.into_inner().as_ref().map(Arc::clone),
+        }
+    }
+    #[cfg(test)]
+    {
+        TEST_COOKED_GLOBALS_CACHE.with(|cell| cell.borrow().as_ref().map(Arc::clone))
+    }
+}
+
+fn globals_schema_typer() -> SchemaTyper {
+    let mut typer = SchemaTyper::new_empty();
+    let _ = typer.add_text(
+        "RarityLevelColors=StructProperty:RarityLevelColor\n\
+         PlayerDamageScaleByLevelDifference=StructProperty:DamageScaleByLevelDifferenceData\n\
+         AIDamageScaleByLevelDifference=StructProperty:DamageScaleByLevelDifferenceData\n",
+    );
+    typer
+}
+
+fn read_color_from_prop(value: &PropValue) -> Option<([f32; 3], [u8; 4])> {
+    let PropValue::Struct { fields, .. } = value else {
+        return None;
+    };
+    let byte_field = |name: &str| -> Option<u8> {
+        fields.iter().find_map(|f| {
+            if f.name.eq_ignore_ascii_case(name) {
+                match f.value {
+                    PropValue::Byte(b) => Some(b),
+                    PropValue::Int(i) => u8::try_from(i).ok(),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        })
+    };
+    if let (Some(r), Some(g), Some(b)) = (byte_field("R"), byte_field("G"), byte_field("B")) {
+        let a = byte_field("A").unwrap_or(255);
+        return Some((srgb_bytes_to_linear_rgb([r, g, b]), [r, g, b, a]));
+    }
+    if let Some([r, g, b, a]) = read_linear_color_from_prop(value) {
+        let lin = [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)];
+        let srgb = [
+            linear_to_srgb_byte(lin[0]),
+            linear_to_srgb_byte(lin[1]),
+            linear_to_srgb_byte(lin[2]),
+            (a.clamp(0.0, 1.0) * 255.0).round() as u8,
+        ];
+        return Some((lin, srgb));
+    }
+    None
+}
+
+fn normalize_damage_entries(mut entries: Vec<CookedLevelDamageEntry>) -> Vec<CookedLevelDamageEntry> {
+    entries.sort_by_key(|e| e.level_diff);
+    let mut deduped: Vec<CookedLevelDamageEntry> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if deduped.last().is_some_and(|prev| prev.level_diff == entry.level_diff) {
+            continue;
+        }
+        deduped.push(entry);
+    }
+    deduped
+}
+
+fn parse_level_damage_from_prop_items(items: &[PropValue]) -> Vec<CookedLevelDamageEntry> {
+    let mut out = Vec::new();
+    for item in items {
+        let PropValue::Struct { fields, .. } = item else {
+            continue;
+        };
+        let int_field = |name: &str| -> Option<i32> {
+            fields.iter().find_map(|f| {
+                if f.name.eq_ignore_ascii_case(name) {
+                    match f.value {
+                        PropValue::Int(i) => Some(i),
+                        PropValue::Byte(b) => Some(i32::from(b)),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            })
+        };
+        let float_field = |name: &str| -> Option<f32> {
+            fields.iter().find_map(|f| {
+                if f.name.eq_ignore_ascii_case(name) {
+                    match f.value {
+                        PropValue::Float(v) if v.is_finite() => Some(v),
+                        PropValue::Int(i) => Some(i as f32),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            })
+        };
+        let Some(level_diff) = int_field("LevelDifference") else {
+            continue;
+        };
+        let Some(higher) = float_field("HigherLevelAttackerDmgScale") else {
+            continue;
+        };
+        let Some(lower) = float_field("LowerLevelAttackerDmgScale") else {
+            continue;
+        };
+        if level_diff > 0 && higher > 0.0 && lower > 0.0 {
+            out.push(CookedLevelDamageEntry {
+                level_diff,
+                higher_level_attacker_scale: higher,
+                lower_level_attacker_scale: lower,
+            });
+        }
+    }
+    normalize_damage_entries(out)
+}
+
+/// Extracts `GD_Globals.General.Globals` (`RarityLevelColors`, `PlayerDamageScaleByLevelDifference`,
+/// `AIDamageScaleByLevelDifference`) directly from a loaded `Startup.upk` [`Package`] via [`SchemaTyper`].
+pub fn load_cooked_globals_from_package(pkg: &Package) -> Result<CookedGlobalsData, String> {
+    let mut globals_export: Option<i32> = None;
+    for raw_idx in 1..=pkg.exports.len() {
+        let Ok(idx) = i32::try_from(raw_idx) else {
+            break;
+        };
+        if let Ok(path) = pkg.path_of(idx)
+            && path.eq_ignore_ascii_case(COOKED_GLOBALS_PATH)
+        {
+            globals_export = Some(idx);
+            break;
+        }
+    }
+    let Some(export_idx) = globals_export else {
+        return Err(format!("{COOKED_GLOBALS_PATH} not found in package {}", pkg.name));
+    };
+
+    let typer = globals_schema_typer();
+    let tagged = props::read_tagged(pkg, export_idx, 4, &typer)
+        .map_err(|e| format!("failed to decode tagged properties of {COOKED_GLOBALS_PATH}: {e}"))?;
+
+    let mut data = CookedGlobalsData::default();
+    for entry in &tagged.entries {
+        if entry.name.eq_ignore_ascii_case("RarityLevelColors") {
+            if let PropValue::Array(items) = &entry.value {
+                for item in items {
+                    let PropValue::Struct { fields, .. } = item else {
+                        continue;
+                    };
+                    let int_field = |name: &str| -> Option<i32> {
+                        fields.iter().find_map(|f| {
+                            if f.name.eq_ignore_ascii_case(name) {
+                                match f.value {
+                                    PropValue::Int(i) => Some(i),
+                                    PropValue::Byte(b) => Some(i32::from(b)),
+                                    _ => None,
+                                }
+                            } else {
+                                None
+                            }
+                        })
+                    };
+                    let color = fields.iter().find_map(|f| {
+                        if f.name.eq_ignore_ascii_case("Color") {
+                            read_color_from_prop(&f.value)
+                        } else {
+                            None
+                        }
+                    });
+                    let min_level = int_field("MinLevel").unwrap_or(0);
+                    let max_level = int_field("MaxLevel").unwrap_or(0);
+                    if let Some((linear_rgb, srgb_rgba)) = color
+                        && min_level <= max_level
+                    {
+                        data.rarity_colors.push(CookedRarityColorEntry {
+                            min_level,
+                            max_level,
+                            linear_rgb,
+                            srgb_rgba,
+                        });
+                    }
+                }
+            }
+        } else if entry.name.eq_ignore_ascii_case("PlayerDamageScaleByLevelDifference") {
+            if let PropValue::Array(items) = &entry.value {
+                data.player_damage_by_level_diff = parse_level_damage_from_prop_items(items);
+            }
+        } else if entry.name.eq_ignore_ascii_case("AIDamageScaleByLevelDifference")
+            && let PropValue::Array(items) = &entry.value
+        {
+            data.ai_damage_by_level_diff = parse_level_damage_from_prop_items(items);
+        }
+    }
+
+    if !data.has_any_data() {
+        return Err(format!(
+            "{COOKED_GLOBALS_PATH} in {} contained no decodable rarity or level-damage tables",
+            pkg.name
+        ));
+    }
+    Ok(data)
+}
+
+fn struct_field_value<'a>(space: &ObjectSpace, val: &'a Value, field_name: &str) -> Option<&'a Value> {
+    let Value::Struct(s) = val else {
+        return None;
+    };
+    let layout = space.classes.struct_layout(s.ty)?;
+    let name_id = space.names.find(field_name)?;
+    let (idx, _) = layout.field(name_id)?;
+    s.fields.get(idx as usize)
+}
+
+fn value_as_i32(val: &Value) -> Option<i32> {
+    match *val {
+        Value::Int(i) => Some(i),
+        Value::Byte(b) => Some(i32::from(b)),
+        _ => None,
+    }
+}
+
+fn value_as_f32(val: &Value) -> Option<f32> {
+    match *val {
+        Value::Float(v) if v.is_finite() => Some(v),
+        Value::Int(i) => Some(i as f32),
+        Value::Byte(b) => Some(f32::from(b)),
+        _ => None,
+    }
+}
+
+fn value_as_u8(val: &Value) -> Option<u8> {
+    match *val {
+        Value::Byte(b) => Some(b),
+        Value::Int(i) => u8::try_from(i).ok(),
+        _ => None,
+    }
+}
+
+fn read_color_from_value(space: &ObjectSpace, val: &Value) -> Option<([f32; 3], [u8; 4])> {
+    if let (Some(r), Some(g), Some(b)) = (
+        struct_field_value(space, val, "R").and_then(value_as_u8),
+        struct_field_value(space, val, "G").and_then(value_as_u8),
+        struct_field_value(space, val, "B").and_then(value_as_u8),
+    ) {
+        let a = struct_field_value(space, val, "A")
+            .and_then(value_as_u8)
+            .unwrap_or(255);
+        return Some((srgb_bytes_to_linear_rgb([r, g, b]), [r, g, b, a]));
+    }
+    if let (Some(r), Some(g), Some(b)) = (
+        struct_field_value(space, val, "R").and_then(value_as_f32),
+        struct_field_value(space, val, "G").and_then(value_as_f32),
+        struct_field_value(space, val, "B").and_then(value_as_f32),
+    ) {
+        let a = struct_field_value(space, val, "A")
+            .and_then(value_as_f32)
+            .unwrap_or(1.0);
+        let lin = [r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0)];
+        let srgb = [
+            linear_to_srgb_byte(lin[0]),
+            linear_to_srgb_byte(lin[1]),
+            linear_to_srgb_byte(lin[2]),
+            (a.clamp(0.0, 1.0) * 255.0).round() as u8,
+        ];
+        return Some((lin, srgb));
+    }
+    None
+}
+
+fn parse_level_damage_from_values(space: &ObjectSpace, items: &[Value]) -> Vec<CookedLevelDamageEntry> {
+    let mut out = Vec::new();
+    for item in items {
+        let Some(level_diff) = struct_field_value(space, item, "LevelDifference").and_then(value_as_i32) else {
+            continue;
+        };
+        let Some(higher) =
+            struct_field_value(space, item, "HigherLevelAttackerDmgScale").and_then(value_as_f32)
+        else {
+            continue;
+        };
+        let Some(lower) =
+            struct_field_value(space, item, "LowerLevelAttackerDmgScale").and_then(value_as_f32)
+        else {
+            continue;
+        };
+        if level_diff > 0 && higher > 0.0 && lower > 0.0 {
+            out.push(CookedLevelDamageEntry {
+                level_diff,
+                higher_level_attacker_scale: higher,
+                lower_level_attacker_scale: lower,
+            });
+        }
+    }
+    normalize_damage_entries(out)
+}
+
+/// Extracts [`CookedGlobalsData`] from an already-open [`DefStore`] + [`ObjectSpace`] by loading
+/// `GD_Globals.General.Globals` (`WillowGame.GlobalsDefinition`).
+pub fn load_cooked_globals_from_store(defs: &mut DefStore, space: &mut ObjectSpace) -> Option<CookedGlobalsData> {
+    let path = ObjectPath::parse(COOKED_GLOBALS_PATH).ok()?;
+    let obj = defs.find(space, &path).ok()??;
+    let class = space.heap.get(obj).ok()?.class;
+
+    let read_array = |prop_name: &str| -> Option<Vec<Value>> {
+        let prop = space.prop(class, prop_name)?;
+        match space.read(obj, PropAddr::scalar(prop)).ok()? {
+            Value::Array(items) => Some(items.as_ref().clone()),
+            _ => None,
+        }
+    };
+
+    let mut data = CookedGlobalsData::default();
+    if let Some(items) = read_array("RarityLevelColors") {
+        for item in &items {
+            let Some(min_level) = struct_field_value(space, item, "MinLevel").and_then(value_as_i32) else {
+                continue;
+            };
+            let Some(max_level) = struct_field_value(space, item, "MaxLevel").and_then(value_as_i32) else {
+                continue;
+            };
+            let Some(color_val) = struct_field_value(space, item, "Color") else {
+                continue;
+            };
+            let Some((linear_rgb, srgb_rgba)) = read_color_from_value(space, color_val) else {
+                continue;
+            };
+            if min_level <= max_level {
+                data.rarity_colors.push(CookedRarityColorEntry {
+                    min_level,
+                    max_level,
+                    linear_rgb,
+                    srgb_rgba,
+                });
+            }
+        }
+    }
+    if let Some(items) = read_array("PlayerDamageScaleByLevelDifference") {
+        data.player_damage_by_level_diff = parse_level_damage_from_values(space, &items);
+    }
+    if let Some(items) = read_array("AIDamageScaleByLevelDifference") {
+        data.ai_damage_by_level_diff = parse_level_damage_from_values(space, &items);
+    }
+
+    data.has_any_data().then_some(data)
+}
+
+/// Loads `GD_Globals.General.Globals` (`RarityLevelColors`, `PlayerDamageScaleByLevelDifference`,
+/// `AIDamageScaleByLevelDifference`) from a Borderlands 2 install root or `CookedPCConsole` folder.
+///
+/// Uses the fast `Startup.upk` + [`SchemaTyper`] path first (avoiding a full tree scan), and falls back to
+/// [`DefStore`] + [`load_cooked_globals_from_store`] if `Startup.upk` is absent or omits any table via CDO
+/// inheritance.
+pub fn load_cooked_globals_data(cooked: &Path) -> Result<CookedGlobalsData, String> {
+    let (cooked_dir, _) = resolve_cooked_and_content_root(cooked);
+    let mut fast_result: Option<CookedGlobalsData> = None;
+    let mut fast_err: Option<String> = None;
+
+    if let Ok(Some(startup_path)) = ow_core::install::resolve_child(&cooked_dir, "Startup.upk")
+        && startup_path.is_file()
+    {
+        match Package::load(&startup_path) {
+            Ok(pkg) => match load_cooked_globals_from_package(&pkg) {
+                Ok(data) if data.is_complete() => return Ok(data),
+                Ok(partial) => fast_result = Some(partial),
+                Err(e) => fast_err = Some(e),
+            },
+            Err(e) => fast_err = Some(format!("failed to load {}: {e}", startup_path.display())),
+        }
+    }
+
+    // Fallback: full DefStore + ObjectSpace reflection decode (handles CDO inheritance or non-Startup holders).
+    if let Ok(mut defs) = DefStore::open(cooked_dir.clone(), IdentityPolicy::FirstInScanOrder, ParityMode::Off) {
+        let mut space = ObjectSpace::new();
+        if let Some(store_data) = load_cooked_globals_from_store(&mut defs, &mut space) {
+            if let Some(mut merged) = fast_result {
+                if merged.rarity_colors.is_empty() {
+                    merged.rarity_colors = store_data.rarity_colors;
+                }
+                if merged.player_damage_by_level_diff.is_empty() {
+                    merged.player_damage_by_level_diff = store_data.player_damage_by_level_diff;
+                }
+                if merged.ai_damage_by_level_diff.is_empty() {
+                    merged.ai_damage_by_level_diff = store_data.ai_damage_by_level_diff;
+                }
+                return Ok(merged);
+            }
+            return Ok(store_data);
+        }
+    }
+
+    if let Some(partial) = fast_result {
+        return Ok(partial);
+    }
+    Err(fast_err.unwrap_or_else(|| {
+        format!(
+            "could not load {COOKED_GLOBALS_PATH} from {}",
+            cooked_dir.display()
+        )
+    }))
+}
+
+/// Maps a rarity band name (`"Common"`, `"Uncommon"`, `"Rare"`, `"Epic"`, `"Legendary"`, `"E-Tech"`, `"Seraph"`,
+/// `"Pearlescent"`, `"Rainbow"`, or `"RARITY_*"`) into its Borderlands 2 `GlobalsDefinition.RarityLevelColors`
+/// numeric rarity level (**UNVERIFIED** band-to-level mapping).
+pub fn rarity_level_for_band(rarity_name: &str) -> i32 {
+    let norm = rarity_name.trim().strip_prefix("RARITY_").unwrap_or(rarity_name.trim());
+    match norm.to_ascii_lowercase().as_str() {
+        "common" | "white" => 1,
+        "uncommon" | "green" => 2,
+        "rare" | "blue" => 3,
+        "epic" | "veryrare" | "very_rare" | "purple" => 4,
+        "legendary" | "orange" => 5,
+        "e-tech" | "etech" | "e_tech" | "magenta" => 6,
+        "legendaryplus" => 7,
+        "mission" => 500,
+        "seraph" | "pink" => 501,
+        "pearlescent" | "pearl" | "cyan" => 504,
+        "rainbow" | "effervescent" => 506,
+        _ => 1,
+    }
+}
+
+fn fallback_rarity_color_for_band(rarity_name: &str) -> [f32; 3] {
     let norm = rarity_name.trim().strip_prefix("RARITY_").unwrap_or(rarity_name.trim());
     match norm.to_ascii_lowercase().as_str() {
         "uncommon" | "green" => [0.22, 0.85, 0.28],
@@ -503,6 +1188,74 @@ pub fn rarity_color_for_band(rarity_name: &str) -> [f32; 3] {
         "pearlescent" | "pearl" | "cyan" => [0.22, 0.90, 0.95],
         _ => [0.92, 0.92, 0.92], // Common white (UNVERIFIED host palette)
     }
+}
+
+/// Resolves normalized sRGB display colour (`[r, g, b]` in `0.0..=1.0`) for `rarity_name`, preferring explicit
+/// runtime-extracted `CookedGlobalsData::rarity_srgb_f32_for_band` when present and falling back to the `UNVERIFIED`
+/// host stand-in sRGB palette when absent or unmatched (matches UI/card/gear sRGB callers with zero double-gamma).
+pub fn rarity_color_for_band_with(globals: Option<&CookedGlobalsData>, rarity_name: &str) -> [f32; 3] {
+    if let Some(cooked) = globals
+        && let Some(rgb) = cooked.rarity_srgb_f32_for_band(rarity_name)
+    {
+        return rgb;
+    }
+    fallback_rarity_color_for_band(rarity_name)
+}
+
+/// Resolves linear RGB colour for `rarity_name` (for HDR 3D VFX such as loot beams), preferring explicit
+/// runtime-extracted `CookedGlobalsData::rarity_color_for_band` when present and falling back to the `UNVERIFIED`
+/// host stand-in palette when absent or unmatched.
+pub fn rarity_linear_color_for_band_with(globals: Option<&CookedGlobalsData>, rarity_name: &str) -> [f32; 3] {
+    if let Some(cooked) = globals
+        && let Some(rgb) = cooked.rarity_color_for_band(rarity_name)
+    {
+        return rgb;
+    }
+    fallback_rarity_color_for_band(rarity_name)
+}
+
+/// Normalized sRGB display colour (`[r, g, b]` in `0.0..=1.0`) for a rarity tier: uses runtime-loaded
+/// `GD_Globals.General.Globals.RarityLevelColors` whenever [`install_cooked_globals`] has been called, falling back
+/// to the **UNVERIFIED** host stand-in palette only when no cooked globals are installed.
+pub fn rarity_color_for_band(rarity_name: &str) -> [f32; 3] {
+    let installed = installed_cooked_globals();
+    rarity_color_for_band_with(installed.as_deref(), rarity_name)
+}
+
+/// Evaluates the level-difference combat damage multiplier against an explicit [`CookedGlobalsData`] table, clamped
+/// safely to [`LEVEL_DIFF_DAMAGE_MIN_MULT`]..=[`LEVEL_DIFF_DAMAGE_MAX_MULT`] (`0.01..=10.0`; returns `1.0` if the
+/// relevant table is empty or returns a non-finite value; Lane PERF-2, **UNVERIFIED** host clamp).
+pub fn level_difference_damage_multiplier_with(
+    globals: &CookedGlobalsData,
+    attacker_level: u32,
+    target_level: u32,
+    attacker_is_player: bool,
+) -> f32 {
+    let attacker = i32::try_from(attacker_level.max(1)).unwrap_or(i32::MAX);
+    let target = i32::try_from(target_level.max(1)).unwrap_or(i32::MAX);
+    let raw = if attacker_is_player {
+        globals.player_damage_scale(attacker, target)
+    } else {
+        globals.ai_damage_scale(attacker, target)
+    };
+    match raw {
+        Some(v) if v.is_finite() && v > 0.0 => v.clamp(LEVEL_DIFF_DAMAGE_MIN_MULT, LEVEL_DIFF_DAMAGE_MAX_MULT),
+        _ => 1.0,
+    }
+}
+
+/// Evaluates the level-difference combat damage multiplier from runtime-installed [`CookedGlobalsData`], returning
+/// `1.0` when cooked globals are not installed (preserving offline synthetic tests & `--slice-gate` determinism;
+/// Lane PERF-2, **UNVERIFIED**).
+pub fn level_difference_damage_multiplier(
+    attacker_level: u32,
+    target_level: u32,
+    attacker_is_player: bool,
+) -> f32 {
+    let Some(globals) = installed_cooked_globals() else {
+        return 1.0;
+    };
+    level_difference_damage_multiplier_with(&globals, attacker_level, target_level, attacker_is_player)
 }
 
 // ---------------------------------------------------------------------------------------------------------------
