@@ -1903,6 +1903,11 @@ struct PreparedWindowedPlayMap {
     scene: Scene,
     library: MaterialLibrary,
     lighting: Lighting,
+    day_night_runtime: Option<(
+        Box<ow_host::lighting::SceneLights>,
+        ow_host::daynight::DayNightCycle,
+        f32,
+    )>,
     post_process: Option<ow_host::lighting::PostProcessSettings>,
     post_process_lut: Option<ow_assets::texture::TextureAsset>,
     baked: SceneLighting,
@@ -1938,6 +1943,8 @@ struct PreparedWindowedPlayMap {
     story_cast_handle: Option<ow_host::story_actors::StoryCastLoadHandle>,
     story_portals: ow_host::fast_travel_station::LevelTravelPortalSet,
     cooked_ch1_anchors: Option<ow_host::early_campaign::CookedChapter1Anchors>,
+    cooked_ch2_anchors: Option<ow_host::early_campaign::CookedChapter2Anchors>,
+    cooked_ch3_anchors: Option<ow_host::early_campaign::CookedChapter3Anchors>,
     scripted: bool,
 }
 
@@ -2695,6 +2702,28 @@ fn prepare_windowed_play_map(
         );
     }
 
+    // Load & install real cooked `Startup.upk` `GlobalsDefinition` once per process before rolling
+    // loadouts or spawning encounters (rarity colors & level-difference combat scaling; lanes
+    // PERF-2 / PERF-WIRE, AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED live).
+    if ow_host::loadout::installed_cooked_globals().is_none() {
+        let globals_started = Instant::now();
+        match ow_host::loadout::load_cooked_globals_data(&install.cooked) {
+            Ok(data) => {
+                let installed = ow_host::loadout::install_cooked_globals(data);
+                println!(
+                    "globals (PERF-2): Startup.upk loaded in {} ms ({} rarity colors, {} player dmg, {} ai dmg)",
+                    millis(globals_started.elapsed()),
+                    installed.rarity_colors.len(),
+                    installed.player_damage_by_level_diff.len(),
+                    installed.ai_damage_by_level_diff.len(),
+                );
+            }
+            Err(e) => {
+                println!("globals (PERF-2): Startup.upk fallback ({e})");
+            }
+        }
+    }
+
     // For windowed gameplay (`!fast_menu_mode`), launch independent startup workers concurrently with the scene load
     // (lane PERF-FAST-LOAD-RAM, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
     let use_parallel_startup = !fast_menu_mode;
@@ -3252,7 +3281,7 @@ fn prepare_windowed_play_map(
     let excluded_levels = sanctuary::landed_excluded_levels(&map);
     let read_started = Instant::now();
     let mut library = MaterialLibrary::read(&mut defs, &mut space, &scene);
-    let lights = SceneLights::read(&mut defs, &mut space, &scene);
+    let mut lights = SceneLights::read(&mut defs, &mut space, &scene);
     let lighting = Lighting::from_scene(&lights);
     let post_process = lights.post_process.clone();
     let post_process_lut = match post_process.as_ref() {
@@ -3285,7 +3314,25 @@ fn prepare_windowed_play_map(
         &excluded_levels,
     );
     let bsp_materials = library.prepare_bsp_materials(&mut defs, &mut space, &scene, &bsp.batches);
-    let dynamic_lights = lights.dynamic_lights;
+    let dynamic_lights = std::mem::take(&mut lights.dynamic_lights);
+    let day_night_runtime = if let Some(cycle) = lights.day_night.take() {
+        let start_t = cycle.initial_time_for_map(&map);
+        let live_enabled = !is_menu_map && ow_host::daynight::should_apply_initial_on_load(&map);
+        println!(
+            "day/night (PERF-1): decoded {} Matinee tracks (duration {}s, start {}s, live={})",
+            cycle.track_count(),
+            ow_core::fmt::fmt_f(f64::from(cycle.sanitized_duration()), 1),
+            ow_core::fmt::fmt_f(f64::from(start_t), 2),
+            live_enabled,
+        );
+        if live_enabled {
+            Some((Box::new(lights), cycle, start_t))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     println!(
         "materials and lights read in {} ms: {} materials, {} dynamic lights; exposure {}; {} components with baked lighting",
         millis(read_started.elapsed()),
@@ -4063,6 +4110,35 @@ fn prepare_windowed_play_map(
     } else {
         None
     };
+    let cooked_ch2_anchors = if !is_menu_map
+        && matches!(map_stem_lower, "southernshelf_p" | "southernshelf" | "liarsberg")
+    {
+        let anchors = ow_host::early_campaign::discover_cooked_chapter2_anchors(&scene);
+        println!(
+            "chapter2 anchors: hammerlock={}, boom_bewm={}, captain_flynt={}, liars_berg_switch={}",
+            anchors.hammerlock.is_some(),
+            anchors.boom_bewm_arena.is_some(),
+            anchors.captain_flynt_arena.is_some(),
+            anchors.liars_berg_switch.is_some(),
+        );
+        Some(anchors)
+    } else {
+        None
+    };
+    let cooked_ch3_anchors = if !is_menu_map
+        && matches!(map_stem_lower, "ice_p" | "ice" | "threehornsdivide")
+    {
+        let anchors = ow_host::early_campaign::discover_cooked_chapter3_anchors(&scene);
+        println!(
+            "chapter3 anchors: catch_a_ride={}, reiss_camp={}, sanctuary_gate={}",
+            anchors.catch_a_ride_terminal.is_some(),
+            anchors.reiss_camp.is_some(),
+            anchors.sanctuary_gate.is_some(),
+        );
+        Some(anchors)
+    } else {
+        None
+    };
 
     // Move warm `PackageStore` handles (`Arc<Package>` refs) across the thread boundary while
     // dropping `!Send` `DefStore` instances right here on the loader thread.
@@ -4098,6 +4174,7 @@ fn prepare_windowed_play_map(
         scene,
         library,
         lighting,
+        day_night_runtime,
         post_process,
         post_process_lut,
         baked,
@@ -4130,6 +4207,8 @@ fn prepare_windowed_play_map(
         story_cast_handle,
         story_portals,
         cooked_ch1_anchors,
+        cooked_ch2_anchors,
+        cooked_ch3_anchors,
         scripted,
     }))
 }
@@ -4175,6 +4254,7 @@ fn assemble_windowed_play_session(
         scene,
         library,
         lighting,
+        day_night_runtime,
         post_process,
         post_process_lut,
         baked,
@@ -4207,6 +4287,8 @@ fn assemble_windowed_play_session(
         story_cast_handle,
         story_portals,
         cooked_ch1_anchors,
+        cooked_ch2_anchors,
+        cooked_ch3_anchors,
         scripted,
     } = *prepared;
 
@@ -4277,6 +4359,9 @@ fn assemble_windowed_play_session(
     .with_map_name(map.clone())
     .with_cooked(Some(install.cooked.clone()))
     .with_inventory_prewarm(!fast_menu_mode);
+    if let Some((base_lights, cycle, start_t)) = day_night_runtime {
+        drawer = drawer.with_day_night(*base_lights, cycle, start_t);
+    }
     if let Some(loadout) = play_loadout.as_ref() {
         drawer = drawer.with_prewarm_loadout_slots(loadout.slots.clone());
     }
@@ -4775,6 +4860,12 @@ fn assemble_windowed_play_session(
     }
     if let Some(anchors) = cooked_ch1_anchors {
         sim = sim.with_cooked_chapter1_anchors(anchors);
+    }
+    if let Some(anchors) = cooked_ch2_anchors {
+        sim = sim.with_cooked_chapter2_anchors(anchors);
+    }
+    if let Some(anchors) = cooked_ch3_anchors {
+        sim = sim.with_cooked_chapter3_anchors(anchors);
     }
     if starter_pistol_slot.is_some() {
         sim = sim.with_starter_pistol_slot(starter_pistol_slot);

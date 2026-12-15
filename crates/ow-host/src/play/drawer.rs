@@ -232,9 +232,21 @@ pub(super) fn format_perf_log_line(
 }
 
 /// H2's scene renderer seen from the snapshot's view.
+/// Live presentation-only Pandora Day/Night Matinee runtime stepped inside [`PlayDrawer::encode`]
+/// (never mutates `PlayWorld` simulation so `--walk` and `--slice-gate` stay bit-identical;
+/// lane PERF-WIRE, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** live progression).
+pub(super) struct DayNightRuntime {
+    pub(super) base_lights: Box<crate::lighting::SceneLights>,
+    pub(super) cycle: crate::daynight::DayNightCycle,
+    pub(super) elapsed_sec: f32,
+    pub(super) time_scale: f32,
+}
+
 pub struct PlayDrawer {
     pub(super) plan: Option<DrawPlan>,
     pub(super) lighting: Lighting,
+    /// Optional live Pandora Day/Night Matinee progression state (presentation-only; **UNVERIFIED**).
+    pub(super) day_night: Option<DayNightRuntime>,
     pub(super) post_process: Option<PostProcessSettings>,
     pub(super) post_process_lut: Option<ow_assets::texture::TextureAsset>,
     pub(super) dynamic_lights: Vec<DynamicLight>,
@@ -500,6 +512,7 @@ impl PlayDrawer {
         PlayDrawer {
             plan: Some(plan),
             lighting,
+            day_night: None,
             post_process: None,
             post_process_lut: None,
             dynamic_lights: Vec::new(),
@@ -721,6 +734,60 @@ impl PlayDrawer {
         self.post_process = settings;
         self.post_process_lut = lut;
         self
+    }
+
+    /// Attaches a decoded cooked Pandora [`crate::daynight::DayNightCycle`] for smooth real-time
+    /// presentation-only lighting and fog progression inside [`Drawer::encode`] (never mutates
+    /// `PlayWorld` simulation; lane PERF-WIRE, AI-assisted (Antigravity / Gemini 4 Neon);
+    /// **UNVERIFIED** live pacing).
+    pub fn with_day_night(
+        mut self,
+        base_lights: crate::lighting::SceneLights,
+        cycle: crate::daynight::DayNightCycle,
+        initial_time_sec: f32,
+    ) -> PlayDrawer {
+        let dur = cycle.sanitized_duration();
+        if dur > 0.0 && cycle.track_count() > 0 {
+            let start = if initial_time_sec.is_finite() {
+                let pos = initial_time_sec.rem_euclid(dur);
+                if pos == 0.0 { 0.0 } else { pos }
+            } else {
+                0.0
+            };
+            let time_scale = dur / crate::daynight::DEFAULT_PANDORA_DAY_REAL_SECONDS;
+            self.day_night = Some(DayNightRuntime {
+                base_lights: Box::new(base_lights),
+                cycle,
+                elapsed_sec: start,
+                time_scale,
+            });
+        }
+        self
+    }
+
+    /// Advances the presentation-only Pandora Day/Night Matinee clock by `dt_sec` (clamped to
+    /// `0.25 s` per frame to avoid tab-switch jumps) and updates `self.lighting` + `SceneRenderer`
+    /// with zero heap allocations. Returns `true` when lighting was updated.
+    pub(super) fn advance_day_night(&mut self, dt_sec: f32) -> bool {
+        let Some(dn) = self.day_night.as_mut() else {
+            return false;
+        };
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return false;
+        }
+        let dur = dn.cycle.sanitized_duration();
+        if dur <= 0.0 {
+            return false;
+        }
+        let next_t = (dn.elapsed_sec + dt_sec.min(0.25) * dn.time_scale).rem_euclid(dur);
+        dn.elapsed_sec = if next_t == 0.0 { 0.0 } else { next_t };
+        let sample = dn.cycle.sample_at(dn.elapsed_sec);
+        let next_lighting = self.lighting.with_daynight_sample(&dn.base_lights, &sample);
+        self.lighting = next_lighting;
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.set_lighting(next_lighting);
+        }
+        true
     }
 
     /// Uploads dynamic point and spot lights into the scene renderer (lane V4).
@@ -3289,6 +3356,9 @@ impl Drawer for PlayDrawer {
             .map_or(self.fov_deg, |f| f64::from(f).clamp(MIN_RENDER_FOV_DEG, MAX_FOV_DEG));
         let vp = view_projection_fov_render(&view, size.0, size.1, NEAR, active_fov_deg)
             .ok_or("the view's matrices are not finite")?;
+        // Advance presentation-only Pandora Day/Night Matinee lighting (zero heap allocation,
+        // outside PlayWorld simulation so --walk and --slice-gate stay bit-identical; PERF-WIRE).
+        self.advance_day_night(dt.as_secs_f32());
         let renderer = self.renderer.as_mut().ok_or("the scene is not attached")?;
         if !self.pending_door_updates.is_empty() {
             for u in self.pending_door_updates.drain(..) {
@@ -4340,6 +4410,91 @@ mod tests {
         layer.set_integrated_gpu(is_integrated_or_cpu_device(wgpu::DeviceType::DiscreteGpu));
         assert!(!layer.is_integrated_gpu());
         assert_eq!(layer.ui_render_size((1280, 720)), (2560, 1440));
+    }
+
+    #[test]
+    fn day_night_runtime_advances_lighting_smoothly_without_panicking_on_bad_dt() {
+        use crate::daynight::{ColorCurve, ColorKeyframe, DayNightCycle, FloatCurve, FloatKeyframe};
+        use crate::lighting::{SceneLights, Sun};
+        use ow_core::units::Rotator;
+
+        let base_lights = SceneLights {
+            sun: Some(Sun {
+                path: "TheWorld.PersistentLevel.DominantDirectionalLight_0".to_string(),
+                level: "Synthetic_Light".to_string(),
+                rotation: Rotator { pitch: -8000, yaw: 0, roll: 0 },
+                color: [1.0, 1.0, 1.0],
+                brightness: 1.0,
+                tags_at: 0,
+                light_guid: None,
+            }),
+            ..SceneLights::default()
+        };
+        let cycle = DayNightCycle {
+            duration: 60.0,
+            sun_color: Some(ColorCurve {
+                points: vec![
+                    ColorKeyframe { time: 0.0, rgb: [0.2, 0.4, 0.8] },
+                    ColorKeyframe { time: 30.0, rgb: [1.0, 0.9, 0.7] },
+                    ColorKeyframe { time: 60.0, rgb: [0.2, 0.4, 0.8] },
+                ],
+            }),
+            sun_brightness: Some(FloatCurve {
+                points: vec![
+                    FloatKeyframe { time: 0.0, value: 0.5 },
+                    FloatKeyframe { time: 30.0, value: 2.0 },
+                    FloatKeyframe { time: 60.0, value: 0.5 },
+                ],
+            }),
+            sky_upper_color: None,
+            sky_upper_brightness: None,
+            sky_lower_color: None,
+            sky_lower_brightness: None,
+            fog_color: None,
+            fog_density: None,
+            fog_brightness: None,
+            fog_start: None,
+            fog_height: None,
+            sky_time_of_day: None,
+        };
+        let initial_lighting = Lighting::from_scene(&base_lights);
+        let plan = DrawPlan {
+            meshes: Vec::new(),
+            slots: Vec::new(),
+            lightings: Vec::new(),
+            batches: Vec::new(),
+            dynamic_placements: DetMap::new(),
+            stats: crate::draw::PlanStats::default(),
+        };
+        let dummy_tex: TextureSource = Box::new(|_| Err("unused".to_string()));
+        let mut drawer = PlayDrawer::new(
+            plan,
+            initial_lighting,
+            dummy_tex,
+            None,
+            None,
+            None,
+            Rc::new(RefCell::new(PlayDrawReport::default())),
+        )
+        .with_day_night(base_lights, cycle, 0.0);
+
+        // Non-finite, zero, and negative dt must be ignored safely.
+        assert!(!drawer.advance_day_night(f32::NAN));
+        assert!(!drawer.advance_day_night(f32::INFINITY));
+        assert!(!drawer.advance_day_night(0.0));
+        assert!(!drawer.advance_day_night(-1.0));
+
+        // Positive dt advances the cycle smoothly from cool blue toward warm sunlight.
+        assert!(drawer.advance_day_night(0.25));
+        let after_step1 = drawer.lighting.sun;
+        for _ in 0..240 {
+            assert!(drawer.advance_day_night(0.25));
+        }
+        let after_many = drawer.lighting.sun;
+        assert!(
+            after_many[0] > after_step1[0] && after_many.iter().all(|c| c.is_finite()),
+            "expected sun red channel to warm across synthetic Day/Night advance: {after_step1:?} -> {after_many:?}"
+        );
     }
 }
 
