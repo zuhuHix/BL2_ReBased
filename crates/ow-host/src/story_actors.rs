@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 
 use ow_assets::animation::BoundClip;
-use ow_assets::skeletal::SkeletalMesh;
+use ow_assets::skeletal::{Influence, SkinSection, SkinVertex, SkeletalMesh};
 use ow_assets::story_cast::{
     LoadedStoryActorAsset, StoryActorArchetype, StoryAnimRole, align_root_track_to_bind_convention,
     load_story_cast_for_map,
@@ -65,6 +65,174 @@ pub const STORY_ACTOR_SPECULAR_INTENSITY: f32 = 0.25;
 
 /// Stylized Blinn-Phong specular power for world story actors (**UNVERIFIED** host shading).
 pub const STORY_ACTOR_SPECULAR_POWER: f32 = 16.0;
+
+/// HDR linear cyan emissive glow for Claptrap's eye lens (`Mati_ClapTrapLensScripted` / lens slot;
+/// **UNVERIFIED** host visual approximation matching live `Borderlands2.exe` `Glacial_P`).
+pub const CLAPTRAP_EYE_EMISSIVE: [f32; 3] = [0.30, 2.20, 2.40];
+
+/// HDR linear cyan-mint emissive glow for Claptrap's antenna tip beacon
+/// (**UNVERIFIED** host visual approximation matching live `Borderlands2.exe` `Glacial_P`).
+pub const CLAPTRAP_ANTENNA_EMISSIVE: [f32; 3] = [0.28, 2.40, 2.55];
+
+/// Synthetic material name appended when Claptrap's cooked mesh has an antenna bone without a
+/// dedicated antenna-beacon material slot (**UNVERIFIED** host presentation).
+const CLAPTRAP_ANTENNA_BEACON_MAT: &str = "Claptrap_AntennaBeacon_Emissive";
+
+/// Classifies a Claptrap material slot name into its HDR linear RGB emissive glow, if any:
+/// eye lens (`Mati_ClapTrapLensScripted`, `Mati_ClapTrapLensTeal`, `Master_HyperionEye`, `*lens*`,
+/// `*eye*`) returns [`CLAPTRAP_EYE_EMISSIVE`], and antenna tip / beacon slots (`*antenna*`,
+/// `*beacon*`, `*bulb*`, `*glow*`, `*light*`, `*lamp*`) return [`CLAPTRAP_ANTENNA_EMISSIVE`]
+/// (**UNVERIFIED** host visual approximation).
+pub fn claptrap_material_emissive(material_name: &str) -> Option<[f32; 3]> {
+    let lower = material_name.to_ascii_lowercase();
+    if lower.contains("lens") || lower.contains("eye") {
+        return Some(CLAPTRAP_EYE_EMISSIVE);
+    }
+    if lower.contains("antenna")
+        || lower.contains("beacon")
+        || lower.contains("bulb")
+        || lower.contains("glow")
+        || lower.contains("light")
+        || lower.contains("lamp")
+    {
+        return Some(CLAPTRAP_ANTENNA_EMISSIVE);
+    }
+    None
+}
+
+/// Appends a compact 6-vertex, 8-triangle glowing cyan-mint HDR beacon octahedron to Claptrap's
+/// antenna tip bone when his mesh does not already carry a dedicated antenna/beacon material slot
+/// (**UNVERIFIED** host visual approximation).
+fn append_claptrap_antenna_beacon(mesh: &mut SkeletalMesh) -> bool {
+    let has_antenna_mat = mesh.materials.iter().any(|m| {
+        let l = m.to_ascii_lowercase();
+        l.contains("antenna") || l.contains("beacon") || l.contains("bulb") || l.contains("glow")
+    });
+    if has_antenna_mat {
+        return false;
+    }
+    // Locate the deepest / highest-Z antenna tip bone.
+    let mut best_bone: Option<(usize, usize)> = None;
+    for (idx, bone) in mesh.bones.iter().enumerate() {
+        if !bone.name.to_ascii_lowercase().contains("antenna") {
+            continue;
+        }
+        let mut depth = 0usize;
+        let mut cur = bone.parent;
+        let mut guard = 0usize;
+        while let Some(p) = cur {
+            depth += 1;
+            guard += 1;
+            if guard > mesh.bones.len() {
+                break;
+            }
+            cur = mesh.bones.get(p).and_then(|b| b.parent);
+        }
+        if best_bone.is_none_or(|(_, best_d)| depth >= best_d) {
+            best_bone = Some((idx, depth));
+        }
+    }
+    let Some((tip_bone, _)) = best_bone else {
+        return false;
+    };
+
+    // Find the antenna tip vertex in bind space (highest-Z vertex influenced by `tip_bone`, falling
+    // back to the antenna bone's bind-pose origin).
+    let mut tip_pos: Option<[f32; 3]> = None;
+    for v in &mesh.vertices {
+        if v.influences
+            .iter()
+            .any(|inf| inf.bone == tip_bone && inf.weight > 0.25)
+            && v.position.iter().all(|c| c.is_finite())
+            && tip_pos.is_none_or(|cur| v.position[2] > cur[2])
+        {
+            tip_pos = Some(v.position);
+        }
+    }
+    let tip_pos = tip_pos.or_else(|| {
+        let skel = Skeleton::new(mesh).ok()?;
+        let pose = skel.bind_pose();
+        let mats = skin_matrices(&skel, &pose);
+        // Bind-pose origin of `tip_bone`: walk parent chain translations via Skeleton::world_pose.
+        let _ = mats;
+        let mut pos = [0.0f64; 3];
+        let mut chain = Vec::new();
+        let mut cur = Some(tip_bone);
+        let mut guard = 0usize;
+        while let Some(b) = cur {
+            chain.push(b);
+            guard += 1;
+            if guard > mesh.bones.len() {
+                break;
+            }
+            cur = mesh.bones.get(b).and_then(|bn| bn.parent);
+        }
+        for &b in chain.iter().rev() {
+            let t = mesh.bones[b].bind.translation;
+            if t.iter().all(|c| c.is_finite()) {
+                pos[0] += f64::from(t[0]);
+                pos[1] += f64::from(t[1]);
+                pos[2] += f64::from(t[2]);
+            }
+        }
+        Some([pos[0] as f32, pos[1] as f32, pos[2] as f32])
+    });
+    let Some(center_raw) = tip_pos else {
+        return false;
+    };
+    let center = [center_raw[0], center_raw[1], center_raw[2] + 1.5];
+    let r = 3.2f32;
+    let offsets: [[f32; 3]; 6] = [
+        [0.0, 0.0, r],
+        [0.0, 0.0, -r],
+        [r, 0.0, 0.0],
+        [-r, 0.0, 0.0],
+        [0.0, r, 0.0],
+        [0.0, -r, 0.0],
+    ];
+    let base_vert = match u32::try_from(mesh.vertices.len()) {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let base_point = mesh.point_count.max(
+        mesh.vertices
+            .iter()
+            .map(|v| v.point.saturating_add(1))
+            .max()
+            .unwrap_or(0),
+    );
+    let mat_slot = mesh.materials.len();
+    mesh.materials.push(CLAPTRAP_ANTENNA_BEACON_MAT.to_owned());
+    let first_index = mesh.indices.len();
+    for (k, off) in offsets.iter().enumerate() {
+        let pos = [center[0] + off[0], center[1] + off[1], center[2] + off[2]];
+        mesh.vertices.push(SkinVertex::new(
+            pos,
+            [0.5, 0.5],
+            base_point + k,
+            vec![Influence::new(tip_bone, 1.0)],
+        ));
+    }
+    mesh.point_count = base_point + offsets.len();
+    let tris: [[u32; 3]; 8] = [
+        [0, 2, 4],
+        [0, 4, 3],
+        [0, 3, 5],
+        [0, 5, 2],
+        [1, 4, 2],
+        [1, 3, 4],
+        [1, 5, 3],
+        [1, 2, 5],
+    ];
+    for t in tris {
+        mesh.indices.push(base_vert + t[0]);
+        mesh.indices.push(base_vert + t[1]);
+        mesh.indices.push(base_vert + t[2]);
+    }
+    mesh.sections
+        .push(SkinSection::new(mat_slot, first_index, tris.len()));
+    true
+}
 
 const GLACIAL_ARCHETYPES: &[StoryActorArchetype] = &[
     StoryActorArchetype::Claptrap,
@@ -540,6 +708,7 @@ fn apply_emissive_tint_to_lighting(lighting: &Lighting, tint: [f32; 3]) -> Light
 
 /// CPU template built once per loaded [`StoryActorArchetype`] after dropping raw full-res RGBA bytes.
 struct StoryActorTemplate {
+    archetype: StoryActorArchetype,
     mesh: SkeletalMesh,
     normals: Vec<[f32; 3]>,
     skeleton: Skeleton,
@@ -557,7 +726,7 @@ struct StoryActorTemplate {
 impl StoryActorTemplate {
     fn from_parts(
         archetype: StoryActorArchetype,
-        mesh: SkeletalMesh,
+        mut mesh: SkeletalMesh,
         diffuse_rgba: Option<(u32, u32, Vec<u8>)>,
         material_diffuses_rgba: Vec<Option<(u32, u32, Vec<u8>)>>,
         mut clips: DetMap<StoryAnimRole, BoundClip>,
@@ -565,6 +734,9 @@ impl StoryActorTemplate {
     ) -> Option<Self> {
         if mesh.vertices.is_empty() || mesh.bones.is_empty() || mesh.bones.len() > MAX_BONES {
             return None;
+        }
+        if archetype == StoryActorArchetype::Claptrap {
+            let _ = append_claptrap_antenna_beacon(&mut mesh);
         }
         // Align any inverted non-identity root-bone clip track (e.g. Claptrap's Bone_ROOT)
         // with the skeleton's bind-pose conjugation convention (idempotent; **UNVERIFIED**).
@@ -636,6 +808,7 @@ impl StoryActorTemplate {
             1.0
         };
         Some(Self {
+            archetype,
             mesh,
             normals,
             skeleton,
@@ -664,6 +837,35 @@ impl StoryActorTemplate {
         let count = self.material_slot_count();
         (0..count)
             .map(|i| {
+                let mat_name = self.mesh.materials.get(i).map(String::as_str).unwrap_or("");
+                let claptrap_emissive = if self.archetype == StoryActorArchetype::Claptrap {
+                    claptrap_material_emissive(mat_name)
+                } else {
+                    None
+                };
+                if let Some(emissive_color) = claptrap_emissive {
+                    let is_beacon = mat_name.to_ascii_lowercase().contains("antenna")
+                        || mat_name.to_ascii_lowercase().contains("beacon");
+                    let slot_diffuse = self.material_diffuses.get(i).and_then(|t| t.clone());
+                    let fallback = if is_beacon {
+                        [0.22, 0.95, 1.0]
+                    } else {
+                        [0.15, 0.85, 0.95]
+                    };
+                    return SkinnedMaterialSpec {
+                        base: SkinnedMaterialInput {
+                            emissive_color,
+                            color_fallback: fallback,
+                            ..SkinnedMaterialInput::default()
+                        },
+                        gpu_diffuse: slot_diffuse,
+                        ink_strength: if is_beacon { 0.0 } else { 0.12 },
+                        rim_strength: if is_beacon { 0.0 } else { STORY_ACTOR_RIM_STRENGTH },
+                        specular_intensity: if is_beacon { 0.0 } else { 0.45 },
+                        specular_power: 32.0,
+                        ..SkinnedMaterialSpec::default()
+                    };
+                }
                 let slot_diffuse = self
                     .material_diffuses
                     .get(i)
@@ -2126,5 +2328,80 @@ mod tests {
             span_y > span_x,
             "upright Claptrap silhouette must be taller than wide, got {span_x}x{span_y}"
         );
+    }
+
+    #[test]
+    fn claptrap_eye_lens_and_antenna_beacon_get_hdr_cyan_emissive() {
+        assert_eq!(
+            claptrap_material_emissive("Char_ClapTrap.Materials.Mati_ClapTrapLensScripted"),
+            Some(CLAPTRAP_EYE_EMISSIVE)
+        );
+        assert_eq!(
+            claptrap_material_emissive("Char_ClapTrap.Materials.Mati_ClapTrapLensTeal"),
+            Some(CLAPTRAP_EYE_EMISSIVE)
+        );
+        assert_eq!(
+            claptrap_material_emissive("Claptrap_AntennaBeacon_Emissive"),
+            Some(CLAPTRAP_ANTENNA_EMISSIVE)
+        );
+        assert_eq!(
+            claptrap_material_emissive("Char_ClapTrap.Materials.Mati_ClapTrapBody"),
+            None
+        );
+
+        // Synthetic 2-bone Claptrap mesh with Body + LensScripted slots and an Antenna_Tip bone.
+        let mesh = SkeletalMesh::new(
+            vec![
+                Bone::new("Bone_Root", None, BoneTransform::IDENTITY),
+                Bone::new(
+                    "Bone_Antenna_Tip",
+                    Some(0),
+                    BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 95.0]),
+                ),
+            ],
+            vec![
+                SkinVertex::new([-15.0, 0.0, 0.0], [0.0, 0.0], 0, vec![Influence::new(0, 1.0)]),
+                SkinVertex::new([15.0, 0.0, 0.0], [1.0, 0.0], 1, vec![Influence::new(0, 1.0)]),
+                SkinVertex::new([0.0, 0.0, 60.0], [0.5, 1.0], 2, vec![Influence::new(0, 1.0)]),
+                SkinVertex::new([-4.0, 10.0, 40.0], [0.0, 0.0], 3, vec![Influence::new(0, 1.0)]),
+                SkinVertex::new([4.0, 10.0, 40.0], [1.0, 0.0], 4, vec![Influence::new(0, 1.0)]),
+                SkinVertex::new([0.0, 10.0, 48.0], [0.5, 1.0], 5, vec![Influence::new(0, 1.0)]),
+            ],
+            vec![0, 1, 2, 3, 4, 5],
+            vec![SkinSection::new(0, 0, 1), SkinSection::new(1, 3, 1)],
+            vec![
+                "Char_ClapTrap.Materials.Mati_ClapTrapBody".into(),
+                "Char_ClapTrap.Materials.Mati_ClapTrapLensScripted".into(),
+            ],
+        );
+        assert_eq!(mesh.sections.len(), 2);
+
+        let body_rgba = vec![240u8, 190, 30, 255, 240, 190, 30, 255, 240, 190, 30, 255, 240, 190, 30, 255];
+        let tpl = StoryActorTemplate::from_parts(
+            StoryActorArchetype::Claptrap,
+            mesh,
+            Some((2, 2, body_rgba.clone())),
+            vec![Some((2, 2, body_rgba)), None],
+            DetMap::new(),
+            0.0,
+        )
+        .expect("Claptrap template builds cleanly");
+
+        // Antenna beacon section was appended automatically onto slot 2.
+        assert_eq!(tpl.mesh.materials.len(), 3);
+        assert_eq!(tpl.mesh.sections.len(), 3);
+        assert_eq!(tpl.mesh.materials[2], CLAPTRAP_ANTENNA_BEACON_MAT);
+
+        let specs = tpl.material_specs();
+        assert_eq!(specs.len(), 3);
+        // Slot 0: body (no emissive, keeps yellow body diffuse).
+        assert_eq!(specs[0].base.emissive_color, [0.0, 0.0, 0.0]);
+        assert!(specs[0].gpu_diffuse.is_some());
+        // Slot 1: eye lens (HDR cyan emissive, does NOT inherit yellow body diffuse).
+        assert_eq!(specs[1].base.emissive_color, CLAPTRAP_EYE_EMISSIVE);
+        assert!(specs[1].gpu_diffuse.is_none());
+        // Slot 2: antenna beacon (HDR cyan-mint emissive, zero comic ink so bloom glows cleanly).
+        assert_eq!(specs[2].base.emissive_color, CLAPTRAP_ANTENNA_EMISSIVE);
+        assert_eq!(specs[2].ink_strength, 0.0);
     }
 }
