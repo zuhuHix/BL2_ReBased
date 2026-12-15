@@ -2916,3 +2916,106 @@ fn fog_from_scene_sanitizes_non_finite_and_extreme_height_fog_inputs() {
     }
 }
 
+#[test]
+fn lighting_with_daynight_sample_matches_apply_and_preserves_kismet_fog_and_rim() {
+    use crate::daynight::{DayNightSample, apply_daynight_sample};
+    use crate::lighting::{HeightFog, PostProcessSettings, SceneLights, SkyLight, Sun};
+
+    let mut lights = SceneLights::default();
+    lights.sun = Some(Sun {
+        path: "TheWorld.PersistentLevel.DominantDirectionalLight_0".into(),
+        level: "SynthSnow_Light".into(),
+        rotation: Rotator::new(-8192, 4096, 0),
+        color: [1.0, 0.95, 0.90],
+        brightness: 3.0,
+        tags_at: 0,
+        light_guid: None,
+    });
+    lights.sky = Some(SkyLight {
+        path: "TheWorld.PersistentLevel.SkyLight_0.SkyLightComponent_0".into(),
+        level: "SynthSnow_Light".into(),
+        color: [0.25, 0.45, 0.75],
+        brightness: 1.2,
+        lower_color: [0.15, 0.25, 0.40],
+        lower_brightness: 0.2,
+    });
+    let persistent_fog = HeightFog {
+        path: "TheWorld.PersistentLevel.HeightFog_0.HeightFogComponent_0".into(),
+        level: "SynthSnow_P".into(),
+        height: 1_500.0,
+        color: [0.08, 0.26, 0.85],
+        brightness: 1.0,
+        density: 0.000_3,
+        start_distance: 0.0,
+        extinction_distance: 100_000.0,
+        is_exponential: false,
+        height_falloff: None,
+        max_opacity: None,
+        kismet_activated: true,
+    };
+    let light_fog = HeightFog {
+        path: "TheWorld.PersistentLevel.HeightFog_0.HeightFogComponent_0".into(),
+        level: "SynthSnow_Light".into(),
+        height: 9_000.0,
+        color: [0.55, 0.70, 0.95],
+        brightness: 2.0,
+        density: 2.0e-5,
+        start_distance: 4_000.0,
+        extinction_distance: 100_000.0,
+        is_exponential: false,
+        height_falloff: None,
+        max_opacity: None,
+        kismet_activated: false,
+    };
+    lights.height_fogs = vec![persistent_fog.clone(), light_fog];
+    lights.height_fog = Some(persistent_fog);
+    let mut pp = PostProcessSettings::default();
+    pp.rim_shader_color = Some([0.45, 0.60, 0.88]);
+    lights.post_process = Some(pp);
+
+    let base = Lighting::from_scene(&lights);
+    let sample = DayNightSample {
+        time_sec: 72.0,
+        normalized_time: 0.36,
+        sun_color: Some([0.075, 0.28, 0.88]),
+        sun_brightness: Some(2.3),
+        sky_upper_color: Some([0.005, 0.09, 0.48]),
+        sky_upper_brightness: Some(1.5),
+        sky_lower_color: Some([0.06, 0.20, 0.48]),
+        sky_lower_brightness: Some(0.2),
+        fog_color: Some([0.04, 0.29, 0.80]),
+        fog_density: Some(2.4e-5),
+        fog_brightness: Some(0.4),
+        fog_start: Some(6_750.0),
+        fog_height: Some(18_000.0),
+        sky_time_of_day: Some(128.0),
+    };
+
+    // Zero-allocation stack path must match apply_daynight_sample + Lighting::from_scene bit-for-bit.
+    let stepped = base.with_daynight_sample(&lights, &sample);
+    let mut mutated = lights.clone();
+    apply_daynight_sample(&mut mutated, &sample);
+    let reference = Lighting::from_scene(&mutated);
+    assert_eq!(stepped, reference);
+
+    // Primary Kismet fog stays unchanged; secondary *_Light fog updates cleanly; rim_color persists.
+    assert_eq!(stepped.fog.start, base.fog.start);
+    assert_eq!(stepped.fog.density, base.fog.density);
+    let sec = stepped.fog.secondary.expect("secondary streaming fog");
+    assert_eq!(sec.start, 6_750.0);
+    assert_eq!(sec.height, 18_000.0);
+    assert_eq!(stepped.rim_color(), Some([0.45, 0.60, 0.88]));
+
+    // Non-finite sample fields fall back safely without poisoning Lighting.
+    let bad_sample = DayNightSample {
+        sun_color: Some([f32::NAN, 0.5, 0.5]),
+        sun_brightness: Some(f32::INFINITY),
+        fog_density: Some(-1.0),
+        fog_start: Some(f32::NAN),
+        ..Default::default()
+    };
+    let safe = base.with_daynight_sample(&lights, &bad_sample);
+    assert_eq!(safe, base);
+}
+
+

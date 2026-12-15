@@ -1102,6 +1102,10 @@ pub struct SceneLights {
     pub post_process: Option<PostProcessSettings>,
     /// All decoded `PostProcessVolume` entries across the scene's levels (bounded and unbound).
     pub post_process_volumes: Vec<PostProcessSettings>,
+    /// Decoded cooked UE3 Day/Night Matinee cycle (`InterpData` -> `InterpGroup` -> `InterpTrack*`),
+    /// if present in the scene's lighting levels (live-confirmed on `Glacial_P`, 2026-12-15;
+    /// progression rate and non-Glacial initial times remain **UNVERIFIED**).
+    pub day_night: Option<crate::daynight::DayNightCycle>,
     pub lightmaps: LightmapCensus,
     /// What could not be read, one line each.
     pub errors: Vec<String>,
@@ -1397,6 +1401,15 @@ impl SceneLights {
         lights.height_fog = collected_fogs.first().cloned();
         lights.height_fogs = collected_fogs;
         lights.post_process = select_global_post_process(world_info_pp, &lights.post_process_volumes);
+        lights.day_night = crate::daynight::DayNightCycle::extract(defs, space, scene);
+        if crate::daynight::should_apply_initial_on_load(&scene.map)
+            && let Some(sample) = lights
+                .day_night
+                .as_ref()
+                .map(|c| c.sample_at(c.initial_time_for_map(&scene.map)))
+        {
+            crate::daynight::apply_daynight_sample(&mut lights, &sample);
+        }
         lights
     }
 }
@@ -2491,9 +2504,12 @@ fn is_light_level_source(source: &str) -> bool {
 /// 1. Highest-priority `b_unbound == true` `PostProcessVolume` (inheriting `WorldInfo`'s LUT if absent).
 /// 2. Otherwise, `WorldInfo.DefaultPostProcessSettings` when it carries explicit serialized settings
 ///    (`has_explicit_settings == true`, e.g. `Sanctuary_P:WorldInfo_2`).
-/// 3. Otherwise (empty `WorldInfo`, as in `Glacial_P`, `SouthernShelf_P`, `Ice_P`), the enabled base
-///    `PostProcessVolume` (preferring explicit settings, then a `*_Light` level volume with lowest
-///    `priority`, else lowest-priority enabled volume), inheriting any `WorldInfo` LUT if present.
+/// 3. Otherwise (empty `WorldInfo`, as in `Glacial_P`, `SouthernShelf_P`, `Ice_P`), the enabled
+///    `PostProcessVolume` preferring explicit settings, then **highest finite `priority`** (matching
+///    UE3 `PostProcessVolume.Priority` semantics, confirmed live in `Borderlands2.exe` on `Glacial_P`
+///    where `Glacial_P.PostProcessVolume_0` at `priority = 1.0` overrides `Glacial_Light.PostProcessVolume_0`
+///    at `priority = 0.0`), with `is_light_level_source` as a tie-breaker on equal priority, inheriting
+///    any `WorldInfo` LUT if present.
 pub fn select_global_post_process(
     world_info: Option<PostProcessSettings>,
     volumes: &[PostProcessSettings],
@@ -2542,35 +2558,34 @@ pub fn select_global_post_process(
         return world_info;
     }
 
-    // Empty or absent WorldInfo: choose the enabled base PostProcessVolume (preferring explicit
-    // settings, then `*_Light` lighting sublevels, then lowest finite priority).
+    // Empty or absent WorldInfo: choose the enabled PostProcessVolume preferring explicit
+    // settings, then highest finite priority (UE3 PostProcessVolume.Priority semantics),
+    // breaking equal-priority ties in favor of `*_Light` lighting sublevels.
     let mut best_base: Option<&PostProcessSettings> = None;
     for vol in volumes {
         let better = match best_base {
             None => true,
             Some(cur) => {
-                let vol_key = (
-                    vol.has_explicit_settings,
-                    is_light_level_source(&vol.source),
-                );
-                let cur_key = (
-                    cur.has_explicit_settings,
-                    is_light_level_source(&cur.source),
-                );
-                if vol_key != cur_key {
-                    vol_key > cur_key
+                if vol.has_explicit_settings != cur.has_explicit_settings {
+                    vol.has_explicit_settings && !cur.has_explicit_settings
                 } else {
                     let vp = if vol.priority.is_finite() {
-                        vol.priority
+                        vol.priority + 0.0
                     } else {
-                        f32::INFINITY
+                        f32::NEG_INFINITY
                     };
                     let cp = if cur.priority.is_finite() {
-                        cur.priority
+                        cur.priority + 0.0
                     } else {
-                        f32::INFINITY
+                        f32::NEG_INFINITY
                     };
-                    vp < cp
+                    match vp.total_cmp(&cp) {
+                        std::cmp::Ordering::Greater => true,
+                        std::cmp::Ordering::Less => false,
+                        std::cmp::Ordering::Equal => {
+                            is_light_level_source(&vol.source) && !is_light_level_source(&cur.source)
+                        }
+                    }
                 }
             }
         };
