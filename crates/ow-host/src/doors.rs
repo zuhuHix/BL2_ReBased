@@ -20,6 +20,7 @@ use ow_assets::movement::collide::{CollisionWorld, Shape};
 use ow_assets::movement::geom::V3;
 use ow_assets::movement::level::LevelCollision;
 use ow_assets::scene::{ExportKey, MeshStatus, Placement, Scene};
+use ow_core::DetSet;
 use ow_core::num::{cos_f64, sin_f64, sqrt_f64};
 use ow_core::units::Rotator;
 use ow_mission::interactive::PLAYER_INTERACTION_DISTANCE;
@@ -182,6 +183,18 @@ pub struct DoorTransformUpdate {
     pub collision_enabled: bool,
 }
 
+/// Static or dynamic mesh placement inset inside a [`Door`] (such as a circular porthole window,
+/// security eye, glass pane, handle, or padlock) that moves and toggles collision in lockstep with
+/// its parent door (**UNVERIFIED** host heuristic).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct DoorAttachment {
+    pub key: ExportKey,
+    /// Attachment transform relative to its parent door's local rest frame (`att_rest * door_rest^-1`).
+    pub local_in_door: Affine,
+    pub collision_source: Option<u32>,
+}
+
 /// One interactive door tracked by [`DoorsState`].
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
@@ -207,6 +220,8 @@ pub struct Door {
     pub lock_state: DoorLockState,
     /// Optional deterministic story/Kismet tag for remote unlock/open/close control (defaults to `None`).
     pub story_tag: Option<String>,
+    /// Inset child placements (e.g. door porthole glass/ring) that move and toggle collision with this door.
+    pub attachments: Vec<DoorAttachment>,
 }
 
 impl Door {
@@ -283,6 +298,12 @@ impl Door {
         }
     }
 
+    /// True when `source` belongs either to this door leaf or to one of its attached inset meshes.
+    pub fn owns_collision_source(&self, source: u32) -> bool {
+        self.collision_source == Some(source)
+            || self.attachments.iter().any(|att| att.collision_source == Some(source))
+    }
+
     fn refresh_world_bounds(&mut self, affine: &Affine) {
         let (wmin, wmax) = transform_aabb(self.local_min, self.local_max, affine);
         self.world_min = wmin;
@@ -305,14 +326,16 @@ impl DoorsState {
     }
 
     /// Discovers interactive door `Engine.InterpActor` placements from `scene` and maps each to its optional
-    /// collision source in `collision` (**UNVERIFIED** host heuristic).
+    /// collision source in `collision` (**UNVERIFIED** host heuristic). Also attaches inset window/porthole/glass
+    /// placements nested inside a door's closed bounds so they swing and toggle collision with their door.
     pub fn from_scene(scene: &Scene, collision: &LevelCollision) -> Self {
         let mut doors = Vec::new();
         for (&key, placement) in scene.placements.iter() {
-            if let Some(door) = build_door(scene, collision, key, placement) {
+            if let Some(door) = build_door(scene, Some(collision), key, placement) {
                 doors.push(door);
             }
         }
+        attach_door_insets(scene, Some(collision), &mut doors);
         Self {
             doors,
             aimed: None,
@@ -421,7 +444,7 @@ impl DoorsState {
                     } else {
                         center
                     };
-                    if !is_occluded_by_wall(world, eye, target_pt, door.collision_source)
+                    if !is_occluded_by_wall(world, eye, target_pt, door)
                         && best_ray.is_none_or(|(best_d, _)| dist < best_d)
                     {
                         best_ray = Some((dist, idx));
@@ -444,7 +467,7 @@ impl DoorsState {
                 let dist = sqrt_f64(dist_sq);
                 let cos_angle = (dx * fwd[0] + dy * fwd[1] + dz * fwd[2]) / dist;
                 if cos_angle >= AIM_CONE_COS_MIN
-                    && !is_occluded_by_wall(world, eye, closest, door.collision_source)
+                    && !is_occluded_by_wall(world, eye, closest, door)
                     && best_cone.is_none_or(|(best_d, _)| dist < best_d)
                 {
                     best_cone = Some((dist, idx));
@@ -682,6 +705,17 @@ impl DoorsState {
                     collision_source: door.collision_source,
                     collision_enabled: door.collision_enabled,
                 });
+                for att in &door.attachments {
+                    let att_affine = att.local_in_door.then(&affine);
+                    if att_affine.is_finite() {
+                        updates.push(DoorTransformUpdate {
+                            key: att.key,
+                            world_matrix: att_affine.to_engine().cols,
+                            collision_source: att.collision_source,
+                            collision_enabled: door.collision_enabled,
+                        });
+                    }
+                }
             }
         }
         if let Some(idx) = self.aimed
@@ -754,7 +788,7 @@ pub fn is_door_candidate(placement: &Placement) -> bool {
 
 fn build_door(
     scene: &Scene,
-    collision: &LevelCollision,
+    collision: Option<&LevelCollision>,
     key: ExportKey,
     placement: &Placement,
 ) -> Option<Door> {
@@ -775,7 +809,7 @@ fn build_door(
 
     let motion = infer_door_motion(&placement.mesh, local_min, local_max, &rest_affine);
     let display_name = derive_door_display_name(&placement.mesh);
-    let collision_source = collision.placement_source(&key);
+    let collision_source = collision.and_then(|c| c.placement_source(&key));
 
     Some(Door {
         key,
@@ -797,7 +831,240 @@ fn build_door(
         rest_world_max,
         lock_state: DoorLockState::Unlocked,
         story_tag: None,
+        attachments: Vec::new(),
     })
+}
+
+/// Returns the set of placement [`ExportKey`]s attached as inset children (e.g. porthole windows/glass)
+/// of discovered interactive doors in `scene`, so [`crate::draw::DrawPlan`] marks them dynamic for live
+/// GPU transform updates (**UNVERIFIED** host heuristic).
+pub fn door_attachment_keys(scene: &Scene) -> DetSet<ExportKey> {
+    let mut doors = Vec::new();
+    for (&key, placement) in scene.placements.iter() {
+        if let Some(door) = build_door(scene, None, key, placement) {
+            doors.push(door);
+        }
+    }
+    if doors.is_empty() {
+        return DetSet::new();
+    }
+    attach_door_insets(scene, None, &mut doors);
+    let mut keys = DetSet::new();
+    for door in &doors {
+        for att in &door.attachments {
+            keys.insert(att.key);
+        }
+    }
+    keys
+}
+
+/// Row-vector inverse of a non-singular 3x4 affine transform `p' = p * M + t`.
+fn invert_affine_3x4(a: &Affine) -> Option<Affine> {
+    let det = a.determinant();
+    if !det.is_finite() || det.abs() <= 1e-9 {
+        return None;
+    }
+    let inv_det = 1.0 / det;
+    let m = a.rows;
+    let inv_rows = [
+        [
+            (m[1][1] * m[2][2] - m[1][2] * m[2][1]) * inv_det,
+            (m[0][2] * m[2][1] - m[0][1] * m[2][2]) * inv_det,
+            (m[0][1] * m[1][2] - m[0][2] * m[1][1]) * inv_det,
+        ],
+        [
+            (m[1][2] * m[2][0] - m[1][0] * m[2][2]) * inv_det,
+            (m[0][0] * m[2][2] - m[0][2] * m[2][0]) * inv_det,
+            (m[0][2] * m[1][0] - m[0][0] * m[1][2]) * inv_det,
+        ],
+        [
+            (m[1][0] * m[2][1] - m[1][1] * m[2][0]) * inv_det,
+            (m[0][1] * m[2][0] - m[0][0] * m[2][1]) * inv_det,
+            (m[0][0] * m[1][1] - m[0][1] * m[1][0]) * inv_det,
+        ],
+    ];
+    let t = a.translation;
+    let inv_translation = [
+        -(t[0] * inv_rows[0][0] + t[1] * inv_rows[1][0] + t[2] * inv_rows[2][0]),
+        -(t[0] * inv_rows[0][1] + t[1] * inv_rows[1][1] + t[2] * inv_rows[2][1]),
+        -(t[0] * inv_rows[0][2] + t[1] * inv_rows[1][2] + t[2] * inv_rows[2][2]),
+    ];
+    let inv = Affine {
+        rows: inv_rows,
+        translation: inv_translation,
+    };
+    inv.is_finite().then_some(inv)
+}
+
+/// Discovers smaller non-structural placements nested inside each door's closed AABB (such as
+/// Claptrap's circular porthole eye/glass in `Glacial_Dynamic`) and attaches them so they swing
+/// and toggle collision with their parent door (**UNVERIFIED** host heuristic).
+fn attach_door_insets(scene: &Scene, collision: Option<&LevelCollision>, doors: &mut [Door]) {
+    if doors.is_empty() {
+        return;
+    }
+    const STRUCTURAL_EXCLUDE: [&str; 29] = [
+        "frame",
+        "wall",
+        "floor",
+        "ground",
+        "terrain",
+        "arch",
+        "pillar",
+        "column",
+        "pipe",
+        "trim",
+        "roof",
+        "ceiling",
+        "stair",
+        "step",
+        "ramp",
+        "rug",
+        "carpet",
+        "doormat",
+        "sill",
+        "threshold",
+        "jamb",
+        "lintel",
+        "casing",
+        "beam",
+        "girder",
+        "post",
+        "support",
+        "railing",
+        "fence",
+    ];
+    const MIN_ATTACHMENT_EXTENT_UU: f64 = 4.0;
+    const MAX_ATTACHMENT_RATIO: f64 = 0.85;
+    const CENTER_PAD_UU: f64 = 4.0;
+    const FACE_SLACK_UU: f64 = 24.0;
+    const STATIC_INSET_KEYWORDS: [&str; 13] = [
+        "glass",
+        "window",
+        "porthole",
+        "eye",
+        "sign",
+        "lock",
+        "handle",
+        "knob",
+        "grate",
+        "panel",
+        "screen",
+        "plate",
+        "lens",
+    ];
+
+    let mut door_keys = DetSet::new();
+    let mut door_meta: Vec<Option<(Affine, f64, [f64; 3], [f64; 3], [f64; 3])>> =
+        Vec::with_capacity(doors.len());
+    for door in doors.iter() {
+        door_keys.insert(door.key);
+        let lo = [
+            f64::from(door.rest_world_min[0].min(door.rest_world_max[0])),
+            f64::from(door.rest_world_min[1].min(door.rest_world_max[1])),
+            f64::from(door.rest_world_min[2].min(door.rest_world_max[2])),
+        ];
+        let hi = [
+            f64::from(door.rest_world_min[0].max(door.rest_world_max[0])),
+            f64::from(door.rest_world_min[1].max(door.rest_world_max[1])),
+            f64::from(door.rest_world_min[2].max(door.rest_world_max[2])),
+        ];
+        let max_ext = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(hi[2] - lo[2]);
+        let center = [
+            0.5 * (lo[0] + hi[0]),
+            0.5 * (lo[1] + hi[1]),
+            0.5 * (lo[2] + hi[2]),
+        ];
+        door_meta.push(
+            invert_affine_3x4(&door.rest_affine).map(|inv| (inv, max_ext, lo, hi, center)),
+        );
+    }
+
+    for (&key, placement) in scene.placements.iter() {
+        if door_keys.contains(&key) || placement.is_hidden() {
+            continue;
+        }
+        let mesh_lower = placement.mesh.to_ascii_lowercase();
+        let mesh_short = mesh_lower.rsplit('.').next().unwrap_or(&mesh_lower);
+        if STRUCTURAL_EXCLUDE.iter().any(|kw| mesh_short.contains(kw)) {
+            continue;
+        }
+        // Always allow nested `Engine.InterpActor` movers (e.g. `Char_ClapTrap.Meshes.ClapTrapEye`,
+        // door-mounted signs); for non-InterpActor static placements require an explicit inset
+        // keyword so nearby wall props (batteries, pipes, machines) never attach accidentally.
+        let is_interp_inset = placement.owner_class == "Engine.InterpActor";
+        if !is_interp_inset && !STATIC_INSET_KEYWORDS.iter().any(|kw| mesh_short.contains(kw)) {
+            continue;
+        }
+        let Some(att_affine) = world_affine(&placement.pose) else {
+            continue;
+        };
+        let Some((lmin, lmax)) = mesh_local_bounds(scene, &placement.mesh) else {
+            continue;
+        };
+        let (wmin_f, wmax_f) = transform_aabb(lmin, lmax, &att_affine);
+        let wmin = [
+            f64::from(wmin_f[0].min(wmax_f[0])),
+            f64::from(wmin_f[1].min(wmax_f[1])),
+            f64::from(wmin_f[2].min(wmax_f[2])),
+        ];
+        let wmax = [
+            f64::from(wmin_f[0].max(wmax_f[0])),
+            f64::from(wmin_f[1].max(wmax_f[1])),
+            f64::from(wmin_f[2].max(wmax_f[2])),
+        ];
+        let att_max_ext = (wmax[0] - wmin[0])
+            .max(wmax[1] - wmin[1])
+            .max(wmax[2] - wmin[2]);
+        if !att_max_ext.is_finite() || att_max_ext < MIN_ATTACHMENT_EXTENT_UU {
+            continue;
+        }
+        let c = [
+            0.5 * (wmin[0] + wmax[0]),
+            0.5 * (wmin[1] + wmax[1]),
+            0.5 * (wmin[2] + wmax[2]),
+        ];
+
+        let mut best: Option<(f64, usize, Affine)> = None;
+        for (idx, meta) in door_meta.iter().enumerate() {
+            let Some((rest_inv, door_max_ext, dlo, dhi, dcenter)) = meta else {
+                continue;
+            };
+            if att_max_ext > door_max_ext * MAX_ATTACHMENT_RATIO {
+                continue;
+            }
+            let center_inside = (0..3).all(|k| {
+                c[k] >= dlo[k] - CENTER_PAD_UU && c[k] <= dhi[k] + CENTER_PAD_UU
+            });
+            if !center_inside {
+                continue;
+            }
+            let faces_bounded = (0..3).all(|k| {
+                wmin[k] >= dlo[k] - FACE_SLACK_UU && wmax[k] <= dhi[k] + FACE_SLACK_UU
+            });
+            if !faces_bounded {
+                continue;
+            }
+            let dx = c[0] - dcenter[0];
+            let dy = c[1] - dcenter[1];
+            let dz = c[2] - dcenter[2];
+            let dist_sq = dx * dx + dy * dy + dz * dz;
+            if best.is_none_or(|(best_d2, _, _)| dist_sq < best_d2) {
+                let local_in_door = att_affine.then(rest_inv);
+                if local_in_door.is_finite() {
+                    best = Some((dist_sq, idx, local_in_door));
+                }
+            }
+        }
+
+        if let Some((_, door_idx, local_in_door)) = best {
+            doors[door_idx].attachments.push(DoorAttachment {
+                key,
+                local_in_door,
+                collision_source: collision.and_then(|c| c.placement_source(&key)),
+            });
+        }
+    }
 }
 
 /// Derives a clean player-facing name from a door mesh path (e.g. `"Garage Door"`, `"Gate"`, `"Door"`).
@@ -1014,12 +1281,12 @@ fn rotation_around_pivot(pivot: [f32; 3], axis: [f32; 3], angle_rad: f64) -> Aff
     }
 }
 
-/// True when a solid wall brush (not belonging to `door_source`) blocks the ray from `eye` to `target`.
+/// True when a solid wall brush (not belonging to `door` or its inset attachments) blocks the ray from `eye` to `target`.
 fn is_occluded_by_wall(
     world: &CollisionWorld,
     eye: V3,
     target: V3,
-    door_source: Option<u32>,
+    door: &Door,
 ) -> bool {
     const RAY_SHAPE: Shape = Shape::Cylinder {
         radius: 0.0,
@@ -1035,7 +1302,7 @@ fn is_occluded_by_wall(
     let Some(brush) = world.brushes().get(brush_idx as usize) else {
         return false;
     };
-    door_source != Some(brush.source)
+    !door.owns_collision_source(brush.source)
 }
 
 /// Ray-vs-AABB slab intersection distance in `[0.0, max_dist]`.
@@ -2033,6 +2300,7 @@ const _: fn() = || {
     is_send::<DoorLockState>();
     is_send::<DoorToggleOutcome>();
     is_send::<DoorTransformUpdate>();
+    is_send::<DoorAttachment>();
     is_send::<Door>();
     is_send::<DoorsState>();
     is_send::<StoryInteractableKind>();
@@ -2090,6 +2358,7 @@ mod story_tests {
             rest_world_max: wmax,
             lock_state,
             story_tag: Some(tag.to_string()),
+            attachments: Vec::new(),
         }
     }
 

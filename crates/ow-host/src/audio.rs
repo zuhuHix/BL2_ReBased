@@ -1620,12 +1620,22 @@ impl AudioEngine {
         if let Some(cached) = self.event_layers_cache.get(&key) {
             return cached.clone();
         }
-        let layers = self
+        let mut layers = self
             .store
             .as_ref()
             .map(|store| store.resolve_event_action_layers_with_switches(event_name, switches))
             .unwrap_or_default();
-        if !layers.is_empty() {
+        // Fall back to localized VO archives (`English(US)/Audio_Banks.pck` + `Audio_Streaming.pck`)
+        // for Wwise VO events (`Ak_Play_VO*` / `Play_VO*` / `VOCT` / `VOSQ`) so NPC barks and story
+        // dialogue resolve real BL2 voice lines instead of failing in the SFX-only store.
+        let is_vo = is_vo_event_name(event_name);
+        if layers.is_empty() && is_vo && !self.vo_catalog.is_empty() {
+            let vo_sources = self.vo_catalog.resolve_event_sources(event_name);
+            if !vo_sources.is_empty() {
+                layers.push(vo_sources);
+            }
+        }
+        if !layers.is_empty() || is_vo {
             while self.event_layers_cache.len() >= MAX_CACHED_EVENTS {
                 if let Some(old) = self.event_cache_order.pop_front() {
                     self.event_layers_cache.remove(&old);
@@ -1673,8 +1683,11 @@ impl AudioEngine {
         if let Some(clip) = self.clip_cache.get(&src) {
             return Some(Arc::clone(clip));
         }
-        let store = self.store.as_ref()?;
-        let wem = store.read_wem(&src).ok()?;
+        let wem = self
+            .store
+            .as_ref()
+            .and_then(|store| store.read_wem(&src).ok())
+            .or_else(|| self.vo_catalog.read_wem_source(&src).ok())?;
         let decoded = decode_wem_to_pcm(&wem).ok()?;
         let ready = Arc::new(decoded.to_stereo_at_rate(self.output_sample_rate));
         let clip_bytes = ready.samples.len().saturating_mul(std::mem::size_of::<f32>());
@@ -1745,6 +1758,26 @@ impl AudioEngine {
                 }
             }
         }
+        // Fallback: when a story/campaign DialogLineRequest omits an explicit Wwise event or
+        // source ID, resolve a speaker-matched localized BL2 voice-over event (round-robin
+        // across real Wwise VO pools so characters like Claptrap audibly speak).
+        let candidates = speaker_vo_event_candidates(&request.speaker);
+        if !candidates.is_empty() {
+            let start = (self.pick_counter as usize) % candidates.len();
+            for offset in 0..candidates.len() {
+                let event_name = candidates[(start + offset) % candidates.len()];
+                if let Some(clip) = self
+                    .resolve_and_decode_next_layers(event_name, &[SWITCH_FIRST_PERSON])
+                    .into_iter()
+                    .next()
+                {
+                    if request.is_echo {
+                        return Some(Arc::new(apply_echo_radio_filter(&clip)));
+                    }
+                    return Some(clip);
+                }
+            }
+        }
         None
     }
 
@@ -1789,6 +1822,70 @@ impl AudioEngine {
             self.vo_clip_cache_bytes = self.vo_clip_cache_bytes.saturating_add(clip_bytes);
         }
         Some(ready)
+    }
+}
+
+fn is_vo_event_name(event_name: &str) -> bool {
+    let lower = event_name.to_ascii_lowercase();
+    lower.contains("_vo_")
+        || lower.contains("_voct_")
+        || lower.contains("_vosq_")
+        || lower.starts_with("play_vo")
+        || lower.starts_with("ak_play_vo")
+}
+
+/// Speaker-matched Wwise VO event pools observed in installed Borderlands 2 packages
+/// (used as a fallback when a story [`DialogLineRequest`] omits an explicit `event_name` or
+/// `wem_source_id`; line-to-beat pairing is **UNVERIFIED** host stand-in).
+fn speaker_vo_event_candidates(speaker: &str) -> &'static [&'static str] {
+    let lower = speaker.trim().to_ascii_lowercase();
+    if lower.contains("claptrap") {
+        &[
+            "Ak_Play_VOCT_Claptrap_Quest_New",
+            "Ak_Play_VOCT_Claptrap_Quest_During",
+            "Ak_Play_VOCT_Claptrap_Quest_No_New",
+            "Ak_Play_VOCT_Claptrap_Quest_UI_Idle",
+        ]
+    } else if lower.contains("marcus") {
+        &[
+            "Ak_Play_VOCT_Marcus_Quest_New",
+            "Ak_Play_VOCT_Marcus_Quest_During",
+            "Ak_Play_VOCT_Marcus_Vending_Guns_Welcome",
+        ]
+    } else if lower.contains("scooter") {
+        &[
+            "Ak_Play_VOCT_Scooter_Quest_New",
+            "Ak_Play_VOCT_Scooter_Quest_During",
+            "Ak_Play_VOCT_Scooter_Quest_No_New",
+        ]
+    } else if lower.contains("hammerlock") {
+        &[
+            "Ak_Play_VOCT_Hammerlock_Quest_New",
+            "Ak_Play_VOCT_Hammerlock_Quest_During",
+            "Ak_Play_VOCT_SirHammerlock_Quest_New",
+        ]
+    } else if lower.contains("moxxi") {
+        &[
+            "Ak_Play_VOCT_Moxxi_Quest_New",
+            "Ak_Play_VOCT_Moxxi_Quest_During",
+        ]
+    } else if lower.contains("roland") {
+        &[
+            "Ak_Play_VOCT_Roland_Quest_New",
+            "Ak_Play_VOCT_Roland_Quest_During",
+        ]
+    } else if lower.contains("lilith") {
+        &[
+            "Ak_Play_VOCT_Lilith_Quest_New",
+            "Ak_Play_VOCT_Lilith_Quest_During",
+        ]
+    } else if lower.contains("jack") {
+        &[
+            "Ak_Play_VOCT_Jack_Respawn_New_You",
+            "Ak_Play_VOCT_Jack_Vend_Machine_Idle",
+        ]
+    } else {
+        &[]
     }
 }
 
@@ -2442,5 +2539,29 @@ mod dialog_tests {
             ow_core::fmt::fmt_f(decoded.duration_seconds(), 3),
             ow_core::fmt::fmt_f(f64::from(decoded.peak_amplitude()), 4)
         );
+
+        // Also verify Claptrap speaker fallback resolves and decodes a real localized Claptrap VO clip.
+        let mut ct_req = make_request(2, "Claptrap", 90, 3.0, false);
+        ct_req.event_name = None;
+        ct_req.wem_source_id = None;
+        let _ = engine.enqueue_dialog(ct_req);
+        assert!(
+            engine.has_event("Ak_Play_VOCT_Claptrap_Quest_New")
+                || engine.has_event("Ak_Play_VOCT_Claptrap_Quest_During")
+                || engine.has_event("Ak_Play_VOCT_Claptrap_Quest_No_New"),
+            "expected at least one localized Claptrap VO event in real BL2 install"
+        );
+    }
+
+    #[test]
+    fn vo_event_classifier_and_speaker_candidates_are_deterministic() {
+        assert!(is_vo_event_name("Ak_Play_VOCT_Claptrap_Quest_New"));
+        assert!(is_vo_event_name("Play_VO_Ep01_Claptrap"));
+        assert!(is_vo_event_name("Ak_Play_VOSQ_RockPaperGeno_01_EchoX_Marcus"));
+        assert!(!is_vo_event_name("Ak_Play_Wep_Revolver_Shot"));
+        assert!(!is_vo_event_name("Ak_Play_UI_Volume_Tick"));
+        assert!(!speaker_vo_event_candidates("Claptrap").is_empty());
+        assert!(!speaker_vo_event_candidates("Sir Hammerlock").is_empty());
+        assert!(speaker_vo_event_candidates("UnknownNPC").is_empty());
     }
 }

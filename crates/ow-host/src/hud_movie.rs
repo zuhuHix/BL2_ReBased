@@ -33,7 +33,7 @@
 //!     arrows (`p1.dmg_u/r/d/l`), level-up banner (`p1.levelup`), and unused panel visibility defaults (`bossModule`,
 //!     `coop1..3`, `minimapEcho`).
 //!   - Keyword-based `UsePromptState::infer_from_prompt` frame classification (`"pickup"` frame 55 for ground
-//!     pickups, `"guns"` frame 8 for equip prompts, `"open"` for doors/close/loot, `"talk"` for turn-in/accept).
+//!     pickups, `"guns"` frame 8 for equip prompts, `"use"` for doors/switches, `"open"` for loot containers, `"talk"` for turn-in/accept).
 //!   - Non-Siren Vault Hunter action-skill HUD frames & icons (`Commando`/`soldier` frame 2, `Gunzerker`/`merc`
 //!     frame 3, `Assassin`/`assassin` frame 4, DLC `Mechromancer`/`Psycho` on generic `aa` frame 6),
 //!     `p1.activeAbility` non-Siren labels (`soldier_action` 5, `assassin_action` 7, `merc_action` 9, `dlc` 11),
@@ -67,10 +67,11 @@
 //!       also supports synthetic `p1.bootup` `"go"` / `"none"` when present).
 //!     Clip structures and frame labels were verified in local `UI_HUD/HUD.swf`; live in-game parity remains **UNVERIFIED**.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use ow_core::num::{cos_f64, sin_f64, tan_f64};
+use ow_assets::tactical_map::{MapLandmarkKind, TacticalMapBundle};
+use ow_core::num::{cos_f64, sin_f64, sqrt_f64, tan_f64};
 use ow_ui::movie::{AsValue, MovieError, MovieHandle, MoviePlayer};
 
 use crate::down::DownPhase;
@@ -689,11 +690,71 @@ impl UsePromptState {
         if normalized.is_empty() {
             return Self::new("none", "");
         }
+        let upper_full = normalized.to_ascii_uppercase();
         let action = strip_leading_keycap(&normalized);
         let upper = action.to_ascii_uppercase();
-        let frame = classify_use_prompt_frame(&upper);
-        Self::new(frame, normalized)
+        let frame = classify_use_prompt_frame(&upper_full, &upper);
+        let display_text = format_bl2_use_prompt_text(&normalized);
+        Self::new(frame, display_text)
     }
+}
+
+/// Formats an interaction prompt into Borderlands 2's concise uppercase `p1.tools` display text
+/// (matching live `01_real_fast_travel_station.png` `[E] TRAVEL` and `CONTROLS.md:156-158`
+/// `[E] SHOP` / `[E] TALK` / `[E] OPEN` / `[E] USE`; door/NPC condensation is **UNVERIFIED**
+/// host formatting).
+fn format_bl2_use_prompt_text(normalized: &str) -> String {
+    let (prefix_opt, action) = split_leading_keycap(normalized);
+    let upper_action = action.to_ascii_uppercase();
+    let concise: String = if prefix_opt
+        .is_some_and(|p| p.eq_ignore_ascii_case("[LOCKED]"))
+    {
+        upper_action
+    } else if matches!(
+        upper_action.as_str(),
+        "OPEN DOOR"
+            | "OPEN GATE"
+            | "OPEN SHUTTER"
+            | "OPEN HATCH"
+            | "OPEN VAULT DOOR"
+            | "OPEN GARAGE DOOR"
+            | "OPEN CELL GATE"
+    ) {
+        "OPEN".to_string()
+    } else if matches!(
+        upper_action.as_str(),
+        "CLOSE DOOR"
+            | "CLOSE GATE"
+            | "CLOSE SHUTTER"
+            | "CLOSE HATCH"
+            | "CLOSE VAULT DOOR"
+            | "CLOSE GARAGE DOOR"
+            | "CLOSE CELL GATE"
+    ) {
+        "CLOSE".to_string()
+    } else if upper_action == "FAST TRAVEL" || upper_action == "FAST TRAVEL STATION" {
+        "TRAVEL".to_string()
+    } else if upper_action.starts_with("TALK TO ") || upper_action.starts_with("SPEAK TO ") {
+        "TALK".to_string()
+    } else {
+        upper_action
+    };
+    match prefix_opt {
+        Some(prefix) if !concise.is_empty() => format!("{} {}", prefix.to_ascii_uppercase(), concise),
+        Some(prefix) => prefix.to_ascii_uppercase(),
+        None => concise,
+    }
+}
+
+fn split_leading_keycap(text: &str) -> (Option<&str>, &str) {
+    if let Some(rest) = text.strip_prefix('[')
+        && let Some(close) = rest.find(']')
+    {
+        let keycap = &text[..=close + 1];
+        let after = rest[close + 1..].trim_start();
+        return (Some(keycap), after);
+    }
+    (None, text)
 }
 
 fn normalize_prompt_text(prompt: &str) -> String {
@@ -749,7 +810,12 @@ fn contains_word_prefix(haystack: &str, prefix: &str) -> bool {
     false
 }
 
-fn classify_use_prompt_frame(upper_action: &str) -> &'static str {
+fn classify_use_prompt_frame(upper_full: &str, upper_action: &str) -> &'static str {
+    // 0. Locked / blocked doors or gates (`p1.tools` frame 14 `"cannotUse"`).
+    if upper_full.starts_with("[LOCKED]") || contains_word(upper_action, "LOCKED") {
+        return "cannotUse";
+    }
+
     // 1. Talk / NPC / Turn-In BEFORE Shop so `"Talk to Marcus"` maps to `"talk"`, not `"shop"`.
     if contains_word(upper_action, "TALK")
         || contains_word(upper_action, "SPEAK")
@@ -770,15 +836,35 @@ fn classify_use_prompt_frame(upper_action: &str) -> &'static str {
         return "pickup";
     }
 
-    // 3. Open / Close / Chest / Door.
-    if contains_word(upper_action, "OPEN")
-        || contains_word(upper_action, "CLOSE")
-        || contains_word(upper_action, "LOOT")
+    // 3. Doors / gates / shutters / hatches / switches / breakers use the pointing-hand `"use"`
+    //    icon (frame 2), NOT the loot-chest `"open"` icon (frame 5).
+    if contains_word(upper_action, "DOOR")
+        || contains_word(upper_action, "GATE")
+        || contains_word(upper_action, "SHUTTER")
+        || contains_word(upper_action, "HATCH")
+        || contains_word(upper_action, "SWITCH")
+        || contains_word(upper_action, "BREAKER")
+        || contains_word(upper_action, "BUTTON")
+        || contains_word(upper_action, "LEVER")
+        || contains_word(upper_action, "VALVE")
+    {
+        return "use";
+    }
+
+    // 4. Loot chests / lockers / cabinets / crates (`p1.tools` frame 5 `"open"` chest icon).
+    if contains_word(upper_action, "LOOT")
+        || contains_word(upper_action, "CHEST")
+        || contains_word(upper_action, "LOCKER")
+        || contains_word(upper_action, "CABINET")
+        || contains_word(upper_action, "CRATE")
+        || contains_word(upper_action, "SAFE")
+        || contains_word(upper_action, "BOX")
+        || contains_word(upper_action, "OPEN")
     {
         return "open";
     }
 
-    // 4. Shop / Vendor (`CONTROLS.md:156`).
+    // 5. Shop / Vendor (`CONTROLS.md:156`).
     if contains_word(upper_action, "SHOP")
         || contains_word(upper_action, "BUY")
         || contains_word_prefix(upper_action, "VEND")
@@ -791,15 +877,21 @@ fn classify_use_prompt_frame(upper_action: &str) -> &'static str {
         return "shop";
     }
 
-    // 5. Fast Travel / Terminal (`01_real_fast_travel_station.png` shows `p1.tools` frame 11 `"computer"`).
+    // 6. Fast Travel / Catch-A-Ride / Terminal (`01_real_fast_travel_station.png` shows frame 11 `"computer"`).
     if upper_action.contains("TRAVEL")
+        || upper_action.contains("CATCH-A-RIDE")
         || contains_word(upper_action, "COMPUTER")
         || contains_word(upper_action, "TERMINAL")
     {
         return "computer";
     }
 
-    // 6. Default generic interaction (`CONTROLS.md:157`).
+    // 7. Vehicles (`p1.tools` frame 6 `"drive"`).
+    if contains_word(upper_action, "DRIVE") || contains_word(upper_action, "VEHICLE") {
+        return "drive";
+    }
+
+    // 8. Default generic interaction (`CONTROLS.md:157`, frame 2 `"use"`).
     "use"
 }
 
@@ -1448,6 +1540,259 @@ pub fn validate_echo_portrait_url(raw: &str) -> Result<String, MovieError> {
     ))
 }
 
+/// Native BL2 `p1.minimapEcho.minimap` icon kinds matching `UI_HUD.HUD` library symbols
+/// (`tools/hud_overlay/minimap.js`, `docs/verification/HUD_MINIMAP.md`).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HudMinimapIconKind {
+    Shop,
+    Health,
+    FastTravel,
+    Customize,
+    LevelTravel,
+    Eligible,
+    TurnIn,
+    Objective,
+}
+
+impl HudMinimapIconKind {
+    /// Returns `(library_symbol, clip_prefix, clamp_to_edge, layer_index)` matching
+    /// `tools/hud_overlay/minimap.js` (`KINDS` & `LAYER`).
+    const fn spec(self) -> (&'static str, &'static str, bool, u32) {
+        match self {
+            Self::Shop => ("icon_shop", "shop", false, 0),
+            Self::Health => ("icon_healthstation", "hstation", false, 0),
+            Self::FastTravel => ("icon_travel station", "ftstation", false, 0),
+            Self::Customize => ("icon_customize", "cstation", false, 0),
+            Self::LevelTravel => ("icon_level transition", "ltstation", false, 0),
+            Self::Eligible => ("icon_new mission", "eligible", true, 1),
+            Self::TurnIn => ("icon_mission turnin", "redeemable", true, 1),
+            Self::Objective => ("objective clip", "objective", true, 2),
+        }
+    }
+}
+
+/// One world-space icon plotted onto BL2's native `p1.minimapEcho.minimap`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HudMinimapIcon {
+    pub kind: HudMinimapIconKind,
+    pub x: f64,
+    pub y: f64,
+}
+
+/// Per-frame player pose and dynamic world icons pushed into BL2's native `p1.minimapEcho.minimap`
+/// (`docs/verification/HUD_MINIMAP.md`, `tools/hud_overlay/minimap.js`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct HudMinimapState {
+    pub player_x: f64,
+    pub player_y: f64,
+    /// Player yaw in UE3 degrees (`Rotator.Yaw * 360 / 65536`; +yaw turns clockwise looking down `-Z`).
+    pub yaw_deg: f64,
+    pub icons: Vec<HudMinimapIcon>,
+}
+
+/// Static per-level tactical map metadata attached to [`Bl2HudDriver`] from [`TacticalMapBundle`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct HudMinimapMetadata {
+    /// Relative URL from `UI_HUD/HUD.swf` to the level's converted tactical map SWF.
+    pub movie_url: String,
+    /// World XY centre `[cx, cy]` (uu) of `WillowMapInfo.TacticalMapVolume`.
+    pub centre_xy: [f64; 2],
+    /// Extracted `<ALNUM>_PWDA_<DIGITS>` fog-of-war blob instance names.
+    pub fog_blobs: Vec<String>,
+    /// Static level landmarks (shops, fast travel, level travel, health, customize).
+    pub static_icons: Vec<HudMinimapIcon>,
+}
+
+impl HudMinimapMetadata {
+    /// Builds [`HudMinimapMetadata`] from an extracted [`TacticalMapBundle`].
+    pub fn from_bundle(bundle: &TacticalMapBundle) -> Self {
+        let movie_url = resolve_hud_minimap_movie_url(&bundle.movie_url);
+        let static_icons = bundle
+            .landmarks
+            .iter()
+            .filter_map(|lm| {
+                let x = f64::from(lm.location[0]);
+                let y = f64::from(lm.location[1]);
+                if !x.is_finite() || !y.is_finite() {
+                    return None;
+                }
+                let kind = match lm.kind {
+                    MapLandmarkKind::Shop => HudMinimapIconKind::Shop,
+                    MapLandmarkKind::Health => HudMinimapIconKind::Health,
+                    MapLandmarkKind::FastTravel => HudMinimapIconKind::FastTravel,
+                    MapLandmarkKind::Customize => HudMinimapIconKind::Customize,
+                    MapLandmarkKind::LevelTravel => HudMinimapIconKind::LevelTravel,
+                };
+                Some(HudMinimapIcon { kind, x, y })
+            })
+            .collect();
+        Self {
+            movie_url,
+            centre_xy: [f64::from(bundle.centre[0]), f64::from(bundle.centre[1])],
+            fog_blobs: bundle.fog_blobs.clone(),
+            static_icons,
+        }
+    }
+}
+
+/// Resolves a Scaleform `"/ package/<Pkg>/<Movie>"` tactical map URL into a relative path from
+/// `UI_HUD/HUD.swf` inside Ruffle's virtual asset table.
+pub fn resolve_hud_minimap_movie_url(raw_url: &str) -> String {
+    if let Ok(key) = crate::ui::resolve_virtual_asset_path("UI_HUD/HUD.swf", raw_url) {
+        return crate::ui::VirtualAssetTable::relative_url_from("UI_HUD/HUD.swf", &key);
+    }
+    raw_url.to_string()
+}
+
+// Live-verified `HUDWidget_Minimap` constants (`docs/verification/HUD_MINIMAP.md`,
+// `tools/hud_overlay/minimap.js`).
+const MINIMAP_WORLD_RADIUS: f64 = 6000.0;
+const MINIMAP_HALF_W: f64 = 58.0;
+const MINIMAP_HALF_H: f64 = 48.0;
+const MINIMAP_UU_PER_UNIT: f64 = MINIMAP_WORLD_RADIUS / MINIMAP_HALF_H; // 125.0
+const MINIMAP_UU_PER_MOVIE_UNIT: f64 = 128.0;
+const MINIMAP_MAP_SCALE: f64 = MINIMAP_UU_PER_MOVIE_UNIT / MINIMAP_UU_PER_UNIT; // 1.024
+const MINIMAP_NORTH_OFFSET_X: f64 = -16.0;
+const MINIMAP_NORTH_OFFSET_Y: f64 = -18.800_003_051_757_812;
+const MINIMAP_OBJECTIVE_SCALE: f64 = 140.0;
+const MINIMAP_OBJECTIVE_FALLOFF: f64 = 18_000.0;
+const MINIMAP_BASE_DEPTH: u32 = 100;
+const MINIMAP_LAYER_DEPTHS: u32 = 100;
+
+#[inline]
+fn minimap_twip(v: f64) -> f64 {
+    if !v.is_finite() {
+        return 0.0;
+    }
+    (v * 20.0 + 1e-6).floor() / 20.0
+}
+
+#[inline]
+fn minimap_wrap180(deg: f64) -> f64 {
+    if !deg.is_finite() {
+        return 0.0;
+    }
+    let mut r = ((deg % 360.0) + 360.0) % 360.0;
+    if r >= 180.0 {
+        r -= 360.0;
+    }
+    r
+}
+
+#[inline]
+fn minimap_turn(x: f64, y: f64, yaw_deg: f64) -> (f64, f64) {
+    let t = (-yaw_deg).to_radians();
+    let (c, s) = (cos_f64(t), sin_f64(t));
+    (x * c - y * s, x * s + y * c)
+}
+
+#[inline]
+fn minimap_edge_factor(x: f64, y: f64) -> f64 {
+    let fx = if x.abs() > MINIMAP_HALF_W {
+        MINIMAP_HALF_W / x.abs()
+    } else {
+        1.0
+    };
+    let fy = if y.abs() > MINIMAP_HALF_H {
+        MINIMAP_HALF_H / y.abs()
+    } else {
+        1.0
+    };
+    fx.min(fy)
+}
+
+#[inline]
+fn minimap_objective_scale(dist: f64) -> f64 {
+    if !dist.is_finite() || dist <= MINIMAP_WORLD_RADIUS {
+        return MINIMAP_OBJECTIVE_SCALE;
+    }
+    (MINIMAP_OBJECTIVE_SCALE * (1.0 - (dist - MINIMAP_WORLD_RADIUS) / MINIMAP_OBJECTIVE_FALLOFF))
+        .max(0.0)
+}
+
+/// Computed `p1.minimapEcho.minimap` layout matching `tools/hud_overlay/minimap.js::layout`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ComputedHudMinimapLayout {
+    pub map_x: f64,
+    pub map_y: f64,
+    pub map_rotation: f64,
+    pub map_scale: f64,
+    pub north_x: f64,
+    pub north_y: f64,
+    pub icons: Vec<(String, &'static str, u32, f64, f64, bool, f64)>,
+}
+
+/// Evaluates BL2's live-verified `HUDWidget_Minimap` layout for `state` against `centre_xy` and
+/// optional `static_icons` (`docs/verification/HUD_MINIMAP.md`, `tools/hud_overlay/minimap.js`).
+pub fn compute_hud_minimap_layout(
+    state: &HudMinimapState,
+    centre_xy: [f64; 2],
+    static_icons: &[HudMinimapIcon],
+) -> ComputedHudMinimapLayout {
+    let px = if state.player_x.is_finite() { state.player_x } else { 0.0 };
+    let py = if state.player_y.is_finite() { state.player_y } else { 0.0 };
+    let yaw = if state.yaw_deg.is_finite() { state.yaw_deg } else { 0.0 };
+    let cx = if centre_xy[0].is_finite() { centre_xy[0] } else { 0.0 };
+    let cy = if centre_xy[1].is_finite() { centre_xy[1] } else { 0.0 };
+
+    let mp_x = (py - cy) / MINIMAP_UU_PER_MOVIE_UNIT * MINIMAP_MAP_SCALE;
+    let mp_y = -(px - cx) / MINIMAP_UU_PER_MOVIE_UNIT * MINIMAP_MAP_SCALE;
+    let (mx, my) = minimap_turn(mp_x, mp_y, yaw);
+
+    let (nx, ny) = minimap_turn(0.0, -1.0, yaw);
+    let nf = minimap_edge_factor(nx * 1000.0, ny * 1000.0) * 1000.0;
+    let north_x = minimap_twip(nx * nf + MINIMAP_NORTH_OFFSET_X);
+    let north_y = minimap_twip(ny * nf + MINIMAP_NORTH_OFFSET_Y);
+
+    let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+    let mut icons = Vec::with_capacity(static_icons.len() + state.icons.len());
+    for icon in static_icons.iter().chain(state.icons.iter()) {
+        if !icon.x.is_finite() || !icon.y.is_finite() {
+            continue;
+        }
+        let (symbol, prefix, clamp_edge, layer) = icon.kind.spec();
+        let entry = counts.entry(prefix).or_insert(0);
+        let idx = *entry;
+        *entry += 1;
+        let ox = (icon.y - py) / MINIMAP_UU_PER_UNIT;
+        let oy = -(icon.x - px) / MINIMAP_UU_PER_UNIT;
+        let (mut ix, mut iy) = minimap_turn(ox, oy, yaw);
+        let f = minimap_edge_factor(ix, iy);
+        let visible = clamp_edge || (f - 1.0).abs() <= 1e-9;
+        if clamp_edge {
+            ix *= f;
+            iy *= f;
+        }
+        let scale = if icon.kind == HudMinimapIconKind::Objective {
+            let dx = icon.x - px;
+            let dy = icon.y - py;
+            (minimap_objective_scale(sqrt_f64(dx * dx + dy * dy)) * 100.0).round() / 100.0
+        } else {
+            100.0
+        };
+        icons.push((
+            format!("{prefix}{idx}"),
+            symbol,
+            layer,
+            minimap_twip(ix),
+            minimap_twip(iy),
+            visible,
+            scale,
+        ));
+    }
+
+    ComputedHudMinimapLayout {
+        map_x: minimap_twip(-mx),
+        map_y: minimap_twip(-my),
+        map_rotation: minimap_wrap180(-yaw),
+        map_scale: MINIMAP_MAP_SCALE * 100.0,
+        north_x,
+        north_y,
+        icons,
+    }
+}
+
 /// Complete typed gameplay state pushed into Borderlands 2's real `UI_HUD.HUD` movie via [`Bl2HudDriver`].
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
@@ -1530,6 +1875,9 @@ pub struct Bl2HudState {
 
     /// Whether `p1.minimapEcho` stays visible (`false` hides it until a tactical map movie is wired; UNVERIFIED).
     pub show_minimap: bool,
+    /// Optional live player pose & dynamic icons driven onto `p1.minimapEcho.minimap` when a
+    /// [`HudMinimapMetadata`] tactical map bundle is attached to [`Bl2HudDriver`].
+    pub minimap: Option<HudMinimapState>,
 
     // Native BL2 enemy target bar (`p1.ring`) & boss bar (`p1.bossModule`)
     /// Active aimed or recently-damaged enemy target shown on `p1.ring` (`None` hides `p1.ring`; **UNVERIFIED** live).
@@ -1590,6 +1938,7 @@ impl Default for Bl2HudState {
             hit_side: None,
             level_up_count: 0,
             show_minimap: false,
+            minimap: None,
             target_enemy: None,
             boss_enemy: None,
             world_discovery: None,
@@ -2033,6 +2382,14 @@ pub struct Bl2HudDriver {
     cash_closing: bool,
     desired_ground_loot_card: Option<HudGroundLootCardView>,
     applied_ground_loot_card: Option<Option<HudGroundLootCardView>>,
+    minimap_meta: Option<HudMinimapMetadata>,
+    minimap_movie_sent: Option<String>,
+    minimap_fog_applied: bool,
+    minimap_fog_wait_ticks: u8,
+    minimap_scale_sent: bool,
+    minimap_attached_icons: BTreeSet<String>,
+    last_minimap_pose: Option<(f64, f64, f64, f64, f64)>,
+    last_minimap_icons: BTreeMap<String, (bool, f64, f64, f64)>,
     avm_calls_total: u64,
 }
 
@@ -2055,8 +2412,47 @@ impl Bl2HudDriver {
             cash_closing: false,
             desired_ground_loot_card: None,
             applied_ground_loot_card: None,
+            minimap_meta: None,
+            minimap_movie_sent: None,
+            minimap_fog_applied: false,
+            minimap_fog_wait_ticks: 0,
+            minimap_scale_sent: false,
+            minimap_attached_icons: BTreeSet::new(),
+            last_minimap_pose: None,
+            last_minimap_icons: BTreeMap::new(),
             avm_calls_total: 0,
         }
+    }
+
+    /// Attaches extracted per-level tactical map metadata so `p1.minimapEcho.minimap` renders
+    /// BL2's native rotating tactical map SWF, landmarks, and objective icons.
+    pub fn set_minimap_metadata(&mut self, meta: HudMinimapMetadata) {
+        self.minimap_meta = Some(meta);
+        self.minimap_movie_sent = None;
+        self.minimap_fog_applied = false;
+        self.minimap_fog_wait_ticks = 0;
+        self.minimap_scale_sent = false;
+        self.last_minimap_pose = None;
+    }
+
+    /// True when a valid per-level tactical map SWF URL has been attached to this HUD driver.
+    pub fn has_minimap_metadata(&self) -> bool {
+        self.minimap_meta
+            .as_ref()
+            .is_some_and(|m| !m.movie_url.trim().is_empty())
+    }
+
+    /// True while `p1.minimapEcho.minimap` has requested its tactical map SWF and is still
+    /// waiting for `mapPlaceholder` to finish loading so fog-of-war blobs can be uncovered.
+    pub fn needs_minimap_fog_tick(&self) -> bool {
+        const MAX_MINIMAP_FOG_WAIT_TICKS: u8 = 60;
+        self.minimap_movie_sent.is_some()
+            && !self.minimap_fog_applied
+            && self.minimap_fog_wait_ticks < MAX_MINIMAP_FOG_WAIT_TICKS
+            && self
+                .minimap_meta
+                .as_ref()
+                .is_some_and(|m| !m.fog_blobs.is_empty())
     }
 
     /// Underlying [`MovieHandle`] owned/driven by this HUD driver.
@@ -2887,6 +3283,171 @@ impl Bl2HudDriver {
             state.mission_tracker.as_ref(),
         )?;
         self.sync_hud_bootup(player, state.hud_bootup.as_ref())?;
+
+        // 18. Native BL2 rotating tactical minimap (`p1.minimapEcho.minimap`; live-verified rules
+        //     from `docs/verification/HUD_MINIMAP.md` / `tools/hud_overlay/minimap.js`).
+        self.sync_minimap(player, state.show_minimap, state.minimap.as_ref())?;
+
+        Ok(())
+    }
+
+    fn sync_minimap(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        show_minimap: bool,
+        minimap: Option<&HudMinimapState>,
+    ) -> Result<(), MovieError> {
+        if !show_minimap || !self.p1_keys.contains("minimapEcho") {
+            return Ok(());
+        }
+        let Some(mm) = minimap else {
+            return Ok(());
+        };
+        let Some(meta) = self.minimap_meta.clone() else {
+            return Ok(());
+        };
+        if meta.movie_url.trim().is_empty() {
+            return Ok(());
+        }
+
+        const MM: &str = "p1.minimapEcho.minimap";
+        const PH: &str = "p1.minimapEcho.minimap.mapPlaceholder";
+
+        if self.minimap_movie_sent.as_deref() != Some(meta.movie_url.as_str()) {
+            let _ = self.invoke_raw(
+                player,
+                &format!("{MM}.setMapMovie"),
+                &[AsValue::String(meta.movie_url.clone())],
+            );
+            self.minimap_movie_sent = Some(meta.movie_url.clone());
+            self.minimap_fog_applied = false;
+            self.minimap_fog_wait_ticks = 0;
+            self.minimap_scale_sent = false;
+            self.last_minimap_pose = None;
+        }
+
+        if !self.minimap_fog_applied && !meta.fog_blobs.is_empty() {
+            let ph_w = self.get_number(player, &format!("{PH}._width")).unwrap_or(0.0);
+            if ph_w.is_finite() && ph_w > 0.0 {
+                for blob in &meta.fog_blobs {
+                    let _ = self.invoke_raw(
+                        player,
+                        &format!("{MM}.toggleFogOfWarBlob"),
+                        &[AsValue::String(blob.clone()), AsValue::Bool(true)],
+                    );
+                }
+                self.minimap_fog_applied = true;
+            } else {
+                self.minimap_fog_wait_ticks = self.minimap_fog_wait_ticks.saturating_add(1);
+            }
+        }
+
+        let layout = compute_hud_minimap_layout(mm, meta.centre_xy, &meta.static_icons);
+        if !self.minimap_scale_sent {
+            let _ = self.set_number(player, &format!("{PH}._xscale"), layout.map_scale);
+            let _ = self.set_number(player, &format!("{PH}._yscale"), layout.map_scale);
+            let _ = self.set_number(player, &format!("{MM}.DirArrow._rotation"), 0.0);
+            self.minimap_scale_sent = true;
+        }
+
+        let pose = (
+            layout.map_x,
+            layout.map_y,
+            layout.map_rotation,
+            layout.north_x,
+            layout.north_y,
+        );
+        let prev_pose = self.last_minimap_pose;
+        if prev_pose.is_none_or(|p| (p.0 - pose.0).abs() > 1e-6) {
+            let _ = self.set_number(player, &format!("{PH}._x"), pose.0);
+        }
+        if prev_pose.is_none_or(|p| (p.1 - pose.1).abs() > 1e-6) {
+            let _ = self.set_number(player, &format!("{PH}._y"), pose.1);
+        }
+        if prev_pose.is_none_or(|p| (p.2 - pose.2).abs() > 1e-6) {
+            let _ = self.set_number(player, &format!("{PH}._rotation"), pose.2);
+        }
+        if prev_pose.is_none_or(|p| (p.3 - pose.3).abs() > 1e-6) {
+            let _ = self.set_number(player, &format!("{MM}.north._x"), pose.3);
+        }
+        if prev_pose.is_none_or(|p| (p.4 - pose.4).abs() > 1e-6) {
+            let _ = self.set_number(player, &format!("{MM}.north._y"), pose.4);
+        }
+        self.last_minimap_pose = Some(pose);
+
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        let mut added = false;
+        for (name, symbol, layer, ix, iy, visible, scale) in layout.icons {
+            seen.insert(name.clone());
+            let clip = format!("{MM}.{name}");
+            if !self.minimap_attached_icons.contains(&name) {
+                let depth = MINIMAP_BASE_DEPTH
+                    + layer * MINIMAP_LAYER_DEPTHS
+                    + (self.minimap_attached_icons.len() as u32);
+                let _ = self.invoke_raw(
+                    player,
+                    &format!("{MM}.attachMovie"),
+                    &[
+                        AsValue::String(symbol.to_string()),
+                        AsValue::String(name.clone()),
+                        AsValue::Number(f64::from(depth)),
+                    ],
+                );
+                if symbol == "objective clip" {
+                    for sub in ["above", "below", "edgeArrow", "objective.optional"] {
+                        let _ = self.set_bool(player, &format!("{clip}.{sub}._visible"), false);
+                    }
+                }
+                self.minimap_attached_icons.insert(name.clone());
+                added = true;
+            }
+            let prev = self.last_minimap_icons.get(&name).copied();
+            if prev.is_none_or(|p| p.0 != visible) {
+                let _ = self.set_bool(player, &format!("{clip}._visible"), visible);
+            }
+            if prev.is_none_or(|p| (p.1 - ix).abs() > 1e-6) {
+                let _ = self.set_number(player, &format!("{clip}._x"), ix);
+            }
+            if prev.is_none_or(|p| (p.2 - iy).abs() > 1e-6) {
+                let _ = self.set_number(player, &format!("{clip}._y"), iy);
+            }
+            if prev.is_none_or(|p| (p.3 - scale).abs() > 1e-6) {
+                let _ = self.set_number(player, &format!("{clip}._xscale"), scale);
+                let _ = self.set_number(player, &format!("{clip}._yscale"), scale);
+            }
+            self.last_minimap_icons.insert(name, (visible, ix, iy, scale));
+        }
+
+        // Hide any previously-attached icon slots that are no longer reported this frame.
+        let to_hide: Vec<String> = self
+            .minimap_attached_icons
+            .iter()
+            .filter(|name| {
+                !seen.contains(*name)
+                    && self
+                        .last_minimap_icons
+                        .get(*name)
+                        .is_none_or(|p| p.0)
+            })
+            .cloned()
+            .collect();
+        for name in to_hide {
+            let _ = self.set_bool(player, &format!("{MM}.{name}._visible"), false);
+            if let Some(entry) = self.last_minimap_icons.get_mut(&name) {
+                entry.0 = false;
+            }
+        }
+
+        if added {
+            for (idx, top) in ["DirArrow", "north", "flash"].iter().enumerate() {
+                let depth = MINIMAP_BASE_DEPTH + 3 * MINIMAP_LAYER_DEPTHS + (idx as u32);
+                let _ = self.invoke_raw(
+                    player,
+                    &format!("{MM}.{top}.swapDepths"),
+                    &[AsValue::Number(f64::from(depth))],
+                );
+            }
+        }
 
         Ok(())
     }
@@ -4862,7 +5423,7 @@ mod wf5_ground_loot_card_tests {
         );
         assert_eq!(
             player.get_variable(handle, "p1.tools.desc").unwrap(),
-            AsValue::String("[E] Pick Up".to_string())
+            AsValue::String("[E] PICK UP".to_string())
         );
 
         // Diff-skip: steady tick with unchanged card issues ZERO extra AVM1 calls.
@@ -7374,7 +7935,7 @@ mod story_a1_hud_tests {
         );
         assert_eq!(
             player.get_variable(handle, "p1.tools.desc").unwrap(),
-            AsValue::String("[E] Talk to Claptrap".to_string())
+            AsValue::String("[E] TALK".to_string())
         );
         assert_eq!(
             player.get_variable(handle, "p1.tools._visible").unwrap(),
@@ -7395,7 +7956,7 @@ mod story_a1_hud_tests {
         );
         assert_eq!(
             player.get_variable(handle, "p1.tools.desc").unwrap(),
-            AsValue::String("[E] Catch-A-Ride: Deploy Outrunner".to_string())
+            AsValue::String("[E] CATCH-A-RIDE: DEPLOY OUTRUNNER".to_string())
         );
 
         // Step 4: Transition `Some -> None` hides `p1.tools` and clears `desc`, and a subsequent
@@ -7423,7 +7984,83 @@ mod story_a1_hud_tests {
         );
         assert_eq!(
             player.get_variable(handle, "p1.tools.desc").unwrap(),
-            AsValue::String("[E] Open Claptrap's Locker".to_string())
+            AsValue::String("[E] OPEN CLAPTRAP'S LOCKER".to_string())
         );
+    }
+
+    #[test]
+    fn use_prompt_inference_matches_bl2_icons_and_uppercase_style() {
+        // Doors and switches use the pointing-hand `"use"` icon (NOT loot-chest `"open"`) and crisp ALL CAPS.
+        let open_door = UsePromptState::infer_from_prompt("[E] Open Door");
+        assert_eq!(open_door.frame, "use");
+        assert_eq!(open_door.text, "[E] OPEN");
+
+        let close_door = UsePromptState::infer_from_prompt("[E] Close Door");
+        assert_eq!(close_door.frame, "use");
+        assert_eq!(close_door.text, "[E] CLOSE");
+
+        let breaker = UsePromptState::infer_from_prompt("[E] Flip Breaker");
+        assert_eq!(breaker.frame, "use");
+        assert_eq!(breaker.text, "[E] FLIP BREAKER");
+
+        // Loot containers keep the chest `"open"` icon with ALL CAPS display text.
+        let chest = UsePromptState::infer_from_prompt("[E] Open Gun Cabinet");
+        assert_eq!(chest.frame, "open");
+        assert_eq!(chest.text, "[E] OPEN GUN CABINET");
+
+        // Locked doors use `"cannotUse"` (frame 14).
+        let locked = UsePromptState::infer_from_prompt("[LOCKED] Power Required");
+        assert_eq!(locked.frame, "cannotUse");
+        assert_eq!(locked.text, "[LOCKED] POWER REQUIRED");
+
+        // NPC talk and Fast Travel match BL2's concise `[E] TALK` and `[E] TRAVEL`.
+        let talk = UsePromptState::infer_from_prompt("[E] Talk to Claptrap");
+        assert_eq!(talk.frame, "talk");
+        assert_eq!(talk.text, "[E] TALK");
+
+        let travel = UsePromptState::infer_from_prompt("[E] Fast Travel");
+        assert_eq!(travel.frame, "computer");
+        assert_eq!(travel.text, "[E] TRAVEL");
+    }
+
+    #[test]
+    fn hud_minimap_layout_matches_live_verified_minimap_js_rules() {
+        let state = HudMinimapState {
+            player_x: 1250.0,
+            player_y: 2500.0,
+            yaw_deg: 0.0,
+            icons: vec![HudMinimapIcon {
+                kind: HudMinimapIconKind::Objective,
+                x: 1250.0 + 12_000.0,
+                y: 2500.0,
+            }],
+        };
+        let static_icons = vec![HudMinimapIcon {
+            kind: HudMinimapIconKind::Shop,
+            x: 1250.0,
+            y: 2500.0 + 1250.0,
+        }];
+        let layout = compute_hud_minimap_layout(&state, [0.0, 0.0], &static_icons);
+        // Scale is 102.4%, yaw 0 -> rotation 0, north sits at top edge (0, -48) + NORTH_OFFSET (-16, -18.8).
+        assert!((layout.map_scale - 102.4).abs() < 1e-6);
+        assert_eq!(layout.map_rotation, 0.0);
+        assert!((layout.north_x - (-16.0)).abs() < 0.06);
+        assert!((layout.north_y - (-66.8)).abs() < 0.06);
+        // Shop at +1250 uu along +Y -> +10 minimap units on X, visible inside panel.
+        assert_eq!(layout.icons.len(), 2);
+        let shop = &layout.icons[0];
+        assert_eq!(shop.0, "shop0");
+        assert_eq!(shop.1, "icon_shop");
+        assert!(shop.5, "in-range shop must be visible");
+        assert!((shop.3 - 10.0).abs() < 0.06);
+        assert!((shop.4 - 0.0).abs() < 0.06);
+        // Objective 12,000 uu ahead (+X) clamps to top edge (-48) and scales down:
+        // 140 * (1 - (12000 - 6000) / 18000) = 93.33%.
+        let obj = &layout.icons[1];
+        assert_eq!(obj.0, "objective0");
+        assert_eq!(obj.1, "objective clip");
+        assert!(obj.5, "objective must stay visible clamped to edge");
+        assert!((obj.4 - (-48.0)).abs() < 0.06);
+        assert!((obj.6 - 93.33).abs() < 0.02);
     }
 }

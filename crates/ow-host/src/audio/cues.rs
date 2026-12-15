@@ -709,6 +709,7 @@ pub const fn cue_candidates(cue: PlayAudioCue) -> &'static [&'static str] {
             "Ak_Play_VOCT_Claptrap_Quest_New",
             "Ak_Play_VOCT_Claptrap_Quest_During",
             "Ak_Play_VOCT_Claptrap_Quest_No_New",
+            "Ak_Play_VOCT_Claptrap_Quest_UI_Idle",
             "Ak_Play_VOCT_Claptrap_Idle",
         ],
         PlayAudioCue::NpcVoiceRoland => &[

@@ -18,6 +18,35 @@ use ow_core::fmt::fmt_f;
 
 use super::*;
 
+use crate::hud_movie::{HudMinimapIcon, HudMinimapIconKind, HudMinimapState};
+
+/// Converts a live [`MinimapOverlayState`] snapshot into the typed [`HudMinimapState`] consumed
+/// by [`crate::hud_movie::Bl2HudDriver`] (`p1.minimapEcho.minimap`).
+fn hud_minimap_state_from_overlay(mm: &MinimapOverlayState) -> HudMinimapState {
+    let icons = mm
+        .blips
+        .iter()
+        .filter_map(|blip| {
+            let x = f64::from(blip.world_pos[0]);
+            let y = f64::from(blip.world_pos[1]);
+            if !x.is_finite() || !y.is_finite() {
+                return None;
+            }
+            let kind = match blip.kind {
+                MinimapBlipKind::MissionObjective => HudMinimapIconKind::Objective,
+                _ => return None,
+            };
+            Some(HudMinimapIcon { kind, x, y })
+        })
+        .collect();
+    HudMinimapState {
+        player_x: f64::from(mm.player_pos[0]),
+        player_y: f64::from(mm.player_pos[1]),
+        yaw_deg: f64::from(mm.player_yaw_rad).to_degrees(),
+        icons,
+    }
+}
+
 /// Minimum camera translation in UE3 uu before re-sorting and re-uploading static dynamic lights
 /// when no transient combat lights are active or just expired (**UNVERIFIED** host performance
 /// heuristic; lane PERF-UI-HUD-THROTTLE).
@@ -1563,6 +1592,15 @@ impl PlayDrawer {
                 st.echo_caller = self.echo_caller.clone();
                 st.mission_fanfare = self.mission_fanfare.clone();
                 st.hud_bootup = self.hud_bootup;
+                if ui
+                    .as_ref()
+                    .is_some_and(WindowedUiLayer::is_bl2_minimap_ready)
+                    && let Some(ref mm) = self.minimap
+                    && mm.visible
+                {
+                    st.show_minimap = true;
+                    st.minimap = Some(hud_minimap_state_from_overlay(mm));
+                }
                 st
             });
         let vendor_ui = self.vendor_ui.as_ref();
@@ -1908,7 +1946,7 @@ impl PlayDrawer {
             if bl2_front_end_ready {
                 Vec::new()
             } else {
-                let heading = fe_state.page.header_title();
+                let heading = fe_state.header_title();
                 crate::overlay::rects_interact_prompt(size.0, size.1, heading)
             }
         } else if let Some(pause_state) = self.pause_menu.as_ref() {
@@ -1975,7 +2013,13 @@ impl PlayDrawer {
             {
                 wd3.push_scope_overlay(size, scope);
             }
-            if let Some(ref mm) = self.minimap {
+            let bl2_minimap_ready = self
+                .ui
+                .as_ref()
+                .is_some_and(WindowedUiLayer::is_bl2_minimap_ready);
+            if !bl2_minimap_ready
+                && let Some(ref mm) = self.minimap
+            {
                 wd3.push_minimap(size, mm);
             }
             if let Some(ref hm) = self.hitmarker {
@@ -2989,11 +3033,11 @@ impl Drawer for PlayDrawer {
             for req in &snapshot.story_dialog_requests {
                 let speaker = req.speaker.clone();
                 let _ = audio.engine_mut().enqueue_dialog(req.clone());
-                let has_wem_vo = audio
+                let has_vo_audio = audio
                     .engine()
                     .active_dialog()
-                    .is_some_and(|line| line.wem_source_id.is_some());
-                if !has_wem_vo
+                    .is_some_and(|line| line.has_audio);
+                if !has_vo_audio
                     && let Some(voice_cue) = npc_voice_cue_for_speaker(&speaker)
                 {
                     let _ = audio.try_play_npc_voice(voice_cue, now_s, listener_pos);
@@ -3688,6 +3732,13 @@ impl Drawer for PlayDrawer {
                     st.echo_caller = self.echo_caller.clone();
                     st.mission_fanfare = self.mission_fanfare.clone();
                     st.hud_bootup = self.hud_bootup;
+                    if ui.is_bl2_minimap_ready()
+                        && let Some(ref mm) = self.minimap
+                        && mm.visible
+                    {
+                        st.show_minimap = true;
+                        st.minimap = Some(hud_minimap_state_from_overlay(mm));
+                    }
                     st
                 });
                 if let Some(ui_snap) = ui.encode_with_bl2_ui(
@@ -3797,7 +3848,7 @@ impl Drawer for PlayDrawer {
                     crate::overlay::rects_interact_prompt(
                         size.0,
                         size.1,
-                        fe_state.page.header_title(),
+                        fe_state.header_title(),
                     )
                 }
             } else if let Some(pause_state) = self.pause_menu.as_ref() {
@@ -3858,9 +3909,13 @@ impl Drawer for PlayDrawer {
                 {
                     r.extend(crate::overlay::rects_dialog_subtitle(size.0, size.1, sub));
                 }
+                let bl2_minimap_ready = self
+                    .ui
+                    .as_ref()
+                    .is_some_and(WindowedUiLayer::is_bl2_minimap_ready);
                 let has_wd3_scope = !bl2_scope_ready && self.scope_overlay.is_some();
                 if has_wd3_scope
-                    || self.minimap.is_some()
+                    || (!bl2_minimap_ready && self.minimap.is_some())
                     || self.hitmarker.is_some()
                     || !self.directional_damage.is_empty()
                     || !self.xp_popups.is_empty()
@@ -3873,7 +3928,9 @@ impl Drawer for PlayDrawer {
                     {
                         wd3.push_scope_overlay(size, scope);
                     }
-                    if let Some(ref mm) = self.minimap {
+                    if !bl2_minimap_ready
+                        && let Some(ref mm) = self.minimap
+                    {
                         wd3.push_minimap(size, mm);
                     }
                     if let Some(ref hm) = self.hitmarker {

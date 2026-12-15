@@ -5872,10 +5872,35 @@ fn wab_front_end_script_directive_keyboard_navigation_and_quit() {
     let s_back = sim.step(&[HostCommand::PlayActions(cancel)], FRAME_60).unwrap();
     assert_eq!(s_back.front_end_menu.as_ref().unwrap().page, FrontEndPage::Main);
 
-    // Move Up from Select Character (2) to New Game (1) and press Enter -> closes Front-End into live play!
+    // Move Up from Select Character (2) to New Game (1) and press Enter -> opens New Game character select!
     let mut up = PlayActions::default();
     up.ui_nav = -1;
     let _ = sim.step(&[HostCommand::PlayActions(up)], FRAME_60).unwrap();
+    let s_new_char = sim.step(&[HostCommand::PlayActions(confirm)], FRAME_60).unwrap();
+    assert_eq!(
+        s_new_char.front_end_menu.as_ref().unwrap().page,
+        FrontEndPage::SelectCharacter
+    );
+    assert!(s_new_char.front_end_menu.as_ref().unwrap().new_game_select);
+    // Pressing Escape from New Game character select returns to Main with NEW GAME (index 1) focused!
+    let s_back_ng = sim.step(&[HostCommand::PlayActions(cancel)], FRAME_60).unwrap();
+    assert_eq!(s_back_ng.front_end_menu.as_ref().unwrap().page, FrontEndPage::Main);
+    assert_eq!(s_back_ng.front_end_menu.as_ref().unwrap().selected_index, 1);
+    assert!(!s_back_ng.front_end_menu.as_ref().unwrap().new_game_select);
+    // Navigate down to Options (3), open it, and verify Escape returns to Main on Options (3).
+    let mut down2 = PlayActions::default();
+    down2.ui_nav = 2;
+    let _ = sim.step(&[HostCommand::PlayActions(down2)], FRAME_60).unwrap();
+    let s_opt = sim.step(&[HostCommand::PlayActions(confirm)], FRAME_60).unwrap();
+    assert_eq!(s_opt.front_end_menu.as_ref().unwrap().page, FrontEndPage::Options);
+    let s_back_opt = sim.step(&[HostCommand::PlayActions(cancel)], FRAME_60).unwrap();
+    assert_eq!(s_back_opt.front_end_menu.as_ref().unwrap().page, FrontEndPage::Main);
+    assert_eq!(s_back_opt.front_end_menu.as_ref().unwrap().selected_index, 3);
+    // Move back up to New Game (1), enter New Game character select, and confirm Siren -> live play!
+    let mut up2 = PlayActions::default();
+    up2.ui_nav = -2;
+    let _ = sim.step(&[HostCommand::PlayActions(up2)], FRAME_60).unwrap();
+    let _ = sim.step(&[HostCommand::PlayActions(confirm)], FRAME_60).unwrap();
     let s_play = sim.step(&[HostCommand::PlayActions(confirm)], FRAME_60).unwrap();
     assert!(
         s_play.front_end_menu.is_none(),
@@ -8743,4 +8768,120 @@ fn parity_wire_continue_session_clears_glacial_profile_and_menumap_new_game_pres
     assert!((ng_hud.max_health.unwrap_or(0.0) - 90.0).abs() < 1e-3);
     assert!((ng_hud.max_shield.unwrap_or(-1.0)).abs() < 1e-3);
     assert_eq!(ng_snap.grenade_counts, Some((0, 0)));
+}
+
+#[test]
+fn player_sprint_shift_toggle_hold_speed_fov_and_cancel_rules() {
+    let mut sim = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())));
+    let base_speed = sim.mover().params.ground_speed;
+    assert!((base_speed - 440.0).abs() < 1e-6);
+    assert!(!sim.is_sprinting());
+
+    // 0. While airborne (pawn spawns 40 uu above the floor), pressing Shift + W queues sprint intent
+    //    without starting sprint in mid-air, then begins sprinting automatically upon landing.
+    let mut inp = PlayInput {
+        forward: true,
+        fast: true,
+        ..PlayInput::default()
+    };
+    sim.step(&[HostCommand::Play(inp)], FRAME_60).unwrap();
+    assert!(!sim.is_sprinting(), "cannot begin sprint while airborne");
+    // Release Shift while still falling — pending `sprint_wanted` engages once the pawn lands.
+    inp.fast = false;
+    for _ in 0..45 {
+        sim.step(&[HostCommand::Play(inp)], FRAME_60).unwrap();
+    }
+    assert_eq!(sim.mover().physics, Physics::Walking, "pawn must have landed on the floor");
+    assert!(sim.is_sprinting(), "queued Shift + W must start sprinting upon landing");
+    assert!(
+        (sim.mover().params.ground_speed - base_speed * SPRINT_SPEED_MULTIPLIER).abs() < 1e-4,
+        "sprint speed should be 1.35x base (594 uu/s), got {}",
+        sim.mover().params.ground_speed
+    );
+
+    // 1. Continuing to hold W without Shift keeps sprinting (BL2 PC toggle-sprint feel) and widens FOV.
+    for _ in 0..10 {
+        sim.step(&[HostCommand::Play(inp)], FRAME_60).unwrap();
+    }
+    assert!(sim.is_sprinting(), "releasing Shift while still holding W keeps sprinting");
+    assert!(
+        sim.effective_fov_deg() > PLAY_DEFAULT_FOV_DEG as f32 + 2.0,
+        "sprinting should widen effective FOV, got {}",
+        sim.effective_fov_deg()
+    );
+
+    // 2. Active sprint continues smoothly through a jump (`Physics::Falling`).
+    inp.jump = true;
+    sim.step(&[HostCommand::Play(inp)], FRAME_60).unwrap();
+    inp.jump = false;
+    sim.step(&[HostCommand::Play(inp)], FRAME_60).unwrap();
+    assert!(sim.is_sprinting(), "active sprint must continue in the air across a jump");
+
+    // Land back on the floor (JumpZ 630 / gravity ~500 => ~2.5s hang time).
+    for _ in 0..180 {
+        sim.step(&[HostCommand::Play(inp)], FRAME_60).unwrap();
+    }
+    assert_eq!(sim.mover().physics, Physics::Walking, "pawn must have landed after jump");
+
+    // 3. Pressing Shift again while sprinting toggles sprint off cleanly even while Shift stays held.
+    inp.fast = true;
+    sim.step(&[HostCommand::Play(inp)], FRAME_60).unwrap();
+    assert!(!sim.is_sprinting(), "second Shift press must toggle sprint off");
+    sim.step(&[HostCommand::Play(inp)], FRAME_60).unwrap();
+    assert!(!sim.is_sprinting(), "holding Shift after toggle-off must not immediately re-enter sprint");
+
+    // Release Shift, then hold Shift + W -> enters sprint again.
+    inp.fast = false;
+    sim.step(&[HostCommand::Play(inp)], FRAME_60).unwrap();
+    inp.fast = true;
+    sim.step(&[HostCommand::Play(inp)], FRAME_60).unwrap();
+    assert!(sim.is_sprinting(), "fresh Shift + W must enter sprint");
+
+    // 4. Firing cancels sprint immediately and restores normal ground speed.
+    inp.fire = true;
+    sim.step(&[HostCommand::Play(inp)], FRAME_60).unwrap();
+    assert!(!sim.is_sprinting(), "firing must cancel sprint");
+    assert!((sim.mover().params.ground_speed - base_speed).abs() < 1e-4);
+
+    // 5. Releasing forward movement (strafing only / standing still) cancels sprint.
+    inp.fire = false;
+    inp.fast = false;
+    sim.step(&[HostCommand::Play(inp)], FRAME_60).unwrap();
+    inp.fast = true;
+    sim.step(&[HostCommand::Play(inp)], FRAME_60).unwrap();
+    assert!(sim.is_sprinting());
+    inp.forward = false;
+    inp.left = true;
+    sim.step(&[HostCommand::Play(inp)], FRAME_60).unwrap();
+    assert!(!sim.is_sprinting(), "pure strafe without forward input must stop sprint");
+
+    // 6. Tapping Shift while stationary must NOT latch sprint_wanted indefinitely for a later W press.
+    inp.left = false;
+    inp.fast = false;
+    sim.step(&[HostCommand::Play(inp)], FRAME_60).unwrap();
+    inp.fast = true;
+    sim.step(&[HostCommand::Play(inp)], FRAME_60).unwrap();
+    inp.fast = false;
+    sim.step(&[HostCommand::Play(inp)], FRAME_60).unwrap();
+    inp.forward = true;
+    sim.step(&[HostCommand::Play(inp)], FRAME_60).unwrap();
+    assert!(!sim.is_sprinting(), "stationary Shift tap must not unexpectedly trigger sprint later");
+
+    // 7. Opening the Pause Menu while sprinting immediately cancels sprint & FOV kick, and resuming
+    //    while holding W does not auto-resume sprint.
+    inp.fast = true;
+    sim.step(&[HostCommand::Play(inp)], FRAME_60).unwrap();
+    inp.fast = false;
+    for _ in 0..8 {
+        sim.step(&[HostCommand::Play(inp)], FRAME_60).unwrap();
+    }
+    assert!(sim.is_sprinting());
+    let mut pause_act = PlayActions::default();
+    pause_act.ui_cancel = true;
+    sim.step(&[HostCommand::Play(inp), HostCommand::PlayActions(pause_act)], FRAME_60).unwrap();
+    assert!(!sim.is_sprinting(), "Pause Menu must cancel active sprint immediately");
+    assert!((sim.effective_fov_deg() - PLAY_DEFAULT_FOV_DEG as f32).abs() < 1e-3);
+    sim.step(&[HostCommand::Play(inp), HostCommand::PlayActions(pause_act)], FRAME_60).unwrap();
+    sim.step(&[HostCommand::Play(inp)], FRAME_60).unwrap();
+    assert!(!sim.is_sprinting(), "resuming from Pause while holding W must not auto-resume sprint");
 }

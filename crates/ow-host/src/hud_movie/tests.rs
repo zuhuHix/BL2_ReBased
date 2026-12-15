@@ -657,7 +657,7 @@ fn from_play_snapshots_supplies_maya_level_8_fallback_and_prefers_live_world() {
     assert_eq!(live.ammo_reserve, Some(60));
     assert_eq!(live.down_phase, DownPhase::BleedingOut);
     assert!((live.bleedout_remaining - 0.5).abs() < 1e-6);
-    assert_eq!(live.use_prompt.as_ref().map(|u| u.text.as_str()), Some("Talk to Claptrap"));
+    assert_eq!(live.use_prompt.as_ref().map(|u| u.text.as_str()), Some("TALK"));
     assert_eq!(live.mission_tracker.as_ref().map(|m| m.mission.as_str()), Some("Plan B"));
     assert_eq!(live.skill_active_remaining, None);
     assert!((live.skill_cooldown_remaining - 0.5).abs() < 1e-4);
@@ -802,10 +802,10 @@ fn use_prompt_infer_from_prompt_classifies_all_interaction_categories() {
     );
     assert_eq!(
         UsePromptState::infer_from_prompt("  [E]   Fast Travel  "),
-        UsePromptState::new("computer", "[E] Fast Travel")
+        UsePromptState::new("computer", "[E] TRAVEL")
     );
 
-    // Shop / Vendor -> `"shop"` (confirmed live CONTROLS.md:156).
+    // Shop / Vendor -> `"shop"` (confirmed live CONTROLS.md:156), displayed in uppercase BL2 style.
     for prompt in [
         "[E] SHOP",
         "[E] Buy",
@@ -817,34 +817,40 @@ fn use_prompt_infer_from_prompt_classifies_all_interaction_categories() {
     ] {
         let inferred = UsePromptState::infer_from_prompt(prompt);
         assert_eq!(inferred.frame, "shop", "prompt={prompt:?}");
-        assert_eq!(inferred.text, prompt);
+        assert_eq!(inferred.text, prompt.to_ascii_uppercase());
     }
 
     // Talk / NPC / Turn-In -> `"talk"` (confirmed live CONTROLS.md:156; outranks `"MARCUS"` / `"ZED"`).
-    for prompt in [
-        "[E] TALK",
-        "[E] Talk to Marcus",
-        "[E] Talk to Dr. Zed",
-        "[E] Speak with Synth NPC",
-        "[E] Turn In Mission",
-        "[E] Accept Mission",
+    for (prompt, expected_text) in [
+        ("[E] TALK", "[E] TALK"),
+        ("[E] Talk to Marcus", "[E] TALK"),
+        ("[E] Talk to Dr. Zed", "[E] TALK"),
+        ("[E] Speak with Synth NPC", "[E] SPEAK WITH SYNTH NPC"),
+        ("[E] Turn In Mission", "[E] TURN IN MISSION"),
+        ("[E] Accept Mission", "[E] ACCEPT MISSION"),
     ] {
         let inferred = UsePromptState::infer_from_prompt(prompt);
         assert_eq!(inferred.frame, "talk", "prompt={prompt:?}");
-        assert_eq!(inferred.text, prompt);
+        assert_eq!(inferred.text, expected_text);
     }
 
-    // Open / Close / Chest / Door -> `"open"` (confirmed live CONTROLS.md:157 for chests).
-    for prompt in [
-        "[E] OPEN",
-        "[E] Open Golden Chest",
-        "[E] Open Sanctuary Door",
-        "[E] Close Sanctuary Door",
-        "[E] Loot Locker",
-    ] {
+    // Loot containers -> `"open"` (chest icon, confirmed live CONTROLS.md:157).
+    for prompt in ["[E] OPEN", "[E] Open Golden Chest", "[E] Loot Locker"] {
         let inferred = UsePromptState::infer_from_prompt(prompt);
         assert_eq!(inferred.frame, "open", "prompt={prompt:?}");
-        assert_eq!(inferred.text, prompt);
+        assert_eq!(inferred.text, prompt.to_ascii_uppercase());
+    }
+
+    // Doors / gates -> `"use"` (pointing hand icon, NOT loot-chest `"open"`).
+    for (prompt, expected_text) in [
+        ("[E] Open Door", "[E] OPEN"),
+        ("[E] Close Door", "[E] CLOSE"),
+        ("[E] Open Sanctuary Door", "[E] OPEN SANCTUARY DOOR"),
+        ("[E] Close Sanctuary Door", "[E] CLOSE SANCTUARY DOOR"),
+    ] {
+        let inferred = UsePromptState::infer_from_prompt(prompt);
+        assert_eq!(inferred.frame, "use", "prompt={prompt:?}");
+        assert_eq!(inferred.text, expected_text);
     }
 
     // Pickups -> `"pickup"` (frame 55; outranks `"AMMO"` so ammo pickups stay `"pickup"`), Equip -> `"guns"` (frame 8).
@@ -855,18 +861,18 @@ fn use_prompt_infer_from_prompt_classifies_all_interaction_categories() {
     ] {
         let inferred = UsePromptState::infer_from_prompt(prompt);
         assert_eq!(inferred.frame, "pickup", "prompt={prompt:?}");
-        assert_eq!(inferred.text, prompt);
+        assert_eq!(inferred.text, prompt.to_ascii_uppercase());
     }
     assert_eq!(
         UsePromptState::infer_from_prompt("[E] Equip Synth Rifle"),
-        UsePromptState::new("guns", "[E] Equip Synth Rifle")
+        UsePromptState::new("guns", "[E] EQUIP SYNTH RIFLE")
     );
 
     // Generic use / default -> `"use"` (word boundaries prevent `"ZED"` in `"Customized"` or `"EARL"` in `"Pearl"`).
     for prompt in ["[E] USE", "[E] Activate Switch", "[E] Customized Station", "[E] Inspect Pearl"] {
         let inferred = UsePromptState::infer_from_prompt(prompt);
         assert_eq!(inferred.frame, "use", "prompt={prompt:?}");
-        assert_eq!(inferred.text, prompt);
+        assert_eq!(inferred.text, prompt.to_ascii_uppercase());
     }
 
     // Empty / whitespace -> `"none"`, empty text.
@@ -942,7 +948,7 @@ fn driver_sync_state_drives_use_prompt_frames_text_visibility_and_clears_to_none
         );
         assert_eq!(
             player.get_variable(handle, "p1.tools.desc").unwrap(),
-            AsValue::String(raw.to_string()),
+            AsValue::String(raw.to_ascii_uppercase()),
             "raw={raw}"
         );
         assert_eq!(

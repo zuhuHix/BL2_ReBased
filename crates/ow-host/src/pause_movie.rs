@@ -647,6 +647,7 @@ impl FrontEndMenuEntry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrontEndMenuAction {
     ContinueSession { save_slot: u32 },
+    OpenNewGame,
     StartNewGame { class: VaultHunterClass },
     OpenSelectCharacter,
     SelectVaultHunter { class: VaultHunterClass },
@@ -671,6 +672,10 @@ pub struct FrontEndMenuState {
     pub saved_character_summary: String,
     pub fast_warp_respawn: bool,
     pub status_hint: Option<String>,
+    /// When `true` on [`FrontEndPage::SelectCharacter`], confirming a Vault Hunter starts a
+    /// New Game (`FrontEndMenuAction::StartNewGame`) instead of merely switching the lobby class
+    /// (matching BL2's Main Menu -> NEW GAME -> Character Select flow; `UNVERIFIED` host stand-in).
+    pub new_game_select: bool,
 }
 
 impl Default for FrontEndMenuState {
@@ -700,6 +705,17 @@ impl FrontEndMenuState {
             },
             fast_warp_respawn: false,
             status_hint: None,
+            new_game_select: false,
+        }
+    }
+
+    /// Header title for the current menu page (`"NEW GAME"` when choosing a Vault Hunter for a
+    /// New Game, otherwise [`FrontEndPage::header_title`]).
+    pub const fn header_title(&self) -> &'static str {
+        if matches!(self.page, FrontEndPage::SelectCharacter) && self.new_game_select {
+            "NEW GAME"
+        } else {
+            self.page.header_title()
         }
     }
 
@@ -817,11 +833,20 @@ impl FrontEndMenuState {
                             save_slot: self.saved_slot_id,
                         })
                     }
-                    FrontEndMenuEntry::NewGame => Some(FrontEndMenuAction::StartNewGame {
-                        class: self.selected_class,
-                    }),
+                    FrontEndMenuEntry::NewGame => {
+                        self.page = FrontEndPage::SelectCharacter;
+                        self.new_game_select = true;
+                        self.selected_index = VaultHunterClass::ALL
+                            .iter()
+                            .position(|c| *c == self.selected_class)
+                            .unwrap_or(0);
+                        self.status_hint =
+                            Some("Select a Vault Hunter to start a New Game".to_string());
+                        Some(FrontEndMenuAction::OpenNewGame)
+                    }
                     FrontEndMenuEntry::SelectCharacter => {
                         self.page = FrontEndPage::SelectCharacter;
+                        self.new_game_select = false;
                         self.selected_index = VaultHunterClass::ALL
                             .iter()
                             .position(|c| *c == self.selected_class)
@@ -830,6 +855,7 @@ impl FrontEndMenuState {
                     }
                     FrontEndMenuEntry::Options => {
                         self.page = FrontEndPage::Options;
+                        self.new_game_select = false;
                         self.selected_index = 0;
                         Some(FrontEndMenuAction::OpenOptions)
                     }
@@ -840,6 +866,11 @@ impl FrontEndMenuState {
                 let idx = self.selected_index.min(VaultHunterClass::ALL.len() - 1);
                 let class = VaultHunterClass::ALL[idx];
                 self.selected_class = class;
+                if self.new_game_select {
+                    self.new_game_select = false;
+                    self.status_hint = None;
+                    return Some(FrontEndMenuAction::StartNewGame { class });
+                }
                 self.status_hint = Some(if class.playable_in_vertical_slice() {
                     format!(
                         "Selected {} ({} - {})",
@@ -893,8 +924,11 @@ impl FrontEndMenuState {
         match self.page {
             FrontEndPage::Main => None,
             FrontEndPage::SelectCharacter => {
+                let was_new_game = self.new_game_select;
                 self.page = FrontEndPage::Main;
-                self.selected_index = 2;
+                self.new_game_select = false;
+                self.status_hint = None;
+                self.selected_index = if was_new_game { 1 } else { 2 };
                 Some(FrontEndMenuAction::BackToMain)
             }
             FrontEndPage::Options => {
@@ -2387,7 +2421,10 @@ impl Bl2PauseMovieDriver {
         // 1. Header (`menu.inner.menuHeader.menuHeaderText`): page heading in `$WillowBody`
         //    (`size="18"`, `#A4E8F3`, matching `DefineEditText` id 168 & `00b_menu.png`).
         if self.boot_report.has_header {
-            let header_html = format_front_end_header_html(state.page);
+            let header_html = format!(
+                "<p align=\"left\"><font face=\"{MENU_HEADER_FONT}\" size=\"{MENU_HEADER_SIZE}\" color=\"{MENU_HEADER_COLOR}\">{}</font></p>",
+                escape_flash_html(state.header_title()),
+            );
             let _ = self.set_bool(player, "menu.inner.menuHeader.menuHeaderText.embedFonts", true);
             let _ = self.set_html_text(player, "menu.inner.menuHeader.menuHeaderText", &header_html);
         }
@@ -3827,12 +3864,31 @@ mod tests {
                 "QUIT",
             ]
         );
+        // Selecting NEW GAME opens the New Game character-selection sub-page first (matching BL2),
+        // and confirming a Vault Hunter on that sub-page emits StartNewGame { class }.
+        assert_eq!(
+            no_save.activate_selected(),
+            Some(FrontEndMenuAction::OpenNewGame)
+        );
+        assert_eq!(no_save.page, FrontEndPage::SelectCharacter);
+        assert!(no_save.new_game_select);
+        assert_eq!(no_save.header_title(), "NEW GAME");
         assert_eq!(
             no_save.activate_selected(),
             Some(FrontEndMenuAction::StartNewGame {
                 class: VaultHunterClass::Siren,
             })
         );
+        assert!(!no_save.new_game_select);
+
+        // Re-open New Game and verify Escape returns cleanly to Main on NEW GAME (index 1).
+        no_save.page = FrontEndPage::Main;
+        no_save.selected_index = 1;
+        assert_eq!(no_save.activate_selected(), Some(FrontEndMenuAction::OpenNewGame));
+        assert_eq!(no_save.back(), Some(FrontEndMenuAction::BackToMain));
+        assert_eq!(no_save.page, FrontEndPage::Main);
+        assert_eq!(no_save.selected_index, 1);
+        assert!(!no_save.new_game_select);
 
         // Wrapping up from NewGame (1) skips disabled Continue (0) and lands on Quit (4).
         no_save.move_selection(-1);

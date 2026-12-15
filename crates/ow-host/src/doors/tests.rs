@@ -322,3 +322,188 @@ fn sanctuary_real_install_doors_discover_and_animate() {
         assert!(d.collision_enabled, "door {i} collision should be re-enabled when closed");
     }
 }
+
+#[test]
+fn attached_door_window_moves_and_toggles_collision_with_parent_door() {
+    let (mut scene, _base_collision, hinged_key, _) = synthetic_scene_and_collision();
+    scene.meshes.insert(
+        "Prop_Glass.Meshes.PortholeGlass_01".into(),
+        synthetic_door_mesh([-12.0, -18.0, -18.0], [12.0, 18.0, 18.0]),
+    );
+    scene.meshes.insert(
+        "Prop_Walls.Meshes.DoorFrame_01".into(),
+        synthetic_door_mesh([-8.0, -60.0, 0.0], [24.0, 60.0, 210.0]),
+    );
+
+    let porthole_key = ExportKey { level: 0, export: 20 };
+    let frame_key = ExportKey { level: 0, export: 21 };
+
+    let make_pose = |loc: [f32; 3]| Pose::Attached {
+        actor: ActorPose {
+            location: loc,
+            rotation: Rotator::default(),
+            draw_scale: 1.0,
+            draw_scale3d: [1.0; 3],
+        },
+        component: ComponentPose {
+            translation: [0.0; 3],
+            rotation: Rotator::default(),
+            scale: 1.0,
+            scale3d: [1.0; 3],
+        },
+    };
+
+    // Porthole glass inset inside the hinged door (door world AABB is [200..216, -50..50, 0..200]).
+    scene.placements.insert(
+        porthole_key,
+        Placement {
+            path: "TheWorld.PersistentLevel.StaticMeshActor_9.StaticMeshComponent_0".into(),
+            owner_class: "Engine.StaticMeshActor".into(),
+            mesh: "Prop_Glass.Meshes.PortholeGlass_01".into(),
+            pose: make_pose([208.0, 0.0, 130.0]),
+            hidden: HiddenFlags::default(),
+            materials: Vec::new(),
+        },
+    );
+    // Structural frame surrounding the doorway must NEVER attach to the door.
+    scene.placements.insert(
+        frame_key,
+        Placement {
+            path: "TheWorld.PersistentLevel.StaticMeshActor_10.StaticMeshComponent_0".into(),
+            owner_class: "Engine.StaticMeshActor".into(),
+            mesh: "Prop_Walls.Meshes.DoorFrame_01".into(),
+            pose: make_pose([200.0, 0.0, 0.0]),
+            hidden: HiddenFlags::default(),
+            materials: Vec::new(),
+        },
+    );
+
+    let door_brush = Brush::from_hull(
+        &[
+            [200.0, -50.0, 0.0],
+            [216.0, -50.0, 0.0],
+            [200.0, 50.0, 0.0],
+            [216.0, 50.0, 0.0],
+            [200.0, -50.0, 200.0],
+            [216.0, -50.0, 200.0],
+            [200.0, 50.0, 200.0],
+            [216.0, 50.0, 200.0],
+        ],
+        &[],
+        10,
+    )
+    .unwrap();
+    let porthole_brush = Brush::from_hull(
+        &[
+            [196.0, -18.0, 112.0],
+            [220.0, -18.0, 112.0],
+            [196.0, 18.0, 112.0],
+            [220.0, 18.0, 112.0],
+            [196.0, -18.0, 148.0],
+            [220.0, -18.0, 148.0],
+            [196.0, 18.0, 148.0],
+            [220.0, 18.0, 148.0],
+        ],
+        &[],
+        20,
+    )
+    .unwrap();
+
+    let mut map = DetMap::new();
+    map.insert(hinged_key, 10);
+    map.insert(porthole_key, 20);
+    let collision = LevelCollision::from_world(CollisionWorld::new(vec![door_brush, porthole_brush]), map);
+
+    let att_keys = door_attachment_keys(&scene);
+    assert!(att_keys.contains(&porthole_key), "porthole glass must be marked dynamic for GPU updates");
+    assert!(!att_keys.contains(&frame_key), "door frame must not attach");
+
+    let mut state = DoorsState::from_scene(&scene, &collision);
+    let door_idx = state
+        .doors()
+        .iter()
+        .position(|d| d.key == hinged_key)
+        .expect("hinged door discovered");
+    assert_eq!(state.doors()[door_idx].attachments.len(), 1);
+    assert_eq!(state.doors()[door_idx].attachments[0].key, porthole_key);
+    assert_eq!(state.doors()[door_idx].attachments[0].collision_source, Some(20));
+
+    // Aiming directly at the porthole glass does not occlude its parent door.
+    let prompt = state.update_aim(&collision.world, [100.0, 0.0, 130.0], Rotator::default());
+    assert_eq!(prompt.as_deref(), Some("[E] Open Door"));
+
+    // Open the door and step to completion: the porthole moves in lockstep and disables collision.
+    let att_rest_mat = world_affine(&scene.placements.get(&porthole_key).unwrap().pose)
+        .unwrap()
+        .to_engine()
+        .cols;
+    assert_eq!(state.toggle_index(door_idx), Some(DoorAudioCue::Open));
+    let player_shape = Shape::Cylinder {
+        radius: 42.0,
+        half_height: 80.0,
+    };
+    let mut last_att_update = None;
+    for _ in 0..60 {
+        let updates = state.step(1.0 / 60.0, [50.0, 0.0, 80.0], &player_shape);
+        if let Some(u) = updates.into_iter().find(|u| u.key == porthole_key) {
+            last_att_update = Some(u);
+        }
+    }
+    let open_att = last_att_update.expect("porthole must emit transform updates when parent door opens");
+    assert_ne!(open_att.world_matrix, att_rest_mat, "porthole transform must swing with the door");
+    assert_eq!(open_att.collision_source, Some(20));
+    assert!(!open_att.collision_enabled, "porthole collision must disable when door opens");
+
+    // Closing the door swings the porthole back to rest and re-enables its collision.
+    assert_eq!(state.toggle_index(door_idx), Some(DoorAudioCue::Close));
+    let mut closed_att_update = None;
+    for _ in 0..60 {
+        let updates = state.step(1.0 / 60.0, [50.0, 0.0, 80.0], &player_shape);
+        if let Some(u) = updates.into_iter().find(|u| u.key == porthole_key) {
+            closed_att_update = Some(u);
+        }
+    }
+    let closed_att = closed_att_update.expect("porthole must emit updates when closing");
+    assert!(closed_att.collision_enabled, "porthole collision must re-enable when door closes");
+    for col in 0..4 {
+        for row in 0..4 {
+            assert!(
+                (closed_att.world_matrix[col][row] - att_rest_mat[col][row]).abs() < 1e-3,
+                "porthole did not return to rest matrix at [{col}][{row}]"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires local Borderlands 2 installation (Glacial_P.upk)"]
+fn glacial_p_door_attachments_real_install() {
+    let cooked = Path::new(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2\WillowGame\CookedPCConsole");
+    if !cooked.is_dir() {
+        return;
+    }
+    let loaded = ow_assets::movement::sanctuary::load(cooked, "Glacial_P")
+        .expect("load Glacial_P");
+    let state = DoorsState::from_scene(&loaded.scene, &loaded.collision);
+    println!("Glacial_P: {} doors discovered", state.len());
+    for (i, d) in state.doors().iter().enumerate() {
+        println!(
+            "  DOOR[{i}]: mesh={} path={} col={:?} attachments={}",
+            d.mesh,
+            d.path,
+            d.collision_source,
+            d.attachments.len()
+        );
+        for att in &d.attachments {
+            let p = loaded.scene.placements.get(&att.key);
+            println!(
+                "    ATT: key={:?} owner={} mesh={} col={:?}",
+                att.key,
+                p.map(|x| x.owner_class.as_str()).unwrap_or("?"),
+                p.map(|x| x.mesh.as_str()).unwrap_or("?"),
+                att.collision_source
+            );
+        }
+    }
+    assert!(!state.is_empty());
+}

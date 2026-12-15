@@ -1258,7 +1258,18 @@ impl PlayWorld {
                     bridge.request_grab_restore();
                 }
             }
+            FrontEndMenuAction::OpenNewGame => {
+                self.front_end_menu.page = FrontEndPage::SelectCharacter;
+                self.front_end_menu.new_game_select = true;
+                self.front_end_menu.selected_index = VaultHunterClass::ALL
+                    .iter()
+                    .position(|c| *c == self.front_end_menu.selected_class)
+                    .unwrap_or(0);
+                self.front_end_menu.status_hint =
+                    Some("Select a Vault Hunter to start a New Game".to_string());
+            }
             FrontEndMenuAction::StartNewGame { class } => {
+                self.front_end_menu.new_game_select = false;
                 self.pending_continue_save = None;
                 self.select_vault_hunter(class);
                 self.saved_campaign_state = Some(CampaignSaveState::new_game_opening());
@@ -1313,6 +1324,7 @@ impl PlayWorld {
             }
             FrontEndMenuAction::OpenSelectCharacter => {
                 self.front_end_menu.page = FrontEndPage::SelectCharacter;
+                self.front_end_menu.new_game_select = false;
                 self.front_end_menu.selected_index = VaultHunterClass::ALL
                     .iter()
                     .position(|c| *c == self.front_end_menu.selected_class)
@@ -1324,6 +1336,7 @@ impl PlayWorld {
             }
             FrontEndMenuAction::OpenOptions => {
                 self.front_end_menu.page = FrontEndPage::Options;
+                self.front_end_menu.new_game_select = false;
                 self.front_end_menu.selected_index = 0;
             }
             FrontEndMenuAction::ToggleFastWarpRespawn => {
@@ -1333,7 +1346,12 @@ impl PlayWorld {
                 self.pause_menu.fast_warp_respawn = is_fast;
             }
             FrontEndMenuAction::BackToMain => {
-                self.front_end_menu.page = FrontEndPage::Main;
+                if self.front_end_menu.page != FrontEndPage::Main {
+                    let _ = self.front_end_menu.back();
+                } else {
+                    self.front_end_menu.new_game_select = false;
+                    self.front_end_menu.status_hint = None;
+                }
                 self.front_end_menu.move_selection(0);
             }
             FrontEndMenuAction::Quit => {
