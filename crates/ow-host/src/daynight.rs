@@ -45,6 +45,10 @@ pub const GLACIAL_INITIAL_CYCLE_FRACTION: f32 = 0.36;
 /// **UNVERIFIED**).
 pub const DEFAULT_DAYTIME_CYCLE_FRACTION: f32 = 0.0;
 
+/// Default real-time duration (seconds) of one full Pandora day/night Matinee cycle in `--play`
+/// (`24 minutes = 1440 s`, **UNVERIFIED** host pacing stand-in; never mutates simulation state).
+pub const DEFAULT_PANDORA_DAY_REAL_SECONDS: f32 = 24.0 * 60.0;
+
 /// Scoped `ArrayTyper` for UE3 Matinee `InterpData`, `InterpGroup`, and `InterpTrack*` tagged
 /// property streams. Unknown arrays remain `PropValue::Raw` without failing.
 struct DayNightArrayTyper;
@@ -428,7 +432,7 @@ impl DayNightCycle {
 /// Whether `SceneLights::read` should apply `DayNightCycle::initial_time_for_map` automatically on
 /// load (`Glacial_P` only, where live `Borderlands2.exe` confirmed the Day/Night Matinee drives the
 /// opening cool arctic lighting; leaves `Sanctuary_P` static daytime lighting untouched).
-pub(crate) fn should_apply_initial_on_load(map_name: &str) -> bool {
+pub fn should_apply_initial_on_load(map_name: &str) -> bool {
     is_glacial_map(map_name)
 }
 

@@ -3792,6 +3792,13 @@ impl SceneRenderer {
         self.postprocess.set_lut(device, queue, lut);
     }
 
+    /// Updates the active scene directional/sky/fog [`Lighting`] uploaded on subsequent frames
+    /// (zero GPU allocation; used by live Pandora Day/Night Matinee progression in `PlayDrawer`;
+    /// lane PERF-WIRE, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** live progression).
+    pub fn set_lighting(&mut self, lighting: Lighting) {
+        self.lighting = lighting;
+    }
+
     /// Enables or disables HDR post-processing (bloom, reverse-Z SSAO, filmic tone mapping, grading).
     /// When disabled, the HDR scene pass resolves linearly into `target` (preserving comic ink if enabled).
     pub fn set_hdr_post_process(&mut self, enabled: bool) {
