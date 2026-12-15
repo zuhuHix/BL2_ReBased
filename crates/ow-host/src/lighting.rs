@@ -84,6 +84,9 @@ pub const MAX_FALLOFF_EXPONENT: f32 = 16.0;
 pub const DEFAULT_POINT_LIGHT_RADIUS: f32 = 1024.0;
 /// Default UE3 `SpotLightComponent.OuterConeAngle` fallback when undeclared on a component class (**UNVERIFIED**).
 pub const DEFAULT_SPOT_OUTER_CONE_DEG: f32 = 44.0;
+/// Maximum simultaneous height-fog layers collected per scene (matching UE3's 4 height-fog layer cap;
+/// **UNVERIFIED** for BL2 multi-layer compositing order).
+pub const MAX_HEIGHT_FOG_LAYERS: usize = 4;
 /// Maximum simultaneous transient combat lights tracked by [`TransientLightPool`] (**UNVERIFIED** host stand-in).
 pub const MAX_TRANSIENT_LIGHTS: usize = 16;
 /// Default muzzle flash peak intensity (**UNVERIFIED** host stand-in).
@@ -789,6 +792,10 @@ pub struct HeightFog {
     pub height_falloff: Option<f32>,
     /// Optional maximum opacity (`ExponentialHeightFogComponent.FogMaxOpacity`).
     pub max_opacity: Option<f32>,
+    /// `true` when this persistent-level `HeightFogComponent` had `bEnabled = false` statically in `.upk`
+    /// and was included via Kismet toggle detection (confirmed live in `Borderlands2.exe` on `Glacial_P`
+    /// via 2026-12-15 bl-sdk session; **UNVERIFIED** heuristic for non-Glacial maps).
+    pub kismet_activated: bool,
 }
 
 impl Default for HeightFog {
@@ -805,6 +812,7 @@ impl Default for HeightFog {
             is_exponential: false,
             height_falloff: None,
             max_opacity: None,
+            kismet_activated: false,
         }
     }
 }
@@ -1080,8 +1088,15 @@ pub struct SceneLights {
     pub skies: usize,
     /// Decoded dynamic point and spot lights across the scene's levels (UNVERIFIED host approximation).
     pub dynamic_lights: Vec<DynamicLight>,
-    /// First enabled `Engine.HeightFogComponent` found in the scene's levels (UNVERIFIED host approximation).
+    /// Primary enabled `Engine.HeightFogComponent` / `Engine.ExponentialHeightFogComponent` layer
+    /// (`height_fogs.first().cloned()`, preserved for backwards compatibility; UNVERIFIED host approximation).
     pub height_fog: Option<HeightFog>,
+    /// All active `Engine.HeightFogComponent` / `Engine.ExponentialHeightFogComponent` layers across
+    /// persistent and streaming levels (including Kismet-activated persistent `HeightFogComponent`s),
+    /// sorted deterministically and capped at [`MAX_HEIGHT_FOG_LAYERS`] (4, matching UE3).
+    /// Dual-layer activation on `Glacial_P` (`Glacial_P.HeightFog_0` + `Glacial_Light.HeightFog_0`) was
+    /// confirmed live in `Borderlands2.exe` (2026-12-15 bl-sdk session); compositing remains **UNVERIFIED**.
+    pub height_fogs: Vec<HeightFog>,
     /// Selected global post-process settings from unbound `PostProcessVolume` (highest priority) or
     /// `WorldInfo.DefaultPostProcessSettings` (**UNVERIFIED** host approximation).
     pub post_process: Option<PostProcessSettings>,
@@ -1138,8 +1153,14 @@ impl SceneLights {
         let mut lights = SceneLights::default();
         let mut world_info_pp: Option<PostProcessSettings> = None;
         let mut seen_light_components: DetSet<(PackageId, i32)> = DetSet::new();
-        for level in &scene.levels {
+        let mut collected_fogs: Vec<HeightFog> = Vec::new();
+        let mut persistent_disabled_fogs: Vec<(PackageId, i32, i32, HeightFog)> = Vec::new();
+        let mut persistent_has_kismet_toggle = false;
+        let mut persistent_kismet_fog_targets: DetSet<(PackageId, i32)> = DetSet::new();
+        for (level_idx, level) in scene.levels.iter().enumerate() {
             let package = level.package;
+            let is_persistent_level =
+                level_idx == 0 || level.name.eq_ignore_ascii_case(&scene.map);
             let count = defs.packages().get(package).exports.len();
             for index in 1..=i32::try_from(count).unwrap_or(i32::MAX) {
                 let (class, path, outer, outer_class) = {
@@ -1168,6 +1189,27 @@ impl SceneLights {
                         outer_class,
                     )
                 };
+                if is_persistent_level {
+                    let class_leaf = class.rsplit('.').next().unwrap_or(class.as_str());
+                    if matches!(class_leaf, "SeqAct_Toggle" | "SeqAct_Interp") {
+                        persistent_has_kismet_toggle = true;
+                        let pkg = defs.packages().get(package);
+                        collect_kismet_height_fog_refs(
+                            pkg,
+                            package,
+                            index,
+                            &mut persistent_kismet_fog_targets,
+                        );
+                    } else if class_leaf == "SeqVar_Object" {
+                        let pkg = defs.packages().get(package);
+                        collect_kismet_height_fog_refs(
+                            pkg,
+                            package,
+                            index,
+                            &mut persistent_kismet_fog_targets,
+                        );
+                    }
+                }
                 match class.as_str() {
                     "Engine.LightMapTexture2D" => {
                         lights.lightmaps.light_map_textures += 1;
@@ -1221,33 +1263,34 @@ impl SceneLights {
                         }
                     }
                     "Engine.HeightFogComponent" if path.starts_with("TheWorld.PersistentLevel.") => {
-                        if lights.height_fog.is_none() {
-                            match read_height_fog(defs, space, package, index) {
-                                Ok(Some(fog)) => {
-                                    lights.height_fog = Some(HeightFog {
-                                        path,
-                                        level: level.name.clone(),
-                                        ..fog
-                                    });
+                        match read_height_fog_raw(defs, space, package, index) {
+                            Ok(Some((fog, enabled))) => {
+                                let full_fog = HeightFog {
+                                    path,
+                                    level: level.name.clone(),
+                                    ..fog
+                                };
+                                if enabled {
+                                    collected_fogs.push(full_fog);
+                                } else if is_persistent_level {
+                                    persistent_disabled_fogs.push((package, index, outer, full_fog));
                                 }
-                                Ok(None) => {}
-                                Err(e) => lights.errors.push(format!("{}:{path}: {e}", level.name)),
                             }
+                            Ok(None) => {}
+                            Err(e) => lights.errors.push(format!("{}:{path}: {e}", level.name)),
                         }
                     }
                     "Engine.ExponentialHeightFogComponent" if path.starts_with("TheWorld.PersistentLevel.") => {
-                        if lights.height_fog.is_none() {
-                            match read_exponential_height_fog(defs, space, package, index) {
-                                Ok(Some(fog)) => {
-                                    lights.height_fog = Some(HeightFog {
-                                        path,
-                                        level: level.name.clone(),
-                                        ..fog
-                                    });
-                                }
-                                Ok(None) => {}
-                                Err(e) => lights.errors.push(format!("{}:{path}: {e}", level.name)),
+                        match read_exponential_height_fog(defs, space, package, index) {
+                            Ok(Some(fog)) => {
+                                collected_fogs.push(HeightFog {
+                                    path,
+                                    level: level.name.clone(),
+                                    ..fog
+                                });
                             }
+                            Ok(None) => {}
+                            Err(e) => lights.errors.push(format!("{}:{path}: {e}", level.name)),
                         }
                     }
                     _ if is_static_light_collection_class(&class) && is_placed_level_path(&path) => {
@@ -1332,6 +1375,27 @@ impl SceneLights {
                 }
             }
         }
+        // Activate persistent-level disabled HeightFogComponents explicitly referenced by persistent Kismet
+        // alongside a SeqAct_Toggle/SeqAct_Interp (confirmed live in Borderlands2.exe on Glacial_P via
+        // 2026-12-15 bl-sdk session where SeqVar_Object targets HeightFog_0; UNVERIFIED for non-Glacial maps).
+        for (pkg, comp_idx, outer_idx, mut fog) in persistent_disabled_fogs {
+            let referenced = persistent_kismet_fog_targets.contains(&(pkg, comp_idx))
+                || (outer_idx > 0 && persistent_kismet_fog_targets.contains(&(pkg, outer_idx)));
+            if referenced && persistent_has_kismet_toggle {
+                fog.kismet_activated = true;
+                collected_fogs.push(fog);
+            }
+        }
+        collected_fogs.sort_by(|a, b| {
+            a.start_distance
+                .total_cmp(&b.start_distance)
+                .then_with(|| b.density.total_cmp(&a.density))
+                .then_with(|| a.level.cmp(&b.level))
+                .then_with(|| a.path.cmp(&b.path))
+        });
+        collected_fogs.truncate(MAX_HEIGHT_FOG_LAYERS);
+        lights.height_fog = collected_fogs.first().cloned();
+        lights.height_fogs = collected_fogs;
         lights.post_process = select_global_post_process(world_info_pp, &lights.post_process_volumes);
         lights
     }
@@ -1452,32 +1516,110 @@ pub fn anchored_tags(
     }
 }
 
-/// A sky light component's colours and brightnesses, through the store (path and level filled by the caller).
+/// A sky light component's colours and brightnesses, through the store (with raw tagged fallback for
+/// synthetic packages lacking full Engine CDO schemas; path and level filled by the caller).
 fn read_sky(
     defs: &mut DefStore,
     space: &mut ObjectSpace,
     package: u32,
     index: i32,
 ) -> Result<SkyLight, String> {
-    let o = defs
-        .load_export(space, package, index, PropertyPrefix::Component)
-        .map_err(|e| e.to_string())?;
-    let color = |name: &str| -> Result<[f32; 3], String> {
-        let v = read(space, o, name)?.ok_or_else(|| format!("the class declares no {name}"))?;
-        let byte = |c: &str| match struct_field(space, v, c) {
-            Some(Value::Byte(b)) => Ok(*b),
-            _ => Err(format!("{name}.{c} is not a byte")),
+    if let Ok(o) = defs.load_export(space, package, index, PropertyPrefix::Component) {
+        let color = |name: &str| -> Result<[f32; 3], String> {
+            let v = read(space, o, name)?.ok_or_else(|| format!("the class declares no {name}"))?;
+            let byte = |c: &str| match struct_field(space, v, c) {
+                Some(Value::Byte(b)) => Ok(*b),
+                _ => Err(format!("{name}.{c} is not a byte")),
+            };
+            Ok(linear_color([byte("R")?, byte("G")?, byte("B")?]))
         };
-        Ok(linear_color([byte("R")?, byte("G")?, byte("B")?]))
-    };
+        return Ok(SkyLight {
+            path: String::new(),
+            level: String::new(),
+            color: color("LightColor")?,
+            brightness: read_float(space, o, "Brightness")?,
+            lower_color: color("LowerColor")?,
+            lower_brightness: read_float(space, o, "LowerBrightness")?,
+        });
+    }
+
+    let pkg = defs.packages().get(package);
+    let tagged = props::read_tagged(pkg, index, PropertyPrefix::Component.bytes(), &NoArrayTypes)
+        .map_err(|e| e.to_string())?;
+    let mut light_color = [1.0f32; 3];
+    let mut brightness = 1.0f32;
+    let mut lower_color = [0.0f32; 3];
+    let mut lower_brightness = 0.0f32;
+    for e in &tagged.entries {
+        match (e.name.as_str(), &e.value) {
+            ("LightColor", PropValue::Struct { fields, .. }) => {
+                if let Some(c) = tagged_color_fields(fields) {
+                    light_color = c;
+                }
+            }
+            ("Brightness", PropValue::Float(f)) if f.is_finite() => brightness = *f,
+            ("LowerColor", PropValue::Struct { fields, .. }) => {
+                if let Some(c) = tagged_color_fields(fields) {
+                    lower_color = c;
+                }
+            }
+            ("LowerBrightness", PropValue::Float(f)) if f.is_finite() => lower_brightness = *f,
+            _ => {}
+        }
+    }
     Ok(SkyLight {
         path: String::new(),
         level: String::new(),
-        color: color("LightColor")?,
-        brightness: read_float(space, o, "Brightness")?,
-        lower_color: color("LowerColor")?,
-        lower_brightness: read_float(space, o, "LowerBrightness")?,
+        color: light_color,
+        brightness: brightness.max(0.0),
+        lower_color,
+        lower_brightness: lower_brightness.max(0.0),
     })
+}
+
+/// Inspects a persistent-level Kismet sequence object (`SeqVar_Object`, `SeqAct_Toggle`, or
+/// `SeqAct_Interp`) for object references pointing to a local `HeightFog` actor or `HeightFogComponent`.
+fn collect_kismet_height_fog_refs(
+    pkg: &Package,
+    package: PackageId,
+    export_index: i32,
+    out: &mut DetSet<(PackageId, i32)>,
+) {
+    let Ok(tagged) = props::read_tagged(pkg, export_index, PropertyPrefix::Ordinary.bytes(), &NoArrayTypes)
+    else {
+        return;
+    };
+    let mut check_ref = |r: i32| {
+        if r <= 0 {
+            return;
+        }
+        let Ok(obj) = pkg.object(r) else {
+            return;
+        };
+        if obj.class == 0 {
+            return;
+        }
+        let Ok(cls) = pkg.path_of(obj.class) else {
+            return;
+        };
+        let leaf = cls.rsplit('.').next().unwrap_or(cls.as_str());
+        if matches!(leaf, "HeightFog" | "HeightFogComponent") {
+            out.insert((package, r));
+        }
+    };
+    for e in &tagged.entries {
+        match (e.name.as_str(), &e.value) {
+            ("ObjValue", PropValue::Object(r)) => check_ref(*r),
+            ("Targets", PropValue::Array(items)) => {
+                for item in items {
+                    if let PropValue::Object(r) = item {
+                        check_ref(*r);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Normalizes `v` in `f64`, returning `None` if zero or non-finite.
@@ -1545,17 +1687,16 @@ fn read_matrix_pos_forward(space: &ObjectSpace, o: ObjRef) -> Option<([f32; 3], 
     }
 }
 
-/// Reads an enabled `Engine.HeightFogComponent` (prefix 8); returns `Ok(None)` when disabled.
-fn read_height_fog(
+/// Reads an `Engine.HeightFogComponent` (prefix 8), returning `(fog, b_enabled)` for any component with
+/// finite positive `Density > 0.0` so callers can detect Kismet-activated persistent layers cleanly.
+fn read_height_fog_raw(
     defs: &mut DefStore,
     space: &mut ObjectSpace,
     package: PackageId,
     index: i32,
-) -> Result<Option<HeightFog>, String> {
+) -> Result<Option<(HeightFog, bool)>, String> {
     if let Ok(o) = defs.load_export(space, package, index, PropertyPrefix::Component) {
-        if matches!(read_bool(space, o, "bEnabled"), Ok(false)) {
-            return Ok(None);
-        }
+        let enabled = !matches!(read_bool(space, o, "bEnabled"), Ok(false));
         let height = read_float(space, o, "Height").unwrap_or(0.0);
         let color = read_color_prop(space, o, "LightColor")?;
         let brightness = read_float(space, o, "LightBrightness").unwrap_or(1.0);
@@ -1573,19 +1714,23 @@ fn read_height_fog(
             return Ok(None);
         }
         let start_distance = start_distance.max(0.0);
-        return Ok(Some(HeightFog {
-            path: String::new(),
-            level: String::new(),
-            height,
-            color,
-            brightness: brightness.max(0.0),
-            density,
-            start_distance,
-            extinction_distance: extinction_distance.max(start_distance),
-            is_exponential: false,
-            height_falloff: None,
-            max_opacity: None,
-        }));
+        return Ok(Some((
+            HeightFog {
+                path: String::new(),
+                level: String::new(),
+                height,
+                color,
+                brightness: brightness.max(0.0),
+                density,
+                start_distance,
+                extinction_distance: extinction_distance.max(start_distance),
+                is_exponential: false,
+                height_falloff: None,
+                max_opacity: None,
+                kismet_activated: false,
+            },
+            enabled,
+        )));
     }
 
     // Raw tagged fallback for minimal/synthetic packages without full Engine CDO schemas.
@@ -1619,8 +1764,7 @@ fn read_height_fog(
     let (Some(color), Some(density)) = (color, density) else {
         return Ok(None);
     };
-    if !enabled
-        || !height.is_finite()
+    if !height.is_finite()
         || !color.iter().all(|c| c.is_finite())
         || !brightness.is_finite()
         || !density.is_finite()
@@ -1631,19 +1775,23 @@ fn read_height_fog(
         return Ok(None);
     }
     let start_distance = start_distance.max(0.0);
-    Ok(Some(HeightFog {
-        path: String::new(),
-        level: String::new(),
-        height,
-        color,
-        brightness: brightness.max(0.0),
-        density,
-        start_distance,
-        extinction_distance: extinction_distance.max(start_distance),
-        is_exponential: false,
-        height_falloff: None,
-        max_opacity: None,
-    }))
+    Ok(Some((
+        HeightFog {
+            path: String::new(),
+            level: String::new(),
+            height,
+            color,
+            brightness: brightness.max(0.0),
+            density,
+            start_distance,
+            extinction_distance: extinction_distance.max(start_distance),
+            is_exponential: false,
+            height_falloff: None,
+            max_opacity: None,
+            kismet_activated: false,
+        },
+        enabled,
+    )))
 }
 
 /// Reads an enabled `Engine.ExponentialHeightFogComponent` (prefix 8); returns `Ok(None)` when disabled.
@@ -1732,6 +1880,7 @@ fn read_exponential_height_fog(
             is_exponential: true,
             height_falloff,
             max_opacity,
+            kismet_activated: false,
         }));
     }
 
@@ -1794,6 +1943,7 @@ fn read_exponential_height_fog(
         is_exponential: true,
         height_falloff,
         max_opacity,
+        kismet_activated: false,
     }))
 }
 

@@ -365,6 +365,9 @@ fn renders_blended_two_layer_terrain_offscreen_with_reverse_z_and_fog() {
         fog_height_falloff: 0.0,
         fog_density: 0.0,
         fog_inscatter_strength: 0.0,
+        fog_is_slab: false,
+        fog_extinction_distance: 100_000.0,
+        fog_secondary: None,
         rim_color: None,
     };
 

@@ -157,6 +157,7 @@ const SHAPE_STATUS: f32 = 10.0;
 const SHAPE_SNOWFLAKE: f32 = 11.0;
 const SHAPE_SNOW_GUST: f32 = 12.0;
 const SHAPE_FLAME_WISP: f32 = 13.0;
+const SHAPE_DRIP: f32 = 14.0;
 
 const _: () = assert!(MAX_AMBIENT_QUADS <= MAX_VFX_QUADS);
 
@@ -178,7 +179,7 @@ struct VertexIn {
     @location(2) color: vec4<f32>,
     // x = shape id (0 tracer, 1 muzzle starburst, 2 impact spark, 3 loot beam, 4 loot gem,
     // 5 smoke wisp, 6 dust mote, 7 holo wisp, 8 brass casing, 9 nova ring, 10 status particle,
-    // 11 snowflake crystal, 12 snow gust wisp, 13 flame plume),
+    // 11 snowflake crystal, 12 snow gust wisp, 13 flame plume, 14 drip droplet),
     // y = animation phase / rotation angle
     @location(3) style: vec2<f32>,
 };
@@ -338,32 +339,32 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         mask = clamp((core + aura) * flicker * (1.0 - smoothstep(0.32, 1.0, r)), 0.0, 1.0);
         rgb = mix(in.color.rgb, vec3<f32>(1.0, 0.97, 0.92) * 2.3, clamp(core * 0.52, 0.0, 1.0));
     } else if (shape < 11.5) {
-        // Crisp soft circular snowflake crystal with subtle 6-fold crystalline facets (UNVERIFIED).
+        // Crisp soft circular snowflake crystal with subtle 6-fold crystalline facets & zero square edge (UNVERIFIED).
         if (r >= 1.0) {
             discard;
         }
         let ang = select(0.0, atan2(uv.y, uv.x), r > 1e-5) + phase * 0.35;
-        let crystal = 0.84 + 0.16 * cos(ang * 6.0);
-        let core = 1.0 - smoothstep(0.18, 0.62, r / crystal);
-        let soft_halo = exp(-r * r * 4.8) * 0.42;
-        let outer_cut = 1.0 - smoothstep(0.65, 1.0, r);
-        mask = clamp((core * 0.88 + soft_halo) * outer_cut, 0.0, 1.0);
-        rgb = mix(in.color.rgb, vec3<f32>(0.96, 0.99, 1.04), clamp(core * 0.55, 0.0, 1.0));
+        let crystal = 0.86 + 0.14 * cos(ang * 6.0);
+        let core = 1.0 - smoothstep(0.16, 0.58, r / crystal);
+        let soft_halo = exp(-r * r * 5.2) * 0.45;
+        let outer_cut = 1.0 - smoothstep(0.62, 0.98, r);
+        mask = clamp((core * 0.92 + soft_halo) * outer_cut, 0.0, 1.0);
+        rgb = mix(in.color.rgb, vec3<f32>(0.98, 1.00, 1.04), clamp(core * 0.58, 0.0, 1.0));
     } else if (shape < 12.5) {
-        // Elongated soft wind-swept translucent snow gust / spindrift wisp (UNVERIFIED).
-        let e_uv = vec2<f32>(uv.x, uv.y * 2.35);
+        // Elongated soft wind-swept translucent snow gust / spindrift wisp with zero square border (UNVERIFIED).
+        let e_uv = vec2<f32>(uv.x, uv.y * 2.25);
         let er = length(e_uv);
         if (er >= 1.0) {
             discard;
         }
-        let radial = clamp(1.0 - smoothstep(0.08, 0.98, er), 0.0, 1.0);
+        let radial = clamp(1.0 - smoothstep(0.06, 0.96, er), 0.0, 1.0);
         let streak_a = 0.5 + 0.5 * sin(uv.x * 5.2 - phase * 2.4 + uv.y * 2.6);
         let streak_b = 0.5 + 0.5 * cos(uv.x * 8.4 - phase * 3.1 - uv.y * 4.2);
-        let wisp = 0.46 + 0.34 * streak_a + 0.20 * streak_b;
-        mask = clamp(pow(radial, 1.45) * wisp, 0.0, 1.0);
-        let highlight = 0.90 + 0.14 * clamp(uv.y * 0.5 + 0.5, 0.0, 1.0);
+        let wisp = 0.50 + 0.32 * streak_a + 0.18 * streak_b;
+        mask = clamp(pow(radial, 1.40) * wisp, 0.0, 1.0);
+        let highlight = 0.92 + 0.12 * clamp(uv.y * 0.5 + 0.5, 0.0, 1.0);
         rgb = in.color.rgb * highlight;
-    } else {
+    } else if (shape < 13.5) {
         // Warm flickering HDR furnace / fire barrel flame plume (UNVERIFIED).
         if (r >= 1.0) {
             discard;
@@ -381,6 +382,20 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         mask = clamp(body * bottom_fade * top_fade * lick * edge, 0.0, 1.0);
         let hot_core = vec3<f32>(3.4, 2.55, 1.15);
         rgb = mix(in.color.rgb, hot_core, clamp(core * 0.65, 0.0, 1.0));
+    } else {
+        // Vertical falling icicle-melt water or oil droplet teardrop with soft specular glint (UNVERIFIED).
+        let t_h = clamp((uv.y + 1.0) * 0.5, 0.0, 1.0);
+        let half_w = mix(0.42, 0.12, pow(t_h, 1.35));
+        let dx = uv.x / max(half_w, 0.08);
+        let dy = (uv.y + 0.15) * 1.15;
+        let dr = length(vec2<f32>(dx, dy));
+        if (dr >= 1.0) {
+            discard;
+        }
+        let body = 1.0 - smoothstep(0.30, 0.98, dr);
+        let glint = exp(-dot(uv - vec2<f32>(-0.10, -0.18), uv - vec2<f32>(-0.10, -0.18)) * 32.0);
+        mask = clamp(body, 0.0, 1.0);
+        rgb = in.color.rgb + vec3<f32>(0.55, 0.68, 0.78) * (glint * 0.65);
     }
 
     let alpha = clamp(mask * in.color.a, 0.0, 1.0);
@@ -1922,6 +1937,7 @@ pub fn build_ambient_vfx_vertices(
             AmbientQuadShape::Snowflake => SHAPE_SNOWFLAKE,
             AmbientQuadShape::SnowGust => SHAPE_SNOW_GUST,
             AmbientQuadShape::FlameWisp => SHAPE_FLAME_WISP,
+            AmbientQuadShape::Drip => SHAPE_DRIP,
         }
     };
 
@@ -2507,3 +2523,70 @@ impl VfxRenderer {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod glacial_vfx_tests {
+    use super::*;
+    use crate::ambient_vfx::{AmbientEmitter, AmbientEmitterKind};
+    use ow_core::units::Rotator;
+
+    #[test]
+    fn build_ambient_vfx_vertices_packs_drip_snowflake_and_snow_gust_shapes() {
+        let mut state = AmbientVfxState::from_emitters(
+            vec![
+                AmbientEmitter {
+                    level: "SynthSnow_P".into(),
+                    path: "TheWorld.PersistentLevel.Emitter_Drip".into(),
+                    template: "FX_ENV_Snow.Particles.Part_IcicleMelt_OneOff".into(),
+                    kind: AmbientEmitterKind::Drip,
+                    location: [260.0, 0.0, 90.0],
+                    rotation: Rotator::default(),
+                    scale: 1.0,
+                    seed: 7,
+                },
+                AmbientEmitter {
+                    level: "SynthSnow_P".into(),
+                    path: "TheWorld.PersistentLevel.Emitter_Snow".into(),
+                    template: "FX_ENV_Weather.Particles.Snow.WeatherSystem_Snow_IceP".into(),
+                    kind: AmbientEmitterKind::Snowfall,
+                    location: [320.0, 20.0, 120.0],
+                    rotation: Rotator::default(),
+                    scale: 1.0,
+                    seed: 11,
+                },
+            ],
+            true,
+        );
+        state.step(0.25);
+        let (alpha_bytes, alpha_quads, add_bytes, add_quads) = build_ambient_vfx_vertices(
+            [0.0, 0.0, 60.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            &state,
+        )
+        .expect("ambient vertex packing must succeed");
+
+        assert!(alpha_quads > 0);
+        assert_eq!(alpha_bytes.len(), alpha_quads * 4 * VFX_VERTEX_BYTES);
+        assert_eq!(add_bytes.len(), add_quads * 4 * VFX_VERTEX_BYTES);
+        assert!(alpha_quads + add_quads <= MAX_AMBIENT_QUADS);
+
+        let mut saw_drip = false;
+        let mut saw_flake = false;
+        let mut saw_gust = false;
+        for q in 0..alpha_quads {
+            let off = q * 4 * VFX_VERTEX_BYTES + 36; // style.x offset inside 44-byte vertex
+            let shape = f32::from_le_bytes(alpha_bytes[off..off + 4].try_into().unwrap());
+            if (shape - SHAPE_DRIP).abs() < 1e-4 {
+                saw_drip = true;
+            } else if (shape - SHAPE_SNOWFLAKE).abs() < 1e-4 {
+                saw_flake = true;
+            } else if (shape - SHAPE_SNOW_GUST).abs() < 1e-4 {
+                saw_gust = true;
+            }
+        }
+        assert!(saw_drip, "expected SHAPE_DRIP in packed alpha vertices");
+        assert!(saw_flake, "expected SHAPE_SNOWFLAKE in packed alpha vertices");
+        assert!(saw_gust, "expected SHAPE_SNOW_GUST in packed alpha vertices");
+    }
+}

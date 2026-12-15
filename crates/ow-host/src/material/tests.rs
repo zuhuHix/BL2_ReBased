@@ -1638,7 +1638,7 @@ fn fogsheet_cloudlayer_volumetric_and_nodraw_material_rules() {
     tinted_fog.vectors = vec![("Color".into(), [0.6, 0.7, 0.8, 1.0])];
     assert_eq!(
         diffuse_source_for("Synth.Mati_FogsheetTinted", &empty_mat, &tinted_fog, &tex2d),
-        DiffuseSource::None
+        DiffuseSource::InspectedFallback("FX_Shared_Gradients.Textures.Round_Sphere_Dif".into())
     );
     let fog_tint = resolve_diffuse_tint("Synth.Mati_FogsheetTinted", &tinted_fog);
     assert!((fog_tint[0] - 0.30).abs() < 1e-5);

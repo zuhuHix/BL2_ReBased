@@ -2743,6 +2743,7 @@ fn fog_params_from_scene_calibrates_glacial_sanctuary_and_exponential_fog() {
         is_exponential: false,
         height_falloff: None,
         max_opacity: None,
+        kismet_activated: false,
     });
     let sanc_fog = FogParams::from_scene(&sanctuary, 1.0);
     assert!((sanc_fog.color[0] - 0.19).abs() < 1e-4, "{:?}", sanc_fog.color);
@@ -2769,6 +2770,7 @@ fn fog_params_from_scene_calibrates_glacial_sanctuary_and_exponential_fog() {
         is_exponential: false,
         height_falloff: None,
         max_opacity: None,
+        kismet_activated: false,
     });
     let glac_fog = FogParams::from_scene(&glacial, 1.0);
     assert!(
@@ -2818,6 +2820,7 @@ fn fog_params_from_scene_calibrates_glacial_sanctuary_and_exponential_fog() {
         is_exponential: true,
         height_falloff: Some(0.2),
         max_opacity: Some(0.75),
+        kismet_activated: false,
     });
     let exp_fog = FogParams::from_scene(&exp_scene, 1.0);
     assert!((exp_fog.density - 7.5e-5).abs() < 1e-7, "{}", exp_fog.density);
@@ -2900,6 +2903,7 @@ fn fog_from_scene_sanitizes_non_finite_and_extreme_height_fog_inputs() {
             is_exponential: is_exp,
             height_falloff: Some(f32::NAN),
             max_opacity: None,
+            kismet_activated: false,
         });
         let fog = FogParams::from_scene(&lights, f32::NAN);
         assert!(fog.color.iter().all(|c| c.is_finite() && *c >= 0.0 && *c <= 1.08), "{fog:?}");

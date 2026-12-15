@@ -28,21 +28,21 @@ const LEVEL_PREFIX: &str = "TheWorld.PersistentLevel.";
 pub const MAX_AMBIENT_EMITTERS: usize = 64;
 /// Hard cap on simultaneously rendered ambient particle quads across alpha-blended and additive pipelines
 /// (must stay `<= crate::vfx::MAX_VFX_QUADS`).
-pub const MAX_AMBIENT_QUADS: usize = 640;
+pub const MAX_AMBIENT_QUADS: usize = 768;
 /// Bounded count of camera-local sunlit Pandora dust motes floating in `[150..900]` uu around the player eye.
 pub const AMBIENT_DUST_MOTE_COUNT: usize = 48;
 
 /// Default camera-local snowfall intensity auto-enabled when a scene contains cooked snow emitters
-/// (**UNVERIFIED** host approximation).
-pub const DEFAULT_SNOWFALL_INTENSITY: f32 = 0.75;
+/// (**UNVERIFIED** host approximation calibrated against live `Borderlands2.exe` `Glacial_P`).
+pub const DEFAULT_SNOWFALL_INTENSITY: f32 = 0.90;
 /// Minimum camera-local falling snowflake count when `snowfall_intensity > 0.0` (**UNVERIFIED** host approximation).
 pub const SNOWFLAKE_MIN_COUNT: usize = 64;
 /// Maximum camera-local falling snowflake count at `snowfall_intensity == 1.0` (**UNVERIFIED** host approximation).
-pub const SNOWFLAKE_MAX_COUNT: usize = 112;
+pub const SNOWFLAKE_MAX_COUNT: usize = 140;
 /// Minimum camera-local low-altitude blowing snow gust count when `snowfall_intensity > 0.0` (**UNVERIFIED**).
 pub const SNOW_GUST_MIN_COUNT: usize = 16;
 /// Maximum camera-local low-altitude blowing snow gust count at `snowfall_intensity == 1.0` (**UNVERIFIED**).
-pub const SNOW_GUST_MAX_COUNT: usize = 32;
+pub const SNOW_GUST_MAX_COUNT: usize = 44;
 
 /// Inner radius (uu) inside which camera-local dust motes are completely faded out so they never obstruct vision.
 pub const DUST_MOTE_MIN_DIST: f32 = 150.0;
@@ -85,8 +85,13 @@ const SNOWFLAKE_BOX_Z: f64 = 2300.0;
 /// (`>= 2.0 * SNOW_GUST_MAX_DIST` so X/Y wrapping always occurs where `far_fade == 0.0`).
 const SNOW_GUST_BOX_XY: f64 = 2800.0;
 
-/// Maximum camera distance (uu) at which short-range emitters (steam, sparks, local dust, furnace fire) emit quads.
+/// Maximum camera distance (uu) at which short-range emitters (steam, sparks, local dust, drips) emit quads.
 const LOCAL_EMITTER_MAX_DIST: f64 = 3200.0;
+/// Maximum camera distance (uu) at which burning wreckage / fire barrel flames emit quads so distant
+/// burning wreckage (~3,300 uu from spawn in `Glacial_P`) stays clearly visible (**UNVERIFIED**).
+const FIRE_EMITTER_MAX_DIST: f64 = 5500.0;
+/// Vertical offset (uu) above a placed `WillowInteractiveObject` fire barrel's origin for its live flame emitter.
+const FIRE_BARREL_Z_OFFSET: f32 = 55.0;
 /// Maximum camera distance (uu) at which tall/wide emitters (chimney smoke, hologram beams, snow weather) emit quads.
 const SKYLINE_EMITTER_MAX_DIST: f64 = 6500.0;
 
@@ -102,6 +107,7 @@ pub enum AmbientEmitterKind {
     Snowfall,
     BlowingSnow,
     FireFlame,
+    Drip,
 }
 
 /// Camera-local atmospheric weather mode active on [`AmbientVfxState`] (**UNVERIFIED** host approximation).
@@ -140,6 +146,8 @@ pub enum AmbientQuadShape {
     SnowGust,
     /// Warm flickering HDR flame plume for furnaces and fire barrels (additive; **UNVERIFIED**).
     FlameWisp,
+    /// Falling icicle-melt water or oil droplet (alpha-blended; **UNVERIFIED**).
+    Drip,
 }
 
 /// One ready-to-upload ambient particle quad in world space (uu).
@@ -188,6 +196,7 @@ pub struct AmbientEmitterCounts {
     pub snow: usize,
     pub blowing_snow: usize,
     pub fire: usize,
+    pub drip: usize,
 }
 
 impl AmbientEmitterCounts {
@@ -200,6 +209,7 @@ impl AmbientEmitterCounts {
             + self.snow
             + self.blowing_snow
             + self.fire
+            + self.drip
     }
 }
 
@@ -290,6 +300,7 @@ impl AmbientVfxState {
                 AmbientEmitterKind::Snowfall => counts.snow += 1,
                 AmbientEmitterKind::BlowingSnow => counts.blowing_snow += 1,
                 AmbientEmitterKind::FireFlame => counts.fire += 1,
+                AmbientEmitterKind::Drip => counts.drip += 1,
             }
         }
         let snowfall_intensity = if dust_motes_enabled {
@@ -341,13 +352,25 @@ impl AmbientVfxState {
                 let Ok(class) = pkg.path_of(entry.class) else {
                     continue;
                 };
-                if class != "Engine.Emitter" {
+                let is_emitter = class == "Engine.Emitter";
+                let is_interactive =
+                    class.rsplit('.').next() == Some("WillowInteractiveObject");
+                if !is_emitter && !is_interactive {
                     continue;
                 }
                 let Ok(path) = pkg.path_of(index) else {
                     continue;
                 };
                 if !path.starts_with(LEVEL_PREFIX) {
+                    continue;
+                }
+                if is_interactive {
+                    if let Some(em) =
+                        read_fire_barrel_interactive_export(pkg, &level.name, index, &path)
+                    {
+                        counts.total_discovered += 1;
+                        emitters.push(em);
+                    }
                     continue;
                 }
                 counts.total_discovered += 1;
@@ -374,6 +397,7 @@ impl AmbientVfxState {
                 AmbientEmitterKind::Snowfall => counts.snow += 1,
                 AmbientEmitterKind::BlowingSnow => counts.blowing_snow += 1,
                 AmbientEmitterKind::FireFlame => counts.fire += 1,
+                AmbientEmitterKind::Drip => counts.drip += 1,
             }
         }
 
@@ -461,6 +485,9 @@ impl AmbientVfxState {
         if c.fire > 0 {
             parts.push(format!("{} fire", c.fire));
         }
+        if c.drip > 0 {
+            parts.push(format!("{} drip", c.drip));
+        }
         let breakdown = parts.join(", ");
         if self.snowfall_intensity > 0.0 {
             let flakes = camera_snowflake_count(self.snowfall_intensity);
@@ -539,10 +566,11 @@ impl AmbientVfxState {
                     | AmbientEmitterKind::HologramBeam
                     | AmbientEmitterKind::Snowfall
                     | AmbientEmitterKind::BlowingSnow => SKYLINE_EMITTER_MAX_DIST,
+                    AmbientEmitterKind::FireFlame => FIRE_EMITTER_MAX_DIST,
                     AmbientEmitterKind::SteamVent
                     | AmbientEmitterKind::ElectricSpark
                     | AmbientEmitterKind::AmbientDust
-                    | AmbientEmitterKind::FireFlame => LOCAL_EMITTER_MAX_DIST,
+                    | AmbientEmitterKind::Drip => LOCAL_EMITTER_MAX_DIST,
                 };
                 (d2 <= max_d * max_d).then_some((d2, idx))
             })
@@ -580,7 +608,17 @@ impl AmbientVfxState {
                     emit_blowing_snow_emitter(em, cam, self.elapsed, remaining, &mut alpha_quads);
                 }
                 AmbientEmitterKind::FireFlame => {
-                    emit_fire_flame_emitter(em, cam, self.elapsed, remaining, &mut additive_quads);
+                    emit_fire_flame_emitter(
+                        em,
+                        cam,
+                        self.elapsed,
+                        remaining,
+                        &mut additive_quads,
+                        &mut alpha_quads,
+                    );
+                }
+                AmbientEmitterKind::Drip => {
+                    emit_drip_emitter(em, cam, self.elapsed, remaining, &mut alpha_quads);
                 }
             }
         }
@@ -659,6 +697,8 @@ pub fn classify_emitter_template(template: &str) -> Option<AmbientEmitterKind> {
         || lower.contains("snow_gust")
         || lower.contains("snowsplash")
         || lower.contains("snow_drift")
+        || lower.contains("icecracks")
+        || lower.contains("ice_cracks")
     {
         return Some(AmbientEmitterKind::BlowingSnow);
     }
@@ -670,12 +710,23 @@ pub fn classify_emitter_template(template: &str) -> Option<AmbientEmitterKind> {
     {
         return Some(AmbientEmitterKind::Snowfall);
     }
+    if lower.contains("oildrip")
+        || lower.contains("oil_drip")
+        || lower.contains("iciclemelt")
+        || lower.contains("icicle_melt")
+    {
+        return Some(AmbientEmitterKind::Drip);
+    }
     if lower.contains("furnace_fire")
         || lower.contains("fire_barrel")
+        || lower.contains("firebarrel")
+        || lower.contains("part_fire_body_eyes")
+        || lower.contains("fire_body")
         || lower.contains("fire_medium")
         || lower.contains("fire_large")
         || lower.contains("campfire")
         || lower.contains("torch_fire")
+        || lower.contains("burning")
     {
         return Some(AmbientEmitterKind::FireFlame);
     }
@@ -740,6 +791,57 @@ fn prop_object(entries: &[PropEntry], name: &str) -> Option<i32> {
         Some(PropValue::Object(r)) if *r != 0 => Some(*r),
         _ => None,
     }
+}
+
+/// Reads a placed `WillowInteractiveObject` export and returns a [`AmbientEmitterKind::FireFlame`] emitter
+/// positioned at the top rim (`Location.Z + FIRE_BARREL_Z_OFFSET * scale`) when its
+/// `InteractiveObjectDefinition` path names a fire barrel (`*FireBarrel*`, e.g. `GD_FireBarrel.IO_FireBarrel`).
+fn read_fire_barrel_interactive_export(
+    pkg: &Package,
+    level_name: &str,
+    index: i32,
+    path: &str,
+) -> Option<AmbientEmitter> {
+    let tagged =
+        props::read_tagged(pkg, index, PropertyPrefix::PlacedActor.bytes(), &NoArrayTypes).ok()?;
+    if prop_bool(&tagged.entries, "bHidden").unwrap_or(false) {
+        return None;
+    }
+    let def_ref = prop_object(&tagged.entries, "InteractiveObjectDefinition")?;
+    let def_path = pkg.path_of(def_ref).ok()?;
+    if !def_path.to_ascii_lowercase().contains("firebarrel") {
+        return None;
+    }
+    let mut location = prop_vec3(&tagged.entries, "Location")?;
+    let rotation = prop_rotator(&tagged.entries, "Rotation").unwrap_or_default();
+    let mut scale = prop_float(&tagged.entries, "DrawScale")
+        .filter(|&v| v > 0.0)
+        .unwrap_or(1.0);
+    if let Some(s3) = prop_vec3(&tagged.entries, "DrawScale3D") {
+        let avg = (s3[0].abs() + s3[1].abs() + s3[2].abs()) / 3.0;
+        if avg.is_finite() && avg > 0.0 {
+            scale *= avg;
+        }
+    }
+    if !location.iter().all(|v| v.is_finite()) || !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+    let clamped_scale = scale.clamp(0.45, 2.5);
+    location[2] += FIRE_BARREL_Z_OFFSET * clamped_scale;
+    if !location[2].is_finite() {
+        return None;
+    }
+    let seed = fnv1a_32(&[level_name.as_bytes(), path.as_bytes(), def_path.as_bytes()]);
+    Some(AmbientEmitter {
+        level: level_name.to_string(),
+        path: path.to_string(),
+        template: def_path,
+        kind: AmbientEmitterKind::FireFlame,
+        location,
+        rotation,
+        scale: clamped_scale,
+        seed,
+    })
 }
 
 fn read_emitter_export(pkg: &Package, level_name: &str, index: i32, path: &str) -> EmitterRead {
@@ -1360,22 +1462,22 @@ fn emit_camera_snowfall(
                 f64::from(SNOWFLAKE_MAX_DIST),
                 dist,
             );
-        let glint = 0.78
-            + 0.22 * sin_f64(t * (1.8 + hash_unit(seed, 12) * 2.0) + hash_unit(seed, 13) * std::f64::consts::TAU);
-        let alpha = ((0.58 + 0.24 * intensity) * near_fade * far_fade * glint) as f32;
+        let glint = 0.80
+            + 0.20 * sin_f64(t * (1.8 + hash_unit(seed, 12) * 2.0) + hash_unit(seed, 13) * std::f64::consts::TAU);
+        let alpha = ((0.60 + 0.32 * intensity) * near_fade * far_fade * glint) as f32;
         if alpha <= 0.005 {
             continue;
         }
-        let half_size = (2.4 + hash_unit(seed, 14) * 3.2) as f32;
+        let half_size = (4.5 + hash_unit(seed, 14) * 8.0) as f32;
         let roll = (hash_unit(seed, 15) * std::f64::consts::TAU
             + t * (hash_unit(seed, 16) - 0.5) * 2.2) as f32;
-        // Crisp icy-white / pale-blue flake tint.
+        // Crisp cool-white flake tint matching live BL2 Glacial_P snowfall (UNVERIFIED).
         let ice = hash_unit(seed, 17) as f32;
         let color = [
-            0.84 + 0.14 * ice,
             0.92 + 0.08 * ice,
-            1.02 + 0.06 * (1.0 - ice),
-            alpha,
+            0.96 + 0.06 * ice,
+            1.04 + 0.04 * (1.0 - ice),
+            alpha.clamp(0.0, 1.0),
         ];
         push_ambient_quad(
             out,
@@ -1447,21 +1549,21 @@ fn emit_camera_snow_gusts(
                 f64::from(SNOW_GUST_MAX_DIST),
                 dist,
             );
-        let surge = 0.55
-            + 0.45 * sin_f64(t * (0.55 + hash_unit(seed, 8) * 0.55) + hash_unit(seed, 9) * std::f64::consts::TAU);
-        let alpha = ((0.14 + 0.14 * intensity) * near_fade * far_fade * surge) as f32;
+        let surge = 0.60
+            + 0.40 * sin_f64(t * (0.55 + hash_unit(seed, 8) * 0.55) + hash_unit(seed, 9) * std::f64::consts::TAU);
+        let alpha = ((0.16 + 0.16 * intensity) * near_fade * far_fade * surge) as f32;
         if alpha <= 0.004 {
             continue;
         }
-        let half_size = ((68.0 + hash_unit(seed, 11) * 62.0) * (0.85 + 0.30 * intensity)) as f32;
+        let half_size = ((75.0 + hash_unit(seed, 11) * 90.0) * (0.85 + 0.18 * intensity)) as f32;
         let roll = ((hash_unit(seed, 12) - 0.5) * 0.24) as f32;
-        // Soft pale icy-white spindrift (sub-1.0 linear so it never clips into HDR bloom).
+        // Soft cool-white-blue spindrift puffs drifting across snow (sub-1.0 linear; UNVERIFIED).
         let shade = hash_unit(seed, 13) as f32;
         let color = [
-            0.80 + 0.08 * shade,
-            0.88 + 0.06 * shade,
-            0.96 + 0.04 * (1.0 - shade),
-            alpha,
+            0.84 + 0.08 * shade,
+            0.92 + 0.06 * shade,
+            1.00 + 0.04 * (1.0 - shade),
+            alpha.clamp(0.0, 1.0),
         ];
         push_ambient_quad(
             out,
@@ -1594,18 +1696,20 @@ fn emit_blowing_snow_emitter(
     }
 }
 
-/// Emits warm glowing HDR flames and rising embers for a placed `FireFlame` furnace/barrel emitter
-/// (**UNVERIFIED** host approximation).
+/// Emits warm glowing HDR flames, rising embers, and warm rising smoke wisps for a placed `FireFlame`
+/// furnace/wreckage/fire-barrel emitter (**UNVERIFIED** host approximation).
 fn emit_fire_flame_emitter(
     em: &AmbientEmitter,
     cam: [f64; 3],
     elapsed: f32,
     max_quads: usize,
-    out: &mut Vec<AmbientQuad>,
+    additive_out: &mut Vec<AmbientQuad>,
+    alpha_out: &mut Vec<AmbientQuad>,
 ) {
     const FLAMES: usize = 6;
     const EMBERS: usize = 3;
-    let before = out.len();
+    const SMOKE_WISPS: usize = 3;
+    let before_total = additive_out.len() + alpha_out.len();
     let flame_count = FLAMES.min(max_quads);
     let scale = f64::from(em.scale);
     let flame_period = 1.15 + hash_unit(em.seed, 71) * 0.45;
@@ -1631,23 +1735,23 @@ fn emit_fire_flame_emitter(
         ];
         let dist = sqrt_f64(dist_sq_3(pos, cam));
         let near_fade = smoothstep_f64(45.0, 130.0, dist);
-        let far_fade = 1.0 - smoothstep_f64(2000.0, LOCAL_EMITTER_MAX_DIST, dist);
+        let far_fade = 1.0 - smoothstep_f64(4000.0, FIRE_EMITTER_MAX_DIST, dist);
         let life_fade = smoothstep_f64(0.0, 0.18, u) * (1.0 - smoothstep_f64(0.55, 1.0, u));
-        let alpha = (0.68 * life_fade * near_fade * far_fade) as f32;
+        let alpha = (0.72 * life_fade * near_fade * far_fade) as f32;
         if alpha <= 0.005 {
             continue;
         }
-        let half_size = ((14.0 + 16.0 * (1.0 - u * 0.45)) * pow_f64(scale, 0.60)) as f32;
+        let half_size = ((16.0 + 18.0 * (1.0 - u * 0.45)) * pow_f64(scale, 0.65)) as f32;
         let roll = ((hash_unit(p_seed, 77) - 0.5) * 0.30) as f32;
         let heat = (1.0 - u) as f32;
         let color = [
-            2.10 + 1.10 * heat,
-            0.68 + 0.95 * heat,
-            0.12 + 0.24 * heat * heat,
+            2.20 + 1.15 * heat,
+            0.72 + 0.98 * heat,
+            0.14 + 0.24 * heat * heat,
             alpha,
         ];
         push_ambient_quad(
-            out,
+            additive_out,
             pos,
             half_size,
             roll,
@@ -1659,8 +1763,9 @@ fn emit_fire_flame_emitter(
         );
     }
 
-    let remaining = max_quads.saturating_sub(out.len() - before);
-    let ember_count = EMBERS.min(remaining);
+    let used = (additive_out.len() + alpha_out.len()).saturating_sub(before_total);
+    let remaining_after_flames = max_quads.saturating_sub(used);
+    let ember_count = EMBERS.min(remaining_after_flames);
     let ember_period = 2.4 + hash_unit(em.seed, 79) * 0.9;
     let t_ember = f64::from(elapsed) / ember_period;
 
@@ -1682,22 +1787,138 @@ fn emit_fire_flame_emitter(
             (f64::from(em.location[2]) + rise) as f32,
         ];
         let dist = sqrt_f64(dist_sq_3(pos, cam));
-        let far_fade = 1.0 - smoothstep_f64(1800.0, LOCAL_EMITTER_MAX_DIST, dist);
+        let far_fade = 1.0 - smoothstep_f64(3800.0, FIRE_EMITTER_MAX_DIST, dist);
         let life_fade = smoothstep_f64(0.0, 0.14, u) * (1.0 - smoothstep_f64(0.68, 1.0, u));
-        let alpha = (0.85 * life_fade * far_fade) as f32;
+        let alpha = (0.88 * life_fade * far_fade) as f32;
         if alpha <= 0.008 {
             continue;
         }
-        let half_size = ((1.6 + hash_unit(p_seed, 83) * 1.4) * (1.0 - 0.35 * u)) as f32;
+        let half_size = ((1.8 + hash_unit(p_seed, 83) * 1.6) * (1.0 - 0.35 * u)) as f32;
         let color = [3.10, 1.35, 0.28, alpha];
         push_ambient_quad(
-            out,
+            additive_out,
             pos,
             half_size,
             0.0,
             color,
             AmbientQuadShape::Spark,
             AmbientBlend::Additive,
+            u as f32,
+            cam,
+        );
+    }
+
+    // Rising warm smoke wisps curling above burning wreckage and fire barrels (alpha-blended).
+    let used_now = (additive_out.len() + alpha_out.len()).saturating_sub(before_total);
+    let smoke_count = SMOKE_WISPS.min(max_quads.saturating_sub(used_now));
+    let smoke_period = 3.6 + hash_unit(em.seed, 84) * 1.1;
+    let t_smoke = f64::from(elapsed) / smoke_period;
+    for i in 0..smoke_count {
+        let salt = (i as u32).wrapping_mul(89);
+        let phase_off = (i as f64 / SMOKE_WISPS as f64) + hash_unit(em.seed, salt + 85) * 0.16;
+        let cycle = t_smoke + phase_off;
+        let u = cycle.rem_euclid(1.0);
+        let epoch = cycle.floor() as i64 as u32;
+        let p_seed = em.seed.wrapping_add(epoch.wrapping_mul(0x2545_F491)).wrapping_add(salt);
+
+        let wind_x = (36.0 + hash_unit(p_seed, 86) * 28.0) * u * u * scale;
+        let wind_y = (18.0 + (hash_unit(p_seed, 87) - 0.5) * 24.0) * u * u * scale;
+        let rise = (42.0 + u * (120.0 + hash_unit(p_seed, 88) * 55.0)) * scale;
+
+        let pos = [
+            (f64::from(em.location[0]) + wind_x) as f32,
+            (f64::from(em.location[1]) + wind_y) as f32,
+            (f64::from(em.location[2]) + rise) as f32,
+        ];
+        let dist = sqrt_f64(dist_sq_3(pos, cam));
+        let near_fade = smoothstep_f64(60.0, 180.0, dist);
+        let far_fade = 1.0 - smoothstep_f64(3800.0, FIRE_EMITTER_MAX_DIST, dist);
+        let life_fade = smoothstep_f64(0.0, 0.22, u) * (1.0 - smoothstep_f64(0.58, 1.0, u));
+        let alpha = (0.24 * life_fade * near_fade * far_fade) as f32;
+        if alpha <= 0.004 {
+            continue;
+        }
+        let half_size = ((22.0 + 44.0 * u) * pow_f64(scale, 0.60)) as f32;
+        let roll = ((hash_unit(p_seed, 89) - 0.5) * std::f64::consts::TAU + u * 0.8) as f32;
+        // Warm soot-amber tint near the flame base cooling into charcoal smoke higher up.
+        let glow = (1.0 - u) as f32;
+        let color = [
+            0.22 + 0.16 * glow,
+            0.18 + 0.09 * glow,
+            0.16 + 0.04 * glow,
+            alpha,
+        ];
+        push_ambient_quad(
+            alpha_out,
+            pos,
+            half_size,
+            roll,
+            color,
+            AmbientQuadShape::SmokeWisp,
+            AmbientBlend::Alpha,
+            (hash_unit(p_seed, 90) * 8.0 + u * 2.2) as f32,
+            cam,
+        );
+    }
+}
+
+/// Emits falling water/icicle-melt or oil droplets for a placed `Drip` emitter (`Part_OilDripContinuous`,
+/// `Part_IcicleMelt_OneOff`; **UNVERIFIED** host approximation).
+fn emit_drip_emitter(
+    em: &AmbientEmitter,
+    cam: [f64; 3],
+    elapsed: f32,
+    max_quads: usize,
+    out: &mut Vec<AmbientQuad>,
+) {
+    const DROPS: usize = 4;
+    let count = DROPS.min(max_quads);
+    let scale = f64::from(em.scale);
+    let is_oil = em.template.to_ascii_lowercase().contains("oil");
+    let period = 1.65 + hash_unit(em.seed, 91) * 0.75;
+    let t_base = f64::from(elapsed) / period;
+    let gravity = 320.0_f64;
+
+    for i in 0..count {
+        let salt = (i as u32).wrapping_mul(97);
+        let phase_off = (i as f64 / DROPS as f64) + hash_unit(em.seed, salt + 92) * 0.18;
+        let cycle = t_base + phase_off;
+        let u = cycle.rem_euclid(1.0);
+        let epoch = cycle.floor() as i64 as u32;
+        let p_seed = em.seed.wrapping_add(epoch.wrapping_mul(0x369D_EA0F)).wrapping_add(salt);
+
+        let jitter_x = (hash_unit(p_seed, 93) - 0.5) * 14.0 * scale;
+        let jitter_y = (hash_unit(p_seed, 94) - 0.5) * 14.0 * scale;
+        let fall_t = u * period * 0.85;
+        let drop_z = -0.5 * gravity * fall_t * fall_t * pow_f64(scale, 0.5);
+
+        let pos = [
+            (f64::from(em.location[0]) + jitter_x) as f32,
+            (f64::from(em.location[1]) + jitter_y) as f32,
+            (f64::from(em.location[2]) + drop_z) as f32,
+        ];
+        let dist = sqrt_f64(dist_sq_3(pos, cam));
+        let near_fade = smoothstep_f64(45.0, 120.0, dist);
+        let far_fade = 1.0 - smoothstep_f64(1800.0, LOCAL_EMITTER_MAX_DIST, dist);
+        let life_fade = smoothstep_f64(0.0, 0.10, u) * (1.0 - smoothstep_f64(0.82, 1.0, u));
+        let alpha = (0.72 * life_fade * near_fade * far_fade) as f32;
+        if alpha <= 0.005 {
+            continue;
+        }
+        let half_size = ((2.4 + hash_unit(p_seed, 95) * 1.4) * pow_f64(scale, 0.45)) as f32;
+        let color = if is_oil {
+            [0.14, 0.11, 0.08, alpha]
+        } else {
+            [0.72, 0.88, 0.98, alpha]
+        };
+        push_ambient_quad(
+            out,
+            pos,
+            half_size,
+            0.0,
+            color,
+            AmbientQuadShape::Drip,
+            AmbientBlend::Alpha,
             u as f32,
             cam,
         );
@@ -2020,7 +2241,7 @@ mod tests {
         assert_eq!(counts.fire, 1);
         assert_eq!(counts.active_emitters(), 3);
         assert!(glacial.summary().contains("1 snow, 1 blowing_snow, 1 fire"));
-        assert!(glacial.summary().contains("snow weather (75%"));
+        assert!(glacial.summary().contains("snow weather (90%"));
 
         glacial.step(0.35);
         let (g_alpha, g_add) = glacial.collect_quads([0.0, 0.0, 60.0]);
@@ -2139,6 +2360,156 @@ mod tests {
         for pair in alpha.windows(2) {
             assert!(pair[0].dist_sq >= pair[1].dist_sq);
         }
+    }
+
+    #[test]
+    fn glacial_live_emitters_fire_barrels_drips_and_long_range_wreckage_fire() {
+        use ow_assets::scene::SceneLevel;
+        use ow_package::testkit::{PackageBuilder, container};
+
+        // 1. Template classifications for live-active Glacial_P emitters.
+        assert_eq!(
+            classify_emitter_template("FX_ENV_Fire.Particles.Part_Fire_Body_Eyes"),
+            Some(AmbientEmitterKind::FireFlame)
+        );
+        assert_eq!(
+            classify_emitter_template("FX_ENV_Fire.Particles.Part_FireBarrel_Flame"),
+            Some(AmbientEmitterKind::FireFlame)
+        );
+        assert_eq!(
+            classify_emitter_template("FX_ENV_Fire.Particles.Part_Burning_Wreckage"),
+            Some(AmbientEmitterKind::FireFlame)
+        );
+        assert_eq!(
+            classify_emitter_template("FX_ENV_Water.Particles.Part_OilDripContinuous"),
+            Some(AmbientEmitterKind::Drip)
+        );
+        assert_eq!(
+            classify_emitter_template("FX_ENV_Snow.Particles.Part_IcicleMelt_OneOff"),
+            Some(AmbientEmitterKind::Drip)
+        );
+        assert_eq!(
+            classify_emitter_template("FX_ENV_Snow.Particles.Part_IceCracks"),
+            Some(AmbientEmitterKind::BlowingSnow)
+        );
+        // Exclusions remain intact.
+        assert_eq!(classify_emitter_template("FX_ENV_Fire.Part_Skybox_Fire"), None);
+        assert_eq!(classify_emitter_template("FX_ENV_Fire.Part_Sky_Fire"), None);
+        assert_eq!(classify_emitter_template("FX_ENV_Fire.Part_Explosion_Fire"), None);
+
+        // 2. Burning wreckage fire at 3,300 uu from camera emits BOTH additive flames/embers AND
+        //    alpha rising smoke wisps (within FIRE_EMITTER_MAX_DIST = 5500 uu), while drips emit Drip quads.
+        let mut state = AmbientVfxState::from_emitters(
+            vec![
+                synthetic_emitter(
+                    "Emitter_WreckFire",
+                    "FX_ENV_Fire.Particles.Part_Fire_Body_Eyes",
+                    [3_300.0, 0.0, 40.0],
+                    AmbientEmitterKind::FireFlame,
+                ),
+                synthetic_emitter(
+                    "Emitter_IcicleDrip",
+                    "FX_ENV_Snow.Particles.Part_IcicleMelt_OneOff",
+                    [280.0, 20.0, 120.0],
+                    AmbientEmitterKind::Drip,
+                ),
+                synthetic_emitter(
+                    "Emitter_OilDrip",
+                    "FX_ENV_Water.Particles.Part_OilDripContinuous",
+                    [340.0, -30.0, 110.0],
+                    AmbientEmitterKind::Drip,
+                ),
+            ],
+            false,
+        );
+        assert_eq!(state.counts().fire, 1);
+        assert_eq!(state.counts().drip, 2);
+        assert!(state.summary().contains("1 fire, 2 drip"));
+        state.step(0.35);
+        let (alpha, add) = state.collect_quads([0.0, 0.0, 60.0]);
+        assert!(
+            add.iter().any(|q| q.shape == AmbientQuadShape::FlameWisp),
+            "FireFlame at 3,300 uu must emit additive FlameWisp quads"
+        );
+        assert!(
+            alpha.iter().any(|q| q.shape == AmbientQuadShape::SmokeWisp),
+            "FireFlame must also emit rising alpha SmokeWisp quads"
+        );
+        assert!(
+            alpha.iter().any(|q| q.shape == AmbientQuadShape::Drip),
+            "Drip emitters must emit alpha Drip quads"
+        );
+        assert!(alpha.len() + add.len() <= MAX_AMBIENT_QUADS);
+        assert!(MAX_AMBIENT_QUADS <= crate::vfx::MAX_VFX_QUADS);
+
+        // 3. Synthetic package discovery of placed WillowInteractiveObject fire barrel (GD_FireBarrel.IO_FireBarrel).
+        fn vec3_bytes(x: f32, y: f32, z: f32) -> [u8; 12] {
+            let mut out = [0u8; 12];
+            out[0..4].copy_from_slice(&x.to_le_bytes());
+            out[4..8].copy_from_slice(&y.to_le_bytes());
+            out[8..12].copy_from_slice(&z.to_le_bytes());
+            out
+        }
+        let mut b = PackageBuilder::new_empty();
+        b.names(["None"]);
+        let pkg_engine = b.add_import("Core", "Package", 0, "Engine");
+        let pkg_willow = b.add_import("Core", "Package", 0, "WillowGame");
+        let pkg_fb = b.add_import("Core", "Package", 0, "GD_FireBarrel");
+        let pkg_chest = b.add_import("Core", "Package", 0, "GD_LootChest");
+        let cls_world = b.add_import("Core", "Class", pkg_engine, "World");
+        let cls_level = b.add_import("Core", "Class", pkg_engine, "Level");
+        let cls_io = b.add_import("Core", "Class", pkg_willow, "WillowInteractiveObject");
+        let io_def_barrel = b.add_import("WillowGame", "InteractiveObjectDefinition", pkg_fb, "IO_FireBarrel");
+        let io_def_chest = b.add_import("WillowGame", "InteractiveObjectDefinition", pkg_chest, "IO_LootChest");
+
+        let world = b.add_export(cls_world, "TheWorld", vec![0u8; 8]);
+        let pers = b.add_export(cls_level, "PersistentLevel", vec![0u8; 8]);
+        b.set_outer(pers, world);
+
+        let mut barrel_pay = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+        barrel_pay.extend(b.object_tag("InteractiveObjectDefinition", io_def_barrel));
+        barrel_pay.extend(b.struct_tag("Location", "Vector", &vec3_bytes(500.0, 200.0, 100.0)));
+        barrel_pay.extend(b.float_tag("DrawScale", 1.0));
+        barrel_pay.extend(b.none());
+        let barrel = b.add_export(cls_io, "WillowInteractiveObject_0", barrel_pay);
+        b.set_outer(barrel, pers);
+
+        let mut chest_pay = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+        chest_pay.extend(b.object_tag("InteractiveObjectDefinition", io_def_chest));
+        chest_pay.extend(b.struct_tag("Location", "Vector", &vec3_bytes(600.0, 200.0, 100.0)));
+        chest_pay.extend(b.none());
+        let chest = b.add_export(cls_io, "WillowInteractiveObject_1", chest_pay);
+        b.set_outer(chest, pers);
+
+        let pkg_bytes = container(&b.build(), 0x20000);
+        let dir = std::env::temp_dir().join(format!("ow_fire_barrel_vfx_{}", std::process::id()));
+        let files: Vec<(&str, &[u8])> = vec![("SynthSnow_P.upk", &pkg_bytes)];
+        let mut defs = DefStore::from_synthetic(
+            &dir,
+            &files,
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .expect("synthetic DefStore");
+        let pkg_id = defs
+            .code_mut()
+            .1
+            .load(&PackageName::parse("SynthSnow_P").unwrap())
+            .unwrap();
+        let mut scene = Scene::empty("SynthSnow_P", SceneAssets::new(&dir));
+        scene.levels.push(SceneLevel {
+            name: "SynthSnow_P".into(),
+            package: pkg_id,
+        });
+        let discovered = AmbientVfxState::from_scene(&defs, &scene);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(discovered.counts().fire, 1);
+        assert_eq!(discovered.emitters().len(), 1);
+        let em = &discovered.emitters()[0];
+        assert_eq!(em.kind, AmbientEmitterKind::FireFlame);
+        assert_eq!(em.location, [500.0, 200.0, 100.0 + FIRE_BARREL_Z_OFFSET]);
+        assert!(em.template.contains("IO_FireBarrel"), "{}", em.template);
     }
 
     #[test]

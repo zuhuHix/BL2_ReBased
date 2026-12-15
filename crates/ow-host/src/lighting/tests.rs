@@ -467,6 +467,176 @@ fn decodes_exponential_height_fog_skips_disabled_and_parses_colorize_and_rim() {
 }
 
 #[test]
+fn collects_multi_layer_height_fogs_kismet_toggled_persistent_fog_and_sky_light_toggleable() {
+    use crate::scene::{Scene, SceneAssets, SceneLevel};
+    use ow_core::{PackageName, ParityMode};
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::{PackageBuilder, container};
+
+    // Persistent level: disabled HeightFog_0.HeightFogComponent_0 (Density = 0.0003, Start = 0)
+    // + Kismet SeqAct_Toggle + SeqVar_Object pointing to HeightFog_0
+    // + SkyLightToggleable_0.SkyLightComponent_0.
+    let build_persistent = |include_kismet_toggle: bool, include_fog_ref: bool| -> Vec<u8> {
+        let mut b = PackageBuilder::new_empty();
+        b.names(["None"]);
+        let pkg_engine = b.add_import("Core", "Package", 0, "Engine");
+        let cls_world = b.add_import("Core", "Class", pkg_engine, "World");
+        let cls_level = b.add_import("Core", "Class", pkg_engine, "Level");
+        let cls_hf_actor = b.add_import("Core", "Class", pkg_engine, "HeightFog");
+        let cls_hf_comp = b.add_import("Core", "Class", pkg_engine, "HeightFogComponent");
+        let cls_sky_actor = b.add_import("Core", "Class", pkg_engine, "SkyLightToggleable");
+        let cls_sky_comp = b.add_import("Core", "Class", pkg_engine, "SkyLightComponent");
+        let cls_toggle = b.add_import("Core", "Class", pkg_engine, "SeqAct_Toggle");
+        let cls_seq_var = b.add_import("Core", "Class", pkg_engine, "SeqVar_Object");
+
+        let world = b.add_export(cls_world, "TheWorld", vec![0u8; 8]);
+        let pers = b.add_export(cls_level, "PersistentLevel", vec![0u8; 8]);
+        b.set_outer(pers, world);
+
+        let hf_actor = b.add_export(cls_hf_actor, "HeightFog_0", vec![0u8; 8]);
+        b.set_outer(hf_actor, pers);
+
+        let mut hf_pay = vec![0u8; PropertyPrefix::Component.bytes()];
+        hf_pay.extend(b.bool_tag("bEnabled", false));
+        hf_pay.extend(b.float_tag("Height", 1_500.0));
+        hf_pay.extend(b.float_tag("Density", 0.000_3));
+        hf_pay.extend(b.float_tag("LightBrightness", 1.0));
+        hf_pay.extend(b.float_tag("StartDistance", 0.0));
+        // FColor bytes are B, G, R, A.
+        hf_pay.extend(b.struct_tag("LightColor", "Color", &[250, 150, 90, 255]));
+        hf_pay.extend(b.none());
+        let hf_comp = b.add_export(cls_hf_comp, "HeightFogComponent_0", hf_pay);
+        b.set_outer(hf_comp, hf_actor);
+
+        let sky_actor = b.add_export(cls_sky_actor, "SkyLightToggleable_0", vec![0u8; 8]);
+        b.set_outer(sky_actor, pers);
+        let mut sky_pay = vec![0u8; PropertyPrefix::Component.bytes()];
+        sky_pay.extend(b.float_tag("Brightness", 0.85));
+        sky_pay.extend(b.struct_tag("LightColor", "Color", &[240, 210, 180, 255]));
+        sky_pay.extend(b.float_tag("LowerBrightness", 0.12));
+        sky_pay.extend(b.struct_tag("LowerColor", "Color", &[220, 160, 100, 255]));
+        sky_pay.extend(b.none());
+        let sky_comp = b.add_export(cls_sky_comp, "SkyLightComponent_0", sky_pay);
+        b.set_outer(sky_comp, sky_actor);
+
+        if include_kismet_toggle {
+            let mut tog_pay = vec![0u8; PropertyPrefix::Ordinary.bytes()];
+            tog_pay.extend(b.none());
+            let tog = b.add_export(cls_toggle, "SeqAct_Toggle_0", tog_pay);
+            b.set_outer(tog, pers);
+        }
+        if include_fog_ref {
+            let mut var_pay = vec![0u8; PropertyPrefix::Ordinary.bytes()];
+            var_pay.extend(b.object_tag("ObjValue", hf_actor));
+            var_pay.extend(b.none());
+            let var = b.add_export(cls_seq_var, "SeqVar_Object_0", var_pay);
+            b.set_outer(var, pers);
+        }
+
+        container(&b.build(), 0x20000)
+    };
+
+    // Streaming lighting sublevel with an enabled high/far HeightFogComponent.
+    let build_light_sublevel = || -> Vec<u8> {
+        let mut b = PackageBuilder::new_empty();
+        b.names(["None"]);
+        let pkg_engine = b.add_import("Core", "Package", 0, "Engine");
+        let cls_world = b.add_import("Core", "Class", pkg_engine, "World");
+        let cls_level = b.add_import("Core", "Class", pkg_engine, "Level");
+        let cls_hf_comp = b.add_import("Core", "Class", pkg_engine, "HeightFogComponent");
+
+        let world = b.add_export(cls_world, "TheWorld", vec![0u8; 8]);
+        let pers = b.add_export(cls_level, "PersistentLevel", vec![0u8; 8]);
+        b.set_outer(pers, world);
+
+        let mut hf_pay = vec![0u8; PropertyPrefix::Component.bytes()];
+        hf_pay.extend(b.bool_tag("bEnabled", true));
+        hf_pay.extend(b.float_tag("Height", 2_800.0));
+        hf_pay.extend(b.float_tag("Density", 2e-5));
+        hf_pay.extend(b.float_tag("LightBrightness", 2.0));
+        hf_pay.extend(b.float_tag("StartDistance", 4_000.0));
+        hf_pay.extend(b.struct_tag("LightColor", "Color", &[251, 200, 166, 255]));
+        hf_pay.extend(b.none());
+        let hf_comp = b.add_export(cls_hf_comp, "HeightFogComponent_0", hf_pay);
+        b.set_outer(hf_comp, pers);
+
+        container(&b.build(), 0x20000)
+    };
+
+    let run = |tag: &str, with_toggle: bool, with_fog_ref: bool| -> SceneLights {
+        let dir = std::env::temp_dir().join(format!("ow_multifog_{tag}_{}", std::process::id()));
+        let p_bytes = build_persistent(with_toggle, with_fog_ref);
+        let l_bytes = build_light_sublevel();
+        let files: Vec<(&str, &[u8])> = vec![
+            ("SynthSnow_P.upk", &p_bytes),
+            ("SynthSnow_Light.upk", &l_bytes),
+        ];
+        let mut defs = DefStore::from_synthetic(
+            &dir,
+            &files,
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .expect("synthetic DefStore");
+        let p_id = defs
+            .code_mut()
+            .1
+            .load(&PackageName::parse("SynthSnow_P").unwrap())
+            .unwrap();
+        let l_id = defs
+            .code_mut()
+            .1
+            .load(&PackageName::parse("SynthSnow_Light").unwrap())
+            .unwrap();
+        let mut space = ObjectSpace::new();
+        let mut scene = Scene::empty("SynthSnow_P", SceneAssets::new(&dir));
+        scene.levels.push(SceneLevel {
+            name: "SynthSnow_P".into(),
+            package: p_id,
+        });
+        scene.levels.push(SceneLevel {
+            name: "SynthSnow_Light".into(),
+            package: l_id,
+        });
+        let lights = SceneLights::read(&mut defs, &mut space, &scene);
+        let _ = std::fs::remove_dir_all(&dir);
+        lights
+    };
+
+    // With Kismet toggle + explicit HeightFog reference: BOTH layers are collected.
+    let dual = run("with_toggle", true, true);
+    assert!(dual.errors.is_empty(), "{:?}", dual.errors);
+    assert_eq!(dual.height_fogs.len(), 2);
+    assert!(dual.height_fogs[0].kismet_activated);
+    assert_eq!(dual.height_fogs[0].level, "SynthSnow_P");
+    assert_eq!(dual.height_fogs[0].start_distance, 0.0);
+    assert!((dual.height_fogs[0].density - 0.000_3).abs() < 1e-7);
+    assert!(!dual.height_fogs[1].kismet_activated);
+    assert_eq!(dual.height_fogs[1].level, "SynthSnow_Light");
+    assert_eq!(dual.height_fogs[1].start_distance, 4_000.0);
+    assert_eq!(dual.height_fog.as_ref(), Some(&dual.height_fogs[0]));
+
+    // SkyLightToggleable decoded cleanly from the persistent level.
+    let sky = dual.sky.expect("SkyLightToggleable component decoded");
+    assert!(sky.path.contains("SkyLightToggleable_0"), "{}", sky.path);
+    assert!((sky.brightness - 0.85).abs() < 1e-5);
+    assert!((sky.lower_brightness - 0.12).abs() < 1e-5);
+    assert!(sky.lower_color[2] > sky.lower_color[0], "{:?}", sky.lower_color);
+
+    // Unrelated SeqAct_Toggle WITHOUT a HeightFog target ref: disabled persistent HeightFog stays excluded!
+    let unrelated = run("unrelated_toggle", true, false);
+    assert_eq!(unrelated.height_fogs.len(), 1);
+    assert_eq!(unrelated.height_fogs[0].level, "SynthSnow_Light");
+    assert!(!unrelated.height_fogs[0].kismet_activated);
+
+    // Without Kismet toggle: disabled persistent HeightFog stays excluded; only enabled sublevel fog survives.
+    let single = run("no_toggle", false, false);
+    assert_eq!(single.height_fogs.len(), 1);
+    assert_eq!(single.height_fogs[0].level, "SynthSnow_Light");
+    assert!(!single.height_fogs[0].kismet_activated);
+}
+
+#[test]
 #[ignore = "reads the installed game (OW_BL2_ROOT)"]
 fn sanctuary_decodes_post_process_and_height_fog_height() {
     use ow_core::{PackageName, ParityMode};

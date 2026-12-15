@@ -24,8 +24,8 @@ use wgpu::util::DeviceExt;
 
 use crate::frame::Mat4;
 use crate::render::{
-    CLEAR, DEFAULT_RIM_COLOR_BLEND, DEPTH_FORMAT, FRONT_FACE, FogParams, Lighting, capture_order,
-    sanitize_rim_color, supports_scene_target,
+    CLEAR, DEFAULT_RIM_COLOR_BLEND, DEPTH_FORMAT, FRONT_FACE, FogLayerParams, FogParams, Lighting,
+    capture_order, sanitize_rim_color, supports_scene_target,
 };
 
 /// Bytes per packed GPU terrain vertex:
@@ -33,8 +33,8 @@ use crate::render::{
 /// + `layer_weights: vec4<f32>` (16) + `layer_indices: vec4<u32>` (16) = 64 bytes.
 pub const TERRAIN_VERTEX_BYTES: usize = 64;
 
-/// Bytes of the per-frame terrain uniform buffer (`view_proj` + 8 `vec4<f32>` rows = 192 bytes).
-pub const TERRAIN_FRAME_UNIFORM_BYTES: usize = 192;
+/// Bytes of the per-frame terrain uniform buffer (`view_proj` + 11 `vec4<f32>` rows = 240 bytes).
+pub const TERRAIN_FRAME_UNIFORM_BYTES: usize = 240;
 
 /// Bytes of the per-mesh layer UV parameter uniform buffer (8 `vec4<f32>` rows = 128 bytes).
 pub const TERRAIN_LAYER_PARAMS_BYTES: usize = 128;
@@ -63,10 +63,16 @@ struct FrameUniforms {
     sky_lower: vec4<f32>,
     // xyz = fog linear colour, w = fog_density (1/uu; >0 enables UE3 exponential height fog)
     fog_color: vec4<f32>,
-    // x = fog_height_falloff (1/uu), y = fog_inscatter_strength, z = unused, w = unused
+    // x = fog_height_falloff (1/uu), y = fog_inscatter_strength, z = fog_is_slab (0/1), w = fog_extinction_distance (uu)
     fog_height_params: vec4<f32>,
     // xyz = cooked PostProcessSettings.RimShader_Color linear RGB, w = blend weight (0.0 disables; UNVERIFIED)
     rim_color: vec4<f32>,
+    // xyz = secondary stacked height-fog linear RGB colour, w = secondary fog_max_opacity (0.0 disables)
+    fog2_color_max: vec4<f32>,
+    // x = fog2_start (uu), y = fog2_density (1/uu), z = fog2_height (world Z uu), w = fog2_height_falloff (1/uu)
+    fog2_params: vec4<f32>,
+    // x = fog2_is_slab (0/1), y = fog2_extinction_distance (uu), z/w = unused
+    fog2_extra: vec4<f32>,
 };
 
 struct LayerParams {
@@ -122,7 +128,9 @@ fn layer_uv(base_uv: vec2<f32>, slot: u32) -> vec2<f32> {
     return vec2<f32>(rx, ry) + sp.zw;
 }
 
-// Clean-room UE3 Exponential Height Fog + directional sun inscattering matching render.rs (UNVERIFIED).
+// Clean-room multi-layer UE3 Height Fog (slab + exponential) + directional sun inscattering matching render.rs (UNVERIFIED).
+const SLAB_TAPER_RATE: f32 = 1.0 / 900.0;
+
 fn eval_height_fog_factor(
     eye_z: f32,
     frag_z: f32,
@@ -133,11 +141,17 @@ fn eval_height_fog_factor(
     fog_height: f32,
     fog_falloff: f32,
     fog_density: f32,
+    is_slab: f32,
+    extinction_dist: f32,
 ) -> f32 {
     if (fog_max <= 0.0 || dist <= fog_start) {
         return 0.0;
     }
-    let d_eff = dist - fog_start;
+    let eff_dist = select(dist, min(dist, extinction_dist), extinction_dist > fog_start);
+    let d_eff = max(eff_dist - fog_start, 0.0);
+    if (d_eff <= 0.0) {
+        return 0.0;
+    }
     if (fog_density <= 0.0) {
         if (fog_end <= fog_start) {
             return 0.0;
@@ -146,7 +160,43 @@ fn eval_height_fog_factor(
     }
     let ray_z = (frag_z - eye_z) / max(dist, 1e-4);
     let start_z = eye_z + ray_z * fog_start;
-    let dz = frag_z - start_z;
+    let end_z = eye_z + ray_z * eff_dist;
+    if (is_slab > 0.5) {
+        let z_min = min(start_z, end_z);
+        let z_max = max(start_z, end_z);
+        let dz_abs = z_max - z_min;
+        var avg_weight = 1.0;
+        if (z_max <= fog_height) {
+            avg_weight = 1.0;
+        } else if (z_min >= fog_height) {
+            let base_atten = exp(-clamp(SLAB_TAPER_RATE * (z_min - fog_height), 0.0, 20.0));
+            let x = clamp(SLAB_TAPER_RATE * dz_abs, 0.0, 20.0);
+            var seg = 1.0;
+            if (x < 1e-4) {
+                seg = 1.0 - 0.5 * x + (x * x) / 6.0;
+            } else {
+                seg = (1.0 - exp(-x)) / x;
+            }
+            avg_weight = base_atten * seg;
+        } else if (dz_abs < 1e-4) {
+            avg_weight = 1.0;
+        } else {
+            let w_below = (fog_height - z_min) / dz_abs;
+            let w_above = (z_max - fog_height) / dz_abs;
+            let x = clamp(SLAB_TAPER_RATE * (z_max - fog_height), 0.0, 20.0);
+            var seg = 1.0;
+            if (x < 1e-4) {
+                seg = 1.0 - 0.5 * x + (x * x) / 6.0;
+            } else {
+                seg = (1.0 - exp(-x)) / x;
+            }
+            avg_weight = w_below + w_above * seg;
+        }
+        let optical_depth = max(fog_density * d_eff * avg_weight, 0.0);
+        let factor = 1.0 - exp(-min(optical_depth, 40.0));
+        return clamp(factor, 0.0, fog_max);
+    }
+    let dz = end_z - start_z;
     let falloff = max(fog_falloff, 0.0);
     let start_exp = clamp(falloff * (start_z - fog_height), -2.0, 20.0);
     let start_density = fog_density * exp(-start_exp);
@@ -274,10 +324,13 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let fog_density = frame.fog_color.w;
     let fog_falloff = frame.fog_height_params.x;
     let fog_inscatter = frame.fog_height_params.y;
-    if (fog_max > 0.0) {
+    let fog_is_slab = frame.fog_height_params.z;
+    let fog_extinction = frame.fog_height_params.w;
+    let fog2_max = clamp(frame.fog2_color_max.w, 0.0, 1.0);
+    if (fog_max > 0.0 || fog2_max > 0.0) {
         let to_frag = in.world_pos - frame.camera_pos_exposure.xyz;
         let dist = length(to_frag);
-        let fog_factor = eval_height_fog_factor(
+        let f1 = eval_height_fog_factor(
             frame.camera_pos_exposure.z,
             in.world_pos.z,
             dist,
@@ -287,14 +340,40 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             fog_height,
             fog_falloff,
             fog_density,
+            fog_is_slab,
+            fog_extinction,
         );
+        var f2 = 0.0;
+        if (fog2_max > 0.0) {
+            f2 = eval_height_fog_factor(
+                frame.camera_pos_exposure.z,
+                in.world_pos.z,
+                dist,
+                frame.fog2_params.x,
+                frame.fog2_params.x + 25000.0,
+                fog2_max,
+                frame.fog2_params.z,
+                frame.fog2_params.w,
+                frame.fog2_params.y,
+                frame.fog2_extra.x,
+                frame.fog2_extra.y,
+            );
+        }
+        let combined_cap = select(
+            fog_max,
+            clamp(1.0 - (1.0 - fog_max) * (1.0 - fog2_max), 0.0, 0.98),
+            fog2_max > 0.0,
+        );
+        let fog_factor = clamp(1.0 - (1.0 - f1) * (1.0 - f2), 0.0, combined_cap);
         if (fog_factor > 0.0) {
             var ray_dir = vec3<f32>(1.0, 0.0, 0.0);
             if (dist > 1e-4) {
                 ray_dir = to_frag / dist;
             }
+            let w_sum = max(f1 + f2, 1e-5);
+            let base_fog_color = (frame.fog_color.rgb * f1 + frame.fog2_color_max.rgb * f2) / w_sum;
             let fog_rgb = eval_fog_inscatter_color(
-                frame.fog_color.rgb,
+                base_fog_color,
                 ray_dir,
                 frame.sun_dir_fog_start.xyz,
                 frame.sun_color_fog_end.rgb,
@@ -398,6 +477,12 @@ pub struct TerrainLightingUniform {
     pub fog_density: f32,
     /// Warm directional sun inscattering weight in `0.0..=1.0`.
     pub fog_inscatter_strength: f32,
+    /// `true` for classic UE3 `HeightFogComponent` uniform-below-ceiling slab evaluation.
+    pub fog_is_slab: bool,
+    /// Maximum world distance (uu) over which primary height fog integrates.
+    pub fog_extinction_distance: f32,
+    /// Optional secondary stacked height-fog layer.
+    pub fog_secondary: Option<FogLayerParams>,
     /// Optional cooked `PostProcessSettings.RimShader_Color` linear RGB tint (**UNVERIFIED**).
     pub rim_color: Option<[f32; 3]>,
 }
@@ -419,6 +504,9 @@ impl TerrainLightingUniform {
             fog_height_falloff: 0.0,
             fog_density: 0.0,
             fog_inscatter_strength: 0.0,
+            fog_is_slab: false,
+            fog_extinction_distance: 100_000.0,
+            fog_secondary: None,
             rim_color: lighting.rim_color(),
         }
     }
@@ -429,15 +517,20 @@ impl TerrainLightingUniform {
     }
 
     /// Applies shared [`FogParams`] verbatim so terrain matches static meshes and BSP (**UNVERIFIED**).
-    pub fn with_fog_params(self, fog: &FogParams) -> Self {
+    pub fn with_fog_params(mut self, fog: &FogParams) -> Self {
         let fog = fog.sanitized();
-        self.with_fog(fog.color, fog.start, fog.end, fog.max_opacity)
+        self = self
+            .with_fog(fog.color, fog.start, fog.end, fog.max_opacity)
             .with_height_fog(
                 fog.height,
                 fog.height_falloff,
                 fog.density,
                 fog.inscatter_strength,
-            )
+            );
+        self.fog_is_slab = fog.is_slab;
+        self.fog_extinction_distance = fog.extinction_distance;
+        self.fog_secondary = fog.secondary;
+        self
     }
 
     /// Attaches an optional cooked `PostProcessSettings.RimShader_Color` tint (**UNVERIFIED**).
@@ -563,6 +656,16 @@ pub fn pack_frame_uniforms(
         || !lighting.fog_height_falloff.is_finite()
         || !lighting.fog_density.is_finite()
         || !lighting.fog_inscatter_strength.is_finite()
+        || !lighting.fog_extinction_distance.is_finite()
+        || lighting.fog_secondary.is_some_and(|l2| {
+            !l2.color.iter().all(|v| v.is_finite())
+                || !l2.start.is_finite()
+                || !l2.max_opacity.is_finite()
+                || !l2.height.is_finite()
+                || !l2.height_falloff.is_finite()
+                || !l2.density.is_finite()
+                || !l2.extinction_distance.is_finite()
+        })
         || lighting
             .rim_color
             .is_some_and(|c| !c.iter().all(|v| v.is_finite()))
@@ -612,8 +715,8 @@ pub fn pack_frame_uniforms(
 
     push(lighting.fog_height_falloff.max(0.0));
     push(lighting.fog_inscatter_strength.clamp(0.0, 1.0));
-    push(0.0);
-    push(0.0);
+    push(if lighting.fog_is_slab { 1.0 } else { 0.0 });
+    push(lighting.fog_extinction_distance.max(lighting.fog_start));
 
     match lighting.rim_color.and_then(sanitize_rim_color) {
         Some(c) => {
@@ -627,6 +730,28 @@ pub fn pack_frame_uniforms(
             push(0.0);
             push(0.0);
             push(0.0);
+        }
+    }
+
+    match lighting.fog_secondary.map(FogLayerParams::sanitized) {
+        Some(l2) if l2.max_opacity > 0.0 => {
+            push(l2.color[0]);
+            push(l2.color[1]);
+            push(l2.color[2]);
+            push(l2.max_opacity);
+            push(l2.start);
+            push(l2.density);
+            push(l2.height);
+            push(l2.height_falloff);
+            push(if l2.is_slab { 1.0 } else { 0.0 });
+            push(l2.extinction_distance);
+            push(0.0);
+            push(0.0);
+        }
+        _ => {
+            for _ in 0..12 {
+                push(0.0);
+            }
         }
     }
 

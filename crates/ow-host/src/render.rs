@@ -131,8 +131,8 @@ const VERTEX_LIGHT_BYTES: u64 = 8;
 /// Half the width of the band around one half over which a distance-field shadow map goes from shadowed to lit
 /// (a host choice: the game's penumbra scale is not read; UNVERIFIED).
 pub const DISTANCE_FIELD_HALF_WIDTH: f32 = 0.05;
-/// Bytes of the per-frame uniforms: view-projection (64) + 8 vec4 rows (128) = 192 bytes.
-const GLOBALS_BYTES: u64 = 192;
+/// Bytes of the per-frame uniforms: view-projection (64) + 11 vec4 rows (176) = 240 bytes.
+const GLOBALS_BYTES: u64 = 240;
 /// Bytes of one packed GPU dynamic light (4 `vec4<f32>` rows = 64 bytes).
 pub const GPU_LIGHT_BYTES: usize = 64;
 /// Bytes of the bounded GPU dynamic light uniform buffer: 16-byte header + `MAX_DYNAMIC_LIGHTS` entries.
@@ -186,6 +186,15 @@ pub const MIN_SKY_LOWER_SUN_RATIO: f32 = 0.34;
 const DEFAULT_SKY_GI_TINT: [f32; 3] = [0.78, 0.96, 1.24];
 /// Default unit-luminance warm ground bounce tint used when a sunlit scene has no lower sky colour (UNVERIFIED).
 const DEFAULT_GROUND_GI_TINT: [f32; 3] = [1.08, 0.99, 0.87];
+/// Unit-luminance cool arctic snow ground-bounce tint used when a scene's sky lower hemisphere or bright
+/// atmospheric fog is cool blue so snow shadows stay crisp arctic blue instead of muddy brown (UNVERIFIED).
+const COOL_SNOW_GROUND_GI_TINT: [f32; 3] = [0.74, 0.92, 1.32];
+/// Soft transition band width (uu) above `HeightFogComponent.Height` over which classic UE3 slab fog
+/// tapers smoothly so distant mountain ridges never show a hard cut line (**UNVERIFIED**).
+pub const HEIGHT_FOG_SLAB_TAPER_UU: f32 = 900.0;
+/// Effective virtual view distance (uu) used when evaluating horizon height fog on `Pass::Sky` geometry
+/// so the lower sky dome dissolves seamlessly into distant terrain/glacier fog (**UNVERIFIED**).
+pub const SKY_HORIZON_FOG_DISTANCE_UU: f32 = 32_000.0;
 
 const SHADER: &str = r#"
 struct Globals {
@@ -198,14 +207,20 @@ struct Globals {
     sky_upper: vec4<f32>,
     // xyz = sky lower hemisphere linear colour * brightness, w = fog_height (world Z uu)
     sky_lower: vec4<f32>,
-    // x = exposure, y = fog_density (1/uu; >0 enables UE3 exponential height fog), z = fog_height_falloff (1/uu), w = fog_inscatter_strength
+    // x = exposure, y = fog_density (1/uu; >0 enables UE3 height fog), z = fog_height_falloff (1/uu), w = fog_inscatter_strength
     params: vec4<f32>,
-    // xyz = camera world eye position (uu), w = unused
+    // xyz = camera world eye position (uu), w = primary fog is_slab (1.0 = classic HeightFogComponent slab, 0.0 = exponential)
     camera_pos: vec4<f32>,
-    // xyz = linear height-fog colour, w = unused
+    // xyz = linear height-fog colour, w = primary fog extinction_distance (uu)
     fog_color: vec4<f32>,
     // xyz = cooked PostProcessSettings.RimShader_Color linear RGB, w = blend weight (0.0 disables; UNVERIFIED)
     rim_color: vec4<f32>,
+    // xyz = secondary stacked height-fog linear RGB colour, w = secondary fog_max_opacity (0.0 disables)
+    fog2_color_max: vec4<f32>,
+    // x = fog2_start (uu), y = fog2_density (1/uu), z = fog2_height (world Z uu), w = fog2_height_falloff (1/uu)
+    fog2_params: vec4<f32>,
+    // x = fog2_is_slab (0/1), y = fog2_extinction_distance (uu), z/w = unused
+    fog2_extra: vec4<f32>,
 };
 
 struct GpuLight {
@@ -366,8 +381,12 @@ fn perturb_normal(
     return perturbed / p_len;
 }
 
-// Clean-room UE3 Exponential Height Fog + directional sun inscattering (UNVERIFIED host approximation).
+// Clean-room UE3 HeightFogComponent (true uniform-below-ceiling slab with soft ~900 uu taper above height)
+// and ExponentialHeightFogComponent + directional sun inscattering (UNVERIFIED host approximation).
 // Falls back to linear start..end fog when fog_density <= 0.0 for legacy linear-fog callers.
+const SLAB_TAPER_RATE: f32 = 1.0 / 900.0;
+const SKY_FOG_DIST: f32 = 32000.0;
+
 fn eval_height_fog_factor(
     eye_z: f32,
     frag_z: f32,
@@ -378,11 +397,17 @@ fn eval_height_fog_factor(
     fog_height: f32,
     fog_falloff: f32,
     fog_density: f32,
+    is_slab: f32,
+    extinction_dist: f32,
 ) -> f32 {
     if (fog_max <= 0.0 || dist <= fog_start) {
         return 0.0;
     }
-    let d_eff = dist - fog_start;
+    let eff_dist = select(dist, min(dist, extinction_dist), extinction_dist > fog_start);
+    let d_eff = max(eff_dist - fog_start, 0.0);
+    if (d_eff <= 0.0) {
+        return 0.0;
+    }
     if (fog_density <= 0.0) {
         if (fog_end <= fog_start) {
             return 0.0;
@@ -391,7 +416,43 @@ fn eval_height_fog_factor(
     }
     let ray_z = (frag_z - eye_z) / max(dist, 1e-4);
     let start_z = eye_z + ray_z * fog_start;
-    let dz = frag_z - start_z;
+    let end_z = eye_z + ray_z * eff_dist;
+    if (is_slab > 0.5) {
+        let z_min = min(start_z, end_z);
+        let z_max = max(start_z, end_z);
+        let dz_abs = z_max - z_min;
+        var avg_weight = 1.0;
+        if (z_max <= fog_height) {
+            avg_weight = 1.0;
+        } else if (z_min >= fog_height) {
+            let base_atten = exp(-clamp(SLAB_TAPER_RATE * (z_min - fog_height), 0.0, 20.0));
+            let x = clamp(SLAB_TAPER_RATE * dz_abs, 0.0, 20.0);
+            var seg = 1.0;
+            if (x < 1e-4) {
+                seg = 1.0 - 0.5 * x + (x * x) / 6.0;
+            } else {
+                seg = (1.0 - exp(-x)) / x;
+            }
+            avg_weight = base_atten * seg;
+        } else if (dz_abs < 1e-4) {
+            avg_weight = 1.0;
+        } else {
+            let w_below = (fog_height - z_min) / dz_abs;
+            let w_above = (z_max - fog_height) / dz_abs;
+            let x = clamp(SLAB_TAPER_RATE * (z_max - fog_height), 0.0, 20.0);
+            var seg = 1.0;
+            if (x < 1e-4) {
+                seg = 1.0 - 0.5 * x + (x * x) / 6.0;
+            } else {
+                seg = (1.0 - exp(-x)) / x;
+            }
+            avg_weight = w_below + w_above * seg;
+        }
+        let optical_depth = max(fog_density * d_eff * avg_weight, 0.0);
+        let factor = 1.0 - exp(-min(optical_depth, 40.0));
+        return clamp(factor, 0.0, fog_max);
+    }
+    let dz = end_z - start_z;
     let falloff = max(fog_falloff, 0.0);
     let start_exp = clamp(falloff * (start_z - fog_height), -2.0, 20.0);
     let start_density = fog_density * exp(-start_exp);
@@ -405,6 +466,78 @@ fn eval_height_fog_factor(
     let optical_depth = max(start_density * d_eff * line_integral, 0.0);
     let factor = 1.0 - exp(-min(optical_depth, 40.0));
     return clamp(factor, 0.0, fog_max);
+}
+
+struct CombinedFog {
+    factor: f32,
+    color: vec3<f32>,
+};
+
+fn eval_combined_height_fog(eye_z: f32, frag_z: f32, dist: f32, ray_dir: vec3<f32>) -> CombinedFog {
+    let fog_start = globals.sun_dir.w;
+    let fog_end = globals.sun.w;
+    let fog_max = clamp(globals.sky_upper.w, 0.0, 1.0);
+    let fog_height = globals.sky_lower.w;
+    let fog_density = globals.params.y;
+    let fog_falloff = globals.params.z;
+    let fog_inscatter = globals.params.w;
+    let fog_is_slab = globals.camera_pos.w;
+    let fog_extinction = globals.fog_color.w;
+
+    let fog2_max = clamp(globals.fog2_color_max.w, 0.0, 1.0);
+    if (fog_max <= 0.0 && fog2_max <= 0.0) {
+        return CombinedFog(0.0, globals.fog_color.rgb);
+    }
+
+    let f1 = eval_height_fog_factor(
+        eye_z,
+        frag_z,
+        dist,
+        fog_start,
+        fog_end,
+        fog_max,
+        fog_height,
+        fog_falloff,
+        fog_density,
+        fog_is_slab,
+        fog_extinction,
+    );
+    var f2 = 0.0;
+    if (fog2_max > 0.0) {
+        f2 = eval_height_fog_factor(
+            eye_z,
+            frag_z,
+            dist,
+            globals.fog2_params.x,
+            globals.fog2_params.x + 25000.0,
+            fog2_max,
+            globals.fog2_params.z,
+            globals.fog2_params.w,
+            globals.fog2_params.y,
+            globals.fog2_extra.x,
+            globals.fog2_extra.y,
+        );
+    }
+    let combined_cap = select(
+        fog_max,
+        clamp(1.0 - (1.0 - fog_max) * (1.0 - fog2_max), 0.0, 0.98),
+        fog2_max > 0.0,
+    );
+    let factor = clamp(1.0 - (1.0 - f1) * (1.0 - f2), 0.0, combined_cap);
+    if (factor <= 0.0) {
+        return CombinedFog(0.0, globals.fog_color.rgb);
+    }
+    let w_sum = max(f1 + f2, 1e-5);
+    let base_color = (globals.fog_color.rgb * f1 + globals.fog2_color_max.rgb * f2) / w_sum;
+    let fog_rgb = eval_fog_inscatter_color(
+        base_color,
+        ray_dir,
+        globals.sun_dir.xyz,
+        globals.sun.rgb,
+        globals.params.x,
+        fog_inscatter,
+    );
+    return CombinedFog(factor, fog_rgb);
 }
 
 fn eval_fog_inscatter_color(
@@ -449,11 +582,36 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let duv2 = dpdy(in.uv);
 
     if (material.flags.x > 0.5) {
-        // The sky record's formula (NATIVE_SKY_APPROXIMATION.md): bypassed by world lighting and height fog.
+        // The sky record's formula (NATIVE_SKY_APPROXIMATION.md), seamlessly blended into active height fog
+        // along the lower horizon so distant glaciers and sky dome never form a hard cut line (live Glacial_P
+        // observation 2026-12-15; formula UNVERIFIED; zero effect when fog_max == 0.0).
         let sky = strip_sky.rgb * material.sky.y;
         let cloud_colour = strip_cloud.rgb * material.sky.y * material.sky.z;
         let coverage = clamp(cloud * material.sky.w, 0.0, 1.0);
-        return vec4<f32>(mix(sky, cloud_colour, coverage), 1.0);
+        var sky_rgb = mix(sky, cloud_colour, coverage);
+        let fog_max_sky = clamp(globals.sky_upper.w, 0.0, 1.0);
+        let fog2_max_sky = clamp(globals.fog2_color_max.w, 0.0, 1.0);
+        if (fog_max_sky > 0.0 || fog2_max_sky > 0.0) {
+            let to_sky = in.world_pos - globals.camera_pos.xyz;
+            let sky_len = length(to_sky);
+            var ray_dir = vec3<f32>(1.0, 0.0, 0.0);
+            if (sky_len > 1e-4) {
+                ray_dir = to_sky / sky_len;
+            }
+            let sky_end_z = globals.camera_pos.z + ray_dir.z * SKY_FOG_DIST;
+            let sky_fog = eval_combined_height_fog(globals.camera_pos.z, sky_end_z, SKY_FOG_DIST, ray_dir);
+            let is_linear_only = globals.params.y <= 0.0 && fog2_max_sky <= 0.0;
+            let zenith_clear = select(
+                1.0 - smoothstep(0.28, 0.68, ray_dir.z) * 0.65,
+                1.0 - smoothstep(-0.02, 0.35, ray_dir.z),
+                is_linear_only,
+            );
+            let sky_factor = clamp(sky_fog.factor * zenith_clear, 0.0, 0.98);
+            if (sky_factor > 0.0) {
+                sky_rgb = mix(sky_rgb, sky_fog.color, sky_factor);
+            }
+        }
+        return vec4<f32>(sky_rgb, 1.0);
     }
     let base = texel * material.color;
     if (material.params.z > 0.5 && base.a < material.params.x) {
@@ -643,48 +801,25 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let emissive_out = raw_emissive / (vec3<f32>(1.0) + raw_emissive * 0.15);
     var rgb = base_rgb * light + spec_out + rim_out + emissive_out;
 
-    // Clean-room UE3 Exponential Height Fog + warm directional sun inscattering (matching terrain_draw.rs and
-    // bsp_draw.rs; bypassed on Pass::Sky above; UNVERIFIED).
-    let fog_start = globals.sun_dir.w;
-    let fog_end = globals.sun.w;
+    // Clean-room multi-layer UE3 Height Fog (slab + exponential) + directional sun inscattering
+    // (matching terrain_draw.rs and bsp_draw.rs; UNVERIFIED).
     let fog_max = clamp(globals.sky_upper.w, 0.0, 1.0);
-    let fog_height = globals.sky_lower.w;
-    let fog_density = globals.params.y;
-    let fog_falloff = globals.params.z;
-    let fog_inscatter = globals.params.w;
-    if (fog_max > 0.0) {
+    let fog2_max = clamp(globals.fog2_color_max.w, 0.0, 1.0);
+    if (fog_max > 0.0 || fog2_max > 0.0) {
         let to_frag = in.world_pos - globals.camera_pos.xyz;
         let dist = length(to_frag);
-        let fog_factor = eval_height_fog_factor(
-            globals.camera_pos.z,
-            in.world_pos.z,
-            dist,
-            fog_start,
-            fog_end,
-            fog_max,
-            fog_height,
-            fog_falloff,
-            fog_density,
-        );
-        if (fog_factor > 0.0) {
+        var ray_dir = vec3<f32>(1.0, 0.0, 0.0);
+        if (dist > 1e-4) {
+            ray_dir = to_frag / dist;
+        }
+        let fog_res = eval_combined_height_fog(globals.camera_pos.z, in.world_pos.z, dist, ray_dir);
+        if (fog_res.factor > 0.0) {
             if (material.params.w > 1.5 && material.params.w < 2.5) {
-                rgb = rgb * (1.0 - fog_factor);
+                rgb = rgb * (1.0 - fog_res.factor);
             } else if (material.params.w >= 2.5) {
-                rgb = mix(rgb, vec3<f32>(1.0, 1.0, 1.0), fog_factor);
+                rgb = mix(rgb, vec3<f32>(1.0, 1.0, 1.0), fog_res.factor);
             } else {
-                var ray_dir = vec3<f32>(1.0, 0.0, 0.0);
-                if (dist > 1e-4) {
-                    ray_dir = to_frag / dist;
-                }
-                let fog_rgb = eval_fog_inscatter_color(
-                    globals.fog_color.rgb,
-                    ray_dir,
-                    globals.sun_dir.xyz,
-                    globals.sun.rgb,
-                    globals.params.x,
-                    fog_inscatter,
-                );
-                rgb = mix(rgb, fog_rgb, fog_factor);
+                rgb = mix(rgb, fog_res.color, fog_res.factor);
             }
         }
     }
@@ -795,17 +930,28 @@ fn globals_bytes(view_proj: &Mat4, eye: [f32; 3], lighting: &Lighting) -> Vec<u8
         Some(c) => [c[0], c[1], c[2], DEFAULT_RIM_COLOR_BLEND],
         None => [0.0; 4],
     };
+    let (fog2_color_max, fog2_params, fog2_extra) = match fog.secondary {
+        Some(l2) => (
+            [l2.color[0], l2.color[1], l2.color[2], l2.max_opacity],
+            [l2.start, l2.density, l2.height, l2.height_falloff],
+            [if l2.is_slab { 1.0 } else { 0.0 }, l2.extinction_distance, 0.0, 0.0],
+        ),
+        None => ([0.0; 4], [0.0; 4], [0.0; 4]),
+    };
     let mut out = Vec::with_capacity(GLOBALS_BYTES as usize);
     matrix_bytes(view_proj, &mut out);
-    let rows: [[f32; 4]; 8] = [
+    let rows: [[f32; 4]; 11] = [
         [lighting.sun_direction[0], lighting.sun_direction[1], lighting.sun_direction[2], fog.start],
         [lighting.sun[0], lighting.sun[1], lighting.sun[2], fog.end],
         [lighting.sky_upper[0], lighting.sky_upper[1], lighting.sky_upper[2], fog.max_opacity],
         [lighting.sky_lower[0], lighting.sky_lower[1], lighting.sky_lower[2], fog.height],
         [lighting.exposure, fog.density, fog.height_falloff, fog.inscatter_strength],
-        [eye[0], eye[1], eye[2], 0.0],
-        [fog.color[0], fog.color[1], fog.color[2], 0.0],
+        [eye[0], eye[1], eye[2], if fog.is_slab { 1.0 } else { 0.0 }],
+        [fog.color[0], fog.color[1], fog.color[2], fog.extinction_distance],
         rim_row,
+        fog2_color_max,
+        fog2_params,
+        fog2_extra,
     ];
     for row in rows {
         for v in row {
@@ -1018,8 +1164,69 @@ pub struct UploadStats {
     pub vertex_light_bytes: u64,
 }
 
-/// Clean-room UE3 Exponential Height Fog (and legacy linear fog) parameters shared across static meshes, terrain,
-/// and BSP (**UNVERIFIED** host approximation; bypassed on sky dome geometry).
+/// Optional secondary height-fog layer parameters for UE3 multi-layer height fog (e.g. `Glacial_P`
+/// Kismet-activated foreground mist + `Glacial_Light` far/high atmospheric haze; **UNVERIFIED**).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FogLayerParams {
+    pub color: [f32; 3],
+    pub start: f32,
+    pub max_opacity: f32,
+    pub height: f32,
+    pub height_falloff: f32,
+    pub density: f32,
+    pub extinction_distance: f32,
+    pub is_slab: bool,
+}
+
+impl FogLayerParams {
+    pub fn sanitized(self) -> Self {
+        let color = sanitize_rgb(self.color, [0.45, 0.58, 0.74]);
+        let start = if self.start.is_finite() {
+            self.start.max(0.0)
+        } else {
+            0.0
+        };
+        let max_opacity = if self.max_opacity.is_finite() {
+            self.max_opacity.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let height = if self.height.is_finite() {
+            self.height
+        } else {
+            DEFAULT_FOG_HEIGHT
+        };
+        let height_falloff = if self.height_falloff.is_finite() {
+            self.height_falloff.clamp(0.0, 0.05)
+        } else {
+            0.0
+        };
+        let density = if self.density.is_finite() {
+            self.density.clamp(0.0, 0.05)
+        } else {
+            0.0
+        };
+        let extinction_distance = if self.extinction_distance.is_finite() {
+            self.extinction_distance.max(start)
+        } else {
+            100_000.0_f32.max(start)
+        };
+        Self {
+            color,
+            start,
+            max_opacity,
+            height,
+            height_falloff,
+            density,
+            extinction_distance,
+            is_slab: self.is_slab,
+        }
+    }
+}
+
+/// Clean-room multi-layer UE3 Height Fog (`HeightFogComponent` uniform-below-ceiling slab +
+/// `ExponentialHeightFogComponent` + legacy linear fog) parameters shared across static meshes, terrain,
+/// BSP, and sky-dome horizon blending (**UNVERIFIED** host approximation).
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FogParams {
@@ -1035,13 +1242,253 @@ pub struct FogParams {
     pub height: f32,
     /// Exponential vertical falloff rate in `1/uu` above `height`.
     pub height_falloff: f32,
-    /// Exponential fog density in `1/uu` (`> 0.0` selects UE3 Exponential Height Fog; `0.0` uses linear `start..end`).
+    /// Fog density in `1/uu` (`> 0.0` selects UE3 height fog; `0.0` uses linear `start..end`).
     pub density: f32,
     /// Warm directional sun inscattering blend weight in `0.0..=1.0`.
     pub inscatter_strength: f32,
+    /// `true` for classic UE3 `HeightFogComponent` uniform-below-ceiling slab evaluation with soft ~900 uu
+    /// taper above `height`; `false` for `ExponentialHeightFogComponent`.
+    pub is_slab: bool,
+    /// Maximum world distance (uu) over which height fog integrates (`HeightFogComponent.ExtinctionDistance`).
+    pub extinction_distance: f32,
+    /// Optional secondary stacked height-fog layer (`None` on single-layer maps such as `Sanctuary_P`).
+    pub secondary: Option<FogLayerParams>,
     /// Optional cooked `PostProcessSettings.RimShader_Color` carried alongside scene lighting
     /// (stored here for backwards-compatibility with existing `Lighting` struct literals; **UNVERIFIED**).
     pub(crate) rim_color: Option<[f32; 3]>,
+}
+
+/// Evaluates one height-fog layer's opacity factor on CPU (mirroring WGSL `eval_height_fog_factor`).
+#[allow(clippy::too_many_arguments)]
+fn eval_single_fog_layer_cpu(
+    eye_z: f32,
+    frag_z: f32,
+    dist: f32,
+    start: f32,
+    end: f32,
+    max_opacity: f32,
+    height: f32,
+    height_falloff: f32,
+    density: f32,
+    is_slab: bool,
+    extinction_distance: f32,
+) -> f32 {
+    if !eye_z.is_finite() || !frag_z.is_finite() || !dist.is_finite() || dist <= 0.0 || max_opacity <= 0.0 {
+        return 0.0;
+    }
+    let eff_dist = if extinction_distance > start {
+        dist.min(extinction_distance)
+    } else {
+        dist
+    };
+    let d_eff = (eff_dist - start).max(0.0);
+    if d_eff <= 0.0 {
+        return 0.0;
+    }
+    if density <= 0.0 {
+        if end <= start {
+            return 0.0;
+        }
+        return ((d_eff / (end - start)).clamp(0.0, 1.0) * max_opacity).clamp(0.0, max_opacity);
+    }
+    let ray_z = f64::from(frag_z - eye_z) / f64::from(dist).max(1e-4);
+    let start_z = f64::from(eye_z) + ray_z * f64::from(start);
+    let end_z = f64::from(eye_z) + ray_z * f64::from(eff_dist);
+    let optical_depth = if is_slab {
+        let h = f64::from(height);
+        let z_min = start_z.min(end_z);
+        let z_max = start_z.max(end_z);
+        let dz_abs = z_max - z_min;
+        let alpha = 1.0 / f64::from(HEIGHT_FOG_SLAB_TAPER_UU);
+        let avg_weight = if z_max <= h {
+            1.0
+        } else if z_min >= h {
+            let base_atten = ow_core::num::exp_f64(-(alpha * (z_min - h)).clamp(0.0, 20.0));
+            let x = (alpha * dz_abs).clamp(0.0, 20.0);
+            let seg = if x < 1e-4 {
+                1.0 - 0.5 * x + (x * x) / 6.0
+            } else {
+                (1.0 - ow_core::num::exp_f64(-x)) / x
+            };
+            base_atten * seg
+        } else if dz_abs < 1e-4 {
+            1.0
+        } else {
+            let w_below = (h - z_min) / dz_abs;
+            let w_above = (z_max - h) / dz_abs;
+            let x = (alpha * (z_max - h)).clamp(0.0, 20.0);
+            let seg = if x < 1e-4 {
+                1.0 - 0.5 * x + (x * x) / 6.0
+            } else {
+                (1.0 - ow_core::num::exp_f64(-x)) / x
+            };
+            w_below + w_above * seg
+        };
+        (f64::from(density) * f64::from(d_eff) * avg_weight).max(0.0)
+    } else {
+        let dz = end_z - start_z;
+        let falloff = f64::from(height_falloff);
+        let start_exp = (falloff * (start_z - f64::from(height))).clamp(-2.0, 20.0);
+        let start_density = f64::from(density) * ow_core::num::exp_f64(-start_exp);
+        let x = (falloff * dz).clamp(-20.0, 20.0);
+        let line_integral = if x.abs() < 1e-4 {
+            1.0 - 0.5 * x + (x * x) / 6.0
+        } else {
+            (1.0 - ow_core::num::exp_f64(-x)) / x
+        };
+        (start_density * f64::from(d_eff) * line_integral).max(0.0)
+    };
+    let factor = 1.0 - ow_core::num::exp_f64(-optical_depth.min(40.0));
+    if factor.is_finite() {
+        (factor as f32).clamp(0.0, max_opacity)
+    } else {
+        0.0
+    }
+}
+
+/// Calibrates one decoded `HeightFog` (`HeightFogComponent` or `ExponentialHeightFogComponent`) into a
+/// clean-room [`FogLayerParams`] (**UNVERIFIED** host calibration).
+fn calibrate_height_fog_layer(hf: &crate::lighting::HeightFog, is_secondary: bool) -> FogLayerParams {
+    let height = if hf.height.is_finite() {
+        hf.height
+    } else {
+        DEFAULT_FOG_HEIGHT
+    };
+    let raw_density = if hf.density.is_finite() && hf.density > 0.0 {
+        hf.density
+    } else {
+        1e-6
+    };
+    let raw_scale = if hf.brightness.is_finite() {
+        hf.brightness.clamp(0.30, 2.2)
+    } else {
+        1.0
+    };
+    // Gentle HDR shoulder only above brightness 1.0 (continuous at 1.0) so low-brightness maps
+    // like Sanctuary (0.5) stay bit-identical while bright glacial mist (2.0) lifts into
+    // luminous ice-white-blue instead of crushing to dim navy (UNVERIFIED).
+    let shoulder = (raw_scale - 1.0).max(0.0) * 0.38;
+    let color_floor = if hf.is_exponential { 0.02 } else { 0.08 };
+    let mut color = [0, 1, 2].map(|k| {
+        let c = if hf.color[k].is_finite() && hf.color[k] >= 0.0 {
+            hf.color[k].min(1e6)
+        } else {
+            0.5
+        };
+        let raw = c * raw_scale;
+        let rolled = raw / (1.0 + shoulder * raw);
+        if rolled.is_finite() {
+            rolled.clamp(color_floor, 1.08)
+        } else {
+            1.08
+        }
+    });
+    let extinction_distance = if hf.extinction_distance.is_finite() && hf.extinction_distance > 0.0 {
+        hf.extinction_distance.clamp(500.0, 10_000_000.0)
+    } else {
+        100_000.0
+    };
+
+    if hf.is_exponential {
+        let density = (raw_density * 0.015).clamp(1e-6, 4e-4);
+        let start = if hf.start_distance.is_finite() {
+            hf.start_distance.clamp(0.0, 12_000.0)
+        } else {
+            0.0
+        };
+        let height_falloff = hf
+            .height_falloff
+            .filter(|f| f.is_finite() && *f >= 0.0)
+            .map(|f| (f * 0.001).clamp(0.0, 0.005))
+            .unwrap_or(DEFAULT_FOG_HEIGHT_FALLOFF);
+        let max_opacity = hf
+            .max_opacity
+            .filter(|m| m.is_finite())
+            .map(|m| m.clamp(0.0, 0.92))
+            .unwrap_or_else(|| (density * 2_500.0).clamp(0.35, 0.85));
+        return FogLayerParams {
+            color,
+            start,
+            max_opacity,
+            height,
+            height_falloff,
+            density,
+            extinction_distance: extinction_distance.max(start),
+            is_slab: false,
+        };
+    }
+
+    // High-density classic HeightFogComponent (e.g. live-confirmed Glacial_P.HeightFog_0 with
+    // Density = 0.0003, StartDistance = 0.0, cool arctic blue LightColor): preserve near StartDistance
+    // and calibrate optical depth cleanly so foreground snow stays crisp while midground/distant
+    // geometry develops rich arctic mist without crushing shadows (UNVERIFIED host calibration).
+    if raw_density >= 5.0e-5 {
+        let start = if hf.start_distance.is_finite() {
+            hf.start_distance.clamp(0.0, 12_000.0)
+        } else {
+            0.0
+        };
+        let density = (raw_density * 0.45).clamp(5.0e-5, 2.5e-4);
+        let max_opacity =
+            (0.65 + smoothstep_f32(5.0e-5, 3.0e-4, raw_density) * 0.17).clamp(0.65, 0.82);
+        // Gentle luminous sky-scatter lift for saturated cool-blue high-density arctic fog.
+        if color[2] > 0.70 && color[2] > color[0] * 1.8 {
+            color = [
+                (color[0] * 0.85 + 0.09).clamp(color_floor, 1.08),
+                (color[1] * 0.92 + 0.14).clamp(color_floor, 1.08),
+                (color[2] * 0.98 + 0.04).clamp(color_floor, 1.08),
+            ];
+        }
+        return FogLayerParams {
+            color,
+            start,
+            max_opacity,
+            height,
+            height_falloff: DEFAULT_FOG_HEIGHT_FALLOFF,
+            density,
+            extinction_distance: extinction_distance.max(start),
+            is_slab: true,
+        };
+    }
+
+    // Moderate/low-density HeightFogComponent (Sanctuary_Light 7e-6, Glacial_Light 2e-5):
+    // smoothly scale optical depth, start distance, and max opacity by cooked density + brightness.
+    let density_t = smoothstep_f32(8.0e-6, 2.0e-5, raw_density);
+    let bright_t = smoothstep_f32(0.8, 2.0, raw_scale);
+    let dense_t = (density_t * (0.55 + 0.45 * bright_t)).clamp(0.0, 1.0);
+    let bright_mist_t = bright_t * smoothstep_f32(3.5e-6, 1.2e-5, raw_density);
+
+    let raw_start = if hf.start_distance.is_finite() {
+        hf.start_distance.clamp(500.0, 12_000.0)
+    } else {
+        4_000.0
+    };
+    let start_scale = if is_secondary {
+        // Keep secondary far atmospheric layer behind the primary foreground fog veil.
+        1.0
+    } else {
+        1.0 - 0.70 * dense_t - 0.15 * bright_mist_t * (1.0 - dense_t)
+    };
+    let start = (raw_start * start_scale).clamp(500.0, 12_000.0);
+
+    let density_boost = 1.0 + 6.25 * dense_t + 1.5 * bright_mist_t * (1.0 - dense_t);
+    let density = (raw_density * density_boost).clamp(1e-6, 1e-3);
+
+    let base_max_opacity = (raw_density * 80_000.0).clamp(0.35, 0.72);
+    let max_opacity =
+        (base_max_opacity + 0.14 * dense_t + 0.06 * bright_mist_t * (1.0 - dense_t))
+            .clamp(0.35, 0.86);
+
+    FogLayerParams {
+        color,
+        start,
+        max_opacity,
+        height,
+        height_falloff: DEFAULT_FOG_HEIGHT_FALLOFF,
+        density,
+        extinction_distance: extinction_distance.max(start),
+        is_slab: true,
+    }
 }
 
 impl FogParams {
@@ -1056,6 +1503,9 @@ impl FogParams {
             height_falloff: DEFAULT_FOG_HEIGHT_FALLOFF,
             density: 0.0,
             inscatter_strength: 0.0,
+            is_slab: false,
+            extinction_distance: 100_000.0,
+            secondary: None,
             rim_color: None,
         }
     }
@@ -1071,6 +1521,9 @@ impl FogParams {
             height_falloff: 0.0,
             density: 0.0,
             inscatter_strength: 0.0,
+            is_slab: false,
+            extinction_distance: 100_000.0,
+            secondary: None,
             rim_color: None,
         }
     }
@@ -1096,118 +1549,47 @@ impl FogParams {
             height_falloff,
             density,
             inscatter_strength,
+            is_slab: false,
+            extinction_distance: 100_000.0_f32.max(start),
+            secondary: None,
             rim_color: None,
         }
     }
 
-    /// Derives UE3 Height Fog (`HeightFogComponent` or `ExponentialHeightFogComponent`) from `lights`
-    /// and `exposure` (**UNVERIFIED** clean-room host calibration).
+    /// Derives single- or dual-layer UE3 Height Fog (`HeightFogComponent` or `ExponentialHeightFogComponent`)
+    /// from `lights` and `exposure` (**UNVERIFIED** clean-room host calibration).
     pub fn from_scene(lights: &SceneLights, exposure: f32) -> Self {
         let exp = if exposure.is_finite() && exposure > 0.0 {
             exposure
         } else {
             1.0
         };
-        if let Some(hf) = &lights.height_fog {
-            let height = if hf.height.is_finite() {
-                hf.height
-            } else {
-                DEFAULT_FOG_HEIGHT
+        let active_layers: Vec<&crate::lighting::HeightFog> = if !lights.height_fogs.is_empty() {
+            lights.height_fogs.iter().take(2).collect()
+        } else if let Some(hf) = lights.height_fog.as_ref() {
+            vec![hf]
+        } else {
+            Vec::new()
+        };
+        if let Some(&primary_hf) = active_layers.first() {
+            let l1 = calibrate_height_fog_layer(primary_hf, false);
+            let secondary = active_layers
+                .get(1)
+                .map(|&hf2| calibrate_height_fog_layer(hf2, true));
+            return Self {
+                color: l1.color,
+                start: l1.start,
+                end: l1.start + 25_000.0,
+                max_opacity: l1.max_opacity,
+                height: l1.height,
+                height_falloff: l1.height_falloff,
+                density: l1.density,
+                inscatter_strength: DEFAULT_FOG_INSCATTER_STRENGTH,
+                is_slab: l1.is_slab,
+                extinction_distance: l1.extinction_distance,
+                secondary,
+                rim_color: None,
             };
-            let raw_density = if hf.density.is_finite() && hf.density > 0.0 {
-                hf.density
-            } else {
-                1e-6
-            };
-            let raw_scale = if hf.brightness.is_finite() {
-                hf.brightness.clamp(0.30, 2.2)
-            } else {
-                1.0
-            };
-            // Gentle HDR shoulder only above brightness 1.0 (continuous at 1.0) so low-brightness maps
-            // like Sanctuary (0.5) stay bit-identical while bright glacial mist (2.0) lifts into
-            // luminous ice-white-blue instead of crushing to dim navy (UNVERIFIED).
-            let shoulder = (raw_scale - 1.0).max(0.0) * 0.38;
-            let color_floor = if hf.is_exponential { 0.02 } else { 0.08 };
-            let color = [0, 1, 2].map(|k| {
-                let c = if hf.color[k].is_finite() && hf.color[k] >= 0.0 {
-                    hf.color[k].min(1e6)
-                } else {
-                    0.5
-                };
-                let raw = c * raw_scale;
-                let rolled = raw / (1.0 + shoulder * raw);
-                if rolled.is_finite() {
-                    rolled.clamp(color_floor, 1.08)
-                } else {
-                    1.08
-                }
-            });
-
-            if hf.is_exponential {
-                // UE3 ExponentialHeightFogComponent.FogDensity lives in [0.0001..0.05]; scale into
-                // 1/uu optical depth and convert FogHeightFalloff into 1/uu (UNVERIFIED).
-                let density = (raw_density * 0.015).clamp(1e-6, 4e-4);
-                let start = if hf.start_distance.is_finite() {
-                    hf.start_distance.clamp(0.0, 12_000.0)
-                } else {
-                    0.0
-                };
-                let height_falloff = hf
-                    .height_falloff
-                    .filter(|f| f.is_finite() && *f >= 0.0)
-                    .map(|f| (f * 0.001).clamp(0.0, 0.005))
-                    .unwrap_or(DEFAULT_FOG_HEIGHT_FALLOFF);
-                let max_opacity = hf
-                    .max_opacity
-                    .filter(|m| m.is_finite())
-                    .map(|m| m.clamp(0.0, 0.92))
-                    .unwrap_or_else(|| (density * 2_500.0).clamp(0.35, 0.85));
-                return Self::height_fog(
-                    color,
-                    start,
-                    density,
-                    height,
-                    height_falloff,
-                    max_opacity,
-                    DEFAULT_FOG_INSCATTER_STRENGTH,
-                );
-            }
-
-            // HeightFogComponent: smoothly scale optical depth, start distance, and max opacity by
-            // cooked density + brightness so dense bright snow maps (e.g. Glacial_Light: density=2e-5,
-            // brightness=2.0) render unmistakable atmospheric haze while moderate maps (Sanctuary_Light:
-            // density=7e-6, brightness=0.5, start=5000) stay crystal-clear in town (UNVERIFIED).
-            let density_t = smoothstep_f32(8.0e-6, 2.0e-5, raw_density);
-            let bright_t = smoothstep_f32(0.8, 2.0, raw_scale);
-            let dense_t = (density_t * (0.55 + 0.45 * bright_t)).clamp(0.0, 1.0);
-            let bright_mist_t = bright_t * smoothstep_f32(3.5e-6, 1.2e-5, raw_density);
-
-            let raw_start = if hf.start_distance.is_finite() {
-                hf.start_distance.clamp(500.0, 12_000.0)
-            } else {
-                4_000.0
-            };
-            let start_scale = 1.0 - 0.70 * dense_t - 0.15 * bright_mist_t * (1.0 - dense_t);
-            let start = (raw_start * start_scale).clamp(500.0, 12_000.0);
-
-            let density_boost = 1.0 + 5.75 * dense_t + 1.5 * bright_mist_t * (1.0 - dense_t);
-            let density = (raw_density * density_boost).clamp(1e-6, 1e-3);
-
-            let base_max_opacity = (raw_density * 80_000.0).clamp(0.35, 0.72);
-            let max_opacity =
-                (base_max_opacity + 0.14 * dense_t + 0.06 * bright_mist_t * (1.0 - dense_t))
-                    .clamp(0.35, 0.86);
-
-            return Self::height_fog(
-                color,
-                start,
-                density,
-                height,
-                DEFAULT_FOG_HEIGHT_FALLOFF,
-                max_opacity,
-                DEFAULT_FOG_INSCATTER_STRENGTH,
-            );
         }
         let color = match &lights.sky {
             Some(sky) => {
@@ -1274,6 +1656,12 @@ impl FogParams {
         } else {
             0.0
         };
+        let extinction_distance = if self.extinction_distance.is_finite() {
+            self.extinction_distance.max(start)
+        } else {
+            100_000.0_f32.max(start)
+        };
+        let secondary = self.secondary.map(FogLayerParams::sanitized).filter(|l| l.max_opacity > 0.0);
         let rim_color = self.rim_color.and_then(sanitize_rim_color);
         Self {
             color,
@@ -1284,50 +1672,73 @@ impl FogParams {
             height_falloff,
             density,
             inscatter_strength,
+            is_slab: self.is_slab,
+            extinction_distance,
+            secondary,
             rim_color,
         }
     }
 
-    /// Clean-room CPU mirror of the WGSL UE3 Exponential Height Fog factor (guarded against `dz == 0` and
-    /// non-finite inputs; UNVERIFIED host approximation).
+    /// Clean-room CPU mirror of the WGSL single- or dual-layer UE3 height fog factor (slab or exponential,
+    /// guarded against `dz == 0` and non-finite inputs; UNVERIFIED host approximation).
     pub fn eval_height_fog_factor(&self, eye_z: f32, frag_z: f32, dist: f32) -> f32 {
         if !eye_z.is_finite() || !frag_z.is_finite() || !dist.is_finite() || dist <= 0.0 {
             return 0.0;
         }
         let fog = self.sanitized();
-        if fog.max_opacity <= 0.0 {
-            return 0.0;
-        }
-        let d_eff = (dist - fog.start).max(0.0);
-        if d_eff <= 0.0 {
-            return 0.0;
-        }
-        if fog.density <= 0.0 {
-            if fog.end <= fog.start {
-                return 0.0;
-            }
-            return ((d_eff / (fog.end - fog.start)).clamp(0.0, 1.0) * fog.max_opacity)
-                .clamp(0.0, fog.max_opacity);
-        }
-        let ray_z = f64::from(frag_z - eye_z) / f64::from(dist).max(1e-4);
-        let start_z = f64::from(eye_z) + ray_z * f64::from(fog.start);
-        let dz = f64::from(frag_z) - start_z;
-        let falloff = f64::from(fog.height_falloff);
-        let start_exp = (falloff * (start_z - f64::from(fog.height))).clamp(-2.0, 20.0);
-        let start_density = f64::from(fog.density) * ow_core::num::exp_f64(-start_exp);
-        let x = (falloff * dz).clamp(-20.0, 20.0);
-        let line_integral = if x.abs() < 1e-4 {
-            1.0 - 0.5 * x + (x * x) / 6.0
-        } else {
-            (1.0 - ow_core::num::exp_f64(-x)) / x
+        let f1 = eval_single_fog_layer_cpu(
+            eye_z,
+            frag_z,
+            dist,
+            fog.start,
+            fog.end,
+            fog.max_opacity,
+            fog.height,
+            fog.height_falloff,
+            fog.density,
+            fog.is_slab,
+            fog.extinction_distance,
+        );
+        let Some(l2) = fog.secondary else {
+            return f1;
         };
-        let optical_depth = (start_density * f64::from(d_eff) * line_integral).max(0.0);
-        let factor = 1.0 - ow_core::num::exp_f64(-optical_depth.min(40.0));
-        if factor.is_finite() {
-            (factor as f32).clamp(0.0, fog.max_opacity)
-        } else {
-            0.0
+        let f2 = eval_single_fog_layer_cpu(
+            eye_z,
+            frag_z,
+            dist,
+            l2.start,
+            l2.start + 25_000.0,
+            l2.max_opacity,
+            l2.height,
+            l2.height_falloff,
+            l2.density,
+            l2.is_slab,
+            l2.extinction_distance,
+        );
+        let combined_cap = (1.0 - (1.0 - fog.max_opacity) * (1.0 - l2.max_opacity)).clamp(0.0, 0.98);
+        (1.0 - (1.0 - f1) * (1.0 - f2)).clamp(0.0, combined_cap)
+    }
+
+    /// Clean-room CPU mirror of `Pass::Sky` horizon height-fog factor along unit `ray_dir_z` (`-1..=1`).
+    /// Returns `0.0` when fog is disabled (`max_opacity == 0.0` and `secondary.is_none()`).
+    pub fn eval_sky_horizon_fog_factor(&self, eye_z: f32, ray_dir_z: f32) -> f32 {
+        if !eye_z.is_finite() || !ray_dir_z.is_finite() {
+            return 0.0;
         }
+        let fog = self.sanitized();
+        if fog.max_opacity <= 0.0 && fog.secondary.is_none() {
+            return 0.0;
+        }
+        let rz = ray_dir_z.clamp(-1.0, 1.0);
+        let sky_end_z = eye_z + rz * SKY_HORIZON_FOG_DISTANCE_UU;
+        let base = fog.eval_height_fog_factor(eye_z, sky_end_z, SKY_HORIZON_FOG_DISTANCE_UU);
+        let is_linear_only = fog.density <= 0.0 && fog.secondary.is_none();
+        let zenith_clear = if is_linear_only {
+            1.0 - smoothstep_f32(-0.02, 0.35, rz)
+        } else {
+            1.0 - smoothstep_f32(0.28, 0.68, rz) * 0.65
+        };
+        (base * zenith_clear).clamp(0.0, 0.98)
     }
 }
 
@@ -1433,8 +1844,13 @@ impl Lighting {
         } else {
             1.0
         };
-        let (sky_upper, sky_lower) =
-            calibrate_outdoor_gi_hemisphere(sun_light, raw_upper, raw_lower);
+        let fog = FogParams::from_scene(lights, exposure);
+        let (sky_upper, sky_lower) = calibrate_outdoor_gi_hemisphere_with_fog(
+            sun_light,
+            raw_upper,
+            raw_lower,
+            (fog.max_opacity > 0.0).then_some(fog.color),
+        );
         let rim_color = lights
             .post_process
             .as_ref()
@@ -1446,7 +1862,7 @@ impl Lighting {
             sky_upper,
             sky_lower,
             exposure,
-            fog: FogParams::from_scene(lights, exposure),
+            fog,
         }
         .with_rim_color(rim_color)
     }
@@ -1485,10 +1901,20 @@ fn unit_luma_tint(rgb: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
 /// turning shadowed faces pitch black while adjacent lightmapped walls sit at 30–85% indirect radiance. Adding
 /// only the missing sun-proportional bounce deficit preserves dark/zero-sun maps and already-bright sky lights
 /// untouched while restoring cool Pandora sky fill + warm ground bounce on shadowed unlightmapped surfaces.
+#[cfg(test)]
 fn calibrate_outdoor_gi_hemisphere(
     sun: [f32; 3],
     raw_upper: [f32; 3],
     raw_lower: [f32; 3],
+) -> ([f32; 3], [f32; 3]) {
+    calibrate_outdoor_gi_hemisphere_with_fog(sun, raw_upper, raw_lower, None)
+}
+
+fn calibrate_outdoor_gi_hemisphere_with_fog(
+    sun: [f32; 3],
+    raw_upper: [f32; 3],
+    raw_lower: [f32; 3],
+    fog_color: Option<[f32; 3]>,
 ) -> ([f32; 3], [f32; 3]) {
     if !sun.iter().all(|c| c.is_finite() && *c >= 0.0) {
         return (raw_upper, raw_lower);
@@ -1498,6 +1924,16 @@ fn calibrate_outdoor_gi_hemisphere(
         return (raw_upper, raw_lower);
     }
     let sun_tint = unit_luma_tint(sun, [1.0, 1.0, 1.0]);
+
+    let lower_is_cool = raw_lower.iter().all(|c| c.is_finite() && *c >= 0.0)
+        && raw_lower[2] > raw_lower[0] * 1.15
+        && raw_lower[2] > 1e-4;
+    let fog_is_bright_cool = fog_color.is_some_and(|fc| {
+        fc.iter().all(|c| c.is_finite() && *c >= 0.0)
+            && fc[2] > 0.65
+            && fc[2] > fc[0] * 1.20
+    });
+    let is_cool_snow_gi = lower_is_cool || fog_is_bright_cool;
 
     let raw_upper_luma = linear_luma(raw_upper).max(0.0);
     let min_upper_luma = sun_luma * MIN_SKY_UPPER_SUN_RATIO;
@@ -1516,11 +1952,25 @@ fn calibrate_outdoor_gi_hemisphere(
     let raw_lower_luma = linear_luma(raw_lower).max(0.0);
     let min_lower_luma = sun_luma * MIN_SKY_LOWER_SUN_RATIO;
     let sky_lower = if raw_lower_luma < min_lower_luma {
-        let ground_tint = unit_luma_tint(raw_lower, DEFAULT_GROUND_GI_TINT);
-        let bounce_tint = unit_luma_tint(
-            [0, 1, 2].map(|k| 0.60 * ground_tint[k] + 0.40 * sun_tint[k]),
-            DEFAULT_GROUND_GI_TINT,
-        );
+        let bounce_tint = if is_cool_snow_gi {
+            // Cool arctic snow ground bounce: derive chromaticity from the scene's own cool sky/fog
+            // instead of warm desert brown DEFAULT_GROUND_GI_TINT (live Glacial_P parity; UNVERIFIED).
+            let cool_ref = fog_color
+                .filter(|fc| fc.iter().all(|c| c.is_finite() && *c >= 0.0) && linear_luma(*fc) > 1e-4)
+                .map(|fc| unit_luma_tint(fc, COOL_SNOW_GROUND_GI_TINT))
+                .unwrap_or_else(|| unit_luma_tint(raw_upper, COOL_SNOW_GROUND_GI_TINT));
+            let ground_tint = unit_luma_tint(raw_lower, cool_ref);
+            unit_luma_tint(
+                [0, 1, 2].map(|k| 0.65 * ground_tint[k] + 0.35 * cool_ref[k]),
+                COOL_SNOW_GROUND_GI_TINT,
+            )
+        } else {
+            let ground_tint = unit_luma_tint(raw_lower, DEFAULT_GROUND_GI_TINT);
+            unit_luma_tint(
+                [0, 1, 2].map(|k| 0.60 * ground_tint[k] + 0.40 * sun_tint[k]),
+                DEFAULT_GROUND_GI_TINT,
+            )
+        };
         let deficit = min_lower_luma - raw_lower_luma;
         [0, 1, 2].map(|k| raw_lower[k] + bounce_tint[k] * deficit)
     } else {
@@ -2499,12 +2949,18 @@ impl SceneRenderer {
             .features()
             .contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
         let mut uploaded: Uploaded = DetMap::new();
-        // Decodes and uploads `path` once per colour space; `None` when it fails.
-        let mut fetch = |path: &str,
-                         srgb: bool,
-                         upload: &mut UploadStats|
+        // Decodes and uploads `path` once per colour space (and optional radial luma-as-alpha
+        // conversion for translucent `Round_Sphere_Dif` fogsheets); `None` when it fails.
+        let mut fetch_with_mode = |path: &str,
+                                   srgb: bool,
+                                   luma_as_alpha: bool,
+                                   upload: &mut UploadStats|
          -> Option<(wgpu::TextureView, bool)> {
-            let key = (path.to_string(), srgb);
+            let key = if luma_as_alpha {
+                (format!("{path}#luma_alpha"), srgb)
+            } else {
+                (path.to_string(), srgb)
+            };
             if let Some(view) = uploaded.get(&key) {
                 return view.clone();
             }
@@ -2513,6 +2969,31 @@ impl SceneRenderer {
                     let chain = mip_chain(t, max_dimension);
                     if chain.is_empty() {
                         return None;
+                    }
+                    if luma_as_alpha {
+                        let converted: Vec<(u32, u32, Vec<u8>)> = chain
+                            .iter()
+                            .map(|&i| {
+                                let m = &t.mips[i];
+                                let mut buf = Vec::with_capacity(m.rgba.len());
+                                for px in m.rgba.chunks_exact(4) {
+                                    let peak = px[0].max(px[1]).max(px[2]);
+                                    let soft_a = (f32::from(peak) * 0.65).round().clamp(0.0, 255.0) as u8;
+                                    buf.extend_from_slice(&[255, 255, 255, soft_a]);
+                                }
+                                (m.width, m.height, buf)
+                            })
+                            .collect();
+                        let levels: Vec<(u32, u32, &[u8])> = converted
+                            .iter()
+                            .map(|(w, h, b)| (*w, *h, b.as_slice()))
+                            .collect();
+                        upload.texture_bytes += levels.iter().map(|l| l.2.len() as u64).sum::<u64>();
+                        upload.textures += 1;
+                        return Some((
+                            upload_rgba(device, queue, &levels, srgb).create_view(&Default::default()),
+                            false,
+                        ));
                     }
                     let levels: Vec<(u32, u32, &[u8])> = chain
                         .iter()
@@ -2529,7 +3010,7 @@ impl SceneRenderer {
                     ))
                 };
             let view = match textures(path).ok() {
-                Some(GpuTexture::Compressed(compressed)) if supports_bc => {
+                Some(GpuTexture::Compressed(compressed)) if supports_bc && !luma_as_alpha => {
                     let chain = bc_mip_chain(&compressed, max_dimension);
                     if !chain.is_empty()
                         && let Some(wgpu_format) = wgpu_bc_format(compressed.format, srgb)
@@ -2586,8 +3067,8 @@ impl SceneRenderer {
             if let Some(sky) = &slot.sky {
                 // The strip is colour (sRGB), the clouds are data (linear), as the sky record samples them.
                 let params = material_bytes(Some(slot), pass, 0.0, [0.0; 3], false);
-                let strip = fetch(&sky.strip, true, &mut upload);
-                let clouds = fetch(&sky.clouds, false, &mut upload);
+                let strip = fetch_with_mode(&sky.strip, true, false, &mut upload);
+                let clouds = fetch_with_mode(&sky.clouds, false, false, &mut upload);
                 sky_complete.push(strip.is_some() && clouds.is_some());
                 let strip = strip.map_or_else(|| grey.clone(), |s| s.0);
                 let clouds = clouds.map_or_else(|| grey.clone(), |c| c.0);
@@ -2621,7 +3102,7 @@ impl SceneRenderer {
                         break None;
                     };
                     let path = pick.path.clone();
-                    match fetch(&path, false, &mut upload) {
+                    match fetch_with_mode(&path, false, false, &mut upload) {
                         Some((view, _)) => break Some(view),
                         None => failed_nrm.push(path),
                     }
@@ -2660,7 +3141,7 @@ impl SceneRenderer {
                         break None;
                     };
                     let path = pick.path.clone();
-                    match fetch(&path, true, &mut upload) {
+                    match fetch_with_mode(&path, true, false, &mut upload) {
                         Some((view, _)) => break Some(view),
                         None => failed_emis.push(path),
                     }
@@ -2693,7 +3174,7 @@ impl SceneRenderer {
                         break None;
                     };
                     let path = pick.path.clone();
-                    match fetch(&path, false, &mut upload) {
+                    match fetch_with_mode(&path, false, false, &mut upload) {
                         Some((view, _)) => break Some(view),
                         None => failed_spec.push(path),
                     }
@@ -2744,7 +3225,9 @@ impl SceneRenderer {
                     break None;
                 };
                 let path = pick.path.clone();
-                match fetch(&path, true, &mut upload) {
+                let luma_as_alpha = pass == Pass::Translucent
+                    && path.to_ascii_lowercase().ends_with("round_sphere_dif");
+                match fetch_with_mode(&path, true, luma_as_alpha, &mut upload) {
                     Some((view, opaque)) => break Some((path, view, opaque)),
                     None => failed.push(path),
                 }
@@ -2838,7 +3321,7 @@ impl SceneRenderer {
         let mut vertex_lights = Vec::with_capacity(plan.lightings.len());
         for l in &plan.lightings {
             let mut fetch_linear = |key: &Option<String>| match key {
-                Some(k) => fetch(k, false, &mut upload)
+                Some(k) => fetch_with_mode(k, false, false, &mut upload)
                     .map(|(view, _)| Some(view))
                     .ok_or(()),
                 None => Ok(None),
@@ -5313,5 +5796,125 @@ mod perf_gpu_tests {
         }
 
         assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+    }
+
+    #[test]
+    fn true_slab_dual_layer_fog_sky_horizon_blend_and_cool_snow_ground_gi() {
+        use crate::lighting::{HeightFog, SceneLights, SkyLight, Sun, linear_color};
+        use ow_core::units::Rotator;
+
+        // 1. True UE3 slab height fog: uniform density below fog_height (does NOT explode exponentially
+        //    deep below fog_height), smoothly tapering above fog_height over ~900 uu, clamped at extinction.
+        let mut slab = FogParams::height_fog([0.2, 0.4, 0.9], 0.0, 0.000_15, 2_000.0, 0.001, 0.85, 0.4);
+        slab.is_slab = true;
+        slab.extinction_distance = 12_000.0;
+
+        let at_ceiling = slab.eval_height_fog_factor(1_800.0, 1_800.0, 3_000.0);
+        let deep_below = slab.eval_height_fog_factor(-4_000.0, -4_000.0, 3_000.0);
+        assert!(
+            (at_ceiling - deep_below).abs() < 1e-5,
+            "true slab fog must stay uniform below fog_height: ceiling={at_ceiling}, deep={deep_below}"
+        );
+        let above_ceiling = slab.eval_height_fog_factor(3_800.0, 3_800.0, 3_000.0);
+        assert!(
+            above_ceiling < at_ceiling * 0.25,
+            "slab fog must taper smoothly above fog_height: above={above_ceiling}, below={at_ceiling}"
+        );
+        // Extinction distance clamp: distance beyond extinction_distance produces the same factor.
+        let at_ext = slab.eval_height_fog_factor(1_500.0, 1_500.0, 12_000.0);
+        let past_ext = slab.eval_height_fog_factor(1_500.0, 1_500.0, 50_000.0);
+        assert!((at_ext - past_ext).abs() < 1e-5, "ext={at_ext}, past={past_ext}");
+
+        // 2. Sky-dome horizon fog: disabled fog returns exact 0.0; active dual-layer snow fog blends
+        //    strongly at horizon (ray_dir_z == 0.0) and clears cleanly toward zenith (ray_dir_z == 0.85).
+        assert_eq!(FogParams::disabled().eval_sky_horizon_fog_factor(1_000.0, 0.0), 0.0);
+        assert_eq!(FogParams::disabled().eval_sky_horizon_fog_factor(1_000.0, 0.5), 0.0);
+
+        let mut lights = SceneLights::default();
+        lights.sun = Some(Sun {
+            path: "Sun_0".into(),
+            level: "SynthSnow_Light".into(),
+            rotation: Rotator::new(-8_192, 0, 0),
+            color: [1.0, 0.98, 0.95],
+            brightness: 3.5,
+            tags_at: 0,
+            light_guid: None,
+        });
+        lights.sky = Some(SkyLight {
+            path: "SkyLight_0".into(),
+            level: "SynthSnow_Light".into(),
+            color: [0.35, 0.55, 0.90],
+            brightness: 0.9,
+            lower_color: [0.18, 0.34, 0.65],
+            lower_brightness: 0.10,
+        });
+        let primary_fog = HeightFog {
+            path: "HeightFog_0".into(),
+            level: "SynthSnow_P".into(),
+            height: 2_500.0,
+            color: linear_color([85, 145, 251]),
+            brightness: 1.0,
+            density: 0.000_3,
+            start_distance: 0.0,
+            extinction_distance: 100_000.0,
+            is_exponential: false,
+            height_falloff: None,
+            max_opacity: None,
+            kismet_activated: true,
+        };
+        let secondary_fog = HeightFog {
+            path: "HeightFog_1".into(),
+            level: "SynthSnow_Light".into(),
+            height: 3_800.0,
+            color: linear_color([166, 200, 251]),
+            brightness: 2.0,
+            density: 2e-5,
+            start_distance: 4_000.0,
+            extinction_distance: 100_000.0,
+            is_exponential: false,
+            height_falloff: None,
+            max_opacity: None,
+            kismet_activated: false,
+        };
+        lights.height_fog = Some(primary_fog.clone());
+        lights.height_fogs = vec![primary_fog, secondary_fog];
+
+        let lighting = Lighting::from_scene(&lights);
+        assert!(lighting.fog.is_slab);
+        assert!(lighting.fog.secondary.is_some());
+        let l2 = lighting.fog.secondary.unwrap();
+        assert!(l2.is_slab);
+        assert_eq!(l2.start, 4_000.0);
+
+        // Foreground readable (< 0.15 at 800 uu), midground rich veil, distant horizon melts into fog.
+        let f_near = lighting.fog.eval_height_fog_factor(1_800.0, 1_800.0, 800.0);
+        let f_mid = lighting.fog.eval_height_fog_factor(1_800.0, 1_800.0, 3_500.0);
+        let f_far = lighting.fog.eval_height_fog_factor(1_800.0, 1_800.0, 14_000.0);
+        assert!(f_near > 0.05 && f_near < 0.18, "near={f_near}");
+        assert!(f_mid > f_near && f_mid < 0.55, "mid={f_mid}");
+        assert!(f_far > 0.80, "far={f_far}");
+
+        let sky_horiz = lighting.fog.eval_sky_horizon_fog_factor(1_800.0, 0.0);
+        let sky_zenith = lighting.fog.eval_sky_horizon_fog_factor(1_800.0, 0.85);
+        assert!(sky_horiz > 0.85, "sky horizon must blend strongly into fog: {sky_horiz}");
+        assert!(
+            sky_zenith < sky_horiz * 0.45,
+            "zenith sky must clear above fog slab: zenith={sky_zenith}, horiz={sky_horiz}"
+        );
+
+        // Cool snow ground bounce: sky_lower must remain cool arctic blue (B > R), never warm brown!
+        assert!(
+            lighting.sky_lower[2] > lighting.sky_lower[0] * 1.15,
+            "snow ground GI must stay cool blue, got {:?}",
+            lighting.sky_lower
+        );
+
+        // Dual-layer fog propagates into Globals, Terrain, and BSP uniforms cleanly.
+        let gb = globals_bytes(&Mat4::IDENTITY, [0.0; 3], &lighting);
+        assert_eq!(gb.len(), GLOBALS_BYTES as usize);
+        let tu = lighting.to_terrain_uniform();
+        assert!(tu.fog_is_slab && tu.fog_secondary.is_some());
+        let bu = lighting.to_bsp_uniform();
+        assert!(bu.fog.is_slab && bu.fog.secondary.is_some());
     }
 }

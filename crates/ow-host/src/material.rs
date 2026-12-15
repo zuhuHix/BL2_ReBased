@@ -78,6 +78,19 @@ pub const VOLUMETRIC_ENV_MASTER: &str = "FX_ENV_Lights.Materials.Mat_VolumetricE
 pub const NO_DRAW_MASTER: &str = "Common_Materials.Environment.Master_NoDraw";
 /// Volumetric spotlight cone master (`BeamColor` vector parameter, `BLEND_Additive`; UNVERIFIED).
 const LIGHT_CONE_MOD_MASTER: &str = "Env_Fridge.Materials.Mat_LightConeMod";
+/// Shared volumetric spotlight cone master (`BLEND_Additive`, `TwoSided`, `Volumetric_Spotlight_Dif`; UNVERIFIED).
+const VOLUMETRIC_LIGHT_CONE_MASTER: &str = "FX_Shared_Mesh.Materials.Mat_VolumetricLightCone";
+/// Soft volumetric spotlight gradient texture (`FX_Shared_Gradients.Textures.Volumetric_Spotlight_Dif`; UNVERIFIED).
+const VOLUMETRIC_SPOTLIGHT_TEX: &str = "FX_Shared_Gradients.Textures.Volumetric_Spotlight_Dif";
+/// Glacial aurora ribbon material (`Env_Glacial.Materials.Mat_Aurora`; UNVERIFIED host visual calibration).
+const GLACIAL_AURORA_PATH: &str = "Env_Glacial.Materials.Mat_Aurora";
+/// Soft luminous pale cyan/ice-blue additive tint for enabled aurora borealis ribbons
+/// (`[0.36, 0.78, 0.98]` scaled softly so ribbons blend smoothly into foggy sky; UNVERIFIED).
+const AURORA_SOFT_CYAN_TINT: [f32; 3] = [0.36 * 0.55, 0.78 * 0.55, 0.98 * 0.55];
+/// Frozen ice pool material whose raw diffuse reads muddy greenish-grey without cool frosty tinting (UNVERIFIED).
+const MAT_FROZEN_LAKE_PATH: &str = "Prop_Glacier.Materials.Mat_FrozenLake";
+/// Subtle cool icy linear diffuse tint for `Prop_Glacier.Materials.Mat_FrozenLake` (UNVERIFIED host approximation).
+const MAT_FROZEN_LAKE_TINT_LINEAR: [f32; 3] = [0.74, 0.88, 0.98];
 /// Ice-rock master whose cooked `p_InternalGlowTexture` is `Ice_Dif` while its primary surface is `Snow_Dif`
 /// tinted by `p_DiffuseColor` (UNVERIFIED host visual approximation).
 const ICE_ROCK_MASTER: &str = "Prop_Skybox.MoveMe.Master_IceRock";
@@ -3153,6 +3166,25 @@ impl Reader<'_> {
             // glow halo driven by cooked `Color` / `Opacity` / `Brightness` with zero hard quad edges (UNVERIFIED).
             info.blend = Blend::Additive;
             info.diffuse = diffuse_source_for(path, material, &info, &|t| self.texture_class(t));
+        } else if is_luminous_fogsheet(&info) {
+            // Luminous `Mat_Fogsheet` instances (`Color > 0.001 && Opacity > 0.0`): register soft radial
+            // `Round_Sphere_Dif` in `BLEND_Translucent` so atmospheric fogsheets render soft mist with
+            // zero hard quad edges while black shadow fogsheets stay `DiffuseSource::None` (UNVERIFIED).
+            let _ = self.ensure_registered_texture(VOLUMETRIC_ENV_SPHERE_TEX);
+            info.blend = Blend::Translucent;
+            info.diffuse = diffuse_source_for(path, material, &info, &|t| self.texture_class(t));
+        } else if is_volumetric_light_cone_material(&info) {
+            // `FX_Shared_Mesh.Materials.Mat_VolumetricLightCone`: soft additive two-sided spotlight beam
+            // driven by `Volumetric_Spotlight_Dif` (UNVERIFIED host visual approximation).
+            let _ = self.ensure_registered_texture(VOLUMETRIC_SPOTLIGHT_TEX);
+            info.blend = Blend::Additive;
+            info.two_sided = Some(true);
+            info.diffuse = diffuse_source_for(path, material, &info, &|t| self.texture_class(t));
+        } else if is_enabled_aurora(path, &info) {
+            // Enabled aurora borealis ribbons (`AURORA_MASTER` / `Env_Glacial.Materials.Mat_Aurora`):
+            // render as soft luminous additive ribbons rather than harsh opaque grey bands (UNVERIFIED).
+            info.blend = Blend::Additive;
+            info.diffuse = diffuse_source_for(path, material, &info, &|t| self.texture_class(t));
         } else if let Some(regular_tex) =
             self.regular_diffuse_fallback(path, immediate_parent.as_deref())
         {
@@ -3212,6 +3244,12 @@ impl Reader<'_> {
             return None;
         }
         let tex_path = entry.diffuse_texture;
+        self.ensure_registered_texture(tex_path)
+    }
+
+    /// Ensures `tex_path` is registered as an `Engine.Texture2D` in `scene.textures` or `self.extra`,
+    /// looking it up across cooked packages via `DefStore::find` when absent.
+    fn ensure_registered_texture(&mut self, tex_path: &str) -> Option<String> {
         if is_texture2d_class(self.texture_class(tex_path).as_deref()) {
             return Some(tex_path.to_string());
         }
@@ -4078,10 +4116,53 @@ pub fn is_disabled_aurora(info: &MaterialInfo) -> bool {
     }
 }
 
-/// Whether `info` is an untextured depth-faded fogsheet (`Common_Meshes.FogSheets.Mat_Fogsheet`) whose stripped
-/// UE3 shader computes procedural depth/distance fade with no alpha texture. Keeping `DiffuseSource::None` ensures
-/// shadow fogsheets (`Mati_FogsheetShadowThick`, `Color = (0, 0, 0)`) are skipped cleanly by `DrawPlan` rather than
-/// rendering as opaque solid black quads (UNVERIFIED host visual policy).
+/// Whether `info` is an enabled aurora borealis sky-ribbon material (`AURORA_MASTER` with `p_EnableAurara > 0`
+/// or `Env_Glacial.Materials.Mat_Aurora`, excluding disabled daytime aurora; UNVERIFIED).
+fn is_enabled_aurora(path: &str, info: &MaterialInfo) -> bool {
+    if is_disabled_aurora(info) {
+        return false;
+    }
+    let short = strip_package_prefix(path);
+    if short.eq_ignore_ascii_case(GLACIAL_AURORA_PATH) {
+        return true;
+    }
+    info.base
+        .as_deref()
+        .map(strip_package_prefix)
+        .is_some_and(|b| {
+            b.eq_ignore_ascii_case(AURORA_MASTER) || b.eq_ignore_ascii_case(GLACIAL_AURORA_PATH)
+        })
+}
+
+/// Whether `info` is a luminous (non-black, non-zero-opacity) `Common_Meshes.FogSheets.Mat_Fogsheet` instance
+/// that should render as soft atmospheric mist rather than being skipped like black shadow fogsheets
+/// (`Mati_FogsheetShadowThick`; UNVERIFIED host visual policy).
+pub fn is_luminous_fogsheet(info: &MaterialInfo) -> bool {
+    if !is_fogsheet_material(info) {
+        return false;
+    }
+    let Some(rgb) = info.vector("Color").and_then(valid_rgb) else {
+        return false;
+    };
+    if rgb[0].max(rgb[1]).max(rgb[2]) <= 0.001 {
+        return false;
+    }
+    info.scalar("Opacity")
+        .is_some_and(|op| op.is_finite() && op > 0.0)
+}
+
+/// Whether `info`'s base material is [`VOLUMETRIC_LIGHT_CONE_MASTER`].
+fn is_volumetric_light_cone_material(info: &MaterialInfo) -> bool {
+    info.base
+        .as_deref()
+        .map(strip_package_prefix)
+        .is_some_and(|b| b.eq_ignore_ascii_case(VOLUMETRIC_LIGHT_CONE_MASTER))
+}
+
+/// Whether `info` is an untextured depth-faded fogsheet (`Common_Meshes.FogSheets.Mat_Fogsheet`).
+/// Black shadow fogsheets (`Color <= 0.001` or `Opacity <= 0.0`, e.g. `Mati_FogsheetShadowThick`) stay
+/// `DiffuseSource::None`; luminous fogsheets (`Color > 0.001 && Opacity > 0.0`) resolve via soft radial
+/// `Round_Sphere_Dif` in `BLEND_Translucent` (UNVERIFIED host visual policy).
 pub fn is_fogsheet_material(info: &MaterialInfo) -> bool {
     info.base
         .as_deref()
@@ -4470,6 +4551,9 @@ pub fn resolve_diffuse_tint(path: &str, info: &MaterialInfo) -> [f32; 3] {
         }
         return [1.0, 1.0, 1.0];
     }
+    if is_enabled_aurora(path, info) {
+        return AURORA_SOFT_CYAN_TINT;
+    }
     if let Some(actual_base) = info.base.as_deref().map(strip_package_prefix) {
         if actual_base.eq_ignore_ascii_case(LIGHT_CONE_MOD_MASTER)
             && let Some(rgb) = info.vector("BeamColor").and_then(valid_rgb)
@@ -4477,6 +4561,20 @@ pub fn resolve_diffuse_tint(path: &str, info: &MaterialInfo) -> [f32; 3] {
         {
             // Soft additive tint for volumetric light cone beams (UNVERIFIED host calibration).
             return [rgb[0] * 0.40, rgb[1] * 0.40, rgb[2] * 0.40];
+        }
+        if actual_base.eq_ignore_ascii_case(VOLUMETRIC_LIGHT_CONE_MASTER) {
+            let rgb = ["BeamColor", "Color", "p_Color", "Tint"]
+                .iter()
+                .find_map(|p| info.vector(p).and_then(valid_rgb))
+                .filter(|c| c[0].max(c[1]).max(c[2]) > 0.001)
+                .unwrap_or([0.85, 0.92, 1.0]);
+            let op = info
+                .scalar("Opacity")
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .map(|v| v.clamp(0.0, 1.0))
+                .unwrap_or(1.0);
+            let scale = 0.40 * op;
+            return [rgb[0] * scale, rgb[1] * scale, rgb[2] * scale];
         }
         if actual_base.eq_ignore_ascii_case(ICE_ROCK_MASTER)
             && let Some(rgb) = info.vector("p_DiffuseColor").and_then(valid_rgb)
@@ -4488,6 +4586,11 @@ pub fn resolve_diffuse_tint(path: &str, info: &MaterialInfo) -> [f32; 3] {
             && actual_base.eq_ignore_ascii_case(MAT_ICE_PATH)
         {
             return MAT_ICE_TINT_LINEAR;
+        }
+        if short.eq_ignore_ascii_case(MAT_FROZEN_LAKE_PATH)
+            || actual_base.eq_ignore_ascii_case(MAT_FROZEN_LAKE_PATH)
+        {
+            return MAT_FROZEN_LAKE_TINT_LINEAR;
         }
     }
     for &param in DIFFUSE_TINT_PARAMS {
@@ -4785,8 +4888,25 @@ pub fn diffuse_source_for(
     info: &MaterialInfo,
     class_of: &dyn Fn(&str) -> Option<String>,
 ) -> DiffuseSource {
-    if is_disabled_aurora(info) || is_fogsheet_material(info) || is_no_draw_material(info) {
+    if is_disabled_aurora(info) || is_no_draw_material(info) {
         return DiffuseSource::None;
+    }
+    if is_fogsheet_material(info) {
+        return if is_luminous_fogsheet(info)
+            && is_texture2d_class(class_of(VOLUMETRIC_ENV_SPHERE_TEX).as_deref())
+        {
+            DiffuseSource::InspectedFallback(VOLUMETRIC_ENV_SPHERE_TEX.to_string())
+        } else {
+            DiffuseSource::None
+        };
+    }
+    if is_volumetric_light_cone_material(info) {
+        if let Some(found) = find_cooked_texture(info, VOLUMETRIC_SPOTLIGHT_TEX, class_of) {
+            return DiffuseSource::InspectedFallback(found.to_string());
+        }
+        if is_texture2d_class(class_of(VOLUMETRIC_SPOTLIGHT_TEX).as_deref()) {
+            return DiffuseSource::InspectedFallback(VOLUMETRIC_SPOTLIGHT_TEX.to_string());
+        }
     }
     if is_volumetric_env_material(info) {
         return if volumetric_env_tint(info).is_some()
@@ -5312,5 +5432,77 @@ mod decoded_cache_tests {
             resolve_specular_candidates(&material, &info, &class_of),
             vec!["Synth.Tex_Spec".to_string()]
         );
+    }
+
+    #[test]
+    fn glacial_fogsheet_volumetric_light_cone_aurora_and_frozen_lake_materials() {
+        let tex2d = |_: &str| Some("Engine.Texture2D".to_string());
+        let empty_mat = SceneMaterial {
+            class: "Engine.MaterialInstanceConstant".into(),
+            parent: None,
+            textures: Vec::new(),
+            two_sided: None,
+            status: scene::MaterialStatus::Read,
+        };
+
+        // 1. Non-black Mat_Fogsheet resolves Round_Sphere_Dif; black shadow fogsheet stays DiffuseSource::None.
+        let mut lum_fog = MaterialInfo::empty();
+        lum_fog.base = Some(FOGSHEET_MASTER.into());
+        lum_fog.blend = Blend::Translucent;
+        lum_fog.lighting_model = Some("MLM_Unlit".into());
+        lum_fog.scalars = vec![("Opacity".into(), 0.40)];
+        lum_fog.vectors = vec![("Color".into(), [0.40, 0.70, 1.0, 1.0])];
+        assert!(is_luminous_fogsheet(&lum_fog));
+        assert_eq!(
+            diffuse_source_for("Synth.Mati_FogsheetIce", &empty_mat, &lum_fog, &tex2d),
+            DiffuseSource::InspectedFallback(VOLUMETRIC_ENV_SPHERE_TEX.into())
+        );
+
+        let mut black_fog = lum_fog.clone();
+        black_fog.vectors = vec![("Color".into(), [0.0, 0.0, 0.0, 1.0])];
+        assert!(!is_luminous_fogsheet(&black_fog));
+        assert_eq!(
+            diffuse_source_for("Common_Meshes.FogSheets.Mati_FogsheetShadowThick", &empty_mat, &black_fog, &tex2d),
+            DiffuseSource::None
+        );
+
+        // 2. Mat_VolumetricLightCone resolves Volumetric_Spotlight_Dif with soft additive tint.
+        let mut vcone = MaterialInfo::empty();
+        vcone.base = Some(VOLUMETRIC_LIGHT_CONE_MASTER.into());
+        vcone.blend = Blend::Additive;
+        vcone.lighting_model = Some("MLM_Unlit".into());
+        vcone.vectors = vec![("BeamColor".into(), [0.60, 0.85, 1.0, 1.0])];
+        assert_eq!(
+            diffuse_source_for("Synth.Mati_SpotCone", &empty_mat, &vcone, &tex2d),
+            DiffuseSource::InspectedFallback(VOLUMETRIC_SPOTLIGHT_TEX.into())
+        );
+        let cone_tint = resolve_diffuse_tint("Synth.Mati_SpotCone", &vcone);
+        assert!((cone_tint[0] - 0.24).abs() < 1e-5 && (cone_tint[2] - 0.40).abs() < 1e-5, "{cone_tint:?}");
+
+        // 3. Enabled Mat_Aurora / AURORA_MASTER gets soft pale cyan-mint tint; disabled aurora stays suppressed.
+        let mut aurora = MaterialInfo::empty();
+        aurora.base = Some(AURORA_MASTER.into());
+        aurora.blend = Blend::Additive;
+        aurora.lighting_model = Some("MLM_Unlit".into());
+        aurora.scalars = vec![("p_EnableAurara".into(), 1.0)];
+        aurora.cooked_textures = vec!["FX_ENV_Misc.Textures.Caustic_Dif".into()];
+        let aurora_tint = resolve_diffuse_tint(GLACIAL_AURORA_PATH, &aurora);
+        assert!(
+            aurora_tint[2] > aurora_tint[1] && aurora_tint[1] > aurora_tint[0] && aurora_tint[2] < 0.70,
+            "enabled aurora must carry soft pale cyan tint: {aurora_tint:?}"
+        );
+        aurora.scalars[0].1 = 0.0;
+        assert!(is_disabled_aurora(&aurora));
+        assert_eq!(
+            diffuse_source_for(GLACIAL_AURORA_PATH, &empty_mat, &aurora, &tex2d),
+            DiffuseSource::None
+        );
+
+        // 4. Prop_Glacier.Materials.Mat_FrozenLake applies cool icy diffuse tint [0.74, 0.88, 0.98].
+        let mut lake = MaterialInfo::empty();
+        lake.base = Some(MAT_FROZEN_LAKE_PATH.into());
+        lake.blend = Blend::Opaque;
+        let lake_tint = resolve_diffuse_tint(MAT_FROZEN_LAKE_PATH, &lake);
+        assert_eq!(lake_tint, MAT_FROZEN_LAKE_TINT_LINEAR);
     }
 }
