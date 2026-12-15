@@ -4875,7 +4875,21 @@ fn w2_pause_menu_bl2_default_five_entries_roster_and_backdrop() {
     assert!(pm.is_host);
 
     let pause_bg = pause_menu_backdrop();
-    assert!(pause_bg.enabled && !pause_bg.glass_enabled && pause_bg.vignette_strength >= 0.6);
+    assert!(
+        pause_bg.enabled
+            && !pause_bg.glass_enabled
+            && pause_bg.blur_strength == 0.0
+            && pause_bg.world_gain > 0.45
+            && pause_bg.vignette_strength >= 0.30
+    );
+    let fe_bg = front_end_menu_backdrop();
+    assert!(
+        fe_bg.enabled
+            && !fe_bg.glass_enabled
+            && fe_bg.blur_strength == 0.0
+            && fe_bg.world_gain > 0.50
+            && fe_bg.vignette_strength >= 0.40
+    );
     let echo_bg = InventoryBackdropParams::inventory();
     assert!(echo_bg.enabled && echo_bg.glass_enabled);
     let prof_maya = profile_maya_stage_config();

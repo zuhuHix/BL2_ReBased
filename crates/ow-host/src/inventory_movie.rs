@@ -2135,9 +2135,18 @@ impl Bl2InventoryDriver {
 
         self.invoke_raw(player, "inventory.ConfigureForPlayer", &[AsValue::Number(0.0)])?;
         // Maya portrait path (`tools/hud_overlay/inventory.js:2102`); no-op if absent on mocks.
+        // Also invoke `loadMovie` directly on `portraitBox.portrait.container` (matching
+        // `skills_movie.rs` `InformationBox.portrait.container.loadMovie`) so embedded Ruffle
+        // displays Maya's Siren portrait beside `EQUIPPED` even when AVM1 `SetPortrait` uses
+        // Scaleform's `MovieClipLoader` / `img://` loader path.
         let _ = self.invoke_raw(
             player,
             "inventory.SetPortrait",
+            &[AsValue::String("/ package/UI_CharacterPortraits/Siren".to_string())],
+        );
+        let _ = self.invoke_raw(
+            player,
+            "inventory.equippedPanel.portraitBox.portrait.container.loadMovie",
             &[AsValue::String("/ package/UI_CharacterPortraits/Siren".to_string())],
         );
         self.invoke_raw(

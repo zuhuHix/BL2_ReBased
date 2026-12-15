@@ -1660,8 +1660,26 @@ impl WindowedUiLayer {
     pub fn set_bl2_inventory_movie(
         &mut self,
         descriptor: MovieDescriptor,
-        virtual_assets: BTreeMap<String, Vec<u8>>,
+        mut virtual_assets: BTreeMap<String, Vec<u8>>,
     ) {
+        if let Some(skills) = self.pending_bl2_skills.as_ref() {
+            for (key, bytes) in &skills.virtual_assets {
+                if key.to_ascii_lowercase().contains("characterportraits") {
+                    virtual_assets
+                        .entry(key.clone())
+                        .or_insert_with(|| bytes.clone());
+                }
+            }
+        }
+        if let Some(base) = self.status_base_virtual_assets.as_ref() {
+            for (key, bytes) in base {
+                if key.to_ascii_lowercase().contains("characterportraits") {
+                    virtual_assets
+                        .entry(key.clone())
+                        .or_insert_with(|| bytes.clone());
+                }
+            }
+        }
         self.pending_bl2_inventory = Some(PendingBl2Inventory { descriptor, virtual_assets });
         self.inventory_boot_failed = false;
         self.inventory_prewarm_ticks = 0;
@@ -1689,6 +1707,21 @@ impl WindowedUiLayer {
         virtual_assets: BTreeMap<String, Vec<u8>>,
         bundle: &SkillTreeBundle,
     ) {
+        // Forward decoded character portrait SWFs (`UI_CharacterPortraits/*` / DLC variants) into
+        // `pending_bl2_inventory` and `status_base_virtual_assets` so `inventory.SetPortrait(...)`
+        // resolves Maya's portrait beside `EQUIPPED` just like `08_real_status_inventory.png`.
+        for (key, bytes) in &bundle.virtual_assets {
+            if key.to_ascii_lowercase().contains("characterportraits") {
+                if let Some(inv) = self.pending_bl2_inventory.as_mut() {
+                    inv.virtual_assets
+                        .entry(key.clone())
+                        .or_insert_with(|| bytes.clone());
+                }
+                if let Some(base) = self.status_base_virtual_assets.as_mut() {
+                    base.entry(key.clone()).or_insert_with(|| bytes.clone());
+                }
+            }
+        }
         self.pending_bl2_skills = Some(PendingBl2Skills {
             descriptor,
             virtual_assets,

@@ -9533,19 +9533,36 @@ pub const fn modal_menu_backdrop() -> InventoryBackdropParams {
     }
 }
 
-/// Darker vignette/dim backdrop (without cyan ECHO glass) applied behind the native Pause Menu to
-/// match BL2's dark scanline pause mood (`03_real_pause_menu.png`; Wave 2, AI-assisted
-/// (Antigravity / Gemini 4 Neon); **UNVERIFIED** host presentation).
+/// Subtle dark backdrop (without cyan ECHO glass or heavy blur) applied behind the native Pause Menu
+/// so the paused world stays sharp and legible like `Borderlands2.exe` (`03_real_pause_menu.png`;
+/// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host presentation).
 pub const fn pause_menu_backdrop() -> InventoryBackdropParams {
     InventoryBackdropParams {
         enabled: true,
         glass_enabled: false,
         inspect_mode: false,
-        world_gain: 0.38,
-        desaturation: 0.42,
-        vignette_strength: 0.65,
+        world_gain: 0.54,
+        desaturation: 0.22,
+        vignette_strength: 0.34,
         glass_opacity: 0.0,
-        blur_strength: 0.85,
+        blur_strength: 0.0,
+    }
+}
+
+/// Moody stormy overcast vignette & subtle exposure trim (no blur, no cyan glass) applied behind
+/// the transparent `Menumap` Front-End Main Menu so the rocky canyon matches `Borderlands2.exe`'s
+/// dark atmospheric mood (`00b_menu.png`) and left-column menu items stay crisp and legible
+/// (AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host presentation).
+pub const fn front_end_menu_backdrop() -> InventoryBackdropParams {
+    InventoryBackdropParams {
+        enabled: true,
+        glass_enabled: false,
+        inspect_mode: false,
+        world_gain: 0.58,
+        desaturation: 0.28,
+        vignette_strength: 0.44,
+        glass_opacity: 0.0,
+        blur_strength: 0.0,
     }
 }
 
@@ -10516,8 +10533,8 @@ mod projectile_play_tests {
     #[test]
     fn we_polish_maya_podium_style_and_grounded_feet_separate_from_hologram() {
         let holo = maya_renderer_style(true);
-        assert_eq!(holo.emissive_color, [0.06, 0.38, 0.58]);
-        assert!((holo.rim_strength - 0.85).abs() < 1e-6);
+        assert_eq!(holo.emissive_color, [0.02, 0.24, 0.44]);
+        assert!((holo.rim_strength - 0.95).abs() < 1e-6);
 
         let natural = maya_renderer_style(false);
         assert_eq!(natural.emissive_color, [0.0, 0.0, 0.0]);

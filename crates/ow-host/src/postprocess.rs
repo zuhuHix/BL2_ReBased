@@ -684,104 +684,113 @@ fn tunnel_hash21(p: vec2<f32>) -> f32 {
 }
 
 // Procedural electric cobalt-blue New-U hyperspace digital data wormhole tunnel rendered during the
-// 3.0 s holding-cell respawn phase (UNVERIFIED host visual approximation; AI-assisted
-// (Antigravity / Gemini 4 Neon)). Outputs sRGB in [0, 1].
+// holding-cell respawn phase (UNVERIFIED host visual approximation calibrated against live
+// `Borderlands2.exe` capture `13_real_new_u_tunnel.png`; AI-assisted (Antigravity / Gemini 4 Neon)).
+// Outputs sRGB in [0, 1].
 fn render_new_u_tunnel(uv: vec2<f32>, t: f32) -> vec3<f32> {
-    let center = vec2<f32>(0.5 + 0.04 * sin(t * 1.3), 0.5 + 0.03 * cos(t * 1.1));
     let aspect = pp.size_near_ink.x / max(pp.size_near_ink.y, 1.0);
-    let p = vec2<f32>((uv.x - center.x) * aspect, uv.y - center.y);
+    // Slightly curved vanishing axis sweeping off-center like BL2's twisting 3D New-U hyperspace chute.
+    let base_center = vec2<f32>(0.48 + 0.055 * sin(t * 1.45), 0.50 + 0.045 * cos(t * 1.15));
+    let p0 = vec2<f32>((uv.x - base_center.x) * aspect, uv.y - base_center.y);
+    let r0 = length(p0);
+    let curve_bend = exp(-r0 * 1.65) * 0.14;
+    let p = p0 + vec2<f32>(
+        curve_bend * sin(t * 1.9 + r0 * 2.4),
+        curve_bend * cos(t * 1.6 - r0 * 2.1),
+    );
     let r = length(p);
     let safe_p = select(p, vec2<f32>(1.0, 0.0), r < 1e-5);
     let base_angle = atan2(safe_p.y, safe_p.x);
 
-    // Log-polar tunnel depth rushing fast toward the camera with gentle curved vortex twist.
-    let inv_depth = 1.6 / (r + 0.06);
-    let z = inv_depth - t * 5.2;
-    let swirl = base_angle + 0.24 * sin(inv_depth * 0.42 - t * 1.7) + t * 0.48;
+    // Log-polar tunnel depth rushing fast toward the camera with smooth sweeping vortex twist.
+    let inv_depth = 1.45 / (r + 0.055);
+    let z = inv_depth - t * 6.4;
+    let swirl = base_angle + 0.34 * sin(inv_depth * 0.32 - t * 1.5) + 0.18 * inv_depth * 0.15 + t * 0.42;
     let u_ang = fract(swirl / 6.2831853 + 0.5);
 
-    // Electric cobalt-blue (#0A2FFF), bright cyan (#2CC8FF), and hot white-blue (#E8F8FF) palette.
-    let deep_navy = vec3<f32>(0.012, 0.035, 0.220);
-    let cobalt = vec3<f32>(0.039, 0.184, 1.000);
-    let cyan = vec3<f32>(0.173, 0.784, 1.000);
-    let white_blue = vec3<f32>(0.910, 0.973, 1.000);
+    // Pure Borderlands 2 electric cobalt-indigo -> royal-azure -> blazing white-blue palette
+    // (zero muddy green/teal shift, matching `13_real_new_u_tunnel.png`).
+    let deep_indigo = vec3<f32>(0.012, 0.028, 0.220);
+    let electric_cobalt = vec3<f32>(0.065, 0.200, 1.000);
+    let royal_azure = vec3<f32>(0.240, 0.500, 1.000);
+    let hot_periwinkle = vec3<f32>(0.680, 0.840, 1.000);
+    let pure_white = vec3<f32>(0.970, 0.990, 1.000);
 
-    // Wall fade hides polar aliasing right at the bright center while keeping outer tunnel rich.
-    let wall_mask = smoothstep(0.03, 0.28, r);
-    let radial_depth = clamp(r * 1.35, 0.0, 1.0);
-    var col = mix(cobalt * 0.85, deep_navy, radial_depth * 0.72);
+    // Rich electric-cobalt base wash with dramatic asymmetric high-speed light lobes.
+    let wall_mask = smoothstep(0.025, 0.24, r);
+    let side_glow = 0.55 + 0.45 * cos(base_angle + 0.65 - t * 0.5);
+    let radial_falloff = clamp(r * 1.10, 0.0, 1.0);
+    var col = mix(
+        electric_cobalt * 0.92,
+        mix(deep_indigo, electric_cobalt * 0.58, side_glow),
+        radial_falloff * 0.78,
+    );
 
-    // 1. Curved spinning tunnel walls + angular ribbed structural rails.
-    let major_base = max(0.5 + 0.5 * cos(swirl * 12.0 + sin(z * 0.85) * 0.55), 0.0);
-    let major_ribs = major_base * major_base * major_base;
-    let fine_base = max(0.5 + 0.5 * cos(swirl * 36.0 - t * 1.4), 0.0);
-    let fine_sq = fine_base * fine_base;
-    let fine_rails = fine_sq * fine_sq * fine_sq;
-    col = col + cobalt * (major_ribs * 0.48 * wall_mask);
-    col = col + cyan * (fine_rails * 0.32 * wall_mask);
+    // 1. Thick sweeping curved royal-azure / periwinkle hyperspace conduit ribbons.
+    let cable_phase = swirl * 10.0 + sin(inv_depth * 0.48 - t * 1.9) * 1.15;
+    let cable_raw = max(0.5 + 0.5 * cos(cable_phase), 0.0);
+    let cable_sq = cable_raw * cable_raw;
+    let cable_ribbon = cable_sq * cable_sq * cable_sq;
+    let cable_core = cable_ribbon * cable_ribbon;
+    col = col + royal_azure * (cable_ribbon * 0.72 * wall_mask);
+    col = col + hot_periwinkle * (cable_core * 0.55 * wall_mask);
 
-    // 2. High-speed radial cobalt/cyan streaming data streaks (two layered angular frequencies).
-    let s1_coord = vec2<f32>(u_ang * 44.0, z * 1.35);
+    // 2. High-speed radial cobalt/white-hot digital telemetry scan-bands (dense streaming bars).
+    let s1_coord = vec2<f32>(u_ang * 56.0, z * 1.55);
     let s1_id = floor(s1_coord);
     let s1_f = fract(s1_coord);
     let s1_rnd = tunnel_hash21(s1_id);
-    let s1_gate = smoothstep(0.42, 0.96, s1_rnd);
-    let s1_d = (s1_f.x - 0.5) * 4.8;
+    let s1_gate = smoothstep(0.36, 0.95, s1_rnd);
+    let s1_d = (s1_f.x - 0.5) * 4.4;
     let s1_lane = exp(-(s1_d * s1_d));
-    let s1_dash = smoothstep(0.05, 0.25, s1_f.y) * (1.0 - smoothstep(0.65, 0.98, s1_f.y));
+    let s1_dash = smoothstep(0.04, 0.22, s1_f.y) * (1.0 - smoothstep(0.68, 0.98, s1_f.y));
     let streak1 = s1_gate * s1_lane * s1_dash * wall_mask;
 
-    let s2_coord = vec2<f32>(u_ang * 88.0 + 0.37, z * 2.4 - t * 2.6);
+    // Fine white-hot telemetry ticks flickering along the upper/lower streaming lanes.
+    let s2_coord = vec2<f32>(u_ang * 112.0 + 0.37, z * 3.2 - t * 3.8);
     let s2_id = floor(s2_coord);
     let s2_f = fract(s2_coord);
     let s2_rnd = tunnel_hash21(s2_id + vec2<f32>(19.7, 7.3));
-    let s2_gate = smoothstep(0.58, 0.98, s2_rnd);
-    let s2_d = (s2_f.x - 0.5) * 5.6;
+    let s2_gate = smoothstep(0.62, 0.98, s2_rnd);
+    let s2_d = (s2_f.x - 0.5) * 5.2;
     let s2_lane = exp(-(s2_d * s2_d));
-    let s2_dash = smoothstep(0.08, 0.28, s2_f.y) * (1.0 - smoothstep(0.58, 0.95, s2_f.y));
+    let s2_dash = smoothstep(0.06, 0.24, s2_f.y) * (1.0 - smoothstep(0.55, 0.92, s2_f.y));
     let streak2 = s2_gate * s2_lane * s2_dash * wall_mask;
 
-    col = col + mix(cobalt, cyan, 0.65) * (streak1 * 1.10);
-    col = col + mix(cyan, white_blue, 0.60) * (streak2 * 0.95);
+    // Broad luminous cobalt light-wash bands rushing outward along select angular corridors.
+    let wash_ang = max(0.5 + 0.5 * cos(base_angle * 4.0 + 1.15), 0.0);
+    let wash_beam = wash_ang * wash_ang * smoothstep(0.10, 0.65, r);
+    col = col + electric_cobalt * (wash_beam * 0.42);
+    col = col + mix(royal_azure, hot_periwinkle, 0.55) * (streak1 * 1.15);
+    col = col + pure_white * (streak2 * 1.30);
 
-    // 3. Bright concentric hyperspace warp rings pulsing outward toward the camera.
-    let r1_d = (fract(z * 0.55) - 0.5) * 9.5;
-    let ring_primary = exp(-(r1_d * r1_d));
-    let r2_d = (fract(z * 1.30 + 0.35) - 0.5) * 14.0;
-    let ring_secondary = exp(-(r2_d * r2_d)) * 0.55;
-    let ring_ang_mod = 0.68 + 0.32 * sin(swirl * 6.0 + z * 1.1);
-    col = col + mix(cobalt, cyan, 0.78) * ((ring_primary * 0.72 + ring_secondary * 0.45) * ring_ang_mod * wall_mask);
-    let ring_primary_cube = ring_primary * ring_primary * ring_primary;
-    col = col + white_blue * (ring_primary_cube * 0.35 * wall_mask);
+    // 3. Subtle fast curved warp arcs around the inner throat (never heavy green bullseye rings).
+    let throat_mask = smoothstep(0.04, 0.16, r) * (1.0 - smoothstep(0.22, 0.56, r));
+    let arc_d = (fract(z * 0.85) - 0.5) * 14.0;
+    let warp_arc = exp(-(arc_d * arc_d)) * (0.55 + 0.45 * sin(swirl * 5.0 + z * 1.4));
+    col = col + hot_periwinkle * (warp_arc * 0.62 * throat_mask);
 
-    // 4. Floating translucent blue digital squares / glitch blocks rushing outward along the tunnel.
-    let sq1_coord = vec2<f32>(u_ang * 20.0, inv_depth * 1.15 - t * 3.2);
-    let sq1_id = floor(sq1_coord);
-    let sq1_f = fract(sq1_coord) - vec2<f32>(0.5, 0.5);
-    let sq1_rnd = tunnel_hash21(sq1_id + vec2<f32>(41.2, 13.9));
-    let sq1_size = mix(0.14, 0.34, fract(sq1_rnd * 17.3));
-    let sq1_box = 1.0 - smoothstep(sq1_size - 0.04, sq1_size + 0.04, max(abs(sq1_f.x), abs(sq1_f.y)));
-    let sq1_active = step(0.74, sq1_rnd) * sq1_box * smoothstep(0.08, 0.42, r);
+    // 4. Floating translucent tilted holo-diamond data tiles rushing past the camera.
+    let sq_coord = vec2<f32>(u_ang * 22.0, inv_depth * 1.25 - t * 3.8);
+    let sq_id = floor(sq_coord);
+    let sq_f = fract(sq_coord) - vec2<f32>(0.5, 0.5);
+    let sq_rnd = tunnel_hash21(sq_id + vec2<f32>(41.2, 13.9));
+    // Diamond L1 norm gives crisp rotated holo-squares like `13_real_new_u_tunnel.png`.
+    let sq_size = mix(0.14, 0.30, fract(sq_rnd * 17.3));
+    let sq_dist = abs(sq_f.x) + abs(sq_f.y);
+    let sq_box = 1.0 - smoothstep(sq_size - 0.03, sq_size + 0.03, sq_dist);
+    let sq_active = step(0.84, sq_rnd) * sq_box * smoothstep(0.10, 0.48, r);
+    col = mix(col, hot_periwinkle, clamp(sq_active * 0.52, 0.0, 0.62));
 
-    let sq2_coord = vec2<f32>(u_ang * 34.0 + 0.5, inv_depth * 1.75 - t * 4.5);
-    let sq2_id = floor(sq2_coord);
-    let sq2_f = fract(sq2_coord) - vec2<f32>(0.5, 0.5);
-    let sq2_rnd = tunnel_hash21(sq2_id + vec2<f32>(83.1, 29.4));
-    let sq2_size = mix(0.12, 0.28, fract(sq2_rnd * 23.7));
-    let sq2_box = 1.0 - smoothstep(sq2_size - 0.04, sq2_size + 0.04, max(abs(sq2_f.x), abs(sq2_f.y)));
-    let sq2_active = step(0.80, sq2_rnd) * sq2_box * smoothstep(0.10, 0.45, r);
+    // 5. Blazing luminous blue-white swirling vanishing vortex core.
+    let core_pulse = 0.92 + 0.08 * sin(t * 7.8);
+    let vortex_swirl = 0.72 + 0.28 * cos(base_angle * 6.0 - inv_depth * 0.9 + t * 3.2);
+    let inner_halo = exp(-r * 2.35) * 0.85 * core_pulse * vortex_swirl;
+    let hot_core = exp(-r * 6.2) * 1.35 * core_pulse;
+    col = col + royal_azure * inner_halo + pure_white * hot_core;
 
-    col = mix(col, mix(cyan, white_blue, 0.45), clamp(sq1_active * 0.62, 0.0, 0.72));
-    col = col + white_blue * (sq2_active * 0.55);
-
-    // 5. Intense cyan-white vortex core glow + subtle outer cobalt edge framing.
-    let core_pulse = 0.90 + 0.10 * sin(t * 7.2);
-    let inner_halo = exp(-r * 2.6) * 0.75 * core_pulse;
-    let hot_core = exp(-r * 6.8) * 1.25 * core_pulse;
-    col = col + cyan * inner_halo + white_blue * hot_core;
-
-    // Gentle outer depth framing so tunnel walls stay vivid cobalt without clipping flat.
-    let edge_frame = 1.0 - 0.22 * smoothstep(0.55, 1.15, r);
+    // Preserve vivid outer cobalt streaks right to the viewport corners.
+    let edge_frame = 1.0 - 0.14 * smoothstep(0.75, 1.30, r);
     return clamp(col * edge_frame, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 

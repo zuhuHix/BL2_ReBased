@@ -3411,19 +3411,39 @@ impl MoviePlayer for RuffleMoviePlayer {
         let Some(entry) = self.movies.get_mut(&movie) else {
             return Err(MovieError::InvalidMovie(movie));
         };
-        // Rewrite virtual URLs passed to `loadMovie(url)` (including Scaleform `/ package/...` paths)
-        // to canonical relative paths inside the movie's virtual asset sandbox.
+        // Rewrite virtual URLs passed to `loadMovie(url)` (or Scaleform `/ package/...` paths passed
+        // to methods like `inventory.SetPortrait` / `skills.SetCharacter` that forward directly to
+        // internal AVM1 `loadMovie`) to canonical relative paths inside the movie's virtual asset sandbox.
         let is_load_movie = segments
             .last()
             .is_some_and(|s| s.eq_ignore_ascii_case("loadmovie"));
-        if is_load_movie && !entry.virtual_assets.is_empty() {
-            if let Some(ExternalValue::String(raw_url)) = ext_args.first_mut() {
-                if let Ok((target_key, _)) =
-                    entry.virtual_assets.resolve_bytes(&entry.virtual_path, raw_url)
-                {
-                    *raw_url = VirtualAssetTable::relative_url_from(&entry.virtual_path, target_key);
-                } else {
-                    *raw_url = MISSING_VIRTUAL_ASSET_SENTINEL.to_string();
+        if !entry.virtual_assets.is_empty() {
+            if is_load_movie {
+                if let Some(ExternalValue::String(raw_url)) = ext_args.first_mut() {
+                    if let Ok((target_key, _)) =
+                        entry.virtual_assets.resolve_bytes(&entry.virtual_path, raw_url)
+                    {
+                        *raw_url =
+                            VirtualAssetTable::relative_url_from(&entry.virtual_path, target_key);
+                    } else {
+                        *raw_url = MISSING_VIRTUAL_ASSET_SENTINEL.to_string();
+                    }
+                }
+            } else {
+                for arg in &mut ext_args {
+                    if let ExternalValue::String(raw_url) = arg {
+                        let lower = raw_url.trim().to_ascii_lowercase();
+                        if lower.starts_with("/ package/") || lower.starts_with("/package/") {
+                            if let Ok((target_key, _)) =
+                                entry.virtual_assets.resolve_bytes(&entry.virtual_path, raw_url)
+                            {
+                                *raw_url = VirtualAssetTable::relative_url_from(
+                                    &entry.virtual_path,
+                                    target_key,
+                                );
+                            }
+                        }
+                    }
                 }
             }
         }
