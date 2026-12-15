@@ -67,12 +67,21 @@ pub const STORY_ACTOR_SPECULAR_INTENSITY: f32 = 0.25;
 pub const STORY_ACTOR_SPECULAR_POWER: f32 = 16.0;
 
 /// HDR linear cyan emissive glow for Claptrap's eye lens (`Mati_ClapTrapLensScripted` / lens slot;
-/// **UNVERIFIED** host visual approximation matching live `Borderlands2.exe` `Glacial_P`).
-pub const CLAPTRAP_EYE_EMISSIVE: [f32; 3] = [0.30, 2.20, 2.40];
+/// **UNVERIFIED** host visual approximation matching live `Borderlands2.exe` `Glacial_P` cyan rim bloom).
+pub const CLAPTRAP_EYE_EMISSIVE: [f32; 3] = [0.40, 3.0, 3.2];
 
-/// HDR linear cyan-mint emissive glow for Claptrap's antenna tip beacon
-/// (**UNVERIFIED** host visual approximation matching live `Borderlands2.exe` `Glacial_P`).
-pub const CLAPTRAP_ANTENNA_EMISSIVE: [f32; 3] = [0.28, 2.40, 2.55];
+/// HDR linear cyan-mint emissive glow for Claptrap's antenna tip beacon (well above `Bloom_Threshold = 1.0`
+/// so Gaussian HDR bloom wraps it in a soft radial cyan-mint halo against bright arctic sky/fog;
+/// **UNVERIFIED** host visual approximation matching live `Borderlands2.exe` `Glacial_P`).
+pub const CLAPTRAP_ANTENNA_EMISSIVE: [f32; 3] = [0.55, 5.4, 5.0];
+
+/// Alias for [`CLAPTRAP_ANTENNA_EMISSIVE`] naming the boosted HDR antenna beacon core explicitly
+/// (**UNVERIFIED** host presentation).
+pub const CLAPTRAP_ANTENNA_BEACON_EMISSIVE: [f32; 3] = CLAPTRAP_ANTENNA_EMISSIVE;
+
+/// Octahedron radius (uu) for Claptrap's synthesized antenna-tip beacon core so it stays crisply visible
+/// at spawn framing distance (`~200-350 uu`; **UNVERIFIED** host presentation).
+pub const CLAPTRAP_ANTENNA_BEACON_RADIUS_UU: f32 = 4.4;
 
 /// Synthetic material name appended when Claptrap's cooked mesh has an antenna bone without a
 /// dedicated antenna-beacon material slot (**UNVERIFIED** host presentation).
@@ -165,7 +174,7 @@ fn append_claptrap_antenna_beacon(mesh: &mut SkeletalMesh) -> bool {
         return false;
     };
     let center = [center_raw[0], center_raw[1], center_raw[2] + 1.5];
-    let r = 3.2f32;
+    let r = CLAPTRAP_ANTENNA_BEACON_RADIUS_UU;
     let offsets: [[f32; 3]; 6] = [
         [0.0, 0.0, r],
         [0.0, 0.0, -r],
@@ -2381,11 +2390,53 @@ mod tests {
         // Slot 0: body (no emissive, keeps yellow body diffuse).
         assert_eq!(specs[0].base.emissive_color, [0.0, 0.0, 0.0]);
         assert!(specs[0].gpu_diffuse.is_some());
-        // Slot 1: eye lens (HDR cyan emissive, does NOT inherit yellow body diffuse).
+        // Slot 1: eye lens (HDR cyan emissive above bloom threshold, does NOT inherit yellow body diffuse).
         assert_eq!(specs[1].base.emissive_color, CLAPTRAP_EYE_EMISSIVE);
+        assert_eq!(CLAPTRAP_EYE_EMISSIVE, [0.40, 3.0, 3.2]);
+        assert!(CLAPTRAP_EYE_EMISSIVE[1] > 1.0 && CLAPTRAP_EYE_EMISSIVE[2] > 1.0);
         assert!(specs[1].gpu_diffuse.is_none());
-        // Slot 2: antenna beacon (HDR cyan-mint emissive, zero comic ink so bloom glows cleanly).
+        // Slot 2: antenna beacon (radiant HDR cyan-mint emissive well above bloom threshold, zero comic ink).
         assert_eq!(specs[2].base.emissive_color, CLAPTRAP_ANTENNA_EMISSIVE);
+        assert_eq!(CLAPTRAP_ANTENNA_BEACON_EMISSIVE, [0.55, 5.4, 5.0]);
+        assert_eq!(CLAPTRAP_ANTENNA_EMISSIVE, CLAPTRAP_ANTENNA_BEACON_EMISSIVE);
+        assert!(CLAPTRAP_ANTENNA_BEACON_EMISSIVE[1] > 4.0 && CLAPTRAP_ANTENNA_BEACON_EMISSIVE[2] > 4.0);
         assert_eq!(specs[2].ink_strength, 0.0);
+
+        // Verify boosted 4.4 uu octahedron radius around bone tip (`pose.bone_position(tip_bone)` fallback:
+        // no vertices in the synthetic mesh were weighted to Bone_Antenna_Tip, so it used bind-pose Z=95.0).
+        let beacon_verts = &tpl.mesh.vertices[tpl.mesh.vertices.len() - 6..];
+        let max_z = beacon_verts
+            .iter()
+            .map(|v| v.position[2])
+            .fold(f32::NEG_INFINITY, f32::max);
+        let min_z = beacon_verts
+            .iter()
+            .map(|v| v.position[2])
+            .fold(f32::INFINITY, f32::min);
+        assert!(
+            ((max_z - min_z) * 0.5 - CLAPTRAP_ANTENNA_BEACON_RADIUS_UU).abs() < 1e-4,
+            "antenna beacon octahedron radius must be {}, got {}",
+            CLAPTRAP_ANTENNA_BEACON_RADIUS_UU,
+            (max_z - min_z) * 0.5
+        );
+        assert!(
+            ((max_z + min_z) * 0.5 - 96.5).abs() < 1e-4,
+            "fallback tip center must be at bone_position(tip_bone).z + 1.5 = 96.5, got {}",
+            (max_z + min_z) * 0.5
+        );
+
+        // Sectionless mesh guard must stay intact and return false cleanly.
+        let mut sectionless = SkeletalMesh::new(
+            vec![
+                Bone::new("Bone_Root", None, BoneTransform::IDENTITY),
+                Bone::new("Bone_Antenna_Tip", Some(0), BoneTransform::IDENTITY),
+            ],
+            vec![SkinVertex::new([0.0, 0.0, 0.0], [0.0, 0.0], 0, vec![Influence::new(1, 1.0)])],
+            vec![],
+            vec![],
+            vec!["Char_ClapTrap.Materials.Mati_ClapTrapBody".into()],
+        );
+        assert!(!append_claptrap_antenna_beacon(&mut sectionless));
+        assert_eq!(sectionless.sections.len(), 0);
     }
 }

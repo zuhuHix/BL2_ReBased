@@ -8,19 +8,24 @@
 //! sunlit Pandora dust motes, arctic snowfall/blowing snow spindrift, and furnace/barrel flames) rendered
 //! inside `ow-host`'s HDR `Rgba16Float` VFX pass.
 //!
-//! **Status: UNVERIFIED.** Emitter placements and template names are read directly from the installed game's
-//! cooked packages (`TheWorld.PersistentLevel.Emitter_*` actors and their `ParticleSystemComponent.Template`
-//! references), while emitter-to-kind classification, weather-mode defaults, spawn cadence, trajectories,
-//! colours, sizes, and procedural quad visuals are clean-room host approximations; Borderlands 2's Cascade
-//! particle modules and shaders are not read here (AGENTS.md rules 4 & 7).
+//! **Status: Partial cooked-data extraction + UNVERIFIED host approximations.** Emitter placements,
+//! template names (`TheWorld.PersistentLevel.Emitter_*` and `ParticleSystemComponent.Template`), and
+//! [`CookedCascadeProfile`] parameters (`ParticleModuleColor` / `ParticleModuleColorOverLife`,
+//! `ParticleModuleSize`, `ParticleModuleLifetime`, `ParticleModuleSpawn` via `RawDistribution*`
+//! lookup tables and `Distribution*` subobjects) are extracted dynamically from the installed game's
+//! already-loaded `.upk` packages. Emitter-to-kind classification, weather-mode defaults, visual
+//! safety clamp/blend budgets, trajectories, and procedural quad shaders remain clean-room host
+//! approximations not verified against `Borderlands2.exe` (AGENTS.md rules 4 & 7).
 
 use ow_assets::scene::Scene;
 use ow_core::num::{cos_f64, pow_f64, sin_f64, sqrt_f64};
 use ow_core::units::Rotator;
+use ow_core::{DetMap, DetSet};
 use ow_defs::DefStore;
 use ow_object::prefix::PropertyPrefix;
 use ow_package::package::Package;
 use ow_package::props::{self, NoArrayTypes, PropEntry, PropValue};
+use ow_package::schema::SchemaTyper;
 
 const LEVEL_PREFIX: &str = "TheWorld.PersistentLevel.";
 
@@ -166,6 +171,84 @@ pub struct AmbientQuad {
     pub dist_sq: f64,
 }
 
+/// Visual safety clamping bounds for cooked Cascade particle module values (**UNVERIFIED** host budgets).
+pub const CASCADE_COLOR_MIN: f32 = 0.05;
+pub const CASCADE_COLOR_MAX: f32 = 4.0;
+pub const CASCADE_ALPHA_MIN: f32 = 0.05;
+pub const CASCADE_ALPHA_MAX: f32 = 1.0;
+pub const CASCADE_SIZE_MIN_UU: f32 = 2.0;
+pub const CASCADE_SIZE_MAX_UU: f32 = 240.0;
+pub const CASCADE_LIFETIME_MIN_SEC: f32 = 0.25;
+pub const CASCADE_LIFETIME_MAX_SEC: f32 = 12.0;
+pub const CASCADE_SPAWN_RATE_MIN: f32 = 0.5;
+pub const CASCADE_SPAWN_RATE_MAX: f32 = 60.0;
+
+/// Real cooked Cascade particle module parameters extracted dynamically from child exports of a
+/// `ParticleSystem` template in already-loaded `.upk` level packages.
+///
+/// Any field missing, non-finite, or non-positive stays `None` so quad emission falls back cleanly
+/// to the host's proven per-kind defaults.
+///
+/// **Status:** Extracted from cooked `.upk` `RawDistribution*` lookup tables and `Distribution*`
+/// subobjects; visual clamping and host blending budgets remain **UNVERIFIED** against
+/// `Borderlands2.exe` (AGENTS.md rules 4 & 7).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct CookedCascadeProfile {
+    /// Linear RGB from `ParticleModuleColor.StartColor` / `ParticleModuleColorOverLife.ColorOverLife`,
+    /// finite and clamped to `[0.05..=4.0]`.
+    pub color_rgb: Option<[f32; 3]>,
+    /// Opacity from `ParticleModuleColor.StartAlpha` / `ParticleModuleColorOverLife.AlphaOverLife`,
+    /// finite and clamped to `[0.05..=1.0]`.
+    pub alpha: Option<f32>,
+    /// Average particle half-size (uu) from `ParticleModuleSize.StartSize`, finite and clamped to `[2.0..=240.0]`.
+    pub size_uu: Option<f32>,
+    /// Particle lifetime (seconds) from `ParticleModuleLifetime.Lifetime`, finite and clamped to `[0.25..=12.0]`.
+    pub lifetime_sec: Option<f32>,
+    /// Spawn rate (particles/sec) from `ParticleModuleSpawn.Rate`, finite and clamped to `[0.5..=60.0]`.
+    pub spawn_rate: Option<f32>,
+}
+
+impl CookedCascadeProfile {
+    /// Returns `true` when at least one cooked Cascade parameter was extracted.
+    pub fn has_any(&self) -> bool {
+        self.color_rgb.is_some()
+            || self.alpha.is_some()
+            || self.size_uu.is_some()
+            || self.lifetime_sec.is_some()
+            || self.spawn_rate.is_some()
+    }
+
+    /// Fills any `None` fields in `self` from `other` without overwriting already-extracted values.
+    pub fn fill_from(&mut self, other: &Self) {
+        if self.color_rgb.is_none() {
+            self.color_rgb = other.color_rgb;
+        }
+        if self.alpha.is_none() {
+            self.alpha = other.alpha;
+        }
+        if self.size_uu.is_none() {
+            self.size_uu = other.size_uu;
+        }
+        if self.lifetime_sec.is_none() {
+            self.lifetime_sec = other.lifetime_sec;
+        }
+        if self.spawn_rate.is_none() {
+            self.spawn_rate = other.spawn_rate;
+        }
+    }
+
+    /// Sanitizes and clamps every present field to its safe visual budget (non-finite / non-positive -> `None`).
+    pub fn sanitized(self) -> Self {
+        Self {
+            color_rgb: self.color_rgb.and_then(sanitize_cascade_color),
+            alpha: self.alpha.and_then(sanitize_cascade_alpha),
+            size_uu: self.size_uu.and_then(sanitize_cascade_size_half),
+            lifetime_sec: self.lifetime_sec.and_then(sanitize_cascade_lifetime),
+            spawn_rate: self.spawn_rate.and_then(sanitize_cascade_spawn_rate),
+        }
+    }
+}
+
 /// One discovered and classified `Engine.Emitter` placement from a loaded `.upk` level package.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AmbientEmitter {
@@ -220,6 +303,8 @@ impl AmbientEmitterCounts {
 #[derive(Debug, Clone)]
 pub struct AmbientVfxState {
     emitters: Vec<AmbientEmitter>,
+    /// Extracted cooked Cascade profiles keyed by ASCII-lowercased `ParticleSystem` template path.
+    cascade_profiles: DetMap<String, CookedCascadeProfile>,
     counts: AmbientEmitterCounts,
     elapsed: f32,
     dust_motes_enabled: bool,
@@ -267,6 +352,7 @@ impl AmbientVfxState {
     pub fn empty() -> Self {
         Self {
             emitters: Vec::new(),
+            cascade_profiles: DetMap::new(),
             counts: AmbientEmitterCounts::default(),
             elapsed: 0.0,
             dust_motes_enabled: true,
@@ -310,6 +396,7 @@ impl AmbientVfxState {
         };
         Self {
             emitters: bounded,
+            cascade_profiles: DetMap::new(),
             counts,
             elapsed: 0.0,
             dust_motes_enabled,
@@ -401,15 +488,55 @@ impl AmbientVfxState {
             }
         }
 
+        let cascade_profiles =
+            extract_cooked_cascade_profiles(defs, scene, excluded_levels, &emitters);
         let snowfall_intensity = auto_snowfall_intensity_for_counts(&counts);
 
         Self {
             emitters,
+            cascade_profiles,
             counts,
             elapsed: 0.0,
             dust_motes_enabled: true,
             snowfall_intensity,
         }
+    }
+
+    /// Attaches or replaces a sanitized [`CookedCascadeProfile`] for `template` (matched ASCII case-insensitively).
+    pub fn with_cascade_profile(
+        mut self,
+        template: impl AsRef<str>,
+        profile: CookedCascadeProfile,
+    ) -> Self {
+        let key = template.as_ref().to_ascii_lowercase();
+        let clean = profile.sanitized();
+        if clean.has_any() {
+            self.cascade_profiles.insert(key, clean);
+        } else {
+            self.cascade_profiles.remove(&key);
+        }
+        self
+    }
+
+    /// Looks up the extracted [`CookedCascadeProfile`] for a `ParticleSystem` template path, if any.
+    pub fn cascade_profile(&self, template: &str) -> Option<&CookedCascadeProfile> {
+        self.cascade_profiles.get(&template.to_ascii_lowercase())
+    }
+
+    /// Looks up the extracted [`CookedCascadeProfile`] for a specific [`AmbientEmitter`], if any.
+    pub fn emitter_cascade_profile(&self, emitter: &AmbientEmitter) -> Option<&CookedCascadeProfile> {
+        self.cascade_profile(&emitter.template)
+    }
+
+    /// Returns how many active emitters in [`Self::emitters`] matched real cooked Cascade modules.
+    pub fn cooked_cascade_matched_count(&self) -> usize {
+        self.emitters
+            .iter()
+            .filter(|em| {
+                self.emitter_cascade_profile(em)
+                    .is_some_and(CookedCascadeProfile::has_any)
+            })
+            .count()
     }
 
     /// Enables or disables the camera-local sunlit Pandora dust mote field (when `snowfall_intensity == 0.0`).
@@ -489,16 +616,22 @@ impl AmbientVfxState {
             parts.push(format!("{} drip", c.drip));
         }
         let breakdown = parts.join(", ");
+        let cooked_matched = self.cooked_cascade_matched_count();
+        let detail = if cooked_matched > 0 {
+            format!("{breakdown}; {cooked_matched} cooked cascade")
+        } else {
+            breakdown
+        };
         if self.snowfall_intensity > 0.0 {
             let flakes = camera_snowflake_count(self.snowfall_intensity);
             let gusts = camera_snow_gust_count(self.snowfall_intensity);
             let pct = (self.snowfall_intensity * 100.0).round() as u32;
             format!(
-                "ambient vfx: {active} emitters ({breakdown}) + snow weather ({pct}%: {flakes} flakes, {gusts} gusts)",
+                "ambient vfx: {active} emitters ({detail}) + snow weather ({pct}%: {flakes} flakes, {gusts} gusts)",
             )
         } else {
             format!(
-                "ambient vfx: {active} emitters ({breakdown}) + {} dust motes",
+                "ambient vfx: {active} emitters ({detail}) + {} dust motes",
                 if self.dust_motes_enabled { AMBIENT_DUST_MOTE_COUNT } else { 0 },
             )
         }
@@ -585,31 +718,33 @@ impl AmbientVfxState {
             }
             let remaining = MAX_AMBIENT_QUADS - total_now;
             let em = &self.emitters[idx];
+            let profile = self.emitter_cascade_profile(em);
             match em.kind {
                 AmbientEmitterKind::SteamVent => {
-                    emit_steam_vent(em, cam, self.elapsed, remaining, &mut alpha_quads);
+                    emit_steam_vent(em, profile, cam, self.elapsed, remaining, &mut alpha_quads);
                 }
                 AmbientEmitterKind::ChimneySmoke => {
-                    emit_chimney_smoke(em, cam, self.elapsed, remaining, &mut alpha_quads);
+                    emit_chimney_smoke(em, profile, cam, self.elapsed, remaining, &mut alpha_quads);
                 }
                 AmbientEmitterKind::ElectricSpark => {
-                    emit_electric_sparks(em, cam, self.elapsed, remaining, &mut additive_quads);
+                    emit_electric_sparks(em, profile, cam, self.elapsed, remaining, &mut additive_quads);
                 }
                 AmbientEmitterKind::HologramBeam => {
-                    emit_hologram_beam(em, cam, self.elapsed, remaining, &mut additive_quads);
+                    emit_hologram_beam(em, profile, cam, self.elapsed, remaining, &mut additive_quads);
                 }
                 AmbientEmitterKind::AmbientDust => {
-                    emit_ambient_dust_emitter(em, cam, self.elapsed, remaining, &mut additive_quads);
+                    emit_ambient_dust_emitter(em, profile, cam, self.elapsed, remaining, &mut additive_quads);
                 }
                 AmbientEmitterKind::Snowfall => {
-                    emit_snowfall_emitter(em, cam, self.elapsed, remaining, &mut alpha_quads);
+                    emit_snowfall_emitter(em, profile, cam, self.elapsed, remaining, &mut alpha_quads);
                 }
                 AmbientEmitterKind::BlowingSnow => {
-                    emit_blowing_snow_emitter(em, cam, self.elapsed, remaining, &mut alpha_quads);
+                    emit_blowing_snow_emitter(em, profile, cam, self.elapsed, remaining, &mut alpha_quads);
                 }
                 AmbientEmitterKind::FireFlame => {
                     emit_fire_flame_emitter(
                         em,
+                        profile,
                         cam,
                         self.elapsed,
                         remaining,
@@ -618,7 +753,7 @@ impl AmbientVfxState {
                     );
                 }
                 AmbientEmitterKind::Drip => {
-                    emit_drip_emitter(em, cam, self.elapsed, remaining, &mut alpha_quads);
+                    emit_drip_emitter(em, profile, cam, self.elapsed, remaining, &mut alpha_quads);
                 }
             }
         }
@@ -791,6 +926,451 @@ fn prop_object(entries: &[PropEntry], name: &str) -> Option<i32> {
         Some(PropValue::Object(r)) if *r != 0 => Some(*r),
         _ => None,
     }
+}
+
+fn prop_byte(entries: &[PropEntry], name: &str) -> Option<u8> {
+    match entries.iter().find(|e| e.name == name).map(|e| &e.value) {
+        Some(PropValue::Byte(v)) => Some(*v),
+        _ => None,
+    }
+}
+
+fn prop_float_array(entries: &[PropEntry], name: &str) -> Option<Vec<f32>> {
+    let PropValue::Array(items) = &entries.iter().find(|e| e.name == name)?.value else {
+        return None;
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        match item {
+            PropValue::Float(v) if v.is_finite() => out.push(*v),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn prop_struct_fields<'a>(entries: &'a [PropEntry], name: &str) -> Option<&'a [PropEntry]> {
+    match entries.iter().find(|e| e.name == name).map(|e| &e.value) {
+        Some(PropValue::Struct { fields, .. }) => Some(fields.as_slice()),
+        _ => None,
+    }
+}
+
+fn sanitize_cascade_color(rgb: [f32; 3]) -> Option<[f32; 3]> {
+    if !rgb.iter().all(|v| v.is_finite()) || rgb.iter().all(|&v| v <= 0.0) {
+        return None;
+    }
+    Some([
+        rgb[0].clamp(CASCADE_COLOR_MIN, CASCADE_COLOR_MAX),
+        rgb[1].clamp(CASCADE_COLOR_MIN, CASCADE_COLOR_MAX),
+        rgb[2].clamp(CASCADE_COLOR_MIN, CASCADE_COLOR_MAX),
+    ])
+}
+
+fn sanitize_cascade_alpha(alpha: f32) -> Option<f32> {
+    (alpha.is_finite() && alpha > 0.0).then(|| alpha.clamp(CASCADE_ALPHA_MIN, CASCADE_ALPHA_MAX))
+}
+
+fn sanitize_cascade_size_half(half_uu: f32) -> Option<f32> {
+    (half_uu.is_finite() && half_uu > 0.0)
+        .then(|| half_uu.clamp(CASCADE_SIZE_MIN_UU, CASCADE_SIZE_MAX_UU))
+}
+
+fn sanitize_cascade_size_from_vec(vec: [f32; 3]) -> Option<f32> {
+    if !vec.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let sx = if vec[0] > 0.0 { vec[0] } else { 0.0 };
+    let sy = if vec[1] > 0.0 { vec[1] } else { 0.0 };
+    let sz = if vec[2] > 0.0 { vec[2] } else { 0.0 };
+    let full_size = if sx > 0.0 && sy > 0.0 {
+        0.5 * (sx + sy)
+    } else if sx > 0.0 {
+        sx
+    } else if sy > 0.0 {
+        sy
+    } else if sz > 0.0 {
+        sz
+    } else {
+        return None;
+    };
+    sanitize_cascade_size_half(full_size * 0.5)
+}
+
+fn sanitize_cascade_lifetime(sec: f32) -> Option<f32> {
+    (sec.is_finite() && sec > 0.0)
+        .then(|| sec.clamp(CASCADE_LIFETIME_MIN_SEC, CASCADE_LIFETIME_MAX_SEC))
+}
+
+fn sanitize_cascade_spawn_rate(rate: f32) -> Option<f32> {
+    (rate.is_finite() && rate > 0.0)
+        .then(|| rate.clamp(CASCADE_SPAWN_RATE_MIN, CASCADE_SPAWN_RATE_MAX))
+}
+
+/// Reads a `DistributionFloat*` subobject export (`DistributionFloatConstant`, `DistributionFloatUniform`,
+/// `DistributionFloatParticleParameter`), trying `PropertyPrefix::Component` (8 bytes, observed on all
+/// cooked UE3 distributions) before falling back to `PropertyPrefix::Ordinary` (4 bytes).
+fn read_distribution_float_export(pkg: &Package, dist_ref: i32) -> Option<f32> {
+    if dist_ref <= 0 {
+        return None;
+    }
+    let tagged = props::read_tagged(pkg, dist_ref, PropertyPrefix::Component.bytes(), &NoArrayTypes)
+        .or_else(|_| {
+            props::read_tagged(pkg, dist_ref, PropertyPrefix::Ordinary.bytes(), &NoArrayTypes)
+        })
+        .ok()?;
+    if let (Some(min_v), Some(max_v)) = (
+        prop_float(&tagged.entries, "Min"),
+        prop_float(&tagged.entries, "Max"),
+    ) {
+        let avg = 0.5 * (min_v + max_v);
+        if avg.is_finite() {
+            return Some(avg);
+        }
+    }
+    if let Some(c) = prop_float(&tagged.entries, "Constant") {
+        return Some(c);
+    }
+    match (
+        prop_float(&tagged.entries, "MinOutput"),
+        prop_float(&tagged.entries, "MaxOutput"),
+    ) {
+        (Some(lo), Some(hi)) => {
+            let avg = 0.5 * (lo + hi);
+            avg.is_finite().then_some(avg)
+        }
+        (None, Some(hi)) => Some(hi),
+        (Some(lo), None) => Some(lo),
+        (None, None) => None,
+    }
+}
+
+/// Reads a `DistributionVector*` subobject export (`DistributionVectorConstant`, `DistributionVectorUniform`,
+/// `DistributionVectorParticleParameter`), trying `PropertyPrefix::Component` (8 bytes) then `Ordinary` (4 bytes).
+fn read_distribution_vec3_export(pkg: &Package, dist_ref: i32) -> Option<[f32; 3]> {
+    if dist_ref <= 0 {
+        return None;
+    }
+    let tagged = props::read_tagged(pkg, dist_ref, PropertyPrefix::Component.bytes(), &NoArrayTypes)
+        .or_else(|_| {
+            props::read_tagged(pkg, dist_ref, PropertyPrefix::Ordinary.bytes(), &NoArrayTypes)
+        })
+        .ok()?;
+    if let (Some(min_v), Some(max_v)) = (
+        prop_vec3(&tagged.entries, "Min"),
+        prop_vec3(&tagged.entries, "Max"),
+    ) {
+        let avg = [
+            0.5 * (min_v[0] + max_v[0]),
+            0.5 * (min_v[1] + max_v[1]),
+            0.5 * (min_v[2] + max_v[2]),
+        ];
+        if avg.iter().all(|v| v.is_finite()) {
+            return Some(avg);
+        }
+    }
+    if let Some(c) = prop_vec3(&tagged.entries, "Constant") {
+        return Some(c);
+    }
+    match (
+        prop_vec3(&tagged.entries, "MinOutput"),
+        prop_vec3(&tagged.entries, "MaxOutput"),
+    ) {
+        (Some(lo), Some(hi)) => {
+            let avg = [
+                0.5 * (lo[0] + hi[0]),
+                0.5 * (lo[1] + hi[1]),
+                0.5 * (lo[2] + hi[2]),
+            ];
+            avg.iter().all(|v| v.is_finite()).then_some(avg)
+        }
+        (None, Some(hi)) => Some(hi),
+        (Some(lo), None) => Some(lo),
+        (None, None) => None,
+    }
+}
+
+/// Evaluates a cooked UE3 `RawDistributionFloat` struct: prefers its live `Distribution` subobject when
+/// present and decodable, otherwise samples its baked `LookupTable` (`[min_out, max_out, samples...]`).
+fn eval_raw_distribution_float(pkg: &Package, fields: &[PropEntry]) -> Option<f32> {
+    if let Some(dist_ref) = prop_object(fields, "Distribution").filter(|&r| r > 0)
+        && let Some(val) = read_distribution_float_export(pkg, dist_ref)
+    {
+        return Some(val);
+    }
+    let table = prop_float_array(fields, "LookupTable")?;
+    if table.len() < 2 {
+        return None;
+    }
+    let op = prop_byte(fields, "Op").unwrap_or(1);
+    let num_elem = usize::from(
+        prop_byte(fields, "LookupTableNumElements").unwrap_or(if op == 2 { 2 } else { 1 }),
+    )
+    .max(1);
+    let chunk = usize::from(prop_byte(fields, "LookupTableChunkSize").unwrap_or(num_elem as u8))
+        .max(1);
+    if table.len() < 2 + chunk {
+        let fallback = 0.5 * (table[0] + table[1]);
+        return fallback.is_finite().then_some(fallback);
+    }
+    let samples = &table[2..];
+    let steps = samples.len() / chunk;
+    if steps == 0 {
+        return None;
+    }
+    let eval_chunk = |c: &[f32]| -> f32 {
+        if chunk >= 2 {
+            0.5 * (c[0] + c[1])
+        } else {
+            c[0]
+        }
+    };
+    let mid_step = if steps <= 2 { 0 } else { steps / 2 };
+    let mut val = eval_chunk(&samples[mid_step * chunk..(mid_step + 1) * chunk]);
+    if val <= 0.0 && steps > 2 {
+        for s in 0..steps {
+            let candidate = eval_chunk(&samples[s * chunk..(s + 1) * chunk]);
+            if candidate.is_finite() && candidate > val {
+                val = candidate;
+            }
+        }
+    }
+    val.is_finite().then_some(val)
+}
+
+/// Evaluates a cooked UE3 `RawDistributionVector` struct: prefers its live `Distribution` subobject when
+/// present and decodable, otherwise samples its baked `LookupTable` (`[min_out, max_out, samples...]`).
+fn eval_raw_distribution_vec3(pkg: &Package, fields: &[PropEntry]) -> Option<[f32; 3]> {
+    if let Some(dist_ref) = prop_object(fields, "Distribution").filter(|&r| r > 0)
+        && let Some(val) = read_distribution_vec3_export(pkg, dist_ref)
+    {
+        return Some(val);
+    }
+    let table = prop_float_array(fields, "LookupTable")?;
+    if table.len() < 5 {
+        return None;
+    }
+    let op = prop_byte(fields, "Op").unwrap_or(1);
+    let num_elem = usize::from(
+        prop_byte(fields, "LookupTableNumElements").unwrap_or(if op == 2 { 2 } else { 1 }),
+    )
+    .max(1);
+    let default_chunk = if num_elem >= 2 { 6u8 } else { 3u8 };
+    let chunk = usize::from(prop_byte(fields, "LookupTableChunkSize").unwrap_or(default_chunk))
+        .max(3);
+    if table.len() < 2 + chunk {
+        return None;
+    }
+    let samples = &table[2..];
+    let steps = samples.len() / chunk;
+    if steps == 0 {
+        return None;
+    }
+    let eval_chunk = |c: &[f32]| -> [f32; 3] {
+        if chunk >= 6 {
+            [
+                0.5 * (c[0] + c[3]),
+                0.5 * (c[1] + c[4]),
+                0.5 * (c[2] + c[5]),
+            ]
+        } else {
+            [c[0], c[1], c[2]]
+        }
+    };
+    let mid_step = if steps <= 2 { 0 } else { steps / 2 };
+    let mut val = eval_chunk(&samples[mid_step * chunk..(mid_step + 1) * chunk]);
+    if val.iter().all(|&c| c <= 0.0) && steps > 2 {
+        let mut best_sum = 0.0f32;
+        for s in 0..steps {
+            let candidate = eval_chunk(&samples[s * chunk..(s + 1) * chunk]);
+            let sum = candidate[0].max(0.0) + candidate[1].max(0.0) + candidate[2].max(0.0);
+            if sum.is_finite() && sum > best_sum {
+                best_sum = sum;
+                val = candidate;
+            }
+        }
+    }
+    val.iter().all(|v| v.is_finite()).then_some(val)
+}
+
+/// Deterministically extracts [`CookedCascadeProfile`] records for all active `emitters` from the
+/// already-loaded level packages in `scene` (zero extra disk I/O, bounded linear export scans).
+fn extract_cooked_cascade_profiles(
+    defs: &DefStore,
+    scene: &Scene,
+    excluded_levels: &[String],
+    emitters: &[AmbientEmitter],
+) -> DetMap<String, CookedCascadeProfile> {
+    let mut needed: DetSet<String> = DetSet::new();
+    for em in emitters {
+        if !em.template.is_empty() {
+            needed.insert(em.template.to_ascii_lowercase());
+        }
+    }
+    if needed.is_empty() {
+        return DetMap::new();
+    }
+
+    let mut typer = SchemaTyper::new_empty();
+    let _ = typer.add_text("LookupTable=FloatProperty\n");
+
+    let mut profiles: DetMap<String, CookedCascadeProfile> = DetMap::new();
+
+    for level in &scene.levels {
+        if excluded_levels
+            .iter()
+            .any(|ex| ex.eq_ignore_ascii_case(&level.name))
+        {
+            continue;
+        }
+        let pkg = defs.packages().get(level.package);
+        let export_count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
+
+        // Pass 1: locate exports of class `ParticleSystem` matching any needed emitter template.
+        let mut ps_by_index: DetMap<i32, String> = DetMap::new();
+        for index in 1..=export_count {
+            let Ok(entry) = pkg.object(index) else {
+                continue;
+            };
+            if entry.class == 0 {
+                continue;
+            }
+            let Ok(cls_obj) = pkg.object(entry.class) else {
+                continue;
+            };
+            if !cls_obj.name.eq_ignore_ascii_case("ParticleSystem") {
+                continue;
+            }
+            let Ok(path) = pkg.path_of(index) else {
+                continue;
+            };
+            let key = path.to_ascii_lowercase();
+            if needed.contains(&key) {
+                ps_by_index.insert(index, key);
+            }
+        }
+        if ps_by_index.is_empty() {
+            continue;
+        }
+
+        // Pass 2: collect child Cascade modules under each matched `ParticleSystem` (bounded <= 4 outer hops).
+        let mut primary_by_tpl: DetMap<String, CookedCascadeProfile> = DetMap::new();
+        let mut fallback_col_by_tpl: DetMap<String, CookedCascadeProfile> = DetMap::new();
+
+        for index in 1..=export_count {
+            let Ok(entry) = pkg.object(index) else {
+                continue;
+            };
+            if entry.class == 0 || entry.outer <= 0 {
+                continue;
+            }
+            let Ok(cls_obj) = pkg.object(entry.class) else {
+                continue;
+            };
+            let cls_name = cls_obj.name.as_str();
+            let is_target_mod = cls_name.eq_ignore_ascii_case("ParticleModuleColor")
+                || cls_name.eq_ignore_ascii_case("ParticleModuleColorOverLife")
+                || cls_name.eq_ignore_ascii_case("ParticleModuleSize")
+                || cls_name.eq_ignore_ascii_case("ParticleModuleLifetime")
+                || cls_name.eq_ignore_ascii_case("ParticleModuleSpawn");
+            if !is_target_mod {
+                continue;
+            }
+
+            // Walk outer chain up to 4 hops to match the owning ParticleSystem export.
+            let mut cur_outer = entry.outer;
+            let mut matched_tpl: Option<&str> = None;
+            for _ in 0..4 {
+                if let Some(tpl) = ps_by_index.get(&cur_outer) {
+                    matched_tpl = Some(tpl.as_str());
+                    break;
+                }
+                match pkg.object(cur_outer) {
+                    Ok(parent) if parent.outer > 0 => cur_outer = parent.outer,
+                    _ => break,
+                }
+            }
+            let Some(tpl_key) = matched_tpl else {
+                continue;
+            };
+
+            let Ok(tagged) =
+                props::read_tagged(pkg, index, PropertyPrefix::Ordinary.bytes(), &typer)
+            else {
+                continue;
+            };
+
+            if cls_name.eq_ignore_ascii_case("ParticleModuleColor") {
+                let dst = primary_by_tpl.entry(tpl_key.to_owned()).or_default();
+                if dst.color_rgb.is_none()
+                    && let Some(fields) = prop_struct_fields(&tagged.entries, "StartColor")
+                    && let Some(rgb) = eval_raw_distribution_vec3(pkg, fields)
+                {
+                    dst.color_rgb = sanitize_cascade_color(rgb);
+                }
+                if dst.alpha.is_none()
+                    && let Some(fields) = prop_struct_fields(&tagged.entries, "StartAlpha")
+                    && let Some(a) = eval_raw_distribution_float(pkg, fields)
+                {
+                    dst.alpha = sanitize_cascade_alpha(a);
+                }
+            } else if cls_name.eq_ignore_ascii_case("ParticleModuleColorOverLife") {
+                let dst = fallback_col_by_tpl.entry(tpl_key.to_owned()).or_default();
+                if dst.color_rgb.is_none()
+                    && let Some(fields) = prop_struct_fields(&tagged.entries, "ColorOverLife")
+                    && let Some(rgb) = eval_raw_distribution_vec3(pkg, fields)
+                {
+                    dst.color_rgb = sanitize_cascade_color(rgb);
+                }
+                if dst.alpha.is_none()
+                    && let Some(fields) = prop_struct_fields(&tagged.entries, "AlphaOverLife")
+                    && let Some(a) = eval_raw_distribution_float(pkg, fields)
+                {
+                    dst.alpha = sanitize_cascade_alpha(a);
+                }
+            } else if cls_name.eq_ignore_ascii_case("ParticleModuleSize") {
+                let dst = primary_by_tpl.entry(tpl_key.to_owned()).or_default();
+                if dst.size_uu.is_none()
+                    && let Some(fields) = prop_struct_fields(&tagged.entries, "StartSize")
+                    && let Some(sz) = eval_raw_distribution_vec3(pkg, fields)
+                {
+                    dst.size_uu = sanitize_cascade_size_from_vec(sz);
+                }
+            } else if cls_name.eq_ignore_ascii_case("ParticleModuleLifetime") {
+                let dst = primary_by_tpl.entry(tpl_key.to_owned()).or_default();
+                if dst.lifetime_sec.is_none()
+                    && let Some(fields) = prop_struct_fields(&tagged.entries, "Lifetime")
+                    && let Some(lt) = eval_raw_distribution_float(pkg, fields)
+                {
+                    dst.lifetime_sec = sanitize_cascade_lifetime(lt);
+                }
+            } else if cls_name.eq_ignore_ascii_case("ParticleModuleSpawn") {
+                let dst = primary_by_tpl.entry(tpl_key.to_owned()).or_default();
+                if dst.spawn_rate.is_none()
+                    && let Some(fields) = prop_struct_fields(&tagged.entries, "Rate")
+                    && let Some(rate) = eval_raw_distribution_float(pkg, fields)
+                {
+                    dst.spawn_rate = sanitize_cascade_spawn_rate(rate);
+                }
+            }
+        }
+
+        // Merge per-package extractions (ParticleModuleColor takes precedence over ColorOverLife).
+        for tpl_key in ps_by_index.into_values() {
+            let mut merged = primary_by_tpl.remove(&tpl_key).unwrap_or_default();
+            if let Some(col) = fallback_col_by_tpl.remove(&tpl_key) {
+                merged.fill_from(&col);
+            }
+            if merged.has_any() {
+                profiles
+                    .entry(tpl_key)
+                    .and_modify(|existing| existing.fill_from(&merged))
+                    .or_insert(merged);
+            }
+        }
+    }
+
+    profiles
 }
 
 /// Reads a placed `WillowInteractiveObject` export and returns a [`AmbientEmitterKind::FireFlame`] emitter
@@ -1021,23 +1601,115 @@ fn push_ambient_quad(
     });
 }
 
-/// Emits soft rising volumetric steam wisps for a `SteamVent` emitter (**UNVERIFIED** host approximation).
+fn cascade_period(
+    profile: Option<&CookedCascadeProfile>,
+    default_period: f64,
+    min_period: f64,
+    max_period: f64,
+) -> f64 {
+    match profile.and_then(|p| p.lifetime_sec) {
+        Some(lt) if lt.is_finite() && lt > 0.0 => f64::from(lt).clamp(min_period, max_period),
+        _ => default_period,
+    }
+}
+
+fn cascade_particle_count(
+    profile: Option<&CookedCascadeProfile>,
+    default_count: usize,
+    min_count: usize,
+    max_count: usize,
+    period_sec: f64,
+) -> usize {
+    match profile.and_then(|p| p.spawn_rate) {
+        Some(rate) if rate.is_finite() && rate > 0.0 => {
+            let est = (f64::from(rate) * period_sec * 0.45).round();
+            if est.is_finite() && est > 0.0 {
+                (est as usize).clamp(min_count, max_count)
+            } else {
+                default_count
+            }
+        }
+        _ => default_count,
+    }
+}
+
+fn cascade_half_size(
+    profile: Option<&CookedCascadeProfile>,
+    default_half_size: f64,
+    min_size: f64,
+    max_size: f64,
+    scale: f64,
+    growth_factor: f64,
+) -> f32 {
+    match profile.and_then(|p| p.size_uu) {
+        Some(sz) if sz.is_finite() && sz > 0.0 => {
+            (f64::from(sz) * growth_factor * pow_f64(scale, 0.55)).clamp(min_size, max_size) as f32
+        }
+        _ => default_half_size as f32,
+    }
+}
+
+fn cascade_alpha(
+    profile: Option<&CookedCascadeProfile>,
+    default_alpha: f64,
+    max_alpha: f64,
+) -> f64 {
+    match profile.and_then(|p| p.alpha) {
+        Some(a) if a.is_finite() && a > 0.0 => {
+            (default_alpha * (0.35 + 0.85 * f64::from(a))).clamp(0.02, max_alpha)
+        }
+        _ => default_alpha,
+    }
+}
+
+fn cascade_color_rgb(
+    profile: Option<&CookedCascadeProfile>,
+    default_rgb: [f32; 3],
+    hdr_additive: bool,
+    max_channel: f32,
+) -> [f32; 3] {
+    let Some(cooked) = profile.and_then(|p| p.color_rgb) else {
+        return default_rgb;
+    };
+    let peak = cooked[0].max(cooked[1]).max(cooked[2]);
+    if !peak.is_finite() || peak <= 0.0 {
+        return default_rgb;
+    }
+    let scale = if peak > max_channel {
+        max_channel / peak
+    } else {
+        1.0
+    };
+    let capped = [cooked[0] * scale, cooked[1] * scale, cooked[2] * scale];
+    let weight = if hdr_additive { 0.75 } else { 0.70 };
+    let inv = 1.0 - weight;
+    [
+        (default_rgb[0] * inv + capped[0] * weight).clamp(CASCADE_COLOR_MIN, max_channel),
+        (default_rgb[1] * inv + capped[1] * weight).clamp(CASCADE_COLOR_MIN, max_channel),
+        (default_rgb[2] * inv + capped[2] * weight).clamp(CASCADE_COLOR_MIN, max_channel),
+    ]
+}
+
+/// Emits soft rising volumetric steam wisps for a `SteamVent` emitter (**UNVERIFIED** host approximation,
+/// modulated by extracted [`CookedCascadeProfile`] when present).
 fn emit_steam_vent(
     em: &AmbientEmitter,
+    profile: Option<&CookedCascadeProfile>,
     cam: [f64; 3],
     elapsed: f32,
     max_quads: usize,
     out: &mut Vec<AmbientQuad>,
 ) {
-    const PUFFS: usize = 6;
-    let count = PUFFS.min(max_quads);
     let scale = f64::from(em.scale);
-    let period = 3.6 + hash_unit(em.seed, 1) * 1.1;
+    let period = cascade_period(profile, 3.6 + hash_unit(em.seed, 1) * 1.1, 0.8, 10.0);
+    let puffs = cascade_particle_count(profile, 6, 3, 12, period);
+    let count = puffs.min(max_quads);
     let t_base = f64::from(elapsed) / period;
+    let base_alpha = cascade_alpha(profile, 0.20, 0.45);
 
     for i in 0..count {
         let salt = (i as u32).wrapping_mul(17);
-        let phase_off = (i as f64 / PUFFS as f64) + hash_unit(em.seed, salt + 2) * 0.14;
+        let phase_off = (i as f64 / puffs as f64) + hash_unit(em.seed, salt + 2) * 0.14;
         let cycle = t_base + phase_off;
         let u = cycle.rem_euclid(1.0);
         let epoch = cycle.floor() as i64 as u32;
@@ -1057,16 +1729,24 @@ fn emit_steam_vent(
         let near_fade = smoothstep_f64(70.0, 210.0, dist);
         let far_fade = 1.0 - smoothstep_f64(2100.0, LOCAL_EMITTER_MAX_DIST, dist);
         let life_fade = smoothstep_f64(0.0, 0.20, u) * (1.0 - smoothstep_f64(0.62, 1.0, u));
-        let alpha = (0.20 * life_fade * near_fade * far_fade) as f32;
+        let alpha = (base_alpha * life_fade * near_fade * far_fade) as f32;
         if alpha <= 0.004 {
             continue;
         }
-        let half_size = ((22.0 + 36.0 * u) * pow_f64(scale, 0.65)) as f32;
+        let half_size = cascade_half_size(
+            profile,
+            (22.0 + 36.0 * u) * pow_f64(scale, 0.65),
+            8.0,
+            120.0,
+            scale,
+            0.65 + 0.70 * u,
+        );
         let roll = ((hash_unit(p_seed, 7) - 0.5) * std::f64::consts::TAU
             + u * (hash_unit(p_seed, 8) - 0.5) * 1.4) as f32;
         // Cool warm-tinted pale steam (sub-1.0 linear so it never triggers HDR bloom).
         let shade = (0.56 + 0.08 * (1.0 - u)) as f32;
-        let color = [shade * 1.02, shade * 1.01, shade * 0.96, alpha];
+        let rgb = cascade_color_rgb(profile, [shade * 1.02, shade * 1.01, shade * 0.96], false, 0.95);
+        let color = [rgb[0], rgb[1], rgb[2], alpha];
         let shader_phase = (hash_unit(p_seed, 9) * 10.0 + u * 2.5) as f32;
         push_ambient_quad(
             out,
@@ -1082,23 +1762,26 @@ fn emit_steam_vent(
     }
 }
 
-/// Emits tall dark-warm billowing smoke puffs for a `ChimneySmoke` stack (**UNVERIFIED** host approximation).
+/// Emits tall dark-warm billowing smoke puffs for a `ChimneySmoke` stack (**UNVERIFIED** host approximation,
+/// modulated by extracted [`CookedCascadeProfile`] when present).
 fn emit_chimney_smoke(
     em: &AmbientEmitter,
+    profile: Option<&CookedCascadeProfile>,
     cam: [f64; 3],
     elapsed: f32,
     max_quads: usize,
     out: &mut Vec<AmbientQuad>,
 ) {
-    const PUFFS: usize = 7;
-    let count = PUFFS.min(max_quads);
     let scale = f64::from(em.scale);
-    let period = 6.2 + hash_unit(em.seed, 11) * 1.8;
+    let period = cascade_period(profile, 6.2 + hash_unit(em.seed, 11) * 1.8, 1.5, 12.0);
+    let puffs = cascade_particle_count(profile, 7, 4, 12, period);
+    let count = puffs.min(max_quads);
     let t_base = f64::from(elapsed) / period;
+    let base_alpha = cascade_alpha(profile, 0.26, 0.50);
 
     for i in 0..count {
         let salt = (i as u32).wrapping_mul(23);
-        let phase_off = (i as f64 / PUFFS as f64) + hash_unit(em.seed, salt + 12) * 0.12;
+        let phase_off = (i as f64 / puffs as f64) + hash_unit(em.seed, salt + 12) * 0.12;
         let cycle = t_base + phase_off;
         let u = cycle.rem_euclid(1.0);
         let epoch = cycle.floor() as i64 as u32;
@@ -1118,16 +1801,24 @@ fn emit_chimney_smoke(
         let near_fade = smoothstep_f64(100.0, 260.0, dist);
         let far_fade = 1.0 - smoothstep_f64(4800.0, SKYLINE_EMITTER_MAX_DIST, dist);
         let life_fade = smoothstep_f64(0.0, 0.16, u) * (1.0 - smoothstep_f64(0.58, 1.0, u));
-        let alpha = (0.26 * life_fade * near_fade * far_fade) as f32;
+        let alpha = (base_alpha * life_fade * near_fade * far_fade) as f32;
         if alpha <= 0.004 {
             continue;
         }
-        let half_size = ((42.0 + 92.0 * u) * pow_f64(scale, 0.55)) as f32;
+        let half_size = cascade_half_size(
+            profile,
+            (42.0 + 92.0 * u) * pow_f64(scale, 0.55),
+            16.0,
+            180.0,
+            scale,
+            0.60 + 0.85 * u,
+        );
         let roll = ((hash_unit(p_seed, 16) - 0.5) * std::f64::consts::TAU
             + u * (hash_unit(p_seed, 17) - 0.5) * 1.1) as f32;
         // Dusty industrial charcoal smoke warming slightly as it thins into sky light.
         let base = (0.18 + 0.12 * u) as f32;
-        let color = [base * 1.05, base * 0.98, base * 0.90, alpha];
+        let rgb = cascade_color_rgb(profile, [base * 1.05, base * 0.98, base * 0.90], false, 0.55);
+        let color = [rgb[0], rgb[1], rgb[2], alpha];
         let shader_phase = (hash_unit(p_seed, 18) * 12.0 + u * 2.0) as f32;
         push_ambient_quad(
             out,
@@ -1143,9 +1834,11 @@ fn emit_chimney_smoke(
     }
 }
 
-/// Emits intermittent HDR electrical spark showers for an `ElectricSpark` emitter (**UNVERIFIED** host approximation).
+/// Emits intermittent HDR electrical spark showers for an `ElectricSpark` emitter (**UNVERIFIED** host
+/// approximation, modulated by extracted [`CookedCascadeProfile`] when present).
 fn emit_electric_sparks(
     em: &AmbientEmitter,
+    profile: Option<&CookedCascadeProfile>,
     cam: [f64; 3],
     elapsed: f32,
     max_quads: usize,
@@ -1163,9 +1856,10 @@ fn emit_electric_sparks(
     let is_electric_cyan = em.template.to_ascii_lowercase().contains("electricfence")
         || em.template.to_ascii_lowercase().contains("beacon");
 
-    const SPARKS: usize = 5;
-    let count = SPARKS.min(max_quads);
+    let sparks = cascade_particle_count(profile, 5, 3, 10, 0.6);
+    let count = sparks.min(max_quads);
     let gravity = 380.0_f64;
+    let base_alpha = cascade_alpha(profile, 1.0, 1.0);
 
     for i in 0..count {
         let p_seed = em
@@ -1173,7 +1867,7 @@ fn emit_electric_sparks(
             .wrapping_add(burst_gen.wrapping_mul(0x9E37_79B9))
             .wrapping_add((i as u32).wrapping_mul(31));
         let delay = hash_unit(p_seed, 23) * 0.12;
-        let life = 0.24 + hash_unit(p_seed, 24) * 0.28;
+        let life = cascade_period(profile, 0.24 + hash_unit(p_seed, 24) * 0.28, 0.25, 1.10);
         let age = burst_t - delay;
         if age <= 0.0 || age >= life {
             continue;
@@ -1190,17 +1884,26 @@ fn emit_electric_sparks(
         ];
         let dist = sqrt_f64(dist_sq_3(pos, cam));
         let far_fade = 1.0 - smoothstep_f64(1800.0, LOCAL_EMITTER_MAX_DIST, dist);
-        let alpha = ((1.0 - u) * (1.0 - u * 0.35) * far_fade) as f32;
+        let alpha = (base_alpha * (1.0 - u) * (1.0 - u * 0.35) * far_fade) as f32;
         if alpha <= 0.01 {
             continue;
         }
-        let half_size = ((2.2 + hash_unit(p_seed, 28) * 1.8) * (1.0 - 0.45 * u)) as f32;
+        let half_size = cascade_half_size(
+            profile,
+            (2.2 + hash_unit(p_seed, 28) * 1.8) * (1.0 - 0.45 * u),
+            1.6,
+            14.0,
+            1.0,
+            1.0 - 0.45 * u,
+        );
         // HDR intensity (> 1.0) so bright electrical sparks naturally catch HDR bloom.
-        let color = if is_electric_cyan {
-            [0.85, 2.25, 3.40, alpha]
+        let default_rgb = if is_electric_cyan {
+            [0.85, 2.25, 3.40]
         } else {
-            [3.20, 1.95, 0.65, alpha]
+            [3.20, 1.95, 0.65]
         };
+        let rgb = cascade_color_rgb(profile, default_rgb, true, 4.0);
+        let color = [rgb[0], rgb[1], rgb[2], alpha];
         push_ambient_quad(
             out,
             pos,
@@ -1215,23 +1918,26 @@ fn emit_electric_sparks(
     }
 }
 
-/// Emits soft rising HDR cyan-blue projector/shield wisps for a `HologramBeam` emitter (**UNVERIFIED** host approximation).
+/// Emits soft rising HDR cyan-blue projector/shield wisps for a `HologramBeam` emitter (**UNVERIFIED** host
+/// approximation, modulated by extracted [`CookedCascadeProfile`] when present).
 fn emit_hologram_beam(
     em: &AmbientEmitter,
+    profile: Option<&CookedCascadeProfile>,
     cam: [f64; 3],
     elapsed: f32,
     max_quads: usize,
     out: &mut Vec<AmbientQuad>,
 ) {
-    const WISPS: usize = 6;
-    let count = WISPS.min(max_quads);
     let scale = f64::from(em.scale);
-    let period = 3.2;
+    let period = cascade_period(profile, 3.2, 0.8, 10.0);
+    let wisps = cascade_particle_count(profile, 6, 3, 12, period);
+    let count = wisps.min(max_quads);
     let t_base = f64::from(elapsed) / period;
+    let base_alpha = cascade_alpha(profile, 0.42, 0.75);
 
     for i in 0..count {
         let salt = (i as u32).wrapping_mul(37);
-        let phase_off = i as f64 / WISPS as f64;
+        let phase_off = i as f64 / wisps as f64;
         let cycle = t_base + phase_off;
         let u = cycle.rem_euclid(1.0);
         let p_seed = em.seed.wrapping_add(salt);
@@ -1249,13 +1955,21 @@ fn emit_hologram_beam(
         let near_fade = smoothstep_f64(60.0, 180.0, dist);
         let far_fade = 1.0 - smoothstep_f64(4800.0, SKYLINE_EMITTER_MAX_DIST, dist);
         let life_fade = smoothstep_f64(0.0, 0.22, u) * (1.0 - smoothstep_f64(0.70, 1.0, u));
-        let alpha = (0.42 * life_fade * near_fade * far_fade) as f32;
+        let alpha = (base_alpha * life_fade * near_fade * far_fade) as f32;
         if alpha <= 0.005 {
             continue;
         }
-        let half_size = ((18.0 + 14.0 * u) * pow_f64(scale, 0.6)) as f32;
+        let half_size = cascade_half_size(
+            profile,
+            (18.0 + 14.0 * u) * pow_f64(scale, 0.6),
+            6.0,
+            110.0,
+            scale,
+            0.75 + 0.50 * u,
+        );
         // Soft HDR cyan-teal projector glow that gently catches bloom.
-        let color = [0.45, 1.55, 2.35, alpha];
+        let rgb = cascade_color_rgb(profile, [0.45, 1.55, 2.35], true, 3.5);
+        let color = [rgb[0], rgb[1], rgb[2], alpha];
         push_ambient_quad(
             out,
             pos,
@@ -1270,24 +1984,27 @@ fn emit_hologram_beam(
     }
 }
 
-/// Emits gentle sunlit dust trickles/drifts for a placed `AmbientDust` emitter (**UNVERIFIED** host approximation).
+/// Emits gentle sunlit dust trickles/drifts for a placed `AmbientDust` emitter (**UNVERIFIED** host
+/// approximation, modulated by extracted [`CookedCascadeProfile`] when present).
 fn emit_ambient_dust_emitter(
     em: &AmbientEmitter,
+    profile: Option<&CookedCascadeProfile>,
     cam: [f64; 3],
     elapsed: f32,
     max_quads: usize,
     out: &mut Vec<AmbientQuad>,
 ) {
-    const MOTES: usize = 4;
-    let count = MOTES.min(max_quads);
     let scale = f64::from(em.scale);
     let falling = em.template.to_ascii_lowercase().contains("falling");
-    let period = 4.8 + hash_unit(em.seed, 41) * 1.4;
+    let period = cascade_period(profile, 4.8 + hash_unit(em.seed, 41) * 1.4, 0.6, 12.0);
+    let motes = cascade_particle_count(profile, 4, 2, 8, period);
+    let count = motes.min(max_quads);
     let t_base = f64::from(elapsed) / period;
+    let base_alpha = cascade_alpha(profile, 0.34, 0.65);
 
     for i in 0..count {
         let salt = (i as u32).wrapping_mul(43);
-        let phase_off = (i as f64 / MOTES as f64) + hash_unit(em.seed, salt + 42) * 0.15;
+        let phase_off = (i as f64 / motes as f64) + hash_unit(em.seed, salt + 42) * 0.15;
         let cycle = t_base + phase_off;
         let u = cycle.rem_euclid(1.0);
         let epoch = cycle.floor() as i64 as u32;
@@ -1311,12 +2028,20 @@ fn emit_ambient_dust_emitter(
         let near_fade = smoothstep_f64(90.0, 220.0, dist);
         let far_fade = 1.0 - smoothstep_f64(1900.0, LOCAL_EMITTER_MAX_DIST, dist);
         let life_fade = smoothstep_f64(0.0, 0.22, u) * (1.0 - smoothstep_f64(0.72, 1.0, u));
-        let alpha = (0.34 * life_fade * near_fade * far_fade) as f32;
+        let alpha = (base_alpha * life_fade * near_fade * far_fade) as f32;
         if alpha <= 0.005 {
             continue;
         }
-        let half_size = ((2.4 + hash_unit(p_seed, 46) * 2.2) * pow_f64(scale, 0.4)) as f32;
-        let color = [1.30, 1.02, 0.64, alpha];
+        let half_size = cascade_half_size(
+            profile,
+            (2.4 + hash_unit(p_seed, 46) * 2.2) * pow_f64(scale, 0.4),
+            1.5,
+            14.0,
+            scale,
+            0.80 + 0.40 * hash_unit(p_seed, 46),
+        );
+        let rgb = cascade_color_rgb(profile, [1.30, 1.02, 0.64], true, 2.8);
+        let color = [rgb[0], rgb[1], rgb[2], alpha];
         push_ambient_quad(
             out,
             pos,
@@ -1579,23 +2304,26 @@ fn emit_camera_snow_gusts(
     }
 }
 
-/// Emits a drifting local snowfall curtain around a placed `Snowfall` weather emitter (**UNVERIFIED** host approximation).
+/// Emits a drifting local snowfall curtain around a placed `Snowfall` weather emitter (**UNVERIFIED** host
+/// approximation, modulated by extracted [`CookedCascadeProfile`] when present).
 fn emit_snowfall_emitter(
     em: &AmbientEmitter,
+    profile: Option<&CookedCascadeProfile>,
     cam: [f64; 3],
     elapsed: f32,
     max_quads: usize,
     out: &mut Vec<AmbientQuad>,
 ) {
-    const FLAKES: usize = 10;
-    let count = FLAKES.min(max_quads);
     let scale = f64::from(em.scale);
-    let period = 5.2 + hash_unit(em.seed, 51) * 1.6;
+    let period = cascade_period(profile, 5.2 + hash_unit(em.seed, 51) * 1.6, 1.2, 12.0);
+    let flakes = cascade_particle_count(profile, 10, 4, 14, period);
+    let count = flakes.min(max_quads);
     let t_base = f64::from(elapsed) / period;
+    let base_alpha = cascade_alpha(profile, 0.68, 0.92);
 
     for i in 0..count {
         let salt = (i as u32).wrapping_mul(53);
-        let phase_off = (i as f64 / FLAKES as f64) + hash_unit(em.seed, salt + 52) * 0.12;
+        let phase_off = (i as f64 / flakes as f64) + hash_unit(em.seed, salt + 52) * 0.12;
         let cycle = t_base + phase_off;
         let u = cycle.rem_euclid(1.0);
         let epoch = cycle.floor() as i64 as u32;
@@ -1617,13 +2345,21 @@ fn emit_snowfall_emitter(
         let near_fade = smoothstep_f64(90.0, 200.0, dist);
         let far_fade = 1.0 - smoothstep_f64(4200.0, SKYLINE_EMITTER_MAX_DIST, dist);
         let life_fade = smoothstep_f64(0.0, 0.18, u) * (1.0 - smoothstep_f64(0.75, 1.0, u));
-        let alpha = (0.68 * life_fade * near_fade * far_fade) as f32;
+        let alpha = (base_alpha * life_fade * near_fade * far_fade) as f32;
         if alpha <= 0.005 {
             continue;
         }
-        let half_size = ((2.8 + hash_unit(p_seed, 58) * 3.4) * pow_f64(scale, 0.45)) as f32;
+        let half_size = cascade_half_size(
+            profile,
+            (2.8 + hash_unit(p_seed, 58) * 3.4) * pow_f64(scale, 0.45),
+            2.0,
+            18.0,
+            scale,
+            0.70 + 0.55 * hash_unit(p_seed, 58),
+        );
         let roll = (hash_unit(p_seed, 59) * std::f64::consts::TAU + u * 2.4) as f32;
-        let color = [0.86, 0.93, 1.02, alpha];
+        let rgb = cascade_color_rgb(profile, [0.86, 0.93, 1.02], false, 1.05);
+        let color = [rgb[0], rgb[1], rgb[2], alpha];
         push_ambient_quad(
             out,
             pos,
@@ -1638,23 +2374,26 @@ fn emit_snowfall_emitter(
     }
 }
 
-/// Emits sweeping wind-blown snow clouds around a placed `BlowingSnow` emitter (**UNVERIFIED** host approximation).
+/// Emits sweeping wind-blown snow clouds around a placed `BlowingSnow` emitter (**UNVERIFIED** host
+/// approximation, modulated by extracted [`CookedCascadeProfile`] when present).
 fn emit_blowing_snow_emitter(
     em: &AmbientEmitter,
+    profile: Option<&CookedCascadeProfile>,
     cam: [f64; 3],
     elapsed: f32,
     max_quads: usize,
     out: &mut Vec<AmbientQuad>,
 ) {
-    const GUSTS: usize = 6;
-    let count = GUSTS.min(max_quads);
     let scale = f64::from(em.scale);
-    let period = 4.4 + hash_unit(em.seed, 61) * 1.4;
+    let period = cascade_period(profile, 4.4 + hash_unit(em.seed, 61) * 1.4, 1.2, 12.0);
+    let gusts = cascade_particle_count(profile, 6, 3, 12, period);
+    let count = gusts.min(max_quads);
     let t_base = f64::from(elapsed) / period;
+    let base_alpha = cascade_alpha(profile, 0.24, 0.45);
 
     for i in 0..count {
         let salt = (i as u32).wrapping_mul(67);
-        let phase_off = (i as f64 / GUSTS as f64) + hash_unit(em.seed, salt + 62) * 0.14;
+        let phase_off = (i as f64 / gusts as f64) + hash_unit(em.seed, salt + 62) * 0.14;
         let cycle = t_base + phase_off;
         let u = cycle.rem_euclid(1.0);
         let epoch = cycle.floor() as i64 as u32;
@@ -1675,13 +2414,21 @@ fn emit_blowing_snow_emitter(
         let near_fade = smoothstep_f64(120.0, 280.0, dist);
         let far_fade = 1.0 - smoothstep_f64(4500.0, SKYLINE_EMITTER_MAX_DIST, dist);
         let life_fade = smoothstep_f64(0.0, 0.20, u) * (1.0 - smoothstep_f64(0.65, 1.0, u));
-        let alpha = (0.24 * life_fade * near_fade * far_fade) as f32;
+        let alpha = (base_alpha * life_fade * near_fade * far_fade) as f32;
         if alpha <= 0.004 {
             continue;
         }
-        let half_size = ((48.0 + 58.0 * u) * pow_f64(scale, 0.55)) as f32;
+        let half_size = cascade_half_size(
+            profile,
+            (48.0 + 58.0 * u) * pow_f64(scale, 0.55),
+            18.0,
+            150.0,
+            scale,
+            0.65 + 0.60 * u,
+        );
         let roll = ((hash_unit(p_seed, 68) - 0.5) * 0.28) as f32;
-        let color = [0.82, 0.90, 0.98, alpha];
+        let rgb = cascade_color_rgb(profile, [0.82, 0.90, 0.98], false, 1.05);
+        let color = [rgb[0], rgb[1], rgb[2], alpha];
         push_ambient_quad(
             out,
             pos,
@@ -1697,27 +2444,30 @@ fn emit_blowing_snow_emitter(
 }
 
 /// Emits warm glowing HDR flames, rising embers, and warm rising smoke wisps for a placed `FireFlame`
-/// furnace/wreckage/fire-barrel emitter (**UNVERIFIED** host approximation).
+/// furnace/wreckage/fire-barrel emitter (**UNVERIFIED** host approximation, modulated by extracted
+/// [`CookedCascadeProfile`] when present).
 fn emit_fire_flame_emitter(
     em: &AmbientEmitter,
+    profile: Option<&CookedCascadeProfile>,
     cam: [f64; 3],
     elapsed: f32,
     max_quads: usize,
     additive_out: &mut Vec<AmbientQuad>,
     alpha_out: &mut Vec<AmbientQuad>,
 ) {
-    const FLAMES: usize = 6;
     const EMBERS: usize = 3;
     const SMOKE_WISPS: usize = 3;
     let before_total = additive_out.len() + alpha_out.len();
-    let flame_count = FLAMES.min(max_quads);
     let scale = f64::from(em.scale);
-    let flame_period = 1.15 + hash_unit(em.seed, 71) * 0.45;
+    let flame_period = cascade_period(profile, 1.15 + hash_unit(em.seed, 71) * 0.45, 0.45, 4.5);
+    let flames = cascade_particle_count(profile, 6, 3, 10, flame_period);
+    let flame_count = flames.min(max_quads);
     let t_flame = f64::from(elapsed) / flame_period;
+    let base_alpha = cascade_alpha(profile, 0.72, 0.95);
 
     for i in 0..flame_count {
         let salt = (i as u32).wrapping_mul(73);
-        let phase_off = (i as f64 / FLAMES as f64) + hash_unit(em.seed, salt + 72) * 0.14;
+        let phase_off = (i as f64 / flames as f64) + hash_unit(em.seed, salt + 72) * 0.14;
         let cycle = t_flame + phase_off;
         let u = cycle.rem_euclid(1.0);
         let epoch = cycle.floor() as i64 as u32;
@@ -1737,19 +2487,27 @@ fn emit_fire_flame_emitter(
         let near_fade = smoothstep_f64(45.0, 130.0, dist);
         let far_fade = 1.0 - smoothstep_f64(4000.0, FIRE_EMITTER_MAX_DIST, dist);
         let life_fade = smoothstep_f64(0.0, 0.18, u) * (1.0 - smoothstep_f64(0.55, 1.0, u));
-        let alpha = (0.72 * life_fade * near_fade * far_fade) as f32;
+        let alpha = (base_alpha * life_fade * near_fade * far_fade) as f32;
         if alpha <= 0.005 {
             continue;
         }
-        let half_size = ((16.0 + 18.0 * (1.0 - u * 0.45)) * pow_f64(scale, 0.65)) as f32;
+        let half_size = cascade_half_size(
+            profile,
+            (16.0 + 18.0 * (1.0 - u * 0.45)) * pow_f64(scale, 0.65),
+            6.0,
+            96.0,
+            scale,
+            1.0 - u * 0.35,
+        );
         let roll = ((hash_unit(p_seed, 77) - 0.5) * 0.30) as f32;
         let heat = (1.0 - u) as f32;
-        let color = [
+        let default_rgb = [
             2.20 + 1.15 * heat,
             0.72 + 0.98 * heat,
             0.14 + 0.24 * heat * heat,
-            alpha,
         ];
+        let rgb = cascade_color_rgb(profile, default_rgb, true, 4.0);
+        let color = [rgb[0], rgb[1], rgb[2], alpha];
         push_ambient_quad(
             additive_out,
             pos,
@@ -1794,7 +2552,8 @@ fn emit_fire_flame_emitter(
             continue;
         }
         let half_size = ((1.8 + hash_unit(p_seed, 83) * 1.6) * (1.0 - 0.35 * u)) as f32;
-        let color = [3.10, 1.35, 0.28, alpha];
+        let ember_rgb = cascade_color_rgb(profile, [3.10, 1.35, 0.28], true, 4.0);
+        let color = [ember_rgb[0], ember_rgb[1], ember_rgb[2], alpha];
         push_ambient_quad(
             additive_out,
             pos,
@@ -1863,25 +2622,28 @@ fn emit_fire_flame_emitter(
 }
 
 /// Emits falling water/icicle-melt or oil droplets for a placed `Drip` emitter (`Part_OilDripContinuous`,
-/// `Part_IcicleMelt_OneOff`; **UNVERIFIED** host approximation).
+/// `Part_IcicleMelt_OneOff`; **UNVERIFIED** host approximation, modulated by extracted
+/// [`CookedCascadeProfile`] when present).
 fn emit_drip_emitter(
     em: &AmbientEmitter,
+    profile: Option<&CookedCascadeProfile>,
     cam: [f64; 3],
     elapsed: f32,
     max_quads: usize,
     out: &mut Vec<AmbientQuad>,
 ) {
-    const DROPS: usize = 4;
-    let count = DROPS.min(max_quads);
     let scale = f64::from(em.scale);
     let is_oil = em.template.to_ascii_lowercase().contains("oil");
-    let period = 1.65 + hash_unit(em.seed, 91) * 0.75;
+    let period = cascade_period(profile, 1.65 + hash_unit(em.seed, 91) * 0.75, 0.45, 6.0);
+    let drops = cascade_particle_count(profile, 4, 2, 8, period);
+    let count = drops.min(max_quads);
     let t_base = f64::from(elapsed) / period;
     let gravity = 320.0_f64;
+    let base_alpha = cascade_alpha(profile, 0.72, 0.95);
 
     for i in 0..count {
         let salt = (i as u32).wrapping_mul(97);
-        let phase_off = (i as f64 / DROPS as f64) + hash_unit(em.seed, salt + 92) * 0.18;
+        let phase_off = (i as f64 / drops as f64) + hash_unit(em.seed, salt + 92) * 0.18;
         let cycle = t_base + phase_off;
         let u = cycle.rem_euclid(1.0);
         let epoch = cycle.floor() as i64 as u32;
@@ -1901,16 +2663,25 @@ fn emit_drip_emitter(
         let near_fade = smoothstep_f64(45.0, 120.0, dist);
         let far_fade = 1.0 - smoothstep_f64(1800.0, LOCAL_EMITTER_MAX_DIST, dist);
         let life_fade = smoothstep_f64(0.0, 0.10, u) * (1.0 - smoothstep_f64(0.82, 1.0, u));
-        let alpha = (0.72 * life_fade * near_fade * far_fade) as f32;
+        let alpha = (base_alpha * life_fade * near_fade * far_fade) as f32;
         if alpha <= 0.005 {
             continue;
         }
-        let half_size = ((2.4 + hash_unit(p_seed, 95) * 1.4) * pow_f64(scale, 0.45)) as f32;
-        let color = if is_oil {
-            [0.14, 0.11, 0.08, alpha]
+        let half_size = cascade_half_size(
+            profile,
+            (2.4 + hash_unit(p_seed, 95) * 1.4) * pow_f64(scale, 0.45),
+            1.8,
+            12.0,
+            scale,
+            0.85 + 0.30 * hash_unit(p_seed, 95),
+        );
+        let default_rgb = if is_oil {
+            [0.14, 0.11, 0.08]
         } else {
-            [0.72, 0.88, 0.98, alpha]
+            [0.72, 0.88, 0.98]
         };
+        let rgb = cascade_color_rgb(profile, default_rgb, false, 1.05);
+        let color = [rgb[0], rgb[1], rgb[2], alpha];
         push_ambient_quad(
             out,
             pos,
@@ -2510,6 +3281,395 @@ mod tests {
         assert_eq!(em.kind, AmbientEmitterKind::FireFlame);
         assert_eq!(em.location, [500.0, 200.0, 100.0 + FIRE_BARREL_Z_OFFSET]);
         assert!(em.template.contains("IO_FireBarrel"), "{}", em.template);
+    }
+
+    #[test]
+    fn extracts_cooked_cascade_modules_from_synthetic_upk_clamps_and_falls_back() {
+        use ow_assets::scene::SceneLevel;
+        use ow_package::testkit::{PackageBuilder, container};
+
+        fn vec3_bytes(x: f32, y: f32, z: f32) -> [u8; 12] {
+            let mut out = [0u8; 12];
+            out[0..4].copy_from_slice(&x.to_le_bytes());
+            out[4..8].copy_from_slice(&y.to_le_bytes());
+            out[8..12].copy_from_slice(&z.to_le_bytes());
+            out
+        }
+
+        fn float_array_bytes(vals: &[f32]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(vals.len() * 4);
+            for &v in vals {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out
+        }
+
+        let mut b = PackageBuilder::new_empty();
+        b.names(["None"]);
+        let pkg_engine = b.add_import("Core", "Package", 0, "Engine");
+        let pkg_fx = b.add_import("Core", "Package", 0, "SynthFX");
+        let cls_world = b.add_import("Core", "Class", pkg_engine, "World");
+        let cls_level = b.add_import("Core", "Class", pkg_engine, "Level");
+        let cls_emitter = b.add_import("Core", "Class", pkg_engine, "Emitter");
+        let cls_psc = b.add_import("Core", "Class", pkg_engine, "ParticleSystemComponent");
+        let cls_ps = b.add_import("Core", "Class", pkg_engine, "ParticleSystem");
+        let cls_mod_color = b.add_import("Core", "Class", pkg_engine, "ParticleModuleColor");
+        let cls_mod_col = b.add_import("Core", "Class", pkg_engine, "ParticleModuleColorOverLife");
+        let cls_mod_size = b.add_import("Core", "Class", pkg_engine, "ParticleModuleSize");
+        let cls_mod_life = b.add_import("Core", "Class", pkg_engine, "ParticleModuleLifetime");
+        let cls_mod_spawn = b.add_import("Core", "Class", pkg_engine, "ParticleModuleSpawn");
+        let cls_dvc = b.add_import("Core", "Class", pkg_engine, "DistributionVectorConstant");
+        let cls_dvu = b.add_import("Core", "Class", pkg_engine, "DistributionVectorUniform");
+        let cls_dfc = b.add_import("Core", "Class", pkg_engine, "DistributionFloatConstant");
+        let cls_dfu = b.add_import("Core", "Class", pkg_engine, "DistributionFloatUniform");
+        let missing_smoke_tpl = b.add_import("Engine", "ParticleSystem", pkg_fx, "Part_SmokeStack");
+
+        let world = b.add_export(cls_world, "TheWorld", vec![0u8; 8]);
+        let pers = b.add_export(cls_level, "PersistentLevel", vec![0u8; 8]);
+        b.set_outer(pers, world);
+
+        // --- ParticleSystem 1: Distribution* subobjects (Part_SewerSteam) ---
+        let ps_steam = b.add_export(cls_ps, "Part_SewerSteam", vec![0u8; 8]);
+
+        // DistributionVectorConstant: Constant = [0.20, 0.85, 0.95] (Component 8-byte prefix)
+        let mut d_color_pay = vec![0u8; PropertyPrefix::Component.bytes()];
+        d_color_pay.extend(b.struct_tag("Constant", "Vector", &vec3_bytes(0.20, 0.85, 0.95)));
+        d_color_pay.extend(b.none());
+        let d_color = b.add_export(cls_dvc, "DistributionVectorConstant_0", d_color_pay);
+
+        // DistributionFloatUniform: Min = 0.30, Max = 0.70 -> avg 0.50
+        let mut d_alpha_pay = vec![0u8; PropertyPrefix::Component.bytes()];
+        d_alpha_pay.extend(b.float_tag("Min", 0.30));
+        d_alpha_pay.extend(b.float_tag("Max", 0.70));
+        d_alpha_pay.extend(b.none());
+        let d_alpha = b.add_export(cls_dfu, "DistributionFloatUniform_0", d_alpha_pay);
+
+        let mut sc_fields = Vec::new();
+        sc_fields.extend(b.object_tag("Distribution", d_color));
+        sc_fields.extend(b.none());
+        let mut sa_fields = Vec::new();
+        sa_fields.extend(b.object_tag("Distribution", d_alpha));
+        sa_fields.extend(b.none());
+        let mut mod_color_pay = vec![0u8; PropertyPrefix::Ordinary.bytes()];
+        mod_color_pay.extend(b.struct_tag("StartColor", "RawDistributionVector", &sc_fields));
+        mod_color_pay.extend(b.struct_tag("StartAlpha", "RawDistributionFloat", &sa_fields));
+        mod_color_pay.extend(b.none());
+        let mod_color = b.add_export(cls_mod_color, "ParticleModuleColor_0", mod_color_pay);
+        b.set_outer(mod_color, ps_steam);
+        b.set_outer(d_color, mod_color);
+        b.set_outer(d_alpha, mod_color);
+
+        // DistributionVectorUniform for StartSize: Min=[20,20,20], Max=[60,60,60] -> full=40 -> half=20 uu
+        let mut d_size_pay = vec![0u8; PropertyPrefix::Component.bytes()];
+        d_size_pay.extend(b.struct_tag("Min", "Vector", &vec3_bytes(20.0, 20.0, 20.0)));
+        d_size_pay.extend(b.struct_tag("Max", "Vector", &vec3_bytes(60.0, 60.0, 60.0)));
+        d_size_pay.extend(b.none());
+        let d_size = b.add_export(cls_dvu, "DistributionVectorUniform_0", d_size_pay);
+        let mut ss_fields = Vec::new();
+        ss_fields.extend(b.object_tag("Distribution", d_size));
+        ss_fields.extend(b.none());
+        let mut mod_size_pay = vec![0u8; PropertyPrefix::Ordinary.bytes()];
+        mod_size_pay.extend(b.struct_tag("StartSize", "RawDistributionVector", &ss_fields));
+        mod_size_pay.extend(b.none());
+        let mod_size = b.add_export(cls_mod_size, "ParticleModuleSize_0", mod_size_pay);
+        b.set_outer(mod_size, ps_steam);
+        b.set_outer(d_size, mod_size);
+
+        // DistributionFloatConstant for Lifetime: Constant = 5.0
+        let mut d_life_pay = vec![0u8; PropertyPrefix::Component.bytes()];
+        d_life_pay.extend(b.float_tag("Constant", 5.0));
+        d_life_pay.extend(b.none());
+        let d_life = b.add_export(cls_dfc, "DistributionFloatConstant_0", d_life_pay);
+        let mut lt_fields = Vec::new();
+        lt_fields.extend(b.object_tag("Distribution", d_life));
+        lt_fields.extend(b.none());
+        let mut mod_life_pay = vec![0u8; PropertyPrefix::Ordinary.bytes()];
+        mod_life_pay.extend(b.struct_tag("Lifetime", "RawDistributionFloat", &lt_fields));
+        mod_life_pay.extend(b.none());
+        let mod_life = b.add_export(cls_mod_life, "ParticleModuleLifetime_0", mod_life_pay);
+        b.set_outer(mod_life, ps_steam);
+        b.set_outer(d_life, mod_life);
+
+        // DistributionFloatUniform for Spawn Rate: Min = 4.0, Max = 12.0 -> avg 8.0
+        let mut d_rate_pay = vec![0u8; PropertyPrefix::Component.bytes()];
+        d_rate_pay.extend(b.float_tag("Min", 4.0));
+        d_rate_pay.extend(b.float_tag("Max", 12.0));
+        d_rate_pay.extend(b.none());
+        let d_rate = b.add_export(cls_dfu, "DistributionFloatUniform_1", d_rate_pay);
+        let mut rt_fields = Vec::new();
+        rt_fields.extend(b.object_tag("Distribution", d_rate));
+        rt_fields.extend(b.none());
+        let mut mod_spawn_pay = vec![0u8; PropertyPrefix::Ordinary.bytes()];
+        mod_spawn_pay.extend(b.struct_tag("Rate", "RawDistributionFloat", &rt_fields));
+        mod_spawn_pay.extend(b.none());
+        let mod_spawn = b.add_export(cls_mod_spawn, "ParticleModuleSpawn_0", mod_spawn_pay);
+        b.set_outer(mod_spawn, ps_steam);
+        b.set_outer(d_rate, mod_spawn);
+
+        // --- ParticleSystem 2: Baked LookupTable arrays + clamping extremes (Part_Fire_Medium) ---
+        let ps_fire = b.add_export(cls_ps, "Part_Fire_Medium", vec![0u8; 8]);
+
+        // ColorOverLife LookupTable: extreme [12.0, 2.5, 0.01] -> clamped [4.0, 2.5, 0.05]; AlphaOverLife curve peak 5.0 -> 1.0
+        let mut col_fields = Vec::new();
+        col_fields.extend(b.object_tag("Distribution", 0));
+        col_fields.extend(b.array_tag(
+            "LookupTable",
+            8,
+            &float_array_bytes(&[0.01, 12.0, 12.0, 2.5, 0.01, 12.0, 2.5, 0.01]),
+        ));
+        col_fields.extend(b.none());
+        let mut aol_fields = Vec::new();
+        aol_fields.extend(b.object_tag("Distribution", 0));
+        aol_fields.extend(b.array_tag(
+            "LookupTable",
+            7,
+            &float_array_bytes(&[0.0, 5.0, 0.0, 2.5, 5.0, 2.5, 0.0]),
+        ));
+        aol_fields.extend(b.none());
+        let mut mod_col_pay = vec![0u8; PropertyPrefix::Ordinary.bytes()];
+        mod_col_pay.extend(b.struct_tag("ColorOverLife", "RawDistributionVector", &col_fields));
+        mod_col_pay.extend(b.struct_tag("AlphaOverLife", "RawDistributionFloat", &aol_fields));
+        mod_col_pay.extend(b.none());
+        let mod_col = b.add_export(cls_mod_col, "ParticleModuleColorOverLife_0", mod_col_pay);
+        b.set_outer(mod_col, ps_fire);
+
+        // StartSize LookupTable (Op=2, NumElements=2, ChunkSize=6): avg [700, 700, 700] -> half=350 -> clamped 240.0
+        let mut fsize_fields = Vec::new();
+        fsize_fields.extend(b.object_tag("Distribution", 0));
+        fsize_fields.extend(b.byte_tag("Op", 2));
+        fsize_fields.extend(b.byte_tag("LookupTableNumElements", 2));
+        fsize_fields.extend(b.byte_tag("LookupTableChunkSize", 6));
+        fsize_fields.extend(b.array_tag(
+            "LookupTable",
+            14,
+            &float_array_bytes(&[
+                500.0, 900.0, 500.0, 500.0, 500.0, 900.0, 900.0, 900.0, 500.0, 500.0, 500.0, 900.0,
+                900.0, 900.0,
+            ]),
+        ));
+        fsize_fields.extend(b.none());
+        let mut mod_fsize_pay = vec![0u8; PropertyPrefix::Ordinary.bytes()];
+        mod_fsize_pay.extend(b.struct_tag("StartSize", "RawDistributionVector", &fsize_fields));
+        mod_fsize_pay.extend(b.none());
+        let mod_fsize = b.add_export(cls_mod_size, "ParticleModuleSize_1", mod_fsize_pay);
+        b.set_outer(mod_fsize, ps_fire);
+
+        // Lifetime LookupTable: 0.05 -> clamped to 0.25
+        let mut flife_fields = Vec::new();
+        flife_fields.extend(b.object_tag("Distribution", 0));
+        flife_fields.extend(b.array_tag("LookupTable", 4, &float_array_bytes(&[0.05, 0.05, 0.05, 0.05])));
+        flife_fields.extend(b.none());
+        let mut mod_flife_pay = vec![0u8; PropertyPrefix::Ordinary.bytes()];
+        mod_flife_pay.extend(b.struct_tag("Lifetime", "RawDistributionFloat", &flife_fields));
+        mod_flife_pay.extend(b.none());
+        let mod_flife = b.add_export(cls_mod_life, "ParticleModuleLifetime_1", mod_flife_pay);
+        b.set_outer(mod_flife, ps_fire);
+
+        // Spawn Rate LookupTable: 120.0 -> clamped to 60.0
+        let mut frate_fields = Vec::new();
+        frate_fields.extend(b.object_tag("Distribution", 0));
+        frate_fields.extend(b.array_tag("LookupTable", 4, &float_array_bytes(&[120.0, 120.0, 120.0, 120.0])));
+        frate_fields.extend(b.none());
+        let mut mod_fspawn_pay = vec![0u8; PropertyPrefix::Ordinary.bytes()];
+        mod_fspawn_pay.extend(b.struct_tag("Rate", "RawDistributionFloat", &frate_fields));
+        mod_fspawn_pay.extend(b.none());
+        let mod_fspawn = b.add_export(cls_mod_spawn, "ParticleModuleSpawn_1", mod_fspawn_pay);
+        b.set_outer(mod_fspawn, ps_fire);
+
+        // Helper to place an Engine.Emitter + ParticleSystemComponent referencing `tpl_ref`.
+        let mut place_emitter = |name: &str, comp_name: &str, loc: [f32; 3], tpl_ref: i32| {
+            let mut comp_pay = vec![0u8; PropertyPrefix::Component.bytes()];
+            comp_pay.extend(b.object_tag("Template", tpl_ref));
+            comp_pay.extend(b.none());
+            let comp = b.add_export(cls_psc, comp_name, comp_pay);
+
+            let mut em_pay = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+            em_pay.extend(b.struct_tag("Location", "Vector", &vec3_bytes(loc[0], loc[1], loc[2])));
+            em_pay.extend(b.object_tag("ParticleSystemComponent", comp));
+            em_pay.extend(b.none());
+            let em = b.add_export(cls_emitter, name, em_pay);
+            b.set_outer(em, pers);
+            b.set_outer(comp, em);
+        };
+
+        place_emitter("Emitter_0", "ParticleSystemComponent_0", [260.0, 0.0, 20.0], ps_steam);
+        place_emitter("Emitter_1", "ParticleSystemComponent_1", [320.0, 40.0, 20.0], ps_fire);
+        place_emitter(
+            "Emitter_2",
+            "ParticleSystemComponent_2",
+            [380.0, -30.0, 20.0],
+            missing_smoke_tpl,
+        );
+
+        let pkg_bytes = container(&b.build(), 0x20000);
+        let dir = std::env::temp_dir().join(format!("ow_cascade_extract_{}", std::process::id()));
+        let files: Vec<(&str, &[u8])> = vec![("SynthCascade_P.upk", &pkg_bytes)];
+        let mut defs = DefStore::from_synthetic(
+            &dir,
+            &files,
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .expect("synthetic DefStore");
+        let pkg_id = defs
+            .code_mut()
+            .1
+            .load(&PackageName::parse("SynthCascade_P").unwrap())
+            .unwrap();
+        let mut scene = Scene::empty("SynthCascade_P", SceneAssets::new(&dir));
+        scene.levels.push(SceneLevel {
+            name: "SynthCascade_P".into(),
+            package: pkg_id,
+        });
+
+        let mut state = AmbientVfxState::from_scene(&defs, &scene);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(state.emitters().len(), 3);
+        assert_eq!(state.cooked_cascade_matched_count(), 2);
+        assert!(
+            state.summary().contains("2 cooked cascade"),
+            "summary should report matched cooked cascade count: {}",
+            state.summary()
+        );
+
+        // Verify Part_SewerSteam extracted exact values from Distribution* subobjects.
+        let p_steam = state
+            .cascade_profile("Part_SewerSteam")
+            .expect("Part_SewerSteam profile extracted");
+        assert_eq!(p_steam.color_rgb, Some([0.20, 0.85, 0.95]));
+        assert_eq!(p_steam.alpha, Some(0.50));
+        assert_eq!(p_steam.size_uu, Some(20.0));
+        assert_eq!(p_steam.lifetime_sec, Some(5.0));
+        assert_eq!(p_steam.spawn_rate, Some(8.0));
+
+        // Verify Part_Fire_Medium extracted and clamped LookupTable values safely.
+        let p_fire = state
+            .cascade_profile("Part_Fire_Medium")
+            .expect("Part_Fire_Medium profile extracted");
+        assert_eq!(p_fire.color_rgb, Some([4.0, 2.5, 0.05]));
+        assert_eq!(p_fire.alpha, Some(1.0));
+        assert_eq!(p_fire.size_uu, Some(240.0));
+        assert_eq!(p_fire.lifetime_sec, Some(0.25));
+        assert_eq!(p_fire.spawn_rate, Some(60.0));
+
+        // Verify missing ParticleSystem falls back gracefully to None.
+        assert!(state.cascade_profile("SynthFX.Part_SmokeStack").is_none());
+
+        // Verify quad emission stays finite, bounded, and visibly modulated by cooked profiles.
+        state.step(0.35);
+        let (alpha_cooked, add_cooked) = state.collect_quads([0.0, 0.0, 60.0]);
+        assert!(!alpha_cooked.is_empty());
+        assert!(!add_cooked.is_empty());
+        assert!(alpha_cooked.len() + add_cooked.len() <= MAX_AMBIENT_QUADS);
+        for q in alpha_cooked.iter().chain(add_cooked.iter()) {
+            assert!(q.position.iter().all(|v| v.is_finite()));
+            assert!(q.color.iter().all(|v| v.is_finite()));
+            assert!(q.half_size.is_finite() && q.half_size > 0.0);
+        }
+
+        // Compare identical emitter with vs without CookedCascadeProfile: tint and size must differ cleanly.
+        let em = synthetic_emitter(
+            "Emitter_ColorCheck",
+            "SynthFX.Part_Fire_Medium",
+            [280.0, 0.0, 40.0],
+            AmbientEmitterKind::FireFlame,
+        );
+        let mut base_state = AmbientVfxState::from_emitters(vec![em.clone()], false);
+        let mut cooked_state = AmbientVfxState::from_emitters(vec![em], false).with_cascade_profile(
+            "SynthFX.Part_Fire_Medium",
+            CookedCascadeProfile {
+                color_rgb: Some([0.15, 0.80, 3.60]),
+                alpha: Some(0.90),
+                size_uu: Some(64.0),
+                lifetime_sec: Some(2.4),
+                spawn_rate: Some(10.0),
+            },
+        );
+        base_state.step(0.40);
+        cooked_state.step(0.40);
+        let (_, base_add) = base_state.collect_quads([0.0, 0.0, 60.0]);
+        let (_, cooked_add) = cooked_state.collect_quads([0.0, 0.0, 60.0]);
+        let base_flame = base_add
+            .iter()
+            .find(|q| q.shape == AmbientQuadShape::FlameWisp)
+            .expect("base flame");
+        let cooked_flame = cooked_add
+            .iter()
+            .find(|q| q.shape == AmbientQuadShape::FlameWisp)
+            .expect("cooked flame");
+        assert!(
+            cooked_flame.color[2] > base_flame.color[2] * 3.0,
+            "blue cooked StartColor must shift FlameWisp blue channel: base={:?} cooked={:?}",
+            base_flame.color,
+            cooked_flame.color
+        );
+        assert!(
+            cooked_flame.half_size > base_flame.half_size,
+            "larger cooked StartSize must enlarge FlameWisp half_size: base={} cooked={}",
+            base_flame.half_size,
+            cooked_flame.half_size
+        );
+    }
+
+    #[test]
+    #[ignore = "reads installed Glacial_P and Sanctuary_P packages to report cooked Cascade extraction counts"]
+    fn real_install_glacial_and_sanctuary_cooked_cascade_counts() {
+        let root = std::env::var_os("OW_BL2_ROOT")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2")
+            });
+        let install = crate::find_install(Path::new(&root)).expect("BL2 install");
+        for map_name in ["Glacial_P", "Sanctuary_P"] {
+            let mut defs = DefStore::open(
+                install.cooked.clone(),
+                IdentityPolicy::FirstInScanOrder,
+                ParityMode::Off,
+            )
+            .expect("DefStore");
+            let mut space = ObjectSpace::new();
+            let assets = SceneAssets::new(install.cooked.clone());
+            let map = PackageName::parse(map_name).unwrap();
+            let scene = Scene::load(&mut defs, &mut space, &assets, &map).expect(map_name);
+            let excluded = crate::movement::sanctuary::landed_excluded_levels(map_name);
+            let state = AmbientVfxState::from_scene_excluding(&defs, &scene, &excluded);
+
+            let mut with_color = 0usize;
+            let mut with_alpha = 0usize;
+            let mut with_size = 0usize;
+            let mut with_life = 0usize;
+            let mut with_rate = 0usize;
+            for em in state.emitters() {
+                if let Some(p) = state.emitter_cascade_profile(em) {
+                    if p.color_rgb.is_some() {
+                        with_color += 1;
+                    }
+                    if p.alpha.is_some() {
+                        with_alpha += 1;
+                    }
+                    if p.size_uu.is_some() {
+                        with_size += 1;
+                    }
+                    if p.lifetime_sec.is_some() {
+                        with_life += 1;
+                    }
+                    if p.spawn_rate.is_some() {
+                        with_rate += 1;
+                    }
+                }
+            }
+            println!(
+                "[{map_name}] {} (matched={}/{}: color={with_color}, alpha={with_alpha}, size={with_size}, life={with_life}, rate={with_rate})",
+                state.summary(),
+                state.cooked_cascade_matched_count(),
+                state.emitters().len(),
+            );
+            assert!(
+                state.cooked_cascade_matched_count() > 0,
+                "{map_name} must match real cooked Cascade modules"
+            );
+        }
     }
 
     #[test]
