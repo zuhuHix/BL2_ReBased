@@ -1849,14 +1849,17 @@ fn installed_all_base_and_dlc_balances_roll_and_extract_parts() {
 
 #[test]
 fn bl2_player_max_health_for_level_matches_campaign_progression_and_clamps() {
-    assert_eq!(bl2_player_max_health_for_level(0), 80.0);
-    assert_eq!(bl2_player_max_health_for_level(1), 80.0);
-    assert_eq!(bl2_player_max_health_for_level(3), 102.0);
-    assert_eq!(bl2_player_max_health_for_level(6), 147.0);
-    assert_eq!(bl2_player_max_health_for_level(8), 188.0);
+    // Live-confirmed base formula `HealthPool.MaxValueBaseValue = 80 * 1.13^L`
+    // (`docs/verification/REALGAME_GROUND_TRUTH.md`), rounded to integer HUD HP.
+    assert_eq!(bl2_player_max_health_for_level(0), 90.0);
+    assert_eq!(bl2_player_max_health_for_level(1), 90.0);
+    assert_eq!(bl2_player_max_health_for_level(2), 102.0);
+    assert_eq!(bl2_player_max_health_for_level(3), 115.0);
+    assert_eq!(bl2_player_max_health_for_level(6), 167.0);
+    assert_eq!(bl2_player_max_health_for_level(8), 213.0);
 
     let lv80 = bl2_player_max_health_for_level(80);
-    assert!(lv80.is_finite() && lv80 > 188.0);
+    assert!(lv80.is_finite() && lv80 > 213.0);
     assert_eq!(bl2_player_max_health_for_level(999), lv80);
 
     let mut prev = 0.0f32;
@@ -1871,8 +1874,9 @@ fn bl2_player_max_health_for_level_matches_campaign_progression_and_clamps() {
 fn campaign_start_profile_for_map_covers_glacial_southern_shelf_ice_and_sanctuary() {
     let glacial = CampaignStartProfile::for_map("Glacial_P");
     assert_eq!(glacial.level, 1);
-    assert_eq!(glacial.max_health, 80.0);
+    assert_eq!(glacial.max_health, 90.0);
     assert_eq!(glacial.unlocked_weapon_slots, 2);
+    assert!(glacial.starts_unarmed, "Glacial_P must start unarmed until Ep1_WeaponLocker");
     assert_eq!(glacial.starter_weapon_balances, vec![BL2_STARTER_PISTOL_BALANCE]);
     assert!(glacial.extra_common_families.is_empty());
     assert!(glacial.prefer_common_rarity);
@@ -1896,8 +1900,9 @@ fn campaign_start_profile_for_map_covers_glacial_southern_shelf_ice_and_sanctuar
 
     let shelf = CampaignStartProfile::for_map("SouthernShelf_P");
     assert_eq!(shelf.level, 3);
-    assert_eq!(shelf.max_health, 102.0);
+    assert_eq!(shelf.max_health, 115.0);
     assert_eq!(shelf.unlocked_weapon_slots, 2);
+    assert!(!shelf.starts_unarmed, "SouthernShelf_P must start armed");
     assert_eq!(shelf.starter_weapon_balances, vec![BL2_STARTER_PISTOL_BALANCE]);
     assert_eq!(shelf.extra_common_families, vec![WeaponFamily::Smg]);
     assert!(shelf.prefer_common_rarity);
@@ -1914,8 +1919,9 @@ fn campaign_start_profile_for_map_covers_glacial_southern_shelf_ice_and_sanctuar
 
     let ice = CampaignStartProfile::for_map("Ice_P");
     assert_eq!(ice.level, 6);
-    assert_eq!(ice.max_health, 147.0);
+    assert_eq!(ice.max_health, 167.0);
     assert_eq!(ice.unlocked_weapon_slots, 3);
+    assert!(!ice.starts_unarmed, "Ice_P must start armed");
     assert!(ice.starter_weapon_balances.is_empty());
     assert_eq!(
         ice.extra_common_families,
@@ -1935,8 +1941,9 @@ fn campaign_start_profile_for_map_covers_glacial_southern_shelf_ice_and_sanctuar
 
     let sanctuary = CampaignStartProfile::for_map("Sanctuary_P");
     assert_eq!(sanctuary.level, DEFAULT_LOADOUT_LEVEL);
-    assert_eq!(sanctuary.max_health, 188.0);
+    assert_eq!(sanctuary.max_health, 213.0);
     assert_eq!(sanctuary.unlocked_weapon_slots, MAX_LOADOUT_SLOTS);
+    assert!(!sanctuary.starts_unarmed, "Sanctuary_P must start armed");
     assert!(sanctuary.starter_weapon_balances.is_empty());
     assert_eq!(sanctuary.extra_common_families, STARTER_FAMILIES.to_vec());
     assert!(!sanctuary.prefer_common_rarity);
@@ -2164,13 +2171,23 @@ fn roll_campaign_loadout_and_starter_pistol_on_synthetic_startup_package() {
         .expect("session starter roll");
     assert_eq!(via_session, standalone);
 
-    // 2. Glacial_P rolls ONLY slot 0 (Level 1 Pistol_Dahl_Starter).
+    // 2. Glacial_P starts unarmed until Ep1_WeaponLocker pickup, while `roll_starter_pistol_slot`
+    //    pre-rolls the real cooked Level 1 Common Pistol_Dahl_Starter for zero-hitch cabinet looting.
     let glacial_profile = CampaignStartProfile::for_map("Glacial_P");
-    let (glacial_lo, _notes) = session.roll_campaign_loadout_with_report(&glacial_profile, DEFAULT_LOADOUT_SEED, None);
-    assert_eq!(glacial_lo.len(), 1, "Glacial_P must start with only 1 weapon slot filled");
-    assert_eq!(glacial_lo.slots[0].balance_path.as_deref(), Some(BL2_STARTER_PISTOL_BALANCE));
-    assert_eq!(glacial_lo.slots[0].level, 1);
-    assert_eq!(glacial_lo.slots[0].rarity_name, "Common");
+    assert!(glacial_profile.starts_unarmed);
+    let (glacial_lo, glacial_notes) =
+        session.roll_campaign_loadout_with_report(&glacial_profile, DEFAULT_LOADOUT_SEED, None);
+    assert!(
+        glacial_lo.is_empty(),
+        "Glacial_P must start unarmed (empty PlayLoadout) when no --weapon override is supplied"
+    );
+    assert!(
+        glacial_notes.iter().any(|n| n.contains("Ep1_WeaponLocker")),
+        "unarmed start report must mention Ep1_WeaponLocker: {glacial_notes:?}"
+    );
+    let pre_rolled_pistol = roll_starter_pistol_slot(&tmp.0, &glacial_profile, DEFAULT_LOADOUT_SEED)
+        .expect("roll_starter_pistol_slot must roll Level 1 Pistol_Dahl_Starter");
+    assert_eq!(pre_rolled_pistol, standalone);
 
     // 3. SouthernShelf_P rolls Level 3 starter pistol + Level 3 Common SMG (skipping _4_VeryRare).
     let shelf_profile = CampaignStartProfile::for_map("SouthernShelf_P");
@@ -2236,15 +2253,13 @@ fn installed_bl2_starter_pistol_and_campaign_profiles_roll_cleanly() {
         starter.skin_material_path,
     );
 
-    let (gl_lo, _) = session.roll_campaign_loadout_with_report(
+    let (gl_lo, gl_notes) = session.roll_campaign_loadout_with_report(
         &CampaignStartProfile::for_map("Glacial_P"),
         DEFAULT_LOADOUT_SEED,
         None,
     );
-    assert_eq!(gl_lo.len(), 1);
-    assert_eq!(gl_lo.slots[0].balance_path.as_deref(), Some(BL2_STARTER_PISTOL_BALANCE));
-    assert_eq!(gl_lo.slots[0].level, 1);
-    assert_eq!(gl_lo.slots[0].rarity_name, "Common");
+    assert!(gl_lo.is_empty(), "Glacial_P must start unarmed until Ep1_WeaponLocker");
+    assert!(gl_notes.iter().any(|n| n.contains("Ep1_WeaponLocker")));
 
     let (ss_lo, _) = session.roll_campaign_loadout_with_report(
         &CampaignStartProfile::for_map("SouthernShelf_P"),

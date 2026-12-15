@@ -105,23 +105,28 @@ pub const STARTER_FAMILIES: [WeaponFamily; 4] = [
     WeaponFamily::Shotgun,
 ];
 
-/// Host stand-in Borderlands 2 player max health curve `round(80.0 * 1.13^(level - 1))` clamped to `level` in
-/// `1..=80` (Level 1 = `80.0`, Level 3 = `102.0`, Level 6 = `147.0`, Level 8 = `188.0`; **UNVERIFIED** in the
-/// running game).
+/// Borderlands 2 player max health curve `round(80.0 * 1.13^L)` clamped to `level` in `1..=80`
+/// (Level 1 = `90.0`, Level 2 = `102.0`, Level 3 = `115.0`, Level 6 = `167.0`, Level 8 = `213.0`).
+///
+/// The base formula `HealthPool.MaxValueBaseValue = 80 * 1.13^L` is live-confirmed in the running
+/// game (`docs/verification/REALGAME_GROUND_TRUTH.md`: 102.152 at L2, 212.6755 at L8, 638.886 at
+/// L17, 415,509.44 at L70); integer rounding is a host HUD display convention (**UNVERIFIED**).
 pub fn bl2_player_max_health_for_level(level: u32) -> f32 {
-    let exp = f64::from(level.clamp(1, 80) - 1);
+    let exp = f64::from(level.clamp(1, 80));
     (80.0 * pow_f64(1.13, exp)).round() as f32
 }
 
 /// Campaign-accurate per-map starting progression profile for `ow-host --play` (player level, max health, unlocked
-/// weapon slots, starter weapon balances/families, early-game rarity preference, non-weapon gear slot unlocks,
-/// starting grenades, currencies, and backpack seeding; host stand-in, **UNVERIFIED** in the running game).
+/// weapon slots, unarmed-until-locker opening flag, starter weapon balances/families, early-game rarity preference,
+/// non-weapon gear slot unlocks, starting grenades, currencies, and backpack seeding; host stand-in, **UNVERIFIED**
+/// in the running game).
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct CampaignStartProfile {
     pub level: u32,
     pub max_health: f32,
     pub unlocked_weapon_slots: usize,
+    pub starts_unarmed: bool,
     pub starter_weapon_balances: Vec<&'static str>,
     pub extra_common_families: Vec<WeaponFamily>,
     pub prefer_common_rarity: bool,
@@ -155,6 +160,7 @@ impl CampaignStartProfile {
                 level: 1,
                 max_health: bl2_player_max_health_for_level(1),
                 unlocked_weapon_slots: 2,
+                starts_unarmed: true,
                 starter_weapon_balances: vec![BL2_STARTER_PISTOL_BALANCE],
                 extra_common_families: Vec::new(),
                 prefer_common_rarity: true,
@@ -172,6 +178,7 @@ impl CampaignStartProfile {
                 level: 3,
                 max_health: bl2_player_max_health_for_level(3),
                 unlocked_weapon_slots: 2,
+                starts_unarmed: false,
                 starter_weapon_balances: vec![BL2_STARTER_PISTOL_BALANCE],
                 extra_common_families: vec![WeaponFamily::Smg],
                 prefer_common_rarity: true,
@@ -189,6 +196,7 @@ impl CampaignStartProfile {
                 level: 6,
                 max_health: bl2_player_max_health_for_level(6),
                 unlocked_weapon_slots: 3,
+                starts_unarmed: false,
                 starter_weapon_balances: Vec::new(),
                 extra_common_families: vec![WeaponFamily::Pistol, WeaponFamily::Smg, WeaponFamily::Shotgun],
                 prefer_common_rarity: true,
@@ -206,6 +214,7 @@ impl CampaignStartProfile {
                 level: DEFAULT_LOADOUT_LEVEL,
                 max_health: bl2_player_max_health_for_level(DEFAULT_LOADOUT_LEVEL),
                 unlocked_weapon_slots: MAX_LOADOUT_SLOTS,
+                starts_unarmed: false,
                 starter_weapon_balances: Vec::new(),
                 extra_common_families: STARTER_FAMILIES.to_vec(),
                 prefer_common_rarity: false,
@@ -2652,8 +2661,10 @@ impl WeaponRollSession {
     /// - When `profile.is_sanctuary_sandbox` is `true` (`Sanctuary_P` and unrecognized maps), delegates identically
     ///   to [`Self::roll_starter_with_report`] with [`LoadoutConfig::default`] (preserving `seed`) so Sanctuary
     ///   behaviour is byte-for-byte unchanged.
-    /// - For `Glacial_P`, rolls ONLY slot 0 (`BL2_STARTER_PISTOL_BALANCE`, Level 1 Common "Basic Repeater", or
-    ///   `weapon_override` in slot 0 when explicitly passed).
+    /// - For `Glacial_P` (`profile.starts_unarmed == true`), returns an empty [`PlayLoadout`] when no explicit
+    ///   `weapon_override` is passed (unarmed until `Ep1_WeaponLocker` pickup; callers pre-roll the starter pistol
+    ///   via [`Self::roll_starter_pistol_slot`] or [`roll_starter_pistol_slot`]). When `weapon_override` is `Some`,
+    ///   honours the explicit override cleanly in slot 0.
     /// - For `SouthernShelf_P`, rolls Level 3 `Pistol_Dahl_Starter` plus 1 Level 3 Common SMG.
     /// - For `Ice_P`, rolls Level 6 Common/Uncommon Pistol + SMG + Shotgun across 3 slots.
     pub fn roll_campaign_loadout_with_report(
@@ -2671,6 +2682,13 @@ impl WeaponRollSession {
         }
 
         let mut notes = self.init_notes.clone();
+        if profile.starts_unarmed && weapon_override.is_none() {
+            notes.push(
+                "unarmed campaign start until Ep1_WeaponLocker starter pistol pickup (Glacial_P)"
+                    .to_string(),
+            );
+            return (PlayLoadout::new(Vec::new()), notes);
+        }
         let unlocked = profile.unlocked_weapon_slots.clamp(1, MAX_LOADOUT_SLOTS);
         let requested_count = profile.starter_weapon_balances.len() + profile.extra_common_families.len();
         let target_slots = requested_count.min(unlocked);
@@ -2921,6 +2939,30 @@ pub fn roll_bl2_starter_pistol(cooked_dir: &Path, level: u32, seed: u64) -> Resu
     }
     let mut session = WeaponRollSession::open(cooked_dir);
     session.roll_starter_pistol_slot(level, seed)
+}
+
+/// Pre-rolls the cooked starter pistol slot configured by `profile` (`profile.starter_weapon_balances[0]`,
+/// defaulting to [`BL2_STARTER_PISTOL_BALANCE`] — Level 1 Common Dahl "Basic Repeater") at `profile.level`
+/// so callers can arm Chapter 1's `Ep1_WeaponLocker` pickup without hitching on `[E]` (**UNVERIFIED**).
+pub fn roll_starter_pistol_slot(
+    cooked: &Path,
+    profile: &CampaignStartProfile,
+    seed: u64,
+) -> Option<LoadoutSlot> {
+    if !cooked.exists() {
+        return None;
+    }
+    let level = profile.level.clamp(1, 80);
+    let balance = profile
+        .starter_weapon_balances
+        .first()
+        .copied()
+        .unwrap_or(BL2_STARTER_PISTOL_BALANCE);
+    let mut session = WeaponRollSession::open(cooked);
+    session
+        .roll_balance_slot(balance, level, seed)
+        .or_else(|_| session.roll_starter_pistol_slot(level, seed))
+        .ok()
 }
 
 /// Standalone convenience entry point rolling a campaign-accurate starting weapon loadout for `profile` from

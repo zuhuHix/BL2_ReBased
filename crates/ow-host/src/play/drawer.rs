@@ -1402,22 +1402,34 @@ impl PlayDrawer {
                 renderer.update_placement_transform(queue, &u.key, u.world_matrix);
             }
         }
-        if let Some(updated_slots) = self.pending_loadout_sync.take()
-            && let (Some(weapons), Some(builder), Some(format)) =
+        if let Some(updated_slots) = self.pending_loadout_sync.take() {
+            if self.weapons.is_none() && !updated_slots.is_empty() {
+                self.weapons = Some(LoadoutVisuals::new(Vec::new()));
+            }
+            if let (Some(weapons), Some(builder), Some(format)) =
                 (&mut self.weapons, &mut self.weapon_builder, self.format)
-        {
-            weapons.sync_slots(&updated_slots, device, queue, format, &mut **builder);
-            if let Some(slot_idx) = self.pending_active_slot {
-                weapons.set_active(slot_idx);
-                if let Some(arms) = &mut self.arms {
-                    arms.set_weapon_family(weapons.active_family());
+            {
+                weapons.sync_slots(&updated_slots, device, queue, format, &mut **builder);
+                if weapons.slot_count() == 0 {
+                    if let Some(arms) = &mut self.arms {
+                        arms.set_unarmed(true);
+                    }
+                } else {
+                    if let Some(slot_idx) = self.pending_active_slot {
+                        weapons.set_active(slot_idx);
+                    }
+                    if let Some(arms) = &mut self.arms {
+                        arms.set_unarmed(false);
+                        arms.set_weapon_family(weapons.active_family());
+                    }
                 }
             }
         }
         let lighting = apply_biome_atmosphere_to_lighting(self.lighting, self.biome_atmosphere);
         let feel_offset = self.feel_offset;
         let combat_viewmodel_pose = self.combat_viewmodel_pose;
-        let has_3d_viewmodel = self.arms.is_some() || self.weapons.is_some();
+        let has_3d_viewmodel =
+            self.arms.is_some() || self.weapons.as_ref().is_some_and(|w| w.slot_count() > 0);
         let maya_elapsed_secs = self.vfx_sim_time.as_secs_f32();
         let maya_stage_config = self.maya_stage_config;
         let (
@@ -2461,7 +2473,13 @@ pub(super) fn draw_world(
             arms.set_feel_offset(locked_arms_feel);
             arms.encode(device, queue, encoder, target, size, lighting)?;
         }
-        if let Some(weapons) = weapons.as_mut() {
+        let arms_unarmed = arms
+            .as_ref()
+            .is_some_and(crate::anim::arms::ArmsLayer::is_unarmed);
+        if !arms_unarmed
+            && let Some(weapons) = weapons.as_mut()
+            && weapons.slot_count() > 0
+        {
             let bone = arms.as_ref().and_then(crate::anim::arms::ArmsLayer::weapon_attachment);
             let native_arms = arms.as_ref().is_some_and(crate::anim::arms::ArmsLayer::has_native_clips);
             // Apply `combat_pose` directly on `LoadoutVisuals` ONLY when no arms rig drives
@@ -2802,8 +2820,26 @@ impl Drawer for PlayDrawer {
         }
         if let Some(arms) = &mut self.arms {
             arms.set_feel_offset(self.feel_offset);
-            if let Some(weapons) = &self.weapons {
-                arms.set_weapon_family(weapons.active_family());
+            if let Some(slot_idx) = snapshot.active_weapon_slot {
+                arms.set_unarmed(false);
+                if let Some(sync_slot) = snapshot
+                    .loadout_slots_sync
+                    .as_ref()
+                    .and_then(|slots| slots.get(slot_idx))
+                {
+                    arms.set_weapon_family(sync_slot.weapon_type);
+                } else if let Some(weapons) = &self.weapons
+                    && weapons.slot_count() > 0
+                {
+                    arms.set_weapon_family(weapons.active_family());
+                }
+            } else if self.weapons.as_ref().is_some_and(|w| w.slot_count() == 0)
+                || snapshot
+                    .loadout_slots_sync
+                    .as_ref()
+                    .is_some_and(Vec::is_empty)
+            {
+                arms.set_unarmed(true);
             }
             arms.snapshot(snapshot.view, snapshot.sim_time);
             if let Some(action) = snapshot.arms_action
@@ -3264,22 +3300,34 @@ impl Drawer for PlayDrawer {
                 renderer.update_placement_transform(queue, &u.key, u.world_matrix);
             }
         }
-        if let Some(updated_slots) = self.pending_loadout_sync.take()
-            && let (Some(weapons), Some(builder), Some(format)) =
+        if let Some(updated_slots) = self.pending_loadout_sync.take() {
+            if self.weapons.is_none() && !updated_slots.is_empty() {
+                self.weapons = Some(LoadoutVisuals::new(Vec::new()));
+            }
+            if let (Some(weapons), Some(builder), Some(format)) =
                 (&mut self.weapons, &mut self.weapon_builder, self.format)
-        {
-            weapons.sync_slots(&updated_slots, device, queue, format, &mut **builder);
-            if let Some(slot_idx) = self.pending_active_slot {
-                weapons.set_active(slot_idx);
-                if let Some(arms) = &mut self.arms {
-                    arms.set_weapon_family(weapons.active_family());
+            {
+                weapons.sync_slots(&updated_slots, device, queue, format, &mut **builder);
+                if weapons.slot_count() == 0 {
+                    if let Some(arms) = &mut self.arms {
+                        arms.set_unarmed(true);
+                    }
+                } else {
+                    if let Some(slot_idx) = self.pending_active_slot {
+                        weapons.set_active(slot_idx);
+                    }
+                    if let Some(arms) = &mut self.arms {
+                        arms.set_unarmed(false);
+                        arms.set_weapon_family(weapons.active_family());
+                    }
                 }
             }
         }
         let lighting = apply_biome_atmosphere_to_lighting(self.lighting, self.biome_atmosphere);
         let feel_offset = self.feel_offset;
         let combat_viewmodel_pose = self.combat_viewmodel_pose;
-        let has_3d_viewmodel = self.arms.is_some() || self.weapons.is_some();
+        let has_3d_viewmodel =
+            self.arms.is_some() || self.weapons.as_ref().is_some_and(|w| w.slot_count() > 0);
 
         let wants_inv_3d = self.wants_inventory_3d_overlay();
         // Advance smooth 200 ms open / 140 ms close holographic tween + mouse-parallax sway.

@@ -8380,7 +8380,7 @@ fn parity_wire_campaign_start_profile_glacial_hud_and_sanctuary_preservation() {
     use crate::loadout::{CampaignStartProfile, DEFAULT_LOADOUT_LEVEL};
     use crate::play::ui_layer::bl2_hud_state_from_sim_snapshot;
 
-    // 1. Glacial_P campaign start profile: Lv 1, 80 HP, 0 shield (no blue shield bar), 0/0 grenades, $0, 0 Eridium.
+    // 1. Glacial_P campaign start profile: Lv 1, 90 HP (live-confirmed `round(80 * 1.13^1)`), 0 shield (no blue shield bar), 0/0 grenades, $0, 0 Eridium.
     let glacial_profile = CampaignStartProfile::for_map("Glacial_P");
     let glacial_inv = InventoryState::with_campaign_profile(&glacial_profile, Vec::new());
     let mut glacial_sim = PlayWorld::new(
@@ -8394,7 +8394,7 @@ fn parity_wire_campaign_start_profile_glacial_hud_and_sanctuary_preservation() {
     .with_campaign_start_profile(&glacial_profile);
 
     assert_eq!(glacial_sim.player_level(), 1);
-    assert_eq!(glacial_sim.host_health(), 80.0);
+    assert_eq!(glacial_sim.host_health(), 90.0);
     assert_eq!(glacial_sim.host_max_shield(), 0.0);
     assert_eq!(glacial_sim.host_shield(), 0.0);
     assert_eq!(glacial_sim.grenade_count(), 0);
@@ -8410,16 +8410,16 @@ fn parity_wire_campaign_start_profile_glacial_hud_and_sanctuary_preservation() {
         .as_ref()
         .expect("non-Sanctuary CampaignStartProfile must emit authoritative HudSnapshot");
     assert_eq!(hud.exp_level, Some(1));
-    assert_eq!(hud.health, Some(80.0));
-    assert_eq!(hud.max_health, Some(80.0));
+    assert_eq!(hud.health, Some(90.0));
+    assert_eq!(hud.max_health, Some(90.0));
     assert_eq!(hud.shield, Some(0.0));
     assert_eq!(hud.max_shield, Some(0.0));
     assert_eq!(snap.grenade_counts, Some((0, 0)));
 
     let bl2_hud = bl2_hud_state_from_sim_snapshot(&snap);
     assert_eq!(bl2_hud.level, 1);
-    assert_eq!(bl2_hud.health, 80.0);
-    assert_eq!(bl2_hud.max_health, 80.0);
+    assert_eq!(bl2_hud.health, 90.0);
+    assert_eq!(bl2_hud.max_health, 90.0);
     assert_eq!(bl2_hud.shield, None, "Glacial_P without shield must suppress HUD shield bar");
     assert_eq!(bl2_hud.max_shield, None);
     assert_eq!(bl2_hud.grenades, 0);
@@ -8571,7 +8571,7 @@ fn parity_wire_continue_session_clears_glacial_profile_and_menumap_new_game_pres
     assert_eq!(continued.grenade_max(), PLAY_FALLBACK_GRENADES);
     assert!(
         continued.host_health() >= bl2_player_max_health_for_level(15) - 1.0,
-        "continued save must not remain pinned to 80 HP: {}",
+        "continued save must not remain pinned to 90 HP: {}",
         continued.host_health()
     );
     assert!(
@@ -8591,7 +8591,7 @@ fn parity_wire_continue_session_clears_glacial_profile_and_menumap_new_game_pres
     }
 
     // 2. Clicking StartNewGame on Menumap_P must export a Lv 1 / $0 / 0 Eridium carryover save
-    //    that activates Glacial_P's CampaignStartProfile (80 HP, 0 shield, 0/0 grenades) on handoff.
+    //    that activates Glacial_P's CampaignStartProfile (90 HP, 0 shield, 0/0 grenades) on handoff.
     let mut menu_world = PlayWorld::new(
         world(),
         pawn(),
@@ -8629,7 +8629,7 @@ fn parity_wire_continue_session_clears_glacial_profile_and_menumap_new_game_pres
     let ng_snap = glacial_handoff.step(&[], FRAME_60).unwrap();
     let ng_hud = ng_snap.hud.expect("new-game Glacial_P HUD snapshot");
     assert_eq!(ng_hud.exp_level, Some(1));
-    assert!((ng_hud.max_health.unwrap_or(0.0) - 80.0).abs() < 1e-3);
+    assert!((ng_hud.max_health.unwrap_or(0.0) - 90.0).abs() < 1e-3);
     assert!((ng_hud.max_shield.unwrap_or(-1.0)).abs() < 1e-3);
     assert_eq!(ng_snap.grenade_counts, Some((0, 0)));
 }

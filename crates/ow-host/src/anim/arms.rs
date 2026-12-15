@@ -521,6 +521,9 @@ pub struct Arms {
     proc_action_elapsed: f64,
     proc_action_duration: f64,
     weapon_family: WeaponFamily,
+    /// When `true`, renders Maya's hands in `1st_Person_Unarmed` (`native_clips.unarmed_idle`) and
+    /// suppresses weapon fire/reload clips (**UNVERIFIED** host mapping).
+    unarmed: bool,
 }
 
 /// Loads the arms from UModel exports under `roots` and the hands tree and AnimSet tags from `defs` (the store the
@@ -589,6 +592,7 @@ impl Arms {
             proc_action_elapsed: 0.0,
             proc_action_duration: 0.0,
             weapon_family: WeaponFamily::Pistol,
+            unarmed: false,
         };
         // Check the tree evaluates at once, so a broken set-up fails at load and not on the first frame.
         arms.advance(0.0)?;
@@ -642,6 +646,7 @@ impl Arms {
             proc_action_elapsed: 0.0,
             proc_action_duration: 0.0,
             weapon_family: WeaponFamily::Pistol,
+            unarmed: false,
         };
         arms.advance(0.0)?;
         Ok(arms)
@@ -694,6 +699,7 @@ impl Arms {
             proc_action_elapsed: 0.0,
             proc_action_duration: 0.0,
             weapon_family: WeaponFamily::Pistol,
+            unarmed: false,
         };
         arms.advance(0.0)?;
         Ok(arms)
@@ -721,6 +727,41 @@ impl Arms {
             self.native_idle_time = 0.0;
         }
         self.weapon_family = family;
+    }
+
+    /// Switches between Maya's unarmed hands stance (`1st_Person_Unarmed` idle clip) and weapon-holding stances,
+    /// cross-fading smoothly when native clips are loaded (**UNVERIFIED** host mapping).
+    pub fn set_unarmed(&mut self, unarmed: bool) {
+        if self.unarmed != unarmed {
+            if self.native_clips.is_some() {
+                if let Some(prev) = self.native_last_locals.clone() {
+                    self.native_transition_from = Some(prev);
+                    self.native_transition_elapsed = 0.0;
+                    self.native_transition_duration = 0.14;
+                }
+                self.native_idle_time = 0.0;
+            }
+            if unarmed
+                && matches!(
+                    self.active_action,
+                    ArmsAction::Fire | ArmsAction::Reload | ArmsAction::Equip
+                )
+            {
+                self.active_action = ArmsAction::Idle;
+                self.active_slot = None;
+                self.active_clip = None;
+                self.native_action_elapsed = 0.0;
+                self.native_action_duration = 0.0;
+                self.proc_action_elapsed = 0.0;
+                self.proc_action_duration = 0.0;
+            }
+            self.unarmed = unarmed;
+        }
+    }
+
+    /// Whether Maya's arms are currently in the unarmed stance (`1st_Person_Unarmed`).
+    pub fn is_unarmed(&self) -> bool {
+        self.unarmed
     }
 
     /// The current action-to-slot/clip mapping.
@@ -760,6 +801,9 @@ impl Arms {
         &mut self,
         action: ArmsAction,
     ) -> Result<ActiveArmsAction, ArmsActionError> {
+        if self.unarmed && matches!(action, ArmsAction::Fire | ArmsAction::Reload) {
+            return Ok(self.active_action());
+        }
         if let Some(native) = &self.native_clips {
             if action == ArmsAction::Idle {
                 self.active_action = ArmsAction::Idle;
@@ -1078,7 +1122,12 @@ impl Arms {
                 }
             }
             let native = self.native_clips.as_ref().expect("checked is_some");
-            let base = match native.idle_for(self.weapon_family) {
+            let idle_clip = if self.unarmed {
+                native.unarmed_idle.as_ref()
+            } else {
+                native.idle_for(self.weapon_family)
+            };
+            let base = match idle_clip {
                 Some(idle_clip) => self
                     .skeleton
                     .sample(idle_clip, self.native_idle_time, Wrap::Loop)
@@ -1086,7 +1135,14 @@ impl Arms {
                     .locals,
                 None => self.skeleton.bind.clone(),
             };
-            let mut locals = match self.active_action {
+            let effective_action = if self.unarmed
+                && matches!(self.active_action, ArmsAction::Fire | ArmsAction::Reload)
+            {
+                ArmsAction::Idle
+            } else {
+                self.active_action
+            };
+            let mut locals = match effective_action {
                 ArmsAction::Idle => base,
                 ArmsAction::Fire => {
                     let w = oneshot_envelope(
@@ -1346,10 +1402,13 @@ pub struct ArmsLayer {
     drawn_at: Duration,
     /// Simulated seconds not yet advanced: less than one step after each frame.
     carry: f64,
+    /// When `true`, keeps Maya's hands in the `1st_Person_Unarmed` idle pose (`default: false`).
+    unarmed: bool,
 }
 
 impl ArmsLayer {
     pub fn new(arms: Arms) -> ArmsLayer {
+        let unarmed = arms.is_unarmed();
         ArmsLayer {
             arms,
             materials: Vec::new(),
@@ -1362,6 +1421,7 @@ impl ArmsLayer {
             sim_time: Duration::ZERO,
             drawn_at: Duration::ZERO,
             carry: 0.0,
+            unarmed,
         }
     }
 
@@ -1380,6 +1440,17 @@ impl ArmsLayer {
     /// Updates the held weapon family for native `.upk` per-family clips or procedural arm grip stances.
     pub fn set_weapon_family(&mut self, family: WeaponFamily) {
         self.arms.set_weapon_family(family);
+    }
+
+    /// Toggles Maya's unarmed hands stance (`1st_Person_Unarmed` idle clip; suppresses weapon fire/reload clips).
+    pub fn set_unarmed(&mut self, unarmed: bool) {
+        self.unarmed = unarmed;
+        self.arms.set_unarmed(unarmed);
+    }
+
+    /// Whether Maya's first-person arms are currently in the unarmed stance (`1st_Person_Unarmed`).
+    pub fn is_unarmed(&self) -> bool {
+        self.unarmed
     }
 
     /// Whether the underlying arms use procedural 2-bone IK fallback rather than real `.upk` / `.psa` clips.
@@ -1669,3 +1740,128 @@ pub fn capture_with(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod unarmed_tests {
+    use super::*;
+    use crate::anim::tree::{Child, Kind, Node, SequenceParams};
+    use ow_assets::skeletal::{Bone, BoneTransform};
+    use ow_core::OrderedMap;
+
+    fn synthetic_native_arms_with_unarmed_clip() -> ArmsLayer {
+        let id = [0.0, 0.0, 0.0, 1.0];
+        let mesh = SkeletalMesh::new(
+            vec![
+                Bone::new("Camera", None, BoneTransform::new(id, [0.0; 3])),
+                Bone::new("R_Hand", Some(0), BoneTransform::new(id, [5.0, 0.0, 0.0])),
+            ],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let skeleton = Skeleton::new(&mesh).expect("skeleton");
+        let mut nodes: OrderedMap<i32, Node> = OrderedMap::new();
+        nodes.insert(
+            2,
+            Node::new(
+                "Syn.Idle",
+                "Engine.AnimNodeSequence",
+                Kind::Sequence(SequenceParams::new(Some("Idle".into()), 1.0, true, true)),
+                Vec::new(),
+            ),
+        );
+        nodes.insert(
+            1,
+            Node::new(
+                "Syn.Root",
+                "Engine.AnimTree",
+                Kind::Root,
+                vec![Child::new("Child", Some(2))],
+            ),
+        );
+        let tree = TreeDef::new("Syn.Tree", 1, nodes);
+
+        let make_clip = |name: &str, frames: usize, hand_x: f32| -> BoundClip {
+            let cam = vec![BoneTransform::new(id, [0.0; 3]); frames];
+            let hand = vec![BoneTransform::new(id, [hand_x, 0.0, 0.0]); frames];
+            BoundClip::new(name, 10.0, frames, vec![Some(cam), Some(hand)])
+        };
+
+        let mut by_family = DetMap::new();
+        by_family.insert(
+            WeaponFamily::Pistol,
+            NativeWeaponClips {
+                idle: Some(make_clip("Pistol_Idle", 4, 12.0)),
+                fire: Some(NativeFireClip::Full(make_clip("Pistol_Fire", 4, 70.0))),
+                reload: Some(make_clip("Pistol_Reload", 6, 85.0)),
+                equip: Some(make_clip("Pistol_Draw", 4, 55.0)),
+            },
+        );
+        let native_clips = NativeHandsClips {
+            by_family,
+            unarmed_idle: Some(make_clip("1st_Person_Unarmed_Idle", 4, 42.0)),
+            phaselock_cast: None,
+            phaselock_miss: None,
+            anim_set_count: 2,
+            sequence_count: 5,
+        };
+        let arms = Arms::from_native_clips(
+            mesh,
+            skeleton,
+            tree,
+            ClipLibrary::new(),
+            Vec::new(),
+            0,
+            native_clips,
+        )
+        .expect("native arms");
+        ArmsLayer::new(arms)
+    }
+
+    #[test]
+    fn arms_layer_set_unarmed_selects_unarmed_idle_and_suppresses_weapon_clips() {
+        let mut layer = synthetic_native_arms_with_unarmed_clip();
+        assert!(!layer.is_unarmed(), "ArmsLayer must default to armed");
+        let armed_pose = layer.arms_mut().advance_steps(10, 0.05).unwrap();
+        assert!(
+            (armed_pose.model[1].translation[0] - 12.0).abs() < 1e-4,
+            "armed idle must sample Pistol_Idle (12.0), got {}",
+            armed_pose.model[1].translation[0]
+        );
+
+        // Switching to unarmed selects `unarmed_idle` (42.0) and ignores Fire/Reload triggers.
+        layer.set_unarmed(true);
+        assert!(layer.is_unarmed());
+        let unarmed_pose = layer.arms_mut().advance_steps(10, 0.05).unwrap();
+        assert!(
+            (unarmed_pose.model[1].translation[0] - 42.0).abs() < 1e-4,
+            "unarmed idle must sample unarmed_idle (42.0), got {}",
+            unarmed_pose.model[1].translation[0]
+        );
+        let fire_res = layer.trigger_action(ArmsAction::Fire).unwrap();
+        assert_eq!(fire_res.action, ArmsAction::Idle, "Fire must be ignored while unarmed");
+        let reload_res = layer.trigger_action(ArmsAction::Reload).unwrap();
+        assert_eq!(reload_res.action, ArmsAction::Idle, "Reload must be ignored while unarmed");
+        let still_unarmed = layer.arms_mut().advance_steps(4, 0.05).unwrap();
+        assert!(
+            (still_unarmed.model[1].translation[0] - 42.0).abs() < 1e-4,
+            "unarmed pose must stay on unarmed_idle (42.0), got {}",
+            still_unarmed.model[1].translation[0]
+        );
+
+        // Looting the starter pistol flips unarmed off and plays the weapon Equip clip -> Pistol_Idle.
+        layer.set_unarmed(false);
+        assert!(!layer.is_unarmed());
+        let equip_res = layer.trigger_action(ArmsAction::Equip).unwrap();
+        assert_eq!(equip_res.action, ArmsAction::Equip);
+        assert_eq!(equip_res.clip.as_deref(), Some("Pistol_Draw"));
+        let post_equip = layer.arms_mut().advance_steps(20, 0.05).unwrap();
+        assert_eq!(layer.action(), ArmsAction::Idle);
+        assert!(
+            (post_equip.model[1].translation[0] - 12.0).abs() < 1e-4,
+            "post-equip idle must settle onto Pistol_Idle (12.0), got {}",
+            post_equip.model[1].translation[0]
+        );
+    }
+}

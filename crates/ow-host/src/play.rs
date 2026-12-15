@@ -83,7 +83,8 @@ use crate::down::{
 };
 use crate::draw::DrawPlan;
 use crate::early_campaign::{
-    EarlyCampaignActorPose, EarlyCampaignController, EarlyCampaignTravelTarget,
+    CookedChapter1Anchors, EarlyCampaignActorPose, EarlyCampaignController,
+    EarlyCampaignTravelTarget,
 };
 use crate::fast_travel_movie::{
     FastTravelAction, FastTravelClickTarget, FastTravelLocationEntry, FastTravelMenuState,
@@ -843,6 +844,13 @@ pub struct PlayWorld {
     /// Cooked or built-in physical level-travel portals attached to `PlayWorld` for
     /// [`EarlyCampaignController`] (lane STORY-C3; **UNVERIFIED**).
     story_portals: Option<LevelTravelPortalSet>,
+    /// Dynamically discovered Chapter 1 (`Glacial_P`) landmark anchors read from the loaded
+    /// `Scene`'s packages at runtime (lane REAL-PARITY-UNARMED-ANCHORS; **UNVERIFIED**).
+    cooked_ch1_anchors: Option<CookedChapter1Anchors>,
+    /// Pre-rolled cooked Level 1 Common Dahl `Basic Repeater` (`Pistol_Dahl_Starter`) held in
+    /// reserve for zero-hitch Chapter 1 `Ep1_WeaponLocker` pickup when starting unarmed
+    /// (lane REAL-PARITY-UNARMED-ANCHORS; **UNVERIFIED**).
+    pre_rolled_starter_pistol: Option<LoadoutSlot>,
     /// Synchronized [`CampaignSaveState`] carried across `NEW GAME`, `SAVE & QUIT`, `CONTINUE`,
     /// and cross-map travel before or without an active `early_campaign` controller (lane STORY-C3;
     /// **UNVERIFIED**).
@@ -1263,6 +1271,8 @@ impl PlayWorld {
             last_damaged_boss_linger_sec: 0.0,
             early_campaign: None,
             story_portals: None,
+            cooked_ch1_anchors: None,
+            pre_rolled_starter_pistol: None,
             saved_campaign_state: None,
             last_early_campaign_actors: Vec::new(),
             early_campaign_hit_flash_timers: DetMap::new(),
@@ -1308,6 +1318,39 @@ impl PlayWorld {
             self.rebuild_early_campaign_for_current_map();
         }
         self
+    }
+
+    /// Attaches dynamically discovered Chapter 1 (`Glacial_P`) cooked landmark anchors to
+    /// [`EarlyCampaignController`] (lane REAL-PARITY-UNARMED-ANCHORS, AI-assisted (Antigravity /
+    /// Gemini 4 Neon); **UNVERIFIED** host placement).
+    pub fn with_cooked_chapter1_anchors(mut self, anchors: CookedChapter1Anchors) -> Self {
+        self.cooked_ch1_anchors = Some(anchors.sanitized());
+        if self.early_campaign.is_some() {
+            self.rebuild_early_campaign_for_current_map();
+        }
+        self
+    }
+
+    /// Supplies a pre-rolled cooked Level 1 starter pistol (`Pistol_Dahl_Starter`) so looting
+    /// Chapter 1's `Ep1_WeaponLocker` (`INTERACTABLE_PISTOL_CABINET`) equips the 3D weapon
+    /// without hitching on `[E]` (lane REAL-PARITY-UNARMED-ANCHORS; **UNVERIFIED**).
+    pub fn with_starter_pistol_slot(mut self, slot: Option<LoadoutSlot>) -> Self {
+        self.pre_rolled_starter_pistol = slot;
+        self
+    }
+
+    /// Returns `true` when the player currently has no weapon equipped in any loadout slot (such
+    /// as fresh Chapter 1 `Glacial_P` before looting Claptrap's `Ep1_WeaponLocker`; **UNVERIFIED**).
+    pub fn is_unarmed(&self) -> bool {
+        match self.loadout.as_ref() {
+            Some(lo) => lo.is_empty(),
+            None => {
+                self.campaign_start_profile
+                    .as_ref()
+                    .is_some_and(|p| p.starts_unarmed)
+                    && self.gun.stats().is_err()
+            }
+        }
     }
 
     /// Attaches an explicit [`CampaignSaveState`] for opening-campaign progression and initializes
@@ -1433,16 +1476,29 @@ impl PlayWorld {
         let raw_yaw =
             (f64::from(self.spawn_rotation.yaw) * std::f64::consts::TAU / 65536.0) as f32;
         let spawn_yaw_rad = if raw_yaw.is_finite() { raw_yaw } else { 0.0 };
-        let controller = EarlyCampaignController::for_map_with_yaw(
+        let mut controller = EarlyCampaignController::for_map_with_yaw(
             &self.map_label,
             origin,
             spawn_yaw_rad,
             save,
             portals,
         );
+        if let Some(anchors) = self.cooked_ch1_anchors {
+            controller = controller.with_cooked_chapter1_anchors(anchors);
+        }
+        let already_got_first_gun = controller
+            .save_state()
+            .has_story_flag(crate::early_campaign::FLAG_GOT_FIRST_GUN)
+            || controller
+                .save_state()
+                .has_story_flag(ow_save::campaign::FLAG_FIRST_GUN_LOOTED);
         self.saved_campaign_state = Some(controller.save_state().clone());
         self.early_campaign = Some(controller);
         self.last_early_campaign_actors.clear();
+        if already_got_first_gun && self.is_unarmed() {
+            let mut ignored_action = None;
+            self.ensure_starter_pistol_equipped(&mut ignored_action);
+        }
     }
 
     /// Lazily initializes [`Self::early_campaign`] on the first live gameplay step of a story map.
@@ -1462,21 +1518,23 @@ impl PlayWorld {
     fn ensure_starter_pistol_equipped(&mut self, frame_arms_action: &mut Option<ArmsAction>) {
         let unarmed = self.loadout.as_ref().is_none_or(PlayLoadout::is_empty);
         let cooked_starter_pistol = if unarmed {
-            self.cooked_dir.as_deref().and_then(|cooked| {
-                let slot = crate::loadout::roll_bl2_starter_pistol(
-                    cooked,
-                    1,
-                    crate::loadout::DEFAULT_LOADOUT_SEED,
-                )
-                .ok()?;
-                let mut single = PlayLoadout::new(vec![slot]);
-                populate_loadout_firing_profiles(
-                    &mut single,
-                    cooked,
-                    WeaponRegistryScope::BaseStartupOnly,
-                    None,
-                );
-                single.slots.into_iter().next()
+            self.pre_rolled_starter_pistol.take().or_else(|| {
+                self.cooked_dir.as_deref().and_then(|cooked| {
+                    let slot = crate::loadout::roll_bl2_starter_pistol(
+                        cooked,
+                        1,
+                        crate::loadout::DEFAULT_LOADOUT_SEED,
+                    )
+                    .ok()?;
+                    let mut single = PlayLoadout::new(vec![slot]);
+                    populate_loadout_firing_profiles(
+                        &mut single,
+                        cooked,
+                        WeaponRegistryScope::BaseStartupOnly,
+                        None,
+                    );
+                    single.slots.into_iter().next()
+                })
             })
         } else {
             None
@@ -5969,7 +6027,8 @@ impl PlayWorld {
         if let Some(ads) = actions.ads_held
             && self.script_ads_override.is_none()
         {
-            let can_ads = !self.down_constraints_active || self.down_constraints.allow_fire;
+            let can_ads = !self.is_unarmed()
+                && (!self.down_constraints_active || self.down_constraints.allow_fire);
             self.ads_held = can_ads && ads;
         }
     }
@@ -7252,11 +7311,13 @@ impl Simulation for PlayWorld {
                 }
             }
 
+            let unarmed_start_of_step = self.is_unarmed();
             let step_modal_open = vendor_was_open || inventory_was_open;
             if let Some(script_ads) = self.script_ads_override {
                 self.ads_held = script_ads;
             }
-            if step_modal_open
+            if unarmed_start_of_step
+                || step_modal_open
                 || fast_travel_was_open
                 || self.is_in_respawn_cinematic()
                 || self.fly.is_some()
@@ -7304,6 +7365,8 @@ impl Simulation for PlayWorld {
                 let _ = self.loot_containers.step_at(f64::from(self.sim_time_sec));
             }
 
+            let effective_fire_held = held && !unarmed_start_of_step;
+            let effective_reload = actions.reload && !unarmed_start_of_step;
             let handle_gun_locally = self.gameplay.is_none()
                 || gun_uses_projectile_pipeline(&self.gun)
                 || (!self.sanctuary_range.combatants().is_empty() && self.gun.stats().is_ok());
@@ -7316,8 +7379,8 @@ impl Simulation for PlayWorld {
                     mover_rotation: self.mover.view,
                     mover_velocity: self.mover.velocity,
                     eye: self.mover.eye(),
-                    fire_held: if handle_gun_locally { false } else { held },
-                    reload_pressed: if handle_gun_locally { false } else { actions.reload },
+                    fire_held: if handle_gun_locally { false } else { effective_fire_held },
+                    reload_pressed: if handle_gun_locally { false } else { effective_reload },
                     interact_pressed: actions.interact,
                     phaselock_pressed: actions.phaselock,
                     fly_active: self.fly.is_some(),
@@ -7450,8 +7513,8 @@ impl Simulation for PlayWorld {
                     self.step_local_gun_and_spawn_projectiles(
                         step,
                         dt,
-                        held,
-                        actions.reload,
+                        effective_fire_held,
+                        effective_reload,
                         &pawn_targets,
                         &mut frame_arms_action,
                         &mut frame_shot_vfx,
@@ -7585,19 +7648,19 @@ impl Simulation for PlayWorld {
                     self.step_local_gun_and_spawn_projectiles(
                         step,
                         dt,
-                        held,
-                        actions.reload,
+                        effective_fire_held,
+                        effective_reload,
                         &pawn_targets,
                         &mut frame_arms_action,
                         &mut frame_shot_vfx,
                         &mut frame_projectile_visuals,
                     );
                 } else {
-                    if actions.reload && self.gun.begin_reload() {
+                    if effective_reload && self.gun.begin_reload() {
                         frame_arms_action = Some(ArmsAction::Reload);
                     }
                     let was_reloading = self.gun.is_reloading();
-                    if let Some(shot) = self.gun.step(&self.world, held, self.mover.eye(), self.mover.view, dt, step) {
+                    if let Some(shot) = self.gun.step(&self.world, effective_fire_held, self.mover.eye(), self.mover.view, dt, step) {
                         frame_arms_action = Some(ArmsAction::Fire);
                         self.record_shot(shot, None);
                     }
@@ -9002,13 +9065,23 @@ impl Simulation for PlayWorld {
                 damage_known,
             }),
             pawns: self.stats.borrow().world.as_ref().map(|w| w.last.pawns.clone()),
-            arms_action: frame_arms_action,
+            arms_action: if self.is_unarmed()
+                && matches!(frame_arms_action, Some(ArmsAction::Fire | ArmsAction::Reload))
+            {
+                None
+            } else {
+                frame_arms_action
+            },
             pawn_snapshots: self.last_pawn_snapshots.clone(),
             hud: snapshot_hud,
             ui: self.last_ui.clone(),
             diagnostics: frame_diagnostics,
-            active_weapon_slot: self.loadout.as_ref().map(PlayLoadout::active_index),
-            weapon_feel_offset: if self.loadout.is_some() {
+            active_weapon_slot: self
+                .loadout
+                .as_ref()
+                .filter(|lo| !lo.is_empty())
+                .map(PlayLoadout::active_index),
+            weapon_feel_offset: if self.loadout.as_ref().is_some_and(|lo| !lo.is_empty()) {
                 self.weapon_feel.local_offset()
             } else {
                 ([0.0; 3], [0.0; 3])
@@ -10817,6 +10890,168 @@ mod ui_parity_a_enemy_gating_tests {
         assert!(
             z_roofed.abs() < 1.0,
             "expected roofed snap to clear ceiling at Z=140 and land on Z=0.0, got {z_roofed}"
+        );
+    }
+
+    #[test]
+    fn real_parity_glacial_unarmed_start_ignores_fire_ads_reload_and_equips_on_locker_loot() {
+        use crate::early_campaign::{
+            CookedChapter1Anchors, FLAG_GOT_FIRST_GUN, INTERACTABLE_PISTOL_CABINET,
+            STARTER_PISTOL_BALANCE_PATH,
+        };
+        use crate::loadout::{CampaignStartProfile, GestaltParts, LoadoutSlot, PlayLoadout};
+        use crate::weapon::WeaponStats;
+
+        let mut starter_stats = WeaponStats::new(15.0, 0.20, Some(1.0), Some(5000.0));
+        starter_stats.clip_size = Some(12);
+        starter_stats.initial_clip = Some(12);
+        starter_stats.reload_time = Some(1.5);
+        let mut pre_rolled = LoadoutSlot::new(
+            "Basic Repeater",
+            "Dahl",
+            WeaponFamily::Pistol,
+            "Common",
+            1,
+            starter_stats,
+            GestaltParts::default(),
+        );
+        pre_rolled.balance_path = Some(STARTER_PISTOL_BALANCE_PATH.to_string());
+
+        let syn_cab = [420.0, 0.0, 20.0];
+        let anchors = CookedChapter1Anchors {
+            claptrap_hub: Some([480.0, 80.0, 0.0]),
+            pistol_cabinet: Some(syn_cab),
+            power_switch: Some([620.0, -120.0, 44.0]),
+            knuckle_dragger: Some([1400.0, 40.0, 0.0]),
+        };
+
+        let profile = CampaignStartProfile::for_map("Glacial_P");
+        assert!(profile.starts_unarmed);
+        assert_eq!(profile.max_health, 90.0);
+
+        let stats = Rc::new(RefCell::new(PlayStats::default()));
+        let mut sim = PlayWorld::new(
+            open_floor_world(),
+            Mover::spawn(MovementParams::maya(), [0.0, 0.0, 78.0], Rotator::new(0, 0, 0)),
+            None,
+            Rc::clone(&stats),
+        )
+        .with_map_name("Glacial_P")
+        .with_loadout(PlayLoadout::new(Vec::new()))
+        .with_starter_pistol_slot(Some(pre_rolled.clone()))
+        .with_cooked_chapter1_anchors(anchors)
+        .with_campaign_start_profile(&profile);
+
+        assert!(sim.is_unarmed(), "fresh Glacial_P must start unarmed");
+        assert_eq!(sim.host_health(), 90.0);
+
+        let dt = Duration::from_micros(16_667);
+        // Step 1: Fire, ADS, and Reload inputs are cleanly ignored while unarmed; melee still works.
+        let unarmed_play = PlayInput {
+            fire: true,
+            ..PlayInput::default()
+        };
+        let unarmed_actions = PlayActions {
+            ads_held: Some(true),
+            reload: true,
+            melee: true,
+            ..PlayActions::default()
+        };
+        let s1 = sim
+            .step(
+                &[
+                    HostCommand::Play(unarmed_play),
+                    HostCommand::PlayActions(unarmed_actions),
+                ],
+                dt,
+            )
+            .expect("unarmed step");
+        assert!(sim.is_unarmed());
+        assert_eq!(s1.active_weapon_slot, None);
+        assert!(!sim.ads_held(), "ADS must stay suppressed while unarmed");
+        assert!(
+            stats.borrow().shots.is_empty(),
+            "firing while unarmed must emit zero shots"
+        );
+        assert!(
+            !matches!(s1.arms_action, Some(ArmsAction::Fire | ArmsAction::Reload)),
+            "unarmed step must not emit Fire/Reload arms action: {:?}",
+            s1.arms_action
+        );
+        assert!(
+            sim.melee_state.swing_t > 0.0,
+            "melee (V) must remain available while unarmed (swing_t={})",
+            sim.melee_state.swing_t
+        );
+        assert_eq!(
+            sim.early_campaign()
+                .unwrap()
+                .interactables()
+                .get_by_id(INTERACTABLE_PISTOL_CABINET)
+                .unwrap()
+                .position_uu,
+            syn_cab,
+            "pistol cabinet must be anchored to synthetic cooked anchor"
+        );
+
+        // Step 2: Walk to the anchored pistol cabinet and interact [E] -> equips pre-rolled starter
+        // pistol, bumps loadout_revision, sets active_weapon_slot = Some(0), and emits ArmsAction::Equip.
+        sim.mover.location = [f64::from(syn_cab[0]) - 60.0, f64::from(syn_cab[1]), 78.0];
+        sim.mover.view = Rotator::new(0, 0, 0);
+        let rev_before = sim.loadout_revision();
+        let loot_actions = PlayActions {
+            interact: true,
+            ..PlayActions::default()
+        };
+        let s2 = sim
+            .step(
+                &[
+                    HostCommand::Play(PlayInput::default()),
+                    HostCommand::PlayActions(loot_actions),
+                ],
+                dt,
+            )
+            .expect("loot pistol cabinet step");
+        assert!(!sim.is_unarmed(), "looting pistol cabinet must exit unarmed state");
+        assert_eq!(s2.active_weapon_slot, Some(0));
+        assert_eq!(s2.arms_action, Some(ArmsAction::Equip));
+        assert!(
+            sim.loadout_revision() > rev_before,
+            "loadout_revision must bump on pistol cabinet equip"
+        );
+        let synced = s2
+            .loadout_slots_sync
+            .as_ref()
+            .expect("loadout_slots_sync must carry newly equipped starter pistol");
+        assert_eq!(synced.len(), 1);
+        assert_eq!(
+            synced[0].balance_path.as_deref(),
+            Some(STARTER_PISTOL_BALANCE_PATH)
+        );
+        assert!(
+            sim.early_campaign()
+                .unwrap()
+                .save_state()
+                .has_story_flag(FLAG_GOT_FIRST_GUN)
+        );
+
+        // Step 3: Continuing a Glacial_P save that ALREADY has FLAG_GOT_FIRST_GUN equips starter pistol
+        // automatically instead of leaving the player unarmed.
+        let mut resumed_save = CampaignSaveState::new_game_opening();
+        resumed_save.mark_story_flag(FLAG_GOT_FIRST_GUN);
+        let resumed = PlayWorld::new(
+            open_floor_world(),
+            Mover::spawn(MovementParams::maya(), [0.0, 0.0, 44.0], Rotator::new(0, 0, 0)),
+            None,
+            Rc::new(RefCell::new(PlayStats::default())),
+        )
+        .with_map_name("Glacial_P")
+        .with_loadout(PlayLoadout::new(Vec::new()))
+        .with_starter_pistol_slot(Some(pre_rolled))
+        .with_campaign_save(resumed_save);
+        assert!(
+            !resumed.is_unarmed(),
+            "save with FLAG_GOT_FIRST_GUN must restore armed starter pistol"
         );
     }
 }

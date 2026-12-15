@@ -35,11 +35,17 @@
 //! payloads, verbatim Gearbox dialogue lines, or invented binary offsets appear in this file.
 
 use std::collections::VecDeque;
+use std::path::Path;
 
+use ow_assets::scene::Scene;
 use ow_assets::story_cast::{StoryActorArchetype, StoryAnimRole};
 use ow_assets::swf_movie::resolve_echo_portrait_url;
+use ow_core::DetSet;
 use ow_core::num::{atan2_f64, cos_f64, sin_f64, sqrt_f64};
 use ow_mission::interactive::PLAYER_INTERACTION_DISTANCE;
+use ow_object::prefix::PropertyPrefix;
+use ow_package::package::Package;
+use ow_package::props::{self, NoArrayTypes, PropEntry, PropValue};
 use ow_save::campaign::{
     FLAG_BOOM_BEWM_DEFEATED, FLAG_CAPTAIN_FLYNT_DEFEATED, FLAG_CLAPTRAP_EYE_RETURNED,
     FLAG_FIRST_GUN_LOOTED, FLAG_HUD_BOOTED, FLAG_KNUCKLE_DRAGGER_DEFEATED,
@@ -368,6 +374,352 @@ pub struct EarlyCampaignDamageOutcome {
     pub total_damage_dealt: f32,
 }
 
+/// Dynamically discovered runtime world-space coordinates (`[x, y, z]` uu) for Chapter 1
+/// (`Glacial_P` / Windshear Waste) story landmarks read from the loaded [`Scene`]'s `.upk`
+/// packages (`UNVERIFIED` host anchor mapping; zero hardcoded map coordinates).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CookedChapter1Anchors {
+    /// Placed `WillowAIPawn` whose class, archetype, or path matches `ClapTrap` (`Pawn_ClapTrap`).
+    pub claptrap_hub: Option<[f32; 3]>,
+    /// Placed `WillowInteractiveObject` whose `InteractiveObjectDefinition` matches `Ep1_WeaponLocker`.
+    pub pistol_cabinet: Option<[f32; 3]>,
+    /// Placed `WillowInteractiveObject` whose `InteractiveObjectDefinition` matches `GenericButton`.
+    pub power_switch: Option<[f32; 3]>,
+    /// Placed `PopulationOpportunityDen` or `WillowAIPawn` whose references match `KnuckleDragger`
+    /// (`PopDef_PrimalBeastKnuckleDragger`).
+    pub knuckle_dragger: Option<[f32; 3]>,
+}
+
+impl CookedChapter1Anchors {
+    /// Returns a copy with any non-finite coordinate cleared to `None`.
+    pub fn sanitized(self) -> Self {
+        Self {
+            claptrap_hub: self.claptrap_hub.filter(|p| is_finite_vec3(*p)),
+            pistol_cabinet: self.pistol_cabinet.filter(|p| is_finite_vec3(*p)),
+            power_switch: self.power_switch.filter(|p| is_finite_vec3(*p)),
+            knuckle_dragger: self.knuckle_dragger.filter(|p| is_finite_vec3(*p)),
+        }
+    }
+
+    /// Returns `true` when at least one finite Chapter 1 anchor coordinate is populated.
+    pub fn has_any(&self) -> bool {
+        self.claptrap_hub.is_some()
+            || self.pistol_cabinet.is_some()
+            || self.power_switch.is_some()
+            || self.knuckle_dragger.is_some()
+    }
+}
+
+#[derive(Default)]
+struct Chapter1AnchorCandidates {
+    claptrap_hub: Vec<(String, [f32; 3])>,
+    pistol_cabinet: Vec<(String, [f32; 3])>,
+    power_switch: Vec<(String, [f32; 3])>,
+    knuckle_dragger: Vec<(String, [f32; 3])>,
+}
+
+impl Chapter1AnchorCandidates {
+    fn finalize(mut self) -> CookedChapter1Anchors {
+        let pick = |list: &mut Vec<(String, [f32; 3])>| -> Option<[f32; 3]> {
+            list.sort_by(|a, b| a.0.cmp(&b.0));
+            list.first().map(|(_, pos)| *pos)
+        };
+        CookedChapter1Anchors {
+            claptrap_hub: pick(&mut self.claptrap_hub),
+            pistol_cabinet: pick(&mut self.pistol_cabinet),
+            power_switch: pick(&mut self.power_switch),
+            knuckle_dragger: pick(&mut self.knuckle_dragger),
+        }
+        .sanitized()
+    }
+}
+
+fn is_default_subobject_path(path: &str) -> bool {
+    path.split('.')
+        .any(|seg| seg.len() >= 9 && seg[..9].eq_ignore_ascii_case("default__"))
+}
+
+fn read_placed_actor_props(pkg: &Package, export_idx: i32) -> Option<Vec<PropEntry>> {
+    for prefix in [PropertyPrefix::PlacedActor, PropertyPrefix::Ordinary] {
+        if let Ok(stream) = props::read_tagged(pkg, export_idx, prefix.bytes(), &NoArrayTypes) {
+            return Some(stream.entries);
+        }
+    }
+    None
+}
+
+fn anchor_prop_vec3(entries: &[PropEntry], name: &str) -> Option<[f32; 3]> {
+    let PropValue::Struct { fields, .. } = &entries.iter().find(|e| e.name == name)?.value else {
+        return None;
+    };
+    let axis = |k: &str| match fields.iter().find(|f| f.name == k).map(|f| &f.value) {
+        Some(PropValue::Float(v)) if v.is_finite() => Some(*v),
+        _ => None,
+    };
+    let pos = [axis("X")?, axis("Y")?, axis("Z")?];
+    is_finite_vec3(pos).then_some(pos)
+}
+
+fn anchor_prop_object(entries: &[PropEntry], name: &str) -> Option<i32> {
+    match entries.iter().find(|e| e.name == name).map(|e| &e.value) {
+        Some(PropValue::Object(r)) if *r != 0 => Some(*r),
+        _ => None,
+    }
+}
+
+fn collect_object_ref_paths(
+    pkg: &Package,
+    export_idx: i32,
+    entries: &[PropEntry],
+    out: &mut Vec<String>,
+) {
+    fn walk_value(
+        pkg: &Package,
+        export_idx: i32,
+        value: &PropValue,
+        depth: u8,
+        out: &mut Vec<String>,
+    ) {
+        match value {
+            PropValue::Object(r) if *r != 0 => {
+                if let Ok(path) = pkg.path_of(*r)
+                    && !path.is_empty()
+                {
+                    out.push(path);
+                }
+                if depth == 0
+                    && *r > 0
+                    && *r != export_idx
+                    && let Some(sub) = read_placed_actor_props(pkg, *r)
+                {
+                    for sub_entry in &sub {
+                        if matches!(
+                            sub_entry.name.as_str(),
+                            "PopulationDef"
+                                | "BalanceDefinition"
+                                | "PawnBalanceDefinition"
+                                | "SpawnFactory"
+                                | "AIPawnArchetype"
+                                | "SpawnedActorClass"
+                        ) {
+                            walk_value(pkg, *r, &sub_entry.value, 1, out);
+                        }
+                    }
+                }
+            }
+            PropValue::Name(s) | PropValue::Str(s)
+                if !s.is_empty() && !s.eq_ignore_ascii_case("None") =>
+            {
+                out.push(s.clone());
+            }
+            PropValue::Array(items) => {
+                for item in items {
+                    walk_value(pkg, export_idx, item, depth, out);
+                }
+            }
+            PropValue::Struct { fields, .. } => {
+                for field in fields {
+                    walk_value(pkg, export_idx, &field.value, depth, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for entry in entries {
+        walk_value(pkg, export_idx, &entry.value, 0, out);
+    }
+}
+
+fn discover_streaming_sublevel_names(pkg: &Package) -> Vec<String> {
+    let mut sublevels = Vec::new();
+    let count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
+    for idx in 1..=count {
+        let Ok(exp) = pkg.object(idx) else {
+            continue;
+        };
+        if exp.class == 0 {
+            continue;
+        }
+        let Ok(class_path) = pkg.path_of(exp.class) else {
+            continue;
+        };
+        let leaf = class_path.rsplit('.').next().unwrap_or(&class_path);
+        if !leaf.starts_with("LevelStreaming") {
+            continue;
+        }
+        if let Ok(stream) = props::read_tagged(pkg, idx, PropertyPrefix::Ordinary.bytes(), &NoArrayTypes)
+            && let Some(PropValue::Name(name) | PropValue::Str(name)) = stream
+                .entries
+                .iter()
+                .find(|e| e.name == "PackageName")
+                .map(|e| &e.value)
+            && !name.is_empty()
+            && !name.eq_ignore_ascii_case("None")
+        {
+            sublevels.push(name.clone());
+        }
+    }
+    sublevels
+}
+
+fn resolve_scene_level_upk(cooked: &Path, level_name: &str) -> Option<std::path::PathBuf> {
+    let trimmed = level_name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let filename = if trimmed.ends_with(".upk") || trimmed.ends_with(".UPK") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}.upk")
+    };
+    let candidate = ow_core::install::resolve_or_join(cooked, &filename).ok()?;
+    candidate.is_file().then_some(candidate)
+}
+
+fn scan_package_for_chapter1_anchors(pkg: &Package, out: &mut Chapter1AnchorCandidates) {
+    let pkg_key = pkg.name.to_ascii_lowercase();
+    let count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
+    for idx in 1..=count {
+        let Ok(exp) = pkg.object(idx) else {
+            continue;
+        };
+        if exp.class == 0 {
+            continue;
+        }
+        let Ok(obj_path) = pkg.path_of(idx) else {
+            continue;
+        };
+        if is_default_subobject_path(&obj_path) {
+            continue;
+        }
+        let Ok(class_path) = pkg.path_of(exp.class) else {
+            continue;
+        };
+        let class_short = class_path.rsplit('.').next().unwrap_or(&class_path);
+        let is_interactive = class_short.eq_ignore_ascii_case("WillowInteractiveObject");
+        let is_ai_pawn = class_short.eq_ignore_ascii_case("WillowAIPawn");
+        let is_pop_den = matches!(
+            class_short,
+            "PopulationOpportunityDen"
+                | "WillowPopulationOpportunityDen"
+                | "WillowPopulationPoint"
+                | "PopulationPoint"
+        );
+        if !is_interactive && !is_ai_pawn && !is_pop_den {
+            continue;
+        }
+
+        let Some(entries) = read_placed_actor_props(pkg, idx) else {
+            continue;
+        };
+        let Some(location) = anchor_prop_vec3(&entries, "Location") else {
+            continue;
+        };
+        let sort_key = format!("{pkg_key}:{}", obj_path.to_ascii_lowercase());
+
+        if is_interactive {
+            if let Some(def_ref) = anchor_prop_object(&entries, "InteractiveObjectDefinition")
+                && let Ok(def_path) = pkg.path_of(def_ref)
+            {
+                let def_lower = def_path.to_ascii_lowercase();
+                if def_lower.contains("ep1_weaponlocker") {
+                    out.pistol_cabinet.push((sort_key.clone(), location));
+                }
+                if def_lower.contains("genericbutton") {
+                    out.power_switch.push((sort_key, location));
+                }
+            }
+            continue;
+        }
+
+        let mut hints = vec![obj_path.clone(), class_path.clone()];
+        if exp.archetype != 0
+            && let Ok(arch_path) = pkg.path_of(exp.archetype)
+        {
+            hints.push(arch_path);
+        }
+        collect_object_ref_paths(pkg, idx, &entries, &mut hints);
+
+        let matches_any = |needle: &str| {
+            hints
+                .iter()
+                .any(|h| h.to_ascii_lowercase().contains(needle))
+        };
+
+        if is_ai_pawn && (matches_any("pawn_claptrap") || matches_any("claptrap")) {
+            out.claptrap_hub.push((sort_key.clone(), location));
+        }
+        if (is_pop_den || is_ai_pawn)
+            && (matches_any("popdef_primalbeastknuckledragger")
+                || matches_any("knuckledragger")
+                || matches_any("knuckle_dragger"))
+        {
+            out.knuckle_dragger.push((sort_key, location));
+        }
+    }
+}
+
+/// Scans an explicit slice of already-loaded `.upk` packages read-only for Chapter 1 landmark
+/// anchors (`Ep1_WeaponLocker`, `GenericButton`, `Pawn_ClapTrap`, `KnuckleDragger`) using
+/// deterministic first-sorted-path selection (**UNVERIFIED** host extraction).
+pub fn discover_cooked_chapter1_anchors_in_packages(packages: &[&Package]) -> CookedChapter1Anchors {
+    let mut candidates = Chapter1AnchorCandidates::default();
+    for pkg in packages {
+        scan_package_for_chapter1_anchors(pkg, &mut candidates);
+    }
+    candidates.finalize()
+}
+
+/// Dynamically scans the loaded [`Scene`]'s persistent and streamed level `.upk` packages
+/// read-only at runtime for Chapter 1 (`Glacial_P` / Windshear Waste) landmark anchors:
+/// - `WillowInteractiveObject` -> `InteractiveObjectDefinition` matching `Ep1_WeaponLocker` (`pistol_cabinet`)
+/// - `WillowInteractiveObject` -> `InteractiveObjectDefinition` matching `GenericButton` (`power_switch`)
+/// - `WillowAIPawn` matching `ClapTrap` (`Pawn_ClapTrap`) (`claptrap_hub`)
+/// - `PopulationOpportunityDen` / `WillowAIPawn` matching `KnuckleDragger` (`PopDef_PrimalBeastKnuckleDragger`) (`knuckle_dragger`)
+///
+/// Skips `Default__` exports, rejects non-finite coordinates, and resolves duplicates via
+/// deterministic first-sorted-path selection (**UNVERIFIED** host extraction; zero hardcoded map
+/// coordinates).
+pub fn discover_cooked_chapter1_anchors(scene: &Scene) -> CookedChapter1Anchors {
+    let cooked = &scene.assets.tfc_root;
+    let mut queue: Vec<String> = scene.levels.iter().map(|lvl| lvl.name.clone()).collect();
+    if queue.is_empty() && !scene.map.trim().is_empty() {
+        queue.push(scene.map.clone());
+    }
+
+    let mut seen_packages: DetSet<String> = DetSet::new();
+    let mut candidates = Chapter1AnchorCandidates::default();
+    let mut cursor = 0usize;
+
+    while cursor < queue.len() {
+        let raw_name = queue[cursor].clone();
+        cursor += 1;
+        let Some(pkg_path) = resolve_scene_level_upk(cooked, &raw_name) else {
+            continue;
+        };
+        let stem_key = pkg_path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if !seen_packages.insert(stem_key) {
+            continue;
+        }
+        let Ok(pkg) = Package::load(&pkg_path) else {
+            continue;
+        };
+        for sub in discover_streaming_sublevel_names(&pkg) {
+            let sub_key = sub.to_ascii_lowercase();
+            if !seen_packages.contains(&sub_key) {
+                queue.push(sub);
+            }
+        }
+        scan_package_for_chapter1_anchors(&pkg, &mut candidates);
+    }
+
+    candidates.finalize()
+}
+
 /// Complete per-frame world, HUD, audio, boss-card, and level-travel presentation snapshot emitted
 /// by [`EarlyCampaignController::step`] (`UNVERIFIED` host stand-in).
 #[non_exhaustive]
@@ -605,6 +957,7 @@ pub struct EarlyCampaignController {
     mode: MapMode,
     spawn_origin_uu: [f32; 3],
     spawn_yaw_rad: f32,
+    cooked_ch1_anchors: CookedChapter1Anchors,
     save: CampaignSaveState,
     kismet: StoryKismetRunner,
     interactables: StoryInteractablesState,
@@ -729,6 +1082,7 @@ impl EarlyCampaignController {
             mode,
             spawn_origin_uu: origin,
             spawn_yaw_rad: spawn_yaw,
+            cooked_ch1_anchors: CookedChapter1Anchors::default(),
             save,
             kismet,
             interactables,
@@ -753,6 +1107,76 @@ impl EarlyCampaignController {
             next_fanfare_seq: 1,
             next_bootup_seq: 1,
         }
+    }
+
+    /// Overrides Chapter 1 (`Glacial_P` / Windshear Waste) landmark placements with dynamically
+    /// discovered runtime [`CookedChapter1Anchors`] (`pistol_cabinet`, `power_switch`,
+    /// `knuckle_dragger`, and post-follow `claptrap_hub`), preserving spawn-relative fallbacks for
+    /// any `None` or non-finite anchor and keeping Claptrap near spawn at fresh Chapter 1 start so
+    /// the opening `follow_claptrap` framing stays intact (**UNVERIFIED** host placement).
+    pub fn with_cooked_chapter1_anchors(mut self, anchors: CookedChapter1Anchors) -> Self {
+        let sanitized = anchors.sanitized();
+        self.cooked_ch1_anchors = sanitized;
+        if self.mode != MapMode::Chapter1Glacial {
+            return self;
+        }
+
+        if let Some(pos) = sanitized.pistol_cabinet
+            && let Some(cab) = self
+                .interactables
+                .items_mut()
+                .iter_mut()
+                .find(|it| it.id.eq_ignore_ascii_case(INTERACTABLE_PISTOL_CABINET))
+        {
+            cab.position_uu = pos;
+        }
+
+        if let Some(pos) = sanitized.power_switch
+            && let Some(sw) = self
+                .interactables
+                .items_mut()
+                .iter_mut()
+                .find(|it| it.id.eq_ignore_ascii_case(INTERACTABLE_CLAPTRAP_POWER_SWITCH))
+        {
+            sw.position_uu = pos;
+        }
+
+        if let Some(pos) = sanitized.knuckle_dragger {
+            if let Some(kd) = self.actors.iter_mut().find(|a| a.id == "knuckle_dragger") {
+                kd.feet_pos_uu = pos;
+            }
+            if let Some(m1) = self.actors.iter_mut().find(|a| a.id == "glacial_monglet_1") {
+                m1.feet_pos_uu = anchor_yaw(pos, self.spawn_yaw_rad, [-120.0, -140.0, 0.0]);
+            }
+            if let Some(m2) = self.actors.iter_mut().find(|a| a.id == "glacial_monglet_2") {
+                m2.feet_pos_uu = anchor_yaw(pos, self.spawn_yaw_rad, [-120.0, 140.0, 0.0]);
+            }
+            if let Some(eye) = self
+                .interactables
+                .items_mut()
+                .iter_mut()
+                .find(|it| it.id.eq_ignore_ascii_case(INTERACTABLE_CLAPTRAP_EYE))
+            {
+                eye.position_uu = [pos[0], pos[1], pos[2] + 25.0];
+            }
+        }
+
+        let followed = self.has_completed_objective(MISSION_MY_FIRST_GUN, "follow_claptrap");
+        let got_gun = self.save.has_story_flag(FLAG_GOT_FIRST_GUN)
+            || self.save.has_story_flag(FLAG_FIRST_GUN_LOOTED);
+        if (followed || got_gun)
+            && let Some(hub) = sanitized.claptrap_hub
+            && let Some(ct) = self.actors.iter_mut().find(|a| a.id == "claptrap")
+        {
+            ct.feet_pos_uu = hub;
+        }
+
+        self
+    }
+
+    /// Returns the active Chapter 1 cooked landmark anchors attached to this controller.
+    pub fn cooked_chapter1_anchors(&self) -> CookedChapter1Anchors {
+        self.cooked_ch1_anchors
     }
 
     /// Advances story triggers, timers, Kismet signals, boss intro cards, NPC facing/animations,
@@ -1538,8 +1962,12 @@ impl EarlyCampaignController {
         if !newly_done {
             return;
         }
-        // Move Claptrap toward the pistol cabinet and unlock the cabinet pickup.
-        let shelter_pos = anchor_yaw(self.spawn_origin_uu, self.spawn_yaw_rad, [520.0, 90.0, 0.0]);
+        // Move Claptrap toward the pistol cabinet / cooked hub and unlock the cabinet pickup.
+        let shelter_pos = self
+            .cooked_ch1_anchors
+            .claptrap_hub
+            .filter(|p| is_finite_vec3(*p))
+            .unwrap_or_else(|| anchor_yaw(self.spawn_origin_uu, self.spawn_yaw_rad, [520.0, 90.0, 0.0]));
         if let Some(ct) = self.actors.iter_mut().find(|a| a.id == "claptrap") {
             ct.feet_pos_uu = shelter_pos;
             ct.talk_timer_sec = NPC_TALK_ANIM_SEC;
@@ -1567,10 +1995,15 @@ impl EarlyCampaignController {
         if self.interactables.get_by_id(INTERACTABLE_PISTOL_CABINET).is_some() {
             return;
         }
+        let cab_pos = self
+            .cooked_ch1_anchors
+            .pistol_cabinet
+            .filter(|p| is_finite_vec3(*p))
+            .unwrap_or_else(|| anchor_yaw(self.spawn_origin_uu, self.spawn_yaw_rad, [600.0, 120.0, 45.0]));
         let mut cabinet = StoryInteractable::story_pickup(
             INTERACTABLE_PISTOL_CABINET,
             "Pistol Cabinet",
-            anchor_yaw(self.spawn_origin_uu, self.spawn_yaw_rad, [600.0, 120.0, 45.0]),
+            cab_pos,
             Some("starter_pistol".to_string()),
         )
         .with_prompt("[E] Loot Pistol Cabinet");
@@ -4336,7 +4769,8 @@ mod tests {
         );
         let profile = ch1.campaign_start_profile();
         assert_eq!(profile.level, 1);
-        assert_eq!(profile.max_health, 80.0);
+        assert_eq!(profile.max_health, 90.0);
+        assert!(profile.starts_unarmed);
         assert!(!profile.equip_starter_shield);
         assert_eq!(profile.starting_grenades, 0);
         assert_eq!(profile.starting_eridium, 0);
@@ -4430,5 +4864,238 @@ mod tests {
             fallback_lo.as_ref().unwrap().slots[0].balance_path.as_deref(),
             Some(STARTER_PISTOL_BALANCE_PATH)
         );
+    }
+
+    #[test]
+    fn cooked_chapter1_anchors_override_landmarks_and_preserve_fallbacks() {
+        let origin = [100.0, -50.0, 20.0];
+        let baseline = EarlyCampaignController::for_map(
+            "Glacial_P",
+            origin,
+            CampaignSaveState::new_game_opening(),
+            LevelTravelPortalSet::empty(),
+        );
+        let default_cab = baseline
+            .interactables()
+            .get_by_id(INTERACTABLE_PISTOL_CABINET)
+            .unwrap()
+            .position_uu;
+        let default_sw = baseline
+            .interactables()
+            .get_by_id(INTERACTABLE_CLAPTRAP_POWER_SWITCH)
+            .unwrap()
+            .position_uu;
+        let default_kd = baseline
+            .actors
+            .iter()
+            .find(|a| a.id == "knuckle_dragger")
+            .unwrap()
+            .feet_pos_uu;
+        let default_ct = baseline
+            .actors
+            .iter()
+            .find(|a| a.id == "claptrap")
+            .unwrap()
+            .feet_pos_uu;
+
+        // Synthetic coordinates only (never real map coordinates).
+        let syn_hub = [1420.0, 310.0, 88.0];
+        let syn_cab = [1560.0, 420.0, 95.0];
+        let syn_sw = [2100.0, -280.0, 110.0];
+        let syn_kd = [3850.0, 640.0, 145.0];
+        let anchors = CookedChapter1Anchors {
+            claptrap_hub: Some(syn_hub),
+            pistol_cabinet: Some(syn_cab),
+            power_switch: Some(syn_sw),
+            knuckle_dragger: Some(syn_kd),
+        };
+        let mut anchored = EarlyCampaignController::for_map(
+            "Glacial_P",
+            origin,
+            CampaignSaveState::new_game_opening(),
+            LevelTravelPortalSet::empty(),
+        )
+        .with_cooked_chapter1_anchors(anchors);
+
+        assert_eq!(
+            anchored
+                .interactables()
+                .get_by_id(INTERACTABLE_PISTOL_CABINET)
+                .unwrap()
+                .position_uu,
+            syn_cab
+        );
+        assert_eq!(
+            anchored
+                .interactables()
+                .get_by_id(INTERACTABLE_CLAPTRAP_POWER_SWITCH)
+                .unwrap()
+                .position_uu,
+            syn_sw
+        );
+        assert_eq!(
+            anchored
+                .actors
+                .iter()
+                .find(|a| a.id == "knuckle_dragger")
+                .unwrap()
+                .feet_pos_uu,
+            syn_kd
+        );
+        // Fresh Chapter 1 start keeps Claptrap near spawn for the opening follow-Claptrap framing.
+        assert_eq!(
+            anchored
+                .actors
+                .iter()
+                .find(|a| a.id == "claptrap")
+                .unwrap()
+                .feet_pos_uu,
+            default_ct
+        );
+        // Approaching Claptrap completes `follow_claptrap` and moves Claptrap to `claptrap_hub`.
+        let mut doors = DoorsState::empty();
+        let _ = anchored.step(0.05, default_ct, 0.0, &mut doors);
+        assert_eq!(
+            anchored
+                .actors
+                .iter()
+                .find(|a| a.id == "claptrap")
+                .unwrap()
+                .feet_pos_uu,
+            syn_hub
+        );
+
+        // Partial anchors (`None` and non-finite entries) preserve spawn-relative fallbacks.
+        let partial = EarlyCampaignController::for_map(
+            "Glacial_P",
+            origin,
+            CampaignSaveState::new_game_opening(),
+            LevelTravelPortalSet::empty(),
+        )
+        .with_cooked_chapter1_anchors(CookedChapter1Anchors {
+            claptrap_hub: Some([f32::NAN, 0.0, 0.0]),
+            pistol_cabinet: Some(syn_cab),
+            power_switch: None,
+            knuckle_dragger: Some([f32::INFINITY, 1.0, 2.0]),
+        });
+        assert_eq!(
+            partial
+                .interactables()
+                .get_by_id(INTERACTABLE_PISTOL_CABINET)
+                .unwrap()
+                .position_uu,
+            syn_cab
+        );
+        assert_eq!(
+            partial
+                .interactables()
+                .get_by_id(INTERACTABLE_CLAPTRAP_POWER_SWITCH)
+                .unwrap()
+                .position_uu,
+            default_sw
+        );
+        assert_eq!(
+            partial
+                .actors
+                .iter()
+                .find(|a| a.id == "knuckle_dragger")
+                .unwrap()
+                .feet_pos_uu,
+            default_kd
+        );
+        assert_ne!(default_cab, syn_cab);
+    }
+
+    #[test]
+    fn discover_cooked_chapter1_anchors_scans_synthetic_scene_packages_deterministically() {
+        use ow_assets::scene::{Scene, SceneAssets};
+        use ow_package::testkit::{Export, PackageBuilder};
+
+        let mut b = PackageBuilder::new_empty();
+        let core_pkg = b.add_import("Core", "Package", 0, "WillowGame");
+        let cls_io = b.add_import("Core", "Class", core_pkg, "WillowInteractiveObject");
+        let cls_ai = b.add_import("Core", "Class", core_pkg, "WillowAIPawn");
+        let cls_den = b.add_import("Core", "Class", core_pkg, "PopulationOpportunityDen");
+        let def_pkg = b.add_import("Core", "Package", 0, "SynDef");
+        let def_locker = b.add_import("WillowGame", "InteractiveObjectDefinition", def_pkg, "Ep1_WeaponLocker_Syn");
+        let def_button = b.add_import("WillowGame", "InteractiveObjectDefinition", def_pkg, "GenericButton_Syn");
+        let arch_ct = b.add_import("WillowGame", "WillowAIPawn", def_pkg, "Pawn_ClapTrap_Syn");
+        let def_kd = b.add_import(
+            "WillowGame",
+            "PopulationDefinition",
+            def_pkg,
+            "PopDef_PrimalBeastKnuckleDragger_Syn",
+        );
+
+        let vec_bytes = |v: [f32; 3]| -> Vec<u8> {
+            v.iter().flat_map(|c| c.to_le_bytes()).collect()
+        };
+
+        // 1. Default__ export must be skipped even though it has valid Location + Ep1_WeaponLocker.
+        let mut default_payload = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+        default_payload.extend(b.struct_tag("Location", "Vector", &vec_bytes([9999.0, 9999.0, 9999.0])));
+        default_payload.extend(b.object_tag("InteractiveObjectDefinition", def_locker));
+        default_payload.extend(b.none());
+        b.add_export_with(Export::new(cls_io, "Default__WillowInteractiveObject", default_payload));
+
+        // 2. Two weapon lockers added out of sorted order: `Locker_A` must win deterministically over `Locker_Z`.
+        let mut locker_z = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+        locker_z.extend(b.struct_tag("Location", "Vector", &vec_bytes([500.0, 600.0, 70.0])));
+        locker_z.extend(b.object_tag("InteractiveObjectDefinition", def_locker));
+        locker_z.extend(b.none());
+        b.add_export_with(Export::new(cls_io, "WillowInteractiveObject_Z", locker_z));
+
+        let mut locker_a = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+        locker_a.extend(b.struct_tag("Location", "Vector", &vec_bytes([111.0, 222.0, 33.0])));
+        locker_a.extend(b.object_tag("InteractiveObjectDefinition", def_locker));
+        locker_a.extend(b.none());
+        b.add_export_with(Export::new(cls_io, "WillowInteractiveObject_A", locker_a));
+
+        // 3. GenericButton power switch + a NaN-location duplicate that must be ignored.
+        let mut btn_nan = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+        btn_nan.extend(b.struct_tag("Location", "Vector", &vec_bytes([f32::NAN, 0.0, 0.0])));
+        btn_nan.extend(b.object_tag("InteractiveObjectDefinition", def_button));
+        btn_nan.extend(b.none());
+        b.add_export_with(Export::new(cls_io, "Button_0_Bad", btn_nan));
+
+        let mut btn_ok = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+        btn_ok.extend(b.struct_tag("Location", "Vector", &vec_bytes([333.0, -444.0, 55.0])));
+        btn_ok.extend(b.object_tag("InteractiveObjectDefinition", def_button));
+        btn_ok.extend(b.none());
+        b.add_export_with(Export::new(cls_io, "Button_1_Good", btn_ok));
+
+        // 4. Placed WillowAIPawn with Pawn_ClapTrap archetype.
+        let mut ct_payload = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+        ct_payload.extend(b.struct_tag("Location", "Vector", &vec_bytes([777.0, 888.0, 99.0])));
+        ct_payload.extend(b.none());
+        let mut ct_export = Export::new(cls_ai, "WillowAIPawn_0", ct_payload);
+        ct_export.archetype = arch_ct;
+        b.add_export_with(ct_export);
+
+        // 5. Placed PopulationOpportunityDen referencing PopDef_PrimalBeastKnuckleDragger.
+        let mut kd_payload = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+        kd_payload.extend(b.struct_tag("Location", "Vector", &vec_bytes([1234.0, -567.0, 89.0])));
+        kd_payload.extend(b.object_tag("PopulationDef", def_kd));
+        kd_payload.extend(b.none());
+        b.add_export_with(Export::new(cls_den, "PopulationOpportunityDen_0", kd_payload));
+
+        let bytes = b.build();
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "ow_ch1_anchors_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let pkg_path = tmp_dir.join("SynGlacial_P.upk");
+        std::fs::write(&pkg_path, &bytes).unwrap();
+
+        let scene = Scene::empty("SynGlacial_P", SceneAssets::new(&tmp_dir));
+        let discovered = discover_cooked_chapter1_anchors(&scene);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        assert_eq!(discovered.pistol_cabinet, Some([111.0, 222.0, 33.0]));
+        assert_eq!(discovered.power_switch, Some([333.0, -444.0, 55.0]));
+        assert_eq!(discovered.claptrap_hub, Some([777.0, 888.0, 99.0]));
+        assert_eq!(discovered.knuckle_dragger, Some([1234.0, -567.0, 89.0]));
     }
 }
