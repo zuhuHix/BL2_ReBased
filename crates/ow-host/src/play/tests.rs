@@ -8380,7 +8380,7 @@ fn parity_wire_campaign_start_profile_glacial_hud_and_sanctuary_preservation() {
     use crate::loadout::{CampaignStartProfile, DEFAULT_LOADOUT_LEVEL};
     use crate::play::ui_layer::bl2_hud_state_from_sim_snapshot;
 
-    // 1. Glacial_P campaign start profile: Lv 1, 90 HP (live-confirmed `round(80 * 1.13^1)`), 0 shield (no blue shield bar), 0/0 grenades, $0, 0 Eridium.
+    // 1. Glacial_P campaign start profile: Lv 1, 90 HP (`80 * 1.13^1` live-confirmed base; integer rounding UNVERIFIED host HUD convention), 0 shield (no blue shield bar), 0/0 grenades, $0, 0 Eridium.
     let glacial_profile = CampaignStartProfile::for_map("Glacial_P");
     let glacial_inv = InventoryState::with_campaign_profile(&glacial_profile, Vec::new());
     let mut glacial_sim = PlayWorld::new(

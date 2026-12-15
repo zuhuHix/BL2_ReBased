@@ -1402,13 +1402,10 @@ pub struct ArmsLayer {
     drawn_at: Duration,
     /// Simulated seconds not yet advanced: less than one step after each frame.
     carry: f64,
-    /// When `true`, keeps Maya's hands in the `1st_Person_Unarmed` idle pose (`default: false`).
-    unarmed: bool,
 }
 
 impl ArmsLayer {
     pub fn new(arms: Arms) -> ArmsLayer {
-        let unarmed = arms.is_unarmed();
         ArmsLayer {
             arms,
             materials: Vec::new(),
@@ -1421,7 +1418,6 @@ impl ArmsLayer {
             sim_time: Duration::ZERO,
             drawn_at: Duration::ZERO,
             carry: 0.0,
-            unarmed,
         }
     }
 
@@ -1444,13 +1440,12 @@ impl ArmsLayer {
 
     /// Toggles Maya's unarmed hands stance (`1st_Person_Unarmed` idle clip; suppresses weapon fire/reload clips).
     pub fn set_unarmed(&mut self, unarmed: bool) {
-        self.unarmed = unarmed;
         self.arms.set_unarmed(unarmed);
     }
 
     /// Whether Maya's first-person arms are currently in the unarmed stance (`1st_Person_Unarmed`).
     pub fn is_unarmed(&self) -> bool {
-        self.unarmed
+        self.arms.is_unarmed()
     }
 
     /// Whether the underlying arms use procedural 2-bone IK fallback rather than real `.upk` / `.psa` clips.

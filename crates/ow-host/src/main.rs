@@ -2679,11 +2679,15 @@ fn prepare_windowed_play_map(
                     .has_story_flag(ow_save::campaign::FLAG_FIRST_GUN_LOOTED)
         });
     if !fast_menu_mode {
+        let starts_unarmed_effective = campaign_profile.starts_unarmed
+            && !already_has_first_gun
+            && parsed_weapon_spec.is_none()
+            && roll_guns.is_empty();
         println!(
             "campaign start profile: {map} (Lv {}, {} HP, unarmed={}, shield={}, grenades={}, eridium={}, ${})",
             campaign_profile.level,
             ow_core::fmt::fmt_f(f64::from(campaign_profile.max_health), 0),
-            campaign_profile.starts_unarmed && !already_has_first_gun,
+            starts_unarmed_effective,
             campaign_profile.equip_starter_shield,
             campaign_profile.starting_grenades,
             campaign_profile.starting_eridium,
@@ -4033,16 +4037,18 @@ fn prepare_windowed_play_map(
         );
     }
 
+    let map_leaf_lower = map
+        .trim()
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(&map)
+        .to_ascii_lowercase();
+    let map_stem_lower = map_leaf_lower
+        .strip_suffix(".upk")
+        .unwrap_or(&map_leaf_lower);
     let cooked_ch1_anchors = if !is_menu_map
         && matches!(
-            map.trim()
-                .rsplit(['/', '\\'])
-                .next()
-                .unwrap_or(&map)
-                .trim_end_matches(".upk")
-                .trim_end_matches(".UPK")
-                .to_ascii_lowercase()
-                .as_str(),
+            map_stem_lower,
             "glacial_p" | "glacial" | "glacialintro_p" | "glacialintro" | "windshearwaste"
         ) {
         let anchors = ow_host::early_campaign::discover_cooked_chapter1_anchors(&scene);

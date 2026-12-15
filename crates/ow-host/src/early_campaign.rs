@@ -435,8 +435,11 @@ impl Chapter1AnchorCandidates {
 }
 
 fn is_default_subobject_path(path: &str) -> bool {
-    path.split('.')
-        .any(|seg| seg.len() >= 9 && seg[..9].eq_ignore_ascii_case("default__"))
+    path.split('.').any(|seg| {
+        seg.as_bytes()
+            .get(..9)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"default__"))
+    })
 }
 
 fn read_placed_actor_props(pkg: &Package, export_idx: i32) -> Option<Vec<PropEntry>> {
