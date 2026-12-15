@@ -432,8 +432,11 @@ const INSPECTED_BASE_COLOR_FALLBACKS: &[InspectedColorFallback] = &[
 ];
 
 /// Base linear RGB snow albedo used when blending world-up snow top-coating on materials carrying
-/// cooked `sw_EnableSnowOnTop = true` or cooked glacier/ice-rock snow caps (UNVERIFIED host visual approximation).
-pub const SNOW_OVERLAY_BASE_LINEAR: [f32; 3] = [0.64, 0.68, 0.72];
+/// cooked `sw_EnableSnowOnTop = true` or cooked glacier/ice-rock snow caps (calibrated to cooked
+/// `Prop_Terrain.Textures.Snow_Dif` linear reflectance `~0.30` rather than clipped bright white so
+/// snow-dusted corpses, props, and wreckage blend naturally with snow terrain; UNVERIFIED host
+/// visual approximation).
+pub const SNOW_OVERLAY_BASE_LINEAR: [f32; 3] = [0.32, 0.35, 0.38];
 
 /// Empirically inspected glacier and ice-rock base materials whose stripped cooked graphs blend a
 /// snow diffuse (`Snow_Dif` / `SnowDrift_01_Dif`) onto upward-facing rock/ice tops (UNVERIFIED host approximation).

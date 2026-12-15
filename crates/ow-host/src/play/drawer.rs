@@ -2414,19 +2414,38 @@ pub(super) fn draw_world(
     active_podium_class: VaultHunterClass,
     cooked: Option<&Path>,
 ) -> Result<(), String> {
+    let scene_fmt = renderer.scene_color_format();
+    story_actors.prepare(
+        device,
+        queue,
+        encoder,
+        scene_fmt,
+        vp,
+        lighting,
+        story_actor_instances,
+    );
     let mut draw_vfx = false;
     if let Some(vfx) = vfx_renderer.as_mut() {
         let [_, right_d, up_d] = rotator_axes(view.rotation);
         let right = [right_d[0] as f32, right_d[1] as f32, right_d[2] as f32];
         let up = [up_d[0] as f32, up_d[1] as f32, up_d[2] as f32];
-        if let Ok(quads) = vfx.update_with_ambient(queue, vp, view.eye, right, up, vfx_state, ambient_vfx) {
+        if let Ok(quads) = vfx.update_with_ambient_and_actor_fx(
+            queue,
+            vp,
+            view.eye,
+            right,
+            up,
+            vfx_state,
+            ambient_vfx,
+            story_actors.active_glow_flares(),
+            story_actors.active_ground_shadows(),
+        ) {
             draw_vfx = quads > 0;
         }
     }
     if let Some(pawns) = pawns.as_mut() {
         pawns.prepare_with_device(device, queue, encoder, vp, lighting)?;
     }
-    let scene_fmt = renderer.scene_color_format();
     if rerez_visual.is_some() {
         rerez_maya.prepare(device, queue, encoder, scene_fmt, vp, lighting, cooked, rerez_visual);
         podium_maya.ready_to_draw = false;
@@ -2449,15 +2468,6 @@ pub(super) fn draw_world(
         rerez_maya.ready_to_draw = false;
         podium_maya.ready_to_draw = false;
     }
-    story_actors.prepare(
-        device,
-        queue,
-        encoder,
-        scene_fmt,
-        vp,
-        lighting,
-        story_actor_instances,
-    );
     let draw_rerez = rerez_maya.ready_to_draw;
     let draw_podium = podium_maya.ready_to_draw;
     let draw_story_actors = story_actors.has_ready_draws();

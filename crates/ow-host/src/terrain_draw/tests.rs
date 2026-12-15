@@ -441,3 +441,32 @@ fn terrain_uniforms_pack_shared_fog_params_and_rim_color() {
         Err(TerrainDrawError::NonFiniteData(_))
     ));
 }
+
+#[test]
+fn with_fog_params_twilight_harmonization_is_noop_when_inactive_and_balances_blue_when_active() {
+    let mut static_fog = crate::render::FogParams::default();
+    static_fog.sky_twilight_weight = 0.0;
+    static_fog.lightmap_tint = Some([0.35, 0.58, 1.0]);
+    let base = TerrainLightingUniform::viewer();
+    let static_out = base.with_fog_params(&static_fog);
+    assert_eq!(static_out.sky_upper, base.sky_upper);
+    assert_eq!(static_out.sun_color, base.sun_color);
+
+    let mut twilight_fog = crate::render::FogParams::default();
+    twilight_fog.sky_twilight_weight = 0.85;
+    twilight_fog.lightmap_tint = Some([0.35, 0.58, 1.0]);
+    let mut cold = base;
+    cold.sky_upper = [0.01, 0.16, 0.85];
+    cold.sun_color = [0.19, 0.72, 2.25];
+    let balanced = cold.with_fog_params(&twilight_fog);
+    assert!(
+        balanced.sky_upper[0] > cold.sky_upper[0],
+        "twilight harmonization must lift near-zero red bounce on terrain: {:?} vs {:?}",
+        balanced.sky_upper,
+        cold.sky_upper
+    );
+    assert!(
+        balanced.sky_upper[2] < cold.sky_upper[2] && balanced.sun_color[2] < cold.sun_color[2],
+        "twilight harmonization must tame over-saturated blue on unlightmapped terrain"
+    );
+}

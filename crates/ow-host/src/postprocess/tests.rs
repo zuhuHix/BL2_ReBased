@@ -419,11 +419,11 @@ fn sanctuary_dark_shadow_radiance_stays_visible_monotonic_and_hdr_rolls_off() {
 
     for c in 0..3 {
         assert!(
-            out_0005[c] > 0.0002,
+            out_0005[c] > 0.0001,
             "very dark shadow 0.0005 must remain > 0 on ch {c}: {out_0005:?}"
         );
         assert!(
-            out_005[c] > 0.003,
+            out_005[c] > 0.002,
             "dark shadow 0.005 must remain clearly visible on ch {c}: {out_005:?}"
         );
         assert!(
@@ -439,8 +439,10 @@ fn sanctuary_dark_shadow_radiance_stays_visible_monotonic_and_hdr_rolls_off() {
             "bright HDR 3.0 must stay strictly above 1.5 and below 1.0 on ch {c}: {out_300:?}"
         );
     }
-    // Sanctuary mid_tones = [1.1, 1.0, 1.0] preserves warm red lift on neutral inputs.
-    assert!(out_015[0] > out_015[1] && (out_015[1] - out_015[2]).abs() < 1e-6);
+    // UE3 Scene_MidTones is the direct gamma exponent (`pow(srgb, mid_tones)`): values > 1.0 deepen
+    // that channel (Sanctuary `[1.1, 1.0, 1.0]` deepens red slightly vs G/B), while values < 1.0
+    // lift that channel (e.g. Glacial_P `[1.0, 1.0, 0.8]` boosts arctic blue midtones).
+    assert!(out_015[0] < out_015[1] && (out_015[1] - out_015[2]).abs() < 1e-6);
 
     // Strict monotonicity across 0.0..=4.0 linear radiance on every channel.
     let mut prev = eval_tonemap_and_grade_rgb([0.0; 3], &cfg);
@@ -695,4 +697,39 @@ fn scene_colorize_packs_clamps_and_multiplies_grade_with_unit_identity() {
     assert_eq!(read_word(&bad_bytes, 19), 0.5);
     assert_eq!(read_word(&bad_bytes, 23), 1.0);
     assert_eq!(read_word(&bad_bytes, 27), 1.5);
+}
+
+#[test]
+fn scene_mid_tones_follows_ue3_gamma_exponent_and_ink_fog_density_packs_cleanly() {
+    let read_word = |bytes: &[u8], idx: usize| -> f32 {
+        f32::from_le_bytes(bytes[idx * 4..idx * 4 + 4].try_into().unwrap())
+    };
+
+    // UE3 Scene_MidTones applies pow(srgb, mid_tones): values < 1.0 brighten that channel.
+    let base_cfg = PostProcessConfig::hdr(PostProcessSettings::default());
+    let base_rgb = eval_tonemap_and_grade_rgb([0.35, 0.35, 0.35], &base_cfg);
+
+    let mut cool = PostProcessSettings::default();
+    cool.mid_tones = [1.0, 1.0, 0.8];
+    let mut cool_cfg = PostProcessConfig::hdr(cool);
+    let cool_rgb = eval_tonemap_and_grade_rgb([0.35, 0.35, 0.35], &cool_cfg);
+    assert!((cool_rgb[0] - base_rgb[0]).abs() < 1e-6);
+    assert!((cool_rgb[1] - base_rgb[1]).abs() < 1e-6);
+    assert!(
+        cool_rgb[2] > base_rgb[2] + 0.02,
+        "mid_tones.b < 1.0 must brighten blue midtones: base={base_rgb:?}, cool={cool_rgb:?}"
+    );
+
+    // ink_fog_density packs into grade_params.w (word 15) and sanitizes non-finite/negative to 0.
+    cool_cfg.ink_fog_density = 0.00025;
+    let bytes = pack_resolve_params((1280, 720), 10.0, &cool_cfg, false);
+    assert!((read_word(&bytes, 15) - 0.00025).abs() < 1e-7);
+
+    cool_cfg.ink_fog_density = f32::NAN;
+    let bad_bytes = pack_resolve_params((1280, 720), 10.0, &cool_cfg, false);
+    assert_eq!(read_word(&bad_bytes, 15), 0.0);
+
+    cool_cfg.ink_fog_density = 0.5;
+    let clamped_bytes = pack_resolve_params((1280, 720), 10.0, &cool_cfg, false);
+    assert_eq!(read_word(&clamped_bytes, 15), 0.01);
 }

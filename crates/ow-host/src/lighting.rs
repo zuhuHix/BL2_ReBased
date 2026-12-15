@@ -1106,6 +1106,11 @@ pub struct SceneLights {
     /// if present in the scene's lighting levels (live-confirmed on `Glacial_P`, 2026-12-15;
     /// progression rate and non-Glacial initial times remain **UNVERIFIED**).
     pub day_night: Option<crate::daynight::DayNightCycle>,
+    /// `true` once [`crate::daynight::apply_daynight_sample`] has applied dynamic Day/Night Matinee
+    /// sun/sky colors onto this scene (used to tint baked static lightmaps coherently with the live
+    /// dynamic skylight/sun chromaticity while keeping static daytime maps like `Sanctuary_P`
+    /// bit-identical; **UNVERIFIED**).
+    pub day_night_applied: bool,
     pub lightmaps: LightmapCensus,
     /// What could not be read, one line each.
     pub errors: Vec<String>,
