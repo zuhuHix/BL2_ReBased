@@ -1418,6 +1418,32 @@ fn scaleform_package_url_argument_rewrites_on_custom_method_when_virtual_asset_r
         player_vfs.get_variable(h_vfs, "p1.lastUrl").unwrap(),
         AsValue::String("../ui_characterportraits/siren.swf".to_string())
     );
+    // Percent-encoded `/%20package/...` also resolves cleanly.
+    player_vfs
+        .invoke(
+            h_vfs,
+            "p1.SetPortrait",
+            &[AsValue::String("/%20package/UI_CharacterPortraits/Siren".to_string())],
+        )
+        .unwrap();
+    assert_eq!(
+        player_vfs.get_variable(h_vfs, "p1.lastUrl").unwrap(),
+        AsValue::String("../ui_characterportraits/siren.swf".to_string())
+    );
+    // Missing or path-traversal `/ package/...` URLs are redirected to the missing sentinel so
+    // `NullNavigatorBackend` can never escape the virtual staging directory.
+    for blocked in [
+        "/ package/UI_CharacterPortraits/DoesNotExist",
+        "/ package/../../Windows/win.ini",
+    ] {
+        player_vfs
+            .invoke(h_vfs, "p1.SetPortrait", &[AsValue::String(blocked.to_string())])
+            .unwrap();
+        assert_eq!(
+            player_vfs.get_variable(h_vfs, "p1.lastUrl").unwrap(),
+            AsValue::String(MISSING_VIRTUAL_ASSET_SENTINEL.to_string())
+        );
+    }
 
     // 2. Without virtual assets (synthetic mock), raw `/ package/...` string is preserved unchanged.
     let mut player_bare = RuffleMoviePlayer::new_headless();

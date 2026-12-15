@@ -14,8 +14,8 @@ pub(super) struct LoadedRerezMaya {
     pub(super) body_palette: Vec<Mat4>,
     pub(super) body_gpu: SkinnedMesh,
     pub(super) head: Option<(Skeleton, Vec<Mat4>, SkinnedMesh)>,
-    /// Bound `Idle_Inventory` (or fallback idle) clip for live podium animation (`None` for
-    /// hologram mode or when no clip bound).
+    /// Bound `Idle_Inventory` (or fallback idle) clip for live podium & New-U Re-Rez hologram
+    /// animation (`None` when no clip bound).
     pub(super) idle_clip: Option<ow_assets::animation::BoundClip>,
     /// Master-pose bone-name transfer map from `head` skeleton bones to `body_skeleton` bones.
     pub(super) head_master_map: Vec<Option<usize>>,
@@ -438,7 +438,7 @@ impl RerezMayaRenderer {
     /// Skins the active Vault Hunter's 3rd-person body + head at a `PlayerStandIn` actor location
     /// `feet_pos` (subtracting the live-confirmed `86.0 UU` `SkeletalMeshComponent.Translation.Z`
     /// offset so boots ground cleanly on the Pandora dirt) facing `rotation.yaw` under natural
-    /// scene `lighting`, animated in `Idle_Inventory` when `!hologram`, used for the live
+    /// scene `lighting`, animated in `Idle_Inventory`, used for the live
     /// `Menumap.upk` Front-End podium (`PlayerStandIn`; lane WE-INT / WE3 / WE-POLISH / WF2;
     /// AI-assisted (Antigravity / Gemini 4 Neon)).
     ///

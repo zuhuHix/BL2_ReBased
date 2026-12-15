@@ -3433,7 +3433,10 @@ impl MoviePlayer for RuffleMoviePlayer {
                 for arg in &mut ext_args {
                     if let ExternalValue::String(raw_url) = arg {
                         let lower = raw_url.trim().to_ascii_lowercase();
-                        if lower.starts_with("/ package/") || lower.starts_with("/package/") {
+                        if lower.starts_with("/ package/")
+                            || lower.starts_with("/package/")
+                            || lower.starts_with("/%20package/")
+                        {
                             if let Ok((target_key, _)) =
                                 entry.virtual_assets.resolve_bytes(&entry.virtual_path, raw_url)
                             {
@@ -3441,6 +3444,8 @@ impl MoviePlayer for RuffleMoviePlayer {
                                     &entry.virtual_path,
                                     target_key,
                                 );
+                            } else {
+                                *raw_url = MISSING_VIRTUAL_ASSET_SENTINEL.to_string();
                             }
                         }
                     }

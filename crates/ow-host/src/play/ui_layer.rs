@@ -1671,8 +1671,13 @@ impl WindowedUiLayer {
                 }
             }
         }
-        if let Some(base) = self.status_base_virtual_assets.as_ref() {
-            for (key, bytes) in base {
+        if let Some(base) = self.status_base_virtual_assets.as_mut() {
+            for (key, bytes) in &virtual_assets {
+                if key.to_ascii_lowercase().contains("characterportraits") {
+                    base.entry(key.clone()).or_insert_with(|| bytes.clone());
+                }
+            }
+            for (key, bytes) in base.iter() {
                 if key.to_ascii_lowercase().contains("characterportraits") {
                     virtual_assets
                         .entry(key.clone())
@@ -1710,7 +1715,7 @@ impl WindowedUiLayer {
         // Forward decoded character portrait SWFs (`UI_CharacterPortraits/*` / DLC variants) into
         // `pending_bl2_inventory` and `status_base_virtual_assets` so `inventory.SetPortrait(...)`
         // resolves Maya's portrait beside `EQUIPPED` just like `08_real_status_inventory.png`.
-        for (key, bytes) in &bundle.virtual_assets {
+        for (key, bytes) in virtual_assets.iter().chain(bundle.virtual_assets.iter()) {
             if key.to_ascii_lowercase().contains("characterportraits") {
                 if let Some(inv) = self.pending_bl2_inventory.as_mut() {
                     inv.virtual_assets
