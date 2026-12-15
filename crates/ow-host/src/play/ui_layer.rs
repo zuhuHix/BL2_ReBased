@@ -37,8 +37,8 @@ use crate::fast_travel_movie::{
 use crate::hud_movie::{
     Bl2HudDriver, Bl2HudSkillClassOverlay, Bl2HudState, EchoCallerHudState, EnemyBarHealthKind,
     EnemyBarThreatKind, HUD_PREWARM_FRAMES, HudBootupHudState, HudGroundLootCardView,
-    HudVaultHunterIcon, MissionFanfareHudState, MissionTrackerState, UsePromptState,
-    WorldDiscoveryHudState, bar_frame_down, enemy_bar_frame_down, xp_frame,
+    HudMinimapMetadata, HudVaultHunterIcon, MissionFanfareHudState, MissionTrackerState,
+    UsePromptState, WorldDiscoveryHudState, bar_frame_down, enemy_bar_frame_down, xp_frame,
 };
 use crate::inventory::{InventoryAmmoView, InventoryOverlayView, InventoryPanelFocus};
 use crate::inventory_movie::{
@@ -856,6 +856,7 @@ fn hud_has_active_animation(
         !d.is_3d_turn_applied()
             || d.active_training_text().is_some()
             || d.active_cash_delta().is_some()
+            || d.needs_minimap_fog_tick()
     }) {
         return true;
     }
@@ -1214,6 +1215,7 @@ pub struct WindowedUiLayer {
     player: Option<RuffleMoviePlayer>,
     pending_movies: Vec<MovieDescriptor>,
     pending_bl2_hud: Option<PendingBl2Hud>,
+    pending_hud_minimap: Option<HudMinimapMetadata>,
     bl2_hud: Option<Bl2HudDriver>,
     hud_skill_class_overlay: Option<Bl2HudSkillClassOverlay>,
     hud_ground_loot_card: Option<HudGroundLootCardView>,
@@ -1313,6 +1315,7 @@ impl WindowedUiLayer {
             player: None,
             pending_movies: Vec::new(),
             pending_bl2_hud: None,
+            pending_hud_minimap: None,
             bl2_hud: None,
             hud_skill_class_overlay: None,
             hud_ground_loot_card: None,
@@ -1756,6 +1759,22 @@ impl WindowedUiLayer {
         virtual_assets: BTreeMap<String, Vec<u8>>,
         bundle: &TacticalMapBundle,
     ) {
+        // Also merge the level's tactical map SWF assets and metadata into the native HUD movie
+        // so `p1.minimapEcho.minimap` renders BL2's real rotating tactical map floorplan.
+        if let Some(pending_hud) = self.pending_bl2_hud.as_mut() {
+            for (k, v) in &bundle.virtual_assets {
+                pending_hud
+                    .virtual_assets
+                    .entry(k.clone())
+                    .or_insert_with(|| v.clone());
+            }
+        }
+        let minimap_meta = HudMinimapMetadata::from_bundle(bundle);
+        if let Some(driver) = self.bl2_hud.as_mut() {
+            driver.set_minimap_metadata(minimap_meta);
+        } else {
+            self.pending_hud_minimap = Some(minimap_meta);
+        }
         self.pending_bl2_map = Some(PendingBl2Map {
             descriptor,
             virtual_assets,
@@ -2765,6 +2784,16 @@ impl WindowedUiLayer {
                 .is_some_and(|p| p.is_wgpu() && p.movie_count() > 0)
     }
 
+    /// True when the native BL2 `UI_HUD.HUD` movie is loaded on `wgpu`, [`Bl2HudDriver`] has
+    /// booted, AND a per-level tactical map bundle is attached to drive `p1.minimapEcho.minimap`.
+    pub fn is_bl2_minimap_ready(&self) -> bool {
+        self.is_bl2_hud_ready()
+            && self
+                .bl2_hud
+                .as_ref()
+                .is_some_and(Bl2HudDriver::has_minimap_metadata)
+    }
+
     /// True when the native BL2 `UI_StatusMenu.StatusMenu` movie is lazily loaded on `wgpu` and
     /// [`Bl2InventoryDriver`] has booted into `"inventory"`.
     pub fn is_bl2_inventory_ready(&self) -> bool {
@@ -3182,6 +3211,9 @@ impl WindowedUiLayer {
                 // `UiCompositor::encode_hud_warp_bind_group` performs the true 3x3 GPU perspective
                 // warp without double-transforming the HUD (lane UI-PARITY-WIRE).
                 driver.set_gpu_hud_warp(true);
+                if let Some(meta) = self.pending_hud_minimap.take() {
+                    driver.set_minimap_metadata(meta);
+                }
                 // Pre-warm `UI_HUD.HUD` past its `"INITIALIZING..."` + `p1.character` boot-in flare so
                 // `AA-Siren.swf` loads and `apply_hud_3d_turn` settles `p1` before frame 1.
                 let initial_state = Bl2HudState::from_play_snapshots(None, None);

@@ -1217,6 +1217,9 @@ struct ManagedStoryActor {
     alive: bool,
     visible: bool,
     talk_timer_sec: f32,
+    /// Optional world-space destination for smooth friendly NPC locomotion (`StoryAnimRole::Move`)
+    /// so Claptrap rolls on his wheel instead of teleporting (**UNVERIFIED** host movement).
+    move_target_uu: Option<[f32; 3]>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1261,6 +1264,7 @@ impl ManagedStoryActor {
             alive: true,
             visible: true,
             talk_timer_sec: 0.0,
+            move_target_uu: None,
         }
     }
 
@@ -1298,6 +1302,7 @@ impl ManagedStoryActor {
             alive,
             visible,
             talk_timer_sec: 0.0,
+            move_target_uu: None,
         }
     }
 
@@ -1713,6 +1718,90 @@ impl EarlyCampaignController {
     /// Returns the active Chapter 3 cooked landmark anchors attached to this controller.
     pub fn cooked_chapter3_anchors(&self) -> CookedChapter3Anchors {
         self.cooked_ch3_anchors
+    }
+
+    /// Returns all visible alive story actors `(feet_pos_uu, hostile, display_name)` for live
+    /// minimap / radar blips (**UNVERIFIED** host projection).
+    pub fn minimap_actors(&self) -> Vec<([f32; 3], bool, String)> {
+        self.actors
+            .iter()
+            .filter(|a| a.visible && a.alive && is_finite_vec3(a.feet_pos_uu))
+            .map(|a| (a.feet_pos_uu, a.hostile, a.display_name.clone()))
+            .collect()
+    }
+
+    /// Returns the primary active early-campaign mission objective world coordinate and label
+    /// for the current chapter (`Glacial_P` / `SouthernShelf_P` / `Ice_P`), if any (**UNVERIFIED**).
+    pub fn active_objective_waypoint(&self) -> Option<([f32; 3], String)> {
+        match self.mode {
+            MapMode::Chapter1Glacial => {
+                if !self.has_completed_objective(MISSION_MY_FIRST_GUN, "follow_claptrap") {
+                    if let Some(ct) = self.actors.iter().find(|a| a.id == "claptrap" && a.visible)
+                        && is_finite_vec3(ct.feet_pos_uu)
+                    {
+                        return Some((ct.feet_pos_uu, "Follow Claptrap".to_string()));
+                    }
+                }
+                if !self.has_completed_objective(MISSION_MY_FIRST_GUN, "loot_pistol") {
+                    if let Some(it) = self.interactables.get_by_id(INTERACTABLE_PISTOL_CABINET)
+                        && is_finite_vec3(it.position_uu)
+                    {
+                        return Some((it.position_uu, "Loot pistol from cabinet".to_string()));
+                    }
+                }
+                if !self.has_completed_objective(MISSION_MY_FIRST_GUN, "flip_power_switch") {
+                    if let Some(it) = self.interactables.get_by_id(INTERACTABLE_CLAPTRAP_POWER_SWITCH)
+                        && is_finite_vec3(it.position_uu)
+                    {
+                        return Some((it.position_uu, "Flip power breaker switch".to_string()));
+                    }
+                }
+                if !self.has_completed_objective(MISSION_MY_FIRST_GUN, "defeat_knuckle_dragger") {
+                    if let Some(kd) = self
+                        .actors
+                        .iter()
+                        .find(|a| a.boss_key == Some(BOSS_ID_KNUCKLE_DRAGGER) && a.visible && a.alive)
+                        && is_finite_vec3(kd.feet_pos_uu)
+                    {
+                        return Some((kd.feet_pos_uu, "Defeat Knuckle Dragger".to_string()));
+                    }
+                }
+                if !self.has_completed_objective(MISSION_MY_FIRST_GUN, "recover_claptrap_eye") {
+                    if let Some(it) = self.interactables.get_by_id(INTERACTABLE_CLAPTRAP_EYE)
+                        && is_finite_vec3(it.position_uu)
+                    {
+                        return Some((it.position_uu, "Recover Claptrap's Eye".to_string()));
+                    }
+                }
+                self.portals
+                    .portals()
+                    .first()
+                    .filter(|p| is_finite_vec3(p.position))
+                    .map(|p| (p.position, p.label.clone()))
+            }
+            MapMode::Chapter2SouthernShelf | MapMode::Chapter3ThreeHornsDivide => {
+                if let Some(boss) = self
+                    .actors
+                    .iter()
+                    .find(|a| a.is_boss && a.visible && a.alive && is_finite_vec3(a.feet_pos_uu))
+                {
+                    return Some((boss.feet_pos_uu, boss.display_name.clone()));
+                }
+                if let Some(enemy) = self
+                    .actors
+                    .iter()
+                    .find(|a| a.hostile && a.visible && a.alive && is_finite_vec3(a.feet_pos_uu))
+                {
+                    return Some((enemy.feet_pos_uu, enemy.display_name.clone()));
+                }
+                self.portals
+                    .portals()
+                    .first()
+                    .filter(|p| is_finite_vec3(p.position))
+                    .map(|p| (p.position, p.label.clone()))
+            }
+            MapMode::SanctuaryHub | MapMode::Unknown => None,
+        }
     }
 
     /// Advances story triggers, timers, Kismet signals, boss intro cards, NPC facing/animations,
@@ -2312,10 +2401,26 @@ impl EarlyCampaignController {
             3.0_f32
         };
 
+        // Trigger the matching friendly NPC's live `Talk` animation (`Talk_Loop`) whenever they
+        // speak over ECHO or in person so Claptrap visibly animates while greeting or briefing.
+        for actor in &mut self.actors {
+            if !actor.hostile
+                && actor.visible
+                && actor.alive
+                && actor.display_name.eq_ignore_ascii_case(speaker)
+            {
+                actor.talk_timer_sec = actor.talk_timer_sec.max(safe_dur);
+            }
+        }
+
+        // Strip internal `[UNVERIFIED] ` tags from player-facing HUD subtitles (verification status
+        // remains documented in module/code comments per AGENTS.md rule 7).
+        let clean_subtitle = subtitle.strip_prefix("[UNVERIFIED] ").unwrap_or(subtitle);
+
         self.pending_dialogs.push(DialogLineRequest {
             line_id,
             speaker: speaker.to_string(),
-            subtitle_text: subtitle.to_string(),
+            subtitle_text: clean_subtitle.to_string(),
             portrait_hint: Some(portrait_key.to_string()),
             wem_source_id: None,
             event_name: None,
@@ -2473,12 +2578,38 @@ impl EarlyCampaignController {
                 if actor.talk_timer_sec > 0.0 {
                     actor.talk_timer_sec = (actor.talk_timer_sec - dt).max(0.0);
                 }
-                if player_pos_valid
+                let mut moving = false;
+                if let Some(target) = actor.move_target_uu {
+                    const NPC_MOVE_SPEED_UU_PER_SEC: f64 = 210.0;
+                    const NPC_ARRIVE_DIST_UU: f64 = 12.0;
+                    let dx = f64::from(target[0]) - f64::from(actor.feet_pos_uu[0]);
+                    let dy = f64::from(target[1]) - f64::from(actor.feet_pos_uu[1]);
+                    let dz = f64::from(target[2]) - f64::from(actor.feet_pos_uu[2]);
+                    let dist = sqrt_f64(dx * dx + dy * dy + dz * dz);
+                    if !dist.is_finite() || dist <= NPC_ARRIVE_DIST_UU {
+                        actor.feet_pos_uu = target;
+                        actor.move_target_uu = None;
+                    } else {
+                        let step = (NPC_MOVE_SPEED_UU_PER_SEC * f64::from(dt.max(0.0))).min(dist);
+                        let frac = step / dist;
+                        actor.feet_pos_uu = [
+                            (f64::from(actor.feet_pos_uu[0]) + dx * frac) as f32,
+                            (f64::from(actor.feet_pos_uu[1]) + dy * frac) as f32,
+                            (f64::from(actor.feet_pos_uu[2]) + dz * frac) as f32,
+                        ];
+                        actor.yaw_rad = yaw_toward_f32(actor.feet_pos_uu, target, actor.yaw_rad);
+                        moving = true;
+                    }
+                }
+                if !moving
+                    && player_pos_valid
                     && dist_sq_f64(actor.feet_pos_uu, player_pos_uu).is_some_and(|d2| d2 <= npc_look_sq)
                 {
                     actor.yaw_rad = yaw_toward_f32(actor.feet_pos_uu, player_pos_uu, actor.yaw_rad);
                 }
-                actor.anim_role = if actor.talk_timer_sec > 0.0 {
+                actor.anim_role = if moving {
+                    StoryAnimRole::Move
+                } else if actor.talk_timer_sec > 0.0 {
                     StoryAnimRole::Talk
                 } else {
                     StoryAnimRole::Idle
@@ -2505,7 +2636,7 @@ impl EarlyCampaignController {
             .filter(|p| is_finite_vec3(*p))
             .unwrap_or_else(|| anchor_yaw(self.spawn_origin_uu, self.spawn_yaw_rad, [520.0, 90.0, 0.0]));
         if let Some(ct) = self.actors.iter_mut().find(|a| a.id == "claptrap") {
-            ct.feet_pos_uu = shelter_pos;
+            ct.move_target_uu = Some(shelter_pos);
             ct.talk_timer_sec = NPC_TALK_ANIM_SEC;
         }
         self.ensure_pistol_cabinet_spawned();
@@ -4199,6 +4330,7 @@ mod tests {
             rest_world_max: [20.0, 80.0, 200.0],
             lock_state,
             story_tag: Some(tag.to_string()),
+            attachments: Vec::new(),
         };
         door.story_tag = Some(tag.to_string());
         door
@@ -5095,6 +5227,7 @@ mod tests {
                     reason: "Defeat Knuckle Dragger".to_string(),
                 },
                 story_tag: Some("windshear_exit_gate".to_string()),
+                attachments: Vec::new(),
             },
         ]);
         let mut ch1_reload = EarlyCampaignController::for_map(
@@ -5488,9 +5621,18 @@ mod tests {
                 .feet_pos_uu,
             default_ct
         );
-        // Approaching Claptrap completes `follow_claptrap` and moves Claptrap to `claptrap_hub`.
+        // Approaching Claptrap completes `follow_claptrap` and smoothly rolls Claptrap to `claptrap_hub`.
         let mut doors = DoorsState::empty();
         let _ = anchored.step(0.05, default_ct, 0.0, &mut doors);
+        let ct_mid = anchored
+            .actors
+            .iter()
+            .find(|a| a.id == "claptrap")
+            .unwrap();
+        assert_eq!(ct_mid.anim_role, StoryAnimRole::Move);
+        for _ in 0..400 {
+            let _ = anchored.step(0.05, default_ct, 0.0, &mut doors);
+        }
         assert_eq!(
             anchored
                 .actors

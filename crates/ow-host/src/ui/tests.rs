@@ -1434,7 +1434,7 @@ fn scaleform_package_url_argument_rewrites_on_custom_method_when_virtual_asset_r
     // `NullNavigatorBackend` can never escape the virtual staging directory.
     for blocked in [
         "/ package/UI_CharacterPortraits/DoesNotExist",
-        "/ package/../../Windows/win.ini",
+        "/ package/../../Windows/secret.swf",
     ] {
         player_vfs
             .invoke(h_vfs, "p1.SetPortrait", &[AsValue::String(blocked.to_string())])

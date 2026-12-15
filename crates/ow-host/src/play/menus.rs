@@ -1258,7 +1258,18 @@ impl PlayWorld {
                     bridge.request_grab_restore();
                 }
             }
+            FrontEndMenuAction::OpenNewGame => {
+                self.front_end_menu.page = FrontEndPage::SelectCharacter;
+                self.front_end_menu.new_game_select = true;
+                self.front_end_menu.selected_index = VaultHunterClass::ALL
+                    .iter()
+                    .position(|c| *c == self.front_end_menu.selected_class)
+                    .unwrap_or(0);
+                self.front_end_menu.status_hint =
+                    Some("Select a Vault Hunter to start a New Game".to_string());
+            }
             FrontEndMenuAction::StartNewGame { class } => {
+                self.front_end_menu.new_game_select = false;
                 self.pending_continue_save = None;
                 self.select_vault_hunter(class);
                 self.saved_campaign_state = Some(CampaignSaveState::new_game_opening());
@@ -1313,6 +1324,7 @@ impl PlayWorld {
             }
             FrontEndMenuAction::OpenSelectCharacter => {
                 self.front_end_menu.page = FrontEndPage::SelectCharacter;
+                self.front_end_menu.new_game_select = false;
                 self.front_end_menu.selected_index = VaultHunterClass::ALL
                     .iter()
                     .position(|c| *c == self.front_end_menu.selected_class)
@@ -1333,7 +1345,11 @@ impl PlayWorld {
                 self.pause_menu.fast_warp_respawn = is_fast;
             }
             FrontEndMenuAction::BackToMain => {
+                let was_new_game = self.front_end_menu.new_game_select;
                 self.front_end_menu.page = FrontEndPage::Main;
+                self.front_end_menu.new_game_select = false;
+                self.front_end_menu.status_hint = None;
+                self.front_end_menu.selected_index = if was_new_game { 1 } else { 2 };
                 self.front_end_menu.move_selection(0);
             }
             FrontEndMenuAction::Quit => {

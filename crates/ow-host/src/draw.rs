@@ -1118,6 +1118,7 @@ impl DrawPlan {
         let mut batches: DetMap<BatchKey, Vec<Instance>> = DetMap::new();
         let mut dynamic_entries: DetMap<ExportKey, Vec<(BatchKey, usize)>> = DetMap::new();
         let mut dynamic_batch_keys: DetSet<BatchKey> = DetSet::new();
+        let door_attachment_keys = crate::doors::door_attachment_keys(scene);
         for (key, p) in scene.placements.iter() {
             stats.placements += 1;
             let level_name = scene.levels.get(key.level as usize).map(|l| l.name.as_str());
@@ -1317,7 +1318,7 @@ impl DrawPlan {
                 let list = batches.entry(batch).or_default();
                 let instance_index = list.len();
                 list.push(instance);
-                if is_dynamic_owner_class(&p.owner_class) {
+                if is_dynamic_owner_class(&p.owner_class) || door_attachment_keys.contains(key) {
                     dynamic_batch_keys.insert(batch);
                     dynamic_entries
                         .entry(*key)

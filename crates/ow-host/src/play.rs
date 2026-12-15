@@ -265,6 +265,15 @@ pub const PLAY_DEFAULT_FOV_DEG: f64 = 90.0;
 pub const MIN_FOV_DEG: f64 = 60.0;
 /// Maximum allowed world horizontal field of view for `--fov` / [`vertical_fov_deg_for`], degrees.
 pub const MAX_FOV_DEG: f64 = 120.0;
+/// First-person sprint speed multiplier (`440 * 1.35 = 594 uu/s`, from `GD_PlayerShared.Sprint.SprintDefinition_Default`
+/// `FootSpeed` `MT_Scale +0.35`, `docs/verification/NATIVE_PLAYER_MOVEMENT.md` sections 10-11; **UNVERIFIED** live).
+pub const SPRINT_SPEED_MULTIPLIER: f64 = 1.35;
+/// Smooth horizontal FOV kick in degrees while sprinting (eased at `SPRINT_BLEND_RATE_PER_SEC`, clamped to
+/// [`MAX_FOV_DEG`]; **UNVERIFIED** host feel calibration).
+pub const SPRINT_FOV_BOOST_DEG: f32 = 8.0;
+/// Sprint FOV / posture blend rate per second (`InitialFOVModifierSpeed = 10`, `NATIVE_PLAYER_MOVEMENT.md` section 1;
+/// **UNVERIFIED** live).
+const SPRINT_BLEND_RATE_PER_SEC: f32 = 10.0;
 /// The near plane, uu (the host's; the game's is not read).
 pub const NEAR: f32 = 10.0;
 /// The frame times the headless runner cycles through: uneven on purpose, one beyond [`MAX_STEPS_PER_FRAME`] steps, so
@@ -779,6 +788,19 @@ pub struct PlayWorld {
     pending_melee_roid_bonus: f32,
     /// Smooth Aim Down Sights (`RMB`) FOV, spread, and recoil controller (lane WD-INT / WD1; **UNVERIFIED**).
     ads_state: AdsState,
+    /// First-person sprint state (`Shift` toggle + hold, `1.35x` speed = `594 uu/s`, `NATIVE_PLAYER_MOVEMENT.md`
+    /// sections 10-11; **UNVERIFIED** live).
+    sprint_active: bool,
+    /// Pending or latched sprint intent (`Shift` tapped before/during forward movement; cleared on stop/fire/ADS/down).
+    sprint_wanted: bool,
+    /// Latched rising-edge `Shift` press captured in [`Self::hear`] so quick taps between ticks are never missed.
+    sprint_press_latched: bool,
+    /// Previous `hear()` `PlayInput::fast` state for rising-edge latching.
+    prev_heard_fast: bool,
+    /// Suppresses immediate re-entry while `Shift` remains held after explicitly toggling sprint off.
+    sprint_suppressed_until_release: bool,
+    /// Smooth `0.0..=1.0` sprint blend driving sprint FOV kick and subtle viewmodel posture tilt.
+    sprint_blend: f32,
     /// Tracks `(loadout_revision, active_slot_index)` last synchronized onto `ads_state` so per-tick
     /// stepping refreshes `(family, optic)` on slot/loadout changes without clobbering overrides (lane WE-INT).
     last_ads_weapon_key: Option<(u64, usize)>,
@@ -1251,6 +1273,12 @@ impl PlayWorld {
             melee_latched: false,
             pending_melee_roid_bonus: 0.0,
             ads_state: AdsState::default(),
+            sprint_active: false,
+            sprint_wanted: false,
+            sprint_press_latched: false,
+            prev_heard_fast: false,
+            sprint_suppressed_until_release: false,
+            sprint_blend: 0.0,
             last_ads_weapon_key: None,
             script_ads_override: None,
             loot_containers: LootContainerRegistry::new(),
@@ -2453,9 +2481,21 @@ impl PlayWorld {
         &self.ads_state
     }
 
-    /// Effective horizontal camera FOV in degrees after ADS zoom interpolation (lane WD-INT / WD1).
+    /// Effective horizontal camera FOV in degrees after ADS zoom and sprint FOV interpolation (lane WD-INT / WD1).
     pub fn effective_fov_deg(&self) -> f32 {
-        self.ads_state.effective_fov_deg(self.fov_deg as f32)
+        let base_fov = self.fov_deg as f32;
+        if self.ads_state.blend > 1e-4 {
+            self.ads_state.effective_fov_deg(base_fov)
+        } else if self.sprint_blend > 1e-4 {
+            (base_fov + self.sprint_blend * SPRINT_FOV_BOOST_DEG).clamp(MIN_FOV_DEG as f32, MAX_FOV_DEG as f32)
+        } else {
+            base_fov
+        }
+    }
+
+    /// True while the player pawn is actively sprinting (`Shift` + forward movement; **UNVERIFIED** live).
+    pub fn is_sprinting(&self) -> bool {
+        self.sprint_active
     }
 
     /// Read-only view of the first-person melee strike state machine (lane WD-INT / WD1).
@@ -3869,6 +3909,26 @@ impl PlayWorld {
                 }
             }
         }
+        if let Some(ec) = self.early_campaign.as_ref() {
+            for (pos, hostile, name) in ec.minimap_actors() {
+                blips.push(MinimapBlip {
+                    world_pos: pos,
+                    kind: if hostile {
+                        MinimapBlipKind::Enemy
+                    } else {
+                        MinimapBlipKind::FriendlyNpc
+                    },
+                    host_label: Some(name),
+                });
+            }
+            if let Some((wp_pos, wp_label)) = ec.active_objective_waypoint() {
+                blips.push(MinimapBlip {
+                    world_pos: wp_pos,
+                    kind: MinimapBlipKind::MissionObjective,
+                    host_label: Some(wp_label),
+                });
+            }
+        }
         MinimapOverlayState {
             visible,
             player_pos: [
@@ -4151,9 +4211,85 @@ impl PlayWorld {
         } else {
             1.0
         };
-        let target_speed = self.standing_params.ground_speed * combined_skill_mult * ads_speed_mult;
+        let sprint_mult = if self.sprint_active {
+            SPRINT_SPEED_MULTIPLIER
+        } else {
+            1.0
+        };
+        let target_speed = self.standing_params.ground_speed * combined_skill_mult * ads_speed_mult * sprint_mult;
         if target_speed.is_finite() && target_speed > 0.0 {
             self.mover.params.ground_speed = target_speed;
+        }
+    }
+
+    /// Steps BL2-style first-person sprint state (`Shift` toggle + hold, `NATIVE_PLAYER_MOVEMENT.md` sections 10-11;
+    /// **UNVERIFIED** live):
+    /// - Forward cone: `input.forward > 0.0` (`W`, `W+A`, `W+D` — dot >= `0.7071` with forward).
+    /// - Entry requires walking on ground (`Physics::Walking`), alive, no modal/fly/vehicle/fire/ADS/melee.
+    /// - Once active, continues through a jump (`Physics::Falling`) until forward input stops or a blocker occurs.
+    fn step_sprint_state(&mut self, input: MoveInput, fire_held: bool, dt: f32) {
+        let fast_held = self.held.fast;
+        let fast_pressed = std::mem::take(&mut self.sprint_press_latched);
+        if !fast_held {
+            self.sprint_suppressed_until_release = false;
+        }
+
+        let alive = self.host_down.phase() == DownPhase::Alive
+            && !(self.down_constraints_active && self.down_constraints.phase != DownPhase::Alive);
+        let modal_open = self.front_end_menu.open
+            || self.vendors.is_open()
+            || self.inventory.is_open()
+            || self.pause_menu.open
+            || self.fast_travel_menu.open
+            || self.is_in_respawn_cinematic();
+        let blocked = !alive
+            || modal_open
+            || self.fly.is_some()
+            || self.vehicles.is_driving()
+            || self.script.is_some()
+            || fire_held
+            || self.fire
+            || self.fire_latched
+            || self.ads_held
+            || self.melee_state.swing_t > 0.0;
+
+        let forward_cone = input.forward.is_finite() && input.forward > 0.0;
+
+        if blocked {
+            self.sprint_active = false;
+            self.sprint_wanted = false;
+        } else {
+            if fast_pressed {
+                if self.sprint_active {
+                    self.sprint_active = false;
+                    self.sprint_wanted = false;
+                    if fast_held {
+                        self.sprint_suppressed_until_release = true;
+                    }
+                } else {
+                    self.sprint_wanted = true;
+                }
+            }
+            if self.sprint_active {
+                if !forward_cone {
+                    self.sprint_active = false;
+                    self.sprint_wanted = false;
+                }
+            } else if !self.sprint_suppressed_until_release
+                && (self.sprint_wanted || fast_held)
+                && forward_cone
+                && self.mover.physics == Physics::Walking
+            {
+                self.sprint_active = true;
+                self.sprint_wanted = false;
+            }
+        }
+
+        let target_blend = if self.sprint_active { 1.0 } else { 0.0 };
+        let alpha = (dt * SPRINT_BLEND_RATE_PER_SEC).clamp(0.0, 1.0);
+        self.sprint_blend = (self.sprint_blend + (target_blend - self.sprint_blend) * alpha).clamp(0.0, 1.0);
+        if self.sprint_blend < 1e-4 && target_blend == 0.0 {
+            self.sprint_blend = 0.0;
         }
     }
 
@@ -5933,11 +6069,16 @@ impl PlayWorld {
         } else {
             *input
         };
+        if effective.fast && !self.prev_heard_fast && !modal_open && self.fly.is_none() {
+            self.sprint_press_latched = true;
+        }
+        self.prev_heard_fast = effective.fast;
         self.held = effective;
         self.fire = effective.fire;
         self.fire_latched |= effective.fire;
         if modal_open {
             self.ads_held = false;
+            self.sprint_press_latched = false;
         }
         if modal_open {
             self.fire = false;
@@ -7184,6 +7325,7 @@ impl Simulation for PlayWorld {
                     actions.phaselock = false;
                 }
             }
+            self.step_sprint_state(input, held, DEFAULT_STEP_SECONDS);
             self.sync_fleet_move_speed();
             self.prev_location = self.mover.location;
             self.prev_eye = self.mover.eye();
@@ -8965,8 +9107,10 @@ impl Simulation for PlayWorld {
         );
         let hud_skill_class = Some(self.build_hud_skill_class_overlay());
         let active_grenades = self.grenade_pool.active_render_positions();
-        let effective_fov_deg = menu_stage_fov_deg
-            .or_else(|| (self.ads_state.blend > 1e-4).then(|| self.effective_fov_deg()));
+        let effective_fov_deg = menu_stage_fov_deg.or_else(|| {
+            (self.ads_state.blend > 1e-4 || self.sprint_blend > 1e-4)
+                .then(|| self.effective_fov_deg())
+        });
         let scope_alpha = if modal_active {
             0.0
         } else {
@@ -9118,7 +9262,15 @@ impl Simulation for PlayWorld {
                 .filter(|lo| !lo.is_empty())
                 .map(PlayLoadout::active_index),
             weapon_feel_offset: if self.loadout.as_ref().is_some_and(|lo| !lo.is_empty()) {
-                self.weapon_feel.local_offset()
+                let (mut pos, mut rot) = self.weapon_feel.local_offset();
+                if self.sprint_blend > 1e-4 && self.ads_state.blend <= 0.1 {
+                    let sb = self.sprint_blend;
+                    pos[1] += 2.2 * sb;
+                    pos[2] -= 3.2 * sb;
+                    rot[1] -= 0.14 * sb;
+                    rot[2] += 0.24 * sb;
+                }
+                (pos, rot)
             } else {
                 ([0.0; 3], [0.0; 3])
             },
