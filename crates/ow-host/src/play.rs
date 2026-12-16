@@ -84,7 +84,7 @@ use crate::down::{
 use crate::draw::DrawPlan;
 use crate::early_campaign::{
     CookedChapter1Anchors, CookedChapter2Anchors, CookedChapter3Anchors, EarlyCampaignActorPose,
-    EarlyCampaignController, EarlyCampaignTravelTarget,
+    EarlyCampaignController, EarlyCampaignTravelTarget, StoryAttackKind, StoryHostileAttack,
 };
 use crate::fast_travel_movie::{
     FastTravelAction, FastTravelClickTarget, FastTravelLocationEntry, FastTravelMenuState,
@@ -101,7 +101,7 @@ use crate::hud_movie::{
     Bl2HudSkillClassOverlay, BossEnemyHudState, EchoCallerHudState, EnemyBarHealthKind,
     EnemyBarThreatKind, HudBootupHudState, HudGroundLootCardView, HudGroundLootStatRow,
     HudLootCompareArrow, HudSkillBuffSlot, HudVaultHunterIcon, MissionFanfareHudState,
-    MissionTrackerState, TargetEnemyHudState, WorldDiscoveryHudState,
+    MissionFanfareKind, MissionTrackerState, TargetEnemyHudState, WorldDiscoveryHudState,
 };
 use crate::interact::{ContainerDropItemKind, LootContainerKind, LootContainerRegistry};
 use crate::inventory::{
@@ -901,6 +901,8 @@ pub struct PlayWorld {
     last_damaged_early_boss_linger_sec: f32,
     /// Floating damage popups emitted when hitting `early_campaign` enemies/bosses (decays over `0.9` s; **UNVERIFIED**).
     early_campaign_floating_damage: Vec<FloatingDamageView>,
+    /// Last `MissionFanfareHudState::sequence_id` for which an audio cue was fired (**UNVERIFIED**).
+    last_early_campaign_fanfare_seq: u64,
 }
 
 /// Canonical 6-pool ammo keys matching `PlayWorld::ammo_reserves` (`[Pistol, SMG, AR, Shotgun, Sniper, Launcher]`).
@@ -1319,6 +1321,7 @@ impl PlayWorld {
             last_damaged_early_boss_id: None,
             last_damaged_early_boss_linger_sec: 0.0,
             early_campaign_floating_damage: Vec::new(),
+            last_early_campaign_fanfare_seq: 0,
         }
     }
 
@@ -1635,6 +1638,103 @@ impl PlayWorld {
         self.set_status_toast(grant.toast);
     }
 
+    /// Equips a Level 2 Pangolin starter shield into the Shield gear slot when Sir Hammerlock
+    /// rewards the player for turning in *Cleaning Up the Berg* at Liar's Berg and no shield is
+    /// equipped yet (**UNVERIFIED** host progression stand-in).
+    fn ensure_liars_berg_starter_shield_equipped(&mut self) {
+        let shield_idx = GearSlotKind::Shield.index();
+        if self.inventory.equipped_gear[shield_idx].is_some() {
+            return;
+        }
+        let level = self.player_level.clamp(2, 80);
+        let cap = 65.0 + (level.saturating_sub(2) as f32) * 18.0;
+        let shield_id = self.inventory.alloc_id();
+        let shield = GearItem::new(
+            shield_id,
+            GearSlotKind::Shield,
+            "Liar's Berg Starter Shield",
+            "Pangolin",
+            "Common",
+            level,
+            (level as i32) * 28,
+            vec![
+                GearStatRow::new(
+                    "capacity",
+                    "Capacity",
+                    cap,
+                    format!("{}", cap.round() as i32),
+                    0,
+                    Some(true),
+                ),
+                GearStatRow::new("rechargerate", "Recharge Rate", 18.0, "18", 0, Some(true)),
+                GearStatRow::new("rechargedelay", "Recharge Delay", 3.1, "3.10", 2, Some(false)),
+            ],
+            None,
+        );
+        self.inventory.equipped_gear[shield_idx] = Some(shield);
+        self.sync_equipped_shield_base_stats(false);
+        self.recompute_equipped_gear_stats(false);
+        self.host_shield = self.host_max_shield;
+        if let Some(hud) = self.last_hud.as_mut() {
+            hud.shield = Some(self.host_shield);
+            hud.max_shield = Some(self.host_max_shield);
+        }
+        self.set_status_toast(format!(
+            "Equipped Starter Shield (+{} Capacity)",
+            cap.round() as i32
+        ));
+    }
+
+    /// Routes incoming hostile story attacks (Bullymongs, Knuckle Dragger, Bandits, Boom & Bewm,
+    /// Big Bertha cannon, Captain Flynt fire bursts) through [`Self::apply_incoming_world_enemy_damage`]
+    /// so menus, respawn/fast-travel cinematics, VM down states, Zer0 stealth cloak, Gunzerking /
+    /// Buzz Axe Rampage damage reduction, and Outrunner vehicle hull absorption are all honored
+    /// (**UNVERIFIED** host combat stand-in).
+    fn apply_early_campaign_hostile_attacks(&mut self, attacks: &[StoryHostileAttack]) {
+        if attacks.is_empty()
+            || self.fly.is_some()
+            || self.quit_requested
+            || self.inventory.is_open()
+            || self.vendors.is_open()
+            || self.fast_travel_menu.open
+            || self.host_down.phase() != DownPhase::Alive
+            || self.is_player_downed_by_vm()
+            || self.is_in_respawn_cinematic()
+            || self.is_player_cloaked()
+        {
+            return;
+        }
+        for atk in attacks {
+            if !atk.damage.is_finite() || atk.damage <= 0.0 {
+                continue;
+            }
+            let attacker_pos = if atk.origin_uu.iter().all(|c| c.is_finite()) {
+                let snapped_z = self.snap_story_actor_feet_z(atk.origin_uu);
+                [
+                    f64::from(atk.origin_uu[0]),
+                    f64::from(atk.origin_uu[1]),
+                    f64::from(snapped_z + 64.0),
+                ]
+            } else {
+                [f64::NAN, f64::NAN, f64::NAN]
+            };
+            self.apply_incoming_world_enemy_damage(atk.damage, attacker_pos);
+            match atk.kind {
+                StoryAttackKind::ExplosiveCannon => {
+                    self.push_audio_cue(PlayAudioCue::GrenadeExplosion);
+                }
+                StoryAttackKind::IncendiaryFlame
+                | StoryAttackKind::Melee
+                | StoryAttackKind::RangedBallistic => {
+                    self.push_audio_cue(PlayAudioCue::EnemyHit);
+                }
+            }
+            if self.host_down.phase() != DownPhase::Alive {
+                break;
+            }
+        }
+    }
+
     /// Exports synchronized [`PlayerSaveGame`] (carrying the target [`CampaignSaveState`]) and
     /// triggers a seamless cross-map [`MapTransitionRequest`] onto [`ActionBridge`] (lane STORY-C3,
     /// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
@@ -1744,6 +1844,19 @@ impl PlayWorld {
                     self.last_damaged_early_boss_id = Some(id.clone());
                     self.last_damaged_early_boss_linger_sec = 6.0;
                 }
+            }
+        }
+        if outcome.xp_reward > 0 {
+            self.award_player_xp(outcome.xp_reward);
+        }
+        for &drop_pos in &outcome.loot_drop_positions {
+            if drop_pos.iter().all(|c| c.is_finite()) {
+                let snapped_z = self.snap_story_actor_feet_z(drop_pos);
+                self.spawn_range_weapon_drop([
+                    f64::from(drop_pos[0]),
+                    f64::from(drop_pos[1]),
+                    f64::from(snapped_z) + 18.0,
+                ]);
             }
         }
         if killed_any {
@@ -2010,6 +2123,15 @@ impl PlayWorld {
         if outcome.grant_starter_pistol && !*starter_pistol_granted_this_step {
             *starter_pistol_granted_this_step = true;
             self.ensure_starter_pistol_equipped(frame_arms_action);
+        }
+        if outcome.xp_reward > 0 {
+            self.award_player_xp(outcome.xp_reward);
+        }
+        if outcome.cash_reward > 0 {
+            self.player_money = self.player_money.saturating_add(outcome.cash_reward);
+        }
+        if outcome.grant_starter_shield {
+            self.ensure_liars_berg_starter_shield_equipped();
         }
         if let Some(target) = outcome.level_travel
             && !self.quit_requested
@@ -8579,16 +8701,10 @@ impl Simulation for PlayWorld {
         {
             self.ensure_early_campaign_initialized();
             if self.early_campaign.is_some() {
-                let ec_dt = if taken > 0 {
-                    (taken as f32) * DEFAULT_STEP_SECONDS
-                } else {
-                    let raw = real_dt.as_secs_f32();
-                    if raw.is_finite() && raw >= 0.0 {
-                        raw.min(0.1)
-                    } else {
-                        0.0
-                    }
-                };
+                // Step by the exact fixed physics ticks taken this frame (never falling back to
+                // `real_dt` on `taken == 0` sub-tick frames, which would double-count time at
+                // 120-240 Hz and accelerate hostile combat cooldowns/locomotion).
+                let ec_dt = (taken as f32) * DEFAULT_STEP_SECONDS;
                 let half_h = self.player_capsule_half_height();
                 let player_feet = [
                     self.mover.location[0] as f32,
@@ -8607,6 +8723,19 @@ impl Simulation for PlayWorld {
                 }
                 if frame_out.grant_starter_pistol && !starter_pistol_granted_this_step {
                     self.ensure_starter_pistol_equipped(&mut frame_arms_action);
+                }
+                if !frame_out.hostile_attacks.is_empty() {
+                    self.apply_early_campaign_hostile_attacks(&frame_out.hostile_attacks);
+                }
+                if let Some(fanfare) = frame_out.mission_fanfare.as_ref()
+                    && fanfare.sequence_id > self.last_early_campaign_fanfare_seq
+                {
+                    self.last_early_campaign_fanfare_seq = fanfare.sequence_id;
+                    let cue = match fanfare.kind {
+                        MissionFanfareKind::Completed => PlayAudioCue::MissionComplete,
+                        _ => PlayAudioCue::MissionObjective,
+                    };
+                    self.push_audio_cue(cue);
                 }
                 if !self.quit_requested
                     && let Some(target) = frame_out.pending_level_travel.take()
@@ -9019,11 +9148,25 @@ impl Simulation for PlayWorld {
         } else {
             None
         };
-        let loot_beams = if self.loot.is_empty() {
+        let mut loot_beams = if self.loot.is_empty() {
             Vec::new()
         } else {
             self.loot.loot_beams()
         };
+        if let Some(ec) = self.early_campaign.as_ref() {
+            for mut beacon in ec.world_objective_beacons() {
+                if beacon.position.iter().all(|c| c.is_finite()) {
+                    let snapped_z = self.snap_story_actor_feet_z(beacon.position);
+                    // Only ground-snap when the beacon sits near terrain (preserve elevated wall switches/fuse boxes).
+                    if (snapped_z - beacon.position[2]).abs() <= 140.0
+                        && beacon.position[2] < snapped_z + 18.0
+                    {
+                        beacon.position[2] = snapped_z;
+                    }
+                    loot_beams.push(beacon);
+                }
+            }
+        }
         let mut floating_damage: Vec<FloatingDamageView> = self
             .sanctuary_range
             .recent_damage_events()
