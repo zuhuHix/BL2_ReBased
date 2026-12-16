@@ -627,6 +627,61 @@ impl DoorsState {
         cues
     }
 
+    /// Binds `story_tag` and `lock_state` onto the nearest untagged discovered door whose rest
+    /// bounding-box center lies within `max_radius_uu` of `anchor_uu` (**UNVERIFIED** host binding).
+    ///
+    /// Idempotent: if any door already has `story_tag` (ASCII case-insensitive), returns `true`
+    /// without rebinding or altering existing doors (preserving explicit test/Kismet door tags).
+    pub fn bind_nearest_story_door(
+        &mut self,
+        anchor_uu: [f32; 3],
+        max_radius_uu: f32,
+        story_tag: &str,
+        lock_state: DoorLockState,
+    ) -> bool {
+        let trimmed = story_tag.trim();
+        if trimmed.is_empty()
+            || !anchor_uu.iter().all(|c| c.is_finite())
+            || !max_radius_uu.is_finite()
+            || max_radius_uu <= 0.0
+        {
+            return false;
+        }
+        if self.door_by_tag(trimmed).is_some() {
+            return true;
+        }
+        let max_r_sq = f64::from(max_radius_uu) * f64::from(max_radius_uu);
+        let mut best: Option<(usize, f64)> = None;
+        for (idx, door) in self.doors.iter().enumerate() {
+            if door.story_tag.is_some() {
+                continue;
+            }
+            let cx = 0.5 * (f64::from(door.rest_world_min[0]) + f64::from(door.rest_world_max[0]));
+            let cy = 0.5 * (f64::from(door.rest_world_min[1]) + f64::from(door.rest_world_max[1]));
+            let cz = 0.5 * (f64::from(door.rest_world_min[2]) + f64::from(door.rest_world_max[2]));
+            let dx = cx - f64::from(anchor_uu[0]);
+            let dy = cy - f64::from(anchor_uu[1]);
+            let dz = cz - f64::from(anchor_uu[2]);
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if !d2.is_finite() || d2 > max_r_sq {
+                continue;
+            }
+            if best.is_none_or(|(_, bd2)| d2 < bd2) {
+                best = Some((idx, d2));
+            }
+        }
+        let Some((idx, _)) = best else {
+            return false;
+        };
+        let door = &mut self.doors[idx];
+        door.story_tag = Some(trimmed.to_string());
+        if !door.phase.is_open_or_opening() {
+            door.lock_state = lock_state;
+        }
+        self.refresh_aimed_prompt();
+        true
+    }
+
     fn refresh_aimed_prompt(&mut self) {
         if let Some(idx) = self.aimed
             && let Some(door) = self.doors.get(idx)
@@ -2754,5 +2809,50 @@ mod story_tests {
         assert!(sanctuary.get_by_id("sanctuary_power_core_socket").is_some());
 
         assert!(seed_early_game_story_interactables("UnknownMap_P").is_empty());
+    }
+
+    #[test]
+    fn bind_nearest_story_door_tags_nearest_untagged_and_is_idempotent() {
+        let mut d_far = synthetic_story_door(1, "Far Gate", 2500.0, "", DoorLockState::Unlocked);
+        d_far.story_tag = None;
+        let mut d_near = synthetic_story_door(2, "Near Gate", 420.0, "", DoorLockState::Unlocked);
+        d_near.story_tag = None;
+        let mut state = DoorsState::from_doors(vec![d_far, d_near]);
+
+        assert!(state.bind_nearest_story_door(
+            [400.0, 0.0, 50.0],
+            600.0,
+            "glacial_gate",
+            DoorLockState::LockedByStory {
+                reason: "Flip Power Breaker Switch".to_string(),
+            },
+        ));
+        assert_eq!(state.doors()[0].story_tag, None);
+        assert_eq!(state.doors()[1].story_tag.as_deref(), Some("glacial_gate"));
+        assert!(state.doors()[1].is_locked());
+
+        // Idempotent when already bound: second call returns true without retagging d_far.
+        assert!(state.bind_nearest_story_door(
+            [2500.0, 0.0, 50.0],
+            600.0,
+            "glacial_gate",
+            DoorLockState::Unlocked,
+        ));
+        assert_eq!(state.doors()[0].story_tag, None);
+        assert!(state.doors()[1].is_locked());
+
+        // Non-finite anchor or out-of-range anchor cleanly fails without mutating doors.
+        assert!(!state.bind_nearest_story_door(
+            [f32::NAN, 0.0, 0.0],
+            1000.0,
+            "boom_bewm_gate",
+            DoorLockState::Unlocked,
+        ));
+        assert!(!state.bind_nearest_story_door(
+            [10000.0, 0.0, 0.0],
+            300.0,
+            "boom_bewm_gate",
+            DoorLockState::Unlocked,
+        ));
     }
 }
