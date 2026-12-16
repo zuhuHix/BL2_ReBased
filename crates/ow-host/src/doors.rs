@@ -651,9 +651,13 @@ impl DoorsState {
             return true;
         }
         let max_r_sq = f64::from(max_radius_uu) * f64::from(max_radius_uu);
+        let require_closed = lock_state.is_blocked();
         let mut best: Option<(usize, f64)> = None;
         for (idx, door) in self.doors.iter().enumerate() {
             if door.story_tag.is_some() {
+                continue;
+            }
+            if require_closed && door.phase.is_open_or_opening() {
                 continue;
             }
             let cx = 0.5 * (f64::from(door.rest_world_min[0]) + f64::from(door.rest_world_max[0]));
@@ -2854,5 +2858,25 @@ mod story_tests {
             "boom_bewm_gate",
             DoorLockState::Unlocked,
         ));
+
+        // An already-open door closer to anchor must NOT steal a locked story tag from a closed gate.
+        let mut d_open_near = synthetic_story_door(3, "Open Door", 100.0, "", DoorLockState::Unlocked);
+        d_open_near.story_tag = None;
+        d_open_near.phase = DoorPhase::Open;
+        let mut d_closed_gate =
+            synthetic_story_door(4, "Closed Gate", 220.0, "", DoorLockState::Unlocked);
+        d_closed_gate.story_tag = None;
+        let mut state2 = DoorsState::from_doors(vec![d_open_near, d_closed_gate]);
+        assert!(state2.bind_nearest_story_door(
+            [110.0, 0.0, 50.0],
+            500.0,
+            "boom_bewm_gate",
+            DoorLockState::LockedByStory {
+                reason: "Defeat Boom & Bewm".to_string(),
+            },
+        ));
+        assert_eq!(state2.doors()[0].story_tag, None);
+        assert_eq!(state2.doors()[1].story_tag.as_deref(), Some("boom_bewm_gate"));
+        assert!(state2.doors()[1].is_locked());
     }
 }

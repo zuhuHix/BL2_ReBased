@@ -1626,7 +1626,17 @@ impl EarlyCampaignController {
         let followed = self.has_completed_objective(MISSION_MY_FIRST_GUN, "follow_claptrap");
         let got_gun = self.save.has_story_flag(FLAG_GOT_FIRST_GUN)
             || self.save.has_story_flag(FLAG_FIRST_GUN_LOOTED);
-        if (followed || got_gun)
+        let eye_returned = self.save.has_story_flag(FLAG_CLAPTRAP_EYE_RETURNED)
+            || self.save.has_story_flag(FLAG_GLACIAL_EXIT_UNLOCKED)
+            || self.save.mission_status(MISSION_MY_FIRST_GUN) == MissionSaveStatus::Completed;
+        if eye_returned
+            && let Some(portal_pos) = self.portal_position_for_destination("SouthernShelf_P")
+            && let Some(ct) = self.actors.iter_mut().find(|a| a.id == "claptrap")
+        {
+            let target = anchor_yaw(portal_pos, self.spawn_yaw_rad, [-120.0, -70.0, 0.0]);
+            ct.feet_pos_uu = target;
+            ct.home_pos_uu = target;
+        } else if (followed || got_gun)
             && let Some(hub) = sanitized.claptrap_hub
             && let Some(ct) = self.actors.iter_mut().find(|a| a.id == "claptrap")
         {
@@ -2120,38 +2130,7 @@ impl EarlyCampaignController {
             self.emit_map_entry_events(doors);
         }
 
-        // 3. Advance hostile turret fire-arc cooldowns. Hostile turret shots emit
-        //    `target_door_tag: None` and therefore never unlock player gates; when Big Bertha is
-        //    engaged during the Boom & Bewm boss fight, forward its cannon volleys to `hostile_attacks`.
-        let mut hostile_attacks: Vec<StoryHostileAttack> = Vec::new();
-        let freeze_alpha = self.boss_intro.freeze_frame_alpha();
-        let hostile_frozen = freeze_alpha > 0.5 || self.boss_intro.active_view().is_some();
-        if dt > 0.0 && !hostile_frozen {
-            let boom_bewm_engaged = self.mode != MapMode::Chapter2SouthernShelf
-                || (self.save.has_story_flag(FLAG_LIARS_BERG_POWER_ON)
-                    && !self.save.is_boss_defeated(BOSS_ID_BOOM_BEWM));
-            let hostile_target = (player_pos_valid && boom_bewm_engaged).then_some(safe_player_pos);
-            let turret_events = self.interactables.step_turrets(dt, hostile_target);
-            if !turret_events.is_empty() {
-                let _ = apply_events_to_doors(&turret_events, doors);
-                for ev in turret_events {
-                    if let StoryInteractEvent::TurretFired { id, origin, .. } = ev
-                        && is_finite_vec3(origin)
-                    {
-                        hostile_attacks.push(StoryHostileAttack {
-                            source_id: id,
-                            source_name: "Big Bertha".to_string(),
-                            origin_uu: [origin[0], origin[1], origin[2] + 55.0],
-                            target_uu: [safe_player_pos[0], safe_player_pos[1], safe_player_pos[2] + 64.0],
-                            damage: 22.0,
-                            kind: StoryAttackKind::ExplosiveCannon,
-                        });
-                    }
-                }
-            }
-        }
-
-        // 4. Step Kismet story runner and apply any remote door commands.
+        // 3. Step Kismet story runner and apply any remote door commands.
         let signals = std::mem::take(&mut self.pending_kismet_signals);
         let kismet_cmds = self.kismet.step(dt, safe_player_pos, &signals);
         for cmd in kismet_cmds {
@@ -2166,14 +2145,56 @@ impl EarlyCampaignController {
             }
         }
 
-        // 5. Proximity story beats (Chapter 1 follow Claptrap, boss intro triggers).
+        // 4. Proximity story beats (Chapter 1 follow Claptrap, boss intro triggers).
         if player_pos_valid {
             self.evaluate_proximity_story_beats(safe_player_pos);
         }
 
-        // 6. Update actor locomotion, combat attacks & facing (freeze hostiles during boss card hold).
+        // 5. Compute unified post-proximity boss freeze state so BOTH hostile actors and Big Bertha
+        //    stay frozen on the exact tick a boss intro card triggers and throughout its hold.
+        let mut hostile_attacks: Vec<StoryHostileAttack> = Vec::new();
         let freeze_alpha = self.boss_intro.freeze_frame_alpha();
         let hostile_frozen = freeze_alpha > 0.5 || self.boss_intro.active_view().is_some();
+
+        // 6. Advance hostile turret fire-arc cooldowns. Hostile turret shots emit
+        //    `target_door_tag: None` and therefore never unlock player gates; when Big Bertha is
+        //    engaged during the Boom & Bewm boss fight, forward its cannon volleys to `hostile_attacks`.
+        if dt > 0.0 && !hostile_frozen {
+            let boom_bewm_engaged = self.mode != MapMode::Chapter2SouthernShelf
+                || (self.save.has_story_flag(FLAG_LIARS_BERG_POWER_ON)
+                    && !self.save.is_boss_defeated(BOSS_ID_BOOM_BEWM));
+            let hostile_target = (player_pos_valid && boom_bewm_engaged).then_some(safe_player_pos);
+            let turret_events = self.interactables.step_turrets(dt, hostile_target);
+            if !turret_events.is_empty() {
+                let _ = apply_events_to_doors(&turret_events, doors);
+                for ev in turret_events {
+                    if let StoryInteractEvent::TurretFired { id, origin, .. } = ev
+                        && is_finite_vec3(origin)
+                    {
+                        let source_name = self
+                            .interactables
+                            .get_by_id(&id)
+                            .map(|it| it.display_name.clone())
+                            .filter(|n| !n.trim().is_empty())
+                            .unwrap_or_else(|| "Turret".to_string());
+                        hostile_attacks.push(StoryHostileAttack {
+                            source_id: id,
+                            source_name,
+                            origin_uu: [origin[0], origin[1], origin[2] + 55.0],
+                            target_uu: [
+                                safe_player_pos[0],
+                                safe_player_pos[1],
+                                safe_player_pos[2] + 64.0,
+                            ],
+                            damage: 22.0,
+                            kind: StoryAttackKind::ExplosiveCannon,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 7. Update actor locomotion, combat attacks & facing (freeze hostiles during boss card hold).
         self.update_actors(
             dt,
             safe_player_pos,
@@ -4407,14 +4428,15 @@ fn init_chapter2_southern_shelf(
     interactables.push(fuse_box);
 
     // Hostile `"big_bertha_turret"` (`CannonTurret`, `player_operable = false`, 360-deg swivel
-    // arc so it tracks players from any approach angle in the Boom & Bewm courtyard; no door
-    // unlock tag so destroying the turret never prematurely unlocks `"boom_bewm_gate"`).
+    // arc aligned with `BOSS_INTRO_TRIGGER_RANGE_UU` so it never shells the player before Boom &
+    // Bewm introduce/aggro; no door unlock tag so destroying the turret never prematurely unlocks
+    // `"boom_bewm_gate"`).
     let mut big_bertha = StoryInteractable::cannon_turret(
         INTERACTABLE_BIG_BERTHA_TURRET,
         "Big Bertha",
         anchor_yaw(origin, spawn_yaw_rad, [2280.0, 260.0, 60.0]),
         BIG_BERTHA_TURRET_HP,
-        TurretState::new(180.0, 360.0, 1600.0, 2.5, false),
+        TurretState::new(180.0, 360.0, BOSS_INTRO_TRIGGER_RANGE_UU, 2.5, false),
     );
     if boom_bewm_defeated {
         big_bertha.health = 0.0;
@@ -6889,6 +6911,10 @@ mod tests {
         let approach = [boom_start[0] - 800.0, boom_start[1], boom_start[2]];
         let intro_f = ch2.step(0.05, approach, 0.0, &mut doors);
         assert!(intro_f.boss_intro_card.is_some());
+        assert!(
+            intro_f.hostile_attacks.is_empty(),
+            "Big Bertha and bosses must NOT fire on the exact boss intro trigger tick"
+        );
         let hold_f = ch2.step(0.3, approach, 0.0, &mut doors);
         assert!(hold_f.freeze_frame_alpha > 0.5);
         assert!(

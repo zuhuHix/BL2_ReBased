@@ -1648,8 +1648,9 @@ impl PlayWorld {
         }
         let level = self.player_level.clamp(2, 80);
         let cap = 65.0 + (level.saturating_sub(2) as f32) * 18.0;
+        let shield_id = self.inventory.alloc_id();
         let shield = GearItem::new(
-            0,
+            shield_id,
             GearSlotKind::Shield,
             "Liar's Berg Starter Shield",
             "Pangolin",
@@ -1685,65 +1686,50 @@ impl PlayWorld {
     }
 
     /// Routes incoming hostile story attacks (Bullymongs, Knuckle Dragger, Bandits, Boom & Bewm,
-    /// Big Bertha cannon, Captain Flynt fire bursts) through the player's shield, health, FFYL,
-    /// directional hit arc, and audio systems (**UNVERIFIED** host combat stand-in).
+    /// Big Bertha cannon, Captain Flynt fire bursts) through [`Self::apply_incoming_world_enemy_damage`]
+    /// so menus, respawn/fast-travel cinematics, VM down states, Zer0 stealth cloak, Gunzerking /
+    /// Buzz Axe Rampage damage reduction, and Outrunner vehicle hull absorption are all honored
+    /// (**UNVERIFIED** host combat stand-in).
     fn apply_early_campaign_hostile_attacks(&mut self, attacks: &[StoryHostileAttack]) {
-        if attacks.is_empty() || self.fly.is_some() || self.host_down.phase() != DownPhase::Alive {
+        if attacks.is_empty()
+            || self.fly.is_some()
+            || self.quit_requested
+            || self.inventory.is_open()
+            || self.vendors.is_open()
+            || self.fast_travel_menu.open
+            || self.host_down.phase() != DownPhase::Alive
+            || self.is_player_downed_by_vm()
+            || self.is_in_respawn_cinematic()
+            || self.is_player_cloaked()
+        {
             return;
         }
         for atk in attacks {
             if !atk.damage.is_finite() || atk.damage <= 0.0 {
                 continue;
             }
-            let prev_shield = self.host_shield;
-            let hp_before = self.host_health;
-            let ev = self.host_down.apply_incoming_damage(
-                atk.damage,
-                &mut self.host_shield,
-                &mut self.host_health,
-                self.host_max_health,
-            );
-            self.host_shield_delay_timer = self.host_shield_recharge_delay;
-            self.on_player_shield_damaged(prev_shield);
-            let _ = self.action_skill.on_player_damaged(atk.damage);
-            if atk.origin_uu.iter().all(|c| c.is_finite()) {
-                let is_shield_hit = prev_shield > 0.0 && self.host_health >= hp_before;
+            let attacker_pos = if atk.origin_uu.iter().all(|c| c.is_finite()) {
                 let snapped_z = self.snap_story_actor_feet_z(atk.origin_uu);
-                self.push_directional_damage_arc(
-                    [
-                        f64::from(atk.origin_uu[0]),
-                        f64::from(atk.origin_uu[1]),
-                        f64::from(snapped_z + 64.0),
-                    ],
-                    is_shield_hit,
-                );
-            }
+                [
+                    f64::from(atk.origin_uu[0]),
+                    f64::from(atk.origin_uu[1]),
+                    f64::from(snapped_z + 64.0),
+                ]
+            } else {
+                [f64::NAN, f64::NAN, f64::NAN]
+            };
+            self.apply_incoming_world_enemy_damage(atk.damage, attacker_pos);
             match atk.kind {
                 StoryAttackKind::ExplosiveCannon => {
                     self.push_audio_cue(PlayAudioCue::GrenadeExplosion);
                 }
-                StoryAttackKind::IncendiaryFlame => {
+                StoryAttackKind::IncendiaryFlame
+                | StoryAttackKind::Melee
+                | StoryAttackKind::RangedBallistic => {
                     self.push_audio_cue(PlayAudioCue::EnemyHit);
                 }
-                StoryAttackKind::Melee | StoryAttackKind::RangedBallistic => {
-                    self.push_audio_cue(PlayAudioCue::EnemyHit);
-                }
             }
-            if self.host_health < hp_before {
-                self.host_down_health_override = true;
-            }
-            if let Some(hud) = self.last_hud.as_mut() {
-                hud.health = Some(self.host_health);
-                hud.max_health = Some(self.host_max_health);
-                hud.shield = Some(self.host_shield);
-                hud.max_shield = Some(self.host_max_shield);
-            }
-            if ev.entered_ffyl {
-                self.host_down_health_override = true;
-                if let Some(hud) = self.last_hud.as_mut() {
-                    hud.down_phase = DownPhase::Downed;
-                }
-                self.set_status_toast("FIGHT FOR YOUR LIFE!");
+            if self.host_down.phase() != DownPhase::Alive {
                 break;
             }
         }
@@ -8715,16 +8701,10 @@ impl Simulation for PlayWorld {
         {
             self.ensure_early_campaign_initialized();
             if self.early_campaign.is_some() {
-                let ec_dt = if taken > 0 {
-                    (taken as f32) * DEFAULT_STEP_SECONDS
-                } else {
-                    let raw = real_dt.as_secs_f32();
-                    if raw.is_finite() && raw >= 0.0 {
-                        raw.min(0.1)
-                    } else {
-                        0.0
-                    }
-                };
+                // Step by the exact fixed physics ticks taken this frame (never falling back to
+                // `real_dt` on `taken == 0` sub-tick frames, which would double-count time at
+                // 120-240 Hz and accelerate hostile combat cooldowns/locomotion).
+                let ec_dt = (taken as f32) * DEFAULT_STEP_SECONDS;
                 let half_h = self.player_capsule_half_height();
                 let player_feet = [
                     self.mover.location[0] as f32,
