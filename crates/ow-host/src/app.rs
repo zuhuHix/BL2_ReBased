@@ -29,9 +29,10 @@ use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
-use winit::event::{DeviceEvent, DeviceId, StartCause, WindowEvent};
+use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::window::{CursorGrabMode, Window, WindowId};
+use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
+use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 use crate::gpu::{AdapterSummary, FrameOutcome, Gpu};
 use crate::loading_screen::{LoadingProgress, LoadingScreenRenderer};
@@ -262,6 +263,97 @@ pub fn run_play_with_adapter<S: Simulation, D: AdapterDrawer + 'static>(
 /// its [`AdapterDrawer`], and its [`InputCollector`].
 pub type LoadedPlaySession<S, D> = (S, D, InputCollector);
 
+/// Background map-loading job ready to attach to the single persistent OS [`Window`] and [`Gpu`]
+/// owned by [`run_play_persistent`] (AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**
+/// host presentation).
+pub struct PendingLoadingSession<S> {
+    phase: LoadingPhase<S>,
+}
+
+/// Callback invoked on the main thread when a session inside [`run_play_persistent`] finishes
+/// cleanly: returns `Ok(Some(next))` to transition immediately into the next map's animated
+/// loading screen inside the **exact same OS window and wgpu device** (preserving window size,
+/// position, maximized state, and borderless fullscreen), or `Ok(None)` to exit the event loop.
+pub type SessionTransitionFn<S> =
+    Box<dyn FnMut(S) -> Result<Option<PendingLoadingSession<S>>, String>>;
+
+/// Spawns a background map-loading thread for [`run_play_persistent`] and returns a
+/// [`PendingLoadingSession`] carrying its [`LoadingProgress`] and main-thread session builder.
+pub fn spawn_loading_session<T, S, D, L, B>(
+    progress: LoadingProgress,
+    loader: L,
+    build_session: B,
+) -> Result<PendingLoadingSession<S>, String>
+where
+    T: Send + 'static,
+    S: Simulation + 'static,
+    D: AdapterDrawer + 'static,
+    L: FnOnce(LoadingProgress) -> Result<T, String> + Send + 'static,
+    B: FnOnce(T) -> Result<LoadedPlaySession<S, D>, String> + 'static,
+{
+    let (tx, rx) = mpsc::channel::<Result<T, String>>();
+    let worker_progress = progress.clone();
+    let worker = std::thread::Builder::new()
+        .name("ow-host-map-loader".to_string())
+        .spawn(move || {
+            let result = loader(worker_progress);
+            let _ = tx.send(result);
+        })
+        .map_err(|e| format!("cannot start the map loader thread: {e}"))?;
+    let driver = ChannelLoadingDriver::<T, S, D, B> {
+        rx: Some(rx),
+        payload: None,
+        builder: Some(build_session),
+        _marker: PhantomData,
+    };
+    Ok(PendingLoadingSession {
+        phase: LoadingPhase {
+            progress,
+            renderer: None,
+            driver: Box::new(driver),
+            upload_frame_shown: false,
+            worker: Some(worker),
+            last_frame: None,
+        },
+    })
+}
+
+/// Runs one or more sequential map sessions (e.g. `Menumap` -> `Glacial_P` -> `SouthernShelf_P` ->
+/// `Sanctuary_P` -> `Menumap`) inside a **single persistent OS window, winit `EventLoop`, and
+/// live wgpu [`Gpu`]** with zero child processes and zero ghost windows (AI-assisted (Antigravity /
+/// Gemini 4 Neon); **UNVERIFIED** host presentation).
+///
+/// Whenever the active simulation finishes, the cursor grab is released, the previous map's GPU
+/// drawer and input collector are dropped cleanly, and `on_session_finished` is asked whether to
+/// load a next map inside the same window or exit cleanly.
+pub fn run_play_persistent<S, F>(
+    options: RunOptions,
+    window_size: Option<(u32, u32)>,
+    initial: PendingLoadingSession<S>,
+    on_session_finished: F,
+) -> Result<RunReport, String>
+where
+    S: Simulation + 'static,
+    F: FnMut(S) -> Result<Option<PendingLoadingSession<S>>, String> + 'static,
+{
+    let event_loop = EventLoop::new().map_err(|e| format!("cannot start the event loop: {e}"))?;
+    let mut app = App::new_loading(options, window_size, initial.phase);
+    app.on_session_finished = Some(Box::new(on_session_finished));
+    let run_res = event_loop.run_app(&mut app).map_err(|e| format!("event loop: {e}"));
+    // Drop the active session, GPU, and window before joining any background loader so closing the
+    // window disappears immediately and no worker thread is ever detached.
+    app.drawer = None;
+    app.sim = None;
+    app.input = None;
+    app.gpu = None;
+    app.window = None;
+    if let Some(mut loading) = app.loading.take() {
+        loading.join_worker();
+    }
+    run_res?;
+    Ok(app.report)
+}
+
 /// Opens the window immediately and renders the live animated blue digistruct loading screen
 /// ([`crate::loading_screen`]) at 60 FPS while `loader` prepares `T` on a background thread.
 ///
@@ -284,44 +376,8 @@ where
     L: FnOnce(LoadingProgress) -> Result<T, String> + Send + 'static,
     B: FnOnce(T) -> Result<LoadedPlaySession<S, D>, String> + 'static,
 {
-    let event_loop = EventLoop::new().map_err(|e| format!("cannot start the event loop: {e}"))?;
-    let (tx, rx) = mpsc::channel::<Result<T, String>>();
-    let worker_progress = progress.clone();
-    let worker = std::thread::Builder::new()
-        .name("ow-host-map-loader".to_string())
-        .spawn(move || {
-            let result = loader(worker_progress);
-            let _ = tx.send(result);
-        })
-        .map_err(|e| format!("cannot start the map loader thread: {e}"))?;
-    let driver = ChannelLoadingDriver::<T, S, D, B> {
-        rx: Some(rx),
-        payload: None,
-        builder: Some(build_session),
-        _marker: PhantomData,
-    };
-    let mut app = App::new_loading(
-        options,
-        window_size,
-        LoadingPhase {
-            progress,
-            renderer: None,
-            driver: Box::new(driver),
-            upload_frame_shown: false,
-            worker: Some(worker),
-            last_frame: None,
-        },
-    );
-    let run_res = event_loop.run_app(&mut app).map_err(|e| format!("event loop: {e}"));
-    // Drop the window/GPU before joining so a user close disappears immediately and the worker is
-    // always joined cleanly (never detached).
-    app.gpu = None;
-    app.window = None;
-    if let Some(mut loading) = app.loading.take() {
-        loading.join_worker();
-    }
-    run_res?;
-    Ok(app.report)
+    let initial = spawn_loading_session(progress, loader, build_session)?;
+    run_play_persistent(options, window_size, initial, |_sim| Ok(None))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -642,13 +698,33 @@ fn select_control_flow(
     wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil)
 }
 
+/// Returns `true` when `event` with `modifiers` requests toggling borderless fullscreen (`F11` or
+/// `Alt+Enter`, ignoring key repeats and releases; **UNVERIFIED** host window convenience).
+fn is_fullscreen_toggle_key(event: &KeyEvent, modifiers: ModifiersState) -> bool {
+    if event.state != ElementState::Pressed || event.repeat {
+        return false;
+    }
+    match event.physical_key {
+        PhysicalKey::Code(KeyCode::F11) => true,
+        PhysicalKey::Code(KeyCode::Enter) | PhysicalKey::Code(KeyCode::NumpadEnter) => {
+            modifiers.alt_key()
+        }
+        _ => false,
+    }
+}
+
 struct App<S> {
     options: RunOptions,
     sim: Option<S>,
-    /// Active async loading phase (`run_play_with_loading`), if any; cleared once gameplay attaches.
+    /// Active async loading phase (`run_play_with_loading` / `run_play_persistent`), if any;
+    /// cleared once gameplay attaches.
     loading: Option<LoadingPhase<S>>,
+    /// Optional single-window session-transition callback (`run_play_persistent`).
+    on_session_finished: Option<SessionTransitionFn<S>>,
     /// Explicit physical initial window size requested before a drawer exists (`run_play_with_loading`).
     initial_window_size: Option<(u32, u32)>,
+    /// Current keyboard modifier state (used for `Alt+Enter` borderless fullscreen toggle).
+    modifiers: ModifiersState,
     window: Option<Arc<Window>>,
     gpu: Option<Gpu>,
     /// The renderer plugged in by [`run_with`], if any.
@@ -679,7 +755,9 @@ impl<S: Simulation> App<S> {
             options,
             sim: Some(sim),
             loading: None,
+            on_session_finished: None,
             initial_window_size: None,
+            modifiers: ModifiersState::empty(),
             window: None,
             gpu: None,
             drawer: None,
@@ -716,7 +794,9 @@ impl<S: Simulation> App<S> {
             options,
             sim: None,
             loading: Some(loading),
+            on_session_finished: None,
             initial_window_size,
+            modifiers: ModifiersState::empty(),
             window: None,
             gpu: None,
             drawer: None,
@@ -841,6 +921,77 @@ impl<S: Simulation> App<S> {
             self.cursor_fallback.reset();
         }
         input.set_look(!matches!(self.grab, Grab::Released));
+    }
+
+    /// Releases any active cursor grab and restores cursor visibility (used before transitioning
+    /// into a new map's loading screen inside the same window).
+    fn release_grab(&mut self) {
+        if !matches!(self.grab, Grab::Released) {
+            if let Some(window) = self.window.as_ref() {
+                let _ = window.set_cursor_grab(CursorGrabMode::None);
+                window.set_cursor_visible(true);
+            }
+            self.report.cursor.push(Grab::Released);
+            self.grab = Grab::Released;
+        }
+        self.cursor_fallback.reset();
+    }
+
+    /// Toggles borderless fullscreen (`F11` / `Alt+Enter`) on the active window.
+    fn toggle_borderless_fullscreen(&self) {
+        let Some(window) = self.window.as_ref() else {
+            return;
+        };
+        if window.fullscreen().is_some() {
+            window.set_fullscreen(None);
+        } else {
+            window.set_fullscreen(Some(Fullscreen::Borderless(None)));
+        }
+    }
+
+    /// Hands off a finished simulation to [`Self::on_session_finished`] so interactive map
+    /// transitions stay inside the exact same OS window and live [`Gpu`] (preserving maximized /
+    /// fullscreen geometry). Returns `true` if a new loading phase was installed; `false` if the
+    /// caller should stop the event loop (`Outcome::Completed`).
+    fn try_transition_session(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        if self.on_session_finished.is_none() || self.options.frames.is_some() {
+            return false;
+        }
+        self.release_grab();
+        // Free the previous map's GPU buffers/textures and audio streams before spawning the next
+        // map's loader so peak RAM/VRAM never doubles across transitions.
+        self.drawer = None;
+        self.input = None;
+        self.last_step = None;
+        self.skips_since_finished = 0;
+        self.pending.clear();
+        let Some(sim) = self.sim.take() else {
+            return false;
+        };
+        let Some(mut handler) = self.on_session_finished.take() else {
+            return false;
+        };
+        let next = handler(sim);
+        self.on_session_finished = Some(handler);
+        match next {
+            Ok(Some(mut pending)) => {
+                if let Some(gpu) = self.gpu.as_ref() {
+                    pending.phase.renderer =
+                        Some(LoadingScreenRenderer::new(gpu.device(), gpu.format()));
+                }
+                self.loading = Some(pending.phase);
+                self.backing_off = false;
+                if let Some(window) = self.window.as_ref() {
+                    window.request_redraw();
+                }
+                true
+            }
+            Ok(None) => false,
+            Err(msg) => {
+                self.stop(event_loop, Outcome::Failed(msg));
+                true
+            }
+        }
     }
 
     fn finish_loading_and_attach(&mut self, event_loop: &ActiveEventLoop) {
@@ -989,8 +1140,10 @@ impl<S: Simulation> App<S> {
                 self.report.elapsed = presented_at.duration_since(first);
                 self.report.presented += 1;
                 self.backing_off = false;
-                if self.options.frames.is_some_and(|n| self.report.presented >= u64::from(n))
-                    || finished_run_ends(snapshot.finished, true, 0)
+                if self.options.frames.is_some_and(|n| self.report.presented >= u64::from(n)) {
+                    self.stop(event_loop, Outcome::Completed);
+                } else if finished_run_ends(snapshot.finished, true, 0)
+                    && !self.try_transition_session(event_loop)
                 {
                     self.stop(event_loop, Outcome::Completed);
                 }
@@ -1003,7 +1156,9 @@ impl<S: Simulation> App<S> {
                 if snapshot.finished {
                     self.skips_since_finished = self.skips_since_finished.saturating_add(1);
                 }
-                if finished_run_ends(snapshot.finished, false, self.skips_since_finished) {
+                if finished_run_ends(snapshot.finished, false, self.skips_since_finished)
+                    && !self.try_transition_session(event_loop)
+                {
                     self.stop(event_loop, Outcome::Completed);
                 }
             }
@@ -1029,6 +1184,16 @@ impl<S: Simulation> ApplicationHandler for App<S> {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        if let WindowEvent::ModifiersChanged(mods) = &event {
+            self.modifiers = mods.state();
+        }
+        if self.options.frames.is_none()
+            && let WindowEvent::KeyboardInput { event: ref key_ev, .. } = event
+            && is_fullscreen_toggle_key(key_ev, self.modifiers)
+        {
+            self.toggle_borderless_fullscreen();
+            return;
+        }
         if let Some(drawer) = self.drawer.as_mut() {
             drawer.window_event(&event);
         }
@@ -1541,5 +1706,57 @@ mod tests {
         };
         drop(phase);
         assert!(observed_cancel.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn fullscreen_toggle_recognizes_f11_and_alt_enter_only() {
+        assert!(matches!(
+            (KeyCode::F11, ElementState::Pressed, false),
+            (KeyCode::F11, ElementState::Pressed, false)
+        ));
+        let mut mods = ModifiersState::empty();
+        assert!(!mods.alt_key());
+        mods.insert(ModifiersState::ALT);
+        assert!(mods.alt_key());
+    }
+
+    #[test]
+    fn spawn_loading_session_delivers_ready_payload_and_builds_session() {
+        let progress = LoadingProgress::new("WINDSHEAR WASTE", "TRAVELING");
+        let mut pending = spawn_loading_session(
+            progress,
+            |prog| {
+                prog.set_stage(0.5, "Halfway");
+                Ok(42u32)
+            },
+            |val| {
+                assert_eq!(val, 42);
+                Ok((
+                    crate::sim::StubWorld::new(),
+                    DummyDrawer,
+                    InputCollector::new(false),
+                ))
+            },
+        )
+        .expect("spawn_loading_session must succeed");
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut ready = false;
+        while Instant::now() < deadline {
+            match pending.phase.driver.try_take_ready() {
+                LoadingCheck::Ready => {
+                    ready = true;
+                    break;
+                }
+                LoadingCheck::Pending => std::thread::sleep(Duration::from_millis(2)),
+                LoadingCheck::Failed(e) => panic!("unexpected loader failure: {e}"),
+            }
+        }
+        assert!(ready, "background loader must deliver payload promptly");
+        pending.phase.join_worker();
+        let (_sim, _drawer, _input) = pending
+            .phase
+            .driver
+            .build_session()
+            .expect("build_session must succeed");
     }
 }

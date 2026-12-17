@@ -1105,3 +1105,83 @@ fn sanctuary_landed_full_play_collision_and_floor_drops() {
     }
     assert!(failures.is_empty(), "floor drop probe failures:\n{}", failures.join("\n"));
 }
+
+#[test]
+fn sloped_terrain_triangle_seam_does_not_snag_upward_step_up() {
+    // Two adjacent sloped terrain triangles forming a shallow valley/ridge seam (analogous to
+    // Glacial_P Terrain_2 right outside Claptrap's Place). Previously `Brush::from_triangle` tilted
+    // the shared-edge plane perpendicular to the sloped face normal (giving `m.z < 0`), causing an
+    // upward `+Z` step_up trace to snag at `fraction = 0`.
+    let b0 = Brush::from_triangle(
+        [0.0, -256.0, 12.0],
+        [256.0, -256.0, 0.0],
+        [256.0, 256.0, 10.0],
+        1,
+    )
+    .unwrap();
+    let b1 = Brush::from_triangle(
+        [0.0, -256.0, 12.0],
+        [256.0, 256.0, 10.0],
+        [0.0, 256.0, 24.0],
+        1,
+    )
+    .unwrap();
+    let b2 = Brush::from_triangle(
+        [-256.0, -256.0, 4.0],
+        [0.0, -256.0, 12.0],
+        [0.0, 256.0, 24.0],
+        1,
+    )
+    .unwrap();
+    let b3 = Brush::from_triangle(
+        [-256.0, -256.0, 4.0],
+        [0.0, 256.0, 24.0],
+        [-256.0, 256.0, 8.0],
+        1,
+    )
+    .unwrap();
+    let world = CollisionWorld::new(vec![b0, b1, b2, b3]);
+    let mut mover = Mover::spawn(MovementParams::maya(), [180.0, 0.0, 110.0], Rotator { pitch: 0, yaw: 32768, roll: 0 });
+    for _ in 0..30 {
+        mover.tick(&world, &MoveInput::default(), 1.0 / 60.0);
+    }
+    assert_eq!(mover.physics, Physics::Walking);
+    let mut input = MoveInput::default();
+    input.forward = 1.0;
+    for _ in 0..90 {
+        mover.tick(&world, &input, 1.0 / 60.0);
+    }
+    assert!(
+        mover.location[0] < -100.0,
+        "pawn must cross sloped terrain triangle seam smoothly, stalled at x={}",
+        mover.location[0]
+    );
+}
+
+#[test]
+fn thin_per_poly_carpet_lip_steps_up_smoothly_without_stalling() {
+    // Flat floor plus a thin ~2 uu elevated per-poly rug/carpet strip with a sloped edge triangle
+    // (analogous to Prop_Furniture.RedCarpet inside Claptrap's Place doorway).
+    let floor_a = Brush::from_triangle([-400.0, -200.0, 0.0], [400.0, -200.0, 0.0], [400.0, 200.0, 0.0], 1).unwrap();
+    let floor_b = Brush::from_triangle([-400.0, -200.0, 0.0], [400.0, 200.0, 0.0], [-400.0, 200.0, 0.0], 1).unwrap();
+    let rug_lip = Brush::from_triangle([0.0, -100.0, 0.0], [-4.0, -100.0, 2.0], [-4.0, 100.0, 2.0], 2).unwrap();
+    let rug_lip2 = Brush::from_triangle([0.0, -100.0, 0.0], [-4.0, 100.0, 2.0], [0.0, 100.0, 0.0], 2).unwrap();
+    let rug_top = Brush::from_triangle([-4.0, -100.0, 2.0], [-300.0, -100.0, 2.0], [-300.0, 100.0, 2.0], 2).unwrap();
+    let rug_top2 = Brush::from_triangle([-4.0, -100.0, 2.0], [-300.0, 100.0, 2.0], [-4.0, 100.0, 2.0], 2).unwrap();
+    let world = CollisionWorld::new(vec![floor_a, floor_b, rug_lip, rug_lip2, rug_top, rug_top2]);
+
+    let mut mover = Mover::spawn(MovementParams::maya(), [150.0, 0.0, 100.0], Rotator { pitch: 0, yaw: 32768, roll: 0 });
+    for _ in 0..30 {
+        mover.tick(&world, &MoveInput::default(), 1.0 / 60.0);
+    }
+    let mut input = MoveInput::default();
+    input.forward = 1.0;
+    for _ in 0..90 {
+        mover.tick(&world, &input, 1.0 / 60.0);
+    }
+    assert!(
+        mover.location[0] < -120.0,
+        "pawn must walk smoothly across thin per-poly carpet lip, stalled at x={}",
+        mover.location[0]
+    );
+}

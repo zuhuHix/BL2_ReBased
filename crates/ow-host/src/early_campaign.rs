@@ -146,8 +146,26 @@ pub const DOOR_TAG_BOOM_BEWM_GATE: &str = "boom_bewm_gate";
 
 /// Maximum `[E]` interaction range in Unreal units (matches `PLAYER_INTERACTION_DISTANCE`).
 pub const STORY_INTERACT_RANGE_UU: f32 = PLAYER_INTERACTION_DISTANCE;
+/// Proximity distance (uu) at which approaching Claptrap makes him stop digging, wave, and greet
+/// the Vault Hunter audibly before triggering `"follow_claptrap"` (`UNVERIFIED`).
+const CLAPTRAP_WAVE_GREET_RANGE_UU: f32 = 235.0;
 /// Proximity distance (uu) at which approaching Claptrap completes `"follow_claptrap"` (`UNVERIFIED`).
-const CLAPTRAP_FOLLOW_PROXIMITY_UU: f32 = 260.0;
+const CLAPTRAP_FOLLOW_PROXIMITY_UU: f32 = 185.0;
+/// Interval (seconds) between spatialized snow-rummaging / shoveling foley bursts while Claptrap
+/// digs in Windshear Waste before the player greets him (`UNVERIFIED`).
+const CLAPTRAP_RUMMAGE_FX_INTERVAL_SEC: f32 = 2.8;
+/// Verified BL2 Wwise Claptrap VO event pool in `English(US)/Audio_Banks.pck` (line-to-beat
+/// pairing is **UNVERIFIED** host stand-in).
+const CLAPTRAP_VO_EVENTS: [&str; 4] = [
+    "Ak_Play_VOCT_Claptrap_Quest_New",
+    "Ak_Play_VOCT_Claptrap_Quest_During",
+    "Ak_Play_VOCT_Claptrap_Quest_No_New",
+    "Ak_Play_VOCT_Claptrap_Quest_UI_Idle",
+];
+/// Verified BL2 Wwise Claptrap snow-rummaging / shoveling foley events in `Audio_Banks.pck`
+/// (beat timing is **UNVERIFIED** host stand-in).
+const CLAPTRAP_RUMMAGE_SFX_PRIMARY: &str = "Ak_Play_Fol_Claptrap_Rummaging";
+const CLAPTRAP_RUMMAGE_SFX_SHOVEL: &str = "Ak_Play_Seq_Ep01_Claptrap_Shovel_In";
 /// Sight/aggro trigger distance (uu) for one-shot boss intro cards (`UNVERIFIED`).
 const BOSS_INTRO_TRIGGER_RANGE_UU: f32 = 1_200.0;
 /// Distance (uu) within which hostile story actors orient and engage the player (`UNVERIFIED`).
@@ -162,8 +180,10 @@ const MAX_STEP_DT_SEC: f32 = 10.0;
 const WORLD_DISCOVERY_DISPLAY_SEC: f32 = 4.0;
 /// Active display duration (seconds) for mission acceptance/completion fanfares (`UNVERIFIED`).
 const MISSION_FANFARE_DISPLAY_SEC: f32 = 3.0;
-/// Active display duration (seconds) for the Chapter 1 HUD bootup sequence (`UNVERIFIED`).
-const HUD_BOOTUP_DURATION_SEC: f32 = 3.5;
+/// Active display duration (seconds) for the Chapter 1 HUD bootup sequence (`p1.init` `"BOOT
+/// SEQUENCE INITIATED"` frames 2..54, finishing cleanly before frame 78's digistruct glitch-box
+/// cluster and restoring full HUD visibility; `UNVERIFIED`).
+const HUD_BOOTUP_DURATION_SEC: f32 = 1.8;
 /// Friendly NPC talk-gesture animation duration (seconds) after interaction (`UNVERIFIED`).
 const NPC_TALK_ANIM_SEC: f32 = 2.5;
 /// Minimum cosine alignment for directional aim preference during `[E]` interact (`UNVERIFIED`).
@@ -1156,6 +1176,16 @@ pub fn discover_cooked_chapter3_anchors(scene: &Scene) -> CookedChapter3Anchors 
     candidates.finalize()
 }
 
+/// One 3D-spatialized one-shot Wwise world SFX event emitted by [`EarlyCampaignController`]
+/// (e.g. Claptrap snow-rummaging / shoveling foley in Windshear Waste; **UNVERIFIED** host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct StoryWorldSfxEvent {
+    pub event_name: &'static str,
+    pub position_uu: [f32; 3],
+    pub gain: f32,
+    pub max_distance_uu: f32,
+}
+
 /// Complete per-frame world, HUD, audio, boss-card, and level-travel presentation snapshot emitted
 /// by [`EarlyCampaignController::step`] (`UNVERIFIED` host stand-in).
 #[non_exhaustive]
@@ -1169,6 +1199,8 @@ pub struct EarlyCampaignFrameOutput {
     pub boss_intro_card: Option<BossIntroCardView>,
     pub freeze_frame_alpha: f32,
     pub dialog_requests: Vec<DialogLineRequest>,
+    /// 3D-spatialized one-shot Wwise world foley/SFX events emitted on this tick (**UNVERIFIED**).
+    pub world_sfx_events: Vec<StoryWorldSfxEvent>,
     pub actors: Vec<EarlyCampaignActorPose>,
     pub waypoint_world_uu: Option<[f32; 3]>,
     pub interact_prompt: Option<String>,
@@ -1260,6 +1292,7 @@ struct ManagedStoryActor {
     alive: bool,
     visible: bool,
     talk_timer_sec: f32,
+    wave_timer_sec: f32,
     /// Optional world-space destination for smooth friendly NPC locomotion (`StoryAnimRole::Move`)
     /// so Claptrap rolls on his wheel instead of teleporting (**UNVERIFIED** host movement).
     move_target_uu: Option<[f32; 3]>,
@@ -1312,6 +1345,7 @@ impl ManagedStoryActor {
             alive: true,
             visible: true,
             talk_timer_sec: 0.0,
+            wave_timer_sec: 0.0,
             move_target_uu: None,
             home_pos_uu: feet_pos_uu,
             attack_cooldown_sec: 0.0,
@@ -1352,6 +1386,7 @@ impl ManagedStoryActor {
             alive,
             visible,
             talk_timer_sec: 0.0,
+            wave_timer_sec: 0.0,
             move_target_uu: None,
             home_pos_uu: feet_pos_uu,
             attack_cooldown_sec: 0.45,
@@ -1433,9 +1468,14 @@ pub struct EarlyCampaignController {
 
     // Per-step outbound queues & monotonic IDs
     pending_dialogs: Vec<DialogLineRequest>,
+    pending_world_sfx: Vec<StoryWorldSfxEvent>,
     pending_kismet_signals: Vec<StoryKismetSignal>,
     pending_level_travel: Option<EarlyCampaignTravelTarget>,
     pending_grant_starter_pistol: bool,
+    claptrap_rummage_fx_timer_sec: f32,
+    claptrap_rummage_fx_toggle: bool,
+    claptrap_greeted_player: bool,
+    claptrap_vo_cursor: usize,
     next_dialog_line_id: u64,
     next_discovery_seq: u64,
     next_fanfare_seq: u64,
@@ -1556,9 +1596,14 @@ impl EarlyCampaignController {
             active_echo: None,
             pending_echo_queue: VecDeque::new(),
             pending_dialogs: Vec::new(),
+            pending_world_sfx: Vec::new(),
             pending_kismet_signals: Vec::new(),
             pending_level_travel: None,
             pending_grant_starter_pistol: false,
+            claptrap_rummage_fx_timer_sec: 0.6,
+            claptrap_rummage_fx_toggle: false,
+            claptrap_greeted_player: false,
+            claptrap_vo_cursor: 0,
             next_dialog_line_id: 1,
             next_discovery_seq: 1,
             next_fanfare_seq: 1,
@@ -2228,6 +2273,7 @@ impl EarlyCampaignController {
         let actors = self.build_actor_poses();
         let mission_tracker = self.build_mission_tracker();
         let dialog_requests = std::mem::take(&mut self.pending_dialogs);
+        let world_sfx_events = std::mem::take(&mut self.pending_world_sfx);
         let pending_level_travel = self.pending_level_travel.take();
         let grant_starter_pistol = std::mem::take(&mut self.pending_grant_starter_pistol);
 
@@ -2240,6 +2286,7 @@ impl EarlyCampaignController {
             boss_intro_card: self.boss_intro.active_view(),
             freeze_frame_alpha: freeze_alpha,
             dialog_requests,
+            world_sfx_events,
             actors,
             waypoint_world_uu,
             interact_prompt,
@@ -2820,12 +2867,17 @@ impl EarlyCampaignController {
         };
 
         // Trigger the matching friendly NPC's live `Talk` animation (`Talk_Loop`) whenever they
-        // speak over ECHO or in person so Claptrap visibly animates while greeting or briefing.
+        // speak over ECHO or in person (except Claptrap while still rummaging in the Windshear
+        // Waste snowfield before the player greets him).
+        let claptrap_still_rummaging = self.mode == MapMode::Chapter1Glacial
+            && !self.claptrap_greeted_player
+            && !self.has_completed_objective(MISSION_MY_FIRST_GUN, "follow_claptrap");
         for actor in &mut self.actors {
             if !actor.hostile
                 && actor.visible
                 && actor.alive
                 && actor.display_name.eq_ignore_ascii_case(speaker)
+                && !(claptrap_still_rummaging && actor.id == "claptrap")
             {
                 actor.talk_timer_sec = actor.talk_timer_sec.max(safe_dur);
             }
@@ -2835,13 +2887,21 @@ impl EarlyCampaignController {
         // remains documented in module/code comments per AGENTS.md rule 7).
         let clean_subtitle = subtitle.strip_prefix("[UNVERIFIED] ").unwrap_or(subtitle);
 
+        let explicit_event = if speaker.eq_ignore_ascii_case("Claptrap") {
+            let ev = CLAPTRAP_VO_EVENTS[self.claptrap_vo_cursor % CLAPTRAP_VO_EVENTS.len()];
+            self.claptrap_vo_cursor = self.claptrap_vo_cursor.wrapping_add(1);
+            Some(ev.to_string())
+        } else {
+            None
+        };
+
         self.pending_dialogs.push(DialogLineRequest {
             line_id,
             speaker: speaker.to_string(),
             subtitle_text: clean_subtitle.to_string(),
             portrait_hint: Some(portrait_key.to_string()),
             wem_source_id: None,
-            event_name: None,
+            event_name: explicit_event,
             is_echo: delivery.is_echo,
             priority: delivery.priority,
             fallback_duration_sec: safe_dur,
@@ -2874,7 +2934,9 @@ impl EarlyCampaignController {
     // --------------------------------------------------------------------------------------------
 
     fn evaluate_proximity_story_beats(&mut self, player_pos_uu: [f32; 3]) {
-        // Chapter 1: approaching Claptrap satisfies `"follow_claptrap"` automatically.
+        // Chapter 1: Claptrap starts rummaging in the snow (`StoryAnimRole::Work`), waves and
+        // greets audibly in person when the player approaches within `CLAPTRAP_WAVE_GREET_RANGE_UU`,
+        // and satisfies `"follow_claptrap"` once the player reaches `CLAPTRAP_FOLLOW_PROXIMITY_UU`.
         if self.mode == MapMode::Chapter1Glacial
             && self.save.mission_status(MISSION_MY_FIRST_GUN) == MissionSaveStatus::Active
             && !self.has_completed_objective(MISSION_MY_FIRST_GUN, "follow_claptrap")
@@ -2883,12 +2945,26 @@ impl EarlyCampaignController {
                 .iter()
                 .find(|a| a.id == "claptrap" && a.visible)
                 .map(|a| a.feet_pos_uu)
-            && dist_sq_f64(player_pos_uu, ct_pos).is_some_and(|d2| {
-                let r = f64::from(CLAPTRAP_FOLLOW_PROXIMITY_UU);
-                d2 <= r * r
-            })
+            && let Some(d2) = dist_sq_f64(player_pos_uu, ct_pos)
         {
-            self.complete_follow_claptrap();
+            let follow_r = f64::from(CLAPTRAP_FOLLOW_PROXIMITY_UU);
+            let wave_r = f64::from(CLAPTRAP_WAVE_GREET_RANGE_UU);
+            if d2 <= follow_r * follow_r {
+                self.claptrap_greeted_player = true;
+                self.complete_follow_claptrap();
+            } else if !self.claptrap_greeted_player && d2 <= wave_r * wave_r {
+                self.claptrap_greeted_player = true;
+                if let Some(ct) = self.actors.iter_mut().find(|a| a.id == "claptrap") {
+                    ct.wave_timer_sec = 1.8;
+                    ct.talk_timer_sec = 3.5;
+                }
+                self.queue_dialog_and_echo(
+                    "Claptrap",
+                    "Echo-Claptrap",
+                    "[UNVERIFIED] Claptrap spots the Vault Hunter, waves, and welcomes them to Windshear Waste.",
+                    DialogDelivery { is_echo: false, priority: 94, duration_sec: 3.5 },
+                );
+            }
         }
 
         // Boss intro card triggers: fire ONCE per boss_key when entering aggro/sight radius.
@@ -2961,6 +3037,10 @@ impl EarlyCampaignController {
     ) {
         let aggro_sq = f64::from(ENEMY_AGGRO_RANGE_UU) * f64::from(ENEMY_AGGRO_RANGE_UU);
         let npc_look_sq = f64::from(NPC_LOOK_AT_RANGE_UU) * f64::from(NPC_LOOK_AT_RANGE_UU);
+        let claptrap_ch1_rummaging = self.mode == MapMode::Chapter1Glacial
+            && !self.claptrap_greeted_player
+            && !self.has_completed_objective(MISSION_MY_FIRST_GUN, "follow_claptrap");
+        let mut emit_rummage_pos: Option<[f32; 3]> = None;
 
         for actor in &mut self.actors {
             if !actor.visible {
@@ -3062,6 +3142,9 @@ impl EarlyCampaignController {
                 if actor.talk_timer_sec > 0.0 {
                     actor.talk_timer_sec = (actor.talk_timer_sec - dt).max(0.0);
                 }
+                if actor.wave_timer_sec > 0.0 {
+                    actor.wave_timer_sec = (actor.wave_timer_sec - dt).max(0.0);
+                }
                 let mut moving = false;
                 if let Some(target) = actor.move_target_uu {
                     const NPC_MOVE_SPEED_UU_PER_SEC: f64 = 210.0;
@@ -3087,19 +3170,50 @@ impl EarlyCampaignController {
                         moving = true;
                     }
                 }
+                let is_rummaging_claptrap =
+                    claptrap_ch1_rummaging && actor.id == "claptrap" && !moving;
                 if !moving
+                    && !is_rummaging_claptrap
                     && player_pos_valid
                     && dist_sq_f64(actor.feet_pos_uu, player_pos_uu).is_some_and(|d2| d2 <= npc_look_sq)
                 {
                     actor.yaw_rad = yaw_toward_f32(actor.feet_pos_uu, player_pos_uu, actor.yaw_rad);
                 }
-                actor.anim_role = if moving {
-                    StoryAnimRole::Move
-                } else if actor.talk_timer_sec > 0.0 {
-                    StoryAnimRole::Talk
+                if is_rummaging_claptrap {
+                    actor.anim_role = StoryAnimRole::Work;
+                    emit_rummage_pos = Some(actor.feet_pos_uu);
                 } else {
-                    StoryAnimRole::Idle
+                    actor.anim_role = if moving {
+                        StoryAnimRole::Move
+                    } else if actor.wave_timer_sec > 0.0 {
+                        StoryAnimRole::Wave
+                    } else if actor.talk_timer_sec > 0.0 {
+                        StoryAnimRole::Talk
+                    } else {
+                        StoryAnimRole::Idle
+                    };
+                }
+            }
+        }
+
+        if let Some(pos) = emit_rummage_pos
+            && dt > 0.0
+        {
+            self.claptrap_rummage_fx_timer_sec = (self.claptrap_rummage_fx_timer_sec - dt).max(0.0);
+            if self.claptrap_rummage_fx_timer_sec <= 0.0 {
+                let event_name = if self.claptrap_rummage_fx_toggle {
+                    CLAPTRAP_RUMMAGE_SFX_SHOVEL
+                } else {
+                    CLAPTRAP_RUMMAGE_SFX_PRIMARY
                 };
+                self.claptrap_rummage_fx_toggle = !self.claptrap_rummage_fx_toggle;
+                self.claptrap_rummage_fx_timer_sec = CLAPTRAP_RUMMAGE_FX_INTERVAL_SEC;
+                self.pending_world_sfx.push(StoryWorldSfxEvent {
+                    event_name,
+                    position_uu: pos,
+                    gain: 0.72,
+                    max_distance_uu: 1_200.0,
+                });
             }
         }
     }
@@ -3109,6 +3223,7 @@ impl EarlyCampaignController {
     // --------------------------------------------------------------------------------------------
 
     fn complete_follow_claptrap(&mut self) {
+        self.claptrap_greeted_player = true;
         let newly_done =
             self.save
                 .advance_mission_objective(MISSION_MY_FIRST_GUN, "follow_claptrap", 1, 1);
@@ -3123,7 +3238,8 @@ impl EarlyCampaignController {
             .unwrap_or_else(|| anchor_yaw(self.spawn_origin_uu, self.spawn_yaw_rad, [520.0, 90.0, 0.0]));
         if let Some(ct) = self.actors.iter_mut().find(|a| a.id == "claptrap") {
             ct.move_target_uu = Some(shelter_pos);
-            ct.talk_timer_sec = NPC_TALK_ANIM_SEC;
+            ct.wave_timer_sec = 0.0;
+            ct.talk_timer_sec = 4.0;
         }
         self.ensure_pistol_cabinet_spawned();
         self.trigger_mission_fanfare(
@@ -3135,7 +3251,7 @@ impl EarlyCampaignController {
             "Claptrap",
             "Echo-Claptrap",
             "[UNVERIFIED] Claptrap directs the Vault Hunter to open the pistol cabinet.",
-            DialogDelivery { is_echo: true, priority: 85, duration_sec: 3.0 },
+            DialogDelivery { is_echo: false, priority: 95, duration_sec: 3.5 },
         );
         self.pending_kismet_signals
             .push(StoryKismetSignal::MissionObjectiveCompleted {
@@ -3403,6 +3519,9 @@ impl EarlyCampaignController {
 
         match (self.mode, actor_id.as_str()) {
             (MapMode::Chapter1Glacial, "claptrap") => {
+                self.claptrap_greeted_player = true;
+                self.actors[actor_idx].wave_timer_sec = 1.4;
+                self.actors[actor_idx].talk_timer_sec = 3.2;
                 if !self.has_completed_objective(MISSION_MY_FIRST_GUN, "follow_claptrap") {
                     self.complete_follow_claptrap();
                 } else {
@@ -3410,7 +3529,7 @@ impl EarlyCampaignController {
                         "Claptrap",
                         "Echo-Claptrap",
                         "[UNVERIFIED] Claptrap urges the Vault Hunter forward through Windshear Waste.",
-                        DialogDelivery { is_echo: true, priority: 70, duration_sec: 2.5 },
+                        DialogDelivery { is_echo: false, priority: 92, duration_sec: 3.0 },
                     );
                 }
             }
@@ -3487,11 +3606,13 @@ impl EarlyCampaignController {
                 );
             }
             (_, "claptrap") => {
+                self.actors[actor_idx].wave_timer_sec = 1.4;
+                self.actors[actor_idx].talk_timer_sec = 3.0;
                 self.queue_dialog_and_echo(
                     "Claptrap",
                     "Echo-Claptrap",
                     "[UNVERIFIED] Claptrap waves enthusiastically at the Vault Hunter.",
-                    DialogDelivery { is_echo: false, priority: 60, duration_sec: 2.5 },
+                    DialogDelivery { is_echo: false, priority: 90, duration_sec: 2.8 },
                 );
             }
             _ => {}
@@ -3978,46 +4099,29 @@ impl EarlyCampaignController {
     fn build_mission_tracker(&self) -> Option<MissionTrackerState> {
         match self.mode {
             MapMode::Chapter1Glacial => {
+                // Reveal one active objective at a time, matching Borderlands 2's sequential
+                // mission tracker (instead of listing every future step up front).
                 let done =
                     self.save.mission_status(MISSION_MY_FIRST_GUN) == MissionSaveStatus::Completed;
-                if done {
-                    return Some(MissionTrackerState::new(
-                        "MY FIRST GUN",
-                        vec![MissionTrackerLine::new(
-                            "Travel to Southern Shelf",
-                            false,
-                            false,
-                        )],
-                    ));
-                }
-                let lines = vec![
-                    MissionTrackerLine::new(
-                        "Follow Claptrap",
-                        self.has_completed_objective(MISSION_MY_FIRST_GUN, "follow_claptrap"),
-                        false,
-                    ),
-                    MissionTrackerLine::new(
-                        "Loot pistol from cabinet",
-                        self.save.has_story_flag(FLAG_GOT_FIRST_GUN),
-                        false,
-                    ),
-                    MissionTrackerLine::new(
-                        "Flip power breaker switch",
-                        self.save.has_story_flag(FLAG_GLACIAL_GATE_UNLOCKED),
-                        false,
-                    ),
-                    MissionTrackerLine::new(
-                        "Defeat Knuckle Dragger",
-                        self.save.is_boss_defeated(BOSS_ID_KNUCKLE_DRAGGER),
-                        false,
-                    ),
-                    MissionTrackerLine::new(
-                        "Recover Claptrap's Eye",
-                        self.save.has_story_flag(FLAG_CLAPTRAP_EYE_RETURNED),
-                        false,
-                    ),
-                ];
-                Some(MissionTrackerState::new("MY FIRST GUN", lines))
+                let active_line = if done {
+                    "Travel to Southern Shelf"
+                } else if !self.has_completed_objective(MISSION_MY_FIRST_GUN, "follow_claptrap") {
+                    "Follow Claptrap"
+                } else if !self.save.has_story_flag(FLAG_GOT_FIRST_GUN) {
+                    "Loot pistol from cabinet"
+                } else if !self.save.has_story_flag(FLAG_GLACIAL_GATE_UNLOCKED) {
+                    "Flip power breaker switch"
+                } else if !self.save.is_boss_defeated(BOSS_ID_KNUCKLE_DRAGGER) {
+                    "Defeat Knuckle Dragger"
+                } else if !self.save.has_story_flag(FLAG_CLAPTRAP_EYE_RETURNED) {
+                    "Recover Claptrap's Eye"
+                } else {
+                    "Travel to Southern Shelf"
+                };
+                Some(MissionTrackerState::new(
+                    "MY FIRST GUN",
+                    vec![MissionTrackerLine::new(active_line, false, false)],
+                ))
             }
             MapMode::Chapter2SouthernShelf => {
                 let berg = self.save.mission_status(MISSION_CLEANING_UP_THE_BERG);
@@ -4027,85 +4131,57 @@ impl EarlyCampaignController {
                 ) {
                     let kills = self.objective_count(MISSION_CLEANING_UP_THE_BERG, "clear_liars_berg");
                     let cleared = berg == MissionSaveStatus::ReadyToTurnIn;
-                    let mut tracker = MissionTrackerState::new(
-                        "CLEANING UP THE BERG",
-                        vec![
-                            MissionTrackerLine::new(
-                                format!(
-                                    "Clear Bullymongs at Liar's Berg ({kills}/{LIARS_BERG_BULLYMONG_WAVE_COUNT})"
-                                ),
-                                cleared,
-                                false,
+                    let line = if cleared {
+                        MissionTrackerLine::new("Return to Sir Hammerlock", false, false)
+                    } else {
+                        MissionTrackerLine::new(
+                            format!(
+                                "Clear Bullymongs at Liar's Berg ({kills}/{LIARS_BERG_BULLYMONG_WAVE_COUNT})"
                             ),
-                            MissionTrackerLine::new("Return to Sir Hammerlock", false, false),
-                        ],
-                    );
+                            false,
+                            false,
+                        )
+                    };
+                    let mut tracker = MissionTrackerState::new("CLEANING UP THE BERG", vec![line]);
                     tracker.turn_in = cleared;
                     return Some(tracker);
                 }
 
                 let minion = self.save.mission_status(MISSION_BEST_MINION_EVER);
-                if minion == MissionSaveStatus::NotStarted {
-                    return Some(MissionTrackerState::new(
-                        "BEST MINION EVER",
-                        vec![MissionTrackerLine::new(
-                            "Speak with Sir Hammerlock",
-                            false,
-                            false,
-                        )],
-                    ));
-                }
-                if minion == MissionSaveStatus::Completed {
-                    return Some(MissionTrackerState::new(
-                        "BEST MINION EVER",
-                        vec![MissionTrackerLine::new(
-                            "Travel to Three Horns Divide",
-                            false,
-                            false,
-                        )],
-                    ));
-                }
-                let lines = vec![
-                    MissionTrackerLine::new(
-                        "Destroy electric fence fuse box",
-                        self.save.has_story_flag(FLAG_LIARS_BERG_POWER_ON),
-                        false,
-                    ),
-                    MissionTrackerLine::new(
-                        "Defeat Boom & Bewm",
-                        self.save.is_boss_defeated(BOSS_ID_BOOM_BEWM),
-                        false,
-                    ),
-                    MissionTrackerLine::new(
-                        "Defeat Captain Flynt",
-                        self.save.is_boss_defeated(BOSS_ID_CAPTAIN_FLYNT),
-                        false,
-                    ),
-                ];
-                Some(MissionTrackerState::new("BEST MINION EVER", lines))
+                let active_line = if minion == MissionSaveStatus::NotStarted {
+                    "Speak with Sir Hammerlock"
+                } else if minion == MissionSaveStatus::Completed {
+                    "Travel to Three Horns Divide"
+                } else if !self.save.has_story_flag(FLAG_LIARS_BERG_POWER_ON) {
+                    "Destroy electric fence fuse box"
+                } else if !self.save.is_boss_defeated(BOSS_ID_BOOM_BEWM) {
+                    "Defeat Boom & Bewm"
+                } else if !self.save.is_boss_defeated(BOSS_ID_CAPTAIN_FLYNT) {
+                    "Defeat Captain Flynt"
+                } else {
+                    "Travel to Three Horns Divide"
+                };
+                Some(MissionTrackerState::new(
+                    "BEST MINION EVER",
+                    vec![MissionTrackerLine::new(active_line, false, false)],
+                ))
             }
             MapMode::Chapter3ThreeHornsDivide => {
                 let done = self.save.mission_status(MISSION_ROAD_TO_SANCTUARY)
                     == MissionSaveStatus::Completed;
-                if done {
-                    return Some(MissionTrackerState::new(
-                        "THE ROAD TO SANCTUARY",
-                        vec![MissionTrackerLine::new("Enter Sanctuary", false, false)],
-                    ));
-                }
-                let lines = vec![
-                    MissionTrackerLine::new(
-                        "Activate Catch-A-Ride station",
-                        self.save.has_story_flag(FLAG_CATCH_A_RIDE_ACTIVATED),
-                        false,
-                    ),
-                    MissionTrackerLine::new(
-                        "Recover Power Core from bandits",
-                        self.save.has_story_flag(FLAG_POWER_CORE_RECOVERED),
-                        false,
-                    ),
-                ];
-                Some(MissionTrackerState::new("THE ROAD TO SANCTUARY", lines))
+                let active_line = if done {
+                    "Enter Sanctuary"
+                } else if !self.save.has_story_flag(FLAG_CATCH_A_RIDE_ACTIVATED) {
+                    "Activate Catch-A-Ride station"
+                } else if !self.save.has_story_flag(FLAG_POWER_CORE_RECOVERED) {
+                    "Recover Power Core from bandits"
+                } else {
+                    "Enter Sanctuary"
+                };
+                Some(MissionTrackerState::new(
+                    "THE ROAD TO SANCTUARY",
+                    vec![MissionTrackerLine::new(active_line, false, false)],
+                ))
             }
             MapMode::SanctuaryHub | MapMode::Unknown => None,
         }
@@ -7148,5 +7224,92 @@ mod tests {
             ct.move_target_uu.is_some(),
             "Claptrap should move toward the ship exit portal after Captain Flynt falls"
         );
+    }
+
+    #[test]
+    fn glacial_claptrap_digs_waves_speaks_and_shows_single_active_objective() {
+        let origin = [0.0, 0.0, 100.0];
+        let mut doors = DoorsState::empty();
+        let mut ctrl = EarlyCampaignController::for_map(
+            "Glacial_P",
+            origin,
+            CampaignSaveState::new_game_opening(),
+            LevelTravelPortalSet::empty(),
+        );
+
+        // Frame 1 at spawn (265.75 uu from Claptrap): Claptrap digs/rummages in the snow (`Work`),
+        // emits explicit Claptrap Wwise VO, and the tracker shows ONLY the current active objective.
+        let f1 = ctrl.step(0.016, origin, 0.0, &mut doors);
+        let ct1 = f1
+            .actors
+            .iter()
+            .find(|a| a.id == "claptrap")
+            .expect("Claptrap actor present");
+        assert_eq!(ct1.anim_role, StoryAnimRole::Work);
+        let tracker1 = f1.mission_tracker.as_ref().expect("Ch.1 mission tracker");
+        assert_eq!(tracker1.mission, "MY FIRST GUN");
+        assert_eq!(
+            tracker1.lines.len(),
+            1,
+            "HUD mission tracker must show only the single active objective, got {:?}",
+            tracker1.lines
+        );
+        assert_eq!(tracker1.lines[0].text, "Follow Claptrap");
+        assert!(!tracker1.lines[0].complete);
+        assert!(
+            f1.dialog_requests.iter().any(|r| {
+                r.speaker == "Claptrap"
+                    && r.event_name
+                        .as_deref()
+                        .is_some_and(|ev| ev.contains("VOCT_Claptrap"))
+            }),
+            "opening Claptrap line must carry an explicit Wwise Claptrap VO event"
+        );
+
+        // Stepping 0.7s while standing at spawn emits a 3D-spatialized snow-rummaging foley SFX.
+        let f_dig = ctrl.step(0.7, origin, 0.0, &mut doors);
+        assert!(
+            f_dig
+                .world_sfx_events
+                .iter()
+                .any(|e| e.event_name == CLAPTRAP_RUMMAGE_SFX_PRIMARY),
+            "rummaging Claptrap should emit spatialized rummaging foley"
+        );
+
+        // Approaching into wave-greet band (210 uu): Claptrap stops digging, waves (`Wave`), and
+        // greets the player audibly in person (`is_echo == false`).
+        let wave_pos = [ct1.feet_pos_uu[0] - 210.0, ct1.feet_pos_uu[1], ct1.feet_pos_uu[2]];
+        let f_wave = ctrl.step(0.05, wave_pos, 0.0, &mut doors);
+        let ct_wave = f_wave
+            .actors
+            .iter()
+            .find(|a| a.id == "claptrap")
+            .expect("Claptrap present");
+        assert_eq!(ct_wave.anim_role, StoryAnimRole::Wave);
+        assert!(
+            f_wave.dialog_requests.iter().any(|r| {
+                r.speaker == "Claptrap"
+                    && !r.is_echo
+                    && r.event_name
+                        .as_deref()
+                        .is_some_and(|ev| ev.contains("VOCT_Claptrap"))
+            }),
+            "approaching Claptrap should trigger an audible in-person Wwise VO greeting"
+        );
+
+        // Walking close (100 uu): satisfies `follow_claptrap`, Claptrap rolls away (`Move`), and
+        // the mission tracker advances to show ONLY the next active objective ("Loot pistol from cabinet").
+        let close_pos = [ct1.feet_pos_uu[0] - 100.0, ct1.feet_pos_uu[1], ct1.feet_pos_uu[2]];
+        let f_follow = ctrl.step(0.1, close_pos, 0.0, &mut doors);
+        let ct_move = f_follow
+            .actors
+            .iter()
+            .find(|a| a.id == "claptrap")
+            .expect("Claptrap present");
+        assert_eq!(ct_move.anim_role, StoryAnimRole::Move);
+        let tracker2 = f_follow.mission_tracker.as_ref().expect("tracker after follow");
+        assert_eq!(tracker2.lines.len(), 1);
+        assert_eq!(tracker2.lines[0].text, "Loot pistol from cabinet");
+        assert!(!tracker2.lines[0].complete);
     }
 }

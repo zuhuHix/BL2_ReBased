@@ -3282,7 +3282,7 @@ impl Bl2HudDriver {
             state.mission_fanfare.as_ref(),
             state.mission_tracker.as_ref(),
         )?;
-        self.sync_hud_bootup(player, state.hud_bootup.as_ref())?;
+        self.sync_hud_bootup(player, state)?;
 
         // 18. Native BL2 rotating tactical minimap (`p1.minimapEcho.minimap`; live-verified rules
         //     from `docs/verification/HUD_MINIMAP.md` / `tools/hud_overlay/minimap.js`).
@@ -4027,12 +4027,15 @@ impl Bl2HudDriver {
     fn sync_hud_bootup(
         &mut self,
         player: &mut RuffleMoviePlayer,
-        bootup: Option<&HudBootupHudState>,
+        state: &Bl2HudState,
     ) -> Result<(), MovieError> {
-        let desired = bootup.map_or_else(AppliedHudBootup::default, |b| AppliedHudBootup {
-            active: b.active,
-            sequence_id: if b.active { b.sequence_id } else { 0 },
-        });
+        let desired = state
+            .hud_bootup
+            .as_ref()
+            .map_or_else(AppliedHudBootup::default, |b| AppliedHudBootup {
+                active: b.active,
+                sequence_id: if b.active { b.sequence_id } else { 0 },
+            });
         if self.last.hud_bootup == Some(desired) {
             return Ok(());
         }
@@ -4060,9 +4063,49 @@ impl Bl2HudDriver {
             } else if prev.active {
                 self.goto_and_stop_label(player, Some(clip_path), "none")?;
                 self.set_bool(player, &format!("{clip_path}._visible"), false)?;
+                self.restore_hud_modules_after_bootup(player, state)?;
             }
         }
         self.last.hud_bootup = Some(desired);
+        Ok(())
+    }
+
+    /// Restores `_visible` on every `p1` module hidden by `UI_HUD/HUD.swf` `p1.init` Frame 2
+    /// (`"health"` ActionScript hides `health`, `shield`, `bullets`, `xpbar`, `levelClassMod`,
+    /// `triggeredSkills`, `character`, `grenades`, and `minimapEcho.minimap`) when `p1.init`
+    /// stops early before Frame 368 (`"none"`), keeping `self.last` caches coherent so steady-state
+    /// frames emit zero extra AVM1 calls.
+    fn restore_hud_modules_after_bootup(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        state: &Bl2HudState,
+    ) -> Result<(), MovieError> {
+        for clip in ["health", "xpbar", "levelClassMod", "triggeredSkills", "character"] {
+            if self.p1_keys.contains(clip) {
+                self.set_bool(player, &format!("p1.{clip}._visible"), true)?;
+            }
+        }
+        if self.p1_keys.contains("shield") {
+            let shield_vis = state.shield.is_some()
+                && state
+                    .max_shield
+                    .is_some_and(|m| m.is_finite() && m > 0.0);
+            self.set_bool(player, "p1.shield._visible", shield_vis)?;
+        }
+        if self.p1_keys.contains("bullets") {
+            self.set_bool(player, "p1.bullets._visible", state.weapon_out)?;
+        }
+        if self.p1_keys.contains("grenades") {
+            self.set_bool(player, "p1.grenades._visible", state.grenades_max > 0)?;
+        }
+        if self.p1_keys.contains("minimapEcho") {
+            let echo_active = state.echo_caller.as_ref().is_some_and(|e| e.active);
+            let show_container = state.show_minimap || echo_active;
+            self.set_bool(player, "p1.minimapEcho._visible", show_container)?;
+            self.set_bool(player, "p1.minimapEcho.minimap._visible", state.show_minimap)?;
+            self.last.show_minimap = Some(show_container);
+            self.last.show_minimap_inner = Some(state.show_minimap);
+        }
         Ok(())
     }
 
@@ -6773,7 +6816,19 @@ mod story_a1_hud_tests {
         a.op(OP_CALL_METHOD);
         a.op(OP_POP);
 
-        // 1. p1.WorldDiscovery
+        // 1. p1.WorldDiscovery + core HUD modules hidden by `p1.init` Frame 2
+        for core_clip in [
+            "health",
+            "shield",
+            "bullets",
+            "xpbar",
+            "levelClassMod",
+            "triggeredSkills",
+            "character",
+            "grenades",
+        ] {
+            a.init_child_obj(&["p1"], core_clip);
+        }
         a.init_child_obj(&["p1"], "WorldDiscovery");
         a.attach_recorder(&["p1", "WorldDiscovery"], "gotoAndPlay", "playFrame");
         a.attach_recorder(&["p1", "WorldDiscovery"], "gotoAndStop", "stopFrame");
@@ -7453,6 +7508,69 @@ mod story_a1_hud_tests {
             driver.sync_state(&mut player, &state).unwrap();
             assert_eq!(driver.avm_calls_total(), calls_after_hide);
         }
+    }
+
+    #[test]
+    fn hud_bootup_end_restores_all_modules_hidden_by_p1_init_frame2() {
+        // Synthetic SWF exposing `p1.init` and the HUD modules hidden by real `HUD.swf` `p1.init`
+        // Frame 2 (`health`, `shield`, `bullets`, `xpbar`, `levelClassMod`, `triggeredSkills`,
+        // `character`, `grenades`, `minimapEcho.minimap`).
+        let swf = build_story_hud_swf(false);
+
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new("UI_HUD/HUD_init_restore.swf", swf))
+            .unwrap();
+        player.advance(handle, 1.0 / 30.0).unwrap();
+
+        let mut driver = Bl2HudDriver::new(handle);
+        driver.set_apply_3d_turn(false);
+        assert!(driver.try_boot(&mut player).unwrap());
+
+        let mut state = Bl2HudState::default();
+        state.weapon_out = false;
+        state.shield = None;
+        state.max_shield = None;
+        state.grenades_max = 0;
+        state.show_minimap = true;
+        state.hud_bootup = Some(HudBootupHudState { active: true, sequence_id: 1 });
+        driver.sync_state(&mut player, &state).unwrap();
+
+        // Simulate `p1.init` Frame 2 ActionScript hiding all 9 HUD modules.
+        for path in [
+            "p1.health._visible",
+            "p1.shield._visible",
+            "p1.bullets._visible",
+            "p1.xpbar._visible",
+            "p1.levelClassMod._visible",
+            "p1.triggeredSkills._visible",
+            "p1.character._visible",
+            "p1.grenades._visible",
+            "p1.minimapEcho.minimap._visible",
+        ] {
+            player.set_variable(handle, path, AsValue::Bool(false)).unwrap();
+        }
+
+        // End bootup -> every active HUD module must be restored cleanly while unarmed/no-shield stay hidden.
+        state.hud_bootup = None;
+        driver.sync_state(&mut player, &state).unwrap();
+
+        assert_eq!(player.get_variable(handle, "p1.init._visible").unwrap(), AsValue::Bool(false));
+        assert_eq!(player.get_variable(handle, "p1.health._visible").unwrap(), AsValue::Bool(true));
+        assert_eq!(player.get_variable(handle, "p1.xpbar._visible").unwrap(), AsValue::Bool(true));
+        assert_eq!(player.get_variable(handle, "p1.levelClassMod._visible").unwrap(), AsValue::Bool(true));
+        assert_eq!(player.get_variable(handle, "p1.triggeredSkills._visible").unwrap(), AsValue::Bool(true));
+        assert_eq!(player.get_variable(handle, "p1.character._visible").unwrap(), AsValue::Bool(true));
+        assert_eq!(player.get_variable(handle, "p1.minimapEcho._visible").unwrap(), AsValue::Bool(true));
+        assert_eq!(player.get_variable(handle, "p1.minimapEcho.minimap._visible").unwrap(), AsValue::Bool(true));
+        assert_eq!(player.get_variable(handle, "p1.shield._visible").unwrap(), AsValue::Bool(false));
+        assert_eq!(player.get_variable(handle, "p1.bullets._visible").unwrap(), AsValue::Bool(false));
+        assert_eq!(player.get_variable(handle, "p1.grenades._visible").unwrap(), AsValue::Bool(false));
+
+        // Steady frame after restore stays zero-AVM-call diff-cached.
+        let calls = driver.avm_calls_total();
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(driver.avm_calls_total(), calls);
     }
 
     fn readback_rgba(device: &wgpu::Device, queue: &wgpu::Queue, tex: &wgpu::Texture) -> Vec<u8> {

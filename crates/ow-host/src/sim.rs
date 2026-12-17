@@ -25,6 +25,7 @@ use crate::audio::DialogLineRequest;
 use crate::audio::cues::PlayAudioCue;
 use crate::doors::{DoorAudioCue, DoorTransformUpdate};
 use crate::down::{DownCameraOverlay, DownPhase, STANDING_EYE_HEIGHT};
+use crate::early_campaign::StoryWorldSfxEvent;
 use crate::fast_travel_station::BiomeAtmosphereHint;
 use crate::hud_movie::{
     Bl2HudSkillClassOverlay, BossEnemyHudState, EchoCallerHudState, HudBootupHudState,
@@ -557,6 +558,9 @@ pub struct Snapshot {
     /// Queued Wwise ECHO / NPC voice-over dialog requests emitted this step (lane STORY-C3,
     /// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
     pub story_dialog_requests: Vec<DialogLineRequest>,
+    /// 3D-spatialized one-shot Wwise world SFX events emitted by the opening campaign controller
+    /// this step (AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    pub story_world_sfx_events: Vec<StoryWorldSfxEvent>,
 }
 
 /// Compact driving telemetry HUD snapshot emitted while the player is driving a Catch-A-Ride vehicle
@@ -665,6 +669,7 @@ impl Default for Snapshot {
             boss_intro_card: None,
             story_actors: Vec::new(),
             story_dialog_requests: Vec::new(),
+            story_world_sfx_events: Vec::new(),
         }
     }
 }
@@ -929,6 +934,7 @@ impl Simulation for StubWorld {
             boss_intro_card: None,
             story_actors: Vec::new(),
             story_dialog_requests: Vec::new(),
+            story_world_sfx_events: Vec::new(),
         })
     }
 }

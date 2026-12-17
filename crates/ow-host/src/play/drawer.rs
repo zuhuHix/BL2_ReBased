@@ -1588,6 +1588,9 @@ impl PlayDrawer {
                     st.grenades = cur.min(max);
                     st.grenades_max = max;
                 }
+                if weapons.as_ref().is_some_and(|w| w.slot_count() == 0) {
+                    st.weapon_out = false;
+                }
                 st.world_discovery = self.world_discovery.clone();
                 st.echo_caller = self.echo_caller.clone();
                 st.mission_fanfare = self.mission_fanfare.clone();
@@ -3043,6 +3046,31 @@ impl Drawer for PlayDrawer {
                     let _ = audio.try_play_npc_voice(voice_cue, now_s, listener_pos);
                 }
             }
+            for sfx in &snapshot.story_world_sfx_events {
+                let played = if let Some(view) = self.view {
+                    let [fwd, right, _] = rotator_axes(view.rotation);
+                    let listener = crate::audio::SpatialAudioListener {
+                        eye: [f64::from(view.eye[0]), f64::from(view.eye[1]), f64::from(view.eye[2])],
+                        forward: fwd,
+                        right,
+                    };
+                    audio.engine_mut().play_event_spatial(
+                        sfx.event_name,
+                        &[ow_assets::wwise::SWITCH_FIRST_PERSON],
+                        &listener,
+                        [
+                            f64::from(sfx.position_uu[0]),
+                            f64::from(sfx.position_uu[1]),
+                            f64::from(sfx.position_uu[2]),
+                        ],
+                        sfx.gain,
+                        sfx.max_distance_uu,
+                    )
+                } else {
+                    audio.engine_mut().play_event(sfx.event_name, sfx.gain)
+                };
+                let _ = played;
+            }
             self.report.borrow_mut().audio = Some(audio.stats());
         } else {
             self.last_npc_subtitle_speaker = snapshot
@@ -3351,6 +3379,33 @@ impl Drawer for PlayDrawer {
             .map(ActionBridge::take_status_menu_actions)
             .unwrap_or_default();
         if let Some(ui) = self.ui.as_mut() {
+            if let Some(minimap) = snapshot.minimap.as_ref() {
+                let is_turn_in = snapshot.mission_tracker.as_ref().is_some_and(|t| t.turn_in);
+                let quantize = |v: f32| if v.is_finite() { (v * 10.0).round() * 0.1 } else { 0.0 };
+                let dynamic_landmarks: Vec<crate::inventory_movie::status_tabs::MapLandmarkView> =
+                    minimap
+                        .blips
+                        .iter()
+                        .filter(|b| b.kind == crate::overlay::MinimapBlipKind::MissionObjective)
+                        .map(|b| crate::inventory_movie::status_tabs::MapLandmarkView {
+                            label: b
+                                .host_label
+                                .clone()
+                                .unwrap_or_else(|| "Objective".to_string()),
+                            kind: if is_turn_in {
+                                "turnin".to_string()
+                            } else {
+                                "objective".to_string()
+                            },
+                            position: [
+                                quantize(b.world_pos[0]),
+                                quantize(b.world_pos[1]),
+                                quantize(b.world_pos[2]),
+                            ],
+                        })
+                        .collect();
+                let _ = ui.status_tabs_mut().set_map_landmarks(dynamic_landmarks);
+            }
             if let Some(inv_view) = self.inventory_ui.as_deref() {
                 sync_status_menu_views_with_mission(
                     ui,
@@ -3727,6 +3782,9 @@ impl Drawer for PlayDrawer {
                     if let Some((cur, max)) = self.grenade_counts {
                         st.grenades = cur.min(max);
                         st.grenades_max = max;
+                    }
+                    if self.weapons.as_ref().is_some_and(|w| w.slot_count() == 0) {
+                        st.weapon_out = false;
                     }
                     st.world_discovery = self.world_discovery.clone();
                     st.echo_caller = self.echo_caller.clone();
