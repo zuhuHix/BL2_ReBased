@@ -395,16 +395,24 @@ pub enum StoryAnimRole {
     Attack,
     Death,
     Talk,
+    /// Active environmental/interaction work loop (e.g. Claptrap digging/rummaging in snow via
+    /// `perch_rummagebody_loop`, `stuck_in_snow_loop`, or `pokefire_loop`; **UNVERIFIED**).
+    Work,
+    /// Greeting wave / attention gesture (e.g. `Wave_var1`, `Wave_var2`, `Claptrap_Clap`;
+    /// **UNVERIFIED**).
+    Wave,
 }
 
 impl StoryAnimRole {
-    /// All five animation roles in deterministic enum order.
+    /// All seven animation roles in deterministic enum order.
     pub const ALL: &'static [StoryAnimRole] = &[
         StoryAnimRole::Idle,
         StoryAnimRole::Move,
         StoryAnimRole::Attack,
         StoryAnimRole::Death,
         StoryAnimRole::Talk,
+        StoryAnimRole::Work,
+        StoryAnimRole::Wave,
     ];
 }
 
@@ -711,6 +719,9 @@ pub fn score_story_anim_for_role(sequence_name: &str, role: StoryAnimRole) -> Op
             {
                 return Some(100);
             }
+            if n == "blizzard_move_f" {
+                return Some(94);
+            }
             if n == "run" || n == "walk" || n == "move" || n == "jog" || n == "sprint" {
                 return Some(92);
             }
@@ -771,6 +782,65 @@ pub fn score_story_anim_for_role(sequence_name: &str, role: StoryAnimRole) -> Op
             }
             None
         }
+        StoryAnimRole::Work => {
+            if n.contains("death")
+                || n.contains("dead")
+                || n.contains("cringe")
+                || n.contains("flinch")
+            {
+                return None;
+            }
+            let is_transition = n.ends_with("_start")
+                || n.ends_with("_end")
+                || n.ends_with("_stop")
+                || n.ends_with("_give");
+            if is_transition {
+                return None;
+            }
+            if n == "perch_rummagebody_loop" {
+                return Some(100);
+            }
+            if n == "stuck_in_snow_loop" {
+                return Some(95);
+            }
+            if n == "pokefire_loop" {
+                return Some(88);
+            }
+            if n == "idle_typing_loop" || n == "typing_loop" {
+                return Some(80);
+            }
+            if n.contains("rummage") || n.contains("shovel") || n.contains("dig_") || n.ends_with("_dig")
+            {
+                return Some(74);
+            }
+            None
+        }
+        StoryAnimRole::Wave => {
+            if n.contains("death")
+                || n.contains("dead")
+                || n.contains("cringe")
+                || n.contains("flinch")
+            {
+                return None;
+            }
+            let is_transition = n.ends_with("_start") || n.ends_with("_end") || n.ends_with("_stop");
+            if is_transition {
+                return None;
+            }
+            if n == "wave_var1" || n == "wave" {
+                return Some(100);
+            }
+            if n.starts_with("wave_var") || n == "wave_loop" {
+                return Some(96);
+            }
+            if n == "claptrap_clap" {
+                return Some(92);
+            }
+            if n == "high_five_loop" || n == "highfive_loop" {
+                return Some(88);
+            }
+            None
+        }
         StoryAnimRole::Idle => {
             if n.contains("death")
                 || n.contains("dead")
@@ -821,10 +891,12 @@ pub fn score_story_anim_for_role(sequence_name: &str, role: StoryAnimRole) -> Op
 /// **UNVERIFIED** in the running game).
 pub fn classify_story_anim_role(sequence_name: &str) -> Option<StoryAnimRole> {
     // Check Death before Attack so elemental deaths like `Death_Fire_var1` never classify as Attack.
-    const ORDER: [StoryAnimRole; 5] = [
+    const ORDER: [StoryAnimRole; 7] = [
         StoryAnimRole::Death,
         StoryAnimRole::Attack,
         StoryAnimRole::Move,
+        StoryAnimRole::Wave,
+        StoryAnimRole::Work,
         StoryAnimRole::Talk,
         StoryAnimRole::Idle,
     ];
@@ -2111,13 +2183,31 @@ mod tests {
             "Casual_Var1",
             "Emphatic_var1",
             "Perch_Talk1_Loop",
-            "Wave_var1",
             "talk",
         ] {
             assert_eq!(
                 classify_story_anim_role(clip),
                 Some(StoryAnimRole::Talk),
                 "expected Talk for {clip}"
+            );
+        }
+        for clip in [
+            "perch_rummagebody_loop",
+            "stuck_in_snow_loop",
+            "pokefire_loop",
+            "idle_typing_loop",
+        ] {
+            assert_eq!(
+                classify_story_anim_role(clip),
+                Some(StoryAnimRole::Work),
+                "expected Work for {clip}"
+            );
+        }
+        for clip in ["Wave_var1", "Wave_var2", "Claptrap_Clap"] {
+            assert_eq!(
+                classify_story_anim_role(clip),
+                Some(StoryAnimRole::Wave),
+                "expected Wave for {clip}"
             );
         }
 
@@ -2129,7 +2219,7 @@ mod tests {
             "Aimoffset_Cc",
             "HardFlinch_Crit_Head",
             "Idle_Turn_90_L",
-            "pokefire_loop",
+            "perch_rummagebody_start",
         ] {
             assert_eq!(
                 classify_story_anim_role(ignored),
@@ -2137,6 +2227,16 @@ mod tests {
                 "expected None for {ignored}"
             );
         }
+
+        // Work & Wave priority ordering.
+        assert!(
+            score_story_anim_for_role("perch_rummagebody_loop", StoryAnimRole::Work).unwrap()
+                > score_story_anim_for_role("pokefire_loop", StoryAnimRole::Work).unwrap()
+        );
+        assert!(
+            score_story_anim_for_role("Wave_var1", StoryAnimRole::Wave).unwrap()
+                > score_story_anim_for_role("Claptrap_Clap", StoryAnimRole::Wave).unwrap()
+        );
 
         // Priority ordering: primary forward/loop clips outscore fallback variants.
         assert!(

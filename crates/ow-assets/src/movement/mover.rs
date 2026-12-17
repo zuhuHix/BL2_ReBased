@@ -312,6 +312,7 @@ impl Mover {
         let mut remaining = delta;
         let mut walls: Vec<V3> = Vec::new();
         let mut stepped = false;
+        let mut zero_progress_ramps = 0u32;
         for _ in 0..MAX_MOVE_PARTS {
             if length(remaining) < 1e-9 {
                 break;
@@ -324,11 +325,20 @@ impl Mover {
             }
             let left = scale(remaining, 1.0 - hit.fraction);
             if hit.normal[2] >= p.walkable_floor_z {
-                // A walkable ramp ahead: the rest of the horizontal move goes along its plane.
-                let h = horizontal(left);
-                let rise = -(hit.normal[0] * h[0] + hit.normal[1] * h[1]) / hit.normal[2];
-                remaining = [h[0], h[1], rise];
-                continue;
+                if hit.fraction > 1e-6 {
+                    zero_progress_ramps = 0;
+                } else {
+                    zero_progress_ramps += 1;
+                }
+                // A walkable ramp ahead: redirect along its plane. If repeated zero-fraction hits
+                // stall against a thin rug/carpet or terrain triangle crease, fall through to
+                // `step_up` instead of exhausting `MAX_MOVE_PARTS` with zero horizontal progress.
+                if zero_progress_ramps <= 1 {
+                    let h = horizontal(left);
+                    let rise = -(hit.normal[0] * h[0] + hit.normal[1] * h[1]) / hit.normal[2];
+                    remaining = [h[0], h[1], rise];
+                    continue;
+                }
             }
             if !stepped {
                 stepped = true;
@@ -377,8 +387,50 @@ impl Mover {
         }
         let down = world.trace(&shape, over.end, sub(over.end, [0.0, 0.0, lifted + 2.0 * SKIN]));
         events.start_solid |= down.start_solid;
-        if down.start_solid || !down.blocked() || down.normal[2] < p.walkable_floor_z {
+        if down.start_solid || !down.blocked() {
             return None;
+        }
+        if down.normal[2] < p.walkable_floor_z {
+            // When accelerating from rest (`|across| < 8 uu`), a single 60 Hz sub-step (`~0.57 uu`)
+            // can land on the thin beveled nosing/wrinkle of a step or rug (e.g. a 2-4 uu carpet
+            // fold with `n.z < 0.70`) even though a flat walkable floor lies immediately past it,
+            // zeroing velocity and trapping the pawn at `v = 0`. Probe up to `STEP_BEVEL_PROBE_UU`
+            // ahead at the lifted height: accept the step only when a genuine walkable floor sits
+            // immediately beyond the bevel (preserving ledge, wall, and steep-ramp refusal;
+            // UNVERIFIED host tuning).
+            const STEP_BEVEL_PROBE_UU: f64 = 8.0;
+            let across_len = length(across);
+            let Some(dir) = normalize(across) else {
+                return None;
+            };
+            if across_len >= STEP_BEVEL_PROBE_UU {
+                return None;
+            }
+            let probe_over = world.trace(&shape, up.end, add(up.end, scale(dir, STEP_BEVEL_PROBE_UU)));
+            if probe_over.start_solid
+                || length(horizontal(sub(probe_over.end, up.end))) < across_len + 1.0
+            {
+                return None;
+            }
+            let probe_down = world.trace(
+                &shape,
+                probe_over.end,
+                sub(probe_over.end, [0.0, 0.0, lifted + 2.0 * SKIN]),
+            );
+            if probe_down.start_solid
+                || !probe_down.blocked()
+                || probe_down.normal[2] < p.walkable_floor_z
+            {
+                return None;
+            }
+            let target_z = down.end[2].max(probe_down.end[2]);
+            let stepped_pos = [over.end[0], over.end[1], target_z];
+            if world.trace(&shape, stepped_pos, stepped_pos).start_solid {
+                return None;
+            }
+            self.location = stepped_pos;
+            self.floor_normal = probe_down.normal;
+            return Some(target_z - start[2]);
         }
         self.location = down.end;
         self.floor_normal = down.normal;

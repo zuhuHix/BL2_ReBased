@@ -225,7 +225,14 @@ impl Brush {
         Ok(Brush { planes, lo, hi, source })
     }
 
-    /// A triangle as a thin solid: its plane both ways and the three planes through its edges, perpendicular to it.
+    /// A triangle as a thin solid: its plane both ways and the three planes through its edges.
+    ///
+    /// For non-vertical triangles (`|n.z| > 0.1`, i.e. terrain, floors, ramps, carpets, ceilings),
+    /// the three edge boundary planes are built vertically (`cross(edge, +Z)`) rather than tilted
+    /// perpendicular to `n`. Tilting edge planes perpendicular to a sloped floor normal gives the
+    /// uphill edge a slightly negative `m.z`, creating an overhanging lip that causes upward `+Z`
+    /// traces (`Mover::step_up`, jumping) to snag at `fraction = 0` on flat terrain seams
+    /// (AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** vs UE3's exact triangle collider).
     pub fn from_triangle(a: V3, b: V3, c: V3, source: u32) -> Result<Brush, BrushError> {
         if ![a, b, c].iter().all(|p| in_bound(*p)) {
             return Err(BrushError::OutOfBounds);
@@ -239,8 +246,12 @@ impl Brush {
         let tolerance = 1e-6 * (1.0 + size);
         let d = dot(n, a);
         let mut planes = vec![Plane { n, d }, Plane { n: scale(n, -1.0), d: -d }];
+        let edge_axis = if n[2].abs() > 0.1 { [0.0, 0.0, 1.0] } else { n };
         for (p, q, other) in [(a, b, c), (b, c, a), (c, a, b)] {
-            let Some(mut m) = normalize(cross(sub(q, p), n)) else {
+            let edge = sub(q, p);
+            let Some(mut m) = normalize(cross(edge, edge_axis))
+                .or_else(|| normalize(cross(edge, n)))
+            else {
                 return Err(BrushError::DegenerateTriangle);
             };
             if dot(m, sub(other, p)) > 0.0 {

@@ -8692,6 +8692,7 @@ impl Simulation for PlayWorld {
         let mut boss_intro_card: Option<BossIntroCardView> = None;
         let mut story_actors: Vec<StoryActorDrawInstance> = Vec::new();
         let mut story_dialog_requests: Vec<DialogLineRequest> = Vec::new();
+        let mut story_world_sfx_events: Vec<crate::early_campaign::StoryWorldSfxEvent> = Vec::new();
         let mut early_campaign_mission_tracker: Option<MissionTrackerState> = None;
         let mut early_campaign_interact_prompt: Option<String> = None;
 
@@ -8750,6 +8751,7 @@ impl Simulation for PlayWorld {
                 early_campaign_mission_tracker = frame_out.mission_tracker;
                 early_campaign_interact_prompt = frame_out.interact_prompt;
                 story_dialog_requests = frame_out.dialog_requests;
+                story_world_sfx_events = frame_out.world_sfx_events;
                 story_actors.reserve(frame_out.actors.len());
                 for pose in &frame_out.actors {
                     let snapped_z = self.snap_story_actor_feet_z(pose.feet_pos_uu);
@@ -9497,6 +9499,7 @@ impl Simulation for PlayWorld {
             boss_intro_card,
             story_actors,
             story_dialog_requests,
+            story_world_sfx_events,
         })
     }
 }

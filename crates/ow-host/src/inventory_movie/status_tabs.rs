@@ -1586,6 +1586,26 @@ impl StatusMenuTabState {
         true
     }
 
+    /// Replaces the dynamic landmark pins (e.g. active sequential mission objective / turn-in
+    /// diamonds) on [`MapTabView`] while preserving player pose, heading, map name, and zoom.
+    /// Bumps `revision` ONLY when `landmarks` actually changed (0 idle churn).
+    pub fn set_map_landmarks(&mut self, landmarks: Vec<MapLandmarkView>) -> bool {
+        let next = MapTabView {
+            map_name: self.map.map_name.clone(),
+            player_position: self.map.player_position,
+            compass_heading_deg: self.map.compass_heading_deg,
+            zoom_percent: self.map.zoom_percent,
+            landmarks,
+        }
+        .sanitized();
+        if self.map == next {
+            return false;
+        }
+        self.map = next;
+        self.revision = self.revision.wrapping_add(1);
+        true
+    }
+
     /// Zooms the tactical map by `steps` (`+1` = zoom in by `1.2x`, `-1` = zoom out by `1/1.2x`),
     /// clamped to `135.0..=395.0`. Returns `true` and bumps `revision` only when `zoom_percent` changed.
     pub fn zoom_map_steps(&mut self, steps: i32) -> bool {
@@ -1881,5 +1901,31 @@ pub fn compass_cardinal(heading_deg: f32) -> &'static str {
         5 => "SW",
         6 => "W",
         _ => "NW",
+    }
+}
+
+#[cfg(test)]
+mod status_tabs_landmark_tests {
+    use super::*;
+
+    #[test]
+    fn set_map_landmarks_updates_map_tab_and_deduplicates_revision() {
+        let mut tabs = StatusMenuTabState::default();
+        let rev0 = tabs.revision();
+        let marker = MapLandmarkView {
+            label: "Follow Claptrap".to_string(),
+            kind: "objective".to_string(),
+            position: [120.0, -45.0, 0.0],
+        };
+        assert!(tabs.set_map_landmarks(vec![marker.clone()]));
+        let rev1 = tabs.revision();
+        assert!(rev1 > rev0);
+        assert_eq!(tabs.map.landmarks.len(), 1);
+        assert_eq!(tabs.map.landmarks[0].label, "Follow Claptrap");
+        assert_eq!(tabs.map.landmarks[0].kind, "objective");
+
+        // Identical update must not bump revision (zero steady-state churn).
+        assert!(!tabs.set_map_landmarks(vec![marker]));
+        assert_eq!(tabs.revision(), rev1);
     }
 }

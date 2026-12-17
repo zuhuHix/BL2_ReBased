@@ -388,8 +388,9 @@ pub const fn story_actor_fallback_color(archetype: StoryActorArchetype) -> [f32;
 }
 
 /// Selects the best bound clip for `requested` using the fallback chain:
-/// `requested` -> [`StoryAnimRole::Idle`] -> first available role in canonical
-/// [`StoryAnimRole::ALL`] order -> any remaining clip -> `None` (bind pose).
+/// `requested` -> role-matched secondary (`Work`/`Wave` -> `Talk`, `Talk` -> `Wave`) ->
+/// [`StoryAnimRole::Idle`] -> first available role in canonical [`StoryAnimRole::ALL`] order ->
+/// any remaining clip -> `None` (bind pose).
 ///
 /// **UNVERIFIED** host animation fallback heuristic.
 pub fn select_story_clip<'a>(
@@ -397,6 +398,16 @@ pub fn select_story_clip<'a>(
     requested: StoryAnimRole,
 ) -> Option<&'a BoundClip> {
     if let Some(clip) = clips.get(&requested) {
+        return Some(clip);
+    }
+    let secondary = match requested {
+        StoryAnimRole::Work | StoryAnimRole::Wave => Some(StoryAnimRole::Talk),
+        StoryAnimRole::Talk => Some(StoryAnimRole::Wave),
+        _ => None,
+    };
+    if let Some(sec) = secondary
+        && let Some(clip) = clips.get(&sec)
+    {
         return Some(clip);
     }
     if requested != StoryAnimRole::Idle
@@ -2639,5 +2650,46 @@ mod tests {
         );
         assert!(!append_claptrap_antenna_beacon(&mut sectionless));
         assert_eq!(sectionless.sections.len(), 0);
+    }
+
+    #[test]
+    fn select_story_clip_supports_work_and_wave_with_clean_fallbacks() {
+        let make_clip = |name: &str| {
+            BoundClip::new(
+                name,
+                30.0,
+                10,
+                vec![Some(vec![BoneTransform::IDENTITY, BoneTransform::IDENTITY])],
+            )
+        };
+        let mut clips = DetMap::new();
+        clips.insert(StoryAnimRole::Idle, make_clip("Idle"));
+        clips.insert(StoryAnimRole::Talk, make_clip("Talk_Loop"));
+        clips.insert(StoryAnimRole::Work, make_clip("perch_rummagebody_loop"));
+        clips.insert(StoryAnimRole::Wave, make_clip("Wave_var1"));
+
+        assert_eq!(
+            select_story_clip(&clips, StoryAnimRole::Work).unwrap().name,
+            "perch_rummagebody_loop"
+        );
+        assert_eq!(
+            select_story_clip(&clips, StoryAnimRole::Wave).unwrap().name,
+            "Wave_var1"
+        );
+        assert_eq!(story_anim_playback(StoryAnimRole::Work, 1.5), (1.5, Wrap::Loop));
+        assert_eq!(story_anim_playback(StoryAnimRole::Wave, 0.75), (0.75, Wrap::Loop));
+
+        // When Work/Wave are absent on another NPC, fall back cleanly to Talk -> Idle.
+        let mut fallback_only = DetMap::new();
+        fallback_only.insert(StoryAnimRole::Idle, make_clip("Idle"));
+        fallback_only.insert(StoryAnimRole::Talk, make_clip("Talk_Loop"));
+        assert_eq!(
+            select_story_clip(&fallback_only, StoryAnimRole::Work).unwrap().name,
+            "Talk_Loop"
+        );
+        assert_eq!(
+            select_story_clip(&fallback_only, StoryAnimRole::Wave).unwrap().name,
+            "Talk_Loop"
+        );
     }
 }

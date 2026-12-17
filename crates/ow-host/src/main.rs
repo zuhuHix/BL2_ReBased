@@ -1132,6 +1132,24 @@ fn play(
         }
     }
 
+    if let Some(ref win) = window
+        && script.is_none()
+        && win.screenshot.is_none()
+    {
+        return run_persistent_windowed_play(
+            game,
+            &current_map,
+            weapon,
+            roll_guns,
+            on_world,
+            ui_swfs,
+            win.clone(),
+            save_slot,
+            front_end,
+            carryover_save,
+        );
+    }
+
     let env_depth = std::env::var(TRANSITION_DEPTH_ENV)
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
@@ -1956,6 +1974,297 @@ const _: fn() = || {
 
 /// Runs one map session (`--play` or headless `--play-script`) and returns its exit code, final
 /// exported `PlayerSaveGame`, and any pending cross-map [`MapTransitionRequest`].
+struct ActivePersistentSessionHandles {
+    stats: Rc<RefCell<ow_host::play::PlayStats>>,
+    draw: Rc<RefCell<ow_host::play::PlayDrawReport>>,
+    action_bridge: ow_host::play::ActionBridge,
+    attached: Rc<Cell<bool>>,
+}
+
+fn print_windowed_play_session_summary(
+    draw: &ow_host::play::PlayDrawReport,
+    stats: &ow_host::play::PlayStats,
+) {
+    let u = draw.draw.upload;
+    println!(
+        "upload in {} ms, {} instanced draws per frame; {} textures, {} failed; {} lighting slots ({} with a lighting \
+         texture that failed), {} per-vertex light bytes",
+        millis(draw.draw.upload_time),
+        draw.draw.draw_calls,
+        u.textures,
+        u.textures_failed,
+        u.lightings,
+        u.lighting_failed,
+        u.vertex_light_bytes
+    );
+    if let (Some(median), Some(p95), Some(max)) = (
+        draw.draw.quantile(0.5),
+        draw.draw.quantile(0.95),
+        draw.draw.quantile(1.0),
+    ) {
+        println!(
+            "frame time over {} intervals (nearest rank): median {} ms, p95 {} ms, max {} ms",
+            draw.draw.intervals.len(),
+            millis(median),
+            millis(p95),
+            millis(max)
+        );
+    }
+    print!("{}", ow_host::play::stats_text(stats));
+}
+
+fn persist_save_slot_if_present(
+    save_slot: Option<u32>,
+    exported_save: Option<&ow_save::model::PlayerSaveGame>,
+) {
+    if let Some(slot) = save_slot
+        && let Some(save) = exported_save
+    {
+        let path = host_save_slot_path(slot);
+        match ow_save::model::write_host_session_file(&path, save) {
+            Ok(()) => println!(
+                "save: wrote slot {slot} to {} (Lv {}, ${}, {} Eridium, map {})",
+                path.display(),
+                save.character.level,
+                save.wallet.money,
+                save.wallet.eridium,
+                save.world.last_map_name,
+            ),
+            Err(e) => eprintln!(
+                "ow-host: failed to write save slot {slot} ({}): {e}",
+                path.display()
+            ),
+        }
+    }
+}
+
+/// Runs interactive windowed `--play` inside a **single persistent OS window and wgpu device**
+/// across every map transition (`Menumap` -> `Glacial_P` -> `SouthernShelf_P` -> `Ice_P` ->
+/// `Sanctuary_P` -> `Menumap`, Fast Travel, and Save & Quit), keeping exact window size, position,
+/// maximized state, and borderless fullscreen (`F11` / `Alt+Enter`) with zero child processes or
+/// ghost windows (AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host presentation).
+#[allow(clippy::too_many_arguments)]
+fn run_persistent_windowed_play(
+    game: &Path,
+    initial_map: &str,
+    weapon: Option<&Path>,
+    roll_guns: &[String],
+    on_world: bool,
+    ui_swfs: &[PathBuf],
+    window: PlayWindow,
+    save_slot: Option<u32>,
+    initial_front_end: bool,
+    initial_carryover: Option<ow_save::model::PlayerSaveGame>,
+) -> ExitCode {
+    use ow_host::app::{self, PendingLoadingSession, RunOptions};
+    use ow_host::loading_screen::LoadingProgress;
+    use ow_host::movement::sanctuary;
+    use ow_host::play::ui_layer::load_movie_descriptor;
+    use ow_host::play::{ActionBridge, PlayDrawReport, PlayStats, PlayWorld};
+
+    let install = match ow_host::find_install(game) {
+        Ok(i) => i,
+        Err(e) => {
+            eprintln!("ow-host: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    println!("Borderlands 2 install found: {}", install.cooked.display());
+
+    let parsed_weapon_spec = match weapon {
+        Some(path) => match std::fs::read_to_string(path)
+            .map_err(|e| e.to_string())
+            .and_then(|t| ow_host::weapon::parse_spec(&t))
+        {
+            Ok(spec) => Some(spec),
+            Err(e) => {
+                eprintln!("ow-host: the weapon file {}: {e}", path.display());
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
+    let mut ui_movies = Vec::with_capacity(ui_swfs.len());
+    for swf_path in ui_swfs {
+        match load_movie_descriptor(swf_path) {
+            Ok(desc) => ui_movies.push(desc),
+            Err(e) => {
+                eprintln!("ow-host: {e}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    let active_handles: Rc<RefCell<Option<ActivePersistentSessionHandles>>> =
+        Rc::new(RefCell::new(None));
+    let has_weapon_arg = weapon.is_some();
+    let roll_guns_owned = roll_guns.to_vec();
+
+    let spawn_map_session = {
+        let install = install.clone();
+        let window = window.clone();
+        let parsed_weapon_spec = parsed_weapon_spec.clone();
+        let ui_movies = ui_movies.clone();
+        let roll_guns_owned = roll_guns_owned.clone();
+        let active_handles = Rc::clone(&active_handles);
+        move |target_map: &str,
+              front_end: bool,
+              carryover: Option<ow_save::model::PlayerSaveGame>,
+              hop_index: usize|
+              -> Result<PendingLoadingSession<PlayWorld>, String> {
+            let (map, map_file) = sanctuary::resolve_map(&install.cooked, target_map)
+                .map_err(|e| format!("{e}"))?;
+            let is_menu_map = ow_host::pause_movie::is_front_end_menu_map(&map);
+            let fast_menu_mode = should_use_fast_menumap_startup(
+                true,
+                is_menu_map,
+                front_end,
+                has_weapon_arg.then_some(Path::new("")),
+                &roll_guns_owned,
+            );
+            let map_upk_path = map_file.clone().or_else(|| {
+                ow_core::install::resolve(&install.cooked, &format!("{map}.upk"))
+                    .ok()
+                    .flatten()
+            });
+            let is_sanctuary_map =
+                map.eq_ignore_ascii_case("Sanctuary_P") || map.eq_ignore_ascii_case("SanctuaryAir_P");
+
+            let req = WindowedPlayLoadReq {
+                install: install.clone(),
+                map: map.clone(),
+                map_file,
+                map_upk_path,
+                is_menu_map,
+                fast_menu_mode,
+                is_sanctuary_map,
+                roll_guns: roll_guns_owned.clone(),
+                parsed_weapon_spec: parsed_weapon_spec.clone(),
+                on_world,
+                ui_movies: ui_movies.clone(),
+                window: window.clone(),
+                save_slot,
+                front_end,
+                carryover_save: carryover,
+                scripted: false,
+            };
+
+            let progress = LoadingProgress::new(
+                friendly_map_title(&map),
+                loading_screen_subtitle(is_menu_map, front_end, hop_index),
+            );
+            progress.set_stage(0.05, "Loading level geometry...");
+
+            let stats = Rc::new(RefCell::new(PlayStats::default()));
+            let draw = Rc::new(RefCell::new(PlayDrawReport::default()));
+            let action_bridge = ActionBridge::default();
+            let attached = Rc::new(Cell::new(false));
+            *active_handles.borrow_mut() = Some(ActivePersistentSessionHandles {
+                stats: Rc::clone(&stats),
+                draw: Rc::clone(&draw),
+                action_bridge: action_bridge.clone(),
+                attached: Rc::clone(&attached),
+            });
+
+            let window_for_build = window.clone();
+            app::spawn_loading_session(
+                progress,
+                move |prog| prepare_windowed_play_map(req, Some(&prog)).map_err(|(_, msg)| msg),
+                move |prepared| {
+                    attached.set(true);
+                    Ok(assemble_windowed_play_session(
+                        prepared,
+                        &window_for_build,
+                        None,
+                        stats,
+                        draw,
+                        action_bridge,
+                    ))
+                },
+            )
+        }
+    };
+
+    let initial_session = match spawn_map_session(initial_map, initial_front_end, initial_carryover, 0)
+    {
+        Ok(session) => session,
+        Err(e) => {
+            eprintln!("ow-host: {e}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let options = RunOptions { frames: None, vsync: window.vsync, time_limit: None };
+    let handles_for_transition = Rc::clone(&active_handles);
+    let mut hop_count = 0usize;
+
+    let run_result = app::run_play_persistent(
+        options,
+        window.size,
+        initial_session,
+        move |finished_sim| {
+            // Drop the outgoing simulation explicitly before loading the next map so transient
+            // world/collision memory never overlaps across a map transition.
+            drop(finished_sim);
+            let handles = handles_for_transition.borrow_mut().take();
+            let Some(handles) = handles else {
+                return Ok(None);
+            };
+            if handles.attached.get() {
+                print_windowed_play_session_summary(&handles.draw.borrow(), &handles.stats.borrow());
+            }
+            let exported_save = handles.action_bridge.take_session_save();
+            persist_save_slot_if_present(save_slot, exported_save.as_ref());
+
+            let Some(req) = handles.action_bridge.take_map_transition() else {
+                return Ok(None);
+            };
+            if req.is_same_map {
+                return Ok(None);
+            }
+            hop_count = hop_count.saturating_add(1);
+            if hop_count > MAX_MAP_TRANSITIONS {
+                eprintln!(
+                    "ow-host: reached cross-map transition limit ({MAX_MAP_TRANSITIONS}); stopping cleanly"
+                );
+                return Ok(None);
+            }
+            let next_front_end =
+                ow_host::pause_movie::is_front_end_menu_map(&req.target_map_name);
+            let transition_kind = if next_front_end { "front-end" } else { "fast travel" };
+            println!(
+                "{transition_kind}: transitioning to {} ({}) -> {} (single window)",
+                req.target_display_name,
+                req.target_map_name,
+                req.target_upk_path.display(),
+            );
+            let next = spawn_map_session(
+                &req.target_map_name,
+                next_front_end,
+                exported_save,
+                hop_count,
+            )?;
+            Ok(Some(next))
+        },
+    );
+
+    if let Some(handles) = active_handles.borrow_mut().take() {
+        if handles.attached.get() {
+            print_windowed_play_session_summary(&handles.draw.borrow(), &handles.stats.borrow());
+        }
+        let exported_save = handles.action_bridge.take_session_save();
+        persist_save_slot_if_present(save_slot, exported_save.as_ref());
+    }
+
+    match run_result {
+        Ok(report) => print_run(&report, options),
+        Err(e) => {
+            eprintln!("ow-host: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn play_single_map(
     game: &Path,
