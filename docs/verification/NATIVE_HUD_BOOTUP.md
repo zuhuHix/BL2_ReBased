@@ -15,7 +15,6 @@ dark-navy white-bordered rectangles over the center crosshair if its Scaleform `
 | Native / SWF mechanism | Source | Confidence | Status |
 |---|---|---|---|
 | `WillowHUDGFxMovie::UpdateBootup` | Ghidra read-only analysis of `Borderlands2.exe` | high | UNVERIFIED |
-| `WillowHUDGFxMovie::UpdateMainFrame` | Ghidra read-only analysis of `Borderlands2.exe` | medium | UNVERIFIED |
 | `UI_HUD/HUD.swf` `p1.init` 6 module labels & frame spans | Installed `UI_HUD/HUD.swf` inspection | high (asset) | UNVERIFIED in live game |
 | `UI_HUD/HUD.swf` `_root` Frame 3 (`16_9`) unnamed particle burst clip (`Sprite 935` -> `Sprite 934` -> 15x `Sprite 933` -> `Shape 930`) | Installed `UI_HUD/HUD.swf` inspection + host capture | high (asset + host visual repro) | UNVERIFIED in live game |
 

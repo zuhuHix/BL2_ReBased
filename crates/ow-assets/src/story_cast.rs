@@ -551,20 +551,35 @@ pub fn align_root_track_to_bind_convention(mesh: &SkeletalMesh, clip: &mut Bound
     }
 }
 
-fn quat_rotate_vec(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
-    let u = [f64::from(q[0]), f64::from(q[1]), f64::from(q[2])];
-    let w = f64::from(q[3]);
-    let vf = [f64::from(v[0]), f64::from(v[1]), f64::from(v[2])];
-    let tx = 2.0 * (u[1] * vf[2] - u[2] * vf[1]);
-    let ty = 2.0 * (u[2] * vf[0] - u[0] * vf[2]);
-    let tz = 2.0 * (u[0] * vf[1] - u[1] * vf[0]);
+fn normalize_quat_f64(q: [f32; 4]) -> Option<[f64; 4]> {
+    if !q.iter().all(|c| c.is_finite()) {
+        return None;
+    }
+    let qf = [f64::from(q[0]), f64::from(q[1]), f64::from(q[2]), f64::from(q[3])];
+    let norm_sq = qf[0] * qf[0] + qf[1] * qf[1] + qf[2] * qf[2] + qf[3] * qf[3];
+    if !norm_sq.is_finite() || norm_sq <= 1e-12 {
+        return None;
+    }
+    let inv = 1.0 / ow_core::num::sqrt_f64(norm_sq);
+    if !inv.is_finite() {
+        return None;
+    }
+    Some([qf[0] * inv, qf[1] * inv, qf[2] * inv, qf[3] * inv])
+}
+
+fn quat_rotate_vec_f64(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
+    let u = [q[0], q[1], q[2]];
+    let w = q[3];
+    let tx = 2.0 * (u[1] * v[2] - u[2] * v[1]);
+    let ty = 2.0 * (u[2] * v[0] - u[0] * v[2]);
+    let tz = 2.0 * (u[0] * v[1] - u[1] * v[0]);
     let cx = u[1] * tz - u[2] * ty;
     let cy = u[2] * tx - u[0] * tz;
     let cz = u[0] * ty - u[1] * tx;
     [
-        (vf[0] + w * tx + cx) as f32,
-        (vf[1] + w * ty + cy) as f32,
-        (vf[2] + w * tz + cz) as f32,
+        v[0] + w * tx + cx,
+        v[1] + w * ty + cy,
+        v[2] + w * tz + cz,
     ]
 }
 
@@ -575,18 +590,21 @@ fn quat_rotate_vec(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
 ///
 /// Inspects both bone 0 (`Bone_ROOT`, parent `None`) and any direct child of bone 0 (such as
 /// `Skel_ClapTrap`'s `Bone_WheelFulcrum`, where Matinee locomotion lives in `Bone_ROOT`'s axis-
-/// converted local frame). Rotates local translation deltas into mesh space via the parent's bind
-/// quaternion so horizontal XY is always UE3's ground plane regardless of skeleton axis convention,
-/// preserves vertical Z bounce/ducking, and leaves small in-place sways (`<= 48 uu`) untouched.
-/// Returns `true` if any track's horizontal drift was stabilized.
+/// converted local frame). Rotates local translation deltas into mesh space via the normalized
+/// parent bind quaternion in `f64` so horizontal XY is always UE3's ground plane regardless of
+/// skeleton axis convention, preserves vertical Z bounce/ducking, and leaves small in-place sways
+/// (`<= 48 uu`) untouched. Returns `true` if any track's horizontal drift was stabilized.
 pub fn stabilize_cinematic_root_xy_drift(mesh: &SkeletalMesh, clip: &mut BoundClip) -> bool {
-    const MAX_IN_PLACE_XY_SPAN_UU: f32 = 48.0;
+    const MAX_IN_PLACE_XY_SPAN_UU: f64 = 48.0;
     let Some(root_bone) = mesh.bones.first() else {
         return false;
     };
-    if root_bone.parent.is_some() || !root_bone.bind.rotation.iter().all(|c| c.is_finite()) {
+    if root_bone.parent.is_some() {
         return false;
     }
+    let Some(root_rot_unit) = normalize_quat_f64(root_bone.bind.rotation) else {
+        return false;
+    };
 
     let mut stabilized_any = false;
     let max_bones = mesh.bones.len().min(clip.tracks.len());
@@ -594,7 +612,7 @@ pub fn stabilize_cinematic_root_xy_drift(mesh: &SkeletalMesh, clip: &mut BoundCl
         let bone = &mesh.bones[bone_idx];
         let parent_rot = match (bone_idx, bone.parent) {
             (0, None) => [0.0, 0.0, 0.0, 1.0],
-            (_, Some(0)) => root_bone.bind.rotation,
+            (_, Some(0)) => root_rot_unit,
             _ => continue,
         };
         let Some(Some(keys)) = clip.tracks.get_mut(bone_idx) else {
@@ -607,26 +625,30 @@ pub fn stabilize_cinematic_root_xy_drift(mesh: &SkeletalMesh, clip: &mut BoundCl
         if !bind_t.iter().all(|c| c.is_finite()) {
             continue;
         }
-        let (mut min_x, mut max_x) = (f32::INFINITY, f32::NEG_INFINITY);
-        let (mut min_y, mut max_y) = (f32::INFINITY, f32::NEG_INFINITY);
-        let mut max_abs_xy = 0.0f32;
+        let bind_f = [f64::from(bind_t[0]), f64::from(bind_t[1]), f64::from(bind_t[2])];
+        let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+        let mut max_abs_xy = 0.0f64;
         for k in keys.iter() {
             if !k.translation.iter().all(|c| c.is_finite()) {
                 continue;
             }
             let delta_local = [
-                k.translation[0] - bind_t[0],
-                k.translation[1] - bind_t[1],
-                k.translation[2] - bind_t[2],
+                f64::from(k.translation[0]) - bind_f[0],
+                f64::from(k.translation[1]) - bind_f[1],
+                f64::from(k.translation[2]) - bind_f[2],
             ];
-            let mesh_delta = quat_rotate_vec(parent_rot, delta_local);
+            let mesh_delta = quat_rotate_vec_f64(parent_rot, delta_local);
+            if !mesh_delta.iter().all(|c| c.is_finite()) {
+                continue;
+            }
             min_x = min_x.min(mesh_delta[0]);
             max_x = max_x.max(mesh_delta[0]);
             min_y = min_y.min(mesh_delta[1]);
             max_y = max_y.max(mesh_delta[1]);
             max_abs_xy = max_abs_xy.max(mesh_delta[0].abs()).max(mesh_delta[1].abs());
         }
-        if !min_x.is_finite() || !min_y.is_finite() {
+        if !(min_x.is_finite() && max_x.is_finite() && min_y.is_finite() && max_y.is_finite()) {
             continue;
         }
         let span_x = max_x - min_x;
@@ -639,35 +661,46 @@ pub fn stabilize_cinematic_root_xy_drift(mesh: &SkeletalMesh, clip: &mut BoundCl
         }
         let z0 = if keys[0].translation.iter().all(|c| c.is_finite()) {
             let d0 = [
-                keys[0].translation[0] - bind_t[0],
-                keys[0].translation[1] - bind_t[1],
-                keys[0].translation[2] - bind_t[2],
+                f64::from(keys[0].translation[0]) - bind_f[0],
+                f64::from(keys[0].translation[1]) - bind_f[1],
+                f64::from(keys[0].translation[2]) - bind_f[2],
             ];
-            quat_rotate_vec(parent_rot, d0)[2]
+            let m0 = quat_rotate_vec_f64(parent_rot, d0);
+            if m0[2].is_finite() { m0[2] } else { 0.0 }
         } else {
             0.0
         };
-        let z_shift = if z0.is_finite() { -z0 } else { 0.0 };
-        let inv_parent_rot = conjugate(parent_rot);
+        let z_shift = -z0;
+        let inv_parent_rot = [-parent_rot[0], -parent_rot[1], -parent_rot[2], parent_rot[3]];
+        let mut wrote_any = false;
         for k in keys.iter_mut() {
             if !k.translation.iter().all(|c| c.is_finite()) {
                 continue;
             }
             let delta_local = [
-                k.translation[0] - bind_t[0],
-                k.translation[1] - bind_t[1],
-                k.translation[2] - bind_t[2],
+                f64::from(k.translation[0]) - bind_f[0],
+                f64::from(k.translation[1]) - bind_f[1],
+                f64::from(k.translation[2]) - bind_f[2],
             ];
-            let mesh_delta = quat_rotate_vec(parent_rot, delta_local);
-            let pinned_mesh = [0.0, 0.0, mesh_delta[2] + z_shift];
-            let pinned_local = quat_rotate_vec(inv_parent_rot, pinned_mesh);
-            k.translation = [
-                bind_t[0] + pinned_local[0],
-                bind_t[1] + pinned_local[1],
-                bind_t[2] + pinned_local[2],
+            let mesh_delta = quat_rotate_vec_f64(parent_rot, delta_local);
+            let pinned_z = mesh_delta[2] + z_shift;
+            if !pinned_z.is_finite() {
+                continue;
+            }
+            let pinned_local = quat_rotate_vec_f64(inv_parent_rot, [0.0, 0.0, pinned_z]);
+            let next = [
+                (bind_f[0] + pinned_local[0]) as f32,
+                (bind_f[1] + pinned_local[1]) as f32,
+                (bind_f[2] + pinned_local[2]) as f32,
             ];
+            if next.iter().all(|c| c.is_finite()) {
+                k.translation = next;
+                wrote_any = true;
+            }
         }
-        stabilized_any = true;
+        if wrote_any {
+            stabilized_any = true;
+        }
     }
     stabilized_any
 }
@@ -3070,5 +3103,31 @@ mod tests {
         assert!(child_keys[1].translation[0].abs() < 1e-4);
         assert!((child_keys[1].translation[1] - (-6.0)).abs() < 1e-4);
         assert!(child_keys[1].translation[2].abs() < 1e-4);
+
+        // Non-unit root quaternion (2x scaled) must normalize cleanly without distorting Z bounce;
+        // zero-length root quaternion must safely return false without mutating keys.
+        let mut scaled_mesh = maya_mesh.clone();
+        scaled_mesh.bones[0].bind.rotation = [1.0, -1.0, 1.0, -1.0];
+        let mut scaled_drift = BoundClip::new(
+            "ClaptrapIntro",
+            30.0,
+            2,
+            vec![
+                None,
+                Some(vec![
+                    BoneTransform::new([0.0, 0.0, 0.0, 1.0], [-450.0, -2.0, 80.0]),
+                    BoneTransform::new([0.0, 0.0, 0.0, 1.0], [20.0, -8.0, -10.0]),
+                ]),
+            ],
+        );
+        assert!(stabilize_cinematic_root_xy_drift(&scaled_mesh, &mut scaled_drift));
+        let sk = scaled_drift.tracks[1].as_ref().unwrap();
+        assert!((sk[1].translation[1] - (-6.0)).abs() < 1e-4);
+        assert!(sk[1].translation[0].abs() < 1e-4 && sk[1].translation[2].abs() < 1e-4);
+
+        let mut zero_mesh = maya_mesh;
+        zero_mesh.bones[0].bind.rotation = [0.0, 0.0, 0.0, 0.0];
+        let mut zero_clip = scaled_drift;
+        assert!(!stabilize_cinematic_root_xy_drift(&zero_mesh, &mut zero_clip));
     }
 }

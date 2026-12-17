@@ -4138,7 +4138,7 @@ impl Bl2HudDriver {
             .map_or_else(AppliedHudBootup::default, |b| AppliedHudBootup {
                 active: b.active,
                 sequence_id: if b.active { b.sequence_id } else { 0 },
-                module: b.module,
+                module: if b.active { b.module } else { HudBootupModule::default() },
             });
         if self.last.hud_bootup == Some(desired) {
             return Ok(());
@@ -4162,6 +4162,9 @@ impl Bl2HudDriver {
                     || desired.module != prev.module
                     || (desired.sequence_id != 0 && desired.sequence_id != prev.sequence_id);
                 if retrigger {
+                    if prev.active && desired.module != prev.module {
+                        self.restore_hud_modules_after_bootup(player, state)?;
+                    }
                     self.set_bool(player, &format!("{clip_path}._visible"), true)?;
                     self.goto_and_play_label(player, Some(clip_path), play_label)?;
                 }
@@ -7731,6 +7734,34 @@ mod story_a1_hud_tests {
         let calls_armed = driver.avm_calls_total();
         driver.sync_state(&mut player, &state).unwrap();
         assert_eq!(driver.avm_calls_total(), calls_armed);
+
+        // Switching directly from an active `"health"` bootup (which hid core modules on Frame 2)
+        // to `"weapon"` without an intermediate `None` must immediately restore core HUD modules
+        // before playing `"weapon"`.
+        state.hud_bootup = Some(HudBootupHudState::for_module(HudBootupModule::Health, 2));
+        driver.sync_state(&mut player, &state).unwrap();
+        for clip in ["p1.health", "p1.xpbar", "p1.minimapEcho.minimap"] {
+            player.set_variable(handle, &format!("{clip}._visible"), AsValue::Bool(false)).unwrap();
+        }
+        state.hud_bootup = Some(HudBootupHudState::for_module(HudBootupModule::Weapon, 3));
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(player.get_variable(handle, "p1.init.playFrame").unwrap(), AsValue::String("weapon".into()));
+        assert_eq!(player.get_variable(handle, "p1.health._visible").unwrap(), AsValue::Bool(true));
+        assert_eq!(player.get_variable(handle, "p1.xpbar._visible").unwrap(), AsValue::Bool(true));
+        assert_eq!(player.get_variable(handle, "p1.minimapEcho.minimap._visible").unwrap(), AsValue::Bool(true));
+
+        // Canonicalization: inactive `Some(HudBootupHudState { active: false, module: Weapon, .. })`
+        // followed by `None` must hit the diff-skip fast path with 0 extra AVM1 calls.
+        state.hud_bootup = Some(HudBootupHudState {
+            active: false,
+            sequence_id: 3,
+            module: HudBootupModule::Weapon,
+        });
+        driver.sync_state(&mut player, &state).unwrap();
+        let calls_inactive = driver.avm_calls_total();
+        state.hud_bootup = None;
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(driver.avm_calls_total(), calls_inactive);
     }
 
     #[test]

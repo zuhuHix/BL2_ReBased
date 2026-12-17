@@ -1794,13 +1794,22 @@ fn play_audio_bridge_zone_music_and_npc_voice_work_with_synthetic_pck_and_degrad
 
 #[test]
 fn glacial_map_selects_blizzard_ambience_glacial_music_and_angel_vo_candidates() {
-    use super::cues::{PlayAudioCue, ZoneMusicTrack, cue_candidates};
+    use super::cues::{PlayAudioCue, ZoneMusicTrack, cue_candidates, cue_switches};
 
     assert_eq!(ambient_cue_for_map("Glacial_P"), Some(PlayAudioCue::GlacialAmbience));
     assert_eq!(ambient_cue_for_map("glacial_intro_p"), Some(PlayAudioCue::GlacialAmbience));
     assert_eq!(ambient_cue_for_map("Sanctuary_P"), Some(PlayAudioCue::SanctuaryAmbience));
     assert_eq!(ZoneMusicTrack::Glacial.cue(), Some(PlayAudioCue::GlacialMusic));
     assert!(PlayAudioCue::GlacialMusic.is_zone_music());
+    for &cue in PlayAudioCue::ALL {
+        if cue.is_zone_music() {
+            assert!(
+                cue_switches(cue).is_empty(),
+                "zone music cue {cue:?} must not pass FirstPerson switches"
+            );
+        }
+    }
+    assert!(cue_switches(PlayAudioCue::GlacialAmbience).is_empty());
     assert!(cue_candidates(PlayAudioCue::GlacialAmbience)
         .contains(&"Ak_Play_Amb_Map_Glacial_Wind_Blizzard"));
     assert!(cue_candidates(PlayAudioCue::GlacialMusic)

@@ -853,9 +853,11 @@ pub const fn cue_switches(cue: PlayAudioCue) -> &'static [u32] {
         PlayAudioCue::FootstepSnow => &[SWITCH_FIRST_PERSON, SWITCH_PM_SNOW],
         PlayAudioCue::FootstepMetal => &[SWITCH_FIRST_PERSON, SWITCH_PM_METAL_SOLID],
         PlayAudioCue::FootstepDirt => &[SWITCH_FIRST_PERSON, SWITCH_PM_DIRT],
-        // Zone music and NPC voice lines are not FirstPerson player foley (UNVERIFIED until confirmed in Wwise banks).
+        // Zone music, map ambience, and NPC voice lines are not FirstPerson player foley (UNVERIFIED until confirmed in Wwise banks).
         PlayAudioCue::MenumapMusic
         | PlayAudioCue::SanctuaryMusic
+        | PlayAudioCue::GlacialMusic
+        | PlayAudioCue::GlacialAmbience
         | PlayAudioCue::CombatMusic
         | PlayAudioCue::NpcVoiceMarcus
         | PlayAudioCue::NpcVoiceMoxxi

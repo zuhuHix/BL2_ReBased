@@ -1485,7 +1485,7 @@ pub struct EarlyCampaignController {
     pending_level_travel: Option<EarlyCampaignTravelTarget>,
     pending_grant_starter_pistol: bool,
     claptrap_rummage_fx_timer_sec: f32,
-    claptrap_rummage_fx_toggle: bool,
+    claptrap_rummage_fx_step: u8,
     claptrap_greeted_player: bool,
     claptrap_vo_cursor: usize,
     next_dialog_line_id: u64,
@@ -1613,7 +1613,7 @@ impl EarlyCampaignController {
             pending_level_travel: None,
             pending_grant_starter_pistol: false,
             claptrap_rummage_fx_timer_sec: 0.6,
-            claptrap_rummage_fx_toggle: false,
+            claptrap_rummage_fx_step: 0,
             claptrap_greeted_player: false,
             claptrap_vo_cursor: 0,
             next_dialog_line_id: 1,
@@ -2958,9 +2958,10 @@ impl EarlyCampaignController {
     // --------------------------------------------------------------------------------------------
 
     fn evaluate_proximity_story_beats(&mut self, player_pos_uu: [f32; 3]) {
-        // Chapter 1: Claptrap starts rummaging in the snow (`StoryAnimRole::Work`), waves and
-        // greets audibly in person when the player approaches within `CLAPTRAP_WAVE_GREET_RANGE_UU`,
-        // and satisfies `"follow_claptrap"` once the player reaches `CLAPTRAP_FOLLOW_PROXIMITY_UU`.
+        // Chapter 1: Claptrap starts digging in the snow (`StoryAnimRole::IntroDig`), switches to
+        // `StoryAnimRole::IntroSpeech` and greets audibly in person when the player approaches
+        // within `CLAPTRAP_WAVE_GREET_RANGE_UU`, and satisfies `"follow_claptrap"` once the player
+        // reaches `CLAPTRAP_FOLLOW_PROXIMITY_UU`.
         if self.mode == MapMode::Chapter1Glacial
             && self.save.mission_status(MISSION_MY_FIRST_GUN) == MissionSaveStatus::Active
             && !self.has_completed_objective(MISSION_MY_FIRST_GUN, "follow_claptrap")
@@ -3245,14 +3246,12 @@ impl EarlyCampaignController {
         {
             self.claptrap_rummage_fx_timer_sec = (self.claptrap_rummage_fx_timer_sec - dt).max(0.0);
             if self.claptrap_rummage_fx_timer_sec <= 0.0 {
-                let event_name = if self.claptrap_rummage_fx_toggle {
-                    CLAPTRAP_RUMMAGE_SFX_SHOVEL
-                } else if self.claptrap_vo_cursor.is_multiple_of(2) {
-                    CLAPTRAP_RUMMAGE_SFX_PRIMARY
-                } else {
-                    CLAPTRAP_RUMMAGE_SFX_SHOVEL_OUT
+                let event_name = match self.claptrap_rummage_fx_step {
+                    0 => CLAPTRAP_RUMMAGE_SFX_PRIMARY,
+                    1 => CLAPTRAP_RUMMAGE_SFX_SHOVEL,
+                    _ => CLAPTRAP_RUMMAGE_SFX_SHOVEL_OUT,
                 };
-                self.claptrap_rummage_fx_toggle = !self.claptrap_rummage_fx_toggle;
+                self.claptrap_rummage_fx_step = (self.claptrap_rummage_fx_step + 1) % 3;
                 self.claptrap_rummage_fx_timer_sec = CLAPTRAP_RUMMAGE_FX_INTERVAL_SEC;
                 self.pending_world_sfx.push(StoryWorldSfxEvent {
                     event_name,
@@ -7361,14 +7360,30 @@ mod tests {
             "opening Claptrap line must carry verified Episode 1 Wwise VO event"
         );
 
-        // Stepping 0.7s while standing at spawn emits a 3D-spatialized snow-rummaging foley SFX.
+        // Stepping while standing at spawn cycles all 3 spatialized snow-rummaging/shovel foley SFX.
         let f_dig = ctrl.step(0.7, origin, 0.0, &mut doors);
         assert!(
             f_dig
                 .world_sfx_events
                 .iter()
                 .any(|e| e.event_name == CLAPTRAP_RUMMAGE_SFX_PRIMARY),
-            "rummaging Claptrap should emit spatialized rummaging foley"
+            "first rummaging burst should emit primary rummaging foley"
+        );
+        let f_dig2 = ctrl.step(CLAPTRAP_RUMMAGE_FX_INTERVAL_SEC + 0.1, origin, 0.0, &mut doors);
+        assert!(
+            f_dig2
+                .world_sfx_events
+                .iter()
+                .any(|e| e.event_name == CLAPTRAP_RUMMAGE_SFX_SHOVEL),
+            "second rummaging burst should emit shovel-in foley"
+        );
+        let f_dig3 = ctrl.step(CLAPTRAP_RUMMAGE_FX_INTERVAL_SEC + 0.1, origin, 0.0, &mut doors);
+        assert!(
+            f_dig3
+                .world_sfx_events
+                .iter()
+                .any(|e| e.event_name == CLAPTRAP_RUMMAGE_SFX_SHOVEL_OUT),
+            "third rummaging burst should emit shovel-out foley"
         );
 
         // Approaching into greet band (210 uu): Claptrap switches to `IntroSpeech`
