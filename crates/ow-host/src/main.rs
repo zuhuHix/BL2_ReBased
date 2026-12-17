@@ -2202,7 +2202,10 @@ fn run_persistent_windowed_play(
         options,
         window.size,
         initial_session,
-        move |_finished_sim| {
+        move |finished_sim| {
+            // Drop the outgoing simulation explicitly before loading the next map so transient
+            // world/collision memory never overlaps across a map transition.
+            drop(finished_sim);
             let handles = handles_for_transition.borrow_mut().take();
             let Some(handles) = handles else {
                 return Ok(None);

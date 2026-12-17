@@ -698,19 +698,33 @@ fn select_control_flow(
     wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil)
 }
 
-/// Returns `true` when `event` with `modifiers` requests toggling borderless fullscreen (`F11` or
-/// `Alt+Enter`, ignoring key repeats and releases; **UNVERIFIED** host window convenience).
-fn is_fullscreen_toggle_key(event: &KeyEvent, modifiers: ModifiersState) -> bool {
-    if event.state != ElementState::Pressed || event.repeat {
-        return false;
-    }
-    match event.physical_key {
+/// Returns `true` when `(physical_key, modifiers)` matches the borderless fullscreen chord (`F11`
+/// or `Alt+Enter` / `Alt+NumpadEnter`; **UNVERIFIED** host window convenience).
+fn is_fullscreen_toggle_chord(physical_key: PhysicalKey, modifiers: ModifiersState) -> bool {
+    match physical_key {
         PhysicalKey::Code(KeyCode::F11) => true,
         PhysicalKey::Code(KeyCode::Enter) | PhysicalKey::Code(KeyCode::NumpadEnter) => {
             modifiers.alt_key()
         }
         _ => false,
     }
+}
+
+/// Returns `true` when a key input should trigger toggling borderless fullscreen (pressed,
+/// non-repeat `F11` or `Alt+Enter` / `Alt+NumpadEnter`; **UNVERIFIED** host window convenience).
+fn is_fullscreen_toggle_input(
+    physical_key: PhysicalKey,
+    state: ElementState,
+    repeat: bool,
+    modifiers: ModifiersState,
+) -> bool {
+    state == ElementState::Pressed && !repeat && is_fullscreen_toggle_chord(physical_key, modifiers)
+}
+
+/// Returns `true` when `event` with `modifiers` requests toggling borderless fullscreen (`F11` or
+/// `Alt+Enter`, ignoring key repeats and releases; **UNVERIFIED** host window convenience).
+fn is_fullscreen_toggle_key(event: &KeyEvent, modifiers: ModifiersState) -> bool {
+    is_fullscreen_toggle_input(event.physical_key, event.state, event.repeat, modifiers)
 }
 
 struct App<S> {
@@ -1189,9 +1203,13 @@ impl<S: Simulation> ApplicationHandler for App<S> {
         }
         if self.options.frames.is_none()
             && let WindowEvent::KeyboardInput { event: ref key_ev, .. } = event
-            && is_fullscreen_toggle_key(key_ev, self.modifiers)
+            && key_ev.state == ElementState::Pressed
+            && is_fullscreen_toggle_chord(key_ev.physical_key, self.modifiers)
         {
-            self.toggle_borderless_fullscreen();
+            if is_fullscreen_toggle_key(key_ev, self.modifiers) {
+                self.toggle_borderless_fullscreen();
+            }
+            // Swallow held key repeats of `F11` / `Alt+Enter` so `Enter` never leaks into menus.
             return;
         }
         if let Some(drawer) = self.drawer.as_mut() {
@@ -1223,9 +1241,11 @@ impl<S: Simulation> ApplicationHandler for App<S> {
                     self.gpu = None;
                     self.window = None;
                 }
+                self.release_grab();
                 self.stop(event_loop, Outcome::Closed);
             }
             WindowEvent::Focused(false) => {
+                self.modifiers = ModifiersState::empty();
                 self.cursor_fallback.reset();
             }
             WindowEvent::Resized(size) => {
@@ -1710,14 +1730,63 @@ mod tests {
 
     #[test]
     fn fullscreen_toggle_recognizes_f11_and_alt_enter_only() {
-        assert!(matches!(
-            (KeyCode::F11, ElementState::Pressed, false),
-            (KeyCode::F11, ElementState::Pressed, false)
+        let none = ModifiersState::empty();
+        let alt = ModifiersState::ALT;
+
+        // F11 triggers on initial press with or without modifiers, ignores repeats and releases.
+        assert!(is_fullscreen_toggle_input(
+            PhysicalKey::Code(KeyCode::F11),
+            ElementState::Pressed,
+            false,
+            none,
         ));
-        let mut mods = ModifiersState::empty();
-        assert!(!mods.alt_key());
-        mods.insert(ModifiersState::ALT);
-        assert!(mods.alt_key());
+        assert!(!is_fullscreen_toggle_input(
+            PhysicalKey::Code(KeyCode::F11),
+            ElementState::Pressed,
+            true,
+            none,
+        ));
+        assert!(!is_fullscreen_toggle_input(
+            PhysicalKey::Code(KeyCode::F11),
+            ElementState::Released,
+            false,
+            none,
+        ));
+
+        // Alt+Enter / Alt+NumpadEnter trigger on initial press; plain Enter & repeats do not.
+        assert!(is_fullscreen_toggle_input(
+            PhysicalKey::Code(KeyCode::Enter),
+            ElementState::Pressed,
+            false,
+            alt,
+        ));
+        assert!(is_fullscreen_toggle_input(
+            PhysicalKey::Code(KeyCode::NumpadEnter),
+            ElementState::Pressed,
+            false,
+            alt,
+        ));
+        assert!(!is_fullscreen_toggle_input(
+            PhysicalKey::Code(KeyCode::Enter),
+            ElementState::Pressed,
+            false,
+            none,
+        ));
+        assert!(!is_fullscreen_toggle_input(
+            PhysicalKey::Code(KeyCode::Enter),
+            ElementState::Pressed,
+            true,
+            alt,
+        ));
+        assert!(!is_fullscreen_toggle_input(
+            PhysicalKey::Code(KeyCode::Enter),
+            ElementState::Released,
+            false,
+            alt,
+        ));
+        // Chord detector stays true for Alt+Enter repeats so window_event swallows held repeats.
+        assert!(is_fullscreen_toggle_chord(PhysicalKey::Code(KeyCode::Enter), alt));
+        assert!(!is_fullscreen_toggle_chord(PhysicalKey::Code(KeyCode::Enter), none));
     }
 
     #[test]

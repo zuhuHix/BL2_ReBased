@@ -3379,7 +3379,9 @@ impl Drawer for PlayDrawer {
             .map(ActionBridge::take_status_menu_actions)
             .unwrap_or_default();
         if let Some(ui) = self.ui.as_mut() {
-            if let Some(minimap) = snapshot.minimap.as_ref() {
+            if (self.inventory_ui.is_none() || self.active_status_tab == StatusMenuTab::Map)
+                && let Some(minimap) = snapshot.minimap.as_ref()
+            {
                 let is_turn_in = snapshot.mission_tracker.as_ref().is_some_and(|t| t.turn_in);
                 let quantize = |v: f32| if v.is_finite() { (v * 10.0).round() * 0.1 } else { 0.0 };
                 let dynamic_landmarks: Vec<crate::inventory_movie::status_tabs::MapLandmarkView> =

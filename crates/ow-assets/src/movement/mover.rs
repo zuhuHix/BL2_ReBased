@@ -396,7 +396,8 @@ impl Mover {
             // fold with `n.z < 0.70`) even though a flat walkable floor lies immediately past it,
             // zeroing velocity and trapping the pawn at `v = 0`. Probe up to `STEP_BEVEL_PROBE_UU`
             // ahead at the lifted height: accept the step only when a genuine walkable floor sits
-            // immediately beyond the bevel (preserving ledge, wall, and steep-ramp refusal).
+            // immediately beyond the bevel (preserving ledge, wall, and steep-ramp refusal;
+            // UNVERIFIED host tuning).
             const STEP_BEVEL_PROBE_UU: f64 = 8.0;
             let across_len = length(across);
             let Some(dir) = normalize(across) else {

@@ -2307,13 +2307,16 @@ struct AppliedHudCache {
     health_frame: Option<u32>,
     health_text: Option<String>,
     shield_bar: Option<BarTarget>,
+    shield_visible: Option<bool>,
     shield_text: Option<String>,
     bullets_bar: Option<BarTarget>,
+    bullets_visible: Option<bool>,
     ammo_text: Option<String>,
     weapon_outer: Option<u32>,
     weapon_spread: Option<u32>,
     weapon_ammo_icon: Option<u32>,
     grenades_bar: Option<BarTarget>,
+    grenades_visible: Option<bool>,
     grenade_text: Option<String>,
     xp_frame: Option<u32>,
     level_text: Option<String>,
@@ -2827,13 +2830,18 @@ impl Bl2HudDriver {
         }
 
         // 4. Shield bar & rounded integer text (`"none"` when no shield equipped).
-        let (sh_target, sh_text) = match (state.shield, state.max_shield) {
+        let (sh_target, sh_text, sh_visible) = match (state.shield, state.max_shield) {
             (Some(sh), Some(max_sh)) if max_sh.is_finite() && max_sh > 0.0 => (
                 BarTarget::Frame(bar_frame_down(sh / max_sh)),
                 Some(format_rounded_pool(sh)),
+                true,
             ),
-            _ => (BarTarget::Label("none"), None),
+            _ => (BarTarget::Label("none"), None, false),
         };
+        if self.p1_keys.contains("shield") && self.last.shield_visible != Some(sh_visible) {
+            self.set_bool(player, "p1.shield._visible", sh_visible)?;
+            self.last.shield_visible = Some(sh_visible);
+        }
         if self.last.shield_bar.as_ref() != Some(&sh_target) {
             self.apply_bar_target(player, "p1.shield", &sh_target)?;
             self.last.shield_bar = Some(sh_target);
@@ -2848,6 +2856,10 @@ impl Bl2HudDriver {
         }
 
         // 5. Weapon ammo bar, text (`<mag>&#160;/&#160;<reserve>`), ammo icon, and crosshairs.
+        if self.p1_keys.contains("bullets") && self.last.bullets_visible != Some(state.weapon_out) {
+            self.set_bool(player, "p1.bullets._visible", state.weapon_out)?;
+            self.last.bullets_visible = Some(state.weapon_out);
+        }
         let bullets_target = if !state.weapon_out {
             BarTarget::Label("noWeapon")
         } else {
@@ -2893,6 +2905,11 @@ impl Bl2HudDriver {
         }
 
         // 6. Grenades bar & text (`"none"` when max == 0).
+        let gr_visible = state.grenades_max > 0;
+        if self.p1_keys.contains("grenades") && self.last.grenades_visible != Some(gr_visible) {
+            self.set_bool(player, "p1.grenades._visible", gr_visible)?;
+            self.last.grenades_visible = Some(gr_visible);
+        }
         let (gr_target, gr_text) = if state.grenades_max == 0 {
             (BarTarget::Label("none"), None)
         } else {
@@ -4091,12 +4108,16 @@ impl Bl2HudDriver {
                     .max_shield
                     .is_some_and(|m| m.is_finite() && m > 0.0);
             self.set_bool(player, "p1.shield._visible", shield_vis)?;
+            self.last.shield_visible = Some(shield_vis);
         }
         if self.p1_keys.contains("bullets") {
             self.set_bool(player, "p1.bullets._visible", state.weapon_out)?;
+            self.last.bullets_visible = Some(state.weapon_out);
         }
         if self.p1_keys.contains("grenades") {
-            self.set_bool(player, "p1.grenades._visible", state.grenades_max > 0)?;
+            let gr_vis = state.grenades_max > 0;
+            self.set_bool(player, "p1.grenades._visible", gr_vis)?;
+            self.last.grenades_visible = Some(gr_vis);
         }
         if self.p1_keys.contains("minimapEcho") {
             let echo_active = state.echo_caller.as_ref().is_some_and(|e| e.active);
@@ -7571,6 +7592,21 @@ mod story_a1_hud_tests {
         let calls = driver.avm_calls_total();
         driver.sync_state(&mut player, &state).unwrap();
         assert_eq!(driver.avm_calls_total(), calls);
+
+        // Acquiring a weapon, shield, and grenades later in the session must restore `_visible`
+        // cleanly on `p1.bullets`, `p1.shield`, and `p1.grenades` (with zero steady-state churn).
+        state.weapon_out = true;
+        state.shield = Some(60.0);
+        state.max_shield = Some(60.0);
+        state.grenades = 3;
+        state.grenades_max = 3;
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(player.get_variable(handle, "p1.bullets._visible").unwrap(), AsValue::Bool(true));
+        assert_eq!(player.get_variable(handle, "p1.shield._visible").unwrap(), AsValue::Bool(true));
+        assert_eq!(player.get_variable(handle, "p1.grenades._visible").unwrap(), AsValue::Bool(true));
+        let calls_armed = driver.avm_calls_total();
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(driver.avm_calls_total(), calls_armed);
     }
 
     fn readback_rgba(device: &wgpu::Device, queue: &wgpu::Queue, tex: &wgpu::Texture) -> Vec<u8> {

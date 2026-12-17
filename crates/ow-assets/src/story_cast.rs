@@ -839,9 +839,6 @@ pub fn score_story_anim_for_role(sequence_name: &str, role: StoryAnimRole) -> Op
             if n == "high_five_loop" || n == "highfive_loop" {
                 return Some(88);
             }
-            if n == "idle_attention_var1" {
-                return Some(82);
-            }
             None
         }
         StoryAnimRole::Idle => {
