@@ -400,15 +400,17 @@ pub fn select_story_clip<'a>(
     if let Some(clip) = clips.get(&requested) {
         return Some(clip);
     }
-    let secondary = match requested {
-        StoryAnimRole::Work | StoryAnimRole::Wave => Some(StoryAnimRole::Talk),
-        StoryAnimRole::Talk => Some(StoryAnimRole::Wave),
-        _ => None,
+    let fallbacks: &[StoryAnimRole] = match requested {
+        StoryAnimRole::IntroDig => &[StoryAnimRole::Work, StoryAnimRole::Talk],
+        StoryAnimRole::IntroSpeech => &[StoryAnimRole::Wave, StoryAnimRole::Talk],
+        StoryAnimRole::Work | StoryAnimRole::Wave => &[StoryAnimRole::Talk],
+        StoryAnimRole::Talk => &[StoryAnimRole::Wave],
+        _ => &[],
     };
-    if let Some(sec) = secondary
-        && let Some(clip) = clips.get(&sec)
-    {
-        return Some(clip);
+    for &sec in fallbacks {
+        if let Some(clip) = clips.get(&sec) {
+            return Some(clip);
+        }
     }
     if requested != StoryAnimRole::Idle
         && let Some(idle) = clips.get(&StoryAnimRole::Idle)
@@ -2283,10 +2285,24 @@ mod tests {
                 .unwrap_or_else(|e| panic!("[{arch:?}] build_skinned_slot failed: {e}"));
 
             if arch == StoryActorArchetype::Claptrap {
-                for role in [StoryAnimRole::Idle, StoryAnimRole::Move, StoryAnimRole::Talk] {
+                for (bi, bone) in mesh.bones.iter().take(6).enumerate() {
+                    eprintln!(
+                        "[Claptrap bone {bi}] name={} parent={:?} bind_t={:?} bind_r={:?}",
+                        bone.name, bone.parent, bone.bind.translation, bone.bind.rotation
+                    );
+                }
+                for role in [
+                    StoryAnimRole::Idle,
+                    StoryAnimRole::Move,
+                    StoryAnimRole::Talk,
+                    StoryAnimRole::Work,
+                    StoryAnimRole::Wave,
+                    StoryAnimRole::IntroDig,
+                    StoryAnimRole::IntroSpeech,
+                ] {
                     let clip = select_story_clip(&tmpl.clips, role)
                         .unwrap_or_else(|| panic!("Claptrap missing {role:?} clip"));
-                    for t in [0.0f32, 2.5f32] {
+                    for t in [0.0f32, 1.0f32, 4.0f32, 14.0f32] {
                         let (ts, wrap) = story_anim_playback(role, t);
                         let pose = skel.sample(clip, ts, wrap).expect("sample Claptrap clip");
                         let pts = crate::anim::skin::skin(mesh, &skin_matrices(&skel, &pose))
@@ -2296,11 +2312,17 @@ mod tests {
                             "[Claptrap] {role:?} ({}) t={t}: AABB min={mn:?} max={mx:?}",
                             clip.name
                         );
+                        let cx = 0.5 * (mn[0] + mx[0]);
+                        let cy = 0.5 * (mn[1] + mx[1]);
                         assert!(
                             mn[2] >= -5.0 && mx[2] >= 140.0,
                             "Claptrap {role:?} t={t} must stand upright on ground (Z in ~0..156), got Z={}..{}",
                             mn[2],
                             mx[2]
+                        );
+                        assert!(
+                            cx.abs() <= 60.0 && cy.abs() <= 60.0,
+                            "Claptrap {role:?} t={t} must stay centered near anchor, got center=({cx}, {cy})"
                         );
                     }
                 }

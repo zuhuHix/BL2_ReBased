@@ -1483,6 +1483,63 @@ pub struct MissionFanfareHudState {
     pub sequence_id: u64,
 }
 
+/// Per-module HUD digistruct bootup frame on `UI_HUD/HUD.swf` `p1.init` (Sprite `926`, 918 frames).
+///
+/// Confirmed from local `UI_HUD/HUD.swf` Sprite `926` frame labels and Ghidra read-only analysis of
+/// `WillowHUDGFxMovie::UpdateBootup` (`docs/verification/NATIVE_HUD_BOOTUP.md`); live in-game timing
+/// remains **UNVERIFIED**.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub enum HudBootupModule {
+    /// Primary ECHO HUD boot sequence (`"health"`, `p1.init` f2..f368, ~12.27 s at 30 fps):
+    /// `"BOOT SEQUENCE INITIATED"` -> `"HEALTH DISPLAY MODULE"` -> `"EXPERIENCE POINT MODULE"` ->
+    /// `"DIGITAL MAP DISPLAY"` -> `"READY..."` -> `stop()`.
+    #[default]
+    Health,
+    /// Weapon ammo display bootup (`"weapon"`, `p1.init` f370..f476, ~3.55 s at 30 fps):
+    /// `"WEAPON DISPLAY MODULE"` revealing `p1.bullets`.
+    Weapon,
+    /// Grenade display bootup (`"grenade"`, `p1.init` f483..f596, ~3.77 s at 30 fps):
+    /// `"GRENADE DISPLAY MODULE"` revealing `p1.grenades`.
+    Grenade,
+    /// Action-skill display bootup (`"skills"`, `p1.init` f599..f700, ~3.37 s at 30 fps):
+    /// `"SKILL DISPLAY MODULE"` revealing `p1.character`.
+    Skills,
+    /// Shield bar display bootup (`"shield"`, `p1.init` f703..f802, ~3.30 s at 30 fps):
+    /// `"SHIELD DISPLAY MODULE"` revealing `p1.shield`.
+    Shield,
+    /// Objective indicator bootup (`"objective"`, `p1.init` f806..f918, ~3.73 s at 30 fps):
+    /// `"OBJECTIVE INDICATOR"`.
+    Objective,
+}
+
+impl HudBootupModule {
+    /// Exact `p1.init` timeline frame label in `UI_HUD/HUD.swf`.
+    pub const fn frame_label(self) -> &'static str {
+        match self {
+            Self::Health => "health",
+            Self::Weapon => "weapon",
+            Self::Grenade => "grenade",
+            Self::Skills => "skills",
+            Self::Shield => "shield",
+            Self::Objective => "objective",
+        }
+    }
+
+    /// Authored 30 fps playback duration (seconds, plus a brief settle margin) before `p1.init`
+    /// reaches its trailing `stop()` frame (`UI_HUD/HUD.swf` Sprite `926`; **UNVERIFIED** live).
+    pub const fn duration_sec(self) -> f32 {
+        match self {
+            Self::Health => 12.5,
+            Self::Weapon => 3.8,
+            Self::Grenade => 4.0,
+            Self::Skills => 3.6,
+            Self::Shield => 3.6,
+            Self::Objective => 4.0,
+        }
+    }
+}
+
 /// Native Chapter 1 ECHO HUD digistruct bootup state driven onto `p1.init` (verified in `UI_HUD/HUD.swf`,
 /// Sprite `926`, 918 frames: `1: "none"`, `2: "health"` playing `"BOOT SEQUENCE INITIATED"` through
 /// `"READY..."` -> f368 `"none"`, plus `"weapon"`, `"grenade"`, `"skills"`, `"shield"`, `"objective"`)
@@ -1492,6 +1549,18 @@ pub struct MissionFanfareHudState {
 pub struct HudBootupHudState {
     pub active: bool,
     pub sequence_id: u64,
+    pub module: HudBootupModule,
+}
+
+impl HudBootupHudState {
+    /// Constructs an active bootup trigger for `module` with monotonic `sequence_id`.
+    pub const fn for_module(module: HudBootupModule, sequence_id: u64) -> Self {
+        Self {
+            active: true,
+            sequence_id,
+            module,
+        }
+    }
 }
 
 /// Validates and normalizes an ECHO caller portrait URL for `p1.minimapEcho.echo.avatar.avatars.loadMovie`
@@ -2297,6 +2366,7 @@ struct AppliedMissionFanfare {
 struct AppliedHudBootup {
     active: bool,
     sequence_id: u64,
+    module: HudBootupModule,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2707,6 +2777,22 @@ impl Bl2HudDriver {
             let p1_after = self.get_string(player, "p1._name")?;
             if p1_after.as_deref() != Some("p1") {
                 return Ok(false);
+            }
+        }
+
+        // Suppress unnamed `_root` sibling clips placed on `"16_9"` alongside `p1` (specifically
+        // `UI_HUD/HUD.swf` Sprite `935` at `depth=664`, whose Frame 2 spawns 15 `Sprite 933` /
+        // `Shape 930` `#081343` white-bordered digistruct particles calling Scaleform `tweenTo`
+        // with `_z: 16000`; if `Tween` stalls or prewarm finishes under 0.3 s wall-clock, those
+        // 15 dark boxes freeze permanently over the center crosshair). Stopping and hiding them
+        // immediately on frame 1 prevents them from ever spawning or stalling.
+        if let Ok(root_keys) = player.list_keys(self.movie, "_root") {
+            self.avm_calls_total += 1;
+            for key in root_keys {
+                if key.starts_with("instance") && key != "p1" {
+                    let _ = self.goto_and_stop_frame(player, Some(&key), 1);
+                    let _ = self.set_bool(player, &format!("{key}._visible"), false);
+                }
             }
         }
 
@@ -4052,18 +4138,19 @@ impl Bl2HudDriver {
             .map_or_else(AppliedHudBootup::default, |b| AppliedHudBootup {
                 active: b.active,
                 sequence_id: if b.active { b.sequence_id } else { 0 },
+                module: b.module,
             });
         if self.last.hud_bootup == Some(desired) {
             return Ok(());
         }
 
-        // Real `UI_HUD/HUD.swf` places Claptrap's Chapter 1 HUD digistruct bootup on `p1.init`
-        // (Sprite 926, label `"health"` at f2 -> `"BOOT SEQUENCE INITIATED"` .. `"READY..."` -> f368 `"none"`).
+        // Real `UI_HUD/HUD.swf` places per-module ECHO HUD bootup on `p1.init` (Sprite 926,
+        // labels `"health"`, `"weapon"`, `"grenade"`, `"skills"`, `"shield"`, `"objective"`).
         // Also support synthetic `p1.bootup` (`"go"` / `"none"`) when present.
         let target: Option<(&'static str, &'static str)> = if self.p1_keys.contains("bootup") {
             Some(("p1.bootup", "go"))
         } else if self.p1_keys.contains("init") {
-            Some(("p1.init", "health"))
+            Some(("p1.init", desired.module.frame_label()))
         } else {
             None
         };
@@ -4072,6 +4159,7 @@ impl Bl2HudDriver {
             let prev = self.last.hud_bootup.unwrap_or_default();
             if desired.active {
                 let retrigger = !prev.active
+                    || desired.module != prev.module
                     || (desired.sequence_id != 0 && desired.sequence_id != prev.sequence_id);
                 if retrigger {
                     self.set_bool(player, &format!("{clip_path}._visible"), true)?;
@@ -6837,6 +6925,17 @@ mod story_a1_hud_tests {
         a.op(OP_CALL_METHOD);
         a.op(OP_POP);
 
+        // Unnamed `_root` sibling modeling `UI_HUD/HUD.swf` Sprite 935 placed at depth 664 on `16_9`.
+        a.push_i32(664);
+        a.push_str("instance2");
+        a.push_i32(2);
+        a.push_str("_root");
+        a.op(OP_GET_VAR);
+        a.push_str("createEmptyMovieClip");
+        a.op(OP_CALL_METHOD);
+        a.op(OP_POP);
+        a.attach_recorder(&["instance2"], "gotoAndStop", "stopFrame");
+
         // 1. p1.WorldDiscovery + core HUD modules hidden by `p1.init` Frame 2
         for core_clip in [
             "health",
@@ -7484,10 +7583,7 @@ mod story_a1_hud_tests {
             assert_eq!(driver.avm_calls_total(), calls_idle);
 
             // Trigger Chapter 1 bootup sequence.
-            state.hud_bootup = Some(HudBootupHudState {
-                active: true,
-                sequence_id: 1,
-            });
+            state.hud_bootup = Some(HudBootupHudState::for_module(HudBootupModule::Health, 1));
             driver.sync_state(&mut player, &state).unwrap();
             assert_eq!(
                 player
@@ -7507,10 +7603,38 @@ mod story_a1_hud_tests {
             driver.sync_state(&mut player, &state).unwrap();
             assert_eq!(driver.avm_calls_total(), calls_active);
 
+            // Switching to Weapon module plays `"weapon"` on real `p1.init` (or `"go"` on synthetic `p1.bootup`).
+            if !use_bootup_alias {
+                state.hud_bootup = Some(HudBootupHudState::for_module(HudBootupModule::Weapon, 2));
+                driver.sync_state(&mut player, &state).unwrap();
+                assert_eq!(
+                    player
+                        .get_variable(handle, "p1.init.playFrame")
+                        .unwrap(),
+                    AsValue::String("weapon".to_string())
+                );
+                for (seq, module) in [
+                    (3u64, HudBootupModule::Shield),
+                    (4, HudBootupModule::Grenade),
+                    (5, HudBootupModule::Skills),
+                    (6, HudBootupModule::Objective),
+                ] {
+                    state.hud_bootup = Some(HudBootupHudState::for_module(module, seq));
+                    driver.sync_state(&mut player, &state).unwrap();
+                    assert_eq!(
+                        player
+                            .get_variable(handle, "p1.init.playFrame")
+                            .unwrap(),
+                        AsValue::String(module.frame_label().to_string())
+                    );
+                }
+            }
+
             // Deactivate -> stops at `"none"` and hides `_visible = false`, then diff-skips.
             state.hud_bootup = Some(HudBootupHudState {
                 active: false,
                 sequence_id: 1,
+                module: HudBootupModule::Health,
             });
             driver.sync_state(&mut player, &state).unwrap();
             assert_eq!(
@@ -7554,7 +7678,7 @@ mod story_a1_hud_tests {
         state.max_shield = None;
         state.grenades_max = 0;
         state.show_minimap = true;
-        state.hud_bootup = Some(HudBootupHudState { active: true, sequence_id: 1 });
+        state.hud_bootup = Some(HudBootupHudState::for_module(HudBootupModule::Health, 1));
         driver.sync_state(&mut player, &state).unwrap();
 
         // Simulate `p1.init` Frame 2 ActionScript hiding all 9 HUD modules.
@@ -7607,6 +7731,44 @@ mod story_a1_hud_tests {
         let calls_armed = driver.avm_calls_total();
         driver.sync_state(&mut player, &state).unwrap();
         assert_eq!(driver.avm_calls_total(), calls_armed);
+    }
+
+    #[test]
+    fn try_boot_suppresses_unnamed_root_sibling_digistruct_particle_clip() {
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new(
+                "UI_HUD/HUD_root_sibling.swf",
+                build_story_hud_swf(false),
+            ))
+            .unwrap();
+        player.advance(handle, 1.0 / 30.0).unwrap();
+
+        // Before `try_boot`, the unnamed `_root` sibling (`instance2`, modeling Sprite 935 at depth 664) is visible.
+        assert_eq!(
+            player.get_variable(handle, "instance2._visible").unwrap(),
+            AsValue::Bool(true)
+        );
+
+        let mut driver = Bl2HudDriver::new(handle);
+        driver.set_apply_3d_turn(false);
+        assert!(driver.try_boot(&mut player).unwrap());
+
+        assert_eq!(
+            player.get_variable(handle, "instance2._visible").unwrap(),
+            AsValue::Bool(false),
+            "try_boot must hide unnamed _root sibling Sprite 935 so its 15 Shape 930 boxes cannot stall over center screen"
+        );
+        assert_eq!(
+            player.get_variable(handle, "instance2.stopFrame").unwrap(),
+            AsValue::Number(1.0),
+            "try_boot must stop unnamed _root sibling on empty Frame 1"
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1._visible").unwrap(),
+            AsValue::Bool(true),
+            "p1 itself must remain visible"
+        );
     }
 
     fn readback_rgba(device: &wgpu::Device, queue: &wgpu::Queue, tex: &wgpu::Texture) -> Vec<u8> {
