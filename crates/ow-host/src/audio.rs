@@ -1846,6 +1846,8 @@ fn speaker_vo_event_candidates(speaker: &str) -> &'static [&'static str] {
             "Ak_Play_VOCT_Claptrap_Quest_No_New",
             "Ak_Play_VOCT_Claptrap_Quest_UI_Idle",
         ]
+    } else if lower.contains("angel") {
+        &["Ak_Play_VO_Ep2_Pt1_01_echo_Angel"]
     } else if lower.contains("marcus") {
         &[
             "Ak_Play_VOCT_Marcus_Quest_New",
@@ -2043,8 +2045,15 @@ pub const fn footstep_cue_for_surface(surface: FootstepSurface) -> cues::PlayAud
 /// Maps a Borderlands 2 map package or display name to its default looping ambient [`cues::PlayAudioCue`], if one
 /// is currently wired (**UNVERIFIED** host stand-in).
 pub fn ambient_cue_for_map(map_name: &str) -> Option<cues::PlayAudioCue> {
-    if map_name.trim().to_ascii_lowercase().contains("sanctuary") {
+    let lower = map_name.trim().to_ascii_lowercase();
+    if lower.contains("sanctuary") {
         Some(cues::PlayAudioCue::SanctuaryAmbience)
+    } else if lower.contains("glacial")
+        || lower.contains("southernshelf")
+        || lower.starts_with("ice")
+        || lower.contains("threehorns")
+    {
+        Some(cues::PlayAudioCue::GlacialAmbience)
     } else {
         None
     }

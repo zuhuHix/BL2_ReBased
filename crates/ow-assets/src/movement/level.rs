@@ -431,7 +431,10 @@ fn blocks_pawn_per_poly(
     true
 }
 
-/// Emits world-space triangle brushes from LOD 0 of `mesh_path` into `brushes`, returning how many brushes were added.
+/// Emits world-space triangle brushes from LOD 0 of `mesh_path` into `brushes`, respecting UE3
+/// `FStaticMeshElement.EnableCollision` on every section when sections are present so decorative
+/// non-colliding meshes (such as `Prop_Papers.Meshes.CrumpledPaper`) emit zero phantom collision.
+/// Returns how many brushes were added.
 fn append_mesh_per_poly(
     scene: &Scene,
     mesh_path: &str,
@@ -459,23 +462,42 @@ fn append_mesh_per_poly(
         .map(|v| affine.point([f64::from(v.position[0]), f64::from(v.position[1]), f64::from(v.position[2])]))
         .collect();
     let mut added = 0usize;
-    for tri in lod.indices.chunks_exact(3) {
-        let (Some(&a), Some(&b), Some(&c)) = (
-            world_verts.get(tri[0] as usize),
-            world_verts.get(tri[1] as usize),
-            world_verts.get(tri[2] as usize),
-        ) else {
-            continue;
-        };
-        match Brush::from_triangle(a, b, c, source) {
-            Ok(brush) => {
-                brushes.push(brush);
-                added = added.saturating_add(1);
-                census.brushes = census.brushes.saturating_add(1);
-                census.per_poly_brushes = census.per_poly_brushes.saturating_add(1);
-                bump(&mut census.brushes_by_level, level_name.to_string());
+    let mut emit_slice = |slice: &[u32]| {
+        for tri in slice.chunks_exact(3) {
+            let (Some(&a), Some(&b), Some(&c)) = (
+                world_verts.get(tri[0] as usize),
+                world_verts.get(tri[1] as usize),
+                world_verts.get(tri[2] as usize),
+            ) else {
+                continue;
+            };
+            match Brush::from_triangle(a, b, c, source) {
+                Ok(brush) => {
+                    brushes.push(brush);
+                    added = added.saturating_add(1);
+                    census.brushes = census.brushes.saturating_add(1);
+                    census.per_poly_brushes = census.per_poly_brushes.saturating_add(1);
+                    bump(&mut census.brushes_by_level, level_name.to_string());
+                }
+                Err(e) => bump(&mut census.brushes_refused, e.to_string()),
             }
-            Err(e) => bump(&mut census.brushes_refused, e.to_string()),
+        }
+    };
+    if lod.sections.is_empty() {
+        emit_slice(&lod.indices);
+    } else {
+        for sec in &lod.sections {
+            if !sec.enable_collision || sec.face_count == 0 {
+                continue;
+            }
+            let start = sec.first_index as usize;
+            let count = (sec.face_count as usize).saturating_mul(3);
+            let Some(end) = start.checked_add(count) else {
+                continue;
+            };
+            if let Some(slice) = lod.indices.get(start..end) {
+                emit_slice(slice);
+            }
         }
     }
     added

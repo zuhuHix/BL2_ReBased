@@ -955,6 +955,23 @@ fn full_play_collision_covers_excluded_levels_per_poly_fallback_bsp_and_terrain(
     assert_eq!(m_outer.physics, Physics::Falling);
     assert!(m_outer.location[2] < 0.0, "Excluded outer level should not block: z={}", m_outer.location[2]);
 
+    // Decorative static mesh with `FStaticMeshElement.EnableCollision == false` emits zero per-poly brushes.
+    let mut filtered_scene = scene.clone();
+    if let Some(m) = filtered_scene.meshes.get_mut("Meshes.NoBodyFloor")
+        && let MeshStatus::Decoded(asset) = &mut m.status
+    {
+        asset.lods[0].sections[0].enable_collision = false;
+    }
+    let filtered = level::build_with_options(
+        &filtered_scene,
+        &mut defs,
+        &mut space,
+        &CollisionOptions::full_play(vec!["floortest_outer".into()]),
+    );
+    assert_eq!(filtered.placement_source(&k_nobody), None);
+    assert_eq!(filtered.placement_source(&k_empty), Some(1));
+    assert_eq!(filtered.census.per_poly_brushes, 2, "only EmptyHullFloor (enable_collision=true) emits 2 tris");
+
     let _ = std::fs::remove_dir_all(&scratch);
 }
 

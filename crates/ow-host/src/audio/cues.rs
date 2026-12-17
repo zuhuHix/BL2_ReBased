@@ -162,6 +162,8 @@ pub enum PlayAudioCue {
     FootstepDirt,
     MenumapMusic,
     SanctuaryMusic,
+    GlacialMusic,
+    GlacialAmbience,
     CombatMusic,
     NpcVoiceMarcus,
     NpcVoiceMoxxi,
@@ -239,6 +241,8 @@ impl PlayAudioCue {
         PlayAudioCue::FootstepDirt,
         PlayAudioCue::MenumapMusic,
         PlayAudioCue::SanctuaryMusic,
+        PlayAudioCue::GlacialMusic,
+        PlayAudioCue::GlacialAmbience,
         PlayAudioCue::CombatMusic,
         PlayAudioCue::NpcVoiceMarcus,
         PlayAudioCue::NpcVoiceMoxxi,
@@ -263,11 +267,14 @@ impl PlayAudioCue {
         )
     }
 
-    /// Returns `true` if this cue is a zone music track cue (`MenumapMusic`, `SanctuaryMusic`, `CombatMusic`).
+    /// Returns `true` if this cue is a zone music track cue (`MenumapMusic`, `SanctuaryMusic`, `GlacialMusic`, `CombatMusic`).
     pub const fn is_zone_music(self) -> bool {
         matches!(
             self,
-            PlayAudioCue::MenumapMusic | PlayAudioCue::SanctuaryMusic | PlayAudioCue::CombatMusic
+            PlayAudioCue::MenumapMusic
+                | PlayAudioCue::SanctuaryMusic
+                | PlayAudioCue::GlacialMusic
+                | PlayAudioCue::CombatMusic
         )
     }
 
@@ -349,6 +356,8 @@ impl PlayAudioCue {
             PlayAudioCue::FootstepDirt => "footstep_dirt",
             PlayAudioCue::MenumapMusic => "menumap_music",
             PlayAudioCue::SanctuaryMusic => "sanctuary_music",
+            PlayAudioCue::GlacialMusic => "glacial_music",
+            PlayAudioCue::GlacialAmbience => "glacial_ambience",
             PlayAudioCue::CombatMusic => "combat_music",
             PlayAudioCue::NpcVoiceMarcus => "npc_voice_marcus",
             PlayAudioCue::NpcVoiceMoxxi => "npc_voice_moxxi",
@@ -680,6 +689,15 @@ pub const fn cue_candidates(cue: PlayAudioCue) -> &'static [&'static str] {
             "Ak_Play_Music_Sanctuary_Amb",
             "Ak_Play_map_Sanctuary_Wind_Soft_01_lp",
         ],
+        PlayAudioCue::GlacialMusic => &[
+            "Ak_Play_Music_Act1_Glacial",
+        ],
+        PlayAudioCue::GlacialAmbience => &[
+            "Ak_Play_Amb_Map_Glacial_Wind_Blizzard",
+            "Ak_Play_Amb_Wind_Blizzard_01",
+            "Ak_Play_Amb_Wind_Blizzard_02",
+            "Ak_Play_Map_Glacial_Wind_Blizzard_Start",
+        ],
         PlayAudioCue::CombatMusic => &[
             "Ak_Play_Music_Combat",
             "Ak_Play_Music_Act1_Combat",
@@ -807,6 +825,8 @@ pub const fn cue_default_gain(cue: PlayAudioCue) -> f32 {
         // WF3 zone music, Sanctuary NPC voice, and scope zoom stand-in gains (UNVERIFIED).
         PlayAudioCue::MenumapMusic => 0.28,
         PlayAudioCue::SanctuaryMusic => 0.24,
+        PlayAudioCue::GlacialMusic => 0.18,
+        PlayAudioCue::GlacialAmbience => 0.22,
         PlayAudioCue::CombatMusic => 0.30,
         PlayAudioCue::NpcVoiceMarcus => 0.60,
         PlayAudioCue::NpcVoiceMoxxi => 0.60,
@@ -833,9 +853,11 @@ pub const fn cue_switches(cue: PlayAudioCue) -> &'static [u32] {
         PlayAudioCue::FootstepSnow => &[SWITCH_FIRST_PERSON, SWITCH_PM_SNOW],
         PlayAudioCue::FootstepMetal => &[SWITCH_FIRST_PERSON, SWITCH_PM_METAL_SOLID],
         PlayAudioCue::FootstepDirt => &[SWITCH_FIRST_PERSON, SWITCH_PM_DIRT],
-        // Zone music and NPC voice lines are not FirstPerson player foley (UNVERIFIED until confirmed in Wwise banks).
+        // Zone music, map ambience, and NPC voice lines are not FirstPerson player foley (UNVERIFIED until confirmed in Wwise banks).
         PlayAudioCue::MenumapMusic
         | PlayAudioCue::SanctuaryMusic
+        | PlayAudioCue::GlacialMusic
+        | PlayAudioCue::GlacialAmbience
         | PlayAudioCue::CombatMusic
         | PlayAudioCue::NpcVoiceMarcus
         | PlayAudioCue::NpcVoiceMoxxi
@@ -1253,6 +1275,7 @@ pub enum ZoneMusicTrack {
     None,
     Menumap,
     Sanctuary,
+    Glacial,
     Combat,
 }
 
@@ -1263,6 +1286,7 @@ impl ZoneMusicTrack {
             Self::None => None,
             Self::Menumap => Some(PlayAudioCue::MenumapMusic),
             Self::Sanctuary => Some(PlayAudioCue::SanctuaryMusic),
+            Self::Glacial => Some(PlayAudioCue::GlacialMusic),
             Self::Combat => Some(PlayAudioCue::CombatMusic),
         }
     }
@@ -1273,6 +1297,7 @@ impl ZoneMusicTrack {
             Self::None => "none",
             Self::Menumap => "menumap",
             Self::Sanctuary => "sanctuary",
+            Self::Glacial => "glacial",
             Self::Combat => "combat",
         }
     }
@@ -1676,8 +1701,8 @@ impl PlayAudioBridge {
             npc_voice: NpcVoiceDirector::new(),
         };
         bridge.prewarm_core_cues();
-        if map_name.to_ascii_lowercase().contains("sanctuary") {
-            bridge.start_sanctuary_ambience();
+        if let Some(amb_cue) = crate::audio::ambient_cue_for_map(map_name) {
+            bridge.start_map_ambience(amb_cue);
         }
         bridge
     }
@@ -1705,18 +1730,18 @@ impl PlayAudioBridge {
         }
     }
 
-    fn start_sanctuary_ambience(&mut self) -> bool {
+    fn start_map_ambience(&mut self, cue: PlayAudioCue) -> bool {
         if self.engine.store().is_none() {
             return false;
         }
-        let gain = cue_default_gain(PlayAudioCue::SanctuaryAmbience);
-        let switches = cue_switches(PlayAudioCue::SanctuaryAmbience);
-        for &candidate in cue_candidates(PlayAudioCue::SanctuaryAmbience) {
+        let gain = cue_default_gain(cue);
+        let switches = cue_switches(cue);
+        for &candidate in cue_candidates(cue) {
             if self
                 .engine
                 .play_looping_event_with_switches(SANCTUARY_AMBIENCE_LOOP_TAG, candidate, switches, gain)
             {
-                self.resolved_cues.insert(PlayAudioCue::SanctuaryAmbience, candidate);
+                self.resolved_cues.insert(cue, candidate);
                 self.prewarmed_clips = self.prewarmed_clips.saturating_add(1);
                 self.ambience_active = true;
                 return true;
@@ -1925,7 +1950,7 @@ impl PlayAudioBridge {
     /// Returns `true` if a voice was queued in [`AudioEngine`].
     pub fn trigger_with_gain(&mut self, cue: PlayAudioCue, gain: f32) -> bool {
         let switches = cue_switches(cue);
-        if cue == PlayAudioCue::SanctuaryAmbience {
+        if matches!(cue, PlayAudioCue::SanctuaryAmbience | PlayAudioCue::GlacialAmbience) {
             if let Some(&cached) = self.resolved_cues.get(&cue)
                 && self
                     .engine

@@ -5688,7 +5688,16 @@ impl PlayWorld {
         {
             ZoneMusicTrack::Combat
         } else {
-            ZoneMusicTrack::Sanctuary
+            let lower = self.map_label.trim().to_ascii_lowercase();
+            if lower.contains("glacial")
+                || lower.contains("southernshelf")
+                || lower.starts_with("ice")
+                || lower.contains("threehorns")
+            {
+                ZoneMusicTrack::Glacial
+            } else {
+                ZoneMusicTrack::Sanctuary
+            }
         }
     }
 

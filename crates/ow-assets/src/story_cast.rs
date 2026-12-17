@@ -401,10 +401,17 @@ pub enum StoryAnimRole {
     /// Greeting wave / attention gesture (e.g. `Wave_var1`, `Wave_var2`, `Claptrap_Clap`;
     /// **UNVERIFIED**).
     Wave,
+    /// Real cooked Windshear Waste snow-digging intro sequence (`Anim_Glacial_Claptrap.ClaptrapIntro`,
+    /// 901 frames; falls back cleanly to `Work` / `Talk` / `Idle` when absent; **UNVERIFIED**).
+    IntroDig,
+    /// Real cooked Windshear Waste introduction & ECHO handover sequence
+    /// (`Anim_Glacial_Claptrap.Claptrap_Introduction`, 815 frames; falls back cleanly to `Wave` /
+    /// `Talk` / `Idle` when absent; **UNVERIFIED**).
+    IntroSpeech,
 }
 
 impl StoryAnimRole {
-    /// All seven animation roles in deterministic enum order.
+    /// All nine animation roles in deterministic enum order.
     pub const ALL: &'static [StoryAnimRole] = &[
         StoryAnimRole::Idle,
         StoryAnimRole::Move,
@@ -413,6 +420,8 @@ impl StoryAnimRole {
         StoryAnimRole::Talk,
         StoryAnimRole::Work,
         StoryAnimRole::Wave,
+        StoryAnimRole::IntroDig,
+        StoryAnimRole::IntroSpeech,
     ];
 }
 
@@ -540,6 +549,160 @@ pub fn align_root_track_to_bind_convention(mesh: &SkeletalMesh, clip: &mut Bound
     } else {
         false
     }
+}
+
+fn normalize_quat_f64(q: [f32; 4]) -> Option<[f64; 4]> {
+    if !q.iter().all(|c| c.is_finite()) {
+        return None;
+    }
+    let qf = [f64::from(q[0]), f64::from(q[1]), f64::from(q[2]), f64::from(q[3])];
+    let norm_sq = qf[0] * qf[0] + qf[1] * qf[1] + qf[2] * qf[2] + qf[3] * qf[3];
+    if !norm_sq.is_finite() || norm_sq <= 1e-12 {
+        return None;
+    }
+    let inv = 1.0 / ow_core::num::sqrt_f64(norm_sq);
+    if !inv.is_finite() {
+        return None;
+    }
+    Some([qf[0] * inv, qf[1] * inv, qf[2] * inv, qf[3] * inv])
+}
+
+fn quat_rotate_vec_f64(q: [f64; 4], v: [f64; 3]) -> [f64; 3] {
+    let u = [q[0], q[1], q[2]];
+    let w = q[3];
+    let tx = 2.0 * (u[1] * v[2] - u[2] * v[1]);
+    let ty = 2.0 * (u[2] * v[0] - u[0] * v[2]);
+    let tz = 2.0 * (u[0] * v[1] - u[1] * v[0]);
+    let cx = u[1] * tz - u[2] * ty;
+    let cy = u[2] * tx - u[0] * tz;
+    let cz = u[0] * ty - u[1] * tx;
+    [
+        v[0] + w * tx + cx,
+        v[1] + w * ty + cy,
+        v[2] + w * tz + cz,
+    ]
+}
+
+/// Stabilizes large horizontal root-motion XY drift (`> 48 uu`) on Matinee cinematic clips such as
+/// `Anim_Glacial_Claptrap.ClaptrapIntro` (`RootMotion_Move`, 901 frames) so an interactive NPC
+/// anchored at its logical world position plays the full cooked animation in place without drifting
+/// away from its `[E] TALK` anchor or clipping into nearby geometry (**UNVERIFIED** host helper).
+///
+/// Inspects both bone 0 (`Bone_ROOT`, parent `None`) and any direct child of bone 0 (such as
+/// `Skel_ClapTrap`'s `Bone_WheelFulcrum`, where Matinee locomotion lives in `Bone_ROOT`'s axis-
+/// converted local frame). Rotates local translation deltas into mesh space via the normalized
+/// parent bind quaternion in `f64` so horizontal XY is always UE3's ground plane regardless of
+/// skeleton axis convention, preserves vertical Z bounce/ducking, and leaves small in-place sways
+/// (`<= 48 uu`) untouched. Returns `true` if any track's horizontal drift was stabilized.
+pub fn stabilize_cinematic_root_xy_drift(mesh: &SkeletalMesh, clip: &mut BoundClip) -> bool {
+    const MAX_IN_PLACE_XY_SPAN_UU: f64 = 48.0;
+    let Some(root_bone) = mesh.bones.first() else {
+        return false;
+    };
+    if root_bone.parent.is_some() {
+        return false;
+    }
+    let Some(root_rot_unit) = normalize_quat_f64(root_bone.bind.rotation) else {
+        return false;
+    };
+
+    let mut stabilized_any = false;
+    let max_bones = mesh.bones.len().min(clip.tracks.len());
+    for bone_idx in 0..max_bones {
+        let bone = &mesh.bones[bone_idx];
+        let parent_rot = match (bone_idx, bone.parent) {
+            (0, None) => [0.0, 0.0, 0.0, 1.0],
+            (_, Some(0)) => root_rot_unit,
+            _ => continue,
+        };
+        let Some(Some(keys)) = clip.tracks.get_mut(bone_idx) else {
+            continue;
+        };
+        if keys.len() < 2 {
+            continue;
+        }
+        let bind_t = bone.bind.translation;
+        if !bind_t.iter().all(|c| c.is_finite()) {
+            continue;
+        }
+        let bind_f = [f64::from(bind_t[0]), f64::from(bind_t[1]), f64::from(bind_t[2])];
+        let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+        let mut max_abs_xy = 0.0f64;
+        for k in keys.iter() {
+            if !k.translation.iter().all(|c| c.is_finite()) {
+                continue;
+            }
+            let delta_local = [
+                f64::from(k.translation[0]) - bind_f[0],
+                f64::from(k.translation[1]) - bind_f[1],
+                f64::from(k.translation[2]) - bind_f[2],
+            ];
+            let mesh_delta = quat_rotate_vec_f64(parent_rot, delta_local);
+            if !mesh_delta.iter().all(|c| c.is_finite()) {
+                continue;
+            }
+            min_x = min_x.min(mesh_delta[0]);
+            max_x = max_x.max(mesh_delta[0]);
+            min_y = min_y.min(mesh_delta[1]);
+            max_y = max_y.max(mesh_delta[1]);
+            max_abs_xy = max_abs_xy.max(mesh_delta[0].abs()).max(mesh_delta[1].abs());
+        }
+        if !(min_x.is_finite() && max_x.is_finite() && min_y.is_finite() && max_y.is_finite()) {
+            continue;
+        }
+        let span_x = max_x - min_x;
+        let span_y = max_y - min_y;
+        if span_x <= MAX_IN_PLACE_XY_SPAN_UU
+            && span_y <= MAX_IN_PLACE_XY_SPAN_UU
+            && max_abs_xy <= MAX_IN_PLACE_XY_SPAN_UU
+        {
+            continue;
+        }
+        let z0 = if keys[0].translation.iter().all(|c| c.is_finite()) {
+            let d0 = [
+                f64::from(keys[0].translation[0]) - bind_f[0],
+                f64::from(keys[0].translation[1]) - bind_f[1],
+                f64::from(keys[0].translation[2]) - bind_f[2],
+            ];
+            let m0 = quat_rotate_vec_f64(parent_rot, d0);
+            if m0[2].is_finite() { m0[2] } else { 0.0 }
+        } else {
+            0.0
+        };
+        let z_shift = -z0;
+        let inv_parent_rot = [-parent_rot[0], -parent_rot[1], -parent_rot[2], parent_rot[3]];
+        let mut wrote_any = false;
+        for k in keys.iter_mut() {
+            if !k.translation.iter().all(|c| c.is_finite()) {
+                continue;
+            }
+            let delta_local = [
+                f64::from(k.translation[0]) - bind_f[0],
+                f64::from(k.translation[1]) - bind_f[1],
+                f64::from(k.translation[2]) - bind_f[2],
+            ];
+            let mesh_delta = quat_rotate_vec_f64(parent_rot, delta_local);
+            let pinned_z = mesh_delta[2] + z_shift;
+            if !pinned_z.is_finite() {
+                continue;
+            }
+            let pinned_local = quat_rotate_vec_f64(inv_parent_rot, [0.0, 0.0, pinned_z]);
+            let next = [
+                (bind_f[0] + pinned_local[0]) as f32,
+                (bind_f[1] + pinned_local[1]) as f32,
+                (bind_f[2] + pinned_local[2]) as f32,
+            ];
+            if next.iter().all(|c| c.is_finite()) {
+                k.translation = next;
+                wrote_any = true;
+            }
+        }
+        if wrote_any {
+            stabilized_any = true;
+        }
+    }
+    stabilized_any
 }
 
 /// Computes `(ground_offset_z_uu, bounds_height_uu)` directly from decoded [`SkeletalMesh`] vertex
@@ -841,6 +1004,24 @@ pub fn score_story_anim_for_role(sequence_name: &str, role: StoryAnimRole) -> Op
             }
             None
         }
+        StoryAnimRole::IntroDig => {
+            if n == "claptrapintro" {
+                return Some(100);
+            }
+            None
+        }
+        StoryAnimRole::IntroSpeech => {
+            if n == "claptrap_introduction" {
+                return Some(100);
+            }
+            if n == "claptrap_stage_sorry" {
+                return Some(90);
+            }
+            if n == "claptrap_stage_newmission" {
+                return Some(84);
+            }
+            None
+        }
         StoryAnimRole::Idle => {
             if n.contains("death")
                 || n.contains("dead")
@@ -891,7 +1072,9 @@ pub fn score_story_anim_for_role(sequence_name: &str, role: StoryAnimRole) -> Op
 /// **UNVERIFIED** in the running game).
 pub fn classify_story_anim_role(sequence_name: &str) -> Option<StoryAnimRole> {
     // Check Death before Attack so elemental deaths like `Death_Fire_var1` never classify as Attack.
-    const ORDER: [StoryAnimRole; 7] = [
+    const ORDER: [StoryAnimRole; 9] = [
+        StoryAnimRole::IntroDig,
+        StoryAnimRole::IntroSpeech,
         StoryAnimRole::Death,
         StoryAnimRole::Attack,
         StoryAnimRole::Move,
@@ -1659,6 +1842,9 @@ fn load_clips_for_mesh(
                 continue;
             };
             let _ = align_root_track_to_bind_convention(mesh, &mut bound);
+            if matches!(role, StoryAnimRole::IntroDig | StoryAnimRole::IntroSpeech) {
+                let _ = stabilize_cinematic_root_xy_drift(mesh, &mut bound);
+            }
             let sequence = anim_set.sequences[seq_idx].clone();
             let duration_sec = if sequence.frame_rate.is_finite() && sequence.frame_rate > 0.0 {
                 let d = (sequence.frame_count as f64) / f64::from(sequence.frame_rate);
@@ -2210,6 +2396,15 @@ mod tests {
                 "expected Wave for {clip}"
             );
         }
+        assert_eq!(classify_story_anim_role("ClaptrapIntro"), Some(StoryAnimRole::IntroDig));
+        assert_eq!(
+            classify_story_anim_role("Claptrap_Introduction"),
+            Some(StoryAnimRole::IntroSpeech)
+        );
+        assert_eq!(
+            classify_story_anim_role("Claptrap_Stage_Sorry"),
+            Some(StoryAnimRole::IntroSpeech)
+        );
 
         // Unrelated or excluded clips must not falsely match.
         for ignored in [
@@ -2808,5 +3003,131 @@ mod tests {
             "identity-root skeleton clip must remain untouched"
         );
         assert_eq!(id_clip.tracks[0].as_ref().unwrap()[0].rotation, orig_rot);
+    }
+
+    #[test]
+    fn stabilize_cinematic_root_xy_drift_pins_large_root_motion_and_preserves_small_sway() {
+        use crate::skeletal::{Bone, BoneTransform, Influence, SkinSection, SkinVertex};
+
+        let mesh = SkeletalMesh::new(
+            vec![Bone::new(
+                "SynthRoot",
+                None,
+                BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 10.0]),
+            )],
+            vec![SkinVertex::new(
+                [0.0, 0.0, 10.0],
+                [0.0, 0.0],
+                0,
+                vec![Influence::new(0, 1.0)],
+            )],
+            vec![0, 0, 0],
+            vec![SkinSection::new(0, 0, 1)],
+            vec!["SynthMat".to_string()],
+        );
+
+        // Large horizontal root drift (220 uu) -> pinned to bind XY while preserving relative Z bounce.
+        let mut drifting = BoundClip::new(
+            "ClaptrapIntro",
+            30.0,
+            2,
+            vec![Some(vec![
+                BoneTransform::new([0.0, 0.0, 0.0, 1.0], [100.0, -50.0, 20.0]),
+                BoneTransform::new([0.0, 0.0, 0.0, 1.0], [320.0, 40.0, 26.0]),
+            ])],
+        );
+        assert!(stabilize_cinematic_root_xy_drift(&mesh, &mut drifting));
+        let keys = drifting.tracks[0].as_ref().unwrap();
+        assert_eq!(keys[0].translation, [0.0, 0.0, 10.0]);
+        assert_eq!(keys[1].translation, [0.0, 0.0, 16.0]);
+
+        // Small local sway (12 uu <= 48 uu) -> untouched.
+        let mut subtle = BoundClip::new(
+            "Claptrap_Introduction",
+            30.0,
+            2,
+            vec![Some(vec![
+                BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 10.0]),
+                BoneTransform::new([0.0, 0.0, 0.0, 1.0], [12.0, -6.0, 11.0]),
+            ])],
+        );
+        assert!(!stabilize_cinematic_root_xy_drift(&mesh, &mut subtle));
+        assert_eq!(subtle.tracks[0].as_ref().unwrap()[1].translation, [12.0, -6.0, 11.0]);
+
+        // Axis-converted child bone (like Skel_ClapTrap Bone_ROOT=[0.5,-0.5,0.5,-0.5] + Bone_WheelFulcrum):
+        // local -Y is UE3 +Z vertical bounce; local X/Z are UE3 horizontal ground motion.
+        let maya_mesh = SkeletalMesh::new(
+            vec![
+                Bone::new(
+                    "Bone_ROOT",
+                    None,
+                    BoneTransform::new([0.5, -0.5, 0.5, -0.5], [0.0, 0.0, 0.0]),
+                ),
+                Bone::new(
+                    "Bone_WheelFulcrum",
+                    Some(0),
+                    BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0]),
+                ),
+            ],
+            vec![SkinVertex::new(
+                [0.0, 0.0, 10.0],
+                [0.0, 0.0],
+                0,
+                vec![Influence::new(1, 1.0)],
+            )],
+            vec![0, 0, 0],
+            vec![SkinSection::new(0, 0, 1)],
+            vec!["SynthMat".to_string()],
+        );
+        let mut child_drift = BoundClip::new(
+            "ClaptrapIntro",
+            30.0,
+            2,
+            vec![
+                Some(vec![
+                    BoneTransform::new([0.5, -0.5, 0.5, -0.5], [0.0, 0.0, 0.0]),
+                    BoneTransform::new([0.5, -0.5, 0.5, -0.5], [0.0, 0.0, 0.0]),
+                ]),
+                Some(vec![
+                    BoneTransform::new([0.0, 0.0, 0.0, 1.0], [-450.0, -2.0, 80.0]),
+                    BoneTransform::new([0.0, 0.0, 0.0, 1.0], [20.0, -8.0, -10.0]),
+                ]),
+            ],
+        );
+        assert!(stabilize_cinematic_root_xy_drift(&maya_mesh, &mut child_drift));
+        let child_keys = child_drift.tracks[1].as_ref().unwrap();
+        // Horizontal local X/Z zeroed; vertical local -Y bounce delta (-8 - (-2) = -6) preserved.
+        assert!(child_keys[0].translation[0].abs() < 1e-4);
+        assert!(child_keys[0].translation[1].abs() < 1e-4);
+        assert!(child_keys[0].translation[2].abs() < 1e-4);
+        assert!(child_keys[1].translation[0].abs() < 1e-4);
+        assert!((child_keys[1].translation[1] - (-6.0)).abs() < 1e-4);
+        assert!(child_keys[1].translation[2].abs() < 1e-4);
+
+        // Non-unit root quaternion (2x scaled) must normalize cleanly without distorting Z bounce;
+        // zero-length root quaternion must safely return false without mutating keys.
+        let mut scaled_mesh = maya_mesh.clone();
+        scaled_mesh.bones[0].bind.rotation = [1.0, -1.0, 1.0, -1.0];
+        let mut scaled_drift = BoundClip::new(
+            "ClaptrapIntro",
+            30.0,
+            2,
+            vec![
+                None,
+                Some(vec![
+                    BoneTransform::new([0.0, 0.0, 0.0, 1.0], [-450.0, -2.0, 80.0]),
+                    BoneTransform::new([0.0, 0.0, 0.0, 1.0], [20.0, -8.0, -10.0]),
+                ]),
+            ],
+        );
+        assert!(stabilize_cinematic_root_xy_drift(&scaled_mesh, &mut scaled_drift));
+        let sk = scaled_drift.tracks[1].as_ref().unwrap();
+        assert!((sk[1].translation[1] - (-6.0)).abs() < 1e-4);
+        assert!(sk[1].translation[0].abs() < 1e-4 && sk[1].translation[2].abs() < 1e-4);
+
+        let mut zero_mesh = maya_mesh;
+        zero_mesh.bones[0].bind.rotation = [0.0, 0.0, 0.0, 0.0];
+        let mut zero_clip = scaled_drift;
+        assert!(!stabilize_cinematic_root_xy_drift(&zero_mesh, &mut zero_clip));
     }
 }

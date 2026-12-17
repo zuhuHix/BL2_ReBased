@@ -1093,7 +1093,11 @@ fn wd8_cues_are_present_in_all_with_candidates_switches_and_gains() {
         PlayAudioCue::FootstepDirt,
     ];
 
-    assert_eq!(PlayAudioCue::ALL.len(), 72, "expected 61 baseline (through WD8) + 11 new WF3 cues = 72");
+    assert_eq!(
+        PlayAudioCue::ALL.len(),
+        74,
+        "expected 61 baseline (through WD8) + 11 WF3 cues + 2 Glacial audio cues = 74"
+    );
 
     let mut labels = BTreeSet::new();
     for &cue in PlayAudioCue::ALL {
@@ -1145,7 +1149,8 @@ fn footstep_surface_for_map_and_cue_routing_cover_all_surfaces() {
     assert_eq!(footstep_cue_for_surface(FootstepSurface::Dirt), PlayAudioCue::FootstepDirt);
 
     assert_eq!(ambient_cue_for_map("Sanctuary_P"), Some(PlayAudioCue::SanctuaryAmbience));
-    assert_eq!(ambient_cue_for_map("Glacial_P"), None);
+    assert_eq!(ambient_cue_for_map("Glacial_P"), Some(PlayAudioCue::GlacialAmbience));
+    assert_eq!(ambient_cue_for_map("Grass_P"), None);
 
     // Verify PlayAudioBridge dispatches surface-specific footstep cues for snow, metal, and dirt maps.
     for (map, expected_cue) in [
@@ -1785,4 +1790,30 @@ fn play_audio_bridge_zone_music_and_npc_voice_work_with_synthetic_pck_and_degrad
     assert!(bridge.trigger(PlayAudioCue::ScopeZoomOut));
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn glacial_map_selects_blizzard_ambience_glacial_music_and_angel_vo_candidates() {
+    use super::cues::{PlayAudioCue, ZoneMusicTrack, cue_candidates, cue_switches};
+
+    assert_eq!(ambient_cue_for_map("Glacial_P"), Some(PlayAudioCue::GlacialAmbience));
+    assert_eq!(ambient_cue_for_map("glacial_intro_p"), Some(PlayAudioCue::GlacialAmbience));
+    assert_eq!(ambient_cue_for_map("Sanctuary_P"), Some(PlayAudioCue::SanctuaryAmbience));
+    assert_eq!(ZoneMusicTrack::Glacial.cue(), Some(PlayAudioCue::GlacialMusic));
+    assert!(PlayAudioCue::GlacialMusic.is_zone_music());
+    for &cue in PlayAudioCue::ALL {
+        if cue.is_zone_music() {
+            assert!(
+                cue_switches(cue).is_empty(),
+                "zone music cue {cue:?} must not pass FirstPerson switches"
+            );
+        }
+    }
+    assert!(cue_switches(PlayAudioCue::GlacialAmbience).is_empty());
+    assert!(cue_candidates(PlayAudioCue::GlacialAmbience)
+        .contains(&"Ak_Play_Amb_Map_Glacial_Wind_Blizzard"));
+    assert!(cue_candidates(PlayAudioCue::GlacialMusic)
+        .contains(&"Ak_Play_Music_Act1_Glacial"));
+    assert!(speaker_vo_event_candidates("Angel")
+        .contains(&"Ak_Play_VO_Ep2_Pt1_01_echo_Angel"));
 }

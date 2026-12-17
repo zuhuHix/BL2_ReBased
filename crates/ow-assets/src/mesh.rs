@@ -28,19 +28,37 @@ pub struct MeshVertex {
     pub has_color: bool,
 }
 
-/// A section: a material and a run of triangles. Not kept yet: the section's skipped words and fragment list; fields
-/// may be added.
+/// A section: a material and a run of triangles. Not kept yet: the section's remaining skipped words and fragment list;
+/// fields may be added.
 #[non_exhaustive]
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MeshSection {
     /// The material reference (0: none).
     pub material: i32,
     /// The material's object path, or `None`.
     pub material_path: String,
+    /// UE3 `FStaticMeshElement.EnableCollision` (word 0 after `material`; verified against `Glacial_P.upk`
+    /// `StaticMesh` exports such as `Prop_Papers.Meshes.CrumpledPaper` (`0`) vs `Env_Glacial.Mesh.Igloo_Top` (`1`);
+    /// **UNVERIFIED** in a live `Borderlands2.exe` session). Defaults to `true` for synthetic `MeshSection::default()`.
+    pub enable_collision: bool,
     pub first_index: u32,
     pub face_count: u32,
     pub min_vertex: u32,
     pub max_vertex: u32,
+}
+
+impl Default for MeshSection {
+    fn default() -> Self {
+        Self {
+            material: 0,
+            material_path: String::new(),
+            enable_collision: true,
+            first_index: 0,
+            face_count: 0,
+            min_vertex: 0,
+            max_vertex: 0,
+        }
+    }
 }
 
 /// One level of detail. Not kept yet: the extra entries of a doubled colour stream; fields may be added.
@@ -152,7 +170,8 @@ fn read_lod(package: &Package, r: &mut Reader<'_>) -> Result<MeshLod, AssetError
         } else {
             String::from("None")
         };
-        r.skip(12)?;
+        let enable_collision = r.u32()? != 0;
+        r.skip(8)?;
         let first_index = r.u32()?;
         let face_count = r.u32()?;
         let min_vertex = r.u32()?;
@@ -164,6 +183,7 @@ fn read_lod(package: &Package, r: &mut Reader<'_>) -> Result<MeshLod, AssetError
         lod.sections.push(MeshSection {
             material,
             material_path,
+            enable_collision,
             first_index,
             face_count,
             min_vertex,
@@ -444,5 +464,24 @@ pub(crate) mod tests {
                 "{end}"
             );
         }
+    }
+
+    #[test]
+    fn reads_section_enable_collision_word() {
+        // Default test payload encodes word 0 after `material` as 0 -> `enable_collision == false`.
+        let non_colliding = read(&mesh_package(
+            "StaticMesh",
+            mesh_payload(false, false, 0, None),
+        ))
+        .unwrap();
+        assert!(!non_colliding.lods[0].sections[0].enable_collision);
+
+        // Flip section word 0 (`EnableCollision`) to 1 in the synthetic payload -> `enable_collision == true`.
+        let mut raw = mesh_payload(false, false, 0, None);
+        // Header: 4B prefix + 8B None + 56B native + 9*4B header words + 5*4B LOD header + 4B material = 128B.
+        let enable_col_offset = 4 + 8 + (28 + 4 + 24) + 9 * 4 + 5 * 4 + 4;
+        raw[enable_col_offset..enable_col_offset + 4].copy_from_slice(&1u32.to_le_bytes());
+        let colliding = read(&mesh_package("StaticMesh", raw)).unwrap();
+        assert!(colliding.lods[0].sections[0].enable_collision);
     }
 }

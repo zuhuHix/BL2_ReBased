@@ -64,8 +64,8 @@ use crate::fast_travel_station::{
     LevelTravelPortalSet, LevelTravelRequest, map_zone_profile_for,
 };
 use crate::hud_movie::{
-    EchoCallerHudState, HudBootupHudState, MissionFanfareHudState, MissionFanfareKind,
-    MissionTrackerLine, MissionTrackerState, WorldDiscoveryHudState,
+    EchoCallerHudState, HudBootupHudState, HudBootupModule, MissionFanfareHudState,
+    MissionFanfareKind, MissionTrackerLine, MissionTrackerState, WorldDiscoveryHudState,
 };
 use crate::loadout::{
     CampaignStartProfile, GestaltParts, LoadoutSlot, PlayLoadout, WeaponFamily,
@@ -154,18 +154,34 @@ const CLAPTRAP_FOLLOW_PROXIMITY_UU: f32 = 185.0;
 /// Interval (seconds) between spatialized snow-rummaging / shoveling foley bursts while Claptrap
 /// digs in Windshear Waste before the player greets him (`UNVERIFIED`).
 const CLAPTRAP_RUMMAGE_FX_INTERVAL_SEC: f32 = 2.8;
-/// Verified BL2 Wwise Claptrap VO event pool in `English(US)/Audio_Banks.pck` (line-to-beat
-/// pairing is **UNVERIFIED** host stand-in).
+/// Verified BL2 Wwise Episode 1 story VO events confirmed in `Glacial_Dynamic.upk`, `Startup.upk`
+/// (`GD_Episode01.M_Ep1_Champion`), and `English(US)/Audio_Banks.pck` (exact live-game trigger timing
+/// remains **UNVERIFIED**).
+const VO_EP1_INTRO_DIG: &str = "Ak_Play_VO_Ep2_Pt1_01a_Live_Claptrap";
+const VO_EP1_INTRO_ALIVE: &str = "Ak_Play_VO_Ep2_Pt1_02_live_Claptrap";
+const VO_EP1_INTRO_ECHO: &str = "Ak_Play_VO_Ep2_Pt1_04_Live_Claptrap";
+const VO_EP1_FOLLOW_GO: &str = "Ak_Play_VO_Ep2_Pt1_05_Live_Claptrap";
+const VO_EP1_ANGEL_ECHO: &str = "Ak_Play_VO_Ep2_Pt1_01_echo_Angel";
+const VO_EP1_IGLOO_CABINET: &str = "Ak_Play_VO_Ep2_Pt1_07a_Live_Claptrap";
+const VO_EP1_POWER_SWITCH: &str = "Ak_Play_VO_Ep2_Pt1_07c_Live_Claptrap";
+const VO_EP1_KNUCKLE_DRAGGER: &str = "Ak_Play_VO_Ep2_Pt1_15_Live_Claptrap";
+const VO_EP1_EYE_RECOVERED: &str = "Ak_Play_VO_Ep2_Pt1_36_live_Claptrap";
+/// Verified BL2 Wwise Claptrap contextual VO fallback pool in `English(US)/Audio_Banks.pck`
+/// (line-to-beat pairing is **UNVERIFIED** host stand-in).
 const CLAPTRAP_VO_EVENTS: [&str; 4] = [
     "Ak_Play_VOCT_Claptrap_Quest_New",
     "Ak_Play_VOCT_Claptrap_Quest_During",
     "Ak_Play_VOCT_Claptrap_Quest_No_New",
     "Ak_Play_VOCT_Claptrap_Quest_UI_Idle",
 ];
-/// Verified BL2 Wwise Claptrap snow-rummaging / shoveling foley events in `Audio_Banks.pck`
+/// Verified BL2 Wwise Episode 1 foley events confirmed in `Glacial_Dynamic.upk` and `Audio_Banks.pck`
 /// (beat timing is **UNVERIFIED** host stand-in).
 const CLAPTRAP_RUMMAGE_SFX_PRIMARY: &str = "Ak_Play_Fol_Claptrap_Rummaging";
 const CLAPTRAP_RUMMAGE_SFX_SHOVEL: &str = "Ak_Play_Seq_Ep01_Claptrap_Shovel_In";
+const CLAPTRAP_RUMMAGE_SFX_SHOVEL_OUT: &str = "Ak_Play_Seq_Ep01_Claptrap_Shovel_Out";
+const CLAPTRAP_ECHO_PICKUP_SFX: &str = "Ak_Play_Seq_Ep01_Claptrap_Pickup_Echo";
+const WEAPON_LOCKER_OPEN_SFX: &str = "Ak_Play_Hyperion_WeaponsLocker_open";
+const CLAPTRAP_EYE_PICKUP_SFX: &str = "Ak_Play_Obj_Pickup_Claptraps_Eye";
 /// Sight/aggro trigger distance (uu) for one-shot boss intro cards (`UNVERIFIED`).
 const BOSS_INTRO_TRIGGER_RANGE_UU: f32 = 1_200.0;
 /// Distance (uu) within which hostile story actors orient and engage the player (`UNVERIFIED`).
@@ -180,10 +196,6 @@ const MAX_STEP_DT_SEC: f32 = 10.0;
 const WORLD_DISCOVERY_DISPLAY_SEC: f32 = 4.0;
 /// Active display duration (seconds) for mission acceptance/completion fanfares (`UNVERIFIED`).
 const MISSION_FANFARE_DISPLAY_SEC: f32 = 3.0;
-/// Active display duration (seconds) for the Chapter 1 HUD bootup sequence (`p1.init` `"BOOT
-/// SEQUENCE INITIATED"` frames 2..54, finishing cleanly before frame 78's digistruct glitch-box
-/// cluster and restoring full HUD visibility; `UNVERIFIED`).
-const HUD_BOOTUP_DURATION_SEC: f32 = 1.8;
 /// Friendly NPC talk-gesture animation duration (seconds) after interaction (`UNVERIFIED`).
 const NPC_TALK_ANIM_SEC: f32 = 2.5;
 /// Minimum cosine alignment for directional aim preference during `[E]` interact (`UNVERIFIED`).
@@ -1473,7 +1485,7 @@ pub struct EarlyCampaignController {
     pending_level_travel: Option<EarlyCampaignTravelTarget>,
     pending_grant_starter_pistol: bool,
     claptrap_rummage_fx_timer_sec: f32,
-    claptrap_rummage_fx_toggle: bool,
+    claptrap_rummage_fx_step: u8,
     claptrap_greeted_player: bool,
     claptrap_vo_cursor: usize,
     next_dialog_line_id: u64,
@@ -1601,7 +1613,7 @@ impl EarlyCampaignController {
             pending_level_travel: None,
             pending_grant_starter_pistol: false,
             claptrap_rummage_fx_timer_sec: 0.6,
-            claptrap_rummage_fx_toggle: false,
+            claptrap_rummage_fx_step: 0,
             claptrap_greeted_player: false,
             claptrap_vo_cursor: 0,
             next_dialog_line_id: 1,
@@ -2700,15 +2712,17 @@ impl EarlyCampaignController {
                     let _ = doors.set_open_by_tag("windshear_exit_gate", true);
                 }
 
-                // One-shot Chapter 1 Claptrap HUD digistruct bootup sequence (`p1.init`).
+                // One-shot Chapter 1 Claptrap ECHO HUD digistruct bootup (`p1.init` `"health"`,
+                // full 12.5 s sequence) and opening live snow-digging dialogue (`VO_Ep2_Pt1_01a`).
                 if !self.save.has_story_flag(FLAG_HUD_BOOTED) {
                     self.save.mark_story_flag(FLAG_HUD_BOOTED);
-                    self.trigger_hud_bootup();
-                    self.queue_dialog_and_echo(
+                    self.trigger_hud_bootup(HudBootupModule::Health);
+                    self.queue_dialog_with_event(
                         "Claptrap",
                         "Echo-Claptrap",
-                        "[UNVERIFIED] Claptrap welcomes the Vault Hunter to Windshear Waste and starts ECHO HUD calibration.",
-                        DialogDelivery { is_echo: true, priority: 90, duration_sec: 4.0 },
+                        "[UNVERIFIED] Claptrap rummages in the Windshear Waste snow and initiates ECHO HUD calibration.",
+                        DialogDelivery { is_echo: true, priority: 90, duration_sec: 5.5 },
+                        Some(VO_EP1_INTRO_DIG),
                     );
                     if self.save.mission_status(MISSION_MY_FIRST_GUN) == MissionSaveStatus::Active {
                         self.trigger_mission_fanfare(
@@ -2840,14 +2854,11 @@ impl EarlyCampaignController {
         self.mission_fanfare_remaining_sec = MISSION_FANFARE_DISPLAY_SEC;
     }
 
-    fn trigger_hud_bootup(&mut self) {
+    fn trigger_hud_bootup(&mut self, module: HudBootupModule) {
         let seq = self.next_bootup_seq;
         self.next_bootup_seq = self.next_bootup_seq.saturating_add(1);
-        self.hud_bootup = Some(HudBootupHudState {
-            active: true,
-            sequence_id: seq,
-        });
-        self.hud_bootup_remaining_sec = HUD_BOOTUP_DURATION_SEC;
+        self.hud_bootup = Some(HudBootupHudState::for_module(module, seq));
+        self.hud_bootup_remaining_sec = module.duration_sec();
     }
 
     fn queue_dialog_and_echo(
@@ -2856,6 +2867,17 @@ impl EarlyCampaignController {
         portrait_key: &str,
         subtitle: &str,
         delivery: DialogDelivery,
+    ) {
+        self.queue_dialog_with_event(speaker, portrait_key, subtitle, delivery, None);
+    }
+
+    fn queue_dialog_with_event(
+        &mut self,
+        speaker: &str,
+        portrait_key: &str,
+        subtitle: &str,
+        delivery: DialogDelivery,
+        explicit_vo_event: Option<&'static str>,
     ) {
         let line_id = self.next_dialog_line_id;
         self.next_dialog_line_id = self.next_dialog_line_id.saturating_add(1);
@@ -2867,7 +2889,7 @@ impl EarlyCampaignController {
         };
 
         // Trigger the matching friendly NPC's live `Talk` animation (`Talk_Loop`) whenever they
-        // speak over ECHO or in person (except Claptrap while still rummaging in the Windshear
+        // speak over ECHO or in person (except Claptrap while still digging in the Windshear
         // Waste snowfield before the player greets him).
         let claptrap_still_rummaging = self.mode == MapMode::Chapter1Glacial
             && !self.claptrap_greeted_player
@@ -2887,7 +2909,9 @@ impl EarlyCampaignController {
         // remains documented in module/code comments per AGENTS.md rule 7).
         let clean_subtitle = subtitle.strip_prefix("[UNVERIFIED] ").unwrap_or(subtitle);
 
-        let explicit_event = if speaker.eq_ignore_ascii_case("Claptrap") {
+        let explicit_event = if let Some(ev) = explicit_vo_event {
+            Some(ev.to_string())
+        } else if speaker.eq_ignore_ascii_case("Claptrap") {
             let ev = CLAPTRAP_VO_EVENTS[self.claptrap_vo_cursor % CLAPTRAP_VO_EVENTS.len()];
             self.claptrap_vo_cursor = self.claptrap_vo_cursor.wrapping_add(1);
             Some(ev.to_string())
@@ -2934,9 +2958,10 @@ impl EarlyCampaignController {
     // --------------------------------------------------------------------------------------------
 
     fn evaluate_proximity_story_beats(&mut self, player_pos_uu: [f32; 3]) {
-        // Chapter 1: Claptrap starts rummaging in the snow (`StoryAnimRole::Work`), waves and
-        // greets audibly in person when the player approaches within `CLAPTRAP_WAVE_GREET_RANGE_UU`,
-        // and satisfies `"follow_claptrap"` once the player reaches `CLAPTRAP_FOLLOW_PROXIMITY_UU`.
+        // Chapter 1: Claptrap starts digging in the snow (`StoryAnimRole::IntroDig`), switches to
+        // `StoryAnimRole::IntroSpeech` and greets audibly in person when the player approaches
+        // within `CLAPTRAP_WAVE_GREET_RANGE_UU`, and satisfies `"follow_claptrap"` once the player
+        // reaches `CLAPTRAP_FOLLOW_PROXIMITY_UU`.
         if self.mode == MapMode::Chapter1Glacial
             && self.save.mission_status(MISSION_MY_FIRST_GUN) == MissionSaveStatus::Active
             && !self.has_completed_objective(MISSION_MY_FIRST_GUN, "follow_claptrap")
@@ -2955,14 +2980,29 @@ impl EarlyCampaignController {
             } else if !self.claptrap_greeted_player && d2 <= wave_r * wave_r {
                 self.claptrap_greeted_player = true;
                 if let Some(ct) = self.actors.iter_mut().find(|a| a.id == "claptrap") {
-                    ct.wave_timer_sec = 1.8;
-                    ct.talk_timer_sec = 3.5;
+                    ct.wave_timer_sec = 4.5;
+                    ct.talk_timer_sec = 6.5;
+                    ct.anim_time_sec = 0.0;
                 }
-                self.queue_dialog_and_echo(
+                self.pending_world_sfx.push(StoryWorldSfxEvent {
+                    event_name: CLAPTRAP_ECHO_PICKUP_SFX,
+                    position_uu: ct_pos,
+                    gain: 0.75,
+                    max_distance_uu: 1_200.0,
+                });
+                self.queue_dialog_with_event(
                     "Claptrap",
                     "Echo-Claptrap",
-                    "[UNVERIFIED] Claptrap spots the Vault Hunter, waves, and welcomes them to Windshear Waste.",
-                    DialogDelivery { is_echo: false, priority: 94, duration_sec: 3.5 },
+                    "[UNVERIFIED] Claptrap realizes the Vault Hunter is alive, introduces himself, and hands over the ECHO device.",
+                    DialogDelivery { is_echo: false, priority: 94, duration_sec: 4.5 },
+                    Some(VO_EP1_INTRO_ALIVE),
+                );
+                self.queue_dialog_with_event(
+                    "Claptrap",
+                    "Echo-Claptrap",
+                    "[UNVERIFIED] Claptrap finishes his introduction in Windshear Waste.",
+                    DialogDelivery { is_echo: false, priority: 93, duration_sec: 5.0 },
+                    Some(VO_EP1_INTRO_ECHO),
                 );
             }
         }
@@ -3000,11 +3040,12 @@ impl EarlyCampaignController {
         }
         match boss_key {
             BOSS_ID_KNUCKLE_DRAGGER => {
-                self.queue_dialog_and_echo(
+                self.queue_dialog_with_event(
                     "Claptrap",
                     "Echo-Claptrap",
                     "[UNVERIFIED] Claptrap warns that Knuckle Dragger is charging in Windshear Waste.",
-                    DialogDelivery { is_echo: true, priority: 95, duration_sec: 3.2 },
+                    DialogDelivery { is_echo: true, priority: 95, duration_sec: 3.6 },
+                    Some(VO_EP1_KNUCKLE_DRAGGER),
                 );
             }
             BOSS_ID_BOOM_BEWM => {
@@ -3180,13 +3221,17 @@ impl EarlyCampaignController {
                     actor.yaw_rad = yaw_toward_f32(actor.feet_pos_uu, player_pos_uu, actor.yaw_rad);
                 }
                 if is_rummaging_claptrap {
-                    actor.anim_role = StoryAnimRole::Work;
+                    actor.anim_role = StoryAnimRole::IntroDig;
                     emit_rummage_pos = Some(actor.feet_pos_uu);
                 } else {
                     actor.anim_role = if moving {
                         StoryAnimRole::Move
                     } else if actor.wave_timer_sec > 0.0 {
-                        StoryAnimRole::Wave
+                        if self.mode == MapMode::Chapter1Glacial && actor.id == "claptrap" {
+                            StoryAnimRole::IntroSpeech
+                        } else {
+                            StoryAnimRole::Wave
+                        }
                     } else if actor.talk_timer_sec > 0.0 {
                         StoryAnimRole::Talk
                     } else {
@@ -3201,12 +3246,12 @@ impl EarlyCampaignController {
         {
             self.claptrap_rummage_fx_timer_sec = (self.claptrap_rummage_fx_timer_sec - dt).max(0.0);
             if self.claptrap_rummage_fx_timer_sec <= 0.0 {
-                let event_name = if self.claptrap_rummage_fx_toggle {
-                    CLAPTRAP_RUMMAGE_SFX_SHOVEL
-                } else {
-                    CLAPTRAP_RUMMAGE_SFX_PRIMARY
+                let event_name = match self.claptrap_rummage_fx_step {
+                    0 => CLAPTRAP_RUMMAGE_SFX_PRIMARY,
+                    1 => CLAPTRAP_RUMMAGE_SFX_SHOVEL,
+                    _ => CLAPTRAP_RUMMAGE_SFX_SHOVEL_OUT,
                 };
-                self.claptrap_rummage_fx_toggle = !self.claptrap_rummage_fx_toggle;
+                self.claptrap_rummage_fx_step = (self.claptrap_rummage_fx_step + 1) % 3;
                 self.claptrap_rummage_fx_timer_sec = CLAPTRAP_RUMMAGE_FX_INTERVAL_SEC;
                 self.pending_world_sfx.push(StoryWorldSfxEvent {
                     event_name,
@@ -3247,11 +3292,19 @@ impl EarlyCampaignController {
             "MY FIRST GUN",
             Some("Loot starter pistol from cabinet"),
         );
-        self.queue_dialog_and_echo(
+        self.queue_dialog_with_event(
             "Claptrap",
             "Echo-Claptrap",
-            "[UNVERIFIED] Claptrap directs the Vault Hunter to open the pistol cabinet.",
-            DialogDelivery { is_echo: false, priority: 95, duration_sec: 3.5 },
+            "[UNVERIFIED] Claptrap leads the Vault Hunter toward his shelter and points out the pistol cabinet.",
+            DialogDelivery { is_echo: false, priority: 95, duration_sec: 4.0 },
+            Some(VO_EP1_FOLLOW_GO),
+        );
+        self.queue_dialog_with_event(
+            "Angel",
+            "Echo-Angel",
+            "[UNVERIFIED] Angel opens an ECHO link to guide the Vault Hunter across Pandora.",
+            DialogDelivery { is_echo: true, priority: 92, duration_sec: 5.0 },
+            Some(VO_EP1_ANGEL_ECHO),
         );
         self.pending_kismet_signals
             .push(StoryKismetSignal::MissionObjectiveCompleted {
@@ -3337,6 +3390,8 @@ impl EarlyCampaignController {
                 let mut unlocked_door_tags = Vec::new();
 
                 if id.eq_ignore_ascii_case(INTERACTABLE_PISTOL_CABINET) {
+                    let first_gun_pickup = !self.save.has_story_flag(FLAG_GOT_FIRST_GUN)
+                        && !self.save.has_story_flag(FLAG_FIRST_GUN_LOOTED);
                     self.save.mark_story_flag(FLAG_GOT_FIRST_GUN);
                     self.save.mark_story_flag(FLAG_FIRST_GUN_LOOTED);
                     self.save
@@ -3346,16 +3401,32 @@ impl EarlyCampaignController {
                     grant_starter_pistol = true;
                     xp_reward = 50;
                     self.pending_grant_starter_pistol = true;
+                    if let Some(cab_pos) = self
+                        .interactables
+                        .get_by_id(INTERACTABLE_PISTOL_CABINET)
+                        .map(|it| it.position_uu)
+                    {
+                        self.pending_world_sfx.push(StoryWorldSfxEvent {
+                            event_name: WEAPON_LOCKER_OPEN_SFX,
+                            position_uu: cab_pos,
+                            gain: 0.80,
+                            max_distance_uu: 1_200.0,
+                        });
+                    }
+                    if first_gun_pickup {
+                        self.trigger_hud_bootup(HudBootupModule::Weapon);
+                    }
                     self.trigger_mission_fanfare(
                         MissionFanfareKind::ObjectiveComplete,
                         "MY FIRST GUN",
                         Some("Flip the power breaker switch"),
                     );
-                    self.queue_dialog_and_echo(
-                        "Handsome Jack",
-                        "Echo-Jack",
-                        "[UNVERIFIED] Handsome Jack breaks into the ECHO channel to mock the Vault Hunter.",
-                        DialogDelivery { is_echo: true, priority: 88, duration_sec: 3.5 },
+                    self.queue_dialog_with_event(
+                        "Claptrap",
+                        "Echo-Claptrap",
+                        "[UNVERIFIED] Claptrap reacts to the Vault Hunter grabbing the starter pistol from his cabinet.",
+                        DialogDelivery { is_echo: false, priority: 90, duration_sec: 4.0 },
+                        Some(VO_EP1_IGLOO_CABINET),
                     );
                     self.pending_kismet_signals
                         .push(StoryKismetSignal::InteractableActivated {
@@ -3373,6 +3444,18 @@ impl EarlyCampaignController {
                     doors.unlock_by_tag("windshear_exit_gate");
                     let _ = doors.set_open_by_tag("windshear_exit_gate", true);
                     unlocked_door_tags.push("windshear_exit_gate".to_string());
+                    if let Some(eye_pos) = self
+                        .interactables
+                        .get_by_id(INTERACTABLE_CLAPTRAP_EYE)
+                        .map(|it| it.position_uu)
+                    {
+                        self.pending_world_sfx.push(StoryWorldSfxEvent {
+                            event_name: CLAPTRAP_EYE_PICKUP_SFX,
+                            position_uu: eye_pos,
+                            gain: 0.85,
+                            max_distance_uu: 1_200.0,
+                        });
+                    }
                     if let Some(portal_pos) = self.portal_position_for_destination("SouthernShelf_P")
                         && let Some(ct) = self.actors.iter_mut().find(|a| a.id == "claptrap")
                     {
@@ -3385,11 +3468,12 @@ impl EarlyCampaignController {
                         "MY FIRST GUN",
                         Some("Travel to Southern Shelf"),
                     );
-                    self.queue_dialog_and_echo(
+                    self.queue_dialog_with_event(
                         "Claptrap",
                         "Echo-Claptrap",
                         "[UNVERIFIED] Claptrap celebrates getting his eye back and opens the path to Southern Shelf.",
-                        DialogDelivery { is_echo: true, priority: 92, duration_sec: 3.5 },
+                        DialogDelivery { is_echo: true, priority: 92, duration_sec: 4.0 },
+                        Some(VO_EP1_EYE_RECOVERED),
                     );
                     self.pending_kismet_signals
                         .push(StoryKismetSignal::InteractableActivated {
@@ -3461,6 +3545,13 @@ impl EarlyCampaignController {
                             MissionFanfareKind::ObjectiveComplete,
                             "MY FIRST GUN",
                             Some("Defeat Knuckle Dragger"),
+                        );
+                        self.queue_dialog_with_event(
+                            "Claptrap",
+                            "Echo-Claptrap",
+                            "[UNVERIFIED] Claptrap cheers as the breaker opens the gate and Knuckle Dragger attacks.",
+                            DialogDelivery { is_echo: false, priority: 90, duration_sec: 4.0 },
+                            Some(VO_EP1_POWER_SWITCH),
                         );
                         self.pending_kismet_signals
                             .push(StoryKismetSignal::InteractableActivated {
@@ -7237,15 +7328,20 @@ mod tests {
             LevelTravelPortalSet::empty(),
         );
 
-        // Frame 1 at spawn (265.75 uu from Claptrap): Claptrap digs/rummages in the snow (`Work`),
-        // emits explicit Claptrap Wwise VO, and the tracker shows ONLY the current active objective.
+        // Frame 1 at spawn (265.75 uu from Claptrap): Claptrap digs in the snow (`IntroDig`,
+        // `Anim_Glacial_Claptrap.ClaptrapIntro`), emits Episode 1 Claptrap Wwise VO, triggers
+        // full `"health"` HUD bootup, and shows ONLY the single active objective.
         let f1 = ctrl.step(0.016, origin, 0.0, &mut doors);
         let ct1 = f1
             .actors
             .iter()
             .find(|a| a.id == "claptrap")
             .expect("Claptrap actor present");
-        assert_eq!(ct1.anim_role, StoryAnimRole::Work);
+        assert_eq!(ct1.anim_role, StoryAnimRole::IntroDig);
+        assert_eq!(
+            f1.hud_bootup.map(|b| (b.active, b.module)),
+            Some((true, HudBootupModule::Health))
+        );
         let tracker1 = f1.mission_tracker.as_ref().expect("Ch.1 mission tracker");
         assert_eq!(tracker1.mission, "MY FIRST GUN");
         assert_eq!(
@@ -7259,25 +7355,39 @@ mod tests {
         assert!(
             f1.dialog_requests.iter().any(|r| {
                 r.speaker == "Claptrap"
-                    && r.event_name
-                        .as_deref()
-                        .is_some_and(|ev| ev.contains("VOCT_Claptrap"))
+                    && r.event_name.as_deref() == Some(VO_EP1_INTRO_DIG)
             }),
-            "opening Claptrap line must carry an explicit Wwise Claptrap VO event"
+            "opening Claptrap line must carry verified Episode 1 Wwise VO event"
         );
 
-        // Stepping 0.7s while standing at spawn emits a 3D-spatialized snow-rummaging foley SFX.
+        // Stepping while standing at spawn cycles all 3 spatialized snow-rummaging/shovel foley SFX.
         let f_dig = ctrl.step(0.7, origin, 0.0, &mut doors);
         assert!(
             f_dig
                 .world_sfx_events
                 .iter()
                 .any(|e| e.event_name == CLAPTRAP_RUMMAGE_SFX_PRIMARY),
-            "rummaging Claptrap should emit spatialized rummaging foley"
+            "first rummaging burst should emit primary rummaging foley"
+        );
+        let f_dig2 = ctrl.step(CLAPTRAP_RUMMAGE_FX_INTERVAL_SEC + 0.1, origin, 0.0, &mut doors);
+        assert!(
+            f_dig2
+                .world_sfx_events
+                .iter()
+                .any(|e| e.event_name == CLAPTRAP_RUMMAGE_SFX_SHOVEL),
+            "second rummaging burst should emit shovel-in foley"
+        );
+        let f_dig3 = ctrl.step(CLAPTRAP_RUMMAGE_FX_INTERVAL_SEC + 0.1, origin, 0.0, &mut doors);
+        assert!(
+            f_dig3
+                .world_sfx_events
+                .iter()
+                .any(|e| e.event_name == CLAPTRAP_RUMMAGE_SFX_SHOVEL_OUT),
+            "third rummaging burst should emit shovel-out foley"
         );
 
-        // Approaching into wave-greet band (210 uu): Claptrap stops digging, waves (`Wave`), and
-        // greets the player audibly in person (`is_echo == false`).
+        // Approaching into greet band (210 uu): Claptrap switches to `IntroSpeech`
+        // (`Claptrap_Introduction`) and plays verified Episode 1 intro VO audibly in person.
         let wave_pos = [ct1.feet_pos_uu[0] - 210.0, ct1.feet_pos_uu[1], ct1.feet_pos_uu[2]];
         let f_wave = ctrl.step(0.05, wave_pos, 0.0, &mut doors);
         let ct_wave = f_wave
@@ -7285,20 +7395,18 @@ mod tests {
             .iter()
             .find(|a| a.id == "claptrap")
             .expect("Claptrap present");
-        assert_eq!(ct_wave.anim_role, StoryAnimRole::Wave);
+        assert_eq!(ct_wave.anim_role, StoryAnimRole::IntroSpeech);
         assert!(
             f_wave.dialog_requests.iter().any(|r| {
                 r.speaker == "Claptrap"
                     && !r.is_echo
-                    && r.event_name
-                        .as_deref()
-                        .is_some_and(|ev| ev.contains("VOCT_Claptrap"))
+                    && r.event_name.as_deref() == Some(VO_EP1_INTRO_ALIVE)
             }),
-            "approaching Claptrap should trigger an audible in-person Wwise VO greeting"
+            "approaching Claptrap should trigger Episode 1 in-person Wwise VO greeting"
         );
 
-        // Walking close (100 uu): satisfies `follow_claptrap`, Claptrap rolls away (`Move`), and
-        // the mission tracker advances to show ONLY the next active objective ("Loot pistol from cabinet").
+        // Walking close (100 uu): satisfies `follow_claptrap`, Claptrap rolls away (`Move`),
+        // Angel opens her first ECHO call, and the mission tracker advances to ONLY the next objective.
         let close_pos = [ct1.feet_pos_uu[0] - 100.0, ct1.feet_pos_uu[1], ct1.feet_pos_uu[2]];
         let f_follow = ctrl.step(0.1, close_pos, 0.0, &mut doors);
         let ct_move = f_follow
@@ -7307,9 +7415,29 @@ mod tests {
             .find(|a| a.id == "claptrap")
             .expect("Claptrap present");
         assert_eq!(ct_move.anim_role, StoryAnimRole::Move);
+        assert!(
+            f_follow
+                .dialog_requests
+                .iter()
+                .any(|r| r.speaker == "Angel" && r.is_echo && r.event_name.as_deref() == Some(VO_EP1_ANGEL_ECHO)),
+            "following Claptrap should queue Angel's Episode 1 ECHO transmission"
+        );
         let tracker2 = f_follow.mission_tracker.as_ref().expect("tracker after follow");
         assert_eq!(tracker2.lines.len(), 1);
         assert_eq!(tracker2.lines[0].text, "Loot pistol from cabinet");
         assert!(!tracker2.lines[0].complete);
+
+        // Looting the pistol cabinet triggers the native `Weapon` HUD bootup module (`p1.init` `"weapon"`).
+        let cab_pos = ctrl
+            .interactables()
+            .get_by_id(INTERACTABLE_PISTOL_CABINET)
+            .expect("pistol cabinet spawned")
+            .position_uu;
+        let _ = ctrl.interact(cab_pos, [1.0, 0.0, 0.0], &mut doors).expect("loot cabinet");
+        let f_gun = ctrl.step(0.05, cab_pos, 0.0, &mut doors);
+        assert_eq!(
+            f_gun.hud_bootup.map(|b| (b.active, b.module)),
+            Some((true, HudBootupModule::Weapon))
+        );
     }
 }
