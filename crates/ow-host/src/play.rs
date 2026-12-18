@@ -919,6 +919,10 @@ pub struct PlayWorld {
     cabinet_door_slots: Vec<CabinetDoorSlot>,
     /// Last emitted `pistol_cabinet_open_frac` so GPU door updates only emit while moving.
     last_cabinet_open_frac: f32,
+    /// Dynamic glowing Red/Green bulb slots of Chapter 1's `GenericButton` power breaker switch.
+    generic_button_slots: Vec<crate::doors::GenericButtonSlot>,
+    /// Last emitted `GenericButton` green-glow state (`None` before initial Frame 0 emit).
+    last_generic_button_green: Option<bool>,
 }
 
 /// Dynamic door panel of a synthesized `Ep1_WeaponLocker` gun cabinet (`MedicalCabinetDoorL_03` /
@@ -1389,6 +1393,8 @@ impl PlayWorld {
             text_catalog: None,
             cabinet_door_slots: Vec::new(),
             last_cabinet_open_frac: -1.0,
+            generic_button_slots: Vec::new(),
+            last_generic_button_green: None,
         }
     }
 
@@ -1484,6 +1490,17 @@ impl PlayWorld {
     pub fn with_cabinet_door_slots(mut self, slots: Vec<CabinetDoorSlot>) -> Self {
         self.cabinet_door_slots = slots;
         self.last_cabinet_open_frac = -1.0;
+        self
+    }
+
+    /// Attaches synthesized `GenericButton` Red/Green glowing bulb slots so Chapter 1's power
+    /// breaker switch visibly flips from glowing red to glowing green (**UNVERIFIED** host hook).
+    pub fn with_generic_button_slots(
+        mut self,
+        slots: Vec<crate::doors::GenericButtonSlot>,
+    ) -> Self {
+        self.generic_button_slots = slots;
+        self.last_generic_button_green = None;
         self
     }
 
@@ -5304,28 +5321,73 @@ impl PlayWorld {
             if let Some(sw) = sw_pos
                 && sw.iter().all(|v| v.is_finite())
             {
-                let target = [f64::from(sw[0]), f64::from(sw[1]), f64::from(sw[2]) + 42.0];
-                let mut best_stand = None;
+                let target = [f64::from(sw[0]), f64::from(sw[1]), f64::from(sw[2])];
+                let mut best_stand: Option<([f64; 3], f64)> = None;
                 let ray = Shape::Cylinder {
                     radius: 2.0,
                     half_height: 2.0,
                 };
-                for deg in [0.0f64, 45.0, 90.0, 135.0, 180.0, 225.0, 270.0, 315.0] {
-                    let rad = deg.to_radians();
-                    let cand = [
-                        target[0] + cos_f64(rad) * 120.0,
-                        target[1] + sin_f64(rad) * 120.0,
-                        f64::from(sw[2]) + self.standing_params.shape.half_height() - 28.0,
-                    ];
-                    if cand.iter().all(|v| v.is_finite()) {
-                        let tr = self.world.trace(&ray, cand, target);
-                        if !tr.start_solid && tr.fraction >= 0.98 {
-                            best_stand = Some(cand);
-                            break;
+                let body = Shape::Cylinder {
+                    radius: 22.0,
+                    half_height: 34.0,
+                };
+                let floor_z_probe = f64::from(sw[2]) - 18.0;
+                for step_i in 0..24 {
+                    let rad = (f64::from(step_i) * 15.0).to_radians();
+                    let dx = cos_f64(rad);
+                    let dy = sin_f64(rad);
+                    for dist in [105.0f64, 130.0f64, 85.0f64] {
+                        let cand = [
+                            target[0] + dx * dist,
+                            target[1] + dy * dist,
+                            floor_z_probe + self.standing_params.shape.half_height(),
+                        ];
+                        if !cand.iter().all(|v| v.is_finite()) {
+                            continue;
+                        }
+                        let body_tr = self.world.trace(&body, cand, target);
+                        if body_tr.start_solid || body_tr.fraction < 0.70 {
+                            continue;
+                        }
+                        let eye = [
+                            cand[0],
+                            cand[1],
+                            cand[2] - self.standing_params.shape.half_height()
+                                + f64::from(self.mover.base_eye_height()),
+                        ];
+                        // Check center + left/right frustum shoulders so no adjacent wall clips into the view.
+                        let right_x = -dy;
+                        let right_y = dx;
+                        let c_tr = self.world.trace(&ray, eye, target);
+                        let l_eye = [eye[0] - right_x * 34.0, eye[1] - right_y * 34.0, eye[2]];
+                        let r_eye = [eye[0] + right_x * 34.0, eye[1] + right_y * 34.0, eye[2]];
+                        let l_tr = self.world.trace(&ray, l_eye, target);
+                        let r_tr = self.world.trace(&ray, r_eye, target);
+                        let l_side = self.world.trace(&ray, eye, l_eye);
+                        let r_side = self.world.trace(&ray, eye, r_eye);
+                        if !c_tr.start_solid
+                            && c_tr.fraction >= 0.96
+                            && !l_tr.start_solid
+                            && l_tr.fraction >= 0.92
+                            && !r_tr.start_solid
+                            && r_tr.fraction >= 0.92
+                            && !l_side.start_solid
+                            && l_side.fraction >= 0.98
+                            && !r_side.start_solid
+                            && r_side.fraction >= 0.98
+                        {
+                            // Prefer the vantage with the deepest unobstructed clearance behind the camera.
+                            let back = [eye[0] + dx * 90.0, eye[1] + dy * 90.0, eye[2]];
+                            let back_tr = self.world.trace(&ray, eye, back);
+                            let score = back_tr.fraction * 100.0 + body_tr.fraction * 40.0
+                                - (dist - 105.0).abs() * 0.25;
+                            if best_stand.is_none_or(|(_, s)| score > s) {
+                                best_stand = Some((cand, score));
+                            }
                         }
                     }
                 }
-                let stand = best_stand.unwrap_or([
+                let stand = best_stand.map(|(c, _)| c).unwrap_or([
                     target[0] - 115.0,
                     target[1] - 40.0,
                     f64::from(sw[2]) + self.standing_params.shape.half_height() - 28.0,
@@ -6187,6 +6249,10 @@ impl PlayWorld {
             .combatants()
             .iter()
             .any(|c| c.alive && c.hostile)
+            || self
+                .early_campaign
+                .as_ref()
+                .is_some_and(|ec| ec.has_live_hostile_within(self.mover.location, 2_200.0))
         {
             ZoneMusicTrack::Combat
         } else {
@@ -9187,6 +9253,38 @@ impl Simulation for PlayWorld {
                         frame_loot_updates.push(u);
                     }
                 }
+                // Settled walk-over auto-pickup for Cash, Eridium, Ammo, Grenades, and Health vials
+                // (never weapons or equippable gear; UNVERIFIED host radius/settle).
+                let player_feet = [
+                    self.mover.location[0] as f32,
+                    self.mover.location[1] as f32,
+                    (self.mover.location[2] - self.mover.params.shape.half_height()) as f32,
+                ];
+                let player_hp = self.host_health;
+                let player_max_hp = self.host_max_health;
+                let grenade_count = self.grenade_count;
+                let grenade_max = self.grenade_max;
+                let ammo_needs_refill = self
+                    .ammo_reserves
+                    .iter()
+                    .zip(&self.ammo_caps)
+                    .any(|(r, c)| r < c);
+                let auto_collected = self.loot.collect_auto_pickups(
+                    player_feet,
+                    crate::loot::AUTO_PICKUP_RADIUS_UU,
+                    |pickup| match &pickup.kind {
+                        LootPickupKind::Cash { .. } => true,
+                        LootPickupKind::Health { .. } => player_hp + 0.5 < player_max_hp,
+                        LootPickupKind::Ammo { .. } => {
+                            ammo_needs_refill || grenade_count < grenade_max
+                        }
+                        LootPickupKind::Weapon { .. } | LootPickupKind::Gear { .. } => false,
+                    },
+                );
+                for collected in auto_collected {
+                    frame_world_audio_cues.push(collected.audio_cue);
+                    self.apply_collected_pickup(collected, &mut frame_arms_action);
+                }
             }
             if !self.doors.is_empty() {
                 let updates = self.doors.step(
@@ -9266,6 +9364,48 @@ impl Simulation for PlayWorld {
                 } else {
                     0.0
                 };
+                if !self.generic_button_slots.is_empty() {
+                    let is_green = self
+                        .early_campaign
+                        .as_ref()
+                        .is_some_and(|ec| {
+                            ec.save_state()
+                                .has_story_flag(crate::early_campaign::FLAG_GLACIAL_GATE_UNLOCKED)
+                        });
+                    if self.last_generic_button_green != Some(is_green) {
+                        self.last_generic_button_green = Some(is_green);
+                        let hidden_mat = [
+                            [0.0, 0.0, 0.0, 0.0],
+                            [0.0, 0.0, 0.0, 0.0],
+                            [0.0, 0.0, 0.0, 0.0],
+                            [0.0, 0.0, 0.0, 1.0],
+                        ];
+                        for slot in &self.generic_button_slots {
+                            let (red_mat, green_mat) = if is_green {
+                                (hidden_mat, slot.green_rest_affine.to_engine().cols)
+                            } else {
+                                (slot.red_rest_affine.to_engine().cols, hidden_mat)
+                            };
+                            for (key, world_matrix) in
+                                [(slot.red_key, red_mat), (slot.green_key, green_mat)]
+                            {
+                                let upd = DoorTransformUpdate {
+                                    key,
+                                    world_matrix,
+                                    collision_source: None,
+                                    collision_enabled: false,
+                                };
+                                if let Some(prev) =
+                                    frame_door_updates.iter_mut().find(|p| p.key == upd.key)
+                                {
+                                    *prev = upd;
+                                } else {
+                                    frame_door_updates.push(upd);
+                                }
+                            }
+                        }
+                    }
+                }
                 if !self.cabinet_door_slots.is_empty()
                     && (cab_open - self.last_cabinet_open_frac).abs() > 1e-4
                 {
@@ -9342,19 +9482,10 @@ impl Simulation for PlayWorld {
                         Self::DIALOG_SUBTITLE_DURATION_SEC
                     };
                     let dur = base_dur.max(reading_dur);
-                    if self.dialog_subtitle.is_none() {
-                        self.set_dialog_subtitle(&dialog.speaker, trimmed, dur);
-                    } else {
-                        const MAX_QUEUED_SUBTITLES: usize = 8;
-                        while self.dialog_subtitle_queue.len() >= MAX_QUEUED_SUBTITLES {
-                            self.dialog_subtitle_queue.pop_front();
-                        }
-                        self.dialog_subtitle_queue.push_back((
-                            dialog.speaker.clone(),
-                            trimmed.to_string(),
-                            dur,
-                        ));
-                    }
+                    // Preempt active subtitle when a new live story VO line triggers so captions
+                    // stay 1:1 synced with VoiceOverBus instead of stalling on earlier beats.
+                    self.dialog_subtitle_queue.clear();
+                    self.set_dialog_subtitle(&dialog.speaker, trimmed, dur);
                 }
                 story_world_sfx_events = frame_out.world_sfx_events;
                 story_actors.reserve(frame_out.actors.len());
@@ -9937,10 +10068,19 @@ impl Simulation for PlayWorld {
                 ammo_ratio: active_ammo_ratio,
             }
         });
+        let hud_booted = self
+            .early_campaign
+            .as_ref()
+            .map_or(true, |ec| ec.is_hud_booted());
         let hide_viewmodel_for_scope = self.front_end_menu.open
             || self.vehicles.is_driving()
+            || boss_intro_card.is_some()
             || (!modal_active && self.ads_state.should_hide_viewmodel());
-        let hide_hip_crosshair = !modal_active && self.ads_state.should_hide_hip_crosshair();
+        let hide_hip_crosshair = !modal_active
+            && (self.ads_state.should_hide_hip_crosshair()
+                || self.is_unarmed()
+                || boss_intro_card.is_some()
+                || !hud_booted);
         let grenade_counts = Some((self.grenade_count, self.grenade_max));
         if finished
             && self.entered_live_play
@@ -10133,6 +10273,7 @@ impl Simulation for PlayWorld {
             story_dialog_requests,
             story_world_sfx_events,
             player_sprinting: self.sprint_blend > 0.25,
+            hud_booted,
         })
     }
 }

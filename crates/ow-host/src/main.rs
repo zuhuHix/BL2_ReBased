@@ -1972,6 +1972,7 @@ struct PreparedWindowedPlayMap {
     loot_container_meshes_handle: Option<ow_host::loot_meshes::LootContainerMeshLoadHandle>,
     text_catalog: Option<ow_assets::localization::GameTextCatalog>,
     cabinet_door_slots: Vec<ow_host::play::CabinetDoorSlot>,
+    generic_button_slots: Vec<ow_host::doors::GenericButtonSlot>,
     story_portals: ow_host::fast_travel_station::LevelTravelPortalSet,
     cooked_ch1_anchors: Option<ow_host::early_campaign::CookedChapter1Anchors>,
     cooked_ch2_anchors: Option<ow_host::early_campaign::CookedChapter2Anchors>,
@@ -3554,6 +3555,11 @@ fn prepare_windowed_play_map(
     } else {
         Vec::new()
     };
+    let generic_button_slots = if is_glacial_ch1_map {
+        ow_host::doors::extract_generic_button_slots(&scene)
+    } else {
+        Vec::new()
+    };
     // Kick off Phase 2 on Worker 1 (loot & vendors + WD2 containers + localization) concurrently with world + rendering prep!
     if let Some(tx) = startup_workers.phase2_tx.take() {
         let _ = tx.send(ParallelVendorPhase2Req {
@@ -4556,6 +4562,7 @@ fn prepare_windowed_play_map(
         loot_container_meshes_handle,
         text_catalog,
         cabinet_door_slots,
+        generic_button_slots,
         story_portals,
         cooked_ch1_anchors,
         cooked_ch2_anchors,
@@ -4639,6 +4646,7 @@ fn assemble_windowed_play_session(
         loot_container_meshes_handle,
         text_catalog,
         cabinet_door_slots,
+        generic_button_slots,
         story_portals,
         cooked_ch1_anchors,
         cooked_ch2_anchors,
@@ -5229,6 +5237,9 @@ fn assemble_windowed_play_session(
     }
     if !cabinet_door_slots.is_empty() {
         sim = sim.with_cabinet_door_slots(cabinet_door_slots);
+    }
+    if !generic_button_slots.is_empty() {
+        sim = sim.with_generic_button_slots(generic_button_slots);
     }
     if starter_pistol_slot.is_some() {
         sim = sim.with_starter_pistol_slot(starter_pistol_slot);

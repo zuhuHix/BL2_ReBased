@@ -34,6 +34,10 @@ fn hud_minimap_state_from_overlay(mm: &MinimapOverlayState) -> HudMinimapState {
             }
             let kind = match blip.kind {
                 MinimapBlipKind::MissionObjective => HudMinimapIconKind::Objective,
+                MinimapBlipKind::Enemy => HudMinimapIconKind::Enemy,
+                MinimapBlipKind::FriendlyNpc | MinimapBlipKind::TurretOrCompanion => {
+                    HudMinimapIconKind::Ally
+                }
                 _ => return None,
             };
             Some(HudMinimapIcon { kind, x, y })
@@ -476,6 +480,8 @@ pub struct PlayDrawer {
     pub(super) mission_fanfare: Option<crate::hud_movie::MissionFanfareHudState>,
     /// Native `p1.init` HUD bootup state from `Snapshot::hud_bootup`.
     pub(super) hud_bootup: Option<crate::hud_movie::HudBootupHudState>,
+    /// True once the ECHO HUD has booted (`Snapshot::hud_booted`).
+    pub(super) hud_booted: bool,
     /// Active post-respawn `Reconstruction` cost notice fallback timer when native HUD is absent (Wave 2).
     pub(super) active_respawn_notice: Option<(RespawnCostNotice, f32)>,
     /// Extracted `Startup.upk` Badass Rank / Challenges view cached for `WindowedUiLayer` sync (Wave 2).
@@ -657,6 +663,7 @@ impl PlayDrawer {
             echo_caller: None,
             mission_fanfare: None,
             hud_bootup: None,
+            hud_booted: true,
             active_respawn_notice: None,
             extracted_badass_rank_view: None,
             floating_damage: Vec::new(),
@@ -824,6 +831,7 @@ impl PlayDrawer {
         self.lighting = next_lighting;
         if let Some(renderer) = self.renderer.as_mut() {
             renderer.set_lighting(next_lighting);
+            renderer.set_sky_time_of_day(sample.sky_time_of_day);
         }
         true
     }
@@ -1519,13 +1527,14 @@ impl PlayDrawer {
             }
         }
         if let Some(updated_slots) = self.pending_loadout_sync.take() {
+            let scene_fmt = renderer.scene_color_format();
             if self.weapons.is_none() && !updated_slots.is_empty() {
                 self.weapons = Some(LoadoutVisuals::new(Vec::new()));
             }
-            if let (Some(weapons), Some(builder), Some(format)) =
-                (&mut self.weapons, &mut self.weapon_builder, self.format)
+            if let (Some(weapons), Some(builder)) =
+                (&mut self.weapons, &mut self.weapon_builder)
             {
-                weapons.sync_slots(&updated_slots, device, queue, format, &mut **builder);
+                weapons.sync_slots(&updated_slots, device, queue, scene_fmt, &mut **builder);
                 if weapons.slot_count() == 0 {
                     if let Some(arms) = &mut self.arms {
                         arms.set_unarmed(true);
@@ -1612,6 +1621,8 @@ impl PlayDrawer {
                     st.weapon_out = false;
                 }
                 let boss_card_active = self.boss_intro_card.is_some();
+                st.hud_booted = self.hud_booted;
+                st.boss_intro_card = self.boss_intro_card.clone();
                 st.world_discovery = (!boss_card_active).then(|| self.world_discovery.clone()).flatten();
                 st.echo_caller = (!boss_card_active).then(|| self.echo_caller.clone()).flatten();
                 st.mission_fanfare = (!boss_card_active).then(|| self.mission_fanfare.clone()).flatten();
@@ -1707,6 +1718,7 @@ impl PlayDrawer {
             self.inv_presentation.backdrop_for_tab(None, true)
         };
         let hide_viewmodel = self.hide_viewmodel_for_scope
+            || self.boss_intro_card.is_some()
             || front_end_menu.is_some()
             || inventory_ui.is_some()
             || vendor_ui.is_some()
@@ -2094,7 +2106,9 @@ impl PlayDrawer {
                     subtitle_top_y,
                 );
             }
-            if let Some(ref card) = self.boss_intro_card {
+            if !bl2_hud_ready
+                && let Some(ref card) = self.boss_intro_card
+            {
                 wd3.push_boss_intro_card(size, card);
             }
             r.extend(wd3.into_rects());
@@ -2604,7 +2618,79 @@ pub(super) fn draw_world(
         let podium_ref: &RerezMayaRenderer = podium_maya;
         let story_actors_ref: &crate::story_actors::StoryActorLayer = story_actors;
         let loot_containers_ref: &crate::loot_meshes::LootContainerMeshLayer = loot_container_meshes;
-        renderer.encode_with_backdrop(
+        let mut vm_err: Option<String> = None;
+        let encode_vm = |enc: &mut wgpu::CommandEncoder, hdr_target: &wgpu::TextureView| {
+            if hide_viewmodel {
+                return;
+            }
+            let weapon_family = weapons
+                .as_ref()
+                .map(LoadoutVisuals::active_family)
+                .unwrap_or(WeaponFamily::Pistol);
+            if let Some(arms) = arms.as_mut() {
+                let pose = combat_viewmodel_pose.sanitized();
+                let locked_arms_feel = if pose.is_neutral() {
+                    feel_offset
+                } else {
+                    let (dpos, drot) = crate::viewmodel::ads_rig_camera_offset(weapon_family, pose);
+                    let ads_damp = (1.0 - 0.8 * pose.ads_blend).clamp(0.2, 1.0);
+                    let clean = |v: f32| if v.is_finite() { v } else { 0.0 };
+                    (
+                        [
+                            clean(feel_offset.0[0]) * ads_damp + dpos[0],
+                            clean(feel_offset.0[1]) * ads_damp + dpos[1],
+                            clean(feel_offset.0[2]) * ads_damp + dpos[2],
+                        ],
+                        [
+                            clean(feel_offset.1[0]) * ads_damp + drot[0],
+                            clean(feel_offset.1[1]) * ads_damp + drot[1],
+                            clean(feel_offset.1[2]) * ads_damp + drot[2],
+                        ],
+                    )
+                };
+                arms.set_feel_offset(locked_arms_feel);
+                if let Err(err) = arms.encode(device, queue, enc, hdr_target, size, lighting) {
+                    vm_err = Some(err);
+                    return;
+                }
+            }
+            let arms_unarmed = arms
+                .as_ref()
+                .is_some_and(crate::anim::arms::ArmsLayer::is_unarmed);
+            if !arms_unarmed
+                && let Some(weapons) = weapons.as_mut()
+                && weapons.slot_count() > 0
+            {
+                let bone = arms.as_ref().and_then(crate::anim::arms::ArmsLayer::weapon_attachment);
+                let native_arms = arms.as_ref().is_some_and(crate::anim::arms::ArmsLayer::has_native_clips);
+                if bone.is_none() {
+                    weapons.set_combat_pose(
+                        combat_viewmodel_pose.ads_blend,
+                        combat_viewmodel_pose.melee_t,
+                        combat_viewmodel_pose.grenade_t,
+                    );
+                } else {
+                    weapons.set_combat_pose(0.0, 0.0, 0.0);
+                }
+                let depth = arms.as_ref().and_then(crate::anim::arms::ArmsLayer::depth_texture_view);
+                if let Err(err) = weapons.encode_with_arms_mode(
+                    device,
+                    queue,
+                    enc,
+                    hdr_target,
+                    size,
+                    view,
+                    lighting,
+                    bone.as_ref(),
+                    native_arms,
+                    depth,
+                    feel_offset,
+                ) {
+                    vm_err = Some(err);
+                }
+            }
+        };
+        renderer.encode_with_backdrop_and_viewmodel(
             device,
             queue,
             encoder,
@@ -2633,9 +2719,85 @@ pub(super) fn draw_world(
                     vfx.draw(pass);
                 }
             },
+            encode_vm,
         );
+        if let Some(err) = vm_err {
+            return Err(err);
+        }
     } else {
-        renderer.encode_with_backdrop(
+        let mut vm_err: Option<String> = None;
+        let encode_vm = |enc: &mut wgpu::CommandEncoder, hdr_target: &wgpu::TextureView| {
+            if hide_viewmodel {
+                return;
+            }
+            let weapon_family = weapons
+                .as_ref()
+                .map(LoadoutVisuals::active_family)
+                .unwrap_or(WeaponFamily::Pistol);
+            if let Some(arms) = arms.as_mut() {
+                let pose = combat_viewmodel_pose.sanitized();
+                let locked_arms_feel = if pose.is_neutral() {
+                    feel_offset
+                } else {
+                    let (dpos, drot) = crate::viewmodel::ads_rig_camera_offset(weapon_family, pose);
+                    let ads_damp = (1.0 - 0.8 * pose.ads_blend).clamp(0.2, 1.0);
+                    let clean = |v: f32| if v.is_finite() { v } else { 0.0 };
+                    (
+                        [
+                            clean(feel_offset.0[0]) * ads_damp + dpos[0],
+                            clean(feel_offset.0[1]) * ads_damp + dpos[1],
+                            clean(feel_offset.0[2]) * ads_damp + dpos[2],
+                        ],
+                        [
+                            clean(feel_offset.1[0]) * ads_damp + drot[0],
+                            clean(feel_offset.1[1]) * ads_damp + drot[1],
+                            clean(feel_offset.1[2]) * ads_damp + drot[2],
+                        ],
+                    )
+                };
+                arms.set_feel_offset(locked_arms_feel);
+                if let Err(err) = arms.encode(device, queue, enc, hdr_target, size, lighting) {
+                    vm_err = Some(err);
+                    return;
+                }
+            }
+            let arms_unarmed = arms
+                .as_ref()
+                .is_some_and(crate::anim::arms::ArmsLayer::is_unarmed);
+            if !arms_unarmed
+                && let Some(weapons) = weapons.as_mut()
+                && weapons.slot_count() > 0
+            {
+                let bone = arms.as_ref().and_then(crate::anim::arms::ArmsLayer::weapon_attachment);
+                let native_arms = arms.as_ref().is_some_and(crate::anim::arms::ArmsLayer::has_native_clips);
+                if bone.is_none() {
+                    weapons.set_combat_pose(
+                        combat_viewmodel_pose.ads_blend,
+                        combat_viewmodel_pose.melee_t,
+                        combat_viewmodel_pose.grenade_t,
+                    );
+                } else {
+                    weapons.set_combat_pose(0.0, 0.0, 0.0);
+                }
+                let depth = arms.as_ref().and_then(crate::anim::arms::ArmsLayer::depth_texture_view);
+                if let Err(err) = weapons.encode_with_arms_mode(
+                    device,
+                    queue,
+                    enc,
+                    hdr_target,
+                    size,
+                    view,
+                    lighting,
+                    bone.as_ref(),
+                    native_arms,
+                    depth,
+                    feel_offset,
+                ) {
+                    vm_err = Some(err);
+                }
+            }
+        };
+        renderer.encode_with_backdrop_and_viewmodel(
             device,
             queue,
             encoder,
@@ -2645,78 +2807,10 @@ pub(super) fn draw_world(
             view.eye,
             backdrop,
             &mut |_| {},
+            encode_vm,
         );
-    }
-    if !hide_viewmodel {
-        let weapon_family = weapons
-            .as_ref()
-            .map(LoadoutVisuals::active_family)
-            .unwrap_or(WeaponFamily::Pistol);
-        if let Some(arms) = arms.as_mut() {
-            // WE-INT Locked-Rig ADS / Melee / Grenade: compose `ads_rig_camera_offset` into
-            // `ArmsLayer`'s camera-space root offset BEFORE skinning and BEFORE extracting
-            // `R_Weapon_Bone`, while keeping `LoadoutVisuals::combat_pose` neutral whenever an
-            // arms rig drives `R_Weapon_Bone` so Maya's hands AND weapon move rigidly as ONE
-            // locked unit with zero hand detachment.
-            let pose = combat_viewmodel_pose.sanitized();
-            let locked_arms_feel = if pose.is_neutral() {
-                feel_offset
-            } else {
-                let (dpos, drot) = crate::viewmodel::ads_rig_camera_offset(weapon_family, pose);
-                let ads_damp = (1.0 - 0.8 * pose.ads_blend).clamp(0.2, 1.0);
-                let clean = |v: f32| if v.is_finite() { v } else { 0.0 };
-                (
-                    [
-                        clean(feel_offset.0[0]) * ads_damp + dpos[0],
-                        clean(feel_offset.0[1]) * ads_damp + dpos[1],
-                        clean(feel_offset.0[2]) * ads_damp + dpos[2],
-                    ],
-                    [
-                        clean(feel_offset.1[0]) * ads_damp + drot[0],
-                        clean(feel_offset.1[1]) * ads_damp + drot[1],
-                        clean(feel_offset.1[2]) * ads_damp + drot[2],
-                    ],
-                )
-            };
-            arms.set_feel_offset(locked_arms_feel);
-            arms.encode(device, queue, encoder, target, size, lighting)?;
-        }
-        let arms_unarmed = arms
-            .as_ref()
-            .is_some_and(crate::anim::arms::ArmsLayer::is_unarmed);
-        if !arms_unarmed
-            && let Some(weapons) = weapons.as_mut()
-            && weapons.slot_count() > 0
-        {
-            let bone = arms.as_ref().and_then(crate::anim::arms::ArmsLayer::weapon_attachment);
-            let native_arms = arms.as_ref().is_some_and(crate::anim::arms::ArmsLayer::has_native_clips);
-            // Apply `combat_pose` directly on `LoadoutVisuals` ONLY when no arms rig drives
-            // `R_Weapon_Bone` (`bone.is_none()`). When arms are present (native `.upk` or
-            // procedural IK), `ArmsLayer` has already moved the entire arms+weapon rig rigidly
-            // together, so `weapons` stays neutral (`0.0, 0.0, 0.0`) with zero detached hands.
-            if bone.is_none() {
-                weapons.set_combat_pose(
-                    combat_viewmodel_pose.ads_blend,
-                    combat_viewmodel_pose.melee_t,
-                    combat_viewmodel_pose.grenade_t,
-                );
-            } else {
-                weapons.set_combat_pose(0.0, 0.0, 0.0);
-            }
-            let depth = arms.as_ref().and_then(crate::anim::arms::ArmsLayer::depth_texture_view);
-            weapons.encode_with_arms_mode(
-                device,
-                queue,
-                encoder,
-                target,
-                size,
-                view,
-                lighting,
-                bone.as_ref(),
-                native_arms,
-                depth,
-                feel_offset,
-            )?;
+        if let Some(err) = vm_err {
+            return Err(err);
         }
     }
     Ok(())
@@ -2815,10 +2909,10 @@ impl Drawer for PlayDrawer {
         // SceneLighting/pillar/FT buffers) immediately before the first gameplay frame!
         drop(textures);
         if let Some(arms) = &mut self.arms {
-            arms.attach_with_queue(device, queue, format)?;
+            arms.attach_with_queue(device, queue, scene_fmt)?;
         }
         if let Some(weapons) = &mut self.weapons {
-            weapons.attach(device, queue, format)?;
+            weapons.attach(device, queue, scene_fmt)?;
         }
         if let Ok(vfx) = VfxRenderer::new(device, scene_fmt) {
             self.vfx_renderer = Some(vfx);
@@ -3143,8 +3237,13 @@ impl Drawer for PlayDrawer {
                 .as_ref()
                 .map(|sub| sub.speaker.trim().to_string())
                 .filter(|s| !s.is_empty());
+            // Suppress generic NPC fallback bark whenever a real Wwise story VO line is queued or
+            // currently playing so Claptrap never speaks two overlapping lines simultaneously.
+            let story_vo_busy = !snapshot.story_dialog_requests.is_empty()
+                || audio.engine().active_dialog().is_some();
             if current_speaker != self.last_npc_subtitle_speaker {
-                if let Some(ref speaker) = current_speaker
+                if !story_vo_busy
+                    && let Some(ref speaker) = current_speaker
                     && let Some(voice_cue) = npc_voice_cue_for_speaker(speaker)
                 {
                     let _ = audio.try_play_npc_voice(voice_cue, now_s, listener_pos);
@@ -3385,11 +3484,13 @@ impl Drawer for PlayDrawer {
         self.echo_caller = snapshot.echo_caller.clone();
         self.mission_fanfare = snapshot.mission_fanfare.clone();
         self.hud_bootup = snapshot.hud_bootup;
+        self.hud_booted = snapshot.hud_booted;
         if let Some(ui) = self.ui.as_mut() {
             ui.set_hud_skill_class_overlay(self.hud_skill_class.clone());
             ui.set_hud_ground_loot_card(snapshot.ground_loot_card.clone());
             ui.set_front_end_open(self.front_end_menu.is_some());
             ui.set_hide_hip_crosshair(self.hide_hip_crosshair);
+            ui.set_boss_intro_active(self.boss_intro_card.is_some());
         }
         if let Some(bridge) = self.action_bridge.as_ref() {
             if let Some(hunter) = bridge.take_selected_vault_hunter()
@@ -3579,13 +3680,14 @@ impl Drawer for PlayDrawer {
             }
         }
         if let Some(updated_slots) = self.pending_loadout_sync.take() {
+            let scene_fmt = renderer.scene_color_format();
             if self.weapons.is_none() && !updated_slots.is_empty() {
                 self.weapons = Some(LoadoutVisuals::new(Vec::new()));
             }
-            if let (Some(weapons), Some(builder), Some(format)) =
-                (&mut self.weapons, &mut self.weapon_builder, self.format)
+            if let (Some(weapons), Some(builder)) =
+                (&mut self.weapons, &mut self.weapon_builder)
             {
-                weapons.sync_slots(&updated_slots, device, queue, format, &mut **builder);
+                weapons.sync_slots(&updated_slots, device, queue, scene_fmt, &mut **builder);
                 if weapons.slot_count() == 0 {
                     if let Some(arms) = &mut self.arms {
                         arms.set_unarmed(true);
@@ -3669,6 +3771,7 @@ impl Drawer for PlayDrawer {
             self.inv_presentation.backdrop_for_tab(None, wants_inv_3d)
         };
         let hide_viewmodel = self.hide_viewmodel_for_scope
+            || self.boss_intro_card.is_some()
             || self.front_end_menu.is_some()
             || self.inventory_ui.is_some()
             || self.vendor_ui.is_some()
@@ -3896,6 +3999,8 @@ impl Drawer for PlayDrawer {
                         st.weapon_out = false;
                     }
                     let boss_card_active = self.boss_intro_card.is_some();
+                    st.hud_booted = self.hud_booted;
+                    st.boss_intro_card = self.boss_intro_card.clone();
                     st.world_discovery = (!boss_card_active).then(|| self.world_discovery.clone()).flatten();
                     st.echo_caller = (!boss_card_active).then(|| self.echo_caller.clone()).flatten();
                     st.mission_fanfare = (!boss_card_active).then(|| self.mission_fanfare.clone()).flatten();
@@ -4136,7 +4241,9 @@ impl Drawer for PlayDrawer {
                             subtitle_top_y,
                         );
                     }
-                    if let Some(ref card) = self.boss_intro_card {
+                    if !bl2_hud_ready
+                        && let Some(ref card) = self.boss_intro_card
+                    {
                         wd3.push_boss_intro_card(size, card);
                     }
                     r.extend(wd3.into_rects());

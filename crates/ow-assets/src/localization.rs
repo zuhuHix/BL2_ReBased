@@ -850,8 +850,21 @@ impl GameTextCatalog {
     /// map-local prompts/discovery areas/items (`map_pkg_paths`) from the installed game.
     pub fn load_for_map(cooked_dir: &Path, map_pkg_paths: &[PathBuf]) -> Self {
         let subtitles = SubtitleCatalog::load_from_game(cooked_dir);
-        let missions = MissionTextCatalog::load_from_cooked(cooked_dir);
-        let mut opened: Vec<Package> = Vec::with_capacity(map_pkg_paths.len());
+        let startup_pkg = install::resolve(cooked_dir, "Startup.upk")
+            .ok()
+            .flatten()
+            .and_then(|p| open_package_file(&p));
+        let missions = startup_pkg
+            .as_ref()
+            .map(MissionTextCatalog::extract_from_package)
+            .unwrap_or_else(|| MissionTextCatalog::load_from_cooked(cooked_dir));
+        let mut opened: Vec<Package> = Vec::with_capacity(map_pkg_paths.len() + 1);
+        // Ingest `Startup.upk` first so shared `GD_InteractionIcons.Default.*` prompts
+        // (`Icon_DefaultUse`, `Icon_DefaultPickUp`, `Icon_DefaultTalk`) resolve verbatim before
+        // map-local packages optionally override them.
+        if let Some(startup) = startup_pkg {
+            opened.push(startup);
+        }
         for path in map_pkg_paths {
             if let Some(pkg) = open_package_file(path) {
                 opened.push(pkg);

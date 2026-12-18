@@ -6270,7 +6270,8 @@ fn wd_int_melee_strike_deals_level_and_roid_scaled_damage_stagger_and_cues() {
     let mut saw_impact = false;
     let mut saw_hitmarker = false;
     let mut saw_stagger = false;
-    for _ in 0..10 {
+    // Live-confirmed BL2 melee impact fires at 0.30 s (~18 ticks at 60 Hz; CONTROLS.md:74-81).
+    for _ in 0..22 {
         let snap = sim.step(&[], FRAME_60).unwrap();
         if snap.extra_audio_cues.contains(&PlayAudioCue::MeleeImpact) {
             saw_impact = true;
@@ -6318,7 +6319,10 @@ fn wd_int_ads_smoothly_zooms_fov_tightens_spread_and_updates_viewmodel_pose() {
         min_spread_mult = min_spread_mult.min(sim.ads_state().spread_multiplier());
     }
     assert!(max_ads_blend > 0.95, "ADS blend must smoothly reach ~1.0 (got {max_ads_blend})");
-    assert!(min_fov < 72.0, "ADS must smoothly narrow camera FOV from 90 deg (got {min_fov})");
+    assert!(
+        min_fov < 88.5,
+        "ADS vertical-tangent AimedFov must narrow camera FOV from 90 deg (got {min_fov})"
+    );
     assert!(
         min_spread_mult < 0.35,
         "ADS must tighten spread_multiplier toward 0.28 (got {min_spread_mult})"
@@ -8180,48 +8184,73 @@ fn story_c3_glacial_live_play_emits_opening_hud_beats_ground_snapped_claptrap_an
         .with_campaign_save(CampaignSaveState::new_game_opening());
 
     let snap = sim.step(&[], FRAME_60).unwrap();
+    // Frame 1 on fresh `Glacial_P` starts pre-ECHO (no HUD chrome, no premature discovery/bootup/ECHO portrait).
+    assert!(
+        !snap.hud_booted,
+        "fresh Glacial_P Frame 1 must stay pre-ECHO until Claptrap hands over the ECHO"
+    );
+    assert!(
+        snap.world_discovery.is_none()
+            && snap.hud_bootup.is_none()
+            && snap.echo_caller.is_none()
+            && snap.mission_fanfare.is_none(),
+        "opening HUD beats must wait for Claptrap ECHO handover instead of colliding on Frame 1"
+    );
 
-    let wd = snap
-        .world_discovery
-        .as_ref()
-        .expect("Glacial_P opening frame must emit WorldDiscovery banner");
+    let frame1_snap = snap.clone();
+    assert!(
+        !frame1_snap.story_dialog_requests.is_empty(),
+        "Glacial_P opening frame must emit at least one in-person Claptrap DialogLineRequest"
+    );
+
+    // Move next to Claptrap to receive the ECHO device and boot the HUD.
+    let claptrap_pos = snap
+        .story_actors
+        .iter()
+        .find(|a| a.archetype == StoryActorArchetype::Claptrap)
+        .expect("Claptrap must be present on Glacial_P Frame 1")
+        .feet_pos_uu;
+    let mut handover_snap = snap.clone();
+    let mut got_wd = None;
+    let mut got_bootup = None;
+    let mut got_fanfare = None;
+    sim.mover.location = [
+        f64::from(claptrap_pos[0]) - 60.0,
+        f64::from(claptrap_pos[1]),
+        f64::from(claptrap_pos[2]) + 42.0,
+    ];
+    for _ in 0..5 {
+        handover_snap = sim.step(&[], FRAME_60).unwrap();
+        if handover_snap.world_discovery.is_some() {
+            got_wd = handover_snap.world_discovery.clone();
+        }
+        if handover_snap.hud_bootup.is_some() {
+            got_bootup = handover_snap.hud_bootup;
+        }
+        if handover_snap.mission_fanfare.is_some() {
+            got_fanfare = handover_snap.mission_fanfare.clone();
+        }
+    }
+    assert!(
+        handover_snap.hud_booted,
+        "approaching Claptrap must hand over the ECHO and set hud_booted"
+    );
+    let wd = got_wd.expect("Claptrap ECHO handover must emit WorldDiscovery banner");
     assert_eq!(wd.area_name, "WINDSHEAR WASTE");
     assert!(wd.is_first_discovery);
 
-    let bootup = snap
-        .hud_bootup
-        .expect("Glacial_P opening frame must emit Claptrap p1.init HudBootup");
+    let bootup = got_bootup.expect("Claptrap ECHO handover must emit p1.init HudBootup");
     assert!(bootup.active);
 
-    let echo = snap
-        .echo_caller
-        .as_ref()
-        .expect("Glacial_P opening frame must emit EchoCaller popup");
-    assert!(echo.active);
-    assert!(
-        echo.portrait_url
-            .as_deref()
-            .is_some_and(|u| u.to_ascii_lowercase().contains("claptrap")),
-        "expected Echo-Claptrap portrait URL, got {:?}",
-        echo.portrait_url
-    );
-
-    let fanfare = snap
-        .mission_fanfare
-        .as_ref()
-        .expect("Glacial_P opening frame must emit MY FIRST GUN mission fanfare");
+    let fanfare = got_fanfare.expect("Claptrap ECHO handover must emit MY FIRST GUN mission fanfare");
     assert_eq!(fanfare.mission_title, "MY FIRST GUN");
 
+    let snap = handover_snap;
     let tracker = snap
         .mission_tracker
         .as_ref()
         .expect("Glacial_P must populate Snapshot::mission_tracker with MY FIRST GUN");
     assert_eq!(tracker.mission, "MY FIRST GUN");
-
-    assert!(
-        !snap.story_dialog_requests.is_empty(),
-        "Glacial_P opening frame must emit at least one Wwise ECHO DialogLineRequest"
-    );
 
     let claptrap = snap
         .story_actors

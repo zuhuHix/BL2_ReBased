@@ -3529,6 +3529,22 @@ impl EarlyCampaignController {
         self.mode != MapMode::Chapter1Glacial || self.save.has_story_flag(FLAG_HUD_BOOTED)
     }
 
+    /// Returns `true` when any visible, alive, hostile story actor is within `max_dist_uu` of `pos_uu`.
+    pub fn has_live_hostile_within(&self, pos_uu: [f64; 3], max_dist_uu: f64) -> bool {
+        let max_sq = max_dist_uu * max_dist_uu;
+        self.actors.iter().any(|a| {
+            a.visible
+                && a.hostile
+                && a.alive
+                && a.health > 0.0
+                && {
+                    let dx = f64::from(a.feet_pos_uu[0]) - pos_uu[0];
+                    let dy = f64::from(a.feet_pos_uu[1]) - pos_uu[1];
+                    dx * dx + dy * dy <= max_sq
+                }
+        })
+    }
+
     // --------------------------------------------------------------------------------------------
     // Internal: Map Entry & Timed HUD Management
     // --------------------------------------------------------------------------------------------
@@ -4186,7 +4202,10 @@ impl EarlyCampaignController {
         if !self.save.record_boss_intro_shown(boss_key) {
             return;
         }
-        if let Some(spec) = early_game_boss_intro_spec(boss_key) {
+        if let Some(mut spec) = early_game_boss_intro_spec(boss_key) {
+            if let Some(localized_name) = self.text_catalog.boss_display_name(boss_key) {
+                spec.title = localized_name.to_string();
+            }
             self.boss_intro.trigger(spec);
             self.prev_boss_progress = 0.0;
             self.active_boss_intro_key = Some(boss_key);
