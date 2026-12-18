@@ -912,17 +912,17 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     }
 
     // UNVERIFIED foreground adaptation for twilight story actors. Preserve actor albedo chroma
-    // and luminance (~0.95x energy) without monochrome blue overwrite: only clamp excess blue
-    // above `max(r, g) * 1.40` (preventing neon cobalt on cool hides and rims without touching
+    // and luminance (~0.93x energy) without monochrome blue overwrite: only clamp excess blue
+    // above `max(r, g) * 1.20` (preventing neon cobalt/violet on cool hides without touching
     // warm yellow/amber channels like Claptrap paint or Knuckle Dragger Zone B).
     var reflected = (base_rgb * eff_light + spec_rgb) * ground_ao + rim_rgb;
     if (twilight > 0.0) {
         var adapted = reflected;
         let rg_max = max(adapted.r, adapted.g);
-        let b_excess = max(adapted.b - rg_max * 1.40, 0.0);
+        let b_excess = max(adapted.b - rg_max * 1.20, 0.0);
         if (b_excess > 0.0) {
             adapted.b = adapted.b - b_excess;
-            adapted.g = adapted.g + b_excess * 0.14;
+            adapted.g = adapted.g + b_excess * 0.34;
         }
         reflected = mix(reflected, adapted * 0.93, twilight);
     }
@@ -939,12 +939,18 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     if (has_eye && (fog_max > 0.0 || fog2_max > 0.0) && eye_dist > 140.0) {
         let fog = eval_combined_height_fog(globals.camera_pos.z, in.world_pos.z, eye_dist, -v_dir);
         if (fog.factor > 0.0) {
-            // The horizon's HDR blue boost otherwise dominates even dark nearby paint.
-            // Keep optical depth and return to the shared haze as the subject recedes.
-            let near_weight = twilight * (1.0 - smoothstep(0.10, 0.45, fog.factor));
-            let blue_excess = max(fog.color.b - max(fog.color.r, fog.color.g), 0.0);
-            let mist = fog.color + blue_excess * vec3<f32>(0.15, 0.16, -0.68);
-            out_rgb = mix(out_rgb, mix(fog.color, mist, near_weight), fog.factor);
+            // `globals.fog_color` carries un-exposed HDR horizon mist boosted for distant snow
+            // cliffs. For twilight story actors across foreground/midground combat distances,
+            // scale mist by `globals.params.x` (exposure) and remove the excess horizon blue lift
+            // without inflating R/G linear luminance before `Tonemapper_Customizable`'s pow(c, 1/2.2)
+            // toe, then return smoothly to the shared horizon haze as actors recede (UNVERIFIED).
+            let near_weight = twilight * (1.0 - smoothstep(0.35, 0.80, fog.factor));
+            let exposed_fog = fog.color * clamp(globals.params.x, 0.15, 1.0);
+            let blue_excess = max(exposed_fog.b - max(exposed_fog.r, exposed_fog.g), 0.0);
+            let mist = exposed_fog + blue_excess * vec3<f32>(0.042, 0.020, -0.77);
+            let fog_rgb = mix(fog.color, mist, near_weight);
+            let story_factor = fog.factor * mix(1.0, 0.43, near_weight);
+            out_rgb = mix(out_rgb, fog_rgb, story_factor);
         }
     }
     return vec4<f32>(out_rgb, 1.0);
@@ -4051,6 +4057,179 @@ pub(crate) mod sky_balance_tests {
         assert!(
             white_y >= 88.0,
             "Bullymong snow-white fur must remain bright under Glacial twilight, got {white_fur:?} (Y={white_y})"
+        );
+        assert!(errors.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter or the software fallback"]
+    fn distant_story_actor_height_fog_stays_rich_and_preserves_claptrap_and_amber_gpu() {
+        use crate::story_actors::{
+            STORY_ACTOR_INK_STRENGTH, STORY_ACTOR_RIM_STRENGTH, STORY_ACTOR_SPECULAR_INTENSITY,
+            STORY_ACTOR_SPECULAR_POWER, rgba_to_gpu_texture,
+        };
+
+        let (device, queue, errors) = super::tests::headless().expect("headless GPU");
+        let mesh = paint_quad();
+        let make_solid = |label: &str, px: [u8; 4]| -> GpuTexture {
+            let rgba: Vec<u8> = std::iter::repeat_n(px, 4 * 4).flatten().collect();
+            rgba_to_gpu_texture(label, 4, 4, &rgba, 16).expect("solid GpuTexture")
+        };
+        let make_horiz_masks = |left_px: [u8; 4], right_px: [u8; 4]| -> GpuTexture {
+            let mut rgba = Vec::with_capacity(8 * 4 * 4);
+            for _y in 0..4 {
+                for x in 0..8 {
+                    rgba.extend_from_slice(if x < 4 { &left_px } else { &right_px });
+                }
+            }
+            rgba_to_gpu_texture("synth_distant_masks", 8, 4, &rgba, 16).expect("masks GpuTexture")
+        };
+
+        // Synthetic arctic twilight HeightFog deep below slab ceiling (Z = 4800 << Height = 8500)
+        // with StartDistance = 0 and horizon HDR blue boost matching live glacial calibration.
+        let mut fog =
+            crate::render::FogParams::height_fog([0.13, 0.39, 2.60], 0.0, 0.0002, 8_500.0, 0.001, 0.92, 0.2);
+        fog.is_slab = true;
+        let twilight = Lighting {
+            sun_direction: [-0.6, -0.38, 0.7],
+            sun: [0.2, 0.7, 2.2],
+            sky_upper: [0.01, 0.17, 0.85],
+            sky_lower: [0.02, 0.05, 0.16],
+            exposure: 1.0 / 3.05,
+            fog,
+        }
+        .with_rim_color(Some([0.46, 0.58, 0.82]));
+
+        let eye = [0.0f32, 0.0, 4_800.0];
+        let vp = crate::camera::FlyCamera::at(eye, Rotator::default())
+            .view_projection(64, 64)
+            .unwrap();
+        let luma = |p: [u8; 3]| {
+            0.2126 * f32::from(p[0]) + 0.7152 * f32::from(p[1]) + 0.0722 * f32::from(p[2])
+        };
+
+        let render_at = |dist: f32, normal: [f32; 3], spec: SkinnedMaterialSpec| -> [u8; 3] {
+            let gpu = SkinnedMesh::new_with_specs(
+                &device,
+                &queue,
+                crate::render::SCENE_HDR_FORMAT,
+                &mesh,
+                Some(&[normal; 4]),
+                &[spec],
+            )
+            .unwrap();
+            let scale = (dist / 50.0).max(1.0);
+            let place = Placement::new([dist, 0.0, eye[2]], Rotator::default(), scale, [1.0; 3])
+                .affine()
+                .unwrap()
+                .to_engine();
+            let mut enc = device.create_command_encoder(&Default::default());
+            gpu.skin(&queue, &mut enc, &[Mat4::IDENTITY], &place).unwrap();
+            queue.submit([enc.finish()]);
+            gpu.set_story_actor_view(&queue, &vp, &twilight);
+            let frame = resolved_frame(&device, &queue, &vp, 0.8, wgpu::Color::BLACK, 0.0, |pass| {
+                gpu.draw_in(pass);
+            });
+            let i = (32 * 64 + 32) * 4;
+            [frame[i], frame[i + 1], frame[i + 2]]
+        };
+
+        // 1. Dark creature hide at 900 uu and 1300 uu stays rich (Y <= 85, NOT 132+ ghost!).
+        let dark_hide_spec = |px: [u8; 4]| {
+            SkinnedMaterialSpec::default()
+                .with_gpu_diffuse(Some(make_solid("synth_hide", px)))
+                .with_ink_strength(STORY_ACTOR_INK_STRENGTH)
+                .with_rim_strength(STORY_ACTOR_RIM_STRENGTH)
+                .with_specular_intensity(STORY_ACTOR_SPECULAR_INTENSITY)
+                .with_specular_power(STORY_ACTOR_SPECULAR_POWER)
+        };
+        let hide_900 = render_at(900.0, [-0.65, 0.76, 0.0], dark_hide_spec([46, 46, 46, 255]));
+        let hide_1300 = render_at(1_300.0, [-0.65, 0.76, 0.0], dark_hide_spec([46, 46, 46, 255]));
+        let mid_hide_900 = render_at(900.0, [-0.65, 0.76, 0.0], dark_hide_spec([120, 120, 120, 255]));
+        let far_6000 = render_at(6_000.0, [-0.65, 0.76, 0.0], dark_hide_spec([46, 46, 46, 255]));
+        let y_hide_900 = luma(hide_900);
+        let y_hide_1300 = luma(hide_1300);
+        let y_mid_900 = luma(mid_hide_900);
+        let y_far_6000 = luma(far_6000);
+
+        // 2. Knuckle Dragger Zone A slate & Zone B golden amber at 900 uu under active HeightFog.
+        let diff_fur = make_solid("synth_kd_fog_fur", [165, 165, 165, 255]);
+        let kd_mg = MasterGunGpuParams {
+            enabled: true,
+            d_color: [0.05, 0.05, 0.05],
+            midtone_a: [0.25, 0.35, 0.70],
+            hilight_a: [0.35, 0.45, 0.80],
+            shadow_a: [0.06, 0.08, 0.16],
+            midtone_b: [1.460, 0.917, 0.298],
+            hilight_b: [1.65, 1.10, 0.42],
+            shadow_b: [0.04, 0.03, 0.02],
+            midtone_c: [0.45, 0.25, 0.08],
+            hilight_c: [0.55, 0.35, 0.14],
+            shadow_c: [0.10, 0.06, 0.02],
+            highlights_intensity: 2.0,
+            shadows_intensity: 2.0,
+            reflect_channel_scale: [0.0; 3],
+            reflect_color_scale: 0.0,
+            detail_channel: 3,
+            diffuse_scale: 1.0,
+            ..MasterGunGpuParams::default()
+        };
+        let make_kd_spec = |zone_px: [u8; 4]| {
+            SkinnedMaterialSpec::default()
+                .with_gpu_diffuse(Some(diff_fur.clone()))
+                .with_gpu_masks(Some(make_horiz_masks([0, 0, 0, 255], zone_px)))
+                .with_master_gun(Some(kd_mg))
+                .with_masks_horizontal_split(true)
+                .with_masks_srgb(true)
+                .with_ink_strength(STORY_ACTOR_INK_STRENGTH)
+                .with_rim_strength(STORY_ACTOR_RIM_STRENGTH)
+                .with_specular_intensity(STORY_ACTOR_SPECULAR_INTENSITY)
+                .with_specular_power(STORY_ACTOR_SPECULAR_POWER)
+        };
+        let kd_slate_900 = render_at(900.0, [-0.6, -0.38, 0.7], make_kd_spec([255, 0, 0, 255]));
+        let kd_amber_900 = render_at(900.0, [-0.6, -0.38, 0.7], make_kd_spec([0, 255, 0, 255]));
+        let y_kd_slate_900 = luma(kd_slate_900);
+
+        // 3. Claptrap yellow torso at 330 uu under the same twilight HeightFog.
+        let clap_330 = render_at(330.0, [-0.65, 0.76, 0.0], dark_hide_spec([231, 211, 108, 255]));
+        let [cr, cg, cb] = clap_330.map(f32::from);
+        assert!(cb > cg && cg > cr, "Claptrap at 330 uu must keep cool twilight order, got {clap_330:?}");
+        let clap_h = 240.0 - 60.0 * (cg - cr) / (cb - cr);
+        let clap_s = (cb - cr) / cb;
+        let clap_y = luma(clap_330);
+
+        let fmt = |x: f32, p| ow_core::fmt::fmt_f(f64::from(x), p);
+        eprintln!(
+            "Distant twilight HeightFog: hide900={hide_900:?}(Y={}) hide1300={hide_1300:?}(Y={}) mid900={mid_hide_900:?}(Y={}) kdSlate900={kd_slate_900:?}(Y={}) kdAmber900={kd_amber_900:?} far6000={far_6000:?}(Y={}) clap330={clap_330:?}(H={} S={} Y={})",
+            fmt(y_hide_900, 1),
+            fmt(y_hide_1300, 1),
+            fmt(y_mid_900, 1),
+            fmt(y_kd_slate_900, 1),
+            fmt(y_far_6000, 1),
+            fmt(clap_h, 1),
+            fmt(clap_s, 3),
+            fmt(clap_y, 1),
+        );
+
+        assert!(
+            y_hide_900 <= 55.0 && y_hide_1300 <= 65.0 && y_mid_900 <= 78.0 && y_kd_slate_900 <= 85.0,
+            "story actors at 900-1300 uu must stay rich (Y <= 85) instead of washing into Y=130+ fog ghosts: hide900={y_hide_900} hide1300={y_hide_1300} mid900={y_mid_900} kdSlate900={y_kd_slate_900}"
+        );
+        assert!(
+            y_kd_slate_900 - y_hide_900 >= 25.0,
+            "900 uu story actor must retain strong internal light/shadow contrast (dY >= 25): kdSlate={y_kd_slate_900} hide={y_hide_900}"
+        );
+        assert!(
+            kd_amber_900[0] > kd_amber_900[1] && kd_amber_900[1] >= kd_amber_900[2],
+            "Knuckle Dragger Zone B must keep warm golden amber at 900 uu through twilight HeightFog, got {kd_amber_900:?}"
+        );
+        assert!(
+            y_far_6000 > y_hide_900 + 40.0,
+            "distant story actors at 6000 uu must still blend smoothly into shared horizon fog: far={y_far_6000} near={y_hide_900}"
+        );
+        assert!(
+            (214.0..=222.0).contains(&clap_h) && clap_s <= 0.60 && (65.0..=82.0).contains(&clap_y),
+            "Claptrap at 330 uu must keep target twilight range (H 214-222, S <= 0.60, Y 65-82), got H={clap_h} S={clap_s} Y={clap_y} rgb={clap_330:?}"
         );
         assert!(errors.lock().unwrap().is_empty());
     }

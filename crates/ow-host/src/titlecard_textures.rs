@@ -380,6 +380,21 @@ pub fn eval_titlecard_dissolve_opacity(p_fade: f32, noise_r: f32) -> f32 {
     (p_fade * 4.7 + 0.3 - noise_r).clamp(0.0, 1.0)
 }
 
+/// CPU reference mirror of [`BACKDROP_SHADER`]'s right-edge fade mask (**UNVERIFIED** host framing):
+/// keeps the painted grunge panel intact on the left (`x_norm <= 0.42`), fades smoothly across
+/// `0.42..0.52` with organic grunge breakup, and guarantees strict `0.0` at `x_norm >= 0.52` so
+/// zero backdrop haze overlaps center-right boss framing (`x_norm ~ 0.52..0.85`).
+pub fn eval_backdrop_right_fade(x_norm: f32, uv_x: f32, g_mask: f32) -> f32 {
+    if !x_norm.is_finite() || !uv_x.is_finite() || !g_mask.is_finite() {
+        return 0.0;
+    }
+    let g = g_mask.clamp(0.0, 1.0);
+    let grunge_edge = 1.0 - smoothstep(0.36, 0.50, x_norm - g * 0.06);
+    let screen_right_fade = 1.0 - smoothstep(0.42, 0.52, x_norm);
+    let quad_right_fade = 1.0 - smoothstep(0.84, 0.99, uv_x);
+    grunge_edge * screen_right_fade * quad_right_fade
+}
+
 /// Normalizes a boss identifier or cooked `Prop_TitleCard_02` asset suffix (`KnuckleDragger`,
 /// `Knuckledragger`, `BoomBoom`, `CaptainFlint`, `Flynt`, `SirHammerlock`, `HammerLock`,
 /// `"knuckle_dragger"`, etc.) into a canonical lowercase boss slug.
@@ -1121,7 +1136,7 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
     return out;
 }
 
-fn eval_backdrop(uv: vec2<f32>) -> vec4<f32> {
+fn eval_backdrop(uv: vec2<f32>, x_norm: f32) -> vec4<f32> {
     let bg = textureSample(bg_tex, tex_sampler, uv);
     let grunge = textureSample(grunge_tex, tex_sampler, uv);
     let noise_r = textureSample(smoke_tex, smoke_sampler, uv).r;
@@ -1132,8 +1147,13 @@ fn eval_backdrop(uv: vec2<f32>) -> vec4<f32> {
     let strip_luma = max(bg.r, max(bg.g, bg.b));
     let strip_a = smoothstep(0.012, 0.06, strip_luma);
 
-    // Organic torn/splat right edge leaving the center-right live 3D boss completely clear.
-    let right_fade = 1.0 - smoothstep(0.60, 0.96, uv.x - g_mask * 0.22);
+    // Organic torn/splat right edge fading smoothly across `x_norm = 0.42..0.52` so the grunge
+    // splash panel terminates cleanly to `alpha = 0.0` before center-right live 3D boss framing
+    // (`x_norm ~ 0.52..0.85`; UNVERIFIED host framing).
+    let grunge_edge = 1.0 - smoothstep(0.36, 0.50, x_norm - g_mask * 0.06);
+    let screen_right_fade = 1.0 - smoothstep(0.42, 0.52, x_norm);
+    let quad_right_fade = 1.0 - smoothstep(0.84, 0.99, uv.x);
+    let right_fade = grunge_edge * screen_right_fade * quad_right_fade;
     let vert_fade = smoothstep(0.0, 0.06, uv.y) * (1.0 - smoothstep(0.94, 1.0, uv.y));
     let edge_a = strip_a * right_fade * vert_fade;
 
@@ -1160,7 +1180,7 @@ fn lin_to_srgb_ch(c: f32) -> f32 {
 
 @fragment
 fn fs_linear_target(in: VsOut) -> @location(0) vec4<f32> {
-    let c = eval_backdrop(in.uv);
+    let c = eval_backdrop(in.uv, in.position.x * u.view.x);
     if (c.a <= 0.002) {
         discard;
     }
@@ -1169,7 +1189,7 @@ fn fs_linear_target(in: VsOut) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_srgb_target(in: VsOut) -> @location(0) vec4<f32> {
-    let c = eval_backdrop(in.uv);
+    let c = eval_backdrop(in.uv, in.position.x * u.view.x);
     if (c.a <= 0.002) {
         discard;
     }
@@ -2172,6 +2192,27 @@ mod tests {
     }
 
     #[test]
+    fn backdrop_right_edge_fade_clears_center_right_boss_region() {
+        // Left panel stays opaque behind title/flavor art.
+        assert!((eval_backdrop_right_fade(0.30, 0.50, 0.0) - 1.0).abs() < 1e-5);
+        assert!((eval_backdrop_right_fade(0.35, 0.58, 1.0) - 1.0).abs() < 1e-5);
+
+        // Smooth taper across 0.42..0.52 with organic grunge splat modulation.
+        let mid_plain = eval_backdrop_right_fade(0.45, 0.73, 0.0);
+        let mid_grunge = eval_backdrop_right_fade(0.45, 0.73, 1.0);
+        assert!(mid_plain > 0.0 && mid_plain < 1.0, "mid_plain={mid_plain}");
+        assert!(mid_grunge > mid_plain && mid_grunge < 1.0, "mid_grunge={mid_grunge}");
+
+        // Without grunge splats, fade already reaches 0.0 by x_norm = 0.50.
+        assert_eq!(eval_backdrop_right_fade(0.50, 0.81, 0.0), 0.0);
+        // With maximum grunge mask, fade is nearly gone at 0.50 and strictly 0.0 at >= 0.52.
+        assert!(eval_backdrop_right_fade(0.50, 0.81, 1.0) < 0.05);
+        assert_eq!(eval_backdrop_right_fade(0.52, 0.84, 1.0), 0.0);
+        assert_eq!(eval_backdrop_right_fade(0.58, 0.94, 1.0), 0.0);
+        assert_eq!(eval_backdrop_right_fade(f32::NAN, 0.5, 0.5), 0.0);
+    }
+
+    #[test]
     fn interpdata_1_choreography_matches_phase_visibility_windows() {
         // t = 0.0: everything hidden.
         let c0 = compute_choreography(0.0);
@@ -2409,7 +2450,15 @@ mod tests {
             "top letterbox bar should be matte black, got {:?}",
             top_bar
         );
-        // Right-center live-3D boss region (`x = 220, y = 72`) stays unobstructed background!
+        // Right-center live-3D boss region (`x = 136` => `x_norm = 0.531`, inside backdrop quad
+        // span `<= 0.62`, and `x = 220` => `x_norm = 0.859`) must stay 100% unobstructed background!
+        let clear_ref = px(240, 90);
+        let boss_left_edge = px(136, 90);
+        assert_eq!(
+            boss_left_edge, clear_ref,
+            "backdrop grunge fade must terminate cleanly before x_norm >= 0.52 (got {:?}, ref {:?})",
+            boss_left_edge, clear_ref
+        );
         let right_clear = px(220, 72);
         assert!(
             right_clear[2] > right_clear[0] + 40,

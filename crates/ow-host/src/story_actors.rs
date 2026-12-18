@@ -69,8 +69,9 @@ pub const STORY_ACTOR_SPECULAR_INTENSITY: f32 = 0.25;
 pub const STORY_ACTOR_SPECULAR_POWER: f32 = 16.0;
 
 /// HDR linear cyan emissive glow for Claptrap's eye lens (`Mati_ClapTrapLensScripted` / lens slot;
-/// **UNVERIFIED** host visual approximation matching live `Borderlands2.exe` `Glacial_P` cyan rim bloom).
-pub const CLAPTRAP_EYE_EMISSIVE: [f32; 3] = [0.40, 3.0, 3.2];
+/// kept tight and saturated so only the central jewel crosses bloom without flooding his dark bezel;
+/// **UNVERIFIED** host visual approximation matching live `Borderlands2.exe` `Glacial_P`).
+pub const CLAPTRAP_EYE_EMISSIVE: [f32; 3] = [0.06, 0.90, 1.25];
 
 /// HDR linear cyan-mint emissive glow for Claptrap's antenna tip beacon (well above `Bloom_Threshold = 1.0`
 /// so Gaussian HDR bloom wraps it in a soft radial cyan-mint halo against bright arctic sky/fog;
@@ -85,6 +86,16 @@ pub const CLAPTRAP_ANTENNA_BEACON_EMISSIVE: [f32; 3] = CLAPTRAP_ANTENNA_EMISSIVE
 /// inside the un-inked additive cyan optical flare without casting a blocky black diamond outline
 /// at spawn framing distance (`~200-350 uu`; **UNVERIFIED** host presentation).
 pub const CLAPTRAP_ANTENNA_BEACON_RADIUS_UU: f32 = 1.8;
+
+/// Tight optical flare radius (uu) for Claptrap's eye lens so it reads as a crisp jewel inside
+/// his dark circular housing without blooming into an oversized white disc (**UNVERIFIED**).
+const CLAPTRAP_EYE_FLARE_RADIUS_UU: f32 = 2.2;
+
+/// Saturated linear cyan RGB tint for Claptrap's eye lens additive optical flare (**UNVERIFIED**).
+const CLAPTRAP_EYE_FLARE_COLOR_RGB: [f32; 3] = [0.04, 1.15, 1.55];
+
+/// Additive opacity for Claptrap's eye lens optical flare (**UNVERIFIED**).
+const CLAPTRAP_EYE_FLARE_ALPHA: f32 = 0.28;
 
 /// Synthetic material name appended when Claptrap's cooked mesh has an antenna bone without a
 /// dedicated antenna-beacon material slot (**UNVERIFIED** host presentation).
@@ -1189,7 +1200,7 @@ impl StoryActorTemplate {
                     let fallback = if is_beacon {
                         [0.22, 0.95, 1.0]
                     } else {
-                        [0.15, 0.85, 0.95]
+                        [0.04, 0.55, 0.75]
                     };
                     return SkinnedMaterialSpec {
                         base: SkinnedMaterialInput {
@@ -1497,13 +1508,14 @@ impl StoryActorLayer {
                 if let Some((bone, local)) = template.claptrap_eye_anchor
                     && let Some(world_eye) = transform_skinned_point(&world_mat, palette, bone, local)
                 {
-                    // Tighter, richer cyan optical lens halo so Claptrap's eye stays crisp (S >= 0.45)
-                    // without washing white over his yellow chassis (UNVERIFIED host calibration).
+                    // Crisp, jewel-sized cyan optical lens highlight inside Claptrap's dark circular
+                    // bezel (S >= 0.55, compact hot core) while leaving the antenna beacon untouched
+                    // (UNVERIFIED host calibration).
                     self.active_glow_flares.push(crate::vfx::GlowFlareVisual {
                         position: world_eye,
-                        radius_uu: 5.2 * effective_scale,
-                        color_rgb: [0.02, 0.78, 1.18],
-                        alpha: 0.42,
+                        radius_uu: CLAPTRAP_EYE_FLARE_RADIUS_UU * effective_scale,
+                        color_rgb: CLAPTRAP_EYE_FLARE_COLOR_RGB,
+                        alpha: CLAPTRAP_EYE_FLARE_ALPHA,
                     });
                 }
             }
@@ -1879,53 +1891,201 @@ mod tests {
     #[test]
     #[ignore = "needs a GPU adapter or the software fallback"]
     fn claptrap_eye_flare_stays_tight_crisp_cyan_while_beacon_stays_bright() {
-        use crate::anim::gpu::{sky_balance_tests::resolved_frame, tests::headless};
+        use crate::anim::gpu::{sky_balance_tests::resolved_frame_sized, tests::headless};
         use crate::vfx::{VfxRenderer, VfxState};
 
         let (device, queue, errors) = headless().expect("headless GPU");
         let mut vfx = VfxRenderer::new(&device, crate::render::SCENE_HDR_FORMAT).unwrap();
+        let size = (256u32, 256u32);
         let vp = crate::camera::FlyCamera::at([0.0; 3], Rotator::default())
-            .view_projection(64, 64)
+            .view_projection(size.0, size.1)
             .unwrap();
+        let bg = wgpu::Color {
+            r: 0.02,
+            g: 0.03,
+            b: 0.05,
+            a: 1.0,
+        };
+        let luma = |px: [u8; 3]| {
+            0.2126 * f32::from(px[0]) + 0.7152 * f32::from(px[1]) + 0.0722 * f32::from(px[2])
+        };
+
+        // 1. Tightened Claptrap eye optical flare vs old oversized flare control.
         let eye_flare = crate::vfx::GlowFlareVisual {
+            position: [120.0, 0.0, 0.0],
+            radius_uu: CLAPTRAP_EYE_FLARE_RADIUS_UU,
+            color_rgb: CLAPTRAP_EYE_FLARE_COLOR_RGB,
+            alpha: CLAPTRAP_EYE_FLARE_ALPHA,
+        };
+        let old_oversized_eye_flare = crate::vfx::GlowFlareVisual {
             position: [120.0, 0.0, 0.0],
             radius_uu: 5.2,
             color_rgb: [0.02, 0.78, 1.18],
             alpha: 0.42,
         };
-        let count = vfx
-            .update_with_ambient_and_actor_fx(
-                &queue,
-                &vp,
-                [0.0; 3],
-                [0.0, 1.0, 0.0],
-                [0.0, 0.0, 1.0],
-                &VfxState::new(),
-                None,
-                &[eye_flare],
-                &[],
-            )
-            .unwrap();
-        assert_eq!(count, 1);
-        let bg = wgpu::Color {
-            r: 0.04,
-            g: 0.06,
-            b: 0.10,
-            a: 1.0,
+        let beacon_flare = crate::vfx::GlowFlareVisual {
+            position: [120.0, 0.0, 0.0],
+            radius_uu: 13.5,
+            color_rgb: [0.16, 2.85, 2.35],
+            alpha: 0.92,
         };
-        let frame = resolved_frame(&device, &queue, &vp, 0.8, bg, 0.0, |pass| vfx.draw(pass));
-        let i = (32 * 64 + 32) * 4;
-        let px = [frame[i], frame[i + 1], frame[i + 2]];
+
+        let (eye_frame, old_frame, beacon_frame) = {
+            let mut render_flare = |flare: crate::vfx::GlowFlareVisual| -> Vec<u8> {
+                let count = vfx
+                    .update_with_ambient_and_actor_fx(
+                        &queue,
+                        &vp,
+                        [0.0; 3],
+                        [0.0, 1.0, 0.0],
+                        [0.0, 0.0, 1.0],
+                        &VfxState::new(),
+                        None,
+                        &[flare],
+                        &[],
+                    )
+                    .unwrap();
+                assert_eq!(count, 1);
+                resolved_frame_sized(&device, &queue, size, &vp, 0.8, bg, 0.0, |pass| vfx.draw(pass))
+            };
+            (
+                render_flare(eye_flare),
+                render_flare(old_oversized_eye_flare),
+                render_flare(beacon_flare),
+            )
+        };
+
+        let w = size.0 as usize;
+        let center_px = |frame: &[u8]| -> [u8; 3] {
+            let i = ((w / 2) * w + (w / 2)) * 4;
+            [frame[i], frame[i + 1], frame[i + 2]]
+        };
+        let count_above = |frame: &[u8], thresh: f32| -> usize {
+            frame
+                .chunks_exact(4)
+                .filter(|px| luma([px[0], px[1], px[2]]) > thresh)
+                .count()
+        };
+
+        let px = center_px(&eye_frame);
         let mx = f32::from(px[0].max(px[1]).max(px[2]));
         let mn = f32::from(px[0].min(px[1]).min(px[2]));
         let sat = if mx > 0.0 { (mx - mn) / mx } else { 0.0 };
+        let eye_hot_px = count_above(&eye_frame, 130.0);
+        let old_hot_px = count_above(&old_frame, 130.0);
+        let beacon_px = center_px(&beacon_frame);
+        let beacon_y = luma(beacon_px);
+        let beacon_hot_px = count_above(&beacon_frame, 200.0);
+
+        // 2. Also render a synthetic eye-lens quad with CLAPTRAP_EYE_EMISSIVE + eye flare
+        // vs the old [0.40, 3.0, 3.2] + oversized flare to verify compact Y > 200 jewel core.
+        let bones = vec![Bone::new("Root", None, BoneTransform::IDENTITY)];
+        let inf = vec![Influence::new(0, 1.0)];
+        let lens_mesh = SkeletalMesh::new(
+            bones,
+            vec![
+                SkinVertex::new([0.0, -3.5, -3.5], [0.0, 1.0], 0, inf.clone()),
+                SkinVertex::new([0.0, 3.5, -3.5], [1.0, 1.0], 1, inf.clone()),
+                SkinVertex::new([0.0, 3.5, 3.5], [1.0, 0.0], 2, inf.clone()),
+                SkinVertex::new([0.0, -3.5, 3.5], [0.0, 0.0], 3, inf),
+            ],
+            vec![0, 1, 2, 0, 2, 3],
+            vec![SkinSection::new(0, 0, 2)],
+            vec!["Mati_ClapTrapLensScripted".into()],
+        );
+        let lens_place = crate::frame::Placement::new([120.0, 0.0, 0.0], Rotator::default(), 1.0, [1.0; 3])
+            .affine()
+            .unwrap()
+            .to_engine();
+        let twilight = Lighting {
+            sun_direction: [-0.6, -0.38, 0.7],
+            sun: [0.2, 0.7, 2.2],
+            sky_upper: [0.01, 0.17, 0.85],
+            sky_lower: [0.02, 0.05, 0.16],
+            exposure: 1.0 / 3.05,
+            fog: crate::render::FogParams::disabled(),
+        };
+        let mut render_eye_combo = |emissive: [f32; 3], flare: crate::vfx::GlowFlareVisual| -> (usize, [u8; 3]) {
+            let spec = SkinnedMaterialSpec::flat([0.04, 0.55, 0.75])
+                .with_emissive_color(emissive)
+                .with_ink_strength(0.12)
+                .with_specular_intensity(0.45)
+                .with_specular_power(32.0);
+            let gpu = SkinnedMesh::new_with_specs(
+                &device,
+                &queue,
+                crate::render::SCENE_HDR_FORMAT,
+                &lens_mesh,
+                Some(&[[-1.0, 0.0, 0.0]; 4]),
+                &[spec],
+            )
+            .unwrap();
+            let mut enc = device.create_command_encoder(&Default::default());
+            gpu.skin(&queue, &mut enc, &[Mat4::IDENTITY], &lens_place).unwrap();
+            queue.submit([enc.finish()]);
+            gpu.set_story_actor_view(&queue, &vp, &twilight);
+            let _ = vfx
+                .update_with_ambient_and_actor_fx(
+                    &queue,
+                    &vp,
+                    [0.0; 3],
+                    [0.0, 1.0, 0.0],
+                    [0.0, 0.0, 1.0],
+                    &VfxState::new(),
+                    None,
+                    &[flare],
+                    &[],
+                )
+                .unwrap();
+            let frame = resolved_frame_sized(&device, &queue, size, &vp, 0.8, bg, 0.0, |pass| {
+                gpu.draw_in(pass);
+                vfx.draw(pass);
+            });
+            (count_above(&frame, 200.0), center_px(&frame))
+        };
+        let (tight_y200_px, tight_center) = render_eye_combo(
+            CLAPTRAP_EYE_EMISSIVE,
+            crate::vfx::GlowFlareVisual {
+                position: [119.5, 0.0, 0.0],
+                ..eye_flare
+            },
+        );
+        let (old_y200_px, old_center) = render_eye_combo(
+            [0.40, 3.0, 3.2],
+            crate::vfx::GlowFlareVisual {
+                position: [119.5, 0.0, 0.0],
+                ..old_oversized_eye_flare
+            },
+        );
+        let tight_mx = f32::from(tight_center[0].max(tight_center[1]).max(tight_center[2]));
+        let tight_mn = f32::from(tight_center[0].min(tight_center[1]).min(tight_center[2]));
+        let tight_sat = if tight_mx > 0.0 {
+            (tight_mx - tight_mn) / tight_mx
+        } else {
+            0.0
+        };
+
         eprintln!(
-            "Claptrap eye flare center RGB={px:?} S={}",
-            ow_core::fmt::fmt_f(f64::from(sat), 3)
+            "Claptrap eye flare center RGB={px:?} S={} hot130(tight={eye_hot_px}, old={old_hot_px}); combo center RGB={tight_center:?} S={} px(Y>200)(tight={tight_y200_px}, old={old_y200_px} center={old_center:?}); beacon RGB={beacon_px:?} Y={} px(Y>200)={beacon_hot_px}",
+            ow_core::fmt::fmt_f(f64::from(sat), 3),
+            ow_core::fmt::fmt_f(f64::from(tight_sat), 3),
+            ow_core::fmt::fmt_f(f64::from(beacon_y), 1),
         );
         assert!(
-            sat >= 0.45 && px[2] > px[0] + 60 && px[1] > px[0] + 40,
-            "Claptrap eye flare must keep rich cyan saturation (S >= 0.45) instead of washing white, got RGB={px:?} S={sat}"
+            sat >= 0.55 && px[2] > px[0] + 60 && px[1] > px[0] + 40,
+            "Claptrap eye flare must keep rich cyan saturation (S >= 0.55), got RGB={px:?} S={sat}"
+        );
+        assert!(
+            tight_sat >= 0.55 && tight_center[2] > tight_center[0] + 80,
+            "Claptrap eye lens + flare must remain jewel-like saturated cyan (S >= 0.55), got RGB={tight_center:?} S={tight_sat}"
+        );
+        assert!(
+            eye_hot_px < old_hot_px && tight_y200_px > 0 && tight_y200_px * 3 <= old_y200_px,
+            "tightened Claptrap eye must keep a compact hot jewel core instead of an oversized disc: flare130({eye_hot_px} vs {old_hot_px}), comboY200({tight_y200_px} vs {old_y200_px})"
+        );
+        assert!(
+            beacon_y >= 200.0 && beacon_hot_px >= 60,
+            "Claptrap antenna beacon must stay bright and untouched: RGB={beacon_px:?} Y={beacon_y} hot200={beacon_hot_px}"
         );
         assert!(errors.lock().unwrap().is_empty());
     }
@@ -3192,10 +3352,15 @@ mod tests {
         // Slot 0: body (no emissive, keeps yellow body diffuse).
         assert_eq!(specs[0].base.emissive_color, [0.0, 0.0, 0.0]);
         assert!(specs[0].gpu_diffuse.is_some());
-        // Slot 1: eye lens (HDR cyan emissive above bloom threshold, does NOT inherit yellow body diffuse).
+        // Slot 1: eye lens (tight saturated cyan emissive; blue crosses bloom lightly while red/green
+        // stay restrained so the optical core stays crisp inside the dark bezel, never inheriting body yellow).
         assert_eq!(specs[1].base.emissive_color, CLAPTRAP_EYE_EMISSIVE);
-        assert_eq!(CLAPTRAP_EYE_EMISSIVE, [0.40, 3.0, 3.2]);
-        assert!(CLAPTRAP_EYE_EMISSIVE[1] > 1.0 && CLAPTRAP_EYE_EMISSIVE[2] > 1.0);
+        assert_eq!(CLAPTRAP_EYE_EMISSIVE, [0.06, 0.90, 1.25]);
+        assert!(
+            CLAPTRAP_EYE_EMISSIVE[2] > 1.0
+                && CLAPTRAP_EYE_EMISSIVE[1] < 1.0
+                && CLAPTRAP_EYE_EMISSIVE[0] <= 0.10
+        );
         assert!(specs[1].gpu_diffuse.is_none());
         // Slot 2: antenna beacon (radiant HDR cyan-mint emissive well above bloom threshold, zero comic ink).
         assert_eq!(specs[2].base.emissive_color, CLAPTRAP_ANTENNA_EMISSIVE);
