@@ -215,11 +215,12 @@ struct VertexOut {
 fn vs_main(v: VertexIn) -> VertexOut {
     var out: VertexOut;
     out.clip = globals.view_proj * vec4<f32>(v.position, 1.0);
-    // Shadow receivers can be nearly coplanar. Bias only this shape toward the
-    // camera in reverse Z, retaining the shared Greater test and no depth writes.
-    // UNVERIFIED: cap at two uu of view depth to avoid bleeding through occluders.
+    // Shadow receivers can be nearly coplanar or gently undulating snow mounds at grazing
+    // camera angles. Bias only ground shadow quads toward the camera in reverse Z, retaining
+    // the shared Greater test and no depth writes (UNVERIFIED: capped at 0.025 / 12 uu to
+    // clear slight terrain undulations without bleeding through vertical occluders).
     if (v.style.x > 15.5 && out.clip.w > 2.0) {
-        out.clip.z *= 1.0 + min(0.005, 2.0 / out.clip.w);
+        out.clip.z *= 1.0 + min(0.025, 12.0 / out.clip.w);
     }
     out.uv = v.uv;
     out.color = v.color;
@@ -443,17 +444,18 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let outer_aura = exp(-rn * rn * 3.2) * 0.24;
         let edge_fade = pow(clamp(1.0 - rn * rn, 0.0, 1.0), 2.0);
         mask = clamp((core + mid_halo + outer_aura) * edge_fade, 0.0, 1.0);
-        let hot_core = vec3<f32>(1.4, 3.8, 3.2);
-        rgb = mix(in.color.rgb, hot_core, clamp(core * 0.72, 0.0, 1.0));
+        let peak_c = max(in.color.r, max(in.color.g, in.color.b));
+        let hot_core = in.color.rgb * 1.45 + vec3<f32>(0.08, 0.28, 0.32) * peak_c;
+        rgb = mix(in.color.rgb, hot_core, clamp(core * 0.65, 0.0, 1.0));
     } else {
         // Soft directional grounded contact shadow ellipse on the ground plane (rendered through
         // alpha_quad_pipeline; UNVERIFIED host presentation).
         if (r >= 1.0) {
             discard;
         }
-        // Keep contact at the sunward end of a long projection. Feather the
-        // perimeter without attenuating the entire footprint like a point glow.
-        mask = 1.0 - smoothstep(0.68, 1.0, r);
+        // Keep contact at the sunward end of a long projection with a soft penumbra feather
+        // around the perimeter so the widened ground band blends naturally on snow.
+        mask = 1.0 - smoothstep(0.45, 1.0, r);
         rgb = in.color.rgb;
     }
 

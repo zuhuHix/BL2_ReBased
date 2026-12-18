@@ -708,6 +708,18 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         discard;
     }
 
+    let twilight = globals.fog_flags.w;
+    var sun_rgb = globals.sun.rgb;
+    if (twilight > 0.0) {
+        // Gentle warm-preserving balance on heavily blue twilight direct sunlight for world story
+        // actors so yellow/amber albedos (Claptrap paint, Knuckle Dragger Zone B) receive balanced
+        // R/G direct light and speculars while preserving total sun luminance (UNVERIFIED).
+        let sun_b = max(sun_rgb.b, 1e-4);
+        let sun_bal = vec3<f32>(max(sun_rgb.r, 0.80 * sun_b), max(sun_rgb.g, 0.85 * sun_b), sun_rgb.b);
+        let sun_e0 = dot(sun_rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let sun_e1 = max(dot(sun_bal, vec3<f32>(0.2126, 0.7152, 0.0722)), 1e-5);
+        sun_rgb = mix(sun_rgb, sun_bal * (sun_e0 / sun_e1), twilight);
+    }
     var sun_u = vec3<f32>(0.0, 0.0, 1.0);
     var has_sun = false;
     var sun = vec3<f32>(0.0, 0.0, 0.0);
@@ -715,7 +727,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     if (len > 1e-6 && sun_len > 1e-6) {
         sun_u = globals.sun_dir.xyz / sun_len;
         has_sun = true;
-        sun = globals.sun.rgb * max(dot(shaded_n, sun_u), 0.0);
+        sun = sun_rgb * max(dot(shaded_n, sun_u), 0.0);
     }
     let sky = mix(globals.sky_lower.rgb, globals.sky_upper.rgb, shaded_n.z * 0.5 + 0.5);
     // Floor red/green relative to blue on heavily saturated twilight sky lights so skinned
@@ -724,6 +736,14 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let sky_b = max(sky.b, 1e-4);
     let sky_bal = vec3<f32>(max(sky.r, 0.42 * sky_b), max(sky.g, 0.62 * sky_b), sky.b);
     let light = (sky_bal + sun) * globals.params.x;
+    // Under strongly blue twilight (`twilight > 0`), `sky_bal` lifts ambient R/G luminance ~2.6x
+    // above raw twilight sky; rebalance twilight ambient energy for world story actors while keeping
+    // neutral daylight and shared viewmodels (`twilight == 0`) 100% invariant (UNVERIFIED).
+    let eff_light = mix(
+        light,
+        (sky_bal * vec3<f32>(0.35, 0.37, 0.70) + sun) * globals.params.x,
+        twilight,
+    );
 
     // Crisp Blinn-Phong metallic specular + Fresnel, BL2 comic rim lighting, and bevel/silhouette ink contours (UNVERIFIED).
     var spec_rgb = vec3<f32>(0.0, 0.0, 0.0);
@@ -783,7 +803,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 );
                 let sky_refl_up = smoothstep(-0.05, 0.85, r_world.z);
                 let sky_sheen_scale = select(0.16, 0.09, use_reflect) * sky_refl_up * fresnel * metal_w * ao_spec;
-                spec_rgb = (globals.sun.rgb * sun_spec + globals.sky_upper.rgb * sky_sheen_scale)
+                spec_rgb = (sun_rgb * sun_spec + globals.sky_upper.rgb * sky_sheen_scale)
                     * globals.params.x
                     * spec_tint;
             } else if (material.flags.x > 0.5 || material.flags.y > 0.5) {
@@ -800,7 +820,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 );
                 let sky_refl_up = smoothstep(0.0, 0.90, r_world.z);
                 let sky_sheen = sky_refl_up * fresnel * metallic * 0.14;
-                spec_rgb = (globals.sun.rgb * sun_spec + globals.sky_upper.rgb * sky_sheen)
+                spec_rgb = (sun_rgb * sun_spec + globals.sky_upper.rgb * sky_sheen)
                     * globals.params.x
                     * spec_tint;
             }
@@ -887,15 +907,20 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         ground_ao = mix(0.68, 1.0, foot_t);
     }
 
-    // UNVERIFIED foreground adaptation. The shared blue midtone grade amplifies even
-    // weak blue reflections. Balance the complete reflected light (including both
-    // specular models and the rim) before adding self-lit lenses and beacons.
-    let twilight = globals.fog_flags.w;
-    var reflected = (base_rgb * light + spec_rgb) * ground_ao + rim_rgb;
+    // UNVERIFIED foreground adaptation for twilight story actors. Preserve actor albedo chroma
+    // and luminance (~0.95x energy) without monochrome blue overwrite: only clamp excess blue
+    // above `max(r, g) * 1.40` (preventing neon cobalt on cool hides and rims without touching
+    // warm yellow/amber channels like Claptrap paint or Knuckle Dragger Zone B).
+    var reflected = (base_rgb * eff_light + spec_rgb) * ground_ao + rim_rgb;
     if (twilight > 0.0) {
-        let energy = dot(reflected, vec3<f32>(0.2126, 0.7152, 0.0722));
-        let bounce = energy * vec3<f32>(0.44, 0.72, 1.0);
-        reflected = mix(reflected, mix(bounce, reflected, 0.25) * 0.65, twilight);
+        var adapted = reflected;
+        let rg_max = max(adapted.r, adapted.g);
+        let b_excess = max(adapted.b - rg_max * 1.40, 0.0);
+        if (b_excess > 0.0) {
+            adapted.b = adapted.b - b_excess;
+            adapted.g = adapted.g + b_excess * 0.14;
+        }
+        reflected = mix(reflected, adapted * 0.93, twilight);
     }
     var out_rgb = reflected + emis_rgb;
     if (ink_alpha > 0.0) {
@@ -3694,10 +3719,11 @@ pub(crate) mod sky_balance_tests {
         )
     }
 
-    /// The production HDR, reverse-Z and resolve passes, including the blue midtone curve.
-    pub(crate) fn resolved_frame(
+    /// The production HDR, reverse-Z and resolve passes at arbitrary size, including the blue midtone curve.
+    pub(crate) fn resolved_frame_sized(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        size: (u32, u32),
         vp: &Mat4,
         blue_mid: f32,
         clear: wgpu::Color,
@@ -3712,8 +3738,8 @@ pub(crate) mod sky_balance_tests {
             bloom_scale: 0.4,
             ..Default::default()
         });
-        let (color, z) = post.begin_scene(device, 64, 64);
-        crate::anim::arms::capture_with(device, queue, format, (64, 64), &mut |encoder, target| {
+        let (color, z) = post.begin_scene(device, size.0, size.1);
+        crate::anim::arms::capture_with(device, queue, format, size, &mut |encoder, target| {
             {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -3737,10 +3763,23 @@ pub(crate) mod sky_balance_tests {
                 });
                 draw(&mut pass);
             }
-            post.encode_resolve(device, queue, encoder, target, (64, 64), vp, crate::camera::NEAR);
+            post.encode_resolve(device, queue, encoder, target, size, vp, crate::camera::NEAR);
             Ok(())
         })
         .unwrap()
+    }
+
+    /// The production HDR, reverse-Z and resolve passes, including the blue midtone curve.
+    pub(crate) fn resolved_frame(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        vp: &Mat4,
+        blue_mid: f32,
+        clear: wgpu::Color,
+        depth: f32,
+        draw: impl FnMut(&mut wgpu::RenderPass<'_>),
+    ) -> Vec<u8> {
+        resolved_frame_sized(device, queue, (64, 64), vp, blue_mid, clear, depth, draw)
     }
 
     #[test]
@@ -3824,12 +3863,16 @@ pub(crate) mod sky_balance_tests {
         assert_ne!(dry, shared_dry, "reflected light must adapt independently of fog");
         assert_eq!(day, render(&daylight, false, 1.0));
         assert!(day[1][0].abs_diff(day[1][2]) <= 1 && day[0][0] > day[0][2]);
+        let mut lumas = [0.0f32; 3];
+        let mut hues = [0.0f32; 3];
         for (i, pixel) in actor.into_iter().enumerate() {
             let [r, g, b] = pixel.map(f32::from);
             assert!(b > g && g > r, "{pixel:?}");
             let hue = 240.0 - 60.0 * (g - r) / (b - r);
             let saturation = (b - r) / b;
             let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            lumas[i] = luma;
+            hues[i] = hue;
             let fmt = |x: f32, places| ow_core::fmt::fmt_f(f64::from(x), places);
             eprintln!(
                 "swatch {i}: H={} S={} Y={}",
@@ -3838,13 +3881,165 @@ pub(crate) mod sky_balance_tests {
                 fmt(luma, 1)
             );
             if i == 0 {
-                assert!((214.0..=222.0).contains(&hue) && (65.0..=85.0).contains(&luma));
+                assert!(
+                    (214.0..=222.0).contains(&hue)
+                        && saturation <= 0.60
+                        && (65.0..=82.0).contains(&luma),
+                    "Claptrap yellow panel out of target range: H={hue} S={saturation} Y={luma} pixel={pixel:?}"
+                );
             } else if i == 1 {
-                assert!((210.0..=222.0).contains(&hue));
+                assert!(
+                    (210.0..=222.0).contains(&hue) && saturation <= 0.60,
+                    "grey hide out of target range: H={hue} S={saturation} pixel={pixel:?}"
+                );
             }
             assert!(saturation <= 0.62);
         }
+        assert!(
+            lumas[0] - lumas[2] >= 8.0 && hues[0] < hues[2],
+            "Claptrap yellow must stay measurably brighter (dY >= 8) and warmer than charcoal trim: Y={lumas:?} H={hues:?}"
+        );
+        let dry_luma = |p: [u8; 3]| 0.2126 * f32::from(p[0]) + 0.7152 * f32::from(p[1]) + 0.0722 * f32::from(p[2]);
+        assert!(
+            dry_luma(dry[0]) - dry_luma(dry[2]) >= 15.0,
+            "close-up (no-fog) yellow panel must stay well brighter than charcoal trim: dry={dry:?}"
+        );
         assert!(actor[0][0] > actor[2][0] && actor[1][1] > actor[2][1]);
+        assert!(errors.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter or the software fallback"]
+    fn master_creature_knuckle_dragger_zone_b_amber_survives_glacial_twilight_gpu() {
+        use crate::story_actors::{
+            STORY_ACTOR_INK_STRENGTH, STORY_ACTOR_RIM_STRENGTH, STORY_ACTOR_SPECULAR_INTENSITY,
+            STORY_ACTOR_SPECULAR_POWER, rgba_to_gpu_texture,
+        };
+
+        let (device, queue, errors) = super::tests::headless().expect("headless GPU");
+        let mesh = paint_quad();
+        let place = Placement::new([300.0, 0.0, 0.0], Rotator::default(), 6.0, [1.0; 3])
+            .affine()
+            .unwrap()
+            .to_engine();
+        let vp = crate::camera::FlyCamera::at([0.0; 3], Rotator::default())
+            .view_projection(64, 64)
+            .unwrap();
+
+        let make_horiz_masks = |left_px: [u8; 4], right_px: [u8; 4]| -> GpuTexture {
+            let mut rgba = Vec::with_capacity(8 * 4 * 4);
+            for _y in 0..4 {
+                for x in 0..8 {
+                    rgba.extend_from_slice(if x < 4 { &left_px } else { &right_px });
+                }
+            }
+            rgba_to_gpu_texture("synth_kd_masks", 8, 4, &rgba, 16).expect("masks GpuTexture")
+        };
+        let make_solid = |label: &str, px: [u8; 4]| -> GpuTexture {
+            let rgba: Vec<u8> = std::iter::repeat_n(px, 4 * 4).flatten().collect();
+            rgba_to_gpu_texture(label, 4, 4, &rgba, 16).expect("solid GpuTexture")
+        };
+
+        // Sun-facing creature fur swatch under Glacial_P twilight + Scene_MidTones = [1.0, 1.0, 0.8].
+        let twilight = Lighting {
+            sun_direction: [-0.6, -0.38, 0.7],
+            sun: [0.2, 0.7, 2.2],
+            sky_upper: [0.01, 0.17, 0.85],
+            sky_lower: [0.02, 0.05, 0.16],
+            exposure: 1.0 / 3.05,
+            fog: crate::render::FogParams::disabled(),
+        }
+        .with_rim_color(Some([0.46, 0.58, 0.82]));
+
+        let diff_fur = make_solid("synth_kd_fur_dif", [165, 165, 165, 255]);
+        let masks_zone_b = make_horiz_masks([0, 0, 0, 255], [0, 255, 0, 255]);
+        let masks_zone_a = make_horiz_masks([0, 0, 0, 255], [255, 0, 0, 255]);
+
+        let kd_mg = MasterGunGpuParams {
+            enabled: true,
+            d_color: [0.05, 0.05, 0.05],
+            midtone_a: [0.25, 0.35, 0.70],
+            hilight_a: [0.35, 0.45, 0.80],
+            shadow_a: [0.06, 0.08, 0.16],
+            midtone_b: [1.460, 0.917, 0.298],
+            hilight_b: [1.65, 1.10, 0.42],
+            shadow_b: [0.04, 0.03, 0.02],
+            midtone_c: [0.45, 0.25, 0.08],
+            hilight_c: [0.55, 0.35, 0.14],
+            shadow_c: [0.10, 0.06, 0.02],
+            highlights_intensity: 2.0,
+            shadows_intensity: 2.0,
+            reflect_channel_scale: [0.0; 3],
+            reflect_color_scale: 0.0,
+            detail_channel: 3,
+            diffuse_scale: 1.0,
+            ..MasterGunGpuParams::default()
+        };
+
+        let render_center = |masks: GpuTexture, mg: MasterGunGpuParams| -> [u8; 3] {
+            let spec = SkinnedMaterialSpec::default()
+                .with_gpu_diffuse(Some(diff_fur.clone()))
+                .with_gpu_masks(Some(masks))
+                .with_master_gun(Some(mg))
+                .with_masks_horizontal_split(true)
+                .with_masks_srgb(true)
+                .with_ink_strength(STORY_ACTOR_INK_STRENGTH)
+                .with_rim_strength(STORY_ACTOR_RIM_STRENGTH)
+                .with_specular_intensity(STORY_ACTOR_SPECULAR_INTENSITY)
+                .with_specular_power(STORY_ACTOR_SPECULAR_POWER);
+            let gpu = SkinnedMesh::new_with_specs(
+                &device,
+                &queue,
+                crate::render::SCENE_HDR_FORMAT,
+                &mesh,
+                Some(&[[-0.6, -0.38, 0.7]; 4]),
+                &[spec],
+            )
+            .unwrap();
+            let mut encoder = device.create_command_encoder(&Default::default());
+            gpu.skin(&queue, &mut encoder, &[Mat4::IDENTITY], &place).unwrap();
+            queue.submit([encoder.finish()]);
+            gpu.set_story_actor_view(&queue, &vp, &twilight);
+            let frame = resolved_frame(&device, &queue, &vp, 0.8, wgpu::Color::BLACK, 0.0, |pass| {
+                gpu.draw_in(pass)
+            });
+            let i = (32 * 64 + 32) * 4;
+            [frame[i], frame[i + 1], frame[i + 2]]
+        };
+
+        let zone_b_amber = render_center(masks_zone_b.clone(), kd_mg);
+        let zone_a_slate = render_center(masks_zone_a, kd_mg);
+        let white_fur = render_center(
+            masks_zone_b,
+            MasterGunGpuParams {
+                midtone_b: [0.98, 0.98, 1.00],
+                hilight_b: [1.05, 1.05, 1.08],
+                ..kd_mg
+            },
+        );
+        eprintln!(
+            "Glacial twilight Master_Creature (Scene_MidTones blue=0.8): KD Zone B amber={zone_b_amber:?}, Zone A slate={zone_a_slate:?}, Bullymong white fur={white_fur:?}"
+        );
+
+        // Zone B golden amber must retain genuine warm amber R > G > B separation even under
+        // Glacial twilight + Scene_MidTones=[1.0, 1.0, 0.8] (not crushed to monochrome blue).
+        assert!(
+            zone_b_amber[0] >= 90 && zone_b_amber[0] > zone_b_amber[1] && zone_b_amber[1] > zone_b_amber[2],
+            "Knuckle Dragger Zone B must preserve warm golden-amber R > G > B under Glacial twilight, got {zone_b_amber:?}"
+        );
+        let amber_warmth = i32::from(zone_b_amber[0]) - i32::from(zone_b_amber[2]);
+        let slate_warmth = i32::from(zone_a_slate[0]) - i32::from(zone_a_slate[2]);
+        assert!(
+            amber_warmth > slate_warmth + 40,
+            "Zone B amber must separate strongly warmer than Zone A slate hide: amber={zone_b_amber:?} slate={zone_a_slate:?}"
+        );
+        let white_y = 0.2126 * f32::from(white_fur[0])
+            + 0.7152 * f32::from(white_fur[1])
+            + 0.0722 * f32::from(white_fur[2]);
+        assert!(
+            white_y >= 88.0,
+            "Bullymong snow-white fur must remain bright under Glacial twilight, got {white_fur:?} (Y={white_y})"
+        );
         assert!(errors.lock().unwrap().is_empty());
     }
 

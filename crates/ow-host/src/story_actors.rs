@@ -800,7 +800,9 @@ impl ShadowBounds {
         let across = (dy * c - dx * s).abs() as f32;
         let [x, y] = self.half_xy;
         let footprint = ((along * x + across * y) * scale).clamp(4.0, 180.0);
-        let width = ((across * x + along * y) * scale).clamp(4.0, 180.0);
+        // Widen minor axis ~1.7x so grazing low-camera angles project a clearly visible ground band
+        // matching real BL2's ~18-26 px shadow height (UNVERIFIED host calibration).
+        let width = ((across * x + along * y) * scale * 1.7).clamp(4.0, 180.0);
         // Keep the near end attached to the feet even at the VFX size limit.
         let shift = (self.height * scale * reach * 0.5).min(260.0 - footprint);
         let dir_xy = [dx as f32, dy as f32];
@@ -808,13 +810,13 @@ impl ShadowBounds {
             center: [
                 feet[0] + dir_xy[0] * shift,
                 feet[1] + dir_xy[1] * shift,
-                feet[2] + 1.5,
+                feet[2] + 3.5,
             ],
             dir_xy,
             radius_major_uu: footprint + shift,
             radius_minor_uu: width,
             color_rgb: [0.0; 3],
-            opacity: 0.40,
+            opacity: 0.55,
         }
     }
 }
@@ -1495,11 +1497,13 @@ impl StoryActorLayer {
                 if let Some((bone, local)) = template.claptrap_eye_anchor
                     && let Some(world_eye) = transform_skinned_point(&world_mat, palette, bone, local)
                 {
+                    // Tighter, richer cyan optical lens halo so Claptrap's eye stays crisp (S >= 0.45)
+                    // without washing white over his yellow chassis (UNVERIFIED host calibration).
                     self.active_glow_flares.push(crate::vfx::GlowFlareVisual {
                         position: world_eye,
-                        radius_uu: 8.5 * effective_scale,
-                        color_rgb: [0.14, 1.20, 1.35],
-                        alpha: 0.65,
+                        radius_uu: 5.2 * effective_scale,
+                        color_rgb: [0.02, 0.78, 1.18],
+                        alpha: 0.42,
                     });
                 }
             }
@@ -1583,12 +1587,13 @@ mod tests {
         let feet = [5.0, 8.0, 2.0];
         let oblique = bounds.project(feet, 0.0, 1.0, [3.0, -4.0, 5.0]);
         assert_eq!(oblique.dir_xy, [-0.6, 0.8]);
-        assert_eq!(oblique.center, [-13.0, 32.0, 3.5]);
+        assert_eq!(oblique.center, [-13.0, 32.0, 5.5]);
         assert!((oblique.radius_major_uu - 46.0).abs() < 1e-4);
-        assert!((oblique.radius_minor_uu - 17.6).abs() < 1e-4);
+        assert!((oblique.radius_minor_uu - 29.92).abs() < 1e-4);
+        assert!((oblique.opacity - 0.55).abs() < 1e-6);
         let rotated = bounds.project(feet, std::f32::consts::FRAC_PI_2, 2.0, [-1.0, 0.0, 1.0]);
         assert!((rotated.radius_major_uu - 76.0).abs() < 1e-4);
-        assert!((rotated.radius_minor_uu - 32.0).abs() < 1e-4);
+        assert!((rotated.radius_minor_uu - 54.4).abs() < 1e-4);
         for sun in [[0.0, 0.0, 1.0], [1.0, 0.0, -1.0], [f32::NAN; 3]] {
             let contact = bounds.project(feet, 0.0, 1.0, sun);
             assert_eq!(contact.center[..2], feet[..2]);
@@ -1615,7 +1620,7 @@ mod tests {
             half_xy: [12.0, 12.0],
             height: 44.0,
         };
-        let shadow = bounds.project([0.0, 0.0, 30.5], 0.0, 1.0, [1.0, 0.0, 1.0]);
+        let shadow = bounds.project([0.0, 0.0, 28.5], 0.0, 1.0, [1.0, 0.0, 1.0]);
         let count = vfx
             .update_with_ambient_and_actor_fx(
                 &queue,
@@ -1648,17 +1653,280 @@ mod tests {
         let [umbra, foot, edge, lit] = sample(0.5);
         let fmt = |x: f32| ow_core::fmt::fmt_f(f64::from(x), 2);
         eprintln!(
-            "shadow Y={} foot={} edge={} snow={} ratio={}",
+            "shadow Y={} foot={} edge={} snow={} ratio={} dY={}",
             fmt(umbra),
             fmt(foot),
             fmt(edge),
             fmt(lit),
-            fmt(umbra / lit)
+            fmt(umbra / lit),
+            fmt(umbra - lit)
         );
-        assert!((0.70..=0.75).contains(&(umbra / lit)));
-        assert!(foot < edge && edge < lit && foot <= umbra + 2.0);
+        assert!(
+            (0.55..=0.72).contains(&(umbra / lit)) && umbra - lit <= -18.0,
+            "coplanar ground shadow umbra ratio/delta out of range: umbra={umbra} lit={lit}"
+        );
+        assert!(umbra <= foot + 0.5 && foot < edge && edge < lit);
         let covered = sample(0.6);
         assert!((covered[0] - covered[3]).abs() < 1.0);
+        assert!(errors.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter or the software fallback"]
+    fn directional_shadow_visible_at_grazing_wakeup_angle_over_undulating_snow() {
+        use crate::anim::gpu::{sky_balance_tests::resolved_frame_sized, tests::headless};
+        use crate::vfx::{VfxRenderer, VfxState};
+
+        let (device, queue, errors) = headless().expect("headless GPU");
+        let mut vfx = VfxRenderer::new(&device, crate::render::SCENE_HDR_FORMAT).unwrap();
+
+        // 3.5 degree grazing wake-up camera at eye [0, 0, 14.7] looking along +X toward actor feet
+        // at [240, 0, 0] (atan(14.7 / 240) = 3.505 deg) at 256x256 so the grazing band spans
+        // multiple vertical pixels instead of aliasing between 64x64 pixel centers.
+        let size = (256u32, 256u32);
+        let eye = [0.0f32, 0.0, 14.7];
+        let cam = crate::camera::FlyCamera::at(eye, Rotator::default());
+        let vp = cam.view_projection(size.0, size.1).unwrap();
+
+        // Synthetic 1-bone undulating snow strip with a 2.0 uu crest running directly through the
+        // actor's shadow footprint (`x in 140..320, y in -160..60`).
+        let mut verts = Vec::new();
+        let mut idxs = Vec::new();
+        let grid = 8usize;
+        for gy in 0..=grid {
+            for gx in 0..=grid {
+                let fx = gx as f32 / grid as f32;
+                let fy = gy as f32 / grid as f32;
+                let x = 140.0 + fx * 180.0;
+                let y = -160.0 + fy * 220.0;
+                // Smooth 2.0 uu snow undulation peaking inside the cast shadow region.
+                let z = 2.0 * (sin_f64(f64::from(fx * std::f32::consts::PI))
+                    * sin_f64(f64::from(fy * std::f32::consts::PI))) as f32;
+                let pt = gy * (grid + 1) + gx;
+                verts.push(SkinVertex::new(
+                    [x, y, z],
+                    [fx, fy],
+                    pt,
+                    vec![Influence::new(0, 1.0)],
+                ));
+            }
+        }
+        for gy in 0..grid {
+            for gx in 0..grid {
+                let a = (gy * (grid + 1) + gx) as u32;
+                let b = a + 1;
+                let c = a + (grid + 1) as u32;
+                let d = c + 1;
+                idxs.extend_from_slice(&[a, b, d, a, d, c]);
+            }
+        }
+        let snow_mesh = SkeletalMesh::new(
+            vec![Bone::new("Root", None, BoneTransform::IDENTITY)],
+            verts,
+            idxs,
+            vec![SkinSection::new(0, 0, grid * grid * 2)],
+            vec!["SynthSnow".into()],
+        );
+        let snow_normals = vec![[0.0, 0.0, 1.0]; snow_mesh.vertices.len()];
+        let snow_spec = SkinnedMaterialSpec::flat([0.45, 0.50, 0.56])
+            .with_ink_strength(0.0)
+            .with_rim_strength(0.0)
+            .with_specular_intensity(0.0);
+        let snow_gpu = SkinnedMesh::new_with_specs(
+            &device,
+            &queue,
+            crate::render::SCENE_HDR_FORMAT,
+            &snow_mesh,
+            Some(&snow_normals),
+            &[snow_spec],
+        )
+        .unwrap();
+        let mut enc = device.create_command_encoder(&Default::default());
+        snow_gpu
+            .skin(&queue, &mut enc, &[Mat4::IDENTITY], &Mat4::IDENTITY)
+            .unwrap();
+        queue.submit([enc.finish()]);
+
+        let mut snow_light = Lighting::viewer();
+        snow_light.sun = [0.4, 0.45, 0.6];
+        snow_light.sky_upper = [0.35, 0.42, 0.55];
+        snow_light.sky_lower = [0.25, 0.30, 0.40];
+        snow_light.exposure = 1.0;
+        snow_gpu.set_view(&queue, &vp, &snow_light);
+
+        // Claptrap-scale bounds casting a directional shadow to screen-left (-Y in UE3 +X forward).
+        let bounds = ShadowBounds {
+            half_xy: [22.0, 22.0],
+            height: 60.0,
+        };
+        let shadow = bounds.project([240.0, 0.0, 0.0], 0.0, 1.0, [0.0, 1.0, 0.65]);
+        let count = vfx
+            .update_with_ambient_and_actor_fx(
+                &queue,
+                &vp,
+                eye,
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                &VfxState::new(),
+                None,
+                &[],
+                &[shadow],
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+
+        let base_frame = resolved_frame_sized(&device, &queue, size, &vp, 0.8, wgpu::Color::BLACK, 0.0, |pass| {
+            snow_gpu.draw_in(pass);
+        });
+        let shadow_frame = resolved_frame_sized(&device, &queue, size, &vp, 0.8, wgpu::Color::BLACK, 0.0, |pass| {
+            snow_gpu.draw_in(pass);
+            vfx.draw(pass);
+        });
+
+        let w = size.0 as usize;
+        let luma_at = |frame: &[u8], x: usize, y: usize| -> f32 {
+            let i = (y * w + x) * 4;
+            0.2126 * f32::from(frame[i])
+                + 0.7152 * f32::from(frame[i + 1])
+                + 0.0722 * f32::from(frame[i + 2])
+        };
+
+        let mut min_dy = 0.0f32;
+        let mut shaded_pixels = 0usize;
+        for y in 128..256 {
+            for x in 0..160 {
+                let base_y = luma_at(&base_frame, x, y);
+                if base_y < 30.0 {
+                    continue;
+                }
+                let dy = luma_at(&shadow_frame, x, y) - base_y;
+                if dy < min_dy {
+                    min_dy = dy;
+                }
+                if dy <= -18.0 {
+                    shaded_pixels += 1;
+                }
+            }
+        }
+        eprintln!(
+            "3.5 deg grazing shadow over 2 uu snow undulation: min_dY={} shaded_pixels(dY<=-18)={shaded_pixels}",
+            ow_core::fmt::fmt_f(f64::from(min_dy), 2)
+        );
+        assert!(
+            min_dy <= -18.0 && shaded_pixels >= 30,
+            "directional ground shadow must remain visibly dark (dY <= -18) at 3.5 deg grazing angle over 2 uu undulating snow, got min_dY={min_dy} shaded_pixels={shaded_pixels}"
+        );
+
+        // Also verify a vertical foreground occluder at x=190 spanning the full cast-shadow width
+        // does NOT allow the biased shadow to bleed through.
+        let occ_mesh = SkeletalMesh::new(
+            vec![Bone::new("Root", None, BoneTransform::IDENTITY)],
+            vec![
+                SkinVertex::new([190.0, -140.0, 0.0], [0.0, 0.0], 0, vec![Influence::new(0, 1.0)]),
+                SkinVertex::new([190.0, 40.0, 0.0], [1.0, 0.0], 1, vec![Influence::new(0, 1.0)]),
+                SkinVertex::new([190.0, 40.0, 40.0], [1.0, 1.0], 2, vec![Influence::new(0, 1.0)]),
+                SkinVertex::new([190.0, -140.0, 40.0], [0.0, 1.0], 3, vec![Influence::new(0, 1.0)]),
+            ],
+            vec![0, 1, 2, 0, 2, 3],
+            vec![SkinSection::new(0, 0, 2)],
+            vec!["SynthOcc".into()],
+        );
+        let occ_spec = SkinnedMaterialSpec::flat([0.45, 0.50, 0.56])
+            .with_ink_strength(0.0)
+            .with_rim_strength(0.0)
+            .with_specular_intensity(0.0);
+        let occ_gpu = SkinnedMesh::new_with_specs(
+            &device,
+            &queue,
+            crate::render::SCENE_HDR_FORMAT,
+            &occ_mesh,
+            Some(&[[-1.0, 0.0, 0.0]; 4]),
+            &[occ_spec],
+        )
+        .unwrap();
+        let mut enc2 = device.create_command_encoder(&Default::default());
+        occ_gpu
+            .skin(&queue, &mut enc2, &[Mat4::IDENTITY], &Mat4::IDENTITY)
+            .unwrap();
+        queue.submit([enc2.finish()]);
+        occ_gpu.set_view(&queue, &vp, &snow_light);
+
+        let occ_base = resolved_frame_sized(&device, &queue, size, &vp, 0.8, wgpu::Color::BLACK, 0.0, |pass| {
+            snow_gpu.draw_in(pass);
+            occ_gpu.draw_in(pass);
+        });
+        let occ_shadow = resolved_frame_sized(&device, &queue, size, &vp, 0.8, wgpu::Color::BLACK, 0.0, |pass| {
+            snow_gpu.draw_in(pass);
+            occ_gpu.draw_in(pass);
+            vfx.draw(pass);
+        });
+        let mut max_bleed = 0.0f32;
+        for y in 128..240 {
+            for x in 56..136 {
+                let diff = (luma_at(&occ_shadow, x, y) - luma_at(&occ_base, x, y)).abs();
+                if diff > max_bleed {
+                    max_bleed = diff;
+                }
+            }
+        }
+        assert!(
+            max_bleed < 1.5,
+            "ground shadow bias must not bleed through foreground vertical occluder, got max_bleed={max_bleed}"
+        );
+        assert!(errors.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter or the software fallback"]
+    fn claptrap_eye_flare_stays_tight_crisp_cyan_while_beacon_stays_bright() {
+        use crate::anim::gpu::{sky_balance_tests::resolved_frame, tests::headless};
+        use crate::vfx::{VfxRenderer, VfxState};
+
+        let (device, queue, errors) = headless().expect("headless GPU");
+        let mut vfx = VfxRenderer::new(&device, crate::render::SCENE_HDR_FORMAT).unwrap();
+        let vp = crate::camera::FlyCamera::at([0.0; 3], Rotator::default())
+            .view_projection(64, 64)
+            .unwrap();
+        let eye_flare = crate::vfx::GlowFlareVisual {
+            position: [120.0, 0.0, 0.0],
+            radius_uu: 5.2,
+            color_rgb: [0.02, 0.78, 1.18],
+            alpha: 0.42,
+        };
+        let count = vfx
+            .update_with_ambient_and_actor_fx(
+                &queue,
+                &vp,
+                [0.0; 3],
+                [0.0, 1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                &VfxState::new(),
+                None,
+                &[eye_flare],
+                &[],
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        let bg = wgpu::Color {
+            r: 0.04,
+            g: 0.06,
+            b: 0.10,
+            a: 1.0,
+        };
+        let frame = resolved_frame(&device, &queue, &vp, 0.8, bg, 0.0, |pass| vfx.draw(pass));
+        let i = (32 * 64 + 32) * 4;
+        let px = [frame[i], frame[i + 1], frame[i + 2]];
+        let mx = f32::from(px[0].max(px[1]).max(px[2]));
+        let mn = f32::from(px[0].min(px[1]).min(px[2]));
+        let sat = if mx > 0.0 { (mx - mn) / mx } else { 0.0 };
+        eprintln!(
+            "Claptrap eye flare center RGB={px:?} S={}",
+            ow_core::fmt::fmt_f(f64::from(sat), 3)
+        );
+        assert!(
+            sat >= 0.45 && px[2] > px[0] + 60 && px[1] > px[0] + 40,
+            "Claptrap eye flare must keep rich cyan saturation (S >= 0.45) instead of washing white, got RGB={px:?} S={sat}"
+        );
         assert!(errors.lock().unwrap().is_empty());
     }
 
