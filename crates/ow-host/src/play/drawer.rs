@@ -2756,9 +2756,9 @@ pub(super) fn draw_world(
     let loot_containers_ref: &crate::loot_meshes::LootContainerMeshLayer = loot_container_meshes;
     let mut vm_err: Option<String> = None;
     let encode_vm = |enc: &mut wgpu::CommandEncoder, hdr_target: &wgpu::TextureView| {
-        // Exposes `arms.depth_texture_view()` right at the `viewmodel_pass` handoff boundary so
-        // L8-1's viewmodel-depth ink pass hooks in with a 1-line forwarding edit.
-        let _viewmodel_depth = match encode_viewmodel_pass(
+        // Forward `arms.depth_texture_view()` into L8-1's post-process viewmodel-depth ink pass so
+        // world ink/SSAO never bleed onto the viewmodel and foreground edges render cleanly.
+        match encode_viewmodel_pass(
             device,
             queue,
             enc,
@@ -2772,14 +2772,14 @@ pub(super) fn draw_world(
             arms,
             weapons,
         ) {
-            Ok(depth) => depth,
+            Ok(depth) => depth.cloned(),
             Err(err) => {
                 vm_err = Some(err);
                 None
             }
-        };
+        }
     };
-    renderer.encode_with_backdrop_and_viewmodel(
+    renderer.encode_with_backdrop_and_viewmodel_depth(
         device,
         queue,
         encoder,
