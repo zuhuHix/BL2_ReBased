@@ -514,6 +514,9 @@ pub struct PlayDrawer {
     pub(super) hud_skill_class: Option<Bl2HudSkillClassOverlay>,
     /// Smoothly interpolated ADS horizontal FOV in degrees (`None` when hip-firing; lane WD-INT / WD1; UNVERIFIED).
     pub(super) effective_fov_deg: Option<f32>,
+    /// Active boss title-card horizontal FOV override (`50° -> 30°` lead-in zoom; `None` outside
+    /// active boss title-card framing; lane L6-3; UNVERIFIED).
+    pub(super) title_card_fov_deg: Option<f64>,
     /// Live player grenade count `(current, max)` for native `UI_HUD.HUD` (lane WD-INT / WD1; UNVERIFIED).
     pub(super) grenade_counts: Option<(u32, u32)>,
     /// Active full-screen magnifying scope optic overlay state (`None` when hip-firing/iron-sighting; lane WE-INT / WE2).
@@ -683,6 +686,7 @@ impl PlayDrawer {
             combat_viewmodel_pose: CombatViewmodelPose::default(),
             hud_skill_class: None,
             effective_fov_deg: None,
+            title_card_fov_deg: None,
             grenade_counts: None,
             scope_overlay: None,
             hide_viewmodel_for_scope: false,
@@ -1514,9 +1518,14 @@ impl PlayDrawer {
     pub(super) fn shoot(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, path: &PathBuf) -> Result<PathBuf, String> {
         let (view, size) = (self.view.ok_or("no view yet")?, self.size.ok_or("no frame yet")?);
         let active_fov_deg = self
-            .effective_fov_deg
+            .title_card_fov_deg
             .filter(|f| f.is_finite())
-            .map_or(self.fov_deg, |f| f64::from(f).clamp(MIN_RENDER_FOV_DEG, MAX_FOV_DEG));
+            .map(|f| f.clamp(MIN_RENDER_FOV_DEG, MAX_FOV_DEG))
+            .unwrap_or_else(|| {
+                self.effective_fov_deg
+                    .filter(|f| f.is_finite())
+                    .map_or(self.fov_deg, |f| f64::from(f).clamp(MIN_RENDER_FOV_DEG, MAX_FOV_DEG))
+            });
         let vp = view_projection_fov_render(&view, size.0, size.1, NEAR, active_fov_deg)
             .ok_or("the view's matrices are not finite")?;
         let _ = self.sync_frame_dynamic_lights(queue, view.eye);
@@ -2827,9 +2836,41 @@ pub(super) fn draw_world(
     Ok(())
 }
 
-/// Fit an estimated silhouette between the fully extended bars, using the same
-/// vertical projection as the scene. The padding and height are UNVERIFIED host
-/// estimates. This changes neither the actor transform nor the pawn's aim.
+/// Subtle hero-left azimuth orbit (degrees) around the boss so the title card frames a heroic
+/// three-quarter angle clear of the left-side banner (**UNVERIFIED** host calibration).
+const TITLE_CARD_AZIMUTH_OFFSET_DEG: f64 = 12.0;
+/// Screen-right NDC offset so the left-side boss title banner does not cover the boss's legs
+/// (**UNVERIFIED** host calibration).
+const TITLE_CARD_HERO_RIGHT_NDC: f64 = 0.14;
+/// Matinee-inspired vertical FOV tightening across the title-card lead-in (`50° -> 30°` vertical
+/// FOV, corresponding to `~79.6° -> ~50.9°` horizontal FOV at 16:9 so the fitted camera distance
+/// stays comfortably inside open arena sightlines while delivering telephoto framing and `>= 24 px`
+/// top letterbox clearance; **UNVERIFIED** host calibration).
+const TITLE_CARD_VFOV_START_DEG: f64 = 50.0;
+const TITLE_CARD_VFOV_END_DEG: f64 = 30.0;
+
+/// Smoothly tightens camera vertical FOV from `50°` down to `30°` during the boss title-card
+/// lead-in (`0.0..=BOSS_INTRO_TITLE_IN_END`) and returns the corresponding 16:9 horizontal FOV
+/// (`~79.6° -> ~50.9°`) for [`view_projection_fov_render`] (**UNVERIFIED** host calibration).
+fn title_card_fov_deg(progress: f32) -> f64 {
+    let vfov_deg = if !progress.is_finite() {
+        TITLE_CARD_VFOV_END_DEG
+    } else {
+        let span = f64::from(crate::overlay::BOSS_INTRO_TITLE_IN_END).max(1e-4);
+        let u = (f64::from(progress) / span).clamp(0.0, 1.0);
+        let smooth = u * u * (3.0 - 2.0 * u);
+        TITLE_CARD_VFOV_START_DEG + (TITLE_CARD_VFOV_END_DEG - TITLE_CARD_VFOV_START_DEG) * smooth
+    };
+    let half_v = vfov_deg.to_radians() * 0.5;
+    (2.0 * ow_core::num::atan_f64(tan_f64(half_v) * (16.0 / 9.0)))
+        .to_degrees()
+        .clamp(MIN_RENDER_FOV_DEG, MAX_FOV_DEG)
+}
+
+/// Fit an estimated reared silhouette between the fully extended letterbox bars, using the same
+/// vertical projection as the scene. The padding (`0.11`), reared height multiplier (`2.15x`),
+/// `+12°` hero-left azimuth orbit, and eye height (`0.46 * height`) are UNVERIFIED host estimates.
+/// This changes neither the actor transform nor the pawn's aim.
 fn title_view(mut view: ViewPose, actor: &StoryActorDrawInstance, fov: f64) -> ViewPose {
     let [x, y, z] = actor.feet_pos_uu;
     let dx = f64::from(x) - f64::from(view.eye[0]);
@@ -2838,8 +2879,13 @@ fn title_view(mut view: ViewPose, actor: &StoryActorDrawInstance, fov: f64) -> V
     if !distance.is_finite() || distance < 0.01 || !z.is_finite() {
         return view;
     }
-    let height = f64::from(actor.archetype.capsule_height_uu()) * 1.5;
-    let frame_fraction = 1.0 - 2.0 * (f64::from(crate::overlay::BOSS_BAR_FRACTION) + 0.08);
+    let scale_mul = if actor.scale_mul.is_finite() {
+        f64::from(actor.scale_mul.max(1.0))
+    } else {
+        1.0
+    };
+    let height = f64::from(actor.archetype.capsule_height_uu()) * scale_mul * 2.15;
+    let frame_fraction = 1.0 - 2.0 * (f64::from(crate::overlay::BOSS_BAR_FRACTION) + 0.11);
     let tan_half = tan_f64(vertical_fov_deg_for_render(fov).to_radians() * 0.5);
     if !tan_half.is_finite() || tan_half <= 1e-6 || !frame_fraction.is_finite() || frame_fraction <= 0.0 {
         return view;
@@ -2848,17 +2894,34 @@ fn title_view(mut view: ViewPose, actor: &StoryActorDrawInstance, fov: f64) -> V
     if !fit.is_finite() {
         return view;
     }
-    let back = fit.max(distance) / distance;
+    let back_dist = fit.max(distance);
+    let ux = dx / distance;
+    let uy = dy / distance;
+    let az = TITLE_CARD_AZIMUTH_OFFSET_DEG.to_radians();
+    let (sa, ca) = (ow_core::num::sin_f64(az), ow_core::num::cos_f64(az));
+    let rx = ux * ca - uy * sa;
+    let ry = ux * sa + uy * ca;
     let next_eye = [
-        (f64::from(x) - dx * back) as f32,
-        (f64::from(y) - dy * back) as f32,
-        z + (height * 0.5) as f32,
+        (f64::from(x) - rx * back_dist) as f32,
+        (f64::from(y) - ry * back_dist) as f32,
+        z + (height * 0.46) as f32,
     ];
     if !next_eye.iter().all(|c| c.is_finite()) {
         return view;
     }
+    let horiz_fov = if fov.is_finite() {
+        fov.clamp(MIN_RENDER_FOV_DEG, MAX_FOV_DEG)
+    } else {
+        PLAY_DEFAULT_FOV_DEG
+    };
+    let aim_left = ow_core::num::atan_f64(
+        TITLE_CARD_HERO_RIGHT_NDC * tan_f64(horiz_fov.to_radians() * 0.5),
+    );
+    let (sl, cl) = (ow_core::num::sin_f64(-aim_left), ow_core::num::cos_f64(-aim_left));
+    let look_x = rx * cl - ry * sl;
+    let look_y = rx * sl + ry * cl;
     view.eye = next_eye;
-    view.rotation = frame::direction_to_rotator([dx as f32, dy as f32, 0.0]);
+    view.rotation = frame::direction_to_rotator([look_x as f32, look_y as f32, 0.0]);
     view
 }
 
@@ -3162,6 +3225,7 @@ impl Drawer for PlayDrawer {
             .find(|a| a.visible && a.anim_role == StoryAnimRole::IntroDig)
             .map(|a| a.anim_time_sec)
             .filter(|t| t.is_finite() && *t >= 0.0);
+        self.title_card_fov_deg = None;
         if let Some(mut view) = snapshot.view {
             if !view.fly {
                 if let Some(elapsed) = wake {
@@ -3169,11 +3233,24 @@ impl Drawer for PlayDrawer {
                     view.eye[2] += dz;
                     let units = f64::from(pitch) * ow_core::units::ROTATOR_UNITS_PER_DEGREE;
                     view.rotation.pitch = view.rotation.pitch.wrapping_add(trunc_i32_f64(units));
-                } else if snapshot.boss_intro_card.is_some()
-                    && let Some(actor) = snapshot.story_actors.iter()
-                        .find(|a| a.visible && a.anim_role == StoryAnimRole::TitleCard)
+                } else if let Some(card) = snapshot.boss_intro_card.as_ref()
+                    && let Some(actor) = snapshot
+                        .story_actors
+                        .iter()
+                        .find(|a| {
+                            a.visible
+                                && a.anim_role == StoryAnimRole::TitleCard
+                                && a.archetype.is_boss()
+                        })
+                        .or_else(|| {
+                            snapshot
+                                .story_actors
+                                .iter()
+                                .find(|a| a.visible && a.anim_role == StoryAnimRole::TitleCard)
+                        })
                 {
-                    let fov = snapshot.effective_fov_deg.map_or(self.fov_deg, f64::from);
+                    let fov = title_card_fov_deg(card.progress);
+                    self.title_card_fov_deg = Some(fov);
                     view = title_view(view, actor, fov);
                 }
             }
@@ -3740,9 +3817,14 @@ impl Drawer for PlayDrawer {
         let perf_total_start = perf_log.then(Instant::now);
         let view = self.view.ok_or("the simulation gave no view")?;
         let active_fov_deg = self
-            .effective_fov_deg
+            .title_card_fov_deg
             .filter(|f| f.is_finite())
-            .map_or(self.fov_deg, |f| f64::from(f).clamp(MIN_RENDER_FOV_DEG, MAX_FOV_DEG));
+            .map(|f| f.clamp(MIN_RENDER_FOV_DEG, MAX_FOV_DEG))
+            .unwrap_or_else(|| {
+                self.effective_fov_deg
+                    .filter(|f| f.is_finite())
+                    .map_or(self.fov_deg, |f| f64::from(f).clamp(MIN_RENDER_FOV_DEG, MAX_FOV_DEG))
+            });
         let vp = view_projection_fov_render(&view, size.0, size.1, NEAR, active_fov_deg)
             .ok_or("the view's matrices are not finite")?;
         // Advance presentation-only Pandora Day/Night Matinee lighting (zero heap allocation,
@@ -4987,18 +5069,92 @@ mod tests {
             rotation: ow_core::units::Rotator { pitch: -4000, yaw: 0, roll: 0 },
             fly: false,
         };
-        let framed = title_view(close_view, &boss, 90.0);
-        let dist_after = (f64::from(boss.feet_pos_uu[0]) - f64::from(framed.eye[0])).abs();
+        // Smooth Matinee-inspired 50 -> 30 deg vertical FOV lead-in curve (~79.6 -> ~50.9 deg
+        // horizontal FOV at 16:9, keeping fitted camera distance comfortably inside open arena
+        // sightlines while guaranteeing >= 24 px top letterbox clearance).
+        let fov_start = title_card_fov_deg(0.0);
+        let fov_mid = title_card_fov_deg(crate::overlay::BOSS_INTRO_TITLE_IN_END * 0.5);
+        let fov_hold = title_card_fov_deg(0.5);
         assert!(
-            dist_after > 350.0,
-            "close boss title-card camera must pull back to fit silhouette inside letterbox bars, got dist={dist_after}"
+            (vertical_fov_deg_for_render(fov_start) - 50.0).abs() < 1e-3,
+            "lead-in starts at 50 deg vertical FOV, got vfov={}",
+            vertical_fov_deg_for_render(fov_start)
         );
         assert!(
-            (framed.eye[2] - (100.0 + 180.0 * 1.5 * 0.5)).abs() < 1e-3,
-            "camera eye Z must center on boss silhouette mid-height, got {}",
-            framed.eye[2]
+            fov_mid < fov_start && fov_mid > fov_hold,
+            "lead-in FOV must tighten smoothly: start={fov_start} mid={fov_mid} hold={fov_hold}"
         );
-        assert_eq!(framed.rotation.pitch, 0, "title_view must level pitch toward boss torso");
+        assert!(
+            (vertical_fov_deg_for_render(fov_hold) - 30.0).abs() < 1e-3,
+            "hold FOV must settle at 30 deg vertical FOV, got vfov={}",
+            vertical_fov_deg_for_render(fov_hold)
+        );
+
+        // Check 90 deg, lead-in start, and tightened hold framing for >= 2.15x reared height,
+        // eye Z, +12 deg hero-left azimuth, right-of-center horizontal clearance, open-arena
+        // pullback distance, and y >= 105 top clearance.
+        for &fov in &[90.0, fov_start, fov_hold] {
+            let framed = title_view(close_view, &boss, fov);
+            let dx = f64::from(boss.feet_pos_uu[0]) - f64::from(framed.eye[0]);
+            let dy = f64::from(boss.feet_pos_uu[1]) - f64::from(framed.eye[1]);
+            let dist_after = sqrt_f64(dx * dx + dy * dy);
+            assert!(
+                dist_after > 600.0 && dist_after < 1500.0,
+                "boss title-card camera at fov={fov} must fit 2.15x reared height inside open arena sightline, got dist={dist_after}"
+            );
+            let expected_h = 180.0 * 2.15;
+            assert!(
+                (framed.eye[2] - (100.0 + (expected_h * 0.46) as f32)).abs() < 1e-2,
+                "camera eye Z must target 0.46 * reared height, got {}",
+                framed.eye[2]
+            );
+            assert_eq!(framed.rotation.pitch, 0, "title_view must level pitch toward boss torso");
+            // +12 deg azimuth orbits camera off the approach axis (eye.y < 0 for +X approach).
+            assert!(
+                framed.eye[1] < -50.0,
+                "expected +12 deg hero-left azimuth offset to shift camera off-axis, got eye={:?}",
+                framed.eye
+            );
+
+            // Project Knuckle Dragger's highest foreground raised fist/horn (z + 385 uu, 80 uu
+            // closer along approach) onto a 1280x720 viewport and verify y >= 105 (>= 24 px below y=81).
+            let vp = view_projection_fov_render(&framed, 1280, 720, NEAR, fov)
+                .expect("finite title_view projection");
+            let fist = vp.apply([
+                boss.feet_pos_uu[0] - 80.0,
+                boss.feet_pos_uu[1],
+                boss.feet_pos_uu[2] + 385.0,
+                1.0,
+            ]);
+            let ndc_y = fist[1] / fist[3];
+            let screen_y = (1.0 - ndc_y) * 0.5 * 720.0;
+            assert!(
+                screen_y >= 105.0,
+                "KD foreground raised fist at fov={fov} must clear y >= 105 (below y=81 rule), got y={screen_y}"
+            );
+            let torso = vp.apply([
+                boss.feet_pos_uu[0],
+                boss.feet_pos_uu[1],
+                boss.feet_pos_uu[2] + 150.0,
+                1.0,
+            ]);
+            let torso_ndc_x = torso[0] / torso[3];
+            assert!(
+                torso_ndc_x > 0.05 && torso_ndc_x < 0.45,
+                "boss torso at fov={fov} must sit slightly right-of-center clear of left card, got ndc_x={torso_ndc_x}"
+            );
+        }
+
+        // Larger scale_mul scales the reared framing height proportionally.
+        let mut scaled_boss = boss.clone();
+        scaled_boss.scale_mul = 1.5;
+        let framed_scaled = title_view(close_view, &scaled_boss, 90.0);
+        let expected_scaled_z = 100.0 + (180.0 * 1.5 * 2.15 * 0.46) as f32;
+        assert!(
+            (framed_scaled.eye[2] - expected_scaled_z).abs() < 1e-2,
+            "scale_mul > 1.0 must scale reared framing height, got {}",
+            framed_scaled.eye[2]
+        );
 
         // Degenerate / non-finite positions leave view untouched.
         let mut bad_boss = boss;

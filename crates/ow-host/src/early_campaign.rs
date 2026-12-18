@@ -276,6 +276,12 @@ const BOSS_INTRO_TRIGGER_RANGE_UU: f32 = 1_200.0;
 const ENEMY_AGGRO_RANGE_UU: f32 = 1_500.0;
 /// Distance (uu) within which hostile story actors enter melee attack animation (`UNVERIFIED`).
 const ENEMY_MELEE_RANGE_UU: f32 = 220.0;
+/// Minimum XY separation between active hostile story actors so escorts flank beside bosses
+/// instead of stacking on top of one another (`UNVERIFIED` host combat spacing).
+const HOSTILE_MIN_PAIRWISE_SEPARATION_UU: f64 = 135.0;
+/// Base critical-hit damage multiplier for upper head/face sphere hits on story hostiles
+/// (`UNVERIFIED` host stand-in; standard BL2 base crit multiplier is 2.0x).
+pub const EARLY_CAMPAIGN_CRIT_MULTIPLIER: f32 = 2.0;
 /// Distance (uu) within which friendly NPCs turn to face the player (`UNVERIFIED`).
 const NPC_LOOK_AT_RANGE_UU: f32 = 900.0;
 /// Maximum single-tick `dt_sec` accepted before clamping (`UNVERIFIED` safety bound).
@@ -532,6 +538,9 @@ pub struct EarlyCampaignDamageOutcome {
     pub xp_reward: u32,
     /// World-space feet positions where defeated bosses should drop rolled loot (**UNVERIFIED**).
     pub loot_drop_positions: Vec<[f32; 3]>,
+    /// `true` when at least one hit landed inside an enemy/boss upper head/face critical sphere
+    /// and applied [`EARLY_CAMPAIGN_CRIT_MULTIPLIER`] (`UNVERIFIED` host crit detection).
+    pub is_critical: bool,
 }
 
 /// Dynamically discovered runtime world-space coordinates (`[x, y, z]` uu) for Chapter 1
@@ -2169,6 +2178,7 @@ pub struct EarlyCampaignController {
     prev_boss_progress: f32,
     active_boss_intro_key: Option<&'static str>,
     kd_flavortext_sfx_emitted: bool,
+    last_player_pos_uu: Option<[f32; 3]>,
     next_dialog_line_id: u64,
     next_discovery_seq: u64,
     next_fanfare_seq: u64,
@@ -2315,6 +2325,7 @@ impl EarlyCampaignController {
             prev_boss_progress: 0.0,
             active_boss_intro_key: None,
             kd_flavortext_sfx_emitted: false,
+            last_player_pos_uu: None,
             next_dialog_line_id: 1,
             next_discovery_seq: 1,
             next_fanfare_seq: 1,
@@ -3023,6 +3034,7 @@ impl EarlyCampaignController {
         let dt = sanitize_dt(dt_sec);
         let player_pos_valid = is_finite_vec3(player_pos_uu);
         let safe_player_pos = if player_pos_valid {
+            self.last_player_pos_uu = Some(player_pos_uu);
             player_pos_uu
         } else {
             self.spawn_origin_uu
@@ -3353,15 +3365,27 @@ impl EarlyCampaignController {
             }
             let eff_r = f64::from(radius_uu) + f64::from(actor.hit_radius_uu());
             let hit_center = actor.hit_center_uu();
+            let hits_head = is_headshot_hit(
+                actor.archetype,
+                actor.feet_pos_uu,
+                actor.yaw_rad,
+                hit_pos_uu,
+                radius_uu,
+            );
             let hits_torso = dist_sq_f64(hit_pos_uu, hit_center)
                 .is_some_and(|d2| d2 <= eff_r * eff_r);
             let hits_feet = dist_sq_f64(hit_pos_uu, actor.feet_pos_uu)
                 .is_some_and(|d2| d2 <= eff_r * eff_r);
-            if !hits_torso && !hits_feet {
+            if !hits_torso && !hits_feet && !hits_head {
                 continue;
             }
 
-            let mut remaining = damage;
+            let mut remaining = if hits_head {
+                outcome.is_critical = true;
+                damage * EARLY_CAMPAIGN_CRIT_MULTIPLIER
+            } else {
+                damage
+            };
             let mut dealt = 0.0f32;
             if actor.shield > 0.0 {
                 let absorbed = actor.shield.min(remaining);
@@ -4245,14 +4269,16 @@ impl EarlyCampaignController {
         }
 
         if let Some(boss_key) = boss_to_trigger {
-            self.trigger_boss_intro_once(boss_key);
+            self.trigger_boss_intro_once(boss_key, player_pos_uu);
         }
     }
 
-    fn trigger_boss_intro_once(&mut self, boss_key: &'static str) {
+    fn trigger_boss_intro_once(&mut self, boss_key: &'static str, player_pos_uu: [f32; 3]) {
         if !self.save.record_boss_intro_shown(boss_key) {
             return;
         }
+        let aggro_sq = f64::from(ENEMY_AGGRO_RANGE_UU) * f64::from(ENEMY_AGGRO_RANGE_UU);
+        let player_valid = is_finite_vec3(player_pos_uu);
         if let Some(mut spec) = early_game_boss_intro_spec(boss_key) {
             if let Some(localized_name) = self.text_catalog.boss_display_name(boss_key) {
                 spec.title = localized_name.to_string();
@@ -4261,11 +4287,21 @@ impl EarlyCampaignController {
             self.prev_boss_progress = 0.0;
             self.active_boss_intro_key = Some(boss_key);
             // Guarantee a brief post-titlecard windup so hostiles never instant-hit on the first
-            // live frame after the boss intro freeze-frame ends (`UNVERIFIED` host tuning).
+            // live frame after the boss intro freeze-frame ends (`UNVERIFIED` host tuning), and
+            // orient the boss + nearby aggro'd escorts cleanly toward `player_pos_uu`.
             for actor in &mut self.actors {
                 if actor.hostile && actor.alive {
                     actor.attack_cooldown_sec = actor.attack_cooldown_sec.max(0.85);
                     actor.ranged_cooldown_sec = actor.ranged_cooldown_sec.max(1.4);
+                    if player_valid
+                        && actor.visible
+                        && (actor.boss_key == Some(boss_key)
+                            || dist_sq_f64(actor.feet_pos_uu, player_pos_uu)
+                                .is_some_and(|d2| d2 <= aggro_sq))
+                    {
+                        actor.yaw_rad =
+                            yaw_toward_f32(actor.feet_pos_uu, player_pos_uu, actor.yaw_rad);
+                    }
                 }
             }
         }
@@ -4351,6 +4387,16 @@ impl EarlyCampaignController {
 
             if actor.hostile {
                 if hostile_frozen {
+                    // Keep the active boss and nearby aggro'd escorts oriented toward the player
+                    // during the title-card freeze without moving or attacking.
+                    if player_pos_valid
+                        && (self.active_boss_intro_key == actor.boss_key
+                            || dist_sq_f64(actor.feet_pos_uu, player_pos_uu)
+                                .is_some_and(|d2| d2 <= aggro_sq))
+                    {
+                        actor.yaw_rad =
+                            yaw_toward_f32(actor.feet_pos_uu, player_pos_uu, actor.yaw_rad);
+                    }
                     continue;
                 }
                 actor.anim_time_sec = wrap_anim_time(actor.anim_time_sec + dt);
@@ -4376,15 +4422,17 @@ impl EarlyCampaignController {
                     let preferred_range = f64::from(profile.preferred_range_uu);
                     let attack_range = f64::from(profile.attack_range_uu);
 
-                    // Chase player on XY while respecting a clean arena leash around `home_pos_uu`.
+                    // Chase player on XY up to `preferred_range` (no overshoot) while respecting
+                    // the arena leash around `home_pos_uu`. Radial `min_standoff_uu` push-out and
+                    // pairwise flank separation run cleanly in `separate_active_hostiles`.
                     let mut chased = false;
-                    if dt > 0.0 && dist > preferred_range && profile.move_speed_uu_per_sec > 0.0 {
+                    if dt > 0.0 && profile.move_speed_uu_per_sec > 0.0 {
                         let dx = f64::from(player_pos_uu[0]) - f64::from(actor.feet_pos_uu[0]);
                         let dy = f64::from(player_pos_uu[1]) - f64::from(actor.feet_pos_uu[1]);
                         let xy_dist = sqrt_f64(dx * dx + dy * dy);
-                        if xy_dist.is_finite() && xy_dist > 1e-3 {
+                        if xy_dist.is_finite() && xy_dist > preferred_range && xy_dist > 1e-3 {
                             let step = (f64::from(profile.move_speed_uu_per_sec) * f64::from(dt))
-                                .min((xy_dist - preferred_range * 0.85).max(0.0));
+                                .min((xy_dist - preferred_range).max(0.0));
                             if step > 0.0 {
                                 let cand = [
                                     (f64::from(actor.feet_pos_uu[0]) + dx / xy_dist * step) as f32,
@@ -4658,6 +4706,13 @@ impl EarlyCampaignController {
                     }
                 }
             }
+        }
+
+        // Pairwise hostile separation (>= 135 uu XY) + final player min-standoff push-out so
+        // flanking minions spread around bosses and never clip into the player's camera plane
+        // (`UNVERIFIED` host combat spacing).
+        if !hostile_frozen && dt > 0.0 {
+            separate_active_hostiles(&mut self.actors, player_pos_uu, player_pos_valid, f64::from(dt));
         }
 
         self.pending_world_sfx.extend(attack_sfx);
@@ -5619,17 +5674,30 @@ impl EarlyCampaignController {
     }
 
     fn build_actor_poses(&self) -> Vec<EarlyCampaignActorPose> {
+        let aggro_sq = f64::from(ENEMY_AGGRO_RANGE_UU) * f64::from(ENEMY_AGGRO_RANGE_UU);
         self.actors
             .iter()
             .filter(|a| a.visible)
             .map(|a| {
                 let mut pose = a.to_pose(self.npc_marker_for(a));
-                if a.alive && self.active_boss_intro_key == Some(a.id.as_str())
+                if a.alive
+                    && self.active_boss_intro_key == Some(a.id.as_str())
                     && a.archetype == StoryActorArchetype::BossKnuckleDragger
                 {
                     // The title pose never advances or replaces the paused combat state.
                     pose.anim_role = StoryAnimRole::TitleCard;
                     pose.anim_time_sec = crate::overlay::boss_title_pose_time(self.boss_intro.progress());
+                    if let Some(player_pos) = self.last_player_pos_uu {
+                        pose.yaw_rad = yaw_toward_f32(a.feet_pos_uu, player_pos, pose.yaw_rad);
+                    }
+                } else if a.alive
+                    && a.hostile
+                    && self.active_boss_intro_key.is_some()
+                    && let Some(player_pos) = self.last_player_pos_uu
+                    && (self.active_boss_intro_key == a.boss_key
+                        || dist_sq_f64(a.feet_pos_uu, player_pos).is_some_and(|d2| d2 <= aggro_sq))
+                {
+                    pose.yaw_rad = yaw_toward_f32(a.feet_pos_uu, player_pos, pose.yaw_rad);
                 }
                 pose
             })
@@ -6438,6 +6506,7 @@ fn build_spawn_anchored_portals(
 struct HostileCombatProfile {
     move_speed_uu_per_sec: f32,
     preferred_range_uu: f32,
+    min_standoff_uu: f32,
     attack_range_uu: f32,
     leash_radius_uu: f32,
     attack_cooldown_sec: f32,
@@ -6449,12 +6518,13 @@ struct HostileCombatProfile {
 const fn hostile_combat_profile(archetype: StoryActorArchetype) -> HostileCombatProfile {
     match archetype {
         // Level 1 opening minion profile (`UNVERIFIED` host stand-in balanced for unshielded
-        // Level 1 survivability during the Windshear Waste Knuckle Dragger opening exchange).
+        // Level 1 survivability and zero near-camera clipping during the Windshear Waste exchange).
         StoryActorArchetype::BullymongMonglet | StoryActorArchetype::SkagPup => {
             HostileCombatProfile {
                 move_speed_uu_per_sec: 225.0,
-                preferred_range_uu: 145.0,
-                attack_range_uu: ENEMY_MELEE_RANGE_UU,
+                preferred_range_uu: 200.0,
+                min_standoff_uu: 185.0,
+                attack_range_uu: 260.0,
                 leash_radius_uu: 1_500.0,
                 attack_cooldown_sec: 1.75,
                 attack_damage: 5.0,
@@ -6463,19 +6533,21 @@ const fn hostile_combat_profile(archetype: StoryActorArchetype) -> HostileCombat
         }
         StoryActorArchetype::BullymongAdult => HostileCombatProfile {
             move_speed_uu_per_sec: 235.0,
-            preferred_range_uu: 170.0,
-            attack_range_uu: 240.0,
+            preferred_range_uu: 230.0,
+            min_standoff_uu: 210.0,
+            attack_range_uu: 290.0,
             leash_radius_uu: 1_600.0,
             attack_cooldown_sec: 1.45,
             attack_damage: 14.0,
             attack_kind: StoryAttackKind::Melee,
         },
         // Level 2 tutorial boss profile (`UNVERIFIED` host stand-in balanced for unshielded
-        // Level 1 opening survivability without instant FFYL).
+        // Level 1 opening survivability without instant FFYL or near-camera penetration).
         StoryActorArchetype::BossKnuckleDragger => HostileCombatProfile {
             move_speed_uu_per_sec: 215.0,
-            preferred_range_uu: 185.0,
-            attack_range_uu: 260.0,
+            preferred_range_uu: 275.0,
+            min_standoff_uu: 255.0,
+            attack_range_uu: 340.0,
             leash_radius_uu: 1_800.0,
             attack_cooldown_sec: 2.1,
             attack_damage: 11.0,
@@ -6483,8 +6555,9 @@ const fn hostile_combat_profile(archetype: StoryActorArchetype) -> HostileCombat
         },
         StoryActorArchetype::BanditPsycho => HostileCombatProfile {
             move_speed_uu_per_sec: 285.0,
-            preferred_range_uu: 145.0,
-            attack_range_uu: ENEMY_MELEE_RANGE_UU,
+            preferred_range_uu: 185.0,
+            min_standoff_uu: 170.0,
+            attack_range_uu: 240.0,
             leash_radius_uu: 1_600.0,
             attack_cooldown_sec: 1.15,
             attack_damage: 13.0,
@@ -6493,6 +6566,7 @@ const fn hostile_combat_profile(archetype: StoryActorArchetype) -> HostileCombat
         StoryActorArchetype::BanditMarauder => HostileCombatProfile {
             move_speed_uu_per_sec: 205.0,
             preferred_range_uu: 560.0,
+            min_standoff_uu: 180.0,
             attack_range_uu: 1_150.0,
             leash_radius_uu: 1_500.0,
             attack_cooldown_sec: 1.55,
@@ -6502,6 +6576,7 @@ const fn hostile_combat_profile(archetype: StoryActorArchetype) -> HostileCombat
         StoryActorArchetype::BossBoom | StoryActorArchetype::BossBewm => HostileCombatProfile {
             move_speed_uu_per_sec: 215.0,
             preferred_range_uu: 500.0,
+            min_standoff_uu: 185.0,
             attack_range_uu: 1_250.0,
             leash_radius_uu: 1_800.0,
             attack_cooldown_sec: 1.65,
@@ -6511,6 +6586,7 @@ const fn hostile_combat_profile(archetype: StoryActorArchetype) -> HostileCombat
         StoryActorArchetype::BossCaptainFlynt => HostileCombatProfile {
             move_speed_uu_per_sec: 245.0,
             preferred_range_uu: 340.0,
+            min_standoff_uu: 210.0,
             attack_range_uu: 1_200.0,
             leash_radius_uu: 2_000.0,
             attack_cooldown_sec: 1.45,
@@ -6519,13 +6595,241 @@ const fn hostile_combat_profile(archetype: StoryActorArchetype) -> HostileCombat
         },
         _ => HostileCombatProfile {
             move_speed_uu_per_sec: 180.0,
-            preferred_range_uu: 180.0,
+            preferred_range_uu: 185.0,
+            min_standoff_uu: 165.0,
             attack_range_uu: ENEMY_MELEE_RANGE_UU,
             leash_radius_uu: 1_200.0,
             attack_cooldown_sec: 1.5,
             attack_damage: 10.0,
             attack_kind: StoryAttackKind::Melee,
         },
+    }
+}
+
+/// Returns `true` when a weapon impact at `hit_pos_uu` (with hit radius `radius_uu`) lands inside
+/// the upper head/face critical hit sphere of a hostile `archetype` standing at `feet_pos_uu`
+/// facing `yaw_rad` (`UNVERIFIED` host crit sphere calibration).
+pub fn is_headshot_hit(
+    archetype: StoryActorArchetype,
+    feet_pos_uu: [f32; 3],
+    yaw_rad: f32,
+    hit_pos_uu: [f32; 3],
+    radius_uu: f32,
+) -> bool {
+    if archetype.is_friendly_npc()
+        || !is_finite_vec3(feet_pos_uu)
+        || !is_finite_vec3(hit_pos_uu)
+        || !radius_uu.is_finite()
+        || radius_uu < 0.0
+    {
+        return false;
+    }
+    let h = archetype.capsule_height_uu();
+    let (z_frac, fwd_frac, r_frac, min_r, min_hit_z_frac) = match archetype {
+        StoryActorArchetype::BossKnuckleDragger
+        | StoryActorArchetype::BullymongAdult
+        | StoryActorArchetype::BullymongMonglet => (0.82f32, 0.18f32, 0.24f32, 22.0f32, 0.65f32),
+        StoryActorArchetype::SkagPup => (0.65, 0.25, 0.22, 18.0, 0.45),
+        _ => (0.86, 0.0, 0.18, 18.0, 0.68),
+    };
+    if hit_pos_uu[2] < feet_pos_uu[2] + min_hit_z_frac * h {
+        return false;
+    }
+    let yaw = if yaw_rad.is_finite() { f64::from(yaw_rad) } else { 0.0 };
+    let fwd = f64::from(fwd_frac * h);
+    let head_center = [
+        (f64::from(feet_pos_uu[0]) + cos_f64(yaw) * fwd) as f32,
+        (f64::from(feet_pos_uu[1]) + sin_f64(yaw) * fwd) as f32,
+        feet_pos_uu[2] + z_frac * h,
+    ];
+    let head_r = (r_frac * h).max(min_r);
+    // Cap radius contribution so wide AoE ground splashes never falsely register precision crits.
+    let eff_r = f64::from(head_r) + f64::from(radius_uu.min(28.0));
+    dist_sq_f64(hit_pos_uu, head_center).is_some_and(|d2| d2 <= eff_r * eff_r)
+}
+
+/// Smooth radial standoff push-out speed (uu/s) exceeding player sprint (`594 uu/s`) so hostiles
+/// slide cleanly back to `min_standoff_uu` without jarring single-frame teleports or camera-plane
+/// penetration (`UNVERIFIED` host standoff guard).
+const HOSTILE_STANDOFF_PUSH_SPEED_UU_PER_SEC: f64 = 900.0;
+
+/// Pushes a living hostile radially away from `player_pos_uu` in XY when closer than
+/// `target_standoff_uu` so enemy meshes never penetrate the player's near camera plane
+/// (`UNVERIFIED` host standoff guard).
+fn enforce_hostile_player_standoff(
+    actor: &mut ManagedStoryActor,
+    player_pos_uu: [f32; 3],
+    target_standoff_uu: f64,
+) {
+    if !target_standoff_uu.is_finite() || target_standoff_uu <= 0.0 {
+        return;
+    }
+    let rx = f64::from(actor.feet_pos_uu[0]) - f64::from(player_pos_uu[0]);
+    let ry = f64::from(actor.feet_pos_uu[1]) - f64::from(player_pos_uu[1]);
+    let xy_dist = sqrt_f64(rx * rx + ry * ry);
+    if !xy_dist.is_finite() || xy_dist >= target_standoff_uu {
+        return;
+    }
+    let (ux, uy) = if xy_dist > 1e-3 {
+        (rx / xy_dist, ry / xy_dist)
+    } else {
+        let yaw = if actor.yaw_rad.is_finite() {
+            f64::from(actor.yaw_rad)
+        } else {
+            0.0
+        };
+        (-cos_f64(yaw), -sin_f64(yaw))
+    };
+    let nx = (f64::from(player_pos_uu[0]) + ux * target_standoff_uu) as f32;
+    let ny = (f64::from(player_pos_uu[1]) + uy * target_standoff_uu) as f32;
+    if nx.is_finite() && ny.is_finite() {
+        actor.feet_pos_uu[0] = nx;
+        actor.feet_pos_uu[1] = ny;
+    }
+}
+
+/// Applies a deterministic pairwise XY separation pass (`>= HOSTILE_MIN_PAIRWISE_SEPARATION_UU`)
+/// across visible living hostiles so escorts flank laterally beside bosses instead of stacking,
+/// interleaved with a velocity-bounded player min-standoff push-out so both invariants converge
+/// smoothly without single-frame teleports (`UNVERIFIED` host combat spacing).
+fn separate_active_hostiles(
+    actors: &mut [ManagedStoryActor],
+    player_pos_uu: [f32; 3],
+    player_pos_valid: bool,
+    dt_sec: f64,
+) {
+    let active: Vec<usize> = actors
+        .iter()
+        .enumerate()
+        .filter_map(|(i, a)| (a.visible && a.alive && a.hostile).then_some(i))
+        .collect();
+    let max_push = if dt_sec.is_finite() && dt_sec > 0.0 {
+        HOSTILE_STANDOFF_PUSH_SPEED_UU_PER_SEC * dt_sec
+    } else {
+        0.0
+    };
+    let target_standoffs: Vec<f64> = active
+        .iter()
+        .map(|&idx| {
+            let min_standoff =
+                f64::from(hostile_combat_profile(actors[idx].archetype).min_standoff_uu);
+            if !player_pos_valid {
+                return min_standoff;
+            }
+            let rx = f64::from(actors[idx].feet_pos_uu[0]) - f64::from(player_pos_uu[0]);
+            let ry = f64::from(actors[idx].feet_pos_uu[1]) - f64::from(player_pos_uu[1]);
+            let cur_d = sqrt_f64(rx * rx + ry * ry);
+            if cur_d.is_finite() && cur_d < min_standoff {
+                (cur_d + max_push).min(min_standoff)
+            } else {
+                min_standoff
+            }
+        })
+        .collect();
+    let aggro_sq = f64::from(ENEMY_AGGRO_RANGE_UU) * f64::from(ENEMY_AGGRO_RANGE_UU);
+    let iterations = if active.len() >= 2 { 8 } else { 1 };
+    for _ in 0..iterations {
+        let mut moved_any = false;
+        if active.len() >= 2 {
+            for a_pos in 0..active.len() {
+                for b_pos in (a_pos + 1)..active.len() {
+                    let i = active[a_pos];
+                    let j = active[b_pos];
+                    let dx = f64::from(actors[j].feet_pos_uu[0]) - f64::from(actors[i].feet_pos_uu[0]);
+                    let dy = f64::from(actors[j].feet_pos_uu[1]) - f64::from(actors[i].feet_pos_uu[1]);
+                    let d = sqrt_f64(dx * dx + dy * dy);
+                    if !d.is_finite() || d >= HOSTILE_MIN_PAIRWISE_SEPARATION_UU {
+                        continue;
+                    }
+                    let flank_sign = if (a_pos + b_pos) % 2 == 0 { 1.0 } else { -1.0 };
+                    let (mut nx, mut ny) = if d > 1e-3 {
+                        (dx / d, dy / d)
+                    } else {
+                        (0.0, flank_sign)
+                    };
+                    // When overlapping hostiles sit collinearly along the radial ray from the
+                    // player (e.g. a Monglet directly in front of Knuckle Dragger), steer
+                    // separation tangentially around the player so they flank left & right instead
+                    // of fighting the radial min-standoff boundary.
+                    if player_pos_valid {
+                        let mx = 0.5
+                            * (f64::from(actors[i].feet_pos_uu[0])
+                                + f64::from(actors[j].feet_pos_uu[0]))
+                            - f64::from(player_pos_uu[0]);
+                        let my = 0.5
+                            * (f64::from(actors[i].feet_pos_uu[1])
+                                + f64::from(actors[j].feet_pos_uu[1]))
+                            - f64::from(player_pos_uu[1]);
+                        let md = sqrt_f64(mx * mx + my * my);
+                        if md.is_finite() && md > 1e-3 {
+                            let rx = mx / md;
+                            let ry = my / md;
+                            let tx = -ry * flank_sign;
+                            let ty = rx * flank_sign;
+                            if d <= 1e-3 {
+                                nx = tx;
+                                ny = ty;
+                            } else {
+                                let radial_align = (nx * rx + ny * ry).abs();
+                                if radial_align > 0.75 {
+                                    let bx = nx * 0.25 + tx * 0.95;
+                                    let by = ny * 0.25 + ty * 0.95;
+                                    let bd = sqrt_f64(bx * bx + by * by);
+                                    if bd.is_finite() && bd > 1e-3 {
+                                        nx = bx / bd;
+                                        ny = by / bd;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let deficit = HOSTILE_MIN_PAIRWISE_SEPARATION_UU - d;
+                    // Boss holds center stage while flanking minions yield wider laterally.
+                    let (wi, wj) = match (actors[i].is_boss, actors[j].is_boss) {
+                        (true, false) => (0.25, 0.75),
+                        (false, true) => (0.75, 0.25),
+                        _ => (0.5, 0.5),
+                    };
+                    let ix = (f64::from(actors[i].feet_pos_uu[0]) - nx * deficit * wi) as f32;
+                    let iy = (f64::from(actors[i].feet_pos_uu[1]) - ny * deficit * wi) as f32;
+                    let jx = (f64::from(actors[j].feet_pos_uu[0]) + nx * deficit * wj) as f32;
+                    let jy = (f64::from(actors[j].feet_pos_uu[1]) + ny * deficit * wj) as f32;
+                    if ix.is_finite() && iy.is_finite() && jx.is_finite() && jy.is_finite() {
+                        actors[i].feet_pos_uu[0] = ix;
+                        actors[i].feet_pos_uu[1] = iy;
+                        actors[j].feet_pos_uu[0] = jx;
+                        actors[j].feet_pos_uu[1] = jy;
+                        moved_any = true;
+                    }
+                }
+            }
+        }
+        if player_pos_valid {
+            for (slot, &idx) in active.iter().enumerate() {
+                let before = actors[idx].feet_pos_uu;
+                enforce_hostile_player_standoff(
+                    &mut actors[idx],
+                    player_pos_uu,
+                    target_standoffs[slot],
+                );
+                if actors[idx].feet_pos_uu != before {
+                    moved_any = true;
+                }
+            }
+        }
+        if !moved_any {
+            break;
+        }
+    }
+    if player_pos_valid {
+        for &idx in &active {
+            if dist_sq_f64(actors[idx].feet_pos_uu, player_pos_uu)
+                .is_some_and(|d2| d2 <= aggro_sq)
+            {
+                actors[idx].yaw_rad =
+                    yaw_toward_f32(actors[idx].feet_pos_uu, player_pos_uu, actors[idx].yaw_rad);
+            }
+        }
     }
 }
 
@@ -10670,6 +10974,208 @@ mod tests {
         assert!(
             total_damage < 90.0,
             "Level 1 unshielded Vault Hunter (90 HP) must survive 3.8s opening exchange at 474 uu, took {total_damage}"
+        );
+    }
+
+    #[test]
+    fn knuckle_dragger_and_monglets_face_player_on_boss_intro_from_opposite_approach() {
+        let origin = [0.0, 0.0, 0.0];
+        let mut save = CampaignSaveState::new_game_opening();
+        save.mark_story_flag(FLAG_GOT_FIRST_GUN);
+        save.mark_story_flag(FLAG_GLACIAL_GATE_UNLOCKED);
+
+        let mut doors = DoorsState::empty();
+        let mut ctrl = EarlyCampaignController::for_map(
+            "Glacial_P",
+            origin,
+            save,
+            LevelTravelPortalSet::empty(),
+        );
+
+        // Knuckle Dragger spawns facing -X (yaw = PI). Approach from the +X side (180 deg behind
+        // his initial spawn heading) to mirror Glacial_P's arena turn where KD previously froze
+        // facing 180 deg away from Maya.
+        let kd_pos = ctrl.actor_position("knuckle_dragger").expect("KD");
+        let player_pos = [kd_pos[0] + 450.0, kd_pos[1] + 60.0, kd_pos[2]];
+
+        let f_trigger = ctrl.step(0.05, player_pos, 0.0, &mut doors);
+        assert!(f_trigger.boss_intro_card.is_some(), "must trigger KD boss intro");
+        assert!(f_trigger.hostile_attacks.is_empty(), "must stay frozen on trigger tick");
+
+        let angle_err = |a: f32, b: f32| -> f32 {
+            let mut d = (a - b) % std::f32::consts::TAU;
+            if d > std::f32::consts::PI {
+                d -= std::f32::consts::TAU;
+            } else if d < -std::f32::consts::PI {
+                d += std::f32::consts::TAU;
+            }
+            d.abs()
+        };
+
+        for id in ["knuckle_dragger", "glacial_monglet_1", "glacial_monglet_2"] {
+            let pose = f_trigger
+                .actors
+                .iter()
+                .find(|a| a.id == id)
+                .unwrap_or_else(|| panic!("missing {id}"));
+            let expected_yaw = yaw_toward_f32(pose.feet_pos_uu, player_pos, 0.0);
+            let err = angle_err(pose.yaw_rad, expected_yaw);
+            assert!(
+                err < 0.02,
+                "{id} must face player_pos on boss-intro trigger (yaw={}, expected={}, err={err})",
+                pose.yaw_rad,
+                expected_yaw
+            );
+            if id == "knuckle_dragger" {
+                assert_eq!(pose.anim_role, StoryAnimRole::TitleCard);
+            }
+        }
+
+        // Also check direct `build_actor_poses` during the active freeze window.
+        let poses = ctrl.build_actor_poses();
+        let kd_pose = poses.iter().find(|a| a.id == "knuckle_dragger").unwrap();
+        let expected_kd = yaw_toward_f32(kd_pose.feet_pos_uu, player_pos, 0.0);
+        assert!(
+            angle_err(kd_pose.yaw_rad, expected_kd) < 0.02,
+            "build_actor_poses must keep KD facing player during active boss intro"
+        );
+    }
+
+    #[test]
+    fn hostiles_enforce_min_standoff_and_pairwise_flank_separation_while_attacking() {
+        let origin = [0.0, 0.0, 0.0];
+        let mut save = CampaignSaveState::new_game_opening();
+        save.mark_story_flag(FLAG_GOT_FIRST_GUN);
+        save.mark_story_flag(FLAG_GLACIAL_GATE_UNLOCKED);
+        save.record_boss_intro_shown(BOSS_ID_KNUCKLE_DRAGGER);
+
+        let mut doors = DoorsState::empty();
+        let mut ctrl = EarlyCampaignController::for_map(
+            "Glacial_P",
+            origin,
+            save,
+            LevelTravelPortalSet::empty(),
+        );
+
+        let kd_start = ctrl.actor_position("knuckle_dragger").expect("KD");
+        // Stack both Monglets directly on top of KD and place the player inside KD's min standoff
+        // (110 uu) to stress BOTH radial push-out and pairwise flank separation.
+        for actor in &mut ctrl.actors {
+            if actor.id == "glacial_monglet_1" || actor.id == "glacial_monglet_2" {
+                actor.feet_pos_uu = kd_start;
+            }
+        }
+        let player_pos = [kd_start[0] - 110.0, kd_start[1], kd_start[2]];
+
+        let mut saw_kd_attack = false;
+        let mut saw_monglet_attack = false;
+        for step_idx in 0..100 {
+            let f = ctrl.step(0.05, player_pos, 0.0, &mut doors);
+            for atk in &f.hostile_attacks {
+                if atk.source_id == "knuckle_dragger" {
+                    saw_kd_attack = true;
+                } else if atk.source_id.starts_with("glacial_monglet_") {
+                    saw_monglet_attack = true;
+                }
+            }
+            // After the initial 0.2s smooth radial push-out settles from the synthetic 110 uu
+            // overlap, all hostiles must maintain min_standoff and >= 135 uu pairwise separation.
+            if step_idx < 4 {
+                continue;
+            }
+            let hostiles: Vec<&EarlyCampaignActorPose> =
+                f.actors.iter().filter(|a| a.hostile && a.alive).collect();
+            assert_eq!(hostiles.len(), 3, "expected KD + 2 Monglets");
+            for h in &hostiles {
+                let dx = f64::from(h.feet_pos_uu[0]) - f64::from(player_pos[0]);
+                let dy = f64::from(h.feet_pos_uu[1]) - f64::from(player_pos[1]);
+                let xy = sqrt_f64(dx * dx + dy * dy);
+                let min_expected = if h.archetype == StoryActorArchetype::BossKnuckleDragger {
+                    255.0
+                } else {
+                    185.0
+                };
+                assert!(
+                    xy >= min_expected - 0.5,
+                    "step {step_idx}: {} violated min_standoff ({xy} < {min_expected})",
+                    h.id
+                );
+            }
+            for i in 0..hostiles.len() {
+                for j in (i + 1)..hostiles.len() {
+                    let dx = f64::from(hostiles[j].feet_pos_uu[0])
+                        - f64::from(hostiles[i].feet_pos_uu[0]);
+                    let dy = f64::from(hostiles[j].feet_pos_uu[1])
+                        - f64::from(hostiles[i].feet_pos_uu[1]);
+                    let sep = sqrt_f64(dx * dx + dy * dy);
+                    assert!(
+                        sep >= 134.5,
+                        "step {step_idx}: {} and {} stacked too close ({sep} < 135 uu)",
+                        hostiles[i].id,
+                        hostiles[j].id
+                    );
+                }
+            }
+        }
+        assert!(
+            saw_kd_attack && saw_monglet_attack,
+            "KD ({saw_kd_attack}) and Monglets ({saw_monglet_attack}) must still attack within attack_range_uu"
+        );
+    }
+
+    #[test]
+    fn bullymong_and_knuckle_dragger_headshot_crit_detection_doubles_damage_cleanly() {
+        let origin = [0.0, 0.0, 0.0];
+        let mut save = CampaignSaveState::new_game_opening();
+        save.mark_story_flag(FLAG_GOT_FIRST_GUN);
+        save.mark_story_flag(FLAG_GLACIAL_GATE_UNLOCKED);
+        save.record_boss_intro_shown(BOSS_ID_KNUCKLE_DRAGGER);
+
+        let mut doors = DoorsState::empty();
+        let mut ctrl = EarlyCampaignController::for_map(
+            "Glacial_P",
+            origin,
+            save,
+            LevelTravelPortalSet::empty(),
+        );
+
+        let kd = ctrl
+            .actors
+            .iter()
+            .find(|a| a.id == "knuckle_dragger")
+            .expect("KD")
+            .clone();
+        let h = kd.archetype.capsule_height_uu();
+        let fwd_x = (cos_f64(f64::from(kd.yaw_rad)) * f64::from(0.18 * h)) as f32;
+        let fwd_y = (sin_f64(f64::from(kd.yaw_rad)) * f64::from(0.18 * h)) as f32;
+        let head_pos = [
+            kd.feet_pos_uu[0] + fwd_x,
+            kd.feet_pos_uu[1] + fwd_y,
+            kd.feet_pos_uu[2] + 0.82 * h,
+        ];
+        let torso_pos = [kd.feet_pos_uu[0], kd.feet_pos_uu[1], kd.feet_pos_uu[2] + 0.48 * h];
+
+        assert!(is_headshot_hit(kd.archetype, kd.feet_pos_uu, kd.yaw_rad, head_pos, 12.0));
+        assert!(!is_headshot_hit(kd.archetype, kd.feet_pos_uu, kd.yaw_rad, torso_pos, 12.0));
+        // Wide splash aimed at feet must NOT falsely crit.
+        assert!(!is_headshot_hit(kd.archetype, kd.feet_pos_uu, kd.yaw_rad, kd.feet_pos_uu, 250.0));
+        // Friendly NPCs never register crits.
+        assert!(!is_headshot_hit(StoryActorArchetype::Claptrap, [0.0; 3], 0.0, [0.0, 0.0, 85.0], 10.0));
+
+        // Body shot: 1.0x damage, is_critical = false.
+        let body_out = ctrl.apply_weapon_damage_at(torso_pos, 16.0, 10.0, &mut doors);
+        assert_eq!(body_out.hit_actor_ids, vec!["knuckle_dragger".to_string()]);
+        assert!(!body_out.is_critical, "torso hit must not be critical");
+        assert!((body_out.total_damage_dealt - 10.0).abs() < 1e-3);
+
+        // Headshot: 2.0x damage, is_critical = true.
+        let crit_out = ctrl.apply_weapon_damage_at(head_pos, 16.0, 10.0, &mut doors);
+        assert_eq!(crit_out.hit_actor_ids, vec!["knuckle_dragger".to_string()]);
+        assert!(crit_out.is_critical, "upper head/face hit must register critical");
+        assert!(
+            (crit_out.total_damage_dealt - 20.0).abs() < 1e-3,
+            "headshot must apply 2.0x crit multiplier, got {}",
+            crit_out.total_damage_dealt
         );
     }
 }

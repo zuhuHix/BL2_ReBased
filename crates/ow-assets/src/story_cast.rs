@@ -410,6 +410,18 @@ pub enum StoryAnimRole {
     IntroSpeech,
     /// Dedicated presentation track. Never classify it as a gameplay action.
     TitleCard,
+    /// Cooked terminal/console typing loop (`Anim_IntroShared_Claptrap.Typing_Loop`,
+    /// `Typing_Frustrated`; explicit role not in [`Self::ALL`]; **UNVERIFIED**).
+    Typing,
+    /// Cooked barge/door transition (`Anim_Glacial_Claptrap.Barge_Door_Enter` / `Exit` / `Idle`,
+    /// `ChargeDoor`; explicit role not in [`Self::ALL`]; **UNVERIFIED**).
+    DoorEnter,
+    /// Cooked blinded idle after Claptrap's eye is stolen (`Anim_Claptrap.idle_Blind*`; explicit
+    /// role not in [`Self::ALL`]; **UNVERIFIED**).
+    BlindIdle,
+    /// Cooked blinded locomotion after Claptrap's eye is stolen (`Anim_Claptrap.Blind_Move_F_var*`;
+    /// explicit role not in [`Self::ALL`]; **UNVERIFIED**).
+    BlindMove,
 }
 
 impl StoryAnimRole {
@@ -655,13 +667,27 @@ pub fn stabilize_cinematic_root_xy_drift(mesh: &SkeletalMesh, clip: &mut BoundCl
     rebase_root_motion(mesh, clip, false)
 }
 
-/// Remove the absolute scene origin (and any baked Matinee frame-0 vertical yaw) from large
-/// motion tracks. Cinematic playback keeps horizontal displacement relative to frame zero (rotated
-/// into the rebased heading), including on axis-converted root children. Anchored playback
+/// Reference freeze-pose timestamp (seconds) inside boss title-card clips such as
+/// `Titlecard_Knuckledragger` (midpoint of the `5.70..6.10 s` roar window; **UNVERIFIED** host
+/// calibration).
+pub const TITLE_CARD_FREEZE_POSE_REF_SEC: f32 = 5.90;
+
+/// Remove the absolute scene origin (and optionally any baked Matinee frame-0 vertical yaw) from
+/// large motion tracks. Cinematic playback keeps horizontal displacement relative to frame zero
+/// (rotated into the rebased heading), including on axis-converted root children. Anchored playback
 /// (`cinematic = false`) pins large horizontal drift (`> 48 uu`) and massive vertical cliff-drop
 /// elevation offsets (`> 96 uu`) back to bind pose while preserving normal bounce (`<= 96 uu`).
 /// **UNVERIFIED** host helper.
 fn rebase_root_motion(mesh: &SkeletalMesh, clip: &mut BoundClip, cinematic: bool) -> bool {
+    rebase_root_motion_inner(mesh, clip, cinematic, true)
+}
+
+fn rebase_root_motion_inner(
+    mesh: &SkeletalMesh,
+    clip: &mut BoundClip,
+    cinematic: bool,
+    rebase_frame0_yaw: bool,
+) -> bool {
     const MAX_IN_PLACE_XY_SPAN_UU: f64 = 48.0;
     const MAX_IN_PLACE_Z_SPAN_UU: f64 = 96.0;
     let Some(root_bone) = mesh.bones.first() else {
@@ -756,9 +782,13 @@ fn rebase_root_motion(mesh: &SkeletalMesh, clip: &mut BoundClip, cinematic: bool
         // When a Matinee root track bakes a starting world heading around vertical Z (e.g.
         // `ClaptrapIntro`'s `Bone_WheelFulcrum`), rebase frame-0 vertical yaw to bind forward so
         // the actor faces its host-controlled `yaw_rad` while preserving relative turns and tilt.
+        // `TitleCard` clips skip frame-0 yaw rebasing and instead align their freeze-pose heading
+        // via `align_title_card_freeze_heading` so an initial approach turn never misorients the
+        // roar/freeze pose.
         let mut inv_yaw_mesh: Option<[f64; 4]> = None;
         let mut inv_yaw_local: Option<[f64; 4]> = None;
-        if large_xy
+        if rebase_frame0_yaw
+            && large_xy
             && let Some(q0_local) = normalize_quat_f64(keys[0].rotation)
             && let Some(qb_local) = normalize_quat_f64(bone.bind.rotation)
         {
@@ -834,6 +864,318 @@ fn rebase_root_motion(mesh: &SkeletalMesh, clip: &mut BoundClip, cinematic: bool
     stabilized_any
 }
 
+/// Evaluates mesh-space bone transforms `(rotation, translation)` at `frame` for `clip` bound to
+/// `mesh` (falling back to each bone's bind transform where a track is absent or non-finite).
+fn eval_mesh_bone_poses_at_frame(
+    mesh: &SkeletalMesh,
+    clip: &BoundClip,
+    frame: usize,
+) -> Vec<([f64; 4], [f64; 3])> {
+    let mut world: Vec<([f64; 4], [f64; 3])> = Vec::with_capacity(mesh.bones.len());
+    for (idx, bone) in mesh.bones.iter().enumerate() {
+        let bind_r = normalize_quat_f64(bone.bind.rotation).unwrap_or([0.0, 0.0, 0.0, 1.0]);
+        let bind_t = if bone.bind.translation.iter().all(|c| c.is_finite()) {
+            [
+                f64::from(bone.bind.translation[0]),
+                f64::from(bone.bind.translation[1]),
+                f64::from(bone.bind.translation[2]),
+            ]
+        } else {
+            [0.0; 3]
+        };
+        let (local_r, local_t) = clip
+            .tracks
+            .get(idx)
+            .and_then(Option::as_ref)
+            .and_then(|keys| {
+                if keys.is_empty() {
+                    return None;
+                }
+                let k = &keys[frame.min(keys.len() - 1)];
+                let r = normalize_quat_f64(k.rotation)?;
+                if !k.translation.iter().all(|c| c.is_finite()) {
+                    return None;
+                }
+                Some((
+                    r,
+                    [
+                        f64::from(k.translation[0]),
+                        f64::from(k.translation[1]),
+                        f64::from(k.translation[2]),
+                    ],
+                ))
+            })
+            .unwrap_or((bind_r, bind_t));
+        if let Some(parent_idx) = bone.parent
+            && let Some(&(pr, pt)) = world.get(parent_idx)
+        {
+            let wr = quat_mul_f64(pr, local_r);
+            let rt = quat_rotate_vec_f64(pr, local_t);
+            world.push((wr, [pt[0] + rt[0], pt[1] + rt[1], pt[2] + rt[2]]));
+        } else {
+            world.push((local_r, local_t));
+        }
+    }
+    world
+}
+
+/// Aligns a `StoryAnimRole::TitleCard` clip's rigid-body vertical Z yaw so the character's roaring
+/// face and chest face local `+X` (`0 rad`) at `freeze_time_sec` (e.g. `5.90 s` inside
+/// `Titlecard_Knuckledragger`, where frame 0 faces `+98°` during the cliff leap while the roar
+/// freeze window faces `+18°..+24°`; **UNVERIFIED** host helper).
+///
+/// Prefers the anatomical `Head`/`Hips` and `LJaw`/`RJaw` horizontal facing direction when those
+/// bones exist on `mesh`, falling back to the tracked root/pelvis bone rotation delta relative to
+/// bind pose on simpler skeletons. Returns `true` if a non-trivial Z-yaw rebase was applied.
+pub fn align_title_card_freeze_heading(
+    mesh: &SkeletalMesh,
+    clip: &mut BoundClip,
+    freeze_time_sec: f32,
+) -> bool {
+    let Some(root_bone) = mesh.bones.first() else {
+        return false;
+    };
+    if root_bone.parent.is_some() || clip.frame_count == 0 {
+        return false;
+    }
+    let Some(root_rot_unit) = normalize_quat_f64(root_bone.bind.rotation) else {
+        return false;
+    };
+    let ref_frame = if freeze_time_sec.is_finite()
+        && freeze_time_sec > 0.0
+        && clip.frame_rate.is_finite()
+        && clip.frame_rate > 0.0
+    {
+        let raw = f64::from(freeze_time_sec) * f64::from(clip.frame_rate);
+        if raw.is_finite() && raw >= 0.0 {
+            (raw.round() as usize).min(clip.frame_count - 1)
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+
+    let world = eval_mesh_bone_poses_at_frame(mesh, clip, ref_frame);
+
+    // 1. Prefer anatomical face/chest horizontal direction (Head relative to Hips/Pelvis, plus
+    //    LJaw->RJaw perpendicular face normal when present).
+    let find_bone = |exact: &[&str]| -> Option<usize> {
+        mesh.bones
+            .iter()
+            .position(|b| exact.iter().any(|n| b.name.eq_ignore_ascii_case(n)))
+    };
+    let hips_idx = find_bone(&["Hips", "Pelvis", "Bip01_Pelvis"]);
+    let head_idx = find_bone(&["Head", "Bip01_Head"]);
+    let rjaw_idx = find_bone(&["RJaw"]);
+    let ljaw_idx = find_bone(&["LJaw"]);
+
+    let mut heading_dir: Option<[f64; 2]> = None;
+    let torso_unit = hips_idx.zip(head_idx).and_then(|(hi, head_i)| {
+        let dx = world[head_i].1[0] - world[hi].1[0];
+        let dy = world[head_i].1[1] - world[hi].1[1];
+        let len_sq = dx * dx + dy * dy;
+        if len_sq.is_finite() && len_sq >= 25.0 {
+            let inv = 1.0 / ow_core::num::sqrt_f64(len_sq);
+            Some([dx * inv, dy * inv])
+        } else {
+            None
+        }
+    });
+    let jaw_unit = ljaw_idx.zip(rjaw_idx).and_then(|(li, ri)| {
+        // In UE3 +X forward / +Y right, LJaw->RJaw points along +Y (right), so (+dy, -dx) points
+        // along +X (face forward).
+        let lr_x = world[ri].1[0] - world[li].1[0];
+        let lr_y = world[ri].1[1] - world[li].1[1];
+        let fx = lr_y;
+        let fy = -lr_x;
+        let len_sq = fx * fx + fy * fy;
+        if len_sq.is_finite() && len_sq >= 1.0 {
+            let inv = 1.0 / ow_core::num::sqrt_f64(len_sq);
+            Some([fx * inv, fy * inv])
+        } else {
+            None
+        }
+    });
+    match (torso_unit, jaw_unit) {
+        (Some(t), Some(j)) => {
+            if t[0] * j[0] + t[1] * j[1] > 0.0 {
+                let sx = t[0] + j[0];
+                let sy = t[1] + j[1];
+                let len_sq = sx * sx + sy * sy;
+                if len_sq.is_finite() && len_sq > 1e-6 {
+                    let inv = 1.0 / ow_core::num::sqrt_f64(len_sq);
+                    heading_dir = Some([sx * inv, sy * inv]);
+                }
+            } else {
+                heading_dir = Some(t);
+            }
+        }
+        (Some(t), None) => heading_dir = Some(t),
+        (None, Some(j)) => heading_dir = Some(j),
+        (None, None) => {}
+    }
+
+    // 2. Fallback for skeletons without named Head/Hips (e.g. Claptrap or synthetic root/pelvis
+    //    rigs): measure the first tracked root-level bone's mesh-space yaw delta from bind pose at
+    //    `ref_frame`.
+    if heading_dir.is_none() {
+        let max_bones = mesh.bones.len().min(clip.tracks.len());
+        for bone_idx in 0..max_bones {
+            let bone = &mesh.bones[bone_idx];
+            let parent_rot = match (bone_idx, bone.parent) {
+                (0, None) => [0.0, 0.0, 0.0, 1.0],
+                (_, Some(0)) => root_rot_unit,
+                _ => continue,
+            };
+            let Some(Some(keys)) = clip.tracks.get(bone_idx) else {
+                continue;
+            };
+            if keys.is_empty() {
+                continue;
+            }
+            let k = &keys[ref_frame.min(keys.len() - 1)];
+            let Some(qk_local) = normalize_quat_f64(k.rotation) else {
+                continue;
+            };
+            let Some(qb_local) = normalize_quat_f64(bone.bind.rotation) else {
+                continue;
+            };
+            let inv_parent_rot = quat_conj_f64(parent_rot);
+            let q_delta_local = quat_mul_f64(qk_local, quat_conj_f64(qb_local));
+            let q_delta_mesh = quat_mul_f64(parent_rot, quat_mul_f64(q_delta_local, inv_parent_rot));
+            let fwd = quat_rotate_vec_f64(q_delta_mesh, [1.0, 0.0, 0.0]);
+            let xy_sq = fwd[0] * fwd[0] + fwd[1] * fwd[1];
+            if xy_sq.is_finite() && xy_sq > 0.0225 {
+                let inv = 1.0 / ow_core::num::sqrt_f64(xy_sq);
+                let cand = [fwd[0] * inv, fwd[1] * inv];
+                // Keep scanning direct children if bone 0 is an unrotated root wrapper.
+                let is_nontrivial = (cand[0] - 1.0).abs() > 1e-3 || cand[1].abs() > 1e-3;
+                if is_nontrivial || bone_idx > 0 {
+                    heading_dir = Some(cand);
+                    if is_nontrivial {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let Some([hx, hy]) = heading_dir else {
+        return false;
+    };
+    let facing_yaw = ow_core::num::atan2_f64(hy, hx);
+    if !facing_yaw.is_finite() || facing_yaw.abs() <= 0.01 {
+        return false;
+    }
+    let half = -0.5 * facing_yaw;
+    let inv_ym = [0.0, 0.0, ow_core::num::sin_f64(half), ow_core::num::cos_f64(half)];
+    if !inv_ym.iter().all(|c| c.is_finite()) {
+        return false;
+    }
+
+    // Apply mesh-space rigid-body Z rotation `-facing_yaw` to bone 0 when tracked (rotating the
+    // entire hierarchy cleanly regardless of bone 0's axis-conversion quaternion), or else to
+    // every tracked direct child of bone 0.
+    let root_tracked = clip
+        .tracks
+        .first()
+        .and_then(Option::as_ref)
+        .is_some_and(|keys| !keys.is_empty());
+    if root_tracked {
+        let Some(Some(keys)) = clip.tracks.first_mut() else {
+            return false;
+        };
+        let bind_t = root_bone.bind.translation;
+        let bind_f = if bind_t.iter().all(|c| c.is_finite()) {
+            [f64::from(bind_t[0]), f64::from(bind_t[1]), f64::from(bind_t[2])]
+        } else {
+            [0.0; 3]
+        };
+        let mut wrote_any = false;
+        for k in keys.iter_mut() {
+            if k.translation.iter().all(|c| c.is_finite()) {
+                let d = [
+                    f64::from(k.translation[0]) - bind_f[0],
+                    f64::from(k.translation[1]) - bind_f[1],
+                    f64::from(k.translation[2]) - bind_f[2],
+                ];
+                let rd = quat_rotate_vec_f64(inv_ym, d);
+                let next_t = [
+                    (bind_f[0] + rd[0]) as f32,
+                    (bind_f[1] + rd[1]) as f32,
+                    (bind_f[2] + rd[2]) as f32,
+                ];
+                if next_t.iter().all(|c| c.is_finite()) {
+                    k.translation = next_t;
+                    wrote_any = true;
+                }
+            }
+            if let Some(kr) = normalize_quat_f64(k.rotation) {
+                let rq = quat_mul_f64(inv_ym, kr);
+                let next_q = [rq[0] as f32, rq[1] as f32, rq[2] as f32, rq[3] as f32];
+                if next_q.iter().all(|c| c.is_finite()) {
+                    k.rotation = next_q;
+                    wrote_any = true;
+                }
+            }
+        }
+        return wrote_any;
+    }
+
+    let inv_parent_rot = quat_conj_f64(root_rot_unit);
+    let inv_yl = quat_mul_f64(inv_parent_rot, quat_mul_f64(inv_ym, root_rot_unit));
+    if !inv_yl.iter().all(|c| c.is_finite()) {
+        return false;
+    }
+    let mut wrote_any = false;
+    let max_bones = mesh.bones.len().min(clip.tracks.len());
+    for bone_idx in 1..max_bones {
+        if mesh.bones[bone_idx].parent != Some(0) {
+            continue;
+        }
+        let Some(Some(keys)) = clip.tracks.get_mut(bone_idx) else {
+            continue;
+        };
+        let bind_t = mesh.bones[bone_idx].bind.translation;
+        let bind_f = if bind_t.iter().all(|c| c.is_finite()) {
+            [f64::from(bind_t[0]), f64::from(bind_t[1]), f64::from(bind_t[2])]
+        } else {
+            [0.0; 3]
+        };
+        for k in keys.iter_mut() {
+            if k.translation.iter().all(|c| c.is_finite()) {
+                let d_local = [
+                    f64::from(k.translation[0]) - bind_f[0],
+                    f64::from(k.translation[1]) - bind_f[1],
+                    f64::from(k.translation[2]) - bind_f[2],
+                ];
+                let d_mesh = quat_rotate_vec_f64(root_rot_unit, d_local);
+                let r_mesh = quat_rotate_vec_f64(inv_ym, d_mesh);
+                let r_local = quat_rotate_vec_f64(inv_parent_rot, r_mesh);
+                let next_t = [
+                    (bind_f[0] + r_local[0]) as f32,
+                    (bind_f[1] + r_local[1]) as f32,
+                    (bind_f[2] + r_local[2]) as f32,
+                ];
+                if next_t.iter().all(|c| c.is_finite()) {
+                    k.translation = next_t;
+                    wrote_any = true;
+                }
+            }
+            if let Some(kr) = normalize_quat_f64(k.rotation) {
+                let rq = quat_mul_f64(inv_yl, kr);
+                let next_q = [rq[0] as f32, rq[1] as f32, rq[2] as f32, rq[3] as f32];
+                if next_q.iter().all(|c| c.is_finite()) {
+                    k.rotation = next_q;
+                    wrote_any = true;
+                }
+            }
+        }
+    }
+    wrote_any
+}
+
 /// Computes `(ground_offset_z_uu, bounds_height_uu)` directly from decoded [`SkeletalMesh`] vertex
 /// Z positions, falling back cleanly to the mesh prefix's bounds when no finite vertices exist.
 ///
@@ -895,6 +1237,60 @@ pub fn score_story_anim_for_role(sequence_name: &str, role: StoryAnimRole) -> Op
 
     match role {
         StoryAnimRole::TitleCard => None,
+        StoryAnimRole::Typing => {
+            if n == "typing_loop" {
+                return Some(100);
+            }
+            if n == "typing_frustrated" {
+                return Some(92);
+            }
+            if n == "idle_typing_mad_loop" {
+                return Some(84);
+            }
+            // Keep `idle_typing_loop` below `Work`'s score (80) so `classify_story_anim_role`
+            // preserves its existing `StoryAnimRole::Work` classification while still scoring
+            // positively when `Typing` is queried directly.
+            if n == "idle_typing_loop" {
+                return Some(75);
+            }
+            None
+        }
+        StoryAnimRole::DoorEnter => {
+            if n == "barge_door_enter" {
+                return Some(100);
+            }
+            if n == "barge_door_exit" {
+                return Some(88);
+            }
+            if n == "barge_door_idle" {
+                return Some(82);
+            }
+            if n == "chargedoor" {
+                return Some(76);
+            }
+            None
+        }
+        StoryAnimRole::BlindIdle => {
+            if n == "idle_blind" {
+                return Some(100);
+            }
+            if n.starts_with("idle_blind_var") {
+                return Some(94);
+            }
+            if n.starts_with("idle_blind_panic") {
+                return Some(88);
+            }
+            None
+        }
+        StoryAnimRole::BlindMove => {
+            if n == "blind_move_f_var1" {
+                return Some(100);
+            }
+            if n.starts_with("blind_move_f") {
+                return Some(94);
+            }
+            None
+        }
         StoryAnimRole::Death => {
             if n.contains("neardeath") {
                 return None;
@@ -1202,9 +1598,13 @@ pub fn score_story_anim_for_role(sequence_name: &str, role: StoryAnimRole) -> Op
 /// **UNVERIFIED** in the running game).
 pub fn classify_story_anim_role(sequence_name: &str) -> Option<StoryAnimRole> {
     // Check Death before Attack so elemental deaths like `Death_Fire_var1` never classify as Attack.
-    const ORDER: [StoryAnimRole; 9] = [
+    const ORDER: [StoryAnimRole; 13] = [
         StoryAnimRole::IntroDig,
         StoryAnimRole::IntroSpeech,
+        StoryAnimRole::DoorEnter,
+        StoryAnimRole::BlindMove,
+        StoryAnimRole::BlindIdle,
+        StoryAnimRole::Typing,
         StoryAnimRole::Death,
         StoryAnimRole::Attack,
         StoryAnimRole::Move,
@@ -3423,8 +3823,25 @@ fn title_card_candidate(set: &str, name: &str, hints: &[&str]) -> bool {
     let Some(subject) = path_leaf(set).strip_prefix("anim_") else {
         return false;
     };
-    hints.iter().any(|hint| hint.eq_ignore_ascii_case(set))
-        && name.to_ascii_lowercase().strip_prefix("titlecard_") == Some(subject)
+    if !hints.iter().any(|hint| hint.eq_ignore_ascii_case(set)) {
+        return false;
+    }
+    let lower_name = name.to_ascii_lowercase();
+    let Some(suffix) = lower_name.strip_prefix("titlecard_") else {
+        return false;
+    };
+    if suffix == subject {
+        return true;
+    }
+    // Map-scoped actor AnimSets (e.g. `Anim_Glacial.Anim_Glacial_Claptrap`) can carry co-starring
+    // boss title cards (e.g. `Titlecard_Knuckledragger_Claptrap`) whose trailing actor token
+    // matches the set's actor token (`claptrap`).
+    if let Some((_, set_actor)) = subject.rsplit_once('_')
+        && let Some((_, clip_actor)) = suffix.rsplit_once('_')
+    {
+        return !set_actor.is_empty() && set_actor == clip_actor;
+    }
+    false
 }
 
 fn load_clips_for_mesh(
@@ -3487,8 +3904,18 @@ fn load_clips_for_mesh(
             // Keep cooked cinematic horizontal root motion on one-shot intro clips (`IntroDig`),
             // while anchoring interactive clips and `TitleCard` poses cleanly at the actor's
             // live world anchor so `title_view` never misses an airborne Matinee leap.
+            // `TitleCard` clips align their heading to the freeze-pose roar window instead of
+            // frame 0 so initial approach turns never misorient the title card.
+            let is_title_card = role == StoryAnimRole::TitleCard;
             let cinematic = matches!(role, StoryAnimRole::IntroDig);
-            rebase_root_motion(mesh, &mut bound, cinematic);
+            rebase_root_motion_inner(mesh, &mut bound, cinematic, !is_title_card);
+            if is_title_card {
+                let _ = align_title_card_freeze_heading(
+                    mesh,
+                    &mut bound,
+                    TITLE_CARD_FREEZE_POSE_REF_SEC,
+                );
+            }
             let sequence = anim_set.sequences[seq_idx].clone();
             let duration_sec = if sequence.frame_rate.is_finite() && sequence.frame_rate > 0.0 {
                 let d = (sequence.frame_count as f64) / f64::from(sequence.frame_rate);
@@ -5396,5 +5823,145 @@ mod tests {
             kd.material_creature_colors.iter().any(|c| c.is_some()),
             "KD creature colors"
         );
+    }
+
+    #[test]
+    fn align_title_card_freeze_heading_faces_plus_x_at_roar_freeze_window_not_frame_zero() {
+        use crate::skeletal::{Bone, BoneTransform};
+
+        let rot_z = |deg: f64| -> [f32; 4] {
+            let half = 0.5 * deg.to_radians();
+            [0.0, 0.0, ow_core::num::sin_f64(half) as f32, ow_core::num::cos_f64(half) as f32]
+        };
+
+        // 1. Synthetic beast rig (Root -> Hips -> Head + LJaw + RJaw) mimicking a boss title card
+        //    that starts facing +95 deg at frame 0 (approach leap) and faces +22 deg at the
+        //    freeze pose (t = 5.90 s). `align_title_card_freeze_heading` must align the freeze
+        //    pose to +X (0 deg) rather than rebasing frame 0.
+        let id = [0.0, 0.0, 0.0, 1.0];
+        let mesh = SkeletalMesh::new(
+            vec![
+                Bone::new("Root", None, BoneTransform::new(id, [0.0, 0.0, 0.0])),
+                Bone::new("Hips", Some(0), BoneTransform::new(id, [0.0, 0.0, 90.0])),
+                Bone::new("Head", Some(1), BoneTransform::new(id, [70.0, 0.0, 80.0])),
+                Bone::new("RJaw", Some(2), BoneTransform::new(id, [5.0, 10.0, -10.0])),
+                Bone::new("LJaw", Some(2), BoneTransform::new(id, [5.0, -10.0, -10.0])),
+            ],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let frame_count = 301usize;
+        let frame_rate = 30.0f32;
+        let mut root_keys = Vec::with_capacity(frame_count);
+        let mut hips_keys = Vec::with_capacity(frame_count);
+        for f in 0..frame_count {
+            let t = (f as f32) / frame_rate;
+            let yaw_deg = if t < 5.0 { 95.0 } else { 22.0 };
+            root_keys.push(BoneTransform::new(
+                id,
+                [250.0 - (f as f32), -300.0 + (f as f32) * 1.5, 0.0],
+            ));
+            hips_keys.push(BoneTransform::new(
+                rot_z(yaw_deg),
+                [0.0, 0.0, if t < 5.0 { 1600.0 } else { 620.0 }],
+            ));
+        }
+        let mut clip = BoundClip {
+            name: "Titlecard_SynthBeast".to_string(),
+            frame_count,
+            frame_rate,
+            tracks: vec![Some(root_keys), Some(hips_keys), None, None, None],
+        };
+
+        assert!(rebase_root_motion_inner(&mesh, &mut clip, false, false));
+        assert!(align_title_card_freeze_heading(
+            &mesh,
+            &mut clip,
+            TITLE_CARD_FREEZE_POSE_REF_SEC,
+        ));
+
+        let ref_frame = (f64::from(TITLE_CARD_FREEZE_POSE_REF_SEC) * f64::from(frame_rate)).round() as usize;
+        let poses = eval_mesh_bone_poses_at_frame(&mesh, &clip, ref_frame);
+        let torso_dx = poses[2].1[0] - poses[1].1[0];
+        let torso_dy = poses[2].1[1] - poses[1].1[1];
+        let torso_yaw_deg = ow_core::num::atan2_f64(torso_dy, torso_dx).to_degrees();
+        assert!(
+            torso_yaw_deg.abs() < 1.0 && torso_dx > 50.0,
+            "rebased freeze pose must face +X (~0 deg), got yaw={torso_yaw_deg} deg (dx={torso_dx}, dy={torso_dy})"
+        );
+        // Jaw face normal (+dy, -dx of LJaw->RJaw) must also point +X.
+        let lr_x = poses[3].1[0] - poses[4].1[0];
+        let lr_y = poses[3].1[1] - poses[4].1[1];
+        let face_yaw_deg = ow_core::num::atan2_f64(-lr_x, lr_y).to_degrees();
+        assert!(
+            face_yaw_deg.abs() < 1.0,
+            "rebased freeze pose jaw normal must face +X (~0 deg), got {face_yaw_deg} deg"
+        );
+
+        // 2. Fallback root/pelvis rig facing 180 deg backwards at freeze frame must flip to +X.
+        let simple_mesh = SkeletalMesh::new(
+            vec![
+                Bone::new("Bone_ROOT", None, BoneTransform::new(id, [0.0; 3])),
+                Bone::new("Bone_Pelvis", Some(0), BoneTransform::new(id, [0.0, 0.0, 50.0])),
+            ],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let mut simple_clip = BoundClip {
+            name: "Titlecard_SynthSimple".to_string(),
+            frame_count: 10,
+            frame_rate: 10.0,
+            tracks: vec![
+                None,
+                Some(vec![BoneTransform::new(rot_z(180.0), [0.0, 0.0, 50.0]); 10]),
+            ],
+        };
+        assert!(align_title_card_freeze_heading(&simple_mesh, &mut simple_clip, 0.5));
+        let simple_poses = eval_mesh_bone_poses_at_frame(&simple_mesh, &simple_clip, 5);
+        let fwd = quat_rotate_vec_f64(simple_poses[1].0, [1.0, 0.0, 0.0]);
+        assert!(
+            fwd[0] > 0.99 && fwd[1].abs() < 0.05,
+            "180-deg backwards freeze pose must rotate to +X, got fwd={fwd:?}"
+        );
+    }
+
+    #[test]
+    fn glacial_claptrap_roles_and_costar_title_card_match_cleanly() {
+        let hints = &["synthetic.anim_ice_bot", "synthetic.anim_bot"];
+        assert!(title_card_candidate(
+            "synthetic.anim_ice_bot",
+            "Titlecard_Titan_Bot",
+            hints,
+        ));
+        assert!(!title_card_candidate(
+            "synthetic.anim_ice_bot",
+            "Titlecard_Titan",
+            hints,
+        ));
+        assert_eq!(classify_story_anim_role("Titlecard_Knuckledragger_Claptrap"), None);
+        assert_eq!(classify_story_anim_role("Typing_Loop"), Some(StoryAnimRole::Typing));
+        assert_eq!(classify_story_anim_role("Typing_Frustrated"), Some(StoryAnimRole::Typing));
+        assert_eq!(classify_story_anim_role("idle_typing_loop"), Some(StoryAnimRole::Work));
+        assert_eq!(classify_story_anim_role("Barge_Door_Enter"), Some(StoryAnimRole::DoorEnter));
+        assert_eq!(classify_story_anim_role("Barge_Door_Exit"), Some(StoryAnimRole::DoorEnter));
+        assert_eq!(classify_story_anim_role("idle_Blind"), Some(StoryAnimRole::BlindIdle));
+        assert_eq!(classify_story_anim_role("idle_Blind_Panic_var1"), Some(StoryAnimRole::BlindIdle));
+        assert_eq!(classify_story_anim_role("Blind_Move_F_var1"), Some(StoryAnimRole::BlindMove));
+        for explicit_role in [
+            StoryAnimRole::TitleCard,
+            StoryAnimRole::Typing,
+            StoryAnimRole::DoorEnter,
+            StoryAnimRole::BlindIdle,
+            StoryAnimRole::BlindMove,
+        ] {
+            assert!(
+                !StoryAnimRole::ALL.contains(&explicit_role),
+                "explicit role {explicit_role:?} must not enter StoryAnimRole::ALL fallback order"
+            );
+        }
     }
 }
