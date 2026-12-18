@@ -88,15 +88,17 @@ const GLACIAL_AURORA_PATH: &str = "Env_Glacial.Materials.Mat_Aurora";
 /// (`[0.28, 0.78, 0.88] * 0.16`, roughly a quarter of the prior intensity so `Mat_Aurora` /
 /// `Master_ArauraBorealis_INST` read as a faint sky glow rather than bright bands; UNVERIFIED).
 const AURORA_SOFT_CYAN_TINT: [f32; 3] = [0.28 * 0.16, 0.78 * 0.16, 0.88 * 0.16];
-/// Frozen ice pool material whose cooked graph blends cyan `FrozenLake` with `Prop_Terrain.Textures.Snow_Dif`
-/// (UNVERIFIED).
-const MAT_FROZEN_LAKE_PATH: &str = "Prop_Glacier.Materials.Mat_FrozenLake";
-/// Frost-balanced linear diffuse tint for `Prop_Glacier.Materials.Mat_FrozenLake` countering bare cyan
-/// `FrozenLake`'s low R:B ratio so twilight lighting produces pale frosted glacier ice rather than saturated
-/// royal blue (UNVERIFIED host approximation).
-const MAT_FROZEN_LAKE_TINT_LINEAR: [f32; 3] = [1.14, 1.05, 0.82];
-/// Subtle wind-drifted powdery snow/frost overlay coverage for `Prop_Glacier.Materials.Mat_FrozenLake` when
-/// its cooked textures include `Prop_Terrain.Textures.Snow_Dif` (UNVERIFIED host visual approximation).
+/// Frozen ice pool material whose cooked graph blends parallax `FrozenLake` with shoreline
+/// `Prop_Terrain.Textures.Snow_Dif` via per-instance `OverrideVertexColors` (compiled shader model;
+/// UNVERIFIED live calibration).
+pub const MAT_FROZEN_LAKE_PATH: &str = "Prop_Glacier.Materials.Mat_FrozenLake";
+/// Primary cooked diffuse texture for [`MAT_FROZEN_LAKE_PATH`].
+pub const MAT_FROZEN_LAKE_TEXTURE: &str = "Prop_Glacier.Textures.FrozenLake";
+/// Dedicated material uniform flag bit (`material.flags.y` on non-sky draws) enabling the compiled
+/// `Mat_FrozenLake` parallax-ice + `OverrideVertexColors` shoreline snow shader in `render.rs`.
+pub const MATERIAL_FLAG_FROZEN_LAKE: u32 = 1 << 0;
+/// Calibrated shoreline snow overlay weight for `Prop_Glacier.Materials.Mat_FrozenLake` when its
+/// cooked textures include `Prop_Terrain.Textures.Snow_Dif` (UNVERIFIED host visual calibration).
 const MAT_FROZEN_LAKE_SNOW_COVERAGE: f32 = 0.65;
 /// Ice-rock master whose cooked `p_InternalGlowTexture` is `Ice_Dif` while its primary surface is `Snow_Dif`
 /// tinted by `p_DiffuseColor` (UNVERIFIED host visual approximation).
@@ -427,6 +429,13 @@ const INSPECTED_BASE_COLOR_FALLBACKS: &[InspectedColorFallback] = &[
         base: Some("Prop_Glacier.Materials.Mat_Glacier_Rotate"),
         color: "Prop_Glacier.Textures.GlacierFront_Dif",
         normal: Some("Prop_Glacier.Textures.GlacierFront_Nrm"),
+        emissive: None,
+    },
+    InspectedColorFallback {
+        material: MAT_FROZEN_LAKE_PATH,
+        base: Some(MAT_FROZEN_LAKE_PATH),
+        color: MAT_FROZEN_LAKE_TEXTURE,
+        normal: Some("Prop_Skybox.MoveMe.Ice_Nrm"),
         emissive: None,
     },
     InspectedColorFallback {
@@ -1122,6 +1131,37 @@ impl MaterialInfo {
             .find(|(n, _)| n.to_ascii_lowercase() == folded)
             .map(|&(_, m)| m)
     }
+
+    /// Whether this material chain's base is [`MAT_FROZEN_LAKE_PATH`].
+    pub fn is_frozen_lake(&self) -> bool {
+        self.base
+            .as_deref()
+            .map(strip_package_prefix)
+            .is_some_and(|b| b.eq_ignore_ascii_case(MAT_FROZEN_LAKE_PATH))
+    }
+}
+
+/// Whether `path` or `base` identifies `Prop_Glacier.Materials.Mat_FrozenLake` (or a child MIC
+/// inheriting from it).
+pub fn is_frozen_lake_material(path: &str, base: Option<&str>) -> bool {
+    let short = strip_package_prefix(path);
+    if short.eq_ignore_ascii_case(MAT_FROZEN_LAKE_PATH) {
+        return true;
+    }
+    base.map(strip_package_prefix)
+        .is_some_and(|b| b.eq_ignore_ascii_case(MAT_FROZEN_LAKE_PATH))
+}
+
+/// Whether a material slot should execute the compiled `Mat_FrozenLake` shader in `render.rs`:
+/// true when its object path matches [`MAT_FROZEN_LAKE_PATH`] or its resolved diffuse binds
+/// [`MAT_FROZEN_LAKE_TEXTURE`].
+pub fn is_frozen_lake_slot(path: &str, diffuse: &[DiffuseCandidate]) -> bool {
+    if is_frozen_lake_material(path, None) {
+        return true;
+    }
+    diffuse
+        .iter()
+        .any(|c| strip_package_prefix(&c.path).eq_ignore_ascii_case(MAT_FROZEN_LAKE_TEXTURE))
 }
 
 /// Default bounded capacity of [`DecodedTextureCache`] inside [`MaterialLibrary`] (`UNVERIFIED` host tuning).
@@ -4614,7 +4654,9 @@ pub fn resolve_diffuse_tint(path: &str, info: &MaterialInfo) -> [f32; 3] {
         if short.eq_ignore_ascii_case(MAT_FROZEN_LAKE_PATH)
             || actual_base.eq_ignore_ascii_case(MAT_FROZEN_LAKE_PATH)
         {
-            return MAT_FROZEN_LAKE_TINT_LINEAR;
+            // Compiled `Mat_FrozenLake` shader blends 80% grayscale deep parallax R with 20% top RGB
+            // directly from cooked `Prop_Glacier.Textures.FrozenLake`, so no ad-hoc diffuse tint is needed.
+            return [1.0, 1.0, 1.0];
         }
     }
     for &param in DIFFUSE_TINT_PARAMS {
@@ -5537,23 +5579,45 @@ mod decoded_cache_tests {
             DiffuseSource::None
         );
 
-        // 4. Prop_Glacier.Materials.Mat_FrozenLake applies pale frosted glacier tint (R > G > B to counter
-        // bare cyan FrozenLake under twilight) and wind-drifted snow/frost breakup when Snow_Dif is cooked.
+        // 4. Prop_Glacier.Materials.Mat_FrozenLake preserves neutral [1.0, 1.0, 1.0] diffuse tint
+        // (no ad-hoc cyan-countering tint; the compiled shader blends 80% deep parallax R + 20% top RGB),
+        // binds Prop_Glacier.Textures.FrozenLake, and marks itself via is_frozen_lake_material/slot.
         let mut lake = MaterialInfo::empty();
         lake.base = Some(MAT_FROZEN_LAKE_PATH.into());
         lake.blend = Blend::Opaque;
-        let lake_tint = resolve_diffuse_tint(MAT_FROZEN_LAKE_PATH, &lake);
-        assert_eq!(lake_tint, [1.14, 1.05, 0.82]);
-        assert_eq!(lake_tint, MAT_FROZEN_LAKE_TINT_LINEAR);
-        assert!(
-            lake_tint[0] > lake_tint[1] && lake_tint[1] > lake_tint[2] && lake_tint[0] > 1.1 && lake_tint[2] < 0.85,
-            "Mat_FrozenLake tint must balance cyan FrozenLake toward pale frosted glacier ice (R > G > B): {lake_tint:?}"
+        lake.cooked_textures = vec![MAT_FROZEN_LAKE_TEXTURE.into()];
+        assert!(lake.is_frozen_lake());
+        assert!(is_frozen_lake_material(MAT_FROZEN_LAKE_PATH, lake.base.as_deref()));
+        assert!(is_frozen_lake_material("Synth.Mati_FrozenLake_Child", lake.base.as_deref()));
+        assert!(!is_frozen_lake_material("Synth.OtherMat", None));
+        assert_eq!(
+            diffuse_source_for(MAT_FROZEN_LAKE_PATH, &empty_mat, &lake, &tex2d),
+            DiffuseSource::InspectedFallback(MAT_FROZEN_LAKE_TEXTURE.into())
         );
+        assert_eq!(
+            diffuse_source_for("Synth.Mati_FrozenLake_Child", &empty_mat, &lake, &tex2d),
+            DiffuseSource::InspectedFallback(MAT_FROZEN_LAKE_TEXTURE.into())
+        );
+        let lake_tint = resolve_diffuse_tint(MAT_FROZEN_LAKE_PATH, &lake);
+        assert_eq!(
+            lake_tint,
+            [1.0, 1.0, 1.0],
+            "Mat_FrozenLake must use neutral [1,1,1] tint for compiled parallax shader: {lake_tint:?}"
+        );
+        let lake_cand = vec![DiffuseCandidate {
+            path: MAT_FROZEN_LAKE_TEXTURE.into(),
+            priority: 100,
+            stub: false,
+        }];
+        assert!(is_frozen_lake_slot(MAT_FROZEN_LAKE_PATH, &[]));
+        assert!(is_frozen_lake_slot("Glacial_P:Prop_Glacier.Materials.Mat_FrozenLake", &[]));
+        assert!(is_frozen_lake_slot("Synth.Mati_FrozenLake_Child", &lake_cand));
+        assert!(!is_frozen_lake_slot("Synth.OtherMat", &[]));
         // Without cooked Snow_Dif, snow overlay stays disabled.
         assert_eq!(resolve_snow_overlay(&empty_mat, &lake), [0.0; 4]);
-        // With cooked Prop_Terrain.Textures.Snow_Dif, Mat_FrozenLake receives subtle frost/snow breakup.
+        // With cooked Prop_Terrain.Textures.Snow_Dif, Mat_FrozenLake carries calibrated snow albedo.
         lake.cooked_textures = vec![
-            "Prop_Glacier.Textures.FrozenLake".into(),
+            MAT_FROZEN_LAKE_TEXTURE.into(),
             "Prop_Terrain.Textures.Snow_Dif".into(),
         ];
         let lake_snow = resolve_snow_overlay(&empty_mat, &lake);
@@ -5565,10 +5629,6 @@ mod decoded_cache_tests {
                 SNOW_OVERLAY_BASE_LINEAR[2],
                 MAT_FROZEN_LAKE_SNOW_COVERAGE,
             ]
-        );
-        assert!(
-            lake_snow[3] > 0.0 && lake_snow[3] < 1.0,
-            "Mat_FrozenLake snow coverage must provide subtle drifted breakup rather than solid snow: {lake_snow:?}"
         );
     }
 }

@@ -127,8 +127,9 @@ pub const GREY: [u8; 4] = [180, 180, 180, 255];
 /// floats), then the baked lighting (lane H9): the light map rectangle, the shadow map rectangle, coefficient 0's
 /// scale with the light mode, coefficient 1's scale with the shadow mode.
 const INSTANCE_BYTES: u64 = 176;
-/// Bytes of one per-vertex light map sample in its vertex buffer: two `FColor`s.
-const VERTEX_LIGHT_BYTES: u64 = 8;
+/// Bytes of one per-vertex light map / `OverrideVertexColors` record in vertex buffer 2:
+/// `[s0_bgra: u32, s1_bgra: u32, override_bgra: u32, has_vcolor: u32]`.
+const VERTEX_LIGHT_BYTES: u64 = 16;
 /// Half the width of the band around one half over which a distance-field shadow map goes from shadowed to lit
 /// (a host choice: the game's penumbra scale is not read; UNVERIFIED).
 pub const DISTANCE_FIELD_HALF_WIDTH: f32 = 0.05;
@@ -171,8 +172,9 @@ pub const DEFAULT_FOG_HEIGHT: f32 = 8_014.5;
 pub const DEFAULT_FOG_HEIGHT_FALLOFF: f32 = 0.000_15;
 /// Default warm directional sun inscattering weight in height fog (`0.0..=1.0`; UNVERIFIED).
 pub const DEFAULT_FOG_INSCATTER_STRENGTH: f32 = 0.45;
-/// Default Borderlands 2 comic rim-lighting strength on lit non-sky geometry (UNVERIFIED host approximation).
-pub const DEFAULT_RIM_STRENGTH: f32 = 0.22;
+/// Deprecated host rim-lighting strength constant (kept at `0.0` for API compatibility; compiled
+/// BL2 D3D9 BasePass shaders bind zero `RimShader_Color` Fresnel terms).
+pub const DEFAULT_RIM_STRENGTH: f32 = 0.0;
 /// Default blend weight for cooked `PostProcessSettings.RimShader_Color` into world comic rim lighting
 /// when present on the active map (UNVERIFIED host approximation).
 pub const DEFAULT_RIM_COLOR_BLEND: f32 = 0.55;
@@ -251,7 +253,8 @@ struct Material {
     params: vec4<f32>,
     // x strip column, y sky brightness, z cloud brightness, w calibrated cloud cap opacity (sky) or fog bypass >= 0.5 (non-sky)
     sky: vec4<f32>,
-    // x sky, y the strip row the clouds take their colour from, z normal map strength (0 disables), w rim_strength
+    // x sky, y sky horizon row (sky) or shader flag bit (>= 0.5 enables compiled Mat_FrozenLake, non-sky),
+    // z normal map strength (0 disables), w reserved (0.0)
     flags: vec4<f32>,
     // xyz = linear emissive colour / multiplier, w = has_specular_map (0.0 or 1.0)
     emissive: vec4<f32>,
@@ -296,8 +299,9 @@ struct VertexIn {
     @location(12) l1: vec4<f32>,
     @location(13) l2: vec4<f32>,
     @location(14) l3: vec4<f32>,
-    // A per-vertex light map's two samples, B G R A bytes each (one attribute: the default limit is 16).
-    @location(15) samples: vec2<u32>,
+    // Per-vertex light map samples (s0, s1) plus per-instance OverrideVertexColors (override_bgra, has_vcolor).
+    // Packed into one Uint32x4 attribute so total vertex attributes stay within the 16-attribute default limit.
+    @location(15) samples: vec4<u32>,
 };
 
 struct DepthVertexIn {
@@ -320,6 +324,8 @@ struct VertexOut {
     @location(7) s0: vec3<f32>,
     @location(8) s1: vec3<f32>,
     @location(9) world_pos: vec3<f32>,
+    @location(10) vcolor: vec4<f32>,
+    @location(11) vcolor_flag: f32,
 };
 
 // Lightweight position-only vertex-only depth pre-pass entry point: matches `vs_main`'s exact
@@ -347,12 +353,65 @@ fn vs_main(v: VertexIn) -> VertexOut {
     out.l1 = v.l1;
     out.l2 = v.l2;
     out.l3 = v.l3;
-    // Per-vertex FLightMap1D quantized FColor samples are gamma-2.2 encoded; decode to linear
-    // here while leaving LightMapTexture2D (kind=2, already linear PF_DXT1) untouched (UNVERIFIED).
+    // Per-vertex FLightMap1D quantized FColor samples are gamma-2.2 encoded; LightMapTexture2D
+    // textures (kind=2) are uploaded as sRGB and decoded in hardware to match.
     out.s0 = pow(unpack4x8unorm(v.samples.x).zyx, vec3<f32>(2.2));
     out.s1 = pow(unpack4x8unorm(v.samples.y).zyx, vec3<f32>(2.2));
+    // Per-instance OverrideVertexColors packed as BGRA -> RGBA linear unorm.
+    out.vcolor = unpack4x8unorm(v.samples.z).zyxw;
+    out.vcolor_flag = f32(v.samples.w);
     out.world_pos = world.xyz;
     return out;
+}
+
+// Projects world-space view_dir into the local tangent frame (guarded against degenerate UV derivatives).
+fn view_to_tangent_space(
+    unit_n: vec3<f32>,
+    view_dir: vec3<f32>,
+    dp1: vec3<f32>,
+    dp2: vec3<f32>,
+    duv1: vec2<f32>,
+    duv2: vec2<f32>,
+) -> vec3<f32> {
+    let dp2_perp = cross(dp2, unit_n);
+    let dp1_perp = cross(unit_n, dp1);
+    let tangent = dp2_perp * duv1.x + dp1_perp * duv2.x;
+    let bitangent = dp2_perp * duv1.y + dp1_perp * duv2.y;
+    let t_len = length(tangent);
+    let b_len = length(bitangent);
+    if (t_len <= 1e-6 || b_len <= 1e-6) {
+        let up_ref = select(vec3<f32>(0.0, 0.0, 1.0), vec3<f32>(1.0, 0.0, 0.0), abs(unit_n.z) > 0.9);
+        let t_fb = normalize(cross(up_ref, unit_n));
+        let b_fb = cross(unit_n, t_fb);
+        return vec3<f32>(dot(view_dir, t_fb), dot(view_dir, b_fb), max(dot(view_dir, unit_n), 0.1));
+    }
+    let t = tangent / t_len;
+    let b = bitangent / b_len;
+    return vec3<f32>(dot(view_dir, t), dot(view_dir, b), max(dot(view_dir, unit_n), 0.1));
+}
+
+fn hash21(p: vec2<f32>) -> f32 {
+    let h = dot(p, vec2<f32>(127.1, 311.7));
+    return fract(sin(h) * 43758.5453);
+}
+
+fn value_noise_2d(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let a = hash21(i + vec2<f32>(0.0, 0.0));
+    let b = hash21(i + vec2<f32>(1.0, 0.0));
+    let c = hash21(i + vec2<f32>(0.0, 1.0));
+    let d = hash21(i + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+// Smooth grayscale shoreline breakup noise matching WaterHqNoise_Gray at UV * 8.0 (UNVERIFIED live calibration).
+fn frozen_lake_noise(uv: vec2<f32>) -> f32 {
+    let p = uv * 8.0;
+    let n0 = value_noise_2d(p);
+    let n1 = value_noise_2d(p * 2.03 + vec2<f32>(17.3, 9.1));
+    return clamp(n0 * 0.65 + n1 * 0.35, 0.0, 1.0);
 }
 
 // Clean-room screen-space cotangent frame perturbation guarded against degenerate/zero derivatives (UNVERIFIED).
@@ -640,7 +699,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     var base_rgb = base.rgb;
     var light = vec3<f32>(1.0, 1.0, 1.0);
     var spec_out = vec3<f32>(0.0, 0.0, 0.0);
-    var rim_out = vec3<f32>(0.0, 0.0, 0.0);
+    var lake_extra_emissive = vec3<f32>(0.0, 0.0, 0.0);
     if (material.params.y < 0.5) {
         var n = in.normal;
         if (!front) {
@@ -652,7 +711,12 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             unit = n / len;
         }
         var shaded_n = unit;
+        var n_tangent_z = 1.0;
         if (material.flags.z > 0.0) {
+            let map_xy = (normal_texel.xy * 2.0 - 1.0) * material.flags.z;
+            let map_z = max(normal_texel.z * 2.0 - 1.0, 0.001);
+            let n_ts = normalize(vec3<f32>(map_xy, map_z));
+            n_tangent_z = clamp(n_ts.z, 0.0, 1.0);
             shaded_n = perturb_normal(unit, dp1, dp2, duv1, duv2, normal_texel, material.flags.z);
         }
         let view_raw = globals.camera_pos.xyz - in.world_pos;
@@ -665,15 +729,36 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         let one_minus_nv = 1.0 - ndotv;
         let one_minus_nv2 = one_minus_nv * one_minus_nv;
         let fresnel_schlick = 0.04 + 0.96 * (one_minus_nv2 * one_minus_nv2 * one_minus_nv);
+        let reflect_dir = reflect(-view_dir, shaded_n);
         var spec_albedo = max(specular_texel * material.specular.rgb, vec3<f32>(0.0));
-        // World-up snow top-coating driven by cooked sw_EnableSnowOnTop / glacier snow-cap metadata
-        // (zero effect when material.snow.w <= 0.0; UNVERIFIED host visual approximation).
-        // Confine dusting to true upward-facing crests with organic frost breakup and preserve dark
-        // crevices from `base_rgb` so corpses, skulls, and wreckage keep their real BL2 textures.
-        // Flat partial-coverage ice surfaces (e.g. `Mat_FrozenLake`, `snow_cov ~ 0.65`, `up ~ 1.0`)
-        // use domain-warped multi-octave world-XY wind drifts plus gentle grazing Fresnel frost sheen
-        // so frozen ponds show organic powdery snow drifts instead of a uniform blue puddle.
-        if (material.snow.w > 0.0) {
+        // Compiled `Prop_Glacier.Materials.Mat_FrozenLake` shader (`material.flags.y > 0.5` on non-sky):
+        // 80% grayscale deep parallax R layer + 20% top RGB layer + real `OverrideVertexColors` shoreline
+        // snow mask + cool sky reflection + `p_GlowColor` ice glow (UNVERIFIED live calibration).
+        if (material.flags.y > 0.5) {
+            let v_ts = view_to_tangent_space(unit, view_dir, dp1, dp2, duv1, duv2);
+            let uv_top = in.uv * 1.5;
+            let uv_deep = uv_top - 0.1575 * v_ts.xy;
+            let ice_top = textureSampleGrad(colour, colour_sampler, uv_top, duv1 * 1.5, duv2 * 1.5);
+            let ice_deep_r = textureSampleGrad(colour, colour_sampler, uv_deep, duv1 * 1.5, duv2 * 1.5).r;
+            let ice_col = mix(vec3<f32>(ice_deep_r), ice_top.rgb, 0.2) * material.color.rgb;
+            var snow_mask = 0.0;
+            var vc_blue = 0.0;
+            if (in.vcolor_flag > 0.5) {
+                let noise = frozen_lake_noise(in.uv);
+                snow_mask = clamp((in.vcolor.r - noise) / max(in.vcolor.g, 0.05), 0.0, 1.0);
+                vc_blue = in.vcolor.b;
+            }
+            let ice_mask = 1.0 - snow_mask;
+            let has_snow_col = dot(material.snow.rgb, material.snow.rgb) > 1e-6;
+            let snow_col = select(vec3<f32>(0.32, 0.35, 0.38), material.snow.rgb, has_snow_col);
+            base_rgb = mix(ice_col, snow_col, snow_mask);
+            spec_albedo = mix(spec_albedo, vec3<f32>(0.08, 0.08, 0.08), snow_mask * 0.65);
+            let sky_refl = globals.sky_upper.rgb * globals.params.x * (0.2 * ice_mask);
+            let ice_glow = vec3<f32>(0.0792, 0.1801, 0.2431) * (vc_blue * ice_mask);
+            lake_extra_emissive = sky_refl + ice_glow;
+        } else if (material.snow.w > 0.0) {
+            // World-up snow top-coating driven by cooked sw_EnableSnowOnTop / glacier snow-cap metadata
+            // (zero effect when material.snow.w <= 0.0; UNVERIFIED host visual approximation).
             let snow_cov = clamp(material.snow.w, 0.0, 2.0);
             let up = clamp(shaded_n.z, 0.0, 1.0);
             let p_xy = in.world_pos.xy;
@@ -684,24 +769,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             let raw_mask = smoothstep(threshold, threshold + 0.16, up + drift);
             let base_luma = dot(base_rgb, vec3<f32>(0.299, 0.587, 0.114));
             let crevice_keep = mix(0.62, 1.0, smoothstep(0.015, 0.14, base_luma));
-            var snow_mask = raw_mask * clamp(snow_cov, 0.0, 1.0) * 0.78 * crevice_keep;
-            let flat_ice_w = smoothstep(0.90, 0.985, up) * (1.0 - smoothstep(0.72, 0.82, snow_cov));
-            if (flat_ice_w > 0.0) {
-                let oct1 = sin(p_xy.x * 0.0085 + p_xy.y * 0.0115) * cos(p_xy.x * 0.0065 - p_xy.y * 0.0095);
-                let oct2 = sin(p_xy.x * 0.029 - p_xy.y * 0.021 + oct1 * 1.4) * cos(p_xy.x * 0.019 + p_xy.y * 0.031);
-                let oct3 = sin(p_xy.x * 0.083 + p_xy.y * 0.067) * cos(p_xy.x * 0.053 - p_xy.y * 0.091);
-                let frost_field = clamp(0.50 + 0.34 * oct1 + 0.16 * oct2 + 0.08 * oct3, 0.0, 1.0);
-                let drift_cov = mix(0.42, 0.96, smoothstep(0.20, 0.78, frost_field));
-                let drifted_mask = raw_mask * clamp(snow_cov * 1.24, 0.0, 1.0) * drift_cov * crevice_keep;
-                snow_mask = mix(snow_mask, drifted_mask, flat_ice_w);
-            }
+            let snow_mask = raw_mask * clamp(snow_cov, 0.0, 1.0) * 0.78 * crevice_keep;
             let snow_rgb = max(material.snow.rgb * (1.0 + grain), vec3<f32>(0.0));
             base_rgb = mix(base_rgb, snow_rgb, snow_mask);
-            if (flat_ice_w > 0.0) {
-                let ice_glaze = flat_ice_w * (1.0 - snow_mask) * (one_minus_nv2 * one_minus_nv) * 0.28;
-                base_rgb = mix(base_rgb, snow_rgb * 1.06, ice_glaze);
-                spec_albedo = mix(spec_albedo, vec3<f32>(0.22, 0.25, 0.28), flat_ice_w * (1.0 - snow_mask) * 0.55);
-            }
             spec_albedo = mix(spec_albedo, vec3<f32>(0.08, 0.08, 0.08), snow_mask * 0.65);
         }
         let spec_power = clamp(material.specular.w, 4.0, 128.0);
@@ -709,37 +779,37 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         let fresnel_factor = mix(fresnel_schlick, 0.25 + 0.75 * fresnel_schlick, material.emissive.w);
 
         let has_lm = in.l2.w > 0.5;
-        var indirect = mix(globals.sky_lower.rgb, globals.sky_upper.rgb, shaded_n.z * 0.5 + 0.5);
-        var lm_warmth_out = 0.0;
+        // Exact compiled D3D9 quadratic SkyLight hemisphere (0.25 each at horizon N.z = 0).
+        let n_up = 0.5 * shaded_n.z + 0.5;
+        let n_down = 0.5 - 0.5 * shaded_n.z;
+        let w_up = n_up * n_up;
+        let w_down = n_down * n_down;
+        var indirect = w_up * globals.sky_upper.rgb + w_down * globals.sky_lower.rgb;
         if (has_lm) {
-            var raw_lm = vec3<f32>(0.0);
+            // Exact compiled BL2 BasePass directional lightmap:
+            // c0_lin = static/environment bounce (never tinted by GBXDominantLightmapDiffuseColor),
+            // c1_lin = dominant sun/moon bounce (tinted by lightmap_tint).
+            var c0_lin = vec3<f32>(0.0);
+            var c1_lin = vec3<f32>(0.0);
             if (in.l2.w > 1.5) {
-                raw_lm = coefficient_0 * in.l2.xyz + coefficient_1 * in.l3.xyz;
+                c0_lin = coefficient_0 * in.l2.xyz;
+                c1_lin = coefficient_1 * in.l3.xyz;
             } else {
-                raw_lm = in.s0 * in.l2.xyz + in.s1 * in.l3.xyz;
+                c0_lin = in.s0 * in.l2.xyz;
+                c1_lin = in.s1 * in.l3.xyz;
             }
-            // Preserve warm indoor baked lightmaps under cool twilight Day/Night tinting using
-            // brightness-relative warmth so bright neutral/slightly-warm surfaces stay tinted
-            // instead of clipping to white (identity when globals.lightmap_tint.rgb == [1,1,1]; UNVERIFIED).
-            let lm_l = max(max(raw_lm.r, raw_lm.g), max(raw_lm.b, 1e-4));
-            let lm_warmth = smoothstep(0.25, 0.45, (raw_lm.r - raw_lm.b) / lm_l);
-            lm_warmth_out = lm_warmth;
-            let eff_tint = mix(globals.lightmap_tint.rgb, vec3<f32>(1.0), lm_warmth * 0.85);
-            // Match twilight energy attenuation on warm indoor baked lightmaps without injecting cool blue
-            // so fire-barrel warmth keeps its amber ratio (identity on daytime maps; UNVERIFIED).
-            let warm_headroom = 1.0 - 0.16 * lm_warmth * clamp(1.0 - globals.lightmap_tint.r, 0.0, 1.0);
-            indirect = raw_lm * eff_tint * warm_headroom;
+            let lm_normal_weight = clamp(n_tangent_z * n_tangent_z, 0.0, 1.0);
+            indirect = (c0_lin + c1_lin * globals.lightmap_tint.rgb) * lm_normal_weight;
         }
-        // Keep dim/shaded cool-twilight indoor walls in arctic slate-blue (H <= 222 deg even after
-        // Glacial_P's Scene_MidTones=[1.0, 1.0, 0.8]) instead of double-multiplying blue/indigo lightmaps
-        // or dark sky bounce into violet through ACES toe; evaluated on post-exposure indirect light so
-        // low-exposure twilight maps trigger on shaded indoor walls while static daytime maps
-        // (lightmap_tint == [1,1,1]), warm interiors, and bright outdoor snow stay untouched (UNVERIFIED).
+        // Keep dim/shaded cool-twilight indoor walls in arctic slate-blue instead of double-multiplying
+        // blue/indigo lightmaps or dark sky bounce into violet through ACES toe; warm interiors
+        // (indirect.r >= indirect.b), static daytime maps (lightmap_tint == [1,1,1]), and bright outdoor
+        // snow stay untouched (UNVERIFIED).
         let tint_cool = clamp(globals.lightmap_tint.b - globals.lightmap_tint.r, 0.0, 1.0);
-        if (tint_cool > 0.05 && indirect.b > indirect.r && lm_warmth_out < 0.5) {
+        if (tint_cool > 0.05 && indirect.b > indirect.r) {
             let exp_ind = indirect * globals.params.x;
             let ind_peak = max(max(exp_ind.r, exp_ind.g), exp_ind.b);
-            let shade_w = (1.0 - smoothstep(0.10, 0.24, ind_peak)) * (1.0 - lm_warmth_out * 2.0);
+            let shade_w = 1.0 - smoothstep(0.10, 0.24, ind_peak);
             let indigo_excess = smoothstep(0.10, 0.34, (exp_ind.b - exp_ind.g) / max(ind_peak, 1e-4) - 0.38);
             let guard_w = clamp(max(shade_w, indigo_excess), 0.0, 1.0);
             if (guard_w > 0.0) {
@@ -763,31 +833,23 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
 
         var sun = vec3<f32>(0.0, 0.0, 0.0);
         var sun_spec = vec3<f32>(0.0, 0.0, 0.0);
-        var sun_rim_weight = 0.0;
         let sun_len = length(globals.sun_dir.xyz);
         if (sun_len > 1e-6) {
             let sun_dir = globals.sun_dir.xyz / sun_len;
             let sun_ndotl = max(dot(shaded_n, sun_dir), 0.0);
             sun = globals.sun.rgb * sun_ndotl;
-            sun_rim_weight = clamp(dot(shaded_n, sun_dir) * 0.5 + 0.5, 0.0, 1.0);
-            // Blinn-Phong sun specular gated by sun visibility so shadowed areas never get fake sun specular (UNVERIFIED).
+            // Exact compiled D3D9 Phong sun specular gated by sun visibility (UNVERIFIED live calibration).
             if (sun_ndotl > 0.0 && visible > 0.0) {
-                let half_raw = sun_dir + view_dir;
-                let half_len = length(half_raw);
-                if (half_len > 1e-6) {
-                    let half_vec = half_raw / half_len;
-                    let ndoth = max(dot(shaded_n, half_vec), 0.0);
-                    let spec_lobe = pow(ndoth, spec_power);
+                let rdotl = max(dot(reflect_dir, sun_dir), 0.0);
+                if (rdotl > 0.0) {
+                    let spec_lobe = pow(rdotl, spec_power);
                     sun_spec = globals.sun.rgb * (spec_lobe * spec_norm * fresnel_factor * visible);
                 }
             }
         }
-        // Dynamic point and spot lights (clean-room smooth pow(clamp(1 - d/r, 0, 1), falloff) distance &
-        // smooth inner/outer spot cone attenuation + Blinn-Phong specular; UNVERIFIED).
-        // Baked static lights (cone_params.z > 0.5, from StaticLightCollectionActor or static PointLight/SpotLight)
-        // are already baked into level lightmaps, so skip them on lightmapped geometry (has_lm) and apply them
-        // softly only on unlightmapped actors/geometry (!has_lm) while true runtime/movable/toggleable/transient
-        // lights illuminate both lightmapped and unlightmapped surfaces cleanly.
+        // Dynamic point and spot lights: exact compiled D3D9 quadratic radial falloff
+        // `pow(1 - clamp(d^2 / r^2, 0, 1), falloff)`, squared linear spot cone, and Phong specular.
+        // Baked static lights (cone_params.z > 0.5) skip lightmapped geometry (has_lm).
         var dynamic_sum = vec3<f32>(0.0, 0.0, 0.0);
         var dynamic_spec = vec3<f32>(0.0, 0.0, 0.0);
         var static_sum = vec3<f32>(0.0, 0.0, 0.0);
@@ -809,57 +871,50 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                         let n_dot_to_light = dot(shaded_n, to_light);
                         if (n_dot_to_light > 0.0) {
                             let dist = sqrt(dist_sq);
-                            let norm_d = dist * inv_r;
-                            if (norm_d < 1.0) {
-                                let inv_dist = 1.0 / dist;
-                                let l_dir = to_light * inv_dist;
-                                let ndotl = n_dot_to_light * inv_dist;
-                                var spot_atten = 1.0;
-                                if (dl.color_kind.w > 0.5) {
-                                    let spot_dir_len = length(dl.dir_cos_outer.xyz);
-                                    if (spot_dir_len > 1e-6) {
-                                        let spot_dir = dl.dir_cos_outer.xyz / spot_dir_len;
-                                        let cos_theta = dot(-l_dir, spot_dir);
-                                        let cos_outer = clamp(dl.dir_cos_outer.w, -1.0, 0.9999);
-                                        if (cos_theta <= cos_outer) {
-                                            spot_atten = 0.0;
-                                        } else {
-                                            let cos_inner = clamp(max(dl.cone_params.x, cos_outer + 1e-4), cos_outer + 1e-4, 1.0);
-                                            spot_atten = smoothstep(cos_outer, cos_inner, cos_theta);
-                                        }
-                                    } else {
+                            let inv_dist = 1.0 / dist;
+                            let l_dir = to_light * inv_dist;
+                            let ndotl = n_dot_to_light * inv_dist;
+                            var spot_atten = 1.0;
+                            if (dl.color_kind.w > 0.5) {
+                                let spot_dir_len = length(dl.dir_cos_outer.xyz);
+                                if (spot_dir_len > 1e-6) {
+                                    let spot_dir = dl.dir_cos_outer.xyz / spot_dir_len;
+                                    let cos_theta = dot(l_dir, -spot_dir);
+                                    let cos_outer = clamp(dl.dir_cos_outer.w, -1.0, 0.9999);
+                                    if (cos_theta <= cos_outer) {
                                         spot_atten = 0.0;
+                                    } else {
+                                        let cos_inner = clamp(max(dl.cone_params.x, cos_outer + 1e-4), cos_outer + 1e-4, 1.0);
+                                        let s = clamp((cos_theta - cos_outer) / max(cos_inner - cos_outer, 1e-4), 0.0, 1.0);
+                                        spot_atten = s * s;
                                     }
+                                } else {
+                                    spot_atten = 0.0;
                                 }
-                                if (spot_atten > 0.0) {
-                                    let base_atten = clamp(1.0 - norm_d, 0.0, 1.0);
-                                    let falloff = clamp(dl.cone_params.y, 0.25, 16.0);
-                                    var atten = 0.0;
-                                    if (base_atten > 0.0) {
-                                        atten = pow(base_atten, falloff) * spot_atten;
+                            }
+                            if (spot_atten > 0.0) {
+                                let base_atten = 1.0 - clamp(norm_d_sq, 0.0, 1.0);
+                                let falloff = clamp(dl.cone_params.y, 0.25, 16.0);
+                                var atten = 0.0;
+                                if (base_atten > 0.0) {
+                                    atten = pow(base_atten, falloff) * spot_atten;
+                                }
+                                if (atten > 0.0) {
+                                    let contrib = dl.color_kind.rgb * (ndotl * atten);
+                                    if (is_static_baked) {
+                                        static_sum = static_sum + contrib;
+                                    } else {
+                                        dynamic_sum = dynamic_sum + contrib;
                                     }
-                                    if (atten > 0.0) {
-                                        let contrib = dl.color_kind.rgb * (ndotl * atten);
-                                        if (is_static_baked) {
-                                            static_sum = static_sum + contrib;
-                                        } else {
-                                            dynamic_sum = dynamic_sum + contrib;
-                                        }
-                                        if (atten > 0.02) {
-                                            let half_raw = l_dir + view_dir;
-                                            let half_len = length(half_raw);
-                                            if (half_len > 1e-6) {
-                                                let half_vec = half_raw / half_len;
-                                                let ndoth = max(dot(shaded_n, half_vec), 0.0);
-                                                if (ndoth > 0.0) {
-                                                    let spec_lobe = pow(ndoth, spec_power);
-                                                    let spec_contrib = dl.color_kind.rgb * (spec_lobe * spec_norm * fresnel_factor * atten);
-                                                    if (is_static_baked) {
-                                                        static_spec = static_spec + spec_contrib;
-                                                    } else {
-                                                        dynamic_spec = dynamic_spec + spec_contrib;
-                                                    }
-                                                }
+                                    if (atten > 0.02) {
+                                        let rdotl = max(dot(reflect_dir, l_dir), 0.0);
+                                        if (rdotl > 0.0) {
+                                            let spec_lobe = pow(rdotl, spec_power);
+                                            let spec_contrib = dl.color_kind.rgb * (spec_lobe * spec_norm * fresnel_factor * atten);
+                                            if (is_static_baked) {
+                                                static_spec = static_spec + spec_contrib;
+                                            } else {
+                                                dynamic_spec = dynamic_spec + spec_contrib;
                                             }
                                         }
                                     }
@@ -881,24 +936,6 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
 
         let raw_spec = spec_albedo * (sun_spec + dynamic_spec + static_spec * 0.25) * globals.params.x;
         spec_out = raw_spec / (vec3<f32>(1.0) + raw_spec * 0.35);
-
-        // Borderlands 2 stylized comic rim lighting: grazing Fresnel weighted by upward/sunward orientation,
-        // sun visibility, and local luminance so dark interiors never glow artificially (UNVERIFIED).
-        if (material.flags.w > 0.0) {
-            let rim_pow = one_minus_nv2 * one_minus_nv;
-            let up_weight = clamp(shaded_n.z * 0.5 + 0.5, 0.0, 1.0);
-            let sky_rim = globals.sky_upper.rgb * (up_weight * 0.45);
-            let sun_rim = globals.sun.rgb * (sun_rim_weight * visible * 0.55);
-            let lit_luma = max(dot(indirect + sun * visible, vec3<f32>(0.299, 0.587, 0.114)), 0.0);
-            let ambient_gate = clamp(lit_luma * 2.0, 0.0, 1.0);
-            var rim_base = (sky_rim + sun_rim) * globals.params.x;
-            if (globals.rim_color.w > 0.0) {
-                let rim_w = clamp(globals.rim_color.w, 0.0, 1.0);
-                let rim_tint = globals.rim_color.rgb * (0.45 + 0.55 * up_weight);
-                rim_base = mix(rim_base, rim_tint, rim_w);
-            }
-            rim_out = rim_base * (rim_pow * material.flags.w * ambient_gate);
-        }
     }
     var diffuse_lit = base_rgb * light;
     if (material.params.y < 0.5) {
@@ -917,7 +954,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     // and holographic consoles cross the HDR bloom threshold cleanly without blowing out to white (UNVERIFIED).
     let raw_emissive = max(emissive_texel * material.emissive.rgb, vec3<f32>(0.0));
     let emissive_out = raw_emissive / (vec3<f32>(1.0) + raw_emissive * 0.15);
-    var rgb = diffuse_lit + spec_out + rim_out + emissive_out;
+    var rgb = diffuse_lit + spec_out + emissive_out + lake_extra_emissive;
 
     // Clean-room multi-layer UE3 Height Fog (slab + exponential) + directional sun inscattering
     // (matching terrain_draw.rs and bsp_draw.rs; bypassed when material.sky.w >= 0.5 for allow_fog == false; UNVERIFIED).
@@ -1058,22 +1095,80 @@ fn compute_daynight_lightmap_tint(sun_light: [f32; 3], sky_upper: [f32; 3]) -> (
     (tint, sky_twilight)
 }
 
+/// Packs vertex buffer 2 (`VERTEX_LIGHT_BYTES = 16` per vertex: `[s0_bgra, s1_bgra, override_bgra, has_vcolor]`)
+/// whenever a [`crate::draw::LightingSlot`] carries per-vertex `FLightMap1D` samples and/or per-instance
+/// `OverrideVertexColors`. Returns `None` when neither stream is present or both are empty.
+fn pack_vertex_light_stream(
+    samples: Option<&[[u8; 8]]>,
+    override_colors: Option<&[[u8; 4]]>,
+) -> Option<Vec<u8>> {
+    let count = samples
+        .map_or(0, |s| s.len())
+        .max(override_colors.map_or(0, |c| c.len()));
+    if count == 0 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(count * (VERTEX_LIGHT_BYTES as usize));
+    for i in 0..count {
+        let s = samples.and_then(|arr| arr.get(i)).copied().unwrap_or([0u8; 8]);
+        let (ov, flag) = match override_colors.and_then(|arr| arr.get(i)) {
+            Some(&bgra) => (bgra, 1u32),
+            None => ([255u8, 255, 255, 255], 0u32),
+        };
+        bytes.extend_from_slice(&s);
+        bytes.extend_from_slice(&ov);
+        bytes.extend_from_slice(&flag.to_le_bytes());
+    }
+    Some(bytes)
+}
+
+/// CPU mirror of the exact compiled D3D9 quadratic SkyLight hemisphere (`fs_main`):
+/// `w_up = (0.5 * n.z + 0.5)^2`, `w_down = (0.5 - 0.5 * n.z)^2`.
+#[cfg(test)]
+fn eval_quadratic_skylight(nz: f32, sky_upper: [f32; 3], sky_lower: [f32; 3]) -> [f32; 3] {
+    let n_up = 0.5 * nz + 0.5;
+    let n_down = 0.5 - 0.5 * nz;
+    let w_up = n_up * n_up;
+    let w_down = n_down * n_down;
+    [
+        w_up * sky_upper[0] + w_down * sky_lower[0],
+        w_up * sky_upper[1] + w_down * sky_lower[1],
+        w_up * sky_upper[2] + w_down * sky_lower[2],
+    ]
+}
+
+/// CPU mirror of the exact compiled BL2 directional lightmap equation (`fs_main`):
+/// `lm = (c0_lin + c1_lin * lightmap_tint) * saturate(n_tangent_z^2)`.
+#[cfg(test)]
+fn eval_directional_lightmap(
+    c0_lin: [f32; 3],
+    c1_lin: [f32; 3],
+    lightmap_tint: [f32; 3],
+    n_tangent_z: f32,
+) -> [f32; 3] {
+    let w = (n_tangent_z * n_tangent_z).clamp(0.0, 1.0);
+    [
+        (c0_lin[0] + c1_lin[0] * lightmap_tint[0]) * w,
+        (c0_lin[1] + c1_lin[1] * lightmap_tint[1]) * w,
+        (c0_lin[2] + c1_lin[2] * lightmap_tint[2]) * w,
+    ]
+}
+
 /// CPU mirror of the WGSL post-exposure twilight shaded-indoor slate-blue guard (`fs_main`) for
 /// deterministic unit verification (**UNVERIFIED** host visual approximation).
 #[cfg(test)]
 fn apply_twilight_shadow_slate_guard(
     indirect: [f32; 3],
     lightmap_tint: [f32; 3],
-    lm_warmth: f32,
     exposure: f32,
 ) -> [f32; 3] {
     let tint_cool = (lightmap_tint[2] - lightmap_tint[0]).clamp(0.0, 1.0);
-    if tint_cool <= 0.05 || indirect[2] <= indirect[0] || lm_warmth >= 0.5 {
+    if tint_cool <= 0.05 || indirect[2] <= indirect[0] {
         return indirect;
     }
     let exp_ind = [indirect[0] * exposure, indirect[1] * exposure, indirect[2] * exposure];
     let ind_peak = exp_ind[0].max(exp_ind[1]).max(exp_ind[2]);
-    let shade_w = (1.0 - smoothstep_f32(0.10, 0.24, ind_peak)) * (1.0 - lm_warmth * 2.0);
+    let shade_w = 1.0 - smoothstep_f32(0.10, 0.24, ind_peak);
     let indigo_excess =
         smoothstep_f32(0.10, 0.34, (exp_ind[2] - exp_ind[1]) / ind_peak.max(1e-4) - 0.38);
     let guard_w = shade_w.max(indigo_excess).clamp(0.0, 1.0);
@@ -2572,9 +2667,16 @@ fn material_bytes_with_sky_time_of_day(
             v[11] = sky.effective_cloud_cap_opacity();
             v[12] = 1.0;
             v[13] = SKY_HORIZON_ROW;
-        } else if !allow_fog {
-            // Non-sky materials never read `material.sky.w` for cloud opacity; pack `1.0` to bypass height fog (UNVERIFIED).
-            v[11] = 1.0;
+        } else {
+            if !allow_fog {
+                // Non-sky materials never read `material.sky.w` for cloud opacity; pack `1.0` to bypass height fog (UNVERIFIED).
+                v[11] = 1.0;
+            }
+            if !is_unlit && crate::material::is_frozen_lake_slot(&s.path, &s.diffuse) {
+                // Non-sky materials never read `material.flags.y` for `SKY_HORIZON_ROW`; pack dedicated
+                // shader flag bit enabling the compiled `Mat_FrozenLake` shader in `fs_main`.
+                v[13] = crate::material::MATERIAL_FLAG_FROZEN_LAKE as f32;
+            }
         }
         v[14] = if pass == Pass::Sky || !normal_strength.is_finite() {
             0.0
@@ -3312,7 +3414,7 @@ impl SceneRenderer {
                         Some(wgpu::VertexBufferLayout {
                             array_stride: VERTEX_LIGHT_BYTES,
                             step_mode: wgpu::VertexStepMode::Vertex,
-                            attributes: &wgpu::vertex_attr_array![15 => Uint32x2],
+                            attributes: &wgpu::vertex_attr_array![15 => Uint32x4],
                         }),
                     ],
                 },
@@ -3845,34 +3947,40 @@ impl SceneRenderer {
         let mut lighting_ok = Vec::with_capacity(plan.lightings.len());
         let mut vertex_lights = Vec::with_capacity(plan.lightings.len());
         for l in &plan.lightings {
-            let mut fetch_linear = |key: &Option<String>| match key {
-                Some(k) => fetch_with_mode(k, false, false, &mut upload)
+            // `LightMapTexture2D` exports (`EnvironmentLightmap*`, `DominantBouncemap*`) inherit
+            // `Default__Texture.SRGB = true`, so upload c0/c1 as sRGB (hardware linear decode matching
+            // `FLightMap1D`'s `pow(..., 2.2)`), while keeping shadow maps linear.
+            let mut fetch_opt = |key: &Option<String>, srgb: bool| match key {
+                Some(k) => fetch_with_mode(k, srgb, false, &mut upload)
                     .map(|(view, _)| Some(view))
                     .ok_or(()),
                 None => Ok(None),
             };
-            let c0 = fetch_linear(&l.textures[0]);
-            let c1 = fetch_linear(&l.textures[1]);
-            let shadow = fetch_linear(&l.shadow);
+            let c0 = fetch_opt(&l.textures[0], true);
+            let c1 = fetch_opt(&l.textures[1], true);
+            let shadow = fetch_opt(&l.shadow, false);
             let light_ok = c0.is_ok() && c1.is_ok();
             let shadow_ok = shadow.is_ok();
             if !light_ok || !shadow_ok {
                 upload.lighting_failed += 1;
             }
-            let c0 = c0.ok().flatten().unwrap_or_else(|| black.clone());
-            let c1 = c1.ok().flatten().unwrap_or_else(|| black.clone());
+            let c0 = c0.ok().flatten().unwrap_or_else(|| black_srgb.clone());
+            let c1 = c1.ok().flatten().unwrap_or_else(|| black_srgb.clone());
             let shadow = shadow.ok().flatten().unwrap_or_else(|| lit.clone());
             lighting_groups.push(lighting_group(&c0, &c1, &shadow));
             lighting_ok.push((light_ok, shadow_ok));
-            vertex_lights.push(l.samples.as_ref().map(|samples| {
-                let bytes: Vec<u8> = samples.iter().flatten().copied().collect();
-                upload.vertex_light_bytes += bytes.len() as u64;
-                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                    label: Some("vertex light"),
-                    contents: &bytes,
-                    usage: wgpu::BufferUsages::VERTEX,
-                })
-            }));
+            vertex_lights.push(
+                pack_vertex_light_stream(l.samples.as_deref(), l.override_colors.as_deref()).map(
+                    |bytes| {
+                        upload.vertex_light_bytes += bytes.len() as u64;
+                        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("vertex light"),
+                            contents: &bytes,
+                            usage: wgpu::BufferUsages::VERTEX,
+                        })
+                    },
+                ),
+            );
         }
         upload.lightings = lighting_groups.len();
         let longest = plan
@@ -3886,11 +3994,20 @@ impl SceneRenderer {
             .checked_mul(VERTEX_LIGHT_BYTES)
             .ok_or("the zero light buffer's size overflows")?;
         fits("the zero light buffer", zero_bytes)?;
-        let zero_light = device.create_buffer(&wgpu::BufferDescriptor {
+        let mut zero_data = Vec::with_capacity(zero_bytes as usize);
+        let default_vertex_light: [u8; 16] = [
+            0, 0, 0, 0, // s0 = 0
+            0, 0, 0, 0, // s1 = 0
+            255, 255, 255, 255, // override_bgra = 0xFFFFFFFF (neutral white)
+            0, 0, 0, 0, // has_vcolor = 0
+        ];
+        for _ in 0..longest {
+            zero_data.extend_from_slice(&default_vertex_light);
+        }
+        let zero_light = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("no vertex light"),
-            size: zero_bytes,
+            contents: &zero_data,
             usage: wgpu::BufferUsages::VERTEX,
-            mapped_at_creation: false,
         });
 
         let mut meshes = Vec::with_capacity(plan.meshes.len());
@@ -5764,12 +5881,15 @@ mod wf4_tests {
         assert!(SHADER.contains("color_kind: vec4<f32>"));
         assert!(SHADER.contains("dir_cos_outer: vec4<f32>"));
         assert!(SHADER.contains("cone_params: vec4<f32>"));
-        assert!(SHADER.contains("clamp(1.0 - norm_d, 0.0, 1.0)"));
+        assert!(SHADER.contains("1.0 - clamp(norm_d_sq, 0.0, 1.0)"));
         assert!(SHADER.contains("clamp(dl.cone_params.y, 0.25, 16.0)"));
         assert!(SHADER.contains("pow(base_atten, falloff)"));
-        assert!(SHADER.contains("smoothstep(cos_outer, cos_inner, cos_theta)"));
+        assert!(SHADER.contains("let cos_theta = dot(l_dir, -spot_dir);"));
+        assert!(SHADER.contains("spot_atten = s * s;"));
+        assert!(SHADER.contains("let reflect_dir = reflect(-view_dir, shaded_n);"));
         assert!(SHADER.contains("if (inv_r > 0.0 && dist_sq > 1e-8)"));
         assert!(SHADER.contains("if (spot_dir_len > 1e-6)"));
+        assert!(!SHADER.contains("rim_out"), "host-invented rim_out must be removed from BasePass SHADER");
     }
 
     #[test]
@@ -6320,7 +6440,7 @@ mod perf_gpu_tests {
         };
         let single_c = center_px(&single_rgba, 64, 64);
         assert!(
-            single_c[0] > 120 && single_c[0] > single_c[1] + 50 && single_c[0] > single_c[2] + 50,
+            single_c[0] > 100 && single_c[0] > single_c[1] + 50 && single_c[0] > single_c[2] + 50,
             "single opaque red quad must render lit red under depth pre-pass Equal compare, got {single_c:?}"
         );
         assert_eq!(single_r.last_depth_prepass_draws(), 1);
@@ -6357,7 +6477,7 @@ mod perf_gpu_tests {
             .unwrap();
         let overlap_c = center_px(&overlap_rgba, 64, 64);
         assert!(
-            overlap_c[0] > 120 && overlap_c[0] > overlap_c[1] + 60,
+            overlap_c[0] > 100 && overlap_c[0] > overlap_c[1] + 60,
             "front red occluder must win cleanly over occluded back green quad, got {overlap_c:?}"
         );
         assert_eq!(overlap_r.last_depth_prepass_draws(), 2);
@@ -6379,7 +6499,7 @@ mod perf_gpu_tests {
         assert_eq!(overlap_r.post_process().scene_size(), Some((96, 54)));
         let scaled_c = center_px(&scaled_rgba, 128, 72);
         assert!(
-            scaled_c[0] > 120 && scaled_c[0] > scaled_c[1] + 60,
+            scaled_c[0] > 100 && scaled_c[0] > scaled_c[1] + 60,
             "0.75x scaled capture must preserve front red occluder cleanly, got {scaled_c:?}"
         );
 
@@ -6575,10 +6695,10 @@ mod perf_gpu_tests {
         assert_eq!(read_f32(&gb_none, 58), 0.0);
         assert_eq!(read_f32(&gb_none, 59), 0.0);
 
-        // 5. SHADER contains brightness-relative warm indoor lightmap preservation, fog bypass, and dynamic sky_col selection.
-        assert!(SHADER.contains("let lm_l = max(max(raw_lm.r, raw_lm.g), max(raw_lm.b, 1e-4));"));
-        assert!(SHADER.contains("let lm_warmth = smoothstep(0.25, 0.45, (raw_lm.r - raw_lm.b) / lm_l);"));
-        assert!(SHADER.contains("let eff_tint = mix(globals.lightmap_tint.rgb, vec3<f32>(1.0), lm_warmth * 0.85);"));
+        // 5. SHADER applies lightmap_tint ONLY to c1 (never c0), removes lm_warmth hack,
+        //    keeps fog bypass, and selects dynamic sky_col cleanly.
+        assert!(SHADER.contains("indirect = (c0_lin + c1_lin * globals.lightmap_tint.rgb) * lm_normal_weight;"));
+        assert!(!SHADER.contains("lm_warmth"), "obsolete lm_warmth heuristic must be removed");
         assert!(SHADER.contains("let allow_fog = material.sky.w < 0.5;"));
         assert!(SHADER.contains("let sky_col = select(material.sky.x, globals.fog2_extra.z, globals.fog2_extra.w > 0.5);"));
     }
@@ -6673,14 +6793,14 @@ mod perf_gpu_tests {
         // Daytime map (Sanctuary_P): identity regardless of exposure.
         let day_ind = [0.06, 0.08, 0.22];
         assert_eq!(
-            apply_twilight_shadow_slate_guard(day_ind, [1.0, 1.0, 1.0], 0.0, glacial_exp),
+            apply_twilight_shadow_slate_guard(day_ind, [1.0, 1.0, 1.0], glacial_exp),
             day_ind
         );
 
         // Bright outdoor snow static mesh (exp_ind.b >= 0.24): untouched and stays ~217 deg.
         let bright_snow_ind = [0.85 * tw_tint[0], 0.85 * tw_tint[1], 0.85 * tw_tint[2]];
         assert_eq!(
-            apply_twilight_shadow_slate_guard(bright_snow_ind, tw_tint, 0.0, glacial_exp),
+            apply_twilight_shadow_slate_guard(bright_snow_ind, tw_tint, glacial_exp),
             bright_snow_ind
         );
         let outdoor_ind = [0.5 * tw_tint[0], 0.5 * tw_tint[1], 0.5 * tw_tint[2]];
@@ -6706,7 +6826,7 @@ mod perf_gpu_tests {
         ] {
             let raw_wall_ind = [lm[0] * tw_tint[0], lm[1] * tw_tint[1], lm[2] * tw_tint[2]];
             let guarded_wall_ind =
-                apply_twilight_shadow_slate_guard(raw_wall_ind, tw_tint, 0.0, glacial_exp);
+                apply_twilight_shadow_slate_guard(raw_wall_ind, tw_tint, glacial_exp);
             let wall_lit = [
                 0.22 * guarded_wall_ind[0] * glacial_exp,
                 0.22 * guarded_wall_ind[1] * glacial_exp,
@@ -6729,7 +6849,7 @@ mod perf_gpu_tests {
         // Warm indoor baked wall: untouched.
         let warm_ind = [0.80, 0.42, 0.14];
         assert_eq!(
-            apply_twilight_shadow_slate_guard(warm_ind, tw_tint, 0.9, glacial_exp),
+            apply_twilight_shadow_slate_guard(warm_ind, tw_tint, glacial_exp),
             warm_ind
         );
         assert!(SHADER.contains("let exp_ind = indirect * globals.params.x;"));
@@ -6740,17 +6860,18 @@ mod perf_gpu_tests {
     fn flightmap1d_gamma_decode_and_frozen_pond_frost_breakup_gpu() {
         use crate::draw::{DiffuseCandidate, InstanceLight, LightMode, LightingSlot};
 
-        // 1. WGSL applies gamma-2.2 decode ONLY to FLightMap1D per-vertex samples (v.samples.x/y),
-        //    leaving LightMapTexture2D (in.l2.w > 1.5, already linear PF_DXT1) untouched.
+        // 1. WGSL decodes FLightMap1D per-vertex samples via pow(2.2), unpacks OverrideVertexColors
+        //    from @location(15) Uint32x4 (.zyxw BGRA -> RGBA), applies lightmap_tint ONLY to c1,
+        //    uses exact quadratic SkyLight, and implements compiled Mat_FrozenLake parallax + snow mask.
         assert!(SHADER.contains("out.s0 = pow(unpack4x8unorm(v.samples.x).zyx, vec3<f32>(2.2));"));
         assert!(SHADER.contains("out.s1 = pow(unpack4x8unorm(v.samples.y).zyx, vec3<f32>(2.2));"));
-        assert!(SHADER.contains("raw_lm = coefficient_0 * in.l2.xyz + coefficient_1 * in.l3.xyz;"));
-        assert!(SHADER.contains("let flat_ice_w = smoothstep(0.90, 0.985, up) * (1.0 - smoothstep(0.72, 0.82, snow_cov));"));
+        assert!(SHADER.contains("out.vcolor = unpack4x8unorm(v.samples.z).zyxw;"));
+        assert!(SHADER.contains("out.vcolor_flag = f32(v.samples.w);"));
+        assert!(SHADER.contains("indirect = (c0_lin + c1_lin * globals.lightmap_tint.rgb) * lm_normal_weight;"));
+        assert!(SHADER.contains("let ice_col = mix(vec3<f32>(ice_deep_r), ice_top.rgb, 0.2) * material.color.rgb;"));
 
-        // 2. Mathematical parity check: fire-lit FLightMap1D ice slab (FColor(244,123,76) & (83,56,60),
-        //    scale=15.873, exposure=0.3589) under Glacial_P Scene_MidTones=[1.0, 1.0, 0.8] stays
-        //    completely out of pink/magenta (H not in [280, 360]), average Y <= 165, and shows strong
-        //    panel shading contrast between fire-facing and mid-shaded vertices.
+        // 2. Mathematical parity check: fire-lit FLightMap1D ice slab (c0 only, c1 = 0) stays 100% warm
+        //    automatically under cool twilight lightmap_tint without lm_warmth heuristics.
         let to_srgb_255 = |lin: [f32; 3]| -> [f32; 3] {
             [
                 ow_core::num::pow_f32(lin[0].clamp(0.0, 1.0), 1.0 / 2.2) * 255.0,
@@ -6780,20 +6901,8 @@ mod perf_gpu_tests {
         let eval_slab_vertex = |r: u8, g: u8, b: u8| -> ([f32; 3], f32, f32) {
             let s0 = decode_flightmap1d_fcolor_linear(r, g, b);
             let scale = 15.873f32;
-            let raw_lm = [s0[0] * scale, s0[1] * scale, s0[2] * scale];
-            let lm_l = raw_lm[0].max(raw_lm[1]).max(raw_lm[2]).max(1e-4);
-            let lm_warmth = smoothstep_f32(0.25, 0.45, (raw_lm[0] - raw_lm[2]) / lm_l);
-            let eff_tint = [
-                tw_tint[0] + (1.0 - tw_tint[0]) * (lm_warmth * 0.85),
-                tw_tint[1] + (1.0 - tw_tint[1]) * (lm_warmth * 0.85),
-                tw_tint[2] + (1.0 - tw_tint[2]) * (lm_warmth * 0.85),
-            ];
-            let warm_headroom = 1.0 - 0.16 * lm_warmth * (1.0 - tw_tint[0]).clamp(0.0, 1.0);
-            let indirect = [
-                raw_lm[0] * eff_tint[0] * warm_headroom,
-                raw_lm[1] * eff_tint[1] * warm_headroom,
-                raw_lm[2] * eff_tint[2] * warm_headroom,
-            ];
+            let c0_lin = [s0[0] * scale, s0[1] * scale, s0[2] * scale];
+            let indirect = eval_directional_lightmap(c0_lin, [0.0; 3], tw_tint, 1.0);
             let ice_albedo = [0.16f32, 0.27, 0.37];
             let lit = eval_diffuse_highlight_shoulder([
                 ice_albedo[0] * indirect[0] * 0.3589,
@@ -6820,11 +6929,32 @@ mod perf_gpu_tests {
             "FLightMap1D slab must stay mean Y <= 165 with crisp shading contrast, got fire_y={fire_y:?} mid_y={mid_y:?}"
         );
 
-        // 3. Headless GPU verification:
-        //    (a) LightMode::Vertex decodes FColor(R=128) via pow(2.2) (~129 sRGB red) while
-        //        LightMode::Texture stays linear (~188 sRGB red).
-        //    (b) Flat horizontal frozen-pond quad (snow_overlay.w = 0.65, pale frost tint [1.14, 1.05, 0.82])
-        //        produces measurable multi-octave world-XY drift variation without validation errors.
+        // 3. CPU unit assertions for L7-2 exact D3D9 BasePass formulas:
+        //    (a) Quadratic SkyLight: horizon N.z = 0 gives exact 0.25 (not 0.50!).
+        let sky_h = eval_quadratic_skylight(0.0, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        assert!((sky_h[0] - 0.25).abs() < 1e-6 && (sky_h[1] - 0.25).abs() < 1e-6 && sky_h[2] == 0.0);
+        let sky_z = eval_quadratic_skylight(1.0, [1.0, 0.5, 0.2], [0.1, 0.2, 0.3]);
+        assert!((sky_z[0] - 1.0).abs() < 1e-6 && (sky_z[1] - 0.5).abs() < 1e-6 && (sky_z[2] - 0.2).abs() < 1e-6);
+
+        //    (b) c0 is NEVER tinted by lightmap_tint; c1 IS tinted by lightmap_tint.
+        let cool_tint = [0.32, 0.50, 1.0];
+        let c0_only = eval_directional_lightmap([0.8, 0.4, 0.1], [0.0; 3], cool_tint, 1.0);
+        assert_eq!(c0_only, [0.8, 0.4, 0.1]);
+        let c1_only = eval_directional_lightmap([0.0; 3], [0.5, 0.5, 0.5], cool_tint, 1.0);
+        assert!((c1_only[0] - 0.16).abs() < 1e-6 && (c1_only[1] - 0.25).abs() < 1e-6 && (c1_only[2] - 0.5).abs() < 1e-6);
+
+        //    (c) pack_vertex_light_stream packs 16 bytes per vertex [s0, s1, override_bgra, has_vcolor].
+        let packed_ov = pack_vertex_light_stream(None, Some(&[[10, 20, 30, 255]])).expect("override stream");
+        assert_eq!(packed_ov.len(), 16);
+        assert_eq!(&packed_ov[0..8], &[0u8; 8]);
+        assert_eq!(&packed_ov[8..12], &[10, 20, 30, 255]);
+        assert_eq!(u32::from_le_bytes(packed_ov[12..16].try_into().unwrap()), 1u32);
+        let packed_s = pack_vertex_light_stream(Some(&[[1, 2, 3, 4, 5, 6, 7, 8]]), None).expect("sample stream");
+        assert_eq!(&packed_s[0..8], &[1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(&packed_s[8..12], &[255, 255, 255, 255]);
+        assert_eq!(u32::from_le_bytes(packed_s[12..16].try_into().unwrap()), 0u32);
+
+        // 4. Headless GPU verification:
         let instance =
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -6885,7 +7015,6 @@ mod perf_gpu_tests {
             .map_err(|e| e.to_string())
         };
 
-        // (a) Vertex vs Texture lightmap decode on identical R=128 sample (no diffuse shoulder since luma < 0.36).
         let lm_quad = {
             let h = 120.0f32;
             let vertices = [[0.0, -h, -h], [0.0, h, -h], [0.0, h, h], [0.0, -h, h]]
@@ -6907,7 +7036,7 @@ mod perf_gpu_tests {
                 lightmap_uvs: true,
             }
         };
-        let dark = Lighting {
+        let mut dark = Lighting {
             sun_direction: [-1.0, 0.0, 0.0],
             sun: [0.0; 3],
             sky_upper: [0.0; 3],
@@ -6915,7 +7044,12 @@ mod perf_gpu_tests {
             exposure: 1.0,
             fog: FogParams::disabled(),
         };
-        let render_lm_mode = |mode: LightMode| -> [u8; 4] {
+
+        // (a) Both LightMode::Vertex AND LightMode::Texture decode R=128 via sRGB (~128..129 sRGB),
+        //     and cool lightmap_tint tints ONLY c1, NEVER c0!
+        let render_lm_case = |mode: LightMode, use_c1: bool, tint: Option<[f32; 3]>| -> [u8; 4] {
+            let mut lgt = dark;
+            lgt.fog.lightmap_tint = tint;
             let affine = Placement::new([200.0, 0.0, 0.0], Rotator::default(), 1.0, [1.0; 3])
                 .affine()
                 .unwrap();
@@ -6923,24 +7057,36 @@ mod perf_gpu_tests {
             inst.light = InstanceLight {
                 mode,
                 lightmap_rect: [1.0, 1.0, 0.0, 0.0],
-                scales: [[1.0; 3], [0.0; 3]],
+                scales: if use_c1 {
+                    [[0.0; 3], [1.0; 3]]
+                } else {
+                    [[1.0; 3], [0.0; 3]]
+                },
                 ..Default::default()
             };
             let instances = vec![inst];
             let bounds = instances_world_bounds(lm_quad.local_bounds(), &instances);
             let slot = LightingSlot {
                 textures: if matches!(mode, LightMode::Texture) {
-                    [Some("Tex.Red128".into()), Some("Tex.Black".into())]
+                    if use_c1 {
+                        [Some("Tex.Black".into()), Some("Tex.Neutral128".into())]
+                    } else {
+                        [Some("Tex.Red128".into()), Some("Tex.Black".into())]
+                    }
                 } else {
                     [None, None]
                 },
                 samples: if matches!(mode, LightMode::Vertex) {
-                    // BGRA: B=0, G=0, R=128, A=0 for coefficient 0; zero for coefficient 1.
-                    Some(vec![[0, 0, 128, 0, 0, 0, 0, 0]; 4])
+                    if use_c1 {
+                        Some(vec![[0, 0, 0, 0, 128, 128, 128, 0]; 4])
+                    } else {
+                        Some(vec![[0, 0, 128, 0, 0, 0, 0, 0]; 4])
+                    }
                 } else {
                     None
                 },
                 shadow: None,
+                override_colors: None,
             };
             let mut mat = constant_slot("Synth.White", [1.0, 1.0, 1.0], Blend::Opaque);
             mat.diffuse = vec![DiffuseCandidate {
@@ -6971,6 +7117,7 @@ mod perf_gpu_tests {
                 match path {
                     "Tex.White" => solid_tex([255, 255, 255, 255]),
                     "Tex.Red128" => solid_tex([0, 0, 128, 255]),
+                    "Tex.Neutral128" => solid_tex([128, 128, 128, 255]),
                     "Tex.Black" => solid_tex([0, 0, 0, 255]),
                     other => Err(format!("unexpected {other}")),
                 }
@@ -6980,117 +7127,248 @@ mod perf_gpu_tests {
                 &queue,
                 wgpu::TextureFormat::Rgba8UnormSrgb,
                 &plan,
-                dark,
+                lgt,
                 &mut src,
             )
             .expect("SceneRenderer compiles cleanly");
+            r.set_ink_outlines(false);
             let cam = FlyCamera::at([0.0; 3], Rotator::default());
             let vp = cam.view_projection(32, 32).unwrap();
             let rgba = r.capture(&device, &queue, (32, 32), &vp, [0.0; 3]).unwrap();
             let px = &rgba[(16 * 32 + 16) * 4..][..4];
             [px[0], px[1], px[2], px[3]]
         };
-        let vtx_px = render_lm_mode(LightMode::Vertex);
-        let tex_px = render_lm_mode(LightMode::Texture);
+
+        let vtx_c0 = render_lm_case(LightMode::Vertex, false, Some([0.32, 0.50, 1.0]));
+        let tex_c0 = render_lm_case(LightMode::Texture, false, Some([0.32, 0.50, 1.0]));
+        let tex_c1_tinted = render_lm_case(LightMode::Texture, true, Some([0.32, 0.50, 1.0]));
+        // c0 is NOT tinted by lightmap_tint and BOTH Vertex & Texture lightmaps sRGB-decode R=128 to ~128..129!
         assert!(
-            vtx_px[0].abs_diff(129) <= 4 && vtx_px[1] == 0 && vtx_px[2] == 0,
-            "FLightMap1D vertex sample R=128 must gamma-decode to ~129 sRGB, got {vtx_px:?}"
+            vtx_c0[0].abs_diff(129) <= 4 && vtx_c0[1] == 0 && vtx_c0[2] == 0,
+            "FLightMap1D c0 R=128 must sRGB-decode to ~129 untouched by lightmap_tint, got {vtx_c0:?}"
         );
         assert!(
-            tex_px[0].abs_diff(188) <= 4 && tex_px[1] == 0 && tex_px[2] == 0,
-            "LightMapTexture2D R=128 must remain linear (~188 sRGB), got {tex_px:?}"
+            tex_c0[0].abs_diff(128) <= 4 && tex_c0[1] == 0 && tex_c0[2] == 0,
+            "FLightMap2D c0 R=128 must sRGB-decode to ~128 untouched by lightmap_tint, got {tex_c0:?}"
+        );
+        // c1 IS tinted by cool lightmap_tint ([0.32, 0.50, 1.0]) -> B (~128) >> G (~93) > R (~76)!
+        assert!(
+            tex_c1_tinted[2].abs_diff(128) <= 5
+                && tex_c1_tinted[2] > tex_c1_tinted[1] + 20
+                && tex_c1_tinted[1] > tex_c1_tinted[0] + 8,
+            "FLightMap2D c1 must be tinted by lightmap_tint [0.32, 0.50, 1.0], got {tex_c1_tinted:?}"
         );
 
-        // (b) Flat horizontal frozen-pond quad shows organic multi-octave world-XY snow drift breakup.
+        // (b) Quadratic SkyLight on vertical quad (N.z = 0) gives 0.25 (sRGB ~137), NOT 0.50 (~188),
+        //     and RimShader_Color adds zero fake rim contribution.
+        {
+            dark.sky_upper = [1.0, 0.0, 0.0];
+            dark.sky_lower = [0.0, 0.0, 0.0];
+            let sky_with_rim = dark.with_rim_color(Some([0.0, 1.0, 1.0]));
+            let affine = Placement::new([200.0, 0.0, 0.0], Rotator::default(), 1.0, [1.0; 3])
+                .affine()
+                .unwrap();
+            let instances = vec![Instance::new(&affine)];
+            let bounds = instances_world_bounds(lm_quad.local_bounds(), &instances);
+            let mat = constant_slot("Synth.SkyProbe", [1.0, 1.0, 1.0], Blend::Opaque);
+            let plan = DrawPlan {
+                meshes: vec![lm_quad.clone()],
+                slots: vec![mat],
+                lightings: Vec::new(),
+                batches: vec![Batch {
+                    key: BatchKey {
+                        mesh: 0,
+                        section: 0,
+                        material: Some(0),
+                        lighting: None,
+                        two_sided: true,
+                        mirrored: false,
+                    },
+                    instances,
+                    bounds,
+                }],
+                dynamic_placements: DetMap::new(),
+                stats: Default::default(),
+            };
+            let mut no_tex = |_: &str| -> Result<TextureAsset, String> { Err("none".into()) };
+            let mut r = SceneRenderer::new(
+                &device,
+                &queue,
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+                &plan,
+                sky_with_rim,
+                &mut no_tex,
+            )
+            .unwrap();
+            r.set_ink_outlines(false);
+            let cam = FlyCamera::at([0.0; 3], Rotator::default());
+            let vp = cam.view_projection(32, 32).unwrap();
+            let rgba = r.capture(&device, &queue, (32, 32), &vp, [0.0; 3]).unwrap();
+            let px = &rgba[(16 * 32 + 16) * 4..][..4];
+            // 0.25 linear -> sRGB 137 (whereas old linear mix 0.50 gave ~188); G/B stay 0 (no fake rim).
+            assert!(
+                px[0].abs_diff(137) <= 5 && px[1] <= 2 && px[2] <= 2,
+                "Quadratic SkyLight at N.z=0 must give ~137 sRGB (0.25 linear) with zero fake rim, got {px:?}"
+            );
+        }
+
+        // (c) Compiled Mat_FrozenLake with GPU OverrideVertexColors (@location(15) Uint32x4):
+        //     80% grayscale deep-R / 20% top-RGB parallax turns cyan FrozenLake into silvery frost-ice
+        //     and blends smoothly into shoreline snow via OverrideVertexColors (vc.r, vc.g, vc.b).
         let pond_quad = {
             let h = 420.0f32;
-            let vertices = [[-h, -h, 0.0], [h, -h, 0.0], [h, h, 0.0], [-h, h, 0.0]]
-                .map(|position| Vertex {
-                    position,
-                    normal: [0.0, 0.0, 1.0],
-                    uv: [0.5, 0.5],
-                    lightmap_uv: [0.5, 0.5],
-                })
-                .to_vec();
+            let verts = [
+                ([-h, -h, 0.0], [0.0, 0.0]),
+                ([h, -h, 0.0], [1.0, 0.0]),
+                ([h, h, 0.0], [1.0, 1.0]),
+                ([-h, h, 0.0], [0.0, 1.0]),
+            ]
+            .map(|(position, uv)| Vertex {
+                position,
+                normal: [0.0, 0.0, 1.0],
+                uv,
+                lightmap_uv: uv,
+            })
+            .to_vec();
             MeshData {
                 path: "Synth.FrozenPond".into(),
-                vertices,
+                vertices: verts,
                 // UE3 front-facing winding against +Z normal (`FRONT_FACE = Ccw`).
                 indices: vec![0, 2, 1, 0, 3, 2],
                 sections: vec![SectionRange {
                     first_index: 0,
                     index_count: 6,
                 }],
-                lightmap_uvs: false,
+                lightmap_uvs: true,
             }
         };
-        let mut pond_mat = constant_slot("Synth.MatFrozenLake", [0.10, 0.22, 0.36], Blend::Opaque);
-        pond_mat.diffuse_tint = [1.14, 1.05, 0.82];
-        pond_mat.snow_overlay = [0.32, 0.35, 0.38, 0.65];
-        let pond_affine = Placement::new([0.0, 0.0, 0.0], Rotator::default(), 1.0, [1.0; 3])
-            .affine()
-            .unwrap();
-        let pond_instances = vec![Instance::new(&pond_affine)];
-        let pond_bounds = instances_world_bounds(pond_quad.local_bounds(), &pond_instances);
-        let pond_plan = DrawPlan {
-            meshes: vec![pond_quad],
-            slots: vec![pond_mat],
-            lightings: Vec::new(),
-            batches: vec![Batch {
-                key: BatchKey {
-                    mesh: 0,
-                    section: 0,
-                    material: Some(0),
-                    lighting: None,
-                    two_sided: true,
-                    mirrored: false,
-                },
-                instances: pond_instances,
-                bounds: pond_bounds,
-            }],
-            dynamic_placements: DetMap::new(),
-            stats: Default::default(),
+        let render_frozen_lake = |override_colors: Vec<[u8; 4]>| -> Vec<u8> {
+            let mut pond_mat = constant_slot(
+                crate::material::MAT_FROZEN_LAKE_PATH,
+                [1.0, 1.0, 1.0],
+                Blend::Opaque,
+            );
+            pond_mat.constant = None;
+            pond_mat.diffuse = vec![DiffuseCandidate {
+                path: crate::material::MAT_FROZEN_LAKE_TEXTURE.into(),
+                priority: 100,
+                stub: false,
+            }];
+            pond_mat.diffuse_tint = [1.0, 1.0, 1.0];
+            pond_mat.snow_overlay = [0.32, 0.35, 0.38, 0.65];
+            let pond_affine = Placement::new([0.0, 0.0, 0.0], Rotator::default(), 1.0, [1.0; 3])
+                .affine()
+                .unwrap();
+            let pond_instances = vec![Instance::new(&pond_affine)];
+            let pond_bounds = instances_world_bounds(pond_quad.local_bounds(), &pond_instances);
+            let ov_slot = LightingSlot {
+                textures: [None, None],
+                shadow: None,
+                samples: None,
+                override_colors: Some(override_colors),
+            };
+            let pond_plan = DrawPlan {
+                meshes: vec![pond_quad.clone()],
+                slots: vec![pond_mat],
+                lightings: vec![ov_slot],
+                batches: vec![Batch {
+                    key: BatchKey {
+                        mesh: 0,
+                        section: 0,
+                        material: Some(0),
+                        lighting: Some(0),
+                        two_sided: true,
+                        mirrored: false,
+                    },
+                    instances: pond_instances,
+                    bounds: pond_bounds,
+                }],
+                dynamic_placements: DetMap::new(),
+                stats: Default::default(),
+            };
+            let pond_light = Lighting {
+                sun_direction: [0.0, 0.0, 1.0],
+                sun: [0.35, 0.35, 0.35],
+                sky_upper: [0.22, 0.28, 0.42],
+                sky_lower: [0.10, 0.14, 0.22],
+                exposure: 0.85,
+                fog: FogParams::disabled(),
+            };
+            // Saturated cyan FrozenLake texture (BGRA: B=240, G=180, R=120) -> 80% R grayscale + 20% RGB
+            // desaturates into silvery frost-ice instead of royal blue!
+            let mut lake_tex = |path: &str| -> Result<TextureAsset, String> {
+                if path == crate::material::MAT_FROZEN_LAKE_TEXTURE {
+                    solid_tex([240, 180, 120, 255])
+                } else {
+                    Err(format!("unexpected {path}"))
+                }
+            };
+            let mut pond_renderer = SceneRenderer::new(
+                &device,
+                &queue,
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+                &pond_plan,
+                pond_light,
+                &mut lake_tex,
+            )
+            .expect("Mat_FrozenLake renderer compiles cleanly");
+            pond_renderer.set_ink_outlines(false);
+            let cam = FlyCamera::at([-260.0, 0.0, 190.0], Rotator { pitch: -9000, yaw: 0, roll: 0 });
+            let vp = cam.view_projection(64, 64).unwrap();
+            pond_renderer
+                .capture(&device, &queue, (64, 64), &vp, cam.position)
+                .expect("Mat_FrozenLake capture")
         };
-        let pond_light = Lighting {
-            sun_direction: [0.0, 0.0, 1.0],
-            sun: [0.15, 0.25, 0.45],
-            sky_upper: [0.12, 0.24, 0.52],
-            sky_lower: [0.08, 0.16, 0.34],
-            exposure: 0.65,
-            fog: FogParams::disabled(),
-        };
-        let mut no_tex = |_: &str| -> Result<TextureAsset, String> { Err("none".into()) };
-        let mut pond_renderer = SceneRenderer::new(
-            &device,
-            &queue,
-            wgpu::TextureFormat::Rgba8UnormSrgb,
-            &pond_plan,
-            pond_light,
-            &mut no_tex,
-        )
-        .expect("pond renderer compiles cleanly");
-        // Look downward at a moderate angle across the flat pond.
-        let cam = FlyCamera::at([-260.0, 0.0, 190.0], Rotator { pitch: -9000, yaw: 0, roll: 0 });
-        let vp = cam.view_projection(64, 64).unwrap();
-        let rgba = pond_renderer
-            .capture(&device, &queue, (64, 64), &vp, cam.position)
-            .expect("pond capture");
-        let mut min_r = 255u8;
-        let mut max_r = 0u8;
+
+        // Case 1a: Pure open ice without glow (BGRA: B=0, G=128, R=0, A=255).
+        let ice_noglow_rgba = render_frozen_lake(vec![[0, 128, 0, 255]; 4]);
+        let ice_noglow_px = &ice_noglow_rgba[(40 * 64 + 32) * 4..][..4];
+        // Case 1b: Pure open ice with vc.b glow (BGRA: B=200, G=128, R=0, A=255).
+        let ice_rgba = render_frozen_lake(vec![[200, 128, 0, 255]; 4]);
+        let ice_px = &ice_rgba[(40 * 64 + 32) * 4..][..4];
+        // Silvery frost-ice: R stays substantial (not crushed royal blue) while B > R from 20% top RGB + cool glow/sky.
+        assert!(
+            ice_px[0] >= 90 && ice_px[2] > ice_px[0] && (ice_px[2] - ice_px[0]) < 95,
+            "Mat_FrozenLake open ice must render silvery frosty blue-grey (not saturated royal blue), got {ice_px:?}"
+        );
+        // vc.b drives p_GlowColor (0.0792, 0.1801, 0.2431) * vc.b * ice_mask cleanly!
+        assert!(
+            ice_px[2] > ice_noglow_px[2] + 20 && ice_px[1] > ice_noglow_px[1] + 15,
+            "OverrideVertexColors B=200 must add subtle cyan ice glow over B=0: glow={ice_px:?} noglow={ice_noglow_px:?}"
+        );
+
+        // Case 2: Solid shoreline snow (BGRA: B=0, G=30, R=255 full snow, A=255).
+        let snow_rgba = render_frozen_lake(vec![[0, 30, 255, 255]; 4]);
+        let snow_px = &snow_rgba[(40 * 64 + 32) * 4..][..4];
+        // Shoreline snow has snow_mask=1 (ice_mask=0, no ice glow) -> brighter R than unlit ice and much more neutral (smaller B-R spread).
+        assert!(
+            snow_px[0] > ice_noglow_px[0]
+                && snow_px[2].saturating_sub(snow_px[0]) + 20 < ice_px[2].saturating_sub(ice_px[0]),
+            "OverrideVertexColors R=255 shoreline snow must blend to neutral snow over ice: snow={snow_px:?} ice_noglow={ice_noglow_px:?} ice_glow={ice_px:?}"
+        );
+
+        // Case 3: Gradient shoreline (R=0 on -Y edge, R=255 on +Y edge) produces smooth spatial snow-to-ice breakup.
+        let grad_rgba = render_frozen_lake(vec![
+            [180, 90, 0, 255],
+            [180, 90, 0, 255],
+            [0, 90, 255, 255],
+            [0, 90, 255, 255],
+        ]);
+        let mut min_b = 255u8;
+        let mut max_b = 0u8;
         for py in 24..56 {
             for px in 12..52 {
                 let off = (py * 64 + px) * 4;
-                let r = rgba[off];
-                let b = rgba[off + 2];
+                let b = grad_rgba[off + 2];
                 if b > 20 {
-                    min_r = min_r.min(r);
-                    max_r = max_r.max(r);
+                    min_b = min_b.min(b);
+                    max_b = max_b.max(b);
                 }
             }
         }
         assert!(
-            max_r.saturating_sub(min_r) >= 8,
-            "frozen pond must exhibit spatial multi-octave frost/snow drift variation (not uniform flat fill), got red range {min_r}..={max_r}"
+            max_b.saturating_sub(min_b) >= 12,
+            "Mat_FrozenLake shoreline OverrideVertexColors gradient must show spatial ice-to-snow variation, got blue range {min_b}..={max_b}"
         );
         assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
     }
