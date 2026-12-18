@@ -20,7 +20,7 @@ use ow_assets::movement::collide::{CollisionWorld, Shape};
 use ow_assets::movement::geom::V3;
 use ow_assets::movement::level::LevelCollision;
 use ow_assets::scene::{ExportKey, MeshStatus, Placement, Scene};
-use ow_core::DetSet;
+use ow_core::{DetMap, DetSet};
 use ow_core::num::{cos_f64, sin_f64, sqrt_f64};
 use ow_core::units::Rotator;
 use ow_mission::interactive::PLAYER_INTERACTION_DISTANCE;
@@ -803,6 +803,14 @@ pub fn is_door_candidate(placement: &Placement) -> bool {
     let mesh_lower = placement.mesh.to_ascii_lowercase();
     let path_lower = placement.path.to_ascii_lowercase();
 
+    let mesh_short = mesh_lower.rsplit('.').next().unwrap_or(&mesh_lower);
+
+    // Explicit door-specific override checked BEFORE generic "ship"/"dropship" exclusions so barge
+    // front/back doors (`DropshipDoorFront` / `DropshipDoor`) remain interactive (UNVERIFIED heuristic).
+    if mesh_short.contains("dropshipdoorfront") || mesh_short.contains("dropshipdoor") {
+        return !mesh_short.contains("frame");
+    }
+
     // Exclusions: giant sky/ship/windmill/fan/sign/light/crane/elevator/prop movers.
     const EXCLUDE: [&str; 17] = [
         "windmill",
@@ -823,7 +831,6 @@ pub fn is_door_candidate(placement: &Placement) -> bool {
         "antenna",
         "frame",
     ];
-    let mesh_short = mesh_lower.rsplit('.').next().unwrap_or(&mesh_lower);
     if EXCLUDE
         .iter()
         .any(|kw| mesh_short.contains(kw) || path_lower.contains(kw))
@@ -869,6 +876,17 @@ fn build_door(
     let motion = infer_door_motion(&placement.mesh, local_min, local_max, &rest_affine);
     let display_name = derive_door_display_name(&placement.mesh);
     let collision_source = collision.and_then(|c| c.placement_source(&key));
+    // Exclude non-colliding cinematic debris movers (e.g., non-colliding `HyperionContainerDoor`
+    // trash bits) so flying debris is never bound as an interactive door (UNVERIFIED heuristic).
+    if collision.is_some()
+        && collision_source.is_none()
+        && placement
+            .mesh
+            .to_ascii_lowercase()
+            .contains("hyperioncontainerdoor")
+    {
+        return None;
+    }
 
     Some(Door {
         key,
@@ -996,7 +1014,16 @@ fn attach_door_insets(scene: &Scene, collision: Option<&LevelCollision>, doors: 
     const MIN_ATTACHMENT_EXTENT_UU: f64 = 4.0;
     const MAX_ATTACHMENT_RATIO: f64 = 0.85;
     const CENTER_PAD_UU: f64 = 4.0;
+    /// Widened center pad (uu) for nested `Engine.InterpActor` door-face insets (e.g., mounted signs
+    /// offset slightly from the door leaf face; UNVERIFIED host calibration).
+    const INTERP_CENTER_PAD_UU: f64 = 24.0;
     const FACE_SLACK_UU: f64 = 24.0;
+    /// Face slack (uu) paired with `INTERP_CENTER_PAD_UU` so thin door-face `Engine.InterpActor` signs
+    /// whose center sits within `24 uu` are not clipped by their own half-thickness (UNVERIFIED).
+    const INTERP_FACE_SLACK_UU: f64 = 36.0;
+    /// Maximum distance (uu) from a `DropshipDoorFront` door center to attach a hidden `CollisionCube`
+    /// blocker `Engine.InterpActor` so its collision disables when the barge door opens (UNVERIFIED).
+    const BARGE_BLOCKER_RADIUS_UU: f64 = 520.0;
     const STATIC_INSET_KEYWORDS: [&str; 13] = [
         "glass",
         "window",
@@ -1014,7 +1041,7 @@ fn attach_door_insets(scene: &Scene, collision: Option<&LevelCollision>, doors: 
     ];
 
     let mut door_keys = DetSet::new();
-    let mut door_meta: Vec<Option<(Affine, f64, [f64; 3], [f64; 3], [f64; 3])>> =
+    let mut door_meta: Vec<Option<(Affine, f64, [f64; 3], [f64; 3], [f64; 3], bool)>> =
         Vec::with_capacity(doors.len());
     for door in doors.iter() {
         door_keys.insert(door.key);
@@ -1034,24 +1061,84 @@ fn attach_door_insets(scene: &Scene, collision: Option<&LevelCollision>, doors: 
             0.5 * (lo[1] + hi[1]),
             0.5 * (lo[2] + hi[2]),
         ];
+        let is_dropship_door_front = door.mesh.to_ascii_lowercase().contains("dropshipdoorfront");
         door_meta.push(
-            invert_affine_3x4(&door.rest_affine).map(|inv| (inv, max_ext, lo, hi, center)),
+            invert_affine_3x4(&door.rest_affine)
+                .map(|inv| (inv, max_ext, lo, hi, center, is_dropship_door_front)),
         );
     }
 
     for (&key, placement) in scene.placements.iter() {
-        if door_keys.contains(&key) || placement.is_hidden() {
+        if door_keys.contains(&key) {
             continue;
         }
         let mesh_lower = placement.mesh.to_ascii_lowercase();
         let mesh_short = mesh_lower.rsplit('.').next().unwrap_or(&mesh_lower);
+        let is_interp_inset = placement.owner_class == "Engine.InterpActor";
+
+        // Attach hidden `Common_Meshes.CollisionCube` `Engine.InterpActor` blockers (`bHidden=True`,
+        // `bCollideActors=True`) near `DropshipDoorFront` doors so their collision source disables
+        // automatically when the barge front door opens (UNVERIFIED host heuristic).
+        if placement.is_hidden() {
+            if !is_interp_inset || !mesh_lower.contains("collisioncube") {
+                continue;
+            }
+            let col_src = collision.and_then(|c| c.placement_source(&key));
+            if collision.is_some() && col_src.is_none() {
+                continue;
+            }
+            let Some(att_affine) = world_affine(&placement.pose) else {
+                continue;
+            };
+            let c = if let Some((lmin, lmax)) = mesh_local_bounds(scene, &placement.mesh) {
+                let (wmin_f, wmax_f) = transform_aabb(lmin, lmax, &att_affine);
+                [
+                    0.5 * (f64::from(wmin_f[0]) + f64::from(wmax_f[0])),
+                    0.5 * (f64::from(wmin_f[1]) + f64::from(wmax_f[1])),
+                    0.5 * (f64::from(wmin_f[2]) + f64::from(wmax_f[2])),
+                ]
+            } else {
+                att_affine.translation
+            };
+            let max_r_sq = BARGE_BLOCKER_RADIUS_UU * BARGE_BLOCKER_RADIUS_UU;
+            let mut best: Option<(f64, usize, Affine)> = None;
+            for (idx, meta) in door_meta.iter().enumerate() {
+                let Some((rest_inv, _, _, _, dcenter, is_dropship_door_front)) = meta else {
+                    continue;
+                };
+                if !*is_dropship_door_front {
+                    continue;
+                }
+                let dx = c[0] - dcenter[0];
+                let dy = c[1] - dcenter[1];
+                let dz = c[2] - dcenter[2];
+                let dist_sq = dx * dx + dy * dy + dz * dz;
+                if !dist_sq.is_finite() || dist_sq > max_r_sq {
+                    continue;
+                }
+                if best.is_none_or(|(best_d2, _, _)| dist_sq < best_d2) {
+                    let local_in_door = att_affine.then(rest_inv);
+                    if local_in_door.is_finite() {
+                        best = Some((dist_sq, idx, local_in_door));
+                    }
+                }
+            }
+            if let Some((_, door_idx, local_in_door)) = best {
+                doors[door_idx].attachments.push(DoorAttachment {
+                    key,
+                    local_in_door,
+                    collision_source: col_src,
+                });
+            }
+            continue;
+        }
+
         if STRUCTURAL_EXCLUDE.iter().any(|kw| mesh_short.contains(kw)) {
             continue;
         }
         // Always allow nested `Engine.InterpActor` movers (e.g. `Char_ClapTrap.Meshes.ClapTrapEye`,
         // door-mounted signs); for non-InterpActor static placements require an explicit inset
         // keyword so nearby wall props (batteries, pipes, machines) never attach accidentally.
-        let is_interp_inset = placement.owner_class == "Engine.InterpActor";
         if !is_interp_inset && !STATIC_INSET_KEYWORDS.iter().any(|kw| mesh_short.contains(kw)) {
             continue;
         }
@@ -1083,23 +1170,33 @@ fn attach_door_insets(scene: &Scene, collision: Option<&LevelCollision>, doors: 
             0.5 * (wmin[1] + wmax[1]),
             0.5 * (wmin[2] + wmax[2]),
         ];
+        let center_pad = if is_interp_inset {
+            INTERP_CENTER_PAD_UU
+        } else {
+            CENTER_PAD_UU
+        };
+        let face_slack = if is_interp_inset {
+            INTERP_FACE_SLACK_UU
+        } else {
+            FACE_SLACK_UU
+        };
 
         let mut best: Option<(f64, usize, Affine)> = None;
         for (idx, meta) in door_meta.iter().enumerate() {
-            let Some((rest_inv, door_max_ext, dlo, dhi, dcenter)) = meta else {
+            let Some((rest_inv, door_max_ext, dlo, dhi, dcenter, _)) = meta else {
                 continue;
             };
             if att_max_ext > door_max_ext * MAX_ATTACHMENT_RATIO {
                 continue;
             }
             let center_inside = (0..3).all(|k| {
-                c[k] >= dlo[k] - CENTER_PAD_UU && c[k] <= dhi[k] + CENTER_PAD_UU
+                c[k] >= dlo[k] - center_pad && c[k] <= dhi[k] + center_pad
             });
             if !center_inside {
                 continue;
             }
             let faces_bounded = (0..3).all(|k| {
-                wmin[k] >= dlo[k] - FACE_SLACK_UU && wmax[k] <= dhi[k] + FACE_SLACK_UU
+                wmin[k] >= dlo[k] - face_slack && wmax[k] <= dhi[k] + face_slack
             });
             if !faces_bounded {
                 continue;
@@ -1159,12 +1256,27 @@ pub fn infer_door_motion(
     let dy = (local_max[1] - local_min[1]).abs();
     let dz = (local_max[2] - local_min[2]).abs();
 
-    // Vertical-slide doors: shutters, garages, rollups, hatches, blast doors.
+    // Downward-retracting doors (e.g., `BugBuildingsDoor` sliding down into the floor; UNVERIFIED calibration).
+    if lower.contains("bugbuildingsdoor") {
+        let (up_axis, sign, span) = local_up_axis(rest_affine, [dx, dy, dz]);
+        let mut delta_local = [0.0f32; 3];
+        delta_local[up_axis] = -sign * span * 0.96;
+        return DoorMotion::Slide { delta_local };
+    }
+
+    // Vertical-slide doors: shutters, garages, rollups, hatches, blast doors, `FlyntMainGate`,
+    // and non-cellbar, non-sliding gates (UNVERIFIED calibration).
+    let is_cellbars = lower.contains("cellbars") || lower.contains("cell_bars");
     let vertical_keyword = lower.contains("garage")
         || lower.contains("rollup")
         || lower.contains("shutter")
         || lower.contains("hatch")
-        || lower.contains("blast");
+        || lower.contains("blast")
+        || lower.contains("flyntmaingate")
+        || (lower.contains("gate")
+            && !is_cellbars
+            && !lower.contains("sliding")
+            && !lower.contains("slide"));
     if vertical_keyword {
         // Slide upward along the local axis most aligned with world +Z by ~88% of its span along that axis.
         let (up_axis, sign, span) = local_up_axis(rest_affine, [dx, dy, dz]);
@@ -1188,14 +1300,21 @@ pub fn infer_door_motion(
     };
     let thick_axis = if width_axis == horiz[0] { horiz[1] } else { horiz[0] };
 
-    // Horizontal sliding doors (e.g., sliding cell bars): slide laterally along the wider horizontal axis.
-    if lower.contains("sliding") || lower.contains("slide") {
+    // Horizontal sliding doors (e.g., sliding cell bars, `NewHavenDoor`, `DropshipDoorFront`):
+    // slide laterally along the wider horizontal axis (UNVERIFIED calibration).
+    if lower.contains("sliding")
+        || lower.contains("slide")
+        || lower.contains("newhavendoor")
+        || lower.contains("dropshipdoorfront")
+        || lower.contains("dropshipdoor")
+    {
         let w_min = local_min[width_axis];
         let w_max = local_max[width_axis];
         let span = (w_max - w_min).abs();
         let dir = if w_min.abs() > w_max.abs() { 1.0 } else { -1.0 };
+        let factor = if lower.contains("dropshipdoor") { 0.90 } else { 0.88 };
         let mut delta_local = [0.0f32; 3];
-        delta_local[width_axis] = dir * span * 0.88;
+        delta_local[width_axis] = dir * span * factor;
         return DoorMotion::Slide { delta_local };
     }
 
@@ -2350,6 +2469,128 @@ fn ray_sphere_distance(
     (t >= 0.0 && t <= max_dist).then_some(t)
 }
 
+/// Paired red and green bulb placements of a synthesized `GenericButton` switch, capturing their
+/// keys and rest transforms so callers can swap red <-> green glowing bulbs via [`DoorTransformUpdate`]
+/// (**UNVERIFIED** host helper).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GenericButtonSlot {
+    pub red_key: ExportKey,
+    pub green_key: ExportKey,
+    pub red_rest_affine: Affine,
+    pub green_rest_affine: Affine,
+}
+
+/// Extracts paired `ButtonRed` / `ButtonGreen` bulb slots from synthesized `GenericButton`
+/// placements in `scene`, matching by `(level, owner_path)` first and falling back to shared world
+/// origin within `16.0 uu` (**UNVERIFIED** host helper).
+pub fn extract_generic_button_slots(scene: &Scene) -> Vec<GenericButtonSlot> {
+    const ORIGIN_MATCH_RADIUS_UU: f64 = 16.0; // UNVERIFIED host calibration
+
+    struct BulbCandidate {
+        key: ExportKey,
+        owner: Option<(u32, String)>,
+        affine: Affine,
+    }
+
+    let mut reds: Vec<BulbCandidate> = Vec::new();
+    let mut greens: Vec<BulbCandidate> = Vec::new();
+    let mut green_by_owner: DetMap<(u32, String), usize> = DetMap::new();
+
+    for (&key, placement) in scene.placements.iter() {
+        if placement.is_hidden() {
+            continue;
+        }
+        let leaf = placement
+            .mesh
+            .rsplit('.')
+            .next()
+            .unwrap_or(&placement.mesh);
+        let is_red = leaf.eq_ignore_ascii_case("ButtonRed");
+        let is_green = !is_red && leaf.eq_ignore_ascii_case("ButtonGreen");
+        if !is_red && !is_green {
+            continue;
+        }
+        let Some(affine) = world_affine(&placement.pose) else {
+            continue;
+        };
+        if !affine.is_finite() {
+            continue;
+        }
+        let owner = placement
+            .path
+            .rsplit_once('.')
+            .map(|(prefix, _)| (key.level, prefix.to_ascii_lowercase()));
+        if is_red {
+            reds.push(BulbCandidate { key, owner, affine });
+        } else {
+            let idx = greens.len();
+            if let Some(ref own) = owner {
+                green_by_owner.entry(own.clone()).or_insert(idx);
+            }
+            greens.push(BulbCandidate { key, owner, affine });
+        }
+    }
+
+    if reds.is_empty() || greens.is_empty() {
+        return Vec::new();
+    }
+
+    let mut green_used = vec![false; greens.len()];
+    let mut red_paired: Vec<Option<usize>> = vec![None; reds.len()];
+
+    // Pass 1: exact owner-instance pairing (same level + WIO actor path).
+    for (r_idx, red) in reds.iter().enumerate() {
+        if let Some(ref own) = red.owner
+            && let Some(&g_idx) = green_by_owner.get(own)
+            && !green_used[g_idx]
+        {
+            green_used[g_idx] = true;
+            red_paired[r_idx] = Some(g_idx);
+        }
+    }
+
+    // Pass 2: fallback pairing by shared world origin for any remaining unpaired bulbs.
+    let max_d2 = ORIGIN_MATCH_RADIUS_UU * ORIGIN_MATCH_RADIUS_UU;
+    for (r_idx, red) in reds.iter().enumerate() {
+        if red_paired[r_idx].is_some() {
+            continue;
+        }
+        let mut best: Option<(f64, usize)> = None;
+        for (g_idx, green) in greens.iter().enumerate() {
+            if green_used[g_idx] {
+                continue;
+            }
+            let dx = red.affine.translation[0] - green.affine.translation[0];
+            let dy = red.affine.translation[1] - green.affine.translation[1];
+            let dz = red.affine.translation[2] - green.affine.translation[2];
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2.is_finite() && d2 <= max_d2 && best.is_none_or(|(bd2, _)| d2 < bd2) {
+                best = Some((d2, g_idx));
+            }
+        }
+        if let Some((_, g_idx)) = best {
+            green_used[g_idx] = true;
+            red_paired[r_idx] = Some(g_idx);
+        }
+    }
+
+    let mut slots = Vec::new();
+    for (r_idx, g_opt) in red_paired.into_iter().enumerate() {
+        if let Some(g_idx) = g_opt {
+            let red = &reds[r_idx];
+            let green = &greens[g_idx];
+            slots.push(GenericButtonSlot {
+                red_key: red.key,
+                green_key: green.key,
+                red_rest_affine: red.affine,
+                green_rest_affine: green.affine,
+            });
+        }
+    }
+    slots
+}
+
 // `DoorTransformUpdate`, `DoorAudioCue`, and story interactable types cross the `Send` snapshot boundary (decision D18).
 const _: fn() = || {
     fn is_send<T: Send>() {}
@@ -2360,6 +2601,7 @@ const _: fn() = || {
     is_send::<DoorToggleOutcome>();
     is_send::<DoorTransformUpdate>();
     is_send::<DoorAttachment>();
+    is_send::<GenericButtonSlot>();
     is_send::<Door>();
     is_send::<DoorsState>();
     is_send::<StoryInteractableKind>();
@@ -2878,5 +3120,450 @@ mod story_tests {
         assert_eq!(state2.doors()[0].story_tag, None);
         assert_eq!(state2.doors()[1].story_tag.as_deref(), Some("boom_bewm_gate"));
         assert!(state2.doors()[1].is_locked());
+    }
+}
+
+#[cfg(test)]
+mod p3_door_parity_tests {
+    use ow_assets::mesh::{MeshAsset, MeshLod, MeshSection, MeshVertex};
+    use ow_assets::movement::collide::{Brush, CollisionWorld, Shape};
+    use ow_assets::movement::level::LevelCollision;
+    use ow_assets::scene::{
+        ActorPose, ComponentPose, ExportKey, HiddenFlags, MeshStatus, Placement, Pose, Scene,
+        SceneAssets, SceneMesh,
+    };
+    use ow_core::DetMap;
+    use ow_core::units::Rotator;
+
+    use super::*;
+
+    fn synthetic_box_mesh(min: [f32; 3], max: [f32; 3]) -> SceneMesh {
+        let mut lod = MeshLod::default();
+        for i in 0..8 {
+            let mut v = MeshVertex::default();
+            v.position = [
+                if i & 1 == 0 { min[0] } else { max[0] },
+                if i & 2 == 0 { min[1] } else { max[1] },
+                if i & 4 == 0 { min[2] } else { max[2] },
+            ];
+            v.normal = [1.0, 0.0, 0.0];
+            v.uvs = vec![[0.0, 0.0]];
+            lod.vertices.push(v);
+        }
+        lod.indices = vec![0, 1, 2];
+        let mut sec = MeshSection::default();
+        sec.face_count = 1;
+        sec.max_vertex = 2;
+        lod.sections.push(sec);
+        let mut asset = MeshAsset::default();
+        asset.lods.push(lod);
+        SceneMesh {
+            holder: None,
+            status: MeshStatus::Decoded(asset),
+            section_materials: vec![None],
+        }
+    }
+
+    fn attached_pose(loc: [f32; 3]) -> Pose {
+        Pose::Attached {
+            actor: ActorPose {
+                location: loc,
+                rotation: Rotator::default(),
+                draw_scale: 1.0,
+                draw_scale3d: [1.0; 3],
+            },
+            component: ComponentPose {
+                translation: [0.0; 3],
+                rotation: Rotator::default(),
+                scale: 1.0,
+                scale3d: [1.0; 3],
+            },
+        }
+    }
+
+    #[test]
+    fn infer_door_motion_covers_glacial_and_barge_door_types() {
+        let id = Affine::IDENTITY;
+        let lmin = [-10.0, -90.0, 0.0];
+        let lmax = [10.0, 90.0, 230.0];
+
+        // 1. BugBuildingsDoor slides downward along -up_axis by span * 0.96.
+        let bug = infer_door_motion("Prop_Bug.Meshes.BugBuildingsDoor", lmin, lmax, &id);
+        match bug {
+            DoorMotion::Slide { delta_local } => {
+                assert!(delta_local[0].abs() < 1e-4 && delta_local[1].abs() < 1e-4);
+                assert!(
+                    (delta_local[2] - (-230.0 * 0.96)).abs() < 1e-3,
+                    "BugBuildingsDoor delta_local={delta_local:?}"
+                );
+            }
+            other => panic!("expected downward Slide for BugBuildingsDoor, got {other:?}"),
+        }
+
+        // 2. FlyntMainGate and non-cellbar Gate lift upward along +up_axis by span * 0.88.
+        for mesh in ["Prop_Flynt.Meshes.FlyntMainGate", "Prop_Town.Meshes.OuterGate_01"] {
+            let gate = infer_door_motion(mesh, lmin, lmax, &id);
+            match gate {
+                DoorMotion::Slide { delta_local } => {
+                    assert!(delta_local[0].abs() < 1e-4 && delta_local[1].abs() < 1e-4);
+                    assert!(
+                        (delta_local[2] - (230.0 * 0.88)).abs() < 1e-3,
+                        "{mesh} delta_local={delta_local:?}"
+                    );
+                }
+                other => panic!("expected upward Slide for {mesh}, got {other:?}"),
+            }
+        }
+        // CellBars gate must NOT be treated as a vertical-lifting gate.
+        let cell = infer_door_motion("Prop_Jail.Meshes.CellBarsGate_01", lmin, lmax, &id);
+        assert!(matches!(cell, DoorMotion::Hinged { .. }));
+
+        // 3. NewHavenDoor slides laterally along width_axis (Y, span=180).
+        let nh = infer_door_motion("Prop_Town.Meshes.NewHavenDoor", lmin, lmax, &id);
+        match nh {
+            DoorMotion::Slide { delta_local } => {
+                assert!(delta_local[0].abs() < 1e-4 && delta_local[2].abs() < 1e-4);
+                assert!(
+                    (delta_local[1].abs() - (180.0 * 0.88)).abs() < 1e-3,
+                    "NewHavenDoor delta_local={delta_local:?}"
+                );
+            }
+            other => panic!("expected lateral Slide for NewHavenDoor, got {other:?}"),
+        }
+
+        // 4. DropshipDoorFront slides laterally along width_axis by span * 0.90.
+        let barge = infer_door_motion("Prop_Ship.Meshes.DropshipDoorFront", lmin, lmax, &id);
+        match barge {
+            DoorMotion::Slide { delta_local } => {
+                assert!(delta_local[0].abs() < 1e-4 && delta_local[2].abs() < 1e-4);
+                assert!(
+                    (delta_local[1].abs() - (180.0 * 0.90)).abs() < 1e-3,
+                    "DropshipDoorFront delta_local={delta_local:?}"
+                );
+            }
+            other => panic!("expected lateral Slide for DropshipDoorFront, got {other:?}"),
+        }
+
+        // 5. BanditDoorVar2Door remains hinged with DEFAULT_HINGE_OPEN_RAD.
+        let bandit = infer_door_motion("Prop_Bandit.Meshes.BanditDoorVar2Door", lmin, lmax, &id);
+        match bandit {
+            DoorMotion::Hinged { open_angle_rad, .. } => {
+                assert!((open_angle_rad - DEFAULT_HINGE_OPEN_RAD).abs() < 1e-6);
+            }
+            other => panic!("expected Hinged for BanditDoorVar2Door, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn dropship_door_front_included_and_attaches_nearby_hidden_collision_cube() {
+        let mut scene = Scene::empty("SynthBarge_P", SceneAssets::new("."));
+        scene.meshes.insert(
+            "Prop_Ship.Meshes.DropshipDoorFront".into(),
+            synthetic_box_mesh([-10.0, -100.0, 0.0], [10.0, 100.0, 220.0]),
+        );
+        scene.meshes.insert(
+            "Prop_Ship.Meshes.DropshipHull".into(),
+            synthetic_box_mesh([-100.0, -100.0, 0.0], [100.0, 100.0, 200.0]),
+        );
+        scene.meshes.insert(
+            "Common_Meshes.CollisionCube".into(),
+            synthetic_box_mesh([-40.0, -40.0, -40.0], [40.0, 40.0, 40.0]),
+        );
+
+        let door_key = ExportKey { level: 0, export: 1 };
+        let hull_key = ExportKey { level: 0, export: 2 };
+        let near_cube_key = ExportKey { level: 0, export: 3 };
+        let far_cube_key = ExportKey { level: 0, export: 4 };
+
+        let door_placement = Placement {
+            path: "TheWorld.PersistentLevel.InterpActor_BargeDoor.StaticMeshComponent_0".into(),
+            owner_class: "Engine.InterpActor".into(),
+            mesh: "Prop_Ship.Meshes.DropshipDoorFront".into(),
+            pose: attached_pose([1000.0, 0.0, 0.0]),
+            hidden: HiddenFlags::default(),
+            materials: Vec::new(),
+        };
+        let hull_placement = Placement {
+            path: "TheWorld.PersistentLevel.InterpActor_Hull.StaticMeshComponent_0".into(),
+            owner_class: "Engine.InterpActor".into(),
+            mesh: "Prop_Ship.Meshes.DropshipHull".into(),
+            pose: attached_pose([1000.0, 0.0, 0.0]),
+            hidden: HiddenFlags::default(),
+            materials: Vec::new(),
+        };
+        assert!(is_door_candidate(&door_placement));
+        assert!(!is_door_candidate(&hull_placement));
+
+        scene.placements.insert(door_key, door_placement);
+        scene.placements.insert(hull_key, hull_placement);
+        // Hidden colliding blocker cube 300 uu away from the barge door (<= 520 uu): must attach.
+        scene.placements.insert(
+            near_cube_key,
+            Placement {
+                path: "TheWorld.PersistentLevel.InterpActor_BlockerNear.StaticMeshComponent_0".into(),
+                owner_class: "Engine.InterpActor".into(),
+                mesh: "Common_Meshes.CollisionCube".into(),
+                pose: attached_pose([1300.0, 0.0, 110.0]),
+                hidden: HiddenFlags {
+                    hidden_game: false,
+                    owner_hidden: true,
+                },
+                materials: Vec::new(),
+            },
+        );
+        // Hidden colliding blocker cube 800 uu away (> 520 uu): must NOT attach.
+        scene.placements.insert(
+            far_cube_key,
+            Placement {
+                path: "TheWorld.PersistentLevel.InterpActor_BlockerFar.StaticMeshComponent_0".into(),
+                owner_class: "Engine.InterpActor".into(),
+                mesh: "Common_Meshes.CollisionCube".into(),
+                pose: attached_pose([1800.0, 0.0, 110.0]),
+                hidden: HiddenFlags {
+                    hidden_game: false,
+                    owner_hidden: true,
+                },
+                materials: Vec::new(),
+            },
+        );
+
+        let dummy_brush = |src: u32| {
+            Brush::from_hull(
+                &[
+                    [0.0, 0.0, 0.0],
+                    [10.0, 0.0, 0.0],
+                    [0.0, 10.0, 0.0],
+                    [0.0, 0.0, 10.0],
+                ],
+                &[],
+                src,
+            )
+            .unwrap()
+        };
+        let mut sources = DetMap::new();
+        sources.insert(door_key, 10);
+        sources.insert(near_cube_key, 30);
+        sources.insert(far_cube_key, 40);
+        let collision = LevelCollision::from_world(
+            CollisionWorld::new(vec![dummy_brush(10), dummy_brush(30), dummy_brush(40)]),
+            sources,
+        );
+
+        let mut state = DoorsState::from_scene(&scene, &collision);
+        assert_eq!(state.len(), 1);
+        assert_eq!(state.doors()[0].key, door_key);
+        assert_eq!(state.doors()[0].attachments.len(), 1);
+        assert_eq!(state.doors()[0].attachments[0].key, near_cube_key);
+        assert_eq!(state.doors()[0].attachments[0].collision_source, Some(30));
+
+        // Opening the barge door automatically disables the attached CollisionCube blocker's collision.
+        assert_eq!(state.toggle_index(0), Some(DoorAudioCue::Open));
+        let player_shape = Shape::Cylinder {
+            radius: 42.0,
+            half_height: 80.0,
+        };
+        let mut blocker_disabled = false;
+        for _ in 0..40 {
+            let updates = state.step(1.0 / 60.0, [0.0, 0.0, 80.0], &player_shape);
+            if updates.iter().any(|u| {
+                u.key == near_cube_key && u.collision_source == Some(30) && !u.collision_enabled
+            }) {
+                blocker_disabled = true;
+            }
+        }
+        assert!(blocker_disabled, "opening DropshipDoorFront must disable attached CollisionCube");
+    }
+
+    #[test]
+    fn non_colliding_hyperion_container_door_debris_is_excluded_while_colliding_door_stays() {
+        let mut scene = Scene::empty("SynthDebris_P", SceneAssets::new("."));
+        scene.meshes.insert(
+            "Prop_Hyperion.Meshes.HyperionContainerDoor".into(),
+            synthetic_box_mesh([-8.0, -60.0, 0.0], [8.0, 60.0, 180.0]),
+        );
+
+        let solid_door = ExportKey { level: 0, export: 10 };
+        let debris_door = ExportKey { level: 0, export: 11 };
+
+        for (key, name, x) in [
+            (solid_door, "InterpActor_SolidDoor", 200.0),
+            (debris_door, "InterpActor_TrashBit", 600.0),
+        ] {
+            scene.placements.insert(
+                key,
+                Placement {
+                    path: format!("TheWorld.PersistentLevel.{name}.StaticMeshComponent_0"),
+                    owner_class: "Engine.InterpActor".into(),
+                    mesh: "Prop_Hyperion.Meshes.HyperionContainerDoor".into(),
+                    pose: attached_pose([x, 0.0, 0.0]),
+                    hidden: HiddenFlags::default(),
+                    materials: Vec::new(),
+                },
+            );
+        }
+
+        let mut sources = DetMap::new();
+        sources.insert(solid_door, 7);
+        // `debris_door` intentionally has NO entry in `placement_sources` (non-colliding debris).
+        let collision = LevelCollision::from_world(CollisionWorld::new(Vec::new()), sources);
+
+        let state = DoorsState::from_scene(&scene, &collision);
+        assert_eq!(state.len(), 1);
+        assert_eq!(state.doors()[0].key, solid_door);
+        assert_eq!(state.doors()[0].collision_source, Some(7));
+    }
+
+    #[test]
+    fn widened_interp_center_pad_attaches_door_face_sign_inset_but_rejects_static_offset_sign() {
+        let mut scene = Scene::empty("SynthSign_P", SceneAssets::new("."));
+        scene.meshes.insert(
+            "Prop_Town.Meshes.NewHavenDoor".into(),
+            synthetic_box_mesh([-10.0, -8.0, 0.0], [170.0, 8.0, 210.0]),
+        );
+        scene.meshes.insert(
+            "Prop_Signs.Meshes.GenericSign_02".into(),
+            synthetic_box_mesh([-20.0, -2.0, -15.0], [20.0, 2.0, 15.0]),
+        );
+
+        let door_key = ExportKey { level: 0, export: 1 };
+        let interp_sign_key = ExportKey { level: 0, export: 2 };
+        let static_sign_key = ExportKey { level: 0, export: 3 };
+
+        scene.placements.insert(
+            door_key,
+            Placement {
+                path: "TheWorld.PersistentLevel.InterpActor_Door.StaticMeshComponent_0".into(),
+                owner_class: "Engine.InterpActor".into(),
+                mesh: "Prop_Town.Meshes.NewHavenDoor".into(),
+                pose: attached_pose([0.0, 0.0, 0.0]),
+                hidden: HiddenFlags::default(),
+                materials: Vec::new(),
+            },
+        );
+        // Mounted on the door face at Y = 25.0 (17.0 uu outside door face Y = 8.0; within 24.0 uu pad).
+        scene.placements.insert(
+            interp_sign_key,
+            Placement {
+                path: "TheWorld.PersistentLevel.InterpActor_Sign.StaticMeshComponent_0".into(),
+                owner_class: "Engine.InterpActor".into(),
+                mesh: "Prop_Signs.Meshes.GenericSign_02".into(),
+                pose: attached_pose([80.0, 25.0, 120.0]),
+                hidden: HiddenFlags::default(),
+                materials: Vec::new(),
+            },
+        );
+        // Same offset as a StaticMeshActor must NOT attach because static CENTER_PAD_UU stays 4.0.
+        scene.placements.insert(
+            static_sign_key,
+            Placement {
+                path: "TheWorld.PersistentLevel.StaticMeshActor_Sign.StaticMeshComponent_0".into(),
+                owner_class: "Engine.StaticMeshActor".into(),
+                mesh: "Prop_Signs.Meshes.GenericSign_02".into(),
+                pose: attached_pose([80.0, -25.0, 120.0]),
+                hidden: HiddenFlags::default(),
+                materials: Vec::new(),
+            },
+        );
+
+        let collision = LevelCollision::from_world(CollisionWorld::new(Vec::new()), DetMap::new());
+        let state = DoorsState::from_scene(&scene, &collision);
+        assert_eq!(state.len(), 1);
+        assert_eq!(state.doors()[0].attachments.len(), 1);
+        assert_eq!(state.doors()[0].attachments[0].key, interp_sign_key);
+    }
+
+    #[test]
+    fn extract_generic_button_slots_pairs_red_and_green_bulbs_by_owner_and_origin() {
+        let mut scene = Scene::empty("SynthButtons_P", SceneAssets::new("."));
+        let r1 = ExportKey { level: 0, export: -1 };
+        let g1 = ExportKey { level: 0, export: -2 };
+        let r2 = ExportKey { level: 0, export: -3 };
+        let g2 = ExportKey { level: 0, export: -4 };
+        let unpaired_r = ExportKey { level: 0, export: -5 };
+        let hidden_g = ExportKey { level: 0, export: -6 };
+
+        // Pair 1: shared WIO owner path.
+        scene.placements.insert(
+            r1,
+            Placement {
+                path: "TheWorld.PersistentLevel.WillowInteractiveObject_0.Comp_Red".into(),
+                owner_class: "WillowGame.WillowInteractiveObject".into(),
+                mesh: "Prop_Switches.Meshes.ButtonRed".into(),
+                pose: attached_pose([100.0, 200.0, 50.0]),
+                hidden: HiddenFlags::default(),
+                materials: vec![Some("Prop_Switches.Mati_Button_RedGlow".into())],
+            },
+        );
+        scene.placements.insert(
+            g1,
+            Placement {
+                path: "TheWorld.PersistentLevel.WillowInteractiveObject_0.Comp_Green".into(),
+                owner_class: "WillowGame.WillowInteractiveObject".into(),
+                mesh: "Prop_Switches.Meshes.ButtonGreen".into(),
+                pose: attached_pose([100.0, 200.0, 50.0]),
+                hidden: HiddenFlags::default(),
+                materials: vec![Some("Prop_Switches.Mati_Button_GreenGlow".into())],
+            },
+        );
+        // Pair 2: distinct actor names sharing the same origin (within 16 uu).
+        scene.placements.insert(
+            r2,
+            Placement {
+                path: "TheWorld.PersistentLevel.SwitchA_Red.Comp_0".into(),
+                owner_class: "WillowGame.WillowInteractiveObject".into(),
+                mesh: "Prop_Switches.Meshes.ButtonRed".into(),
+                pose: attached_pose([500.0, 100.0, 80.0]),
+                hidden: HiddenFlags::default(),
+                materials: Vec::new(),
+            },
+        );
+        scene.placements.insert(
+            g2,
+            Placement {
+                path: "TheWorld.PersistentLevel.SwitchA_Green.Comp_0".into(),
+                owner_class: "WillowGame.WillowInteractiveObject".into(),
+                mesh: "Prop_Switches.Meshes.ButtonGreen".into(),
+                pose: attached_pose([502.0, 100.0, 80.0]),
+                hidden: HiddenFlags::default(),
+                materials: Vec::new(),
+            },
+        );
+        // Unpaired red bulb + hidden green bulb at same origin must NOT pair.
+        scene.placements.insert(
+            unpaired_r,
+            Placement {
+                path: "TheWorld.PersistentLevel.WillowInteractiveObject_2.Comp_Red".into(),
+                owner_class: "WillowGame.WillowInteractiveObject".into(),
+                mesh: "Prop_Switches.Meshes.ButtonRed".into(),
+                pose: attached_pose([900.0, 0.0, 0.0]),
+                hidden: HiddenFlags::default(),
+                materials: Vec::new(),
+            },
+        );
+        scene.placements.insert(
+            hidden_g,
+            Placement {
+                path: "TheWorld.PersistentLevel.WillowInteractiveObject_2.Comp_Green".into(),
+                owner_class: "WillowGame.WillowInteractiveObject".into(),
+                mesh: "Prop_Switches.Meshes.ButtonGreen".into(),
+                pose: attached_pose([900.0, 0.0, 0.0]),
+                hidden: HiddenFlags {
+                    hidden_game: true,
+                    owner_hidden: false,
+                },
+                materials: Vec::new(),
+            },
+        );
+
+        let slots = extract_generic_button_slots(&scene);
+        assert_eq!(slots.len(), 2);
+        assert_eq!(slots[0].red_key, r1);
+        assert_eq!(slots[0].green_key, g1);
+        assert_eq!(slots[0].red_rest_affine.translation, [100.0, 200.0, 50.0]);
+        assert_eq!(slots[0].green_rest_affine.translation, [100.0, 200.0, 50.0]);
+        assert_eq!(slots[1].red_key, r2);
+        assert_eq!(slots[1].green_key, g2);
+        assert_eq!(slots[1].red_rest_affine.translation, [500.0, 100.0, 80.0]);
+        assert_eq!(slots[1].green_rest_affine.translation, [502.0, 100.0, 80.0]);
     }
 }
