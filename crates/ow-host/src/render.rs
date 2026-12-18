@@ -745,12 +745,20 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             var vc_blue = 0.0;
             if (in.vcolor_flag > 0.5) {
                 let noise = frozen_lake_noise(in.uv);
-                snow_mask = clamp((in.vcolor.r - noise) / max(in.vcolor.g, 0.05), 0.0, 1.0);
+                // Soft height-lerp shoreline feathering (`C^1` smoothstep, minimum half-width 0.16):
+                // keeps pure open ice (`vc.r == 0`) at exact 0.0 and full shoreline (`vc.r == 1`) at exact 1.0
+                // while eliminating sharp 1-pixel rim steps when `vc.g` is small at the ice edge (UNVERIFIED).
+                let h = noise * 0.70 + 0.15;
+                let half_w = clamp(max(in.vcolor.g, 0.22) * 0.65, 0.16, 0.55);
+                let center = mix(-half_w, 1.0 + half_w, in.vcolor.r);
+                snow_mask = smoothstep(h - half_w, h + half_w, center);
                 vc_blue = in.vcolor.b;
             }
             let ice_mask = 1.0 - snow_mask;
             let has_snow_col = dot(material.snow.rgb, material.snow.rgb) > 1e-6;
-            let snow_col = select(vec3<f32>(0.32, 0.35, 0.38), material.snow.rgb, has_snow_col);
+            let snow_base = select(vec3<f32>(0.32, 0.35, 0.38), material.snow.rgb, has_snow_col);
+            let lake_grain = (sin(in.world_pos.x * 0.13) * sin(in.world_pos.y * 0.13)) * 0.035;
+            let snow_col = max(snow_base * (1.0 + lake_grain), vec3<f32>(0.0));
             base_rgb = mix(ice_col, snow_col, snow_mask);
             spec_albedo = mix(spec_albedo, vec3<f32>(0.08, 0.08, 0.08), snow_mask * 0.65);
             let sky_refl = globals.sky_upper.rgb * globals.params.x * (0.2 * ice_mask);
@@ -3138,6 +3146,7 @@ pub struct SceneRenderer {
     terrain: Option<TerrainRenderer>,
     bsp: Option<BspRenderer>,
     postprocess: PostProcessPass,
+    pending_vm_depth: Option<wgpu::TextureView>,
     last_depth_prepass_draws: usize,
     last_visible_draws: usize,
     last_culled_draws: usize,
@@ -4227,6 +4236,7 @@ impl SceneRenderer {
             terrain: None,
             bsp: None,
             postprocess,
+            pending_vm_depth: None,
             last_depth_prepass_draws: 0,
             last_visible_draws: 0,
             last_culled_draws: 0,
@@ -4798,6 +4808,16 @@ impl SceneRenderer {
         );
     }
 
+    /// Registers an optional first-person viewmodel reverse-Z `Depth32Float` view (with
+    /// `TEXTURE_BINDING` usage) to isolate foreground arms/weapon pixels during the next
+    /// post-process resolve pass (`FForegroundEdgeDetection`, zero world-ink bleed, zero world
+    /// SSAO/sky bleed). Consumed once per frame; callers that create or resize the viewmodel depth
+    /// buffer inside the viewmodel callback should prefer
+    /// [`SceneRenderer::encode_with_backdrop_and_viewmodel_depth`].
+    pub fn set_viewmodel_depth_view(&mut self, view: Option<wgpu::TextureView>) {
+        self.pending_vm_depth = view;
+    }
+
     /// [`SceneRenderer::encode_with_backdrop`] with an additional `viewmodel_pass` callback invoked on
     /// the HDR scene colour attachment (`SCENE_HDR_FORMAT`) after world + blended passes finish and
     /// BEFORE [`PostProcessPass::encode_resolve_with_backdrop`], so first-person weapons participate
@@ -4818,6 +4838,45 @@ impl SceneRenderer {
         viewmodel_pass: F,
     ) where
         F: FnOnce(&mut wgpu::CommandEncoder, &wgpu::TextureView),
+    {
+        self.encode_with_backdrop_and_viewmodel_depth(
+            device,
+            queue,
+            encoder,
+            target,
+            size,
+            view_proj,
+            eye,
+            backdrop,
+            world,
+            |enc, hdr| {
+                viewmodel_pass(enc, hdr);
+                None
+            },
+        );
+    }
+
+    /// [`SceneRenderer::encode_with_backdrop_and_viewmodel`] where `viewmodel_pass` returns an
+    /// optional `Depth32Float` view (with `TEXTURE_BINDING` usage) populated by the first-person
+    /// arms + weapon pass, forwarding it into
+    /// [`PostProcessPass::encode_resolve_with_backdrop_and_vm_depth`] so foreground pixels skip
+    /// world SSAO, world `is_sky` exposure, and world-depth Willow ink and instead run BL2's
+    /// two-sided `FForegroundEdgeDetection` (**UNVERIFIED** live calibration).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_with_backdrop_and_viewmodel_depth<F>(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        size: (u32, u32),
+        view_proj: &Mat4,
+        eye: [f32; 3],
+        backdrop: crate::postprocess::InventoryBackdropParams,
+        world: &mut dyn FnMut(&mut wgpu::RenderPass<'_>),
+        viewmodel_pass: F,
+    ) where
+        F: FnOnce(&mut wgpu::CommandEncoder, &wgpu::TextureView) -> Option<wgpu::TextureView>,
     {
         let sky_tod = self.sky_time_of_day();
         queue.write_buffer(
@@ -4843,6 +4902,7 @@ impl SceneRenderer {
             let _ = bsp.write_uniforms(&cam, &light);
         }
         if size.0 == 0 || size.1 == 0 {
+            self.pending_vm_depth = None;
             self.last_depth_prepass_draws = 0;
             self.last_visible_draws = 0;
             self.last_culled_draws = 0;
@@ -5172,10 +5232,13 @@ impl SceneRenderer {
         } else {
             0.0
         };
-        // Allow caller-supplied HDR viewmodel rendering onto the HDR scene attachment before resolve.
-        viewmodel_pass(encoder, &scene_color_view);
+        // Allow caller-supplied HDR viewmodel rendering onto the HDR scene attachment before resolve,
+        // forwarding its optional Depth32Float view to isolate foreground arms/weapons from world ink.
+        let returned_vm_depth = viewmodel_pass(encoder, &scene_color_view);
+        let fallback_vm_depth = self.pending_vm_depth.take();
+        let vm_depth = returned_vm_depth.or(fallback_vm_depth);
         self.postprocess.set_ink_fog_density(fog_ink_density);
-        self.postprocess.encode_resolve_with_backdrop(
+        self.postprocess.encode_resolve_with_backdrop_and_vm_depth(
             device,
             queue,
             encoder,
@@ -5184,6 +5247,7 @@ impl SceneRenderer {
             view_proj,
             crate::camera::NEAR,
             backdrop,
+            vm_depth.as_ref(),
         );
     }
 
@@ -7371,5 +7435,76 @@ mod perf_gpu_tests {
             "Mat_FrozenLake shoreline OverrideVertexColors gradient must show spatial ice-to-snow variation, got blue range {min_b}..={max_b}"
         );
         assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+    }
+
+    #[test]
+    fn override_vertex_colors_bgra_pack_unpack_roundtrip_and_frozen_lake_feathering() {
+        // 1. Exact UE3 FColor [B, G, R, A] -> u32 little-endian -> WGSL `unpack4x8unorm(v.samples.z).zyxw`
+        //    must recover exact (R, G, B, A) in [0, 1] with zero channel swap!
+        let wgsl_unpack4x8unorm_zyxw = |word: u32| -> [f32; 4] {
+            let x = (word & 0xff) as f32 / 255.0; // byte 0 = B
+            let y = ((word >> 8) & 0xff) as f32 / 255.0; // byte 1 = G
+            let z = ((word >> 16) & 0xff) as f32 / 255.0; // byte 2 = R
+            let w = ((word >> 24) & 0xff) as f32 / 255.0; // byte 3 = A
+            [z, y, x, w] // .zyxw = (R, G, B, A)
+        };
+        let cases: &[[u8; 4]] = &[
+            [10, 49, 20, 255],
+            [240, 128, 15, 200],
+            [0, 0, 255, 255],
+            [255, 0, 0, 128],
+            [17, 193, 83, 42],
+        ];
+        let packed = pack_vertex_light_stream(None, Some(cases)).expect("packed stream");
+        assert_eq!(packed.len(), cases.len() * (VERTEX_LIGHT_BYTES as usize));
+        for (i, &[b, g, r, a]) in cases.iter().enumerate() {
+            let off = i * (VERTEX_LIGHT_BYTES as usize);
+            let z_word = u32::from_le_bytes(packed[off + 8..off + 12].try_into().unwrap());
+            let w_flag = u32::from_le_bytes(packed[off + 12..off + 16].try_into().unwrap());
+            assert_eq!(w_flag, 1, "has_vcolor flag must be 1");
+            let rgba = wgsl_unpack4x8unorm_zyxw(z_word);
+            let expected = [
+                f32::from(r) / 255.0,
+                f32::from(g) / 255.0,
+                f32::from(b) / 255.0,
+                f32::from(a) / 255.0,
+            ];
+            for ch in 0..4 {
+                assert!(
+                    (rgba[ch] - expected[ch]).abs() < 1e-6,
+                    "BGRA [{b},{g},{r},{a}] unpack ch {ch}: got {}, expected {}",
+                    rgba[ch],
+                    expected[ch]
+                );
+            }
+        }
+
+        // 2. Feathered Mat_FrozenLake shoreline height-lerp stays exact 0.0 at R=0, exact 1.0 at R=1,
+        //    and transitions smoothly without a 1-pixel cliff even when G is tiny (0.0..0.19).
+        let eval_lake_snow_mask = |vc_r: f32, vc_g: f32, noise: f32| -> f32 {
+            let h = noise * 0.70 + 0.15;
+            let half_w = (vc_g.max(0.22) * 0.65).clamp(0.16, 0.55);
+            let center = -half_w + vc_r * (1.0 + 2.0 * half_w);
+            let t = ((center - (h - half_w)) / (2.0 * half_w)).clamp(0.0, 1.0);
+            t * t * (3.0 - 2.0 * t)
+        };
+        for &g in &[0.0f32, 0.05, 49.0 / 255.0, 0.5, 1.0] {
+            for &noise in &[0.0f32, 0.25, 0.5, 0.75, 1.0] {
+                assert_eq!(eval_lake_snow_mask(0.0, g, noise), 0.0, "pure ice R=0 must stay 0");
+                assert_eq!(eval_lake_snow_mask(1.0, g, noise), 1.0, "full shoreline R=1 must reach 1");
+            }
+            // Maximum step per 0.01 change in vc.r stays gentle (<= 0.07, vs old 0.20 cliff at G=0.05).
+            let mut prev = eval_lake_snow_mask(0.0, g, 0.5);
+            for step in 1..=100 {
+                let cur = eval_lake_snow_mask(step as f32 / 100.0, g, 0.5);
+                assert!(cur >= prev - 1e-6, "snow_mask must be monotonic in vc.r");
+                assert!(
+                    cur - prev <= 0.07,
+                    "shoreline snow_mask must feather softly without hard cliff (g={g}, step={step}, delta={})",
+                    cur - prev
+                );
+                prev = cur;
+            }
+        }
     }
 }

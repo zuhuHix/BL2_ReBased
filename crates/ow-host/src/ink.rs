@@ -55,6 +55,9 @@ pub const WILLOW_INK_SKY_DEPTH_UU: f32 = 65_000.0;
 /// Maximum multiplicative factor (`1.0 - edge <= 244 / 255`) that applies ink darkening; pixels above
 /// this threshold remain untouched, eliminating gentle sloped-floor banding (`UNVERIFIED` live calibration).
 pub const WILLOW_INK_DARKEN_CUTOFF: f32 = 244.0 / 255.0;
+/// Default first-person viewmodel reverse-Z near plane (uu) for `FForegroundEdgeDetection`
+/// (`crate::anim::arms::ARMS_NEAR = 1.0`; **UNVERIFIED** live calibration).
+pub const WILLOW_FOREGROUND_INK_NEAR_UU: f32 = 1.0;
 
 /// Reusable WGSL comic ink helper functions shared verbatim between standalone ink passes and
 /// [`crate::postprocess::PostProcessPass`]'s unified HDR resolve shader.
@@ -149,6 +152,73 @@ fn apply_bl2_ink(rgb: vec3<f32>, ink_alpha: f32) -> vec3<f32> {
 }
 "#;
 
+/// Reusable WGSL helper for BL2's `FForegroundEdgeDetectionPostProcessBlendPixelShader` (8-tap
+/// **two-sided** relative-depth 3x3 Sobel at `±2` texels on `vm_depth_tex`, linear
+/// `edge = clamp(sqrt(gx^2 + gy^2), 0, 1)`, darkened via [`apply_bl2_ink`] when
+/// `1 - edge <= 244 / 255`).
+///
+/// Expects [`BL2_INK_HELPERS_WGSL`] and `vm_depth_tex: texture_depth_2d` in the enclosing WGSL
+/// module. Background neighbors (`d_vm <= 1e-6`) map to `65536.0` uu so outer silhouettes of Maya's
+/// hands and held weapon receive crisp `Y = 0` Willow ink while world depth never bleeds across
+/// foreground geometry.
+///
+/// **Status: UNVERIFIED** live visual calibration.
+pub const BL2_FOREGROUND_INK_HELPERS_WGSL: &str = r#"
+fn vm_ink_load_depth(c: vec2<i32>, max_c: vec2<i32>) -> f32 {
+    return textureLoad(vm_depth_tex, ink_clamp_coord(c, max_c), 0);
+}
+
+// BL2 FForegroundEdgeDetectionPostProcessBlendPixelShader: 8-tap two-sided relative-depth 3x3 Sobel
+// at ±2 texels on the foreground viewmodel depth buffer (`HFilterAxis = 2.0`, `HFilterDiag = 5.0`,
+// `VFilterAxis = 1.2`, `VFilterDiag = 1.2`, linear `edge = clamp(sqrt(gx^2 + gy^2), 0, 1)`; UNVERIFIED live).
+fn compute_bl2_foreground_ink_alpha(
+    c: vec2<i32>,
+    max_c: vec2<i32>,
+    d_vm_c: f32,
+    vm_near: f32,
+    strength: f32,
+) -> f32 {
+    if (!(d_vm_c > 1e-6) || strength <= 1e-4) {
+        return 0.0;
+    }
+
+    let z_c = ink_linear_depth(d_vm_c, vm_near);
+    if (z_c >= 65000.0) {
+        return 0.0;
+    }
+
+    // 8 neighbors at TexelOffset = 2 (`(-2,-2)..(+2,+2)`). Background (`d_vm <= 1e-6`) maps to
+    // 65536.0 uu via `ink_linear_depth`, creating a crisp silhouette edge along the outer contour.
+    let z_tl = ink_linear_depth(vm_ink_load_depth(c + vec2<i32>(-2, -2), max_c), vm_near);
+    let z_t  = ink_linear_depth(vm_ink_load_depth(c + vec2<i32>( 0, -2), max_c), vm_near);
+    let z_tr = ink_linear_depth(vm_ink_load_depth(c + vec2<i32>( 2, -2), max_c), vm_near);
+    let z_l  = ink_linear_depth(vm_ink_load_depth(c + vec2<i32>(-2,  0), max_c), vm_near);
+    let z_r  = ink_linear_depth(vm_ink_load_depth(c + vec2<i32>( 2,  0), max_c), vm_near);
+    let z_bl = ink_linear_depth(vm_ink_load_depth(c + vec2<i32>(-2,  2), max_c), vm_near);
+    let z_b  = ink_linear_depth(vm_ink_load_depth(c + vec2<i32>( 0,  2), max_c), vm_near);
+    let z_br = ink_linear_depth(vm_ink_load_depth(c + vec2<i32>( 2,  2), max_c), vm_near);
+
+    // Two-sided relative depth ratio (`rel_i = z_i / z_c - 1.0`): outlines both outer contours and
+    // interior hand/weapon depth overlaps cleanly on the foreground viewmodel.
+    let inv_zc = 1.0 / max(z_c, 1e-4);
+    let rel_tl = z_tl * inv_zc - 1.0;
+    let rel_t  = z_t  * inv_zc - 1.0;
+    let rel_tr = z_tr * inv_zc - 1.0;
+    let rel_l  = z_l  * inv_zc - 1.0;
+    let rel_r  = z_r  * inv_zc - 1.0;
+    let rel_bl = z_bl * inv_zc - 1.0;
+    let rel_b  = z_b  * inv_zc - 1.0;
+    let rel_br = z_br * inv_zc - 1.0;
+
+    let gx = (5.0 * rel_tr + 2.0 * rel_r + 5.0 * rel_br)
+           - (5.0 * rel_tl + 2.0 * rel_l + 5.0 * rel_bl);
+    let gy = (1.2 * rel_bl + 1.2 * rel_b + 1.2 * rel_br)
+           - (1.2 * rel_tl + 1.2 * rel_t + 1.2 * rel_tr);
+    let edge = clamp(sqrt(gx * gx + gy * gy), 0.0, 1.0);
+    return clamp(edge * strength, 0.0, 1.0);
+}
+"#;
+
 /// CPU mirror of BL2's 8-tap one-sided relative-depth 3x3 Sobel (`compute_bl2_ink_alpha`) for
 /// deterministic unit testing (`z_neighbors_3x3` order: `[tl, t, tr, l, r, bl, b, br]`; **UNVERIFIED**).
 pub fn eval_willow_ink_edge(z_c: f32, z_neighbors_3x3: [f32; 8], strength: f32) -> f32 {
@@ -190,6 +260,50 @@ pub fn eval_willow_ink_edge(z_c: f32, z_neighbors_3x3: [f32; 8], strength: f32) 
     let g = sqrt_f64(gx * gx + gy * gy) as f32;
     let u = ((g - 0.1) / (1.0 - 0.1)).clamp(0.0, 1.0);
     let edge = u * u * (3.0 - 2.0 * u);
+    (edge * strength).clamp(0.0, 1.0)
+}
+
+/// CPU mirror of BL2's `FForegroundEdgeDetectionPostProcessBlendPixelShader` two-sided 8-tap
+/// relative-depth 3x3 Sobel (`compute_bl2_foreground_ink_alpha`) for deterministic unit testing
+/// (`z_neighbors_3x3` order: `[tl, t, tr, l, r, bl, b, br]`; values `<= 0` or non-finite represent
+/// background pixels outside the viewmodel and map to `65536.0` uu; **UNVERIFIED**).
+pub fn eval_willow_foreground_ink_edge(z_c: f32, z_neighbors_3x3: [f32; 8], strength: f32) -> f32 {
+    if !z_c.is_finite()
+        || z_c <= 0.0
+        || z_c >= WILLOW_INK_SKY_DEPTH_UU
+        || !strength.is_finite()
+        || strength <= 1e-4
+    {
+        return 0.0;
+    }
+    let inv_zc = 1.0 / f64::from(z_c.max(1e-4));
+    let rel = |zi: f32| -> f64 {
+        let z = if zi.is_finite() && zi > 0.0 {
+            zi.min(65_536.0)
+        } else {
+            65_536.0
+        };
+        f64::from(z) * inv_zc - 1.0
+    };
+    let [r_tl, r_t, r_tr, r_l, r_r, r_bl, r_b, r_br] = [
+        rel(z_neighbors_3x3[0]),
+        rel(z_neighbors_3x3[1]),
+        rel(z_neighbors_3x3[2]),
+        rel(z_neighbors_3x3[3]),
+        rel(z_neighbors_3x3[4]),
+        rel(z_neighbors_3x3[5]),
+        rel(z_neighbors_3x3[6]),
+        rel(z_neighbors_3x3[7]),
+    ];
+    let h_axis = f64::from(WILLOW_INK_H_AXIS_COEFF);
+    let h_diag = f64::from(WILLOW_INK_H_DIAG_COEFF);
+    let v_axis = f64::from(WILLOW_INK_V_AXIS_COEFF);
+    let v_diag = f64::from(WILLOW_INK_V_DIAG_COEFF);
+    let gx = (h_diag * r_tr + h_axis * r_r + h_diag * r_br)
+        - (h_diag * r_tl + h_axis * r_l + h_diag * r_bl);
+    let gy = (v_diag * r_bl + v_axis * r_b + v_diag * r_br)
+        - (v_diag * r_tl + v_axis * r_t + v_diag * r_tr);
+    let edge = (sqrt_f64(gx * gx + gy * gy) as f32).clamp(0.0, 1.0);
     (edge * strength).clamp(0.0, 1.0)
 }
 
@@ -1039,6 +1153,374 @@ fn fs_scene(@builtin(position) pos: vec4<f32>) -> FsOut {
         let layout = ink_bind_group_layout(&device);
         let _pipeline = create_ink_pipeline(&device, &layout, wgpu::TextureFormat::Rgba8UnormSrgb);
         let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+    }
+
+    #[test]
+    fn foreground_ink_two_sided_sobel_outlines_outer_contour_and_internal_parts() {
+        // WGSL helper contains exact two-sided relative depth ratio and linear edge clamp.
+        let fg_start = BL2_FOREGROUND_INK_HELPERS_WGSL
+            .find("fn compute_bl2_foreground_ink_alpha(")
+            .expect("compute_bl2_foreground_ink_alpha exists");
+        let fg_body = &BL2_FOREGROUND_INK_HELPERS_WGSL[fg_start..];
+        assert_eq!(fg_body.matches("vm_ink_load_depth(").count(), 8);
+        assert!(fg_body.contains("z_tl * inv_zc - 1.0"));
+        assert!(fg_body.contains("clamp(sqrt(gx * gx + gy * gy), 0.0, 1.0)"));
+
+        // 1. Background / non-viewmodel pixel (z <= 0 or >= 65000) returns exact 0.0.
+        assert_eq!(eval_willow_foreground_ink_edge(0.0, [20.0; 8], 1.0), 0.0);
+        assert_eq!(eval_willow_foreground_ink_edge(65_000.0, [20.0; 8], 1.0), 0.0);
+
+        // 2. Flat interior of Maya's hand/pistol (constant depth z = 25 uu) stays 0.0 (zero ink).
+        assert_eq!(eval_willow_foreground_ink_edge(25.0, [25.0; 8], 1.0), 0.0);
+
+        // 3. Outer contour of Maya's fingers/pistol (z = 25 uu) bordering background (0.0 -> 65536 uu)
+        //    saturates to 1.0 -> pure Y = 0 Willow silhouette ink!
+        let outer = eval_willow_foreground_ink_edge(
+            25.0,
+            [25.0, 25.0, 0.0, 25.0, 0.0, 25.0, 25.0, 0.0],
+            1.0,
+        );
+        assert_eq!(outer, 1.0, "viewmodel outer contour must saturate to 1.0");
+        assert_eq!(apply_willow_ink_rgb([0.75, 0.65, 0.55], outer), [0.0, 0.0, 0.0]);
+
+        // 4. Two-sided internal depth step: unlike world one-sided ink, a farther pistol surface
+        //    (z = 30 uu) bordering a closer thumb/finger (z = 22 uu) STILL produces crisp ink!
+        let world_bg_side =
+            eval_willow_ink_edge(30.0, [22.0, 30.0, 30.0, 22.0, 30.0, 22.0, 30.0, 30.0], 1.0);
+        let fg_two_sided = eval_willow_foreground_ink_edge(
+            30.0,
+            [22.0, 30.0, 30.0, 22.0, 30.0, 22.0, 30.0, 30.0],
+            1.0,
+        );
+        assert_eq!(world_bg_side, 0.0, "world one-sided ink ignores closer neighbors");
+        assert!(
+            fg_two_sided > 0.9,
+            "foreground two-sided Sobel must outline internal closer-finger overlap, got {fg_two_sided}"
+        );
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter or the software fallback"]
+    fn foreground_ink_wgsl_gpu_outlines_viewmodel_silhouette_and_internal_step() {
+        use crate::executor::block_on;
+
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        })
+        .expect("GPU or software adapter available");
+        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+            .expect("device created");
+        let errors = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = std::sync::Arc::clone(&errors);
+        device.on_uncaptured_error(std::sync::Arc::new(move |e: wgpu::Error| {
+            if let Ok(mut list) = sink.lock() {
+                list.push(e.to_string());
+            }
+        }));
+
+        // Compose a minimal GPU shader exercising BL2_INK_HELPERS_WGSL + BL2_FOREGROUND_INK_HELPERS_WGSL
+        // directly over a synthetic viewmodel depth buffer:
+        //   - Background: d_vm = 0.0 (x < 32 || x >= 96 || y < 20 || y >= 60)
+        //   - Left viewmodel slab (32 <= x < 64): z = 20 uu (`d = 1.0 / 20.0`)
+        //   - Right viewmodel slab (64 <= x < 96): z = 30 uu (`d = 1.0 / 30.0`)
+        let (w, h) = (128u32, 80u32);
+        const SEED_WGSL: &str = r#"
+@vertex
+fn vs(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
+    let x = f32((idx & 1u) << 2u) - 1.0;
+    let y = f32((idx & 2u) << 1u) - 1.0;
+    return vec4<f32>(x, y, 0.0, 1.0);
+}
+struct Out { @location(0) col: vec4<f32>, @builtin(frag_depth) depth: f32 };
+@fragment
+fn fs(@builtin(position) pos: vec4<f32>) -> Out {
+    var out: Out;
+    out.col = vec4<f32>(0.75, 0.72, 0.68, 1.0);
+    if (pos.x >= 32.0 && pos.x < 96.0 && pos.y >= 20.0 && pos.y < 60.0) {
+        out.depth = select(1.0 / 30.0, 1.0 / 20.0, pos.x < 64.0);
+    } else {
+        out.depth = 0.0;
+    }
+    return out;
+}
+"#;
+        let eval_wgsl = format!(
+            r#"
+@group(0) @binding(0) var scene_depth: texture_depth_2d;
+@group(0) @binding(1) var vm_depth_tex: texture_depth_2d;
+@vertex
+fn vs(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {{
+    let x = f32((idx & 1u) << 2u) - 1.0;
+    let y = f32((idx & 2u) << 1u) - 1.0;
+    return vec4<f32>(x, y, 0.0, 1.0);
+}}
+{BL2_INK_HELPERS_WGSL}
+{BL2_FOREGROUND_INK_HELPERS_WGSL}
+@fragment
+fn fs(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {{
+    let max_c = vec2<i32>({w} - 1, {h} - 1);
+    let c = ink_clamp_coord(vec2<i32>(pos.xy), max_c);
+    let _world = ink_load_depth(c, max_c);
+    let d_vm = vm_ink_load_depth(c, max_c);
+    let edge = compute_bl2_foreground_ink_alpha(c, max_c, d_vm, 1.0, 1.0);
+    let rgb = apply_bl2_ink(vec3<f32>(0.80, 0.80, 0.80), edge);
+    return vec4<f32>(rgb, 1.0);
+}}
+"#
+        );
+
+        let seed_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("fg ink seed"),
+            source: wgpu::ShaderSource::Wgsl(SEED_WGSL.into()),
+        });
+        let eval_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("fg ink eval"),
+            source: wgpu::ShaderSource::Wgsl(eval_wgsl.into()),
+        });
+        let seed_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("fg ink seed pipe"),
+            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("fg ink seed layout"),
+                bind_group_layouts: &[],
+                immediate_size: 0,
+            })),
+            vertex: wgpu::VertexState {
+                module: &seed_mod,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: crate::render::DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &seed_mod,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("fg ink bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let eval_pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("fg ink eval pipe"),
+            layout: Some(&device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("fg ink eval layout"),
+                bind_group_layouts: &[Some(&bgl)],
+                immediate_size: 0,
+            })),
+            vertex: wgpu::VertexState {
+                module: &eval_mod,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &eval_mod,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let dummy_col = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("fg ink dummy col"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let vm_depth = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("fg ink vm depth"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: crate::render::DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let out_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("fg ink out"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let dummy_view = dummy_col.create_view(&Default::default());
+        let vm_view = vm_depth.create_view(&Default::default());
+        let out_view = out_tex.create_view(&Default::default());
+        let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("fg ink bg"),
+            layout: &bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&vm_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&vm_view),
+                },
+            ],
+        });
+
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded = (w * 4).div_ceil(align) * align;
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("fg ink readback"),
+            size: (padded * h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&Default::default());
+        {
+            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("seed vm depth"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &dummy_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &vm_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            rp.set_pipeline(&seed_pipe);
+            rp.draw(0..3, 0..1);
+        }
+        {
+            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("eval fg ink"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &out_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+            rp.set_pipeline(&eval_pipe);
+            rp.set_bind_group(0, &bg, &[]);
+            rp.draw(0..3, 0..1);
+        }
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &out_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        queue.submit([enc.finish()]);
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let data = slice.get_mapped_range().unwrap();
+        let px = |x: u32, y: u32| -> u8 { data[(y * padded + x * 4) as usize] };
+
+        // Flat interior of viewmodel slab stays un-inked (~204).
+        assert!(px(48, 40) >= 200, "flat VM interior must stay bright, got {}", px(48, 40));
+        // Outer contour of viewmodel (x=32, x=95) gets crisp Y=0 Willow ink!
+        assert!(px(32, 40) <= 5, "left outer VM silhouette must be Y=0 ink, got {}", px(32, 40));
+        assert!(px(95, 40) <= 5, "right outer VM silhouette must be Y=0 ink, got {}", px(95, 40));
+        // Background just outside VM (x=30) has zero foreground ink.
+        assert!(px(30, 40) >= 200, "background outside VM must stay un-inked, got {}", px(30, 40));
+        // Two-sided internal depth step at x=64 outlines BOTH x=63 (closer) and x=65 (farther)!
+        assert!(px(63, 40) <= 10, "closer side of internal VM step must be inked, got {}", px(63, 40));
+        assert!(px(65, 40) <= 10, "farther side of internal VM step must be inked (two-sided), got {}", px(65, 40));
+
+        drop(data);
+        readback.unmap();
         assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
     }
 }

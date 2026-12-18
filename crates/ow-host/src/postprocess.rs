@@ -17,11 +17,13 @@
 use std::sync::OnceLock;
 
 use ow_assets::texture::TextureAsset;
-use ow_core::num::pow_f32;
+use ow_core::num::{exp_f64, pow_f32};
 
 use crate::frame::Mat4;
 pub use crate::ink::DEFAULT_WORLD_INK_STRENGTH;
-use crate::ink::{BL2_INK_HELPERS_WGSL, InkParams};
+use crate::ink::{
+    BL2_FOREGROUND_INK_HELPERS_WGSL, BL2_INK_HELPERS_WGSL, InkParams, WILLOW_FOREGROUND_INK_NEAR_UU,
+};
 use crate::lighting::PostProcessSettings;
 use crate::render::{CLEAR, DEPTH_FORMAT, capture_order};
 
@@ -71,6 +73,15 @@ pub const MAX_EFFECTIVE_BLOOM_SCALE: f32 = 0.65;
 
 /// Minimum effective bloom luminance threshold (**UNVERIFIED** safety clamp so diffuse walls do not bloom).
 pub const MIN_EFFECTIVE_BLOOM_THRESHOLD: f32 = 0.90;
+
+/// Distance (uu) beyond which volumetric/height fog begins softly attenuating world comic ink
+/// outlines (**UNVERIFIED** live calibration).
+pub const FOG_INK_START_UU: f32 = 600.0;
+/// Physical optical-depth multiplier (`<= 1.0`) for world fog-ink softening (**UNVERIFIED** live
+/// calibration; replaces the earlier unverified `5.5x` erase that dissolved mid-range actors).
+pub const FOG_INK_OPTICAL_SCALE: f32 = 0.65;
+/// Lower bound on fog-ink attenuation so distant silhouettes retain subtle readability (**UNVERIFIED**).
+pub const FOG_INK_MIN_ATTENUATION: f32 = 0.35;
 
 /// Offscreen half-resolution reverse-Z SSAO target format (`Rg16Float`): stores `.r = ao in [0, 1]`
 /// and `.g = linear view-space depth in uu` (`0.0` sentinel for sky) so the resolve pass executes a
@@ -399,6 +410,7 @@ struct ResolveParams {
 @group(0) @binding(5) var<uniform> pp: ResolveParams;
 @group(0) @binding(6) var ssao_tex: texture_2d<f32>;
 @group(0) @binding(7) var dof_tex: texture_2d<f32>;
+@group(0) @binding(8) var vm_depth_tex: texture_depth_2d;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -507,6 +519,19 @@ fn apply_flut_blender_grade(c0: vec3<f32>) -> vec3<f32> {
         vec3<f32>(1.5),
     );
     return clamp(c3 * colorize, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+// Always-on gameplay Vignette_Gray corner falloff (mirroring WillowScenePostProcess.UberPostProcessEffect_0
+// VignetteBrightness = 0.3: radial + subtle top-corner weighting targeting TL/TC ~ 0.84-0.88 while keeping
+// center luminance at exact 1.0; gated OFF when menu_backdrop or FFYL/down overrides are active; UNVERIFIED).
+fn eval_gameplay_vignette(uv: vec2<f32>) -> f32 {
+    let d = (uv - vec2<f32>(0.5, 0.5)) * vec2<f32>(2.0, 2.0);
+    let r2 = dot(d, d);
+    let radial = smoothstep(0.25, 2.0, r2);
+    let top_weight = clamp(1.0 - uv.y * 1.4, 0.0, 1.0);
+    let top_corner = top_weight * smoothstep(0.15, 1.0, d.x * d.x);
+    let vig_dark = clamp(radial * 0.16 + top_corner * 0.06, 0.0, 0.30);
+    return 1.0 - vig_dark;
 }
 
 // Depth-aware 2x2 bilateral upsample of the half-resolution SSAO target (UNVERIFIED).
@@ -917,6 +942,13 @@ fn fs_resolve(in: VsOut) -> @location(0) vec4<f32> {
     // target resolution while hitting exact texel centres at render_scale == 1.0.
     let center = textureSampleLevel(scene_color, linear_sampler, in.uv, 0.0);
     let d_c = load_depth(c, max_c);
+    // Sample optional foreground viewmodel depth buffer (`1x1` zero fallback when absent; reverse-Z:
+    // `d_vm > 1e-6` identifies Maya's first-person arms & held weapon).
+    let vm_dim = vec2<i32>(textureDimensions(vm_depth_tex));
+    let vm_max_c = max(vm_dim - vec2<i32>(1, 1), vec2<i32>(0, 0));
+    let vm_c = clamp_coord(vec2<i32>(floor(in.uv * vec2<f32>(vm_dim))), vm_max_c);
+    let d_vm = textureLoad(vm_depth_tex, vm_c, 0);
+    let is_vm = d_vm > 1e-6;
 
     var rgb = center.rgb;
     let inv_blur = select(
@@ -934,28 +966,35 @@ fn fs_resolve(in: VsOut) -> @location(0) vec4<f32> {
         let dof_rgb = textureSampleLevel(dof_tex, linear_sampler, in.uv, 0.0).rgb;
         rgb = mix(max(rgb, vec3<f32>(0.0)), max(dof_rgb, vec3<f32>(0.0)), dof_blur);
     }
-    var ink_alpha = compute_bl2_ink_alpha(
-        c,
-        max_c,
-        d_c,
-        pp.size_near_ink.x,
-        pp.size_near_ink.y,
-        pp.size_near_ink.z,
-        pp.size_near_ink.w,
-        pp.ink_proj_weights.x,
-        pp.ink_proj_weights.y,
-        pp.ink_proj_weights.z,
-        pp.ink_proj_weights.w,
-    );
-    let fog_ink_density = max(pp.grade_params.w, 0.0);
-    if (fog_ink_density > 1e-6 && d_c > 1e-6) {
-        let z_ink = min(pp.size_near_ink.z / d_c, 12000.0);
-        // Dissolve comic ink outlines into dense height/exponential fog past foreground 250 uu
-        // so close actors (<400 uu) stay crisp while distant fogged cliffs & wreckage (>1500 uu)
-        // dissolve cleanly into arctic mist (zero effect when fog_ink_density == 0; UNVERIFIED).
-        let z_fog_ink = max(z_ink - 250.0, 0.0);
-        let fog_ink_atten = exp(-min(fog_ink_density * z_fog_ink * 5.5, 20.0));
-        ink_alpha = ink_alpha * fog_ink_atten;
+    var ink_alpha = 0.0;
+    if (is_vm) {
+        // Foreground viewmodel pixel: skip world-depth Willow ink and run BL2's two-sided
+        // FForegroundEdgeDetectionPostProcessBlendPixelShader on `vm_depth_tex` (UNVERIFIED live).
+        ink_alpha = compute_bl2_foreground_ink_alpha(vm_c, vm_max_c, d_vm, 1.0, pp.size_near_ink.w);
+    } else {
+        ink_alpha = compute_bl2_ink_alpha(
+            c,
+            max_c,
+            d_c,
+            pp.size_near_ink.x,
+            pp.size_near_ink.y,
+            pp.size_near_ink.z,
+            pp.size_near_ink.w,
+            pp.ink_proj_weights.x,
+            pp.ink_proj_weights.y,
+            pp.ink_proj_weights.z,
+            pp.ink_proj_weights.w,
+        );
+        let fog_ink_density = max(pp.grade_params.w, 0.0);
+        if (fog_ink_density > 1e-6 && d_c > 1e-6) {
+            let z_ink = min(pp.size_near_ink.z / d_c, 12000.0);
+            // Physical-optical-depth comic ink softening past 600 uu (`<= 1.0x`, floored at 0.35)
+            // so mid-distance actors (~1300 uu) keep crisp Willow ink while distant peaks soften
+            // gently into fog (zero effect when fog_ink_density == 0; UNVERIFIED live calibration).
+            let z_fog_ink = max(z_ink - 600.0, 0.0);
+            let fog_ink_atten = clamp(exp(-min(fog_ink_density * z_fog_ink * 0.65, 20.0)), 0.35, 1.0);
+            ink_alpha = ink_alpha * fog_ink_atten;
+        }
     }
     if (dof_blur > 1e-4) {
         ink_alpha = ink_alpha * (1.0 - dof_blur * 0.85);
@@ -970,9 +1009,12 @@ fn fs_resolve(in: VsOut) -> @location(0) vec4<f32> {
         || pp.down_tunnel.z > 1e-4;
 
     if (pp.flags.x > 0.5) {
-        let is_sky = !(d_c > 1e-6);
+        let is_sky = !is_vm && !(d_c > 1e-6);
         var scene_hdr = max(rgb, vec3<f32>(0.0));
-        if (!is_sky) {
+        if (is_vm) {
+            // Foreground viewmodel skips world SSAO and world is_sky exposure cleanly.
+            scene_hdr = scene_hdr * pp.bloom_tint_exp.w;
+        } else if (!is_sky) {
             let z_c = min(pp.size_near_ink.z / d_c, 12000.0);
             var ao = 1.0;
             if (pp.flags.z > 1e-4 && z_c < 2800.0) {
@@ -1005,6 +1047,11 @@ fn fs_resolve(in: VsOut) -> @location(0) vec4<f32> {
         // FLUTBlender grading ALWAYS runs after optional 256x16 LUT sampling.
         var c4 = apply_flut_blender_grade(c0);
         c4 = apply_bl2_ink(c4, ink_alpha);
+        // Always-on gameplay Vignette_Gray corner falloff (gated OFF when menu_backdrop or FFYL/down
+        // override vignettes are active; UNVERIFIED live calibration).
+        if (!down_active && !(pp.backdrop_flags.x > 0.5)) {
+            c4 = c4 * eval_gameplay_vignette(in.uv);
+        }
 
         // Convert gamma-encoded C_4 to linear ONLY for sRGB swapchains (Rgba8UnormSrgb / Bgra8UnormSrgb)
         // so display output equals C_4 directly with zero double-gamma.
@@ -1043,7 +1090,7 @@ fn fs_resolve(in: VsOut) -> @location(0) vec4<f32> {
 fn resolve_shader_wgsl_for_format(output_is_srgb: bool) -> String {
     let flag = if output_is_srgb { "true" } else { "false" };
     format!(
-        "const OUTPUT_IS_SRGB: bool = {flag};\n{RESOLVE_SHADER_PREFIX}\n{BL2_INK_HELPERS_WGSL}\n{RESOLVE_SHADER_ENTRY}"
+        "const OUTPUT_IS_SRGB: bool = {flag};\n{RESOLVE_SHADER_PREFIX}\n{BL2_INK_HELPERS_WGSL}\n{BL2_FOREGROUND_INK_HELPERS_WGSL}\n{RESOLVE_SHADER_ENTRY}"
     )
 }
 
@@ -1578,6 +1625,35 @@ pub fn eval_flut_blender_grade_gamma(c0: [f32; 3], settings: &PostProcessSetting
     c4
 }
 
+/// CPU mirror of the WGSL physical-optical-depth world fog-ink attenuation (`fs_resolve`):
+/// `clamp(exp(-min(fog_ink_density * max(z - 600, 0) * 0.65, 20)), 0.35, 1.0)` (**UNVERIFIED** live).
+pub fn eval_fog_ink_attenuation(z_ink_uu: f32, fog_ink_density: f32) -> f32 {
+    if !fog_ink_density.is_finite() || fog_ink_density <= 1e-6 || !z_ink_uu.is_finite() || z_ink_uu <= 0.0 {
+        return 1.0;
+    }
+    let z = z_ink_uu.min(12_000.0);
+    let z_fog = (z - FOG_INK_START_UU).max(0.0);
+    let tau = (f64::from(fog_ink_density) * f64::from(z_fog) * f64::from(FOG_INK_OPTICAL_SCALE)).min(20.0);
+    (exp_f64(-tau) as f32).clamp(FOG_INK_MIN_ATTENUATION, 1.0)
+}
+
+/// CPU mirror of the WGSL always-on gameplay `Vignette_Gray` corner falloff (`eval_gameplay_vignette`;
+/// **UNVERIFIED** live calibration targeting `TL/TC ~ 0.84-0.88` with exact `1.0` at center).
+pub fn eval_gameplay_vignette(uv: [f32; 2]) -> f32 {
+    let smooth = |edge0: f32, edge1: f32, x: f32| -> f32 {
+        let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let dx = (uv[0] - 0.5) * 2.0;
+    let dy = (uv[1] - 0.5) * 2.0;
+    let r2 = dx * dx + dy * dy;
+    let radial = smooth(0.25, 2.0, r2);
+    let top_weight = (1.0 - uv[1] * 1.4).clamp(0.0, 1.0);
+    let top_corner = top_weight * smooth(0.15, 1.0, dx * dx);
+    let vig_dark = (radial * 0.16 + top_corner * 0.06).clamp(0.0, 0.30);
+    1.0 - vig_dark
+}
+
 /// CPU mirror of the WGSL BL2 `Tonemapper_Customizable` + `FLUTBlender` grading chain (converted to
 /// linear for `Rgba8UnormSrgb` swapchain output via exact IEC sRGB-to-linear transfer, including
 /// `effective_hdr_exposure` scaling) for deterministic unit verification (**UNVERIFIED** live).
@@ -1770,6 +1846,7 @@ pub struct PostProcessPass {
     has_lut: bool,
     linear_sampler: wgpu::Sampler,
     lut_view: wgpu::TextureView,
+    empty_vm_depth: wgpu::TextureView,
     bloom_layout: wgpu::BindGroupLayout,
     ssao_layout: wgpu::BindGroupLayout,
     resolve_layout: wgpu::BindGroupLayout,
@@ -1815,6 +1892,44 @@ impl PostProcessPass {
 
         let identity = identity_lut_256x16_rgba();
         let lut_view = upload_lut_256x16(device, queue, &identity);
+
+        // Internal 1x1 zero-cleared reverse-Z Depth32Float fallback bound at slot 8 whenever no
+        // foreground viewmodel depth view is supplied (keeps all existing callers working unchanged).
+        let empty_vm_depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("postprocess empty vm depth"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let empty_vm_depth = empty_vm_depth_tex.create_view(&Default::default());
+        {
+            let mut clear_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("postprocess clear empty vm depth"),
+            });
+            let _clear_pass = clear_enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("clear empty vm depth"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &empty_vm_depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            drop(_clear_pass);
+            queue.submit([clear_enc.finish()]);
+        }
 
         let bloom_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("postprocess bloom shader"),
@@ -2042,6 +2157,16 @@ impl PostProcessPass {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let resolve_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -2107,6 +2232,7 @@ impl PostProcessPass {
             has_lut: false,
             linear_sampler,
             lut_view,
+            empty_vm_depth,
             bloom_layout,
             ssao_layout,
             resolve_layout,
@@ -2315,9 +2441,40 @@ impl PostProcessPass {
         near_plane: f32,
         backdrop: InventoryBackdropParams,
     ) {
+        self.encode_resolve_with_backdrop_and_vm_depth(
+            device,
+            queue,
+            encoder,
+            target,
+            size,
+            view_proj,
+            near_plane,
+            backdrop,
+            None,
+        );
+    }
+
+    /// [`Self::encode_resolve_with_backdrop`] with an optional first-person viewmodel reverse-Z
+    /// `Depth32Float` texture view (`vm_depth`). When supplied, foreground pixels (`d_vm > 1e-6`)
+    /// skip world SSAO, world `is_sky` exposure, and world-depth Willow ink and instead run BL2's
+    /// two-sided `FForegroundEdgeDetectionPostProcessBlendPixelShader` on `vm_depth`; when `None`,
+    /// binds the internal 1x1 zero-cleared fallback depth view (**UNVERIFIED** live calibration).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_resolve_with_backdrop_and_vm_depth(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        size: (u32, u32),
+        view_proj: &Mat4,
+        near_plane: f32,
+        backdrop: InventoryBackdropParams,
+        vm_depth: Option<&wgpu::TextureView>,
+    ) {
         let prev = self.config.inventory_backdrop;
         self.config.inventory_backdrop = backdrop.sanitized();
-        self.encode_resolve(device, queue, encoder, target, size, view_proj, near_plane);
+        self.encode_resolve_inner(device, queue, encoder, target, size, view_proj, near_plane, vm_depth);
         self.config.inventory_backdrop = prev;
     }
 
@@ -2333,6 +2490,21 @@ impl PostProcessPass {
         size: (u32, u32),
         view_proj: &Mat4,
         near_plane: f32,
+    ) {
+        self.encode_resolve_inner(device, queue, encoder, target, size, view_proj, near_plane, None);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_resolve_inner(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        size: (u32, u32),
+        view_proj: &Mat4,
+        near_plane: f32,
+        vm_depth: Option<&wgpu::TextureView>,
     ) {
         if size.0 == 0 || size.1 == 0 {
             return;
@@ -2590,6 +2762,18 @@ impl PostProcessPass {
         // Pass 4: Final fullscreen resolve (Bilateral SSAO upsample + Bloom + DOF + Filmic Tonemap + Grading/LUT + BL2 Ink -> target)
         let resolve_bytes = pack_resolve_params_with_ink(ink_params, &self.config, self.has_lut);
         queue.write_buffer(&self.resolve_params, 0, &resolve_bytes);
+        let vm_resolve_group = vm_depth.map(|vm_view| {
+            self.create_resolve_bind_group(
+                device,
+                &t.scene_color,
+                &t.scene_depth,
+                &t.bloom_a,
+                &t.ssao_view,
+                &t.dof_a,
+                vm_view,
+            )
+        });
+        let resolve_group = vm_resolve_group.as_ref().unwrap_or(&t.resolve_group);
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("postprocess resolve"),
@@ -2606,9 +2790,64 @@ impl PostProcessPass {
                 ..Default::default()
             });
             pass.set_pipeline(&self.resolve_pipeline);
-            pass.set_bind_group(0, &t.resolve_group, &[]);
+            pass.set_bind_group(0, resolve_group, &[]);
             pass.draw(0..3, 0..1);
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_resolve_bind_group(
+        &self,
+        device: &wgpu::Device,
+        scene_color: &wgpu::TextureView,
+        scene_depth: &wgpu::TextureView,
+        bloom_a: &wgpu::TextureView,
+        ssao_view: &wgpu::TextureView,
+        dof_a: &wgpu::TextureView,
+        vm_depth: &wgpu::TextureView,
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("postprocess resolve group"),
+            layout: &self.resolve_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(scene_color),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(scene_depth),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(bloom_a),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&self.lut_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: self.resolve_params.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(ssao_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(dof_a),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::TextureView(vm_depth),
+                },
+            ],
+        })
     }
 
     fn ensure_targets(&mut self, device: &wgpu::Device, width: u32, height: u32) {
@@ -2731,44 +2970,15 @@ impl PostProcessPass {
                 ],
             });
 
-            let resolve_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("postprocess resolve group"),
-                layout: &self.resolve_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&scene_color),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&scene_depth),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(&bloom_a),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::TextureView(&self.lut_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 4,
-                        resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 5,
-                        resource: self.resolve_params.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 6,
-                        resource: wgpu::BindingResource::TextureView(&ssao_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 7,
-                        resource: wgpu::BindingResource::TextureView(&dof_a),
-                    },
-                ],
-            });
+            let resolve_group = self.create_resolve_bind_group(
+                device,
+                &scene_color,
+                &scene_depth,
+                &bloom_a,
+                &ssao_view,
+                &dof_a,
+                &self.empty_vm_depth,
+            );
 
             self.targets = Some(Targets {
                 width,
@@ -3970,7 +4180,10 @@ mod igpu_render_scale_tests {
             [data[off], data[off + 1], data[off + 2], data[off + 3]]
         };
         let top_left = px(64, 64);
+        let top_right = px(target_w - 1 - 64, 64);
+        let center_left = px(600, 360);
         let center = px(640, 360);
+        let center_right = px(680, 360);
         let bottom_right = px(1200, 680);
         for (label, c) in [
             ("top_left", top_left),
@@ -3982,9 +4195,20 @@ mod igpu_render_scale_tests {
                 "expected valid non-zero upscaled HDR colour at {label}, got {c:?}"
             );
         }
-        // Uniform HDR clear must upscale uniformly across the entire 1280x720 frame.
-        assert_eq!(top_left, center);
-        assert_eq!(center, bottom_right);
+        // Uniform HDR clear upscales uniformly across the un-vignetted center region, and always-on
+        // gameplay Vignette_Gray darkens outer corners symmetrically relative to center.
+        assert_eq!(center_left, center);
+        assert_eq!(center, center_right);
+        assert!(
+            top_left[0].abs_diff(top_right[0]) <= 1
+                && top_left[1].abs_diff(top_right[1]) <= 1
+                && top_left[2].abs_diff(top_right[2]) <= 1,
+            "top-left and top-right vignette must stay left-right symmetric: tl={top_left:?} tr={top_right:?}"
+        );
+        assert!(
+            top_left[0] < center[0] && bottom_right[0] < center[0],
+            "outer corners must reflect always-on gameplay vignette vs center: tl={top_left:?} center={center:?} br={bottom_right:?}"
+        );
         drop(data);
         readback.unmap();
 
@@ -4503,6 +4727,608 @@ fn fs_b(@builtin(position) pos: vec4<f32>) -> FsOut {
         assert!(
             snow_delta <= 8 && dark_delta > snow_delta * 3,
             "exp2(-3*luma) must keep bright snow free of bloom washout vs dark embers: dark_delta={dark_delta} snow_delta={snow_delta} (snow on={snow_on:?} off={snow_off:?})"
+        );
+
+        assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+    }
+}
+
+#[cfg(test)]
+mod l8_viewmodel_ink_vignette_fog_tests {
+    //! Loop 8 Lane L8-1 unit & headless GPU readback tests proving:
+    //! 1. Foreground viewmodel (`d_vm > 1e-6`) receives zero world-depth ink bleed / zero sky
+    //!    exposure shift and crisp two-sided `FForegroundEdgeDetection` contour ink.
+    //! 2. Physical-optical-depth fog-ink attenuation preserves `>= 0.55` ink at `z = 1350 uu`.
+    //! 3. Always-on gameplay `Vignette_Gray` darkens corners (`TL/TC ~ 0.82-0.90`) while leaving
+    //!    center luminance at exact `1.0`, and gates off cleanly under menu/FFYL overrides.
+    //!
+    //! AI-assisted (Antigravity / Gemini 4 Neon).
+
+    use super::*;
+    use crate::executor::block_on;
+
+    fn headless() -> Option<(wgpu::Device, wgpu::Queue, std::sync::Arc<std::sync::Mutex<Vec<String>>>)> {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        })?;
+        let (device, queue) =
+            block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
+        let errors = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = std::sync::Arc::clone(&errors);
+        device.on_uncaptured_error(std::sync::Arc::new(move |e: wgpu::Error| {
+            if let Ok(mut list) = sink.lock() {
+                list.push(e.to_string());
+            }
+        }));
+        Some((device, queue, errors))
+    }
+
+    fn readback_rgba8(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tex: &wgpu::Texture,
+        w: u32,
+        h: u32,
+    ) -> Vec<u8> {
+        let unpadded = w * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded = unpadded.div_ceil(align) * align;
+        let buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("l8 postprocess readback"),
+            size: (padded * h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("l8 postprocess copy"),
+        });
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([enc.finish()]);
+        let slice = buf.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let data = slice.get_mapped_range().unwrap();
+        let mut out = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h as usize {
+            let src_off = y * padded as usize;
+            let dst_off = y * unpadded as usize;
+            out[dst_off..dst_off + unpadded as usize]
+                .copy_from_slice(&data[src_off..src_off + unpadded as usize]);
+        }
+        drop(data);
+        buf.unmap();
+        out
+    }
+
+    #[test]
+    fn fog_ink_attenuation_and_gameplay_vignette_cpu_mirrors_and_wgsl_contracts() {
+        let wgsl = resolve_shader_wgsl();
+        assert!(wgsl.contains("@group(0) @binding(8) var vm_depth_tex: texture_depth_2d;"));
+        assert!(wgsl.contains("compute_bl2_foreground_ink_alpha("));
+        assert!(wgsl.contains("eval_gameplay_vignette("));
+        assert!(
+            !wgsl.contains("z_fog_ink * 5.5"),
+            "legacy 5.5x fog-ink erase multiplier must be completely removed"
+        );
+        assert!(WILLOW_FOREGROUND_INK_NEAR_UU > 0.0);
+
+        // Fog-ink attenuation at mid-range Knuckle Dragger distance (z = 1350 uu) stays >= 0.55.
+        assert_eq!(eval_fog_ink_attenuation(500.0, 0.0005), 1.0);
+        assert_eq!(eval_fog_ink_attenuation(1350.0, 0.0), 1.0);
+        for density in [0.00025f32, 0.0004, 0.0005, 0.001] {
+            let att = eval_fog_ink_attenuation(1350.0, density);
+            assert!(
+                att >= 0.55 && att <= 1.0,
+                "z=1350 uu with density={density} must keep >= 0.55 ink attenuation, got {att}"
+            );
+        }
+        // Distant mountains fade gently to the 0.35 floor without dissolving to 0.
+        let far = eval_fog_ink_attenuation(8000.0, 0.0008);
+        assert!((far - FOG_INK_MIN_ATTENUATION).abs() < 1e-6, "far peak floor: {far}");
+
+        // Always-on gameplay vignette: exact 1.0 at center, TL/TC in [0.82, 0.90], left-right symmetric.
+        assert_eq!(eval_gameplay_vignette([0.5, 0.5]), 1.0);
+        for (tl_uv, tc_uv) in [
+            ([0.05, 0.05], [0.50, 0.05]),
+            ([0.08, 0.08], [0.50, 0.08]),
+            ([0.10, 0.10], [0.50, 0.10]),
+        ] {
+            let tl = eval_gameplay_vignette(tl_uv);
+            let tr = eval_gameplay_vignette([1.0 - tl_uv[0], tl_uv[1]]);
+            let tc = eval_gameplay_vignette(tc_uv);
+            assert!((tl - tr).abs() < 1e-6, "left-right symmetry failed at {tl_uv:?}");
+            let ratio = tl / tc;
+            assert!(
+                (0.82..=0.90).contains(&ratio),
+                "TL/TC at {tl_uv:?} must land in 0.82..=0.90, got {ratio} (tl={tl}, tc={tc})"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter or the software fallback"]
+    fn gpu_vm_depth_eliminates_world_ink_bleed_and_draws_foreground_silhouette_ink() {
+        let Some((device, queue, errors)) = headless() else {
+            panic!("no GPU or software adapter available");
+        };
+
+        // Synthetic 160x120 scene:
+        //   - World scene_depth has a massive vertical silhouette cliff at x = 80 (z = 120 uu on
+        //     left vs sky z = inf / d = 0 on right). Without VM depth isolation, this sharp world
+        //     cliff slices a pitch-black Willow ink stripe straight down x = 79 across the center
+        //     viewmodel box AND gives the right half sky exposure!
+        //   - Foreground viewmodel box covers x in [48..112], y in [30..90] at flat VM depth z = 20 uu
+        //     (`d_vm = 1.0 / 20.0`), straddling the x = 80 world cliff!
+        const WORLD_WGSL: &str = r#"
+@vertex
+fn vs(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
+    let x = f32((idx & 1u) << 2u) - 1.0;
+    let y = f32((idx & 2u) << 1u) - 1.0;
+    return vec4<f32>(x, y, 0.0, 1.0);
+}
+struct FsOut { @location(0) color: vec4<f32>, @builtin(frag_depth) depth: f32 };
+@fragment
+fn fs(@builtin(position) pos: vec4<f32>) -> FsOut {
+    var out: FsOut;
+    // Uniform neutral pistol/world color so any ink line or exposure shift stands out immediately.
+    out.color = vec4<f32>(0.45, 0.45, 0.45, 1.0);
+    // Sharp world depth cliff at x = 80: near Bullymong (z=120 uu) on left, sky (d=0) on right.
+    out.depth = select(0.0, 10.0 / 120.0, pos.x < 80.0);
+    return out;
+}
+"#;
+        const VM_WGSL: &str = r#"
+@vertex
+fn vs(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
+    let x = f32((idx & 1u) << 2u) - 1.0;
+    let y = f32((idx & 2u) << 1u) - 1.0;
+    return vec4<f32>(x, y, 0.0, 1.0);
+}
+struct FsOut { @location(0) color: vec4<f32>, @builtin(frag_depth) depth: f32 };
+@fragment
+fn fs(@builtin(position) pos: vec4<f32>) -> FsOut {
+    var out: FsOut;
+    if (pos.x >= 48.0 && pos.x < 112.0 && pos.y >= 30.0 && pos.y < 90.0) {
+        out.color = vec4<f32>(0.50, 0.48, 0.46, 1.0);
+        out.depth = 1.0 / 20.0;
+    } else {
+        discard;
+    }
+    return out;
+}
+"#;
+        let (w, h) = (160u32, 120u32);
+        let make_pipe = |label: &str, src: &str| {
+            let m = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(src.into()),
+            });
+            let l = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(label),
+                bind_group_layouts: &[],
+                immediate_size: 0,
+            });
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&l),
+                vertex: wgpu::VertexState {
+                    module: &m,
+                    entry_point: Some("vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::Always),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &m,
+                    entry_point: Some("fs"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: SCENE_HDR_FORMAT,
+                        blend: Some(wgpu::BlendState::REPLACE),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let world_pipe = make_pipe("l8 world cliff", WORLD_WGSL);
+        let vm_pipe = make_pipe("l8 vm box", VM_WGSL);
+
+        let vm_depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("l8 vm depth"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let vm_depth_view = vm_depth_tex.create_view(&Default::default());
+        let out_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("l8 vm resolve out"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let out_view = out_tex.create_view(&Default::default());
+        let vp = crate::frame::perspective_reverse_z_infinite(70.0, w as f32 / h as f32, 10.0)
+            .unwrap();
+
+        let mut pass =
+            PostProcessPass::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+        let mut pp = PostProcessSettings::default();
+        pp.enable_bloom = false;
+        *pass.config_mut() = PostProcessConfig::hdr(pp);
+        pass.config_mut().ssao_strength = 0.0;
+        pass.config_mut().ink_strength = DEFAULT_WORLD_INK_STRENGTH;
+
+        let run = |pass: &mut PostProcessPass, bind_vm_depth: bool| -> Vec<u8> {
+            let (hdr_c, hdr_d) = pass.begin_scene(&device, w, h);
+            let mut enc = device.create_command_encoder(&Default::default());
+            {
+                let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("world pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &hdr_c,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &hdr_d,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(0.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+                rp.set_pipeline(&world_pipe);
+                rp.draw(0..3, 0..1);
+            }
+            {
+                let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("vm pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &hdr_c,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &vm_depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(0.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+                rp.set_pipeline(&vm_pipe);
+                rp.draw(0..3, 0..1);
+            }
+            pass.encode_resolve_with_backdrop_and_vm_depth(
+                &device,
+                &queue,
+                &mut enc,
+                &out_view,
+                (w, h),
+                &vp,
+                10.0,
+                InventoryBackdropParams::disabled(),
+                bind_vm_depth.then_some(&vm_depth_view),
+            );
+            queue.submit([enc.finish()]);
+            readback_rgba8(&device, &queue, &out_tex, w, h)
+        };
+
+        let px = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+            let off = ((y * w + x) * 4) as usize;
+            [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]
+        };
+
+        // Without VM depth isolation: background world cliff bleeds black ink right across x=79 on the pistol!
+        let unisolated = run(&mut pass, false);
+        assert!(
+            px(&unisolated, 79, 60)[0] < 15,
+            "control without vm_depth must reproduce world-ink bleed at x=79: {:?}",
+            px(&unisolated, 79, 60)
+        );
+
+        // With VM depth isolation:
+        let isolated = run(&mut pass, true);
+        let vm_left_interior = px(&isolated, 64, 60);
+        let vm_over_world_cliff = px(&isolated, 79, 60);
+        let vm_over_world_sky = px(&isolated, 96, 60);
+        let vm_outer_contour = px(&isolated, 48, 60);
+        let world_cliff_above_vm = px(&isolated, 79, 15);
+
+        // 1. ZERO world-ink bleed across the pistol at x=79 (matches interior brightness!).
+        assert!(
+            vm_over_world_cliff[0].abs_diff(vm_left_interior[0]) <= 2 && vm_over_world_cliff[0] > 170,
+            "VM pixel over sharp world cliff must have ZERO world-ink bleed: cliff={vm_over_world_cliff:?} interior={vm_left_interior:?}"
+        );
+        // 2. ZERO sky-exposure shift on VM pixels over background sky!
+        assert!(
+            vm_over_world_sky[0].abs_diff(vm_left_interior[0]) <= 3,
+            "VM pixel over world sky must keep uniform world exposure (not sky_exposure): over_sky={vm_over_world_sky:?} interior={vm_left_interior:?}"
+        );
+        // 3. Crisp FForegroundEdgeDetection Y=0 silhouette ink along VM outer contour (x=48)!
+        assert!(
+            vm_outer_contour[0] <= 5 && vm_outer_contour[1] <= 5 && vm_outer_contour[2] <= 5,
+            "VM outer silhouette at x=48 must receive crisp Y=0 foreground ink: {vm_outer_contour:?}"
+        );
+        // 4. World pixels outside the viewmodel STILL receive normal world-depth Willow ink!
+        assert!(
+            world_cliff_above_vm[0] < 15,
+            "world silhouette above VM (y=15, x=79) must keep world Willow ink: {world_cliff_above_vm:?}"
+        );
+
+        assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter or the software fallback"]
+    fn gpu_mid_distance_fog_preserves_ink_and_gameplay_vignette_darkens_corners() {
+        let Some((device, queue, errors)) = headless() else {
+            panic!("no GPU or software adapter available");
+        };
+
+        // Part A: World actor silhouette at z = 1350 uu with fog_ink_density = 0.0005 keeps >= 0.55
+        // ink attenuation (dark crisp silhouette, NOT washed out by the old 5.5x erase!).
+        const ACTOR_WGSL: &str = r#"
+@vertex
+fn vs(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
+    let x = f32((idx & 1u) << 2u) - 1.0;
+    let y = f32((idx & 2u) << 1u) - 1.0;
+    return vec4<f32>(x, y, 0.0, 1.0);
+}
+struct FsOut { @location(0) color: vec4<f32>, @builtin(frag_depth) depth: f32 };
+@fragment
+fn fs(@builtin(position) pos: vec4<f32>) -> FsOut {
+    var out: FsOut;
+    out.color = vec4<f32>(0.55, 0.55, 0.55, 1.0);
+    // Mid-distance actor (z = 1350 uu) on left half bordering sky (d = 0) on right half.
+    out.depth = select(0.0, 10.0 / 1350.0, pos.x < 64.0);
+    return out;
+}
+"#;
+        let (w, h) = (128u32, 96u32);
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("l8 actor fog ink"),
+            source: wgpu::ShaderSource::Wgsl(ACTOR_WGSL.into()),
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("l8 actor fog ink layout"),
+            bind_group_layouts: &[],
+            immediate_size: 0,
+        });
+        let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("l8 actor fog ink pipe"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: SCENE_HDR_FORMAT,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let out_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("l8 fog/vig out"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let out_view = out_tex.create_view(&Default::default());
+        let vp = crate::frame::perspective_reverse_z_infinite(70.0, w as f32 / h as f32, 10.0)
+            .unwrap();
+
+        let mut pass =
+            PostProcessPass::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+        let mut pp = PostProcessSettings::default();
+        pp.enable_bloom = false;
+        *pass.config_mut() = PostProcessConfig::hdr(pp);
+        pass.config_mut().ssao_strength = 0.0;
+        pass.config_mut().ink_strength = DEFAULT_WORLD_INK_STRENGTH;
+        pass.set_ink_fog_density(0.0005);
+
+        let (hdr_c, hdr_d) = pass.begin_scene(&device, w, h);
+        let mut enc = device.create_command_encoder(&Default::default());
+        {
+            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("actor fog ink scene"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &hdr_c,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &hdr_d,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            rp.set_pipeline(&pipe);
+            rp.draw(0..3, 0..1);
+        }
+        pass.encode_resolve(&device, &queue, &mut enc, &out_view, (w, h), &vp, 10.0);
+        queue.submit([enc.finish()]);
+        let img = readback_rgba8(&device, &queue, &out_tex, w, h);
+        let px = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+            let off = ((y * w + x) * 4) as usize;
+            [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]
+        };
+        let actor_interior = px(&img, 48, 48);
+        let actor_silhouette = px(&img, 63, 48);
+        let effective_atten =
+            1.0 - (f32::from(actor_silhouette[0]) / f32::from(actor_interior[0].max(1)));
+        assert!(
+            effective_atten >= 0.55,
+            "world silhouette at z=1350 uu with fog_ink_density=0.0005 must keep >= 0.55 ink attenuation, got {effective_atten:?} (sil={actor_silhouette:?}, interior={actor_interior:?})"
+        );
+
+        // Part B: Uniform HDR sky/backdrop readback verifies always-on gameplay Vignette_Gray:
+        // TL/TC in 0.82..=0.90 while center luminance stays unchanged (~1.0), and gates OFF cleanly
+        // when InventoryBackdropParams (with vignette=0, gain=1) is active!
+        pass.config_mut().ink_strength = 0.0;
+        let run_uniform = |pass: &mut PostProcessPass, bd: InventoryBackdropParams| -> Vec<u8> {
+            let (hc, hd) = pass.begin_scene(&device, w, h);
+            let mut e = device.create_command_encoder(&Default::default());
+            {
+                let _clear = e.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("uniform hdr"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &hc,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color {
+                                r: 0.40,
+                                g: 0.45,
+                                b: 0.55,
+                                a: 1.0,
+                            }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &hd,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(0.05),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+            }
+            pass.encode_resolve_with_backdrop(&device, &queue, &mut e, &out_view, (w, h), &vp, 10.0, bd);
+            queue.submit([e.finish()]);
+            readback_rgba8(&device, &queue, &out_tex, w, h)
+        };
+
+        let luma = |c: [u8; 4]| -> f32 {
+            0.2126 * f32::from(c[0]) + 0.7152 * f32::from(c[1]) + 0.0722 * f32::from(c[2])
+        };
+        let gameplay = run_uniform(&mut pass, InventoryBackdropParams::disabled());
+        let tl_luma = luma(px(&gameplay, 8, 6)); // uv ~ (0.066, 0.068)
+        let tc_luma = luma(px(&gameplay, w / 2, 6));
+        let center_luma = luma(px(&gameplay, w / 2, h / 2));
+        let tl_over_tc = tl_luma / tc_luma;
+        assert!(
+            (0.82..=0.90).contains(&tl_over_tc),
+            "always-on gameplay vignette TL/TC must fall in 0.82..=0.90, got {tl_over_tc:?} (tl={tl_luma:?}, tc={tc_luma:?}, center={center_luma:?})"
+        );
+
+        // When menu backdrop override is active (with its own vignette=0, gain=1), gameplay vignette gates OFF!
+        let mut neutral_bd = InventoryBackdropParams::inventory();
+        neutral_bd.glass_enabled = false;
+        neutral_bd.glass_opacity = 0.0;
+        neutral_bd.world_gain = 1.0;
+        neutral_bd.desaturation = 0.0;
+        neutral_bd.vignette_strength = 0.0;
+        neutral_bd.blur_strength = 0.0;
+        let gated_off = run_uniform(&mut pass, neutral_bd);
+        let gated_center = luma(px(&gated_off, w / 2, h / 2));
+        let gated_tl = luma(px(&gated_off, 8, 6));
+        assert!(
+            (center_luma - gated_center).abs() <= 2.5,
+            "gameplay vignette must leave center luminance unchanged (~1.0): gameplay={center_luma:?} gated_off={gated_center:?}"
+        );
+        assert!(
+            (gated_tl - gated_center).abs() <= 2.5,
+            "menu backdrop override must gate off gameplay vignette: gated_tl={gated_tl:?} gated_center={gated_center:?}"
         );
 
         assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
