@@ -224,12 +224,28 @@ const SCOPE_TORGUE_RIM_RGB: [u8; 3] = [246, 134, 38];
 const SCOPE_TORGUE_ACCENT_RGB: [u8; 3] = [255, 204, 54];
 
 // Lane STORY-D2 & P3-BOSS: Freeze-Frame Boss Intro Title Cards (AI-assisted (Antigravity / Gemini 4 Neon);
-// `InterpData_1` phase ratios and `Mati_TCText_*` linear->sRGB palettes calibrated from cooked packages;
+// UNVERIFIED card phase ratios and cooked `Mati_TCText_*` linear->sRGB palettes;
 // fallback 2D rect geometry remains an UNVERIFIED host stand-in).
 /// Default boss intro splash card duration in seconds (**UNVERIFIED** legacy host timing, kept for compatibility).
 pub const BOSS_INTRO_DEFAULT_DURATION_SEC: f32 = 2.8;
-/// Native `Glacial_Dynamic.upk` `InterpData_1` boss intro matinee duration in seconds.
-pub const BOSS_INTRO_MATINEE_DURATION_SEC: f32 = 4.65;
+/// Full main-sequence InterpData_1 length (ow-package InterpLength, not the card hold).
+pub const BOSS_INTRO_MATINEE_DURATION_SEC: f32 = 10.35;
+/// UNVERIFIED visible window used by the existing normalized title and audio beats.
+pub const BOSS_TITLE_WINDOW_SEC: f32 = 4.65;
+/// UNVERIFIED offset into the full `InterpData_1` Matinee where the visible title-card freeze
+/// window begins (`10.35 - 4.65 = 5.70 s`, past the initial cliff-leap approach).
+pub(crate) const BOSS_TITLE_POSE_START_SEC: f32 =
+    BOSS_INTRO_MATINEE_DURATION_SEC - BOSS_TITLE_WINDOW_SEC;
+pub(crate) const BOSS_BAR_FRACTION: f32 = 0.115;
+
+/// Advance through the entrance inside the title-card window, then hold one pose until the
+/// overlay clears. UNVERIFIED host staging. Do not let a looping clip wrap during the hold.
+pub(crate) fn boss_title_pose_time(progress: f32) -> f32 {
+    if !progress.is_finite() {
+        return BOSS_TITLE_POSE_START_SEC;
+    }
+    BOSS_TITLE_POSE_START_SEC + progress.clamp(0.0, BOSS_INTRO_TITLE_IN_END) * BOSS_TITLE_WINDOW_SEC
+}
 /// Normalized end of background / letterbox punch-in (`0.40 / 4.65`).
 pub const BOSS_INTRO_BG_IN_END: f32 = 0.086;
 /// Normalized start of boss title slide-in (`0.20 / 4.65`).
@@ -4967,7 +4983,7 @@ pub fn boss_intro_theme_hex_colors(theme: BossIntroCardTheme) -> BossIntroHexPal
 }
 
 /// Staged animation channels sampled from normalized boss intro progress (`0.0..=1.0`), following
-/// `Glacial_Dynamic.upk` `InterpData_1` phase ratios (background/letterbox punch-in, staggered
+/// UNVERIFIED host phase ratios (background/letterbox punch-in, staggered
 /// title entrance, delayed flavor-text punch-in synced to `_FLAVORTEXT`, and crisp unified exit).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct BossIntroChoreography {
@@ -5154,7 +5170,7 @@ pub fn early_game_boss_intro_spec(boss_key: &str) -> Option<BossIntroCardSpec> {
             "KNUCKLE DRAGGER",
             String::new(),
             BossIntroCardTheme::ArcticBeast,
-        )),
+        ).with_duration(BOSS_TITLE_WINDOW_SEC)),
         "boom_bewm" => Some(BossIntroCardSpec::new(
             "boom_bewm",
             "BOOM & BEWM",
@@ -5509,7 +5525,7 @@ pub fn rects_boss_intro_card(width: u32, height: u32, view: &BossIntroCardView) 
 
     // 2. Iconic widescreen cinematic letterbox bars (100% opaque solid matte black) with theme accent rules.
     let bar_h_max = h * 0.18;
-    let bar_h_full = (h * 0.115).clamp(14.0_f32.min(bar_h_max), bar_h_max);
+    let bar_h_full = (h * BOSS_BAR_FRACTION).clamp(14.0_f32.min(bar_h_max), bar_h_max);
     let bar_h = (bar_h_full * choreo.bar_slide).clamp(0.0, h * 0.22);
     let rule_h = (2.5 * vp_scale).clamp(1.0, 4.5);
     if bar_h >= 1.0 {
@@ -8516,7 +8532,7 @@ mod tests {
         assert_eq!(kd.theme, BossIntroCardTheme::ArcticBeast);
         assert!(!kd.title.trim().is_empty());
         assert!(kd.tagline.is_empty(), "early boss intro must not invent host tagline text");
-        assert!((kd.duration_sec - BOSS_INTRO_DEFAULT_DURATION_SEC).abs() < 1e-6);
+        assert_eq!(kd.duration_sec, BOSS_TITLE_WINDOW_SEC);
 
         let bb = early_game_boss_intro_spec("boom_bewm").expect("boom_bewm spec");
         assert_eq!(bb.boss_id, "boom_bewm");
@@ -8545,8 +8561,17 @@ mod tests {
     }
 
     #[test]
-    fn boss_intro_choreography_matches_interpdata_stages_and_bounds() {
-        assert!((BOSS_INTRO_MATINEE_DURATION_SEC - 4.65).abs() < 1e-6);
+    fn title_pose_advances_only_during_entrance() {
+        assert_eq!(boss_title_pose_time(f32::NAN), BOSS_TITLE_POSE_START_SEC);
+        assert_eq!(boss_title_pose_time(0.0), BOSS_TITLE_POSE_START_SEC);
+        let held = boss_title_pose_time(BOSS_INTRO_TITLE_IN_END);
+        assert!(held > boss_title_pose_time(BOSS_INTRO_TITLE_START));
+        assert_eq!(held, boss_title_pose_time(0.95));
+        assert!((held - (BOSS_TITLE_POSE_START_SEC + 0.4)).abs() < 0.001);
+    }
+
+    #[test]
+    fn boss_intro_choreography_matches_host_stages_and_bounds() {
 
         // Endpoints and non-finite inputs produce zeroed choreography.
         for edge in [-0.5, 0.0, 1.0, 1.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
