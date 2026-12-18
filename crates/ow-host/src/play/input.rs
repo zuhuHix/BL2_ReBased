@@ -80,6 +80,7 @@ pub struct ActionBridge {
     pub(super) modal_open: Arc<AtomicBool>,
     pub(super) ads_held: Arc<AtomicBool>,
     pub(super) interact_held: Arc<AtomicBool>,
+    pub(super) crouch_held: Arc<AtomicBool>,
     pub(super) restore_grab_requested: Arc<AtomicBool>,
     pub(super) projectile_visuals: Arc<Mutex<ProjectileVisualFrame>>,
 }
@@ -124,6 +125,16 @@ impl ActionBridge {
     /// True while the interact key (`[E]`) is held.
     pub fn is_interact_held(&self) -> bool {
         self.interact_held.load(Ordering::Relaxed)
+    }
+
+    /// Publishes whether hold-to-crouch (`Left Ctrl`) is currently held (lane P3-MOVEMENT; UNVERIFIED).
+    pub fn set_crouch_held(&self, held: bool) {
+        self.crouch_held.store(held, Ordering::Relaxed);
+    }
+
+    /// True while hold-to-crouch (`Left Ctrl`) is held during interactive play (lane P3-MOVEMENT; UNVERIFIED).
+    pub fn is_crouch_held(&self) -> bool {
+        self.crouch_held.load(Ordering::Relaxed)
     }
 
     /// Queues a native Scaleform Vending Machine mouse click action for [`PlayWorld::step`].
@@ -565,6 +576,8 @@ pub struct InputCollector {
     pub(super) melee: bool,
     /// Interact (`E`) held state for FFYL Give Up hold progression (Wave 2).
     pub(super) interact_held: bool,
+    /// Hold-to-crouch (`ControlLeft`) held state (lane P3-MOVEMENT; UNVERIFIED).
+    pub(super) crouch_held: bool,
     /// Interact (`E`), reload (`R`), and Phaselock (`F`) presses latched since the last message (lane H-PLAY-SYNC).
     pub(super) interact: bool,
     pub(super) reload: bool,
@@ -680,6 +693,11 @@ impl InputCollector {
         self.ads_held
     }
 
+    /// Whether hold-to-crouch (`ControlLeft`) is currently held during interactive play (lane P3-MOVEMENT; UNVERIFIED).
+    pub fn crouch_held(&self) -> bool {
+        self.crouch_held
+    }
+
     /// The host says whether mouse motion should turn the view (the cursor is grabbed, or grabbing was refused and
     /// the raw motion is used with a visible cursor).
     /// With the cursor let go (Escape, focus lost, a refused grab with no fallback) the trigger is let go too, so a
@@ -696,11 +714,13 @@ impl InputCollector {
             self.fire_press = false;
             self.ads_held = false;
             self.interact_held = false;
+            self.crouch_held = false;
             self.grenade_throw = false;
             self.melee = false;
             if let Some(bridge) = &self.action_bridge {
                 bridge.set_ads_held(false);
                 bridge.set_interact_held(false);
+                bridge.set_crouch_held(false);
             }
         }
     }
@@ -880,6 +900,13 @@ impl InputCollector {
             KeyCode::Digit3 if press => self.slot_select = Some(3),
             KeyCode::Digit4 if press => self.slot_select = Some(4),
             KeyCode::ShiftLeft | KeyCode::ShiftRight => self.held.fast = down,
+            KeyCode::ControlLeft => {
+                let held = down && !self.wants_cursor_released();
+                self.crouch_held = held;
+                if let Some(bridge) = &self.action_bridge {
+                    bridge.set_crouch_held(held);
+                }
+            }
             KeyCode::Space if press => {
                 self.jump = true;
                 self.ui_skill_confirm = true;
@@ -954,11 +981,13 @@ impl InputCollector {
         self.drag_look = false;
         self.ads_held = false;
         self.interact_held = false;
+        self.crouch_held = false;
         self.grenade_throw = false;
         self.melee = false;
         if let Some(bridge) = &self.action_bridge {
             bridge.set_ads_held(false);
             bridge.set_interact_held(false);
+            bridge.set_crouch_held(false);
             bridge.clear_grab_restore();
         }
         self.turn = [0.0; 2];
@@ -1040,11 +1069,13 @@ impl InputCollector {
             if self.wants_cursor_released() {
                 self.ads_held = false;
                 self.interact_held = false;
+                self.crouch_held = false;
                 self.grenade_throw = false;
                 self.melee = false;
             }
             bridge.set_ads_held(self.ads_held);
             bridge.set_interact_held(self.interact_held);
+            bridge.set_crouch_held(self.crouch_held);
             let mut actions = PlayActions::new(
                 std::mem::take(&mut self.interact),
                 std::mem::take(&mut self.reload),
@@ -1080,6 +1111,61 @@ impl InputCollector {
         out.yaw = yaw;
         out.pitch = pitch;
         out
+    }
+}
+
+#[cfg(test)]
+mod p3_crouch_input_tests {
+    use super::*;
+    use winit::keyboard::KeyCode;
+
+    #[test]
+    fn control_left_hold_crouch_tracks_press_release_focus_loss_and_leaves_key_c_intact() {
+        let bridge = ActionBridge::default();
+        let mut input = InputCollector::new(true).with_action_bridge(bridge.clone());
+        assert!(!input.crouch_held());
+        assert!(!bridge.is_crouch_held());
+
+        // Press ControlLeft -> crouch held on collector and bridge.
+        input.key(KeyCode::ControlLeft, true, false, false);
+        assert!(input.crouch_held());
+        assert!(bridge.is_crouch_held());
+
+        // Release ControlLeft -> crouch released.
+        input.key(KeyCode::ControlLeft, false, false, false);
+        assert!(!input.crouch_held());
+        assert!(!bridge.is_crouch_held());
+
+        // Synthetic press on focus regain is ignored; real press then focus_lost resets crouch.
+        input.key(KeyCode::ControlLeft, true, false, true);
+        assert!(!input.crouch_held());
+        input.key(KeyCode::ControlLeft, true, false, false);
+        assert!(input.crouch_held());
+        assert!(bridge.is_crouch_held());
+        input.focus_lost();
+        assert!(!input.crouch_held());
+        assert!(!bridge.is_crouch_held());
+
+        // KeyC stays bound to ui_compare and does not affect crouch_held.
+        input.key(KeyCode::KeyC, true, false, false);
+        assert!(!input.crouch_held());
+        let actions = input.take_actions();
+        assert!(actions.ui_compare);
+
+        // Modal open clears held crouch on take() and blocks new ControlLeft presses while open.
+        input.key(KeyCode::ControlLeft, true, false, false);
+        assert!(input.crouch_held());
+        bridge.set_modal_open(true);
+        let _ = input.take();
+        assert!(!input.crouch_held());
+        assert!(!bridge.is_crouch_held());
+        input.key(KeyCode::ControlLeft, true, false, false);
+        assert!(!input.crouch_held());
+
+        // Non-interactive (scripted) collector ignores ControlLeft.
+        let mut scripted = InputCollector::new(false);
+        scripted.key(KeyCode::ControlLeft, true, false, false);
+        assert!(!scripted.crouch_held());
     }
 }
 
