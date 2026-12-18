@@ -2046,11 +2046,14 @@ impl PlayDrawer {
                     &self.floating_damage,
                 ));
             }
+            let boss_card_active = self.boss_intro_card.is_some();
             let mut subtitle_top_y: Option<f32> = None;
-            if let Some(ref sub) = self.dialog_subtitle {
+            if !boss_card_active
+                && let Some(ref sub) = self.dialog_subtitle
+            {
                 if bl2_hud_ready {
                     // Rendered natively in `$WillowBody` inside `HUD.swf`; reserve its top band
-                    // so `+XP` / level-up banners still lift cleanly above the subtitle text.
+                    // (`SUB_BOTTOM_Y - SUB_H = 546.0` on 720p) so `+XP` / level-up banners lift cleanly.
                     subtitle_top_y = Some(size.1 as f32 * (546.0 / 720.0));
                 } else {
                     let sub_rects = crate::overlay::rects_dialog_subtitle(size.0, size.1, sub);
@@ -2075,7 +2078,6 @@ impl PlayDrawer {
             {
                 wd3.push_minimap(size, mm);
             }
-            let boss_card_active = self.boss_intro_card.is_some();
             if !boss_card_active
                 && let Some(ref hm) = self.hitmarker
             {
@@ -4077,8 +4079,11 @@ impl Drawer for PlayDrawer {
                         &self.floating_damage,
                     ));
                 }
+                let boss_card_active = self.boss_intro_card.is_some();
                 let mut subtitle_top_y: Option<f32> = None;
-                if let Some(ref sub) = self.dialog_subtitle {
+                if !boss_card_active
+                    && let Some(ref sub) = self.dialog_subtitle
+                {
                     if bl2_hud_ready {
                         subtitle_top_y = Some(size.1 as f32 * (546.0 / 720.0));
                     } else {
@@ -4113,7 +4118,6 @@ impl Drawer for PlayDrawer {
                     {
                         wd3.push_minimap(size, mm);
                     }
-                    let boss_card_active = self.boss_intro_card.is_some();
                     if !boss_card_active
                         && let Some(ref hm) = self.hitmarker
                     {

@@ -4148,13 +4148,14 @@ impl Bl2HudDriver {
     ) -> Result<(), MovieError> {
         const SUB_SHADOW_NAME: &str = "__ow_sub_shadow";
         const SUB_FG_NAME: &str = "__ow_sub_fg";
-        // Placed strictly inside the unwarped center band (`x = 440..840` on 1280x720 stage,
-        // clear of `Hud3dWarp` left/right perspective panels and above the bottom XP bar;
-        // **UNVERIFIED** host layout approximation for UE3 `UCanvas::DrawSubtitles`).
-        const SUB_X: f64 = 440.0;
+        // Placed strictly inside the unwarped center band (`x = 440..840` on 1280x720 stage:
+        // foreground `442..838`, 2px shadow `444..840`, clear of `Hud3dWarp` left `[0..440]` and
+        // right `[840..1280]` panels, and vertically `546..668` matching `play/drawer.rs`'s
+        // `subtitle_top_y` reservation; **UNVERIFIED** host layout approximation).
+        const SUB_X: f64 = 442.0;
         const SUB_BOTTOM_Y: f64 = 668.0;
-        const SUB_W: f64 = 400.0;
-        const SUB_H: f64 = 135.0;
+        const SUB_W: f64 = 396.0;
+        const SUB_H: f64 = 122.0;
 
         if self.last.subtitle_fields_failed {
             return Ok(());
@@ -4200,6 +4201,9 @@ impl Bl2HudDriver {
                 ],
             );
             if create_shadow.is_err() || create_fg.is_err() {
+                if create_shadow.is_ok() {
+                    let _ = self.set_bool(player, &format!("{SUB_SHADOW_NAME}._visible"), false);
+                }
                 self.last.subtitle_fields_failed = true;
                 self.last.dialog_subtitle = Some(desired);
                 return Ok(());

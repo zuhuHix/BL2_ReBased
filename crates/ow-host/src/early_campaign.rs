@@ -1383,6 +1383,9 @@ struct ManagedStoryActor {
     /// Remaining seconds before a Bullymong / Knuckle Dragger may hurl a mid-range ice/rock
     /// projectile (**UNVERIFIED** host ranged attack cadence).
     ranged_cooldown_sec: f32,
+    /// Remaining seconds to hold `StoryAnimRole::Attack` visibly during a mid-range rock-throw
+    /// swing (**UNVERIFIED** host animation hold window).
+    throw_anim_timer_sec: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1433,6 +1436,7 @@ impl ManagedStoryActor {
             attack_cooldown_sec: 0.0,
             pain_sfx_cooldown_sec: 0.0,
             ranged_cooldown_sec: 0.0,
+            throw_anim_timer_sec: 0.0,
         }
     }
 
@@ -1476,6 +1480,7 @@ impl ManagedStoryActor {
             attack_cooldown_sec: 0.45,
             pain_sfx_cooldown_sec: 0.0,
             ranged_cooldown_sec: 0.65,
+            throw_anim_timer_sec: 0.0,
         }
     }
 
@@ -3435,6 +3440,9 @@ impl EarlyCampaignController {
                 if actor.ranged_cooldown_sec > 0.0 {
                     actor.ranged_cooldown_sec = (actor.ranged_cooldown_sec - dt).max(0.0);
                 }
+                if actor.throw_anim_timer_sec > 0.0 {
+                    actor.throw_anim_timer_sec = (actor.throw_anim_timer_sec - dt).max(0.0);
+                }
                 let profile = hostile_combat_profile(actor.archetype);
                 if player_pos_valid
                     && let Some(d2) = dist_sq_f64(actor.feet_pos_uu, player_pos_uu)
@@ -3538,6 +3546,7 @@ impl EarlyCampaignController {
                         // host damage & cadence; verified Glacial_Dynamic.upk Wwise throw/impact cues).
                         actor.anim_role = StoryAnimRole::Attack;
                         actor.ranged_cooldown_sec = if actor.is_boss { 3.2 } else { 3.8 };
+                        actor.throw_anim_timer_sec = 0.55;
                         let throw_dmg = (profile.attack_damage * 0.85).max(8.0);
                         let origin_z =
                             actor.feet_pos_uu[2] + 0.68 * actor.archetype.capsule_height_uu();
@@ -3561,6 +3570,8 @@ impl EarlyCampaignController {
                             gain: 0.78,
                             max_distance_uu: 1_800.0,
                         });
+                    } else if actor.throw_anim_timer_sec > 0.0 {
+                        actor.anim_role = StoryAnimRole::Attack;
                     } else if chased {
                         actor.anim_role = StoryAnimRole::Move;
                     } else {

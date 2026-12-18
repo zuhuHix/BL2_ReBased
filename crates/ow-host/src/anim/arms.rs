@@ -787,7 +787,13 @@ impl Arms {
     /// `1st_Person_Unarmed`'s `Sprint` / `Run_F` locomotion clip (**UNVERIFIED** host mapping).
     pub fn set_sprinting(&mut self, sprinting: bool) {
         if self.sprinting != sprinting {
-            if self.unarmed && self.native_clips.is_some() {
+            if self.unarmed
+                && self.active_action == ArmsAction::Idle
+                && self
+                    .native_clips
+                    .as_ref()
+                    .is_some_and(|n| n.unarmed_sprint.is_some())
+            {
                 if let Some(prev) = self.native_last_locals.clone() {
                     self.native_transition_from = Some(prev);
                     self.native_transition_elapsed = 0.0;

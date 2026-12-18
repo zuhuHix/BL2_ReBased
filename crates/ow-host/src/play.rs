@@ -1543,28 +1543,27 @@ impl PlayWorld {
     ///    floor/ice plates (such as `Glacial_P`'s snow/ice plates over the deep canyon floor).
     ///
     /// Falls back cleanly to `feet_pos_uu[2]` when no walkable surface (`normal.z >= 0.5`) lies
-    /// within `[feet_z - 140, feet_z + 90]` or in headless/synthetic runs without collision
-    /// geometry (lanes STORY-C3 / STORY-CLAPTRAP-FRAMING, AI-assisted (Antigravity / Gemini 4 Neon);
-    /// **UNVERIFIED** host ground-snap heuristic).
-    pub(super) fn snap_story_actor_feet_z(&self, feet_pos_uu: [f32; 3]) -> f32 {
-        if !feet_pos_uu.iter().all(|c| c.is_finite()) {
-            return if feet_pos_uu[2].is_finite() { feet_pos_uu[2] } else { 0.0 };
-        }
-        if self.world.brushes().is_empty() {
-            return feet_pos_uu[2];
+    /// Probes downward for a walkable floor surface within `[pos_z - probe_down, pos_z + probe_up]`
+    /// using an axis ray (`radius = 0`) followed by a 24 uu character-footprint cylinder.
+    fn probe_story_actor_floor_z(
+        &self,
+        pos_uu: [f32; 3],
+        probe_up: f64,
+        probe_down: f64,
+    ) -> Option<f32> {
+        if !pos_uu.iter().all(|c| c.is_finite()) || self.world.brushes().is_empty() {
+            return None;
         }
         const PROBE_HALF_HEIGHT_UU: f64 = 8.0;
-        const PROBE_UP_UU: f64 = 90.0;
-        const PROBE_DOWN_UU: f64 = 140.0;
         const PROBES: [Shape; 2] = [
             Shape::Cylinder { radius: 0.0, half_height: PROBE_HALF_HEIGHT_UU },
             Shape::Cylinder { radius: 24.0, half_height: PROBE_HALF_HEIGHT_UU },
         ];
-        let x = f64::from(feet_pos_uu[0]);
-        let y = f64::from(feet_pos_uu[1]);
-        let z = f64::from(feet_pos_uu[2]);
-        let start = [x, y, z + PROBE_UP_UU + PROBE_HALF_HEIGHT_UU];
-        let end = [x, y, z - PROBE_DOWN_UU + PROBE_HALF_HEIGHT_UU];
+        let x = f64::from(pos_uu[0]);
+        let y = f64::from(pos_uu[1]);
+        let z = f64::from(pos_uu[2]);
+        let start = [x, y, z + probe_up + PROBE_HALF_HEIGHT_UU];
+        let end = [x, y, z - probe_down + PROBE_HALF_HEIGHT_UU];
         for probe in &PROBES {
             let tr = self.world.trace(probe, start, end);
             if tr.fraction < 1.0
@@ -1575,11 +1574,23 @@ impl PlayWorld {
             {
                 let snapped = tr.end[2] - PROBE_HALF_HEIGHT_UU;
                 if snapped.is_finite() {
-                    return snapped as f32;
+                    return Some(snapped as f32);
                 }
             }
         }
-        feet_pos_uu[2]
+        None
+    }
+
+    /// Snaps a story actor's `feet_pos_uu` Z onto the nearest walkable collision surface beneath it
+    /// within `[feet_z - 140, feet_z + 90]` or in headless/synthetic runs without collision
+    /// geometry (lanes STORY-C3 / STORY-CLAPTRAP-FRAMING, AI-assisted (Antigravity / Gemini 4 Neon);
+    /// **UNVERIFIED** host ground-snap heuristic).
+    pub(super) fn snap_story_actor_feet_z(&self, feet_pos_uu: [f32; 3]) -> f32 {
+        if !feet_pos_uu.iter().all(|c| c.is_finite()) {
+            return if feet_pos_uu[2].is_finite() { feet_pos_uu[2] } else { 0.0 };
+        }
+        self.probe_story_actor_floor_z(feet_pos_uu, 90.0, 140.0)
+            .unwrap_or(feet_pos_uu[2])
     }
 
     /// Snaps a perched `PopulationOpportunityDen` anchor (which UE3 editors often place 150-350 uu
@@ -1590,41 +1601,11 @@ impl PlayWorld {
         if !pos_uu.iter().all(|c| c.is_finite()) {
             return if pos_uu[2].is_finite() { pos_uu[2] } else { 0.0 };
         }
-        if self.world.brushes().is_empty() {
-            return pos_uu[2];
-        }
-        let near = self.snap_story_actor_feet_z(pos_uu);
-        if (near - pos_uu[2]).abs() > 0.5 {
+        if let Some(near) = self.probe_story_actor_floor_z(pos_uu, 90.0, 140.0) {
             return near;
         }
-        const PROBE_HALF_HEIGHT_UU: f64 = 8.0;
-        const PROBE_DOWN_FAR_UU: f64 = 600.0;
-        const PROBES: [Shape; 2] = [
-            Shape::Cylinder { radius: 24.0, half_height: PROBE_HALF_HEIGHT_UU },
-            Shape::Cylinder { radius: 0.0, half_height: PROBE_HALF_HEIGHT_UU },
-        ];
-        let x = f64::from(pos_uu[0]);
-        let y = f64::from(pos_uu[1]);
-        let z = f64::from(pos_uu[2]);
-        let end = [x, y, z - PROBE_DOWN_FAR_UU + PROBE_HALF_HEIGHT_UU];
-        for up in [110.0f64, 240.0f64] {
-            let start = [x, y, z + up + PROBE_HALF_HEIGHT_UU];
-            for probe in &PROBES {
-                let tr = self.world.trace(probe, start, end);
-                if tr.fraction < 1.0
-                    && !tr.start_solid
-                    && tr.end[2].is_finite()
-                    && tr.normal[2].is_finite()
-                    && tr.normal[2] >= 0.5
-                {
-                    let snapped = tr.end[2] - PROBE_HALF_HEIGHT_UU;
-                    if snapped.is_finite() {
-                        return snapped as f32;
-                    }
-                }
-            }
-        }
-        pos_uu[2]
+        self.probe_story_actor_floor_z(pos_uu, 110.0, 600.0)
+            .unwrap_or(pos_uu[2])
     }
 
     /// Returns the player capsule half-height in UE3 uu (falling back to `78.0` if non-finite).
@@ -5336,11 +5317,12 @@ impl PlayWorld {
                         target[1] + sin_f64(rad) * 120.0,
                         f64::from(sw[2]) + self.standing_params.shape.half_height() - 28.0,
                     ];
-                    if cand.iter().all(|v| v.is_finite())
-                        && self.world.trace(&ray, cand, target).fraction >= 0.98
-                    {
-                        best_stand = Some(cand);
-                        break;
+                    if cand.iter().all(|v| v.is_finite()) {
+                        let tr = self.world.trace(&ray, cand, target);
+                        if !tr.start_solid && tr.fraction >= 0.98 {
+                            best_stand = Some(cand);
+                            break;
+                        }
                     }
                 }
                 let stand = best_stand.unwrap_or([
@@ -11908,6 +11890,31 @@ mod ui_parity_a_enemy_gating_tests {
         assert!(
             z_roofed.abs() < 1.0,
             "expected roofed snap to clear ceiling at Z=140 and land on Z=0.0, got {z_roofed}"
+        );
+
+        // 5. Load-time perched-den grounding: an already-grounded anchor at Z=0 under a +140..180
+        //    overhang must stay at Z=0.0 (never ratchet up onto the roof), while a perched den at
+        //    Z=260 above an open floor at Z=0 snaps down cleanly to Z=0.0.
+        let z_already_grounded = sim_roofed.snap_perched_den_to_floor([0.0, 0.0, 0.0]);
+        assert!(
+            z_already_grounded.abs() < 1.0,
+            "already-grounded anchor under roof must stay at Z=0.0, got {z_already_grounded}"
+        );
+        let open_world = CollisionWorld::new(vec![synth_box(
+            [-500.0, -500.0, -40.0],
+            [500.0, 500.0, 0.0],
+            22,
+        )]);
+        let sim_open = PlayWorld::new(
+            open_world,
+            Mover::spawn(MovementParams::maya(), [0.0, 0.0, 80.0], Rotator::new(0, 0, 0)),
+            None,
+            Rc::new(RefCell::new(PlayStats::default())),
+        );
+        let z_perched = sim_open.snap_perched_den_to_floor([0.0, 0.0, 260.0]);
+        assert!(
+            z_perched.abs() < 1.0,
+            "perched den at Z=260 must snap down onto open floor at Z=0.0, got {z_perched}"
         );
     }
 
