@@ -46,8 +46,9 @@ pub const SNOWFLAKE_MIN_COUNT: usize = 64;
 pub const SNOWFLAKE_MAX_COUNT: usize = 140;
 /// Minimum camera-local low-altitude blowing snow gust count when `snowfall_intensity > 0.0` (**UNVERIFIED**).
 pub const SNOW_GUST_MIN_COUNT: usize = 16;
-/// Maximum camera-local low-altitude blowing snow gust count at `snowfall_intensity == 1.0` (**UNVERIFIED**).
-pub const SNOW_GUST_MAX_COUNT: usize = 44;
+/// Maximum camera-local low-altitude blowing snow gust count at `snowfall_intensity == 1.0`
+/// (**UNVERIFIED** host calibration).
+pub const SNOW_GUST_MAX_COUNT: usize = 28;
 
 /// Inner radius (uu) inside which camera-local dust motes are completely faded out so they never obstruct vision.
 pub const DUST_MOTE_MIN_DIST: f32 = 150.0;
@@ -67,10 +68,12 @@ pub const SNOWFLAKE_FADE_OUT_DIST: f32 = 900.0;
 /// Outer radius (uu) beyond which camera-local falling snowflakes fade completely to zero.
 pub const SNOWFLAKE_MAX_DIST: f32 = 1150.0;
 
-/// Inner radius (uu) inside which camera-local blowing snow gusts fade out cleanly.
-pub const SNOW_GUST_MIN_DIST: f32 = 220.0;
-/// Distance (uu) where camera-local blowing snow gusts reach full translucent spindrift opacity.
-pub const SNOW_GUST_FADE_IN_DIST: f32 = 380.0;
+/// Inner radius (uu) inside which camera-local blowing snow gusts fade out cleanly so gusts never
+/// pop directly in front of close characters or bosses (**UNVERIFIED** host calibration).
+pub const SNOW_GUST_MIN_DIST: f32 = 340.0;
+/// Distance (uu) where camera-local blowing snow gusts reach full translucent spindrift opacity
+/// (**UNVERIFIED** host calibration).
+pub const SNOW_GUST_FADE_IN_DIST: f32 = 500.0;
 /// Distance (uu) where camera-local blowing snow gusts begin fading out toward the horizon.
 pub const SNOW_GUST_FADE_OUT_DIST: f32 = 1100.0;
 /// Outer radius (uu) beyond which camera-local blowing snow gusts fade completely to zero.
@@ -337,7 +340,7 @@ pub fn camera_snowflake_count(snowfall_intensity: f32) -> usize {
 }
 
 /// Returns the bounded camera-local low-altitude blowing snow gust count for `snowfall_intensity` in `0.0..=1.0`
-/// (`0` when `<= 0.0`, otherwise `16..=32`; **UNVERIFIED** host approximation).
+/// (`0` when `<= 0.0`, otherwise `16..=28`; **UNVERIFIED** host approximation).
 pub fn camera_snow_gust_count(snowfall_intensity: f32) -> usize {
     if !snowfall_intensity.is_finite() || snowfall_intensity <= 0.0 {
         return 0;
@@ -777,8 +780,8 @@ impl AmbientVfxState {
 pub fn classify_emitter_template(template: &str) -> Option<AmbientEmitterKind> {
     let lower = template.to_ascii_lowercase();
 
-    // Explicitly exclude one-shot explosions, gore, combat impacts, and scripted Sanctuary liftoff/skybox fire.
-    const EXCLUDED_TOKENS: [&str; 17] = [
+    // Explicitly exclude one-shot explosions, gore, combat impacts, debris chunks, and scripted Sanctuary liftoff/skybox fire.
+    const EXCLUDED_TOKENS: [&str; 18] = [
         "explosion",
         "blood",
         "gib",
@@ -796,6 +799,7 @@ pub fn classify_emitter_template(template: &str) -> Option<AmbientEmitterKind> {
         "skybox_fire",
         "shield_hit",
         "dirtkickup",
+        "debris",
     ];
     if EXCLUDED_TOKENS.iter().any(|tok| lower.contains(tok)) {
         return None;
@@ -1581,10 +1585,24 @@ fn push_ambient_quad(
         || !roll_rad.is_finite()
         || !phase.is_finite()
         || !color.iter().all(|v| v.is_finite())
+        || color[0] < 0.0
+        || color[1] < 0.0
+        || color[2] < 0.0
         || color[3] <= 0.002
     {
         return;
     }
+    // Guard against stray pitch-black / zero-color quads (especially alpha-blended wisps/drips
+    // floating over snow or wreckage; UNVERIFIED host safety floor).
+    let peak_rgb = color[0].max(color[1]).max(color[2]);
+    let min_peak = match blend {
+        AmbientBlend::Alpha => 0.08,
+        AmbientBlend::Additive => 0.005,
+    };
+    if peak_rgb < min_peak {
+        return;
+    }
+    let color = [color[0], color[1], color[2], color[3].clamp(0.0, 1.0)];
     let dist_sq = dist_sq_3(pos, cam);
     if !dist_sq.is_finite() {
         return;
@@ -1777,7 +1795,7 @@ fn emit_chimney_smoke(
     let puffs = cascade_particle_count(profile, 7, 4, 12, period);
     let count = puffs.min(max_quads);
     let t_base = f64::from(elapsed) / period;
-    let base_alpha = cascade_alpha(profile, 0.26, 0.50);
+    let base_alpha = cascade_alpha(profile, 0.24, 0.40);
 
     for i in 0..count {
         let salt = (i as u32).wrapping_mul(23);
@@ -1815,10 +1833,11 @@ fn emit_chimney_smoke(
         );
         let roll = ((hash_unit(p_seed, 16) - 0.5) * std::f64::consts::TAU
             + u * (hash_unit(p_seed, 17) - 0.5) * 1.1) as f32;
-        // Dusty industrial charcoal smoke warming slightly as it thins into sky light.
+        // Dusty industrial charcoal smoke warming slightly as it thins into sky light;
+        // enforce a >= 0.12 linear channel floor so smoke wisps never render as pitch-black blobs (UNVERIFIED).
         let base = (0.18 + 0.12 * u) as f32;
         let rgb = cascade_color_rgb(profile, [base * 1.05, base * 0.98, base * 0.90], false, 0.55);
-        let color = [rgb[0], rgb[1], rgb[2], alpha];
+        let color = [rgb[0].max(0.12), rgb[1].max(0.12), rgb[2].max(0.12), alpha];
         let shader_phase = (hash_unit(p_seed, 18) * 12.0 + u * 2.0) as f32;
         push_ambient_quad(
             out,
@@ -2193,15 +2212,16 @@ fn emit_camera_snowfall(
         if alpha <= 0.005 {
             continue;
         }
-        let half_size = (4.5 + hash_unit(seed, 14) * 8.0) as f32;
+        // Crisp fine falling snow flecks (2.2..5.5 uu) with sub-1.0 linear arctic twilight tint
+        // [0.55, 0.72, 0.94] so flakes never bloom into bright stars (**UNVERIFIED** host calibration).
+        let half_size = (2.2 + hash_unit(seed, 14) * 3.3) as f32;
         let roll = (hash_unit(seed, 15) * std::f64::consts::TAU
             + t * (hash_unit(seed, 16) - 0.5) * 2.2) as f32;
-        // Crisp cool-white flake tint matching live BL2 Glacial_P snowfall (UNVERIFIED).
-        let ice = hash_unit(seed, 17) as f32;
+        let ice = (hash_unit(seed, 17) as f32 - 0.5) * 0.04;
         let color = [
-            0.92 + 0.08 * ice,
-            0.96 + 0.06 * ice,
-            1.04 + 0.04 * (1.0 - ice),
+            (0.55 + ice * 0.8).clamp(0.51, 0.59),
+            (0.72 + ice * 0.8).clamp(0.68, 0.76),
+            (0.94 - ice * 0.6).clamp(0.90, 0.97),
             alpha.clamp(0.0, 1.0),
         ];
         push_ambient_quad(
@@ -2218,8 +2238,8 @@ fn emit_camera_snowfall(
     }
 }
 
-/// Emits low-altitude wind-swept blowing snow spindrift gusts (`16..=32` scaled by `snowfall_intensity`)
-/// drifting horizontally near the snow floor at `[220..1400]` uu around `cam` (**UNVERIFIED** host approximation).
+/// Emits low-altitude wind-swept blowing snow spindrift gusts (`16..=28` scaled by `snowfall_intensity`)
+/// drifting horizontally near the snow floor at `[340..1400]` uu around `cam` (**UNVERIFIED** host calibration).
 fn emit_camera_snow_gusts(
     cam: [f64; 3],
     elapsed: f32,
@@ -2276,19 +2296,22 @@ fn emit_camera_snow_gusts(
             );
         let surge = 0.60
             + 0.40 * sin_f64(t * (0.55 + hash_unit(seed, 8) * 0.55) + hash_unit(seed, 9) * std::f64::consts::TAU);
-        let alpha = ((0.16 + 0.16 * intensity) * near_fade * far_fade * surge) as f32;
+        // Subtle translucent spindrift alpha (0.06..0.13) and tightened quad size (42..95 uu)
+        // calibrated for Glacial_P's arctic twilight (~0.10..0.22 linear snow ground; **UNVERIFIED**).
+        let alpha = ((0.06 + 0.07 * intensity) * near_fade * far_fade * surge) as f32;
         if alpha <= 0.004 {
             continue;
         }
-        let half_size = ((75.0 + hash_unit(seed, 11) * 90.0) * (0.85 + 0.18 * intensity)) as f32;
+        let half_size = (((42.0 + hash_unit(seed, 11) * 53.0) * (0.85 + 0.15 * intensity)) as f32)
+            .clamp(42.0, 95.0);
         let roll = ((hash_unit(seed, 12) - 0.5) * 0.24) as f32;
-        // Soft cool-white-blue spindrift puffs drifting across snow (sub-1.0 linear; UNVERIFIED).
-        let shade = hash_unit(seed, 13) as f32;
+        // Arctic twilight spindrift linear RGB centered on [0.24, 0.40, 0.68] (**UNVERIFIED** host calibration).
+        let shade = (hash_unit(seed, 13) as f32 - 0.5) * 0.04;
         let color = [
-            0.84 + 0.08 * shade,
-            0.92 + 0.06 * shade,
-            1.00 + 0.04 * (1.0 - shade),
-            alpha.clamp(0.0, 1.0),
+            (0.24 + shade * 0.6).clamp(0.20, 0.28),
+            (0.40 + shade * 0.8).clamp(0.36, 0.44),
+            (0.68 + shade).clamp(0.64, 0.72),
+            alpha.clamp(0.0, 0.13),
         ];
         push_ambient_quad(
             out,
@@ -2349,16 +2372,34 @@ fn emit_snowfall_emitter(
         if alpha <= 0.005 {
             continue;
         }
+        // Keep placed snowfall flakes fine (2.0..6.5 uu) and strictly sub-1.0 linear twilight blue-white
+        // so they never bloom into bright orbs (**UNVERIFIED** host calibration).
         let half_size = cascade_half_size(
             profile,
-            (2.8 + hash_unit(p_seed, 58) * 3.4) * pow_f64(scale, 0.45),
+            ((2.2 + hash_unit(p_seed, 58) * 3.3) * pow_f64(scale, 0.40)).clamp(2.0, 6.5),
             2.0,
-            18.0,
+            6.5,
             scale,
-            0.70 + 0.55 * hash_unit(p_seed, 58),
+            0.70 + 0.45 * hash_unit(p_seed, 58),
         );
         let roll = (hash_unit(p_seed, 59) * std::f64::consts::TAU + u * 2.4) as f32;
-        let rgb = cascade_color_rgb(profile, [0.86, 0.93, 1.02], false, 1.05);
+        let default_rgb = [0.55_f32, 0.72, 0.94];
+        let rgb = match profile.and_then(|p| p.color_rgb) {
+            Some(cooked) => {
+                let peak = cooked[0].max(cooked[1]).max(cooked[2]);
+                if peak.is_finite() && peak > 0.0 {
+                    let norm = [cooked[0] / peak, cooked[1] / peak, cooked[2] / peak];
+                    [
+                        (default_rgb[0] * (0.75 + 0.25 * norm[0])).clamp(0.42, 0.64),
+                        (default_rgb[1] * (0.75 + 0.25 * norm[1])).clamp(0.56, 0.80),
+                        (default_rgb[2] * (0.75 + 0.25 * norm[2])).clamp(0.76, 0.96),
+                    ]
+                } else {
+                    default_rgb
+                }
+            }
+            None => default_rgb,
+        };
         let color = [rgb[0], rgb[1], rgb[2], alpha];
         push_ambient_quad(
             out,
@@ -2389,7 +2430,7 @@ fn emit_blowing_snow_emitter(
     let gusts = cascade_particle_count(profile, 6, 3, 12, period);
     let count = gusts.min(max_quads);
     let t_base = f64::from(elapsed) / period;
-    let base_alpha = cascade_alpha(profile, 0.24, 0.45);
+    let base_alpha = cascade_alpha(profile, 0.12, 0.20);
 
     for i in 0..count {
         let salt = (i as u32).wrapping_mul(67);
@@ -2418,17 +2459,37 @@ fn emit_blowing_snow_emitter(
         if alpha <= 0.004 {
             continue;
         }
+        // Tightened spindrift quad size budget (32..88 uu; **UNVERIFIED** host calibration).
         let half_size = cascade_half_size(
             profile,
-            (48.0 + 58.0 * u) * pow_f64(scale, 0.55),
-            18.0,
-            150.0,
+            ((32.0 + 44.0 * u) * pow_f64(scale, 0.55)).clamp(32.0, 88.0),
+            32.0,
+            88.0,
             scale,
-            0.65 + 0.60 * u,
+            0.65 + 0.45 * u,
         );
         let roll = ((hash_unit(p_seed, 68) - 0.5) * 0.28) as f32;
-        let rgb = cascade_color_rgb(profile, [0.82, 0.90, 0.98], false, 1.05);
-        let color = [rgb[0], rgb[1], rgb[2], alpha];
+        // Arctic twilight spindrift linear RGB [0.26, 0.42, 0.70] (**UNVERIFIED** host calibration);
+        // cooked Cascade hue modulates inside the twilight envelope so unlit white StartColor never
+        // washes out Glacial_P's snow ground.
+        let default_rgb = [0.26_f32, 0.42, 0.70];
+        let rgb = match profile.and_then(|p| p.color_rgb) {
+            Some(cooked) => {
+                let peak = cooked[0].max(cooked[1]).max(cooked[2]);
+                if peak.is_finite() && peak > 0.0 {
+                    let norm = [cooked[0] / peak, cooked[1] / peak, cooked[2] / peak];
+                    [
+                        (default_rgb[0] * (0.75 + 0.25 * norm[0])).clamp(0.18, 0.34),
+                        (default_rgb[1] * (0.75 + 0.25 * norm[1])).clamp(0.30, 0.50),
+                        (default_rgb[2] * (0.75 + 0.25 * norm[2])).clamp(0.54, 0.74),
+                    ]
+                } else {
+                    default_rgb
+                }
+            }
+            None => default_rgb,
+        };
+        let color = [rgb[0], rgb[1], rgb[2], alpha.clamp(0.0, 0.20)];
         push_ambient_quad(
             out,
             pos,
@@ -2639,7 +2700,12 @@ fn emit_drip_emitter(
     let count = drops.min(max_quads);
     let t_base = f64::from(elapsed) / period;
     let gravity = 320.0_f64;
-    let base_alpha = cascade_alpha(profile, 0.72, 0.95);
+    // Keep oil/water drips translucent rather than opaque dark blobs (**UNVERIFIED** host calibration).
+    let base_alpha = if is_oil {
+        cascade_alpha(profile, 0.48, 0.65)
+    } else {
+        cascade_alpha(profile, 0.62, 0.82)
+    };
 
     for i in 0..count {
         let salt = (i as u32).wrapping_mul(97);
@@ -2676,12 +2742,17 @@ fn emit_drip_emitter(
             0.85 + 0.30 * hash_unit(p_seed, 95),
         );
         let default_rgb = if is_oil {
-            [0.14, 0.11, 0.08]
+            [0.18, 0.15, 0.12]
         } else {
             [0.72, 0.88, 0.98]
         };
-        let rgb = cascade_color_rgb(profile, default_rgb, false, 1.05);
-        let color = [rgb[0], rgb[1], rgb[2], alpha];
+        let rgb = cascade_color_rgb(profile, default_rgb, false, 0.96);
+        let color = [
+            rgb[0].max(0.10),
+            rgb[1].max(0.10),
+            rgb[2].max(0.10),
+            alpha,
+        ];
         push_ambient_quad(
             out,
             pos,
@@ -3091,7 +3162,9 @@ mod tests {
                 AmbientQuadShape::SnowGust => {
                     assert!(
                         d > f64::from(SNOW_GUST_MIN_DIST) && d < f64::from(SNOW_GUST_MAX_DIST),
-                        "camera snow gust at {d} escaped 220..1400 uu shell"
+                        "camera snow gust at {d} escaped {}..{} uu shell",
+                        SNOW_GUST_MIN_DIST,
+                        SNOW_GUST_MAX_DIST,
                     );
                 }
                 other => panic!("unexpected camera snow shape {other:?}"),
@@ -3610,6 +3683,198 @@ mod tests {
             base_flame.half_size,
             cooked_flame.half_size
         );
+    }
+
+    #[test]
+    fn arctic_twilight_spindrift_and_snowfall_respect_calibrated_color_alpha_size_and_non_black_guards() {
+        assert_eq!(SNOW_GUST_MAX_COUNT, 28);
+        assert_eq!(SNOW_GUST_MIN_DIST, 340.0);
+
+        // 1. Camera-only snow weather at full intensity: verify twilight spindrift RGB/alpha/size
+        //    and crisp sub-1.0 linear falling snowflakes.
+        let mut cam_snow = AmbientVfxState::empty().with_snowfall_intensity(1.0);
+        cam_snow.step(0.60);
+        let (alpha, add) = cam_snow.collect_quads([0.0, 0.0, 65.0]);
+        assert!(add.is_empty());
+
+        let mut flake_n = 0usize;
+        let mut gust_n = 0usize;
+        for q in &alpha {
+            let d = sqrt_f64(q.dist_sq);
+            match q.shape {
+                AmbientQuadShape::Snowflake => {
+                    flake_n += 1;
+                    assert!(
+                        (2.2..=5.5).contains(&q.half_size),
+                        "camera snowflake half_size {} outside 2.2..=5.5 uu",
+                        q.half_size
+                    );
+                    assert!(
+                        q.color[0] < 1.0 && q.color[1] < 1.0 && q.color[2] < 1.0,
+                        "camera snowflake linear RGB {:?} must stay strictly sub-1.0",
+                        q.color
+                    );
+                    assert!(
+                        q.color[2] > q.color[1] && q.color[1] > q.color[0],
+                        "camera snowflake RGB {:?} should preserve cool arctic tint",
+                        q.color
+                    );
+                }
+                AmbientQuadShape::SnowGust => {
+                    gust_n += 1;
+                    assert!(
+                        d > 340.0 && d < f64::from(SNOW_GUST_MAX_DIST),
+                        "camera snow gust at {d} uu violated 340..1400 uu clearance"
+                    );
+                    assert!(
+                        (42.0..=95.0).contains(&q.half_size),
+                        "camera snow gust half_size {} outside 42..=95 uu",
+                        q.half_size
+                    );
+                    assert!(
+                        q.color[3] > 0.0 && q.color[3] <= 0.13 + 1e-5,
+                        "camera snow gust alpha {} exceeded 0.13 cap",
+                        q.color[3]
+                    );
+                    assert!(
+                        (0.20..=0.28).contains(&q.color[0])
+                            && (0.36..=0.44).contains(&q.color[1])
+                            && (0.64..=0.72).contains(&q.color[2]),
+                        "camera snow gust RGB {:?} drifted outside arctic twilight [0.24, 0.40, 0.68] band",
+                        q.color
+                    );
+                }
+                other => panic!("unexpected shape in camera snow weather: {other:?}"),
+            }
+        }
+        assert!(flake_n > 0, "expected camera snowflakes");
+        assert!(gust_n > 0 && gust_n <= SNOW_GUST_MAX_COUNT, "unexpected camera gust count {gust_n}");
+
+        // 2. Placed BlowingSnow, ChimneySmoke, and oil Drip emitters under extreme bright/dark
+        //    cooked Cascade profiles must stay within twilight spindrift caps and never emit
+        //    pitch-black or opaque-black quads.
+        let emitters = vec![
+            synthetic_emitter(
+                "Emitter_BlowSnow",
+                "SynthSnow.Part_World_Blowing_Snow_LightBlue",
+                [420.0, 0.0, 20.0],
+                AmbientEmitterKind::BlowingSnow,
+            ),
+            synthetic_emitter(
+                "Emitter_Smoke",
+                "SynthSnow.Part_SmokeStack",
+                [380.0, 40.0, 30.0],
+                AmbientEmitterKind::ChimneySmoke,
+            ),
+            synthetic_emitter(
+                "Emitter_OilDrip",
+                "SynthSnow.Part_OilDripContinuous",
+                [260.0, -20.0, 120.0],
+                AmbientEmitterKind::Drip,
+            ),
+        ];
+        let mut placed = AmbientVfxState::from_emitters(emitters, false)
+            .with_cascade_profile(
+                "SynthSnow.Part_World_Blowing_Snow_LightBlue",
+                CookedCascadeProfile {
+                    color_rgb: Some([4.0, 4.0, 4.0]),
+                    alpha: Some(1.0),
+                    size_uu: Some(240.0),
+                    lifetime_sec: Some(4.0),
+                    spawn_rate: Some(10.0),
+                },
+            )
+            .with_cascade_profile(
+                "SynthSnow.Part_SmokeStack",
+                CookedCascadeProfile {
+                    color_rgb: Some([0.05, 0.05, 0.05]),
+                    alpha: Some(1.0),
+                    size_uu: Some(40.0),
+                    lifetime_sec: Some(5.0),
+                    spawn_rate: Some(8.0),
+                },
+            )
+            .with_cascade_profile(
+                "SynthSnow.Part_OilDripContinuous",
+                CookedCascadeProfile {
+                    color_rgb: Some([0.05, 0.05, 0.05]),
+                    alpha: Some(1.0),
+                    size_uu: Some(6.0),
+                    lifetime_sec: Some(2.0),
+                    spawn_rate: Some(6.0),
+                },
+            );
+        placed.step(0.45);
+        let (p_alpha, _) = placed.collect_quads([0.0, 0.0, 60.0]);
+        assert!(p_alpha.iter().any(|q| q.shape == AmbientQuadShape::SnowGust));
+        assert!(p_alpha.iter().any(|q| q.shape == AmbientQuadShape::SmokeWisp));
+        assert!(p_alpha.iter().any(|q| q.shape == AmbientQuadShape::Drip));
+
+        for q in &p_alpha {
+            let peak = q.color[0].max(q.color[1]).max(q.color[2]);
+            assert!(
+                peak >= 0.10,
+                "alpha ambient quad {:?} has near-black color {:?}",
+                q.shape,
+                q.color
+            );
+            if q.shape == AmbientQuadShape::SnowGust {
+                assert!(
+                    (32.0..=88.0).contains(&q.half_size),
+                    "placed BlowingSnow half_size {} outside 32..=88 uu",
+                    q.half_size
+                );
+                assert!(
+                    q.color[3] <= 0.20 + 1e-5,
+                    "placed BlowingSnow alpha {} exceeded 0.20 cap",
+                    q.color[3]
+                );
+                assert!(
+                    q.color[0] <= 0.35 && q.color[1] <= 0.51 && q.color[2] <= 0.75,
+                    "placed BlowingSnow RGB {:?} exceeded arctic twilight ceiling",
+                    q.color
+                );
+            }
+        }
+
+        // 3. push_ambient_quad rejects pitch-black and negative-channel quads directly.
+        let mut sink = Vec::new();
+        let cam = [0.0, 0.0, 60.0];
+        push_ambient_quad(
+            &mut sink,
+            [200.0, 0.0, 60.0],
+            12.0,
+            0.0,
+            [0.0, 0.0, 0.0, 0.9],
+            AmbientQuadShape::SmokeWisp,
+            AmbientBlend::Alpha,
+            0.0,
+            cam,
+        );
+        push_ambient_quad(
+            &mut sink,
+            [200.0, 0.0, 60.0],
+            12.0,
+            0.0,
+            [-0.1, 0.5, 0.5, 0.5],
+            AmbientQuadShape::SmokeWisp,
+            AmbientBlend::Alpha,
+            0.0,
+            cam,
+        );
+        push_ambient_quad(
+            &mut sink,
+            [200.0, 0.0, 60.0],
+            12.0,
+            0.0,
+            [0.02, 0.02, 0.02, 0.8],
+            AmbientQuadShape::Drip,
+            AmbientBlend::Alpha,
+            0.0,
+            cam,
+        );
+        assert!(sink.is_empty(), "pitch-black / negative quads must be rejected");
+        assert_eq!(classify_emitter_template("FX_ENV_Snow.Particles.Part_Snow_Debris"), None);
     }
 
     #[test]
