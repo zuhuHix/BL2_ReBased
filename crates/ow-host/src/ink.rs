@@ -1,31 +1,29 @@
-//! Owner: lane VP3-BL2-NORMAL-INK. True Borderlands 2 screen-space Normal + Depth + Detail comic ink outline
-//! pass and reusable WGSL helpers shared by [`crate::postprocess::PostProcessPass`] (HDR resolve) and standalone
-//! ink pipelines.
+//! Owner: lane L7-1 (originally VP3-BL2-NORMAL-INK). Borderlands 2 screen-space one-sided relative-depth
+//! comic ink outline pass (`FEdgeDetectionPostProcessBlendPixelShader`) and reusable WGSL helpers shared
+//! by [`crate::postprocess::PostProcessPass`] (HDR resolve) and standalone ink pipelines.
 //!
 //! AI-assisted (Antigravity / Gemini 4 Neon). Decision:
 //! `docs/decisions/2026-12/2026-12-09-10-bl2-normal-depth-ink-and-viewmodel-specular.md`.
 //!
-//! **Status: UNVERIFIED (AGENTS.md rule 7).** Every view-space normal reconstruction formula, depth Laplacian
-//! threshold, grazing-angle compensation curve, distance fade, and charcoal ink colour in this module is a
-//! clean-room host approximation and has not been verified against the running game's post-process material.
+//! **Status: UNVERIFIED (AGENTS.md rule 7)** for live visual calibration against `Borderlands2.exe`.
+//! Filter coefficients, texel stride, sky depth cutoff, and multiplicative darkening threshold reflect
+//! mathematical equations recovered from the compiled post-process shader rather than live frame captures.
 //!
-//! # Method
-//! 1. **Sky bypass.** Pixels on the reverse-Z infinite sky/horizon (`d_c <= 1e-6`) return the scene colour
-//!    unchanged with zero outline halos on sky, clouds, or distant mountains.
-//! 2. **Best-neighbor planar view-space normal reconstruction.** Linear depth `z = near / d` and projection
-//!    half-axes `(inv_fx, inv_fy)` recovered from the frame's `view_proj` reconstruct view-space positions. For each
-//!    axis (`(-1,0)/(+1,0)` and `(0,-1)/(0,+1)`), the coplanar neighbor with the smaller 2nd-order depth error is
-//!    selected (with 1st-order linear-depth fallback near sky boundaries), so reconstructed normals never bleed
-//!    across silhouette discontinuities while resolving continuous 90-degree architectural corners cleanly.
-//! 3. **Three combined edge detectors:**
-//!    - **Silhouette depth edge:** reverse-Z depth Laplacian (`|(d_a + d_b) - 2 d_c| / d_c`, strictly zero on any flat
-//!      plane in perspective projection) with grazing-angle compensation (`|n.z|`) on non-sky interiors to prevent
-//!      road/floor moiré.
-//!    - **Normal-angle crease edge:** `1.0 - dot(n_center, n_neighbor)` across the 4-neighborhood reconstructed
-//!      normals, catching 90° architectural corners, pillar bevels, doorways, roofs, and crates with distance-adaptive
-//!      stroke weight (crisp 1 px at mid-range, slightly bolder up close).
-//!    - **Fine surface ink detail:** close-range HDR-clamped perceptual luminance Sobel (`sqrt(luma)`) with
-//!      sky-neighbor clamping, smoothly suppressed past `~1800 uu` so near texture detail pops without distant noise.
+//! # Method (8-tap one-sided relative-depth 3x3 Sobel)
+//! 1. **Sky bypass.** Pixels on the reverse-Z infinite sky (`d_c <= 1e-6`) or linear depth
+//!    `z_c >= 65000.0 uu` return `0.0` with zero outline halos on sky, clouds, or distant mountains.
+//! 2. **8-tap `±2` texel neighborhood.** Linear depths `z_i = min(near / d_i, 65536.0)` are sampled at
+//!    offsets `(-2,-2)..(+2,+2)` (`TexelOffset = 2`) with no view-normal reconstruction or scene-color
+//!    Sobel reads.
+//! 3. **One-sided relative depth ratio.** For each neighbor `i`,
+//!    `rel_i = max(z_i, z_c) / max(z_c, 1e-4) - 1.0`. Because closer neighbors clamp to `rel_i = 0`,
+//!    ink draws exclusively on the closer/foreground side of silhouettes with zero background or sky halos.
+//! 4. **Anisotropic 3x3 Sobel + smoothstep.** Horizontal gradient `gx` uses `HFilterAxisCoeff = 2.0`,
+//!    `HFilterDiagCoeff = 5.0`; vertical gradient `gy` uses `VFilterAxisCoeff = 1.2`,
+//!    `VFilterDiagCoeff = 1.2` (suppressing sloped floor gradients); `g = sqrt(gx * gx + gy * gy)` and
+//!    `edge = smoothstep(0.1, 1.0, g)`.
+//! 5. **Thresholded multiplicative darkening.** When `1.0 - edge <= 244.0 / 255.0`, the pixel darkens via
+//!    `scene.rgb *= (1.0 - edge)`; weaker gradients remain untouched, eliminating floor banding naturally.
 
 use ow_core::num::{sqrt_f64, tan_f64};
 
@@ -34,21 +32,37 @@ use crate::frame::Mat4;
 
 /// Bytes of the standalone GPU `InkParams` uniform buffer (8 scalars = 32 bytes, 16-byte aligned).
 pub const INK_PARAMS_BYTES: u64 = 32;
-/// Default overall comic ink outline strength applied over world geometry (`UNVERIFIED` host stylized post-process).
+/// Default overall comic ink outline strength applied over world geometry (`UNVERIFIED` live calibration).
 pub const DEFAULT_WORLD_INK_STRENGTH: f32 = 1.0;
-/// Default weight multiplier for reconstructed view-space normal crease detection (`UNVERIFIED`).
+/// Retained for uniform/API backwards compatibility with callers of [`InkParams`] (`UNVERIFIED`).
 pub const DEFAULT_NORMAL_INK_WEIGHT: f32 = 1.0;
-/// Default weight multiplier for close-range perceptual luminance Sobel detail ink (`UNVERIFIED`).
+/// Retained for uniform/API backwards compatibility with callers of [`InkParams`] (`UNVERIFIED`).
 pub const DEFAULT_DETAIL_INK_WEIGHT: f32 = 0.24;
-/// Linear RGB warm-slate charcoal ink colour blended into outlined pixels (`UNVERIFIED`).
+/// Legacy linear RGB charcoal constant retained for public API compatibility (`UNVERIFIED`).
 pub const INK_CHARCOAL_RGB: [f32; 3] = [0.025, 0.025, 0.032];
+/// BL2 `FEdgeDetectionPostProcessBlendPixelShader` neighbor tap stride in texels (`TexelOffset = 2`).
+pub const WILLOW_INK_TEXEL_OFFSET: i32 = 2;
+/// Horizontal Sobel axis tap weight (`HFilterAxisCoeff = 2.0`).
+pub const WILLOW_INK_H_AXIS_COEFF: f32 = 2.0;
+/// Horizontal Sobel diagonal tap weight (`HFilterDiagCoeff = 5.0`).
+pub const WILLOW_INK_H_DIAG_COEFF: f32 = 5.0;
+/// Vertical Sobel axis tap weight (`VFilterAxisCoeff = 1.2`).
+pub const WILLOW_INK_V_AXIS_COEFF: f32 = 1.2;
+/// Vertical Sobel diagonal tap weight (`VFilterDiagCoeff = 1.2`).
+pub const WILLOW_INK_V_DIAG_COEFF: f32 = 1.2;
+/// Linear depth ceiling (uu) at or above which ink is suppressed as sky (`z_c >= 65000.0`).
+pub const WILLOW_INK_SKY_DEPTH_UU: f32 = 65_000.0;
+/// Maximum multiplicative factor (`1.0 - edge <= 244 / 255`) that applies ink darkening; pixels above
+/// this threshold remain untouched, eliminating gentle sloped-floor banding (`UNVERIFIED` live calibration).
+pub const WILLOW_INK_DARKEN_CUTOFF: f32 = 244.0 / 255.0;
 
 /// Reusable WGSL comic ink helper functions shared verbatim between standalone ink passes and
 /// [`crate::postprocess::PostProcessPass`]'s unified HDR resolve shader.
 ///
-/// Expects `scene_color: texture_2d<f32>` and `scene_depth: texture_depth_2d` in the enclosing WGSL module.
+/// Expects `scene_depth: texture_depth_2d` in the enclosing WGSL module (no `scene_color` reads are
+/// needed by the 8-tap relative-depth edge detector).
 ///
-/// **Status: UNVERIFIED** clean-room host approximation.
+/// **Status: UNVERIFIED** live visual calibration.
 pub const BL2_INK_HELPERS_WGSL: &str = r#"
 fn ink_clamp_coord(c: vec2<i32>, max_c: vec2<i32>) -> vec2<i32> {
     return clamp(c, vec2<i32>(0, 0), max_c);
@@ -58,175 +72,19 @@ fn ink_load_depth(c: vec2<i32>, max_c: vec2<i32>) -> f32 {
     return textureLoad(scene_depth, ink_clamp_coord(c, max_c), 0);
 }
 
-fn ink_load_luma(c: vec2<i32>, max_c: vec2<i32>) -> f32 {
-    let rgb = max(textureLoad(scene_color, ink_clamp_coord(c, max_c), 0).rgb, vec3<f32>(0.0));
-    let lin = clamp(dot(rgb, vec3<f32>(0.299, 0.587, 0.114)), 0.0, 2.0);
-    return sqrt(lin);
+// Converts reverse-Z infinite-far depth (`d = near / z`, `0.0` at sky) into linear view depth in uu,
+// clamping sky and beyond-horizon samples to `65536.0` (above the `65000.0` sky suppression ceiling).
+fn ink_linear_depth(d: f32, near_plane: f32) -> f32 {
+    if (!(d > 1e-6)) {
+        return 65536.0;
+    }
+    return min(near_plane / d, 65536.0);
 }
 
-// Reconstructs a left-handed view-space position (x right, y up, z forward > 0) from integer pixel coord + reverse-Z depth.
-fn ink_view_pos(
-    c: vec2<i32>,
-    d: f32,
-    width: f32,
-    height: f32,
-    near_plane: f32,
-    inv_fx: f32,
-    inv_fy: f32,
-) -> vec3<f32> {
-    let z = near_plane / max(d, 1e-7);
-    let inv_w = 1.0 / max(width, 1.0);
-    let inv_h = 1.0 / max(height, 1.0);
-    let ndc_x = (f32(c.x) + 0.5) * inv_w * 2.0 - 1.0;
-    let ndc_y = 1.0 - (f32(c.y) + 0.5) * inv_h * 2.0;
-    return vec3<f32>(ndc_x * inv_fx * z, ndc_y * inv_fy * z, z);
-}
-
-// Best-neighbor planar view-space normal reconstruction from pre-loaded reverse-Z depth stencil values:
-// on any flat plane in perspective projection, reverse-Z depth `d = near / z` is strictly affine, so the
-// 2nd difference `|(d_r - d_c) - (d_rr - d_r)|` vanishes on the coplanar side while spiking across both
-// silhouette discontinuities AND continuous 90-degree corners (1st-order linear-depth fallback near sky
-// boundaries; UNVERIFIED).
-fn ink_reconstruct_normal_from_depths(
-    c: vec2<i32>,
-    d_c: f32,
-    d_l: f32,
-    d_r: f32,
-    d_ll: f32,
-    d_rr: f32,
-    d_t: f32,
-    d_b: f32,
-    d_tt: f32,
-    d_bb: f32,
-    width: f32,
-    height: f32,
-    near_plane: f32,
-    inv_fx: f32,
-    inv_fy: f32,
-) -> vec3<f32> {
-    if (!(d_c > 1e-6)) {
-        return vec3<f32>(0.0, 0.0, -1.0);
-    }
-
-    let p_c = ink_view_pos(c, d_c, width, height, near_plane, inv_fx, inv_fy);
-    let z_c = p_c.z;
-
-    let valid_l = d_l > 1e-6;
-    let valid_r = d_r > 1e-6;
-    var dx = vec3<f32>(1.0, 0.0, 0.0);
-    var has_x = false;
-    if (valid_l && valid_r) {
-        var pick_r = false;
-        if (d_ll > 1e-6 && d_rr > 1e-6) {
-            let err_l = abs((d_c - d_l) - (d_l - d_ll));
-            let err_r = abs((d_r - d_c) - (d_rr - d_r));
-            pick_r = err_r < err_l;
-        } else {
-            let z_l = near_plane / d_l;
-            let z_r = near_plane / d_r;
-            pick_r = abs(z_r - z_c) < abs(z_c - z_l);
-        }
-        if (pick_r) {
-            dx = ink_view_pos(c + vec2<i32>(1, 0), d_r, width, height, near_plane, inv_fx, inv_fy) - p_c;
-        } else {
-            dx = p_c - ink_view_pos(c + vec2<i32>(-1, 0), d_l, width, height, near_plane, inv_fx, inv_fy);
-        }
-        has_x = true;
-    } else if (valid_r) {
-        dx = ink_view_pos(c + vec2<i32>(1, 0), d_r, width, height, near_plane, inv_fx, inv_fy) - p_c;
-        has_x = true;
-    } else if (valid_l) {
-        dx = p_c - ink_view_pos(c + vec2<i32>(-1, 0), d_l, width, height, near_plane, inv_fx, inv_fy);
-        has_x = true;
-    }
-
-    let valid_t = d_t > 1e-6;
-    let valid_b = d_b > 1e-6;
-    var dy = vec3<f32>(0.0, -1.0, 0.0);
-    var has_y = false;
-    if (valid_t && valid_b) {
-        var pick_b = false;
-        if (d_tt > 1e-6 && d_bb > 1e-6) {
-            let err_t = abs((d_c - d_t) - (d_t - d_tt));
-            let err_b = abs((d_b - d_c) - (d_bb - d_b));
-            pick_b = err_b < err_t;
-        } else {
-            let z_t = near_plane / d_t;
-            let z_b = near_plane / d_b;
-            pick_b = abs(z_b - z_c) < abs(z_c - z_t);
-        }
-        if (pick_b) {
-            dy = ink_view_pos(c + vec2<i32>(0, 1), d_b, width, height, near_plane, inv_fx, inv_fy) - p_c;
-        } else {
-            dy = p_c - ink_view_pos(c + vec2<i32>(0, -1), d_t, width, height, near_plane, inv_fx, inv_fy);
-        }
-        has_y = true;
-    } else if (valid_b) {
-        dy = ink_view_pos(c + vec2<i32>(0, 1), d_b, width, height, near_plane, inv_fx, inv_fy) - p_c;
-        has_y = true;
-    } else if (valid_t) {
-        dy = p_c - ink_view_pos(c + vec2<i32>(0, -1), d_t, width, height, near_plane, inv_fx, inv_fy);
-        has_y = true;
-    }
-
-    if (!has_x || !has_y) {
-        return vec3<f32>(0.0, 0.0, -1.0);
-    }
-    let raw_n = cross(dx, dy);
-    let n_len = length(raw_n);
-    if (n_len <= 1e-7) {
-        return vec3<f32>(0.0, 0.0, -1.0);
-    }
-    return raw_n / n_len;
-}
-
-// Standalone single-pixel view-space normal reconstruction helper wrapping `ink_reconstruct_normal_from_depths`.
-fn ink_reconstruct_normal(
-    c: vec2<i32>,
-    max_c: vec2<i32>,
-    d_c: f32,
-    width: f32,
-    height: f32,
-    near_plane: f32,
-    inv_fx: f32,
-    inv_fy: f32,
-) -> vec3<f32> {
-    if (!(d_c > 1e-6)) {
-        return vec3<f32>(0.0, 0.0, -1.0);
-    }
-    let d_l = ink_load_depth(c + vec2<i32>(-1,  0), max_c);
-    let d_r = ink_load_depth(c + vec2<i32>( 1,  0), max_c);
-    let d_t = ink_load_depth(c + vec2<i32>( 0, -1), max_c);
-    let d_b = ink_load_depth(c + vec2<i32>( 0,  1), max_c);
-    var d_ll = 0.0;
-    var d_rr = 0.0;
-    if (d_l > 1e-6 && d_r > 1e-6) {
-        d_ll = ink_load_depth(c + vec2<i32>(-2, 0), max_c);
-        d_rr = ink_load_depth(c + vec2<i32>( 2, 0), max_c);
-    }
-    var d_tt = 0.0;
-    var d_bb = 0.0;
-    if (d_t > 1e-6 && d_b > 1e-6) {
-        d_tt = ink_load_depth(c + vec2<i32>(0, -2), max_c);
-        d_bb = ink_load_depth(c + vec2<i32>(0,  2), max_c);
-    }
-    return ink_reconstruct_normal_from_depths(
-        c, d_c, d_l, d_r, d_ll, d_rr, d_t, d_b, d_tt, d_bb,
-        width, height, near_plane, inv_fx, inv_fy,
-    );
-}
-
-fn ink_normal_crease(n_c: vec3<f32>, n_nb: vec3<f32>, d_nb: f32) -> f32 {
-    if (!(d_nb > 1e-6)) {
-        return 0.0;
-    }
-    return max(1.0 - dot(n_c, n_nb), 0.0);
-}
-
-// Clean-room BL2 normal + reverse-Z depth Laplacian + close-range luminance Sobel comic ink pass (UNVERIFIED).
-// Shares a single pre-loaded local depth stencil across the 3x3 Laplacian and all 5 normal reconstructions so
-// overlapping coordinates ((0,0), (±1,0), (0,±1), (±2,0), (0,±2), (±1,±1)) are loaded at most once (max 24
-// depth loads vs 48 previously, with identical mathematical normal reconstruction).
+// BL2 FEdgeDetectionPostProcessBlendPixelShader: 8-tap one-sided relative-depth 3x3 Sobel at ±2 texels
+// (`HFilterAxisCoeff = 2.0`, `HFilterDiagCoeff = 5.0`, `VFilterAxisCoeff = 1.2`, `VFilterDiagCoeff = 1.2`).
+// Unused parameters (`width`, `height`, `inv_fx`, `inv_fy`, `normal_weight`, `detail_weight`) are
+// preserved for signature compatibility with resolve and standalone callers (UNVERIFIED live).
 fn compute_bl2_ink_alpha(
     c: vec2<i32>,
     max_c: vec2<i32>,
@@ -240,225 +98,114 @@ fn compute_bl2_ink_alpha(
     normal_weight: f32,
     detail_weight: f32,
 ) -> f32 {
+    let _unused = width + height + inv_fx + inv_fy + normal_weight + detail_weight;
     if (!(d_c > 1e-6) || strength <= 1e-4) {
         return 0.0;
     }
 
-    let z_c = min(near_plane / d_c, 12000.0);
-    let depth_fade = 1.0 - smoothstep(2400.0, 5600.0, z_c);
-    if (depth_fade <= 1e-4) {
+    let z_c = ink_linear_depth(d_c, near_plane);
+    if (z_c >= 65000.0) {
         return 0.0;
     }
 
-    // Shared 3x3 depth ring (8 loads, reused by Laplacian, center normal, and all 4 cardinal neighbor normals).
-    let d_tl = ink_load_depth(c + vec2<i32>(-1, -1), max_c);
-    let d_t  = ink_load_depth(c + vec2<i32>( 0, -1), max_c);
-    let d_tr = ink_load_depth(c + vec2<i32>( 1, -1), max_c);
-    let d_l  = ink_load_depth(c + vec2<i32>(-1,  0), max_c);
-    let d_r  = ink_load_depth(c + vec2<i32>( 1,  0), max_c);
-    let d_bl = ink_load_depth(c + vec2<i32>(-1,  1), max_c);
-    let d_b  = ink_load_depth(c + vec2<i32>( 0,  1), max_c);
-    let d_br = ink_load_depth(c + vec2<i32>( 1,  1), max_c);
+    // 8 neighbors at TexelOffset = 2 (`(-2,-2)..(+2,+2)`).
+    let z_tl = ink_linear_depth(ink_load_depth(c + vec2<i32>(-2, -2), max_c), near_plane);
+    let z_t  = ink_linear_depth(ink_load_depth(c + vec2<i32>( 0, -2), max_c), near_plane);
+    let z_tr = ink_linear_depth(ink_load_depth(c + vec2<i32>( 2, -2), max_c), near_plane);
+    let z_l  = ink_linear_depth(ink_load_depth(c + vec2<i32>(-2,  0), max_c), near_plane);
+    let z_r  = ink_linear_depth(ink_load_depth(c + vec2<i32>( 2,  0), max_c), near_plane);
+    let z_bl = ink_linear_depth(ink_load_depth(c + vec2<i32>(-2,  2), max_c), near_plane);
+    let z_b  = ink_linear_depth(ink_load_depth(c + vec2<i32>( 0,  2), max_c), near_plane);
+    let z_br = ink_linear_depth(ink_load_depth(c + vec2<i32>( 2,  2), max_c), near_plane);
 
-    let valid_l = d_l > 1e-6;
-    let valid_r = d_r > 1e-6;
-    let valid_t = d_t > 1e-6;
-    let valid_b = d_b > 1e-6;
+    // One-sided relative depth ratio: closer neighbors clamp to 0 so ink only strokes foreground sides.
+    let inv_zc = 1.0 / max(z_c, 1e-4);
+    let rel_tl = max(z_tl, z_c) * inv_zc - 1.0;
+    let rel_t  = max(z_t,  z_c) * inv_zc - 1.0;
+    let rel_tr = max(z_tr, z_c) * inv_zc - 1.0;
+    let rel_l  = max(z_l,  z_c) * inv_zc - 1.0;
+    let rel_r  = max(z_r,  z_c) * inv_zc - 1.0;
+    let rel_bl = max(z_bl, z_c) * inv_zc - 1.0;
+    let rel_b  = max(z_b,  z_c) * inv_zc - 1.0;
+    let rel_br = max(z_br, z_c) * inv_zc - 1.0;
 
-    let normal_fade = 1.0 - smoothstep(1600.0, 3800.0, z_c);
-    let normal_active = normal_fade > 1e-4 && normal_weight > 1e-4;
-
-    // Shared 2nd-ring cardinal depths (up to 4 loads, reused by n_c and n_l / n_r / n_t / n_b).
-    var d_ll = 0.0;
-    if ((valid_l && valid_r) || (normal_active && valid_l)) {
-        d_ll = ink_load_depth(c + vec2<i32>(-2, 0), max_c);
-    }
-    var d_rr = 0.0;
-    if ((valid_l && valid_r) || (normal_active && valid_r)) {
-        d_rr = ink_load_depth(c + vec2<i32>( 2, 0), max_c);
-    }
-    var d_tt = 0.0;
-    if ((valid_t && valid_b) || (normal_active && valid_t)) {
-        d_tt = ink_load_depth(c + vec2<i32>( 0, -2), max_c);
-    }
-    var d_bb = 0.0;
-    if ((valid_t && valid_b) || (normal_active && valid_b)) {
-        d_bb = ink_load_depth(c + vec2<i32>( 0,  2), max_c);
-    }
-
-    let n_c = ink_reconstruct_normal_from_depths(
-        c, d_c, d_l, d_r, d_ll, d_rr, d_t, d_b, d_tt, d_bb,
-        width, height, near_plane, inv_fx, inv_fy,
-    );
-
-    // Detector 1: Reverse-Z depth Laplacian silhouette edge with grazing-angle compensation.
-    // Reverse-Z depth (near / z) is strictly affine on flat planes, so its 2nd derivative vanishes on flat roads/walls.
-    let lap_h = abs((d_l + d_r) - 2.0 * d_c);
-    let lap_v = abs((d_t + d_b) - 2.0 * d_c);
-    let lap_d1 = abs((d_tl + d_br) - 2.0 * d_c);
-    let lap_d2 = abs((d_tr + d_bl) - 2.0 * d_c);
-    let norm_lap = max(max(lap_h, lap_v), 0.7 * max(lap_d1, lap_d2)) / d_c;
-    let has_sky_nb = (!valid_l) || (!valid_r) || (!valid_t) || (!valid_b);
-    let ndotv = abs(n_c.z);
-    let grazing_scale = select(mix(0.45, 1.0, smoothstep(0.08, 0.40, ndotv)), 1.0, has_sky_nb);
-    let depth_edge = smoothstep(0.065, 0.22, norm_lap * grazing_scale);
-    let depth_contrib = depth_edge * depth_fade;
-    let max_alpha = mix(0.72, 0.38, smoothstep(800.0, 3200.0, z_c));
-
-    // Early out when the depth silhouette alone already saturates the final ink alpha.
-    if (depth_contrib * strength >= max_alpha) {
-        return max_alpha;
-    }
-
-    // Detector 2: 4-neighborhood reconstructed view-space normal crease edge (90 deg corners, bevels, doors, crates).
-    // Reuses all already-loaded 3x3 + 2nd-ring depths and loads only the 3 unique outer taps per active cardinal.
-    var normal_edge = 0.0;
-    if (normal_active) {
-        var nd_r = 0.0;
-        if (valid_r) {
-            var d_rrr = 0.0;
-            if (d_rr > 1e-6) {
-                d_rrr = ink_load_depth(c + vec2<i32>(3, 0), max_c);
-            }
-            var d_tr_t = 0.0;
-            var d_br_b = 0.0;
-            if (d_tr > 1e-6 && d_br > 1e-6) {
-                d_tr_t = ink_load_depth(c + vec2<i32>(1, -2), max_c);
-                d_br_b = ink_load_depth(c + vec2<i32>(1,  2), max_c);
-            }
-            let n_r = ink_reconstruct_normal_from_depths(
-                c + vec2<i32>(1, 0), d_r, d_c, d_rr, d_l, d_rrr, d_tr, d_br, d_tr_t, d_br_b,
-                width, height, near_plane, inv_fx, inv_fy,
-            );
-            nd_r = ink_normal_crease(n_c, n_r, d_r);
-        }
-
-        var nd_b = 0.0;
-        if (valid_b) {
-            var d_bl_l = 0.0;
-            var d_br_r = 0.0;
-            if (d_bl > 1e-6 && d_br > 1e-6) {
-                d_bl_l = ink_load_depth(c + vec2<i32>(-2, 1), max_c);
-                d_br_r = ink_load_depth(c + vec2<i32>( 2, 1), max_c);
-            }
-            var d_bbb = 0.0;
-            if (d_bb > 1e-6) {
-                d_bbb = ink_load_depth(c + vec2<i32>(0, 3), max_c);
-            }
-            let n_b = ink_reconstruct_normal_from_depths(
-                c + vec2<i32>(0, 1), d_b, d_bl, d_br, d_bl_l, d_br_r, d_c, d_bb, d_t, d_bbb,
-                width, height, near_plane, inv_fx, inv_fy,
-            );
-            nd_b = ink_normal_crease(n_c, n_b, d_b);
-        }
-
-        // Distance-adaptive line weight: razor-crisp 1px at mid-range via (+X/+Y) forward diffs,
-        // reinforced to a subtle hand-inked comic stroke at close range via (-X/-Y) neighbors.
-        let close_bold = 1.0 - smoothstep(350.0, 900.0, z_c);
-        let bwd_scale = mix(0.24, 0.78, close_bold);
-        let max_fwd = max(nd_r, nd_b);
-        var max_bwd = 0.0;
-        // Skip backward normal reconstruction when forward creases already saturate smoothstep(0.30, 0.64) (UNVERIFIED).
-        if (max_fwd < 0.64 && 2.0 * bwd_scale > max_fwd) {
-            var nd_l = 0.0;
-            if (valid_l) {
-                var d_lll = 0.0;
-                if (d_ll > 1e-6) {
-                    d_lll = ink_load_depth(c + vec2<i32>(-3, 0), max_c);
-                }
-                var d_tl_t = 0.0;
-                var d_bl_b = 0.0;
-                if (d_tl > 1e-6 && d_bl > 1e-6) {
-                    d_tl_t = ink_load_depth(c + vec2<i32>(-1, -2), max_c);
-                    d_bl_b = ink_load_depth(c + vec2<i32>(-1,  2), max_c);
-                }
-                let n_l = ink_reconstruct_normal_from_depths(
-                    c + vec2<i32>(-1, 0), d_l, d_ll, d_c, d_lll, d_r, d_tl, d_bl, d_tl_t, d_bl_b,
-                    width, height, near_plane, inv_fx, inv_fy,
-                );
-                nd_l = ink_normal_crease(n_c, n_l, d_l);
-            }
-
-            var nd_t = 0.0;
-            if (valid_t) {
-                var d_tl_l = 0.0;
-                var d_tr_r = 0.0;
-                if (d_tl > 1e-6 && d_tr > 1e-6) {
-                    d_tl_l = ink_load_depth(c + vec2<i32>(-2, -1), max_c);
-                    d_tr_r = ink_load_depth(c + vec2<i32>( 2, -1), max_c);
-                }
-                var d_ttt = 0.0;
-                if (d_tt > 1e-6) {
-                    d_ttt = ink_load_depth(c + vec2<i32>(0, -3), max_c);
-                }
-                let n_t = ink_reconstruct_normal_from_depths(
-                    c + vec2<i32>(0, -1), d_t, d_tl, d_tr, d_tl_l, d_tr_r, d_tt, d_c, d_ttt, d_b,
-                    width, height, near_plane, inv_fx, inv_fy,
-                );
-                nd_t = ink_normal_crease(n_c, n_t, d_t);
-            }
-            max_bwd = max(nd_l, nd_t) * bwd_scale;
-        }
-        let n_diff = max(max_fwd, max_bwd);
-        // Tightened normal-discontinuity crease threshold suppresses shallow ice/snow facet wireframe lines
-        // while keeping true architectural and character creases bold (UNVERIFIED).
-        normal_edge = smoothstep(0.30, 0.64, n_diff) * normal_weight * normal_fade;
-    }
-
-    // Detector 3: Subtle close-range perceptual luminance Sobel (sky-guarded, zero scene_color reads
-    // past ~1800 uu, when detail_weight <= 1e-4, or when depth/normal edges already dominate).
-    let base_edge = max(depth_contrib, normal_edge);
-    let detail_fade = 1.0 - smoothstep(650.0, 1800.0, z_c);
-    var luma_edge = 0.0;
-    let max_possible_detail = detail_weight * detail_fade;
-    if (detail_fade > 1e-3 && detail_weight > 1e-4 && base_edge < max_possible_detail && base_edge * strength < max_alpha) {
-        let all_valid_3x3 = (d_tl > 1e-6) && valid_t && (d_tr > 1e-6)
-            && valid_l && valid_r
-            && (d_bl > 1e-6) && valid_b && (d_br > 1e-6);
-        var l_c = 0.0;
-        if (!all_valid_3x3) {
-            l_c = ink_load_luma(c, max_c);
-        }
-        var l_tl = l_c;
-        if (d_tl > 1e-6) { l_tl = ink_load_luma(c + vec2<i32>(-1, -1), max_c); }
-        var l_t = l_c;
-        if (valid_t) { l_t = ink_load_luma(c + vec2<i32>( 0, -1), max_c); }
-        var l_tr = l_c;
-        if (d_tr > 1e-6) { l_tr = ink_load_luma(c + vec2<i32>( 1, -1), max_c); }
-        var l_l = l_c;
-        if (valid_l) { l_l = ink_load_luma(c + vec2<i32>(-1,  0), max_c); }
-        var l_r = l_c;
-        if (valid_r) { l_r = ink_load_luma(c + vec2<i32>( 1,  0), max_c); }
-        var l_bl = l_c;
-        if (d_bl > 1e-6) { l_bl = ink_load_luma(c + vec2<i32>(-1,  1), max_c); }
-        var l_b = l_c;
-        if (valid_b) { l_b = ink_load_luma(c + vec2<i32>( 0,  1), max_c); }
-        var l_br = l_c;
-        if (d_br > 1e-6) { l_br = ink_load_luma(c + vec2<i32>( 1,  1), max_c); }
-        let gx = (l_tr + 2.0 * l_r + l_br) - (l_tl + 2.0 * l_l + l_bl);
-        let gy = (l_bl + 2.0 * l_b + l_br) - (l_tl + 2.0 * l_t + l_tr);
-        let grad = sqrt(gx * gx + gy * gy);
-        // Raised low luminance-Sobel threshold avoids noisy speckling on powdery snow/ice textures (UNVERIFIED).
-        luma_edge = smoothstep(0.38, 0.78, grad) * max_possible_detail;
-    }
-
-    let raw_ink = max(base_edge, luma_edge);
-    return clamp(raw_ink * strength, 0.0, max_alpha);
+    // Anisotropic 3x3 Sobel: horizontal (axis 2.0, diag 5.0), vertical (axis 1.2, diag 1.2).
+    let gx = (5.0 * rel_tr + 2.0 * rel_r + 5.0 * rel_br)
+           - (5.0 * rel_tl + 2.0 * rel_l + 5.0 * rel_bl);
+    let gy = (1.2 * rel_bl + 1.2 * rel_b + 1.2 * rel_br)
+           - (1.2 * rel_tl + 1.2 * rel_t + 1.2 * rel_tr);
+    let g = sqrt(gx * gx + gy * gy);
+    let edge = smoothstep(0.1, 1.0, g);
+    return clamp(edge * strength, 0.0, 1.0);
 }
 
+// Multiplicative darkening with BL2's 244/255 alpha-test cutoff (eliminates faint floor banding).
 fn apply_bl2_ink(rgb: vec3<f32>, ink_alpha: f32) -> vec3<f32> {
-    if (ink_alpha <= 1e-4) {
+    let factor = clamp(1.0 - ink_alpha, 0.0, 1.0);
+    if (factor > (244.0 / 255.0)) {
         return rgb;
     }
-    let ink_color = vec3<f32>(0.025, 0.025, 0.032);
-    // Blend in perceptual (sqrt) space so charcoal ink keeps consistent graphic-novel weight across
-    // bright sunlit walls, midtone steel, and shadowed streets alike (UNVERIFIED).
-    let p_rgb = sqrt(max(rgb, vec3<f32>(0.0)));
-    let p_ink = sqrt(ink_color);
-    let blended = mix(p_rgb, p_ink, ink_alpha);
-    return blended * blended;
+    return rgb * factor;
 }
 "#;
+
+/// CPU mirror of BL2's 8-tap one-sided relative-depth 3x3 Sobel (`compute_bl2_ink_alpha`) for
+/// deterministic unit testing (`z_neighbors_3x3` order: `[tl, t, tr, l, r, bl, b, br]`; **UNVERIFIED**).
+pub fn eval_willow_ink_edge(z_c: f32, z_neighbors_3x3: [f32; 8], strength: f32) -> f32 {
+    if !z_c.is_finite()
+        || z_c <= 0.0
+        || z_c >= WILLOW_INK_SKY_DEPTH_UU
+        || !strength.is_finite()
+        || strength <= 1e-4
+    {
+        return 0.0;
+    }
+    let inv_zc = 1.0 / f64::from(z_c.max(1e-4));
+    let rel = |zi: f32| -> f64 {
+        let z = if zi.is_finite() && zi > 0.0 {
+            zi.min(65_536.0)
+        } else {
+            65_536.0
+        };
+        f64::from(z.max(z_c)) * inv_zc - 1.0
+    };
+    let [r_tl, r_t, r_tr, r_l, r_r, r_bl, r_b, r_br] = [
+        rel(z_neighbors_3x3[0]),
+        rel(z_neighbors_3x3[1]),
+        rel(z_neighbors_3x3[2]),
+        rel(z_neighbors_3x3[3]),
+        rel(z_neighbors_3x3[4]),
+        rel(z_neighbors_3x3[5]),
+        rel(z_neighbors_3x3[6]),
+        rel(z_neighbors_3x3[7]),
+    ];
+    let h_axis = f64::from(WILLOW_INK_H_AXIS_COEFF);
+    let h_diag = f64::from(WILLOW_INK_H_DIAG_COEFF);
+    let v_axis = f64::from(WILLOW_INK_V_AXIS_COEFF);
+    let v_diag = f64::from(WILLOW_INK_V_DIAG_COEFF);
+    let gx = (h_diag * r_tr + h_axis * r_r + h_diag * r_br)
+        - (h_diag * r_tl + h_axis * r_l + h_diag * r_bl);
+    let gy = (v_diag * r_bl + v_axis * r_b + v_diag * r_br)
+        - (v_diag * r_tl + v_axis * r_t + v_diag * r_tr);
+    let g = sqrt_f64(gx * gx + gy * gy) as f32;
+    let u = ((g - 0.1) / (1.0 - 0.1)).clamp(0.0, 1.0);
+    let edge = u * u * (3.0 - 2.0 * u);
+    (edge * strength).clamp(0.0, 1.0)
+}
+
+/// CPU mirror of [`apply_bl2_ink`]: multiplicatively darkens `rgb` by `1.0 - edge` when
+/// `1.0 - edge <= 244.0 / 255.0`, leaving weaker gradients untouched (**UNVERIFIED**).
+pub fn apply_willow_ink_rgb(rgb: [f32; 3], edge: f32) -> [f32; 3] {
+    let factor = if edge.is_finite() {
+        (1.0 - edge).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    if factor > WILLOW_INK_DARKEN_CUTOFF {
+        return rgb;
+    }
+    [rgb[0] * factor, rgb[1] * factor, rgb[2] * factor]
+}
 
 const STANDALONE_BINDINGS_WGSL: &str = r#"
 struct InkParams {
@@ -846,19 +593,17 @@ mod tests {
     }
 
     #[test]
-    fn bl2_ink_wgsl_contains_all_three_detectors_and_sky_bypass() {
+    fn bl2_ink_wgsl_uses_exact_8_tap_willow_relative_depth_sobel_and_sky_bypass() {
         let standalone = bl2_ink_standalone_wgsl();
         assert!(standalone.contains("fn vs_ink"));
         assert!(standalone.contains("fn fs_ink"));
-        assert!(standalone.contains("fn ink_reconstruct_normal"));
-        assert!(standalone.contains("fn ink_reconstruct_normal_from_depths"));
+        assert!(standalone.contains("fn ink_linear_depth"));
         assert!(standalone.contains("fn compute_bl2_ink_alpha"));
         assert!(standalone.contains("fn apply_bl2_ink"));
-        assert!(standalone.contains("vec3<f32>(0.025, 0.025, 0.032)"));
-    }
+        assert!(standalone.contains("z_c >= 65000.0"));
+        assert!(standalone.contains("244.0 / 255.0"));
+        assert!(standalone.contains("smoothstep(0.1, 1.0, g)"));
 
-    #[test]
-    fn bl2_ink_shared_stencil_eliminates_duplicate_depth_loads_and_guards_color_sobel() {
         let start = BL2_INK_HELPERS_WGSL
             .find("fn compute_bl2_ink_alpha(")
             .expect("compute_bl2_ink_alpha exists");
@@ -867,23 +612,398 @@ mod tests {
             .expect("apply_bl2_ink exists");
         let body = &BL2_INK_HELPERS_WGSL[start..end];
 
-        // Must never call the redundant 8-tap `ink_reconstruct_normal(` inside `compute_bl2_ink_alpha`.
-        assert!(
-            !body.contains("ink_reconstruct_normal("),
-            "compute_bl2_ink_alpha must use shared stencil ink_reconstruct_normal_from_depths"
-        );
-        // Every unique coordinate in the 5-normal + 3x3 stencil is loaded at most once:
-        // 8 (3x3) + 4 (2nd-ring cardinals) + 12 (3 outer taps x 4 cardinal neighbors) = 24 max (down from 48).
+        // Exactly 8 neighbor depth loads at ±2 texels, zero scene_color loads, no view-normal reconstruction.
         let depth_load_sites = body.matches("ink_load_depth(").count();
         assert_eq!(
-            depth_load_sites, 24,
-            "expected exactly 24 unique ink_load_depth sites in compute_bl2_ink_alpha, found {depth_load_sites}"
+            depth_load_sites, 8,
+            "Willow relative-depth Sobel must use exactly 8 neighbor depth loads, found {depth_load_sites}"
         );
-        // Clean early-out and close-range color Sobel guard.
-        assert!(body.contains("!(d_c > 1e-6) || strength <= 1e-4"));
-        assert!(body.contains("detail_fade > 1e-3 && detail_weight > 1e-4"));
-        // Must not use eager `select(..., ink_load_luma(...))` which always loads sky neighbors.
-        assert!(!body.contains("select(l_c, ink_load_luma("));
+        assert!(!body.contains("scene_color"));
+        assert!(!body.contains("ink_reconstruct_normal"));
+        assert!(body.contains("vec2<i32>(-2, -2)"));
+        assert!(body.contains("vec2<i32>( 2,  2)"));
+        assert!(body.contains("5.0 * rel_tr + 2.0 * rel_r + 5.0 * rel_br"));
+        assert!(body.contains("1.2 * rel_bl + 1.2 * rel_b + 1.2 * rel_br"));
+    }
+
+    #[test]
+    fn willow_ink_cpu_mirror_outlines_foreground_corners_with_zero_floor_banding_or_sky_halo() {
+        // 1. Sky pixels (z >= 65000) produce exact 0 edge even next to close foreground geometry.
+        assert_eq!(eval_willow_ink_edge(65_000.0, [200.0; 8], 1.0), 0.0);
+        assert_eq!(eval_willow_ink_edge(65_536.0, [100.0; 8], 1.0), 0.0);
+
+        // 2. Silhouette: foreground (z=300) next to background (z=600) draws full ink ONLY on foreground.
+        let fg = eval_willow_ink_edge(300.0, [300.0, 300.0, 600.0, 300.0, 600.0, 300.0, 300.0, 600.0], 1.0);
+        let bg = eval_willow_ink_edge(600.0, [300.0, 600.0, 600.0, 300.0, 600.0, 300.0, 600.0, 600.0], 1.0);
+        assert_eq!(fg, 1.0, "foreground silhouette edge must saturate to 1.0");
+        assert_eq!(bg, 0.0, "background side of silhouette must receive zero halo");
+        assert_eq!(apply_willow_ink_rgb([0.8, 0.7, 0.6], fg), [0.0, 0.0, 0.0]);
+        assert_eq!(apply_willow_ink_rgb([0.8, 0.7, 0.6], bg), [0.8, 0.7, 0.6]);
+
+        // 3. Steep 90-deg receding architectural corner (front wall z=200 meeting receding side wall at ±2 px):
+        //    horizontal HFilterDiagCoeff=5.0 + HFilterAxisCoeff=2.0 produces crisp dark ink.
+        let corner_edge = eval_willow_ink_edge(
+            200.0,
+            [200.0, 200.0, 212.0, 200.0, 212.0, 200.0, 200.0, 212.0],
+            1.0,
+        );
+        assert!(corner_edge > 0.70, "90-deg corner must produce strong ink edge, got {corner_edge}");
+        let corner_rgb = apply_willow_ink_rgb([0.8, 0.8, 0.8], corner_edge);
+        assert!(corner_rgb[0] < 0.25, "90-deg corner must darken multiplicatively: {corner_rgb:?}");
+
+        // 4. Flat sloped floor (eye height 70 uu, horizontal look, 1280x720, vfov=70 deg):
+        //    every row below horizon stays above 244/255 cutoff -> zero floor banding!
+        let inv_fy = tan_f64(70.0 * (std::f64::consts::PI / 360.0));
+        let floor_z = |y: i32| -> f32 {
+            let ndc_y = 1.0 - (f64::from(y) + 0.5) / 720.0 * 2.0;
+            let ray_y = ndc_y * inv_fy;
+            if ray_y >= -1e-4 { 65_536.0 } else { (-70.0 / ray_y) as f32 }
+        };
+        let floor_color = [0.65, 0.72, 0.80];
+        for y in (396..710).step_by(8) {
+            let zc = floor_z(y);
+            let zt = floor_z(y - WILLOW_INK_TEXEL_OFFSET);
+            let zb = floor_z(y + WILLOW_INK_TEXEL_OFFSET);
+            let e = eval_willow_ink_edge(zc, [zt, zt, zt, zc, zc, zb, zb, zb], 1.0);
+            let out = apply_willow_ink_rgb(floor_color, e);
+            assert_eq!(
+                out, floor_color,
+                "flat floor row y={y} (z={zc}) must stay untouched (zero floor banding), edge={e}"
+            );
+        }
+    }
+
+    #[test]
+    fn willow_ink_gpu_outlines_90deg_corner_with_zero_floor_banding_and_zero_sky_halos() {
+        use crate::executor::block_on;
+
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        });
+        let Some(adapter) = adapter else {
+            return;
+        };
+        let Ok((device, queue)) =
+            block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            return;
+        };
+        let errors = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = std::sync::Arc::clone(&errors);
+        device.on_uncaptured_error(std::sync::Arc::new(move |e: wgpu::Error| {
+            if let Ok(mut list) = sink.lock() {
+                list.push(e.to_string());
+            }
+        }));
+
+        // Synthetic 160x120 scene rendered into Rgba16Float + Depth32Float:
+        //   - Top sky band (y < 24): reverse-Z depth = 0.0 (sky), bright sky blue
+        //   - Middle wall band (24 <= y < 68):
+        //       x < 80: front wall at z = 200 uu
+        //       x >= 80: steep 85-deg receding 90-deg corner side wall (z increases rapidly right of x=80)
+        //       x >= 120: deeper background wall at z = 600 uu (silhouette discontinuity at x=120)
+        //   - Bottom sloped floor band (y >= 76): smooth perspective flat floor (eye h = 70 uu)
+        const SCENE_WGSL: &str = r#"
+@vertex
+fn vs_scene(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
+    let x = f32((idx & 1u) << 2u) - 1.0;
+    let y = f32((idx & 2u) << 1u) - 1.0;
+    return vec4<f32>(x, y, 0.0, 1.0);
+}
+struct FsOut {
+    @location(0) color: vec4<f32>,
+    @builtin(frag_depth) depth: f32,
+};
+@fragment
+fn fs_scene(@builtin(position) pos: vec4<f32>) -> FsOut {
+    let x = pos.x;
+    let y = pos.y;
+    let near_p = 10.0;
+    var out: FsOut;
+    if (y < 24.0) {
+        out.color = vec4<f32>(0.50, 0.70, 0.90, 1.0);
+        out.depth = 0.0; // sky
+        return out;
+    }
+    if (y < 68.0) {
+        out.color = vec4<f32>(0.75, 0.75, 0.75, 1.0);
+        if (x < 80.0) {
+            out.depth = near_p / 200.0;
+        } else if (x < 120.0) {
+            // Steep receding wall forming a 90-deg architectural corner along x = 80.
+            let z = 200.0 + (x - 80.0) * 10.0;
+            out.depth = near_p / z;
+        } else {
+            out.depth = near_p / 900.0;
+        }
+        return out;
+    }
+    // Flat horizontal floor viewed from eye height 70 uu at 720p vertical resolution (`fov = 70 deg`).
+    out.color = vec4<f32>(0.65, 0.70, 0.78, 1.0);
+    let y_720 = 400.0 + (y - 68.0);
+    let dy = max((y_720 - 360.0) / 360.0, 0.08);
+    let z_floor = 70.0 / (dy * 0.7002);
+    out.depth = near_p / z_floor;
+    return out;
+}
+"#;
+        let (w, h) = (160u32, 120u32);
+        let scene_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("willow ink test scene"),
+            source: wgpu::ShaderSource::Wgsl(SCENE_WGSL.into()),
+        });
+        let scene_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("willow ink test scene layout"),
+            bind_group_layouts: &[],
+            immediate_size: 0,
+        });
+        let scene_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("willow ink test scene pipeline"),
+            layout: Some(&scene_layout),
+            vertex: wgpu::VertexState {
+                module: &scene_mod,
+                entry_point: Some("vs_scene"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: crate::render::DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &scene_mod,
+                entry_point: Some("fs_scene"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let color_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("willow ink scene color"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let depth_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("willow ink scene depth"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: crate::render::DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let out_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("willow ink out"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+
+        let ink_layout = ink_bind_group_layout(&device);
+        let ink_pipeline = create_ink_pipeline(&device, &ink_layout, wgpu::TextureFormat::Rgba8Unorm);
+        let params_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("willow ink params"),
+            size: INK_PARAMS_BYTES,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let params = InkParams::with_default_fov(w, h, 10.0, DEFAULT_WORLD_INK_STRENGTH);
+        queue.write_buffer(&params_buf, 0, &params.to_bytes());
+
+        let color_view = color_tex.create_view(&Default::default());
+        let depth_view = depth_tex.create_view(&Default::default());
+        let out_view = out_tex.create_view(&Default::default());
+        let ink_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("willow ink group"),
+            layout: &ink_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&color_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&depth_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: params_buf.as_entire_binding(),
+                },
+            ],
+        });
+
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded = (w * 4).div_ceil(align) * align;
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("willow ink readback"),
+            size: (padded * h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("willow ink gpu test"),
+        });
+        {
+            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("render test scene"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &color_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth_view,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            rp.set_pipeline(&scene_pipeline);
+            rp.draw(0..3, 0..1);
+        }
+        {
+            let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("apply willow ink"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &out_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                ..Default::default()
+            });
+            rp.set_pipeline(&ink_pipeline);
+            rp.set_bind_group(0, &ink_group, &[]);
+            rp.draw(0..3, 0..1);
+        }
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &out_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+        );
+        queue.submit([enc.finish()]);
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let data = slice.get_mapped_range().unwrap();
+        let px = |x: u32, y: u32| -> [u8; 4] {
+            let off = (y * padded + x * 4) as usize;
+            [data[off], data[off + 1], data[off + 2], data[off + 3]]
+        };
+
+        // 1. Zero sky halos: sky pixels right above the wall top edge (y=22,23) match raw sky [128, 179, 230].
+        for y in [10u32, 22, 23] {
+            let s = px(40, y);
+            assert!(
+                s[0].abs_diff(128) <= 2 && s[1].abs_diff(179) <= 2 && s[2].abs_diff(230) <= 2,
+                "sky row y={y} must have zero ink halo, got {s:?}"
+            );
+        }
+        // Foreground wall top edge right below sky (y=24) IS outlined cleanly!
+        let wall_sky_edge = px(40, 24);
+        let wall_interior = px(40, 44);
+        assert!(
+            wall_interior[0] >= 188,
+            "flat wall interior must stay bright un-inked (~191), got {wall_interior:?}"
+        );
+        assert!(
+            wall_sky_edge[0] < 30,
+            "foreground wall edge bordering sky must receive crisp dark ink, got {wall_sky_edge:?}"
+        );
+
+        // 2. Clean 90-degree corner outlining at x=79 (just left of the x=80 corner where z_r jumps).
+        let corner_px = px(79, 44);
+        assert!(
+            corner_px[0] + 60 < wall_interior[0],
+            "90-deg corner pixel (x=79) must be clearly outlined vs flat wall: corner={corner_px:?}, wall={wall_interior:?}"
+        );
+
+        // 3. One-sided silhouette at x=120 (z=600 foreground vs z=900 background):
+        //    foreground side (x=119) is inked, background side (x=121) has ZERO halo!
+        let sil_fg = px(119, 44);
+        let sil_bg = px(121, 44);
+        assert!(sil_fg[0] < 30, "foreground silhouette side must be inked: {sil_fg:?}");
+        assert!(
+            sil_bg[0].abs_diff(wall_interior[0]) <= 2,
+            "background silhouette side must have zero halo: bg={sil_bg:?}, interior={wall_interior:?}"
+        );
+
+        // 4. Zero floor banding: sloped floor rows (y=82..116) match raw floor [166, 179, 199] everywhere!
+        for y in (82u32..116).step_by(4) {
+            let fl = px(80, y);
+            assert!(
+                fl[0].abs_diff(166) <= 2 && fl[1].abs_diff(179) <= 2 && fl[2].abs_diff(199) <= 2,
+                "sloped floor row y={y} must have zero ink banding, got {fl:?}"
+            );
+        }
+
+        drop(data);
+        readback.unmap();
+        assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
     }
 
     #[test]

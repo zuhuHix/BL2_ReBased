@@ -1,15 +1,18 @@
-//! Owner: lane VP1 (Visual Parity Phase 1). HDR render target (`Rgba16Float`), multi-pass separable
-//! Gaussian bloom, fast reverse-Z screen-space ambient occlusion (SSAO), filmic tone mapping, BL2
-//! colour grading (`Scene_Shadows` / `Scene_MidTones` / `Scene_HighLights` / `Scene_Desaturation`
-//! and optional 256x16 `ColorGrading_LookupTable` 3D LUT), and comic ink resolve pass for `ow-host`.
+//! Owner: lane L7-1 (originally VP1). HDR render target (`Rgba16Float`), multi-pass separable
+//! Gaussian bloom (`TBloomGather` 2.0-wide linear ramp + `exp2(-3 * luma)` luminance-attenuated
+//! composite), fast reverse-Z screen-space ambient occlusion (SSAO), BL2 `Tonemapper_Customizable`
+//! (`Range = 14`, `ToeFactor = 0`, piecewise gamma-2.2 toe + rational shoulder), exact `FLUTBlender`
+//! gamma-space grading (always applied after optional 256x16 `ColorGrading_LookupTable` 3D LUT),
+//! and Willow 8-tap one-sided relative-depth comic ink resolve pass for `ow-host`.
 //!
 //! AI-assisted (Antigravity / Gemini 4 Neon). Decision:
 //! `docs/decisions/2026-12/2026-12-09-08-hdr-bloom-tonemap-grading-and-ssao.md`.
 //!
-//! **Status: UNVERIFIED** in the running game. All exposure gains, bloom soft-knee curves, SSAO
-//! radius/falloff constants, ACES filmic tone curve coefficients, colour-grading curves, and comic
-//! ink weights are clean-room host visual approximations written from the `wgpu` 30.0.1 API and
-//! public rendering maths, not confirmed against live `Borderlands2.exe` captures.
+//! **Status: UNVERIFIED** in the running game for live visual calibration. While the bloom gather
+//! ramp, `exp2(-3 * luma)` bloom attenuation, piecewise `Tonemapper_Customizable` curve, and
+//! `FLUTBlender` grading order reflect BL2's compiled D3D9 post-process equations, host exposure
+//! scaling, SSAO radius/falloff constants, and live parity remain unconfirmed against running
+//! `Borderlands2.exe` captures.
 
 use std::sync::OnceLock;
 
@@ -35,14 +38,33 @@ pub const LUT_HEIGHT: u32 = 16;
 pub const DEFAULT_SSAO_STRENGTH: f32 = 0.34;
 
 /// Default base pre-tonemap HDR exposure multiplier for world geometry, scaled by
-/// `Scene_TonemapperScale` (**UNVERIFIED** host calibration: for Sanctuary's `Scene_TonemapperScale = 1.5`,
-/// `0.96 * 1.5 = 1.44` lifts sunlit linear highlights above 1.0 so ACES filmic rolloff stays crisp and
-/// sunlit speculars + emissives bloom cleanly without washing out diffuse walls).
-pub const DEFAULT_HDR_EXPOSURE_GAIN: f32 = 0.96;
+/// `Scene_TonemapperScale` (**UNVERIFIED** host calibration for `Tonemapper_Customizable`: aligns
+/// 18% middle grey with legacy host lighting calibration while keeping highlight rolloff rich up to
+/// `BL2_TONEMAPPER_RANGE = 14.0`).
+pub const DEFAULT_HDR_EXPOSURE_GAIN: f32 = 1.44;
 
 /// Default pre-tonemap exposure multiplier for sky pixels (`d <= 1e-6`), kept gentler than world
 /// geometry so sky domes remain vivid blue/gold without clipping to white (**UNVERIFIED**).
 pub const DEFAULT_SKY_EXPOSURE_GAIN: f32 = 1.08;
+
+/// BL2 `WillowScenePostProcess` default `TonemapperRange` (`14.0`; **UNVERIFIED** live calibration).
+pub const BL2_TONEMAPPER_RANGE: f32 = 14.0;
+
+/// BL2 `WillowScenePostProcess` default `TonemapperScale` (`1.1`; **UNVERIFIED** live calibration).
+pub const BL2_TONEMAPPER_DEFAULT_SCALE: f32 = 1.1;
+
+/// Default `Bloom_ScreenBlendThreshold` multiplier for `exp2(-3.0 * luma)` bloom attenuation
+/// (`1.0`; **UNVERIFIED** live calibration).
+pub const BL2_BLOOM_SCREEN_BLEND_THRESHOLD: f32 = 1.0;
+
+/// C1-continuous splice point `z` between gamma-2.2 toe `pow(c, 1/2.2)` (`c < z`) and rational
+/// shoulder `(c / (c + A)) * B` (`c >= z`) reaching `1.0` at `c = BL2_TONEMAPPER_RANGE (14.0)`
+/// (`A = (5/6) * z`, `B = (11/6) * z^(1/2.2) = 1 + A / 14`; **UNVERIFIED** live calibration).
+pub const TONEMAP_SPLICE_Z: f32 = 0.273_070_0;
+/// Rational shoulder half-saturation constant `A = (5/6) * TONEMAP_SPLICE_Z` (**UNVERIFIED**).
+pub const TONEMAP_SHOULDER_A: f32 = 0.227_558_33;
+/// Rational shoulder scale `B = 1 + A / 14.0` so `f(14.0) = 1.0` (**UNVERIFIED**).
+pub const TONEMAP_SHOULDER_B: f32 = 1.016_254_2;
 
 /// Maximum effective bloom composite scale (**UNVERIFIED** safety clamp against blown-out bloom).
 pub const MAX_EFFECTIVE_BLOOM_SCALE: f32 = 0.65;
@@ -169,26 +191,25 @@ fn sanitize_hdr(c: vec3<f32>) -> vec3<f32> {
     return select(zero, clamped, clamped == clamped);
 }
 
-fn soft_threshold(rgb: vec3<f32>, threshold: f32, knee: f32) -> vec3<f32> {
-    let br = max(rgb.r, max(rgb.g, rgb.b));
-    let k = max(knee, 1e-4);
-    let rq = clamp(br - threshold + k, 0.0, 2.0 * k);
-    let soft = (rq * rq) / (4.0 * k);
-    let contrib = max(soft, br - threshold) / max(br, 1e-4);
-    return rgb * max(contrib, 0.0);
+// BL2 TBloomGather 2.0-wide linear threshold ramp (`w_i = clamp((max(s.r, s.g, s.b) - threshold) * 0.5, 0, 1)`;
+// replacing quadratic soft-knee; UNVERIFIED live).
+fn bloom_gather_tap(rgb: vec3<f32>, threshold: f32) -> vec3<f32> {
+    let s = sanitize_hdr(rgb) * params.dir_exp_clamp.z;
+    let peak = max(s.r, max(s.g, s.b));
+    let w = clamp((peak - threshold) * 0.5, 0.0, 1.0);
+    return s * w;
 }
 
-// Pass 1: 4-tap bilinear box downsample from full-res HDR to quarter-res + soft-knee bright extract (UNVERIFIED).
+// Pass 1: 4-tap bilinear box downsample from full-res HDR to quarter-res + BL2 linear-ramp bright extract (UNVERIFIED).
 @fragment
 fn fs_bright_downsample(in: VsOut) -> @location(0) vec4<f32> {
     let d = params.texel_thresh.xy;
-    let s0 = textureSampleLevel(src_tex, linear_sampler, in.uv + vec2<f32>(-d.x, -d.y), 0.0).rgb;
-    let s1 = textureSampleLevel(src_tex, linear_sampler, in.uv + vec2<f32>( d.x, -d.y), 0.0).rgb;
-    let s2 = textureSampleLevel(src_tex, linear_sampler, in.uv + vec2<f32>(-d.x,  d.y), 0.0).rgb;
-    let s3 = textureSampleLevel(src_tex, linear_sampler, in.uv + vec2<f32>( d.x,  d.y), 0.0).rgb;
-    let avg = (sanitize_hdr(s0) + sanitize_hdr(s1) + sanitize_hdr(s2) + sanitize_hdr(s3)) * 0.25;
-    let exposed = avg * params.dir_exp_clamp.z;
-    let bright = soft_threshold(exposed, params.texel_thresh.z, params.texel_thresh.w);
+    let thresh = params.texel_thresh.z;
+    let s0 = bloom_gather_tap(textureSampleLevel(src_tex, linear_sampler, in.uv + vec2<f32>(-d.x, -d.y), 0.0).rgb, thresh);
+    let s1 = bloom_gather_tap(textureSampleLevel(src_tex, linear_sampler, in.uv + vec2<f32>( d.x, -d.y), 0.0).rgb, thresh);
+    let s2 = bloom_gather_tap(textureSampleLevel(src_tex, linear_sampler, in.uv + vec2<f32>(-d.x,  d.y), 0.0).rgb, thresh);
+    let s3 = bloom_gather_tap(textureSampleLevel(src_tex, linear_sampler, in.uv + vec2<f32>( d.x,  d.y), 0.0).rgb, thresh);
+    let bright = (s0 + s1 + s2 + s3) * 0.25;
     return vec4<f32>(min(bright, vec3<f32>(params.dir_exp_clamp.w)), 1.0);
 }
 
@@ -402,16 +423,20 @@ fn load_depth(c: vec2<i32>, max_c: vec2<i32>) -> f32 {
     return textureLoad(scene_depth, clamp_coord(c, max_c), 0);
 }
 
-// Shadow-preserving ACES filmic tone curve (UNVERIFIED host visual approximation): keeps Narkowicz
-// ACES midtone contrast and smooth highlight rolloff (> 1.0) while lifting the dark toe below 0.08
-// linear (~0.78x linear slope vs ACES's steep 0.214x crush) so dark shadows stay rich and legible.
-fn aces_filmic(x: vec3<f32>) -> vec3<f32> {
-    let v = max(x, vec3<f32>(0.0));
-    let num = v * (2.51 * v + vec3<f32>(0.03));
-    let den = v * (2.43 * v + vec3<f32>(0.59)) + vec3<f32>(0.14);
-    let aces = clamp(num / max(den, vec3<f32>(1e-5)), vec3<f32>(0.0), vec3<f32>(1.0));
-    let toe_t = smoothstep(vec3<f32>(0.0), vec3<f32>(0.08), v);
-    return mix(v * 0.78, aces, toe_t);
+// BL2 Tonemapper_Customizable (`Range = 14.0`, `ToeFactor = 0.0`): C1-continuous piecewise gamma-2.2
+// toe `pow(c, 1/2.2)` for `c < z` joined to rational shoulder `(c / (c + A)) * B` for `c >= z`
+// reaching `1.0` at `c = 14.0`. Outputs gamma-encoded [0, 1] directly into LUT/FLUTBlender (UNVERIFIED live).
+const TONEMAP_SPLICE_Z: f32 = 0.27307000;
+const TONEMAP_SHOULDER_A: f32 = 0.22755833;
+const TONEMAP_SHOULDER_B: f32 = 1.01625417;
+const BLOOM_SCREEN_BLEND_THRESHOLD: f32 = 1.0;
+
+fn tonemap_customizable(hdr: vec3<f32>) -> vec3<f32> {
+    let c = max(hdr, vec3<f32>(0.0));
+    let safe_c = max(c, vec3<f32>(1e-12));
+    let toe = select(pow(safe_c, vec3<f32>(1.0 / 2.2)), vec3<f32>(0.0), c <= vec3<f32>(0.0));
+    let shoulder = min((c / (c + vec3<f32>(TONEMAP_SHOULDER_A))) * TONEMAP_SHOULDER_B, vec3<f32>(1.0));
+    return clamp(select(shoulder, toe, c < vec3<f32>(TONEMAP_SPLICE_Z)), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 fn linear_to_srgb_approx(c: vec3<f32>) -> vec3<f32> {
@@ -424,50 +449,64 @@ fn srgb_to_linear_approx(c: vec3<f32>) -> vec3<f32> {
     return pow(v, vec3<f32>(2.2));
 }
 
-// Samples a UE3 256x16 unwrapped 16x16x16 3D colour-grading LUT with trilinear interpolation (UNVERIFIED).
-fn sample_lut_256x16(linear_rgb: vec3<f32>) -> vec3<f32> {
-    let srgb = linear_to_srgb_approx(linear_rgb);
-    let b_scaled = clamp(srgb.b, 0.0, 1.0) * 15.0;
+// Exact IEC 61966-2-1 sRGB <-> linear transfer functions used when outputting to an sRGB swapchain
+// (`Rgba8UnormSrgb` / `Bgra8UnormSrgb`) so hardware encoding reproduces gamma-space `C_4` verbatim
+// with zero double-gamma and zero dark-shadow crush.
+fn srgb_to_linear_exact(c: vec3<f32>) -> vec3<f32> {
+    let v = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    let lo = v / 12.92;
+    let hi = pow((v + vec3<f32>(0.055)) / 1.055, vec3<f32>(2.4));
+    return select(hi, lo, v <= vec3<f32>(0.04045));
+}
+
+fn linear_to_srgb_exact(c: vec3<f32>) -> vec3<f32> {
+    let v = clamp(c, vec3<f32>(0.0), vec3<f32>(1.0));
+    let safe_v = max(v, vec3<f32>(1e-12));
+    let lo = v * 12.92;
+    let hi = 1.055 * pow(safe_v, vec3<f32>(1.0 / 2.4)) - vec3<f32>(0.055);
+    return clamp(select(hi, lo, v <= vec3<f32>(0.0031308)), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+// Samples a UE3 256x16 unwrapped 16x16x16 3D colour-grading LUT directly in gamma [0, 1] space
+// with trilinear interpolation (UNVERIFIED live).
+fn sample_lut_256x16_gamma(gamma_rgb: vec3<f32>) -> vec3<f32> {
+    let g = clamp(gamma_rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    let b_scaled = g.b * 15.0;
     let slice0 = floor(b_scaled);
     let slice1 = min(slice0 + 1.0, 15.0);
     let frac_b = b_scaled - slice0;
-    let u_local = (0.5 + clamp(srgb.r, 0.0, 1.0) * 15.0) / 256.0;
-    let v = (0.5 + clamp(srgb.g, 0.0, 1.0) * 15.0) / 16.0;
+    let u_local = (0.5 + g.r * 15.0) / 256.0;
+    let v = (0.5 + g.g * 15.0) / 16.0;
     let c0 = textureSampleLevel(lut_tex, linear_sampler, vec2<f32>(slice0 / 16.0 + u_local, v), 0.0).rgb;
     let c1 = textureSampleLevel(lut_tex, linear_sampler, vec2<f32>(slice1 / 16.0 + u_local, v), 0.0).rgb;
-    let graded_srgb = mix(c0, c1, frac_b);
-    return srgb_to_linear_approx(graded_srgb);
+    return clamp(mix(c0, c1, frac_b), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
-// Applies decoded Scene_Shadows / Scene_MidTones / Scene_HighLights / Scene_Desaturation (UNVERIFIED).
-// Scene_Shadows is applied in linear space through a smooth shadow-preserving toe (zero dead zone) so
-// small positive values like Sanctuary's 0.025 deepen shadow contrast smoothly without hard-clipping
-// dark shadow pixels to pure black.
-fn apply_procedural_grade(linear_rgb: vec3<f32>) -> vec3<f32> {
-    let lin = clamp(linear_rgb, vec3<f32>(0.0), vec3<f32>(1.0));
-    let s = pp.shadows.rgb;
-    let hi = pp.high_lights.rgb;
-    let s_pos = max(s, vec3<f32>(0.0));
-    let s_neg = min(s, vec3<f32>(0.0));
-    let k = max(s_pos * 2.5, vec3<f32>(0.08));
-    let lin_toe = lin - s_pos * (lin / (lin + k)) - s_neg;
-    let s_top = s_pos / (vec3<f32>(1.0) + k) + s_neg;
-    let range = max(hi - s_top, vec3<f32>(0.08));
-    let graded_lin = clamp(lin_toe / range, vec3<f32>(0.0), vec3<f32>(1.0));
+// BL2 FLUTBlender exact post-tonemap gamma-space grading (ALWAYS applied, even after an authored
+// 256x16 LUT sample; UNVERIFIED live calibration):
+//   1. Shadows & Highlights hard black/white remap: C_1 = clamp((C_0 - shadows) / max(highlights - shadows, 1e-4), 0, 1)
+//   2. MidTones gamma exponent: C_2 = pow(max(C_1, 1e-8), mid_tones) (with 0 -> 0)
+//   3. Rec.601 Desaturation: C_3 = mix(C_2, vec3(dot(C_2, vec3(0.3, 0.59, 0.11))), desat)
+//   4. Colorize: C_4 = clamp(C_3 * colorize, 0, 1)
+fn apply_flut_blender_grade(c0: vec3<f32>) -> vec3<f32> {
+    let shadows = pp.shadows.rgb;
+    let highlights = pp.high_lights.rgb;
+    let denom = max(highlights - shadows, vec3<f32>(1e-4));
+    let c1 = clamp((c0 - shadows) / denom, vec3<f32>(0.0), vec3<f32>(1.0));
 
-    let srgb = linear_to_srgb_approx(graded_lin);
-    // UE3 UberPostProcess Scene_MidTones gamma exponent (`pow(color, SceneMidTones)`: values < 1.0
-    // brighten that channel, e.g. Glacial_P's [1.0, 1.0, 0.8] boosts arctic blue midtones;
-    // identity [1.0, 1.0, 1.0] is a no-op and Sanctuary_P's [1.1, 1.0, 1.0] stays monotonic;
-    // confirmed vs live BL2 2026-12-15).
     let mid = clamp(pp.mid_tones.rgb, vec3<f32>(0.25), vec3<f32>(4.0));
-    var graded_srgb = pow(srgb, mid);
+    let c2 = select(pow(max(c1, vec3<f32>(1e-8)), mid), vec3<f32>(0.0), c1 <= vec3<f32>(0.0));
+
     let desat = clamp(pp.grade_params.y, 0.0, 1.0);
-    if (desat > 1e-4) {
-        let luma = dot(graded_srgb, vec3<f32>(0.2126, 0.7152, 0.0722));
-        graded_srgb = mix(graded_srgb, vec3<f32>(luma), desat);
-    }
-    return srgb_to_linear_approx(graded_srgb);
+    let luma = dot(c2, vec3<f32>(0.3, 0.59, 0.11));
+    let c3 = mix(c2, vec3<f32>(luma), desat);
+
+    let colorize = clamp(
+        vec3<f32>(pp.shadows.w, pp.mid_tones.w, pp.high_lights.w),
+        vec3<f32>(0.5),
+        vec3<f32>(1.5),
+    );
+    return clamp(c3 * colorize, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 // Depth-aware 2x2 bilateral upsample of the half-resolution SSAO target (UNVERIFIED).
@@ -895,39 +934,6 @@ fn fs_resolve(in: VsOut) -> @location(0) vec4<f32> {
         let dof_rgb = textureSampleLevel(dof_tex, linear_sampler, in.uv, 0.0).rgb;
         rgb = mix(max(rgb, vec3<f32>(0.0)), max(dof_rgb, vec3<f32>(0.0)), dof_blur);
     }
-    if (pp.flags.x > 0.5) {
-        let is_sky = !(d_c > 1e-6);
-        let bloom_rgb = textureSampleLevel(bloom_tex, linear_sampler, in.uv, 0.0).rgb
-            * pp.bloom_tint_exp.rgb
-            * pp.flags.w;
-        var hdr = max(rgb, vec3<f32>(0.0));
-        if (!is_sky) {
-            let z_c = min(pp.size_near_ink.z / d_c, 12000.0);
-            var ao = 1.0;
-            if (pp.flags.z > 1e-4 && z_c < 2800.0) {
-                let ao_raw = sample_ssao_bilateral(in.uv, z_c);
-                // Attenuate SSAO gently on already-dark shadow pixels so recessed overhangs and
-                // doorways retain crisp contact shading without blacking out (UNVERIFIED).
-                let hdr_luma = dot(hdr, vec3<f32>(0.2126, 0.7152, 0.0722));
-                let ao_luma_scale = mix(0.35, 1.0, smoothstep(0.002, 0.06, hdr_luma));
-                ao = 1.0 - (1.0 - ao_raw) * ao_luma_scale;
-            }
-            hdr = hdr * ao * pp.bloom_tint_exp.w + bloom_rgb;
-        } else {
-            hdr = hdr * pp.grade_params.z + bloom_rgb * 0.65;
-        }
-        // Shadow-preserving filmic ACES tone mapping (pre-exposure incorporates Scene_TonemapperScale).
-        rgb = aces_filmic(hdr);
-        if (pp.flags.y > 0.5) {
-            rgb = sample_lut_256x16(rgb);
-        } else {
-            rgb = apply_procedural_grade(rgb);
-        }
-        // Apply decoded Scene_Colorize tint multiplier (sanitized to [0.5..1.5], exact identity at [1, 1, 1]; UNVERIFIED).
-        let colorize = clamp(vec3<f32>(pp.shadows.w, pp.mid_tones.w, pp.high_lights.w), vec3<f32>(0.5), vec3<f32>(1.5));
-        rgb = clamp(rgb * colorize, vec3<f32>(0.0), vec3<f32>(1.0));
-    }
-
     var ink_alpha = compute_bl2_ink_alpha(
         c,
         max_c,
@@ -954,7 +960,7 @@ fn fs_resolve(in: VsOut) -> @location(0) vec4<f32> {
     if (dof_blur > 1e-4) {
         ink_alpha = ink_alpha * (1.0 - dof_blur * 0.85);
     }
-    rgb = apply_bl2_ink(rgb, ink_alpha);
+
     let down_active = (1.0 - pp.down_grade.x) > 1e-4
         || pp.down_grade.y > 1e-4
         || pp.down_grade.z > 1e-4
@@ -962,20 +968,89 @@ fn fs_resolve(in: VsOut) -> @location(0) vec4<f32> {
         || pp.down_flash.w > 1e-4
         || pp.down_tunnel.x > 1e-4
         || pp.down_tunnel.z > 1e-4;
-    if (down_active) {
-        rgb = apply_down_post_process(rgb, in.uv);
-    }
-    if (pp.backdrop_flags.x > 0.5) {
-        rgb = apply_inventory_backdrop(rgb, in.uv, in.pos.xy);
+
+    if (pp.flags.x > 0.5) {
+        let is_sky = !(d_c > 1e-6);
+        var scene_hdr = max(rgb, vec3<f32>(0.0));
+        if (!is_sky) {
+            let z_c = min(pp.size_near_ink.z / d_c, 12000.0);
+            var ao = 1.0;
+            if (pp.flags.z > 1e-4 && z_c < 2800.0) {
+                let ao_raw = sample_ssao_bilateral(in.uv, z_c);
+                // Attenuate SSAO gently on already-dark shadow pixels so recessed overhangs and
+                // doorways retain crisp contact shading without blacking out (UNVERIFIED).
+                let hdr_luma = dot(scene_hdr, vec3<f32>(0.2126, 0.7152, 0.0722));
+                let ao_luma_scale = mix(0.35, 1.0, smoothstep(0.002, 0.06, hdr_luma));
+                ao = 1.0 - (1.0 - ao_raw) * ao_luma_scale;
+            }
+            scene_hdr = scene_hdr * ao * pp.bloom_tint_exp.w;
+        } else {
+            scene_hdr = scene_hdr * pp.grade_params.z;
+        }
+        // BL2 FUberPostProcessBlend luminance-attenuated bloom composite:
+        // `exp2(-3 * luma)` keeps bright snow/sky crisp while dark embers bloom cleanly.
+        let scene_luma = dot(scene_hdr, vec3<f32>(0.3, 0.59, 0.11));
+        let bloom_atten = clamp(exp2(-3.0 * scene_luma) * BLOOM_SCREEN_BLEND_THRESHOLD, 0.0, 1.0);
+        let bloom_rgb = textureSampleLevel(bloom_tex, linear_sampler, in.uv, 0.0).rgb
+            * pp.bloom_tint_exp.rgb
+            * pp.flags.w
+            * bloom_atten;
+        let hdr = scene_hdr + bloom_rgb;
+
+        // BL2 Tonemapper_Customizable outputs gamma-encoded [0, 1] directly into LUT/FLUTBlender.
+        var c0 = tonemap_customizable(hdr);
+        if (pp.flags.y > 0.5) {
+            c0 = sample_lut_256x16_gamma(c0);
+        }
+        // FLUTBlender grading ALWAYS runs after optional 256x16 LUT sampling.
+        var c4 = apply_flut_blender_grade(c0);
+        c4 = apply_bl2_ink(c4, ink_alpha);
+
+        // Convert gamma-encoded C_4 to linear ONLY for sRGB swapchains (Rgba8UnormSrgb / Bgra8UnormSrgb)
+        // so display output equals C_4 directly with zero double-gamma.
+        if (down_active || pp.backdrop_flags.x > 0.5) {
+            rgb = srgb_to_linear_exact(c4);
+            if (down_active) {
+                rgb = apply_down_post_process(rgb, in.uv);
+            }
+            if (pp.backdrop_flags.x > 0.5) {
+                rgb = apply_inventory_backdrop(rgb, in.uv, in.pos.xy);
+            }
+            if (!OUTPUT_IS_SRGB) {
+                rgb = linear_to_srgb_exact(rgb);
+            }
+        } else if (OUTPUT_IS_SRGB) {
+            rgb = srgb_to_linear_exact(c4);
+        } else {
+            rgb = c4;
+        }
+    } else {
+        rgb = apply_bl2_ink(rgb, ink_alpha);
+        if (down_active) {
+            rgb = apply_down_post_process(rgb, in.uv);
+        }
+        if (pp.backdrop_flags.x > 0.5) {
+            rgb = apply_inventory_backdrop(rgb, in.uv, in.pos.xy);
+        }
     }
     return vec4<f32>(rgb, center.a);
 }
 "#;
 
-/// Composes the unified HDR resolve WGSL shader (SSAO + Bloom + ACES + BL2 Grading/LUT + `crate::ink` 2nd-order
-/// normal+depth comic ink).
+/// Composes the unified HDR resolve WGSL shader (`OUTPUT_IS_SRGB` controls whether gamma-encoded
+/// `FLUTBlender` output `C_4` is converted back to linear for `Rgba8UnormSrgb` swapchains or written
+/// directly for linear `Rgba8Unorm` targets with zero double-gamma).
+fn resolve_shader_wgsl_for_format(output_is_srgb: bool) -> String {
+    let flag = if output_is_srgb { "true" } else { "false" };
+    format!(
+        "const OUTPUT_IS_SRGB: bool = {flag};\n{RESOLVE_SHADER_PREFIX}\n{BL2_INK_HELPERS_WGSL}\n{RESOLVE_SHADER_ENTRY}"
+    )
+}
+
+/// Composes the unified HDR resolve WGSL shader for an sRGB swapchain (`Rgba8UnormSrgb`).
+#[cfg(test)]
 fn resolve_shader_wgsl() -> String {
-    format!("{RESOLVE_SHADER_PREFIX}\n{BL2_INK_HELPERS_WGSL}\n{RESOLVE_SHADER_ENTRY}")
+    resolve_shader_wgsl_for_format(true)
 }
 
 /// Post-tonemap world backdrop dimming, desaturation, radial vignette, and curved translucent cyan
@@ -1435,48 +1510,89 @@ pub fn extract_lut_256x16_rgba(tex: &TextureAsset) -> Option<&[u8]> {
     }
 }
 
-/// CPU mirror of the WGSL shadow-preserving ACES filmic tone curve + procedural BL2 colour grade
-/// (`aces_filmic` followed by `apply_procedural_grade`, including `effective_hdr_exposure` scaling)
-/// for deterministic unit verification (**UNVERIFIED** host visual approximation).
-pub fn eval_tonemap_and_grade_rgb(linear_rgb: [f32; 3], config: &PostProcessConfig) -> [f32; 3] {
-    let exp = config.effective_hdr_exposure();
-    let s = config.settings.sanitized();
-    let smoothstep = |e0: f32, e1: f32, x: f32| -> f32 {
-        let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
-        t * t * (3.0 - 2.0 * t)
-    };
-    let mut graded_srgb = [0.0f32; 3];
+/// CPU mirror of BL2 `TBloomGather` 2.0-wide linear ramp gather weight (`UNVERIFIED` live).
+pub fn eval_bloom_gather_weight(sample_rgb: [f32; 3], bloom_threshold: f32) -> f32 {
+    let peak = sample_rgb[0].max(sample_rgb[1]).max(sample_rgb[2]).max(0.0);
+    ((peak - bloom_threshold) * 0.5).clamp(0.0, 1.0)
+}
+
+/// CPU mirror of BL2 `FUberPostProcessBlend` luminance-attenuated bloom factor
+/// `clamp(exp2(-3.0 * luma) * screen_blend_threshold, 0.0, 1.0)` with Rec.601 weights
+/// `(0.3, 0.59, 0.11)` (`UNVERIFIED` live).
+pub fn eval_bloom_attenuation(scene_rgb: [f32; 3], screen_blend_threshold: f32) -> f32 {
+    let r = scene_rgb[0].max(0.0);
+    let g = scene_rgb[1].max(0.0);
+    let b = scene_rgb[2].max(0.0);
+    let luma = 0.3 * r + 0.59 * g + 0.11 * b;
+    (pow_f32(2.0, -3.0 * luma) * screen_blend_threshold).clamp(0.0, 1.0)
+}
+
+/// CPU mirror of BL2 `Tonemapper_Customizable` (`Range = 14.0`, `ToeFactor = 0.0`): piecewise
+/// gamma-2.2 toe (`pow(c, 1/2.2)` for `c < TONEMAP_SPLICE_Z`) + rational shoulder
+/// `(c / (c + TONEMAP_SHOULDER_A)) * TONEMAP_SHOULDER_B` outputting gamma-encoded `[0, 1]`
+/// (`UNVERIFIED` live).
+pub fn eval_tonemap_customizable_channel(c: f32) -> f32 {
+    if !c.is_finite() || c <= 0.0 {
+        return 0.0;
+    }
+    if c < TONEMAP_SPLICE_Z {
+        pow_f32(c, 1.0 / 2.2).clamp(0.0, 1.0)
+    } else {
+        ((c / (c + TONEMAP_SHOULDER_A)) * TONEMAP_SHOULDER_B).clamp(0.0, 1.0)
+    }
+}
+
+/// Exact IEC 61966-2-1 sRGB-to-linear transfer function matching WGSL `srgb_to_linear_exact`.
+pub fn srgb_to_linear_exact_f32(v: f32) -> f32 {
+    let c = v.clamp(0.0, 1.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        pow_f32((c + 0.055) / 1.055, 2.4)
+    }
+}
+
+/// CPU mirror of BL2 `FLUTBlender` post-tonemap gamma-space grading (Shadows/Highlights remap,
+/// MidTones exponent, Rec.601 desaturation, and Colorize) returning gamma-encoded `C_4` in `[0, 1]`
+/// (`UNVERIFIED` live).
+pub fn eval_flut_blender_grade_gamma(c0: [f32; 3], settings: &PostProcessSettings) -> [f32; 3] {
+    let s = settings.sanitized();
+    let mut c2 = [0.0f32; 3];
     for i in 0..3 {
-        let v = (linear_rgb[i] * exp).max(0.0);
-        let num = v * (2.51 * v + 0.03);
-        let den = v * (2.43 * v + 0.59) + 0.14;
-        let aces = (num / den.max(1e-5)).clamp(0.0, 1.0);
-        let toe_t = smoothstep(0.0, 0.08, v);
-        let lin = (v * 0.78) * (1.0 - toe_t) + aces * toe_t;
-
-        let s_pos = s.shadows[i].max(0.0);
-        let s_neg = s.shadows[i].min(0.0);
-        let k = (s_pos * 2.5).max(0.08);
-        let lin_toe = lin - s_pos * (lin / (lin + k)) - s_neg;
-        let s_top = s_pos / (1.0 + k) + s_neg;
-        let range = (s.high_lights[i] - s_top).max(0.08);
-        let graded_lin = (lin_toe / range).clamp(0.0, 1.0);
-
-        let srgb = pow_f32(graded_lin, 1.0 / 2.2);
+        let denom = (s.high_lights[i] - s.shadows[i]).max(1e-4);
+        let c1 = ((c0[i] - s.shadows[i]) / denom).clamp(0.0, 1.0);
         let mid = s.mid_tones[i].clamp(0.25, 4.0);
-        graded_srgb[i] = pow_f32(srgb, mid);
+        c2[i] = if c1 <= 0.0 {
+            0.0
+        } else {
+            pow_f32(c1.max(1e-8), mid)
+        };
     }
     let desat = s.desaturation.clamp(0.0, 1.0);
-    if desat > 1e-4 {
-        let luma = 0.2126 * graded_srgb[0] + 0.7152 * graded_srgb[1] + 0.0722 * graded_srgb[2];
-        for c in &mut graded_srgb {
-            *c = *c * (1.0 - desat) + luma * desat;
-        }
+    let luma = 0.3 * c2[0] + 0.59 * c2[1] + 0.11 * c2[2];
+    let mut c4 = [0.0f32; 3];
+    for i in 0..3 {
+        let c3 = c2[i] * (1.0 - desat) + luma * desat;
+        c4[i] = (c3 * s.colorize[i]).clamp(0.0, 1.0);
     }
+    c4
+}
+
+/// CPU mirror of the WGSL BL2 `Tonemapper_Customizable` + `FLUTBlender` grading chain (converted to
+/// linear for `Rgba8UnormSrgb` swapchain output via exact IEC sRGB-to-linear transfer, including
+/// `effective_hdr_exposure` scaling) for deterministic unit verification (**UNVERIFIED** live).
+pub fn eval_tonemap_and_grade_rgb(linear_rgb: [f32; 3], config: &PostProcessConfig) -> [f32; 3] {
+    let exp = config.effective_hdr_exposure();
+    let c0 = [
+        eval_tonemap_customizable_channel(linear_rgb[0] * exp),
+        eval_tonemap_customizable_channel(linear_rgb[1] * exp),
+        eval_tonemap_customizable_channel(linear_rgb[2] * exp),
+    ];
+    let c4 = eval_flut_blender_grade_gamma(c0, &config.settings);
     [
-        (pow_f32(graded_srgb[0].clamp(0.0, 1.0), 2.2) * s.colorize[0]).clamp(0.0, 1.0),
-        (pow_f32(graded_srgb[1].clamp(0.0, 1.0), 2.2) * s.colorize[1]).clamp(0.0, 1.0),
-        (pow_f32(graded_srgb[2].clamp(0.0, 1.0), 2.2) * s.colorize[2]).clamp(0.0, 1.0),
+        srgb_to_linear_exact_f32(c4[0]),
+        srgb_to_linear_exact_f32(c4[1]),
+        srgb_to_linear_exact_f32(c4[2]),
     ]
 }
 
@@ -1708,7 +1824,7 @@ impl PostProcessPass {
             label: Some("postprocess ssao shader"),
             source: wgpu::ShaderSource::Wgsl(SSAO_SHADER.into()),
         });
-        let resolve_wgsl = resolve_shader_wgsl();
+        let resolve_wgsl = resolve_shader_wgsl_for_format(output_format.is_srgb());
         let resolve_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("postprocess resolve shader"),
             source: wgpu::ShaderSource::Wgsl(resolve_wgsl.into()),
@@ -3638,7 +3754,6 @@ mod down_post_process_tests {
         assert!(errs.is_empty(), "unexpected wgpu errors: {errs:?}");
     }
 }
-
 #[cfg(test)]
 mod igpu_render_scale_tests {
     //! Lane PERF-R2-DEPTH-PREPASS-IGPU synthetic unit and live `wgpu` tests for internal 3D
@@ -3905,5 +4020,491 @@ mod igpu_render_scale_tests {
 
         let errs = errors.lock().unwrap();
         assert!(errs.is_empty(), "unexpected wgpu errors: {errs:?}");
+    }
+}
+
+#[cfg(test)]
+mod l7_uber_postprocess_tests {
+    //! Loop 7 Lane L7-1 synthetic unit and headless GPU tests verifying BL2's compiled D3D9
+    //! `TBloomGather`, `FUberPostProcessBlend`, `Tonemapper_Customizable`, and `FLUTBlender`
+    //! equations (AI-assisted: Antigravity / Gemini 4 Neon).
+
+    use super::*;
+    use crate::executor::block_on;
+
+    fn headless() -> Option<(wgpu::Device, wgpu::Queue, std::sync::Arc<std::sync::Mutex<Vec<String>>>)> {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        })?;
+        let (device, queue) =
+            block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
+        let errors = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = std::sync::Arc::clone(&errors);
+        device.on_uncaptured_error(std::sync::Arc::new(move |e: wgpu::Error| {
+            if let Ok(mut list) = sink.lock() {
+                list.push(e.to_string());
+            }
+        }));
+        Some((device, queue, errors))
+    }
+
+    fn readback_rgba8(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tex: &wgpu::Texture,
+        w: u32,
+        h: u32,
+    ) -> Vec<u8> {
+        let unpadded = w * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded = unpadded.div_ceil(align) * align;
+        let buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("l7 postprocess readback"),
+            size: (padded * h) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("l7 postprocess copy"),
+        });
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit([enc.finish()]);
+        let slice = buf.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().unwrap().unwrap();
+        let data = slice.get_mapped_range().unwrap();
+        let mut out = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h as usize {
+            let src_off = y * padded as usize;
+            let dst_off = y * unpadded as usize;
+            out[dst_off..dst_off + unpadded as usize]
+                .copy_from_slice(&data[src_off..src_off + unpadded as usize]);
+        }
+        drop(data);
+        buf.unmap();
+        out
+    }
+
+    #[test]
+    fn tonemap_customizable_is_c1_continuous_strictly_monotonic_and_reaches_range_14() {
+        assert_eq!(eval_tonemap_customizable_channel(0.0), 0.0);
+        assert_eq!(eval_tonemap_customizable_channel(-1.0), 0.0);
+        assert_eq!(eval_tonemap_customizable_channel(f32::NAN), 0.0);
+
+        // Verify C0 value continuity and C1 slope continuity across TONEMAP_SPLICE_Z.
+        let eps = 1e-4f32;
+        let v_lo = eval_tonemap_customizable_channel(TONEMAP_SPLICE_Z - eps);
+        let v_at = eval_tonemap_customizable_channel(TONEMAP_SPLICE_Z);
+        let v_hi = eval_tonemap_customizable_channel(TONEMAP_SPLICE_Z + eps);
+        assert!((v_at - v_lo).abs() < 2e-4 && (v_hi - v_at).abs() < 2e-4);
+        let slope_lo = (v_at - v_lo) / eps;
+        let slope_hi = (v_hi - v_at) / eps;
+        assert!(
+            (slope_lo - slope_hi).abs() < 2e-3,
+            "Tonemapper_Customizable must be C1-continuous at z={TONEMAP_SPLICE_Z}: slope_lo={slope_lo}, slope_hi={slope_hi}"
+        );
+
+        // Strict monotonicity across [0.0, 14.0] and hits 1.0 cleanly at Range = 14.0.
+        let mut prev = 0.0f32;
+        for step in 1..=280 {
+            let c = (step as f32) * (BL2_TONEMAPPER_RANGE / 280.0);
+            let cur = eval_tonemap_customizable_channel(c);
+            assert!(cur > prev, "must stay strictly monotonic at c={c}: {prev} -> {cur}");
+            prev = cur;
+        }
+        assert!(
+            (eval_tonemap_customizable_channel(BL2_TONEMAPPER_RANGE) - 1.0).abs() < 1e-5,
+            "f(Range=14) must hit 1.0 cleanly"
+        );
+        assert_eq!(eval_tonemap_customizable_channel(100.0), 1.0);
+    }
+
+    #[test]
+    fn bloom_gather_linear_ramp_and_exp2_luma_attenuation_protect_snow_vs_dark_embers() {
+        // TBloomGather 2.0-wide linear ramp: zero <= threshold, 0.5 at threshold+1, 1.0 at threshold+2.
+        assert_eq!(eval_bloom_gather_weight([0.8, 0.8, 0.8], 1.0), 0.0);
+        assert_eq!(eval_bloom_gather_weight([1.0, 0.2, 0.1], 1.0), 0.0);
+        assert!((eval_bloom_gather_weight([2.0, 0.0, 0.0], 1.0) - 0.5).abs() < 1e-6);
+        assert_eq!(eval_bloom_gather_weight([3.0, 0.0, 0.0], 1.0), 1.0);
+        assert_eq!(eval_bloom_gather_weight([8.0, 0.0, 0.0], 1.0), 1.0);
+
+        // FUberPostProcessBlend `exp2(-3 * luma)`: dark embers get near-100% bloom while bright snow is strongly attenuated.
+        let ember_atten = eval_bloom_attenuation([0.02, 0.01, 0.01], BL2_BLOOM_SCREEN_BLEND_THRESHOLD);
+        let snow_atten = eval_bloom_attenuation([0.85, 0.90, 0.98], BL2_BLOOM_SCREEN_BLEND_THRESHOLD);
+        assert!(ember_atten > 0.95, "dark embers must preserve bloom: {ember_atten}");
+        assert!(snow_atten < 0.20, "bright snow must strongly attenuate bloom: {snow_atten}");
+        assert!(ember_atten > snow_atten * 5.0);
+    }
+
+    #[test]
+    fn flut_blender_exact_order_and_midtones_1_1_08_behavior() {
+        // 1. Hard black/white remap: C_0 <= shadows clamps to 0.0, C_0 >= highlights clamps to 1.0.
+        let mut s = PostProcessSettings::default();
+        s.shadows = [0.1, 0.1, 0.1];
+        s.high_lights = [0.9, 0.9, 0.9];
+        assert_eq!(eval_flut_blender_grade_gamma([0.05, 0.10, 0.95], &s), [0.0, 0.0, 1.0]);
+        let mid = eval_flut_blender_grade_gamma([0.5, 0.5, 0.5], &s);
+        assert!((mid[0] - 0.5).abs() < 1e-6);
+
+        // 2. Exact Glacial_P Scene_MidTones = [1.0, 1.0, 0.8] boosts blue midtones cleanly.
+        let mut glacial = PostProcessSettings::default();
+        glacial.mid_tones = [1.0, 1.0, 0.8];
+        let g_out = eval_flut_blender_grade_gamma([0.5, 0.5, 0.5], &glacial);
+        assert!((g_out[0] - 0.5).abs() < 1e-6);
+        assert!((g_out[1] - 0.5).abs() < 1e-6);
+        let expected_b = pow_f32(0.5, 0.8);
+        assert!(
+            (g_out[2] - expected_b).abs() < 1e-6 && g_out[2] > 0.57,
+            "Scene_MidTones=[1,1,0.8] must compute exact pow(0.5, 0.8)={expected_b}, got {:?}",
+            g_out
+        );
+
+        // 3. Rec.601 desaturation weights (0.3, 0.59, 0.11) + Colorize applied last.
+        let mut desat_s = PostProcessSettings::default();
+        desat_s.desaturation = 1.0;
+        desat_s.colorize = [0.8, 1.0, 1.2];
+        let d_out = eval_flut_blender_grade_gamma([1.0, 0.0, 0.0], &desat_s);
+        assert!((d_out[0] - 0.3 * 0.8).abs() < 1e-5, "{d_out:?}");
+        assert!((d_out[1] - 0.3 * 1.0).abs() < 1e-5, "{d_out:?}");
+        assert!((d_out[2] - 0.3 * 1.2).abs() < 1e-5, "{d_out:?}");
+
+        // 4. WGSL check: FLUTBlender always runs after optional LUT sample; no ACES or soft_threshold left.
+        let wgsl_srgb = resolve_shader_wgsl_for_format(true);
+        let wgsl_unorm = resolve_shader_wgsl_for_format(false);
+        assert!(wgsl_srgb.contains("const OUTPUT_IS_SRGB: bool = true;"));
+        assert!(wgsl_unorm.contains("const OUTPUT_IS_SRGB: bool = false;"));
+        assert!(wgsl_srgb.contains("fn tonemap_customizable("));
+        assert!(wgsl_srgb.contains("fn apply_flut_blender_grade("));
+        assert!(wgsl_srgb.contains("exp2(-3.0 * scene_luma)"));
+        assert!(!wgsl_srgb.contains("fn aces_filmic("));
+        assert!(!BLOOM_SHADER.contains("fn soft_threshold("));
+        assert!(BLOOM_SHADER.contains("fn bloom_gather_tap("));
+        let lut_pos = wgsl_srgb.find("sample_lut_256x16_gamma(c0)").expect("LUT sample present");
+        let grade_pos = wgsl_srgb.find("apply_flut_blender_grade(c0)").expect("FLUTBlender grade present");
+        assert!(lut_pos < grade_pos, "LUT must be sampled BEFORE FLUTBlender grading");
+    }
+
+    #[test]
+    fn gpu_flut_blender_applies_over_bound_lut_and_matches_unorm_vs_srgb_without_double_gamma() {
+        let Some((device, queue, errors)) = headless() else {
+            return;
+        };
+        let (w, h) = (32u32, 32u32);
+        let vp = Mat4::IDENTITY;
+
+        // Build R<->B channel-swapping 256x16 LUT so red input becomes blue after LUT.
+        let mut swap_rb = vec![0u8; (LUT_WIDTH * LUT_HEIGHT * 4) as usize];
+        for g in 0..16u32 {
+            let gb = ((g * 255 + 7) / 15) as u8;
+            for b in 0..16u32 {
+                let bb = ((b * 255 + 7) / 15) as u8;
+                for r in 0..16u32 {
+                    let rb = ((r * 255 + 7) / 15) as u8;
+                    let off = ((g * LUT_WIDTH + b * 16 + r) * 4) as usize;
+                    swap_rb[off] = bb;
+                    swap_rb[off + 1] = gb;
+                    swap_rb[off + 2] = rb;
+                    swap_rb[off + 3] = 255;
+                }
+            }
+        }
+
+        let render_solid = |format: wgpu::TextureFormat,
+                            settings: PostProcessSettings,
+                            with_lut: bool,
+                            clear_rgb: [f64; 3]|
+         -> [u8; 4] {
+            let mut pass = PostProcessPass::new(&device, &queue, format).unwrap();
+            *pass.config_mut() = PostProcessConfig::hdr(settings);
+            pass.config_mut().ssao_strength = 0.0;
+            pass.config_mut().ink_strength = 0.0;
+            if with_lut {
+                pass.set_lut_rgba(&device, &queue, &swap_rb).unwrap();
+            }
+            let (hdr_c, hdr_d) = pass.begin_scene(&device, w, h);
+            let out_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("l7 lut/format out"),
+                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let out_view = out_tex.create_view(&Default::default());
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("l7 lut/format test"),
+            });
+            {
+                let _clear = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("clear hdr"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &hdr_c,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color {
+                                r: clear_rgb[0],
+                                g: clear_rgb[1],
+                                b: clear_rgb[2],
+                                a: 1.0,
+                            }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &hdr_d,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(0.05),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+            }
+            pass.encode_resolve(&device, &queue, &mut enc, &out_view, (w, h), &vp, 10.0);
+            queue.submit([enc.finish()]);
+            let rgba = readback_rgba8(&device, &queue, &out_tex, w, h);
+            let off = ((h / 2) * w + (w / 2)) as usize * 4;
+            [rgba[off], rgba[off + 1], rgba[off + 2], rgba[off + 3]]
+        };
+
+        // 1. With R<->B swap LUT bound: red HDR input becomes blue; THEN Scene_MidTones=[1,1,0.8]
+        //    and Scene_Desaturation=1.0 MUST still apply on top of the LUT!
+        let mut s_base = PostProcessSettings::default();
+        s_base.enable_bloom = false;
+        let lut_only = render_solid(wgpu::TextureFormat::Rgba8UnormSrgb, s_base.clone(), true, [0.4, 0.0, 0.0]);
+        assert!(lut_only[2] > 150 && lut_only[0] < 20, "swap LUT must turn red into blue: {lut_only:?}");
+
+        let mut s_mid = s_base.clone();
+        s_mid.mid_tones = [1.0, 1.0, 0.8];
+        let lut_plus_mid = render_solid(wgpu::TextureFormat::Rgba8UnormSrgb, s_mid.clone(), true, [0.2, 0.0, 0.0]);
+        let lut_no_mid = render_solid(wgpu::TextureFormat::Rgba8UnormSrgb, s_base.clone(), true, [0.2, 0.0, 0.0]);
+        assert!(
+            lut_plus_mid[2] > lut_no_mid[2] + 8,
+            "FLUTBlender Scene_MidTones=[1,1,0.8] must boost blue ON TOP of bound LUT: base={lut_no_mid:?}, mid={lut_plus_mid:?}"
+        );
+
+        let mut s_desat = s_base.clone();
+        s_desat.desaturation = 1.0;
+        let lut_plus_desat = render_solid(wgpu::TextureFormat::Rgba8UnormSrgb, s_desat, true, [0.4, 0.0, 0.0]);
+        assert!(
+            lut_plus_desat[0].abs_diff(lut_plus_desat[1]) <= 2 && lut_plus_desat[1].abs_diff(lut_plus_desat[2]) <= 2,
+            "FLUTBlender desaturation=1.0 must neutralize LUT-swapped blue to grey: {lut_plus_desat:?}"
+        );
+
+        // 2. Zero double-gamma proof: Rgba8UnormSrgb and Rgba8Unorm display bytes must match within <= 1 LSB!
+        let px_srgb = render_solid(wgpu::TextureFormat::Rgba8UnormSrgb, s_mid.clone(), false, [0.25, 0.18, 0.12]);
+        let px_unorm = render_solid(wgpu::TextureFormat::Rgba8Unorm, s_mid, false, [0.25, 0.18, 0.12]);
+        for ch in 0..3 {
+            assert!(
+                px_srgb[ch].abs_diff(px_unorm[ch]) <= 1,
+                "Rgba8UnormSrgb ({px_srgb:?}) and Rgba8Unorm ({px_unorm:?}) must match within 1 LSB on ch {ch}"
+            );
+        }
+
+        assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+    }
+
+    #[test]
+    fn gpu_bloom_exp2_attenuation_glows_on_dark_embers_without_washing_out_bright_snow() {
+        let Some((device, queue, errors)) = headless() else {
+            return;
+        };
+
+        // Synthetic 128x64 HDR scene:
+        //   - Left half (x < 64): dark ember backdrop [0.02, 0.02, 0.02] with bright red emissive bar [6, 0, 0] at x in [28..36]
+        //   - Right half (x >= 64): bright snow backdrop [0.85, 0.85, 0.85] with identical bright red emissive bar [6, 0, 0] at x in [92..100]
+        const BLOOM_SCENE_WGSL: &str = r#"
+@vertex
+fn vs_b(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
+    let x = f32((idx & 1u) << 2u) - 1.0;
+    let y = f32((idx & 2u) << 1u) - 1.0;
+    return vec4<f32>(x, y, 0.0, 1.0);
+}
+struct FsOut {
+    @location(0) color: vec4<f32>,
+    @builtin(frag_depth) depth: f32,
+};
+@fragment
+fn fs_b(@builtin(position) pos: vec4<f32>) -> FsOut {
+    var out: FsOut;
+    out.depth = 0.05;
+    let x = pos.x;
+    if ((x >= 28.0 && x < 36.0) || (x >= 92.0 && x < 100.0)) {
+        out.color = vec4<f32>(6.0, 0.0, 0.0, 1.0);
+    } else if (x < 64.0) {
+        out.color = vec4<f32>(0.02, 0.02, 0.02, 1.0);
+    } else {
+        out.color = vec4<f32>(0.85, 0.85, 0.85, 1.0);
+    }
+    return out;
+}
+"#;
+        let (w, h) = (128u32, 64u32);
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("l7 bloom test scene"),
+            source: wgpu::ShaderSource::Wgsl(BLOOM_SCENE_WGSL.into()),
+        });
+        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("l7 bloom test layout"),
+            bind_group_layouts: &[],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("l7 bloom test pipeline"),
+            layout: Some(&layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_b"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Always),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_b"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: SCENE_HDR_FORMAT,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let out_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("l7 bloom test out"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let out_view = out_tex.create_view(&Default::default());
+        let vp = Mat4::IDENTITY;
+
+        let run_pass = |enable_bloom: bool| -> Vec<u8> {
+            let mut pass =
+                PostProcessPass::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb).unwrap();
+            let mut s = PostProcessSettings::default();
+            s.enable_bloom = enable_bloom;
+            s.bloom_scale = 1.0;
+            s.bloom_threshold = 1.0;
+            *pass.config_mut() = PostProcessConfig::hdr(s);
+            pass.config_mut().ssao_strength = 0.0;
+            pass.config_mut().ink_strength = 0.0;
+            let (hdr_c, hdr_d) = pass.begin_scene(&device, w, h);
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("l7 bloom run"),
+            });
+            {
+                let mut rp = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("render bloom scene"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &hdr_c,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &hdr_d,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(0.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+                rp.set_pipeline(&pipeline);
+                rp.draw(0..3, 0..1);
+            }
+            pass.encode_resolve(&device, &queue, &mut enc, &out_view, (w, h), &vp, 10.0);
+            queue.submit([enc.finish()]);
+            readback_rgba8(&device, &queue, &out_tex, w, h)
+        };
+
+        let img_on = run_pass(true);
+        let img_off = run_pass(false);
+        let px = |buf: &[u8], x: u32, y: u32| -> [u8; 4] {
+            let off = ((y * w + x) * 4) as usize;
+            [buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]
+        };
+
+        // Compare red halo 6 px beside each emissive bar (x=22 on dark embers vs x=86 on bright snow).
+        let dark_on = px(&img_on, 22, 32);
+        let dark_off = px(&img_off, 22, 32);
+        let snow_on = px(&img_on, 86, 32);
+        let snow_off = px(&img_off, 86, 32);
+
+        let dark_delta = dark_on[0].saturating_sub(dark_off[0]);
+        let snow_delta = snow_on[0].saturating_sub(snow_off[0]);
+        assert!(
+            dark_delta >= 25,
+            "dark ember backdrop beside bright emissive must bloom strongly: on={dark_on:?} off={dark_off:?}"
+        );
+        assert!(
+            snow_delta <= 8 && dark_delta > snow_delta * 3,
+            "exp2(-3*luma) must keep bright snow free of bloom washout vs dark embers: dark_delta={dark_delta} snow_delta={snow_delta} (snow on={snow_on:?} off={snow_off:?})"
+        );
+
+        assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
     }
 }
