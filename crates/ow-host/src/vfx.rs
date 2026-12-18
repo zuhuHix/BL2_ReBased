@@ -66,11 +66,29 @@ const SPARK_GRAVITY: f32 = 420.0;
 
 /// Default Siren purple/magenta linear RGB tint for Maya's Phaselock vortex (**UNVERIFIED** host approximation).
 pub const DEFAULT_PHASELOCK_COLOR: [f32; 3] = [0.82, 0.20, 1.0];
+/// Installed `LiftActionSkill.BubbleFXScale` divisor (`DrawScale = Bounds.SphereRadius / 66.7`;
+/// `docs/verification/NATIVE_PHASELOCK_PRESENTATION.md`, **UNVERIFIED** against live capture).
+pub const PHASELOCK_BUBBLE_BASE_RADIUS_UU: f32 = 66.7;
+/// Default duration (seconds) of the Phaselock `SphereCollapse` ramp before release
+/// (`docs/verification/NATIVE_PHASELOCK_PRESENTATION.md`, **UNVERIFIED**).
+pub const PHASELOCK_COLLAPSE_DURATION_SEC: f32 = 2.0;
+/// Maximum `SphereCollapse` parameter value reached at release (`0.0 -> 0.75`;
+/// `docs/verification/NATIVE_PHASELOCK_PRESENTATION.md`, **UNVERIFIED**).
+pub const PHASELOCK_MAX_COLLAPSE_VALUE: f32 = 0.75;
+/// Procedural outer containment bubble mesh radius multiplier in [`build_phaselock_vortex_mesh`].
+const PHASELOCK_OUTER_BUBBLE_MESH_RADIUS: f32 = 1.48;
 
-/// Default ballistic brass shell casing lifetime in seconds (**UNVERIFIED** host approximation).
-pub const DEFAULT_CASING_DURATION: f32 = 0.55;
-/// Downward gravity applied to ejected shell casings in uu/s^2 (**UNVERIFIED** host approximation).
-const CASING_GRAVITY: f32 = 680.0;
+/// Ballistic brass shell casing lifetime in seconds (from cooked `Assault_Shells` in
+/// `docs/verification/WEAPON_VISUALS.md`; host visual presentation remains **UNVERIFIED**).
+pub const DEFAULT_CASING_DURATION: f32 = 0.35;
+/// World-space vertical gravity acceleration applied to ejected shell casings in uu/s^2
+/// (midpoint of cooked `Assault_Shells` `-650..-400 cm/s^2`; **UNVERIFIED**).
+pub const CASING_GRAVITY_Z_UU_S2: f32 = -525.0;
+/// Cooked `Assault_Shells` ejection velocity bounds `(x_fwd, y_right, z_up)` in uu/s
+/// (`docs/verification/WEAPON_VISUALS.md`; socket orientation fit remains **UNVERIFIED**).
+pub const CASING_VEL_X_RANGE_UU_S: (f32, f32) = (125.0, 225.0);
+pub const CASING_VEL_Y_RANGE_UU_S: (f32, f32) = (100.0, 140.0);
+pub const CASING_VEL_Z_RANGE_UU_S: (f32, f32) = (120.0, 175.0);
 /// Warm metallic brass HDR linear RGB colour for ejected shell casings (**UNVERIFIED** host approximation).
 const DEFAULT_CASING_COLOR: [f32; 3] = [2.35, 1.82, 0.62];
 
@@ -213,12 +231,13 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     var mask = 0.0;
 
     if (shape < 0.5) {
-        // Bullet tracer beam: hot core + soft outer glow, tapered smoothly at tail and head (UNVERIFIED).
+        // Bullet tracer beam: hot core + soft outer glow, tapered smoothly at tail, head, and sides (UNVERIFIED).
         let core = exp(-uv.x * uv.x * 14.0);
         let glow = exp(-uv.x * uv.x * 2.8) * 0.45;
         let tail_taper = smoothstep(-1.0, -0.35, uv.y);
         let head_taper = 1.0 - smoothstep(0.72, 1.0, uv.y);
-        mask = (core + glow) * tail_taper * head_taper;
+        let side_taper = 1.0 - smoothstep(0.75, 1.0, abs(uv.x));
+        mask = (core + glow) * tail_taper * head_taper * side_taper;
         rgb = mix(in.color.rgb, vec3<f32>(1.0, 0.98, 0.90) * 2.5, clamp(core * 0.65, 0.0, 1.0));
     } else if (shape < 1.5) {
         // Muzzle flash warm-amber starburst billboard (UNVERIFIED).
@@ -231,7 +250,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let rays = spikes_a * 0.65 + spikes_b * 0.35;
         let core = exp(-r * r * 11.0);
         let flare = exp(-r * 2.9) * (0.35 + 0.65 * rays) * (1.0 - smoothstep(0.15, 1.0, r));
-        mask = clamp(core + flare, 0.0, 1.0);
+        let outer_cut = 1.0 - smoothstep(0.75, 1.0, r);
+        mask = clamp(core + flare, 0.0, 1.0) * outer_cut;
         rgb = mix(in.color.rgb, vec3<f32>(1.0, 0.96, 0.85) * 3.0, clamp(core * 0.75, 0.0, 1.0));
     } else if (shape < 2.5) {
         // Impact spark glow (UNVERIFIED).
@@ -252,7 +272,8 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let top_fade = pow(clamp(1.0 - t_h, 0.0, 1.0), 1.35);
         let bottom_fade = smoothstep(0.0, 0.04, t_h);
         let shimmer = 0.86 + 0.14 * sin(t_h * 18.0 - phase * 4.5);
-        mask = (core + halo + base_flare * halo) * top_fade * bottom_fade * shimmer;
+        let side_fade = 1.0 - smoothstep(0.72, 1.0, abs(uv.x));
+        mask = (core + halo + base_flare * halo) * top_fade * bottom_fade * side_fade * shimmer;
         rgb = mix(in.color.rgb * 1.45, vec3<f32>(1.0, 0.99, 0.96) * 2.1, clamp(core * 0.58, 0.0, 1.0));
     } else if (shape < 4.5) {
         // Floating 3D loot pickup core gem: crisp diamond energy core + soft pulsing halo (UNVERIFIED).
@@ -351,9 +372,10 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let soft_halo = exp(-r * r * 5.2) * 0.45;
         let outer_cut = 1.0 - smoothstep(0.62, 0.98, r);
         mask = clamp((core * 0.92 + soft_halo) * outer_cut, 0.0, 1.0);
-        rgb = mix(in.color.rgb, vec3<f32>(0.98, 1.00, 1.04), clamp(core * 0.58, 0.0, 1.0));
+        let core_tint = min(in.color.rgb * 1.18, vec3<f32>(0.90, 0.94, 0.98));
+        rgb = mix(in.color.rgb, core_tint, clamp(core * 0.45, 0.0, 1.0));
     } else if (shape < 12.5) {
-        // Elongated soft wind-swept translucent snow gust / spindrift wisp with zero square border (UNVERIFIED).
+        // Elongated soft wind-swept translucent snow gust / spindrift wisp with zero square or blob border (UNVERIFIED).
         let e_uv = vec2<f32>(uv.x, uv.y * 2.25);
         let er = length(e_uv);
         if (er >= 1.0) {
@@ -363,7 +385,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let streak_a = 0.5 + 0.5 * sin(uv.x * 5.2 - phase * 2.4 + uv.y * 2.6);
         let streak_b = 0.5 + 0.5 * cos(uv.x * 8.4 - phase * 3.1 - uv.y * 4.2);
         let wisp = 0.50 + 0.32 * streak_a + 0.18 * streak_b;
-        mask = clamp(pow(radial, 1.40) * wisp, 0.0, 1.0);
+        mask = clamp(pow(radial, 1.85) * wisp, 0.0, 1.0);
         let highlight = 0.92 + 0.12 * clamp(uv.y * 0.5 + 0.5, 0.0, 1.0);
         rgb = in.color.rgb * highlight;
     } else if (shape < 13.5) {
@@ -386,17 +408,21 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         rgb = mix(in.color.rgb, hot_core, clamp(core * 0.65, 0.0, 1.0));
     } else if (shape < 14.5) {
         // Vertical falling icicle-melt water or oil droplet teardrop with soft specular glint (UNVERIFIED).
+        if (r >= 1.0) {
+            discard;
+        }
         let t_h = clamp((uv.y + 1.0) * 0.5, 0.0, 1.0);
         let half_w = mix(0.42, 0.12, pow(t_h, 1.35));
         let dx = uv.x / max(half_w, 0.08);
-        let dy = (uv.y + 0.15) * 1.15;
+        let dy = (uv.y + 0.12) * 1.22;
         let dr = length(vec2<f32>(dx, dy));
         if (dr >= 1.0) {
             discard;
         }
-        let body = 1.0 - smoothstep(0.30, 0.98, dr);
+        let body = 1.0 - smoothstep(0.30, 0.96, dr);
+        let outer_cut = 1.0 - smoothstep(0.75, 0.98, r);
         let glint = exp(-dot(uv - vec2<f32>(-0.10, -0.18), uv - vec2<f32>(-0.10, -0.18)) * 32.0);
-        mask = clamp(body, 0.0, 1.0);
+        mask = clamp(body * outer_cut, 0.0, 1.0);
         rgb = in.color.rgb + vec3<f32>(0.55, 0.68, 0.78) * (glint * 0.65);
     } else if (shape < 15.5) {
         // Radiant un-inked additive optical beacon flare (e.g. Claptrap antenna cyan-emerald orb +
@@ -425,6 +451,12 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         rgb = in.color.rgb;
     }
 
+    rgb = max(rgb, vec3<f32>(0.0));
+    // Guard against any non-shadow quad emitting a pitch-black opaque rectangle (UNVERIFIED safety floor).
+    let peak_rgb = max(rgb.r, max(rgb.g, rgb.b));
+    if (shape < 15.5 && peak_rgb <= 0.005) {
+        discard;
+    }
     let alpha = clamp(mask * in.color.a, 0.0, 1.0);
     if (alpha <= 0.001) {
         discard;
@@ -444,7 +476,7 @@ struct PhaselockUniform {
     camera_time: vec4<f32>,
     // rgb = linear Siren tint, a = envelope opacity [0, 1]
     color_alpha: vec4<f32>,
-    // x = scale_in, y = fade_out, z = progress, w = pulse
+    // x = scale_in, y = fade_out, z = sphere_collapse (0.0 -> 0.75 over final 2.0 s), w = pulse
     anim_params: vec4<f32>,
 };
 
@@ -505,7 +537,9 @@ fn animate_dir(v: vec3<f32>, part: f32, t: f32) -> vec3<f32> {
 @vertex
 fn vs_phaselock(v: VertexIn) -> VertexOut {
     let t = u.camera_time.w;
-    let local_pos = animate_dir(v.position, v.part, t);
+    let collapse = clamp(u.anim_params.z, 0.0, 0.75);
+    let bubble_pull = select(1.0, 1.0 - collapse * 0.42, v.part >= 2.5);
+    let local_pos = animate_dir(v.position, v.part, t) * bubble_pull;
     let local_nrm = normalize(animate_dir(v.normal, v.part, t));
     let world_pos = u.center_radius.xyz + local_pos * u.center_radius.w;
 
@@ -574,10 +608,11 @@ fn fs_phaselock(in: VertexOut) -> @location(0) vec4<f32> {
         let band_b = max(0.5 + 0.5 * cos(in.uv.y * TAU * 8.0 - in.uv.x * TAU * 3.0 + t * 2.1), 0.0);
         let arcane_band = pow(band_a, 4.0) * 0.65 + pow(band_b, 5.0) * 0.35;
 
+        let collapse = clamp(u.anim_params.z, 0.0, 0.75);
         rgb = mix(deep_violet, siren_magenta, clamp(crisp_rim * 0.75 + arcane_band * 0.4, 0.0, 1.0));
-        rgb = mix(rgb, arcane_cyan, clamp(arcane_band * crisp_rim * 0.55, 0.0, 0.50));
-        rgb = rgb * (0.52 + 0.48 * crisp_rim);
-        layer_alpha = soft_shell * 0.45 + crisp_rim * 0.44 + arcane_band * (0.10 + 0.18 * crisp_rim);
+        rgb = mix(rgb, arcane_cyan, clamp(arcane_band * crisp_rim * 0.55 + collapse * 0.25, 0.0, 0.55));
+        rgb = rgb * (0.52 + 0.48 * crisp_rim + 0.16 * collapse);
+        layer_alpha = soft_shell * 0.45 + crisp_rim * (0.44 + 0.14 * collapse) + arcane_band * (0.10 + 0.18 * crisp_rim);
     }
 
     let final_alpha = clamp(layer_alpha * u.color_alpha.a, 0.0, 0.85);
@@ -603,6 +638,34 @@ pub struct PhaselockOrb {
     pub duration: f32,
     /// Linear RGB glow tint (defaults to [`DEFAULT_PHASELOCK_COLOR`]).
     pub color: [f32; 3],
+    /// Optional explicit `SphereCollapse` parameter override in `0.0..=PHASELOCK_MAX_COLLAPSE_VALUE`
+    /// (`None` uses the automatic `0.0 -> 0.75` ramp over the final `2.0 s`; **UNVERIFIED**).
+    pub sphere_collapse: Option<f32>,
+}
+
+/// Computes the Phaselock bubble draw scale (`Bounds.SphereRadius / PHASELOCK_BUBBLE_BASE_RADIUS_UU`)
+/// from a target's mesh bounding sphere radius in uu (`docs/verification/NATIVE_PHASELOCK_PRESENTATION.md`,
+/// **UNVERIFIED**). Returns `None` if `bounds_sphere_radius_uu` is non-finite or `<= 0.0`.
+pub fn phaselock_bubble_draw_scale(bounds_sphere_radius_uu: f32) -> Option<f32> {
+    if !bounds_sphere_radius_uu.is_finite() || bounds_sphere_radius_uu <= 0.0 {
+        return None;
+    }
+    let scale = bounds_sphere_radius_uu / PHASELOCK_BUBBLE_BASE_RADIUS_UU;
+    scale.is_finite().then_some(scale)
+}
+
+/// Evaluates the clamped `SphereCollapse` ramp (`0.0 -> 0.75`) over the final `2.0 s` of a Phaselock
+/// hold (`docs/verification/NATIVE_PHASELOCK_PRESENTATION.md`, **UNVERIFIED**).
+pub fn evaluate_phaselock_sphere_collapse(remaining: f32, duration: f32) -> f32 {
+    if !remaining.is_finite() || !duration.is_finite() || duration <= 0.0 {
+        return 0.0;
+    }
+    let window = PHASELOCK_COLLAPSE_DURATION_SEC.min(duration);
+    if window <= 0.0 || remaining >= window {
+        return 0.0;
+    }
+    let t = ((window - remaining.max(0.0)) / window).clamp(0.0, 1.0);
+    t * PHASELOCK_MAX_COLLAPSE_VALUE
 }
 
 impl PhaselockOrb {
@@ -623,12 +686,38 @@ impl PhaselockOrb {
             remaining: duration,
             duration,
             color: DEFAULT_PHASELOCK_COLOR,
+            sphere_collapse: None,
         })
+    }
+
+    /// Builds a validated Phaselock orb scaled from a target mesh's `Bounds.SphereRadius` using
+    /// `DrawScale = Bounds.SphereRadius / PHASELOCK_BUBBLE_BASE_RADIUS_UU` (`66.7`;
+    /// `docs/verification/NATIVE_PHASELOCK_PRESENTATION.md`, **UNVERIFIED**).
+    pub fn from_bounds_sphere(
+        position: [f32; 3],
+        bounds_sphere_radius_uu: f32,
+        duration: f32,
+    ) -> Option<Self> {
+        let draw_scale = phaselock_bubble_draw_scale(bounds_sphere_radius_uu)?;
+        let radius = (PHASELOCK_BUBBLE_BASE_RADIUS_UU * draw_scale) / PHASELOCK_OUTER_BUBBLE_MESH_RADIUS;
+        Self::new(position, radius, duration)
     }
 
     pub fn with_color(mut self, color: [f32; 3]) -> Self {
         self.color = color;
         self
+    }
+
+    /// Sets an optional explicit `SphereCollapse` override (`0.0..=0.75`); pass `None` to use the
+    /// automatic final-`2.0 s` ramp (`docs/verification/NATIVE_PHASELOCK_PRESENTATION.md`, **UNVERIFIED**).
+    pub fn with_sphere_collapse(mut self, sphere_collapse: Option<f32>) -> Self {
+        self.sphere_collapse = sphere_collapse;
+        self
+    }
+
+    /// Effective bubble draw scale relative to [`PHASELOCK_BUBBLE_BASE_RADIUS_UU`] (`66.7 uu`).
+    pub fn bubble_draw_scale(&self) -> f32 {
+        (self.radius * PHASELOCK_OUTER_BUBBLE_MESH_RADIUS) / PHASELOCK_BUBBLE_BASE_RADIUS_UU
     }
 
     fn is_valid(&self) -> bool {
@@ -640,6 +729,7 @@ impl PhaselockOrb {
             && self.remaining.is_finite()
             && self.remaining >= 0.0
             && is_non_negative_3(self.color)
+            && self.sphere_collapse.is_none_or(|c| c.is_finite() && c >= 0.0)
     }
 }
 
@@ -658,12 +748,14 @@ pub struct PhaselockAnimState {
     pub progress: f32,
     /// Sustained harmonic breathing multiplier around `1.0`.
     pub pulse: f32,
+    /// `SphereCollapse` contraction parameter ramping `0.0 -> 0.75` over the final `2.0 s` (**UNVERIFIED**).
+    pub sphere_collapse: f32,
     /// Simulation time in seconds driving counter-rotation and shader scroll.
     pub sim_time: f32,
 }
 
 /// Evaluates the deterministic 3D Phaselock animation envelope (cast scale-in, sustained breathing pulse,
-/// and end-of-duration collapse fade-out).
+/// final-`2.0 s` `SphereCollapse` ramp, and end-of-duration collapse fade-out).
 pub fn evaluate_phaselock_anim(orb: &PhaselockOrb, sim_time: f32) -> PhaselockAnimState {
     let t = if sim_time.is_finite() { sim_time } else { 0.0 };
     let age = (orb.duration - orb.remaining).max(0.0);
@@ -683,9 +775,18 @@ pub fn evaluate_phaselock_anim(orb: &PhaselockOrb, sim_time: f32) -> PhaselockAn
     let out_lin = (orb.remaining / 0.28).clamp(0.0, 1.0);
     let fade_out = out_lin * out_lin * (3.0 - 2.0 * out_lin);
 
+    let sphere_collapse = match orb.sphere_collapse {
+        Some(c) if c.is_finite() => c.clamp(0.0, PHASELOCK_MAX_COLLAPSE_VALUE),
+        _ => evaluate_phaselock_sphere_collapse(orb.remaining, orb.duration),
+    };
+    let collapse_shrink = 1.0 - 0.32 * sphere_collapse;
+
     let pulse = 1.0 + 0.045 * sin_f64(f64::from(t) * 5.2) as f32;
-    let radius_scale =
-        ((0.25 + 0.75 * scale_in + settle_bump) * (0.35 + 0.65 * fade_out) * pulse).max(0.05);
+    let radius_scale = ((0.25 + 0.75 * scale_in + settle_bump)
+        * (0.35 + 0.65 * fade_out)
+        * collapse_shrink
+        * pulse)
+        .max(0.05);
     let effective_radius = orb.radius * radius_scale;
     let alpha = (scale_in * fade_out).clamp(0.0, 1.0);
 
@@ -696,6 +797,7 @@ pub fn evaluate_phaselock_anim(orb: &PhaselockOrb, sim_time: f32) -> PhaselockAn
         fade_out,
         progress,
         pulse,
+        sphere_collapse,
         sim_time: t,
     }
 }
@@ -1131,7 +1233,7 @@ impl VfxState {
             c.position[0] += c.velocity[0] * dt;
             c.position[1] += c.velocity[1] * dt;
             c.position[2] += c.velocity[2] * dt;
-            c.velocity[2] -= CASING_GRAVITY * dt;
+            c.velocity[2] += CASING_GRAVITY_Z_UU_S2 * dt;
             c.roll_rad += c.angular_vel * dt;
             is_finite_3(c.position) && is_finite_3(c.velocity) && c.roll_rad.is_finite()
         });
@@ -1264,7 +1366,7 @@ impl VfxState {
     }
 
     /// Spawns a complete elemental weapon shot (element-tinted muzzle flash, tracer beam, impact spark burst) and
-    /// optionally ejects a spinning ballistic brass shell casing (`0.55 s` lifetime, strictly bounded within
+    /// optionally ejects a spinning ballistic brass shell casing (`0.35 s` lifetime, strictly bounded within
     /// [`MAX_VFX_QUADS`]; **UNVERIFIED** host approximation).
     ///
     /// Rejects non-finite coordinates or coinciding `muzzle_world` and `impact_world` (`false`).
@@ -1343,13 +1445,21 @@ impl VfxState {
                 (f64::from(muzzle_world[2]) - shot_dir[2] * 10.0 + right[2] * 4.0 + up[2] * 1.5)
                     as f32,
             ];
-            let right_speed = 92.0 + f64::from(self.next_unit()) * 58.0;
-            let up_speed = 82.0 + f64::from(self.next_unit()) * 52.0;
-            let fwd_jitter = -28.0 + f64::from(self.next_unit()) * 44.0;
+            // Cooked Assault_Shells start velocity (125..225, 100..140, 120..175) uu/s along
+            // weapon (forward, right, up); socket orientation fit remains UNVERIFIED.
+            let fwd_speed = f64::from(CASING_VEL_X_RANGE_UU_S.0)
+                + f64::from(self.next_unit())
+                    * f64::from(CASING_VEL_X_RANGE_UU_S.1 - CASING_VEL_X_RANGE_UU_S.0);
+            let right_speed = f64::from(CASING_VEL_Y_RANGE_UU_S.0)
+                + f64::from(self.next_unit())
+                    * f64::from(CASING_VEL_Y_RANGE_UU_S.1 - CASING_VEL_Y_RANGE_UU_S.0);
+            let up_speed = f64::from(CASING_VEL_Z_RANGE_UU_S.0)
+                + f64::from(self.next_unit())
+                    * f64::from(CASING_VEL_Z_RANGE_UU_S.1 - CASING_VEL_Z_RANGE_UU_S.0);
             let vel = [
-                (right[0] * right_speed + up[0] * up_speed + shot_dir[0] * fwd_jitter) as f32,
-                (right[1] * right_speed + up[1] * up_speed + shot_dir[1] * fwd_jitter) as f32,
-                (right[2] * right_speed + up[2] * up_speed + shot_dir[2] * fwd_jitter) as f32,
+                (shot_dir[0] * fwd_speed + right[0] * right_speed + up[0] * up_speed) as f32,
+                (shot_dir[1] * fwd_speed + right[1] * right_speed + up[1] * up_speed) as f32,
+                (shot_dir[2] * fwd_speed + right[2] * right_speed + up[2] * up_speed) as f32,
             ];
             let init_roll = self.next_unit() * std::f32::consts::TAU;
             let spin_sign = if self.next_unit() < 0.5 { -1.0 } else { 1.0 };
@@ -2026,6 +2136,15 @@ pub fn build_ambient_vfx_vertices(
         let mut bytes = Vec::with_capacity(take_n * 4 * VFX_VERTEX_BYTES);
         let mut count = 0usize;
         for q in list.iter().take(take_n) {
+            if !q.color.iter().all(|v| v.is_finite())
+                || q.color[0] < 0.0
+                || q.color[1] < 0.0
+                || q.color[2] < 0.0
+                || q.color[3] <= 0.002
+                || q.color[0].max(q.color[1]).max(q.color[2]) <= 0.005
+            {
+                continue;
+            }
             push_billboard(
                 &mut bytes,
                 &mut count,
@@ -2073,7 +2192,7 @@ fn encode_phaselock_uniform(
         anim.alpha,
         anim.scale_in,
         anim.fade_out,
-        anim.progress,
+        anim.sphere_collapse,
         anim.pulse,
     ] {
         bytes.extend_from_slice(&v.to_le_bytes());
@@ -2846,5 +2965,112 @@ mod glacial_vfx_tests {
         let flare_shape = f32::from_le_bytes(add_bytes[36..40].try_into().unwrap());
         assert!((shadow_shape - SHAPE_GROUND_SHADOW).abs() < 1e-4);
         assert!((flare_shape - SHAPE_BEACON_FLARE).abs() < 1e-4);
+    }
+
+    #[test]
+    fn quad_shader_softens_snow_gust_and_guards_against_pitch_black_quads() {
+        assert!(
+            QUAD_SHADER.contains("pow(radial, 1.85)"),
+            "SHAPE_SNOW_GUST must use pow(radial, 1.85) falloff"
+        );
+        assert!(
+            QUAD_SHADER.contains("shape < 15.5 && peak_rgb <= 0.005"),
+            "QUAD_SHADER must discard pitch-black non-shadow quads"
+        );
+    }
+
+    #[test]
+    fn shell_casing_ballistics_match_cooked_lifetime_velocity_and_gravity() {
+        assert_eq!(DEFAULT_CASING_DURATION, 0.35);
+        assert_eq!(CASING_GRAVITY_Z_UU_S2, -525.0);
+        assert_eq!(CASING_VEL_X_RANGE_UU_S, (125.0, 225.0));
+        assert_eq!(CASING_VEL_Y_RANGE_UU_S, (100.0, 140.0));
+        assert_eq!(CASING_VEL_Z_RANGE_UU_S, (120.0, 175.0));
+
+        // Pure +X shot so local (forward, right, up) align cleanly with world (+X, +Y, +Z).
+        let mut state = VfxState::new();
+        for _ in 0..16 {
+            assert!(state.spawn_elemental_shot_fx(
+                [0.0, 0.0, 50.0],
+                [200.0, 0.0, 50.0],
+                VfxElement::Kinetic,
+                true,
+            ));
+        }
+        assert_eq!(state.casing_count(), 16);
+        for c in &state.casings {
+            assert!((c.duration - 0.35).abs() < 1e-6);
+            assert!(
+                (125.0..=225.0).contains(&c.velocity[0]),
+                "casing vx {} outside 125..=225 uu/s",
+                c.velocity[0]
+            );
+            assert!(
+                (100.0..=140.0).contains(&c.velocity[1]),
+                "casing vy {} outside 100..=140 uu/s",
+                c.velocity[1]
+            );
+            assert!(
+                (120.0..=175.0).contains(&c.velocity[2]),
+                "casing vz {} outside 120..=175 uu/s",
+                c.velocity[2]
+            );
+        }
+
+        // Verify -525 uu/s^2 vertical gravity acceleration over dt = 0.10 s and expiration at 0.35 s.
+        let vz0 = state.casings[0].velocity[2];
+        state.step(0.10);
+        assert_eq!(state.casing_count(), 16);
+        let vz1 = state.casings[0].velocity[2];
+        assert!(
+            ((vz1 - vz0) - (-525.0 * 0.10)).abs() < 1e-3,
+            "expected dvz = -52.5, got {}",
+            vz1 - vz0
+        );
+        state.step(0.24);
+        assert_eq!(state.casing_count(), 16, "casings should survive at age 0.34 s (< 0.35 s)");
+        state.step(0.02);
+        assert_eq!(state.casing_count(), 0, "casings must expire at age >= 0.35 s");
+    }
+
+    #[test]
+    fn phaselock_bubble_scale_and_sphere_collapse_ramp_over_final_two_seconds() {
+        assert!((PHASELOCK_BUBBLE_BASE_RADIUS_UU - 66.7).abs() < 1e-5);
+        assert_eq!(phaselock_bubble_draw_scale(0.0), None);
+        assert_eq!(phaselock_bubble_draw_scale(-10.0), None);
+        assert_eq!(phaselock_bubble_draw_scale(f32::NAN), None);
+
+        let scale_unit = phaselock_bubble_draw_scale(66.7).unwrap();
+        assert!((scale_unit - 1.0).abs() < 1e-5);
+        let scale_large = phaselock_bubble_draw_scale(133.4).unwrap();
+        assert!((scale_large - 2.0).abs() < 1e-5);
+
+        let mut orb = PhaselockOrb::from_bounds_sphere([100.0, 0.0, 40.0], 133.4, 5.0).unwrap();
+        assert!((orb.bubble_draw_scale() - 2.0).abs() < 1e-4);
+
+        // Before the final 2.0 s window: sphere_collapse == 0.0.
+        orb.remaining = 3.0;
+        let pre = evaluate_phaselock_anim(&orb, 2.0);
+        assert_eq!(pre.sphere_collapse, 0.0);
+
+        orb.remaining = 2.0;
+        let at_start = evaluate_phaselock_anim(&orb, 3.0);
+        assert_eq!(at_start.sphere_collapse, 0.0);
+
+        // Halfway through the final 2.0 s window: sphere_collapse == 0.375 and radius contracts.
+        orb.remaining = 1.0;
+        let mid = evaluate_phaselock_anim(&orb, 4.0);
+        assert!((mid.sphere_collapse - 0.375).abs() < 1e-5);
+        assert!(mid.effective_radius < pre.effective_radius);
+
+        // At release (remaining == 0.0): sphere_collapse == 0.75.
+        orb.remaining = 0.0;
+        let end = evaluate_phaselock_anim(&orb, 5.0);
+        assert!((end.sphere_collapse - 0.75).abs() < 1e-5);
+
+        // Explicit optional sphere_collapse override works and clamps cleanly to 0.0..=0.75.
+        let forced = orb.with_sphere_collapse(Some(0.50));
+        let forced_anim = evaluate_phaselock_anim(&forced, 2.0);
+        assert!((forced_anim.sphere_collapse - 0.50).abs() < 1e-5);
     }
 }
