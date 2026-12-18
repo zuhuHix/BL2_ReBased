@@ -215,6 +215,12 @@ struct VertexOut {
 fn vs_main(v: VertexIn) -> VertexOut {
     var out: VertexOut;
     out.clip = globals.view_proj * vec4<f32>(v.position, 1.0);
+    // Shadow receivers can be nearly coplanar. Bias only this shape toward the
+    // camera in reverse Z, retaining the shared Greater test and no depth writes.
+    // UNVERIFIED: cap at two uu of view depth to avoid bleeding through occluders.
+    if (v.style.x > 15.5 && out.clip.w > 2.0) {
+        out.clip.z *= 1.0 + min(0.005, 2.0 / out.clip.w);
+    }
     out.uv = v.uv;
     out.color = v.color;
     out.style = v.style;
@@ -445,9 +451,9 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         if (r >= 1.0) {
             discard;
         }
-        let edge = 1.0 - smoothstep(0.25, 1.0, r);
-        let inner = exp(-r * r * 2.6);
-        mask = clamp(inner * edge, 0.0, 1.0);
+        // Keep contact at the sunward end of a long projection. Feather the
+        // perimeter without attenuating the entire footprint like a point glow.
+        mask = 1.0 - smoothstep(0.68, 1.0, r);
         rgb = in.color.rgb;
     }
 
@@ -1080,7 +1086,7 @@ pub struct GroundShadowVisual {
     pub radius_major_uu: f32,
     /// Semi-minor radius perpendicular to `dir_xy` (uu).
     pub radius_minor_uu: f32,
-    /// Linear RGB shadow tint (deep cool slate/indigo).
+    /// Linear RGB shadow tint (black for proportional attenuation in HDR).
     pub color_rgb: [f32; 3],
     /// Peak center opacity in `0.0..=1.0`.
     pub opacity: f32,
@@ -2207,6 +2213,15 @@ fn append_ground_shadow_vertices(
     alpha_quads: &mut usize,
     shadows: &[GroundShadowVisual],
 ) {
+    // At the particle cap, surrender the last (lowest priority) ambient quads
+    // instead of dropping every actor shadow during dense weather.
+    let reserve = shadows
+        .iter()
+        .filter(|s| s.is_valid())
+        .take(MAX_AMBIENT_QUADS)
+        .count();
+    *alpha_quads = (*alpha_quads).min(MAX_AMBIENT_QUADS - reserve);
+    alpha_bytes.truncate(*alpha_quads * 4 * VFX_VERTEX_BYTES);
     for sh in shadows {
         if *alpha_quads >= MAX_AMBIENT_QUADS {
             break;
@@ -2965,6 +2980,16 @@ mod glacial_vfx_tests {
         let flare_shape = f32::from_le_bytes(add_bytes[36..40].try_into().unwrap());
         assert!((shadow_shape - SHAPE_GROUND_SHADOW).abs() < 1e-4);
         assert!((flare_shape - SHAPE_BEACON_FLARE).abs() < 1e-4);
+
+        let stride = 4 * VFX_VERTEX_BYTES;
+        alpha_bytes.resize(MAX_AMBIENT_QUADS * stride, 0);
+        alpha_quads = MAX_AMBIENT_QUADS;
+        append_ground_shadow_vertices(&mut alpha_bytes, &mut alpha_quads, &shadows);
+        assert_eq!(alpha_quads, MAX_AMBIENT_QUADS);
+        assert_eq!(
+            &alpha_bytes[(MAX_AMBIENT_QUADS - 1) * stride..],
+            &alpha_bytes[..stride]
+        );
     }
 
     #[test]
