@@ -53,6 +53,15 @@ pub const DEFAULT_PICKUP_ARC_SECONDS: f32 = 0.38;
 /// Default pop-out parabolic bounce arc vertical apex height above midpoint in uu (**UNVERIFIED**).
 pub const DEFAULT_PICKUP_ARC_APEX_UU: f32 = 42.0;
 
+/// Minimum age in seconds before a ground pickup is eligible for walk-over auto-pickup (**UNVERIFIED**).
+pub const AUTO_PICKUP_SETTLE_SEC: f32 = 0.35;
+
+/// Default horizontal walk-over auto-pickup collection radius in uu (**UNVERIFIED**).
+pub const AUTO_PICKUP_RADIUS_UU: f32 = 100.0;
+
+/// Maximum vertical delta in uu between the player's feet and a walk-over auto-pickup (**UNVERIFIED**).
+pub const AUTO_PICKUP_VERTICAL_DELTA_UU: f32 = 110.0;
+
 /// Borderlands Eridium beam linear RGB colour (**UNVERIFIED** host palette).
 pub const LOOT_BEAM_COLOR_ERIDIUM: [f32; 3] = [0.76, 0.34, 0.98];
 
@@ -504,9 +513,23 @@ pub struct LootPickup {
     pub flavor: Option<StaticPickupFlavor>,
     /// Optional parabolic pop-out bounce arc active until settled (`None` when resting on the ground).
     pub bounce_arc: Option<PickupBounceArc>,
+    /// Elapsed world time in seconds since this pickup spawned (gates settled walk-over auto-pickup).
+    pub age_sec: f32,
 }
 
 impl LootPickup {
+    /// Returns `true` for consumable/currency ground pickups that BL2 auto-collects on walk-over
+    /// (`Cash`, `Eridium`, `Ammo`, `Grenade`, and `Health`), and `false` for equippable gear
+    /// (`Weapon`, `Shield`, `ClassMod`, `Relic`, `GrenadeMod`).
+    pub const fn is_auto_pickup(&self) -> bool {
+        matches!(
+            self.kind,
+            LootPickupKind::Cash { .. }
+                | LootPickupKind::Ammo { .. }
+                | LootPickupKind::Health { .. }
+        )
+    }
+
     /// Human-readable item label honoring `self.flavor` (e.g. `"4 Eridium"`, `"3 Grenades"`)
     /// so prompts and collection receipts stay in lockstep.
     pub fn display_label(&self) -> String {
@@ -935,6 +958,7 @@ impl LootWorldState {
             yaw_deg,
             flavor,
             bounce_arc,
+            age_sec: 0.0,
         });
         id
     }
@@ -1073,6 +1097,62 @@ impl LootWorldState {
         })
     }
 
+    /// Collects all settled walk-over auto-pickups (`Cash`, `Eridium`, `Ammo`, `Grenade`, `Health`)
+    /// within horizontal `radius_uu` and vertical `AUTO_PICKUP_VERTICAL_DELTA_UU` (`110.0 uu`) of
+    /// `player_feet_uu` whose age is at least [`AUTO_PICKUP_SETTLE_SEC`] (`0.35 s`) and for which
+    /// `can_collect(pickup)` returns `true` (**UNVERIFIED** host walk-over heuristic).
+    pub fn collect_auto_pickups(
+        &mut self,
+        player_feet_uu: [f32; 3],
+        radius_uu: f32,
+        can_collect: impl Fn(&LootPickup) -> bool,
+    ) -> Vec<CollectedPickup> {
+        if !player_feet_uu.iter().all(|c| c.is_finite()) || !radius_uu.is_finite() || radius_uu < 0.0 {
+            return Vec::new();
+        }
+        let r = f64::from(radius_uu);
+        let r_sq = r * r;
+        let max_dz = f64::from(AUTO_PICKUP_VERTICAL_DELTA_UU);
+        let fx = f64::from(player_feet_uu[0]);
+        let fy = f64::from(player_feet_uu[1]);
+        let fz = f64::from(player_feet_uu[2]);
+
+        let mut collected = Vec::new();
+        let mut remaining = Vec::with_capacity(self.pickups.len());
+        for pickup in self.pickups.drain(..) {
+            let eligible = pickup.is_auto_pickup()
+                && pickup.age_sec.is_finite()
+                && pickup.age_sec >= AUTO_PICKUP_SETTLE_SEC
+                && pickup.position.iter().all(|c| c.is_finite())
+                && {
+                    let dx = f64::from(pickup.position[0]) - fx;
+                    let dy = f64::from(pickup.position[1]) - fy;
+                    let dz = (f64::from(pickup.position[2]) - fz).abs();
+                    dx * dx + dy * dy <= r_sq && dz <= max_dz
+                }
+                && can_collect(&pickup);
+
+            if eligible {
+                if self.aimed == Some(LootAimTarget::Pickup(pickup.id)) {
+                    self.aimed = None;
+                    self.active_prompt = None;
+                }
+                let label = pickup.display_label();
+                let audio_cue = pickup.kind.audio_cue();
+                collected.push(CollectedPickup {
+                    id: pickup.id,
+                    label,
+                    kind: pickup.kind,
+                    audio_cue,
+                });
+            } else {
+                remaining.push(pickup);
+            }
+        }
+        self.pickups = remaining;
+        collected
+    }
+
     /// Opens the currently aimed closed container and spawns 1–3 deterministic BL2 loot drops in front of it.
     pub fn open_aimed_container(&mut self) -> Option<OpenedContainerReport> {
         let LootAimTarget::Container(idx) = self.aimed? else {
@@ -1148,6 +1228,7 @@ impl LootWorldState {
             return Vec::new();
         }
         for pickup in &mut self.pickups {
+            pickup.age_sec += dt;
             pickup.step_arc(dt);
         }
         if self.containers.is_empty() {
@@ -1965,6 +2046,7 @@ mod cooked_globals_tests {
             yaw_deg: 0.0,
             flavor: None,
             bounce_arc: None,
+            age_sec: 0.0,
         }
     }
 
@@ -2008,5 +2090,118 @@ mod cooked_globals_tests {
         // Cash/Ammo/Health static pickups stay unchanged regardless of cooked rarity table.
         let cash = LootPickupKind::Cash { amount: 50 };
         assert_eq!(cash.beam_style_with(None), cash.beam_style_with(Some(&cooked)));
+    }
+}
+
+#[cfg(test)]
+mod auto_pickup_tests {
+    use super::*;
+    use crate::inventory::GearItem;
+    use crate::loadout::GestaltParts;
+    use crate::weapon::WeaponStats;
+
+    fn make_synthetic_weapon() -> LootPickupKind {
+        let stats = WeaponStats::new(20.0, 0.2, Some(1.0), Some(3000.0));
+        let slot = LoadoutSlot::new(
+            "SynthPistol",
+            "SynthMfr",
+            WeaponFamily::Pistol,
+            "Uncommon",
+            3,
+            stats,
+            GestaltParts::default(),
+        );
+        LootPickupKind::Weapon { slot: Box::new(slot) }
+    }
+
+    fn make_synthetic_gear(slot: GearSlotKind, title: &str) -> LootPickupKind {
+        LootPickupKind::Gear {
+            item: Box::new(GearItem::new(
+                100,
+                slot,
+                title,
+                "SynthMfr",
+                "Rare",
+                5,
+                250,
+                Vec::new(),
+                None,
+            )),
+        }
+    }
+
+    #[test]
+    fn settled_walk_over_auto_pickup_collects_consumables_and_currency_only() {
+        let mut world = LootWorldState::empty();
+        let feet = [100.0, 200.0, 50.0];
+
+        let cash_id = world.spawn_pickup([120.0, 210.0, 50.0], LootPickupKind::Cash { amount: 25 }, None);
+        let ammo_id = world.spawn_pickup(
+            [140.0, 200.0, 55.0],
+            LootPickupKind::Ammo { family: WeaponFamily::Pistol, amount: 18 },
+            None,
+        );
+        let health_id = world.spawn_pickup([100.0, 260.0, 150.0], LootPickupKind::Health { amount: 35.0 }, None);
+        let eridium_id = world.spawn_eridium_pickup([100.0, 200.0, 70.0], [130.0, 220.0, 50.0], 2, false, None);
+        let grenade_id = world.spawn_grenade_pickup([100.0, 200.0, 70.0], [90.0, 220.0, 50.0], 1, None);
+
+        // Freshly spawned pickups (< 0.35 s) must wait before auto-collecting.
+        assert!(world.collect_auto_pickups(feet, AUTO_PICKUP_RADIUS_UU, |_| true).is_empty());
+        world.step(0.20);
+        assert!(world.collect_auto_pickups(feet, AUTO_PICKUP_RADIUS_UU, |_| true).is_empty());
+        assert_eq!(world.pickups().len(), 5);
+
+        // Once settled (>= 0.35 s), walking over collects all 5 currency/consumable pickups.
+        world.step(0.20);
+        let collected = world.collect_auto_pickups(feet, AUTO_PICKUP_RADIUS_UU, |_| true);
+        let ids: Vec<u64> = collected.iter().map(|c| c.id).collect();
+        assert_eq!(ids, vec![cash_id, ammo_id, health_id, eridium_id, grenade_id]);
+        assert!(world.pickups().is_empty());
+    }
+
+    #[test]
+    fn auto_pickup_respects_can_collect_cap_distance_and_never_collects_weapons_or_gear() {
+        let mut world = LootWorldState::empty();
+        let feet = [0.0, 0.0, 0.0];
+
+        // Health vial at player feet when player is at full HP -> skipped by can_collect.
+        let health_id = world.spawn_pickup([10.0, 0.0, 0.0], LootPickupKind::Health { amount: 25.0 }, None);
+        // Cash within exact radius (100 uu) and vertical cap (110 uu) -> collected.
+        let near_cash_id = world.spawn_pickup([100.0, 0.0, 110.0], LootPickupKind::Cash { amount: 15 }, None);
+        // Cash beyond horizontal radius (101 uu) -> skipped.
+        let far_horiz_id = world.spawn_pickup([101.0, 0.0, 0.0], LootPickupKind::Cash { amount: 15 }, None);
+        // Cash beyond vertical delta (111 uu) -> skipped.
+        let far_vert_id = world.spawn_pickup([0.0, 0.0, 111.0], LootPickupKind::Cash { amount: 15 }, None);
+        // Weapon & all four equippable GearSlotKinds right at player feet -> NEVER auto-collect.
+        let wep_id = world.spawn_pickup([0.0, 0.0, 0.0], make_synthetic_weapon(), None);
+        let shield_id = world.spawn_pickup([0.0, 0.0, 0.0], make_synthetic_gear(GearSlotKind::Shield, "Shield"), None);
+        let com_id = world.spawn_pickup([0.0, 0.0, 0.0], make_synthetic_gear(GearSlotKind::ClassMod, "Com"), None);
+        let relic_id = world.spawn_pickup([0.0, 0.0, 0.0], make_synthetic_gear(GearSlotKind::Relic, "Relic"), None);
+        let gmod_id = world.spawn_pickup([0.0, 0.0, 0.0], make_synthetic_gear(GearSlotKind::GrenadeMod, "GMod"), None);
+
+        for p in world.pickups() {
+            let expected_auto = matches!(p.id, id if id == health_id || id == near_cash_id || id == far_horiz_id || id == far_vert_id);
+            assert_eq!(p.is_auto_pickup(), expected_auto, "pickup id={} is_auto_pickup mismatch", p.id);
+        }
+
+        world.step(AUTO_PICKUP_SETTLE_SEC);
+
+        // Full HP: predicate refuses Health pickups, allows everything else.
+        let collected = world.collect_auto_pickups(feet, AUTO_PICKUP_RADIUS_UU, |p| {
+            !matches!(p.kind, LootPickupKind::Health { .. })
+        });
+        assert_eq!(collected.len(), 1);
+        assert_eq!(collected[0].id, near_cash_id);
+
+        // Health, out-of-range cash, weapon, and all 4 gear items remain untouched on the ground.
+        let remaining_ids: Vec<u64> = world.pickups().iter().map(|p| p.id).collect();
+        assert_eq!(
+            remaining_ids,
+            vec![health_id, far_horiz_id, far_vert_id, wep_id, shield_id, com_id, relic_id, gmod_id]
+        );
+
+        // Non-finite feet or negative radius safely return empty.
+        assert!(world.collect_auto_pickups([f32::NAN, 0.0, 0.0], AUTO_PICKUP_RADIUS_UU, |_| true).is_empty());
+        assert!(world.collect_auto_pickups(feet, -5.0, |_| true).is_empty());
     }
 }

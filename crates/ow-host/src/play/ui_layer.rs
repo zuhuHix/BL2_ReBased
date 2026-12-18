@@ -90,6 +90,10 @@ pub const HUD_IDLE_REFRESH_INTERVAL_SEC: f32 = 1.0 / 15.0;
 /// Upper bound on accumulated `dt` passed into a single Ruffle HUD advance after a frame stall.
 const MAX_HUD_ADVANCE_DT_SECS: f32 = 0.25;
 
+/// Smooth 60 Hz slide-in/out tween window (seconds) for `p1.outerequip` whenever the aimed
+/// `ground_loot_card` appears, disappears, or changes item identity (**UNVERIFIED** host calibration).
+pub const GROUND_LOOT_TWEEN_DURATION_SEC: f32 = 0.35;
+
 /// Normalized horizontal split fraction separating `TitleMenusClik`'s tilted left column
 /// (`menu.inner.menuHeader` + `menu.inner.list`, observed `x <= 456` on `1280x720`) from its flat
 /// right-hand overlays (`menu.inner.playerList` at `x >= 876` and right-aligned
@@ -737,6 +741,45 @@ impl DiscreteHudKey {
     }
 }
 
+/// Deterministic FNV-1a 64-bit identity hash over a [`HudGroundLootCardView`] used to detect
+/// `None <-> Some` and item-to-item transitions for the 60 Hz `p1.outerequip` slide tween.
+fn hash_ground_loot_card_key(card: &HudGroundLootCardView) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, byte: u8| {
+        *h ^= u64::from(byte);
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    let mix_str = |h: &mut u64, s: &str| {
+        for &b in s.as_bytes() {
+            mix(h, b);
+        }
+        mix(h, 0xff);
+    };
+    mix_str(&mut h, &card.title);
+    mix_str(&mut h, &card.rarity_name);
+    mix_str(&mut h, &card.manufacturer);
+    mix_str(&mut h, &card.item_kind_label);
+    for b in card.level_req.to_le_bytes() {
+        mix(&mut h, b);
+    }
+    for b in card.value_credits.to_le_bytes() {
+        mix(&mut h, b);
+    }
+    if let Some(ref elem) = card.element_label {
+        mix(&mut h, 1);
+        mix_str(&mut h, elem);
+    } else {
+        mix(&mut h, 0);
+    }
+    if let Some(ref prompt) = card.action_prompt {
+        mix(&mut h, 1);
+        mix_str(&mut h, prompt);
+    } else {
+        mix(&mut h, 0);
+    }
+    h
+}
+
 /// Deterministic FNV-1a 64-bit hash over `ammo_pools` (`O(7)` zero-allocation) for [`DiscreteInventoryKey`].
 fn hash_ammo_pools(pools: &[InventoryAmmoView]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
@@ -843,15 +886,23 @@ enum HudFrameAction {
 }
 
 /// Returns `true` when gameplay HUD state has an active transient animation or continuous float
-/// delta that warrants `30 Hz` ([`HUD_ACTIVE_REFRESH_INTERVAL_SEC`]) pacing instead of `15 Hz`
-/// idle caching ([`HUD_IDLE_REFRESH_INTERVAL_SEC`]; **UNVERIFIED** host heuristic).
+/// delta that warrants `30-60 Hz` pacing instead of `15 Hz` idle caching
+/// ([`HUD_IDLE_REFRESH_INTERVAL_SEC`]; **UNVERIFIED** host heuristic).
+#[allow(clippy::too_many_arguments)]
 fn hud_has_active_animation(
     state: Option<&Bl2HudState>,
     last_state: Option<&Bl2HudState>,
     hud: Option<&HudSnapshot>,
     overlay: Option<&Bl2HudSkillClassOverlay>,
     driver: Option<&Bl2HudDriver>,
+    boss_intro_active: bool,
+    ground_loot_tween_remaining_sec: f32,
 ) -> bool {
+    if boss_intro_active
+        || (ground_loot_tween_remaining_sec.is_finite() && ground_loot_tween_remaining_sec > 0.0)
+    {
+        return true;
+    }
     if driver.is_some_and(|d| {
         !d.is_3d_turn_applied()
             || d.active_training_text().is_some()
@@ -901,6 +952,9 @@ enum CadenceMode {
     /// transient HUD animations and 15 Hz ([`HUD_IDLE_REFRESH_INTERVAL_SEC`]) while idle
     /// (**UNVERIFIED** host frame-pacing stand-in).
     HudThrottled { active_motion: bool },
+    /// Gameplay BL2 HUD during active `p1.outerequip` ground-loot card slide-in/out tween:
+    /// capped at `60 Hz` ([`HUD_STEP_INTERVAL_SECS`]) for smooth 6-frame card motion (**UNVERIFIED**).
+    HudTween60Hz,
     /// Open BL2 Inventory (`UI_StatusMenu.StatusMenu`): strictly event-driven (NO periodic timer);
     /// advances/renders ONLY on dirty, invalid cache, resize, discrete state change, or active settle frames.
     EventDriven { needs_settle: bool },
@@ -1000,6 +1054,36 @@ impl HudCadence {
                     || deterministic_zero_dt
                     || discrete_changed
                     || self.dt_accum >= refresh_interval;
+
+                if needs_render {
+                    let advance_dt = self.dt_accum;
+                    self.dt_accum = 0.0;
+                    self.dirty = false;
+                    match discrete_key {
+                        DiscreteKeyInput::Key(k) => self.last_discrete_key = Some(k),
+                        DiscreteKeyInput::Unused => self.last_discrete_key = None,
+                        DiscreteKeyInput::Unchanged => {}
+                    }
+                    HudFrameAction::Render { advance_dt }
+                } else {
+                    HudFrameAction::ReuseCache
+                }
+            }
+            CadenceMode::HudTween60Hz => {
+                let clamped_dt = clean_dt.min(MAX_HUD_ADVANCE_DT_SECS);
+                self.dt_accum = (self.dt_accum + clamped_dt).min(MAX_HUD_ADVANCE_DT_SECS);
+                let deterministic_zero_dt = step_dt == 0.0;
+                let discrete_changed = match &discrete_key {
+                    DiscreteKeyInput::Unchanged => self.last_discrete_key.is_none(),
+                    DiscreteKeyInput::Unused => self.last_discrete_key.is_some(),
+                    DiscreteKeyInput::Key(k) => self.last_discrete_key.as_ref() != Some(k),
+                };
+                let needs_render = self.dirty
+                    || !has_valid_cache
+                    || size_changed
+                    || deterministic_zero_dt
+                    || discrete_changed
+                    || self.dt_accum >= HUD_STEP_INTERVAL_SECS;
 
                 if needs_render {
                     let advance_dt = self.dt_accum;
@@ -1219,6 +1303,9 @@ pub struct WindowedUiLayer {
     bl2_hud: Option<Bl2HudDriver>,
     hud_skill_class_overlay: Option<Bl2HudSkillClassOverlay>,
     hud_ground_loot_card: Option<HudGroundLootCardView>,
+    last_ground_loot_card_key: Option<u64>,
+    ground_loot_tween_remaining_sec: f32,
+    boss_intro_active: bool,
     selected_vault_hunter: VaultHunterId,
     cooked_dir: Option<PathBuf>,
     status_swf_bytes: Option<Vec<u8>>,
@@ -1319,6 +1406,9 @@ impl WindowedUiLayer {
             bl2_hud: None,
             hud_skill_class_overlay: None,
             hud_ground_loot_card: None,
+            last_ground_loot_card_key: None,
+            ground_loot_tween_remaining_sec: 0.0,
+            boss_intro_active: false,
             selected_vault_hunter: VaultHunterId::Siren,
             cooked_dir: None,
             status_swf_bytes: None,
@@ -1438,31 +1528,79 @@ impl WindowedUiLayer {
         recommended_ui_render_size(target_size.0, target_size.1, self.is_integrated_gpu)
     }
 
-    /// Gameplay BL2 HUD 3D perspective warp used by [`WindowedUiLayer`]: warps the bottom-left
-    /// (`p1.health` / `p1.shield` / `p1.character`, `+25 deg`) and bottom-right (`p1.bullets` /
-    /// grenades, `-25 deg`) clusters while keeping `p1.tools` / `p1.toolsSecondary` interaction
-    /// prompts (which slope downward across `y ~= 420..515` right of center in `UI_HUD.HUD`)
-    /// cleanly above the right-cluster warp box (`y >= 520.0`) so trailing characters like the
-    /// `'p'` in `[E] Talk to Claptrap` are never clipped (lane PERF-4, AI-assisted (Antigravity
-    /// / Gemini 4 Neon); **UNVERIFIED** against Scaleform's internal 3D matrices).
+    /// Gameplay BL2 HUD 3D perspective warp used by [`WindowedUiLayer`]:
+    /// - Bottom-left (`p1.health` / `p1.shield` / `p1.character`, `+25 deg`, `y >= 555.0`): kept cleanly
+    ///   below `p1.init` (`BOOT SEQUENCE INITIATED` / `WEAPON DISPLAY MODULE`, `y ~= 445..545`) so the
+    ///   digistruct boot sequence never shears in half.
+    /// - Bottom-right (`p1.bullets` / `p1.grenades`, `-25 deg`, `y >= 555.0`): kept cleanly below
+    ///   `p1.tools` / `p1.toolsSecondary` interaction prompts (`y ~= 420..515`) and `p1.init`.
+    /// - Top-right `minimapEcho` (`[1020.0, 0.0, 1280.0, 225.0]`, `-20 deg`).
+    /// - Mid-right `MissionNotifications` (`[920.0, 225.0, 1280.0, 460.0]`, `-25 deg`).
+    /// (**UNVERIFIED** against Scaleform's internal 3D matrices.)
     pub fn gameplay_hud_warp() -> Hud3dWarp {
         Hud3dWarp::from_regions(&[
             HudWarpRegion {
                 angle_deg: 25.0,
                 origin_x_stage: 120.0,
-                stage_rect: [0.0, 470.0, 440.0, 720.0],
+                stage_rect: [0.0, 555.0, 440.0, 720.0],
             },
             HudWarpRegion {
                 angle_deg: -25.0,
                 origin_x_stage: 1160.0,
-                stage_rect: [860.0, 520.0, 1280.0, 720.0],
+                stage_rect: [860.0, 555.0, 1280.0, 720.0],
+            },
+            HudWarpRegion {
+                angle_deg: -20.0,
+                origin_x_stage: 1160.0,
+                stage_rect: [1020.0, 0.0, 1280.0, 225.0],
+            },
+            HudWarpRegion {
+                angle_deg: -25.0,
+                origin_x_stage: 1160.0,
+                stage_rect: [920.0, 225.0, 1280.0, 460.0],
             },
         ])
     }
 
-    /// Active GPU 3D perspective [`Hud3dWarp`] applied when compositing `UI_HUD/HUD.swf`.
+    /// Active GPU 3D perspective [`Hud3dWarp`] configured for `UI_HUD/HUD.swf`.
     pub fn hud_warp(&self) -> &Hud3dWarp {
         &self.hud_warp
+    }
+
+    /// Effective GPU 3D perspective [`Hud3dWarp`] used at composite time: bypasses `Hud3dWarp`
+    /// completely (returning [`Hud3dWarp::identity`]) whenever `boss_intro_active` is `true` so the
+    /// native 2x supersampled Boss Intro Title Card renders 100% pixel-flat and un-sheared.
+    pub fn effective_hud_warp(&self) -> Hud3dWarp {
+        if self.boss_intro_active {
+            Hud3dWarp::identity()
+        } else {
+            self.hud_warp.clone()
+        }
+    }
+
+    /// Tracks whether a Boss Intro Title Card (`Snapshot::boss_intro_card.is_some()`) is active.
+    /// While active, [`WindowedUiLayer`] bypasses [`Hud3dWarp`] (rendering pixel-flat) and forces
+    /// high-priority HUD animation pacing (`hud_has_active_animation() == true`).
+    pub fn set_boss_intro_active(&mut self, active: bool) {
+        if self.boss_intro_active != active {
+            self.boss_intro_active = active;
+            self.hud_cache.cadence.invalidate();
+        }
+    }
+
+    /// True when a Boss Intro Title Card is currently active (bypassing `Hud3dWarp`).
+    pub const fn is_boss_intro_active(&self) -> bool {
+        self.boss_intro_active
+    }
+
+    /// Synchronizes per-snapshot HUD flags (`boss_intro_card.is_some()`, `ground_loot_card`,
+    /// `hud_skill_class`, `front_end_menu.is_some()`, `hide_hip_crosshair`) directly from a [`Snapshot`].
+    pub fn sync_from_play_snapshot(&mut self, snapshot: &Snapshot) {
+        self.set_boss_intro_active(snapshot.boss_intro_card.is_some());
+        self.set_hud_skill_class_overlay(snapshot.hud_skill_class.clone());
+        self.set_hud_ground_loot_card(snapshot.ground_loot_card.clone());
+        self.set_front_end_open(snapshot.front_end_menu.is_some());
+        self.set_hide_hip_crosshair(snapshot.hide_hip_crosshair);
     }
 
     /// Replaces the GPU 3D perspective [`Hud3dWarp`] applied when compositing `UI_HUD/HUD.swf`
@@ -1525,13 +1663,39 @@ impl WindowedUiLayer {
     /// Updates the ground-loot comparison item card synchronized onto [`Bl2HudDriver`]
     /// (`UI_HUD.HUD` `p1.outerequip.equipcard`; lane WFG-INT / WF5; AI-assisted
     /// (Antigravity / Gemini 4 Neon); **UNVERIFIED** live).
+    ///
+    /// Whenever `card` transitions `None <-> Some` or changes item identity, arms the `0.35 s`
+    /// ([`GROUND_LOOT_TWEEN_DURATION_SEC`]) 60 Hz slide-in/out tween timer.
     pub fn set_hud_ground_loot_card(&mut self, card: Option<HudGroundLootCardView>) {
+        let next_key = card.as_ref().map(hash_ground_loot_card_key);
+        if next_key != self.last_ground_loot_card_key {
+            self.last_ground_loot_card_key = next_key;
+            self.ground_loot_tween_remaining_sec = GROUND_LOOT_TWEEN_DURATION_SEC;
+        }
         if self.hud_ground_loot_card != card {
             if let Some(driver) = self.bl2_hud.as_mut() {
                 driver.sync_ground_loot_card(card.as_ref());
             }
             self.hud_ground_loot_card = card;
             self.hud_cache.cadence.invalidate();
+        }
+    }
+
+    /// Remaining seconds of the 60 Hz `p1.outerequip` ground-loot card slide-in/out tween (`0.0` when settled).
+    pub const fn ground_loot_tween_remaining_sec(&self) -> f32 {
+        self.ground_loot_tween_remaining_sec
+    }
+
+    /// Last observed identity hash of `hud_ground_loot_card` (`None` when no ground loot card is aimed).
+    pub const fn last_ground_loot_card_key(&self) -> Option<u64> {
+        self.last_ground_loot_card_key
+    }
+
+    /// Advances the `p1.outerequip` ground-loot card tween timer by `dt` seconds (ignoring non-finite or `<= 0.0`).
+    pub fn step_ground_loot_tween(&mut self, dt: f32) {
+        if dt.is_finite() && dt > 0.0 && self.ground_loot_tween_remaining_sec > 0.0 {
+            self.ground_loot_tween_remaining_sec =
+                (self.ground_loot_tween_remaining_sec - dt).max(0.0);
         }
     }
 
@@ -3958,18 +4122,39 @@ impl WindowedUiLayer {
                 }
             })
         } else if bl2_hud_booted {
+            let loot_tween_active = self.ground_loot_tween_remaining_sec.is_finite()
+                && self.ground_loot_tween_remaining_sec > 0.0;
             let active_motion = hud_has_active_animation(
                 bl2_state,
                 self.hud_cache.last_hud_render_state.as_ref(),
                 hud,
                 self.hud_skill_class_overlay.as_ref(),
                 self.bl2_hud.as_ref(),
+                self.boss_intro_active,
+                self.ground_loot_tween_remaining_sec,
             );
-            CadenceMode::HudThrottled { active_motion }
+            if loot_tween_active {
+                CadenceMode::HudTween60Hz
+            } else {
+                CadenceMode::HudThrottled { active_motion }
+            }
         } else {
             CadenceMode::EveryFrame
         };
-        let is_hud_throttled = matches!(cadence_mode, CadenceMode::HudThrottled { .. });
+        if dt.is_finite() && dt > 0.0 && self.ground_loot_tween_remaining_sec > 0.0 {
+            self.ground_loot_tween_remaining_sec =
+                (self.ground_loot_tween_remaining_sec - dt).max(0.0);
+        }
+        let is_hud_throttled = matches!(
+            cadence_mode,
+            CadenceMode::HudThrottled { .. } | CadenceMode::HudTween60Hz
+        );
+        let flat_hud_warp = Hud3dWarp::identity();
+        let active_hud_warp = if self.boss_intro_active {
+            &flat_hud_warp
+        } else {
+            &self.hud_warp
+        };
         let cache_enabled = !matches!(cadence_mode, CadenceMode::EveryFrame);
         let has_valid_cache = self.hud_cache.has_valid_cache(&active_handles);
         let discrete_key = if !cache_enabled {
@@ -4026,7 +4211,7 @@ impl WindowedUiLayer {
                     encoder,
                     target,
                     &self.hud_cache.entries,
-                    &self.hud_warp,
+                    active_hud_warp,
                     &resolve_entry,
                 );
                 return Ok(self.hud_cache.last_snapshot.clone());
@@ -4157,6 +4342,7 @@ impl WindowedUiLayer {
                 }
             }
             let wants_hud_warp = !inventory_open
+                && !self.boss_intro_active
                 && self.hud_warp.is_active()
                 && self
                     .bl2_hud
@@ -4220,7 +4406,7 @@ impl WindowedUiLayer {
                 encoder,
                 target,
                 &next_entries,
-                &self.hud_warp,
+                active_hud_warp,
                 &resolve_entry,
             );
         }
@@ -5257,30 +5443,35 @@ mod tests {
     #[test]
     fn hud_has_active_animation_distinguishes_idle_from_continuous_motion() {
         let idle = sample_state();
-        assert!(!hud_has_active_animation(Some(&idle), Some(&idle), None, None, None));
+        assert!(!hud_has_active_animation(Some(&idle), Some(&idle), None, None, None, false, 0.0));
 
         // Any smooth float delta against last rendered state marks active motion (30 Hz).
         let mut bloom = idle.clone();
         bloom.crosshair_bloom = 0.35;
-        assert!(hud_has_active_animation(Some(&bloom), Some(&idle), None, None, None));
-        assert!(hud_has_active_animation(Some(&bloom), Some(&bloom), None, None, None));
+        assert!(hud_has_active_animation(Some(&bloom), Some(&idle), None, None, None, false, 0.0));
+        assert!(hud_has_active_animation(Some(&bloom), Some(&bloom), None, None, None, false, 0.0));
         // Returning from bloom > 0 back to 0 still marks active motion until the 0.0 frame is rendered.
-        assert!(hud_has_active_animation(Some(&idle), Some(&bloom), None, None, None));
+        assert!(hud_has_active_animation(Some(&idle), Some(&bloom), None, None, None, false, 0.0));
 
         // Active Phaselock or cooldown drain marks active motion (30 Hz).
         let mut skill_cd = idle.clone();
         skill_cd.skill_cooldown_remaining = 0.5;
-        assert!(hud_has_active_animation(Some(&skill_cd), Some(&skill_cd), None, None, None));
+        assert!(hud_has_active_animation(Some(&skill_cd), Some(&skill_cd), None, None, None, false, 0.0));
 
         // Reloading marks active motion (30 Hz).
         let mut hud = HudSnapshot::default();
         hud.reloading = true;
-        assert!(hud_has_active_animation(Some(&idle), Some(&idle), Some(&hud), None, None));
+        assert!(hud_has_active_animation(Some(&idle), Some(&idle), Some(&hud), None, None, false, 0.0));
 
         // FFYL marks active motion (30 Hz).
         let mut downed = idle.clone();
         downed.down_phase = DownPhase::Downed;
-        assert!(hud_has_active_animation(Some(&downed), Some(&downed), None, None, None));
+        assert!(hud_has_active_animation(Some(&downed), Some(&downed), None, None, None, false, 0.0));
+
+        // Boss intro title card and active ground-loot slide tween both force active animation pacing.
+        assert!(hud_has_active_animation(Some(&idle), Some(&idle), None, None, None, true, 0.0));
+        assert!(hud_has_active_animation(Some(&idle), Some(&idle), None, None, None, false, 0.25));
+        assert!(!hud_has_active_animation(Some(&idle), Some(&idle), None, None, None, false, f32::NAN));
     }
 
     #[test]
@@ -6703,11 +6894,13 @@ mod tests {
         assert_eq!(layer.ui_render_size((1280, 720)), (1280, 720));
         assert_eq!(layer.ui_render_size((1920, 1080)), (1920, 1080));
 
-        // Default BL2 gameplay Hud3dWarp warps bottom-left (+25 deg) & bottom-right (-25 deg)
-        // while keeping center crosshair, bottom XP bar, `p1.ring`, and `p1.bossModule` unturned.
+        // Default BL2 gameplay Hud3dWarp warps bottom-left (+25 deg), bottom-right (-25 deg),
+        // top-right `minimapEcho` (-20 deg), and mid-right `MissionNotifications` (-25 deg)
+        // while keeping center crosshair, bottom XP bar, `p1.init` (`y ~= 445..545`), `p1.ring`,
+        // and `p1.bossModule` unturned.
         let warp = layer.hud_warp();
         assert!(warp.is_active());
-        assert_eq!(warp.regions().len(), 2);
+        assert_eq!(warp.regions().len(), 4);
         let in_any_warp = |sx: f64, sy: f64| -> bool {
             let u = sx / 1280.0;
             let v = sy / 720.0;
@@ -6715,6 +6908,8 @@ mod tests {
         };
         assert!(in_any_warp(160.0, 600.0), "bottom-left health/shield/action-skill must warp");
         assert!(in_any_warp(1120.0, 600.0), "bottom-right ammo/grenades must warp");
+        assert!(in_any_warp(1150.0, 110.0), "top-right minimapEcho must warp");
+        assert!(in_any_warp(1100.0, 340.0), "mid-right MissionNotifications must warp");
         assert!(!in_any_warp(640.0, 360.0), "center crosshair must stay unturned");
         assert!(!in_any_warp(640.0, 690.0), "bottom center XP bar must stay unturned");
         assert!(!in_any_warp(640.0, 220.0), "p1.ring top-center enemy bar must stay unturned");
@@ -6865,6 +7060,27 @@ mod tests {
             "second idle HUD frame must hit ReuseCache via encode_hud_warp_bind_group"
         );
 
+        // 1b. Active Boss Intro Title Card bypasses Hud3dWarp completely (flat bind group, 0 validation errors).
+        layer.set_boss_intro_active(true);
+        {
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("hud boss intro flat bypass pass"),
+            });
+            layer
+                .encode_with_bl2_ui(&device, &mut encoder, &dst_view, (w, h), 0.0, None, Some(&hud_state), None)
+                .expect("encode HUD boss intro flat bypass");
+            queue.submit([encoder.finish()]);
+        }
+        assert!(
+            layer
+                .hud_cache
+                .entries
+                .first()
+                .is_some_and(|e| e.hud_warp_bind_group.is_none()),
+            "active boss_intro_card must bypass Hud3dWarp and use flat bind group"
+        );
+        layer.set_boss_intro_active(false);
+
         // 2. Encode Front-End and Pause menus (`TitleMenusClik`) at 2x (`256x144` -> `128x72` target
         //    with split-scissor rects clamped to logical target `(w, h)`).
         let fe_state = FrontEndMenuState::default();
@@ -6941,5 +7157,174 @@ mod tests {
             validation_err.is_none(),
             "expected 0 wgpu validation errors, got {validation_err:?}"
         );
+    }
+
+    #[test]
+    fn gameplay_hud_warp_clears_p1_init_band_and_warps_minimap_and_missions() {
+        let warp = WindowedUiLayer::gameplay_hud_warp();
+        assert!(warp.is_active());
+        assert_eq!(warp.regions().len(), 4);
+
+        // Verify bottom-left and bottom-right y0 == 555.0 so p1.init (y ~= 445..545) never shears.
+        let bl = &warp.regions()[0].region;
+        let br = &warp.regions()[1].region;
+        let minimap = &warp.regions()[2].region;
+        let missions = &warp.regions()[3].region;
+
+        assert_eq!(bl.angle_deg, 25.0);
+        assert_eq!(bl.stage_rect, [0.0, 555.0, 440.0, 720.0]);
+        assert_eq!(br.angle_deg, -25.0);
+        assert_eq!(br.stage_rect, [860.0, 555.0, 1280.0, 720.0]);
+        assert_eq!(minimap.angle_deg, -20.0);
+        assert_eq!(minimap.stage_rect, [1020.0, 0.0, 1280.0, 225.0]);
+        assert_eq!(missions.angle_deg, -25.0);
+        assert_eq!(missions.stage_rect, [920.0, 225.0, 1280.0, 460.0]);
+
+        let in_any_warp = |sx: f64, sy: f64| -> bool {
+            let u = sx / 1280.0;
+            let v = sy / 720.0;
+            warp.regions().iter().any(|r| r.contains_src_uv(u, v))
+        };
+
+        // Sweep across p1.init's vertical band y = 445..=545 on the left/center columns (x <= 910)
+        // and across the full 1280 width on y = 465..=550: zero warp overlap anywhere.
+        for y in (445..=545).step_by(10) {
+            for x in [40.0, 160.0, 320.0, 440.0, 640.0, 880.0] {
+                assert!(
+                    !in_any_warp(x, f64::from(y)),
+                    "p1.init point ({x}, {y}) must never overlap any Hud3dWarp region"
+                );
+            }
+        }
+        for y in (465..=550).step_by(15) {
+            for x in [120.0, 640.0, 1000.0, 1240.0] {
+                assert!(
+                    !in_any_warp(x, f64::from(y)),
+                    "prompt/init safe gap ({x}, {y}) must stay unturned"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ground_loot_card_transitions_arm_60hz_tween_and_decay_cleanly() {
+        let mut layer = WindowedUiLayer::new();
+        assert_eq!(layer.last_ground_loot_card_key(), None);
+        assert_eq!(layer.ground_loot_tween_remaining_sec(), 0.0);
+
+        let mut card_a = HudGroundLootCardView::default();
+        card_a.title = "Synth Repeater".to_string();
+        card_a.rarity_name = "Uncommon".to_string();
+        card_a.value_credits = 120;
+
+        let mut card_b = card_a.clone();
+        card_b.title = "Synth Shotgun".to_string();
+        card_b.value_credits = 240;
+
+        // 1. None -> Some(card_a) arms 0.35 s tween.
+        layer.set_hud_ground_loot_card(Some(card_a.clone()));
+        let key_a = layer.last_ground_loot_card_key().expect("key_a set");
+        assert!((layer.ground_loot_tween_remaining_sec() - GROUND_LOOT_TWEEN_DURATION_SEC).abs() < 1e-5);
+
+        // Drives active animation and 60 Hz cadence.
+        let idle = sample_state();
+        assert!(hud_has_active_animation(
+            Some(&idle),
+            Some(&idle),
+            None,
+            None,
+            None,
+            false,
+            layer.ground_loot_tween_remaining_sec(),
+        ));
+        let mut cadence = HudCadence::default();
+        let key = hud_key(&idle, None);
+        assert_eq!(
+            cadence.decide(0.0, CadenceMode::HudTween60Hz, false, false, key.clone()),
+            HudFrameAction::Render { advance_dt: 0.0 }
+        );
+        // 1/60 s triggers render under HudTween60Hz (would have been cached under 30 Hz / 15 Hz).
+        match cadence.decide(1.0 / 60.0, CadenceMode::HudTween60Hz, true, false, key) {
+            HudFrameAction::Render { advance_dt } => assert!((advance_dt - 1.0 / 60.0).abs() < 1e-5),
+            HudFrameAction::ReuseCache => panic!("60 Hz loot tween must render every 1/60 s"),
+        }
+
+        // 2. Identical Some(card_a) -> Some(card_a) does NOT reset the decaying tween timer.
+        layer.step_ground_loot_tween(0.15);
+        assert!((layer.ground_loot_tween_remaining_sec() - 0.20).abs() < 1e-5);
+        layer.set_hud_ground_loot_card(Some(card_a));
+        assert_eq!(layer.last_ground_loot_card_key(), Some(key_a));
+        assert!((layer.ground_loot_tween_remaining_sec() - 0.20).abs() < 1e-5);
+
+        // Decay fully to 0.0 -> no longer forces active animation.
+        layer.step_ground_loot_tween(0.25);
+        assert_eq!(layer.ground_loot_tween_remaining_sec(), 0.0);
+        assert!(!hud_has_active_animation(
+            Some(&idle),
+            Some(&idle),
+            None,
+            None,
+            None,
+            false,
+            layer.ground_loot_tween_remaining_sec(),
+        ));
+
+        // 3. Item identity change Some(card_a) -> Some(card_b) re-arms 0.35 s tween.
+        layer.set_hud_ground_loot_card(Some(card_b));
+        let key_b = layer.last_ground_loot_card_key().expect("key_b set");
+        assert_ne!(key_a, key_b);
+        assert!((layer.ground_loot_tween_remaining_sec() - GROUND_LOOT_TWEEN_DURATION_SEC).abs() < 1e-5);
+
+        // 4. Some(card_b) -> None re-arms 0.35 s slide-out tween.
+        layer.step_ground_loot_tween(0.35);
+        assert_eq!(layer.ground_loot_tween_remaining_sec(), 0.0);
+        layer.set_hud_ground_loot_card(None);
+        assert_eq!(layer.last_ground_loot_card_key(), None);
+        assert!((layer.ground_loot_tween_remaining_sec() - GROUND_LOOT_TWEEN_DURATION_SEC).abs() < 1e-5);
+    }
+
+    #[test]
+    fn boss_intro_card_bypasses_hud_warp_and_forces_active_hud_refresh() {
+        let mut layer = WindowedUiLayer::new();
+        assert!(!layer.is_boss_intro_active());
+        assert!(layer.effective_hud_warp().is_active());
+
+        // Sync from a Snapshot carrying an active BossIntroCardView -> bypasses Hud3dWarp to flat identity.
+        let mut snap = Snapshot::default();
+        snap.boss_intro_card = Some(crate::overlay::BossIntroCardView {
+            boss_id: "synth_boss".to_string(),
+            title: "SYNTH BOSS".to_string(),
+            tagline: "TESTING FLAT CARD".to_string(),
+            theme: crate::overlay::BossIntroCardTheme::CrimsonBandit,
+            progress: 0.5,
+            freeze_alpha: 1.0,
+        });
+        layer.sync_from_play_snapshot(&snap);
+        assert!(layer.is_boss_intro_active());
+        assert!(
+            !layer.effective_hud_warp().is_active(),
+            "boss_intro_card must bypass Hud3dWarp completely (flat identity)"
+        );
+
+        let idle = sample_state();
+        assert!(
+            hud_has_active_animation(
+                Some(&idle),
+                Some(&idle),
+                None,
+                None,
+                None,
+                layer.is_boss_intro_active(),
+                0.0,
+            ),
+            "active boss_intro_card must force high-priority HUD animation refresh"
+        );
+
+        // Clearing boss_intro_card restores normal 4-region gameplay Hud3dWarp.
+        snap.boss_intro_card = None;
+        layer.sync_from_play_snapshot(&snap);
+        assert!(!layer.is_boss_intro_active());
+        assert!(layer.effective_hud_warp().is_active());
+        assert_eq!(layer.effective_hud_warp().regions().len(), 4);
     }
 }

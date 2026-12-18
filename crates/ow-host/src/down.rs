@@ -95,6 +95,19 @@ pub const RESPAWN_HEALTH_FRACTION: f32 = 1.0;
 /// Respawn shield fraction (confirmed live in `COMBAT_DOWN_RESPAWN.md`).
 pub const RESPAWN_SHIELD_FRACTION: f32 = 1.0;
 
+/// Self-inflicted damage multiplier (`GlobalsDefinition.SelfInflictedDamageMultiplier = 0.5`;
+/// `docs/verification/NATIVE_DAMAGE_DEATH.md:84`; **UNVERIFIED** live).
+pub const SELF_INFLICTED_DAMAGE_MULT: f32 = 0.5;
+/// Stage 15 health-gate protection threshold fraction (`GlobalsDefinition.ProtectionTimerThreshold = 0.5`;
+/// `docs/verification/NATIVE_DAMAGE_DEATH.md:187-188`; **UNVERIFIED** live).
+pub const HEALTH_GATE_THRESHOLD_FRAC: f32 = 0.5;
+/// Stage 15 health-gate maintained floor fraction (`GlobalsDefinition.ProtectionTimerMaintainedMaxHealthPct = 0.1`;
+/// `docs/verification/NATIVE_DAMAGE_DEATH.md:189`; **UNVERIFIED** live).
+pub const HEALTH_GATE_FLOOR_FRAC: f32 = 0.1;
+/// Stage 15 health-gate protection window duration in seconds (`GlobalsDefinition.ProtectionTimerDurationInSeconds = 2.0`;
+/// `docs/verification/NATIVE_DAMAGE_DEATH.md:190`; **UNVERIFIED** live).
+pub const HEALTH_GATE_DURATION_SEC: f32 = 2.0;
+
 /// Timing tolerance matching `ow_combat::run::player::EPSILON`.
 const EPSILON: f64 = 1e-9;
 
@@ -595,7 +608,130 @@ const _: fn() = || {
     is_send::<RespawnStage>();
     is_send::<RespawnCostNotice>();
     is_send::<RespawnDialogStrings>();
+    is_send::<HealthGateTimer>();
 };
+
+/// Scales self-inflicted damage by [`SELF_INFLICTED_DAMAGE_MULT`] (`0.5`), returning `0.0` for
+/// non-finite or non-positive inputs (`WillowPlayerPawn.AdjustDamage`;
+/// `docs/verification/NATIVE_DAMAGE_DEATH.md:84`; **UNVERIFIED** live).
+pub fn scale_self_inflicted_damage(damage: f32) -> f32 {
+    if !damage.is_finite() || damage <= 0.0 {
+        return 0.0;
+    }
+    damage * SELF_INFLICTED_DAMAGE_MULT
+}
+
+/// Stage 15 health-gate protection timer (`WillowDamagePipeline.AdjustDamage` stage 15;
+/// `docs/verification/NATIVE_DAMAGE_DEATH.md:186-193`, `docs/verification/NATIVE_STAGE15_ARM_AND_TECH_DEATH.md` §2;
+/// exact arming condition and host wiring remain **UNVERIFIED** live).
+///
+/// When an AI (non-vehicle) hit drops health from `>= 50%` max health (`HEALTH_GATE_THRESHOLD_FRAC`,
+/// with `max_health * 0.5 > 1.0`) to `< 50%` max health, this arms a `2.0 s` (`HEALTH_GATE_DURATION_SEC`)
+/// protection window maintaining at least `10%` max health (`HEALTH_GATE_FLOOR_FRAC`, minimum `1.0`,
+/// capped at pre-hit health). While active, subsequent AI hits also cannot drop health below that floor;
+/// after expiry, hits while already `< 50%` do not re-arm the gate.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct HealthGateTimer {
+    remaining_sec: f32,
+    maintained_floor: f32,
+}
+
+impl HealthGateTimer {
+    /// Creates an inactive health-gate timer.
+    pub const fn new() -> Self {
+        Self {
+            remaining_sec: 0.0,
+            maintained_floor: 0.0,
+        }
+    }
+
+    /// True while the `2.0 s` health-gate protection window is currently running.
+    pub fn is_active(&self) -> bool {
+        self.remaining_sec.is_finite() && self.remaining_sec > 0.0
+    }
+
+    /// Remaining protection window duration in seconds (`0.0` when inactive).
+    pub fn remaining_sec(&self) -> f32 {
+        if self.is_active() {
+            self.remaining_sec
+        } else {
+            0.0
+        }
+    }
+
+    /// Maintained health floor while active (`0.0` when inactive).
+    pub fn maintained_floor(&self) -> f32 {
+        if self.is_active() && self.maintained_floor.is_finite() {
+            self.maintained_floor.max(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Clears any active protection timer.
+    pub fn clear(&mut self) {
+        self.remaining_sec = 0.0;
+        self.maintained_floor = 0.0;
+    }
+
+    /// Advances the protection timer by `dt` seconds (ignoring non-finite or `<= 0.0` values).
+    pub fn step(&mut self, dt: f32) {
+        if !dt.is_finite() || dt <= 0.0 || !self.is_active() {
+            return;
+        }
+        self.remaining_sec = (self.remaining_sec - dt).max(0.0);
+        if self.remaining_sec <= 0.0 {
+            self.maintained_floor = 0.0;
+        }
+    }
+
+    /// Applies Stage 15 arming and clamping to an AI hit's post-shield `health_damage`, returning the
+    /// clamped health damage (`0.0..=health_damage`).
+    ///
+    /// Vehicle-mounted AI instigators (`is_vehicle_ai == true`) bypass Stage 15 completely
+    /// (`docs/verification/NATIVE_STAGE15_ARM_AND_TECH_DEATH.md` §2.1).
+    pub fn apply_ai_health_damage(
+        &mut self,
+        pre_hit_health: f32,
+        max_health: f32,
+        health_damage: f32,
+        is_vehicle_ai: bool,
+    ) -> f32 {
+        if !health_damage.is_finite() || health_damage <= 0.0 {
+            return 0.0;
+        }
+        if is_vehicle_ai
+            || !pre_hit_health.is_finite()
+            || !max_health.is_finite()
+            || max_health <= 0.0
+        {
+            return health_damage;
+        }
+
+        // Exact Stage 15 arming condition when not already active:
+        // `cutoff_wide > 1.0`, `pre_hit_health >= cutoff`, and `(pre_hit_health - health_damage) < cutoff`.
+        if !self.is_active() {
+            let cutoff_wide = f64::from(max_health) * f64::from(HEALTH_GATE_THRESHOLD_FRAC);
+            let cutoff = cutoff_wide as f32;
+            if cutoff_wide > 1.0
+                && pre_hit_health >= cutoff
+                && (pre_hit_health - health_damage) < cutoff
+            {
+                self.remaining_sec = HEALTH_GATE_DURATION_SEC;
+                self.maintained_floor =
+                    (max_health * HEALTH_GATE_FLOOR_FRAC).max(1.0).min(pre_hit_health);
+            }
+        }
+
+        if self.is_active() {
+            let floor = self.maintained_floor();
+            let cap = pre_hit_health - floor;
+            health_damage.min(cap).max(0.0)
+        } else {
+            health_damage
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------------------------------------------
 // Standalone VM-optional interactive FFYL / Second Wind / New-U Respawn runtime (lane SL2-PLAY-FFYL-RESPAWN-HUD)
@@ -1123,6 +1259,7 @@ pub struct HostPlayDownRuntime {
     respawn_cash_before_fee: u32,
     respawn_strings: RespawnDialogStrings,
     pending_cost_notice: Option<RespawnCostNotice>,
+    health_gate: HealthGateTimer,
     config: HostPlayDownConfig,
 }
 
@@ -1192,6 +1329,7 @@ impl HostPlayDownRuntime {
             respawn_cash_before_fee: 0,
             respawn_strings: RespawnDialogStrings::clean_room_fallback(),
             pending_cost_notice: None,
+            health_gate: HealthGateTimer::new(),
             config,
         }
     }
@@ -1428,6 +1566,7 @@ impl HostPlayDownRuntime {
         self.respawn_flash_sec = 0.0;
         self.heartbeat_phase_rad = 0.0;
         self.pending_cost_notice = None;
+        self.health_gate.clear();
     }
 
     /// Movement, camera, and input constraints for the current phase (delegates to [`DownConstraints::for_phase`],
@@ -1829,6 +1968,71 @@ impl HostPlayDownRuntime {
         }
     }
 
+    /// Snapshot of the Stage 15 health-gate protection timer.
+    pub fn health_gate(&self) -> HealthGateTimer {
+        self.health_gate
+    }
+
+    /// Remaining Stage 15 health-gate protection window in seconds (`0.0` when inactive).
+    pub fn health_gate_remaining_sec(&self) -> f32 {
+        self.health_gate.remaining_sec()
+    }
+
+    /// Applies incoming AI-instigated damage against `shield` first and runs any remaining health spill
+    /// through Stage 15 health-gate protection ([`HealthGateTimer::apply_ai_health_damage`]) before
+    /// updating `health` and entering FFYL on `<= 0.0`
+    /// (`docs/verification/NATIVE_DAMAGE_DEATH.md:186-193`; **UNVERIFIED** live).
+    pub fn apply_ai_incoming_damage(
+        &mut self,
+        amount: f32,
+        shield: &mut f32,
+        health: &mut f32,
+        max_health: f32,
+        is_vehicle_ai: bool,
+    ) -> HostPlayDownEvent {
+        if !amount.is_finite() || amount <= 0.0 || self.phase != DownPhase::Alive {
+            return HostPlayDownEvent::default();
+        }
+        let cur_shield = if shield.is_finite() && *shield > 0.0 {
+            *shield
+        } else {
+            0.0
+        };
+        let absorbed = amount.min(cur_shield);
+        *shield = (cur_shield - absorbed).max(0.0);
+        let raw_spill = (amount - absorbed).max(0.0);
+
+        let cur_health = if health.is_finite() { *health } else { 0.0 };
+        let gated_spill =
+            self.health_gate
+                .apply_ai_health_damage(cur_health, max_health, raw_spill, is_vehicle_ai);
+        let mut next_health = cur_health - gated_spill;
+        if max_health.is_finite() && max_health > 0.0 {
+            next_health = next_health.min(max_health);
+        }
+        if next_health <= 0.0 {
+            *health = 0.0;
+            self.enter_ffyl()
+        } else {
+            *health = next_health;
+            HostPlayDownEvent::default()
+        }
+    }
+
+    /// Applies self-inflicted damage scaled by [`SELF_INFLICTED_DAMAGE_MULT`] (`0.5`), bypassing
+    /// Stage 15 AI health-gate protection (`WillowPlayerPawn.AdjustDamage`;
+    /// `docs/verification/NATIVE_DAMAGE_DEATH.md:84`; **UNVERIFIED** live).
+    pub fn apply_self_inflicted_damage(
+        &mut self,
+        amount: f32,
+        shield: &mut f32,
+        health: &mut f32,
+        max_health: f32,
+    ) -> HostPlayDownEvent {
+        let scaled = scale_self_inflicted_damage(amount);
+        self.apply_incoming_damage(scaled, shield, health, max_health)
+    }
+
     /// Triggers an immediate Second Wind recovery if currently in [`DownPhase::Downed`]; no-op otherwise.
     pub fn notify_enemy_killed(&mut self) -> HostPlayDownEvent {
         if self.phase != DownPhase::Downed {
@@ -1845,6 +2049,7 @@ impl HostPlayDownRuntime {
         self.respawn_flash_sec = 0.0;
         self.heartbeat_phase_rad = 0.0;
         self.pending_cost_notice = None;
+        self.health_gate.clear();
         self.second_wind_flash_sec = self.config.second_wind_flash_sec;
         HostPlayDownEvent {
             second_wind: Some((SECOND_WIND_HEALTH_FRACTION, SECOND_WIND_SHIELD_FRACTION)),
@@ -1862,6 +2067,7 @@ impl HostPlayDownRuntime {
         }
 
         self.second_wind_flash_sec = (self.second_wind_flash_sec - dt).max(0.0);
+        self.health_gate.step(dt);
 
         let mut event = HostPlayDownEvent::default();
         let mut remaining_dt = dt;
@@ -1976,6 +2182,7 @@ impl HostPlayDownRuntime {
                         self.respawn_flash_sec = HOST_PLAY_RESPAWN_FLASH_SEC;
                         self.respawn_count = self.respawn_count.saturating_add(1);
                         self.rerez_elapsed_sec = 0.0;
+                        self.health_gate.clear();
                         if self.config.rerez_duration_sec > 0.0 {
                             self.respawn_stage = RespawnStage::ReMaterializing {
                                 progress: 0.0,
@@ -2066,6 +2273,7 @@ impl HostPlayDownRuntime {
         self.respawn_flash_sec = 0.0;
         self.heartbeat_phase_rad = 0.0;
         self.pending_cost_notice = None;
+        self.health_gate.clear();
         HostPlayDownEvent {
             entered_ffyl: true,
             ..HostPlayDownEvent::default()
@@ -3748,4 +3956,122 @@ fn commit_station_respawn(
         max_shield,
         respawn_fee: None,
     })
+}
+
+#[cfg(test)]
+mod health_gate_tests {
+    use super::*;
+
+    #[test]
+    fn self_inflicted_damage_multiplier_halves_damage_and_bypasses_health_gate() {
+        assert_eq!(SELF_INFLICTED_DAMAGE_MULT, 0.5);
+        assert_eq!(scale_self_inflicted_damage(100.0), 50.0);
+        assert_eq!(scale_self_inflicted_damage(0.0), 0.0);
+        assert_eq!(scale_self_inflicted_damage(-25.0), 0.0);
+        assert_eq!(scale_self_inflicted_damage(f32::NAN), 0.0);
+
+        let mut rt = HostPlayDownRuntime::new(HostPlayDownConfig::default());
+        let mut shield = 20.0_f32;
+        let mut health = 100.0_f32;
+
+        // 100 self-damage -> 50 effective: 20 absorbed by shield, 30 spills into health -> 70 HP.
+        let ev1 = rt.apply_self_inflicted_damage(100.0, &mut shield, &mut health, 100.0);
+        assert!(!ev1.entered_ffyl);
+        assert_eq!(shield, 0.0);
+        assert!((health - 70.0).abs() < 1e-5);
+        assert!(!rt.health_gate().is_active());
+
+        // 200 self-damage -> 100 effective: NOT AI-instigated, so it downs directly without health gate.
+        let ev2 = rt.apply_self_inflicted_damage(200.0, &mut shield, &mut health, 100.0);
+        assert!(ev2.entered_ffyl);
+        assert_eq!(health, 0.0);
+        assert_eq!(rt.phase(), DownPhase::Downed);
+    }
+
+    #[test]
+    fn stage15_health_gate_clamps_lethal_ai_hit_holds_floor_for_2s_and_allows_down_after_expiry() {
+        assert_eq!(HEALTH_GATE_THRESHOLD_FRAC, 0.5);
+        assert_eq!(HEALTH_GATE_FLOOR_FRAC, 0.1);
+        assert_eq!(HEALTH_GATE_DURATION_SEC, 2.0);
+
+        let mut rt = HostPlayDownRuntime::new(HostPlayDownConfig::default());
+        let mut shield = 50.0_f32;
+        let mut health = 200.0_f32;
+        let max_health = 200.0_f32;
+
+        // Massive AI hit (1000 dmg) while health = 200 (>= 50% = 100):
+        // Shield absorbs 50, remaining 950 crosses < 100 -> arms 2.0 s gate and clamps health to 10% (20 HP).
+        let ev1 = rt.apply_ai_incoming_damage(1000.0, &mut shield, &mut health, max_health, false);
+        assert!(!ev1.entered_ffyl);
+        assert_eq!(rt.phase(), DownPhase::Alive);
+        assert_eq!(shield, 0.0);
+        assert!((health - 20.0).abs() < 1e-4, "health must clamp to 10% max (20.0), got {health}");
+        assert!(rt.health_gate().is_active());
+        assert!((rt.health_gate_remaining_sec() - 2.0).abs() < 1e-5);
+
+        // Subsequent lethal AI hits at t = 0.5 s, 1.0 s, 1.5 s cannot drop health below 20 HP.
+        for _ in 0..3 {
+            rt.step(0.5);
+            assert!(rt.health_gate().is_active());
+            let ev = rt.apply_ai_incoming_damage(500.0, &mut shield, &mut health, max_health, false);
+            assert!(!ev.entered_ffyl);
+            assert_eq!(rt.phase(), DownPhase::Alive);
+            assert!((health - 20.0).abs() < 1e-4);
+        }
+
+        // Advance past 2.0 s expiry (total 2.05 s): gate expires and health sits at 20 (< 50% cutoff).
+        rt.step(0.55);
+        assert!(!rt.health_gate().is_active());
+        assert_eq!(rt.health_gate_remaining_sec(), 0.0);
+
+        // Next AI hit must NOT re-arm the gate (pre-hit health 20 < 100) and downs player into FFYL.
+        let ev_down = rt.apply_ai_incoming_damage(50.0, &mut shield, &mut health, max_health, false);
+        assert!(ev_down.entered_ffyl);
+        assert_eq!(health, 0.0);
+        assert_eq!(rt.phase(), DownPhase::Downed);
+    }
+
+    #[test]
+    fn stage15_health_gate_edge_cases_threshold_crossing_reheal_vehicle_and_low_max() {
+        let mut gate = HealthGateTimer::new();
+
+        // Hit that keeps health >= 50% (100 -> 60) does not arm the gate.
+        let d1 = gate.apply_ai_health_damage(100.0, 100.0, 40.0, false);
+        assert!((d1 - 40.0).abs() < 1e-5);
+        assert!(!gate.is_active());
+
+        // Non-lethal hit that crosses from >= 50% to < 50% (60 -> 45) arms the 2.0 s gate without clamping 15 dmg.
+        let d2 = gate.apply_ai_health_damage(60.0, 100.0, 15.0, false);
+        assert!((d2 - 15.0).abs() < 1e-5);
+        assert!(gate.is_active());
+        assert!((gate.remaining_sec() - 2.0).abs() < 1e-5);
+
+        // Follow-up huge hit during window clamps 45 -> 10 (clamped damage = 35).
+        let d3 = gate.apply_ai_health_damage(45.0, 100.0, 999.0, false);
+        assert!((d3 - 35.0).abs() < 1e-5);
+
+        // Expire timer, heal back to exact 50% threshold (50.0), and verify gate re-arms on lethal hit.
+        gate.step(2.0);
+        assert!(!gate.is_active());
+        let d4 = gate.apply_ai_health_damage(50.0, 100.0, 200.0, false);
+        assert!((d4 - 40.0).abs() < 1e-5, "50 HP - 10 HP floor = 40 clamped damage");
+        assert!(gate.is_active());
+
+        // Vehicle-mounted AI instigator bypasses Stage 15 completely even from full health.
+        let mut vehicle_gate = HealthGateTimer::new();
+        let dv = vehicle_gate.apply_ai_health_damage(100.0, 100.0, 250.0, true);
+        assert!((dv - 250.0).abs() < 1e-5);
+        assert!(!vehicle_gate.is_active());
+
+        // cutoff_wide = 2.0 * 0.5 = 1.0 (NOT strictly > 1.0) must not arm Stage 15.
+        let mut tiny_gate = HealthGateTimer::new();
+        let dtiny = tiny_gate.apply_ai_health_damage(2.0, 2.0, 10.0, false);
+        assert!((dtiny - 10.0).abs() < 1e-5);
+        assert!(!tiny_gate.is_active());
+
+        // Non-finite / non-positive inputs safely return 0.0 without arming.
+        assert_eq!(tiny_gate.apply_ai_health_damage(100.0, 100.0, f32::NAN, false), 0.0);
+        assert_eq!(tiny_gate.apply_ai_health_damage(100.0, 100.0, -5.0, false), 0.0);
+        assert!(!tiny_gate.is_active());
+    }
 }
