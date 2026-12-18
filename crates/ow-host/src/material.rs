@@ -92,9 +92,9 @@ const AURORA_SOFT_CYAN_TINT: [f32; 3] = [0.28 * 0.16, 0.78 * 0.16, 0.88 * 0.16];
 /// (UNVERIFIED).
 const MAT_FROZEN_LAKE_PATH: &str = "Prop_Glacier.Materials.Mat_FrozenLake";
 /// Frost-balanced linear diffuse tint for `Prop_Glacier.Materials.Mat_FrozenLake` countering bare cyan
-/// `FrozenLake`'s low R:B ratio so twilight lighting produces pale frosty glacier ice rather than saturated
+/// `FrozenLake`'s low R:B ratio so twilight lighting produces pale frosted glacier ice rather than saturated
 /// royal blue (UNVERIFIED host approximation).
-const MAT_FROZEN_LAKE_TINT_LINEAR: [f32; 3] = [1.08, 0.98, 0.86];
+const MAT_FROZEN_LAKE_TINT_LINEAR: [f32; 3] = [1.14, 1.05, 0.82];
 /// Subtle wind-drifted powdery snow/frost overlay coverage for `Prop_Glacier.Materials.Mat_FrozenLake` when
 /// its cooked textures include `Prop_Terrain.Textures.Snow_Dif` (UNVERIFIED host visual approximation).
 const MAT_FROZEN_LAKE_SNOW_COVERAGE: f32 = 0.65;
@@ -5537,16 +5537,17 @@ mod decoded_cache_tests {
             DiffuseSource::None
         );
 
-        // 4. Prop_Glacier.Materials.Mat_FrozenLake applies frost-balanced tint (R > G > B to counter
-        // bare cyan FrozenLake under twilight) and subtle powdery snow/frost breakup when Snow_Dif is cooked.
+        // 4. Prop_Glacier.Materials.Mat_FrozenLake applies pale frosted glacier tint (R > G > B to counter
+        // bare cyan FrozenLake under twilight) and wind-drifted snow/frost breakup when Snow_Dif is cooked.
         let mut lake = MaterialInfo::empty();
         lake.base = Some(MAT_FROZEN_LAKE_PATH.into());
         lake.blend = Blend::Opaque;
         let lake_tint = resolve_diffuse_tint(MAT_FROZEN_LAKE_PATH, &lake);
+        assert_eq!(lake_tint, [1.14, 1.05, 0.82]);
         assert_eq!(lake_tint, MAT_FROZEN_LAKE_TINT_LINEAR);
         assert!(
-            lake_tint[0] > lake_tint[1] && lake_tint[1] > lake_tint[2],
-            "Mat_FrozenLake tint must balance cyan FrozenLake toward neutral frost (R > G > B): {lake_tint:?}"
+            lake_tint[0] > lake_tint[1] && lake_tint[1] > lake_tint[2] && lake_tint[0] > 1.1 && lake_tint[2] < 0.85,
+            "Mat_FrozenLake tint must balance cyan FrozenLake toward pale frosted glacier ice (R > G > B): {lake_tint:?}"
         );
         // Without cooked Snow_Dif, snow overlay stays disabled.
         assert_eq!(resolve_snow_overlay(&empty_mat, &lake), [0.0; 4]);

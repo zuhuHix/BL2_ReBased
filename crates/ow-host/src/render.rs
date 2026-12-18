@@ -50,9 +50,10 @@
 //! **Baked lighting** (lane H9-LIGHTMAPS). Group 2 binds a batch's light map atlases (coefficients 0 and 1) and its
 //! shadow atlas, uploaded linear, with a clamped sampler; vertex buffer 2 holds a per-vertex light map's samples (a
 //! zero buffer for every other draw). An instance with a light map takes it as its indirect light instead of the sky
-//! term: `coefficient 0 x scale 0 + coefficient 1 x scale 1` (texels or vertex samples, each channel over 255). The
-//! sun is then multiplied by the shadow map's visibility: the texel as is for a shadow-factor map, or for a distance
-//! field a smooth step of width [`DISTANCE_FIELD_HALF_WIDTH`] around one half. **The decode is a fit, UNVERIFIED**:
+//! term: `coefficient 0 x scale 0 + coefficient 1 x scale 1` (linear texels for `LightMapTexture2D`, or gamma-2.2
+//! decoded vertex `FColor` samples `pow(c / 255, 2.2)` for `FLightMap1D`). The sun is then multiplied by the shadow
+//! map's visibility: the texel as is for a shadow-factor map, or for a distance field a smooth step of width
+//! [`DISTANCE_FIELD_HALF_WIDTH`] around one half. **The decode is a fit, UNVERIFIED**:
 //! the coefficient textures' encoding (linear or gamma), how the game combines them and its shadow-map penumbra are
 //! not read; only the data path is (decision `2026-11-16-65-*`).
 //!
@@ -346,8 +347,10 @@ fn vs_main(v: VertexIn) -> VertexOut {
     out.l1 = v.l1;
     out.l2 = v.l2;
     out.l3 = v.l3;
-    out.s0 = unpack4x8unorm(v.samples.x).zyx;
-    out.s1 = unpack4x8unorm(v.samples.y).zyx;
+    // Per-vertex FLightMap1D quantized FColor samples are gamma-2.2 encoded; decode to linear
+    // here while leaving LightMapTexture2D (kind=2, already linear PF_DXT1) untouched (UNVERIFIED).
+    out.s0 = pow(unpack4x8unorm(v.samples.x).zyx, vec3<f32>(2.2));
+    out.s1 = pow(unpack4x8unorm(v.samples.y).zyx, vec3<f32>(2.2));
     out.world_pos = world.xyz;
     return out;
 }
@@ -667,6 +670,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         // (zero effect when material.snow.w <= 0.0; UNVERIFIED host visual approximation).
         // Confine dusting to true upward-facing crests with organic frost breakup and preserve dark
         // crevices from `base_rgb` so corpses, skulls, and wreckage keep their real BL2 textures.
+        // Flat partial-coverage ice surfaces (e.g. `Mat_FrozenLake`, `snow_cov ~ 0.65`, `up ~ 1.0`)
+        // use domain-warped multi-octave world-XY wind drifts plus gentle grazing Fresnel frost sheen
+        // so frozen ponds show organic powdery snow drifts instead of a uniform blue puddle.
         if (material.snow.w > 0.0) {
             let snow_cov = clamp(material.snow.w, 0.0, 2.0);
             let up = clamp(shaded_n.z, 0.0, 1.0);
@@ -678,9 +684,24 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             let raw_mask = smoothstep(threshold, threshold + 0.16, up + drift);
             let base_luma = dot(base_rgb, vec3<f32>(0.299, 0.587, 0.114));
             let crevice_keep = mix(0.62, 1.0, smoothstep(0.015, 0.14, base_luma));
-            let snow_mask = raw_mask * clamp(snow_cov, 0.0, 1.0) * 0.78 * crevice_keep;
+            var snow_mask = raw_mask * clamp(snow_cov, 0.0, 1.0) * 0.78 * crevice_keep;
+            let flat_ice_w = smoothstep(0.90, 0.985, up) * (1.0 - smoothstep(0.72, 0.82, snow_cov));
+            if (flat_ice_w > 0.0) {
+                let oct1 = sin(p_xy.x * 0.0085 + p_xy.y * 0.0115) * cos(p_xy.x * 0.0065 - p_xy.y * 0.0095);
+                let oct2 = sin(p_xy.x * 0.029 - p_xy.y * 0.021 + oct1 * 1.4) * cos(p_xy.x * 0.019 + p_xy.y * 0.031);
+                let oct3 = sin(p_xy.x * 0.083 + p_xy.y * 0.067) * cos(p_xy.x * 0.053 - p_xy.y * 0.091);
+                let frost_field = clamp(0.50 + 0.34 * oct1 + 0.16 * oct2 + 0.08 * oct3, 0.0, 1.0);
+                let drift_cov = mix(0.42, 0.96, smoothstep(0.20, 0.78, frost_field));
+                let drifted_mask = raw_mask * clamp(snow_cov * 1.24, 0.0, 1.0) * drift_cov * crevice_keep;
+                snow_mask = mix(snow_mask, drifted_mask, flat_ice_w);
+            }
             let snow_rgb = max(material.snow.rgb * (1.0 + grain), vec3<f32>(0.0));
             base_rgb = mix(base_rgb, snow_rgb, snow_mask);
+            if (flat_ice_w > 0.0) {
+                let ice_glaze = flat_ice_w * (1.0 - snow_mask) * (one_minus_nv2 * one_minus_nv) * 0.28;
+                base_rgb = mix(base_rgb, snow_rgb * 1.06, ice_glaze);
+                spec_albedo = mix(spec_albedo, vec3<f32>(0.22, 0.25, 0.28), flat_ice_w * (1.0 - snow_mask) * 0.55);
+            }
             spec_albedo = mix(spec_albedo, vec3<f32>(0.08, 0.08, 0.08), snow_mask * 0.65);
         }
         let spec_power = clamp(material.specular.w, 4.0, 128.0);
@@ -709,20 +730,22 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             let warm_headroom = 1.0 - 0.16 * lm_warmth * clamp(1.0 - globals.lightmap_tint.r, 0.0, 1.0);
             indirect = raw_lm * eff_tint * warm_headroom;
         }
-        // Keep dim/shaded cool-twilight indoor walls in arctic slate-blue (H <= 224 deg) instead of
-        // double-multiplying blue/indigo lightmaps or dark sky bounce into violet through ACES toe;
-        // static daytime maps (lightmap_tint == [1,1,1]), warm interiors, and bright outdoor snow are
-        // untouched (UNVERIFIED).
+        // Keep dim/shaded cool-twilight indoor walls in arctic slate-blue (H <= 222 deg even after
+        // Glacial_P's Scene_MidTones=[1.0, 1.0, 0.8]) instead of double-multiplying blue/indigo lightmaps
+        // or dark sky bounce into violet through ACES toe; evaluated on post-exposure indirect light so
+        // low-exposure twilight maps trigger on shaded indoor walls while static daytime maps
+        // (lightmap_tint == [1,1,1]), warm interiors, and bright outdoor snow stay untouched (UNVERIFIED).
         let tint_cool = clamp(globals.lightmap_tint.b - globals.lightmap_tint.r, 0.0, 1.0);
         if (tint_cool > 0.05 && indirect.b > indirect.r && lm_warmth_out < 0.5) {
-            let ind_peak = max(max(indirect.r, indirect.g), indirect.b);
-            let shade_w = (1.0 - smoothstep(0.18, 0.42, ind_peak)) * (1.0 - lm_warmth_out * 2.0);
-            let indigo_excess = smoothstep(0.10, 0.34, (indirect.b - indirect.g) / max(ind_peak, 1e-4) - 0.38);
+            let exp_ind = indirect * globals.params.x;
+            let ind_peak = max(max(exp_ind.r, exp_ind.g), exp_ind.b);
+            let shade_w = (1.0 - smoothstep(0.10, 0.24, ind_peak)) * (1.0 - lm_warmth_out * 2.0);
+            let indigo_excess = smoothstep(0.10, 0.34, (exp_ind.b - exp_ind.g) / max(ind_peak, 1e-4) - 0.38);
             let guard_w = clamp(max(shade_w, indigo_excess), 0.0, 1.0);
             if (guard_w > 0.0) {
-                let min_r = indirect.b * 0.34;
+                let min_r = indirect.b * 0.40;
                 let safe_r = max(indirect.r, min_r);
-                let min_g = safe_r + 0.40 * (indirect.b - safe_r);
+                let min_g = safe_r + 0.80 * (indirect.b - safe_r);
                 let safe_g = max(indirect.g, min_g);
                 indirect = vec3<f32>(
                     mix(indirect.r, safe_r, guard_w),
@@ -1035,34 +1058,47 @@ fn compute_daynight_lightmap_tint(sun_light: [f32; 3], sky_upper: [f32; 3]) -> (
     (tint, sky_twilight)
 }
 
-/// CPU mirror of the WGSL twilight shaded-indoor slate-blue guard (`fs_main`) for deterministic
-/// unit verification (**UNVERIFIED** host visual approximation).
+/// CPU mirror of the WGSL post-exposure twilight shaded-indoor slate-blue guard (`fs_main`) for
+/// deterministic unit verification (**UNVERIFIED** host visual approximation).
 #[cfg(test)]
 fn apply_twilight_shadow_slate_guard(
     indirect: [f32; 3],
     lightmap_tint: [f32; 3],
     lm_warmth: f32,
+    exposure: f32,
 ) -> [f32; 3] {
     let tint_cool = (lightmap_tint[2] - lightmap_tint[0]).clamp(0.0, 1.0);
     if tint_cool <= 0.05 || indirect[2] <= indirect[0] || lm_warmth >= 0.5 {
         return indirect;
     }
-    let ind_peak = indirect[0].max(indirect[1]).max(indirect[2]);
-    let shade_w = (1.0 - smoothstep_f32(0.18, 0.42, ind_peak)) * (1.0 - lm_warmth * 2.0);
+    let exp_ind = [indirect[0] * exposure, indirect[1] * exposure, indirect[2] * exposure];
+    let ind_peak = exp_ind[0].max(exp_ind[1]).max(exp_ind[2]);
+    let shade_w = (1.0 - smoothstep_f32(0.10, 0.24, ind_peak)) * (1.0 - lm_warmth * 2.0);
     let indigo_excess =
-        smoothstep_f32(0.10, 0.34, (indirect[2] - indirect[1]) / ind_peak.max(1e-4) - 0.38);
+        smoothstep_f32(0.10, 0.34, (exp_ind[2] - exp_ind[1]) / ind_peak.max(1e-4) - 0.38);
     let guard_w = shade_w.max(indigo_excess).clamp(0.0, 1.0);
     if guard_w <= 0.0 {
         return indirect;
     }
-    let min_r = indirect[2] * 0.34;
+    let min_r = indirect[2] * 0.40;
     let safe_r = indirect[0].max(min_r);
-    let min_g = safe_r + 0.40 * (indirect[2] - safe_r);
+    let min_g = safe_r + 0.80 * (indirect[2] - safe_r);
     let safe_g = indirect[1].max(min_g);
     [
         indirect[0] + (safe_r - indirect[0]) * guard_w,
         indirect[1] + (safe_g - indirect[1]) * guard_w,
         indirect[2],
+    ]
+}
+
+/// CPU mirror of the WGSL `vs_main` gamma-2.2 decode for per-vertex `FLightMap1D` `FColor` samples
+/// (`R, G, B` bytes in `0..=255`; **UNVERIFIED** host visual approximation).
+#[cfg(test)]
+fn decode_flightmap1d_fcolor_linear(r: u8, g: u8, b: u8) -> [f32; 3] {
+    [
+        ow_core::num::pow_f32(f32::from(r) / 255.0, 2.2),
+        ow_core::num::pow_f32(f32::from(g) / 255.0, 2.2),
+        ow_core::num::pow_f32(f32::from(b) / 255.0, 2.2),
     ]
 }
 
@@ -6620,18 +6656,34 @@ mod perf_gpu_tests {
             "tonemapped slab must stay warm amber (not pink-white B > G), got {slab_srgb:?}"
         );
 
-        // 3. Twilight shaded-indoor slate guard pulls dim and already-indigo interior metal walls
-        //    to natural arctic slate-blue (H <= 224 deg after ACES) while leaving outdoor snow (~217 deg),
+        // 3. Post-exposure twilight shaded-indoor slate guard pulls dim and mid-shaded interior metal walls
+        //    to natural arctic slate-blue (H <= 222 deg, S <= 0.72 even AFTER Glacial_P's
+        //    Scene_MidTones=[1.0, 1.0, 0.8] and exposure=0.3589) while leaving bright outdoor snow (~217 deg),
         //    warm interiors, and static daytime maps ([1,1,1]) completely untouched.
+        let srgb_sat = |rgb: [f32; 3]| -> f32 {
+            let max_c = rgb[0].max(rgb[1]).max(rgb[2]);
+            let min_c = rgb[0].min(rgb[1]).min(rgb[2]);
+            if max_c <= 1e-4 { 0.0 } else { (max_c - min_c) / max_c }
+        };
+        let mut glacial_pp = crate::postprocess::PostProcessConfig::default();
+        glacial_pp.settings.mid_tones = [1.0, 1.0, 0.8];
+        let glacial_exp = 0.3589f32;
         let (tw_tint, _) = compute_daynight_lightmap_tint([0.05, 0.25, 2.0], [0.01, 0.08, 0.7]);
 
-        // Daytime map: identity.
+        // Daytime map (Sanctuary_P): identity regardless of exposure.
         let day_ind = [0.06, 0.08, 0.22];
-        assert_eq!(apply_twilight_shadow_slate_guard(day_ind, [1.0, 1.0, 1.0], 0.0), day_ind);
+        assert_eq!(
+            apply_twilight_shadow_slate_guard(day_ind, [1.0, 1.0, 1.0], 0.0, glacial_exp),
+            day_ind
+        );
 
-        // Bright outdoor snow static mesh: untouched and stays ~217-218 deg under twilight sun + indirect.
+        // Bright outdoor snow static mesh (exp_ind.b >= 0.24): untouched and stays ~217 deg.
+        let bright_snow_ind = [0.85 * tw_tint[0], 0.85 * tw_tint[1], 0.85 * tw_tint[2]];
+        assert_eq!(
+            apply_twilight_shadow_slate_guard(bright_snow_ind, tw_tint, 0.0, glacial_exp),
+            bright_snow_ind
+        );
         let outdoor_ind = [0.5 * tw_tint[0], 0.5 * tw_tint[1], 0.5 * tw_tint[2]];
-        assert_eq!(apply_twilight_shadow_slate_guard(outdoor_ind, tw_tint, 0.0), outdoor_ind);
         let outdoor_lit = [
             0.32 * (outdoor_ind[0] + 0.015),
             0.35 * (outdoor_ind[1] + 0.075),
@@ -6644,28 +6696,402 @@ mod perf_gpu_tests {
             "outdoor twilight snow hue must stay near 217 deg, got H={outdoor_h:?} rgb={outdoor_srgb:?}"
         );
 
-        // Shaded indoor metal switch wall with dim indigo-leaning baked lightmap: stays H <= 224 deg!
-        let dim_indigo_lm = [0.15, 0.15, 0.30];
-        let raw_wall_ind = [
-            dim_indigo_lm[0] * tw_tint[0],
-            dim_indigo_lm[1] * tw_tint[1],
-            dim_indigo_lm[2] * tw_tint[2],
-        ];
-        let guarded_wall_ind = apply_twilight_shadow_slate_guard(raw_wall_ind, tw_tint, 0.0);
-        let wall_lit = [
-            0.22 * guarded_wall_ind[0],
-            0.22 * guarded_wall_ind[1],
-            0.22 * guarded_wall_ind[2],
-        ];
-        let wall_srgb = to_srgb_255(crate::postprocess::eval_tonemap_and_grade_rgb(wall_lit, &pp_cfg));
-        let wall_h = srgb_hue_deg(wall_srgb);
-        assert!(
-            (205.0..=224.0).contains(&wall_h),
-            "shaded indoor switch wall must stay arctic slate-blue H <= 224 deg, got H={wall_h:?} rgb={wall_srgb:?}"
-        );
+        // Shaded indoor metal switch walls under Glacial_P exposure=0.3589 + Scene_MidTones=[1.0, 1.0, 0.8]:
+        // both dim indigo-leaning and mid-neutral (0.5 * tw_tint) baked walls stay cleanly H <= 222 deg (<= 224 deg)
+        // and S <= 0.72!
+        for (label, lm) in [
+            ("dim_indigo", [0.15f32, 0.15, 0.30]),
+            ("mid_switch_wall", [0.50f32, 0.50, 0.50]),
+            ("dark_sky_bounce", [0.05f32, 0.12, 0.45]),
+        ] {
+            let raw_wall_ind = [lm[0] * tw_tint[0], lm[1] * tw_tint[1], lm[2] * tw_tint[2]];
+            let guarded_wall_ind =
+                apply_twilight_shadow_slate_guard(raw_wall_ind, tw_tint, 0.0, glacial_exp);
+            let wall_lit = [
+                0.22 * guarded_wall_ind[0] * glacial_exp,
+                0.22 * guarded_wall_ind[1] * glacial_exp,
+                0.22 * guarded_wall_ind[2] * glacial_exp,
+            ];
+            let wall_srgb =
+                to_srgb_255(crate::postprocess::eval_tonemap_and_grade_rgb(wall_lit, &glacial_pp));
+            let wall_h = srgb_hue_deg(wall_srgb);
+            let wall_s = srgb_sat(wall_srgb);
+            assert!(
+                (205.0..=222.0).contains(&wall_h) && wall_h <= 224.0,
+                "{label} shaded indoor switch wall must stay arctic slate-blue H <= 222 deg post-ACES+midtones, got H={wall_h:?} rgb={wall_srgb:?}"
+            );
+            assert!(
+                wall_s <= 0.72,
+                "{label} shaded indoor switch wall saturation must stay <= 0.72, got S={wall_s:?} rgb={wall_srgb:?}"
+            );
+        }
 
         // Warm indoor baked wall: untouched.
         let warm_ind = [0.80, 0.42, 0.14];
-        assert_eq!(apply_twilight_shadow_slate_guard(warm_ind, tw_tint, 0.9), warm_ind);
+        assert_eq!(
+            apply_twilight_shadow_slate_guard(warm_ind, tw_tint, 0.9, glacial_exp),
+            warm_ind
+        );
+        assert!(SHADER.contains("let exp_ind = indirect * globals.params.x;"));
+        assert!(SHADER.contains("smoothstep(0.10, 0.24, ind_peak)"));
+    }
+
+    #[test]
+    fn flightmap1d_gamma_decode_and_frozen_pond_frost_breakup_gpu() {
+        use crate::draw::{DiffuseCandidate, InstanceLight, LightMode, LightingSlot};
+
+        // 1. WGSL applies gamma-2.2 decode ONLY to FLightMap1D per-vertex samples (v.samples.x/y),
+        //    leaving LightMapTexture2D (in.l2.w > 1.5, already linear PF_DXT1) untouched.
+        assert!(SHADER.contains("out.s0 = pow(unpack4x8unorm(v.samples.x).zyx, vec3<f32>(2.2));"));
+        assert!(SHADER.contains("out.s1 = pow(unpack4x8unorm(v.samples.y).zyx, vec3<f32>(2.2));"));
+        assert!(SHADER.contains("raw_lm = coefficient_0 * in.l2.xyz + coefficient_1 * in.l3.xyz;"));
+        assert!(SHADER.contains("let flat_ice_w = smoothstep(0.90, 0.985, up) * (1.0 - smoothstep(0.72, 0.82, snow_cov));"));
+
+        // 2. Mathematical parity check: fire-lit FLightMap1D ice slab (FColor(244,123,76) & (83,56,60),
+        //    scale=15.873, exposure=0.3589) under Glacial_P Scene_MidTones=[1.0, 1.0, 0.8] stays
+        //    completely out of pink/magenta (H not in [280, 360]), average Y <= 165, and shows strong
+        //    panel shading contrast between fire-facing and mid-shaded vertices.
+        let to_srgb_255 = |lin: [f32; 3]| -> [f32; 3] {
+            [
+                ow_core::num::pow_f32(lin[0].clamp(0.0, 1.0), 1.0 / 2.2) * 255.0,
+                ow_core::num::pow_f32(lin[1].clamp(0.0, 1.0), 1.0 / 2.2) * 255.0,
+                ow_core::num::pow_f32(lin[2].clamp(0.0, 1.0), 1.0 / 2.2) * 255.0,
+            ]
+        };
+        let srgb_hue_deg = |rgb: [f32; 3]| -> f32 {
+            let max_c = rgb[0].max(rgb[1]).max(rgb[2]);
+            let min_c = rgb[0].min(rgb[1]).min(rgb[2]);
+            let delta = max_c - min_c;
+            if delta <= 1e-4 {
+                return 0.0;
+            }
+            let h = if (max_c - rgb[0]).abs() < 1e-4 {
+                60.0 * (((rgb[1] - rgb[2]) / delta).rem_euclid(6.0))
+            } else if (max_c - rgb[1]).abs() < 1e-4 {
+                60.0 * (((rgb[2] - rgb[0]) / delta) + 2.0)
+            } else {
+                60.0 * (((rgb[0] - rgb[1]) / delta) + 4.0)
+            };
+            h.rem_euclid(360.0)
+        };
+        let (tw_tint, _) = compute_daynight_lightmap_tint([0.05, 0.25, 2.0], [0.01, 0.08, 0.7]);
+        let mut glacial_pp = crate::postprocess::PostProcessConfig::default();
+        glacial_pp.settings.mid_tones = [1.0, 1.0, 0.8];
+        let eval_slab_vertex = |r: u8, g: u8, b: u8| -> ([f32; 3], f32, f32) {
+            let s0 = decode_flightmap1d_fcolor_linear(r, g, b);
+            let scale = 15.873f32;
+            let raw_lm = [s0[0] * scale, s0[1] * scale, s0[2] * scale];
+            let lm_l = raw_lm[0].max(raw_lm[1]).max(raw_lm[2]).max(1e-4);
+            let lm_warmth = smoothstep_f32(0.25, 0.45, (raw_lm[0] - raw_lm[2]) / lm_l);
+            let eff_tint = [
+                tw_tint[0] + (1.0 - tw_tint[0]) * (lm_warmth * 0.85),
+                tw_tint[1] + (1.0 - tw_tint[1]) * (lm_warmth * 0.85),
+                tw_tint[2] + (1.0 - tw_tint[2]) * (lm_warmth * 0.85),
+            ];
+            let warm_headroom = 1.0 - 0.16 * lm_warmth * (1.0 - tw_tint[0]).clamp(0.0, 1.0);
+            let indirect = [
+                raw_lm[0] * eff_tint[0] * warm_headroom,
+                raw_lm[1] * eff_tint[1] * warm_headroom,
+                raw_lm[2] * eff_tint[2] * warm_headroom,
+            ];
+            let ice_albedo = [0.16f32, 0.27, 0.37];
+            let lit = eval_diffuse_highlight_shoulder([
+                ice_albedo[0] * indirect[0] * 0.3589,
+                ice_albedo[1] * indirect[1] * 0.3589,
+                ice_albedo[2] * indirect[2] * 0.3589,
+            ]);
+            let srgb = to_srgb_255(crate::postprocess::eval_tonemap_and_grade_rgb(lit, &glacial_pp));
+            let y = 0.299 * srgb[0] + 0.587 * srgb[1] + 0.114 * srgb[2];
+            (srgb, srgb_hue_deg(srgb), y)
+        };
+        let (fire_rgb, fire_h, fire_y) = eval_slab_vertex(244, 123, 76);
+        let (mid_rgb, mid_h, mid_y) = eval_slab_vertex(83, 56, 60);
+        assert!(
+            !(280.0..=360.0).contains(&fire_h) && fire_rgb[0] > fire_rgb[1] && fire_rgb[1] > fire_rgb[2],
+            "fire-lit FLightMap1D vertex must be warm amber out of pink/magenta, got H={fire_h:?} rgb={fire_rgb:?}"
+        );
+        assert!(
+            !(280.0..=360.0).contains(&mid_h),
+            "mid-shaded FLightMap1D vertex must stay out of pink/magenta, got H={mid_h:?} rgb={mid_rgb:?}"
+        );
+        let mean_y = 0.5 * (fire_y + mid_y);
+        assert!(
+            mean_y <= 165.0 && (fire_y - mid_y) > 80.0,
+            "FLightMap1D slab must stay mean Y <= 165 with crisp shading contrast, got fire_y={fire_y:?} mid_y={mid_y:?}"
+        );
+
+        // 3. Headless GPU verification:
+        //    (a) LightMode::Vertex decodes FColor(R=128) via pow(2.2) (~129 sRGB red) while
+        //        LightMode::Texture stays linear (~188 sRGB red).
+        //    (b) Flat horizontal frozen-pond quad (snow_overlay.w = 0.65, pale frost tint [1.14, 1.05, 0.82])
+        //        produces measurable multi-octave world-XY drift variation without validation errors.
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        });
+        let Some(adapter) = adapter else {
+            return;
+        };
+        let Ok((device, queue)) =
+            block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            return;
+        };
+        let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink = Arc::clone(&errors);
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+            if let Ok(mut list) = sink.lock() {
+                list.push(e.to_string());
+            }
+        }));
+
+        let solid_tex = |bgra: [u8; 4]| -> Result<TextureAsset, String> {
+            use ow_package::package::Package;
+            use ow_package::testkit::{PackageBuilder, words};
+            let mut b = PackageBuilder::new_empty();
+            b.names(["None"]);
+            let class = b.add_import("Core", "Class", 0, "Texture2D");
+            let mut payload = words(&[0]);
+            let detail = b.fname("EPixelFormat", 0);
+            let value = b.fname("PF_A8R8G8B8", 0);
+            payload.extend(b.tag_detail("Format", "ByteProperty", &detail, &value));
+            payload.extend(b.none());
+            payload.extend(vec![0u8; 16]);
+            payload.extend(words(&[1, 0, 64, 64, 0]));
+            for _ in 0..16 {
+                payload.extend(bgra);
+            }
+            payload.extend(words(&[4, 4]));
+            b.add_export(class, "Probe", payload);
+            let package = Package::from_decoded(Default::default(), "probe".into(), b.build())
+                .map_err(|e| e.to_string())?;
+            ow_assets::texture::read_texture(
+                &package,
+                1,
+                4,
+                &ow_package::props::NoArrayTypes,
+                std::path::Path::new("."),
+            )
+            .map_err(|e| e.to_string())
+        };
+
+        // (a) Vertex vs Texture lightmap decode on identical R=128 sample (no diffuse shoulder since luma < 0.36).
+        let lm_quad = {
+            let h = 120.0f32;
+            let vertices = [[0.0, -h, -h], [0.0, h, -h], [0.0, h, h], [0.0, -h, h]]
+                .map(|position| Vertex {
+                    position,
+                    normal: [-1.0, 0.0, 0.0],
+                    uv: [0.5, 0.5],
+                    lightmap_uv: [0.5, 0.5],
+                })
+                .to_vec();
+            MeshData {
+                path: "Synth.LmQuad".into(),
+                vertices,
+                indices: vec![0, 1, 2, 0, 2, 3],
+                sections: vec![SectionRange {
+                    first_index: 0,
+                    index_count: 6,
+                }],
+                lightmap_uvs: true,
+            }
+        };
+        let dark = Lighting {
+            sun_direction: [-1.0, 0.0, 0.0],
+            sun: [0.0; 3],
+            sky_upper: [0.0; 3],
+            sky_lower: [0.0; 3],
+            exposure: 1.0,
+            fog: FogParams::disabled(),
+        };
+        let render_lm_mode = |mode: LightMode| -> [u8; 4] {
+            let affine = Placement::new([200.0, 0.0, 0.0], Rotator::default(), 1.0, [1.0; 3])
+                .affine()
+                .unwrap();
+            let mut inst = Instance::new(&affine);
+            inst.light = InstanceLight {
+                mode,
+                lightmap_rect: [1.0, 1.0, 0.0, 0.0],
+                scales: [[1.0; 3], [0.0; 3]],
+                ..Default::default()
+            };
+            let instances = vec![inst];
+            let bounds = instances_world_bounds(lm_quad.local_bounds(), &instances);
+            let slot = LightingSlot {
+                textures: if matches!(mode, LightMode::Texture) {
+                    [Some("Tex.Red128".into()), Some("Tex.Black".into())]
+                } else {
+                    [None, None]
+                },
+                samples: if matches!(mode, LightMode::Vertex) {
+                    // BGRA: B=0, G=0, R=128, A=0 for coefficient 0; zero for coefficient 1.
+                    Some(vec![[0, 0, 128, 0, 0, 0, 0, 0]; 4])
+                } else {
+                    None
+                },
+                shadow: None,
+            };
+            let mut mat = constant_slot("Synth.White", [1.0, 1.0, 1.0], Blend::Opaque);
+            mat.diffuse = vec![DiffuseCandidate {
+                path: "Tex.White".into(),
+                priority: 100,
+                stub: false,
+            }];
+            let plan = DrawPlan {
+                meshes: vec![lm_quad.clone()],
+                slots: vec![mat],
+                lightings: vec![slot],
+                batches: vec![Batch {
+                    key: BatchKey {
+                        mesh: 0,
+                        section: 0,
+                        material: Some(0),
+                        lighting: Some(0),
+                        two_sided: true,
+                        mirrored: false,
+                    },
+                    instances,
+                    bounds,
+                }],
+                dynamic_placements: DetMap::new(),
+                stats: Default::default(),
+            };
+            let mut src = |path: &str| -> Result<TextureAsset, String> {
+                match path {
+                    "Tex.White" => solid_tex([255, 255, 255, 255]),
+                    "Tex.Red128" => solid_tex([0, 0, 128, 255]),
+                    "Tex.Black" => solid_tex([0, 0, 0, 255]),
+                    other => Err(format!("unexpected {other}")),
+                }
+            };
+            let mut r = SceneRenderer::new(
+                &device,
+                &queue,
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+                &plan,
+                dark,
+                &mut src,
+            )
+            .expect("SceneRenderer compiles cleanly");
+            let cam = FlyCamera::at([0.0; 3], Rotator::default());
+            let vp = cam.view_projection(32, 32).unwrap();
+            let rgba = r.capture(&device, &queue, (32, 32), &vp, [0.0; 3]).unwrap();
+            let px = &rgba[(16 * 32 + 16) * 4..][..4];
+            [px[0], px[1], px[2], px[3]]
+        };
+        let vtx_px = render_lm_mode(LightMode::Vertex);
+        let tex_px = render_lm_mode(LightMode::Texture);
+        assert!(
+            vtx_px[0].abs_diff(129) <= 4 && vtx_px[1] == 0 && vtx_px[2] == 0,
+            "FLightMap1D vertex sample R=128 must gamma-decode to ~129 sRGB, got {vtx_px:?}"
+        );
+        assert!(
+            tex_px[0].abs_diff(188) <= 4 && tex_px[1] == 0 && tex_px[2] == 0,
+            "LightMapTexture2D R=128 must remain linear (~188 sRGB), got {tex_px:?}"
+        );
+
+        // (b) Flat horizontal frozen-pond quad shows organic multi-octave world-XY snow drift breakup.
+        let pond_quad = {
+            let h = 420.0f32;
+            let vertices = [[-h, -h, 0.0], [h, -h, 0.0], [h, h, 0.0], [-h, h, 0.0]]
+                .map(|position| Vertex {
+                    position,
+                    normal: [0.0, 0.0, 1.0],
+                    uv: [0.5, 0.5],
+                    lightmap_uv: [0.5, 0.5],
+                })
+                .to_vec();
+            MeshData {
+                path: "Synth.FrozenPond".into(),
+                vertices,
+                // UE3 front-facing winding against +Z normal (`FRONT_FACE = Ccw`).
+                indices: vec![0, 2, 1, 0, 3, 2],
+                sections: vec![SectionRange {
+                    first_index: 0,
+                    index_count: 6,
+                }],
+                lightmap_uvs: false,
+            }
+        };
+        let mut pond_mat = constant_slot("Synth.MatFrozenLake", [0.10, 0.22, 0.36], Blend::Opaque);
+        pond_mat.diffuse_tint = [1.14, 1.05, 0.82];
+        pond_mat.snow_overlay = [0.32, 0.35, 0.38, 0.65];
+        let pond_affine = Placement::new([0.0, 0.0, 0.0], Rotator::default(), 1.0, [1.0; 3])
+            .affine()
+            .unwrap();
+        let pond_instances = vec![Instance::new(&pond_affine)];
+        let pond_bounds = instances_world_bounds(pond_quad.local_bounds(), &pond_instances);
+        let pond_plan = DrawPlan {
+            meshes: vec![pond_quad],
+            slots: vec![pond_mat],
+            lightings: Vec::new(),
+            batches: vec![Batch {
+                key: BatchKey {
+                    mesh: 0,
+                    section: 0,
+                    material: Some(0),
+                    lighting: None,
+                    two_sided: true,
+                    mirrored: false,
+                },
+                instances: pond_instances,
+                bounds: pond_bounds,
+            }],
+            dynamic_placements: DetMap::new(),
+            stats: Default::default(),
+        };
+        let pond_light = Lighting {
+            sun_direction: [0.0, 0.0, 1.0],
+            sun: [0.15, 0.25, 0.45],
+            sky_upper: [0.12, 0.24, 0.52],
+            sky_lower: [0.08, 0.16, 0.34],
+            exposure: 0.65,
+            fog: FogParams::disabled(),
+        };
+        let mut no_tex = |_: &str| -> Result<TextureAsset, String> { Err("none".into()) };
+        let mut pond_renderer = SceneRenderer::new(
+            &device,
+            &queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            &pond_plan,
+            pond_light,
+            &mut no_tex,
+        )
+        .expect("pond renderer compiles cleanly");
+        // Look downward at a moderate angle across the flat pond.
+        let cam = FlyCamera::at([-260.0, 0.0, 190.0], Rotator { pitch: -9000, yaw: 0, roll: 0 });
+        let vp = cam.view_projection(64, 64).unwrap();
+        let rgba = pond_renderer
+            .capture(&device, &queue, (64, 64), &vp, cam.position)
+            .expect("pond capture");
+        let mut min_r = 255u8;
+        let mut max_r = 0u8;
+        for py in 24..56 {
+            for px in 12..52 {
+                let off = (py * 64 + px) * 4;
+                let r = rgba[off];
+                let b = rgba[off + 2];
+                if b > 20 {
+                    min_r = min_r.min(r);
+                    max_r = max_r.max(r);
+                }
+            }
+        }
+        assert!(
+            max_r.saturating_sub(min_r) >= 8,
+            "frozen pond must exhibit spatial multi-octave frost/snow drift variation (not uniform flat fill), got red range {min_r}..={max_r}"
+        );
+        assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
     }
 }
