@@ -5,6 +5,7 @@
 //! (`docs/verification/NATIVE_GFX_BRIDGE.md`); HUD variable names pushed by [`sync_hud_variables`] are
 //! host stand-ins (**UNVERIFIED** in the running game).
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -17,6 +18,7 @@ use ow_assets::swf_movie::{
     VendingMachineSwfBundle,
 };
 use ow_assets::tactical_map::TacticalMapBundle;
+use ow_core::num::{atan2_f64, sqrt_f64};
 use ow_core::{DetMap, ParityMode};
 use ow_ui::movie::{
     AsValue, MovieDescriptor, MovieError, MovieHandle, MoviePlayer, MovieService, Pack,
@@ -34,11 +36,14 @@ use crate::fast_travel_movie::{
     Bl2FastTravelMovieDriver, FAST_TRAVEL_STAGE_HEIGHT, FAST_TRAVEL_STAGE_WIDTH, FastTravelAction,
     FastTravelClickTarget, FastTravelMenuState,
 };
+use crate::frame::Mat4;
 use crate::hud_movie::{
     Bl2HudDriver, Bl2HudSkillClassOverlay, Bl2HudState, EchoCallerHudState, EnemyBarHealthKind,
-    EnemyBarThreatKind, HUD_PREWARM_FRAMES, HudBootupHudState, HudGroundLootCardView,
-    HudMinimapMetadata, HudVaultHunterIcon, MissionFanfareHudState, MissionTrackerState,
-    UsePromptState, WorldDiscoveryHudState, bar_frame_down, enemy_bar_frame_down, xp_frame,
+    EnemyBarThreatKind, HUD_PREWARM_FRAMES, HUD_STAGE_CX, HUD_STAGE_CY, HUD_STAGE_HEIGHT,
+    HUD_STAGE_WIDTH, HUD_WAYPOINT_MIN_DISTANCE_M, HUD_WAYPOINT_SCALE_MAX, HUD_WAYPOINT_SCALE_MIN,
+    HudBootupHudState, HudGroundLootCardView, HudMinimapMetadata, HudReloadPromptStrings,
+    HudVaultHunterIcon, MissionFanfareHudState, MissionTrackerState, UsePromptState,
+    WorldDiscoveryHudState, WorldWaypointHudState, bar_frame_down, enemy_bar_frame_down, xp_frame,
 };
 use crate::inventory::{InventoryAmmoView, InventoryOverlayView, InventoryPanelFocus};
 use crate::inventory_movie::{
@@ -202,8 +207,212 @@ pub fn build_bl2_hud_state_from_snapshot(
     state
 }
 
+/// Safe screen margin (stage px on `1280x720`) used when clamping off-screen 3D world-space
+/// mission waypoints onto `UI_HUD/HUD.swf`'s `"objective clip"` edge arrows (**UNVERIFIED**).
+pub const HUD_WAYPOINT_EDGE_MARGIN_STAGE_PX: f32 = 48.0;
+
+/// Vertical delta threshold (UE3 uu) above/below the camera eye that activates `"objective clip"`'s
+/// `above` / `below` elevation chevrons (**UNVERIFIED** host calibration matching `overlay.rs`).
+pub const HUD_WAYPOINT_ELEVATION_THRESHOLD_UU: f32 = 180.0;
+
+/// UE3 world units per meter used for waypoint distance attenuation and the `< 3 m` hide gate
+/// (**UNVERIFIED** host calibration).
+const HUD_WAYPOINT_UU_PER_METER: f32 = 100.0;
+
+/// Near and far distance bounds (meters) over which `"objective clip"` scales linearly from
+/// `CompassIconScaleMax` (`0.70`) down to `CompassIconScaleMin` (`0.35`; **UNVERIFIED** live).
+const HUD_WAYPOINT_SCALE_NEAR_M: f32 = 10.0;
+const HUD_WAYPOINT_SCALE_FAR_M: f32 = 100.0;
+
+/// Projects a 3D world-space mission waypoint (`world_pos_uu` in UE3 uu) through the active camera
+/// `view_proj` matrix into `UI_HUD/HUD.swf`'s `1280x720` stage coordinates for `"objective clip"`
+/// (`_root.WorldSpaceClip.SubPanel.ow_obj0`; lane L7-4, AI-assisted (Antigravity / Gemini 4 Neon);
+/// **UNVERIFIED** live in-game).
+///
+/// Returns `None` when any coordinate or matrix element is non-finite, or when the target is closer
+/// than [`HUD_WAYPOINT_MIN_DISTANCE_M`] (`3.0 m`) so close-up interaction prompts stay unobstructed.
+pub fn project_world_waypoint_to_hud(
+    world_pos_uu: [f32; 3],
+    camera_eye_uu: [f32; 3],
+    view_proj: &Mat4,
+    is_optional: bool,
+) -> Option<WorldWaypointHudState> {
+    if !world_pos_uu.iter().all(|v| v.is_finite())
+        || !camera_eye_uu.iter().all(|v| v.is_finite())
+        || !view_proj.is_finite()
+    {
+        return None;
+    }
+
+    let dx_w = f64::from(world_pos_uu[0]) - f64::from(camera_eye_uu[0]);
+    let dy_w = f64::from(world_pos_uu[1]) - f64::from(camera_eye_uu[1]);
+    let dz_w = f64::from(world_pos_uu[2]) - f64::from(camera_eye_uu[2]);
+    let dist_uu = sqrt_f64(dx_w * dx_w + dy_w * dy_w + dz_w * dz_w) as f32;
+    if !dist_uu.is_finite() {
+        return None;
+    }
+    let dist_m = dist_uu / HUD_WAYPOINT_UU_PER_METER;
+    if dist_m < HUD_WAYPOINT_MIN_DISTANCE_M {
+        return None;
+    }
+
+    let elevation_sign = if dz_w > f64::from(HUD_WAYPOINT_ELEVATION_THRESHOLD_UU) {
+        1
+    } else if dz_w < -f64::from(HUD_WAYPOINT_ELEVATION_THRESHOLD_UU) {
+        -1
+    } else {
+        0
+    };
+
+    let t_scale = ((dist_m - HUD_WAYPOINT_SCALE_NEAR_M)
+        / (HUD_WAYPOINT_SCALE_FAR_M - HUD_WAYPOINT_SCALE_NEAR_M))
+        .clamp(0.0, 1.0);
+    let scale = (HUD_WAYPOINT_SCALE_MAX + (HUD_WAYPOINT_SCALE_MIN - HUD_WAYPOINT_SCALE_MAX) * t_scale)
+        .clamp(HUD_WAYPOINT_SCALE_MIN, HUD_WAYPOINT_SCALE_MAX);
+
+    let clip = view_proj.apply([world_pos_uu[0], world_pos_uu[1], world_pos_uu[2], 1.0]);
+    if !clip.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+
+    let stage_w = HUD_STAGE_WIDTH as f32;
+    let stage_h = HUD_STAGE_HEIGHT as f32;
+    let cx = HUD_STAGE_CX as f32;
+    let cy = HUD_STAGE_CY as f32;
+    let min_x = HUD_WAYPOINT_EDGE_MARGIN_STAGE_PX;
+    let max_x = stage_w - HUD_WAYPOINT_EDGE_MARGIN_STAGE_PX;
+    let min_y = HUD_WAYPOINT_EDGE_MARGIN_STAGE_PX;
+    let max_y = stage_h - HUD_WAYPOINT_EDGE_MARGIN_STAGE_PX;
+
+    let cw = clip[3];
+    if cw > 1.0e-4 {
+        let nx = clip[0] / cw;
+        let ny = clip[1] / cw;
+        if nx.is_finite() && ny.is_finite() {
+            let raw_x = (nx + 1.0) * 0.5 * stage_w;
+            let raw_y = (1.0 - ny) * 0.5 * stage_h;
+            if raw_x >= min_x && raw_x <= max_x && raw_y >= min_y && raw_y <= max_y {
+                return Some(WorldWaypointHudState {
+                    screen_x: raw_x,
+                    screen_y: raw_y,
+                    on_screen: true,
+                    edge_angle_deg: 0.0,
+                    elevation_sign,
+                    is_optional,
+                    scale,
+                });
+            }
+        }
+    }
+
+    // Off-screen or behind camera (`cw <= 0`): compute screen-space ray from stage center toward
+    // the target direction and clamp to the safe edge box with `edgeArrow._rotation` pointing out.
+    let (dir_x, dir_y) = if cw > 1.0e-4 {
+        let nx = clip[0] / cw;
+        let ny = clip[1] / cw;
+        (nx * cx, -ny * cy)
+    } else {
+        // Behind or on the camera near plane: clip.x is proportional to +right and clip.y to +up,
+        // so screen-space direction (+right, +down) is `(clip[0] * cx, -clip[1] * cy)`.
+        (clip[0] * cx, -clip[1] * cy)
+    };
+    let len = sqrt_f64(f64::from(dir_x) * f64::from(dir_x) + f64::from(dir_y) * f64::from(dir_y))
+        as f32;
+    let (ux, uy) = if len.is_finite() && len > 1.0e-4 {
+        (dir_x / len, dir_y / len)
+    } else {
+        // Directly behind camera center: dock to bottom-center edge pointing down.
+        (0.0, 1.0)
+    };
+
+    let half_w = (max_x - min_x) * 0.5;
+    let half_h = (max_y - min_y) * 0.5;
+    let tx = if ux.abs() > 1.0e-5 {
+        half_w / ux.abs()
+    } else {
+        f32::INFINITY
+    };
+    let ty = if uy.abs() > 1.0e-5 {
+        half_h / uy.abs()
+    } else {
+        f32::INFINITY
+    };
+    let t_edge = tx.min(ty);
+    let clamped_x = if t_edge.is_finite() {
+        (cx + ux * t_edge).clamp(min_x, max_x)
+    } else {
+        cx
+    };
+    let clamped_y = if t_edge.is_finite() {
+        (cy + uy * t_edge).clamp(min_y, max_y)
+    } else {
+        max_y
+    };
+    let edge_angle_deg = atan2_f64(f64::from(uy), f64::from(ux)).to_degrees() as f32;
+
+    Some(WorldWaypointHudState {
+        screen_x: clamped_x,
+        screen_y: clamped_y,
+        on_screen: false,
+        edge_angle_deg,
+        elevation_sign,
+        is_optional,
+        scale,
+    })
+}
+
+/// Projects the active mission objective waypoint from `snapshot` (via
+/// [`super::snapshot_waypoint_world_uu`]) through `view_proj` (or the snapshot's active camera
+/// pose/FOV via [`super::view_projection_fov_render`] when `view_proj` is `None`) into a native
+/// Scaleform [`WorldWaypointHudState`].
+///
+/// Returns `None` while pre-ECHO (`!snapshot.hud_booted`), during boss intro cards or menus, when
+/// no active objective waypoint exists, or when the target is closer than `3.0 m`.
+pub fn project_snapshot_waypoint_to_hud(
+    snapshot: &Snapshot,
+    view_proj: Option<&Mat4>,
+) -> Option<WorldWaypointHudState> {
+    if !snapshot.hud_booted
+        || snapshot.boss_intro_card.is_some()
+        || snapshot.pause_menu.is_some()
+        || snapshot.front_end_menu.is_some()
+        || snapshot.vendor_ui.is_some()
+        || snapshot.inventory_ui.is_some()
+    {
+        return None;
+    }
+    let world_pos = super::snapshot_waypoint_world_uu(snapshot)?;
+    let view = snapshot.view.as_ref()?;
+    let owned_vp = if view_proj.is_none() {
+        let (w, h) = if snapshot.viewport.0 > 0 && snapshot.viewport.1 > 0 {
+            snapshot.viewport
+        } else {
+            DEFAULT_VIEWPORT_SIZE
+        };
+        let fov_deg = snapshot
+            .effective_fov_deg
+            .filter(|f| f.is_finite())
+            .map(f64::from)
+            .unwrap_or(super::PLAY_DEFAULT_FOV_DEG);
+        Some(super::view_projection_fov_render(
+            view,
+            w,
+            h,
+            super::NEAR,
+            fov_deg,
+        )?)
+    } else {
+        None
+    };
+    let vp = view_proj.or(owned_vp.as_ref())?;
+    let is_optional = snapshot.mission_tracker.as_ref().is_some_and(|t| {
+        !t.turn_in && !t.lines.is_empty() && t.lines.iter().filter(|l| !l.complete).all(|l| l.optional)
+    });
+    project_world_waypoint_to_hud(world_pos, view.eye, vp, is_optional)
+}
+
 /// Convenience wrapper folding a full [`Snapshot`] into [`Bl2HudState`] for `Bl2HudDriver`
-/// (lanes SL3, Wave 2, PP4 & WD-INT; **UNVERIFIED** host stand-in).
+/// (lanes SL3, Wave 2, PP4, WD-INT & L7-4; **UNVERIFIED** host stand-in).
 pub fn bl2_hud_state_from_sim_snapshot(snapshot: &Snapshot) -> Bl2HudState {
     let mut state = build_bl2_hud_state_from_snapshot(
         snapshot.hud.as_ref(),
@@ -233,6 +442,7 @@ pub fn bl2_hud_state_from_sim_snapshot(snapshot: &Snapshot) -> Bl2HudState {
             state.dialog_subtitle_duration_sec = Some(sub.remaining_sec);
         }
     }
+    state.world_waypoint = project_snapshot_waypoint_to_hud(snapshot, None);
     state
 }
 
@@ -639,6 +849,7 @@ struct DiscreteHudKey {
     hud_bootup: Option<HudBootupHudState>,
     dialog_subtitle: Option<(String, String)>,
     hud_booted: bool,
+    world_waypoint: Option<(i32, i32, bool, i32, i8, bool, u16)>,
 }
 
 impl DiscreteHudKey {
@@ -685,7 +896,7 @@ impl DiscreteHudKey {
             ammo_clip_size: state.ammo_clip_size,
             ammo_reserve: state.ammo_reserve,
             weapon_title: state.weapon_title.clone(),
-            reloading: hud.is_some_and(|h| h.reloading),
+            reloading: state.reloading || hud.is_some_and(|h| h.reloading),
             grenades: state.grenades,
             grenades_max: state.grenades_max,
             state_class_icon: state.class_icon,
@@ -749,6 +960,29 @@ impl DiscreteHudKey {
             hud_bootup: state.hud_bootup,
             dialog_subtitle: state.dialog_subtitle.clone(),
             hud_booted: state.hud_booted,
+            world_waypoint: state.world_waypoint.and_then(|wp| {
+                (wp.screen_x.is_finite() && wp.screen_y.is_finite()).then(|| {
+                    let scale = if wp.scale.is_finite() {
+                        wp.scale.clamp(HUD_WAYPOINT_SCALE_MIN, HUD_WAYPOINT_SCALE_MAX)
+                    } else {
+                        HUD_WAYPOINT_SCALE_MAX
+                    };
+                    let angle = if !wp.on_screen && wp.edge_angle_deg.is_finite() {
+                        wp.edge_angle_deg.round() as i32
+                    } else {
+                        0
+                    };
+                    (
+                        wp.screen_x.round() as i32,
+                        wp.screen_y.round() as i32,
+                        wp.on_screen,
+                        angle,
+                        wp.elevation_sign.clamp(-1, 1),
+                        wp.is_optional,
+                        (scale * 100.0).round() as u16,
+                    )
+                })
+            }),
         }
     }
 }
@@ -924,7 +1158,7 @@ fn hud_has_active_animation(
     }) {
         return true;
     }
-    if hud.is_some_and(|h| h.reloading) {
+    if hud.is_some_and(|h| h.reloading) || state.is_some_and(|s| s.reloading) {
         return true;
     }
     if overlay.is_some_and(|ov| {
@@ -1319,6 +1553,7 @@ pub struct WindowedUiLayer {
     bl2_hud: Option<Bl2HudDriver>,
     hud_skill_class_overlay: Option<Bl2HudSkillClassOverlay>,
     hud_ground_loot_card: Option<HudGroundLootCardView>,
+    hud_world_waypoint: Option<WorldWaypointHudState>,
     last_ground_loot_card_key: Option<u64>,
     ground_loot_tween_remaining_sec: f32,
     boss_intro_active: bool,
@@ -1425,6 +1660,7 @@ impl WindowedUiLayer {
             bl2_hud: None,
             hud_skill_class_overlay: None,
             hud_ground_loot_card: None,
+            hud_world_waypoint: None,
             last_ground_loot_card_key: None,
             ground_loot_tween_remaining_sec: 0.0,
             boss_intro_active: false,
@@ -1741,6 +1977,21 @@ impl WindowedUiLayer {
             self.ground_loot_tween_remaining_sec =
                 (self.ground_loot_tween_remaining_sec - dt).max(0.0);
         }
+    }
+
+    /// Updates the projected 3D world-space mission waypoint pushed onto `UI_HUD/HUD.swf`'s
+    /// native `"objective clip"` (`_root.WorldSpaceClip.SubPanel.ow_obj0`) whenever `bl2_state`
+    /// does not already specify `world_waypoint` directly (lane L7-4, **UNVERIFIED** live).
+    pub fn set_world_waypoint(&mut self, waypoint: Option<WorldWaypointHudState>) {
+        if self.hud_world_waypoint != waypoint {
+            self.hud_world_waypoint = waypoint;
+            self.hud_cache.cadence.invalidate();
+        }
+    }
+
+    /// Returns the last 3D world-space mission waypoint set via [`Self::set_world_waypoint`].
+    pub const fn world_waypoint(&self) -> Option<WorldWaypointHudState> {
+        self.hud_world_waypoint
     }
 
     /// Queues a native BL2 `UI_Scopes.Scopes` [`ScopeSwfBundle`] for strictly lazy first-ADS load
@@ -3422,6 +3673,9 @@ impl WindowedUiLayer {
                 // `UiCompositor::encode_hud_warp_bind_group` performs the true 3x3 GPU perspective
                 // warp without double-transforming the HUD (lane UI-PARITY-WIRE).
                 driver.set_gpu_hud_warp(true);
+                if let Some(ref cooked) = self.cooked_dir {
+                    driver.set_reload_prompt_strings(HudReloadPromptStrings::load_from_game(cooked));
+                }
                 if let Some(meta) = self.pending_hud_minimap.take() {
                     driver.set_minimap_metadata(meta);
                 }
@@ -4178,7 +4432,18 @@ impl WindowedUiLayer {
             )));
         }
 
-        let hud_reloading = hud.is_some_and(|h| h.reloading);
+        let effective_bl2_state: Option<Cow<'_, Bl2HudState>> = bl2_state.map(|s| {
+            if s.world_waypoint.is_none() && self.hud_world_waypoint.is_some() {
+                let mut owned = s.clone();
+                owned.world_waypoint = self.hud_world_waypoint;
+                Cow::Owned(owned)
+            } else {
+                Cow::Borrowed(s)
+            }
+        });
+        let bl2_state = effective_bl2_state.as_deref();
+
+        let hud_reloading = hud.is_some_and(|h| h.reloading) || bl2_state.is_some_and(|s| s.reloading);
         let bl2_hud_booted = self.bl2_hud.as_ref().is_some_and(Bl2HudDriver::is_booted);
         let hud_state_identical = !inventory_open
             && bl2_hud_booted
@@ -7557,6 +7822,7 @@ mod tests {
                 .unwrap(),
             background_texture: None,
             shared_grunge_texture: None,
+            smoke_noise_texture: None,
             title_params: crate::titlecard_textures::TcTextOverlayParams::default(),
             flavor_params: crate::titlecard_textures::TcTextOverlayParams::default_flavor(),
             background_params: crate::titlecard_textures::TcBackgroundParams::default(),
@@ -7624,5 +7890,128 @@ mod tests {
             !layer.last_boss_card_used_cooked(),
             "boss without cooked textures must fall back cleanly"
         );
+    }
+
+    #[test]
+    fn world_waypoint_projection_and_snapshot_wiring_cover_on_screen_off_screen_behind_close_and_gates()
+    {
+        use crate::overlay::{MinimapBlip, MinimapBlipKind, MinimapOverlayState};
+        use crate::sim::ViewPose;
+        use ow_core::units::Rotator;
+
+        let view = ViewPose {
+            eye: [0.0, 0.0, 100.0],
+            rotation: Rotator {
+                pitch: 0,
+                yaw: 0,
+                roll: 0,
+            },
+            fly: false,
+        };
+        let vp = super::super::view_projection_fov_render(
+            &view,
+            1280,
+            720,
+            super::super::NEAR,
+            super::super::PLAY_DEFAULT_FOV_DEG,
+        )
+        .expect("valid view projection");
+
+        // 1. Directly ahead at 20 m (`2000 uu`): centered on 1280x720 stage, on-screen, level.
+        let ahead = project_world_waypoint_to_hud([2000.0, 0.0, 100.0], view.eye, &vp, false)
+            .expect("target at 20 m ahead must project");
+        assert!(ahead.on_screen);
+        assert!((ahead.screen_x - 640.0).abs() < 1.0, "got x={}", ahead.screen_x);
+        assert!((ahead.screen_y - 360.0).abs() < 1.0, "got y={}", ahead.screen_y);
+        assert_eq!(ahead.elevation_sign, 0);
+        assert!(!ahead.is_optional);
+        assert!(
+            ahead.scale >= HUD_WAYPOINT_SCALE_MIN && ahead.scale <= HUD_WAYPOINT_SCALE_MAX,
+            "scale {} must respect CompassIconScaleMin..Max",
+            ahead.scale
+        );
+
+        // 2. Closer than 3.0 m (`250 uu`): hides cleanly.
+        assert!(
+            project_world_waypoint_to_hud([250.0, 0.0, 100.0], view.eye, &vp, false).is_none(),
+            "waypoint closer than 3 m must hide"
+        );
+
+        // 3. Elevation chevrons (`+300 uu` -> above, `-300 uu` -> below) and near/far scale clamping.
+        let high_near = project_world_waypoint_to_hud([800.0, 0.0, 400.0], view.eye, &vp, true)
+            .expect("near elevated target must project");
+        assert_eq!(high_near.elevation_sign, 1);
+        assert!(high_near.is_optional);
+        assert!((high_near.scale - HUD_WAYPOINT_SCALE_MAX).abs() < 1e-4);
+
+        let low_far = project_world_waypoint_to_hud([15_000.0, 0.0, -400.0], view.eye, &vp, false)
+            .expect("far lowered target must project");
+        assert_eq!(low_far.elevation_sign, -1);
+        assert!((low_far.scale - HUD_WAYPOINT_SCALE_MIN).abs() < 1e-4);
+
+        // 4. Off-screen to the right (`+Y` in UE3 when looking along `+X`): clamps to right edge.
+        let off_right = project_world_waypoint_to_hud([500.0, 3000.0, 100.0], view.eye, &vp, false)
+            .expect("off-screen right target must edge-clamp");
+        assert!(!off_right.on_screen);
+        assert!(
+            (off_right.screen_x - (1280.0 - HUD_WAYPOINT_EDGE_MARGIN_STAGE_PX)).abs() < 1.0,
+            "expected right edge clamp, got x={}",
+            off_right.screen_x
+        );
+        assert!(off_right.edge_angle_deg.abs() < 5.0, "expected ~0 deg right arrow, got {}", off_right.edge_angle_deg);
+
+        // 5. Directly behind camera (`-X`): docks to bottom-center pointing down (`~90 deg`).
+        let behind = project_world_waypoint_to_hud([-2000.0, 0.0, 100.0], view.eye, &vp, false)
+            .expect("behind-camera target must edge-clamp");
+        assert!(!behind.on_screen);
+        assert!((behind.screen_x - 640.0).abs() < 1.0);
+        assert!((behind.screen_y - (720.0 - HUD_WAYPOINT_EDGE_MARGIN_STAGE_PX)).abs() < 1.0);
+        assert!((behind.edge_angle_deg - 90.0).abs() < 5.0);
+
+        // 6. `bl2_hud_state_from_sim_snapshot` wires `snapshot_waypoint_world_uu` + camera matrix
+        //    and respects pre-ECHO / boss-intro / menu hiding plus `reloading`.
+        let mut snap = Snapshot::default();
+        snap.viewport = (1280, 720);
+        snap.view = Some(view);
+        snap.hud_booted = true;
+        snap.hud = Some(HudSnapshot {
+            reloading: true,
+            ..HudSnapshot::default()
+        });
+        snap.minimap = Some(MinimapOverlayState {
+            visible: true,
+            player_pos: view.eye,
+            player_yaw_rad: 0.0,
+            radar_range_uu: 4000.0,
+            area_label: String::new(),
+            blips: vec![MinimapBlip {
+                world_pos: [2000.0, 0.0, 100.0],
+                kind: MinimapBlipKind::MissionObjective,
+                host_label: Some("Synth Objective".to_string()),
+            }],
+        });
+        let folded = bl2_hud_state_from_sim_snapshot(&snap);
+        assert!(folded.reloading, "reloading flag must forward into Bl2HudState");
+        let wp = folded
+            .world_waypoint
+            .expect("booted snapshot with mission objective must populate world_waypoint");
+        assert!(wp.on_screen);
+        assert!((wp.screen_x - 640.0).abs() < 1.0);
+
+        // Pre-ECHO (`hud_booted == false`) hides waypoint cleanly.
+        snap.hud_booted = false;
+        assert!(bl2_hud_state_from_sim_snapshot(&snap).world_waypoint.is_none());
+
+        // Boss intro card hides waypoint cleanly.
+        snap.hud_booted = true;
+        snap.boss_intro_card = Some(crate::overlay::BossIntroCardView {
+            boss_id: "synth_boss".to_string(),
+            title: "SYNTH BOSS".to_string(),
+            tagline: String::new(),
+            theme: crate::overlay::BossIntroCardTheme::ArcticBeast,
+            progress: 0.3,
+            freeze_alpha: 1.0,
+        });
+        assert!(bl2_hud_state_from_sim_snapshot(&snap).world_waypoint.is_none());
     }
 }

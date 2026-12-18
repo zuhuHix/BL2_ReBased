@@ -69,7 +69,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::path::Path;
 
+use ow_assets::localization::{
+    IntFile, find_localization_int_dir, strip_bl2_text_markup, unquote_int_value,
+};
 use ow_assets::tactical_map::{MapLandmarkKind, TacticalMapBundle};
 use ow_core::num::{cos_f64, sin_f64, sqrt_f64, tan_f64};
 use ow_ui::movie::{AsValue, MovieError, MovieHandle, MoviePlayer};
@@ -133,6 +137,36 @@ pub const HUD_GROUND_LOOT_CARD_CLIP: &str = "p1.outerequip.equipcard";
 
 /// Maximum stat rows on `p1.outerequip.equipcard` (`stat1..=stat7`, verified in local `UI_HUD/HUD.swf`).
 pub const MAX_GROUND_LOOT_STAT_ROWS: usize = 7;
+
+/// Minimum scale factor for the native 3D world-space `"objective clip"` waypoint diamond
+/// (`GD_HUD.HUDDefinition` `CompassIconScaleMin = 0.35`; **UNVERIFIED** live in-game).
+pub const HUD_WAYPOINT_SCALE_MIN: f32 = 0.35;
+
+/// Maximum scale factor for the native 3D world-space `"objective clip"` waypoint diamond
+/// (`GD_HUD.HUDDefinition` `CompassIconScaleMax = 0.70`; **UNVERIFIED** live in-game).
+pub const HUD_WAYPOINT_SCALE_MAX: f32 = 0.70;
+
+/// Minimum distance in meters below which the 3D world-space mission waypoint diamond hides cleanly
+/// so close-up interaction prompts remain unobstructed (**UNVERIFIED** host calibration).
+pub const HUD_WAYPOINT_MIN_DISTANCE_M: f32 = 3.0;
+
+/// Depth used for `_root.WorldSpaceClip` (behind `p1`; verified in `UI_HUD/HUD.swf`
+/// `CreateNewWorldSpaceClip`).
+const HUD_WORLD_SPACE_CLIP_DEPTH: f64 = -16_384.0;
+
+/// Exported library symbol name in `UI_HUD/HUD.swf` for the 3D world-space objective diamond (Sprite 22).
+pub const HUD_WORLD_WAYPOINT_SYMBOL: &str = "objective clip";
+
+/// Attached instance name under `_root.WorldSpaceClip.SubPanel` for the active objective diamond.
+pub const HUD_WORLD_WAYPOINT_INSTANCE: &str = "ow_obj0";
+
+/// Clean-room fallback text for `p1.reload` frame `"reload"` when `WillowMenu.int` `ToolTipsKB_Reload`
+/// is unavailable (**UNVERIFIED** host stand-in).
+pub const HUD_RELOAD_FALLBACK_TEXT: &str = "[R] RELOAD";
+
+/// Clean-room fallback text for `p1.reload` frame `"empty"` when `WillowMenu.int`
+/// `ToolTipsKB_OutOfAmmo` is unavailable (**UNVERIFIED** host stand-in).
+pub const HUD_OUT_OF_AMMO_FALLBACK_TEXT: &str = "OUT OF AMMO";
 
 /// Number of stacked mission tracker modules in `p1.MissionNotifications` (`Module1..Module6`).
 pub const TRACKER_MODULE_COUNT: usize = 6;
@@ -2120,6 +2154,183 @@ pub fn compute_hud_minimap_layout(
     }
 }
 
+/// World-space 3D mission waypoint state projected into `UI_HUD/HUD.swf`'s `1280x720` stage
+/// coordinates and driven onto `_root.WorldSpaceClip.SubPanel.ow_obj0` (`"objective clip"`,
+/// Sprite 22; lane L7-4, AI-assisted (Antigravity / Gemini 4 Neon); clip hierarchy verified in
+/// local `UI_HUD/HUD.swf`, live in-game parity **UNVERIFIED**).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WorldWaypointHudState {
+    /// Horizontal position in `1280x720` stage pixels.
+    pub screen_x: f32,
+    /// Vertical position in `1280x720` stage pixels.
+    pub screen_y: f32,
+    /// `true` when the projected waypoint lies within the on-screen safe area (`edgeArrow` hidden).
+    pub on_screen: bool,
+    /// Rotation angle in degrees for `edgeArrow._rotation` when clamped to a screen edge
+    /// (`0` = right, `90` = down, `-90` = up, `180` = left in Flash coordinates; **UNVERIFIED** live).
+    pub edge_angle_deg: f32,
+    /// Vertical elevation indicator relative to the player (`> 0` = `above`, `< 0` = `below`, `0` = level).
+    pub elevation_sign: i8,
+    /// `true` for optional objectives (`objective.optional._visible = true`).
+    pub is_optional: bool,
+    /// Distance-attenuated icon scale clamped to [`HUD_WAYPOINT_SCALE_MIN`]..=[`HUD_WAYPOINT_SCALE_MAX`].
+    pub scale: f32,
+}
+
+/// Localized `p1.reload.desc` strings loaded at runtime from `WillowMenu.int` (`ToolTipsKB_Reload`
+/// and `ToolTipsKB_OutOfAmmo`) with clean **UNVERIFIED** fallbacks (`[R] RELOAD` / `OUT OF AMMO`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HudReloadPromptStrings {
+    pub reload: String,
+    pub out_of_ammo: String,
+}
+
+impl Default for HudReloadPromptStrings {
+    fn default() -> Self {
+        Self {
+            reload: HUD_RELOAD_FALLBACK_TEXT.to_string(),
+            out_of_ammo: HUD_OUT_OF_AMMO_FALLBACK_TEXT.to_string(),
+        }
+    }
+}
+
+fn expand_reload_tooltip_string(raw: &str, key_hint: Option<&str>, fallback: &str) -> String {
+    let cleaned = strip_bl2_text_markup(&unquote_int_value(raw));
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        return fallback.to_string();
+    }
+    let mut out = String::with_capacity(trimmed.len() + 8);
+    let mut rest = trimmed;
+    let mut replaced_token = false;
+    while !rest.is_empty() {
+        let next_dollar = rest.find("$<StringAliasMap:");
+        let next_plain = rest.find("<StringAliasMap:");
+        let (start, prefix_len) = match (next_dollar, next_plain) {
+            (Some(d), Some(p)) if d <= p => (d, "$<StringAliasMap:".len()),
+            (Some(d), None) => (d, "$<StringAliasMap:".len()),
+            (_, Some(p)) => (p, "<StringAliasMap:".len()),
+            (None, None) => {
+                out.push_str(rest);
+                break;
+            }
+        };
+        out.push_str(&rest[..start]);
+        let after = &rest[start + prefix_len..];
+        if let Some(end) = after.find('>') {
+            if let Some(hint) = key_hint {
+                out.push_str(hint);
+            }
+            rest = &after[end + 1..];
+            replaced_token = true;
+        } else {
+            out.push_str(&rest[start..]);
+            break;
+        }
+    }
+    if let Some(hint) = key_hint {
+        if out.contains("%s") {
+            out = out.replace("%s", hint);
+            replaced_token = true;
+        } else if out.contains("%1") {
+            out = out.replace("%1", hint);
+            replaced_token = true;
+        }
+    }
+    let normalized = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() || normalized.contains("StringAliasMap") || normalized.contains("<Strings:") {
+        return fallback.to_string();
+    }
+    if let Some(hint) = key_hint
+        && !replaced_token
+        && !normalized.contains('[')
+    {
+        format!("{hint} {normalized}")
+    } else {
+        normalized
+    }
+}
+
+fn find_int_key_any_section<'a>(int: &'a IntFile, key: &str) -> Option<&'a str> {
+    for preferred in ["willowhudgfxmovie", "hud", "tooltips", "tooltipskb"] {
+        if let Some(v) = int.get(preferred, key) {
+            return Some(v);
+        }
+    }
+    let key_lower = key.to_ascii_lowercase();
+    for (_, entries) in int.sections() {
+        if let Some(v) = entries.get(&key_lower) {
+            return Some(v.as_str());
+        }
+    }
+    None
+}
+
+impl HudReloadPromptStrings {
+    /// Extracts `ToolTipsKB_Reload` and `ToolTipsKB_OutOfAmmo` from a parsed `WillowMenu.int`,
+    /// expanding Scaleform `$<StringAliasMap:...>` / `<StringAliasMap:...>` keybind tokens to `[R]`
+    /// and falling back to **UNVERIFIED** defaults when absent.
+    pub fn from_int_file(int: &IntFile) -> Self {
+        let reload = find_int_key_any_section(int, "ToolTipsKB_Reload")
+            .map(|raw| expand_reload_tooltip_string(raw, Some("[R]"), HUD_RELOAD_FALLBACK_TEXT))
+            .unwrap_or_else(|| HUD_RELOAD_FALLBACK_TEXT.to_string());
+        let out_of_ammo = find_int_key_any_section(int, "ToolTipsKB_OutOfAmmo")
+            .map(|raw| expand_reload_tooltip_string(raw, None, HUD_OUT_OF_AMMO_FALLBACK_TEXT))
+            .unwrap_or_else(|| HUD_OUT_OF_AMMO_FALLBACK_TEXT.to_string());
+        Self {
+            reload,
+            out_of_ammo,
+        }
+    }
+
+    /// Reads `WillowGame/Localization/INT/WillowMenu.int` under `root_or_cooked` (Windows or Linux
+    /// Aspyr case-insensitive layout), returning clean **UNVERIFIED** fallbacks if absent.
+    pub fn load_from_game(root_or_cooked: &Path) -> Self {
+        let Some(int_dir) = find_localization_int_dir(root_or_cooked) else {
+            return Self::default();
+        };
+        let path = ow_core::install::resolve_child(&int_dir, "WillowMenu.int")
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| int_dir.join("WillowMenu.int"));
+        let Ok(meta) = std::fs::metadata(&path) else {
+            return Self::default();
+        };
+        if !meta.is_file() || meta.len() == 0 || meta.len() > 4 * 1024 * 1024 {
+            return Self::default();
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            return Self::default();
+        };
+        let int = IntFile::parse_bytes(&bytes);
+        Self::from_int_file(&int)
+    }
+}
+
+/// Pure selector for `UI_HUD/HUD.swf`'s `p1.reload` frame label (`"none"`, `"reload"`, or `"empty"`):
+/// - `"none"` when `!weapon_out || reloading || !hud_booted || boss_intro_active`
+/// - `"empty"` when `ammo_in_clip <= 0 && ammo_reserve == Some(0)`
+/// - `"reload"` when `ammo_reserve > 0 && ammo_clip_size > 0 && (ammo_in_clip <= 0 || ammo_in_clip * 4 <= ammo_clip_size)`
+///   (`<= 25%` low-ammo threshold; **UNVERIFIED** live in-game)
+/// - `"none"` otherwise.
+pub fn reload_prompt_frame(state: &Bl2HudState, boss_intro_active: bool) -> &'static str {
+    if !state.weapon_out || state.reloading || !state.hud_booted || boss_intro_active {
+        return "none";
+    }
+    let clip = state.ammo_in_clip.max(0);
+    match state.ammo_reserve {
+        Some(0) if clip == 0 => "empty",
+        Some(res)
+            if res > 0
+                && state.ammo_clip_size > 0
+                && (clip == 0 || clip.saturating_mul(4) <= state.ammo_clip_size) =>
+        {
+            "reload"
+        }
+        _ => "none",
+    }
+}
+
 /// Complete typed gameplay state pushed into Borderlands 2's real `UI_HUD.HUD` movie via [`Bl2HudDriver`].
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
@@ -2138,6 +2349,8 @@ pub struct Bl2HudState {
     pub ammo_clip_size: i32,
     /// `None` for no-cost weapons (shows clip count only; UNVERIFIED).
     pub ammo_reserve: Option<i32>,
+    /// True while the active weapon is actively reloading (suppresses `p1.reload` prompt).
+    pub reloading: bool,
     /// Optional firing crosshair bloom in `0.0..=1.0` (UNVERIFIED host approximation).
     pub crosshair_bloom: f32,
     /// Optional active weapon display title (carried for host diagnostics / future item card hooks).
@@ -2245,6 +2458,10 @@ pub struct Bl2HudState {
     /// the active enemy target health bar (auto-also enabled if target `display_name` contains
     /// `"badass"`, ASCII case-insensitive; **UNVERIFIED** live).
     pub target_enemy_is_badass: bool,
+    /// Optional projected 3D world-space mission waypoint diamond driven onto
+    /// `_root.WorldSpaceClip.SubPanel.ow_obj0` (`"objective clip"`; `None` hides cleanly;
+    /// lane L7-4, **UNVERIFIED** live).
+    pub world_waypoint: Option<WorldWaypointHudState>,
 }
 
 impl Default for Bl2HudState {
@@ -2259,6 +2476,7 @@ impl Default for Bl2HudState {
             ammo_in_clip: 12,
             ammo_clip_size: 12,
             ammo_reserve: Some(200),
+            reloading: false,
             crosshair_bloom: 0.0,
             weapon_title: None,
             weapon_rarity_color: None,
@@ -2302,6 +2520,7 @@ impl Default for Bl2HudState {
             hud_booted: true,
             uncovered_fog_blobs: None,
             target_enemy_is_badass: false,
+            world_waypoint: None,
         }
     }
 }
@@ -2343,6 +2562,7 @@ impl Bl2HudState {
             if let Some(cap) = h.ammo_clip_size {
                 st.ammo_clip_size = cap.max(1);
             }
+            st.reloading = h.reloading;
             st.down_phase = h.down_phase;
             st.bleedout_remaining = (h.bleedout_remaining / 12.0).clamp(0.0, 1.0);
             if h.down_phase == DownPhase::Downed && h.bleedout_remaining.is_finite() {
@@ -2456,6 +2676,7 @@ impl Bl2HudState {
             if let Some(cap) = h.ammo_clip_size {
                 st.ammo_clip_size = cap.max(1);
             }
+            st.reloading = h.reloading;
             st.down_phase = h.down_phase;
             if h.bleedout_remaining.is_finite() {
                 st.bleedout_remaining = (h.bleedout_remaining / 12.0).clamp(0.0, 1.0);
@@ -2594,6 +2815,18 @@ impl Bl2HudState {
         self
     }
 
+    /// Builder helper setting whether the active weapon is currently reloading (`p1.reload` gate).
+    pub fn with_reloading(mut self, reloading: bool) -> Self {
+        self.reloading = reloading;
+        self
+    }
+
+    /// Builder helper attaching an optional projected 3D world-space mission waypoint diamond.
+    pub fn with_world_waypoint(mut self, waypoint: Option<WorldWaypointHudState>) -> Self {
+        self.world_waypoint = waypoint;
+        self
+    }
+
     /// Applies a [`Bl2HudSkillClassOverlay`] onto this [`Bl2HudState`] in place, clamping
     /// `action_skill_active_frac` and capping `active_buffs` at [`MAX_HUD_SKILL_BUFF_SLOTS`].
     pub fn apply_skill_class_overlay(&mut self, overlay: &Bl2HudSkillClassOverlay) {
@@ -2690,6 +2923,17 @@ struct AppliedBossCardContent {
     theme: BossIntroCardTheme,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AppliedWorldWaypoint {
+    x_tenth: i32,
+    y_tenth: i32,
+    scale_pct_tenth: i32,
+    on_screen: bool,
+    edge_angle_tenth: i32,
+    elevation_sign: i8,
+    is_optional: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 struct AppliedHudCache {
     class_icon: Option<HudVaultHunterIcon>,
@@ -2745,6 +2989,10 @@ struct AppliedHudCache {
     boss_card_content: Option<AppliedBossCardContent>,
     boss_card_letterbox_key: Option<(i32, i32, BossIntroCardTheme)>,
     boss_card_flavor_visible: Option<bool>,
+    world_waypoint_attached: bool,
+    world_waypoint_failed: bool,
+    world_waypoint: Option<Option<AppliedWorldWaypoint>>,
+    reload_prompt: Option<(&'static str, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -2874,6 +3122,7 @@ pub struct Bl2HudDriver {
     use_ring_transitions: bool,
     ring_fade_remaining_sec: f32,
     ring_fading_out: bool,
+    reload_strings: HudReloadPromptStrings,
     avm_calls_total: u64,
 }
 
@@ -2916,8 +3165,21 @@ impl Bl2HudDriver {
             use_ring_transitions: false,
             ring_fade_remaining_sec: 0.0,
             ring_fading_out: false,
+            reload_strings: HudReloadPromptStrings::default(),
             avm_calls_total: 0,
         }
+    }
+
+    /// Configures localized `p1.reload.desc` strings (`WillowMenu.int` `ToolTipsKB_Reload` /
+    /// `ToolTipsKB_OutOfAmmo`) used when `p1.reload` enters `"reload"` or `"empty"`.
+    pub fn set_reload_prompt_strings(&mut self, strings: HudReloadPromptStrings) {
+        self.reload_strings = strings;
+        self.last.reload_prompt = None;
+    }
+
+    /// Returns the currently configured localized `p1.reload.desc` prompt strings.
+    pub fn reload_prompt_strings(&self) -> &HudReloadPromptStrings {
+        &self.reload_strings
     }
 
     /// Attaches extracted per-level tactical map metadata so `p1.minimapEcho.minimap` renders
@@ -3300,6 +3562,11 @@ impl Bl2HudDriver {
             self.goto_and_stop_label(player, Some("p1.bootup"), "none")?;
             self.set_bool(player, "p1.bootup._visible", false)?;
         }
+        // Keep native low-ammo / out-of-ammo prompt (`p1.reload`, Sprite 568) hidden on `"none"` at boot.
+        if self.p1_keys.contains("reload") {
+            self.goto_and_stop_label(player, Some("p1.reload"), "none")?;
+            self.set_bool(player, "p1.reload._visible", false)?;
+        }
         // Establish clean idle baselines for story HUD clips so default frames emit 0 extra AVM1 calls.
         self.last.world_discovery = Some(None);
         self.last.echo_caller = Some(None);
@@ -3308,6 +3575,8 @@ impl Bl2HudDriver {
         self.last.hud_booted = Some(true);
         self.last.character_visible = Some(true);
         self.last.p1_visible = Some(true);
+        self.last.world_waypoint = Some(None);
+        self.last.reload_prompt = Some(("none", String::new()));
         self.booted = true;
         Ok(true)
     }
@@ -3328,6 +3597,8 @@ impl Bl2HudDriver {
         self.sync_boss_intro_card(player, state.boss_intro_card.as_ref())?;
         if state.boss_intro_card.is_some() {
             self.sync_dialog_subtitle(player, None, None)?;
+            self.sync_world_waypoint(player, None, false)?;
+            self.sync_reload_prompt(player, state, true)?;
             return Ok(());
         }
 
@@ -3912,6 +4183,254 @@ impl Bl2HudDriver {
             state.uncovered_fog_blobs.as_ref(),
         )?;
 
+        // 19. Native BL2 low-ammo / out-of-ammo prompt (`p1.reload`, Sprite 568; lane L7-4, UNVERIFIED live).
+        self.sync_reload_prompt(player, state, false)?;
+
+        // 20. Native BL2 3D world-space mission waypoint diamond (`_root.WorldSpaceClip.SubPanel.ow_obj0`,
+        //     exported `"objective clip"` Sprite 22; lane L7-4, UNVERIFIED live).
+        self.sync_world_waypoint(player, state.world_waypoint.as_ref(), state.hud_booted)?;
+
+        Ok(())
+    }
+
+    fn sync_reload_prompt(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        state: &Bl2HudState,
+        boss_intro_active: bool,
+    ) -> Result<(), MovieError> {
+        let label = reload_prompt_frame(state, boss_intro_active);
+        let desc = match label {
+            "reload" => self.reload_strings.reload.clone(),
+            "empty" => self.reload_strings.out_of_ammo.clone(),
+            _ => String::new(),
+        };
+        if self
+            .last
+            .reload_prompt
+            .as_ref()
+            .is_some_and(|(prev_lbl, prev_desc)| *prev_lbl == label && prev_desc == &desc)
+        {
+            return Ok(());
+        }
+        if self.p1_keys.contains("reload") {
+            if label == "none" {
+                self.goto_and_stop_label(player, Some("p1.reload"), "none")?;
+                self.set_bool(player, "p1.reload._visible", false)?;
+            } else {
+                self.goto_and_stop_label(player, Some("p1.reload"), label)?;
+                // Clear any shadowing string property before writing the child EditText `desc`,
+                // then fall back to variable-bound `p1.reload.desc` if `desc` is not a child
+                // TextField instance (handles both Flash EditText authorings cleanly).
+                let _ = self.delete_var(player, "p1.reload.desc")?;
+                self.set_text_field(player, "p1.reload.desc", &desc)?;
+                if self.get_string(player, "p1.reload.desc.text")?.is_none() {
+                    self.set_string(player, "p1.reload.desc", &desc)?;
+                }
+                self.set_bool(player, "p1.reload._visible", true)?;
+            }
+        }
+        self.last.reload_prompt = Some((label, desc));
+        Ok(())
+    }
+
+    fn ensure_world_waypoint_clip(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+    ) -> Result<bool, MovieError> {
+        if self.last.world_waypoint_attached {
+            return Ok(true);
+        }
+        if self.last.world_waypoint_failed {
+            return Ok(false);
+        }
+
+        // 1. Lazily create `_root.WorldSpaceClip.SubPanel`, preferring native
+        //    `_root.CreateNewWorldSpaceClip()` when defined in `UI_HUD/HUD.swf`, falling back to
+        //    `createEmptyMovieClip("WorldSpaceClip", -16384)` behind `p1`.
+        let mut has_subpanel = self
+            .get_string(player, "WorldSpaceClip.SubPanel._name")?
+            .is_some_and(|n| !n.is_empty());
+        if !has_subpanel {
+            let _ = self.invoke_raw(player, "CreateNewWorldSpaceClip", &[]);
+            has_subpanel = self
+                .get_string(player, "WorldSpaceClip.SubPanel._name")?
+                .is_some_and(|n| !n.is_empty());
+        }
+        if !has_subpanel {
+            let mut has_ws = self
+                .get_string(player, "WorldSpaceClip._name")?
+                .is_some_and(|n| !n.is_empty());
+            if !has_ws {
+                let _ = self.invoke_raw(
+                    player,
+                    "createEmptyMovieClip",
+                    &[
+                        AsValue::String("WorldSpaceClip".to_string()),
+                        AsValue::Number(HUD_WORLD_SPACE_CLIP_DEPTH),
+                    ],
+                );
+                has_ws = self
+                    .get_string(player, "WorldSpaceClip._name")?
+                    .is_some_and(|n| !n.is_empty());
+            }
+            if !has_ws {
+                let _ = self.invoke_raw(
+                    player,
+                    "createEmptyMovieClip",
+                    &[
+                        AsValue::String("WorldSpaceClip".to_string()),
+                        AsValue::Number(1.0),
+                    ],
+                );
+                has_ws = self
+                    .get_string(player, "WorldSpaceClip._name")?
+                    .is_some_and(|n| !n.is_empty());
+            }
+            if !has_ws {
+                self.last.world_waypoint_failed = true;
+                return Ok(false);
+            }
+            let _ = self.invoke_raw(
+                player,
+                "WorldSpaceClip.createEmptyMovieClip",
+                &[
+                    AsValue::String("SubPanel".to_string()),
+                    AsValue::Number(1.0),
+                ],
+            );
+            has_subpanel = self
+                .get_string(player, "WorldSpaceClip.SubPanel._name")?
+                .is_some_and(|n| !n.is_empty());
+        }
+        if !has_subpanel {
+            self.last.world_waypoint_failed = true;
+            return Ok(false);
+        }
+
+        let _ = self.set_bool(player, "WorldSpaceClip._visible", true);
+        let _ = self.set_bool(player, "WorldSpaceClip.SubPanel._visible", true);
+
+        // 2. Attach exported library symbol `"objective clip"` (Sprite 22) as `ow_obj0`.
+        let obj_path = format!("WorldSpaceClip.SubPanel.{HUD_WORLD_WAYPOINT_INSTANCE}");
+        let mut attached = self
+            .get_string(player, &format!("{obj_path}._name"))?
+            .is_some_and(|n| !n.is_empty());
+        if !attached {
+            let _ = self.invoke_raw(
+                player,
+                "WorldSpaceClip.SubPanel.attachMovie",
+                &[
+                    AsValue::String(HUD_WORLD_WAYPOINT_SYMBOL.to_string()),
+                    AsValue::String(HUD_WORLD_WAYPOINT_INSTANCE.to_string()),
+                    AsValue::Number(1.0),
+                ],
+            );
+            attached = self
+                .get_string(player, &format!("{obj_path}._name"))?
+                .is_some_and(|n| !n.is_empty());
+        }
+        if attached {
+            self.last.world_waypoint_attached = true;
+            Ok(true)
+        } else {
+            self.last.world_waypoint_failed = true;
+            Ok(false)
+        }
+    }
+
+    fn sync_world_waypoint(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        waypoint: Option<&WorldWaypointHudState>,
+        hud_booted: bool,
+    ) -> Result<(), MovieError> {
+        let obj_path = format!("WorldSpaceClip.SubPanel.{HUD_WORLD_WAYPOINT_INSTANCE}");
+        let desired = if hud_booted {
+            waypoint
+                .filter(|w| w.screen_x.is_finite() && w.screen_y.is_finite())
+                .map(|w| {
+                    let scale = if w.scale.is_finite() {
+                        w.scale.clamp(HUD_WAYPOINT_SCALE_MIN, HUD_WAYPOINT_SCALE_MAX)
+                    } else {
+                        HUD_WAYPOINT_SCALE_MAX
+                    };
+                    let edge_angle = if !w.on_screen && w.edge_angle_deg.is_finite() {
+                        w.edge_angle_deg
+                    } else {
+                        0.0
+                    };
+                    AppliedWorldWaypoint {
+                        x_tenth: (f64::from(w.screen_x) * 10.0).round() as i32,
+                        y_tenth: (f64::from(w.screen_y) * 10.0).round() as i32,
+                        scale_pct_tenth: (f64::from(scale) * 1000.0).round() as i32,
+                        on_screen: w.on_screen,
+                        edge_angle_tenth: (f64::from(edge_angle) * 10.0).round() as i32,
+                        elevation_sign: w.elevation_sign.clamp(-1, 1),
+                        is_optional: w.is_optional,
+                    }
+                })
+        } else {
+            None
+        };
+
+        if self.last.world_waypoint == Some(desired) {
+            return Ok(());
+        }
+
+        match desired {
+            None => {
+                if self.last.world_waypoint_attached {
+                    self.set_bool(player, &format!("{obj_path}._visible"), false)?;
+                }
+                self.last.world_waypoint = Some(None);
+            }
+            Some(wp) => {
+                if !self.ensure_world_waypoint_clip(player)? {
+                    self.last.world_waypoint = Some(None);
+                    return Ok(());
+                }
+                let prev = self.last.world_waypoint.flatten();
+                if prev.is_none() {
+                    self.set_bool(player, &format!("{obj_path}._visible"), true)?;
+                }
+                if prev.is_none_or(|p| p.x_tenth != wp.x_tenth) {
+                    self.set_number(player, &format!("{obj_path}._x"), f64::from(wp.x_tenth) * 0.1)?;
+                }
+                if prev.is_none_or(|p| p.y_tenth != wp.y_tenth) {
+                    self.set_number(player, &format!("{obj_path}._y"), f64::from(wp.y_tenth) * 0.1)?;
+                }
+                if prev.is_none_or(|p| p.scale_pct_tenth != wp.scale_pct_tenth) {
+                    let pct = f64::from(wp.scale_pct_tenth) * 0.1;
+                    self.set_number(player, &format!("{obj_path}._xscale"), pct)?;
+                    self.set_number(player, &format!("{obj_path}._yscale"), pct)?;
+                }
+                if prev.is_none_or(|p| p.is_optional != wp.is_optional) {
+                    self.set_bool(
+                        player,
+                        &format!("{obj_path}.objective.optional._visible"),
+                        wp.is_optional,
+                    )?;
+                }
+                if prev.is_none_or(|p| p.elevation_sign != wp.elevation_sign) {
+                    self.set_bool(player, &format!("{obj_path}.above._visible"), wp.elevation_sign > 0)?;
+                    self.set_bool(player, &format!("{obj_path}.below._visible"), wp.elevation_sign < 0)?;
+                }
+                if prev.is_none_or(|p| p.on_screen != wp.on_screen) {
+                    self.set_bool(player, &format!("{obj_path}.edgeArrow._visible"), !wp.on_screen)?;
+                }
+                if !wp.on_screen
+                    && prev.is_none_or(|p| p.on_screen || p.edge_angle_tenth != wp.edge_angle_tenth)
+                {
+                    self.set_number(
+                        player,
+                        &format!("{obj_path}.edgeArrow._rotation"),
+                        f64::from(wp.edge_angle_tenth) * 0.1,
+                    )?;
+                }
+                self.last.world_waypoint = Some(Some(wp));
+            }
+        }
         Ok(())
     }
 
@@ -11584,6 +12103,438 @@ mod story_a1_hud_tests {
         assert!(
             th <= 34.0 && y0 >= 530.0 && y1 <= 570.0,
             "real $WillowBody size-22 65-char line must render on 1 single line inside y 530..570 (th={th}, y={y0}..{y1})"
+        );
+    }
+}
+
+#[cfg(test)]
+mod l7_4_waypoint_and_reload_tests {
+    use super::*;
+    use ow_ui::movie::MovieDescriptor;
+    use ruffle_core::swf::{
+        self, Compression, EditText, ExportedAsset, FileAttributes, Fixed8, FrameLabel, Header,
+        PlaceObject, PlaceObjectAction, Rectangle, Sprite, SwfStr, Tag, Twips,
+    };
+
+    fn place_named(id: u16, depth: u16, name: &'static str) -> Tag<'static> {
+        Tag::PlaceObject(Box::new(PlaceObject {
+            version: 2,
+            action: PlaceObjectAction::Place(id),
+            depth,
+            matrix: None,
+            color_transform: None,
+            ratio: None,
+            name: Some(SwfStr::from_utf8_str(name)),
+            clip_depth: None,
+            class_name: None,
+            filters: None,
+            background_color: None,
+            blend_mode: None,
+            clip_actions: None,
+            has_image: false,
+            is_bitmap_cached: None,
+            is_visible: None,
+            amf_data: None,
+        }))
+    }
+
+    fn build_synthetic_waypoint_and_reload_swf() -> Vec<u8> {
+        let leaf_sprite = Tag::DefineSprite(Sprite {
+            id: 1,
+            num_frames: 1,
+            tags: vec![Tag::ShowFrame],
+        });
+        let objective_sprite = Tag::DefineSprite(Sprite {
+            id: 2,
+            num_frames: 1,
+            tags: vec![place_named(1, 1, "optional"), Tag::ShowFrame],
+        });
+        let objective_clip_sprite = Tag::DefineSprite(Sprite {
+            id: 3,
+            num_frames: 1,
+            tags: vec![
+                place_named(2, 1, "objective"),
+                place_named(1, 2, "above"),
+                place_named(1, 3, "below"),
+                place_named(1, 4, "edgeArrow"),
+                Tag::ShowFrame,
+            ],
+        });
+        let reload_desc_edit_text = Tag::DefineEditText(Box::new(
+            EditText::new()
+                .with_id(4)
+                .with_bounds(Rectangle {
+                    x_min: Twips::ZERO,
+                    x_max: Twips::from_pixels(260.0),
+                    y_min: Twips::ZERO,
+                    y_max: Twips::from_pixels(28.0),
+                })
+                .with_initial_text(Some(SwfStr::from_utf8_str("$<StringAliasMap:SynthReload>")))
+                .with_is_read_only(true)
+                .with_is_selectable(false),
+        ));
+        let reload_sprite = Tag::DefineSprite(Sprite {
+            id: 5,
+            num_frames: 4,
+            tags: vec![
+                Tag::FrameLabel(FrameLabel {
+                    label: SwfStr::from_utf8_str("none"),
+                    is_anchor: false,
+                }),
+                Tag::ShowFrame,
+                Tag::FrameLabel(FrameLabel {
+                    label: SwfStr::from_utf8_str("reload"),
+                    is_anchor: false,
+                }),
+                place_named(4, 1, "desc"),
+                Tag::ShowFrame,
+                Tag::FrameLabel(FrameLabel {
+                    label: SwfStr::from_utf8_str("depleted"),
+                    is_anchor: false,
+                }),
+                Tag::ShowFrame,
+                Tag::FrameLabel(FrameLabel {
+                    label: SwfStr::from_utf8_str("empty"),
+                    is_anchor: false,
+                }),
+                Tag::ShowFrame,
+            ],
+        });
+        let p1_sprite = Tag::DefineSprite(Sprite {
+            id: 6,
+            num_frames: 1,
+            tags: vec![place_named(5, 1, "reload"), Tag::ShowFrame],
+        });
+
+        let header = Header {
+            compression: Compression::None,
+            version: 9,
+            stage_size: Rectangle {
+                x_min: Twips::ZERO,
+                x_max: Twips::from_pixels(1280.0),
+                y_min: Twips::ZERO,
+                y_max: Twips::from_pixels(720.0),
+            },
+            frame_rate: Fixed8::from_f32(30.0),
+            num_frames: 2,
+        };
+        let tags = vec![
+            Tag::FileAttributes(FileAttributes::empty()),
+            leaf_sprite,
+            objective_sprite,
+            objective_clip_sprite,
+            Tag::ExportAssets(vec![ExportedAsset {
+                id: 3,
+                name: SwfStr::from_utf8_str(HUD_WORLD_WAYPOINT_SYMBOL),
+            }]),
+            reload_desc_edit_text,
+            reload_sprite,
+            p1_sprite,
+            Tag::FrameLabel(FrameLabel {
+                label: SwfStr::from_utf8_str("none"),
+                is_anchor: false,
+            }),
+            Tag::ShowFrame,
+            Tag::FrameLabel(FrameLabel {
+                label: SwfStr::from_utf8_str("16_9"),
+                is_anchor: false,
+            }),
+            place_named(6, 10, "p1"),
+            Tag::ShowFrame,
+        ];
+        let mut out = Vec::new();
+        swf::write_swf(&header, &tags, &mut out).expect("synthetic waypoint/reload SWF");
+        out
+    }
+
+    #[test]
+    fn world_waypoint_objective_clip_attaches_drives_children_clamps_scale_and_hides_cleanly() {
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new(
+                "UI_HUD/HUD.swf",
+                build_synthetic_waypoint_and_reload_swf(),
+            ))
+            .unwrap();
+        let mut driver = Bl2HudDriver::new(handle);
+        driver.set_apply_3d_turn(false);
+
+        let mut state = Bl2HudState::default();
+        assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+        assert!(driver.is_booted());
+
+        // Idle default (`world_waypoint: None`): repeat sync emits 0 AVM1 calls.
+        let calls_idle = driver.avm_calls_total();
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(driver.avm_calls_total(), calls_idle);
+
+        // 1. On-screen optional objective above player with oversized scale (clamps to 0.70 -> 70%).
+        state.world_waypoint = Some(WorldWaypointHudState {
+            screen_x: 712.5,
+            screen_y: 288.0,
+            on_screen: true,
+            edge_angle_deg: 0.0,
+            elevation_sign: 1,
+            is_optional: true,
+            scale: 1.25,
+        });
+        driver.sync_state(&mut player, &state).unwrap();
+
+        let obj = "WorldSpaceClip.SubPanel.ow_obj0";
+        assert_eq!(
+            player.get_variable(handle, &format!("{obj}._name")).unwrap(),
+            AsValue::String("ow_obj0".to_string())
+        );
+        assert_eq!(
+            player.get_variable(handle, &format!("{obj}._visible")).unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player.get_variable(handle, &format!("{obj}._x")).unwrap(),
+            AsValue::Number(712.5)
+        );
+        assert_eq!(
+            player.get_variable(handle, &format!("{obj}._y")).unwrap(),
+            AsValue::Number(288.0)
+        );
+        assert_eq!(
+            player.get_variable(handle, &format!("{obj}._xscale")).unwrap(),
+            AsValue::Number(70.0)
+        );
+        assert_eq!(
+            player.get_variable(handle, &format!("{obj}._yscale")).unwrap(),
+            AsValue::Number(70.0)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, &format!("{obj}.objective.optional._visible"))
+                .unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player.get_variable(handle, &format!("{obj}.above._visible")).unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player.get_variable(handle, &format!("{obj}.below._visible")).unwrap(),
+            AsValue::Bool(false)
+        );
+        assert_eq!(
+            player.get_variable(handle, &format!("{obj}.edgeArrow._visible")).unwrap(),
+            AsValue::Bool(false)
+        );
+
+        // Repeat identical waypoint emits 0 AVM1 calls.
+        let calls_after_on = driver.avm_calls_total();
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(driver.avm_calls_total(), calls_after_on);
+
+        // 2. Off-screen primary objective below player with undersized scale (clamps to 0.35 -> 35%)
+        //    and rotated edgeArrow.
+        state.world_waypoint = Some(WorldWaypointHudState {
+            screen_x: 1232.0,
+            screen_y: 410.0,
+            on_screen: false,
+            edge_angle_deg: 45.0,
+            elevation_sign: -1,
+            is_optional: false,
+            scale: 0.10,
+        });
+        driver.sync_state(&mut player, &state).unwrap();
+
+        assert_eq!(
+            player.get_variable(handle, &format!("{obj}._xscale")).unwrap(),
+            AsValue::Number(35.0)
+        );
+        assert_eq!(
+            player.get_variable(handle, &format!("{obj}._yscale")).unwrap(),
+            AsValue::Number(35.0)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, &format!("{obj}.objective.optional._visible"))
+                .unwrap(),
+            AsValue::Bool(false)
+        );
+        assert_eq!(
+            player.get_variable(handle, &format!("{obj}.above._visible")).unwrap(),
+            AsValue::Bool(false)
+        );
+        assert_eq!(
+            player.get_variable(handle, &format!("{obj}.below._visible")).unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player.get_variable(handle, &format!("{obj}.edgeArrow._visible")).unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player.get_variable(handle, &format!("{obj}.edgeArrow._rotation")).unwrap(),
+            AsValue::Number(45.0)
+        );
+
+        // 3. Pre-ECHO (`hud_booted == false`) hides cleanly.
+        state.hud_booted = false;
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(
+            player.get_variable(handle, &format!("{obj}._visible")).unwrap(),
+            AsValue::Bool(false)
+        );
+
+        // 4. Boss intro card hides cleanly even while booted with `world_waypoint = Some`.
+        state.hud_booted = true;
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(
+            player.get_variable(handle, &format!("{obj}._visible")).unwrap(),
+            AsValue::Bool(true)
+        );
+        state.boss_intro_card = Some(BossIntroCardView {
+            boss_id: "synth_boss".to_string(),
+            title: "SYNTH BOSS".to_string(),
+            tagline: String::new(),
+            theme: BossIntroCardTheme::ArcticBeast,
+            progress: 0.4,
+            freeze_alpha: 1.0,
+        });
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(
+            player.get_variable(handle, &format!("{obj}._visible")).unwrap(),
+            AsValue::Bool(false)
+        );
+
+        // 5. Clearing boss intro + clearing waypoint keeps it hidden.
+        state.boss_intro_card = None;
+        state.world_waypoint = None;
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(
+            player.get_variable(handle, &format!("{obj}._visible")).unwrap(),
+            AsValue::Bool(false)
+        );
+    }
+
+    #[test]
+    fn reload_prompt_transitions_frames_overwrites_desc_and_parses_synthetic_int() {
+        // Synthetic `.int` parsing & `<StringAliasMap:...>` expansion check.
+        let int = IntFile::parse_str(
+            "[ToolTips]\nToolTipsKB_Reload=\"$<StringAliasMap:Action.Reload> SYNTH RELOAD\"\nToolTipsKB_OutOfAmmo=\"SYNTH DEPLETED\"\n",
+        );
+        let parsed = HudReloadPromptStrings::from_int_file(&int);
+        assert_eq!(parsed.reload, "[R] SYNTH RELOAD");
+        assert_eq!(parsed.out_of_ammo, "SYNTH DEPLETED");
+
+        let empty_int = IntFile::parse_str("[Other]\nKey=Value\n");
+        let defaults = HudReloadPromptStrings::from_int_file(&empty_int);
+        assert_eq!(defaults.reload, HUD_RELOAD_FALLBACK_TEXT);
+        assert_eq!(defaults.out_of_ammo, HUD_OUT_OF_AMMO_FALLBACK_TEXT);
+
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new(
+                "UI_HUD/HUD.swf",
+                build_synthetic_waypoint_and_reload_swf(),
+            ))
+            .unwrap();
+        let mut driver = Bl2HudDriver::new(handle);
+        driver.set_apply_3d_turn(false);
+
+        let mut state = Bl2HudState::default();
+        state.weapon_out = true;
+        state.ammo_clip_size = 12;
+        state.ammo_in_clip = 12;
+        state.ammo_reserve = Some(100);
+        assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+
+        // Full clip -> `"none"` (frame 1), hidden.
+        assert_eq!(
+            player.get_variable(handle, "p1.reload._currentframe").unwrap(),
+            AsValue::Number(1.0)
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.reload._visible").unwrap(),
+            AsValue::Bool(false)
+        );
+
+        // Above 25% (`4 / 12 = 33.3%`) -> still `"none"`.
+        state.ammo_in_clip = 4;
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(
+            player.get_variable(handle, "p1.reload._visible").unwrap(),
+            AsValue::Bool(false)
+        );
+
+        // At 25% (`3 / 12`) with reserve > 0 -> `"reload"` (frame 2), overwrites unresolved alias!
+        state.ammo_in_clip = 3;
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(
+            player.get_variable(handle, "p1.reload._currentframe").unwrap(),
+            AsValue::Number(2.0)
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.reload._visible").unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.reload.desc.text").unwrap(),
+            AsValue::String(HUD_RELOAD_FALLBACK_TEXT.to_string())
+        );
+
+        // Steady-state diff-gate emits 0 extra AVM1 calls.
+        let calls_steady = driver.avm_calls_total();
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(driver.avm_calls_total(), calls_steady);
+
+        // Actively reloading suppresses `p1.reload` back to `"none"`.
+        state.reloading = true;
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(
+            player.get_variable(handle, "p1.reload._currentframe").unwrap(),
+            AsValue::Number(1.0)
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.reload._visible").unwrap(),
+            AsValue::Bool(false)
+        );
+
+        // Empty clip + zero reserve -> `"empty"` (frame 4) + `"OUT OF AMMO"`.
+        state.reloading = false;
+        state.ammo_in_clip = 0;
+        state.ammo_reserve = Some(0);
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(
+            player.get_variable(handle, "p1.reload._currentframe").unwrap(),
+            AsValue::Number(4.0)
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.reload._visible").unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player.get_variable(handle, "p1.reload.desc.text").unwrap(),
+            AsValue::String(HUD_OUT_OF_AMMO_FALLBACK_TEXT.to_string())
+        );
+
+        // Custom localized strings apply cleanly.
+        driver.set_reload_prompt_strings(parsed);
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(
+            player.get_variable(handle, "p1.reload.desc.text").unwrap(),
+            AsValue::String("SYNTH DEPLETED".to_string())
+        );
+
+        // Pre-ECHO (`!hud_booted`) and `!weapon_out` suppress `p1.reload` cleanly.
+        state.hud_booted = false;
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(
+            player.get_variable(handle, "p1.reload._visible").unwrap(),
+            AsValue::Bool(false)
+        );
+
+        state.hud_booted = true;
+        state.weapon_out = false;
+        driver.sync_state(&mut player, &state).unwrap();
+        assert_eq!(
+            player.get_variable(handle, "p1.reload._visible").unwrap(),
+            AsValue::Bool(false)
         );
     }
 }
