@@ -851,7 +851,12 @@ fn classify_use_prompt_frame(upper_full: &str, upper_action: &str) -> &'static s
         return "use";
     }
 
-    // 4. Loot chests / lockers / cabinets / crates (`p1.tools` frame 5 `"open"` chest icon).
+    // 4. Smashable piles (Bullymong piles / smash prompts -> native `p1.tools` frame 3 `"smash"`).
+    if contains_word(upper_action, "SMASH") {
+        return "smash";
+    }
+
+    // 5. Loot chests / lockers / cabinets / crates (`p1.tools` frame 5 `"open"` chest icon).
     if contains_word(upper_action, "LOOT")
         || contains_word(upper_action, "CHEST")
         || contains_word(upper_action, "LOCKER")

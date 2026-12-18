@@ -769,6 +769,12 @@ pub struct PlayWorld {
     pending_front_end_actions: Vec<FrontEndMenuAction>,
     /// Active bottom-center NPC dialog subtitle banner (decays each step; lane WAB-INT; UNVERIFIED host stand-in).
     dialog_subtitle: Option<DialogSubtitleView>,
+    /// FIFO queue of follow-up `(speaker, line, duration_sec)` subtitles so back-to-back VO lines
+    /// (e.g. Claptrap -> Angel) play sequentially without dropping the second line (`UNVERIFIED`).
+    dialog_subtitle_queue: std::collections::VecDeque<(String, String, f32)>,
+    /// Per-frame 3D-spatialized one-shot Wwise world SFX events (e.g. per-container open/smash
+    /// sounds) drained into `Snapshot::story_world_sfx_events` (`UNVERIFIED`).
+    pending_world_sfx_events: Vec<crate::early_campaign::StoryWorldSfxEvent>,
     /// Per-frame one-shot `PlayAudioCue` queue drained into `Snapshot::extra_audio_cues` (lane WAB-INT; UNVERIFIED).
     pending_extra_audio_cues: Vec<PlayAudioCue>,
     /// Per-frame expanding elemental nova bursts `(center, element, radius)` drained into `Snapshot::elemental_bursts` (lane WAB-INT; UNVERIFIED).
@@ -1320,6 +1326,8 @@ impl PlayWorld {
             entered_live_play: true,
             pending_front_end_actions: Vec::new(),
             dialog_subtitle: None,
+            dialog_subtitle_queue: std::collections::VecDeque::new(),
+            pending_world_sfx_events: Vec::new(),
             pending_extra_audio_cues: Vec::new(),
             pending_elemental_bursts: Vec::new(),
             grenade_pool: GrenadePool::new(),
@@ -1965,6 +1973,34 @@ impl PlayWorld {
                 }
             }
         }
+        // Drop ammo/cash/health from defeated non-boss hostile story enemies (e.g. Frostbite
+        // Crevasse Bullymong Monglets; **UNVERIFIED** host loot table).
+        for defeated_id in &outcome.defeated_actor_ids {
+            if outcome.defeated_boss_ids.iter().any(|b| b == defeated_id) {
+                continue;
+            }
+            if let Some(actor) = self
+                .last_early_campaign_actors
+                .iter()
+                .find(|a| a.id == *defeated_id && !a.is_boss)
+                && actor.feet_pos_uu.iter().all(|c| c.is_finite())
+            {
+                let drop_pos = actor.feet_pos_uu;
+                let snapped_z = self.snap_story_actor_feet_z(drop_pos);
+                let origin = [drop_pos[0], drop_pos[1], snapped_z + 32.0];
+                let rest = [drop_pos[0] + 28.0, drop_pos[1] - 20.0, snapped_z + 10.0];
+                self.loot_container_open_seq = self.loot_container_open_seq.wrapping_add(1);
+                let kind = match self.loot_container_open_seq % 3 {
+                    0 => LootPickupKind::Ammo {
+                        family: WeaponFamily::Pistol,
+                        amount: 18,
+                    },
+                    1 => LootPickupKind::Cash { amount: 9 },
+                    _ => LootPickupKind::Health { amount: 30.0 },
+                };
+                self.loot.spawn_pickup_with_arc(origin, rest, kind, None);
+            }
+        }
         if killed_any {
             self.maybe_trigger_host_second_wind();
         }
@@ -2001,6 +2037,15 @@ impl PlayWorld {
             let end_f = shot.end_point;
             if !eye_f.iter().all(|c| c.is_finite()) || !end_f.iter().all(|c| c.is_finite()) {
                 continue;
+            }
+            // Shooting a smashable Bullymong pile pops it open immediately just like in BL2.
+            if !self.loot_containers.is_empty()
+                && let Some(cid) = self
+                    .loot_containers
+                    .nearest_closed_smashable_in_sphere(end_f, 70.0)
+            {
+                let mut ignored_cues = Vec::new();
+                let _ = self.open_loot_container_by_id(cid, &mut ignored_cues);
             }
             let seg = [
                 f64::from(end_f[0] - eye_f[0]),
@@ -3708,6 +3753,23 @@ impl PlayWorld {
         }
         // Check `EarlyCampaignController` hostile actors & destructibles when no range/world enemy was hit.
         self.apply_early_campaign_melee_hit(eye, fwd, max_range, total_damage);
+        // Melee smashing a Bullymong pile pops it open with authentic Wwise audio & 3D loot drops.
+        if !self.loot_containers.is_empty() {
+            let strike_pt = [
+                (eye[0] + fwd[0] * (max_range * 0.65)) as f32,
+                (eye[1] + fwd[1] * (max_range * 0.65)) as f32,
+                (eye[2] + fwd[2] * (max_range * 0.65) - 24.0) as f32,
+            ];
+            if let Some(cid) = self
+                .loot_containers
+                .nearest_closed_smashable_in_sphere(strike_pt, 125.0)
+            {
+                let mut ignored_cues = Vec::new();
+                if self.open_loot_container_by_id(cid, &mut ignored_cues) {
+                    self.push_audio_cue(PlayAudioCue::MeleeImpact);
+                }
+            }
+        }
     }
 
     /// Spawns real 3D pop-out [`LootPickup`] items from WD2 [`ContainerLootDropSpec`] entries
@@ -3857,8 +3919,8 @@ impl PlayWorld {
         id: u32,
         frame_world_audio_cues: &mut Vec<WorldAudioCue>,
     ) -> bool {
-        let kind = match self.loot_containers.get(id) {
-            Some(c) if c.is_closed() => c.kind,
+        let (kind, mesh_hint, pos) = match self.loot_containers.get(id) {
+            Some(c) if c.is_closed() => (c.kind, c.mesh_hint, c.pos),
             _ => return false,
         };
         self.loot_container_open_seq = self.loot_container_open_seq.wrapping_add(1);
@@ -3874,7 +3936,20 @@ impl PlayWorld {
         self.spawn_container_loot_drops(&drops);
         frame_world_audio_cues.push(WorldAudioCue::ChestOpen);
         self.push_audio_cue(PlayAudioCue::ChestOpen);
-        self.set_status_toast(format!("OPENED {}", kind.display_name().to_ascii_uppercase()));
+        if pos.iter().all(|c| c.is_finite()) {
+            self.pending_world_sfx_events.push(crate::early_campaign::StoryWorldSfxEvent {
+                event_name: mesh_hint.open_wwise_event(),
+                position_uu: pos,
+                gain: 0.84,
+                max_distance_uu: 1_500.0,
+            });
+        }
+        let toast = if mesh_hint.is_smashable() {
+            "SMASHED BULLYMONG PILE".to_string()
+        } else {
+            format!("OPENED {}", kind.display_name().to_ascii_uppercase())
+        };
+        self.set_status_toast(toast);
         {
             let mut stats = self.stats.borrow_mut();
             stats.interact_uses = stats.interact_uses.saturating_add(1);
@@ -7025,8 +7100,13 @@ impl Simulation for PlayWorld {
             if let Some(sub) = self.dialog_subtitle.as_mut() {
                 sub.remaining_sec -= DEFAULT_STEP_SECONDS;
                 if !sub.remaining_sec.is_finite() || sub.remaining_sec <= 0.0 {
-                    self.dialog_subtitle = None;
+                    self.dialog_subtitle = self
+                        .dialog_subtitle_queue
+                        .pop_front()
+                        .map(|(sp, ln, dur)| DialogSubtitleView::new(sp, ln, dur));
                 }
+            } else if let Some((sp, ln, dur)) = self.dialog_subtitle_queue.pop_front() {
+                self.dialog_subtitle = Some(DialogSubtitleView::new(sp, ln, dur));
             }
 
             self.inventory.step(DEFAULT_STEP_SECONDS);
@@ -9045,19 +9125,31 @@ impl Simulation for PlayWorld {
                 early_campaign_mission_tracker = frame_out.mission_tracker;
                 early_campaign_interact_prompt = frame_out.interact_prompt;
                 story_dialog_requests = frame_out.dialog_requests;
-                if let Some(first_dialog) = story_dialog_requests.first()
-                    && !first_dialog.subtitle_text.trim().is_empty()
-                {
-                    let dur = if first_dialog.fallback_duration_sec.is_finite() {
-                        first_dialog.fallback_duration_sec.clamp(3.0, 12.0)
+                for dialog in &story_dialog_requests {
+                    let trimmed = dialog.subtitle_text.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let reading_dur = ((trimmed.chars().count() as f32) / 18.0).clamp(3.2, 8.5);
+                    let base_dur = if dialog.fallback_duration_sec.is_finite() {
+                        dialog.fallback_duration_sec.clamp(3.0, 12.0)
                     } else {
                         Self::DIALOG_SUBTITLE_DURATION_SEC
                     };
-                    self.set_dialog_subtitle(
-                        &first_dialog.speaker,
-                        &first_dialog.subtitle_text,
-                        dur,
-                    );
+                    let dur = base_dur.max(reading_dur);
+                    if self.dialog_subtitle.is_none() {
+                        self.set_dialog_subtitle(&dialog.speaker, trimmed, dur);
+                    } else {
+                        const MAX_QUEUED_SUBTITLES: usize = 8;
+                        while self.dialog_subtitle_queue.len() >= MAX_QUEUED_SUBTITLES {
+                            self.dialog_subtitle_queue.pop_front();
+                        }
+                        self.dialog_subtitle_queue.push_back((
+                            dialog.speaker.clone(),
+                            trimmed.to_string(),
+                            dur,
+                        ));
+                    }
                 }
                 story_world_sfx_events = frame_out.world_sfx_events;
                 story_actors.reserve(frame_out.actors.len());
@@ -9724,6 +9816,9 @@ impl Simulation for PlayWorld {
             health: v.health,
             max_health: v.max_health,
         });
+        if !self.pending_world_sfx_events.is_empty() {
+            story_world_sfx_events.extend(self.pending_world_sfx_events.drain(..));
+        }
         Ok(Snapshot {
             step: self.stats.borrow().steps,
             sim_time: self.sim_time,
@@ -11622,6 +11717,7 @@ mod ui_parity_a_enemy_gating_tests {
             pistol_cabinet: Some(syn_cab),
             power_switch: Some([620.0, -120.0, 44.0]),
             knuckle_dragger: Some([1400.0, 40.0, 0.0]),
+            ..CookedChapter1Anchors::default()
         };
 
         let profile = CampaignStartProfile::for_map("Glacial_P");

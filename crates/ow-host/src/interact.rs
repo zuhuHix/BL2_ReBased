@@ -2299,6 +2299,31 @@ impl LootContainerMeshHint {
         }
     }
 
+    /// Returns `true` when this lootable container archetype can be smashed open by melee or
+    /// gunfire in addition to `[E]` (e.g. Bullymong piles; **UNVERIFIED** live-game trigger parity).
+    pub const fn is_smashable(self) -> bool {
+        matches!(self, Self::BullymongPile)
+    }
+
+    /// Verified Borderlands 2 Wwise open/smash `AkEvent` name confirmed in `Glacial_P.upk` /
+    /// `Glacial_Dynamic.upk` (`UNVERIFIED` live-game attenuation & switch routing).
+    pub const fn open_wwise_event(self) -> &'static str {
+        match self {
+            Self::BullymongPile => "Ak_Play_Obj_BullyMong_Pile_Open",
+            Self::CardboardBox => "Ak_Play_Cardboard_Open",
+            Self::CashBox | Self::StrongBox | Self::Mailbox => "Ak_Play_Metal_Crate_Open",
+            Self::DahlAmmo => "Ak_Play_obj_Chest_Ammo_Open",
+            Self::Dumpster => "Ak_Play_Hatch_Open",
+            Self::HyperionAmmo => "Ak_Play_Hyperion_AmmoLocker_open",
+            Self::HyperionChest => "Ak_Play_HyperionChest_Open",
+            Self::HyperionMinibox => "Ak_Play_Hyperion_SmallAmmo_Open",
+            Self::HyperionSmallBox => "Ak_Play_Hyperion_Misc_Locker_Open",
+            Self::StorageLocker => "Ak_Play_Locker_Open",
+            Self::Toilet => "Ak_Play_Toilet_Open",
+            Self::TreasureChest => "Ak_Play_Chest_Open_01",
+        }
+    }
+
     /// Fallback mesh archetype when only a [`LootContainerKind`] is known.
     pub const fn from_kind(kind: LootContainerKind) -> Self {
         match kind {
@@ -2858,6 +2883,48 @@ impl LootContainerRegistry {
             }
         }
         best.map(|(id, kind, dist)| (id, kind, dist as f32))
+    }
+
+    /// Finds the nearest closed smashable container (e.g. [`LootContainerMeshHint::BullymongPile`])
+    /// whose base or mid-height lies within `radius_uu` of `hit_pos`, returning its container ID.
+    ///
+    /// NaN/Inf-safe with deterministic tie-breaking by ascending `id` (**UNVERIFIED** host hitbox).
+    pub fn nearest_closed_smashable_in_sphere(
+        &self,
+        hit_pos: [f32; 3],
+        radius_uu: f32,
+    ) -> Option<u32> {
+        if !hit_pos.iter().all(|c| c.is_finite()) || !radius_uu.is_finite() || radius_uu <= 0.0 {
+            return None;
+        }
+        let max_sq = f64::from(radius_uu) * f64::from(radius_uu);
+        let mut best: Option<(u32, f64)> = None;
+        for c in &self.containers {
+            if !c.is_closed()
+                || !c.mesh_hint.is_smashable()
+                || !c.pos.iter().all(|v| v.is_finite())
+            {
+                continue;
+            }
+            let dx = f64::from(c.pos[0]) - f64::from(hit_pos[0]);
+            let dy = f64::from(c.pos[1]) - f64::from(hit_pos[1]);
+            let dz_base = f64::from(c.pos[2]) - f64::from(hit_pos[2]);
+            let dz_mid =
+                f64::from(c.pos[2]) + f64::from(LOOT_CONTAINER_AIM_CENTER_Z_UU) - f64::from(hit_pos[2]);
+            let d_sq = (dx * dx + dy * dy + dz_base * dz_base)
+                .min(dx * dx + dy * dy + dz_mid * dz_mid);
+            if !d_sq.is_finite() || d_sq > max_sq {
+                continue;
+            }
+            let better = match best {
+                None => true,
+                Some((best_id, best_sq)) => d_sq < best_sq || (d_sq == best_sq && c.id < best_id),
+            };
+            if better {
+                best = Some((c.id, d_sq));
+            }
+        }
+        best.map(|(id, _)| id)
     }
 
     /// Opens closed container `id`, transitioning `Closed -> Opening(0.0)`, setting `loot_spawned = true`, and

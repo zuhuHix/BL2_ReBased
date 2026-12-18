@@ -2038,8 +2038,13 @@ impl PlayDrawer {
                     &self.floating_damage,
                 ));
             }
+            let mut subtitle_top_y: Option<f32> = None;
             if let Some(ref sub) = self.dialog_subtitle {
-                r.extend(crate::overlay::rects_dialog_subtitle(size.0, size.1, sub));
+                let sub_rects = crate::overlay::rects_dialog_subtitle(size.0, size.1, sub);
+                if let Some(bg) = sub_rects.first() {
+                    subtitle_top_y = Some(bg.y0);
+                }
+                r.extend(sub_rects);
             }
             let mut wd3 = OverlayRenderer::new();
             if !bl2_scope_ready
@@ -2063,7 +2068,12 @@ impl PlayDrawer {
                 wd3.push_directional_damage(size, &self.directional_damage);
             }
             if !self.xp_popups.is_empty() || self.level_up_banner.is_some() {
-                wd3.push_xp_and_level_up(size, &self.xp_popups, self.level_up_banner.as_ref());
+                wd3.push_xp_and_level_up_above(
+                    size,
+                    &self.xp_popups,
+                    self.level_up_banner.as_ref(),
+                    subtitle_top_y,
+                );
             }
             if let Some(ref card) = self.boss_intro_card {
                 wd3.push_boss_intro_card(size, card);
@@ -4030,8 +4040,13 @@ impl Drawer for PlayDrawer {
                         &self.floating_damage,
                     ));
                 }
+                let mut subtitle_top_y: Option<f32> = None;
                 if let Some(ref sub) = self.dialog_subtitle {
-                    r.extend(crate::overlay::rects_dialog_subtitle(size.0, size.1, sub));
+                    let sub_rects = crate::overlay::rects_dialog_subtitle(size.0, size.1, sub);
+                    if let Some(bg) = sub_rects.first() {
+                        subtitle_top_y = Some(bg.y0);
+                    }
+                    r.extend(sub_rects);
                 }
                 let bl2_minimap_ready = self
                     .ui
@@ -4064,7 +4079,12 @@ impl Drawer for PlayDrawer {
                         wd3.push_directional_damage(size, &self.directional_damage);
                     }
                     if !self.xp_popups.is_empty() || self.level_up_banner.is_some() {
-                        wd3.push_xp_and_level_up(size, &self.xp_popups, self.level_up_banner.as_ref());
+                        wd3.push_xp_and_level_up_above(
+                            size,
+                            &self.xp_popups,
+                            self.level_up_banner.as_ref(),
+                            subtitle_top_y,
+                        );
                     }
                     if let Some(ref card) = self.boss_intro_card {
                         wd3.push_boss_intro_card(size, card);

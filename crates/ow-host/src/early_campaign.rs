@@ -186,8 +186,19 @@ const CLAPTRAP_EYE_PICKUP_SFX: &str = "Ak_Play_Obj_Pickup_Claptraps_Eye";
 /// Verified BL2 Wwise Knuckle Dragger boss titlecard sting confirmed in `Glacial_Dynamic.upk`
 /// (`UNVERIFIED` live-game timing).
 const KNUCKLE_DRAGGER_TITLECARD_SFX: &str = "Ak_Play_Cin_Titlecard_Knuckledragger";
+/// Verified BL2 Wwise power-switch, blast-door, and Bullymong/Knuckle Dragger combat audio events
+/// confirmed in `Glacial_Dynamic.upk` (`UNVERIFIED` live-game attenuation & trigger timing).
+const POWER_SWITCH_CONFIRM_SFX: &str = "Ak_Play_Obj_Button_Success";
+const METAL_GATE_OPEN_SFX: &str = "Ak_Play_Obj_Door_Open_Metal_Big";
+const BULLYMONG_VOX_ROAR_SFX: &str = "Ak_Play_Mon_BMong_Vox_Roar";
+const BULLYMONG_VOX_MELEE_SFX: &str = "Ak_Play_Mon_BMong_Vox_Melee";
+const BULLYMONG_GROUND_POUND_SFX: &str = "Ak_Play_Mon_BMong_Ground_Pound";
+const BULLYMONG_VOX_PAIN_SFX: &str = "Ak_Play_Mon_BMong_Vox_Pain";
+const BULLYMONG_VOX_DEATH_SFX: &str = "Ak_Play_Mon_BMong_Vox_Death";
 /// Duration (seconds) for the 3D pistol cabinet doors to swing open after looting (`UNVERIFIED`).
 const PISTOL_CABINET_DOOR_OPEN_DURATION_SEC: f32 = 0.55;
+/// Maximum number of cooked Frostbite Crevasse Bullymong dens retained in [`CookedChapter1Anchors`].
+pub const MAX_CHAPTER1_BULLYMONG_DENS: usize = 6;
 /// Sight/aggro trigger distance (uu) for one-shot boss intro cards (`UNVERIFIED`).
 const BOSS_INTRO_TRIGGER_RANGE_UU: f32 = 1_200.0;
 /// Distance (uu) within which hostile story actors orient and engage the player (`UNVERIFIED`).
@@ -466,17 +477,39 @@ pub struct CookedChapter1Anchors {
     /// Placed `PopulationOpportunityDen` or `WillowAIPawn` whose references match `KnuckleDragger`
     /// (`PopDef_PrimalBeastKnuckleDragger`).
     pub knuckle_dragger: Option<[f32; 3]>,
+    /// Placed Frostbite Crevasse `PopulationOpportunityDen` coordinates whose `PopulationDef`
+    /// matches `PopDef_PrimalBeast*` (excluding Knuckle Dragger's den), sorted deterministically.
+    pub bullymong_dens: [[f32; 3]; MAX_CHAPTER1_BULLYMONG_DENS],
+    /// Number of valid populated entries in [`Self::bullymong_dens`] (`0..=MAX_CHAPTER1_BULLYMONG_DENS`).
+    pub bullymong_den_count: u8,
 }
 
 impl CookedChapter1Anchors {
     /// Returns a copy with any non-finite coordinate cleared to `None`.
     pub fn sanitized(self) -> Self {
+        let mut dens = [[0.0_f32; 3]; MAX_CHAPTER1_BULLYMONG_DENS];
+        let mut count = 0usize;
+        let limit = usize::from(self.bullymong_den_count).min(MAX_CHAPTER1_BULLYMONG_DENS);
+        for &pos in &self.bullymong_dens[..limit] {
+            if is_finite_vec3(pos) {
+                dens[count] = pos;
+                count += 1;
+            }
+        }
         Self {
             claptrap_hub: self.claptrap_hub.filter(|p| is_finite_vec3(*p)),
             pistol_cabinet: self.pistol_cabinet.filter(|p| is_finite_vec3(*p)),
             power_switch: self.power_switch.filter(|p| is_finite_vec3(*p)),
             knuckle_dragger: self.knuckle_dragger.filter(|p| is_finite_vec3(*p)),
+            bullymong_dens: dens,
+            bullymong_den_count: count as u8,
         }
+    }
+
+    /// Returns the valid slice of discovered Frostbite Crevasse Bullymong den coordinates.
+    pub fn bullymong_dens_slice(&self) -> &[[f32; 3]] {
+        let count = usize::from(self.bullymong_den_count).min(MAX_CHAPTER1_BULLYMONG_DENS);
+        &self.bullymong_dens[..count]
     }
 
     /// Returns `true` when at least one finite Chapter 1 anchor coordinate is populated.
@@ -485,6 +518,7 @@ impl CookedChapter1Anchors {
             || self.pistol_cabinet.is_some()
             || self.power_switch.is_some()
             || self.knuckle_dragger.is_some()
+            || self.bullymong_den_count > 0
     }
 }
 
@@ -494,6 +528,7 @@ struct Chapter1AnchorCandidates {
     pistol_cabinet: Vec<(String, [f32; 3])>,
     power_switch: Vec<(String, [f32; 3])>,
     knuckle_dragger: Vec<(String, [f32; 3])>,
+    bullymong_dens: Vec<(String, [f32; 3])>,
 }
 
 impl Chapter1AnchorCandidates {
@@ -502,11 +537,25 @@ impl Chapter1AnchorCandidates {
             list.sort_by(|a, b| a.0.cmp(&b.0));
             list.first().map(|(_, pos)| *pos)
         };
+        self.bullymong_dens.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut dens = [[0.0_f32; 3]; MAX_CHAPTER1_BULLYMONG_DENS];
+        let mut den_count = 0usize;
+        for (_, pos) in &self.bullymong_dens {
+            if den_count >= MAX_CHAPTER1_BULLYMONG_DENS {
+                break;
+            }
+            if is_finite_vec3(*pos) {
+                dens[den_count] = *pos;
+                den_count += 1;
+            }
+        }
         CookedChapter1Anchors {
             claptrap_hub: pick(&mut self.claptrap_hub),
             pistol_cabinet: pick(&mut self.pistol_cabinet),
             power_switch: pick(&mut self.power_switch),
             knuckle_dragger: pick(&mut self.knuckle_dragger),
+            bullymong_dens: dens,
+            bullymong_den_count: den_count as u8,
         }
         .sanitized()
     }
@@ -737,6 +786,10 @@ fn scan_package_for_chapter1_anchors(pkg: &Package, out: &mut Chapter1AnchorCand
                 || matches_any("knuckle_dragger"))
         {
             out.knuckle_dragger.push((sort_key, location));
+        } else if is_pop_den
+            && (matches_any("popdef_primalbeast") || matches_any("monglet"))
+        {
+            out.bullymong_dens.push((sort_key, location));
         }
     }
 }
@@ -1704,6 +1757,40 @@ impl EarlyCampaignController {
             }
         }
 
+        // Populate Frostbite Crevasse Bullymong Monglets at cooked `PopDef_PrimalBeast*` dens
+        // distinct from Knuckle Dragger's den (activated with `knuckle_dragger_wave` once the
+        // power breaker opens the gate; **UNVERIFIED** host wave sizing).
+        let kd_done = self.save.is_boss_defeated(BOSS_ID_KNUCKLE_DRAGGER)
+            || self.save.has_story_flag(FLAG_KNUCKLE_DRAGGER_DEFEATED);
+        let gate_flipped = self.save.has_story_flag(FLAG_GLACIAL_GATE_UNLOCKED);
+        let face_player_yaw = self.spawn_yaw_rad + std::f32::consts::PI;
+        let mut crevasse_spawned = 0usize;
+        for &den_pos in sanitized.bullymong_dens_slice() {
+            if crevasse_spawned >= 4 {
+                break;
+            }
+            if let Some(kd_pos) = sanitized.knuckle_dragger
+                && dist_sq_f64(den_pos, kd_pos).is_some_and(|d2| d2 < 350.0 * 350.0)
+            {
+                continue;
+            }
+            let actor_id = format!("glacial_crevasse_monglet_{crevasse_spawned}");
+            if !self.actors.iter().any(|a| a.id == actor_id) {
+                self.actors.push(ManagedStoryActor::hostile(
+                    &actor_id,
+                    StoryActorArchetype::BullymongMonglet,
+                    den_pos,
+                    face_player_yaw,
+                    ActorVitals { level: 1, max_health: 55.0, max_shield: 0.0 },
+                    None,
+                    Some("knuckle_dragger_wave"),
+                    gate_flipped && !kd_done,
+                    !kd_done,
+                ));
+            }
+            crevasse_spawned += 1;
+        }
+
         let followed = self.has_completed_objective(MISSION_MY_FIRST_GUN, "follow_claptrap");
         let got_gun = self.save.has_story_flag(FLAG_GOT_FIRST_GUN)
             || self.save.has_story_flag(FLAG_FIRST_GUN_LOOTED);
@@ -2563,6 +2650,7 @@ impl EarlyCampaignController {
         // 2. Damage visible alive hostile story actors (enemies and bosses).
         let mut newly_defeated_encounters: Vec<(&'static str, [f32; 3])> = Vec::new();
         let mut newly_defeated_boss_keys: Vec<(&'static str, [f32; 3])> = Vec::new();
+        let mut combat_sfx: Vec<StoryWorldSfxEvent> = Vec::new();
 
         for actor in &mut self.actors {
             if !actor.visible || !actor.hostile || !actor.alive {
@@ -2594,12 +2682,26 @@ impl EarlyCampaignController {
 
             outcome.hit_actor_ids.push(actor.id.clone());
             outcome.total_damage_dealt += dealt;
+            let is_bullymong = matches!(
+                actor.archetype,
+                StoryActorArchetype::BossKnuckleDragger
+                    | StoryActorArchetype::BullymongMonglet
+                    | StoryActorArchetype::BullymongAdult
+            );
 
             if actor.health <= 0.0 {
                 actor.alive = false;
                 actor.anim_role = StoryAnimRole::Death;
                 actor.anim_time_sec = 0.0;
                 outcome.defeated_actor_ids.push(actor.id.clone());
+                if is_bullymong {
+                    combat_sfx.push(StoryWorldSfxEvent {
+                        event_name: BULLYMONG_VOX_DEATH_SFX,
+                        position_uu: actor.feet_pos_uu,
+                        gain: 0.85,
+                        max_distance_uu: 2_200.0,
+                    });
+                }
                 let kill_xp = if actor.is_boss {
                     200u32.saturating_add(actor.level.saturating_mul(65))
                 } else {
@@ -2612,8 +2714,16 @@ impl EarlyCampaignController {
                 if let Some(boss_key) = actor.boss_key {
                     newly_defeated_boss_keys.push((boss_key, actor.feet_pos_uu));
                 }
+            } else if is_bullymong && dealt > 0.0 {
+                combat_sfx.push(StoryWorldSfxEvent {
+                    event_name: BULLYMONG_VOX_PAIN_SFX,
+                    position_uu: actor.feet_pos_uu,
+                    gain: 0.72,
+                    max_distance_uu: 1_800.0,
+                });
             }
         }
+        self.pending_world_sfx.extend(combat_sfx);
 
         // 3. Process wave & boss defeats cleanly after releasing the mutable actor borrow.
         for (boss_key, pos) in newly_defeated_boss_keys {
@@ -3235,6 +3345,12 @@ impl EarlyCampaignController {
                     gain: 0.90,
                     max_distance_uu: 8_000.0,
                 });
+                self.pending_world_sfx.push(StoryWorldSfxEvent {
+                    event_name: BULLYMONG_VOX_ROAR_SFX,
+                    position_uu: kd_pos,
+                    gain: 0.88,
+                    max_distance_uu: 4_000.0,
+                });
                 self.queue_dialog_with_event(
                     "Claptrap",
                     "Echo-Claptrap",
@@ -3277,6 +3393,7 @@ impl EarlyCampaignController {
             && !self.claptrap_greeted_player
             && !self.has_completed_objective(MISSION_MY_FIRST_GUN, "follow_claptrap");
         let mut emit_rummage_pos: Option<[f32; 3]> = None;
+        let mut attack_sfx: Vec<StoryWorldSfxEvent> = Vec::new();
 
         for actor in &mut self.actors {
             if !actor.visible {
@@ -3364,6 +3481,26 @@ impl EarlyCampaignController {
                                 damage: dmg,
                                 kind: attack_kind,
                             });
+                            match actor.archetype {
+                                StoryActorArchetype::BossKnuckleDragger => {
+                                    attack_sfx.push(StoryWorldSfxEvent {
+                                        event_name: BULLYMONG_GROUND_POUND_SFX,
+                                        position_uu: actor.feet_pos_uu,
+                                        gain: 0.86,
+                                        max_distance_uu: 2_600.0,
+                                    });
+                                }
+                                StoryActorArchetype::BullymongMonglet
+                                | StoryActorArchetype::BullymongAdult => {
+                                    attack_sfx.push(StoryWorldSfxEvent {
+                                        event_name: BULLYMONG_VOX_MELEE_SFX,
+                                        position_uu: actor.feet_pos_uu,
+                                        gain: 0.78,
+                                        max_distance_uu: 1_800.0,
+                                    });
+                                }
+                                _ => {}
+                            }
                         }
                     } else if chased {
                         actor.anim_role = StoryAnimRole::Move;
@@ -3436,6 +3573,7 @@ impl EarlyCampaignController {
             }
         }
 
+        self.pending_world_sfx.extend(attack_sfx);
         if let Some(pos) = emit_rummage_pos
             && dt > 0.0
         {
@@ -3483,11 +3621,11 @@ impl EarlyCampaignController {
         }
         self.ensure_pistol_cabinet_spawned();
         let title = self.ch1_mission_title();
-        let detail = self.ch1_objective_label("loot_pistol", "Loot starter pistol from cabinet");
+        let completed_obj = self.ch1_objective_label("follow_claptrap", "Follow Claptrap");
         self.trigger_mission_fanfare(
             MissionFanfareKind::ObjectiveComplete,
             &title,
-            Some(&detail),
+            Some(&completed_obj),
         );
         self.queue_dialog_with_event(
             "Claptrap",
@@ -3615,15 +3753,20 @@ impl EarlyCampaignController {
                     if first_gun_pickup {
                         self.trigger_hud_bootup(HudBootupModule::Weapon);
                     }
-                    let title = self.ch1_mission_title();
-                    let detail = self.ch1_objective_label(
-                        "flip_power_switch",
-                        "Flip the power breaker switch",
+                    let completed_title = self
+                        .text_catalog
+                        .missions
+                        .mission_name("M_Ep1_Champion")
+                        .map(|s| s.to_ascii_uppercase())
+                        .unwrap_or_else(|| "MY FIRST GUN".to_string());
+                    let completed_obj = self.ch1_objective_label(
+                        "loot_pistol",
+                        "Loot pistol from cabinet",
                     );
                     self.trigger_mission_fanfare(
                         MissionFanfareKind::ObjectiveComplete,
-                        &title,
-                        Some(&detail),
+                        &completed_title,
+                        Some(&completed_obj),
                     );
                     self.queue_dialog_with_event(
                         "Claptrap",
@@ -3750,15 +3893,33 @@ impl EarlyCampaignController {
                             unlocked_door_tags.push(DOOR_TAG_GLACIAL_GATE.to_string());
                         }
                         self.activate_encounter_actors("knuckle_dragger_wave");
+                        if let Some(sw_pos) = self
+                            .interactables
+                            .get_by_id(INTERACTABLE_CLAPTRAP_POWER_SWITCH)
+                            .map(|it| it.position_uu)
+                        {
+                            self.pending_world_sfx.push(StoryWorldSfxEvent {
+                                event_name: POWER_SWITCH_CONFIRM_SFX,
+                                position_uu: sw_pos,
+                                gain: 0.85,
+                                max_distance_uu: 1_500.0,
+                            });
+                            self.pending_world_sfx.push(StoryWorldSfxEvent {
+                                event_name: METAL_GATE_OPEN_SFX,
+                                position_uu: sw_pos,
+                                gain: 0.88,
+                                max_distance_uu: 3_000.0,
+                            });
+                        }
                         let title = self.ch1_mission_title();
-                        let detail = self.ch1_objective_label(
-                            "defeat_knuckle_dragger",
-                            "Defeat Knuckle Dragger",
+                        let completed_obj = self.ch1_objective_label(
+                            "flip_power_switch",
+                            "Flip power breaker switch",
                         );
                         self.trigger_mission_fanfare(
                             MissionFanfareKind::ObjectiveComplete,
                             &title,
-                            Some(&detail),
+                            Some(&completed_obj),
                         );
                         self.queue_dialog_with_event(
                             "Claptrap",
@@ -3959,7 +4120,7 @@ impl EarlyCampaignController {
                 self.trigger_mission_fanfare(
                     MissionFanfareKind::ObjectiveComplete,
                     "BEST MINION EVER",
-                    Some("Defeat Boom & Bewm"),
+                    Some("Destroy electric fence fuse box"),
                 );
             }
             self.activate_encounter_actors("boom_bewm_wave");
@@ -4003,12 +4164,12 @@ impl EarlyCampaignController {
                 self.complete_single_objective(MISSION_MY_FIRST_GUN, "defeat_knuckle_dragger");
                 self.ensure_claptrap_eye_spawned(pos);
                 let title = self.ch1_mission_title();
-                let detail =
-                    self.ch1_objective_label("recover_claptrap_eye", "Recover Claptrap's Eye");
+                let completed_obj =
+                    self.ch1_objective_label("defeat_knuckle_dragger", "Defeat Knuckle Dragger");
                 self.trigger_mission_fanfare(
                     MissionFanfareKind::ObjectiveComplete,
                     &title,
-                    Some(&detail),
+                    Some(&completed_obj),
                 );
                 self.queue_dialog_and_echo(
                     "Claptrap",
@@ -4047,7 +4208,7 @@ impl EarlyCampaignController {
                 self.trigger_mission_fanfare(
                     MissionFanfareKind::ObjectiveComplete,
                     "BEST MINION EVER",
-                    Some("Defeat Captain Flynt"),
+                    Some("Defeat Boom & Bewm"),
                 );
                 self.pending_kismet_signals
                     .push(StoryKismetSignal::EnemyDefeated {
@@ -4157,7 +4318,7 @@ impl EarlyCampaignController {
             self.trigger_mission_fanfare(
                 MissionFanfareKind::ObjectiveComplete,
                 "THE ROAD TO SANCTUARY",
-                Some("Recover the Power Core from bandits"),
+                Some("Activate Catch-A-Ride station"),
             );
             self.pending_kismet_signals
                 .push(StoryKismetSignal::MissionObjectiveCompleted {
@@ -6600,6 +6761,7 @@ mod tests {
             pistol_cabinet: Some(syn_cab),
             power_switch: Some(syn_sw),
             knuckle_dragger: Some(syn_kd),
+            ..CookedChapter1Anchors::default()
         };
         let mut anchored = EarlyCampaignController::for_map(
             "Glacial_P",
@@ -6678,6 +6840,7 @@ mod tests {
             pistol_cabinet: Some(syn_cab),
             power_switch: None,
             knuckle_dragger: Some([f32::INFINITY, 1.0, 2.0]),
+            ..CookedChapter1Anchors::default()
         });
         assert_eq!(
             partial
@@ -7807,6 +7970,44 @@ mod tests {
                 .any(|s| s.event_name == KNUCKLE_DRAGGER_TITLECARD_SFX),
             "Knuckle Dragger boss intro should emit titlecard SFX"
         );
+        assert!(
+            f_kd.world_sfx_events
+                .iter()
+                .any(|s| s.event_name == BULLYMONG_VOX_ROAR_SFX),
+            "Knuckle Dragger boss intro should emit Bullymong roar SFX"
+        );
+        // Verify ObjectiveComplete fanfare checks off the JUST-COMPLETED objective (`OpenLocker`),
+        // not the next incomplete objective.
+        assert_eq!(
+            f_mid
+                .mission_fanfare
+                .as_ref()
+                .and_then(|f| f.detail_text.as_deref()),
+            Some("Synthetic Open Locker"),
+            "ObjectiveComplete fanfare should show the completed objective, not the next one"
+        );
+        // Verify smash prompt maps to HUD.swf's native `"smash"` icon (frame 3).
+        assert_eq!(
+            crate::hud_movie::UsePromptState::infer_from_prompt("[E] SMASH BULLYMONG PILE").frame,
+            "smash"
+        );
+        // Verify smashable Bullymong pile sphere hit detection and per-container Wwise event lookup.
+        let reg = crate::interact::LootContainerRegistry::from_placements([
+            crate::interact::LootContainerPlacement {
+                object_path: "Synth_BullymongPile".to_string(),
+                kind: crate::interact::LootContainerKind::TrashPile,
+                pos: [100.0, 200.0, 0.0],
+                yaw_rad: 0.0,
+            },
+        ]);
+        assert_eq!(
+            reg.nearest_closed_smashable_in_sphere([120.0, 210.0, 10.0], 80.0),
+            Some(1)
+        );
+        assert_eq!(
+            crate::interact::LootContainerMeshHint::BullymongPile.open_wwise_event(),
+            "Ak_Play_Obj_BullyMong_Pile_Open"
+        );
         assert_eq!(
             f_kd.mission_tracker
                 .as_ref()
@@ -7900,6 +8101,11 @@ mod tests {
         let cab_anchor = anchors.pistol_cabinet.expect("Ep1_WeaponLocker anchor");
         let sw_anchor = anchors.power_switch.expect("GenericButton anchor");
         let kd_anchor = anchors.knuckle_dragger.expect("KnuckleDragger anchor");
+        assert!(
+            anchors.bullymong_dens_slice().len() >= 3,
+            "expected >= 3 cooked Frostbite Crevasse Bullymong dens, got {}",
+            anchors.bullymong_dens_slice().len()
+        );
 
         let mut spawn_log = String::new();
         let mover = crate::movement::sanctuary::spawn(
