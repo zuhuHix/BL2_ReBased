@@ -785,29 +785,30 @@ impl Hud3dWarp {
     /// exact homography math from `docs/verification/HUD_PARITY.md`, `docs/verification/HUD_MINIMAP.md`,
     /// & `tools/hud_overlay/hud_warp.js`):
     /// - Bottom-left cluster (Health / Shield / Action Skill): `+25.0 deg`, origin `x = 120.0`,
-    ///   stage rect `[0.0, 555.0, 440.0, 720.0]`.
+    ///   stage rect `[0.0, 572.0, 440.0, 720.0]`.
     /// - Bottom-right cluster (Ammo / Grenades): `-25.0 deg`, origin `x = 1160.0`,
-    ///   stage rect `[840.0, 555.0, 1280.0, 720.0]`.
+    ///   stage rect `[840.0, 572.0, 1280.0, 720.0]`.
     /// - Top-right minimap (`minimapEcho`): `-20.0 deg`, origin `x = 1160.0`,
     ///   stage rect `[1020.0, 0.0, 1280.0, 225.0]`.
     /// - Top-right mission tracker (`MissionNotifications`): `-25.0 deg`, origin `x = 1160.0`,
     ///   stage rect `[920.0, 225.0, 1280.0, 460.0]`.
     ///
-    /// Bottom clusters start at `y0 = 555.0` (raised from `470.0`) so `p1.init` (`BOOT SEQUENCE
-    /// INITIATED` / `WEAPON DISPLAY MODULE`, sitting across `y ~ 445..545`) composites 100% flat
-    /// and un-sheared alongside the center crosshair, XP bar, top-center enemy target bar
-    /// (`p1.ring`), and boss bar (`p1.bossModule`).
+    /// Bottom clusters start at `y0 = 572.0` (raised from `555.0`; **UNVERIFIED**) so both the
+    /// wide BL2 subtitle band (`y = 466..566, x = 270..1010`) and `p1.init` (`BOOT SEQUENCE
+    /// INITIATED` / `WEAPON DISPLAY MODULE`, `y ~ 445..545`) composite 100% flat and un-sheared
+    /// alongside the center crosshair, XP bar, top-center enemy target bar (`p1.ring`), and boss
+    /// bar (`p1.bossModule`).
     pub fn default_bl2_gameplay() -> Self {
         Self::from_regions(&[
             HudWarpRegion {
                 angle_deg: 25.0,
                 origin_x_stage: 120.0,
-                stage_rect: [0.0, 555.0, 440.0, 720.0],
+                stage_rect: [0.0, 572.0, 440.0, 720.0],
             },
             HudWarpRegion {
                 angle_deg: -25.0,
                 origin_x_stage: 1160.0,
-                stage_rect: [840.0, 555.0, 1280.0, 720.0],
+                stage_rect: [840.0, 572.0, 1280.0, 720.0],
             },
             HudWarpRegion {
                 angle_deg: -20.0,
@@ -5431,10 +5432,10 @@ mod stage_layout_tests {
         let mission = &warp.regions()[3];
         assert_eq!(left.region.angle_deg, 25.0);
         assert_eq!(left.region.origin_x_stage, 120.0);
-        assert_eq!(left.region.stage_rect, [0.0, 555.0, 440.0, 720.0]);
+        assert_eq!(left.region.stage_rect, [0.0, 572.0, 440.0, 720.0]);
         assert_eq!(right.region.angle_deg, -25.0);
         assert_eq!(right.region.origin_x_stage, 1160.0);
-        assert_eq!(right.region.stage_rect, [840.0, 555.0, 1280.0, 720.0]);
+        assert_eq!(right.region.stage_rect, [840.0, 572.0, 1280.0, 720.0]);
         assert_eq!(minimap.region.angle_deg, -20.0);
         assert_eq!(minimap.region.origin_x_stage, 1160.0);
         assert_eq!(minimap.region.stage_rect, [1020.0, 0.0, 1280.0, 225.0]);
@@ -5442,20 +5443,25 @@ mod stage_layout_tests {
         assert_eq!(mission.region.origin_x_stage, 1160.0);
         assert_eq!(mission.region.stage_rect, [920.0, 225.0, 1280.0, 460.0]);
 
-        // Center HUD landmarks (crosshair, XP bar, top-center enemy target bar, boss bar) AND the
-        // `p1.init` bootup center band (`y = 445..545`) must stay outside all warped source rects
-        // so they composite 100% unturned, un-sheared, and pixel-exact.
-        let unturned_stage_pts: [(f64, f64); 10] = [
-            (640.0, 360.0), // crosshair
-            (640.0, 690.0), // XP bar
-            (640.0, 90.0),  // top-center target bar (p1.ring)
-            (640.0, 140.0), // boss bar (p1.bossModule)
-            (360.0, 445.0), // p1.init left edge top
-            (360.0, 500.0), // p1.init left edge mid (previously sheared by left cluster y0=470)
-            (360.0, 545.0), // p1.init left edge bottom
-            (640.0, 495.0), // p1.init center
-            (880.0, 500.0), // p1.init right edge mid (previously sheared by right cluster y0=470)
-            (880.0, 545.0), // p1.init right edge bottom
+        // Center HUD landmarks (crosshair, XP bar, top-center enemy target bar, boss bar), the
+        // `p1.init` bootup center band (`y = 445..545`), AND the wide subtitle band
+        // (`x = 270..1010, y = 466..566`) must stay outside all warped source rects so they
+        // composite 100% unturned, un-sheared, and pixel-exact.
+        let unturned_stage_pts: [(f64, f64); 14] = [
+            (640.0, 360.0),  // crosshair
+            (640.0, 690.0),  // XP bar
+            (640.0, 90.0),   // top-center target bar (p1.ring)
+            (640.0, 140.0),  // boss bar (p1.bossModule)
+            (360.0, 445.0),  // p1.init left edge top
+            (360.0, 500.0),  // p1.init left edge mid
+            (360.0, 545.0),  // p1.init left edge bottom
+            (640.0, 495.0),  // p1.init center
+            (880.0, 500.0),  // p1.init right edge mid
+            (880.0, 545.0),  // p1.init right edge bottom
+            (270.0, 466.0),  // wide subtitle top-left
+            (270.0, 566.0),  // wide subtitle bottom-left
+            (1010.0, 466.0), // wide subtitle top-right
+            (1010.0, 566.0), // wide subtitle bottom-right
         ];
         for (sx, sy) in unturned_stage_pts {
             let u = sx / 1280.0;
@@ -5693,8 +5699,8 @@ mod stage_layout_tests {
 
         // Build synthetic HUD texture (painted differently in center, left cluster, right cluster):
         // - Center crosshair band: bright green [0, 255, 0, 255]
-        // - Left cluster rect [0, 555, 440, 720]: solid red [255, 0, 0, 255]
-        // - Right cluster rect [840, 555, 1280, 720]: solid cyan [0, 255, 255, 255]
+        // - Left cluster rect [0, 572, 440, 720]: solid red [255, 0, 0, 255]
+        // - Right cluster rect [840, 572, 1280, 720]: solid cyan [0, 255, 255, 255]
         let make_hud_tex = |src_w: u32, src_h: u32| {
             let tex = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("synthetic hud warp source"),
@@ -5716,9 +5722,9 @@ mod stage_layout_tests {
                 for x in 0..src_w {
                     let sx = ((x as f32) + 0.5) / (src_w as f32) * HUD_WARP_STAGE_WIDTH;
                     let idx = ((y * src_w + x) * 4) as usize;
-                    let rgba = if sx < 440.0 && sy >= 555.0 {
+                    let rgba = if sx < 440.0 && sy >= 572.0 {
                         [255, 0, 0, 255]
-                    } else if sx >= 840.0 && sy >= 555.0 {
+                    } else if sx >= 840.0 && sy >= 572.0 {
                         [0, 255, 255, 255]
                     } else if (sx - 640.0).abs() < 60.0 && (sy - 360.0).abs() < 60.0 {
                         [0, 255, 0, 255]

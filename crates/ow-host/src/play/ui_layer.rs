@@ -1529,11 +1529,11 @@ impl WindowedUiLayer {
     }
 
     /// Gameplay BL2 HUD 3D perspective warp used by [`WindowedUiLayer`]:
-    /// - Bottom-left (`p1.health` / `p1.shield` / `p1.character`, `+25 deg`, `y >= 555.0`): kept cleanly
-    ///   below `p1.init` (`BOOT SEQUENCE INITIATED` / `WEAPON DISPLAY MODULE`, `y ~= 445..545`) so the
-    ///   digistruct boot sequence never shears in half.
-    /// - Bottom-right (`p1.bullets` / `p1.grenades`, `-25 deg`, `y >= 555.0`): kept cleanly below
-    ///   `p1.tools` / `p1.toolsSecondary` interaction prompts (`y ~= 420..515`) and `p1.init`.
+    /// - Bottom-left (`p1.health` / `p1.shield` / `p1.character`, `+25 deg`, `y >= 572.0`): kept cleanly
+    ///   below both the wide subtitle band (`y = 466..566, x = 270..1010`) and `p1.init` (`BOOT SEQUENCE
+    ///   INITIATED` / `WEAPON DISPLAY MODULE`, `y ~= 445..545`) so neither shears.
+    /// - Bottom-right (`p1.bullets` / `p1.grenades`, `-25 deg`, `y >= 572.0`): kept cleanly below
+    ///   `p1.tools` / `p1.toolsSecondary` interaction prompts (`y ~= 420..515`), `p1.init`, and wide subtitles.
     /// - Top-right `minimapEcho` (`[1020.0, 0.0, 1280.0, 225.0]`, `-20 deg`).
     /// - Mid-right `MissionNotifications` (`[920.0, 225.0, 1280.0, 460.0]`, `-25 deg`).
     /// (**UNVERIFIED** against Scaleform's internal 3D matrices.)
@@ -1542,12 +1542,12 @@ impl WindowedUiLayer {
             HudWarpRegion {
                 angle_deg: 25.0,
                 origin_x_stage: 120.0,
-                stage_rect: [0.0, 555.0, 440.0, 720.0],
+                stage_rect: [0.0, 572.0, 440.0, 720.0],
             },
             HudWarpRegion {
                 angle_deg: -25.0,
                 origin_x_stage: 1160.0,
-                stage_rect: [860.0, 555.0, 1280.0, 720.0],
+                stage_rect: [860.0, 572.0, 1280.0, 720.0],
             },
             HudWarpRegion {
                 angle_deg: -20.0,
@@ -7165,16 +7165,17 @@ mod tests {
         assert!(warp.is_active());
         assert_eq!(warp.regions().len(), 4);
 
-        // Verify bottom-left and bottom-right y0 == 555.0 so p1.init (y ~= 445..545) never shears.
+        // Verify bottom-left and bottom-right y0 == 572.0 so both the wide subtitle band
+        // (x = 270..1010, y = 466..566) and p1.init (y ~= 445..545) never shear.
         let bl = &warp.regions()[0].region;
         let br = &warp.regions()[1].region;
         let minimap = &warp.regions()[2].region;
         let missions = &warp.regions()[3].region;
 
         assert_eq!(bl.angle_deg, 25.0);
-        assert_eq!(bl.stage_rect, [0.0, 555.0, 440.0, 720.0]);
+        assert_eq!(bl.stage_rect, [0.0, 572.0, 440.0, 720.0]);
         assert_eq!(br.angle_deg, -25.0);
-        assert_eq!(br.stage_rect, [860.0, 555.0, 1280.0, 720.0]);
+        assert_eq!(br.stage_rect, [860.0, 572.0, 1280.0, 720.0]);
         assert_eq!(minimap.angle_deg, -20.0);
         assert_eq!(minimap.stage_rect, [1020.0, 0.0, 1280.0, 225.0]);
         assert_eq!(missions.angle_deg, -25.0);
@@ -7186,8 +7187,9 @@ mod tests {
             warp.regions().iter().any(|r| r.contains_src_uv(u, v))
         };
 
-        // Sweep across p1.init's vertical band y = 445..=545 on the left/center columns (x <= 910)
-        // and across the full 1280 width on y = 465..=550: zero warp overlap anywhere.
+        // Sweep across p1.init's vertical band y = 445..=545 on the left/center columns (x <= 910),
+        // the wide subtitle band (x = 270..=1010, y = 466..=566), and the full 1280 width on
+        // y = 465..=566: zero warp overlap anywhere.
         for y in (445..=545).step_by(10) {
             for x in [40.0, 160.0, 320.0, 440.0, 640.0, 880.0] {
                 assert!(
@@ -7196,11 +7198,19 @@ mod tests {
                 );
             }
         }
-        for y in (465..=550).step_by(15) {
+        for y in [466.0, 500.0, 537.0, 561.0, 566.0] {
+            for x in [270.0, 350.0, 440.0, 640.0, 860.0, 1010.0] {
+                assert!(
+                    !in_any_warp(x, y),
+                    "wide subtitle point ({x}, {y}) must never overlap any Hud3dWarp region"
+                );
+            }
+        }
+        for y in (465..=566).step_by(15) {
             for x in [120.0, 640.0, 1000.0, 1240.0] {
                 assert!(
                     !in_any_warp(x, f64::from(y)),
-                    "prompt/init safe gap ({x}, {y}) must stay unturned"
+                    "prompt/subtitle/init safe gap ({x}, {y}) must stay unturned"
                 );
             }
         }

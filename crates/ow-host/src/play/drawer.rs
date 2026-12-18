@@ -2065,8 +2065,9 @@ impl PlayDrawer {
             {
                 if bl2_hud_ready {
                     // Rendered natively in `$WillowBody` inside `HUD.swf`; reserve its top band
-                    // (`SUB_BOTTOM_Y - SUB_H = 546.0` on 720p) so `+XP` / level-up banners lift cleanly.
-                    subtitle_top_y = Some(size.1 as f32 * (546.0 / 720.0));
+                    // (`SUB_BOTTOM_Y - SUB_H = 566.0 - 100.0 = 466.0` on 720p; **UNVERIFIED**) so
+                    // `+XP` / level-up banners lift cleanly above wide subtitles.
+                    subtitle_top_y = Some(size.1 as f32 * (466.0 / 720.0));
                 } else {
                     let sub_rects = crate::overlay::rects_dialog_subtitle(size.0, size.1, sub);
                     if let Some(bg) = sub_rects.first() {
@@ -2099,11 +2100,16 @@ impl PlayDrawer {
                 wd3.push_directional_damage(size, &self.directional_damage);
             }
             if !boss_card_active && (!self.xp_popups.is_empty() || self.level_up_banner.is_some()) {
+                let xp_above_y = xp_banner_clearance_top_y(
+                    size.1,
+                    subtitle_top_y,
+                    self.hud_bootup.is_some_and(|b| b.active),
+                );
                 wd3.push_xp_and_level_up_above(
                     size,
                     &self.xp_popups,
                     self.level_up_banner.as_ref(),
-                    subtitle_top_y,
+                    xp_above_y,
                 );
             }
             if !bl2_hud_ready
@@ -4190,7 +4196,7 @@ impl Drawer for PlayDrawer {
                     && let Some(ref sub) = self.dialog_subtitle
                 {
                     if bl2_hud_ready {
-                        subtitle_top_y = Some(size.1 as f32 * (546.0 / 720.0));
+                        subtitle_top_y = Some(size.1 as f32 * (466.0 / 720.0));
                     } else {
                         let sub_rects = crate::overlay::rects_dialog_subtitle(size.0, size.1, sub);
                         if let Some(bg) = sub_rects.first() {
@@ -4234,11 +4240,16 @@ impl Drawer for PlayDrawer {
                     if !boss_card_active
                         && (!self.xp_popups.is_empty() || self.level_up_banner.is_some())
                     {
+                        let xp_above_y = xp_banner_clearance_top_y(
+                            size.1,
+                            subtitle_top_y,
+                            self.hud_bootup.is_some_and(|b| b.active),
+                        );
                         wd3.push_xp_and_level_up_above(
                             size,
                             &self.xp_popups,
                             self.level_up_banner.as_ref(),
-                            subtitle_top_y,
+                            xp_above_y,
                         );
                     }
                     if !bl2_hud_ready
@@ -4863,6 +4874,42 @@ mod tests {
             after_many[0] > after_step1[0] && after_many.iter().all(|c| c.is_finite()),
             "expected sun red channel to warm across synthetic Day/Night advance: {after_step1:?} -> {after_many:?}"
         );
+    }
+
+    #[test]
+    fn xp_banner_clearance_lifts_above_active_bootup_banner_and_wide_subtitles() {
+        // Inactive bootup forwards subtitle clearance unchanged.
+        assert_eq!(xp_banner_clearance_top_y(720, None, false), None);
+        assert_eq!(xp_banner_clearance_top_y(720, Some(466.0), false), Some(466.0));
+
+        // Active bootup (`BOOT SEQUENCE INITIATED` / `WEAPON DISPLAY MODULE`, `y ~= 445..545`)
+        // always lifts `+XP` popups above `432 / 720` even when subtitles are absent or lower.
+        let y_no_sub = xp_banner_clearance_top_y(720, None, true).expect("bootup clearance");
+        assert!((y_no_sub - 432.0).abs() < 1e-3, "got {y_no_sub}");
+        let y_with_sub = xp_banner_clearance_top_y(720, Some(466.0), true).expect("bootup clearance");
+        assert!((y_with_sub - 432.0).abs() < 1e-3, "got {y_with_sub}");
+        // If a subtitle sits even higher than `432 / 720`, keep the higher (smaller Y) bound.
+        assert_eq!(xp_banner_clearance_top_y(720, Some(400.0), true), Some(400.0));
+        // Scales proportionally at 1080p.
+        let y_1080 = xp_banner_clearance_top_y(1080, Some(699.0), true).expect("1080p clearance");
+        assert!((y_1080 - 648.0).abs() < 1e-3, "got {y_1080}");
+    }
+}
+
+/// Computes the vertical ceiling (`y` in pixels) above which `+XP` popups and level-up banners
+/// should float so they never overlap either wide subtitles (`466 / 720`) or an active `p1.init`
+/// ECHO bootup banner (`BOOT SEQUENCE INITIATED` / `WEAPON DISPLAY MODULE`, `y ~= 445..545`,
+/// ceiling `432 / 720`; **UNVERIFIED** fitted host clearance).
+fn xp_banner_clearance_top_y(
+    viewport_h: u32,
+    subtitle_top_y: Option<f32>,
+    hud_bootup_active: bool,
+) -> Option<f32> {
+    if hud_bootup_active {
+        let bootup_top_y = viewport_h as f32 * (432.0 / 720.0);
+        Some(subtitle_top_y.map_or(bootup_top_y, |y| y.min(bootup_top_y)))
+    } else {
+        subtitle_top_y
     }
 }
 

@@ -5143,27 +5143,28 @@ impl BossIntroCardSpec {
     }
 }
 
-/// Built-in early-game boss intro card specs with own-words stand-in taglines
-/// (lane STORY-D2; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-ins —
-/// taglines are own-words placeholders, not copied from localized game scripts).
+/// Built-in early-game boss intro card specs (lane STORY-D2; AI-assisted (Antigravity / Gemini 4 Neon);
+/// **UNVERIFIED** host stand-ins). Taglines default to empty (`""`) so no invented host tagline renders;
+/// `BossIntroCardSpec::tagline` remains available once localized flavor text or `Tex_TCNames_*` GPU
+/// compositing is wired.
 pub fn early_game_boss_intro_spec(boss_key: &str) -> Option<BossIntroCardSpec> {
     match boss_key.trim().to_ascii_lowercase().as_str() {
         "knuckle_dragger" => Some(BossIntroCardSpec::new(
             "knuckle_dragger",
             "KNUCKLE DRAGGER",
-            "FOUR-ARMED FROST BRAWLER",
+            String::new(),
             BossIntroCardTheme::ArcticBeast,
         )),
         "boom_bewm" => Some(BossIntroCardSpec::new(
             "boom_bewm",
             "BOOM & BEWM",
-            "DOUBLE-BARREL DEMOLITION DUO",
+            String::new(),
             BossIntroCardTheme::CrimsonBandit,
         )),
         "captain_flynt" => Some(BossIntroCardSpec::new(
             "captain_flynt",
             "CAPTAIN FLYNT",
-            "SCORCHING BANDIT WARLORD",
+            String::new(),
             BossIntroCardTheme::PyroCaptain,
         )),
         _ => None,
@@ -8514,21 +8515,21 @@ mod tests {
         assert_eq!(kd.boss_id, "knuckle_dragger");
         assert_eq!(kd.theme, BossIntroCardTheme::ArcticBeast);
         assert!(!kd.title.trim().is_empty());
-        assert!(!kd.tagline.trim().is_empty());
+        assert!(kd.tagline.is_empty(), "early boss intro must not invent host tagline text");
         assert!((kd.duration_sec - BOSS_INTRO_DEFAULT_DURATION_SEC).abs() < 1e-6);
 
         let bb = early_game_boss_intro_spec("boom_bewm").expect("boom_bewm spec");
         assert_eq!(bb.boss_id, "boom_bewm");
         assert_eq!(bb.theme, BossIntroCardTheme::CrimsonBandit);
         assert!(!bb.title.trim().is_empty());
-        assert!(!bb.tagline.trim().is_empty());
+        assert!(bb.tagline.is_empty(), "early boss intro must not invent host tagline text");
         assert!((bb.duration_sec - BOSS_INTRO_DEFAULT_DURATION_SEC).abs() < 1e-6);
 
         let cf = early_game_boss_intro_spec("captain_flynt").expect("captain_flynt spec");
         assert_eq!(cf.boss_id, "captain_flynt");
         assert_eq!(cf.theme, BossIntroCardTheme::PyroCaptain);
         assert!(!cf.title.trim().is_empty());
-        assert!(!cf.tagline.trim().is_empty());
+        assert!(cf.tagline.is_empty(), "early boss intro must not invent host tagline text");
         assert!((cf.duration_sec - BOSS_INTRO_DEFAULT_DURATION_SEC).abs() < 1e-6);
 
         // Case-insensitive and whitespace-trimmed lookup works cleanly.
