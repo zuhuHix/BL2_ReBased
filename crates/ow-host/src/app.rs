@@ -106,9 +106,20 @@ pub enum Grab {
     Locked,
     /// Kept inside the window and hidden (the platform refused a lock).
     Confined,
-    /// The platform refused both; the cursor stays free and visible and the raw motion still turns the view. The
-    /// platform's reason.
+    /// The platform refused both; the cursor stays free and visible until a subsequent retry succeeds.
+    /// The platform's reason.
     Refused(String),
+}
+
+impl Grab {
+    /// True only when the platform actively holds a cursor grab (`Locked` or `Confined`).
+    ///
+    /// Returns `false` for both `Released` and `Refused` so transient OS cursor-grab refusals
+    /// (e.g. immediately after a single-window `Menumap -> Glacial_P` transition) retry cleanly
+    /// on the next frame instead of locking out mouse look.
+    pub const fn is_grabbed(&self) -> bool {
+        matches!(self, Self::Locked | Self::Confined)
+    }
 }
 
 /// What a run did, for the binary to print.
@@ -914,7 +925,7 @@ impl<S: Simulation> App<S> {
     fn sync_grab(&mut self) {
         let (Some(input), Some(window)) = (self.input.as_mut(), self.window.as_ref()) else { return };
         let want = input.wants_grab();
-        let have = !matches!(self.grab, Grab::Released);
+        let have = self.grab.is_grabbed();
         if want != have {
             let got = if want {
                 match window.set_cursor_grab(CursorGrabMode::Locked) {
@@ -929,12 +940,16 @@ impl<S: Simulation> App<S> {
                 let _ = window.set_cursor_grab(CursorGrabMode::None);
                 Grab::Released
             };
-            window.set_cursor_visible(!matches!(got, Grab::Locked | Grab::Confined));
-            self.report.cursor.push(got.clone());
-            self.grab = got;
-            self.cursor_fallback.reset();
+            window.set_cursor_visible(!got.is_grabbed());
+            if got != self.grab {
+                self.report.cursor.push(got.clone());
+                self.grab = got;
+                self.cursor_fallback.reset();
+            }
+        } else if !want && matches!(self.grab, Grab::Refused(_)) {
+            self.grab = Grab::Released;
         }
-        input.set_look(!matches!(self.grab, Grab::Released));
+        input.set_look(self.grab.is_grabbed());
     }
 
     /// Releases any active cursor grab and restores cursor visibility (used before transitioning
@@ -1827,5 +1842,16 @@ mod tests {
             .driver
             .build_session()
             .expect("build_session must succeed");
+    }
+
+    #[test]
+    fn grab_refused_is_treated_as_not_grabbed_for_retry_and_look_gate() {
+        assert!(Grab::Locked.is_grabbed());
+        assert!(Grab::Confined.is_grabbed());
+        assert!(!Grab::Released.is_grabbed());
+        assert!(
+            !Grab::Refused("transient transition refusal".to_string()).is_grabbed(),
+            "Grab::Refused must be treated as not-grabbed so sync_grab retries and keeps look gated cleanly"
+        );
     }
 }
