@@ -41,11 +41,14 @@ use std::time::Duration;
 
 use ow_assets::animation::BoundClip;
 use ow_assets::skeletal::{SkeletalMesh, read_psk_file};
+use ow_core::units::Rotator;
 use ow_core::{DetMap, NotYet};
 use ow_defs::DefStore;
 use ow_object::heap::ObjectSpace;
 
-use super::gpu::{SkinnedMaterialInput, SkinnedMesh, bind_normals, bone_world_affine};
+use super::gpu::{
+    SkinnedMaterialInput, SkinnedMaterialSpec, SkinnedMesh, bind_normals, bone_world_affine,
+};
 use super::math::{mul as quat_mul, nlerp, normalize as quat_norm, rigid_inverse};
 use super::pose::{Local, Pose, Skeleton, Wrap};
 use super::skin::skin_matrices;
@@ -58,7 +61,9 @@ use crate::frame::{Affine, Mat4, Placement, ToEngine};
 use crate::loadout::WeaponFamily;
 use crate::render::Lighting;
 use crate::sim::ViewPose;
-use crate::viewmodel::{WEAPON_ATTACH_BONES, evaluate_procedural_arms_pose, feel_local_affine};
+use crate::viewmodel::{
+    ViewModelSway, WEAPON_ATTACH_BONES, evaluate_procedural_arms_pose_for_stance, feel_local_affine,
+};
 
 const ACTION_RECORD: &str = "docs/decisions/2026-11/2026-11-16-56";
 
@@ -71,6 +76,80 @@ pub const ARMS_NEAR: f32 = 1.0;
 /// Most step-sized chunks one frame advances the pose by: a longer gap (a stall) is advanced in this many chunks and
 /// the rest dropped. Not the simulation's limit (`crate::play::MAX_STEPS_PER_FRAME`, 8): see the module notes.
 pub const MAX_POSE_STEPS: u32 = 240;
+
+/// Default horizontal first-person `ForegroundFOV` (`WeaponTypeDefinition.FirstPersonMeshFOV`) for Pistol,
+/// Shotgun, and Assault Rifle in degrees (`docs/verification/WEAPON_VISUALS.md` section 10,
+/// `docs/verification/NATIVE_WEAPON_VISUALS.md` section 4).
+pub const DEFAULT_FOREGROUND_FOV_DEG: f32 = 45.0;
+/// Cooked horizontal `FirstPersonMeshFOV` for SMGs in degrees (`docs/verification/WEAPON_VISUALS.md` section 10).
+pub const SMG_FOREGROUND_FOV_DEG: f32 = 50.0;
+/// Cooked horizontal `GlobalsDefinition.UnarmedFirstPersonFOV` in degrees
+/// (`docs/verification/NATIVE_WEAPON_VISUALS.md` section 4).
+pub const UNARMED_FOREGROUND_FOV_DEG: f32 = 60.0;
+/// Offset of Maya's `Hands_Siren` `Camera` bone from the arms origin in the idle clip `[forward, right, up]` uu
+/// (`docs/verification/WEAPON_VISUALS.md` section 10). Because [`Arms::placement`] pins the `Camera` bone to the eye,
+/// adding this offset together with `PlayerViewOffset` restores the arms origin to `eye + PlayerViewOffset`.
+pub const CAMERA_BONE_OFFSET_UU: [f32; 3] = [9.42, -2.15, -0.36];
+/// Host framing offset `[forward, right, up]` uu for unarmed Maya (`1st_Person_Unarmed`) so her Siren-tattooed left
+/// forearm and open hand sit boldly across the lower-left foreground at `60°` unarmed FOV instead of clipping below
+/// the bottom edge (**UNVERIFIED** host visual adjustment).
+pub const UNARMED_PLAYER_VIEW_OFFSET_UU: [f32; 3] = [6.0, -1.5, 5.5];
+
+/// Returns Borderlands 2's horizontal first-person `ForegroundFOV` in degrees for `(family, unarmed)`:
+/// - Unarmed: `60.0°` (`GlobalsDefinition.UnarmedFirstPersonFOV`, `NATIVE_WEAPON_VISUALS.md` section 4)
+/// - Pistol / Shotgun / AssaultRifle: `45.0°` (cooked `WeaponTypeDefinition.FirstPersonMeshFOV`, `WEAPON_VISUALS.md` section 10)
+/// - SMG: `50.0°` (cooked `WeaponTypeDefinition.FirstPersonMeshFOV`, `WEAPON_VISUALS.md` section 10)
+/// - SniperRifle / Launcher: `45.0°` (**UNVERIFIED** host default matching base weapon `FirstPersonMeshFOV`)
+pub const fn foreground_fov_for_stance(family: WeaponFamily, unarmed: bool) -> f32 {
+    if unarmed {
+        return UNARMED_FOREGROUND_FOV_DEG;
+    }
+    match family {
+        WeaponFamily::Pistol | WeaponFamily::Shotgun | WeaponFamily::AssaultRifle => {
+            DEFAULT_FOREGROUND_FOV_DEG
+        }
+        WeaponFamily::Smg => SMG_FOREGROUND_FOV_DEG,
+        // UNVERIFIED host default matching base weapon FirstPersonMeshFOV.
+        WeaponFamily::SniperRifle | WeaponFamily::Launcher => DEFAULT_FOREGROUND_FOV_DEG,
+    }
+}
+
+/// Returns Borderlands 2's cooked per-weapon-family `PlayerViewOffset` `[forward, right, up]` in uu
+/// (`docs/verification/WEAPON_VISUALS.md` section 10):
+/// - Pistol: `(15.0, 4.0, 2.0)` (Jakobs / Maliwan / standard pistols; Dahl/Infinity `(20.0, 4.0, 2.0)` can be passed via override)
+/// - Shotgun: `(12.5, 4.0, 2.0)`
+/// - AssaultRifle: `(12.0, 2.0, 2.0)`
+/// - SMG: `(10.0, 3.0, 0.0)`
+/// - SniperRifle / Launcher: `(12.0, 2.0, 2.0)` (**UNVERIFIED** host stand-in matching rifle class)
+pub const fn player_view_offset_for_family(family: WeaponFamily) -> [f32; 3] {
+    match family {
+        WeaponFamily::Pistol => [15.0, 4.0, 2.0],
+        WeaponFamily::Shotgun => [12.5, 4.0, 2.0],
+        WeaponFamily::AssaultRifle => [12.0, 2.0, 2.0],
+        WeaponFamily::Smg => [10.0, 3.0, 0.0],
+        // UNVERIFIED host defaults matching long-gun class.
+        WeaponFamily::SniperRifle | WeaponFamily::Launcher => [12.0, 2.0, 2.0],
+    }
+}
+
+/// Computes the combined camera-space arms origin offset `PlayerViewOffset + CAMERA_BONE_OFFSET_UU` `[forward, right, up]`
+/// in uu (`docs/verification/WEAPON_VISUALS.md` section 10; host application is **UNVERIFIED** in the running game).
+pub fn arms_origin_offset(
+    family: WeaponFamily,
+    unarmed: bool,
+    player_view_offset_override: Option<[f32; 3]>,
+) -> [f32; 3] {
+    let view_off = match player_view_offset_override {
+        Some(off) if off.iter().all(|c| c.is_finite()) => off,
+        _ if unarmed => UNARMED_PLAYER_VIEW_OFFSET_UU,
+        _ => player_view_offset_for_family(family),
+    };
+    [
+        view_off[0] + CAMERA_BONE_OFFSET_UU[0],
+        view_off[1] + CAMERA_BONE_OFFSET_UU[1],
+        view_off[2] + CAMERA_BONE_OFFSET_UU[2],
+    ]
+}
 
 /// First-person arms action state (**UNVERIFIED** host mapping: which AnimTree slot and blend times the game uses
 /// for fire, reload, and Phaselock cast are not confirmed live; see decision 2026-11-16-56 and
@@ -783,6 +862,11 @@ impl Arms {
         self.unarmed
     }
 
+    /// Currently active weapon family for native clips and viewmodel stance offsets.
+    pub fn weapon_family(&self) -> WeaponFamily {
+        self.weapon_family
+    }
+
     /// Updates whether the player is actively sprinting so unarmed hands smoothly cross-fade into
     /// `1st_Person_Unarmed`'s `Sprint` / `Run_F` locomotion clip (**UNVERIFIED** host mapping).
     pub fn set_sprinting(&mut self, sprinting: bool) {
@@ -1386,13 +1470,14 @@ impl Arms {
             } else {
                 0.0
             };
-            return evaluate_procedural_arms_pose(
+            return evaluate_procedural_arms_pose_for_stance(
                 &self.skeleton,
                 self.camera_bone,
                 self.proc_time,
                 self.active_action,
                 progress,
                 self.weapon_family,
+                self.unarmed,
             );
         }
         let saved = self.state.take();
@@ -1475,11 +1560,25 @@ pub struct ArmsLayer {
     arms: Arms,
     /// Optional per-section textured/normal-mapped materials uploaded when `attach_with_queue` is called.
     materials: Vec<SkinnedMaterialInput>,
+    /// Optional per-section GPU-ready [`SkinnedMaterialSpec`]s (takes precedence over `materials` when non-empty).
+    material_specs: Vec<SkinnedMaterialSpec>,
+    /// Optional preferred colour attachment format (e.g. `wgpu::TextureFormat::Rgba16Float` for HDR scene passes).
+    preferred_target_format: Option<wgpu::TextureFormat>,
+    /// Optional explicit horizontal first-person `ForegroundFOV` override in degrees (`10.0..=120.0`).
+    viewmodel_fov_override_deg: Option<f32>,
+    /// Optional explicit `PlayerViewOffset` `[forward, right, up]` override in uu.
+    player_view_offset_override: Option<[f32; 3]>,
     /// Camera-space weapon/arms feel offset `(pos_uu, [pitch, yaw, roll]_rad)` from `WeaponFeel::local_offset()`.
     feel_offset: ([f32; 3], [f32; 3]),
+    /// Native viewmodel look-lead sway (`ViewModelRotationOriginOffset`, `LeadingSpeed = 6.0`; **UNVERIFIED**).
+    viewmodel_sway: ViewModelSway,
+    /// Previous frame view rotation for computing frame-to-frame camera look deltas for viewmodel sway.
+    prev_view_rotation: Option<Rotator>,
     /// Last evaluated pose and world placement, retained for rigid bone attachment (`weapon_attachment`).
     last_pose: Option<Pose>,
     last_placement: Option<Affine>,
+    /// Last view-projection matrix used to draw the arms (`ForegroundFOV` + `ARMS_NEAR`).
+    last_view_proj: Option<Mat4>,
     /// The palette of the last frame, its allocation reused.
     palette: Vec<Mat4>,
     gpu: Option<SkinnedMesh>,
@@ -1496,9 +1595,16 @@ impl ArmsLayer {
         ArmsLayer {
             arms,
             materials: Vec::new(),
+            material_specs: Vec::new(),
+            preferred_target_format: None,
+            viewmodel_fov_override_deg: None,
+            player_view_offset_override: None,
             feel_offset: ([0.0; 3], [0.0; 3]),
+            viewmodel_sway: ViewModelSway::new(),
+            prev_view_rotation: None,
             last_pose: None,
             last_placement: None,
+            last_view_proj: None,
             palette: Vec::new(),
             gpu: None,
             view: None,
@@ -1512,6 +1618,83 @@ impl ArmsLayer {
     pub fn with_materials(mut self, materials: Vec<SkinnedMaterialInput>) -> Self {
         self.materials = materials;
         self
+    }
+
+    /// Attaches GPU-ready [`SkinnedMaterialSpec`]s (preserving native BC1/BC3 textures + normal/emissive maps)
+    /// for `attach_with_queue` (**UNVERIFIED** host path).
+    pub fn with_material_specs(mut self, specs: Vec<SkinnedMaterialSpec>) -> Self {
+        self.material_specs = specs;
+        self
+    }
+
+    /// Sets a preferred render target format (e.g. `wgpu::TextureFormat::Rgba16Float` for the HDR scene buffer
+    /// before tonemapping and comic-ink outlining) honored by [`ArmsLayer::attach`] and
+    /// [`ArmsLayer::attach_with_queue`].
+    pub fn with_target_format(mut self, format: wgpu::TextureFormat) -> Self {
+        self.preferred_target_format = Some(format);
+        self
+    }
+
+    /// Updates or clears the preferred render target format before GPU attachment.
+    pub fn set_target_format(&mut self, format: Option<wgpu::TextureFormat>) {
+        self.preferred_target_format = format;
+    }
+
+    /// Returns the attached GPU pipeline's target format, or the configured preferred target format if not yet attached.
+    pub fn target_format(&self) -> Option<wgpu::TextureFormat> {
+        self.gpu
+            .as_ref()
+            .map(|g| g.shared_pipelines().target_format())
+            .or(self.preferred_target_format)
+    }
+
+    /// Overrides the horizontal first-person `ForegroundFOV` in degrees (`10.0..=120.0`), or pass `None` to restore
+    /// Borderlands 2's automatic per-stance FOV (`45°` Pistol/Shotgun/AR, `50°` SMG, `60°` Unarmed).
+    pub fn set_viewmodel_fov_deg(&mut self, fov_deg: Option<f32>) {
+        self.viewmodel_fov_override_deg = fov_deg
+            .filter(|f| f.is_finite() && *f >= 10.0 && *f <= 120.0);
+    }
+
+    /// Active horizontal first-person `ForegroundFOV` in degrees used by [`ArmsLayer::encode`].
+    pub fn effective_viewmodel_fov_deg(&self) -> f32 {
+        self.viewmodel_fov_override_deg.unwrap_or_else(|| {
+            foreground_fov_for_stance(self.arms.weapon_family(), self.arms.is_unarmed())
+        })
+    }
+
+    /// Overrides the per-weapon `PlayerViewOffset` `[forward, right, up]` in uu (e.g. `[20.0, 4.0, 2.0]` for Dahl /
+    /// Infinity pistols), or pass `None` to restore the default per-family offset.
+    pub fn set_player_view_offset(&mut self, offset: Option<[f32; 3]>) {
+        self.player_view_offset_override =
+            offset.filter(|off| off.iter().all(|c| c.is_finite()));
+    }
+
+    /// Active `PlayerViewOffset` `[forward, right, up]` in uu before adding [`CAMERA_BONE_OFFSET_UU`].
+    pub fn effective_player_view_offset(&self) -> [f32; 3] {
+        match self.player_view_offset_override {
+            Some(off) => off,
+            None if self.arms.is_unarmed() => UNARMED_PLAYER_VIEW_OFFSET_UU,
+            None => player_view_offset_for_family(self.arms.weapon_family()),
+        }
+    }
+
+    /// Combined camera-space arms origin offset (`PlayerViewOffset + CAMERA_BONE_OFFSET_UU`) applied to native clips.
+    pub fn effective_arms_origin_offset(&self) -> [f32; 3] {
+        arms_origin_offset(
+            self.arms.weapon_family(),
+            self.arms.is_unarmed(),
+            self.player_view_offset_override,
+        )
+    }
+
+    /// Current native viewmodel look-lead sway state (`ViewModelRotationOriginOffset`, `LeadingSpeed = 6.0`).
+    pub fn viewmodel_sway(&self) -> &ViewModelSway {
+        &self.viewmodel_sway
+    }
+
+    /// Mutable access to the native viewmodel look-lead sway state.
+    pub fn viewmodel_sway_mut(&mut self) -> &mut ViewModelSway {
+        &mut self.viewmodel_sway
     }
 
     /// Sets the active camera-space feel offset `(pos_uu, [pitch, yaw, roll]_rad)` applied to both the arms and the
@@ -1551,9 +1734,19 @@ impl ArmsLayer {
     }
 
     /// Shared first-person reverse-Z depth texture view produced by the most recent arms draw, for drawing an
-    /// attached 3D weapon via [`SkinnedMesh::draw_into_depth`].
+    /// attached 3D weapon via [`SkinnedMesh::draw_into_depth`] or running the standalone viewmodel comic-ink pass.
     pub fn depth_texture_view(&self) -> Option<&wgpu::TextureView> {
         self.gpu.as_ref().and_then(SkinnedMesh::depth_texture_view)
+    }
+
+    /// Alias for [`ArmsLayer::depth_texture_view`] so post-process / comic-ink passes can sample `arms_depth` directly.
+    pub fn depth_view(&self) -> Option<&wgpu::TextureView> {
+        self.depth_texture_view()
+    }
+
+    /// Most recent view-projection matrix computed during [`ArmsLayer::encode`].
+    pub fn last_view_projection(&self) -> Option<Mat4> {
+        self.last_view_proj
     }
 
     /// World-space [`Affine`] of Maya's weapon attachment bone (`R_Weapon_Bone`, `Weapon`, or `R_Hand`) from the
@@ -1608,30 +1801,44 @@ impl ArmsLayer {
         device: &wgpu::Device,
         format: wgpu::TextureFormat,
     ) -> Result<(), String> {
+        let effective_format = self.preferred_target_format.unwrap_or(format);
         self.gpu = Some(SkinnedMesh::new(
             device,
-            format,
+            effective_format,
             &self.arms.mesh,
             &self.arms.normals,
         )?);
         Ok(())
     }
 
-    /// Uploads Maya's arms mesh using per-section textures/normal maps when [`ArmsLayer::with_materials`] was
-    /// supplied, falling back to [`ArmsLayer::attach`] otherwise.
+    /// Uploads Maya's arms mesh using GPU-ready [`SkinnedMaterialSpec`]s when [`ArmsLayer::with_material_specs`] was
+    /// supplied, else per-section [`SkinnedMaterialInput`]s from [`ArmsLayer::with_materials`], falling back to
+    /// [`ArmsLayer::attach`] otherwise. Honors [`ArmsLayer::with_target_format`] (including HDR `Rgba16Float`).
     pub fn attach_with_queue(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         format: wgpu::TextureFormat,
     ) -> Result<(), String> {
+        let effective_format = self.preferred_target_format.unwrap_or(format);
+        if !self.material_specs.is_empty() {
+            self.gpu = Some(SkinnedMesh::new_with_specs(
+                device,
+                queue,
+                effective_format,
+                &self.arms.mesh,
+                Some(&self.arms.normals),
+                &self.material_specs,
+            )?);
+            return Ok(());
+        }
         if self.materials.is_empty() {
-            return self.attach(device, format);
+            return self.attach(device, effective_format);
         }
         self.gpu = Some(SkinnedMesh::new_textured(
             device,
             queue,
-            format,
+            effective_format,
             &self.arms.mesh,
             Some(&self.arms.normals),
             &self.materials,
@@ -1654,14 +1861,31 @@ impl ArmsLayer {
         whole_steps(&mut self.carry, delta, crate::play::step_seconds())
     }
 
-    /// The arms' view-projection: the scene's vertical field of view with the [`ARMS_NEAR`] plane, through
-    /// `crate::frame`. `None` for a zero size or a view the boundary refuses.
+    /// First-person arms view-projection for an explicit horizontal `ForegroundFOV` in degrees (`10.0..=120.0`)
+    /// with the [`ARMS_NEAR`] near plane, through `crate::play::view_projection_fov_render`.
+    pub fn view_projection_with_fov(
+        view: &ViewPose,
+        size: (u32, u32),
+        horiz_fov_deg: f64,
+    ) -> Option<Mat4> {
+        crate::play::view_projection_fov_render(view, size.0, size.1, ARMS_NEAR, horiz_fov_deg)
+    }
+
+    /// The arms' default view-projection: Borderlands 2's cooked `45.0°` horizontal `ForegroundFOV`
+    /// ([`DEFAULT_FOREGROUND_FOV_DEG`]) with the [`ARMS_NEAR`] plane. `None` for a zero size or an invalid view.
     pub fn view_projection(view: &ViewPose, size: (u32, u32)) -> Option<Mat4> {
-        crate::play::view_projection_near(view, size.0, size.1, ARMS_NEAR)
+        Self::view_projection_with_fov(view, size, f64::from(DEFAULT_FOREGROUND_FOV_DEG))
+    }
+
+    /// View-projection matrix for this [`ArmsLayer`]'s active stance (`45°` Pistol/Shotgun/AR, `50°` SMG, `60°`
+    /// Unarmed, or explicit [`ArmsLayer::set_viewmodel_fov_deg`] override).
+    pub fn active_view_projection(&self, view: &ViewPose, size: (u32, u32)) -> Option<Mat4> {
+        Self::view_projection_with_fov(view, size, f64::from(self.effective_viewmodel_fov_deg()))
     }
 
     /// Advances the pose to the latest frame-time clock in step-sized chunks, skins, and draws over `target` with the
-    /// arms' own projection, lit by the scene's `lighting`.
+    /// arms' own `ForegroundFOV` projection (`45°`/`50°`/`60°`) and `PlayerViewOffset` + `Camera`-bone offset, lit by
+    /// the scene's `lighting`.
     pub fn encode(
         &mut self,
         device: &wgpu::Device,
@@ -1673,28 +1897,63 @@ impl ArmsLayer {
     ) -> Result<(), String> {
         let view = self.view.ok_or("the arms have no view yet")?;
         let steps = self.steps_due();
-        let pose = self
-            .arms
-            .advance_steps(steps, crate::play::step_seconds())?;
+        let step_s = crate::play::step_seconds();
+        let dt_s = (f64::from(steps) * step_s) as f32;
+        if let Some(prev_rot) = self.prev_view_rotation
+            && dt_s > 0.0
+        {
+            let wrap_ru = |delta: i32| -> f32 {
+                let d = delta.rem_euclid(65536);
+                let signed = if d > 32768 { d - 65536 } else { d };
+                (f64::from(signed) * (std::f64::consts::PI / 32768.0)) as f32
+            };
+            let dyaw = wrap_ru(view.rotation.yaw.wrapping_sub(prev_rot.yaw));
+            let dpitch = wrap_ru(view.rotation.pitch.wrapping_sub(prev_rot.pitch));
+            self.viewmodel_sway.step(dt_s, dyaw, dpitch, 0.0);
+        }
+        self.prev_view_rotation = Some(view.rotation);
+
+        let pose = self.arms.advance_steps(steps, step_s)?;
         let base_placement = self
             .arms
             .placement(&pose, &view)
             .ok_or("the arms' placement is not finite")?;
-        let placement = if self.feel_offset != ([0.0; 3], [0.0; 3])
+
+        let origin_offset = if self.arms.has_native_clips() || self.player_view_offset_override.is_some()
+        {
+            self.effective_arms_origin_offset()
+        } else {
+            [0.0; 3]
+        };
+        let (sway_pos, sway_rot) = self.viewmodel_sway.local_offset();
+        let combined_pos = [
+            origin_offset[0] + self.feel_offset.0[0] + sway_pos[0],
+            origin_offset[1] + self.feel_offset.0[1] + sway_pos[1],
+            origin_offset[2] + self.feel_offset.0[2] + sway_pos[2],
+        ];
+        let combined_rot = [
+            self.feel_offset.1[0] + sway_rot[0],
+            self.feel_offset.1[1] + sway_rot[1],
+            self.feel_offset.1[2] + sway_rot[2],
+        ];
+
+        let placement = if (combined_pos != [0.0; 3] || combined_rot != [0.0; 3])
             && let Some(cam) = pose.model.get(self.arms.camera_bone)
             && let Some(eye) = Placement::new(view.eye, view.rotation, 1.0, [1.0; 3]).affine()
         {
-            let feel = feel_local_affine(self.feel_offset.0, self.feel_offset.1);
-            let shifted = rigid_inverse(cam).then(&feel).then(&eye);
+            let combined = feel_local_affine(combined_pos, combined_rot);
+            let shifted = rigid_inverse(cam).then(&combined).then(&eye);
             if shifted.is_finite() { shifted } else { base_placement }
         } else {
             base_placement
         };
-        let view_proj = ArmsLayer::view_projection(&view, size)
+        let view_proj = self
+            .active_view_projection(&view, size)
             .ok_or("the arms' view matrices are not finite")?;
         self.arms.palette_into(&pose, &mut self.palette);
         self.last_pose = Some(pose);
         self.last_placement = Some(placement);
+        self.last_view_proj = Some(view_proj);
         let gpu = self.gpu.as_mut().ok_or("the arms are not attached")?;
         gpu.skin(queue, encoder, &self.palette, &placement.to_engine())?;
         gpu.draw(device, queue, encoder, target, size, &view_proj, lighting);
@@ -1972,6 +2231,150 @@ mod unarmed_tests {
             (post_equip.model[1].translation[0] - 12.0).abs() < 1e-4,
             "post-equip idle must settle onto Pistol_Idle (12.0), got {}",
             post_equip.model[1].translation[0]
+        );
+    }
+
+    #[test]
+    fn p3_foreground_fov_player_view_offset_and_hdr_target_format() {
+        assert_eq!(foreground_fov_for_stance(WeaponFamily::Pistol, false), 45.0);
+        assert_eq!(foreground_fov_for_stance(WeaponFamily::Shotgun, false), 45.0);
+        assert_eq!(foreground_fov_for_stance(WeaponFamily::AssaultRifle, false), 45.0);
+        assert_eq!(foreground_fov_for_stance(WeaponFamily::Smg, false), 50.0);
+        assert_eq!(foreground_fov_for_stance(WeaponFamily::Pistol, true), 60.0);
+        assert_eq!(foreground_fov_for_stance(WeaponFamily::Smg, true), 60.0);
+
+        assert_eq!(player_view_offset_for_family(WeaponFamily::Pistol), [15.0, 4.0, 2.0]);
+        assert_eq!(player_view_offset_for_family(WeaponFamily::Shotgun), [12.5, 4.0, 2.0]);
+        assert_eq!(player_view_offset_for_family(WeaponFamily::AssaultRifle), [12.0, 2.0, 2.0]);
+        assert_eq!(player_view_offset_for_family(WeaponFamily::Smg), [10.0, 3.0, 0.0]);
+        assert_eq!(CAMERA_BONE_OFFSET_UU, [9.42, -2.15, -0.36]);
+
+        let mut layer = synthetic_native_arms_with_unarmed_clip()
+            .with_target_format(wgpu::TextureFormat::Rgba16Float);
+        assert_eq!(layer.target_format(), Some(wgpu::TextureFormat::Rgba16Float));
+        assert_eq!(layer.effective_viewmodel_fov_deg(), 45.0);
+        let pistol_origin = layer.effective_arms_origin_offset();
+        assert!((pistol_origin[0] - 24.42).abs() < 1e-4);
+        assert!((pistol_origin[1] - 1.85).abs() < 1e-4);
+        assert!((pistol_origin[2] - 1.64).abs() < 1e-4);
+
+        // Switching to SMG -> 50 deg FOV and (10, 3, 0) + (9.42, -2.15, -0.36).
+        layer.set_weapon_family(WeaponFamily::Smg);
+        assert_eq!(layer.effective_viewmodel_fov_deg(), 50.0);
+        let smg_origin = layer.effective_arms_origin_offset();
+        assert!((smg_origin[0] - 19.42).abs() < 1e-4);
+        assert!((smg_origin[1] - 0.85).abs() < 1e-4);
+        assert!((smg_origin[2] - (-0.36)).abs() < 1e-4);
+
+        // Switching to unarmed -> 60 deg UnarmedFirstPersonFOV.
+        layer.set_unarmed(true);
+        assert_eq!(layer.effective_viewmodel_fov_deg(), 60.0);
+
+        // Explicit overrides take precedence and reject non-finite / out-of-range inputs.
+        layer.set_viewmodel_fov_deg(Some(52.0));
+        assert_eq!(layer.effective_viewmodel_fov_deg(), 52.0);
+        layer.set_viewmodel_fov_deg(Some(f32::NAN));
+        assert_eq!(layer.effective_viewmodel_fov_deg(), 60.0);
+        layer.set_player_view_offset(Some([20.0, 4.0, 2.0]));
+        assert_eq!(layer.effective_player_view_offset(), [20.0, 4.0, 2.0]);
+        layer.set_player_view_offset(Some([f32::INFINITY, 0.0, 0.0]));
+        assert_eq!(layer.effective_player_view_offset(), UNARMED_PLAYER_VIEW_OFFSET_UU);
+
+        // Active projection differs cleanly between 45 deg (Pistol) and 60 deg (Unarmed).
+        let view = ViewPose {
+            eye: [0.0; 3],
+            rotation: Rotator::default(),
+            fly: false,
+        };
+        let vp_unarmed = layer.active_view_projection(&view, (1280, 720)).unwrap();
+        layer.set_unarmed(false);
+        layer.set_weapon_family(WeaponFamily::Pistol);
+        let vp_pistol = layer.active_view_projection(&view, (1280, 720)).unwrap();
+        assert!(
+            vp_pistol.cols[1][0].abs() > vp_unarmed.cols[1][0].abs()
+                || vp_pistol.cols[0][0].abs() != vp_unarmed.cols[0][0].abs(),
+            "45 deg foreground projection must differ from 60 deg unarmed projection"
+        );
+        assert!(layer.depth_view().is_none(), "depth_view is None before GPU draw");
+    }
+
+    #[test]
+    fn p3_arms_layer_supports_hdr_rgba16float_pipeline_and_exposes_depth_view() {
+        use ow_assets::skeletal::{Influence, SkinSection, SkinVertex};
+
+        let Some((device, queue, _errors)) = crate::anim::gpu::tests::headless() else {
+            return;
+        };
+        let id = [0.0, 0.0, 0.0, 1.0];
+        let mesh = SkeletalMesh::new(
+            vec![
+                Bone::new("Camera", None, BoneTransform::new(id, [0.0; 3])),
+                Bone::new("R_Hand", Some(0), BoneTransform::new(id, [20.0, 4.0, -4.0])),
+            ],
+            vec![
+                SkinVertex::new([18.0, 2.0, -4.0], [0.0, 0.0], 0, vec![Influence::new(1, 1.0)]),
+                SkinVertex::new([22.0, 6.0, -4.0], [1.0, 0.0], 1, vec![Influence::new(1, 1.0)]),
+                SkinVertex::new([20.0, 4.0, 0.0], [0.5, 1.0], 2, vec![Influence::new(1, 1.0)]),
+            ],
+            vec![0, 1, 2],
+            vec![SkinSection::new(0, 0, 1)],
+            vec!["None".to_string()],
+        );
+        let skeleton = Skeleton::new(&mesh).expect("skeleton");
+        let normals = vec![[0.0, 0.0, 1.0]; 3];
+        let arms = Arms::from_native_procedural(
+            mesh,
+            skeleton,
+            TreeDef::empty("Syn.HdrArms"),
+            ClipLibrary::new(),
+            normals,
+            0,
+        )
+        .expect("procedural arms");
+        let mut layer = ArmsLayer::new(arms).with_target_format(wgpu::TextureFormat::Rgba16Float);
+        // Caller passing SDR swapchain format still gets HDR Rgba16Float when with_target_format was set.
+        layer
+            .attach_with_queue(&device, &queue, wgpu::TextureFormat::Bgra8UnormSrgb)
+            .expect("HDR Rgba16Float ArmsLayer pipeline");
+        assert_eq!(layer.target_format(), Some(wgpu::TextureFormat::Rgba16Float));
+        let hdr_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("p3_arms_hdr_target"),
+            size: wgpu::Extent3d {
+                width: 64,
+                height: 64,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let hdr_view = hdr_tex.create_view(&Default::default());
+        layer.snapshot(
+            Some(ViewPose {
+                eye: [0.0; 3],
+                rotation: Rotator::default(),
+                fly: false,
+            }),
+            Duration::from_millis(16),
+        );
+        let mut encoder = device.create_command_encoder(&Default::default());
+        layer
+            .encode(
+                &device,
+                &queue,
+                &mut encoder,
+                &hdr_view,
+                (64, 64),
+                &Lighting::viewer(),
+            )
+            .expect("encode HDR arms");
+        queue.submit([encoder.finish()]);
+        assert!(
+            layer.depth_view().is_some(),
+            "ArmsLayer::depth_view() must expose arms_depth after HDR draw"
         );
     }
 }

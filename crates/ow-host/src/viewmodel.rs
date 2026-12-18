@@ -33,16 +33,18 @@ use ow_assets::gestalt_mesh::{
 use ow_assets::skeletal::SkeletalMesh;
 use ow_assets::skeletal_lods::{NativeSkeletalMesh, lod0_to_skeletal_mesh};
 use ow_assets::texture::{GpuTexture, TextureAsset, read_texture, read_texture_for_gpu};
-use ow_core::num::{acos_f64, cos_f64, sin_f64, sqrt_f64};
+use ow_core::num::{acos_f64, cos_f64, exp_f64, pow_f32, sin_f64, sqrt_f64, trunc_i32_f64};
 use ow_core::units::Rotator;
 use ow_core::{DetMap, ObjectPath};
 use ow_defs::DefStore;
 use ow_object::heap::{ObjectSpace, Origin};
 use ow_package::package::Package;
-use ow_package::props::NoArrayTypes;
+use ow_package::props::{self, NoArrayTypes, PropValue};
+use ow_package::schema::SchemaTyper;
 
 use crate::anim::arms::{
     Arms, ArmsAction, ArmsLayer, CAMERA_BONE, NativeFireClip, NativeHandsClips, NativeWeaponClips,
+    foreground_fov_for_stance,
 };
 use crate::anim::gpu::{
     DEFAULT_SKINNED_INK_STRENGTH, DEFAULT_SKINNED_RIM_STRENGTH, DEFAULT_SKINNED_SPECULAR_INTENSITY,
@@ -77,6 +79,321 @@ pub const SIREN_HANDS_PATH: &str = "Char_Siren.Hands_Siren";
 pub const WEAPON_ATTACH_BONES: [&str; 3] = ["R_Weapon_Bone", "Weapon", "R_Hand"];
 /// Default steel fallback linear RGB for weapon sections whose material has no decodable diffuse (`UNVERIFIED`).
 const WEAPON_FALLBACK_COLOR: [f32; 3] = [0.22, 0.24, 0.27];
+
+/// Cooked class default `WillowWeapon.ViewModelRotationOriginOffset` (`docs/verification/NATIVE_WEAPON_VISUALS.md`
+/// section 4: `[150.0, 0.0, 0.0]` uu).
+pub const VIEW_MODEL_ROTATION_ORIGIN_OFFSET: [f32; 3] = [150.0, 0.0, 0.0];
+/// Cooked class default `WillowWeapon.ViewModelRotationAmt` (`NATIVE_WEAPON_VISUALS.md` section 4).
+pub const VIEW_MODEL_ROTATION_AMT: f32 = 3.0;
+/// Cooked class default `WillowWeapon.ViewModelTranslationAmt` (`NATIVE_WEAPON_VISUALS.md` section 4).
+pub const VIEW_MODEL_TRANSLATION_AMT: f32 = 3.0;
+/// Cooked class default `WillowWeapon.LeadingSpeed` (`NATIVE_WEAPON_VISUALS.md` section 4).
+pub const VIEW_MODEL_LEADING_SPEED: f32 = 6.0;
+
+/// Native viewmodel look-lead sway driven by Borderlands 2's cooked class defaults
+/// (`ViewModelRotationOriginOffset = (150, 0, 0)`, `ViewModelRotationAmt = 3.0`,
+/// `ViewModelTranslationAmt = 3.0`, `LeadingSpeed = 6.0`; `docs/verification/NATIVE_WEAPON_VISUALS.md` section 4).
+///
+/// **Status (`AGENTS.md` rule 7):** The cooked constants are read from the game data; the exact combination formula
+/// was not read from native code (**UNVERIFIED** host approximation).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ViewModelSway {
+    yaw_lead_rad: f64,
+    pitch_lead_rad: f64,
+    pub rotation_origin_offset: [f32; 3],
+    pub rotation_amt: f32,
+    pub translation_amt: f32,
+    pub leading_speed: f32,
+    /// Maximum clamped yaw lead angle in radians (`~6.0°`, host guard; **UNVERIFIED**).
+    pub max_yaw_lead_rad: f32,
+    /// Maximum clamped pitch lead angle in radians (`~5.0°`, host guard; **UNVERIFIED**).
+    pub max_pitch_lead_rad: f32,
+}
+
+impl Default for ViewModelSway {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ViewModelSway {
+    const REST_EPS: f64 = 1e-6;
+
+    pub const fn new() -> Self {
+        Self {
+            yaw_lead_rad: 0.0,
+            pitch_lead_rad: 0.0,
+            rotation_origin_offset: VIEW_MODEL_ROTATION_ORIGIN_OFFSET,
+            rotation_amt: VIEW_MODEL_ROTATION_AMT,
+            translation_amt: VIEW_MODEL_TRANSLATION_AMT,
+            leading_speed: VIEW_MODEL_LEADING_SPEED,
+            max_yaw_lead_rad: 0.105,
+            max_pitch_lead_rad: 0.087,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.yaw_lead_rad = 0.0;
+        self.pitch_lead_rad = 0.0;
+    }
+
+    /// Advances viewmodel lag behind camera look deltas `(look_delta_yaw_rad, look_delta_pitch_rad)` over `dt`
+    /// seconds, damped during ADS by `(1.0 - 0.8 * ads_blend)` (**UNVERIFIED**). Non-finite inputs are ignored safely.
+    pub fn step(
+        &mut self,
+        dt: f32,
+        look_delta_yaw_rad: f32,
+        look_delta_pitch_rad: f32,
+        ads_blend: f32,
+    ) {
+        if !(dt.is_finite() && dt > 0.0) {
+            return;
+        }
+        let dt_f = f64::from(dt).min(0.25);
+        let speed = if self.leading_speed.is_finite() && self.leading_speed > 0.0 {
+            f64::from(self.leading_speed)
+        } else {
+            f64::from(VIEW_MODEL_LEADING_SPEED)
+        };
+        let ads = if ads_blend.is_finite() {
+            f64::from(ads_blend.clamp(0.0, 1.0))
+        } else {
+            0.0
+        };
+        let ads_scale = (1.0 - 0.8 * ads).clamp(0.2, 1.0);
+        let dyaw = if look_delta_yaw_rad.is_finite() {
+            f64::from(look_delta_yaw_rad).clamp(-0.5, 0.5)
+        } else {
+            0.0
+        };
+        let dpitch = if look_delta_pitch_rad.is_finite() {
+            f64::from(look_delta_pitch_rad).clamp(-0.5, 0.5)
+        } else {
+            0.0
+        };
+        let max_yaw = if self.max_yaw_lead_rad.is_finite() && self.max_yaw_lead_rad > 0.0 {
+            f64::from(self.max_yaw_lead_rad)
+        } else {
+            0.105
+        };
+        let max_pitch = if self.max_pitch_lead_rad.is_finite() && self.max_pitch_lead_rad > 0.0 {
+            f64::from(self.max_pitch_lead_rad)
+        } else {
+            0.087
+        };
+
+        // Turning right (+yaw) lags the viewmodel slightly behind (-yaw); turning up (+pitch) lags slightly down.
+        let inject_gain = 0.28 * ads_scale;
+        let next_yaw = (self.yaw_lead_rad - dyaw * inject_gain).clamp(-max_yaw, max_yaw);
+        let next_pitch = (self.pitch_lead_rad - dpitch * inject_gain).clamp(-max_pitch, max_pitch);
+
+        let decay = exp_f64(-speed * dt_f);
+        self.yaw_lead_rad = if next_yaw.is_finite() && (next_yaw * decay).abs() >= Self::REST_EPS {
+            next_yaw * decay
+        } else {
+            0.0
+        };
+        self.pitch_lead_rad =
+            if next_pitch.is_finite() && (next_pitch * decay).abs() >= Self::REST_EPS {
+                next_pitch * decay
+            } else {
+                0.0
+            };
+    }
+
+    /// Current camera-space sway `(pos_uu, [pitch, yaw, roll]_rad)` computed from `rotation_origin_offset`,
+    /// `rotation_amt`, and `translation_amt` (**UNVERIFIED**).
+    pub fn local_offset(&self) -> ([f32; 3], [f32; 3]) {
+        if self.yaw_lead_rad.abs() < Self::REST_EPS && self.pitch_lead_rad.abs() < Self::REST_EPS {
+            return ([0.0; 3], [0.0; 3]);
+        }
+        let rot_scale = if self.rotation_amt.is_finite() && self.rotation_amt >= 0.0 {
+            f64::from(self.rotation_amt) / f64::from(VIEW_MODEL_ROTATION_AMT)
+        } else {
+            1.0
+        };
+        let trans_scale = if self.translation_amt.is_finite() && self.translation_amt >= 0.0 {
+            f64::from(self.translation_amt)
+        } else {
+            f64::from(VIEW_MODEL_TRANSLATION_AMT)
+        };
+        let pivot_x = if self.rotation_origin_offset[0].is_finite() {
+            f64::from(self.rotation_origin_offset[0]).clamp(0.0, 300.0)
+        } else {
+            f64::from(VIEW_MODEL_ROTATION_ORIGIN_OFFSET[0])
+        };
+        let pivot_factor = (pivot_x / 150.0).clamp(0.0, 2.0);
+
+        let yaw = (self.yaw_lead_rad * rot_scale).clamp(-0.18, 0.18);
+        let pitch = (self.pitch_lead_rad * rot_scale).clamp(-0.15, 0.15);
+        let roll = (self.yaw_lead_rad * 0.45 * rot_scale).clamp(-0.12, 0.12);
+
+        // Lever-arm translation across right (Y) and up (Z) scaled by `ViewModelTranslationAmt` and pivot offset.
+        let dy = (self.yaw_lead_rad * trans_scale * 8.0 * pivot_factor).clamp(-3.5, 3.5);
+        let dz = (self.pitch_lead_rad * trans_scale * 6.5 * pivot_factor).clamp(-3.0, 3.0);
+
+        ([0.0, dy as f32, dz as f32], [pitch as f32, yaw as f32, roll as f32])
+    }
+
+    pub fn is_at_rest(&self) -> bool {
+        self.yaw_lead_rad == 0.0 && self.pitch_lead_rad == 0.0
+    }
+}
+
+/// Scalar material parameter driven by [`FiringGlowImpulse`] (`docs/verification/NATIVE_WEAPON_VISUALS.md` section 2).
+pub const GLOW_SCALE_MATERIAL_PARAM_NAME: &str = "p_EmissiveScale";
+/// Default per-shot emissive glow impulse (`WeaponTypeDefinition.FiringGlowImpulse = 0.25`).
+pub const FIRING_GLOW_IMPULSE: f32 = 0.25;
+/// Default cap on accumulated firing glow impulse (`WeaponTypeDefinition.MaxGlowImpulseScale = 5.0`).
+pub const MAX_GLOW_IMPULSE_SCALE: f32 = 5.0;
+/// Default hold delay before glow impulse begins decaying, seconds (`WeaponTypeDefinition.GlowImpulseDecayDelay = 0.2`).
+pub const GLOW_IMPULSE_DECAY_DELAY_S: f32 = 0.2;
+/// Default linear decay rate of glow impulse per second (`WeaponTypeDefinition.GlowImpulseDecayRate = 3.5`).
+pub const GLOW_IMPULSE_DECAY_RATE_PER_S: f32 = 3.5;
+/// Minimum change in `FinalGlowScale` that writes `p_EmissiveScale` (`NATIVE_WEAPON_VISUALS.md` section 2: `1e-8`).
+pub const GLOW_SCALE_UPDATE_EPS: f32 = 1e-8;
+
+/// Borderlands 2 per-weapon firing glow impulse (`docs/verification/NATIVE_WEAPON_VISUALS.md` section 2):
+/// - Each shot adds `firing_glow_impulse` (`+0.25`), capped at `max_glow_impulse_scale` (`5.0`), and resets the
+///   decay hold timer to `decay_delay_s` (`0.2 s`).
+/// - Each tick, once the hold delay has elapsed, `glow_impulse_scale` decays linearly by `decay_rate_per_s * dt`
+///   (`3.5 / s`, floor `0.0`), and `p_EmissiveScale = base_glow_scale * (1.0 + glow_impulse_scale)`.
+///
+/// **Status (`AGENTS.md` rule 7):** Read from native `Borderlands2.exe` code (`NATIVE_WEAPON_VISUALS.md` section 2);
+/// host application onto skinned weapon materials is **UNVERIFIED** in the running game.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FiringGlowImpulse {
+    pub base_glow_scale: f32,
+    pub final_glow_scale: f32,
+    pub glow_impulse_scale: f32,
+    pub decay_delay_remaining_s: f32,
+    pub firing_glow_impulse: f32,
+    pub max_glow_impulse_scale: f32,
+    pub decay_delay_s: f32,
+    pub decay_rate_per_s: f32,
+}
+
+impl Default for FiringGlowImpulse {
+    fn default() -> Self {
+        Self::new(1.0)
+    }
+}
+
+impl FiringGlowImpulse {
+    /// Creates a resting [`FiringGlowImpulse`] with `base_glow_scale` and Borderlands 2 class defaults
+    /// (`+0.25` per shot, cap `5.0`, `0.2 s` delay, `3.5 / s` decay).
+    pub fn new(base_glow_scale: f32) -> Self {
+        let base = if base_glow_scale.is_finite() && base_glow_scale >= 0.0 {
+            base_glow_scale
+        } else {
+            1.0
+        };
+        Self {
+            base_glow_scale: base,
+            final_glow_scale: base,
+            glow_impulse_scale: 0.0,
+            decay_delay_remaining_s: 0.0,
+            firing_glow_impulse: FIRING_GLOW_IMPULSE,
+            max_glow_impulse_scale: MAX_GLOW_IMPULSE_SCALE,
+            decay_delay_s: GLOW_IMPULSE_DECAY_DELAY_S,
+            decay_rate_per_s: GLOW_IMPULSE_DECAY_RATE_PER_S,
+        }
+    }
+
+    /// Adds one shot's `FiringGlowImpulse` (`+0.25`, capped at `MaxGlowImpulseScale = 5.0`) and resets the hold
+    /// timer to `GlowImpulseDecayDelay` (`0.2 s`).
+    pub fn on_shot(&mut self) {
+        let step = if self.firing_glow_impulse.is_finite() && self.firing_glow_impulse > 0.0 {
+            self.firing_glow_impulse
+        } else {
+            0.0
+        };
+        let cap = if self.max_glow_impulse_scale.is_finite() && self.max_glow_impulse_scale >= 0.0 {
+            self.max_glow_impulse_scale
+        } else {
+            MAX_GLOW_IMPULSE_SCALE
+        };
+        let cur = if self.glow_impulse_scale.is_finite() && self.glow_impulse_scale >= 0.0 {
+            self.glow_impulse_scale
+        } else {
+            0.0
+        };
+        self.glow_impulse_scale = (cur + step).min(cap);
+        self.decay_delay_remaining_s = if self.decay_delay_s.is_finite() && self.decay_delay_s >= 0.0
+        {
+            self.decay_delay_s
+        } else {
+            0.0
+        };
+        self.final_glow_scale = self.compute_final_scale();
+    }
+
+    /// Advances the decay delay and linear decay over `dt` seconds. Returns `Some(new_p_emissive_scale)` whenever
+    /// `final_glow_scale` changed by at least `1e-8`, else `None`.
+    pub fn tick(&mut self, dt: f32) -> Option<f32> {
+        if !(dt.is_finite() && dt > 0.0) {
+            return None;
+        }
+        if self.glow_impulse_scale > 0.0 {
+            let decay_dt = if self.decay_delay_remaining_s > 0.0 {
+                if dt <= self.decay_delay_remaining_s {
+                    self.decay_delay_remaining_s -= dt;
+                    0.0
+                } else {
+                    let rem = dt - self.decay_delay_remaining_s;
+                    self.decay_delay_remaining_s = 0.0;
+                    rem
+                }
+            } else {
+                dt
+            };
+            if decay_dt > 0.0 {
+                let rate = if self.decay_rate_per_s.is_finite() && self.decay_rate_per_s >= 0.0 {
+                    self.decay_rate_per_s
+                } else {
+                    0.0
+                };
+                self.glow_impulse_scale = (self.glow_impulse_scale - rate * decay_dt).max(0.0);
+            }
+        } else {
+            self.glow_impulse_scale = 0.0;
+            self.decay_delay_remaining_s = 0.0;
+        }
+        let next = self.compute_final_scale();
+        if (next - self.final_glow_scale).abs() >= GLOW_SCALE_UPDATE_EPS {
+            self.final_glow_scale = next;
+            Some(next)
+        } else {
+            None
+        }
+    }
+
+    /// Current `p_EmissiveScale = BaseGlowScale * (1.0 + GlowImpulseScale)`.
+    pub fn emissive_scale(&self) -> f32 {
+        self.final_glow_scale
+    }
+
+    /// Resets the firing glow impulse back to `base_glow_scale` (e.g. on weapon equip/switch).
+    pub fn reset(&mut self) {
+        self.glow_impulse_scale = 0.0;
+        self.decay_delay_remaining_s = 0.0;
+        self.final_glow_scale = self.compute_final_scale();
+    }
+
+    fn compute_final_scale(&self) -> f32 {
+        let base = if self.base_glow_scale.is_finite() && self.base_glow_scale >= 0.0 {
+            self.base_glow_scale
+        } else {
+            1.0
+        };
+        let imp = if self.glow_impulse_scale.is_finite() && self.glow_impulse_scale >= 0.0 {
+            self.glow_impulse_scale
+        } else {
+            0.0
+        };
+        base * (1.0 + imp)
+    }
+}
 
 /// Summary diagnostics for Maya's natively loaded first-person arms.
 #[non_exhaustive]
@@ -1109,9 +1426,255 @@ fn build_skinned_material_spec_from_resolved_inner(
     )
 }
 
+/// 3-zone `Master_Player` colour ramp decoded from `Char_Siren.Mati_Siren_Hands` in `GD_Siren_Streaming_SF.upk`
+/// (**UNVERIFIED** clean-room host visual approximation matching `inventory_scene.rs`).
+#[derive(Debug, Clone, Copy)]
+struct ArmsMasterPlayerZone {
+    midtone: [f32; 3],
+    hilight: [f32; 3],
+    shadow: [f32; 3],
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ArmsMasterPlayerParams {
+    zone_a: ArmsMasterPlayerZone,
+    zone_b: ArmsMasterPlayerZone,
+    zone_c: ArmsMasterPlayerZone,
+    shadows_intensity: f32,
+    highlights_intensity: f32,
+}
+
+fn read_arms_master_player_params(pkg: &Package, mat_path: &str) -> Option<ArmsMasterPlayerParams> {
+    let target = if mat_path.is_empty() || mat_path.eq_ignore_ascii_case("None") {
+        "Char_Siren.Mati_Siren_Hands"
+    } else {
+        mat_path
+    };
+    let mut exp_idx = None;
+    for i in 1..=pkg.exports.len() {
+        let Ok(idx) = i32::try_from(i) else { break };
+        let Ok(obj) = pkg.object(idx) else { continue };
+        if obj.class == 0 {
+            continue;
+        }
+        let Ok(cls) = pkg.path_of(obj.class) else { continue };
+        if !cls.ends_with("MaterialInstanceConstant") {
+            continue;
+        }
+        if pkg
+            .path_of(idx)
+            .is_ok_and(|p| p.eq_ignore_ascii_case(target) || p.eq_ignore_ascii_case("Char_Siren.Mati_Siren_Hands"))
+        {
+            exp_idx = Some(idx);
+            break;
+        }
+    }
+    let exp = exp_idx?;
+    let mut typer = SchemaTyper::new_empty();
+    let _ = typer.add_text(
+        "VectorParameterValues=StructProperty:VectorParameterValue\n\
+         ScalarParameterValues=StructProperty:ScalarParameterValue\n",
+    );
+    let walked = props::read_tagged(pkg, exp, 4, &typer).ok()?;
+
+    let mut vectors: Vec<(String, [f32; 3])> = Vec::new();
+    let mut scalars: Vec<(String, f32)> = Vec::new();
+    for entry in &walked.entries {
+        if entry.name == "VectorParameterValues"
+            && let PropValue::Array(items) = &entry.value
+        {
+            for item in items {
+                let PropValue::Struct { fields, .. } = item else { continue };
+                let mut name = None;
+                let mut rgb = None;
+                for f in fields {
+                    if f.name == "ParameterName"
+                        && let PropValue::Name(n) = &f.value
+                    {
+                        name = Some(n.clone());
+                    } else if f.name == "ParameterValue"
+                        && let PropValue::Struct { fields: cf, .. } = &f.value
+                    {
+                        let mut r = 1.0f32;
+                        let mut g = 1.0f32;
+                        let mut b = 1.0f32;
+                        for c in cf {
+                            if let PropValue::Float(v) = c.value
+                                && v.is_finite()
+                            {
+                                match c.name.as_str() {
+                                    "R" => r = v.max(0.0),
+                                    "G" => g = v.max(0.0),
+                                    "B" => b = v.max(0.0),
+                                    _ => {}
+                                }
+                            }
+                        }
+                        rgb = Some([r, g, b]);
+                    }
+                }
+                if let (Some(n), Some(c)) = (name, rgb) {
+                    vectors.push((n, c));
+                }
+            }
+        } else if entry.name == "ScalarParameterValues"
+            && let PropValue::Array(items) = &entry.value
+        {
+            for item in items {
+                let PropValue::Struct { fields, .. } = item else { continue };
+                let mut name = None;
+                let mut val = None;
+                for f in fields {
+                    if f.name == "ParameterName"
+                        && let PropValue::Name(n) = &f.value
+                    {
+                        name = Some(n.clone());
+                    } else if f.name == "ParameterValue"
+                        && let PropValue::Float(v) = f.value
+                        && v.is_finite()
+                    {
+                        val = Some(v);
+                    }
+                }
+                if let (Some(n), Some(v)) = (name, val) {
+                    scalars.push((n, v));
+                }
+            }
+        }
+    }
+    if vectors.is_empty() {
+        return None;
+    }
+    let vec_param = |key: &str, default: [f32; 3]| -> [f32; 3] {
+        vectors
+            .iter()
+            .rev()
+            .find(|(n, _)| n.eq_ignore_ascii_case(key))
+            .map_or(default, |(_, c)| *c)
+    };
+    let sca_param = |key: &str, default: f32| -> f32 {
+        scalars
+            .iter()
+            .rev()
+            .find(|(n, _)| n.eq_ignore_ascii_case(key))
+            .map_or(default, |(_, v)| *v)
+    };
+    let zone = |letter: &str| -> ArmsMasterPlayerZone {
+        let mid = vec_param(&format!("p_{letter}ColorMidtone"), [1.0, 1.0, 1.0]);
+        let hi = vec_param(&format!("p_{letter}ColorHilight"), mid);
+        let sh = vec_param(&format!("p_{letter}ColorShadow"), mid);
+        ArmsMasterPlayerZone {
+            midtone: mid,
+            hilight: hi,
+            shadow: sh,
+        }
+    };
+    Some(ArmsMasterPlayerParams {
+        zone_a: zone("A"),
+        zone_b: zone("B"),
+        zone_c: zone("C"),
+        shadows_intensity: sca_param("p_ShadowsIntensity", 1.0).clamp(0.0, 2.5),
+        highlights_intensity: sca_param("p_HighlightsIntensity", 1.0).clamp(0.0, 2.5),
+    })
+}
+
+/// Bakes `Master_Player` 3-zone paint (`Mati_Siren_Hands` + two-half `SirenHands_Msk`) onto Maya's first-person
+/// diffuse texture while leaving unmasked skin and blue Siren tattoo pixels untouched (**UNVERIFIED**).
+fn bake_siren_hands_master_player_skin(
+    diffuse: &mut TextureAsset,
+    masks: &TextureAsset,
+    params: &ArmsMasterPlayerParams,
+) {
+    let srgb_to_linear: [f32; 256] =
+        std::array::from_fn(|i| pow_f32(f32::from(i as u8) / 255.0, 2.2));
+    const LUT_STEPS: usize = 4096;
+    let linear_to_srgb_lut: Vec<u8> = (0..=LUT_STEPS)
+        .map(|i| {
+            let s = pow_f32((i as f32 / LUT_STEPS as f32).clamp(0.0, 1.0), 1.0 / 2.2);
+            trunc_i32_f64(f64::from(s) * 255.0 + 0.5).clamp(0, 255) as u8
+        })
+        .collect();
+    let to_srgb = |v: f32| -> u8 {
+        let idx = trunc_i32_f64(f64::from(v.clamp(0.0, 1.0)) * (LUT_STEPS as f64) + 0.5)
+            .clamp(0, LUT_STEPS as i32) as usize;
+        linear_to_srgb_lut[idx]
+    };
+    let lerp3 = |a: [f32; 3], b: [f32; 3], t: f32| -> [f32; 3] {
+        let inv = 1.0 - t;
+        [a[0] * inv + b[0] * t, a[1] * inv + b[1] * t, a[2] * inv + b[2] * t]
+    };
+    let eval_zone = |z: &ArmsMasterPlayerZone, high: f32, low: f32| -> [f32; 3] {
+        let mh = lerp3(z.midtone, z.hilight, high);
+        lerp3(mh, z.shadow, low)
+    };
+
+    for d_mip in &mut diffuse.mips {
+        let Some(m_mip) = masks
+            .mips
+            .iter()
+            .find(|m| m.width == d_mip.width && m.height == d_mip.height)
+            .or_else(|| masks.mips.first())
+        else {
+            continue;
+        };
+        if d_mip.width == 0 || d_mip.height == 0 || m_mip.width == 0 || m_mip.height == 0 {
+            continue;
+        }
+        let same_dim = m_mip.width == d_mip.width && m_mip.height == d_mip.height;
+        let dw = d_mip.width as usize;
+        let dh = d_mip.height as usize;
+        let mw = m_mip.width as usize;
+        let mh = m_mip.height as usize;
+        let Some(d_needed) = dw.checked_mul(dh).and_then(|n| n.checked_mul(4)) else {
+            continue;
+        };
+        let Some(m_needed) = mw.checked_mul(mh).and_then(|n| n.checked_mul(4)) else {
+            continue;
+        };
+        if d_mip.rgba.len() < d_needed || m_mip.rgba.len() < m_needed {
+            continue;
+        }
+        let half_mw = (mw / 2).max(1);
+        for y in 0..dh {
+            let my = if same_dim { y } else { (y * mh) / dh };
+            for x in 0..dw {
+                let mx = if same_dim { x } else { (x * mw) / dw };
+                let mx_light = (mx / 2).min(half_mw - 1);
+                let mx_zone = (half_mw + mx / 2).min(mw - 1);
+                let zone_off = (my * mw + mx_zone) * 4;
+                let za_w = f32::from(m_mip.rgba[zone_off]) / 255.0;
+                let zb_w = f32::from(m_mip.rgba[zone_off + 1]) / 255.0;
+                let zc_w = f32::from(m_mip.rgba[zone_off + 2]) / 255.0;
+                if za_w <= 1e-3 && zb_w <= 1e-3 && zc_w <= 1e-3 {
+                    continue;
+                }
+                let light_off = (my * mw + mx_light) * 4;
+                let high = (f32::from(m_mip.rgba[light_off]) / 255.0 * params.highlights_intensity)
+                    .clamp(0.0, 1.0);
+                let low = (f32::from(m_mip.rgba[light_off + 1]) / 255.0 * params.shadows_intensity)
+                    .clamp(0.0, 1.0);
+
+                let mut paint = [1.0f32, 1.0, 1.0];
+                paint = lerp3(paint, eval_zone(&params.zone_a, high, low), za_w);
+                paint = lerp3(paint, eval_zone(&params.zone_b, high, low), zb_w);
+                paint = lerp3(paint, eval_zone(&params.zone_c, high, low), zc_w);
+
+                let d_off = (y * dw + x) * 4;
+                let dr = srgb_to_linear[usize::from(d_mip.rgba[d_off])] * paint[0];
+                let dg = srgb_to_linear[usize::from(d_mip.rgba[d_off + 1])] * paint[1];
+                let db = srgb_to_linear[usize::from(d_mip.rgba[d_off + 2])] * paint[2];
+                d_mip.rgba[d_off] = to_srgb(dr);
+                d_mip.rgba[d_off + 1] = to_srgb(dg);
+                d_mip.rgba[d_off + 2] = to_srgb(db);
+            }
+        }
+    }
+}
+
 /// Resolves per-section native GPU [`SkinnedMaterialSpec`]s for Maya's first-person arms mesh (`Hands_Siren`),
-/// preserving raw GPU `BC1/BC3` textures with automatic `DLC/Mancana` Ultra HD `Remaster_*` upgrade and direct
-/// fallback to `GD_Siren_Streaming_SF.upk` when available (**UNVERIFIED**).
+/// preserving raw GPU `BC1/BC3` textures with automatic `DLC/Mancana` Ultra HD `Remaster_*` upgrade, baking
+/// `Master_Player` 3-zone paint from `Mati_Siren_Hands` + `SirenHands_Msk` so Maya's Siren blue accents, glove,
+/// yellow sleeve, and blue forearm tattoos render faithfully (**UNVERIFIED**).
 pub fn resolve_arms_material_specs(
     cooked: &Path,
     material_paths: &[String],
@@ -1150,10 +1713,12 @@ pub fn resolve_arms_material_specs(
         );
         // Direct Siren hands texture fallback when `Mati_Siren_Hands` wasn't indexed in DefStore yet
         // (checks `DLC/Mancana` `Remaster_Char_Siren.Texture.SirenHands_*` first, then `GD_Siren_Streaming_SF.upk`).
-        if spec.gpu_diffuse.is_none()
-            && spec.base.diffuse.is_none()
-            && mat_path.to_ascii_lowercase().contains("siren_hands")
-        {
+        let lower_mat = mat_path.to_ascii_lowercase();
+        let is_siren_hands_mat = lower_mat.contains("siren_hands")
+            || lower_mat.contains("hands_siren")
+            || lower_mat.is_empty()
+            || lower_mat == "none";
+        if spec.gpu_diffuse.is_none() && spec.base.diffuse.is_none() && is_siren_hands_mat {
             spec = spec.with_gpu_diffuse(decode_gpu_texture_with_pkg_fallback(
                 defs,
                 scene,
@@ -1163,10 +1728,7 @@ pub fn resolve_arms_material_specs(
                 max_mip_dim,
             ));
         }
-        if spec.gpu_normal.is_none()
-            && spec.base.normal.is_none()
-            && mat_path.to_ascii_lowercase().contains("siren_hands")
-        {
+        if spec.gpu_normal.is_none() && spec.base.normal.is_none() && is_siren_hands_mat {
             spec = spec.with_gpu_normal(decode_gpu_texture_with_pkg_fallback(
                 defs,
                 scene,
@@ -1175,6 +1737,31 @@ pub fn resolve_arms_material_specs(
                 pkg,
                 max_mip_dim,
             ));
+        }
+        // Bake `Master_Player` 3-zone paint from `Mati_Siren_Hands` + `SirenHands_Msk` onto the diffuse map
+        // while keeping unmasked skin and glowing blue Siren tattoos untouched (**UNVERIFIED**).
+        if is_siren_hands_mat
+            && let Some(sp) = pkg
+            && let Some(skin_params) = read_arms_master_player_params(sp, mat_path)
+            && let Some(masks_gpu) = decode_gpu_texture_with_pkg_fallback(
+                defs,
+                scene,
+                library,
+                "Char_Siren.Texture.SirenHands_Msk",
+                pkg,
+                max_mip_dim,
+            )
+            && let Ok(masks_rgba) = masks_gpu.to_rgba()
+        {
+            let diff_rgba = spec
+                .base
+                .diffuse
+                .clone()
+                .or_else(|| spec.gpu_diffuse.as_ref().and_then(|g| g.clone().to_rgba().ok()));
+            if let Some(mut diff) = diff_rgba {
+                bake_siren_hands_master_player_skin(&mut diff, &masks_rgba, &skin_params);
+                spec = spec.with_gpu_diffuse(Some(GpuTexture::Rgba(diff)));
+            }
         }
         out.push(spec);
     }
@@ -1415,7 +2002,7 @@ pub fn load_native_maya_arms(
         .ok_or_else(|| format!("{SIREN_HANDS_PATH} has no {CAMERA_BONE} bone"))?;
 
     let tree = load_tree(defs, space, HANDS_TREE).unwrap_or_else(|_| TreeDef::empty(HANDS_TREE));
-    let materials = resolve_arms_materials(
+    let material_specs = resolve_arms_material_specs(
         cooked,
         &native.material_paths,
         defs,
@@ -1424,8 +2011,14 @@ pub fn load_native_maya_arms(
         library,
         Some(&pkg),
     );
-    let diffuse_textures = materials.iter().filter(|m| m.diffuse.is_some()).count();
-    let normal_textures = materials.iter().filter(|m| m.normal.is_some()).count();
+    let diffuse_textures = material_specs
+        .iter()
+        .filter(|m| m.base.diffuse.is_some() || m.gpu_diffuse.is_some())
+        .count();
+    let normal_textures = material_specs
+        .iter()
+        .filter(|m| m.base.normal.is_some() || m.gpu_normal.is_some())
+        .count();
 
     let loaded_native_clips = load_siren_hands_anim_sets(cooked)
         .ok()
@@ -1468,7 +2061,7 @@ pub fn load_native_maya_arms(
         bones: arms.skeleton.bone_count(),
         vertices: arms.mesh.vertices.len(),
         triangles: arms.mesh.triangle_count(),
-        materials: materials.len(),
+        materials: material_specs.len(),
         diffuse_textures,
         normal_textures,
         procedural_pose,
@@ -1478,7 +2071,7 @@ pub fn load_native_maya_arms(
         has_phaselock_fail,
     };
 
-    let layer = ArmsLayer::new(arms).with_materials(materials);
+    let layer = ArmsLayer::new(arms).with_material_specs(material_specs);
     Ok((layer, report))
 }
 
@@ -1974,7 +2567,7 @@ pub fn evaluate_procedural_arms_pose(
     action_progress: f64,
     family: WeaponFamily,
 ) -> Result<Pose, String> {
-    evaluate_procedural_arms_pose_with_combat(
+    evaluate_procedural_arms_pose_inner(
         skeleton,
         camera_bone,
         time_s,
@@ -1982,6 +2575,30 @@ pub fn evaluate_procedural_arms_pose(
         action_progress,
         family,
         CombatViewmodelPose::default(),
+        false,
+    )
+}
+
+/// [`evaluate_procedural_arms_pose`] extended with Maya's `unarmed` stance flag so procedural fallback places her
+/// Siren-tattooed left forearm and open hand prominently in the lower-left foreground when unarmed (**UNVERIFIED**).
+pub fn evaluate_procedural_arms_pose_for_stance(
+    skeleton: &Skeleton,
+    camera_bone: usize,
+    time_s: f64,
+    action: ArmsAction,
+    action_progress: f64,
+    family: WeaponFamily,
+    unarmed: bool,
+) -> Result<Pose, String> {
+    evaluate_procedural_arms_pose_inner(
+        skeleton,
+        camera_bone,
+        time_s,
+        action,
+        action_progress,
+        family,
+        CombatViewmodelPose::default(),
+        unarmed,
     )
 }
 
@@ -1996,6 +2613,29 @@ pub fn evaluate_procedural_arms_pose_with_combat(
     action_progress: f64,
     family: WeaponFamily,
     combat: CombatViewmodelPose,
+) -> Result<Pose, String> {
+    evaluate_procedural_arms_pose_inner(
+        skeleton,
+        camera_bone,
+        time_s,
+        action,
+        action_progress,
+        family,
+        combat,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_procedural_arms_pose_inner(
+    skeleton: &Skeleton,
+    camera_bone: usize,
+    time_s: f64,
+    action: ArmsAction,
+    action_progress: f64,
+    family: WeaponFamily,
+    combat: CombatViewmodelPose,
+    unarmed: bool,
 ) -> Result<Pose, String> {
     let mut locals = skeleton.bind.clone();
     let find = |name: &str| {
@@ -2039,11 +2679,21 @@ pub fn evaluate_procedural_arms_pose_with_combat(
     let env = sin_f64(std::f64::consts::PI * p).clamp(0.0, 1.0);
 
     // Right hand grip target in Camera space (+X forward, +Y right, +Z up).
-    let (mut r_cam, mut l_cam) = match family {
-        WeaponFamily::Pistol => ([31.0, 12.8, -13.0], [27.0, 6.5, -15.5]),
-        WeaponFamily::Smg => ([30.5, 12.2, -13.5], [38.0, 4.5, -14.0]),
-        WeaponFamily::AssaultRifle | WeaponFamily::SniperRifle => ([30.0, 12.5, -14.0], [41.0, 4.5, -13.5]),
-        WeaponFamily::Shotgun | WeaponFamily::Launcher => ([29.5, 12.8, -14.2], [40.0, 4.0, -14.5]),
+    // When unarmed, sweep Maya's Siren-tattooed left forearm and open hand boldly across the lower-left foreground
+    // (**UNVERIFIED** host procedural framing).
+    let (mut r_cam, mut l_cam) = if unarmed {
+        ([24.0, 12.5, -17.5], [26.0, -9.0, -8.5])
+    } else {
+        match family {
+            WeaponFamily::Pistol => ([31.0, 12.8, -13.0], [27.0, 6.5, -15.5]),
+            WeaponFamily::Smg => ([30.5, 12.2, -13.5], [38.0, 4.5, -14.0]),
+            WeaponFamily::AssaultRifle | WeaponFamily::SniperRifle => {
+                ([30.0, 12.5, -14.0], [41.0, 4.5, -13.5])
+            }
+            WeaponFamily::Shotgun | WeaponFamily::Launcher => {
+                ([29.5, 12.8, -14.2], [40.0, 4.0, -14.5])
+            }
+        }
     };
 
     r_cam[1] += breath_y;
@@ -2053,7 +2703,7 @@ pub fn evaluate_procedural_arms_pose_with_combat(
 
     let mut r_pitch = 0.0f64;
     let mut r_roll = 0.0f64;
-    let mut l_splay = 0.0f64;
+    let mut l_splay = if unarmed { 0.65f64 } else { 0.0f64 };
 
     match action {
         ArmsAction::Fire => {
@@ -2454,6 +3104,12 @@ pub struct LoadoutVisuals {
     active: usize,
     last_weapon_world: Option<Affine>,
     combat_pose: CombatViewmodelPose,
+    /// Optional preferred colour attachment format (e.g. `wgpu::TextureFormat::Rgba16Float` for HDR scene passes).
+    preferred_target_format: Option<wgpu::TextureFormat>,
+    /// Optional explicit horizontal first-person `ForegroundFOV` override in degrees (`10.0..=120.0`).
+    viewmodel_fov_override_deg: Option<f32>,
+    /// Per-shot emissive glow impulse state (`p_EmissiveScale`, `NATIVE_WEAPON_VISUALS.md` section 2).
+    glow_impulse: FiringGlowImpulse,
 }
 
 impl LoadoutVisuals {
@@ -2463,7 +3119,68 @@ impl LoadoutVisuals {
             active: 0,
             last_weapon_world: None,
             combat_pose: CombatViewmodelPose::default(),
+            preferred_target_format: None,
+            viewmodel_fov_override_deg: None,
+            glow_impulse: FiringGlowImpulse::default(),
         }
+    }
+
+    /// Sets a preferred render target format (e.g. `wgpu::TextureFormat::Rgba16Float` for HDR scene rendering)
+    /// honored by [`LoadoutVisuals::attach`] and [`LoadoutVisuals::sync_slots`].
+    pub fn with_target_format(mut self, format: wgpu::TextureFormat) -> Self {
+        self.preferred_target_format = Some(format);
+        self
+    }
+
+    /// Updates or clears the preferred render target format before GPU attachment.
+    pub fn set_target_format(&mut self, format: Option<wgpu::TextureFormat>) {
+        self.preferred_target_format = format;
+    }
+
+    /// Returns the attached active weapon GPU pipeline's target format, or the configured preferred target format.
+    pub fn target_format(&self) -> Option<wgpu::TextureFormat> {
+        self.active_slot()
+            .and_then(|s| s.gpu.as_ref())
+            .map(|g| g.shared_pipelines().target_format())
+            .or(self.preferred_target_format)
+    }
+
+    /// Overrides the horizontal first-person `ForegroundFOV` in degrees (`10.0..=120.0`), or pass `None` to match
+    /// Borderlands 2's cooked per-family `FirstPersonMeshFOV` (`45°` Pistol/Shotgun/AR, `50°` SMG).
+    pub fn set_viewmodel_fov_deg(&mut self, fov_deg: Option<f32>) {
+        self.viewmodel_fov_override_deg =
+            fov_deg.filter(|f| f.is_finite() && *f >= 10.0 && *f <= 120.0);
+    }
+
+    /// Active horizontal first-person `ForegroundFOV` in degrees matching [`ArmsLayer::effective_viewmodel_fov_deg`].
+    pub fn effective_viewmodel_fov_deg(&self) -> f32 {
+        self.viewmodel_fov_override_deg
+            .unwrap_or_else(|| foreground_fov_for_stance(self.active_family(), false))
+    }
+
+    /// Triggers one shot's firing glow impulse (`+0.25`, cap `5.0`, `0.2 s` delay; `NATIVE_WEAPON_VISUALS.md` sec 2).
+    pub fn on_weapon_fired(&mut self) {
+        self.glow_impulse.on_shot();
+    }
+
+    /// Advances the firing glow impulse decay by `dt` seconds, returning `Some(p_emissive_scale)` on update.
+    pub fn tick_glow_impulse(&mut self, dt: f32) -> Option<f32> {
+        self.glow_impulse.tick(dt)
+    }
+
+    /// Current weapon `p_EmissiveScale` multiplier (`BaseGlowScale * (1.0 + GlowImpulseScale)`).
+    pub fn emissive_scale(&self) -> f32 {
+        self.glow_impulse.emissive_scale()
+    }
+
+    /// Read-only access to the weapon's [`FiringGlowImpulse`] state.
+    pub fn glow_impulse(&self) -> &FiringGlowImpulse {
+        &self.glow_impulse
+    }
+
+    /// Mutable access to the weapon's [`FiringGlowImpulse`] state.
+    pub fn glow_impulse_mut(&mut self) -> &mut FiringGlowImpulse {
+        &mut self.glow_impulse
     }
 
     /// Builder setting ADS iron-sight centering, melee slash arc, and grenade throw dip weights
@@ -2492,8 +3209,9 @@ impl LoadoutVisuals {
     }
 
     pub fn set_active(&mut self, index: usize) {
-        if index < self.slots.len() {
+        if index < self.slots.len() && self.active != index {
             self.active = index;
+            self.glow_impulse.reset();
         }
     }
 
@@ -2525,15 +3243,17 @@ impl LoadoutVisuals {
             .unwrap_or(WeaponOpticKind::IronSights)
     }
 
-    /// Uploads every assembled weapon slot to the GPU.
+    /// Uploads every assembled weapon slot to the GPU, honoring [`LoadoutVisuals::with_target_format`]
+    /// (including HDR `wgpu::TextureFormat::Rgba16Float`).
     pub fn attach(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         format: wgpu::TextureFormat,
     ) -> Result<(), String> {
+        let effective_format = self.preferred_target_format.unwrap_or(format);
         for slot in self.slots.iter_mut().flatten() {
-            slot.attach(device, queue, format)?;
+            slot.attach(device, queue, effective_format)?;
         }
         Ok(())
     }
@@ -2549,6 +3269,7 @@ impl LoadoutVisuals {
         format: wgpu::TextureFormat,
         builder: &mut dyn FnMut(usize, &LoadoutSlot) -> Result<WeaponVisualSlot, String>,
     ) {
+        let effective_format = self.preferred_target_format.unwrap_or(format);
         let mut old: Vec<Option<WeaponVisualSlot>> = std::mem::take(&mut self.slots);
         let mut next: Vec<Option<WeaponVisualSlot>> = Vec::with_capacity(updated_slots.len());
         for (idx, slot) in updated_slots.iter().enumerate() {
@@ -2565,7 +3286,7 @@ impl LoadoutVisuals {
             match builder(idx, slot) {
                 Ok(mut visual) => {
                     visual.key = Some(wanted_key);
-                    if visual.attach(device, queue, format).is_ok() {
+                    if visual.attach(device, queue, effective_format).is_ok() {
                         next.push(Some(visual));
                     } else {
                         next.push(None);
@@ -2625,7 +3346,16 @@ impl LoadoutVisuals {
         }
         let align = weapon_bone_local_alignment(family);
         let eye = Placement::new(view.eye, view.rotation, 1.0, [1.0; 3]).affine()?;
-        let base_cam = Placement::new([34.0, 12.0, -14.0], Rotator::default(), 1.0, [1.0; 3]).affine()?;
+        // Lower-right 3/4 FPS pocket with slight inward cant when no arms rig drives `R_Weapon_Bone` (**UNVERIFIED**).
+        let (base_pos, base_rot) = match family {
+            WeaponFamily::Pistol => ([39.0, 14.5, -12.0], Rotator::new(0, -1024, 0)),
+            WeaponFamily::Smg => ([36.0, 13.5, -13.0], Rotator::new(0, -768, 0)),
+            WeaponFamily::Shotgun => ([37.0, 14.0, -13.0], Rotator::new(0, -768, 0)),
+            WeaponFamily::AssaultRifle | WeaponFamily::SniperRifle | WeaponFamily::Launcher => {
+                ([37.5, 13.0, -13.0], Rotator::new(0, -768, 0))
+            }
+        };
+        let base_cam = Placement::new(base_pos, base_rot, 1.0, [1.0; 3]).affine()?;
         let effective_feel = apply_combat_pose_to_feel(family, feel_offset, self.combat_pose);
         let feel = feel_local_affine(effective_feel.0, effective_feel.1);
         let world = align.then(&base_cam).then(&feel).then(&eye);
@@ -2687,13 +3417,14 @@ impl LoadoutVisuals {
             return Ok(());
         };
         self.last_weapon_world = Some(weapon_world);
+        let arms_fov = f64::from(self.effective_viewmodel_fov_deg());
         let Some(slot) = self.slots.get_mut(self.active).and_then(Option::as_mut) else {
             return Ok(());
         };
         let Some(gpu) = slot.gpu.as_mut() else {
             return Ok(());
         };
-        let Some(arms_vp) = ArmsLayer::view_projection(view, size) else {
+        let Some(arms_vp) = ArmsLayer::view_projection_with_fov(view, size, arms_fov) else {
             return Ok(());
         };
         gpu.skin(queue, encoder, &slot.bind_palette, &weapon_world.to_engine())?;
@@ -3575,6 +4306,103 @@ mod w2_tests {
         for (idx, want) in expected.into_iter().enumerate() {
             visuals.set_active(idx);
             assert_eq!(visuals.active_optic_kind(), want, "slot {idx}");
+        }
+    }
+
+    #[test]
+    fn p3_firing_glow_impulse_matches_native_scale_cap_delay_and_decay() {
+        let mut glow = FiringGlowImpulse::new(2.0);
+        assert_eq!(GLOW_SCALE_MATERIAL_PARAM_NAME, "p_EmissiveScale");
+        assert!((glow.emissive_scale() - 2.0).abs() < 1e-6);
+
+        // One shot: +0.25 impulse -> Base * (1 + 0.25) = 2.5.
+        glow.on_shot();
+        assert!((glow.glow_impulse_scale - 0.25).abs() < 1e-6);
+        assert!((glow.emissive_scale() - 2.5).abs() < 1e-6);
+
+        // Hold for 0.15 s (< 0.2 s delay): stays at 2.5, returns None.
+        assert_eq!(glow.tick(0.15), None);
+        assert!((glow.emissive_scale() - 2.5).abs() < 1e-6);
+
+        // Another 0.10 s -> 0.05 s past delay -> decays by 3.5 * 0.05 = 0.175 -> impulse = 0.075 -> scale = 2.15.
+        let updated = glow.tick(0.10).expect("scale must update after delay");
+        assert!((glow.glow_impulse_scale - 0.075).abs() < 1e-5);
+        assert!((updated - 2.15).abs() < 1e-4);
+
+        // Rapid burst saturates cleanly at MaxGlowImpulseScale = 5.0 -> scale = Base * 6.0 = 12.0.
+        for _ in 0..40 {
+            glow.on_shot();
+        }
+        assert!((glow.glow_impulse_scale - 5.0).abs() < 1e-6);
+        assert!((glow.emissive_scale() - 12.0).abs() < 1e-5);
+
+        // Non-finite / negative dt are safe no-ops; full decay returns cleanly to Base = 2.0.
+        assert_eq!(glow.tick(f32::NAN), None);
+        assert_eq!(glow.tick(-1.0), None);
+        let _ = glow.tick(3.0);
+        assert_eq!(glow.glow_impulse_scale, 0.0);
+        assert!((glow.emissive_scale() - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn p3_viewmodel_sway_tracks_look_lag_damps_in_ads_and_converges_to_rest() {
+        let mut hip = ViewModelSway::new();
+        let mut ads = ViewModelSway::new();
+        assert_eq!(hip.rotation_origin_offset, [150.0, 0.0, 0.0]);
+        assert_eq!(hip.rotation_amt, 3.0);
+        assert_eq!(hip.translation_amt, 3.0);
+        assert_eq!(hip.leading_speed, 6.0);
+        assert!(hip.is_at_rest());
+
+        hip.step(1.0 / 60.0, 0.12, 0.06, 0.0);
+        ads.step(1.0 / 60.0, 0.12, 0.06, 1.0);
+        let (hp, hr) = hip.local_offset();
+        let (ap, ar) = ads.local_offset();
+        assert!(hp[1].abs() > 0.0 && hr[1].abs() > 0.0 && hr[0].abs() > 0.0);
+        assert!(ap[1].abs() < hp[1].abs() && ar[1].abs() < hr[1].abs());
+
+        // Non-finite inputs are safe no-ops.
+        hip.step(f32::NAN, f32::INFINITY, f32::NEG_INFINITY, f32::NAN);
+        assert!(hip.local_offset().0.iter().all(|v| v.is_finite()));
+        assert!(hip.local_offset().1.iter().all(|v| v.is_finite()));
+
+        // Converges cleanly to rest after settling.
+        for _ in 0..240 {
+            hip.step(1.0 / 60.0, 0.0, 0.0, 0.0);
+        }
+        assert!(hip.is_at_rest());
+        assert_eq!(hip.local_offset(), ([0.0; 3], [0.0; 3]));
+    }
+
+    #[test]
+    fn p3_loadout_visuals_uses_per_family_foreground_fov_glow_and_hdr_format() {
+        let make_slot = |title: &str, family: WeaponFamily| -> WeaponVisualSlot {
+            let assembled = native_skeletal_weapon_to_assembled(&synthetic_nongestalt_native_mesh())
+                .expect("synthetic weapon assembled");
+            WeaponVisualSlot::from_assembled(title, family, assembled, Vec::new()).expect("slot")
+        };
+        let mut visuals = LoadoutVisuals::new(vec![
+            Some(make_slot("Starter Pistol", WeaponFamily::Pistol)),
+            Some(make_slot("Hyperion SMG", WeaponFamily::Smg)),
+        ])
+        .with_target_format(wgpu::TextureFormat::Rgba16Float);
+
+        assert_eq!(visuals.target_format(), Some(wgpu::TextureFormat::Rgba16Float));
+        assert_eq!(visuals.effective_viewmodel_fov_deg(), 45.0);
+        visuals.on_weapon_fired();
+        assert!((visuals.emissive_scale() - 1.25).abs() < 1e-6);
+
+        // Switching to SMG updates ForegroundFOV to 50.0 and resets glow impulse.
+        visuals.set_active(1);
+        assert_eq!(visuals.effective_viewmodel_fov_deg(), 50.0);
+        assert!((visuals.emissive_scale() - 1.0).abs() < 1e-6);
+
+        // Headless HDR attachment check when a GPU adapter is present.
+        if let Some((device, queue, _errors)) = crate::anim::gpu::tests::headless() {
+            visuals
+                .attach(&device, &queue, wgpu::TextureFormat::Bgra8UnormSrgb)
+                .expect("HDR Rgba16Float LoadoutVisuals attach");
+            assert_eq!(visuals.target_format(), Some(wgpu::TextureFormat::Rgba16Float));
         }
     }
 }
