@@ -152,7 +152,7 @@ struct Globals {
     camera_pos: vec4<f32>,
     // xyz = primary linear height-fog colour, w = primary fog extinction_distance (uu)
     fog_color: vec4<f32>,
-    // x = primary fog is_slab (0/1), y = foot_ground_z (uu), z = foot_ground_enabled (0/1), w = unused
+    // x = primary fog is_slab (0/1), y = foot_ground_z (uu), z = foot_ground_enabled (0/1), w = story twilight weight
     fog_flags: vec4<f32>,
     // xyz = secondary stacked height-fog linear RGB colour, w = secondary fog_max_opacity (0.0 disables)
     fog2_color_max: vec4<f32>,
@@ -177,7 +177,8 @@ struct SkinMaterial {
     mg_flags2: vec4<f32>,
     // 5: xyz = p_DColor, w = p_HighlightsIntensity
     mg_dcolor_hi: vec4<f32>,
-    // 6-8: Zone A midtone, hilight, shadow (w = p_ShadowsIntensity)
+    // 6-8: Zone A midtone (w = masks_horizontal_split: 0 = Master_Gun vertical v*0.5, 1 = Master_Creature horizontal u*0.5),
+    // hilight, shadow (w = p_ShadowsIntensity)
     mg_mid_a: vec4<f32>,
     mg_hi_a: vec4<f32>,
     mg_sh_a: vec4<f32>,
@@ -535,22 +536,30 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let dn_x = dpdx(raw_n_u);
     let dn_y = dpdy(raw_n_u);
     let norm_bevel_grad = length(dn_x) + length(dn_y);
+    let masks_horiz = material.mg_mid_a.w > 0.5;
+    let mask_u = fract(in.uv.x);
     let mask_v = fract(in.uv.y);
-    let mask_h = max(f32(textureDimensions(masks_tex).y), 2.0);
-    let mask_pad = min(0.5 / mask_h, 0.24);
-    let mask_duv1 = duv1 * vec2<f32>(1.0, 0.5);
-    let mask_duv2 = duv2 * vec2<f32>(1.0, 0.5);
+    let mask_dim = max(vec2<f32>(textureDimensions(masks_tex)), vec2<f32>(2.0, 2.0));
+    let mask_pad_u = min(0.5 / mask_dim.x, 0.24);
+    let mask_pad_v = min(0.5 / mask_dim.y, 0.24);
+    let light_uv_v = vec2<f32>(in.uv.x, clamp(mask_v * 0.5, mask_pad_v, 0.5 - mask_pad_v));
+    let zone_uv_v = vec2<f32>(in.uv.x, clamp(mask_v * 0.5 + 0.5, 0.5 + mask_pad_v, 1.0 - mask_pad_v));
+    let light_uv_h = vec2<f32>(clamp(mask_u * 0.5, mask_pad_u, 0.5 - mask_pad_u), in.uv.y);
+    let zone_uv_h = vec2<f32>(clamp(mask_u * 0.5 + 0.5, 0.5 + mask_pad_u, 1.0 - mask_pad_u), in.uv.y);
+    let mask_scale = select(vec2<f32>(1.0, 0.5), vec2<f32>(0.5, 1.0), masks_horiz);
+    let mask_duv1 = duv1 * mask_scale;
+    let mask_duv2 = duv2 * mask_scale;
     let light_mask = textureSampleGrad(
         masks_tex,
         mat_sampler,
-        vec2<f32>(in.uv.x, clamp(mask_v * 0.5, mask_pad, 0.5 - mask_pad)),
+        select(light_uv_v, light_uv_h, masks_horiz),
         mask_duv1,
         mask_duv2,
-    ).rg;
+    ).rgb;
     let zone_mask = textureSampleGrad(
         masks_tex,
         mat_sampler,
-        vec2<f32>(in.uv.x, clamp(mask_v * 0.5 + 0.5, 0.5 + mask_pad, 1.0 - mask_pad)),
+        select(zone_uv_v, zone_uv_h, masks_horiz),
         mask_duv1,
         mask_duv2,
     ).rgb;
@@ -653,16 +662,22 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         }
 
         if (material.flags.x > 0.5) {
-            let ch = material.diffuse_color.w;
-            var detail = dot(diff_sample.rgb, vec3<f32>(0.299, 0.587, 0.114));
-            if (ch < 0.5) {
-                detail = diff_sample.r;
-            } else if (ch < 1.5) {
-                detail = diff_sample.g;
-            } else if (ch < 2.5) {
-                detail = diff_sample.b;
+            if (masks_horiz) {
+                // Master_Creature multiplies the 3-zone paint directly by RGB p_Diffuse
+                // (`docs/verification/PHASELOCK_STOCK_DATA.md`, "Why the skin reads yellow").
+                paint = paint * diff_sample.rgb;
+            } else {
+                let ch = material.diffuse_color.w;
+                var detail = dot(diff_sample.rgb, vec3<f32>(0.299, 0.587, 0.114));
+                if (ch < 0.5) {
+                    detail = diff_sample.r;
+                } else if (ch < 1.5) {
+                    detail = diff_sample.g;
+                } else if (ch < 2.5) {
+                    detail = diff_sample.b;
+                }
+                paint = paint * detail;
             }
-            paint = paint * detail;
             base_a = diff_sample.a;
         }
 
@@ -826,7 +841,22 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     var emis_rgb = vec3<f32>(0.0, 0.0, 0.0);
     if (material.flags.w <= 0.5 && emis_scale > 0.0) {
         if (material.mg_flags.x > 0.5 && material.flags.z <= 0.5) {
-            if (material.flags.y > 0.5) {
+            if (masks_horiz) {
+                // Master_Creature emissive: diffuse * light_mask.b * p_EmissiveColor * p_EmissiveScale
+                // (`docs/verification/PHASELOCK_STOCK_DATA.md`, "Why the skin reads yellow").
+                let emis_diff = select(vec3<f32>(1.0), diff_sample.rgb, material.flags.x > 0.5);
+                let raw_mg_emis = max(
+                    material.emissive_and_clip.rgb * emis_diff * light_mask.b * emis_scale,
+                    vec3<f32>(0.0),
+                );
+                let boosted = raw_mg_emis * 1.25;
+                let peak_e = max(boosted.r, max(boosted.g, boosted.b));
+                if (peak_e > 1.8) {
+                    emis_rgb = boosted * ((1.8 + (peak_e - 1.8) * 0.35) / peak_e);
+                } else {
+                    emis_rgb = boosted;
+                }
+            } else if (material.flags.y > 0.5) {
                 let raw_mg_emis = max(material.emissive_and_clip.rgb * norm_sample.b * emis_scale, vec3<f32>(0.0));
                 let boosted = raw_mg_emis * 1.25;
                 let peak_e = max(boosted.r, max(boosted.g, boosted.b));
@@ -857,7 +887,17 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         ground_ao = mix(0.68, 1.0, foot_t);
     }
 
-    var out_rgb = (base_rgb * light + spec_rgb) * ground_ao + rim_rgb + emis_rgb;
+    // UNVERIFIED foreground adaptation. The shared blue midtone grade amplifies even
+    // weak blue reflections. Balance the complete reflected light (including both
+    // specular models and the rim) before adding self-lit lenses and beacons.
+    let twilight = globals.fog_flags.w;
+    var reflected = (base_rgb * light + spec_rgb) * ground_ao + rim_rgb;
+    if (twilight > 0.0) {
+        let energy = dot(reflected, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let bounce = energy * vec3<f32>(0.44, 0.72, 1.0);
+        reflected = mix(reflected, mix(bounce, reflected, 0.25) * 0.65, twilight);
+    }
+    var out_rgb = reflected + emis_rgb;
     if (ink_alpha > 0.0) {
         let ink_color = vec3<f32>(0.025, 0.025, 0.032);
         out_rgb = mix(out_rgb, ink_color, ink_alpha);
@@ -870,7 +910,12 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     if (has_eye && (fog_max > 0.0 || fog2_max > 0.0) && eye_dist > 140.0) {
         let fog = eval_combined_height_fog(globals.camera_pos.z, in.world_pos.z, eye_dist, -v_dir);
         if (fog.factor > 0.0) {
-            out_rgb = mix(out_rgb, fog.color, fog.factor);
+            // The horizon's HDR blue boost otherwise dominates even dark nearby paint.
+            // Keep optical depth and return to the shared haze as the subject recedes.
+            let near_weight = twilight * (1.0 - smoothstep(0.10, 0.45, fog.factor));
+            let blue_excess = max(fog.color.b - max(fog.color.r, fog.color.g), 0.0);
+            let mist = fog.color + blue_excess * vec3<f32>(0.15, 0.16, -0.68);
+            out_rgb = mix(out_rgb, mix(fog.color, mist, near_weight), fog.factor);
         }
     }
     return vec4<f32>(out_rgb, 1.0);
@@ -1012,6 +1057,14 @@ pub struct SkinnedMaterialSpec {
     pub decal_address: [TexAddressMode; 2],
     /// Optional live GPU `Master_Gun` paint/decal/reflection parameters (`UNVERIFIED`).
     pub master_gun: Option<MasterGunGpuParams>,
+    /// Whether `p_Masks` splits light/dark (left half, `u * 0.5`) and RGB zone mask (right half,
+    /// `u * 0.5 + 0.5`) horizontally (`Master_Creature`, e.g. `PrimalBeast_Comp`) instead of
+    /// vertically (`v * 0.5` / `v * 0.5 + 0.5`, `Master_Gun`). Defaults to `false`.
+    pub masks_horizontal_split: bool,
+    /// Whether `p_Masks` is uploaded as sRGB (`Rgba8UnormSrgb` / BC sRGB) so sampling decodes
+    /// it to linear (`Master_Creature` sets UE3 `SRGB = true`, `PHASELOCK_STOCK_DATA.md` &
+    /// `tools/creature_zone.py`). Defaults to `false` (linear `Master_Gun` upload).
+    pub masks_srgb: bool,
     /// Grazing-angle comic ink contour strength in `0.0..=1.0` (default [`DEFAULT_SKINNED_INK_STRENGTH`]).
     pub ink_strength: f32,
     /// Blinn-Phong specular intensity multiplier in `0.0..=2.0` (default [`DEFAULT_SKINNED_SPECULAR_INTENSITY`]).
@@ -1048,6 +1101,8 @@ impl From<SkinnedMaterialInput> for SkinnedMaterialSpec {
             pattern_address: [TexAddressMode::Wrap; 2],
             decal_address: [TexAddressMode::Wrap; 2],
             master_gun: None,
+            masks_horizontal_split: false,
+            masks_srgb: false,
             ink_strength: DEFAULT_SKINNED_INK_STRENGTH,
             specular_intensity: DEFAULT_SKINNED_SPECULAR_INTENSITY,
             specular_power: DEFAULT_SKINNED_SPECULAR_POWER,
@@ -1206,6 +1261,16 @@ impl SkinnedMaterialSpec {
 
     pub fn with_master_gun(mut self, master_gun: Option<MasterGunGpuParams>) -> Self {
         self.master_gun = master_gun;
+        self
+    }
+
+    pub fn with_masks_horizontal_split(mut self, horizontal: bool) -> Self {
+        self.masks_horizontal_split = horizontal;
+        self
+    }
+
+    pub fn with_masks_srgb(mut self, srgb: bool) -> Self {
+        self.masks_srgb = srgb;
         self
     }
 
@@ -1503,9 +1568,47 @@ fn pack_material_uniform(
     metallic: f32,
     rim_strength: f32,
 ) -> [u8; MATERIAL_BYTES as usize] {
+    pack_material_uniform_with_mask_split(
+        diffuse_color,
+        emissive_color,
+        alpha_clip,
+        flags,
+        master_gun,
+        use_masks,
+        false,
+        use_pattern,
+        use_decal,
+        use_reflect,
+        ink_strength,
+        specular_intensity,
+        specular_power,
+        metallic,
+        rim_strength,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pack_material_uniform_with_mask_split(
+    diffuse_color: [f32; 3],
+    emissive_color: [f32; 3],
+    alpha_clip: f32,
+    flags: [f32; 4],
+    master_gun: Option<MasterGunGpuParams>,
+    use_masks: bool,
+    masks_horizontal_split: bool,
+    use_pattern: bool,
+    use_decal: bool,
+    use_reflect: bool,
+    ink_strength: f32,
+    specular_intensity: f32,
+    specular_power: f32,
+    metallic: f32,
+    rim_strength: f32,
+) -> [u8; MATERIAL_BYTES as usize] {
     let mg = master_gun.map(MasterGunGpuParams::sanitized).unwrap_or_default();
     let mg_enabled = if mg.enabled { 1.0f32 } else { 0.0 };
     let masks_flag = if use_masks { 1.0f32 } else { 0.0 };
+    let masks_horiz_flag = if masks_horizontal_split { 1.0f32 } else { 0.0 };
     let pattern_flag = if use_pattern { 1.0f32 } else { 0.0 };
     let decal_flag = if use_decal { 1.0f32 } else { 0.0 };
     let reflect_flag = if use_reflect { 1.0f32 } else { 0.0 };
@@ -1547,8 +1650,8 @@ fn pack_material_uniform(
         decal_flag, reflect_flag, spec_int, spec_pow,
         // 5: mg_dcolor_hi
         mg.d_color[0], mg.d_color[1], mg.d_color[2], mg.highlights_intensity,
-        // 6-8: Zone A
-        mg.midtone_a[0], mg.midtone_a[1], mg.midtone_a[2], 0.0,
+        // 6-8: Zone A (midtone.w = masks_horizontal_split)
+        mg.midtone_a[0], mg.midtone_a[1], mg.midtone_a[2], masks_horiz_flag,
         mg.hilight_a[0], mg.hilight_a[1], mg.hilight_a[2], 0.0,
         mg.shadow_a[0], mg.shadow_a[1], mg.shadow_a[2], mg.shadows_intensity,
         // 9-11: Zone B
@@ -2629,7 +2732,7 @@ impl SkinnedMesh {
                 spec.gpu_masks.as_ref(),
                 spec.masks.as_ref(),
                 format!("skin masks[{i}]"),
-                false,
+                spec.masks_srgb,
             );
             let uploaded_pattern = upload_slot(
                 spec.gpu_pattern.as_ref(),
@@ -2675,13 +2778,14 @@ impl SkinnedMesh {
                 [0.0, 0.0, 0.0]
             };
             let alpha_clip = mat.alpha_clip.unwrap_or(-1.0);
-            let params = pack_material_uniform(
+            let params = pack_material_uniform_with_mask_split(
                 diffuse_color,
                 emissive_color,
                 alpha_clip,
                 [use_diff, use_norm, use_emis, 0.0],
                 spec.master_gun,
                 uploaded_masks.is_some(),
+                spec.masks_horizontal_split,
                 uploaded_pattern.is_some(),
                 uploaded_decal.is_some(),
                 uploaded_reflect.is_some(),
@@ -3007,6 +3111,19 @@ impl SkinnedMesh {
     /// Writes the draw's view-projection, lighting, colour, recovered camera eye, height fog, rim colour,
     /// and emissive scale, for [`SkinnedMesh::draw_in`] (call before the pass).
     pub fn set_view(&self, queue: &wgpu::Queue, view_proj: &Mat4, lighting: &Lighting) {
+        self.write_view(queue, view_proj, lighting, 0.0);
+    }
+
+    /// Only story actors opt into twilight adaptation. Shared pipelines also draw loot and arms.
+    pub(crate) fn set_story_actor_view(&self, queue: &wgpu::Queue, view_proj: &Mat4, lighting: &Lighting) {
+        let blue = lighting.sun[2] + lighting.sky_upper[2];
+        let red = lighting.sun[0] + lighting.sky_upper[0];
+        // UNVERIFIED transition from neutral daylight to strongly blue illumination.
+        let weight = ((0.60 - red / blue.max(1e-4)) / 0.45).clamp(0.0, 1.0);
+        self.write_view(queue, view_proj, lighting, if blue > 1e-4 { weight } else { 0.0 });
+    }
+
+    fn write_view(&self, queue: &wgpu::Queue, view_proj: &Mat4, lighting: &Lighting, twilight: f32) {
         let fog = self.height_fog.unwrap_or(lighting.fog).sanitized();
         let fog2 = fog.secondary.map(crate::render::FogLayerParams::sanitized);
         let rim_color = self
@@ -3063,7 +3180,7 @@ impl SkinnedMesh {
             if fog.is_slab { 1.0 } else { 0.0 },
             foot_z,
             foot_en,
-            0.0,
+            twilight,
             fog2.map_or(0.0, |l| l.color[0]),
             fog2.map_or(0.0, |l| l.color[1]),
             fog2.map_or(0.0, |l| l.color[2]),
@@ -3548,11 +3665,188 @@ mod bc_upload_tests {
 }
 
 #[cfg(test)]
-mod sky_balance_tests {
+pub(crate) mod sky_balance_tests {
     use super::*;
     use crate::frame::ToEngine;
     use ow_assets::skeletal::{Bone, BoneTransform, Influence, SkinSection, SkinVertex, SkeletalMesh};
     use ow_core::units::Rotator;
+
+    fn paint_quad() -> SkeletalMesh {
+        // Synthetic quad in YZ plane at X = 0 facing -X toward camera at origin looking along +X.
+        let bones = vec![Bone::new(
+            "Root",
+            None,
+            BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0; 3]),
+        )];
+        let inf = vec![Influence::new(0, 1.0)];
+        let vertices = vec![
+            SkinVertex::new([0.0, -24.0, -24.0], [0.0, 1.0], 0, inf.clone()),
+            SkinVertex::new([0.0, 24.0, -24.0], [1.0, 1.0], 1, inf.clone()),
+            SkinVertex::new([0.0, 24.0, 24.0], [1.0, 0.0], 2, inf.clone()),
+            SkinVertex::new([0.0, -24.0, 24.0], [0.0, 0.0], 3, inf),
+        ];
+        SkeletalMesh::new(
+            bones,
+            vertices,
+            vec![0, 1, 2, 0, 2, 3],
+            vec![SkinSection::new(0, 0, 2)],
+            vec!["SynthGreyMat".into()],
+        )
+    }
+
+    /// The production HDR, reverse-Z and resolve passes, including the blue midtone curve.
+    pub(crate) fn resolved_frame(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        vp: &Mat4,
+        blue_mid: f32,
+        clear: wgpu::Color,
+        depth: f32,
+        mut draw: impl FnMut(&mut wgpu::RenderPass<'_>),
+    ) -> Vec<u8> {
+        use crate::postprocess::{PostProcessConfig, PostProcessPass};
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let mut post = PostProcessPass::new(device, queue, format).unwrap();
+        *post.config_mut() = PostProcessConfig::hdr(crate::lighting::PostProcessSettings {
+            mid_tones: [1.0, 1.0, blue_mid],
+            bloom_scale: 0.4,
+            ..Default::default()
+        });
+        let (color, z) = post.begin_scene(device, 64, 64);
+        crate::anim::arms::capture_with(device, queue, format, (64, 64), &mut |encoder, target| {
+            {
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &color,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(clear),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &z,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(depth),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+                draw(&mut pass);
+            }
+            post.encode_resolve(device, queue, encoder, target, (64, 64), vp, crate::camera::NEAR);
+            Ok(())
+        })
+        .unwrap()
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter or the software fallback"]
+    fn story_twilight_textured_hdr_grade_and_shared_view_isolation() {
+        use crate::story_actors::*;
+        let (device, queue, errors) = super::tests::headless().expect("headless GPU");
+        let mesh = paint_quad();
+        // Invented sRGB paint, grey hide and charcoal swatches. Each spans a wide UV band.
+        let pixels: Vec<u8> = [[231u8, 211, 108, 255], [155, 155, 155, 255], [46, 46, 46, 255]]
+            .into_iter()
+            .flat_map(|p| p.repeat(8))
+            .collect();
+        let spec = SkinnedMaterialSpec::default()
+            .with_gpu_diffuse(rgba_to_gpu_texture("paint", 24, 1, &pixels, 32))
+            .with_ink_strength(STORY_ACTOR_INK_STRENGTH)
+            .with_rim_strength(STORY_ACTOR_RIM_STRENGTH)
+            .with_specular_intensity(STORY_ACTOR_SPECULAR_INTENSITY)
+            .with_specular_power(STORY_ACTOR_SPECULAR_POWER);
+        let gpu = SkinnedMesh::new_with_specs(
+            &device,
+            &queue,
+            crate::render::SCENE_HDR_FORMAT,
+            &mesh,
+            Some(&[[-0.65, 0.76, 0.0]; 4]),
+            &[spec],
+        )
+        .unwrap();
+        let place = Placement::new([300.0, 0.0, 0.0], Rotator::default(), 6.0, [1.0; 3])
+            .affine()
+            .unwrap()
+            .to_engine();
+        let vp = crate::camera::FlyCamera::at([0.0; 3], Rotator::default())
+            .view_projection(64, 64)
+            .unwrap();
+        let mut encoder = device.create_command_encoder(&Default::default());
+        gpu.skin(&queue, &mut encoder, &[Mat4::IDENTITY], &place).unwrap();
+        queue.submit([encoder.finish()]);
+
+        let mut fog =
+            crate::render::FogParams::height_fog([0.13, 0.39, 2.6], 0.0, 0.0002, 50.0, 0.001, 0.9, 0.2);
+        fog.is_slab = true;
+        let twilight = Lighting {
+            sun_direction: [-0.6, -0.38, 0.7],
+            sun: [0.2, 0.7, 2.2],
+            sky_upper: [0.01, 0.17, 0.85],
+            sky_lower: [0.02, 0.05, 0.16],
+            exposure: 1.0 / 3.05,
+            fog,
+        }
+        .with_rim_color(Some([0.46, 0.58, 0.82]));
+        let render = |lighting: &Lighting, story: bool, blue_mid: f32| {
+            if story {
+                gpu.set_story_actor_view(&queue, &vp, lighting);
+            } else {
+                gpu.set_view(&queue, &vp, lighting);
+            }
+            let frame = resolved_frame(&device, &queue, &vp, blue_mid, wgpu::Color::BLACK, 0.0, |pass| {
+                gpu.draw_in(pass)
+            });
+            [17, 32, 47].map(|x: usize| {
+                let i = (32 * 64 + x) * 4;
+                [frame[i], frame[i + 1], frame[i + 2]]
+            })
+        };
+        let shared = render(&twilight, false, 0.8);
+        let actor = render(&twilight, true, 0.8);
+        let clear = twilight.with_fog(crate::render::FogParams::disabled());
+        let dry = render(&clear, true, 0.8);
+        let shared_dry = render(&clear, false, 0.8);
+        let daylight = Lighting::viewer().with_rim_color(Some([0.75; 3]));
+        let day = render(&daylight, true, 1.0);
+        eprintln!("shared {shared:?}, story {actor:?}, daylight {day:?}");
+        eprintln!("without fog: shared {shared_dry:?}, story {dry:?}");
+        assert_eq!(shared, render(&twilight, false, 0.8));
+        assert!(
+            shared[2][2] > shared_dry[2][2] + 40,
+            "blue haze must affect dark paint"
+        );
+        assert!(actor[2][2] < shared[2][2] && actor[2][2] > dry[2][2]);
+        assert_ne!(dry, shared_dry, "reflected light must adapt independently of fog");
+        assert_eq!(day, render(&daylight, false, 1.0));
+        assert!(day[1][0].abs_diff(day[1][2]) <= 1 && day[0][0] > day[0][2]);
+        for (i, pixel) in actor.into_iter().enumerate() {
+            let [r, g, b] = pixel.map(f32::from);
+            assert!(b > g && g > r, "{pixel:?}");
+            let hue = 240.0 - 60.0 * (g - r) / (b - r);
+            let saturation = (b - r) / b;
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            let fmt = |x: f32, places| ow_core::fmt::fmt_f(f64::from(x), places);
+            eprintln!(
+                "swatch {i}: H={} S={} Y={}",
+                fmt(hue, 1),
+                fmt(saturation, 3),
+                fmt(luma, 1)
+            );
+            if i == 0 {
+                assert!((214.0..=222.0).contains(&hue) && (65.0..=85.0).contains(&luma));
+            } else if i == 1 {
+                assert!((210.0..=222.0).contains(&hue));
+            }
+            assert!(saturation <= 0.62);
+        }
+        assert!(actor[0][0] > actor[2][0] && actor[1][1] > actor[2][1]);
+        assert!(errors.lock().unwrap().is_empty());
+    }
 
     fn apply_sky_balance(sky: [f32; 3]) -> [f32; 3] {
         let sky_b = sky[2].max(1e-4);
@@ -3606,26 +3900,7 @@ mod sky_balance_tests {
         let _hdr_pipes = SkinnedSharedPipelines::new(&device, crate::render::SCENE_HDR_FORMAT);
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
 
-        // Synthetic quad in YZ plane at X = 0 facing -X toward camera at origin looking along +X.
-        let bones = vec![Bone::new(
-            "Root",
-            None,
-            BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0; 3]),
-        )];
-        let inf = vec![Influence::new(0, 1.0)];
-        let vertices = vec![
-            SkinVertex::new([0.0, -24.0, -24.0], [0.0, 1.0], 0, inf.clone()),
-            SkinVertex::new([0.0, 24.0, -24.0], [1.0, 1.0], 1, inf.clone()),
-            SkinVertex::new([0.0, 24.0, 24.0], [1.0, 0.0], 2, inf.clone()),
-            SkinVertex::new([0.0, -24.0, 24.0], [0.0, 0.0], 3, inf),
-        ];
-        let mesh = SkeletalMesh::new(
-            bones,
-            vertices,
-            vec![0, 1, 2, 0, 2, 3],
-            vec![SkinSection::new(0, 0, 2)],
-            vec!["SynthGreyMat".into()],
-        );
+        let mesh = paint_quad();
         let spec = SkinnedMaterialSpec::flat([0.8, 0.8, 0.8])
             .with_ink_strength(0.0)
             .with_rim_strength(0.0)
@@ -3713,6 +3988,295 @@ mod sky_balance_tests {
         assert!(
             recorded.is_empty(),
             "unexpected wgpu validation errors during sky_bal GPU test: {recorded:?}"
+        );
+    }
+
+    #[test]
+    fn master_creature_horizontal_masks_uniform_packing_and_shader_split() {
+        assert!(
+            SHADER.contains("let masks_horiz = material.mg_mid_a.w > 0.5;"),
+            "fragment shader must read masks_horizontal_split from mg_mid_a.w"
+        );
+        assert!(
+            SHADER.contains("clamp(mask_u * 0.5, mask_pad_u, 0.5 - mask_pad_u)")
+                && SHADER.contains("clamp(mask_u * 0.5 + 0.5, 0.5 + mask_pad_u, 1.0 - mask_pad_u)"),
+            "fragment shader must split horizontal Master_Creature p_Masks into left/right u halves"
+        );
+        assert!(
+            SHADER.contains("paint = paint * diff_sample.rgb;"),
+            "horizontal Master_Creature path must multiply 3-zone paint by RGB diffuse"
+        );
+
+        let default_spec = SkinnedMaterialSpec::default();
+        assert!(!default_spec.masks_horizontal_split);
+        assert!(!default_spec.masks_srgb);
+        let creature_spec = default_spec
+            .with_masks_horizontal_split(true)
+            .with_masks_srgb(true);
+        assert!(creature_spec.masks_horizontal_split);
+        assert!(creature_spec.masks_srgb);
+
+        let read_mg_mid_a_w = |bytes: &[u8; MATERIAL_BYTES as usize]| -> f32 {
+            // Row 6 (0-indexed), lane 3 (.w) = float index 27.
+            f32::from_le_bytes(bytes[27 * 4..28 * 4].try_into().unwrap())
+        };
+        let vert = pack_material_uniform_with_mask_split(
+            [1.0; 3],
+            [0.0; 3],
+            -1.0,
+            [1.0, 0.0, 0.0, 0.0],
+            Some(MasterGunGpuParams {
+                enabled: true,
+                ..MasterGunGpuParams::default()
+            }),
+            true,
+            false,
+            false,
+            false,
+            false,
+            0.0,
+            0.0,
+            16.0,
+            0.0,
+            0.0,
+        );
+        let horiz = pack_material_uniform_with_mask_split(
+            [1.0; 3],
+            [0.0; 3],
+            -1.0,
+            [1.0, 0.0, 0.0, 0.0],
+            Some(MasterGunGpuParams {
+                enabled: true,
+                ..MasterGunGpuParams::default()
+            }),
+            true,
+            true,
+            false,
+            false,
+            false,
+            0.0,
+            0.0,
+            16.0,
+            0.0,
+            0.0,
+        );
+        assert_eq!(read_mg_mid_a_w(&vert), 0.0);
+        assert_eq!(read_mg_mid_a_w(&horiz), 1.0);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter or the software fallback"]
+    fn master_creature_horizontal_masks_and_srgb_sampling_gpu() {
+        use crate::story_actors::rgba_to_gpu_texture;
+
+        let Some((device, queue, errors)) = crate::anim::gpu::tests::headless() else {
+            panic!("no headless GPU adapter available");
+        };
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let mesh = paint_quad();
+        let place = Placement::new([50.0, 0.0, 0.0], Rotator::default(), 1.0, [1.0; 3])
+            .affine()
+            .unwrap()
+            .to_engine();
+        let vp = crate::camera::FlyCamera::at([0.0; 3], Rotator::default())
+            .view_projection(64, 64)
+            .unwrap();
+        let mut neutral = Lighting::viewer();
+        neutral.sun = [0.0, 0.0, 0.0];
+        neutral.sky_upper = [1.0, 1.0, 1.0];
+        neutral.sky_lower = [1.0, 1.0, 1.0];
+        neutral.exposure = 1.0;
+
+        // Build a horizontally split 8x4 p_Masks texture:
+        // left half (x 0..4) = light/dark mask, right half (x 4..8) = RGB zone mask.
+        let make_horiz_masks = |left_px: [u8; 4], right_px: [u8; 4]| -> GpuTexture {
+            let mut rgba = Vec::with_capacity(8 * 4 * 4);
+            for _y in 0..4 {
+                for x in 0..8 {
+                    rgba.extend_from_slice(if x < 4 { &left_px } else { &right_px });
+                }
+            }
+            rgba_to_gpu_texture("synth_creature_masks", 8, 4, &rgba, 16).expect("masks GpuTexture")
+        };
+        let make_solid = |label: &str, px: [u8; 4]| -> GpuTexture {
+            let rgba: Vec<u8> = std::iter::repeat_n(px, 4 * 4).flatten().collect();
+            rgba_to_gpu_texture(label, 4, 4, &rgba, 16).expect("solid GpuTexture")
+        };
+
+        let render_lr = |spec: SkinnedMaterialSpec| -> ([u8; 3], [u8; 3]) {
+            let mut gpu =
+                SkinnedMesh::new_with_specs(&device, &queue, format, &mesh, None, &[spec])
+                    .expect("SkinnedMesh builds cleanly");
+            let rgba = crate::anim::arms::capture_with(
+                &device,
+                &queue,
+                format,
+                (64, 64),
+                &mut |encoder, view| {
+                    {
+                        let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("creature_masks clear"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            ..Default::default()
+                        });
+                    }
+                    gpu.skin(&queue, encoder, &[Mat4::IDENTITY], &place)?;
+                    gpu.draw(&device, &queue, encoder, view, (64, 64), &vp, &neutral);
+                    Ok(())
+                },
+            )
+            .expect("headless capture succeeds");
+            let sample = |x: usize| {
+                let px = &rgba[(32 * 64 + x) * 4..][..3];
+                [px[0], px[1], px[2]]
+            };
+            (sample(22), sample(42))
+        };
+
+        // Synthetic mid-grey creature diffuse (~0.13 linear, sRGB 101/255) and horizontal mask
+        // with neutral left half and pure Zone B green [0, 255, 0] right half.
+        let diff_mid = make_solid("synth_beast_dif", [101, 101, 101, 255]);
+        let masks_zone_b = make_horiz_masks([0, 0, 0, 255], [0, 255, 0, 255]);
+
+        // 1. Warm golden-amber Zone B (Knuckle Dragger-style) vs dark d_color / slate-blue Zone A / dark shadow_b.
+        let amber_mg = MasterGunGpuParams {
+            enabled: true,
+            d_color: [0.05, 0.05, 0.05],
+            midtone_a: [0.25, 0.35, 0.70],
+            hilight_a: [0.35, 0.45, 0.80],
+            shadow_a: [0.06, 0.08, 0.16],
+            midtone_b: [1.46, 0.92, 0.30],
+            hilight_b: [1.65, 1.10, 0.42],
+            shadow_b: [0.04, 0.03, 0.02],
+            midtone_c: [0.45, 0.25, 0.08],
+            hilight_c: [0.55, 0.35, 0.14],
+            shadow_c: [0.10, 0.06, 0.02],
+            highlights_intensity: 2.0,
+            shadows_intensity: 2.0,
+            reflect_channel_scale: [0.0; 3],
+            reflect_color_scale: 0.0,
+            detail_channel: 3,
+            diffuse_scale: 1.0,
+            ..MasterGunGpuParams::default()
+        };
+        let amber_horiz_spec = SkinnedMaterialSpec::default()
+            .with_gpu_diffuse(Some(diff_mid.clone()))
+            .with_gpu_masks(Some(masks_zone_b.clone()))
+            .with_master_gun(Some(amber_mg))
+            .with_masks_horizontal_split(true)
+            .with_masks_srgb(true)
+            .with_ink_strength(0.0)
+            .with_rim_strength(0.0)
+            .with_specular_intensity(0.0);
+        let (amber_l, amber_r) = render_lr(amber_horiz_spec);
+        eprintln!("Master_Creature horiz amber: left={amber_l:?}, right={amber_r:?}");
+        for (side, px) in [("left", amber_l), ("right", amber_r)] {
+            assert!(
+                px[0] >= 105 && px[0] > px[1] + 15 && px[1] > px[2] + 20,
+                "horizontal Master_Creature Zone B ({side}) must output warm golden-amber, got {px:?}"
+            );
+        }
+        assert!(
+            amber_l[0].abs_diff(amber_r[0]) <= 2
+                && amber_l[1].abs_diff(amber_r[1]) <= 2
+                && amber_l[2].abs_diff(amber_r[2]) <= 2,
+            "horizontal split must sample Zone B uniformly across u: left={amber_l:?} right={amber_r:?}"
+        );
+
+        // Control: vertical (Master_Gun) split on the same horizontal mask scrambles left (d_color)
+        // and crushes right (zone B green misread as shadow light_mask.g = 1 -> shadow_b).
+        let amber_vert_spec = SkinnedMaterialSpec::default()
+            .with_gpu_diffuse(Some(diff_mid.clone()))
+            .with_gpu_masks(Some(masks_zone_b.clone()))
+            .with_master_gun(Some(amber_mg))
+            .with_masks_horizontal_split(false)
+            .with_masks_srgb(false)
+            .with_ink_strength(0.0)
+            .with_rim_strength(0.0)
+            .with_specular_intensity(0.0);
+        let (vert_l, vert_r) = render_lr(amber_vert_spec);
+        eprintln!("Master_Gun vert control on horiz mask: left={vert_l:?}, right={vert_r:?}");
+        assert!(
+            vert_l[0] < 55 && vert_r[0] < 55,
+            "vertical split on horizontal mask should scramble to dark d_color/shadow_b, got left={vert_l:?} right={vert_r:?}"
+        );
+
+        // 2. Snow-white Zone B (Bullymong-style fur) outputs clean bright neutral across both halves.
+        let white_mg = MasterGunGpuParams {
+            midtone_b: [0.98, 0.98, 1.00],
+            hilight_b: [1.05, 1.05, 1.08],
+            ..amber_mg
+        };
+        let white_spec = SkinnedMaterialSpec::default()
+            .with_gpu_diffuse(Some(diff_mid))
+            .with_gpu_masks(Some(masks_zone_b))
+            .with_master_gun(Some(white_mg))
+            .with_masks_horizontal_split(true)
+            .with_masks_srgb(true)
+            .with_ink_strength(0.0)
+            .with_rim_strength(0.0)
+            .with_specular_intensity(0.0);
+        let (white_l, white_r) = render_lr(white_spec);
+        eprintln!("Master_Creature horiz white: left={white_l:?}, right={white_r:?}");
+        for (side, px) in [("left", white_l), ("right", white_r)] {
+            assert!(
+                px[0] >= 90 && px[1] >= 90 && px[2] >= 90 && px[0].abs_diff(px[2]) <= 6,
+                "horizontal Master_Creature Zone B ({side}) must output clean bright white fur, got {px:?}"
+            );
+        }
+
+        // 3. sRGB vs Linear masks upload: left-half highlight [128, 0, 0] with highlights_intensity = 2.0
+        // saturates to 1.0 when uploaded linear (0.502 * 2 >= 1.0) but decodes to ~0.216 * 2 = 0.432 when sRGB.
+        let diff_white = make_solid("synth_white_dif", [255, 255, 255, 255]);
+        let masks_mid_hi = make_horiz_masks([128, 0, 0, 255], [0, 255, 0, 255]);
+        let srgb_mg = MasterGunGpuParams {
+            midtone_b: [0.20, 0.20, 0.20],
+            hilight_b: [1.00, 1.00, 1.00],
+            shadow_b: [0.05, 0.05, 0.05],
+            highlights_intensity: 2.0,
+            shadows_intensity: 2.0,
+            ..amber_mg
+        };
+        let (lin_l, _) = render_lr(
+            SkinnedMaterialSpec::default()
+                .with_gpu_diffuse(Some(diff_white.clone()))
+                .with_gpu_masks(Some(masks_mid_hi.clone()))
+                .with_master_gun(Some(srgb_mg))
+                .with_masks_horizontal_split(true)
+                .with_masks_srgb(false)
+                .with_ink_strength(0.0)
+                .with_rim_strength(0.0)
+                .with_specular_intensity(0.0),
+        );
+        let (srgb_l, _) = render_lr(
+            SkinnedMaterialSpec::default()
+                .with_gpu_diffuse(Some(diff_white))
+                .with_gpu_masks(Some(masks_mid_hi))
+                .with_master_gun(Some(srgb_mg))
+                .with_masks_horizontal_split(true)
+                .with_masks_srgb(true)
+                .with_ink_strength(0.0)
+                .with_rim_strength(0.0)
+                .with_specular_intensity(0.0),
+        );
+        eprintln!("Master_Creature masks sRGB check: linear={lin_l:?}, srgb={srgb_l:?}");
+        assert!(
+            lin_l[0] >= 245 && (160..=215).contains(&srgb_l[0]) && srgb_l[0] + 30 < lin_l[0],
+            "sRGB masks must decode mid-grey highlight to ~0.432 blend instead of saturating: linear={lin_l:?} srgb={srgb_l:?}"
+        );
+
+        let recorded = errors.lock().unwrap();
+        assert!(
+            recorded.is_empty(),
+            "unexpected wgpu validation errors during Master_Creature masks GPU test: {recorded:?}"
         );
     }
 }

@@ -716,9 +716,10 @@ fn apply_emissive_tint_to_lighting(lighting: &Lighting, tint: [f32; 3]) -> Light
 }
 
 /// Maps extracted `Master_Creature` 3-zone paint color parameters into [`MasterGunGpuParams`]
-/// for live GPU `p_Masks` tinting on Bullymongs, Knuckle Dragger, and other 3-zone creatures
-/// (`detail_channel = 3` luma, `diffuse_scale = 1.0`, `metallic = 0.0`, `spec_power = 16.0`;
-/// **UNVERIFIED** host visual approximation).
+/// for live GPU horizontal `p_Masks` (`u * 0.5` light/dark, `u * 0.5 + 0.5` RGB zone mask,
+/// sRGB-decoded per `PHASELOCK_STOCK_DATA.md` & `tools/creature_zone.py`) tinting on Bullymongs,
+/// Knuckle Dragger, and other 3-zone creatures (`detail_channel = 3`, `diffuse_scale = 1.0`,
+/// `metallic = 0.0`, `spec_power = 16.0`; **UNVERIFIED** host visual approximation).
 pub fn creature_colors_to_master_gun_params(
     colors: &StoryCreatureMaterialColors,
 ) -> MasterGunGpuParams {
@@ -757,8 +758,70 @@ pub fn creature_colors_to_master_gun_params(
     }
 }
 
+/// Bind-pose dimensions in local uu, cached before attaching any optical effects.
+/// UNVERIFIED approximation to the animated silhouette on a horizontal receiver.
+#[derive(Clone, Copy)]
+struct ShadowBounds {
+    half_xy: [f32; 2],
+    height: f32,
+}
+
+impl ShadowBounds {
+    fn from_mesh(mesh: &SkeletalMesh) -> Self {
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        for v in &mesh.vertices {
+            for k in 0..3 {
+                lo[k] = lo[k].min(v.position[k]);
+                hi[k] = hi[k].max(v.position[k]);
+            }
+        }
+        Self {
+            half_xy: [0, 1].map(|k| (hi[k] - lo[k]) * 0.5),
+            height: hi[2] - lo[2],
+        }
+    }
+
+    fn project(self, feet: [f32; 3], yaw: f32, scale: f32, sun: [f32; 3]) -> crate::vfx::GroundShadowVisual {
+        let [sx, sy, sz] = sun.map(f64::from);
+        let horizontal = ow_core::num::sqrt_f64(sx * sx + sy * sy);
+        let (dx, dy, reach) = if horizontal > 1e-6 && sun.iter().all(|v| v.is_finite()) && sz > 0.0 {
+            (
+                -sx / horizontal,
+                -sy / horizontal,
+                (horizontal / sz).min(2.5) as f32,
+            )
+        } else {
+            // Overhead, absent or below-horizon light leaves only the contact footprint.
+            (1.0, 0.0, 0.0)
+        };
+        let (s, c) = (sin_f64(f64::from(yaw)), cos_f64(f64::from(yaw)));
+        let along = (dx * c + dy * s).abs() as f32;
+        let across = (dy * c - dx * s).abs() as f32;
+        let [x, y] = self.half_xy;
+        let footprint = ((along * x + across * y) * scale).clamp(4.0, 180.0);
+        let width = ((across * x + along * y) * scale).clamp(4.0, 180.0);
+        // Keep the near end attached to the feet even at the VFX size limit.
+        let shift = (self.height * scale * reach * 0.5).min(260.0 - footprint);
+        let dir_xy = [dx as f32, dy as f32];
+        crate::vfx::GroundShadowVisual {
+            center: [
+                feet[0] + dir_xy[0] * shift,
+                feet[1] + dir_xy[1] * shift,
+                feet[2] + 1.5,
+            ],
+            dir_xy,
+            radius_major_uu: footprint + shift,
+            radius_minor_uu: width,
+            color_rgb: [0.0; 3],
+            opacity: 0.40,
+        }
+    }
+}
+
 /// CPU template built once per loaded [`StoryActorArchetype`] after dropping raw full-res RGBA bytes.
 struct StoryActorTemplate {
+    shadow_bounds: ShadowBounds,
     archetype: StoryActorArchetype,
     mesh: SkeletalMesh,
     normals: Vec<[f32; 3]>,
@@ -972,6 +1035,7 @@ impl StoryActorTemplate {
         if mesh.vertices.is_empty() || mesh.bones.is_empty() || mesh.bones.len() > MAX_BONES {
             return None;
         }
+        let shadow_bounds = ShadowBounds::from_mesh(&mesh);
         // Locate Claptrap's antenna tip BEFORE appending the octahedron beacon mesh so the
         // additive optical flare centers dead-on the antenna tip instead of floating above it.
         let claptrap_beacon_anchor = if archetype == StoryActorArchetype::Claptrap {
@@ -1069,6 +1133,7 @@ impl StoryActorTemplate {
             1.0
         };
         Some(Self {
+            shadow_bounds,
             archetype,
             mesh,
             normals,
@@ -1145,12 +1210,13 @@ impl StoryActorTemplate {
                     .get(i)
                     .and_then(|t| t.clone())
                     .or_else(|| self.diffuse.clone());
-                let (master_gun, gpu_masks) = match (slot_creature, slot_masks) {
+                let (master_gun, gpu_masks, is_creature_zone) = match (slot_creature, slot_masks) {
                     (Some(colors), Some(masks)) => (
                         Some(creature_colors_to_master_gun_params(colors)),
                         Some(masks),
+                        true,
                     ),
-                    _ => (None, None),
+                    _ => (None, None, false),
                 };
                 SkinnedMaterialSpec {
                     base: SkinnedMaterialInput {
@@ -1161,6 +1227,8 @@ impl StoryActorTemplate {
                     gpu_diffuse: slot_diffuse,
                     gpu_normal: slot_normal,
                     gpu_masks,
+                    masks_horizontal_split: is_creature_zone,
+                    masks_srgb: is_creature_zone,
                     master_gun,
                     ink_strength: STORY_ACTOR_INK_STRENGTH,
                     rim_strength: STORY_ACTOR_RIM_STRENGTH,
@@ -1408,7 +1476,7 @@ impl StoryActorLayer {
             }
             slot.set_foot_grounding(Some(inst.feet_pos_uu[2]));
             let inst_lighting = apply_emissive_tint_to_lighting(lighting, inst.emissive_tint);
-            slot.set_view(queue, vp, &inst_lighting);
+            slot.set_story_actor_view(queue, vp, &inst_lighting);
 
             // Collect per-frame un-inked additive optical flares (Claptrap antenna beacon halo +
             // eye bloom) and directional ground contact shadow ellipses for `VfxRenderer`
@@ -1435,37 +1503,12 @@ impl StoryActorLayer {
                     });
                 }
             }
-            let sun = lighting.sun_direction;
-            let away_x = if sun[0].is_finite() { -sun[0] } else { -0.6 };
-            let away_y = if sun[1].is_finite() { -sun[1] } else { -0.8 };
-            let away_len = ow_core::num::sqrt_f64(
-                f64::from(away_x) * f64::from(away_x) + f64::from(away_y) * f64::from(away_y),
-            ) as f32;
-            let (dir_x, dir_y) = if away_len > 1e-4 {
-                (away_x / away_len, away_y / away_len)
-            } else {
-                (-0.6, -0.8)
-            };
-            let base_r = match inst.archetype {
-                StoryActorArchetype::Claptrap => 28.0,
-                StoryActorArchetype::BossKnuckleDragger | StoryActorArchetype::BossCaptainFlynt => 56.0,
-                StoryActorArchetype::BullymongAdult => 44.0,
-                StoryActorArchetype::BullymongMonglet | StoryActorArchetype::SkagPup => 26.0,
-                _ => 32.0,
-            } * effective_scale;
-            let shift = base_r * 0.90;
-            self.active_ground_shadows.push(crate::vfx::GroundShadowVisual {
-                center: [
-                    inst.feet_pos_uu[0] + dir_x * shift,
-                    inst.feet_pos_uu[1] + dir_y * shift,
-                    inst.feet_pos_uu[2] + 1.5,
-                ],
-                dir_xy: [dir_x, dir_y],
-                radius_major_uu: base_r * 2.05,
-                radius_minor_uu: base_r * 1.00,
-                color_rgb: [0.02, 0.04, 0.10],
-                opacity: 0.64,
-            });
+            self.active_ground_shadows.push(template.shadow_bounds.project(
+                inst.feet_pos_uu,
+                inst.yaw_rad,
+                effective_scale,
+                lighting.sun_direction,
+            ));
 
             *used_slots.entry(inst.archetype).or_insert(0) = slot_idx + 1;
             self.active_draws.push((inst.archetype, slot_idx));
@@ -1530,6 +1573,94 @@ mod tests {
     use super::*;
     use crate::frame::{perspective_reverse_z, view_matrix};
     use crate::render::DEPTH_FORMAT;
+
+    #[test]
+    fn shadow_projects_scaled_bounds_against_sun_and_limits_grazing_reach() {
+        let bounds = ShadowBounds {
+            half_xy: [16.0, 8.0],
+            height: 60.0,
+        };
+        let feet = [5.0, 8.0, 2.0];
+        let oblique = bounds.project(feet, 0.0, 1.0, [3.0, -4.0, 5.0]);
+        assert_eq!(oblique.dir_xy, [-0.6, 0.8]);
+        assert_eq!(oblique.center, [-13.0, 32.0, 3.5]);
+        assert!((oblique.radius_major_uu - 46.0).abs() < 1e-4);
+        assert!((oblique.radius_minor_uu - 17.6).abs() < 1e-4);
+        let rotated = bounds.project(feet, std::f32::consts::FRAC_PI_2, 2.0, [-1.0, 0.0, 1.0]);
+        assert!((rotated.radius_major_uu - 76.0).abs() < 1e-4);
+        assert!((rotated.radius_minor_uu - 32.0).abs() < 1e-4);
+        for sun in [[0.0, 0.0, 1.0], [1.0, 0.0, -1.0], [f32::NAN; 3]] {
+            let contact = bounds.project(feet, 0.0, 1.0, sun);
+            assert_eq!(contact.center[..2], feet[..2]);
+            assert_eq!(contact.radius_major_uu, 16.0);
+        }
+        let low = bounds.project(feet, 0.0, 1.0, [-1.0, 0.0, 0.001]);
+        assert_eq!(low.radius_major_uu, 91.0);
+        let large = bounds.project(feet, 0.0, 5.0, [-1.0, 0.0, 0.001]);
+        assert_eq!(large.radius_major_uu, 260.0);
+        assert_eq!(large.center[0] - large.radius_major_uu, feet[0] - 80.0);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter or the software fallback"]
+    fn directional_shadow_resolves_on_coplanar_snow_but_not_over_occluders() {
+        use crate::anim::gpu::{sky_balance_tests::resolved_frame, tests::headless};
+        use crate::vfx::{VfxRenderer, VfxState};
+        let (device, queue, errors) = headless().expect("headless GPU");
+        let mut vfx = VfxRenderer::new(&device, crate::render::SCENE_HDR_FORMAT).unwrap();
+        // Top-down 128 uu square. The lifted quad lies exactly at the receiver's depth.
+        let mut vp = Mat4::IDENTITY;
+        vp.cols[3][3] = 64.0;
+        let bounds = ShadowBounds {
+            half_xy: [12.0, 12.0],
+            height: 44.0,
+        };
+        let shadow = bounds.project([0.0, 0.0, 30.5], 0.0, 1.0, [1.0, 0.0, 1.0]);
+        let count = vfx
+            .update_with_ambient_and_actor_fx(
+                &queue,
+                &vp,
+                [0.0, 0.0, 64.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0],
+                &VfxState::new(),
+                None,
+                &[],
+                &[shadow],
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+        let snow = wgpu::Color {
+            r: 0.06,
+            g: 0.13,
+            b: 0.32,
+            a: 1.0,
+        };
+        let sample = |depth| {
+            let frame = resolved_frame(&device, &queue, &vp, 0.8, snow, depth, |pass| vfx.draw(pass));
+            [21, 32, 37, 43].map(|x: usize| {
+                let i = (32 * 64 + x) * 4;
+                0.2126 * f32::from(frame[i])
+                    + 0.7152 * f32::from(frame[i + 1])
+                    + 0.0722 * f32::from(frame[i + 2])
+            })
+        };
+        let [umbra, foot, edge, lit] = sample(0.5);
+        let fmt = |x: f32| ow_core::fmt::fmt_f(f64::from(x), 2);
+        eprintln!(
+            "shadow Y={} foot={} edge={} snow={} ratio={}",
+            fmt(umbra),
+            fmt(foot),
+            fmt(edge),
+            fmt(lit),
+            fmt(umbra / lit)
+        );
+        assert!((0.70..=0.75).contains(&(umbra / lit)));
+        assert!(foot < edge && edge < lit && foot <= umbra + 2.0);
+        let covered = sample(0.6);
+        assert!((covered[0] - covered[3]).abs() < 1.0);
+        assert!(errors.lock().unwrap().is_empty());
+    }
 
     /// Builds a pure synthetic 1-bone UE3 package containing one `SkeletalMesh` export
     /// (`Skel_ClapTrap`), one inline 2x2 `PF_A8R8G8B8` `Texture2D`, and one
@@ -1934,6 +2065,8 @@ mod tests {
             .expect("ingested template");
         assert!(tmpl.diffuse.is_some(), "diffuse converted to GpuTexture");
         assert!((tmpl.ground_offset_z_uu - (-10.0)).abs() < 1e-4);
+        assert_eq!(tmpl.shadow_bounds.half_xy, [20.0, 0.0]);
+        assert_eq!(tmpl.shadow_bounds.height, 100.0);
 
         // Invalid/empty template (0 bones) is skipped cleanly without panicking.
         let empty_mesh = SkeletalMesh::new(Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -2950,6 +3083,14 @@ mod tests {
         assert!(s.gpu_diffuse.is_some());
         assert!(s.gpu_normal.is_some());
         assert!(s.gpu_masks.is_some());
+        assert!(
+            s.masks_horizontal_split,
+            "Master_Creature p_Masks must sample horizontally (u * 0.5 / u * 0.5 + 0.5)"
+        );
+        assert!(
+            s.masks_srgb,
+            "Master_Creature p_Masks must upload as sRGB (UE3 SRGB = true)"
+        );
         assert_eq!(s.base.alpha_clip, None, "opaque creature body must not alpha-clip");
         assert!((s.ink_strength - 0.20).abs() < 1e-6);
         assert!((s.rim_strength - 0.40).abs() < 1e-6);
