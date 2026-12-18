@@ -233,7 +233,7 @@ struct GpuLight {
     color_kind: vec4<f32>,
     // xyz = unit shine direction (spot), w = cos(outer_cone)
     dir_cos_outer: vec4<f32>,
-    // x = cos(inner_cone), y = falloff_exponent, z/w = unused
+    // x = cos(inner_cone), y = falloff_exponent, z = is_static_baked (1.0 = baked static light, 0.0 = true dynamic), w = unused
     cone_params: vec4<f32>,
 };
 
@@ -687,8 +687,10 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         let spec_norm = (spec_power + 8.0) / 25.1327412;
         let fresnel_factor = mix(fresnel_schlick, 0.25 + 0.75 * fresnel_schlick, material.emissive.w);
 
+        let has_lm = in.l2.w > 0.5;
         var indirect = mix(globals.sky_lower.rgb, globals.sky_upper.rgb, shaded_n.z * 0.5 + 0.5);
-        if (in.l2.w > 0.5) {
+        var lm_warmth_out = 0.0;
+        if (has_lm) {
             var raw_lm = vec3<f32>(0.0);
             if (in.l2.w > 1.5) {
                 raw_lm = coefficient_0 * in.l2.xyz + coefficient_1 * in.l3.xyz;
@@ -700,8 +702,34 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             // instead of clipping to white (identity when globals.lightmap_tint.rgb == [1,1,1]; UNVERIFIED).
             let lm_l = max(max(raw_lm.r, raw_lm.g), max(raw_lm.b, 1e-4));
             let lm_warmth = smoothstep(0.25, 0.45, (raw_lm.r - raw_lm.b) / lm_l);
+            lm_warmth_out = lm_warmth;
             let eff_tint = mix(globals.lightmap_tint.rgb, vec3<f32>(1.0), lm_warmth * 0.85);
-            indirect = raw_lm * eff_tint;
+            // Match twilight energy attenuation on warm indoor baked lightmaps without injecting cool blue
+            // so fire-barrel warmth keeps its amber ratio (identity on daytime maps; UNVERIFIED).
+            let warm_headroom = 1.0 - 0.16 * lm_warmth * clamp(1.0 - globals.lightmap_tint.r, 0.0, 1.0);
+            indirect = raw_lm * eff_tint * warm_headroom;
+        }
+        // Keep dim/shaded cool-twilight indoor walls in arctic slate-blue (H <= 224 deg) instead of
+        // double-multiplying blue/indigo lightmaps or dark sky bounce into violet through ACES toe;
+        // static daytime maps (lightmap_tint == [1,1,1]), warm interiors, and bright outdoor snow are
+        // untouched (UNVERIFIED).
+        let tint_cool = clamp(globals.lightmap_tint.b - globals.lightmap_tint.r, 0.0, 1.0);
+        if (tint_cool > 0.05 && indirect.b > indirect.r && lm_warmth_out < 0.5) {
+            let ind_peak = max(max(indirect.r, indirect.g), indirect.b);
+            let shade_w = (1.0 - smoothstep(0.18, 0.42, ind_peak)) * (1.0 - lm_warmth_out * 2.0);
+            let indigo_excess = smoothstep(0.10, 0.34, (indirect.b - indirect.g) / max(ind_peak, 1e-4) - 0.38);
+            let guard_w = clamp(max(shade_w, indigo_excess), 0.0, 1.0);
+            if (guard_w > 0.0) {
+                let min_r = indirect.b * 0.34;
+                let safe_r = max(indirect.r, min_r);
+                let min_g = safe_r + 0.40 * (indirect.b - safe_r);
+                let safe_g = max(indirect.g, min_g);
+                indirect = vec3<f32>(
+                    mix(indirect.r, safe_r, guard_w),
+                    mix(indirect.g, safe_g, guard_w),
+                    indirect.b,
+                );
+            }
         }
         var visible = 1.0;
         if (in.l3.w > 1.5) {
@@ -733,12 +761,22 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         }
         // Dynamic point and spot lights (clean-room smooth pow(clamp(1 - d/r, 0, 1), falloff) distance &
         // smooth inner/outer spot cone attenuation + Blinn-Phong specular; UNVERIFIED).
+        // Baked static lights (cone_params.z > 0.5, from StaticLightCollectionActor or static PointLight/SpotLight)
+        // are already baked into level lightmaps, so skip them on lightmapped geometry (has_lm) and apply them
+        // softly only on unlightmapped actors/geometry (!has_lm) while true runtime/movable/toggleable/transient
+        // lights illuminate both lightmapped and unlightmapped surfaces cleanly.
         var dynamic_sum = vec3<f32>(0.0, 0.0, 0.0);
         var dynamic_spec = vec3<f32>(0.0, 0.0, 0.0);
+        var static_sum = vec3<f32>(0.0, 0.0, 0.0);
+        var static_spec = vec3<f32>(0.0, 0.0, 0.0);
         let light_count = min(dynamic_lights.count.x, 128u);
         if (light_count > 0u) {
             for (var i = 0u; i < light_count; i = i + 1u) {
                 let dl = dynamic_lights.lights[i];
+                let is_static_baked = dl.cone_params.z > 0.5;
+                if (has_lm && is_static_baked) {
+                    continue;
+                }
                 let to_light = dl.pos_inv_radius.xyz - in.world_pos;
                 let dist_sq = dot(to_light, to_light);
                 let inv_r = dl.pos_inv_radius.w;
@@ -778,7 +816,12 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                                         atten = pow(base_atten, falloff) * spot_atten;
                                     }
                                     if (atten > 0.0) {
-                                        dynamic_sum = dynamic_sum + dl.color_kind.rgb * (ndotl * atten);
+                                        let contrib = dl.color_kind.rgb * (ndotl * atten);
+                                        if (is_static_baked) {
+                                            static_sum = static_sum + contrib;
+                                        } else {
+                                            dynamic_sum = dynamic_sum + contrib;
+                                        }
                                         if (atten > 0.02) {
                                             let half_raw = l_dir + view_dir;
                                             let half_len = length(half_raw);
@@ -787,7 +830,12 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                                                 let ndoth = max(dot(shaded_n, half_vec), 0.0);
                                                 if (ndoth > 0.0) {
                                                     let spec_lobe = pow(ndoth, spec_power);
-                                                    dynamic_spec = dynamic_spec + dl.color_kind.rgb * (spec_lobe * spec_norm * fresnel_factor * atten);
+                                                    let spec_contrib = dl.color_kind.rgb * (spec_lobe * spec_norm * fresnel_factor * atten);
+                                                    if (is_static_baked) {
+                                                        static_spec = static_spec + spec_contrib;
+                                                    } else {
+                                                        dynamic_spec = dynamic_spec + spec_contrib;
+                                                    }
                                                 }
                                             }
                                         }
@@ -799,15 +847,16 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 }
             }
         }
-        // Soft-compress post-exposure dynamic light radiance so strong overlapping StaticLightCollectionActor
-        // lights never blow out to white while indoor/alcove practicals (Scooter's garage bay lights, Roland HQ
-        // teal practicals, Moxxi's) stay clearly visible on both unlightmapped and lightmapped surfaces (UNVERIFIED).
+        // Soft-compress post-exposure runtime dynamic light radiance separately from unlightmapped baked static
+        // light fill so static fire-barrel lights never double-light lightmapped walls or blow out unlightmapped
+        // props/actors, while true dynamic/movable/toggleable/transient lights stay crisp everywhere (UNVERIFIED).
         let dyn_exposed = dynamic_sum * globals.params.x;
         let dyn_soft = dyn_exposed / (vec3<f32>(1.0) + dyn_exposed * 0.35);
-        let dyn_weight = select(0.45, 1.0, in.l2.w < 0.5);
-        light = (indirect + sun * visible) * globals.params.x + dyn_soft * dyn_weight;
+        let static_exposed = static_sum * (globals.params.x * 0.50);
+        let static_soft = static_exposed / (vec3<f32>(1.0) + static_exposed * 0.75);
+        light = (indirect + sun * visible) * globals.params.x + dyn_soft + static_soft;
 
-        let raw_spec = spec_albedo * (sun_spec + dynamic_spec * dyn_weight) * globals.params.x;
+        let raw_spec = spec_albedo * (sun_spec + dynamic_spec + static_spec * 0.25) * globals.params.x;
         spec_out = raw_spec / (vec3<f32>(1.0) + raw_spec * 0.35);
 
         // Borderlands 2 stylized comic rim lighting: grazing Fresnel weighted by upward/sunward orientation,
@@ -828,11 +877,24 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             rim_out = rim_base * (rim_pow * material.flags.w * ambient_gate);
         }
     }
+    var diffuse_lit = base_rgb * light;
+    if (material.params.y < 0.5) {
+        // Chroma-preserving soft highlight shoulder on lit diffuse radiance above linear luma 0.36
+        // (asymptote 0.48) so bright white ice/snow slabs near fire barrels keep warm amber tone
+        // and crisp panel/ice detail (Y <= 190) instead of ACES-desaturating into pink-white;
+        // outdoor twilight snow (luma <= 0.30) and unlit/emissive surfaces are untouched (UNVERIFIED).
+        let diff_luma = dot(diffuse_lit, vec3<f32>(0.299, 0.587, 0.114));
+        if (diff_luma > 0.36) {
+            let excess = diff_luma - 0.36;
+            let shoulder = 0.36 + excess / (1.0 + excess / 0.12);
+            diffuse_lit = diffuse_lit * (shoulder / diff_luma);
+        }
+    }
     // Emissive glow with HDR-friendly soft roll-off (cap ~6.67 linear) so landmark neon signs, string bulbs,
     // and holographic consoles cross the HDR bloom threshold cleanly without blowing out to white (UNVERIFIED).
     let raw_emissive = max(emissive_texel * material.emissive.rgb, vec3<f32>(0.0));
     let emissive_out = raw_emissive / (vec3<f32>(1.0) + raw_emissive * 0.15);
-    var rgb = base_rgb * light + spec_out + rim_out + emissive_out;
+    var rgb = diffuse_lit + spec_out + rim_out + emissive_out;
 
     // Clean-room multi-layer UE3 Height Fog (slab + exponential) + directional sun inscattering
     // (matching terrain_draw.rs and bsp_draw.rs; bypassed when material.sky.w >= 0.5 for allow_fog == false; UNVERIFIED).
@@ -960,16 +1022,63 @@ fn compute_daynight_lightmap_tint(sun_light: [f32; 3], sky_upper: [f32; 3]) -> (
     let chroma = combined.map(|c| (c / peak).clamp(0.0, 1.0));
     let cool_excess = (chroma[2] - chroma[0]).clamp(0.0, 1.0);
     // Preserve full dynamic range on the dominant channel while pulling neutral baked indirect
-    // lightmaps toward the live twilight chromaticity, keeping R >= 0.30 and G >= 0.46 so shadowed
-    // architecture and indoor cabinets stay cool steel-navy instead of crushed violet-indigo (UNVERIFIED).
+    // lightmaps toward the live twilight chromaticity, keeping R >= 0.32 and G >= 0.50 without
+    // extra green pull so shadowed architecture and indoor walls stay cool arctic slate-blue
+    // instead of crushed violet-indigo (UNVERIFIED).
     let energy_scale = 1.0 - 0.14 * cool_excess;
     let tint = [
-        ((0.30 + 0.70 * chroma[0]) * energy_scale).clamp(0.30, 1.0),
-        ((0.46 + 0.54 * chroma[1]) * energy_scale * (1.0 - 0.08 * cool_excess)).clamp(0.46, 1.0),
+        ((0.32 + 0.68 * chroma[0]) * energy_scale).clamp(0.32, 1.0),
+        ((0.50 + 0.50 * chroma[1]) * energy_scale).clamp(0.50, 1.0),
         ((0.05 + 0.95 * chroma[2]) * energy_scale).clamp(0.05, 1.0),
     ];
     let sky_twilight = (cool_excess * 0.88).clamp(0.0, 1.0);
     (tint, sky_twilight)
+}
+
+/// CPU mirror of the WGSL twilight shaded-indoor slate-blue guard (`fs_main`) for deterministic
+/// unit verification (**UNVERIFIED** host visual approximation).
+#[cfg(test)]
+fn apply_twilight_shadow_slate_guard(
+    indirect: [f32; 3],
+    lightmap_tint: [f32; 3],
+    lm_warmth: f32,
+) -> [f32; 3] {
+    let tint_cool = (lightmap_tint[2] - lightmap_tint[0]).clamp(0.0, 1.0);
+    if tint_cool <= 0.05 || indirect[2] <= indirect[0] || lm_warmth >= 0.5 {
+        return indirect;
+    }
+    let ind_peak = indirect[0].max(indirect[1]).max(indirect[2]);
+    let shade_w = (1.0 - smoothstep_f32(0.18, 0.42, ind_peak)) * (1.0 - lm_warmth * 2.0);
+    let indigo_excess =
+        smoothstep_f32(0.10, 0.34, (indirect[2] - indirect[1]) / ind_peak.max(1e-4) - 0.38);
+    let guard_w = shade_w.max(indigo_excess).clamp(0.0, 1.0);
+    if guard_w <= 0.0 {
+        return indirect;
+    }
+    let min_r = indirect[2] * 0.34;
+    let safe_r = indirect[0].max(min_r);
+    let min_g = safe_r + 0.40 * (indirect[2] - safe_r);
+    let safe_g = indirect[1].max(min_g);
+    [
+        indirect[0] + (safe_r - indirect[0]) * guard_w,
+        indirect[1] + (safe_g - indirect[1]) * guard_w,
+        indirect[2],
+    ]
+}
+
+/// CPU mirror of the WGSL chroma-preserving diffuse highlight soft-shoulder (`fs_main`) for
+/// deterministic unit verification (**UNVERIFIED** host visual approximation).
+#[cfg(test)]
+fn eval_diffuse_highlight_shoulder(diffuse_lit: [f32; 3]) -> [f32; 3] {
+    let diff_luma = linear_luma(diffuse_lit);
+    if diff_luma > 0.36 {
+        let excess = diff_luma - 0.36;
+        let shoulder = 0.36 + excess / (1.0 + excess / 0.12);
+        let scale = shoulder / diff_luma;
+        [diffuse_lit[0] * scale, diffuse_lit[1] * scale, diffuse_lit[2] * scale]
+    } else {
+        diffuse_lit
+    }
 }
 
 /// Hermite smoothstep in `0.0..=1.0`.
@@ -1125,11 +1234,12 @@ fn pack_dynamic_lights_ordered_into<'a>(
             (0.0f32, [0.0, 0.0, -1.0], -1.0, 1.0)
         };
         let falloff = light.sanitized_falloff_exponent();
+        let static_baked_f = if light.is_static_baked { 1.0f32 } else { 0.0f32 };
         let floats: [f32; 16] = [
             light.position[0], light.position[1], light.position[2], inv_radius,
             scaled_color[0], scaled_color[1], scaled_color[2], kind_f,
             dir[0], dir[1], dir[2], cos_outer,
-            cos_inner, falloff, 0.0, 0.0,
+            cos_inner, falloff, static_baked_f, 0.0,
         ];
         for v in floats {
             out[offset..offset + 4].copy_from_slice(&v.to_le_bytes());
@@ -6376,20 +6486,20 @@ mod perf_gpu_tests {
             f32::from_le_bytes(bytes[idx * 4..idx * 4 + 4].try_into().unwrap())
         };
 
-        // 1. compute_daynight_lightmap_tint keeps R >= 0.30 and G >= 0.46 in deep arctic twilight,
+        // 1. compute_daynight_lightmap_tint keeps R >= 0.32 and G >= 0.50 in deep arctic twilight,
         //    while neutral daytime light stays [1.0, 1.0, 1.0] (tw == 0.0).
         let (neutral_tint, neutral_tw) = compute_daynight_lightmap_tint([1.0, 1.0, 1.0], [0.5, 0.5, 0.5]);
         assert!((neutral_tint[0] - 1.0).abs() < 1e-6 && (neutral_tint[1] - 1.0).abs() < 1e-6 && (neutral_tint[2] - 1.0).abs() < 1e-6);
         assert_eq!(neutral_tw, 0.0);
 
         let (tw_tint, tw) = compute_daynight_lightmap_tint([0.05, 0.25, 2.0], [0.01, 0.08, 0.7]);
-        assert!(tw_tint[0] >= 0.30 - 1e-6, "R floor must stay >= 0.30: {tw_tint:?}");
-        assert!(tw_tint[1] >= 0.46 - 1e-6, "G floor must stay >= 0.46: {tw_tint:?}");
+        assert!(tw_tint[0] >= 0.32 - 1e-6, "R floor must stay >= 0.32: {tw_tint:?}");
+        assert!(tw_tint[1] >= 0.50 - 1e-6, "G floor must stay >= 0.50: {tw_tint:?}");
         assert!(tw > 0.7, "expected strong twilight weight: {tw}");
 
         let (floor_tint, floor_tw) = compute_daynight_lightmap_tint([0.0, 0.0, 2.0], [0.0, 0.0, 1.0]);
-        assert!((floor_tint[0] - 0.30).abs() < 1e-6, "pure-blue twilight R floor must clamp to 0.30: {floor_tint:?}");
-        assert!((floor_tint[1] - 0.46).abs() < 1e-6, "pure-blue twilight G floor must clamp to 0.46: {floor_tint:?}");
+        assert!((floor_tint[0] - 0.32).abs() < 1e-6, "pure-blue twilight R floor must clamp to 0.32: {floor_tint:?}");
+        assert!((floor_tint[1] - 0.50).abs() < 1e-6, "pure-blue twilight G floor must clamp to 0.50: {floor_tint:?}");
         assert!(floor_tw > 0.8, "expected strong twilight weight: {floor_tw}");
 
         // 2. Negative packed specular_power signals allow_fog == false -> material.sky.w == 1.0
@@ -6435,5 +6545,127 @@ mod perf_gpu_tests {
         assert!(SHADER.contains("let eff_tint = mix(globals.lightmap_tint.rgb, vec3<f32>(1.0), lm_warmth * 0.85);"));
         assert!(SHADER.contains("let allow_fog = material.sky.w < 0.5;"));
         assert!(SHADER.contains("let sky_col = select(material.sky.x, globals.fog2_extra.z, globals.fog2_extra.w > 0.5);"));
+    }
+
+    #[test]
+    fn baked_static_light_dedup_diffuse_shoulder_and_twilight_slate_guard() {
+        let read_f32 = |bytes: &[u8], off: usize| {
+            f32::from_le_bytes(bytes[off..off + 4].try_into().unwrap())
+        };
+        let to_srgb_255 = |lin: [f32; 3]| -> [f32; 3] {
+            [
+                ow_core::num::pow_f32(lin[0].clamp(0.0, 1.0), 1.0 / 2.2) * 255.0,
+                ow_core::num::pow_f32(lin[1].clamp(0.0, 1.0), 1.0 / 2.2) * 255.0,
+                ow_core::num::pow_f32(lin[2].clamp(0.0, 1.0), 1.0 / 2.2) * 255.0,
+            ]
+        };
+        let srgb_hue_deg = |rgb: [f32; 3]| -> f32 {
+            let max_c = rgb[0].max(rgb[1]).max(rgb[2]);
+            let min_c = rgb[0].min(rgb[1]).min(rgb[2]);
+            let delta = max_c - min_c;
+            if delta <= 1e-4 {
+                return 0.0;
+            }
+            let h = if (max_c - rgb[0]).abs() < 1e-4 {
+                60.0 * (((rgb[1] - rgb[2]) / delta).rem_euclid(6.0))
+            } else if (max_c - rgb[1]).abs() < 1e-4 {
+                60.0 * (((rgb[2] - rgb[0]) / delta) + 2.0)
+            } else {
+                60.0 * (((rgb[0] - rgb[1]) / delta) + 4.0)
+            };
+            h.rem_euclid(360.0)
+        };
+
+        // 1. Baked static lights pack cone_params.z == 1.0 while runtime movable/transient lights pack 0.0,
+        //    and WGSL skips baked static lights on lightmapped surfaces (has_lm) while keeping them on !has_lm.
+        let lights = vec![
+            DynamicLight::point("StaticCol.FireBarrel", [0.0, 0.0, 80.0], [1.0, 0.35, 0.08], 8.0, 300.0)
+                .with_static_baked(true),
+            DynamicLight::point("Transient.MuzzleFlash", [20.0, 0.0, 80.0], [1.0, 0.8, 0.4], 4.0, 200.0),
+        ];
+        let (packed, active) = pack_dynamic_lights(&lights);
+        assert_eq!(active, 2);
+        // Slot 0 is highest score (8 * 300 = 2400 -> baked static), slot 1 is runtime dynamic (4 * 200 = 800).
+        assert_eq!(read_f32(&packed, 16 + 56), 1.0, "baked static light must pack cone_params.z == 1.0");
+        assert_eq!(
+            read_f32(&packed, 16 + GPU_LIGHT_BYTES + 56),
+            0.0,
+            "runtime dynamic light must pack cone_params.z == 0.0"
+        );
+        assert!(SHADER.contains("let is_static_baked = dl.cone_params.z > 0.5;"));
+        assert!(SHADER.contains("if (has_lm && is_static_baked) {"));
+        assert!(SHADER.contains("let static_exposed = static_sum * (globals.params.x * 0.50);"));
+
+        // 2. Chroma-preserving diffuse highlight shoulder leaves outdoor twilight snow bit-for-bit untouched
+        //    while compressing hot fire-barrel white ice slabs to warm amber (R > G > B) with Y <= 190.
+        let outdoor_snow_lin = [0.11, 0.19, 0.34];
+        assert_eq!(eval_diffuse_highlight_shoulder(outdoor_snow_lin), outdoor_snow_lin);
+
+        let pp_cfg = crate::postprocess::PostProcessConfig::default();
+        let hot_ice_slab_lin = [1.35, 0.78, 0.24];
+        let shouldered_slab = eval_diffuse_highlight_shoulder(hot_ice_slab_lin);
+        assert!(
+            shouldered_slab[0] > shouldered_slab[1] && shouldered_slab[1] > shouldered_slab[2],
+            "shoulder must preserve warm amber R > G > B ratio: {shouldered_slab:?}"
+        );
+        let tonemapped = crate::postprocess::eval_tonemap_and_grade_rgb(shouldered_slab, &pp_cfg);
+        let slab_srgb = to_srgb_255(tonemapped);
+        let slab_y = 0.299 * slab_srgb[0] + 0.587 * slab_srgb[1] + 0.114 * slab_srgb[2];
+        assert!(
+            slab_y <= 190.0,
+            "fire-barrel ice slab must stay Y <= 190 instead of pink-white blowout, got Y={slab_y:?} rgb={slab_srgb:?}"
+        );
+        assert!(
+            slab_srgb[0] > slab_srgb[1] && slab_srgb[1] > slab_srgb[2],
+            "tonemapped slab must stay warm amber (not pink-white B > G), got {slab_srgb:?}"
+        );
+
+        // 3. Twilight shaded-indoor slate guard pulls dim and already-indigo interior metal walls
+        //    to natural arctic slate-blue (H <= 224 deg after ACES) while leaving outdoor snow (~217 deg),
+        //    warm interiors, and static daytime maps ([1,1,1]) completely untouched.
+        let (tw_tint, _) = compute_daynight_lightmap_tint([0.05, 0.25, 2.0], [0.01, 0.08, 0.7]);
+
+        // Daytime map: identity.
+        let day_ind = [0.06, 0.08, 0.22];
+        assert_eq!(apply_twilight_shadow_slate_guard(day_ind, [1.0, 1.0, 1.0], 0.0), day_ind);
+
+        // Bright outdoor snow static mesh: untouched and stays ~217-218 deg under twilight sun + indirect.
+        let outdoor_ind = [0.5 * tw_tint[0], 0.5 * tw_tint[1], 0.5 * tw_tint[2]];
+        assert_eq!(apply_twilight_shadow_slate_guard(outdoor_ind, tw_tint, 0.0), outdoor_ind);
+        let outdoor_lit = [
+            0.32 * (outdoor_ind[0] + 0.015),
+            0.35 * (outdoor_ind[1] + 0.075),
+            0.38 * (outdoor_ind[2] + 0.45),
+        ];
+        let outdoor_srgb = to_srgb_255(crate::postprocess::eval_tonemap_and_grade_rgb(outdoor_lit, &pp_cfg));
+        let outdoor_h = srgb_hue_deg(outdoor_srgb);
+        assert!(
+            (213.0..=221.0).contains(&outdoor_h),
+            "outdoor twilight snow hue must stay near 217 deg, got H={outdoor_h:?} rgb={outdoor_srgb:?}"
+        );
+
+        // Shaded indoor metal switch wall with dim indigo-leaning baked lightmap: stays H <= 224 deg!
+        let dim_indigo_lm = [0.15, 0.15, 0.30];
+        let raw_wall_ind = [
+            dim_indigo_lm[0] * tw_tint[0],
+            dim_indigo_lm[1] * tw_tint[1],
+            dim_indigo_lm[2] * tw_tint[2],
+        ];
+        let guarded_wall_ind = apply_twilight_shadow_slate_guard(raw_wall_ind, tw_tint, 0.0);
+        let wall_lit = [
+            0.22 * guarded_wall_ind[0],
+            0.22 * guarded_wall_ind[1],
+            0.22 * guarded_wall_ind[2],
+        ];
+        let wall_srgb = to_srgb_255(crate::postprocess::eval_tonemap_and_grade_rgb(wall_lit, &pp_cfg));
+        let wall_h = srgb_hue_deg(wall_srgb);
+        assert!(
+            (205.0..=224.0).contains(&wall_h),
+            "shaded indoor switch wall must stay arctic slate-blue H <= 224 deg, got H={wall_h:?} rgb={wall_srgb:?}"
+        );
+
+        // Warm indoor baked wall: untouched.
+        let warm_ind = [0.80, 0.42, 0.14];
+        assert_eq!(apply_twilight_shadow_slate_guard(warm_ind, tw_tint, 0.9), warm_ind);
     }
 }
