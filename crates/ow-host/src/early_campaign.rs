@@ -278,7 +278,7 @@ const ENEMY_AGGRO_RANGE_UU: f32 = 1_500.0;
 const ENEMY_MELEE_RANGE_UU: f32 = 220.0;
 /// Minimum XY separation between active hostile story actors so escorts flank beside bosses
 /// instead of stacking on top of one another (`UNVERIFIED` host combat spacing).
-const HOSTILE_MIN_PAIRWISE_SEPARATION_UU: f64 = 135.0;
+const HOSTILE_MIN_PAIRWISE_SEPARATION_UU: f64 = 210.0;
 /// Base critical-hit damage multiplier (`CurrentInstantHitCriticalHitBonus = 2.0` in `Startup.upk` /
 /// `Glacial_Dynamic.upk`, matching standard BL2 `2.0x` crit bonus).
 pub const EARLY_CAMPAIGN_CRIT_MULTIPLIER: f32 = 2.0;
@@ -6625,13 +6625,15 @@ struct HostileCombatProfile {
 const fn hostile_combat_profile(archetype: StoryActorArchetype) -> HostileCombatProfile {
     match archetype {
         // Level 1 opening minion profile (cooked `Init_EnemyNonWeaponDamage` x `GlobalAIDamageScale`
-        // applied damage = ~4.50 at L1; `min_standoff_uu = 185.0` is an UNVERIFIED host near-plane guard).
+        // applied damage = ~4.50 at L1; `min_standoff_uu = 240.0` / `preferred_range_uu = 255.0` /
+        // `attack_range_uu = 300.0` are UNVERIFIED host combat spacing guards so lunging swipes do
+        // not crowd the camera lens or occlude Knuckle Dragger behind them).
         StoryActorArchetype::BullymongMonglet | StoryActorArchetype::SkagPup => {
             HostileCombatProfile {
                 move_speed_uu_per_sec: 225.0,
-                preferred_range_uu: 200.0,
-                min_standoff_uu: 185.0,
-                attack_range_uu: 260.0,
+                preferred_range_uu: 255.0,
+                min_standoff_uu: 240.0,
+                attack_range_uu: 300.0,
                 leash_radius_uu: 1_500.0,
                 attack_cooldown_sec: 1.75,
                 attack_damage: 4.50,
@@ -6651,12 +6653,13 @@ const fn hostile_combat_profile(archetype: StoryActorArchetype) -> HostileCombat
             attack_kind: StoryAttackKind::Melee,
         },
         // Level 2 tutorial boss profile (cooked `1.125x` applied melee damage = ~7.77 at L2;
-        // `min_standoff_uu = 255.0` is an UNVERIFIED host near-plane guard).
+        // `min_standoff_uu = 330.0` / `preferred_range_uu = 345.0` / `attack_range_uu = 390.0` are
+        // UNVERIFIED host combat spacing guards).
         StoryActorArchetype::BossKnuckleDragger => HostileCombatProfile {
             move_speed_uu_per_sec: 215.0,
-            preferred_range_uu: 275.0,
-            min_standoff_uu: 255.0,
-            attack_range_uu: 340.0,
+            preferred_range_uu: 345.0,
+            min_standoff_uu: 330.0,
+            attack_range_uu: 390.0,
             leash_radius_uu: 1_800.0,
             attack_cooldown_sec: 2.1,
             attack_damage: 7.77,
@@ -11253,9 +11256,9 @@ mod tests {
                     saw_monglet_attack = true;
                 }
             }
-            // After the initial 0.2s smooth radial push-out settles from the synthetic 110 uu
-            // overlap, all hostiles must maintain min_standoff and >= 135 uu pairwise separation.
-            if step_idx < 4 {
+            // After the initial 0.25s smooth radial push-out settles from the synthetic 110 uu
+            // overlap, all hostiles must maintain min_standoff and >= 210 uu pairwise separation.
+            if step_idx < 5 {
                 continue;
             }
             let hostiles: Vec<&EarlyCampaignActorPose> =
@@ -11266,9 +11269,9 @@ mod tests {
                 let dy = f64::from(h.feet_pos_uu[1]) - f64::from(player_pos[1]);
                 let xy = sqrt_f64(dx * dx + dy * dy);
                 let min_expected = if h.archetype == StoryActorArchetype::BossKnuckleDragger {
-                    255.0
+                    330.0
                 } else {
-                    185.0
+                    240.0
                 };
                 assert!(
                     xy >= min_expected - 0.5,
@@ -11284,8 +11287,8 @@ mod tests {
                         - f64::from(hostiles[i].feet_pos_uu[1]);
                     let sep = sqrt_f64(dx * dx + dy * dy);
                     assert!(
-                        sep >= 134.5,
-                        "step {step_idx}: {} and {} stacked too close ({sep} < 135 uu)",
+                        sep >= 209.5,
+                        "step {step_idx}: {} and {} stacked too close ({sep} < 210 uu)",
                         hostiles[i].id,
                         hostiles[j].id
                     );
