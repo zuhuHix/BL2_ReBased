@@ -209,6 +209,7 @@ const BOOT_HIDDEN_CLIPS: &[&str] = &[
     "challenges",
     "tradingTips",
     "slotmachine",
+    "radial",
 ];
 
 // ------------------------------------------------------------------------------------------------ pure formulas
@@ -2567,6 +2568,8 @@ pub struct Bl2HudDriver {
     active_bootup_playing: Option<AppliedHudBootup>,
     active_bootup_elapsed_sec: f32,
     bootup_auto_dismissed: Option<AppliedHudBootup>,
+    hidden_init_instances: BTreeSet<String>,
+    bootup_subclip_scan_due: bool,
     use_ring_transitions: bool,
     ring_fade_remaining_sec: f32,
     ring_fading_out: bool,
@@ -2606,6 +2609,8 @@ impl Bl2HudDriver {
             active_bootup_playing: None,
             active_bootup_elapsed_sec: 0.0,
             bootup_auto_dismissed: None,
+            hidden_init_instances: BTreeSet::new(),
+            bootup_subclip_scan_due: false,
             use_ring_transitions: false,
             ring_fade_remaining_sec: 0.0,
             ring_fading_out: false,
@@ -2675,6 +2680,8 @@ impl Bl2HudDriver {
         self.active_bootup_playing = None;
         self.active_bootup_elapsed_sec = 0.0;
         self.bootup_auto_dismissed = None;
+        self.hidden_init_instances.clear();
+        self.bootup_subclip_scan_due = false;
     }
 
     /// True once the Scaleform 3D cluster-turn 2D approximation (`hud3d.js`) has been applied to `p1`.
@@ -2871,6 +2878,7 @@ impl Bl2HudDriver {
             self.post_boot_seconds += delta_seconds;
             if self.active_bootup_playing.is_some() {
                 self.active_bootup_elapsed_sec += delta_seconds;
+                self.bootup_subclip_scan_due = true;
             }
             if self.ring_fading_out && self.ring_fade_remaining_sec > 0.0 {
                 self.ring_fade_remaining_sec =
@@ -4370,14 +4378,15 @@ impl Bl2HudDriver {
     ) -> Result<(), MovieError> {
         const SUB_SHADOW_NAME: &str = "__ow_sub_shadow";
         const SUB_FG_NAME: &str = "__ow_sub_fg";
-        // Placed strictly inside the unwarped center band (`x = 440..840` on 1280x720 stage:
-        // foreground `442..838`, 2px shadow `444..840`, clear of `Hud3dWarp` left `[0..440]` and
-        // right `[840..1280]` panels, and vertically `546..668` matching `play/drawer.rs`'s
-        // `subtitle_top_y` reservation; **UNVERIFIED** host layout approximation).
-        const SUB_X: f64 = 442.0;
-        const SUB_BOTTOM_Y: f64 = 668.0;
-        const SUB_W: f64 = 396.0;
-        const SUB_H: f64 = 122.0;
+        // Wide single-line centered white subtitles matching real BL2 (`02_bl2_glacial_spawn_fov90.png`:
+        // glyphs spanning `x = 284..994`, `y = 537..561`, ~24 px tall, no yellow speaker prefix).
+        // Placed at `x = 270..1010`, `y = 466..566` (`1280x720` stage), sitting 100% above
+        // `Hud3dWarp`'s `y0 = 572.0` bottom clusters so subtitles stay flat and razor-sharp, and
+        // matching `play/drawer.rs`'s `466.0 / 720.0` reservation (**UNVERIFIED** fitted constants).
+        const SUB_X: f64 = 270.0;
+        const SUB_BOTTOM_Y: f64 = 566.0;
+        const SUB_W: f64 = 740.0;
+        const SUB_H: f64 = 100.0;
 
         if self.last.subtitle_fields_failed {
             return Ok(());
@@ -4443,28 +4452,14 @@ impl Bl2HudDriver {
             self.last.subtitle_fields_created = true;
         }
         match &desired {
-            Some((speaker, line)) => {
+            Some((_speaker, line)) => {
                 let enc_line = encode_html_text(line);
-                let (fg_html, shadow_html) = if speaker.is_empty() {
-                    (
-                        format!(
-                            "<p align=\"center\"><font face=\"$WillowBody\" size=\"17\" color=\"#FFFFFF\">{enc_line}</font></p>"
-                        ),
-                        format!(
-                            "<p align=\"center\"><font face=\"$WillowBody\" size=\"17\" color=\"#000000\">{enc_line}</font></p>"
-                        ),
-                    )
-                } else {
-                    let enc_speaker = encode_html_text(speaker);
-                    (
-                        format!(
-                            "<p align=\"center\"><font face=\"$WillowBody\" size=\"17\" color=\"#FFE88A\"><b>{enc_speaker}:</b> </font><font face=\"$WillowBody\" size=\"17\" color=\"#FFFFFF\">{enc_line}</font></p>"
-                        ),
-                        format!(
-                            "<p align=\"center\"><font face=\"$WillowBody\" size=\"17\" color=\"#000000\"><b>{enc_speaker}:</b> {enc_line}</font></p>"
-                        ),
-                    )
-                };
+                let fg_html = format!(
+                    "<p align=\"center\"><font face=\"$WillowBody\" size=\"25\" color=\"#FFFFFF\"><b>{enc_line}</b></font></p>"
+                );
+                let shadow_html = format!(
+                    "<p align=\"center\"><font face=\"$WillowBody\" size=\"25\" color=\"#000000\"><b>{enc_line}</b></font></p>"
+                );
                 self.set_string(player, &format!("{SUB_SHADOW_NAME}.htmlText"), &shadow_html)?;
                 self.set_string(player, &format!("{SUB_FG_NAME}.htmlText"), &fg_html)?;
                 let text_h = self
@@ -4885,63 +4880,72 @@ impl Bl2HudDriver {
             )?;
 
             // Flavor tagline text (`$WillowBody`, size 24) + slanted ribbon background.
+            // When `card.tagline` is empty (default until verified localized flavor / `Tex_TCNames_*`
+            // compositing is wired), skip drawing the ribbon and leave only the `$WillowCompact` title.
             let tagline_trimmed = content.tagline.trim();
-            let enc_tag = encode_html_text(tagline_trimmed);
-            let flavor_fg_html = format!(
-                "<p align=\"left\"><font face=\"$WillowBody\" size=\"24\" color=\"#F5FAFF\"><b>{enc_tag}</b></font></p>"
-            );
-            let flavor_sh_html = format!(
-                "<p align=\"left\"><font face=\"$WillowBody\" size=\"24\" color=\"#060608\"><b>{enc_tag}</b></font></p>"
-            );
-            self.set_string(player, &format!("{FLAVOR_FG}.htmlText"), &flavor_fg_html)?;
-            self.set_string(player, &format!("{FLAVOR_SHADOW}.htmlText"), &flavor_sh_html)?;
-            let f_tw = self
-                .get_number(player, &format!("{FLAVOR_FG}.textWidth"))
-                .unwrap_or(0.0);
-            let f_fallback = (tagline_trimmed.chars().count() as f64) * 13.5;
-            let fw = ((if f_tw.is_finite() && f_tw > 0.0 {
-                f_tw
-            } else {
-                f_fallback
-            }) + 56.0)
-                .clamp(240.0, 780.0);
-            let fh = 42.0;
-            let fsk = 12.0;
             self.invoke_raw(player, &format!("{FLAVOR_BG}.clear"), &[])?;
-            self.draw_boss_card_polygon(
-                player,
-                FLAVOR_BG,
-                0x060608,
-                92.0,
-                None,
-                &[
-                    (fsk + 5.0, 5.0),
-                    (fw + 5.0, 5.0),
-                    (fw - fsk + 5.0, fh + 5.0),
-                    (5.0, fh + 5.0),
-                ],
-            )?;
-            self.draw_boss_card_polygon(
-                player,
-                FLAVOR_BG,
-                0x0F131A,
-                94.0,
-                Some((2.5, 0x060608, 100.0)),
-                &[(fsk, 0.0), (fw, 0.0), (fw - fsk, fh), (0.0, fh)],
-            )?;
-            self.draw_boss_card_polygon(
-                player,
-                FLAVOR_BG,
-                secondary_rgb,
-                100.0,
-                None,
-                &[
-                    (fsk + 2.0, 2.0),
-                    (fsk + 8.0, 2.0),
-                    (8.0, fh - 2.0),
-                    (2.0, fh - 2.0),
-                ],
-            )?;
+            if tagline_trimmed.is_empty() {
+                self.set_string(player, &format!("{FLAVOR_FG}.htmlText"), "")?;
+                self.set_string(player, &format!("{FLAVOR_SHADOW}.htmlText"), "")?;
+                self.set_bool(player, &format!("{FLAVOR_GRP}._visible"), false)?;
+                self.last.boss_card_flavor_visible = Some(false);
+            } else {
+                let enc_tag = encode_html_text(tagline_trimmed);
+                let flavor_fg_html = format!(
+                    "<p align=\"left\"><font face=\"$WillowBody\" size=\"24\" color=\"#F5FAFF\"><b>{enc_tag}</b></font></p>"
+                );
+                let flavor_sh_html = format!(
+                    "<p align=\"left\"><font face=\"$WillowBody\" size=\"24\" color=\"#060608\"><b>{enc_tag}</b></font></p>"
+                );
+                self.set_string(player, &format!("{FLAVOR_FG}.htmlText"), &flavor_fg_html)?;
+                self.set_string(player, &format!("{FLAVOR_SHADOW}.htmlText"), &flavor_sh_html)?;
+                let f_tw = self
+                    .get_number(player, &format!("{FLAVOR_FG}.textWidth"))
+                    .unwrap_or(0.0);
+                let f_fallback = (tagline_trimmed.chars().count() as f64) * 13.5;
+                let fw = ((if f_tw.is_finite() && f_tw > 0.0 {
+                    f_tw
+                } else {
+                    f_fallback
+                }) + 56.0)
+                    .clamp(240.0, 780.0);
+                let fh = 42.0;
+                let fsk = 12.0;
+                self.draw_boss_card_polygon(
+                    player,
+                    FLAVOR_BG,
+                    0x060608,
+                    92.0,
+                    None,
+                    &[
+                        (fsk + 5.0, 5.0),
+                        (fw + 5.0, 5.0),
+                        (fw - fsk + 5.0, fh + 5.0),
+                        (5.0, fh + 5.0),
+                    ],
+                )?;
+                self.draw_boss_card_polygon(
+                    player,
+                    FLAVOR_BG,
+                    0x0F131A,
+                    94.0,
+                    Some((2.5, 0x060608, 100.0)),
+                    &[(fsk, 0.0), (fw, 0.0), (fw - fsk, fh), (0.0, fh)],
+                )?;
+                self.draw_boss_card_polygon(
+                    player,
+                    FLAVOR_BG,
+                    secondary_rgb,
+                    100.0,
+                    None,
+                    &[
+                        (fsk + 2.0, 2.0),
+                        (fsk + 8.0, 2.0),
+                        (8.0, fh - 2.0),
+                        (2.0, fh - 2.0),
+                    ],
+                )?;
+            }
 
             self.last.boss_card_content = Some(content);
         }
@@ -5188,6 +5192,10 @@ impl Bl2HudDriver {
                 self.active_bootup_playing = None;
                 self.active_bootup_elapsed_sec = 0.0;
                 self.bootup_auto_dismissed = Some(playing);
+                self.hidden_init_instances.clear();
+                self.bootup_subclip_scan_due = false;
+            } else if clip_path == "p1.init" && self.bootup_subclip_scan_due {
+                self.suppress_p1_init_bracket_subclips(player);
             }
         }
 
@@ -5232,8 +5240,13 @@ impl Bl2HudDriver {
                     self.active_bootup_playing = Some(desired);
                     self.active_bootup_elapsed_sec = 0.0;
                     self.bootup_auto_dismissed = None;
+                    self.hidden_init_instances.clear();
                     self.set_bool(player, &format!("{clip_path}._visible"), true)?;
                     self.goto_and_play_label(player, Some(clip_path), play_label)?;
+                    if clip_path == "p1.init" {
+                        self.bootup_subclip_scan_due = true;
+                        self.suppress_p1_init_bracket_subclips(player);
+                    }
                 }
             } else if prev.active || self.active_bootup_playing.is_some() {
                 self.goto_and_stop_label(player, Some(clip_path), "none")?;
@@ -5242,10 +5255,32 @@ impl Bl2HudDriver {
                 self.active_bootup_playing = None;
                 self.active_bootup_elapsed_sec = 0.0;
                 self.bootup_auto_dismissed = None;
+                self.hidden_init_instances.clear();
+                self.bootup_subclip_scan_due = false;
             }
         }
         self.last.hud_bootup = Some(desired);
         Ok(())
+    }
+
+    /// Hides unnamed `instance*` child MovieClips spawned on `UI_HUD/HUD.swf` `p1.init` (Sprite 926)
+    /// during bootup playback — specifically `"weapon"`'s `Sprite 906` (`Shape 887` `[ ]` boxes +
+    /// `Shape 904` pistol icon masked by `d=19` `Shape 617` at screen `x = 435..492, y = 535..588`)
+    /// and `4x Sprite 891` (`Shape 733` faint white `[ ]` corner brackets) that otherwise appear
+    /// behind the subtitle band, while keeping named `titleText`, `textbkgd`, `initializing`, and
+    /// the progress bar shapes intact (**UNVERIFIED** host suppression).
+    fn suppress_p1_init_bracket_subclips(&mut self, player: &mut RuffleMoviePlayer) {
+        self.bootup_subclip_scan_due = false;
+        if let Ok(keys) = player.list_keys(self.movie, "p1.init") {
+            self.avm_calls_total += 1;
+            for key in keys {
+                if key.starts_with("instance") && self.hidden_init_instances.insert(key.clone()) {
+                    let sub_path = format!("p1.init.{key}");
+                    let _ = self.goto_and_stop_frame(player, Some(&sub_path), 1);
+                    let _ = self.set_bool(player, &format!("{sub_path}._visible"), false);
+                }
+            }
+        }
     }
 
     /// Restores `_visible` on every `p1` module hidden by `UI_HUD/HUD.swf` `p1.init` Frame 2
@@ -9525,7 +9560,8 @@ mod story_a1_hud_tests {
             player.get_variable(handle, "__ow_sub_shadow._visible").unwrap(),
             AsValue::Bool(true)
         );
-        // Subtitle HTML must place a normal ASCII space outside `</b>` (never `&#160;` inside `<b>`).
+        // Wide single-line white `$WillowBody` size 25 bold subtitles with `#000000` drop shadow
+        // at `(270, y)` width `740`, NO yellow `#FFE88A` speaker prefix even when `speaker` is set.
         let fg_html = match player.get_variable(handle, "__ow_sub_fg.htmlText").unwrap() {
             AsValue::String(s) => s,
             other => panic!("expected String for __ow_sub_fg.htmlText, got {other:?}"),
@@ -9534,17 +9570,25 @@ mod story_a1_hud_tests {
             AsValue::String(s) => s,
             other => panic!("expected String for __ow_sub_shadow.htmlText, got {other:?}"),
         };
+        let fg_lower = fg_html.to_ascii_lowercase();
+        let sh_lower = shadow_html.to_ascii_lowercase();
         assert!(
-            fg_html.to_ascii_lowercase().contains("</b> "),
-            "foreground subtitle HTML must place ASCII space after </b>, got {fg_html:?}"
+            fg_lower.contains("$willowbody")
+                && fg_lower.contains("size=\"25\"")
+                && fg_lower.contains("#ffffff")
+                && fg_lower.contains("<b>synthetic line one.</b>"),
+            "foreground subtitle HTML must be bold white size-25 $WillowBody without speaker prefix, got {fg_html:?}"
         );
         assert!(
-            shadow_html.to_ascii_lowercase().contains("</b> "),
-            "shadow subtitle HTML must place ASCII space after </b>, got {shadow_html:?}"
+            sh_lower.contains("$willowbody")
+                && sh_lower.contains("size=\"25\"")
+                && sh_lower.contains("#000000")
+                && sh_lower.contains("<b>synthetic line one.</b>"),
+            "shadow subtitle HTML must be bold black size-25 $WillowBody without speaker prefix, got {shadow_html:?}"
         );
         assert!(
-            !fg_html.contains("&#160;") && !shadow_html.contains("&#160;"),
-            "subtitle speaker separator must not use &#160; inside <b>"
+            !fg_lower.contains("#ffe88a") && !fg_lower.contains("speaker:") && !sh_lower.contains("speaker:"),
+            "subtitle HTML must not render yellow speaker prefix, got fg={fg_html:?}, shadow={shadow_html:?}"
         );
         let plain_text = match player.get_variable(handle, "__ow_sub_fg.text").unwrap() {
             AsValue::String(s) => s,
@@ -9552,9 +9596,34 @@ mod story_a1_hud_tests {
         };
         assert_eq!(
             plain_text.trim_end_matches('\r'),
-            "Speaker: Synthetic line one.",
-            "parsed subtitle TextField plain text must preserve ASCII space after speaker colon"
+            "Synthetic line one.",
+            "parsed subtitle TextField plain text must contain only the spoken line"
         );
+        let fg_x = match player.get_variable(handle, "__ow_sub_fg._x").unwrap() {
+            AsValue::Number(v) => v,
+            other => panic!("expected Number for __ow_sub_fg._x, got {other:?}"),
+        };
+        let sh_x = match player.get_variable(handle, "__ow_sub_shadow._x").unwrap() {
+            AsValue::Number(v) => v,
+            other => panic!("expected Number for __ow_sub_shadow._x, got {other:?}"),
+        };
+        let fg_w = match player.get_variable(handle, "__ow_sub_fg._width").unwrap() {
+            AsValue::Number(v) => v,
+            other => panic!("expected Number for __ow_sub_fg._width, got {other:?}"),
+        };
+        let fg_y = match player.get_variable(handle, "__ow_sub_fg._y").unwrap() {
+            AsValue::Number(v) => v,
+            other => panic!("expected Number for __ow_sub_fg._y, got {other:?}"),
+        };
+        let sh_y = match player.get_variable(handle, "__ow_sub_shadow._y").unwrap() {
+            AsValue::Number(v) => v,
+            other => panic!("expected Number for __ow_sub_shadow._y, got {other:?}"),
+        };
+        assert!((fg_x - 270.0).abs() < 0.5, "SUB_X must be 270.0, got {fg_x}");
+        assert!((sh_x - 272.0).abs() < 0.5, "shadow X offset must be +2.0, got {sh_x}");
+        assert!((fg_w - 740.0).abs() < 0.5, "SUB_W must be 740.0, got {fg_w}");
+        assert!((466.0..=566.0).contains(&fg_y), "SUB_Y must sit inside 466..566, got {fg_y}");
+        assert!((sh_y - (fg_y + 2.0)).abs() < 0.5, "shadow Y offset must be +2.0, got {sh_y} vs {fg_y}");
         let calls_after_first = driver.avm_calls_total();
 
         // Identical subtitle on next tick diff-skips with 0 extra AVM1 calls.
@@ -9706,6 +9775,7 @@ mod story_a1_hud_tests {
             "crosshairs",
             "tools",
             "triggeredSkills",
+            "radial",
             "init",
             "ring",
         ] {
@@ -9729,9 +9799,16 @@ mod story_a1_hud_tests {
         a.attach_recorder(&["p1", "tools"], "gotoAndStop", "stopFrame");
         a.init_obj(&["p1", "tools"], "use");
 
-        // p1.init
+        // p1.init (named banner clips + unnamed `instance*` bracket/weapon sub-clip)
         a.attach_recorder(&["p1", "init"], "gotoAndPlay", "playFrame");
         a.attach_recorder(&["p1", "init"], "gotoAndStop", "stopFrame");
+        a.init_obj(&["p1", "init"], "titleText");
+        a.set_bool(&["p1", "init", "titleText"], "_visible", true);
+        a.init_obj(&["p1", "init"], "textbkgd");
+        a.set_bool(&["p1", "init", "textbkgd"], "_visible", true);
+        a.init_obj(&["p1", "init"], "instance42");
+        a.set_bool(&["p1", "init", "instance42"], "_visible", true);
+        a.attach_recorder(&["p1", "init", "instance42"], "gotoAndStop", "stopFrame");
 
         // p1.ring
         a.attach_recorder(&["p1", "ring"], "gotoAndPlay", "playFrame");
@@ -9936,6 +10013,29 @@ mod story_a1_hud_tests {
         assert!(
             flavor_html.contains("$WillowBody") && flavor_html.contains("HEAVY ARTILLERY TEST UNIT"),
             "flavor_fg must render in $WillowBody, got {flavor_html:?}"
+        );
+
+        // 2b. Empty/whitespace tagline keeps `flavor_group._visible = false` even at `progress = 0.50`,
+        //     so ONLY the bold `$WillowCompact` boss title banner renders when no verified tagline is set.
+        state.boss_intro_card = Some(BossIntroCardView {
+            boss_id: "synth_boss_no_tag".to_string(),
+            title: "SYNTH WARDEN".to_string(),
+            tagline: String::new(),
+            theme: BossIntroCardTheme::ArcticBeast,
+            progress: 0.50,
+            freeze_alpha: 1.0,
+        });
+        assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+        assert_eq!(
+            player.get_variable(handle, "__ow_boss_card._visible").unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "__ow_boss_card.flavor_group._visible")
+                .unwrap(),
+            AsValue::Bool(false),
+            "empty boss tagline must keep flavor_group hidden even at progress >= 0.301"
         );
 
         // 3. Clearing `boss_intro_card` to `None` hides `__ow_boss_card` and restores `p1._visible = true` + subtitles.
@@ -10340,6 +10440,62 @@ mod story_a1_hud_tests {
         assert_eq!(
             player.get_variable(handle, "p1.ring._visible").unwrap(),
             AsValue::Bool(false)
+        );
+    }
+
+    #[test]
+    fn boot_hides_radial_wheel_and_p1_init_suppresses_unnamed_bracket_subclips() {
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new("UI_HUD/HUD.swf", build_p3_hud_swf()))
+            .unwrap();
+        let mut driver = Bl2HudDriver::new(handle);
+        driver.set_apply_3d_turn(false);
+
+        let mut state = Bl2HudState::default();
+        assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+
+        // `p1.radial` (weapon-switch D-pad wheel) must be hidden on boot when not opened.
+        assert_eq!(
+            player.get_variable(handle, "p1.radial._visible").unwrap(),
+            AsValue::Bool(false),
+            "p1.radial weapon-switch wheel must stay hidden on boot"
+        );
+
+        // Trigger Weapon bootup (`p1.init` `"weapon"`): unnamed `instance*` bracket/icon sub-clips
+        // must be stopped and hidden while named `titleText` and `textbkgd` remain visible.
+        state.hud_bootup = Some(HudBootupHudState::for_module(HudBootupModule::Weapon, 1));
+        assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+        assert_eq!(
+            player.get_variable(handle, "p1.init._visible").unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.init.instance42._visible")
+                .unwrap(),
+            AsValue::Bool(false),
+            "unnamed p1.init bracket/weapon sub-clip must be suppressed"
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.init.instance42.stopFrame")
+                .unwrap(),
+            AsValue::Number(1.0)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.init.titleText._visible")
+                .unwrap(),
+            AsValue::Bool(true),
+            "named p1.init.titleText must remain visible"
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.init.textbkgd._visible")
+                .unwrap(),
+            AsValue::Bool(true),
+            "named p1.init.textbkgd must remain visible"
         );
     }
 }
