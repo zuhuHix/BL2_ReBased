@@ -103,6 +103,12 @@ pub struct SegmentActions {
     pub face_vendor: bool,
     /// Place Maya inside Claptrap's Place facing Chapter 1's `Ep1_WeaponLocker` pistol cabinet on first tick (`UNVERIFIED`).
     pub face_pistol_cabinet: bool,
+    /// Place Maya facing Chapter 1's `GenericButton` power breaker switch on first tick (`UNVERIFIED`).
+    pub face_power_switch: bool,
+    /// Place Maya facing the nearest closed smashable Bullymong pile on first tick (`UNVERIFIED`).
+    pub face_smashable_pile: bool,
+    /// Place Maya facing Chapter 1's Knuckle Dragger arena (after unlocking gate) on first tick (`UNVERIFIED`).
+    pub face_knuckle_dragger: bool,
     /// Place Maya facing the nearest 3D skeletal loot container in `LootContainerRegistry` on first tick (`UNVERIFIED`).
     pub face_loot_container: bool,
     /// Open `UI_FastTravelStation` menu directly on first tick (Wave 2, AI-assisted (Antigravity / Gemini 4 Neon);
@@ -177,6 +183,9 @@ impl SegmentActions {
             face_fast_travel: false,
             face_vendor: false,
             face_pistol_cabinet: false,
+            face_power_switch: false,
+            face_smashable_pile: false,
+            face_knuckle_dragger: false,
             face_loot_container: false,
             fast_travel_open: false,
             vendor_open_weapons: false,
@@ -229,6 +238,9 @@ impl SegmentActions {
             || self.face_fast_travel
             || self.face_vendor
             || self.face_pistol_cabinet
+            || self.face_power_switch
+            || self.face_smashable_pile
+            || self.face_knuckle_dragger
             || self.face_loot_container
             || self.fast_travel_open
             || self.vendor_open_weapons
@@ -508,6 +520,15 @@ impl PlayScript {
             if act.face_pistol_cabinet {
                 tokens.push("face_pistol_cabinet");
             }
+            if act.face_power_switch {
+                tokens.push("face_power_switch");
+            }
+            if act.face_smashable_pile {
+                tokens.push("face_smashable_pile");
+            }
+            if act.face_knuckle_dragger {
+                tokens.push("face_knuckle_dragger");
+            }
             if act.face_loot_container {
                 tokens.push("face_loot_container");
             }
@@ -609,6 +630,9 @@ fn parse_action_token(token: &str) -> Result<(bool, bool, SegmentActions), Strin
                 | "face_fast_travel"
                 | "face_vendor"
                 | "face_pistol_cabinet"
+                | "face_power_switch"
+                | "face_smashable_pile"
+                | "face_knuckle_dragger"
                 | "face_loot_container"
                 | "fast_travel_open"
                 | "force_rerez"
@@ -666,6 +690,9 @@ fn parse_action_token(token: &str) -> Result<(bool, bool, SegmentActions), Strin
                 "face_fast_travel" => extra.face_fast_travel = true,
                 "face_vendor" => extra.face_vendor = true,
                 "face_pistol_cabinet" => extra.face_pistol_cabinet = true,
+                "face_power_switch" => extra.face_power_switch = true,
+                "face_smashable_pile" => extra.face_smashable_pile = true,
+                "face_knuckle_dragger" => extra.face_knuckle_dragger = true,
                 "face_loot_container" => extra.face_loot_container = true,
                 "fast_travel_open" => extra.fast_travel_open = true,
                 "force_rerez" => extra.force_rerez = true,
@@ -1303,6 +1330,36 @@ fn try_parse_directive(line: &str, line_no: usize) -> Option<Result<(Segment, Se
             "face_pistol_cabinet",
             SegmentActions {
                 face_pistol_cabinet: true,
+                ..SegmentActions::none()
+            },
+            false,
+            false,
+            step_seconds(),
+        ),
+        "face_power_switch" => (
+            "face_power_switch",
+            SegmentActions {
+                face_power_switch: true,
+                ..SegmentActions::none()
+            },
+            false,
+            false,
+            step_seconds(),
+        ),
+        "face_smashable_pile" => (
+            "face_smashable_pile",
+            SegmentActions {
+                face_smashable_pile: true,
+                ..SegmentActions::none()
+            },
+            false,
+            false,
+            step_seconds(),
+        ),
+        "face_knuckle_dragger" => (
+            "face_knuckle_dragger",
+            SegmentActions {
+                face_knuckle_dragger: true,
                 ..SegmentActions::none()
             },
             false,

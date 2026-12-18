@@ -1611,10 +1611,18 @@ impl PlayDrawer {
                 if weapons.as_ref().is_some_and(|w| w.slot_count() == 0) {
                     st.weapon_out = false;
                 }
-                st.world_discovery = self.world_discovery.clone();
-                st.echo_caller = self.echo_caller.clone();
-                st.mission_fanfare = self.mission_fanfare.clone();
-                st.hud_bootup = self.hud_bootup;
+                let boss_card_active = self.boss_intro_card.is_some();
+                st.world_discovery = (!boss_card_active).then(|| self.world_discovery.clone()).flatten();
+                st.echo_caller = (!boss_card_active).then(|| self.echo_caller.clone()).flatten();
+                st.mission_fanfare = (!boss_card_active).then(|| self.mission_fanfare.clone()).flatten();
+                st.hud_bootup = (!boss_card_active).then_some(self.hud_bootup).flatten();
+                st.dialog_subtitle = (!boss_card_active)
+                    .then(|| {
+                        self.dialog_subtitle
+                            .as_ref()
+                            .map(|sub| (sub.speaker.clone(), sub.line.clone()))
+                    })
+                    .flatten();
                 if ui
                     .as_ref()
                     .is_some_and(WindowedUiLayer::is_bl2_minimap_ready)
@@ -2040,11 +2048,17 @@ impl PlayDrawer {
             }
             let mut subtitle_top_y: Option<f32> = None;
             if let Some(ref sub) = self.dialog_subtitle {
-                let sub_rects = crate::overlay::rects_dialog_subtitle(size.0, size.1, sub);
-                if let Some(bg) = sub_rects.first() {
-                    subtitle_top_y = Some(bg.y0);
+                if bl2_hud_ready {
+                    // Rendered natively in `$WillowBody` inside `HUD.swf`; reserve its top band
+                    // so `+XP` / level-up banners still lift cleanly above the subtitle text.
+                    subtitle_top_y = Some(size.1 as f32 * (546.0 / 720.0));
+                } else {
+                    let sub_rects = crate::overlay::rects_dialog_subtitle(size.0, size.1, sub);
+                    if let Some(bg) = sub_rects.first() {
+                        subtitle_top_y = Some(bg.y0);
+                    }
+                    r.extend(sub_rects);
                 }
-                r.extend(sub_rects);
             }
             let mut wd3 = OverlayRenderer::new();
             if !bl2_scope_ready
@@ -2061,13 +2075,16 @@ impl PlayDrawer {
             {
                 wd3.push_minimap(size, mm);
             }
-            if let Some(ref hm) = self.hitmarker {
+            let boss_card_active = self.boss_intro_card.is_some();
+            if !boss_card_active
+                && let Some(ref hm) = self.hitmarker
+            {
                 wd3.push_hitmarker(size, hm);
             }
-            if !self.directional_damage.is_empty() {
+            if !boss_card_active && !self.directional_damage.is_empty() {
                 wd3.push_directional_damage(size, &self.directional_damage);
             }
-            if !self.xp_popups.is_empty() || self.level_up_banner.is_some() {
+            if !boss_card_active && (!self.xp_popups.is_empty() || self.level_up_banner.is_some()) {
                 wd3.push_xp_and_level_up_above(
                     size,
                     &self.xp_popups,
@@ -3009,6 +3026,7 @@ impl Drawer for PlayDrawer {
         }
         if let Some(arms) = &mut self.arms {
             arms.set_feel_offset(self.feel_offset);
+            arms.set_sprinting(snapshot.player_sprinting);
             if let Some(slot_idx) = snapshot.active_weapon_slot {
                 arms.set_unarmed(false);
                 if let Some(sync_slot) = snapshot
@@ -3875,10 +3893,18 @@ impl Drawer for PlayDrawer {
                     if self.weapons.as_ref().is_some_and(|w| w.slot_count() == 0) {
                         st.weapon_out = false;
                     }
-                    st.world_discovery = self.world_discovery.clone();
-                    st.echo_caller = self.echo_caller.clone();
-                    st.mission_fanfare = self.mission_fanfare.clone();
-                    st.hud_bootup = self.hud_bootup;
+                    let boss_card_active = self.boss_intro_card.is_some();
+                    st.world_discovery = (!boss_card_active).then(|| self.world_discovery.clone()).flatten();
+                    st.echo_caller = (!boss_card_active).then(|| self.echo_caller.clone()).flatten();
+                    st.mission_fanfare = (!boss_card_active).then(|| self.mission_fanfare.clone()).flatten();
+                    st.hud_bootup = (!boss_card_active).then_some(self.hud_bootup).flatten();
+                    st.dialog_subtitle = (!boss_card_active)
+                        .then(|| {
+                            self.dialog_subtitle
+                                .as_ref()
+                                .map(|sub| (sub.speaker.clone(), sub.line.clone()))
+                        })
+                        .flatten();
                     if ui.is_bl2_minimap_ready()
                         && let Some(ref mm) = self.minimap
                         && mm.visible
@@ -4053,11 +4079,15 @@ impl Drawer for PlayDrawer {
                 }
                 let mut subtitle_top_y: Option<f32> = None;
                 if let Some(ref sub) = self.dialog_subtitle {
-                    let sub_rects = crate::overlay::rects_dialog_subtitle(size.0, size.1, sub);
-                    if let Some(bg) = sub_rects.first() {
-                        subtitle_top_y = Some(bg.y0);
+                    if bl2_hud_ready {
+                        subtitle_top_y = Some(size.1 as f32 * (546.0 / 720.0));
+                    } else {
+                        let sub_rects = crate::overlay::rects_dialog_subtitle(size.0, size.1, sub);
+                        if let Some(bg) = sub_rects.first() {
+                            subtitle_top_y = Some(bg.y0);
+                        }
+                        r.extend(sub_rects);
                     }
-                    r.extend(sub_rects);
                 }
                 let bl2_minimap_ready = self
                     .ui
@@ -4083,13 +4113,18 @@ impl Drawer for PlayDrawer {
                     {
                         wd3.push_minimap(size, mm);
                     }
-                    if let Some(ref hm) = self.hitmarker {
+                    let boss_card_active = self.boss_intro_card.is_some();
+                    if !boss_card_active
+                        && let Some(ref hm) = self.hitmarker
+                    {
                         wd3.push_hitmarker(size, hm);
                     }
-                    if !self.directional_damage.is_empty() {
+                    if !boss_card_active && !self.directional_damage.is_empty() {
                         wd3.push_directional_damage(size, &self.directional_damage);
                     }
-                    if !self.xp_popups.is_empty() || self.level_up_banner.is_some() {
+                    if !boss_card_active
+                        && (!self.xp_popups.is_empty() || self.level_up_banner.is_some())
+                    {
                         wd3.push_xp_and_level_up_above(
                             size,
                             &self.xp_popups,

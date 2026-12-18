@@ -2093,7 +2093,7 @@ impl PlayAudioBridge {
                             self.dispatch_frame_cue(PlayAudioCue::PhaselockMiss);
                         }
                     }
-                    ArmsAction::Idle | ArmsAction::Fire => {}
+                    ArmsAction::Idle | ArmsAction::Fire | ArmsAction::Melee => {}
                 }
             }
         }

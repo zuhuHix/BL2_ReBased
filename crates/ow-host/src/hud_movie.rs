@@ -1968,6 +1968,10 @@ pub struct Bl2HudState {
     pub mission_fanfare: Option<MissionFanfareHudState>,
     /// Native Chapter 1 HUD digistruct bootup (`p1.init` / `p1.bootup`; `None` or `active == false` stays hidden).
     pub hud_bootup: Option<HudBootupHudState>,
+    /// Native bottom-center BL2 dialogue subtitle rendered in `$WillowBody` on `HUD.swf`'s
+    /// unwarped center band (`(speaker, line)`; `None` hides subtitle TextFields; **UNVERIFIED**
+    /// host typography layout).
+    pub dialog_subtitle: Option<(String, String)>,
 }
 
 impl Default for Bl2HudState {
@@ -2019,6 +2023,7 @@ impl Default for Bl2HudState {
             echo_caller: None,
             mission_fanfare: None,
             hud_bootup: None,
+            dialog_subtitle: None,
         }
     }
 }
@@ -2417,6 +2422,9 @@ struct AppliedHudCache {
     echo_caller: Option<Option<AppliedEchoCaller>>,
     mission_fanfare: Option<Option<AppliedMissionFanfare>>,
     hud_bootup: Option<AppliedHudBootup>,
+    dialog_subtitle: Option<Option<(String, String)>>,
+    subtitle_fields_created: bool,
+    subtitle_fields_failed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -3391,6 +3399,7 @@ impl Bl2HudDriver {
             state.mission_tracker.as_ref(),
         )?;
         self.sync_hud_bootup(player, state)?;
+        self.sync_dialog_subtitle(player, state.dialog_subtitle.as_ref())?;
 
         // 18. Native BL2 rotating tactical minimap (`p1.minimapEcho.minimap`; live-verified rules
         //     from `docs/verification/HUD_MINIMAP.md` / `tools/hud_overlay/minimap.js`).
@@ -4129,6 +4138,129 @@ impl Bl2HudDriver {
             }
         }
         self.last.mission_fanfare = Some(desired);
+        Ok(())
+    }
+
+    fn sync_dialog_subtitle(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        subtitle: Option<&(String, String)>,
+    ) -> Result<(), MovieError> {
+        const SUB_SHADOW_NAME: &str = "__ow_sub_shadow";
+        const SUB_FG_NAME: &str = "__ow_sub_fg";
+        // Placed strictly inside the unwarped center band (`x = 440..840` on 1280x720 stage,
+        // clear of `Hud3dWarp` left/right perspective panels and above the bottom XP bar;
+        // **UNVERIFIED** host layout approximation for UE3 `UCanvas::DrawSubtitles`).
+        const SUB_X: f64 = 440.0;
+        const SUB_BOTTOM_Y: f64 = 668.0;
+        const SUB_W: f64 = 400.0;
+        const SUB_H: f64 = 135.0;
+
+        if self.last.subtitle_fields_failed {
+            return Ok(());
+        }
+        let desired = subtitle.and_then(|(speaker, line)| {
+            let clean_line = line.trim();
+            if clean_line.is_empty() {
+                None
+            } else {
+                Some((speaker.trim().to_string(), clean_line.to_string()))
+            }
+        });
+        if self.last.dialog_subtitle.as_ref() == Some(&desired) {
+            return Ok(());
+        }
+        if desired.is_none() && !self.last.subtitle_fields_created {
+            self.last.dialog_subtitle = Some(None);
+            return Ok(());
+        }
+        if !self.last.subtitle_fields_created {
+            let create_shadow = self.invoke_raw(
+                player,
+                "createTextField",
+                &[
+                    AsValue::String(SUB_SHADOW_NAME.to_string()),
+                    AsValue::Number(19_000.0),
+                    AsValue::Number(SUB_X + 2.0),
+                    AsValue::Number(SUB_BOTTOM_Y - SUB_H + 2.0),
+                    AsValue::Number(SUB_W),
+                    AsValue::Number(SUB_H),
+                ],
+            );
+            let create_fg = self.invoke_raw(
+                player,
+                "createTextField",
+                &[
+                    AsValue::String(SUB_FG_NAME.to_string()),
+                    AsValue::Number(19_001.0),
+                    AsValue::Number(SUB_X),
+                    AsValue::Number(SUB_BOTTOM_Y - SUB_H),
+                    AsValue::Number(SUB_W),
+                    AsValue::Number(SUB_H),
+                ],
+            );
+            if create_shadow.is_err() || create_fg.is_err() {
+                self.last.subtitle_fields_failed = true;
+                self.last.dialog_subtitle = Some(desired);
+                return Ok(());
+            }
+            for field in [SUB_SHADOW_NAME, SUB_FG_NAME] {
+                let _ = self.set_bool(player, &format!("{field}.embedFonts"), true);
+                let _ = self.set_bool(player, &format!("{field}.multiline"), true);
+                let _ = self.set_bool(player, &format!("{field}.wordWrap"), true);
+                let _ = self.set_bool(player, &format!("{field}.html"), true);
+                let _ = self.set_bool(player, &format!("{field}.selectable"), false);
+                let _ = self.set_bool(player, &format!("{field}.border"), false);
+                let _ = self.set_bool(player, &format!("{field}.background"), false);
+            }
+            let _ = self.set_number(player, &format!("{SUB_SHADOW_NAME}._alpha"), 88.0);
+            self.last.subtitle_fields_created = true;
+        }
+        match &desired {
+            Some((speaker, line)) => {
+                let enc_line = encode_html_text(line);
+                let (fg_html, shadow_html) = if speaker.is_empty() {
+                    (
+                        format!(
+                            "<p align=\"center\"><font face=\"$WillowBody\" size=\"17\" color=\"#FFFFFF\">{enc_line}</font></p>"
+                        ),
+                        format!(
+                            "<p align=\"center\"><font face=\"$WillowBody\" size=\"17\" color=\"#000000\">{enc_line}</font></p>"
+                        ),
+                    )
+                } else {
+                    let enc_speaker = encode_html_text(speaker);
+                    (
+                        format!(
+                            "<p align=\"center\"><font face=\"$WillowBody\" size=\"17\" color=\"#FFE88A\"><b>{enc_speaker}:&#160;</b></font><font face=\"$WillowBody\" size=\"17\" color=\"#FFFFFF\">{enc_line}</font></p>"
+                        ),
+                        format!(
+                            "<p align=\"center\"><font face=\"$WillowBody\" size=\"17\" color=\"#000000\"><b>{enc_speaker}:&#160;</b>{enc_line}</font></p>"
+                        ),
+                    )
+                };
+                self.set_string(player, &format!("{SUB_SHADOW_NAME}.htmlText"), &shadow_html)?;
+                self.set_string(player, &format!("{SUB_FG_NAME}.htmlText"), &fg_html)?;
+                let text_h = self
+                    .get_number(player, &format!("{SUB_FG_NAME}.textHeight"))
+                    .unwrap_or(28.0);
+                let clamped_h = if text_h.is_finite() && text_h > 0.0 {
+                    (text_h + 8.0).clamp(24.0, SUB_H)
+                } else {
+                    44.0
+                };
+                let y = SUB_BOTTOM_Y - clamped_h;
+                let _ = self.set_number(player, &format!("{SUB_FG_NAME}._y"), y);
+                let _ = self.set_number(player, &format!("{SUB_SHADOW_NAME}._y"), y + 2.0);
+                self.set_bool(player, &format!("{SUB_SHADOW_NAME}._visible"), true)?;
+                self.set_bool(player, &format!("{SUB_FG_NAME}._visible"), true)?;
+            }
+            None => {
+                self.set_bool(player, &format!("{SUB_SHADOW_NAME}._visible"), false)?;
+                self.set_bool(player, &format!("{SUB_FG_NAME}._visible"), false)?;
+            }
+        }
+        self.last.dialog_subtitle = Some(desired);
         Ok(())
     }
 
@@ -8414,5 +8546,50 @@ mod story_a1_hud_tests {
         assert!(obj.5, "objective must stay visible clamped to edge");
         assert!((obj.4 - (-48.0)).abs() < 0.06);
         assert!((obj.6 - 93.33).abs() < 0.02);
+    }
+
+    #[test]
+    fn native_dialog_subtitle_creates_updates_diff_skips_and_hides() {
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new(
+                "UI_HUD/HUD.swf",
+                build_story_hud_swf(false),
+            ))
+            .unwrap();
+        let mut driver = Bl2HudDriver::new(handle);
+        driver.set_apply_3d_turn(false);
+
+        let mut state = Bl2HudState::default();
+        assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+
+        // Setting a subtitle lazily creates both shadow and foreground TextFields with `$WillowBody`.
+        state.dialog_subtitle = Some(("Speaker".to_string(), "Synthetic line one.".to_string()));
+        assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+        assert_eq!(
+            player.get_variable(handle, "__ow_sub_fg._visible").unwrap(),
+            AsValue::Bool(true)
+        );
+        assert_eq!(
+            player.get_variable(handle, "__ow_sub_shadow._visible").unwrap(),
+            AsValue::Bool(true)
+        );
+        let calls_after_first = driver.avm_calls_total();
+
+        // Identical subtitle on next tick diff-skips with 0 extra AVM1 calls.
+        assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+        assert_eq!(driver.avm_calls_total(), calls_after_first);
+
+        // Clearing subtitle hides both fields cleanly.
+        state.dialog_subtitle = None;
+        assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+        assert_eq!(
+            player.get_variable(handle, "__ow_sub_fg._visible").unwrap(),
+            AsValue::Bool(false)
+        );
+        assert_eq!(
+            player.get_variable(handle, "__ow_sub_shadow._visible").unwrap(),
+            AsValue::Bool(false)
+        );
     }
 }

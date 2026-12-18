@@ -1330,9 +1330,15 @@ pub fn build_native_hands_clips(
             if out.unarmed_idle.is_none() {
                 out.unarmed_idle = bind_first_named(set, mesh, &["Idle"]);
             }
+            if out.unarmed_sprint.is_none() {
+                out.unarmed_sprint = bind_first_named(set, mesh, &["Sprint", "Run_F", "Walk_F"]);
+            }
             continue;
         }
         if lower.ends_with("siren_1st") {
+            if out.melee.is_none() {
+                out.melee = bind_first_named(set, mesh, &["Melee"]);
+            }
             if out.phaselock_cast.is_none() {
                 out.phaselock_cast = bind_first_named(set, mesh, &["Phase_Lock_Lift"]);
             }
@@ -2097,6 +2103,15 @@ pub fn evaluate_procedural_arms_pose_with_combat(
             r_cam[2] -= 10.0 * dip;
             l_cam[2] -= 8.0 * dip;
             r_pitch = -0.30 * dip;
+        }
+        ArmsAction::Melee => {
+            let punch = sin_f64(std::f64::consts::PI * p).clamp(0.0, 1.0);
+            l_cam = [
+                l_cam[0] + (36.0 - l_cam[0]) * punch,
+                l_cam[1] + (-2.0 - l_cam[1]) * punch,
+                l_cam[2] + (-4.0 - l_cam[2]) * punch,
+            ];
+            r_cam[2] -= 3.5 * punch;
         }
         ArmsAction::Idle => {}
     }
