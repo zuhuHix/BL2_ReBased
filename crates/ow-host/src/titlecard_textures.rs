@@ -187,6 +187,9 @@ pub struct CookedBossTitleCardAssets {
     pub names_texture: DecodedRgbaTexture,
     pub background_texture: Option<DecodedRgbaTexture>,
     pub shared_grunge_texture: Option<DecodedRgbaTexture>,
+    /// Optional `Tiling_Smoke_Scroller_256_Dif` dissolve noise texture (`Master_TitleCard`; falls
+    /// back cleanly to `shared_grunge_texture` `Tex_TCBackground.r` when absent).
+    pub smoke_noise_texture: Option<DecodedRgbaTexture>,
     pub title_params: TcTextOverlayParams,
     pub flavor_params: TcTextOverlayParams,
     pub background_params: TcBackgroundParams,
@@ -328,58 +331,53 @@ pub fn compute_choreography(progress: f32) -> TitleCardChoreography {
     }
 }
 
-/// CPU reference implementation of the host `Master_TCTextOverlay` channel decoding formula
-/// (mirrored 1:1 in [`TCTEXT_SHADER`]; **UNVERIFIED** against the game's compiled SM3 shader).
+/// CPU reference implementation of the compiled D3D9 `Master_TCTextOverlay` pixel equation
+/// (mirrored 1:1 in [`TCTEXT_SHADER`]; disassembled from `RefShaderCache-PC-D3D-SM3.upk` in
+/// `RE-Shader-1`, live in-game verification **UNVERIFIED**):
+/// - `base = mix(m.r * color_c, mix(color_a, color_b, m.r), m.g)`
+/// - `patch_w = clamp(8.0 * m.g^8, 0.0, 1.0)`
+/// - `emissive = min(mix(base, patch_color, patch_w), 4.0)`
+/// - `opacity = m.b`
 ///
-/// Channel packing verified directly on cooked `Prop_TitleCard_02.Textures.Tex_TCNames_*`:
-/// - `B` (`raw_rgb[2]`): opacity / silhouette mask (`Master_TCTextOverlay.Opacity`, `MaskB = 1`).
-/// - `G` (`raw_rgb[1]`): hand-painted ink/tone/patch luminance (`0.0..0.15` = dark comic ink
-///   outlines & cracks, `0.25..0.72` = brush-shaded letter body colored by `p_colora`,
-///   `0.74..1.0` = bright duct-tape patches & bevel highlights colored by `p_patchColor`).
-/// - `R` (`raw_rgb[0]`): secondary mask blending toward `p_colorb` (zero on single-layer boss
-///   titles; non-zero on two-layer banners).
-///
-/// Returns linear `[r, g, b, alpha]` clamped to `[0.0, 1.0]`.
+/// Returns linear HDR `[r, g, b, opacity]` with RGB clamped to `[0.0, 4.0]` and opacity in `[0.0, 1.0]`.
 pub fn decode_tctext_pixel(raw_rgb: [u8; 3], params: &TcTextOverlayParams) -> [f32; 4] {
     let r = f32::from(raw_rgb[0]) / 255.0;
     let g = f32::from(raw_rgb[1]) / 255.0;
     let b = f32::from(raw_rgb[2]) / 255.0;
 
-    let alpha = smoothstep(0.04, 0.18, b);
-    if alpha <= 0.0001 {
+    let opacity = b.clamp(0.0, 1.0);
+    if opacity <= 0.0001 {
         return [0.0, 0.0, 0.0, 0.0];
     }
 
-    let fill_mask = smoothstep(0.10, 0.36, g);
-    let tone = 0.58 + 0.52 * ((g - 0.18) / 0.54).clamp(0.0, 1.0);
-    let patch_mask = smoothstep(0.74, 0.90, g);
-    let secondary_mask = smoothstep(0.15, 0.55, r);
+    let g2 = g * g;
+    let g4 = g2 * g2;
+    let patch_w = (8.0 * g4 * g4).clamp(0.0, 1.0);
 
-    let ink = [0.015f32, 0.015, 0.02];
     let mut out = [0.0f32; 3];
     for i in 0..3 {
         let ca = params.color_a[i].max(0.0);
         let cb = params.color_b[i].max(0.0);
+        let cc = params.color_c[i].max(0.0);
         let pc = params.patch_color[i].max(0.0);
-        let body = ca * (1.0 - secondary_mask) + cb * secondary_mask;
-        let lit = ink[i] * (1.0 - fill_mask) + body * tone * fill_mask;
-        out[i] = lit * (1.0 - patch_mask) + pc * patch_mask;
+        let ab = ca + (cb - ca) * r;
+        let base = (r * cc) + (ab - r * cc) * g;
+        let emissive = base + (pc - base) * patch_w;
+        out[i] = emissive.clamp(0.0, 4.0);
     }
 
-    let max_c = out[0].max(out[1]).max(out[2]);
-    if max_c > 1.0 {
-        let scale = 1.0 / (1.0 + 0.35 * (max_c - 1.0));
-        out[0] *= scale;
-        out[1] *= scale;
-        out[2] *= scale;
-    }
+    [out[0], out[1], out[2], opacity]
+}
 
-    [
-        out[0].clamp(0.0, 1.0),
-        out[1].clamp(0.0, 1.0),
-        out[2].clamp(0.0, 1.0),
-        alpha,
-    ]
+/// CPU reference implementation of the compiled D3D9 `Master_TitleCard` backdrop dissolve equation
+/// (mirrored 1:1 in [`BACKDROP_SHADER`]; disassembled from `RefShaderCache-PC-D3D-SM3.upk` in
+/// `RE-Shader-1`, live in-game verification **UNVERIFIED**):
+/// `opacity = clamp(p_fade * 4.7 + 0.3 - noise_r, 0.0, 1.0)`.
+pub fn eval_titlecard_dissolve_opacity(p_fade: f32, noise_r: f32) -> f32 {
+    if !p_fade.is_finite() || !noise_r.is_finite() {
+        return 0.0;
+    }
+    (p_fade * 4.7 + 0.3 - noise_r).clamp(0.0, 1.0)
 }
 
 /// Normalizes a boss identifier or cooked `Prop_TitleCard_02` asset suffix (`KnuckleDragger`,
@@ -770,13 +768,14 @@ fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a st
 
 fn discover_boss_stubs_in_package(
     pkg: &Package,
-) -> (Option<i32>, BTreeMap<String, DiscoveredBossStub>) {
+) -> (Option<i32>, Option<i32>, BTreeMap<String, DiscoveredBossStub>) {
     let mut shared_grunge_exp: Option<i32> = None;
+    let mut smoke_noise_exp: Option<i32> = None;
     let mut tex_by_lower_path: BTreeMap<String, i32> = BTreeMap::new();
     let mut tex_by_lower_leaf: BTreeMap<String, i32> = BTreeMap::new();
     let mut stubs: BTreeMap<String, DiscoveredBossStub> = BTreeMap::new();
 
-    // Pass 1: Index all `Prop_TitleCard_02` `Texture2D` exports.
+    // Pass 1: Index all `Prop_TitleCard_02` `Texture2D` exports and `Tiling_Smoke_Scroller_256_Dif`.
     for idx in 1..=pkg.exports.len() {
         let Ok(exp) = i32::try_from(idx) else { break };
         if export_class_leaf(pkg, exp).as_deref() != Some("Texture2D") {
@@ -791,6 +790,7 @@ fn discover_boss_stubs_in_package(
             && !lower_leaf.starts_with("tex_tcnames_")
             && !lower_leaf.starts_with("tex_tcbackgrounds_")
             && lower_leaf != "tex_tcbackground"
+            && lower_leaf != "tiling_smoke_scroller_256_dif"
         {
             continue;
         }
@@ -800,6 +800,8 @@ fn discover_boss_stubs_in_package(
 
         if lower_leaf == "tex_tcbackground" {
             shared_grunge_exp = Some(exp);
+        } else if lower_leaf == "tiling_smoke_scroller_256_dif" {
+            smoke_noise_exp = Some(exp);
         } else if let Some(suffix) = strip_ascii_prefix_ignore_case(leaf, "Tex_TCNames_") {
             let slug = normalize_boss_slug(suffix);
             if !slug.is_empty() {
@@ -904,7 +906,7 @@ fn discover_boss_stubs_in_package(
         }
     }
 
-    (shared_grunge_exp, stubs)
+    (shared_grunge_exp, smoke_noise_exp, stubs)
 }
 
 /// Discovers and decodes all `Prop_TitleCard_02` boss title cards inside an opened `Package`.
@@ -913,9 +915,11 @@ pub fn discover_titlecards_in_package(
     tfc_root: &Path,
     package_label: &str,
 ) -> BTreeMap<String, CookedBossTitleCardAssets> {
-    let (shared_grunge_exp, stubs) = discover_boss_stubs_in_package(pkg);
+    let (shared_grunge_exp, smoke_noise_exp, stubs) = discover_boss_stubs_in_package(pkg);
     let shared_grunge =
         shared_grunge_exp.and_then(|exp| decode_largest_texture_mip(pkg, exp, tfc_root));
+    let smoke_noise =
+        smoke_noise_exp.and_then(|exp| decode_largest_texture_mip(pkg, exp, tfc_root));
 
     let mut out = BTreeMap::new();
     for (slug, stub) in stubs {
@@ -935,6 +939,7 @@ pub fn discover_titlecards_in_package(
                 names_texture,
                 background_texture,
                 shared_grunge_texture: shared_grunge.clone(),
+                smoke_noise_texture: smoke_noise.clone(),
                 title_params: stub.title_params.unwrap_or_default(),
                 flavor_params: stub
                     .flavor_params
@@ -992,7 +997,7 @@ pub fn load_boss_titlecard(
         let Ok(pkg) = Package::load(&pkg_path) else {
             continue;
         };
-        let (shared_grunge_exp, mut stubs) = discover_boss_stubs_in_package(&pkg);
+        let (shared_grunge_exp, smoke_noise_exp, mut stubs) = discover_boss_stubs_in_package(&pkg);
         let Some(stub) = stubs.remove(&target_slug) else {
             continue;
         };
@@ -1007,6 +1012,8 @@ pub fn load_boss_titlecard(
             .and_then(|exp| decode_largest_texture_mip(&pkg, exp, &cooked_dir));
         let shared_grunge_texture = shared_grunge_exp
             .and_then(|exp| decode_largest_texture_mip(&pkg, exp, &cooked_dir));
+        let smoke_noise_texture = smoke_noise_exp
+            .and_then(|exp| decode_largest_texture_mip(&pkg, exp, &cooked_dir));
         let source_package = pkg_path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -1016,6 +1023,7 @@ pub fn load_boss_titlecard(
             names_texture,
             background_texture,
             shared_grunge_texture,
+            smoke_noise_texture,
             title_params: stub.title_params.unwrap_or_default(),
             flavor_params: stub
                 .flavor_params
@@ -1081,8 +1089,10 @@ struct BackdropUniform {
 
 @group(0) @binding(0) var bg_tex: texture_2d<f32>;
 @group(0) @binding(1) var grunge_tex: texture_2d<f32>;
-@group(0) @binding(2) var tex_sampler: sampler;
-@group(0) @binding(3) var<uniform> u: BackdropUniform;
+@group(0) @binding(2) var smoke_tex: texture_2d<f32>;
+@group(0) @binding(3) var tex_sampler: sampler;
+@group(0) @binding(4) var smoke_sampler: sampler;
+@group(0) @binding(5) var<uniform> u: BackdropUniform;
 
 struct VsOut {
     @builtin(position) position: vec4<f32>,
@@ -1114,6 +1124,7 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
 fn eval_backdrop(uv: vec2<f32>) -> vec4<f32> {
     let bg = textureSample(bg_tex, tex_sampler, uv);
     let grunge = textureSample(grunge_tex, tex_sampler, uv);
+    let noise_r = textureSample(smoke_tex, smoke_sampler, uv).r;
     let g_mask = grunge.g * u.view.w;
 
     // `Tex_TCBackgrounds_<Boss>` carries a slanted painted comic panel with black top/bottom margins:
@@ -1129,9 +1140,13 @@ fn eval_backdrop(uv: vec2<f32>) -> vec4<f32> {
     let splat_w = smoothstep(0.35, 0.88, g_mask) * (0.35 + 0.45 * (1.0 - strip_a * 0.5));
     let tint_mix = clamp(splat_w * 0.55, 0.0, 0.65);
     let rgb = mix(bg.rgb, u.splat_color.rgb, tint_mix);
+
+    // Exact compiled D3D9 `Master_TitleCard` dissolve equation (`RE-Shader-1`):
+    // `Tiling_Smoke_Scroller_256_Dif.r` (or fallback `Tex_TCBackground.r`).
+    let p_fade = u.view.z * u.splat_color.w;
+    let dissolve_opacity = clamp(p_fade * 4.7 + 0.3 - noise_r, 0.0, 1.0);
     let alpha = clamp(max(edge_a * 0.92, splat_w * right_fade * vert_fade * 0.78), 0.0, 0.95)
-        * u.view.z
-        * u.splat_color.w;
+        * dissolve_opacity;
     return vec4<f32>(rgb, alpha);
 }
 
@@ -1174,6 +1189,7 @@ struct TextOverlayUniform {
     // Linear material parameters from `Mati_TCText_*A/B`
     color_a: vec4<f32>,
     color_b: vec4<f32>,
+    color_c: vec4<f32>,
     patch_color: vec4<f32>,
 };
 
@@ -1214,29 +1230,18 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
 }
 
 fn eval_tctext(uv: vec2<f32>) -> vec4<f32> {
-    let raw = textureSample(names_tex, tex_sampler, uv);
-    let alpha = smoothstep(0.04, 0.18, raw.b) * u.uv_alpha.z;
-    if (alpha <= 0.002) {
+    let m = textureSample(names_tex, tex_sampler, uv);
+    let opacity = m.b * u.uv_alpha.z;
+    if (opacity <= 0.002) {
         return vec4<f32>(0.0, 0.0, 0.0, 0.0);
     }
-    let fill_mask = smoothstep(0.10, 0.36, raw.g);
-    let tone = 0.58 + 0.52 * clamp((raw.g - 0.18) / 0.54, 0.0, 1.0);
-    let patch_mask = smoothstep(0.74, 0.90, raw.g);
-    let secondary_mask = smoothstep(0.15, 0.55, raw.r);
-
-    let ca = max(u.color_a.rgb, vec3<f32>(0.0));
-    let cb = max(u.color_b.rgb, vec3<f32>(0.0));
-    let pc = max(u.patch_color.rgb, vec3<f32>(0.0));
-    let body = mix(ca, cb, secondary_mask);
-    let ink = vec3<f32>(0.015, 0.015, 0.02);
-    let lit = mix(ink, body * tone, fill_mask);
-    var rgb = mix(lit, pc, patch_mask);
-
-    let max_c = max(rgb.r, max(rgb.g, rgb.b));
-    if (max_c > 1.0) {
-        rgb = rgb * (1.0 / (1.0 + 0.35 * (max_c - 1.0)));
-    }
-    return vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), alpha);
+    // Exact compiled D3D9 `Master_TCTextOverlay` equation (`RE-Shader-1`):
+    let base = mix(m.r * u.color_c.rgb, mix(u.color_a.rgb, u.color_b.rgb, m.r), m.g);
+    let g2 = m.g * m.g;
+    let g4 = g2 * g2;
+    let patch_w = clamp(8.0 * g4 * g4, 0.0, 1.0);
+    let emissive = min(mix(base, u.patch_color.rgb, patch_w), vec3<f32>(4.0));
+    return vec4<f32>(max(emissive, vec3<f32>(0.0)), opacity);
 }
 
 fn lin_to_srgb_ch(c: f32) -> f32 {
@@ -1270,7 +1275,7 @@ fn fs_srgb_target(in: VsOut) -> @location(0) vec4<f32> {
 const SOLID_VERTEX_STRIDE: u64 = 24;
 const MAX_BAR_RECTS: usize = 4;
 const BACKDROP_UNIFORM_BYTES: usize = 48;
-const TEXT_UNIFORM_BYTES: usize = 96;
+const TEXT_UNIFORM_BYTES: usize = 112;
 
 fn push_f32_le(buf: &mut Vec<u8>, v: f32) {
     buf.extend_from_slice(&v.to_le_bytes());
@@ -1341,6 +1346,7 @@ struct GpuBossTitleCard {
     _names_tex: wgpu::Texture,
     _bg_tex: Option<wgpu::Texture>,
     _grunge_tex: Option<wgpu::Texture>,
+    _smoke_tex: Option<wgpu::Texture>,
     backdrop_bind_group: Option<wgpu::BindGroup>,
     title_bind_group: wgpu::BindGroup,
     flavor_bind_group: wgpu::BindGroup,
@@ -1360,6 +1366,7 @@ pub struct TitleCardTextureRenderer {
     text_pipeline: wgpu::RenderPipeline,
     text_bgl: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
+    smoke_sampler: wgpu::Sampler,
     bar_vertices: wgpu::Buffer,
     backdrop_uniform: wgpu::Buffer,
     title_uniform: wgpu::Buffer,
@@ -1460,11 +1467,27 @@ impl TitleCardTextureRenderer {
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
                     binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
@@ -1590,6 +1613,16 @@ impl TitleCardTextureRenderer {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
+        let smoke_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("ow-host titlecard smoke repeat sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
 
         let bar_vertices = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("ow-host titlecard bar vertices"),
@@ -1636,6 +1669,7 @@ impl TitleCardTextureRenderer {
             text_pipeline,
             text_bgl,
             sampler,
+            smoke_sampler,
             bar_vertices,
             backdrop_uniform,
             title_uniform,
@@ -1715,7 +1749,7 @@ impl TitleCardTextureRenderer {
             ],
         });
 
-        let (bg_tex, grunge_tex, backdrop_bind_group, has_grunge) =
+        let (bg_tex, grunge_tex, smoke_tex, backdrop_bind_group, has_grunge) =
             if let Some(ref bg) = assets.background_texture {
                 // `Tex_TCBackgrounds_*` is color artwork encoded in sRGB.
                 let (bt, bv) = upload_rgba_texture(
@@ -1726,7 +1760,7 @@ impl TitleCardTextureRenderer {
                     wgpu::TextureFormat::Rgba8UnormSrgb,
                 );
                 let (gt, gv, has_g) = if let Some(ref gr) = assets.shared_grunge_texture {
-                    // `Tex_TCBackground` is linear mask data (`G` = paint splats).
+                    // `Tex_TCBackground` is linear mask data (`G` = paint splats, `R` = fallback noise).
                     let (t, v) = upload_rgba_texture(
                         device,
                         queue,
@@ -1738,7 +1772,21 @@ impl TitleCardTextureRenderer {
                 } else {
                     (None, None, false)
                 };
+                let (st, sv) = if let Some(ref sm) = assets.smoke_noise_texture {
+                    // `Tiling_Smoke_Scroller_256_Dif` is linear dissolve noise (`R` channel).
+                    let (t, v) = upload_rgba_texture(
+                        device,
+                        queue,
+                        &format!("titlecard_smoke_{slug}"),
+                        sm,
+                        wgpu::TextureFormat::Rgba8Unorm,
+                    );
+                    (Some(t), Some(v))
+                } else {
+                    (None, None)
+                };
                 let grunge_ref = gv.as_ref().unwrap_or(&self.fallback_grunge_view);
+                let smoke_ref = sv.as_ref().unwrap_or(grunge_ref);
                 let bbg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("ow-host titlecard backdrop bg"),
                     layout: &self.backdrop_bgl,
@@ -1753,17 +1801,25 @@ impl TitleCardTextureRenderer {
                         },
                         wgpu::BindGroupEntry {
                             binding: 2,
-                            resource: wgpu::BindingResource::Sampler(&self.sampler),
+                            resource: wgpu::BindingResource::TextureView(smoke_ref),
                         },
                         wgpu::BindGroupEntry {
                             binding: 3,
+                            resource: wgpu::BindingResource::Sampler(&self.sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 4,
+                            resource: wgpu::BindingResource::Sampler(&self.smoke_sampler),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 5,
                             resource: self.backdrop_uniform.as_entire_binding(),
                         },
                     ],
                 });
-                (Some(bt), gt, Some(bbg), has_g)
+                (Some(bt), gt, st, Some(bbg), has_g)
             } else {
-                (None, None, None, false)
+                (None, None, None, None, false)
             };
 
         self.attempted_slugs.insert(slug.clone());
@@ -1773,6 +1829,7 @@ impl TitleCardTextureRenderer {
                 _names_tex: names_tex,
                 _bg_tex: bg_tex,
                 _grunge_tex: grunge_tex,
+                _smoke_tex: smoke_tex,
                 backdrop_bind_group,
                 title_bind_group,
                 flavor_bind_group,
@@ -1884,6 +1941,7 @@ impl TitleCardTextureRenderer {
                 [0.0, 0.5, choreo.title_alpha, 0.0],
                 gpu_boss.title_params.color_a,
                 gpu_boss.title_params.color_b,
+                gpu_boss.title_params.color_c,
                 gpu_boss.title_params.patch_color,
             ]);
             queue.write_buffer(&self.title_uniform, 0, &bytes);
@@ -1903,6 +1961,7 @@ impl TitleCardTextureRenderer {
                 [0.5, 1.0, choreo.flavor_alpha, 0.0],
                 gpu_boss.flavor_params.color_a,
                 gpu_boss.flavor_params.color_b,
+                gpu_boss.flavor_params.color_c,
                 gpu_boss.flavor_params.patch_color,
             ]);
             queue.write_buffer(&self.flavor_uniform, 0, &bytes);
@@ -2032,33 +2091,84 @@ mod tests {
         let params = TcTextOverlayParams {
             color_a: [1.0, 0.2, 0.0, 1.0],
             color_b: [0.0, 1.0, 0.0, 1.0],
+            color_c: [0.25, 0.5, 0.75, 1.0],
             patch_color: [0.95, 0.98, 1.0, 1.0],
             ..TcTextOverlayParams::default()
         };
 
-        // Outside artwork (`B = 0`): strictly transparent (zero opaque black boxes).
+        // Outside artwork (`B = 0`): strictly transparent (`opacity = m.b = 0.0`).
         let outside = decode_tctext_pixel([0, 0, 0], &params);
         assert_eq!(outside[3], 0.0, "zero blue channel must decode to alpha 0");
 
-        // Ink outline (`B = 255, G = 0, R = 0`): opaque comic ink black.
+        // Half blue channel (`B = 128`): exact linear `opacity = 128 / 255` (no smoothstep warp).
+        let half_alpha = decode_tctext_pixel([0, 128, 128], &params);
+        assert!((half_alpha[3] - (128.0 / 255.0)).abs() < 1e-5);
+
+        // Ink outline (`B = 255, G = 0, R = 0`): exact `[0, 0, 0, 1]`.
         let outline = decode_tctext_pixel([0, 0, 255], &params);
-        assert!((outline[3] - 1.0).abs() < 1e-4, "full blue channel must be opaque");
-        assert!(outline[0] < 0.05 && outline[1] < 0.05 && outline[2] < 0.05);
+        assert!((outline[3] - 1.0).abs() < 1e-5, "full blue channel must be opaque");
+        assert!(outline[0].abs() < 1e-5 && outline[1].abs() < 1e-5 && outline[2].abs() < 1e-5);
 
-        // Painted letter body (`B = 255, G = 140, R = 0`): adopts `p_colora` with zero green leakage.
-        let body = decode_tctext_pixel([0, 140, 255], &params);
-        assert!((body[3] - 1.0).abs() < 1e-4);
-        assert!(body[0] > 0.7, "body R should reflect p_colora.r: {:?}", body);
-        assert!(body[1] < 0.3, "body G must not leak unused p_colorb: {:?}", body);
+        // Secondary ink (`B = 255, G = 0, R = 255`): exact `m.r * color_c`.
+        let sec_ink = decode_tctext_pixel([255, 0, 255], &params);
+        assert!((sec_ink[0] - 0.25).abs() < 1e-5);
+        assert!((sec_ink[1] - 0.50).abs() < 1e-5);
+        assert!((sec_ink[2] - 0.75).abs() < 1e-5);
 
-        // Duct-tape / specular patch highlight (`B = 255, G = 245, R = 0`): adopts `p_patchColor`.
-        let patch = decode_tctext_pixel([0, 245, 255], &params);
-        assert!((patch[3] - 1.0).abs() < 1e-4);
-        assert!(patch[0] > 0.9 && patch[1] > 0.9 && patch[2] > 0.95);
+        // Painted letter body (`B = 255, G = 128, R = 0`): verify exact `8 * G^8` patch weight!
+        let g = 128.0 / 255.0_f32;
+        let g2 = g * g;
+        let g4 = g2 * g2;
+        let expected_patch_w = (8.0 * g4 * g4).clamp(0.0, 1.0);
+        let body = decode_tctext_pixel([0, 128, 255], &params);
+        for i in 0..3 {
+            let base = g * params.color_a[i];
+            let expected = base + (params.patch_color[i] - base) * expected_patch_w;
+            assert!(
+                (body[i] - expected).abs() < 1e-5,
+                "channel {i}: got {}, expected {expected}",
+                body[i]
+            );
+        }
 
-        // Secondary mask (`B = 255, G = 150, R = 255`): switches smoothly toward `p_colorb`.
-        let secondary = decode_tctext_pixel([255, 150, 255], &params);
-        assert!(secondary[1] > 0.7 && secondary[0] < 0.15);
+        // High-G duct-tape patch (`G = 204 => 0.8 => 8 * 0.8^8 = 1.342 => patch_w = 1.0`):
+        // strictly equals `p_patchColor`!
+        let patch_80 = decode_tctext_pixel([0, 204, 255], &params);
+        assert!((patch_80[3] - 1.0).abs() < 1e-5);
+        for i in 0..3 {
+            assert!((patch_80[i] - params.patch_color[i]).abs() < 1e-5);
+        }
+
+        // Secondary mask (`B = 255, G = 128, R = 255`): mixes `color_c` (at G=0) and `color_b` (at G=1).
+        let secondary = decode_tctext_pixel([255, 128, 255], &params);
+        for i in 0..3 {
+            let base = params.color_c[i] + (params.color_b[i] - params.color_c[i]) * g;
+            let expected = base + (params.patch_color[i] - base) * expected_patch_w;
+            assert!((secondary[i] - expected).abs() < 1e-5);
+        }
+
+        // HDR emissive cap at `4.0` (matches compiled `min(..., vec3(4.0))`).
+        let hdr_params = TcTextOverlayParams {
+            color_a: [10.0, 2.0, 0.0, 1.0],
+            patch_color: [0.0, 0.0, 0.0, 1.0],
+            ..params
+        };
+        let hdr = decode_tctext_pixel([0, 128, 255], &hdr_params);
+        assert!((hdr[0] - 4.0).abs() < 1e-5, "emissive must cap at 4.0, got {:?}", hdr);
+    }
+
+    #[test]
+    fn master_titlecard_dissolve_equation_matches_compiled_d3d9_math() {
+        // `opacity = clamp(p_fade * 4.7 + 0.3 - noise_r, 0.0, 1.0)`
+        assert!((eval_titlecard_dissolve_opacity(0.0, 0.5) - 0.0).abs() < 1e-5);
+        assert!((eval_titlecard_dissolve_opacity(0.0, 0.1) - 0.2).abs() < 1e-5);
+        assert!((eval_titlecard_dissolve_opacity(0.0, 0.0) - 0.3).abs() < 1e-5);
+        assert!((eval_titlecard_dissolve_opacity(0.1, 0.5) - 0.27).abs() < 1e-5);
+        assert!((eval_titlecard_dissolve_opacity(0.2, 0.5) - 0.74).abs() < 1e-5);
+        assert!((eval_titlecard_dissolve_opacity(0.4, 1.0) - 1.0).abs() < 1e-5);
+        assert!((eval_titlecard_dissolve_opacity(1.0, 1.0) - 1.0).abs() < 1e-5);
+        assert_eq!(eval_titlecard_dissolve_opacity(f32::NAN, 0.5), 0.0);
+        assert_eq!(eval_titlecard_dissolve_opacity(0.5, f32::INFINITY), 0.0);
     }
 
     #[test]
@@ -2156,11 +2266,21 @@ mod tests {
             }
         }
 
+        let mut smoke_rgba = vec![0u8; 32 * 32 * 4];
+        for y in 0..32 {
+            for x in 0..32 {
+                let i = (y * 32 + x) * 4;
+                let r = (((x + y) * 4) & 0xFF) as u8;
+                smoke_rgba[i..i + 4].copy_from_slice(&[r, r, r, 255]);
+            }
+        }
+
         let synthetic = CookedBossTitleCardAssets {
             boss_slug: "synth_boss".to_string(),
             names_texture: DecodedRgbaTexture::new(64, 64, names_rgba).unwrap(),
             background_texture: Some(DecodedRgbaTexture::new(64, 32, bg_rgba).unwrap()),
             shared_grunge_texture: Some(DecodedRgbaTexture::new(64, 32, grunge_rgba).unwrap()),
+            smoke_noise_texture: Some(DecodedRgbaTexture::new(32, 32, smoke_rgba).unwrap()),
             title_params: TcTextOverlayParams {
                 color_a: [1.0, 0.25, 0.05, 1.0],
                 ..TcTextOverlayParams::default()
