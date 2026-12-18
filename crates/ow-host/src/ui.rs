@@ -785,30 +785,31 @@ impl Hud3dWarp {
     /// exact homography math from `docs/verification/HUD_PARITY.md`, `docs/verification/HUD_MINIMAP.md`,
     /// & `tools/hud_overlay/hud_warp.js`):
     /// - Bottom-left cluster (Health / Shield / Action Skill): `+25.0 deg`, origin `x = 120.0`,
-    ///   stage rect `[0.0, 572.0, 440.0, 720.0]`.
+    ///   stage rect `[0.0, 618.0, 440.0, 720.0]`.
     /// - Bottom-right cluster (Ammo / Grenades): `-25.0 deg`, origin `x = 1160.0`,
-    ///   stage rect `[840.0, 572.0, 1280.0, 720.0]`.
+    ///   stage rect `[840.0, 618.0, 1280.0, 720.0]`.
     /// - Top-right minimap (`minimapEcho`): `-20.0 deg`, origin `x = 1160.0`,
     ///   stage rect `[1020.0, 0.0, 1280.0, 225.0]`.
     /// - Top-right mission tracker (`MissionNotifications`): `-25.0 deg`, origin `x = 1160.0`,
     ///   stage rect `[920.0, 225.0, 1280.0, 460.0]`.
     ///
-    /// Bottom clusters start at `y0 = 572.0` (raised from `555.0`; **UNVERIFIED**) so both the
-    /// wide BL2 subtitle band (`y = 466..566, x = 270..1010`) and `p1.init` (`BOOT SEQUENCE
-    /// INITIATED` / `WEAPON DISPLAY MODULE`, `y ~ 445..545`) composite 100% flat and un-sheared
-    /// alongside the center crosshair, XP bar, top-center enemy target bar (`p1.ring`), and boss
-    /// bar (`p1.bossModule`).
+    /// Bottom clusters start at `y0 = 618.0` (raised from `572.0`; **UNVERIFIED**) so expanded
+    /// 2-3 line top-down BL2 subtitles (`x = 230..1050, y = 532..615`) and `p1.init` (`BOOT SEQUENCE
+    /// INITIATED` / `WEAPON DISPLAY MODULE`, `y ~ 445..508`) composite 100% flat and un-sheared
+    /// alongside the center crosshair, XP bar (`y = 661..670`), top-center enemy target bar
+    /// (`p1.ring`), and boss bar (`p1.bossModule`), while `p1.health` (`y = 650`), `p1.shield`
+    /// (`y >= 618`), and `p1.bullets` (`y >= 640`) keep their full 3D warp.
     pub fn default_bl2_gameplay() -> Self {
         Self::from_regions(&[
             HudWarpRegion {
                 angle_deg: 25.0,
                 origin_x_stage: 120.0,
-                stage_rect: [0.0, 572.0, 440.0, 720.0],
+                stage_rect: [0.0, 618.0, 440.0, 720.0],
             },
             HudWarpRegion {
                 angle_deg: -25.0,
                 origin_x_stage: 1160.0,
-                stage_rect: [840.0, 572.0, 1280.0, 720.0],
+                stage_rect: [840.0, 618.0, 1280.0, 720.0],
             },
             HudWarpRegion {
                 angle_deg: -20.0,
@@ -5432,10 +5433,10 @@ mod stage_layout_tests {
         let mission = &warp.regions()[3];
         assert_eq!(left.region.angle_deg, 25.0);
         assert_eq!(left.region.origin_x_stage, 120.0);
-        assert_eq!(left.region.stage_rect, [0.0, 572.0, 440.0, 720.0]);
+        assert_eq!(left.region.stage_rect, [0.0, 618.0, 440.0, 720.0]);
         assert_eq!(right.region.angle_deg, -25.0);
         assert_eq!(right.region.origin_x_stage, 1160.0);
-        assert_eq!(right.region.stage_rect, [840.0, 572.0, 1280.0, 720.0]);
+        assert_eq!(right.region.stage_rect, [840.0, 618.0, 1280.0, 720.0]);
         assert_eq!(minimap.region.angle_deg, -20.0);
         assert_eq!(minimap.region.origin_x_stage, 1160.0);
         assert_eq!(minimap.region.stage_rect, [1020.0, 0.0, 1280.0, 225.0]);
@@ -5444,8 +5445,8 @@ mod stage_layout_tests {
         assert_eq!(mission.region.stage_rect, [920.0, 225.0, 1280.0, 460.0]);
 
         // Center HUD landmarks (crosshair, XP bar, top-center enemy target bar, boss bar), the
-        // `p1.init` bootup center band (`y = 445..545`), AND the wide subtitle band
-        // (`x = 270..1010, y = 466..566`) must stay outside all warped source rects so they
+        // `p1.init` bootup center band (`y = 445..508`), AND the expanded top-down subtitle band
+        // (`x = 230..1050, y = 532..615`) must stay outside all warped source rects so they
         // composite 100% unturned, un-sheared, and pixel-exact.
         let unturned_stage_pts: [(f64, f64); 14] = [
             (640.0, 360.0),  // crosshair
@@ -5454,14 +5455,14 @@ mod stage_layout_tests {
             (640.0, 140.0),  // boss bar (p1.bossModule)
             (360.0, 445.0),  // p1.init left edge top
             (360.0, 500.0),  // p1.init left edge mid
-            (360.0, 545.0),  // p1.init left edge bottom
+            (360.0, 508.0),  // p1.init cyan bar bottom
             (640.0, 495.0),  // p1.init center
             (880.0, 500.0),  // p1.init right edge mid
-            (880.0, 545.0),  // p1.init right edge bottom
-            (270.0, 466.0),  // wide subtitle top-left
-            (270.0, 566.0),  // wide subtitle bottom-left
-            (1010.0, 466.0), // wide subtitle top-right
-            (1010.0, 566.0), // wide subtitle bottom-right
+            (880.0, 508.0),  // p1.init cyan bar bottom-right
+            (230.0, 532.0),  // expanded subtitle top-left
+            (230.0, 615.0),  // expanded 3-line subtitle bottom-left
+            (1050.0, 532.0), // expanded subtitle top-right
+            (1050.0, 615.0), // expanded 3-line subtitle bottom-right
         ];
         for (sx, sy) in unturned_stage_pts {
             let u = sx / 1280.0;
@@ -5722,9 +5723,9 @@ mod stage_layout_tests {
                 for x in 0..src_w {
                     let sx = ((x as f32) + 0.5) / (src_w as f32) * HUD_WARP_STAGE_WIDTH;
                     let idx = ((y * src_w + x) * 4) as usize;
-                    let rgba = if sx < 440.0 && sy >= 572.0 {
+                    let rgba = if sx < 440.0 && sy >= 618.0 {
                         [255, 0, 0, 255]
-                    } else if sx >= 840.0 && sy >= 572.0 {
+                    } else if sx >= 840.0 && sy >= 618.0 {
                         [0, 255, 255, 255]
                     } else if (sx - 640.0).abs() < 60.0 && (sy - 360.0).abs() < 60.0 {
                         [0, 255, 0, 255]
@@ -5852,14 +5853,14 @@ mod stage_layout_tests {
                     center[0] < 10 && center[1] > 240 && center[2] < 10,
                     "{fmt:?} {label} center crosshair={center:?}"
                 );
-                // Interior of warped left cluster is bright red.
-                let left_mid = sample_px(200.0, 600.0);
+                // Interior of warped left cluster (`y >= 618`) is bright red.
+                let left_mid = sample_px(200.0, 650.0);
                 assert!(
                     left_mid[0] > 240 && left_mid[1] < 10 && left_mid[2] < 10,
                     "{fmt:?} {label} left cluster={left_mid:?}"
                 );
-                // Interior of warped right cluster is bright cyan.
-                let right_mid = sample_px(1080.0, 600.0);
+                // Interior of warped right cluster (`y >= 618`) is bright cyan.
+                let right_mid = sample_px(1080.0, 650.0);
                 assert!(
                     right_mid[0] < 10 && right_mid[1] > 240 && right_mid[2] > 240,
                     "{fmt:?} {label} right cluster={right_mid:?}"

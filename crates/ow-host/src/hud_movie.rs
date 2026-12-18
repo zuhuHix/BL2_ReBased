@@ -212,7 +212,236 @@ const BOOT_HIDDEN_CLIPS: &[&str] = &[
     "radial",
 ];
 
+/// Horizontal origin (`1280x720` stage px) of the native `$WillowBody` dialogue subtitle box
+/// (`x = 230..1050`, centered at `640`; **UNVERIFIED** fitted host calibration).
+pub const SUBTITLE_BOX_X: f64 = 230.0;
+/// Top-down anchor Y (`1280x720` stage px) of the native `$WillowBody` dialogue subtitle box,
+/// sitting cleanly below `p1.init`'s horizontal cyan progress bar (`y <= 508.0`; **UNVERIFIED**).
+pub const SUBTITLE_BOX_TOP_Y: f64 = 532.0;
+/// Width (`1280x720` stage px) of the native `$WillowBody` dialogue subtitle box (`x = 230..1050`).
+pub const SUBTITLE_BOX_W: f64 = 820.0;
+/// TextField height (`1280x720` stage px; band `y = 532..644`) providing headroom for up to
+/// 3 lines of `$WillowBody` size-22 glyphs without vertical clipping (**UNVERIFIED**).
+pub const SUBTITLE_BOX_H: f64 = 112.0;
+/// Subtitle font size in points (`$WillowBody`, measured `29 px` 1-line `textHeight` and `30 px`
+/// line pitch in `UI_HUD/HUD.swf`; matches real BL2's `~25 px` rendered glyph height; **UNVERIFIED**).
+pub const SUBTITLE_FONT_SIZE_PX: u32 = 22;
+/// Maximum visible lines per paginated subtitle segment (`<= 3` lines so captions stay strictly
+/// above `Hud3dWarp` `y0 = 618.0` and the XP bar at `y = 661.0`).
+pub const SUBTITLE_MAX_VISIBLE_LINES: usize = 3;
+/// Maximum Ruffle-measured `textHeight` (px) for a single subtitle page at `size="22"`
+/// (measured on `UI_HUD/HUD.swf`: 1 line = `29 px`, 2 lines = `59 px`, 3 lines = `89 px`,
+/// 4 lines = `119 px`; `92.0 px` admits up to 3 lines and triggers re-pagination on line 4+).
+pub const SUBTITLE_MAX_TEXT_HEIGHT_PX: f64 = 92.0;
+/// Conservative per-page character budget for 3 lines of `$WillowBody` size-22 inside `820 px`
+/// width (measured `65..72` mixed-case chars/line in `UI_HUD/HUD.swf`; **UNVERIFIED**).
+pub const SUBTITLE_MAX_PAGE_CHARS: usize = 195;
+/// Lower bound on character budget when live Ruffle font-metric tightening splits wide glyphs.
+const SUBTITLE_MIN_PAGE_CHARS: usize = 48;
+/// Bottom edge of `p1.init`'s horizontal cyan progress bar (`y = 497..508`; **UNVERIFIED**).
+pub const P1_INIT_CYAN_BAR_BOTTOM_Y: f64 = 508.0;
+/// Top edge of the bottom-center XP bar (`x = 440..573, y = 661..670`; **UNVERIFIED**).
+pub const HUD_XP_BAR_TOP_Y: f64 = 661.0;
+
 // ------------------------------------------------------------------------------------------------ pure formulas
+
+/// Normalizes runs of whitespace inside a dialogue subtitle line to single ASCII spaces.
+pub fn normalize_subtitle_whitespace(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Estimates a caption's display duration (seconds) using the same `18 chars/sec` reading rate
+/// (`clamp(3.2, 8.5)`) used by play-mode story dialogue (`play.rs`; **UNVERIFIED** host heuristic).
+pub fn estimate_subtitle_duration_sec(text: &str) -> f32 {
+    let chars = text.chars().count() as f32;
+    (chars / 18.0).clamp(3.2, 8.5)
+}
+
+fn strip_trailing_closers(word: &str) -> &str {
+    word.trim_end_matches(|c: char| matches!(c, '"' | '\'' | ')' | ']' | '\u{201D}' | '\u{2019}'))
+}
+
+fn ends_with_sentence_boundary(word: &str) -> bool {
+    let core = strip_trailing_closers(word);
+    core.ends_with('.')
+        || core.ends_with('!')
+        || core.ends_with('?')
+        || core.ends_with('\u{2026}')
+}
+
+fn ends_with_clause_boundary(word: &str) -> bool {
+    let core = strip_trailing_closers(word);
+    core.ends_with(',')
+        || core.ends_with(';')
+        || core.ends_with(':')
+        || core.ends_with('\u{2014}')
+        || core.ends_with('\u{2013}')
+        || word == "-"
+        || word == "--"
+}
+
+/// Paginates a dialogue subtitle line into segments of at most `max_page_chars` characters on
+/// sentence, clause, or word boundaries without dropping or altering any word (**UNVERIFIED**).
+///
+/// Guarantees `paginate_subtitle_text(s, n).join(" ") == normalize_subtitle_whitespace(s)` for
+/// every input string `s` and `n >= 1`.
+pub fn paginate_subtitle_text(text: &str, max_page_chars: usize) -> Vec<String> {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let cap = max_page_chars.max(1);
+    let word_lens: Vec<usize> = words.iter().map(|w| w.chars().count()).collect();
+    let total_chars: usize = word_lens.iter().sum::<usize>() + words.len().saturating_sub(1);
+    if total_chars <= cap {
+        return vec![words.join(" ")];
+    }
+
+    let mut pages = Vec::new();
+    let mut start = 0usize;
+
+    while start < words.len() {
+        let rem_words = words.len() - start;
+        let rem_chars: usize =
+            word_lens[start..].iter().sum::<usize>() + rem_words.saturating_sub(1);
+        if rem_chars <= cap {
+            pages.push(words[start..].join(" "));
+            break;
+        }
+
+        // Furthest exclusive word index that fits inside `cap` (always advances by at least 1 word
+        // so an unbreakable long token is preserved intact rather than dropped or looping).
+        let mut max_end = start + 1;
+        let mut fit_len = word_lens[start];
+        while max_end < words.len() {
+            let next_len = fit_len + 1 + word_lens[max_end];
+            if next_len > cap {
+                break;
+            }
+            fit_len = next_len;
+            max_end += 1;
+        }
+
+        let rem_pages = rem_chars.div_ceil(cap).max(2);
+        let min_target = ((cap * 45) / 100).max(1);
+        let target_chars = (rem_chars / rem_pages).clamp(min_target, cap);
+        let min_boundary_chars = (cap * 35) / 100;
+
+        let mut best_sentence: Option<(usize, usize)> = None;
+        let mut best_clause: Option<(usize, usize)> = None;
+        let mut best_balanced_word: Option<(usize, usize)> = None;
+        let mut cur_len = 0usize;
+
+        for end in (start + 1)..=max_end {
+            let w_idx = end - 1;
+            if w_idx == start {
+                cur_len = word_lens[w_idx];
+            } else {
+                cur_len += 1 + word_lens[w_idx];
+            }
+            let dist = cur_len.abs_diff(target_chars);
+            let word = words[w_idx];
+
+            if cur_len >= min_boundary_chars {
+                if ends_with_sentence_boundary(word) {
+                    if best_sentence.is_none_or(|(_, best_d)| dist <= best_d) {
+                        best_sentence = Some((end, dist));
+                    }
+                } else if ends_with_clause_boundary(word)
+                    && best_clause.is_none_or(|(_, best_d)| dist <= best_d)
+                {
+                    best_clause = Some((end, dist));
+                }
+            }
+            if best_balanced_word.is_none_or(|(_, best_d)| dist <= best_d) {
+                best_balanced_word = Some((end, dist));
+            }
+        }
+
+        let chosen_end = if let Some((end, _)) = best_sentence {
+            end
+        } else if let Some((end, _)) = best_clause {
+            end
+        } else if rem_pages == 2 {
+            best_balanced_word.map_or(max_end, |(end, _)| end)
+        } else {
+            max_end
+        };
+
+        let chosen_end = chosen_end.clamp(start + 1, max_end);
+        pages.push(words[start..chosen_end].join(" "));
+        start = chosen_end;
+    }
+
+    pages
+}
+
+/// Computes monotonically increasing cumulative end timestamps (seconds) for `pages` distributed
+/// proportionally to each page's character count over `total_duration_sec` (**UNVERIFIED**).
+pub fn compute_subtitle_page_end_secs(pages: &[String], total_duration_sec: f32) -> Vec<f32> {
+    if pages.is_empty() {
+        return Vec::new();
+    }
+    let dur = if total_duration_sec.is_finite() && total_duration_sec > 0.0 {
+        total_duration_sec
+    } else {
+        3.2
+    };
+    if pages.len() == 1 {
+        return vec![dur];
+    }
+    let weights: Vec<usize> = pages.iter().map(|p| p.chars().count().max(1)).collect();
+    let total_weight: usize = weights.iter().sum::<usize>().max(1);
+    let mut ends = Vec::with_capacity(pages.len());
+    let mut cum = 0usize;
+    for (idx, weight) in weights.iter().enumerate() {
+        cum += *weight;
+        if idx + 1 == pages.len() {
+            ends.push(dur);
+        } else {
+            ends.push(dur * (cum as f32 / total_weight as f32));
+        }
+    }
+    ends
+}
+
+/// Classifies an unnamed `p1.init.instance*` child clip using its local bounds and timeline
+/// structure in `UI_HUD/HUD.swf` (`p1.init` = Sprite `926`, anchored at `y = 539.1`):
+/// - Stray decorative `[ ]` corner brackets (`4x Sprite 891`, `Shape 733`): lower center band
+///   (`y in -60..=60`, `x in 300..=850`), tiny square footprint (`w, h <= 20`, `|w - h| <= 4`),
+///   48-frame timeline (`total_frames >= 30`).
+/// - Stray lower `[ ]` module icon boxes (`Sprite 906` in `"weapon"` and sibling module boxes):
+///   same lower center band (`y in -60..=60`, `x in 300..=850`), compact box (`w <= 240`,
+///   `h <= 70`) containing a nested unnamed `instance*` child.
+///
+/// Deliberately preserves unnamed banner wipe/reveal clips at `x ~= 22, y in -153..-122`
+/// (`total_frames == 19`), wide progress/glow animations (`w > 240`), and all named clips
+/// (`titleText`, `textbkgd`, `initializing`; **UNVERIFIED** host classification).
+pub fn is_p1_init_stray_bracket_clip(
+    x: f64,
+    y: f64,
+    w: f64,
+    h: f64,
+    total_frames: Option<f64>,
+    has_nested_instance: bool,
+) -> bool {
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() {
+        return false;
+    }
+    let in_lower_band = (-60.0..=60.0).contains(&y) && (300.0..=850.0).contains(&x);
+    if !in_lower_band {
+        return false;
+    }
+    let is_corner_bracket = w >= 0.0
+        && h >= 0.0
+        && w <= 20.0
+        && h <= 20.0
+        && (w - h).abs() <= 4.0
+        && total_frames.is_some_and(|tf| tf.is_finite() && tf >= 30.0);
+    let is_lower_icon_box =
+        has_nested_instance && w > 0.0 && w <= 240.0 && h >= 0.0 && h <= 70.0;
+    is_corner_bracket || is_lower_icon_box
+}
 
 fn sanitize_unit_frac(v: f32) -> f32 {
     if v.is_finite() {
@@ -1996,6 +2225,10 @@ pub struct Bl2HudState {
     /// unwarped center band (`(speaker, line)`; `None` hides subtitle TextFields; **UNVERIFIED**
     /// host typography layout).
     pub dialog_subtitle: Option<(String, String)>,
+    /// Optional total display duration (seconds) for [`Self::dialog_subtitle`] used to distribute
+    /// timed pagination segments proportionally to character count (`None` falls back to
+    /// [`estimate_subtitle_duration_sec`]; **UNVERIFIED** host timing hint).
+    pub dialog_subtitle_duration_sec: Option<f32>,
     /// Native 2x supersampled `$WillowCompact` freeze-frame boss intro title card rendered inside
     /// `UI_HUD/HUD.swf` (`_root.__ow_boss_card`, depth `19_500`, hiding `p1` while active;
     /// **UNVERIFIED** host layout & palette calibration).
@@ -2064,6 +2297,7 @@ impl Default for Bl2HudState {
             mission_fanfare: None,
             hud_bootup: None,
             dialog_subtitle: None,
+            dialog_subtitle_duration_sec: None,
             boss_intro_card: None,
             hud_booted: true,
             uncovered_fog_blobs: None,
@@ -2530,6 +2764,72 @@ struct ActiveCashDelta {
     pushed: bool,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+struct ActiveSubtitlePagination {
+    source_key: (String, String),
+    pages: Vec<String>,
+    page_end_secs: Vec<f32>,
+    total_duration_sec: f32,
+    elapsed_sec: f32,
+    active_page: usize,
+    max_page_chars: usize,
+}
+
+impl ActiveSubtitlePagination {
+    fn new(
+        source_key: (String, String),
+        duration_hint: Option<f32>,
+        max_page_chars: usize,
+    ) -> Self {
+        let total_duration_sec = duration_hint
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .unwrap_or_else(|| estimate_subtitle_duration_sec(&source_key.1));
+        let pages = paginate_subtitle_text(&source_key.1, max_page_chars);
+        let page_end_secs = compute_subtitle_page_end_secs(&pages, total_duration_sec);
+        Self {
+            source_key,
+            pages,
+            page_end_secs,
+            total_duration_sec,
+            elapsed_sec: 0.0,
+            active_page: 0,
+            max_page_chars,
+        }
+    }
+
+    fn page_index_at(&self, elapsed_sec: f32) -> usize {
+        if self.pages.len() <= 1 {
+            return 0;
+        }
+        let t = if elapsed_sec.is_finite() && elapsed_sec > 0.0 {
+            elapsed_sec
+        } else {
+            0.0
+        };
+        for (idx, &end_sec) in self.page_end_secs.iter().enumerate() {
+            if t < end_sec {
+                return idx;
+            }
+        }
+        self.pages.len().saturating_sub(1)
+    }
+
+    fn repaginate(&mut self, new_max_page_chars: usize) {
+        self.max_page_chars = new_max_page_chars.max(SUBTITLE_MIN_PAGE_CHARS);
+        self.pages = paginate_subtitle_text(&self.source_key.1, self.max_page_chars);
+        self.page_end_secs = compute_subtitle_page_end_secs(&self.pages, self.total_duration_sec);
+        self.active_page = self.page_index_at(self.elapsed_sec);
+    }
+
+    fn current_page_text(&self) -> Option<&str> {
+        self.pages.get(self.active_page).map(String::as_str)
+    }
+
+    fn has_pending_pages(&self) -> bool {
+        self.pages.len() > 1 && self.active_page + 1 < self.pages.len()
+    }
+}
+
 /// Compatibility alias for [`Bl2HudDriver`].
 pub type Bl2HudMovieDriver = Bl2HudDriver;
 
@@ -2568,8 +2868,9 @@ pub struct Bl2HudDriver {
     active_bootup_playing: Option<AppliedHudBootup>,
     active_bootup_elapsed_sec: f32,
     bootup_auto_dismissed: Option<AppliedHudBootup>,
-    hidden_init_instances: BTreeSet<String>,
+    inspected_init_instances: BTreeSet<String>,
     bootup_subclip_scan_due: bool,
+    active_subtitle: Option<ActiveSubtitlePagination>,
     use_ring_transitions: bool,
     ring_fade_remaining_sec: f32,
     ring_fading_out: bool,
@@ -2609,8 +2910,9 @@ impl Bl2HudDriver {
             active_bootup_playing: None,
             active_bootup_elapsed_sec: 0.0,
             bootup_auto_dismissed: None,
-            hidden_init_instances: BTreeSet::new(),
+            inspected_init_instances: BTreeSet::new(),
             bootup_subclip_scan_due: false,
+            active_subtitle: None,
             use_ring_transitions: false,
             ring_fade_remaining_sec: 0.0,
             ring_fading_out: false,
@@ -2672,6 +2974,24 @@ impl Bl2HudDriver {
         self.use_ring_transitions = enabled;
     }
 
+    /// True while a multi-page dialogue subtitle has upcoming timed segments still awaiting display,
+    /// keeping `WindowedUiLayer` at active HUD cadence until the final page is shown.
+    pub fn has_active_subtitle_pagination(&self) -> bool {
+        self.active_subtitle
+            .as_ref()
+            .is_some_and(ActiveSubtitlePagination::has_pending_pages)
+    }
+
+    /// Number of paginated segments for the currently active dialogue subtitle (`0` when hidden).
+    pub fn active_subtitle_page_count(&self) -> usize {
+        self.active_subtitle.as_ref().map_or(0, |s| s.pages.len())
+    }
+
+    /// Zero-based active page index for the currently displayed dialogue subtitle (`None` when hidden).
+    pub fn active_subtitle_page_index(&self) -> Option<usize> {
+        self.active_subtitle.as_ref().map(|s| s.active_page)
+    }
+
     /// Clears the `PlayedInitFrames` deduplication set and `0.2 s` trigger cooldown on `p1.init`
     /// (for new sessions or level reloads; `docs/verification/NATIVE_HUD_BOOTUP.md:23-33`).
     pub fn reset_played_init_frames(&mut self) {
@@ -2680,7 +3000,7 @@ impl Bl2HudDriver {
         self.active_bootup_playing = None;
         self.active_bootup_elapsed_sec = 0.0;
         self.bootup_auto_dismissed = None;
-        self.hidden_init_instances.clear();
+        self.inspected_init_instances.clear();
         self.bootup_subclip_scan_due = false;
     }
 
@@ -2880,6 +3200,11 @@ impl Bl2HudDriver {
                 self.active_bootup_elapsed_sec += delta_seconds;
                 self.bootup_subclip_scan_due = true;
             }
+            if let Some(sub) = self.active_subtitle.as_mut()
+                && sub.pages.len() > 1
+            {
+                sub.elapsed_sec += delta_seconds;
+            }
             if self.ring_fading_out && self.ring_fade_remaining_sec > 0.0 {
                 self.ring_fade_remaining_sec =
                     (self.ring_fade_remaining_sec - delta_seconds).max(0.0);
@@ -3002,7 +3327,7 @@ impl Bl2HudDriver {
         //    and hides dialogue subtitles, returning cleanly so gameplay HUD clips do not churn.
         self.sync_boss_intro_card(player, state.boss_intro_card.as_ref())?;
         if state.boss_intro_card.is_some() {
-            self.sync_dialog_subtitle(player, None)?;
+            self.sync_dialog_subtitle(player, None, None)?;
             return Ok(());
         }
 
@@ -3572,7 +3897,11 @@ impl Bl2HudDriver {
             state.hud_booted,
         )?;
         self.sync_hud_bootup(player, state)?;
-        self.sync_dialog_subtitle(player, state.dialog_subtitle.as_ref())?;
+        self.sync_dialog_subtitle(
+            player,
+            state.dialog_subtitle.as_ref(),
+            state.dialog_subtitle_duration_sec,
+        )?;
 
         // 18. Native BL2 rotating tactical minimap (`p1.minimapEcho.minimap`; live-verified rules
         //     from `docs/verification/HUD_MINIMAP.md` / `tools/hud_overlay/minimap.js`).
@@ -4375,37 +4704,71 @@ impl Bl2HudDriver {
         &mut self,
         player: &mut RuffleMoviePlayer,
         subtitle: Option<&(String, String)>,
+        duration_hint: Option<f32>,
     ) -> Result<(), MovieError> {
         const SUB_SHADOW_NAME: &str = "__ow_sub_shadow";
         const SUB_FG_NAME: &str = "__ow_sub_fg";
-        // Wide single-line centered white subtitles matching real BL2 (`02_bl2_glacial_spawn_fov90.png`:
-        // glyphs spanning `x = 284..994`, `y = 537..561`, ~24 px tall, no yellow speaker prefix).
-        // Placed at `x = 270..1010`, `y = 466..566` (`1280x720` stage), sitting 100% above
-        // `Hud3dWarp`'s `y0 = 572.0` bottom clusters so subtitles stay flat and razor-sharp, and
-        // matching `play/drawer.rs`'s `466.0 / 720.0` reservation (**UNVERIFIED** fitted constants).
-        const SUB_X: f64 = 270.0;
-        const SUB_BOTTOM_Y: f64 = 566.0;
-        const SUB_W: f64 = 740.0;
-        const SUB_H: f64 = 100.0;
+        // Top-down centered white `$WillowBody` size-22 subtitles anchored strictly below
+        // `p1.init`'s horizontal cyan progress bar (`y <= 508.0`), inside `x = 230..1050`
+        // (`SUBTITLE_BOX_W = 820.0`, centered at `640`) and `y = 532..644` (`SUBTITLE_BOX_H = 112.0`):
+        // - 1-line opening caption sits at `y ~= 532..561` (matching real BL2's `y = 537..561`,
+        //   `x = 284..994`).
+        // - 2-3 line captions expand downward (`y ~= 532..615`), staying 100% below `p1.init`,
+        //   strictly above `Hud3dWarp`'s bottom clusters (`y0 = 618.0`), and strictly above the
+        //   XP bar (`y = 661.0`). Longer captions paginate across timed segments with zero dropped
+        //   words (**UNVERIFIED** fitted host layout).
+        const MAX_METRIC_TIGHTEN_ITERS: usize = 4;
 
         if self.last.subtitle_fields_failed {
             return Ok(());
         }
-        let desired = subtitle.and_then(|(speaker, line)| {
-            let clean_line = line.trim();
+        let source_key = subtitle.and_then(|(speaker, line)| {
+            let clean_line = normalize_subtitle_whitespace(line);
             if clean_line.is_empty() {
                 None
             } else {
-                Some((speaker.trim().to_string(), clean_line.to_string()))
+                Some((speaker.trim().to_string(), clean_line))
             }
         });
-        if self.last.dialog_subtitle.as_ref() == Some(&desired) {
-            return Ok(());
-        }
-        if desired.is_none() && !self.last.subtitle_fields_created {
+
+        let Some(key) = source_key else {
+            self.active_subtitle = None;
+            if self.last.dialog_subtitle.as_ref() == Some(&None) {
+                return Ok(());
+            }
+            if !self.last.subtitle_fields_created {
+                self.last.dialog_subtitle = Some(None);
+                return Ok(());
+            }
+            self.set_bool(player, &format!("{SUB_SHADOW_NAME}._visible"), false)?;
+            self.set_bool(player, &format!("{SUB_FG_NAME}._visible"), false)?;
             self.last.dialog_subtitle = Some(None);
             return Ok(());
+        };
+
+        let is_same_source = self
+            .active_subtitle
+            .as_ref()
+            .is_some_and(|active| active.source_key == key);
+        if !is_same_source {
+            self.active_subtitle = Some(ActiveSubtitlePagination::new(
+                key.clone(),
+                duration_hint,
+                SUBTITLE_MAX_PAGE_CHARS,
+            ));
+        } else if let Some(active) = self.active_subtitle.as_mut() {
+            active.active_page = active.page_index_at(active.elapsed_sec);
         }
+
+        let desired_rendered = self
+            .active_subtitle
+            .as_ref()
+            .and_then(|active| active.current_page_text().map(|p| (key.0.clone(), p.to_string())));
+
+        if self.last.dialog_subtitle.as_ref() == Some(&desired_rendered) {
+            return Ok(());
+        }
+
         if !self.last.subtitle_fields_created {
             let create_shadow = self.invoke_raw(
                 player,
@@ -4413,10 +4776,10 @@ impl Bl2HudDriver {
                 &[
                     AsValue::String(SUB_SHADOW_NAME.to_string()),
                     AsValue::Number(19_000.0),
-                    AsValue::Number(SUB_X + 2.0),
-                    AsValue::Number(SUB_BOTTOM_Y - SUB_H + 2.0),
-                    AsValue::Number(SUB_W),
-                    AsValue::Number(SUB_H),
+                    AsValue::Number(SUBTITLE_BOX_X + 2.0),
+                    AsValue::Number(SUBTITLE_BOX_TOP_Y + 2.0),
+                    AsValue::Number(SUBTITLE_BOX_W),
+                    AsValue::Number(SUBTITLE_BOX_H),
                 ],
             );
             let create_fg = self.invoke_raw(
@@ -4425,10 +4788,10 @@ impl Bl2HudDriver {
                 &[
                     AsValue::String(SUB_FG_NAME.to_string()),
                     AsValue::Number(19_001.0),
-                    AsValue::Number(SUB_X),
-                    AsValue::Number(SUB_BOTTOM_Y - SUB_H),
-                    AsValue::Number(SUB_W),
-                    AsValue::Number(SUB_H),
+                    AsValue::Number(SUBTITLE_BOX_X),
+                    AsValue::Number(SUBTITLE_BOX_TOP_Y),
+                    AsValue::Number(SUBTITLE_BOX_W),
+                    AsValue::Number(SUBTITLE_BOX_H),
                 ],
             );
             if create_shadow.is_err() || create_fg.is_err() {
@@ -4436,7 +4799,7 @@ impl Bl2HudDriver {
                     let _ = self.set_bool(player, &format!("{SUB_SHADOW_NAME}._visible"), false);
                 }
                 self.last.subtitle_fields_failed = true;
-                self.last.dialog_subtitle = Some(desired);
+                self.last.dialog_subtitle = Some(desired_rendered);
                 return Ok(());
             }
             for field in [SUB_SHADOW_NAME, SUB_FG_NAME] {
@@ -4451,37 +4814,72 @@ impl Bl2HudDriver {
             let _ = self.set_number(player, &format!("{SUB_SHADOW_NAME}._alpha"), 88.0);
             self.last.subtitle_fields_created = true;
         }
-        match &desired {
-            Some((_speaker, line)) => {
-                let enc_line = encode_html_text(line);
-                let fg_html = format!(
-                    "<p align=\"center\"><font face=\"$WillowBody\" size=\"25\" color=\"#FFFFFF\"><b>{enc_line}</b></font></p>"
-                );
-                let shadow_html = format!(
-                    "<p align=\"center\"><font face=\"$WillowBody\" size=\"25\" color=\"#000000\"><b>{enc_line}</b></font></p>"
-                );
-                self.set_string(player, &format!("{SUB_SHADOW_NAME}.htmlText"), &shadow_html)?;
-                self.set_string(player, &format!("{SUB_FG_NAME}.htmlText"), &fg_html)?;
-                let text_h = self
-                    .get_number(player, &format!("{SUB_FG_NAME}.textHeight"))
-                    .unwrap_or(28.0);
-                let clamped_h = if text_h.is_finite() && text_h > 0.0 {
-                    (text_h + 8.0).clamp(24.0, SUB_H)
-                } else {
-                    44.0
-                };
-                let y = SUB_BOTTOM_Y - clamped_h;
-                let _ = self.set_number(player, &format!("{SUB_FG_NAME}._y"), y);
-                let _ = self.set_number(player, &format!("{SUB_SHADOW_NAME}._y"), y + 2.0);
-                self.set_bool(player, &format!("{SUB_SHADOW_NAME}._visible"), true)?;
-                self.set_bool(player, &format!("{SUB_FG_NAME}._visible"), true)?;
+
+        let mut rendered_page = String::new();
+        for iter in 0..=MAX_METRIC_TIGHTEN_ITERS {
+            let Some(page_text) = self
+                .active_subtitle
+                .as_ref()
+                .and_then(ActiveSubtitlePagination::current_page_text)
+                .map(str::to_string)
+            else {
+                break;
+            };
+            let enc_line = encode_html_text(&page_text);
+            let fg_html = format!(
+                "<p align=\"center\"><font face=\"$WillowBody\" size=\"{SUBTITLE_FONT_SIZE_PX}\" color=\"#FFFFFF\"><b>{enc_line}</b></font></p>"
+            );
+            let shadow_html = format!(
+                "<p align=\"center\"><font face=\"$WillowBody\" size=\"{SUBTITLE_FONT_SIZE_PX}\" color=\"#000000\"><b>{enc_line}</b></font></p>"
+            );
+            self.set_string(player, &format!("{SUB_SHADOW_NAME}.htmlText"), &shadow_html)?;
+            self.set_string(player, &format!("{SUB_FG_NAME}.htmlText"), &fg_html)?;
+            rendered_page = page_text;
+
+            // Verify live Flash/Ruffle `$WillowBody` metrics so even unusually wide uppercase or
+            // localized strings never overflow past 3 visible lines (`textHeight <= 92 px`) or clip
+            // inside `SUBTITLE_BOX_H`.
+            let text_h = self
+                .get_number(player, &format!("{SUB_FG_NAME}.textHeight"))
+                .unwrap_or(0.0);
+            let max_scroll = self
+                .get_number(player, &format!("{SUB_FG_NAME}.maxscroll"))
+                .unwrap_or(1.0);
+            let overflows = (text_h.is_finite() && text_h > SUBTITLE_MAX_TEXT_HEIGHT_PX)
+                || (max_scroll.is_finite() && max_scroll > 1.0);
+            if !overflows || iter == MAX_METRIC_TIGHTEN_ITERS {
+                break;
             }
-            None => {
-                self.set_bool(player, &format!("{SUB_SHADOW_NAME}._visible"), false)?;
-                self.set_bool(player, &format!("{SUB_FG_NAME}._visible"), false)?;
+            let Some(active) = self.active_subtitle.as_mut() else {
+                break;
+            };
+            if active.max_page_chars <= SUBTITLE_MIN_PAGE_CHARS {
+                break;
             }
+            let scaled = if text_h.is_finite() && text_h > SUBTITLE_MAX_TEXT_HEIGHT_PX {
+                ((active.max_page_chars as f64) * (SUBTITLE_MAX_TEXT_HEIGHT_PX / text_h) * 0.90)
+                    .floor() as usize
+            } else {
+                active.max_page_chars.saturating_sub(24)
+            };
+            let next_budget = scaled
+                .min(active.max_page_chars.saturating_sub(16))
+                .max(SUBTITLE_MIN_PAGE_CHARS);
+            if next_budget >= active.max_page_chars {
+                break;
+            }
+            active.repaginate(next_budget);
         }
-        self.last.dialog_subtitle = Some(desired);
+
+        let _ = self.set_number(player, &format!("{SUB_FG_NAME}._y"), SUBTITLE_BOX_TOP_Y);
+        let _ = self.set_number(
+            player,
+            &format!("{SUB_SHADOW_NAME}._y"),
+            SUBTITLE_BOX_TOP_Y + 2.0,
+        );
+        self.set_bool(player, &format!("{SUB_SHADOW_NAME}._visible"), true)?;
+        self.set_bool(player, &format!("{SUB_FG_NAME}._visible"), true)?;
+        self.last.dialog_subtitle = Some(Some((key.0, rendered_page)));
         Ok(())
     }
 
@@ -5192,7 +5590,7 @@ impl Bl2HudDriver {
                 self.active_bootup_playing = None;
                 self.active_bootup_elapsed_sec = 0.0;
                 self.bootup_auto_dismissed = Some(playing);
-                self.hidden_init_instances.clear();
+                self.inspected_init_instances.clear();
                 self.bootup_subclip_scan_due = false;
             } else if clip_path == "p1.init" && self.bootup_subclip_scan_due {
                 self.suppress_p1_init_bracket_subclips(player);
@@ -5240,7 +5638,7 @@ impl Bl2HudDriver {
                     self.active_bootup_playing = Some(desired);
                     self.active_bootup_elapsed_sec = 0.0;
                     self.bootup_auto_dismissed = None;
-                    self.hidden_init_instances.clear();
+                    self.inspected_init_instances.clear();
                     self.set_bool(player, &format!("{clip_path}._visible"), true)?;
                     self.goto_and_play_label(player, Some(clip_path), play_label)?;
                     if clip_path == "p1.init" {
@@ -5255,7 +5653,7 @@ impl Bl2HudDriver {
                 self.active_bootup_playing = None;
                 self.active_bootup_elapsed_sec = 0.0;
                 self.bootup_auto_dismissed = None;
-                self.hidden_init_instances.clear();
+                self.inspected_init_instances.clear();
                 self.bootup_subclip_scan_due = false;
             }
         }
@@ -5263,19 +5661,46 @@ impl Bl2HudDriver {
         Ok(())
     }
 
-    /// Hides unnamed `instance*` child MovieClips spawned on `UI_HUD/HUD.swf` `p1.init` (Sprite 926)
-    /// during bootup playback — specifically `"weapon"`'s `Sprite 906` (`Shape 887` `[ ]` boxes +
-    /// `Shape 904` pistol icon masked by `d=19` `Shape 617` at screen `x = 435..492, y = 535..588`)
-    /// and `4x Sprite 891` (`Shape 733` faint white `[ ]` corner brackets) that otherwise appear
-    /// behind the subtitle band, while keeping named `titleText`, `textbkgd`, `initializing`, and
-    /// the progress bar shapes intact (**UNVERIFIED** host suppression).
+    /// Surgically suppresses positively identified stray decorative `[ ]` corner brackets
+    /// (`4x Sprite 891`, `Shape 733`, 48 frames, tiny square footprint at `y in -60..=60`) and
+    /// lower `[ ]` module icon boxes (`Sprite 906` and siblings with a nested `instance*` child at
+    /// `y in -60..=60`) spawned on `UI_HUD/HUD.swf` `p1.init` (`Sprite 926`) during bootup
+    /// playback, while keeping named `titleText`, `textbkgd`, `initializing`, unnamed header/title
+    /// wipe clips (`x ~= 22, y in -153..-122, 19 frames`), and the cyan progress bar completely
+    /// intact (**UNVERIFIED** host suppression).
     fn suppress_p1_init_bracket_subclips(&mut self, player: &mut RuffleMoviePlayer) {
         self.bootup_subclip_scan_due = false;
         if let Ok(keys) = player.list_keys(self.movie, "p1.init") {
             self.avm_calls_total += 1;
             for key in keys {
-                if key.starts_with("instance") && self.hidden_init_instances.insert(key.clone()) {
-                    let sub_path = format!("p1.init.{key}");
+                if !key.starts_with("instance")
+                    || !self.inspected_init_instances.insert(key.clone())
+                {
+                    continue;
+                }
+                let sub_path = format!("p1.init.{key}");
+                let Ok(x) = self.get_number(player, &format!("{sub_path}._x")) else {
+                    continue;
+                };
+                let Ok(y) = self.get_number(player, &format!("{sub_path}._y")) else {
+                    continue;
+                };
+                let Ok(w) = self.get_number(player, &format!("{sub_path}._width")) else {
+                    continue;
+                };
+                let Ok(h) = self.get_number(player, &format!("{sub_path}._height")) else {
+                    continue;
+                };
+                let total_frames = self
+                    .get_number(player, &format!("{sub_path}._totalframes"))
+                    .ok();
+                let has_nested_instance = player.list_keys(self.movie, &sub_path).ok().is_some_and(
+                    |sub_keys| {
+                        self.avm_calls_total += 1;
+                        sub_keys.iter().any(|k| k.starts_with("instance"))
+                    },
+                );
+                if is_p1_init_stray_bracket_clip(x, y, w, h, total_frames, has_nested_instance) {
                     let _ = self.goto_and_stop_frame(player, Some(&sub_path), 1);
                     let _ = self.set_bool(player, &format!("{sub_path}._visible"), false);
                 }
@@ -9560,8 +9985,8 @@ mod story_a1_hud_tests {
             player.get_variable(handle, "__ow_sub_shadow._visible").unwrap(),
             AsValue::Bool(true)
         );
-        // Wide single-line white `$WillowBody` size 25 bold subtitles with `#000000` drop shadow
-        // at `(270, y)` width `740`, NO yellow `#FFE88A` speaker prefix even when `speaker` is set.
+        // Top-down wide white `$WillowBody` size 22 bold subtitles with `#000000` drop shadow
+        // at `(230, 532)` width `820` height `112`, NO yellow `#FFE88A` speaker prefix.
         let fg_html = match player.get_variable(handle, "__ow_sub_fg.htmlText").unwrap() {
             AsValue::String(s) => s,
             other => panic!("expected String for __ow_sub_fg.htmlText, got {other:?}"),
@@ -9574,17 +9999,17 @@ mod story_a1_hud_tests {
         let sh_lower = shadow_html.to_ascii_lowercase();
         assert!(
             fg_lower.contains("$willowbody")
-                && fg_lower.contains("size=\"25\"")
+                && fg_lower.contains("size=\"22\"")
                 && fg_lower.contains("#ffffff")
                 && fg_lower.contains("<b>synthetic line one.</b>"),
-            "foreground subtitle HTML must be bold white size-25 $WillowBody without speaker prefix, got {fg_html:?}"
+            "foreground subtitle HTML must be bold white size-22 $WillowBody without speaker prefix, got {fg_html:?}"
         );
         assert!(
             sh_lower.contains("$willowbody")
-                && sh_lower.contains("size=\"25\"")
+                && sh_lower.contains("size=\"22\"")
                 && sh_lower.contains("#000000")
                 && sh_lower.contains("<b>synthetic line one.</b>"),
-            "shadow subtitle HTML must be bold black size-25 $WillowBody without speaker prefix, got {shadow_html:?}"
+            "shadow subtitle HTML must be bold black size-22 $WillowBody without speaker prefix, got {shadow_html:?}"
         );
         assert!(
             !fg_lower.contains("#ffe88a") && !fg_lower.contains("speaker:") && !sh_lower.contains("speaker:"),
@@ -9611,6 +10036,10 @@ mod story_a1_hud_tests {
             AsValue::Number(v) => v,
             other => panic!("expected Number for __ow_sub_fg._width, got {other:?}"),
         };
+        let fg_h = match player.get_variable(handle, "__ow_sub_fg._height").unwrap() {
+            AsValue::Number(v) => v,
+            other => panic!("expected Number for __ow_sub_fg._height, got {other:?}"),
+        };
         let fg_y = match player.get_variable(handle, "__ow_sub_fg._y").unwrap() {
             AsValue::Number(v) => v,
             other => panic!("expected Number for __ow_sub_fg._y, got {other:?}"),
@@ -9619,11 +10048,12 @@ mod story_a1_hud_tests {
             AsValue::Number(v) => v,
             other => panic!("expected Number for __ow_sub_shadow._y, got {other:?}"),
         };
-        assert!((fg_x - 270.0).abs() < 0.5, "SUB_X must be 270.0, got {fg_x}");
-        assert!((sh_x - 272.0).abs() < 0.5, "shadow X offset must be +2.0, got {sh_x}");
-        assert!((fg_w - 740.0).abs() < 0.5, "SUB_W must be 740.0, got {fg_w}");
-        assert!((466.0..=566.0).contains(&fg_y), "SUB_Y must sit inside 466..566, got {fg_y}");
-        assert!((sh_y - (fg_y + 2.0)).abs() < 0.5, "shadow Y offset must be +2.0, got {sh_y} vs {fg_y}");
+        assert!((fg_x - SUBTITLE_BOX_X).abs() < 0.5, "SUB_X must be 230.0, got {fg_x}");
+        assert!((sh_x - (SUBTITLE_BOX_X + 2.0)).abs() < 0.5, "shadow X offset must be +2.0, got {sh_x}");
+        assert!((fg_w - SUBTITLE_BOX_W).abs() < 0.5, "SUB_W must be 820.0, got {fg_w}");
+        assert!((fg_h - SUBTITLE_BOX_H).abs() < 0.5, "SUB_H must be 112.0, got {fg_h}");
+        assert!((fg_y - SUBTITLE_BOX_TOP_Y).abs() < 0.5, "SUB_TOP_Y must be 532.0, got {fg_y}");
+        assert!((sh_y - (SUBTITLE_BOX_TOP_Y + 2.0)).abs() < 0.5, "shadow Y offset must be +2.0, got {sh_y} vs {fg_y}");
         let calls_after_first = driver.avm_calls_total();
 
         // Identical subtitle on next tick diff-skips with 0 extra AVM1 calls.
@@ -9799,16 +10229,41 @@ mod story_a1_hud_tests {
         a.attach_recorder(&["p1", "tools"], "gotoAndStop", "stopFrame");
         a.init_obj(&["p1", "tools"], "use");
 
-        // p1.init (named banner clips + unnamed `instance*` bracket/weapon sub-clip)
+        // p1.init (named banner clips + useful unnamed banner wipe + stray `[ ]` bracket & box clips)
         a.attach_recorder(&["p1", "init"], "gotoAndPlay", "playFrame");
         a.attach_recorder(&["p1", "init"], "gotoAndStop", "stopFrame");
         a.init_obj(&["p1", "init"], "titleText");
         a.set_bool(&["p1", "init", "titleText"], "_visible", true);
         a.init_obj(&["p1", "init"], "textbkgd");
         a.set_bool(&["p1", "init", "textbkgd"], "_visible", true);
+        // Useful unnamed header wipe animation (x=22, y=-123, w=500, h=51, tf=19): MUST stay visible.
+        a.init_obj(&["p1", "init"], "instance10");
+        a.set_bool(&["p1", "init", "instance10"], "_visible", true);
+        a.set_num(&["p1", "init", "instance10"], "_x", 22);
+        a.set_num(&["p1", "init", "instance10"], "_y", -123);
+        a.set_num(&["p1", "init", "instance10"], "_width", 500);
+        a.set_num(&["p1", "init", "instance10"], "_height", 51);
+        a.set_num(&["p1", "init", "instance10"], "_totalframes", 19);
+        a.attach_recorder(&["p1", "init", "instance10"], "gotoAndStop", "stopFrame");
+        // Stray `[ ]` corner bracket (x=530, y=-22, w=5, h=5, tf=48): MUST be suppressed.
         a.init_obj(&["p1", "init"], "instance42");
         a.set_bool(&["p1", "init", "instance42"], "_visible", true);
+        a.set_num(&["p1", "init", "instance42"], "_x", 530);
+        a.set_num(&["p1", "init", "instance42"], "_y", -22);
+        a.set_num(&["p1", "init", "instance42"], "_width", 5);
+        a.set_num(&["p1", "init", "instance42"], "_height", 5);
+        a.set_num(&["p1", "init", "instance42"], "_totalframes", 48);
         a.attach_recorder(&["p1", "init", "instance42"], "gotoAndStop", "stopFrame");
+        // Stray lower `[ ]` module icon box (x=429, y=-49, w=207, h=49, nested instance44): MUST be suppressed.
+        a.init_obj(&["p1", "init"], "instance43");
+        a.set_bool(&["p1", "init", "instance43"], "_visible", true);
+        a.set_num(&["p1", "init", "instance43"], "_x", 429);
+        a.set_num(&["p1", "init", "instance43"], "_y", -49);
+        a.set_num(&["p1", "init", "instance43"], "_width", 207);
+        a.set_num(&["p1", "init", "instance43"], "_height", 49);
+        a.set_num(&["p1", "init", "instance43"], "_totalframes", 49);
+        a.init_obj(&["p1", "init", "instance43"], "instance44");
+        a.attach_recorder(&["p1", "init", "instance43"], "gotoAndStop", "stopFrame");
 
         // p1.ring
         a.attach_recorder(&["p1", "ring"], "gotoAndPlay", "playFrame");
@@ -10462,8 +10917,9 @@ mod story_a1_hud_tests {
             "p1.radial weapon-switch wheel must stay hidden on boot"
         );
 
-        // Trigger Weapon bootup (`p1.init` `"weapon"`): unnamed `instance*` bracket/icon sub-clips
-        // must be stopped and hidden while named `titleText` and `textbkgd` remain visible.
+        // Trigger Weapon bootup (`p1.init` `"weapon"`): stray `[ ]` corner brackets (`instance42`)
+        // and lower `[ ]` icon box (`instance43`) must be stopped and hidden, while unnamed header
+        // wipe animation (`instance10`) and named `titleText`/`textbkgd` remain visible.
         state.hud_bootup = Some(HudBootupHudState::for_module(HudBootupModule::Weapon, 1));
         assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
         assert_eq!(
@@ -10475,13 +10931,40 @@ mod story_a1_hud_tests {
                 .get_variable(handle, "p1.init.instance42._visible")
                 .unwrap(),
             AsValue::Bool(false),
-            "unnamed p1.init bracket/weapon sub-clip must be suppressed"
+            "stray p1.init corner bracket clip must be suppressed"
         );
         assert_eq!(
             player
                 .get_variable(handle, "p1.init.instance42.stopFrame")
                 .unwrap(),
             AsValue::Number(1.0)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.init.instance43._visible")
+                .unwrap(),
+            AsValue::Bool(false),
+            "stray p1.init lower icon box clip must be suppressed"
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.init.instance43.stopFrame")
+                .unwrap(),
+            AsValue::Number(1.0)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.init.instance10._visible")
+                .unwrap(),
+            AsValue::Bool(true),
+            "useful unnamed p1.init header wipe clip must remain visible"
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "p1.init.instance10.stopFrame")
+                .unwrap(),
+            AsValue::Undefined,
+            "useful unnamed p1.init header wipe clip must not be stopped"
         );
         assert_eq!(
             player
@@ -10496,6 +10979,266 @@ mod story_a1_hud_tests {
                 .unwrap(),
             AsValue::Bool(true),
             "named p1.init.textbkgd must remain visible"
+        );
+
+        // Verify pure geometry classifier across all clip archetypes.
+        assert!(is_p1_init_stray_bracket_clip(529.55, -21.9, 4.45, 4.45, Some(48.0), false));
+        assert!(is_p1_init_stray_bracket_clip(429.05, -48.85, 206.85, 49.1, Some(49.0), true));
+        assert!(!is_p1_init_stray_bracket_clip(21.95, -152.6, 50.0, 51.45, Some(19.0), false));
+        assert!(!is_p1_init_stray_bracket_clip(21.95, -122.6, 1089.9, 51.45, Some(19.0), false));
+        assert!(!is_p1_init_stray_bracket_clip(655.4, -37.1, 400.95, 21.0, Some(48.0), false));
+        assert!(!is_p1_init_stray_bracket_clip(f64::NAN, -22.0, 4.45, 4.45, Some(48.0), false));
+    }
+
+    #[test]
+    fn subtitle_single_line_65_char_fits_center_band_and_clears_p1_init_warp_and_xp() {
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new("UI_HUD/HUD.swf", build_p3_hud_swf()))
+            .unwrap();
+        let mut driver = Bl2HudDriver::new(handle);
+        driver.set_apply_3d_turn(false);
+
+        // (a) Synthetic 65-char sentence fits on 1 single page/line centered inside x 270..1010, y 530..570.
+        let line_65 = "This synthetic opening caption checks sixty five full characters!";
+        assert_eq!(line_65.chars().count(), 65);
+
+        let mut state = Bl2HudState::default();
+        state.dialog_subtitle = Some(("SynthGuide".to_string(), line_65.to_string()));
+        assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+
+        assert_eq!(driver.active_subtitle_page_count(), 1);
+        assert_eq!(driver.active_subtitle_page_index(), Some(0));
+        assert!(!driver.has_active_subtitle_pagination());
+
+        let fg_x = match player.get_variable(handle, "__ow_sub_fg._x").unwrap() {
+            AsValue::Number(v) => v,
+            other => panic!("expected Number for __ow_sub_fg._x, got {other:?}"),
+        };
+        let fg_w = match player.get_variable(handle, "__ow_sub_fg._width").unwrap() {
+            AsValue::Number(v) => v,
+            other => panic!("expected Number for __ow_sub_fg._width, got {other:?}"),
+        };
+        let fg_y = match player.get_variable(handle, "__ow_sub_fg._y").unwrap() {
+            AsValue::Number(v) => v,
+            other => panic!("expected Number for __ow_sub_fg._y, got {other:?}"),
+        };
+        let fg_h = match player.get_variable(handle, "__ow_sub_fg._height").unwrap() {
+            AsValue::Number(v) => v,
+            other => panic!("expected Number for __ow_sub_fg._height, got {other:?}"),
+        };
+        assert!((fg_x - 230.0).abs() < 0.5);
+        assert!((fg_w - 820.0).abs() < 0.5);
+        assert!(((fg_x + fg_w * 0.5) - 640.0).abs() < 0.5, "subtitle box must be centered at x=640");
+        assert!((fg_y - 532.0).abs() < 0.5, "SUB_TOP_Y must be 532.0, got {fg_y}");
+        assert!((fg_h - 112.0).abs() < 0.5, "SUB_H must be 112.0, got {fg_h}");
+
+        // Using `$WillowBody` size-22 measured metrics (65 chars => ~662 px wide, 29 px 1-line height),
+        // centered at x = 640: horizontal glyph span is x = 309..971 (inside 270..1010) and vertical
+        // 1-line span is y = 532..561 (inside 530..570).
+        let center_x = fg_x + fg_w * 0.5;
+        let measured_65ch_w = 662.0_f64;
+        let measured_1line_h = 29.0_f64;
+        let glyph_x0 = center_x - measured_65ch_w * 0.5;
+        let glyph_x1 = center_x + measured_65ch_w * 0.5;
+        let glyph_y0 = fg_y;
+        let glyph_y1 = fg_y + measured_1line_h;
+        assert!(
+            glyph_x0 >= 270.0 && glyph_x1 <= 1010.0,
+            "65-char centered line ({glyph_x0}..{glyph_x1}) must sit inside x 270..1010"
+        );
+        assert!(
+            glyph_y0 >= 530.0 && glyph_y1 <= 570.0,
+            "1-line subtitle ({glyph_y0}..{glyph_y1}) must sit inside y 530..570"
+        );
+
+        // (c) Top Y (532.0) clears p1.init's cyan progress strip (<= 508.0), and 1-3 line rendered
+        // glyph bottom stays strictly above Hud3dWarp y0 (618.0) and XP bar (661.0).
+        assert!(
+            SUBTITLE_BOX_TOP_Y > P1_INIT_CYAN_BAR_BOTTOM_Y,
+            "subtitle top ({SUBTITLE_BOX_TOP_Y}) must clear p1.init cyan strip (<= {P1_INIT_CYAN_BAR_BOTTOM_Y})"
+        );
+        let warp = crate::ui::Hud3dWarp::default_bl2_gameplay();
+        let warp_bottom_y0 = f64::from(warp.regions()[0].region.stage_rect[1]);
+        assert!((warp_bottom_y0 - 618.0).abs() < 0.5);
+        let three_line_ink_bottom_y = SUBTITLE_BOX_TOP_Y + 83.0; // ~532..615 for 3 lines at size 22
+        assert!(
+            three_line_ink_bottom_y < warp_bottom_y0,
+            "3-line subtitle ink bottom ({three_line_ink_bottom_y}) must stay above Hud3dWarp y0 ({warp_bottom_y0})"
+        );
+        assert!(
+            SUBTITLE_BOX_TOP_Y + SUBTITLE_BOX_H < HUD_XP_BAR_TOP_Y,
+            "full subtitle box bottom ({}) must stay above XP bar ({HUD_XP_BAR_TOP_Y})",
+            SUBTITLE_BOX_TOP_Y + SUBTITLE_BOX_H
+        );
+    }
+
+    #[test]
+    fn subtitle_long_260_char_caption_paginates_with_zero_dropped_words_and_advances_over_time() {
+        let caption = "Synthetic scout log alpha reports calm winds across the northern glacier shelf today. \
+            Relay tower two has restored short-range telemetry along the frozen ridge line for travelers. \
+            Proceed carefully past the supply locker before daylight fades over the valley.";
+        let normalized = normalize_subtitle_whitespace(caption);
+        assert!(
+            normalized.chars().count() >= 255 && normalized.chars().count() <= 270,
+            "synthetic test caption should be ~260 chars, got {}",
+            normalized.chars().count()
+        );
+
+        // Pure pagination invariants: clean sentence split, bounded page length, zero dropped words.
+        let pages = paginate_subtitle_text(&normalized, SUBTITLE_MAX_PAGE_CHARS);
+        assert!(pages.len() >= 2, "260-char caption must split into >= 2 pages, got {pages:?}");
+        for page in &pages {
+            assert!(
+                page.chars().count() <= SUBTITLE_MAX_PAGE_CHARS,
+                "page exceeded budget ({} > {SUBTITLE_MAX_PAGE_CHARS}): {page:?}",
+                page.chars().count()
+            );
+        }
+        assert_eq!(
+            pages.join(" "),
+            normalized,
+            "pagination must preserve 100% of words in exact order with zero drops"
+        );
+        assert!(
+            pages[0].ends_with('.'),
+            "multi-sentence caption should prefer clean sentence boundary, got {:?}",
+            pages[0]
+        );
+
+        // Clause-boundary, word-boundary, and single-long-token edge cases preserve every word.
+        let clause_line = "Synthetic clause alpha stretches past one hundred characters with steady pacing, \
+            while synthetic clause beta continues through the icy ridge corridor without a period anywhere inside the full message text";
+        let clause_pages = paginate_subtitle_text(clause_line, 120);
+        assert!(clause_pages.len() >= 2);
+        assert_eq!(clause_pages.join(" "), normalize_subtitle_whitespace(clause_line));
+        assert!(clause_pages[0].ends_with(','), "should break at comma clause boundary, got {:?}", clause_pages[0]);
+
+        let unpunctuated = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega";
+        let word_pages = paginate_subtitle_text(unpunctuated, 60);
+        assert!(word_pages.len() >= 2);
+        assert_eq!(word_pages.join(" "), normalize_subtitle_whitespace(unpunctuated));
+
+        let unbreakable = "X".repeat(250);
+        assert_eq!(paginate_subtitle_text(&unbreakable, 195), vec![unbreakable]);
+
+        // Proportional timing check.
+        let total_dur = 6.0_f32;
+        let ends = compute_subtitle_page_end_secs(&pages, total_dur);
+        assert_eq!(ends.len(), pages.len());
+        assert!((ends[ends.len() - 1] - total_dur).abs() < 1e-4);
+        let expected_first_end = total_dur
+            * (pages[0].chars().count() as f32
+                / pages.iter().map(|p| p.chars().count()).sum::<usize>() as f32);
+        assert!(
+            (ends[0] - expected_first_end).abs() < 1e-3,
+            "first page duration must be proportional to char count: got {}, expected {expected_first_end}",
+            ends[0]
+        );
+
+        // End-to-end Ruffle driver test: advances across pages over time and displays 100% of words.
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new("UI_HUD/HUD.swf", build_p3_hud_swf()))
+            .unwrap();
+        let mut driver = Bl2HudDriver::new(handle);
+        driver.set_apply_3d_turn(false);
+
+        let mut state = Bl2HudState::default();
+        state.dialog_subtitle = Some(("SynthScout".to_string(), normalized.clone()));
+        state.dialog_subtitle_duration_sec = Some(total_dur);
+
+        assert!(driver.tick(&mut player, &state, 0.0).unwrap());
+        assert_eq!(driver.active_subtitle_page_count(), pages.len());
+        assert_eq!(driver.active_subtitle_page_index(), Some(0));
+        assert!(driver.has_active_subtitle_pagination());
+
+        let mut seen_pages = Vec::new();
+        let read_sub = |p: &mut RuffleMoviePlayer| -> String {
+            match p.get_variable(handle, "__ow_sub_fg.text").unwrap() {
+                AsValue::String(s) => s.trim_end_matches('\r').to_string(),
+                other => panic!("expected String for __ow_sub_fg.text, got {other:?}"),
+            }
+        };
+        seen_pages.push(read_sub(&mut player));
+        assert_eq!(seen_pages[0], pages[0]);
+
+        // Step in 0.25 s increments through the full 6.0 s caption duration.
+        for _ in 0..24 {
+            assert!(driver.tick(&mut player, &state, 0.25).unwrap());
+            let cur = read_sub(&mut player);
+            if seen_pages.last().map(String::as_str) != Some(cur.as_str()) {
+                seen_pages.push(cur);
+            }
+        }
+
+        assert_eq!(
+            seen_pages, pages,
+            "driver must display every paginated segment in order across caption duration"
+        );
+        assert_eq!(seen_pages.join(" "), normalized);
+        assert_eq!(driver.active_subtitle_page_index(), Some(pages.len() - 1));
+        assert!(
+            !driver.has_active_subtitle_pagination(),
+            "final page must clear active pagination flag so HUD returns to idle cadence"
+        );
+
+        // Once settled on final page, identical ticks diff-skip with 0 extra AVM1 calls.
+        let calls_settled = driver.avm_calls_total();
+        assert!(driver.tick(&mut player, &state, 0.25).unwrap());
+        assert_eq!(driver.avm_calls_total(), calls_settled);
+    }
+
+    #[test]
+    #[ignore = "requires installed Borderlands 2 packages (Startup.upk, WillowGame.upk)"]
+    fn real_bl2_hud_willowbody_size22_65_char_sentence_fits_single_line_and_clears_p1_init() {
+        let root = std::env::var_os("OW_BL2_ROOT")
+            .or_else(|| std::env::var_os("OPENWILLOW_BL2"))
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| {
+                PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2")
+            });
+        let cooked = ow_core::install::cooked_or_join(&root)
+            .expect("Borderlands 2 CookedPCConsole must exist");
+        let bundle = ow_assets::swf_movie::convert_hud_bundle(&cooked, None)
+            .expect("convert_hud_bundle must succeed on local BL2 install");
+        let mut player = RuffleMoviePlayer::new_headless();
+        player.register_virtual_assets(bundle.virtual_assets).unwrap();
+        let handle = player
+            .load(&MovieDescriptor::new("UI_HUD/HUD.swf", bundle.hud_swf))
+            .unwrap();
+        let mut driver = Bl2HudDriver::new(handle);
+        driver.set_apply_3d_turn(false);
+        let mut state = Bl2HudState::default();
+        for _ in 0..HUD_PREWARM_FRAMES {
+            driver.tick(&mut player, &state, 1.0 / 30.0).unwrap();
+        }
+        assert!(driver.is_booted());
+
+        let line_65 = "This synthetic opening caption checks sixty five full characters!";
+        state.dialog_subtitle = Some(("SynthGuide".to_string(), line_65.to_string()));
+        assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+
+        let tw = match player.get_variable(handle, "__ow_sub_fg.textWidth").unwrap() {
+            AsValue::Number(v) => v,
+            other => panic!("expected Number textWidth, got {other:?}"),
+        };
+        let th = match player.get_variable(handle, "__ow_sub_fg.textHeight").unwrap() {
+            AsValue::Number(v) => v,
+            other => panic!("expected Number textHeight, got {other:?}"),
+        };
+        let x0 = 640.0 - tw * 0.5;
+        let x1 = 640.0 + tw * 0.5;
+        let y0 = SUBTITLE_BOX_TOP_Y;
+        let y1 = y0 + th;
+        assert!(
+            x0 >= 270.0 && x1 <= 1010.0,
+            "real $WillowBody size-22 65-char line ({x0}..{x1}, tw={tw}) must fit inside x 270..1010"
+        );
+        assert!(
+            th <= 34.0 && y0 >= 530.0 && y1 <= 570.0,
+            "real $WillowBody size-22 65-char line must render on 1 single line inside y 530..570 (th={th}, y={y0}..{y1})"
         );
     }
 }
