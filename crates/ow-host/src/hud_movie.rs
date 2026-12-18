@@ -4666,6 +4666,8 @@ impl Bl2HudDriver {
                                 let inner = format!("{module}.inner");
                                 self.set_bool(player, &format!("{inner}._visible"), true)?;
                                 self.goto_and_stop_label(player, Some(&inner), inner_label)?;
+                                self.set_bool(player, &format!("{inner}.text.wordWrap"), false)?;
+                                self.set_string(player, &format!("{inner}.text.autoSize"), "right")?;
                                 self.set_bool(player, &format!("{inner}.text.html"), true)?;
                                 self.set_string(
                                     player,
@@ -6074,13 +6076,48 @@ impl Bl2HudDriver {
                     self.goto_and_stop_label(player, Some(&module), "Off")?;
                 }
                 Some(&(inner_label, text)) => {
+                    let inner = format!("{module}.inner");
                     self.goto_and_stop_label(player, Some(&module), "NoMovement")?;
-                    self.goto_and_stop_label(player, Some(&format!("{module}.inner")), inner_label)?;
+                    self.goto_and_stop_label(player, Some(&inner), inner_label)?;
                     if let Some(txt) = text {
-                        self.set_text_field(player, &format!("{module}.inner.text"), txt)?;
+                        self.apply_mission_module_text(player, &inner, txt)?;
                     }
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Configures a right-aligned `p1.MissionNotifications.Module{k}.inner.text` field so
+    /// single-line mission titles and objectives never wrap mid-word, preserving the right anchor
+    /// and widening `textbkgd._width` to frame the measured text (lane L6-4; AI-assisted
+    /// (Antigravity / Gemini 4 Neon); **UNVERIFIED** host calibration mirroring `sync_mission_fanfare`).
+    fn apply_mission_module_text(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        inner: &str,
+        txt: &str,
+    ) -> Result<(), MovieError> {
+        let text_field = format!("{inner}.text");
+        self.set_bool(player, &format!("{text_field}.wordWrap"), false)?;
+        self.set_string(player, &format!("{text_field}.autoSize"), "right")?;
+        self.set_text_field(player, &text_field, txt)?;
+        let text_w = self.get_number(player, &format!("{text_field}.textWidth"))?;
+        if text_w.is_finite() && text_w > 0.0 {
+            let cur_w = self.get_number(player, &format!("{text_field}._width"))?;
+            if cur_w.is_finite() && cur_w > 0.0 && cur_w < text_w + 4.0 {
+                let target_w = text_w + 8.0;
+                let cur_x = self.get_number(player, &format!("{text_field}._x"))?;
+                if cur_x.is_finite() {
+                    self.set_number(
+                        player,
+                        &format!("{text_field}._x"),
+                        cur_x - (target_w - cur_w),
+                    )?;
+                }
+                self.set_number(player, &format!("{text_field}._width"), target_w)?;
+            }
+            self.set_number(player, &format!("{inner}.textbkgd._width"), text_w + 75.0)?;
         }
         Ok(())
     }
@@ -11187,6 +11224,314 @@ mod story_a1_hud_tests {
         let calls_settled = driver.avm_calls_total();
         assert!(driver.tick(&mut player, &state, 0.25).unwrap());
         assert_eq!(driver.avm_calls_total(), calls_settled);
+    }
+
+    #[test]
+    fn l6_4_mission_tracker_disables_wordwrap_widens_field_and_preserves_right_anchor() {
+        // Synthetic 1-frame SWF with an embedded synthetic `DefineFont3` (`SynthMono`, 100% invented
+        // fixed-advance ASCII glyph metrics) and real `createTextField` children inside
+        // `p1.MissionNotifications.Module1..6.inner` authored with narrow fixed width
+        // (`_x = 180, _width = 108`, right edge `288`), `wordWrap = true`, `multiline = true`,
+        // `autoSize = "none"` — verifying that `apply_mission_tracker` disables wrapping,
+        // keeps 30-char and 36-char synthetic objectives on one single line without mid-word split,
+        // preserves the right edge anchor, and widens `textbkgd._width` (AGENTS.md rule 9;
+        // lane L6-4, AI-assisted (Antigravity / Gemini 4 Neon)).
+        const OP_END: u8 = 0x00;
+        const OP_POP: u8 = 0x17;
+        const OP_GET_VAR: u8 = 0x1C;
+        const OP_RETURN: u8 = 0x3E;
+        const OP_NEW_OBJECT: u8 = 0x40;
+        const OP_INIT_OBJECT: u8 = 0x43;
+        const OP_GET_MEMBER: u8 = 0x4E;
+        const OP_SET_MEMBER: u8 = 0x4F;
+        const OP_CALL_METHOD: u8 = 0x52;
+        const OP_PUSH: u8 = 0x96;
+        const OP_DEFINE_FUNCTION: u8 = 0x9B;
+
+        fn push_str(out: &mut Vec<u8>, s: &str) {
+            out.push(OP_PUSH);
+            let len = (1 + s.len() + 1) as u16;
+            out.extend_from_slice(&len.to_le_bytes());
+            out.push(0);
+            out.extend_from_slice(s.as_bytes());
+            out.push(0);
+        }
+        fn push_i32(out: &mut Vec<u8>, n: i32) {
+            out.push(OP_PUSH);
+            out.extend_from_slice(&5u16.to_le_bytes());
+            out.push(7);
+            out.extend_from_slice(&n.to_le_bytes());
+        }
+        fn push_bool(out: &mut Vec<u8>, b: bool) {
+            out.push(OP_PUSH);
+            out.extend_from_slice(&2u16.to_le_bytes());
+            out.push(5);
+            out.push(u8::from(b));
+        }
+        fn emit_path_get(out: &mut Vec<u8>, path: &[&str]) {
+            push_str(out, path[0]);
+            out.push(OP_GET_VAR);
+            for seg in &path[1..] {
+                push_str(out, seg);
+                out.push(OP_GET_MEMBER);
+            }
+        }
+        fn emit_create_clip(out: &mut Vec<u8>, parent: &[&str], name: &str, depth: i32) {
+            push_i32(out, depth);
+            push_str(out, name);
+            push_i32(out, 2);
+            emit_path_get(out, parent);
+            push_str(out, "createEmptyMovieClip");
+            out.push(OP_CALL_METHOD);
+            out.push(OP_POP);
+        }
+        fn emit_attach_frame_recorder(out: &mut Vec<u8>, target: &[&str]) {
+            let mut body = Vec::new();
+            push_str(&mut body, "this");
+            body.push(OP_GET_VAR);
+            push_str(&mut body, "frame");
+            push_str(&mut body, "f");
+            body.push(OP_GET_VAR);
+            body.push(OP_SET_MEMBER);
+            body.push(OP_RETURN);
+
+            emit_path_get(out, target);
+            push_str(out, "gotoAndStop");
+            let mut hdr = Vec::new();
+            hdr.push(0);
+            hdr.extend_from_slice(&1u16.to_le_bytes());
+            hdr.extend_from_slice(b"f\0");
+            hdr.extend_from_slice(&(body.len() as u16).to_le_bytes());
+            out.push(OP_DEFINE_FUNCTION);
+            out.extend_from_slice(&(hdr.len() as u16).to_le_bytes());
+            out.extend_from_slice(&hdr);
+            out.extend_from_slice(&body);
+            out.push(OP_SET_MEMBER);
+        }
+
+        let mut a = Vec::new();
+        // _root.synthFmt = new TextFormat("SynthMono", 16)
+        emit_path_get(&mut a, &["_root"]);
+        push_str(&mut a, "synthFmt");
+        push_i32(&mut a, 16);
+        push_str(&mut a, "SynthMono");
+        push_i32(&mut a, 2);
+        push_str(&mut a, "TextFormat");
+        a.push(OP_NEW_OBJECT);
+        a.push(OP_SET_MEMBER);
+
+        emit_create_clip(&mut a, &["_root"], "p1", 1);
+        emit_create_clip(&mut a, &["_root", "p1"], "MissionNotifications", 1);
+
+        for k in 1..=TRACKER_MODULE_COUNT {
+            let m = format!("Module{k}");
+            emit_create_clip(&mut a, &["_root", "p1", "MissionNotifications"], &m, k as i32);
+            emit_attach_frame_recorder(&mut a, &["_root", "p1", "MissionNotifications", &m]);
+            emit_create_clip(&mut a, &["_root", "p1", "MissionNotifications", &m], "inner", 1);
+            emit_attach_frame_recorder(
+                &mut a,
+                &["_root", "p1", "MissionNotifications", &m, "inner"],
+            );
+
+            // Create a real narrow TextField `text` at x=180, w=108 (right edge=288) with
+            // `embedFonts = true`, `wordWrap = true`, `multiline = true`, `autoSize = "none"`.
+            push_i32(&mut a, 26);
+            push_i32(&mut a, 108);
+            push_i32(&mut a, 2);
+            push_i32(&mut a, 180);
+            push_i32(&mut a, 4);
+            push_str(&mut a, "text");
+            push_i32(&mut a, 6);
+            emit_path_get(&mut a, &["_root", "p1", "MissionNotifications", &m, "inner"]);
+            push_str(&mut a, "createTextField");
+            a.push(OP_CALL_METHOD);
+            a.push(OP_POP);
+
+            for (prop, val_bool) in [("embedFonts", true), ("wordWrap", true), ("multiline", true)] {
+                emit_path_get(&mut a, &["_root", "p1", "MissionNotifications", &m, "inner", "text"]);
+                push_str(&mut a, prop);
+                push_bool(&mut a, val_bool);
+                a.push(OP_SET_MEMBER);
+            }
+            emit_path_get(&mut a, &["_root", "p1", "MissionNotifications", &m, "inner", "text"]);
+            push_str(&mut a, "autoSize");
+            push_str(&mut a, "none");
+            a.push(OP_SET_MEMBER);
+
+            // text.setNewTextFormat(_root.synthFmt)
+            emit_path_get(&mut a, &["_root", "synthFmt"]);
+            push_i32(&mut a, 1);
+            emit_path_get(&mut a, &["_root", "p1", "MissionNotifications", &m, "inner", "text"]);
+            push_str(&mut a, "setNewTextFormat");
+            a.push(OP_CALL_METHOD);
+            a.push(OP_POP);
+
+            // Create `textbkgd` mock object with initial `_width = 120`.
+            emit_path_get(&mut a, &["_root", "p1", "MissionNotifications", &m, "inner"]);
+            push_str(&mut a, "textbkgd");
+            push_i32(&mut a, 0);
+            a.push(OP_INIT_OBJECT);
+            a.push(OP_SET_MEMBER);
+            emit_path_get(&mut a, &["_root", "p1", "MissionNotifications", &m, "inner", "textbkgd"]);
+            push_str(&mut a, "_width");
+            push_i32(&mut a, 120);
+            a.push(OP_SET_MEMBER);
+        }
+        a.push(OP_END);
+
+        let synth_glyphs: Vec<swf::Glyph> = (32u16..=126)
+            .map(|code| swf::Glyph {
+                shape_records: Vec::new(),
+                code,
+                advance: 12_000,
+                bounds: Some(Rectangle {
+                    x_min: Twips::ZERO,
+                    x_max: Twips::new(10_000),
+                    y_min: Twips::new(-14_000),
+                    y_max: Twips::new(2_000),
+                }),
+            })
+            .collect();
+        let synth_font = swf::Font {
+            version: 3,
+            id: 1,
+            name: swf::SwfStr::from_utf8_str("SynthMono"),
+            language: swf::Language::Latin,
+            layout: Some(swf::FontLayout {
+                ascent: 16_384,
+                descent: 4_096,
+                leading: 2_048,
+                kerning: Vec::new(),
+            }),
+            glyphs: synth_glyphs,
+            flags: swf::FontFlag::HAS_LAYOUT | swf::FontFlag::HAS_WIDE_CODES,
+        };
+
+        let header = Header {
+            compression: Compression::None,
+            version: 9,
+            stage_size: Rectangle {
+                x_min: Twips::ZERO,
+                x_max: Twips::from_pixels(1280.0),
+                y_min: Twips::ZERO,
+                y_max: Twips::from_pixels(720.0),
+            },
+            frame_rate: Fixed8::from_f32(30.0),
+            num_frames: 1,
+        };
+        let tags = vec![
+            Tag::FileAttributes(FileAttributes::empty()),
+            Tag::DefineFont2(Box::new(synth_font)),
+            Tag::ExportAssets(vec![swf::ExportedAsset {
+                id: 1,
+                name: swf::SwfStr::from_utf8_str("SynthMono"),
+            }]),
+            Tag::DoAction(&a),
+            Tag::ShowFrame,
+        ];
+        let mut swf_bytes = Vec::new();
+        swf::write_swf(&header, &tags, &mut swf_bytes).expect("synthetic mission tracker SWF");
+
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new("UI_HUD/HUD.swf", swf_bytes))
+            .unwrap();
+        let mut driver = Bl2HudDriver::new(handle);
+        driver.set_apply_3d_turn(false);
+
+        let read_num = |p: &mut RuffleMoviePlayer, path: &str| -> f64 {
+            match p.get_variable(handle, path).unwrap() {
+                AsValue::Number(n) => n,
+                other => panic!("expected Number at {path}, got {other:?}"),
+            }
+        };
+
+        // Sanity-check that the narrow 108px `wordWrap=true` TextField ACTUALLY wraps our 30-char
+        // synthetic objective onto multiple lines before `apply_mission_tracker` runs.
+        let obj_30 = "Activate relay breaker panel 7";
+        assert_eq!(obj_30.chars().count(), 30);
+        player
+            .set_variable(
+                handle,
+                "p1.MissionNotifications.Module2.inner.text.text",
+                AsValue::String(obj_30.to_string()),
+            )
+            .unwrap();
+        let wrapped_scroll = read_num(&mut player, "p1.MissionNotifications.Module2.inner.text.maxscroll");
+        assert!(
+            wrapped_scroll > 1.0,
+            "narrow 108px wordWrap=true field must wrap 30-char string before fix (maxscroll={wrapped_scroll})"
+        );
+
+        // Measure single-line height with a short synthetic baseline first.
+        let mut state = Bl2HudState::default();
+        state.mission_tracker = Some(MissionTrackerState::new(
+            "Relay Calibration",
+            vec![MissionTrackerLine::new("Ping", false, false)],
+        ));
+        assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+        let short_line_h = read_num(&mut player, "p1.MissionNotifications.Module2.inner.text.textHeight");
+        assert!(short_line_h > 8.0, "embedded SynthMono font must report non-zero line height, got {short_line_h}");
+
+        // Now apply a 30-char synthetic objective string and a 36-char synthetic objective string.
+        let obj_36 = "Calibrate northern relay beacon core";
+        assert_eq!(obj_36.chars().count(), 36);
+        state.mission_tracker = Some(MissionTrackerState::new(
+            "Synthetic Relay Mission",
+            vec![
+                MissionTrackerLine::new(obj_30, false, false),
+                MissionTrackerLine::new(obj_36, false, true),
+            ],
+        ));
+        assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+
+        for (module, expected_text) in [("Module2", obj_30), ("Module3", obj_36)] {
+            let text_base = format!("p1.MissionNotifications.{module}.inner.text");
+            let bkgd_w = format!("p1.MissionNotifications.{module}.inner.textbkgd._width");
+
+            assert_eq!(
+                player.get_variable(handle, &format!("{text_base}.wordWrap")).unwrap(),
+                AsValue::Bool(false),
+                "{module} must disable wordWrap"
+            );
+            assert_eq!(
+                player.get_variable(handle, &format!("{text_base}.autoSize")).unwrap(),
+                AsValue::String("right".to_string()),
+                "{module} must anchor autoSize to right"
+            );
+            assert_eq!(
+                player.get_variable(handle, &format!("{text_base}.text")).unwrap(),
+                AsValue::String(expected_text.to_string())
+            );
+            let maxscroll = read_num(&mut player, &format!("{text_base}.maxscroll"));
+            assert_eq!(
+                maxscroll, 1.0,
+                "{module} ({expected_text:?}) must stay single-line (maxscroll=1, got {maxscroll})"
+            );
+            let th = read_num(&mut player, &format!("{text_base}.textHeight"));
+            assert!(
+                (th - short_line_h).abs() <= 2.0,
+                "{module} ({expected_text:?}) wrapped onto extra lines: textHeight={th} vs 1-line={short_line_h}"
+            );
+            let tw = read_num(&mut player, &format!("{text_base}.textWidth"));
+            let w = read_num(&mut player, &format!("{text_base}._width"));
+            let x = read_num(&mut player, &format!("{text_base}._x"));
+            assert!(
+                tw > 108.0 && w >= tw,
+                "{module} must widen beyond narrow 108px box to hold full textWidth={tw}, got _width={w}"
+            );
+            assert!(
+                ((x + w) - 288.0).abs() <= 1.5,
+                "{module} must preserve right anchor x+w=288.0 (got x={x}, w={w}, right={})",
+                x + w
+            );
+            let bg = read_num(&mut player, &bkgd_w);
+            assert!(
+                (bg - (tw + 75.0)).abs() <= 1.0,
+                "{module} textbkgd._width must widen to textWidth + 75 (got {bg}, expected {})",
+                tw + 75.0
+            );
+        }
     }
 
     #[test]
