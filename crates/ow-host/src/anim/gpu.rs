@@ -62,8 +62,9 @@ const UV_VERTEX_BYTES: u64 = 16;
 const PARAMS_BYTES: u64 = 80;
 /// Bytes of the draw uniform: view-projection (64) + 13 vec4 rows (208) = 272 bytes.
 const GLOBALS_BYTES: u64 = 272;
-/// Default neutral cool sky rim colour `[r, g, b, blend_weight]` when neither explicit `set_rim_color`
-/// nor cooked `Lighting::rim_color` (`PostProcessSettings.RimShader_Color`) is active (`UNVERIFIED`).
+/// Default neutral cool sky rim colour `[r, g, b, blend_weight]` retained for public API compatibility.
+/// `RE-Shader-1` confirmed zero compiled BL2 `FGPUSkinVertexFactory` shaders bind `PostProcessSettings.RimShader_Color`,
+/// so the skinned fragment shader no longer reads `RimShader_Color`.
 pub const DEFAULT_SKINNED_RIM_COLOR: [f32; 4] = [0.55, 0.72, 0.96, 1.0];
 /// Minimum camera eye distance (uu) before skinned meshes receive world height fog so first-person
 /// viewmodels (arms and held weapons) stay crisp and fog-free while world actors and loot containers
@@ -76,16 +77,18 @@ pub const DEFAULT_SKINNED_INK_STRENGTH: f32 = 0.55;
 /// Lighter grazing-angle comic ink contour strength on `Master_Gun` weapons so thin curved parts keep crisp outlines
 /// without turning into solid black silhouettes (`UNVERIFIED` host stylized shading).
 pub const DEFAULT_WEAPON_INK_STRENGTH: f32 = 0.35;
-/// Default soft-satin Blinn-Phong specular intensity for character skin, gloves, and cloth (`UNVERIFIED`).
+/// Default soft-satin Phong (`R.L`) specular intensity for character skin, gloves, and cloth (`UNVERIFIED`).
 pub const DEFAULT_SKINNED_SPECULAR_INTENSITY: f32 = 0.14;
-/// Default Blinn-Phong specular power for character skin, gloves, and cloth (`UNVERIFIED`).
+/// Default Phong (`R.L`) specular power for character skin, gloves, and cloth (`UNVERIFIED`).
 pub const DEFAULT_SKINNED_SPECULAR_POWER: f32 = 18.0;
-/// Default sky-tinted Borderlands 2 comic silhouette rim strength for character/NPC meshes (`UNVERIFIED`).
-pub const DEFAULT_SKINNED_RIM_STRENGTH: f32 = 0.22;
-/// Default Blinn-Phong metallic specular intensity for `Master_Gun` weapons (`UNVERIFIED`).
+/// Default rim strength for character/NPC meshes (`0.0`: `RE-Shader-1` confirmed compiled BL2 `FGPUSkinVertexFactory`
+/// shaders bind no `RimShader_Color` Fresnel rim term).
+pub const DEFAULT_SKINNED_RIM_STRENGTH: f32 = 0.0;
+/// Default Phong (`R.L`) metallic specular intensity for `Master_Gun` weapons (`UNVERIFIED`).
 pub const DEFAULT_WEAPON_SPECULAR_INTENSITY: f32 = 0.48;
-/// Default sky-tinted Borderlands 2 comic silhouette rim strength for first-person weapons (`UNVERIFIED`).
-pub const DEFAULT_WEAPON_RIM_STRENGTH: f32 = 0.24;
+/// Default rim strength for first-person weapons (`0.0`: `RE-Shader-1` confirmed compiled BL2 `FGPUSkinVertexFactory`
+/// shaders bind no `RimShader_Color` Fresnel rim term).
+pub const DEFAULT_WEAPON_RIM_STRENGTH: f32 = 0.0;
 /// Maximum anisotropic filtering ratio for skinned mesh texture samplers (`UNVERIFIED` host choice;
 /// WebGPU/wgpu clamps this internally to the adapter's supported limit and requires `Linear` mag/min/mipmap filters).
 pub const SKINNED_SAMPLER_ANISOTROPY_CLAMP: u16 = 16;
@@ -158,9 +161,9 @@ struct Globals {
     fog2_color_max: vec4<f32>,
     // x = fog2_start (uu), y = fog2_density (1/uu), z = fog2_height (world Z uu), w = fog2_height_falloff (1/uu)
     fog2_params: vec4<f32>,
-    // x = fog2_is_slab (0/1), y = fog2_extinction_distance (uu), z/w = unused
+    // x = fog2_is_slab (0/1), y = fog2_extinction_distance (uu), z = is_story_actor (0/1), w = unused
     fog2_extra: vec4<f32>,
-    // xyz = cooked/neutral RimShader_Color linear RGB, w = blend weight (0..1)
+    // Reserved uniform slot (unused: RE-Shader-1 confirmed zero compiled BL2 shaders bind RimShader_Color).
     rim_color: vec4<f32>,
 };
 
@@ -729,23 +732,31 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         has_sun = true;
         sun = sun_rgb * max(dot(shaded_n, sun_u), 0.0);
     }
-    let sky = mix(globals.sky_lower.rgb, globals.sky_upper.rgb, shaded_n.z * 0.5 + 0.5);
+    // Exact compiled BL2 `FGPUSkinVertexFactory` quadratic SkyLight hemisphere (`RE-Shader-1`):
+    // horizon normals (N.z = 0) receive 0.25 * sky_upper + 0.25 * sky_lower instead of 0.50 linear mix,
+    // naturally halving twilight blue sky wash on upright characters.
+    let sky_up_t = 0.5 * shaded_n.z + 0.5;
+    let sky_down_t = 0.5 - 0.5 * shaded_n.z;
+    let w_up = sky_up_t * sky_up_t;
+    let w_down = sky_down_t * sky_down_t;
+    let sky = w_up * globals.sky_upper.rgb + w_down * globals.sky_lower.rgb;
     // Floor red/green relative to blue on heavily saturated twilight sky lights so skinned
     // characters and creatures keep natural colour balance instead of crushing to cobalt/violet
     // (fitted to real BL2 Claptrap body hue 218 deg / R:B ~0.45, G:B ~0.65; UNVERIFIED).
     let sky_b = max(sky.b, 1e-4);
     let sky_bal = vec3<f32>(max(sky.r, 0.42 * sky_b), max(sky.g, 0.62 * sky_b), sky.b);
     let light = (sky_bal + sun) * globals.params.x;
-    // Under strongly blue twilight (`twilight > 0`), `sky_bal` lifts ambient R/G luminance ~2.6x
-    // above raw twilight sky; rebalance twilight ambient energy for world story actors while keeping
-    // neutral daylight and shared viewmodels (`twilight == 0`) 100% invariant (UNVERIFIED).
+    // Under strongly blue twilight (`twilight > 0`), rebalance twilight ambient energy for world story
+    // actors after quadratic SkyLight weighting while keeping neutral daylight and shared viewmodels
+    // (`twilight == 0`) 100% invariant (UNVERIFIED).
     let eff_light = mix(
         light,
-        (sky_bal * vec3<f32>(0.35, 0.37, 0.70) + sun) * globals.params.x,
+        (sky_bal * vec3<f32>(0.68, 0.72, 1.00) + sun) * globals.params.x,
         twilight,
     );
 
-    // Crisp Blinn-Phong metallic specular + Fresnel, BL2 comic rim lighting, and bevel/silhouette ink contours (UNVERIFIED).
+    // Compiled BL2 `FGPUSkinVertexFactory` Phong specular (`R.L`) + bevel/silhouette ink contours (UNVERIFIED).
+    // `RimShader_Color` Fresnel rim lighting is removed on skinned actors (zero compiled BL2 shaders bind it).
     var spec_rgb = vec3<f32>(0.0, 0.0, 0.0);
     var rim_rgb = vec3<f32>(0.0, 0.0, 0.0);
     var ink_alpha = 0.0;
@@ -761,16 +772,12 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         let ao_spec = select(1.0, clamp(1.0 - low_mask * 0.65, 0.25, 1.0), use_masks);
 
         var sun_vis = 0.0;
-        var ndoth = 0.0;
+        var rdotl = 0.0;
         if (has_sun && material.flags.w <= 0.5) {
             let sun_ndotl = max(dot(shaded_n, sun_u), 0.0);
             sun_vis = smoothstep(0.0, 0.12, sun_ndotl);
-            let half_raw = sun_u + v_dir;
-            let half_len = length(half_raw);
-            if (half_len > 1e-5) {
-                let h_dir = half_raw / half_len;
-                ndoth = clamp(dot(shaded_n, h_dir), 0.0, 1.0);
-            }
+            let r_spec = reflect(-v_dir, shaded_n);
+            rdotl = max(dot(r_spec, sun_u), 0.0);
         }
 
         if (material.flags.w <= 0.5) {
@@ -798,8 +805,8 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 let refl_balance = select(0.90, 0.55, use_reflect);
                 let sun_spec = select(
                     0.0,
-                    pow(ndoth, spec_pow) * sun_vis * spec_intensity * refl_balance * mix(0.65, 1.20, fresnel) * ao_spec,
-                    ndoth > 0.0 && sun_vis > 0.0,
+                    pow(rdotl, spec_pow) * sun_vis * spec_intensity * refl_balance * mix(0.65, 1.20, fresnel) * ao_spec,
+                    rdotl > 0.0 && sun_vis > 0.0,
                 );
                 let sky_refl_up = smoothstep(-0.05, 0.85, r_world.z);
                 let sky_sheen_scale = select(0.16, 0.09, use_reflect) * sky_refl_up * fresnel * metal_w * ao_spec;
@@ -815,8 +822,8 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 let spec_tint = mix(vec3<f32>(1.0), clamp(base_rgb * 1.15 + vec3<f32>(0.12), vec3<f32>(0.2), vec3<f32>(1.5)), metallic * 0.75);
                 let sun_spec = select(
                     0.0,
-                    pow(ndoth, spec_pow) * sun_vis * spec_intensity * mix(0.55, 1.25, fresnel),
-                    ndoth > 0.0 && sun_vis > 0.0,
+                    pow(rdotl, spec_pow) * sun_vis * spec_intensity * mix(0.55, 1.25, fresnel),
+                    rdotl > 0.0 && sun_vis > 0.0,
                 );
                 let sky_refl_up = smoothstep(0.0, 0.90, r_world.z);
                 let sky_sheen = sky_refl_up * fresnel * metallic * 0.14;
@@ -825,17 +832,14 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                     * spec_tint;
             }
 
-            // Borderlands 2 sky-tinted comic rim lighting using cooked/neutral `rim_color`.
-            if (rim_strength > 0.0) {
+            // No `RimShader_Color` Fresnel rim on normal skinned actors, story actors, or weapons (`RE-Shader-1`).
+            // Explicit non-actor hologram materials (e.g. New-U Re-Rez hologram, `rim_strength > 0.80`) still
+            // receive sky/sun Fresnel without binding `RimShader_Color` (`UNVERIFIED`).
+            if (globals.fog2_extra.z <= 0.5 && rim_strength > 0.80) {
                 let rim_fresnel = pow(max(1.0 - ndotv_shaded, 0.0), 3.0);
                 let up_bias = clamp(shaded_n.z * 0.45 + 0.65, 0.25, 1.0);
                 let sun_bias = select(0.65, 0.55 + 0.45 * max(dot(shaded_n, sun_u), 0.0), has_sun);
-                var rim_base = globals.sky_upper.rgb * 0.85 + globals.sun.rgb * 0.30;
-                if (globals.rim_color.w > 0.0) {
-                    let rim_w = clamp(globals.rim_color.w, 0.0, 1.0);
-                    let rim_tint = globals.rim_color.rgb * (0.45 + 0.55 * up_bias);
-                    rim_base = mix(rim_base, rim_tint, rim_w);
-                }
+                let rim_base = globals.sky_upper.rgb * 0.85 + globals.sun.rgb * 0.30;
                 rim_rgb = rim_base * globals.params.x * (rim_fresnel * up_bias * sun_bias * rim_strength * ao_spec);
             }
         }
@@ -3133,32 +3137,40 @@ impl SkinnedMesh {
         self.foot_ground_z = ground_z.filter(|z| z.is_finite());
     }
 
-    /// Writes the draw's view-projection, lighting, colour, recovered camera eye, height fog, rim colour,
+    /// Writes the draw's view-projection, lighting, colour, recovered camera eye, height fog,
     /// and emissive scale, for [`SkinnedMesh::draw_in`] (call before the pass).
     pub fn set_view(&self, queue: &wgpu::Queue, view_proj: &Mat4, lighting: &Lighting) {
-        self.write_view(queue, view_proj, lighting, 0.0);
+        self.write_view(queue, view_proj, lighting, 0.0, false);
     }
 
-    /// Only story actors opt into twilight adaptation. Shared pipelines also draw loot and arms.
+    /// Only story actors opt into twilight adaptation and unconditional zero-rim suppression.
+    /// Shared pipelines also draw loot, arms, and Re-Rez holograms.
     pub(crate) fn set_story_actor_view(&self, queue: &wgpu::Queue, view_proj: &Mat4, lighting: &Lighting) {
         let blue = lighting.sun[2] + lighting.sky_upper[2];
         let red = lighting.sun[0] + lighting.sky_upper[0];
         // UNVERIFIED transition from neutral daylight to strongly blue illumination.
         let weight = ((0.60 - red / blue.max(1e-4)) / 0.45).clamp(0.0, 1.0);
-        self.write_view(queue, view_proj, lighting, if blue > 1e-4 { weight } else { 0.0 });
+        self.write_view(
+            queue,
+            view_proj,
+            lighting,
+            if blue > 1e-4 { weight } else { 0.0 },
+            true,
+        );
     }
 
-    fn write_view(&self, queue: &wgpu::Queue, view_proj: &Mat4, lighting: &Lighting, twilight: f32) {
+    fn write_view(
+        &self,
+        queue: &wgpu::Queue,
+        view_proj: &Mat4,
+        lighting: &Lighting,
+        twilight: f32,
+        is_story_actor: bool,
+    ) {
         let fog = self.height_fog.unwrap_or(lighting.fog).sanitized();
         let fog2 = fog.secondary.map(crate::render::FogLayerParams::sanitized);
-        let rim_color = self
-            .rim_color
-            .or_else(|| {
-                lighting
-                    .rim_color()
-                    .map(|rc| [rc[0], rc[1], rc[2], crate::render::DEFAULT_RIM_COLOR_BLEND])
-            })
-            .unwrap_or(DEFAULT_SKINNED_RIM_COLOR);
+        // Zeroed: `RE-Shader-1` confirmed zero compiled BL2 shaders bind `RimShader_Color`.
+        let rim_color = [0.0f32; 4];
         let (eye, has_eye) = match camera_eye_from_view_proj(view_proj) {
             Some(e) => (e, 1.0f32),
             None => ([0.0; 3], 0.0f32),
@@ -3216,7 +3228,7 @@ impl SkinnedMesh {
             fog2.map_or(0.0, |l| l.height_falloff),
             fog2.map_or(0.0, |l| if l.is_slab { 1.0 } else { 0.0 }),
             fog2.map_or(0.0, |l| l.extinction_distance),
-            0.0,
+            if is_story_actor { 1.0 } else { 0.0 },
             0.0,
             rim_color[0],
             rim_color[1],
@@ -4059,6 +4071,28 @@ pub(crate) mod sky_balance_tests {
 
     #[test]
     fn skinned_shader_applies_sky_bal_ambient_floor_and_preserves_neutral_daytime_sky() {
+        // Exact compiled BL2 `FGPUSkinVertexFactory` quadratic SkyLight hemisphere (`RE-Shader-1`).
+        assert!(
+            SHADER.contains("let sky_up_t = 0.5 * shaded_n.z + 0.5;")
+                && SHADER.contains("let sky_down_t = 0.5 - 0.5 * shaded_n.z;")
+                && SHADER.contains("let w_up = sky_up_t * sky_up_t;")
+                && SHADER.contains("let w_down = sky_down_t * sky_down_t;")
+                && SHADER.contains("let sky = w_up * globals.sky_upper.rgb + w_down * globals.sky_lower.rgb;"),
+            "skinned fragment shader must evaluate exact compiled quadratic SkyLight hemisphere"
+        );
+        // Exact compiled Phong specular (`R.L`) and zero `RimShader_Color` binding (`RE-Shader-1`).
+        assert!(
+            SHADER.contains("let r_spec = reflect(-v_dir, shaded_n);")
+                && SHADER.contains("rdotl = max(dot(r_spec, sun_u), 0.0);")
+                && SHADER.contains("pow(rdotl, spec_pow)"),
+            "skinned fragment shader must use Phong R.L specular"
+        );
+        assert!(
+            !SHADER.contains("globals.rim_color"),
+            "skinned fragment shader must never read host-invented RimShader_Color"
+        );
+        assert_eq!(DEFAULT_SKINNED_RIM_STRENGTH, 0.0);
+        assert_eq!(DEFAULT_WEAPON_RIM_STRENGTH, 0.0);
         assert!(
             SHADER.contains("let sky_b = max(sky.b, 1e-4);"),
             "skinned fragment shader must clamp sky_b"
@@ -4100,8 +4134,18 @@ pub(crate) mod sky_balance_tests {
             .with_ink_strength(0.0)
             .with_rim_strength(0.0)
             .with_specular_intensity(0.0);
-        let mut gpu = SkinnedMesh::new_with_specs(&device, &queue, format, &mesh, None, &[spec])
+        let mut gpu = SkinnedMesh::new_with_specs(&device, &queue, format, &mesh, None, &[spec.clone()])
             .expect("SkinnedMesh builds cleanly");
+        // Upward-facing normal (N.z = +1) receives w_up = 1.0 vs horizon normal (N.z = 0) w_up = 0.25.
+        let mut gpu_up = SkinnedMesh::new_with_specs(
+            &device,
+            &queue,
+            format,
+            &mesh,
+            Some(&[[0.0, 0.0, 1.0]; 4]),
+            &[spec],
+        )
+        .expect("SkinnedMesh with upward normals builds cleanly");
 
         let place = Placement::new([50.0, 0.0, 0.0], Rotator::default(), 1.0, [1.0; 3])
             .affine()
@@ -4143,6 +4187,7 @@ pub(crate) mod sky_balance_tests {
         };
 
         // 1. Heavily saturated twilight ambient (zero sun, R/B ~= 0.008, G/B ~= 0.123).
+        // Quadratic SkyLight at N.z = 0 gives w_up = 0.25, w_down = 0.25 (0.5x linear mix).
         let mut twilight_lighting = Lighting::viewer();
         twilight_lighting.sun = [0.0, 0.0, 0.0];
         twilight_lighting.sky_upper = [0.005, 0.08, 0.65];
@@ -4153,8 +4198,8 @@ pub(crate) mod sky_balance_tests {
         let r_over_b = tw_lin[0] / tw_lin[2].max(1e-6);
         let g_over_b = tw_lin[1] / tw_lin[2].max(1e-6);
         assert!(
-            tw_px[0] > 100 && tw_px[1] > 125 && tw_px[2] > 150,
-            "twilight ambient must lift R/G out of cobalt crush, got sRGB {tw_px:?}"
+            tw_px[0] > 80 && tw_px[1] > 100 && tw_px[2] > 125,
+            "quadratic twilight ambient must lift R/G out of cobalt crush, got sRGB {tw_px:?}"
         );
         assert!(
             (r_over_b - 0.42).abs() < 0.03,
@@ -4165,18 +4210,64 @@ pub(crate) mod sky_balance_tests {
             "linear G/B ratio must match 0.62 sky_bal floor, got {g_over_b:?} (sRGB {tw_px:?})"
         );
 
-        // 2. Neutral daytime ambient (zero sun, R == G == B): must stay completely neutral grey.
+        // 2. Neutral daytime ambient (zero sun, R == G == B): must stay completely neutral grey,
+        // and horizon (N.z = 0, w_up + w_down = 0.5) must be half linear energy of zenith (N.z = +1, w_up = 1.0).
         let mut neutral_lighting = Lighting::viewer();
         neutral_lighting.sun = [0.0, 0.0, 0.0];
         neutral_lighting.sky_upper = [0.50, 0.50, 0.50];
         neutral_lighting.sky_lower = [0.50, 0.50, 0.50];
         neutral_lighting.exposure = 1.0;
         let day_px = render_center(&mut gpu, &neutral_lighting);
+        let up_px = render_center(&mut gpu_up, &neutral_lighting);
+        let day_lin = srgb_u8_to_linear(day_px[0]);
+        let up_lin = srgb_u8_to_linear(up_px[0]);
         assert!(
-            day_px[0] > 150
+            day_px[0] > 110
                 && day_px[0].abs_diff(day_px[1]) <= 1
                 && day_px[1].abs_diff(day_px[2]) <= 1,
             "neutral daytime sky must remain unbiased grey, got sRGB {day_px:?}"
+        );
+        assert!(
+            (day_lin / up_lin.max(1e-6) - 0.50).abs() < 0.03,
+            "quadratic SkyLight must halve horizon (N.z=0) vs zenith (N.z=+1): horizon={day_px:?} ({day_lin}) zenith={up_px:?} ({up_lin})"
+        );
+
+        // 3. Story actors under twilight receive zero rim halo even when material rim_strength > 0.
+        let mut story_rim = Lighting::viewer();
+        story_rim.sun_direction = [-1.0, 0.0, 0.0];
+        story_rim.sun = [0.2, 0.7, 2.2];
+        story_rim.sky_upper = [0.01, 0.17, 0.85];
+        story_rim.sky_lower = [0.02, 0.05, 0.16];
+        story_rim.exposure = 1.0 / 3.05;
+        let story_rim = story_rim.with_rim_color(Some([0.46, 0.58, 0.82]));
+        let make_story = |rim_strength: f32| -> [u8; 3] {
+            let s = SkinnedMaterialSpec::flat([0.15, 0.15, 0.18])
+                .with_ink_strength(0.0)
+                .with_specular_intensity(0.0)
+                .with_rim_strength(rim_strength);
+            let m = SkinnedMesh::new_with_specs(
+                &device,
+                &queue,
+                crate::render::SCENE_HDR_FORMAT,
+                &mesh,
+                Some(&[[-0.3, 0.954, 0.0]; 4]),
+                &[s],
+            )
+            .unwrap();
+            let mut enc = device.create_command_encoder(&Default::default());
+            m.skin(&queue, &mut enc, &[Mat4::IDENTITY], &place).unwrap();
+            queue.submit([enc.finish()]);
+            m.set_story_actor_view(&queue, &vp, &story_rim);
+            let frame = resolved_frame(&device, &queue, &vp, 0.8, wgpu::Color::BLACK, 0.0, |pass| {
+                m.draw_in(pass);
+            });
+            let i = (32 * 64 + 32) * 4;
+            [frame[i], frame[i + 1], frame[i + 2]]
+        };
+        assert_eq!(
+            make_story(0.95),
+            make_story(0.0),
+            "story actors must receive zero RimShader_Color Fresnel halo under twilight"
         );
 
         let recorded = errors.lock().unwrap();
@@ -4280,7 +4371,9 @@ pub(crate) mod sky_balance_tests {
         neutral.sun = [0.0, 0.0, 0.0];
         neutral.sky_upper = [1.0, 1.0, 1.0];
         neutral.sky_lower = [1.0, 1.0, 1.0];
-        neutral.exposure = 1.0;
+        // `paint_quad()` faces the horizon (N.z = 0), where quadratic SkyLight has w_up + w_down = 0.50;
+        // exposure = 2.0 delivers unit irradiance (1.0) so this test isolates Master_Creature mask decode.
+        neutral.exposure = 2.0;
 
         // Build a horizontally split 8x4 p_Masks texture:
         // left half (x 0..4) = light/dark mask, right half (x 4..8) = RGB zone mask.
