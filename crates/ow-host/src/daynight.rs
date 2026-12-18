@@ -20,9 +20,9 @@
 //!   early-morning window (~0.36 of cycle duration under linear curve evaluation, matching live
 //!   cool-blue sun, deep-blue sky, and `Fog` brightness/start distance) was confirmed in the
 //!   2026-12-15 `Borderlands2.exe` `bl-sdk` session.
-//! - Piecewise-linear evaluation (versus UE3 `CIM_CurveAutoClamped` cubic Hermite tangents),
-//!   live runtime progression rate, and initial cycle times on maps other than `Glacial_P`
-//!   remain **UNVERIFIED** in the running game.
+//! - Cubic Hermite evaluation (`ArriveTangent` / `LeaveTangent` / `InterpMode`, matching
+//!   `crates/ow-host/src/world/matinee/track.rs`), live runtime progression rate, and initial
+//!   cycle times on maps other than `Glacial_P` remain **UNVERIFIED** in the running game.
 
 use ow_defs::DefStore;
 use ow_object::heap::ObjectSpace;
@@ -68,11 +68,65 @@ impl ArrayTyper for DayNightArrayTyper {
     }
 }
 
+/// Number of uniform cubic Hermite subdivisions baked per curved segment when lowering cooked
+/// `InterpCurveFloat` / `InterpCurveVector` tangents into [`FloatCurve`] / [`ColorCurve`]
+/// (`<= 0.00012 * |f''|` error while keeping zero-allocation `sample()` and struct-literal
+/// backwards compatibility; **UNVERIFIED**).
+const HERMITE_BAKE_SUBDIVISIONS: usize = 32;
+
+/// UE3 `EInterpCurveMode` interpolation mode for a Matinee Day/Night keyframe segment
+/// (matching `crates/ow-host/src/world/matinee/track.rs::Mode`; **UNVERIFIED**).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DayNightInterpMode {
+    /// `CIM_Linear` (ordinal 0): piecewise-linear interpolation between adjacent keys.
+    #[default]
+    Linear,
+    /// `CIM_Constant` (ordinal 2): step-hold `a.value` across `[a.time, b.time)`.
+    Constant,
+    /// `CIM_CurveAuto` / `CIM_CurveUser` / `CIM_CurveBreak` / `CIM_CurveAutoClamped`:
+    /// cubic Hermite interpolation using `a.leave_tangent` and `b.arrive_tangent` scaled by `dt`
+    /// (falling back cleanly to linear when both tangents are zero).
+    Curve,
+}
+
+impl DayNightInterpMode {
+    fn from_name(name: &str) -> Option<Self> {
+        match prop_leaf(name) {
+            "CIM_Linear" => Some(Self::Linear),
+            "CIM_Constant" => Some(Self::Constant),
+            "CIM_CurveAuto" | "CIM_CurveUser" | "CIM_CurveBreak" | "CIM_CurveAutoClamped" => {
+                Some(Self::Curve)
+            }
+            _ => None,
+        }
+    }
+
+    fn from_byte(ord: u8) -> Option<Self> {
+        match ord {
+            0 => Some(Self::Linear),
+            2 => Some(Self::Constant),
+            1 | 3 | 4 | 5 => Some(Self::Curve),
+            _ => None,
+        }
+    }
+}
+
 /// One scalar keyframe of a cooked `InterpCurveFloat` (`InVal`, `OutVal`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FloatKeyframe {
     pub time: f32,
     pub value: f32,
+}
+
+/// Full cooked UE3 `InterpCurvePointFloat` keyframe carrying `ArriveTangent`, `LeaveTangent`,
+/// and `InterpMode` for cubic Hermite / step-constant evaluation (**UNVERIFIED**).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FloatHermiteKeyframe {
+    pub time: f32,
+    pub value: f32,
+    pub arrive_tangent: f32,
+    pub leave_tangent: f32,
+    pub mode: DayNightInterpMode,
 }
 
 /// One linear-RGB color keyframe of a cooked `InterpCurveVector` (`InVal`, `OutVal.[X, Y, Z]`).
@@ -82,6 +136,173 @@ pub struct ColorKeyframe {
     pub rgb: [f32; 3],
 }
 
+/// Full cooked UE3 `InterpCurvePointVector` keyframe carrying `ArriveTangent`, `LeaveTangent`,
+/// and `InterpMode` for cubic Hermite / step-constant evaluation (**UNVERIFIED**).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ColorHermiteKeyframe {
+    pub time: f32,
+    pub rgb: [f32; 3],
+    pub arrive_tangent: [f32; 3],
+    pub leave_tangent: [f32; 3],
+    pub mode: DayNightInterpMode,
+}
+
+/// Evaluates one scalar segment `[a, b]` at normalized `s` (`0.0..=1.0`) using UE3 cubic Hermite
+/// basis functions (matching `crates/ow-host/src/world/matinee/track.rs`), holding `a_val` for
+/// `Constant` and falling back cleanly to linear for `Linear` or zero tangents (**UNVERIFIED**).
+fn eval_hermite_segment_scalar(
+    a_val: f32,
+    b_val: f32,
+    a_leave: f32,
+    b_arrive: f32,
+    dt: f32,
+    s: f32,
+    mode: DayNightInterpMode,
+) -> f32 {
+    match mode {
+        DayNightInterpMode::Constant => a_val,
+        DayNightInterpMode::Linear => a_val + (b_val - a_val) * s,
+        DayNightInterpMode::Curve => {
+            if !a_leave.is_finite() || !b_arrive.is_finite() || (a_leave == 0.0 && b_arrive == 0.0) {
+                a_val + (b_val - a_val) * s
+            } else {
+                let s2 = s * s;
+                let s3 = s2 * s;
+                let h00 = 2.0 * s3 - 3.0 * s2 + 1.0;
+                let h10 = s3 - 2.0 * s2 + s;
+                let h01 = -2.0 * s3 + 3.0 * s2;
+                let h11 = s3 - s2;
+                h00 * a_val + h10 * (dt * a_leave) + h11 * (dt * b_arrive) + h01 * b_val
+            }
+        }
+    }
+}
+
+/// Evaluates an arbitrary (possibly unsorted) slice of [`FloatHermiteKeyframe`]s at `t` using
+/// UE3 cubic Hermite tangents (`ArriveTangent` / `LeaveTangent`), `CIM_Constant` step holds,
+/// and clean linear fallback when tangents are zero or `CIM_Linear` (**UNVERIFIED**).
+pub fn eval_float_hermite(keys: &[FloatHermiteKeyframe], t: f32) -> Option<f32> {
+    if !t.is_finite() {
+        return None;
+    }
+    let mut first: Option<(usize, FloatHermiteKeyframe)> = None;
+    let mut last: Option<(usize, FloatHermiteKeyframe)> = None;
+    let mut prev: Option<(usize, FloatHermiteKeyframe)> = None;
+    let mut next: Option<(usize, FloatHermiteKeyframe)> = None;
+
+    for (idx, &kf) in keys.iter().enumerate() {
+        if !kf.time.is_finite() || !kf.value.is_finite() {
+            continue;
+        }
+        if first.is_none_or(|(_, f)| kf.time < f.time) {
+            first = Some((idx, kf));
+        }
+        if last.is_none_or(|(_, l)| kf.time >= l.time) {
+            last = Some((idx, kf));
+        }
+        if kf.time <= t && prev.is_none_or(|(pi, p)| kf.time > p.time || (kf.time == p.time && idx > pi)) {
+            prev = Some((idx, kf));
+        }
+        if kf.time >= t && next.is_none_or(|(ni, n)| kf.time < n.time || (kf.time == n.time && idx < ni)) {
+            next = Some((idx, kf));
+        }
+    }
+
+    let (_, f) = first?;
+    let (_, l) = last?;
+    if t <= f.time {
+        return Some(f.value);
+    }
+    if t >= l.time {
+        return Some(l.value);
+    }
+    let (_, a) = prev?;
+    let (_, b) = next?;
+    if a.time == t || b.time <= a.time {
+        return Some(a.value);
+    }
+    let dt = b.time - a.time;
+    if !dt.is_finite() || dt <= 0.0 {
+        return Some(a.value);
+    }
+    let s = ((t - a.time) / dt).clamp(0.0, 1.0);
+    let out = eval_hermite_segment_scalar(
+        a.value,
+        b.value,
+        a.leave_tangent,
+        b.arrive_tangent,
+        dt,
+        s,
+        a.mode,
+    );
+    out.is_finite().then_some(out)
+}
+
+/// Evaluates an arbitrary (possibly unsorted) slice of [`ColorHermiteKeyframe`]s at `t` using
+/// UE3 cubic Hermite tangents (`ArriveTangent` / `LeaveTangent`), `CIM_Constant` step holds,
+/// and clean linear fallback when tangents are zero or `CIM_Linear`, clamping negative RGB
+/// channels to `0.0` (**UNVERIFIED**).
+pub fn eval_color_hermite(keys: &[ColorHermiteKeyframe], t: f32) -> Option<[f32; 3]> {
+    if !t.is_finite() {
+        return None;
+    }
+    let mut first: Option<(usize, ColorHermiteKeyframe)> = None;
+    let mut last: Option<(usize, ColorHermiteKeyframe)> = None;
+    let mut prev: Option<(usize, ColorHermiteKeyframe)> = None;
+    let mut next: Option<(usize, ColorHermiteKeyframe)> = None;
+
+    for (idx, &kf) in keys.iter().enumerate() {
+        if !kf.time.is_finite() || !kf.rgb.iter().all(|c| c.is_finite()) {
+            continue;
+        }
+        if first.is_none_or(|(_, f)| kf.time < f.time) {
+            first = Some((idx, kf));
+        }
+        if last.is_none_or(|(_, l)| kf.time >= l.time) {
+            last = Some((idx, kf));
+        }
+        if kf.time <= t && prev.is_none_or(|(pi, p)| kf.time > p.time || (kf.time == p.time && idx > pi)) {
+            prev = Some((idx, kf));
+        }
+        if kf.time >= t && next.is_none_or(|(ni, n)| kf.time < n.time || (kf.time == n.time && idx < ni)) {
+            next = Some((idx, kf));
+        }
+    }
+
+    let (_, f) = first?;
+    let (_, l) = last?;
+    let clamp_nonneg = |rgb: [f32; 3]| [rgb[0].max(0.0), rgb[1].max(0.0), rgb[2].max(0.0)];
+    if t <= f.time {
+        return Some(clamp_nonneg(f.rgb));
+    }
+    if t >= l.time {
+        return Some(clamp_nonneg(l.rgb));
+    }
+    let (_, a) = prev?;
+    let (_, b) = next?;
+    if a.time == t || b.time <= a.time {
+        return Some(clamp_nonneg(a.rgb));
+    }
+    let dt = b.time - a.time;
+    if !dt.is_finite() || dt <= 0.0 {
+        return Some(clamp_nonneg(a.rgb));
+    }
+    let s = ((t - a.time) / dt).clamp(0.0, 1.0);
+    let out = std::array::from_fn(|j| {
+        eval_hermite_segment_scalar(
+            a.rgb[j],
+            b.rgb[j],
+            a.leave_tangent[j],
+            b.arrive_tangent[j],
+            dt,
+            s,
+            a.mode,
+        )
+        .max(0.0)
+    });
+    out.iter().all(|c| c.is_finite()).then_some(out)
+}
+
 /// A scalar Matinee curve (`InterpCurveFloat`) with finite-guarded, allocation-free sorted sampling.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct FloatCurve {
@@ -89,7 +310,73 @@ pub struct FloatCurve {
 }
 
 impl FloatCurve {
-    /// Evaluates the curve at `t` using finite-guarded sorted piecewise-linear interpolation.
+    /// Builds a [`FloatCurve`] from UE3 Hermite keyframes (`ArriveTangent` / `LeaveTangent` /
+    /// `InterpMode`), baking non-linear cubic Hermite segments and `CIM_Constant` step holds
+    /// cleanly into `points` while leaving `CIM_Linear` and zero-tangent segments untouched
+    /// (**UNVERIFIED**).
+    pub fn from_hermite_keys(keys: &[FloatHermiteKeyframe]) -> FloatCurve {
+        let mut valid: Vec<FloatHermiteKeyframe> = keys
+            .iter()
+            .copied()
+            .filter(|k| k.time.is_finite() && k.value.is_finite())
+            .collect();
+        if valid.is_empty() {
+            return FloatCurve::default();
+        }
+        valid.sort_by(|a, b| a.time.total_cmp(&b.time));
+        let mut points = Vec::with_capacity(valid.len());
+        for i in 0..valid.len() {
+            let a = valid[i];
+            points.push(FloatKeyframe {
+                time: a.time,
+                value: a.value,
+            });
+            if let Some(&b) = valid.get(i + 1) {
+                let dt = b.time - a.time;
+                if !dt.is_finite() || dt <= 0.0 {
+                    continue;
+                }
+                match a.mode {
+                    DayNightInterpMode::Constant => {
+                        let hold_t = b.time.next_down();
+                        if hold_t.is_finite() && hold_t > a.time {
+                            points.push(FloatKeyframe {
+                                time: hold_t,
+                                value: a.value,
+                            });
+                        }
+                    }
+                    DayNightInterpMode::Curve
+                        if a.leave_tangent.is_finite()
+                            && b.arrive_tangent.is_finite()
+                            && (a.leave_tangent != 0.0 || b.arrive_tangent != 0.0) =>
+                    {
+                        for step in 1..HERMITE_BAKE_SUBDIVISIONS {
+                            let s = step as f32 / HERMITE_BAKE_SUBDIVISIONS as f32;
+                            let t = a.time + dt * s;
+                            let v = eval_hermite_segment_scalar(
+                                a.value,
+                                b.value,
+                                a.leave_tangent,
+                                b.arrive_tangent,
+                                dt,
+                                s,
+                                DayNightInterpMode::Curve,
+                            );
+                            if t.is_finite() && v.is_finite() {
+                                points.push(FloatKeyframe { time: t, value: v });
+                            }
+                        }
+                    }
+                    DayNightInterpMode::Linear | DayNightInterpMode::Curve => {}
+                }
+            }
+        }
+        FloatCurve { points }
+    }
+
+    /// Evaluates the curve at `t` using finite-guarded sorted interpolation (preserving baked
+    /// cubic Hermite tangents and `CIM_Constant` steps decoded by [`DayNightCycle::extract`]).
     ///
     /// Returns `None` if `t` is non-finite or no finite keyframes exist. Handles unsorted inputs
     /// without heap allocation, clamping outside `[min_time, max_time]`.
@@ -158,7 +445,82 @@ pub struct ColorCurve {
 }
 
 impl ColorCurve {
-    /// Evaluates the curve at `t` using finite-guarded sorted piecewise-linear interpolation.
+    /// Builds a [`ColorCurve`] from UE3 Hermite keyframes (`ArriveTangent` / `LeaveTangent` /
+    /// `InterpMode`), baking non-linear cubic Hermite segments and `CIM_Constant` step holds
+    /// cleanly into `points` while leaving `CIM_Linear` and zero-tangent segments untouched
+    /// (**UNVERIFIED**).
+    pub fn from_hermite_keys(keys: &[ColorHermiteKeyframe]) -> ColorCurve {
+        let mut valid: Vec<ColorHermiteKeyframe> = keys
+            .iter()
+            .copied()
+            .filter(|k| k.time.is_finite() && k.rgb.iter().all(|c| c.is_finite()))
+            .collect();
+        if valid.is_empty() {
+            return ColorCurve::default();
+        }
+        valid.sort_by(|a, b| a.time.total_cmp(&b.time));
+        let clamp_nonneg = |rgb: [f32; 3]| [rgb[0].max(0.0), rgb[1].max(0.0), rgb[2].max(0.0)];
+        let mut points = Vec::with_capacity(valid.len());
+        for i in 0..valid.len() {
+            let a = valid[i];
+            let a_rgb = clamp_nonneg(a.rgb);
+            points.push(ColorKeyframe {
+                time: a.time,
+                rgb: a_rgb,
+            });
+            if let Some(&b) = valid.get(i + 1) {
+                let dt = b.time - a.time;
+                if !dt.is_finite() || dt <= 0.0 {
+                    continue;
+                }
+                match a.mode {
+                    DayNightInterpMode::Constant => {
+                        let hold_t = b.time.next_down();
+                        if hold_t.is_finite() && hold_t > a.time {
+                            points.push(ColorKeyframe {
+                                time: hold_t,
+                                rgb: a_rgb,
+                            });
+                        }
+                    }
+                    DayNightInterpMode::Curve => {
+                        let has_tangent = (0..3).any(|j| {
+                            a.leave_tangent[j].is_finite()
+                                && b.arrive_tangent[j].is_finite()
+                                && (a.leave_tangent[j] != 0.0 || b.arrive_tangent[j] != 0.0)
+                        });
+                        if has_tangent {
+                            let b_rgb = clamp_nonneg(b.rgb);
+                            for step in 1..HERMITE_BAKE_SUBDIVISIONS {
+                                let s = step as f32 / HERMITE_BAKE_SUBDIVISIONS as f32;
+                                let t = a.time + dt * s;
+                                let rgb = std::array::from_fn(|j| {
+                                    eval_hermite_segment_scalar(
+                                        a_rgb[j],
+                                        b_rgb[j],
+                                        a.leave_tangent[j],
+                                        b.arrive_tangent[j],
+                                        dt,
+                                        s,
+                                        DayNightInterpMode::Curve,
+                                    )
+                                    .max(0.0)
+                                });
+                                if t.is_finite() && rgb.iter().all(|c| c.is_finite()) {
+                                    points.push(ColorKeyframe { time: t, rgb });
+                                }
+                            }
+                        }
+                    }
+                    DayNightInterpMode::Linear => {}
+                }
+            }
+        }
+        ColorCurve { points }
+    }
+
+    /// Evaluates the curve at `t` using finite-guarded sorted interpolation (preserving baked
+    /// cubic Hermite tangents and `CIM_Constant` steps decoded by [`DayNightCycle::extract`]).
     ///
     /// Returns `None` if `t` is non-finite or no finite keyframes exist. Handles unsorted inputs
     /// without heap allocation, clamping outside `[min_time, max_time]` and clamping negative
@@ -849,6 +1211,16 @@ fn find_name_or_str<'a>(entries: &'a [PropEntry], name: &str) -> Option<&'a str>
     })
 }
 
+fn parse_interp_mode(value: &PropValue) -> Option<DayNightInterpMode> {
+    match value {
+        PropValue::Enum(s) | PropValue::Name(s) | PropValue::Str(s) => {
+            DayNightInterpMode::from_name(s)
+        }
+        PropValue::Byte(b) => DayNightInterpMode::from_byte(*b),
+        _ => None,
+    }
+}
+
 fn decode_float_curve(entries: &[PropEntry], prop_name: &str) -> Option<FloatCurve> {
     let fields = entries.iter().find_map(|e| match (e.name.as_str(), &e.value) {
         (n, PropValue::Struct { fields, .. }) if n == prop_name => Some(fields.as_slice()),
@@ -859,13 +1231,16 @@ fn decode_float_curve(entries: &[PropEntry], prop_name: &str) -> Option<FloatCur
         _ => None,
     })?;
 
-    let mut points = Vec::with_capacity(raw_points.len());
+    let mut keys = Vec::with_capacity(raw_points.len());
     for item in raw_points {
         let PropValue::Struct { fields: pfields, .. } = item else {
             continue;
         };
         let mut time = 0.0f32;
         let mut value = 0.0f32;
+        let mut arrive_tangent = 0.0f32;
+        let mut leave_tangent = 0.0f32;
+        let mut mode = DayNightInterpMode::Linear;
         let mut valid = true;
         for f in pfields {
             match (f.name.as_str(), &f.value) {
@@ -883,18 +1258,35 @@ fn decode_float_curve(entries: &[PropEntry], prop_name: &str) -> Option<FloatCur
                         valid = false;
                     }
                 }
+                ("ArriveTangent", PropValue::Float(v)) if v.is_finite() => {
+                    arrive_tangent = *v;
+                }
+                ("LeaveTangent", PropValue::Float(v)) if v.is_finite() => {
+                    leave_tangent = *v;
+                }
+                ("InterpMode", val) => {
+                    if let Some(m) = parse_interp_mode(val) {
+                        mode = m;
+                    }
+                }
                 _ => {}
             }
         }
         if valid {
-            points.push(FloatKeyframe { time, value });
+            keys.push(FloatHermiteKeyframe {
+                time,
+                value,
+                arrive_tangent,
+                leave_tangent,
+                mode,
+            });
         }
     }
-    if points.is_empty() {
+    if keys.is_empty() {
         return None;
     }
-    points.sort_by(|a, b| a.time.total_cmp(&b.time));
-    Some(FloatCurve { points })
+    let curve = FloatCurve::from_hermite_keys(&keys);
+    (!curve.points.is_empty()).then_some(curve)
 }
 
 fn decode_color_curve(entries: &[PropEntry], prop_name: &str) -> Option<ColorCurve> {
@@ -907,13 +1299,16 @@ fn decode_color_curve(entries: &[PropEntry], prop_name: &str) -> Option<ColorCur
         _ => None,
     })?;
 
-    let mut points = Vec::with_capacity(raw_points.len());
+    let mut keys = Vec::with_capacity(raw_points.len());
     for item in raw_points {
         let PropValue::Struct { fields: pfields, .. } = item else {
             continue;
         };
         let mut time = 0.0f32;
         let mut rgb = [0.0f32; 3];
+        let mut arrive_tangent = [0.0f32; 3];
+        let mut leave_tangent = [0.0f32; 3];
+        let mut mode = DayNightInterpMode::Linear;
         let mut valid = true;
         for f in pfields {
             match (f.name.as_str(), &f.value) {
@@ -931,18 +1326,39 @@ fn decode_color_curve(entries: &[PropEntry], prop_name: &str) -> Option<ColorCur
                         valid = false;
                     }
                 }
+                ("ArriveTangent", PropValue::Struct { fields: vfields, .. }) => {
+                    if let Some(vec3) = extract_vec3(vfields) {
+                        arrive_tangent = vec3;
+                    }
+                }
+                ("LeaveTangent", PropValue::Struct { fields: vfields, .. }) => {
+                    if let Some(vec3) = extract_vec3(vfields) {
+                        leave_tangent = vec3;
+                    }
+                }
+                ("InterpMode", val) => {
+                    if let Some(m) = parse_interp_mode(val) {
+                        mode = m;
+                    }
+                }
                 _ => {}
             }
         }
         if valid {
-            points.push(ColorKeyframe { time, rgb });
+            keys.push(ColorHermiteKeyframe {
+                time,
+                rgb,
+                arrive_tangent,
+                leave_tangent,
+                mode,
+            });
         }
     }
-    if points.is_empty() {
+    if keys.is_empty() {
         return None;
     }
-    points.sort_by(|a, b| a.time.total_cmp(&b.time));
-    Some(ColorCurve { points })
+    let curve = ColorCurve::from_hermite_keys(&keys);
+    (!curve.points.is_empty()).then_some(curve)
 }
 
 fn extract_vec3(fields: &[PropEntry]) -> Option<[f32; 3]> {
@@ -1388,6 +1804,195 @@ mod tests {
         assert_eq!(lights.height_fogs[1].brightness, 0.4);
         assert_eq!(lights.height_fogs[1].start_distance, 6_500.0);
         assert_eq!(lights.height_fogs[1].height, 12_000.0);
+    }
+
+    #[test]
+    fn cubic_hermite_evaluates_smooth_tangents_vs_constant_step_and_linear_fallback() {
+        // 1. Direct FloatHermiteKeyframe evaluation:
+        //    - Segment [0, 10] with Curve mode and steep positive LeaveTangent=2.0 / ArriveTangent=-2.0
+        //      arcs smoothly well above the linear midpoint (0.5).
+        //    - Segment [10, 20] with CIM_Constant holds 1.0 until t=20.0, then steps to 5.0.
+        //    - Segment [20, 30] with Curve mode and zero tangents falls back cleanly to linear.
+        let fkeys = [
+            FloatHermiteKeyframe {
+                time: 0.0,
+                value: 0.0,
+                arrive_tangent: 0.0,
+                leave_tangent: 2.0,
+                mode: DayNightInterpMode::Curve,
+            },
+            FloatHermiteKeyframe {
+                time: 10.0,
+                value: 1.0,
+                arrive_tangent: -2.0,
+                leave_tangent: 0.0,
+                mode: DayNightInterpMode::Constant,
+            },
+            FloatHermiteKeyframe {
+                time: 20.0,
+                value: 5.0,
+                arrive_tangent: 0.0,
+                leave_tangent: 0.0,
+                mode: DayNightInterpMode::Curve,
+            },
+            FloatHermiteKeyframe {
+                time: 30.0,
+                value: 9.0,
+                arrive_tangent: 0.0,
+                leave_tangent: 0.0,
+                mode: DayNightInterpMode::Linear,
+            },
+        ];
+        // Exact Hermite at s = 0.5: h00=0.5, h10=0.125, h01=0.5, h11=-0.125, dt=10.0:
+        // 0.5*0 + 0.125*(10*2) + (-0.125)*(10*-2) + 0.5*1 = 2.5 + 2.5 + 0.5 = 5.5 (vs linear 0.5).
+        let mid_direct = eval_float_hermite(&fkeys, 5.0).unwrap();
+        assert!((mid_direct - 5.5).abs() < 1e-5, "expected exact Hermite 5.5, got {mid_direct}");
+        // CIM_Constant holds 1.0 across [10.0, 20.0), jumps to 5.0 at 20.0.
+        assert_eq!(eval_float_hermite(&fkeys, 10.0), Some(1.0));
+        assert_eq!(eval_float_hermite(&fkeys, 15.0), Some(1.0));
+        assert_eq!(eval_float_hermite(&fkeys, 19.999), Some(1.0));
+        assert_eq!(eval_float_hermite(&fkeys, 20.0), Some(5.0));
+        // Zero-tangent Curve falls back cleanly to linear (midpoint 7.0, quarter 6.0).
+        assert!((eval_float_hermite(&fkeys, 22.5).unwrap() - 6.0).abs() < 1e-5);
+        assert!((eval_float_hermite(&fkeys, 25.0).unwrap() - 7.0).abs() < 1e-5);
+
+        // Baked FloatCurve matches direct Hermite, CIM_Constant step, and linear fallback.
+        let baked_f = FloatCurve::from_hermite_keys(&fkeys);
+        assert!((baked_f.sample(5.0).unwrap() - 5.5).abs() < 1e-3);
+        assert_eq!(baked_f.sample(15.0), Some(1.0));
+        assert_eq!(baked_f.sample(19.999), Some(1.0));
+        assert_eq!(baked_f.sample(20.0), Some(5.0));
+        assert!((baked_f.sample(22.5).unwrap() - 6.0).abs() < 1e-5);
+
+        // 2. ColorHermiteKeyframe evaluation: smooth tangent bow + non-negative clamp + CIM_Constant.
+        let ckeys = [
+            ColorHermiteKeyframe {
+                time: 0.0,
+                rgb: [0.0, 0.2, 0.4],
+                arrive_tangent: [0.0; 3],
+                leave_tangent: [0.4, 0.0, -0.5],
+                mode: DayNightInterpMode::Curve,
+            },
+            ColorHermiteKeyframe {
+                time: 10.0,
+                rgb: [0.4, 0.6, 0.4],
+                arrive_tangent: [-0.4, 0.0, 0.5],
+                leave_tangent: [0.0; 3],
+                mode: DayNightInterpMode::Constant,
+            },
+            ColorHermiteKeyframe {
+                time: 20.0,
+                rgb: [1.0, 1.0, 1.0],
+                arrive_tangent: [0.0; 3],
+                leave_tangent: [0.0; 3],
+                mode: DayNightInterpMode::Linear,
+            },
+        ];
+        let cmid = eval_color_hermite(&ckeys, 5.0).unwrap();
+        // R: 0.5*0 + 0.125*4 + (-0.125)*(-4) + 0.5*0.4 = 1.2; G: linear 0.4; B: clamped >= 0.0 (0.4 - 1.25 -> 0.0).
+        assert!((cmid[0] - 1.2).abs() < 1e-5, "{cmid:?}");
+        assert!((cmid[1] - 0.4).abs() < 1e-5, "{cmid:?}");
+        assert_eq!(cmid[2], 0.0, "negative Hermite overshoot must clamp to 0.0: {cmid:?}");
+        assert_eq!(eval_color_hermite(&ckeys, 19.5), Some([0.4, 0.6, 0.4]));
+        assert_eq!(eval_color_hermite(&ckeys, 20.0), Some([1.0, 1.0, 1.0]));
+
+        let baked_c = ColorCurve::from_hermite_keys(&ckeys);
+        let bmid = baked_c.sample(5.0).unwrap();
+        assert!((bmid[0] - 1.2).abs() < 1e-3 && (bmid[1] - 0.4).abs() < 1e-3 && bmid[2] == 0.0, "{bmid:?}");
+        assert_eq!(baked_c.sample(19.5), Some([0.4, 0.6, 0.4]));
+        assert_eq!(baked_c.sample(20.0), Some([1.0, 1.0, 1.0]));
+    }
+
+    #[test]
+    fn decodes_synthetic_hermite_tangents_and_constant_interp_mode_from_package() {
+        let mut b = PackageBuilder::new_empty();
+        b.names(["None"]);
+        let pkg_engine = b.add_import("Core", "Package", 0, "Engine");
+        let cls_world = b.add_import("Core", "Class", pkg_engine, "World");
+        let cls_level = b.add_import("Core", "Class", pkg_engine, "Level");
+        let cls_data = b.add_import("Core", "Class", pkg_engine, "InterpData");
+        let cls_group = b.add_import("Core", "Class", pkg_engine, "InterpGroup");
+        let cls_float = b.add_import("Core", "Class", pkg_engine, "InterpTrackFloatProp");
+
+        let world = b.add_export(cls_world, "TheWorld", vec![0u8; 8]);
+        let pers = b.add_export(cls_level, "PersistentLevel", vec![0u8; 8]);
+        b.set_outer(pers, world);
+
+        // Build a synthetic Brightness track with:
+        //   t=0 (val=1.0, LeaveTangent=0.8, CIM_CurveUser) -> t=10 (val=1.0, ArriveTangent=-0.8, CIM_Constant) -> t=20 (val=4.0, CIM_Linear)
+        let mut pts_raw = Vec::new();
+        pts_raw.extend(b.float_tag("InVal", 0.0));
+        pts_raw.extend(b.float_tag("OutVal", 1.0));
+        pts_raw.extend(b.float_tag("LeaveTangent", 0.8));
+        pts_raw.extend(b.enum_tag("InterpMode", "EInterpCurveMode", "CIM_CurveUser"));
+        pts_raw.extend(b.none());
+
+        pts_raw.extend(b.float_tag("InVal", 10.0));
+        pts_raw.extend(b.float_tag("OutVal", 1.0));
+        pts_raw.extend(b.float_tag("ArriveTangent", -0.8));
+        pts_raw.extend(b.enum_tag("InterpMode", "EInterpCurveMode", "CIM_Constant"));
+        pts_raw.extend(b.none());
+
+        pts_raw.extend(b.float_tag("InVal", 20.0));
+        pts_raw.extend(b.float_tag("OutVal", 4.0));
+        pts_raw.extend(b.enum_tag("InterpMode", "EInterpCurveMode", "CIM_Linear"));
+        pts_raw.extend(b.none());
+
+        let mut curve_body = Vec::new();
+        curve_body.extend(b.array_tag("Points", 3, &pts_raw));
+        curve_body.extend(b.none());
+
+        let mut trk_p = vec![0u8; PropertyPrefix::Ordinary.bytes()];
+        trk_p.extend(b.name_tag("PropertyName", "Brightness"));
+        trk_p.extend(b.struct_tag("FloatTrack", "InterpCurveFloat", &curve_body));
+        trk_p.extend(b.none());
+        let trk = b.add_export(cls_float, "SunBrightHermite", trk_p);
+
+        let mut grp_p = vec![0u8; PropertyPrefix::Ordinary.bytes()];
+        grp_p.extend(b.name_tag("GroupName", "DirectionalLight"));
+        grp_p.extend(b.array_tag("InterpTracks", 1, &build_obj_array_bytes(&[trk])));
+        grp_p.extend(b.none());
+        let grp = b.add_export(cls_group, "InterpGroup_DirectionalLight", grp_p);
+
+        let mut data_p = vec![0u8; PropertyPrefix::Ordinary.bytes()];
+        data_p.extend(b.float_tag("InterpLength", 20.0));
+        data_p.extend(b.array_tag("InterpGroups", 1, &build_obj_array_bytes(&[grp])));
+        data_p.extend(b.none());
+        let data_exp = b.add_export(cls_data, "InterpData_Hermite", data_p);
+        b.set_outer(data_exp, pers);
+
+        let pkg_bytes = container(&b.build(), 0x20000);
+        let dir = std::env::temp_dir().join(format!("ow_daynight_hermite_{}", std::process::id()));
+        let files: Vec<(&str, &[u8])> = vec![("SynthHermite_Light.upk", &pkg_bytes)];
+        let mut defs = DefStore::from_synthetic(
+            &dir,
+            &files,
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .expect("synthetic DefStore");
+        let pkg_id = defs
+            .code_mut()
+            .1
+            .load(&PackageName::parse("SynthHermite_Light").unwrap())
+            .unwrap();
+        let mut space = ObjectSpace::new();
+        let mut scene = Scene::empty("SynthHermite_P", SceneAssets::new(&dir));
+        scene.levels.push(SceneLevel {
+            name: "SynthHermite_Light".into(),
+            package: pkg_id,
+        });
+
+        let cycle = DayNightCycle::extract(&mut defs, &mut space, &scene)
+            .expect("should decode synthetic Hermite DayNightCycle");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // At t=5.0 (s=0.5): Hermite = 1.0 + 0.125*(10*0.8) + (-0.125)*(10*-0.8) = 3.0 (linear would be 1.0!).
+        let s_curve = cycle.sample_at(5.0).sun_brightness.unwrap();
+        assert!((s_curve - 3.0).abs() < 1e-3, "expected Hermite bow ~3.0, got {s_curve}");
+        // At t=15.0 and t=19.99: CIM_Constant holds 1.0 (linear would be 2.5 / 4.0!).
+        assert_eq!(cycle.sample_at(15.0).sun_brightness, Some(1.0));
+        assert_eq!(cycle.sample_at(19.99).sun_brightness, Some(1.0));
     }
 
     #[test]

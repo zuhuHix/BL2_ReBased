@@ -39,7 +39,7 @@ pub const DEFAULT_WORLD_INK_STRENGTH: f32 = 1.0;
 /// Default weight multiplier for reconstructed view-space normal crease detection (`UNVERIFIED`).
 pub const DEFAULT_NORMAL_INK_WEIGHT: f32 = 1.0;
 /// Default weight multiplier for close-range perceptual luminance Sobel detail ink (`UNVERIFIED`).
-pub const DEFAULT_DETAIL_INK_WEIGHT: f32 = 0.36;
+pub const DEFAULT_DETAIL_INK_WEIGHT: f32 = 0.24;
 /// Linear RGB warm-slate charcoal ink colour blended into outlined pixels (`UNVERIFIED`).
 pub const INK_CHARCOAL_RGB: [f32; 3] = [0.025, 0.025, 0.032];
 
@@ -358,8 +358,8 @@ fn compute_bl2_ink_alpha(
         let bwd_scale = mix(0.24, 0.78, close_bold);
         let max_fwd = max(nd_r, nd_b);
         var max_bwd = 0.0;
-        // Skip backward normal reconstruction when forward creases already saturate smoothstep(0.22, 0.56).
-        if (max_fwd < 0.56 && 2.0 * bwd_scale > max_fwd) {
+        // Skip backward normal reconstruction when forward creases already saturate smoothstep(0.30, 0.64) (UNVERIFIED).
+        if (max_fwd < 0.64 && 2.0 * bwd_scale > max_fwd) {
             var nd_l = 0.0;
             if (valid_l) {
                 var d_lll = 0.0;
@@ -400,7 +400,9 @@ fn compute_bl2_ink_alpha(
             max_bwd = max(nd_l, nd_t) * bwd_scale;
         }
         let n_diff = max(max_fwd, max_bwd);
-        normal_edge = smoothstep(0.22, 0.56, n_diff) * normal_weight * normal_fade;
+        // Tightened normal-discontinuity crease threshold suppresses shallow ice/snow facet wireframe lines
+        // while keeping true architectural and character creases bold (UNVERIFIED).
+        normal_edge = smoothstep(0.30, 0.64, n_diff) * normal_weight * normal_fade;
     }
 
     // Detector 3: Subtle close-range perceptual luminance Sobel (sky-guarded, zero scene_color reads
@@ -436,7 +438,8 @@ fn compute_bl2_ink_alpha(
         let gx = (l_tr + 2.0 * l_r + l_br) - (l_tl + 2.0 * l_l + l_bl);
         let gy = (l_bl + 2.0 * l_b + l_br) - (l_tl + 2.0 * l_t + l_tr);
         let grad = sqrt(gx * gx + gy * gy);
-        luma_edge = smoothstep(0.30, 0.76, grad) * max_possible_detail;
+        // Raised low luminance-Sobel threshold avoids noisy speckling on powdery snow/ice textures (UNVERIFIED).
+        luma_edge = smoothstep(0.38, 0.78, grad) * max_possible_detail;
     }
 
     let raw_ink = max(base_edge, luma_edge);
