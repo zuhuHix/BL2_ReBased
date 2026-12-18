@@ -5399,10 +5399,14 @@ impl PlayWorld {
                     self.mover.physics = Physics::Walking;
                     self.mover.lift_out_of_solid(&self.world);
                     let eye = self.mover.eye();
+                    // Aim `+34 uu` above the power-switch anchor Z (`UNVERIFIED` host capture
+                    // framing offset) so the wall-mounted glowing `GenericButton` sits cleanly
+                    // near center-frame while preserving the 3-ray frustum clearance check above.
+                    let look_target_z = f64::from(sw[2]) + 34.0;
                     let dir = [
                         (target[0] - eye[0]) as f32,
                         (target[1] - eye[1]) as f32,
-                        (target[2] - eye[2]) as f32,
+                        (look_target_z - eye[2]) as f32,
                     ];
                     let look = frame::direction_to_rotator(dir);
                     let pitch = frame::normalize_axis(look.pitch).clamp(
