@@ -11,6 +11,7 @@
 //! rectangles into a screenshot's pixels, since the scene capture draws the scene only.
 
 use ow_assets::swf_movie::ScopeSwfBundle;
+use ow_core::fmt::fmt_f;
 use ow_core::num::{cos_f64, pow_f64, sin_f64, sqrt_f64};
 use ow_ui::movie::{AsValue, MovieDescriptor, MovieError, MovieHandle, MoviePlayer};
 
@@ -192,6 +193,20 @@ const LEVEL_UP_BG_RGB: [u8; 3] = [28, 18, 6];
 const LEVEL_UP_GOLD_RGB: [u8; 3] = [255, 204, 48];
 const LEVEL_UP_ORANGE_RGB: [u8; 3] = [248, 128, 24];
 const LEVEL_UP_SKILL_CYAN_RGB: [u8; 3] = [110, 232, 255];
+
+// Lane L6-4: 3D World-Space Mission Waypoint Diamond Reticle (AI-assisted (Antigravity / Gemini 4 Neon);
+// UNVERIFIED host HUD stand-in dimensions, safe margins, colors, diamond geometry, and distance readout).
+const WORLD_WAYPOINT_MIN_DISTANCE_M: f32 = 3.0;
+const WORLD_WAYPOINT_EDGE_MARGIN_PX: f32 = 48.0;
+const WORLD_WAYPOINT_OUTLINE: [u8; 4] = [8, 14, 22, 232];
+const WORLD_WAYPOINT_PRIMARY_CYAN: [u8; 4] = [64, 224, 255, 245];
+const WORLD_WAYPOINT_PRIMARY_GOLD: [u8; 4] = [255, 214, 58, 255];
+const WORLD_WAYPOINT_OPTIONAL_CYAN: [u8; 4] = [112, 214, 236, 220];
+const WORLD_WAYPOINT_OPTIONAL_PIP: [u8; 4] = [204, 246, 255, 245];
+const WORLD_WAYPOINT_CORE_WHITE: [u8; 4] = [248, 252, 255, 255];
+const WORLD_WAYPOINT_DIST_BG: [u8; 4] = [8, 14, 22, 188];
+const WORLD_WAYPOINT_DIST_TEXT: [u8; 4] = [232, 248, 255, 255];
+const WORLD_WAYPOINT_LABEL_TEXT: [u8; 4] = [255, 228, 128, 245];
 
 // Lane WE2-BL2-SCOPED-OPTIC-RETICLE-OVERLAY (AI-assisted (Antigravity / Gemini 4 Neon);
 // UNVERIFIED host stand-in dimensions, colors, bezel accents, crosshair stadia, and ammo gauge geometry).
@@ -3291,6 +3306,18 @@ impl Default for ScopeOverlayState {
     }
 }
 
+/// Screen-projected 3D world-space mission waypoint descriptor
+/// (lane L6-4; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host HUD stand-in).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WorldWaypointOverlayView {
+    pub screen_x: f32,
+    pub screen_y: f32,
+    pub distance_m: f32,
+    pub on_screen: bool,
+    pub label: Option<String>,
+    pub is_optional: bool,
+}
+
 /// CPU-side overlay rectangle batch builder (lane WD3-MINIMAP-HITMARKER-AND-DAMAGE-INDICATORS;
 /// AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in presentation).
 ///
@@ -3300,6 +3327,9 @@ impl Default for ScopeOverlayState {
 pub struct OverlayRenderer {
     rects: Vec<Rect>,
 }
+
+/// Alias for [`OverlayRenderer`] for HUD overlay draw-list callers (lane L6-4).
+pub type OverlayDrawList = OverlayRenderer;
 
 impl OverlayRenderer {
     pub fn new() -> Self {
@@ -3404,6 +3434,13 @@ impl OverlayRenderer {
     /// (lane STORY-D2; **UNVERIFIED** host stand-in presentation).
     pub fn push_boss_intro_card(&mut self, viewport: (u32, u32), view: &BossIntroCardView) {
         self.rects.extend(rects_boss_intro_card(viewport.0, viewport.1, view));
+    }
+
+    /// Appends a BL2-styled 3D world-space mission waypoint diamond reticle (or edge-clamped
+    /// directional chevron when off-screen) with distance readout beneath it
+    /// (lane L6-4; **UNVERIFIED** host HUD stand-in).
+    pub fn push_world_waypoint_diamond(&mut self, vp: [f32; 2], wp: &WorldWaypointOverlayView) {
+        self.rects.extend(rects_world_waypoint_diamond(vp, wp));
     }
 }
 
@@ -4038,9 +4075,13 @@ pub fn rects_xp_and_level_up_above(
         xp_base_y = xp_base_y.min(cleared);
     }
 
-    let mut rendered = 0usize;
-    for popup in popups {
-        if rendered >= MAX_XP_POPUPS {
+    // Collect valid visible popups and order bottom-to-top (smallest rise / newest first) so
+    // older popups always stack strictly above newer ones with zero vertical overlap regardless
+    // of staggered `(age_a, age_b)` combinations or input slice order (lane L6-4; AI-assisted
+    // (Antigravity / Gemini 4 Neon); UNVERIFIED host layout).
+    let mut visible: Vec<(usize, u32, f32, f32, u8)> = Vec::with_capacity(popups.len().min(MAX_XP_POPUPS));
+    for (idx, popup) in popups.iter().enumerate() {
+        if visible.len() >= MAX_XP_POPUPS {
             break;
         }
         if popup.xp_amount == 0
@@ -4063,9 +4104,28 @@ pub fn rects_xp_and_level_up_above(
             continue;
         }
         let rise = xp_rise_max * (t * (2.0 - t));
-        let stack_off = (rendered as f32) * (xp_pill_h + 4.0 * vp_scale);
+        visible.push((idx, popup.xp_amount, rise, fade, text_a));
+    }
+    visible.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
 
-        let num_part = format!("+{}", popup.xp_amount);
+    let xp_gap = 4.0 * vp_scale;
+    let mut last_top_y: Option<f32> = None;
+    for (_idx, xp_amount, rise, fade, text_a) in visible {
+        let raw_py0 = xp_base_y - rise;
+        let py0 = match last_top_y {
+            None => raw_py0.max(4.0),
+            Some(prev_top) => {
+                let stacked_py0 = raw_py0.min(prev_top - xp_pill_h - xp_gap);
+                if stacked_py0 < 4.0 {
+                    break;
+                }
+                stacked_py0
+            }
+        };
+        let py1 = (py0 + xp_pill_h).min(h - 2.0);
+        last_top_y = Some(py0);
+
+        let num_part = format!("+{xp_amount}");
         let suffix_part = " XP";
         let full_text = format!("{num_part}{suffix_part}");
         let total_w = text_width_5x7(&full_text, xp_scale);
@@ -4073,8 +4133,6 @@ pub fn rects_xp_and_level_up_above(
 
         let px0 = ((w - pill_w) * 0.5).max(4.0);
         let px1 = (px0 + pill_w).min(w - 4.0);
-        let py0 = (xp_base_y - rise - stack_off).max(4.0);
-        let py1 = (py0 + xp_pill_h).min(h - 2.0);
 
         let bg_col = [XP_POPUP_BG_RGB[0], XP_POPUP_BG_RGB[1], XP_POPUP_BG_RGB[2], scale_alpha(196, fade)];
         let cyan_col = [XP_POPUP_CYAN_RGB[0], XP_POPUP_CYAN_RGB[1], XP_POPUP_CYAN_RGB[2], text_a];
@@ -4089,8 +4147,6 @@ pub fn rects_xp_and_level_up_above(
         push_shadowed_bitmap_text(&mut out, tx, ty, xp_scale, &num_part, gold_col);
         let suffix_x = tx + (num_part.chars().count() as f32) * 6.0 * xp_scale;
         push_shadowed_bitmap_text(&mut out, suffix_x, ty, xp_scale, suffix_part, cyan_col);
-
-        rendered += 1;
     }
 
     // 2. Celebratory golden-orange "LEVEL UP! — LEVEL {N}" banner across upper-center screen.
@@ -4182,6 +4238,299 @@ pub fn rects_xp_and_level_up_above(
     }
 
     clamp_rects_to_viewport(&mut out, width, height);
+    out
+}
+
+/// Emits a hollow stepped BL2-styled diamond frame centered at `(cx, cy)`
+/// (lane L6-4; **UNVERIFIED** host HUD stand-in).
+fn push_hollow_waypoint_diamond(
+    out: &mut Vec<OverlayRect>,
+    cx: f32,
+    cy: f32,
+    outer_half: f32,
+    ring_thickness: f32,
+    ring_col: [u8; 4],
+    outline_col: [u8; 4],
+) {
+    let steps = 11usize;
+    let mid = (steps / 2) as f32;
+    let row_h = (outer_half * 2.0) / (steps as f32);
+    let pad_o = (ring_thickness * 0.45).clamp(0.8, 1.8);
+    for i in 0..steps {
+        let frac = ((i as f32) - mid).abs() / (mid + 0.35);
+        let hw = (outer_half * (1.0 - frac)).max(1.0);
+        let ihw = (hw - ring_thickness).max(0.0);
+        let ry0 = cy - outer_half + (i as f32) * row_h;
+        let ry1 = ry0 + row_h + 0.25;
+        if ihw <= 0.6 {
+            out.push(Rect::new(cx - hw - pad_o, ry0 - 0.5, cx + hw + pad_o, ry1 + 0.5, outline_col));
+            out.push(Rect::new(cx - hw, ry0, cx + hw, ry1, ring_col));
+        } else {
+            // Left and right slanted edges with crisp dark outline and hollow center.
+            out.push(Rect::new(cx - hw - pad_o, ry0 - 0.5, cx - ihw + pad_o, ry1 + 0.5, outline_col));
+            out.push(Rect::new(cx + ihw - pad_o, ry0 - 0.5, cx + hw + pad_o, ry1 + 0.5, outline_col));
+            out.push(Rect::new(cx - hw, ry0, cx - ihw, ry1, ring_col));
+            out.push(Rect::new(cx + ihw, ry0, cx + hw, ry1, ring_col));
+        }
+    }
+}
+
+/// Emits a directional edge-chevron pointing along unit vector `(ux, uy)` outside an edge-clamped
+/// waypoint diamond (lane L6-4; **UNVERIFIED** host HUD stand-in).
+fn push_waypoint_edge_chevron(
+    out: &mut Vec<OverlayRect>,
+    tip_x: f32,
+    tip_y: f32,
+    ux: f32,
+    uy: f32,
+    scale: f32,
+    fill: [u8; 4],
+    outline: [u8; 4],
+) {
+    let px = -uy;
+    let py = ux;
+    let segs = 5usize;
+    let arm_len = 7.5 * scale;
+    let dot_r = (1.6 * scale).max(1.0);
+    let out_r = dot_r + 1.0;
+
+    // Tip pip + two symmetric swept-back chevron wings.
+    out.push(Rect::new(tip_x - out_r, tip_y - out_r, tip_x + out_r, tip_y + out_r, outline));
+    out.push(Rect::new(tip_x - dot_r, tip_y - dot_r, tip_x + dot_r, tip_y + dot_r, fill));
+    for i in 1..=segs {
+        let s = (i as f32 / segs as f32) * arm_len;
+        let back_x = tip_x - ux * s;
+        let back_y = tip_y - uy * s;
+        let spread = s * 0.78;
+        for sign in [-1.0_f32, 1.0_f32] {
+            let ax = back_x + px * spread * sign;
+            let ay = back_y + py * spread * sign;
+            out.push(Rect::new(ax - out_r, ay - out_r, ax + out_r, ay + out_r, outline));
+            out.push(Rect::new(ax - dot_r, ay - dot_r, ax + dot_r, ay + dot_r, fill));
+        }
+    }
+}
+
+/// Renders a clean BL2-styled 3D world-space mission waypoint diamond reticle (nested hollow
+/// cyan/gold diamond frame + bright center pip) at `(wp.screen_x, wp.screen_y)` when on-screen,
+/// or clamped inside a `48 px` viewport margin with a directional edge-chevron indicator when
+/// off-screen, plus a distance readout (`"42m"`) directly beneath it formatted via `ow_core::fmt`
+/// (lane L6-4; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host HUD stand-in).
+///
+/// Returns an empty vector when `vp` is invalid/zero, any coordinate/distance is non-finite, or
+/// `wp.distance_m < 3.0` (so the reticle never clutters close-up interaction prompts).
+pub fn rects_world_waypoint_diamond(vp: [f32; 2], wp: &WorldWaypointOverlayView) -> Vec<OverlayRect> {
+    let (w, h) = (vp[0], vp[1]);
+    if !w.is_finite()
+        || !h.is_finite()
+        || w <= 0.0
+        || h <= 0.0
+        || !wp.screen_x.is_finite()
+        || !wp.screen_y.is_finite()
+        || !wp.distance_m.is_finite()
+        || wp.distance_m < WORLD_WAYPOINT_MIN_DISTANCE_M
+    {
+        return Vec::new();
+    }
+
+    let vp_scale = (h / 720.0).clamp(0.5, 2.5);
+    let margin = (WORLD_WAYPOINT_EDGE_MARGIN_PX * vp_scale)
+        .min(w * 0.25)
+        .min(h * 0.25);
+    let min_x = margin;
+    let max_x = (w - margin).max(min_x);
+    let min_y = margin;
+    let max_y = (h - margin).max(min_y);
+
+    let in_safe_box = wp.on_screen
+        && wp.screen_x >= min_x
+        && wp.screen_x <= max_x
+        && wp.screen_y >= min_y
+        && wp.screen_y <= max_y;
+
+    let (cx, cy, edge_dir) = if in_safe_box {
+        (wp.screen_x, wp.screen_y, None)
+    } else {
+        let vcx = w * 0.5;
+        let vcy = h * 0.5;
+        let dx = wp.screen_x - vcx;
+        let dy = wp.screen_y - vcy;
+        let len = sqrt_f64(f64::from(dx) * f64::from(dx) + f64::from(dy) * f64::from(dy)) as f32;
+        let (ux, uy) = if len.is_finite() && len > 1e-4 {
+            (dx / len, dy / len)
+        } else {
+            // Directly behind camera center: dock to bottom-center edge pointing down.
+            (0.0, 1.0)
+        };
+        let half_w = (max_x - min_x) * 0.5;
+        let half_h = (max_y - min_y) * 0.5;
+        let tx = if ux.abs() > 1e-5 {
+            half_w / ux.abs()
+        } else {
+            f32::INFINITY
+        };
+        let ty = if uy.abs() > 1e-5 {
+            half_h / uy.abs()
+        } else {
+            f32::INFINITY
+        };
+        let t_edge = tx.min(ty);
+        let clamped_x = if t_edge.is_finite() {
+            (vcx + ux * t_edge).clamp(min_x, max_x)
+        } else {
+            vcx.clamp(min_x, max_x)
+        };
+        let clamped_y = if t_edge.is_finite() {
+            (vcy + uy * t_edge).clamp(min_y, max_y)
+        } else {
+            max_y
+        };
+        (clamped_x, clamped_y, Some((ux, uy)))
+    };
+
+    let outer_half = 12.0 * vp_scale;
+    let ring_t = (2.2 * vp_scale).max(1.2);
+    let inner_half = (4.2 * vp_scale).max(2.0);
+    let pip_half = (1.6 * vp_scale).max(1.0);
+
+    let (ring_col, inner_col) = if wp.is_optional {
+        (WORLD_WAYPOINT_OPTIONAL_CYAN, WORLD_WAYPOINT_OPTIONAL_PIP)
+    } else {
+        (WORLD_WAYPOINT_PRIMARY_CYAN, WORLD_WAYPOINT_PRIMARY_GOLD)
+    };
+
+    let mut out = Vec::with_capacity(140);
+
+    // 1. Nested hollow BL2 diamond reticle + equatorial wing ticks + bright center pip.
+    push_hollow_waypoint_diamond(
+        &mut out,
+        cx,
+        cy,
+        outer_half,
+        ring_t,
+        ring_col,
+        WORLD_WAYPOINT_OUTLINE,
+    );
+
+    let wing_w = (4.0 * vp_scale).max(2.0);
+    let wing_h = (1.1 * vp_scale).max(0.8);
+    let wing_gap = (2.0 * vp_scale).max(1.0);
+    out.push(Rect::new(
+        cx - outer_half - wing_gap - wing_w - 0.8,
+        cy - wing_h - 0.8,
+        cx - outer_half - wing_gap + 0.8,
+        cy + wing_h + 0.8,
+        WORLD_WAYPOINT_OUTLINE,
+    ));
+    out.push(Rect::new(
+        cx + outer_half + wing_gap - 0.8,
+        cy - wing_h - 0.8,
+        cx + outer_half + wing_gap + wing_w + 0.8,
+        cy + wing_h + 0.8,
+        WORLD_WAYPOINT_OUTLINE,
+    ));
+    out.push(Rect::new(
+        cx - outer_half - wing_gap - wing_w,
+        cy - wing_h,
+        cx - outer_half - wing_gap,
+        cy + wing_h,
+        ring_col,
+    ));
+    out.push(Rect::new(
+        cx + outer_half + wing_gap,
+        cy - wing_h,
+        cx + outer_half + wing_gap + wing_w,
+        cy + wing_h,
+        ring_col,
+    ));
+
+    push_radar_diamond(&mut out, cx, cy, inner_half, inner_col, WORLD_WAYPOINT_OUTLINE);
+    out.push(Rect::new(
+        cx - pip_half,
+        cy - pip_half,
+        cx + pip_half,
+        cy + pip_half,
+        WORLD_WAYPOINT_CORE_WHITE,
+    ));
+
+    // 2. Off-screen directional edge-chevron indicator pointing toward the waypoint.
+    if let Some((ux, uy)) = edge_dir {
+        let chev_dist = outer_half + 10.5 * vp_scale;
+        push_waypoint_edge_chevron(
+            &mut out,
+            cx + ux * chev_dist,
+            cy + uy * chev_dist,
+            ux,
+            uy,
+            vp_scale,
+            inner_col,
+            WORLD_WAYPOINT_OUTLINE,
+        );
+    }
+
+    // 3. Distance readout ("42m") directly beneath the diamond using `ow_core::fmt`.
+    let dist_rounded = wp.distance_m.round().max(WORLD_WAYPOINT_MIN_DISTANCE_M);
+    let dist_text = format!("{}m", fmt_f(f64::from(dist_rounded), 0));
+    let dist_scale = (1.35 * vp_scale).clamp(1.0, 2.4);
+    let dist_w = text_width_5x7(&dist_text, dist_scale);
+    let dist_h = 7.0 * dist_scale;
+    let dist_pad_x = 4.5 * vp_scale;
+    let dist_pad_y = 2.5 * vp_scale;
+    let pill_w = dist_w + dist_pad_x * 2.0;
+    let pill_h = dist_h + dist_pad_y * 2.0;
+
+    let mut dy0 = cy + outer_half + 5.0 * vp_scale;
+    if dy0 + pill_h > h - 4.0 {
+        dy0 = (h - 4.0 - pill_h).max(4.0);
+    }
+    let dx0 = (cx - pill_w * 0.5).clamp(4.0, (w - 4.0 - pill_w).max(4.0));
+    out.push(Rect::new(dx0, dy0, dx0 + pill_w, dy0 + pill_h, WORLD_WAYPOINT_DIST_BG));
+    push_shadowed_bitmap_text(
+        &mut out,
+        dx0 + dist_pad_x,
+        dy0 + dist_pad_y,
+        dist_scale,
+        &dist_text,
+        WORLD_WAYPOINT_DIST_TEXT,
+    );
+
+    // 4. Optional short label cleanly centered above the diamond when supplied.
+    if let Some(ref raw_label) = wp.label {
+        let trimmed = raw_label.trim();
+        if !trimmed.is_empty() {
+            let lbl_fit = fit_text(trimmed, 24);
+            let lbl_scale = (1.15 * vp_scale).clamp(0.9, 2.0);
+            let lbl_w = text_width_5x7(&lbl_fit, lbl_scale);
+            let lbl_h = 7.0 * lbl_scale;
+            let lbl_pad_x = 4.0 * vp_scale;
+            let lbl_pad_y = 2.0 * vp_scale;
+            let lbl_pw = lbl_w + lbl_pad_x * 2.0;
+            let lbl_ph = lbl_h + lbl_pad_y * 2.0;
+            let ly0 = (cy - outer_half - 5.0 * vp_scale - lbl_ph).max(4.0);
+            let lx0 = (cx - lbl_pw * 0.5).clamp(4.0, (w - 4.0 - lbl_pw).max(4.0));
+            out.push(Rect::new(lx0, ly0, lx0 + lbl_pw, ly0 + lbl_ph, WORLD_WAYPOINT_DIST_BG));
+            push_shadowed_bitmap_text(
+                &mut out,
+                lx0 + lbl_pad_x,
+                ly0 + lbl_pad_y,
+                lbl_scale,
+                &lbl_fit,
+                WORLD_WAYPOINT_LABEL_TEXT,
+            );
+        }
+    }
+
+    // Clamp every emitted rectangle strictly inside `[0..=w] x [0..=h]`.
+    out.retain_mut(|r| {
+        if !r.x0.is_finite() || !r.y0.is_finite() || !r.x1.is_finite() || !r.y1.is_finite() {
+            return false;
+        }
+        r.x0 = r.x0.clamp(0.0, w);
+        r.x1 = r.x1.clamp(0.0, w);
+        r.y0 = r.y0.clamp(0.0, h);
+        r.y1 = r.y1.clamp(0.0, h);
+        r.x1 > r.x0 && r.y1 > r.y0
+    });
     out
 }
 
@@ -8024,6 +8373,272 @@ mod tests {
         renderer.push_xp_and_level_up((1280, 720), &bundle.popups, bundle.level_up.as_ref());
         assert_valid_overlay_bounds(renderer.rects(), 1280, 720);
         assert!(renderer.len() <= GPU_MAX_RECTS);
+    }
+
+    #[test]
+    fn l6_4_xp_popups_staggered_ages_have_strictly_zero_vertical_overlap() {
+        // Every combination of staggered `(age_a, age_b)` and 3-way `(0.0, 0.1, 0.9)` in any
+        // slice order must emit strictly disjoint pill bounding boxes (0 px overlap).
+        let extract_pills = |rects: &[Rect]| -> Vec<Rect> {
+            rects
+                .iter()
+                .copied()
+                .filter(|r| [r.srgb[0], r.srgb[1], r.srgb[2]] == XP_POPUP_BG_RGB)
+                .collect()
+        };
+
+        let cases: &[(&str, Vec<XpPopupEntry>)] = &[
+            (
+                "staggered_0.05_0.35",
+                vec![
+                    XpPopupEntry { xp_amount: 40, age_s: 0.05, max_age_s: 1.5 },
+                    XpPopupEntry { xp_amount: 50, age_s: 0.35, max_age_s: 1.5 },
+                ],
+            ),
+            (
+                "staggered_0.35_0.05_reversed",
+                vec![
+                    XpPopupEntry { xp_amount: 50, age_s: 0.35, max_age_s: 1.5 },
+                    XpPopupEntry { xp_amount: 40, age_s: 0.05, max_age_s: 1.5 },
+                ],
+            ),
+            (
+                "equal_ages_0.10_0.10",
+                vec![
+                    XpPopupEntry { xp_amount: 45, age_s: 0.10, max_age_s: 1.5 },
+                    XpPopupEntry { xp_amount: 60, age_s: 0.10, max_age_s: 1.5 },
+                ],
+            ),
+            (
+                "triple_0.0_0.1_0.9",
+                vec![
+                    XpPopupEntry { xp_amount: 25, age_s: 0.0, max_age_s: 1.5 },
+                    XpPopupEntry { xp_amount: 40, age_s: 0.1, max_age_s: 1.5 },
+                    XpPopupEntry { xp_amount: 90, age_s: 0.9, max_age_s: 1.5 },
+                ],
+            ),
+            (
+                "triple_0.9_0.1_0.0_reversed",
+                vec![
+                    XpPopupEntry { xp_amount: 90, age_s: 0.9, max_age_s: 1.5 },
+                    XpPopupEntry { xp_amount: 40, age_s: 0.1, max_age_s: 1.5 },
+                    XpPopupEntry { xp_amount: 25, age_s: 0.0, max_age_s: 1.5 },
+                ],
+            ),
+            (
+                "quad_dense_stagger",
+                vec![
+                    XpPopupEntry { xp_amount: 10, age_s: 0.42, max_age_s: 1.5 },
+                    XpPopupEntry { xp_amount: 20, age_s: 0.02, max_age_s: 1.5 },
+                    XpPopupEntry { xp_amount: 30, age_s: 0.18, max_age_s: 1.5 },
+                    XpPopupEntry { xp_amount: 40, age_s: 0.77, max_age_s: 1.5 },
+                ],
+            ),
+        ];
+
+        for &(label, ref popups) in cases {
+            let rects = rects_xp_and_level_up(1280, 720, popups, None);
+            assert_valid_overlay_bounds(&rects, 1280, 720);
+            let mut pills = extract_pills(&rects);
+            assert_eq!(
+                pills.len(),
+                popups.len(),
+                "case {label}: expected {} pills, got {}",
+                popups.len(),
+                pills.len()
+            );
+            pills.sort_by(|a, b| a.y0.total_cmp(&b.y0));
+            for pair in pills.windows(2) {
+                let upper = pair[0];
+                let lower = pair[1];
+                let gap = lower.y0 - upper.y1;
+                assert!(
+                    gap >= 3.5,
+                    "case {label}: XP pills overlapped or crowded! upper=[{}..{}], lower=[{}..{}], gap={gap}",
+                    upper.y0,
+                    upper.y1,
+                    lower.y0,
+                    lower.y1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn l6_4_world_waypoint_diamond_on_screen_off_screen_and_guards() {
+        let vp = [1280.0_f32, 720.0_f32];
+
+        // 1. Guards: `< 3.0 m`, negative distance, non-finite inputs, and zero/non-finite viewport emit empty.
+        let invalid_cases = [
+            WorldWaypointOverlayView {
+                screen_x: 640.0,
+                screen_y: 360.0,
+                distance_m: 2.99,
+                on_screen: true,
+                label: None,
+                is_optional: false,
+            },
+            WorldWaypointOverlayView {
+                screen_x: 640.0,
+                screen_y: 360.0,
+                distance_m: -5.0,
+                on_screen: true,
+                label: None,
+                is_optional: false,
+            },
+            WorldWaypointOverlayView {
+                screen_x: f32::NAN,
+                screen_y: 360.0,
+                distance_m: 42.0,
+                on_screen: true,
+                label: None,
+                is_optional: false,
+            },
+            WorldWaypointOverlayView {
+                screen_x: 640.0,
+                screen_y: f32::INFINITY,
+                distance_m: 42.0,
+                on_screen: true,
+                label: None,
+                is_optional: false,
+            },
+            WorldWaypointOverlayView {
+                screen_x: 640.0,
+                screen_y: 360.0,
+                distance_m: f32::NAN,
+                on_screen: true,
+                label: None,
+                is_optional: false,
+            },
+        ];
+        for bad in &invalid_cases {
+            assert!(
+                rects_world_waypoint_diamond(vp, bad).is_empty(),
+                "expected empty rects for invalid/too-close waypoint {bad:?}"
+            );
+        }
+        let valid_wp = WorldWaypointOverlayView {
+            screen_x: 640.0,
+            screen_y: 300.0,
+            distance_m: 42.0,
+            on_screen: true,
+            label: None,
+            is_optional: false,
+        };
+        assert!(rects_world_waypoint_diamond([0.0, 720.0], &valid_wp).is_empty());
+        assert!(rects_world_waypoint_diamond([1280.0, f32::NAN], &valid_wp).is_empty());
+
+        // 2. On-screen centered diamond + distance readout ("42m") directly beneath it.
+        let on_rects = rects_world_waypoint_diamond(vp, &valid_wp);
+        assert!(on_rects.len() > 40, "expected diamond + distance rects, got {}", on_rects.len());
+        assert_valid_overlay_bounds(&on_rects, 1280, 720);
+        assert!(on_rects.iter().any(|r| r.srgb == WORLD_WAYPOINT_PRIMARY_CYAN));
+        assert!(on_rects.iter().any(|r| r.srgb == WORLD_WAYPOINT_PRIMARY_GOLD));
+        assert!(on_rects.iter().any(|r| r.srgb == WORLD_WAYPOINT_CORE_WHITE));
+        assert!(on_rects.iter().any(|r| r.srgb == WORLD_WAYPOINT_DIST_TEXT));
+
+        let (diam_cx, diam_cy) = centroid_of(&on_rects, |r| r.srgb == WORLD_WAYPOINT_PRIMARY_CYAN);
+        assert!(
+            (diam_cx - 640.0).abs() < 1.5 && (diam_cy - 300.0).abs() < 1.5,
+            "on-screen diamond must center at (640, 300), got ({diam_cx}, {diam_cy})"
+        );
+        let (dist_cx, dist_cy) = centroid_of(&on_rects, |r| r.srgb == WORLD_WAYPOINT_DIST_TEXT);
+        assert!(
+            (dist_cx - 640.0).abs() < 2.0 && dist_cy > 312.0,
+            "distance readout must sit centered directly below diamond, got ({dist_cx}, {dist_cy})"
+        );
+
+        // Optional waypoint uses optional cyan palette and optional label adds label rects above diamond.
+        let opt_wp = WorldWaypointOverlayView {
+            screen_x: 420.0,
+            screen_y: 260.0,
+            distance_m: 18.4,
+            on_screen: true,
+            label: Some("RELAY BEACON".to_string()),
+            is_optional: true,
+        };
+        let opt_rects = rects_world_waypoint_diamond(vp, &opt_wp);
+        assert_valid_overlay_bounds(&opt_rects, 1280, 720);
+        assert!(opt_rects.iter().any(|r| r.srgb == WORLD_WAYPOINT_OPTIONAL_CYAN));
+        assert!(opt_rects.iter().any(|r| r.srgb == WORLD_WAYPOINT_LABEL_TEXT));
+        let (_, lbl_cy) = centroid_of(&opt_rects, |r| r.srgb == WORLD_WAYPOINT_LABEL_TEXT);
+        assert!(lbl_cy < 248.0, "optional label must sit above diamond, got y={lbl_cy}");
+
+        // 3. Off-screen waypoint clamps cleanly inside the 48 px margin with a directional chevron.
+        let off_right = WorldWaypointOverlayView {
+            screen_x: 2400.0,
+            screen_y: 360.0,
+            distance_m: 85.0,
+            on_screen: false,
+            label: None,
+            is_optional: false,
+        };
+        let off_rects = rects_world_waypoint_diamond(vp, &off_right);
+        assert_valid_overlay_bounds(&off_rects, 1280, 720);
+        let (off_cx, off_cy) = centroid_of(&off_rects, |r| r.srgb == WORLD_WAYPOINT_PRIMARY_CYAN);
+        assert!(
+            (off_cx - (1280.0 - WORLD_WAYPOINT_EDGE_MARGIN_PX)).abs() < 2.0
+                && (off_cy - 360.0).abs() < 2.0,
+            "off-right waypoint must clamp to 48px right margin, got ({off_cx}, {off_cy})"
+        );
+        // Directional chevron emits gold rects strictly to the right of the clamped diamond center.
+        let max_gold_x = off_rects
+            .iter()
+            .filter(|r| r.srgb == WORLD_WAYPOINT_PRIMARY_GOLD)
+            .map(|r| r.x1)
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_gold_x > off_cx + 18.0,
+            "off-right directional chevron must extend rightward past diamond (max_gold_x={max_gold_x}, cx={off_cx})"
+        );
+
+        // Behind-camera dead-center (`on_screen: false`) docks cleanly to bottom-center edge.
+        let behind = WorldWaypointOverlayView {
+            screen_x: 640.0,
+            screen_y: 360.0,
+            distance_m: 31.0,
+            on_screen: false,
+            label: None,
+            is_optional: false,
+        };
+        let behind_rects = rects_world_waypoint_diamond(vp, &behind);
+        assert_valid_overlay_bounds(&behind_rects, 1280, 720);
+        let (b_cx, b_cy) = centroid_of(&behind_rects, |r| r.srgb == WORLD_WAYPOINT_PRIMARY_CYAN);
+        assert!(
+            (b_cx - 640.0).abs() < 2.0 && (b_cy - (720.0 - WORLD_WAYPOINT_EDGE_MARGIN_PX)).abs() < 2.0,
+            "behind-camera waypoint must dock at bottom-center 48px margin, got ({b_cx}, {b_cy})"
+        );
+
+        // 4. Scales proportionally with viewport height (720p vs 1440p) and matches OverlayDrawList helper.
+        let wp_1440 = WorldWaypointOverlayView {
+            screen_x: 1280.0,
+            screen_y: 600.0,
+            distance_m: 42.0,
+            on_screen: true,
+            label: None,
+            is_optional: false,
+        };
+        let r_1440 = rects_world_waypoint_diamond([2560.0, 1440.0], &wp_1440);
+        assert_valid_overlay_bounds(&r_1440, 2560, 1440);
+        let span_y = |rs: &[Rect]| -> f32 {
+            let mut y0 = f32::INFINITY;
+            let mut y1 = f32::NEG_INFINITY;
+            for r in rs.iter().filter(|r| r.srgb == WORLD_WAYPOINT_PRIMARY_CYAN) {
+                y0 = y0.min(r.y0);
+                y1 = y1.max(r.y1);
+            }
+            y1 - y0
+        };
+        let h_720 = span_y(&on_rects);
+        let h_1440 = span_y(&r_1440);
+        assert!(
+            h_1440 > h_720 * 1.85,
+            "1440p diamond must scale cleanly with viewport height (720p={h_720}, 1440p={h_1440})"
+        );
+
+        let mut list = OverlayDrawList::new();
+        list.push_world_waypoint_diamond(vp, &valid_wp);
+        assert_eq!(list.rects(), on_rects.as_slice());
     }
 
     #[test]
