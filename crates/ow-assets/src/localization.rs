@@ -22,6 +22,20 @@ const MAX_INT_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_SUBTITLE_LINES_PER_EVENT: usize = 16;
 /// Safety cap on `WorldDiscoveryArea` exports retained per map.
 const MAX_WORLD_DISCOVERY_AREAS: usize = 64;
+/// Prefix for cooked Borderlands 2 boss intro titlecard texture exports.
+const TITLECARD_TEXTURE_PREFIX: &str = "Prop_TitleCard_02.Textures.";
+
+struct PawnBalanceArrayTyper;
+
+impl props::ArrayTyper for PawnBalanceArrayTyper {
+    fn element(&self, _scope: &props::ArrayScope<'_>, property: &str) -> Option<props::ElementType> {
+        if property.eq_ignore_ascii_case("PlayThroughs") {
+            Some(props::ElementType::Struct("PlayThroughData".to_string()))
+        } else {
+            None
+        }
+    }
+}
 
 /// Parsed UE3 `.int` INI localization file (`[Section]` -> `key -> value`, case-insensitive).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -560,7 +574,8 @@ pub struct CookedDiscoveryArea {
 }
 
 /// Map-local cooked prompts (`InteractionIconDefinition`), discovery areas (`WorldDiscoveryArea`),
-/// mission item names (`MissionItemDefinition`), and level/fast-travel station display names.
+/// mission item names (`MissionItemDefinition`), level/fast-travel station display names,
+/// runtime boss display names (`AIPawnBalanceDefinition`), and titlecard `Texture2D` paths.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MapTextCatalog {
     /// Lowercase `InteractionIconDefinition` leaf -> exact cooked `Text` string.
@@ -571,6 +586,10 @@ pub struct MapTextCatalog {
     pub mission_items: DetMap<String, String>,
     /// Lowercase station section/leaf -> exact `StationDisplayName` from `.int` files.
     pub station_names: DetMap<String, String>,
+    /// Lowercase `AIPawnBalanceDefinition` leaf (and normalized short key) -> cooked `DisplayName`.
+    pub boss_display_names: DetMap<String, String>,
+    /// Lowercase `Prop_TitleCard_02.Textures.*` `Texture2D` leaf -> full export path.
+    pub titlecard_textures: DetMap<String, String>,
 }
 
 impl MapTextCatalog {
@@ -660,6 +679,48 @@ impl MapTextCatalog {
                         }
                     }
                 }
+            } else if class_leaf.eq_ignore_ascii_case("AIPawnBalanceDefinition") {
+                if let Ok(path) = pkg.path_of(exp)
+                    && let Ok(stream) = props::read_tagged(
+                        pkg,
+                        exp,
+                        PropertyPrefix::Ordinary.bytes(),
+                        &PawnBalanceArrayTyper,
+                    )
+                    && let Some(name) = pawn_balance_display_name(&stream.entries)
+                {
+                    let cleaned = strip_bl2_text_markup(&name).trim().to_string();
+                    let leaf = path.rsplit('.').next().unwrap_or(&path).to_ascii_lowercase();
+                    if !leaf.is_empty() && !cleaned.is_empty() {
+                        self.boss_display_names.insert(leaf.clone(), cleaned.clone());
+                        if let Some(after_pb) = leaf.strip_prefix("pawnbalance_")
+                            && !after_pb.is_empty()
+                        {
+                            self.boss_display_names
+                                .entry(after_pb.to_string())
+                                .or_insert_with(|| cleaned.clone());
+                            if let Some((_, short_key)) = after_pb.split_once('_')
+                                && !short_key.is_empty()
+                            {
+                                self.boss_display_names
+                                    .entry(short_key.to_string())
+                                    .or_insert_with(|| cleaned.clone());
+                            }
+                        }
+                    }
+                }
+            } else if class_leaf.eq_ignore_ascii_case("Texture2D") {
+                if let Ok(path) = pkg.path_of(exp)
+                    && path
+                        .as_bytes()
+                        .get(..TITLECARD_TEXTURE_PREFIX.len())
+                        .is_some_and(|head| head.eq_ignore_ascii_case(TITLECARD_TEXTURE_PREFIX.as_bytes()))
+                {
+                    let leaf = path.rsplit('.').next().unwrap_or(&path).to_ascii_lowercase();
+                    if !leaf.is_empty() {
+                        self.titlecard_textures.insert(leaf, path);
+                    }
+                }
             }
         }
     }
@@ -701,6 +762,77 @@ impl MapTextCatalog {
     pub fn station_name(&self, station_leaf: &str) -> Option<&str> {
         self.station_names
             .get(&station_leaf.to_ascii_lowercase())
+            .map(String::as_str)
+    }
+
+    /// Resolves a runtime boss display name from ingested `AIPawnBalanceDefinition` exports.
+    ///
+    /// Matches in order:
+    /// 1. Exact lowercase key (full export leaf or normalized short key).
+    /// 2. Exact underscore-stripped lowercase key.
+    /// 3. Underscore-stripped substring match against `pawnbalance_*` keys.
+    /// 4. Trailing/word token match against `pawnbalance_*` suffix keys (e.g. `"title_name"` -> `"pawnbalance_name"`).
+    pub fn boss_display_name(&self, key: &str) -> Option<&str> {
+        let lower = key.trim().to_ascii_lowercase();
+        if lower.is_empty() {
+            return None;
+        }
+        if let Some(hit) = self.boss_display_names.get(&lower) {
+            return Some(hit.as_str());
+        }
+        let compact = lower.replace('_', "");
+        if compact.is_empty() {
+            return None;
+        }
+        if let Some(hit) = self.boss_display_names.get(&compact) {
+            return Some(hit.as_str());
+        }
+        if compact.len() >= 4 {
+            let mut best: Option<(&str, &str)> = None;
+            for (k, v) in &self.boss_display_names {
+                if !k.starts_with("pawnbalance_") {
+                    continue;
+                }
+                let k_compact = k.replace('_', "");
+                if k_compact.contains(&compact)
+                    && best.is_none_or(|(prev_k, _)| k.len() < prev_k.len())
+                {
+                    best = Some((k.as_str(), v.as_str()));
+                }
+            }
+            if let Some((_, v)) = best {
+                return Some(v);
+            }
+
+            let mut best_token: Option<(&str, &str)> = None;
+            for (k, v) in &self.boss_display_names {
+                let Some(after_pb) = k.strip_prefix("pawnbalance_") else {
+                    continue;
+                };
+                let tail = after_pb.rsplit('_').next().unwrap_or(after_pb);
+                if tail.len() >= 4
+                    && lower.split('_').any(|tok| tok == tail)
+                    && best_token.is_none_or(|(prev_k, _)| k.len() < prev_k.len())
+                {
+                    best_token = Some((k.as_str(), v.as_str()));
+                }
+            }
+            if let Some((_, v)) = best_token {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    /// Resolves a runtime boss display name, falling back to `fallback` when unavailable.
+    pub fn boss_display_name_or<'a>(&'a self, key: &str, fallback: &'a str) -> &'a str {
+        self.boss_display_name(key).unwrap_or(fallback)
+    }
+
+    /// Returns a discovered `Prop_TitleCard_02.Textures.*` export path by lowercase texture leaf.
+    pub fn titlecard_texture(&self, texture_leaf: &str) -> Option<&str> {
+        self.titlecard_textures
+            .get(&texture_leaf.trim().to_ascii_lowercase())
             .map(String::as_str)
     }
 }
@@ -762,6 +894,16 @@ impl GameTextCatalog {
             .interaction_prompt(icon_leaf)
             .unwrap_or(fallback)
     }
+
+    /// Resolves a runtime boss display name from loaded map `AIPawnBalanceDefinition` exports.
+    pub fn boss_display_name(&self, key: &str) -> Option<&str> {
+        self.map_text.boss_display_name(key)
+    }
+
+    /// Resolves a runtime boss display name, falling back to `fallback` when unavailable.
+    pub fn boss_display_name_or<'a>(&'a self, key: &str, fallback: &'a str) -> &'a str {
+        self.map_text.boss_display_name_or(key, fallback)
+    }
 }
 
 fn export_class_leaf(pkg: &Package, exp: i32) -> Option<String> {
@@ -771,6 +913,24 @@ fn export_class_leaf(pkg: &Package, exp: i32) -> Option<String> {
     }
     let class_path = pkg.path_of(entry.class).ok()?;
     Some(class_path.rsplit('.').next().unwrap_or(&class_path).to_string())
+}
+
+fn pawn_balance_display_name(entries: &[props::PropEntry]) -> Option<String> {
+    for entry in entries {
+        if entry.name.eq_ignore_ascii_case("PlayThroughs")
+            && let PropValue::Array(elems) = &entry.value
+        {
+            for elem in elems {
+                if let PropValue::Struct { fields, .. } = elem
+                    && let Some(name) = prop_string(fields, "DisplayName")
+                    && !name.trim().is_empty()
+                {
+                    return Some(name);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn prop_string(entries: &[props::PropEntry], name: &str) -> Option<String> {
@@ -930,6 +1090,96 @@ Subtitles[1]=(Text=\"Follow [npc]Bot[-npc] now.\",Time=2.5)
     }
 
     #[test]
+    fn extracts_synthetic_pawn_balance_boss_display_names_and_titlecard_textures() {
+        let mut b = PackageBuilder::new_empty();
+        let pkg_core = b.add_import("Core", "Package", 0, "Core");
+        let pkg_willow = b.add_import("Core", "Package", 0, "WillowGame");
+        let pkg_engine = b.add_import("Core", "Package", 0, "Engine");
+        let cls_pkg = b.add_import("Core", "Class", pkg_core, "Package");
+        let cls_pawn_bal = b.add_import("Core", "Class", pkg_willow, "AIPawnBalanceDefinition");
+        let cls_tex2d = b.add_import("Core", "Class", pkg_engine, "Texture2D");
+
+        // Synthetic boss with faction prefix: PawnBalance_Synth_FrostBeast -> "Synth Frost Beast".
+        let mut pt_body = Vec::new();
+        pt_body.extend(b.str_tag("DisplayName", "[enemy]Synth Frost Beast[-enemy]"));
+        pt_body.extend(b.none());
+        let mut pb_pay = vec![0u8; PropertyPrefix::Ordinary.bytes()];
+        pb_pay.extend(b.array_tag("PlayThroughs", 1, &pt_body));
+        pb_pay.extend(b.none());
+        b.add_export(cls_pawn_bal, "PawnBalance_Synth_FrostBeast", pb_pay);
+
+        // Synthetic short-named boss without faction prefix: PawnBalance_Blaze -> "Synth Pyro Boss".
+        let mut pt2_body = Vec::new();
+        pt2_body.extend(b.str_tag("DisplayName", "Synth Pyro Boss"));
+        pt2_body.extend(b.none());
+        let mut pb2_pay = vec![0u8; PropertyPrefix::Ordinary.bytes()];
+        pb2_pay.extend(b.array_tag("PlayThroughs", 1, &pt2_body));
+        pb2_pay.extend(b.none());
+        b.add_export(cls_pawn_bal, "PawnBalance_Blaze", pb2_pay);
+
+        // Synthetic titlecard texture under Prop_TitleCard_02.Textures.*.
+        let g_tc = b.add_export(cls_pkg, "Prop_TitleCard_02", Vec::new());
+        let mut g_tex_desc = Export::new(cls_pkg, "Textures", Vec::new());
+        g_tex_desc.outer = g_tc;
+        let g_tex = b.add_export_with(g_tex_desc);
+        let mut tex_desc = Export::new(cls_tex2d, "Tex_TCNames_FrostBeast", Vec::new());
+        tex_desc.outer = g_tex;
+        b.add_export_with(tex_desc);
+
+        // Unrelated Texture2D outside Prop_TitleCard_02.Textures must be ignored.
+        b.add_export(cls_tex2d, "Tex_Unrelated_Crate", Vec::new());
+
+        let raw = b.build();
+        let pkg = Package::from_bytes(PathBuf::from("SynthBoss.upk"), "SynthBoss".to_string(), &raw)
+            .expect("parse synthetic boss pkg");
+        let map_text = MapTextCatalog::load_from_packages(&[&pkg], None);
+
+        assert_eq!(
+            map_text.boss_display_name("PawnBalance_Synth_FrostBeast"),
+            Some("Synth Frost Beast")
+        );
+        assert_eq!(
+            map_text.boss_display_name("synth_frost_beast"),
+            Some("Synth Frost Beast")
+        );
+        assert_eq!(
+            map_text.boss_display_name("frost_beast"),
+            Some("Synth Frost Beast")
+        );
+        assert_eq!(
+            map_text.boss_display_name("captain_blaze"),
+            Some("Synth Pyro Boss")
+        );
+        assert_eq!(map_text.boss_display_name("unknown_boss"), None);
+        assert_eq!(
+            map_text.boss_display_name_or("unknown_boss", "SYNTH FALLBACK"),
+            "SYNTH FALLBACK"
+        );
+        assert_eq!(
+            map_text.titlecard_texture("Tex_TCNames_FrostBeast"),
+            Some("Prop_TitleCard_02.Textures.Tex_TCNames_FrostBeast")
+        );
+        assert_eq!(map_text.titlecard_textures.len(), 1);
+
+        let game_cat = GameTextCatalog {
+            map_text,
+            ..GameTextCatalog::default()
+        };
+        assert_eq!(
+            game_cat.boss_display_name("frost_beast"),
+            Some("Synth Frost Beast")
+        );
+        assert_eq!(
+            game_cat.boss_display_name_or("frost_beast", "FALLBACK"),
+            "Synth Frost Beast"
+        );
+        assert_eq!(
+            game_cat.boss_display_name_or("missing_boss", "FALLBACK"),
+            "FALLBACK"
+        );
+    }
+
+    #[test]
     #[ignore = "requires local Borderlands 2 installation"]
     fn real_install_loads_glacial_localization_subtitles_missions_prompts_and_areas() {
         let root = std::env::var_os("OPENWILLOW_BL2")
@@ -942,13 +1192,15 @@ Subtitles[1]=(Text=\"Follow [npc]Bot[-npc] now.\",Time=2.5)
             .collect();
         let cat = GameTextCatalog::load_for_map(&cooked, &map_pkgs);
         eprintln!(
-            "GameTextCatalog: {} subtitles, {} missions, {} prompts, {} discovery areas, {} items, {} stations",
+            "GameTextCatalog: {} subtitles, {} missions, {} prompts, {} discovery areas, {} items, {} stations, {} boss names, {} titlecard textures",
             cat.subtitles.len(),
             cat.missions.len(),
             cat.map_text.interaction_prompts.len(),
             cat.map_text.discovery_areas.len(),
             cat.map_text.mission_items.len(),
             cat.map_text.station_names.len(),
+            cat.map_text.boss_display_names.len(),
+            cat.map_text.titlecard_textures.len(),
         );
         assert!(cat.subtitles.len() > 100);
         assert!(cat.subtitle_for_event("Ak_Play_VO_Ep2_Pt1_01a_Live_Claptrap").is_some());
@@ -964,5 +1216,7 @@ Subtitles[1]=(Text=\"Follow [npc]Bot[-npc] now.\",Time=2.5)
         assert!(cat.map_text.interaction_prompt("Icon_Ep2_OpenLocker").is_some());
         assert!(cat.map_text.mission_item_name("ID_ClaptrapsEye").is_some());
         assert!(cat.map_text.discovery_areas.len() >= 2);
+        assert!(cat.boss_display_name("knuckle_dragger").is_some_and(|s| !s.is_empty()));
+        assert!(cat.map_text.titlecard_textures.contains_key("tex_tcnames_knuckledragger"));
     }
 }

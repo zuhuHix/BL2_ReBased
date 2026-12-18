@@ -223,43 +223,60 @@ const SCOPE_VLADOF_ACCENT_RGB: [u8; 3] = [252, 148, 64];
 const SCOPE_TORGUE_RIM_RGB: [u8; 3] = [246, 134, 38];
 const SCOPE_TORGUE_ACCENT_RGB: [u8; 3] = [255, 204, 54];
 
-// Lane STORY-D2: Freeze-Frame Boss Intro Title Cards (AI-assisted (Antigravity / Gemini 4 Neon);
-// UNVERIFIED host stand-in graphic-novel palettes, timings, letterbox proportions, and slanted banner layout).
-/// Default boss intro splash card duration in seconds (**UNVERIFIED** host timing).
+// Lane STORY-D2 & P3-BOSS: Freeze-Frame Boss Intro Title Cards (AI-assisted (Antigravity / Gemini 4 Neon);
+// `InterpData_1` phase ratios and `Mati_TCText_*` linear->sRGB palettes calibrated from cooked packages;
+// fallback 2D rect geometry remains an UNVERIFIED host stand-in).
+/// Default boss intro splash card duration in seconds (**UNVERIFIED** legacy host timing, kept for compatibility).
 pub const BOSS_INTRO_DEFAULT_DURATION_SEC: f32 = 2.8;
+/// Native `Glacial_Dynamic.upk` `InterpData_1` boss intro matinee duration in seconds.
+pub const BOSS_INTRO_MATINEE_DURATION_SEC: f32 = 4.65;
+/// Normalized end of background / letterbox punch-in (`0.40 / 4.65`).
+pub const BOSS_INTRO_BG_IN_END: f32 = 0.086;
+/// Normalized start of boss title slide-in (`0.20 / 4.65`).
+pub const BOSS_INTRO_TITLE_START: f32 = 0.043;
+/// Normalized end of boss title slide-in (`0.40 / 4.65`).
+pub const BOSS_INTRO_TITLE_IN_END: f32 = 0.086;
+/// Normalized start of delayed flavor-text punch-in synced to `_FLAVORTEXT` audio sting (`1.40 / 4.65`).
+pub const BOSS_INTRO_FLAVOR_START: f32 = 0.301;
+/// Normalized end of flavor-text punch-in (`1.575 / 4.65`).
+pub const BOSS_INTRO_FLAVOR_IN_END: f32 = 0.339;
+/// Normalized start of synchronized text/card exit (`4.40 / 4.65`).
+pub const BOSS_INTRO_TEXT_OUT_START: f32 = 0.946;
+
 const BOSS_INTRO_SLIDE_IN_END: f32 = 0.18;
 const BOSS_INTRO_HOLD_END: f32 = 0.82;
 const BOSS_INTRO_SLANT_SLICES: usize = 20;
 const BOSS_INTRO_TAG_SLANT_SLICES: usize = 12;
 
+/// Solid matte black letterbox fill (`[0.03, 0.03, 0.04, 1.0]` in sRGB bytes, 100% opaque).
 const BOSS_BAR_INK_RGB: [u8; 3] = [8, 8, 10];
-const BOSS_CRIMSON_INK_RGB: [u8; 3] = [18, 11, 13];
-const BOSS_CRIMSON_PRIMARY_RGB: [u8; 3] = [232, 42, 36];
-const BOSS_CRIMSON_SECONDARY_RGB: [u8; 3] = [252, 198, 46];
-const BOSS_CRIMSON_TITLE_RGB: [u8; 3] = [252, 246, 232];
-const BOSS_CRIMSON_TAG_BG_RGB: [u8; 3] = [208, 34, 30];
-const BOSS_CRIMSON_TAG_TEXT_RGB: [u8; 3] = [255, 244, 214];
+const BOSS_CRIMSON_INK_RGB: [u8; 3] = [18, 18, 20];
+const BOSS_CRIMSON_PRIMARY_RGB: [u8; 3] = [255, 230, 36];
+const BOSS_CRIMSON_SECONDARY_RGB: [u8; 3] = [255, 158, 27];
+const BOSS_CRIMSON_TITLE_RGB: [u8; 3] = [247, 254, 255];
+const BOSS_CRIMSON_TAG_BG_RGB: [u8; 3] = [28, 22, 18];
+const BOSS_CRIMSON_TAG_TEXT_RGB: [u8; 3] = [255, 230, 36];
 
-const BOSS_ARCTIC_INK_RGB: [u8; 3] = [10, 16, 24];
-const BOSS_ARCTIC_PRIMARY_RGB: [u8; 3] = [56, 202, 246];
-const BOSS_ARCTIC_SECONDARY_RGB: [u8; 3] = [246, 210, 62];
-const BOSS_ARCTIC_TITLE_RGB: [u8; 3] = [244, 250, 255];
-const BOSS_ARCTIC_TAG_BG_RGB: [u8; 3] = [26, 128, 172];
-const BOSS_ARCTIC_TAG_TEXT_RGB: [u8; 3] = [248, 252, 255];
+const BOSS_ARCTIC_INK_RGB: [u8; 3] = [15, 19, 26];
+const BOSS_ARCTIC_PRIMARY_RGB: [u8; 3] = [30, 130, 255];
+const BOSS_ARCTIC_SECONDARY_RGB: [u8; 3] = [255, 107, 26];
+const BOSS_ARCTIC_TITLE_RGB: [u8; 3] = [245, 250, 255];
+const BOSS_ARCTIC_TAG_BG_RGB: [u8; 3] = [16, 27, 46];
+const BOSS_ARCTIC_TAG_TEXT_RGB: [u8; 3] = [184, 212, 255];
 
-const BOSS_PYRO_INK_RGB: [u8; 3] = [20, 12, 8];
-const BOSS_PYRO_PRIMARY_RGB: [u8; 3] = [248, 118, 26];
-const BOSS_PYRO_SECONDARY_RGB: [u8; 3] = [255, 214, 52];
-const BOSS_PYRO_TITLE_RGB: [u8; 3] = [255, 242, 210];
-const BOSS_PYRO_TAG_BG_RGB: [u8; 3] = [194, 58, 18];
-const BOSS_PYRO_TAG_TEXT_RGB: [u8; 3] = [255, 244, 214];
+const BOSS_PYRO_INK_RGB: [u8; 3] = [18, 10, 8];
+const BOSS_PYRO_PRIMARY_RGB: [u8; 3] = [255, 75, 82];
+const BOSS_PYRO_SECONDARY_RGB: [u8; 3] = [255, 208, 40];
+const BOSS_PYRO_TITLE_RGB: [u8; 3] = [250, 255, 252];
+const BOSS_PYRO_TAG_BG_RGB: [u8; 3] = [33, 16, 12];
+const BOSS_PYRO_TAG_TEXT_RGB: [u8; 3] = [255, 208, 40];
 
 const BOSS_HYPERION_INK_RGB: [u8; 3] = [14, 15, 20];
 const BOSS_HYPERION_PRIMARY_RGB: [u8; 3] = [250, 196, 36];
-const BOSS_HYPERION_SECONDARY_RGB: [u8; 3] = [232, 238, 246];
-const BOSS_HYPERION_TITLE_RGB: [u8; 3] = [255, 224, 96];
-const BOSS_HYPERION_TAG_BG_RGB: [u8; 3] = [250, 196, 36];
-const BOSS_HYPERION_TAG_TEXT_RGB: [u8; 3] = [14, 15, 20];
+const BOSS_HYPERION_SECONDARY_RGB: [u8; 3] = [90, 208, 255];
+const BOSS_HYPERION_TITLE_RGB: [u8; 3] = [255, 255, 255];
+const BOSS_HYPERION_TAG_BG_RGB: [u8; 3] = [21, 25, 36];
+const BOSS_HYPERION_TAG_TEXT_RGB: [u8; 3] = [232, 238, 246];
 
 fn linear_channel_to_srgb_u8(linear: f32) -> u8 {
     if !linear.is_finite() || linear <= 0.0 {
@@ -4894,6 +4911,152 @@ pub enum BossIntroCardTheme {
     HyperionGold,
 }
 
+/// Calibrated sRGB hex palette for a [`BossIntroCardTheme`], derived from cooked `Mati_TCText_*`
+/// linear material parameters converted to sRGB (lane P3-BOSS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BossIntroHexPalette {
+    pub accent_primary: &'static str,
+    pub accent_secondary: &'static str,
+    pub title_text: &'static str,
+    pub tagline_bg: &'static str,
+    pub tagline_text: &'static str,
+    pub plate_bg: &'static str,
+    pub ink: &'static str,
+}
+
+/// Returns the calibrated `Mati_TCText_*` sRGB hex palette for `theme`.
+pub fn boss_intro_theme_hex_colors(theme: BossIntroCardTheme) -> BossIntroHexPalette {
+    match theme {
+        BossIntroCardTheme::ArcticBeast => BossIntroHexPalette {
+            accent_primary: "#1E82FF",
+            accent_secondary: "#FF6B1A",
+            title_text: "#F5FAFF",
+            tagline_bg: "#101B2E",
+            tagline_text: "#B8D4FF",
+            plate_bg: "#0F131A",
+            ink: "#060608",
+        },
+        BossIntroCardTheme::CrimsonBandit => BossIntroHexPalette {
+            accent_primary: "#FFE624",
+            accent_secondary: "#FF9E1B",
+            title_text: "#F7FEFF",
+            tagline_bg: "#1C1612",
+            tagline_text: "#FFE624",
+            plate_bg: "#121214",
+            ink: "#060608",
+        },
+        BossIntroCardTheme::PyroCaptain => BossIntroHexPalette {
+            accent_primary: "#FF4B52",
+            accent_secondary: "#FFD028",
+            title_text: "#FAFFFC",
+            tagline_bg: "#21100C",
+            tagline_text: "#FFD028",
+            plate_bg: "#120A08",
+            ink: "#060608",
+        },
+        BossIntroCardTheme::HyperionGold => BossIntroHexPalette {
+            accent_primary: "#FAC424",
+            accent_secondary: "#5AD0FF",
+            title_text: "#FFFFFF",
+            tagline_bg: "#151924",
+            tagline_text: "#E8EEF6",
+            plate_bg: "#0E0F14",
+            ink: "#060608",
+        },
+    }
+}
+
+/// Staged animation channels sampled from normalized boss intro progress (`0.0..=1.0`), following
+/// `Glacial_Dynamic.upk` `InterpData_1` phase ratios (background/letterbox punch-in, staggered
+/// title entrance, delayed flavor-text punch-in synced to `_FLAVORTEXT`, and crisp unified exit).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct BossIntroChoreography {
+    pub bg_alpha: f32,
+    pub bg_punch: f32,
+    pub bar_slide: f32,
+    pub title_slide_in: f32,
+    pub title_drift: f32,
+    pub title_alpha: f32,
+    pub flavor_slide_in: f32,
+    pub flavor_drift: f32,
+    pub flavor_alpha: f32,
+    pub exit_t: f32,
+    pub freeze_alpha: f32,
+}
+
+/// Evaluates [`BossIntroChoreography`] at normalized `progress` in `0.0..=1.0`.
+/// Non-finite values and boundary endpoints (`<= 0.0` or `>= 1.0`) yield zeroed channels.
+pub fn boss_intro_choreography(progress: f32) -> BossIntroChoreography {
+    if !progress.is_finite() || progress <= 0.0 || progress >= 1.0 {
+        return BossIntroChoreography::default();
+    }
+    let p = progress;
+
+    let (exit_t, out_fade) = if p <= BOSS_INTRO_TEXT_OUT_START {
+        (0.0, 1.0)
+    } else {
+        let u = ((p - BOSS_INTRO_TEXT_OUT_START) / (1.0 - BOSS_INTRO_TEXT_OUT_START)).clamp(0.0, 1.0);
+        (u * u * u, 1.0 - boss_intro_smoothstep(u))
+    };
+
+    let (bg_alpha, bg_punch, bar_slide, freeze_alpha) = if p < BOSS_INTRO_BG_IN_END {
+        let u = (p / BOSS_INTRO_BG_IN_END).clamp(0.0, 1.0);
+        let inv = 1.0 - u;
+        let ease_out = 1.0 - inv * inv * inv;
+        let smooth = boss_intro_smoothstep(u);
+        (smooth, ease_out, ease_out, smooth)
+    } else if p <= BOSS_INTRO_TEXT_OUT_START {
+        (1.0, 1.0, 1.0, 1.0)
+    } else {
+        let remain = (1.0 - exit_t).clamp(0.0, 1.0);
+        (out_fade, remain, remain, out_fade)
+    };
+
+    let (title_slide_in, title_drift, title_alpha) = if p <= BOSS_INTRO_TITLE_START {
+        (0.0, 0.0, 0.0)
+    } else if p < BOSS_INTRO_TITLE_IN_END {
+        let span = (BOSS_INTRO_TITLE_IN_END - BOSS_INTRO_TITLE_START).max(1e-4);
+        let u = ((p - BOSS_INTRO_TITLE_START) / span).clamp(0.0, 1.0);
+        let inv = 1.0 - u;
+        (1.0 - inv * inv * inv, 0.0, boss_intro_smoothstep(u))
+    } else if p <= BOSS_INTRO_TEXT_OUT_START {
+        let span = (BOSS_INTRO_TEXT_OUT_START - BOSS_INTRO_TITLE_IN_END).max(1e-4);
+        let drift = ((p - BOSS_INTRO_TITLE_IN_END) / span).clamp(0.0, 1.0);
+        (1.0, drift, 1.0)
+    } else {
+        (1.0, 1.0, out_fade)
+    };
+
+    let (flavor_slide_in, flavor_drift, flavor_alpha) = if p <= BOSS_INTRO_FLAVOR_START {
+        (0.0, 0.0, 0.0)
+    } else if p < BOSS_INTRO_FLAVOR_IN_END {
+        let span = (BOSS_INTRO_FLAVOR_IN_END - BOSS_INTRO_FLAVOR_START).max(1e-4);
+        let u = ((p - BOSS_INTRO_FLAVOR_START) / span).clamp(0.0, 1.0);
+        let inv = 1.0 - u;
+        (1.0 - inv * inv * inv, 0.0, boss_intro_smoothstep(u))
+    } else if p <= BOSS_INTRO_TEXT_OUT_START {
+        let span = (BOSS_INTRO_TEXT_OUT_START - BOSS_INTRO_FLAVOR_IN_END).max(1e-4);
+        let drift = ((p - BOSS_INTRO_FLAVOR_IN_END) / span).clamp(0.0, 1.0);
+        (1.0, drift, 1.0)
+    } else {
+        (1.0, 1.0, out_fade)
+    };
+
+    BossIntroChoreography {
+        bg_alpha,
+        bg_punch,
+        bar_slide,
+        title_slide_in,
+        title_drift,
+        title_alpha,
+        flavor_slide_in,
+        flavor_drift,
+        flavor_alpha,
+        exit_t,
+        freeze_alpha,
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct BossIntroPalette {
     bar_ink_rgb: [u8; 3],
@@ -5122,6 +5285,17 @@ impl BossIntroCardRuntime {
         raw.clamp(0.0, 1.0)
     }
 
+    /// Returns `true` on the tick where normalized playback crosses [`BOSS_INTRO_FLAVOR_START`]
+    /// (`prev_progress < BOSS_INTRO_FLAVOR_START <= self.progress()`), allowing callers to fire
+    /// the delayed `_FLAVORTEXT` audio sting in sync with the flavor-text punch-in.
+    pub fn just_crossed_flavor_beat(&self, prev_progress: f32) -> bool {
+        if !self.is_active() || !prev_progress.is_finite() || prev_progress < 0.0 {
+            return false;
+        }
+        let cur = self.progress();
+        prev_progress < BOSS_INTRO_FLAVOR_START && cur >= BOSS_INTRO_FLAVOR_START
+    }
+
     /// Returns the current renderable view snapshot when active, or `None` when idle.
     pub fn active_view(&self) -> Option<BossIntroCardView> {
         let spec = self.spec.as_ref().filter(|_| self.active)?;
@@ -5207,15 +5381,14 @@ fn push_boss_title_text(
 }
 
 /// Builds a Borderlands-style graphic-novel freeze-frame boss intro splash card
-/// (lane STORY-D2; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in presentation).
+/// (lanes STORY-D2 & P3-BOSS; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in presentation).
 ///
 /// Renders:
-/// - subtle freeze-frame comic vignette wash scaled by `view.freeze_alpha`;
-/// - widescreen top and bottom cinematic letterbox ink bars with theme accent edge rules;
-/// - a dramatic slanted/stepped comic-ink and saturated-accent title banner across the lower-left /
-///   mid-left third with oversized crisp drop-shadowed boss title and kinetic right speed lines;
-/// - a contrasting slanted tagline sub-strip when `view.tagline` is non-blank;
-/// - smooth slide-in (`0.0..0.18`), hold (`0.18..0.82`), and fade/slide-out (`0.82..1.0`).
+/// - subtle freeze-frame comic vignette wash scaled by `view.freeze_alpha` (no vertical sidebars);
+/// - 100% opaque solid matte black widescreen top and bottom letterbox bars with theme accent rules;
+/// - a dramatic slanted/stepped comic-ink and `Mati_TCText_*`-calibrated accent title banner driven
+///   by [`boss_intro_choreography`] (`InterpData_1` staggered title -> delayed flavor-text punch-in);
+/// - a contrasting slanted tagline sub-strip entering independently at [`BOSS_INTRO_FLAVOR_START`].
 ///
 /// Strictly clamps all emitted [`Rect`] coordinates inside `[0, width] x [0, height]` and returns an
 /// empty `Vec` on zero viewport, blank title, or non-finite / out-of-range progress.
@@ -5230,25 +5403,11 @@ pub fn rects_boss_intro_card(width: u32, height: u32, view: &BossIntroCardView) 
         return Vec::new();
     }
 
-    let p = view.progress;
-    let (slide_in_t, drift_t, exit_t, alpha_f, bar_slide) = if p < BOSS_INTRO_SLIDE_IN_END {
-        let u = (p / BOSS_INTRO_SLIDE_IN_END).clamp(0.0, 1.0);
-        let inv = 1.0 - u;
-        let ease_out = 1.0 - inv * inv * inv;
-        let alpha = boss_intro_smoothstep(u);
-        (ease_out, 0.0, 0.0, alpha, ease_out)
-    } else if p <= BOSS_INTRO_HOLD_END {
-        let hold_span = (BOSS_INTRO_HOLD_END - BOSS_INTRO_SLIDE_IN_END).max(1e-4);
-        let hold_u = ((p - BOSS_INTRO_SLIDE_IN_END) / hold_span).clamp(0.0, 1.0);
-        (1.0, hold_u, 0.0, 1.0, 1.0)
-    } else {
-        let u = ((p - BOSS_INTRO_HOLD_END) / (1.0 - BOSS_INTRO_HOLD_END)).clamp(0.0, 1.0);
-        let ease_in = u * u * u;
-        let alpha = 1.0 - boss_intro_smoothstep(u);
-        (1.0, 1.0, ease_in, alpha, 1.0 - ease_in)
-    };
-
-    if scale_alpha(255, alpha_f) == 0 {
+    let choreo = boss_intro_choreography(view.progress);
+    if scale_alpha(255, choreo.bg_alpha) == 0
+        && scale_alpha(255, choreo.title_alpha) == 0
+        && scale_alpha(255, choreo.flavor_alpha) == 0
+    {
         return Vec::new();
     }
 
@@ -5256,63 +5415,86 @@ pub fn rects_boss_intro_card(width: u32, height: u32, view: &BossIntroCardView) 
     let vp_scale = (h / 720.0).clamp(0.25, 1.8);
     let palette = boss_intro_palette(view.theme);
 
+    // 100% opaque solid matte black letterbox bars ([0.03, 0.03, 0.04, 1.0] -> [8, 8, 10, 255]).
     let bar_ink_col = [
         palette.bar_ink_rgb[0],
         palette.bar_ink_rgb[1],
         palette.bar_ink_rgb[2],
-        scale_alpha(248, alpha_f),
+        255,
     ];
+    let bar_rule_col = [
+        palette.accent_primary_rgb[0],
+        palette.accent_primary_rgb[1],
+        palette.accent_primary_rgb[2],
+        scale_alpha(252, choreo.bg_alpha),
+    ];
+
+    let title_alpha_f = choreo.title_alpha;
     let ink_bg_col = [
         palette.ink_bg_rgb[0],
         palette.ink_bg_rgb[1],
         palette.ink_bg_rgb[2],
-        scale_alpha(242, alpha_f),
+        scale_alpha(242, title_alpha_f),
     ];
     let drop_ink_col = [
         palette.bar_ink_rgb[0],
         palette.bar_ink_rgb[1],
         palette.bar_ink_rgb[2],
-        scale_alpha(206, alpha_f),
+        scale_alpha(206, title_alpha_f),
     ];
     let accent_primary_col = [
         palette.accent_primary_rgb[0],
         palette.accent_primary_rgb[1],
         palette.accent_primary_rgb[2],
-        scale_alpha(252, alpha_f),
+        scale_alpha(252, title_alpha_f),
     ];
     let accent_secondary_col = [
         palette.accent_secondary_rgb[0],
         palette.accent_secondary_rgb[1],
         palette.accent_secondary_rgb[2],
-        scale_alpha(246, alpha_f),
+        scale_alpha(246, title_alpha_f),
     ];
     let title_col = [
         palette.title_rgb[0],
         palette.title_rgb[1],
         palette.title_rgb[2],
-        scale_alpha(255, alpha_f),
+        scale_alpha(255, title_alpha_f),
+    ];
+
+    let flavor_alpha_f = choreo.flavor_alpha;
+    let tag_drop_col = [
+        palette.bar_ink_rgb[0],
+        palette.bar_ink_rgb[1],
+        palette.bar_ink_rgb[2],
+        scale_alpha(206, flavor_alpha_f),
     ];
     let tag_bg_col = [
         palette.tagline_bg_rgb[0],
         palette.tagline_bg_rgb[1],
         palette.tagline_bg_rgb[2],
-        scale_alpha(244, alpha_f),
+        scale_alpha(244, flavor_alpha_f),
+    ];
+    let tag_accent_col = [
+        palette.accent_secondary_rgb[0],
+        palette.accent_secondary_rgb[1],
+        palette.accent_secondary_rgb[2],
+        scale_alpha(246, flavor_alpha_f),
     ];
     let tag_text_col = [
         palette.tagline_text_rgb[0],
         palette.tagline_text_rgb[1],
         palette.tagline_text_rgb[2],
-        scale_alpha(255, alpha_f),
+        scale_alpha(255, flavor_alpha_f),
     ];
 
     let mut out = Vec::with_capacity(512);
 
-    // 1. Subtle freeze-frame comic vignette wash so the frozen boss stays readable behind the splash card.
+    // 1. Subtle freeze-frame comic wash so the frozen boss stays readable behind the splash card.
     let freeze_f = if view.freeze_alpha.is_finite() {
         view.freeze_alpha.clamp(0.0, 1.0)
     } else {
         0.0
-    } * alpha_f;
+    } * choreo.bg_alpha;
     let wash_a = scale_alpha(40, freeze_f);
     if wash_a > 0 {
         out.push(Rect::new(
@@ -5323,28 +5505,19 @@ pub fn rects_boss_intro_card(width: u32, height: u32, view: &BossIntroCardView) 
             [palette.ink_bg_rgb[0], palette.ink_bg_rgb[1], palette.ink_bg_rgb[2], wash_a],
         ));
     }
-    let edge_a = scale_alpha(66, freeze_f);
-    if edge_a > 0 {
-        let edge_w = (w * 0.035).clamp(4.0, 48.0);
-        let edge_col = [palette.bar_ink_rgb[0], palette.bar_ink_rgb[1], palette.bar_ink_rgb[2], edge_a];
-        out.push(Rect::new(0.0, 0.0, edge_w, h, edge_col));
-        out.push(Rect::new(w - edge_w, 0.0, w, h, edge_col));
-    }
 
-    // 2. Iconic widescreen cinematic letterbox ink bars (top + bottom) with theme accent rules.
+    // 2. Iconic widescreen cinematic letterbox bars (100% opaque solid matte black) with theme accent rules.
     let bar_h_max = h * 0.18;
     let bar_h_full = (h * 0.115).clamp(14.0_f32.min(bar_h_max), bar_h_max);
-    let bar_h = (bar_h_full * bar_slide).clamp(0.0, h * 0.22);
+    let bar_h = (bar_h_full * choreo.bar_slide).clamp(0.0, h * 0.22);
     let rule_h = (2.5 * vp_scale).clamp(1.0, 4.5);
     if bar_h >= 1.0 {
-        if bar_ink_col[3] > 0 {
-            out.push(Rect::new(0.0, 0.0, w, bar_h, bar_ink_col));
-            out.push(Rect::new(0.0, h - bar_h, w, h, bar_ink_col));
-        }
-        if accent_primary_col[3] > 0 {
+        out.push(Rect::new(0.0, 0.0, w, bar_h, bar_ink_col));
+        out.push(Rect::new(0.0, h - bar_h, w, h, bar_ink_col));
+        if bar_rule_col[3] > 0 {
             let eff_rule = rule_h.min(bar_h);
-            out.push(Rect::new(0.0, bar_h - eff_rule, w, bar_h, accent_primary_col));
-            out.push(Rect::new(0.0, h - bar_h, w, h - bar_h + eff_rule, accent_primary_col));
+            out.push(Rect::new(0.0, bar_h - eff_rule, w, bar_h, bar_rule_col));
+            out.push(Rect::new(0.0, h - bar_h, w, h - bar_h + eff_rule, bar_rule_col));
         }
     }
 
@@ -5418,143 +5591,149 @@ pub fn rects_boss_intro_card(width: u32, height: u32, view: &BossIntroCardView) 
         return out;
     }
 
-    // Smooth horizontal slide-in from left, gentle kinetic drift during hold, crisp slide-out on exit.
+    // Staged horizontal choreography driven by `boss_intro_choreography(view.progress)`.
     let rest_x0 = (w * 0.045).clamp(6.0, 88.0);
     let off_left_x = -(banner_w + slant_dx + flare_w + 18.0 * vp_scale);
-    let drift_px = drift_t * (8.0 * vp_scale).clamp(1.5, 14.0);
-    let exit_shift = exit_t * (banner_w * 0.65 + rest_x0 + slant_dx);
-    let banner_x0 = off_left_x + (rest_x0 - off_left_x) * slide_in_t + drift_px - exit_shift;
+    let drift_px = choreo.title_drift * (8.0 * vp_scale).clamp(1.5, 14.0);
+    let exit_shift = choreo.exit_t * (banner_w * 0.65 + rest_x0 + slant_dx);
+    let banner_x0 = off_left_x + (rest_x0 - off_left_x) * choreo.title_slide_in + drift_px - exit_shift;
 
     // 4. Dramatic slanted/stepped comic-ink and accent title banner.
-    let left_slant = slant_dx * 0.28;
-    let x0_top = banner_x0 + left_slant;
-    let x0_bot = banner_x0;
-    let x1_top = banner_x0 + banner_w + slant_dx;
-    let x1_bot = banner_x0 + banner_w;
-    let drop_off_x = (7.0 * vp_scale).clamp(2.0, 13.0);
-    let drop_off_y = (6.0 * vp_scale).clamp(2.0, 11.0);
+    if scale_alpha(255, title_alpha_f) > 0 {
+        let left_slant = slant_dx * 0.28;
+        let x0_top = banner_x0 + left_slant;
+        let x0_bot = banner_x0;
+        let x1_top = banner_x0 + banner_w + slant_dx;
+        let x1_bot = banner_x0 + banner_w;
+        let drop_off_x = (7.0 * vp_scale).clamp(2.0, 13.0);
+        let drop_off_y = (6.0 * vp_scale).clamp(2.0, 11.0);
 
-    // Offset heavy comic-ink drop-plate behind the banner.
-    push_slanted_slab(
-        &mut out,
-        x0_top + drop_off_x,
-        x1_top + flare_w + drop_off_x,
-        x0_bot + drop_off_x,
-        x1_bot + flare_w + drop_off_x,
-        banner_y0 + drop_off_y,
-        banner_y1 + drop_off_y,
-        BOSS_INTRO_SLANT_SLICES,
-        drop_ink_col,
-    );
+        // Offset heavy comic-ink drop-plate behind the banner.
+        push_slanted_slab(
+            &mut out,
+            x0_top + drop_off_x,
+            x1_top + flare_w + drop_off_x,
+            x0_bot + drop_off_x,
+            x1_bot + flare_w + drop_off_x,
+            banner_y0 + drop_off_y,
+            banner_y1 + drop_off_y,
+            BOSS_INTRO_SLANT_SLICES,
+            drop_ink_col,
+        );
 
-    // Saturated primary accent slash extending past the slanted right cut.
-    push_slanted_slab(
-        &mut out,
-        x0_top - (2.0 * vp_scale).clamp(1.0, 4.0),
-        x1_top + flare_w,
-        x0_bot - (2.0 * vp_scale).clamp(1.0, 4.0),
-        x1_bot + flare_w,
-        banner_y0 - (2.0 * vp_scale).clamp(1.0, 4.0),
-        banner_y1 + (2.0 * vp_scale).clamp(1.0, 4.0),
-        BOSS_INTRO_SLANT_SLICES,
-        accent_primary_col,
-    );
+        // Saturated primary accent slash extending past the slanted right cut.
+        push_slanted_slab(
+            &mut out,
+            x0_top - (2.0 * vp_scale).clamp(1.0, 4.0),
+            x1_top + flare_w,
+            x0_bot - (2.0 * vp_scale).clamp(1.0, 4.0),
+            x1_bot + flare_w,
+            banner_y0 - (2.0 * vp_scale).clamp(1.0, 4.0),
+            banner_y1 + (2.0 * vp_scale).clamp(1.0, 4.0),
+            BOSS_INTRO_SLANT_SLICES,
+            accent_primary_col,
+        );
 
-    // Crisp secondary highlight slash tucked along the slanted leading edge.
-    push_slanted_slab(
-        &mut out,
-        x1_top - bevel_w,
-        x1_top + bevel_w,
-        x1_bot - bevel_w,
-        x1_bot + bevel_w,
-        banner_y0,
-        banner_y1,
-        BOSS_INTRO_SLANT_SLICES,
-        accent_secondary_col,
-    );
+        // Crisp secondary highlight slash tucked along the slanted leading edge.
+        push_slanted_slab(
+            &mut out,
+            x1_top - bevel_w,
+            x1_top + bevel_w,
+            x1_bot - bevel_w,
+            x1_bot + bevel_w,
+            banner_y0,
+            banner_y1,
+            BOSS_INTRO_SLANT_SLICES,
+            accent_secondary_col,
+        );
 
-    // Main deep-ink slanted banner body.
-    push_slanted_slab(
-        &mut out,
-        x0_top,
-        x1_top,
-        x0_bot,
-        x1_bot,
-        banner_y0,
-        banner_y1,
-        BOSS_INTRO_SLANT_SLICES,
-        ink_bg_col,
-    );
+        // Main deep-ink slanted banner body.
+        push_slanted_slab(
+            &mut out,
+            x0_top,
+            x1_top,
+            x0_bot,
+            x1_bot,
+            banner_y0,
+            banner_y1,
+            BOSS_INTRO_SLANT_SLICES,
+            ink_bg_col,
+        );
 
-    // Bold left anchor accent stripe + razor secondary inner edge.
-    push_slanted_slab(
-        &mut out,
-        x0_top,
-        x0_top + left_stripe_w,
-        x0_bot,
-        x0_bot + left_stripe_w,
-        banner_y0,
-        banner_y1,
-        BOSS_INTRO_SLANT_SLICES,
-        accent_primary_col,
-    );
-    let inner_trim = (2.5 * vp_scale).clamp(1.0, 4.5);
-    push_slanted_slab(
-        &mut out,
-        x0_top + left_stripe_w,
-        x0_top + left_stripe_w + inner_trim,
-        x0_bot + left_stripe_w,
-        x0_bot + left_stripe_w + inner_trim,
-        banner_y0,
-        banner_y1,
-        BOSS_INTRO_SLANT_SLICES,
-        accent_secondary_col,
-    );
+        // Bold left anchor accent stripe + razor secondary inner edge.
+        push_slanted_slab(
+            &mut out,
+            x0_top,
+            x0_top + left_stripe_w,
+            x0_bot,
+            x0_bot + left_stripe_w,
+            banner_y0,
+            banner_y1,
+            BOSS_INTRO_SLANT_SLICES,
+            accent_primary_col,
+        );
+        let inner_trim = (2.5 * vp_scale).clamp(1.0, 4.5);
+        push_slanted_slab(
+            &mut out,
+            x0_top + left_stripe_w,
+            x0_top + left_stripe_w + inner_trim,
+            x0_bot + left_stripe_w,
+            x0_bot + left_stripe_w + inner_trim,
+            banner_y0,
+            banner_y1,
+            BOSS_INTRO_SLANT_SLICES,
+            accent_secondary_col,
+        );
 
-    // Graphic-novel kinetic speed lines trailing off the right slanted cut.
-    let speed_a = scale_alpha(205, alpha_f);
-    if speed_a > 0 {
-        let speed_col = [
-            palette.accent_secondary_rgb[0],
-            palette.accent_secondary_rgb[1],
-            palette.accent_secondary_rgb[2],
-            speed_a,
-        ];
-        let speed_h = (2.2 * vp_scale).clamp(1.0, 4.0);
-        let speed_rows = [
-            (0.22_f32, 54.0_f32 * vp_scale),
-            (0.50_f32, 34.0_f32 * vp_scale),
-            (0.76_f32, 46.0_f32 * vp_scale),
-        ];
-        for (frac_y, len) in speed_rows {
-            let sy = banner_y0 + (banner_y1 - banner_y0) * frac_y;
-            let edge_x = (x1_top + (x1_bot - x1_top) * frac_y) + flare_w + (5.0 * vp_scale).clamp(2.0, 9.0);
-            out.push(Rect::new(edge_x, sy - speed_h * 0.5, edge_x + len, sy + speed_h * 0.5, speed_col));
+        // Graphic-novel kinetic speed lines trailing off the right slanted cut.
+        let speed_a = scale_alpha(205, title_alpha_f);
+        if speed_a > 0 {
+            let speed_col = [
+                palette.accent_secondary_rgb[0],
+                palette.accent_secondary_rgb[1],
+                palette.accent_secondary_rgb[2],
+                speed_a,
+            ];
+            let speed_h = (2.2 * vp_scale).clamp(1.0, 4.0);
+            let speed_rows = [
+                (0.22_f32, 54.0_f32 * vp_scale),
+                (0.50_f32, 34.0_f32 * vp_scale),
+                (0.76_f32, 46.0_f32 * vp_scale),
+            ];
+            for (frac_y, len) in speed_rows {
+                let sy = banner_y0 + (banner_y1 - banner_y0) * frac_y;
+                let edge_x = (x1_top + (x1_bot - x1_top) * frac_y) + flare_w + (5.0 * vp_scale).clamp(2.0, 9.0);
+                out.push(Rect::new(edge_x, sy - speed_h * 0.5, edge_x + len, sy + speed_h * 0.5, speed_col));
+            }
         }
+
+        // 5. Oversized crisp drop-shadowed boss title inside the dark ink slab.
+        let title_x = x0_bot + left_stripe_w + pad_x;
+        let title_y = banner_y0 + ((banner_y1 - banner_y0) - title_h) * 0.5;
+        push_boss_title_text(
+            &mut out,
+            title_x,
+            title_y,
+            title_scale,
+            &fitted_title,
+            title_col,
+            palette.bar_ink_rgb,
+            palette.accent_primary_rgb,
+            title_alpha_f,
+        );
     }
 
-    // 5. Oversized crisp drop-shadowed boss title inside the dark ink slab.
-    let title_x = x0_bot + left_stripe_w + pad_x;
-    let title_y = banner_y0 + ((banner_y1 - banner_y0) - title_h) * 0.5;
-    push_boss_title_text(
-        &mut out,
-        title_x,
-        title_y,
-        title_scale,
-        &fitted_title,
-        title_col,
-        palette.bar_ink_rgb,
-        palette.accent_primary_rgb,
-        alpha_f,
-    );
-
-    // 6. Contrasting slanted tagline sub-strip tucked tightly below the title banner.
-    if has_tagline && !fitted_tagline.is_empty() {
+    // 6. Contrasting slanted tagline sub-strip punching in independently at BOSS_INTRO_FLAVOR_START.
+    if has_tagline && !fitted_tagline.is_empty() && scale_alpha(255, flavor_alpha_f) > 0 {
         let tag_y0 = banner_y1 + tag_gap;
         let tag_y1 = tag_y0 + tag_strip_h;
         let tag_w_total = (tag_tab_w + tag_pad_x * 2.0 + tag_w + tag_slant_dx * 0.5)
             .clamp((w * 0.20).min(max_tag_banner_w), max_tag_banner_w);
-        let tag_x0 = banner_x0 + left_stripe_w * 0.85;
+        let tag_rest_x0 = rest_x0 + left_stripe_w * 0.85;
+        let tag_off_left_x = -(tag_w_total + tag_slant_dx + 18.0 * vp_scale);
+        let tag_drift_px = choreo.flavor_drift * (6.0 * vp_scale).clamp(1.0, 11.0);
+        let tag_exit_shift = choreo.exit_t * (tag_w_total * 0.65 + tag_rest_x0 + tag_slant_dx);
+        let tag_x0 = tag_off_left_x + (tag_rest_x0 - tag_off_left_x) * choreo.flavor_slide_in + tag_drift_px - tag_exit_shift;
         let tag_left_slant = tag_slant_dx * 0.28;
         let tx0_top = tag_x0 + tag_left_slant;
         let tx0_bot = tag_x0;
@@ -5571,7 +5750,7 @@ pub fn rects_boss_intro_card(width: u32, height: u32, view: &BossIntroCardView) 
             tag_y0 + t_drop,
             tag_y1 + t_drop,
             BOSS_INTRO_TAG_SLANT_SLICES,
-            drop_ink_col,
+            tag_drop_col,
         );
         push_slanted_slab(
             &mut out,
@@ -5593,12 +5772,11 @@ pub fn rects_boss_intro_card(width: u32, height: u32, view: &BossIntroCardView) 
             tag_y0,
             tag_y1,
             BOSS_INTRO_TAG_SLANT_SLICES,
-            accent_secondary_col,
+            tag_accent_col,
         );
 
         let tag_text_x = tx0_bot + tag_tab_w + tag_pad_x;
         let tag_text_y = tag_y0 + (tag_strip_h - tag_h) * 0.5;
-        // Dark ink text on bright gold (HyperionGold) reads crisper without a muddy dark shadow.
         let light_tagline_text = palette.tagline_text_rgb[0] > 128
             || palette.tagline_text_rgb[1] > 128
             || palette.tagline_text_rgb[2] > 128;
@@ -8363,6 +8541,197 @@ mod tests {
         assert!(early_game_boss_intro_spec("   ").is_none());
         assert!(early_game_boss_intro_spec("synth_unknown_boss").is_none());
         assert!(early_game_boss_intro_spec("unregistered_encounter").is_none());
+    }
+
+    #[test]
+    fn boss_intro_choreography_matches_interpdata_stages_and_bounds() {
+        assert!((BOSS_INTRO_MATINEE_DURATION_SEC - 4.65).abs() < 1e-6);
+
+        // Endpoints and non-finite inputs produce zeroed choreography.
+        for edge in [-0.5, 0.0, 1.0, 1.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(boss_intro_choreography(edge), BossIntroChoreography::default());
+        }
+
+        // Before title start (0.02 < 0.043): background/bars punching in, title & flavor still hidden.
+        let c_bg = boss_intro_choreography(0.02);
+        assert!(c_bg.bg_alpha > 0.0 && c_bg.bg_alpha < 1.0);
+        assert!(c_bg.bg_punch > 0.0 && c_bg.bar_slide > 0.0);
+        assert_eq!(c_bg.title_alpha, 0.0);
+        assert_eq!(c_bg.title_slide_in, 0.0);
+        assert_eq!(c_bg.flavor_alpha, 0.0);
+        assert_eq!(c_bg.flavor_slide_in, 0.0);
+        assert_eq!(c_bg.exit_t, 0.0);
+
+        // During title slide-in (0.065 in 0.043..0.086): title rising, flavor still hidden.
+        let c_title_in = boss_intro_choreography(0.065);
+        assert!(c_title_in.title_alpha > 0.0 && c_title_in.title_alpha < 1.0);
+        assert!(c_title_in.title_slide_in > 0.0 && c_title_in.title_slide_in < 1.0);
+        assert_eq!(c_title_in.flavor_alpha, 0.0);
+
+        // After title settled but before flavor beat (0.20 in 0.086..0.301): title full, flavor still 0.
+        let c_pre_flavor = boss_intro_choreography(0.20);
+        assert_eq!(c_pre_flavor.bg_alpha, 1.0);
+        assert_eq!(c_pre_flavor.bar_slide, 1.0);
+        assert_eq!(c_pre_flavor.title_alpha, 1.0);
+        assert_eq!(c_pre_flavor.title_slide_in, 1.0);
+        assert!(c_pre_flavor.title_drift > 0.0 && c_pre_flavor.title_drift < 1.0);
+        assert_eq!(c_pre_flavor.flavor_alpha, 0.0);
+        assert_eq!(c_pre_flavor.flavor_slide_in, 0.0);
+
+        // During flavor punch-in (0.32 in 0.301..0.339): flavor rises rapidly.
+        let c_flavor_in = boss_intro_choreography(0.32);
+        assert!(c_flavor_in.flavor_alpha > 0.0 && c_flavor_in.flavor_alpha < 1.0);
+        assert!(c_flavor_in.flavor_slide_in > 0.0 && c_flavor_in.flavor_slide_in < 1.0);
+
+        // Hold phase (0.60 in 0.339..0.946): everything settled, both drifting smoothly.
+        let c_hold = boss_intro_choreography(0.60);
+        assert_eq!(c_hold.bg_alpha, 1.0);
+        assert_eq!(c_hold.bar_slide, 1.0);
+        assert_eq!(c_hold.title_alpha, 1.0);
+        assert_eq!(c_hold.flavor_alpha, 1.0);
+        assert_eq!(c_hold.freeze_alpha, 1.0);
+        assert!(c_hold.title_drift > c_pre_flavor.title_drift);
+        assert!(c_hold.flavor_drift > 0.0 && c_hold.flavor_drift < 1.0);
+        assert_eq!(c_hold.exit_t, 0.0);
+
+        // Unified exit (0.97 > 0.946): exit_t increases, alphas decay cleanly.
+        let c_exit = boss_intro_choreography(0.97);
+        assert!(c_exit.exit_t > 0.0 && c_exit.exit_t < 1.0);
+        assert!(c_exit.bg_alpha > 0.0 && c_exit.bg_alpha < 1.0);
+        assert!(c_exit.title_alpha > 0.0 && c_exit.title_alpha < 1.0);
+        assert!(c_exit.flavor_alpha > 0.0 && c_exit.flavor_alpha < 1.0);
+        assert!(c_exit.bar_slide > 0.0 && c_exit.bar_slide < 1.0);
+    }
+
+    #[test]
+    fn boss_intro_runtime_just_crossed_flavor_beat_fires_once() {
+        let mut rt = BossIntroCardRuntime::new();
+        assert!(!rt.just_crossed_flavor_beat(0.0));
+
+        rt.trigger(
+            BossIntroCardSpec::new(
+                "synth_matinee_boss",
+                "SYNTH MATINEE",
+                "DELAYED FLAVOR BEAT",
+                BossIntroCardTheme::ArcticBeast,
+            )
+            .with_duration(BOSS_INTRO_MATINEE_DURATION_SEC),
+        );
+
+        let mut crossed = 0usize;
+        for _ in 0..300 {
+            if !rt.is_active() {
+                break;
+            }
+            let prev = rt.progress();
+            rt.step(1.0 / 60.0);
+            if rt.just_crossed_flavor_beat(prev) {
+                crossed += 1;
+                assert!(prev < BOSS_INTRO_FLAVOR_START);
+                assert!(rt.progress() >= BOSS_INTRO_FLAVOR_START);
+            }
+        }
+        assert_eq!(crossed, 1, "flavor beat must fire exactly once across matinee playback");
+
+        // Non-finite or negative prev_progress is rejected cleanly.
+        rt.trigger(
+            BossIntroCardSpec::new(
+                "synth_matinee_boss",
+                "SYNTH MATINEE",
+                "DELAYED FLAVOR BEAT",
+                BossIntroCardTheme::PyroCaptain,
+            )
+            .with_duration(BOSS_INTRO_MATINEE_DURATION_SEC),
+        );
+        rt.step(BOSS_INTRO_MATINEE_DURATION_SEC * 0.5);
+        assert!(!rt.just_crossed_flavor_beat(f32::NAN));
+        assert!(!rt.just_crossed_flavor_beat(-0.1));
+        assert!(!rt.just_crossed_flavor_beat(BOSS_INTRO_FLAVOR_START));
+        assert!(rt.just_crossed_flavor_beat(0.0));
+    }
+
+    #[test]
+    fn boss_intro_theme_hex_colors_match_calibrated_mati_tctext_palettes() {
+        let arctic = boss_intro_theme_hex_colors(BossIntroCardTheme::ArcticBeast);
+        assert_eq!(arctic.accent_primary, "#1E82FF");
+        assert_eq!(arctic.accent_secondary, "#FF6B1A");
+        assert_eq!(arctic.title_text, "#F5FAFF");
+        assert_eq!(arctic.tagline_text, "#B8D4FF");
+        assert_eq!(arctic.plate_bg, "#0F131A");
+        assert_eq!(arctic.tagline_bg, "#101B2E");
+        assert_eq!(arctic.ink, "#060608");
+
+        let crimson = boss_intro_theme_hex_colors(BossIntroCardTheme::CrimsonBandit);
+        assert_eq!(crimson.accent_primary, "#FFE624");
+        assert_eq!(crimson.accent_secondary, "#FF9E1B");
+        assert_eq!(crimson.title_text, "#F7FEFF");
+        assert_eq!(crimson.tagline_text, "#FFE624");
+        assert_eq!(crimson.plate_bg, "#121214");
+        assert_eq!(crimson.tagline_bg, "#1C1612");
+        assert_eq!(crimson.ink, "#060608");
+
+        let pyro = boss_intro_theme_hex_colors(BossIntroCardTheme::PyroCaptain);
+        assert_eq!(pyro.accent_primary, "#FF4B52");
+        assert_eq!(pyro.accent_secondary, "#FFD028");
+        assert_eq!(pyro.title_text, "#FAFFFC");
+        assert_eq!(pyro.tagline_text, "#FFD028");
+        assert_eq!(pyro.plate_bg, "#120A08");
+        assert_eq!(pyro.tagline_bg, "#21100C");
+        assert_eq!(pyro.ink, "#060608");
+
+        let hyperion = boss_intro_theme_hex_colors(BossIntroCardTheme::HyperionGold);
+        assert_eq!(hyperion.accent_primary, "#FAC424");
+        assert_eq!(hyperion.accent_secondary, "#5AD0FF");
+        assert_eq!(hyperion.title_text, "#FFFFFF");
+        assert_eq!(hyperion.tagline_text, "#E8EEF6");
+        assert_eq!(hyperion.plate_bg, "#0E0F14");
+        assert_eq!(hyperion.tagline_bg, "#151924");
+        assert_eq!(hyperion.ink, "#060608");
+    }
+
+    #[test]
+    fn rects_boss_intro_card_has_solid_opaque_letterbox_zero_sidebars_and_staggered_flavor() {
+        let make_view = |progress: f32| BossIntroCardView {
+            boss_id: "synth_frost_warden".to_string(),
+            title: "FROST WARDEN".to_string(),
+            tagline: "SYNTHETIC DELAYED TAGLINE".to_string(),
+            theme: BossIntroCardTheme::ArcticBeast,
+            progress,
+            freeze_alpha: 1.0,
+        };
+
+        // 1. Mid-hold: top & bottom letterbox bars are 100% opaque solid matte black (alpha == 255)
+        //    and there are ZERO stray full-height vertical sidebars on left/right edges.
+        let hold = rects_boss_intro_card(1280, 720, &make_view(0.55));
+        let top_bar = hold
+            .iter()
+            .find(|r| r.x0 == 0.0 && r.x1 == 1280.0 && r.y0 == 0.0 && r.y1 > 40.0 && r.y1 < 200.0)
+            .expect("expected full-width top letterbox bar");
+        let bot_bar = hold
+            .iter()
+            .find(|r| r.x0 == 0.0 && r.x1 == 1280.0 && r.y1 == 720.0 && r.y0 > 520.0 && r.y0 < 680.0)
+            .expect("expected full-width bottom letterbox bar");
+        assert_eq!(top_bar.srgb, [8, 8, 10, 255], "top letterbox bar must be 100% opaque matte black");
+        assert_eq!(bot_bar.srgb, [8, 8, 10, 255], "bottom letterbox bar must be 100% opaque matte black");
+
+        let has_vertical_sidebar = hold.iter().any(|r| {
+            let full_h = r.y0 <= 1.0 && r.y1 >= 719.0;
+            let narrow_edge = (r.x0 <= 1.0 && r.x1 <= 100.0) || (r.x0 >= 1180.0 && r.x1 >= 1279.0);
+            full_h && narrow_edge
+        });
+        assert!(
+            !has_vertical_sidebar,
+            "boss intro card must emit zero vertical edge sidebars"
+        );
+
+        // 2. Staggered entrance: at progress 0.15 (after title in, before BOSS_INTRO_FLAVOR_START),
+        //    title is visible while tagline strip has not entered yet, so mid-hold emits strictly more rects.
+        let pre_flavor = rects_boss_intro_card(1280, 720, &make_view(0.15));
+        assert!(pre_flavor.len() > 80, "title banner + opaque letterbox bars present at 0.15");
+        assert!(
+            hold.len() > pre_flavor.len() + 30,
+            "delayed flavor tagline should add slab + glyph rects after BOSS_INTRO_FLAVOR_START"
+        );
     }
 }
 
