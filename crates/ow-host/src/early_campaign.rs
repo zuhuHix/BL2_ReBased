@@ -41,7 +41,7 @@ use ow_assets::localization::GameTextCatalog;
 use ow_assets::scene::Scene;
 use ow_assets::story_cast::{StoryActorArchetype, StoryAnimRole};
 use ow_assets::swf_movie::resolve_echo_portrait_url;
-use ow_core::DetSet;
+use ow_core::{DetMap, DetSet};
 use ow_core::num::{atan2_f64, cos_f64, sin_f64, sqrt_f64};
 use ow_mission::interactive::PLAYER_INTERACTION_DISTANCE;
 use ow_object::prefix::PropertyPrefix;
@@ -56,7 +56,7 @@ use ow_save::{CampaignChapter, CampaignSaveState, MissionSaveStatus, encode_camp
 
 use crate::audio::DialogLineRequest;
 use crate::doors::{
-    DoorLockState, DoorsState, StoryInteractEvent, StoryInteractable, StoryInteractableKind,
+    Door, DoorLockState, DoorsState, StoryInteractEvent, StoryInteractable, StoryInteractableKind,
     StoryInteractableState, StoryInteractablesState, TurretState, apply_events_to_doors,
 };
 use crate::loot::LootBeamVisual;
@@ -138,8 +138,17 @@ pub const INTERACTABLE_THREE_HORNS_CATCH_A_RIDE: &str = "three_horns_catch_a_rid
 /// Chapter 3 Reiss Power Core pickup ID (`UNVERIFIED` host stand-in).
 pub const INTERACTABLE_REISS_POWER_CORE: &str = "reiss_power_core";
 
-/// Chapter 1 exit gate door tag (`UNVERIFIED` host stand-in).
+/// Chapter 1 inner power-switch door tag (`BugBuildingsDoor` near `GenericButton`; `UNVERIFIED`
+/// host stand-in).
 pub const DOOR_TAG_GLACIAL_GATE: &str = "glacial_gate";
+/// Chapter 1 courtyard main gate door tag (`FlyntMainGate`; `UNVERIFIED` host stand-in).
+pub const DOOR_TAG_GLACIAL_COURTYARD_GATE: &str = "glacial_courtyard_gate";
+/// Chapter 1 Claptrap's Place back exit door tag (`BanditDoorVar2Door` leading to Frostbite
+/// Crevasse; `UNVERIFIED` host stand-in).
+pub const DOOR_TAG_GLACIAL_BACK_EXIT: &str = "glacial_back_exit";
+/// Chapter 1 Claptrap's Place front entrance door tag (`BanditDoorVar2Door` auto-opened by
+/// Claptrap; always unlocked so the player is never trapped; `UNVERIFIED` host stand-in).
+pub const DOOR_TAG_GLACIAL_FRONT_DOOR: &str = "glacial_front_door";
 /// Chapter 2 Liar's Berg powered barrier door tag (`UNVERIFIED` host stand-in).
 pub const DOOR_TAG_LIARS_BERG_BARRIER: &str = "liars_berg_barrier";
 /// Chapter 2 Boom & Bewm arena exit gate door tag (`UNVERIFIED` host stand-in).
@@ -183,12 +192,37 @@ const CLAPTRAP_RUMMAGE_SFX_SHOVEL_OUT: &str = "Ak_Play_Seq_Ep01_Claptrap_Shovel_
 const CLAPTRAP_ECHO_PICKUP_SFX: &str = "Ak_Play_Seq_Ep01_Claptrap_Pickup_Echo";
 const WEAPON_LOCKER_OPEN_SFX: &str = "Ak_Play_Hyperion_WeaponsLocker_open";
 const CLAPTRAP_EYE_PICKUP_SFX: &str = "Ak_Play_Obj_Pickup_Claptraps_Eye";
-/// Verified BL2 Wwise Knuckle Dragger boss titlecard sting confirmed in `Glacial_Dynamic.upk`
-/// (`UNVERIFIED` live-game timing).
+/// Verified BL2 Wwise Knuckle Dragger boss titlecard & eye-stolen stings confirmed in
+/// `Glacial_Dynamic.upk` and `Audio_Banks.pck` (`UNVERIFIED` live-game timing except flavor-text
+/// progress `0.301` = `1.40 / 4.65 s` from `Glacial_Dynamic.upk` `InterpData_1`).
 const KNUCKLE_DRAGGER_TITLECARD_SFX: &str = "Ak_Play_Cin_Titlecard_Knuckledragger";
+const KNUCKLE_DRAGGER_FLAVORTEXT_SFX: &str = "Ak_Play_Cin_Titlecard_Knuckledragger_FLAVORTEXT";
+const CLAPTRAP_EYE_STOLEN_SFX: &str = "Ak_Play_Cin_Claptrap_Eye_Stolen";
+/// Verified BL2 Wwise Claptrap locomotion and servo/foley cues confirmed `SFX=True` in
+/// `Audio_Banks.pck` (cadence & cooldowns are **UNVERIFIED** host heuristics).
+const CLAPTRAP_RUN_START_SFX: &str = "Ak_Play_Claptrap_Run_Start_V2";
+const CLAPTRAP_RUN_SHORT_SFX: [&str; 3] = [
+    "Ak_Play_Claptrap_Run_Short_1a",
+    "Ak_Play_Claptrap_Run_Short_point7",
+    "Ak_Play_Claptrap_Run_Short_point5",
+];
+const CLAPTRAP_RUN_END_SFX: &str = "Ak_Play_Claptrap_Run_End_V2";
+const CLAPTRAP_SERVO_HEAVY_SFX: &str = "Ak_Play_CT_ServoHeavy_Single_01";
+const CLAPTRAP_SERVO_LIGHT_SFX: &str = "Ak_Play_CT_ServoLight_SingleShort";
+const CLAPTRAP_SHOULDER_SFX: &str = "Ak_Play_CT_Shoulder";
+const CLAPTRAP_TYPING_SFX: &str = "Ak_Play_Fol_Claptrap_Typing";
+const CLAPTRAP_FLAPS_SFX: &str = "Ak_Play_Claptrap_Flaps";
+const CLAPTRAP_SERVO_POOL: [&str; 5] = [
+    CLAPTRAP_SERVO_HEAVY_SFX,
+    CLAPTRAP_SERVO_LIGHT_SFX,
+    CLAPTRAP_SHOULDER_SFX,
+    CLAPTRAP_FLAPS_SFX,
+    CLAPTRAP_TYPING_SFX,
+];
 /// Verified BL2 Wwise power-switch, blast-door, and Bullymong/Knuckle Dragger combat audio events
 /// confirmed in `Glacial_Dynamic.upk` (`UNVERIFIED` live-game attenuation & trigger timing).
 const POWER_SWITCH_CONFIRM_SFX: &str = "Ak_Play_Obj_Button_Success";
+const QUICK_DOOR_OPEN_SFX: &str = "Ak_Play_Obj_Door_Open_Quick";
 const METAL_GATE_OPEN_SFX: &str = "Ak_Play_Obj_Door_Open_Metal_Big";
 const BULLYMONG_VOX_ROAR_SFX: &str = "Ak_Play_Mon_BMong_Vox_Roar";
 const BULLYMONG_VOX_MELEE_SFX: &str = "Ak_Play_Mon_BMong_Vox_Melee";
@@ -201,6 +235,30 @@ const BULLYMONG_VOX_DEATH_SFX: &str = "Ak_Play_Mon_BMong_Vox_Death";
 const PISTOL_CABINET_DOOR_OPEN_DURATION_SEC: f32 = 0.55;
 /// Maximum number of cooked Frostbite Crevasse Bullymong dens retained in [`CookedChapter1Anchors`].
 pub const MAX_CHAPTER1_BULLYMONG_DENS: usize = 6;
+/// Maximum number of cooked `WillowAIMoveNode` / `WillowWaypoint` nodes retained in
+/// [`CookedChapter1Anchors`] (`Copy`-safe fixed storage; **UNVERIFIED** host bound).
+pub const MAX_CHAPTER1_MOVE_NODES: usize = 128;
+/// Maximum number of `PreviousNodes` links retained per cooked AI move node.
+pub const MAX_MOVE_NODE_PREV_LINKS: usize = 4;
+/// Claptrap locomotion speed (`STANCE_Run`, uu/s; **UNVERIFIED** host heuristic).
+const CLAPTRAP_MOVE_SPEED_UU_PER_SEC: f64 = 240.0;
+/// Distance (uu) beyond which Claptrap pauses mid-route and waves for a lagging player
+/// (**UNVERIFIED** host heuristic).
+const CLAPTRAP_WAIT_PLAYER_DIST_UU: f64 = 900.0;
+/// Cadence (seconds) for Claptrap's `Run_Short_*` rolling bursts while moving (**UNVERIFIED**).
+const CLAPTRAP_MOVE_AUDIO_INTERVAL_SEC: f32 = 1.6;
+/// Minimum cooldown (seconds) between Claptrap servo/foley gesture cues so cues never stack
+/// (**UNVERIFIED**).
+const CLAPTRAP_SERVO_AUDIO_COOLDOWN_SEC: f32 = 1.6;
+/// Distance (uu) at which Claptrap auto-opens Claptrap's Place front entrance door (**UNVERIFIED**).
+const CLAPTRAP_FRONT_DOOR_OPEN_RANGE_UU: f64 = 320.0;
+/// Normalized Knuckle Dragger titlecard progress (`1.40 / 4.65 s`, verified in `Glacial_Dynamic.upk`
+/// `InterpData_1`) at which `Ak_Play_Cin_Titlecard_Knuckledragger_FLAVORTEXT` fires.
+const KNUCKLE_DRAGGER_FLAVORTEXT_PROGRESS: f32 = 0.301;
+/// Flanking Bullymong minion spawn offsets relative to Knuckle Dragger (`>= 240 uu` lateral
+/// separation so the right-hand minion never clips Knuckle Dragger's arm; **UNVERIFIED**).
+const KD_FLANK_MONGLET_FORWARD_OFFSET_UU: f32 = -140.0;
+const KD_FLANK_MONGLET_LATERAL_OFFSET_UU: f32 = 260.0;
 /// Sight/aggro trigger distance (uu) for one-shot boss intro cards (`UNVERIFIED`).
 const BOSS_INTRO_TRIGGER_RANGE_UU: f32 = 1_200.0;
 /// Distance (uu) within which hostile story actors orient and engage the player (`UNVERIFIED`).
@@ -467,8 +525,48 @@ pub struct EarlyCampaignDamageOutcome {
 
 /// Dynamically discovered runtime world-space coordinates (`[x, y, z]` uu) for Chapter 1
 /// (`Glacial_P` / Windshear Waste) story landmarks read from the loaded [`Scene`]'s `.upk`
+/// One dynamically discovered `WillowGame.WillowAIMoveNode` or `WillowGame.WillowWaypoint` export
+/// read from loaded `.upk` packages (`Location`, `Rotation` yaw, and resolved `PreviousNodes`
+/// links within [`CookedChapter1Anchors::move_nodes`]; **UNVERIFIED** host extraction).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CookedAiMoveNode {
+    /// World-space position (`[x, y, z]` uu).
+    pub location_uu: [f32; 3],
+    /// Facing yaw in radians converted from cooked `Rotation.Yaw` (UE3 rotator units).
+    pub yaw_rad: f32,
+    /// Indices into [`CookedChapter1Anchors::move_nodes`] referenced by `PreviousNodes`
+    /// (`u16::MAX` marks an unused slot).
+    pub prev_indices: [u16; MAX_MOVE_NODE_PREV_LINKS],
+    /// Number of valid entries in [`Self::prev_indices`] (`0..=MAX_MOVE_NODE_PREV_LINKS`).
+    pub prev_count: u8,
+    /// `true` for `WillowAIMoveNode`, `false` for `WillowWaypoint`.
+    pub is_ai_move_node: bool,
+}
+
+impl Default for CookedAiMoveNode {
+    fn default() -> Self {
+        Self {
+            location_uu: [0.0; 3],
+            yaw_rad: 0.0,
+            prev_indices: [u16::MAX; MAX_MOVE_NODE_PREV_LINKS],
+            prev_count: 0,
+            is_ai_move_node: false,
+        }
+    }
+}
+
+impl CookedAiMoveNode {
+    /// Returns the populated slice of resolved `PreviousNodes` indices.
+    pub fn prev_indices_slice(&self) -> &[u16] {
+        let count = usize::from(self.prev_count).min(MAX_MOVE_NODE_PREV_LINKS);
+        &self.prev_indices[..count]
+    }
+}
+
+/// Dynamically discovered runtime world-space coordinates (`[x, y, z]` uu) for Chapter 1
+/// (`Glacial_P` / Windshear Waste) story landmarks read from the loaded [`Scene`]'s `.upk`
 /// packages (`UNVERIFIED` host anchor mapping; zero hardcoded map coordinates).
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CookedChapter1Anchors {
     /// Placed `WillowAIPawn` whose class, archetype, or path matches `ClapTrap` (`Pawn_ClapTrap`).
     pub claptrap_hub: Option<[f32; 3]>,
@@ -484,6 +582,26 @@ pub struct CookedChapter1Anchors {
     pub bullymong_dens: [[f32; 3]; MAX_CHAPTER1_BULLYMONG_DENS],
     /// Number of valid populated entries in [`Self::bullymong_dens`] (`0..=MAX_CHAPTER1_BULLYMONG_DENS`).
     pub bullymong_den_count: u8,
+    /// Dynamically extracted `WillowAIMoveNode` & `WillowWaypoint` pathing graph from loaded
+    /// level `.upk` packages (`Copy`-safe fixed storage; zero hardcoded map coordinates).
+    pub move_nodes: [CookedAiMoveNode; MAX_CHAPTER1_MOVE_NODES],
+    /// Number of valid populated entries in [`Self::move_nodes`] (`0..=MAX_CHAPTER1_MOVE_NODES`).
+    pub move_node_count: u16,
+}
+
+impl Default for CookedChapter1Anchors {
+    fn default() -> Self {
+        Self {
+            claptrap_hub: None,
+            pistol_cabinet: None,
+            power_switch: None,
+            knuckle_dragger: None,
+            bullymong_dens: [[0.0; 3]; MAX_CHAPTER1_BULLYMONG_DENS],
+            bullymong_den_count: 0,
+            move_nodes: [CookedAiMoveNode::default(); MAX_CHAPTER1_MOVE_NODES],
+            move_node_count: 0,
+        }
+    }
 }
 
 impl CookedChapter1Anchors {
@@ -498,6 +616,47 @@ impl CookedChapter1Anchors {
                 count += 1;
             }
         }
+        let node_limit = usize::from(self.move_node_count).min(MAX_CHAPTER1_MOVE_NODES);
+        let mut remap = [u16::MAX; MAX_CHAPTER1_MOVE_NODES];
+        let mut nodes = [CookedAiMoveNode::default(); MAX_CHAPTER1_MOVE_NODES];
+        let mut node_count = 0usize;
+        for (old_idx, raw) in self.move_nodes[..node_limit].iter().enumerate() {
+            if !is_finite_vec3(raw.location_uu) {
+                continue;
+            }
+            remap[old_idx] = node_count as u16;
+            nodes[node_count] = CookedAiMoveNode {
+                location_uu: raw.location_uu,
+                yaw_rad: if raw.yaw_rad.is_finite() { raw.yaw_rad } else { 0.0 },
+                prev_indices: [u16::MAX; MAX_MOVE_NODE_PREV_LINKS],
+                prev_count: 0,
+                is_ai_move_node: raw.is_ai_move_node,
+            };
+            node_count += 1;
+        }
+        for (old_idx, raw) in self.move_nodes[..node_limit].iter().enumerate() {
+            let new_idx = remap[old_idx];
+            if new_idx == u16::MAX {
+                continue;
+            }
+            let dst = &mut nodes[usize::from(new_idx)];
+            let prev_lim = usize::from(raw.prev_count).min(MAX_MOVE_NODE_PREV_LINKS);
+            for &old_prev in &raw.prev_indices[..prev_lim] {
+                let Some(&mapped_prev) = remap.get(usize::from(old_prev)) else {
+                    continue;
+                };
+                if mapped_prev == u16::MAX || mapped_prev == new_idx {
+                    continue;
+                }
+                let cur_n = usize::from(dst.prev_count);
+                if cur_n < MAX_MOVE_NODE_PREV_LINKS
+                    && !dst.prev_indices[..cur_n].contains(&mapped_prev)
+                {
+                    dst.prev_indices[cur_n] = mapped_prev;
+                    dst.prev_count += 1;
+                }
+            }
+        }
         Self {
             claptrap_hub: self.claptrap_hub.filter(|p| is_finite_vec3(*p)),
             pistol_cabinet: self.pistol_cabinet.filter(|p| is_finite_vec3(*p)),
@@ -505,6 +664,8 @@ impl CookedChapter1Anchors {
             knuckle_dragger: self.knuckle_dragger.filter(|p| is_finite_vec3(*p)),
             bullymong_dens: dens,
             bullymong_den_count: count as u8,
+            move_nodes: nodes,
+            move_node_count: node_count as u16,
         }
     }
 
@@ -514,14 +675,30 @@ impl CookedChapter1Anchors {
         &self.bullymong_dens[..count]
     }
 
-    /// Returns `true` when at least one finite Chapter 1 anchor coordinate is populated.
+    /// Returns the valid slice of discovered `WillowAIMoveNode` / `WillowWaypoint` entries.
+    pub fn move_nodes_slice(&self) -> &[CookedAiMoveNode] {
+        let count = usize::from(self.move_node_count).min(MAX_CHAPTER1_MOVE_NODES);
+        &self.move_nodes[..count]
+    }
+
+    /// Returns `true` when at least one finite Chapter 1 anchor coordinate or move node is populated.
     pub fn has_any(&self) -> bool {
         self.claptrap_hub.is_some()
             || self.pistol_cabinet.is_some()
             || self.power_switch.is_some()
             || self.knuckle_dragger.is_some()
             || self.bullymong_den_count > 0
+            || self.move_node_count > 0
     }
+}
+
+struct MoveNodeCandidate {
+    sort_key: String,
+    obj_path_lower: String,
+    location_uu: [f32; 3],
+    yaw_rad: f32,
+    is_ai_move_node: bool,
+    prev_keys: Vec<(String, String)>,
 }
 
 #[derive(Default)]
@@ -531,6 +708,7 @@ struct Chapter1AnchorCandidates {
     power_switch: Vec<(String, [f32; 3])>,
     knuckle_dragger: Vec<(String, [f32; 3])>,
     bullymong_dens: Vec<(String, [f32; 3])>,
+    move_nodes: Vec<MoveNodeCandidate>,
 }
 
 impl Chapter1AnchorCandidates {
@@ -551,6 +729,58 @@ impl Chapter1AnchorCandidates {
                 den_count += 1;
             }
         }
+
+        // Deterministically sort, deduplicate, and link `WillowAIMoveNode` / `WillowWaypoint`
+        // entries via their resolved `PreviousNodes` object paths.
+        self.move_nodes.sort_by(|a, b| a.sort_key.cmp(&b.sort_key));
+        self.move_nodes.dedup_by(|a, b| a.sort_key == b.sort_key);
+        let mut nodes = [CookedAiMoveNode::default(); MAX_CHAPTER1_MOVE_NODES];
+        let mut by_sort_key: DetMap<String, u16> = DetMap::new();
+        let mut by_obj_path: DetMap<String, u16> = DetMap::new();
+        let mut kept: Vec<usize> = Vec::new();
+        for (raw_idx, cand) in self.move_nodes.iter().enumerate() {
+            if kept.len() >= MAX_CHAPTER1_MOVE_NODES {
+                break;
+            }
+            if !is_finite_vec3(cand.location_uu) {
+                continue;
+            }
+            let out_idx = kept.len() as u16;
+            nodes[usize::from(out_idx)] = CookedAiMoveNode {
+                location_uu: cand.location_uu,
+                yaw_rad: if cand.yaw_rad.is_finite() { cand.yaw_rad } else { 0.0 },
+                prev_indices: [u16::MAX; MAX_MOVE_NODE_PREV_LINKS],
+                prev_count: 0,
+                is_ai_move_node: cand.is_ai_move_node,
+            };
+            by_sort_key.insert(cand.sort_key.clone(), out_idx);
+            by_obj_path.entry(cand.obj_path_lower.clone()).or_insert(out_idx);
+            kept.push(raw_idx);
+        }
+        for (out_idx_usize, &raw_idx) in kept.iter().enumerate() {
+            let out_idx = out_idx_usize as u16;
+            let dst = &mut nodes[out_idx_usize];
+            for (prev_sort_key, prev_obj_path) in &self.move_nodes[raw_idx].prev_keys {
+                let resolved = by_sort_key
+                    .get(prev_sort_key)
+                    .or_else(|| by_obj_path.get(prev_obj_path))
+                    .copied();
+                let Some(prev_idx) = resolved else {
+                    continue;
+                };
+                if prev_idx == out_idx {
+                    continue;
+                }
+                let cur_n = usize::from(dst.prev_count);
+                if cur_n < MAX_MOVE_NODE_PREV_LINKS
+                    && !dst.prev_indices[..cur_n].contains(&prev_idx)
+                {
+                    dst.prev_indices[cur_n] = prev_idx;
+                    dst.prev_count += 1;
+                }
+            }
+        }
+
         CookedChapter1Anchors {
             claptrap_hub: pick(&mut self.claptrap_hub),
             pistol_cabinet: pick(&mut self.pistol_cabinet),
@@ -558,9 +788,287 @@ impl Chapter1AnchorCandidates {
             knuckle_dragger: pick(&mut self.knuckle_dragger),
             bullymong_dens: dens,
             bullymong_den_count: den_count as u8,
+            move_nodes: nodes,
+            move_node_count: kept.len() as u16,
         }
         .sanitized()
     }
+}
+
+struct MoveNodeArrayTyper;
+
+impl props::ArrayTyper for MoveNodeArrayTyper {
+    fn element(
+        &self,
+        _scope: &props::ArrayScope<'_>,
+        property: &str,
+    ) -> Option<props::ElementType> {
+        if property.eq_ignore_ascii_case("PreviousNodes")
+            || property.eq_ignore_ascii_case("NextNodes")
+        {
+            Some(props::ElementType::Object)
+        } else {
+            None
+        }
+    }
+}
+
+fn read_move_node_props(pkg: &Package, export_idx: i32) -> Option<Vec<PropEntry>> {
+    for prefix in [PropertyPrefix::PlacedActor, PropertyPrefix::Ordinary] {
+        if let Ok(stream) = props::read_tagged(pkg, export_idx, prefix.bytes(), &MoveNodeArrayTyper)
+        {
+            return Some(stream.entries);
+        }
+    }
+    read_placed_actor_props(pkg, export_idx)
+}
+
+fn anchor_prop_rotator_yaw_rad(entries: &[PropEntry], name: &str) -> f32 {
+    let Some(PropValue::Struct { fields, .. }) =
+        entries.iter().find(|e| e.name == name).map(|e| &e.value)
+    else {
+        return 0.0;
+    };
+    let yaw_units = match fields.iter().find(|f| f.name == "Yaw").map(|f| &f.value) {
+        Some(PropValue::Int(v)) => *v,
+        _ => return 0.0,
+    };
+    let rad = (f64::from(yaw_units) * std::f64::consts::TAU / 65536.0) as f32;
+    if rad.is_finite() { rad } else { 0.0 }
+}
+
+fn anchor_prop_object_refs(entries: &[PropEntry], name: &str) -> Vec<i32> {
+    let mut refs = Vec::new();
+    for entry in entries {
+        if !entry.name.eq_ignore_ascii_case(name) {
+            continue;
+        }
+        match &entry.value {
+            PropValue::Object(r) if *r != 0 => refs.push(*r),
+            PropValue::Array(items) => {
+                for item in items {
+                    if let PropValue::Object(r) = item
+                        && *r != 0
+                    {
+                        refs.push(*r);
+                    }
+                }
+            }
+            PropValue::Raw(bytes) if bytes.len() >= 4 && bytes.len() % 4 == 0 => {
+                let expected = entry
+                    .tag
+                    .as_ref()
+                    .and_then(|t| t.array.as_ref())
+                    .map(|a| a.count as usize);
+                if expected.is_none_or(|c| c * 4 == bytes.len()) {
+                    for chunk in bytes.chunks_exact(4) {
+                        let r = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                        if r != 0 {
+                            refs.push(r);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    refs
+}
+
+/// Reconstructs an ordered multi-waypoint route from `start_uu` to `dest_uu` using dynamically
+/// discovered [`CookedAiMoveNode`] entries (`PreviousNodes` directed chains first, then
+/// shortest-step waypoint hops along discovered nodes, falling back cleanly to `[dest_uu]` when
+/// no move nodes are loaded or no reasonable chain connects start to destination; **UNVERIFIED**
+/// host pathfinding).
+pub fn reconstruct_move_node_path(
+    nodes: &[CookedAiMoveNode],
+    start_uu: [f32; 3],
+    dest_uu: [f32; 3],
+) -> Vec<[f32; 3]> {
+    if !is_finite_vec3(dest_uu) {
+        return Vec::new();
+    }
+    if nodes.is_empty() || !is_finite_vec3(start_uu) {
+        return vec![dest_uu];
+    }
+    let Some(direct_d2) = dist_sq_f64(start_uu, dest_uu) else {
+        return vec![dest_uu];
+    };
+    let direct_dist = sqrt_f64(direct_d2);
+    if !direct_dist.is_finite() || direct_dist <= 160.0 {
+        return vec![dest_uu];
+    }
+
+    let n = nodes.len();
+    let dist_pos = |a: [f32; 3], b: [f32; 3]| -> f64 {
+        dist_sq_f64(a, b).map(sqrt_f64).unwrap_or(f64::INFINITY)
+    };
+
+    // Select start & goal snap candidates near the closest node to each endpoint so shorter
+    // corridors (`< 1200 uu`) enter at the nearest chain start instead of skipping straight to
+    // the destination node.
+    const MAX_SNAP_RADIUS_UU: f64 = 1_800.0;
+    const SNAP_BAND_UU: f64 = 220.0;
+    let mut min_start_dist = f64::INFINITY;
+    let mut min_goal_dist = f64::INFINITY;
+    for node in nodes {
+        let ds = dist_pos(start_uu, node.location_uu);
+        if ds < min_start_dist {
+            min_start_dist = ds;
+        }
+        let dg = dist_pos(node.location_uu, dest_uu);
+        if dg < min_goal_dist {
+            min_goal_dist = dg;
+        }
+    }
+    if !min_start_dist.is_finite()
+        || !min_goal_dist.is_finite()
+        || min_start_dist > MAX_SNAP_RADIUS_UU
+        || min_goal_dist > MAX_SNAP_RADIUS_UU
+    {
+        return vec![dest_uu];
+    }
+    let start_cutoff = (min_start_dist + SNAP_BAND_UU).min(MAX_SNAP_RADIUS_UU);
+    let goal_cutoff = (min_goal_dist + SNAP_BAND_UU).min(MAX_SNAP_RADIUS_UU);
+    let mut start_cands: Vec<(usize, f64)> = Vec::new();
+    let mut goal_cands: Vec<(usize, f64)> = Vec::new();
+    for (i, node) in nodes.iter().enumerate() {
+        let ds = dist_pos(start_uu, node.location_uu);
+        if ds <= start_cutoff {
+            start_cands.push((i, ds));
+        }
+        let dg = dist_pos(node.location_uu, dest_uu);
+        if dg <= goal_cutoff {
+            goal_cands.push((i, dg));
+        }
+    }
+    if start_cands.is_empty() || goal_cands.is_empty() {
+        return vec![dest_uu];
+    }
+
+    let run_dijkstra = |adj: &[Vec<(usize, f64)>], max_total_cost: f64| -> Option<Vec<usize>> {
+        let mut dist = vec![f64::INFINITY; n];
+        let mut prev: Vec<Option<usize>> = vec![None; n];
+        let mut visited = vec![false; n];
+        for &(s, ds) in &start_cands {
+            if ds < dist[s] {
+                dist[s] = ds;
+            }
+        }
+        for _ in 0..n {
+            let mut best_u: Option<usize> = None;
+            let mut best_d = f64::INFINITY;
+            for u in 0..n {
+                if !visited[u] && dist[u] < best_d {
+                    best_d = dist[u];
+                    best_u = Some(u);
+                }
+            }
+            let Some(u) = best_u else {
+                break;
+            };
+            visited[u] = true;
+            for &(v, w) in &adj[u] {
+                let cand = dist[u] + w;
+                if cand < dist[v] {
+                    dist[v] = cand;
+                    prev[v] = Some(u);
+                }
+            }
+        }
+        let mut best_goal: Option<(usize, f64)> = None;
+        for &(g, dg) in &goal_cands {
+            let total = dist[g] + dg;
+            if total.is_finite()
+                && total <= max_total_cost
+                && best_goal.is_none_or(|(_, bt)| total < bt)
+            {
+                best_goal = Some((g, total));
+            }
+        }
+        let (g, _) = best_goal?;
+        let mut chain = Vec::new();
+        let mut cur = Some(g);
+        let mut guard = 0usize;
+        while let Some(u) = cur {
+            chain.push(u);
+            cur = prev[u];
+            guard += 1;
+            if guard > n {
+                return None;
+            }
+        }
+        chain.reverse();
+        Some(chain)
+    };
+
+    // Pass 1: Directed forward chain reconstruction from cooked `PreviousNodes` links (`prev -> v`).
+    let mut directed_adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+    let mut has_prev_links = false;
+    for (v, node) in nodes.iter().enumerate() {
+        for &u_u16 in node.prev_indices_slice() {
+            let u = usize::from(u_u16);
+            if u < n && u != v {
+                let d = dist_pos(nodes[u].location_uu, node.location_uu);
+                if d.is_finite() {
+                    directed_adj[u].push((v, d));
+                    has_prev_links = true;
+                }
+            }
+        }
+    }
+
+    let chosen_chain = if has_prev_links {
+        run_dijkstra(&directed_adj, direct_dist * 3.5 + 600.0)
+    } else {
+        None
+    }
+    .or_else(|| {
+        // Pass 2: Shortest-step waypoint hops along discovered nodes (preferring `PreviousNodes`
+        // links while allowing smooth corridor hops <= 1100 uu).
+        const MAX_HOP_DIST_UU: f64 = 1_100.0;
+        let mut hop_adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+        for (v, node) in nodes.iter().enumerate() {
+            for &u_u16 in node.prev_indices_slice() {
+                let u = usize::from(u_u16);
+                if u < n && u != v {
+                    let d = dist_pos(nodes[u].location_uu, node.location_uu);
+                    if d.is_finite() {
+                        hop_adj[u].push((v, d * 0.85));
+                        hop_adj[v].push((u, d * 0.85));
+                    }
+                }
+            }
+        }
+        for u in 0..n {
+            for v in (u + 1)..n {
+                let d = dist_pos(nodes[u].location_uu, nodes[v].location_uu);
+                if d.is_finite() && d <= MAX_HOP_DIST_UU {
+                    hop_adj[u].push((v, d + 25.0));
+                    hop_adj[v].push((u, d + 25.0));
+                }
+            }
+        }
+        run_dijkstra(&hop_adj, direct_dist * 2.6 + 600.0)
+    });
+
+    let Some(chain) = chosen_chain else {
+        return vec![dest_uu];
+    };
+
+    let mut path = Vec::with_capacity(chain.len() + 1);
+    for (idx_in_chain, &node_idx) in chain.iter().enumerate() {
+        let wp = nodes[node_idx].location_uu;
+        if idx_in_chain == 0 && dist_pos(start_uu, wp) < 60.0 {
+            continue;
+        }
+        if dist_pos(wp, dest_uu) < 60.0 {
+            continue;
+        }
+        path.push(wp);
+    }
+    path.push(dest_uu);
+    path
 }
 
 fn is_default_subobject_path(path: &str) -> bool {
@@ -731,6 +1239,8 @@ fn scan_package_for_chapter1_anchors(pkg: &Package, out: &mut Chapter1AnchorCand
         let class_short = class_path.rsplit('.').next().unwrap_or(&class_path);
         let is_interactive = class_short.eq_ignore_ascii_case("WillowInteractiveObject");
         let is_ai_pawn = class_short.eq_ignore_ascii_case("WillowAIPawn");
+        let is_ai_move_node = class_short.eq_ignore_ascii_case("WillowAIMoveNode");
+        let is_waypoint = class_short.eq_ignore_ascii_case("WillowWaypoint");
         let is_pop_den = matches!(
             class_short,
             "PopulationOpportunityDen"
@@ -738,17 +1248,44 @@ fn scan_package_for_chapter1_anchors(pkg: &Package, out: &mut Chapter1AnchorCand
                 | "WillowPopulationPoint"
                 | "PopulationPoint"
         );
-        if !is_interactive && !is_ai_pawn && !is_pop_den {
+        if !is_interactive && !is_ai_pawn && !is_pop_den && !is_ai_move_node && !is_waypoint {
             continue;
         }
 
-        let Some(entries) = read_placed_actor_props(pkg, idx) else {
+        let Some(entries) = (if is_ai_move_node || is_waypoint {
+            read_move_node_props(pkg, idx)
+        } else {
+            read_placed_actor_props(pkg, idx)
+        }) else {
             continue;
         };
         let Some(location) = anchor_prop_vec3(&entries, "Location") else {
             continue;
         };
-        let sort_key = format!("{pkg_key}:{}", obj_path.to_ascii_lowercase());
+        let obj_path_lower = obj_path.to_ascii_lowercase();
+        let sort_key = format!("{pkg_key}:{obj_path_lower}");
+
+        if is_ai_move_node || is_waypoint {
+            let yaw_rad = anchor_prop_rotator_yaw_rad(&entries, "Rotation");
+            let mut prev_keys = Vec::new();
+            for prev_ref in anchor_prop_object_refs(&entries, "PreviousNodes") {
+                if let Ok(prev_path) = pkg.path_of(prev_ref)
+                    && !prev_path.is_empty()
+                {
+                    let prev_lower = prev_path.to_ascii_lowercase();
+                    prev_keys.push((format!("{pkg_key}:{prev_lower}"), prev_lower));
+                }
+            }
+            out.move_nodes.push(MoveNodeCandidate {
+                sort_key,
+                obj_path_lower,
+                location_uu: location,
+                yaw_rad,
+                is_ai_move_node,
+                prev_keys,
+            });
+            continue;
+        }
 
         if is_interactive {
             if let Some(def_ref) = anchor_prop_object(&entries, "InteractiveObjectDefinition")
@@ -1369,9 +1906,24 @@ struct ManagedStoryActor {
     visible: bool,
     talk_timer_sec: f32,
     wave_timer_sec: f32,
-    /// Optional world-space destination for smooth friendly NPC locomotion (`StoryAnimRole::Move`)
-    /// so Claptrap rolls on his wheel instead of teleporting (**UNVERIFIED** host movement).
-    move_target_uu: Option<[f32; 3]>,
+    /// Ordered world-space waypoints for smooth friendly NPC locomotion (`StoryAnimRole::Move`)
+    /// so Claptrap rolls cleanly along discovered `WillowAIMoveNode` corridors instead of
+    /// teleporting (**UNVERIFIED** host movement).
+    move_waypoints_uu: VecDeque<[f32; 3]>,
+    /// Previous tick movement state for start/stop rolling Wwise SFX transitions (**UNVERIFIED**).
+    was_moving: bool,
+    /// Remaining seconds before Claptrap emits the next `Run_Short_*` rolling burst (**UNVERIFIED**).
+    move_audio_cooldown_sec: f32,
+    /// Step cursor cycling through `CLAPTRAP_RUN_SHORT_SFX`.
+    move_audio_step: u8,
+    /// Remaining seconds before Claptrap may emit another servo/foley gesture cue (`>= 1.6 s`;
+    /// **UNVERIFIED** anti-stacking cooldown).
+    servo_audio_cooldown_sec: f32,
+    /// Step cursor cycling through `CLAPTRAP_SERVO_POOL`.
+    servo_audio_step: u8,
+    /// `true` while Claptrap has paused mid-route and waves because the player fell `> 900 uu`
+    /// behind (**UNVERIFIED**).
+    waiting_for_player: bool,
     /// Home anchor position used to leash hostile chasing enemies cleanly around their arena
     /// (**UNVERIFIED** host combat stand-in).
     home_pos_uu: [f32; 3],
@@ -1431,7 +1983,13 @@ impl ManagedStoryActor {
             visible: true,
             talk_timer_sec: 0.0,
             wave_timer_sec: 0.0,
-            move_target_uu: None,
+            move_waypoints_uu: VecDeque::new(),
+            was_moving: false,
+            move_audio_cooldown_sec: 0.0,
+            move_audio_step: 0,
+            servo_audio_cooldown_sec: 0.0,
+            servo_audio_step: 0,
+            waiting_for_player: false,
             home_pos_uu: feet_pos_uu,
             attack_cooldown_sec: 0.0,
             pain_sfx_cooldown_sec: 0.0,
@@ -1475,12 +2033,34 @@ impl ManagedStoryActor {
             visible,
             talk_timer_sec: 0.0,
             wave_timer_sec: 0.0,
-            move_target_uu: None,
+            move_waypoints_uu: VecDeque::new(),
+            was_moving: false,
+            move_audio_cooldown_sec: 0.0,
+            move_audio_step: 0,
+            servo_audio_cooldown_sec: 0.0,
+            servo_audio_step: 0,
+            waiting_for_player: false,
             home_pos_uu: feet_pos_uu,
             attack_cooldown_sec: 0.45,
             pain_sfx_cooldown_sec: 0.0,
             ranged_cooldown_sec: 0.65,
             throw_anim_timer_sec: 0.0,
+        }
+    }
+
+    fn set_move_target(&mut self, target_uu: [f32; 3]) {
+        self.move_waypoints_uu.clear();
+        if is_finite_vec3(target_uu) {
+            self.move_waypoints_uu.push_back(target_uu);
+        }
+    }
+
+    fn set_move_path(&mut self, waypoints: impl IntoIterator<Item = [f32; 3]>) {
+        self.move_waypoints_uu.clear();
+        for wp in waypoints {
+            if is_finite_vec3(wp) {
+                self.move_waypoints_uu.push_back(wp);
+            }
         }
     }
 
@@ -1569,7 +2149,11 @@ pub struct EarlyCampaignController {
     claptrap_rummage_fx_timer_sec: f32,
     claptrap_rummage_fx_step: u8,
     claptrap_greeted_player: bool,
+    claptrap_opened_front_door: bool,
     claptrap_vo_cursor: usize,
+    prev_boss_progress: f32,
+    active_boss_intro_key: Option<&'static str>,
+    kd_flavortext_sfx_emitted: bool,
     next_dialog_line_id: u64,
     next_discovery_seq: u64,
     next_fanfare_seq: u64,
@@ -1709,7 +2293,11 @@ impl EarlyCampaignController {
             claptrap_rummage_fx_timer_sec: 0.6,
             claptrap_rummage_fx_step: 0,
             claptrap_greeted_player: false,
+            claptrap_opened_front_door: false,
             claptrap_vo_cursor: 0,
+            prev_boss_progress: 0.0,
+            active_boss_intro_key: None,
+            kd_flavortext_sfx_emitted: false,
             next_dialog_line_id: 1,
             next_discovery_seq: 1,
             next_fanfare_seq: 1,
@@ -1755,12 +2343,20 @@ impl EarlyCampaignController {
                 kd.home_pos_uu = pos;
             }
             if let Some(m1) = self.actors.iter_mut().find(|a| a.id == "glacial_monglet_1") {
-                let p = anchor_yaw(pos, self.spawn_yaw_rad, [-120.0, -140.0, 0.0]);
+                let p = anchor_yaw(
+                    pos,
+                    self.spawn_yaw_rad,
+                    [KD_FLANK_MONGLET_FORWARD_OFFSET_UU, -KD_FLANK_MONGLET_LATERAL_OFFSET_UU, 0.0],
+                );
                 m1.feet_pos_uu = p;
                 m1.home_pos_uu = p;
             }
             if let Some(m2) = self.actors.iter_mut().find(|a| a.id == "glacial_monglet_2") {
-                let p = anchor_yaw(pos, self.spawn_yaw_rad, [-120.0, 140.0, 0.0]);
+                let p = anchor_yaw(
+                    pos,
+                    self.spawn_yaw_rad,
+                    [KD_FLANK_MONGLET_FORWARD_OFFSET_UU, KD_FLANK_MONGLET_LATERAL_OFFSET_UU, 0.0],
+                );
                 m2.feet_pos_uu = p;
                 m2.home_pos_uu = p;
             }
@@ -2411,7 +3007,44 @@ impl EarlyCampaignController {
         //    emitting first-tick map arrival beats so a large initial `dt` never expires arrival
         //    banners before the caller observes them.
         self.advance_hud_timers(dt);
+        let boss_was_active = self.boss_intro.is_active();
+        let prev_boss_p = if boss_was_active {
+            self.prev_boss_progress
+        } else {
+            0.0
+        };
         self.boss_intro.step(dt);
+        if boss_was_active {
+            let cur_boss_p = if self.boss_intro.is_active() {
+                self.boss_intro.progress()
+            } else if dt > 0.0 {
+                1.0
+            } else {
+                prev_boss_p
+            };
+            if self.active_boss_intro_key == Some(BOSS_ID_KNUCKLE_DRAGGER)
+                && !self.kd_flavortext_sfx_emitted
+                && prev_boss_p < KNUCKLE_DRAGGER_FLAVORTEXT_PROGRESS
+                && cur_boss_p >= KNUCKLE_DRAGGER_FLAVORTEXT_PROGRESS
+            {
+                self.kd_flavortext_sfx_emitted = true;
+                let kd_pos = self
+                    .actor_position("knuckle_dragger")
+                    .unwrap_or(self.spawn_origin_uu);
+                self.pending_world_sfx.push(StoryWorldSfxEvent {
+                    event_name: KNUCKLE_DRAGGER_FLAVORTEXT_SFX,
+                    position_uu: kd_pos,
+                    gain: 0.90,
+                    max_distance_uu: 8_000.0,
+                });
+            }
+            if self.boss_intro.is_active() {
+                self.prev_boss_progress = cur_boss_p;
+            } else {
+                self.prev_boss_progress = 0.0;
+                self.active_boss_intro_key = None;
+            }
+        }
         self.portals.tick(dt);
 
         // 2. First-tick map arrival beats (world discovery, Chapter 1 bootup, arrival ECHO lines).
@@ -2493,7 +3126,11 @@ impl EarlyCampaignController {
             &mut hostile_attacks,
         );
 
-        // 7. Evaluate physical travel portals (prompts + optional walk-in portal triggers).
+        // 7a. Auto-open Claptrap's Place front entrance door (`BanditDoorVar2Door`) when Claptrap
+        //     reaches it along his route, keeping it unlocked so the player is never trapped.
+        self.try_auto_open_glacial_front_door(doors);
+
+        // 7b. Evaluate physical travel portals (prompts + optional walk-in portal triggers).
         let portal_trigger = if player_pos_valid {
             self.portals
                 .update(safe_player_pos, false, &self.save.story_flags)
@@ -2885,6 +3522,13 @@ impl EarlyCampaignController {
         carryover
     }
 
+    /// Returns `true` once the Vault Hunter owns an active ECHO HUD (always `true` outside
+    /// Chapter 1 Windshear Waste, or once [`FLAG_HUD_BOOTED`] is set during Claptrap's ECHO
+    /// handover; **UNVERIFIED** host gating for Wave 2 HUD chrome visibility).
+    pub fn is_hud_booted(&self) -> bool {
+        self.mode != MapMode::Chapter1Glacial || self.save.has_story_flag(FLAG_HUD_BOOTED)
+    }
+
     // --------------------------------------------------------------------------------------------
     // Internal: Map Entry & Timed HUD Management
     // --------------------------------------------------------------------------------------------
@@ -2892,20 +3536,112 @@ impl EarlyCampaignController {
     fn bind_scene_story_doors(&self, doors: &mut DoorsState) {
         match self.mode {
             MapMode::Chapter1Glacial => {
-                if let Some(sw_pos) = self
-                    .interactables
-                    .get_by_id(INTERACTABLE_CLAPTRAP_POWER_SWITCH)
-                    .map(|it| it.position_uu)
-                {
-                    let lock = if self.save.has_story_flag(FLAG_GLACIAL_GATE_UNLOCKED) {
+                let gate_unlocked = self.save.has_story_flag(FLAG_GLACIAL_GATE_UNLOCKED);
+                let gate_lock = || {
+                    if gate_unlocked {
                         DoorLockState::Unlocked
                     } else {
                         DoorLockState::LockedByStory {
                             reason: "Flip Power Breaker Switch".to_string(),
                         }
-                    };
-                    let _ = doors.bind_nearest_story_door(sw_pos, 1800.0, DOOR_TAG_GLACIAL_GATE, lock);
+                    }
+                };
+                let sw_pos = self
+                    .interactables
+                    .get_by_id(INTERACTABLE_CLAPTRAP_POWER_SWITCH)
+                    .map(|it| it.position_uu);
+
+                // 1. Inner power-switch gate: prefer `BugBuildingsDoor` near `GenericButton`
+                //    (falling back to nearest non-debris door for synthetic unit tests).
+                if let Some(sw_pos) = sw_pos {
+                    let _ = bind_matching_story_door(
+                        doors,
+                        sw_pos,
+                        2_200.0,
+                        DOOR_TAG_GLACIAL_GATE,
+                        gate_lock(),
+                        &["BugBuildingsDoor"],
+                        &["HyperionContainerDoor", "InterpActor_34"],
+                        true,
+                        false,
+                    );
                 }
+
+                // 2. Courtyard main gate (`FlyntMainGate`) leading out of Claptrap's Place.
+                let courtyard_anchor = sw_pos
+                    .or(self.cooked_ch1_anchors.claptrap_hub)
+                    .unwrap_or(self.spawn_origin_uu);
+                let _ = bind_matching_story_door(
+                    doors,
+                    courtyard_anchor,
+                    5_000.0,
+                    DOOR_TAG_GLACIAL_COURTYARD_GATE,
+                    gate_lock(),
+                    &["FlyntMainGate"],
+                    &["HyperionContainerDoor", "InterpActor_34"],
+                    false,
+                    false,
+                );
+
+                // 3. Claptrap's Place `BanditDoorVar2Door` entrances (both sit near the shelter
+                //    around `pistol_cabinet` / `GenericButton`): pick the untagged
+                //    `BanditDoorVar2Door` closest to `spawn_origin_uu` as the front entrance
+                //    (ALWAYS unlocked so the player is never trapped), and the remaining one
+                //    closest to `GenericButton` / Knuckle Dragger as the back exit (unlocked &
+                //    opened when `FLAG_GLACIAL_GATE_UNLOCKED` flips).
+                let shelter_ref = self
+                    .interactables
+                    .get_by_id(INTERACTABLE_PISTOL_CABINET)
+                    .map(|it| it.position_uu)
+                    .or(self.cooked_ch1_anchors.claptrap_hub)
+                    .or(sw_pos)
+                    .unwrap_or(self.spawn_origin_uu);
+                if doors.door_by_tag(DOOR_TAG_GLACIAL_FRONT_DOOR).is_none() {
+                    const SHELTER_BANDIT_DOOR_RADIUS_SQ: f64 = 6_000.0 * 6_000.0;
+                    let mut best_front: Option<(usize, f64)> = None;
+                    for (idx, door) in doors.doors().iter().enumerate() {
+                        if door.story_tag.is_some()
+                            || door_matches_mesh_hint(door, &["HyperionContainerDoor", "InterpActor_34"])
+                            || !door_matches_mesh_hint(door, &["BanditDoorVar2Door"])
+                        {
+                            continue;
+                        }
+                        let center = door_rest_center(door);
+                        if dist_sq_f64(center, shelter_ref)
+                            .is_none_or(|d2| d2 > SHELTER_BANDIT_DOOR_RADIUS_SQ)
+                        {
+                            continue;
+                        }
+                        let Some(d2_spawn) = dist_sq_f64(center, self.spawn_origin_uu) else {
+                            continue;
+                        };
+                        if best_front.is_none_or(|(_, bd2)| d2_spawn < bd2) {
+                            best_front = Some((idx, d2_spawn));
+                        }
+                    }
+                    if let Some((idx, _)) = best_front {
+                        let door = &mut doors.doors_mut()[idx];
+                        door.story_tag = Some(DOOR_TAG_GLACIAL_FRONT_DOOR.to_string());
+                        door.lock_state = DoorLockState::Unlocked;
+                    }
+                }
+                if let Some(back_anchor) = sw_pos.or(self.cooked_ch1_anchors.knuckle_dragger) {
+                    let _ = bind_matching_story_door(
+                        doors,
+                        back_anchor,
+                        6_000.0,
+                        DOOR_TAG_GLACIAL_BACK_EXIT,
+                        gate_lock(),
+                        &["BanditDoorVar2Door"],
+                        &["HyperionContainerDoor", "InterpActor_34"],
+                        false,
+                        false,
+                    );
+                }
+
+                // 4. Barge exit gate (`"windshear_exit_gate"`): bind ALL real `DropshipDoorFront`
+                //    leaves near `LevelTravelStation_1` / `SouthernShelf_P` portal, NEVER
+                //    non-colliding `HyperionContainerDoor` debris (`InterpActor_34`).
                 if let Some(exit_pos) = self
                     .portal_position_for_destination("SouthernShelf_P")
                     .or_else(|| self.cooked_ch1_anchors.knuckle_dragger)
@@ -2920,7 +3656,17 @@ impl EarlyCampaignController {
                             reason: "Recover Claptrap's Eye".to_string(),
                         }
                     };
-                    let _ = doors.bind_nearest_story_door(exit_pos, 2200.0, "windshear_exit_gate", lock);
+                    let _ = bind_matching_story_door(
+                        doors,
+                        exit_pos,
+                        2_800.0,
+                        "windshear_exit_gate",
+                        lock,
+                        &["DropshipDoorFront"],
+                        &["HyperionContainerDoor", "InterpActor_34"],
+                        true,
+                        true,
+                    );
                 }
             }
             MapMode::Chapter2SouthernShelf => {
@@ -2961,9 +3707,94 @@ impl EarlyCampaignController {
         }
     }
 
+    fn try_auto_open_glacial_front_door(&mut self, doors: &mut DoorsState) {
+        if self.mode != MapMode::Chapter1Glacial
+            || self.claptrap_opened_front_door
+            || !self.has_completed_objective(MISSION_MY_FIRST_GUN, "follow_claptrap")
+        {
+            return;
+        }
+        let Some(door_pos) = doors
+            .door_by_tag(DOOR_TAG_GLACIAL_FRONT_DOOR)
+            .map(door_rest_center)
+        else {
+            return;
+        };
+        let Some(ct_idx) = self.actors.iter().position(|a| a.id == "claptrap" && a.visible) else {
+            return;
+        };
+        let ct_pos = self.actors[ct_idx].feet_pos_uu;
+        let close_to_door = dist_sq_f64(ct_pos, door_pos).is_some_and(|d2| {
+            d2 <= CLAPTRAP_FRONT_DOOR_OPEN_RANGE_UU * CLAPTRAP_FRONT_DOOR_OPEN_RANGE_UU
+        });
+        let arrived_at_shelter = self.has_completed_objective(MISSION_MY_FIRST_GUN, "follow_claptrap")
+            && self.actors[ct_idx].move_waypoints_uu.is_empty();
+        if !close_to_door && !arrived_at_shelter {
+            return;
+        }
+        self.claptrap_opened_front_door = true;
+        doors.unlock_by_tag(DOOR_TAG_GLACIAL_FRONT_DOOR);
+        let _ = doors.set_open_by_tag(DOOR_TAG_GLACIAL_FRONT_DOOR, true);
+        self.actors[ct_idx].servo_audio_cooldown_sec = CLAPTRAP_SERVO_AUDIO_COOLDOWN_SEC;
+        self.pending_world_sfx.push(StoryWorldSfxEvent {
+            event_name: CLAPTRAP_TYPING_SFX,
+            position_uu: ct_pos,
+            gain: 0.78,
+            max_distance_uu: 1_400.0,
+        });
+        self.pending_world_sfx.push(StoryWorldSfxEvent {
+            event_name: METAL_GATE_OPEN_SFX,
+            position_uu: door_pos,
+            gain: 0.86,
+            max_distance_uu: 2_600.0,
+        });
+    }
+
+    fn trigger_glacial_echo_handover(&mut self, ct_pos: [f32; 3]) -> bool {
+        if self.mode != MapMode::Chapter1Glacial || self.save.has_story_flag(FLAG_HUD_BOOTED) {
+            return false;
+        }
+        self.save.mark_story_flag(FLAG_HUD_BOOTED);
+        self.pending_world_sfx.push(StoryWorldSfxEvent {
+            event_name: CLAPTRAP_ECHO_PICKUP_SFX,
+            position_uu: ct_pos,
+            gain: 0.75,
+            max_distance_uu: 1_200.0,
+        });
+        self.trigger_hud_bootup(HudBootupModule::Health);
+        if let Some(zone_title) = self.mode.zone_banner_title(&self.map_name) {
+            if !self
+                .discovered_area_names
+                .iter()
+                .any(|seen| seen.eq_ignore_ascii_case(&zone_title))
+            {
+                self.discovered_area_names.push(zone_title.clone());
+            }
+            let is_first = self.save.record_zone_visit(&zone_title);
+            self.trigger_world_discovery(zone_title, is_first);
+        }
+        if self.save.mission_status(MISSION_MY_FIRST_GUN) == MissionSaveStatus::Active {
+            let title = self.ch1_mission_title();
+            let detail = self.ch1_objective_label("follow_claptrap", "Follow Claptrap");
+            self.trigger_mission_fanfare(
+                MissionFanfareKind::Accepted,
+                &title,
+                Some(&detail),
+            );
+        }
+        true
+    }
+
     fn emit_map_entry_events(&mut self, doors: &mut DoorsState) {
         self.bind_scene_story_doors(doors);
-        if let Some(zone_title) = self.mode.zone_banner_title(&self.map_name) {
+        // On a fresh Chapter 1 Windshear Waste start (`!FLAG_HUD_BOOTED`), defer `WorldDiscovery`
+        // and `MissionFanfare(Accepted)` until Claptrap hands over the ECHO device so nothing
+        // collides on Frame 1 before the player owns an ECHO HUD.
+        let defer_glacial_pre_echo = self.mode == MapMode::Chapter1Glacial
+            && !self.save.has_story_flag(FLAG_HUD_BOOTED);
+        if !defer_glacial_pre_echo
+            && let Some(zone_title) = self.mode.zone_banner_title(&self.map_name)
+        {
             if !self
                 .discovered_area_names
                 .iter()
@@ -2977,10 +3808,25 @@ impl EarlyCampaignController {
 
         match self.mode {
             MapMode::Chapter1Glacial => {
-                // Re-apply already-unlocked gates on reload.
+                // Keep Claptrap's Place front entrance unlocked on reload and open if past intro.
+                doors.unlock_by_tag(DOOR_TAG_GLACIAL_FRONT_DOOR);
+                if self.has_completed_objective(MISSION_MY_FIRST_GUN, "follow_claptrap")
+                    || self.save.has_story_flag(FLAG_GOT_FIRST_GUN)
+                    || self.save.has_story_flag(FLAG_GLACIAL_GATE_UNLOCKED)
+                {
+                    let _ = doors.set_open_by_tag(DOOR_TAG_GLACIAL_FRONT_DOOR, true);
+                    self.claptrap_opened_front_door = true;
+                }
+                // Re-apply already-unlocked shelter/courtyard/back-exit gates on reload.
                 if self.save.has_story_flag(FLAG_GLACIAL_GATE_UNLOCKED) {
-                    doors.unlock_by_tag(DOOR_TAG_GLACIAL_GATE);
-                    let _ = doors.set_open_by_tag(DOOR_TAG_GLACIAL_GATE, true);
+                    for tag in [
+                        DOOR_TAG_GLACIAL_GATE,
+                        DOOR_TAG_GLACIAL_COURTYARD_GATE,
+                        DOOR_TAG_GLACIAL_BACK_EXIT,
+                    ] {
+                        doors.unlock_by_tag(tag);
+                        let _ = doors.set_open_by_tag(tag, true);
+                    }
                 }
                 if self.save.has_story_flag(FLAG_GLACIAL_EXIT_UNLOCKED)
                     || self.save.has_story_flag(FLAG_CLAPTRAP_EYE_RETURNED)
@@ -2990,27 +3836,16 @@ impl EarlyCampaignController {
                     let _ = doors.set_open_by_tag("windshear_exit_gate", true);
                 }
 
-                // One-shot Chapter 1 Claptrap ECHO HUD digistruct bootup (`p1.init` `"health"`,
-                // full 12.5 s sequence) and opening live snow-digging dialogue (`VO_Ep2_Pt1_01a`).
-                if !self.save.has_story_flag(FLAG_HUD_BOOTED) {
-                    self.save.mark_story_flag(FLAG_HUD_BOOTED);
-                    self.trigger_hud_bootup(HudBootupModule::Health);
+                // Fresh Windshear Waste Frame 1: Claptrap digs right in front of the player in
+                // person (`is_echo: false`, no ECHO portrait, no premature HUD bootup / banners).
+                if defer_glacial_pre_echo {
                     self.queue_dialog_with_event(
                         "Claptrap",
                         "Echo-Claptrap",
-                        "[UNVERIFIED] Claptrap rummages in the Windshear Waste snow and initiates ECHO HUD calibration.",
-                        DialogDelivery { is_echo: true, priority: 90, duration_sec: 5.5 },
+                        "[UNVERIFIED] Claptrap rummages in the Windshear Waste snow ahead of the Vault Hunter.",
+                        DialogDelivery { is_echo: false, priority: 90, duration_sec: 5.5 },
                         Some(VO_EP1_INTRO_DIG),
                     );
-                    if self.save.mission_status(MISSION_MY_FIRST_GUN) == MissionSaveStatus::Active {
-                        let title = self.ch1_mission_title();
-                        let detail = self.ch1_objective_label("follow_claptrap", "Follow Claptrap");
-                        self.trigger_mission_fanfare(
-                            MissionFanfareKind::Accepted,
-                            &title,
-                            Some(&detail),
-                        );
-                    }
                 }
             }
             MapMode::Chapter2SouthernShelf => {
@@ -3263,20 +4098,19 @@ impl EarlyCampaignController {
             let wave_r = f64::from(CLAPTRAP_WAVE_GREET_RANGE_UU);
             if d2 <= follow_r * follow_r {
                 self.claptrap_greeted_player = true;
+                self.trigger_glacial_echo_handover(ct_pos);
                 self.complete_follow_claptrap();
             } else if !self.claptrap_greeted_player && d2 <= wave_r * wave_r {
                 self.claptrap_greeted_player = true;
+                self.trigger_glacial_echo_handover(ct_pos);
+                let mut servo_sfx = Vec::new();
                 if let Some(ct) = self.actors.iter_mut().find(|a| a.id == "claptrap") {
                     ct.wave_timer_sec = 4.5;
                     ct.talk_timer_sec = 6.5;
                     ct.anim_time_sec = 0.0;
+                    try_emit_claptrap_servo(ct, None, &mut servo_sfx);
                 }
-                self.pending_world_sfx.push(StoryWorldSfxEvent {
-                    event_name: CLAPTRAP_ECHO_PICKUP_SFX,
-                    position_uu: ct_pos,
-                    gain: 0.75,
-                    max_distance_uu: 1_200.0,
-                });
+                self.pending_world_sfx.extend(servo_sfx);
                 self.queue_dialog_with_event(
                     "Claptrap",
                     "Echo-Claptrap",
@@ -3354,12 +4188,21 @@ impl EarlyCampaignController {
         }
         if let Some(spec) = early_game_boss_intro_spec(boss_key) {
             self.boss_intro.trigger(spec);
+            self.prev_boss_progress = 0.0;
+            self.active_boss_intro_key = Some(boss_key);
         }
         match boss_key {
             BOSS_ID_KNUCKLE_DRAGGER => {
+                self.kd_flavortext_sfx_emitted = false;
                 let kd_pos = self
                     .actor_position("knuckle_dragger")
                     .unwrap_or(self.spawn_origin_uu);
+                self.pending_world_sfx.push(StoryWorldSfxEvent {
+                    event_name: CLAPTRAP_EYE_STOLEN_SFX,
+                    position_uu: kd_pos,
+                    gain: 0.88,
+                    max_distance_uu: 6_000.0,
+                });
                 self.pending_world_sfx.push(StoryWorldSfxEvent {
                     event_name: KNUCKLE_DRAGGER_TITLECARD_SFX,
                     position_uu: kd_pos,
@@ -3581,6 +4424,8 @@ impl EarlyCampaignController {
                     actor.anim_role = StoryAnimRole::Idle;
                 }
             } else {
+                let prev_role = actor.anim_role;
+                let prev_waiting = actor.waiting_for_player;
                 actor.anim_time_sec = wrap_anim_time(actor.anim_time_sec + dt);
                 if actor.talk_timer_sec > 0.0 {
                     actor.talk_timer_sec = (actor.talk_timer_sec - dt).max(0.0);
@@ -3588,21 +4433,53 @@ impl EarlyCampaignController {
                 if actor.wave_timer_sec > 0.0 {
                     actor.wave_timer_sec = (actor.wave_timer_sec - dt).max(0.0);
                 }
+                if actor.move_audio_cooldown_sec > 0.0 {
+                    actor.move_audio_cooldown_sec = (actor.move_audio_cooldown_sec - dt).max(0.0);
+                }
+                if actor.servo_audio_cooldown_sec > 0.0 {
+                    actor.servo_audio_cooldown_sec = (actor.servo_audio_cooldown_sec - dt).max(0.0);
+                }
+
+                let is_claptrap = actor.id == "claptrap";
+                let wait_sq = CLAPTRAP_WAIT_PLAYER_DIST_UU * CLAPTRAP_WAIT_PLAYER_DIST_UU;
+                let player_too_far = is_claptrap
+                    && !actor.move_waypoints_uu.is_empty()
+                    && player_pos_valid
+                    && dist_sq_f64(actor.feet_pos_uu, player_pos_uu).is_some_and(|d2| d2 > wait_sq);
+
                 let mut moving = false;
-                if let Some(target) = actor.move_target_uu {
-                    const NPC_MOVE_SPEED_UU_PER_SEC: f64 = 210.0;
+                if player_too_far {
+                    actor.waiting_for_player = true;
+                    actor.yaw_rad = yaw_toward_f32(actor.feet_pos_uu, player_pos_uu, actor.yaw_rad);
+                } else {
+                    actor.waiting_for_player = false;
                     const NPC_ARRIVE_DIST_UU: f64 = 12.0;
-                    let dx = f64::from(target[0]) - f64::from(actor.feet_pos_uu[0]);
-                    let dy = f64::from(target[1]) - f64::from(actor.feet_pos_uu[1]);
-                    let dz = f64::from(target[2]) - f64::from(actor.feet_pos_uu[2]);
-                    let dist = sqrt_f64(dx * dx + dy * dy + dz * dz);
-                    if !dist.is_finite() {
-                        actor.move_target_uu = None;
-                    } else if dist <= NPC_ARRIVE_DIST_UU {
-                        actor.feet_pos_uu = target;
-                        actor.move_target_uu = None;
+                    let move_speed = if is_claptrap {
+                        CLAPTRAP_MOVE_SPEED_UU_PER_SEC
                     } else {
-                        let step = (NPC_MOVE_SPEED_UU_PER_SEC * f64::from(dt.max(0.0))).min(dist);
+                        210.0
+                    };
+                    let mut remaining_step = move_speed * f64::from(dt.max(0.0));
+                    while let Some(&target) = actor.move_waypoints_uu.front() {
+                        let dx = f64::from(target[0]) - f64::from(actor.feet_pos_uu[0]);
+                        let dy = f64::from(target[1]) - f64::from(actor.feet_pos_uu[1]);
+                        let dz = f64::from(target[2]) - f64::from(actor.feet_pos_uu[2]);
+                        let dist = sqrt_f64(dx * dx + dy * dy + dz * dz);
+                        if !dist.is_finite() {
+                            actor.move_waypoints_uu.pop_front();
+                            continue;
+                        }
+                        if dist <= NPC_ARRIVE_DIST_UU {
+                            actor.feet_pos_uu = target;
+                            actor.move_waypoints_uu.pop_front();
+                            continue;
+                        }
+                        if remaining_step <= 0.0 {
+                            actor.yaw_rad = yaw_toward_f32(actor.feet_pos_uu, target, actor.yaw_rad);
+                            moving = true;
+                            break;
+                        }
+                        let step = remaining_step.min(dist);
                         let frac = step / dist;
                         actor.feet_pos_uu = [
                             (f64::from(actor.feet_pos_uu[0]) + dx * frac) as f32,
@@ -3610,11 +4487,20 @@ impl EarlyCampaignController {
                             (f64::from(actor.feet_pos_uu[2]) + dz * frac) as f32,
                         ];
                         actor.yaw_rad = yaw_toward_f32(actor.feet_pos_uu, target, actor.yaw_rad);
-                        moving = true;
+                        remaining_step = (remaining_step - step).max(0.0);
+                        if dist - step <= NPC_ARRIVE_DIST_UU {
+                            actor.feet_pos_uu = target;
+                            actor.move_waypoints_uu.pop_front();
+                            moving = !actor.move_waypoints_uu.is_empty();
+                        } else {
+                            moving = true;
+                            break;
+                        }
                     }
                 }
+
                 let is_rummaging_claptrap =
-                    claptrap_ch1_rummaging && actor.id == "claptrap" && !moving;
+                    claptrap_ch1_rummaging && is_claptrap && !moving;
                 if !moving
                     && !is_rummaging_claptrap
                     && player_pos_valid
@@ -3625,11 +4511,13 @@ impl EarlyCampaignController {
                 if is_rummaging_claptrap {
                     actor.anim_role = StoryAnimRole::IntroDig;
                     emit_rummage_pos = Some(actor.feet_pos_uu);
+                } else if actor.waiting_for_player {
+                    actor.anim_role = StoryAnimRole::Wave;
                 } else {
                     actor.anim_role = if moving {
                         StoryAnimRole::Move
                     } else if actor.wave_timer_sec > 0.0 {
-                        if self.mode == MapMode::Chapter1Glacial && actor.id == "claptrap" {
+                        if self.mode == MapMode::Chapter1Glacial && is_claptrap {
                             StoryAnimRole::IntroSpeech
                         } else {
                             StoryAnimRole::Wave
@@ -3639,6 +4527,51 @@ impl EarlyCampaignController {
                     } else {
                         StoryAnimRole::Idle
                     };
+                }
+
+                // Authentic Claptrap Wwise rolling start/loop/end and non-stacking servo foley cues
+                // (verified `SFX=True` in `Audio_Banks.pck`; cadence is **UNVERIFIED**).
+                if is_claptrap {
+                    if !actor.was_moving && moving {
+                        attack_sfx.push(StoryWorldSfxEvent {
+                            event_name: CLAPTRAP_RUN_START_SFX,
+                            position_uu: actor.feet_pos_uu,
+                            gain: 0.78,
+                            max_distance_uu: 1_500.0,
+                        });
+                        actor.move_audio_cooldown_sec = CLAPTRAP_MOVE_AUDIO_INTERVAL_SEC;
+                    } else if actor.was_moving && moving {
+                        if dt > 0.0 && actor.move_audio_cooldown_sec <= 0.0 {
+                            let idx = usize::from(actor.move_audio_step) % CLAPTRAP_RUN_SHORT_SFX.len();
+                            actor.move_audio_step =
+                                actor.move_audio_step.wrapping_add(1) % (CLAPTRAP_RUN_SHORT_SFX.len() as u8);
+                            actor.move_audio_cooldown_sec = CLAPTRAP_MOVE_AUDIO_INTERVAL_SEC;
+                            attack_sfx.push(StoryWorldSfxEvent {
+                                event_name: CLAPTRAP_RUN_SHORT_SFX[idx],
+                                position_uu: actor.feet_pos_uu,
+                                gain: 0.72,
+                                max_distance_uu: 1_500.0,
+                            });
+                        }
+                    } else if actor.was_moving && !moving {
+                        attack_sfx.push(StoryWorldSfxEvent {
+                            event_name: CLAPTRAP_RUN_END_SFX,
+                            position_uu: actor.feet_pos_uu,
+                            gain: 0.76,
+                            max_distance_uu: 1_500.0,
+                        });
+                        actor.move_audio_cooldown_sec = 0.0;
+                    }
+                    actor.was_moving = moving;
+
+                    let entered_gesture = matches!(
+                        actor.anim_role,
+                        StoryAnimRole::Wave | StoryAnimRole::Talk | StoryAnimRole::IntroSpeech
+                    ) && prev_role != actor.anim_role;
+                    let started_waiting = !prev_waiting && actor.waiting_for_player;
+                    if entered_gesture || started_waiting {
+                        try_emit_claptrap_servo(actor, None, &mut attack_sfx);
+                    }
                 }
             }
         }
@@ -3672,20 +4605,35 @@ impl EarlyCampaignController {
 
     fn complete_follow_claptrap(&mut self) {
         self.claptrap_greeted_player = true;
+        if let Some(ct_pos) = self.actor_position("claptrap") {
+            self.trigger_glacial_echo_handover(ct_pos);
+        }
         let newly_done =
             self.save
                 .advance_mission_objective(MISSION_MY_FIRST_GUN, "follow_claptrap", 1, 1);
         if !newly_done {
             return;
         }
-        // Move Claptrap toward the pistol cabinet / cooked hub and unlock the cabinet pickup.
+        // Move Claptrap toward the pistol cabinet / cooked hub along discovered `WillowAIMoveNode`
+        // waypoints (falling back cleanly to direct path when headless) and unlock the cabinet.
         let shelter_pos = self
             .cooked_ch1_anchors
             .claptrap_hub
             .filter(|p| is_finite_vec3(*p))
             .unwrap_or_else(|| anchor_yaw(self.spawn_origin_uu, self.spawn_yaw_rad, [520.0, 90.0, 0.0]));
+        let ct_start = self
+            .actors
+            .iter()
+            .find(|a| a.id == "claptrap")
+            .map(|a| a.feet_pos_uu)
+            .unwrap_or(self.spawn_origin_uu);
+        let route = reconstruct_move_node_path(
+            self.cooked_ch1_anchors.move_nodes_slice(),
+            ct_start,
+            shelter_pos,
+        );
         if let Some(ct) = self.actors.iter_mut().find(|a| a.id == "claptrap") {
-            ct.move_target_uu = Some(shelter_pos);
+            ct.set_move_path(route);
             ct.wave_timer_sec = 0.0;
             ct.talk_timer_sec = 4.0;
         }
@@ -3799,6 +4747,7 @@ impl EarlyCampaignController {
                 if id.eq_ignore_ascii_case(INTERACTABLE_PISTOL_CABINET) {
                     let first_gun_pickup = !self.save.has_story_flag(FLAG_GOT_FIRST_GUN)
                         && !self.save.has_story_flag(FLAG_FIRST_GUN_LOOTED);
+                    self.save.mark_story_flag(FLAG_HUD_BOOTED);
                     self.save.mark_story_flag(FLAG_GOT_FIRST_GUN);
                     self.save.mark_story_flag(FLAG_FIRST_GUN_LOOTED);
                     self.save
@@ -3873,12 +4822,23 @@ impl EarlyCampaignController {
                             max_distance_uu: 1_200.0,
                         });
                     }
-                    if let Some(portal_pos) = self.portal_position_for_destination("SouthernShelf_P")
-                        && let Some(ct) = self.actors.iter_mut().find(|a| a.id == "claptrap")
-                    {
-                        ct.move_target_uu =
-                            Some(anchor_yaw(portal_pos, self.spawn_yaw_rad, [-120.0, -70.0, 0.0]));
-                        ct.talk_timer_sec = NPC_TALK_ANIM_SEC;
+                    if let Some(portal_pos) = self.portal_position_for_destination("SouthernShelf_P") {
+                        let dest = anchor_yaw(portal_pos, self.spawn_yaw_rad, [-120.0, -70.0, 0.0]);
+                        let ct_start = self
+                            .actors
+                            .iter()
+                            .find(|a| a.id == "claptrap")
+                            .map(|a| a.feet_pos_uu)
+                            .unwrap_or(self.spawn_origin_uu);
+                        let route = reconstruct_move_node_path(
+                            self.cooked_ch1_anchors.move_nodes_slice(),
+                            ct_start,
+                            dest,
+                        );
+                        if let Some(ct) = self.actors.iter_mut().find(|a| a.id == "claptrap") {
+                            ct.set_move_path(route);
+                            ct.talk_timer_sec = NPC_TALK_ANIM_SEC;
+                        }
                     }
                     let title = self.ch1_mission_title();
                     let detail = self.ch1_objective_label(
@@ -3954,13 +4914,21 @@ impl EarlyCampaignController {
                     if id.eq_ignore_ascii_case(INTERACTABLE_CLAPTRAP_POWER_SWITCH) {
                         self.save.mark_story_flag(FLAG_GLACIAL_GATE_UNLOCKED);
                         self.complete_single_objective(MISSION_MY_FIRST_GUN, "flip_power_switch");
-                        doors.unlock_by_tag(DOOR_TAG_GLACIAL_GATE);
-                        let _ = doors.set_open_by_tag(DOOR_TAG_GLACIAL_GATE, true);
-                        if !unlocked_door_tags
-                            .iter()
-                            .any(|t| t.eq_ignore_ascii_case(DOOR_TAG_GLACIAL_GATE))
-                        {
-                            unlocked_door_tags.push(DOOR_TAG_GLACIAL_GATE.to_string());
+                        for tag in [
+                            DOOR_TAG_GLACIAL_GATE,
+                            DOOR_TAG_GLACIAL_COURTYARD_GATE,
+                            DOOR_TAG_GLACIAL_BACK_EXIT,
+                        ] {
+                            let had_door = doors.door_by_tag(tag).is_some();
+                            doors.unlock_by_tag(tag);
+                            let _ = doors.set_open_by_tag(tag, true);
+                            if (tag == DOOR_TAG_GLACIAL_GATE || had_door)
+                                && !unlocked_door_tags
+                                    .iter()
+                                    .any(|t| t.eq_ignore_ascii_case(tag))
+                            {
+                                unlocked_door_tags.push(tag.to_string());
+                            }
                         }
                         self.activate_encounter_actors("knuckle_dragger_wave");
                         if let Some(sw_pos) = self
@@ -3973,6 +4941,12 @@ impl EarlyCampaignController {
                                 position_uu: sw_pos,
                                 gain: 0.85,
                                 max_distance_uu: 1_500.0,
+                            });
+                            self.pending_world_sfx.push(StoryWorldSfxEvent {
+                                event_name: QUICK_DOOR_OPEN_SFX,
+                                position_uu: sw_pos,
+                                gain: 0.84,
+                                max_distance_uu: 2_200.0,
                             });
                             self.pending_world_sfx.push(StoryWorldSfxEvent {
                                 event_name: METAL_GATE_OPEN_SFX,
@@ -4056,8 +5030,13 @@ impl EarlyCampaignController {
         match (self.mode, actor_id.as_str()) {
             (MapMode::Chapter1Glacial, "claptrap") => {
                 self.claptrap_greeted_player = true;
+                let ct_pos = self.actors[actor_idx].feet_pos_uu;
+                self.trigger_glacial_echo_handover(ct_pos);
+                let mut servo_sfx = Vec::new();
                 self.actors[actor_idx].wave_timer_sec = 1.4;
                 self.actors[actor_idx].talk_timer_sec = 3.2;
+                try_emit_claptrap_servo(&mut self.actors[actor_idx], None, &mut servo_sfx);
+                self.pending_world_sfx.extend(servo_sfx);
                 if !self.has_completed_objective(MISSION_MY_FIRST_GUN, "follow_claptrap") {
                     self.complete_follow_claptrap();
                 } else {
@@ -4299,8 +5278,11 @@ impl EarlyCampaignController {
                 if let Some(ship_pos) = self.portal_position_for_destination("Ice_P")
                     && let Some(ct) = self.actors.iter_mut().find(|a| a.id == "claptrap")
                 {
-                    ct.move_target_uu =
-                        Some(anchor_yaw(ship_pos, self.spawn_yaw_rad, [-110.0, -70.0, 0.0]));
+                    ct.set_move_target(anchor_yaw(
+                        ship_pos,
+                        self.spawn_yaw_rad,
+                        [-110.0, -70.0, 0.0],
+                    ));
                     ct.talk_timer_sec = NPC_TALK_ANIM_SEC;
                 }
                 self.trigger_mission_fanfare(
@@ -4833,6 +5815,9 @@ fn init_chapter1_glacial(
         save.mark_story_flag(FLAG_KNUCKLE_DRAGGER_DEFEATED);
         save.mark_story_flag(FLAG_GLACIAL_EXIT_UNLOCKED);
     }
+    if followed || got_gun || gate_flipped || kd_defeated || eye_collected {
+        save.mark_story_flag(FLAG_HUD_BOOTED);
+    }
 
     // Friendly Claptrap placed visibly ahead of spawn slightly left of the right-hand weapon
     // viewmodel (`-55 uu` right = `55 uu` left) facing back toward the player (AI-assisted
@@ -4896,7 +5881,11 @@ fn init_chapter1_glacial(
     actors.push(ManagedStoryActor::hostile(
         "glacial_monglet_1",
         StoryActorArchetype::BullymongMonglet,
-        anchor_yaw(origin, spawn_yaw_rad, [1680.0, -140.0, 0.0]),
+        anchor_yaw(
+            kd_pos,
+            spawn_yaw_rad,
+            [KD_FLANK_MONGLET_FORWARD_OFFSET_UU, -KD_FLANK_MONGLET_LATERAL_OFFSET_UU, 0.0],
+        ),
         face_player_yaw,
         ActorVitals { level: 1, max_health: 55.0, max_shield: 0.0 },
         None,
@@ -4907,7 +5896,11 @@ fn init_chapter1_glacial(
     actors.push(ManagedStoryActor::hostile(
         "glacial_monglet_2",
         StoryActorArchetype::BullymongMonglet,
-        anchor_yaw(origin, spawn_yaw_rad, [1680.0, 140.0, 0.0]),
+        anchor_yaw(
+            kd_pos,
+            spawn_yaw_rad,
+            [KD_FLANK_MONGLET_FORWARD_OFFSET_UU, KD_FLANK_MONGLET_LATERAL_OFFSET_UU, 0.0],
+        ),
         face_player_yaw,
         ActorVitals { level: 1, max_health: 55.0, max_shield: 0.0 },
         None,
@@ -5548,6 +6541,173 @@ fn score_interact_target(
     Some(dist * (1.5 - 0.5 * dot.clamp(-1.0, 1.0)))
 }
 
+fn door_rest_center(door: &Door) -> [f32; 3] {
+    [
+        0.5 * (door.rest_world_min[0] + door.rest_world_max[0]),
+        0.5 * (door.rest_world_min[1] + door.rest_world_max[1]),
+        0.5 * (door.rest_world_min[2] + door.rest_world_max[2]),
+    ]
+}
+
+fn door_matches_mesh_hint(door: &Door, needles: &[&str]) -> bool {
+    let mesh_l = door.mesh.to_ascii_lowercase();
+    let path_l = door.path.to_ascii_lowercase();
+    let name_l = door.display_name.to_ascii_lowercase();
+    needles.iter().any(|n| {
+        let nl = n.to_ascii_lowercase();
+        mesh_l.contains(&nl) || path_l.contains(&nl) || name_l.contains(&nl)
+    })
+}
+
+/// Mesh-aware story door binder for [`DoorsState`] that skips debris meshes (e.g.
+/// `HyperionContainerDoor` / `InterpActor_34`), optionally binds every matching leaf of a double
+/// door (such as `DropshipDoorFront`), and stays idempotent when `story_tag` is already bound
+/// (**UNVERIFIED** host binding).
+#[allow(clippy::too_many_arguments)]
+fn bind_matching_story_door(
+    doors: &mut DoorsState,
+    anchor_uu: [f32; 3],
+    max_radius_uu: f32,
+    story_tag: &str,
+    lock_state: DoorLockState,
+    preferred_meshes: &[&str],
+    excluded_meshes: &[&str],
+    allow_fallback_any_non_excluded: bool,
+    bind_all_preferred: bool,
+) -> bool {
+    let trimmed = story_tag.trim();
+    if trimmed.is_empty()
+        || !is_finite_vec3(anchor_uu)
+        || !max_radius_uu.is_finite()
+        || max_radius_uu <= 0.0
+    {
+        return false;
+    }
+    if doors.door_by_tag(trimmed).is_some() {
+        return true;
+    }
+    let max_r_sq = f64::from(max_radius_uu) * f64::from(max_radius_uu);
+    let require_closed = lock_state.is_blocked();
+
+    // Pass 1: match preferred door mesh/path hints (never matching excluded debris meshes).
+    let mut matched_preferred: Vec<(usize, bool, f64)> = Vec::new();
+    for (idx, door) in doors.doors().iter().enumerate() {
+        if door.story_tag.is_some() {
+            continue;
+        }
+        if require_closed && door.phase.is_open_or_opening() {
+            continue;
+        }
+        if door_matches_mesh_hint(door, excluded_meshes) {
+            continue;
+        }
+        if !preferred_meshes.is_empty() && !door_matches_mesh_hint(door, preferred_meshes) {
+            continue;
+        }
+        let Some(d2) = dist_sq_f64(door_rest_center(door), anchor_uu) else {
+            continue;
+        };
+        if d2 <= max_r_sq {
+            matched_preferred.push((idx, door.collision_source.is_some(), d2));
+        }
+    }
+    if !matched_preferred.is_empty() {
+        if bind_all_preferred {
+            for (idx, _, _) in matched_preferred {
+                let door = &mut doors.doors_mut()[idx];
+                door.story_tag = Some(trimmed.to_string());
+                if !door.phase.is_open_or_opening() {
+                    door.lock_state = lock_state.clone();
+                }
+            }
+            return true;
+        }
+        matched_preferred.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| a.2.total_cmp(&b.2))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        let idx = matched_preferred[0].0;
+        let door = &mut doors.doors_mut()[idx];
+        door.story_tag = Some(trimmed.to_string());
+        if !door.phase.is_open_or_opening() {
+            door.lock_state = lock_state;
+        }
+        return true;
+    }
+
+    if !allow_fallback_any_non_excluded {
+        return false;
+    }
+
+    // Pass 2: fallback to nearest untagged non-excluded door (preferring colliding doors).
+    let mut fallback: Option<(usize, bool, f64)> = None;
+    for (idx, door) in doors.doors().iter().enumerate() {
+        if door.story_tag.is_some() {
+            continue;
+        }
+        if require_closed && door.phase.is_open_or_opening() {
+            continue;
+        }
+        if door_matches_mesh_hint(door, excluded_meshes) {
+            continue;
+        }
+        let Some(d2) = dist_sq_f64(door_rest_center(door), anchor_uu) else {
+            continue;
+        };
+        if d2 > max_r_sq {
+            continue;
+        }
+        let has_col = door.collision_source.is_some();
+        let better = match fallback {
+            None => true,
+            Some((_, best_col, best_d2)) => {
+                (has_col && !best_col) || (has_col == best_col && d2 < best_d2)
+            }
+        };
+        if better {
+            fallback = Some((idx, has_col, d2));
+        }
+    }
+    let Some((idx, _, _)) = fallback else {
+        return false;
+    };
+    let door = &mut doors.doors_mut()[idx];
+    door.story_tag = Some(trimmed.to_string());
+    if !door.phase.is_open_or_opening() {
+        door.lock_state = lock_state;
+    }
+    true
+}
+
+/// Emits one verified Claptrap servo/foley Wwise cue while respecting the `>= 1.6 s` anti-stacking
+/// cooldown (**UNVERIFIED** cadence).
+fn try_emit_claptrap_servo(
+    actor: &mut ManagedStoryActor,
+    preferred_event: Option<&'static str>,
+    out: &mut Vec<StoryWorldSfxEvent>,
+) -> bool {
+    if actor.servo_audio_cooldown_sec > 0.0 {
+        return false;
+    }
+    let event_name = if let Some(ev) = preferred_event {
+        ev
+    } else {
+        let idx = usize::from(actor.servo_audio_step) % CLAPTRAP_SERVO_POOL.len();
+        actor.servo_audio_step =
+            actor.servo_audio_step.wrapping_add(1) % (CLAPTRAP_SERVO_POOL.len() as u8);
+        CLAPTRAP_SERVO_POOL[idx]
+    };
+    actor.servo_audio_cooldown_sec = CLAPTRAP_SERVO_AUDIO_COOLDOWN_SEC;
+    out.push(StoryWorldSfxEvent {
+        event_name,
+        position_uu: actor.feet_pos_uu,
+        gain: 0.74,
+        max_distance_uu: 1_200.0,
+    });
+    true
+}
+
 // ------------------------------------------------------------------------------------------------
 // End-to-End Automated Campaign Regression Gate Tests (Synthetic Fixtures Only)
 // ------------------------------------------------------------------------------------------------
@@ -5610,30 +6770,21 @@ mod tests {
             LevelTravelPortalSet::empty(),
         );
 
-        // Tick 1: WorldDiscovery("WINDSHEAR WASTE"), HUD bootup, Claptrap ECHO, Claptrap visible.
+        // Tick 1 (Pre-ECHO at spawn): Claptrap digs in person (`is_echo: false`), HUD is not yet
+        // booted, and `WorldDiscovery` / `MissionFanfare(Accepted)` are deferred until ECHO handover.
         let frame1 = ch1.step(0.016, ch1_spawn, 0.0, &mut ch1_doors);
-        let wd = frame1
-            .world_discovery
-            .as_ref()
-            .expect("Chapter 1 world discovery banner");
-        assert_eq!(wd.area_name, "WINDSHEAR WASTE");
-        assert!(wd.is_first_discovery);
-        assert!(
-            frame1.hud_bootup.is_some_and(|b| b.active),
-            "Chapter 1 must trigger HUD digistruct bootup"
-        );
-        assert_eq!(
-            frame1.echo_caller.as_ref().map(|e| e.caller_name.as_str()),
-            Some("Claptrap")
-        );
+        assert!(!ch1.is_hud_booted(), "Chapter 1 must stay pre-ECHO before Claptrap handover");
+        assert!(frame1.world_discovery.is_none(), "WorldDiscovery must wait for ECHO handover");
+        assert!(frame1.hud_bootup.is_none(), "HUD bootup must wait for ECHO handover");
+        assert!(frame1.echo_caller.is_none(), "no ECHO portrait before player owns ECHO device");
+        assert!(frame1.mission_fanfare.is_none(), "Accepted fanfare must wait for ECHO handover");
         assert!(
             frame1
-                .echo_caller
-                .as_ref()
-                .and_then(|e| e.portrait_url.as_deref())
-                .is_some_and(|u| u.contains("echo-claptrap.swf"))
+                .dialog_requests
+                .iter()
+                .any(|d| d.event_name.as_deref() == Some(VO_EP1_INTRO_DIG) && !d.is_echo),
+            "Frame 1 Claptrap dig VO must play in-person (is_echo == false)"
         );
-        assert!(!frame1.dialog_requests.is_empty());
         assert!(
             frame1
                 .actors
@@ -5645,7 +6796,8 @@ mod tests {
             Some("MY FIRST GUN")
         );
 
-        // Objective 1 ("follow_claptrap"): approach Claptrap -> unlocks pistol cabinet.
+        // Objective 1 ("follow_claptrap"): approach Claptrap -> ECHO handover boots HUD, releases
+        // deferred WorldDiscovery("WINDSHEAR WASTE"), and unlocks pistol cabinet.
         let ct_pos = frame1
             .actors
             .iter()
@@ -5653,6 +6805,24 @@ mod tests {
             .expect("Claptrap present")
             .feet_pos_uu;
         let frame_follow = ch1.step(0.1, [ct_pos[0] - 50.0, ct_pos[1], ct_pos[2]], 0.0, &mut ch1_doors);
+        assert!(ch1.is_hud_booted(), "ECHO handover must mark HUD booted");
+        let wd = frame_follow
+            .world_discovery
+            .as_ref()
+            .expect("deferred Chapter 1 world discovery banner on ECHO handover");
+        assert_eq!(wd.area_name, "WINDSHEAR WASTE");
+        assert!(wd.is_first_discovery);
+        assert!(
+            frame_follow.hud_bootup.is_some_and(|b| b.active),
+            "ECHO handover must trigger HUD digistruct bootup"
+        );
+        assert!(
+            frame_follow
+                .world_sfx_events
+                .iter()
+                .any(|s| s.event_name == CLAPTRAP_ECHO_PICKUP_SFX),
+            "ECHO handover must emit Ak_Play_Seq_Ep01_Claptrap_Pickup_Echo"
+        );
         assert!(
             ch1.interactables()
                 .get_by_id(INTERACTABLE_PISTOL_CABINET)
@@ -6112,11 +7282,14 @@ mod tests {
             LevelTravelPortalSet::empty(),
         );
 
-        // Progress through bootup -> Claptrap -> pistol -> power switch -> Knuckle Dragger intro & defeat.
+        // Progress through pre-ECHO Frame 1 -> Claptrap handover -> pistol -> power switch -> Knuckle Dragger intro & defeat.
         let f1 = ctrl.step(0.05, origin, 0.0, &mut doors);
-        assert!(f1.hud_bootup.is_some());
+        assert!(f1.hud_bootup.is_none());
+        assert!(!ctrl.is_hud_booted());
         let ct_pos = f1.actors.iter().find(|a| a.id == "claptrap").unwrap().feet_pos_uu;
-        let _ = ctrl.step(0.05, ct_pos, 0.0, &mut doors);
+        let f_handover = ctrl.step(0.05, ct_pos, 0.0, &mut doors);
+        assert!(f_handover.hud_bootup.is_some());
+        assert!(ctrl.is_hud_booted());
 
         let cab_pos = ctrl
             .interactables()
@@ -6699,9 +7872,10 @@ mod tests {
         assert_eq!(profile.starting_eridium, 0);
         assert_eq!(profile.starting_money, 0);
 
-        // Step 1 triggers Chapter 1 HUD bootup and My First Gun tracker cleanly.
+        // Step 1 stays pre-ECHO on Frame 1 while keeping My First Gun tracker ready.
         let f1 = ch1.step(0.05, [0.0, 0.0, 0.0], 0.0, &mut doors);
-        assert!(f1.hud_bootup.is_some());
+        assert!(!ch1.is_hud_booted());
+        assert!(f1.hud_bootup.is_none());
         assert_eq!(
             f1.mission_tracker.as_ref().map(|m| m.mission.as_str()),
             Some("MY FIRST GUN")
@@ -6876,7 +8050,9 @@ mod tests {
                 .feet_pos_uu,
             default_ct
         );
-        // Approaching Claptrap completes `follow_claptrap` and smoothly rolls Claptrap to `claptrap_hub`.
+        // Approaching Claptrap completes `follow_claptrap` and smoothly rolls Claptrap toward
+        // `claptrap_hub`; if the player stays behind (`> 900 uu`), Claptrap pauses and waves,
+        // then resumes and reaches `syn_hub` once the player follows along.
         let mut doors = DoorsState::empty();
         let _ = anchored.step(0.05, default_ct, 0.0, &mut doors);
         let ct_mid = anchored
@@ -6885,8 +8061,22 @@ mod tests {
             .find(|a| a.id == "claptrap")
             .unwrap();
         assert_eq!(ct_mid.anim_role, StoryAnimRole::Move);
-        for _ in 0..400 {
+        for _ in 0..120 {
             let _ = anchored.step(0.05, default_ct, 0.0, &mut doors);
+        }
+        let ct_wait = anchored
+            .actors
+            .iter()
+            .find(|a| a.id == "claptrap")
+            .unwrap();
+        assert_eq!(
+            ct_wait.anim_role,
+            StoryAnimRole::Wave,
+            "Claptrap should pause and wave when player falls > 900 uu behind"
+        );
+        for _ in 0..200 {
+            let ct_now = anchored.actor_position("claptrap").unwrap();
+            let _ = anchored.step(0.05, ct_now, 0.0, &mut doors);
         }
         assert_eq!(
             anchored
@@ -7762,7 +8952,7 @@ mod tests {
         );
         let ct = ch2.actors.iter().find(|a| a.id == "claptrap").unwrap();
         assert!(
-            ct.move_target_uu.is_some(),
+            !ct.move_waypoints_uu.is_empty(),
             "Claptrap should move toward the ship exit portal after Captain Flynt falls"
         );
     }
@@ -7779,8 +8969,9 @@ mod tests {
         );
 
         // Frame 1 at spawn (265.75 uu from Claptrap): Claptrap digs in the snow (`IntroDig`,
-        // `Anim_Glacial_Claptrap.ClaptrapIntro`), emits Episode 1 Claptrap Wwise VO, triggers
-        // full `"health"` HUD bootup, and shows ONLY the single active objective.
+        // `Anim_Glacial_Claptrap.ClaptrapIntro`), emits Episode 1 Claptrap Wwise VO in person
+        // (`is_echo == false`), stays pre-ECHO (`!is_hud_booted()`), and shows ONLY the single
+        // active objective.
         let f1 = ctrl.step(0.016, origin, 0.0, &mut doors);
         let ct1 = f1
             .actors
@@ -7788,10 +8979,11 @@ mod tests {
             .find(|a| a.id == "claptrap")
             .expect("Claptrap actor present");
         assert_eq!(ct1.anim_role, StoryAnimRole::IntroDig);
-        assert_eq!(
-            f1.hud_bootup.map(|b| (b.active, b.module)),
-            Some((true, HudBootupModule::Health))
-        );
+        assert!(!ctrl.is_hud_booted());
+        assert!(f1.hud_bootup.is_none());
+        assert!(f1.echo_caller.is_none());
+        assert!(f1.world_discovery.is_none());
+        assert!(f1.mission_fanfare.is_none());
         let tracker1 = f1.mission_tracker.as_ref().expect("Ch.1 mission tracker");
         assert_eq!(tracker1.mission, "MY FIRST GUN");
         assert_eq!(
@@ -7805,9 +8997,10 @@ mod tests {
         assert!(
             f1.dialog_requests.iter().any(|r| {
                 r.speaker == "Claptrap"
+                    && !r.is_echo
                     && r.event_name.as_deref() == Some(VO_EP1_INTRO_DIG)
             }),
-            "opening Claptrap line must carry verified Episode 1 Wwise VO event"
+            "opening Claptrap line must carry verified Episode 1 Wwise VO event with is_echo == false"
         );
 
         // Stepping while standing at spawn cycles all 3 spatialized snow-rummaging/shovel foley SFX.
@@ -7837,7 +9030,9 @@ mod tests {
         );
 
         // Approaching into greet band (210 uu): Claptrap switches to `IntroSpeech`
-        // (`Claptrap_Introduction`) and plays verified Episode 1 intro VO audibly in person.
+        // (`Claptrap_Introduction`), performs ECHO handover (`FLAG_HUD_BOOTED`, `Health` HUD
+        // bootup, `CLAPTRAP_ECHO_PICKUP_SFX`, deferred `WorldDiscovery` & `Accepted` fanfare),
+        // and plays verified Episode 1 intro VO audibly in person.
         let wave_pos = [ct1.feet_pos_uu[0] - 210.0, ct1.feet_pos_uu[1], ct1.feet_pos_uu[2]];
         let f_wave = ctrl.step(0.05, wave_pos, 0.0, &mut doors);
         let ct_wave = f_wave
@@ -7846,6 +9041,25 @@ mod tests {
             .find(|a| a.id == "claptrap")
             .expect("Claptrap present");
         assert_eq!(ct_wave.anim_role, StoryAnimRole::IntroSpeech);
+        assert!(ctrl.is_hud_booted());
+        assert_eq!(
+            f_wave.hud_bootup.map(|b| (b.active, b.module)),
+            Some((true, HudBootupModule::Health))
+        );
+        assert_eq!(
+            f_wave.world_discovery.as_ref().map(|w| w.area_name.as_str()),
+            Some("WINDSHEAR WASTE")
+        );
+        assert_eq!(
+            f_wave.mission_fanfare.as_ref().map(|m| m.kind),
+            Some(MissionFanfareKind::Accepted)
+        );
+        assert!(
+            f_wave
+                .world_sfx_events
+                .iter()
+                .any(|s| s.event_name == CLAPTRAP_ECHO_PICKUP_SFX)
+        );
         assert!(
             f_wave.dialog_requests.iter().any(|r| {
                 r.speaker == "Claptrap"
@@ -8427,8 +9641,36 @@ mod tests {
             "Glacial_P must bind glacial_gate near power breaker switch"
         );
         assert!(
-            doors.door_by_tag("windshear_exit_gate").is_some(),
-            "Glacial_P must bind windshear_exit_gate near SouthernShelf_P exit"
+            doors.door_by_tag(DOOR_TAG_GLACIAL_COURTYARD_GATE).is_some(),
+            "Glacial_P must bind glacial_courtyard_gate (FlyntMainGate)"
+        );
+        assert!(
+            doors.door_by_tag(DOOR_TAG_GLACIAL_FRONT_DOOR).is_some(),
+            "Glacial_P must bind glacial_front_door (BanditDoorVar2Door)"
+        );
+        assert!(
+            doors.door_by_tag(DOOR_TAG_GLACIAL_BACK_EXIT).is_some(),
+            "Glacial_P must bind glacial_back_exit (BanditDoorVar2Door)"
+        );
+        assert!(
+            !anchors.move_nodes_slice().is_empty(),
+            "Glacial_P must dynamically discover cooked WillowAIMoveNode / WillowWaypoint entries"
+        );
+        let has_barge_door = doors
+            .doors()
+            .iter()
+            .any(|d| door_matches_mesh_hint(d, &["DropshipDoorFront"]));
+        if has_barge_door {
+            let exit_door = doors
+                .door_by_tag("windshear_exit_gate")
+                .expect("Glacial_P must bind windshear_exit_gate to DropshipDoorFront");
+            assert!(door_matches_mesh_hint(exit_door, &["DropshipDoorFront"]));
+        }
+        assert!(
+            doors
+                .door_by_tag("windshear_exit_gate")
+                .is_none_or(|d| !door_matches_mesh_hint(d, &["HyperionContainerDoor", "InterpActor_34"])),
+            "windshear_exit_gate must NEVER bind to HyperionContainerDoor / InterpActor_34 debris"
         );
 
         let mut defs = loaded.defs;
@@ -8449,5 +9691,548 @@ mod tests {
             .expect("Siren_1st.Melee must bind and trigger while unarmed");
         assert_eq!(melee.action, crate::anim::arms::ArmsAction::Melee);
         assert_eq!(melee.clip.as_deref(), Some("Melee"));
+    }
+
+    #[test]
+    fn glacial_pre_echo_frame1_gating_and_claptrap_handover_sequence() {
+        let origin = [0.0, 0.0, 100.0];
+        let mut doors = DoorsState::empty();
+        let mut ctrl = EarlyCampaignController::for_map(
+            "Glacial_P",
+            origin,
+            CampaignSaveState::new_game_opening(),
+            LevelTravelPortalSet::empty(),
+        );
+
+        // Non-Glacial maps always report `is_hud_booted() == true`.
+        let ss = EarlyCampaignController::for_map(
+            "SouthernShelf_P",
+            origin,
+            CampaignSaveState::default(),
+            LevelTravelPortalSet::empty(),
+        );
+        assert!(ss.is_hud_booted(), "non-Glacial maps must report HUD booted");
+
+        // Fresh Glacial_P Frame 1: pre-ECHO state (no premature HUD bootup, no ECHO portrait,
+        // no WorldDiscovery / Accepted fanfare collision, VO_EP1_INTRO_DIG plays with is_echo=false).
+        assert!(!ctrl.is_hud_booted());
+        let f1 = ctrl.step(0.016, origin, 0.0, &mut doors);
+        assert!(!ctrl.is_hud_booted());
+        assert!(!ctrl.save_state().has_story_flag(FLAG_HUD_BOOTED));
+        assert!(f1.hud_bootup.is_none());
+        assert!(f1.world_discovery.is_none());
+        assert!(f1.mission_fanfare.is_none());
+        assert!(f1.echo_caller.is_none());
+        assert!(
+            f1.dialog_requests.iter().any(|d| {
+                d.event_name.as_deref() == Some(VO_EP1_INTRO_DIG) && !d.is_echo
+            }),
+            "Frame 1 intro dig line must play in person (is_echo == false)"
+        );
+
+        // Greeting Claptrap in the wave-greet ring triggers ECHO handover cleanly.
+        let ct_pos = ctrl.actor_position("claptrap").expect("claptrap present");
+        let greet_pos = [ct_pos[0] - 210.0, ct_pos[1], ct_pos[2]];
+        let f_greet = ctrl.step(0.05, greet_pos, 0.0, &mut doors);
+        assert!(ctrl.is_hud_booted());
+        assert!(ctrl.save_state().has_story_flag(FLAG_HUD_BOOTED));
+        assert!(
+            f_greet
+                .world_sfx_events
+                .iter()
+                .any(|s| s.event_name == CLAPTRAP_ECHO_PICKUP_SFX),
+            "Claptrap greet must emit Ak_Play_Seq_Ep01_Claptrap_Pickup_Echo"
+        );
+        assert_eq!(
+            f_greet.hud_bootup.map(|b| (b.active, b.module)),
+            Some((true, HudBootupModule::Health))
+        );
+        assert_eq!(
+            f_greet.world_discovery.as_ref().map(|w| (w.area_name.as_str(), w.is_first_discovery)),
+            Some(("WINDSHEAR WASTE", true))
+        );
+        assert_eq!(
+            f_greet.mission_fanfare.as_ref().map(|m| m.kind),
+            Some(MissionFanfareKind::Accepted)
+        );
+
+        // Talking to Claptrap before greeting also performs ECHO handover cleanly.
+        let mut ctrl_talk = EarlyCampaignController::for_map(
+            "Glacial_P",
+            origin,
+            CampaignSaveState::new_game_opening(),
+            LevelTravelPortalSet::empty(),
+        );
+        let _ = ctrl_talk.step(0.016, origin, 0.0, &mut doors);
+        assert!(!ctrl_talk.is_hud_booted());
+        let ct_talk_pos = ctrl_talk.actor_position("claptrap").expect("claptrap");
+        let talk_out = ctrl_talk
+            .interact(
+                [ct_talk_pos[0] - 120.0, ct_talk_pos[1], ct_talk_pos[2]],
+                [1.0, 0.0, 0.0],
+                &mut doors,
+            )
+            .expect("talk to Claptrap");
+        assert_eq!(talk_out.kind, EarlyCampaignInteractKind::TalkedToNpc);
+        assert!(ctrl_talk.is_hud_booted());
+        assert!(ctrl_talk.save_state().has_story_flag(FLAG_HUD_BOOTED));
+        let f_after_talk = ctrl_talk.step(0.016, ct_talk_pos, 0.0, &mut doors);
+        assert!(
+            f_after_talk
+                .world_sfx_events
+                .iter()
+                .any(|s| s.event_name == CLAPTRAP_ECHO_PICKUP_SFX)
+        );
+        assert_eq!(
+            f_after_talk.hud_bootup.map(|b| (b.active, b.module)),
+            Some((true, HudBootupModule::Health))
+        );
+    }
+
+    #[test]
+    fn dynamic_willow_ai_move_node_chain_extraction_and_multi_waypoint_traversal() {
+        use ow_package::testkit::{Export, PackageBuilder, ints};
+
+        let mut b = PackageBuilder::new_empty();
+        let wg_pkg = b.add_import("Core", "Package", 0, "WillowGame");
+        let cls_move = b.add_import("Core", "Class", wg_pkg, "WillowAIMoveNode");
+        let cls_wp = b.add_import("Core", "Class", wg_pkg, "WillowWaypoint");
+        let vec_bytes = |v: [f32; 3]| -> Vec<u8> {
+            v.iter().flat_map(|c| c.to_le_bytes()).collect()
+        };
+
+        // Build a curved 4-node synthetic `PreviousNodes` chain: N0 -> N1 -> N2 -> N3
+        // plus one `WillowWaypoint` so both actor classes are exercised.
+        let mut p0 = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+        p0.extend(b.struct_tag("Location", "Vector", &vec_bytes([300.0, 0.0, 0.0])));
+        p0.extend(b.struct_tag("Rotation", "Rotator", &ints(&[0, 16384, 0])));
+        p0.extend(b.none());
+        let n0_ref = b.add_export_with(Export::new(cls_move, "WillowAIMoveNode_0", p0));
+
+        let mut p1 = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+        p1.extend(b.struct_tag("Location", "Vector", &vec_bytes([600.0, 260.0, 0.0])));
+        p1.extend(b.array_tag("PreviousNodes", 1, &n0_ref.to_le_bytes()));
+        p1.extend(b.none());
+        let n1_ref = b.add_export_with(Export::new(cls_move, "WillowAIMoveNode_1", p1));
+
+        let mut p2 = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+        p2.extend(b.struct_tag("Location", "Vector", &vec_bytes([920.0, 260.0, 0.0])));
+        p2.extend(b.array_tag("PreviousNodes", 1, &n1_ref.to_le_bytes()));
+        p2.extend(b.none());
+        let n2_ref = b.add_export_with(Export::new(cls_move, "WillowAIMoveNode_2", p2));
+
+        let mut p3 = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+        p3.extend(b.struct_tag("Location", "Vector", &vec_bytes([1200.0, 40.0, 0.0])));
+        p3.extend(b.array_tag("PreviousNodes", 1, &n2_ref.to_le_bytes()));
+        p3.extend(b.none());
+        let _n3_ref = b.add_export_with(Export::new(cls_move, "WillowAIMoveNode_3", p3));
+
+        let mut pw = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+        pw.extend(b.struct_tag("Location", "Vector", &vec_bytes([1600.0, 40.0, 0.0])));
+        pw.extend(b.none());
+        let _wp_ref = b.add_export_with(Export::new(cls_wp, "WillowWaypoint_0", pw));
+
+        let bytes = b.build();
+        let pkg = Package::from_bytes(
+            std::path::PathBuf::from("SynthMoveNodes.upk"),
+            "SynthMoveNodes".to_string(),
+            &bytes,
+        )
+        .expect("load synthetic package");
+        let mut anchors = discover_cooked_chapter1_anchors_in_packages(&[&pkg]);
+        assert_eq!(anchors.move_nodes_slice().len(), 5);
+        assert!(
+            anchors
+                .move_nodes_slice()
+                .iter()
+                .filter(|n| n.is_ai_move_node)
+                .count()
+                == 4
+        );
+        assert!(
+            anchors
+                .move_nodes_slice()
+                .iter()
+                .any(|n| !n.is_ai_move_node && n.location_uu == [1600.0, 40.0, 0.0])
+        );
+
+        // Reconstruct ordered path from near N0 to hub near N3: must bend through N1 & N2!
+        let hub_dest = [1250.0, 40.0, 0.0];
+        let chain = reconstruct_move_node_path(
+            anchors.move_nodes_slice(),
+            [260.0, -55.0, 0.0],
+            hub_dest,
+        );
+        assert!(
+            chain.len() >= 4,
+            "expected multi-waypoint PreviousNodes chain, got {:?}",
+            chain
+        );
+        assert!(
+            chain.iter().any(|p| *p == [600.0, 260.0, 0.0])
+                && chain.iter().any(|p| *p == [920.0, 260.0, 0.0]),
+            "reconstructed path must follow curved PreviousNodes intermediate waypoints: {:?}",
+            chain
+        );
+        assert_eq!(chain.last().copied(), Some(hub_dest));
+
+        // Drive Claptrap along the reconstructed chain and verify he passes near N1's bend
+        // (Y >= 200) before arriving at `hub_dest`.
+        anchors.claptrap_hub = Some(hub_dest);
+        let mut doors = DoorsState::empty();
+        let mut ctrl = EarlyCampaignController::for_map(
+            "Glacial_P",
+            [0.0, 0.0, 0.0],
+            CampaignSaveState::new_game_opening(),
+            LevelTravelPortalSet::empty(),
+        )
+        .with_cooked_chapter1_anchors(anchors);
+        let ct0 = ctrl.actor_position("claptrap").expect("claptrap");
+        let _ = ctrl.step(0.05, ct0, 0.0, &mut doors);
+        let mut max_y = f32::NEG_INFINITY;
+        for _ in 0..200 {
+            let ct_now = ctrl.actor_position("claptrap").unwrap();
+            if ct_now[1] > max_y {
+                max_y = ct_now[1];
+            }
+            let _ = ctrl.step(0.05, ct_now, 0.0, &mut doors);
+        }
+        assert!(
+            max_y >= 220.0,
+            "Claptrap should traverse curved waypoint bend (max_y={max_y})"
+        );
+        assert_eq!(ctrl.actor_position("claptrap"), Some(hub_dest));
+    }
+
+    #[test]
+    fn claptrap_wwise_rolling_servo_eye_stolen_and_flavortext_audio_without_stacking() {
+        let origin = [0.0, 0.0, 0.0];
+        let mut doors = DoorsState::empty();
+        let anchors = CookedChapter1Anchors {
+            claptrap_hub: Some([1400.0, 0.0, 0.0]),
+            knuckle_dragger: Some([2200.0, 0.0, 0.0]),
+            ..CookedChapter1Anchors::default()
+        };
+        let mut ctrl = EarlyCampaignController::for_map(
+            "Glacial_P",
+            origin,
+            CampaignSaveState::new_game_opening(),
+            LevelTravelPortalSet::empty(),
+        )
+        .with_cooked_chapter1_anchors(anchors);
+
+        let _ = ctrl.step(0.016, origin, 0.0, &mut doors);
+        let ct0 = ctrl.actor_position("claptrap").expect("claptrap");
+
+        // 1. Greet Claptrap in wave ring -> emits a servo cue without stacking across rapid ticks.
+        let f_greet = ctrl.step(0.05, [ct0[0] - 210.0, ct0[1], ct0[2]], 0.0, &mut doors);
+        let servo_on_greet = f_greet
+            .world_sfx_events
+            .iter()
+            .filter(|s| CLAPTRAP_SERVO_POOL.contains(&s.event_name))
+            .count();
+        assert_eq!(servo_on_greet, 1, "greet transition should emit exactly 1 servo cue");
+
+        // Rapid follow-up [E] talk within 0.1 s must NOT stack another servo cue.
+        let _ = ctrl.interact([ct0[0] - 120.0, ct0[1], ct0[2]], [1.0, 0.0, 0.0], &mut doors);
+        let f_start = ctrl.step(0.05, ct0, 0.0, &mut doors);
+        let servo_stacked = f_start
+            .world_sfx_events
+            .iter()
+            .filter(|s| CLAPTRAP_SERVO_POOL.contains(&s.event_name))
+            .count();
+        assert_eq!(servo_stacked, 0, "servo cues must respect >= 1.6 s anti-stacking cooldown");
+
+        // 2. Claptrap starts rolling (`false -> true`) -> `Ak_Play_Claptrap_Run_Start_V2`, then
+        //    alternating `Run_Short_*` every ~1.6 s while rolling, then `Run_End_V2` on arrival.
+        assert!(
+            f_start
+                .world_sfx_events
+                .iter()
+                .any(|s| s.event_name == CLAPTRAP_RUN_START_SFX),
+            "move start must emit Ak_Play_Claptrap_Run_Start_V2"
+        );
+        let mut saw_shorts: Vec<&'static str> = Vec::new();
+        let mut saw_end = false;
+        for _ in 0..150 {
+            let ct_now = ctrl.actor_position("claptrap").unwrap();
+            let f = ctrl.step(0.1, ct_now, 0.0, &mut doors);
+            for s in &f.world_sfx_events {
+                if CLAPTRAP_RUN_SHORT_SFX.contains(&s.event_name) {
+                    saw_shorts.push(s.event_name);
+                }
+                if s.event_name == CLAPTRAP_RUN_END_SFX {
+                    saw_end = true;
+                }
+            }
+        }
+        assert!(
+            saw_shorts.len() >= 2 && saw_shorts[0] != saw_shorts[1],
+            "rolling Claptrap should alternate Run_Short_* cues, got {:?}",
+            saw_shorts
+        );
+        assert!(saw_end, "stopping Claptrap must emit Ak_Play_Claptrap_Run_End_V2");
+
+        // 3. Power switch -> Knuckle Dragger intro emits Eye_Stolen + Titlecard + Roar on trigger,
+        //    then emits `FLAVORTEXT` ONCE when boss intro progress crosses `0.301`.
+        let sw_pos = ctrl
+            .interactables()
+            .get_by_id(INTERACTABLE_CLAPTRAP_POWER_SWITCH)
+            .unwrap()
+            .position_uu;
+        let _ = ctrl.interact([sw_pos[0] - 40.0, sw_pos[1], sw_pos[2]], [1.0, 0.0, 0.0], &mut doors);
+        let kd_pos = ctrl.actor_position("knuckle_dragger").expect("KD visible");
+        let f_kd = ctrl.step(0.05, [kd_pos[0] - 300.0, kd_pos[1], kd_pos[2]], 0.0, &mut doors);
+        assert!(
+            f_kd.world_sfx_events
+                .iter()
+                .any(|s| s.event_name == CLAPTRAP_EYE_STOLEN_SFX),
+            "Knuckle Dragger intro must emit Ak_Play_Cin_Claptrap_Eye_Stolen"
+        );
+        assert!(
+            f_kd.world_sfx_events
+                .iter()
+                .any(|s| s.event_name == KNUCKLE_DRAGGER_TITLECARD_SFX)
+        );
+        assert!(
+            !f_kd
+                .world_sfx_events
+                .iter()
+                .any(|s| s.event_name == KNUCKLE_DRAGGER_FLAVORTEXT_SFX),
+            "FLAVORTEXT sting must wait until boss intro progress crosses 0.301"
+        );
+        let mut flavor_count = 0usize;
+        for _ in 0..80 {
+            let f = ctrl.step(0.1, [kd_pos[0] - 300.0, kd_pos[1], kd_pos[2]], 0.0, &mut doors);
+            flavor_count += f
+                .world_sfx_events
+                .iter()
+                .filter(|s| s.event_name == KNUCKLE_DRAGGER_FLAVORTEXT_SFX)
+                .count();
+        }
+        assert_eq!(
+            flavor_count, 1,
+            "FLAVORTEXT sting must fire exactly once on crossing progress 0.301"
+        );
+    }
+
+    #[test]
+    fn glacial_story_door_bindings_auto_open_front_courtyard_back_and_barge_skipping_debris() {
+        let make_door = |export: i32,
+                         path: &str,
+                         mesh: &str,
+                         center: [f32; 3],
+                         has_col: bool|
+         -> Door {
+            let mut d = make_synthetic_locked_door(mesh, DoorLockState::Unlocked);
+            d.key = ExportKey { level: 0, export };
+            d.path = path.to_string();
+            d.mesh = mesh.to_string();
+            d.display_name = mesh.to_string();
+            d.story_tag = None;
+            d.collision_source = has_col.then_some(export as u32);
+            d.rest_world_min = [center[0] - 20.0, center[1] - 60.0, center[2]];
+            d.rest_world_max = [center[0] + 20.0, center[1] + 60.0, center[2] + 180.0];
+            d.world_min = d.rest_world_min;
+            d.world_max = d.rest_world_max;
+            d
+        };
+
+        let origin = [0.0, 0.0, 0.0];
+        let cab_pos = [700.0, 0.0, 0.0];
+        let sw_pos = [1200.0, 0.0, 0.0];
+        let kd_pos = [2600.0, 0.0, 0.0];
+        let exit_pos = [3200.0, 0.0, 0.0];
+
+        let anchors = CookedChapter1Anchors {
+            claptrap_hub: Some([620.0, 0.0, 0.0]),
+            pistol_cabinet: Some(cab_pos),
+            power_switch: Some(sw_pos),
+            knuckle_dragger: Some(kd_pos),
+            ..CookedChapter1Anchors::default()
+        };
+
+        let portals = LevelTravelPortalSet::new(vec![LevelTravelPortal::new(
+            "LevelTravelStation_1",
+            "Travel to Southern Shelf",
+            "Glacial_P",
+            "SouthernShelf_P",
+            "SouthernShelfFromGlacial",
+            exit_pos,
+            320.0,
+            true,
+            Some(FLAG_CLAPTRAP_EYE_RETURNED.to_string()),
+        )]);
+
+        let mut doors = DoorsState::from_doors(vec![
+            make_door(1, "Glacial_P.BanditDoor_Front", "BanditDoorVar2Door", [450.0, 0.0, 0.0], true),
+            make_door(2, "Glacial_P.BugDoor_Inner", "BugBuildingsDoor", [1240.0, 20.0, 0.0], true),
+            make_door(3, "Glacial_P.BanditDoor_Back", "BanditDoorVar2Door", [1450.0, 0.0, 0.0], true),
+            make_door(4, "Glacial_P.FlyntGate_Courtyard", "FlyntMainGate", [1700.0, 0.0, 0.0], true),
+            // Non-colliding debris closer to exit_pos than real barge doors — MUST be skipped!
+            make_door(5, "Glacial_P.InterpActor_34", "HyperionContainerDoor", [3180.0, 0.0, 0.0], false),
+            make_door(6, "Glacial_P.BargeDoor_L", "DropshipDoorFront", [3290.0, -70.0, 0.0], true),
+            make_door(7, "Glacial_P.BargeDoor_R", "DropshipDoorFront", [3290.0, 70.0, 0.0], true),
+        ]);
+
+        let mut ctrl = EarlyCampaignController::for_map(
+            "Glacial_P",
+            origin,
+            CampaignSaveState::new_game_opening(),
+            portals,
+        )
+        .with_cooked_chapter1_anchors(anchors);
+
+        let _ = ctrl.step(0.05, origin, 0.0, &mut doors);
+
+        // Verify exact bindings: front door unlocked, three switch gates locked, both barge
+        // DropshipDoorFront leaves bound & debris HyperionContainerDoor untouched!
+        let front = doors.door_by_tag(DOOR_TAG_GLACIAL_FRONT_DOOR).expect("front door bound");
+        assert_eq!(front.path, "Glacial_P.BanditDoor_Front");
+        assert!(!front.is_locked(), "front entrance door must stay unlocked");
+        assert_eq!(
+            doors.door_by_tag(DOOR_TAG_GLACIAL_GATE).expect("inner gate").mesh,
+            "BugBuildingsDoor"
+        );
+        assert!(doors.door_by_tag(DOOR_TAG_GLACIAL_GATE).unwrap().is_locked());
+        assert_eq!(
+            doors.door_by_tag(DOOR_TAG_GLACIAL_COURTYARD_GATE).expect("courtyard gate").mesh,
+            "FlyntMainGate"
+        );
+        assert!(doors.door_by_tag(DOOR_TAG_GLACIAL_COURTYARD_GATE).unwrap().is_locked());
+        assert_eq!(
+            doors.door_by_tag(DOOR_TAG_GLACIAL_BACK_EXIT).expect("back exit").path,
+            "Glacial_P.BanditDoor_Back"
+        );
+        assert!(doors.door_by_tag(DOOR_TAG_GLACIAL_BACK_EXIT).unwrap().is_locked());
+
+        let debris = doors.doors().iter().find(|d| d.path == "Glacial_P.InterpActor_34").unwrap();
+        assert!(
+            debris.story_tag.is_none(),
+            "HyperionContainerDoor / InterpActor_34 debris must NEVER be bound"
+        );
+        let barge_bound: Vec<&Door> = doors
+            .doors()
+            .iter()
+            .filter(|d| d.story_tag.as_deref() == Some("windshear_exit_gate"))
+            .collect();
+        assert_eq!(barge_bound.len(), 2, "both DropshipDoorFront barge leaves must bind");
+        assert!(barge_bound.iter().all(|d| d.mesh == "DropshipDoorFront" && d.is_locked()));
+
+        // Claptrap approaches front entrance door -> auto-opens with Typing + MetalGate SFX.
+        let ct0 = ctrl.actor_position("claptrap").unwrap();
+        let mut opened_front_sfx = (false, false);
+        let f_follow = ctrl.step(0.05, ct0, 0.0, &mut doors);
+        if f_follow.world_sfx_events.iter().any(|s| s.event_name == CLAPTRAP_TYPING_SFX) {
+            opened_front_sfx.0 = true;
+        }
+        if f_follow.world_sfx_events.iter().any(|s| s.event_name == METAL_GATE_OPEN_SFX) {
+            opened_front_sfx.1 = true;
+        }
+        for _ in 0..60 {
+            let ct_now = ctrl.actor_position("claptrap").unwrap();
+            let f = ctrl.step(0.1, ct_now, 0.0, &mut doors);
+            if f.world_sfx_events.iter().any(|s| s.event_name == CLAPTRAP_TYPING_SFX) {
+                opened_front_sfx.0 = true;
+            }
+            if f.world_sfx_events.iter().any(|s| s.event_name == METAL_GATE_OPEN_SFX) {
+                opened_front_sfx.1 = true;
+            }
+        }
+        assert!(
+            doors
+                .door_by_tag(DOOR_TAG_GLACIAL_FRONT_DOOR)
+                .unwrap()
+                .phase
+                .is_open_or_opening(),
+            "front BanditDoorVar2Door must auto-open when Claptrap reaches it"
+        );
+        assert_eq!(opened_front_sfx, (true, true));
+
+        // Power switch unlocks & opens ALL THREE: BugBuildingsDoor, FlyntMainGate, BanditDoorVar2Door back exit.
+        let sw_out = ctrl
+            .interact([sw_pos[0] - 40.0, sw_pos[1], sw_pos[2]], [1.0, 0.0, 0.0], &mut doors)
+            .expect("flip power switch");
+        assert_eq!(sw_out.kind, EarlyCampaignInteractKind::FlippedPowerSwitch);
+        for tag in [
+            DOOR_TAG_GLACIAL_GATE,
+            DOOR_TAG_GLACIAL_COURTYARD_GATE,
+            DOOR_TAG_GLACIAL_BACK_EXIT,
+        ] {
+            let d = doors.door_by_tag(tag).unwrap();
+            assert!(!d.is_locked(), "{tag} must unlock when power switch flips");
+            assert!(d.phase.is_open_or_opening(), "{tag} must open when power switch flips");
+        }
+        let f_sw = ctrl.step(0.05, sw_pos, 0.0, &mut doors);
+        for ev in [POWER_SWITCH_CONFIRM_SFX, QUICK_DOOR_OPEN_SFX, METAL_GATE_OPEN_SFX] {
+            assert!(
+                f_sw.world_sfx_events.iter().any(|s| s.event_name == ev),
+                "power switch must emit {ev}"
+            );
+        }
+
+        // Defeat Knuckle Dragger + recover Claptrap's Eye -> BOTH barge doors unlock & open.
+        let _ = ctrl.apply_weapon_damage_at(kd_pos, 120.0, 1000.0, &mut doors);
+        let eye_pos = ctrl
+            .interactables()
+            .get_by_id(INTERACTABLE_CLAPTRAP_EYE)
+            .unwrap()
+            .position_uu;
+        let _ = ctrl.interact(eye_pos, [1.0, 0.0, 0.0], &mut doors).expect("pick up eye");
+        for d in doors
+            .doors()
+            .iter()
+            .filter(|d| d.story_tag.as_deref() == Some("windshear_exit_gate"))
+        {
+            assert!(!d.is_locked(), "barge door {} must unlock after eye recovery", d.path);
+            assert!(
+                d.phase.is_open_or_opening(),
+                "barge door {} must open after eye recovery",
+                d.path
+            );
+        }
+    }
+
+    #[test]
+    fn knuckle_dragger_flanking_bullymongs_spawn_cleanly_separated() {
+        let origin = [0.0, 0.0, 0.0];
+        let mut save = CampaignSaveState::new_game_opening();
+        save.mark_story_flag(FLAG_GLACIAL_GATE_UNLOCKED);
+
+        // Check both spawn-anchored defaults AND cooked Knuckle Dragger anchor placement.
+        for ctrl in [
+            EarlyCampaignController::for_map(
+                "Glacial_P",
+                origin,
+                save.clone(),
+                LevelTravelPortalSet::empty(),
+            ),
+            EarlyCampaignController::for_map_with_yaw(
+                "Glacial_P",
+                origin,
+                0.75,
+                save,
+                LevelTravelPortalSet::empty(),
+            )
+            .with_cooked_chapter1_anchors(CookedChapter1Anchors {
+                knuckle_dragger: Some([2500.0, -400.0, 120.0]),
+                ..CookedChapter1Anchors::default()
+            }),
+        ] {
+            let kd = ctrl.actor_position("knuckle_dragger").expect("KD");
+            let m1 = ctrl.actor_position("glacial_monglet_1").expect("left monglet");
+            let m2 = ctrl.actor_position("glacial_monglet_2").expect("right monglet");
+            let d1 = sqrt_f64(dist_sq_f64(kd, m1).unwrap());
+            let d2 = sqrt_f64(dist_sq_f64(kd, m2).unwrap());
+            assert!(
+                d1 >= 220.0 && d2 >= 220.0,
+                "flanking Bullymongs must spawn >= 220 uu clear of Knuckle Dragger (d1={d1}, d2={d2})"
+            );
+            let m_sep = sqrt_f64(dist_sq_f64(m1, m2).unwrap());
+            assert!(
+                m_sep >= 480.0,
+                "left and right flanking Bullymongs must sit >= 240 uu laterally on each side (sep={m_sep})"
+            );
+        }
     }
 }
