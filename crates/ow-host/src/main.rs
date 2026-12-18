@@ -4669,6 +4669,7 @@ fn assemble_windowed_play_session(
     let spawner_defs = (!window.world_pawns.is_empty()).then(|| Rc::clone(&defs_cell));
     let spawner_space = (!window.world_pawns.is_empty())
         .then(|| Rc::new(RefCell::new(ow_object::heap::ObjectSpace::new())));
+    let cabinet_item1_socket = ow_host::play::extract_cabinet_item1_socket(&scene);
     let scene_rc = Rc::new(scene);
     let library_rc = Rc::new(library);
     let baked_rc = Rc::new(baked);
@@ -5209,6 +5210,9 @@ fn assemble_windowed_play_session(
         .with_fov_deg(window.fov_deg);
     if !fast_menu_mode {
         sim = sim.with_cooked_campaign_missions(&install.cooked);
+    }
+    if let Some((pos, rot)) = cabinet_item1_socket {
+        sim = sim.with_cabinet_item1_socket(pos, rot);
     }
     if let Some(director) = world_encounters {
         sim = sim.with_world_encounters(director);

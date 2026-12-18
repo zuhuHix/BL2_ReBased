@@ -2260,7 +2260,7 @@ impl PlayWorld {
             return;
         }
         let killed_any = !outcome.defeated_actor_ids.is_empty();
-        self.trigger_hitmarker(false, killed_any, None);
+        self.trigger_hitmarker(outcome.is_critical, killed_any, None);
         if killed_any {
             self.push_audio_cue(PlayAudioCue::EnemyDeath);
         } else {
@@ -2276,11 +2276,16 @@ impl PlayWorld {
                 .saturating_add(outcome.defeated_actor_ids.len() as u64);
         }
         if outcome.total_damage_dealt > 0.0 && impact_hint.iter().all(|c| c.is_finite()) {
+            let popup_rgba = if outcome.is_critical {
+                [255, 214, 72, 255]
+            } else {
+                [255, 245, 224, 255]
+            };
             let popup = FloatingDamageView::new(
                 [impact_hint[0], impact_hint[1], impact_hint[2] + 42.0],
                 outcome.total_damage_dealt.round().max(1.0),
-                [255, 245, 224, 255],
-                false,
+                popup_rgba,
+                outcome.is_critical,
                 false,
                 0.0,
             );
