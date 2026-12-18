@@ -101,6 +101,10 @@ pub struct SegmentActions {
     /// Place Maya in front of an unobstructed Sanctuary vending machine (preferring Items -> Health -> Weapons)
     /// aiming directly at it so `[E] SHOP` triggers cleanly on first tick (PP4, AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED).
     pub face_vendor: bool,
+    /// Place Maya inside Claptrap's Place facing Chapter 1's `Ep1_WeaponLocker` pistol cabinet on first tick (`UNVERIFIED`).
+    pub face_pistol_cabinet: bool,
+    /// Place Maya facing the nearest 3D skeletal loot container in `LootContainerRegistry` on first tick (`UNVERIFIED`).
+    pub face_loot_container: bool,
     /// Open `UI_FastTravelStation` menu directly on first tick (Wave 2, AI-assisted (Antigravity / Gemini 4 Neon);
     /// UNVERIFIED).
     pub fast_travel_open: bool,
@@ -172,6 +176,8 @@ impl SegmentActions {
             pause_toggle: false,
             face_fast_travel: false,
             face_vendor: false,
+            face_pistol_cabinet: false,
+            face_loot_container: false,
             fast_travel_open: false,
             vendor_open_weapons: false,
             vendor_open_health: false,
@@ -222,6 +228,8 @@ impl SegmentActions {
             || self.pause_toggle
             || self.face_fast_travel
             || self.face_vendor
+            || self.face_pistol_cabinet
+            || self.face_loot_container
             || self.fast_travel_open
             || self.vendor_open_weapons
             || self.vendor_open_health
@@ -497,6 +505,12 @@ impl PlayScript {
             if act.face_vendor {
                 tokens.push("face_vendor");
             }
+            if act.face_pistol_cabinet {
+                tokens.push("face_pistol_cabinet");
+            }
+            if act.face_loot_container {
+                tokens.push("face_loot_container");
+            }
             if act.fast_travel_open {
                 tokens.push("fast_travel_open");
             }
@@ -594,6 +608,8 @@ fn parse_action_token(token: &str) -> Result<(bool, bool, SegmentActions), Strin
                 | "pause"
                 | "face_fast_travel"
                 | "face_vendor"
+                | "face_pistol_cabinet"
+                | "face_loot_container"
                 | "fast_travel_open"
                 | "force_rerez"
                 | "force_respawn_notice"
@@ -649,6 +665,8 @@ fn parse_action_token(token: &str) -> Result<(bool, bool, SegmentActions), Strin
                 "pause" => extra.pause_toggle = true,
                 "face_fast_travel" => extra.face_fast_travel = true,
                 "face_vendor" => extra.face_vendor = true,
+                "face_pistol_cabinet" => extra.face_pistol_cabinet = true,
+                "face_loot_container" => extra.face_loot_container = true,
                 "fast_travel_open" => extra.fast_travel_open = true,
                 "force_rerez" => extra.force_rerez = true,
                 "force_respawn_notice" => extra.force_respawn_notice = true,
@@ -1275,6 +1293,26 @@ fn try_parse_directive(line: &str, line_no: usize) -> Option<Result<(Segment, Se
             "face_vendor",
             SegmentActions {
                 face_vendor: true,
+                ..SegmentActions::none()
+            },
+            false,
+            false,
+            step_seconds(),
+        ),
+        "face_pistol_cabinet" => (
+            "face_pistol_cabinet",
+            SegmentActions {
+                face_pistol_cabinet: true,
+                ..SegmentActions::none()
+            },
+            false,
+            false,
+            step_seconds(),
+        ),
+        "face_loot_container" => (
+            "face_loot_container",
+            SegmentActions {
+                face_loot_container: true,
                 ..SegmentActions::none()
             },
             false,

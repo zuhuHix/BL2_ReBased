@@ -759,6 +759,16 @@ impl LootWorldState {
         self
     }
 
+    /// Clones a real cooked BL2 weapon from the pre-rolled `weapon_pool` (cycled deterministically
+    /// by `index_hint`) so WD2 chests and boss drops spawn authentic Borderlands 2 weapons with
+    /// real manufacturer names, parts, and stats rather than synthetic stand-ins.
+    pub fn pick_pooled_weapon(&self, index_hint: usize) -> Option<LoadoutSlot> {
+        if self.weapon_pool.is_empty() {
+            return None;
+        }
+        Some(self.weapon_pool[index_hint % self.weapon_pool.len()].clone())
+    }
+
     /// Overrides the deterministic loot roll seed.
     pub fn with_seed(mut self, seed: u64) -> Self {
         self.seed = seed;

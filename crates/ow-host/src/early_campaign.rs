@@ -37,6 +37,7 @@
 use std::collections::VecDeque;
 use std::path::Path;
 
+use ow_assets::localization::GameTextCatalog;
 use ow_assets::scene::Scene;
 use ow_assets::story_cast::{StoryActorArchetype, StoryAnimRole};
 use ow_assets::swf_movie::resolve_echo_portrait_url;
@@ -182,6 +183,11 @@ const CLAPTRAP_RUMMAGE_SFX_SHOVEL_OUT: &str = "Ak_Play_Seq_Ep01_Claptrap_Shovel_
 const CLAPTRAP_ECHO_PICKUP_SFX: &str = "Ak_Play_Seq_Ep01_Claptrap_Pickup_Echo";
 const WEAPON_LOCKER_OPEN_SFX: &str = "Ak_Play_Hyperion_WeaponsLocker_open";
 const CLAPTRAP_EYE_PICKUP_SFX: &str = "Ak_Play_Obj_Pickup_Claptraps_Eye";
+/// Verified BL2 Wwise Knuckle Dragger boss titlecard sting confirmed in `Glacial_Dynamic.upk`
+/// (`UNVERIFIED` live-game timing).
+const KNUCKLE_DRAGGER_TITLECARD_SFX: &str = "Ak_Play_Cin_Titlecard_Knuckledragger";
+/// Duration (seconds) for the 3D pistol cabinet doors to swing open after looting (`UNVERIFIED`).
+const PISTOL_CABINET_DOOR_OPEN_DURATION_SEC: f32 = 0.55;
 /// Sight/aggro trigger distance (uu) for one-shot boss intro cards (`UNVERIFIED`).
 const BOSS_INTRO_TRIGGER_RANGE_UU: f32 = 1_200.0;
 /// Distance (uu) within which hostile story actors orient and engage the player (`UNVERIFIED`).
@@ -1222,6 +1228,9 @@ pub struct EarlyCampaignFrameOutput {
     /// Outgoing hostile attacks fired by story enemies, bosses, or Big Bertha on this tick
     /// (**UNVERIFIED** host combat stand-in).
     pub hostile_attacks: Vec<StoryHostileAttack>,
+    /// Smoothly animated `0.0..=1.0` open fraction for Chapter 1's 3D pistol cabinet doors
+    /// (`MedicalCabinetDoorL_03` / `MedicalCabinetDoorR_03`, **UNVERIFIED** host animation).
+    pub pistol_cabinet_open_frac: f32,
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -1460,6 +1469,9 @@ pub struct EarlyCampaignController {
     cooked_ch1_anchors: CookedChapter1Anchors,
     cooked_ch2_anchors: CookedChapter2Anchors,
     cooked_ch3_anchors: CookedChapter3Anchors,
+    text_catalog: GameTextCatalog,
+    discovered_area_names: Vec<String>,
+    pistol_cabinet_open_frac: f32,
     save: CampaignSaveState,
     kismet: StoryKismetRunner,
     interactables: StoryInteractablesState,
@@ -1584,6 +1596,14 @@ impl EarlyCampaignController {
 
         save.sanitize();
 
+        let initial_cabinet_open = if save.has_story_flag(FLAG_GOT_FIRST_GUN)
+            || save.has_story_flag(FLAG_FIRST_GUN_LOOTED)
+        {
+            1.0
+        } else {
+            0.0
+        };
+
         Self {
             map_name: clean_map_name,
             mode,
@@ -1592,6 +1612,9 @@ impl EarlyCampaignController {
             cooked_ch1_anchors: CookedChapter1Anchors::default(),
             cooked_ch2_anchors: CookedChapter2Anchors::default(),
             cooked_ch3_anchors: CookedChapter3Anchors::default(),
+            text_catalog: GameTextCatalog::default(),
+            discovered_area_names: Vec::new(),
+            pistol_cabinet_open_frac: initial_cabinet_open,
             save,
             kismet,
             interactables,
@@ -1889,6 +1912,108 @@ impl EarlyCampaignController {
     /// Returns the active Chapter 3 cooked landmark anchors attached to this controller.
     pub fn cooked_chapter3_anchors(&self) -> CookedChapter3Anchors {
         self.cooked_ch3_anchors
+    }
+
+    /// Attaches a runtime [`GameTextCatalog`] extracted from the user's installed Borderlands 2
+    /// `.int` and `.upk` files so subtitles, mission titles/objectives, world discovery areas, and
+    /// `[E]` prompts match the installed game verbatim without embedding game text in the repo.
+    pub fn with_text_catalog(mut self, catalog: GameTextCatalog) -> Self {
+        self.text_catalog = catalog;
+        self.refresh_localized_interactable_prompts();
+        self
+    }
+
+    /// Borrows the runtime [`GameTextCatalog`] attached to this controller.
+    pub fn text_catalog(&self) -> &GameTextCatalog {
+        &self.text_catalog
+    }
+
+    fn refresh_localized_interactable_prompts(&mut self) {
+        let locker_verb = self
+            .text_catalog
+            .map_text
+            .interaction_prompt("Icon_Ep2_OpenLocker")
+            .map(|s| format!("[E] {s}"));
+        let use_verb = self
+            .text_catalog
+            .map_text
+            .interaction_prompt("Icon_DefaultUse")
+            .map(|s| format!("[E] {s}"));
+        let eye_name = self
+            .text_catalog
+            .map_text
+            .mission_item_name("ID_ClaptrapsEye")
+            .map(str::to_string);
+        let pickup_verb = self
+            .text_catalog
+            .map_text
+            .interaction_prompt("Icon_DefaultPickUp")
+            .or_else(|| {
+                self.text_catalog
+                    .map_text
+                    .interaction_prompt("Icon_PickUp")
+            })
+            .map(str::to_string);
+
+        for item in self.interactables.items_mut() {
+            if item.id.eq_ignore_ascii_case(INTERACTABLE_PISTOL_CABINET)
+                && let Some(ref prompt) = locker_verb
+            {
+                item.prompt_override = Some(prompt.clone());
+            } else if item.id.eq_ignore_ascii_case(INTERACTABLE_CLAPTRAP_POWER_SWITCH)
+                && let Some(ref prompt) = use_verb
+            {
+                item.prompt_override = Some(prompt.clone());
+            } else if item.id.eq_ignore_ascii_case(INTERACTABLE_CLAPTRAP_EYE)
+                && let Some(ref name) = eye_name
+            {
+                item.display_name = name.clone();
+                let verb = pickup_verb.as_deref().unwrap_or("Pick Up");
+                item.prompt_override = Some(format!("[E] {verb} {name}"));
+            }
+        }
+    }
+
+    fn ch1_mission_title(&self) -> String {
+        let got_gun = self.save.has_story_flag(FLAG_GOT_FIRST_GUN)
+            || self.save.has_story_flag(FLAG_FIRST_GUN_LOOTED);
+        if got_gun {
+            self.text_catalog
+                .missions
+                .mission_name("M_Ep2_Henchman")
+                .or_else(|| self.text_catalog.missions.mission_name("M_Ep1_Champion"))
+                .map(|s| s.to_ascii_uppercase())
+                .unwrap_or_else(|| "MY FIRST GUN".to_string())
+        } else {
+            self.text_catalog
+                .missions
+                .mission_name("M_Ep1_Champion")
+                .map(|s| s.to_ascii_uppercase())
+                .unwrap_or_else(|| "MY FIRST GUN".to_string())
+        }
+    }
+
+    fn ch1_objective_label(&self, obj_id: &str, fallback: &str) -> String {
+        let looked_up = match obj_id {
+            "loot_pistol" => self
+                .text_catalog
+                .missions
+                .objective_text("M_Ep1_Champion", "OpenLocker"),
+            "defeat_knuckle_dragger" => self
+                .text_catalog
+                .missions
+                .objective_text("M_Ep2_Henchman", "Defend3"),
+            "recover_claptrap_eye" => self
+                .text_catalog
+                .missions
+                .objective_text("M_Ep2_Henchman", "FindClaptrapsEye"),
+            "travel_southern_shelf" => self
+                .text_catalog
+                .missions
+                .objective_text("M_Ep2_Henchman", "FindBrewster"),
+            _ => None,
+        };
+        looked_up.unwrap_or(fallback).to_string()
     }
 
     /// Returns all visible alive story actors `(feet_pos_uu, hostile, display_name)` for live
@@ -2281,6 +2406,19 @@ impl EarlyCampaignController {
         };
         let waypoint_world_uu = self.compute_active_waypoint();
 
+        // 8b. Smoothly swing Chapter 1's 3D pistol cabinet doors open once looted.
+        if self.mode == MapMode::Chapter1Glacial
+            && (self.save.has_story_flag(FLAG_GOT_FIRST_GUN)
+                || self.save.has_story_flag(FLAG_FIRST_GUN_LOOTED))
+            && self.pistol_cabinet_open_frac < 1.0
+        {
+            if dt > 0.0 {
+                self.pistol_cabinet_open_frac = (self.pistol_cabinet_open_frac
+                    + dt / PISTOL_CABINET_DOOR_OPEN_DURATION_SEC)
+                    .clamp(0.0, 1.0);
+            }
+        }
+
         // 9. Build outbound frame snapshot.
         let actors = self.build_actor_poses();
         let mission_tracker = self.build_mission_tracker();
@@ -2305,6 +2443,7 @@ impl EarlyCampaignController {
             pending_level_travel,
             grant_starter_pistol,
             hostile_attacks,
+            pistol_cabinet_open_frac: self.pistol_cabinet_open_frac,
         }
     }
 
@@ -2725,10 +2864,12 @@ impl EarlyCampaignController {
                         Some(VO_EP1_INTRO_DIG),
                     );
                     if self.save.mission_status(MISSION_MY_FIRST_GUN) == MissionSaveStatus::Active {
+                        let title = self.ch1_mission_title();
+                        let detail = self.ch1_objective_label("follow_claptrap", "Follow Claptrap");
                         self.trigger_mission_fanfare(
                             MissionFanfareKind::Accepted,
-                            "MY FIRST GUN",
-                            Some("Follow Claptrap"),
+                            &title,
+                            Some(&detail),
                         );
                     }
                 }
@@ -2905,10 +3046,6 @@ impl EarlyCampaignController {
             }
         }
 
-        // Strip internal `[UNVERIFIED] ` tags from player-facing HUD subtitles (verification status
-        // remains documented in module/code comments per AGENTS.md rule 7).
-        let clean_subtitle = subtitle.strip_prefix("[UNVERIFIED] ").unwrap_or(subtitle);
-
         let explicit_event = if let Some(ev) = explicit_vo_event {
             Some(ev.to_string())
         } else if speaker.eq_ignore_ascii_case("Claptrap") {
@@ -2918,6 +3055,17 @@ impl EarlyCampaignController {
         } else {
             None
         };
+
+        // Prefer the verbatim subtitle read at runtime from the installed game's
+        // `WillowGame/Localization/INT/Ake_VO_*.int` whenever available; otherwise strip internal
+        // `[UNVERIFIED] ` tags from the clean-room host stand-in caption.
+        let localized_subtitle = explicit_event
+            .as_deref()
+            .and_then(|ev| self.text_catalog.subtitle_for_event(ev))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let clean_subtitle = localized_subtitle
+            .unwrap_or_else(|| subtitle.strip_prefix("[UNVERIFIED] ").unwrap_or(subtitle));
 
         self.pending_dialogs.push(DialogLineRequest {
             line_id,
@@ -3007,6 +3155,31 @@ impl EarlyCampaignController {
             }
         }
 
+        // Cooked `WorldDiscoveryArea` proximity triggers (using 2D horizontal XY distance because
+        // cooked `WorldDiscoveryArea` actors in `Glacial_P.upk` sit elevated above the terrain).
+        let mut entered_area: Option<String> = None;
+        for area in &self.text_catalog.map_text.discovery_areas {
+            if self
+                .discovered_area_names
+                .iter()
+                .any(|seen| seen.eq_ignore_ascii_case(&area.display_name))
+            {
+                continue;
+            }
+            let dx = f64::from(player_pos_uu[0]) - f64::from(area.location_uu[0]);
+            let dy = f64::from(player_pos_uu[1]) - f64::from(area.location_uu[1]);
+            let r = f64::from(area.radius_uu);
+            if dx.is_finite() && dy.is_finite() && r.is_finite() && dx * dx + dy * dy <= r * r {
+                entered_area = Some(area.display_name.clone());
+                break;
+            }
+        }
+        if let Some(area_name) = entered_area {
+            self.discovered_area_names.push(area_name.clone());
+            let is_first = self.save.record_zone_visit(&area_name);
+            self.trigger_world_discovery(area_name.to_ascii_uppercase(), is_first);
+        }
+
         // Boss intro card triggers: fire ONCE per boss_key when entering aggro/sight radius.
         let mut boss_to_trigger: Option<&'static str> = None;
         let aggro_r_sq = f64::from(BOSS_INTRO_TRIGGER_RANGE_UU) * f64::from(BOSS_INTRO_TRIGGER_RANGE_UU);
@@ -3040,6 +3213,15 @@ impl EarlyCampaignController {
         }
         match boss_key {
             BOSS_ID_KNUCKLE_DRAGGER => {
+                let kd_pos = self
+                    .actor_position("knuckle_dragger")
+                    .unwrap_or(self.spawn_origin_uu);
+                self.pending_world_sfx.push(StoryWorldSfxEvent {
+                    event_name: KNUCKLE_DRAGGER_TITLECARD_SFX,
+                    position_uu: kd_pos,
+                    gain: 0.90,
+                    max_distance_uu: 8_000.0,
+                });
                 self.queue_dialog_with_event(
                     "Claptrap",
                     "Echo-Claptrap",
@@ -3287,10 +3469,12 @@ impl EarlyCampaignController {
             ct.talk_timer_sec = 4.0;
         }
         self.ensure_pistol_cabinet_spawned();
+        let title = self.ch1_mission_title();
+        let detail = self.ch1_objective_label("loot_pistol", "Loot starter pistol from cabinet");
         self.trigger_mission_fanfare(
             MissionFanfareKind::ObjectiveComplete,
-            "MY FIRST GUN",
-            Some("Loot starter pistol from cabinet"),
+            &title,
+            Some(&detail),
         );
         self.queue_dialog_with_event(
             "Claptrap",
@@ -3335,6 +3519,7 @@ impl EarlyCampaignController {
             cabinet.state = StoryInteractableState::Collected;
         }
         self.interactables.push(cabinet);
+        self.refresh_localized_interactable_prompts();
     }
 
     fn ensure_claptrap_eye_spawned(&mut self, pos_uu: [f32; 3]) {
@@ -3354,6 +3539,7 @@ impl EarlyCampaignController {
             eye.state = StoryInteractableState::Collected;
         }
         self.interactables.push(eye);
+        self.refresh_localized_interactable_prompts();
     }
 
     fn ensure_reiss_power_core_spawned(&mut self, pos_uu: [f32; 3]) {
@@ -3416,10 +3602,15 @@ impl EarlyCampaignController {
                     if first_gun_pickup {
                         self.trigger_hud_bootup(HudBootupModule::Weapon);
                     }
+                    let title = self.ch1_mission_title();
+                    let detail = self.ch1_objective_label(
+                        "flip_power_switch",
+                        "Flip the power breaker switch",
+                    );
                     self.trigger_mission_fanfare(
                         MissionFanfareKind::ObjectiveComplete,
-                        "MY FIRST GUN",
-                        Some("Flip the power breaker switch"),
+                        &title,
+                        Some(&detail),
                     );
                     self.queue_dialog_with_event(
                         "Claptrap",
@@ -3463,10 +3654,15 @@ impl EarlyCampaignController {
                             Some(anchor_yaw(portal_pos, self.spawn_yaw_rad, [-120.0, -70.0, 0.0]));
                         ct.talk_timer_sec = NPC_TALK_ANIM_SEC;
                     }
+                    let title = self.ch1_mission_title();
+                    let detail = self.ch1_objective_label(
+                        "travel_southern_shelf",
+                        "Travel to Southern Shelf",
+                    );
                     self.trigger_mission_fanfare(
                         MissionFanfareKind::Completed,
-                        "MY FIRST GUN",
-                        Some("Travel to Southern Shelf"),
+                        &title,
+                        Some(&detail),
                     );
                     self.queue_dialog_with_event(
                         "Claptrap",
@@ -3541,10 +3737,15 @@ impl EarlyCampaignController {
                             unlocked_door_tags.push(DOOR_TAG_GLACIAL_GATE.to_string());
                         }
                         self.activate_encounter_actors("knuckle_dragger_wave");
+                        let title = self.ch1_mission_title();
+                        let detail = self.ch1_objective_label(
+                            "defeat_knuckle_dragger",
+                            "Defeat Knuckle Dragger",
+                        );
                         self.trigger_mission_fanfare(
                             MissionFanfareKind::ObjectiveComplete,
-                            "MY FIRST GUN",
-                            Some("Defeat Knuckle Dragger"),
+                            &title,
+                            Some(&detail),
                         );
                         self.queue_dialog_with_event(
                             "Claptrap",
@@ -3788,10 +3989,13 @@ impl EarlyCampaignController {
             BOSS_ID_KNUCKLE_DRAGGER => {
                 self.complete_single_objective(MISSION_MY_FIRST_GUN, "defeat_knuckle_dragger");
                 self.ensure_claptrap_eye_spawned(pos);
+                let title = self.ch1_mission_title();
+                let detail =
+                    self.ch1_objective_label("recover_claptrap_eye", "Recover Claptrap's Eye");
                 self.trigger_mission_fanfare(
                     MissionFanfareKind::ObjectiveComplete,
-                    "MY FIRST GUN",
-                    Some("Recover Claptrap's Eye"),
+                    &title,
+                    Some(&detail),
                 );
                 self.queue_dialog_and_echo(
                     "Claptrap",
@@ -4195,22 +4399,22 @@ impl EarlyCampaignController {
                 let done =
                     self.save.mission_status(MISSION_MY_FIRST_GUN) == MissionSaveStatus::Completed;
                 let active_line = if done {
-                    "Travel to Southern Shelf"
+                    self.ch1_objective_label("travel_southern_shelf", "Travel to Southern Shelf")
                 } else if !self.has_completed_objective(MISSION_MY_FIRST_GUN, "follow_claptrap") {
-                    "Follow Claptrap"
+                    self.ch1_objective_label("follow_claptrap", "Follow Claptrap")
                 } else if !self.save.has_story_flag(FLAG_GOT_FIRST_GUN) {
-                    "Loot pistol from cabinet"
+                    self.ch1_objective_label("loot_pistol", "Loot pistol from cabinet")
                 } else if !self.save.has_story_flag(FLAG_GLACIAL_GATE_UNLOCKED) {
-                    "Flip power breaker switch"
+                    self.ch1_objective_label("flip_power_switch", "Flip power breaker switch")
                 } else if !self.save.is_boss_defeated(BOSS_ID_KNUCKLE_DRAGGER) {
-                    "Defeat Knuckle Dragger"
+                    self.ch1_objective_label("defeat_knuckle_dragger", "Defeat Knuckle Dragger")
                 } else if !self.save.has_story_flag(FLAG_CLAPTRAP_EYE_RETURNED) {
-                    "Recover Claptrap's Eye"
+                    self.ch1_objective_label("recover_claptrap_eye", "Recover Claptrap's Eye")
                 } else {
-                    "Travel to Southern Shelf"
+                    self.ch1_objective_label("travel_southern_shelf", "Travel to Southern Shelf")
                 };
                 Some(MissionTrackerState::new(
-                    "MY FIRST GUN",
+                    self.ch1_mission_title(),
                     vec![MissionTrackerLine::new(active_line, false, false)],
                 ))
             }
@@ -7438,6 +7642,353 @@ mod tests {
         assert_eq!(
             f_gun.hud_bootup.map(|b| (b.active, b.module)),
             Some((true, HudBootupModule::Weapon))
+        );
+    }
+
+    #[test]
+    fn text_catalog_hydrates_subtitles_missions_prompts_discovery_cabinet_and_boss_sfx() {
+        use ow_assets::localization::{CookedDiscoveryArea, GameTextCatalog, MissionTextEntry};
+
+        let mut catalog = GameTextCatalog::default();
+        catalog
+            .subtitles
+            .insert(VO_EP1_INTRO_DIG, "Synthetic opening dig line.");
+        catalog
+            .subtitles
+            .insert(VO_EP1_IGLOO_CABINET, "Synthetic cabinet line.");
+        let mut ep1 = MissionTextEntry {
+            mission_name: "Synthetic First Mission".to_string(),
+            ..MissionTextEntry::default()
+        };
+        ep1.objectives
+            .insert("openlocker".to_string(), "Synthetic Open Locker".to_string());
+        catalog.missions.insert_mission("M_Ep1_Champion", ep1);
+        let mut ep2 = MissionTextEntry {
+            mission_name: "Synthetic Second Mission".to_string(),
+            ..MissionTextEntry::default()
+        };
+        ep2.objectives
+            .insert("defend3".to_string(), "Synthetic Beat Boss".to_string());
+        ep2.objectives
+            .insert("findclaptrapseye".to_string(), "Synthetic Grab Eye".to_string());
+        ep2.objectives
+            .insert("findbrewster".to_string(), "Synthetic Find Contact".to_string());
+        catalog.missions.insert_mission("M_Ep2_Henchman", ep2);
+        catalog
+            .map_text
+            .interaction_prompts
+            .insert("icon_ep2_openlocker".to_string(), "SYNTH SEARCH".to_string());
+        catalog
+            .map_text
+            .interaction_prompts
+            .insert("icon_defaultuse".to_string(), "SYNTH USE".to_string());
+        catalog
+            .map_text
+            .mission_items
+            .insert("id_claptrapseye".to_string(), "Synthetic Eye".to_string());
+        // Elevated Z (like real `WorldDiscoveryArea` volumes) must still trigger on 2D XY radius.
+        catalog.map_text.discovery_areas.push(CookedDiscoveryArea {
+            display_name: "Synthetic Shelter".to_string(),
+            location_uu: [600.0, 120.0, 5200.0],
+            radius_uu: 300.0,
+        });
+
+        let origin = [0.0, 0.0, 0.0];
+        let mut doors = DoorsState::empty();
+        let mut ctrl = EarlyCampaignController::for_map(
+            "Glacial_P",
+            origin,
+            CampaignSaveState::new_game_opening(),
+            LevelTravelPortalSet::empty(),
+        )
+        .with_text_catalog(catalog);
+
+        // 1. Opening subtitle comes verbatim from `GameTextCatalog`, and mission title is M_Ep1.
+        let f0 = ctrl.step(0.05, origin, 0.0, &mut doors);
+        assert_eq!(f0.pistol_cabinet_open_frac, 0.0);
+        assert!(
+            f0.dialog_requests
+                .iter()
+                .any(|d| d.subtitle_text == "Synthetic opening dig line."),
+            "opening VO should resolve verbatim subtitle from GameTextCatalog"
+        );
+        assert_eq!(
+            f0.mission_tracker.as_ref().map(|t| t.mission.as_str()),
+            Some("SYNTHETIC FIRST MISSION")
+        );
+
+        // 2. Follow Claptrap -> objective switches to cooked `M_Ep1_Champion.OpenLocker`.
+        let ct_pos = ctrl.actor_position("claptrap").expect("claptrap present");
+        let f_follow = ctrl.step(0.1, ct_pos, 0.0, &mut doors);
+        assert_eq!(
+            f_follow
+                .mission_tracker
+                .as_ref()
+                .and_then(|t| t.lines.first())
+                .map(|l| l.text.as_str()),
+            Some("Synthetic Open Locker")
+        );
+
+        // 3. Entering 2D XY radius of elevated `WorldDiscoveryArea` triggers discovery banner,
+        //    and aiming at the pistol cabinet shows the cooked `Icon_Ep2_OpenLocker` prompt.
+        let cab_pos = ctrl
+            .interactables()
+            .get_by_id(INTERACTABLE_PISTOL_CABINET)
+            .expect("cabinet")
+            .position_uu;
+        let f_shelter = ctrl.step(0.1, [cab_pos[0] - 40.0, cab_pos[1], cab_pos[2]], 0.0, &mut doors);
+        assert_eq!(
+            f_shelter.world_discovery.as_ref().map(|w| w.area_name.as_str()),
+            Some("SYNTHETIC SHELTER")
+        );
+        assert_eq!(f_shelter.interact_prompt.as_deref(), Some("[E] SYNTH SEARCH"));
+
+        // 4. Looting the pistol cabinet ramps `pistol_cabinet_open_frac` smoothly 0.0 -> 1.0,
+        //    emits the verbatim cabinet subtitle, and transitions title to `M_Ep2_Henchman`.
+        let out = ctrl
+            .interact([cab_pos[0] - 40.0, cab_pos[1], cab_pos[2]], [1.0, 0.0, 0.0], &mut doors)
+            .expect("loot cabinet");
+        assert!(out.grant_starter_pistol);
+        let f_mid = ctrl.step(0.25, cab_pos, 0.0, &mut doors);
+        assert!(f_mid.pistol_cabinet_open_frac > 0.3 && f_mid.pistol_cabinet_open_frac < 1.0);
+        assert!(
+            f_mid
+                .dialog_requests
+                .iter()
+                .any(|d| d.subtitle_text == "Synthetic cabinet line.")
+        );
+        assert_eq!(
+            f_mid.mission_tracker.as_ref().map(|t| t.mission.as_str()),
+            Some("SYNTHETIC SECOND MISSION")
+        );
+        let f_open = ctrl.step(0.5, cab_pos, 0.0, &mut doors);
+        assert_eq!(f_open.pistol_cabinet_open_frac, 1.0);
+
+        // 5. Flip power switch (cooked prompt) -> approach Knuckle Dragger -> titlecard SFX fires
+        //    and tracker displays cooked `Defend3` objective.
+        let sw_pos = ctrl
+            .interactables()
+            .get_by_id(INTERACTABLE_CLAPTRAP_POWER_SWITCH)
+            .expect("switch")
+            .position_uu;
+        let f_sw = ctrl.step(0.05, [sw_pos[0] - 40.0, sw_pos[1], sw_pos[2]], 0.0, &mut doors);
+        assert_eq!(f_sw.interact_prompt.as_deref(), Some("[E] SYNTH USE"));
+        let _ = ctrl
+            .interact([sw_pos[0] - 40.0, sw_pos[1], sw_pos[2]], [1.0, 0.0, 0.0], &mut doors)
+            .expect("flip switch");
+        let kd_pos = ctrl.actor_position("knuckle_dragger").expect("knuckle dragger visible");
+        let f_kd = ctrl.step(0.05, [kd_pos[0] - 300.0, kd_pos[1], kd_pos[2]], 0.0, &mut doors);
+        assert!(
+            f_kd.world_sfx_events
+                .iter()
+                .any(|s| s.event_name == KNUCKLE_DRAGGER_TITLECARD_SFX),
+            "Knuckle Dragger boss intro should emit titlecard SFX"
+        );
+        assert_eq!(
+            f_kd.mission_tracker
+                .as_ref()
+                .and_then(|t| t.lines.first())
+                .map(|l| l.text.as_str()),
+            Some("Synthetic Beat Boss")
+        );
+    }
+
+    #[test]
+    #[ignore = "requires local installed Borderlands 2 packages"]
+    fn real_install_glacial_full_playthrough_cabinet_loot_and_localization() {
+        let root = std::env::var_os("OPENWILLOW_BL2")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2")
+            });
+        let cooked = root.join("WillowGame").join("CookedPCConsole");
+        if !cooked.is_dir() {
+            return;
+        }
+        let (_, map_file) = crate::movement::sanctuary::resolve_map(&cooked, "Glacial_P")
+            .expect("resolve Glacial_P");
+        let loaded = crate::movement::sanctuary::load_for_play_at(
+            &cooked,
+            "Glacial_P",
+            map_file.as_deref(),
+        )
+        .expect("load Glacial_P for play");
+
+        // 1. Synthesized interactive objects: gun cabinet + doors + power switch + bank + stash.
+        let meshes: Vec<&str> = loaded
+            .scene
+            .placements
+            .values()
+            .map(|p| p.mesh.as_str())
+            .collect();
+        for needle in [
+            "MedicalCabinet_02",
+            "MedicalCabinetDoorL_03",
+            "MedicalCabinetDoorR_03",
+            "ButtonRed",
+            "Vault",
+            "ClapStash",
+        ] {
+            assert!(
+                meshes.iter().any(|m| m.contains(needle)),
+                "expected {needle} placement in Glacial_P play scene"
+            );
+        }
+        let cabinet_doors = crate::play::extract_cabinet_door_slots(&loaded.scene);
+        assert_eq!(
+            cabinet_doors.len(),
+            2,
+            "expected both MedicalCabinetDoorL_03 and MedicalCabinetDoorR_03 dynamic door slots"
+        );
+
+        // 2. Runtime localization catalog & skeletal loot containers across Glacial_P + sublevels.
+        let mut pkg_paths: Vec<std::path::PathBuf> = Vec::new();
+        if let Some(ref p) = map_file {
+            pkg_paths.push(p.clone());
+        }
+        for lvl in &loaded.scene.levels {
+            if let Ok(Some(resolved)) =
+                ow_core::install::resolve(&cooked, &format!("{}.upk", lvl.name.trim()))
+                && !pkg_paths.iter().any(|e| e == &resolved)
+            {
+                pkg_paths.push(resolved);
+            }
+        }
+        let catalog = GameTextCatalog::load_for_map(&cooked, &pkg_paths);
+        assert!(catalog.subtitles.len() >= 1000, "loaded subtitles: {}", catalog.subtitles.len());
+        assert!(catalog.missions.mission_name("M_Ep1_Champion").is_some());
+        assert!(catalog.missions.mission_name("M_Ep2_Henchman").is_some());
+        assert!(catalog.map_text.interaction_prompt("Icon_Ep2_OpenLocker").is_some());
+        assert!(catalog.map_text.discovery_areas.len() >= 2);
+
+        let loot_reg = crate::interact::extract_map_loot_container_registry_from_packages(
+            &cooked,
+            &pkg_paths,
+        );
+        assert!(
+            loot_reg.len() >= 60,
+            "expected >= 60 Glacial_P skeletal loot containers, got {}",
+            loot_reg.len()
+        );
+
+        // 3. End-to-end Chapter 1 mission chain + collision ground check at key landmarks.
+        let anchors = discover_cooked_chapter1_anchors(&loaded.scene);
+        let cab_anchor = anchors.pistol_cabinet.expect("Ep1_WeaponLocker anchor");
+        let sw_anchor = anchors.power_switch.expect("GenericButton anchor");
+        let kd_anchor = anchors.knuckle_dragger.expect("KnuckleDragger anchor");
+
+        let mut spawn_log = String::new();
+        let mover = crate::movement::sanctuary::spawn(
+            &loaded.scene,
+            &loaded.collision.world,
+            &mut spawn_log,
+        )
+        .expect("spawn in Glacial_P");
+        let spawn_feet = [
+            mover.location[0] as f32,
+            mover.location[1] as f32,
+            (mover.location[2] - mover.params.shape.half_height()) as f32,
+        ];
+        let spawn_yaw = (f64::from(mover.view.yaw) * std::f64::consts::TAU / 65536.0) as f32;
+        let portals = LevelTravelPortalSet::from_scene_or_builtin(
+            &loaded.scene,
+            &loaded.defs,
+            "Glacial_P",
+        );
+        let mut doors = DoorsState::from_scene(&loaded.scene, &loaded.collision);
+        let mut ctrl = EarlyCampaignController::for_map_with_yaw(
+            "Glacial_P",
+            spawn_feet,
+            spawn_yaw,
+            CampaignSaveState::new_game_opening(),
+            portals,
+        )
+        .with_cooked_chapter1_anchors(anchors)
+        .with_text_catalog(catalog);
+
+        // Opening tick -> real subtitle from .int
+        let f0 = ctrl.step(0.05, spawn_feet, spawn_yaw, &mut doors);
+        assert!(
+            f0.dialog_requests
+                .iter()
+                .any(|d| !d.subtitle_text.is_empty() && !d.subtitle_text.contains("rummages")),
+            "opening VO should use real installed .int subtitle"
+        );
+
+        // Approach Claptrap -> follow objective completes
+        let ct_pos = ctrl.actor_position("claptrap").expect("claptrap");
+        let _ = ctrl.step(0.1, ct_pos, spawn_yaw, &mut doors);
+        assert!(ctrl.has_completed_objective(MISSION_MY_FIRST_GUN, "follow_claptrap"));
+
+        // Walk to Gun Cabinet -> verify cooked prompt + loot + cabinet doors swing open
+        let f_cab = ctrl.step(0.1, cab_anchor, spawn_yaw, &mut doors);
+        assert!(
+            f_cab
+                .interact_prompt
+                .as_deref()
+                .is_some_and(|p| p.starts_with("[E] ") && !p.contains("Loot Pistol Cabinet")),
+            "pistol cabinet prompt should come from cooked InteractionIconDefinition, got {:?}",
+            f_cab.interact_prompt
+        );
+        let cab_out = ctrl
+            .interact(cab_anchor, [1.0, 0.0, 0.0], &mut doors)
+            .expect("interact pistol cabinet");
+        assert!(cab_out.grant_starter_pistol);
+        let f_cab_open = ctrl.step(0.7, cab_anchor, spawn_yaw, &mut doors);
+        assert_eq!(f_cab_open.pistol_cabinet_open_frac, 1.0);
+
+        // Flip power breaker switch -> unlocks gate & activates Knuckle Dragger
+        let sw_out = ctrl
+            .interact(sw_anchor, [1.0, 0.0, 0.0], &mut doors)
+            .expect("flip power switch");
+        assert_eq!(sw_out.kind, EarlyCampaignInteractKind::FlippedPowerSwitch);
+
+        // Approach Knuckle Dragger -> boss intro + titlecard SFX -> defeat -> recover eye
+        let f_kd = ctrl.step(0.1, [kd_anchor[0] - 200.0, kd_anchor[1], kd_anchor[2]], spawn_yaw, &mut doors);
+        assert!(f_kd.boss_intro_card.is_some());
+        assert!(
+            f_kd.world_sfx_events
+                .iter()
+                .any(|s| s.event_name == KNUCKLE_DRAGGER_TITLECARD_SFX)
+        );
+        let dmg_out = ctrl.apply_weapon_damage_at(kd_anchor, 150.0, 1000.0, &mut doors);
+        assert!(
+            dmg_out.defeated_boss_ids.iter().any(|b| b == BOSS_ID_KNUCKLE_DRAGGER),
+            "Knuckle Dragger should be defeated"
+        );
+        let eye_pos = ctrl
+            .interactables()
+            .get_by_id(INTERACTABLE_CLAPTRAP_EYE)
+            .expect("Claptrap's Eye dropped")
+            .position_uu;
+        let eye_out = ctrl
+            .interact(eye_pos, [1.0, 0.0, 0.0], &mut doors)
+            .expect("pick up Claptrap's Eye");
+        assert_eq!(eye_out.kind, EarlyCampaignInteractKind::CollectedStoryPickup);
+        assert_eq!(
+            ctrl.save_state().mission_status(MISSION_MY_FIRST_GUN),
+            MissionSaveStatus::Completed
+        );
+
+        // Activate Southern Shelf exit portal -> produces travel target!
+        let portal_pos = ctrl
+            .portal_position_for_destination("SouthernShelf_P")
+            .expect("SouthernShelf_P portal");
+        let _ = ctrl.step(1.0, portal_pos, spawn_yaw, &mut doors);
+        let travel_out = ctrl
+            .interact(portal_pos, [1.0, 0.0, 0.0], &mut doors)
+            .expect("activate Southern Shelf portal");
+        assert_eq!(travel_out.kind, EarlyCampaignInteractKind::ActivatedLevelTravel);
+        assert_eq!(
+            travel_out
+                .level_travel
+                .as_ref()
+                .map(|t| t.destination_map.as_str()),
+            Some("SouthernShelf_P")
+        );
+        eprintln!(
+            "real_install_glacial_full_playthrough PASSED: {} loot containers, 2 swinging cabinet doors, full spawn->SouthernShelf_P chain verified!",
+            loot_reg.len()
         );
     }
 }

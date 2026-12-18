@@ -2220,12 +2220,150 @@ pub enum LootContainerOpenState {
 /// Alias for [`LootContainerOpenState`].
 pub type LootContainerState = LootContainerOpenState;
 
+/// Cooked Borderlands 2 skeletal loot container mesh archetype (**UNVERIFIED** host mapping).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LootContainerMeshHint {
+    BullymongPile,
+    CardboardBox,
+    CashBox,
+    DahlAmmo,
+    Dumpster,
+    HyperionAmmo,
+    HyperionChest,
+    HyperionMinibox,
+    HyperionSmallBox,
+    Mailbox,
+    StorageLocker,
+    StrongBox,
+    Toilet,
+    TreasureChest,
+}
+
+impl LootContainerMeshHint {
+    /// All supported cooked lootable skeletal archetypes in deterministic order.
+    pub const ALL: &'static [LootContainerMeshHint] = &[
+        Self::BullymongPile,
+        Self::CardboardBox,
+        Self::CashBox,
+        Self::DahlAmmo,
+        Self::Dumpster,
+        Self::HyperionAmmo,
+        Self::HyperionChest,
+        Self::HyperionMinibox,
+        Self::HyperionSmallBox,
+        Self::Mailbox,
+        Self::StorageLocker,
+        Self::StrongBox,
+        Self::Toilet,
+        Self::TreasureChest,
+    ];
+
+    /// Candidate cooked `SkeletalMesh` export leaf names for this container archetype.
+    pub const fn skeletal_mesh_leaves(self) -> &'static [&'static str] {
+        match self {
+            Self::BullymongPile => &["Skel_BullymongPile"],
+            Self::CardboardBox => &["Skel_CardboardBox"],
+            Self::CashBox => &["Skel_CashBox"],
+            Self::DahlAmmo => &["Skel_DahlChest_Ammo", "Skel_HyperionAmmoLocker"],
+            Self::Dumpster => &["Skel_Dumpster"],
+            Self::HyperionAmmo => &["Skel_HyperionAmmoLocker", "Skel_DahlChest_Ammo"],
+            Self::HyperionChest => &["Skel_HyperionChest", "Skel_TreasureChest"],
+            Self::HyperionMinibox => &["Skel_Hyperion_Misc2", "Skel_CardboardBox"],
+            Self::HyperionSmallBox => &["Skel_HyperionMiscLocker", "Skel_StorageLocker"],
+            Self::Mailbox => &["Skel_Mailbox"],
+            Self::StorageLocker => &["Skel_StorageLocker", "Skel_HyperionMiscLocker"],
+            Self::StrongBox => &["Skel_StrongBox", "Skel_CashBox"],
+            Self::Toilet => &["Skel_Toilet"],
+            Self::TreasureChest => &["Skel_TreasureChest", "Skel_HyperionChest"],
+        }
+    }
+
+    /// Candidate cooked `AnimSet` export leaf names for this container archetype.
+    pub const fn anim_set_leaves(self) -> &'static [&'static str] {
+        match self {
+            Self::BullymongPile => &["Anim_BullymongPile"],
+            Self::CardboardBox => &["Anim_CardboardBox"],
+            Self::CashBox => &["Anim_CashBox"],
+            Self::DahlAmmo => &["Anim_DahlChest_Ammo"],
+            Self::Dumpster => &["Anim_Dumpster"],
+            Self::HyperionAmmo => &["Anim_HyperionAmmoLocker"],
+            Self::HyperionChest => &["Anim_HyperionChest"],
+            Self::HyperionMinibox => &["Anim_Hyperion_Misc2"],
+            Self::HyperionSmallBox => &["Anim_HyperionMiscLocker"],
+            Self::Mailbox => &["Anim_Mailbox"],
+            Self::StorageLocker => &["Anim_StorageLocker"],
+            Self::StrongBox => &["Anim_StrongBox"],
+            Self::Toilet => &["Anim_Toilet"],
+            Self::TreasureChest => &["Anim_TreasureChest"],
+        }
+    }
+
+    /// Fallback mesh archetype when only a [`LootContainerKind`] is known.
+    pub const fn from_kind(kind: LootContainerKind) -> Self {
+        match kind {
+            LootContainerKind::CardboardBox => Self::CardboardBox,
+            LootContainerKind::AmmoCrate => Self::HyperionAmmo,
+            LootContainerKind::MoneyBox => Self::CashBox,
+            LootContainerKind::Locker => Self::StorageLocker,
+            LootContainerKind::RedWeaponChest | LootContainerKind::GoldenChest => Self::HyperionChest,
+            LootContainerKind::WhiteWeaponChest => Self::TreasureChest,
+            LootContainerKind::TrashPile => Self::BullymongPile,
+        }
+    }
+
+    /// Classifies cooked property/path hints into the exact skeletal container archetype.
+    pub fn from_hints(hints: &[String], fallback_kind: LootContainerKind) -> Self {
+        let mut combined = String::new();
+        for h in hints {
+            if !combined.is_empty() {
+                combined.push(' ');
+            }
+            combined.push_str(&h.to_ascii_lowercase());
+        }
+        if combined.contains("bullymong") || combined.contains("bonerfart") || combined.contains("skagpile") {
+            Self::BullymongPile
+        } else if combined.contains("toilet") || combined.contains("outhouse") {
+            Self::Toilet
+        } else if combined.contains("dumpster") {
+            Self::Dumpster
+        } else if combined.contains("mailbox") {
+            Self::Mailbox
+        } else if combined.contains("cashbox") || combined.contains("cash_box") {
+            Self::CashBox
+        } else if combined.contains("strongbox") || combined.contains("strong_box") {
+            Self::StrongBox
+        } else if combined.contains("dahlammo") || combined.contains("dahl_ammo") || combined.contains("dahlchest_ammo") {
+            Self::DahlAmmo
+        } else if combined.contains("hyperionammo") || combined.contains("hyperion_ammo") {
+            Self::HyperionAmmo
+        } else if combined.contains("hyperionminibox") || combined.contains("hyperion_misc2") {
+            Self::HyperionMinibox
+        } else if combined.contains("hyperionsmallbox") || combined.contains("hyperionmisclocker") {
+            Self::HyperionSmallBox
+        } else if combined.contains("storagelocker") || combined.contains("storage_locker") {
+            Self::StorageLocker
+        } else if combined.contains("hyperionchest") || combined.contains("redsnow1stchest") || combined.contains("epicchest") {
+            Self::HyperionChest
+        } else if combined.contains("cardboard") {
+            Self::CardboardBox
+        } else if combined.contains("treasurechest") {
+            Self::TreasureChest
+        } else {
+            Self::from_kind(fallback_kind)
+        }
+    }
+}
+
 /// Per-frame animated 3D lid/door kinematics and emissive glow update for a [`LootContainer`]
 /// (Lane WF5; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LootContainerTransformUpdate {
     pub id: u32,
     pub kind: LootContainerKind,
+    pub mesh_hint: LootContainerMeshHint,
+    pub pos: [f32; 3],
+    pub yaw_rad: f32,
     /// Smooth ease-out lid open fraction in `0.0..=1.0`.
     pub lid_open_fraction: f32,
     /// Lid/door swing pitch angle in radians (`0.0` closed .. `kind.max_lid_pitch_rad()` open).
@@ -2258,6 +2396,7 @@ pub struct LootContainer {
     pub id: u32,
     pub object_path: String,
     pub kind: LootContainerKind,
+    pub mesh_hint: LootContainerMeshHint,
     pub pos: [f32; 3],
     pub yaw_rad: f32,
     pub state: LootContainerOpenState,
@@ -2343,6 +2482,9 @@ impl LootContainer {
         LootContainerTransformUpdate {
             id: self.id,
             kind: self.kind,
+            mesh_hint: self.mesh_hint,
+            pos: self.pos,
+            yaw_rad: self.yaw_rad,
             lid_open_fraction,
             lid_pitch_rad,
             glow_intensity,
@@ -2426,8 +2568,9 @@ impl LootContainerRegistry {
             reg.next_id = reg.next_id.saturating_add(1);
             reg.containers.push(LootContainer {
                 id,
-                object_path: p.object_path,
+                object_path: p.object_path.clone(),
                 kind: p.kind,
+                mesh_hint: LootContainerMeshHint::from_hints(&[p.object_path], p.kind),
                 pos: p.pos,
                 yaw_rad: p.yaw_rad,
                 state: LootContainerOpenState::Closed,
@@ -2525,6 +2668,7 @@ impl LootContainerRegistry {
             let Some(kind) = classify_loot_container_hints(&hints) else {
                 continue;
             };
+            let mesh_hint = LootContainerMeshHint::from_hints(&hints, kind);
 
             let id = reg.next_id;
             reg.next_id = reg.next_id.saturating_add(1);
@@ -2532,6 +2676,7 @@ impl LootContainerRegistry {
                 id,
                 object_path,
                 kind,
+                mesh_hint,
                 pos,
                 yaw_rad,
                 state: LootContainerOpenState::Closed,
@@ -2607,6 +2752,7 @@ impl LootContainerRegistry {
                 id,
                 object_path,
                 kind,
+                mesh_hint: LootContainerMeshHint::from_kind(kind),
                 pos,
                 yaw_rad: face_player_yaw,
                 state: LootContainerOpenState::Closed,
@@ -2940,6 +3086,46 @@ pub fn extract_map_loot_containers_from_packages(
     out
 }
 
+/// Extracts a complete [`LootContainerRegistry`] across one or more cooked map `.upk` packages,
+/// preserving exact per-container [`LootContainerMeshHint`] archetypes for 3D skeletal rendering
+/// (AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host extraction heuristic).
+pub fn extract_map_loot_container_registry_from_packages(
+    cooked_dir: &Path,
+    map_upk_paths: &[PathBuf],
+) -> LootContainerRegistry {
+    let mut merged = LootContainerRegistry::new();
+    let mut seen: DetSet<(String, String)> = DetSet::new();
+
+    for raw_path in map_upk_paths {
+        if raw_path.as_os_str().is_empty() {
+            continue;
+        }
+        let resolved = if raw_path.is_absolute() {
+            raw_path.clone()
+        } else {
+            let rel = raw_path.to_string_lossy();
+            ow_core::install::resolve_or_join(cooked_dir, &rel)
+                .unwrap_or_else(|_| cooked_dir.join(raw_path))
+        };
+        if !resolved.is_file() {
+            continue;
+        }
+        let Ok(pkg) = Package::load(&resolved) else {
+            continue;
+        };
+        let pkg_key = pkg.name.to_ascii_lowercase();
+        let reg = LootContainerRegistry::extract_from_package(&pkg);
+        for c in reg.containers {
+            if seen.insert((pkg_key.clone(), c.object_path.clone())) {
+                let id = merged.next_id;
+                merged.next_id = merged.next_id.saturating_add(1);
+                merged.containers.push(LootContainer { id, ..c });
+            }
+        }
+    }
+    merged
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ContainerExportClass {
     InteractiveOrMesh,
@@ -3081,7 +3267,7 @@ fn classify_loot_container_hints(hints: &[String]) -> Option<LootContainerKind> 
         combined.push_str(&h.to_ascii_lowercase());
     }
 
-    const EXCLUDE: [&str; 31] = [
+    const EXCLUDE: [&str; 34] = [
         "vending",
         "shopping",
         "marcus",
@@ -3113,6 +3299,9 @@ fn classify_loot_container_hints(hints: &[String]) -> Option<LootContainerKind> 
         "speaker",
         "piano",
         "airraidsiren",
+        "ep1_weaponlocker",
+        "bank_igloo",
+        "secretstash",
     ];
     if EXCLUDE.iter().any(|kw| combined.contains(kw)) {
         return None;
@@ -3786,6 +3975,7 @@ mod loot_container_tests {
                 id: 1,
                 object_path: "Synth.Valid".into(),
                 kind: LootContainerKind::RedWeaponChest,
+                mesh_hint: LootContainerMeshHint::HyperionChest,
                 pos: [100.0, 0.0, 0.0],
                 yaw_rad: 0.0,
                 state: LootContainerOpenState::Closed,
@@ -3795,6 +3985,7 @@ mod loot_container_tests {
                 id: 2,
                 object_path: "Synth.CorruptPos".into(),
                 kind: LootContainerKind::AmmoCrate,
+                mesh_hint: LootContainerMeshHint::HyperionAmmo,
                 pos: [f32::NAN, 0.0, 0.0],
                 yaw_rad: 0.0,
                 state: LootContainerOpenState::Closed,
@@ -3804,6 +3995,7 @@ mod loot_container_tests {
                 id: 3,
                 object_path: "Synth.CorruptOpen".into(),
                 kind: LootContainerKind::Locker,
+                mesh_hint: LootContainerMeshHint::StorageLocker,
                 pos: [120.0, 0.0, 0.0],
                 yaw_rad: f32::INFINITY,
                 state: LootContainerOpenState::Opening(f32::NAN),

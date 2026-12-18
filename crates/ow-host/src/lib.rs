@@ -43,6 +43,7 @@ pub mod doors;
 pub mod ink;
 pub mod inventory;
 pub mod loot;
+pub mod loot_meshes;
 pub mod vendors;
 pub mod down;
 pub mod postprocess;

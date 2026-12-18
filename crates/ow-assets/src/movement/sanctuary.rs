@@ -111,10 +111,12 @@ pub fn load_at(cooked: &Path, map: &str, file: Option<&Path>) -> Result<Loaded, 
 }
 
 /// Loads map `map` for `--play` mode: excludes airborne-only landed Sanctuary sublevels (`Sanctuary_Outer` on
-/// `Sanctuary_P`) and builds full collision (`RB_BodySetup` hulls + per-polygon static mesh fallback + BSP + terrain).
+/// `Sanctuary_P`), synthesizes static-mesh placements from `WillowInteractiveObject` definitions (gun cabinets,
+/// power switches, vaults), and builds full collision (`RB_BodySetup` hulls + per-polygon static mesh fallback +
+/// BSP + terrain).
 pub fn load_for_play_at(cooked: &Path, map: &str, file: Option<&Path>) -> Result<Loaded, String> {
     let options = CollisionOptions::full_play(landed_excluded_levels(map));
-    load_with_options_at(cooked, map, file, &options)
+    load_with_options_and_interactive_defs_at(cooked, map, file, &options, true)
 }
 
 /// Loads map `map` and builds collision according to `options`.
@@ -124,26 +126,55 @@ pub fn load_with_options_at(
     file: Option<&Path>,
     options: &CollisionOptions,
 ) -> Result<Loaded, String> {
+    load_with_options_and_interactive_defs_at(cooked, map, file, options, false)
+}
+
+fn load_with_options_and_interactive_defs_at(
+    cooked: &Path,
+    map: &str,
+    file: Option<&Path>,
+    options: &CollisionOptions,
+    synthesize_interactive_defs: bool,
+) -> Result<Loaded, String> {
     let started = Instant::now();
     let mut defs = DefStore::open(cooked.to_path_buf(), IdentityPolicy::FirstInScanOrder, ParityMode::Off)
         .map_err(|e| format!("definition store: {e}"))?;
     let mut space = ObjectSpace::new();
     let assets = SceneAssets::new(cooked.to_path_buf());
     let name = PackageName::parse(map).map_err(|e| format!("{map}: {e:?}"))?;
-    let scene = Scene::load_at(&mut defs, &mut space, &assets, &name, file).map_err(|e| format!("scene: {e}"))?;
+    let mut scene = Scene::load_at(&mut defs, &mut space, &assets, &name, file).map_err(|e| format!("scene: {e}"))?;
+    let synthesized_iodefs = if synthesize_interactive_defs {
+        scene
+            .synthesize_interactive_object_definition_placements(&mut defs, &mut space)
+            .unwrap_or(0)
+    } else {
+        0
+    };
     let scene_time = started.elapsed();
     let built = Instant::now();
     let collision = level::build_with_options(&scene, &mut defs, &mut space, options);
     let build_time = built.elapsed();
     let mut text = String::new();
-    let _ = writeln!(
-        text,
-        "scene: {map}, {} levels, {} placements, loaded in {} s; collision built in {} s",
-        scene.levels.len(),
-        scene.placements.len(),
-        fmt_f(scene_time.as_secs_f64(), 1),
-        fmt_f(build_time.as_secs_f64(), 1)
-    );
+    if synthesized_iodefs > 0 {
+        let _ = writeln!(
+            text,
+            "scene: {map}, {} levels, {} placements (+{} interactive-def), loaded in {} s; collision built in {} s",
+            scene.levels.len(),
+            scene.placements.len(),
+            synthesized_iodefs,
+            fmt_f(scene_time.as_secs_f64(), 1),
+            fmt_f(build_time.as_secs_f64(), 1)
+        );
+    } else {
+        let _ = writeln!(
+            text,
+            "scene: {map}, {} levels, {} placements, loaded in {} s; collision built in {} s",
+            scene.levels.len(),
+            scene.placements.len(),
+            fmt_f(scene_time.as_secs_f64(), 1),
+            fmt_f(build_time.as_secs_f64(), 1)
+        );
+    }
     census_text(&mut text, &collision.census);
     Ok(Loaded { scene, defs, space, collision, text })
 }

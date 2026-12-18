@@ -722,6 +722,327 @@ impl Scene {
         }
     }
 
+    /// Synthesizes static-mesh [`Placement`]s for placed `WillowGame.WillowInteractiveObject` actors
+    /// whose visual `StaticMeshComponent`s live under their `InteractiveObjectDefinition` rather than
+    /// directly under the actor in `TheWorld.PersistentLevel` (e.g. `Ep1_WeaponLocker` gun cabinet,
+    /// `GenericButton` breaker switch, `Bank_Igloo`, `ClaptrapsSecretStash_Igloo`).
+    ///
+    /// AI-assisted (Antigravity / Gemini 4 Neon); opt-in post-pass so [`Scene::load`] stays
+    /// bit-for-bit identical for existing scene digests. Deduplication of closed/default state
+    /// switch components is **UNVERIFIED** against live `Borderlands2.exe`.
+    pub fn synthesize_interactive_object_definition_placements(
+        &mut self,
+        defs: &mut DefStore,
+        space: &mut ObjectSpace,
+    ) -> Result<usize, SceneError> {
+        // Track placed WillowInteractiveObject actors that already have direct placements.
+        let mut existing_wio_owners: DetSet<(u32, String)> = DetSet::new();
+        for (key, placement) in self.placements.iter() {
+            if placement.owner_class == "WillowGame.WillowInteractiveObject"
+                && let Some((owner_path, _)) = placement.path.rsplit_once('.')
+            {
+                existing_wio_owners.insert((key.level, owner_path.to_ascii_lowercase()));
+            }
+        }
+
+        // Build per-level path lookup for cross-level InteractiveObjectDefinition / StaticMesh resolution.
+        let mut level_paths: DetMap<PackageId, DetMap<String, Vec<i32>>> = DetMap::new();
+        let mut global_iodefs: DetMap<String, (PackageId, i32)> = DetMap::new();
+        for lvl in &self.levels {
+            let pkg = defs.packages().get(lvl.package);
+            let mut map: DetMap<String, Vec<i32>> = DetMap::new();
+            for idx in 1..=pkg.exports.len() {
+                let Ok(exp) = i32::try_from(idx) else { break };
+                if let Ok(path) = pkg.path_of(exp) {
+                    let lower = path.to_ascii_lowercase();
+                    map.entry(lower.clone()).or_default().push(exp);
+                    if let Ok(obj) = pkg.object(exp)
+                        && obj.class != 0
+                        && let Ok(cls) = pkg.path_of(obj.class)
+                        && cls.rsplit('.').next().is_some_and(|c| {
+                            c.eq_ignore_ascii_case("InteractiveObjectDefinition")
+                        })
+                    {
+                        global_iodefs.entry(lower).or_insert((lvl.package, exp));
+                    }
+                }
+            }
+            level_paths.insert(lvl.package, map);
+        }
+
+        // Collect (level_idx, wio_path, actor_pose, def_pkg, def_exp) for all placed WIOs lacking direct meshes.
+        struct PendingWio {
+            level_idx: u32,
+            wio_path: String,
+            actor: ActorPose,
+            def_pkg: PackageId,
+            def_exp: i32,
+        }
+        let mut pending: Vec<PendingWio> = Vec::new();
+        for (level_idx, lvl) in self.levels.iter().enumerate() {
+            let level_u32 = u32::try_from(level_idx).unwrap_or(u32::MAX);
+            let pkg = defs.packages().get(lvl.package);
+            for idx in 1..=pkg.exports.len() {
+                let Ok(exp) = i32::try_from(idx) else { break };
+                let Ok(entry) = pkg.object(exp) else { continue };
+                if entry.class == 0 {
+                    continue;
+                }
+                let Ok(cls) = pkg.path_of(entry.class) else { continue };
+                if cls != "WillowGame.WillowInteractiveObject" {
+                    continue;
+                }
+                let Ok(wio_path) = pkg.path_of(exp) else { continue };
+                if !wio_path.starts_with("TheWorld.PersistentLevel.") {
+                    continue;
+                }
+                if existing_wio_owners.contains(&(level_u32, wio_path.to_ascii_lowercase())) {
+                    continue;
+                }
+                let Ok(stream) = ow_package::props::read_tagged(
+                    pkg,
+                    exp,
+                    PropertyPrefix::PlacedActor.bytes(),
+                    &NoArrayTypes,
+                ) else {
+                    continue;
+                };
+                if io_prop_bool(&stream.entries, "bHidden") == Some(true) {
+                    continue;
+                }
+                let Some(def_ref) = io_prop_object(&stream.entries, "InteractiveObjectDefinition") else {
+                    continue;
+                };
+                if def_ref == 0 {
+                    continue;
+                }
+                let resolved_def = if def_ref > 0 {
+                    Some((lvl.package, def_ref))
+                } else {
+                    pkg.path_of(def_ref)
+                        .ok()
+                        .and_then(|p| global_iodefs.get(&p.to_ascii_lowercase()).copied())
+                };
+                let Some((def_pkg, def_exp)) = resolved_def else {
+                    continue;
+                };
+                let location = io_prop_vec3(&stream.entries, "Location").unwrap_or([0.0; 3]);
+                let rotation = io_prop_rotator(&stream.entries, "Rotation").unwrap_or_default();
+                let draw_scale = io_prop_float(&stream.entries, "DrawScale").unwrap_or(1.0);
+                let draw_scale3d = io_prop_vec3(&stream.entries, "DrawScale3D").unwrap_or([1.0; 3]);
+                if !location.iter().all(|c| c.is_finite())
+                    || !draw_scale.is_finite()
+                    || !draw_scale3d.iter().all(|c| c.is_finite())
+                {
+                    continue;
+                }
+                pending.push(PendingWio {
+                    level_idx: level_u32,
+                    wio_path,
+                    actor: ActorPose {
+                        location,
+                        rotation,
+                        draw_scale,
+                        draw_scale3d,
+                    },
+                    def_pkg,
+                    def_exp,
+                });
+            }
+        }
+        if pending.is_empty() {
+            return Ok(0);
+        }
+
+        // Reuse `Loader`'s cross-level mesh/material/texture registration cleanly.
+        let assets_copy = self.assets.clone();
+        let mut loader = Loader {
+            defs,
+            space,
+            classes: DetMap::new(),
+            bases: DetMap::new(),
+            scene: std::mem::replace(self, Scene::empty("", assets_copy)),
+            signatures: DetSet::new(),
+            resolved: DetMap::new(),
+            level_paths,
+            cooked_materials_done: DetSet::new(),
+            predecoded_meshes: DetMap::new(),
+        };
+
+        struct TemplateComp {
+            comp_exp: i32,
+            comp_leaf: String,
+            mesh_ref: i32,
+            mesh_path: String,
+            component_pose: ComponentPose,
+        }
+
+        let mut def_templates_cache: DetMap<(PackageId, i32), Vec<TemplateComp>> = DetMap::new();
+        let mut synth_export: i32 = -1;
+        let mut added: usize = 0;
+
+        for wio in pending {
+            let def_key = (wio.def_pkg, wio.def_exp);
+            if !def_templates_cache.contains_key(&def_key) {
+                // Gather all StaticMeshComponent children of `def_exp`, keeping the closed/default
+                // state per `(mesh_path, quantized_translation)` slot.
+                struct RawComp {
+                    comp_exp: i32,
+                    comp_leaf: String,
+                    mesh_ref: i32,
+                    mesh_path: String,
+                    mesh_leaf_lower: String,
+                    component_pose: ComponentPose,
+                    rot_mag: i64,
+                }
+                let mut raws: Vec<RawComp> = Vec::new();
+                {
+                    let pkg = loader.defs.packages().get(wio.def_pkg);
+                    for idx in 1..=pkg.exports.len() {
+                        let Ok(comp_exp) = i32::try_from(idx) else { break };
+                        let Ok(entry) = pkg.object(comp_exp) else { continue };
+                        if entry.outer != wio.def_exp || entry.class == 0 {
+                            continue;
+                        }
+                        let Ok(cls) = pkg.path_of(entry.class) else { continue };
+                        if cls != STATIC_MESH_COMPONENT {
+                            continue;
+                        }
+                        let Ok(stream) = ow_package::props::read_tagged(
+                            pkg,
+                            comp_exp,
+                            PropertyPrefix::Component.bytes(),
+                            &NoArrayTypes,
+                        ) else {
+                            continue;
+                        };
+                        if io_prop_bool(&stream.entries, "HiddenGame") == Some(true) {
+                            continue;
+                        }
+                        let Some(mesh_ref) = io_prop_object(&stream.entries, "StaticMesh") else {
+                            continue;
+                        };
+                        if mesh_ref == 0 {
+                            continue;
+                        }
+                        let Ok(mesh_path) = pkg.path_of(mesh_ref) else { continue };
+                        let comp_leaf = pkg
+                            .path_of(comp_exp)
+                            .ok()
+                            .and_then(|p| p.rsplit('.').next().map(str::to_string))
+                            .unwrap_or_else(|| format!("StaticMeshComponent_{comp_exp}"));
+                        let translation =
+                            io_prop_vec3(&stream.entries, "Translation").unwrap_or([0.0; 3]);
+                        let rotation =
+                            io_prop_rotator(&stream.entries, "Rotation").unwrap_or_default();
+                        let scale = io_prop_float(&stream.entries, "Scale").unwrap_or(1.0);
+                        let scale3d =
+                            io_prop_vec3(&stream.entries, "Scale3D").unwrap_or([1.0; 3]);
+                        if !translation.iter().all(|c| c.is_finite())
+                            || !scale.is_finite()
+                            || !scale3d.iter().all(|c| c.is_finite())
+                        {
+                            continue;
+                        }
+                        let rot_mag = i64::from(rotation.pitch).abs()
+                            + i64::from(rotation.yaw).abs()
+                            + i64::from(rotation.roll).abs();
+                        let mesh_leaf_lower = mesh_path
+                            .rsplit('.')
+                            .next()
+                            .unwrap_or(&mesh_path)
+                            .to_ascii_lowercase();
+                        raws.push(RawComp {
+                            comp_exp,
+                            comp_leaf,
+                            mesh_ref,
+                            mesh_path,
+                            mesh_leaf_lower,
+                            component_pose: ComponentPose {
+                                translation,
+                                rotation,
+                                scale,
+                                scale3d,
+                            },
+                            rot_mag,
+                        });
+                    }
+                }
+                let has_button_red = raws.iter().any(|r| r.mesh_leaf_lower == "buttonred");
+                let mut by_slot: DetMap<(String, i32, i32, i32), RawComp> = DetMap::new();
+                for r in raws {
+                    if has_button_red && r.mesh_leaf_lower == "buttongreen" {
+                        continue;
+                    }
+                    let qx = (r.component_pose.translation[0] * 2.0).round() as i32;
+                    let qy = (r.component_pose.translation[1] * 2.0).round() as i32;
+                    let qz = (r.component_pose.translation[2] * 2.0).round() as i32;
+                    let slot_key = (r.mesh_path.to_ascii_lowercase(), qx, qy, qz);
+                    match by_slot.get(&slot_key) {
+                        Some(prev)
+                            if (prev.rot_mag, prev.comp_exp) <= (r.rot_mag, r.comp_exp) => {}
+                        _ => {
+                            by_slot.insert(slot_key, r);
+                        }
+                    }
+                }
+                let mut chosen: Vec<RawComp> = by_slot.into_values().collect();
+                chosen.sort_by_key(|r| r.comp_exp);
+                let mut resolved_templates = Vec::with_capacity(chosen.len());
+                for r in chosen {
+                    if let Ok(decoded_path) = loader.mesh(wio.def_pkg, r.mesh_ref)
+                        && loader
+                            .scene
+                            .meshes
+                            .get(&decoded_path)
+                            .is_some_and(|m| matches!(m.status, MeshStatus::Decoded(_)))
+                    {
+                        resolved_templates.push(TemplateComp {
+                            comp_exp: r.comp_exp,
+                            comp_leaf: r.comp_leaf,
+                            mesh_ref: r.mesh_ref,
+                            mesh_path: decoded_path,
+                            component_pose: r.component_pose,
+                        });
+                    }
+                }
+                def_templates_cache.insert(def_key, resolved_templates);
+            }
+
+            if let Some(templates) = def_templates_cache.get(&def_key) {
+                for tmpl in templates {
+                    let _ = (tmpl.comp_exp, tmpl.mesh_ref);
+                    let key = ExportKey {
+                        level: wio.level_idx,
+                        export: synth_export,
+                    };
+                    synth_export = synth_export.saturating_sub(1);
+                    loader.scene.placements.insert(
+                        key,
+                        Placement {
+                            path: format!("{}.{}", wio.wio_path, tmpl.comp_leaf),
+                            owner_class: "WillowGame.WillowInteractiveObject".to_string(),
+                            mesh: tmpl.mesh_path.clone(),
+                            pose: Pose::Attached {
+                                actor: wio.actor,
+                                component: tmpl.component_pose,
+                            },
+                            hidden: HiddenFlags {
+                                hidden_game: false,
+                                owner_hidden: false,
+                            },
+                            materials: Vec::new(),
+                        },
+                    );
+                    added += 1;
+                }
+            }
+        }
+
+        *self = loader.scene;
+        Ok(added)
+    }
+
     /// On-demand decode of every `Engine.Terrain` actor recorded in [`Scene::terrains`] into world-space
     /// [`crate::terrain::TerrainMesh`]es (lane V4 wiring; does not alter [`Scene::placements`], collision, or
     /// `ParityMode::Reference`).
@@ -3046,4 +3367,121 @@ mod parallel_scene_tests {
             expected_tris.into_iter().map(Some).collect::<Vec<_>>()
         );
     }
+
+    #[test]
+    #[ignore = "requires local Borderlands 2 installation"]
+    fn real_install_glacial_synthesizes_cabinet_button_bank_and_stash() {
+        let root = std::env::var_os("OPENWILLOW_BL2")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2"));
+        let cooked = ow_core::install::cooked_or_join(&root).expect("BL2 CookedPCConsole");
+        let mut defs = DefStore::open(
+            cooked.clone(),
+            ow_defs::identity::IdentityPolicy::FirstInScanOrder,
+            ow_core::ParityMode::Off,
+        )
+        .expect("DefStore");
+        let mut space = ObjectSpace::new();
+        let assets = SceneAssets::new(&cooked);
+        let map = PackageName::parse("Glacial_P").expect("map name");
+        let mut scene = Scene::load(&mut defs, &mut space, &assets, &map).expect("Scene::load");
+        let before = scene.placements.len();
+        let added = scene
+            .synthesize_interactive_object_definition_placements(&mut defs, &mut space)
+            .expect("synthesize");
+        eprintln!("Synthesized {added} InteractiveObjectDefinition placements (total {} -> {})", before, scene.placements.len());
+        let mut synthesized: Vec<(String, String)> = Vec::new();
+        for (k, p) in scene.placements.iter() {
+            if k.export < 0 {
+                eprintln!("  [{}:{}] {} -> {}", k.level, k.export, p.path, p.mesh);
+                synthesized.push((p.path.clone(), p.mesh.clone()));
+            }
+        }
+        assert!(added >= 6, "expected cabinet, doors, button, bank; got {added}");
+        assert!(synthesized.iter().any(|(_, m)| m.contains("MedicalCabinet_02")));
+        assert!(synthesized.iter().any(|(_, m)| m.contains("MedicalCabinetDoorL_03")));
+        assert!(synthesized.iter().any(|(_, m)| m.contains("MedicalCabinetDoorR_03")));
+        assert!(synthesized.iter().any(|(_, m)| m.contains("Prop_Switches.Meshes.Button")));
+        assert!(synthesized.iter().any(|(_, m)| m.contains("Prop_Bank.Meshes.Vault")));
+        assert!(scene.placements.values().any(|p| p.mesh.contains("ClapStash")));
+    }
+}
+
+fn io_prop_bool(entries: &[ow_package::props::PropEntry], name: &str) -> Option<bool> {
+    entries.iter().find_map(|e| {
+        if e.name.eq_ignore_ascii_case(name)
+            && let PropValue::Bool(v) = e.value
+        {
+            Some(v)
+        } else {
+            None
+        }
+    })
+}
+
+fn io_prop_object(entries: &[ow_package::props::PropEntry], name: &str) -> Option<i32> {
+    entries.iter().find_map(|e| {
+        if e.name.eq_ignore_ascii_case(name)
+            && let PropValue::Object(v) = e.value
+        {
+            Some(v)
+        } else {
+            None
+        }
+    })
+}
+
+fn io_prop_float(entries: &[ow_package::props::PropEntry], name: &str) -> Option<f32> {
+    entries.iter().find_map(|e| {
+        if e.name.eq_ignore_ascii_case(name)
+            && let PropValue::Float(v) = e.value
+            && v.is_finite()
+        {
+            Some(v)
+        } else {
+            None
+        }
+    })
+}
+
+fn io_prop_int(entries: &[ow_package::props::PropEntry], name: &str) -> Option<i32> {
+    entries.iter().find_map(|e| {
+        if e.name.eq_ignore_ascii_case(name)
+            && let PropValue::Int(v) = e.value
+        {
+            Some(v)
+        } else {
+            None
+        }
+    })
+}
+
+fn io_prop_vec3(entries: &[ow_package::props::PropEntry], name: &str) -> Option<[f32; 3]> {
+    entries.iter().find_map(|e| {
+        if e.name.eq_ignore_ascii_case(name)
+            && let PropValue::Struct { fields, .. } = &e.value
+        {
+            let x = io_prop_float(fields, "X")?;
+            let y = io_prop_float(fields, "Y")?;
+            let z = io_prop_float(fields, "Z")?;
+            Some([x, y, z])
+        } else {
+            None
+        }
+    })
+}
+
+fn io_prop_rotator(entries: &[ow_package::props::PropEntry], name: &str) -> Option<Rotator> {
+    entries.iter().find_map(|e| {
+        if e.name.eq_ignore_ascii_case(name)
+            && let PropValue::Struct { fields, .. } = &e.value
+        {
+            let pitch = io_prop_int(fields, "Pitch")?;
+            let yaw = io_prop_int(fields, "Yaw")?;
+            let roll = io_prop_int(fields, "Roll")?;
+            Some(Rotator { pitch, yaw, roll })
+        } else {
+            None
+        }
+    })
 }

@@ -11,6 +11,7 @@ pub mod animation;
 pub mod bsp;
 pub mod challenges;
 pub mod gestalt_mesh;
+pub mod localization;
 pub mod swf_movie;
 pub mod collision;
 pub mod mesh;
