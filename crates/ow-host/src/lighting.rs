@@ -93,11 +93,47 @@ pub const MAX_TRANSIENT_LIGHTS: usize = 16;
 pub const DEFAULT_MUZZLE_FLASH_INTENSITY: f32 = 4.0;
 /// Default muzzle flash distance falloff exponent (**UNVERIFIED** host stand-in).
 pub const DEFAULT_MUZZLE_FLASH_FALLOFF: f32 = 1.8;
-/// Vivid Siren magenta/cyan Phaselock orb light parameters (**UNVERIFIED** host stand-in).
+/// Vivid Siren magenta/cyan `PhaselockLight` parameters (radius `500.0`, brightness `4.0` from class default
+/// `PhaselockLight` component in `docs/verification/NATIVE_PHASELOCK_PRESENTATION.md:154`; colour/falloff
+/// and live brightness scaling remain **UNVERIFIED**).
 pub const PHASELOCK_ORB_COLOR: [f32; 3] = [0.92, 0.28, 1.0];
-pub const PHASELOCK_ORB_BRIGHTNESS: f32 = 4.5;
-pub const PHASELOCK_ORB_RADIUS: f32 = 380.0;
+pub const PHASELOCK_ORB_BRIGHTNESS: f32 = 4.0;
+pub const PHASELOCK_ORB_RADIUS: f32 = 500.0;
 pub const PHASELOCK_ORB_FALLOFF: f32 = 1.6;
+/// `PhaselockLight` lift ramp-in duration (`LiftDuration = 0.7 s`, `docs/verification/NATIVE_PHASELOCK_PRESENTATION.md:65,155`).
+pub const PHASELOCK_LIGHT_LIFT_DURATION_S: f32 = 0.7;
+/// `PhaselockLight` outro fade-out duration (`LockFadeOutTime = 1.1 s`, `docs/verification/NATIVE_PHASELOCK_PRESENTATION.md:75-76,156`).
+pub const PHASELOCK_LIGHT_OUTRO_DURATION_S: f32 = 1.1;
+
+/// Lifecycle phase of Maya's `PhaselockLight` brightness ramp (`docs/verification/NATIVE_PHASELOCK_PRESENTATION.md:154-156`).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhaselockLightPhase {
+    /// Target rising during the `0.7 s` lift (`elapsed / 0.7`).
+    Lift,
+    /// Target held in Phaselock (`1.0`).
+    Lock,
+    /// Target fading out during the `1.1 s` outro (`1.0 - elapsed / 1.1`).
+    Outro,
+}
+
+/// Computes `PhaselockLight`'s normalized brightness multiplier in `[0.0, 1.0]` for `(phase, elapsed)`
+/// (`docs/verification/NATIVE_PHASELOCK_PRESENTATION.md:65,75-76,154-156`; script-read, **UNVERIFIED** live):
+/// - `Lift`: `(elapsed / 0.7).clamp(0.0, 1.0)`
+/// - `Lock`: `1.0`
+/// - `Outro`: `(1.0 - elapsed / 1.1).clamp(0.0, 1.0)`
+///
+/// Non-finite `elapsed` safely returns `0.0`.
+pub fn phaselock_light_intensity_factor(phase: PhaselockLightPhase, elapsed: f32) -> f32 {
+    if !elapsed.is_finite() {
+        return 0.0;
+    }
+    match phase {
+        PhaselockLightPhase::Lift => (elapsed / PHASELOCK_LIGHT_LIFT_DURATION_S).clamp(0.0, 1.0),
+        PhaselockLightPhase::Lock => 1.0,
+        PhaselockLightPhase::Outro => (1.0 - elapsed / PHASELOCK_LIGHT_OUTRO_DURATION_S).clamp(0.0, 1.0),
+    }
+}
 
 /// Zero-allocation `ArrayTyper` for `StaticLightCollectionActor.LightComponents`.
 struct LightCollectionTyper;
@@ -376,11 +412,23 @@ impl TransientLight {
 
 /// Bounded runtime pool of transient combat lights (muzzle flashes, elemental bursts, and Maya's active
 /// Phaselock orb Siren glow; capped at [`MAX_TRANSIENT_LIGHTS`], **UNVERIFIED** host stand-in).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct TransientLightPool {
     lights: Vec<TransientLight>,
     phaselock_orb: Option<[f32; 3]>,
+    phaselock_orb_intensity_scale: f32,
     next_id: u64,
+}
+
+impl Default for TransientLightPool {
+    fn default() -> Self {
+        Self {
+            lights: Vec::new(),
+            phaselock_orb: None,
+            phaselock_orb_intensity_scale: 1.0,
+            next_id: 0,
+        }
+    }
 }
 
 impl TransientLightPool {
@@ -403,6 +451,7 @@ impl TransientLightPool {
     pub fn clear(&mut self) {
         self.lights.clear();
         self.phaselock_orb = None;
+        self.phaselock_orb_intensity_scale = 1.0;
     }
 
     /// Current Phaselock orb world position, if active.
@@ -451,10 +500,24 @@ impl TransientLightPool {
         )
     }
 
-    /// Sets or clears Maya's active Phaselock orb dynamic Siren glow (`Some(pos)` enables/moves it; `None`
-    /// or any non-finite coordinate clears it).
+    /// Sets or clears Maya's active Phaselock orb dynamic Siren glow (`Some(pos)` enables/moves it at full
+    /// `PHASELOCK_ORB_BRIGHTNESS`; `None` or any non-finite coordinate clears it).
     pub fn set_phaselock_orb_light(&mut self, pos: Option<[f32; 3]>) {
         self.phaselock_orb = pos.filter(|p| p.iter().all(|c| c.is_finite()));
+        self.phaselock_orb_intensity_scale = 1.0;
+        self.enforce_capacity();
+    }
+
+    /// Sets or clears Maya's active `PhaselockLight` scaled by [`phaselock_light_intensity_factor`] for
+    /// `(phase, elapsed)` (`elapsed / 0.7` lift, `1.0` lock, `1.0 - elapsed / 1.1` outro).
+    pub fn set_phaselock_orb_light_with_phase(
+        &mut self,
+        pos: Option<[f32; 3]>,
+        phase: PhaselockLightPhase,
+        elapsed: f32,
+    ) {
+        self.phaselock_orb = pos.filter(|p| p.iter().all(|c| c.is_finite()));
+        self.phaselock_orb_intensity_scale = phaselock_light_intensity_factor(phase, elapsed);
         self.enforce_capacity();
     }
 
@@ -477,16 +540,19 @@ impl TransientLightPool {
     pub fn active_lights(&self) -> Vec<DynamicLight> {
         let mut out = Vec::with_capacity(self.len().min(MAX_TRANSIENT_LIGHTS));
         if let Some(pos) = self.phaselock_orb {
-            let orb = DynamicLight::point(
-                "Transient.PhaselockOrb",
-                pos,
-                PHASELOCK_ORB_COLOR,
-                PHASELOCK_ORB_BRIGHTNESS,
-                PHASELOCK_ORB_RADIUS,
-            )
-            .with_falloff_exponent(PHASELOCK_ORB_FALLOFF);
-            if orb.is_valid() {
-                out.push(orb);
+            let brightness = PHASELOCK_ORB_BRIGHTNESS * self.phaselock_orb_intensity_scale;
+            if brightness.is_finite() && brightness > 1e-4 {
+                let orb = DynamicLight::point(
+                    "Transient.PhaselockOrb",
+                    pos,
+                    PHASELOCK_ORB_COLOR,
+                    brightness,
+                    PHASELOCK_ORB_RADIUS,
+                )
+                .with_falloff_exponent(PHASELOCK_ORB_FALLOFF);
+                if orb.is_valid() {
+                    out.push(orb);
+                }
             }
         }
         let mut timed: Vec<&TransientLight> = self.lights.iter().collect();
@@ -946,6 +1012,201 @@ impl PostProcessSettings {
             fmt_f(f64::from(self.tonemapper_scale), 3),
             fmt_f(f64::from(self.desaturation), 3),
         )
+    }
+}
+
+/// Bounded spatial `PostProcessVolume` pairing [`PostProcessSettings`] with an axis-aligned world-space box
+/// (`bounds_min_uu..=bounds_max_uu`), outer fade distance (`blend_radius_uu`), and blend weight (`blend_weight`)
+/// (`docs/verification/SANCTUARY_SCENE_IMPORT_GAPS.md:45-46,129`; **UNVERIFIED** host approximation for UE3
+/// brush bounds + `BlendRadius` / `BlendWeight`).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoundedPostProcessVolume {
+    pub settings: PostProcessSettings,
+    pub bounds_min_uu: [f32; 3],
+    pub bounds_max_uu: [f32; 3],
+    pub blend_radius_uu: f32,
+    pub blend_weight: f32,
+}
+
+impl BoundedPostProcessVolume {
+    /// Constructs a bounded volume with `blend_weight = 1.0` and `settings.b_unbound = false`.
+    pub fn new(
+        mut settings: PostProcessSettings,
+        bounds_min_uu: [f32; 3],
+        bounds_max_uu: [f32; 3],
+        blend_radius_uu: f32,
+    ) -> Self {
+        settings.b_unbound = false;
+        Self {
+            settings,
+            bounds_min_uu,
+            bounds_max_uu,
+            blend_radius_uu,
+            blend_weight: 1.0,
+        }
+    }
+
+    /// Overrides the maximum blend weight in `[0.0, 1.0]`.
+    pub fn with_blend_weight(mut self, blend_weight: f32) -> Self {
+        self.blend_weight = blend_weight;
+        self
+    }
+
+    /// Evaluates the normalized spatial blend weight in `[0.0, 1.0]` at world position `pos_uu`:
+    /// `blend_weight` inside the AABB, linear falloff `1.0 - dist / blend_radius_uu` across
+    /// `0 < dist < blend_radius_uu`, and `0.0` outside or on non-finite inputs.
+    pub fn weight_at(&self, pos_uu: [f32; 3]) -> f32 {
+        if !pos_uu.iter().all(|c| c.is_finite())
+            || !self.bounds_min_uu.iter().all(|c| c.is_finite())
+            || !self.bounds_max_uu.iter().all(|c| c.is_finite())
+            || !self.blend_weight.is_finite()
+            || self.blend_weight <= 0.0
+        {
+            return 0.0;
+        }
+        let max_w = self.blend_weight.clamp(0.0, 1.0);
+        let axis_dist = |p: f32, a: f32, b: f32| -> f64 {
+            let lo = f64::from(a.min(b));
+            let hi = f64::from(a.max(b));
+            let pf = f64::from(p);
+            if pf < lo {
+                lo - pf
+            } else if pf > hi {
+                pf - hi
+            } else {
+                0.0
+            }
+        };
+        let dx = axis_dist(pos_uu[0], self.bounds_min_uu[0], self.bounds_max_uu[0]);
+        let dy = axis_dist(pos_uu[1], self.bounds_min_uu[1], self.bounds_max_uu[1]);
+        let dz = axis_dist(pos_uu[2], self.bounds_min_uu[2], self.bounds_max_uu[2]);
+        let dist_sq = dx * dx + dy * dy + dz * dz;
+        if !dist_sq.is_finite() {
+            return 0.0;
+        }
+        if dist_sq <= 0.0 {
+            return max_w;
+        }
+        if !self.blend_radius_uu.is_finite() || self.blend_radius_uu <= 0.0 {
+            return 0.0;
+        }
+        let dist = sqrt_f64(dist_sq) as f32;
+        if !dist.is_finite() || dist >= self.blend_radius_uu {
+            return 0.0;
+        }
+        let spatial = (1.0 - dist / self.blend_radius_uu).clamp(0.0, 1.0);
+        (spatial * max_w).clamp(0.0, 1.0)
+    }
+}
+
+fn lerp_f32(a: f32, b: f32, w: f32) -> f32 {
+    a + (b - a) * w
+}
+
+fn lerp_rgb(a: [f32; 3], b: [f32; 3], w: f32) -> [f32; 3] {
+    [
+        lerp_f32(a[0], b[0], w),
+        lerp_f32(a[1], b[1], w),
+        lerp_f32(a[2], b[2], w),
+    ]
+}
+
+fn blend_post_process(base: &PostProcessSettings, over: &PostProcessSettings, w: f32) -> PostProcessSettings {
+    let w = if w.is_finite() { w.clamp(0.0, 1.0) } else { 0.0 };
+    if w <= 0.0 {
+        return base.clone();
+    }
+    let over_s = over.sanitized();
+    let rim_shader_color = match (base.rim_shader_color, over_s.rim_shader_color) {
+        (Some(a), Some(b)) => Some(lerp_rgb(a, b, w)),
+        (None, Some(b)) => Some(lerp_rgb([0.0, 0.0, 0.0], b, w)),
+        (Some(a), None) => {
+            if w >= 1.0 {
+                None
+            } else {
+                Some(lerp_rgb(a, [0.0, 0.0, 0.0], w))
+            }
+        }
+        (None, None) => None,
+    };
+    let take_discrete = w >= 0.5;
+    PostProcessSettings {
+        source: if take_discrete && !over_s.source.is_empty() {
+            over_s.source.clone()
+        } else {
+            base.source.clone()
+        },
+        b_unbound: if take_discrete { over_s.b_unbound } else { base.b_unbound },
+        priority: if take_discrete { over_s.priority } else { base.priority },
+        enable_bloom: if take_discrete { over_s.enable_bloom } else { base.enable_bloom },
+        bloom_scale: lerp_f32(base.bloom_scale, over_s.bloom_scale, w),
+        bloom_threshold: lerp_f32(base.bloom_threshold, over_s.bloom_threshold, w),
+        bloom_tint: lerp_rgb(base.bloom_tint, over_s.bloom_tint, w),
+        tonemapper_scale: lerp_f32(base.tonemapper_scale, over_s.tonemapper_scale, w),
+        desaturation: lerp_f32(base.desaturation, over_s.desaturation, w),
+        shadows: lerp_rgb(base.shadows, over_s.shadows, w),
+        mid_tones: lerp_rgb(base.mid_tones, over_s.mid_tones, w),
+        high_lights: lerp_rgb(base.high_lights, over_s.high_lights, w),
+        colorize: lerp_rgb(base.colorize, over_s.colorize, w),
+        rim_shader_color,
+        has_explicit_settings: base.has_explicit_settings || over_s.has_explicit_settings,
+        color_grading_lut: if take_discrete && over_s.color_grading_lut.is_some() {
+            over_s.color_grading_lut.clone()
+        } else {
+            base.color_grading_lut.clone()
+        },
+        color_grading_lut_holder: if take_discrete && over_s.color_grading_lut.is_some() {
+            over_s.color_grading_lut_holder
+        } else {
+            base.color_grading_lut_holder
+        },
+    }
+}
+
+/// Global unbound [`PostProcessSettings`] paired with zero or more bounded [`BoundedPostProcessVolume`]s
+/// (`docs/verification/SANCTUARY_SCENE_IMPORT_GAPS.md:45-46,129`; **UNVERIFIED** host blending model).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PostProcessVolumeSet {
+    pub global: PostProcessSettings,
+    pub bounded: Vec<BoundedPostProcessVolume>,
+}
+
+impl PostProcessVolumeSet {
+    pub fn new(global: PostProcessSettings, bounded: Vec<BoundedPostProcessVolume>) -> Self {
+        Self { global, bounded }
+    }
+
+    /// Evaluates the effective [`PostProcessSettings`] at world position `pos_uu` by starting from
+    /// `self.global` and blending every active bounded volume over it in ascending `priority` order
+    /// (higher priority wins; distance falloff controlled by each volume's `blend_radius_uu` and
+    /// `blend_weight`; non-finite `pos_uu` returns `self.global.sanitized()`).
+    pub fn sample_post_process_at(&self, pos_uu: [f32; 3]) -> PostProcessSettings {
+        let mut blended = self.global.sanitized();
+        if !pos_uu.iter().all(|c| c.is_finite()) || self.bounded.is_empty() {
+            return blended;
+        }
+        let mut active: Vec<(usize, f32, &BoundedPostProcessVolume)> = self
+            .bounded
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, vol)| {
+                let w = vol.weight_at(pos_uu);
+                (w > 0.0).then_some((idx, w, vol))
+            })
+            .collect();
+        active.sort_by(|a, b| {
+            let pa = if a.2.settings.priority.is_finite() { a.2.settings.priority } else { 0.0 };
+            let pb = if b.2.settings.priority.is_finite() { b.2.settings.priority } else { 0.0 };
+            pa.total_cmp(&pb)
+                .then_with(|| a.2.settings.source.cmp(&b.2.settings.source))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        for (_, weight, vol) in active {
+            blended = blend_post_process(&blended, &vol.settings, weight);
+        }
+        blended.sanitized()
     }
 }
 
@@ -3512,5 +3773,124 @@ mod wf4_tests {
         let bad_planes = [[f32::NAN; 4]; 6];
         let all_kept = filter_lights_in_frustum_planes(&lights, &bad_planes, f32::NAN, [f32::NAN; 3]);
         assert_eq!(all_kept.len(), lights.len());
+    }
+
+    #[test]
+    fn phaselock_light_constants_and_lift_lock_outro_intensity_ramp() {
+        assert_eq!(PHASELOCK_ORB_RADIUS, 500.0);
+        assert_eq!(PHASELOCK_ORB_BRIGHTNESS, 4.0);
+
+        // Lift: linear ramp elapsed / 0.7 clamped to [0, 1].
+        assert_eq!(phaselock_light_intensity_factor(PhaselockLightPhase::Lift, 0.0), 0.0);
+        assert!((phaselock_light_intensity_factor(PhaselockLightPhase::Lift, 0.35) - 0.5).abs() < 1e-5);
+        assert!((phaselock_light_intensity_factor(PhaselockLightPhase::Lift, 0.7) - 1.0).abs() < 1e-5);
+        assert_eq!(phaselock_light_intensity_factor(PhaselockLightPhase::Lift, 2.0), 1.0);
+        assert_eq!(phaselock_light_intensity_factor(PhaselockLightPhase::Lift, -0.5), 0.0);
+        assert_eq!(phaselock_light_intensity_factor(PhaselockLightPhase::Lift, f32::NAN), 0.0);
+
+        // Lock: constant 1.0.
+        assert_eq!(phaselock_light_intensity_factor(PhaselockLightPhase::Lock, 0.0), 1.0);
+        assert_eq!(phaselock_light_intensity_factor(PhaselockLightPhase::Lock, 4.0), 1.0);
+
+        // Outro: linear decay 1.0 - elapsed / 1.1 clamped to [0, 1].
+        assert!((phaselock_light_intensity_factor(PhaselockLightPhase::Outro, 0.0) - 1.0).abs() < 1e-5);
+        assert!((phaselock_light_intensity_factor(PhaselockLightPhase::Outro, 0.55) - 0.5).abs() < 1e-5);
+        assert!(phaselock_light_intensity_factor(PhaselockLightPhase::Outro, 1.1).abs() < 1e-5);
+        assert_eq!(phaselock_light_intensity_factor(PhaselockLightPhase::Outro, 5.0), 0.0);
+        assert_eq!(phaselock_light_intensity_factor(PhaselockLightPhase::Outro, f32::INFINITY), 0.0);
+
+        // TransientLightPool applies ramped brightness and radius 500.0.
+        let mut pool = TransientLightPool::new();
+        pool.set_phaselock_orb_light_with_phase(Some([10.0, 20.0, 30.0]), PhaselockLightPhase::Lift, 0.35);
+        let lift_mid = pool.active_lights();
+        assert_eq!(lift_mid.len(), 1);
+        assert!((lift_mid[0].brightness - 2.0).abs() < 1e-4);
+        assert_eq!(lift_mid[0].radius, 500.0);
+
+        pool.set_phaselock_orb_light_with_phase(Some([10.0, 20.0, 30.0]), PhaselockLightPhase::Lock, 1.0);
+        let lock_full = pool.active_lights();
+        assert!((lock_full[0].brightness - 4.0).abs() < 1e-4);
+
+        pool.set_phaselock_orb_light_with_phase(Some([10.0, 20.0, 30.0]), PhaselockLightPhase::Outro, 1.1);
+        assert!(pool.active_lights().is_empty(), "zero-intensity outro light is omitted cleanly");
+    }
+
+    #[test]
+    fn post_process_volume_set_blends_bounded_volumes_by_priority_and_blend_radius() {
+        let global = PostProcessSettings {
+            source: "Synth:WorldGlobal".into(),
+            b_unbound: true,
+            priority: 0.0,
+            bloom_scale: 1.0,
+            desaturation: 0.0,
+            colorize: [1.0, 1.0, 1.0],
+            has_explicit_settings: true,
+            ..Default::default()
+        };
+
+        // Low-priority interior volume covering [0..200, 0..200, 0..200] with 100 uu blend radius.
+        let low_vol = BoundedPostProcessVolume::new(
+            PostProcessSettings {
+                source: "Synth:HQInterior".into(),
+                priority: 1.0,
+                bloom_scale: 2.0,
+                desaturation: 0.4,
+                colorize: [0.8, 1.2, 1.2],
+                has_explicit_settings: true,
+                ..Default::default()
+            },
+            [0.0, 0.0, 0.0],
+            [200.0, 200.0, 200.0],
+            100.0,
+        );
+
+        // Higher-priority nested focal volume covering [80..120, 80..120, 0..200] with hard edge (blend_radius = 0).
+        let high_vol = BoundedPostProcessVolume::new(
+            PostProcessSettings {
+                source: "Synth:MapTableFocus".into(),
+                priority: 5.0,
+                bloom_scale: 3.0,
+                desaturation: 0.1,
+                colorize: [0.6, 1.4, 1.4],
+                has_explicit_settings: true,
+                ..Default::default()
+            },
+            [80.0, 80.0, 0.0],
+            [120.0, 120.0, 200.0],
+            0.0,
+        );
+
+        // Pass volumes in reverse priority order to prove sorting by ascending priority is deterministic.
+        let set = PostProcessVolumeSet::new(global.clone(), vec![high_vol, low_vol]);
+
+        // 1. Far outside all bounded volumes -> exact global unbound settings.
+        let outside = set.sample_post_process_at([1000.0, 1000.0, 50.0]);
+        assert_eq!(outside.source, "Synth:WorldGlobal");
+        assert!((outside.bloom_scale - 1.0).abs() < 1e-5);
+        assert!((outside.desaturation - 0.0).abs() < 1e-5);
+
+        // 2. Halfway across low_vol's 100 uu blend radius (x = 250 -> dist = 50 uu -> weight = 0.5).
+        let half_blend = set.sample_post_process_at([250.0, 100.0, 100.0]);
+        assert!((half_blend.bloom_scale - 1.5).abs() < 1e-5);
+        assert!((half_blend.desaturation - 0.2).abs() < 1e-5);
+        assert!((half_blend.colorize[0] - 0.9).abs() < 1e-5);
+        assert!((half_blend.colorize[1] - 1.1).abs() < 1e-5);
+
+        // 3. Inside low_vol only (x = 20, y = 20, z = 100) -> full low_vol override.
+        let inside_low = set.sample_post_process_at([20.0, 20.0, 100.0]);
+        assert_eq!(inside_low.source, "Synth:HQInterior");
+        assert!((inside_low.bloom_scale - 2.0).abs() < 1e-5);
+        assert!((inside_low.desaturation - 0.4).abs() < 1e-5);
+
+        // 4. Inside overlap of low_vol (priority 1) and high_vol (priority 5) -> high_vol wins.
+        let inside_high = set.sample_post_process_at([100.0, 100.0, 100.0]);
+        assert_eq!(inside_high.source, "Synth:MapTableFocus");
+        assert!((inside_high.bloom_scale - 3.0).abs() < 1e-5);
+        assert!((inside_high.desaturation - 0.1).abs() < 1e-5);
+
+        // 5. Non-finite position safely returns global unbound settings.
+        let bad_pos = set.sample_post_process_at([f32::NAN, 100.0, 100.0]);
+        assert_eq!(bad_pos.source, "Synth:WorldGlobal");
+        assert!((bad_pos.bloom_scale - 1.0).abs() < 1e-5);
     }
 }
