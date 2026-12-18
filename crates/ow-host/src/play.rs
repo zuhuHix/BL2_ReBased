@@ -42,6 +42,8 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use ow_assets::bsp::BspSurfaceBatch;
+use ow_assets::localization::GameTextCatalog;
+use ow_assets::scene::{ExportKey, Scene};
 use ow_assets::skeletal_lods::NativeSkeletalMesh;
 use ow_assets::skill_tree::VaultHunterId;
 use ow_assets::terrain::TerrainMesh;
@@ -75,7 +77,7 @@ use crate::audio::{DialogLineRequest, action_skill_cue_for_class};
 use crate::audio::cues::{AudioBridgeStats, PlayAudioBridge, PlayAudioCue, ZoneMusicTrack};
 use crate::bsp_draw::BspRenderer;
 use crate::camera::{Controls, FlyCamera, PITCH_LIMIT};
-use crate::doors::{DoorAudioCue, DoorTransformUpdate, DoorsState};
+use crate::doors::{DoorAudioCue, DoorTransformUpdate, DoorsState, smoothstep};
 use crate::down::{
     DownCameraOverlay, DownConfig, DownConstraints, DownPhase, HOST_PLAY_GIVE_UP_HOLD_SEC,
     HostPlayDownRuntime, RespawnCostNotice, RespawnSpeedMode, RespawnStage,
@@ -903,6 +905,60 @@ pub struct PlayWorld {
     early_campaign_floating_damage: Vec<FloatingDamageView>,
     /// Last `MissionFanfareHudState::sequence_id` for which an audio cue was fired (**UNVERIFIED**).
     last_early_campaign_fanfare_seq: u64,
+    /// Runtime localized BL2 text catalog extracted from the player's installed `.int` / `.upk`
+    /// files (zero game text in repo; **UNVERIFIED** host hook).
+    text_catalog: Option<GameTextCatalog>,
+    /// Dynamic 3D door panels of Chapter 1's `Ep1_WeaponLocker` gun cabinet
+    /// (`MedicalCabinetDoorL_03` / `MedicalCabinetDoorR_03`) swung open via `DoorTransformUpdate`.
+    cabinet_door_slots: Vec<CabinetDoorSlot>,
+    /// Last emitted `pistol_cabinet_open_frac` so GPU door updates only emit while moving.
+    last_cabinet_open_frac: f32,
+}
+
+/// Dynamic door panel of a synthesized `Ep1_WeaponLocker` gun cabinet (`MedicalCabinetDoorL_03` /
+/// `MedicalCabinetDoorR_03`) animated around its local `+Z` hinge axis (**UNVERIFIED** host motion).
+#[derive(Debug, Clone, Copy)]
+pub struct CabinetDoorSlot {
+    pub key: ExportKey,
+    pub rest_affine: Affine,
+    pub open_yaw_rad: f64,
+    pub collision_source: Option<u32>,
+}
+
+/// Extracts dynamic `MedicalCabinetDoorL_03` / `MedicalCabinetDoorR_03` panels belonging to
+/// `WillowGame.WillowInteractiveObject` placements so Chapter 1's pistol cabinet doors swing open
+/// smoothly in 3D when searched (`-24300` / `+24151` Unreal rotator units from `Ep1_WeaponLocker`).
+pub fn extract_cabinet_door_slots(
+    scene: &Scene,
+    collision: Option<&crate::movement::level::LevelCollision>,
+) -> Vec<CabinetDoorSlot> {
+    const UU_TO_RAD: f64 = std::f64::consts::TAU / 65536.0;
+    let mut slots = Vec::new();
+    for (&key, placement) in scene.placements.iter() {
+        if placement.owner_class != "WillowGame.WillowInteractiveObject" || placement.is_hidden() {
+            continue;
+        }
+        let mesh_lower = placement.mesh.to_ascii_lowercase();
+        let open_yaw_uu = if mesh_lower.contains("medicalcabinetdoorl") {
+            Some(-24300.0_f64)
+        } else if mesh_lower.contains("medicalcabinetdoorr") {
+            Some(24151.0_f64)
+        } else {
+            None
+        };
+        if let Some(yaw_uu) = open_yaw_uu
+            && let Some(rest_affine) = crate::draw::world_affine(&placement.pose)
+            && rest_affine.is_finite()
+        {
+            slots.push(CabinetDoorSlot {
+                key,
+                rest_affine,
+                open_yaw_rad: yaw_uu * UU_TO_RAD,
+                collision_source: collision.and_then(|c| c.placement_source(&key)),
+            });
+        }
+    }
+    slots
 }
 
 /// Canonical 6-pool ammo keys matching `PlayWorld::ammo_reserves` (`[Pistol, SMG, AR, Shotgun, Sniper, Launcher]`).
@@ -1322,6 +1378,9 @@ impl PlayWorld {
             last_damaged_early_boss_linger_sec: 0.0,
             early_campaign_floating_damage: Vec::new(),
             last_early_campaign_fanfare_seq: 0,
+            text_catalog: None,
+            cabinet_door_slots: Vec::new(),
+            last_cabinet_open_frac: -1.0,
         }
     }
 
@@ -1391,6 +1450,24 @@ impl PlayWorld {
         if self.early_campaign.is_some() {
             self.rebuild_early_campaign_for_current_map();
         }
+        self
+    }
+
+    /// Attaches a runtime [`GameTextCatalog`] extracted from the user's installed Borderlands 2
+    /// files so subtitles, missions, world discovery areas, and prompts match verbatim at runtime.
+    pub fn with_text_catalog(mut self, catalog: GameTextCatalog) -> Self {
+        self.text_catalog = Some(catalog);
+        if self.early_campaign.is_some() {
+            self.rebuild_early_campaign_for_current_map();
+        }
+        self
+    }
+
+    /// Attaches synthesized `Ep1_WeaponLocker` 3D cabinet door slots so the cabinet doors swing
+    /// open smoothly when Chapter 1's starter pistol is looted (**UNVERIFIED** host animation).
+    pub fn with_cabinet_door_slots(mut self, slots: Vec<CabinetDoorSlot>) -> Self {
+        self.cabinet_door_slots = slots;
+        self.last_cabinet_open_frac = -1.0;
         self
     }
 
@@ -1554,6 +1631,9 @@ impl PlayWorld {
         }
         if let Some(anchors) = self.cooked_ch3_anchors {
             controller = controller.with_cooked_chapter3_anchors(anchors);
+        }
+        if let Some(catalog) = self.text_catalog.clone() {
+            controller = controller.with_text_catalog(catalog);
         }
         let already_got_first_gun = controller
             .save_state()
@@ -1852,11 +1932,37 @@ impl PlayWorld {
         for &drop_pos in &outcome.loot_drop_positions {
             if drop_pos.iter().all(|c| c.is_finite()) {
                 let snapped_z = self.snap_story_actor_feet_z(drop_pos);
+                let base_z = f64::from(snapped_z) + 18.0;
                 self.spawn_range_weapon_drop([
                     f64::from(drop_pos[0]),
                     f64::from(drop_pos[1]),
-                    f64::from(snapped_z) + 18.0,
+                    base_z,
                 ]);
+                // Celebratory BL2 boss loot fountain (ammo, cash, health vials; UNVERIFIED).
+                let origin = [drop_pos[0], drop_pos[1], snapped_z + 36.0];
+                let fountain: [([f32; 2], LootPickupKind); 5] = [
+                    (
+                        [58.0, 28.0],
+                        LootPickupKind::Ammo {
+                            family: WeaponFamily::Pistol,
+                            amount: 24,
+                        },
+                    ),
+                    (
+                        [-54.0, 32.0],
+                        LootPickupKind::Ammo {
+                            family: WeaponFamily::Smg,
+                            amount: 24,
+                        },
+                    ),
+                    ([36.0, -56.0], LootPickupKind::Cash { amount: 18 }),
+                    ([-40.0, -48.0], LootPickupKind::Cash { amount: 14 }),
+                    ([0.0, 64.0], LootPickupKind::Health { amount: 35.0 }),
+                ];
+                for ([ox, oy], kind) in fountain {
+                    let rest = [drop_pos[0] + ox, drop_pos[1] + oy, snapped_z + 10.0];
+                    self.loot.spawn_pickup_with_arc(origin, rest, kind, None);
+                }
             }
         }
         if killed_any {
@@ -3661,10 +3767,13 @@ impl PlayWorld {
                         .spawn_eridium_pickup(origin, rest_pos, amount.max(1), amount >= 4, None);
                 }
                 ContainerDropItemKind::RolledWeapon => {
-                    let slot = if let Some(loadout) = self.loadout.as_ref()
+                    let pick_idx = (self.loot_container_open_seq as usize).wrapping_add(idx);
+                    let slot = if let Some(pooled) = self.loot.pick_pooled_weapon(pick_idx) {
+                        pooled
+                    } else if let Some(loadout) = self.loadout.as_ref()
                         && !loadout.slots.is_empty()
                     {
-                        let pick = (self.loot_container_open_seq as usize + idx) % loadout.slots.len();
+                        let pick = pick_idx % loadout.slots.len();
                         loadout.slots[pick].clone()
                     } else {
                         let mut ws = WeaponStats::new(36.0 + f64::from(level) * 4.0, 0.20, Some(1.0), Some(4200.0));
@@ -4640,7 +4749,11 @@ impl PlayWorld {
         if !pos.iter().all(|c| c.is_finite()) {
             return;
         }
-        let drop_slot = if let Some(loadout) = self.loadout.as_ref()
+        let drop_slot = if let Some(pooled) =
+            self.loot.pick_pooled_weapon(self.loot.pickups().len() + 1)
+        {
+            pooled
+        } else if let Some(loadout) = self.loadout.as_ref()
             && !loadout.slots.is_empty()
         {
             let pick = (self.loot.pickups().len() + 1) % loadout.slots.len();
@@ -5014,6 +5127,130 @@ impl PlayWorld {
             }
             // Refresh vendor aim cache to match Maya's final pose so probe iterations leave no stale aim state.
             let _ = self.vendors.update_aim(&self.world, self.mover.eye(), self.mover.view);
+        }
+        if actions.face_pistol_cabinet {
+            let cab_pos = self
+                .cooked_ch1_anchors
+                .and_then(|a| a.pistol_cabinet)
+                .or_else(|| {
+                    self.early_campaign
+                        .as_ref()
+                        .and_then(|ec| {
+                            ec.interactables()
+                                .get_by_id(crate::early_campaign::INTERACTABLE_PISTOL_CABINET)
+                        })
+                        .map(|it| it.position_uu)
+                });
+            if let Some(cab) = cab_pos
+                && cab.iter().all(|v| v.is_finite())
+            {
+                let (fx, fy) = self
+                    .cabinet_door_slots
+                    .first()
+                    .map(|s| {
+                        let r = s.rest_affine.rows[0];
+                        let len = sqrt_f64(r[0] * r[0] + r[1] * r[1]);
+                        if len.is_finite() && len > 1e-4 {
+                            (r[0] / len, r[1] / len)
+                        } else {
+                            (1.0, 0.0)
+                        }
+                    })
+                    .unwrap_or((1.0, 0.0));
+                let target = [f64::from(cab[0]), f64::from(cab[1]), f64::from(cab[2]) + 45.0];
+                let stand = [
+                    target[0] + fx * 155.0,
+                    target[1] + fy * 155.0,
+                    f64::from(cab[2]) + self.standing_params.shape.half_height() + 4.0,
+                ];
+                if stand.iter().all(|v| v.is_finite()) {
+                    self.mover.params = self.standing_params;
+                    self.mover.location = stand;
+                    self.mover.velocity = ZERO;
+                    self.mover.physics = Physics::Walking;
+                    self.mover.lift_out_of_solid(&self.world);
+                    let eye = self.mover.eye();
+                    let dir = [
+                        (target[0] - eye[0]) as f32,
+                        (target[1] - eye[1]) as f32,
+                        (target[2] - eye[2]) as f32,
+                    ];
+                    let look = frame::direction_to_rotator(dir);
+                    let pitch = frame::normalize_axis(look.pitch).clamp(
+                        self.mover.params.view_pitch_min,
+                        self.mover.params.view_pitch_max,
+                    );
+                    self.mover.view = Rotator::new(pitch, frame::normalize_axis(look.yaw), 0);
+                    self.prev_location = self.mover.location;
+                    self.prev_eye = self.mover.eye();
+                    self.stats.borrow_mut().end = self.mover.location;
+                }
+            }
+        }
+        if actions.face_loot_container && !self.loot_containers.is_empty() {
+            let origin = self.mover.location;
+            let chosen = self
+                .loot_containers
+                .containers()
+                .iter()
+                .filter(|c| {
+                    c.is_closed()
+                        && c.pos.iter().all(|v| v.is_finite())
+                        && c.yaw_rad.is_finite()
+                })
+                .min_by(|a, b| {
+                    let prio = |c: &crate::interact::LootContainer| -> u8 {
+                        match c.mesh_hint {
+                            crate::interact::LootContainerMeshHint::HyperionChest
+                            | crate::interact::LootContainerMeshHint::TreasureChest => 0,
+                            crate::interact::LootContainerMeshHint::BullymongPile => 1,
+                            _ => 2,
+                        }
+                    };
+                    let dax = f64::from(a.pos[0]) - origin[0];
+                    let day = f64::from(a.pos[1]) - origin[1];
+                    let da = dax * dax + day * day;
+                    let dbx = f64::from(b.pos[0]) - origin[0];
+                    let dby = f64::from(b.pos[1]) - origin[1];
+                    let db = dbx * dbx + dby * dby;
+                    prio(a)
+                        .cmp(&prio(b))
+                        .then_with(|| da.total_cmp(&db))
+                        .then_with(|| a.id.cmp(&b.id))
+                })
+                .map(|c| (c.pos, c.yaw_rad));
+            if let Some((cpos, cyaw)) = chosen {
+                let fx = cos_f64(f64::from(cyaw));
+                let fy = sin_f64(f64::from(cyaw));
+                let target = [f64::from(cpos[0]), f64::from(cpos[1]), f64::from(cpos[2]) + 28.0];
+                let stand = [
+                    target[0] + fx * 145.0,
+                    target[1] + fy * 145.0,
+                    f64::from(cpos[2]) + self.standing_params.shape.half_height() + 4.0,
+                ];
+                if stand.iter().all(|v| v.is_finite()) {
+                    self.mover.params = self.standing_params;
+                    self.mover.location = stand;
+                    self.mover.velocity = ZERO;
+                    self.mover.physics = Physics::Walking;
+                    self.mover.lift_out_of_solid(&self.world);
+                    let eye = self.mover.eye();
+                    let dir = [
+                        (target[0] - eye[0]) as f32,
+                        (target[1] - eye[1]) as f32,
+                        (target[2] - eye[2]) as f32,
+                    ];
+                    let look = frame::direction_to_rotator(dir);
+                    let pitch = frame::normalize_axis(look.pitch).clamp(
+                        self.mover.params.view_pitch_min,
+                        self.mover.params.view_pitch_max,
+                    );
+                    self.mover.view = Rotator::new(pitch, frame::normalize_axis(look.yaw), 0);
+                    self.prev_location = self.mover.location;
+                    self.prev_eye = self.mover.eye();
+                    self.stats.borrow_mut().end = self.mover.location;
+                }
+            }
         }
         if actions.fast_travel_open {
             self.open_fast_travel_menu();
@@ -8619,12 +8856,23 @@ impl Simulation for PlayWorld {
                         }
                     }
 
-                    // Priority #7a/#7b: WD2 interactive loot containers & legacy scene loot containers.
+                    // Priority #7: Early-campaign story NPCs, pickups (gun cabinet, Claptrap's Eye),
+                    // switches (power breaker), turrets, & travel portals take priority over generic
+                    // nearby loot containers so adjacent boxes never block story progression.
+                    if actions.interact && !interact_consumed
+                        && self.try_interact_early_campaign(
+                            &mut frame_arms_action,
+                            &mut starter_pistol_granted_this_step,
+                        )
+                    {
+                        interact_consumed = true;
+                    }
+
+                    // Priority #8a/#8b: WD2 interactive loot containers & legacy scene loot containers.
                     if actions.interact && !interact_consumed {
                         if let Some((cid, _, _)) = wd2_container_aim
                             && self.open_loot_container_by_id(cid, &mut frame_world_audio_cues)
                         {
-                            interact_consumed = true;
                         } else if matches!(loot_aim, Some(LootAimTarget::Container(_)))
                             && let Some(opened) = self.loot.open_aimed_container()
                         {
@@ -8640,16 +8888,7 @@ impl Simulation for PlayWorld {
                                     opened.spawned_pickup_ids.len()
                                 );
                             }
-                            interact_consumed = true;
                         }
-                    }
-                    // Priority #8: Early-campaign story NPCs, pickups, switches, turrets, & travel portals
-                    // (lane STORY-C3, AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED).
-                    if actions.interact && !interact_consumed {
-                        let _ = self.try_interact_early_campaign(
-                            &mut frame_arms_action,
-                            &mut starter_pistol_granted_this_step,
-                        );
                     }
                 }
             }
@@ -8734,6 +8973,52 @@ impl Simulation for PlayWorld {
                 if frame_out.grant_starter_pistol && !starter_pistol_granted_this_step {
                     self.ensure_starter_pistol_equipped(&mut frame_arms_action);
                 }
+                // Animate Chapter 1's 3D pistol cabinet doors (`MedicalCabinetDoorL_03` /
+                // `MedicalCabinetDoorR_03`) smoothly open once looted and disable their closed
+                // door collision brushes once swung clear.
+                let cab_open = if frame_out.pistol_cabinet_open_frac.is_finite() {
+                    frame_out.pistol_cabinet_open_frac.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                if !self.cabinet_door_slots.is_empty()
+                    && (cab_open - self.last_cabinet_open_frac).abs() > 1e-4
+                {
+                    self.last_cabinet_open_frac = cab_open;
+                    let eased = f64::from(smoothstep(cab_open));
+                    let coll_enabled = cab_open < 0.25;
+                    for slot in &self.cabinet_door_slots {
+                        if let Some(source) = slot.collision_source {
+                            let prev = self.world.is_source_enabled(source);
+                            self.world.set_source_enabled(source, coll_enabled);
+                            if prev != coll_enabled {
+                                self.pending_collision_toggles.push((source, coll_enabled));
+                            }
+                        }
+                        let angle = slot.open_yaw_rad * eased;
+                        let (sa, ca) = (sin_f64(angle), cos_f64(angle));
+                        let local_rot = Affine {
+                            rows: [[ca, sa, 0.0], [-sa, ca, 0.0], [0.0, 0.0, 1.0]],
+                            translation: [0.0, 0.0, 0.0],
+                        };
+                        let world = local_rot.then(&slot.rest_affine);
+                        if world.is_finite() {
+                            let upd = DoorTransformUpdate {
+                                key: slot.key,
+                                world_matrix: world.to_engine().cols,
+                                collision_source: slot.collision_source,
+                                collision_enabled: coll_enabled,
+                            };
+                            if let Some(prev) =
+                                frame_door_updates.iter_mut().find(|p| p.key == upd.key)
+                            {
+                                *prev = upd;
+                            } else {
+                                frame_door_updates.push(upd);
+                            }
+                        }
+                    }
+                }
                 if !frame_out.hostile_attacks.is_empty() {
                     self.apply_early_campaign_hostile_attacks(&frame_out.hostile_attacks);
                 }
@@ -8760,6 +9045,20 @@ impl Simulation for PlayWorld {
                 early_campaign_mission_tracker = frame_out.mission_tracker;
                 early_campaign_interact_prompt = frame_out.interact_prompt;
                 story_dialog_requests = frame_out.dialog_requests;
+                if let Some(first_dialog) = story_dialog_requests.first()
+                    && !first_dialog.subtitle_text.trim().is_empty()
+                {
+                    let dur = if first_dialog.fallback_duration_sec.is_finite() {
+                        first_dialog.fallback_duration_sec.clamp(3.0, 12.0)
+                    } else {
+                        Self::DIALOG_SUBTITLE_DURATION_SEC
+                    };
+                    self.set_dialog_subtitle(
+                        &first_dialog.speaker,
+                        &first_dialog.subtitle_text,
+                        dur,
+                    );
+                }
                 story_world_sfx_events = frame_out.world_sfx_events;
                 story_actors.reserve(frame_out.actors.len());
                 for pose in &frame_out.actors {
@@ -9045,7 +9344,9 @@ impl Simulation for PlayWorld {
                     None
                 } {
                     Some(door_prompt)
-                } else if let Some((_, kind, _)) = if !self.loot_containers.is_empty() {
+                } else if let Some(story_prompt) = early_campaign_interact_prompt {
+                    Some(story_prompt)
+                } else if let Some((cid, kind, _)) = if !self.loot_containers.is_empty() {
                     let [fwd_d, _, _] = rotator_axes(view.rotation);
                     self.loot_containers.nearest_closed_in_range(
                         view.eye,
@@ -9055,11 +9356,33 @@ impl Simulation for PlayWorld {
                 } else {
                     None
                 } {
-                    Some(format!("[E] OPEN {}", kind.display_name().to_ascii_uppercase()))
+                    let is_bullymong_pile = self.loot_containers.get(cid).is_some_and(|c| {
+                        c.mesh_hint == crate::interact::LootContainerMeshHint::BullymongPile
+                    });
+                    if is_bullymong_pile {
+                        // Clean-room host prompt wording for smashable Bullymong piles (`UNVERIFIED`).
+                        let verb = self
+                            .text_catalog
+                            .as_ref()
+                            .and_then(|c| c.map_text.interaction_prompt("Icon_DefaultSmash"))
+                            .unwrap_or("SMASH");
+                        Some(format!("[E] {} BULLYMONG PILE", verb.to_ascii_uppercase()))
+                    } else {
+                        let verb = self
+                            .text_catalog
+                            .as_ref()
+                            .and_then(|c| c.map_text.interaction_prompt("Icon_DefaultOpen"))
+                            .unwrap_or("OPEN");
+                        Some(format!(
+                            "[E] {} {}",
+                            verb.to_ascii_uppercase(),
+                            kind.display_name().to_ascii_uppercase()
+                        ))
+                    }
                 } else if let Some((LootAimTarget::Container(_), prompt)) = loot_aim {
                     Some(prompt)
                 } else {
-                    early_campaign_interact_prompt
+                    None
                 }
             }
         };

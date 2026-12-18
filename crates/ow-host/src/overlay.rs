@@ -916,7 +916,7 @@ pub fn rects_dialog_subtitle(width: u32, height: u32, subtitle: &DialogSubtitleV
     let inner_max_w = (max_panel_w - pad_x * 2.0).max(char_adv);
     let max_chars = ((inner_max_w + scale) / char_adv).floor().max(1.0) as usize;
 
-    let mut wrapped = wrap_lines(line_trimmed, max_chars, 2);
+    let mut wrapped = wrap_lines(line_trimmed, max_chars, 3);
     if wrapped.is_empty() {
         return Vec::new();
     }

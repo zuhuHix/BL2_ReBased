@@ -222,25 +222,31 @@ pub fn build_with_options(
             census.skipped_excluded_level = census.skipped_excluded_level.saturating_add(1);
             continue;
         }
-        let comp_obj = match defs.load_export(space, level.package, key.export, PropertyPrefix::Component) {
-            Ok(o) => o,
-            Err(e) => {
-                bump(&mut census.flags_unreadable, e.to_string());
-                continue;
-            }
-        };
-        let flags = read_bool(space, comp_obj, "CollideActors")
-            .and_then(|c| Ok((c, read_bool(space, comp_obj, "BlockActors")?)));
-        let (collide, block) = match flags {
-            Ok(f) => f,
-            Err(e) => {
-                bump(&mut census.flags_unreadable, e);
-                continue;
-            }
+        let (comp_obj, collide, block) = if key.export <= 0 {
+            // Synthesized `InteractiveObjectDefinition` static-mesh placement: default colliding.
+            (None, true, true)
+        } else {
+            let comp_obj = match defs.load_export(space, level.package, key.export, PropertyPrefix::Component) {
+                Ok(o) => o,
+                Err(e) => {
+                    bump(&mut census.flags_unreadable, e.to_string());
+                    continue;
+                }
+            };
+            let flags = read_bool(space, comp_obj, "CollideActors")
+                .and_then(|c| Ok((c, read_bool(space, comp_obj, "BlockActors")?)));
+            let (collide, block) = match flags {
+                Ok(f) => f,
+                Err(e) => {
+                    bump(&mut census.flags_unreadable, e);
+                    continue;
+                }
+            };
+            (Some(comp_obj), collide, block)
         };
         if !(collide && block) {
             census.not_blocking = census.not_blocking.saturating_add(1);
-            if !own_flag_false(defs, level.package, key.export) {
+            if key.export > 0 && !own_flag_false(defs, level.package, key.export) {
                 census.not_blocking_by_class_default = census.not_blocking_by_class_default.saturating_add(1);
             }
             continue;
@@ -285,7 +291,9 @@ pub fn build_with_options(
             if !options.per_poly_fallback {
                 continue;
             }
-            if !blocks_pawn_per_poly(defs, space, level.package, key.export, comp_obj, &placement.owner_class) {
+            if let Some(comp_obj) = comp_obj
+                && !blocks_pawn_per_poly(defs, space, level.package, key.export, comp_obj, &placement.owner_class)
+            {
                 continue;
             }
             let Some(affine) = world_affine(&placement.pose) else {

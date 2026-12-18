@@ -1127,6 +1127,13 @@ impl StoryActorLayer {
         0
     }
 
+    /// Borrows the shared [`SkinnedSharedPipelines`] once initialized so sibling skinned-mesh
+    /// layers (such as [`crate::loot_meshes::LootContainerMeshLayer`]) can reuse the same GPU
+    /// pipeline without recompiling shaders.
+    pub fn shared_pipelines(&self) -> Option<Arc<SkinnedSharedPipelines>> {
+        self.shared_pipelines.as_ref().map(Arc::clone)
+    }
+
     /// Builds CPU templates from decoded cooked [`LoadedStoryActorAsset`] entries, dropping raw
     /// full-resolution `diffuse_rgba` buffers after building compact mip-capped [`GpuTexture`]s.
     /// Any archetype whose skeleton fails to build is skipped cleanly without panicking.

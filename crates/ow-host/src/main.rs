@@ -1427,7 +1427,8 @@ struct ParallelVendorPhase2Out {
         ),
         String,
     >,
-    wd2_placements: Vec<ow_host::interact::LootContainerPlacement>,
+    wd2_registry: ow_host::interact::LootContainerRegistry,
+    text_catalog: ow_assets::localization::GameTextCatalog,
 }
 
 fn format_loadout_slot_lines(loadout: &ow_host::loadout::PlayLoadout) -> Vec<String> {
@@ -1830,14 +1831,23 @@ fn run_weapon_and_vendor_worker(
     drop(scoped_census);
     drop(vendor_evaluator);
 
-    let wd2_placements = if is_menu_map {
-        Vec::new()
+    let (wd2_registry, text_catalog) = if is_menu_map {
+        (
+            ow_host::interact::LootContainerRegistry::new(),
+            ow_assets::localization::GameTextCatalog::default(),
+        )
     } else {
-        ow_host::interact::extract_map_loot_containers_from_packages(&cooked, &req.wd2_pkg_paths)
+        let reg = ow_host::interact::extract_map_loot_container_registry_from_packages(
+            &cooked,
+            &req.wd2_pkg_paths,
+        );
+        let loc = ow_assets::localization::GameTextCatalog::load_for_map(&cooked, &req.wd2_pkg_paths);
+        (reg, loc)
     };
     Some(Box::new(ParallelVendorPhase2Out {
         loot_vendors,
-        wd2_placements,
+        wd2_registry,
+        text_catalog,
     }))
 }
 
@@ -1959,6 +1969,9 @@ struct PreparedWindowedPlayMap {
     travel_destinations: Vec<ow_host::fast_travel_station::InstalledTravelDestination>,
     loot_containers: ow_host::interact::LootContainerRegistry,
     story_cast_handle: Option<ow_host::story_actors::StoryCastLoadHandle>,
+    loot_container_meshes_handle: Option<ow_host::loot_meshes::LootContainerMeshLoadHandle>,
+    text_catalog: Option<ow_assets::localization::GameTextCatalog>,
+    cabinet_door_slots: Vec<ow_host::play::CabinetDoorSlot>,
     story_portals: ow_host::fast_travel_station::LevelTravelPortalSet,
     cooked_ch1_anchors: Option<ow_host::early_campaign::CookedChapter1Anchors>,
     cooked_ch2_anchors: Option<ow_host::early_campaign::CookedChapter2Anchors>,
@@ -3505,30 +3518,48 @@ fn prepare_windowed_play_map(
     } else {
         None
     };
-    // Kick off Phase 2 on Worker 1 (loot & vendors + WD2 containers) concurrently with world + rendering prep!
-    if let Some(tx) = startup_workers.phase2_tx.take() {
-        let mut wd2_pkg_paths: Vec<PathBuf> = Vec::new();
-        if !is_menu_map {
-            if let Some(ref p) = map_upk_path {
-                wd2_pkg_paths.push(p.clone());
+    // Collect loaded map + streamed sublevel package paths for WD2 loot containers, runtime
+    // localization text, and background 3D skeletal loot-container mesh decoding.
+    let mut map_wd2_pkg_paths: Vec<PathBuf> = Vec::new();
+    if !is_menu_map {
+        if let Some(ref p) = map_upk_path {
+            map_wd2_pkg_paths.push(p.clone());
+        }
+        for level in &scene.levels {
+            let level_name = level.name.trim();
+            if level_name.is_empty() {
+                continue;
             }
-            for level in &scene.levels {
-                let level_name = level.name.trim();
-                if level_name.is_empty() {
-                    continue;
-                }
-                if let Ok(Some(resolved)) =
-                    ow_core::install::resolve(&install.cooked, &format!("{level_name}.upk"))
-                    && !wd2_pkg_paths.iter().any(|existing| existing == &resolved)
-                {
-                    wd2_pkg_paths.push(resolved);
-                }
+            if let Ok(Some(resolved)) =
+                ow_core::install::resolve(&install.cooked, &format!("{level_name}.upk"))
+                && !map_wd2_pkg_paths.iter().any(|existing| existing == &resolved)
+            {
+                map_wd2_pkg_paths.push(resolved);
             }
         }
+    }
+    let loot_container_meshes_handle = if !is_menu_map && !map_wd2_pkg_paths.is_empty() {
+        Some(ow_host::loot_meshes::LootContainerMeshLoadHandle::spawn(
+            install.cooked.clone(),
+            map_wd2_pkg_paths.clone(),
+        ))
+    } else {
+        None
+    };
+    let is_glacial_ch1_map = map.eq_ignore_ascii_case("Glacial_P")
+        || map.eq_ignore_ascii_case("Glacial")
+        || map.eq_ignore_ascii_case("GlacialIntro_P");
+    let cabinet_door_slots = if is_glacial_ch1_map {
+        ow_host::play::extract_cabinet_door_slots(&scene, Some(&collision))
+    } else {
+        Vec::new()
+    };
+    // Kick off Phase 2 on Worker 1 (loot & vendors + WD2 containers + localization) concurrently with world + rendering prep!
+    if let Some(tx) = startup_workers.phase2_tx.take() {
         let _ = tx.send(ParallelVendorPhase2Req {
             level_names: scene.levels.iter().map(|l| l.name.clone()).collect(),
             shared_store: defs.packages().preview_clone(),
-            wd2_pkg_paths,
+            wd2_pkg_paths: map_wd2_pkg_paths.clone(),
         });
     }
 
@@ -3928,10 +3959,11 @@ fn prepare_windowed_play_map(
     let snow = ambient_vfx.snowfall_intensity().max(biome_snow);
     let ambient_vfx = ambient_vfx.with_snowfall_intensity(snow);
     println!("{}", ambient_vfx.summary());
-    let (loot_state, vendors_state, pre_wd2_placements) = if fast_menu_mode {
+    let (loot_state, vendors_state, pre_wd2_registry, pre_text_catalog) = if fast_menu_mode {
         (
             ow_host::loot::LootWorldState::empty(),
             ow_host::vendors::VendorsState::empty(),
+            None,
             None,
         )
     } else if let Some(handle) = startup_workers.weapon_vendor_handle.take() {
@@ -3939,7 +3971,8 @@ fn prepare_windowed_play_map(
         match phase2_out {
             Some(ParallelVendorPhase2Out {
                 loot_vendors: Ok((treasure_containers, vendors, elapsed)),
-                wd2_placements,
+                wd2_registry,
+                text_catalog,
             }) => {
                 let mut loot = ow_host::loot::LootWorldState::from_scene_with_collision(&scene, Some(&collision));
                 loot.extend_containers(treasure_containers);
@@ -3958,14 +3991,19 @@ fn prepare_windowed_play_map(
                     vendors.len(),
                     ow_core::fmt::fmt_f(f64::from(vendors.reset_interval_seconds()), 0),
                 );
-                (loot, vendors, Some(wd2_placements))
+                (loot, vendors, Some(wd2_registry), Some(text_catalog))
             }
-            Some(ParallelVendorPhase2Out { loot_vendors: Err(e), wd2_placements }) => {
+            Some(ParallelVendorPhase2Out {
+                loot_vendors: Err(e),
+                wd2_registry,
+                text_catalog,
+            }) => {
                 println!("loot & vendors: MapView unavailable ({e}); falling back to scene-only containers");
                 (
                     ow_host::loot::LootWorldState::from_scene_with_collision(&scene, Some(&collision)),
                     ow_host::vendors::VendorsState::empty(),
-                    Some(wd2_placements),
+                    Some(wd2_registry),
+                    Some(text_catalog),
                 )
             }
             None => {
@@ -3973,6 +4011,7 @@ fn prepare_windowed_play_map(
                 (
                     ow_host::loot::LootWorldState::from_scene_with_collision(&scene, Some(&collision)),
                     ow_host::vendors::VendorsState::empty(),
+                    None,
                     None,
                 )
             }
@@ -4026,13 +4065,14 @@ fn prepare_windowed_play_map(
                     vendors.len(),
                     ow_core::fmt::fmt_f(f64::from(vendors.reset_interval_seconds()), 0),
                 );
-                (loot, vendors, None)
+                (loot, vendors, None, None)
             }
             Err(e) => {
                 println!("loot & vendors: MapView unavailable ({e}); falling back to scene-only containers");
                 (
                     ow_host::loot::LootWorldState::from_scene_with_collision(&scene, Some(&collision)),
                     ow_host::vendors::VendorsState::empty(),
+                    None,
                     None,
                 )
             }
@@ -4317,41 +4357,21 @@ fn prepare_windowed_play_map(
     let (loot_containers, wd2_extracted_count) = if is_menu_map {
         (ow_host::interact::LootContainerRegistry::new(), 0)
     } else {
-        let placements = pre_wd2_placements.unwrap_or_else(|| {
-            let mut pkg_paths: Vec<PathBuf> = Vec::new();
-            if let Some(ref p) = map_upk_path {
-                pkg_paths.push(p.clone());
-            }
-            for level_name in &wd2_level_names {
-                let level_name = level_name.trim();
-                if level_name.is_empty() {
-                    continue;
-                }
-                if let Ok(Some(resolved)) =
-                    ow_core::install::resolve(&install.cooked, &format!("{level_name}.upk"))
-                    && !pkg_paths.iter().any(|existing| existing == &resolved)
-                {
-                    pkg_paths.push(resolved);
-                }
-            }
-            ow_host::interact::extract_map_loot_containers_from_packages(
+        let mut regs = pre_wd2_registry.unwrap_or_else(|| {
+            ow_host::interact::extract_map_loot_container_registry_from_packages(
                 &install.cooked,
-                &pkg_paths,
+                &map_wd2_pkg_paths,
             )
         });
-        let mut regs = if !placements.is_empty() {
-            ow_host::interact::LootContainerRegistry::from_placements(placements)
-        } else {
+        if regs.is_empty() {
             let map_pkg = map_upk_path
                 .as_deref()
                 .and_then(|path| ow_package::package::Package::load(path).ok());
-            let r = map_pkg
-                .as_deref()
-                .map(ow_host::interact::LootContainerRegistry::extract_from_package)
-                .unwrap_or_default();
+            if let Some(pkg) = map_pkg.as_deref() {
+                regs = ow_host::interact::LootContainerRegistry::extract_from_package(pkg);
+            }
             drop(map_pkg);
-            r
-        };
+        }
         let extracted_count = regs.len();
         if regs.is_empty() {
             let spawn_pos_f32 = [
@@ -4368,6 +4388,25 @@ fn prepare_windowed_play_map(
             );
         }
         (regs, extracted_count)
+    };
+    let text_catalog = if is_menu_map {
+        None
+    } else {
+        let catalog = pre_text_catalog.unwrap_or_else(|| {
+            ow_assets::localization::GameTextCatalog::load_for_map(
+                &install.cooked,
+                &map_wd2_pkg_paths,
+            )
+        });
+        println!(
+            "localization: {} subtitles, {} missions, {} prompts, {} discovery area(s), {} cabinet door slot(s)",
+            catalog.subtitles.len(),
+            catalog.missions.len(),
+            catalog.map_text.interaction_prompts.len(),
+            catalog.map_text.discovery_areas.len(),
+            cabinet_door_slots.len(),
+        );
+        Some(catalog)
     };
     println!(
         "loot containers (WD2): {} container(s) ready for {map} (extracted={wd2_extracted_count})",
@@ -4514,6 +4553,9 @@ fn prepare_windowed_play_map(
         travel_destinations,
         loot_containers,
         story_cast_handle,
+        loot_container_meshes_handle,
+        text_catalog,
+        cabinet_door_slots,
         story_portals,
         cooked_ch1_anchors,
         cooked_ch2_anchors,
@@ -4594,6 +4636,9 @@ fn assemble_windowed_play_session(
         travel_destinations,
         loot_containers,
         story_cast_handle,
+        loot_container_meshes_handle,
+        text_catalog,
+        cabinet_door_slots,
         story_portals,
         cooked_ch1_anchors,
         cooked_ch2_anchors,
@@ -4676,6 +4721,9 @@ fn assemble_windowed_play_session(
     }
     if let Some(handle) = story_cast_handle {
         drawer = drawer.with_story_cast_handle(handle);
+    }
+    if let Some(handle) = loot_container_meshes_handle {
+        drawer = drawer.with_loot_container_meshes_handle(handle);
     }
 
     let dlc_weapon_ctx: Rc<RefCell<Option<Box<DlcWeaponContext>>>> = Rc::new(RefCell::new(
@@ -5175,6 +5223,12 @@ fn assemble_windowed_play_session(
     }
     if let Some(anchors) = cooked_ch3_anchors {
         sim = sim.with_cooked_chapter3_anchors(anchors);
+    }
+    if let Some(catalog) = text_catalog {
+        sim = sim.with_text_catalog(catalog);
+    }
+    if !cabinet_door_slots.is_empty() {
+        sim = sim.with_cabinet_door_slots(cabinet_door_slots);
     }
     if starter_pistol_slot.is_some() {
         sim = sim.with_starter_pistol_slot(starter_pistol_slot);

@@ -377,6 +377,10 @@ impl SceneLighting {
         }
         for (key, _) in scene.placements.iter() {
             out.census.placements += 1;
+            if key.export <= 0 {
+                // Synthesized `InteractiveObjectDefinition` placement has no baked level lightmap.
+                continue;
+            }
             let Some(level) = usize::try_from(key.level)
                 .ok()
                 .and_then(|l| scene.levels.get(l))

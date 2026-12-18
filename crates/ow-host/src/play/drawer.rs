@@ -460,6 +460,12 @@ pub struct PlayDrawer {
     pub(super) story_cast_handle: Option<crate::story_actors::StoryCastLoadHandle>,
     /// Visible story actor draw instances copied from the latest `Snapshot::story_actors`.
     pub(super) pending_story_actors: Vec<crate::story_actors::StoryActorDrawInstance>,
+    /// GPU-skinned 3D cooked skeletal loot containers (Bullymong piles, chests, boxes, lockers).
+    pub(super) loot_container_meshes: crate::loot_meshes::LootContainerMeshLayer,
+    /// Optional pre-spawned background skeletal loot-container template loader passed from `main.rs`.
+    pub(super) loot_container_meshes_handle: Option<crate::loot_meshes::LootContainerMeshLoadHandle>,
+    /// Visible skeletal loot-container transforms copied from `Snapshot::loot_container_updates`.
+    pub(super) pending_loot_container_updates: Vec<crate::interact::LootContainerTransformUpdate>,
     /// Active graphic-novel freeze-frame boss intro splash card from `Snapshot::boss_intro_card`.
     pub(super) boss_intro_card: Option<crate::overlay::BossIntroCardView>,
     /// Native `p1.WorldDiscovery` state from `Snapshot::world_discovery`.
@@ -643,6 +649,9 @@ impl PlayDrawer {
             story_actors: crate::story_actors::StoryActorLayer::new(),
             story_cast_handle: None,
             pending_story_actors: Vec::new(),
+            loot_container_meshes: crate::loot_meshes::LootContainerMeshLayer::new(),
+            loot_container_meshes_handle: None,
+            pending_loot_container_updates: Vec::new(),
             boss_intro_card: None,
             world_discovery: None,
             echo_caller: None,
@@ -1045,6 +1054,17 @@ impl PlayDrawer {
         handle: crate::story_actors::StoryCastLoadHandle,
     ) -> PlayDrawer {
         self.story_cast_handle = Some(handle);
+        self
+    }
+
+    /// Attaches a pre-spawned background [`crate::loot_meshes::LootContainerMeshLoadHandle`] so
+    /// cooked 3D skeletal loot containers (Bullymong piles, boxes, ammo chests, lockers) upload
+    /// and render as soon as their templates finish decoding (**UNVERIFIED**).
+    pub fn with_loot_container_meshes_handle(
+        mut self,
+        handle: crate::loot_meshes::LootContainerMeshLoadHandle,
+    ) -> PlayDrawer {
+        self.loot_container_meshes_handle = Some(handle);
         self
     }
 
@@ -1636,8 +1656,18 @@ impl PlayDrawer {
                 self.story_cast_handle = None;
             }
         }
+        if let Some(handle) = self.loot_container_meshes_handle.as_mut() {
+            if let Some(loaded) = handle.try_take() {
+                self.loot_container_meshes.ingest_loaded(loaded);
+                self.loot_container_meshes_handle = None;
+            } else if !handle.is_pending() {
+                self.loot_container_meshes_handle = None;
+            }
+        }
         let story_actors = &mut self.story_actors;
         let pending_story_actors = &self.pending_story_actors;
+        let loot_container_meshes = &mut self.loot_container_meshes;
+        let pending_loot_container_updates = &self.pending_loot_container_updates;
         let active_respawn_notice = self.active_respawn_notice.as_ref();
         let in_respawn_cinematic = self.down_phase == DownPhase::Respawning
             || rerez_visual.is_some()
@@ -1695,7 +1725,8 @@ impl PlayDrawer {
                     || fast_travel_menu.is_some()
                     || rerez_visual.is_some()
                     || menu_podium_avatar.is_some()
-                    || !pending_story_actors.is_empty() =>
+                    || !pending_story_actors.is_empty()
+                    || !pending_loot_container_updates.is_empty() =>
             {
                 crate::anim::arms::capture_with(device, queue, format, size, &mut |encoder, target| {
                     draw_world(
@@ -1722,6 +1753,8 @@ impl PlayDrawer {
                         podium_maya,
                         story_actors,
                         pending_story_actors,
+                        loot_container_meshes,
+                        pending_loot_container_updates,
                         rerez_visual,
                         menu_podium_avatar,
                         active_podium_class,
@@ -2005,9 +2038,7 @@ impl PlayDrawer {
                     &self.floating_damage,
                 ));
             }
-            if !bl2_hud_ready
-                && let Some(ref sub) = self.dialog_subtitle
-            {
+            if let Some(ref sub) = self.dialog_subtitle {
                 r.extend(crate::overlay::rects_dialog_subtitle(size.0, size.1, sub));
             }
             let mut wd3 = OverlayRenderer::new();
@@ -2456,6 +2487,8 @@ pub(super) fn draw_world(
     podium_maya: &mut RerezMayaRenderer,
     story_actors: &mut crate::story_actors::StoryActorLayer,
     story_actor_instances: &[crate::story_actors::StoryActorDrawInstance],
+    loot_container_meshes: &mut crate::loot_meshes::LootContainerMeshLayer,
+    loot_container_updates: &[crate::interact::LootContainerTransformUpdate],
     rerez_visual: Option<RerezMayaVisual>,
     menu_podium_avatar: Option<([f32; 3], Rotator)>,
     active_podium_class: VaultHunterClass,
@@ -2470,6 +2503,17 @@ pub(super) fn draw_world(
         vp,
         lighting,
         story_actor_instances,
+    );
+    loot_container_meshes.prepare(
+        device,
+        queue,
+        encoder,
+        scene_fmt,
+        story_actors.shared_pipelines(),
+        vp,
+        view.eye,
+        lighting,
+        loot_container_updates,
     );
     let mut draw_vfx = false;
     if let Some(vfx) = vfx_renderer.as_mut() {
@@ -2518,11 +2562,19 @@ pub(super) fn draw_world(
     let draw_rerez = rerez_maya.ready_to_draw;
     let draw_podium = podium_maya.ready_to_draw;
     let draw_story_actors = story_actors.has_ready_draws();
-    if pawns.is_some() || draw_vfx || draw_rerez || draw_podium || draw_story_actors {
+    let draw_loot_containers = loot_container_meshes.has_ready_draws();
+    if pawns.is_some()
+        || draw_vfx
+        || draw_rerez
+        || draw_podium
+        || draw_story_actors
+        || draw_loot_containers
+    {
         let vfx_ref = vfx_renderer.as_ref();
         let rerez_ref: &RerezMayaRenderer = rerez_maya;
         let podium_ref: &RerezMayaRenderer = podium_maya;
         let story_actors_ref: &crate::story_actors::StoryActorLayer = story_actors;
+        let loot_containers_ref: &crate::loot_meshes::LootContainerMeshLayer = loot_container_meshes;
         renderer.encode_with_backdrop(
             device,
             queue,
@@ -2544,6 +2596,9 @@ pub(super) fn draw_world(
                 }
                 if draw_story_actors {
                     story_actors_ref.draw(pass);
+                }
+                if draw_loot_containers {
+                    loot_containers_ref.draw(pass);
                 }
                 if draw_vfx && let Some(vfx) = vfx_ref {
                     vfx.draw(pass);
@@ -3283,6 +3338,7 @@ impl Drawer for PlayDrawer {
         self.podium_maya
             .set_active_vault_hunter(snapshot.active_podium_class);
         self.pending_story_actors = snapshot.story_actors.clone();
+        self.pending_loot_container_updates = snapshot.loot_container_updates.clone();
         self.boss_intro_card = snapshot.boss_intro_card.clone();
         self.world_discovery = snapshot.world_discovery.clone();
         self.echo_caller = snapshot.echo_caller.clone();
@@ -3593,6 +3649,14 @@ impl Drawer for PlayDrawer {
                 self.story_cast_handle = None;
             }
         }
+        if let Some(handle) = self.loot_container_meshes_handle.as_mut() {
+            if let Some(loaded) = handle.try_take() {
+                self.loot_container_meshes.ingest_loaded(loaded);
+                self.loot_container_meshes_handle = None;
+            } else if !handle.is_pending() {
+                self.loot_container_meshes_handle = None;
+            }
+        }
         draw_world(
             device,
             queue,
@@ -3617,6 +3681,8 @@ impl Drawer for PlayDrawer {
             &mut self.podium_maya,
             &mut self.story_actors,
             &self.pending_story_actors,
+            &mut self.loot_container_meshes,
+            &self.pending_loot_container_updates,
             self.rerez_visual,
             self.menu_podium_avatar,
             self.active_podium_class,
@@ -3964,9 +4030,7 @@ impl Drawer for PlayDrawer {
                         &self.floating_damage,
                     ));
                 }
-                if !bl2_hud_ready
-                    && let Some(ref sub) = self.dialog_subtitle
-                {
+                if let Some(ref sub) = self.dialog_subtitle {
                     r.extend(crate::overlay::rects_dialog_subtitle(size.0, size.1, sub));
                 }
                 let bl2_minimap_ready = self
