@@ -2038,8 +2038,13 @@ impl PlayDrawer {
                     &self.floating_damage,
                 ));
             }
+            let mut subtitle_top_y: Option<f32> = None;
             if let Some(ref sub) = self.dialog_subtitle {
-                r.extend(crate::overlay::rects_dialog_subtitle(size.0, size.1, sub));
+                let sub_rects = crate::overlay::rects_dialog_subtitle(size.0, size.1, sub);
+                if let Some(bg) = sub_rects.first() {
+                    subtitle_top_y = Some(bg.y0);
+                }
+                r.extend(sub_rects);
             }
             let mut wd3 = OverlayRenderer::new();
             if !bl2_scope_ready
@@ -2063,7 +2068,12 @@ impl PlayDrawer {
                 wd3.push_directional_damage(size, &self.directional_damage);
             }
             if !self.xp_popups.is_empty() || self.level_up_banner.is_some() {
-                wd3.push_xp_and_level_up(size, &self.xp_popups, self.level_up_banner.as_ref());
+                wd3.push_xp_and_level_up_above(
+                    size,
+                    &self.xp_popups,
+                    self.level_up_banner.as_ref(),
+                    subtitle_top_y,
+                );
             }
             if let Some(ref card) = self.boss_intro_card {
                 wd3.push_boss_intro_card(size, card);
@@ -3049,13 +3059,49 @@ impl Drawer for PlayDrawer {
         };
         if let Some(audio) = &mut self.audio {
             audio.set_zone_music(snapshot.zone_music_track);
-            audio.sync_snapshot(snapshot, audio_dt);
+            // Play 3D spatial world/container Wwise SFX first so generic `ChestOpen` cues can be
+            // suppressed whenever a per-archetype container open event actually played (zero double audio).
+            let mut played_container_open_sfx = false;
+            for sfx in &snapshot.story_world_sfx_events {
+                let played = if let Some(view) = self.view {
+                    let [fwd, right, _] = rotator_axes(view.rotation);
+                    let listener = crate::audio::SpatialAudioListener {
+                        eye: [f64::from(view.eye[0]), f64::from(view.eye[1]), f64::from(view.eye[2])],
+                        forward: fwd,
+                        right,
+                    };
+                    audio.engine_mut().play_event_spatial(
+                        sfx.event_name,
+                        &[ow_assets::wwise::SWITCH_FIRST_PERSON],
+                        &listener,
+                        [
+                            f64::from(sfx.position_uu[0]),
+                            f64::from(sfx.position_uu[1]),
+                            f64::from(sfx.position_uu[2]),
+                        ],
+                        sfx.gain,
+                        sfx.max_distance_uu,
+                    )
+                } else {
+                    audio.engine_mut().play_event(sfx.event_name, sfx.gain)
+                };
+                if played
+                    && crate::interact::LootContainerMeshHint::is_container_open_wwise_event(
+                        sfx.event_name,
+                    )
+                {
+                    played_container_open_sfx = true;
+                }
+            }
+            audio.sync_snapshot_with_options(snapshot, audio_dt, played_container_open_sfx);
             let now_s = snapshot.sim_time.as_secs_f64();
             let listener_pos = self.view.map(|v| v.eye);
             let world_has_chest_open = snapshot.world_audio_cues.contains(&WorldAudioCue::ChestOpen);
             let hud_tracks_level_up = snapshot.hud.as_ref().and_then(|h| h.exp_level).is_some();
             for &cue in &snapshot.extra_audio_cues {
-                if cue == PlayAudioCue::ChestOpen && world_has_chest_open {
+                if cue == PlayAudioCue::ChestOpen
+                    && (world_has_chest_open || played_container_open_sfx)
+                {
                     continue;
                 }
                 if cue == PlayAudioCue::LevelUp && hud_tracks_level_up {
@@ -3100,31 +3146,6 @@ impl Drawer for PlayDrawer {
                 {
                     let _ = audio.try_play_npc_voice(voice_cue, now_s, listener_pos);
                 }
-            }
-            for sfx in &snapshot.story_world_sfx_events {
-                let played = if let Some(view) = self.view {
-                    let [fwd, right, _] = rotator_axes(view.rotation);
-                    let listener = crate::audio::SpatialAudioListener {
-                        eye: [f64::from(view.eye[0]), f64::from(view.eye[1]), f64::from(view.eye[2])],
-                        forward: fwd,
-                        right,
-                    };
-                    audio.engine_mut().play_event_spatial(
-                        sfx.event_name,
-                        &[ow_assets::wwise::SWITCH_FIRST_PERSON],
-                        &listener,
-                        [
-                            f64::from(sfx.position_uu[0]),
-                            f64::from(sfx.position_uu[1]),
-                            f64::from(sfx.position_uu[2]),
-                        ],
-                        sfx.gain,
-                        sfx.max_distance_uu,
-                    )
-                } else {
-                    audio.engine_mut().play_event(sfx.event_name, sfx.gain)
-                };
-                let _ = played;
             }
             self.report.borrow_mut().audio = Some(audio.stats());
         } else {
@@ -4030,8 +4051,13 @@ impl Drawer for PlayDrawer {
                         &self.floating_damage,
                     ));
                 }
+                let mut subtitle_top_y: Option<f32> = None;
                 if let Some(ref sub) = self.dialog_subtitle {
-                    r.extend(crate::overlay::rects_dialog_subtitle(size.0, size.1, sub));
+                    let sub_rects = crate::overlay::rects_dialog_subtitle(size.0, size.1, sub);
+                    if let Some(bg) = sub_rects.first() {
+                        subtitle_top_y = Some(bg.y0);
+                    }
+                    r.extend(sub_rects);
                 }
                 let bl2_minimap_ready = self
                     .ui
@@ -4064,7 +4090,12 @@ impl Drawer for PlayDrawer {
                         wd3.push_directional_damage(size, &self.directional_damage);
                     }
                     if !self.xp_popups.is_empty() || self.level_up_banner.is_some() {
-                        wd3.push_xp_and_level_up(size, &self.xp_popups, self.level_up_banner.as_ref());
+                        wd3.push_xp_and_level_up_above(
+                            size,
+                            &self.xp_popups,
+                            self.level_up_banner.as_ref(),
+                            subtitle_top_y,
+                        );
                     }
                     if let Some(ref card) = self.boss_intro_card {
                         wd3.push_boss_intro_card(size, card);

@@ -3342,6 +3342,25 @@ impl OverlayRenderer {
             .extend(rects_xp_and_level_up(viewport.0, viewport.1, popups, level_up));
     }
 
+    /// Variant of [`Self::push_xp_and_level_up`] that keeps floating `+XP` popups cleanly above
+    /// an active bottom-center subtitle strip (`subtitle_top_y`) so `+50 XP` never overlaps
+    /// live dialogue text (**UNVERIFIED** host layout).
+    pub fn push_xp_and_level_up_above(
+        &mut self,
+        viewport: (u32, u32),
+        popups: &[XpPopupEntry],
+        level_up: Option<&LevelUpBannerState>,
+        subtitle_top_y: Option<f32>,
+    ) {
+        self.rects.extend(rects_xp_and_level_up_above(
+            viewport.0,
+            viewport.1,
+            popups,
+            level_up,
+            subtitle_top_y,
+        ));
+    }
+
     /// Appends a Borderlands-style full-screen scoped optic reticle overlay
     /// (**UNVERIFIED** host stand-in presentation).
     pub fn push_scope_overlay(&mut self, viewport: (u32, u32), state: &ScopeOverlayState) {
@@ -3951,6 +3970,18 @@ pub fn rects_xp_and_level_up(
     popups: &[XpPopupEntry],
     level_up: Option<&LevelUpBannerState>,
 ) -> Vec<Rect> {
+    rects_xp_and_level_up_above(width, height, popups, level_up, None)
+}
+
+/// Renders floating `+XP` popups and an optional `"LEVEL UP!"` banner, lifting `+XP` popups
+/// cleanly above `subtitle_top_y` when a dialogue subtitle is visible (**UNVERIFIED** host layout).
+pub fn rects_xp_and_level_up_above(
+    width: u32,
+    height: u32,
+    popups: &[XpPopupEntry],
+    level_up: Option<&LevelUpBannerState>,
+    subtitle_top_y: Option<f32>,
+) -> Vec<Rect> {
     if width == 0 || height == 0 {
         return Vec::new();
     }
@@ -3958,14 +3989,21 @@ pub fn rects_xp_and_level_up(
     let vp_scale = (h / 720.0).clamp(0.6, 1.5);
     let mut out = Vec::with_capacity(popups.len().min(MAX_XP_POPUPS) * 40 + if level_up.is_some() { 160 } else { 0 });
 
-    // 1. Floating `+XP` popups rising gently near bottom-center XP bar.
+    // 1. Floating `+XP` popups rising gently near bottom-center XP bar (lifted above active
+    //    subtitle banner when present so `+XP` never collides with dialogue text).
     let xp_scale = (1.75 * vp_scale).clamp(1.0, 2.6);
     let xp_glyph_h = 7.0 * xp_scale;
     let xp_pad_x = 10.0 * vp_scale;
     let xp_pad_y = 4.0 * vp_scale;
     let xp_pill_h = xp_glyph_h + xp_pad_y * 2.0;
     let xp_rise_max = 38.0 * vp_scale;
-    let xp_base_y = (h * 0.875).min(h - xp_pill_h - 6.0).max(0.0);
+    let mut xp_base_y = (h * 0.875).min(h - xp_pill_h - 6.0).max(0.0);
+    if let Some(sub_y0) = subtitle_top_y
+        && sub_y0.is_finite()
+    {
+        let cleared = (sub_y0 - xp_pill_h - 10.0 * vp_scale).max(4.0);
+        xp_base_y = xp_base_y.min(cleared);
+    }
 
     let mut rendered = 0usize;
     for popup in popups {
@@ -7749,6 +7787,17 @@ mod tests {
         let max_a = |rs: &[Rect]| rs.iter().map(|r| r.srgb[3]).max().unwrap_or(0);
         assert_eq!(max_a(&r_fresh), 255);
         assert!(max_a(&r_late) > 0 && max_a(&r_late) < 255, "late XP popup must fade smoothly");
+
+        // When a bottom subtitle is active, `+XP` popups shift cleanly above `subtitle_top_y`.
+        let sub_top = 580.0_f32;
+        let r_cleared = rects_xp_and_level_up_above(1280, 720, &[fresh], None, Some(sub_top));
+        assert!(!r_cleared.is_empty());
+        assert_valid_overlay_bounds(&r_cleared, 1280, 720);
+        let max_y1 = r_cleared.iter().map(|r| r.y1).fold(0.0_f32, f32::max);
+        assert!(
+            max_y1 < sub_top,
+            "XP popup bottom ({max_y1}) must clear active subtitle top ({sub_top})"
+        );
 
         // Golden-orange "LEVEL UP!" banner across upper-center; skill_point_awarded adds "+1 SKILL POINT".
         let lu_no_sp = LevelUpBannerState { new_level: 10, alpha: 1.0, skill_point_awarded: false };
