@@ -96,6 +96,9 @@ pub const CAMERA_BONE_OFFSET_UU: [f32; 3] = [9.42, -2.15, -0.36];
 /// wake-up reach across the lower-left foreground comes from `Glacial_Dynamic.upk`'s cooked
 /// `Anim_Glacial.Anim_UnarmedHands.ClaptrapIntro` clip rather than an artificial view offset (**UNVERIFIED**).
 pub const UNARMED_PLAYER_VIEW_OFFSET_UU: [f32; 3] = [0.0, 0.0, 0.0];
+/// Cooked `BlendOutTime` in seconds for `Glacial_Dynamic.upk`'s `SpecialMove_ClaptrapIntroHands_First`
+/// (`Anim_Glacial.Anim_UnarmedHands.ClaptrapIntro`, `902` frames / `30.0667 s`; `RE-Matinee-2`).
+pub const UNARMED_INTRO_BLEND_OUT_SECS: f64 = 1.0;
 
 /// Returns Borderlands 2's horizontal first-person `ForegroundFOV` in degrees for `(family, unarmed)`:
 /// - Unarmed: `60.0°` (`GlobalsDefinition.UnarmedFirstPersonFOV`, `NATIVE_WEAPON_VISUALS.md` section 4)
@@ -1025,7 +1028,7 @@ impl Arms {
                     self.native_action_elapsed = 0.0;
                     self.native_action_duration = duration;
                     self.native_blend_in = 0.0;
-                    self.native_blend_out = 0.35;
+                    self.native_blend_out = UNARMED_INTRO_BLEND_OUT_SECS;
                     self.proc_action_elapsed = 0.0;
                     self.proc_action_duration = 0.0;
                     return;
@@ -1208,7 +1211,7 @@ impl Arms {
                         c.name.clone(),
                         clip_duration_secs(c),
                         0.0,
-                        0.35,
+                        UNARMED_INTRO_BLEND_OUT_SECS,
                         "native_unarmed_intro",
                     ),
                     None => {
@@ -1770,6 +1773,72 @@ impl Arms {
             .map_err(|e| e.to_string())
     }
 
+    /// Computes the posed `Camera` bone's displacement `(pos - rest_pos, relative_rotator)` relative to its
+    /// standing-idle / bind rest pose while the cooked unarmed opening intro clip (`ClaptrapIntro`) is actively
+    /// playing (`None` once finished or cancelled, strictly finite-guarded; **UNVERIFIED** sign/scale until
+    /// live verified in `Borderlands2.exe`).
+    pub fn active_intro_camera_delta(&self) -> Option<([f32; 3], Rotator)> {
+        if !(self.unarmed
+            && self.active_action == ArmsAction::Equip
+            && self.active_slot.as_deref() == Some("native_unarmed_intro")
+            && self.native_action_duration.is_finite()
+            && self.native_action_duration > 0.0
+            && self.native_action_elapsed.is_finite()
+            && self.native_action_elapsed >= 0.0
+            && self.native_action_elapsed < self.native_action_duration)
+        {
+            return None;
+        }
+        let intro = self.unarmed_intro.as_ref()?;
+        let w = oneshot_envelope(
+            self.native_action_elapsed,
+            self.native_action_duration,
+            self.native_blend_in,
+            self.native_blend_out,
+        );
+        if !(w.is_finite() && w > 0.0) {
+            return None;
+        }
+        let rest_locals = self
+            .native_clips
+            .as_ref()
+            .and_then(|n| n.unarmed_idle.as_ref())
+            .and_then(|idle| self.skeleton.sample(idle, 0.0, Wrap::Clamp).ok())
+            .map(|p| p.locals)
+            .unwrap_or_else(|| self.skeleton.bind.clone());
+        let intro_locals = self
+            .skeleton
+            .sample(intro, self.native_action_elapsed, Wrap::Clamp)
+            .ok()?
+            .locals;
+        let blended_locals: Vec<Local> = rest_locals
+            .iter()
+            .zip(intro_locals)
+            .map(|(&rest, act)| blend_local(rest, act, w))
+            .collect();
+        let rest_pose = self.skeleton.pose_from_locals(rest_locals).ok()?;
+        let cur_pose = self.skeleton.pose_from_locals(blended_locals).ok()?;
+        let rest_cam = rest_pose.model.get(self.camera_bone)?;
+        let cur_cam = cur_pose.model.get(self.camera_bone)?;
+        if !(rest_cam.is_finite() && cur_cam.is_finite()) {
+            return None;
+        }
+        let delta = cur_cam.then(&rigid_inverse(rest_cam));
+        if !delta.is_finite() {
+            return None;
+        }
+        let delta_pos = [
+            crate::frame::to_f32(delta.translation[0]),
+            crate::frame::to_f32(delta.translation[1]),
+            crate::frame::to_f32(delta.translation[2]),
+        ];
+        if !delta_pos.iter().all(|c| c.is_finite()) {
+            return None;
+        }
+        let delta_rot = crate::frame::rotator_from_engine(&delta.to_engine())?;
+        Some((delta_pos, delta_rot))
+    }
+
     /// The mesh's placement in the world for `pose` seen from `view` (module notes). `None` when the eye's placement
     /// is not finite.
     pub fn placement(&self, pose: &Pose, view: &ViewPose) -> Option<Affine> {
@@ -2020,6 +2089,13 @@ impl ArmsLayer {
     /// Whether a cooked unarmed wake-up / hand-reach intro clip is bound.
     pub fn has_unarmed_intro_clip(&self) -> bool {
         self.arms.has_unarmed_intro_clip()
+    }
+
+    /// Posed `Camera` bone displacement `(pos - rest_pos, relative_rotator)` relative to its standing-idle / bind
+    /// rest pose while the cooked unarmed opening intro clip (`ClaptrapIntro`) is actively playing (`None` once
+    /// finished or cancelled, strictly finite-guarded; **UNVERIFIED** sign/scale until live verified).
+    pub fn active_intro_camera_delta(&self) -> Option<([f32; 3], Rotator)> {
+        self.arms.active_intro_camera_delta()
     }
 
     /// World-space [`Affine`] of Maya's weapon attachment socket from the most recent [`ArmsLayer::encode`] call,
@@ -2692,8 +2768,9 @@ mod unarmed_tests {
 
     #[test]
     fn unarmed_intro_clip_plays_once_on_initial_unarmed_entry_and_cancels_on_sprint_or_equip() {
+        assert!((UNARMED_INTRO_BLEND_OUT_SECS - 1.0).abs() < 1e-12);
         let id = [0.0, 0.0, 0.0, 1.0];
-        let intro_frames = 10;
+        let intro_frames = 25;
         let cam = vec![BoneTransform::new(id, [0.0; 3]); intro_frames];
         let hand = vec![BoneTransform::new(id, [77.0, 0.0, 0.0]); intro_frames];
         let intro_clip = BoundClip::new("ClaptrapIntro", 10.0, intro_frames, vec![Some(cam), Some(hand)]);
@@ -2719,8 +2796,8 @@ mod unarmed_tests {
             intro_pose.model[1].translation[0]
         );
 
-        // Advancing past the 1.0 s duration settles cleanly onto normal unarmed_idle (42.0).
-        let after_intro = layer.arms_mut().advance_steps(25, 0.05).unwrap();
+        // Advancing past the 2.5 s duration settles cleanly onto normal unarmed_idle (42.0).
+        let after_intro = layer.arms_mut().advance_steps(55, 0.05).unwrap();
         assert_eq!(layer.action(), ArmsAction::Idle);
         assert!(
             (after_intro.model[1].translation[0] - 42.0).abs() < 1e-4,
@@ -2760,6 +2837,115 @@ mod unarmed_tests {
             "equipping weapon must cancel intro onto Pistol_Idle (12.0), got {}",
             armed_pose.model[1].translation[0]
         );
+    }
+
+    #[test]
+    fn active_intro_camera_delta_tracks_camera_bone_and_clears_on_cancel_or_finish() {
+        let id = [0.0f32, 0.0, 0.0, 1.0];
+        let rest_pos = [9.0f32, -2.0, -0.5];
+        let posed_pos = [12.5f32, 3.5, -24.5];
+        // +90 deg yaw about +Z (Hamilton quat [0, 0, sin(pi/4), cos(pi/4)] -> Rotator(0, 16384, 0)).
+        let yaw_90 = [0.0f32, 0.0, std::f32::consts::FRAC_1_SQRT_2, std::f32::consts::FRAC_1_SQRT_2];
+
+        let mesh = SkeletalMesh::new(
+            vec![
+                Bone::new("Camera", None, BoneTransform::new(id, rest_pos)),
+                Bone::new("R_Hand", Some(0), BoneTransform::new(id, [5.0, 0.0, 0.0])),
+            ],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let skeleton = Skeleton::new(&mesh).expect("skeleton");
+        let make_clip = |name: &str, frames: usize, cam_rot: [f32; 4], cam_pos: [f32; 3]| -> BoundClip {
+            let cam = vec![BoneTransform::new(cam_rot, cam_pos); frames];
+            let hand = vec![BoneTransform::new(id, [15.0, 0.0, 0.0]); frames];
+            BoundClip::new(name, 10.0, frames, vec![Some(cam), Some(hand)])
+        };
+        let mut by_family = DetMap::new();
+        by_family.insert(
+            WeaponFamily::Pistol,
+            NativeWeaponClips {
+                idle: Some(make_clip("Pistol_Idle", 4, id, rest_pos)),
+                ..NativeWeaponClips::default()
+            },
+        );
+        let native_clips = NativeHandsClips {
+            by_family,
+            unarmed_idle: Some(make_clip("1st_Person_Unarmed_Idle", 4, id, rest_pos)),
+            unarmed_sprint: Some(make_clip("1st_Person_Unarmed_Sprint", 4, id, rest_pos)),
+            ..NativeHandsClips::default()
+        };
+        // 30 frames at 10 fps = 3.0 s duration; final 1.0 s (t in 2.0..3.0) uses cooked BlendOutTime = 1.0 s.
+        let intro_clip = make_clip("ClaptrapIntro", 30, yaw_90, posed_pos);
+        let build_layer = |clip: BoundClip| -> ArmsLayer {
+            let arms = Arms::from_native_clips(
+                mesh.clone(),
+                skeleton.clone(),
+                TreeDef::empty("Syn.IntroCam"),
+                ClipLibrary::new(),
+                Vec::new(),
+                0,
+                native_clips.clone(),
+            )
+            .expect("native arms");
+            ArmsLayer::new(arms).with_unarmed_intro_clip(Some(clip))
+        };
+
+        let mut layer = build_layer(intro_clip.clone());
+        assert_eq!(layer.active_intro_camera_delta(), None, "armed idle must report no intro camera delta");
+        assert_eq!(layer.arms().active_intro_camera_delta(), None);
+
+        // Entering unarmed starts ClaptrapIntro with cooked 1.0 s BlendOutTime.
+        layer.set_unarmed(true);
+        assert!((layer.arms().native_blend_out - 1.0).abs() < 1e-12);
+        let _ = layer.arms_mut().advance_steps(10, 0.05).unwrap(); // t = 0.5 s (full weight)
+        let (dpos, drot) = layer
+            .active_intro_camera_delta()
+            .expect("intro camera delta during active playback");
+        assert_eq!(layer.arms().active_intro_camera_delta(), Some((dpos, drot)));
+        assert!((dpos[0] - (posed_pos[0] - rest_pos[0])).abs() < 1e-4, "dx={}", dpos[0]);
+        assert!((dpos[1] - (posed_pos[1] - rest_pos[1])).abs() < 1e-4, "dy={}", dpos[1]);
+        assert!((dpos[2] - (posed_pos[2] - rest_pos[2])).abs() < 1e-4, "dz={}", dpos[2]);
+        assert_eq!(drot.pitch, 0, "pitch={}", drot.pitch);
+        assert!((drot.yaw - 16384).abs() <= 1, "expected +90 deg yaw (16384), got {}", drot.yaw);
+        assert_eq!(drot.roll, 0, "roll={}", drot.roll);
+
+        // Halfway through the cooked 1.0 s blend-out (t = 2.5 s, rem = 0.5 s -> w = 0.5): half translation and +45 deg yaw.
+        let _ = layer.arms_mut().advance_steps(40, 0.05).unwrap(); // t = 2.5 s
+        let (bpos, brot) = layer
+            .active_intro_camera_delta()
+            .expect("intro camera delta during 1.0 s blend-out");
+        assert!((bpos[0] - 0.5 * (posed_pos[0] - rest_pos[0])).abs() < 1e-3, "blend dx={}", bpos[0]);
+        assert!((bpos[1] - 0.5 * (posed_pos[1] - rest_pos[1])).abs() < 1e-3, "blend dy={}", bpos[1]);
+        assert!((bpos[2] - 0.5 * (posed_pos[2] - rest_pos[2])).abs() < 1e-3, "blend dz={}", bpos[2]);
+        assert!((brot.yaw - 8192).abs() <= 2, "expected +45 deg yaw (8192) at mid-blend-out, got {}", brot.yaw);
+
+        // Completing the clip clears the intro camera delta to None.
+        let _ = layer.arms_mut().advance_steps(12, 0.05).unwrap(); // t = 3.1 s > 3.0 s
+        assert_eq!(layer.action(), ArmsAction::Idle);
+        assert_eq!(layer.active_intro_camera_delta(), None);
+
+        // Cancelling via sprint clears the delta immediately.
+        let mut sprint_cancel = build_layer(intro_clip.clone());
+        sprint_cancel.set_unarmed(true);
+        assert!(sprint_cancel.active_intro_camera_delta().is_some());
+        sprint_cancel.set_sprinting(true);
+        assert_eq!(sprint_cancel.active_intro_camera_delta(), None);
+
+        // Cancelling via equipping a weapon clears the delta immediately.
+        let mut equip_cancel = build_layer(intro_clip);
+        equip_cancel.set_unarmed(true);
+        assert!(equip_cancel.active_intro_camera_delta().is_some());
+        equip_cancel.set_unarmed(false);
+        assert_eq!(equip_cancel.active_intro_camera_delta(), None);
+
+        // Non-finite Camera bone tracks are strictly guarded and return None.
+        let nan_clip = make_clip("BadIntro", 30, id, [f32::NAN, 0.0, 0.0]);
+        let mut nan_layer = build_layer(nan_clip);
+        nan_layer.set_unarmed(true);
+        assert_eq!(nan_layer.active_intro_camera_delta(), None);
     }
 
     #[test]
