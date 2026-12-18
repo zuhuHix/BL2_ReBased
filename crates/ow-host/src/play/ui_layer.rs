@@ -219,12 +219,19 @@ pub fn bl2_hud_state_from_sim_snapshot(snapshot: &Snapshot) -> Bl2HudState {
         state.grenades = cur.min(max);
         state.grenades_max = max;
     }
-    // Forward early-campaign native HUD beats (lane STORY-C3, AI-assisted
+    // Forward early-campaign native HUD beats (lane STORY-C3 & L5-G5, AI-assisted
     // (Antigravity / Gemini 4 Neon); UNVERIFIED host stand-in).
     state.world_discovery = snapshot.world_discovery.clone();
     state.echo_caller = snapshot.echo_caller.clone();
     state.mission_fanfare = snapshot.mission_fanfare.clone();
     state.hud_bootup = snapshot.hud_bootup;
+    state.hud_booted = snapshot.hud_booted;
+    if let Some(ref sub) = snapshot.dialog_subtitle {
+        state.dialog_subtitle = Some((sub.speaker.clone(), sub.line.clone()));
+        if sub.remaining_sec.is_finite() && sub.remaining_sec > 0.0 {
+            state.dialog_subtitle_duration_sec = Some(sub.remaining_sec);
+        }
+    }
     state
 }
 
@@ -629,6 +636,8 @@ struct DiscreteHudKey {
     echo_caller: Option<EchoCallerHudState>,
     mission_fanfare: Option<MissionFanfareHudState>,
     hud_bootup: Option<HudBootupHudState>,
+    dialog_subtitle: Option<(String, String)>,
+    hud_booted: bool,
 }
 
 impl DiscreteHudKey {
@@ -737,6 +746,8 @@ impl DiscreteHudKey {
             echo_caller: state.echo_caller.clone(),
             mission_fanfare: state.mission_fanfare.clone(),
             hud_bootup: state.hud_bootup,
+            dialog_subtitle: state.dialog_subtitle.clone(),
+            hud_booted: state.hud_booted,
         }
     }
 }
@@ -908,6 +919,7 @@ fn hud_has_active_animation(
             || d.active_training_text().is_some()
             || d.active_cash_delta().is_some()
             || d.needs_minimap_fog_tick()
+            || d.has_active_subtitle_pagination()
     }) {
         return true;
     }
@@ -1529,11 +1541,13 @@ impl WindowedUiLayer {
     }
 
     /// Gameplay BL2 HUD 3D perspective warp used by [`WindowedUiLayer`]:
-    /// - Bottom-left (`p1.health` / `p1.shield` / `p1.character`, `+25 deg`, `y >= 572.0`): kept cleanly
-    ///   below both the wide subtitle band (`y = 466..566, x = 270..1010`) and `p1.init` (`BOOT SEQUENCE
-    ///   INITIATED` / `WEAPON DISPLAY MODULE`, `y ~= 445..545`) so neither shears.
-    /// - Bottom-right (`p1.bullets` / `p1.grenades`, `-25 deg`, `y >= 572.0`): kept cleanly below
-    ///   `p1.tools` / `p1.toolsSecondary` interaction prompts (`y ~= 420..515`), `p1.init`, and wide subtitles.
+    /// - Bottom-left (`p1.health` / `p1.shield` / `p1.character`, `+25 deg`, `y >= 618.0`): kept cleanly
+    ///   below both the expanded top-down subtitle band (`x = 230..1050, y = 532..615`) and `p1.init`
+    ///   (`BOOT SEQUENCE INITIATED` / `WEAPON DISPLAY MODULE`, `y ~= 445..508`) so neither shears,
+    ///   while `p1.health` (`y = 650`) and `p1.shield` (`y >= 618`) keep their full 3D warp.
+    /// - Bottom-right (`p1.bullets` / `p1.grenades`, `-25 deg`, `y >= 618.0`): kept cleanly below
+    ///   `p1.tools` / `p1.toolsSecondary` interaction prompts (`y ~= 420..515`), `p1.init`, and
+    ///   expanded 2-3 line subtitles, while `p1.bullets` (`y >= 640`) keeps its full 3D warp.
     /// - Top-right `minimapEcho` (`[1020.0, 0.0, 1280.0, 225.0]`, `-20 deg`).
     /// - Mid-right `MissionNotifications` (`[920.0, 225.0, 1280.0, 460.0]`, `-25 deg`).
     /// (**UNVERIFIED** against Scaleform's internal 3D matrices.)
@@ -1542,12 +1556,12 @@ impl WindowedUiLayer {
             HudWarpRegion {
                 angle_deg: 25.0,
                 origin_x_stage: 120.0,
-                stage_rect: [0.0, 572.0, 440.0, 720.0],
+                stage_rect: [0.0, 618.0, 440.0, 720.0],
             },
             HudWarpRegion {
                 angle_deg: -25.0,
                 origin_x_stage: 1160.0,
-                stage_rect: [860.0, 572.0, 1280.0, 720.0],
+                stage_rect: [860.0, 618.0, 1280.0, 720.0],
             },
             HudWarpRegion {
                 angle_deg: -20.0,
@@ -6906,8 +6920,10 @@ mod tests {
             let v = sy / 720.0;
             warp.regions().iter().any(|r| r.contains_src_uv(u, v))
         };
-        assert!(in_any_warp(160.0, 600.0), "bottom-left health/shield/action-skill must warp");
-        assert!(in_any_warp(1120.0, 600.0), "bottom-right ammo/grenades must warp");
+        assert!(in_any_warp(160.0, 650.0), "bottom-left health/shield/action-skill must warp");
+        assert!(in_any_warp(1120.0, 650.0), "bottom-right ammo/grenades must warp");
+        assert!(!in_any_warp(300.0, 600.0), "expanded subtitle left band must stay unturned above y0=618");
+        assert!(!in_any_warp(980.0, 600.0), "expanded subtitle right band must stay unturned above y0=618");
         assert!(in_any_warp(1150.0, 110.0), "top-right minimapEcho must warp");
         assert!(in_any_warp(1100.0, 340.0), "mid-right MissionNotifications must warp");
         assert!(!in_any_warp(640.0, 360.0), "center crosshair must stay unturned");
@@ -7165,17 +7181,18 @@ mod tests {
         assert!(warp.is_active());
         assert_eq!(warp.regions().len(), 4);
 
-        // Verify bottom-left and bottom-right y0 == 572.0 so both the wide subtitle band
-        // (x = 270..1010, y = 466..566) and p1.init (y ~= 445..545) never shear.
+        // Verify bottom-left and bottom-right y0 == 618.0 so both the expanded top-down subtitle
+        // band (x = 230..1050, y = 532..615) and p1.init (y ~= 445..508) never shear, while bottom
+        // HUD p1.health (y = 650), p1.shield (y >= 618), and p1.bullets (y >= 640) keep full warp.
         let bl = &warp.regions()[0].region;
         let br = &warp.regions()[1].region;
         let minimap = &warp.regions()[2].region;
         let missions = &warp.regions()[3].region;
 
         assert_eq!(bl.angle_deg, 25.0);
-        assert_eq!(bl.stage_rect, [0.0, 572.0, 440.0, 720.0]);
+        assert_eq!(bl.stage_rect, [0.0, 618.0, 440.0, 720.0]);
         assert_eq!(br.angle_deg, -25.0);
-        assert_eq!(br.stage_rect, [860.0, 572.0, 1280.0, 720.0]);
+        assert_eq!(br.stage_rect, [860.0, 618.0, 1280.0, 720.0]);
         assert_eq!(minimap.angle_deg, -20.0);
         assert_eq!(minimap.stage_rect, [1020.0, 0.0, 1280.0, 225.0]);
         assert_eq!(missions.angle_deg, -25.0);
@@ -7187,10 +7204,10 @@ mod tests {
             warp.regions().iter().any(|r| r.contains_src_uv(u, v))
         };
 
-        // Sweep across p1.init's vertical band y = 445..=545 on the left/center columns (x <= 910),
-        // the wide subtitle band (x = 270..=1010, y = 466..=566), and the full 1280 width on
-        // y = 465..=566: zero warp overlap anywhere.
-        for y in (445..=545).step_by(10) {
+        // Sweep across p1.init's vertical band y = 445..=508 on the left/center columns (x <= 910),
+        // the expanded top-down subtitle band (x = 230..=1050, y = 532..=615), and the full 1280
+        // width on y = 465..=615: zero warp overlap anywhere.
+        for y in (445..=508).step_by(10) {
             for x in [40.0, 160.0, 320.0, 440.0, 640.0, 880.0] {
                 assert!(
                     !in_any_warp(x, f64::from(y)),
@@ -7198,15 +7215,15 @@ mod tests {
                 );
             }
         }
-        for y in [466.0, 500.0, 537.0, 561.0, 566.0] {
-            for x in [270.0, 350.0, 440.0, 640.0, 860.0, 1010.0] {
+        for y in [532.0, 558.0, 586.0, 615.0] {
+            for x in [230.0, 350.0, 440.0, 640.0, 860.0, 1050.0] {
                 assert!(
                     !in_any_warp(x, y),
-                    "wide subtitle point ({x}, {y}) must never overlap any Hud3dWarp region"
+                    "expanded subtitle point ({x}, {y}) must never overlap any Hud3dWarp region"
                 );
             }
         }
-        for y in (465..=566).step_by(15) {
+        for y in (465..=615).step_by(15) {
             for x in [120.0, 640.0, 1000.0, 1240.0] {
                 assert!(
                     !in_any_warp(x, f64::from(y)),
@@ -7214,6 +7231,10 @@ mod tests {
                 );
             }
         }
+        // Bottom HUD bars keep their full 3D warp (p1.shield y>=618, p1.health y=650, p1.bullets y>=640).
+        assert!(in_any_warp(140.0, 622.0), "p1.shield must stay inside bottom-left warp");
+        assert!(in_any_warp(140.0, 665.0), "p1.health must stay inside bottom-left warp");
+        assert!(in_any_warp(1120.0, 655.0), "p1.bullets must stay inside bottom-right warp");
     }
 
     #[test]
@@ -7336,5 +7357,78 @@ mod tests {
         assert!(!layer.is_boss_intro_active());
         assert!(layer.effective_hud_warp().is_active());
         assert_eq!(layer.effective_hud_warp().regions().len(), 4);
+    }
+
+    #[test]
+    fn subtitle_pagination_and_boot_state_drive_hud_key_and_active_cadence() {
+        // 1. `bl2_hud_state_from_sim_snapshot` forwards `dialog_subtitle`, duration hint, and `hud_booted`.
+        let mut snap = Snapshot::default();
+        snap.hud_booted = false;
+        snap.dialog_subtitle = Some(crate::overlay::DialogSubtitleView::new(
+            "SynthGuide",
+            "Synthetic opening radio transmission across the frozen valley.",
+            5.5,
+        ));
+        let folded = bl2_hud_state_from_sim_snapshot(&snap);
+        assert!(!folded.hud_booted);
+        assert_eq!(
+            folded.dialog_subtitle,
+            Some((
+                "SynthGuide".to_string(),
+                "Synthetic opening radio transmission across the frozen valley.".to_string()
+            ))
+        );
+        assert_eq!(folded.dialog_subtitle_duration_sec, Some(5.5));
+
+        // 2. `DiscreteHudKey` detects subtitle and `hud_booted` transitions immediately.
+        let mut s_a = sample_state();
+        let k_empty = DiscreteHudKey::from_state(&s_a, None);
+        s_a.dialog_subtitle = Some(("SynthGuide".to_string(), "Synthetic line alpha.".to_string()));
+        let k_sub_a = DiscreteHudKey::from_state(&s_a, None);
+        assert_ne!(k_empty, k_sub_a, "showing a subtitle must invalidate DiscreteHudKey");
+        s_a.dialog_subtitle = Some(("SynthGuide".to_string(), "Synthetic line beta.".to_string()));
+        let k_sub_b = DiscreteHudKey::from_state(&s_a, None);
+        assert_ne!(k_sub_a, k_sub_b, "changing subtitle text must invalidate DiscreteHudKey");
+        s_a.hud_booted = false;
+        let k_pre_echo = DiscreteHudKey::from_state(&s_a, None);
+        assert_ne!(k_sub_b, k_pre_echo, "hud_booted change must invalidate DiscreteHudKey");
+
+        // 3. `hud_has_active_animation` stays active while `Bl2HudDriver` has pending subtitle pages
+        //    and returns to idle once on the final page.
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new(
+                "UI_HUD/HUD.swf",
+                build_synthetic_hud_swf_for_warp(),
+            ))
+            .unwrap();
+        let mut driver = Bl2HudDriver::new(handle);
+        driver.set_apply_3d_turn(false);
+        let mut state = sample_state();
+        assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+
+        // Short 1-page subtitle: no active pagination needed.
+        state.dialog_subtitle = Some(("SynthGuide".to_string(), "Short synthetic sentence.".to_string()));
+        assert!(driver.tick(&mut player, &state, 1.0 / 30.0).unwrap());
+        assert!(!driver.has_active_subtitle_pagination());
+
+        // Long 260-char caption: active pagination keeps `hud_has_active_animation == true` until final page.
+        let long_caption = "Synthetic scout log alpha reports calm winds across the northern glacier shelf today. \
+            Relay tower two has restored short-range telemetry along the frozen ridge line for travelers. \
+            Proceed carefully past the supply locker before daylight fades over the valley.";
+        state.dialog_subtitle = Some(("SynthGuide".to_string(), long_caption.to_string()));
+        state.dialog_subtitle_duration_sec = Some(4.0);
+        assert!(driver.tick(&mut player, &state, 0.0).unwrap());
+        assert!(driver.has_active_subtitle_pagination());
+        assert!(
+            hud_has_active_animation(Some(&state), Some(&state), None, None, Some(&driver), false, 0.0),
+            "pending subtitle pagination pages must keep HUD at active animation cadence"
+        );
+
+        // Advance past full duration to final page -> pagination settles and returns to idle.
+        for _ in 0..20 {
+            assert!(driver.tick(&mut player, &state, 0.25).unwrap());
+        }
+        assert!(!driver.has_active_subtitle_pagination());
     }
 }
