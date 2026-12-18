@@ -21,9 +21,7 @@ use ow_core::num::{exp_f64, pow_f32};
 
 use crate::frame::Mat4;
 pub use crate::ink::DEFAULT_WORLD_INK_STRENGTH;
-use crate::ink::{
-    BL2_FOREGROUND_INK_HELPERS_WGSL, BL2_INK_HELPERS_WGSL, InkParams, WILLOW_FOREGROUND_INK_NEAR_UU,
-};
+use crate::ink::{BL2_FOREGROUND_INK_HELPERS_WGSL, BL2_INK_HELPERS_WGSL, InkParams};
 use crate::lighting::PostProcessSettings;
 use crate::render::{CLEAR, DEPTH_FORMAT, capture_order};
 
@@ -4845,7 +4843,7 @@ mod l8_viewmodel_ink_vignette_fog_tests {
             !wgsl.contains("z_fog_ink * 5.5"),
             "legacy 5.5x fog-ink erase multiplier must be completely removed"
         );
-        assert!(WILLOW_FOREGROUND_INK_NEAR_UU > 0.0);
+        assert!(crate::ink::WILLOW_FOREGROUND_INK_NEAR_UU > 0.0);
 
         // Fog-ink attenuation at mid-range Knuckle Dragger distance (z = 1350 uu) stays >= 0.55.
         assert_eq!(eval_fog_ink_attenuation(500.0, 0.0005), 1.0);
