@@ -44,7 +44,7 @@ use ow_package::schema::SchemaTyper;
 
 use crate::anim::arms::{
     Arms, ArmsAction, ArmsLayer, CAMERA_BONE, NativeFireClip, NativeHandsClips, NativeWeaponClips,
-    foreground_fov_for_stance,
+    WeaponSocketTransform, foreground_fov_for_stance,
 };
 use crate::anim::gpu::{
     DEFAULT_SKINNED_INK_STRENGTH, DEFAULT_SKINNED_RIM_STRENGTH, DEFAULT_SKINNED_SPECULAR_INTENSITY,
@@ -2009,17 +2009,16 @@ fn load_glacial_unarmed_intro_clip(
     bind_first_named(&set, mesh, &[GLACIAL_UNARMED_INTRO_CLIP])
 }
 
-/// Extracts the cooked `"Weapon"` socket relative translation from `Hands_Siren`'s decoded sockets
-/// (`Char_Siren.Hands_Siren.SkeletalMeshSocket_0` on `R_Weapon_Bone`), falling back to `[0.0; 3]` when absent or
-/// non-finite (**UNVERIFIED**).
-fn hands_weapon_socket_offset(native: &NativeSkeletalMesh) -> [f32; 3] {
+/// Extracts the full cooked `"Weapon"` `SkeletalMeshSocket` transform (`bone_name`, `relative_location`,
+/// `relative_rotation`, and `relative_scale`) from `Hands_Siren`'s decoded sockets
+/// (`Char_Siren.Hands_Siren.SkeletalMeshSocket_0` on `R_Weapon_Bone`), returning `None` when absent or invalid
+/// (**UNVERIFIED**).
+fn hands_weapon_socket(native: &NativeSkeletalMesh) -> Option<WeaponSocketTransform> {
     native
         .sockets
         .iter()
         .find(|s| s.socket_name.eq_ignore_ascii_case("Weapon"))
-        .map(|s| s.relative_location)
-        .filter(|loc| loc.iter().all(|c| c.is_finite()))
-        .unwrap_or([0.0; 3])
+        .and_then(WeaponSocketTransform::from_skeletal_socket)
 }
 
 /// Decodes Maya's native first-person arms (`Char_Siren.Hands_Siren`) directly from `GD_Siren_Streaming_SF.upk`
@@ -2079,7 +2078,7 @@ pub fn load_native_maya_arms(
         .filter(|m| m.base.normal.is_some() || m.gpu_normal.is_some())
         .count();
 
-    let weapon_socket_offset = hands_weapon_socket_offset(&native);
+    let weapon_socket = hands_weapon_socket(&native);
     let unarmed_intro = load_glacial_unarmed_intro_clip(cooked, defs, scene, &native.mesh);
     if let Some(intro) = unarmed_intro.as_ref() {
         println!(
@@ -2141,7 +2140,7 @@ pub fn load_native_maya_arms(
 
     let layer = ArmsLayer::new(arms)
         .with_material_specs(material_specs)
-        .with_weapon_socket_offset(weapon_socket_offset)
+        .with_weapon_socket(if procedural_pose { None } else { weapon_socket })
         .with_unarmed_intro_clip(unarmed_intro);
     Ok((layer, report))
 }
@@ -3140,8 +3139,14 @@ pub fn weapon_bone_local_alignment(family: WeaponFamily) -> Affine {
         .unwrap_or(Affine::IDENTITY)
 }
 
-/// Local weapon-to-bone alignment for natively animated `R_Weapon_Bone` poses decoded from `GD_Siren_Streaming_SF.upk`,
-/// where `R_Weapon_Bone` is already positioned at BL2's exact weapon grip origin (**UNVERIFIED**).
+/// Pure axis-alignment helper converting Borderlands 2's weapon-mesh axes (`-Y` barrel forward, `+X` right,
+/// `+Z` up) onto `+X` forward (`+90°` yaw, matching `Hands_Siren.SkeletalMeshSocket_0` `"Weapon"`'s cooked
+/// `RelativeRotation`), used by standalone callers such as `inventory_thumbs` and socketless fallbacks
+/// (**UNVERIFIED**).
+///
+/// First-person rendering via [`ArmsLayer::weapon_attachment`] already composes the full cooked `"Weapon"`
+/// [`WeaponSocketTransform`] (`bone_name`, `relative_location`, `relative_rotation`, `relative_scale`), so
+/// [`LoadoutVisuals::compute_weapon_world_aligned`] does **not** reapply this yaw when `native_arms == true`.
 pub fn native_weapon_bone_alignment() -> Affine {
     Placement::new([0.0, 0.0, 0.0], Rotator::new(0, 16384, 0), 1.0, [1.0, 1.0, 1.0])
         .affine()
@@ -3383,9 +3388,13 @@ impl LoadoutVisuals {
         self.compute_weapon_world_aligned(view, arms_weapon_bone, false, feel_offset)
     }
 
-    /// Computes the active weapon's world [`Affine`], selecting [`native_weapon_bone_alignment`] when Maya's arms are
-    /// driven by native `.upk` `AnimSequence` clips (`native_arms = true`) or [`weapon_bone_local_alignment`] for
-    /// procedural IK fallback (`native_arms = false`).
+    /// Computes the active weapon's world [`Affine`]. When `arms_weapon_bone` is supplied:
+    /// - For natively animated arms (`native_arms = true`), `arms_weapon_bone` comes from
+    ///   [`ArmsLayer::weapon_attachment`] and already carries the full cooked `"Weapon"` [`WeaponSocketTransform`]
+    ///   (`bone_name`, `relative_location`, `relative_rotation`, `relative_scale`), so no extra hardcoded `+90°` yaw
+    ///   is applied (preventing double-rotation while honoring any cooked socket rotation and scale).
+    /// - For procedural IK fallback (`native_arms = false`), [`weapon_bone_local_alignment`] aligns the weapon onto
+    ///   the synthetic `+X`-forward weapon bone.
     pub fn compute_weapon_world_aligned(
         &self,
         view: &ViewPose,
@@ -3396,7 +3405,7 @@ impl LoadoutVisuals {
         let family = self.active_family();
         if let Some(bone_world) = arms_weapon_bone {
             let align = if native_arms {
-                native_weapon_bone_alignment()
+                Affine::IDENTITY
             } else {
                 weapon_bone_local_alignment(family)
             };
@@ -4478,27 +4487,208 @@ mod w2_tests {
     }
 
     #[test]
-    fn hands_weapon_socket_offset_and_glacial_scene_detection_work_on_synthetic_data() {
+    fn hands_weapon_socket_and_glacial_scene_detection_work_on_synthetic_data() {
         let mut native = synthetic_nongestalt_native_mesh();
-        assert_eq!(hands_weapon_socket_offset(&native), [0.0, 0.0, 0.0]);
+        assert!(hands_weapon_socket(&native).is_none());
 
         native.sockets.push(SkeletalSocket::new(
             "Weapon",
             "R_Weapon_Bone",
             [-0.25, -0.30, -0.60],
-            Rotator::new(0, 16384, 0),
-            [1.0, 1.0, 1.0],
+            Rotator::new(1024, 16384, -512),
+            [0.95, 1.05, 1.0],
         ));
-        assert_eq!(hands_weapon_socket_offset(&native), [-0.25, -0.30, -0.60]);
+        let sock = hands_weapon_socket(&native).expect("decoded Weapon socket");
+        assert_eq!(sock.bone_name, "R_Weapon_Bone");
+        assert_eq!(sock.relative_location, [-0.25, -0.30, -0.60]);
+        assert_eq!(sock.relative_rotation, Rotator::new(1024, 16384, -512));
+        assert_eq!(sock.relative_scale, [0.95, 1.05, 1.0]);
 
-        // Non-finite socket coordinates fall back safely to zero.
+        // Non-finite socket coordinates or zero scale fall back safely to None.
         native.sockets.last_mut().unwrap().relative_location = [f32::NAN, 0.0, 0.0];
-        assert_eq!(hands_weapon_socket_offset(&native), [0.0, 0.0, 0.0]);
+        assert!(hands_weapon_socket(&native).is_none());
+        native.sockets.last_mut().unwrap().relative_location = [-0.25, -0.30, -0.60];
+        native.sockets.last_mut().unwrap().relative_scale = [1.0, 0.0, 1.0];
+        assert!(hands_weapon_socket(&native).is_none());
 
         let glacial = Scene::empty("Glacial_P", SceneAssets::new(std::path::PathBuf::from(".")));
         let sanctuary = Scene::empty("Sanctuary_P", SceneAssets::new(std::path::PathBuf::from(".")));
         assert!(is_glacial_scene(&glacial));
         assert!(!is_glacial_scene(&sanctuary));
+    }
+
+    #[test]
+    fn native_weapon_socket_alignment_avoids_double_rotation_and_preserves_rotation_and_scale() {
+        let assembled = native_skeletal_weapon_to_assembled(&synthetic_nongestalt_native_mesh())
+            .expect("synthetic weapon assembled");
+        let slot = WeaponVisualSlot::from_assembled("Synthetic Pistol", WeaponFamily::Pistol, assembled, Vec::new())
+            .expect("slot");
+        let vis = LoadoutVisuals::new(vec![Some(slot)]);
+        let view = ViewPose {
+            eye: [0.0; 3],
+            rotation: Rotator::default(),
+            fly: false,
+        };
+
+        // 1. Standard +90 deg yaw socket on R_Weapon_Bone: native_arms=true must NOT double-rotate.
+        let bone_world = Placement::new([80.0, 12.0, -14.0], Rotator::default(), 1.0, [1.0; 3])
+            .affine()
+            .unwrap();
+        let std_sock = WeaponSocketTransform::new(
+            "R_Weapon_Bone",
+            [-0.5, -0.25, -0.75],
+            Rotator::new(0, 16384, 0),
+            [1.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let sock_world = std_sock.affine().unwrap().then(&bone_world);
+        let world = vis
+            .compute_weapon_world_aligned(&view, Some(&sock_world), true, ([0.0; 3], [0.0; 3]))
+            .expect("weapon world");
+        assert!(
+            crate::anim::math::max_difference(&world, &sock_world) < 1e-6,
+            "native_arms=true must preserve full socket world without extra yaw: got {world:?}, expected {sock_world:?}"
+        );
+        // Weapon local -Y barrel direction maps to world +X forward (not rotated 180 deg).
+        let fwd = world.direction([0.0, -1.0, 0.0]);
+        assert!(
+            (fwd[0] - 1.0).abs() < 1e-6 && fwd[1].abs() < 1e-6 && fwd[2].abs() < 1e-6,
+            "weapon barrel -Y must point along +X forward, got {fwd:?}"
+        );
+
+        // 2. Non-identity pitch/roll and non-uniform scale on the cooked socket survive unchanged.
+        let custom_sock = WeaponSocketTransform::new(
+            "R_Weapon_Bone",
+            [1.5, -2.0, 0.5],
+            Rotator::new(4096, 16384, -2048),
+            [0.85, 1.15, 0.95],
+        )
+        .unwrap();
+        let custom_world = custom_sock.affine().unwrap().then(&bone_world);
+        let placed = vis
+            .compute_weapon_world_aligned(&view, Some(&custom_world), true, ([0.0; 3], [0.0; 3]))
+            .expect("custom weapon world");
+        assert!(crate::anim::math::max_difference(&placed, &custom_world) < 1e-6);
+        let row_len = |r: [f64; 3]| sqrt_f64(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
+        assert!((row_len(placed.rows[0]) - 0.85).abs() < 1e-5);
+        assert!((row_len(placed.rows[1]) - 1.15).abs() < 1e-5);
+        assert!((row_len(placed.rows[2]) - 0.95).abs() < 1e-5);
+    }
+
+    #[test]
+    fn assembled_pistol_fragments_preserve_shared_bind_frame_and_sockets() {
+        use ow_assets::gestalt_mesh::{DecodedGestaltDef, GestaltPartInfo, GestaltSocketMapping, filter_gestalt_mesh};
+        use ow_assets::skeletal::{Bone, BoneTransform, Influence, SkeletalMesh, SkinSection, SkinVertex};
+        use ow_assets::skeletal_lods::{NativeSkeletalMesh, SkeletalSocket};
+
+        // Synthetic 3-fragment Gestalt pistol (Body + Grip + Barrel) in BL2 weapon axes (-Y forward, +X right, +Z up).
+        let id = [0.0, 0.0, 0.0, 1.0];
+        let bones = vec![
+            Bone::new("Root", None, BoneTransform::new(id, [0.0; 3])),
+            Bone::new("WeaponOffset", Some(0), BoneTransform::new(id, [0.0; 3])),
+            Bone::new("Slide", Some(1), BoneTransform::new(id, [0.0, 8.0, 8.0])),
+            Bone::new("Clip", Some(1), BoneTransform::new(id, [0.0, 6.0, -4.0])),
+            Bone::new("Barrel", Some(1), BoneTransform::new(id, [0.0, -12.0, 6.0])),
+        ];
+        let v = |i: usize, pos: [f32; 3], bone: usize| {
+            SkinVertex::new(pos, [0.0, 0.0], i, vec![Influence::new(bone, 1.0)])
+        };
+        // 3 fragments (1 triangle each) + 1 unselected decoy fragment.
+        let vertices = vec![
+            // Body (Y in [-6..+12], Z in [2..10])
+            v(0, [-2.0, 12.0, 2.0], 2),
+            v(1, [2.0, 12.0, 10.0], 2),
+            v(2, [0.0, -6.0, 6.0], 1),
+            // Grip (Y in [-16..+14], Z in [-12..+2])
+            v(3, [-2.0, 14.0, -12.0], 3),
+            v(4, [2.0, 14.0, 2.0], 3),
+            v(5, [0.0, -16.0, -4.0], 1),
+            // Barrel (Y in [-24..-6], Z in [2..9])
+            v(6, [-2.0, -6.0, 2.0], 4),
+            v(7, [2.0, -6.0, 9.0], 4),
+            v(8, [0.0, -24.0, 6.0], 4),
+            // Decoy scope (not requested)
+            v(9, [0.0, 0.0, 25.0], 1),
+            v(10, [1.0, 0.0, 25.0], 1),
+            v(11, [0.0, -1.0, 25.0], 1),
+        ];
+        let indices: Vec<u32> = (0..12).collect();
+        let base_mesh = SkeletalMesh::new(
+            bones,
+            vertices,
+            indices,
+            vec![SkinSection::new(0, 0, 4)],
+            vec!["Synth.Mat_Common".to_string()],
+        );
+        let base = NativeSkeletalMesh::new(
+            base_mesh,
+            vec![[0.0, 0.0, 1.0]; 12],
+            vec!["Synth.Mat_Common".to_string()],
+            vec![
+                SkeletalSocket::new("Barrel_Muzzle", "Barrel", [0.0, -14.0, 1.0], Rotator::default(), [1.0; 3]),
+                SkeletalSocket::new("Body_RearSight", "Root", [0.0, 10.0, 11.0], Rotator::new(0, -16384, 0), [1.0; 3]),
+                SkeletalSocket::new("Barrel_FrontSight", "Root", [0.0, -20.0, 11.0], Rotator::new(0, -16384, 0), [1.0; 3]),
+            ],
+            [0.0, -4.0, 0.0],
+            [2.0, 20.0, 14.0],
+        );
+        let def = DecodedGestaltDef::new(
+            1,
+            Some("Synth.GestaltPistol".to_string()),
+            vec![
+                GestaltPartInfo::new("Body_Synth", 0, 0, 1),
+                GestaltPartInfo::new("Grip_Synth", 0, 3, 1),
+                GestaltPartInfo::new("Barrel_Synth", 0, 6, 1),
+                GestaltPartInfo::new("Scope_Unused", 0, 9, 1),
+            ],
+            Vec::new(),
+            vec![
+                GestaltSocketMapping::new("Barrel_Synth", "Muzzle", "Barrel_Muzzle"),
+                GestaltSocketMapping::new("Body_Synth", "RearSight", "Body_RearSight"),
+                GestaltSocketMapping::new("Barrel_Synth", "FrontSight", "Barrel_FrontSight"),
+            ],
+        );
+
+        let assembled = filter_gestalt_mesh(&base, &def, &["Body_Synth", "Grip_Synth", "Barrel_Synth"])
+            .expect("assemble 3-fragment synthetic pistol");
+        assert_eq!(assembled.triangle_count, 3);
+        assert_eq!(assembled.vertex_count, 9);
+        assert!(assembled.missing_fragments.is_empty());
+        assert_eq!(assembled.kept_fragments, vec!["Body_Synth", "Grip_Synth", "Barrel_Synth"]);
+        // Decoy scope at Z=25 must be excluded.
+        assert!(assembled.mesh.vertices.iter().all(|v| v.position[2] < 15.0));
+
+        // Composing through a cooked +90 deg yaw WeaponSocketTransform places Muzzle ahead of RearSight along +X.
+        let slot = WeaponVisualSlot::from_assembled("Synth Starter", WeaponFamily::Pistol, assembled, Vec::new())
+            .expect("slot");
+        let vis = LoadoutVisuals::new(vec![Some(slot)]);
+        let view = ViewPose {
+            eye: [0.0; 3],
+            rotation: Rotator::default(),
+            fly: false,
+        };
+        let bone_world = Placement::new([70.0, 10.0, -12.0], Rotator::default(), 1.0, [1.0; 3])
+            .affine()
+            .unwrap();
+        let sock = WeaponSocketTransform::new(
+            "R_Weapon_Bone",
+            [-0.25, -0.30, -0.60],
+            Rotator::new(0, 16384, 0),
+            [1.0; 3],
+        )
+        .unwrap();
+        let sock_world = sock.affine().unwrap().then(&bone_world);
+        let world = vis
+            .compute_weapon_world_aligned(&view, Some(&sock_world), true, ([0.0; 3], [0.0; 3]))
+            .expect("weapon world");
+        assert!((world.determinant() - 1.0).abs() < 1e-6, "proper unmirrored weapon frame");
+        let muzzle = vis.active_slot().unwrap().muzzle_world_position(&world).expect("muzzle");
+        // Barrel bone at local Y=-12 + Muzzle relative Y=-14 -> local Y=-26 -> +26 uu ahead along +X!
+        assert!(
+            f64::from(muzzle[0]) > world.translation[0] + 25.0,
+            "muzzle must project ahead of weapon origin along +X: muzzle={muzzle:?}, origin={:?}",
+            world.translation
+        );
     }
 
     #[test]
@@ -4528,6 +4718,12 @@ mod w2_tests {
             arms_layer.has_unarmed_intro_clip(),
             "Glacial_P must bind Anim_Glacial.Anim_UnarmedHands.ClaptrapIntro"
         );
+        let full_sock = arms_layer
+            .weapon_socket()
+            .expect("Hands_Siren must bind full cooked Weapon socket");
+        assert_eq!(full_sock.bone_name, "R_Weapon_Bone");
+        assert_eq!(full_sock.relative_rotation, Rotator::new(0, 16384, 0));
+        assert_eq!(full_sock.relative_scale, [1.0, 1.0, 1.0]);
         let sock = arms_layer.arms().weapon_socket_offset();
         assert!(
             (sock[2] - (-0.63329196)).abs() < 1e-4,
@@ -4573,17 +4769,28 @@ mod w2_tests {
         };
         let pose = arms_layer.arms_mut().advance_steps(30, 1.0 / 60.0).expect("pistol idle");
         let placement = arms_layer.arms().placement(&pose, &view).expect("placement");
-        let bone = crate::anim::gpu::bone_world_affine(
+        let full_sock = arms_layer.weapon_socket().cloned().expect("weapon_socket");
+        let sock_world = socket_world_affine(
             &arms_layer.arms().skeleton,
             &pose,
             &placement,
-            "R_Weapon_Bone",
+            &full_sock.bone_name,
+            &full_sock.placement(),
         )
-        .expect("R_Weapon_Bone");
+        .expect("Weapon socket world");
         let world = vis
-            .compute_weapon_world_aligned(&view, Some(&bone), true, ([0.0; 3], [0.0; 3]))
+            .compute_weapon_world_aligned(&view, Some(&sock_world), true, ([0.0; 3], [0.0; 3]))
             .expect("weapon world");
         assert!(world.is_finite());
-        assert!(vis.active_slot().unwrap().muzzle_world_position(&world).is_some());
+        let muzzle = vis
+            .active_slot()
+            .unwrap()
+            .muzzle_world_position(&world)
+            .expect("muzzle world position");
+        assert!(
+            f64::from(muzzle[0]) > world.translation[0] + 20.0,
+            "muzzle must project ahead of weapon origin along +X: muzzle={muzzle:?}, origin={:?}",
+            world.translation
+        );
     }
 }

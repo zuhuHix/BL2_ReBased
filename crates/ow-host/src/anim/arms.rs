@@ -41,13 +41,14 @@ use std::time::Duration;
 
 use ow_assets::animation::BoundClip;
 use ow_assets::skeletal::{SkeletalMesh, read_psk_file};
+use ow_assets::skeletal_lods::SkeletalSocket;
 use ow_core::units::Rotator;
 use ow_core::{DetMap, NotYet};
 use ow_defs::DefStore;
 use ow_object::heap::ObjectSpace;
 
 use super::gpu::{
-    SkinnedMaterialInput, SkinnedMaterialSpec, SkinnedMesh, bind_normals, bone_world_affine,
+    SkinnedMaterialInput, SkinnedMaterialSpec, SkinnedMesh, bind_normals, socket_world_affine,
 };
 use super::math::{mul as quat_mul, nlerp, normalize as quat_norm, rigid_inverse};
 use super::pose::{Local, Pose, Skeleton, Wrap};
@@ -178,6 +179,70 @@ pub fn arms_origin_offset(
         view_off[1] + CAMERA_BONE_OFFSET_UU[1],
         view_off[2] + CAMERA_BONE_OFFSET_UU[2],
     ]
+}
+
+/// Full cooked `SkeletalMeshSocket` transform (bone name, relative translation, relative rotation, and relative
+/// scale) used to attach a first-person weapon mesh to Maya's arms skeleton
+/// (`Char_Siren.Hands_Siren.SkeletalMeshSocket_0` `"Weapon"` on `R_Weapon_Bone`; **UNVERIFIED** in the running game).
+#[derive(Debug, Clone, PartialEq)]
+pub struct WeaponSocketTransform {
+    pub bone_name: String,
+    pub relative_location: [f32; 3],
+    pub relative_rotation: Rotator,
+    pub relative_scale: [f32; 3],
+}
+
+impl WeaponSocketTransform {
+    /// Constructs a validated [`WeaponSocketTransform`], returning `None` if `bone_name` is empty,
+    /// `relative_location` has any non-finite coordinate, or `relative_scale` has any non-finite or zero axis.
+    pub fn new(
+        bone_name: impl Into<String>,
+        relative_location: [f32; 3],
+        relative_rotation: Rotator,
+        relative_scale: [f32; 3],
+    ) -> Option<Self> {
+        let bone_name = bone_name.into();
+        let trimmed = bone_name.trim();
+        if trimmed.is_empty()
+            || !relative_location.iter().all(|c| c.is_finite())
+            || !relative_scale.iter().all(|c| c.is_finite() && *c != 0.0)
+        {
+            return None;
+        }
+        let socket = Self {
+            bone_name: trimmed.to_string(),
+            relative_location,
+            relative_rotation,
+            relative_scale,
+        };
+        socket.affine()?;
+        Some(socket)
+    }
+
+    /// Converts a decoded `ow_assets::skeletal_lods::SkeletalSocket` into a validated [`WeaponSocketTransform`].
+    pub fn from_skeletal_socket(socket: &SkeletalSocket) -> Option<Self> {
+        Self::new(
+            socket.bone_name.as_str(),
+            socket.relative_location,
+            socket.relative_rotation,
+            socket.relative_scale,
+        )
+    }
+
+    /// UE3 local socket [`Placement`] (`Scale -> Rotation -> Translation` in parent bone space).
+    pub fn placement(&self) -> Placement {
+        Placement::new(
+            self.relative_location,
+            self.relative_rotation,
+            1.0,
+            self.relative_scale,
+        )
+    }
+
+    /// Local bone-space [`Affine`] of this socket, or `None` if non-finite.
+    pub fn affine(&self) -> Option<Affine> {
+        self.placement().affine()
+    }
 }
 
 /// First-person arms action state (**UNVERIFIED** host mapping: which AnimTree slot and blend times the game uses
@@ -653,9 +718,9 @@ pub struct Arms {
     unarmed_intro: Option<BoundClip>,
     /// Ensures the one-shot unarmed wake-up intro plays automatically only on initial unarmed entry.
     unarmed_intro_played: bool,
-    /// Cooked `SkeletalMeshSocket` `"Weapon"` relative translation `[x, y, z]` uu on `R_Weapon_Bone`
-    /// (`Char_Siren.Hands_Siren.SkeletalMeshSocket_0`; defaults to `[0.0; 3]` for synthetic tests, **UNVERIFIED**).
-    weapon_socket_offset: [f32; 3],
+    /// Full cooked `SkeletalMeshSocket` `"Weapon"` transform (bone name, relative translation, relative rotation, and
+    /// relative scale; `Char_Siren.Hands_Siren.SkeletalMeshSocket_0` on `R_Weapon_Bone`, **UNVERIFIED**).
+    weapon_socket: Option<WeaponSocketTransform>,
 }
 
 /// Loads the arms from UModel exports under `roots` and the hands tree and AnimSet tags from `defs` (the store the
@@ -728,7 +793,7 @@ impl Arms {
             sprinting: false,
             unarmed_intro: None,
             unarmed_intro_played: false,
-            weapon_socket_offset: [0.0; 3],
+            weapon_socket: None,
         };
         // Check the tree evaluates at once, so a broken set-up fails at load and not on the first frame.
         arms.advance(0.0)?;
@@ -786,7 +851,7 @@ impl Arms {
             sprinting: false,
             unarmed_intro: None,
             unarmed_intro_played: false,
-            weapon_socket_offset: [0.0; 3],
+            weapon_socket: None,
         };
         arms.advance(0.0)?;
         Ok(arms)
@@ -843,23 +908,59 @@ impl Arms {
             sprinting: false,
             unarmed_intro: None,
             unarmed_intro_played: false,
-            weapon_socket_offset: [0.0; 3],
+            weapon_socket: None,
         };
         arms.advance(0.0)?;
         Ok(arms)
     }
 
+    /// Sets the full cooked `SkeletalMeshSocket` `"Weapon"` transform (bone name, relative translation, relative
+    /// rotation, and relative scale; **UNVERIFIED**). Invalid `Some(...)` transforms (empty bone name, non-finite
+    /// coordinates, or zero/non-finite scale) are ignored safely; `None` clears the explicit socket.
+    pub fn set_weapon_socket(&mut self, socket: Option<WeaponSocketTransform>) {
+        match socket {
+            None => self.weapon_socket = None,
+            Some(s) => {
+                if let Some(valid) = WeaponSocketTransform::new(
+                    s.bone_name,
+                    s.relative_location,
+                    s.relative_rotation,
+                    s.relative_scale,
+                ) {
+                    self.weapon_socket = Some(valid);
+                }
+            }
+        }
+    }
+
+    /// Full cooked `"Weapon"` socket transform when configured.
+    pub fn weapon_socket(&self) -> Option<&WeaponSocketTransform> {
+        self.weapon_socket.as_ref()
+    }
+
     /// Sets the cooked `SkeletalMeshSocket` `"Weapon"` relative translation `[x, y, z]` uu on `R_Weapon_Bone`
-    /// (non-finite inputs are ignored safely; **UNVERIFIED**).
+    /// (preserving any configured socket bone/rotation/scale; non-finite inputs are ignored safely; **UNVERIFIED**).
     pub fn set_weapon_socket_offset(&mut self, offset: [f32; 3]) {
-        if offset.iter().all(|c| c.is_finite()) {
-            self.weapon_socket_offset = offset;
+        if !offset.iter().all(|c| c.is_finite()) {
+            return;
+        }
+        if let Some(sock) = self.weapon_socket.as_mut() {
+            sock.relative_location = offset;
+        } else {
+            let rot = if self.has_native_clips() {
+                Rotator::new(0, 16384, 0)
+            } else {
+                Rotator::default()
+            };
+            self.weapon_socket = WeaponSocketTransform::new(WEAPON_ATTACH_BONES[0], offset, rot, [1.0; 3]);
         }
     }
 
     /// Cooked `Weapon` socket relative translation `[x, y, z]` uu on `R_Weapon_Bone`.
     pub fn weapon_socket_offset(&self) -> [f32; 3] {
-        self.weapon_socket_offset
+        self.weapon_socket
+            .as_ref()
+            .map_or([0.0; 3], |s| s.relative_location)
     }
 
     /// Sets an optional cooked one-shot unarmed wake-up / hand-reach clip (e.g. `Glacial_Dynamic.upk`'s
@@ -1890,6 +1991,18 @@ impl ArmsLayer {
         self.last_view_proj
     }
 
+    /// Attaches the full cooked `SkeletalMeshSocket` `"Weapon"` transform (bone name, relative translation, relative
+    /// rotation, and relative scale; `Char_Siren.Hands_Siren.SkeletalMeshSocket_0` on `R_Weapon_Bone`, **UNVERIFIED**).
+    pub fn with_weapon_socket(mut self, socket: Option<WeaponSocketTransform>) -> Self {
+        self.arms.set_weapon_socket(socket);
+        self
+    }
+
+    /// Full cooked `"Weapon"` socket transform bound on these arms, if any.
+    pub fn weapon_socket(&self) -> Option<&WeaponSocketTransform> {
+        self.arms.weapon_socket()
+    }
+
     /// Attaches the cooked `SkeletalMeshSocket` `"Weapon"` relative translation `[x, y, z]` uu on `R_Weapon_Bone`
     /// (`Char_Siren.Hands_Siren.SkeletalMeshSocket_0`; **UNVERIFIED**).
     pub fn with_weapon_socket_offset(mut self, offset: [f32; 3]) -> Self {
@@ -1909,24 +2022,47 @@ impl ArmsLayer {
         self.arms.has_unarmed_intro_clip()
     }
 
-    /// World-space [`Affine`] of Maya's weapon attachment bone (`R_Weapon_Bone`, `Weapon`, or `R_Hand`) from the
-    /// most recent [`ArmsLayer::encode`] call, including any cooked `"Weapon"` socket relative translation.
+    /// World-space [`Affine`] of Maya's weapon attachment socket from the most recent [`ArmsLayer::encode`] call,
+    /// composing the full cooked `"Weapon"` socket transform (`bone_name`, `relative_location`, `relative_rotation`,
+    /// `relative_scale`) via [`socket_world_affine`].
+    ///
+    /// When no explicit cooked socket is bound:
+    /// - Native-clip arms (`has_native_clips() == true`) fall back to BL2's standard `+90°` yaw weapon-socket
+    ///   rotation (`Rotator(0, 16384, 0)`) on the first matching bone in [`WEAPON_ATTACH_BONES`].
+    /// - Procedural IK / legacy PSA arms return the raw bone world transform (which `weapon_bone_local_alignment`
+    ///   aligns).
     pub fn weapon_attachment(&self) -> Option<Affine> {
         let pose = self.last_pose.as_ref()?;
         let placement = self.last_placement.as_ref()?;
-        let sock_off = self.arms.weapon_socket_offset();
-        let has_sock_off = sock_off != [0.0; 3] && sock_off.iter().all(|c| c.is_finite());
-        for bone in WEAPON_ATTACH_BONES {
-            if let Some(world) = bone_world_affine(&self.arms.skeleton, pose, placement, bone) {
-                if has_sock_off
-                    && let Some(local_off) =
-                        Placement::new(sock_off, Rotator::default(), 1.0, [1.0; 3]).affine()
+        if let Some(socket) = self.arms.weapon_socket() {
+            let relative = socket.placement();
+            if let Some(world) = socket_world_affine(
+                &self.arms.skeleton,
+                pose,
+                placement,
+                &socket.bone_name,
+                &relative,
+            ) {
+                return Some(world);
+            }
+            for bone in WEAPON_ATTACH_BONES {
+                if let Some(world) =
+                    socket_world_affine(&self.arms.skeleton, pose, placement, bone, &relative)
                 {
-                    let shifted = local_off.then(&world);
-                    if shifted.is_finite() {
-                        return Some(shifted);
-                    }
+                    return Some(world);
                 }
+            }
+            return None;
+        }
+        let fallback_local = if self.arms.has_native_clips() {
+            Placement::new([0.0; 3], Rotator::new(0, 16384, 0), 1.0, [1.0; 3])
+        } else {
+            Placement::default()
+        };
+        for bone in WEAPON_ATTACH_BONES {
+            if let Some(world) =
+                socket_world_affine(&self.arms.skeleton, pose, placement, bone, &fallback_local)
+            {
                 return Some(world);
             }
         }
@@ -2623,6 +2759,138 @@ mod unarmed_tests {
             (armed_pose.model[1].translation[0] - 12.0).abs() < 1e-4,
             "equipping weapon must cancel intro onto Pistol_Idle (12.0), got {}",
             armed_pose.model[1].translation[0]
+        );
+    }
+
+    #[test]
+    fn weapon_socket_transform_validates_and_composes_translation_rotation_and_scale() {
+        use ow_assets::skeletal::{Bone, BoneTransform, Influence, SkeletalMesh, SkinSection, SkinVertex};
+        use ow_assets::skeletal_lods::SkeletalSocket;
+
+        // Validation rejects empty bone name, non-finite translation, and zero/non-finite scale.
+        assert!(WeaponSocketTransform::new("", [0.0; 3], Rotator::default(), [1.0; 3]).is_none());
+        assert!(WeaponSocketTransform::new("R_Weapon_Bone", [f32::NAN, 0.0, 0.0], Rotator::default(), [1.0; 3]).is_none());
+        assert!(WeaponSocketTransform::new("R_Weapon_Bone", [0.0; 3], Rotator::default(), [1.0, 0.0, 1.0]).is_none());
+        assert!(WeaponSocketTransform::new("R_Weapon_Bone", [0.0; 3], Rotator::default(), [f32::INFINITY, 1.0, 1.0]).is_none());
+
+        let raw = SkeletalSocket::new(
+            "Weapon",
+            "CustomWeaponBone",
+            [1.25, -2.5, 0.75],
+            Rotator::new(4096, 16384, -2048),
+            [0.9, 1.1, 1.05],
+        );
+        let socket = WeaponSocketTransform::from_skeletal_socket(&raw).expect("valid synthetic socket");
+        assert_eq!(socket.bone_name, "CustomWeaponBone");
+        assert_eq!(socket.relative_location, [1.25, -2.5, 0.75]);
+        assert_eq!(socket.relative_rotation, Rotator::new(4096, 16384, -2048));
+        assert_eq!(socket.relative_scale, [0.9, 1.1, 1.05]);
+
+        // Synthetic 3-bone skeleton with Camera, R_Weapon_Bone, and CustomWeaponBone.
+        let id = [0.0, 0.0, 0.0, 1.0];
+        let mesh = SkeletalMesh::new(
+            vec![
+                Bone::new("Camera", None, BoneTransform::new(id, [0.0; 3])),
+                Bone::new("R_Weapon_Bone", Some(0), BoneTransform::new(id, [30.0, 8.0, -6.0])),
+                Bone::new("CustomWeaponBone", Some(1), BoneTransform::new(id, [5.0, -2.0, 3.0])),
+            ],
+            vec![
+                SkinVertex::new([0.0, 0.0, 0.0], [0.0, 0.0], 0, vec![Influence::new(0, 1.0)]),
+                SkinVertex::new([1.0, 0.0, 0.0], [1.0, 0.0], 1, vec![Influence::new(0, 1.0)]),
+                SkinVertex::new([0.0, 1.0, 0.0], [0.0, 1.0], 2, vec![Influence::new(0, 1.0)]),
+            ],
+            vec![0, 1, 2],
+            vec![SkinSection::new(0, 0, 1)],
+            vec!["Mat0".to_string()],
+        );
+        let skeleton = Skeleton::new(&mesh).expect("skeleton");
+        let normals = vec![[0.0, 0.0, 1.0]; 3];
+        let idle_tracks = vec![
+            Some(vec![BoneTransform::new(id, [0.0; 3]); 2]),
+            Some(vec![BoneTransform::new(id, [30.0, 8.0, -6.0]); 2]),
+            Some(vec![BoneTransform::new(id, [5.0, -2.0, 3.0]); 2]),
+        ];
+        let mut by_family = DetMap::new();
+        by_family.insert(
+            WeaponFamily::Pistol,
+            NativeWeaponClips {
+                idle: Some(BoundClip::new("Idle", 30.0, 2, idle_tracks)),
+                ..NativeWeaponClips::default()
+            },
+        );
+        let native_clips = NativeHandsClips {
+            by_family,
+            anim_set_count: 1,
+            sequence_count: 1,
+            ..NativeHandsClips::default()
+        };
+        let arms = Arms::from_native_clips(
+            mesh.clone(),
+            skeleton.clone(),
+            TreeDef::empty("Syn.FullSocket"),
+            ClipLibrary::new(),
+            normals.clone(),
+            0,
+            native_clips,
+        )
+        .expect("native arms");
+        let placement = Placement::new([100.0, -50.0, 25.0], Rotator::new(0, 8192, 0), 1.0, [1.0; 3])
+            .affine()
+            .expect("placement");
+        let mut layer = ArmsLayer::new(arms).with_weapon_socket(Some(socket.clone()));
+        let pose = layer.arms_mut().advance(0.0).expect("pose");
+        layer.last_pose = Some(pose.clone());
+        layer.last_placement = Some(placement);
+
+        let attached = layer.weapon_attachment().expect("attached full socket");
+        let expected = socket_world_affine(
+            &layer.arms().skeleton,
+            &pose,
+            &placement,
+            "CustomWeaponBone",
+            &socket.placement(),
+        )
+        .expect("expected socket_world_affine");
+        assert!(
+            crate::anim::math::max_difference(&attached, &expected) < 1e-6,
+            "weapon_attachment must compose full translation + rotation + scale onto named bone: got {attached:?}, expected {expected:?}"
+        );
+        // Non-uniform scale must affect basis row lengths (0.9, 1.1, 1.05).
+        let row_len = |r: [f64; 3]| ow_core::num::sqrt_f64(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
+        assert!((row_len(attached.rows[0]) - 0.9).abs() < 1e-5);
+        assert!((row_len(attached.rows[1]) - 1.1).abs() < 1e-5);
+        assert!((row_len(attached.rows[2]) - 1.05).abs() < 1e-5);
+
+        // Clearing explicit socket on native-clip arms falls back to R_Weapon_Bone with +90 deg yaw (-Y -> +X).
+        layer.arms_mut().set_weapon_socket(None);
+        layer.last_placement = Some(Affine::IDENTITY);
+        let fallback_native = layer.weapon_attachment().expect("native fallback");
+        let barrel_dir = fallback_native.direction([0.0, -1.0, 0.0]);
+        assert!(
+            (barrel_dir[0] - 1.0).abs() < 1e-6 && barrel_dir[1].abs() < 1e-6 && barrel_dir[2].abs() < 1e-6,
+            "native socketless fallback must map weapon -Y onto bone +X, got {barrel_dir:?}"
+        );
+
+        // Procedural arms without an explicit socket keep identity rotation on R_Weapon_Bone.
+        let proc_arms = Arms::from_native_procedural(
+            mesh,
+            skeleton,
+            TreeDef::empty("Syn.ProcSocket"),
+            ClipLibrary::new(),
+            normals,
+            0,
+        )
+        .expect("procedural arms");
+        let mut proc_layer = ArmsLayer::new(proc_arms);
+        proc_layer.last_pose = Some(pose);
+        proc_layer.last_placement = Some(Affine::IDENTITY);
+        let proc_attached = proc_layer.weapon_attachment().expect("proc attachment");
+        assert!(
+            (proc_attached.rows[0][0] - 1.0).abs() < 1e-6
+                && (proc_attached.rows[1][1] - 1.0).abs() < 1e-6
+                && (proc_attached.rows[2][2] - 1.0).abs() < 1e-6,
+            "procedural fallback without socket must retain raw bone orientation, got {:?}",
+            proc_attached.rows
         );
     }
 }
