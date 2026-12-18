@@ -3,8 +3,9 @@
 //! AI-assisted (Antigravity / Gemini 4 Neon). Lanes `A2` (`lane/a2-live-play-audio`), `F3`
 //! (`lane/f3-accurate-wwise-audio-attribution`), `WA2`
 //! (`lane/wa2-wwise-combat-shield-ffyl-and-spatial-audio`), `WD8`
-//! (`lane/wd8-combat-surface-and-ambient-audio`), and `WF3`
-//! (`lane/wf3-wwise-zone-music-and-npc-voice`).
+//! (`lane/wd8-combat-surface-and-ambient-audio`), `WF3`
+//! (`lane/wf3-wwise-zone-music-and-npc-voice`), and `P3-AUDIO`
+//! (`lane/p3-audio-glacial-snow-menumap-mix`).
 //! Decisions:
 //! - `docs/decisions/2026-12/2026-12-08-14-live-play-audio-cues.md`
 //! - `docs/decisions/2026-12/2026-12-08-19-accurate-wwise-switch-and-weapon-audio-attribution.md`
@@ -12,34 +13,40 @@
 //! Maps high-level gameplay cues ([`PlayAudioCue`]) and per-weapon `(WeaponFamily, WeaponManufacturerAudio, is_etech)`
 //! profiles to real Borderlands 2 Wwise `AkEvent` names verified against the player's installed `.pck` banks and
 //! `.wem` Vorbis decoders (`ow_assets::wwise::WwiseAudioStore` + [`crate::audio::decode_wem_to_pcm`]), passing
-//! verified Wwise bank-v62 switch priorities (`FirstPerson` and Sanctuary `PM_Concrete`) and driving live audio
-//! playback from per-frame [`Snapshot`] diffs via [`PlayAudioBridge`].
+//! verified Wwise bank-v62 switch priorities (`FirstPerson` and active map `Ground_Textures` physical material)
+//! and driving live audio playback from per-frame [`Snapshot`] diffs via [`PlayAudioBridge`].
 //!
 //! ## Verification status
-//! - **Event identity, v62 `SwitchCntr` routing & decoding (pre-WF3 cues)**: every primary, per-weapon, and fallback
-//!   event name in [`weapon_fire_candidates`], [`weapon_reload_candidates`], [`weapon_equip_candidates`], and the
-//!   pre-WF3 entries of [`cue_candidates`] was scanned from installed BL2 `.upk` packages (`Startup.upk`,
-//!   `WillowGame.upk`, `Sanctuary_P.upk`, `Sanctuary_Dynamic.upk`, `Sanctuary_Audio.upk`, `GD_Siren_Streaming_SF.upk`)
-//!   and verified to resolve in `WwiseAudioStore` (following Play-only `0x0403` actions and parsed v62 `SwitchCntr`
-//!   branches) and decode to finite, non-silent PCM via `ww2ogg` (aoTuV 6.03 codebooks) + `lewton`. The 11 WF3 cues
-//!   (`MenumapMusic`, `SanctuaryMusic`, `CombatMusic`, `NpcVoice*`, `ScopeZoom*`) use clean-room candidate names and
-//!   remain **UNVERIFIED** against installed Wwise banks until checked on a local install.
+//! - **Event identity, v62 `SwitchCntr` routing & decoding**: every primary, per-weapon, and fallback
+//!   event name in [`weapon_fire_candidates`], [`weapon_reload_candidates`], [`weapon_reload_clip_out_candidates`],
+//!   [`weapon_reload_clip_in_candidates`], [`weapon_equip_candidates`], `MenumapMusic` (`Ak_Play_Mus_MainMenu_100`),
+//!   `CombatMusic` (`Ak_Play_Mus_Slaughter_*` / `Ak_Play_Mus_VoG_Chamber_Com_130`), `PhaselockLoop`
+//!   (`Ak_Play_FX_Player_Phaselock_Loop`), `Ak_Play_Fs_Run`, and pre-WF3 entries of [`cue_candidates`] was scanned
+//!   from installed BL2 `.upk` packages and verified to resolve in `WwiseAudioStore` (following Play-only `0x0403`
+//!   actions and parsed v62 `SwitchCntr` branches) and decode to finite, non-silent PCM via `ww2ogg` (aoTuV 6.03
+//!   codebooks) + `lewton`. Remaining WF3 interactive-music (`MusicSwitchCntr`), NPC voice, and scope-zoom stand-ins
+//!   remain **UNVERIFIED** against running-game behaviour.
 //! - **Host stand-ins (UNVERIFIED in the running game)**:
 //!   - Relative per-cue mix gains ([`cue_default_gain`]) are tasteful host stand-ins (BL2's Wwise bus hierarchy,
 //!     attenuation curves, RTPCs, and voice ducking are not modelled here).
-//!   - Footstep stride cadence ([`FOOTSTEP_STRIDE_SECONDS`] = `0.42 s`), minimum horizontal speed
-//!     ([`FOOTSTEP_MIN_HORIZ_SPEED_UU`] = `90 uu/s`), grounded threshold ([`GROUNDED_MAX_VZ_UU`] = `40 uu/s`),
-//!     and jump/fall velocity thresholds are clean-room host stand-ins (**UNVERIFIED**).
-//!   - Sanctuary movement cues default to `PM_Concrete` (`Ground_Textures` switch); dynamic per-triangle
+//!   - Footstep `BobTime` cadence uses the native formula `floor(BobTime * 9 / pi + pi / 2)` with `GroundSpeed = 440`
+//!     and `min_horiz_speed = 10 uu/s` (`docs/verification/NATIVE_PLAYER_MOVEMENT.md:276-279`); sprint floor speed
+//!     calibration ([`FOOTSTEP_SPRINT_SPEED_UU`] = `600 uu/s`, `~0.278 s` stride), grounded threshold
+//!     ([`GROUNDED_MAX_VZ_UU`] = `40 uu/s`), and jump threshold are host stand-ins (**UNVERIFIED**).
+//!   - Landing thud threshold [`FALL_MIN_SPEED_UU`] = `300 uu/s` matches `BodyClass_Siren.LandedMinVel`
+//!     (`docs/verification/NATIVE_PLAYER_MOVEMENT.md:70,253`; **UNVERIFIED** in running game).
+//!   - Movement cues (`Footstep`, `Jump`, `Land`, sprint `Ak_Play_Fs_Run`) route through the active map's
+//!     [`FootstepSurface`] (`PM_Snow`, `PM_Metal_Solid`, `PM_Dirt`, `PM_Concrete`); dynamic per-triangle
 //!     `PhysicalMaterial` raycast switching is not yet wired (**UNVERIFIED**).
+//!   - Reload notify scheduling uses `Reload_Maliwan` (`0.371 s` / `1.306 s`) and `Reload_Maliwan_Fast`
+//!     (`0.209 s` / `0.677 s`) `AnimNotify_AkEvent` offsets (`docs/verification/SLICE_AUDIO_CHAIN.md:115-116`)
+//!     scaled by reload duration; applying these offsets across all weapon families is a host stand-in (**UNVERIFIED**).
 //!   - E-Tech weapon detection from `LoadoutHudView` (`title`/`weapon_type`/`rarity_name`) is a clean-room host
 //!     heuristic until live weapon-part barrel audio properties are read directly (**UNVERIFIED**).
 //!   - Random-container variation selection uses [`AudioEngine`]'s deterministic round-robin (**UNVERIFIED**).
-//!   - Zone music cues (`MenumapMusic`, `SanctuaryMusic`, `CombatMusic`), Sanctuary NPC voice cues
-//!     (`NpcVoiceMarcus`, `NpcVoiceMoxxi`, `NpcVoiceScooter`, `NpcVoiceClaptrap`, `NpcVoiceRoland`,
-//!     `NpcVoiceLilith`), scope zoom cues (`ScopeZoomIn`, `ScopeZoomOut`), [`ZoneMusicController`] crossfade
-//!     duration, and [`NpcVoiceDirector`] per-NPC cooldown / single-voice overlap timing are clean-room host
-//!     stand-ins (**UNVERIFIED** until confirmed against installed Wwise banks and the running game).
+//!   - Zone music crossfade duration ([`ZoneMusicController`]), Sanctuary NPC voice cues (`NpcVoice*`), scope zoom
+//!     cues (`ScopeZoomIn`, `ScopeZoomOut`), and [`NpcVoiceDirector`] per-NPC cooldown / single-voice overlap timing
+//!     are clean-room host stand-ins (**UNVERIFIED** until confirmed in the running game).
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -47,7 +54,7 @@ use std::path::Path;
 use ow_assets::wwise::{
     SWITCH_FIRST_PERSON, SWITCH_PM_CONCRETE, SWITCH_PM_DIRT, SWITCH_PM_METAL_SOLID, SWITCH_PM_SNOW,
 };
-use ow_core::num::{cos_f64, sin_f64, sqrt_f64};
+use ow_core::num::{cos_f64, sin_f64, sqrt_f64, trunc_i32_f64};
 
 use crate::anim::arms::ArmsAction;
 use crate::audio::{
@@ -65,6 +72,10 @@ pub const SANCTUARY_AMBIENCE_LOOP_TAG: &str = "sanctuary_ambience";
 /// Named looping voice tag used for zone music playback inside [`crate::audio::AudioMixer`] (**UNVERIFIED**).
 pub const ZONE_MUSIC_LOOP_TAG: &str = "zone_music";
 
+/// Named looping voice tag used for Maya's sustained Phaselock orb loop (`Ak_Play_FX_Player_Phaselock_Loop`,
+/// observed live in `docs/verification/SLICE_AUDIO_LIVE.md:15`).
+pub const PHASELOCK_LOOP_TAG: &str = "phaselock_loop";
+
 /// Default linear crossfade duration (seconds) for [`ZoneMusicController`] (**UNVERIFIED** host stand-in).
 pub const DEFAULT_ZONE_MUSIC_CROSSFADE_SECONDS: f32 = 1.5;
 
@@ -77,11 +88,24 @@ pub const DEFAULT_NPC_VOICE_DURATION_SECONDS: f64 = 4.0;
 /// Maximum audible range (Unreal Units) for spatialized NPC voice lines (**UNVERIFIED** host stand-in).
 pub const NPC_VOICE_MAX_DISTANCE_UU: f32 = 2_400.0;
 
-/// Host stand-in footstep stride interval in seconds (**UNVERIFIED** in the running game).
-pub const FOOTSTEP_STRIDE_SECONDS: f32 = 0.42;
+/// Nominal run footstep stride interval in seconds at `440 uu/s` (`pi / 9.0 ~= 0.349 s`, matching
+/// `floor(BobTime * 9 / pi + pi / 2)` in `docs/verification/NATIVE_PLAYER_MOVEMENT.md:276-279`; **UNVERIFIED** in game).
+pub const FOOTSTEP_STRIDE_SECONDS: f32 = 0.349;
 
-/// Minimum horizontal ground speed (uu/s) before footsteps cadence triggers (**UNVERIFIED** host stand-in).
-pub const FOOTSTEP_MIN_HORIZ_SPEED_UU: f64 = 90.0;
+/// Nominal sprint footstep stride interval in seconds (`~0.278 s`, **UNVERIFIED** host calibration).
+pub const SPRINT_FOOTSTEP_STRIDE_SECONDS: f32 = 0.278;
+
+/// Reference ground speed (uu/s) used in `BobTime` rate calculation (`Default__WillowPawn.GroundSpeed = 440.0`,
+/// `docs/verification/NATIVE_PLAYER_MOVEMENT.md:51,56`).
+pub const FOOTSTEP_GROUND_SPEED_UU: f64 = 440.0;
+
+/// Sprint speed floor (uu/s) used for `BobTime` cadence while `snap.player_sprinting` is active (`~0.278 s` stride;
+/// cooked Maya sprint is `594 uu/s` -> `0.280 s`, **UNVERIFIED** host calibration).
+pub const FOOTSTEP_SPRINT_SPEED_UU: f64 = 600.0;
+
+/// Minimum horizontal ground speed (uu/s) before footsteps cadence triggers (`10.0 uu/s` in
+/// `docs/verification/NATIVE_PLAYER_MOVEMENT.md:279`).
+pub const FOOTSTEP_MIN_HORIZ_SPEED_UU: f64 = 10.0;
 
 /// Maximum absolute vertical speed (uu/s) treated as roughly grounded (**UNVERIFIED** host stand-in).
 pub const GROUNDED_MAX_VZ_UU: f64 = 40.0;
@@ -89,8 +113,37 @@ pub const GROUNDED_MAX_VZ_UU: f64 = 40.0;
 /// Upward vertical velocity threshold (uu/s) that triggers a jump audio cue (**UNVERIFIED** host stand-in).
 pub const JUMP_MIN_VZ_UU: f64 = 140.0;
 
-/// Downward vertical velocity threshold (uu/s) that arms a landing thud on touchdown (**UNVERIFIED** host stand-in).
-pub const FALL_MIN_SPEED_UU: f64 = 120.0;
+/// Downward vertical velocity threshold (uu/s) that arms a landing thud on touchdown
+/// (`BodyClass_Siren.LandedMinVel = 300.0 uu/s`, `docs/verification/NATIVE_PLAYER_MOVEMENT.md:70,253`).
+pub const FALL_MIN_SPEED_UU: f64 = 300.0;
+
+/// Initial integer phase `floor(0 * 9 / pi + pi / 2) = 1` for `BobTime` footstep detection.
+const INITIAL_BOB_STEP: i32 = 1;
+
+/// `Reload_Maliwan` clip-out `AnimNotify_AkEvent` offset (seconds; `docs/verification/SLICE_AUDIO_CHAIN.md:115`).
+pub const RELOAD_NOTIFY_CLIP_OUT_SEC: f32 = 0.371;
+
+/// `Reload_Maliwan` clip-in `AnimNotify_AkEvent` offset (seconds; `docs/verification/SLICE_AUDIO_CHAIN.md:116`).
+pub const RELOAD_NOTIFY_CLIP_IN_SEC: f32 = 1.306;
+
+/// `Reload_Maliwan_Fast` clip-out `AnimNotify_AkEvent` offset (seconds; `docs/verification/SLICE_AUDIO_CHAIN.md:115`).
+pub const RELOAD_NOTIFY_FAST_CLIP_OUT_SEC: f32 = 0.209;
+
+/// `Reload_Maliwan_Fast` clip-in `AnimNotify_AkEvent` offset (seconds; `docs/verification/SLICE_AUDIO_CHAIN.md:116`).
+pub const RELOAD_NOTIFY_FAST_CLIP_IN_SEC: f32 = 0.677;
+
+/// Nominal reference duration (seconds) for standard reload notify scaling (**UNVERIFIED** host stand-in).
+pub const RELOAD_NOTIFY_BASE_DURATION_SEC: f32 = 2.0;
+
+/// Nominal reference duration (seconds) for fast reload notify scaling (**UNVERIFIED** host stand-in).
+pub const RELOAD_NOTIFY_FAST_BASE_DURATION_SEC: f32 = 1.1;
+
+/// Reload duration threshold (seconds) at or below which fast-reload notify offsets are selected
+/// (**UNVERIFIED** host stand-in).
+pub const RELOAD_NOTIFY_FAST_THRESHOLD_SEC: f32 = 1.25;
+
+/// Verified sprint footstep Wwise event (`SFX=True`, `WillowGame_SFX` in `Audio_Banks.pck`).
+pub const SPRINT_FOOTSTEP_EVENT: &str = "Ak_Play_Fs_Run";
 
 /// Maximum plausible single-frame speed (uu/s) before treating eye motion as a teleport/respawn (**UNVERIFIED**).
 const TELEPORT_SPEED_GUARD_UU: f64 = 3_000.0;
@@ -108,6 +161,7 @@ pub enum PlayAudioCue {
     WeaponReload,
     WeaponEquip,
     PhaselockCast,
+    PhaselockLoop,
     PhaselockMiss,
     PhaselockEnd,
     Footstep,
@@ -187,6 +241,7 @@ impl PlayAudioCue {
         PlayAudioCue::WeaponReload,
         PlayAudioCue::WeaponEquip,
         PlayAudioCue::PhaselockCast,
+        PlayAudioCue::PhaselockLoop,
         PlayAudioCue::PhaselockMiss,
         PlayAudioCue::PhaselockEnd,
         PlayAudioCue::Footstep,
@@ -302,6 +357,7 @@ impl PlayAudioCue {
             PlayAudioCue::WeaponReload => "weapon_reload",
             PlayAudioCue::WeaponEquip => "weapon_equip",
             PlayAudioCue::PhaselockCast => "phaselock_cast",
+            PlayAudioCue::PhaselockLoop => "phaselock_loop",
             PlayAudioCue::PhaselockMiss => "phaselock_miss",
             PlayAudioCue::PhaselockEnd => "phaselock_end",
             PlayAudioCue::Footstep => "footstep",
@@ -432,6 +488,9 @@ pub const fn cue_candidates(cue: PlayAudioCue) -> &'static [&'static str] {
         PlayAudioCue::PhaselockCast => &[
             "Ak_Play_FX_Player_Phaselock_Activate",
             "Ak_Play_FX_GameContentOnly_Phaselock_Activate",
+        ],
+        PlayAudioCue::PhaselockLoop => &[
+            "Ak_Play_FX_Player_Phaselock_Loop",
         ],
         PlayAudioCue::PhaselockMiss => &[
             "Ak_Play_FX_Maya_Phaselock_False_Start",
@@ -674,14 +733,12 @@ pub const fn cue_candidates(cue: PlayAudioCue) -> &'static [&'static str] {
             "Ak_Play_Fs_Walk",
             "Ak_Play_Fs_Run",
         ],
-        // WF3 zone music, Sanctuary NPC voice, and scope zoom candidates (UNVERIFIED until confirmed against
-        // installed Wwise banks; `Ak_Play_Music_Act1_Sanctuary` and Marcus `VOCT`/`VOSQ` names are cited in
-        // `docs/verification/SLICE_AUDIO_CHAIN.md`).
+        // Bank-verified menu & combat music stems (`Audio_Banks.pck`: `Menumap_SFX`, `BanditSlaughter_P_SFX`,
+        // `CreatureSlaughter_P_SFX`, `RobotSlaughter_P_SFX`, `VOGChamber_P_SFX`), plus WF3 zone-music, NPC voice,
+        // and scope-zoom cues.
         PlayAudioCue::MenumapMusic => &[
-            "Ak_Play_Music_FrontEnd",
-            "Ak_Play_Music_MainMenu",
-            "Ak_Play_Music_Menu",
-            "Ak_Play_Music_Act1_Sanctuary",
+            "Ak_Play_Mus_MainMenu_100",
+            "Ak_Play_Mus_Credits",
         ],
         PlayAudioCue::SanctuaryMusic => &[
             "Ak_Play_Music_Act1_Sanctuary",
@@ -699,10 +756,10 @@ pub const fn cue_candidates(cue: PlayAudioCue) -> &'static [&'static str] {
             "Ak_Play_Map_Glacial_Wind_Blizzard_Start",
         ],
         PlayAudioCue::CombatMusic => &[
-            "Ak_Play_Music_Combat",
-            "Ak_Play_Music_Act1_Combat",
-            "Ak_Play_Music_Bandit_Combat",
-            "Ak_Play_Music_Sanctuary_Combat",
+            "Ak_Play_Mus_Slaughter_Bandit_126",
+            "Ak_Play_Mus_Slaughter_Creature",
+            "Ak_Play_Mus_Slaughter_Hyperion",
+            "Ak_Play_Mus_VoG_Chamber_Com_130",
         ],
         PlayAudioCue::NpcVoiceMarcus => &[
             "Ak_Play_VOCT_Marcus_Quest_New",
@@ -770,6 +827,7 @@ pub const fn cue_default_gain(cue: PlayAudioCue) -> f32 {
         PlayAudioCue::WeaponReload => 0.46,
         PlayAudioCue::WeaponEquip => 0.45,
         PlayAudioCue::PhaselockCast => 0.60,
+        PlayAudioCue::PhaselockLoop => 0.42,
         PlayAudioCue::PhaselockMiss => 0.56,
         PlayAudioCue::PhaselockEnd => 0.56,
         PlayAudioCue::Footstep => 0.22,
@@ -868,6 +926,30 @@ pub const fn cue_switches(cue: PlayAudioCue) -> &'static [u32] {
         // Scope zoom SFX follow FirstPerson player weapon foley (UNVERIFIED).
         PlayAudioCue::ScopeZoomIn | PlayAudioCue::ScopeZoomOut => &[SWITCH_FIRST_PERSON],
         _ => &[SWITCH_FIRST_PERSON],
+    }
+}
+
+/// Returns the Wwise `[FirstPerson, Ground_Textures]` switch pair for `surface`.
+pub const fn surface_movement_switches(surface: FootstepSurface) -> &'static [u32] {
+    match surface {
+        FootstepSurface::Concrete => &[SWITCH_FIRST_PERSON, SWITCH_PM_CONCRETE],
+        FootstepSurface::Snow => &[SWITCH_FIRST_PERSON, SWITCH_PM_SNOW],
+        FootstepSurface::Metal => &[SWITCH_FIRST_PERSON, SWITCH_PM_METAL_SOLID],
+        FootstepSurface::Dirt => &[SWITCH_FIRST_PERSON, SWITCH_PM_DIRT],
+    }
+}
+
+/// Surface-aware Wwise switch resolution for `cue`.
+///
+/// Routes [`PlayAudioCue::Jump`], [`PlayAudioCue::Land`], and generic [`PlayAudioCue::Footstep`] through the active
+/// map's [`FootstepSurface`] (`PM_Snow`, `PM_Metal_Solid`, `PM_Dirt`, or `PM_Concrete`), while preserving explicit
+/// surface-specific footstep cues and all other cues from [`cue_switches`].
+pub const fn cue_switches_for_surface(cue: PlayAudioCue, surface: FootstepSurface) -> &'static [u32] {
+    match cue {
+        PlayAudioCue::Jump | PlayAudioCue::Land | PlayAudioCue::Footstep => {
+            surface_movement_switches(surface)
+        }
+        _ => cue_switches(cue),
     }
 }
 
@@ -1201,6 +1283,191 @@ pub const fn weapon_reload_candidates(
     }
 }
 
+/// Ordered verified BL2 Wwise reload `Clip_Out` / eject `AkEvent` candidates for `(family, manufacturer)`.
+///
+/// Every event name below was verified against installed `Audio_Banks.pck` (`Startup_SFX`).
+pub const fn weapon_reload_clip_out_candidates(
+    family: WeaponFamily,
+    manufacturer: WeaponManufacturerAudio,
+) -> &'static [&'static str] {
+    use WeaponManufacturerAudio as M;
+    match family {
+        WeaponFamily::Pistol => match manufacturer {
+            M::Maliwan => &["Ak_Play_Wep_Pistol_Maliwan_Clip_Out"],
+            M::Vladof => &["Ak_Play_Wep_Pistol_Vladof_Clip_Out", "Ak_Play_Wep_Pistol_Maliwan_Clip_Out"],
+            M::Jakobs => &["Ak_Play_Wep_Pistol_Jakobs_Cyl_Open", "Ak_Play_Wep_Pistol_Maliwan_Clip_Out"],
+            M::Hyperion => &["Ak_Play_Wep_Pistol_Hyperion_Clip_Out", "Ak_Play_Wep_Pistol_Maliwan_Clip_Out"],
+            M::Dahl => &["Ak_Play_Wep_Pistol_Dahl_Clip_Out", "Ak_Play_Wep_Pistol_Maliwan_Clip_Out"],
+            M::Torgue => &["Ak_Play_Wep_Pistol_Torgue_Cyl_Open", "Ak_Play_Wep_Pistol_Maliwan_Clip_Out"],
+            M::Bandit => &["Ak_Play_Wep_Pistol_BT_Clip_Out", "Ak_Play_Wep_Pistol_Maliwan_Clip_Out"],
+            M::Tediore => &["Ak_Play_Wep_Shotgun_Tediore_Reload_Throw", "Ak_Play_Wep_Pistol_Maliwan_Clip_Out"],
+            M::Unknown => &["Ak_Play_Wep_Pistol_Maliwan_Clip_Out"],
+        },
+        WeaponFamily::Smg => match manufacturer {
+            M::Maliwan => &["Ak_Play_Wep_SMG_Maliwan_Reload_Eject", "Ak_Play_Wep_SMG_Dahl_Reload_Eject"],
+            M::Dahl => &["Ak_Play_Wep_SMG_Dahl_Reload_Eject"],
+            M::Hyperion => &["Ak_Play_Wep_SMG_Hyperion_Reload_Eject", "Ak_Play_Wep_SMG_Dahl_Reload_Eject"],
+            M::Bandit => &["Ak_Play_Wep_SMG_BT_Reload_Eject", "Ak_Play_Wep_SMG_Dahl_Reload_Eject"],
+            M::Tediore => &["Ak_Play_Wep_Rifle_Tediore_Reload_Throw", "Ak_Play_Wep_SMG_Dahl_Reload_Eject"],
+            _ => &["Ak_Play_Wep_SMG_Dahl_Reload_Eject", "Ak_Play_Wep_SMG_Maliwan_Reload_Eject"],
+        },
+        WeaponFamily::AssaultRifle => match manufacturer {
+            M::Dahl => &["Ak_Play_Wep_Rifle_Dahl_Reload_Clip_Out"],
+            M::Vladof => &["Ak_Play_Wep_Rifle_Vladof_Reload_Clip_Out", "Ak_Play_Wep_Rifle_Dahl_Reload_Clip_Out"],
+            M::Jakobs => &["Ak_Play_Wep_Rifle_Jakobs_Reload_Clip_Out", "Ak_Play_Wep_Rifle_Dahl_Reload_Clip_Out"],
+            M::Torgue => &["Ak_Play_Wep_Rifle_Torgue_Reload_Clip_Out", "Ak_Play_Wep_Rifle_Dahl_Reload_Clip_Out"],
+            M::Bandit => &["Ak_Play_Wep_Rifle_BT_Clip_Out", "Ak_Play_Wep_Rifle_Dahl_Reload_Clip_Out"],
+            M::Tediore => &["Ak_Play_Wep_Rifle_Tediore_Reload_Throw", "Ak_Play_Wep_Rifle_Dahl_Reload_Clip_Out"],
+            _ => &["Ak_Play_Wep_Rifle_Dahl_Reload_Clip_Out", "Ak_Play_Wep_Rifle_Vladof_Reload_Clip_Out"],
+        },
+        WeaponFamily::Shotgun => match manufacturer {
+            M::Tediore => &["Ak_Play_Wep_Shotgun_Tediore_Reload_Throw"],
+            M::Jakobs => &["Ak_Play_Wep_Shotgun_Jakobs_Reload_Open", "Ak_Play_Wep_Shotgun_Hyperion_Reload_Eject"],
+            M::Hyperion => &[
+                "Ak_Play_Wep_Shotgun_Hyperion_Reload_Eject",
+                "Ak_Play_Wep_Shotgun_Jakobs_Reload_Open",
+            ],
+            M::Torgue => &[
+                "Ak_Play_Wep_Shotgun_Torgue_Reload_Eject",
+                "Ak_Play_Wep_Shotgun_Jakobs_Reload_Open",
+            ],
+            M::Bandit => &["Ak_Play_Wep_Shotgun_BT_Reload_Start", "Ak_Play_Wep_Shotgun_Jakobs_Reload_Open"],
+            _ => &["Ak_Play_Wep_Shotgun_Jakobs_Reload_Open", "Ak_Play_Wep_Shotgun_Hyperion_Reload_Eject"],
+        },
+        WeaponFamily::SniperRifle => match manufacturer {
+            M::Jakobs => &[
+                "Ak_Play_Wep_Sniper_Jakobs_Reload_Bolt_Back",
+                "Ak_Play_Wep_Sniper_Dahl_Reload_Eject",
+            ],
+            M::Dahl => &["Ak_Play_Wep_Sniper_Dahl_Reload_Eject"],
+            M::Maliwan => &[
+                "Ak_Play_Wep_Sniper_Maliwan_Reload_Open",
+                "Ak_Play_Wep_Sniper_Dahl_Reload_Eject",
+            ],
+            M::Hyperion => &[
+                "Ak_Play_Wep_Sniper_Hyperion_Reload_Eject",
+                "Ak_Play_Wep_Sniper_Dahl_Reload_Eject",
+            ],
+            M::Vladof => &["Ak_Play_Wep_Sniper_Vladof_Reload_Bolt", "Ak_Play_Wep_Sniper_Dahl_Reload_Eject"],
+            _ => &["Ak_Play_Wep_Sniper_Dahl_Reload_Eject", "Ak_Play_Wep_Sniper_Jakobs_Reload_Bolt_Back"],
+        },
+        WeaponFamily::Launcher => match manufacturer {
+            M::Torgue => &["Ak_Play_Wep_Rocket_Launcher_Torgue_Reload_Eject"],
+            M::Vladof => &[
+                "Ak_Play_Wep_Rocket_Launcher_Vladof_Reload_Start",
+                "Ak_Play_Wep_Rocket_Launcher_Torgue_Reload_Eject",
+            ],
+            M::Maliwan => &[
+                "Ak_Play_Wep_Rocket_Launcher_Maliwan_Reload_Spin",
+                "Ak_Play_Wep_Rocket_Launcher_Torgue_Reload_Eject",
+            ],
+            M::Bandit => &[
+                "Ak_Play_Wep_Rocket_Launcher_BT_Reload_Eject",
+                "Ak_Play_Wep_Rocket_Launcher_Torgue_Reload_Eject",
+            ],
+            M::Tediore => &[
+                "Ak_Play_Wep_Rocket_Launcher_Tediore_Reload_Throw",
+                "Ak_Play_Wep_Rocket_Launcher_Torgue_Reload_Eject",
+            ],
+            _ => &[
+                "Ak_Play_Wep_Rocket_Launcher_Torgue_Reload_Eject",
+                "Ak_Play_Wep_Rocket_Launcher_Vladof_Reload_Start",
+            ],
+        },
+    }
+}
+
+/// Ordered verified BL2 Wwise reload `Clip_In` / insert `AkEvent` candidates for `(family, manufacturer)`.
+///
+/// Every event name below was verified against installed `Audio_Banks.pck` (`Startup_SFX`).
+pub const fn weapon_reload_clip_in_candidates(
+    family: WeaponFamily,
+    manufacturer: WeaponManufacturerAudio,
+) -> &'static [&'static str] {
+    use WeaponManufacturerAudio as M;
+    match family {
+        WeaponFamily::Pistol => match manufacturer {
+            M::Maliwan => &["Ak_Play_Wep_Pistol_Maliwan_Clip_In"],
+            M::Vladof => &["Ak_Play_Wep_Pistol_Vladof_Clip_In", "Ak_Play_Wep_Pistol_Maliwan_Clip_In"],
+            M::Jakobs => &["Ak_Play_Wep_Pistol_Jakobs_Clip_In", "Ak_Play_Wep_Pistol_Maliwan_Clip_In"],
+            M::Hyperion => &["Ak_Play_Wep_Pistol_Hyperion_Clip_In", "Ak_Play_Wep_Pistol_Maliwan_Clip_In"],
+            M::Dahl => &["Ak_Play_Wep_Pistol_Dahl_Clip_In", "Ak_Play_Wep_Pistol_Maliwan_Clip_In"],
+            M::Torgue => &["Ak_Play_Wep_Pistol_Torgue_Clip_In", "Ak_Play_Wep_Pistol_Maliwan_Clip_In"],
+            M::Bandit => &["Ak_Play_Wep_Pistol_BT_Clip_In", "Ak_Play_Wep_Pistol_Maliwan_Clip_In"],
+            M::Tediore => &["Ak_Play_Wep_Shotgun_Tediore_Reload", "Ak_Play_Wep_Pistol_Maliwan_Clip_In"],
+            M::Unknown => &["Ak_Play_Wep_Pistol_Maliwan_Clip_In"],
+        },
+        WeaponFamily::Smg => match manufacturer {
+            M::Maliwan => &["Ak_Play_Wep_SMG_Maliwan_Reload_Insert", "Ak_Play_Wep_SMG_Dahl_Reload_Insert"],
+            M::Dahl => &["Ak_Play_Wep_SMG_Dahl_Reload_Insert"],
+            M::Hyperion => &["Ak_Play_Wep_SMG_Hyperion_Reload_Insert", "Ak_Play_Wep_SMG_Dahl_Reload_Insert"],
+            M::Bandit => &["Ak_Play_Wep_SMG_BT_Reload_Insert", "Ak_Play_Wep_SMG_Dahl_Reload_Insert"],
+            M::Tediore => &["Ak_Play_Wep_Rifle_Tediore_Reload", "Ak_Play_Wep_SMG_Dahl_Reload_Insert"],
+            _ => &["Ak_Play_Wep_SMG_Dahl_Reload_Insert", "Ak_Play_Wep_SMG_Maliwan_Reload_Insert"],
+        },
+        WeaponFamily::AssaultRifle => match manufacturer {
+            M::Dahl => &["Ak_Play_Wep_Rifle_Dahl_Reload_Clip_In"],
+            M::Vladof => &["Ak_Play_Wep_Rifle_Vladof_Reload_Clip_In", "Ak_Play_Wep_Rifle_Dahl_Reload_Clip_In"],
+            M::Jakobs => &["Ak_Play_Wep_Rifle_Jakobs_Reload_Clip_In", "Ak_Play_Wep_Rifle_Dahl_Reload_Clip_In"],
+            M::Torgue => &["Ak_Play_Wep_Rifle_Torgue_Reload_Clip_In", "Ak_Play_Wep_Rifle_Dahl_Reload_Clip_In"],
+            M::Bandit => &["Ak_Play_Wep_Rifle_BT_Clip_In", "Ak_Play_Wep_Rifle_Dahl_Reload_Clip_In"],
+            M::Tediore => &["Ak_Play_Wep_Rifle_Tediore_Reload", "Ak_Play_Wep_Rifle_Dahl_Reload_Clip_In"],
+            _ => &["Ak_Play_Wep_Rifle_Dahl_Reload_Clip_In", "Ak_Play_Wep_Rifle_Vladof_Reload_Clip_In"],
+        },
+        WeaponFamily::Shotgun => match manufacturer {
+            M::Tediore => &["Ak_Play_Wep_Shotgun_Tediore_Reload"],
+            M::Jakobs => &["Ak_Play_Wep_Shotgun_Jakobs_Reload_Load", "Ak_Play_Wep_Shotgun_Hyperion_Reload_Insert"],
+            M::Hyperion => &[
+                "Ak_Play_Wep_Shotgun_Hyperion_Reload_Insert",
+                "Ak_Play_Wep_Shotgun_Jakobs_Reload_Load",
+            ],
+            M::Torgue => &[
+                "Ak_Play_Wep_Shotgun_Torgue_Reload_Insert",
+                "Ak_Play_Wep_Shotgun_Jakobs_Reload_Load",
+            ],
+            M::Bandit => &["Ak_Play_Wep_Shotgun_BT_Reload_Insert", "Ak_Play_Wep_Shotgun_Jakobs_Reload_Load"],
+            _ => &["Ak_Play_Wep_Shotgun_Jakobs_Reload_Load", "Ak_Play_Wep_Shotgun_Hyperion_Reload_Insert"],
+        },
+        WeaponFamily::SniperRifle => match manufacturer {
+            M::Jakobs => &["Ak_Play_Wep_Sniper_Jakobs_Reload_Insert"],
+            M::Dahl => &["Ak_Play_Wep_Sniper_Dahl_Reload_Insert", "Ak_Play_Wep_Sniper_Jakobs_Reload_Insert"],
+            M::Maliwan => &[
+                "Ak_Play_Wep_Sniper_Reload_Maliwan_Insert",
+                "Ak_Play_Wep_Sniper_Jakobs_Reload_Insert",
+            ],
+            M::Hyperion => &[
+                "Ak_Play_Wep_Sniper_Hyperion_Reload_Insert",
+                "Ak_Play_Wep_Sniper_Jakobs_Reload_Insert",
+            ],
+            M::Vladof => &["Ak_Play_Wep_Sniper_Vladof_Reload_Insert", "Ak_Play_Wep_Sniper_Jakobs_Reload_Insert"],
+            _ => &["Ak_Play_Wep_Sniper_Jakobs_Reload_Insert", "Ak_Play_Wep_Sniper_Vladof_Reload_Insert"],
+        },
+        WeaponFamily::Launcher => match manufacturer {
+            M::Torgue => &["Ak_Play_Wep_Rocket_Launcher_Torgue_Reload_Insert"],
+            M::Vladof => &[
+                "Ak_Play_Wep_Rocket_Launcher_Vladof_Reload_Insert",
+                "Ak_Play_Wep_Rocket_Launcher_Torgue_Reload_Insert",
+            ],
+            M::Maliwan => &[
+                "Ak_Play_Wep_Rocket_Launcher_Maliwan_Reload_Load",
+                "Ak_Play_Wep_Rocket_Launcher_Torgue_Reload_Insert",
+            ],
+            M::Bandit => &[
+                "Ak_Play_Wep_Rocket_Launcher_BT_Reload_End",
+                "Ak_Play_Wep_Rocket_Launcher_Torgue_Reload_Insert",
+            ],
+            M::Tediore => &[
+                "Ak_Play_Wep_Rocket_Launcher_Tediore_Reload",
+                "Ak_Play_Wep_Rocket_Launcher_Torgue_Reload_Insert",
+            ],
+            _ => &[
+                "Ak_Play_Wep_Rocket_Launcher_Torgue_Reload_Insert",
+                "Ak_Play_Wep_Rocket_Launcher_Vladof_Reload_Insert",
+            ],
+        },
+    }
+}
+
 /// Ordered verified BL2 Wwise weapon-equip `AkEvent` candidates for `family`.
 pub const fn weapon_equip_candidates(family: WeaponFamily) -> &'static [&'static str] {
     match family {
@@ -1225,9 +1492,10 @@ const CORE_PREWARM_CUES: &[(PlayAudioCue, usize)] = &[
     (PlayAudioCue::WeaponFireShotgun, 2),
     (PlayAudioCue::WeaponReload, 1),
     (PlayAudioCue::WeaponEquip, 1),
-    (PlayAudioCue::Footstep, 2),
-    (PlayAudioCue::Jump, 2),
-    (PlayAudioCue::Land, 2),
+    (PlayAudioCue::Footstep, 6),
+    (PlayAudioCue::FootstepSnow, 6),
+    (PlayAudioCue::Jump, 6),
+    (PlayAudioCue::Land, 6),
     (PlayAudioCue::DoorOpen, 1),
     (PlayAudioCue::DoorClose, 1),
     (PlayAudioCue::PickupCash, 1),
@@ -1629,6 +1897,172 @@ impl NpcVoiceDirector {
     }
 }
 
+/// Discrete reload animation notify stage scheduled by [`ReloadNotifyScheduler`]
+/// (`docs/verification/SLICE_AUDIO_CHAIN.md:115-116,221-236`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ReloadNotifyKind {
+    ClipOut,
+    ClipIn,
+}
+
+/// Deterministic two-stage reload `Clip_Out` -> `Clip_In` notify scheduler (**UNVERIFIED** across non-pistol guns).
+///
+/// Mirrors `Reload_Maliwan` (`0.371 s` / `1.306 s`) and `Reload_Maliwan_Fast` (`0.209 s` / `0.677 s`)
+/// `AnimNotify_AkEvent` offsets scaled by reload duration, cancelling immediately on reload abort and suppressing
+/// any notify due strictly after the reload ends.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReloadNotifyScheduler {
+    active: bool,
+    profile: WeaponAudioProfile,
+    elapsed_sec: f32,
+    duration_sec: f32,
+    clip_out_at_sec: f32,
+    clip_in_at_sec: f32,
+    clip_out_fired: bool,
+    clip_in_fired: bool,
+}
+
+impl Default for ReloadNotifyScheduler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ReloadNotifyScheduler {
+    /// Creates an idle [`ReloadNotifyScheduler`].
+    pub const fn new() -> Self {
+        Self {
+            active: false,
+            profile: WeaponAudioProfile {
+                family: WeaponFamily::Pistol,
+                manufacturer: WeaponManufacturerAudio::Unknown,
+                is_etech: false,
+            },
+            elapsed_sec: 0.0,
+            duration_sec: RELOAD_NOTIFY_BASE_DURATION_SEC,
+            clip_out_at_sec: RELOAD_NOTIFY_CLIP_OUT_SEC,
+            clip_in_at_sec: RELOAD_NOTIFY_CLIP_IN_SEC,
+            clip_out_fired: false,
+            clip_in_fired: false,
+        }
+    }
+
+    /// Arms a reload notify schedule for `profile` with total reload duration `duration_sec` (seconds).
+    ///
+    /// Durations `<= RELOAD_NOTIFY_FAST_THRESHOLD_SEC` (`1.25 s`) select the `Reload_Maliwan_Fast` notify profile
+    /// (`0.209 s` / `0.677 s`); longer durations select `Reload_Maliwan` (`0.371 s` / `1.306 s`), scaled by
+    /// `duration_sec / base_duration`. Non-finite or non-positive durations fall back to [`RELOAD_NOTIFY_BASE_DURATION_SEC`].
+    pub fn start(&mut self, profile: WeaponAudioProfile, duration_sec: f32) {
+        let dur = if duration_sec.is_finite() && duration_sec > 0.0 {
+            duration_sec
+        } else {
+            RELOAD_NOTIFY_BASE_DURATION_SEC
+        };
+        let fast = dur <= RELOAD_NOTIFY_FAST_THRESHOLD_SEC;
+        self.start_with_mode(profile, dur, fast);
+    }
+
+    /// Arms a reload notify schedule with explicit fast/standard offset selection.
+    pub fn start_with_mode(&mut self, profile: WeaponAudioProfile, duration_sec: f32, fast: bool) {
+        let (base_dur, base_out, base_in) = if fast {
+            (
+                RELOAD_NOTIFY_FAST_BASE_DURATION_SEC,
+                RELOAD_NOTIFY_FAST_CLIP_OUT_SEC,
+                RELOAD_NOTIFY_FAST_CLIP_IN_SEC,
+            )
+        } else {
+            (
+                RELOAD_NOTIFY_BASE_DURATION_SEC,
+                RELOAD_NOTIFY_CLIP_OUT_SEC,
+                RELOAD_NOTIFY_CLIP_IN_SEC,
+            )
+        };
+        let dur = if duration_sec.is_finite() && duration_sec > 0.0 { duration_sec } else { base_dur };
+        let scale = dur / base_dur;
+        self.active = true;
+        self.profile = profile;
+        self.elapsed_sec = 0.0;
+        self.duration_sec = dur;
+        self.clip_out_at_sec = base_out * scale;
+        self.clip_in_at_sec = base_in * scale;
+        self.clip_out_fired = false;
+        self.clip_in_fired = false;
+    }
+
+    /// Cancels any in-flight reload notifies immediately (e.g., on weapon swap, melee, or FFYL down).
+    pub fn cancel(&mut self) {
+        self.active = false;
+        self.elapsed_sec = 0.0;
+        self.clip_out_fired = false;
+        self.clip_in_fired = false;
+    }
+
+    /// Returns `true` while a reload schedule is currently active.
+    pub const fn is_active(&self) -> bool {
+        self.active
+    }
+
+    /// Weapon audio profile associated with the active/most recent reload.
+    pub const fn profile(&self) -> WeaponAudioProfile {
+        self.profile
+    }
+
+    /// Scheduled `Clip_Out` offset in seconds from reload start.
+    pub const fn clip_out_time(&self) -> f32 {
+        self.clip_out_at_sec
+    }
+
+    /// Scheduled `Clip_In` offset in seconds from reload start.
+    pub const fn clip_in_time(&self) -> f32 {
+        self.clip_in_at_sec
+    }
+
+    /// Advances the active reload timer by `dt` seconds and returns any notifies crossed during this step
+    /// (`ClipOut` before `ClipIn`). Non-finite or non-positive `dt` values are ignored safely.
+    pub fn advance(&mut self, dt: f32) -> Vec<ReloadNotifyKind> {
+        let mut fired = Vec::new();
+        if !self.active || !dt.is_finite() || dt <= 0.0 {
+            return fired;
+        }
+        let next = self.elapsed_sec + dt;
+        if !next.is_finite() {
+            self.cancel();
+            return fired;
+        }
+        self.elapsed_sec = next;
+
+        if !self.clip_out_fired
+            && self.clip_out_at_sec <= self.duration_sec
+            && self.elapsed_sec >= self.clip_out_at_sec
+        {
+            self.clip_out_fired = true;
+            fired.push(ReloadNotifyKind::ClipOut);
+        }
+        if !self.clip_in_fired
+            && self.clip_in_at_sec <= self.duration_sec
+            && self.elapsed_sec >= self.clip_in_at_sec
+        {
+            self.clip_in_fired = true;
+            fired.push(ReloadNotifyKind::ClipIn);
+        }
+        if self.elapsed_sec >= self.duration_sec || (self.clip_out_fired && self.clip_in_fired) {
+            self.active = false;
+        }
+        fired
+    }
+}
+
+/// Computes the integer `BobTime` footstep phase `floor(bob_time * 9 / pi + pi / 2)`
+/// (`docs/verification/NATIVE_PLAYER_MOVEMENT.md:279`).
+fn bob_step_index(bob_time: f64) -> i32 {
+    let phase = bob_time * (9.0 / std::f64::consts::PI) + std::f64::consts::FRAC_PI_2;
+    if !phase.is_finite() {
+        INITIAL_BOB_STEP
+    } else {
+        trunc_i32_f64(phase.floor())
+    }
+}
+
 /// Bridges live [`Snapshot`] updates and explicit gameplay triggers to [`AudioEngine`].
 pub struct PlayAudioBridge {
     engine: AudioEngine,
@@ -1636,14 +2070,17 @@ pub struct PlayAudioBridge {
     last_triggered_event: Option<&'static str>,
     prewarmed_clips: usize,
     ambience_active: bool,
+    phaselock_loop_active: bool,
     total_triggered: u64,
     last_frame_cues: Vec<PlayAudioCue>,
+    last_reload_notifies: Vec<ReloadNotifyKind>,
     last_arms_action: Option<ArmsAction>,
     last_weapon_slot: Option<usize>,
     phaselock_was_active: bool,
     last_eye: Option<[f32; 3]>,
     last_listener: Option<SpatialAudioListener>,
-    footstep_accum: f32,
+    bob_time: f64,
+    last_bob_step: i32,
     was_rising: bool,
     was_falling: bool,
     last_shield: Option<f32>,
@@ -1656,6 +2093,7 @@ pub struct PlayAudioBridge {
     zone_music: ZoneMusicController,
     zone_music_loop_track: ZoneMusicTrack,
     npc_voice: NpcVoiceDirector,
+    reload_scheduler: ReloadNotifyScheduler,
 }
 
 impl PlayAudioBridge {
@@ -1679,14 +2117,17 @@ impl PlayAudioBridge {
             last_triggered_event: None,
             prewarmed_clips: 0,
             ambience_active: false,
+            phaselock_loop_active: false,
             total_triggered: 0,
             last_frame_cues: Vec::new(),
+            last_reload_notifies: Vec::new(),
             last_arms_action: None,
             last_weapon_slot: None,
             phaselock_was_active: false,
             last_eye: None,
             last_listener: None,
-            footstep_accum: 0.0,
+            bob_time: 0.0,
+            last_bob_step: INITIAL_BOB_STEP,
             was_rising: false,
             was_falling: false,
             last_shield: None,
@@ -1699,6 +2140,7 @@ impl PlayAudioBridge {
             zone_music: ZoneMusicController::new(),
             zone_music_loop_track: ZoneMusicTrack::None,
             npc_voice: NpcVoiceDirector::new(),
+            reload_scheduler: ReloadNotifyScheduler::new(),
         };
         bridge.prewarm_core_cues();
         if let Some(amb_cue) = crate::audio::ambient_cue_for_map(map_name) {
@@ -1712,7 +2154,7 @@ impl PlayAudioBridge {
             return;
         }
         for &(cue, max_clips) in CORE_PREWARM_CUES {
-            let switches = cue_switches(cue);
+            let switches = cue_switches_for_surface(cue, self.footstep_surface);
             for &candidate in cue_candidates(cue) {
                 let warmed = self.engine.prewarm_event_max_with_switches(candidate, switches, max_clips);
                 if warmed > 0 {
@@ -1722,6 +2164,25 @@ impl PlayAudioBridge {
                 }
             }
         }
+        // Prewarm the active map's footstep cue (if not already warmed in CORE_PREWARM_CUES) plus sprint footsteps
+        // (`Ak_Play_Fs_Run`) on the active physical-material surface so the very first walk or sprint step never hitches.
+        let active_footstep = footstep_cue_for_surface(self.footstep_surface);
+        if !self.resolved_cues.contains_key(&active_footstep) {
+            let switches = cue_switches_for_surface(active_footstep, self.footstep_surface);
+            for &candidate in cue_candidates(active_footstep) {
+                let warmed = self.engine.prewarm_event_max_with_switches(candidate, switches, 6);
+                if warmed > 0 {
+                    self.resolved_cues.insert(active_footstep, candidate);
+                    self.prewarmed_clips = self.prewarmed_clips.saturating_add(warmed);
+                    break;
+                }
+            }
+        }
+        let sprint_switches = surface_movement_switches(self.footstep_surface);
+        let warmed_sprint = self
+            .engine
+            .prewarm_event_max_with_switches(SPRINT_FOOTSTEP_EVENT, sprint_switches, 6);
+        self.prewarmed_clips = self.prewarmed_clips.saturating_add(warmed_sprint);
         for &(event_name, max_clips) in STARTER_WEAPON_PREWARM_EVENTS {
             let warmed = self
                 .engine
@@ -1755,6 +2216,44 @@ impl PlayAudioBridge {
         let stopped = self.engine.stop_loop(SANCTUARY_AMBIENCE_LOOP_TAG);
         self.ambience_active = false;
         stopped
+    }
+
+    /// Returns `true` when the sustained Phaselock orb loop (`PHASELOCK_LOOP_TAG`) is currently playing.
+    pub fn phaselock_loop_active(&self) -> bool {
+        self.phaselock_loop_active
+    }
+
+    /// Stops the sustained Phaselock orb loop if active; returns `true` if a loop voice was stopped.
+    pub fn stop_phaselock_loop(&mut self) -> bool {
+        let stopped = self.engine.stop_loop(PHASELOCK_LOOP_TAG);
+        self.phaselock_loop_active = false;
+        stopped
+    }
+
+    /// Returns the effective Wwise switch IDs used by this bridge for `cue` (surface-aware for `Jump`, `Land`,
+    /// and `Footstep`).
+    pub fn switches_for_cue(&self, cue: PlayAudioCue) -> &'static [u32] {
+        cue_switches_for_surface(cue, self.footstep_surface)
+    }
+
+    /// Shared access to the reload `Clip_Out`/`Clip_In` notify scheduler.
+    pub fn reload_scheduler(&self) -> &ReloadNotifyScheduler {
+        &self.reload_scheduler
+    }
+
+    /// Reload notifies (`ClipOut`, `ClipIn`) fired during the most recent [`Self::sync_snapshot`] call.
+    pub fn last_reload_notifies(&self) -> &[ReloadNotifyKind] {
+        &self.last_reload_notifies
+    }
+
+    /// Arms the reload `Clip_Out`/`Clip_In` notify scheduler explicitly for `profile` and `duration_sec`.
+    pub fn start_reload_notifies(&mut self, profile: WeaponAudioProfile, duration_sec: f32) {
+        self.reload_scheduler.start(profile, duration_sec);
+    }
+
+    /// Immediately cancels any pending reload `Clip_Out`/`Clip_In` notifies.
+    pub fn cancel_reload_notifies(&mut self) {
+        self.reload_scheduler.cancel();
     }
 
     /// Requests a zone music track transition (**UNVERIFIED** host stand-in).
@@ -1921,7 +2420,7 @@ impl PlayAudioBridge {
         if spatial_gain <= 1e-4 {
             return false;
         }
-        let switches = cue_switches(cue);
+        let switches = cue_switches_for_surface(cue, self.footstep_surface);
         if let Some(&cached) = self.resolved_cues.get(&cue)
             && self
                 .engine
@@ -1949,7 +2448,7 @@ impl PlayAudioBridge {
     ///
     /// Returns `true` if a voice was queued in [`AudioEngine`].
     pub fn trigger_with_gain(&mut self, cue: PlayAudioCue, gain: f32) -> bool {
-        let switches = cue_switches(cue);
+        let switches = cue_switches_for_surface(cue, self.footstep_surface);
         if matches!(cue, PlayAudioCue::SanctuaryAmbience | PlayAudioCue::GlacialAmbience) {
             if let Some(&cached) = self.resolved_cues.get(&cue)
                 && self
@@ -1968,6 +2467,31 @@ impl PlayAudioBridge {
                 {
                     self.resolved_cues.insert(cue, candidate);
                     self.ambience_active = true;
+                    self.last_triggered_event = Some(candidate);
+                    self.total_triggered = self.total_triggered.saturating_add(1);
+                    return true;
+                }
+            }
+            return false;
+        }
+        if cue == PlayAudioCue::PhaselockLoop {
+            if let Some(&cached) = self.resolved_cues.get(&cue)
+                && self
+                    .engine
+                    .play_looping_event_with_switches(PHASELOCK_LOOP_TAG, cached, switches, gain)
+            {
+                self.phaselock_loop_active = true;
+                self.last_triggered_event = Some(cached);
+                self.total_triggered = self.total_triggered.saturating_add(1);
+                return true;
+            }
+            for &candidate in cue_candidates(cue) {
+                if self
+                    .engine
+                    .play_looping_event_with_switches(PHASELOCK_LOOP_TAG, candidate, switches, gain)
+                {
+                    self.resolved_cues.insert(cue, candidate);
+                    self.phaselock_loop_active = true;
                     self.last_triggered_event = Some(candidate);
                     self.total_triggered = self.total_triggered.saturating_add(1);
                     return true;
@@ -2010,6 +2534,46 @@ impl PlayAudioBridge {
         let gain = cue_default_gain(PlayAudioCue::WeaponReload);
         let primary = weapon_reload_candidates(profile.family, profile.manufacturer);
         self.trigger_candidates_with_fallback(primary, PlayAudioCue::WeaponReload, gain)
+    }
+
+    /// Triggers a specific reload notify stage (`ClipOut` or `ClipIn`) tailored to `profile`, falling back cleanly
+    /// to [`Self::trigger_weapon_reload`] / [`PlayAudioCue::WeaponReload`] if the family cue isn't resolved.
+    pub fn trigger_weapon_reload_notify(&mut self, profile: WeaponAudioProfile, notify: ReloadNotifyKind) -> bool {
+        let gain = cue_default_gain(PlayAudioCue::WeaponReload);
+        let primary = match notify {
+            ReloadNotifyKind::ClipOut => weapon_reload_clip_out_candidates(profile.family, profile.manufacturer),
+            ReloadNotifyKind::ClipIn => weapon_reload_clip_in_candidates(profile.family, profile.manufacturer),
+        };
+        let switches = cue_switches(PlayAudioCue::WeaponReload);
+        for &candidate in primary {
+            if self.engine.play_event_with_switches(candidate, switches, gain) {
+                self.last_triggered_event = Some(candidate);
+                self.total_triggered = self.total_triggered.saturating_add(1);
+                return true;
+            }
+        }
+        self.trigger_weapon_reload(profile)
+    }
+
+    /// Returns `true` when the open Wwise store resolves both a `Clip_Out` and a `Clip_In` event for `profile`.
+    fn has_two_stage_reload_pair(&self, profile: WeaponAudioProfile) -> bool {
+        let Some(store) = self.engine.store() else {
+            return false;
+        };
+        let switches = cue_switches(PlayAudioCue::WeaponReload);
+        let has_out = store
+            .resolve_first_matching_event(
+                weapon_reload_clip_out_candidates(profile.family, profile.manufacturer),
+                switches,
+            )
+            .is_some();
+        let has_in = store
+            .resolve_first_matching_event(
+                weapon_reload_clip_in_candidates(profile.family, profile.manufacturer),
+                switches,
+            )
+            .is_some();
+        has_out && has_in
     }
 
     /// Triggers a weapon-equip sound tailored to `family`, falling back to [`PlayAudioCue::WeaponEquip`].
@@ -2056,6 +2620,7 @@ impl PlayAudioBridge {
         suppress_generic_chest_open: bool,
     ) -> usize {
         self.last_frame_cues.clear();
+        self.last_reload_notifies.clear();
 
         let weapon_profile = WeaponAudioProfile::from_loadout_hud(snap.loadout_hud.as_ref());
 
@@ -2073,6 +2638,12 @@ impl PlayAudioBridge {
         let slot_changed = snap.active_weapon_slot != self.last_weapon_slot
             && snap.active_weapon_slot.is_some();
         self.last_weapon_slot = snap.active_weapon_slot;
+        let cur_down_phase = if snap.down_phase != DownPhase::Alive {
+            snap.down_phase
+        } else {
+            snap.hud.as_ref().map_or(DownPhase::Alive, |h| h.down_phase)
+        };
+        let mut started_reload_this_frame = false;
 
         if let Some(action) = current_action {
             let is_new_edge = Some(action) != self.last_arms_action
@@ -2080,10 +2651,17 @@ impl PlayAudioBridge {
             if is_new_edge {
                 match action {
                     ArmsAction::Reload => {
+                        started_reload_this_frame = true;
                         self.last_frame_cues.push(PlayAudioCue::WeaponReload);
-                        let _ = self.trigger_weapon_reload(weapon_profile);
+                        if self.engine.store().is_none() || self.has_two_stage_reload_pair(weapon_profile) {
+                            self.reload_scheduler.start(weapon_profile, RELOAD_NOTIFY_BASE_DURATION_SEC);
+                        } else {
+                            self.reload_scheduler.cancel();
+                            let _ = self.trigger_weapon_reload(weapon_profile);
+                        }
                     }
                     ArmsAction::Equip => {
+                        self.reload_scheduler.cancel();
                         self.last_frame_cues.push(PlayAudioCue::WeaponEquip);
                         let _ = self.trigger_weapon_equip(weapon_profile.family);
                     }
@@ -2098,6 +2676,17 @@ impl PlayAudioBridge {
             }
         }
         self.last_arms_action = current_action;
+
+        // 2b. Advance scheduled reload `Clip_Out`/`Clip_In` notifies while reloading; cancel immediately on abort.
+        if current_action != Some(ArmsAction::Reload) || slot_changed || cur_down_phase != DownPhase::Alive {
+            self.reload_scheduler.cancel();
+        } else if !started_reload_this_frame && self.reload_scheduler.is_active() {
+            let notify_profile = self.reload_scheduler.profile();
+            for notify in self.reload_scheduler.advance(dt) {
+                self.last_reload_notifies.push(notify);
+                let _ = self.trigger_weapon_reload_notify(notify_profile, notify);
+            }
+        }
 
         // 3. Door open / close cues emitted by DoorsState.
         for &door_cue in &snap.door_audio_cues {
@@ -2132,9 +2721,12 @@ impl PlayAudioBridge {
             self.dispatch_frame_cue(cue);
         }
 
-        // 5. Phaselock collapse when an active orb disappears.
+        // 5. Phaselock sustained loop on lock-on (`Ak_Play_FX_Player_Phaselock_Loop`) and collapse on release.
         let phaselock_active = snap.phaselock_orb.is_some();
-        if self.phaselock_was_active && !phaselock_active {
+        if !self.phaselock_was_active && phaselock_active {
+            let _ = self.trigger(PlayAudioCue::PhaselockLoop);
+        } else if self.phaselock_was_active && !phaselock_active {
+            let _ = self.stop_phaselock_loop();
             self.dispatch_frame_cue(PlayAudioCue::PhaselockEnd);
         }
         self.phaselock_was_active = phaselock_active;
@@ -2260,7 +2852,8 @@ impl PlayAudioBridge {
         }
         let Some(prev) = self.last_eye else {
             self.last_eye = Some(view.eye);
-            self.footstep_accum = 0.0;
+            self.bob_time = 0.0;
+            self.last_bob_step = INITIAL_BOB_STEP;
             self.was_rising = false;
             self.was_falling = false;
             return;
@@ -2268,7 +2861,8 @@ impl PlayAudioBridge {
         self.last_eye = Some(view.eye);
 
         if !dt.is_finite() || dt <= 1e-5 || dt >= 1.0 {
-            self.footstep_accum = 0.0;
+            self.bob_time = 0.0;
+            self.last_bob_step = INITIAL_BOB_STEP;
             self.was_rising = false;
             self.was_falling = false;
             return;
@@ -2286,7 +2880,8 @@ impl PlayAudioBridge {
             || horiz_speed > TELEPORT_SPEED_GUARD_UU
             || vz.abs() > TELEPORT_SPEED_GUARD_UU
         {
-            self.footstep_accum = 0.0;
+            self.bob_time = 0.0;
+            self.last_bob_step = INITIAL_BOB_STEP;
             self.was_rising = false;
             self.was_falling = false;
             return;
@@ -2299,35 +2894,67 @@ impl PlayAudioBridge {
             }
             self.was_rising = true;
             self.was_falling = false;
-            self.footstep_accum = 0.0;
-        } else if vz < -FALL_MIN_SPEED_UU {
+            self.bob_time = 0.0;
+            self.last_bob_step = INITIAL_BOB_STEP;
+        } else if vz < -FALL_MIN_SPEED_UU || (self.was_rising && vz < -GROUNDED_MAX_VZ_UU) {
             self.was_falling = true;
             self.was_rising = false;
-            self.footstep_accum = 0.0;
+            self.bob_time = 0.0;
+            self.last_bob_step = INITIAL_BOB_STEP;
         } else if grounded {
             if self.was_falling {
                 self.dispatch_frame_cue(PlayAudioCue::Land);
                 self.was_falling = false;
                 self.was_rising = false;
-                self.footstep_accum = 0.0;
+                self.bob_time = 0.0;
+                self.last_bob_step = INITIAL_BOB_STEP;
             } else {
                 self.was_rising = false;
                 if horiz_speed >= FOOTSTEP_MIN_HORIZ_SPEED_UU {
-                    self.footstep_accum += dt;
-                    if self.footstep_accum >= FOOTSTEP_STRIDE_SECONDS {
-                        self.footstep_accum %= FOOTSTEP_STRIDE_SECONDS;
-                        self.dispatch_frame_cue(footstep_cue_for_surface(self.footstep_surface));
+                    let bob_speed = if snap.player_sprinting {
+                        horiz_speed.max(FOOTSTEP_SPRINT_SPEED_UU)
+                    } else {
+                        horiz_speed
+                    };
+                    let bob_rate = ((bob_speed * 0.7) / FOOTSTEP_GROUND_SPEED_UU + 0.3).clamp(0.2, 3.0);
+                    self.bob_time += dt_f64 * bob_rate;
+                    let step_idx = bob_step_index(self.bob_time);
+                    if step_idx != self.last_bob_step {
+                        self.last_bob_step = step_idx;
+                        self.dispatch_footstep(snap.player_sprinting);
                     }
                 } else {
-                    self.footstep_accum = 0.0;
+                    self.bob_time = 0.0;
+                    self.last_bob_step = INITIAL_BOB_STEP;
                 }
             }
         }
     }
 
+    fn dispatch_footstep(&mut self, sprinting: bool) {
+        let surface_cue = footstep_cue_for_surface(self.footstep_surface);
+        if sprinting {
+            self.last_frame_cues.push(surface_cue);
+            let switches = surface_movement_switches(self.footstep_surface);
+            let gain = cue_default_gain(surface_cue);
+            if self
+                .engine
+                .play_event_with_switches(SPRINT_FOOTSTEP_EVENT, switches, gain)
+            {
+                self.last_triggered_event = Some(SPRINT_FOOTSTEP_EVENT);
+                self.total_triggered = self.total_triggered.saturating_add(1);
+            } else {
+                let _ = self.trigger(surface_cue);
+            }
+        } else {
+            self.dispatch_frame_cue(surface_cue);
+        }
+    }
+
     fn reset_movement_state(&mut self) {
         self.last_eye = None;
-        self.footstep_accum = 0.0;
+        self.bob_time = 0.0;
+        self.last_bob_step = INITIAL_BOB_STEP;
         self.was_rising = false;
         self.was_falling = false;
     }
