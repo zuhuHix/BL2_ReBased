@@ -1095,8 +1095,8 @@ fn wd8_cues_are_present_in_all_with_candidates_switches_and_gains() {
 
     assert_eq!(
         PlayAudioCue::ALL.len(),
-        74,
-        "expected 61 baseline (through WD8) + 11 WF3 cues + 2 Glacial audio cues = 74"
+        75,
+        "expected 61 baseline (through WD8) + 11 WF3 cues + 2 Glacial audio cues + 1 PhaselockLoop = 75"
     );
 
     let mut labels = BTreeSet::new();
@@ -1629,9 +1629,9 @@ fn play_audio_bridge_zone_music_and_npc_voice_work_with_synthetic_pck_and_degrad
     fs::create_dir_all(&dir).unwrap();
 
     let entries: &[(&str, &[i16])] = &[
-        ("Play_Music_FrontEnd", &[12_000, 12_000, -12_000, -12_000]),
+        ("Play_Mus_MainMenu_100", &[12_000, 12_000, -12_000, -12_000]),
         ("Play_Music_Act1_Sanctuary", &[16_000, 16_000, -16_000, -16_000]),
-        ("Play_Music_Combat", &[20_000, 20_000, -20_000, -20_000]),
+        ("Play_Mus_Slaughter_Bandit_126", &[20_000, 20_000, -20_000, -20_000]),
         ("Play_VOCT_Marcus_Quest_New", &[24_000, 24_000]),
         ("Play_VOCT_Moxxi_Quest_New", &[20_000, 20_000]),
         ("Play_Wep_Scope_Zoom_In", &[18_000, -18_000]),
@@ -1816,4 +1816,650 @@ fn glacial_map_selects_blizzard_ambience_glacial_music_and_angel_vo_candidates()
         .contains(&"Ak_Play_Music_Act1_Glacial"));
     assert!(speaker_vo_event_candidates("Angel")
         .contains(&"Ak_Play_VO_Ep2_Pt1_01_echo_Angel"));
+}
+
+/// Helper building a synthetic `Audio_Banks.pck` with flat Play -> Sound entries.
+fn build_p3_synth_pck(entries: &[(&str, &[i16])]) -> Vec<u8> {
+    let bank_id = ow_assets::wwise::fnv1_32("Synth_P3_Audio_Bank");
+    let chunk = |tag: &[u8; 4], payload: &[u8]| {
+        let mut c = Vec::with_capacity(8 + payload.len());
+        c.extend_from_slice(tag);
+        c.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        c.extend_from_slice(payload);
+        c
+    };
+    let mut bkhd = Vec::new();
+    bkhd.extend_from_slice(&62u32.to_le_bytes());
+    bkhd.extend_from_slice(&bank_id.to_le_bytes());
+
+    let mut didx = Vec::new();
+    let mut data = Vec::new();
+    let mut hirc_bodies = Vec::new();
+    let mut hirc_count = 0u32;
+    for (idx, &(ev_name, pcm)) in entries.iter().enumerate() {
+        let source_id = 5_000u32 + idx as u32;
+        let sound_id = 50_000u32 + idx as u32;
+        let action_id = 60_000u32 + idx as u32;
+        let wav = build_pcm16_wav(48_000, 1, pcm);
+        let offset = data.len() as u32;
+        data.extend_from_slice(&wav);
+        didx.extend_from_slice(&source_id.to_le_bytes());
+        didx.extend_from_slice(&offset.to_le_bytes());
+        didx.extend_from_slice(&(wav.len() as u32).to_le_bytes());
+
+        hirc_bodies.push(ow_assets::wwise::HIRC_SOUND);
+        hirc_bodies.extend_from_slice(&16u32.to_le_bytes());
+        hirc_bodies.extend_from_slice(&sound_id.to_le_bytes());
+        hirc_bodies.extend_from_slice(&0x0001_0001u32.to_le_bytes());
+        hirc_bodies.extend_from_slice(&0u32.to_le_bytes());
+        hirc_bodies.extend_from_slice(&source_id.to_le_bytes());
+
+        hirc_bodies.push(ow_assets::wwise::HIRC_ACTION);
+        hirc_bodies.extend_from_slice(&17u32.to_le_bytes());
+        hirc_bodies.extend_from_slice(&action_id.to_le_bytes());
+        hirc_bodies.extend_from_slice(&ow_assets::wwise::HIRC_ACTION_PLAY.to_le_bytes());
+        hirc_bodies.extend_from_slice(&sound_id.to_le_bytes());
+        hirc_bodies.extend_from_slice(&[0, 0, 4]);
+        hirc_bodies.extend_from_slice(&bank_id.to_le_bytes());
+
+        hirc_bodies.push(ow_assets::wwise::HIRC_EVENT);
+        hirc_bodies.extend_from_slice(&12u32.to_le_bytes());
+        hirc_bodies.extend_from_slice(&ow_assets::wwise::fnv1_32(ev_name).to_le_bytes());
+        hirc_bodies.extend_from_slice(&1u32.to_le_bytes());
+        hirc_bodies.extend_from_slice(&action_id.to_le_bytes());
+        hirc_count += 3;
+    }
+    let mut hirc = Vec::with_capacity(4 + hirc_bodies.len());
+    hirc.extend_from_slice(&hirc_count.to_le_bytes());
+    hirc.extend_from_slice(&hirc_bodies);
+
+    let mut bnk = Vec::new();
+    bnk.extend_from_slice(&chunk(b"BKHD", &bkhd));
+    bnk.extend_from_slice(&chunk(b"DIDX", &didx));
+    bnk.extend_from_slice(&chunk(b"DATA", &data));
+    bnk.extend_from_slice(&chunk(b"HIRC", &hirc));
+
+    let header_size = 20 + 4 + 24 + 4 + 4u32;
+    let data_offset = 8 + header_size;
+    let mut pck = Vec::new();
+    pck.extend_from_slice(b"AKPK");
+    pck.extend_from_slice(&header_size.to_le_bytes());
+    pck.extend_from_slice(&1u32.to_le_bytes());
+    pck.extend_from_slice(&4u32.to_le_bytes());
+    pck.extend_from_slice(&24u32.to_le_bytes());
+    pck.extend_from_slice(&4u32.to_le_bytes());
+    pck.extend_from_slice(&4u32.to_le_bytes());
+    pck.extend_from_slice(&0u32.to_le_bytes());
+    pck.extend_from_slice(&1u32.to_le_bytes());
+    pck.extend_from_slice(&bank_id.to_le_bytes());
+    pck.extend_from_slice(&1u32.to_le_bytes());
+    pck.extend_from_slice(&(bnk.len() as u32).to_le_bytes());
+    pck.extend_from_slice(&data_offset.to_le_bytes());
+    pck.extend_from_slice(&0u32.to_le_bytes());
+    pck.extend_from_slice(&0u32.to_le_bytes());
+    pck.extend_from_slice(&0u32.to_le_bytes());
+    pck.extend_from_slice(&bnk);
+    pck
+}
+
+/// Helper building a synthetic `Audio_Banks.pck` with a `Ground_Textures` `SwitchCntr` routing
+/// `PM_Snow` (+0.5 PCM) vs `PM_Concrete` (-0.5 PCM) for `Play_Fs_Jump` and `Play_Fs_Land`.
+fn build_p3_surface_switch_pck() -> Vec<u8> {
+    use ow_assets::wwise::{
+        HIRC_ACTION, HIRC_ACTION_PLAY, HIRC_EVENT, HIRC_SOUND, HIRC_SWITCH_CNTR, SWITCH_GROUP_GROUND_TEXTURES,
+        SWITCH_PM_CONCRETE, SWITCH_PM_SNOW, fnv1_32,
+    };
+
+    let bank_id = fnv1_32("Synth_P3_Surface_Switch_Bank");
+    let wav_snow = build_pcm16_wav(48_000, 1, &[16_384, 16_384]); // +0.5
+    let wav_concrete = build_pcm16_wav(48_000, 1, &[-16_384, -16_384]); // -0.5
+
+    let mut data = Vec::new();
+    let mut didx = Vec::new();
+    for (sid, w) in [(201u32, &wav_snow), (202u32, &wav_concrete)] {
+        let off = data.len() as u32;
+        data.extend_from_slice(w);
+        didx.extend_from_slice(&sid.to_le_bytes());
+        didx.extend_from_slice(&off.to_le_bytes());
+        didx.extend_from_slice(&(w.len() as u32).to_le_bytes());
+    }
+
+    let mut sw_body = Vec::new();
+    sw_body.extend_from_slice(&50u32.to_le_bytes());
+    sw_body.extend_from_slice(&[0, 0]);
+    sw_body.extend_from_slice(&0u32.to_le_bytes());
+    sw_body.extend_from_slice(&0u32.to_le_bytes());
+    sw_body.extend_from_slice(&[0, 0]);
+    sw_body.extend_from_slice(&[0, 0, 0]);
+    sw_body.extend_from_slice(&[0; 9]);
+    sw_body.extend_from_slice(&0u32.to_le_bytes());
+    sw_body.extend_from_slice(&0u16.to_le_bytes());
+    sw_body.extend_from_slice(&0u32.to_le_bytes());
+    sw_body.extend_from_slice(&SWITCH_GROUP_GROUND_TEXTURES.to_le_bytes());
+    sw_body.extend_from_slice(&SWITCH_PM_CONCRETE.to_le_bytes());
+    sw_body.push(0);
+    sw_body.extend_from_slice(&2u32.to_le_bytes());
+    sw_body.extend_from_slice(&10u32.to_le_bytes());
+    sw_body.extend_from_slice(&11u32.to_le_bytes());
+    sw_body.extend_from_slice(&2u32.to_le_bytes());
+    sw_body.extend_from_slice(&SWITCH_PM_SNOW.to_le_bytes());
+    sw_body.extend_from_slice(&1u32.to_le_bytes());
+    sw_body.extend_from_slice(&10u32.to_le_bytes());
+    sw_body.extend_from_slice(&SWITCH_PM_CONCRETE.to_le_bytes());
+    sw_body.extend_from_slice(&1u32.to_le_bytes());
+    sw_body.extend_from_slice(&11u32.to_le_bytes());
+    sw_body.extend_from_slice(&2u32.to_le_bytes());
+    for cid in [10u32, 11u32] {
+        sw_body.extend_from_slice(&cid.to_le_bytes());
+        sw_body.extend_from_slice(&[0, 0]);
+        sw_body.extend_from_slice(&1u32.to_le_bytes());
+        sw_body.extend_from_slice(&0u32.to_le_bytes());
+        sw_body.extend_from_slice(&0u32.to_le_bytes());
+    }
+
+    let mut hirc = Vec::new();
+    hirc.extend_from_slice(&6u32.to_le_bytes());
+    for (id, src) in [(10u32, 201u32), (11u32, 202u32)] {
+        hirc.push(HIRC_SOUND);
+        hirc.extend_from_slice(&16u32.to_le_bytes());
+        hirc.extend_from_slice(&id.to_le_bytes());
+        hirc.extend_from_slice(&0x0001_0001u32.to_le_bytes());
+        hirc.extend_from_slice(&0u32.to_le_bytes());
+        hirc.extend_from_slice(&src.to_le_bytes());
+    }
+    hirc.push(HIRC_SWITCH_CNTR);
+    hirc.extend_from_slice(&(sw_body.len() as u32).to_le_bytes());
+    hirc.extend_from_slice(&sw_body);
+
+    hirc.push(HIRC_ACTION);
+    hirc.extend_from_slice(&17u32.to_le_bytes());
+    hirc.extend_from_slice(&20u32.to_le_bytes());
+    hirc.extend_from_slice(&HIRC_ACTION_PLAY.to_le_bytes());
+    hirc.extend_from_slice(&50u32.to_le_bytes());
+    hirc.extend_from_slice(&[0, 0, 4]);
+    hirc.extend_from_slice(&bank_id.to_le_bytes());
+
+    for ev_name in ["Play_Fs_Jump", "Play_Fs_Land"] {
+        hirc.push(HIRC_EVENT);
+        hirc.extend_from_slice(&12u32.to_le_bytes());
+        hirc.extend_from_slice(&fnv1_32(ev_name).to_le_bytes());
+        hirc.extend_from_slice(&1u32.to_le_bytes());
+        hirc.extend_from_slice(&20u32.to_le_bytes());
+    }
+
+    let chunk = |tag: &[u8; 4], payload: &[u8]| {
+        let mut c = Vec::with_capacity(8 + payload.len());
+        c.extend_from_slice(tag);
+        c.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        c.extend_from_slice(payload);
+        c
+    };
+    let mut bkhd = Vec::new();
+    bkhd.extend_from_slice(&62u32.to_le_bytes());
+    bkhd.extend_from_slice(&bank_id.to_le_bytes());
+    let mut bnk = Vec::new();
+    bnk.extend_from_slice(&chunk(b"BKHD", &bkhd));
+    bnk.extend_from_slice(&chunk(b"DIDX", &didx));
+    bnk.extend_from_slice(&chunk(b"DATA", &data));
+    bnk.extend_from_slice(&chunk(b"HIRC", &hirc));
+
+    let header_size = 20 + 4 + 24 + 4 + 4u32;
+    let data_offset = 8 + header_size;
+    let mut pck = Vec::new();
+    pck.extend_from_slice(b"AKPK");
+    pck.extend_from_slice(&header_size.to_le_bytes());
+    pck.extend_from_slice(&1u32.to_le_bytes());
+    pck.extend_from_slice(&4u32.to_le_bytes());
+    pck.extend_from_slice(&24u32.to_le_bytes());
+    pck.extend_from_slice(&4u32.to_le_bytes());
+    pck.extend_from_slice(&4u32.to_le_bytes());
+    pck.extend_from_slice(&0u32.to_le_bytes());
+    pck.extend_from_slice(&1u32.to_le_bytes());
+    pck.extend_from_slice(&bank_id.to_le_bytes());
+    pck.extend_from_slice(&1u32.to_le_bytes());
+    pck.extend_from_slice(&(bnk.len() as u32).to_le_bytes());
+    pck.extend_from_slice(&data_offset.to_le_bytes());
+    pck.extend_from_slice(&0u32.to_le_bytes());
+    pck.extend_from_slice(&0u32.to_le_bytes());
+    pck.extend_from_slice(&0u32.to_le_bytes());
+    pck.extend_from_slice(&bnk);
+    pck
+}
+
+#[test]
+fn p3_audio_menumap_combat_music_candidates_and_phaselock_loop_lifecycle() {
+    use crate::audio::cues::{PlayAudioBridge, PlayAudioCue, cue_candidates};
+    use crate::sim::Snapshot;
+    use crate::vfx::PhaselockOrb;
+
+    // 1. MenumapMusic first candidate is bank-verified Ak_Play_Mus_MainMenu_100 (never dead Play_Music_FrontEnd).
+    assert_eq!(cue_candidates(PlayAudioCue::MenumapMusic)[0], "Ak_Play_Mus_MainMenu_100");
+    assert_eq!(cue_candidates(PlayAudioCue::CombatMusic)[0], "Ak_Play_Mus_Slaughter_Bandit_126");
+    assert_eq!(cue_candidates(PlayAudioCue::PhaselockLoop), &["Ak_Play_FX_Player_Phaselock_Loop"]);
+
+    // 2. Synthetic PhaselockLoop starts on lock-on and stops cleanly on release.
+    let dir = std::env::temp_dir().join(format!("ow-host-p3-phaselock-loop-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let pck = build_p3_synth_pck(&[
+        ("Play_FX_Player_Phaselock_Loop", &[16_000, 16_000, -16_000, -16_000]),
+        ("Play_FX_Player_Phaselock_Collapse", &[24_000, -24_000]),
+    ]);
+    fs::write(dir.join("Audio_Banks.pck"), &pck).unwrap();
+
+    let mut bridge = PlayAudioBridge::new_headless(Some(&dir), 48_000, "Glacial_P");
+    assert!(!bridge.phaselock_loop_active());
+
+    let orb = PhaselockOrb::new([100.0, 200.0, 300.0], 55.0, 5.0).unwrap();
+    let mut locked = Snapshot::default();
+    locked.phaselock_orb = Some(orb);
+    bridge.sync_snapshot(&locked, 0.016);
+    assert!(bridge.phaselock_loop_active(), "PhaselockLoop must activate on lock-on");
+    assert_eq!(bridge.last_triggered_event(), Some("Ak_Play_FX_Player_Phaselock_Loop"));
+    assert_eq!(bridge.engine().mixer().lock().unwrap().loop_voice_count(), 1);
+
+    // Release orb -> loop stops immediately and PhaselockEnd fires.
+    let released = Snapshot::default();
+    bridge.sync_snapshot(&released, 0.016);
+    assert!(!bridge.phaselock_loop_active(), "PhaselockLoop must stop on release");
+    assert_eq!(bridge.engine().mixer().lock().unwrap().loop_voice_count(), 0);
+    assert_eq!(bridge.last_frame_cues(), &[PlayAudioCue::PhaselockEnd]);
+    assert_eq!(bridge.last_triggered_event(), Some("Ak_Play_FX_Player_Phaselock_Collapse"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn p3_audio_surface_aware_jump_land_switches_and_300_fall_threshold() {
+    use crate::audio::cues::{
+        FALL_MIN_SPEED_UU, PlayAudioBridge, PlayAudioCue, cue_switches_for_surface,
+    };
+    use crate::sim::{Snapshot, ViewPose};
+    use ow_assets::wwise::{
+        SWITCH_FIRST_PERSON, SWITCH_PM_CONCRETE, SWITCH_PM_DIRT, SWITCH_PM_METAL_SOLID, SWITCH_PM_SNOW,
+    };
+    use ow_core::units::Rotator;
+
+    assert_eq!(FALL_MIN_SPEED_UU, 300.0);
+
+    for (surface, expected_pm) in [
+        (FootstepSurface::Snow, SWITCH_PM_SNOW),
+        (FootstepSurface::Metal, SWITCH_PM_METAL_SOLID),
+        (FootstepSurface::Dirt, SWITCH_PM_DIRT),
+        (FootstepSurface::Concrete, SWITCH_PM_CONCRETE),
+    ] {
+        assert_eq!(cue_switches_for_surface(PlayAudioCue::Jump, surface), &[SWITCH_FIRST_PERSON, expected_pm]);
+        assert_eq!(cue_switches_for_surface(PlayAudioCue::Land, surface), &[SWITCH_FIRST_PERSON, expected_pm]);
+    }
+
+    // Verify Glacial_P bridge actually selects the PM_Snow SwitchCntr branch (+0.5 PCM) instead of PM_Concrete (-0.5)
+    // for BOTH Jump and Land!
+    let dir = std::env::temp_dir().join(format!("ow-host-p3-snow-jump-land-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("Audio_Banks.pck"), build_p3_surface_switch_pck()).unwrap();
+
+    let mut snow_bridge = PlayAudioBridge::new_headless(Some(&dir), 48_000, "Glacial_P");
+    assert_eq!(snow_bridge.footstep_surface(), FootstepSurface::Snow);
+    assert_eq!(snow_bridge.switches_for_cue(PlayAudioCue::Jump), &[SWITCH_FIRST_PERSON, SWITCH_PM_SNOW]);
+    assert_eq!(snow_bridge.switches_for_cue(PlayAudioCue::Land), &[SWITCH_FIRST_PERSON, SWITCH_PM_SNOW]);
+    assert!(snow_bridge.stats().prewarmed_clips > 0, "Jump/Land on Snow should prewarm");
+
+    assert!(snow_bridge.trigger(PlayAudioCue::Jump));
+    let mut jump_buf = [0.0f32; 4];
+    snow_bridge.engine().mixer().lock().unwrap().mix_into_stereo(&mut jump_buf);
+    assert!(jump_buf[0] > 0.05, "Glacial_P Jump must play +PM_Snow branch, got {}", jump_buf[0]);
+
+    assert!(snow_bridge.trigger(PlayAudioCue::Land));
+    let mut land_buf = [0.0f32; 4];
+    snow_bridge.engine().mixer().lock().unwrap().mix_into_stereo(&mut land_buf);
+    assert!(land_buf[0] > 0.05, "Glacial_P Land must play +PM_Snow branch, got {}", land_buf[0]);
+
+    // Verify non-jump fall below 300 uu/s (-200 uu/s) does NOT trigger Land, while >= 300 uu/s (-360 uu/s) DOES.
+    let mut snap = Snapshot::default();
+    snap.view = Some(ViewPose { eye: [0.0, 0.0, 200.0], rotation: Rotator::default(), fly: false });
+    assert_eq!(snow_bridge.sync_snapshot(&snap, 0.05), 0);
+
+    // Drop at -200 uu/s (-10 uu in 0.05 s) then touchdown -> silent (below 300 uu/s LandedMinVel).
+    snap.view = Some(ViewPose { eye: [0.0, 0.0, 190.0], rotation: Rotator::default(), fly: false });
+    assert_eq!(snow_bridge.sync_snapshot(&snap, 0.05), 0);
+    snap.view = Some(ViewPose { eye: [0.0, 0.0, 190.0], rotation: Rotator::default(), fly: false });
+    assert_eq!(snow_bridge.sync_snapshot(&snap, 0.05), 0);
+
+    // Drop at -360 uu/s (-18 uu in 0.05 s) then touchdown -> triggers Land once!
+    snap.view = Some(ViewPose { eye: [0.0, 0.0, 172.0], rotation: Rotator::default(), fly: false });
+    assert_eq!(snow_bridge.sync_snapshot(&snap, 0.05), 0);
+    snap.view = Some(ViewPose { eye: [0.0, 0.0, 172.0], rotation: Rotator::default(), fly: false });
+    assert_eq!(snow_bridge.sync_snapshot(&snap, 0.05), 1);
+    assert_eq!(snow_bridge.last_frame_cues(), &[PlayAudioCue::Land]);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn p3_audio_sprint_footsteps_emit_fs_run_at_faster_bobtime_cadence() {
+    use crate::audio::cues::{
+        FOOTSTEP_MIN_HORIZ_SPEED_UU, PlayAudioBridge, PlayAudioCue, SPRINT_FOOTSTEP_EVENT,
+    };
+    use crate::sim::{Snapshot, ViewPose};
+    use ow_core::units::Rotator;
+
+    assert_eq!(FOOTSTEP_MIN_HORIZ_SPEED_UU, 10.0);
+
+    let dir = std::env::temp_dir().join(format!("ow-host-p3-sprint-fs-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let pck = build_p3_synth_pck(&[
+        ("Play_Fs_Walk", &[8_192, 8_192]),
+        ("Play_Fs_Run", &[24_576, 24_576]),
+    ]);
+    fs::write(dir.join("Audio_Banks.pck"), &pck).unwrap();
+
+    // 1. Run (non-sprinting) at 440 uu/s over 2.0 s -> Ak_Play_Fs_Walk (~0.349 s cadence -> 5 or 6 steps).
+    let mut walk_bridge = PlayAudioBridge::new_headless(Some(&dir), 48_000, "Glacial_P");
+    assert!(walk_bridge.stats().prewarmed_clips >= 2, "Glacial_P should prewarm snow walk and sprint footsteps");
+    let mut snap = Snapshot::default();
+    snap.view = Some(ViewPose { eye: [0.0, 0.0, 100.0], rotation: Rotator::default(), fly: false });
+    walk_bridge.sync_snapshot(&snap, 0.02);
+
+    let mut walk_steps = 0usize;
+    let mut x = 0.0f32;
+    for _ in 0..100 {
+        x += 440.0 * 0.02;
+        snap.player_sprinting = false;
+        snap.view = Some(ViewPose { eye: [x, 0.0, 100.0], rotation: Rotator::default(), fly: false });
+        walk_bridge.sync_snapshot(&snap, 0.02);
+        if !walk_bridge.last_frame_cues().is_empty() {
+            assert_eq!(walk_bridge.last_frame_cues(), &[PlayAudioCue::FootstepSnow]);
+            assert_eq!(walk_bridge.last_triggered_event(), Some("Ak_Play_Fs_Walk"));
+            walk_steps += 1;
+        }
+    }
+
+    // 2. Sprint at 600 uu/s (player_sprinting = true) over 2.0 s -> Ak_Play_Fs_Run at faster cadence (~0.278 s).
+    let mut sprint_bridge = PlayAudioBridge::new_headless(Some(&dir), 48_000, "Glacial_P");
+    let mut ssnap = Snapshot::default();
+    ssnap.view = Some(ViewPose { eye: [0.0, 0.0, 100.0], rotation: Rotator::default(), fly: false });
+    sprint_bridge.sync_snapshot(&ssnap, 0.02);
+
+    let mut sprint_steps = 0usize;
+    let mut sx = 0.0f32;
+    for _ in 0..100 {
+        sx += 600.0 * 0.02;
+        ssnap.player_sprinting = true;
+        ssnap.view = Some(ViewPose { eye: [sx, 0.0, 100.0], rotation: Rotator::default(), fly: false });
+        sprint_bridge.sync_snapshot(&ssnap, 0.02);
+        if !sprint_bridge.last_frame_cues().is_empty() {
+            assert_eq!(sprint_bridge.last_frame_cues(), &[PlayAudioCue::FootstepSnow]);
+            assert_eq!(sprint_bridge.last_triggered_event(), Some(SPRINT_FOOTSTEP_EVENT));
+            sprint_steps += 1;
+        }
+    }
+
+    assert!(
+        sprint_steps > walk_steps && (5..=6).contains(&walk_steps) && (7..=8).contains(&sprint_steps),
+        "expected sprint ({sprint_steps}) strictly faster than walk ({walk_steps}) over 2.0 s"
+    );
+
+    // 3. Below 10 uu/s produces zero footsteps.
+    let mut slow_bridge = PlayAudioBridge::new_headless(Some(&dir), 48_000, "Glacial_P");
+    let mut slow_snap = Snapshot::default();
+    slow_snap.view = Some(ViewPose { eye: [0.0, 0.0, 100.0], rotation: Rotator::default(), fly: false });
+    slow_bridge.sync_snapshot(&slow_snap, 0.05);
+    let mut cx = 0.0f32;
+    for _ in 0..40 {
+        cx += 5.0 * 0.05; // 5 uu/s < 10 uu/s
+        slow_snap.view = Some(ViewPose { eye: [cx, 0.0, 100.0], rotation: Rotator::default(), fly: false });
+        assert_eq!(slow_bridge.sync_snapshot(&slow_snap, 0.05), 0);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn p3_audio_reload_notify_scheduling_emits_clip_out_then_clip_in_and_cancels_on_abort() {
+    use crate::anim::arms::ArmsAction;
+    use crate::audio::cues::{
+        PlayAudioBridge, RELOAD_NOTIFY_BASE_DURATION_SEC, RELOAD_NOTIFY_CLIP_IN_SEC,
+        RELOAD_NOTIFY_CLIP_OUT_SEC, RELOAD_NOTIFY_FAST_BASE_DURATION_SEC,
+        RELOAD_NOTIFY_FAST_CLIP_IN_SEC, RELOAD_NOTIFY_FAST_CLIP_OUT_SEC, ReloadNotifyKind,
+        ReloadNotifyScheduler, WeaponAudioProfile, WeaponManufacturerAudio,
+    };
+    use crate::loadout::WeaponFamily;
+    use crate::sim::{LoadoutHudView, PhaselockHudState, Snapshot};
+
+    // 1. Scheduler timing & fast-mode scaling + NaN safety.
+    let profile = WeaponAudioProfile {
+        family: WeaponFamily::Pistol,
+        manufacturer: WeaponManufacturerAudio::Maliwan,
+        is_etech: false,
+    };
+    let mut sched = ReloadNotifyScheduler::new();
+    sched.start(profile, RELOAD_NOTIFY_BASE_DURATION_SEC);
+    assert!((sched.clip_out_time() - RELOAD_NOTIFY_CLIP_OUT_SEC).abs() < 1e-5);
+    assert!((sched.clip_in_time() - RELOAD_NOTIFY_CLIP_IN_SEC).abs() < 1e-5);
+    assert!(sched.advance(f32::NAN).is_empty());
+    assert!(sched.advance(-0.5).is_empty());
+    assert!(sched.advance(0.30).is_empty());
+    assert_eq!(sched.advance(0.10), vec![ReloadNotifyKind::ClipOut]);
+    assert!(sched.advance(0.80).is_empty());
+    assert_eq!(sched.advance(0.20), vec![ReloadNotifyKind::ClipIn]);
+    assert!(!sched.is_active());
+
+    // Fast reload profile (0.209 s / 0.677 s).
+    sched.start(profile, RELOAD_NOTIFY_FAST_BASE_DURATION_SEC);
+    assert!((sched.clip_out_time() - RELOAD_NOTIFY_FAST_CLIP_OUT_SEC).abs() < 1e-5);
+    assert!((sched.clip_in_time() - RELOAD_NOTIFY_FAST_CLIP_IN_SEC).abs() < 1e-5);
+    assert!(sched.advance(0.20).is_empty());
+    assert_eq!(sched.advance(0.05), vec![ReloadNotifyKind::ClipOut]);
+    sched.cancel();
+    assert!(!sched.is_active());
+    assert!(sched.advance(1.0).is_empty(), "cancelled scheduler must not emit ClipIn");
+
+    // 2. Full PlayAudioBridge sync_snapshot round-trip on synthetic bank with Clip_Out + Clip_In.
+    let dir = std::env::temp_dir().join(format!("ow-host-p3-reload-notify-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let pck = build_p3_synth_pck(&[
+        ("Play_Wep_Pistol_Maliwan_Clip_Out", &[14_000, -14_000]),
+        ("Play_Wep_Pistol_Maliwan_Clip_In", &[22_000, -22_000]),
+    ]);
+    fs::write(dir.join("Audio_Banks.pck"), &pck).unwrap();
+
+    let hud = LoadoutHudView {
+        slot_index: 0,
+        slot_count: 4,
+        title: "Test Maliwan Pistol".to_string(),
+        manufacturer: "Maliwan".to_string(),
+        weapon_type: "Pistol".to_string(),
+        weapon_family: WeaponFamily::Pistol,
+        rarity_name: "Common".to_string(),
+        rarity_color: [0.9, 0.9, 0.9],
+        ammo_in_clip: Some(0),
+        ammo_clip_size: Some(12),
+        ammo_reserve: Some(60),
+        reloading: true,
+        crosshair_bloom: 0.0,
+        phaselock_label: "READY".to_string(),
+        phaselock: PhaselockHudState::default(),
+    };
+
+    let mut bridge = PlayAudioBridge::new_headless(Some(&dir), 48_000, "Glacial_P");
+    let mut reload_snap = Snapshot::default();
+    reload_snap.loadout_hud = Some(hud.clone());
+    reload_snap.arms_action = Some(ArmsAction::Reload);
+
+    // Rising edge arms scheduler without prematurely firing Clip_Out/Clip_In.
+    bridge.sync_snapshot(&reload_snap, 0.05);
+    assert!(bridge.reload_scheduler().is_active());
+    assert!(bridge.last_reload_notifies().is_empty());
+    assert_eq!(bridge.stats().total_triggered, 0);
+
+    // Advance past Clip_Out (0.371 s) -> emits ClipOut + triggers Maliwan Clip_Out.
+    let mut emitted_order = Vec::new();
+    let mut events_order = Vec::new();
+    for _ in 0..35 {
+        bridge.sync_snapshot(&reload_snap, 0.05);
+        for &n in bridge.last_reload_notifies() {
+            emitted_order.push(n);
+            if let Some(ev) = bridge.last_triggered_event() {
+                events_order.push(ev);
+            }
+        }
+    }
+    assert_eq!(emitted_order, vec![ReloadNotifyKind::ClipOut, ReloadNotifyKind::ClipIn]);
+    assert_eq!(
+        events_order,
+        vec!["Ak_Play_Wep_Pistol_Maliwan_Clip_Out", "Ak_Play_Wep_Pistol_Maliwan_Clip_In"]
+    );
+
+    // Start a second reload, let Clip_Out fire, then abort reload -> Clip_In must NEVER fire.
+    let mut idle_snap = Snapshot::default();
+    idle_snap.loadout_hud = Some(hud);
+    idle_snap.arms_action = Some(ArmsAction::Idle);
+    bridge.sync_snapshot(&idle_snap, 0.05);
+
+    bridge.sync_snapshot(&reload_snap, 0.05);
+    let mut saw_clip_out = false;
+    for _ in 0..10 {
+        bridge.sync_snapshot(&reload_snap, 0.05);
+        if bridge.last_reload_notifies().contains(&ReloadNotifyKind::ClipOut) {
+            saw_clip_out = true;
+            break;
+        }
+    }
+    assert!(saw_clip_out, "expected Clip_Out before abort");
+    assert!(bridge.reload_scheduler().is_active());
+
+    // Abort reload by returning to Idle -> cancels immediately; Clip_In never triggers.
+    bridge.sync_snapshot(&idle_snap, 0.05);
+    assert!(!bridge.reload_scheduler().is_active());
+    let triggered_after_abort = bridge.stats().total_triggered;
+    for _ in 0..30 {
+        bridge.sync_snapshot(&idle_snap, 0.05);
+        assert!(bridge.last_reload_notifies().is_empty());
+    }
+    assert_eq!(bridge.stats().total_triggered, triggered_after_abort);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore = "requires local Borderlands 2 installation"]
+fn real_install_verifies_p3_audio_menumap_combat_snow_sprint_reload_and_phaselock_loop() {
+    use crate::audio::cues::{
+        PlayAudioBridge, PlayAudioCue, SPRINT_FOOTSTEP_EVENT, WeaponManufacturerAudio, cue_candidates,
+        cue_switches_for_surface, weapon_reload_clip_in_candidates, weapon_reload_clip_out_candidates,
+    };
+    use crate::loadout::WeaponFamily;
+    use ow_assets::wwise::{SWITCH_FIRST_PERSON, SWITCH_PM_SNOW, SWITCH_THIRD_PERSON};
+
+    let cooked = real_bl2_cooked_dir();
+    assert!(cooked.is_dir(), "BL2 CookedPCConsole not found at {}", cooked.display());
+
+    let t_init = Instant::now();
+    let mut bridge = PlayAudioBridge::new_headless(Some(&cooked), 48_000, "Glacial_P");
+    let init_ms = t_init.elapsed().as_millis();
+    assert!(bridge.stats().prewarmed_clips > 0, "Glacial_P bridge must prewarm cues");
+
+    // Verify first snow step triggers from prewarmed cache in < 1 ms.
+    let t_step = Instant::now();
+    assert!(bridge.trigger(PlayAudioCue::FootstepSnow));
+    let step_us = t_step.elapsed().as_micros();
+    eprintln!("Glacial_P init={init_ms} ms, first prewarmed FootstepSnow={step_us} us");
+    assert!(step_us < 1_000, "first prewarmed snow step took {step_us} us, expected < 1000 us");
+
+    let store = bridge.engine().store().expect("WwiseAudioStore must be open");
+
+    // 1. Verify MenumapMusic, CombatMusic, FootstepSnow, Jump (snow), Land (snow), Ak_Play_Fs_Run (snow), PhaselockLoop.
+    let checks: &[(&str, &str, &[u32], Option<u32>)] = &[
+        ("MenumapMusic[0]", cue_candidates(PlayAudioCue::MenumapMusic)[0], &[], None),
+        ("MenumapMusic[1]", cue_candidates(PlayAudioCue::MenumapMusic)[1], &[], None),
+        ("CombatMusic[0]", cue_candidates(PlayAudioCue::CombatMusic)[0], &[], None),
+        ("CombatMusic[1]", cue_candidates(PlayAudioCue::CombatMusic)[1], &[], None),
+        ("CombatMusic[2]", cue_candidates(PlayAudioCue::CombatMusic)[2], &[], None),
+        ("CombatMusic[3]", cue_candidates(PlayAudioCue::CombatMusic)[3], &[], None),
+        ("FootstepSnow", "Ak_Play_Fs_Walk", &[SWITCH_FIRST_PERSON, SWITCH_PM_SNOW], Some(SWITCH_PM_SNOW)),
+        ("SprintSnow", SPRINT_FOOTSTEP_EVENT, &[SWITCH_FIRST_PERSON, SWITCH_PM_SNOW], Some(SWITCH_PM_SNOW)),
+        (
+            "JumpSnow",
+            "Ak_Play_Fs_Jump",
+            cue_switches_for_surface(PlayAudioCue::Jump, FootstepSurface::Snow),
+            Some(SWITCH_PM_SNOW),
+        ),
+        (
+            "LandSnow",
+            "Ak_Play_Fs_Land",
+            cue_switches_for_surface(PlayAudioCue::Land, FootstepSurface::Snow),
+            Some(SWITCH_PM_SNOW),
+        ),
+        ("PhaselockLoop", cue_candidates(PlayAudioCue::PhaselockLoop)[0], &[SWITCH_FIRST_PERSON], None),
+    ];
+
+    for &(label, ev, switches, expected_sw) in checks {
+        let trace = store
+            .resolve_event_trace_with_switches(ev, switches)
+            .unwrap_or_else(|| panic!("{label} ({ev}) failed to resolve in Audio_Banks.pck"));
+        assert!(!trace.sources.is_empty(), "{label} ({ev}) resolved 0 sources");
+        for ms in &trace.matched_switches {
+            assert_ne!(ms.matched_switch, Some(SWITCH_THIRD_PERSON), "{label} ({ev}) hit ThirdPerson");
+        }
+        if let Some(req_sw) = expected_sw {
+            assert!(
+                trace.matched_switches.iter().any(|ms| ms.matched_switch == Some(req_sw)),
+                "{label} ({ev}) did not match expected switch 0x{req_sw:08x}"
+            );
+        }
+        let wem = store.read_wem(&trace.sources[0]).expect("read_wem");
+        let clip = decode_wem_to_pcm(&wem).expect("decode_wem_to_pcm");
+        let peak = clip.peak_amplitude();
+        assert!(clip.frame_count() > 0 && clip.samples.iter().all(|s| s.is_finite()));
+        assert!(peak > 0.005 && peak <= 2.5, "unexpected peak {peak} for {label} ({ev})");
+        eprintln!(
+            "  P3-OK {:<16} | {:<38} | bank={:<26} | srcs={:>2} | {}Hz {}c | dur={} ms | peak={}",
+            label,
+            ev,
+            trace.bank_name.as_deref().unwrap_or("-"),
+            trace.sources.len(),
+            clip.sample_rate,
+            clip.channels,
+            ow_core::fmt::fmt_f(clip.duration_seconds() * 1_000.0, 1),
+            ow_core::fmt::fmt_f(f64::from(peak), 4),
+        );
+    }
+
+    // 2. Verify all weapon_reload_clip_out_candidates & weapon_reload_clip_in_candidates resolve cleanly.
+    let families = [
+        WeaponFamily::Pistol,
+        WeaponFamily::Smg,
+        WeaponFamily::AssaultRifle,
+        WeaponFamily::Shotgun,
+        WeaponFamily::SniperRifle,
+        WeaponFamily::Launcher,
+    ];
+    let mfgs = [
+        WeaponManufacturerAudio::Maliwan,
+        WeaponManufacturerAudio::Vladof,
+        WeaponManufacturerAudio::Jakobs,
+        WeaponManufacturerAudio::Hyperion,
+        WeaponManufacturerAudio::Dahl,
+        WeaponManufacturerAudio::Torgue,
+        WeaponManufacturerAudio::Bandit,
+        WeaponManufacturerAudio::Tediore,
+        WeaponManufacturerAudio::Unknown,
+    ];
+    for fam in families {
+        for mfg in mfgs {
+            for &ev in weapon_reload_clip_out_candidates(fam, mfg)
+                .iter()
+                .chain(weapon_reload_clip_in_candidates(fam, mfg).iter())
+            {
+                let trace = store
+                    .resolve_event_trace_with_switches(ev, &[SWITCH_FIRST_PERSON])
+                    .unwrap_or_else(|| panic!("reload notify event {ev} ({fam:?}/{mfg:?}) failed to resolve"));
+                assert!(!trace.sources.is_empty(), "{ev} resolved 0 sources");
+            }
+        }
+    }
+    eprintln!("P3-AUDIO REAL BL2 VERIFICATION: ALL CHECKS PASSED");
 }
