@@ -67,10 +67,13 @@ use ow_attr::api::{AttrWorld, EvalCx};
 use ow_balance::types::{
     AwesomeLevel, BalanceSnapshot, ExpLevel, GameStage, LevelCapUpgrades, OpLevel, PlayerCount, Playthrough,
 };
-use ow_combat::firing::{Burst, Offset};
+use ow_combat::firing::{
+    AccuracyPool, Burst, Kick, KickData, Offset, Vec3 as CombatVec3, accuracy_offset,
+    momentum_velocity,
+};
 use ow_combat::hit::shot::{BulletImpactOutcome, ImpactRecord, plan_shot, process_instant_hit_bullet};
 use ow_combat::hit::{CombatState, HitReport, ShotParts, hit_with};
-use ow_core::num::{cos_f64, sin_f64, sqrt_f64, trunc_i32_f64};
+use ow_core::num::{atan_f64, cos_f64, sin_f64, sqrt_f64, tan_f64, trunc_i32_f64};
 use ow_core::rand::{CrtStream, GameRng, frand_f32};
 use ow_core::units::Rotator;
 use ow_core::{DetMap, DetSet, NotYet, ParityMode};
@@ -1395,6 +1398,18 @@ pub struct Gun {
     hyperion_decay_accum: f64,
     /// Pending Tediore reload-throw request queued by [`Gun::begin_reload`].
     pending_tediore_throw: Option<TedioreThrowRequest>,
+    /// Player accuracy pool (`D_Resourcepools.PlayerPools.AccuracyPool`: min `2°`, max `12°`, `-8°/s` after `0.2 s`).
+    accuracy_pool: AccuracyPool,
+    /// Native view kick state (`ow_combat::firing::Kick`: linear target decay + `WeaponKickSpeed` chase).
+    kick: Kick,
+    /// Active weapon kick tuning (`ow_combat::firing::KickData`).
+    kick_data: KickData,
+    /// Per-shot accuracy impulse in degrees added to `accuracy_pool` and `kick` on each shot (default `2.5°`).
+    per_shot_accuracy_impulse: f64,
+    /// Current ADS zoom effect in `0.0..=1.0` (`0.0` hip, `1.0` full ADS: pool cone vanishes by `1 - zoom_effect`).
+    zoom_effect: f64,
+    /// Deterministic shot sequence counter for kick split draws without perturbing `CrtStream::FiringSpread`.
+    kick_shot_seq: u64,
 }
 
 /// The refire time counts as up within this much of zero, seconds: an interval that is a whole number of steps
@@ -1433,6 +1448,22 @@ impl Gun {
             hyperion_sustained_shots: 0,
             hyperion_decay_accum: 0.0,
             pending_tediore_throw: None,
+            accuracy_pool: AccuracyPool::default(),
+            kick: Kick::default(),
+            kick_data: KickData {
+                up: 1.0,
+                down: 0.0,
+                left: 0.5,
+                right: 0.5,
+                min_vertical: 0.5,
+                min_horizontal: 0.0,
+                speed: 8.0,
+                recovery_time: 0.35,
+                zoom_multiplier: 1.0,
+            },
+            per_shot_accuracy_impulse: 2.5,
+            zoom_effect: 0.0,
+            kick_shot_seq: 0,
         }
     }
 
@@ -1545,6 +1576,66 @@ impl Gun {
 
     pub fn set_aiming_down_sights(&mut self, ads: bool) {
         self.aiming_down_sights = ads;
+        self.zoom_effect = if ads { 1.0 } else { 0.0 };
+    }
+
+    /// Read-only access to the weapon's live [`AccuracyPool`] (`ow_combat::firing::AccuracyPool`).
+    pub fn accuracy_pool(&self) -> &AccuracyPool {
+        &self.accuracy_pool
+    }
+
+    /// Mutable access to the weapon's [`AccuracyPool`] for applying weapon-type external accuracy slot scales.
+    pub fn accuracy_pool_mut(&mut self) -> &mut AccuracyPool {
+        &mut self.accuracy_pool
+    }
+
+    /// Read-only access to the weapon's live [`Kick`] state (`ow_combat::firing::Kick`).
+    pub fn kick(&self) -> &Kick {
+        &self.kick
+    }
+
+    /// Active [`KickData`] parameters (`WeaponKickSpeed`, `WeaponKickRecoveryTime`, directional weights).
+    pub fn kick_data(&self) -> &KickData {
+        &self.kick_data
+    }
+
+    /// Configures per-weapon [`KickData`] parameters.
+    pub fn set_kick_data(&mut self, data: KickData) {
+        self.kick_data = data;
+    }
+
+    /// Sets `PerShotAccuracyImpulse` in degrees (non-finite inputs ignored).
+    pub fn set_per_shot_accuracy_impulse(&mut self, impulse_deg: f64) {
+        if impulse_deg.is_finite() {
+            self.per_shot_accuracy_impulse = impulse_deg;
+        }
+    }
+
+    /// Updates continuous `ZoomEffect` in `0.0..=1.0` (`0.0` hip, `1.0` fully zoomed where accuracy pool cone vanishes).
+    pub fn set_zoom_effect(&mut self, zoom_effect: f64) {
+        if zoom_effect.is_finite() {
+            self.zoom_effect = zoom_effect.clamp(0.0, 1.0);
+        }
+    }
+
+    /// Advances [`AccuracyPool`] and [`Kick`] by `dt` seconds without advancing trigger cooldowns.
+    pub fn tick_accuracy_and_kick(&mut self, dt: f64) {
+        self.accuracy_pool.tick(dt);
+        self.kick.tick(dt, &self.kick_data);
+    }
+
+    /// Computes one shot's accuracy-pool aim offset in rotator units (`ow_combat::firing::accuracy_offset`, vanishing
+    /// at full ADS by `1.0 - zoom_effect`).
+    pub fn accuracy_pool_offset(&self, r1: f64, r2: f64) -> Offset {
+        accuracy_offset(self.accuracy_pool.value, self.zoom_effect, r1, r2)
+    }
+
+    /// Current view kick `(pitch_deg, yaw_deg)` converted from rotator units (`182.0444` ru/deg).
+    pub fn current_kick_degrees(&self) -> (f64, f64) {
+        (
+            self.kick.current_pitch * (360.0 / 65536.0),
+            self.kick.current_yaw * (360.0 / 65536.0),
+        )
     }
 
     pub fn hyperion_sustained_shots(&self) -> u32 {
@@ -1760,6 +1851,11 @@ impl Gun {
             self.cooldown -= dt;
         }
 
+        if dt > 0.0 && dt.is_finite() {
+            self.accuracy_pool.tick(dt);
+            self.kick.tick(dt, &self.kick_data);
+        }
+
         // Auto-reload on the refire tick after an emptying shot (`AbortRefireShared`).
         if self.auto_reload_pending && self.cooldown <= READY {
             self.auto_reload_pending = false;
@@ -1828,6 +1924,13 @@ impl Gun {
                     self.hyperion_sustained_shots.saturating_add(1).min(HYPERION_MAX_SUSTAINED_SHOTS);
                 self.hyperion_decay_accum = 0.0;
             }
+
+            let impulse = self.per_shot_accuracy_impulse;
+            self.accuracy_pool.impulse(impulse);
+            let kick_ru = Kick::amount(impulse, self.zoom_effect, self.kick_data.zoom_multiplier);
+            let r2 = if self.kick_shot_seq.is_multiple_of(2) { 0.75 } else { 0.25 };
+            self.kick_shot_seq = self.kick_shot_seq.wrapping_add(1);
+            self.kick.add(kick_ru, &self.kick_data, 1.0, 0.85, r2);
 
             if let Some(ref mut ammo) = self.ammo {
                 if ammo.shot_cost > 0 {
@@ -2250,26 +2353,106 @@ pub const ADS_IN_DURATION_S: f32 = 0.20;
 /// is `0.2` with `ZoomedRate = 1.0`.
 pub const ADS_OUT_DURATION_S: f32 = 0.20;
 
-/// Spread multiplier at full ADS (`blend = 1.0`; `1.0` at hip; host stand-in, UNVERIFIED).
-pub const ADS_SPREAD_MIN_MULT: f32 = 0.28;
+/// Running Borderlands 2 vertical `DefaultFOV` at profile FOV setting `90°`, degrees
+/// (`docs/verification/WEAPON_VISUALS.md` section 24: `77.552°`).
+pub const BL2_LIVE_DEFAULT_FOV_DEG: f32 = 77.552;
 
-/// Recoil multiplier at full ADS (`blend = 1.0`; `1.0` at hip; host stand-in, UNVERIFIED).
-pub const ADS_RECOIL_MIN_MULT: f32 = 0.62;
+/// Global `GD_Globals.DefaultFOV` reference angle, degrees (`NATIVE_PLAYER_MOVEMENT.md` section 18).
+pub const BL2_GLOBAL_DEFAULT_FOV_DEG: f32 = 70.0;
 
-/// Melee strike windup time before the active hit window opens, seconds (host stand-in, UNVERIFIED).
-pub const MELEE_WINDUP_S: f32 = 0.07;
+/// Reference profile FOV setting at which [`BL2_LIVE_DEFAULT_FOV_DEG`] was measured, degrees.
+pub const BL2_REFERENCE_FOV_SETTING_DEG: f32 = 90.0;
 
-/// Melee strike recovery time after the hit window before another swing may start, seconds (host stand-in, UNVERIFIED).
-pub const MELEE_RECOVERY_S: f32 = 0.45;
+/// Default 16:9 viewport aspect ratio for [`AdsState::effective_fov_deg`].
+pub const BL2_DEFAULT_ASPECT_RATIO: f32 = 16.0 / 9.0;
 
-/// Total melee swing cycle duration (`MELEE_WINDUP_S + MELEE_RECOVERY_S`), seconds (host stand-in, UNVERIFIED).
+/// Default zoomed recoil animation scale (`WeaponTypeDefinition.ZoomedRecoilAnimScale = 0.1`,
+/// `docs/verification/NATIVE_WEAPON_TRIGGER_AMMO.md` section 5).
+pub const DEFAULT_ZOOMED_RECOIL_ANIM_SCALE: f32 = 0.1;
+
+/// Maliwan weapon zoomed recoil animation scale (`ZoomedRecoilAnimScale = 0.9`).
+pub const MALIWAN_ZOOMED_RECOIL_ANIM_SCALE: f32 = 0.9;
+
+/// Accuracy pool cone multiplier at full ADS (`1.0 - ZoomEffect = 0.0`, `NATIVE_WEAPON_TRIGGER_AMMO.md` section 4A).
+pub const ADS_SPREAD_MIN_MULT: f32 = 0.0;
+
+/// Default recoil animation multiplier at full ADS (`DEFAULT_ZOOMED_RECOIL_ANIM_SCALE = 0.1`).
+pub const ADS_RECOIL_MIN_MULT: f32 = DEFAULT_ZOOMED_RECOIL_ANIM_SCALE;
+
+/// Melee strike windup time before the active hit window opens, seconds.
+///
+/// Confirmed in running `Borderlands2.exe` (`docs/verification/CONTROLS.md`, 2026-11-07 `bl-sdk` sessions):
+/// the hit behaviour ran `0.29..=0.30 s` after pressing `V` on `15/15` swings.
+pub const MELEE_WINDUP_S: f32 = 0.30;
+
+/// Melee strike recovery time after the hit window before another swing may start, seconds
+/// (`0.70 s` total lockout minus `0.30 s` windup = `0.40 s`, matching 21 keys / 30 fps `Melee` clip;
+/// `docs/verification/CONTROLS.md`).
+pub const MELEE_RECOVERY_S: f32 = 0.40;
+
+/// Total melee swing lockout duration (`MELEE_WINDUP_S + MELEE_RECOVERY_S = 0.70 s`), confirmed across `15/15`
+/// live swings in `Borderlands2.exe` (`docs/verification/CONTROLS.md`).
 pub const MELEE_TOTAL_DURATION_S: f32 = MELEE_WINDUP_S + MELEE_RECOVERY_S;
 
 /// Melee strike reach in Unreal Units (host stand-in, UNVERIFIED).
 pub const MELEE_RANGE_UU: f32 = 185.0;
 
-/// Melee strike knockback impulse distance in Unreal Units (host stand-in, UNVERIFIED).
-pub const MELEE_KNOCKBACK_UU: f32 = 260.0;
+/// Live-confirmed horizontal melee knockback momentum (`10,000` away from Maya; `docs/verification/CONTROLS.md`).
+pub const MELEE_KNOCKBACK_MOMENTUM: f32 = 10_000.0;
+
+/// Reference pawn mass for converting [`MELEE_KNOCKBACK_MOMENTUM`] into velocity (`10,000 / 100 = 100 uu/s`).
+pub const MELEE_DEFAULT_TARGET_MASS: f32 = 100.0;
+
+/// Horizontal melee knockback velocity at [`MELEE_DEFAULT_TARGET_MASS`] (`100.0 uu/s`).
+pub const MELEE_KNOCKBACK_VELOCITY_UU_PER_S: f32 =
+    MELEE_KNOCKBACK_MOMENTUM / MELEE_DEFAULT_TARGET_MASS;
+
+/// Melee strike knockback impulse velocity at standard mass (`100.0 uu/s` from `10,000` momentum / Mass `100`,
+/// `docs/verification/CONTROLS.md`).
+pub const MELEE_KNOCKBACK_UU: f32 = MELEE_KNOCKBACK_VELOCITY_UU_PER_S;
+
+/// Whether melee swings remain usable while downed in Fight For Your Life (`true`, live-confirmed 2/2 swings ~6 s
+/// after Maya went down; `docs/verification/CONTROLS.md`).
+pub const MELEE_USABLE_WHILE_DOWNED: bool = true;
+
+/// Computes Borderlands 2's horizontal camera FOV at full ADS zoom using the live-confirmed vertical tangent-scale
+/// formula (`docs/verification/WEAPON_VISUALS.md` section 24, `OpenWillowMovement::AimedFov`):
+///
+/// Scales `zoom_fov_deg` in tangent space by `tan(LiveDefaultFov / 2) / tan(70 / 2) * tan(fov_setting / 2) / tan(90 / 2)`
+/// as a vertical angle, then widens by viewport `aspect` into the horizontal camera angle:
+/// - AR (`zoom = 45°`, `aspect = 16/9`, `setting = 90°`) -> `~80.4°` horizontal (live 4° turn: `~79.5°`)
+/// - Shotgun (`zoom = 60°`, `aspect = 16/9`, `setting = 90°`) -> `~99.3°` horizontal (live 4° turn: `~98.5°`)
+/// - Falls back to `fallback_deg` when any angle is outside `(1, 180)` or non-finite, or `aspect <= 0`.
+///
+/// **Status (`AGENTS.md` rule 7):** Confirmed at 1280x720, setting 90, zoom 45 & 60 (`WEAPON_VISUALS.md` section 24);
+/// scaling with other FOV settings, aspects, or other zoom values is **UNVERIFIED**.
+pub fn aimed_fov_deg_vertical_tangent(
+    zoom_fov_deg: f32,
+    aspect: f32,
+    bl2_fov_setting_deg: f32,
+    fallback_deg: f32,
+) -> f32 {
+    let is_angle = |deg: f32| deg.is_finite() && deg > 1.0 && deg < 180.0;
+    if !is_angle(zoom_fov_deg)
+        || !is_angle(bl2_fov_setting_deg)
+        || !aspect.is_finite()
+        || aspect <= 0.0
+    {
+        return fallback_deg;
+    }
+    let tan_half = |deg: f64| tan_f64(deg.to_radians() * 0.5);
+    let scale = (tan_half(f64::from(BL2_LIVE_DEFAULT_FOV_DEG))
+        / tan_half(f64::from(BL2_GLOBAL_DEFAULT_FOV_DEG)))
+        * (tan_half(f64::from(bl2_fov_setting_deg))
+            / tan_half(f64::from(BL2_REFERENCE_FOV_SETTING_DEG)));
+    let horiz_rad = 2.0 * atan_f64(tan_half(f64::from(zoom_fov_deg)) * scale * f64::from(aspect));
+    let deg = horiz_rad.to_degrees() as f32;
+    if is_angle(deg) {
+        deg
+    } else {
+        fallback_deg
+    }
+}
 
 /// Base melee damage multiplier constant for [`melee_base_damage`].
 ///
@@ -2598,41 +2781,42 @@ pub fn ads_spread_modifier(sight_part: Option<&str>) -> f32 {
     }
 }
 
-/// First-person foreground weapon/arms FOV (`pc.GetFOVAngleForeground()`) in degrees for each
+/// Cooked horizontal `GlobalsDefinition.UnarmedFirstPersonFOV` in degrees
+/// (`docs/verification/NATIVE_WEAPON_VISUALS.md` section 4).
+pub const UNARMED_FIRST_PERSON_FOV_DEG: f32 = 60.0;
+
+/// First-person foreground weapon/arms FOV (`WeaponTypeDefinition.FirstPersonMeshFOV`) in degrees for each
 /// Borderlands 2 [`WeaponFamily`].
 ///
-/// AI-assisted (Antigravity / Gemini 4 Neon). Lane WF1 (`lane/wf1-native-scopes-and-ads-parity`).
-///
 /// **Verification status (`AGENTS.md` rule 7):**
-/// - `WeaponFamily::Pistol` (`60.0°`) and `WeaponFamily::Shotgun` (`45.0°`): **live-confirmed** in
-///   running `Borderlands2.exe` (`docs/verification/WAVE_DE_REALGAME_PARITY.md`, 2026-12-13
-///   `bl-sdk` probe).
-/// - `WeaponFamily::Smg` (`55.0°`), `WeaponFamily::AssaultRifle` (`55.0°`),
-///   `WeaponFamily::SniperRifle` (`50.0°`), and `WeaponFamily::Launcher` (`50.0°`): **UNVERIFIED**
-///   host stand-in values in the `50.0°..=55.0°` band.
+/// - `WeaponFamily::Pistol` (`45.0°`), `WeaponFamily::Shotgun` (`45.0°`), `WeaponFamily::AssaultRifle` (`45.0°`),
+///   and `WeaponFamily::Smg` (`50.0°`): read from cooked `Startup.upk` `WeaponTypeDefinition.FirstPersonMeshFOV`
+///   and live-confirmed `ForegroundFOV` (`docs/verification/WEAPON_VISUALS.md` section 10,
+///   `docs/verification/NATIVE_WEAPON_VISUALS.md` section 4).
+/// - `WeaponFamily::SniperRifle` (`45.0°`) and `WeaponFamily::Launcher` (`45.0°`): **UNVERIFIED** host defaults
+///   matching base weapon `FirstPersonMeshFOV`.
 pub const fn foreground_fov_deg_for_family(family: WeaponFamily) -> f32 {
     match family {
-        WeaponFamily::Pistol => 60.0,
-        WeaponFamily::Shotgun => 45.0,
-        // UNVERIFIED host stand-ins (50.0..=55.0 deg; only Pistol 60.0 and Shotgun 45.0 confirmed live).
-        WeaponFamily::Smg => 55.0,
-        WeaponFamily::AssaultRifle => 55.0,
-        WeaponFamily::SniperRifle => 50.0,
-        WeaponFamily::Launcher => 50.0,
+        WeaponFamily::Pistol | WeaponFamily::Shotgun | WeaponFamily::AssaultRifle => 45.0,
+        WeaponFamily::Smg => 50.0,
+        // UNVERIFIED host defaults matching base weapon FirstPersonMeshFOV.
+        WeaponFamily::SniperRifle | WeaponFamily::Launcher => 45.0,
     }
 }
 
-/// Smooth Aim Down Sights (ADS) zoom, spread, recoil, and scoped-lens overlay controller
-/// (lanes WD1 / WE1; **UNVERIFIED** host stand-in presentation).
+/// Smooth Aim Down Sights (ADS) zoom, accuracy-pool scaling, recoil-anim scaling, and scoped-lens overlay controller
+/// (lanes WD1 / WE1 / P3-VIEWMODEL).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AdsState {
     pub aiming: bool,
     /// Normalized ADS transition blend in `0.0..=1.0` (`0.0` = hip-fire, `1.0` = fully aimed).
     pub blend: f32,
-    /// Target horizontal zoom FOV in degrees when fully aimed.
+    /// Weapon `ZoomedEndFOV` parameter in degrees when fully aimed.
     pub zoom_fov_deg: f32,
     weapon_family: WeaponFamily,
     optic_kind: WeaponOpticKind,
+    /// Per-weapon `ZoomedRecoilAnimScale` (`0.1` class default, `0.9` Maliwan; `NATIVE_WEAPON_TRIGGER_AMMO.md` sec 5).
+    zoomed_recoil_anim_scale: f32,
 }
 
 impl Default for AdsState {
@@ -2651,6 +2835,7 @@ impl AdsState {
             zoom_fov_deg: Self::zoom_fov_for(family, optic_kind),
             weapon_family: family,
             optic_kind,
+            zoomed_recoil_anim_scale: DEFAULT_ZOOMED_RECOIL_ANIM_SCALE,
         }
     }
 
@@ -2792,19 +2977,32 @@ impl AdsState {
         self.blend.is_finite() && self.blend >= 0.90
     }
 
-    /// Optical magnification ratio `(base_fov_deg / effective_fov_deg)` clamped to `1.0..=12.0` for scope HUD
-    /// readouts (**UNVERIFIED** host stand-in).
+    /// Optical magnification ratio `tan(GlobalDefaultFOV / 2) / tan(ZoomedEndFOV / 2)` eased along BL2's
+    /// `ZoomedFOVLerpPct = 0.35` raise curve, clamped to `1.0..=12.0` (`docs/verification/WEAPON_VISUALS.md`
+    /// section 24: matches live hip-to-zoom ratios `1.69x` Rifle `45°`, `1.21x` Shotgun `60°`, `1.50x` Pistol `50°`,
+    /// `2.44x` Sniper `32°`).
     pub fn zoom_magnification(&self, base_fov_deg: f32) -> f32 {
-        let base = if base_fov_deg.is_finite() && base_fov_deg > 0.0 {
+        let _base = if base_fov_deg.is_finite() && base_fov_deg > 1.0 && base_fov_deg < 180.0 {
             base_fov_deg
         } else {
-            90.0
+            BL2_REFERENCE_FOV_SETTING_DEG
         };
-        let eff = self.effective_fov_deg(base);
-        if !(eff.is_finite() && eff > 0.0) {
+        let zoom = if self.zoom_fov_deg.is_finite() && self.zoom_fov_deg > 1.0 && self.zoom_fov_deg < 180.0 {
+            self.zoom_fov_deg
+        } else {
+            return 1.0;
+        };
+        let b = self.zoom_effect();
+        let start = 1.0 - ADS_FOV_LERP_PCT;
+        let fov_t = ((b - start) / ADS_FOV_LERP_PCT).clamp(0.0, 1.0);
+        let s = f64::from(smoothstep_01(fov_t));
+        let tan_default = tan_f64(f64::from(BL2_GLOBAL_DEFAULT_FOV_DEG).to_radians() * 0.5);
+        let tan_zoom = tan_f64(f64::from(zoom).to_radians() * 0.5);
+        if !(tan_default.is_finite() && tan_zoom.is_finite() && tan_zoom > 1e-6) {
             return 1.0;
         }
-        let ratio = base / eff;
+        let full_mag = (tan_default / tan_zoom).clamp(1.0, 12.0);
+        let ratio = (1.0 + (full_mag - 1.0) * s) as f32;
         if ratio.is_finite() {
             ratio.clamp(1.0, 12.0)
         } else {
@@ -2812,42 +3010,85 @@ impl AdsState {
         }
     }
 
-    /// Effective horizontal FOV in degrees, following Borderlands 2's confirmed `ZoomedFOVLerpPct = 0.35` curve:
-    /// holds `base_fov_deg` during the initial 65% of the `0.20 s` weapon raise (`blend <= 0.65`), then smoothly
-    /// interpolates `base_fov_deg -> zoom_fov_deg` over the final 35% (`0.65..=1.0`; confirmed in running
-    /// `Borderlands2.exe` 2026-12-13 `bl-sdk` 16 ms zoom trace).
-    pub fn effective_fov_deg(&self, base_fov_deg: f32) -> f32 {
-        let base = if base_fov_deg.is_finite() && base_fov_deg > 0.0 {
-            base_fov_deg
-        } else {
-            90.0
-        };
-        let zoom = if self.zoom_fov_deg.is_finite() && self.zoom_fov_deg > 0.0 {
-            self.zoom_fov_deg
-        } else {
-            base
-        };
-        let b = if self.blend.is_finite() {
+    /// Configures `ZoomedRecoilAnimScale` (`0.1` default, `0.9` Maliwan; `NATIVE_WEAPON_TRIGGER_AMMO.md` section 5).
+    pub fn with_zoomed_recoil_anim_scale(mut self, scale: f32) -> Self {
+        self.set_zoomed_recoil_anim_scale(scale);
+        self
+    }
+
+    /// Updates `ZoomedRecoilAnimScale` in place (non-finite or negative values ignored).
+    pub fn set_zoomed_recoil_anim_scale(&mut self, scale: f32) {
+        if scale.is_finite() && scale >= 0.0 {
+            self.zoomed_recoil_anim_scale = scale.clamp(0.0, 2.0);
+        }
+    }
+
+    /// Active `ZoomedRecoilAnimScale` (`0.1` default, `0.9` Maliwan).
+    pub const fn zoomed_recoil_anim_scale(&self) -> f32 {
+        self.zoomed_recoil_anim_scale
+    }
+
+    /// Linear `ZoomEffect` in `0.0..=1.0` over `ZoomTime` (`0.20 s`, `NATIVE_WEAPON_TRIGGER_AMMO.md` section 4A).
+    pub fn zoom_effect(&self) -> f32 {
+        if self.blend.is_finite() {
             self.blend.clamp(0.0, 1.0)
         } else {
             0.0
+        }
+    }
+
+    /// Player accuracy-pool cone scale `1.0 - ZoomEffect`: `1.0` at hip, vanishing to `0.0` at full ADS
+    /// (`NATIVE_WEAPON_TRIGGER_AMMO.md` section 4A, `ow_combat::firing::accuracy_offset`).
+    pub fn accuracy_pool_scale(&self) -> f32 {
+        1.0 - self.zoom_effect()
+    }
+
+    /// Target horizontal world FOV at full ADS using Borderlands 2's live-confirmed vertical tangent-scale formula
+    /// ([`aimed_fov_deg_vertical_tangent`]; `WEAPON_VISUALS.md` section 24).
+    pub fn aimed_fov_deg_vertical_tangent(&self, base_fov_deg: f32, aspect: f32) -> f32 {
+        let base = if base_fov_deg.is_finite() && base_fov_deg > 1.0 && base_fov_deg < 180.0 {
+            base_fov_deg
+        } else {
+            BL2_REFERENCE_FOV_SETTING_DEG
         };
+        aimed_fov_deg_vertical_tangent(self.zoom_fov_deg, aspect, base, base)
+    }
+
+    /// Effective horizontal FOV in degrees for an explicit viewport `aspect`, following Borderlands 2's confirmed
+    /// `ZoomedFOVLerpPct = 0.35` hold-then-narrow curve and live-confirmed vertical tangent-scale target
+    /// ([`aimed_fov_deg_vertical_tangent`]; `WEAPON_VISUALS.md` section 24).
+    pub fn effective_fov_deg_with_aspect(&self, base_fov_deg: f32, aspect: f32) -> f32 {
+        let base = if base_fov_deg.is_finite() && base_fov_deg > 0.0 {
+            base_fov_deg
+        } else {
+            BL2_REFERENCE_FOV_SETTING_DEG
+        };
+        let target_zoom = self.aimed_fov_deg_vertical_tangent(base, aspect);
+        let b = self.zoom_effect();
         let start = 1.0 - ADS_FOV_LERP_PCT;
         let fov_t = ((b - start) / ADS_FOV_LERP_PCT).clamp(0.0, 1.0);
         let s = smoothstep_01(fov_t);
-        base + (zoom - base) * s
+        base + (target_zoom - base) * s
     }
 
-    /// Weapon spread multiplier: `1.0` at hip down to `0.28` at full ADS (**UNVERIFIED** host stand-in).
+    /// Effective horizontal FOV in degrees at default 16:9 aspect (`BL2_DEFAULT_ASPECT_RATIO`), following
+    /// Borderlands 2's confirmed `ZoomedFOVLerpPct = 0.35` curve and vertical tangent-scale `AimedFov` target
+    /// (`docs/verification/WEAPON_VISUALS.md` section 24: `~80.4°` AR `45°`, `~99.3°` Shotgun `60°` at `90°` hip).
+    pub fn effective_fov_deg(&self, base_fov_deg: f32) -> f32 {
+        self.effective_fov_deg_with_aspect(base_fov_deg, BL2_DEFAULT_ASPECT_RATIO)
+    }
+
+    /// Player accuracy-pool spread multiplier (`1.0 - ZoomEffect`: `1.0` at hip, vanishing to `0.0` at full ADS;
+    /// `NATIVE_WEAPON_TRIGGER_AMMO.md` section 4A).
     pub fn spread_multiplier(&self) -> f32 {
-        let s = self.smooth_blend();
-        1.0 + (ADS_SPREAD_MIN_MULT - 1.0) * s
+        self.accuracy_pool_scale()
     }
 
-    /// Weapon recoil multiplier: `1.0` at hip down to `0.62` at full ADS (**UNVERIFIED** host stand-in).
+    /// Zoomed recoil animation scale (`1.0 + (ZoomedRecoilAnimScale - 1.0) * ZoomEffect`: `1.0` at hip down to
+    /// `0.1` default / `0.9` Maliwan at full ADS; `NATIVE_WEAPON_TRIGGER_AMMO.md` section 5).
     pub fn recoil_multiplier(&self) -> f32 {
-        let s = self.smooth_blend();
-        1.0 + (ADS_RECOIL_MIN_MULT - 1.0) * s
+        let z = self.zoom_effect();
+        1.0 + (self.zoomed_recoil_anim_scale - 1.0) * z
     }
 }
 
@@ -2863,13 +3104,35 @@ pub enum MeleePhase {
 }
 
 /// Strike event emitted once when a [`MeleeState`] transitions from windup into its active hit window
-/// (**UNVERIFIED** host stand-in).
+/// (`docs/verification/CONTROLS.md`: windup `0.30 s`, lockout `0.70 s`, momentum `10,000`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MeleeStrikeEvent {
     pub range_uu: f32,
     pub damage: f32,
+    /// Horizontal knockback velocity at standard pawn mass (`100.0 uu/s` at Mass `100` from `10,000` momentum).
     pub knockback_uu: f32,
+    /// Live-confirmed horizontal melee knockback momentum (`10,000.0`; `docs/verification/CONTROLS.md`).
+    pub momentum: f32,
     pub stagger: bool,
+}
+
+impl MeleeStrikeEvent {
+    /// Computes horizontal knockback velocity in uu/s for a victim of mass `target_mass` via
+    /// `ow_combat::firing::momentum_velocity` (`momentum / mass`, e.g. `10,000 / 100 = 100 uu/s`).
+    pub fn knockback_velocity_uu_per_s(&self, target_mass: f32) -> f32 {
+        let m = if self.momentum.is_finite() && self.momentum >= 0.0 {
+            f64::from(self.momentum)
+        } else {
+            f64::from(MELEE_KNOCKBACK_MOMENTUM)
+        };
+        let mass = if target_mass.is_finite() {
+            f64::from(target_mass)
+        } else {
+            f64::from(MELEE_DEFAULT_TARGET_MASS)
+        };
+        let vel = momentum_velocity(&CombatVec3 { x: m, y: 0.0, z: 0.0 }, mass);
+        vel.x as f32
+    }
 }
 
 /// Borderlands 2 melee base damage formula:
@@ -2902,10 +3165,11 @@ pub fn melee_base_damage(player_level: u8, skill_melee_mult: f32, bladed_bonus: 
     }
 }
 
-/// First-person melee strike (`V`) state machine (lane WD1; **UNVERIFIED** host stand-in).
+/// First-person melee strike (`V`) state machine (`docs/verification/CONTROLS.md`).
 ///
-/// Lifecycle: `Ready` -> `trigger()` -> `Windup` (`0.07 s`) -> `Active` (emits [`MeleeStrikeEvent`] once) ->
-/// `Recovery` (`0.45 s`) -> `Ready`. Refuses overlapping swings while active.
+/// Lifecycle: `Ready` -> `trigger()` -> `Windup` (`0.30 s`, live-confirmed 15/15 swings) -> `Active` (emits
+/// [`MeleeStrikeEvent`] once with `10,000` momentum) -> `Recovery` (`0.40 s`, total `0.70 s` matching 21 keys / 30 fps
+/// `Melee` clip) -> `Ready`. Refuses overlapping swings while active; remains usable while downed in FFYL.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MeleeState {
     pub active_phase: MeleePhase,
@@ -2950,6 +3214,27 @@ impl MeleeState {
         self.active_phase != MeleePhase::Ready
     }
 
+    /// Returns whether a new melee swing can start now, including while `downed` in Fight For Your Life
+    /// (`MELEE_USABLE_WHILE_DOWNED == true`, confirmed live in `docs/verification/CONTROLS.md`).
+    pub fn can_trigger(&self, downed: bool) -> bool {
+        (!downed || MELEE_USABLE_WHILE_DOWNED)
+            && self.active_phase == MeleePhase::Ready
+            && self.cooldown_remaining_s <= 0.0
+    }
+
+    /// Starts a melee strike (usable both standing and downed in FFYL). Returns `false` if already swinging.
+    pub fn trigger_with_ffyl(
+        &mut self,
+        downed: bool,
+        bonus_damage_mult: f32,
+        bladed_bonus: f32,
+    ) -> bool {
+        if !self.can_trigger(downed) {
+            return false;
+        }
+        self.trigger_at_level(self.player_level, bonus_damage_mult, bladed_bonus)
+    }
+
     /// Starts a melee strike using the stored `player_level`, `bonus_damage_mult` (skill melee bonus), and
     /// `bladed_bonus` (e.g. `0.5` for a `+50%` bladed bayonet). Returns `false` if already swinging.
     pub fn trigger(&mut self, bonus_damage_mult: f32, bladed_bonus: f32) -> bool {
@@ -2972,7 +3257,7 @@ impl MeleeState {
     }
 
     /// Advances the melee swing by `dt` seconds (NaN/Inf-safe). Emits [`MeleeStrikeEvent`] exactly once when windup
-    /// (`0.07 s`) finishes and the active hit window opens.
+    /// (`0.30 s`) finishes and the active hit window opens.
     pub fn step(&mut self, dt: f32) -> Option<MeleeStrikeEvent> {
         if !(dt.is_finite() && dt > 0.0) {
             return None;
@@ -3000,6 +3285,7 @@ impl MeleeState {
                 range_uu: MELEE_RANGE_UU,
                 damage: self.pending_damage,
                 knockback_uu: MELEE_KNOCKBACK_UU,
+                momentum: MELEE_KNOCKBACK_MOMENTUM,
                 stagger: true,
             });
             if self.elapsed_s < MELEE_TOTAL_DURATION_S {
@@ -3351,25 +3637,31 @@ mod firing_profile_tests {
         assert!((ads.recoil_multiplier() - 1.0).abs() < 1e-4);
 
         // Halfway in (0.10 s of 0.20 s) -> blend == 0.50 (<= 0.65): weapon raises while world FOV still holds at hip FOV
-        // per confirmed BL2 `ZoomedFOVLerpPct = 0.35`; spread/recoil already smoothly tighten.
+        // per confirmed BL2 `ZoomedFOVLerpPct = 0.35`; accuracy pool cone (`1 - ZoomEffect = 0.5`) and recoil anim
+        // scale (`1 + (0.1 - 1) * 0.5 = 0.55`) tighten linearly with ZoomEffect.
         ads.set_aiming(true);
         ads.step(0.10);
         assert!((ads.blend - 0.5).abs() < 1e-4);
         assert!((ads.effective_fov_deg(90.0) - 90.0).abs() < 1e-3);
-        assert!((ads.spread_multiplier() - 0.64).abs() < 1e-3);
-        assert!((ads.recoil_multiplier() - 0.81).abs() < 1e-3);
+        assert!((ads.spread_multiplier() - 0.5).abs() < 1e-3);
+        assert!((ads.recoil_multiplier() - 0.55).abs() < 1e-3);
 
-        // Midpoint of the final 35% FOV lerp (blend = 0.65 + 0.175 = 0.825 -> 0.065 s further) -> smoothstep(0.5) = 0.5 -> FOV == 61.0.
+        // Midpoint of the final 35% FOV lerp (blend = 0.65 + 0.175 = 0.825 -> 0.065 s further) -> smoothstep(0.5) = 0.5.
+        let sniper_full_fov = aimed_fov_deg_vertical_tangent(32.0, BL2_DEFAULT_ASPECT_RATIO, 90.0, 90.0);
         ads.step(0.065);
         assert!((ads.blend - 0.825).abs() < 1e-4);
-        assert!((ads.effective_fov_deg(90.0) - 61.0).abs() < 1e-3);
+        assert!((ads.effective_fov_deg(90.0) - (90.0 + sniper_full_fov) * 0.5).abs() < 1e-3);
 
         // Full ADS after remaining 0.035 s -> blend == 1.0.
         ads.step(0.035);
         assert!((ads.blend - 1.0).abs() < 1e-5);
-        assert!((ads.effective_fov_deg(90.0) - 32.0).abs() < 1e-4);
-        assert!((ads.spread_multiplier() - 0.28).abs() < 1e-4);
-        assert!((ads.recoil_multiplier() - 0.62).abs() < 1e-4);
+        assert!((ads.effective_fov_deg(90.0) - sniper_full_fov).abs() < 1e-4);
+        assert!((ads.spread_multiplier() - 0.0).abs() < 1e-4);
+        assert!((ads.recoil_multiplier() - DEFAULT_ZOOMED_RECOIL_ANIM_SCALE).abs() < 1e-4);
+
+        // Maliwan ZoomedRecoilAnimScale = 0.9 preserves 90% recoil animation amplitude at full ADS.
+        ads.set_zoomed_recoil_anim_scale(MALIWAN_ZOOMED_RECOIL_ANIM_SCALE);
+        assert!((ads.recoil_multiplier() - 0.9).abs() < 1e-4);
 
         // NaN/Inf/negative dt are safe no-ops.
         ads.step(f32::NAN);
@@ -3403,6 +3695,8 @@ mod firing_profile_tests {
         let mut melee = MeleeState::new(10);
         assert_eq!(melee.active_phase, MeleePhase::Ready);
         assert!(!melee.is_swinging());
+        assert!(melee.can_trigger(false));
+        assert!(melee.can_trigger(true), "melee must remain usable while downed in FFYL");
         assert!(melee.trigger(0.5, 1.0));
         assert_eq!(melee.active_phase, MeleePhase::Windup);
         assert!(melee.hit_pending);
@@ -3410,21 +3704,23 @@ mod firing_profile_tests {
         // Cannot re-trigger while swinging.
         assert!(!melee.trigger(0.5, 1.0));
 
-        // During windup (< 0.07 s): no strike event yet.
-        assert!(melee.step(0.04).is_none());
+        // During windup (< 0.30 s, live-confirmed 15/15 swings): no strike event yet.
+        assert!(melee.step(0.20).is_none());
         assert_eq!(melee.active_phase, MeleePhase::Windup);
-        assert!(melee.swing_t > 0.0 && melee.swing_t < 0.2);
+        assert!(melee.swing_t > 0.2 && melee.swing_t < 0.35);
 
-        // Crossing 0.07 s opens active hit window and emits MeleeStrikeEvent once.
-        let strike = melee.step(0.04).expect("strike emitted after windup");
+        // Crossing 0.30 s opens active hit window and emits MeleeStrikeEvent once.
+        let strike = melee.step(0.11).expect("strike emitted after 0.30 s windup");
         assert_eq!(melee.active_phase, MeleePhase::Active);
         assert!(!melee.hit_pending);
         assert!((strike.range_uu - 185.0).abs() < 1e-4);
-        assert!((strike.knockback_uu - 260.0).abs() < 1e-4);
+        assert!((strike.momentum - 10_000.0).abs() < 1e-3);
+        assert!((strike.knockback_uu - 100.0).abs() < 1e-4);
+        assert!((strike.knockback_velocity_uu_per_s(100.0) - 100.0).abs() < 1e-4);
         assert!(strike.stagger);
         assert!((strike.damage - expected_lv10).abs() < 1e-3);
 
-        // Subsequent steps enter Recovery and emit no second strike; trigger stays refused.
+        // Subsequent steps enter Recovery (~0.40 s into swing) and emit no second strike; trigger stays refused.
         assert!(melee.step(0.10).is_none());
         assert_eq!(melee.active_phase, MeleePhase::Recovery);
         assert!(!melee.trigger(0.0, 0.0));
@@ -3433,12 +3729,12 @@ mod firing_profile_tests {
         assert!(melee.step(f32::NAN).is_none());
         assert_eq!(melee.active_phase, MeleePhase::Recovery);
 
-        // Finish remaining recovery (total 0.52 s = 0.07 + 0.45) -> returns to Ready and allows next swing.
-        assert!(melee.step(0.40).is_none());
+        // Finish remaining recovery (total 0.70 s = 0.30 + 0.40) -> returns to Ready and allows next swing (even downed).
+        assert!(melee.step(0.30).is_none());
         assert_eq!(melee.active_phase, MeleePhase::Ready);
         assert_eq!(melee.swing_t, 0.0);
         assert_eq!(melee.cooldown_remaining_s, 0.0);
-        assert!(melee.trigger(0.0, 0.0));
+        assert!(melee.trigger_with_ffyl(true, 0.0, 0.0));
     }
 
     #[test]
@@ -3647,7 +3943,9 @@ mod firing_profile_tests {
         scoped.blend = 1.0;
         assert!((scoped.scope_overlay_alpha() - 1.0).abs() < 1e-5);
         assert!(scoped.should_hide_viewmodel());
-        assert!((scoped.zoom_magnification(90.0) - (90.0 / 40.0)).abs() < 1e-4);
+        let expected_mag =
+            (tan_f64(35.0_f64.to_radians()) / tan_f64(20.0_f64.to_radians())) as f32;
+        assert!((scoped.zoom_magnification(90.0) - expected_mag).abs() < 1e-4);
 
         // Magnification clamps cleanly to 1.0..=12.0.
         scoped.zoom_fov_deg = 2.0;
@@ -3804,21 +4102,18 @@ mod firing_profile_tests {
 
     #[test]
     fn wf1_foreground_fov_deg_for_family_matches_live_confirmed_and_unverified_bounds() {
-        // Live-confirmed (`WAVE_DE_REALGAME_PARITY.md`: pc.GetFOVAngleForeground()).
-        assert_eq!(foreground_fov_deg_for_family(WeaponFamily::Pistol), 60.0);
+        // Cooked FirstPersonMeshFOV (`WEAPON_VISUALS.md` sec 10 & `NATIVE_WEAPON_VISUALS.md` sec 4).
+        assert_eq!(foreground_fov_deg_for_family(WeaponFamily::Pistol), 45.0);
         assert_eq!(foreground_fov_deg_for_family(WeaponFamily::Shotgun), 45.0);
+        assert_eq!(foreground_fov_deg_for_family(WeaponFamily::AssaultRifle), 45.0);
+        assert_eq!(foreground_fov_deg_for_family(WeaponFamily::Smg), 50.0);
+        assert_eq!(UNARMED_FIRST_PERSON_FOV_DEG, 60.0);
 
-        // UNVERIFIED families remain finite and strictly in 50.0..=55.0 deg.
-        for family in [
-            WeaponFamily::Smg,
-            WeaponFamily::AssaultRifle,
-            WeaponFamily::SniperRifle,
-            WeaponFamily::Launcher,
-        ] {
+        for family in [WeaponFamily::SniperRifle, WeaponFamily::Launcher] {
             let fov = foreground_fov_deg_for_family(family);
             assert!(
-                fov.is_finite() && (50.0..=55.0).contains(&fov),
-                "expected {family:?} foreground FOV in 50.0..=55.0, got {fov}"
+                fov.is_finite() && (45.0..=60.0).contains(&fov),
+                "expected {family:?} foreground FOV in 45.0..=60.0, got {fov}"
             );
         }
 
@@ -3829,5 +4124,72 @@ mod firing_profile_tests {
         assert!(ads.effective_fov_deg(foreground_fov_deg_for_family(WeaponFamily::Shotgun)).is_finite());
         assert!(ads.effective_fov_deg(f32::NAN).is_finite());
         assert!(ads.effective_fov_deg(f32::INFINITY).is_finite());
+    }
+
+    #[test]
+    fn p3_aimed_fov_vertical_tangent_matches_live_4deg_turn_measurements() {
+        let wide = 16.0_f32 / 9.0;
+        // Live 4-degree turn measurements (`WEAPON_VISUALS.md` section 24):
+        // AR (zoom 45) -> ~80.4 deg horizontal; Shotgun (zoom 60) -> ~99.3 deg horizontal at 90 deg setting.
+        let ar_fov = aimed_fov_deg_vertical_tangent(45.0, wide, 90.0, 90.0);
+        let sg_fov = aimed_fov_deg_vertical_tangent(60.0, wide, 90.0, 90.0);
+        assert!(
+            (ar_fov - 80.38).abs() < 0.2,
+            "AR 45 deg zoom must map to ~80.4 deg horiz at 16:9, got {ar_fov}"
+        );
+        assert!(
+            (sg_fov - 99.32).abs() < 0.2,
+            "Shotgun 60 deg zoom must map to ~99.3 deg horiz at 16:9, got {sg_fov}"
+        );
+        // Narrower aspect narrows aimed FOV; lower FOV setting narrows aimed FOV.
+        assert!(aimed_fov_deg_vertical_tangent(45.0, 4.0 / 3.0, 90.0, 90.0) < ar_fov);
+        assert!(aimed_fov_deg_vertical_tangent(45.0, wide, 70.0, 70.0) < ar_fov);
+        // Unusable inputs fall back cleanly.
+        assert_eq!(aimed_fov_deg_vertical_tangent(f32::NAN, wide, 90.0, 88.0), 88.0);
+        assert_eq!(aimed_fov_deg_vertical_tangent(0.5, wide, 90.0, 88.0), 88.0);
+        assert_eq!(aimed_fov_deg_vertical_tangent(45.0, 0.0, 90.0, 88.0), 88.0);
+
+        let mut ar_ads = AdsState::new(WeaponFamily::AssaultRifle);
+        ar_ads.set_aiming(true);
+        ar_ads.step(0.25);
+        assert!((ar_ads.effective_fov_deg(90.0) - ar_fov).abs() < 1e-3);
+
+        let mut sg_ads = AdsState::new(WeaponFamily::Shotgun);
+        sg_ads.set_aiming(true);
+        sg_ads.step(0.25);
+        assert!((sg_ads.effective_fov_deg(90.0) - sg_fov).abs() < 1e-3);
+    }
+
+    #[test]
+    fn p3_gun_wires_real_accuracy_pool_and_view_kick() {
+        let stats = WeaponStats::new(25.0, 0.10, Some(1.0), Some(4000.0));
+        let mut gun = Gun::new(Ok(stats));
+        gun.accuracy_pool_mut().reset(false);
+        assert_eq!(gun.accuracy_pool().min_value, 2.0);
+        assert_eq!(gun.accuracy_pool().max_value, 12.0);
+        assert_eq!(gun.accuracy_pool().idle_delay, 0.2);
+        assert_eq!(gun.accuracy_pool().idle_rate, -8.0);
+
+        // Fire one shot: pool rises by impulse (2.5 -> 4.5), kick target climbs.
+        let world = CollisionWorld::new(Vec::new());
+        let shot = gun.step(&world, true, [0.0; 3], Rotator::default(), 1.0 / 60.0, 1);
+        assert!(shot.is_some());
+        assert!((gun.accuracy_pool().value - 4.5).abs() < 1e-6);
+        assert!(gun.kick().target_pitch > 0.0);
+
+        // Hold for 0.15 s (< 0.20 s delay): pool stays at 4.5 while kick chases target.
+        gun.tick_accuracy_and_kick(0.15);
+        assert!((gun.accuracy_pool().value - 4.5).abs() < 1e-6);
+        assert!(gun.kick().current_pitch > 0.0);
+
+        // Wait 0.45 s more (total 0.60 s -> 0.40 s past delay -> -3.2 deg decay -> clamped at floor 2.0).
+        gun.tick_accuracy_and_kick(0.45);
+        assert!((gun.accuracy_pool().value - 2.0).abs() < 1e-6);
+
+        // At full ADS (`zoom_effect = 1.0`), accuracy_pool_offset vanishes to (0, 0).
+        gun.set_zoom_effect(1.0);
+        let zoomed_off = gun.accuracy_pool_offset(0.1, 0.9);
+        assert_eq!(zoomed_off.pitch, 0.0);
+        assert_eq!(zoomed_off.yaw, 0.0);
     }
 }
