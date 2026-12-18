@@ -1905,7 +1905,10 @@ impl LoadoutSlot {
     ) -> Self {
         let rarity_name = rarity_name.into();
         let rarity_color = rarity_color_for_band(&rarity_name);
-        let gun = Gun::new(Ok(stats.clone()));
+        let mut gun = Gun::new(Ok(stats.clone()));
+        let (impulse_deg, kick_data) = default_kick_profile_for_family(weapon_type);
+        gun.set_kick_data(kick_data);
+        gun.set_per_shot_accuracy_impulse(impulse_deg);
         let monetary_value = fallback_weapon_monetary_value(level, &rarity_name);
         Self {
             display_name: display_name.into(),
@@ -4154,6 +4157,10 @@ pub struct WeaponFeel {
     zoomed_recoil_anim_scale: f64,
     /// Current ADS `ZoomEffect` in `0.0..=1.0`.
     zoom_effect: f64,
+    /// Current controller FOV angle in degrees for `AddWeaponKick` `fov_ratio = tan(cur/2) / tan(def/2)`.
+    current_fov_deg: f64,
+    /// Reference `DefaultFOV` angle in degrees for `AddWeaponKick` (`BL2_GLOBAL_DEFAULT_FOV_DEG = 70.0`).
+    default_fov_deg: f64,
     /// Per-shot emissive glow impulse (`+0.25`, cap `5.0`, `0.2 s` hold, `3.5 / s` decay).
     glow_impulse: FiringGlowImpulse,
     equip_dip: Spring1D,
@@ -4178,18 +4185,29 @@ const MAX_FEEL_POS_UU: f64 = 25.0;
 const MAX_FEEL_ROT_RAD: f64 = 0.85;
 /// Reference Maya base walk speed used to normalize walk bob amplitude, uu/s (host stand-in).
 const BOB_REF_SPEED_UU: f64 = 440.0;
-/// Rest snap threshold for `ow_combat::firing::Kick` current pitch/yaw in rotator units (`< 1e-8 rad`).
-const KICK_REST_EPS_RU: f64 = 1e-4;
+/// Rest snap threshold for `ow_combat::firing::Kick` current pitch/yaw in rotator units
+/// (`0.01 ru` = `0.000055°`, 100x finer than a single UE3 rotator unit).
+const KICK_REST_EPS_RU: f64 = 1e-2;
 /// Conversion factor from UE3 rotator units (`65536` per turn) to radians.
 const ROTATOR_TO_RAD: f64 = std::f64::consts::PI / 32768.0;
 
-/// Returns default Borderlands 2 `(per_shot_accuracy_impulse_deg, KickData)` for `weapon_type`
-/// (`WeaponKickSpeed = 8.0`, `WeaponKickRecoveryTime = 0.30..0.50 s`; host per-family table is **UNVERIFIED**).
+/// Returns Borderlands 2 `(per_shot_accuracy_impulse_deg, KickData)` for `weapon_type`:
+/// - `WeaponFamily::Pistol`: exact `Startup.upk` cooked values (`COOKED_DAHL_PISTOL_IMPULSE_DEG = 2.5`,
+///   `COOKED_PISTOL_KICK_DATA`: `up = 1.0`, `down = 0.1`, `left = 1.0`, `right = 1.0`,
+///   `min_vertical = 0.4`, `min_horizontal = 0.0`, `speed = 15.0`, `recovery_time = 0.30`,
+///   `zoom_multiplier = 1.4`).
+/// - Other weapon families: host stand-in table (**UNVERIFIED**).
 pub fn default_kick_profile_for_family(weapon_type: WeaponFamily) -> (f64, KickData) {
+    if weapon_type == WeaponFamily::Pistol {
+        return (
+            crate::weapon::COOKED_DAHL_PISTOL_IMPULSE_DEG,
+            crate::weapon::COOKED_PISTOL_KICK_DATA,
+        );
+    }
     let (impulse_deg, recovery_time) = match weapon_type {
         WeaponFamily::Smg => (1.2, 0.30),
         WeaponFamily::AssaultRifle => (2.2, 0.35),
-        WeaponFamily::Pistol => (2.5, 0.30),
+        WeaponFamily::Pistol => unreachable!(),
         WeaponFamily::SniperRifle => (5.0, 0.45),
         WeaponFamily::Shotgun => (5.5, 0.35),
         WeaponFamily::Launcher => (6.5, 0.50),
@@ -4217,6 +4235,8 @@ impl WeaponFeel {
             kick_data,
             zoomed_recoil_anim_scale: f64::from(DEFAULT_ZOOMED_RECOIL_ANIM_SCALE),
             zoom_effect: 0.0,
+            current_fov_deg: f64::from(crate::weapon::BL2_GLOBAL_DEFAULT_FOV_DEG),
+            default_fov_deg: f64::from(crate::weapon::BL2_GLOBAL_DEFAULT_FOV_DEG),
             glow_impulse: FiringGlowImpulse::default(),
             equip_dip: Spring1D::default(),
             shot_counter: 0,
@@ -4269,6 +4289,27 @@ impl WeaponFeel {
         if zoom_effect.is_finite() {
             self.zoom_effect = zoom_effect.clamp(0.0, 1.0);
         }
+    }
+
+    /// Current ADS `ZoomEffect` in `0.0..=1.0`.
+    pub fn zoom_effect(&self) -> f64 {
+        self.zoom_effect
+    }
+
+    /// Updates `(current_fov_deg, default_fov_deg)` used to compute `AddWeaponKick`'s exact
+    /// `fov_ratio = tan(current_fov_rad * 0.5) / tan(default_fov_rad * 0.5)` (`NATIVE_WEAPON_FIRING.md` section 1.6).
+    pub fn set_fov_deg(&mut self, current_fov_deg: f64, default_fov_deg: f64) {
+        if current_fov_deg.is_finite() && current_fov_deg > 1.0 && current_fov_deg < 179.0 {
+            self.current_fov_deg = current_fov_deg;
+        }
+        if default_fov_deg.is_finite() && default_fov_deg > 1.0 && default_fov_deg < 179.0 {
+            self.default_fov_deg = default_fov_deg;
+        }
+    }
+
+    /// Current `AddWeaponKick` FOV scale `tan(current_fov_rad * 0.5) / tan(default_fov_rad * 0.5)`.
+    pub fn fov_ratio(&self) -> f64 {
+        crate::weapon::kick_fov_ratio(self.current_fov_deg, self.default_fov_deg)
     }
 
     /// Current recoil animation scale `1.0 + (ZoomedRecoilAnimScale - 1.0) * ZoomEffect`
@@ -4329,8 +4370,9 @@ impl WeaponFeel {
     }
 
     /// Applies a deterministic fire kick through `ow_combat::firing::{AccuracyPool, Kick}` tuned to `weapon_type`
-    /// (`182.0444` scale, `WeaponKickSpeed = 8.0`, `WeaponKickRecoveryTime = 0.30..0.50 s`, alternating horizontal
-    /// roll/yaw split) and fires [`FiringGlowImpulse::on_shot`].
+    /// (`182.0444` scale, exact cooked Pistol `KickData` with `WeaponKickSpeed = 15.0`,
+    /// `WeaponKickRecoveryTime = 0.30 s`, `WeaponKickZoomMultiplier = 1.4`, exact `fov_ratio`, and alternating
+    /// horizontal roll/yaw split) and fires [`FiringGlowImpulse::on_shot`].
     pub fn kick_fire(&mut self, weapon_type: WeaponFamily) {
         let r2 = if self.shot_counter.is_multiple_of(2) {
             0.90
@@ -4339,7 +4381,8 @@ impl WeaponFeel {
         };
         self.shot_counter = self.shot_counter.wrapping_add(1);
         let (impulse_deg, data) = default_kick_profile_for_family(weapon_type);
-        self.kick_fire_with_data(impulse_deg, data, 1.0, self.zoom_effect, 0.85, r2);
+        let fov_ratio = self.fov_ratio();
+        self.kick_fire_with_data(impulse_deg, data, fov_ratio, self.zoom_effect, 0.85, r2);
     }
 
     /// Starts a smooth weapon-raise dip when switching slots (`1`-`4`), clearing previous recoil impulses and glow
@@ -4373,10 +4416,14 @@ impl WeaponFeel {
             return;
         }
         let dt_f = f64::from(dt);
-        let target_zoom = if aiming { 1.0 } else { 0.0 };
-        let zoom_rate = 1.0 / 0.20;
-        let zoom_step = (dt_f * zoom_rate).min(1.0);
-        self.zoom_effect = (self.zoom_effect + (target_zoom - self.zoom_effect) * zoom_step).clamp(0.0, 1.0);
+        // BL2 linear ADS ZoomEffect ramp: ±dt / ZoomTime (`ZoomTime = 0.2 s`, live-confirmed).
+        const ZOOM_TIME_SEC: f64 = 0.20;
+        let zoom_delta = dt_f / ZOOM_TIME_SEC;
+        self.zoom_effect = if aiming {
+            (self.zoom_effect + zoom_delta).min(1.0)
+        } else {
+            (self.zoom_effect - zoom_delta).max(0.0)
+        };
 
         self.accuracy_pool.tick(dt_f);
         self.view_kick.tick(dt_f, &self.kick_data);
@@ -6801,5 +6848,55 @@ mod equipped_gear_and_badass_rank_tests {
         feel.kick_equip();
         assert!((feel.emissive_scale() - 1.0).abs() < 1e-6);
         assert_eq!(feel.view_kick().target_pitch, 0.0);
+    }
+
+    #[test]
+    fn cooked_pistol_kick_linear_ads_ramp_and_fov_ratio_scaling() {
+        let (impulse, kd) = default_kick_profile_for_family(WeaponFamily::Pistol);
+        assert_eq!(impulse, 2.5);
+        assert_eq!(kd.up, 1.0);
+        assert_eq!(kd.down, 0.1);
+        assert_eq!(kd.left, 1.0);
+        assert_eq!(kd.right, 1.0);
+        assert_eq!(kd.min_vertical, 0.4);
+        assert_eq!(kd.min_horizontal, 0.0);
+        assert_eq!(kd.speed, 15.0);
+        assert_eq!(kd.recovery_time, 0.30);
+        assert_eq!(kd.zoom_multiplier, 1.4);
+
+        // Linear ADS ramp: ±dt / 0.20 reaches 0.50 at 0.10 s and exact 1.0 at 0.20 s.
+        let mut feel = WeaponFeel::new();
+        feel.step(0.10, 0.0, true, true);
+        assert!((feel.zoom_effect() - 0.5).abs() < 1e-6);
+        feel.step(0.10, 0.0, true, true);
+        assert!((feel.zoom_effect() - 1.0).abs() < 1e-6);
+        feel.step(0.10, 0.0, true, false);
+        assert!((feel.zoom_effect() - 0.5).abs() < 1e-6);
+        feel.step(0.10, 0.0, true, false);
+        assert_eq!(feel.zoom_effect(), 0.0);
+
+        // Compare hip kick (fov_ratio=1.0, zoom=0.0) vs ADS kick (fov=50/70, zoom=1.0, zoom_mult=1.4).
+        let mut hip = WeaponFeel::new();
+        hip.set_fov_deg(70.0, 70.0);
+        hip.kick_fire(WeaponFamily::Pistol);
+
+        let mut ads = WeaponFeel::new();
+        ads.set_zoom_effect(1.0);
+        ads.set_fov_deg(50.0, 70.0);
+        ads.kick_fire(WeaponFamily::Pistol);
+
+        let expected_fov_ratio = tan_f64(25.0_f64.to_radians()) / tan_f64(35.0_f64.to_radians());
+        let expected_scale = expected_fov_ratio * 1.4;
+        let actual_scale = ads.view_kick().target_pitch / hip.view_kick().target_pitch;
+        assert!(
+            (actual_scale - expected_scale).abs() < 1e-5,
+            "ADS/hip kick ratio must equal fov_ratio * 1.4 ({expected_scale}), got {actual_scale}"
+        );
+
+        // Kick recovers cleanly to exact 0 after 0.30 s recovery + chase settle.
+        for _ in 0..55 {
+            hip.step(1.0 / 60.0, 0.0, true, false);
+        }
+        assert_eq!(hip.view_kick_rad(), (0.0, 0.0));
     }
 }

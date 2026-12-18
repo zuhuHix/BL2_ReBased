@@ -925,14 +925,10 @@ pub struct PlayWorld {
     /// Active perched 3D starter pistol pickup ID inside `self.loot` while Claptrap's
     /// `Ep1_WeaponLocker` awaits loot/equip, cleared once equipped (**UNVERIFIED**).
     cabinet_perched_pistol_id: Option<u64>,
-    /// Transient spring-damped first-person camera pitch kick in radians (positive = upward kick)
-    /// applied to [`Self::view`] without mutating `mover.view` (**UNVERIFIED** host feel calibration).
-    recoil_pitch_rad: f32,
-    /// Transient spring-damped first-person camera yaw micro-kick in radians applied to
-    /// [`Self::view`] without mutating `mover.view` (**UNVERIFIED** host feel calibration).
-    recoil_yaw_rad: f32,
-    /// Monotonic shot counter driving deterministic alternating horizontal camera recoil micro-kick.
-    recoil_shot_parity: u64,
+    /// Cooked `Startup.upk` viewmodel look-lead sway (`256 ru` clamp, `0.1x` ADS damping, `LeadingSpeed = 6.0`).
+    viewmodel_sway: crate::viewmodel::ViewModelSway,
+    /// Previous step `mover.view` rotator used to compute look deltas for [`Self::viewmodel_sway`].
+    prev_sway_view: Option<Rotator>,
     /// Dynamic glowing Red/Green bulb slots of Chapter 1's `GenericButton` power breaker switch.
     generic_button_slots: Vec<crate::doors::GenericButtonSlot>,
     /// Last emitted `GenericButton` green-glow state (`None` before initial Frame 0 emit).
@@ -1453,9 +1449,8 @@ impl PlayWorld {
             last_cabinet_open_frac: -1.0,
             cabinet_item1_socket: None,
             cabinet_perched_pistol_id: None,
-            recoil_pitch_rad: 0.0,
-            recoil_yaw_rad: 0.0,
-            recoil_shot_parity: 0,
+            viewmodel_sway: crate::viewmodel::ViewModelSway::new(),
+            prev_sway_view: None,
             generic_button_slots: Vec::new(),
             last_generic_button_green: None,
             boss_intro_freeze_active: false,
@@ -1578,9 +1573,21 @@ impl PlayWorld {
         self.cabinet_perched_pistol_id
     }
 
-    /// Returns the current transient spring-damped camera recoil offsets `(pitch_rad, yaw_rad)`.
+    /// Returns the current camera view kick `(pitch_rad, yaw_rad)` from BL2's `ow_combat::firing::Kick`
+    /// (`WeaponFeel::view_kick_rad`, applied purely as a view offset on [`Self::view`] without mutating
+    /// `mover.view`, confirmed live in `WEAPON_PROJECTILES.md` section 10).
     pub fn camera_recoil_rad(&self) -> (f32, f32) {
-        (self.recoil_pitch_rad, self.recoil_yaw_rad)
+        self.weapon_feel.view_kick_rad()
+    }
+
+    /// Read-only access to the active [`WeaponFeel`] (accuracy pool, `ow_combat::firing::Kick`, glow impulse).
+    pub fn weapon_feel(&self) -> &WeaponFeel {
+        &self.weapon_feel
+    }
+
+    /// Read-only access to the active [`crate::viewmodel::ViewModelSway`] look-lead sway controller.
+    pub fn viewmodel_sway(&self) -> &crate::viewmodel::ViewModelSway {
+        &self.viewmodel_sway
     }
 
     /// Returns the active mission objective world waypoint `[x, y, z]` (uu) from
@@ -2464,8 +2471,8 @@ impl PlayWorld {
                         continue;
                     }
                     let snapped_z = self.snap_story_actor_feet_z(actor.feet_pos_uu);
-                    let torso_height = if actor.is_boss { 75.0f32 } else { 52.0f32 };
-                    let hit_r = if actor.is_boss { 96.0f64 } else { 64.0f64 };
+                    let torso_height = 0.5 * actor.archetype.capsule_height_uu();
+                    let hit_r = f64::from(crate::early_campaign::actor_cylinder_radius_uu(actor.archetype));
                     let vis_center = [
                         actor.feet_pos_uu[0],
                         actor.feet_pos_uu[1],
@@ -2491,11 +2498,12 @@ impl PlayWorld {
                         && best_ray_target.as_ref().is_none_or(|(bt, _, _)| t < *bt)
                     {
                         let logical_hit = [
-                            actor.feet_pos_uu[0],
-                            actor.feet_pos_uu[1],
-                            actor.feet_pos_uu[2] + torso_height,
+                            closest[0] as f32,
+                            closest[1] as f32,
+                            (closest[2] as f32) - snapped_z + actor.feet_pos_uu[2],
                         ];
-                        best_ray_target = Some((t, logical_hit, vis_center));
+                        let vis_hit = [closest[0] as f32, closest[1] as f32, closest[2] as f32];
+                        best_ray_target = Some((t, logical_hit, vis_hit));
                     }
                 }
                 // Check intact destructible story interactables (fuse boxes, cannon turrets).
@@ -6465,6 +6473,7 @@ impl PlayWorld {
     fn sync_loadout_mutation(&mut self, frame_arms_action: &mut Option<ArmsAction>) {
         self.loadout_revision = self.loadout_revision.saturating_add(1);
         self.weapon_feel.kick_equip();
+        self.viewmodel_sway.reset();
         self.crosshair_bloom = 0.0;
         if let Some(slot) = self.loadout.as_ref().and_then(PlayLoadout::active_slot) {
             let fam = slot.weapon_type;
@@ -6868,54 +6877,6 @@ impl PlayWorld {
             * self.ads_state.recoil_multiplier()
             * self.effective_ads_spread_multiplier();
         self.crosshair_bloom = (self.crosshair_bloom + kick).clamp(0.0, 1.0);
-        self.kick_camera_recoil(family);
-    }
-
-    /// Applies a crisp, spring-damped camera view pitch/yaw recoil impulse scaled by weapon
-    /// archetype and `ads_state.recoil_multiplier()` (**UNVERIFIED** host feel calibration).
-    /// Applied only in [`Self::view`] so saved `mover.view` and scripted turns stay uncorrupted.
-    fn kick_camera_recoil(&mut self, family: WeaponFamily) {
-        const DEG_TO_RAD: f32 = std::f32::consts::PI / 180.0;
-        const MAX_RECOIL_PITCH_RAD: f32 = 6.0 * DEG_TO_RAD;
-        const MAX_RECOIL_YAW_RAD: f32 = 2.5 * DEG_TO_RAD;
-        let (base_pitch_deg, base_yaw_deg) = match family {
-            WeaponFamily::Pistol => (0.85_f32, 0.20_f32),
-            WeaponFamily::Smg => (0.55_f32, 0.22_f32),
-            WeaponFamily::AssaultRifle => (0.75_f32, 0.20_f32),
-            WeaponFamily::Shotgun => (2.10_f32, 0.45_f32),
-            WeaponFamily::SniperRifle => (2.40_f32, 0.35_f32),
-            WeaponFamily::Launcher => (2.60_f32, 0.40_f32),
-        };
-        let mult = self.ads_state.recoil_multiplier();
-        let safe_mult = if mult.is_finite() { mult.max(0.0) } else { 1.0 };
-        let yaw_sign = if self.recoil_shot_parity % 2 == 0 { 1.0_f32 } else { -1.0_f32 };
-        self.recoil_shot_parity = self.recoil_shot_parity.wrapping_add(1);
-        let dp = base_pitch_deg * DEG_TO_RAD * safe_mult;
-        let dy = base_yaw_deg * DEG_TO_RAD * safe_mult * yaw_sign;
-        self.recoil_pitch_rad = (self.recoil_pitch_rad + dp).clamp(0.0, MAX_RECOIL_PITCH_RAD);
-        self.recoil_yaw_rad =
-            (self.recoil_yaw_rad + dy).clamp(-MAX_RECOIL_YAW_RAD, MAX_RECOIL_YAW_RAD);
-    }
-
-    /// Exponentially decays transient camera recoil pitch/yaw back to zero at `14.0 / s`
-    /// (**UNVERIFIED** host feel calibration).
-    fn step_camera_recoil(&mut self, dt: f32) {
-        const CAMERA_RECOIL_DECAY_PER_SEC: f64 = 14.0;
-        if !dt.is_finite() || dt <= 0.0 {
-            return;
-        }
-        if self.recoil_pitch_rad == 0.0 && self.recoil_yaw_rad == 0.0 {
-            return;
-        }
-        let decay = exp_f64(-CAMERA_RECOIL_DECAY_PER_SEC * f64::from(dt)) as f32;
-        self.recoil_pitch_rad *= decay;
-        self.recoil_yaw_rad *= decay;
-        if !self.recoil_pitch_rad.is_finite() || self.recoil_pitch_rad.abs() < 1e-5 {
-            self.recoil_pitch_rad = 0.0;
-        }
-        if !self.recoil_yaw_rad.is_finite() || self.recoil_yaw_rad.abs() < 1e-5 {
-            self.recoil_yaw_rad = 0.0;
-        }
     }
 
     fn build_loadout_hud(&self) -> Option<LoadoutHudView> {
@@ -7266,6 +7227,7 @@ impl PlayWorld {
             self.sync_loadout_mutation(frame_arms_action);
         } else if outcome.active_slot_changed {
             self.weapon_feel.kick_equip();
+            self.viewmodel_sway.reset();
             self.crosshair_bloom = 0.0;
             if let Some(slot) = self.loadout.as_ref().and_then(PlayLoadout::active_slot) {
                 self.gun = slot.gun.clone();
@@ -7377,23 +7339,33 @@ impl PlayWorld {
         } else {
             self.turn
         };
-        let recoil_pitch_ru =
-            (f64::from(self.recoil_pitch_rad) * (65536.0 / std::f64::consts::TAU)).round() as i32;
-        let recoil_yaw_ru =
-            (f64::from(self.recoil_yaw_rad) * (65536.0 / std::f64::consts::TAU)).round() as i32;
+        // Apply BL2 `ow_combat::firing::Kick` (`WeaponFeel.view_kick`) purely as a view offset so
+        // `mover.view` never permanently shifts and returns cleanly to original aim
+        // (`WEAPON_PROJECTILES.md` section 10, confirmed live).
+        let view_kick = self.weapon_feel.view_kick();
+        let kick_pitch_ru = if view_kick.current_pitch.is_finite() {
+            trunc_i32_f64(view_kick.current_pitch.clamp(-16_384.0, 16_384.0).round())
+        } else {
+            0
+        };
+        let kick_yaw_ru = if view_kick.current_yaw.is_finite() {
+            trunc_i32_f64(view_kick.current_yaw.clamp(-16_384.0, 16_384.0).round())
+        } else {
+            0
+        };
         let pitch = self
             .mover
             .view
             .pitch
             .saturating_add(turn_pitch)
-            .saturating_add(recoil_pitch_ru)
+            .saturating_add(kick_pitch_ru)
             .clamp(min_pitch, max_pitch);
         let yaw = frame::normalize_axis(
             self.mover
                 .view
                 .yaw
                 .wrapping_add(turn_yaw)
-                .wrapping_add(recoil_yaw_ru),
+                .wrapping_add(kick_yaw_ru),
         );
 
         // Apply progressive FFYL knock-down eye drop + Dutch roll and 3rd-person Bleed-Out death
@@ -8639,6 +8611,7 @@ impl Simulation for PlayWorld {
                 };
                 if switched {
                     self.weapon_feel.kick_equip();
+                    self.viewmodel_sway.reset();
                     self.crosshair_bloom = 0.0;
                     self.projectile_pattern_index = 0;
                     if let Some(slot) = self.loadout.as_ref().and_then(PlayLoadout::active_slot) {
@@ -8685,6 +8658,13 @@ impl Simulation for PlayWorld {
             }
             self.ads_state.set_aiming(self.ads_held);
             self.ads_state.step(DEFAULT_STEP_SECONDS);
+            let bl2_fov_deg = self.ads_state.bl2_fov_angle_deg();
+            let bl2_default_fov_deg = f64::from(crate::weapon::BL2_GLOBAL_DEFAULT_FOV_DEG);
+            let ads_zoom_effect = f64::from(self.ads_state.zoom_effect());
+            self.weapon_feel.set_fov_deg(bl2_fov_deg, bl2_default_fov_deg);
+            self.weapon_feel.set_zoom_effect(ads_zoom_effect);
+            self.gun.set_fov_deg(bl2_fov_deg, bl2_default_fov_deg);
+            self.gun.set_zoom_effect(ads_zoom_effect);
             self.sync_fleet_move_speed();
 
             let grenade_pressed =
@@ -9394,9 +9374,30 @@ impl Simulation for PlayWorld {
                 let speed = sqrt_f64(vx * vx + vy * vy) as f32;
                 let grounded = self.mover.physics == Physics::Walking;
                 self.weapon_feel.step(DEFAULT_STEP_SECONDS, speed, grounded, self.ads_held);
+                let (dyaw_rad, dpitch_rad) = match self.prev_sway_view {
+                    Some(prev) => {
+                        let ru_to_rad = std::f64::consts::TAU / 65536.0;
+                        let dy = f64::from(frame::normalize_axis(
+                            self.mover.view.yaw.wrapping_sub(prev.yaw),
+                        )) * ru_to_rad;
+                        let dp = f64::from(frame::normalize_axis(
+                            self.mover.view.pitch.wrapping_sub(prev.pitch),
+                        )) * ru_to_rad;
+                        (dy as f32, dp as f32)
+                    }
+                    None => (0.0, 0.0),
+                };
+                self.prev_sway_view = Some(self.mover.view);
+                self.viewmodel_sway.step(
+                    DEFAULT_STEP_SECONDS,
+                    dyaw_rad,
+                    dpitch_rad,
+                    self.ads_state.zoom_effect(),
+                );
                 self.crosshair_bloom = (self.crosshair_bloom - 2.8 * DEFAULT_STEP_SECONDS).max(0.0);
+            } else {
+                self.prev_sway_view = Some(self.mover.view);
             }
-            self.step_camera_recoil(DEFAULT_STEP_SECONDS);
 
             // Step interactive Sanctuary loot, Marcus, vendors, and doors AFTER `GameplayWorld` with strict `E` priority:
             //   1. Vendor / Inventory modal open (handled above, never falls through)
@@ -10623,6 +10624,11 @@ impl Simulation for PlayWorld {
                 .map(PlayLoadout::active_index),
             weapon_feel_offset: if self.loadout.as_ref().is_some_and(|lo| !lo.is_empty()) {
                 let (mut pos, mut rot) = self.weapon_feel.local_offset();
+                let (sway_pos, sway_rot) = self.viewmodel_sway.local_offset();
+                for i in 0..3 {
+                    pos[i] += sway_pos[i];
+                    rot[i] += sway_rot[i];
+                }
                 if self.sprint_blend > 1e-4 && self.ads_state.blend <= 0.1 {
                     let sb = self.sprint_blend;
                     pos[1] += 2.2 * sb;
@@ -12965,5 +12971,70 @@ mod ui_parity_a_enemy_gating_tests {
             .find(|p| p.id == fb_pid)
             .expect("fallback pickup");
         assert_eq!(fb_pickup.position, [syn_cab[0], syn_cab[1], syn_cab[2] + 48.0]);
+    }
+
+    #[test]
+    fn playworld_wires_cooked_pistol_kick_and_viewmodel_sway_into_view_and_feel_offset() {
+        let mut ws = WeaponStats::new(15.0, 0.20, Some(1.0), Some(4500.0));
+        ws.clip_size = Some(12);
+        ws.initial_clip = Some(12);
+        ws.initial_total_ammo = Some(120);
+        ws.reload_time = Some(1.4);
+        let slot = LoadoutSlot::new(
+            "Basic Repeater",
+            "Dahl",
+            WeaponFamily::Pistol,
+            "Common",
+            1,
+            ws,
+            crate::loadout::GestaltParts::default(),
+        );
+        let initial_rot = Rotator::new(0, 0, 0);
+        let mut sim = PlayWorld::new(
+            open_floor_world(),
+            Mover::spawn(MovementParams::maya(), [0.0, 0.0, 44.0], initial_rot),
+            None,
+            Rc::new(RefCell::new(PlayStats::default())),
+        )
+        .with_loadout(PlayLoadout::new(vec![slot]));
+
+        let dt = Duration::from_secs_f64(f64::from(DEFAULT_STEP_SECONDS));
+
+        // 1. Verify cooked Pistol KickData on WeaponFeel & Gun, and pure view offset on PlayWorld::view.
+        assert_eq!(*sim.weapon_feel().kick_data(), crate::weapon::COOKED_PISTOL_KICK_DATA);
+        let s_fire = sim
+            .step(&[HostCommand::Play(PlayInput { fire: true, ..PlayInput::default() })], dt)
+            .expect("pistol fire");
+        assert!(sim.weapon_feel().view_kick().current_pitch > 0.0);
+        assert_eq!(sim.mover.view, initial_rot);
+        let fired_view = s_fire.view.expect("view pose");
+        assert!(fired_view.rotation.pitch > initial_rot.pitch);
+
+        // Settle cleanly back to 0 kick & original aim.
+        let mut settled = s_fire;
+        for _ in 0..50 {
+            settled = sim.step(&[HostCommand::Play(PlayInput::default())], dt).expect("settle");
+        }
+        assert_eq!(sim.camera_recoil_rad(), (0.0, 0.0));
+        assert_eq!(settled.view.expect("settled view").rotation, initial_rot);
+
+        // 2. Verify ViewModelSway clamps to 256 ru and drives Snapshot::weapon_feel_offset when turning.
+        assert!(sim.viewmodel_sway().is_at_rest());
+        let turn_snap = sim
+            .step(
+                &[HostCommand::Play(PlayInput {
+                    yaw: 4096,
+                    pitch: 2048,
+                    ..PlayInput::default()
+                })],
+                dt,
+            )
+            .expect("turn step");
+        assert!(!sim.viewmodel_sway().is_at_rest());
+        let (sway_pos, sway_rot) = turn_snap.weapon_feel_offset;
+        assert!(sway_pos[1].abs() > 0.0 || sway_rot[1].abs() > 0.0);
+        let max_lead_rad = crate::viewmodel::VIEW_MODEL_MAX_LEAD_RAD;
+        assert!(sway_rot[0].abs() <= max_lead_rad + 1e-5);
+        assert!(sway_rot[1].abs() <= max_lead_rad + 1e-5);
     }
 }
