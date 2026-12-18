@@ -1432,7 +1432,15 @@ impl PlayWorld {
     /// [`EarlyCampaignController`] (lane REAL-PARITY-UNARMED-ANCHORS, AI-assisted (Antigravity /
     /// Gemini 4 Neon); **UNVERIFIED** host placement).
     pub fn with_cooked_chapter1_anchors(mut self, anchors: CookedChapter1Anchors) -> Self {
-        self.cooked_ch1_anchors = Some(anchors.sanitized());
+        let mut sanitized = anchors.sanitized();
+        if let Some(kd) = sanitized.knuckle_dragger {
+            sanitized.knuckle_dragger = Some([kd[0], kd[1], self.snap_perched_den_to_floor(kd)]);
+        }
+        let den_n = usize::from(sanitized.bullymong_den_count).min(sanitized.bullymong_dens.len());
+        for den in &mut sanitized.bullymong_dens[..den_n] {
+            den[2] = self.snap_perched_den_to_floor(*den);
+        }
+        self.cooked_ch1_anchors = Some(sanitized);
         if self.early_campaign.is_some() {
             self.rebuild_early_campaign_for_current_map();
         }
@@ -1535,28 +1543,27 @@ impl PlayWorld {
     ///    floor/ice plates (such as `Glacial_P`'s snow/ice plates over the deep canyon floor).
     ///
     /// Falls back cleanly to `feet_pos_uu[2]` when no walkable surface (`normal.z >= 0.5`) lies
-    /// within `[feet_z - 140, feet_z + 90]` or in headless/synthetic runs without collision
-    /// geometry (lanes STORY-C3 / STORY-CLAPTRAP-FRAMING, AI-assisted (Antigravity / Gemini 4 Neon);
-    /// **UNVERIFIED** host ground-snap heuristic).
-    pub(super) fn snap_story_actor_feet_z(&self, feet_pos_uu: [f32; 3]) -> f32 {
-        if !feet_pos_uu.iter().all(|c| c.is_finite()) {
-            return if feet_pos_uu[2].is_finite() { feet_pos_uu[2] } else { 0.0 };
-        }
-        if self.world.brushes().is_empty() {
-            return feet_pos_uu[2];
+    /// Probes downward for a walkable floor surface within `[pos_z - probe_down, pos_z + probe_up]`
+    /// using an axis ray (`radius = 0`) followed by a 24 uu character-footprint cylinder.
+    fn probe_story_actor_floor_z(
+        &self,
+        pos_uu: [f32; 3],
+        probe_up: f64,
+        probe_down: f64,
+    ) -> Option<f32> {
+        if !pos_uu.iter().all(|c| c.is_finite()) || self.world.brushes().is_empty() {
+            return None;
         }
         const PROBE_HALF_HEIGHT_UU: f64 = 8.0;
-        const PROBE_UP_UU: f64 = 90.0;
-        const PROBE_DOWN_UU: f64 = 140.0;
         const PROBES: [Shape; 2] = [
             Shape::Cylinder { radius: 0.0, half_height: PROBE_HALF_HEIGHT_UU },
             Shape::Cylinder { radius: 24.0, half_height: PROBE_HALF_HEIGHT_UU },
         ];
-        let x = f64::from(feet_pos_uu[0]);
-        let y = f64::from(feet_pos_uu[1]);
-        let z = f64::from(feet_pos_uu[2]);
-        let start = [x, y, z + PROBE_UP_UU + PROBE_HALF_HEIGHT_UU];
-        let end = [x, y, z - PROBE_DOWN_UU + PROBE_HALF_HEIGHT_UU];
+        let x = f64::from(pos_uu[0]);
+        let y = f64::from(pos_uu[1]);
+        let z = f64::from(pos_uu[2]);
+        let start = [x, y, z + probe_up + PROBE_HALF_HEIGHT_UU];
+        let end = [x, y, z - probe_down + PROBE_HALF_HEIGHT_UU];
         for probe in &PROBES {
             let tr = self.world.trace(probe, start, end);
             if tr.fraction < 1.0
@@ -1567,11 +1574,38 @@ impl PlayWorld {
             {
                 let snapped = tr.end[2] - PROBE_HALF_HEIGHT_UU;
                 if snapped.is_finite() {
-                    return snapped as f32;
+                    return Some(snapped as f32);
                 }
             }
         }
-        feet_pos_uu[2]
+        None
+    }
+
+    /// Snaps a story actor's `feet_pos_uu` Z onto the nearest walkable collision surface beneath it
+    /// within `[feet_z - 140, feet_z + 90]` or in headless/synthetic runs without collision
+    /// geometry (lanes STORY-C3 / STORY-CLAPTRAP-FRAMING, AI-assisted (Antigravity / Gemini 4 Neon);
+    /// **UNVERIFIED** host ground-snap heuristic).
+    pub(super) fn snap_story_actor_feet_z(&self, feet_pos_uu: [f32; 3]) -> f32 {
+        if !feet_pos_uu.iter().all(|c| c.is_finite()) {
+            return if feet_pos_uu[2].is_finite() { feet_pos_uu[2] } else { 0.0 };
+        }
+        self.probe_story_actor_floor_z(feet_pos_uu, 90.0, 140.0)
+            .unwrap_or(feet_pos_uu[2])
+    }
+
+    /// Snaps a perched `PopulationOpportunityDen` anchor (which UE3 editors often place 150-350 uu
+    /// above the arena floor) down onto walkable collision within `[-600, +110]` uu at map load,
+    /// without relaxing [`Self::snap_story_actor_feet_z`]'s per-frame `[-140, +90]` uu seam/void
+    /// invariant (**UNVERIFIED** host load-time den grounding).
+    fn snap_perched_den_to_floor(&self, pos_uu: [f32; 3]) -> f32 {
+        if !pos_uu.iter().all(|c| c.is_finite()) {
+            return if pos_uu[2].is_finite() { pos_uu[2] } else { 0.0 };
+        }
+        if let Some(near) = self.probe_story_actor_floor_z(pos_uu, 90.0, 140.0) {
+            return near;
+        }
+        self.probe_story_actor_floor_z(pos_uu, 110.0, 600.0)
+            .unwrap_or(pos_uu[2])
     }
 
     /// Returns the player capsule half-height in UE3 uu (falling back to `78.0` if non-finite).
@@ -5254,6 +5288,170 @@ impl PlayWorld {
                 }
             }
         }
+        if actions.face_power_switch {
+            let sw_pos = self
+                .cooked_ch1_anchors
+                .and_then(|a| a.power_switch)
+                .or_else(|| {
+                    self.early_campaign
+                        .as_ref()
+                        .and_then(|ec| {
+                            ec.interactables()
+                                .get_by_id(crate::early_campaign::INTERACTABLE_CLAPTRAP_POWER_SWITCH)
+                        })
+                        .map(|it| it.position_uu)
+                });
+            if let Some(sw) = sw_pos
+                && sw.iter().all(|v| v.is_finite())
+            {
+                let target = [f64::from(sw[0]), f64::from(sw[1]), f64::from(sw[2]) + 42.0];
+                let mut best_stand = None;
+                let ray = Shape::Cylinder {
+                    radius: 2.0,
+                    half_height: 2.0,
+                };
+                for deg in [0.0f64, 45.0, 90.0, 135.0, 180.0, 225.0, 270.0, 315.0] {
+                    let rad = deg.to_radians();
+                    let cand = [
+                        target[0] + cos_f64(rad) * 120.0,
+                        target[1] + sin_f64(rad) * 120.0,
+                        f64::from(sw[2]) + self.standing_params.shape.half_height() - 28.0,
+                    ];
+                    if cand.iter().all(|v| v.is_finite()) {
+                        let tr = self.world.trace(&ray, cand, target);
+                        if !tr.start_solid && tr.fraction >= 0.98 {
+                            best_stand = Some(cand);
+                            break;
+                        }
+                    }
+                }
+                let stand = best_stand.unwrap_or([
+                    target[0] - 115.0,
+                    target[1] - 40.0,
+                    f64::from(sw[2]) + self.standing_params.shape.half_height() - 28.0,
+                ]);
+                if stand.iter().all(|v| v.is_finite()) {
+                    self.mover.params = self.standing_params;
+                    self.mover.location = stand;
+                    self.mover.velocity = ZERO;
+                    self.mover.physics = Physics::Walking;
+                    self.mover.lift_out_of_solid(&self.world);
+                    let eye = self.mover.eye();
+                    let dir = [
+                        (target[0] - eye[0]) as f32,
+                        (target[1] - eye[1]) as f32,
+                        (target[2] - eye[2]) as f32,
+                    ];
+                    let look = frame::direction_to_rotator(dir);
+                    let pitch = frame::normalize_axis(look.pitch).clamp(
+                        self.mover.params.view_pitch_min,
+                        self.mover.params.view_pitch_max,
+                    );
+                    self.mover.view = Rotator::new(pitch, frame::normalize_axis(look.yaw), 0);
+                    self.prev_location = self.mover.location;
+                    self.prev_eye = self.mover.eye();
+                    self.stats.borrow_mut().end = self.mover.location;
+                }
+            }
+        }
+        if actions.face_smashable_pile && !self.loot_containers.is_empty() {
+            let origin = self.mover.location;
+            let chosen = self
+                .loot_containers
+                .containers()
+                .iter()
+                .filter(|c| {
+                    c.is_closed()
+                        && c.mesh_hint.is_smashable()
+                        && c.pos.iter().all(|v| v.is_finite())
+                        && c.yaw_rad.is_finite()
+                })
+                .min_by(|a, b| {
+                    let dax = f64::from(a.pos[0]) - origin[0];
+                    let day = f64::from(a.pos[1]) - origin[1];
+                    let da = dax * dax + day * day;
+                    let dbx = f64::from(b.pos[0]) - origin[0];
+                    let dby = f64::from(b.pos[1]) - origin[1];
+                    let db = dbx * dbx + dby * dby;
+                    da.total_cmp(&db).then_with(|| a.id.cmp(&b.id))
+                })
+                .map(|c| (c.pos, c.yaw_rad));
+            if let Some((cpos, cyaw)) = chosen {
+                let target = [f64::from(cpos[0]), f64::from(cpos[1]), f64::from(cpos[2]) + 28.0];
+                let stand = [
+                    target[0] + cos_f64(f64::from(cyaw)) * 135.0,
+                    target[1] + sin_f64(f64::from(cyaw)) * 135.0,
+                    f64::from(cpos[2]) + self.standing_params.shape.half_height() + 8.0,
+                ];
+                if stand.iter().all(|v| v.is_finite()) {
+                    self.mover.params = self.standing_params;
+                    self.mover.location = stand;
+                    self.mover.velocity = ZERO;
+                    self.mover.physics = Physics::Walking;
+                    self.mover.lift_out_of_solid(&self.world);
+                    let eye = self.mover.eye();
+                    let dir = [
+                        (target[0] - eye[0]) as f32,
+                        (target[1] - eye[1]) as f32,
+                        (target[2] - eye[2]) as f32,
+                    ];
+                    let look = frame::direction_to_rotator(dir);
+                    let pitch = frame::normalize_axis(look.pitch).clamp(
+                        self.mover.params.view_pitch_min,
+                        self.mover.params.view_pitch_max,
+                    );
+                    self.mover.view = Rotator::new(pitch, frame::normalize_axis(look.yaw), 0);
+                    self.prev_location = self.mover.location;
+                    self.prev_eye = self.mover.eye();
+                    self.stats.borrow_mut().end = self.mover.location;
+                }
+            }
+        }
+        if actions.face_knuckle_dragger {
+            let kd_pos = self
+                .cooked_ch1_anchors
+                .and_then(|a| a.knuckle_dragger)
+                .or_else(|| {
+                    self.early_campaign
+                        .as_ref()
+                        .and_then(|ec| ec.actor_position("knuckle_dragger"))
+                });
+            if let Some(kd) = kd_pos
+                && kd.iter().all(|v| v.is_finite())
+            {
+                let snapped_kd_z = self.snap_perched_den_to_floor(kd);
+                let target = [f64::from(kd[0]), f64::from(kd[1]), f64::from(snapped_kd_z) + 80.0];
+                let stand_xy = [kd[0] - 420.0, kd[1] + 220.0, snapped_kd_z];
+                let stand_z = self.snap_perched_den_to_floor(stand_xy);
+                let stand = [
+                    f64::from(stand_xy[0]),
+                    f64::from(stand_xy[1]),
+                    f64::from(stand_z) + self.standing_params.shape.half_height() + 4.0,
+                ];
+                if stand.iter().all(|v| v.is_finite()) {
+                    self.mover.params = self.standing_params;
+                    self.mover.location = stand;
+                    self.mover.velocity = ZERO;
+                    self.mover.physics = Physics::Walking;
+                    self.mover.lift_out_of_solid(&self.world);
+                    let eye = self.mover.eye();
+                    let dir = [
+                        (target[0] - eye[0]) as f32,
+                        (target[1] - eye[1]) as f32,
+                        (target[2] - eye[2]) as f32,
+                    ];
+                    let look = frame::direction_to_rotator(dir);
+                    let pitch = frame::normalize_axis(look.pitch).clamp(
+                        self.mover.params.view_pitch_min,
+                        self.mover.params.view_pitch_max,
+                    );
+                    self.mover.view = Rotator::new(pitch, frame::normalize_axis(look.yaw), 0);
+                    self.prev_location = self.mover.location;
+                    self.prev_eye = self.mover.eye();
+                    self.stats.borrow_mut().end = self.mover.location;
+                }
+            }
+        }
         if actions.face_loot_container && !self.loot_containers.is_empty() {
             let origin = self.mover.location;
             let chosen = self
@@ -7985,8 +8183,8 @@ impl Simulation for PlayWorld {
                 if grenade_pressed {
                     let _ = self.throw_active_grenade();
                 }
-                if melee_pressed {
-                    let _ = self.trigger_melee_strike();
+                if melee_pressed && self.trigger_melee_strike() {
+                    frame_arms_action = Some(ArmsAction::Melee);
                 }
                 if actions.open_chest {
                     let _ = self.open_nearest_or_fallback_chest(&mut frame_world_audio_cues);
@@ -9934,6 +10132,7 @@ impl Simulation for PlayWorld {
             story_actors,
             story_dialog_requests,
             story_world_sfx_events,
+            player_sprinting: self.sprint_blend > 0.25,
         })
     }
 }
@@ -11691,6 +11890,31 @@ mod ui_parity_a_enemy_gating_tests {
         assert!(
             z_roofed.abs() < 1.0,
             "expected roofed snap to clear ceiling at Z=140 and land on Z=0.0, got {z_roofed}"
+        );
+
+        // 5. Load-time perched-den grounding: an already-grounded anchor at Z=0 under a +140..180
+        //    overhang must stay at Z=0.0 (never ratchet up onto the roof), while a perched den at
+        //    Z=260 above an open floor at Z=0 snaps down cleanly to Z=0.0.
+        let z_already_grounded = sim_roofed.snap_perched_den_to_floor([0.0, 0.0, 0.0]);
+        assert!(
+            z_already_grounded.abs() < 1.0,
+            "already-grounded anchor under roof must stay at Z=0.0, got {z_already_grounded}"
+        );
+        let open_world = CollisionWorld::new(vec![synth_box(
+            [-500.0, -500.0, -40.0],
+            [500.0, 500.0, 0.0],
+            22,
+        )]);
+        let sim_open = PlayWorld::new(
+            open_world,
+            Mover::spawn(MovementParams::maya(), [0.0, 0.0, 80.0], Rotator::new(0, 0, 0)),
+            None,
+            Rc::new(RefCell::new(PlayStats::default())),
+        );
+        let z_perched = sim_open.snap_perched_den_to_floor([0.0, 0.0, 260.0]);
+        assert!(
+            z_perched.abs() < 1.0,
+            "perched den at Z=260 must snap down onto open floor at Z=0.0, got {z_perched}"
         );
     }
 

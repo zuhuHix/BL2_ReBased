@@ -82,6 +82,7 @@ pub enum ArmsAction {
     Fire,
     Reload,
     Equip,
+    Melee,
     PhaselockCast,
     PhaselockMiss,
 }
@@ -93,6 +94,7 @@ impl ArmsAction {
             ArmsAction::Fire => "fire",
             ArmsAction::Reload => "reload",
             ArmsAction::Equip => "equip",
+            ArmsAction::Melee => "melee",
             ArmsAction::PhaselockCast => "phaselock_cast",
             ArmsAction::PhaselockMiss => "phaselock_miss",
         }
@@ -195,6 +197,7 @@ pub struct ArmsActionMap {
     pub fire: ActionBinding,
     pub reload: ActionBinding,
     pub equip: ActionBinding,
+    pub melee: ActionBinding,
     pub phaselock_cast: ActionBinding,
     pub phaselock_miss: ActionBinding,
 }
@@ -220,6 +223,13 @@ impl Default for ArmsActionMap {
                 0.06,
                 0.08,
             ),
+            melee: ActionBinding::once(
+                SlotTarget::Named("WeaponAction".into()),
+                ["Melee"],
+                0.05,
+                0.10,
+            )
+            .with_ending(Ending::OnAnimEnd),
             phaselock_cast: ActionBinding::once(
                 SlotTarget::Named("WeaponAction".into()),
                 ["Phase_Lock_Lift"],
@@ -246,6 +256,7 @@ impl ArmsActionMap {
             ArmsAction::Fire => Some(&self.fire),
             ArmsAction::Reload => Some(&self.reload),
             ArmsAction::Equip => Some(&self.equip),
+            ArmsAction::Melee => Some(&self.melee),
             ArmsAction::PhaselockCast => Some(&self.phaselock_cast),
             ArmsAction::PhaselockMiss => Some(&self.phaselock_miss),
         }
@@ -373,6 +384,8 @@ pub struct NativeWeaponClips {
 pub struct NativeHandsClips {
     pub by_family: DetMap<WeaponFamily, NativeWeaponClips>,
     pub unarmed_idle: Option<BoundClip>,
+    pub unarmed_sprint: Option<BoundClip>,
+    pub melee: Option<BoundClip>,
     pub phaselock_cast: Option<BoundClip>,
     pub phaselock_miss: Option<BoundClip>,
     pub anim_set_count: usize,
@@ -521,9 +534,12 @@ pub struct Arms {
     proc_action_elapsed: f64,
     proc_action_duration: f64,
     weapon_family: WeaponFamily,
-    /// When `true`, renders Maya's hands in `1st_Person_Unarmed` (`native_clips.unarmed_idle`) and
-    /// suppresses weapon fire/reload clips (**UNVERIFIED** host mapping).
+    /// When `true`, renders Maya's hands in `1st_Person_Unarmed` (`native_clips.unarmed_idle` /
+    /// `unarmed_sprint`) and suppresses weapon fire/reload clips (**UNVERIFIED** host mapping).
     unarmed: bool,
+    /// When `true` while unarmed, loops `1st_Person_Unarmed`'s `Sprint` / `Run_F` clip so Maya's
+    /// tattooed Siren hands visibly pump while sprinting (**UNVERIFIED** host mapping).
+    sprinting: bool,
 }
 
 /// Loads the arms from UModel exports under `roots` and the hands tree and AnimSet tags from `defs` (the store the
@@ -593,6 +609,7 @@ impl Arms {
             proc_action_duration: 0.0,
             weapon_family: WeaponFamily::Pistol,
             unarmed: false,
+            sprinting: false,
         };
         // Check the tree evaluates at once, so a broken set-up fails at load and not on the first frame.
         arms.advance(0.0)?;
@@ -647,6 +664,7 @@ impl Arms {
             proc_action_duration: 0.0,
             weapon_family: WeaponFamily::Pistol,
             unarmed: false,
+            sprinting: false,
         };
         arms.advance(0.0)?;
         Ok(arms)
@@ -700,6 +718,7 @@ impl Arms {
             proc_action_duration: 0.0,
             weapon_family: WeaponFamily::Pistol,
             unarmed: false,
+            sprinting: false,
         };
         arms.advance(0.0)?;
         Ok(arms)
@@ -762,6 +781,28 @@ impl Arms {
     /// Whether Maya's arms are currently in the unarmed stance (`1st_Person_Unarmed`).
     pub fn is_unarmed(&self) -> bool {
         self.unarmed
+    }
+
+    /// Updates whether the player is actively sprinting so unarmed hands smoothly cross-fade into
+    /// `1st_Person_Unarmed`'s `Sprint` / `Run_F` locomotion clip (**UNVERIFIED** host mapping).
+    pub fn set_sprinting(&mut self, sprinting: bool) {
+        if self.sprinting != sprinting {
+            if self.unarmed
+                && self.active_action == ArmsAction::Idle
+                && self
+                    .native_clips
+                    .as_ref()
+                    .is_some_and(|n| n.unarmed_sprint.is_some())
+            {
+                if let Some(prev) = self.native_last_locals.clone() {
+                    self.native_transition_from = Some(prev);
+                    self.native_transition_elapsed = 0.0;
+                    self.native_transition_duration = 0.12;
+                }
+                self.native_idle_time = 0.0;
+            }
+            self.sprinting = sprinting;
+        }
     }
 
     /// The current action-to-slot/clip mapping.
@@ -884,6 +925,25 @@ impl Arms {
                         });
                     }
                 },
+                ArmsAction::Melee => match native.melee.as_ref() {
+                    Some(c) => (
+                        c.name.clone(),
+                        clip_duration_secs(c),
+                        0.05,
+                        0.10,
+                        "native_melee",
+                    ),
+                    None => {
+                        return Err(ArmsActionError::MissingClip {
+                            action,
+                            candidates: vec!["Melee".into()],
+                            not_yet: NotYet::not_read(
+                                "UNVERIFIED native Siren_1st Melee clip absent",
+                                ACTION_RECORD,
+                            ),
+                        });
+                    }
+                },
                 ArmsAction::PhaselockCast => match native.phaselock_cast.as_ref() {
                     Some(c) => (
                         c.name.clone(),
@@ -955,6 +1015,7 @@ impl Arms {
                 ArmsAction::Fire => 0.14,
                 ArmsAction::Reload => 1.25,
                 ArmsAction::Equip => 0.35,
+                ArmsAction::Melee => 0.55,
                 ArmsAction::PhaselockCast => 0.55,
                 ArmsAction::PhaselockMiss => 0.533,
             };
@@ -1123,7 +1184,11 @@ impl Arms {
             }
             let native = self.native_clips.as_ref().expect("checked is_some");
             let idle_clip = if self.unarmed {
-                native.unarmed_idle.as_ref()
+                if self.sprinting {
+                    native.unarmed_sprint.as_ref().or(native.unarmed_idle.as_ref())
+                } else {
+                    native.unarmed_idle.as_ref()
+                }
             } else {
                 native.idle_for(self.weapon_family)
             };
@@ -1204,6 +1269,28 @@ impl Arms {
                         self.native_blend_out,
                     );
                     match native.equip_for(self.weapon_family) {
+                        Some(clip) if w > 1e-6 => {
+                            let act = self
+                                .skeleton
+                                .sample(clip, self.native_action_elapsed, Wrap::Clamp)
+                                .map_err(|e| e.to_string())?
+                                .locals;
+                            base.iter()
+                                .zip(act)
+                                .map(|(&b, a)| blend_local(b, a, w))
+                                .collect()
+                        }
+                        _ => base,
+                    }
+                }
+                ArmsAction::Melee => {
+                    let w = oneshot_envelope(
+                        self.native_action_elapsed,
+                        self.native_action_duration,
+                        self.native_blend_in,
+                        self.native_blend_out,
+                    );
+                    match native.melee.as_ref() {
                         Some(clip) if w > 1e-6 => {
                             let act = self
                                 .skeleton
@@ -1446,6 +1533,11 @@ impl ArmsLayer {
     /// Whether Maya's first-person arms are currently in the unarmed stance (`1st_Person_Unarmed`).
     pub fn is_unarmed(&self) -> bool {
         self.arms.is_unarmed()
+    }
+
+    /// Updates whether the player is actively sprinting (drives unarmed `Sprint` / `Run_F` clip).
+    pub fn set_sprinting(&mut self, sprinting: bool) {
+        self.arms.set_sprinting(sprinting);
     }
 
     /// Whether the underlying arms use procedural 2-bone IK fallback rather than real `.upk` / `.psa` clips.
@@ -1796,10 +1888,12 @@ mod unarmed_tests {
         let native_clips = NativeHandsClips {
             by_family,
             unarmed_idle: Some(make_clip("1st_Person_Unarmed_Idle", 4, 42.0)),
+            unarmed_sprint: Some(make_clip("1st_Person_Unarmed_Sprint", 4, 63.0)),
+            melee: Some(make_clip("Siren_1st_Melee", 6, 99.0)),
             phaselock_cast: None,
             phaselock_miss: None,
             anim_set_count: 2,
-            sequence_count: 5,
+            sequence_count: 7,
         };
         let arms = Arms::from_native_clips(
             mesh,
@@ -1844,6 +1938,27 @@ mod unarmed_tests {
             "unarmed pose must stay on unarmed_idle (42.0), got {}",
             still_unarmed.model[1].translation[0]
         );
+
+        // While unarmed, sprinting switches to `unarmed_sprint` (63.0) and Melee triggers `Siren_1st_Melee` (99.0).
+        layer.set_sprinting(true);
+        let sprint_pose = layer.arms_mut().advance_steps(10, 0.05).unwrap();
+        assert!(
+            (sprint_pose.model[1].translation[0] - 63.0).abs() < 1e-4,
+            "unarmed sprint must sample unarmed_sprint (63.0), got {}",
+            sprint_pose.model[1].translation[0]
+        );
+        layer.set_sprinting(false);
+        let melee_active = layer
+            .trigger_action(ArmsAction::Melee)
+            .expect("unarmed melee must be allowed");
+        assert_eq!(melee_active.action, ArmsAction::Melee);
+        let melee_pose = layer.arms_mut().advance_steps(2, 0.05).unwrap();
+        assert!(
+            melee_pose.model[1].translation[0] > 75.0,
+            "unarmed melee must blend toward Siren_1st_Melee (99.0), got {}",
+            melee_pose.model[1].translation[0]
+        );
+        let _ = layer.arms_mut().advance_steps(10, 0.05).unwrap();
 
         // Looting the starter pistol flips unarmed off and plays the weapon Equip clip -> Pistol_Idle.
         layer.set_unarmed(false);

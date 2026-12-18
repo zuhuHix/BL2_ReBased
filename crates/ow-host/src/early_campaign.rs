@@ -193,6 +193,8 @@ const METAL_GATE_OPEN_SFX: &str = "Ak_Play_Obj_Door_Open_Metal_Big";
 const BULLYMONG_VOX_ROAR_SFX: &str = "Ak_Play_Mon_BMong_Vox_Roar";
 const BULLYMONG_VOX_MELEE_SFX: &str = "Ak_Play_Mon_BMong_Vox_Melee";
 const BULLYMONG_GROUND_POUND_SFX: &str = "Ak_Play_Mon_BMong_Ground_Pound";
+const BULLYMONG_VOX_THROW_SFX: &str = "Ak_Play_Mon_BMong_Vox_Throw";
+const BULLYMONG_ROCK_IMPACT_SFX: &str = "Ak_Play_Mon_BMong_Rock_Impact";
 const BULLYMONG_VOX_PAIN_SFX: &str = "Ak_Play_Mon_BMong_Vox_Pain";
 const BULLYMONG_VOX_DEATH_SFX: &str = "Ak_Play_Mon_BMong_Vox_Death";
 /// Duration (seconds) for the 3D pistol cabinet doors to swing open after looting (`UNVERIFIED`).
@@ -1378,6 +1380,12 @@ struct ManagedStoryActor {
     /// Remaining seconds before this actor may emit another pain vocal SFX (prevents multi-pellet
     /// shotgun blasts from stacking simultaneous pain voices; **UNVERIFIED** host anti-stacking).
     pain_sfx_cooldown_sec: f32,
+    /// Remaining seconds before a Bullymong / Knuckle Dragger may hurl a mid-range ice/rock
+    /// projectile (**UNVERIFIED** host ranged attack cadence).
+    ranged_cooldown_sec: f32,
+    /// Remaining seconds to hold `StoryAnimRole::Attack` visibly during a mid-range rock-throw
+    /// swing (**UNVERIFIED** host animation hold window).
+    throw_anim_timer_sec: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1427,6 +1435,8 @@ impl ManagedStoryActor {
             home_pos_uu: feet_pos_uu,
             attack_cooldown_sec: 0.0,
             pain_sfx_cooldown_sec: 0.0,
+            ranged_cooldown_sec: 0.0,
+            throw_anim_timer_sec: 0.0,
         }
     }
 
@@ -1469,6 +1479,8 @@ impl ManagedStoryActor {
             home_pos_uu: feet_pos_uu,
             attack_cooldown_sec: 0.45,
             pain_sfx_cooldown_sec: 0.0,
+            ranged_cooldown_sec: 0.65,
+            throw_anim_timer_sec: 0.0,
         }
     }
 
@@ -3425,6 +3437,12 @@ impl EarlyCampaignController {
                 if actor.pain_sfx_cooldown_sec > 0.0 {
                     actor.pain_sfx_cooldown_sec = (actor.pain_sfx_cooldown_sec - dt).max(0.0);
                 }
+                if actor.ranged_cooldown_sec > 0.0 {
+                    actor.ranged_cooldown_sec = (actor.ranged_cooldown_sec - dt).max(0.0);
+                }
+                if actor.throw_anim_timer_sec > 0.0 {
+                    actor.throw_anim_timer_sec = (actor.throw_anim_timer_sec - dt).max(0.0);
+                }
                 let profile = hostile_combat_profile(actor.archetype);
                 if player_pos_valid
                     && let Some(d2) = dist_sq_f64(actor.feet_pos_uu, player_pos_uu)
@@ -3514,6 +3532,46 @@ impl EarlyCampaignController {
                                 _ => {}
                             }
                         }
+                    } else if matches!(
+                        actor.archetype,
+                        StoryActorArchetype::BullymongMonglet
+                            | StoryActorArchetype::BullymongAdult
+                            | StoryActorArchetype::BossKnuckleDragger
+                    ) && post_dist >= 340.0
+                        && post_dist <= 1_450.0
+                        && dt > 0.0
+                        && actor.ranged_cooldown_sec <= 0.0
+                    {
+                        // Mid-range Bullymong / Knuckle Dragger ice-boulder throw (**UNVERIFIED**
+                        // host damage & cadence; verified Glacial_Dynamic.upk Wwise throw/impact cues).
+                        actor.anim_role = StoryAnimRole::Attack;
+                        actor.ranged_cooldown_sec = if actor.is_boss { 3.2 } else { 3.8 };
+                        actor.throw_anim_timer_sec = 0.55;
+                        let throw_dmg = (profile.attack_damage * 0.85).max(8.0);
+                        let origin_z =
+                            actor.feet_pos_uu[2] + 0.68 * actor.archetype.capsule_height_uu();
+                        hostile_attacks.push(StoryHostileAttack {
+                            source_id: actor.id.clone(),
+                            source_name: actor.display_name.clone(),
+                            origin_uu: [actor.feet_pos_uu[0], actor.feet_pos_uu[1], origin_z],
+                            target_uu: [player_pos_uu[0], player_pos_uu[1], player_pos_uu[2] + 64.0],
+                            damage: throw_dmg,
+                            kind: StoryAttackKind::RangedBallistic,
+                        });
+                        attack_sfx.push(StoryWorldSfxEvent {
+                            event_name: BULLYMONG_VOX_THROW_SFX,
+                            position_uu: actor.feet_pos_uu,
+                            gain: 0.84,
+                            max_distance_uu: 2_200.0,
+                        });
+                        attack_sfx.push(StoryWorldSfxEvent {
+                            event_name: BULLYMONG_ROCK_IMPACT_SFX,
+                            position_uu: player_pos_uu,
+                            gain: 0.78,
+                            max_distance_uu: 1_800.0,
+                        });
+                    } else if actor.throw_anim_timer_sec > 0.0 {
+                        actor.anim_role = StoryAnimRole::Attack;
                     } else if chased {
                         actor.anim_role = StoryAnimRole::Move;
                     } else {
@@ -4696,7 +4754,7 @@ impl EarlyCampaignController {
         }
     }
 
-    fn actor_position(&self, id: &str) -> Option<[f32; 3]> {
+    pub fn actor_position(&self, id: &str) -> Option<[f32; 3]> {
         self.actors
             .iter()
             .find(|a| a.id == id && a.visible)
@@ -8241,8 +8299,8 @@ mod tests {
             ..CookedChapter1Anchors::default()
         };
         anchors.bullymong_dens[0] = [1100.0, 0.0, 0.0]; // < 350 uu from KD -> skipped
-        anchors.bullymong_dens[1] = [2000.0, 100.0, 0.0];
-        anchors.bullymong_dens[2] = [2800.0, -150.0, 0.0];
+        anchors.bullymong_dens[1] = [3000.0, 100.0, 0.0];
+        anchors.bullymong_dens[2] = [3800.0, -150.0, 0.0];
         anchors.bullymong_den_count = 3;
 
         let mut save = CampaignSaveState::new_game_opening();
@@ -8261,31 +8319,135 @@ mod tests {
             .filter(|a| a.id.starts_with("glacial_crevasse_monglet_"))
             .collect();
         assert_eq!(crevasse.len(), 2, "must skip den within 350 uu of Knuckle Dragger");
-        assert_eq!(crevasse[0].feet_pos_uu, [2000.0, 100.0, 0.0]);
-        assert_eq!(crevasse[1].feet_pos_uu, [2800.0, -150.0, 0.0]);
+        assert_eq!(crevasse[0].feet_pos_uu, [3000.0, 100.0, 0.0]);
+        assert_eq!(crevasse[1].feet_pos_uu, [3800.0, -150.0, 0.0]);
 
         // Re-applying updated anchors updates existing crevasse monglets idempotently.
-        anchors.bullymong_dens[1] = [2150.0, 125.0, 10.0];
+        anchors.bullymong_dens[1] = [3150.0, 125.0, 10.0];
         ctrl = ctrl.with_cooked_chapter1_anchors(anchors);
         let m0 = ctrl
             .actors
             .iter()
             .find(|a| a.id == "glacial_crevasse_monglet_0")
             .expect("crevasse monglet 0");
-        assert_eq!(m0.feet_pos_uu, [2150.0, 125.0, 10.0]);
-        assert_eq!(m0.home_pos_uu, [2150.0, 125.0, 10.0]);
+        assert_eq!(m0.feet_pos_uu, [3150.0, 125.0, 10.0]);
+        assert_eq!(m0.home_pos_uu, [3150.0, 125.0, 10.0]);
 
         // Multi-pellet shotgun hits on the same tick emit at most 1 pain vocal SFX.
         let mut doors = DoorsState::default();
         for _ in 0..8 {
-            let _ = ctrl.apply_weapon_damage_at([2150.0, 125.0, 10.0], 80.0, 5.0, &mut doors);
+            let _ = ctrl.apply_weapon_damage_at([3150.0, 125.0, 10.0], 80.0, 5.0, &mut doors);
         }
-        let f = ctrl.step(0.05, [2150.0, 125.0, 10.0], 0.0, &mut doors);
+        let f = ctrl.step(0.05, [3150.0, 125.0, 10.0], 0.0, &mut doors);
         let pain_count = f
             .world_sfx_events
             .iter()
             .filter(|s| s.event_name == BULLYMONG_VOX_PAIN_SFX)
             .count();
         assert_eq!(pain_count, 1, "8 pellets must deduplicate to 1 pain VO SFX");
+
+        // Mid-range player (750 uu away from crevasse monglet 0, well clear of Knuckle Dragger's
+        // freeze-frame intro trigger) triggers a rock throw once the ranged cooldown expires.
+        let mid_player = [3150.0 + 750.0, 125.0, 10.0];
+        let mut threw = false;
+        for _ in 0..30 {
+            let step_f = ctrl.step(0.1, mid_player, 0.0, &mut doors);
+            if step_f
+                .hostile_attacks
+                .iter()
+                .any(|a| a.source_id == "glacial_crevasse_monglet_0" && a.kind == StoryAttackKind::RangedBallistic)
+            {
+                assert!(
+                    step_f.world_sfx_events.iter().any(|s| s.event_name == BULLYMONG_VOX_THROW_SFX),
+                    "mid-range Bullymong rock throw must emit Ak_Play_Mon_BMong_Vox_Throw"
+                );
+                assert!(
+                    step_f.world_sfx_events.iter().any(|s| s.event_name == BULLYMONG_ROCK_IMPACT_SFX),
+                    "mid-range Bullymong rock throw must emit Ak_Play_Mon_BMong_Rock_Impact"
+                );
+                threw = true;
+                break;
+            }
+        }
+        assert!(threw, "mid-range Bullymong must launch a rock-throw ranged attack");
+    }
+
+    #[test]
+    #[ignore = "requires local installed Borderlands 2 packages"]
+    fn real_install_glacial_doors_waypoints_and_arms_audit() {
+        let root = std::env::var_os("OPENWILLOW_BL2")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2")
+            });
+        let cooked = root.join("WillowGame").join("CookedPCConsole");
+        if !cooked.is_dir() {
+            return;
+        }
+        let (_, map_file) = crate::movement::sanctuary::resolve_map(&cooked, "Glacial_P")
+            .expect("resolve Glacial_P");
+        let loaded = crate::movement::sanctuary::load_for_play_at(
+            &cooked,
+            "Glacial_P",
+            map_file.as_deref(),
+        )
+        .expect("load Glacial_P for play");
+        let anchors = discover_cooked_chapter1_anchors(&loaded.scene);
+        let portals = LevelTravelPortalSet::from_scene_or_builtin(
+            &loaded.scene,
+            &loaded.defs,
+            "Glacial_P",
+        );
+        let mut spawn_log = String::new();
+        let mover = crate::movement::sanctuary::spawn(
+            &loaded.scene,
+            &loaded.collision.world,
+            &mut spawn_log,
+        )
+        .expect("spawn");
+        let spawn_feet = [
+            mover.location[0] as f32,
+            mover.location[1] as f32,
+            (mover.location[2] - mover.params.shape.half_height()) as f32,
+        ];
+        let spawn_yaw = (f64::from(mover.view.yaw) * std::f64::consts::TAU / 65536.0) as f32;
+        let mut doors = DoorsState::from_scene(&loaded.scene, &loaded.collision);
+        let mut ctrl = EarlyCampaignController::for_map_with_yaw(
+            "Glacial_P",
+            spawn_feet,
+            spawn_yaw,
+            CampaignSaveState::new_game_opening(),
+            portals,
+        )
+        .with_cooked_chapter1_anchors(anchors);
+        let _ = ctrl.step(0.05, spawn_feet, spawn_yaw, &mut doors);
+
+        assert!(
+            doors.door_by_tag(DOOR_TAG_GLACIAL_GATE).is_some(),
+            "Glacial_P must bind glacial_gate near power breaker switch"
+        );
+        assert!(
+            doors.door_by_tag("windshear_exit_gate").is_some(),
+            "Glacial_P must bind windshear_exit_gate near SouthernShelf_P exit"
+        );
+
+        let mut defs = loaded.defs;
+        let mut space = loaded.space;
+        let mut mat_lib = crate::material::MaterialLibrary::read(&mut defs, &mut space, &loaded.scene);
+        let (mut arms, rep) = crate::viewmodel::load_native_maya_arms(
+            &cooked,
+            &mut defs,
+            &mut space,
+            &loaded.scene,
+            &mut mat_lib,
+        )
+        .expect("load native Maya arms from GD_Siren_Streaming_SF.upk");
+        assert!(!rep.procedural_pose, "native AnimSequence clips should bind");
+        arms.set_unarmed(true);
+        let melee = arms
+            .trigger_action(crate::anim::arms::ArmsAction::Melee)
+            .expect("Siren_1st.Melee must bind and trigger while unarmed");
+        assert_eq!(melee.action, crate::anim::arms::ArmsAction::Melee);
+        assert_eq!(melee.clip.as_deref(), Some("Melee"));
     }
 }

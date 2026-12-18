@@ -561,6 +561,8 @@ pub struct Snapshot {
     /// 3D-spatialized one-shot Wwise world SFX events emitted by the opening campaign controller
     /// this step (AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
     pub story_world_sfx_events: Vec<StoryWorldSfxEvent>,
+    /// True when the player is actively sprinting (drives unarmed `1st_Person_Unarmed.Sprint` hands).
+    pub player_sprinting: bool,
 }
 
 /// Compact driving telemetry HUD snapshot emitted while the player is driving a Catch-A-Ride vehicle
@@ -670,6 +672,7 @@ impl Default for Snapshot {
             story_actors: Vec::new(),
             story_dialog_requests: Vec::new(),
             story_world_sfx_events: Vec::new(),
+            player_sprinting: false,
         }
     }
 }
@@ -935,6 +938,7 @@ impl Simulation for StubWorld {
             story_actors: Vec::new(),
             story_dialog_requests: Vec::new(),
             story_world_sfx_events: Vec::new(),
+            player_sprinting: false,
         })
     }
 }

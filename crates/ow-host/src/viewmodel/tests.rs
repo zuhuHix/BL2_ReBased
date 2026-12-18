@@ -259,6 +259,8 @@ fn native_hands_clips_play_switch_and_mask_phaselock_cleanly() {
     let mut native_clips = NativeHandsClips {
         by_family: DetMap::new(),
         unarmed_idle: None,
+        unarmed_sprint: None,
+        melee: None,
         // Phase_Lock_Lift puts R_Hand low (-99) and raises L_Hand (+25); Phase_Lock_Fail raises L_Hand (+15).
         phaselock_cast: Some(make_clip("Phase_Lock_Lift", 12, -99.0, 25.0)),
         phaselock_miss: Some(make_clip("Phase_Lock_Fail", 10, -80.0, 15.0)),
