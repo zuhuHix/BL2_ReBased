@@ -1596,8 +1596,9 @@ impl EarlyCampaignController {
 
         save.sanitize();
 
-        let initial_cabinet_open = if save.has_story_flag(FLAG_GOT_FIRST_GUN)
-            || save.has_story_flag(FLAG_FIRST_GUN_LOOTED)
+        let initial_cabinet_open = if mode == MapMode::Chapter1Glacial
+            && (save.has_story_flag(FLAG_GOT_FIRST_GUN)
+                || save.has_story_flag(FLAG_FIRST_GUN_LOOTED))
         {
             1.0
         } else {
@@ -2832,6 +2833,13 @@ impl EarlyCampaignController {
     fn emit_map_entry_events(&mut self, doors: &mut DoorsState) {
         self.bind_scene_story_doors(doors);
         if let Some(zone_title) = self.mode.zone_banner_title(&self.map_name) {
+            if !self
+                .discovered_area_names
+                .iter()
+                .any(|seen| seen.eq_ignore_ascii_case(&zone_title))
+            {
+                self.discovered_area_names.push(zone_title.clone());
+            }
             let is_first = self.save.record_zone_visit(&zone_title);
             self.trigger_world_discovery(zone_title, is_first);
         }
@@ -3169,7 +3177,12 @@ impl EarlyCampaignController {
             let dx = f64::from(player_pos_uu[0]) - f64::from(area.location_uu[0]);
             let dy = f64::from(player_pos_uu[1]) - f64::from(area.location_uu[1]);
             let r = f64::from(area.radius_uu);
-            if dx.is_finite() && dy.is_finite() && r.is_finite() && dx * dx + dy * dy <= r * r {
+            if dx.is_finite()
+                && dy.is_finite()
+                && r.is_finite()
+                && r > 0.0
+                && dx * dx + dy * dy <= r * r
+            {
                 entered_area = Some(area.display_name.clone());
                 break;
             }
@@ -7764,6 +7777,16 @@ mod tests {
         let f_open = ctrl.step(0.5, cab_pos, 0.0, &mut doors);
         assert_eq!(f_open.pistol_cabinet_open_frac, 1.0);
 
+        // Non-Glacial map with FLAG_GOT_FIRST_GUN already set must keep pistol_cabinet_open_frac == 0.0.
+        let mut ss_ctrl = EarlyCampaignController::for_map(
+            "SouthernShelf_P",
+            origin,
+            ctrl.save_state().clone(),
+            LevelTravelPortalSet::empty(),
+        );
+        let f_ss = ss_ctrl.step(0.05, origin, 0.0, &mut doors);
+        assert_eq!(f_ss.pistol_cabinet_open_frac, 0.0);
+
         // 5. Flip power switch (cooked prompt) -> approach Knuckle Dragger -> titlecard SFX fires
         //    and tracker displays cooked `Defend3` objective.
         let sw_pos = ctrl
@@ -7834,7 +7857,8 @@ mod tests {
                 "expected {needle} placement in Glacial_P play scene"
             );
         }
-        let cabinet_doors = crate::play::extract_cabinet_door_slots(&loaded.scene);
+        let cabinet_doors =
+            crate::play::extract_cabinet_door_slots(&loaded.scene, Some(&loaded.collision));
         assert_eq!(
             cabinet_doors.len(),
             2,

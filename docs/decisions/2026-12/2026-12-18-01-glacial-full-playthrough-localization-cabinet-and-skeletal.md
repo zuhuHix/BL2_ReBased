@@ -59,7 +59,7 @@ identified three remaining gaps blocking a full, authentic playthrough of the fi
      `Ep1_WeaponLocker`, `Bank_Igloo`, and `ClaptrapsSecretStash_Igloo` from generic WD2 containers).
    - Add `LootContainerMeshLayer` and non-blocking `LootContainerMeshLoadHandle` reusing `SkinnedSharedPipelines`,
      decoding each archetype's cooked `SkeletalMesh`, diffuse textures, and `Anim_Lootables` `Open` `AnimSequence`, and
-     drawing up to 48 nearby containers per frame inside `PlayDrawer::draw_world`.
+     drawing up to 64 nearby containers per frame inside `PlayDrawer::draw_world`.
    - Prioritize early-campaign story interactables over generic adjacent WD2 containers, add `LootWorldState::pick_pooled_weapon`
      so WD2 weapon chests and boss drops spawn authentic `Startup.upk`-rolled weapons even from an unarmed start, and
      add celebratory boss loot fountains (weapon + ammo + cash + health).

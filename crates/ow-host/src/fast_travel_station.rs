@@ -8359,10 +8359,19 @@ mod tests {
                 summary.placements > 0,
                 "{map_name}: expected > 0 placements, got 0"
             );
+            let non_synthesized_placements = scene
+                .placements
+                .keys()
+                .filter(|k| k.export > 0)
+                .count();
             assert_eq!(
-                scene.placements.len(),
+                non_synthesized_placements,
                 direct_placements,
-                "{map_name}: Scene::load and load_for_play_at placement counts must match"
+                "{map_name}: Scene::load and load_for_play_at non-synthesized placement counts must match"
+            );
+            assert!(
+                scene.placements.len() >= direct_placements,
+                "{map_name}: load_for_play_at must not drop Scene::load placements"
             );
 
             // 3. Collision brushes & walkable spawn via sanctuary::spawn (plus Fast Travel exit check).

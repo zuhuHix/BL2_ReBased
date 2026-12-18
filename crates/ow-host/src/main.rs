@@ -3546,10 +3546,13 @@ fn prepare_windowed_play_map(
     } else {
         None
     };
-    let cabinet_door_slots = if is_menu_map {
-        Vec::new()
+    let is_glacial_ch1_map = map.eq_ignore_ascii_case("Glacial_P")
+        || map.eq_ignore_ascii_case("Glacial")
+        || map.eq_ignore_ascii_case("GlacialIntro_P");
+    let cabinet_door_slots = if is_glacial_ch1_map {
+        ow_host::play::extract_cabinet_door_slots(&scene, Some(&collision))
     } else {
-        ow_host::play::extract_cabinet_door_slots(&scene)
+        Vec::new()
     };
     // Kick off Phase 2 on Worker 1 (loot & vendors + WD2 containers + localization) concurrently with world + rendering prep!
     if let Some(tx) = startup_workers.phase2_tx.take() {

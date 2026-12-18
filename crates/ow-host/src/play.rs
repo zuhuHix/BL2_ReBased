@@ -922,12 +922,16 @@ pub struct CabinetDoorSlot {
     pub key: ExportKey,
     pub rest_affine: Affine,
     pub open_yaw_rad: f64,
+    pub collision_source: Option<u32>,
 }
 
 /// Extracts dynamic `MedicalCabinetDoorL_03` / `MedicalCabinetDoorR_03` panels belonging to
 /// `WillowGame.WillowInteractiveObject` placements so Chapter 1's pistol cabinet doors swing open
 /// smoothly in 3D when searched (`-24300` / `+24151` Unreal rotator units from `Ep1_WeaponLocker`).
-pub fn extract_cabinet_door_slots(scene: &Scene) -> Vec<CabinetDoorSlot> {
+pub fn extract_cabinet_door_slots(
+    scene: &Scene,
+    collision: Option<&crate::movement::level::LevelCollision>,
+) -> Vec<CabinetDoorSlot> {
     const UU_TO_RAD: f64 = std::f64::consts::TAU / 65536.0;
     let mut slots = Vec::new();
     for (&key, placement) in scene.placements.iter() {
@@ -950,6 +954,7 @@ pub fn extract_cabinet_door_slots(scene: &Scene) -> Vec<CabinetDoorSlot> {
                 key,
                 rest_affine,
                 open_yaw_rad: yaw_uu * UU_TO_RAD,
+                collision_source: collision.and_then(|c| c.placement_source(&key)),
             });
         }
     }
@@ -3762,7 +3767,7 @@ impl PlayWorld {
                         .spawn_eridium_pickup(origin, rest_pos, amount.max(1), amount >= 4, None);
                 }
                 ContainerDropItemKind::RolledWeapon => {
-                    let pick_idx = self.loot_container_open_seq as usize + idx;
+                    let pick_idx = (self.loot_container_open_seq as usize).wrapping_add(idx);
                     let slot = if let Some(pooled) = self.loot.pick_pooled_weapon(pick_idx) {
                         pooled
                     } else if let Some(loadout) = self.loadout.as_ref()
@@ -5136,7 +5141,9 @@ impl PlayWorld {
                         })
                         .map(|it| it.position_uu)
                 });
-            if let Some(cab) = cab_pos {
+            if let Some(cab) = cab_pos
+                && cab.iter().all(|v| v.is_finite())
+            {
                 let (fx, fy) = self
                     .cabinet_door_slots
                     .first()
@@ -5156,26 +5163,28 @@ impl PlayWorld {
                     target[1] + fy * 155.0,
                     f64::from(cab[2]) + self.standing_params.shape.half_height() + 4.0,
                 ];
-                self.mover.params = self.standing_params;
-                self.mover.location = stand;
-                self.mover.velocity = ZERO;
-                self.mover.physics = Physics::Walking;
-                self.mover.lift_out_of_solid(&self.world);
-                let eye = self.mover.eye();
-                let dir = [
-                    (target[0] - eye[0]) as f32,
-                    (target[1] - eye[1]) as f32,
-                    (target[2] - eye[2]) as f32,
-                ];
-                let look = frame::direction_to_rotator(dir);
-                let pitch = frame::normalize_axis(look.pitch).clamp(
-                    self.mover.params.view_pitch_min,
-                    self.mover.params.view_pitch_max,
-                );
-                self.mover.view = Rotator::new(pitch, frame::normalize_axis(look.yaw), 0);
-                self.prev_location = self.mover.location;
-                self.prev_eye = self.mover.eye();
-                self.stats.borrow_mut().end = self.mover.location;
+                if stand.iter().all(|v| v.is_finite()) {
+                    self.mover.params = self.standing_params;
+                    self.mover.location = stand;
+                    self.mover.velocity = ZERO;
+                    self.mover.physics = Physics::Walking;
+                    self.mover.lift_out_of_solid(&self.world);
+                    let eye = self.mover.eye();
+                    let dir = [
+                        (target[0] - eye[0]) as f32,
+                        (target[1] - eye[1]) as f32,
+                        (target[2] - eye[2]) as f32,
+                    ];
+                    let look = frame::direction_to_rotator(dir);
+                    let pitch = frame::normalize_axis(look.pitch).clamp(
+                        self.mover.params.view_pitch_min,
+                        self.mover.params.view_pitch_max,
+                    );
+                    self.mover.view = Rotator::new(pitch, frame::normalize_axis(look.yaw), 0);
+                    self.prev_location = self.mover.location;
+                    self.prev_eye = self.mover.eye();
+                    self.stats.borrow_mut().end = self.mover.location;
+                }
             }
         }
         if actions.face_loot_container && !self.loot_containers.is_empty() {
@@ -5184,7 +5193,11 @@ impl PlayWorld {
                 .loot_containers
                 .containers()
                 .iter()
-                .filter(|c| c.is_closed())
+                .filter(|c| {
+                    c.is_closed()
+                        && c.pos.iter().all(|v| v.is_finite())
+                        && c.yaw_rad.is_finite()
+                })
                 .min_by(|a, b| {
                     let prio = |c: &crate::interact::LootContainer| -> u8 {
                         match c.mesh_hint {
@@ -5202,7 +5215,8 @@ impl PlayWorld {
                     let db = dbx * dbx + dby * dby;
                     prio(a)
                         .cmp(&prio(b))
-                        .then_with(|| da.partial_cmp(&db).unwrap_or(std::cmp::Ordering::Equal))
+                        .then_with(|| da.total_cmp(&db))
+                        .then_with(|| a.id.cmp(&b.id))
                 })
                 .map(|c| (c.pos, c.yaw_rad));
             if let Some((cpos, cyaw)) = chosen {
@@ -5214,26 +5228,28 @@ impl PlayWorld {
                     target[1] + fy * 145.0,
                     f64::from(cpos[2]) + self.standing_params.shape.half_height() + 4.0,
                 ];
-                self.mover.params = self.standing_params;
-                self.mover.location = stand;
-                self.mover.velocity = ZERO;
-                self.mover.physics = Physics::Walking;
-                self.mover.lift_out_of_solid(&self.world);
-                let eye = self.mover.eye();
-                let dir = [
-                    (target[0] - eye[0]) as f32,
-                    (target[1] - eye[1]) as f32,
-                    (target[2] - eye[2]) as f32,
-                ];
-                let look = frame::direction_to_rotator(dir);
-                let pitch = frame::normalize_axis(look.pitch).clamp(
-                    self.mover.params.view_pitch_min,
-                    self.mover.params.view_pitch_max,
-                );
-                self.mover.view = Rotator::new(pitch, frame::normalize_axis(look.yaw), 0);
-                self.prev_location = self.mover.location;
-                self.prev_eye = self.mover.eye();
-                self.stats.borrow_mut().end = self.mover.location;
+                if stand.iter().all(|v| v.is_finite()) {
+                    self.mover.params = self.standing_params;
+                    self.mover.location = stand;
+                    self.mover.velocity = ZERO;
+                    self.mover.physics = Physics::Walking;
+                    self.mover.lift_out_of_solid(&self.world);
+                    let eye = self.mover.eye();
+                    let dir = [
+                        (target[0] - eye[0]) as f32,
+                        (target[1] - eye[1]) as f32,
+                        (target[2] - eye[2]) as f32,
+                    ];
+                    let look = frame::direction_to_rotator(dir);
+                    let pitch = frame::normalize_axis(look.pitch).clamp(
+                        self.mover.params.view_pitch_min,
+                        self.mover.params.view_pitch_max,
+                    );
+                    self.mover.view = Rotator::new(pitch, frame::normalize_axis(look.yaw), 0);
+                    self.prev_location = self.mover.location;
+                    self.prev_eye = self.mover.eye();
+                    self.stats.borrow_mut().end = self.mover.location;
+                }
             }
         }
         if actions.fast_travel_open {
@@ -8958,14 +8974,27 @@ impl Simulation for PlayWorld {
                     self.ensure_starter_pistol_equipped(&mut frame_arms_action);
                 }
                 // Animate Chapter 1's 3D pistol cabinet doors (`MedicalCabinetDoorL_03` /
-                // `MedicalCabinetDoorR_03`) smoothly open once looted.
-                let cab_open = frame_out.pistol_cabinet_open_frac.clamp(0.0, 1.0);
+                // `MedicalCabinetDoorR_03`) smoothly open once looted and disable their closed
+                // door collision brushes once swung clear.
+                let cab_open = if frame_out.pistol_cabinet_open_frac.is_finite() {
+                    frame_out.pistol_cabinet_open_frac.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
                 if !self.cabinet_door_slots.is_empty()
                     && (cab_open - self.last_cabinet_open_frac).abs() > 1e-4
                 {
                     self.last_cabinet_open_frac = cab_open;
                     let eased = f64::from(smoothstep(cab_open));
+                    let coll_enabled = cab_open < 0.25;
                     for slot in &self.cabinet_door_slots {
+                        if let Some(source) = slot.collision_source {
+                            let prev = self.world.is_source_enabled(source);
+                            self.world.set_source_enabled(source, coll_enabled);
+                            if prev != coll_enabled {
+                                self.pending_collision_toggles.push((source, coll_enabled));
+                            }
+                        }
                         let angle = slot.open_yaw_rad * eased;
                         let (sa, ca) = (sin_f64(angle), cos_f64(angle));
                         let local_rot = Affine {
@@ -8977,8 +9006,8 @@ impl Simulation for PlayWorld {
                             let upd = DoorTransformUpdate {
                                 key: slot.key,
                                 world_matrix: world.to_engine().cols,
-                                collision_source: None,
-                                collision_enabled: cab_open < 0.25,
+                                collision_source: slot.collision_source,
+                                collision_enabled: coll_enabled,
                             };
                             if let Some(prev) =
                                 frame_door_updates.iter_mut().find(|p| p.key == upd.key)
@@ -9019,7 +9048,11 @@ impl Simulation for PlayWorld {
                 if let Some(first_dialog) = story_dialog_requests.first()
                     && !first_dialog.subtitle_text.trim().is_empty()
                 {
-                    let dur = first_dialog.fallback_duration_sec.clamp(3.0, 12.0);
+                    let dur = if first_dialog.fallback_duration_sec.is_finite() {
+                        first_dialog.fallback_duration_sec.clamp(3.0, 12.0)
+                    } else {
+                        Self::DIALOG_SUBTITLE_DURATION_SEC
+                    };
                     self.set_dialog_subtitle(
                         &first_dialog.speaker,
                         &first_dialog.subtitle_text,
@@ -9327,7 +9360,13 @@ impl Simulation for PlayWorld {
                         c.mesh_hint == crate::interact::LootContainerMeshHint::BullymongPile
                     });
                     if is_bullymong_pile {
-                        Some("[E] SMASH BULLYMONG PILE".to_string())
+                        // Clean-room host prompt wording for smashable Bullymong piles (`UNVERIFIED`).
+                        let verb = self
+                            .text_catalog
+                            .as_ref()
+                            .and_then(|c| c.map_text.interaction_prompt("Icon_DefaultSmash"))
+                            .unwrap_or("SMASH");
+                        Some(format!("[E] {} BULLYMONG PILE", verb.to_ascii_uppercase()))
                     } else {
                         let verb = self
                             .text_catalog

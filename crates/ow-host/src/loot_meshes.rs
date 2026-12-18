@@ -376,6 +376,7 @@ impl LootContainerMeshLayer {
     pub fn ingest_loaded(&mut self, loaded: LoadedLootContainerTemplates) {
         for (hint, tmpl) in loaded {
             if let Some(gpu_tmpl) = GpuLootTemplate::from_loaded(tmpl) {
+                self.pools.remove(&hint);
                 self.templates.insert(hint, gpu_tmpl);
             }
         }
