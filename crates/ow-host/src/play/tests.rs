@@ -8914,3 +8914,61 @@ fn player_sprint_shift_toggle_hold_speed_fov_and_cancel_rules() {
     sim.step(&[HostCommand::Play(inp)], FRAME_60).unwrap();
     assert!(!sim.is_sprinting(), "resuming from Pause while holding W must not auto-resume sprint");
 }
+
+#[test]
+fn face_power_switch_aims_elevated_to_center_wall_button_and_suppresses_unverified_subtitles() {
+    use crate::early_campaign::CookedChapter1Anchors;
+    use crate::play::script::parse_play_script;
+
+    // Place the synthetic power switch at Z = 18.0 above the test floor (Z = 0.0) so
+    // `face_power_switch`'s `floor_z_probe = sw[2] - 18.0` lands right on the floor with
+    // zero post-teleport step-down shift during the tick.
+    let sw = [400.0f32, 0.0, 18.0];
+    let mut sim = PlayWorld::new(world(), pawn(), None, Rc::new(RefCell::new(PlayStats::default())))
+        .with_map_name("Glacial_P")
+        .with_campaign_save(CampaignSaveState::new_game_opening())
+        .with_cooked_chapter1_anchors(CookedChapter1Anchors {
+            power_switch: Some(sw),
+            ..CookedChapter1Anchors::default()
+        })
+        .with_play_script(parse_play_script("face_power_switch\n").unwrap());
+
+    // Frame 1 executes `face_power_switch` AND with empty `GameTextCatalog` must NOT display
+    // `[UNVERIFIED]` stand-in narration as a subtitle.
+    let s0 = sim.step(&[], FRAME_60).unwrap();
+    assert!(
+        !s0.story_dialog_requests.is_empty(),
+        "opening frame should still emit Wwise VO dialog request"
+    );
+    assert!(
+        s0.dialog_subtitle.is_none(),
+        "unlocalized [UNVERIFIED] stand-in narration must not appear in dialog_subtitle, got {:?}",
+        s0.dialog_subtitle
+    );
+
+    let eye = sim.mover().eye();
+    let expected_elevated = frame::direction_to_rotator([
+        (f64::from(sw[0]) - eye[0]) as f32,
+        (f64::from(sw[1]) - eye[1]) as f32,
+        (f64::from(sw[2]) + 34.0 - eye[2]) as f32,
+    ]);
+    let raw_anchor_look = frame::direction_to_rotator([
+        (f64::from(sw[0]) - eye[0]) as f32,
+        (f64::from(sw[1]) - eye[1]) as f32,
+        (f64::from(sw[2]) - eye[2]) as f32,
+    ]);
+    let actual_pitch = frame::normalize_axis(sim.mover().view.pitch);
+    let expected_pitch = frame::normalize_axis(expected_elevated.pitch).clamp(
+        sim.mover().params.view_pitch_min,
+        sim.mover().params.view_pitch_max,
+    );
+    let raw_pitch = frame::normalize_axis(raw_anchor_look.pitch);
+    assert!(
+        (actual_pitch - expected_pitch).abs() <= 200,
+        "face_power_switch must aim at sw[2] + 34.0 within 1.1 deg (actual_pitch={actual_pitch}, expected_pitch={expected_pitch})"
+    );
+    assert!(
+        actual_pitch > raw_pitch + 1000,
+        "elevated look target (+34 uu) must pitch clearly higher than aiming at sw[2] directly ({actual_pitch} vs {raw_pitch})"
+    );
+}

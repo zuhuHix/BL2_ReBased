@@ -2041,9 +2041,11 @@ impl ManagedStoryActor {
             servo_audio_step: 0,
             waiting_for_player: false,
             home_pos_uu: feet_pos_uu,
-            attack_cooldown_sec: 0.45,
+            // Opening combat windup (`UNVERIFIED` host tuning so Level 1 players are not
+            // instantly burst-downed on first contact or immediately after boss titlecards).
+            attack_cooldown_sec: 0.85,
             pain_sfx_cooldown_sec: 0.0,
-            ranged_cooldown_sec: 0.65,
+            ranged_cooldown_sec: 1.4,
             throw_anim_timer_sec: 0.0,
         }
     }
@@ -3074,10 +3076,11 @@ impl EarlyCampaignController {
         }
 
         // 5. Compute unified post-proximity boss freeze state so BOTH hostile actors and Big Bertha
-        //    stay frozen on the exact tick a boss intro card triggers and throughout its hold.
+        //    stay completely paused on the exact tick a boss intro card triggers and throughout
+        //    the entire `boss_intro.is_active()` cinematic freeze-frame window.
         let mut hostile_attacks: Vec<StoryHostileAttack> = Vec::new();
         let freeze_alpha = self.boss_intro.freeze_frame_alpha();
-        let hostile_frozen = freeze_alpha > 0.5 || self.boss_intro.active_view().is_some();
+        let hostile_frozen = self.boss_intro.is_active() || freeze_alpha > 0.5;
 
         // 6. Advance hostile turret fire-arc cooldowns. Hostile turret shots emit
         //    `target_door_tag: None` and therefore never unlock player gates; when Big Bertha is
@@ -4047,15 +4050,23 @@ impl EarlyCampaignController {
         };
 
         // Prefer the verbatim subtitle read at runtime from the installed game's
-        // `WillowGame/Localization/INT/Ake_VO_*.int` whenever available; otherwise strip internal
-        // `[UNVERIFIED] ` tags from the clean-room host stand-in caption.
+        // `WillowGame/Localization/INT/Ake_VO_*.int` whenever available. Never display internal
+        // `[UNVERIFIED]` third-person stand-in narration on screen as fake dialogue: emit an
+        // empty `subtitle_text` while keeping the Wwise VO event, talk animation, and ECHO caller
+        // portrait firing normally.
         let localized_subtitle = explicit_event
             .as_deref()
             .and_then(|ev| self.text_catalog.subtitle_for_event(ev))
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let clean_subtitle = localized_subtitle
-            .unwrap_or_else(|| subtitle.strip_prefix("[UNVERIFIED] ").unwrap_or(subtitle));
+        let trimmed_fallback = subtitle.trim();
+        let clean_subtitle = if let Some(real) = localized_subtitle {
+            real
+        } else if trimmed_fallback.starts_with("[UNVERIFIED]") {
+            ""
+        } else {
+            trimmed_fallback
+        };
 
         self.pending_dialogs.push(DialogLineRequest {
             line_id,
@@ -4209,6 +4220,14 @@ impl EarlyCampaignController {
             self.boss_intro.trigger(spec);
             self.prev_boss_progress = 0.0;
             self.active_boss_intro_key = Some(boss_key);
+            // Guarantee a brief post-titlecard windup so hostiles never instant-hit on the first
+            // live frame after the boss intro freeze-frame ends (`UNVERIFIED` host tuning).
+            for actor in &mut self.actors {
+                if actor.hostile && actor.alive {
+                    actor.attack_cooldown_sec = actor.attack_cooldown_sec.max(0.85);
+                    actor.ranged_cooldown_sec = actor.ranged_cooldown_sec.max(1.4);
+                }
+            }
         }
         match boss_key {
             BOSS_ID_KNUCKLE_DRAGGER => {
@@ -4407,9 +4426,9 @@ impl EarlyCampaignController {
                         // Mid-range Bullymong / Knuckle Dragger ice-boulder throw (**UNVERIFIED**
                         // host damage & cadence; verified Glacial_Dynamic.upk Wwise throw/impact cues).
                         actor.anim_role = StoryAnimRole::Attack;
-                        actor.ranged_cooldown_sec = if actor.is_boss { 3.2 } else { 3.8 };
+                        actor.ranged_cooldown_sec = if actor.is_boss { 4.2 } else { 4.8 };
                         actor.throw_anim_timer_sec = 0.55;
-                        let throw_dmg = (profile.attack_damage * 0.85).max(8.0);
+                        let throw_dmg = (profile.attack_damage * 0.75).max(4.0);
                         let origin_z =
                             actor.feet_pos_uu[2] + 0.68 * actor.archetype.capsule_height_uu();
                         hostile_attacks.push(StoryHostileAttack {
@@ -5838,13 +5857,13 @@ fn init_chapter1_glacial(
         save.mark_story_flag(FLAG_HUD_BOOTED);
     }
 
-    // Friendly Claptrap placed visibly ahead of spawn slightly left of the right-hand weapon
-    // viewmodel (`-55 uu` right = `55 uu` left) facing back toward the player (AI-assisted
-    // (Antigravity / Gemini 4 Neon); **UNVERIFIED** host stand-in).
+    // Friendly Claptrap placed 330 uu directly ahead of spawn (bearing matches spawn yaw,
+    // facing back toward the player; AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** —
+    // fitted from single live BL2 snapshot).
     let claptrap_pos = if followed || got_gun {
         anchor_yaw(origin, spawn_yaw_rad, [520.0, 90.0, 0.0])
     } else {
-        anchor_yaw(origin, spawn_yaw_rad, [260.0, -55.0, 0.0])
+        anchor_yaw(origin, spawn_yaw_rad, [330.0, 0.0, 0.0])
     };
     actors.push(ManagedStoryActor::friendly(
         "claptrap",
@@ -6354,14 +6373,16 @@ struct HostileCombatProfile {
 /// Archetype-tuned hostile locomotion & combat profile (**UNVERIFIED** host combat stand-in).
 const fn hostile_combat_profile(archetype: StoryActorArchetype) -> HostileCombatProfile {
     match archetype {
+        // Level 1 opening minion profile (`UNVERIFIED` host stand-in balanced for unshielded
+        // Level 1 survivability during the Windshear Waste Knuckle Dragger opening exchange).
         StoryActorArchetype::BullymongMonglet | StoryActorArchetype::SkagPup => {
             HostileCombatProfile {
-                move_speed_uu_per_sec: 265.0,
+                move_speed_uu_per_sec: 225.0,
                 preferred_range_uu: 145.0,
                 attack_range_uu: ENEMY_MELEE_RANGE_UU,
                 leash_radius_uu: 1_500.0,
-                attack_cooldown_sec: 1.25,
-                attack_damage: 9.0,
+                attack_cooldown_sec: 1.75,
+                attack_damage: 5.0,
                 attack_kind: StoryAttackKind::Melee,
             }
         }
@@ -6374,13 +6395,15 @@ const fn hostile_combat_profile(archetype: StoryActorArchetype) -> HostileCombat
             attack_damage: 14.0,
             attack_kind: StoryAttackKind::Melee,
         },
+        // Level 2 tutorial boss profile (`UNVERIFIED` host stand-in balanced for unshielded
+        // Level 1 opening survivability without instant FFYL).
         StoryActorArchetype::BossKnuckleDragger => HostileCombatProfile {
-            move_speed_uu_per_sec: 255.0,
+            move_speed_uu_per_sec: 215.0,
             preferred_range_uu: 185.0,
             attack_range_uu: 260.0,
             leash_radius_uu: 1_800.0,
-            attack_cooldown_sec: 1.55,
-            attack_damage: 18.0,
+            attack_cooldown_sec: 2.1,
+            attack_damage: 11.0,
             attack_kind: StoryAttackKind::Melee,
         },
         StoryActorArchetype::BanditPsycho => HostileCombatProfile {
@@ -7781,10 +7804,10 @@ mod tests {
             .find(|a| a.id == "claptrap")
             .expect("Claptrap spawned on Glacial_P");
 
-        // Exact rotated offset [fwd=260, right=-55, dz=0] in LH Z-up frame matching rotator_axes.
+        // Exact rotated offset [fwd=330, right=0, dz=0] in LH Z-up frame matching rotator_axes.
         let (sy, cy) = (sin_f64(f64::from(yaw)), cos_f64(f64::from(yaw)));
-        let expected_x = (f64::from(origin[0]) + 260.0 * cy - (-55.0) * sy) as f32;
-        let expected_y = (f64::from(origin[1]) + 260.0 * sy + (-55.0) * cy) as f32;
+        let expected_x = (f64::from(origin[0]) + 330.0 * cy) as f32;
+        let expected_y = (f64::from(origin[1]) + 330.0 * sy) as f32;
         assert!(
             (ct.feet_pos_uu[0] - expected_x).abs() < 1e-3,
             "x={} expected={expected_x}",
@@ -7797,14 +7820,14 @@ mod tests {
         );
         assert!((ct.feet_pos_uu[2] - origin[2]).abs() < 1e-3);
 
-        // Verify Claptrap stands cleanly in front of the player (forward projection = +260 uu,
-        // right projection = +20 uu) and initially faces straight back toward spawn (yaw + PI).
+        // Verify Claptrap stands cleanly directly ahead of the player (forward projection = +330 uu,
+        // right projection = 0 uu) and initially faces straight back toward spawn (yaw + PI).
         let dx = f64::from(ct.feet_pos_uu[0] - origin[0]);
         let dy = f64::from(ct.feet_pos_uu[1] - origin[1]);
         let fwd_proj = dx * cy + dy * sy;
         let right_proj = -dx * sy + dy * cy;
-        assert!((fwd_proj - 260.0).abs() < 1e-2, "fwd_proj={fwd_proj}");
-        assert!((right_proj - (-55.0)).abs() < 1e-2, "right_proj={right_proj}");
+        assert!((fwd_proj - 330.0).abs() < 1e-2, "fwd_proj={fwd_proj}");
+        assert!(right_proj.abs() < 1e-2, "right_proj={right_proj}");
         assert!(
             (ct.yaw_rad - (yaw + std::f32::consts::PI)).abs() < 1e-5,
             "Claptrap yaw {} must face back toward spawn ({})",
@@ -9823,7 +9846,7 @@ mod tests {
         // Build a curved 4-node synthetic `PreviousNodes` chain: N0 -> N1 -> N2 -> N3
         // plus one `WillowWaypoint` so both actor classes are exercised.
         let mut p0 = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
-        p0.extend(b.struct_tag("Location", "Vector", &vec_bytes([300.0, 0.0, 0.0])));
+        p0.extend(b.struct_tag("Location", "Vector", &vec_bytes([390.0, 0.0, 0.0])));
         p0.extend(b.struct_tag("Rotation", "Rotator", &ints(&[0, 16384, 0])));
         p0.extend(b.none());
         let n0_ref = b.add_export_with(Export::new(cls_move, "WillowAIMoveNode_0", p0));
@@ -9879,7 +9902,7 @@ mod tests {
         let hub_dest = [1250.0, 40.0, 0.0];
         let chain = reconstruct_move_node_path(
             anchors.move_nodes_slice(),
-            [260.0, -55.0, 0.0],
+            [330.0, 0.0, 0.0],
             hub_dest,
         );
         assert!(
@@ -10253,5 +10276,192 @@ mod tests {
                 "left and right flanking Bullymongs must sit >= 240 uu laterally on each side (sep={m_sep})"
             );
         }
+    }
+
+    #[test]
+    fn unverified_standin_narration_is_suppressed_from_subtitles_while_vo_talk_and_echo_fire() {
+        let origin = [0.0, 0.0, 0.0];
+        let mut doors = DoorsState::empty();
+        // Empty `GameTextCatalog` simulates missing `.int` subtitle entries for VO events.
+        let mut ctrl = EarlyCampaignController::for_map(
+            "Glacial_P",
+            origin,
+            CampaignSaveState::new_game_opening(),
+            LevelTravelPortalSet::empty(),
+        )
+        .with_text_catalog(GameTextCatalog::default());
+
+        // 1. Frame 1 opening dig line has no `.int` match -> `subtitle_text` MUST be empty while
+        //    the Wwise `event_name` still fires.
+        let f0 = ctrl.step(0.05, origin, 0.0, &mut doors);
+        let dig_req = f0
+            .dialog_requests
+            .iter()
+            .find(|d| d.event_name.as_deref() == Some(VO_EP1_INTRO_DIG))
+            .expect("opening dig Wwise VO event must still emit");
+        assert!(
+            dig_req.subtitle_text.is_empty(),
+            "missing .int entry must suppress [UNVERIFIED] stand-in narration, got {:?}",
+            dig_req.subtitle_text
+        );
+
+        // 2. Approach Claptrap to complete `follow_claptrap`: Angel ECHO banner + Claptrap VO
+        //    both fire, and every `[UNVERIFIED]` stand-in caption stays empty.
+        let ct_pos = ctrl.actor_position("claptrap").expect("claptrap present");
+        let f_follow = ctrl.step(0.05, ct_pos, 0.0, &mut doors);
+        assert!(
+            f_follow.echo_caller.as_ref().is_some_and(|e| e.active),
+            "ECHO caller portrait must still activate when .int subtitle is absent"
+        );
+        assert!(
+            f_follow
+                .dialog_requests
+                .iter()
+                .any(|d| d.event_name.as_deref() == Some(VO_EP1_FOLLOW_GO)),
+            "Claptrap follow Wwise VO event must still emit"
+        );
+        assert!(
+            f_follow
+                .dialog_requests
+                .iter()
+                .any(|d| d.event_name.as_deref() == Some(VO_EP1_ANGEL_ECHO) && d.is_echo),
+            "Angel ECHO Wwise VO event must still emit"
+        );
+        for d in &f_follow.dialog_requests {
+            assert!(
+                d.subtitle_text.is_empty(),
+                "unlocalized [UNVERIFIED] stand-in must never appear as subtitle, got {:?}",
+                d.subtitle_text
+            );
+        }
+
+        // 3. Re-interacting with Claptrap after `follow_claptrap` uses `CLAPTRAP_VO_EVENTS`
+        //    (no `.int` match) -> `subtitle_text` MUST stay empty while `event_name` and
+        //    Claptrap's `Talk` animation still trigger.
+        let ct_now = ctrl.actor_position("claptrap").expect("claptrap present");
+        let interact_out = ctrl
+            .interact([ct_now[0] - 50.0, ct_now[1], ct_now[2]], [1.0, 0.0, 0.0], &mut doors)
+            .expect("interact with Claptrap");
+        assert_eq!(interact_out.kind, EarlyCampaignInteractKind::TalkedToNpc);
+        let f_talk = ctrl.step(0.05, [ct_now[0] - 50.0, ct_now[1], ct_now[2]], 0.0, &mut doors);
+        let ct_talk_req = f_talk
+            .dialog_requests
+            .iter()
+            .find(|d| d.speaker == "Claptrap")
+            .expect("Claptrap repeat-interact VO request must emit");
+        assert!(
+            ct_talk_req
+                .event_name
+                .as_deref()
+                .is_some_and(|ev| CLAPTRAP_VO_EVENTS.contains(&ev)),
+            "Claptrap repeat-interact must still emit verified Wwise event, got {:?}",
+            ct_talk_req.event_name
+        );
+        assert!(
+            ct_talk_req.subtitle_text.is_empty(),
+            "repeat-interact [UNVERIFIED] stand-in must be suppressed, got {:?}",
+            ct_talk_req.subtitle_text
+        );
+        let ct_actor = ctrl
+            .actors
+            .iter()
+            .find(|a| a.id == "claptrap")
+            .expect("claptrap actor");
+        assert!(
+            ct_actor.talk_timer_sec > 0.0,
+            "Claptrap talk animation timer must still activate when subtitle is suppressed"
+        );
+    }
+
+    #[test]
+    fn knuckle_dragger_boss_intro_pauses_hostiles_and_opening_fight_is_survivable() {
+        let origin = [0.0, 0.0, 0.0];
+        let mut save = CampaignSaveState::new_game_opening();
+        save.mark_story_flag(FLAG_GOT_FIRST_GUN);
+        save.mark_story_flag(FLAG_GLACIAL_GATE_UNLOCKED);
+
+        let mut doors = DoorsState::empty();
+        let mut ctrl = EarlyCampaignController::for_map(
+            "Glacial_P",
+            origin,
+            save,
+            LevelTravelPortalSet::empty(),
+        );
+
+        let kd_start = ctrl.actor_position("knuckle_dragger").expect("KD");
+        let m1_start = ctrl.actor_position("glacial_monglet_1").expect("m1");
+        let m2_start = ctrl.actor_position("glacial_monglet_2").expect("m2");
+
+        // Stand 474 uu in front of Knuckle Dragger (matching the Loop 3 capture scenario).
+        let player_pos = [kd_start[0] - 474.0, kd_start[1], kd_start[2]];
+
+        // 1. Trigger boss intro and step across its entire active window (~2.8s):
+        //    hostiles MUST NOT move or emit ANY attacks while `boss_intro.is_active()`.
+        let f_trigger = ctrl.step(0.05, player_pos, 0.0, &mut doors);
+        assert!(
+            f_trigger.boss_intro_card.is_some(),
+            "approaching Knuckle Dragger at 474 uu must trigger boss intro card"
+        );
+        assert!(
+            f_trigger.hostile_attacks.is_empty(),
+            "zero hostile attacks allowed on boss intro trigger tick"
+        );
+        let mut active_ticks = 0u32;
+        for _ in 0..54 {
+            let f = ctrl.step(0.05, player_pos, 0.0, &mut doors);
+            if f.boss_intro_card.is_some() {
+                active_ticks += 1;
+                assert!(
+                    f.hostile_attacks.is_empty(),
+                    "zero hostile attacks allowed while boss_intro is active (tick {active_ticks})"
+                );
+                assert_eq!(
+                    ctrl.actor_position("knuckle_dragger"),
+                    Some(kd_start),
+                    "Knuckle Dragger must not move while boss_intro is active"
+                );
+                assert_eq!(
+                    ctrl.actor_position("glacial_monglet_1"),
+                    Some(m1_start),
+                    "flanking Bullymong 1 must not move while boss_intro is active"
+                );
+                assert_eq!(
+                    ctrl.actor_position("glacial_monglet_2"),
+                    Some(m2_start),
+                    "flanking Bullymong 2 must not move while boss_intro is active"
+                );
+            }
+        }
+        assert!(
+            active_ticks >= 50,
+            "expected >= 2.5s of active boss_intro ticks, saw {active_ticks}"
+        );
+
+        // Ensure boss intro finishes cleanly before the 3.8s live combat window.
+        let mut finish_guard = 0;
+        while ctrl.boss_intro.is_active() && finish_guard < 20 {
+            let _ = ctrl.step(0.05, player_pos, 0.0, &mut doors);
+            finish_guard += 1;
+        }
+        assert!(!ctrl.boss_intro.is_active(), "boss intro must expire cleanly");
+
+        // 2. Stand completely still for 3.8s at 474 uu against Knuckle Dragger + 2 Bullymongs:
+        //    enemies must still engage and deal real damage, but total damage MUST stay < 90 HP
+        //    so an unshielded Level 1 Vault Hunter is not instantly downed into FFYL.
+        let mut total_damage = 0.0f32;
+        for _ in 0..76 {
+            let f = ctrl.step(0.05, player_pos, 0.0, &mut doors);
+            for atk in &f.hostile_attacks {
+                total_damage += atk.damage;
+            }
+        }
+        assert!(
+            total_damage > 0.0,
+            "Knuckle Dragger and Bullymongs must actively attack after boss intro ends"
+        );
+        assert!(
+            total_damage < 90.0,
+            "Level 1 unshielded Vault Hunter (90 HP) must survive 3.8s opening exchange at 474 uu, took {total_damage}"
+        );
     }
 }
