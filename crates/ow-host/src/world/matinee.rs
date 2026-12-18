@@ -522,6 +522,29 @@ pub struct MaterialScalarCommand {
     pub value: f32,
 }
 
+/// Snapshot of the active Matinee director camera (`InterpTrackDirector` `ViewTarget` actor pose +
+/// `FOVAngle`, paired with `InterpTrackFade` alpha and `InterpTrackColorScale` RGB) captured by
+/// [`MatineeRuntime`] on the most recent tick or activation (**UNVERIFIED** in game).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DirectorCameraState {
+    /// Active `ViewTarget` actor (`CameraActor`) selected by `InterpTrackDirector`.
+    pub view_target: ObjRef,
+    /// Name of the active camera group selected by `InterpTrackDirector` (e.g. `"Camera"`, `"Camera2"`).
+    pub camera_group: String,
+    /// Director cut transition blend duration in seconds (`DirectorTrackCut.TransitionTime`).
+    pub transition_time: f32,
+    /// Evaluated world-space location `[x, y, z]` uu of `view_target`.
+    pub location: [f32; 3],
+    /// Evaluated world-space Unreal `Rotator` of `view_target`.
+    pub rotation: Rotator,
+    /// Evaluated `FOVAngle` in degrees from `view_target` (or its owned camera component), if finite and positive.
+    pub fov_angle_deg: Option<f32>,
+    /// Active `InterpTrackFade` alpha (`[0.0, 1.0]`), when evaluated.
+    pub fade_alpha: Option<f32>,
+    /// Active `InterpTrackColorScale` RGB multiplier, when evaluated.
+    pub color_scale: Option<[f32; 3]>,
+}
+
 /// Structured presentation outputs captured by [`MatineeRuntime`] on the most recent tick or activation
 /// (UNVERIFIED in game).
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -532,6 +555,9 @@ pub struct MatineePresentationFrame {
     pub fade_alpha: Option<f32>,
     /// Active `InterpTrackColorScale` RGB multiplier (unclamped, e.g. HDR flash), when evaluated.
     pub color_scale: Option<[f32; 3]>,
+    /// Active `InterpTrackDirector` `ViewTarget` camera pose, `FOVAngle`, fade, and color scale, when a
+    /// director cut is active on the most recent tick or activation.
+    pub director_camera: Option<DirectorCameraState>,
     /// Evaluated `InterpTrackAnimControl` animation commands for this frame.
     pub anim_controls: Vec<AnimControlCommand>,
     /// Edge-triggered `InterpTrackAkEvent` audio triggers fired during this step.
@@ -735,6 +761,13 @@ impl MatineeRuntime {
         &self.last_presentation
     }
 
+    /// Returns the active Matinee director camera state (world pose, `FOVAngle`, `fade_alpha`, and
+    /// `color_scale` for the current `InterpTrackDirector` `ViewTarget` actor) evaluated on the most
+    /// recent tick or activation (**UNVERIFIED** in game).
+    pub fn active_director_camera_state(&self) -> Option<&DirectorCameraState> {
+        self.last_presentation.director_camera.as_ref()
+    }
+
     /// Checks whether all ops binding an interpolating actor are managed by this runtime (write-free).
     /// Returns `Ok(true)` if any binding op is active/pending-at-load, `Ok(false)` if all are inactive, or
     /// `Err(NotYet)` if the graph is incomplete, an op is unmanaged, or an unmanaged op is already marked `bIsPlaying`.
@@ -859,6 +892,10 @@ impl MatineeRuntime {
                 continue;
             }
             update_op(vm, state, dt, &mut self.last_presentation)?;
+        }
+        if let Some(cam) = &mut self.last_presentation.director_camera {
+            cam.fade_alpha = self.last_presentation.fade_alpha;
+            cam.color_scale = self.last_presentation.color_scale;
         }
         Ok(())
     }
@@ -1095,7 +1132,8 @@ fn build_group_instances(
                     let tc_id = vm.space.heap.get(t)?.class;
                     let tc_path = ow_attr::eval::class_path(&vm.space, t);
                     let leaf = tc_path.rsplit('.').next().unwrap_or_default();
-                    if is_class_or_child(&vm.space, tc_id, &tc_path, SLOMO_TRACK_CLASS)
+                    if is_class_or_child(&vm.space, tc_id, &tc_path, DIRECTOR_TRACK_CLASS)
+                        || is_class_or_child(&vm.space, tc_id, &tc_path, SLOMO_TRACK_CLASS)
                         || is_class_or_child(&vm.space, tc_id, &tc_path, FADE_TRACK_CLASS)
                         || is_class_or_child(&vm.space, tc_id, &tc_path, COLOR_SCALE_TRACK_CLASS)
                         || is_class_or_child(&vm.space, tc_id, &tc_path, EVENT_TRACK_CLASS)
@@ -1817,6 +1855,9 @@ fn update_interp(
     // Snapshot group names -> actors for InterpTrackDirector cut resolution (§5.7).
     let group_actors_snapshot: Vec<(String, Option<ObjRef>)> =
         state.groups.iter().map(|g| (g.group_name.clone(), g.actor)).collect();
+    // Active director cut resolved during this update; its ViewTarget pose and FOVAngle are
+    // sampled AFTER all camera groups finish evaluating Move / FloatProp tracks at `clamped`.
+    let mut active_director_cut: Option<(ObjRef, String, f32)> = None;
 
     for idx in order {
         let g = &mut state.groups[idx];
@@ -1970,7 +2011,18 @@ fn update_interp(
                     }
                 }
                 TrackInst::Director(dir_inst) => {
-                    let Some(pc) = actor else { continue };
+                    let (cut_group, transition_time) = dir_inst.track.cut_at_time(clamped, &group_name);
+                    let cut_target = group_actors_snapshot
+                        .iter()
+                        .find(|(name, _)| name.eq_ignore_ascii_case(&cut_group))
+                        .and_then(|(_, a)| *a)
+                        .filter(|&a| vm.space.heap.get(a).is_ok_and(|o| !o.destroyed));
+                    let Some(pc) = actor else {
+                        if let Some(target) = cut_target {
+                            active_director_cut = Some((target, cut_group, transition_time));
+                        }
+                        continue;
+                    };
                     if vm.space.heap.get(pc)?.destroyed {
                         continue;
                     }
@@ -1981,12 +2033,6 @@ fn update_interp(
                     if !(is_authority || state.client_side_only || dir_inst.track.simulate_camera_cuts_on_clients) {
                         continue;
                     }
-                    let (cut_group, transition_time) = dir_inst.track.cut_at_time(clamped, &group_name);
-                    let cut_target = group_actors_snapshot
-                        .iter()
-                        .find(|(name, _)| name.eq_ignore_ascii_case(&cut_group))
-                        .and_then(|(_, a)| *a)
-                        .filter(|&a| vm.space.heap.get(a).is_ok_and(|o| !o.destroyed));
                     if let Some(target) = cut_target
                         && target != pc
                     {
@@ -2001,6 +2047,7 @@ fn update_interp(
                             )?;
                         }
                         apply_view_target(vm, pc, target, transition_time)?;
+                        active_director_cut = Some((target, cut_group, transition_time));
                     } else if let Some(old_vt) = dir_inst.old_view_target.take() {
                         if vm.space.heap.get(old_vt).is_ok_and(|o| !o.destroyed) {
                             apply_view_target(vm, pc, old_vt, 0.0)?;
@@ -2064,8 +2111,37 @@ fn update_interp(
             }
         }
     }
+    if let Some((view_target, camera_group, transition_time)) = active_director_cut
+        && vm.space.heap.get(view_target).is_ok_and(|o| !o.destroyed)
+        && let Ok((location, rotation)) = transform(&vm.space, view_target)
+        && location.iter().all(|c| c.is_finite())
+    {
+        let fov_angle_deg = read_camera_fov_angle(&vm.space, view_target);
+        presentation.director_camera = Some(DirectorCameraState {
+            view_target,
+            camera_group,
+            transition_time: if transition_time.is_finite() && transition_time >= 0.0 {
+                transition_time
+            } else {
+                0.0
+            },
+            location,
+            rotation,
+            fov_angle_deg,
+            fade_alpha: presentation.fade_alpha,
+            color_scale: presentation.color_scale,
+        });
+    }
     state.position = clamped;
     Ok(())
+}
+
+fn read_camera_fov_angle(space: &ObjectSpace, actor: ObjRef) -> Option<f32> {
+    let (target, prop) = resolve_reflective_prop(space, Some(actor), "FOVAngle", ReflectiveKind::Float)?;
+    match space.read(target, PropAddr::scalar(prop)).ok()? {
+        Value::Float(f) if f.is_finite() && *f > 0.0 => Some(*f),
+        _ => None,
+    }
 }
 
 fn restore_track_state(space: &mut ObjectSpace, inst: &TrackInst) -> Result<(), VmError> {
@@ -3135,5 +3211,164 @@ mod l6_7_tests {
         assert!(matches!(err_act, VmError::NotYet(_)), "{err_act:?}");
         let err_tick = rt.tick(&mut vm, 0.016).unwrap_err();
         assert!(matches!(err_tick, VmError::NotYet(_)), "{err_tick:?}");
+    }
+
+    #[test]
+    fn active_director_camera_state_tracks_camera_pose_fov_fade_and_color_scale_across_cuts() {
+        let (mut vm, s) = make_vm(ParityMode::Off);
+        let obj_cls = vm.space.classes.by_path("Core.Object").unwrap();
+        let cam_cls = define_class(&mut vm.space, "Engine.CameraActor", Some(s.actor_cls), &[
+            ("FOVAngle", PropKind::Float),
+        ]);
+        let cut_ty = define_struct(&mut vm.space, "Engine.Object.DirectorTrackCut", &[
+            ("Time", PropKind::Float),
+            ("TransitionTime", PropKind::Float),
+            ("TargetCamGroup", PropKind::Name),
+        ]);
+        let dir_track_cls = define_class(&mut vm.space, "Engine.InterpTrackDirector", Some(obj_cls), &[
+            ("CutTrack", PropKind::Array(Box::new(PropKind::Struct(cut_ty)))),
+        ]);
+        let fprop_cls = define_class(&mut vm.space, "Engine.InterpTrackFloatProp", Some(obj_cls), &[
+            ("PropertyName", PropKind::Name),
+            ("FloatTrack", PropKind::Struct(s.fcv_ty)),
+        ]);
+
+        // Two synthetic cameras: CameraA (FOV 50 -> 30, X 100 -> 200) and CameraB (FOV 50 -> 45, X 500 -> 600).
+        let cam_a = vm.space.alloc(cam_cls, "SynthCamA", None, Origin::Runtime).unwrap();
+        set_prop(&mut vm, cam_a, "Location", mk_vec(&s, [0.0; 3]));
+        set_prop(&mut vm, cam_a, "Rotation", mk_rot(&s, Rotator::new(0, 0, 0)));
+        set_prop(&mut vm, cam_a, "FOVAngle", Value::Float(90.0));
+
+        let cam_b = vm.space.alloc(cam_cls, "SynthCamB", None, Origin::Runtime).unwrap();
+        set_prop(&mut vm, cam_b, "Location", mk_vec(&s, [0.0; 3]));
+        set_prop(&mut vm, cam_b, "Rotation", mk_rot(&s, Rotator::new(0, 0, 0)));
+        set_prop(&mut vm, cam_b, "FOVAngle", Value::Float(90.0));
+
+        // Director track cuts to "Camera" at t=0.0, then to "Camera2" at t=3.0 (transition 0.25s).
+        let cam_name = vm.space.names.intern("Camera");
+        let cam2_name = vm.space.names.intern("Camera2");
+        let dir_t = vm.space.alloc(dir_track_cls, "Dir_Cuts", None, Origin::Runtime).unwrap();
+        let cut1 = Value::structure(cut_ty, vec![Value::Float(0.0), Value::Float(0.0), Value::Name(cam_name)]);
+        let cut2 = Value::structure(cut_ty, vec![Value::Float(3.0), Value::Float(0.25), Value::Name(cam2_name)]);
+        set_prop(&mut vm, dir_t, "CutTrack", Value::array(vec![cut1, cut2]));
+
+        let fade_t = vm.space.alloc(s.fade_cls, "Dir_Fade", None, Origin::Runtime).unwrap();
+        set_prop(&mut vm, fade_t, "FloatTrack", mk_fcurve(&s, &[(0.0, 0.8, 0), (4.0, 0.0, 0)]));
+        let cs_t = vm.space.alloc(s.color_scale_cls, "Dir_ColorScale", None, Origin::Runtime).unwrap();
+        set_prop(
+            &mut vm,
+            cs_t,
+            "VectorTrack",
+            mk_vcurve(&s, &[(0.0, [1.0, 1.0, 1.0], 2), (3.0, [1.5, 1.25, 0.9], 2)]),
+        );
+        let dir_grp = vm.space.alloc(s.dir_group_cls, "DirGroup", None, Origin::Runtime).unwrap();
+        let dir_name = vm.space.names.intern("DirGroup");
+        set_prop(&mut vm, dir_grp, "GroupName", Value::Name(dir_name));
+        set_prop(
+            &mut vm,
+            dir_grp,
+            "InterpTracks",
+            Value::array(vec![
+                Value::Object(Some(dir_t)),
+                Value::Object(Some(fade_t)),
+                Value::Object(Some(cs_t)),
+            ]),
+        );
+
+        let fov_prop_name = vm.space.names.intern("FOVAngle");
+        // Camera group (index 1, AFTER DirGroup to verify post-update pose & FOV sampling!).
+        let move_a = vm.space.alloc(s.move_cls, "Move_A", None, Origin::Runtime).unwrap();
+        set_prop(&mut vm, move_a, "PosTrack", mk_vcurve(&s, &[(0.0, [100.0, 10.0, 50.0], 0), (2.0, [200.0, 10.0, 50.0], 0)]));
+        set_prop(&mut vm, move_a, "EulerTrack", mk_vcurve(&s, &[(0.0, [0.0, 0.0, 90.0], 0)]));
+        set_prop(&mut vm, move_a, "MoveFrame", Value::Byte(0));
+        set_prop(&mut vm, move_a, "RotMode", Value::Byte(0));
+        let fov_a = vm.space.alloc(fprop_cls, "Fov_A", None, Origin::Runtime).unwrap();
+        set_prop(&mut vm, fov_a, "PropertyName", Value::Name(fov_prop_name));
+        set_prop(&mut vm, fov_a, "FloatTrack", mk_fcurve(&s, &[(0.0, 50.0, 0), (2.0, 30.0, 0)]));
+        let grp_a = vm.space.alloc(s.group_cls, "Grp_CamA", None, Origin::Runtime).unwrap();
+        set_prop(&mut vm, grp_a, "GroupName", Value::Name(cam_name));
+        set_prop(&mut vm, grp_a, "InterpTracks", Value::array(vec![Value::Object(Some(move_a)), Value::Object(Some(fov_a))]));
+
+        // Camera2 group (index 2).
+        let move_b = vm.space.alloc(s.move_cls, "Move_B", None, Origin::Runtime).unwrap();
+        set_prop(&mut vm, move_b, "PosTrack", mk_vcurve(&s, &[(3.0, [500.0, -40.0, 180.0], 0), (5.0, [600.0, -40.0, 180.0], 0)]));
+        set_prop(&mut vm, move_b, "EulerTrack", mk_vcurve(&s, &[(3.0, [0.0, 0.0, 180.0], 0)]));
+        set_prop(&mut vm, move_b, "MoveFrame", Value::Byte(0));
+        set_prop(&mut vm, move_b, "RotMode", Value::Byte(0));
+        let fov_b = vm.space.alloc(fprop_cls, "Fov_B", None, Origin::Runtime).unwrap();
+        set_prop(&mut vm, fov_b, "PropertyName", Value::Name(fov_prop_name));
+        set_prop(&mut vm, fov_b, "FloatTrack", mk_fcurve(&s, &[(3.0, 50.0, 0), (5.0, 45.0, 0)]));
+        let grp_b = vm.space.alloc(s.group_cls, "Grp_CamB", None, Origin::Runtime).unwrap();
+        set_prop(&mut vm, grp_b, "GroupName", Value::Name(cam2_name));
+        set_prop(&mut vm, grp_b, "InterpTracks", Value::array(vec![Value::Object(Some(move_b)), Value::Object(Some(fov_b))]));
+
+        let data = vm.space.alloc(s.data_cls, "InterpData_Cuts", None, Origin::Runtime).unwrap();
+        set_prop(&mut vm, data, "InterpLength", Value::Float(5.0));
+        set_prop(
+            &mut vm,
+            data,
+            "InterpGroups",
+            Value::array(vec![
+                Value::Object(Some(dir_grp)),
+                Value::Object(Some(grp_a)),
+                Value::Object(Some(grp_b)),
+            ]),
+        );
+
+        let var_a = vm.space.alloc(s.var_obj_cls, "Var_CamA", None, Origin::Runtime).unwrap();
+        set_prop(&mut vm, var_a, "ObjValue", Value::Object(Some(cam_a)));
+        let var_b = vm.space.alloc(s.var_obj_cls, "Var_CamB", None, Origin::Runtime).unwrap();
+        set_prop(&mut vm, var_b, "ObjValue", Value::Object(Some(cam_b)));
+
+        let op = vm.space.alloc(s.op_cls, "SeqAct_Interp_Cuts", None, Origin::Runtime).unwrap();
+        set_prop(&mut vm, op, "PlayRate", Value::Float(1.0));
+        set_prop(
+            &mut vm,
+            op,
+            "VariableLinks",
+            Value::array(vec![
+                mk_link(&s, "Data", vec![data]),
+                mk_link(&s, "Camera", vec![var_a]),
+                mk_link(&s, "Camera2", vec![var_b]),
+            ]),
+        );
+
+        let mut rt = MatineeRuntime::default();
+        rt.register_op(op, Start::AtLoad(vec!["Engine.SeqEvent_LevelLoaded".into()]), 0);
+        assert!(rt.active_director_camera_state().is_none());
+        rt.activate(&mut vm, op, Input::Play).unwrap();
+
+        // t = 1.0 s -> active cut is CameraA: X=150, FOV=40.0, fade=0.6, color_scale=[1,1,1].
+        rt.tick(&mut vm, 1.0).unwrap();
+        let st1 = rt.active_director_camera_state().expect("Camera cut active at t=1.0");
+        assert_eq!(st1.view_target, cam_a);
+        assert_eq!(st1.camera_group, "Camera");
+        assert!((st1.location[0] - 150.0).abs() < 1e-3, "loc={:?}", st1.location);
+        assert!((st1.location[1] - 10.0).abs() < 1e-3, "loc={:?}", st1.location);
+        assert!((st1.location[2] - 50.0).abs() < 1e-3, "loc={:?}", st1.location);
+        assert!((st1.rotation.yaw - 16384).abs() <= 2, "rot={:?}", st1.rotation);
+        assert!((st1.fov_angle_deg.unwrap() - 40.0).abs() < 1e-3, "fov={:?}", st1.fov_angle_deg);
+        assert!((st1.fade_alpha.unwrap() - 0.6).abs() < 1e-3, "fade={:?}", st1.fade_alpha);
+        assert_eq!(st1.color_scale, Some([1.0, 1.0, 1.0]));
+
+        // t = 4.0 s -> director cuts to Camera2 (CameraB): X=550, FOV=47.5, fade=0.0, color_scale=[1.5,1.25,0.9].
+        rt.tick(&mut vm, 3.0).unwrap();
+        let st2 = rt.active_director_camera_state().expect("Camera2 cut active at t=4.0");
+        assert_eq!(st2.view_target, cam_b);
+        assert_eq!(st2.camera_group, "Camera2");
+        assert!((st2.transition_time - 0.25).abs() < 1e-5);
+        assert!((st2.location[0] - 550.0).abs() < 1e-3, "loc={:?}", st2.location);
+        assert!((st2.location[1] - (-40.0)).abs() < 1e-3, "loc={:?}", st2.location);
+        assert!((st2.location[2] - 180.0).abs() < 1e-3, "loc={:?}", st2.location);
+        assert!((st2.fov_angle_deg.unwrap() - 47.5).abs() < 1e-3, "fov={:?}", st2.fov_angle_deg);
+        assert!((st2.fade_alpha.unwrap() - 0.0).abs() < 1e-3, "fade={:?}", st2.fade_alpha);
+        assert_eq!(st2.color_scale, Some([1.5, 1.25, 0.9]));
+
+        // Advance past end (t = 5.0 s -> playing=false), then tick once more to deactivate -> None.
+        rt.tick(&mut vm, 1.5).unwrap();
+        let st_end = rt.active_director_camera_state().expect("final frame Camera2");
+        assert!((st_end.fov_angle_deg.unwrap() - 45.0).abs() < 1e-3);
+        rt.tick(&mut vm, 0.1).unwrap();
+        assert!(rt.active_director_camera_state().is_none(), "deactivated op must clear director camera state");
     }
 }
