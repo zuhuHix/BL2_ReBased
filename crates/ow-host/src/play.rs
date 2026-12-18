@@ -2038,15 +2038,6 @@ impl PlayWorld {
             if !eye_f.iter().all(|c| c.is_finite()) || !end_f.iter().all(|c| c.is_finite()) {
                 continue;
             }
-            // Shooting a smashable Bullymong pile pops it open immediately just like in BL2.
-            if !self.loot_containers.is_empty()
-                && let Some(cid) = self
-                    .loot_containers
-                    .nearest_closed_smashable_in_sphere(end_f, 70.0)
-            {
-                let mut ignored_cues = Vec::new();
-                let _ = self.open_loot_container_by_id(cid, &mut ignored_cues);
-            }
             let seg = [
                 f64::from(end_f[0] - eye_f[0]),
                 f64::from(end_f[1] - eye_f[1]),
@@ -3755,14 +3746,15 @@ impl PlayWorld {
         self.apply_early_campaign_melee_hit(eye, fwd, max_range, total_damage);
         // Melee smashing a Bullymong pile pops it open with authentic Wwise audio & 3D loot drops.
         if !self.loot_containers.is_empty() {
-            let strike_pt = [
-                (eye[0] + fwd[0] * (max_range * 0.65)) as f32,
-                (eye[1] + fwd[1] * (max_range * 0.65)) as f32,
-                (eye[2] + fwd[2] * (max_range * 0.65) - 24.0) as f32,
+            let eye_f = [eye[0] as f32, eye[1] as f32, eye[2] as f32];
+            let melee_end = [
+                (eye[0] + fwd[0] * max_range) as f32,
+                (eye[1] + fwd[1] * max_range) as f32,
+                (eye[2] + fwd[2] * max_range - 20.0) as f32,
             ];
             if let Some(cid) = self
                 .loot_containers
-                .nearest_closed_smashable_in_sphere(strike_pt, 125.0)
+                .nearest_closed_smashable_on_segment(eye_f, melee_end, 85.0)
             {
                 let mut ignored_cues = Vec::new();
                 if self.open_loot_container_by_id(cid, &mut ignored_cues) {
@@ -8363,6 +8355,21 @@ impl Simulation for PlayWorld {
             if self.phaselock_play.is_active() != self.last_phaselock_active_for_skills {
                 self.sync_active_weapon_skill_modifiers();
             }
+            // Map-independent gunfire pile smashing along the shot ray `[eye, end_point]` so
+            // shooting a dynamic skeletal Bullymong pile in open space pops it open cleanly.
+            if !self.loot_containers.is_empty() && frame_shot_vfx.len() > shot_vfx_before_tick {
+                let eye = self.mover.eye();
+                let eye_f = [eye[0] as f32, eye[1] as f32, eye[2] as f32];
+                for shot in &frame_shot_vfx[shot_vfx_before_tick..] {
+                    if let Some(cid) = self.loot_containers.nearest_closed_smashable_on_segment(
+                        eye_f,
+                        shot.end_point,
+                        55.0,
+                    ) {
+                        let _ = self.open_loot_container_by_id(cid, &mut frame_world_audio_cues);
+                    }
+                }
+            }
             if self.early_campaign.is_some()
                 && (frame_shot_vfx.len() > shot_vfx_before_tick
                     || frame_projectile_visuals.impacts.len() > impacts_before_tick
@@ -11847,6 +11854,81 @@ mod ui_parity_a_enemy_gating_tests {
         assert!(
             !resumed.is_unarmed(),
             "save with FLAG_GOT_FIRST_GUN must restore armed starter pistol"
+        );
+    }
+
+    #[test]
+    fn subtitle_queue_plays_fifo_and_gunfire_smashes_open_space_pile_without_campaign() {
+        let mut ws = WeaponStats::new(40.0, 0.15, Some(1.0), Some(4200.0));
+        ws.clip_size = Some(12);
+        ws.initial_clip = Some(12);
+        ws.initial_total_ammo = Some(120);
+        ws.reload_time = Some(1.2);
+        let slot = LoadoutSlot::new(
+            "Synthetic Repeater",
+            "Dahl",
+            WeaponFamily::Pistol,
+            "Common",
+            1,
+            ws,
+            crate::loadout::GestaltParts::default(),
+        );
+        let piles = LootContainerRegistry::from_placements(vec![crate::interact::LootContainerPlacement {
+            object_path: "Test.BullymongPile_OpenAir".into(),
+            kind: LootContainerKind::TrashPile,
+            pos: [400.0, 0.0, 0.0],
+            yaw_rad: 0.0,
+        }]);
+        let mut sim = PlayWorld::new(
+            open_floor_world(),
+            // Aim slightly down (~-10 deg) so the open-air shot ray passes directly through the pile at X=400, Z=24
+            // while continuing past it to the distant floor/max-range impact point.
+            Mover::spawn(MovementParams::maya(), [0.0, 0.0, 44.0], Rotator::new(-1800, 0, 0)),
+            None,
+            Rc::new(RefCell::new(PlayStats::default())),
+        )
+        .with_loadout(PlayLoadout::new(vec![slot]))
+        .with_loot_containers(piles);
+
+        // Enqueue two subtitles back-to-back and verify FIFO handoff.
+        sim.set_dialog_subtitle("Speaker A", "First synthetic line", 0.5);
+        sim.dialog_subtitle_queue.push_back((
+            "Speaker B".into(),
+            "Second synthetic line".into(),
+            1.0,
+        ));
+        assert_eq!(
+            sim.dialog_subtitle
+                .as_ref()
+                .map(|sub| (sub.speaker.as_str(), sub.line.as_str())),
+            Some(("Speaker A", "First synthetic line"))
+        );
+        let dt = Duration::from_secs_f64(f64::from(DEFAULT_STEP_SECONDS));
+        for _ in 0..40 {
+            let _ = sim.step(&[HostCommand::Play(PlayInput::default())], dt);
+        }
+        assert_eq!(
+            sim.dialog_subtitle
+                .as_ref()
+                .map(|sub| (sub.speaker.as_str(), sub.line.as_str())),
+            Some(("Speaker B", "Second synthetic line"))
+        );
+
+        // Fire straight ahead in open space (shot.end_point lands ~4200 uu away, far behind the pile at X=400).
+        let fire = PlayInput { fire: true, ..PlayInput::default() };
+        let snap = sim
+            .step(&[HostCommand::Play(fire)], dt)
+            .expect("fire step");
+        let pile = sim.loot_containers.containers().first().expect("pile");
+        assert!(
+            !pile.is_closed(),
+            "gunfire along ray segment must smash pile even without early_campaign"
+        );
+        assert!(
+            snap.story_world_sfx_events
+                .iter()
+                .any(|e| e.event_name == "Ak_Play_Obj_BullyMong_Pile_Open"),
+            "smashing pile must emit Ak_Play_Obj_BullyMong_Pile_Open"
         );
     }
 }

@@ -1375,6 +1375,9 @@ struct ManagedStoryActor {
     home_pos_uu: [f32; 3],
     /// Remaining seconds before this hostile actor may launch its next attack (**UNVERIFIED**).
     attack_cooldown_sec: f32,
+    /// Remaining seconds before this actor may emit another pain vocal SFX (prevents multi-pellet
+    /// shotgun blasts from stacking simultaneous pain voices; **UNVERIFIED** host anti-stacking).
+    pain_sfx_cooldown_sec: f32,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1423,6 +1426,7 @@ impl ManagedStoryActor {
             move_target_uu: None,
             home_pos_uu: feet_pos_uu,
             attack_cooldown_sec: 0.0,
+            pain_sfx_cooldown_sec: 0.0,
         }
     }
 
@@ -1464,6 +1468,7 @@ impl ManagedStoryActor {
             move_target_uu: None,
             home_pos_uu: feet_pos_uu,
             attack_cooldown_sec: 0.45,
+            pain_sfx_cooldown_sec: 0.0,
         }
     }
 
@@ -1775,7 +1780,10 @@ impl EarlyCampaignController {
                 continue;
             }
             let actor_id = format!("glacial_crevasse_monglet_{crevasse_spawned}");
-            if !self.actors.iter().any(|a| a.id == actor_id) {
+            if let Some(existing) = self.actors.iter_mut().find(|a| a.id == actor_id) {
+                existing.feet_pos_uu = den_pos;
+                existing.home_pos_uu = den_pos;
+            } else {
                 self.actors.push(ManagedStoryActor::hostile(
                     &actor_id,
                     StoryActorArchetype::BullymongMonglet,
@@ -2714,7 +2722,8 @@ impl EarlyCampaignController {
                 if let Some(boss_key) = actor.boss_key {
                     newly_defeated_boss_keys.push((boss_key, actor.feet_pos_uu));
                 }
-            } else if is_bullymong && dealt > 0.0 {
+            } else if is_bullymong && dealt > 0.0 && actor.pain_sfx_cooldown_sec <= 0.0 {
+                actor.pain_sfx_cooldown_sec = 0.45;
                 combat_sfx.push(StoryWorldSfxEvent {
                     event_name: BULLYMONG_VOX_PAIN_SFX,
                     position_uu: actor.feet_pos_uu,
@@ -3412,6 +3421,9 @@ impl EarlyCampaignController {
                 actor.anim_time_sec = wrap_anim_time(actor.anim_time_sec + dt);
                 if actor.attack_cooldown_sec > 0.0 {
                     actor.attack_cooldown_sec = (actor.attack_cooldown_sec - dt).max(0.0);
+                }
+                if actor.pain_sfx_cooldown_sec > 0.0 {
+                    actor.pain_sfx_cooldown_sec = (actor.pain_sfx_cooldown_sec - dt).max(0.0);
                 }
                 let profile = hostile_combat_profile(actor.archetype);
                 if player_pos_valid
@@ -8220,5 +8232,60 @@ mod tests {
             "real_install_glacial_full_playthrough PASSED: {} loot containers, 2 swinging cabinet doors, full spawn->SouthernShelf_P chain verified!",
             loot_reg.len()
         );
+    }
+
+    #[test]
+    fn cooked_chapter1_crevasse_dens_filter_kd_and_update_idempotently() {
+        let mut anchors = CookedChapter1Anchors {
+            knuckle_dragger: Some([1000.0, 0.0, 0.0]),
+            ..CookedChapter1Anchors::default()
+        };
+        anchors.bullymong_dens[0] = [1100.0, 0.0, 0.0]; // < 350 uu from KD -> skipped
+        anchors.bullymong_dens[1] = [2000.0, 100.0, 0.0];
+        anchors.bullymong_dens[2] = [2800.0, -150.0, 0.0];
+        anchors.bullymong_den_count = 3;
+
+        let mut save = CampaignSaveState::new_game_opening();
+        save.mark_story_flag(FLAG_GLACIAL_GATE_UNLOCKED);
+        let mut ctrl = EarlyCampaignController::for_map(
+            "Glacial_P",
+            [0.0, 0.0, 0.0],
+            save,
+            LevelTravelPortalSet::default(),
+        )
+        .with_cooked_chapter1_anchors(anchors);
+
+        let crevasse: Vec<_> = ctrl
+            .actors
+            .iter()
+            .filter(|a| a.id.starts_with("glacial_crevasse_monglet_"))
+            .collect();
+        assert_eq!(crevasse.len(), 2, "must skip den within 350 uu of Knuckle Dragger");
+        assert_eq!(crevasse[0].feet_pos_uu, [2000.0, 100.0, 0.0]);
+        assert_eq!(crevasse[1].feet_pos_uu, [2800.0, -150.0, 0.0]);
+
+        // Re-applying updated anchors updates existing crevasse monglets idempotently.
+        anchors.bullymong_dens[1] = [2150.0, 125.0, 10.0];
+        ctrl = ctrl.with_cooked_chapter1_anchors(anchors);
+        let m0 = ctrl
+            .actors
+            .iter()
+            .find(|a| a.id == "glacial_crevasse_monglet_0")
+            .expect("crevasse monglet 0");
+        assert_eq!(m0.feet_pos_uu, [2150.0, 125.0, 10.0]);
+        assert_eq!(m0.home_pos_uu, [2150.0, 125.0, 10.0]);
+
+        // Multi-pellet shotgun hits on the same tick emit at most 1 pain vocal SFX.
+        let mut doors = DoorsState::default();
+        for _ in 0..8 {
+            let _ = ctrl.apply_weapon_damage_at([2150.0, 125.0, 10.0], 80.0, 5.0, &mut doors);
+        }
+        let f = ctrl.step(0.05, [2150.0, 125.0, 10.0], 0.0, &mut doors);
+        let pain_count = f
+            .world_sfx_events
+            .iter()
+            .filter(|s| s.event_name == BULLYMONG_VOX_PAIN_SFX)
+            .count();
+        assert_eq!(pain_count, 1, "8 pellets must deduplicate to 1 pain VO SFX");
     }
 }

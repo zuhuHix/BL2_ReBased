@@ -2324,6 +2324,27 @@ impl LootContainerMeshHint {
         }
     }
 
+    /// Returns `true` when `event_name` is one of [`Self::open_wwise_event`]'s per-archetype
+    /// container open/smash events (used by the audio coordinator to suppress duplicate generic
+    /// `ChestOpen` cues when the 3D spatial event already played).
+    pub fn is_container_open_wwise_event(event_name: &str) -> bool {
+        matches!(
+            event_name,
+            "Ak_Play_Obj_BullyMong_Pile_Open"
+                | "Ak_Play_Cardboard_Open"
+                | "Ak_Play_Metal_Crate_Open"
+                | "Ak_Play_obj_Chest_Ammo_Open"
+                | "Ak_Play_Hatch_Open"
+                | "Ak_Play_Hyperion_AmmoLocker_open"
+                | "Ak_Play_HyperionChest_Open"
+                | "Ak_Play_Hyperion_SmallAmmo_Open"
+                | "Ak_Play_Hyperion_Misc_Locker_Open"
+                | "Ak_Play_Locker_Open"
+                | "Ak_Play_Toilet_Open"
+                | "Ak_Play_Chest_Open_01"
+        )
+    }
+
     /// Fallback mesh archetype when only a [`LootContainerKind`] is known.
     pub const fn from_kind(kind: LootContainerKind) -> Self {
         match kind {
@@ -2925,6 +2946,90 @@ impl LootContainerRegistry {
             }
         }
         best.map(|(id, _)| id)
+    }
+
+    /// Returns the id of the closest closed smashable container (`LootContainerMeshHint::is_smashable`)
+    /// intersected by the forward ray segment `[ray_origin, ray_end]` within `hit_radius_uu`
+    /// (**UNVERIFIED** host hitbox stand-in). Containers strictly behind `ray_origin` along a
+    /// non-degenerate segment are rejected; among hits, the earliest hit along the ray (`t`) wins,
+    /// tie-broken by perpendicular distance and container id.
+    pub fn nearest_closed_smashable_on_segment(
+        &self,
+        ray_origin: [f32; 3],
+        ray_end: [f32; 3],
+        hit_radius_uu: f32,
+    ) -> Option<u32> {
+        if !ray_origin.iter().all(|c| c.is_finite())
+            || !ray_end.iter().all(|c| c.is_finite())
+            || !hit_radius_uu.is_finite()
+            || hit_radius_uu <= 0.0
+        {
+            return None;
+        }
+        let seg = [
+            f64::from(ray_end[0]) - f64::from(ray_origin[0]),
+            f64::from(ray_end[1]) - f64::from(ray_origin[1]),
+            f64::from(ray_end[2]) - f64::from(ray_origin[2]),
+        ];
+        let seg_len_sq = seg[0] * seg[0] + seg[1] * seg[1] + seg[2] * seg[2];
+        let max_sq = f64::from(hit_radius_uu) * f64::from(hit_radius_uu);
+        let mut best: Option<(u32, f64, f64)> = None;
+        for c in &self.containers {
+            if !c.is_closed() || !c.mesh_hint.is_smashable() || !c.pos.iter().all(|v| v.is_finite())
+            {
+                continue;
+            }
+            let targets = [
+                [f64::from(c.pos[0]), f64::from(c.pos[1]), f64::from(c.pos[2])],
+                [
+                    f64::from(c.pos[0]),
+                    f64::from(c.pos[1]),
+                    f64::from(c.pos[2]) + f64::from(LOOT_CONTAINER_AIM_CENTER_Z_UU),
+                ],
+            ];
+            let mut hit_for_c: Option<(f64, f64)> = None;
+            for target in targets {
+                let to_t = [
+                    target[0] - f64::from(ray_origin[0]),
+                    target[1] - f64::from(ray_origin[1]),
+                    target[2] - f64::from(ray_origin[2]),
+                ];
+                let t = if seg_len_sq > 1e-6 {
+                    let dot = to_t[0] * seg[0] + to_t[1] * seg[1] + to_t[2] * seg[2];
+                    if dot < 0.0 {
+                        continue;
+                    }
+                    (dot / seg_len_sq).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let cx = f64::from(ray_origin[0]) + seg[0] * t - target[0];
+                let cy = f64::from(ray_origin[1]) + seg[1] * t - target[1];
+                let cz = f64::from(ray_origin[2]) + seg[2] * t - target[2];
+                let d_sq = cx * cx + cy * cy + cz * cz;
+                if !d_sq.is_finite() || d_sq > max_sq {
+                    continue;
+                }
+                if hit_for_c.is_none_or(|(bt, bd)| t < bt || (t == bt && d_sq < bd)) {
+                    hit_for_c = Some((t, d_sq));
+                }
+            }
+            let Some((t, d_sq)) = hit_for_c else {
+                continue;
+            };
+            let better = match best {
+                None => true,
+                Some((best_id, best_t, best_sq)) => {
+                    t < best_t
+                        || (t == best_t && d_sq < best_sq)
+                        || (t == best_t && d_sq == best_sq && c.id < best_id)
+                }
+            };
+            if better {
+                best = Some((c.id, t, d_sq));
+            }
+        }
+        best.map(|(id, _, _)| id)
     }
 
     /// Opens closed container `id`, transitioning `Closed -> Opening(0.0)`, setting `loot_spawned = true`, and
@@ -4348,6 +4453,41 @@ mod loot_container_tests {
             reg.len() >= 20,
             "expected Sanctuary extraction to find containers, got {}",
             reg.len()
+        );
+    }
+
+    #[test]
+    fn smashable_segment_query_hits_mid_ray_and_rejects_behind() {
+        let reg = LootContainerRegistry::from_placements(vec![
+            LootContainerPlacement {
+                object_path: "Test.BullymongPile_Behind".into(),
+                kind: LootContainerKind::TrashPile,
+                pos: [-40.0, 0.0, 0.0],
+                yaw_rad: 0.0,
+            },
+            LootContainerPlacement {
+                object_path: "Test.BullymongPile_Near".into(),
+                kind: LootContainerKind::TrashPile,
+                pos: [300.0, 0.0, 0.0],
+                yaw_rad: 0.0,
+            },
+            LootContainerPlacement {
+                object_path: "Test.BullymongPile_Far".into(),
+                kind: LootContainerKind::TrashPile,
+                pos: [900.0, 0.0, 0.0],
+                yaw_rad: 0.0,
+            },
+        ]);
+        // Long open-air shot (end_point 4200 uu away behind both piles) must hit the near pile first.
+        let near_id = reg
+            .nearest_closed_smashable_on_segment([0.0, 0.0, 35.0], [4200.0, 0.0, 35.0], 55.0)
+            .expect("mid-ray smashable hit");
+        assert_eq!(reg.get(near_id).unwrap().object_path, "Test.BullymongPile_Near");
+
+        // Short forward melee swing must NOT hit the pile sitting behind the player.
+        assert_eq!(
+            reg.nearest_closed_smashable_on_segment([0.0, 0.0, 35.0], [160.0, 0.0, 35.0], 85.0),
+            None
         );
     }
 }

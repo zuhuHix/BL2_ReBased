@@ -2044,6 +2044,17 @@ impl PlayAudioBridge {
     /// When running without Wwise archives (`cooked_dir == None`), cues are still detected and counted while
     /// playback degrades silently.
     pub fn sync_snapshot(&mut self, snap: &Snapshot, dt: f32) -> usize {
+        self.sync_snapshot_with_options(snap, dt, false)
+    }
+
+    /// Variant of [`Self::sync_snapshot`] that can suppress generic `WorldAudioCue::ChestOpen`
+    /// playback when a per-archetype 3D spatial container open event already played on this frame.
+    pub fn sync_snapshot_with_options(
+        &mut self,
+        snap: &Snapshot,
+        dt: f32,
+        suppress_generic_chest_open: bool,
+    ) -> usize {
         self.last_frame_cues.clear();
 
         let weapon_profile = WeaponAudioProfile::from_loadout_hud(snap.loadout_hud.as_ref());
@@ -2098,6 +2109,9 @@ impl PlayAudioBridge {
 
         // 4. World interaction cues (loot chests, pickups, and vending machines).
         for &world_cue in &snap.world_audio_cues {
+            if suppress_generic_chest_open && world_cue == WorldAudioCue::ChestOpen {
+                continue;
+            }
             let cue = match world_cue {
                 WorldAudioCue::ChestOpen => PlayAudioCue::ChestOpen,
                 WorldAudioCue::PickupCash => PlayAudioCue::PickupCash,

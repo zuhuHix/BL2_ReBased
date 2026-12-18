@@ -17,7 +17,7 @@ Visual inspection of our live 1280x720 Vulkan captures from PR #1213 (`202de0eec
 3. **Missing melee/gunfire pile smashing, native `"smash"` icon, and per-container / Bullymong Wwise audio:**
    `UI_HUD/HUD.swf` includes a dedicated `"smash"` icon (frame 3 on `p1.tools`), and `Glacial_P.upk` /
    `Glacial_Dynamic.upk` ship per-container open events (`Ak_Play_Obj_BullyMong_Pile_Open`, `Ak_Play_HyperionChest_Open`,
-   `Ak_Play_Cardboard_Open`, `Ak_Play_Hyperion_AmmoLocker_open`, `Ak_Play_Hyperion_Misc_Locker_Open`,
+   `Ak_Play_Cardboard_Open`, `Ak_Play_Hatch_Open`, `Ak_Play_Hyperion_AmmoLocker_open`, `Ak_Play_Hyperion_Misc_Locker_Open`,
    `Ak_Play_Hyperion_SmallAmmo_Open`, `Ak_Play_Locker_Open`, `Ak_Play_Metal_Crate_Open`, `Ak_Play_Toilet_Open`,
    `Ak_Play_obj_Chest_Ammo_Open`, `Ak_Play_Chest_Open_01`), power-switch / blast-door events
    (`Ak_Play_Obj_Button_Success`, `Ak_Play_Obj_Door_Open_Metal_Big`), and Bullymong combat audio
@@ -38,11 +38,13 @@ Visual inspection of our live 1280x720 Vulkan captures from PR #1213 (`202de0eec
    - Add a bounded FIFO `dialog_subtitle_queue` on `PlayWorld` with reading-speed scaled durations so multi-line story
      dialogues play sequentially without dropping follow-up lines.
    - Map `"SMASH"` prompts onto `p1.tools` frame 3 (`"smash"`).
-2. **Melee & gunfire smashable Bullymong piles + per-container Wwise audio (`interact.rs`, `play.rs`):**
-   - Add `LootContainerMeshHint::is_smashable()`, `LootContainerMeshHint::open_wwise_event()`, and
-     `LootContainerRegistry::nearest_closed_smashable_in_sphere()`.
-   - Trigger smash opening from both melee strikes (`[V]`) and weapon shots, and emit each container's exact
-     3D-spatialized Wwise open/smash `AkEvent` via `pending_world_sfx_events` -> `Snapshot::story_world_sfx_events`.
+2. **Melee & gunfire smashable Bullymong piles + per-container Wwise audio (`interact.rs`, `audio/cues.rs`, `play.rs`, `play/drawer.rs`):**
+   - Add `LootContainerMeshHint::is_smashable()`, `LootContainerMeshHint::open_wwise_event()`,
+     `LootContainerMeshHint::is_container_open_wwise_event()`, `LootContainerRegistry::nearest_closed_smashable_in_sphere()`,
+     and `LootContainerRegistry::nearest_closed_smashable_on_segment()`.
+   - Trigger smash opening from both forward melee strikes (`[V]`) and map-independent weapon shot rays (`[eye, end_point]`),
+     emit each container's exact 3D-spatialized Wwise open/smash `AkEvent` via `pending_world_sfx_events` ->
+     `Snapshot::story_world_sfx_events`, and suppress duplicate generic `ChestOpen` cues when the spatial event plays.
 3. **Frostbite Crevasse Bullymong dens, enemy drops & switch/combat Wwise SFX (`early_campaign.rs`, `play.rs`):**
    - Extend `CookedChapter1Anchors` with a `Copy`-preserving fixed array `bullymong_dens` (up to `MAX_CHAPTER1_BULLYMONG_DENS = 6`)
      discovered from non-KnuckleDragger `PopDef_PrimalBeast*` `PopulationOpportunityDen` actors, spawning up to 4 cooked
