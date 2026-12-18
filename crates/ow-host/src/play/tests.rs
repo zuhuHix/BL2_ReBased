@@ -9165,9 +9165,10 @@ fn l5_g1_glacial_single_combat_owner_boss_intro_freeze_and_health_gate() {
         "in-flight enemy projectile must freeze during boss_intro_card trigger tick"
     );
 
-    // Step across the full boss intro card (~2.8 s = ~168 ticks at 60 Hz): ZERO damage across every tick.
+    // Step across the full boss intro card (up to 6.0 s = 360 ticks at 60 Hz, covering the
+    // 4.65 s Knuckle Dragger title-card window): ZERO damage across every active tick.
     let mut active_card_ticks = 0u32;
-    for _ in 0..240 {
+    for _ in 0..360 {
         let snap = sim.step(&[], FRAME_60).unwrap();
         if snap.boss_intro_card.is_some() {
             active_card_ticks += 1;
