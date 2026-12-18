@@ -919,6 +919,20 @@ pub struct PlayWorld {
     cabinet_door_slots: Vec<CabinetDoorSlot>,
     /// Last emitted `pistol_cabinet_open_frac` so GPU door updates only emit while moving.
     last_cabinet_open_frac: f32,
+    /// Cooked `Ep1_WeaponLocker` `"Item1"` socket world transform `(pos_uu, world_rot)` used to
+    /// perch the physical 3D starter pistol inside Claptrap's open cabinet (**UNVERIFIED**).
+    cabinet_item1_socket: Option<([f32; 3], Rotator)>,
+    /// Active perched 3D starter pistol pickup ID inside `self.loot` while Claptrap's
+    /// `Ep1_WeaponLocker` awaits loot/equip, cleared once equipped (**UNVERIFIED**).
+    cabinet_perched_pistol_id: Option<u64>,
+    /// Transient spring-damped first-person camera pitch kick in radians (positive = upward kick)
+    /// applied to [`Self::view`] without mutating `mover.view` (**UNVERIFIED** host feel calibration).
+    recoil_pitch_rad: f32,
+    /// Transient spring-damped first-person camera yaw micro-kick in radians applied to
+    /// [`Self::view`] without mutating `mover.view` (**UNVERIFIED** host feel calibration).
+    recoil_yaw_rad: f32,
+    /// Monotonic shot counter driving deterministic alternating horizontal camera recoil micro-kick.
+    recoil_shot_parity: u64,
     /// Dynamic glowing Red/Green bulb slots of Chapter 1's `GenericButton` power breaker switch.
     generic_button_slots: Vec<crate::doors::GenericButtonSlot>,
     /// Last emitted `GenericButton` green-glow state (`None` before initial Frame 0 emit).
@@ -989,6 +1003,30 @@ pub fn extract_cabinet_door_slots(
         }
     }
     slots
+}
+
+/// Extracts the cooked world-space `(location_uu, rotation)` of `Ep1_WeaponLocker`'s `"Item1"`
+/// `SocketComponent` from `scene.interactive_object_sockets` so the physical 3D starter pistol
+/// pickup perches accurately on top of `AutoJunkPile` inside Claptrap's gun cabinet
+/// (**UNVERIFIED** against live `Borderlands2.exe`).
+pub fn extract_cabinet_item1_socket(scene: &Scene) -> Option<([f32; 3], Rotator)> {
+    let sock = scene.interactive_object_socket("Ep1_WeaponLocker", "Item1")?;
+    if !sock.world_location.iter().all(|c| c.is_finite()) {
+        return None;
+    }
+    Some((sock.world_location, sock.world_rotation))
+}
+
+/// Extracts the active objective diamond world coordinates (`[x, y, z]` in uu) from a stepped
+/// [`Snapshot`]'s minimap payload (preferring `early_campaign.active_objective_waypoint()` over
+/// lower-priority generic campaign/Sanctuary markers; **UNVERIFIED** host presentation helper for
+/// Wave 2 3D waypoint projection).
+pub fn snapshot_waypoint_world_uu(snapshot: &Snapshot) -> Option<[f32; 3]> {
+    let minimap = snapshot.minimap.as_ref()?;
+    minimap.blips.iter().rev().find_map(|b| {
+        (b.kind == MinimapBlipKind::MissionObjective && b.world_pos.iter().all(|c| c.is_finite()))
+            .then_some(b.world_pos)
+    })
 }
 
 /// Canonical 6-pool ammo keys matching `PlayWorld::ammo_reserves` (`[Pistol, SMG, AR, Shotgun, Sniper, Launcher]`).
@@ -1413,6 +1451,11 @@ impl PlayWorld {
             text_catalog: None,
             cabinet_door_slots: Vec::new(),
             last_cabinet_open_frac: -1.0,
+            cabinet_item1_socket: None,
+            cabinet_perched_pistol_id: None,
+            recoil_pitch_rad: 0.0,
+            recoil_yaw_rad: 0.0,
+            recoil_shot_parity: 0,
             generic_button_slots: Vec::new(),
             last_generic_button_green: None,
             boss_intro_freeze_active: false,
@@ -1513,6 +1556,58 @@ impl PlayWorld {
         self.cabinet_door_slots = slots;
         self.last_cabinet_open_frac = -1.0;
         self
+    }
+
+    /// Attaches the cooked `Ep1_WeaponLocker` `"Item1"` socket world transform so the physical 3D
+    /// starter pistol pickup rests accurately on `AutoJunkPile` inside Claptrap's cabinet
+    /// (**UNVERIFIED** host presentation).
+    pub fn with_cabinet_item1_socket(
+        mut self,
+        world_pos: [f32; 3],
+        world_rot: Rotator,
+    ) -> Self {
+        if world_pos.iter().all(|c| c.is_finite()) {
+            self.cabinet_item1_socket = Some((world_pos, world_rot));
+        }
+        self
+    }
+
+    /// Returns the live perched 3D starter pistol pickup ID inside `self.loot`, when spawned in
+    /// Claptrap's `Ep1_WeaponLocker`.
+    pub fn cabinet_perched_pistol_id(&self) -> Option<u64> {
+        self.cabinet_perched_pistol_id
+    }
+
+    /// Returns the current transient spring-damped camera recoil offsets `(pitch_rad, yaw_rad)`.
+    pub fn camera_recoil_rad(&self) -> (f32, f32) {
+        (self.recoil_pitch_rad, self.recoil_yaw_rad)
+    }
+
+    /// Returns the active mission objective world waypoint `[x, y, z]` (uu) from
+    /// `early_campaign.active_objective_waypoint()` (falling back to `sanctuary_mission` when no
+    /// opening-campaign controller is attached).
+    pub fn active_waypoint_world_uu(&self) -> Option<[f32; 3]> {
+        if let Some(ec) = self.early_campaign.as_ref()
+            && let Some((wp_pos, _)) = ec.active_objective_waypoint()
+            && wp_pos.iter().all(|c| c.is_finite())
+        {
+            return Some(wp_pos);
+        }
+        if let Some(mission) = self.sanctuary_mission.as_ref() {
+            let obj_loc = match mission.stage() {
+                SanctuaryFireMissionStage::NotStarted
+                | SanctuaryFireMissionStage::ReadyToTurnIn => Some(mission.giver_location()),
+                SanctuaryFireMissionStage::GoToRange
+                | SanctuaryFireMissionStage::KillTargetWithFire => Some(mission.range_center()),
+                SanctuaryFireMissionStage::Complete => None,
+            };
+            if let Some(wp_loc) = obj_loc
+                && wp_loc.iter().all(|c| c.is_finite())
+            {
+                return Some([wp_loc[0] as f32, wp_loc[1] as f32, wp_loc[2] as f32]);
+            }
+        }
+        None
     }
 
     /// Attaches synthesized `GenericButton` Red/Green glowing bulb slots so Chapter 1's power
@@ -1930,7 +2025,78 @@ impl PlayWorld {
             self.sync_active_weapon_skill_modifiers();
             *frame_arms_action = Some(ArmsAction::Equip);
         }
+        self.clear_cabinet_perched_pistol();
         self.set_status_toast(grant.toast);
+    }
+
+    /// Removes any live perched starter pistol pickup from `self.loot`.
+    fn clear_cabinet_perched_pistol(&mut self) {
+        if let Some(id) = self.cabinet_perched_pistol_id.take() {
+            let _ = self.loot.remove_pickup(id);
+        }
+    }
+
+    /// Keeps a stationary, perched 3D starter pistol pickup resting at `Ep1_WeaponLocker`'s cooked
+    /// `"Item1"` socket (falling back to the cabinet anchor + synthetic vertical offset when no
+    /// socket table is attached) while the cabinet awaits looting, gated behind the cabinet doors
+    /// until opened so single-interact `[E]` cabinet scripts remain intact (**UNVERIFIED**).
+    fn sync_cabinet_perched_pistol(&mut self, cab_open_frac: f32) {
+        let cabinet_anchor = self.early_campaign.as_ref().and_then(|ec| {
+            if ec
+                .save_state()
+                .has_story_flag(crate::early_campaign::FLAG_GOT_FIRST_GUN)
+            {
+                return None;
+            }
+            ec.interactables()
+                .get_by_id(crate::early_campaign::INTERACTABLE_PISTOL_CABINET)
+                .map(|it| it.position_uu)
+        });
+        let Some(anchor_pos) = cabinet_anchor else {
+            self.clear_cabinet_perched_pistol();
+            return;
+        };
+        if !self.is_unarmed() {
+            self.clear_cabinet_perched_pistol();
+            return;
+        }
+        let id = match self.cabinet_perched_pistol_id {
+            Some(existing) if self.loot.pickups().iter().any(|p| p.id == existing) => existing,
+            _ => {
+                let (pos, rot) = if let Some((sock_pos, sock_rot)) = self.cabinet_item1_socket {
+                    (sock_pos, sock_rot)
+                } else {
+                    // Synthetic fallback offset above the cabinet anchor when socket table is absent (UNVERIFIED).
+                    ([anchor_pos[0], anchor_pos[1], anchor_pos[2] + 48.0], Rotator::default())
+                };
+                let yaw_deg = (f64::from(frame::normalize_axis(rot.yaw)) * (360.0 / 65536.0)) as f32;
+                let pitch_deg = (f64::from(frame::normalize_axis(rot.pitch)) * (360.0 / 65536.0)) as f32;
+                let display_slot = self.pre_rolled_starter_pistol.clone().unwrap_or_else(|| {
+                    let mut stats = crate::weapon::WeaponStats::new(15.0, 0.22, Some(1.0), Some(4500.0));
+                    stats.clip_size = Some(12);
+                    stats.initial_clip = Some(12);
+                    stats.reload_time = Some(1.6);
+                    let mut slot = LoadoutSlot::new(
+                        "Basic Repeater",
+                        "Dahl",
+                        WeaponFamily::Pistol,
+                        "Common",
+                        1,
+                        stats,
+                        crate::loadout::GestaltParts::default(),
+                    );
+                    slot.balance_path = Some(crate::early_campaign::STARTER_PISTOL_BALANCE_PATH.to_string());
+                    slot
+                });
+                let spawned = self
+                    .loot
+                    .spawn_perched_weapon_pickup(pos, yaw_deg, pitch_deg, display_slot);
+                self.cabinet_perched_pistol_id = Some(spawned);
+                spawned
+            }
+        };
+        let doors_closed = !cab_open_frac.is_finite() || cab_open_frac <= 0.05;
+        let _ = self.loot.set_pickup_display_gate(id, doors_closed, doors_closed);
     }
 
     /// Equips a Level 2 Pangolin starter shield into the Shield gear slot when Sir Hammerlock
@@ -4478,7 +4644,9 @@ impl PlayWorld {
                     host_label: Some(name),
                 });
             }
-            if let Some((wp_pos, wp_label)) = ec.active_objective_waypoint() {
+            if let Some((wp_pos, wp_label)) = ec.active_objective_waypoint()
+                && wp_pos.iter().all(|c| c.is_finite())
+            {
                 blips.push(MinimapBlip {
                     world_pos: wp_pos,
                     kind: MinimapBlipKind::MissionObjective,
@@ -6695,6 +6863,54 @@ impl PlayWorld {
             * self.ads_state.recoil_multiplier()
             * self.effective_ads_spread_multiplier();
         self.crosshair_bloom = (self.crosshair_bloom + kick).clamp(0.0, 1.0);
+        self.kick_camera_recoil(family);
+    }
+
+    /// Applies a crisp, spring-damped camera view pitch/yaw recoil impulse scaled by weapon
+    /// archetype and `ads_state.recoil_multiplier()` (**UNVERIFIED** host feel calibration).
+    /// Applied only in [`Self::view`] so saved `mover.view` and scripted turns stay uncorrupted.
+    fn kick_camera_recoil(&mut self, family: WeaponFamily) {
+        const DEG_TO_RAD: f32 = std::f32::consts::PI / 180.0;
+        const MAX_RECOIL_PITCH_RAD: f32 = 6.0 * DEG_TO_RAD;
+        const MAX_RECOIL_YAW_RAD: f32 = 2.5 * DEG_TO_RAD;
+        let (base_pitch_deg, base_yaw_deg) = match family {
+            WeaponFamily::Pistol => (0.85_f32, 0.20_f32),
+            WeaponFamily::Smg => (0.55_f32, 0.22_f32),
+            WeaponFamily::AssaultRifle => (0.75_f32, 0.20_f32),
+            WeaponFamily::Shotgun => (2.10_f32, 0.45_f32),
+            WeaponFamily::SniperRifle => (2.40_f32, 0.35_f32),
+            WeaponFamily::Launcher => (2.60_f32, 0.40_f32),
+        };
+        let mult = self.ads_state.recoil_multiplier();
+        let safe_mult = if mult.is_finite() { mult.max(0.0) } else { 1.0 };
+        let yaw_sign = if self.recoil_shot_parity % 2 == 0 { 1.0_f32 } else { -1.0_f32 };
+        self.recoil_shot_parity = self.recoil_shot_parity.wrapping_add(1);
+        let dp = base_pitch_deg * DEG_TO_RAD * safe_mult;
+        let dy = base_yaw_deg * DEG_TO_RAD * safe_mult * yaw_sign;
+        self.recoil_pitch_rad = (self.recoil_pitch_rad + dp).clamp(0.0, MAX_RECOIL_PITCH_RAD);
+        self.recoil_yaw_rad =
+            (self.recoil_yaw_rad + dy).clamp(-MAX_RECOIL_YAW_RAD, MAX_RECOIL_YAW_RAD);
+    }
+
+    /// Exponentially decays transient camera recoil pitch/yaw back to zero at `14.0 / s`
+    /// (**UNVERIFIED** host feel calibration).
+    fn step_camera_recoil(&mut self, dt: f32) {
+        const CAMERA_RECOIL_DECAY_PER_SEC: f64 = 14.0;
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        if self.recoil_pitch_rad == 0.0 && self.recoil_yaw_rad == 0.0 {
+            return;
+        }
+        let decay = exp_f64(-CAMERA_RECOIL_DECAY_PER_SEC * f64::from(dt)) as f32;
+        self.recoil_pitch_rad *= decay;
+        self.recoil_yaw_rad *= decay;
+        if !self.recoil_pitch_rad.is_finite() || self.recoil_pitch_rad.abs() < 1e-5 {
+            self.recoil_pitch_rad = 0.0;
+        }
+        if !self.recoil_yaw_rad.is_finite() || self.recoil_yaw_rad.abs() < 1e-5 {
+            self.recoil_yaw_rad = 0.0;
+        }
     }
 
     fn build_loadout_hud(&self) -> Option<LoadoutHudView> {
@@ -7156,8 +7372,24 @@ impl PlayWorld {
         } else {
             self.turn
         };
-        let pitch = self.mover.view.pitch.saturating_add(turn_pitch).clamp(min_pitch, max_pitch);
-        let yaw = frame::normalize_axis(self.mover.view.yaw.wrapping_add(turn_yaw));
+        let recoil_pitch_ru =
+            (f64::from(self.recoil_pitch_rad) * (65536.0 / std::f64::consts::TAU)).round() as i32;
+        let recoil_yaw_ru =
+            (f64::from(self.recoil_yaw_rad) * (65536.0 / std::f64::consts::TAU)).round() as i32;
+        let pitch = self
+            .mover
+            .view
+            .pitch
+            .saturating_add(turn_pitch)
+            .saturating_add(recoil_pitch_ru)
+            .clamp(min_pitch, max_pitch);
+        let yaw = frame::normalize_axis(
+            self.mover
+                .view
+                .yaw
+                .wrapping_add(turn_yaw)
+                .wrapping_add(recoil_yaw_ru),
+        );
 
         // Apply progressive FFYL knock-down eye drop + Dutch roll and 3rd-person Bleed-Out death
         // camera pull-back/orbit (Wave 2, AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED).
@@ -9159,6 +9391,7 @@ impl Simulation for PlayWorld {
                 self.weapon_feel.step(DEFAULT_STEP_SECONDS, speed, grounded, self.ads_held);
                 self.crosshair_bloom = (self.crosshair_bloom - 2.8 * DEFAULT_STEP_SECONDS).max(0.0);
             }
+            self.step_camera_recoil(DEFAULT_STEP_SECONDS);
 
             // Step interactive Sanctuary loot, Marcus, vendors, and doors AFTER `GameplayWorld` with strict `E` priority:
             //   1. Vendor / Inventory modal open (handled above, never falls through)
@@ -9322,6 +9555,9 @@ impl Simulation for PlayWorld {
                                 }
                                 interact_consumed = true;
                             } else if let Some(collected) = self.loot.collect_aimed_pickup() {
+                                if Some(collected.id) == self.cabinet_perched_pistol_id {
+                                    self.cabinet_perched_pistol_id = None;
+                                }
                                 frame_world_audio_cues.push(collected.audio_cue);
                                 match aimed_flavor {
                                     Some(StaticPickupFlavor::GrenadePickup) => {
@@ -9581,6 +9817,7 @@ impl Simulation for PlayWorld {
                 } else {
                     0.0
                 };
+                self.sync_cabinet_perched_pistol(cab_open);
                 if !self.generic_button_slots.is_empty() {
                     let is_green = self
                         .early_campaign
@@ -12480,5 +12717,248 @@ mod ui_parity_a_enemy_gating_tests {
                 .any(|e| e.event_name == "Ak_Play_Obj_BullyMong_Pile_Open"),
             "smashing pile must emit Ak_Play_Obj_BullyMong_Pile_Open"
         );
+    }
+
+    #[test]
+    fn weapon_fire_triggers_damped_camera_recoil_that_recovers_to_zero_without_mutating_mover_view() {
+        let mut ws = WeaponStats::new(20.0, 0.25, Some(1.0), Some(4500.0));
+        ws.clip_size = Some(12);
+        ws.initial_clip = Some(12);
+        ws.initial_total_ammo = Some(120);
+        ws.reload_time = Some(1.2);
+        let slot = LoadoutSlot::new(
+            "Synthetic Repeater",
+            "Dahl",
+            WeaponFamily::Pistol,
+            "Common",
+            1,
+            ws,
+            crate::loadout::GestaltParts::default(),
+        );
+        let initial_rot = Rotator::new(120, 4096, 0);
+        let mut sim = PlayWorld::new(
+            open_floor_world(),
+            Mover::spawn(MovementParams::maya(), [0.0, 0.0, 44.0], initial_rot),
+            None,
+            Rc::new(RefCell::new(PlayStats::default())),
+        )
+        .with_loadout(PlayLoadout::new(vec![slot]));
+
+        let dt = Duration::from_secs_f64(f64::from(DEFAULT_STEP_SECONDS));
+        assert_eq!(sim.camera_recoil_rad(), (0.0, 0.0));
+
+        // Shot 1 (hip-fire): triggers positive upward pitch kick and positive first-shot yaw micro-kick
+        // on Snapshot::view without mutating mover.view.
+        let s_fire1 = sim
+            .step(&[HostCommand::Play(PlayInput { fire: true, ..PlayInput::default() })], dt)
+            .expect("shot 1");
+        let (p1, y1) = sim.camera_recoil_rad();
+        assert!(p1 > 0.005, "pistol shot must apply upward pitch kick, got {p1}");
+        assert!(y1 > 0.0, "first shot must apply deterministic +yaw micro-kick, got {y1}");
+        assert_eq!(sim.mover.view, initial_rot, "camera recoil must never mutate mover.view");
+        let v1 = s_fire1.view.expect("view pose");
+        assert!(
+            v1.rotation.pitch > initial_rot.pitch,
+            "Snapshot view pitch ({}) must kick above mover.view.pitch ({})",
+            v1.rotation.pitch,
+            initial_rot.pitch
+        );
+
+        // Idle frames smoothly decay recoil pitch and yaw back to exact zero (~0.7 s at 14/s).
+        let mut last_snap = s_fire1;
+        for _ in 0..50 {
+            last_snap = sim
+                .step(&[HostCommand::Play(PlayInput::default())], dt)
+                .expect("recover step");
+        }
+        assert_eq!(sim.camera_recoil_rad(), (0.0, 0.0), "recoil must smoothly recover to zero");
+        assert_eq!(
+            last_snap.view.expect("recovered view").rotation,
+            initial_rot,
+            "recovered Snapshot view must match mover.view exactly"
+        );
+
+        // Shot 2: deterministic alternating horizontal yaw micro-kick flips sign (-yaw).
+        let _ = sim
+            .step(&[HostCommand::Play(PlayInput { fire: true, ..PlayInput::default() })], dt)
+            .expect("shot 2");
+        let (p2, y2) = sim.camera_recoil_rad();
+        assert!(p2 > 0.005);
+        assert!(y2 < 0.0, "second shot must alternate to -yaw micro-kick, got {y2}");
+        assert_eq!(sim.mover.view, initial_rot);
+
+        // Recover, engage ADS until blended in, then fire -> ADS recoil multiplier scales kick down.
+        for _ in 0..50 {
+            let _ = sim
+                .step(
+                    &[
+                        HostCommand::Play(PlayInput::default()),
+                        HostCommand::PlayActions(PlayActions {
+                            ads_held: Some(true),
+                            ..PlayActions::default()
+                        }),
+                    ],
+                    dt,
+                )
+                .expect("ads settle");
+        }
+        assert!(sim.ads_state.recoil_multiplier() < 1.0);
+        let _ = sim
+            .step(
+                &[
+                    HostCommand::Play(PlayInput { fire: true, ..PlayInput::default() }),
+                    HostCommand::PlayActions(PlayActions {
+                        ads_held: Some(true),
+                        ..PlayActions::default()
+                    }),
+                ],
+                dt,
+            )
+            .expect("ads shot");
+        let (p_ads, _) = sim.camera_recoil_rad();
+        assert!(
+            p_ads > 0.0 && p_ads < p1,
+            "ADS pitch kick ({p_ads}) must be strictly smaller than hip pitch kick ({p1})"
+        );
+    }
+
+    #[test]
+    fn cabinet_perched_starter_pistol_and_snapshot_waypoint_world_uu_lifecycle() {
+        use crate::early_campaign::{
+            CookedChapter1Anchors, FLAG_GOT_FIRST_GUN, STARTER_PISTOL_BALANCE_PATH,
+        };
+        use crate::loadout::{CampaignStartProfile, GestaltParts};
+
+        let mut starter_stats = WeaponStats::new(15.0, 0.20, Some(1.0), Some(5000.0));
+        starter_stats.clip_size = Some(12);
+        starter_stats.initial_clip = Some(12);
+        starter_stats.reload_time = Some(1.5);
+        let mut pre_rolled = LoadoutSlot::new(
+            "Basic Repeater",
+            "Dahl",
+            WeaponFamily::Pistol,
+            "Common",
+            1,
+            starter_stats,
+            GestaltParts::default(),
+        );
+        pre_rolled.balance_path = Some(STARTER_PISTOL_BALANCE_PATH.to_string());
+
+        let syn_cab = [420.0_f32, 0.0, 20.0];
+        let syn_sock_pos = [432.5_f32, 11.25, 68.5];
+        let syn_sock_rot = Rotator::new(4096, -2048, 0);
+        let anchors = CookedChapter1Anchors {
+            claptrap_hub: Some([480.0, 80.0, 0.0]),
+            pistol_cabinet: Some(syn_cab),
+            power_switch: Some([620.0, -120.0, 44.0]),
+            knuckle_dragger: Some([1400.0, 40.0, 0.0]),
+            ..CookedChapter1Anchors::default()
+        };
+        let profile = CampaignStartProfile::for_map("Glacial_P");
+        let mut sim = PlayWorld::new(
+            open_floor_world(),
+            Mover::spawn(MovementParams::maya(), [0.0, 0.0, 78.0], Rotator::new(0, 0, 0)),
+            None,
+            Rc::new(RefCell::new(PlayStats::default())),
+        )
+        .with_map_name("Glacial_P")
+        .with_loadout(PlayLoadout::new(Vec::new()))
+        .with_starter_pistol_slot(Some(pre_rolled.clone()))
+        .with_cooked_chapter1_anchors(anchors.clone())
+        .with_cabinet_item1_socket(syn_sock_pos, syn_sock_rot)
+        .with_campaign_start_profile(&profile);
+
+        let dt = Duration::from_secs_f64(f64::from(DEFAULT_STEP_SECONDS));
+        let s0 = sim
+            .step(&[HostCommand::Play(PlayInput::default())], dt)
+            .expect("initial step");
+
+        // 1. Perched 3D starter pistol spawns stationary at the cooked Item1 socket world transform,
+        //    with beam and aim gated while doors remain closed.
+        let pid = sim
+            .cabinet_perched_pistol_id()
+            .expect("perched starter pistol spawned inside cabinet");
+        let perched = sim
+            .loot()
+            .pickups()
+            .iter()
+            .find(|p| p.id == pid)
+            .expect("perched pickup in loot");
+        assert!(perched.perched);
+        assert!(!perched.is_airborne());
+        assert_eq!(perched.position, syn_sock_pos);
+        assert!(perched.suppress_beam);
+        assert!(perched.non_interactive);
+        assert!(s0.loot_beams.is_empty(), "closed cabinet must not leak a vertical loot beam");
+
+        // 2. Waypoint helpers forward early_campaign's active_objective_waypoint() cleanly.
+        let expected_wp = sim
+            .early_campaign()
+            .and_then(|ec| ec.active_objective_waypoint())
+            .map(|(pos, _)| pos);
+        assert!(expected_wp.is_some(), "active Chapter 1 objective must have a waypoint");
+        assert_eq!(sim.active_waypoint_world_uu(), expected_wp);
+        assert_eq!(snapshot_waypoint_world_uu(&s0), expected_wp);
+
+        // 3. Single [E] interact at the pistol cabinet still equips the starter pistol immediately
+        //    and clears the perched cabinet pickup cleanly.
+        sim.mover.location = [f64::from(syn_cab[0]) - 60.0, f64::from(syn_cab[1]), 78.0];
+        sim.mover.view = Rotator::new(0, 0, 0);
+        let s1 = sim
+            .step(
+                &[
+                    HostCommand::Play(PlayInput::default()),
+                    HostCommand::PlayActions(PlayActions {
+                        interact: true,
+                        ..PlayActions::default()
+                    }),
+                ],
+                dt,
+            )
+            .expect("loot cabinet");
+        assert!(!sim.is_unarmed());
+        assert_eq!(s1.active_weapon_slot, Some(0));
+        assert_eq!(s1.arms_action, Some(ArmsAction::Equip));
+        assert!(
+            sim.early_campaign()
+                .unwrap()
+                .save_state()
+                .has_story_flag(FLAG_GOT_FIRST_GUN)
+        );
+        assert_eq!(
+            sim.cabinet_perched_pistol_id(),
+            None,
+            "perched starter pistol must clear once player equips it"
+        );
+        assert!(
+            sim.loot().pickups().iter().all(|p| p.id != pid),
+            "perched pickup must be removed from LootWorldState on equip"
+        );
+
+        // 4. Without a cooked socket table, fallback perches at cabinet anchor + [0, 0, 48].
+        let mut fallback_sim = PlayWorld::new(
+            open_floor_world(),
+            Mover::spawn(MovementParams::maya(), [0.0, 0.0, 78.0], Rotator::new(0, 0, 0)),
+            None,
+            Rc::new(RefCell::new(PlayStats::default())),
+        )
+        .with_map_name("Glacial_P")
+        .with_loadout(PlayLoadout::new(Vec::new()))
+        .with_starter_pistol_slot(Some(pre_rolled))
+        .with_cooked_chapter1_anchors(anchors)
+        .with_campaign_start_profile(&profile);
+        let _ = fallback_sim
+            .step(&[HostCommand::Play(PlayInput::default())], dt)
+            .expect("fallback step");
+        let fb_pid = fallback_sim
+            .cabinet_perched_pistol_id()
+            .expect("fallback perched pistol");
+        let fb_pickup = fallback_sim
+            .loot()
+            .pickups()
+            .iter()
+            .find(|p| p.id == fb_pid)
+            .expect("fallback pickup");
+        assert_eq!(fb_pickup.position, [syn_cab[0], syn_cab[1], syn_cab[2] + 48.0]);
     }
 }

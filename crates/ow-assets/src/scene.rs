@@ -71,6 +71,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::mesh::{MeshAsset, read_mesh};
 use crate::texture::{AssetError, TextureAsset, read_texture};
+use ow_core::num::{atan2_f64, cos_f64, sin_f64, sqrt_f64};
 use ow_core::units::Rotator;
 use ow_core::{DetMap, DetSet, NotYet, OrderedMap, PackageName};
 use ow_defs::DefStore;
@@ -119,6 +120,7 @@ pub const DUPLICATE_FLAGS: [&str; 7] = [
 ];
 
 const STATIC_MESH_COMPONENT: &str = "Engine.StaticMeshComponent";
+const SOCKET_COMPONENT: &str = "Engine.SocketComponent";
 const MESH_COLLECTION: &str = "Engine.StaticMeshCollectionActor";
 const LIGHT_COLLECTION: &str = "Engine.StaticLightCollectionActor";
 const LEVEL_PREFIX: &str = "TheWorld.PersistentLevel.";
@@ -626,6 +628,34 @@ pub struct InteractiveComponentState {
     pub switch_conditions: Vec<BodyCompositionSwitchCondition>,
 }
 
+/// Cooked `Engine.SocketComponent` world-space transform resolved for a placed
+/// `WillowGame.WillowInteractiveObject` actor via its `InteractiveObjectDefinition`
+/// (e.g. `Ep1_WeaponLocker` `"Item1"`..`"Item6"` item sockets; **UNVERIFIED** against live
+/// `Borderlands2.exe`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct InteractiveObjectSocket {
+    /// Level index into [`Scene::levels`] where the placed actor lives.
+    pub level: u32,
+    /// Placed actor path (e.g. `TheWorld.PersistentLevel.WillowInteractiveObject_0`).
+    pub actor_path: String,
+    /// `InteractiveObjectDefinition` object path in its package.
+    pub definition: String,
+    /// Export leaf name of the `SocketComponent` (e.g. `SocketComponent_0`).
+    pub component_name: String,
+    /// Logical socket name from `SocketComponent.SocketName` (e.g. `"Item1"`).
+    pub socket_name: String,
+    /// Placed actor pose in Unreal world units.
+    pub actor_pose: ActorPose,
+    /// Socket's local component pose relative to its owner actor.
+    pub component_pose: ComponentPose,
+    /// Composed world-space position in Unreal units (`[x, y, z]`).
+    pub world_location: [f32; 3],
+    /// Composed world-space orientation as a UE3 [`Rotator`] (`pitch`, `yaw`, `roll` in 65536/turn).
+    pub world_rotation: Rotator,
+    /// Composed UE3 affine transform (`component_to_world`).
+    pub world_affine: crate::placement::Affine,
+}
+
 /// A map's scene. See the module documentation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Scene {
@@ -638,6 +668,10 @@ pub struct Scene {
     /// Cooked `BodyComposition` switch/visibility metadata for placements synthesized by
     /// [`Scene::synthesize_interactive_object_definition_placements`]; empty after [`Scene::load`].
     pub interactive_component_states: OrderedMap<ExportKey, InteractiveComponentState>,
+    /// Cooked `Engine.SocketComponent` world transforms for placed `WillowInteractiveObject`
+    /// actors extracted by [`Scene::synthesize_interactive_object_definition_placements`];
+    /// empty after [`Scene::load`].
+    pub interactive_object_sockets: Vec<InteractiveObjectSocket>,
     pub excluded: OrderedMap<ExportKey, Excluded>,
     /// By object path, first-seen order.
     pub meshes: OrderedMap<String, SceneMesh>,
@@ -661,6 +695,7 @@ impl Scene {
             levels: Vec::new(),
             placements: OrderedMap::new(),
             interactive_component_states: OrderedMap::new(),
+            interactive_object_sockets: Vec::new(),
             excluded: OrderedMap::new(),
             meshes: OrderedMap::new(),
             materials: OrderedMap::new(),
@@ -756,6 +791,34 @@ impl Scene {
         }
     }
 
+    /// Returns the first cooked [`InteractiveObjectSocket`] whose `definition` path contains
+    /// `definition_substr` and whose `socket_name` matches `socket_name` (both ASCII
+    /// case-insensitive).
+    pub fn interactive_object_socket(
+        &self,
+        definition_substr: &str,
+        socket_name: &str,
+    ) -> Option<&InteractiveObjectSocket> {
+        let def_needle = definition_substr.to_ascii_lowercase();
+        self.interactive_object_sockets.iter().find(|s| {
+            s.definition.to_ascii_lowercase().contains(&def_needle)
+                && s.socket_name.eq_ignore_ascii_case(socket_name)
+        })
+    }
+
+    /// Returns all cooked [`InteractiveObjectSocket`] entries whose `definition` path contains
+    /// `definition_substr` (ASCII case-insensitive), in deterministic scene order.
+    pub fn interactive_object_sockets_for_definition(
+        &self,
+        definition_substr: &str,
+    ) -> Vec<&InteractiveObjectSocket> {
+        let def_needle = definition_substr.to_ascii_lowercase();
+        self.interactive_object_sockets
+            .iter()
+            .filter(|s| s.definition.to_ascii_lowercase().contains(&def_needle))
+            .collect()
+    }
+
     /// Synthesizes static-mesh [`Placement`]s for placed `WillowGame.WillowInteractiveObject` actors
     /// whose visual `StaticMeshComponent`s live under their `InteractiveObjectDefinition` rather than
     /// directly under the actor in `TheWorld.PersistentLevel` (e.g. `Ep1_WeaponLocker` gun cabinet,
@@ -835,7 +898,9 @@ impl Scene {
         }
 
         // Collect (level_idx, wio_path, actor_pose, def_pkg, def_exp, instance_switches) for all
-        // placed WIOs lacking direct meshes.
+        // placed non-hidden WIOs (synthesizing meshes when lacking direct placements and always
+        // extracting cooked `Engine.SocketComponent` world transforms into
+        // `Scene::interactive_object_sockets`).
         struct PendingWio {
             level_idx: u32,
             wio_path: String,
@@ -843,6 +908,7 @@ impl Scene {
             def_pkg: PackageId,
             def_exp: i32,
             instance_switches: Vec<(i32, i32)>,
+            has_direct_placements: bool,
         }
         let mut pending: Vec<PendingWio> = Vec::new();
         for (level_idx, lvl) in self.levels.iter().enumerate() {
@@ -862,9 +928,8 @@ impl Scene {
                 if !wio_path.starts_with("TheWorld.PersistentLevel.") {
                     continue;
                 }
-                if existing_wio_owners.contains(&(level_u32, wio_path.to_ascii_lowercase())) {
-                    continue;
-                }
+                let has_direct_placements =
+                    existing_wio_owners.contains(&(level_u32, wio_path.to_ascii_lowercase()));
                 let Ok(stream) = ow_package::props::read_tagged(
                     pkg,
                     exp,
@@ -915,6 +980,7 @@ impl Scene {
                     def_pkg,
                     def_exp,
                     instance_switches,
+                    has_direct_placements,
                 });
             }
         }
@@ -962,15 +1028,161 @@ impl Scene {
             state: InteractiveComponentState,
         }
 
+        struct TemplateSocket {
+            comp_leaf: String,
+            socket_name: String,
+            component_pose: ComponentPose,
+        }
+
         let mut def_body_comp_cache: DetMap<(PackageId, i32), Vec<BodyCompositionAttachment>> =
             DetMap::new();
         let mut def_templates_cache: DetMap<(PackageId, i32, Vec<(i32, i32)>), Vec<TemplateComp>> =
             DetMap::new();
+        let mut def_sockets_cache: DetMap<(PackageId, i32), (String, Vec<TemplateSocket>)> =
+            DetMap::new();
+        let mut seen_sockets: DetSet<(u32, String, String)> = loader
+            .scene
+            .interactive_object_sockets
+            .iter()
+            .map(|s| {
+                (
+                    s.level,
+                    s.actor_path.to_ascii_lowercase(),
+                    s.component_name.to_ascii_lowercase(),
+                )
+            })
+            .collect();
         let mut synth_export: i32 = -1;
         let mut added: usize = 0;
 
         for wio in pending {
             let def_id = (wio.def_pkg, wio.def_exp);
+            // Extract cooked `Engine.SocketComponent` entries from `def_exp` (cached per definition)
+            // and compose each socket into world space for this placed `WillowInteractiveObject`.
+            let (socket_def_path, template_sockets) =
+                def_sockets_cache.entry(def_id).or_insert_with(|| {
+                    let pkg = loader.defs.packages().get(wio.def_pkg);
+                    let def_path = pkg.path_of(wio.def_exp).unwrap_or_default();
+                    let mut sockets: Vec<TemplateSocket> = Vec::new();
+                    for idx in 1..=pkg.exports.len() {
+                        let Ok(comp_exp) = i32::try_from(idx) else { break };
+                        let Ok(entry) = pkg.object(comp_exp) else { continue };
+                        if entry.outer != wio.def_exp || entry.class == 0 {
+                            continue;
+                        }
+                        let Ok(cls) = pkg.path_of(entry.class) else { continue };
+                        let is_socket = cls == SOCKET_COMPONENT
+                            || cls
+                                .rsplit('.')
+                                .next()
+                                .is_some_and(|c| c.eq_ignore_ascii_case("SocketComponent"));
+                        if !is_socket {
+                            continue;
+                        }
+                        let Ok(stream) = ow_package::props::read_tagged(
+                            pkg,
+                            comp_exp,
+                            PropertyPrefix::Component.bytes(),
+                            &NoArrayTypes,
+                        ) else {
+                            continue;
+                        };
+                        let Some(raw_socket_name) = io_prop_name_or_str(&stream.entries, "SocketName")
+                        else {
+                            continue;
+                        };
+                        if raw_socket_name.is_empty()
+                            || raw_socket_name.eq_ignore_ascii_case("None")
+                        {
+                            continue;
+                        }
+                        let translation =
+                            io_prop_vec3(&stream.entries, "Translation").unwrap_or([0.0; 3]);
+                        let rotation =
+                            io_prop_rotator(&stream.entries, "Rotation").unwrap_or_default();
+                        let scale = io_prop_float(&stream.entries, "Scale").unwrap_or(1.0);
+                        let scale3d =
+                            io_prop_vec3(&stream.entries, "Scale3D").unwrap_or([1.0; 3]);
+                        if !translation.iter().all(|c| c.is_finite())
+                            || !scale.is_finite()
+                            || !scale3d.iter().all(|c| c.is_finite())
+                        {
+                            continue;
+                        }
+                        let comp_leaf = pkg
+                            .path_of(comp_exp)
+                            .ok()
+                            .and_then(|p| p.rsplit('.').next().map(str::to_string))
+                            .unwrap_or_else(|| format!("SocketComponent_{comp_exp}"));
+                        sockets.push(TemplateSocket {
+                            comp_leaf,
+                            socket_name: raw_socket_name.to_string(),
+                            component_pose: ComponentPose {
+                                translation,
+                                rotation,
+                                scale,
+                                scale3d,
+                            },
+                        });
+                    }
+                    (def_path, sockets)
+                });
+            if !template_sockets.is_empty() {
+                let actor_pl = crate::placement::Placement::new(
+                    wio.actor.location,
+                    wio.actor.rotation,
+                    wio.actor.draw_scale,
+                    wio.actor.draw_scale3d,
+                );
+                let actor_lower = wio.wio_path.to_ascii_lowercase();
+                for sock in template_sockets.iter() {
+                    let dedup_key = (
+                        wio.level_idx,
+                        actor_lower.clone(),
+                        sock.comp_leaf.to_ascii_lowercase(),
+                    );
+                    if !seen_sockets.insert(dedup_key) {
+                        continue;
+                    }
+                    let comp_pl = crate::placement::Placement::new(
+                        sock.component_pose.translation,
+                        sock.component_pose.rotation,
+                        sock.component_pose.scale,
+                        sock.component_pose.scale3d,
+                    );
+                    let Some(world_affine) =
+                        crate::placement::component_to_world(&comp_pl, &actor_pl)
+                    else {
+                        continue;
+                    };
+                    let world_location = [
+                        world_affine.translation[0] as f32,
+                        world_affine.translation[1] as f32,
+                        world_affine.translation[2] as f32,
+                    ];
+                    let world_rotation =
+                        affine_to_rotator(&world_affine).unwrap_or(wio.actor.rotation);
+                    loader
+                        .scene
+                        .interactive_object_sockets
+                        .push(InteractiveObjectSocket {
+                            level: wio.level_idx,
+                            actor_path: wio.wio_path.clone(),
+                            definition: socket_def_path.clone(),
+                            component_name: sock.comp_leaf.clone(),
+                            socket_name: sock.socket_name.clone(),
+                            actor_pose: wio.actor,
+                            component_pose: sock.component_pose,
+                            world_location,
+                            world_rotation,
+                            world_affine,
+                        });
+                }
+            }
+            if wio.has_direct_placements {
+                continue;
+            }
+
             let body_comp = def_body_comp_cache.entry(def_id).or_insert_with(|| {
                 let pkg = loader.defs.packages().get(wio.def_pkg);
                 ow_package::props::read_tagged(
@@ -4284,6 +4496,156 @@ mod parallel_scene_tests {
         assert!(synthesized.iter().any(|(_, m)| m.contains("Prop_Switches.Meshes.Button")));
         assert!(synthesized.iter().any(|(_, m)| m.contains("Prop_Bank.Meshes.Vault")));
         assert!(scene.placements.values().any(|p| p.mesh.contains("ClapStash")));
+        let item1 = scene
+            .interactive_object_socket("Ep1_WeaponLocker", "Item1")
+            .expect("Ep1_WeaponLocker Item1 socket");
+        assert!(item1.world_location.iter().all(|c| c.is_finite()));
+        assert!(item1.world_affine.is_finite());
+        eprintln!(
+            "Ep1_WeaponLocker sockets: {} (Item1 component={})",
+            scene.interactive_object_sockets_for_definition("Ep1_WeaponLocker").len(),
+            item1.component_name
+        );
+    }
+
+    #[test]
+    fn synthesize_interactive_object_sockets_resolves_world_transform_and_queries() {
+        let dir = TempDir::new("synth-iodef-sockets");
+        let core = core_pkg();
+        let engine = engine_pkg();
+        let willow = {
+            let mut d = Declarations::new(&["Object"]);
+            let core_pkg = d.p.add_import("Core", "Package", 0, "Core");
+            let obj_cls = d.p.add_import("Core", "Class", core_pkg, "Object");
+            let eng_pkg = d.p.add_import("Core", "Package", 0, "Engine");
+            let actor_cls = d.p.add_import("Core", "Class", eng_pkg, "Actor");
+            let iodef = d.cls("InteractiveObjectDefinition", obj_cls);
+            d.default_object(iodef, "InteractiveObjectDefinition");
+            let wio = d.cls("WillowInteractiveObject", actor_cls);
+            d.prop("Object", wio, "InteractiveObjectDefinition", iodef);
+            d.default_object(wio, "WillowInteractiveObject");
+            d.build()
+        };
+
+        let actor_loc = [500.0_f32, -200.0, 100.0];
+        let actor_rot = super::Rotator::new(0, 16384, 0); // +90 deg yaw: local (+X, +Y, +Z) -> world (+Y, -X, +Z)
+        let sock_trans = [10.0_f32, 20.0, 30.0];
+        let sock_rot = super::Rotator::new(4096, -2048, 0);
+
+        let rot_bytes = |r: super::Rotator| {
+            let mut out = Vec::with_capacity(12);
+            out.extend_from_slice(&r.pitch.to_le_bytes());
+            out.extend_from_slice(&r.yaw.to_le_bytes());
+            out.extend_from_slice(&r.roll.to_le_bytes());
+            out
+        };
+
+        let level_bytes = {
+            let mut p = PackageBuilder::new_empty();
+            let core_imp = p.add_import("Core", "Package", 0, "Core");
+            let eng_imp = p.add_import("Core", "Package", 0, "Engine");
+            let wg_imp = p.add_import("Core", "Package", 0, "WillowGame");
+            let pkg_cls = p.add_import("Core", "Class", core_imp, "Package");
+            let world_cls = p.add_import("Core", "Class", eng_imp, "World");
+            let level_cls = p.add_import("Core", "Class", eng_imp, "Level");
+            let sock_cls = p.add_import("Core", "Class", eng_imp, "SocketComponent");
+            let wio_cls = p.add_import("Core", "Class", wg_imp, "WillowInteractiveObject");
+            let iodef_cls = p.add_import("Core", "Class", wg_imp, "InteractiveObjectDefinition");
+
+            let make_exp = |p: &mut PackageBuilder, cls: i32, name: &str, outer: i32, data: Vec<u8>| {
+                let mut e = Export::new(cls, name, data);
+                e.outer = outer;
+                p.add_export_with(e)
+            };
+            let empty_obj = |p: &mut PackageBuilder| {
+                let mut b = vec![0u8; 4];
+                b.extend(p.none());
+                b
+            };
+
+            let world_data = empty_obj(&mut p);
+            let world = make_exp(&mut p, world_cls, "TheWorld", 0, world_data);
+            let level_data = empty_obj(&mut p);
+            let level = make_exp(&mut p, level_cls, "PersistentLevel", world, level_data);
+            let group_data = empty_obj(&mut p);
+            let group = make_exp(&mut p, pkg_cls, "SynthLockerGroup", 0, group_data);
+            let iodef_data = empty_obj(&mut p);
+            let iodef = make_exp(&mut p, iodef_cls, "SynthWeaponLocker", group, iodef_data);
+
+            // Named SocketComponent_0 -> "Item1"
+            let mut s1 = vec![0u8; 8];
+            s1.extend(p.name_tag("SocketName", "Item1"));
+            s1.extend(p.struct_tag("Translation", "Vector", &f32s(&sock_trans)));
+            s1.extend(p.struct_tag("Rotation", "Rotator", &rot_bytes(sock_rot)));
+            s1.extend(p.none());
+            make_exp(&mut p, sock_cls, "SocketComponent_0", iodef, s1);
+
+            // Unnamed SocketComponent_1 ("None") must be skipped.
+            let mut s_none = vec![0u8; 8];
+            s_none.extend(p.name_tag("SocketName", "None"));
+            s_none.extend(p.none());
+            make_exp(&mut p, sock_cls, "SocketComponent_1", iodef, s_none);
+
+            let mut wio_data = vec![0u8; 26];
+            wio_data.extend(p.object_tag("InteractiveObjectDefinition", iodef));
+            wio_data.extend(p.struct_tag("Location", "Vector", &f32s(&actor_loc)));
+            wio_data.extend(p.struct_tag("Rotation", "Rotator", &rot_bytes(actor_rot)));
+            wio_data.extend(p.none());
+            make_exp(&mut p, wio_cls, "WillowInteractiveObject_0", level, wio_data);
+
+            p.build()
+        };
+
+        let root = dir.0.join("run");
+        let files: [(&str, &[u8]); 4] = [
+            ("Core.upk", &core),
+            ("Engine.upk", &engine),
+            ("WillowGame.upk", &willow),
+            ("SocketTest_P.upk", &level_bytes),
+        ];
+        let mut defs = DefStore::from_synthetic(
+            &root,
+            &files,
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .expect("synthetic DefStore");
+        let mut space = ObjectSpace::new();
+        let map = PackageName::parse("SocketTest_P").unwrap();
+        let mut scene = Scene::load(&mut defs, &mut space, &SceneAssets::new(&root), &map)
+            .expect("Scene::load");
+        // Scene::load keeps interactive_object_sockets empty for digest determinism.
+        assert!(scene.interactive_object_sockets.is_empty());
+
+        let _ = scene
+            .synthesize_interactive_object_definition_placements(&mut defs, &mut space)
+            .expect("synthesize");
+        assert_eq!(scene.interactive_object_sockets.len(), 1);
+        let sock = scene
+            .interactive_object_socket("synthweaponlocker", "item1")
+            .expect("found Item1 socket");
+        assert_eq!(sock.component_name, "SocketComponent_0");
+        assert_eq!(sock.socket_name, "Item1");
+        // Actor yaw +90 deg maps local (10, 20, 30) -> world (-20, +10, +30) added to (500, -200, 100):
+        let expected_loc = [480.0_f32, -190.0, 130.0];
+        for axis in 0..3 {
+            assert!(
+                (sock.world_location[axis] - expected_loc[axis]).abs() < 1e-3,
+                "axis {axis}: got {}, expected {}",
+                sock.world_location[axis],
+                expected_loc[axis]
+            );
+        }
+        // Actor yaw +16384 + socket yaw -2048 -> +14336; socket pitch +4096 preserved.
+        assert!((sock.world_rotation.pitch - 4096).abs() <= 2, "pitch={}", sock.world_rotation.pitch);
+        assert!((sock.world_rotation.yaw - 14336).abs() <= 2, "yaw={}", sock.world_rotation.yaw);
+        assert!(sock.world_rotation.roll.abs() <= 2, "roll={}", sock.world_rotation.roll);
+
+        // Calling synthesize a second time must not duplicate socket entries.
+        let _ = scene
+            .synthesize_interactive_object_definition_placements(&mut defs, &mut space)
+            .expect("synthesize repeat");
+        assert_eq!(scene.interactive_object_sockets.len(), 1);
     }
 }
 
@@ -4429,6 +4791,57 @@ fn io_prop_name<'a>(entries: &'a [ow_package::props::PropEntry], name: &str) -> 
             None
         }
     })
+}
+
+fn io_prop_name_or_str<'a>(
+    entries: &'a [ow_package::props::PropEntry],
+    name: &str,
+) -> Option<&'a str> {
+    entries.iter().find_map(|e| {
+        if e.name.eq_ignore_ascii_case(name) {
+            match &e.value {
+                PropValue::Name(v) | PropValue::Str(v) => Some(v.as_str()),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    })
+}
+
+/// Inverts [`crate::placement::rotator_axes`] on a non-mirroring UE3 [`crate::placement::Affine`]
+/// to recover world-space `Rotator` angles in 65536-per-turn units (**UNVERIFIED** algebraic inverse).
+fn affine_to_rotator(a: &crate::placement::Affine) -> Option<Rotator> {
+    let norm_row = |r: [f64; 3]| -> Option<[f64; 3]> {
+        let len = sqrt_f64(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
+        (len.is_finite() && len > 0.0).then(|| [r[0] / len, r[1] / len, r[2] / len])
+    };
+    let x = norm_row(a.rows[0])?;
+    let y = norm_row(a.rows[1])?;
+    let z = norm_row(a.rows[2])?;
+    let det = x[0] * (y[1] * z[2] - y[2] * z[1]) - x[1] * (y[0] * z[2] - y[2] * z[0])
+        + x[2] * (y[0] * z[1] - y[1] * z[0]);
+    if !det.is_finite() || det <= 0.0 {
+        return None;
+    }
+    let yaw = atan2_f64(x[1], x[0]);
+    let pitch = atan2_f64(x[2], sqrt_f64(x[0] * x[0] + x[1] * x[1]));
+    let (sy, cy) = (sin_f64(yaw), cos_f64(yaw));
+    let free_right = [-sy, cy];
+    let roll = atan2_f64(
+        z[0] * free_right[0] + z[1] * free_right[1],
+        y[0] * free_right[0] + y[1] * free_right[1],
+    );
+    let scale = crate::placement::HALF_TURN / std::f64::consts::PI;
+    let to_units = |rad: f64| -> i32 {
+        let u = (rad * scale).round();
+        if u.is_finite() {
+            crate::placement::normalize_axis(u as i32)
+        } else {
+            0
+        }
+    };
+    Some(Rotator::new(to_units(pitch), to_units(yaw), to_units(roll)))
 }
 
 fn io_prop_byte_or_int(entries: &[ow_package::props::PropEntry], name: &str) -> Option<i32> {
