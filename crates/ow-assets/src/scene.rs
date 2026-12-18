@@ -596,6 +596,36 @@ pub struct Gap {
     pub not_yet: NotYet,
 }
 
+/// One `IDT_Switch` ancestor condition from a cooked `InteractiveObjectDefinition.BodyComposition`
+/// attachment tree gating a synthesized component placement (**UNVERIFIED** runtime switch order).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BodyCompositionSwitchCondition {
+    /// Switch name (`Data.Name`), e.g. `"Glow"`, `"DoorsClosed_NotGlowing"`, `"ButtonSwitch"`.
+    pub switch_name: String,
+    /// 1-based `Data.BodyCompositionIndex` of the switch node (matches `InstanceState.Data`).
+    pub body_composition_index: i32,
+    /// Parent switch value (`SwitchIdentifier`) required to activate this branch.
+    pub required_value: i32,
+    /// Initial switch value resolved from placed `InstanceState.Data` (or definition `Data.Int`,
+    /// defaulting to `0`).
+    pub initial_value: i32,
+}
+
+/// Cooked `BodyComposition` attachment/visibility metadata recorded for a synthesized
+/// `WillowInteractiveObject` placement (**UNVERIFIED** against live `Borderlands2.exe`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InteractiveComponentState {
+    /// Definition path in its package.
+    pub definition: String,
+    /// 1-based `Data.BodyCompositionIndex` of this component entry, when listed in `BodyComposition`.
+    pub body_composition_index: Option<i32>,
+    /// `true` when the component is attached at root (`AttachmentBaseInstanceDataIndex < 0`) with
+    /// no switch ancestors, or when the definition has no `BodyComposition` table.
+    pub always_visible: bool,
+    /// Ancestor `IDT_Switch` conditions (outermost to innermost) that gate this component.
+    pub switch_conditions: Vec<BodyCompositionSwitchCondition>,
+}
+
 /// A map's scene. See the module documentation.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Scene {
@@ -605,6 +635,9 @@ pub struct Scene {
     pub assets: SceneAssets,
     pub levels: Vec<SceneLevel>,
     pub placements: OrderedMap<ExportKey, Placement>,
+    /// Cooked `BodyComposition` switch/visibility metadata for placements synthesized by
+    /// [`Scene::synthesize_interactive_object_definition_placements`]; empty after [`Scene::load`].
+    pub interactive_component_states: OrderedMap<ExportKey, InteractiveComponentState>,
     pub excluded: OrderedMap<ExportKey, Excluded>,
     /// By object path, first-seen order.
     pub meshes: OrderedMap<String, SceneMesh>,
@@ -627,6 +660,7 @@ impl Scene {
             assets,
             levels: Vec::new(),
             placements: OrderedMap::new(),
+            interactive_component_states: OrderedMap::new(),
             excluded: OrderedMap::new(),
             meshes: OrderedMap::new(),
             materials: OrderedMap::new(),
@@ -727,9 +761,15 @@ impl Scene {
     /// directly under the actor in `TheWorld.PersistentLevel` (e.g. `Ep1_WeaponLocker` gun cabinet,
     /// `GenericButton` breaker switch, `Bank_Igloo`, `ClaptrapsSecretStash_Igloo`).
     ///
+    /// Respects cooked component visibility flags (`HiddenGame` / `bHidden`) and evaluates the
+    /// definition's cooked `BodyComposition.Attachments` `IDT_Switch` tree (overlaid with each placed
+    /// actor's `InstanceState.Data` switch values) so only initially active branches are emitted
+    /// while recording [`InteractiveComponentState`] metadata in
+    /// [`Scene::interactive_component_states`].
+    ///
     /// AI-assisted (Antigravity / Gemini 4 Neon); opt-in post-pass so [`Scene::load`] stays
-    /// bit-for-bit identical for existing scene digests. Deduplication of closed/default state
-    /// switch components is **UNVERIFIED** against live `Borderlands2.exe`.
+    /// bit-for-bit identical for existing scene digests. Initial switch-state visibility and
+    /// `GenericButton` multi-bulb preservation remain **UNVERIFIED** against live `Borderlands2.exe`.
     pub fn synthesize_interactive_object_definition_placements(
         &mut self,
         defs: &mut DefStore,
@@ -770,13 +810,39 @@ impl Scene {
             level_paths.insert(lvl.package, map);
         }
 
-        // Collect (level_idx, wio_path, actor_pose, def_pkg, def_exp) for all placed WIOs lacking direct meshes.
+        struct InteractiveStateArrayTyper;
+        impl props::ArrayTyper for InteractiveStateArrayTyper {
+            fn element(
+                &self,
+                scope: &props::ArrayScope<'_>,
+                property: &str,
+            ) -> Option<props::ElementType> {
+                let parent = scope.path.last().map(String::as_str).unwrap_or("");
+                if property.eq_ignore_ascii_case("Attachments")
+                    && parent.eq_ignore_ascii_case("BodyComposition")
+                {
+                    Some(props::ElementType::Struct(
+                        "BodyCompositionAttachment".to_string(),
+                    ))
+                } else if property.eq_ignore_ascii_case("Data")
+                    && parent.eq_ignore_ascii_case("InstanceState")
+                {
+                    Some(props::ElementType::Struct("InstanceDataUnion".to_string()))
+                } else {
+                    None
+                }
+            }
+        }
+
+        // Collect (level_idx, wio_path, actor_pose, def_pkg, def_exp, instance_switches) for all
+        // placed WIOs lacking direct meshes.
         struct PendingWio {
             level_idx: u32,
             wio_path: String,
             actor: ActorPose,
             def_pkg: PackageId,
             def_exp: i32,
+            instance_switches: Vec<(i32, i32)>,
         }
         let mut pending: Vec<PendingWio> = Vec::new();
         for (level_idx, lvl) in self.levels.iter().enumerate() {
@@ -803,7 +869,7 @@ impl Scene {
                     pkg,
                     exp,
                     PropertyPrefix::PlacedActor.bytes(),
-                    &NoArrayTypes,
+                    &InteractiveStateArrayTyper,
                 ) else {
                     continue;
                 };
@@ -836,6 +902,7 @@ impl Scene {
                 {
                     continue;
                 }
+                let instance_switches = parse_instance_state_switches(&stream.entries);
                 pending.push(PendingWio {
                     level_idx: level_u32,
                     wio_path,
@@ -847,6 +914,7 @@ impl Scene {
                     },
                     def_pkg,
                     def_exp,
+                    instance_switches,
                 });
             }
         }
@@ -891,17 +959,34 @@ impl Scene {
             mesh_path: String,
             component_pose: ComponentPose,
             materials: Vec<Option<String>>,
+            state: InteractiveComponentState,
         }
 
-        let mut def_templates_cache: DetMap<(PackageId, i32), Vec<TemplateComp>> = DetMap::new();
+        let mut def_body_comp_cache: DetMap<(PackageId, i32), Vec<BodyCompositionAttachment>> =
+            DetMap::new();
+        let mut def_templates_cache: DetMap<(PackageId, i32, Vec<(i32, i32)>), Vec<TemplateComp>> =
+            DetMap::new();
         let mut synth_export: i32 = -1;
         let mut added: usize = 0;
 
         for wio in pending {
-            let def_key = (wio.def_pkg, wio.def_exp);
-            if !def_templates_cache.contains_key(&def_key) {
-                // Gather all StaticMeshComponent children of `def_exp`, keeping the closed/default
-                // state per `(mesh_path, quantized_translation)` slot.
+            let def_id = (wio.def_pkg, wio.def_exp);
+            let body_comp = def_body_comp_cache.entry(def_id).or_insert_with(|| {
+                let pkg = loader.defs.packages().get(wio.def_pkg);
+                ow_package::props::read_tagged(
+                    pkg,
+                    wio.def_exp,
+                    PropertyPrefix::Ordinary.bytes(),
+                    &InteractiveStateArrayTyper,
+                )
+                .map(|s| parse_body_composition(&s.entries))
+                .unwrap_or_default()
+            });
+            let template_key = (wio.def_pkg, wio.def_exp, wio.instance_switches.clone());
+            if !def_templates_cache.contains_key(&template_key) {
+                // Gather visible StaticMeshComponent children of `def_exp`, filtering by cooked
+                // `BodyComposition.Attachments` initial switch state when present (and falling back
+                // to per-slot deduplication when a definition carries no `BodyComposition` table).
                 struct RawComp {
                     comp_exp: i32,
                     comp_leaf: String,
@@ -912,15 +997,17 @@ impl Scene {
                     material_refs: Vec<i32>,
                     material_paths_lower: Vec<String>,
                     rot_mag: i64,
+                    state: InteractiveComponentState,
                 }
-                let def_path_lower = loader
+                let def_path = loader
                     .defs
                     .packages()
                     .get(wio.def_pkg)
                     .path_of(wio.def_exp)
-                    .unwrap_or_default()
-                    .to_ascii_lowercase();
+                    .unwrap_or_default();
+                let def_path_lower = def_path.to_ascii_lowercase();
                 let is_generic_button = def_path_lower.contains("genericbutton");
+                let has_body_comp = !body_comp.is_empty();
                 let mut raws: Vec<RawComp> = Vec::new();
                 {
                     let pkg = loader.defs.packages().get(wio.def_pkg);
@@ -942,9 +1029,34 @@ impl Scene {
                         ) else {
                             continue;
                         };
-                        if io_prop_bool(&stream.entries, "HiddenGame") == Some(true) {
+                        if io_prop_bool(&stream.entries, "HiddenGame") == Some(true)
+                            || io_prop_bool(&stream.entries, "bHidden") == Some(true)
+                        {
                             continue;
                         }
+                        let state = if has_body_comp {
+                            let eval =
+                                evaluate_body_composition(body_comp, comp_exp, &wio.instance_switches);
+                            match eval {
+                                Some(ev) if ev.is_active || is_generic_button => {
+                                    InteractiveComponentState {
+                                        definition: def_path.clone(),
+                                        body_composition_index: Some(ev.body_composition_index),
+                                        always_visible: ev.switch_conditions.is_empty(),
+                                        switch_conditions: ev.switch_conditions,
+                                    }
+                                }
+                                // Inactive switch branch or unattached sub-component: exclude.
+                                _ => continue,
+                            }
+                        } else {
+                            InteractiveComponentState {
+                                definition: def_path.clone(),
+                                body_composition_index: None,
+                                always_visible: true,
+                                switch_conditions: Vec::new(),
+                            }
+                        };
                         let Some(mesh_ref) = io_prop_object(&stream.entries, "StaticMesh") else {
                             continue;
                         };
@@ -1004,80 +1116,91 @@ impl Scene {
                             material_refs,
                             material_paths_lower,
                             rot_mag,
+                            state,
                         });
                     }
                 }
-                let generic_button_priority = |r: &RawComp| -> u8 {
-                    let has_kw = |kw: &str| {
-                        r.material_paths_lower.iter().any(|p| p.contains(kw))
+                let chosen: Vec<RawComp> = if has_body_comp && !is_generic_button {
+                    // Cooked `BodyComposition` already resolved active switch branches; keep every
+                    // active component in deterministic export order.
+                    let mut active = raws;
+                    active.sort_by_key(|r| r.comp_exp);
+                    active
+                } else {
+                    let generic_button_priority = |r: &RawComp| -> u8 {
+                        let has_kw = |kw: &str| {
+                            r.material_paths_lower.iter().any(|p| p.contains(kw))
+                        };
+                        match r.mesh_leaf_lower.as_str() {
+                            "buttonred" => {
+                                if has_kw("redglow") {
+                                    0
+                                } else if has_kw("glow") {
+                                    1
+                                } else if !r.material_refs.is_empty() {
+                                    2
+                                } else {
+                                    3
+                                }
+                            }
+                            "buttongreen" => {
+                                if has_kw("greenglow") {
+                                    0
+                                } else if has_kw("glow") {
+                                    1
+                                } else if !r.material_refs.is_empty() {
+                                    2
+                                } else {
+                                    3
+                                }
+                            }
+                            "button" => {
+                                if has_kw("dim") {
+                                    0
+                                } else if !r.material_refs.is_empty() {
+                                    1
+                                } else {
+                                    2
+                                }
+                            }
+                            _ => 0,
+                        }
                     };
-                    match r.mesh_leaf_lower.as_str() {
-                        "buttonred" => {
-                            if has_kw("redglow") {
-                                0
-                            } else if has_kw("glow") {
-                                1
-                            } else if !r.material_refs.is_empty() {
-                                2
-                            } else {
-                                3
-                            }
+                    let has_button_red = raws.iter().any(|r| r.mesh_leaf_lower == "buttonred");
+                    let mut by_slot: DetMap<(String, i32, i32, i32), RawComp> = DetMap::new();
+                    for r in raws {
+                        // For `GenericButton`, preserve housing (`Button`), glowing red bulb
+                        // (`ButtonRed`), AND glowing green bulb (`ButtonGreen`) so the host can
+                        // swap red <-> green bulbs.
+                        if !is_generic_button && has_button_red && r.mesh_leaf_lower == "buttongreen" {
+                            continue;
                         }
-                        "buttongreen" => {
-                            if has_kw("greenglow") {
-                                0
-                            } else if has_kw("glow") {
-                                1
-                            } else if !r.material_refs.is_empty() {
-                                2
-                            } else {
-                                3
+                        let slot_key = if is_generic_button {
+                            // Collapse depressed/extended button states into one housing (`Button`),
+                            // one glowing red bulb (`ButtonRed`), and one glowing green bulb (`ButtonGreen`).
+                            (r.mesh_path.to_ascii_lowercase(), 0, 0, 0)
+                        } else {
+                            let qx = (r.component_pose.translation[0] * 2.0).round() as i32;
+                            let qy = (r.component_pose.translation[1] * 2.0).round() as i32;
+                            let qz = (r.component_pose.translation[2] * 2.0).round() as i32;
+                            (r.mesh_path.to_ascii_lowercase(), qx, qy, qz)
+                        };
+                        let keep_prev = match by_slot.get(&slot_key) {
+                            Some(prev) if is_generic_button => {
+                                (generic_button_priority(prev), prev.rot_mag, prev.comp_exp)
+                                    <= (generic_button_priority(&r), r.rot_mag, r.comp_exp)
                             }
+                            Some(prev) => (prev.rot_mag, prev.comp_exp) <= (r.rot_mag, r.comp_exp),
+                            None => false,
+                        };
+                        if !keep_prev {
+                            by_slot.insert(slot_key, r);
                         }
-                        "button" => {
-                            if has_kw("dim") {
-                                0
-                            } else if !r.material_refs.is_empty() {
-                                1
-                            } else {
-                                2
-                            }
-                        }
-                        _ => 0,
                     }
+                    let mut picked: Vec<RawComp> = by_slot.into_values().collect();
+                    picked.sort_by_key(|r| r.comp_exp);
+                    picked
                 };
-                let has_button_red = raws.iter().any(|r| r.mesh_leaf_lower == "buttonred");
-                let mut by_slot: DetMap<(String, i32, i32, i32), RawComp> = DetMap::new();
-                for r in raws {
-                    // For `GenericButton`, preserve housing (`Button`), glowing red bulb (`ButtonRed`),
-                    // AND glowing green bulb (`ButtonGreen`) so the host can swap red <-> green bulbs.
-                    if !is_generic_button && has_button_red && r.mesh_leaf_lower == "buttongreen" {
-                        continue;
-                    }
-                    let slot_key = if is_generic_button {
-                        // Collapse depressed/extended button states into one housing (`Button`),
-                        // one glowing red bulb (`ButtonRed`), and one glowing green bulb (`ButtonGreen`).
-                        (r.mesh_path.to_ascii_lowercase(), 0, 0, 0)
-                    } else {
-                        let qx = (r.component_pose.translation[0] * 2.0).round() as i32;
-                        let qy = (r.component_pose.translation[1] * 2.0).round() as i32;
-                        let qz = (r.component_pose.translation[2] * 2.0).round() as i32;
-                        (r.mesh_path.to_ascii_lowercase(), qx, qy, qz)
-                    };
-                    let keep_prev = match by_slot.get(&slot_key) {
-                        Some(prev) if is_generic_button => {
-                            (generic_button_priority(prev), prev.rot_mag, prev.comp_exp)
-                                <= (generic_button_priority(&r), r.rot_mag, r.comp_exp)
-                        }
-                        Some(prev) => (prev.rot_mag, prev.comp_exp) <= (r.rot_mag, r.comp_exp),
-                        None => false,
-                    };
-                    if !keep_prev {
-                        by_slot.insert(slot_key, r);
-                    }
-                }
-                let mut chosen: Vec<RawComp> = by_slot.into_values().collect();
-                chosen.sort_by_key(|r| r.comp_exp);
                 let mut resolved_templates = Vec::with_capacity(chosen.len());
                 for r in chosen {
                     if let Ok(decoded_path) = loader.mesh(wio.def_pkg, r.mesh_ref)
@@ -1113,13 +1236,14 @@ impl Scene {
                             mesh_path: decoded_path,
                             component_pose: r.component_pose,
                             materials,
+                            state: r.state,
                         });
                     }
                 }
-                def_templates_cache.insert(def_key, resolved_templates);
+                def_templates_cache.insert(template_key.clone(), resolved_templates);
             }
 
-            if let Some(templates) = def_templates_cache.get(&def_key) {
+            if let Some(templates) = def_templates_cache.get(&template_key) {
                 for tmpl in templates {
                     let _ = (tmpl.comp_exp, tmpl.mesh_ref);
                     let key = ExportKey {
@@ -1144,6 +1268,10 @@ impl Scene {
                             materials: tmpl.materials.clone(),
                         },
                     );
+                    loader
+                        .scene
+                        .interactive_component_states
+                        .insert(key, tmpl.state.clone());
                     added += 1;
                 }
             }
@@ -3631,6 +3759,496 @@ mod parallel_scene_tests {
     }
 
     #[test]
+    fn synthesize_interactive_def_respects_visibility_flags_and_body_composition_switches() {
+        let dir = TempDir::new("iodef-bodycomp-visibility");
+        let core = core_pkg();
+        let engine = engine_pkg();
+
+        let willow = {
+            let mut d = Declarations::new(&["Object"]);
+            let core_pkg = d.p.add_import("Core", "Package", 0, "Core");
+            let obj_cls = d.p.add_import("Core", "Class", core_pkg, "Object");
+            let eng_pkg = d.p.add_import("Core", "Package", 0, "Engine");
+            let actor_cls = d.p.add_import("Core", "Class", eng_pkg, "Actor");
+            let iodef = d.cls("InteractiveObjectDefinition", obj_cls);
+            d.default_object(iodef, "InteractiveObjectDefinition");
+            let wio = d.cls("WillowInteractiveObject", actor_cls);
+            d.prop("Object", wio, "InteractiveObjectDefinition", iodef);
+            d.default_object(wio, "WillowInteractiveObject");
+            d.build()
+        };
+
+        let level_bytes = {
+            let mut p = PackageBuilder::new_empty();
+            let core_imp = p.add_import("Core", "Package", 0, "Core");
+            let eng_imp = p.add_import("Core", "Package", 0, "Engine");
+            let wg_imp = p.add_import("Core", "Package", 0, "WillowGame");
+            let pkg_cls = p.add_import("Core", "Class", core_imp, "Package");
+            let world_cls = p.add_import("Core", "Class", eng_imp, "World");
+            let level_cls = p.add_import("Core", "Class", eng_imp, "Level");
+            let smc_cls = p.add_import("Core", "Class", eng_imp, "StaticMeshComponent");
+            let sm_cls = p.add_import("Core", "Class", eng_imp, "StaticMesh");
+            let mat_cls = p.add_import("Core", "Class", eng_imp, "Material");
+            let wio_cls = p.add_import("Core", "Class", wg_imp, "WillowInteractiveObject");
+            let iodef_cls = p.add_import("Core", "Class", wg_imp, "InteractiveObjectDefinition");
+
+            let make_exp = |p: &mut PackageBuilder, cls: i32, name: &str, outer: i32, data: Vec<u8>| {
+                let mut e = Export::new(cls, name, data);
+                e.outer = outer;
+                p.add_export_with(e)
+            };
+            let empty_obj = |p: &mut PackageBuilder| {
+                let mut b = vec![0u8; 4];
+                b.extend(p.none());
+                b
+            };
+
+            let world_data = empty_obj(&mut p);
+            let world = make_exp(&mut p, world_cls, "TheWorld", 0, world_data);
+            let level_data = empty_obj(&mut p);
+            let level = make_exp(&mut p, level_cls, "PersistentLevel", world, level_data);
+
+            let group_data = empty_obj(&mut p);
+            let group = make_exp(&mut p, pkg_cls, "SynthLockerGroup", 0, group_data);
+            let mat_data = empty_obj(&mut p);
+            let mat = make_exp(&mut p, mat_cls, "SynthMat", group, mat_data);
+
+            let mut make_mesh = |name: &str, size: f32| {
+                let data = synthetic_mesh_payload(&mut p, mat, size, 0);
+                make_exp(&mut p, sm_cls, name, group, data)
+            };
+            let mesh_body = make_mesh("MeshBody", 20.0);
+            let mesh_body_ghost = make_mesh("MeshBodyGhost", 20.0);
+            let mesh_door_closed = make_mesh("MeshDoorClosed", 10.0);
+            let mesh_door_open = make_mesh("MeshDoorOpen", 10.0);
+            let mesh_interior = make_mesh("MeshInterior", 6.0);
+            let mesh_hidden_game = make_mesh("MeshHiddenGame", 8.0);
+            let mesh_flag_hidden = make_mesh("MeshFlagHidden", 8.0);
+            let mesh_orphan = make_mesh("MeshOrphan", 8.0);
+
+            // Placeholder payload for the definition; filled once component exports exist.
+            let iodef = make_exp(&mut p, iodef_cls, "SynthLockerDef", group, Vec::new());
+
+            let make_comp = |p: &mut PackageBuilder,
+                             name: &str,
+                             mesh: i32,
+                             hidden_game: Option<bool>,
+                             b_hidden: Option<bool>| {
+                let mut b = vec![0u8; 8];
+                b.extend(p.object_tag("StaticMesh", mesh));
+                if let Some(hg) = hidden_game {
+                    b.extend(p.bool_tag("HiddenGame", hg));
+                }
+                if let Some(bh) = b_hidden {
+                    b.extend(p.bool_tag("bHidden", bh));
+                }
+                b.extend(p.none());
+                make_exp(p, smc_cls, name, iodef, b)
+            };
+
+            let comp_body = make_comp(&mut p, "Comp_Body", mesh_body, Some(false), None);
+            let comp_body_ghost = make_comp(&mut p, "Comp_BodyGhost", mesh_body_ghost, None, None);
+            let comp_door_closed =
+                make_comp(&mut p, "Comp_DoorClosed", mesh_door_closed, None, None);
+            let comp_door_open = make_comp(&mut p, "Comp_DoorOpen", mesh_door_open, None, None);
+            let comp_interior = make_comp(&mut p, "Comp_Interior", mesh_interior, Some(false), None);
+            let comp_hidden_game =
+                make_comp(&mut p, "Comp_HiddenGame", mesh_hidden_game, Some(true), None);
+            let comp_flag_hidden =
+                make_comp(&mut p, "Comp_FlagHidden", mesh_flag_hidden, None, Some(true));
+            let _comp_orphan = make_comp(&mut p, "Comp_Orphan", mesh_orphan, None, None);
+
+            let encode_switch_att = |p: &mut PackageBuilder,
+                                     name: &str,
+                                     default_int: i32,
+                                     bc_index: i32,
+                                     parent: i32,
+                                     sw_id: u8| {
+                let mut data = Vec::new();
+                data.extend(p.name_tag("Name", name));
+                data.extend(p.enum_tag("Type", "EInstanceDataType", "IDT_Switch"));
+                data.extend(p.int_tag("Int", default_int));
+                data.extend(p.int_tag("BodyCompositionIndex", bc_index));
+                data.extend(p.none());
+
+                let mut att = Vec::new();
+                att.extend(p.struct_tag("Data", "InstanceDataUnion", &data));
+                att.extend(p.int_tag("AttachmentBaseInstanceDataIndex", parent));
+                att.extend(p.byte_tag("SwitchIdentifier", sw_id));
+                att.extend(p.none());
+                att
+            };
+
+            let encode_comp_att = |p: &mut PackageBuilder,
+                                   comp: i32,
+                                   bc_index: i32,
+                                   parent: i32,
+                                   sw_id: u8| {
+                let mut cd = Vec::new();
+                cd.extend(p.object_tag("Component", comp));
+                cd.extend(p.none());
+
+                let mut data = Vec::new();
+                data.extend(p.name_tag("Name", "None"));
+                data.extend(p.enum_tag("Type", "EInstanceDataType", "IDT_Component"));
+                data.extend(p.struct_tag("ComponentData", "ComponentData", &cd));
+                data.extend(p.int_tag("BodyCompositionIndex", bc_index));
+                data.extend(p.none());
+
+                let mut att = Vec::new();
+                att.extend(p.struct_tag("Data", "InstanceDataUnion", &data));
+                att.extend(p.int_tag("AttachmentBaseInstanceDataIndex", parent));
+                att.extend(p.byte_tag("SwitchIdentifier", sw_id));
+                att.extend(p.none());
+                att
+            };
+
+            let mut attachments_body = Vec::new();
+            // [0] BC=1: Glow switch (default 0)
+            attachments_body.extend(encode_switch_att(&mut p, "Glow", 0, 1, -1, 0));
+            // [1] BC=2: Body (Glow == 0 -> active)
+            attachments_body.extend(encode_comp_att(&mut p, comp_body, 2, 0, 0));
+            // [2] BC=3: Ghost body (Glow == 1 -> inactive)
+            attachments_body.extend(encode_comp_att(&mut p, comp_body_ghost, 3, 0, 1));
+            // [3] BC=4: OpenState switch (default 0)
+            attachments_body.extend(encode_switch_att(&mut p, "OpenState", 0, 4, -1, 0));
+            // [4] BC=5: Closed door (OpenState == 0 -> active by default)
+            attachments_body.extend(encode_comp_att(&mut p, comp_door_closed, 5, 3, 0));
+            // [5] BC=6: Open door (OpenState == 1 -> inactive unless overridden by InstanceState)
+            attachments_body.extend(encode_comp_att(&mut p, comp_door_open, 6, 3, 1));
+            // [6] BC=7: Always-visible root interior prop
+            attachments_body.extend(encode_comp_att(&mut p, comp_interior, 7, -1, 0));
+            // [7] BC=8: Root-attached component with HiddenGame = true
+            attachments_body.extend(encode_comp_att(&mut p, comp_hidden_game, 8, -1, 0));
+            // [8] BC=9: Root-attached component with bHidden = true
+            attachments_body.extend(encode_comp_att(&mut p, comp_flag_hidden, 9, -1, 0));
+
+            let mut bc_body = Vec::new();
+            bc_body.extend(p.array_tag("Attachments", 9, &attachments_body));
+            bc_body.extend(p.none());
+
+            let mut iodef_data = vec![0u8; 4];
+            iodef_data.extend(p.struct_tag("BodyComposition", "BodyComposition", &bc_body));
+            iodef_data.extend(p.none());
+            p.set_payload(iodef, iodef_data);
+
+            // Placed actor 1: default initial switch values.
+            let mut wio_default = vec![0u8; 26];
+            wio_default.extend(p.object_tag("InteractiveObjectDefinition", iodef));
+            wio_default.extend(p.struct_tag("Location", "Vector", &f32s(&[10.0, 20.0, 30.0])));
+            wio_default.extend(p.none());
+            make_exp(&mut p, wio_cls, "WillowInteractiveObject_Default", level, wio_default);
+
+            // Placed actor 2: InstanceState overrides OpenState (BC=4) -> 1.
+            let mut sw_override = Vec::new();
+            sw_override.extend(p.name_tag("Name", "OpenState"));
+            sw_override.extend(p.enum_tag("Type", "EInstanceDataType", "IDT_Switch"));
+            sw_override.extend(p.int_tag("Int", 1));
+            sw_override.extend(p.int_tag("BodyCompositionIndex", 4));
+            sw_override.extend(p.none());
+            let mut inst_state_body = Vec::new();
+            inst_state_body.extend(p.array_tag("Data", 1, &sw_override));
+            inst_state_body.extend(p.none());
+
+            let mut wio_opened = vec![0u8; 26];
+            wio_opened.extend(p.object_tag("InteractiveObjectDefinition", iodef));
+            wio_opened.extend(p.struct_tag("Location", "Vector", &f32s(&[200.0, 20.0, 30.0])));
+            wio_opened.extend(p.struct_tag("InstanceState", "InstanceState", &inst_state_body));
+            wio_opened.extend(p.none());
+            make_exp(&mut p, wio_cls, "WillowInteractiveObject_Opened", level, wio_opened);
+
+            // Placed actor 3: hidden actor (bHidden = true) must emit nothing.
+            let mut wio_hidden = vec![0u8; 26];
+            wio_hidden.extend(p.bool_tag("bHidden", true));
+            wio_hidden.extend(p.object_tag("InteractiveObjectDefinition", iodef));
+            wio_hidden.extend(p.struct_tag("Location", "Vector", &f32s(&[400.0, 20.0, 30.0])));
+            wio_hidden.extend(p.none());
+            make_exp(&mut p, wio_cls, "WillowInteractiveObject_Hidden", level, wio_hidden);
+
+            p.build()
+        };
+
+        let root = dir.0.join("run");
+        let files: [(&str, &[u8]); 4] = [
+            ("Core.upk", &core),
+            ("Engine.upk", &engine),
+            ("WillowGame.upk", &willow),
+            ("LockerStateTest_P.upk", &level_bytes),
+        ];
+        let mut defs = DefStore::from_synthetic(
+            &root,
+            &files,
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .expect("synthetic DefStore");
+        let mut space = ObjectSpace::new();
+        let map = PackageName::parse("LockerStateTest_P").unwrap();
+        let mut scene = Scene::load(&mut defs, &mut space, &SceneAssets::new(&root), &map)
+            .expect("Scene::load");
+        assert!(scene.interactive_component_states.is_empty());
+
+        let added = scene
+            .synthesize_interactive_object_definition_placements(&mut defs, &mut space)
+            .expect("synthesize");
+        assert_eq!(
+            added, 6,
+            "expected 3 active placements for Default + 3 for Opened (0 for Hidden)"
+        );
+        assert_eq!(scene.interactive_component_states.len(), 6);
+
+        let owner_meshes = |owner_leaf: &str| -> Vec<String> {
+            let mut out: Vec<String> = scene
+                .placements
+                .values()
+                .filter(|p| p.path.contains(owner_leaf))
+                .map(|p| p.mesh.rsplit('.').next().unwrap_or(&p.mesh).to_string())
+                .collect();
+            out.sort();
+            out
+        };
+        assert_eq!(
+            owner_meshes("WillowInteractiveObject_Default"),
+            vec!["MeshBody", "MeshDoorClosed", "MeshInterior"]
+        );
+        assert_eq!(
+            owner_meshes("WillowInteractiveObject_Opened"),
+            vec!["MeshBody", "MeshDoorOpen", "MeshInterior"]
+        );
+        assert!(owner_meshes("WillowInteractiveObject_Hidden").is_empty());
+
+        // Verify recorded BodyComposition metadata on Default instance.
+        let state_for = |owner_leaf: &str, comp_leaf: &str| {
+            let (&key, _) = scene
+                .placements
+                .iter()
+                .find(|(_, p)| p.path.contains(owner_leaf) && p.path.ends_with(comp_leaf))
+                .expect("synthesized placement");
+            scene
+                .interactive_component_states
+                .get(&key)
+                .expect("component state metadata")
+        };
+
+        let interior_state = state_for("WillowInteractiveObject_Default", ".Comp_Interior");
+        assert!(interior_state.always_visible);
+        assert_eq!(interior_state.body_composition_index, Some(7));
+        assert!(interior_state.switch_conditions.is_empty());
+
+        let body_state = state_for("WillowInteractiveObject_Default", ".Comp_Body");
+        assert!(!body_state.always_visible);
+        assert_eq!(body_state.body_composition_index, Some(2));
+        assert_eq!(
+            body_state.switch_conditions,
+            vec![super::BodyCompositionSwitchCondition {
+                switch_name: "Glow".to_string(),
+                body_composition_index: 1,
+                required_value: 0,
+                initial_value: 0,
+            }]
+        );
+
+        let opened_door_state = state_for("WillowInteractiveObject_Opened", ".Comp_DoorOpen");
+        assert!(!opened_door_state.always_visible);
+        assert_eq!(opened_door_state.body_composition_index, Some(6));
+        assert_eq!(
+            opened_door_state.switch_conditions,
+            vec![super::BodyCompositionSwitchCondition {
+                switch_name: "OpenState".to_string(),
+                body_composition_index: 4,
+                required_value: 1,
+                initial_value: 1,
+            }]
+        );
+    }
+
+    #[test]
+    fn synthesize_interactive_def_preserves_exact_subcomponent_transform_composition() {
+        let dir = TempDir::new("iodef-subcomp-transform");
+        let core = core_pkg();
+        let engine = engine_pkg();
+
+        let willow = {
+            let mut d = Declarations::new(&["Object"]);
+            let core_pkg = d.p.add_import("Core", "Package", 0, "Core");
+            let obj_cls = d.p.add_import("Core", "Class", core_pkg, "Object");
+            let eng_pkg = d.p.add_import("Core", "Package", 0, "Engine");
+            let actor_cls = d.p.add_import("Core", "Class", eng_pkg, "Actor");
+            let iodef = d.cls("InteractiveObjectDefinition", obj_cls);
+            d.default_object(iodef, "InteractiveObjectDefinition");
+            let wio = d.cls("WillowInteractiveObject", actor_cls);
+            d.prop("Object", wio, "InteractiveObjectDefinition", iodef);
+            d.default_object(wio, "WillowInteractiveObject");
+            d.build()
+        };
+
+        let actor_loc = [100.0_f32, 200.0, 300.0];
+        let actor_rot = super::Rotator {
+            pitch: 0,
+            yaw: 16384, // +90 deg: local +X -> world +Y, local +Y -> world -X
+            roll: 0,
+        };
+        let actor_draw_scale = 1.5_f32;
+        let actor_draw_scale3d = [1.0_f32, 1.0, 2.0];
+
+        let comp_trans = [-12.5_f32, 4.0, 40.0];
+        let comp_rot = super::Rotator {
+            pitch: -4096,
+            yaw: 8192,
+            roll: -2048,
+        };
+        let comp_scale = 0.08_f32;
+        let comp_scale3d = [1.0_f32, 1.25, 0.75];
+
+        let rot_bytes = |r: super::Rotator| {
+            let mut out = Vec::with_capacity(12);
+            out.extend_from_slice(&r.pitch.to_le_bytes());
+            out.extend_from_slice(&r.yaw.to_le_bytes());
+            out.extend_from_slice(&r.roll.to_le_bytes());
+            out
+        };
+
+        let level_bytes = {
+            let mut p = PackageBuilder::new_empty();
+            let core_imp = p.add_import("Core", "Package", 0, "Core");
+            let eng_imp = p.add_import("Core", "Package", 0, "Engine");
+            let wg_imp = p.add_import("Core", "Package", 0, "WillowGame");
+            let pkg_cls = p.add_import("Core", "Class", core_imp, "Package");
+            let world_cls = p.add_import("Core", "Class", eng_imp, "World");
+            let level_cls = p.add_import("Core", "Class", eng_imp, "Level");
+            let smc_cls = p.add_import("Core", "Class", eng_imp, "StaticMeshComponent");
+            let sm_cls = p.add_import("Core", "Class", eng_imp, "StaticMesh");
+            let mat_cls = p.add_import("Core", "Class", eng_imp, "Material");
+            let wio_cls = p.add_import("Core", "Class", wg_imp, "WillowInteractiveObject");
+            let iodef_cls = p.add_import("Core", "Class", wg_imp, "InteractiveObjectDefinition");
+
+            let make_exp = |p: &mut PackageBuilder, cls: i32, name: &str, outer: i32, data: Vec<u8>| {
+                let mut e = Export::new(cls, name, data);
+                e.outer = outer;
+                p.add_export_with(e)
+            };
+            let empty_obj = |p: &mut PackageBuilder| {
+                let mut b = vec![0u8; 4];
+                b.extend(p.none());
+                b
+            };
+
+            let world_data = empty_obj(&mut p);
+            let world = make_exp(&mut p, world_cls, "TheWorld", 0, world_data);
+            let level_data = empty_obj(&mut p);
+            let level = make_exp(&mut p, level_cls, "PersistentLevel", world, level_data);
+
+            let group_data = empty_obj(&mut p);
+            let group = make_exp(&mut p, pkg_cls, "SynthTransformGroup", 0, group_data);
+            let mat_data = empty_obj(&mut p);
+            let mat = make_exp(&mut p, mat_cls, "SynthMat", group, mat_data);
+            let mesh_data = synthetic_mesh_payload(&mut p, mat, 10.0, 0);
+            let mesh = make_exp(&mut p, sm_cls, "MeshScaledProp", group, mesh_data);
+
+            let iodef_data = empty_obj(&mut p);
+            let iodef = make_exp(&mut p, iodef_cls, "SynthTransformDef", group, iodef_data);
+
+            let mut comp_data = vec![0u8; 8];
+            comp_data.extend(p.object_tag("StaticMesh", mesh));
+            comp_data.extend(p.struct_tag("Translation", "Vector", &f32s(&comp_trans)));
+            comp_data.extend(p.struct_tag("Rotation", "Rotator", &rot_bytes(comp_rot)));
+            comp_data.extend(p.float_tag("Scale", comp_scale));
+            comp_data.extend(p.struct_tag("Scale3D", "Vector", &f32s(&comp_scale3d)));
+            comp_data.extend(p.none());
+            make_exp(&mut p, smc_cls, "Comp_ScaledProp", iodef, comp_data);
+
+            let mut wio_data = vec![0u8; 26];
+            wio_data.extend(p.object_tag("InteractiveObjectDefinition", iodef));
+            wio_data.extend(p.struct_tag("Location", "Vector", &f32s(&actor_loc)));
+            wio_data.extend(p.struct_tag("Rotation", "Rotator", &rot_bytes(actor_rot)));
+            wio_data.extend(p.float_tag("DrawScale", actor_draw_scale));
+            wio_data.extend(p.struct_tag("DrawScale3D", "Vector", &f32s(&actor_draw_scale3d)));
+            wio_data.extend(p.none());
+            make_exp(&mut p, wio_cls, "WillowInteractiveObject_0", level, wio_data);
+
+            p.build()
+        };
+
+        let root = dir.0.join("run");
+        let files: [(&str, &[u8]); 4] = [
+            ("Core.upk", &core),
+            ("Engine.upk", &engine),
+            ("WillowGame.upk", &willow),
+            ("TransformTest_P.upk", &level_bytes),
+        ];
+        let mut defs = DefStore::from_synthetic(
+            &root,
+            &files,
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .expect("synthetic DefStore");
+        let mut space = ObjectSpace::new();
+        let map = PackageName::parse("TransformTest_P").unwrap();
+        let mut scene = Scene::load(&mut defs, &mut space, &SceneAssets::new(&root), &map)
+            .expect("Scene::load");
+        let added = scene
+            .synthesize_interactive_object_definition_placements(&mut defs, &mut space)
+            .expect("synthesize");
+        assert_eq!(added, 1);
+
+        let placement = scene.placements.values().next().expect("placement");
+        let super::Pose::Attached { actor, component } = placement.pose else {
+            panic!("expected Pose::Attached");
+        };
+        assert_eq!(actor.location, actor_loc);
+        assert_eq!(actor.rotation, actor_rot);
+        assert_eq!(actor.draw_scale, actor_draw_scale);
+        assert_eq!(actor.draw_scale3d, actor_draw_scale3d);
+        assert_eq!(component.translation, comp_trans);
+        assert_eq!(component.rotation, comp_rot);
+        assert_eq!(component.scale, comp_scale);
+        assert_eq!(component.scale3d, comp_scale3d);
+
+        // Verify exact composed world transform via `crate::placement::component_to_world`.
+        let c_pl = crate::placement::Placement::new(
+            component.translation,
+            component.rotation,
+            component.scale,
+            component.scale3d,
+        );
+        let a_pl = crate::placement::Placement::new(
+            actor.location,
+            actor.rotation,
+            actor.draw_scale,
+            actor.draw_scale3d,
+        );
+        let world = crate::placement::component_to_world(&c_pl, &a_pl).expect("valid world affine");
+        // Yaw +90 deg maps local (+X, +Y, +Z) -> world (+Y, -X, +Z), scaled by (1.5, 1.5, 3.0):
+        // world_origin = (100 - 4*1.5, 200 + (-12.5)*1.5, 300 + 40*3.0) = (94.0, 181.25, 420.0).
+        let expected_origin = [94.0_f64, 181.25, 420.0];
+        for axis in 0..3 {
+            assert!(
+                (world.translation[axis] - expected_origin[axis]).abs() < 1e-4,
+                "axis {axis}: got {}, expected {}",
+                world.translation[axis],
+                expected_origin[axis]
+            );
+        }
+        let cs = f64::from(comp_scale);
+        let ds = f64::from(actor_draw_scale);
+        let expected_det = (cs * cs * cs)
+            * f64::from(comp_scale3d[0])
+            * f64::from(comp_scale3d[1])
+            * f64::from(comp_scale3d[2])
+            * (ds * ds * ds)
+            * f64::from(actor_draw_scale3d[0])
+            * f64::from(actor_draw_scale3d[1])
+            * f64::from(actor_draw_scale3d[2]);
+        assert!(
+            (world.determinant() - expected_det).abs() < 1e-6,
+            "det={} expected={}",
+            world.determinant(),
+            expected_det
+        );
+    }
+
+    #[test]
     #[ignore = "requires local Borderlands 2 installation"]
     fn real_install_glacial_synthesizes_cabinet_button_bank_and_stash() {
         let root = std::env::var_os("OPENWILLOW_BL2")
@@ -3769,4 +4387,226 @@ fn io_prop_rotator(entries: &[ow_package::props::PropEntry], name: &str) -> Opti
             None
         }
     })
+}
+
+fn io_prop_struct<'a>(
+    entries: &'a [ow_package::props::PropEntry],
+    name: &str,
+) -> Option<&'a [ow_package::props::PropEntry]> {
+    entries.iter().find_map(|e| {
+        if e.name.eq_ignore_ascii_case(name)
+            && let PropValue::Struct { fields, .. } = &e.value
+        {
+            Some(fields.as_slice())
+        } else {
+            None
+        }
+    })
+}
+
+fn io_prop_array<'a>(
+    entries: &'a [ow_package::props::PropEntry],
+    name: &str,
+) -> Option<&'a [PropValue]> {
+    entries.iter().find_map(|e| {
+        if e.name.eq_ignore_ascii_case(name)
+            && let PropValue::Array(items) = &e.value
+        {
+            Some(items.as_slice())
+        } else {
+            None
+        }
+    })
+}
+
+fn io_prop_name<'a>(entries: &'a [ow_package::props::PropEntry], name: &str) -> Option<&'a str> {
+    entries.iter().find_map(|e| {
+        if e.name.eq_ignore_ascii_case(name)
+            && let PropValue::Name(v) = &e.value
+        {
+            Some(v.as_str())
+        } else {
+            None
+        }
+    })
+}
+
+fn io_prop_byte_or_int(entries: &[ow_package::props::PropEntry], name: &str) -> Option<i32> {
+    entries.iter().find_map(|e| {
+        if e.name.eq_ignore_ascii_case(name) {
+            match e.value {
+                PropValue::Byte(v) => Some(i32::from(v)),
+                PropValue::Int(v) => Some(v),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    })
+}
+
+fn io_prop_is_idt_switch(entries: &[ow_package::props::PropEntry]) -> bool {
+    entries.iter().any(|e| {
+        e.name.eq_ignore_ascii_case("Type")
+            && match &e.value {
+                PropValue::Enum(v) => v.eq_ignore_ascii_case("IDT_Switch"),
+                // Raw enum index fallback (9 == IDT_Switch in EInstanceDataType).
+                PropValue::Byte(9) => true,
+                _ => false,
+            }
+    })
+}
+
+#[derive(Debug, Clone)]
+struct BodyCompositionAttachment {
+    name: String,
+    is_switch: bool,
+    default_int: i32,
+    body_composition_index: i32,
+    component_ref: i32,
+    parent_index: i32,
+    switch_identifier: i32,
+}
+
+#[derive(Debug, Clone)]
+struct EvaluatedCompState {
+    is_active: bool,
+    body_composition_index: i32,
+    switch_conditions: Vec<BodyCompositionSwitchCondition>,
+}
+
+fn parse_body_composition(
+    entries: &[ow_package::props::PropEntry],
+) -> Vec<BodyCompositionAttachment> {
+    let Some(bc_fields) = io_prop_struct(entries, "BodyComposition") else {
+        return Vec::new();
+    };
+    let Some(items) = io_prop_array(bc_fields, "Attachments") else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let PropValue::Struct { fields, .. } = item else {
+            continue;
+        };
+        let data_fields = io_prop_struct(fields, "Data").unwrap_or(&[]);
+        let name = io_prop_name(data_fields, "Name")
+            .unwrap_or("None")
+            .to_string();
+        let is_switch = io_prop_is_idt_switch(data_fields);
+        let default_int = io_prop_int(data_fields, "Int").unwrap_or(0);
+        let default_bc_idx = i32::try_from(idx + 1).unwrap_or(i32::MAX);
+        let body_composition_index =
+            io_prop_int(data_fields, "BodyCompositionIndex").unwrap_or(default_bc_idx);
+        let component_ref = io_prop_struct(data_fields, "ComponentData")
+            .and_then(|cd| io_prop_object(cd, "Component"))
+            .unwrap_or(0);
+        let parent_index = io_prop_int(fields, "AttachmentBaseInstanceDataIndex").unwrap_or(-1);
+        let switch_identifier = io_prop_byte_or_int(fields, "SwitchIdentifier").unwrap_or(0);
+        out.push(BodyCompositionAttachment {
+            name,
+            is_switch,
+            default_int,
+            body_composition_index,
+            component_ref,
+            parent_index,
+            switch_identifier,
+        });
+    }
+    out
+}
+
+fn parse_instance_state_switches(entries: &[ow_package::props::PropEntry]) -> Vec<(i32, i32)> {
+    let Some(state_fields) = io_prop_struct(entries, "InstanceState") else {
+        return Vec::new();
+    };
+    let Some(items) = io_prop_array(state_fields, "Data") else {
+        return Vec::new();
+    };
+    let mut switches: DetMap<i32, i32> = DetMap::new();
+    for item in items {
+        let PropValue::Struct { fields, .. } = item else {
+            continue;
+        };
+        if !io_prop_is_idt_switch(fields) {
+            continue;
+        }
+        let Some(bc_idx) = io_prop_int(fields, "BodyCompositionIndex") else {
+            continue;
+        };
+        if bc_idx <= 0 {
+            continue;
+        }
+        let val = io_prop_int(fields, "Int").unwrap_or(0);
+        switches.insert(bc_idx, val);
+    }
+    switches.into_iter().collect()
+}
+
+fn evaluate_body_composition(
+    table: &[BodyCompositionAttachment],
+    comp_exp: i32,
+    instance_switches: &[(i32, i32)],
+) -> Option<EvaluatedCompState> {
+    const MAX_BC_DEPTH: usize = 32;
+    let mut first_inactive: Option<EvaluatedCompState> = None;
+    for (start_idx, att) in table.iter().enumerate() {
+        if att.component_ref != comp_exp {
+            continue;
+        }
+        let mut is_active = true;
+        let mut conditions = Vec::new();
+        let mut visited = DetSet::new();
+        let mut cur = start_idx;
+        let mut depth = 0usize;
+        loop {
+            if !visited.insert(cur) || depth >= MAX_BC_DEPTH {
+                is_active = false;
+                break;
+            }
+            depth += 1;
+            let parent = table[cur].parent_index;
+            if parent < 0 {
+                break;
+            }
+            let Ok(parent_idx) = usize::try_from(parent) else {
+                is_active = false;
+                break;
+            };
+            let Some(parent_att) = table.get(parent_idx) else {
+                is_active = false;
+                break;
+            };
+            if parent_att.is_switch {
+                let initial_value = instance_switches
+                    .iter()
+                    .find_map(|&(bc, v)| (bc == parent_att.body_composition_index).then_some(v))
+                    .unwrap_or(parent_att.default_int);
+                let required_value = table[cur].switch_identifier;
+                if required_value != initial_value {
+                    is_active = false;
+                }
+                conditions.push(BodyCompositionSwitchCondition {
+                    switch_name: parent_att.name.clone(),
+                    body_composition_index: parent_att.body_composition_index,
+                    required_value,
+                    initial_value,
+                });
+            }
+            cur = parent_idx;
+        }
+        conditions.reverse();
+        let evaluated = EvaluatedCompState {
+            is_active,
+            body_composition_index: att.body_composition_index,
+            switch_conditions: conditions,
+        };
+        if evaluated.is_active {
+            return Some(evaluated);
+        }
+        if first_inactive.is_none() {
+            first_inactive = Some(evaluated);
+        }
+    }
+    first_inactive
 }
