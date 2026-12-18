@@ -944,10 +944,11 @@ fn fs_resolve(in: VsOut) -> @location(0) vec4<f32> {
     let fog_ink_density = max(pp.grade_params.w, 0.0);
     if (fog_ink_density > 1e-6 && d_c > 1e-6) {
         let z_ink = min(pp.size_near_ink.z / d_c, 12000.0);
-        // Dissolve comic ink outlines into dense height/exponential fog so distant fogged wreckage
-        // and terrain silhouettes stay soft misty shapes matching real BL2 (zero effect when
-        // fog_ink_density == 0; UNVERIFIED host visual approximation).
-        let fog_ink_atten = exp(-min(fog_ink_density * z_ink * 2.4, 20.0));
+        // Dissolve comic ink outlines into dense height/exponential fog past foreground 250 uu
+        // so close actors (<400 uu) stay crisp while distant fogged cliffs & wreckage (>1500 uu)
+        // dissolve cleanly into arctic mist (zero effect when fog_ink_density == 0; UNVERIFIED).
+        let z_fog_ink = max(z_ink - 250.0, 0.0);
+        let fog_ink_atten = exp(-min(fog_ink_density * z_fog_ink * 5.5, 20.0));
         ink_alpha = ink_alpha * fog_ink_atten;
     }
     if (dof_blur > 1e-4) {

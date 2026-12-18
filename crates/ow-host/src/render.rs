@@ -96,7 +96,7 @@ use crate::lighting::{
 };
 use crate::material::{
     Blend, BspMaterialPaths, DEFAULT_DIELECTRIC_SPECULAR_COLOR, DEFAULT_SPECULAR_POWER,
-    MAX_SPECULAR_POWER, MIN_SPECULAR_POWER, SKY_HORIZON_ROW,
+    MAX_SPECULAR_POWER, MIN_SPECULAR_POWER, SKY_HORIZON_ROW, SKY_TIME_AXIS,
 };
 pub use crate::postprocess::{DEFAULT_WORLD_INK_STRENGTH, SCENE_HDR_FORMAT};
 use crate::postprocess::PostProcessPass;
@@ -219,7 +219,7 @@ struct Globals {
     fog2_color_max: vec4<f32>,
     // x = fog2_start (uu), y = fog2_density (1/uu), z = fog2_height (world Z uu), w = fog2_height_falloff (1/uu)
     fog2_params: vec4<f32>,
-    // x = fog2_is_slab (0/1), y = fog2_extinction_distance (uu), z/w = unused
+    // x = fog2_is_slab (0/1), y = fog2_extinction_distance (uu), z = override sky strip column (0..1), w = override active (0/1)
     fog2_extra: vec4<f32>,
     // xyz = dynamic Day/Night chromaticity tint for baked static lightmaps ([1,1,1] on static maps),
     // w = cool twilight sky atmospheric deepen weight (0.0 disables; UNVERIFIED)
@@ -248,7 +248,7 @@ struct Material {
     color: vec4<f32>,
     // x clip, y unlit, z masked, w alpha mode (0 opaque, 1 translucent, 2 additive, 3 modulate)
     params: vec4<f32>,
-    // x strip column, y sky brightness, z cloud brightness, w calibrated cloud cap opacity
+    // x strip column, y sky brightness, z cloud brightness, w calibrated cloud cap opacity (sky) or fog bypass >= 0.5 (non-sky)
     sky: vec4<f32>,
     // x sky, y the strip row the clouds take their colour from, z normal map strength (0 disables), w rim_strength
     flags: vec4<f32>,
@@ -570,8 +570,9 @@ fn eval_fog_inscatter_color(
 fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     // Every texture sample and screen-space derivative first, in uniform control flow.
     let texel = textureSample(colour, colour_sampler, in.uv);
-    let strip_sky = textureSample(colour, strip_sampler, vec2<f32>(material.sky.x, in.uv.y));
-    let strip_cloud = textureSample(colour, strip_sampler, vec2<f32>(material.sky.x, material.flags.y));
+    let sky_col = select(material.sky.x, globals.fog2_extra.z, globals.fog2_extra.w > 0.5);
+    let strip_sky = textureSample(colour, strip_sampler, vec2<f32>(sky_col, in.uv.y));
+    let strip_cloud = textureSample(colour, strip_sampler, vec2<f32>(sky_col, material.flags.y));
     let cloud = textureSample(data, colour_sampler, in.uv).r;
     let normal_texel = textureSample(normal_map, colour_sampler, in.uv).xyz;
     let emissive_texel = textureSample(emissive_map, colour_sampler, in.uv).rgb;
@@ -687,10 +688,18 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         let fresnel_factor = mix(fresnel_schlick, 0.25 + 0.75 * fresnel_schlick, material.emissive.w);
 
         var indirect = mix(globals.sky_lower.rgb, globals.sky_upper.rgb, shaded_n.z * 0.5 + 0.5);
-        if (in.l2.w > 1.5) {
-            indirect = (coefficient_0 * in.l2.xyz + coefficient_1 * in.l3.xyz) * globals.lightmap_tint.rgb;
-        } else if (in.l2.w > 0.5) {
-            indirect = (in.s0 * in.l2.xyz + in.s1 * in.l3.xyz) * globals.lightmap_tint.rgb;
+        if (in.l2.w > 0.5) {
+            var raw_lm = vec3<f32>(0.0);
+            if (in.l2.w > 1.5) {
+                raw_lm = coefficient_0 * in.l2.xyz + coefficient_1 * in.l3.xyz;
+            } else {
+                raw_lm = in.s0 * in.l2.xyz + in.s1 * in.l3.xyz;
+            }
+            // Preserve warm indoor baked lightmaps (e.g. Claptrap's Place furnace/lamps) under cool
+            // twilight Day/Night tinting (identity when globals.lightmap_tint.rgb == [1,1,1]; UNVERIFIED).
+            let lm_warmth = clamp((raw_lm.r - raw_lm.b) * 2.5, 0.0, 1.0);
+            let eff_tint = mix(globals.lightmap_tint.rgb, vec3<f32>(1.0), lm_warmth * 0.85);
+            indirect = raw_lm * eff_tint;
         }
         var visible = 1.0;
         if (in.l3.w > 1.5) {
@@ -824,10 +833,11 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     var rgb = base_rgb * light + spec_out + rim_out + emissive_out;
 
     // Clean-room multi-layer UE3 Height Fog (slab + exponential) + directional sun inscattering
-    // (matching terrain_draw.rs and bsp_draw.rs; UNVERIFIED).
+    // (matching terrain_draw.rs and bsp_draw.rs; bypassed when material.sky.w >= 0.5 for allow_fog == false; UNVERIFIED).
     let fog_max = clamp(globals.sky_upper.w, 0.0, 1.0);
     let fog2_max = clamp(globals.fog2_color_max.w, 0.0, 1.0);
-    if (fog_max > 0.0 || fog2_max > 0.0) {
+    let allow_fog = material.sky.w < 0.5;
+    if (allow_fog && (fog_max > 0.0 || fog2_max > 0.0)) {
         let to_frag = in.world_pos - globals.camera_pos.xyz;
         let dist = length(to_frag);
         var ray_dir = vec3<f32>(1.0, 0.0, 0.0);
@@ -948,12 +958,12 @@ fn compute_daynight_lightmap_tint(sun_light: [f32; 3], sky_upper: [f32; 3]) -> (
     let chroma = combined.map(|c| (c / peak).clamp(0.0, 1.0));
     let cool_excess = (chroma[2] - chroma[0]).clamp(0.0, 1.0);
     // Preserve full dynamic range on the dominant channel while pulling neutral baked indirect
-    // lightmaps toward the live twilight chromaticity (eliminating stark white static-mesh patches
-    // on blue snow terrain) and slightly matching daytime-baked indirect energy down to twilight.
+    // lightmaps toward the live twilight chromaticity, keeping R >= 0.22 and G >= 0.38 so shadowed
+    // architecture and indoor cabinets stay cool slate-blue instead of crushed violet-indigo (UNVERIFIED).
     let energy_scale = 1.0 - 0.14 * cool_excess;
     let tint = [
-        ((0.05 + 0.95 * chroma[0]) * energy_scale).clamp(0.05, 1.0),
-        ((0.05 + 0.95 * chroma[1]) * energy_scale * (1.0 - 0.08 * cool_excess)).clamp(0.05, 1.0),
+        ((0.22 + 0.78 * chroma[0]) * energy_scale).clamp(0.22, 1.0),
+        ((0.38 + 0.62 * chroma[1]) * energy_scale * (1.0 - 0.08 * cool_excess)).clamp(0.38, 1.0),
         ((0.05 + 0.95 * chroma[2]) * energy_scale).clamp(0.05, 1.0),
     ];
     let sky_twilight = (cool_excess * 0.88).clamp(0.0, 1.0);
@@ -969,8 +979,29 @@ fn smoothstep_f32(edge0: f32, edge1: f32, x: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-/// The per-frame uniforms for `view_proj`, `eye`, and `lighting` (including distance fog and optional rim colour).
+/// Normalizes a sky `Time_of_Day` value into the `[0.0, 1.0]` strip column coordinate (`t mod 256 / 256`).
+fn normalize_sky_time_column(time_of_day: f32) -> Option<f32> {
+    if !time_of_day.is_finite() {
+        return None;
+    }
+    let wrapped = time_of_day.rem_euclid(SKY_TIME_AXIS);
+    let col = (wrapped / SKY_TIME_AXIS).clamp(0.0, 1.0);
+    col.is_finite().then_some(col)
+}
+
+/// The per-frame uniforms for `view_proj`, `eye`, and `lighting` (including distance fog, optional rim colour,
+/// and optional dynamic sky `Time_of_Day` override).
+#[cfg(test)]
 fn globals_bytes(view_proj: &Mat4, eye: [f32; 3], lighting: &Lighting) -> Vec<u8> {
+    globals_bytes_with_sky_time(view_proj, eye, lighting, lighting.sky_time_of_day())
+}
+
+fn globals_bytes_with_sky_time(
+    view_proj: &Mat4,
+    eye: [f32; 3],
+    lighting: &Lighting,
+    sky_time_of_day: Option<f32>,
+) -> Vec<u8> {
     let fog = lighting.fog.sanitized();
     let eye = if eye.iter().all(|c| c.is_finite()) {
         eye
@@ -981,13 +1012,22 @@ fn globals_bytes(view_proj: &Mat4, eye: [f32; 3], lighting: &Lighting) -> Vec<u8
         Some(c) => [c[0], c[1], c[2], DEFAULT_RIM_COLOR_BLEND],
         None => [0.0; 4],
     };
+    let (sky_col, sky_override) = match sky_time_of_day.and_then(normalize_sky_time_column) {
+        Some(col) => (col, 1.0),
+        None => (0.0, 0.0),
+    };
     let (fog2_color_max, fog2_params, fog2_extra) = match fog.secondary {
         Some(l2) => (
             [l2.color[0], l2.color[1], l2.color[2], l2.max_opacity],
             [l2.start, l2.density, l2.height, l2.height_falloff],
-            [if l2.is_slab { 1.0 } else { 0.0 }, l2.extinction_distance, 0.0, 0.0],
+            [
+                if l2.is_slab { 1.0 } else { 0.0 },
+                l2.extinction_distance,
+                sky_col,
+                sky_override,
+            ],
         ),
-        None => ([0.0; 4], [0.0; 4], [0.0; 4]),
+        None => ([0.0; 4], [0.0; 4], [0.0, 0.0, sky_col, sky_override]),
     };
     let lightmap_tint_row = match fog.lightmap_tint {
         Some(t) if t.iter().all(|c| c.is_finite() && *c >= 0.0) => [
@@ -1324,6 +1364,9 @@ pub struct FogParams {
     /// Optional twilight sky dome chromaticity harmonization weight in `0.0..=1.0` (`0.0` on static
     /// maps like `Sanctuary_P`; **UNVERIFIED**).
     pub(crate) sky_twilight_weight: f32,
+    /// Optional dynamic sky `Time_of_Day` override (`0.0..SKY_TIME_AXIS`) driving the sky strip column
+    /// (`material.sky.x` / `globals.fog2_extra.z`; `None` keeps the cooked sky scalar; **UNVERIFIED**).
+    pub(crate) sky_time_of_day: Option<f32>,
 }
 
 /// Evaluates one height-fog layer's opacity factor on CPU (mirroring WGSL `eval_height_fog_factor`).
@@ -1635,6 +1678,7 @@ impl FogParams {
             rim_color: None,
             lightmap_tint: None,
             sky_twilight_weight: 0.0,
+            sky_time_of_day: None,
         }
     }
 
@@ -1655,6 +1699,7 @@ impl FogParams {
             rim_color: None,
             lightmap_tint: None,
             sky_twilight_weight: 0.0,
+            sky_time_of_day: None,
         }
     }
 
@@ -1685,6 +1730,7 @@ impl FogParams {
             rim_color: None,
             lightmap_tint: None,
             sky_twilight_weight: 0.0,
+            sky_time_of_day: None,
         }
     }
 
@@ -1756,6 +1802,7 @@ impl FogParams {
                 rim_color: None,
                 lightmap_tint: None,
                 sky_twilight_weight: 0.0,
+                sky_time_of_day: None,
             };
         }
         let color = match sampled_sky {
@@ -1847,6 +1894,7 @@ impl FogParams {
         } else {
             0.0
         };
+        let sky_time_of_day = self.sky_time_of_day.filter(|t| t.is_finite());
         Self {
             color,
             start,
@@ -1862,6 +1910,7 @@ impl FogParams {
             rim_color,
             lightmap_tint,
             sky_twilight_weight,
+            sky_time_of_day,
         }
     }
 
@@ -1975,7 +2024,22 @@ impl Lighting {
             fog.lightmap_tint = self.fog.lightmap_tint;
             fog.sky_twilight_weight = self.fog.sky_twilight_weight;
         }
+        if fog.sky_time_of_day.is_none() {
+            fog.sky_time_of_day = self.fog.sky_time_of_day;
+        }
         self.fog = fog;
+        self
+    }
+
+    /// Returns the optional dynamic sky `Time_of_Day` override carried by this lighting preset (**UNVERIFIED**).
+    pub fn sky_time_of_day(&self) -> Option<f32> {
+        self.fog.sky_time_of_day.filter(|t| t.is_finite())
+    }
+
+    /// Returns a copy of this lighting preset with an explicit sky `Time_of_Day` override
+    /// driving the sky dome strip column (`material.sky.x` / `globals.fog2_extra.z`; **UNVERIFIED**).
+    pub fn with_sky_time_of_day(mut self, time_of_day: Option<f32>) -> Lighting {
+        self.fog.sky_time_of_day = time_of_day.filter(|t| t.is_finite());
         self
     }
 
@@ -2320,6 +2384,19 @@ fn material_bytes(
     emissive_color: [f32; 3],
     has_specular_map: bool,
 ) -> Vec<u8> {
+    material_bytes_with_sky_time_of_day(slot, pass, normal_strength, emissive_color, has_specular_map, None)
+}
+
+/// A slot's uniform (the shader's `Material`), optionally overriding the sky strip column `material.sky.x`
+/// when `sky_time_of_day` is `Some(t)`.
+fn material_bytes_with_sky_time_of_day(
+    slot: Option<&MaterialSlot>,
+    pass: Pass,
+    normal_strength: f32,
+    emissive_color: [f32; 3],
+    has_specular_map: bool,
+    sky_time_of_day: Option<f32>,
+) -> Vec<u8> {
     let mut v = [0f32; (MATERIAL_BYTES / 4) as usize];
     // Constant colour for untextured constant slots; otherwise diffuse_tint multiplier (avoiding double-tinting).
     let color = slot
@@ -2332,18 +2409,24 @@ fn material_bytes(
     v[..3].copy_from_slice(&color);
     v[3] = 1.0;
     let is_unlit = slot.is_some_and(|s| s.unlit || s.sky.is_some()) || pass == Pass::Sky;
+    let allow_fog = slot.is_none_or(|s| !(s.specular_power.is_finite() && s.specular_power < 0.0));
     if let Some(s) = slot {
         v[4] = s.clip;
         v[5] = f32::from(u8::from(s.unlit || s.sky.is_some()));
         v[6] = f32::from(u8::from(s.blend == Blend::Masked));
         v[7] = pass.alpha_mode();
         if let Some(sky) = &s.sky {
-            v[8] = sky.column();
+            v[8] = sky_time_of_day
+                .and_then(normalize_sky_time_column)
+                .unwrap_or_else(|| sky.column());
             v[9] = sky.sky_brightness;
             v[10] = sky.cloud_brightness;
             v[11] = sky.effective_cloud_cap_opacity();
             v[12] = 1.0;
             v[13] = SKY_HORIZON_ROW;
+        } else if !allow_fog {
+            // Non-sky materials never read `material.sky.w` for cloud opacity; pack `1.0` to bypass height fog (UNVERIFIED).
+            v[11] = 1.0;
         }
         v[14] = if pass == Pass::Sky || !normal_strength.is_finite() {
             0.0
@@ -2369,8 +2452,9 @@ fn material_bytes(
     };
     let spec_power = slot
         .map(|s| {
-            if s.specular_power.is_finite() && s.specular_power > 0.0 {
-                s.specular_power.clamp(MIN_SPECULAR_POWER, MAX_SPECULAR_POWER)
+            let mag = s.specular_power.abs();
+            if mag.is_finite() && mag > 0.0 {
+                mag.clamp(MIN_SPECULAR_POWER, MAX_SPECULAR_POWER)
             } else {
                 DEFAULT_SPECULAR_POWER
             }
@@ -2789,6 +2873,7 @@ pub struct SceneRenderer {
     blended_scratch: Vec<(usize, u32, [f32; 3])>,
     globals_group: wgpu::BindGroup,
     lighting: Lighting,
+    sky_time_of_day: Option<f32>,
     material_groups: Vec<wgpu::BindGroup>,
     default_group: wgpu::BindGroup,
     lighting_groups: Vec<wgpu::BindGroup>,
@@ -3351,7 +3436,14 @@ impl SceneRenderer {
             let pass = Pass::of(Some(slot));
             if let Some(sky) = &slot.sky {
                 // The strip is colour (sRGB), the clouds are data (linear), as the sky record samples them.
-                let params = material_bytes(Some(slot), pass, 0.0, [0.0; 3], false);
+                let params = material_bytes_with_sky_time_of_day(
+                    Some(slot),
+                    pass,
+                    0.0,
+                    [0.0; 3],
+                    false,
+                    lighting.sky_time_of_day(),
+                );
                 let strip = fetch_with_mode(&sky.strip, true, false, &mut upload);
                 let clouds = fetch_with_mode(&sky.clouds, false, false, &mut upload);
                 sky_complete.push(strip.is_some() && clouds.is_some());
@@ -3856,6 +3948,7 @@ impl SceneRenderer {
             blended_scratch: Vec::new(),
             globals_group,
             lighting,
+            sky_time_of_day: None,
             material_groups,
             default_group,
             lighting_groups,
@@ -3909,6 +4002,18 @@ impl SceneRenderer {
     /// lane PERF-WIRE, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** live progression).
     pub fn set_lighting(&mut self, lighting: Lighting) {
         self.lighting = lighting;
+    }
+
+    /// Sets an optional live sky `Time_of_Day` override (`0.0..SKY_TIME_AXIS`, zero GPU allocation)
+    /// that drives the sky dome strip column (`material.sky.x` / `globals.fog2_extra.z`) on subsequent
+    /// frames (`None` restores the cooked `SkyInputs::time_of_day`; **UNVERIFIED**).
+    pub fn set_sky_time_of_day(&mut self, time_of_day: Option<f32>) {
+        self.sky_time_of_day = time_of_day.filter(|t| t.is_finite());
+    }
+
+    /// Returns the active live sky `Time_of_Day` override, if any.
+    pub fn sky_time_of_day(&self) -> Option<f32> {
+        self.sky_time_of_day.or_else(|| self.lighting.sky_time_of_day())
     }
 
     /// Enables or disables HDR post-processing (bloom, reverse-Z SSAO, filmic tone mapping, grading).
@@ -4414,7 +4519,47 @@ impl SceneRenderer {
         backdrop: crate::postprocess::InventoryBackdropParams,
         world: &mut dyn FnMut(&mut wgpu::RenderPass<'_>),
     ) {
-        queue.write_buffer(&self.globals, 0, &globals_bytes(view_proj, eye, &self.lighting));
+        self.encode_with_backdrop_and_viewmodel(
+            device,
+            queue,
+            encoder,
+            target,
+            size,
+            view_proj,
+            eye,
+            backdrop,
+            world,
+            |_, _| {},
+        );
+    }
+
+    /// [`SceneRenderer::encode_with_backdrop`] with an additional `viewmodel_pass` callback invoked on
+    /// the HDR scene colour attachment (`SCENE_HDR_FORMAT`) after world + blended passes finish and
+    /// BEFORE [`PostProcessPass::encode_resolve_with_backdrop`], so first-person weapons participate
+    /// in HDR bloom, ACES filmic tone mapping, and BL2 colour grading while using their own depth pass
+    /// (**UNVERIFIED**).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_with_backdrop_and_viewmodel<F>(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        size: (u32, u32),
+        view_proj: &Mat4,
+        eye: [f32; 3],
+        backdrop: crate::postprocess::InventoryBackdropParams,
+        world: &mut dyn FnMut(&mut wgpu::RenderPass<'_>),
+        viewmodel_pass: F,
+    ) where
+        F: FnOnce(&mut wgpu::CommandEncoder, &wgpu::TextureView),
+    {
+        let sky_tod = self.sky_time_of_day();
+        queue.write_buffer(
+            &self.globals,
+            0,
+            &globals_bytes_with_sky_time(view_proj, eye, &self.lighting, sky_tod),
+        );
         if let Some(terrain) = &self.terrain
             && terrain.mesh_count() > 0
         {
@@ -4762,6 +4907,8 @@ impl SceneRenderer {
         } else {
             0.0
         };
+        // Allow caller-supplied HDR viewmodel rendering onto the HDR scene attachment before resolve.
+        viewmodel_pass(encoder, &scene_color_view);
         self.postprocess.set_ink_fog_density(fog_ink_density);
         self.postprocess.encode_resolve_with_backdrop(
             device,
@@ -6219,5 +6366,65 @@ mod perf_gpu_tests {
         assert!(tu.fog_is_slab && tu.fog_secondary.is_some());
         let bu = lighting.to_bsp_uniform();
         assert!(bu.fog.is_slab && bu.fog.secondary.is_some());
+    }
+
+    #[test]
+    fn daynight_lightmap_tint_floors_warm_shader_fog_bypass_and_sky_time_of_day() {
+        let read_f32 = |bytes: &[u8], idx: usize| {
+            f32::from_le_bytes(bytes[idx * 4..idx * 4 + 4].try_into().unwrap())
+        };
+
+        // 1. compute_daynight_lightmap_tint keeps R >= 0.22 and G >= 0.38 in deep arctic twilight,
+        //    while neutral daytime light stays [1.0, 1.0, 1.0].
+        let (neutral_tint, neutral_tw) = compute_daynight_lightmap_tint([1.0, 1.0, 1.0], [0.5, 0.5, 0.5]);
+        assert!((neutral_tint[0] - 1.0).abs() < 1e-6 && (neutral_tint[1] - 1.0).abs() < 1e-6 && (neutral_tint[2] - 1.0).abs() < 1e-6);
+        assert_eq!(neutral_tw, 0.0);
+
+        let (tw_tint, tw) = compute_daynight_lightmap_tint([0.05, 0.25, 2.0], [0.01, 0.08, 0.7]);
+        assert!(tw_tint[0] >= 0.22 - 1e-6, "R floor must stay >= 0.22: {tw_tint:?}");
+        assert!(tw_tint[1] >= 0.38 - 1e-6, "G floor must stay >= 0.38: {tw_tint:?}");
+        assert!(tw > 0.7, "expected strong twilight weight: {tw}");
+
+        // 2. Negative packed specular_power signals allow_fog == false -> material.sky.w == 1.0
+        //    while keeping specular_power magnitude positive and alpha/blend untouched.
+        let mut aurora = constant_slot("Aurora", [0.2, 0.5, 0.6], Blend::Additive);
+        aurora.specular_power = -DEFAULT_SPECULAR_POWER;
+        let ab = material_bytes(Some(&aurora), Pass::Additive, 0.0, [0.0; 3], false);
+        assert_eq!(read_f32(&ab, 7), 2.0, "additive alpha mode must stay 2.0");
+        assert_eq!(read_f32(&ab, 11), 1.0, "allow_fog == false must pack 1.0 into material.sky.w");
+        assert_eq!(read_f32(&ab, 23), DEFAULT_SPECULAR_POWER, "specular_power magnitude must unpack positive");
+
+        let normal_add = constant_slot("NormalAdd", [0.2, 0.5, 0.6], Blend::Additive);
+        let nb = material_bytes(Some(&normal_add), Pass::Additive, 0.0, [0.0; 3], false);
+        assert_eq!(read_f32(&nb, 11), 0.0, "allow_fog == true must pack 0.0 into material.sky.w");
+
+        // 3. sky_time_of_day drives material.sky.x when Some(t) and falls back to SkyInputs::column() when None.
+        let mut sky_slot = constant_slot("Sky", [1.0, 1.0, 1.0], Blend::Opaque);
+        sky_slot.sky = Some(SkyInputs {
+            strip: "Tex.Strip".into(),
+            clouds: "Tex.Clouds".into(),
+            time_of_day: 64.0,
+            sky_brightness: 1.0,
+            cloud_brightness: 1.0,
+            cloud_cap_opacity: 1.0,
+        });
+        let sb_default = material_bytes_with_sky_time_of_day(Some(&sky_slot), Pass::Sky, 0.0, [0.0; 3], false, None);
+        assert!((read_f32(&sb_default, 8) - 0.25).abs() < 1e-6);
+        let sb_override = material_bytes_with_sky_time_of_day(Some(&sky_slot), Pass::Sky, 0.0, [0.0; 3], false, Some(192.0));
+        assert!((read_f32(&sb_override, 8) - 0.75).abs() < 1e-6);
+
+        // 4. globals_bytes packs sky_time_of_day into fog2_extra.zw (words 58..60).
+        let lit_tod = Lighting::viewer().with_sky_time_of_day(Some(128.0));
+        let gb_tod = globals_bytes(&Mat4::IDENTITY, [0.0; 3], &lit_tod);
+        assert!((read_f32(&gb_tod, 58) - 0.5).abs() < 1e-6);
+        assert_eq!(read_f32(&gb_tod, 59), 1.0);
+        let gb_none = globals_bytes(&Mat4::IDENTITY, [0.0; 3], &Lighting::viewer());
+        assert_eq!(read_f32(&gb_none, 58), 0.0);
+        assert_eq!(read_f32(&gb_none, 59), 0.0);
+
+        // 5. SHADER contains warm indoor lightmap preservation, fog bypass, and dynamic sky_col selection.
+        assert!(SHADER.contains("lm_warmth = clamp((raw_lm.r - raw_lm.b) * 2.5, 0.0, 1.0)"));
+        assert!(SHADER.contains("let allow_fog = material.sky.w < 0.5;"));
+        assert!(SHADER.contains("let sky_col = select(material.sky.x, globals.fog2_extra.z, globals.fog2_extra.w > 0.5);"));
     }
 }

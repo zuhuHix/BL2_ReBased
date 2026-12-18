@@ -273,14 +273,14 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         view_dir = view_raw / view_len;
     }
     // Screen-space derivatives in uniform control flow for subtle snow/rock micro-bump relief
-    // even when a terrain layer carries no separate normal texture (fades cleanly by 1600 uu;
-    // UNVERIFIED host visual approximation).
+    // even when a terrain layer carries no separate normal texture (soft powdery gain 3.2,
+    // fades cleanly by 1100 uu so snow reads smooth rather than gritty gravel; UNVERIFIED).
     let dp1 = dpdx(in.world_pos);
     let dp2 = dpdy(in.world_pos);
     let luma = dot(albedo, vec3<f32>(0.299, 0.587, 0.114));
     let dl1 = dpdx(luma);
     let dl2 = dpdy(luma);
-    let bump_fade = 1.0 - smoothstep(600.0, 1600.0, view_len);
+    let bump_fade = 1.0 - smoothstep(350.0, 1100.0, view_len);
     if (bump_fade > 1e-3) {
         let r1 = cross(dp2, unit_n);
         let r2 = cross(unit_n, dp1);
@@ -289,7 +289,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             let surf_grad = (r1 * dl1 + r2 * dl2) / det;
             let grad_len = length(surf_grad);
             let clamped_grad = surf_grad * (min(grad_len, 0.04) / max(grad_len, 1e-6));
-            unit_n = normalize(unit_n - clamped_grad * (14.0 * bump_fade));
+            unit_n = normalize(unit_n - clamped_grad * (3.2 * bump_fade));
         }
     }
     let ndotv = clamp(dot(unit_n, view_dir), 0.0, 1.0);
@@ -569,15 +569,15 @@ impl TerrainLightingUniform {
             if sky_max > 0.05 {
                 let blend = (tw * 0.48).clamp(0.0, 0.48);
                 for k in 0..3 {
-                    let target_u = (lm_tint[k] / tint_max) * (sky_max * 0.65);
+                    let target_u = (lm_tint[k] / tint_max) * (sky_max * 0.88);
                     self.sky_upper[k] = self.sky_upper[k] * (1.0 - blend) + target_u * blend;
                     self.sky_lower[k] = self.sky_lower[k] * (1.0 - blend * 0.8)
                         + (target_u * 0.55) * (blend * 0.8);
                 }
                 // Balance twilight terrain snow radiance so unlightmapped terrain matches live
-                // BL2's calm periwinkle snow ground (~[56, 109, 196]) and blends seamlessly with
+                // BL2's powdery periwinkle snow ground (~[65, 118, 210]) and blends seamlessly with
                 // baked snowdrift meshes (zero effect when tw == 0; UNVERIFIED).
-                let scales = [1.0 + 0.42 * tw, 1.0 + 0.02 * tw, 1.0 - 0.45 * tw];
+                let scales = [1.0 + 0.68 * tw, 1.0 + 0.24 * tw, 1.0 - 0.26 * tw];
                 for k in 0..3 {
                     self.sky_upper[k] *= scales[k];
                     self.sky_lower[k] *= scales[k];

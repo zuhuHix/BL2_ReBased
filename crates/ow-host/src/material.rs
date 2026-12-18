@@ -85,8 +85,9 @@ const VOLUMETRIC_SPOTLIGHT_TEX: &str = "FX_Shared_Gradients.Textures.Volumetric_
 /// Glacial aurora ribbon material (`Env_Glacial.Materials.Mat_Aurora`; UNVERIFIED host visual calibration).
 const GLACIAL_AURORA_PATH: &str = "Env_Glacial.Materials.Mat_Aurora";
 /// Soft luminous pale cyan/ice-blue additive tint for enabled aurora borealis ribbons
-/// (`[0.36, 0.78, 0.98]` scaled softly so ribbons blend smoothly into foggy sky; UNVERIFIED).
-const AURORA_SOFT_CYAN_TINT: [f32; 3] = [0.36 * 0.55, 0.78 * 0.55, 0.98 * 0.55];
+/// (`[0.28, 0.78, 0.88] * 0.65` so `Master_ArauraBorealis_INST` gleams softly in `Glacial_P`'s
+/// upper twilight sky without blowing out; UNVERIFIED).
+const AURORA_SOFT_CYAN_TINT: [f32; 3] = [0.28 * 0.65, 0.78 * 0.65, 0.88 * 0.65];
 /// Frozen ice pool material whose raw diffuse reads muddy greenish-grey without cool frosty tinting (UNVERIFIED).
 const MAT_FROZEN_LAKE_PATH: &str = "Prop_Glacier.Materials.Mat_FrozenLake";
 /// Subtle cool icy linear diffuse tint for `Prop_Glacier.Materials.Mat_FrozenLake` (UNVERIFIED host approximation).
@@ -1034,6 +1035,10 @@ pub struct MaterialInfo {
     /// driven strictly by cooked `sw_EnableSnowOnTop` / `p_SnowColor` / `p_SnowAmount` or cooked snow-capped
     /// glacier/ice-rock bases; UNVERIFIED host approximation).
     pub snow_overlay: [f32; 4],
+    /// Whether UE3 distance/height fog affects this material (`true` by default; `false` when cooked
+    /// `bAllowFog == false` on the base `Material` or for enabled aurora borealis sky ribbons so
+    /// skybox `BorealisMesh` ribbons are not extinguished by height fog; UNVERIFIED).
+    pub allow_fog: bool,
     pub sky: Option<SkyInputs>,
     /// Why part of the material could not be read; the rest keeps what was read.
     pub error: Option<String>,
@@ -1064,6 +1069,7 @@ impl MaterialInfo {
             specular_color: DEFAULT_DIELECTRIC_SPECULAR_COLOR,
             specular_power: DEFAULT_SPECULAR_POWER,
             snow_overlay: [0.0, 0.0, 0.0, 0.0],
+            allow_fog: true,
             sky: None,
             error: None,
         }
@@ -3185,8 +3191,9 @@ impl Reader<'_> {
             info.diffuse = diffuse_source_for(path, material, &info, &|t| self.texture_class(t));
         } else if is_enabled_aurora(path, &info) {
             // Enabled aurora borealis ribbons (`AURORA_MASTER` / `Env_Glacial.Materials.Mat_Aurora`):
-            // render as soft luminous additive ribbons rather than harsh opaque grey bands (UNVERIFIED).
+            // render as soft luminous additive ribbons that bypass height-fog extinction (UNVERIFIED).
             info.blend = Blend::Additive;
+            info.allow_fog = false;
             info.diffuse = diffuse_source_for(path, material, &info, &|t| self.texture_class(t));
         } else if let Some(regular_tex) =
             self.regular_diffuse_fallback(path, immediate_parent.as_deref())
@@ -3223,7 +3230,11 @@ impl Reader<'_> {
         info.diffuse_tint = resolve_diffuse_tint(path, &info);
         info.emissive_color = resolve_emissive_color(path, &info);
         info.specular_color = resolve_specular_color(&info);
-        info.specular_power = resolve_specular_power(&info);
+        let spec_pow = resolve_specular_power(&info);
+        // Pack `allow_fog == false` into the sign bit of `specular_power` (strictly positive `[4..=128]`
+        // otherwise) so `DrawPlan`'s verbatim `slot.specular_power = info.specular_power` propagates
+        // fog bypass into `MaterialSlot` without changing alpha/blend or `MaterialSlot`'s layout (UNVERIFIED).
+        info.specular_power = if info.allow_fog { spec_pow } else { -spec_pow };
         info.snow_overlay = resolve_snow_overlay(material, &info);
         if info.base.as_deref() == Some(SKY_MASTER) {
             info.sky = sky_inputs(material, &info);
@@ -3378,6 +3389,9 @@ impl Reader<'_> {
             .unwrap_or(Blend::Opaque);
         info.lighting_model = enum_name(self.space, m, "LightingModel")?;
         info.two_sided = read_bool(self.space, m, "TwoSided").ok();
+        if read_bool(self.space, m, "bAllowFog").ok() == Some(false) {
+            info.allow_fog = false;
+        }
         info.opacity_mask_clip = read_float(self.space, m, "OpacityMaskClipValue")
             .ok()
             .filter(|v| v.is_finite())
@@ -5482,17 +5496,26 @@ mod decoded_cache_tests {
         let cone_tint = resolve_diffuse_tint("Synth.Mati_SpotCone", &vcone);
         assert!((cone_tint[0] - 0.24).abs() < 1e-5 && (cone_tint[2] - 0.40).abs() < 1e-5, "{cone_tint:?}");
 
-        // 3. Enabled Mat_Aurora / AURORA_MASTER gets soft pale cyan-mint tint; disabled aurora stays suppressed.
+        // 3. Enabled Mat_Aurora / AURORA_MASTER gets soft pale cyan-mint tint ([0.28, 0.78, 0.88] * 0.65)
+        // and bypasses height fog; disabled aurora stays suppressed.
         let mut aurora = MaterialInfo::empty();
+        assert!(aurora.allow_fog, "MaterialInfo::empty defaults allow_fog to true");
         aurora.base = Some(AURORA_MASTER.into());
         aurora.blend = Blend::Additive;
         aurora.lighting_model = Some("MLM_Unlit".into());
         aurora.scalars = vec![("p_EnableAurara".into(), 1.0)];
         aurora.cooked_textures = vec!["FX_ENV_Misc.Textures.Caustic_Dif".into()];
+        assert!(is_enabled_aurora(GLACIAL_AURORA_PATH, &aurora));
         let aurora_tint = resolve_diffuse_tint(GLACIAL_AURORA_PATH, &aurora);
         assert!(
             aurora_tint[2] > aurora_tint[1] && aurora_tint[1] > aurora_tint[0] && aurora_tint[2] < 0.70,
             "enabled aurora must carry soft pale cyan tint: {aurora_tint:?}"
+        );
+        assert!(
+            (aurora_tint[0] - 0.28 * 0.65).abs() < 1e-6
+                && (aurora_tint[1] - 0.78 * 0.65).abs() < 1e-6
+                && (aurora_tint[2] - 0.88 * 0.65).abs() < 1e-6,
+            "aurora tint mismatch: {aurora_tint:?}"
         );
         aurora.scalars[0].1 = 0.0;
         assert!(is_disabled_aurora(&aurora));
