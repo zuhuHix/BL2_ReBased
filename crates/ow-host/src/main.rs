@@ -3495,9 +3495,19 @@ fn prepare_windowed_play_map(
         ensure_combat_map_walkable_spawn(&mut mover, &collision.world, &fast_travel_stations, &map);
     }
     let world_encounters = if !is_menu_map && !is_sanctuary_hub {
+        let is_glacial_story = ow_host::ai::is_glacial_story_map(&map);
         let mut spawns =
             ow_host::ai::extract_world_enemy_spawns_from_scene(&install.cooked, &scene);
-        if spawns.is_empty() {
+        if is_glacial_story {
+            let before = spawns.len();
+            spawns = ow_host::ai::filter_story_owned_glacial_spawns(&map, spawns);
+            let filtered = before.saturating_sub(spawns.len());
+            if filtered > 0 {
+                println!(
+                    "world encounters: filtered {filtered} story-owned Glacial den/boss spawn(s) on {map} (owned by EarlyCampaignController)"
+                );
+            }
+        } else if spawns.is_empty() {
             spawns = ow_host::ai::fallback_opening_zone_spawns(&map);
         }
         if spawns.is_empty() {

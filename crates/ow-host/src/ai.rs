@@ -2438,6 +2438,55 @@ pub fn extract_population_dens_from_packages(cooked: &Path, level_names: &[&str]
     out
 }
 
+/// Returns `true` when `map_name` identifies Chapter 1's Windshear Waste (`Glacial_P` / `GlacialIntro_P`
+/// or a streamed `Glacial_*` sublevel) whose opening Bullymong dens and Knuckle Dragger boss are
+/// exclusively owned by [`crate::early_campaign::EarlyCampaignController`] (lane L5-G1; **UNVERIFIED**).
+pub fn is_glacial_story_map(map_name: &str) -> bool {
+    let trimmed = map_name.trim().to_ascii_lowercase();
+    let leaf = trimmed.rsplit(['/', '\\']).next().unwrap_or(&trimmed);
+    let stem = leaf.strip_suffix(".upk").unwrap_or(leaf);
+    matches!(
+        stem,
+        "glacial_p" | "glacial" | "glacialintro_p" | "glacialintro" | "windshearwaste"
+    ) || stem.starts_with("glacial_")
+}
+
+/// Returns `true` when `spawn` is a generic `WorldEncounterDirector` Knuckle Dragger or Bullymong den
+/// overlapping Chapter 1's [`crate::early_campaign::EarlyCampaignController`] on `Glacial_P` so it must
+/// be filtered out BEFORE activation (lane L5-G1; **UNVERIFIED** host ownership rule).
+pub fn is_story_owned_glacial_spawn(map_name: &str, spawn: &WorldEnemySpawnPoint) -> bool {
+    if !is_glacial_story_map(map_name) && !is_glacial_story_map(&spawn.level_name) {
+        return false;
+    }
+    if matches!(
+        spawn.archetype,
+        WorldEnemyKind::BossKnuckleDragger
+            | WorldEnemyKind::BullymongMonglet
+            | WorldEnemyKind::BullymongAdult
+    ) {
+        return true;
+    }
+    let id_lower = spawn.id.to_ascii_lowercase();
+    id_lower.contains("knuckledragger")
+        || id_lower.contains("knuckle_dragger")
+        || id_lower.contains("primalbeast")
+        || id_lower.contains("bullymong")
+        || id_lower.contains("monglet")
+}
+
+/// Filters out generic spawns owned by [`crate::early_campaign::EarlyCampaignController`] on Chapter 1's
+/// `Glacial_P` (`BossKnuckleDragger` and overlapping Bullymong dens) BEFORE director activation
+/// (lane L5-G1; **UNVERIFIED** host ownership rule).
+pub fn filter_story_owned_glacial_spawns(
+    map_name: &str,
+    spawns: Vec<WorldEnemySpawnPoint>,
+) -> Vec<WorldEnemySpawnPoint> {
+    spawns
+        .into_iter()
+        .filter(|sp| !is_story_owned_glacial_spawn(map_name, sp))
+        .collect()
+}
+
 /// Convenience wrapper over [`extract_population_dens_from_packages`] that extracts world enemy spawn points for
 /// every level currently loaded in `scene` (HOST STAND-IN, UNVERIFIED in game).
 pub fn extract_world_enemy_spawns_from_scene(cooked: &Path, scene: &crate::scene::Scene) -> Vec<WorldEnemySpawnPoint> {
@@ -2727,6 +2776,50 @@ impl WorldEncounterDirector {
     /// Sets the encounter enemy level (clamped to `>= 1`; HOST STAND-IN scaling, UNVERIFIED in game).
     pub fn with_enemy_level(mut self, level: u32) -> Self {
         self.enemy_level = level.max(1);
+        self
+    }
+
+    /// Removes any story-owned Chapter 1 `Glacial_P` spawns (`BossKnuckleDragger` and Bullymong dens)
+    /// and any already-active instances spawned from them so [`crate::early_campaign::EarlyCampaignController`]
+    /// remains the single combat owner on `Glacial_P` (lane L5-G1; **UNVERIFIED** host ownership rule).
+    pub fn filter_story_owned_spawns(&mut self, map_name: &str) -> usize {
+        let mut removed_spawn_ids: DetSet<String> = DetSet::new();
+        let before_spawns = self.spawns.len();
+        self.spawns.retain(|sp| {
+            if is_story_owned_glacial_spawn(map_name, sp) {
+                removed_spawn_ids.insert(sp.id.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for id in &removed_spawn_ids {
+            self.den_states.remove(id);
+        }
+        let before_enemies = self.enemies.len();
+        self.enemies.retain(|_, enemy| {
+            if removed_spawn_ids.contains(&enemy.spawn_id) {
+                return false;
+            }
+            if (is_glacial_story_map(map_name) || is_glacial_story_map(&enemy.level_name))
+                && matches!(
+                    enemy.archetype,
+                    WorldEnemyKind::BossKnuckleDragger
+                        | WorldEnemyKind::BullymongMonglet
+                        | WorldEnemyKind::BullymongAdult
+                )
+            {
+                return false;
+            }
+            true
+        });
+        before_spawns.saturating_sub(self.spawns.len())
+            + before_enemies.saturating_sub(self.enemies.len())
+    }
+
+    /// Builder convenience over [`Self::filter_story_owned_spawns`].
+    pub fn without_story_owned_spawns(mut self, map_name: &str) -> Self {
+        let _ = self.filter_story_owned_spawns(map_name);
         self
     }
 
@@ -3758,6 +3851,60 @@ mod world_enemy_tests {
         let e = sdir.enemy(eid).unwrap();
         assert!(e.location.iter().all(|c| c.is_finite()));
         assert!(e.shield.is_finite());
+    }
+
+    #[test]
+    fn glacial_story_owned_spawn_filter_strips_kd_and_bullymongs_before_activation() {
+        assert!(is_glacial_story_map("Glacial_P"));
+        assert!(is_glacial_story_map("Glacial_Dynamic.upk"));
+        assert!(is_glacial_story_map("GlacialIntro_P"));
+        assert!(is_glacial_story_map("WindshearWaste"));
+        assert!(!is_glacial_story_map("SouthernShelf_P"));
+        assert!(!is_glacial_story_map("Frost_P"));
+        assert!(!is_glacial_story_map("Sanctuary_P"));
+
+        let glacial_spawns = fallback_opening_zone_spawns("Glacial_P");
+        assert!(
+            glacial_spawns
+                .iter()
+                .any(|s| s.archetype == WorldEnemyKind::BossKnuckleDragger),
+            "fallback_opening_zone_spawns(\"Glacial_P\") fixture must contain BossKnuckleDragger"
+        );
+        let filtered = filter_story_owned_glacial_spawns("Glacial_P", glacial_spawns.clone());
+        assert!(
+            filtered.is_empty(),
+            "all Chapter 1 Glacial Bullymong & Knuckle Dragger generic dens must be filtered out"
+        );
+
+        // Non-story-owned enemy (e.g. synthetic LoaderBot) survives on Glacial, while story-owned dens are stripped.
+        let mut mixed = glacial_spawns;
+        mixed.push(WorldEnemySpawnPoint {
+            id: "synth.glacial.non_story_loader".to_string(),
+            level_name: "Glacial_P".to_string(),
+            location: [500.0, 0.0, 0.0],
+            yaw_deg: 180.0,
+            archetype: WorldEnemyKind::LoaderBot,
+            is_boss: false,
+            den_radius_uu: 120.0,
+            max_active: 1,
+            respawn_delay_sec: 300.0,
+        });
+        let mut dir = WorldEncounterDirector::new(mixed, 0x1234).without_story_owned_spawns("Glacial_P");
+        assert_eq!(dir.spawns().len(), 1);
+        assert_eq!(dir.spawns()[0].archetype, WorldEnemyKind::LoaderBot);
+        let rep = dir.step([400.0, 0.0, 0.0], 0.1);
+        assert_eq!(rep.spawned_ids.len(), 1);
+        assert!(
+            dir.enemies()
+                .values()
+                .all(|e| e.archetype == WorldEnemyKind::LoaderBot)
+        );
+
+        // Non-Glacial maps (e.g. SouthernShelf_P) keep all their spawns intact.
+        let shelf = fallback_opening_zone_spawns("SouthernShelf_P");
+        let shelf_len = shelf.len();
+        let shelf_filtered = filter_story_owned_glacial_spawns("SouthernShelf_P", shelf);
+        assert_eq!(shelf_filtered.len(), shelf_len);
     }
 
     #[test]

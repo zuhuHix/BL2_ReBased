@@ -124,6 +124,35 @@ pub(super) const fn world_enemy_kind_campaign_tag(kind: crate::ai::WorldEnemyKin
 /// entity IDs (`1..=0x7FFF_FFFF`) inside `skill_effects::ActionSkillRuntime` enemy lists (`UNVERIFIED`).
 pub(super) const SKILL_RANGE_TARGET_ID_BIT: u32 = 0x8000_0000;
 
+fn debug_combat_trace_enabled() -> bool {
+    std::env::var_os("OW_DEBUG_COMBAT_LOG").is_some_and(|v| v == "1")
+}
+
+/// Emits an optional single-line combat damage trace when `OW_DEBUG_COMBAT_LOG=1` is set
+/// (lane L5-G1; uses `ow_core::fmt::fmt_f` for N6 compliance).
+pub(super) fn trace_incoming_combat_damage(
+    sim_time_sec: f64,
+    subsystem: &str,
+    attacker_id: &str,
+    damage: f32,
+    remaining_hp: f32,
+    max_hp: f32,
+    remaining_shield: f32,
+    entered_ffyl: bool,
+) {
+    if !debug_combat_trace_enabled() {
+        return;
+    }
+    eprintln!(
+        "[combat-trace] t={}s subsystem={subsystem} attacker={attacker_id} dmg={} hp={}/{} shield={} ffyl={entered_ffyl}",
+        ow_core::fmt::fmt_f(sim_time_sec, 3),
+        ow_core::fmt::fmt_f(f64::from(damage), 2),
+        ow_core::fmt::fmt_f(f64::from(remaining_hp), 2),
+        ow_core::fmt::fmt_f(f64::from(max_hp), 2),
+        ow_core::fmt::fmt_f(f64::from(remaining_shield), 2),
+    );
+}
+
 /// Host-side combat target registry mapping live enemy snapshots and synthetic test targets to deterministic
 /// [`ObjRef`] handles for [`ProjectileWorld`] and [`TargetStatusTracker`] (host stand-in, **UNVERIFIED**).
 pub(super) struct HostCombatTarget {
@@ -1554,16 +1583,41 @@ impl PlayWorld {
         }
     }
 
-    /// Applies incoming world enemy damage to player shield/health, honoring stealth cloak and active
-    /// Gunzerking / Buzz Axe Rampage damage reduction (`UNVERIFIED` host stand-in).
+    /// Applies incoming world enemy damage to player shield/health, honoring boss-intro freeze,
+    /// stealth cloak, Gunzerking / Buzz Axe Rampage damage reduction, vehicle hull absorption, and
+    /// Stage 15 AI health-gate protection (`down.rs`; **UNVERIFIED** host stand-in).
+    #[cfg(test)]
     pub(super) fn apply_incoming_world_enemy_damage(&mut self, raw_damage: f32, attacker_pos: [f64; 3]) {
+        self.apply_incoming_ai_enemy_damage(
+            raw_damage,
+            attacker_pos,
+            "world_enemy",
+            "world_encounter",
+            false,
+        );
+    }
+
+    /// Applies incoming AI-instigated damage from a named subsystem (`early_campaign`,
+    /// `world_encounter_melee`, `world_encounter_projectile`, etc.) through
+    /// [`crate::down::HostPlayDownRuntime::apply_ai_incoming_damage`] (Stage 15 health-gate
+    /// protection), freezing completely while any boss intro card is active (lane L5-G1;
+    /// **UNVERIFIED** host stand-in).
+    pub(super) fn apply_incoming_ai_enemy_damage(
+        &mut self,
+        raw_damage: f32,
+        attacker_pos: [f64; 3],
+        attacker_id: &str,
+        subsystem: &str,
+        is_vehicle_ai: bool,
+    ) {
         if !raw_damage.is_finite() || raw_damage <= 0.0 {
             return;
         }
         let player_vulnerable = self.host_down.phase() == DownPhase::Alive
             && !self.is_player_downed_by_vm()
             && !self.is_in_respawn_cinematic()
-            && !self.is_player_cloaked();
+            && !self.is_player_cloaked()
+            && !self.is_boss_intro_freeze_active();
         if !player_vulnerable {
             return;
         }
@@ -1588,11 +1642,22 @@ impl PlayWorld {
         }
         let prev_shield = self.host_shield;
         let hp_before = self.host_health;
-        let ev = self.host_down.apply_incoming_damage(
+        let ev = self.host_down.apply_ai_incoming_damage(
             reduced_damage,
             &mut self.host_shield,
             &mut self.host_health,
             self.host_max_health,
+            is_vehicle_ai,
+        );
+        trace_incoming_combat_damage(
+            f64::from(self.sim_time_sec),
+            subsystem,
+            attacker_id,
+            reduced_damage,
+            self.host_health,
+            self.host_max_health,
+            self.host_shield,
+            ev.entered_ffyl,
         );
         self.host_shield_delay_timer = self.host_shield_recharge_delay;
         self.on_player_shield_damaged(prev_shield);
@@ -1626,6 +1691,12 @@ impl PlayWorld {
         dt_sec: f32,
         frame_visuals: &mut ProjectileVisualFrame,
     ) {
+        if self.is_boss_intro_freeze_active() {
+            return;
+        }
+        if self.early_campaign.is_some() && crate::ai::is_glacial_story_map(&self.map_label) {
+            self.strip_story_owned_glacial_world_encounters();
+        }
         let player_loc = self.mover.location;
         let Some(report) = self
             .world_encounters
@@ -1664,7 +1735,14 @@ impl PlayWorld {
                 .and_then(|d| d.enemy(hit.attacker_id))
                 .map_or(self.player_level, |e| e.enemy_level);
             let level_mult = level_difference_damage_multiplier(attacker_level, self.player_level, false);
-            self.apply_incoming_world_enemy_damage(hit.damage * level_mult, origin);
+            let attacker_id = format!("world_enemy_{}", hit.attacker_id);
+            self.apply_incoming_ai_enemy_damage(
+                hit.damage * level_mult,
+                origin,
+                &attacker_id,
+                "world_encounter_melee",
+                false,
+            );
         }
 
         // Spawn in-flight projectiles fired by ranged enemies.
@@ -1741,7 +1819,13 @@ impl PlayWorld {
             true
         });
         for (dmg, orig) in hits_to_apply {
-            self.apply_incoming_world_enemy_damage(dmg, orig);
+            self.apply_incoming_ai_enemy_damage(
+                dmg,
+                orig,
+                "world_enemy_proj",
+                "world_encounter_projectile",
+                false,
+            );
         }
     }
 
@@ -2631,9 +2715,21 @@ impl PlayWorld {
             }
         };
 
+        let suppress_glacial_generic =
+            self.early_campaign.is_some() && crate::ai::is_glacial_story_map(&self.map_label);
         if let Some(director) = self.world_encounters.as_ref() {
             for (&entity_id, enemy) in director.enemies() {
                 if !enemy.is_alive() {
+                    continue;
+                }
+                if suppress_glacial_generic
+                    && matches!(
+                        enemy.archetype,
+                        crate::ai::WorldEnemyKind::BossKnuckleDragger
+                            | crate::ai::WorldEnemyKind::BullymongMonglet
+                            | crate::ai::WorldEnemyKind::BullymongAdult
+                    )
+                {
                     continue;
                 }
                 let spine_top = if enemy.is_boss { 140.0 } else { 100.0 };
@@ -2811,6 +2907,11 @@ impl PlayWorld {
         if let Some(director) = self.world_encounters.as_ref() {
             for (&entity_id, enemy) in director.enemies() {
                 if !enemy.is_alive() || !enemy.is_boss || !enemy.location.iter().all(|c| c.is_finite()) {
+                    continue;
+                }
+                if suppress_glacial_generic
+                    && enemy.archetype == crate::ai::WorldEnemyKind::BossKnuckleDragger
+                {
                     continue;
                 }
                 let dx = enemy.location[0] - eye[0];
