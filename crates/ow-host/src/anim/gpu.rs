@@ -703,7 +703,12 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         sun = globals.sun.rgb * max(dot(shaded_n, sun_u), 0.0);
     }
     let sky = mix(globals.sky_lower.rgb, globals.sky_upper.rgb, shaded_n.z * 0.5 + 0.5);
-    let light = (sky + sun) * globals.params.x;
+    // Floor red/green relative to blue on heavily saturated twilight sky lights so skinned
+    // characters and creatures keep natural colour balance instead of crushing to cobalt/violet
+    // (fitted to real BL2 Claptrap body hue 218 deg / R:B ~0.45, G:B ~0.65; UNVERIFIED).
+    let sky_b = max(sky.b, 1e-4);
+    let sky_bal = vec3<f32>(max(sky.r, 0.42 * sky_b), max(sky.g, 0.62 * sky_b), sky.b);
+    let light = (sky_bal + sun) * globals.params.x;
 
     // Crisp Blinn-Phong metallic specular + Fresnel, BL2 comic rim lighting, and bevel/silhouette ink contours (UNVERIFIED).
     var spec_rgb = vec3<f32>(0.0, 0.0, 0.0);
@@ -3538,6 +3543,176 @@ mod bc_upload_tests {
         assert!(
             fb_recorded.is_empty(),
             "unexpected wgpu validation errors during no-BC fallback: {fb_recorded:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod sky_balance_tests {
+    use super::*;
+    use crate::frame::ToEngine;
+    use ow_assets::skeletal::{Bone, BoneTransform, Influence, SkinSection, SkinVertex, SkeletalMesh};
+    use ow_core::units::Rotator;
+
+    fn apply_sky_balance(sky: [f32; 3]) -> [f32; 3] {
+        let sky_b = sky[2].max(1e-4);
+        [sky[0].max(0.42 * sky_b), sky[1].max(0.62 * sky_b), sky[2]]
+    }
+
+    fn srgb_u8_to_linear(v: u8) -> f32 {
+        let s = f32::from(v) / 255.0;
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ow_core::num::pow_f32((s + 0.055) / 1.055, 2.4)
+        }
+    }
+
+    #[test]
+    fn skinned_shader_applies_sky_bal_ambient_floor_and_preserves_neutral_daytime_sky() {
+        assert!(
+            SHADER.contains("let sky_b = max(sky.b, 1e-4);"),
+            "skinned fragment shader must clamp sky_b"
+        );
+        assert!(
+            SHADER.contains("let sky_bal = vec3<f32>(max(sky.r, 0.42 * sky_b), max(sky.g, 0.62 * sky_b), sky.b);"),
+            "skinned fragment shader must floor red/green ambient channels relative to blue"
+        );
+        assert!(
+            SHADER.contains("let light = (sky_bal + sun) * globals.params.x;"),
+            "skinned fragment shader must shade with balanced ambient sky_bal"
+        );
+
+        // Saturated twilight sky (R/B << 0.42, G/B << 0.62) floors R to 0.42*B and G to 0.62*B.
+        let twilight = [0.01, 0.09, 0.50];
+        let bal = apply_sky_balance(twilight);
+        assert!((bal[0] / bal[2] - 0.42).abs() < 1e-6, "got {bal:?}");
+        assert!((bal[1] / bal[2] - 0.62).abs() < 1e-6, "got {bal:?}");
+        assert!((bal[2] - twilight[2]).abs() < 1e-6);
+
+        // Neutral daytime sky (Sanctuary-like R ~= G ~= B) is completely unchanged.
+        let daytime = [0.48, 0.50, 0.52];
+        assert_eq!(apply_sky_balance(daytime), daytime);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter or the software fallback"]
+    fn skinned_sky_bal_floor_renders_without_cobalt_crush_and_zero_validation_errors() {
+        let Some((device, queue, errors)) = crate::anim::gpu::tests::headless() else {
+            panic!("no headless GPU adapter available");
+        };
+
+        // Validate WGSL shader compilation on both HDR and sRGB targets.
+        let _hdr_pipes = SkinnedSharedPipelines::new(&device, crate::render::SCENE_HDR_FORMAT);
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+        // Synthetic quad in YZ plane at X = 0 facing -X toward camera at origin looking along +X.
+        let bones = vec![Bone::new(
+            "Root",
+            None,
+            BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0; 3]),
+        )];
+        let inf = vec![Influence::new(0, 1.0)];
+        let vertices = vec![
+            SkinVertex::new([0.0, -24.0, -24.0], [0.0, 1.0], 0, inf.clone()),
+            SkinVertex::new([0.0, 24.0, -24.0], [1.0, 1.0], 1, inf.clone()),
+            SkinVertex::new([0.0, 24.0, 24.0], [1.0, 0.0], 2, inf.clone()),
+            SkinVertex::new([0.0, -24.0, 24.0], [0.0, 0.0], 3, inf),
+        ];
+        let mesh = SkeletalMesh::new(
+            bones,
+            vertices,
+            vec![0, 1, 2, 0, 2, 3],
+            vec![SkinSection::new(0, 0, 2)],
+            vec!["SynthGreyMat".into()],
+        );
+        let spec = SkinnedMaterialSpec::flat([0.8, 0.8, 0.8])
+            .with_ink_strength(0.0)
+            .with_rim_strength(0.0)
+            .with_specular_intensity(0.0);
+        let mut gpu = SkinnedMesh::new_with_specs(&device, &queue, format, &mesh, None, &[spec])
+            .expect("SkinnedMesh builds cleanly");
+
+        let place = Placement::new([50.0, 0.0, 0.0], Rotator::default(), 1.0, [1.0; 3])
+            .affine()
+            .unwrap()
+            .to_engine();
+        let camera = crate::camera::FlyCamera::at([0.0; 3], Rotator::default());
+        let vp = camera.view_projection(64, 64).unwrap();
+
+        let render_center = |gpu: &mut SkinnedMesh, lighting: &Lighting| -> [u8; 3] {
+            let rgba = crate::anim::arms::capture_with(
+                &device,
+                &queue,
+                format,
+                (64, 64),
+                &mut |encoder, view| {
+                    {
+                        let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("sky_bal clear"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            ..Default::default()
+                        });
+                    }
+                    gpu.skin(&queue, encoder, &[Mat4::IDENTITY], &place)?;
+                    gpu.draw(&device, &queue, encoder, view, (64, 64), &vp, lighting);
+                    Ok(())
+                },
+            )
+            .expect("headless capture succeeds");
+            let px = &rgba[(32 * 64 + 32) * 4..][..3];
+            [px[0], px[1], px[2]]
+        };
+
+        // 1. Heavily saturated twilight ambient (zero sun, R/B ~= 0.008, G/B ~= 0.123).
+        let mut twilight_lighting = Lighting::viewer();
+        twilight_lighting.sun = [0.0, 0.0, 0.0];
+        twilight_lighting.sky_upper = [0.005, 0.08, 0.65];
+        twilight_lighting.sky_lower = [0.005, 0.08, 0.65];
+        twilight_lighting.exposure = 1.0;
+        let tw_px = render_center(&mut gpu, &twilight_lighting);
+        let tw_lin = tw_px.map(srgb_u8_to_linear);
+        let r_over_b = tw_lin[0] / tw_lin[2].max(1e-6);
+        let g_over_b = tw_lin[1] / tw_lin[2].max(1e-6);
+        assert!(
+            tw_px[0] > 100 && tw_px[1] > 125 && tw_px[2] > 150,
+            "twilight ambient must lift R/G out of cobalt crush, got sRGB {tw_px:?}"
+        );
+        assert!(
+            (r_over_b - 0.42).abs() < 0.03,
+            "linear R/B ratio must match 0.42 sky_bal floor, got {r_over_b:?} (sRGB {tw_px:?})"
+        );
+        assert!(
+            (g_over_b - 0.62).abs() < 0.03,
+            "linear G/B ratio must match 0.62 sky_bal floor, got {g_over_b:?} (sRGB {tw_px:?})"
+        );
+
+        // 2. Neutral daytime ambient (zero sun, R == G == B): must stay completely neutral grey.
+        let mut neutral_lighting = Lighting::viewer();
+        neutral_lighting.sun = [0.0, 0.0, 0.0];
+        neutral_lighting.sky_upper = [0.50, 0.50, 0.50];
+        neutral_lighting.sky_lower = [0.50, 0.50, 0.50];
+        neutral_lighting.exposure = 1.0;
+        let day_px = render_center(&mut gpu, &neutral_lighting);
+        assert!(
+            day_px[0] > 150
+                && day_px[0].abs_diff(day_px[1]) <= 1
+                && day_px[1].abs_diff(day_px[2]) <= 1,
+            "neutral daytime sky must remain unbiased grey, got sRGB {day_px:?}"
+        );
+
+        let recorded = errors.lock().unwrap();
+        assert!(
+            recorded.is_empty(),
+            "unexpected wgpu validation errors during sky_bal GPU test: {recorded:?}"
         );
     }
 }
