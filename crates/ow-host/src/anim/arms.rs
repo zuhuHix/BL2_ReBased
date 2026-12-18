@@ -90,10 +90,11 @@ pub const UNARMED_FOREGROUND_FOV_DEG: f32 = 60.0;
 /// (`docs/verification/WEAPON_VISUALS.md` section 10). Because [`Arms::placement`] pins the `Camera` bone to the eye,
 /// adding this offset together with `PlayerViewOffset` restores the arms origin to `eye + PlayerViewOffset`.
 pub const CAMERA_BONE_OFFSET_UU: [f32; 3] = [9.42, -2.15, -0.36];
-/// Host framing offset `[forward, right, up]` uu for unarmed Maya (`1st_Person_Unarmed`) so her Siren-tattooed left
-/// forearm and open hand sit boldly across the lower-left foreground at `60°` unarmed FOV instead of clipping below
-/// the bottom edge (**UNVERIFIED** host visual adjustment).
-pub const UNARMED_PLAYER_VIEW_OFFSET_UU: [f32; 3] = [6.0, -1.5, 5.5];
+/// Cooked `PlayerViewOffset` `[forward, right, up]` uu for unarmed Maya (`1st_Person_Unarmed`): `[0.0, 0.0, 0.0]`.
+/// Real BL2 unarmed idle (`1st_Person_Unarmed.Idle`) rests hands below the bottom edge of the viewport; the opening
+/// wake-up reach across the lower-left foreground comes from `Glacial_Dynamic.upk`'s cooked
+/// `Anim_Glacial.Anim_UnarmedHands.ClaptrapIntro` clip rather than an artificial view offset (**UNVERIFIED**).
+pub const UNARMED_PLAYER_VIEW_OFFSET_UU: [f32; 3] = [0.0, 0.0, 0.0];
 
 /// Returns Borderlands 2's horizontal first-person `ForegroundFOV` in degrees for `(family, unarmed)`:
 /// - Unarmed: `60.0°` (`GlobalsDefinition.UnarmedFirstPersonFOV`, `NATIVE_WEAPON_VISUALS.md` section 4)
@@ -115,21 +116,49 @@ pub const fn foreground_fov_for_stance(family: WeaponFamily, unarmed: bool) -> f
 }
 
 /// Returns Borderlands 2's cooked per-weapon-family `PlayerViewOffset` `[forward, right, up]` in uu
-/// (`docs/verification/WEAPON_VISUALS.md` section 10):
-/// - Pistol: `(15.0, 4.0, 2.0)` (Jakobs / Maliwan / standard pistols; Dahl/Infinity `(20.0, 4.0, 2.0)` can be passed via override)
+/// (`Startup.upk` `WeaponTypeDefinition.PlayerViewOffset`, `docs/verification/WEAPON_VISUALS.md` section 10):
+/// - Pistol: `(20.0, 4.0, 2.0)` (Dahl starter pistol, Vladof, Hyperion, Tediore; Jakobs/Maliwan/Torgue `(15.0, 4.0, 2.0)`
+///   and Bandit `(20.0, 8.0, 2.0)` are returned by [`player_view_offset_for_weapon`])
 /// - Shotgun: `(12.5, 4.0, 2.0)`
 /// - AssaultRifle: `(12.0, 2.0, 2.0)`
 /// - SMG: `(10.0, 3.0, 0.0)`
 /// - SniperRifle / Launcher: `(12.0, 2.0, 2.0)` (**UNVERIFIED** host stand-in matching rifle class)
 pub const fn player_view_offset_for_family(family: WeaponFamily) -> [f32; 3] {
     match family {
-        WeaponFamily::Pistol => [15.0, 4.0, 2.0],
+        WeaponFamily::Pistol => [20.0, 4.0, 2.0],
         WeaponFamily::Shotgun => [12.5, 4.0, 2.0],
         WeaponFamily::AssaultRifle => [12.0, 2.0, 2.0],
         WeaponFamily::Smg => [10.0, 3.0, 0.0],
         // UNVERIFIED host defaults matching long-gun class.
         WeaponFamily::SniperRifle | WeaponFamily::Launcher => [12.0, 2.0, 2.0],
     }
+}
+
+/// Returns Borderlands 2's cooked `WeaponTypeDefinition.PlayerViewOffset` `[forward, right, up]` in uu for
+/// `(family, manufacturer)` (`Startup.upk` `WeaponType_*_Pistol` and `docs/verification/WEAPON_VISUALS.md` section 10;
+/// host application is **UNVERIFIED** in the running game).
+pub fn player_view_offset_for_weapon(family: WeaponFamily, manufacturer: Option<&str>) -> [f32; 3] {
+    if family == WeaponFamily::Pistol
+        && let Some(mfr) = manufacturer
+    {
+        if mfr.eq_ignore_ascii_case("Bandit") {
+            return [20.0, 8.0, 2.0];
+        }
+        if mfr.eq_ignore_ascii_case("Jakobs")
+            || mfr.eq_ignore_ascii_case("Maliwan")
+            || mfr.eq_ignore_ascii_case("Torgue")
+        {
+            return [15.0, 4.0, 2.0];
+        }
+        if mfr.eq_ignore_ascii_case("Dahl")
+            || mfr.eq_ignore_ascii_case("Hyperion")
+            || mfr.eq_ignore_ascii_case("Tediore")
+            || mfr.eq_ignore_ascii_case("Vladof")
+        {
+            return [20.0, 4.0, 2.0];
+        }
+    }
+    player_view_offset_for_family(family)
 }
 
 /// Computes the combined camera-space arms origin offset `PlayerViewOffset + CAMERA_BONE_OFFSET_UU` `[forward, right, up]`
@@ -619,6 +648,14 @@ pub struct Arms {
     /// When `true` while unarmed, loops `1st_Person_Unarmed`'s `Sprint` / `Run_F` clip so Maya's
     /// tattooed Siren hands visibly pump while sprinting (**UNVERIFIED** host mapping).
     sprinting: bool,
+    /// Optional cooked unarmed opening wake-up / hand-reach clip (e.g. `Glacial_Dynamic.upk`'s
+    /// `Anim_Glacial.Anim_UnarmedHands.ClaptrapIntro`, **UNVERIFIED** host mapping).
+    unarmed_intro: Option<BoundClip>,
+    /// Ensures the one-shot unarmed wake-up intro plays automatically only on initial unarmed entry.
+    unarmed_intro_played: bool,
+    /// Cooked `SkeletalMeshSocket` `"Weapon"` relative translation `[x, y, z]` uu on `R_Weapon_Bone`
+    /// (`Char_Siren.Hands_Siren.SkeletalMeshSocket_0`; defaults to `[0.0; 3]` for synthetic tests, **UNVERIFIED**).
+    weapon_socket_offset: [f32; 3],
 }
 
 /// Loads the arms from UModel exports under `roots` and the hands tree and AnimSet tags from `defs` (the store the
@@ -689,6 +726,9 @@ impl Arms {
             weapon_family: WeaponFamily::Pistol,
             unarmed: false,
             sprinting: false,
+            unarmed_intro: None,
+            unarmed_intro_played: false,
+            weapon_socket_offset: [0.0; 3],
         };
         // Check the tree evaluates at once, so a broken set-up fails at load and not on the first frame.
         arms.advance(0.0)?;
@@ -744,6 +784,9 @@ impl Arms {
             weapon_family: WeaponFamily::Pistol,
             unarmed: false,
             sprinting: false,
+            unarmed_intro: None,
+            unarmed_intro_played: false,
+            weapon_socket_offset: [0.0; 3],
         };
         arms.advance(0.0)?;
         Ok(arms)
@@ -798,9 +841,37 @@ impl Arms {
             weapon_family: WeaponFamily::Pistol,
             unarmed: false,
             sprinting: false,
+            unarmed_intro: None,
+            unarmed_intro_played: false,
+            weapon_socket_offset: [0.0; 3],
         };
         arms.advance(0.0)?;
         Ok(arms)
+    }
+
+    /// Sets the cooked `SkeletalMeshSocket` `"Weapon"` relative translation `[x, y, z]` uu on `R_Weapon_Bone`
+    /// (non-finite inputs are ignored safely; **UNVERIFIED**).
+    pub fn set_weapon_socket_offset(&mut self, offset: [f32; 3]) {
+        if offset.iter().all(|c| c.is_finite()) {
+            self.weapon_socket_offset = offset;
+        }
+    }
+
+    /// Cooked `Weapon` socket relative translation `[x, y, z]` uu on `R_Weapon_Bone`.
+    pub fn weapon_socket_offset(&self) -> [f32; 3] {
+        self.weapon_socket_offset
+    }
+
+    /// Sets an optional cooked one-shot unarmed wake-up / hand-reach clip (e.g. `Glacial_Dynamic.upk`'s
+    /// `Anim_Glacial.Anim_UnarmedHands.ClaptrapIntro`, **UNVERIFIED**).
+    pub fn set_unarmed_intro_clip(&mut self, clip: Option<BoundClip>) {
+        self.unarmed_intro = clip;
+        self.unarmed_intro_played = false;
+    }
+
+    /// Whether a cooked unarmed wake-up / hand-reach intro clip is bound.
+    pub fn has_unarmed_intro_clip(&self) -> bool {
+        self.unarmed_intro.is_some()
     }
 
     /// Whether these arms use clean-room procedural posing rather than native `.upk` or `.psa` clips.
@@ -829,8 +900,36 @@ impl Arms {
 
     /// Switches between Maya's unarmed hands stance (`1st_Person_Unarmed` idle clip) and weapon-holding stances,
     /// cross-fading smoothly when native clips are loaded (**UNVERIFIED** host mapping).
+    ///
+    /// On the first transition into `unarmed = true`, if a cooked unarmed wake-up intro clip is bound (such as
+    /// `Glacial_Dynamic.upk`'s `Anim_Glacial.Anim_UnarmedHands.ClaptrapIntro`), it automatically begins playing once
+    /// as [`ArmsAction::Equip`] and settles cleanly into `1st_Person_Unarmed.Idle` when complete.
     pub fn set_unarmed(&mut self, unarmed: bool) {
         if self.unarmed != unarmed {
+            if unarmed
+                && !self.unarmed_intro_played
+                && let Some(intro) = self.unarmed_intro.as_ref()
+            {
+                let duration = clip_duration_secs(intro);
+                if duration.is_finite() && duration > 0.0 {
+                    self.unarmed = true;
+                    self.unarmed_intro_played = true;
+                    self.native_idle_time = 0.0;
+                    self.native_transition_from = None;
+                    self.native_transition_elapsed = 0.0;
+                    self.native_transition_duration = 0.0;
+                    self.active_action = ArmsAction::Equip;
+                    self.active_slot = Some("native_unarmed_intro".to_string());
+                    self.active_clip = Some(intro.name.clone());
+                    self.native_action_elapsed = 0.0;
+                    self.native_action_duration = duration;
+                    self.native_blend_in = 0.0;
+                    self.native_blend_out = 0.35;
+                    self.proc_action_elapsed = 0.0;
+                    self.proc_action_duration = 0.0;
+                    return;
+                }
+            }
             if self.native_clips.is_some() {
                 if let Some(prev) = self.native_last_locals.clone() {
                     self.native_transition_from = Some(prev);
@@ -839,11 +938,12 @@ impl Arms {
                 }
                 self.native_idle_time = 0.0;
             }
-            if unarmed
+            if (unarmed
                 && matches!(
                     self.active_action,
                     ArmsAction::Fire | ArmsAction::Reload | ArmsAction::Equip
-                )
+                ))
+                || (!unarmed && self.active_slot.as_deref() == Some("native_unarmed_intro"))
             {
                 self.active_action = ArmsAction::Idle;
                 self.active_slot = None;
@@ -871,7 +971,22 @@ impl Arms {
     /// `1st_Person_Unarmed`'s `Sprint` / `Run_F` locomotion clip (**UNVERIFIED** host mapping).
     pub fn set_sprinting(&mut self, sprinting: bool) {
         if self.sprinting != sprinting {
-            if self.unarmed
+            if sprinting
+                && self.unarmed
+                && self.active_slot.as_deref() == Some("native_unarmed_intro")
+            {
+                if let Some(prev) = self.native_last_locals.clone() {
+                    self.native_transition_from = Some(prev);
+                    self.native_transition_elapsed = 0.0;
+                    self.native_transition_duration = 0.15;
+                }
+                self.active_action = ArmsAction::Idle;
+                self.active_slot = None;
+                self.active_clip = None;
+                self.native_action_elapsed = 0.0;
+                self.native_action_duration = 0.0;
+                self.native_idle_time = 0.0;
+            } else if self.unarmed
                 && self.active_action == ArmsAction::Idle
                 && self
                     .native_clips
@@ -982,6 +1097,25 @@ impl Arms {
                                     "UNVERIFIED native reload clip absent for {:?}",
                                     self.weapon_family
                                 ),
+                                ACTION_RECORD,
+                            ),
+                        });
+                    }
+                },
+                ArmsAction::Equip if self.unarmed => match self.unarmed_intro.as_ref() {
+                    Some(c) => (
+                        c.name.clone(),
+                        clip_duration_secs(c),
+                        0.0,
+                        0.35,
+                        "native_unarmed_intro",
+                    ),
+                    None => {
+                        return Err(ArmsActionError::MissingClip {
+                            action,
+                            candidates: vec!["ClaptrapIntro".into()],
+                            not_yet: NotYet::not_read(
+                                "UNVERIFIED native unarmed intro clip absent",
                                 ACTION_RECORD,
                             ),
                         });
@@ -1352,7 +1486,14 @@ impl Arms {
                         self.native_blend_in,
                         self.native_blend_out,
                     );
-                    match native.equip_for(self.weapon_family) {
+                    let equip_clip = if self.unarmed
+                        && self.active_slot.as_deref() == Some("native_unarmed_intro")
+                    {
+                        self.unarmed_intro.as_ref()
+                    } else {
+                        native.equip_for(self.weapon_family)
+                    };
+                    match equip_clip {
                         Some(clip) if w > 1e-6 => {
                             let act = self
                                 .skeleton
@@ -1749,13 +1890,43 @@ impl ArmsLayer {
         self.last_view_proj
     }
 
+    /// Attaches the cooked `SkeletalMeshSocket` `"Weapon"` relative translation `[x, y, z]` uu on `R_Weapon_Bone`
+    /// (`Char_Siren.Hands_Siren.SkeletalMeshSocket_0`; **UNVERIFIED**).
+    pub fn with_weapon_socket_offset(mut self, offset: [f32; 3]) -> Self {
+        self.arms.set_weapon_socket_offset(offset);
+        self
+    }
+
+    /// Attaches an optional cooked one-shot unarmed wake-up / hand-reach clip (e.g. `Glacial_Dynamic.upk`'s
+    /// `Anim_Glacial.Anim_UnarmedHands.ClaptrapIntro`, **UNVERIFIED**).
+    pub fn with_unarmed_intro_clip(mut self, clip: Option<BoundClip>) -> Self {
+        self.arms.set_unarmed_intro_clip(clip);
+        self
+    }
+
+    /// Whether a cooked unarmed wake-up / hand-reach intro clip is bound.
+    pub fn has_unarmed_intro_clip(&self) -> bool {
+        self.arms.has_unarmed_intro_clip()
+    }
+
     /// World-space [`Affine`] of Maya's weapon attachment bone (`R_Weapon_Bone`, `Weapon`, or `R_Hand`) from the
-    /// most recent [`ArmsLayer::encode`] call.
+    /// most recent [`ArmsLayer::encode`] call, including any cooked `"Weapon"` socket relative translation.
     pub fn weapon_attachment(&self) -> Option<Affine> {
         let pose = self.last_pose.as_ref()?;
         let placement = self.last_placement.as_ref()?;
+        let sock_off = self.arms.weapon_socket_offset();
+        let has_sock_off = sock_off != [0.0; 3] && sock_off.iter().all(|c| c.is_finite());
         for bone in WEAPON_ATTACH_BONES {
             if let Some(world) = bone_world_affine(&self.arms.skeleton, pose, placement, bone) {
+                if has_sock_off
+                    && let Some(local_off) =
+                        Placement::new(sock_off, Rotator::default(), 1.0, [1.0; 3]).affine()
+                {
+                    let shifted = local_off.then(&world);
+                    if shifted.is_finite() {
+                        return Some(shifted);
+                    }
+                }
                 return Some(world);
             }
         }
@@ -2243,18 +2414,23 @@ mod unarmed_tests {
         assert_eq!(foreground_fov_for_stance(WeaponFamily::Pistol, true), 60.0);
         assert_eq!(foreground_fov_for_stance(WeaponFamily::Smg, true), 60.0);
 
-        assert_eq!(player_view_offset_for_family(WeaponFamily::Pistol), [15.0, 4.0, 2.0]);
+        assert_eq!(player_view_offset_for_family(WeaponFamily::Pistol), [20.0, 4.0, 2.0]);
+        assert_eq!(player_view_offset_for_weapon(WeaponFamily::Pistol, Some("Dahl")), [20.0, 4.0, 2.0]);
+        assert_eq!(player_view_offset_for_weapon(WeaponFamily::Pistol, Some("Jakobs")), [15.0, 4.0, 2.0]);
+        assert_eq!(player_view_offset_for_weapon(WeaponFamily::Pistol, Some("Maliwan")), [15.0, 4.0, 2.0]);
+        assert_eq!(player_view_offset_for_weapon(WeaponFamily::Pistol, Some("Bandit")), [20.0, 8.0, 2.0]);
         assert_eq!(player_view_offset_for_family(WeaponFamily::Shotgun), [12.5, 4.0, 2.0]);
         assert_eq!(player_view_offset_for_family(WeaponFamily::AssaultRifle), [12.0, 2.0, 2.0]);
         assert_eq!(player_view_offset_for_family(WeaponFamily::Smg), [10.0, 3.0, 0.0]);
         assert_eq!(CAMERA_BONE_OFFSET_UU, [9.42, -2.15, -0.36]);
+        assert_eq!(UNARMED_PLAYER_VIEW_OFFSET_UU, [0.0, 0.0, 0.0]);
 
         let mut layer = synthetic_native_arms_with_unarmed_clip()
             .with_target_format(wgpu::TextureFormat::Rgba16Float);
         assert_eq!(layer.target_format(), Some(wgpu::TextureFormat::Rgba16Float));
         assert_eq!(layer.effective_viewmodel_fov_deg(), 45.0);
         let pistol_origin = layer.effective_arms_origin_offset();
-        assert!((pistol_origin[0] - 24.42).abs() < 1e-4);
+        assert!((pistol_origin[0] - 29.42).abs() < 1e-4);
         assert!((pistol_origin[1] - 1.85).abs() < 1e-4);
         assert!((pistol_origin[2] - 1.64).abs() < 1e-4);
 
@@ -2375,6 +2551,78 @@ mod unarmed_tests {
         assert!(
             layer.depth_view().is_some(),
             "ArmsLayer::depth_view() must expose arms_depth after HDR draw"
+        );
+    }
+
+    #[test]
+    fn unarmed_intro_clip_plays_once_on_initial_unarmed_entry_and_cancels_on_sprint_or_equip() {
+        let id = [0.0, 0.0, 0.0, 1.0];
+        let intro_frames = 10;
+        let cam = vec![BoneTransform::new(id, [0.0; 3]); intro_frames];
+        let hand = vec![BoneTransform::new(id, [77.0, 0.0, 0.0]); intro_frames];
+        let intro_clip = BoundClip::new("ClaptrapIntro", 10.0, intro_frames, vec![Some(cam), Some(hand)]);
+
+        let mut layer = synthetic_native_arms_with_unarmed_clip()
+            .with_unarmed_intro_clip(Some(intro_clip.clone()))
+            .with_weapon_socket_offset([-0.25, -0.30, -0.60]);
+        assert!(layer.has_unarmed_intro_clip());
+        assert_eq!(layer.arms().weapon_socket_offset(), [-0.25, -0.30, -0.60]);
+        // Non-finite socket offsets are ignored safely.
+        layer.arms_mut().set_weapon_socket_offset([f32::NAN, 0.0, 0.0]);
+        assert_eq!(layer.arms().weapon_socket_offset(), [-0.25, -0.30, -0.60]);
+
+        // Initial entry into unarmed starts the one-shot intro clip immediately (no pop on frame 0).
+        layer.set_unarmed(true);
+        let active = layer.active_action();
+        assert_eq!(active.action, ArmsAction::Equip);
+        assert_eq!(active.clip.as_deref(), Some("ClaptrapIntro"));
+        let intro_pose = layer.arms_mut().advance_steps(2, 0.05).unwrap();
+        assert!(
+            (intro_pose.model[1].translation[0] - 77.0).abs() < 1e-3,
+            "unarmed intro must sample ClaptrapIntro (77.0), got {}",
+            intro_pose.model[1].translation[0]
+        );
+
+        // Advancing past the 1.0 s duration settles cleanly onto normal unarmed_idle (42.0).
+        let after_intro = layer.arms_mut().advance_steps(25, 0.05).unwrap();
+        assert_eq!(layer.action(), ArmsAction::Idle);
+        assert!(
+            (after_intro.model[1].translation[0] - 42.0).abs() < 1e-4,
+            "post-intro must settle onto unarmed_idle (42.0), got {}",
+            after_intro.model[1].translation[0]
+        );
+
+        // Re-entering unarmed later does NOT replay the one-shot opening wake-up clip.
+        layer.set_unarmed(false);
+        layer.set_unarmed(true);
+        assert_eq!(layer.action(), ArmsAction::Idle);
+
+        // Sprinting during an active unarmed intro cancels cleanly into unarmed_sprint (63.0).
+        let mut layer2 = synthetic_native_arms_with_unarmed_clip()
+            .with_unarmed_intro_clip(Some(intro_clip.clone()));
+        layer2.set_unarmed(true);
+        assert_eq!(layer2.action(), ArmsAction::Equip);
+        layer2.set_sprinting(true);
+        assert_eq!(layer2.action(), ArmsAction::Idle);
+        let sprint_pose = layer2.arms_mut().advance_steps(10, 0.05).unwrap();
+        assert!(
+            (sprint_pose.model[1].translation[0] - 63.0).abs() < 1e-4,
+            "sprinting must take over from intro onto unarmed_sprint (63.0), got {}",
+            sprint_pose.model[1].translation[0]
+        );
+
+        // Switching to armed during an active unarmed intro cancels cleanly into weapon idle (12.0).
+        let mut layer3 = synthetic_native_arms_with_unarmed_clip()
+            .with_unarmed_intro_clip(Some(intro_clip));
+        layer3.set_unarmed(true);
+        assert_eq!(layer3.action(), ArmsAction::Equip);
+        layer3.set_unarmed(false);
+        assert_eq!(layer3.action(), ArmsAction::Idle);
+        let armed_pose = layer3.arms_mut().advance_steps(10, 0.05).unwrap();
+        assert!(
+            (armed_pose.model[1].translation[0] - 12.0).abs() < 1e-4,
+            "equipping weapon must cancel intro onto Pistol_Idle (12.0), got {}",
+            armed_pose.model[1].translation[0]
         );
     }
 }

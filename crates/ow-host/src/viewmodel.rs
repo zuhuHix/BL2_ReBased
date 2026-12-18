@@ -24,7 +24,7 @@
 
 use std::path::Path;
 
-use ow_assets::anim_seq::load_siren_hands_anim_sets;
+use ow_assets::anim_seq::{load_anim_set, load_siren_hands_anim_sets};
 use ow_assets::animation::AnimSet;
 use ow_assets::gestalt_mesh::{
     AssembledGestaltMesh, DecodedGestaltDef, GestaltMeshError, GestaltPartInfo,
@@ -75,6 +75,12 @@ use crate::weapon::{WeaponOpticKind, infer_weapon_optic_kind};
 pub const SIREN_STREAMING_PACKAGE: &str = "GD_Siren_Streaming_SF.upk";
 /// Export path of Maya's first-person arms `SkeletalMesh` inside `GD_Siren_Streaming_SF.upk`.
 pub const SIREN_HANDS_PATH: &str = "Char_Siren.Hands_Siren";
+/// Sublevel package holding the cooked Glacial opening wake-up unarmed hands clip.
+pub const GLACIAL_DYNAMIC_PACKAGE: &str = "Glacial_Dynamic.upk";
+/// Cooked `AnimSet` path inside `Glacial_Dynamic.upk` holding the opening unarmed wake-up hand-reach clip.
+pub const GLACIAL_UNARMED_HANDS_SET: &str = "Anim_Glacial.Anim_UnarmedHands";
+/// Cooked `AnimSequence` name inside [`GLACIAL_UNARMED_HANDS_SET`] (`902` frames @ `30.0` fps = `30.07` s).
+pub const GLACIAL_UNARMED_INTRO_CLIP: &str = "ClaptrapIntro";
 /// Candidate bone names searched in order on Maya's arms skeleton for weapon attachment (`UNVERIFIED`).
 pub const WEAPON_ATTACH_BONES: [&str; 3] = ["R_Weapon_Bone", "Weapon", "R_Hand"];
 /// Default steel fallback linear RGB for weapon sections whose material has no decodable diffuse (`UNVERIFIED`).
@@ -1963,6 +1969,59 @@ pub fn build_native_hands_clips(
     out
 }
 
+fn is_glacial_scene(scene: &Scene) -> bool {
+    scene.map.to_ascii_lowercase().starts_with("glacial")
+        || scene
+            .levels
+            .iter()
+            .any(|l| l.name.to_ascii_lowercase().starts_with("glacial_dynamic"))
+}
+
+/// Loads `Glacial_Dynamic.upk`'s cooked `Anim_Glacial.Anim_UnarmedHands.ClaptrapIntro` opening wake-up clip onto
+/// Maya's `Hands_Siren` mesh when `scene` is Windshear Waste (`Glacial_P`), reusing the already-mounted
+/// `Glacial_Dynamic` level package from `defs` when present (**UNVERIFIED** host mapping).
+fn load_glacial_unarmed_intro_clip(
+    cooked: &Path,
+    defs: &DefStore,
+    scene: &Scene,
+    mesh: &SkeletalMesh,
+) -> Option<ow_assets::animation::BoundClip> {
+    if !is_glacial_scene(scene) {
+        return None;
+    }
+    if let Some(level) = scene
+        .levels
+        .iter()
+        .find(|l| l.name.to_ascii_lowercase().starts_with("glacial_dynamic"))
+    {
+        let pkg = defs.packages().get(level.package);
+        if let Ok(set) = load_anim_set(pkg, GLACIAL_UNARMED_HANDS_SET)
+            && let Some(bound) = bind_first_named(&set, mesh, &[GLACIAL_UNARMED_INTRO_CLIP])
+        {
+            return Some(bound);
+        }
+    }
+    let path = ow_core::install::resolve_or_join(cooked, GLACIAL_DYNAMIC_PACKAGE)
+        .ok()
+        .filter(|p| p.is_file())?;
+    let pkg = Package::load(&path).ok()?;
+    let set = load_anim_set(&pkg, GLACIAL_UNARMED_HANDS_SET).ok()?;
+    bind_first_named(&set, mesh, &[GLACIAL_UNARMED_INTRO_CLIP])
+}
+
+/// Extracts the cooked `"Weapon"` socket relative translation from `Hands_Siren`'s decoded sockets
+/// (`Char_Siren.Hands_Siren.SkeletalMeshSocket_0` on `R_Weapon_Bone`), falling back to `[0.0; 3]` when absent or
+/// non-finite (**UNVERIFIED**).
+fn hands_weapon_socket_offset(native: &NativeSkeletalMesh) -> [f32; 3] {
+    native
+        .sockets
+        .iter()
+        .find(|s| s.socket_name.eq_ignore_ascii_case("Weapon"))
+        .map(|s| s.relative_location)
+        .filter(|loc| loc.iter().all(|c| c.is_finite()))
+        .unwrap_or([0.0; 3])
+}
+
 /// Decodes Maya's native first-person arms (`Char_Siren.Hands_Siren`) directly from `GD_Siren_Streaming_SF.upk`
 /// using `ow_assets::skeletal_lods::lod0_to_skeletal_mesh`, binds native `.upk` `AnimSequence` clips via
 /// `ow_assets::anim_seq::load_siren_hands_anim_sets` (falling back to procedural 2-bone IK only if native clip
@@ -2020,6 +2079,15 @@ pub fn load_native_maya_arms(
         .filter(|m| m.base.normal.is_some() || m.gpu_normal.is_some())
         .count();
 
+    let weapon_socket_offset = hands_weapon_socket_offset(&native);
+    let unarmed_intro = load_glacial_unarmed_intro_clip(cooked, defs, scene, &native.mesh);
+    if let Some(intro) = unarmed_intro.as_ref() {
+        println!(
+            "arms: Glacial opening wake-up clip bound ({GLACIAL_UNARMED_HANDS_SET}.{}, {} frames @ {} fps)",
+            intro.name, intro.frame_count, intro.frame_rate
+        );
+    }
+
     let loaded_native_clips = load_siren_hands_anim_sets(cooked)
         .ok()
         .map(|sets| build_native_hands_clips(&native.mesh, &sets))
@@ -2071,7 +2139,10 @@ pub fn load_native_maya_arms(
         has_phaselock_fail,
     };
 
-    let layer = ArmsLayer::new(arms).with_material_specs(material_specs);
+    let layer = ArmsLayer::new(arms)
+        .with_material_specs(material_specs)
+        .with_weapon_socket_offset(weapon_socket_offset)
+        .with_unarmed_intro_clip(unarmed_intro);
     Ok((layer, report))
 }
 
@@ -4404,5 +4475,115 @@ mod w2_tests {
                 .expect("HDR Rgba16Float LoadoutVisuals attach");
             assert_eq!(visuals.target_format(), Some(wgpu::TextureFormat::Rgba16Float));
         }
+    }
+
+    #[test]
+    fn hands_weapon_socket_offset_and_glacial_scene_detection_work_on_synthetic_data() {
+        let mut native = synthetic_nongestalt_native_mesh();
+        assert_eq!(hands_weapon_socket_offset(&native), [0.0, 0.0, 0.0]);
+
+        native.sockets.push(SkeletalSocket::new(
+            "Weapon",
+            "R_Weapon_Bone",
+            [-0.25, -0.30, -0.60],
+            Rotator::new(0, 16384, 0),
+            [1.0, 1.0, 1.0],
+        ));
+        assert_eq!(hands_weapon_socket_offset(&native), [-0.25, -0.30, -0.60]);
+
+        // Non-finite socket coordinates fall back safely to zero.
+        native.sockets.last_mut().unwrap().relative_location = [f32::NAN, 0.0, 0.0];
+        assert_eq!(hands_weapon_socket_offset(&native), [0.0, 0.0, 0.0]);
+
+        let glacial = Scene::empty("Glacial_P", SceneAssets::new(std::path::PathBuf::from(".")));
+        let sanctuary = Scene::empty("Sanctuary_P", SceneAssets::new(std::path::PathBuf::from(".")));
+        assert!(is_glacial_scene(&glacial));
+        assert!(!is_glacial_scene(&sanctuary));
+    }
+
+    #[test]
+    #[ignore = "requires local Borderlands 2 installation"]
+    fn real_install_verifies_glacial_wakeup_clip_and_dahl_starter_pistol_socket() {
+        use std::path::PathBuf;
+
+        let root = std::env::var_os("OPENWILLOW_BL2")
+            .or_else(|| std::env::var_os("OW_BL2_ROOT"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2"));
+        let cooked = ow_core::install::cooked_or_join(&root).expect("cooked dir");
+        let mut defs = DefStore::open(
+            cooked.clone(),
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .expect("DefStore");
+        let mut space = ObjectSpace::new();
+        let scene = Scene::empty("Glacial_P", SceneAssets::new(cooked.clone()));
+        let mut library = MaterialLibrary::default();
+
+        let (mut arms_layer, _rep) =
+            load_native_maya_arms(&cooked, &mut defs, &mut space, &scene, &mut library)
+                .expect("load_native_maya_arms on Glacial_P");
+        assert!(
+            arms_layer.has_unarmed_intro_clip(),
+            "Glacial_P must bind Anim_Glacial.Anim_UnarmedHands.ClaptrapIntro"
+        );
+        let sock = arms_layer.arms().weapon_socket_offset();
+        assert!(
+            (sock[2] - (-0.63329196)).abs() < 1e-4,
+            "Hands_Siren Weapon socket Z offset must match cooked SkeletalMeshSocket_0, got {sock:?}"
+        );
+
+        // Unarmed entry automatically plays ClaptrapIntro at UNARMED_PLAYER_VIEW_OFFSET_UU = [0,0,0].
+        arms_layer.set_unarmed(true);
+        assert_eq!(arms_layer.active_action().action, ArmsAction::Equip);
+        assert_eq!(
+            arms_layer.active_action().clip.as_deref(),
+            Some(GLACIAL_UNARMED_INTRO_CLIP)
+        );
+        assert_eq!(arms_layer.effective_player_view_offset(), [0.0, 0.0, 0.0]);
+
+        // Advance past the 30.07 s clip -> settles onto normal unarmed idle (hands off-screen).
+        let _ = arms_layer.arms_mut().advance_steps(1900, 1.0 / 60.0).expect("finish intro");
+        assert_eq!(arms_layer.action(), ArmsAction::Idle);
+
+        // Equipping Dahl starter pistol uses cooked [20, 4, 2] PlayerViewOffset & valid Muzzle socket.
+        arms_layer.set_unarmed(false);
+        arms_layer.set_weapon_family(WeaponFamily::Pistol);
+        assert_eq!(arms_layer.effective_player_view_offset(), [20.0, 4.0, 2.0]);
+        let slot = crate::loadout::roll_bl2_starter_pistol(&cooked, 1, crate::loadout::DEFAULT_LOADOUT_SEED)
+            .expect("roll starter pistol");
+        let mut base_cache = DetMap::new();
+        let (weap_slot, wrep) = assemble_weapon_slot_visual(
+            0,
+            &slot,
+            &mut defs,
+            &mut space,
+            &scene,
+            &mut library,
+            &mut base_cache,
+        )
+        .expect("assemble starter pistol");
+        assert!(wrep.has_muzzle_socket);
+        let vis = LoadoutVisuals::new(vec![Some(weap_slot)]);
+        let view = ViewPose {
+            eye: [0.0; 3],
+            rotation: Rotator::default(),
+            fly: false,
+        };
+        let pose = arms_layer.arms_mut().advance_steps(30, 1.0 / 60.0).expect("pistol idle");
+        let placement = arms_layer.arms().placement(&pose, &view).expect("placement");
+        let bone = crate::anim::gpu::bone_world_affine(
+            &arms_layer.arms().skeleton,
+            &pose,
+            &placement,
+            "R_Weapon_Bone",
+        )
+        .expect("R_Weapon_Bone");
+        let world = vis
+            .compute_weapon_world_aligned(&view, Some(&bone), true, ([0.0; 3], [0.0; 3]))
+            .expect("weapon world");
+        assert!(world.is_finite());
+        assert!(vis.active_slot().unwrap().muzzle_world_position(&world).is_some());
     }
 }
