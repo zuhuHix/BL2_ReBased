@@ -60,6 +60,7 @@ use crate::sim::{HudSnapshot, LoadoutHudView, MovieStatus, Snapshot, UiSnapshot}
 use crate::skills_movie::{
     Bl2SkillsDriver, SKILLS_PREWARM_FRAMES, SkillsHitTarget, SkillsMovieMetadata,
 };
+use crate::titlecard_textures::TitleCardTextureRenderer;
 use crate::ui::{
     CachedLayerRef, DEFAULT_VIEWPORT_SIZE, Hud3dWarp, HudWarpRegion, Menu3dTilt, RuffleMoviePlayer,
     UiCompositor, UiScaleMode, recommended_ui_render_size, rewrite_swf_stage_rect,
@@ -1308,6 +1309,9 @@ impl HudTextureCache {
 pub struct WindowedUiLayer {
     compositor: Option<UiCompositor>,
     queue: Option<wgpu::Queue>,
+    target_format: Option<wgpu::TextureFormat>,
+    titlecard_renderer: Option<TitleCardTextureRenderer>,
+    last_boss_card_used_cooked: bool,
     player: Option<RuffleMoviePlayer>,
     pending_movies: Vec<MovieDescriptor>,
     pending_bl2_hud: Option<PendingBl2Hud>,
@@ -1411,6 +1415,9 @@ impl WindowedUiLayer {
         Self {
             compositor: None,
             queue: None,
+            target_format: None,
+            titlecard_renderer: None,
+            last_boss_card_used_cooked: false,
             player: None,
             pending_movies: Vec::new(),
             pending_bl2_hud: None,
@@ -1672,6 +1679,29 @@ impl WindowedUiLayer {
     pub fn with_cooked_dir(mut self, cooked: PathBuf) -> Self {
         self.cooked_dir = Some(cooked);
         self
+    }
+
+    /// Optional cooked `Prop_TitleCard_02` GPU title-card renderer (lane L6-5; initialized lazily
+    /// on the first boss intro card when `cooked_dir` is available).
+    pub fn titlecard_renderer(&self) -> Option<&TitleCardTextureRenderer> {
+        self.titlecard_renderer.as_ref()
+    }
+
+    /// Mutable access to the cooked `Prop_TitleCard_02` GPU title-card renderer (lane L6-5).
+    pub fn titlecard_renderer_mut(&mut self) -> Option<&mut TitleCardTextureRenderer> {
+        self.titlecard_renderer.as_mut()
+    }
+
+    /// Installs a caller-constructed [`TitleCardTextureRenderer`] (used by tests to verify cooked
+    /// title-card dispatch without requiring a local game install).
+    pub fn set_titlecard_renderer(&mut self, renderer: TitleCardTextureRenderer) {
+        self.titlecard_renderer = Some(renderer);
+    }
+
+    /// True if the last active boss intro frame rendered via cooked `Prop_TitleCard_02` GPU
+    /// textures rather than the `$WillowCompact` vector fallback in `HUD.swf`.
+    pub const fn last_boss_card_used_cooked(&self) -> bool {
+        self.last_boss_card_used_cooked
     }
 
     /// Updates the ground-loot comparison item card synchronized onto [`Bl2HudDriver`]
@@ -3327,6 +3357,9 @@ impl WindowedUiLayer {
         self.prewarm_inventory_key = None;
         self.compositor = Some(UiCompositor::new(device, format));
         self.queue = Some(queue.clone());
+        self.target_format = Some(format);
+        self.titlecard_renderer = None;
+        self.last_boss_card_used_cooked = false;
         let target_size = (initial_size.0.max(1), initial_size.1.max(1));
         let render_size = self.ui_render_size(target_size);
         self.last_size = render_size;
@@ -3876,6 +3909,55 @@ impl WindowedUiLayer {
             return Ok(None);
         }
         let inventory_open = inventory_ui.is_some();
+
+        // Lane L6-5: When an active boss intro card has cooked `Prop_TitleCard_02` textures
+        // available for `card.boss_id`, composite them directly onto the swapchain and keep
+        // `HUD.swf` (and its stand-in `$WillowCompact` boss banner) hidden during cinematic mode.
+        // Headless/synthetic runs or bosses without cooked textures fall through cleanly to the
+        // existing `$WillowCompact` vector fallback.
+        if !inventory_open
+            && size.0 > 0
+            && size.1 > 0
+            && let Some(card) = bl2_state.and_then(|s| s.boss_intro_card.as_ref())
+        {
+            if let (Some(queue), Some(format)) = (self.queue.as_ref(), self.target_format) {
+                if self.titlecard_renderer.is_none() && self.cooked_dir.is_some() {
+                    self.titlecard_renderer = Some(TitleCardTextureRenderer::new(
+                        device,
+                        queue,
+                        format,
+                        self.cooked_dir.clone(),
+                    ));
+                }
+                if let Some(renderer) = self.titlecard_renderer.as_mut() {
+                    let map_hint = self.status_tabs.map().map_name.trim();
+                    if !map_hint.is_empty() {
+                        renderer.set_active_map(Some(map_hint.to_string()));
+                    }
+                    if renderer.ensure_boss_loaded(device, queue, &card.boss_id)
+                        && renderer.encode(queue, encoder, target, size, card)
+                    {
+                        self.last_boss_card_used_cooked = true;
+                        self.hud_cache.invalidate();
+                        return Ok(self.player.as_mut().map(|player| {
+                            collect_ui_snapshot(
+                                player,
+                                &self.watched_vars,
+                                self.total_callbacks,
+                                self.last_step_callbacks,
+                                self.post_widget_init_due,
+                                self.last_error.clone(),
+                            )
+                        }));
+                    }
+                }
+            }
+            self.last_boss_card_used_cooked = false;
+        } else if self.last_boss_card_used_cooked {
+            self.last_boss_card_used_cooked = false;
+            self.hud_cache.invalidate();
+        }
+
         let active_tab = self.status_tabs.active_tab();
         let wants_native_skills = inventory_open
             && active_tab == StatusMenuTab::Skills
@@ -7430,5 +7512,117 @@ mod tests {
             assert!(driver.tick(&mut player, &state, 0.25).unwrap());
         }
         assert!(!driver.has_active_subtitle_pagination());
+    }
+
+    #[test]
+    fn cooked_titlecard_renderer_takes_over_boss_card_and_preserves_fallback_for_unknown_boss() {
+        let instance = wgpu::Instance::new(
+            wgpu::InstanceDescriptor::new_without_display_handle_from_env(),
+        );
+        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            ..Default::default()
+        }))
+        .ok()
+        .or_else(|| {
+            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        });
+        let Some(adapter) = adapter else {
+            return;
+        };
+        let Ok((device, queue)) =
+            block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        else {
+            return;
+        };
+
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let mut layer = WindowedUiLayer::new();
+        layer.attach(&device, &queue, format, (256, 144)).unwrap();
+
+        let mut names_rgba = vec![0u8; 32 * 32 * 4];
+        for y in 4..12 {
+            for x in 4..28 {
+                let i = (y * 32 + x) * 4;
+                names_rgba[i..i + 4].copy_from_slice(&[0, 150, 255, 255]);
+            }
+        }
+        let synth = crate::titlecard_textures::CookedBossTitleCardAssets {
+            boss_slug: "synth_cooked_boss".to_string(),
+            names_texture: crate::titlecard_textures::DecodedRgbaTexture::new(32, 32, names_rgba)
+                .unwrap(),
+            background_texture: None,
+            shared_grunge_texture: None,
+            title_params: crate::titlecard_textures::TcTextOverlayParams::default(),
+            flavor_params: crate::titlecard_textures::TcTextOverlayParams::default_flavor(),
+            background_params: crate::titlecard_textures::TcBackgroundParams::default(),
+            source_package: "Synth_Dynamic.upk".to_string(),
+        };
+        let mut renderer = TitleCardTextureRenderer::new(&device, &queue, format, None);
+        renderer.upload_boss(&device, &queue, &synth);
+        layer.set_titlecard_renderer(renderer);
+
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("ui_layer cooked titlecard test target"),
+            size: wgpu::Extent3d {
+                width: 256,
+                height: 144,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let mut state = sample_state();
+        state.boss_intro_card = Some(crate::overlay::BossIntroCardView {
+            boss_id: "synth_cooked_boss".to_string(),
+            title: "SYNTH COOKED BOSS".to_string(),
+            tagline: String::new(),
+            theme: crate::overlay::BossIntroCardTheme::ArcticBeast,
+            progress: 0.25,
+            freeze_alpha: 1.0,
+        });
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        layer
+            .encode_with_bl2_ui(&device, &mut enc, &view, (256, 144), 1.0 / 60.0, None, Some(&state), None)
+            .unwrap();
+        queue.submit([enc.finish()]);
+        assert!(
+            layer.last_boss_card_used_cooked(),
+            "loaded cooked boss must render via TitleCardTextureRenderer"
+        );
+        assert_eq!(
+            layer.ruffle_renders_total(),
+            0,
+            "HUD.swf must not be rendered while cooked title card is active"
+        );
+
+        // Unknown boss without cooked textures falls back cleanly (last_boss_card_used_cooked == false).
+        state.boss_intro_card = Some(crate::overlay::BossIntroCardView {
+            boss_id: "unloaded_boss".to_string(),
+            title: "UNLOADED BOSS".to_string(),
+            tagline: String::new(),
+            theme: crate::overlay::BossIntroCardTheme::CrimsonBandit,
+            progress: 0.25,
+            freeze_alpha: 1.0,
+        });
+        let mut enc2 = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        layer
+            .encode_with_bl2_ui(&device, &mut enc2, &view, (256, 144), 1.0 / 60.0, None, Some(&state), None)
+            .unwrap();
+        queue.submit([enc2.finish()]);
+        assert!(
+            !layer.last_boss_card_used_cooked(),
+            "boss without cooked textures must fall back cleanly"
+        );
     }
 }

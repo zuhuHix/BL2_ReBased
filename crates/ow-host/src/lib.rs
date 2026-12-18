@@ -21,6 +21,7 @@ pub mod sim;
 pub mod stats;
 pub mod ui;
 pub mod terrain_draw;
+pub mod titlecard_textures;
 pub mod vfx;
 pub mod challenges_movie;
 pub mod fast_travel_movie;
