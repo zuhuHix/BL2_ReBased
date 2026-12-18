@@ -60,8 +60,15 @@ pub const OUT_VERTEX_BYTES: u64 = 48;
 const UV_VERTEX_BYTES: u64 = 16;
 /// Bytes of the compute uniform: the placement (mat4) and the vertex count (vec4<u32>).
 const PARAMS_BYTES: u64 = 80;
-/// Bytes of the draw uniform: view-projection, sun dir, sun, sky upper, sky lower, exposure, colour, camera eye.
-const GLOBALS_BYTES: u64 = 176;
+/// Bytes of the draw uniform: view-projection (64) + 13 vec4 rows (208) = 272 bytes.
+const GLOBALS_BYTES: u64 = 272;
+/// Default neutral cool sky rim colour `[r, g, b, blend_weight]` when neither explicit `set_rim_color`
+/// nor cooked `Lighting::rim_color` (`PostProcessSettings.RimShader_Color`) is active (`UNVERIFIED`).
+pub const DEFAULT_SKINNED_RIM_COLOR: [f32; 4] = [0.55, 0.72, 0.96, 1.0];
+/// Minimum camera eye distance (uu) before skinned meshes receive world height fog so first-person
+/// viewmodels (arms and held weapons) stay crisp and fog-free while world actors and loot containers
+/// blend into scene fog (`UNVERIFIED` host heuristic).
+pub const SKINNED_HEIGHT_FOG_MIN_DIST_UU: f32 = 140.0;
 /// Bytes of the per-section material uniform (25 `vec4<f32>` rows = 400 bytes).
 const MATERIAL_BYTES: u64 = 400;
 /// Default grazing-angle comic ink contour strength on skinned meshes (`UNVERIFIED` host stylized shading).
@@ -129,14 +136,32 @@ fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {
 
 struct Globals {
     view_proj: mat4x4<f32>,
+    // xyz = direction toward sun (Z-up), w = fog_start (uu)
     sun_dir: vec4<f32>,
+    // xyz = sun linear colour * brightness, w = fog_end (uu; legacy linear fallback when fog_density == 0)
     sun: vec4<f32>,
+    // xyz = sky upper hemisphere linear colour * brightness, w = fog_max_opacity (0..1)
     sky_upper: vec4<f32>,
+    // xyz = sky lower hemisphere linear colour * brightness, w = fog_height (world Z uu)
     sky_lower: vec4<f32>,
+    // x = exposure, y = fog_density (1/uu), z = fog_height_falloff (1/uu), w = fog_inscatter_strength
     params: vec4<f32>,
+    // xyz = flat fallback colour, w = emissive_scale (>= 0.0, default 1.0)
     color: vec4<f32>,
     // xyz = camera world eye position, w > 0.5 when valid
     camera_pos: vec4<f32>,
+    // xyz = primary linear height-fog colour, w = primary fog extinction_distance (uu)
+    fog_color: vec4<f32>,
+    // x = primary fog is_slab (0/1), y = foot_ground_z (uu), z = foot_ground_enabled (0/1), w = unused
+    fog_flags: vec4<f32>,
+    // xyz = secondary stacked height-fog linear RGB colour, w = secondary fog_max_opacity (0.0 disables)
+    fog2_color_max: vec4<f32>,
+    // x = fog2_start (uu), y = fog2_density (1/uu), z = fog2_height (world Z uu), w = fog2_height_falloff (1/uu)
+    fog2_params: vec4<f32>,
+    // x = fog2_is_slab (0/1), y = fog2_extinction_distance (uu), z/w = unused
+    fog2_extra: vec4<f32>,
+    // xyz = cooked/neutral RimShader_Color linear RGB, w = blend weight (0..1)
+    rim_color: vec4<f32>,
 };
 
 struct SkinMaterial {
@@ -314,6 +339,185 @@ fn compute_decal_uv(uv1: vec2<f32>, sp: vec4<f32>, rot: f32) -> vec2<f32> {
     let p = uv1 + sp.zw - vec2<f32>(0.5, 0.5);
     let r = vec2<f32>(c * p.x - s * p.y + 0.5, s * p.x + c * p.y + 0.5);
     return r * sp.xy + (vec2<f32>(1.0, 1.0) - sp.xy) * 0.5;
+}
+
+// Clean-room multi-layer UE3 Height Fog matching `crate::render` (`UNVERIFIED` host approximation).
+const SLAB_TAPER_RATE: f32 = 1.0 / 900.0;
+
+fn eval_height_fog_factor(
+    eye_z: f32,
+    frag_z: f32,
+    dist: f32,
+    fog_start: f32,
+    fog_end: f32,
+    fog_max: f32,
+    fog_height: f32,
+    fog_falloff: f32,
+    fog_density: f32,
+    is_slab: f32,
+    extinction_dist: f32,
+) -> f32 {
+    if (fog_max <= 0.0 || dist <= fog_start) {
+        return 0.0;
+    }
+    let eff_dist = select(dist, min(dist, extinction_dist), extinction_dist > fog_start);
+    let d_eff = max(eff_dist - fog_start, 0.0);
+    if (d_eff <= 0.0) {
+        return 0.0;
+    }
+    if (fog_density <= 0.0) {
+        if (fog_end <= fog_start) {
+            return 0.0;
+        }
+        return clamp(d_eff / (fog_end - fog_start), 0.0, 1.0) * fog_max;
+    }
+    let ray_z = (frag_z - eye_z) / max(dist, 1e-4);
+    let start_z = eye_z + ray_z * fog_start;
+    let end_z = eye_z + ray_z * eff_dist;
+    if (is_slab > 0.5) {
+        let z_min = min(start_z, end_z);
+        let z_max = max(start_z, end_z);
+        let dz_abs = z_max - z_min;
+        var avg_weight = 1.0;
+        if (z_max <= fog_height) {
+            avg_weight = 1.0;
+        } else if (z_min >= fog_height) {
+            let base_atten = exp(-clamp(SLAB_TAPER_RATE * (z_min - fog_height), 0.0, 20.0));
+            let x = clamp(SLAB_TAPER_RATE * dz_abs, 0.0, 20.0);
+            var seg = 1.0;
+            if (x < 1e-4) {
+                seg = 1.0 - 0.5 * x + (x * x) / 6.0;
+            } else {
+                seg = (1.0 - exp(-x)) / x;
+            }
+            avg_weight = base_atten * seg;
+        } else if (dz_abs < 1e-4) {
+            avg_weight = 1.0;
+        } else {
+            let w_below = (fog_height - z_min) / dz_abs;
+            let w_above = (z_max - fog_height) / dz_abs;
+            let x = clamp(SLAB_TAPER_RATE * (z_max - fog_height), 0.0, 20.0);
+            var seg = 1.0;
+            if (x < 1e-4) {
+                seg = 1.0 - 0.5 * x + (x * x) / 6.0;
+            } else {
+                seg = (1.0 - exp(-x)) / x;
+            }
+            avg_weight = w_below + w_above * seg;
+        }
+        let optical_depth = max(fog_density * d_eff * avg_weight, 0.0);
+        let factor = 1.0 - exp(-min(optical_depth, 40.0));
+        return clamp(factor, 0.0, fog_max);
+    }
+    let dz = end_z - start_z;
+    let falloff = max(fog_falloff, 0.0);
+    let start_exp = clamp(falloff * (start_z - fog_height), -2.0, 20.0);
+    let start_density = fog_density * exp(-start_exp);
+    let x = clamp(falloff * dz, -20.0, 20.0);
+    var line_integral = 1.0;
+    if (abs(x) < 1e-4) {
+        line_integral = 1.0 - 0.5 * x + (x * x) / 6.0;
+    } else {
+        line_integral = (1.0 - exp(-x)) / x;
+    }
+    let optical_depth = max(start_density * d_eff * line_integral, 0.0);
+    let factor = 1.0 - exp(-min(optical_depth, 40.0));
+    return clamp(factor, 0.0, fog_max);
+}
+
+fn eval_fog_inscatter_color(
+    fog_color: vec3<f32>,
+    ray_dir: vec3<f32>,
+    sun_dir_raw: vec3<f32>,
+    sun_rgb: vec3<f32>,
+    exposure: f32,
+    inscatter_strength: f32,
+) -> vec3<f32> {
+    if (inscatter_strength <= 0.0) {
+        return fog_color;
+    }
+    let sun_len = length(sun_dir_raw);
+    if (sun_len <= 1e-6) {
+        return fog_color;
+    }
+    let sun_dir = sun_dir_raw / sun_len;
+    let cos_angle = max(dot(ray_dir, sun_dir), 0.0);
+    let scatter = pow(cos_angle, 6.0) * clamp(inscatter_strength, 0.0, 1.0);
+    let sun_lit = clamp(sun_rgb * exposure * vec3<f32>(1.15, 0.98, 0.78), vec3<f32>(0.0), vec3<f32>(1.2));
+    let inscatter_target = max(fog_color, sun_lit);
+    return mix(fog_color, inscatter_target, scatter);
+}
+
+struct CombinedFog {
+    factor: f32,
+    color: vec3<f32>,
+};
+
+fn eval_combined_height_fog(eye_z: f32, frag_z: f32, dist: f32, ray_dir: vec3<f32>) -> CombinedFog {
+    let fog_start = globals.sun_dir.w;
+    let fog_end = globals.sun.w;
+    let fog_max = clamp(globals.sky_upper.w, 0.0, 1.0);
+    let fog_height = globals.sky_lower.w;
+    let fog_density = globals.params.y;
+    let fog_falloff = globals.params.z;
+    let fog_inscatter = globals.params.w;
+    let fog_is_slab = globals.fog_flags.x;
+    let fog_extinction = globals.fog_color.w;
+
+    let fog2_max = clamp(globals.fog2_color_max.w, 0.0, 1.0);
+    if (fog_max <= 0.0 && fog2_max <= 0.0) {
+        return CombinedFog(0.0, globals.fog_color.rgb);
+    }
+
+    let f1 = eval_height_fog_factor(
+        eye_z,
+        frag_z,
+        dist,
+        fog_start,
+        fog_end,
+        fog_max,
+        fog_height,
+        fog_falloff,
+        fog_density,
+        fog_is_slab,
+        fog_extinction,
+    );
+    var f2 = 0.0;
+    if (fog2_max > 0.0) {
+        f2 = eval_height_fog_factor(
+            eye_z,
+            frag_z,
+            dist,
+            globals.fog2_params.x,
+            globals.fog2_params.x + 25000.0,
+            fog2_max,
+            globals.fog2_params.z,
+            globals.fog2_params.w,
+            globals.fog2_params.y,
+            globals.fog2_extra.x,
+            globals.fog2_extra.y,
+        );
+    }
+    let combined_cap = select(
+        fog_max,
+        clamp(1.0 - (1.0 - fog_max) * (1.0 - fog2_max), 0.0, 0.98),
+        fog2_max > 0.0,
+    );
+    let factor = clamp(1.0 - (1.0 - f1) * (1.0 - f2), 0.0, combined_cap);
+    if (factor <= 0.0) {
+        return CombinedFog(0.0, globals.fog_color.rgb);
+    }
+    let w_sum = max(f1 + f2, 1e-5);
+    let base_color = (globals.fog_color.rgb * f1 + globals.fog2_color_max.rgb * f2) / w_sum;
+    let fog_rgb = eval_fog_inscatter_color(
+        base_color,
+        ray_dir,
+        globals.sun_dir.xyz,
+        globals.sun.rgb,
+        globals.params.x,
+        fog_inscatter,
+    );
+    return CombinedFog(factor, fog_rgb);
 }
 
 @fragment
@@ -581,13 +785,18 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                     * spec_tint;
             }
 
-            // Borderlands 2 sky-tinted comic rim lighting on weapon & character silhouettes.
+            // Borderlands 2 sky-tinted comic rim lighting using cooked/neutral `rim_color`.
             if (rim_strength > 0.0) {
                 let rim_fresnel = pow(max(1.0 - ndotv_shaded, 0.0), 3.0);
                 let up_bias = clamp(shaded_n.z * 0.45 + 0.65, 0.25, 1.0);
                 let sun_bias = select(0.65, 0.55 + 0.45 * max(dot(shaded_n, sun_u), 0.0), has_sun);
-                let rim_color = globals.sky_upper.rgb * 0.85 + globals.sun.rgb * 0.30;
-                rim_rgb = rim_color * globals.params.x * (rim_fresnel * up_bias * sun_bias * rim_strength * ao_spec);
+                var rim_base = globals.sky_upper.rgb * 0.85 + globals.sun.rgb * 0.30;
+                if (globals.rim_color.w > 0.0) {
+                    let rim_w = clamp(globals.rim_color.w, 0.0, 1.0);
+                    let rim_tint = globals.rim_color.rgb * (0.45 + 0.55 * up_bias);
+                    rim_base = mix(rim_base, rim_tint, rim_w);
+                }
+                rim_rgb = rim_base * globals.params.x * (rim_fresnel * up_bias * sun_bias * rim_strength * ao_spec);
             }
         }
 
@@ -608,11 +817,12 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
 
     // Emissive glow: hue-preserving HDR boost (> 1.0 linear ready for bloom, crisp in SDR; UNVERIFIED).
     // On Master_Gun without a separate emissive texture, p_NormalScopesEmissive.b masks p_EmissiveColor.
+    let emis_scale = max(globals.color.w, 0.0);
     var emis_rgb = vec3<f32>(0.0, 0.0, 0.0);
-    if (material.flags.w <= 0.5) {
+    if (material.flags.w <= 0.5 && emis_scale > 0.0) {
         if (material.mg_flags.x > 0.5 && material.flags.z <= 0.5) {
             if (material.flags.y > 0.5) {
-                let raw_mg_emis = max(material.emissive_and_clip.rgb * norm_sample.b, vec3<f32>(0.0));
+                let raw_mg_emis = max(material.emissive_and_clip.rgb * norm_sample.b * emis_scale, vec3<f32>(0.0));
                 let boosted = raw_mg_emis * 1.25;
                 let peak_e = max(boosted.r, max(boosted.g, boosted.b));
                 if (peak_e > 1.8) {
@@ -623,7 +833,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             }
         } else {
             let emis_tex = select(vec3<f32>(1.0, 1.0, 1.0), emis_sample, material.flags.z > 0.5);
-            let raw_emis = max(emis_tex * material.emissive_and_clip.rgb, vec3<f32>(0.0));
+            let raw_emis = max(emis_tex * material.emissive_and_clip.rgb * emis_scale, vec3<f32>(0.0));
             let boosted = raw_emis * 1.15;
             let peak_e = max(boosted.r, max(boosted.g, boosted.b));
             if (peak_e > 1.4) {
@@ -634,10 +844,29 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         }
     }
 
-    var out_rgb = base_rgb * light + spec_rgb + rim_rgb + emis_rgb;
+    // Subtle grounded ambient-occlusion darkening near feet for world story actors (UNVERIFIED).
+    var ground_ao = 1.0;
+    if (globals.fog_flags.z > 0.5) {
+        let h_above = max(in.world_pos.z - globals.fog_flags.y, 0.0);
+        let foot_t = smoothstep(0.0, 28.0, h_above);
+        ground_ao = mix(0.68, 1.0, foot_t);
+    }
+
+    var out_rgb = (base_rgb * light + spec_rgb) * ground_ao + rim_rgb + emis_rgb;
     if (ink_alpha > 0.0) {
         let ink_color = vec3<f32>(0.025, 0.025, 0.032);
         out_rgb = mix(out_rgb, ink_color, ink_alpha);
+    }
+
+    // World height fog gated on `eye_dist > 140.0` so first-person arms/weapons NEVER fog while
+    // world actors and loot containers blend naturally into the active map's mist (UNVERIFIED).
+    let fog_max = clamp(globals.sky_upper.w, 0.0, 1.0);
+    let fog2_max = clamp(globals.fog2_color_max.w, 0.0, 1.0);
+    if (has_eye && (fog_max > 0.0 || fog2_max > 0.0) && eye_dist > 140.0) {
+        let fog = eval_combined_height_fog(globals.camera_pos.z, in.world_pos.z, eye_dist, -v_dir);
+        if (fog.factor > 0.0) {
+            out_rgb = mix(out_rgb, fog.color, fog.factor);
+        }
     }
     return vec4<f32>(out_rgb, 1.0);
 }
@@ -1871,7 +2100,7 @@ impl SkinnedSharedPipelines {
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: DEPTH_FORMAT,
                 depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Greater),
+                depth_compare: Some(wgpu::CompareFunction::GreaterEqual),
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
@@ -1957,6 +2186,10 @@ pub struct SkinnedMesh {
     material_groups: Vec<wgpu::BindGroup>,
     depth: Option<(wgpu::TextureView, u32, u32)>,
     color: [f32; 3],
+    height_fog: Option<crate::render::FogParams>,
+    rim_color: Option<[f32; 4]>,
+    emissive_scale: f32,
+    foot_ground_z: Option<f32>,
 }
 
 impl SkinnedMesh {
@@ -2184,6 +2417,10 @@ impl SkinnedMesh {
             material_groups: Vec::new(),
             depth: None,
             color: SKIN_COLOR,
+            height_fog: None,
+            rim_color: None,
+            emissive_scale: 1.0,
+            foot_ground_z: None,
         })
     }
 
@@ -2723,25 +2960,122 @@ impl SkinnedMesh {
         self.color = color;
     }
 
-    /// Writes the draw's view-projection, lighting, colour, and recovered camera eye, for [`SkinnedMesh::draw_in`]
-    /// (call before the pass).
+    /// Sets an explicit world height-fog override for this skinned mesh (`None` inherits `lighting.fog`
+    /// passed to [`SkinnedMesh::set_view`]; gated on `eye_dist > 140.0` in WGSL so first-person viewmodels
+    /// never fog; **UNVERIFIED**).
+    pub fn set_height_fog(&mut self, fog: Option<crate::render::FogParams>) {
+        self.height_fog = fog;
+    }
+
+    /// Sets an explicit linear RGB grazing rim colour `[r, g, b, blend_weight]` (`None` inherits
+    /// `lighting.rim_color()` or [`DEFAULT_SKINNED_RIM_COLOR`]; **UNVERIFIED**).
+    pub fn set_rim_color(&mut self, rim_color: Option<[f32; 4]>) {
+        self.rim_color = rim_color.map(|rc| {
+            let clean = |v: f32, hi: f32, fb: f32| {
+                if v.is_finite() { v.clamp(0.0, hi) } else { fb }
+            };
+            [
+                clean(rc[0], 16.0, DEFAULT_SKINNED_RIM_COLOR[0]),
+                clean(rc[1], 16.0, DEFAULT_SKINNED_RIM_COLOR[1]),
+                clean(rc[2], 16.0, DEFAULT_SKINNED_RIM_COLOR[2]),
+                clean(rc[3], 1.0, 1.0),
+            ]
+        });
+    }
+
+    /// Sets the runtime emissive intensity multiplier (`p_EmissiveScale`, default `1.0`; non-finite or
+    /// negative values clamp cleanly to `0.0`; **UNVERIFIED**).
+    pub fn set_emissive_scale(&mut self, scale: f32) {
+        self.emissive_scale = if scale.is_finite() && scale >= 0.0 {
+            scale.min(64.0)
+        } else {
+            0.0
+        };
+    }
+
+    /// Enables or disables subtle near-foot grounded ambient-occlusion darkening relative to world
+    /// ground surface `ground_z` (`None` disables; **UNVERIFIED**).
+    pub fn set_foot_grounding(&mut self, ground_z: Option<f32>) {
+        self.foot_ground_z = ground_z.filter(|z| z.is_finite());
+    }
+
+    /// Writes the draw's view-projection, lighting, colour, recovered camera eye, height fog, rim colour,
+    /// and emissive scale, for [`SkinnedMesh::draw_in`] (call before the pass).
     pub fn set_view(&self, queue: &wgpu::Queue, view_proj: &Mat4, lighting: &Lighting) {
-        let mut globals = palette_bytes(std::slice::from_ref(view_proj));
-        for v3 in [
-            lighting.sun_direction,
-            lighting.sun,
-            lighting.sky_upper,
-            lighting.sky_lower,
-        ] {
-            globals.extend(floats(&[v3[0], v3[1], v3[2], 0.0]));
-        }
-        globals.extend(floats(&[lighting.exposure, 0.0, 0.0, 0.0]));
-        globals.extend(floats(&[self.color[0], self.color[1], self.color[2], 1.0]));
+        let fog = self.height_fog.unwrap_or(lighting.fog).sanitized();
+        let fog2 = fog.secondary.map(crate::render::FogLayerParams::sanitized);
+        let rim_color = self
+            .rim_color
+            .or_else(|| {
+                lighting
+                    .rim_color()
+                    .map(|rc| [rc[0], rc[1], rc[2], crate::render::DEFAULT_RIM_COLOR_BLEND])
+            })
+            .unwrap_or(DEFAULT_SKINNED_RIM_COLOR);
         let (eye, has_eye) = match camera_eye_from_view_proj(view_proj) {
             Some(e) => (e, 1.0f32),
             None => ([0.0; 3], 0.0f32),
         };
-        globals.extend(floats(&[eye[0], eye[1], eye[2], has_eye]));
+        let (foot_z, foot_en) = match self.foot_ground_z {
+            Some(z) => (z, 1.0f32),
+            None => (0.0f32, 0.0f32),
+        };
+
+        let mut globals = palette_bytes(std::slice::from_ref(view_proj));
+        globals.extend(floats(&[
+            lighting.sun_direction[0],
+            lighting.sun_direction[1],
+            lighting.sun_direction[2],
+            fog.start,
+            lighting.sun[0],
+            lighting.sun[1],
+            lighting.sun[2],
+            fog.end,
+            lighting.sky_upper[0],
+            lighting.sky_upper[1],
+            lighting.sky_upper[2],
+            fog.max_opacity,
+            lighting.sky_lower[0],
+            lighting.sky_lower[1],
+            lighting.sky_lower[2],
+            fog.height,
+            lighting.exposure,
+            fog.density,
+            fog.height_falloff,
+            fog.inscatter_strength,
+            self.color[0],
+            self.color[1],
+            self.color[2],
+            self.emissive_scale,
+            eye[0],
+            eye[1],
+            eye[2],
+            has_eye,
+            fog.color[0],
+            fog.color[1],
+            fog.color[2],
+            fog.extinction_distance,
+            if fog.is_slab { 1.0 } else { 0.0 },
+            foot_z,
+            foot_en,
+            0.0,
+            fog2.map_or(0.0, |l| l.color[0]),
+            fog2.map_or(0.0, |l| l.color[1]),
+            fog2.map_or(0.0, |l| l.color[2]),
+            fog2.map_or(0.0, |l| l.max_opacity),
+            fog2.map_or(0.0, |l| l.start),
+            fog2.map_or(0.0, |l| l.density),
+            fog2.map_or(0.0, |l| l.height),
+            fog2.map_or(0.0, |l| l.height_falloff),
+            fog2.map_or(0.0, |l| if l.is_slab { 1.0 } else { 0.0 }),
+            fog2.map_or(0.0, |l| l.extinction_distance),
+            0.0,
+            0.0,
+            rim_color[0],
+            rim_color[1],
+            rim_color[2],
+            rim_color[3],
+        ]));
         debug_assert_eq!(globals.len(), GLOBALS_BYTES as usize);
         queue.write_buffer(&self.globals, 0, &globals);
     }
@@ -2836,6 +3170,10 @@ mod sampler_tests {
     fn skinned_address_samplers_enable_16x_anisotropic_filtering_with_linear_mips() {
         assert_eq!(SKINNED_SAMPLER_ANISOTROPY_CLAMP, 16);
         assert!(SKINNED_SAMPLER_ANISOTROPY_CLAMP > 1);
+        assert_eq!(GLOBALS_BYTES, 272);
+        assert_eq!(GLOBALS_BYTES % 16, 0);
+        assert_eq!(DEFAULT_SKINNED_RIM_COLOR, [0.55, 0.72, 0.96, 1.0]);
+        assert!((SKINNED_HEIGHT_FOG_MIN_DIST_UU - 140.0).abs() < 1e-6);
         let modes = [TexAddressMode::Wrap, TexAddressMode::Clamp, TexAddressMode::Mirror];
         for u in modes {
             for v in modes {
@@ -2846,6 +3184,99 @@ mod sampler_tests {
                 assert_eq!(desc.mipmap_filter, wgpu::MipmapFilterMode::Linear);
             }
         }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU adapter or the software fallback"]
+    fn skinned_mesh_supports_scene_hdr_format_and_fog_rim_emissive_setters() {
+        let Some((device, queue, errors)) = crate::anim::gpu::tests::headless() else {
+            panic!("no headless GPU adapter available");
+        };
+        let bones = vec![ow_assets::skeletal::Bone::new(
+            "Root",
+            None,
+            ow_assets::skeletal::BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0; 3]),
+        )];
+        let vertices = vec![
+            ow_assets::skeletal::SkinVertex::new(
+                [-10.0, 0.0, -10.0],
+                [0.0, 0.0],
+                0,
+                vec![ow_assets::skeletal::Influence::new(0, 1.0)],
+            ),
+            ow_assets::skeletal::SkinVertex::new(
+                [10.0, 0.0, -10.0],
+                [1.0, 0.0],
+                1,
+                vec![ow_assets::skeletal::Influence::new(0, 1.0)],
+            ),
+            ow_assets::skeletal::SkinVertex::new(
+                [0.0, 0.0, 10.0],
+                [0.5, 1.0],
+                2,
+                vec![ow_assets::skeletal::Influence::new(0, 1.0)],
+            ),
+        ];
+        let mesh = SkeletalMesh::new(
+            bones,
+            vertices,
+            vec![0, 1, 2],
+            vec![ow_assets::skeletal::SkinSection::new(0, 0, 1)],
+            vec!["Mat0".into()],
+        );
+        let mut skinned = SkinnedMesh::new_with_specs(
+            &device,
+            &queue,
+            crate::render::SCENE_HDR_FORMAT,
+            &mesh,
+            None,
+            &[SkinnedMaterialSpec::flat([0.4, 0.5, 0.6])],
+        )
+        .expect("SkinnedMesh targeting SCENE_HDR_FORMAT");
+
+        let mut fog = crate::render::FogParams::disabled();
+        fog.max_opacity = 0.85;
+        fog.density = 0.0005;
+        fog.start = 200.0;
+        fog.color = [0.6, 0.75, 0.9];
+        skinned.set_height_fog(Some(fog));
+        skinned.set_rim_color(Some([0.45, 0.72, 1.0, 0.75]));
+        skinned.set_emissive_scale(2.5);
+        skinned.set_foot_grounding(Some(0.0));
+
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("hdr skin target"),
+            size: wgpu::Extent3d {
+                width: 32,
+                height: 32,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: crate::render::SCENE_HDR_FORMAT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("hdr skin draw"),
+        });
+        skinned
+            .skin(&queue, &mut encoder, &[Mat4::IDENTITY], &Mat4::IDENTITY)
+            .unwrap();
+        skinned.draw(
+            &device,
+            &queue,
+            &mut encoder,
+            &view,
+            (32, 32),
+            &Mat4::IDENTITY,
+            &Lighting::viewer(),
+        );
+        queue.submit([encoder.finish()]);
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        assert!(errors.lock().unwrap().is_empty());
     }
 }
 

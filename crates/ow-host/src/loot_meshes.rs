@@ -19,6 +19,7 @@ use ow_assets::skeletal::SkeletalMesh;
 use ow_assets::skeletal_lods::{bind_sequence_by_bone_name, lod0_to_skeletal_mesh};
 use ow_assets::story_cast::{
     align_root_track_to_bind_convention, extract_material_diffuses_for_skeletal_mesh_from_packages,
+    extract_material_normals_for_skeletal_mesh_from_packages,
 };
 use ow_core::DetMap;
 use ow_package::package::Package;
@@ -41,15 +42,20 @@ use crate::story_actors::{
 pub const MAX_VISIBLE_LOOT_CONTAINERS: usize = 64;
 /// Maximum distance from the camera eye (uu) at which loot container meshes render (**UNVERIFIED**).
 pub const MAX_LOOT_CONTAINER_DRAW_DIST_UU: f32 = 6_500.0;
-/// Maximum texture dimension uploaded for world loot containers (**UNVERIFIED**).
-const LOOT_CONTAINER_MIP_CAP: u32 = 256;
+/// Maximum texture dimension uploaded for world loot containers so 1024x1024 textures such as
+/// `BullymongPile_Dif`, weapon chests, and lockers stay crisp up close (**UNVERIFIED**).
+pub const LOOT_CONTAINER_MIP_CAP: u32 = 512;
+/// Reduced comic ink contour strength for `Skel_BullymongPile` so internal organic rock/pile facet
+/// creases do not render wireframe black lines (**UNVERIFIED** host stylized shading).
+pub const BULLYMONG_PILE_INK_STRENGTH: f32 = 0.22;
 
-/// CPU-decoded loot container mesh + diffuse slot textures + optional opening animation clip.
+/// CPU-decoded loot container mesh + diffuse/normal slot textures + optional opening animation clip.
 #[derive(Debug, Clone)]
 pub struct LoadedLootContainerTemplate {
     pub hint: LootContainerMeshHint,
     pub mesh: SkeletalMesh,
     pub material_diffuses: Vec<Option<(u32, u32, Vec<u8>)>>,
+    pub material_normals: Vec<Option<(u32, u32, Vec<u8>)>>,
     pub open_clip: Option<(BoundClip, f32)>,
 }
 
@@ -157,6 +163,12 @@ pub fn load_loot_container_templates_from_packages(
             &[],
             tfc_dir,
         );
+        let material_normals = extract_material_normals_for_skeletal_mesh_from_packages(
+            pkgs,
+            &native_mesh,
+            &[],
+            tfc_dir,
+        );
         let open_clip = find_open_clip(pkgs, &native_mesh.mesh, hint.anim_set_leaves());
         out.insert(
             hint,
@@ -164,6 +176,7 @@ pub fn load_loot_container_templates_from_packages(
                 hint,
                 mesh: native_mesh.mesh,
                 material_diffuses,
+                material_normals,
                 open_clip,
             },
         );
@@ -287,6 +300,7 @@ struct GpuLootTemplate {
     skeleton: Skeleton,
     normals: Vec<[f32; 3]>,
     material_diffuses: Vec<Option<(u32, u32, Vec<u8>)>>,
+    material_normals: Vec<Option<(u32, u32, Vec<u8>)>>,
     open_clip: Option<(BoundClip, f32)>,
 }
 
@@ -300,6 +314,7 @@ impl GpuLootTemplate {
             skeleton,
             normals,
             material_diffuses: loaded.material_diffuses,
+            material_normals: loaded.material_normals,
             open_clip: loaded.open_clip,
         })
     }
@@ -311,6 +326,11 @@ impl GpuLootTemplate {
         shared: Arc<SkinnedSharedPipelines>,
     ) -> Result<SkinnedMesh, String> {
         let fallback = fallback_color_for_hint(self.hint);
+        let ink_strength = if self.hint == LootContainerMeshHint::BullymongPile {
+            BULLYMONG_PILE_INK_STRENGTH
+        } else {
+            STORY_ACTOR_INK_STRENGTH
+        };
         let max_section_mat = self
             .mesh
             .sections
@@ -321,21 +341,31 @@ impl GpuLootTemplate {
         let slot_count = max_section_mat.max(self.mesh.materials.len()).max(1);
         let mut specs = Vec::with_capacity(slot_count);
         for slot_idx in 0..slot_count {
-            let label = format!("loot_{:?}_{slot_idx}", self.hint);
+            let dif_label = format!("loot_{:?}_{slot_idx}_dif", self.hint);
+            let nrm_label = format!("loot_{:?}_{slot_idx}_nrm", self.hint);
             let gpu_diffuse = self
                 .material_diffuses
                 .get(slot_idx)
                 .and_then(|opt| opt.as_ref())
                 .and_then(|(w, h, rgba)| {
-                    rgba_to_gpu_texture(&label, *w, *h, rgba, LOOT_CONTAINER_MIP_CAP)
+                    rgba_to_gpu_texture(&dif_label, *w, *h, rgba, LOOT_CONTAINER_MIP_CAP)
+                });
+            let gpu_normal = self
+                .material_normals
+                .get(slot_idx)
+                .and_then(|opt| opt.as_ref())
+                .and_then(|(w, h, rgba)| {
+                    rgba_to_gpu_texture(&nrm_label, *w, *h, rgba, LOOT_CONTAINER_MIP_CAP)
                 });
             specs.push(SkinnedMaterialSpec {
                 base: SkinnedMaterialInput {
                     color_fallback: fallback,
+                    alpha_clip: None,
                     ..SkinnedMaterialInput::default()
                 },
                 gpu_diffuse,
-                ink_strength: STORY_ACTOR_INK_STRENGTH,
+                gpu_normal,
+                ink_strength,
                 rim_strength: STORY_ACTOR_RIM_STRENGTH,
                 specular_intensity: STORY_ACTOR_SPECULAR_INTENSITY,
                 specular_power: STORY_ACTOR_SPECULAR_POWER,
@@ -547,6 +577,8 @@ mod tests {
             assert!(!hint.skeletal_mesh_leaves().is_empty());
             assert!(!hint.anim_set_leaves().is_empty());
         }
+        assert_eq!(LOOT_CONTAINER_MIP_CAP, 512);
+        assert!((BULLYMONG_PILE_INK_STRENGTH - 0.22).abs() < 1e-6);
     }
 
     #[test]
@@ -569,15 +601,27 @@ mod tests {
                 .map(|(c, d)| format!("{} ({}s)", c.name, ow_core::fmt::fmt_f(f64::from(*d), 2)))
                 .unwrap_or_else(|| "bind-pose".into());
             let tex_ok = tmpl.material_diffuses.iter().filter(|t| t.is_some()).count();
+            let nrm_ok = tmpl.material_normals.iter().filter(|t| t.is_some()).count();
             eprintln!(
-                "  {hint:?}: {} verts, {} bones, {tex_ok}/{} diffuses, clip={clip_info}",
+                "  {hint:?}: {} verts, {} bones, {tex_ok}/{} diffuses, {nrm_ok}/{} normals, clip={clip_info}",
                 tmpl.mesh.vertices.len(),
                 tmpl.mesh.bones.len(),
-                tmpl.material_diffuses.len()
+                tmpl.material_diffuses.len(),
+                tmpl.material_normals.len(),
             );
         }
         assert!(loaded.len() >= 12, "expected >= 12 Glacial lootable skeletal meshes, got {}", loaded.len());
-        assert!(loaded.contains_key(&LootContainerMeshHint::BullymongPile));
+        let pile = loaded
+            .get(&LootContainerMeshHint::BullymongPile)
+            .expect("BullymongPile template");
+        assert!(
+            pile.material_diffuses.iter().any(|t| t.is_some()),
+            "BullymongPile must decode BullymongPile_Dif"
+        );
+        assert!(
+            pile.material_normals.iter().any(|t| t.is_some()),
+            "BullymongPile must decode BullymongPile_Nrm"
+        );
         assert!(loaded.contains_key(&LootContainerMeshHint::HyperionChest));
         assert!(loaded.contains_key(&LootContainerMeshHint::HyperionAmmo));
         assert!(loaded.contains_key(&LootContainerMeshHint::CardboardBox));

@@ -439,10 +439,40 @@ pub struct LoadedStoryActorClip {
     pub duration_sec: f32,
 }
 
+/// Extracted `Master_Creature` 3-zone paint color parameters and optional emissive controls
+/// from a `MaterialInstanceConstant` / `Material` chain (`VectorParameterValues` and
+/// `ScalarParameterValues`; **UNVERIFIED** in the running game; AI-assisted (Antigravity / Gemini 4 Neon)).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoryCreatureMaterialColors {
+    /// Base unmasked linear RGB color (`p_ColorD` / `p_DColor`, default `[1.0, 1.0, 1.0]`).
+    pub d_color: [f32; 3],
+    /// Zone A (`p_Masks` lower-half R) linear RGB midtone, highlight, and shadow stops.
+    pub midtone_a: [f32; 3],
+    pub hilight_a: [f32; 3],
+    pub shadow_a: [f32; 3],
+    /// Zone B (`p_Masks` lower-half G) linear RGB midtone, highlight, and shadow stops.
+    pub midtone_b: [f32; 3],
+    pub hilight_b: [f32; 3],
+    pub shadow_b: [f32; 3],
+    /// Zone C (`p_Masks` lower-half B) linear RGB midtone, highlight, and shadow stops.
+    pub midtone_c: [f32; 3],
+    pub hilight_c: [f32; 3],
+    pub shadow_c: [f32; 3],
+    /// Upper-half R highlight mask intensity (`p_HighlightsIntensity`, default `2.0`).
+    pub highlights_intensity: f32,
+    /// Upper-half G shadow mask intensity (`p_ShadowsIntensity`, default `2.0`).
+    pub shadows_intensity: f32,
+    /// Optional linear RGB emissive color (`p_EmissiveColor`), when non-zero.
+    pub emissive_color: Option<[f32; 3]>,
+    /// Optional emissive scalar multiplier (`p_EmissiveScale`, default `1.0`).
+    pub emissive_scale: f32,
+}
+
 /// Complete decoded opening-cast character asset: native LOD 0 skeletal mesh, optional primary
-/// and per-material-slot RGBA8 diffuse textures, bound animation clips keyed by
-/// [`StoryAnimRole`], and vertical bounds computed directly from decoded vertices for flush
-/// ground placement.
+/// and per-material-slot RGBA8 diffuse/normal/mask textures, optional `Master_Creature` 3-zone
+/// color palettes, bound animation clips keyed by [`StoryAnimRole`], and vertical bounds computed
+/// directly from decoded vertices for flush ground placement.
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
 pub struct LoadedStoryActorAsset {
@@ -457,6 +487,18 @@ pub struct LoadedStoryActorAsset {
     /// (one optional `(width, height, rgba_bytes)` per slot so multi-material characters bind
     /// distinct body/head/accessory textures; slot-role override matching is **UNVERIFIED**).
     pub material_diffuses: Vec<Option<(u32, u32, Vec<u8>)>>,
+    /// Per-material-slot decoded RGBA8 tangent-space normal maps parallel to `mesh.mesh.materials`
+    /// (`p_Normal` on `MaterialInstanceConstant`, or cooked tail / sibling `*_Nrm` on base
+    /// `Material`; slot-role override matching is **UNVERIFIED**).
+    pub material_normals: Vec<Option<(u32, u32, Vec<u8>)>>,
+    /// Per-material-slot decoded RGBA8 `p_Masks` stacked light/zone textures parallel to
+    /// `mesh.mesh.materials` (e.g. `PrimalBeast_Comp` on `Mati_Bullymong` & `Mati_KnuckleDragger`;
+    /// slot-role override matching is **UNVERIFIED**).
+    pub material_masks: Vec<Option<(u32, u32, Vec<u8>)>>,
+    /// Per-material-slot extracted `Master_Creature` 3-zone color palettes parallel to
+    /// `mesh.mesh.materials` (`p_{A,B,C}Color{Midtone,Hilight,Shadow}`, `p_ColorD`/`p_DColor`,
+    /// optional `p_EmissiveColor`/`p_EmissiveScale`; **UNVERIFIED**).
+    pub material_creature_colors: Vec<Option<StoryCreatureMaterialColors>>,
     pub clips: DetMap<StoryAnimRole, LoadedStoryActorClip>,
     /// Unscaled mesh height (`max_z - min_z` in uu) computed from decoded vertices.
     pub bounds_height_uu: f32,
@@ -1094,8 +1136,8 @@ pub fn classify_story_anim_role(sequence_name: &str) -> Option<StoryAnimRole> {
     best.map(|(role, _)| role)
 }
 
-/// Array typer for `MaterialInstanceConstant` (`TextureParameterValues`) and base `Material`
-/// (`Expressions`) tagged property walks.
+/// Array typer for `MaterialInstanceConstant` (`TextureParameterValues`, `VectorParameterValues`,
+/// `ScalarParameterValues`) and base `Material` (`Expressions`) tagged property walks.
 struct MaterialArrayTyper;
 
 impl ArrayTyper for MaterialArrayTyper {
@@ -1105,6 +1147,10 @@ impl ArrayTyper for MaterialArrayTyper {
         }
         if property.eq_ignore_ascii_case("TextureParameterValues") {
             Some(ElementType::Struct("TextureParameterValue".into()))
+        } else if property.eq_ignore_ascii_case("VectorParameterValues") {
+            Some(ElementType::Struct("VectorParameterValue".into()))
+        } else if property.eq_ignore_ascii_case("ScalarParameterValues") {
+            Some(ElementType::Struct("ScalarParameterValue".into()))
         } else if property.eq_ignore_ascii_case("Expressions") {
             Some(ElementType::Object)
         } else {
@@ -1243,43 +1289,80 @@ fn find_struct_field<'a>(fields: &'a [PropEntry], name: &str) -> Option<&'a Prop
         .map(|e| &e.value)
 }
 
-fn diffuse_param_priority(param_name: &str) -> Option<u32> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiffuseParamMatch {
+    Priority(u32),
+    ExplicitlyNonDiffuse,
+    Unknown,
+}
+
+fn classify_diffuse_param(param_name: &str) -> DiffuseParamMatch {
     let lower = param_name.to_ascii_lowercase();
-    if lower.contains("normal")
+    if lower.contains("reflect")
+        || lower.contains("env")
+        || lower.contains("cube")
+        || lower.contains("skybox")
+        || lower.contains("spec")
+        || lower.contains("rough")
+        || lower.contains("gloss")
+        || lower.contains("norm")
         || lower.contains("nrm")
+        || lower.contains("bump")
         || lower.contains("mask")
         || lower.contains("comp")
+        || lower.contains("emissive")
         || lower.contains("emis")
-        || lower.contains("spec")
+        || lower.contains("detail")
         || lower.contains("pattern")
+        || lower.contains("decal")
         || lower.contains("fireeffect")
     {
-        return None;
+        return DiffuseParamMatch::ExplicitlyNonDiffuse;
     }
     if lower == "p_diffuse" {
-        Some(100)
+        DiffuseParamMatch::Priority(100)
     } else if lower == "diffuse" || lower == "diffusetexture" {
-        Some(95)
+        DiffuseParamMatch::Priority(95)
     } else if lower == "basecolor" || lower == "color" || lower == "albedo" {
-        Some(85)
+        DiffuseParamMatch::Priority(85)
     } else if lower.contains("diffuse") || lower.ends_with("_dif") || lower.ends_with("_diff") {
-        Some(75)
+        DiffuseParamMatch::Priority(75)
     } else {
-        None
+        DiffuseParamMatch::Unknown
+    }
+}
+
+fn diffuse_param_priority(param_name: &str) -> Option<u32> {
+    match classify_diffuse_param(param_name) {
+        DiffuseParamMatch::Priority(score) => Some(score),
+        DiffuseParamMatch::ExplicitlyNonDiffuse | DiffuseParamMatch::Unknown => None,
     }
 }
 
 fn diffuse_tex_path_priority(tex_path: &str) -> Option<u32> {
+    let full = tex_path.to_ascii_lowercase();
     let leaf = path_leaf(tex_path).to_ascii_lowercase();
-    if leaf.contains("normal")
+    if full.contains("skybox")
+        || leaf.contains("normal")
         || leaf.ends_with("_nrm")
         || leaf.ends_with("_n")
+        || leaf.ends_with("_nm")
         || leaf.ends_with("_comp")
         || leaf.ends_with("_msk")
         || leaf.contains("mask")
         || leaf.contains("emis")
         || leaf.contains("stub")
         || leaf.contains("missingtexture")
+        || leaf.contains("reflect")
+        || leaf.contains("cube")
+        || leaf.contains("skybox")
+        || leaf.contains("r2tex_")
+        || leaf.contains("env")
+        || leaf.contains("spec")
+        || leaf.contains("rough")
+        || leaf.contains("gloss")
+        || leaf.contains("bump")
+        || leaf.contains("detail")
     {
         return None;
     }
@@ -1292,10 +1375,216 @@ fn diffuse_tex_path_priority(tex_path: &str) -> Option<u32> {
     }
 }
 
+fn normal_param_priority(param_name: &str) -> Option<u32> {
+    let lower = param_name.to_ascii_lowercase();
+    if lower.contains("detail")
+        || lower.contains("reflect")
+        || lower.contains("env")
+        || lower.contains("cube")
+        || lower.contains("skybox")
+        || lower.contains("diffuse")
+        || lower.ends_with("_dif")
+        || lower.contains("mask")
+        || lower.contains("comp")
+        || lower.contains("spec")
+    {
+        return None;
+    }
+    if lower == "p_normal" {
+        Some(100)
+    } else if lower == "p_normalmap"
+        || lower == "normal"
+        || lower == "normalmap"
+        || lower == "normaltexture"
+    {
+        Some(95)
+    } else if lower == "p_normalscopesemissive" {
+        Some(90)
+    } else if lower.contains("normal") || lower.contains("nrm") || lower.contains("bump") {
+        Some(80)
+    } else {
+        None
+    }
+}
+
+fn normal_tex_path_priority(tex_path: &str) -> Option<u32> {
+    let full = tex_path.to_ascii_lowercase();
+    let leaf = path_leaf(tex_path).to_ascii_lowercase();
+    if full.contains("skybox")
+        || leaf.contains("reflect")
+        || leaf.contains("cube")
+        || leaf.contains("skybox")
+        || leaf.contains("r2tex_")
+        || leaf.contains("stub")
+        || leaf.contains("missingtexture")
+        || leaf.contains("detail")
+        || leaf.ends_with("_dif")
+        || leaf.ends_with("_diff")
+        || leaf.ends_with("_comp")
+    {
+        return None;
+    }
+    if leaf.ends_with("_nrm") {
+        Some(95)
+    } else if leaf.ends_with("_norm") || leaf.ends_with("_normal") || leaf.ends_with("_nm") {
+        Some(90)
+    } else if leaf.contains("_nrm") || leaf.contains("normal") {
+        Some(75)
+    } else {
+        None
+    }
+}
+
+fn masks_param_priority(param_name: &str) -> Option<u32> {
+    let lower = param_name.to_ascii_lowercase();
+    if lower.contains("opacity")
+        || lower.contains("alpha")
+        || lower.contains("emis")
+        || lower.contains("detail")
+        || lower.contains("norm")
+        || lower.contains("nrm")
+        || lower.contains("diffuse")
+        || lower.ends_with("_dif")
+        || lower.contains("reflect")
+        || lower.contains("cube")
+        || lower.contains("skybox")
+    {
+        return None;
+    }
+    if lower == "p_masks" {
+        Some(100)
+    } else if lower == "p_mask" || lower == "masks" || lower == "mask" {
+        Some(90)
+    } else if lower == "p_comp" {
+        Some(85)
+    } else if lower.contains("mask") {
+        Some(70)
+    } else {
+        None
+    }
+}
+
+fn masks_tex_path_priority(tex_path: &str) -> Option<u32> {
+    let full = tex_path.to_ascii_lowercase();
+    let leaf = path_leaf(tex_path).to_ascii_lowercase();
+    if full.contains("skybox")
+        || leaf.contains("reflect")
+        || leaf.contains("cube")
+        || leaf.contains("skybox")
+        || leaf.contains("r2tex_")
+        || leaf.contains("stub")
+        || leaf.contains("missingtexture")
+        || leaf.contains("normal")
+        || leaf.ends_with("_nrm")
+        || leaf.ends_with("_dif")
+        || leaf.ends_with("_diff")
+    {
+        return None;
+    }
+    if leaf.ends_with("_comp") {
+        Some(95)
+    } else if leaf.ends_with("_masks") || leaf.ends_with("_mask") || leaf.ends_with("_msk") {
+        Some(90)
+    } else {
+        None
+    }
+}
+
+fn is_texture2d_ref(pkg: &Package, r: i32) -> bool {
+    if r > 0 {
+        export_class_leaf(pkg, r).is_some_and(|c| c.eq_ignore_ascii_case("Texture2D"))
+    } else if r < 0 {
+        pkg.object(r)
+            .ok()
+            .is_some_and(|o| o.class_name.eq_ignore_ascii_case("Texture2D"))
+    } else {
+        false
+    }
+}
+
+/// Reads the cooked UE3 832/46 `FMaterialResource` texture export/import references from a base
+/// `Engine.Material`'s untagged tail (`crate::scene::cooked_texture_references`) and returns the
+/// resolved `Texture2D` object paths.
+fn cooked_material_texture_paths(pkg: &Package, exp: i32, walked_end: usize) -> Vec<String> {
+    let Ok(obj) = pkg.object(exp) else {
+        return Vec::new();
+    };
+    let (Ok(start), Ok(size)) = (usize::try_from(obj.offset), usize::try_from(obj.size)) else {
+        return Vec::new();
+    };
+    let Some(end) = start.checked_add(size) else {
+        return Vec::new();
+    };
+    let Some(tail_start) = start.checked_add(walked_end) else {
+        return Vec::new();
+    };
+    if tail_start >= end || end > pkg.data.len() {
+        return Vec::new();
+    }
+    let tail = &pkg.data[tail_start..end];
+    let Ok(refs) = crate::scene::cooked_texture_references(tail) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for r in refs {
+        if r == 0 || !is_texture2d_ref(pkg, r) {
+            continue;
+        }
+        if let Ok(path) = pkg.path_of(r) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+fn strip_material_prefix(leaf: &str) -> &str {
+    for prefix in ["Mati_", "Mat_", "M_"] {
+        if leaf.len() > prefix.len()
+            && leaf.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+        {
+            return &leaf[prefix.len()..];
+        }
+    }
+    leaf
+}
+
+/// Secondary sibling fallback for base `Engine.Material` assets whose cooked `Expressions` were
+/// stripped and whose `FMaterialResource` tail yields no matching `Texture2D`: searches
+/// `<OuterGroup>.Textures.<Stem><suffix>` (and `<OuterGroup>.Texture.<Stem><suffix>` / leaf
+/// `<Stem><suffix>` after stripping `Mat_`/`M_`; **UNVERIFIED** host heuristic).
+fn sibling_texture_path_for_material(
+    pkgs: &[&Package],
+    mat_path: &str,
+    suffix: &str,
+) -> Option<String> {
+    let leaf = path_leaf(mat_path);
+    let stem = strip_material_prefix(leaf);
+    if stem.is_empty() {
+        return None;
+    }
+    let mut candidates: Vec<String> = Vec::with_capacity(3);
+    if let Some((outer_group, _)) = mat_path.split_once('.')
+        && !outer_group.is_empty()
+    {
+        candidates.push(format!("{outer_group}.Textures.{stem}{suffix}"));
+        candidates.push(format!("{outer_group}.Texture.{stem}{suffix}"));
+    }
+    candidates.push(format!("{stem}{suffix}"));
+    for cand in candidates {
+        if let Some((p_idx, exp)) = find_export_by_path_and_classes(pkgs, &cand, &["Texture2D"])
+            && let Ok(resolved) = pkgs[p_idx].path_of(exp)
+        {
+            return Some(resolved);
+        }
+    }
+    None
+}
+
 /// Resolves the diffuse `Texture2D` export path referenced by a `MaterialInstanceConstant` (walking
 /// its `Parent` chain up to [`MAX_MATERIAL_PARENT_DEPTH`], cycle-safe) or a base `Material`
-/// (`Expressions` -> `Texture`), searching across `pkgs`.
-fn resolve_diffuse_texture_path_from_material(
+/// (`Expressions` -> `Texture`, cooked `FMaterialResource` referenced textures, and sibling
+/// `<OuterGroup>.Textures.<Stem>_Dif` fallback), searching across `pkgs`.
+pub fn resolve_diffuse_texture_path_from_material(
     pkgs: &[&Package],
     material_path: &str,
 ) -> Option<String> {
@@ -1365,6 +1654,9 @@ fn resolve_diffuse_texture_path_from_material(
                         let Ok(tex_path) = pkg.path_of(*tex_ref) else {
                             continue;
                         };
+                        if diffuse_tex_path_priority(&tex_path).is_none() {
+                            continue;
+                        }
                         if best.as_ref().is_none_or(|(b, _)| score > *b) {
                             best = Some((score, tex_path));
                         }
@@ -1380,7 +1672,171 @@ fn resolve_diffuse_texture_path_from_material(
             }
             return None;
         } else {
-            // Base `Material`: inspect `Expressions` for `Texture` properties on texture sample nodes.
+            // Base `Material`: inspect `Expressions` (never falling back to path priority when
+            // `ParameterName` is explicitly non-diffuse such as `P_SimpleReflect`), then inspect
+            // cooked `FMaterialResource` referenced `Texture2D` entries, then sibling `*_Dif`.
+            let mut best: Option<(u32, String)> = None;
+            for entry in &walked.entries {
+                if entry.index != 0 || !entry.name.eq_ignore_ascii_case("Expressions") {
+                    continue;
+                }
+                let PropValue::Array(items) = &entry.value else {
+                    continue;
+                };
+                for item in items {
+                    let PropValue::Object(expr_ref) = *item else {
+                        continue;
+                    };
+                    if expr_ref <= 0 {
+                        continue;
+                    }
+                    let Ok(expr_walked) = props::read_tagged(
+                        pkg,
+                        expr_ref,
+                        SKELETAL_MESH_PROPERTY_OFFSET,
+                        &props::NoArrayTypes,
+                    ) else {
+                        continue;
+                    };
+                    let mut param_name: Option<&str> = None;
+                    let mut tex_ref: Option<i32> = None;
+                    for field in &expr_walked.entries {
+                        if field.index != 0 {
+                            continue;
+                        }
+                        if field.name.eq_ignore_ascii_case("ParameterName")
+                            && let PropValue::Name(ref s) = field.value
+                        {
+                            param_name = Some(s.as_str());
+                        } else if field.name.eq_ignore_ascii_case("Texture")
+                            && let PropValue::Object(r) = field.value
+                            && r != 0
+                        {
+                            tex_ref = Some(r);
+                        }
+                    }
+                    let Some(r) = tex_ref else { continue };
+                    let Ok(tex_path) = pkg.path_of(r) else {
+                        continue;
+                    };
+                    let score = match param_name.map(classify_diffuse_param) {
+                        Some(DiffuseParamMatch::ExplicitlyNonDiffuse) => None,
+                        Some(DiffuseParamMatch::Priority(s)) => {
+                            diffuse_tex_path_priority(&tex_path).map(|_| s)
+                        }
+                        Some(DiffuseParamMatch::Unknown) | None => {
+                            diffuse_tex_path_priority(&tex_path)
+                        }
+                    };
+                    if let Some(score) = score
+                        && best.as_ref().is_none_or(|(b, _)| score > *b)
+                    {
+                        best = Some((score, tex_path));
+                    }
+                }
+            }
+            for tex_path in cooked_material_texture_paths(pkg, exp, walked.end) {
+                if let Some(score) = diffuse_tex_path_priority(&tex_path)
+                    && best.as_ref().is_none_or(|(b, _)| score > *b)
+                {
+                    best = Some((score, tex_path));
+                }
+            }
+            return best
+                .map(|(_, tex_path)| tex_path)
+                .or_else(|| sibling_texture_path_for_material(pkgs, &current, "_Dif"));
+        }
+    }
+    None
+}
+
+/// Resolves the tangent-space normal map `Texture2D` export path referenced by a
+/// `MaterialInstanceConstant` (`p_Normal` along its `Parent` chain) or a base `Material`
+/// (`Expressions`, cooked `FMaterialResource` texture refs, or sibling `<OuterGroup>.Textures.<Stem>_Nrm`).
+pub fn resolve_normal_texture_path_from_material(
+    pkgs: &[&Package],
+    material_path: &str,
+) -> Option<String> {
+    let mut visited: DetSet<String> = DetSet::new();
+    let mut current = material_path.to_string();
+
+    for _ in 0..MAX_MATERIAL_PARENT_DEPTH {
+        let key = current.to_ascii_lowercase();
+        if key.is_empty() || key == "none" || !visited.insert(key) {
+            return None;
+        }
+        let Some((pkg_idx, exp)) = find_export_by_path_and_classes(
+            pkgs,
+            &current,
+            &["MaterialInstanceConstant", "Material"],
+        ) else {
+            return None;
+        };
+        let pkg = pkgs[pkg_idx];
+        let cls = export_class_leaf(pkg, exp)?;
+        let Ok(walked) = props::read_tagged(
+            pkg,
+            exp,
+            SKELETAL_MESH_PROPERTY_OFFSET,
+            &MaterialArrayTyper,
+        ) else {
+            return None;
+        };
+
+        if cls.eq_ignore_ascii_case("MaterialInstanceConstant") {
+            let mut best: Option<(u32, String)> = None;
+            let mut parent_path: Option<String> = None;
+            for entry in &walked.entries {
+                if entry.index != 0 {
+                    continue;
+                }
+                if entry.name.eq_ignore_ascii_case("Parent")
+                    && let PropValue::Object(parent_ref) = entry.value
+                    && parent_ref != 0
+                    && let Ok(p) = pkg.path_of(parent_ref)
+                {
+                    parent_path = Some(p);
+                } else if entry.name.eq_ignore_ascii_case("TextureParameterValues")
+                    && let PropValue::Array(items) = &entry.value
+                {
+                    for item in items {
+                        let PropValue::Struct { fields, .. } = item else {
+                            continue;
+                        };
+                        let Some(PropValue::Name(param_name)) =
+                            find_struct_field(fields, "ParameterName")
+                        else {
+                            continue;
+                        };
+                        let Some(PropValue::Object(tex_ref)) =
+                            find_struct_field(fields, "ParameterValue")
+                        else {
+                            continue;
+                        };
+                        if *tex_ref == 0 {
+                            continue;
+                        }
+                        let Some(score) = normal_param_priority(param_name) else {
+                            continue;
+                        };
+                        let Ok(tex_path) = pkg.path_of(*tex_ref) else {
+                            continue;
+                        };
+                        if best.as_ref().is_none_or(|(b, _)| score > *b) {
+                            best = Some((score, tex_path));
+                        }
+                    }
+                }
+            }
+            if let Some((_, tex_path)) = best {
+                return Some(tex_path);
+            }
+            if let Some(next_parent) = parent_path {
+                current = next_parent;
+                continue;
+            }
+            return None;
+        } else {
             let mut best: Option<(u32, String)> = None;
             for entry in &walked.entries {
                 if entry.index != 0 || !entry.name.eq_ignore_ascii_case("Expressions") {
@@ -1426,8 +1882,14 @@ fn resolve_diffuse_texture_path_from_material(
                         continue;
                     };
                     let score = param_name
-                        .and_then(diffuse_param_priority)
-                        .or_else(|| diffuse_tex_path_priority(&tex_path));
+                        .and_then(normal_param_priority)
+                        .or_else(|| {
+                            if param_name.is_none() {
+                                normal_tex_path_priority(&tex_path)
+                            } else {
+                                None
+                            }
+                        });
                     if let Some(score) = score
                         && best.as_ref().is_none_or(|(b, _)| score > *b)
                     {
@@ -1435,10 +1897,410 @@ fn resolve_diffuse_texture_path_from_material(
                     }
                 }
             }
+            for tex_path in cooked_material_texture_paths(pkg, exp, walked.end) {
+                if let Some(score) = normal_tex_path_priority(&tex_path)
+                    && best.as_ref().is_none_or(|(b, _)| score > *b)
+                {
+                    best = Some((score, tex_path));
+                }
+            }
+            return best
+                .map(|(_, tex_path)| tex_path)
+                .or_else(|| sibling_texture_path_for_material(pkgs, &current, "_Nrm"));
+        }
+    }
+    None
+}
+
+/// Resolves the `p_Masks` stacked light/zone `Texture2D` export path (such as `PrimalBeast_Comp`
+/// on `Mati_Bullymong` & `Mati_KnuckleDragger`) referenced by a `MaterialInstanceConstant` chain
+/// or base `Material`.
+pub fn resolve_masks_texture_path_from_material(
+    pkgs: &[&Package],
+    material_path: &str,
+) -> Option<String> {
+    let mut visited: DetSet<String> = DetSet::new();
+    let mut current = material_path.to_string();
+
+    for _ in 0..MAX_MATERIAL_PARENT_DEPTH {
+        let key = current.to_ascii_lowercase();
+        if key.is_empty() || key == "none" || !visited.insert(key) {
+            return None;
+        }
+        let Some((pkg_idx, exp)) = find_export_by_path_and_classes(
+            pkgs,
+            &current,
+            &["MaterialInstanceConstant", "Material"],
+        ) else {
+            return None;
+        };
+        let pkg = pkgs[pkg_idx];
+        let cls = export_class_leaf(pkg, exp)?;
+        let Ok(walked) = props::read_tagged(
+            pkg,
+            exp,
+            SKELETAL_MESH_PROPERTY_OFFSET,
+            &MaterialArrayTyper,
+        ) else {
+            return None;
+        };
+
+        if cls.eq_ignore_ascii_case("MaterialInstanceConstant") {
+            let mut best: Option<(u32, String)> = None;
+            let mut parent_path: Option<String> = None;
+            for entry in &walked.entries {
+                if entry.index != 0 {
+                    continue;
+                }
+                if entry.name.eq_ignore_ascii_case("Parent")
+                    && let PropValue::Object(parent_ref) = entry.value
+                    && parent_ref != 0
+                    && let Ok(p) = pkg.path_of(parent_ref)
+                {
+                    parent_path = Some(p);
+                } else if entry.name.eq_ignore_ascii_case("TextureParameterValues")
+                    && let PropValue::Array(items) = &entry.value
+                {
+                    for item in items {
+                        let PropValue::Struct { fields, .. } = item else {
+                            continue;
+                        };
+                        let Some(PropValue::Name(param_name)) =
+                            find_struct_field(fields, "ParameterName")
+                        else {
+                            continue;
+                        };
+                        let Some(PropValue::Object(tex_ref)) =
+                            find_struct_field(fields, "ParameterValue")
+                        else {
+                            continue;
+                        };
+                        if *tex_ref == 0 {
+                            continue;
+                        }
+                        let Some(score) = masks_param_priority(param_name) else {
+                            continue;
+                        };
+                        let Ok(tex_path) = pkg.path_of(*tex_ref) else {
+                            continue;
+                        };
+                        if best.as_ref().is_none_or(|(b, _)| score > *b) {
+                            best = Some((score, tex_path));
+                        }
+                    }
+                }
+            }
+            if let Some((_, tex_path)) = best {
+                return Some(tex_path);
+            }
+            if let Some(next_parent) = parent_path {
+                current = next_parent;
+                continue;
+            }
+            return None;
+        } else {
+            let mut best: Option<(u32, String)> = None;
+            for entry in &walked.entries {
+                if entry.index != 0 || !entry.name.eq_ignore_ascii_case("Expressions") {
+                    continue;
+                }
+                let PropValue::Array(items) = &entry.value else {
+                    continue;
+                };
+                for item in items {
+                    let PropValue::Object(expr_ref) = *item else {
+                        continue;
+                    };
+                    if expr_ref <= 0 {
+                        continue;
+                    }
+                    let Ok(expr_walked) = props::read_tagged(
+                        pkg,
+                        expr_ref,
+                        SKELETAL_MESH_PROPERTY_OFFSET,
+                        &props::NoArrayTypes,
+                    ) else {
+                        continue;
+                    };
+                    let mut param_name: Option<&str> = None;
+                    let mut tex_ref: Option<i32> = None;
+                    for field in &expr_walked.entries {
+                        if field.index != 0 {
+                            continue;
+                        }
+                        if field.name.eq_ignore_ascii_case("ParameterName")
+                            && let PropValue::Name(ref s) = field.value
+                        {
+                            param_name = Some(s.as_str());
+                        } else if field.name.eq_ignore_ascii_case("Texture")
+                            && let PropValue::Object(r) = field.value
+                            && r != 0
+                        {
+                            tex_ref = Some(r);
+                        }
+                    }
+                    let Some(r) = tex_ref else { continue };
+                    let Ok(tex_path) = pkg.path_of(r) else {
+                        continue;
+                    };
+                    let score = param_name
+                        .and_then(masks_param_priority)
+                        .or_else(|| {
+                            if param_name.is_none() {
+                                masks_tex_path_priority(&tex_path)
+                            } else {
+                                None
+                            }
+                        });
+                    if let Some(score) = score
+                        && best.as_ref().is_none_or(|(b, _)| score > *b)
+                    {
+                        best = Some((score, tex_path));
+                    }
+                }
+            }
+            for tex_path in cooked_material_texture_paths(pkg, exp, walked.end) {
+                if let Some(score) = masks_tex_path_priority(&tex_path)
+                    && best.as_ref().is_none_or(|(b, _)| score > *b)
+                {
+                    best = Some((score, tex_path));
+                }
+            }
             return best.map(|(_, tex_path)| tex_path);
         }
     }
     None
+}
+
+fn parse_linear_color_rgb(val: &PropValue) -> Option<[f32; 3]> {
+    let PropValue::Struct { fields, .. } = val else {
+        return None;
+    };
+    let comp = |k: &str| match find_struct_field(fields, k) {
+        Some(PropValue::Float(v)) if v.is_finite() => Some(v.clamp(0.0, 64.0)),
+        _ => None,
+    };
+    Some([comp("R")?, comp("G")?, comp("B")?])
+}
+
+/// Extracts `Master_Creature` 3-zone paint color parameters (`p_{A,B,C}Color{Midtone,Hilight,Shadow}`,
+/// `p_ColorD`/`p_DColor`, `p_HighlightsIntensity`, `p_ShadowsIntensity`, `p_EmissiveColor`,
+/// `p_EmissiveScale`) by walking a `MaterialInstanceConstant` -> `Parent` -> `Material` chain
+/// with child-overrides-parent precedence (**UNVERIFIED** in the running game).
+pub fn resolve_creature_material_colors_from_material(
+    pkgs: &[&Package],
+    material_path: &str,
+) -> Option<StoryCreatureMaterialColors> {
+    let mut visited: DetSet<String> = DetSet::new();
+    let mut current = material_path.to_string();
+    let mut vectors: DetMap<String, [f32; 3]> = DetMap::new();
+    let mut scalars: DetMap<String, f32> = DetMap::new();
+
+    for _ in 0..MAX_MATERIAL_PARENT_DEPTH {
+        let key = current.to_ascii_lowercase();
+        if key.is_empty() || key == "none" || !visited.insert(key) {
+            break;
+        }
+        let Some((pkg_idx, exp)) = find_export_by_path_and_classes(
+            pkgs,
+            &current,
+            &["MaterialInstanceConstant", "Material"],
+        ) else {
+            break;
+        };
+        let pkg = pkgs[pkg_idx];
+        let Some(cls) = export_class_leaf(pkg, exp) else {
+            break;
+        };
+        let Ok(walked) = props::read_tagged(
+            pkg,
+            exp,
+            SKELETAL_MESH_PROPERTY_OFFSET,
+            &MaterialArrayTyper,
+        ) else {
+            break;
+        };
+
+        if cls.eq_ignore_ascii_case("MaterialInstanceConstant") {
+            let mut parent_path: Option<String> = None;
+            for entry in &walked.entries {
+                if entry.index != 0 {
+                    continue;
+                }
+                if entry.name.eq_ignore_ascii_case("Parent")
+                    && let PropValue::Object(parent_ref) = entry.value
+                    && parent_ref != 0
+                    && let Ok(p) = pkg.path_of(parent_ref)
+                {
+                    parent_path = Some(p);
+                } else if entry.name.eq_ignore_ascii_case("VectorParameterValues")
+                    && let PropValue::Array(items) = &entry.value
+                {
+                    for item in items {
+                        if let PropValue::Struct { fields, .. } = item
+                            && let Some(PropValue::Name(param_name)) =
+                                find_struct_field(fields, "ParameterName")
+                            && let Some(val) = find_struct_field(fields, "ParameterValue")
+                            && let Some(rgb) = parse_linear_color_rgb(val)
+                        {
+                            vectors
+                                .entry(param_name.to_ascii_lowercase())
+                                .or_insert(rgb);
+                        }
+                    }
+                } else if entry.name.eq_ignore_ascii_case("ScalarParameterValues")
+                    && let PropValue::Array(items) = &entry.value
+                {
+                    for item in items {
+                        if let PropValue::Struct { fields, .. } = item
+                            && let Some(PropValue::Name(param_name)) =
+                                find_struct_field(fields, "ParameterName")
+                            && let Some(PropValue::Float(v)) =
+                                find_struct_field(fields, "ParameterValue")
+                            && v.is_finite()
+                        {
+                            scalars
+                                .entry(param_name.to_ascii_lowercase())
+                                .or_insert(*v);
+                        }
+                    }
+                }
+            }
+            if let Some(next_parent) = parent_path {
+                current = next_parent;
+                continue;
+            }
+            break;
+        } else {
+            // Base `Material`: read parameter defaults from surviving `Expressions` so inherited
+            // `Master_Creature` zone colors not overridden in the child MIC still populate.
+            for entry in &walked.entries {
+                if entry.index != 0 || !entry.name.eq_ignore_ascii_case("Expressions") {
+                    continue;
+                }
+                let PropValue::Array(items) = &entry.value else {
+                    continue;
+                };
+                for item in items {
+                    let PropValue::Object(expr_ref) = *item else {
+                        continue;
+                    };
+                    if expr_ref <= 0 {
+                        continue;
+                    }
+                    let Ok(expr_walked) = props::read_tagged(
+                        pkg,
+                        expr_ref,
+                        SKELETAL_MESH_PROPERTY_OFFSET,
+                        &props::NoArrayTypes,
+                    ) else {
+                        continue;
+                    };
+                    let mut param_name: Option<&str> = None;
+                    let mut vec_default: Option<[f32; 3]> = None;
+                    let mut scalar_default: Option<f32> = None;
+                    for field in &expr_walked.entries {
+                        if field.index != 0 {
+                            continue;
+                        }
+                        if field.name.eq_ignore_ascii_case("ParameterName")
+                            && let PropValue::Name(ref s) = field.value
+                        {
+                            param_name = Some(s.as_str());
+                        } else if field.name.eq_ignore_ascii_case("DefaultValue") {
+                            if let Some(rgb) = parse_linear_color_rgb(&field.value) {
+                                vec_default = Some(rgb);
+                            } else if let PropValue::Float(v) = field.value
+                                && v.is_finite()
+                            {
+                                scalar_default = Some(v);
+                            }
+                        }
+                    }
+                    if let Some(name) = param_name {
+                        let lower = name.to_ascii_lowercase();
+                        if let Some(rgb) = vec_default {
+                            vectors.entry(lower.clone()).or_insert(rgb);
+                        }
+                        if let Some(v) = scalar_default {
+                            scalars.entry(lower).or_insert(v);
+                        }
+                    }
+                }
+            }
+            break;
+        }
+    }
+
+    const ZONE_KEYS: [&str; 14] = [
+        "p_acolormidtone",
+        "p_acolorhilight",
+        "p_acolorhighlight",
+        "p_acolorshadow",
+        "p_bcolormidtone",
+        "p_bcolorhilight",
+        "p_bcolorhighlight",
+        "p_bcolorshadow",
+        "p_ccolormidtone",
+        "p_ccolorhilight",
+        "p_ccolorhighlight",
+        "p_ccolorshadow",
+        "p_colord",
+        "p_dcolor",
+    ];
+    if !ZONE_KEYS.iter().any(|k| vectors.contains_key(*k)) {
+        return None;
+    }
+
+    let get_vec = |names: &[&str], fallback: [f32; 3]| -> [f32; 3] {
+        names
+            .iter()
+            .find_map(|n| vectors.get(*n).copied())
+            .unwrap_or(fallback)
+    };
+    let get_scalar = |names: &[&str], lo: f32, hi: f32, fallback: f32| -> f32 {
+        names
+            .iter()
+            .find_map(|n| scalars.get(*n).copied())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(lo, hi))
+            .unwrap_or(fallback)
+    };
+
+    let d_color = get_vec(&["p_colord", "p_dcolor"], [1.0, 1.0, 1.0]);
+    let midtone_a = get_vec(&["p_acolormidtone"], d_color);
+    let hilight_a = get_vec(&["p_acolorhilight", "p_acolorhighlight"], midtone_a);
+    let shadow_a = get_vec(&["p_acolorshadow"], midtone_a);
+    let midtone_b = get_vec(&["p_bcolormidtone"], d_color);
+    let hilight_b = get_vec(&["p_bcolorhilight", "p_bcolorhighlight"], midtone_b);
+    let shadow_b = get_vec(&["p_bcolorshadow"], midtone_b);
+    let midtone_c = get_vec(&["p_ccolormidtone"], d_color);
+    let hilight_c = get_vec(&["p_ccolorhilight", "p_ccolorhighlight"], midtone_c);
+    let shadow_c = get_vec(&["p_ccolorshadow"], midtone_c);
+    let highlights_intensity = get_scalar(&["p_highlightsintensity"], 0.0, 16.0, 2.0);
+    let shadows_intensity = get_scalar(&["p_shadowsintensity"], 0.0, 16.0, 2.0);
+    let emissive_color = vectors
+        .get("p_emissivecolor")
+        .copied()
+        .filter(|rgb| rgb.iter().any(|&c| c > 0.0));
+    let emissive_scale = get_scalar(&["p_emissivescale"], 0.0, 64.0, 1.0);
+
+    Some(StoryCreatureMaterialColors {
+        d_color,
+        midtone_a,
+        hilight_a,
+        shadow_a,
+        midtone_b,
+        hilight_b,
+        shadow_b,
+        midtone_c,
+        hilight_c,
+        shadow_c,
+        highlights_intensity,
+        shadows_intensity,
+        emissive_color,
+        emissive_scale,
+    })
 }
 
 /// Orders `mesh.material_paths` by total triangle count in `mesh.mesh.sections` descending (tie-
@@ -1709,6 +2571,113 @@ pub fn extract_material_diffuses_for_skeletal_mesh_from_packages(
     )
 }
 
+fn extract_material_textures_for_skeletal_mesh_cached(
+    pkgs: &[&Package],
+    mesh: &NativeSkeletalMesh,
+    material_overrides: &[&str],
+    tfc_dir: Option<&Path>,
+    tex_cache: &mut DetMap<(usize, i32), Option<(u32, u32, Vec<u8>)>>,
+    resolver: fn(&[&Package], &str) -> Option<String>,
+) -> Vec<Option<(u32, u32, Vec<u8>)>> {
+    let slot_paths: &[String] = if !mesh.material_paths.is_empty() {
+        &mesh.material_paths
+    } else {
+        &mesh.mesh.materials
+    };
+    if slot_paths.is_empty() {
+        return Vec::new();
+    }
+
+    let mut tri_totals = vec![0usize; slot_paths.len()];
+    for section in &mesh.mesh.sections {
+        if let Some(total) = tri_totals.get_mut(section.material) {
+            *total = total.saturating_add(section.triangle_count);
+        }
+    }
+    let dominant_slot = (0..slot_paths.len())
+        .max_by(|&a, &b| tri_totals[a].cmp(&tri_totals[b]).then_with(|| b.cmp(&a)))
+        .unwrap_or(0);
+
+    let mut result = Vec::with_capacity(slot_paths.len());
+    for slot_idx in 0..slot_paths.len() {
+        let candidates =
+            slot_material_candidates(slot_paths, slot_idx, dominant_slot, material_overrides);
+        let mut resolved = None;
+        for mat_path in candidates {
+            let Some(tex_path) = resolver(pkgs, mat_path) else {
+                continue;
+            };
+            if let Some(rgba) = decode_diffuse_rgba_with_cache(pkgs, &tex_path, tfc_dir, tex_cache)
+            {
+                resolved = Some(rgba);
+                break;
+            }
+        }
+        result.push(resolved);
+    }
+    result
+}
+
+/// Cross-package helper returning per-material-slot decoded RGBA8 tangent-space normal maps
+/// parallel to `mesh.mesh.materials` (`p_Normal` on `MaterialInstanceConstant`, or cooked
+/// `FMaterialResource` / sibling `*_Nrm` on base `Material`; **UNVERIFIED** slot-role matching).
+pub fn extract_material_normals_for_skeletal_mesh_from_packages(
+    pkgs: &[&Package],
+    mesh: &NativeSkeletalMesh,
+    material_overrides: &[&str],
+    tfc_dir: Option<&Path>,
+) -> Vec<Option<(u32, u32, Vec<u8>)>> {
+    let mut tex_cache = DetMap::new();
+    extract_material_textures_for_skeletal_mesh_cached(
+        pkgs,
+        mesh,
+        material_overrides,
+        tfc_dir,
+        &mut tex_cache,
+        resolve_normal_texture_path_from_material,
+    )
+}
+
+fn extract_material_creature_colors_for_skeletal_mesh(
+    pkgs: &[&Package],
+    mesh: &NativeSkeletalMesh,
+    material_overrides: &[&str],
+) -> Vec<Option<StoryCreatureMaterialColors>> {
+    let slot_paths: &[String] = if !mesh.material_paths.is_empty() {
+        &mesh.material_paths
+    } else {
+        &mesh.mesh.materials
+    };
+    if slot_paths.is_empty() {
+        return Vec::new();
+    }
+
+    let mut tri_totals = vec![0usize; slot_paths.len()];
+    for section in &mesh.mesh.sections {
+        if let Some(total) = tri_totals.get_mut(section.material) {
+            *total = total.saturating_add(section.triangle_count);
+        }
+    }
+    let dominant_slot = (0..slot_paths.len())
+        .max_by(|&a, &b| tri_totals[a].cmp(&tri_totals[b]).then_with(|| b.cmp(&a)))
+        .unwrap_or(0);
+
+    let mut result = Vec::with_capacity(slot_paths.len());
+    for slot_idx in 0..slot_paths.len() {
+        let candidates =
+            slot_material_candidates(slot_paths, slot_idx, dominant_slot, material_overrides);
+        let mut resolved = None;
+        for mat_path in candidates {
+            if let Some(colors) = resolve_creature_material_colors_from_material(pkgs, mat_path) {
+                resolved = Some(colors);
+                break;
+            }
+        }
+        result.push(resolved);
+    }
+    result
+}
+
 /// Finds `AnimSet` exports in `pkgs` matching `hints`, or falls back to any `AnimSet` export in
 /// `pkgs` whose `TrackBoneNames` shares at least one bone name with `mesh`.
 fn discover_candidate_anim_sets(
@@ -1900,6 +2869,27 @@ fn load_story_actor_from_packages_cached(
         tfc_dir,
         tex_cache,
     );
+    let material_normals = extract_material_textures_for_skeletal_mesh_cached(
+        pkgs,
+        &mesh,
+        hints.material_overrides,
+        tfc_dir,
+        tex_cache,
+        resolve_normal_texture_path_from_material,
+    );
+    let material_masks = extract_material_textures_for_skeletal_mesh_cached(
+        pkgs,
+        &mesh,
+        hints.material_overrides,
+        tfc_dir,
+        tex_cache,
+        resolve_masks_texture_path_from_material,
+    );
+    let material_creature_colors = extract_material_creature_colors_for_skeletal_mesh(
+        pkgs,
+        &mesh,
+        hints.material_overrides,
+    );
     let diffuse_rgba = extract_diffuse_for_skeletal_mesh_cached(
         pkgs,
         &mesh,
@@ -1917,6 +2907,9 @@ fn load_story_actor_from_packages_cached(
         mesh,
         diffuse_rgba,
         material_diffuses,
+        material_normals,
+        material_masks,
+        material_creature_colors,
         clips,
         bounds_height_uu,
         ground_offset_z_uu,
@@ -3129,5 +4122,291 @@ mod tests {
         zero_mesh.bones[0].bind.rotation = [0.0, 0.0, 0.0, 0.0];
         let mut zero_clip = scaled_drift;
         assert!(!stabilize_cinematic_root_xy_drift(&zero_mesh, &mut zero_clip));
+    }
+
+    #[test]
+    fn base_material_rejects_simple_reflect_skybox_and_reads_cooked_tail_and_sibling_fallback() {
+        use ow_package::testkit::words;
+
+        let mut pb = PackageBuilder::new_empty();
+        pb.names(["None"]);
+        let tex_cls = pb.add_import("Engine", "Class", 0, "Texture2D");
+        let mat_cls = pb.add_import("Engine", "Class", 0, "Material");
+        let expr_cls = pb.add_import("Engine", "Class", 0, "MaterialExpressionTextureSampleParameter2D");
+        let pkg_cls = pb.add_import("Core", "Class", 0, "Package");
+
+        let add_in = |pb: &mut PackageBuilder, cls: i32, outer: i32, name: &str, payload: Vec<u8>| -> i32 {
+            let e = pb.add_export(cls, name, payload);
+            pb.set_outer(e, outer);
+            e
+        };
+
+        // Synthetic outer groups: SynthGroup.Materials + SynthGroup.Textures + Prop_Skybox
+        let grp = pb.add_export(pkg_cls, "SynthGroup", Vec::new());
+        let mats_grp = add_in(&mut pb, pkg_cls, grp, "Materials", Vec::new());
+        let texs_grp = add_in(&mut pb, pkg_cls, grp, "Textures", Vec::new());
+        let sky_grp = pb.add_export(pkg_cls, "Prop_Skybox", Vec::new());
+
+        let sky_tex = add_in(&mut pb, tex_cls, sky_grp, "R2Tex_SnowTempCubeStaticNegY", vec![0u8; 4]);
+        let pile_dif = add_in(&mut pb, tex_cls, texs_grp, "SynthPile_Dif", vec![0u8; 4]);
+        let pile_nrm = add_in(&mut pb, tex_cls, texs_grp, "SynthPile_Nrm", vec![0u8; 4]);
+        let sib_dif = add_in(&mut pb, tex_cls, texs_grp, "SynthSib_Dif", vec![0u8; 4]);
+        let sib_nrm = add_in(&mut pb, tex_cls, texs_grp, "SynthSib_Nrm", vec![0u8; 4]);
+        let _ = (sib_dif, sib_nrm);
+
+        // Surviving expression: P_SimpleReflect -> R2Tex_SnowTempCubeStaticNegY
+        let mut expr_payload = vec![0u8; 4];
+        expr_payload.extend(pb.name_tag("ParameterName", "P_SimpleReflect"));
+        expr_payload.extend(pb.object_tag("Texture", sky_tex));
+        expr_payload.extend(pb.none());
+        let reflect_expr = pb.add_export(expr_cls, "MatExpr_Reflect", expr_payload);
+
+        // 1. Base Material with P_SimpleReflect expression + cooked FMaterialResource tail referencing
+        //    sky_tex, pile_dif, pile_nrm (mirroring Mat_BullymongPile's cooked structure).
+        let mut mat_payload = vec![0u8; 4];
+        mat_payload.extend(pb.array_tag("Expressions", 1, &reflect_expr.to_le_bytes()));
+        mat_payload.extend(pb.none());
+        // Cooked FMaterialResource prefix: 2 empty arrays (0, 0), resource int (0), GUID (16B), resource int (0),
+        // texture reference count = 3, refs = [sky_tex, pile_dif, pile_nrm].
+        mat_payload.extend(words(&[0, 0, 0, 0, 0, 0, 0, 0, 3]));
+        mat_payload.extend(sky_tex.to_le_bytes());
+        mat_payload.extend(pile_dif.to_le_bytes());
+        mat_payload.extend(pile_nrm.to_le_bytes());
+        let _ = add_in(&mut pb, mat_cls, mats_grp, "Mat_SynthPile", mat_payload);
+
+        // 2. Base Material with ONLY P_SimpleReflect and empty tail -> sibling fallback finds SynthSib_Dif/Nrm.
+        let mut sib_mat_payload = vec![0u8; 4];
+        sib_mat_payload.extend(pb.array_tag("Expressions", 1, &reflect_expr.to_le_bytes()));
+        sib_mat_payload.extend(pb.none());
+        let _ = add_in(&mut pb, mat_cls, mats_grp, "Mat_SynthSib", sib_mat_payload);
+
+        let pkg = Package::from_decoded(Default::default(), "SynthMatTest.upk".into(), pb.build())
+            .expect("synthetic material package");
+
+        assert_eq!(
+            classify_diffuse_param("P_SimpleReflect"),
+            DiffuseParamMatch::ExplicitlyNonDiffuse
+        );
+        assert_eq!(diffuse_tex_path_priority("Prop_Skybox.R2Tex_SnowTempCubeStaticNegY"), None);
+
+        let dif = resolve_diffuse_texture_path_from_material(&[&pkg], "SynthGroup.Materials.Mat_SynthPile")
+            .expect("cooked tail diffuse");
+        assert!(dif.ends_with("SynthPile_Dif"), "expected SynthPile_Dif, got {dif}");
+        let nrm = resolve_normal_texture_path_from_material(&[&pkg], "SynthGroup.Materials.Mat_SynthPile")
+            .expect("cooked tail normal");
+        assert!(nrm.ends_with("SynthPile_Nrm"), "expected SynthPile_Nrm, got {nrm}");
+
+        let sdif = resolve_diffuse_texture_path_from_material(&[&pkg], "SynthGroup.Materials.Mat_SynthSib")
+            .expect("sibling diffuse fallback");
+        assert!(sdif.ends_with("SynthSib_Dif"), "expected SynthSib_Dif, got {sdif}");
+        let snrm = resolve_normal_texture_path_from_material(&[&pkg], "SynthGroup.Materials.Mat_SynthSib")
+            .expect("sibling normal fallback");
+        assert!(snrm.ends_with("SynthSib_Nrm"), "expected SynthSib_Nrm, got {snrm}");
+    }
+
+    #[test]
+    fn creature_mic_parent_chain_extracts_normal_masks_and_three_zone_colors() {
+        let mut pb = PackageBuilder::new_empty();
+        pb.names(["None"]);
+        let tex_cls = pb.add_import("Engine", "Class", 0, "Texture2D");
+        let mic_cls = pb.add_import("Engine", "Class", 0, "MaterialInstanceConstant");
+
+        let tex_dif = pb.add_export(tex_cls, "SynthBeast_Dif", vec![0u8; 4]);
+        let tex_nrm = pb.add_export(tex_cls, "SynthBeast_Nrm", vec![0u8; 4]);
+        let tex_msk = pb.add_export(tex_cls, "SynthBeast_Comp", vec![0u8; 4]);
+
+        let linear_bytes = |r: f32, g: f32, b: f32, a: f32| -> Vec<u8> {
+            let mut out = Vec::with_capacity(16);
+            for v in [r, g, b, a] {
+                out.extend(v.to_le_bytes());
+            }
+            out
+        };
+        let vec_entry = |pb: &mut PackageBuilder, name: &str, rgb: [f32; 3]| -> Vec<u8> {
+            let mut s = Vec::new();
+            s.extend(pb.name_tag("ParameterName", name));
+            s.extend(pb.struct_tag("ParameterValue", "LinearColor", &linear_bytes(rgb[0], rgb[1], rgb[2], 1.0)));
+            s.extend(pb.none());
+            s
+        };
+        let tex_entry = |pb: &mut PackageBuilder, name: &str, obj: i32| -> Vec<u8> {
+            let mut s = Vec::new();
+            s.extend(pb.name_tag("ParameterName", name));
+            s.extend(pb.object_tag("ParameterValue", obj));
+            s.extend(pb.none());
+            s
+        };
+        let sca_entry = |pb: &mut PackageBuilder, name: &str, val: f32| -> Vec<u8> {
+            let mut s = Vec::new();
+            s.extend(pb.name_tag("ParameterName", name));
+            s.extend(pb.float_tag("ParameterValue", val));
+            s.extend(pb.none());
+            s
+        };
+
+        // Parent MIC holds textures + base Zone B/C/D colors.
+        let mut parent_texs = Vec::new();
+        parent_texs.extend(tex_entry(&mut pb, "p_Diffuse", tex_dif));
+        parent_texs.extend(tex_entry(&mut pb, "p_Normal", tex_nrm));
+        parent_texs.extend(tex_entry(&mut pb, "p_Masks", tex_msk));
+        let mut parent_vecs = Vec::new();
+        parent_vecs.extend(vec_entry(&mut pb, "p_ColorD", [0.25, 0.28, 0.32]));
+        parent_vecs.extend(vec_entry(&mut pb, "p_AColorMidtone", [0.40, 0.40, 0.40]));
+        parent_vecs.extend(vec_entry(&mut pb, "p_BColorMidtone", [0.18, 0.42, 0.78]));
+        parent_vecs.extend(vec_entry(&mut pb, "p_CColorMidtone", [0.85, 0.88, 0.92]));
+        let mut parent_payload = vec![0u8; 4];
+        parent_payload.extend(pb.array_tag("TextureParameterValues", 3, &parent_texs));
+        parent_payload.extend(pb.array_tag("VectorParameterValues", 4, &parent_vecs));
+        parent_payload.extend(pb.none());
+        let parent_exp = pb.add_export(mic_cls, "Mati_SynthCreatureBase", parent_payload);
+
+        // Child MIC overrides Zone A + emissive and inherits textures + Zone B/C/D from parent.
+        let mut child_vecs = Vec::new();
+        child_vecs.extend(vec_entry(&mut pb, "p_AColorMidtone", [0.92, 0.65, 0.14]));
+        child_vecs.extend(vec_entry(&mut pb, "p_AColorHilight", [1.0, 0.82, 0.30]));
+        child_vecs.extend(vec_entry(&mut pb, "p_AColorShadow", [0.45, 0.25, 0.05]));
+        child_vecs.extend(vec_entry(&mut pb, "p_EmissiveColor", [0.10, 0.80, 1.0]));
+        let child_scas = sca_entry(&mut pb, "p_EmissiveScale", 1.5);
+        let mut child_payload = vec![0u8; 4];
+        child_payload.extend(pb.object_tag("Parent", parent_exp));
+        child_payload.extend(pb.array_tag("VectorParameterValues", 4, &child_vecs));
+        child_payload.extend(pb.array_tag("ScalarParameterValues", 1, &child_scas));
+        child_payload.extend(pb.none());
+        pb.add_export(mic_cls, "Mati_SynthBossVariant", child_payload);
+
+        let pkg = Package::from_decoded(Default::default(), "SynthCreature.upk".into(), pb.build())
+            .expect("synthetic creature package");
+
+        assert!(
+            resolve_diffuse_texture_path_from_material(&[&pkg], "Mati_SynthBossVariant")
+                .is_some_and(|p| p.ends_with("SynthBeast_Dif"))
+        );
+        assert!(
+            resolve_normal_texture_path_from_material(&[&pkg], "Mati_SynthBossVariant")
+                .is_some_and(|p| p.ends_with("SynthBeast_Nrm"))
+        );
+        assert!(
+            resolve_masks_texture_path_from_material(&[&pkg], "Mati_SynthBossVariant")
+                .is_some_and(|p| p.ends_with("SynthBeast_Comp"))
+        );
+        let colors = resolve_creature_material_colors_from_material(&[&pkg], "Mati_SynthBossVariant")
+            .expect("creature colors");
+        assert!((colors.d_color[0] - 0.25).abs() < 1e-5);
+        assert!((colors.midtone_a[0] - 0.92).abs() < 1e-5, "child overrides parent Zone A");
+        assert!((colors.hilight_a[1] - 0.82).abs() < 1e-5);
+        assert!((colors.shadow_a[0] - 0.45).abs() < 1e-5);
+        assert!((colors.midtone_b[2] - 0.78).abs() < 1e-5, "inherited Zone B from parent");
+        assert!((colors.midtone_c[0] - 0.85).abs() < 1e-5, "inherited Zone C from parent");
+        assert_eq!(colors.emissive_color, Some([0.10, 0.80, 1.0]));
+        assert!((colors.emissive_scale - 1.5).abs() < 1e-5);
+    }
+
+    #[test]
+    #[ignore = "requires a local Borderlands 2 installation (OW_BL2_ROOT or Steam default)"]
+    fn real_install_bullymong_pile_and_creature_materials_resolve_real_textures_and_palettes() {
+        let root = std::env::var_os("OW_BL2_ROOT")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2")
+            });
+        let Some(cooked) = install::cooked_folder(&root).ok().flatten() else {
+            return;
+        };
+        let glacial_p_path = install::resolve_child(&cooked, "Glacial_P.upk")
+            .ok()
+            .flatten()
+            .expect("Glacial_P.upk");
+        let glacial_dyn_path = install::resolve_child(&cooked, "Glacial_Dynamic.upk")
+            .ok()
+            .flatten()
+            .expect("Glacial_Dynamic.upk");
+        let gp = Package::load(&glacial_p_path).expect("load Glacial_P");
+        let gd = Package::load(&glacial_dyn_path).expect("load Glacial_Dynamic");
+        let pkgs: [&Package; 2] = [gp.as_ref(), gd.as_ref()];
+
+        // 1. Mat_BullymongPile must resolve BullymongPile_Dif + BullymongPile_Nrm (NOT R2Tex_SnowTempCubeStaticNegY).
+        let pile_dif = resolve_diffuse_texture_path_from_material(
+            &pkgs,
+            "Prop_Lootables_02.Materials.Mat_BullymongPile",
+        )
+        .expect("Mat_BullymongPile diffuse");
+        let pile_nrm = resolve_normal_texture_path_from_material(
+            &pkgs,
+            "Prop_Lootables_02.Materials.Mat_BullymongPile",
+        )
+        .expect("Mat_BullymongPile normal");
+        eprintln!("[P3-V1] Mat_BullymongPile: dif={pile_dif} nrm={pile_nrm}");
+        assert!(
+            pile_dif.to_ascii_lowercase().contains("bullymongpile_dif"),
+            "expected BullymongPile_Dif, got {pile_dif}"
+        );
+        assert!(
+            !pile_dif.to_ascii_lowercase().contains("r2tex_")
+                && !pile_dif.to_ascii_lowercase().contains("skybox"),
+            "must NOT resolve skybox cubemap: {pile_dif}"
+        );
+        assert!(
+            pile_nrm.to_ascii_lowercase().contains("bullymongpile_nrm"),
+            "expected BullymongPile_Nrm, got {pile_nrm}"
+        );
+
+        // 2. Claptrap, Bullymong, and Knuckle Dragger material slots.
+        let clap_nrm = resolve_normal_texture_path_from_material(
+            &pkgs,
+            "Char_ClapTrap.Materials.Mati_ClapTrapBody",
+        )
+        .expect("Mati_ClapTrapBody normal");
+        eprintln!("[P3-V1] Mati_ClapTrapBody: nrm={clap_nrm}");
+        assert!(clap_nrm.to_ascii_lowercase().contains("claptrap_nrm"));
+
+        for mat in [
+            "Char_PrimalBeast.Materials.Mati_Bullymong",
+            "Char_PrimalBeast.Materials.Mati_KnuckleDragger",
+        ] {
+            let dif = resolve_diffuse_texture_path_from_material(&pkgs, mat);
+            let nrm = resolve_normal_texture_path_from_material(&pkgs, mat);
+            let msk = resolve_masks_texture_path_from_material(&pkgs, mat);
+            let col = resolve_creature_material_colors_from_material(&pkgs, mat);
+            eprintln!("[P3-V1] {mat}: dif={dif:?} nrm={nrm:?} msk={msk:?} colors={col:?}");
+            assert!(
+                nrm.as_deref()
+                    .is_some_and(|p| p.to_ascii_lowercase().contains("primalbeast_nrm")),
+                "{mat} normal: {nrm:?}"
+            );
+            assert!(
+                msk.as_deref()
+                    .is_some_and(|p| p.to_ascii_lowercase().contains("primalbeast_comp")),
+                "{mat} masks: {msk:?}"
+            );
+            let c = col.unwrap_or_else(|| panic!("{mat} must extract Master_Creature colors"));
+            assert!(
+                c.midtone_a != [1.0, 1.0, 1.0]
+                    || c.midtone_b != [1.0, 1.0, 1.0]
+                    || c.midtone_c != [1.0, 1.0, 1.0],
+                "{mat} must have non-default 3-zone palette: {c:?}"
+            );
+        }
+
+        // 3. Full story cast load populates material_normals, material_masks, material_creature_colors.
+        let cast = load_story_cast_for_map(
+            &cooked,
+            "Glacial_P",
+            &[
+                StoryActorArchetype::Claptrap,
+                StoryActorArchetype::BullymongAdult,
+                StoryActorArchetype::BossKnuckleDragger,
+            ],
+        );
+        let clap = cast.get(&StoryActorArchetype::Claptrap).expect("Claptrap");
+        assert!(clap.material_normals.iter().any(|n| n.is_some()), "Claptrap normal");
+        let kd = cast
+            .get(&StoryActorArchetype::BossKnuckleDragger)
+            .expect("KnuckleDragger");
+        assert!(kd.material_normals.iter().any(|n| n.is_some()), "KD normal");
+        assert!(kd.material_masks.iter().any(|m| m.is_some()), "KD masks");
+        assert!(
+            kd.material_creature_colors.iter().any(|c| c.is_some()),
+            "KD creature colors"
+        );
     }
 }

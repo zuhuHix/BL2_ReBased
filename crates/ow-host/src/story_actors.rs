@@ -24,8 +24,8 @@ use std::sync::{Arc, mpsc};
 use ow_assets::animation::BoundClip;
 use ow_assets::skeletal::{Influence, SkinSection, SkinVertex, SkeletalMesh};
 use ow_assets::story_cast::{
-    LoadedStoryActorAsset, StoryActorArchetype, StoryAnimRole, align_root_track_to_bind_convention,
-    load_story_cast_for_map,
+    LoadedStoryActorAsset, StoryActorArchetype, StoryAnimRole, StoryCreatureMaterialColors,
+    align_root_track_to_bind_convention, load_story_cast_for_map,
 };
 use ow_assets::texture::{GpuTexture, read_texture};
 use ow_core::DetMap;
@@ -34,8 +34,8 @@ use ow_package::package::Package;
 use ow_package::props::NoArrayTypes;
 
 use crate::anim::gpu::{
-    MAX_BONES, SkinnedMaterialInput, SkinnedMaterialSpec, SkinnedMesh, SkinnedSharedPipelines,
-    bind_normals,
+    MAX_BONES, MasterGunGpuParams, SkinnedMaterialInput, SkinnedMaterialSpec, SkinnedMesh,
+    SkinnedSharedPipelines, bind_normals,
 };
 use crate::anim::pose::{Skeleton, Wrap};
 use crate::anim::skin::skin_matrices;
@@ -54,11 +54,13 @@ pub const MAX_SLOTS_PER_ARCHETYPE: usize = 12;
 /// compact even when `CharTextures.tfc` decodes 4096x4096 mips; host heuristic, **UNVERIFIED**).
 pub const STORY_ACTOR_MIP_CAP: u32 = 512;
 
-/// Stylized BL2 comic ink contour strength for world story actors (**UNVERIFIED** host shading).
-pub const STORY_ACTOR_INK_STRENGTH: f32 = 0.45;
+/// Stylized BL2 comic ink contour strength for world story actors (kept light because
+/// `postprocess.rs` already applies full-screen comic ink; **UNVERIFIED** host shading).
+pub const STORY_ACTOR_INK_STRENGTH: f32 = 0.20;
 
-/// Stylized BL2 sky-tinted silhouette rim strength for world story actors (**UNVERIFIED** host shading).
-pub const STORY_ACTOR_RIM_STRENGTH: f32 = 0.28;
+/// Stylized BL2 sky-tinted silhouette rim strength for world story actors (lifted so dark
+/// creature hide separates crisply from arctic snow; **UNVERIFIED** host shading).
+pub const STORY_ACTOR_RIM_STRENGTH: f32 = 0.40;
 
 /// Stylized Blinn-Phong specular intensity for world story actors (**UNVERIFIED** host shading).
 pub const STORY_ACTOR_SPECULAR_INTENSITY: f32 = 0.25;
@@ -713,6 +715,48 @@ fn apply_emissive_tint_to_lighting(lighting: &Lighting, tint: [f32; 3]) -> Light
     out
 }
 
+/// Maps extracted `Master_Creature` 3-zone paint color parameters into [`MasterGunGpuParams`]
+/// for live GPU `p_Masks` tinting on Bullymongs, Knuckle Dragger, and other 3-zone creatures
+/// (`detail_channel = 3` luma, `diffuse_scale = 1.0`, `metallic = 0.0`, `spec_power = 16.0`;
+/// **UNVERIFIED** host visual approximation).
+pub fn creature_colors_to_master_gun_params(
+    colors: &StoryCreatureMaterialColors,
+) -> MasterGunGpuParams {
+    let emis = colors
+        .emissive_color
+        .map(|c| {
+            let s = if colors.emissive_scale.is_finite() && colors.emissive_scale >= 0.0 {
+                colors.emissive_scale.min(64.0)
+            } else {
+                1.0
+            };
+            [c[0] * s, c[1] * s, c[2] * s]
+        })
+        .unwrap_or([0.0, 0.0, 0.0]);
+    MasterGunGpuParams {
+        enabled: true,
+        d_color: colors.d_color,
+        midtone_a: colors.midtone_a,
+        hilight_a: colors.hilight_a,
+        shadow_a: colors.shadow_a,
+        midtone_b: colors.midtone_b,
+        hilight_b: colors.hilight_b,
+        shadow_b: colors.shadow_b,
+        midtone_c: colors.midtone_c,
+        hilight_c: colors.hilight_c,
+        shadow_c: colors.shadow_c,
+        highlights_intensity: colors.highlights_intensity,
+        shadows_intensity: colors.shadows_intensity,
+        reflect_channel_scale: [0.0, 0.0, 0.0],
+        reflect_color_scale: 0.0,
+        spec_power: STORY_ACTOR_SPECULAR_POWER,
+        detail_channel: 3,
+        diffuse_scale: 1.0,
+        emissive_color: emis,
+        ..MasterGunGpuParams::default()
+    }
+}
+
 /// CPU template built once per loaded [`StoryActorArchetype`] after dropping raw full-res RGBA bytes.
 struct StoryActorTemplate {
     archetype: StoryActorArchetype,
@@ -724,6 +768,15 @@ struct StoryActorTemplate {
     /// Per-material-slot mip-capped diffuse textures parallel to `mesh.materials`
     /// (AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host presentation).
     material_diffuses: Vec<Option<GpuTexture>>,
+    /// Per-material-slot mip-capped linear tangent-space normal maps parallel to `mesh.materials`
+    /// (`ClapTrap_Nrm`, `PrimalBeast_Nrm`, etc.; **UNVERIFIED** host presentation).
+    material_normals: Vec<Option<GpuTexture>>,
+    /// Per-material-slot mip-capped linear `p_Masks` stacked light/zone maps parallel to
+    /// `mesh.materials` (`PrimalBeast_Comp`, etc.; **UNVERIFIED** host presentation).
+    material_masks: Vec<Option<GpuTexture>>,
+    /// Per-material-slot `Master_Creature` 3-zone paint palettes parallel to `mesh.materials`
+    /// (**UNVERIFIED** host presentation).
+    material_creature_colors: Vec<Option<StoryCreatureMaterialColors>>,
     /// Bind-space `(bone_index, local_xyz)` of Claptrap's antenna tip for emitting his un-inked
     /// additive emerald-cyan beacon flare (**UNVERIFIED** host presentation).
     claptrap_beacon_anchor: Option<(usize, [f32; 3])>,
@@ -842,12 +895,77 @@ fn transform_skinned_point(world_mat: &Mat4, palette: &[Mat4], bone: usize, p: [
     }
 }
 
+fn convert_rgba_slots_to_gpu(
+    prefix: &str,
+    suffix: &str,
+    slots_rgba: Vec<Option<(u32, u32, Vec<u8>)>>,
+    max_dim: u32,
+) -> Vec<Option<GpuTexture>> {
+    let mut converted: Vec<Option<((u32, u32, Vec<u8>), GpuTexture)>> =
+        Vec::with_capacity(slots_rgba.len());
+    let mut out: Vec<Option<GpuTexture>> = Vec::with_capacity(slots_rgba.len());
+    for (slot_idx, slot_rgba) in slots_rgba.into_iter().enumerate() {
+        let gpu = match slot_rgba {
+            Some((w, h, rgba)) => {
+                let reused = converted.iter().flatten().find_map(|((cw, ch, crgba), tex)| {
+                    (*cw == w && *ch == h && *crgba == rgba).then(|| tex.clone())
+                });
+                if let Some(tex) = reused {
+                    converted.push(None);
+                    Some(tex)
+                } else {
+                    let label = format!("{prefix}_{suffix}{slot_idx}");
+                    let built = rgba_to_gpu_texture(&label, w, h, &rgba, max_dim);
+                    if let Some(ref tex) = built {
+                        converted.push(Some(((w, h, rgba), tex.clone())));
+                    } else {
+                        converted.push(None);
+                    }
+                    built
+                }
+            }
+            None => {
+                converted.push(None);
+                None
+            }
+        };
+        out.push(gpu);
+    }
+    out
+}
+
 impl StoryActorTemplate {
+    #[cfg(test)]
     fn from_parts(
+        archetype: StoryActorArchetype,
+        mesh: SkeletalMesh,
+        diffuse_rgba: Option<(u32, u32, Vec<u8>)>,
+        material_diffuses_rgba: Vec<Option<(u32, u32, Vec<u8>)>>,
+        clips: DetMap<StoryAnimRole, BoundClip>,
+        ground_offset_z_uu: f32,
+    ) -> Option<Self> {
+        Self::from_full_parts(
+            archetype,
+            mesh,
+            diffuse_rgba,
+            material_diffuses_rgba,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            clips,
+            ground_offset_z_uu,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn from_full_parts(
         archetype: StoryActorArchetype,
         mut mesh: SkeletalMesh,
         diffuse_rgba: Option<(u32, u32, Vec<u8>)>,
         material_diffuses_rgba: Vec<Option<(u32, u32, Vec<u8>)>>,
+        material_normals_rgba: Vec<Option<(u32, u32, Vec<u8>)>>,
+        material_masks_rgba: Vec<Option<(u32, u32, Vec<u8>)>>,
+        material_creature_colors: Vec<Option<StoryCreatureMaterialColors>>,
         mut clips: DetMap<StoryAnimRole, BoundClip>,
         ground_offset_z_uu: f32,
     ) -> Option<Self> {
@@ -927,6 +1045,18 @@ impl StoryActorTemplate {
             })
             .or_else(|| material_diffuses.iter().find_map(Clone::clone));
         drop(converted_slots);
+        let material_normals = convert_rgba_slots_to_gpu(
+            archetype.display_name(),
+            "nrm",
+            material_normals_rgba,
+            STORY_ACTOR_MIP_CAP,
+        );
+        let material_masks = convert_rgba_slots_to_gpu(
+            archetype.display_name(),
+            "msk",
+            material_masks_rgba,
+            STORY_ACTOR_MIP_CAP,
+        );
         let safe_ground = if ground_offset_z_uu.is_finite() {
             ground_offset_z_uu
         } else {
@@ -946,6 +1076,9 @@ impl StoryActorTemplate {
             bind_palette,
             diffuse,
             material_diffuses,
+            material_normals,
+            material_masks,
+            material_creature_colors,
             claptrap_beacon_anchor,
             claptrap_eye_anchor,
             clips,
@@ -971,6 +1104,12 @@ impl StoryActorTemplate {
         (0..count)
             .map(|i| {
                 let mat_name = self.mesh.materials.get(i).map(String::as_str).unwrap_or("");
+                let slot_normal = self.material_normals.get(i).and_then(|t| t.clone());
+                let slot_masks = self.material_masks.get(i).and_then(|t| t.clone());
+                let slot_creature = self
+                    .material_creature_colors
+                    .get(i)
+                    .and_then(|c| c.as_ref());
                 let claptrap_emissive = if self.archetype == StoryActorArchetype::Claptrap {
                     claptrap_material_emissive(mat_name)
                 } else {
@@ -989,9 +1128,11 @@ impl StoryActorTemplate {
                         base: SkinnedMaterialInput {
                             emissive_color,
                             color_fallback: fallback,
+                            alpha_clip: None,
                             ..SkinnedMaterialInput::default()
                         },
                         gpu_diffuse: slot_diffuse,
+                        gpu_normal: if is_beacon { None } else { slot_normal },
                         ink_strength: if is_beacon { 0.0 } else { 0.12 },
                         rim_strength: if is_beacon { 0.0 } else { STORY_ACTOR_RIM_STRENGTH },
                         specular_intensity: if is_beacon { 0.0 } else { 0.45 },
@@ -1004,16 +1145,28 @@ impl StoryActorTemplate {
                     .get(i)
                     .and_then(|t| t.clone())
                     .or_else(|| self.diffuse.clone());
+                let (master_gun, gpu_masks) = match (slot_creature, slot_masks) {
+                    (Some(colors), Some(masks)) => (
+                        Some(creature_colors_to_master_gun_params(colors)),
+                        Some(masks),
+                    ),
+                    _ => (None, None),
+                };
                 SkinnedMaterialSpec {
                     base: SkinnedMaterialInput {
                         color_fallback: self.fallback_color,
+                        alpha_clip: None,
                         ..SkinnedMaterialInput::default()
                     },
                     gpu_diffuse: slot_diffuse,
+                    gpu_normal: slot_normal,
+                    gpu_masks,
+                    master_gun,
                     ink_strength: STORY_ACTOR_INK_STRENGTH,
                     rim_strength: STORY_ACTOR_RIM_STRENGTH,
                     specular_intensity: STORY_ACTOR_SPECULAR_INTENSITY,
                     specular_power: STORY_ACTOR_SPECULAR_POWER,
+                    metallic: 0.0,
                     ..SkinnedMaterialSpec::default()
                 }
             })
@@ -1144,11 +1297,14 @@ impl StoryActorLayer {
                 .into_iter()
                 .map(|(role, clip)| (role, clip.bound))
                 .collect();
-            if let Some(template) = StoryActorTemplate::from_parts(
+            if let Some(template) = StoryActorTemplate::from_full_parts(
                 archetype,
                 asset.mesh.mesh,
                 asset.diffuse_rgba,
                 asset.material_diffuses,
+                asset.material_normals,
+                asset.material_masks,
+                asset.material_creature_colors,
                 clips,
                 asset.ground_offset_z_uu,
             ) {
@@ -1246,10 +1402,11 @@ impl StoryActorLayer {
                 }
             }
 
-            let slot = &pool[slot_idx];
+            let slot = &mut pool[slot_idx];
             if slot.skin(queue, encoder, palette, &world_mat).is_err() {
                 continue;
             }
+            slot.set_foot_grounding(Some(inst.feet_pos_uu[2]));
             let inst_lighting = apply_emissive_tint_to_lighting(lighting, inst.emissive_tint);
             slot.set_view(queue, vp, &inst_lighting);
 
@@ -2279,15 +2436,18 @@ mod tests {
                 .iter()
                 .map(|(r, c)| (*r, c.bound.clone()))
                 .collect();
-            let tmpl = StoryActorTemplate::from_parts(
+            let tmpl = StoryActorTemplate::from_full_parts(
                 arch,
                 mesh.clone(),
                 asset.diffuse_rgba.clone(),
                 asset.material_diffuses.clone(),
+                asset.material_normals.clone(),
+                asset.material_masks.clone(),
+                asset.material_creature_colors.clone(),
                 clips,
                 asset.ground_offset_z_uu,
             )
-            .unwrap_or_else(|| panic!("[{arch:?}] StoryActorTemplate::from_parts returned None"));
+            .unwrap_or_else(|| panic!("[{arch:?}] StoryActorTemplate::from_full_parts returned None"));
             tmpl.build_skinned_slot(&device, &queue, Arc::clone(&shared))
                 .unwrap_or_else(|e| panic!("[{arch:?}] build_skinned_slot failed: {e}"));
 
@@ -2720,5 +2880,88 @@ mod tests {
             select_story_clip(&fallback_only, StoryAnimRole::Wave).unwrap().name,
             "Talk_Loop"
         );
+    }
+
+    #[test]
+    fn creature_material_specs_bind_normal_masks_three_zone_palette_and_opaque_calibration() {
+        assert!((STORY_ACTOR_INK_STRENGTH - 0.20).abs() < 1e-6);
+        assert!((STORY_ACTOR_RIM_STRENGTH - 0.40).abs() < 1e-6);
+
+        let mesh = SkeletalMesh::new(
+            vec![Bone::new("SynthRoot", None, BoneTransform::IDENTITY)],
+            vec![
+                SkinVertex::new([-10.0, 0.0, 0.0], [0.0, 0.0], 0, vec![Influence::new(0, 1.0)]),
+                SkinVertex::new([10.0, 0.0, 0.0], [1.0, 0.0], 1, vec![Influence::new(0, 1.0)]),
+                SkinVertex::new([0.0, 0.0, 40.0], [0.5, 1.0], 2, vec![Influence::new(0, 1.0)]),
+            ],
+            vec![0, 1, 2],
+            vec![SkinSection::new(0, 0, 1)],
+            vec!["SynthBeast.Materials.Mati_SynthBoss".into()],
+        );
+        let px4 = vec![200u8, 200, 200, 255, 200, 200, 200, 255, 200, 200, 200, 255, 200, 200, 200, 255];
+        let nrm4 = vec![128u8, 128, 255, 255, 128, 128, 255, 255, 128, 128, 255, 255, 128, 128, 255, 255];
+        let msk4 = vec![0u8, 0, 0, 255, 0, 0, 0, 255, 255, 0, 0, 255, 0, 255, 0, 255];
+
+        // Build synthetic StoryCreatureMaterialColors via the package decoder path so #[non_exhaustive] stays clean.
+        let mut pb = PackageBuilder::new_empty();
+        pb.names(["None"]);
+        let mic_cls = pb.add_import("Engine", "Class", 0, "MaterialInstanceConstant");
+        let lin = |r: f32, g: f32, b: f32| -> Vec<u8> {
+            [r, g, b, 1.0f32].into_iter().flat_map(f32::to_le_bytes).collect()
+        };
+        let mut vecs = Vec::new();
+        for (name, rgb) in [
+            ("p_ColorD", [0.95, 0.88, 0.78]),
+            ("p_AColorMidtone", [0.30, 0.35, 0.70]),
+            ("p_BColorMidtone", [0.80, 0.58, 0.22]),
+            ("p_CColorMidtone", [0.45, 0.30, 0.08]),
+        ] {
+            vecs.extend(pb.name_tag("ParameterName", name));
+            vecs.extend(pb.struct_tag("ParameterValue", "LinearColor", &lin(rgb[0], rgb[1], rgb[2])));
+            vecs.extend(pb.none());
+        }
+        let mut payload = vec![0u8; 4];
+        payload.extend(pb.array_tag("VectorParameterValues", 4, &vecs));
+        payload.extend(pb.none());
+        pb.add_export(mic_cls, "Mati_SynthBoss", payload);
+        let pkg = Package::from_decoded(Default::default(), "SynthBoss.upk".into(), pb.build()).unwrap();
+        let colors = ow_assets::story_cast::resolve_creature_material_colors_from_material(
+            &[&pkg],
+            "Mati_SynthBoss",
+        )
+        .expect("resolved creature colors");
+
+        let tmpl = StoryActorTemplate::from_full_parts(
+            StoryActorArchetype::BossKnuckleDragger,
+            mesh,
+            Some((2, 2, px4.clone())),
+            vec![Some((2, 2, px4))],
+            vec![Some((2, 2, nrm4))],
+            vec![Some((2, 2, msk4))],
+            vec![Some(colors)],
+            DetMap::new(),
+            0.0,
+        )
+        .expect("template builds");
+
+        let specs = tmpl.material_specs();
+        assert_eq!(specs.len(), 1);
+        let s = &specs[0];
+        assert!(s.gpu_diffuse.is_some());
+        assert!(s.gpu_normal.is_some());
+        assert!(s.gpu_masks.is_some());
+        assert_eq!(s.base.alpha_clip, None, "opaque creature body must not alpha-clip");
+        assert!((s.ink_strength - 0.20).abs() < 1e-6);
+        assert!((s.rim_strength - 0.40).abs() < 1e-6);
+        assert!((s.metallic - 0.0).abs() < 1e-6);
+        assert!((s.specular_power - 16.0).abs() < 1e-6);
+        let mg = s.master_gun.expect("Master_Creature 3-zone palette wired");
+        assert!(mg.enabled);
+        assert_eq!(mg.detail_channel, 3);
+        assert!((mg.diffuse_scale - 1.0).abs() < 1e-6);
+        assert!((mg.spec_power - 16.0).abs() < 1e-6);
+        assert!((mg.midtone_a[2] - 0.70).abs() < 1e-5);
+        assert!((mg.midtone_b[0] - 0.80).abs() < 1e-5);
+        assert!((mg.d_color[0] - 0.95).abs() < 1e-5);
     }
 }
