@@ -159,6 +159,19 @@ pub const STORY_INTERACT_RANGE_UU: f32 = PLAYER_INTERACTION_DISTANCE;
 /// Proximity distance (uu) at which approaching Claptrap makes him stop digging, wave, and greet
 /// the Vault Hunter audibly before triggering `"follow_claptrap"` (`UNVERIFIED`).
 const CLAPTRAP_WAVE_GREET_RANGE_UU: f32 = 235.0;
+/// UNVERIFIED host wake window shared with the first voice cue, not the entire source take.
+const WAKE_DURATION_SEC: f32 = 5.5;
+
+/// Presentation only. Ease out over the second half of the cue. Eye drop (uu)
+/// and upward pitch (degrees) are UNVERIFIED and independent of pawn collision.
+pub(crate) fn wake_camera_offset(elapsed: f32) -> (f32, f32) {
+    if !elapsed.is_finite() || !(0.0..WAKE_DURATION_SEC).contains(&elapsed) {
+        return (0.0, 0.0);
+    }
+    let t = (2.0 * elapsed / WAKE_DURATION_SEC - 1.0).max(0.0);
+    let weight = 1.0 - t * t * (3.0 - 2.0 * t);
+    (-120.0 * weight, 2.5 * weight)
+}
 /// Proximity distance (uu) at which approaching Claptrap completes `"follow_claptrap"` (`UNVERIFIED`).
 const CLAPTRAP_FOLLOW_PROXIMITY_UU: f32 = 185.0;
 /// Interval (seconds) between spatialized snow-rummaging / shoveling foley bursts while Claptrap
@@ -193,8 +206,7 @@ const CLAPTRAP_ECHO_PICKUP_SFX: &str = "Ak_Play_Seq_Ep01_Claptrap_Pickup_Echo";
 const WEAPON_LOCKER_OPEN_SFX: &str = "Ak_Play_Hyperion_WeaponsLocker_open";
 const CLAPTRAP_EYE_PICKUP_SFX: &str = "Ak_Play_Obj_Pickup_Claptraps_Eye";
 /// Verified BL2 Wwise Knuckle Dragger boss titlecard & eye-stolen stings confirmed in
-/// `Glacial_Dynamic.upk` and `Audio_Banks.pck` (`UNVERIFIED` live-game timing except flavor-text
-/// progress `0.301` = `1.40 / 4.65 s` from `Glacial_Dynamic.upk` `InterpData_1`).
+/// `Glacial_Dynamic.upk` and `Audio_Banks.pck` (UNVERIFIED live timing).
 const KNUCKLE_DRAGGER_TITLECARD_SFX: &str = "Ak_Play_Cin_Titlecard_Knuckledragger";
 const KNUCKLE_DRAGGER_FLAVORTEXT_SFX: &str = "Ak_Play_Cin_Titlecard_Knuckledragger_FLAVORTEXT";
 const CLAPTRAP_EYE_STOLEN_SFX: &str = "Ak_Play_Cin_Claptrap_Eye_Stolen";
@@ -252,9 +264,8 @@ const CLAPTRAP_MOVE_AUDIO_INTERVAL_SEC: f32 = 1.6;
 const CLAPTRAP_SERVO_AUDIO_COOLDOWN_SEC: f32 = 1.6;
 /// Distance (uu) at which Claptrap auto-opens Claptrap's Place front entrance door (**UNVERIFIED**).
 const CLAPTRAP_FRONT_DOOR_OPEN_RANGE_UU: f64 = 320.0;
-/// Normalized Knuckle Dragger titlecard progress (`1.40 / 4.65 s`, verified in `Glacial_Dynamic.upk`
-/// `InterpData_1`) at which `Ak_Play_Cin_Titlecard_Knuckledragger_FLAVORTEXT` fires.
-const KNUCKLE_DRAGGER_FLAVORTEXT_PROGRESS: f32 = 0.301;
+/// UNVERIFIED host timing shared with the overlay's delayed sting.
+const KNUCKLE_DRAGGER_FLAVORTEXT_PROGRESS: f32 = crate::overlay::BOSS_INTRO_FLAVOR_START;
 /// Flanking Bullymong minion spawn offsets relative to Knuckle Dragger (`>= 240 uu` lateral
 /// separation so the right-hand minion never clips Knuckle Dragger's arm; **UNVERIFIED**).
 const KD_FLANK_MONGLET_FORWARD_OFFSET_UU: f32 = -140.0;
@@ -2129,6 +2140,8 @@ pub struct EarlyCampaignController {
     interactables: StoryInteractablesState,
     portals: LevelTravelPortalSet,
     boss_intro: BossIntroCardRuntime,
+    /// Some only during the one-shot opening. None is terminal for this visit.
+    wake_elapsed_sec: Option<f32>,
     actors: Vec<ManagedStoryActor>,
     entry_events_emitted: bool,
 
@@ -2272,6 +2285,8 @@ impl EarlyCampaignController {
             text_catalog: GameTextCatalog::default(),
             discovered_area_names: Vec::new(),
             pistol_cabinet_open_frac: initial_cabinet_open,
+            wake_elapsed_sec: (mode == MapMode::Chapter1Glacial && !save.has_story_flag(FLAG_HUD_BOOTED))
+                .then_some(0.0),
             save,
             kismet,
             interactables,
@@ -2902,6 +2917,15 @@ impl EarlyCampaignController {
             if !is_finite_vec3(item.position_uu) {
                 continue;
             }
+            // Both `GenericButton` (`INTERACTABLE_CLAPTRAP_POWER_SWITCH`) and `PistolCabinet`
+            // (`INTERACTABLE_PISTOL_CABINET`) already render real 3D meshes, emissive indicator
+            // cues, HUD objective diamonds, and `[E]` interaction prompts; suppress vertical
+            // `LootBeamVisual` pillars so close-up framing is never bisected (`UNVERIFIED`).
+            if item.id.eq_ignore_ascii_case(INTERACTABLE_CLAPTRAP_POWER_SWITCH)
+                || item.id.eq_ignore_ascii_case(INTERACTABLE_PISTOL_CABINET)
+            {
+                continue;
+            }
             match item.kind {
                 StoryInteractableKind::StoryPickupObject
                     if item.state == StoryInteractableState::Ready =>
@@ -3004,6 +3028,14 @@ impl EarlyCampaignController {
             self.spawn_origin_uu
         };
         let safe_yaw = if player_yaw_rad.is_finite() { player_yaw_rad } else { 0.0 };
+        if let Some(elapsed) = self.wake_elapsed_sec {
+            // Ignore vertical spawn settling. Walking or a scripted reposition
+            // ends the opening even on the first frame.
+            let dx = f64::from(safe_player_pos[0]) - f64::from(self.spawn_origin_uu[0]);
+            let dy = f64::from(safe_player_pos[1]) - f64::from(self.spawn_origin_uu[1]);
+            let still = dx * dx + dy * dy <= 4.0 * 4.0; // UNVERIFIED motion tolerance
+            self.wake_elapsed_sec = (still && elapsed + dt < WAKE_DURATION_SEC).then_some(elapsed + dt);
+        }
 
         // 1. Advance existing HUD, ECHO, boss intro card, and portal debounce timers before
         //    emitting first-tick map arrival beats so a large initial `dt` never expires arrival
@@ -3212,6 +3244,9 @@ impl EarlyCampaignController {
         // Priority 1: Check eligible `[E]` story interactables (pickups, switches, Catch-A-Ride,
         // player-operable turrets) and friendly interactive NPCs, picking the best aimed / closest.
         let candidate = self.pick_best_interact_candidate(player_pos_uu, player_forward_uu);
+        if candidate.is_some() {
+            self.wake_elapsed_sec = None;
+        }
         match candidate {
             Some(InteractCandidate::StoryProp(idx)) => {
                 let id = self.interactables.items()[idx].id.clone();
@@ -3532,6 +3567,10 @@ impl EarlyCampaignController {
         self.mode != MapMode::Chapter1Glacial || self.save.has_story_flag(FLAG_HUD_BOOTED)
     }
 
+    pub(crate) fn wake_elapsed_sec(&self) -> Option<f32> {
+        self.wake_elapsed_sec
+    }
+
     /// Returns `true` when any visible, alive, hostile story actor is within `max_dist_uu` of `pos_uu`.
     pub fn has_live_hostile_within(&self, pos_uu: [f64; 3], max_dist_uu: f64) -> bool {
         let max_sq = max_dist_uu * max_dist_uu;
@@ -3770,6 +3809,7 @@ impl EarlyCampaignController {
     }
 
     fn trigger_glacial_echo_handover(&mut self, ct_pos: [f32; 3]) -> bool {
+        self.wake_elapsed_sec = None;
         if self.mode != MapMode::Chapter1Glacial || self.save.has_story_flag(FLAG_HUD_BOOTED) {
             return false;
         }
@@ -3862,7 +3902,7 @@ impl EarlyCampaignController {
                         "Claptrap",
                         "Echo-Claptrap",
                         "[UNVERIFIED] Claptrap rummages in the Windshear Waste snow ahead of the Vault Hunter.",
-                        DialogDelivery { is_echo: false, priority: 90, duration_sec: 5.5 },
+                        DialogDelivery { is_echo: false, priority: 90, duration_sec: WAKE_DURATION_SEC },
                         Some(VO_EP1_INTRO_DIG),
                     );
                 }
@@ -4291,7 +4331,9 @@ impl EarlyCampaignController {
     ) {
         let aggro_sq = f64::from(ENEMY_AGGRO_RANGE_UU) * f64::from(ENEMY_AGGRO_RANGE_UU);
         let npc_look_sq = f64::from(NPC_LOOK_AT_RANGE_UU) * f64::from(NPC_LOOK_AT_RANGE_UU);
+        let wake = self.wake_elapsed_sec();
         let claptrap_ch1_rummaging = self.mode == MapMode::Chapter1Glacial
+            && !self.is_hud_booted()
             && !self.claptrap_greeted_player
             && !self.has_completed_objective(MISSION_MY_FIRST_GUN, "follow_claptrap");
         let mut emit_rummage_pos: Option<[f32; 3]> = None;
@@ -4540,14 +4582,18 @@ impl EarlyCampaignController {
                 let is_rummaging_claptrap =
                     claptrap_ch1_rummaging && is_claptrap && !moving;
                 if !moving
-                    && !is_rummaging_claptrap
                     && player_pos_valid
                     && dist_sq_f64(actor.feet_pos_uu, player_pos_uu).is_some_and(|d2| d2 <= npc_look_sq)
                 {
                     actor.yaw_rad = yaw_toward_f32(actor.feet_pos_uu, player_pos_uu, actor.yaw_rad);
                 }
                 if is_rummaging_claptrap {
-                    actor.anim_role = StoryAnimRole::IntroDig;
+                    if let Some(elapsed) = wake {
+                        actor.anim_role = StoryAnimRole::IntroDig;
+                        actor.anim_time_sec = elapsed;
+                    } else {
+                        actor.anim_role = StoryAnimRole::Work;
+                    }
                     emit_rummage_pos = Some(actor.feet_pos_uu);
                 } else if actor.waiting_for_player {
                     actor.anim_role = StoryAnimRole::Wave;
@@ -5497,7 +5543,26 @@ impl EarlyCampaignController {
             Some(InteractCandidate::StoryProp(idx)) => {
                 self.interactables.items()[idx].prompt_text()
             }
-            Some(InteractCandidate::Npc(idx)) => self.npc_interact_prompt(&self.actors[idx]),
+            Some(InteractCandidate::Npc(idx)) => {
+                let actor = &self.actors[idx];
+                // Prompt visibility is stricter than E eligibility. Never block handover.
+                if self.mode == MapMode::Chapter1Glacial && actor.id == "claptrap" {
+                    if self.wake_elapsed_sec.is_some() || self.is_hud_booted() {
+                        return None;
+                    }
+                    let direction = normalize_vec3([
+                        actor.feet_pos_uu[0] - player_pos_uu[0],
+                        actor.feet_pos_uu[1] - player_pos_uu[1],
+                        0.0,
+                    ])?;
+                    let forward = normalize_vec3([player_forward_uu[0], player_forward_uu[1], 0.0])?;
+                    if direction[0] * forward[0] + direction[1] * forward[1] < 0.71 // UNVERIFIED cone
+                    {
+                        return None;
+                    }
+                }
+                self.npc_interact_prompt(actor)
+            }
             None => portal_prompt,
         }
     }
@@ -5557,7 +5622,17 @@ impl EarlyCampaignController {
         self.actors
             .iter()
             .filter(|a| a.visible)
-            .map(|a| a.to_pose(self.npc_marker_for(a)))
+            .map(|a| {
+                let mut pose = a.to_pose(self.npc_marker_for(a));
+                if a.alive && self.active_boss_intro_key == Some(a.id.as_str())
+                    && a.archetype == StoryActorArchetype::BossKnuckleDragger
+                {
+                    // The title pose never advances or replaces the paused combat state.
+                    pose.anim_role = StoryAnimRole::TitleCard;
+                    pose.anim_time_sec = crate::overlay::boss_title_pose_time(self.boss_intro.progress());
+                }
+                pose
+            })
             .collect()
     }
 
@@ -9736,6 +9811,135 @@ mod tests {
     }
 
     #[test]
+    fn wake_clock_releases_view_reach_and_prompt_without_restarting() {
+        let origin = [0.0; 3];
+        let mut doors = DoorsState::empty();
+        let mut ctrl = EarlyCampaignController::for_map(
+            "Glacial_P", origin, CampaignSaveState::new_game_opening(), LevelTravelPortalSet::empty(),
+        );
+        let mut moved = ctrl.clone();
+        let mut talked = ctrl.clone();
+        let mut approached = ctrl.clone();
+        let first = ctrl.step(0.5, origin, 0.0, &mut doors);
+        assert!(first.interact_prompt.is_none());
+        let actor = first.actors.iter().find(|a| a.anim_role == StoryAnimRole::IntroDig).unwrap();
+        assert_eq!(Some(actor.anim_time_sec), ctrl.wake_elapsed_sec());
+        let low = wake_camera_offset(actor.anim_time_sec);
+        let rising = wake_camera_offset(WAKE_DURATION_SEC * 0.75);
+        assert!(low.0 < rising.0 && rising.0 < 0.0);
+        assert!(low.1 > rising.1 && rising.1 > 0.0);
+        assert_eq!(wake_camera_offset(WAKE_DURATION_SEC), (0.0, 0.0));
+        assert_eq!(wake_camera_offset(f32::NAN), (0.0, 0.0));
+
+        // Timeout releases wake clock and reveals `[E] Talk` when aiming toward Claptrap
+        // (including when pitched slightly downward), while hiding it once Claptrap leaves view.
+        let ready = ctrl.step(WAKE_DURATION_SEC - 0.5, origin, 0.0, &mut doors);
+        assert_eq!(ctrl.wake_elapsed_sec(), None);
+        assert!(ready.actors.iter().all(|a| a.anim_role != StoryAnimRole::IntroDig));
+        assert!(ready.interact_prompt.as_deref().is_some_and(|p| p.contains("Talk")));
+        assert!(
+            ctrl.resolve_interact_prompt(origin, [0.6, 0.0, -0.8], None)
+                .as_deref()
+                .is_some_and(|p| p.contains("Talk")),
+            "looking downward toward Claptrap must keep [E] Talk visible"
+        );
+        assert!(ctrl.step(0.0, origin, 1.0, &mut doors).interact_prompt.is_none());
+
+        // Horizontal movement ends wake-up immediately and never restarts on returning to origin.
+        let moved_frame = moved.step(0.1, [0.0, 50.0, 0.0], 0.0, &mut doors);
+        assert!(moved_frame.actors.iter().all(|a| a.anim_role != StoryAnimRole::IntroDig));
+        moved.step(0.1, origin, 0.0, &mut doors);
+        assert_eq!(moved.wake_elapsed_sec(), None);
+
+        // Prompt suppression during wake-up must NOT block `[E]` interaction eligibility or handover.
+        let waking_prompt = talked.step(0.05, origin, 0.0, &mut doors).interact_prompt;
+        assert!(waking_prompt.is_none());
+        assert!(talked.interact(origin, [1.0, 0.0, 0.0], &mut doors).is_some());
+        assert!(talked.is_hud_booted());
+        assert_eq!(talked.wake_elapsed_sec(), None);
+        assert!(talked.step(0.1, origin, 0.0, &mut doors).interact_prompt.is_none());
+
+        // Proximity progression to Claptrap also completes handover and ends wake-up cleanly.
+        let ct_pos = approached.actor_position("claptrap").unwrap();
+        let near_ct = [ct_pos[0] - 120.0, ct_pos[1], ct_pos[2]];
+        let prox = approached.step(0.1, near_ct, 0.0, &mut doors);
+        assert!(approached.is_hud_booted());
+        assert_eq!(approached.wake_elapsed_sec(), None);
+        assert!(prox.interact_prompt.is_none());
+    }
+
+    #[test]
+    fn generic_button_and_pistol_cabinet_suppress_loot_beams_while_keeping_pickups_and_prompts() {
+        let mut save = CampaignSaveState::new_game_opening();
+        save.mark_story_flag(FLAG_HUD_BOOTED);
+        let mut ctrl = EarlyCampaignController::for_map(
+            "Glacial_P",
+            [0.0; 3],
+            save,
+            LevelTravelPortalSet::empty(),
+        );
+        let cab_pos = ctrl
+            .interactables()
+            .get_by_id(INTERACTABLE_PISTOL_CABINET)
+            .unwrap()
+            .position_uu;
+        let sw_pos = ctrl
+            .interactables()
+            .get_by_id(INTERACTABLE_CLAPTRAP_POWER_SWITCH)
+            .unwrap()
+            .position_uu;
+        let mut doors = DoorsState::empty();
+
+        // Neither PistolCabinet nor GenericButton emits a vertical LootBeamVisual pillar at any
+        // distance (far or close), while both remain fully interactive with HUD prompts/waypoints.
+        for dist in [500.0_f32, 250.0, 80.0] {
+            ctrl.step(0.01, [cab_pos[0] - dist, cab_pos[1], cab_pos[2]], 0.0, &mut doors);
+            let beacons = ctrl.world_objective_beacons();
+            assert!(
+                beacons.iter().all(|b| b.position != cab_pos && b.position != sw_pos),
+                "PistolCabinet and GenericButton must not emit LootBeamVisual pillars at dist={dist}"
+            );
+        }
+        assert!(
+            ctrl.resolve_interact_prompt([cab_pos[0] - 80.0, cab_pos[1], cab_pos[2]], [1.0, 0.0, 0.0], None)
+                .is_some(),
+            "PistolCabinet [E] prompt must stay intact without a beacon beam"
+        );
+        assert!(
+            ctrl.interact([cab_pos[0] - 80.0, cab_pos[1], cab_pos[2]], [1.0, 0.0, 0.0], &mut doors)
+                .is_some(),
+            "PistolCabinet must remain interactive"
+        );
+        assert!(
+            ctrl.resolve_interact_prompt([sw_pos[0] - 80.0, sw_pos[1], sw_pos[2]], [1.0, 0.0, 0.0], None)
+                .is_some(),
+            "GenericButton [E] prompt must stay intact without a beacon beam"
+        );
+        assert!(
+            ctrl.world_objective_beacons()
+                .iter()
+                .all(|b| b.position != sw_pos),
+            "GenericButton must remain free of LootBeamVisual pillars while active"
+        );
+
+        // Ground quest pickups (e.g. Claptrap's Eye once spawned) still emit their quest beacon.
+        let _ = ctrl.interact([sw_pos[0] - 80.0, sw_pos[1], sw_pos[2]], [1.0, 0.0, 0.0], &mut doors);
+        let kd_pos = ctrl.actor_position(BOSS_ID_KNUCKLE_DRAGGER).unwrap();
+        let _ = ctrl.apply_weapon_damage_at(kd_pos, 120.0, 9_999.0, &mut doors);
+        let eye_pos = ctrl
+            .interactables()
+            .get_by_id(INTERACTABLE_CLAPTRAP_EYE)
+            .unwrap()
+            .position_uu;
+        assert!(
+            ctrl.world_objective_beacons()
+                .iter()
+                .any(|b| b.position == eye_pos),
+            "ground quest pickup Claptrap's Eye must keep its 3D objective beacon"
+        );
+    }
+
+    #[test]
     fn glacial_pre_echo_frame1_gating_and_claptrap_handover_sequence() {
         let origin = [0.0, 0.0, 100.0];
         let mut doors = DoorsState::empty();
@@ -10395,7 +10599,7 @@ mod tests {
         // Stand 474 uu in front of Knuckle Dragger (matching the Loop 3 capture scenario).
         let player_pos = [kd_start[0] - 474.0, kd_start[1], kd_start[2]];
 
-        // 1. Trigger boss intro and step across its entire active window (~2.8s):
+        // 1. Trigger boss intro and step across its entire active window:
         //    hostiles MUST NOT move or emit ANY attacks while `boss_intro.is_active()`.
         let f_trigger = ctrl.step(0.05, player_pos, 0.0, &mut doors);
         assert!(
@@ -10406,8 +10610,11 @@ mod tests {
             f_trigger.hostile_attacks.is_empty(),
             "zero hostile attacks allowed on boss intro trigger tick"
         );
+        let title = f_trigger.actors.iter().find(|a| a.id == BOSS_ID_KNUCKLE_DRAGGER).unwrap();
+        assert_eq!(title.anim_role, StoryAnimRole::TitleCard);
+        assert_eq!(title.anim_time_sec, crate::overlay::boss_title_pose_time(0.0));
         let mut active_ticks = 0u32;
-        for _ in 0..54 {
+        for _ in 0..90 {
             let f = ctrl.step(0.05, player_pos, 0.0, &mut doors);
             if f.boss_intro_card.is_some() {
                 active_ticks += 1;
@@ -10433,8 +10640,8 @@ mod tests {
             }
         }
         assert!(
-            active_ticks >= 50,
-            "expected >= 2.5s of active boss_intro ticks, saw {active_ticks}"
+            active_ticks == 90,
+            "expected the full title window to remain frozen, saw {active_ticks} ticks"
         );
 
         // Ensure boss intro finishes cleanly before the 3.8s live combat window.
@@ -10444,6 +10651,7 @@ mod tests {
             finish_guard += 1;
         }
         assert!(!ctrl.boss_intro.is_active(), "boss intro must expire cleanly");
+        assert!(ctrl.build_actor_poses().iter().all(|a| a.anim_role != StoryAnimRole::TitleCard));
 
         // 2. Stand completely still for 3.8s at 474 uu against Knuckle Dragger + 2 Bullymongs:
         //    enemies must still engage and deal real damage, but total damage MUST stay < 90 HP

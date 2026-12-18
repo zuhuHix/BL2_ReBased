@@ -15,6 +15,7 @@
 use std::sync::OnceLock;
 
 use ow_core::fmt::fmt_f;
+use ow_assets::story_cast::StoryAnimRole;
 
 use super::*;
 
@@ -327,6 +328,9 @@ pub struct PlayDrawer {
     pub(super) report: Rc<RefCell<PlayDrawReport>>,
     /// Maya's first-person arms, drawn over the scene when given (lane H6-SKIN, `crate::anim::arms`).
     pub(super) arms: Option<crate::anim::arms::ArmsLayer>,
+    /// Fixed campaign clock while waking. Resume by delta so a pause cannot
+    /// fast-forward a new action on the first frame back in control.
+    arms_time: Duration,
     /// Assembled 3D Gestalt weapon slots synced with the active loadout slot and rendered into Maya's shared
     /// first-person reverse-Z depth buffer (lane G4, `crate::viewmodel::LoadoutVisuals`).
     pub(super) weapons: Option<LoadoutVisuals>,
@@ -588,6 +592,7 @@ impl PlayDrawer {
             ambient_vfx: None,
             vfx_renderer: None,
             vfx_sim_time: Duration::ZERO,
+            arms_time: Duration::ZERO,
             feel_offset: ([0.0; 3], [0.0; 3]),
             loadout_hud: None,
             pawns: None,
@@ -2822,6 +2827,41 @@ pub(super) fn draw_world(
     Ok(())
 }
 
+/// Fit an estimated silhouette between the fully extended bars, using the same
+/// vertical projection as the scene. The padding and height are UNVERIFIED host
+/// estimates. This changes neither the actor transform nor the pawn's aim.
+fn title_view(mut view: ViewPose, actor: &StoryActorDrawInstance, fov: f64) -> ViewPose {
+    let [x, y, z] = actor.feet_pos_uu;
+    let dx = f64::from(x) - f64::from(view.eye[0]);
+    let dy = f64::from(y) - f64::from(view.eye[1]);
+    let distance = sqrt_f64(dx * dx + dy * dy);
+    if !distance.is_finite() || distance < 0.01 || !z.is_finite() {
+        return view;
+    }
+    let height = f64::from(actor.archetype.capsule_height_uu()) * 1.5;
+    let frame_fraction = 1.0 - 2.0 * (f64::from(crate::overlay::BOSS_BAR_FRACTION) + 0.08);
+    let tan_half = tan_f64(vertical_fov_deg_for_render(fov).to_radians() * 0.5);
+    if !tan_half.is_finite() || tan_half <= 1e-6 || !frame_fraction.is_finite() || frame_fraction <= 0.0 {
+        return view;
+    }
+    let fit = height / (2.0 * frame_fraction * tan_half);
+    if !fit.is_finite() {
+        return view;
+    }
+    let back = fit.max(distance) / distance;
+    let next_eye = [
+        (f64::from(x) - dx * back) as f32,
+        (f64::from(y) - dy * back) as f32,
+        z + (height * 0.5) as f32,
+    ];
+    if !next_eye.iter().all(|c| c.is_finite()) {
+        return view;
+    }
+    view.eye = next_eye;
+    view.rotation = frame::direction_to_rotator([dx as f32, dy as f32, 0.0]);
+    view
+}
+
 impl Drawer for PlayDrawer {
     fn window_size(&self) -> Option<(u32, u32)> {
         self.window
@@ -3116,8 +3156,28 @@ impl Drawer for PlayDrawer {
     }
 
     fn snapshot(&mut self, snapshot: &Snapshot) {
-        if snapshot.view.is_some() {
-            self.view = snapshot.view;
+        // The controller publishes the one-shot phase and clock in the actor
+        // pose. Never infer it from being unarmed or from HUD visibility.
+        let wake = snapshot.story_actors.iter()
+            .find(|a| a.visible && a.anim_role == StoryAnimRole::IntroDig)
+            .map(|a| a.anim_time_sec)
+            .filter(|t| t.is_finite() && *t >= 0.0);
+        if let Some(mut view) = snapshot.view {
+            if !view.fly {
+                if let Some(elapsed) = wake {
+                    let (dz, pitch) = crate::early_campaign::wake_camera_offset(elapsed);
+                    view.eye[2] += dz;
+                    let units = f64::from(pitch) * ow_core::units::ROTATOR_UNITS_PER_DEGREE;
+                    view.rotation.pitch = view.rotation.pitch.wrapping_add(trunc_i32_f64(units));
+                } else if snapshot.boss_intro_card.is_some()
+                    && let Some(actor) = snapshot.story_actors.iter()
+                        .find(|a| a.visible && a.anim_role == StoryAnimRole::TitleCard)
+                {
+                    let fov = snapshot.effective_fov_deg.map_or(self.fov_deg, f64::from);
+                    view = title_view(view, actor, fov);
+                }
+            }
+            self.view = Some(view);
         }
         self.feel_offset = snapshot.weapon_feel_offset;
         self.pending_active_slot = snapshot.active_weapon_slot;
@@ -3150,9 +3210,23 @@ impl Drawer for PlayDrawer {
             {
                 arms.set_unarmed(true);
             }
-            arms.snapshot(snapshot.view, snapshot.sim_time);
+            let paused = snapshot.pause_menu.is_some() || snapshot.front_end_menu.is_some();
+            if let Some(elapsed) = wake {
+                self.arms_time = Duration::from_secs_f32(elapsed);
+            } else if !paused {
+                self.arms_time = self.arms_time.saturating_add(snapshot.sim_time.saturating_sub(self.vfx_sim_time));
+            }
+            arms.snapshot(self.view, self.arms_time);
             if let Some(action) = snapshot.arms_action
                 && let Err(err) = arms.trigger_action(action)
+            {
+                self.report.borrow_mut().arms_action_errors.push(err.to_string());
+            }
+            // Cancel only the opening slot. A melee, sprint or weapon equip
+            // started on the handoff frame must survive.
+            if wake.is_none() && !paused && arms.is_unarmed() && arms.action() == ArmsAction::Equip
+                && arms.active_action().slot.as_deref() == Some("native_unarmed_intro")
+                && let Err(err) = arms.trigger_action(ArmsAction::Idle)
             {
                 self.report.borrow_mut().arms_action_errors.push(err.to_string());
             }
@@ -4893,6 +4967,201 @@ mod tests {
         // Scales proportionally at 1080p.
         let y_1080 = xp_banner_clearance_top_y(1080, Some(699.0), true).expect("1080p clearance");
         assert!((y_1080 - 648.0).abs() < 1e-3, "got {y_1080}");
+    }
+
+    #[test]
+    fn title_view_frames_boss_inside_letterbox_clearance_and_guards_bad_inputs() {
+        let boss = StoryActorDrawInstance {
+            id: "knuckle_dragger".to_string(),
+            archetype: ow_assets::story_cast::StoryActorArchetype::BossKnuckleDragger,
+            feet_pos_uu: [500.0, 0.0, 100.0],
+            yaw_rad: std::f32::consts::PI,
+            anim_role: StoryAnimRole::TitleCard,
+            anim_time_sec: crate::overlay::boss_title_pose_time(0.5),
+            visible: true,
+            scale_mul: 1.0,
+            emissive_tint: [0.0; 3],
+        };
+        let close_view = ViewPose {
+            eye: [340.0, 0.0, 170.0],
+            rotation: ow_core::units::Rotator { pitch: -4000, yaw: 0, roll: 0 },
+            fly: false,
+        };
+        let framed = title_view(close_view, &boss, 90.0);
+        let dist_after = (f64::from(boss.feet_pos_uu[0]) - f64::from(framed.eye[0])).abs();
+        assert!(
+            dist_after > 350.0,
+            "close boss title-card camera must pull back to fit silhouette inside letterbox bars, got dist={dist_after}"
+        );
+        assert!(
+            (framed.eye[2] - (100.0 + 180.0 * 1.5 * 0.5)).abs() < 1e-3,
+            "camera eye Z must center on boss silhouette mid-height, got {}",
+            framed.eye[2]
+        );
+        assert_eq!(framed.rotation.pitch, 0, "title_view must level pitch toward boss torso");
+
+        // Degenerate / non-finite positions leave view untouched.
+        let mut bad_boss = boss;
+        bad_boss.feet_pos_uu = [f32::NAN, 0.0, 100.0];
+        assert_eq!(title_view(close_view, &bad_boss, 90.0), close_view);
+    }
+
+    #[test]
+    fn wake_snapshot_offsets_camera_syncs_arms_and_cancels_intro_reach_on_handoff() {
+        use crate::anim::arms::{Arms, ArmsLayer, NativeFireClip, NativeHandsClips, NativeWeaponClips};
+        use crate::anim::pose::Skeleton;
+        use crate::anim::tree::{Child, ClipLibrary, Kind, Node, TreeDef};
+        use ow_assets::animation::BoundClip;
+        use ow_assets::skeletal::{Bone, BoneTransform, Influence, SkinSection, SkinVertex, SkeletalMesh};
+        use ow_core::OrderedMap;
+
+        let id = [0.0, 0.0, 0.0, 1.0];
+        let mesh = SkeletalMesh::new(
+            vec![
+                Bone::new("Camera", None, BoneTransform::new(id, [0.0; 3])),
+                Bone::new("R_Hand", Some(0), BoneTransform::new(id, [10.0, 0.0, 0.0])),
+            ],
+            vec![
+                SkinVertex::new([0.0, 0.0, 0.0], [0.0, 0.0], 0, vec![Influence::new(1, 1.0)]),
+                SkinVertex::new([1.0, 0.0, 0.0], [1.0, 0.0], 1, vec![Influence::new(1, 1.0)]),
+                SkinVertex::new([0.0, 1.0, 0.0], [0.0, 1.0], 2, vec![Influence::new(1, 1.0)]),
+            ],
+            vec![0, 1, 2],
+            vec![SkinSection::new(0, 0, 1)],
+            vec!["Mat".to_string()],
+        );
+        let skeleton = Skeleton::new(&mesh).expect("synthetic arms skeleton");
+        let mut nodes = OrderedMap::new();
+        nodes.insert(1, Node::new("Root", "Engine.AnimTree", Kind::Root, vec![Child::new("Child", None)]));
+        let tree = TreeDef::new("Syn.Tree", 1, nodes);
+        let make_clip = |name: &str, frames: usize, hand_x: f32| {
+            BoundClip::new(
+                name,
+                10.0,
+                frames,
+                vec![
+                    Some(vec![BoneTransform::new(id, [0.0; 3]); frames]),
+                    Some(vec![BoneTransform::new(id, [hand_x, 0.0, 0.0]); frames]),
+                ],
+            )
+        };
+        let mut by_family = DetMap::new();
+        by_family.insert(
+            WeaponFamily::Pistol,
+            NativeWeaponClips {
+                idle: Some(make_clip("Pistol_Idle", 4, 12.0)),
+                fire: Some(NativeFireClip::Full(make_clip("Pistol_Fire", 4, 70.0))),
+                reload: Some(make_clip("Pistol_Reload", 6, 85.0)),
+                equip: Some(make_clip("Pistol_Draw", 4, 55.0)),
+            },
+        );
+        let native_clips = NativeHandsClips {
+            by_family,
+            unarmed_idle: Some(make_clip("1st_Person_Unarmed_Idle", 4, 42.0)),
+            unarmed_sprint: Some(make_clip("1st_Person_Unarmed_Sprint", 4, 63.0)),
+            melee: Some(make_clip("Siren_1st_Melee", 6, 99.0)),
+            phaselock_cast: None,
+            phaselock_miss: None,
+            anim_set_count: 1,
+            sequence_count: 7,
+        };
+        let arms = Arms::from_native_clips(
+            mesh,
+            skeleton,
+            tree,
+            ClipLibrary::new(),
+            vec![[0.0, 0.0, 1.0]; 3],
+            0,
+            native_clips,
+        )
+        .expect("native arms");
+        let arms_layer = ArmsLayer::new(arms)
+            .with_unarmed_intro_clip(Some(make_clip("ClaptrapIntro", 60, 77.0)));
+
+        let plan = DrawPlan {
+            meshes: Vec::new(),
+            slots: Vec::new(),
+            lightings: Vec::new(),
+            batches: Vec::new(),
+            dynamic_placements: DetMap::new(),
+            stats: crate::draw::PlanStats::default(),
+        };
+        let dummy_tex: TextureSource = Box::new(|_| Err("unused".to_string()));
+        let mut drawer = PlayDrawer::new(
+            plan,
+            Lighting::viewer(),
+            dummy_tex,
+            None,
+            None,
+            None,
+            Rc::new(RefCell::new(PlayDrawReport::default())),
+        )
+        .with_arms(Some(arms_layer));
+
+        let base_view = ViewPose {
+            eye: [0.0, 0.0, 150.0],
+            rotation: ow_core::units::Rotator { pitch: 0, yaw: 0, roll: 0 },
+            fly: false,
+        };
+        let claptrap_waking = StoryActorDrawInstance {
+            id: "claptrap".to_string(),
+            archetype: ow_assets::story_cast::StoryActorArchetype::Claptrap,
+            feet_pos_uu: [330.0, 0.0, 0.0],
+            yaw_rad: std::f32::consts::PI,
+            anim_role: StoryAnimRole::IntroDig,
+            anim_time_sec: 0.5,
+            visible: true,
+            scale_mul: 1.0,
+            emissive_tint: [0.0; 3],
+        };
+
+        // 1. Waking snapshot applies low wake-up camera offset + pitch, syncs arms_time, and
+        //    starts the one-shot unarmed wake-up intro clip.
+        let mut snap_wake = Snapshot::default();
+        snap_wake.view = Some(base_view);
+        snap_wake.sim_time = Duration::from_secs_f32(2.0);
+        snap_wake.loadout_slots_sync = Some(Vec::new());
+        snap_wake.story_actors = vec![claptrap_waking.clone()];
+        drawer.snapshot(&snap_wake);
+
+        let waking_view = drawer.view.expect("waking view");
+        let (expected_dz, expected_pitch) = crate::early_campaign::wake_camera_offset(0.5);
+        assert!((waking_view.eye[2] - (150.0 + expected_dz)).abs() < 1e-3);
+        assert!(expected_pitch > 0.0 && waking_view.rotation.pitch > 0);
+        assert!((drawer.arms_time.as_secs_f32() - 0.5).abs() < 1e-4);
+        let arms = drawer.arms.as_ref().expect("arms");
+        assert!(arms.is_unarmed());
+        assert_eq!(arms.action(), ArmsAction::Equip);
+        assert_eq!(arms.active_action().slot.as_deref(), Some("native_unarmed_intro"));
+
+        // 2. Fly-cam view ignores the wake-up offset.
+        let mut snap_fly = snap_wake.clone();
+        snap_fly.view = Some(ViewPose { fly: true, ..base_view });
+        drawer.snapshot(&snap_fly);
+        assert_eq!(drawer.view.expect("fly view").eye[2], 150.0);
+
+        // 3. Once wake-up ends (IntroDig -> Work), camera restores cleanly and the wake-up reach
+        //    clip immediately cancels to Idle (no stuck wake-up hand on later unarmed scenes!).
+        let mut claptrap_done = claptrap_waking;
+        claptrap_done.anim_role = StoryAnimRole::Work;
+        let mut snap_done = Snapshot::default();
+        snap_done.view = Some(base_view);
+        snap_done.sim_time = Duration::from_secs_f32(2.1);
+        snap_done.loadout_slots_sync = Some(Vec::new());
+        snap_done.story_actors = vec![claptrap_done.clone()];
+        drawer.snapshot(&snap_done);
+
+        assert_eq!(drawer.view.expect("restored view"), base_view);
+        let arms = drawer.arms.as_ref().expect("arms");
+        assert_eq!(arms.action(), ArmsAction::Idle);
+        assert_eq!(arms.active_action().slot, None);
+
+        // 4. A Melee action started on the exact handoff frame must survive (not cancelled to Idle).
+        let mut snap_melee = snap_done;
+        snap_melee.sim_time = Duration::from_secs_f32(2.2);
+        snap_melee.arms_action = Some(ArmsAction::Melee);
+        drawer.snapshot(&snap_melee);
+        assert_eq!(drawer.arms.as_ref().expect("arms").action(), ArmsAction::Melee);
     }
 }
 
