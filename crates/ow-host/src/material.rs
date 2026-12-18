@@ -84,10 +84,10 @@ const VOLUMETRIC_LIGHT_CONE_MASTER: &str = "FX_Shared_Mesh.Materials.Mat_Volumet
 const VOLUMETRIC_SPOTLIGHT_TEX: &str = "FX_Shared_Gradients.Textures.Volumetric_Spotlight_Dif";
 /// Glacial aurora ribbon material (`Env_Glacial.Materials.Mat_Aurora`; UNVERIFIED host visual calibration).
 const GLACIAL_AURORA_PATH: &str = "Env_Glacial.Materials.Mat_Aurora";
-/// Soft luminous pale cyan/ice-blue additive tint for enabled aurora borealis ribbons
-/// (`[0.28, 0.78, 0.88] * 0.65` so `Master_ArauraBorealis_INST` gleams softly in `Glacial_P`'s
-/// upper twilight sky without blowing out; UNVERIFIED).
-const AURORA_SOFT_CYAN_TINT: [f32; 3] = [0.28 * 0.65, 0.78 * 0.65, 0.88 * 0.65];
+/// Subtle pale cyan/ice-blue additive tint for enabled aurora borealis ribbons
+/// (`[0.28, 0.78, 0.88] * 0.16`, roughly a quarter of the prior intensity so `Mat_Aurora` /
+/// `Master_ArauraBorealis_INST` read as a faint sky glow rather than bright bands; UNVERIFIED).
+const AURORA_SOFT_CYAN_TINT: [f32; 3] = [0.28 * 0.16, 0.78 * 0.16, 0.88 * 0.16];
 /// Frozen ice pool material whose raw diffuse reads muddy greenish-grey without cool frosty tinting (UNVERIFIED).
 const MAT_FROZEN_LAKE_PATH: &str = "Prop_Glacier.Materials.Mat_FrozenLake";
 /// Subtle cool icy linear diffuse tint for `Prop_Glacier.Materials.Mat_FrozenLake` (UNVERIFIED host approximation).
@@ -3191,9 +3191,9 @@ impl Reader<'_> {
             info.diffuse = diffuse_source_for(path, material, &info, &|t| self.texture_class(t));
         } else if is_enabled_aurora(path, &info) {
             // Enabled aurora borealis ribbons (`AURORA_MASTER` / `Env_Glacial.Materials.Mat_Aurora`):
-            // render as soft luminous additive ribbons that bypass height-fog extinction (UNVERIFIED).
+            // render as subtle additive ribbons that still receive height fog unless cooked
+            // `bAllowFog == false` (UNVERIFIED).
             info.blend = Blend::Additive;
-            info.allow_fog = false;
             info.diffuse = diffuse_source_for(path, material, &info, &|t| self.texture_class(t));
         } else if let Some(regular_tex) =
             self.regular_diffuse_fallback(path, immediate_parent.as_deref())
@@ -5496,8 +5496,8 @@ mod decoded_cache_tests {
         let cone_tint = resolve_diffuse_tint("Synth.Mati_SpotCone", &vcone);
         assert!((cone_tint[0] - 0.24).abs() < 1e-5 && (cone_tint[2] - 0.40).abs() < 1e-5, "{cone_tint:?}");
 
-        // 3. Enabled Mat_Aurora / AURORA_MASTER gets soft pale cyan-mint tint ([0.28, 0.78, 0.88] * 0.65)
-        // and bypasses height fog; disabled aurora stays suppressed.
+        // 3. Enabled Mat_Aurora / AURORA_MASTER gets subtle pale cyan tint ([0.28, 0.78, 0.88] * 0.16)
+        // and keeps height fog enabled by default; disabled aurora stays suppressed.
         let mut aurora = MaterialInfo::empty();
         assert!(aurora.allow_fog, "MaterialInfo::empty defaults allow_fog to true");
         aurora.base = Some(AURORA_MASTER.into());
@@ -5506,15 +5506,16 @@ mod decoded_cache_tests {
         aurora.scalars = vec![("p_EnableAurara".into(), 1.0)];
         aurora.cooked_textures = vec!["FX_ENV_Misc.Textures.Caustic_Dif".into()];
         assert!(is_enabled_aurora(GLACIAL_AURORA_PATH, &aurora));
+        assert!(aurora.allow_fog, "enabled aurora must keep allow_fog enabled by default");
         let aurora_tint = resolve_diffuse_tint(GLACIAL_AURORA_PATH, &aurora);
         assert!(
-            aurora_tint[2] > aurora_tint[1] && aurora_tint[1] > aurora_tint[0] && aurora_tint[2] < 0.70,
-            "enabled aurora must carry soft pale cyan tint: {aurora_tint:?}"
+            aurora_tint[2] > aurora_tint[1] && aurora_tint[1] > aurora_tint[0] && aurora_tint[2] < 0.20,
+            "enabled aurora must carry subtle pale cyan tint: {aurora_tint:?}"
         );
         assert!(
-            (aurora_tint[0] - 0.28 * 0.65).abs() < 1e-6
-                && (aurora_tint[1] - 0.78 * 0.65).abs() < 1e-6
-                && (aurora_tint[2] - 0.88 * 0.65).abs() < 1e-6,
+            (aurora_tint[0] - 0.28 * 0.16).abs() < 1e-6
+                && (aurora_tint[1] - 0.78 * 0.16).abs() < 1e-6
+                && (aurora_tint[2] - 0.88 * 0.16).abs() < 1e-6,
             "aurora tint mismatch: {aurora_tint:?}"
         );
         aurora.scalars[0].1 = 0.0;

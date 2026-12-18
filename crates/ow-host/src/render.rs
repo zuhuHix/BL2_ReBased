@@ -695,9 +695,11 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             } else {
                 raw_lm = in.s0 * in.l2.xyz + in.s1 * in.l3.xyz;
             }
-            // Preserve warm indoor baked lightmaps (e.g. Claptrap's Place furnace/lamps) under cool
-            // twilight Day/Night tinting (identity when globals.lightmap_tint.rgb == [1,1,1]; UNVERIFIED).
-            let lm_warmth = clamp((raw_lm.r - raw_lm.b) * 2.5, 0.0, 1.0);
+            // Preserve warm indoor baked lightmaps under cool twilight Day/Night tinting using
+            // brightness-relative warmth so bright neutral/slightly-warm surfaces stay tinted
+            // instead of clipping to white (identity when globals.lightmap_tint.rgb == [1,1,1]; UNVERIFIED).
+            let lm_l = max(max(raw_lm.r, raw_lm.g), max(raw_lm.b, 1e-4));
+            let lm_warmth = smoothstep(0.25, 0.45, (raw_lm.r - raw_lm.b) / lm_l);
             let eff_tint = mix(globals.lightmap_tint.rgb, vec3<f32>(1.0), lm_warmth * 0.85);
             indirect = raw_lm * eff_tint;
         }
@@ -958,12 +960,12 @@ fn compute_daynight_lightmap_tint(sun_light: [f32; 3], sky_upper: [f32; 3]) -> (
     let chroma = combined.map(|c| (c / peak).clamp(0.0, 1.0));
     let cool_excess = (chroma[2] - chroma[0]).clamp(0.0, 1.0);
     // Preserve full dynamic range on the dominant channel while pulling neutral baked indirect
-    // lightmaps toward the live twilight chromaticity, keeping R >= 0.22 and G >= 0.38 so shadowed
-    // architecture and indoor cabinets stay cool slate-blue instead of crushed violet-indigo (UNVERIFIED).
+    // lightmaps toward the live twilight chromaticity, keeping R >= 0.30 and G >= 0.46 so shadowed
+    // architecture and indoor cabinets stay cool steel-navy instead of crushed violet-indigo (UNVERIFIED).
     let energy_scale = 1.0 - 0.14 * cool_excess;
     let tint = [
-        ((0.22 + 0.78 * chroma[0]) * energy_scale).clamp(0.22, 1.0),
-        ((0.38 + 0.62 * chroma[1]) * energy_scale * (1.0 - 0.08 * cool_excess)).clamp(0.38, 1.0),
+        ((0.30 + 0.70 * chroma[0]) * energy_scale).clamp(0.30, 1.0),
+        ((0.46 + 0.54 * chroma[1]) * energy_scale * (1.0 - 0.08 * cool_excess)).clamp(0.46, 1.0),
         ((0.05 + 0.95 * chroma[2]) * energy_scale).clamp(0.05, 1.0),
     ];
     let sky_twilight = (cool_excess * 0.88).clamp(0.0, 1.0);
@@ -6374,16 +6376,21 @@ mod perf_gpu_tests {
             f32::from_le_bytes(bytes[idx * 4..idx * 4 + 4].try_into().unwrap())
         };
 
-        // 1. compute_daynight_lightmap_tint keeps R >= 0.22 and G >= 0.38 in deep arctic twilight,
-        //    while neutral daytime light stays [1.0, 1.0, 1.0].
+        // 1. compute_daynight_lightmap_tint keeps R >= 0.30 and G >= 0.46 in deep arctic twilight,
+        //    while neutral daytime light stays [1.0, 1.0, 1.0] (tw == 0.0).
         let (neutral_tint, neutral_tw) = compute_daynight_lightmap_tint([1.0, 1.0, 1.0], [0.5, 0.5, 0.5]);
         assert!((neutral_tint[0] - 1.0).abs() < 1e-6 && (neutral_tint[1] - 1.0).abs() < 1e-6 && (neutral_tint[2] - 1.0).abs() < 1e-6);
         assert_eq!(neutral_tw, 0.0);
 
         let (tw_tint, tw) = compute_daynight_lightmap_tint([0.05, 0.25, 2.0], [0.01, 0.08, 0.7]);
-        assert!(tw_tint[0] >= 0.22 - 1e-6, "R floor must stay >= 0.22: {tw_tint:?}");
-        assert!(tw_tint[1] >= 0.38 - 1e-6, "G floor must stay >= 0.38: {tw_tint:?}");
+        assert!(tw_tint[0] >= 0.30 - 1e-6, "R floor must stay >= 0.30: {tw_tint:?}");
+        assert!(tw_tint[1] >= 0.46 - 1e-6, "G floor must stay >= 0.46: {tw_tint:?}");
         assert!(tw > 0.7, "expected strong twilight weight: {tw}");
+
+        let (floor_tint, floor_tw) = compute_daynight_lightmap_tint([0.0, 0.0, 2.0], [0.0, 0.0, 1.0]);
+        assert!((floor_tint[0] - 0.30).abs() < 1e-6, "pure-blue twilight R floor must clamp to 0.30: {floor_tint:?}");
+        assert!((floor_tint[1] - 0.46).abs() < 1e-6, "pure-blue twilight G floor must clamp to 0.46: {floor_tint:?}");
+        assert!(floor_tw > 0.8, "expected strong twilight weight: {floor_tw}");
 
         // 2. Negative packed specular_power signals allow_fog == false -> material.sky.w == 1.0
         //    while keeping specular_power magnitude positive and alpha/blend untouched.
@@ -6422,8 +6429,10 @@ mod perf_gpu_tests {
         assert_eq!(read_f32(&gb_none, 58), 0.0);
         assert_eq!(read_f32(&gb_none, 59), 0.0);
 
-        // 5. SHADER contains warm indoor lightmap preservation, fog bypass, and dynamic sky_col selection.
-        assert!(SHADER.contains("lm_warmth = clamp((raw_lm.r - raw_lm.b) * 2.5, 0.0, 1.0)"));
+        // 5. SHADER contains brightness-relative warm indoor lightmap preservation, fog bypass, and dynamic sky_col selection.
+        assert!(SHADER.contains("let lm_l = max(max(raw_lm.r, raw_lm.g), max(raw_lm.b, 1e-4));"));
+        assert!(SHADER.contains("let lm_warmth = smoothstep(0.25, 0.45, (raw_lm.r - raw_lm.b) / lm_l);"));
+        assert!(SHADER.contains("let eff_tint = mix(globals.lightmap_tint.rgb, vec3<f32>(1.0), lm_warmth * 0.85);"));
         assert!(SHADER.contains("let allow_fog = material.sky.w < 0.5;"));
         assert!(SHADER.contains("let sky_col = select(material.sky.x, globals.fog2_extra.z, globals.fog2_extra.w > 0.5);"));
     }
