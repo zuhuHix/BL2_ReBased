@@ -2396,6 +2396,583 @@ pub fn extract_diffuse_for_skeletal_mesh_from_packages(
     extract_diffuse_for_skeletal_mesh_cached(pkgs, mesh, material_overrides, tfc_dir, &mut tex_cache)
 }
 
+/// Returns `true` when `Texture2D` export `exp` in `pkg` explicitly declares `SRGB = false` and
+/// is not a normal map (`CompressionSettings != TC_Normalmap` / `LODGroup != TEXTUREGROUP_WorldNormalMap`),
+/// indicating a linear channel-packed mask/detail texture rather than a direct sRGB albedo map
+/// (e.g. `Prop_Lootables_02.Textures.BullymongPile_Dif` on `Mat_BullymongPile`; **UNVERIFIED**).
+fn texture_is_linear_non_normal(pkg: &Package, exp: i32) -> bool {
+    let Ok(walked) = props::read_tagged(
+        pkg,
+        exp,
+        SKELETAL_MESH_PROPERTY_OFFSET,
+        &props::NoArrayTypes,
+    ) else {
+        return false;
+    };
+    let mut srgb_false = false;
+    let mut is_normal = false;
+    for entry in &walked.entries {
+        if entry.index != 0 {
+            continue;
+        }
+        if entry.name.eq_ignore_ascii_case("SRGB")
+            && matches!(entry.value, PropValue::Bool(false))
+        {
+            srgb_false = true;
+        } else if entry.name.eq_ignore_ascii_case("CompressionSettings")
+            && let PropValue::Enum(ref e) = entry.value
+            && e.to_ascii_lowercase().contains("normal")
+        {
+            is_normal = true;
+        } else if entry.name.eq_ignore_ascii_case("LODGroup")
+            && let PropValue::Enum(ref e) = entry.value
+            && e.to_ascii_lowercase().contains("normal")
+        {
+            is_normal = true;
+        }
+    }
+    srgb_false && !is_normal
+}
+
+fn is_snow_diffuse_tex_path(tex_path: &str) -> bool {
+    let full = tex_path.to_ascii_lowercase();
+    let leaf = path_leaf(tex_path).to_ascii_lowercase();
+    if full.contains("skybox")
+        || leaf.contains("cube")
+        || leaf.contains("r2tex_")
+        || leaf.contains("reflect")
+        || leaf.contains("normal")
+        || leaf.ends_with("_nrm")
+        || leaf.contains("mask")
+        || leaf.contains("flake")
+        || leaf.contains("panner")
+        || leaf.contains("dissipate")
+    {
+        return false;
+    }
+    leaf.contains("snow")
+}
+
+/// Finds a fallback exported snow diffuse `Texture2D` in `pkgs` when a base `Material`'s cooked
+/// `FMaterialResource` references an imported snow texture (such as `Prop_Terrain.Textures.Snow_Dif`)
+/// that is not itself exported inside `pkgs` (**UNVERIFIED** host fallback).
+fn find_fallback_snow_diffuse_tex_path(pkgs: &[&Package], wanted_snow_path: &str) -> Option<String> {
+    let wanted_outer = wanted_snow_path
+        .split_once('.')
+        .map(|(outer, _)| outer)
+        .unwrap_or("");
+    let mut best: Option<(u32, String)> = None;
+    for &pkg in pkgs {
+        for idx in 1..=pkg.exports.len() {
+            let Ok(exp) = i32::try_from(idx) else { break };
+            if export_class_leaf(pkg, exp).as_deref() != Some("Texture2D") {
+                continue;
+            }
+            let Ok(path) = pkg.path_of(exp) else { continue };
+            if !is_snow_diffuse_tex_path(&path) {
+                continue;
+            }
+            let leaf = path_leaf(&path).to_ascii_lowercase();
+            let same_outer = !wanted_outer.is_empty()
+                && path
+                    .split_once('.')
+                    .is_some_and(|(o, _)| o.eq_ignore_ascii_case(wanted_outer));
+            let score = if leaf == "snow_dif" {
+                120
+            } else if same_outer && leaf.contains("dirtysnow") {
+                105
+            } else if same_outer && leaf.ends_with("_dif") {
+                100
+            } else if leaf.contains("dirtysnow") {
+                90
+            } else if leaf.contains("snowdrift") && leaf.ends_with("_dif") {
+                85
+            } else if leaf.ends_with("_dif") {
+                75
+            } else {
+                50
+            };
+            if best.as_ref().is_none_or(|(b, _)| score > *b) {
+                best = Some((score, path));
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+fn f64_to_u8_rounded(v: f64) -> u8 {
+    let scaled = if v.is_finite() {
+        v.clamp(0.0, 1.0) * 255.0 + 0.5
+    } else {
+        0.0
+    };
+    ow_core::num::trunc_i32_f64(scaled).clamp(0, 255) as u8
+}
+
+fn linear_to_srgb_channel(c: f32) -> f64 {
+    let cf = if c.is_finite() {
+        f64::from(c).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if cf <= 0.0 {
+        0.0
+    } else {
+        ow_core::num::pow_f64(cf, 1.0 / 2.2).clamp(0.0, 1.0)
+    }
+}
+
+fn sample_rgba_bilinear_wrap(w: u32, h: u32, rgba: &[u8], u: f64, v: f64) -> [f64; 3] {
+    if w == 0 || h == 0 || rgba.len() < (w as usize).saturating_mul(h as usize).saturating_mul(4) {
+        return [0.5, 0.5, 0.5];
+    }
+    let wf = f64::from(w);
+    let hf = f64::from(h);
+    let fu = u.rem_euclid(1.0) * wf - 0.5;
+    let fv = v.rem_euclid(1.0) * hf - 0.5;
+    let x0_i = ow_core::num::trunc_i32_f64(fu.floor());
+    let y0_i = ow_core::num::trunc_i32_f64(fv.floor());
+    let tx = (fu - f64::from(x0_i)).clamp(0.0, 1.0);
+    let ty = (fv - f64::from(y0_i)).clamp(0.0, 1.0);
+    let wi = w as i32;
+    let hi = h as i32;
+    let x0 = x0_i.rem_euclid(wi) as usize;
+    let y0 = y0_i.rem_euclid(hi) as usize;
+    let x1 = (x0 + 1) % (w as usize);
+    let y1 = (y0 + 1) % (h as usize);
+    let stride = w as usize;
+    let px = |x: usize, y: usize| -> [f64; 3] {
+        let off = (y * stride + x) * 4;
+        [
+            f64::from(rgba[off]) / 255.0,
+            f64::from(rgba[off + 1]) / 255.0,
+            f64::from(rgba[off + 2]) / 255.0,
+        ]
+    };
+    let c00 = px(x0, y0);
+    let c10 = px(x1, y0);
+    let c01 = px(x0, y1);
+    let c11 = px(x1, y1);
+    let mut out = [0.0f64; 3];
+    for c in 0..3 {
+        let top = c00[c] + (c10[c] - c00[c]) * tx;
+        let bot = c01[c] + (c11[c] - c01[c]) * tx;
+        out[c] = top + (bot - top) * ty;
+    }
+    out
+}
+
+fn separable_morph_1d(
+    src: &[u8],
+    dst: &mut [u8],
+    w: usize,
+    h: usize,
+    radius: usize,
+    horizontal: bool,
+    dilate: bool,
+) {
+    if radius == 0 || w == 0 || h == 0 {
+        dst.copy_from_slice(src);
+        return;
+    }
+    if horizontal {
+        for y in 0..h {
+            let row = y * w;
+            for x in 0..w {
+                let x0 = x.saturating_sub(radius);
+                let x1 = (x + radius).min(w - 1);
+                let mut acc = src[row + x];
+                if dilate {
+                    for xx in x0..=x1 {
+                        let v = src[row + xx];
+                        if v > acc {
+                            acc = v;
+                        }
+                    }
+                } else {
+                    for xx in x0..=x1 {
+                        let v = src[row + xx];
+                        if v < acc {
+                            acc = v;
+                        }
+                    }
+                }
+                dst[row + x] = acc;
+            }
+        }
+    } else {
+        for x in 0..w {
+            for y in 0..h {
+                let y0 = y.saturating_sub(radius);
+                let y1 = (y + radius).min(h - 1);
+                let mut acc = src[y * w + x];
+                if dilate {
+                    for yy in y0..=y1 {
+                        let v = src[yy * w + x];
+                        if v > acc {
+                            acc = v;
+                        }
+                    }
+                } else {
+                    for yy in y0..=y1 {
+                        let v = src[yy * w + x];
+                        if v < acc {
+                            acc = v;
+                        }
+                    }
+                }
+                dst[y * w + x] = acc;
+            }
+        }
+    }
+}
+
+/// Composites a linear (`SRGB = false`) 3-channel mask/line-art base `Engine.Material` texture
+/// (such as `Prop_Lootables_02.Textures.BullymongPile_Dif` on `Mat_BullymongPile`) with its
+/// cooked surface (`FrozenLake`), snow-skirt (`Snow_Dif` / `DirtySnow_Dif`), and skull/bone
+/// `MaterialExpressionVectorParameter` colors (`p_SkullColorA`, `p_SkullColorB`) into a single
+/// sRGB RGBA8 diffuse texture (**UNVERIFIED** clean-room shader approximation; AI-assisted
+/// (Antigravity / Gemini 4 Neon)).
+///
+/// Channel meanings observed read-only on `BullymongPile_Dif`:
+/// - `R`: hand-drawn comic ink line-art and edge highlights centered at the histogram mode.
+/// - `G`: localized embedded skull/bone shading (flat at histogram mode outside bone islands).
+/// - `B`: primary-surface vs. snow-skirt blend mask (`255` = glacial ice, `0` = snow skirt).
+pub fn composite_linear_masked_material_diffuse(
+    mask_w: u32,
+    mask_h: u32,
+    mask_rgba: &[u8],
+    primary_surface: Option<(u32, u32, &[u8])>,
+    skirt_surface: Option<(u32, u32, &[u8])>,
+    skull_color_a_linear: [f32; 3],
+    skull_color_b_linear: [f32; 3],
+) -> Option<(u32, u32, Vec<u8>)> {
+    let w = mask_w as usize;
+    let h = mask_h as usize;
+    let pixel_count = w.checked_mul(h)?;
+    let byte_len = pixel_count.checked_mul(4)?;
+    if pixel_count == 0 || mask_rgba.len() != byte_len {
+        return None;
+    }
+
+    // 1. Histogram modes give the neutral mid-tone of R (line-art) and G (flat non-bone background).
+    let mut r_hist = [0usize; 256];
+    let mut g_hist = [0usize; 256];
+    for px in mask_rgba.chunks_exact(4) {
+        r_hist[usize::from(px[0])] += 1;
+        g_hist[usize::from(px[1])] += 1;
+    }
+    let r_mode = r_hist
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, c)| *c)
+        .map(|(i, _)| i as u8)
+        .unwrap_or(107)
+        .max(16);
+    let g_mode = g_hist
+        .iter()
+        .enumerate()
+        .max_by_key(|(_, c)| *c)
+        .map(|(i, _)| i as u8)
+        .unwrap_or(142);
+
+    // 2. Build a crisp localized bone/skull mask from `|G - g_mode| > 10` using morphological closing
+    //    (dilate then erode) so mid-tone bone bands crossing `g_mode` stay filled without bleeding
+    //    onto flat `G == g_mode` ice surfaces.
+    let mut bone_seed = vec![0u8; pixel_count];
+    let mut any_bone = false;
+    for (i, px) in mask_rgba.chunks_exact(4).enumerate() {
+        let dev = px[1].abs_diff(g_mode);
+        if dev > 10 {
+            bone_seed[i] = 255;
+            any_bone = true;
+        }
+    }
+    let bone_mask = if any_bone {
+        let dilate_r = (w.max(h) / 96).clamp(1, 10);
+        let erode_r = dilate_r.saturating_sub(1);
+        let mut tmp_a = vec![0u8; pixel_count];
+        let mut tmp_b = vec![0u8; pixel_count];
+        separable_morph_1d(&bone_seed, &mut tmp_a, w, h, dilate_r, true, true);
+        separable_morph_1d(&tmp_a, &mut tmp_b, w, h, dilate_r, false, true);
+        if erode_r > 0 {
+            separable_morph_1d(&tmp_b, &mut tmp_a, w, h, erode_r, true, false);
+            separable_morph_1d(&tmp_a, &mut tmp_b, w, h, erode_r, false, false);
+        }
+        tmp_b
+    } else {
+        bone_seed
+    };
+
+    let skull_a_srgb = [
+        linear_to_srgb_channel(skull_color_a_linear[0]),
+        linear_to_srgb_channel(skull_color_a_linear[1]),
+        linear_to_srgb_channel(skull_color_a_linear[2]),
+    ];
+    let skull_b_srgb = [
+        linear_to_srgb_channel(skull_color_b_linear[0]),
+        linear_to_srgb_channel(skull_color_b_linear[1]),
+        linear_to_srgb_channel(skull_color_b_linear[2]),
+    ];
+
+    // Tile scale (2x) and glacial-ice / Arctic-snow lift heuristics (**UNVERIFIED** host calibration).
+    const SURFACE_TILE_REPEAT: f64 = 2.0;
+    const ICE_FROST_TINT: [f64; 3] = [0.78, 0.85, 0.90];
+    const ICE_FROST_LIFT: f64 = 0.24;
+    const SNOW_CLEAN_TINT: [f64; 3] = [0.91, 0.94, 0.97];
+    const SNOW_CLEAN_LIFT: f64 = 0.36;
+    const FALLBACK_ICE_SRGB: [f64; 3] = [0.58, 0.68, 0.74];
+    const FALLBACK_SNOW_SRGB: [f64; 3] = [0.86, 0.90, 0.94];
+
+    let wf = w as f64;
+    let hf = h as f64;
+    let r_mode_f = f64::from(r_mode);
+    let r_hi_span = f64::from(255u8.saturating_sub(r_mode).max(1));
+
+    let mut out = Vec::with_capacity(byte_len);
+    for y in 0..h {
+        let v = (y as f64 + 0.5) / hf;
+        let vt = v * SURFACE_TILE_REPEAT;
+        for x in 0..w {
+            let idx = y * w + x;
+            let off = idx * 4;
+            let r_u8 = mask_rgba[off];
+            let g_u8 = mask_rgba[off + 1];
+            let b_u8 = mask_rgba[off + 2];
+            let u = (x as f64 + 0.5) / wf;
+            let ut = u * SURFACE_TILE_REPEAT;
+
+            let ice_raw = match primary_surface {
+                Some((sw, sh, srgba)) => sample_rgba_bilinear_wrap(sw, sh, srgba, ut, vt),
+                None => FALLBACK_ICE_SRGB,
+            };
+            let snow_raw = match skirt_surface {
+                Some((sw, sh, srgba)) => sample_rgba_bilinear_wrap(sw, sh, srgba, ut, vt),
+                None => FALLBACK_SNOW_SRGB,
+            };
+
+            let ice_mask = f64::from(b_u8) / 255.0;
+            let bone_w = if bone_mask[idx] > 0 { 1.0 } else { 0.0 };
+            let bone_shade = (f64::from(g_u8) / 216.0).clamp(0.0, 1.0);
+
+            let mut rgb = [0.0f64; 3];
+            for c in 0..3 {
+                let ice_c = ice_raw[c] + (ICE_FROST_TINT[c] - ice_raw[c]) * ICE_FROST_LIFT;
+                let snow_c = snow_raw[c] + (SNOW_CLEAN_TINT[c] - snow_raw[c]) * SNOW_CLEAN_LIFT;
+                let mut base = snow_c + (ice_c - snow_c) * ice_mask;
+                if bone_w > 0.0 {
+                    let bone_c = skull_b_srgb[c] + (skull_a_srgb[c] - skull_b_srgb[c]) * bone_shade;
+                    base = base + (bone_c - base) * bone_w;
+                }
+                // Apply hand-drawn comic ink cracks (R < r_mode) and frosted edge highlights (R > r_mode).
+                rgb[c] = if r_u8 <= r_mode {
+                    let t = f64::from(r_u8) / r_mode_f;
+                    base * (0.16 + 0.84 * t)
+                } else {
+                    let hi = f64::from(r_u8 - r_mode) / r_hi_span;
+                    base + (1.0 - base) * (hi * 0.52)
+                };
+            }
+
+            out.push(f64_to_u8_rounded(rgb[0]));
+            out.push(f64_to_u8_rounded(rgb[1]));
+            out.push(f64_to_u8_rounded(rgb[2]));
+            out.push(255);
+        }
+    }
+
+    Some((mask_w, mask_h, out))
+}
+
+/// Attempts to composite a linear (`SRGB = false`) multi-texture base `Engine.Material` (such as
+/// `Prop_Lootables_02.Materials.Mat_BullymongPile`, whose `BullymongPile_Dif` is a linear 3-channel
+/// mask paired with cooked `FrozenLake`, `Snow_Dif`, and `p_SkullColorA`/`p_SkullColorB`). Returns
+/// `None` for normal sRGB materials so callers fall through to direct diffuse decoding.
+fn try_composite_linear_base_material_diffuse(
+    pkgs: &[&Package],
+    material_path: &str,
+    primary_tex_path: &str,
+    tfc_dir: Option<&Path>,
+    tex_cache: &mut DetMap<(usize, i32), Option<(u32, u32, Vec<u8>)>>,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let (tex_pkg_idx, tex_exp) =
+        find_export_by_path_and_classes(pkgs, primary_tex_path, &["Texture2D"])?;
+    if !texture_is_linear_non_normal(pkgs[tex_pkg_idx], tex_exp) {
+        return None;
+    }
+
+    // Walk MIC parent chain (if any) down to the base `Engine.Material`.
+    let mut visited: DetSet<String> = DetSet::new();
+    let mut current = material_path.to_string();
+    let mut base_mat = None;
+    for _ in 0..MAX_MATERIAL_PARENT_DEPTH {
+        let key = current.to_ascii_lowercase();
+        if key.is_empty() || key == "none" || !visited.insert(key) {
+            break;
+        }
+        let Some((pkg_idx, exp)) = find_export_by_path_and_classes(
+            pkgs,
+            &current,
+            &["MaterialInstanceConstant", "Material"],
+        ) else {
+            break;
+        };
+        let pkg = pkgs[pkg_idx];
+        let cls = export_class_leaf(pkg, exp)?;
+        let Ok(walked) = props::read_tagged(
+            pkg,
+            exp,
+            SKELETAL_MESH_PROPERTY_OFFSET,
+            &MaterialArrayTyper,
+        ) else {
+            break;
+        };
+        if cls.eq_ignore_ascii_case("MaterialInstanceConstant") {
+            let next_parent = walked.entries.iter().find_map(|entry| {
+                if entry.index == 0
+                    && entry.name.eq_ignore_ascii_case("Parent")
+                    && let PropValue::Object(parent_ref) = entry.value
+                    && parent_ref != 0
+                {
+                    pkg.path_of(parent_ref).ok()
+                } else {
+                    None
+                }
+            });
+            match next_parent {
+                Some(p) => current = p,
+                None => break,
+            }
+        } else {
+            base_mat = Some((pkg_idx, exp, walked));
+            break;
+        }
+    }
+    let (mat_pkg_idx, mat_exp, walked) = base_mat?;
+    let mat_pkg = pkgs[mat_pkg_idx];
+
+    // Inspect cooked `FMaterialResource` texture references for secondary surface & snow textures.
+    let cooked_refs = cooked_material_texture_paths(mat_pkg, mat_exp, walked.end);
+    let primary_leaf = path_leaf(primary_tex_path);
+    let mut surface_tex_path: Option<String> = None;
+    let mut snow_tex_path: Option<String> = None;
+    for ref_path in cooked_refs {
+        if ref_path.eq_ignore_ascii_case(primary_tex_path)
+            || path_leaf(&ref_path).eq_ignore_ascii_case(primary_leaf)
+        {
+            continue;
+        }
+        if diffuse_tex_path_priority(&ref_path).is_none() {
+            continue;
+        }
+        if is_snow_diffuse_tex_path(&ref_path) {
+            if snow_tex_path.is_none() {
+                snow_tex_path = Some(ref_path);
+            }
+        } else if surface_tex_path.is_none() {
+            surface_tex_path = Some(ref_path);
+        }
+    }
+
+    // Read vector parameter defaults (`p_SkullColorA`, `p_SkullColorB`) from surviving `Expressions`.
+    let mut skull_a: Option<[f32; 3]> = None;
+    let mut skull_b: Option<[f32; 3]> = None;
+    for entry in &walked.entries {
+        if entry.index != 0 || !entry.name.eq_ignore_ascii_case("Expressions") {
+            continue;
+        }
+        let PropValue::Array(items) = &entry.value else {
+            continue;
+        };
+        for item in items {
+            let PropValue::Object(expr_ref) = *item else {
+                continue;
+            };
+            if expr_ref <= 0 {
+                continue;
+            }
+            let Ok(expr_walked) = props::read_tagged(
+                mat_pkg,
+                expr_ref,
+                SKELETAL_MESH_PROPERTY_OFFSET,
+                &props::NoArrayTypes,
+            ) else {
+                continue;
+            };
+            let mut param_name: Option<&str> = None;
+            let mut vec_val: Option<[f32; 3]> = None;
+            for field in &expr_walked.entries {
+                if field.index != 0 {
+                    continue;
+                }
+                if field.name.eq_ignore_ascii_case("ParameterName")
+                    && let PropValue::Name(ref s) = field.value
+                {
+                    param_name = Some(s.as_str());
+                } else if field.name.eq_ignore_ascii_case("DefaultValue")
+                    && let Some(rgb) = parse_linear_color_rgb(&field.value)
+                {
+                    vec_val = Some(rgb);
+                }
+            }
+            if let (Some(name), Some(rgb)) = (param_name, vec_val) {
+                if name.eq_ignore_ascii_case("p_SkullColorA") {
+                    skull_a = Some(rgb);
+                } else if name.eq_ignore_ascii_case("p_SkullColorB") {
+                    skull_b = Some(rgb);
+                }
+            }
+        }
+    }
+
+    // Only composite when the material genuinely pairs the linear mask with secondary surface/snow
+    // textures or skull parameters (leaving single-texture linear assets untouched).
+    if surface_tex_path.is_none()
+        && snow_tex_path.is_none()
+        && skull_a.is_none()
+        && skull_b.is_none()
+    {
+        return None;
+    }
+
+    let (mw, mh, mask_rgba) =
+        decode_diffuse_rgba_with_cache(pkgs, primary_tex_path, tfc_dir, tex_cache)?;
+    let primary_surface = surface_tex_path
+        .as_deref()
+        .and_then(|p| decode_diffuse_rgba_with_cache(pkgs, p, tfc_dir, tex_cache));
+    let skirt_surface = snow_tex_path.as_deref().and_then(|p| {
+        decode_diffuse_rgba_with_cache(pkgs, p, tfc_dir, tex_cache).or_else(|| {
+            let fallback = find_fallback_snow_diffuse_tex_path(pkgs, p)?;
+            decode_diffuse_rgba_with_cache(pkgs, &fallback, tfc_dir, tex_cache)
+        })
+    });
+
+    composite_linear_masked_material_diffuse(
+        mw,
+        mh,
+        &mask_rgba,
+        primary_surface.as_ref().map(|(w, h, b)| (*w, *h, b.as_slice())),
+        skirt_surface.as_ref().map(|(w, h, b)| (*w, *h, b.as_slice())),
+        skull_a.unwrap_or([0.453, 0.406, 0.368]),
+        skull_b.unwrap_or([0.023, 0.044, 0.044]),
+    )
+}
+
+fn decode_material_diffuse_rgba_with_cache(
+    pkgs: &[&Package],
+    mat_path: &str,
+    tfc_dir: Option<&Path>,
+    tex_cache: &mut DetMap<(usize, i32), Option<(u32, u32, Vec<u8>)>>,
+) -> Option<(u32, u32, Vec<u8>)> {
+    let tex_path = resolve_diffuse_texture_path_from_material(pkgs, mat_path)?;
+    if let Some(composited) =
+        try_composite_linear_base_material_diffuse(pkgs, mat_path, &tex_path, tfc_dir, tex_cache)
+    {
+        return Some(composited);
+    }
+    decode_diffuse_rgba_with_cache(pkgs, &tex_path, tfc_dir, tex_cache)
+}
+
 fn extract_diffuse_for_skeletal_mesh_cached(
     pkgs: &[&Package],
     mesh: &NativeSkeletalMesh,
@@ -2405,10 +2982,8 @@ fn extract_diffuse_for_skeletal_mesh_cached(
 ) -> Option<(u32, u32, Vec<u8>)> {
     let candidates = ranked_mesh_material_paths(mesh, material_overrides);
     for mat_path in candidates {
-        let Some(tex_path) = resolve_diffuse_texture_path_from_material(pkgs, mat_path) else {
-            continue;
-        };
-        if let Some(rgba) = decode_diffuse_rgba_with_cache(pkgs, &tex_path, tfc_dir, tex_cache) {
+        if let Some(rgba) = decode_material_diffuse_rgba_with_cache(pkgs, mat_path, tfc_dir, tex_cache)
+        {
             return Some(rgba);
         }
     }
@@ -2539,10 +3114,8 @@ fn extract_material_diffuses_for_skeletal_mesh_cached(
             slot_material_candidates(slot_paths, slot_idx, dominant_slot, material_overrides);
         let mut resolved = None;
         for mat_path in candidates {
-            let Some(tex_path) = resolve_diffuse_texture_path_from_material(pkgs, mat_path) else {
-                continue;
-            };
-            if let Some(rgba) = decode_diffuse_rgba_with_cache(pkgs, &tex_path, tfc_dir, tex_cache)
+            if let Some(rgba) =
+                decode_material_diffuse_rgba_with_cache(pkgs, mat_path, tfc_dir, tex_cache)
             {
                 resolved = Some(rgba);
                 break;
@@ -4299,6 +4872,213 @@ mod tests {
         assert!((colors.midtone_c[0] - 0.85).abs() < 1e-5, "inherited Zone C from parent");
         assert_eq!(colors.emissive_color, Some([0.10, 0.80, 1.0]));
         assert!((colors.emissive_scale - 1.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn linear_masked_base_material_composites_ice_snow_skull_and_ink_without_green_or_blue_artifacts()
+    {
+        use ow_package::testkit::words;
+
+        let build_tex_payload = |pb: &mut PackageBuilder,
+                                 srgb_false: bool,
+                                 w: u32,
+                                 h: u32,
+                                 rgba: &[u8]|
+         -> Vec<u8> {
+            let mut p = vec![0u8; 4];
+            p.extend(pb.enum_tag("Format", "EPixelFormat", "PF_A8R8G8B8"));
+            if srgb_false {
+                p.extend(pb.bool_tag("SRGB", false));
+            }
+            p.extend(pb.none());
+            p.extend_from_slice(&[0u8; 16]);
+            p.extend_from_slice(&1u32.to_le_bytes()); // 1 inline mip
+            let byte_len = rgba.len() as u32;
+            p.extend_from_slice(&0u32.to_le_bytes()); // flags = inline
+            p.extend_from_slice(&byte_len.to_le_bytes());
+            p.extend_from_slice(&byte_len.to_le_bytes());
+            p.extend_from_slice(&0u32.to_le_bytes());
+            for px in rgba.chunks_exact(4) {
+                // PF_A8R8G8B8 on disk: B, G, R, A
+                p.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+            }
+            p.extend_from_slice(&w.to_le_bytes());
+            p.extend_from_slice(&h.to_le_bytes());
+            p
+        };
+
+        let mut pb = PackageBuilder::new_empty();
+        pb.names(["None"]);
+        let tex_cls = pb.add_import("Engine", "Class", 0, "Texture2D");
+        let mat_cls = pb.add_import("Engine", "Class", 0, "Material");
+        let vec_expr_cls = pb.add_import("Engine", "Class", 0, "MaterialExpressionVectorParameter");
+        let pkg_cls = pb.add_import("Core", "Class", 0, "Package");
+
+        let add_in = |pb: &mut PackageBuilder, cls: i32, outer: i32, name: &str, payload: Vec<u8>| -> i32 {
+            let e = pb.add_export(cls, name, payload);
+            pb.set_outer(e, outer);
+            e
+        };
+
+        let grp = pb.add_export(pkg_cls, "SynthLoot", Vec::new());
+        let mats_grp = add_in(&mut pb, pkg_cls, grp, "Materials", Vec::new());
+        let texs_grp = add_in(&mut pb, pkg_cls, grp, "Textures", Vec::new());
+
+        // 16x16 linear (SRGB=false) 3-channel mask:
+        // - Upper ice region (y=0..11): R=107 (neutral), G=142 (flat), B=255 (ice)
+        // - Comic ink crack at (2, 2): R=0, G=142, B=255
+        // - Embedded bone island at x=10..14, y=4..8: G=210 (bright bone) with dark socket at (12, 6): G=10
+        // - Bottom snow skirt (y=12..16): R=107, G=142, B=0 (raw RGB would look olive green!)
+        let mut mask_rgba = Vec::with_capacity(16 * 16 * 4);
+        for y in 0..16u32 {
+            for x in 0..16u32 {
+                let mut r = 107u8;
+                let mut g = 142u8;
+                let b = if y >= 12 { 0u8 } else { 255u8 };
+                if x == 2 && y == 2 {
+                    r = 0;
+                }
+                if (10..14).contains(&x) && (4..8).contains(&y) {
+                    g = if x == 12 && y == 6 { 10 } else { 210 };
+                }
+                mask_rgba.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+        let mask_payload = build_tex_payload(&mut pb, true, 16, 16, &mask_rgba);
+        let mask_exp = add_in(&mut pb, tex_cls, texs_grp, "SynthPile_Dif", mask_payload);
+
+        // 2x2 sRGB glacial ice surface texture
+        let ice_rgba = [82, 120, 138, 255].repeat(4);
+        let ice_payload = build_tex_payload(&mut pb, false, 2, 2, &ice_rgba);
+        let ice_exp = add_in(&mut pb, tex_cls, texs_grp, "SynthGlacierIce", ice_payload);
+
+        // 2x2 sRGB snow skirt texture
+        let snow_rgba = [212, 218, 224, 255].repeat(4);
+        let snow_payload = build_tex_payload(&mut pb, false, 2, 2, &snow_rgba);
+        let snow_exp = add_in(&mut pb, tex_cls, texs_grp, "SynthSnow_Dif", snow_payload);
+
+        // 2x2 normal sRGB diffuse texture for passthrough regression check
+        let plain_rgba = [180, 90, 40, 255].repeat(4);
+        let plain_payload = build_tex_payload(&mut pb, false, 2, 2, &plain_rgba);
+        let plain_exp = add_in(&mut pb, tex_cls, texs_grp, "SynthCrate_Dif", plain_payload);
+
+        let linear_bytes = |r: f32, g: f32, b: f32, a: f32| -> Vec<u8> {
+            let mut out = Vec::with_capacity(16);
+            for v in [r, g, b, a] {
+                out.extend(v.to_le_bytes());
+            }
+            out
+        };
+        let mut skull_a_payload = vec![0u8; 4];
+        skull_a_payload.extend(pb.name_tag("ParameterName", "p_SkullColorA"));
+        skull_a_payload.extend(pb.struct_tag(
+            "DefaultValue",
+            "LinearColor",
+            &linear_bytes(0.453, 0.406, 0.368, 1.0),
+        ));
+        skull_a_payload.extend(pb.none());
+        let skull_a_exp = pb.add_export(vec_expr_cls, "MatExpr_SkullA", skull_a_payload);
+
+        let mut skull_b_payload = vec![0u8; 4];
+        skull_b_payload.extend(pb.name_tag("ParameterName", "p_SkullColorB"));
+        skull_b_payload.extend(pb.struct_tag(
+            "DefaultValue",
+            "LinearColor",
+            &linear_bytes(0.023, 0.044, 0.044, 1.0),
+        ));
+        skull_b_payload.extend(pb.none());
+        let skull_b_exp = pb.add_export(vec_expr_cls, "MatExpr_SkullB", skull_b_payload);
+
+        // Base Material with skull vector params + cooked FMaterialResource tail referencing mask, ice, snow
+        let mut expr_bytes = Vec::new();
+        expr_bytes.extend(skull_a_exp.to_le_bytes());
+        expr_bytes.extend(skull_b_exp.to_le_bytes());
+        let mut mat_payload = vec![0u8; 4];
+        mat_payload.extend(pb.array_tag("Expressions", 2, &expr_bytes));
+        mat_payload.extend(pb.none());
+        mat_payload.extend(words(&[0, 0, 0, 0, 0, 0, 0, 0, 3]));
+        mat_payload.extend(mask_exp.to_le_bytes());
+        mat_payload.extend(ice_exp.to_le_bytes());
+        mat_payload.extend(snow_exp.to_le_bytes());
+        let _ = add_in(&mut pb, mat_cls, mats_grp, "Mat_SynthPile", mat_payload);
+
+        // Normal sRGB base Material referencing only plain_exp
+        let mut plain_mat_payload = vec![0u8; 4];
+        plain_mat_payload.extend(pb.none());
+        plain_mat_payload.extend(words(&[0, 0, 0, 0, 0, 0, 0, 0, 1]));
+        plain_mat_payload.extend(plain_exp.to_le_bytes());
+        let _ = add_in(&mut pb, mat_cls, mats_grp, "Mat_SynthCrate", plain_mat_payload);
+
+        let pkg = Package::from_decoded(Default::default(), "SynthMaskedMat.upk".into(), pb.build())
+            .expect("synthetic masked material package");
+
+        let dummy_mesh = NativeSkeletalMesh::new(
+            SkeletalMesh::new(
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                vec![SkinSection::new(0, 0, 10), SkinSection::new(1, 30, 10)],
+                vec![
+                    "SynthLoot.Materials.Mat_SynthPile".into(),
+                    "SynthLoot.Materials.Mat_SynthCrate".into(),
+                ],
+            ),
+            Vec::new(),
+            vec![
+                "SynthLoot.Materials.Mat_SynthPile".into(),
+                "SynthLoot.Materials.Mat_SynthCrate".into(),
+            ],
+            Vec::new(),
+            [0.0; 3],
+            [1.0; 3],
+        );
+
+        let diffs = extract_material_diffuses_for_skeletal_mesh_from_packages(
+            &[&pkg],
+            &dummy_mesh,
+            &[],
+            None,
+        );
+        assert_eq!(diffs.len(), 2);
+
+        // Slot 0: composited sRGB pile texture (16x16)
+        let (w, h, rgba) = diffs[0].as_ref().expect("composited pile diffuse");
+        assert_eq!((*w, *h), (16, 16));
+        let px_at = |x: usize, y: usize| -> [u8; 4] {
+            let o = (y * 16 + x) * 4;
+            [rgba[o], rgba[o + 1], rgba[o + 2], rgba[o + 3]]
+        };
+        let ice_px = px_at(5, 5);
+        let ink_px = px_at(2, 2);
+        let skirt_px = px_at(5, 14);
+        let bone_px = px_at(11, 5);
+        let socket_px = px_at(12, 6);
+
+        // Ice region must be pale glacial slate (NOT raw saturated blue B=255, R=107!)
+        assert!(ice_px[2] < 200, "ice pixel must not be raw B=255 blue: {ice_px:?}");
+        assert!(ice_px[2].saturating_sub(ice_px[0]) < 60, "ice pixel not electric blue: {ice_px:?}");
+        // Comic ink crack pixel must be noticeably darker than flat ice
+        assert!(ink_px[0] * 2 < ice_px[0], "ink crack must darken R: ink={ink_px:?} ice={ice_px:?}");
+        // Bottom skirt (B=0) must be bright Arctic snow, NOT olive green!
+        assert!(
+            skirt_px[0] > 200 && skirt_px[1] > 200 && skirt_px[2] > 200,
+            "bottom snow skirt must be crisp snow, not green: {skirt_px:?}"
+        );
+        // Embedded bone must reflect warm ivory p_SkullColorA (R > B) and dark socket p_SkullColorB
+        assert!(bone_px[0] > bone_px[2], "bone highlight should be warm ivory: {bone_px:?}");
+        assert!(socket_px[0] < 80 && socket_px[1] < 80, "bone socket should be dark: {socket_px:?}");
+        // Zero stray green pixels across the entire composited texture
+        for px in rgba.chunks_exact(4) {
+            assert!(
+                !(px[1] > px[0].saturating_add(40) && px[1] > px[2].saturating_add(40)),
+                "unexpected green pixel in composited pile diffuse: {px:?}"
+            );
+        }
+
+        // Slot 1: ordinary sRGB crate texture must pass through completely unchanged
+        let (pw, ph, prgba) = diffs[1].as_ref().expect("plain sRGB diffuse");
+        assert_eq!((*pw, *ph), (2, 2));
+        assert_eq!(&prgba[0..4], &[180, 90, 40, 255]);
     }
 
     #[test]

@@ -45,15 +45,23 @@ pub const MAX_LOOT_CONTAINER_DRAW_DIST_UU: f32 = 6_500.0;
 /// Maximum texture dimension uploaded for world loot containers so 1024x1024 textures such as
 /// `BullymongPile_Dif`, weapon chests, and lockers stay crisp up close (**UNVERIFIED**).
 pub const LOOT_CONTAINER_MIP_CAP: u32 = 512;
-/// Reduced comic ink contour strength for `Skel_BullymongPile` so internal organic rock/pile facet
-/// creases do not render wireframe black lines (**UNVERIFIED** host stylized shading).
-pub const BULLYMONG_PILE_INK_STRENGTH: f32 = 0.22;
+/// Comic ink contour strength for `Skel_BullymongPile` (`0.0` so internal polygon facet creases
+/// never render wireframe black lines; `BullymongPile_Dif.R` carries the hand-drawn ink lines and
+/// `postprocess.rs` supplies the full-screen silhouette outline; **UNVERIFIED** host stylized shading).
+pub const BULLYMONG_PILE_INK_STRENGTH: f32 = 0.0;
+/// Subtle arctic rim lighting strength for `Skel_BullymongPile` (**UNVERIFIED** host stylized shading).
+pub const BULLYMONG_PILE_RIM_STRENGTH: f32 = 0.25;
+/// Subtle frosty specular intensity for `Skel_BullymongPile` (**UNVERIFIED** host stylized shading).
+pub const BULLYMONG_PILE_SPECULAR_INTENSITY: f32 = 0.22;
 
-/// CPU-decoded loot container mesh + diffuse/normal slot textures + optional opening animation clip.
+/// CPU-decoded loot container mesh + cooked normals + diffuse/normal slot textures + optional opening animation clip.
 #[derive(Debug, Clone)]
 pub struct LoadedLootContainerTemplate {
     pub hint: LootContainerMeshHint,
     pub mesh: SkeletalMesh,
+    /// Cooked smooth tangent-basis Z vertex normals parallel to `mesh.vertices` (falls back to
+    /// [`bind_normals`] when empty or length-mismatched).
+    pub normals: Vec<[f32; 3]>,
     pub material_diffuses: Vec<Option<(u32, u32, Vec<u8>)>>,
     pub material_normals: Vec<Option<(u32, u32, Vec<u8>)>>,
     pub open_clip: Option<(BoundClip, f32)>,
@@ -175,6 +183,7 @@ pub fn load_loot_container_templates_from_packages(
             LoadedLootContainerTemplate {
                 hint,
                 mesh: native_mesh.mesh,
+                normals: native_mesh.normals,
                 material_diffuses,
                 material_normals,
                 open_clip,
@@ -279,7 +288,7 @@ fn find_open_clip(
 
 fn fallback_color_for_hint(hint: LootContainerMeshHint) -> [f32; 3] {
     match hint {
-        LootContainerMeshHint::BullymongPile => [0.36, 0.44, 0.56],
+        LootContainerMeshHint::BullymongPile => [0.56, 0.62, 0.66],
         LootContainerMeshHint::CardboardBox => [0.54, 0.42, 0.28],
         LootContainerMeshHint::CashBox | LootContainerMeshHint::StrongBox => [0.34, 0.36, 0.40],
         LootContainerMeshHint::DahlAmmo => [0.28, 0.36, 0.24],
@@ -307,7 +316,16 @@ struct GpuLootTemplate {
 impl GpuLootTemplate {
     fn from_loaded(loaded: LoadedLootContainerTemplate) -> Option<Self> {
         let skeleton = Skeleton::new(&loaded.mesh).ok()?;
-        let normals = bind_normals(&loaded.mesh);
+        let normals = if loaded.normals.len() == loaded.mesh.vertices.len()
+            && loaded
+                .normals
+                .iter()
+                .all(|n| n.iter().all(|c| c.is_finite()))
+        {
+            loaded.normals
+        } else {
+            bind_normals(&loaded.mesh)
+        };
         Some(Self {
             hint: loaded.hint,
             mesh: loaded.mesh,
@@ -326,11 +344,20 @@ impl GpuLootTemplate {
         shared: Arc<SkinnedSharedPipelines>,
     ) -> Result<SkinnedMesh, String> {
         let fallback = fallback_color_for_hint(self.hint);
-        let ink_strength = if self.hint == LootContainerMeshHint::BullymongPile {
-            BULLYMONG_PILE_INK_STRENGTH
-        } else {
-            STORY_ACTOR_INK_STRENGTH
-        };
+        let (ink_strength, rim_strength, specular_intensity) =
+            if self.hint == LootContainerMeshHint::BullymongPile {
+                (
+                    BULLYMONG_PILE_INK_STRENGTH,
+                    BULLYMONG_PILE_RIM_STRENGTH,
+                    BULLYMONG_PILE_SPECULAR_INTENSITY,
+                )
+            } else {
+                (
+                    STORY_ACTOR_INK_STRENGTH,
+                    STORY_ACTOR_RIM_STRENGTH,
+                    STORY_ACTOR_SPECULAR_INTENSITY,
+                )
+            };
         let max_section_mat = self
             .mesh
             .sections
@@ -366,8 +393,8 @@ impl GpuLootTemplate {
                 gpu_diffuse,
                 gpu_normal,
                 ink_strength,
-                rim_strength: STORY_ACTOR_RIM_STRENGTH,
-                specular_intensity: STORY_ACTOR_SPECULAR_INTENSITY,
+                rim_strength,
+                specular_intensity,
                 specular_power: STORY_ACTOR_SPECULAR_POWER,
                 ..SkinnedMaterialSpec::default()
             });
@@ -578,7 +605,55 @@ mod tests {
             assert!(!hint.anim_set_leaves().is_empty());
         }
         assert_eq!(LOOT_CONTAINER_MIP_CAP, 512);
-        assert!((BULLYMONG_PILE_INK_STRENGTH - 0.22).abs() < 1e-6);
+        assert!(
+            BULLYMONG_PILE_INK_STRENGTH.abs() < 1e-6,
+            "Skel_BullymongPile must disable per-mesh crease ink (ink_strength = 0.0)"
+        );
+    }
+
+    #[test]
+    fn gpu_loot_template_preserves_cooked_normals_and_falls_back_cleanly() {
+        use ow_assets::skeletal::{Bone, BoneTransform, Influence, SkinSection, SkinVertex};
+
+        let mesh = SkeletalMesh::new(
+            vec![Bone::new(
+                "SynthRoot",
+                None,
+                BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0]),
+            )],
+            vec![
+                SkinVertex::new([0.0, 0.0, 0.0], [0.0, 0.0], 0, vec![Influence::new(0, 1.0)]),
+                SkinVertex::new([10.0, 0.0, 0.0], [1.0, 0.0], 1, vec![Influence::new(0, 1.0)]),
+                SkinVertex::new([0.0, 10.0, 0.0], [0.0, 1.0], 2, vec![Influence::new(0, 1.0)]),
+            ],
+            vec![0, 1, 2],
+            vec![SkinSection::new(0, 0, 1)],
+            vec!["SynthMat".to_string()],
+        );
+        let cooked_normals = vec![[0.0, 0.0, 1.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]];
+        let tmpl = LoadedLootContainerTemplate {
+            hint: LootContainerMeshHint::BullymongPile,
+            mesh: mesh.clone(),
+            normals: cooked_normals.clone(),
+            material_diffuses: vec![None],
+            material_normals: vec![None],
+            open_clip: None,
+        };
+        let gpu = GpuLootTemplate::from_loaded(tmpl).expect("valid template");
+        assert_eq!(gpu.normals, cooked_normals);
+
+        // Missing or non-finite cooked normals fall back cleanly to `bind_normals`.
+        let fallback_tmpl = LoadedLootContainerTemplate {
+            hint: LootContainerMeshHint::BullymongPile,
+            mesh,
+            normals: Vec::new(),
+            material_diffuses: vec![None],
+            material_normals: vec![None],
+            open_clip: None,
+        };
+        let gpu_fb = GpuLootTemplate::from_loaded(fallback_tmpl).expect("fallback template");
+        assert_eq!(gpu_fb.normals.len(), 3);
+        assert!(gpu_fb.normals.iter().all(|n| n.iter().all(|c| c.is_finite())));
     }
 
     #[test]
@@ -611,17 +686,117 @@ mod tests {
             );
         }
         assert!(loaded.len() >= 12, "expected >= 12 Glacial lootable skeletal meshes, got {}", loaded.len());
+
         let pile = loaded
             .get(&LootContainerMeshHint::BullymongPile)
             .expect("BullymongPile template");
+        let tris: usize = pile.mesh.sections.iter().map(|s| s.triangle_count).sum();
+        let (mut u_min, mut u_max) = (f32::INFINITY, f32::NEG_INFINITY);
+        let (mut v_min, mut v_max) = (f32::INFINITY, f32::NEG_INFINITY);
+        for v in &pile.mesh.vertices {
+            assert!(v.uv[0].is_finite() && v.uv[1].is_finite(), "non-finite UV on Skel_BullymongPile");
+            u_min = u_min.min(v.uv[0]);
+            u_max = u_max.max(v.uv[0]);
+            v_min = v_min.min(v.uv[1]);
+            v_max = v_max.max(v.uv[1]);
+        }
+        eprintln!(
+            "BullymongPile LOD0: verts={}, tris={}, bones={}, slots={}, materials={:?}, UV0=u[{}..{}] v[{}..{}], cooked_normals={}",
+            pile.mesh.vertices.len(),
+            tris,
+            pile.mesh.bones.len(),
+            pile.mesh.materials.len(),
+            pile.mesh.materials,
+            ow_core::fmt::fmt_f(f64::from(u_min), 4),
+            ow_core::fmt::fmt_f(f64::from(u_max), 4),
+            ow_core::fmt::fmt_f(f64::from(v_min), 4),
+            ow_core::fmt::fmt_f(f64::from(v_max), 4),
+            pile.normals.len(),
+        );
+        assert_eq!(pile.mesh.vertices.len(), 1709);
+        assert_eq!(tris, 2622);
+        assert_eq!(pile.normals.len(), pile.mesh.vertices.len());
+        assert!(u_max - u_min > 0.9 && v_max - v_min > 0.9, "Skel_BullymongPile must carry valid full-range UVs");
+        assert!(!pile.material_diffuses.is_empty());
         assert!(
-            pile.material_diffuses.iter().any(|t| t.is_some()),
-            "BullymongPile must decode BullymongPile_Dif"
+            pile.material_diffuses.iter().all(|t| t.is_some()),
+            "every material slot on Skel_BullymongPile must have a decoded diffuse (zero missing-texture fallback slots)"
         );
         assert!(
-            pile.material_normals.iter().any(|t| t.is_some()),
-            "BullymongPile must decode BullymongPile_Nrm"
+            pile.material_normals.iter().all(|t| t.is_some()),
+            "every material slot on Skel_BullymongPile must have a decoded normal map"
         );
+
+        for (slot_idx, opt) in pile.material_diffuses.iter().enumerate() {
+            let (w, h, rgba) = opt.as_ref().expect("slot diffuse");
+            assert!(
+                *w >= 512 && *h >= 512,
+                "BullymongPile diffuse slot[{slot_idx}] must be >= 512x512, got {w}x{h}"
+            );
+            let n_px = f64::from(*w) * f64::from(*h);
+            let (mut sr, mut sg, mut sb) = (0.0f64, 0.0f64, 0.0f64);
+            let (mut green_px, mut magenta_px) = (0usize, 0usize);
+            for px in rgba.chunks_exact(4) {
+                sr += f64::from(px[0]);
+                sg += f64::from(px[1]);
+                sb += f64::from(px[2]);
+                if px[1] > px[0].saturating_add(40) && px[1] > px[2].saturating_add(40) {
+                    green_px += 1;
+                }
+                if px[0] > px[1].saturating_add(80) && px[2] > px[1].saturating_add(80) {
+                    magenta_px += 1;
+                }
+            }
+            let (mr, mg, mb) = (sr / n_px, sg / n_px, sb / n_px);
+            let (mut vr, mut vg, mut vb) = (0.0f64, 0.0f64, 0.0f64);
+            for px in rgba.chunks_exact(4) {
+                let dr = f64::from(px[0]) - mr;
+                let dg = f64::from(px[1]) - mg;
+                let db = f64::from(px[2]) - mb;
+                vr += dr * dr;
+                vg += dg * dg;
+                vb += db * db;
+            }
+            let std_r = ow_core::num::sqrt_f64(vr / n_px);
+            let std_g = ow_core::num::sqrt_f64(vg / n_px);
+            let std_b = ow_core::num::sqrt_f64(vb / n_px);
+            let gpu_tex = rgba_to_gpu_texture("BullymongPileCheck", *w, *h, rgba, LOOT_CONTAINER_MIP_CAP)
+                .expect("gpu diffuse mip chain");
+            let gpu_rgba = gpu_tex.to_rgba().expect("rgba");
+            let (gw, gh) = (gpu_rgba.mips[0].width, gpu_rgba.mips[0].height);
+            eprintln!(
+                "  BullymongPile diffuse slot[{slot_idx}]: decoded={w}x{h} gpu_mip0={gw}x{gh} mean=({},{},{}) std=({},{},{}) green_px={green_px} magenta_px={magenta_px}",
+                ow_core::fmt::fmt_f(mr, 1),
+                ow_core::fmt::fmt_f(mg, 1),
+                ow_core::fmt::fmt_f(mb, 1),
+                ow_core::fmt::fmt_f(std_r, 1),
+                ow_core::fmt::fmt_f(std_g, 1),
+                ow_core::fmt::fmt_f(std_b, 1),
+            );
+            assert_eq!((gw, gh), (512, 512), "GPU mip0 must upload at 512x512");
+            assert!(
+                std_r > 15.0 && std_g > 15.0 && std_b > 15.0,
+                "BullymongPile diffuse must have real non-uniform RGB surface detail (std=({},{},{}))",
+                ow_core::fmt::fmt_f(std_r, 1),
+                ow_core::fmt::fmt_f(std_g, 1),
+                ow_core::fmt::fmt_f(std_b, 1),
+            );
+            assert!(
+                mb - mr < 45.0,
+                "BullymongPile diffuse must NOT be raw saturated blue mask (mean=({},{},{}))",
+                ow_core::fmt::fmt_f(mr, 1),
+                ow_core::fmt::fmt_f(mg, 1),
+                ow_core::fmt::fmt_f(mb, 1),
+            );
+            assert_eq!(green_px, 0, "BullymongPile diffuse must have ZERO green sliver pixels");
+            assert_eq!(magenta_px, 0, "BullymongPile diffuse must have ZERO magenta fallback pixels");
+        }
+        for (slot_idx, opt) in pile.material_normals.iter().enumerate() {
+            let (w, h, _) = opt.as_ref().expect("slot normal");
+            eprintln!("  BullymongPile normal slot[{slot_idx}]: decoded={w}x{h}");
+            assert!(*w >= 512 && *h >= 512);
+        }
+
         assert!(loaded.contains_key(&LootContainerMeshHint::HyperionChest));
         assert!(loaded.contains_key(&LootContainerMeshHint::HyperionAmmo));
         assert!(loaded.contains_key(&LootContainerMeshHint::CardboardBox));
