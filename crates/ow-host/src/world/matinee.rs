@@ -89,6 +89,12 @@ pub const MATINEE_OP_CLASS: &str = "Engine.SeqAct_Interp";
 pub const INTERP_DATA_CLASS: &str = "Engine.InterpData";
 /// The director group class (`NATIVE_HOST_TICK1_PHYSICS_AND_MATINEE.md` §5.7, UNVERIFIED in game).
 pub const DIRECTOR_GROUP_CLASS: &str = "Engine.InterpGroupDirector";
+/// The AI group class (supports `StageMarkGroup` and `GroupAnimSets`; UNVERIFIED in game).
+pub const AI_GROUP_CLASS: &str = "Engine.InterpGroupAI";
+/// Multi-actor Kismet object list variable (`ObjList[]`; UNVERIFIED in game).
+pub const OBJECT_LIST_VARIABLE_CLASS: &str = "Engine.SeqVar_ObjectList";
+/// Named Kismet variable (`FindVarName`; UNVERIFIED in game).
+pub const NAMED_VARIABLE_CLASS: &str = "Engine.SeqVar_Named";
 /// The movement track class.
 pub const MOVE_TRACK_CLASS: &str = "Engine.InterpTrackMove";
 /// The event track class.
@@ -104,6 +110,10 @@ pub const VECTOR_MAT_PARAM_TRACK_CLASS: &str = "Engine.InterpTrackVectorMaterial
 pub const AK_EVENT_TRACK_CLASS: &str = "Engine.InterpTrackAkEvent";
 pub const ANIM_CONTROL_TRACK_CLASS: &str = "Engine.InterpTrackAnimControl";
 pub const DIRECTOR_TRACK_CLASS: &str = "Engine.InterpTrackDirector";
+/// Director timing & post-process presentation tracks (UNVERIFIED in game).
+pub const SLOMO_TRACK_CLASS: &str = "Engine.InterpTrackSlomo";
+pub const FADE_TRACK_CLASS: &str = "Engine.InterpTrackFade";
+pub const COLOR_SCALE_TRACK_CLASS: &str = "Engine.InterpTrackColorScale";
 
 /// The event classes that fire while a level loads or starts (stock UE3: "Level Loaded" and "Level Startup"). An
 /// event of a class derived from one of these counts too.
@@ -486,6 +496,50 @@ pub struct ColorPropInst {
     pub reset: Option<[u8; 4]>,
 }
 
+/// One evaluated `InterpTrackAnimControl` pose command emitted during a Matinee update (UNVERIFIED in game).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnimControlCommand {
+    pub actor_key: String,
+    pub group_anim_sets: Vec<String>,
+    pub seq_name: String,
+    pub time_sec: f32,
+    pub play_rate: f32,
+    pub looping: bool,
+}
+
+/// One edge-triggered `InterpTrackAkEvent` audio command emitted during a Matinee update (UNVERIFIED in game).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AkEventCommand {
+    pub time_sec: f32,
+    pub event_name: String,
+}
+
+/// One evaluated `InterpTrackFloatMaterialParam` scalar material parameter command (UNVERIFIED in game).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MaterialScalarCommand {
+    pub actor_key: String,
+    pub param_name: String,
+    pub value: f32,
+}
+
+/// Structured presentation outputs captured by [`MatineeRuntime`] on the most recent tick or activation
+/// (UNVERIFIED in game).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MatineePresentationFrame {
+    /// Active `InterpTrackSlomo` time-dilation scale (`[0.01, 10.0]`), when evaluated.
+    pub slomo_scale: Option<f32>,
+    /// Active `InterpTrackFade` alpha (`[0.0, 1.0]`), when evaluated.
+    pub fade_alpha: Option<f32>,
+    /// Active `InterpTrackColorScale` RGB multiplier (unclamped, e.g. HDR flash), when evaluated.
+    pub color_scale: Option<[f32; 3]>,
+    /// Evaluated `InterpTrackAnimControl` animation commands for this frame.
+    pub anim_controls: Vec<AnimControlCommand>,
+    /// Edge-triggered `InterpTrackAkEvent` audio triggers fired during this step.
+    pub ak_events: Vec<AkEventCommand>,
+    /// Evaluated `InterpTrackFloatMaterialParam` scalar material commands for this frame.
+    pub material_scalars: Vec<MaterialScalarCommand>,
+}
+
 /// One instantiated track inside a [`GroupInst`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum TrackInst {
@@ -497,6 +551,12 @@ pub enum TrackInst {
     VectorProp(VectorPropInst),
     ColorProp(ColorPropInst),
     Director(track::DirectorTrackInst),
+    Slomo(track::SlomoTrack),
+    Fade(track::FadeTrack),
+    ColorScale(track::ColorScaleTrack),
+    AnimControl(track::AnimControlTrack),
+    AkEvent(track::AkEventTrackInst),
+    FloatMaterialParam(track::FloatMaterialParamTrack),
     /// Pure rendering/audio/ambient-animation presentation track (`LayerAbsent` headless no-op, §5).
     PresentationNoOp(String),
 }
@@ -515,6 +575,9 @@ pub struct GroupInst {
     pub group_name: String,
     pub actor: Option<ObjRef>,
     pub run_on_last_frame: bool,
+    pub group_anim_sets: Vec<String>,
+    pub stage_mark_group: Option<String>,
+    pub is_ai_group: bool,
     pub tracks: Vec<BoundTrack>,
 }
 
@@ -600,6 +663,7 @@ pub struct MatineeRuntime {
     graph_complete: bool,
     graph_incomplete_reason: Option<String>,
     initialized_load_ops: bool,
+    last_presentation: MatineePresentationFrame,
 }
 
 /// The `InputLinkIdx` on an incoming link to `op` whose source is a level-load event or reachable from one
@@ -639,7 +703,14 @@ impl MatineeRuntime {
                 op_order.push(op);
             }
         }
-        MatineeRuntime { ops, op_order, graph_complete, graph_incomplete_reason, initialized_load_ops: false }
+        MatineeRuntime {
+            ops,
+            op_order,
+            graph_complete,
+            graph_incomplete_reason,
+            initialized_load_ops: false,
+            last_presentation: MatineePresentationFrame::default(),
+        }
     }
 
     /// Registers a single `SeqAct_Interp` op directly (useful for synthetic unit tests).
@@ -657,6 +728,11 @@ impl MatineeRuntime {
 
     pub fn op_state(&self, op: ObjRef) -> Option<&OpRuntime> {
         self.ops.get(&op)
+    }
+
+    /// Returns the structured presentation outputs evaluated on the most recent tick or activation (UNVERIFIED in game).
+    pub fn last_presentation_frame(&self) -> &MatineePresentationFrame {
+        &self.last_presentation
     }
 
     /// Checks whether all ops binding an interpolating actor are managed by this runtime (write-free).
@@ -729,7 +805,7 @@ impl MatineeRuntime {
             return Ok(());
         }
         let mark = WriteMark::now(vm);
-        let result = activate_inactive(vm, entry, input);
+        let result = activate_inactive(vm, entry, input, &mut self.last_presentation);
         result.map_err(|e| mark.mark_all(vm, e))
     }
 
@@ -755,6 +831,7 @@ impl MatineeRuntime {
     }
 
     fn tick_inner(&mut self, vm: &mut Vm, dt: f32) -> Result<(), VmError> {
+        self.last_presentation = MatineePresentationFrame::default();
         if !self.initialized_load_ops {
             self.initialized_load_ops = true;
             let order = self.op_order.clone();
@@ -781,7 +858,7 @@ impl MatineeRuntime {
             if !state.active {
                 continue;
             }
-            update_op(vm, state, dt)?;
+            update_op(vm, state, dt, &mut self.last_presentation)?;
         }
         Ok(())
     }
@@ -871,12 +948,13 @@ fn build_group_instances(
         link_entries.push((desc, vars));
     }
 
-    // Resolve InterpData and map group descriptions -> bound actor (from SeqVar_Object.ObjValue).
+    // Resolve InterpData and map group descriptions -> bound actors (SeqVar_Object, SeqVar_ObjectList, SeqVar_Named).
     let mut interp_data: Option<ObjRef> = None;
     let mut group_actors: Vec<(String, ObjRef)> = Vec::new();
     for (desc, vars) in link_entries {
         for var in vars {
             vm.defs.ensure_loaded(&mut vm.space, var)?;
+            let var_class_id = vm.space.heap.get(var)?.class;
             let class = ow_attr::eval::class_path(&vm.space, var);
             if class == INTERP_DATA_CLASS || class.ends_with(".InterpData") {
                 if interp_data.is_none() {
@@ -884,12 +962,35 @@ fn build_group_instances(
                 }
                 continue;
             }
-            if class == super::OBJECT_VARIABLE_CLASS {
+            if is_class_or_child(&vm.space, var_class_id, &class, OBJECT_LIST_VARIABLE_CLASS) {
+                if let Some((Value::Array(items), decl)) = scalar_prop_opt(&vm.space, var, "ObjList")
+                    .map_err(|e| NotYet::not_read(format!("SeqVar_ObjectList.ObjList: {e}"), KISMET_RECORD))?
+                    && matches!(decl.kind, PropKind::Array(_))
+                {
+                    for item in items.iter() {
+                        if let Value::Object(Some(actor)) = item {
+                            group_actors.push((desc.clone(), *actor));
+                        }
+                    }
+                }
+            } else if class == super::OBJECT_VARIABLE_CLASS {
                 if let Some((&Value::Object(Some(actor)), decl)) = scalar_prop_opt(&vm.space, var, "ObjValue")
                     .map_err(|e| NotYet::not_read(format!("SeqVar_Object.ObjValue: {e}"), KISMET_RECORD))?
                     && matches!(decl.kind, PropKind::Object { .. })
                 {
                     group_actors.push((desc.clone(), actor));
+                }
+            } else if is_class_or_child(&vm.space, var_class_id, &class, NAMED_VARIABLE_CLASS) {
+                let find_name = match scalar_prop_opt(&vm.space, var, "FindVarName")
+                    .map_err(|e| NotYet::not_read(format!("SeqVar_Named.FindVarName: {e}"), KISMET_RECORD))?
+                {
+                    Some((v, _)) => text_of(vm, v).filter(|s| !s.is_empty() && s != "None"),
+                    None => None,
+                };
+                if let Some(target_name) = find_name {
+                    for actor in resolve_named_variable_actors(&vm.space, op, &target_name) {
+                        group_actors.push((desc.clone(), actor));
+                    }
                 }
             } else if !super::NO_ACTOR_VARIABLES.contains(&class.as_str()) {
                 return Err(NotYet::not_read(
@@ -945,6 +1046,7 @@ fn build_group_instances(
             .map_err(|e| {
                 NotYet::not_read(format!("InterpGroup.bRunTracksWhenSkippingToLastFrame: {e}"), KISMET_RECORD)
             })?;
+        let group_anim_sets = read_group_anim_sets(&vm.space, g);
 
         let track_refs: Vec<ObjRef> = match scalar_prop_opt(&vm.space, g, "InterpTracks")
             .map_err(|e| NotYet::not_read(format!("InterpGroup.InterpTracks: {e}"), KISMET_RECORD))?
@@ -959,10 +1061,19 @@ fn build_group_instances(
             _ => Vec::new(),
         };
 
-        // Resolve director group vs normal group actor bindings (§5.7).
-        let director_class = vm.space.classes.by_path(DIRECTOR_GROUP_CLASS);
-        let is_director_group = g_class_path == DIRECTOR_GROUP_CLASS
-            || director_class.is_some_and(|dc| vm.space.classes.is_child_of(g_class_id, dc));
+        // Resolve director group, AI group, or normal (single/multi-actor) group bindings.
+        let is_director_group = is_class_or_child(&vm.space, g_class_id, &g_class_path, DIRECTOR_GROUP_CLASS);
+        let is_ai_group = is_class_or_child(&vm.space, g_class_id, &g_class_path, AI_GROUP_CLASS);
+        let stage_mark_group = if is_ai_group {
+            match scalar_prop_opt(&vm.space, g, "StageMarkGroup")
+                .map_err(|e| NotYet::not_read(format!("InterpGroupAI.StageMarkGroup: {e}"), track::TICK1_RECORD))?
+            {
+                Some((v, _)) => text_of(vm, v).filter(|s| !s.is_empty() && s != "None"),
+                None => None,
+            }
+        } else {
+            None
+        };
 
         let bound_actors: Vec<Option<ObjRef>> = if is_director_group {
             let attached_name = match scalar_prop_opt(&vm.space, g, "AttachedGroupName")
@@ -972,14 +1083,43 @@ fn build_group_instances(
                 None => None,
             };
             let pcs = resolve_director_players(vm, attached_name.as_deref(), &group_actors)?;
-            // On AtLoad before any PlayerController joins, no InterpGroupInstDirector is bound (§5.7).
-            pcs.into_iter().map(Some).collect()
+            if !pcs.is_empty() {
+                pcs.into_iter().map(Some).collect()
+            } else {
+                // Keep 0 bound groups when no PlayerController exists and there are no global director
+                // timing/post-process tracks (preserves §5.7 AtLoad behavior), while still evaluating
+                // Slomo / Fade / ColorScale / Event / AkEvent tracks in a director group without a PC.
+                let mut has_global_director_track = false;
+                for &t in &track_refs {
+                    vm.defs.ensure_loaded(&mut vm.space, t)?;
+                    let tc_id = vm.space.heap.get(t)?.class;
+                    let tc_path = ow_attr::eval::class_path(&vm.space, t);
+                    let leaf = tc_path.rsplit('.').next().unwrap_or_default();
+                    if is_class_or_child(&vm.space, tc_id, &tc_path, SLOMO_TRACK_CLASS)
+                        || is_class_or_child(&vm.space, tc_id, &tc_path, FADE_TRACK_CLASS)
+                        || is_class_or_child(&vm.space, tc_id, &tc_path, COLOR_SCALE_TRACK_CLASS)
+                        || is_class_or_child(&vm.space, tc_id, &tc_path, EVENT_TRACK_CLASS)
+                        || is_class_or_child(&vm.space, tc_id, &tc_path, AK_EVENT_TRACK_CLASS)
+                        || leaf.eq_ignore_ascii_case("InterpTrackAkEvent")
+                    {
+                        has_global_director_track = true;
+                        break;
+                    }
+                }
+                if has_global_director_track { vec![None] } else { Vec::new() }
+            }
         } else {
-            let actor = group_actors
-                .iter()
-                .find(|(desc, _)| desc.eq_ignore_ascii_case(&group_name))
-                .map(|(_, a)| *a);
-            vec![actor]
+            let mut matched = collect_group_actors(&group_actors, &group_name);
+            if matched.is_empty()
+                && let Some(mark) = stage_mark_group.as_deref()
+            {
+                matched = collect_group_actors(&group_actors, mark);
+            }
+            if matched.is_empty() {
+                vec![None]
+            } else {
+                matched.into_iter().map(Some).collect()
+            }
         };
 
         for actor in bound_actors {
@@ -993,10 +1133,136 @@ fn build_group_instances(
                 let bound = instantiate_track(vm, t, gate, actor, start_position, &mut presentation_tracks)?;
                 tracks.push(bound);
             }
-            groups.push(GroupInst { group_name: group_name.clone(), actor, run_on_last_frame, tracks });
+            groups.push(GroupInst {
+                group_name: group_name.clone(),
+                actor,
+                run_on_last_frame,
+                group_anim_sets: group_anim_sets.clone(),
+                stage_mark_group: stage_mark_group.clone(),
+                is_ai_group,
+                tracks,
+            });
         }
     }
     Ok((Some(data_ref), length, groups, presentation_tracks))
+}
+
+fn collect_group_actors(group_actors: &[(String, ObjRef)], target_name: &str) -> Vec<ObjRef> {
+    let mut matched = Vec::new();
+    for (desc, a) in group_actors {
+        if desc.eq_ignore_ascii_case(target_name) && !matched.contains(a) {
+            matched.push(*a);
+        }
+    }
+    matched
+}
+
+fn object_path(space: &ObjectSpace, o: ObjRef) -> String {
+    let mut parts = Vec::new();
+    let mut cur = Some(o);
+    let mut guard = 0usize;
+    while let Some(r) = cur {
+        if guard >= 32 {
+            break;
+        }
+        guard += 1;
+        let Ok(obj) = space.heap.get(r) else { break };
+        parts.push(space.names.text(obj.name).into_owned());
+        cur = obj.outer;
+    }
+    parts.reverse();
+    parts.join(".")
+}
+
+fn actor_key_of(space: &ObjectSpace, actor: Option<ObjRef>, group_name: &str) -> String {
+    match actor {
+        Some(a) => {
+            let path = object_path(space, a);
+            if path.is_empty() { group_name.to_string() } else { path }
+        }
+        None => group_name.to_string(),
+    }
+}
+
+fn read_group_anim_sets(space: &ObjectSpace, group: ObjRef) -> Vec<String> {
+    let Ok(Some((Value::Array(items), decl))) = scalar_prop_opt(space, group, "GroupAnimSets") else {
+        return Vec::new();
+    };
+    if !matches!(decl.kind, PropKind::Array(_)) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for item in items.iter() {
+        match item {
+            Value::Object(Some(r)) => {
+                let p = object_path(space, *r);
+                if !p.is_empty() {
+                    out.push(p);
+                }
+            }
+            Value::Name(n) => {
+                let text = space.names.text(*n);
+                if text != "None" && !text.is_empty() {
+                    out.push(text.into_owned());
+                }
+            }
+            Value::Str(s) if !s.is_empty() => out.push(s.to_string()),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Resolves a `SeqVar_Named` (`FindVarName`) against resident `SequenceObjects` in `op`'s owning `Sequence` chain
+/// without triggering lazy loads (UNVERIFIED in game).
+fn resolve_named_variable_actors(space: &ObjectSpace, op: ObjRef, target_name: &str) -> Vec<ObjRef> {
+    let mut out = Vec::new();
+    let mut cur = space.heap.get(op).ok().and_then(|o| o.outer);
+    let mut guard = 0usize;
+    while let Some(seq) = cur {
+        if guard >= 16 {
+            break;
+        }
+        guard += 1;
+        if let Ok(Some((Value::Array(items), decl))) = scalar_prop_opt(space, seq, "SequenceObjects")
+            && matches!(decl.kind, PropKind::Array(_))
+        {
+            for item in items.iter() {
+                let Value::Object(Some(cand)) = item else { continue };
+                let Ok(obj) = space.heap.get(*cand) else { continue };
+                if obj.destroyed {
+                    continue;
+                }
+                let var_name = match scalar_prop_opt(space, *cand, "VarName") {
+                    Ok(Some((Value::Name(n), _))) => Some(space.names.text(*n).into_owned()),
+                    Ok(Some((Value::Str(s), _))) => Some(s.to_string()),
+                    _ => None,
+                };
+                if !var_name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(target_name)) {
+                    continue;
+                }
+                let cpath = ow_attr::eval::class_path(space, *cand);
+                if is_class_or_child(space, obj.class, &cpath, OBJECT_LIST_VARIABLE_CLASS) {
+                    if let Ok(Some((Value::Array(list), _))) = scalar_prop_opt(space, *cand, "ObjList") {
+                        for elem in list.iter() {
+                            if let Value::Object(Some(a)) = elem
+                                && !out.contains(a)
+                            {
+                                out.push(*a);
+                            }
+                        }
+                    }
+                } else if is_class_or_child(space, obj.class, &cpath, super::OBJECT_VARIABLE_CLASS)
+                    && let Ok(Some((&Value::Object(Some(a)), _))) = scalar_prop_opt(space, *cand, "ObjValue")
+                    && !out.contains(&a)
+                {
+                    out.push(a);
+                }
+            }
+        }
+        cur = space.heap.get(seq).ok().and_then(|o| o.outer);
+    }
+    out
 }
 
 fn is_class_or_child(space: &ObjectSpace, class_id: ow_object::ids::ClassId, class_path: &str, target: &str) -> bool {
@@ -1116,21 +1382,39 @@ fn instantiate_track(
         let parsed = track::read_director(&vm.space, t)?;
         return Ok(BoundTrack { gate, inst: TrackInst::Director(track::DirectorTrackInst::new(parsed)) });
     }
-    // Pure rendering/audio presentation tracks (§5.4, §5.5): LayerAbsent headless no-ops (no gameplay state).
-    if is_class_or_child(&vm.space, t_class_id, &t_class_path, FLOAT_MAT_PARAM_TRACK_CLASS)
-        || is_class_or_child(&vm.space, t_class_id, &t_class_path, VECTOR_MAT_PARAM_TRACK_CLASS)
-        || is_class_or_child(&vm.space, t_class_id, &t_class_path, AK_EVENT_TRACK_CLASS)
+    if is_class_or_child(&vm.space, t_class_id, &t_class_path, SLOMO_TRACK_CLASS) {
+        let parsed = track::read_slomo(&vm.space, t)?;
+        return Ok(BoundTrack { gate, inst: TrackInst::Slomo(parsed) });
+    }
+    if is_class_or_child(&vm.space, t_class_id, &t_class_path, FADE_TRACK_CLASS) {
+        let parsed = track::read_fade(&vm.space, t)?;
+        return Ok(BoundTrack { gate, inst: TrackInst::Fade(parsed) });
+    }
+    if is_class_or_child(&vm.space, t_class_id, &t_class_path, COLOR_SCALE_TRACK_CLASS) {
+        let parsed = track::read_color_scale(&vm.space, t)?;
+        return Ok(BoundTrack { gate, inst: TrackInst::ColorScale(parsed) });
+    }
+    if is_class_or_child(&vm.space, t_class_id, &t_class_path, FLOAT_MAT_PARAM_TRACK_CLASS) {
+        let parsed = track::read_float_material_param(&vm.space, t)?;
+        presentation_tracks.push(t_class_path);
+        return Ok(BoundTrack { gate, inst: TrackInst::FloatMaterialParam(parsed) });
+    }
+    if is_class_or_child(&vm.space, t_class_id, &t_class_path, AK_EVENT_TRACK_CLASS)
         || leaf.eq_ignore_ascii_case("InterpTrackAkEvent")
     {
+        let parsed = track::read_ak_event(&vm.space, t)?;
+        presentation_tracks.push(t_class_path);
+        return Ok(BoundTrack { gate, inst: TrackInst::AkEvent(track::AkEventTrackInst::new(parsed, start_position)) });
+    }
+    if is_class_or_child(&vm.space, t_class_id, &t_class_path, VECTOR_MAT_PARAM_TRACK_CLASS) {
         presentation_tracks.push(t_class_path.clone());
         return Ok(BoundTrack { gate, inst: TrackInst::PresentationNoOp(t_class_path) });
     }
-    // Mixed animation presentation track (§5.6): refuse bEnableRootMotion as LayerAbsent; standard ambient playback
-    // without root motion is animation presentation (LayerAbsent headless no-op).
+    // Mixed animation presentation track (§5.6): refuse bEnableRootMotion as LayerAbsent; standard playback
+    // without root motion emits structured AnimControlCommand outputs.
     if is_class_or_child(&vm.space, t_class_id, &t_class_path, ANIM_CONTROL_TRACK_CLASS) {
-        let root_motion = opt_scalar_bool(&vm.space, t, "bEnableRootMotion", false)
-            .map_err(|e| NotYet::not_read(format!("InterpTrackAnimControl.bEnableRootMotion: {e}"), track::TICK1_RECORD))?;
-        if root_motion && actor.is_some() {
+        let parsed = track::read_anim_control(&vm.space, t)?;
+        if parsed.enable_root_motion && actor.is_some() {
             return Err(NotYet::layer_absent(
                 "InterpTrackAnimControl with bEnableRootMotion set",
                 "skeletal animation root-motion layer",
@@ -1138,8 +1422,8 @@ fn instantiate_track(
             )
             .into());
         }
-        presentation_tracks.push(t_class_path.clone());
-        return Ok(BoundTrack { gate, inst: TrackInst::PresentationNoOp(t_class_path) });
+        presentation_tracks.push(t_class_path);
+        return Ok(BoundTrack { gate, inst: TrackInst::AnimControl(parsed) });
     }
 
     Err(NotYet::not_read(format!("Matinee playback of unread track class {t_class_path}"), KISMET_RECORD).into())
@@ -1281,7 +1565,12 @@ fn write_vector_prop_by_id(space: &mut ObjectSpace, target: ObjRef, prop: PropId
     Ok(())
 }
 
-fn activate_inactive(vm: &mut Vm, state: &mut OpRuntime, input: Input) -> Result<(), VmError> {
+fn activate_inactive(
+    vm: &mut Vm,
+    state: &mut OpRuntime,
+    input: Input,
+    presentation: &mut MatineePresentationFrame,
+) -> Result<(), VmError> {
     let snap = read_op_snapshot(&vm.space, state.op, state.position)?;
     // Rewind Position to 0 BEFORE building group instances when Play arrives with bRewindOnPlay
     // (NATIVE_KISMET_MATINEE.md, lines 59-60).
@@ -1327,7 +1616,7 @@ fn activate_inactive(vm: &mut Vm, state: &mut OpRuntime, input: Input) -> Result
 
     match input {
         Input::Play => {
-            run_play_action(vm, state)?;
+            run_play_action(vm, state, presentation)?;
         }
         Input::Reverse => {
             state.playing = true;
@@ -1342,7 +1631,7 @@ fn activate_inactive(vm: &mut Vm, state: &mut OpRuntime, input: Input) -> Result
         Input::LastFrame => {
             state.last_frame_event_fired = true;
             state.skip_next_update = true;
-            update_interp(vm, state, state.interp_length, true, true)?;
+            update_interp(vm, state, state.interp_length, true, true, presentation)?;
             state.playing = false;
             state.paused = false;
         }
@@ -1354,9 +1643,13 @@ fn activate_inactive(vm: &mut Vm, state: &mut OpRuntime, input: Input) -> Result
 }
 
 /// The "Play" action (`NATIVE_KISMET_MATINEE.md`, lines 92-95).
-fn run_play_action(vm: &mut Vm, state: &mut OpRuntime) -> Result<(), VmError> {
+fn run_play_action(
+    vm: &mut Vm,
+    state: &mut OpRuntime,
+    presentation: &mut MatineePresentationFrame,
+) -> Result<(), VmError> {
     if state.force_start_pos && !state.playing {
-        update_interp(vm, state, state.force_start_position, true, false)?;
+        update_interp(vm, state, state.force_start_position, true, false, presentation)?;
     } else if state.rewind_on_play && (!state.playing || state.rewind_if_already_playing) {
         if state.no_reset_on_rewind {
             for g in &mut state.groups {
@@ -1375,7 +1668,7 @@ fn run_play_action(vm: &mut Vm, state: &mut OpRuntime) -> Result<(), VmError> {
                 }
             }
         }
-        update_interp(vm, state, 0.0, true, false)?;
+        update_interp(vm, state, 0.0, true, false, presentation)?;
     }
     state.playing = true;
     state.paused = false;
@@ -1384,7 +1677,12 @@ fn run_play_action(vm: &mut Vm, state: &mut OpRuntime) -> Result<(), VmError> {
 }
 
 /// `SeqAct_Interp::UpdateOp` (`NATIVE_KISMET_MATINEE.md`, lines 77-97).
-fn update_op(vm: &mut Vm, state: &mut OpRuntime, dt: f32) -> Result<(), VmError> {
+fn update_op(
+    vm: &mut Vm,
+    state: &mut OpRuntime,
+    dt: f32,
+    presentation: &mut MatineePresentationFrame,
+) -> Result<(), VmError> {
     if state.skip_next_update {
         state.skip_next_update = false;
         sync_op_to_heap(vm, state)?;
@@ -1394,7 +1692,7 @@ fn update_op(vm: &mut Vm, state: &mut OpRuntime, dt: f32) -> Result<(), VmError>
     if state.playing && inputs[Input::Pause.index()] {
         state.paused = !state.paused;
     } else if inputs[Input::Play.index()] {
-        run_play_action(vm, state)?;
+        run_play_action(vm, state, presentation)?;
     } else if inputs[Input::Reverse.index()] {
         state.playing = true;
         state.reverse = true;
@@ -1414,18 +1712,41 @@ fn update_op(vm: &mut Vm, state: &mut OpRuntime, dt: f32) -> Result<(), VmError>
     for slot in &mut state.pending_inputs[0..5] {
         *slot = false;
     }
-    step_interp(vm, state, dt)?;
+    step_interp(vm, state, dt, presentation)?;
     sync_op_to_heap(vm, state)?;
     Ok(())
 }
 
+/// Evaluates the active `InterpTrackSlomo` time-dilation scale at `state.position` (defaults to `1.0`, clamped to
+/// `[0.01, 10.0]`; UNVERIFIED in game).
+fn active_slomo_scale(state: &OpRuntime) -> f32 {
+    let mut scale = 1.0f32;
+    for g in &state.groups {
+        for bound in &g.tracks {
+            if !bound.gate.is_active(state.show_gore, state.reverse) {
+                continue;
+            }
+            if let TrackInst::Slomo(slomo) = &bound.inst {
+                scale = slomo.eval_scale(state.position);
+            }
+        }
+    }
+    scale
+}
+
 /// `SeqAct_Interp::StepInterp` (`NATIVE_KISMET_MATINEE.md`, lines 99-110).
-fn step_interp(vm: &mut Vm, state: &mut OpRuntime, dt: f32) -> Result<(), VmError> {
+fn step_interp(
+    vm: &mut Vm,
+    state: &mut OpRuntime,
+    dt: f32,
+    presentation: &mut MatineePresentationFrame,
+) -> Result<(), VmError> {
     if !state.playing || state.paused || state.interp_data.is_none() {
         return Ok(());
     }
     let length = state.interp_length;
-    let delta = state.play_rate * dt;
+    let slomo_scale = active_slomo_scale(state);
+    let delta = state.play_rate * dt * slomo_scale;
     if !delta.is_finite() {
         return Err(VmError::Script {
             function: "SeqAct_Interp::StepInterp".into(),
@@ -1435,35 +1756,35 @@ fn step_interp(vm: &mut Vm, state: &mut OpRuntime, dt: f32) -> Result<(), VmErro
     if !state.reverse {
         let new_pos = state.position + delta;
         if new_pos <= length {
-            update_interp(vm, state, new_pos, false, false)?;
+            update_interp(vm, state, new_pos, false, false, presentation)?;
         } else if !state.looping {
-            update_interp(vm, state, length, false, false)?;
+            update_interp(vm, state, length, false, false, presentation)?;
             state.playing = false;
             state.paused = false;
         } else {
-            update_interp(vm, state, length, false, false)?;
-            update_interp(vm, state, 0.0, true, false)?;
+            update_interp(vm, state, length, false, false, presentation)?;
+            update_interp(vm, state, 0.0, true, false, presentation)?;
             if length > 0.0 {
                 let rem = new_pos.rem_euclid(length);
                 let wrapped = if rem.is_finite() { rem.clamp(0.0, length) } else { 0.0 };
-                update_interp(vm, state, wrapped, false, false)?;
+                update_interp(vm, state, wrapped, false, false, presentation)?;
             }
         }
     } else {
         let new_pos = state.position - delta;
         if new_pos >= 0.0 {
-            update_interp(vm, state, new_pos, false, false)?;
+            update_interp(vm, state, new_pos, false, false, presentation)?;
         } else if !state.looping {
-            update_interp(vm, state, 0.0, false, false)?;
+            update_interp(vm, state, 0.0, false, false, presentation)?;
             state.playing = false;
             state.paused = false;
         } else {
-            update_interp(vm, state, 0.0, false, false)?;
-            update_interp(vm, state, length, true, false)?;
+            update_interp(vm, state, 0.0, false, false, presentation)?;
+            update_interp(vm, state, length, true, false, presentation)?;
             if length > 0.0 {
                 let rem = new_pos.rem_euclid(length);
                 let wrapped = if rem.is_finite() { rem.clamp(0.0, length) } else { 0.0 };
-                update_interp(vm, state, wrapped, false, false)?;
+                update_interp(vm, state, wrapped, false, false, presentation)?;
             }
         }
     }
@@ -1477,6 +1798,7 @@ fn update_interp(
     new_pos: f32,
     jump: bool,
     last_frame_only: bool,
+    presentation: &mut MatineePresentationFrame,
 ) -> Result<(), VmError> {
     let length = state.interp_length;
     let clamped = new_pos.clamp(0.0, length);
@@ -1503,6 +1825,7 @@ fn update_interp(
         }
         let actor = g.actor;
         let group_name = g.group_name.clone();
+        let group_anim_sets = g.group_anim_sets.clone();
         for bound in &mut g.tracks {
             if !bound.gate.is_active(state.show_gore, state.reverse) {
                 restore_track_state(&mut vm.space, &bound.inst)?;
@@ -1688,6 +2011,53 @@ fn update_interp(
                             "NotifyDirectorControl",
                             vec![Value::Bool(false), Value::Object(Some(state.op))],
                         )?;
+                    }
+                }
+                TrackInst::Slomo(slomo) => {
+                    presentation.slomo_scale = Some(slomo.eval_scale(clamped));
+                }
+                TrackInst::Fade(fade) => {
+                    let alpha = fade.eval_alpha(clamped);
+                    if !fade.curve.keys.is_empty() || presentation.fade_alpha.is_none() {
+                        presentation.fade_alpha = Some(alpha);
+                    }
+                }
+                TrackInst::ColorScale(cs) => {
+                    let scale = cs.eval_scale(clamped);
+                    if !cs.curve.keys.is_empty() || presentation.color_scale.is_none() {
+                        presentation.color_scale = Some(scale);
+                    }
+                }
+                TrackInst::AnimControl(anim) => {
+                    if let Some((seq_name, time_sec, play_rate, looping)) = anim.eval_at(clamped) {
+                        let actor_key = actor_key_of(&vm.space, actor, &group_name);
+                        presentation.anim_controls.push(AnimControlCommand {
+                            actor_key,
+                            group_anim_sets: group_anim_sets.clone(),
+                            seq_name: seq_name.to_string(),
+                            time_sec,
+                            play_rate,
+                            looping,
+                        });
+                    }
+                }
+                TrackInst::AkEvent(ak_inst) => {
+                    let fired = ak_inst.eval_step(clamped, length, state.reverse, state.playing, jump);
+                    for (time_sec, event_name) in fired {
+                        presentation.ak_events.push(AkEventCommand { time_sec, event_name });
+                    }
+                }
+                TrackInst::FloatMaterialParam(fmp) => {
+                    if !fmp.param_name.is_empty() && !fmp.curve.keys.is_empty() {
+                        let value = fmp.curve.eval_or(clamped, 0.0);
+                        if value.is_finite() {
+                            let actor_key = actor_key_of(&vm.space, actor, &group_name);
+                            presentation.material_scalars.push(MaterialScalarCommand {
+                                actor_key,
+                                param_name: fmp.param_name.clone(),
+                                value,
+                            });
+                        }
                     }
                 }
                 TrackInst::PresentationNoOp(_) => {}
@@ -2275,5 +2645,495 @@ fn opt_scalar_float(space: &ObjectSpace, o: ObjRef, name: &str, default: f32) ->
         Some((&Value::Float(f), decl)) if matches!(decl.kind, PropKind::Float) && f.is_finite() => Ok(f),
         Some((Value::Float(_), _)) => Err(format!("{name} is not finite")),
         Some((other, _)) => Err(format!("{name} holds {}, expected scalar float", other.kind_name())),
+    }
+}
+
+#[cfg(test)]
+mod l6_7_tests {
+    use super::*;
+    use ow_attr::AttributeSystem;
+    use ow_defs::DefStore;
+    use ow_object::heap::Origin;
+    use ow_object::ids::{ClassId, StructId};
+    use ow_object::layout::PropertyDecl;
+
+    struct Schema {
+        vec_ty: StructId,
+        rot_ty: StructId,
+        fpt_ty: StructId,
+        fcv_ty: StructId,
+        vpt_ty: StructId,
+        vcv_ty: StructId,
+        var_link_ty: StructId,
+        anim_key_ty: StructId,
+        ak_key_ty: StructId,
+        seq_cls: ClassId,
+        actor_cls: ClassId,
+        anim_set_cls: ClassId,
+        ak_asset_cls: ClassId,
+        op_cls: ClassId,
+        data_cls: ClassId,
+        group_cls: ClassId,
+        dir_group_cls: ClassId,
+        ai_group_cls: ClassId,
+        move_cls: ClassId,
+        slomo_cls: ClassId,
+        fade_cls: ClassId,
+        color_scale_cls: ClassId,
+        anim_cls: ClassId,
+        ak_cls: ClassId,
+        fmp_cls: ClassId,
+        var_obj_cls: ClassId,
+        var_list_cls: ClassId,
+        var_named_cls: ClassId,
+    }
+
+    fn define_struct(space: &mut ObjectSpace, path: &str, fields: &[(&str, PropKind)]) -> StructId {
+        let decls = fields.iter().map(|(n, k)| PropertyDecl::new(space.names.intern(n), k.clone())).collect();
+        space.classes.define_struct(path, None, decls).unwrap()
+    }
+
+    fn define_class(
+        space: &mut ObjectSpace,
+        path: &str,
+        parent: Option<ClassId>,
+        fields: &[(&str, PropKind)],
+    ) -> ClassId {
+        let decls = fields.iter().map(|(n, k)| PropertyDecl::new(space.names.intern(n), k.clone())).collect();
+        space.classes.define(path, parent, decls).unwrap()
+    }
+
+    fn make_vm(parity: ParityMode) -> (Vm, Schema) {
+        let mut space = ObjectSpace::new();
+        let mode_enum = space
+            .classes
+            .define_enum(
+                "Core.Object.EInterpCurveMode",
+                [
+                    "CIM_Linear",
+                    "CIM_CurveAuto",
+                    "CIM_Constant",
+                    "CIM_CurveUser",
+                    "CIM_CurveBreak",
+                    "CIM_CurveAutoClamped",
+                ]
+                .into_iter()
+                .map(|s| space.names.intern(s))
+                .collect(),
+            )
+            .unwrap();
+        let move_frame_enum = space
+            .classes
+            .define_enum(
+                "Engine.InterpTrackMove.EInterpTrackMoveFrame",
+                ["IMF_World", "IMF_RelativeToInitial"].into_iter().map(|s| space.names.intern(s)).collect(),
+            )
+            .unwrap();
+        let rot_mode_enum = space
+            .classes
+            .define_enum(
+                "Engine.InterpTrackMove.EInterpTrackMoveRotMode",
+                ["IMR_Keyframed", "IMR_LookAtGroup", "IMR_Ignore"]
+                    .into_iter()
+                    .map(|s| space.names.intern(s))
+                    .collect(),
+            )
+            .unwrap();
+
+        let obj_cls = define_class(&mut space, "Core.Object", None, &[]);
+        let any_obj = PropKind::Object { class: obj_cls };
+
+        let vec_ty = define_struct(&mut space, "Core.Object.Vector", &[
+            ("X", PropKind::Float),
+            ("Y", PropKind::Float),
+            ("Z", PropKind::Float),
+        ]);
+        let rot_ty = define_struct(&mut space, "Core.Object.Rotator", &[
+            ("Pitch", PropKind::Int),
+            ("Yaw", PropKind::Int),
+            ("Roll", PropKind::Int),
+        ]);
+        let fpt_ty = define_struct(&mut space, "Core.Object.InterpCurvePointFloat", &[
+            ("InVal", PropKind::Float),
+            ("OutVal", PropKind::Float),
+            ("ArriveTangent", PropKind::Float),
+            ("LeaveTangent", PropKind::Float),
+            ("InterpMode", PropKind::Byte { enum_: Some(mode_enum) }),
+        ]);
+        let fcv_ty = define_struct(&mut space, "Core.Object.InterpCurveFloat", &[
+            ("Points", PropKind::Array(Box::new(PropKind::Struct(fpt_ty)))),
+        ]);
+        let vpt_ty = define_struct(&mut space, "Core.Object.InterpCurvePointVector", &[
+            ("InVal", PropKind::Float),
+            ("OutVal", PropKind::Struct(vec_ty)),
+            ("ArriveTangent", PropKind::Struct(vec_ty)),
+            ("LeaveTangent", PropKind::Struct(vec_ty)),
+            ("InterpMode", PropKind::Byte { enum_: Some(mode_enum) }),
+        ]);
+        let vcv_ty = define_struct(&mut space, "Core.Object.InterpCurveVector", &[
+            ("Points", PropKind::Array(Box::new(PropKind::Struct(vpt_ty)))),
+        ]);
+        let var_link_ty = define_struct(&mut space, "Engine.SequenceOp.SeqVarLink", &[
+            ("LinkDesc", PropKind::Str),
+            ("LinkedVariables", PropKind::Array(Box::new(any_obj.clone()))),
+        ]);
+        let anim_key_ty = define_struct(&mut space, "Engine.InterpTrackAnimControl.AnimControlTrackKey", &[
+            ("StartTime", PropKind::Float),
+            ("AnimSeqName", PropKind::Name),
+            ("AnimStartOffset", PropKind::Float),
+            ("AnimPlayRate", PropKind::Float),
+            ("bLooping", PropKind::Bool),
+        ]);
+        let ak_key_ty = define_struct(&mut space, "Engine.InterpTrackAkEvent.AkEventTrackKey", &[
+            ("Time", PropKind::Float),
+            ("Event", any_obj.clone()),
+        ]);
+
+        let seq_cls = define_class(&mut space, "Engine.Sequence", Some(obj_cls), &[
+            ("SequenceObjects", PropKind::Array(Box::new(any_obj.clone()))),
+        ]);
+        let actor_cls = define_class(&mut space, "Engine.Actor", Some(obj_cls), &[
+            ("Location", PropKind::Struct(vec_ty)),
+            ("Rotation", PropKind::Struct(rot_ty)),
+        ]);
+        let anim_set_cls = define_class(&mut space, "Engine.AnimSet", Some(obj_cls), &[]);
+        let ak_asset_cls = define_class(&mut space, "Engine.AkEvent", Some(obj_cls), &[
+            ("WwiseName", PropKind::Str),
+        ]);
+        let op_cls = define_class(&mut space, "Engine.SeqAct_Interp", Some(obj_cls), &[
+            ("Position", PropKind::Float),
+            ("PlayRate", PropKind::Float),
+            ("bIsPlaying", PropKind::Bool),
+            ("bPaused", PropKind::Bool),
+            ("bReversePlayback", PropKind::Bool),
+            ("bLooping", PropKind::Bool),
+            ("VariableLinks", PropKind::Array(Box::new(PropKind::Struct(var_link_ty)))),
+        ]);
+        let data_cls = define_class(&mut space, "Engine.InterpData", Some(obj_cls), &[
+            ("InterpLength", PropKind::Float),
+            ("InterpGroups", PropKind::Array(Box::new(any_obj.clone()))),
+        ]);
+        let group_cls = define_class(&mut space, "Engine.InterpGroup", Some(obj_cls), &[
+            ("GroupName", PropKind::Name),
+            ("InterpTracks", PropKind::Array(Box::new(any_obj.clone()))),
+            ("GroupAnimSets", PropKind::Array(Box::new(any_obj.clone()))),
+        ]);
+        let dir_group_cls = define_class(&mut space, "Engine.InterpGroupDirector", Some(group_cls), &[
+            ("AttachedGroupName", PropKind::Name),
+        ]);
+        let ai_group_cls = define_class(&mut space, "Engine.InterpGroupAI", Some(group_cls), &[
+            ("StageMarkGroup", PropKind::Name),
+        ]);
+        let move_cls = define_class(&mut space, "Engine.InterpTrackMove", Some(obj_cls), &[
+            ("PosTrack", PropKind::Struct(vcv_ty)),
+            ("EulerTrack", PropKind::Struct(vcv_ty)),
+            ("MoveFrame", PropKind::Byte { enum_: Some(move_frame_enum) }),
+            ("RotMode", PropKind::Byte { enum_: Some(rot_mode_enum) }),
+        ]);
+        let slomo_cls = define_class(&mut space, "Engine.InterpTrackSlomo", Some(obj_cls), &[
+            ("FloatTrack", PropKind::Struct(fcv_ty)),
+        ]);
+        let fade_cls = define_class(&mut space, "Engine.InterpTrackFade", Some(obj_cls), &[
+            ("FloatTrack", PropKind::Struct(fcv_ty)),
+            ("bPersistFade", PropKind::Bool),
+        ]);
+        let color_scale_cls = define_class(&mut space, "Engine.InterpTrackColorScale", Some(obj_cls), &[
+            ("VectorTrack", PropKind::Struct(vcv_ty)),
+        ]);
+        let anim_cls = define_class(&mut space, "Engine.InterpTrackAnimControl", Some(obj_cls), &[
+            ("AnimSeqs", PropKind::Array(Box::new(PropKind::Struct(anim_key_ty)))),
+            ("bEnableRootMotion", PropKind::Bool),
+        ]);
+        let ak_cls = define_class(&mut space, "Engine.InterpTrackAkEvent", Some(obj_cls), &[
+            ("AkEvents", PropKind::Array(Box::new(PropKind::Struct(ak_key_ty)))),
+        ]);
+        let fmp_cls = define_class(&mut space, "Engine.InterpTrackFloatMaterialParam", Some(obj_cls), &[
+            ("ParamName", PropKind::Name),
+            ("FloatTrack", PropKind::Struct(fcv_ty)),
+        ]);
+        let var_obj_cls = define_class(&mut space, "Engine.SeqVar_Object", Some(obj_cls), &[
+            ("VarName", PropKind::Name),
+            ("ObjValue", any_obj.clone()),
+        ]);
+        let var_list_cls = define_class(&mut space, "Engine.SeqVar_ObjectList", Some(var_obj_cls), &[
+            ("ObjList", PropKind::Array(Box::new(any_obj))),
+        ]);
+        let var_named_cls = define_class(&mut space, "Engine.SeqVar_Named", Some(obj_cls), &[
+            ("FindVarName", PropKind::Name),
+        ]);
+
+        let sys = Rc::new(AttributeSystem::standard().unwrap());
+        let vm = Vm::new(space, DefStore::new_empty(), sys, parity);
+        let schema = Schema {
+            vec_ty,
+            rot_ty,
+            fpt_ty,
+            fcv_ty,
+            vpt_ty,
+            vcv_ty,
+            var_link_ty,
+            anim_key_ty,
+            ak_key_ty,
+            seq_cls,
+            actor_cls,
+            anim_set_cls,
+            ak_asset_cls,
+            op_cls,
+            data_cls,
+            group_cls,
+            dir_group_cls,
+            ai_group_cls,
+            move_cls,
+            slomo_cls,
+            fade_cls,
+            color_scale_cls,
+            anim_cls,
+            ak_cls,
+            fmp_cls,
+            var_obj_cls,
+            var_list_cls,
+            var_named_cls,
+        };
+        (vm, schema)
+    }
+
+    fn set_prop(vm: &mut Vm, o: ObjRef, name: &str, v: Value) {
+        let cls = vm.space.heap.get(o).unwrap().class;
+        let p = vm.space.prop(cls, name).unwrap();
+        vm.space.write(o, PropAddr::scalar(p), v).unwrap();
+    }
+
+    fn mk_vec(s: &Schema, xyz: [f32; 3]) -> Value {
+        Value::structure(s.vec_ty, vec![Value::Float(xyz[0]), Value::Float(xyz[1]), Value::Float(xyz[2])])
+    }
+
+    fn mk_rot(s: &Schema, r: Rotator) -> Value {
+        Value::structure(s.rot_ty, vec![Value::Int(r.pitch), Value::Int(r.yaw), Value::Int(r.roll)])
+    }
+
+    fn mk_fcurve(s: &Schema, keys: &[(f32, f32, u8)]) -> Value {
+        let pts = keys
+            .iter()
+            .map(|&(t, v, mode)| {
+                Value::structure(s.fpt_ty, vec![
+                    Value::Float(t),
+                    Value::Float(v),
+                    Value::Float(0.0),
+                    Value::Float(0.0),
+                    Value::Byte(mode),
+                ])
+            })
+            .collect();
+        Value::structure(s.fcv_ty, vec![Value::array(pts)])
+    }
+
+    fn mk_vcurve(s: &Schema, keys: &[(f32, [f32; 3], u8)]) -> Value {
+        let pts = keys
+            .iter()
+            .map(|&(t, v, mode)| {
+                Value::structure(s.vpt_ty, vec![
+                    Value::Float(t),
+                    mk_vec(s, v),
+                    mk_vec(s, [0.0; 3]),
+                    mk_vec(s, [0.0; 3]),
+                    Value::Byte(mode),
+                ])
+            })
+            .collect();
+        Value::structure(s.vcv_ty, vec![Value::array(pts)])
+    }
+
+    fn mk_link(s: &Schema, desc: &str, vars: Vec<ObjRef>) -> Value {
+        Value::structure(s.var_link_ty, vec![
+            Value::Str(desc.into()),
+            Value::array(vars.into_iter().map(|r| Value::Object(Some(r))).collect()),
+        ])
+    }
+
+    #[test]
+    fn slomo_fade_color_scale_object_list_ai_group_and_presentation_commands() {
+        let (mut vm, s) = make_vm(ParityMode::Off);
+        let seq = vm.space.alloc(s.seq_cls, "Main_Sequence", None, Origin::Runtime).unwrap();
+
+        // Three actors bound through a single SeqVar_ObjectList (`ObjList[]`).
+        let mut list_actors = Vec::new();
+        for name in ["SynthHair", "SynthNecklace", "SynthDust"] {
+            let a = vm.space.alloc(s.actor_cls, name, None, Origin::Runtime).unwrap();
+            set_prop(&mut vm, a, "Location", mk_vec(&s, [0.0; 3]));
+            set_prop(&mut vm, a, "Rotation", mk_rot(&s, Rotator::new(0, 0, 0)));
+            list_actors.push(a);
+        }
+        // Actor resolved via SeqVar_Named -> SeqVar_Object inside SequenceObjects.
+        let named_target = vm.space.alloc(s.actor_cls, "SynthCardBg", None, Origin::Runtime).unwrap();
+        set_prop(&mut vm, named_target, "Location", mk_vec(&s, [0.0; 3]));
+        set_prop(&mut vm, named_target, "Rotation", mk_rot(&s, Rotator::new(0, 0, 0)));
+        let named_src = vm.space.alloc(s.var_obj_cls, "SeqVar_Object_Bg", Some(seq), Origin::Runtime).unwrap();
+        let bg_var_name = vm.space.names.intern("KV_SynthBg");
+        set_prop(&mut vm, named_src, "VarName", Value::Name(bg_var_name));
+        set_prop(&mut vm, named_src, "ObjValue", Value::Object(Some(named_target)));
+        set_prop(&mut vm, seq, "SequenceObjects", Value::array(vec![Value::Object(Some(named_src))]));
+
+        // Stage-mark actor for InterpGroupAI fallback lookup.
+        let stage_actor = vm.space.alloc(s.actor_cls, "SynthBossRig", None, Origin::Runtime).unwrap();
+        set_prop(&mut vm, stage_actor, "Location", mk_vec(&s, [0.0; 3]));
+        set_prop(&mut vm, stage_actor, "Rotation", mk_rot(&s, Rotator::new(0, 0, 0)));
+
+        // Director tracks: Slomo (1.0 -> 0.10 constant at t=1.0), Fade (1.0 -> 0.0 linear over 0..2),
+        // ColorScale ([1,1,1] -> [3,3,3] flash at t=1.0).
+        let slomo_t = vm.space.alloc(s.slomo_cls, "Slomo_0", None, Origin::Runtime).unwrap();
+        set_prop(&mut vm, slomo_t, "FloatTrack", mk_fcurve(&s, &[(0.0, 1.0, 2), (1.0, 0.10, 2)]));
+        let fade_t = vm.space.alloc(s.fade_cls, "Fade_0", None, Origin::Runtime).unwrap();
+        set_prop(&mut vm, fade_t, "FloatTrack", mk_fcurve(&s, &[(0.0, 1.0, 0), (2.0, 0.0, 0)]));
+        let cs_t = vm.space.alloc(s.color_scale_cls, "ColorScale_0", None, Origin::Runtime).unwrap();
+        set_prop(&mut vm, cs_t, "VectorTrack", mk_vcurve(&s, &[(0.0, [1.0, 1.0, 1.0], 2), (1.0, [3.0, 3.0, 3.0], 2)]));
+        let dir_grp = vm.space.alloc(s.dir_group_cls, "DirGroup", None, Origin::Runtime).unwrap();
+        let dir_name = vm.space.names.intern("DirGroup");
+        set_prop(&mut vm, dir_grp, "GroupName", Value::Name(dir_name));
+        set_prop(
+            &mut vm,
+            dir_grp,
+            "InterpTracks",
+            Value::array(vec![Value::Object(Some(slomo_t)), Value::Object(Some(fade_t)), Value::Object(Some(cs_t))]),
+        );
+
+        // Multi-actor MoveTrack (moves all 3 actors from X=0 -> X=200 over 0..2s).
+        let move_t = vm.space.alloc(s.move_cls, "Move_Multi", None, Origin::Runtime).unwrap();
+        set_prop(&mut vm, move_t, "PosTrack", mk_vcurve(&s, &[(0.0, [0.0; 3], 0), (2.0, [200.0, 0.0, 0.0], 0)]));
+        set_prop(&mut vm, move_t, "EulerTrack", mk_vcurve(&s, &[(0.0, [0.0; 3], 0)]));
+        set_prop(&mut vm, move_t, "MoveFrame", Value::Byte(0));
+        set_prop(&mut vm, move_t, "RotMode", Value::Byte(0));
+        let multi_grp = vm.space.alloc(s.group_cls, "MultiGroup", None, Origin::Runtime).unwrap();
+        let multi_name = vm.space.names.intern("MultiGroup");
+        set_prop(&mut vm, multi_grp, "GroupName", Value::Name(multi_name));
+        set_prop(&mut vm, multi_grp, "InterpTracks", Value::array(vec![Value::Object(Some(move_t))]));
+
+        // AI Group using StageMarkGroup + GroupAnimSets + AnimControl + AkEvent.
+        let anim_set = vm.space.alloc(s.anim_set_cls, "AnimSet_Boss", None, Origin::Runtime).unwrap();
+        let anim_t = vm.space.alloc(s.anim_cls, "Anim_Boss", None, Origin::Runtime).unwrap();
+        let seq_nm = vm.space.names.intern("Boss_Intro_Pose");
+        let akey = Value::structure(s.anim_key_ty, vec![
+            Value::Float(0.0),
+            Value::Name(seq_nm),
+            Value::Float(0.0),
+            Value::Float(1.0),
+            Value::Bool(true),
+        ]);
+        set_prop(&mut vm, anim_t, "AnimSeqs", Value::array(vec![akey]));
+        let ak_asset = vm.space.alloc(s.ak_asset_cls, "Ak_Boss_Sting", None, Origin::Runtime).unwrap();
+        set_prop(&mut vm, ak_asset, "WwiseName", Value::Str("Play_Synth_Sting".into()));
+        let ak_t = vm.space.alloc(s.ak_cls, "Ak_Boss", None, Origin::Runtime).unwrap();
+        let ak_key = Value::structure(s.ak_key_ty, vec![Value::Float(0.5), Value::Object(Some(ak_asset))]);
+        set_prop(&mut vm, ak_t, "AkEvents", Value::array(vec![ak_key]));
+        let ai_grp = vm.space.alloc(s.ai_group_cls, "AiGroup", None, Origin::Runtime).unwrap();
+        let ai_name = vm.space.names.intern("AiGroup");
+        let mark_name = vm.space.names.intern("StageMark");
+        set_prop(&mut vm, ai_grp, "GroupName", Value::Name(ai_name));
+        set_prop(&mut vm, ai_grp, "StageMarkGroup", Value::Name(mark_name));
+        set_prop(&mut vm, ai_grp, "GroupAnimSets", Value::array(vec![Value::Object(Some(anim_set))]));
+        set_prop(&mut vm, ai_grp, "InterpTracks", Value::array(vec![Value::Object(Some(anim_t)), Value::Object(Some(ak_t))]));
+
+        // Named-variable group driving FloatMaterialParam `p_fade`.
+        let fmp_t = vm.space.alloc(s.fmp_cls, "Fmp_Bg", None, Origin::Runtime).unwrap();
+        let p_fade = vm.space.names.intern("p_fade");
+        set_prop(&mut vm, fmp_t, "ParamName", Value::Name(p_fade));
+        set_prop(&mut vm, fmp_t, "FloatTrack", mk_fcurve(&s, &[(0.0, 0.0, 0), (2.0, 1.0, 0)]));
+        let bg_grp = vm.space.alloc(s.group_cls, "BgGroup", None, Origin::Runtime).unwrap();
+        let bg_name = vm.space.names.intern("BgGroup");
+        set_prop(&mut vm, bg_grp, "GroupName", Value::Name(bg_name));
+        set_prop(&mut vm, bg_grp, "InterpTracks", Value::array(vec![Value::Object(Some(fmp_t))]));
+
+        let data = vm.space.alloc(s.data_cls, "InterpData_Synth", None, Origin::Runtime).unwrap();
+        set_prop(&mut vm, data, "InterpLength", Value::Float(2.0));
+        set_prop(
+            &mut vm,
+            data,
+            "InterpGroups",
+            Value::array(vec![
+                Value::Object(Some(dir_grp)),
+                Value::Object(Some(multi_grp)),
+                Value::Object(Some(ai_grp)),
+                Value::Object(Some(bg_grp)),
+            ]),
+        );
+
+        let obj_list_var = vm.space.alloc(s.var_list_cls, "Var_Multi", None, Origin::Runtime).unwrap();
+        set_prop(
+            &mut vm,
+            obj_list_var,
+            "ObjList",
+            Value::array(list_actors.iter().map(|&a| Value::Object(Some(a))).collect()),
+        );
+        let stage_var = vm.space.alloc(s.var_obj_cls, "Var_Stage", None, Origin::Runtime).unwrap();
+        set_prop(&mut vm, stage_var, "ObjValue", Value::Object(Some(stage_actor)));
+        let named_var = vm.space.alloc(s.var_named_cls, "Var_BgNamed", None, Origin::Runtime).unwrap();
+        set_prop(&mut vm, named_var, "FindVarName", Value::Name(bg_var_name));
+        let unresolved_named = vm.space.alloc(s.var_named_cls, "Var_Unresolved", None, Origin::Runtime).unwrap();
+        let missing_name = vm.space.names.intern("KV_Missing");
+        set_prop(&mut vm, unresolved_named, "FindVarName", Value::Name(missing_name));
+
+        let op = vm.space.alloc(s.op_cls, "SeqAct_Interp_Synth", Some(seq), Origin::Runtime).unwrap();
+        set_prop(&mut vm, op, "PlayRate", Value::Float(1.0));
+        set_prop(
+            &mut vm,
+            op,
+            "VariableLinks",
+            Value::array(vec![
+                mk_link(&s, "Data", vec![data]),
+                mk_link(&s, "MultiGroup", vec![obj_list_var]),
+                mk_link(&s, "StageMark", vec![stage_var]),
+                mk_link(&s, "BgGroup", vec![named_var]),
+                mk_link(&s, "MissingGroup", vec![unresolved_named]),
+            ]),
+        );
+
+        let mut rt = MatineeRuntime::default();
+        rt.register_op(op, Start::AtLoad(vec!["Engine.SeqEvent_LevelLoaded".into()]), 0);
+        rt.activate(&mut vm, op, Input::Play).unwrap();
+
+        // Tick 1: dt = 1.0 at slomo=1.0 -> Position reaches 1.0!
+        rt.tick(&mut vm, 1.0).unwrap();
+        assert!((rt.op_state(op).unwrap().position - 1.0).abs() < 1e-5);
+        let f1 = rt.last_presentation_frame().clone();
+        assert!((f1.slomo_scale.unwrap() - 0.10).abs() < 1e-5);
+        assert!((f1.fade_alpha.unwrap() - 0.5).abs() < 1e-5);
+        assert_eq!(f1.color_scale, Some([3.0, 3.0, 3.0]));
+        assert_eq!(f1.ak_events, vec![AkEventCommand { time_sec: 0.5, event_name: "Play_Synth_Sting".into() }]);
+        assert_eq!(f1.anim_controls.len(), 1);
+        assert_eq!(f1.anim_controls[0].actor_key, "SynthBossRig");
+        assert_eq!(f1.anim_controls[0].group_anim_sets, vec!["AnimSet_Boss".to_string()]);
+        assert_eq!(f1.anim_controls[0].seq_name, "Boss_Intro_Pose");
+        assert!((f1.anim_controls[0].time_sec - 1.0).abs() < 1e-5);
+        assert_eq!(f1.material_scalars.len(), 1);
+        assert_eq!(f1.material_scalars[0].actor_key, "SynthCardBg");
+        assert_eq!(f1.material_scalars[0].param_name, "p_fade");
+        assert!((f1.material_scalars[0].value - 0.5).abs() < 1e-5);
+        // All 3 actors from SeqVar_ObjectList moved to X = 100.0.
+        for &a in &list_actors {
+            let (loc, _) = transform(&vm.space, a).unwrap();
+            assert!((loc[0] - 100.0).abs() < 1e-4, "expected X=100, got {loc:?}");
+        }
+
+        // Tick 2: dt = 0.5 during 0.10x slomo -> Position advances 10x slower (+0.05 -> 1.05), AkEvent does NOT re-fire!
+        rt.tick(&mut vm, 0.5).unwrap();
+        assert!((rt.op_state(op).unwrap().position - 1.05).abs() < 1e-5);
+        let f2 = rt.last_presentation_frame();
+        assert!(f2.ak_events.is_empty(), "AkEvent must be edge-triggered once, got {:?}", f2.ak_events);
+        assert_eq!(f2.color_scale, Some([3.0, 3.0, 3.0]));
+        for &a in &list_actors {
+            let (loc, _) = transform(&vm.space, a).unwrap();
+            assert!((loc[0] - 105.0).abs() < 1e-4, "expected X=105, got {loc:?}");
+        }
+    }
+
+    #[test]
+    fn parity_mode_reference_still_refuses_matinee_activate_and_tick() {
+        let (mut vm, s) = make_vm(ParityMode::Reference);
+        let op = vm.space.alloc(s.op_cls, "SeqAct_Interp_Ref", None, Origin::Runtime).unwrap();
+        let mut rt = MatineeRuntime::default();
+        rt.register_op(op, Start::StartupUnknown { touch: false }, 0);
+        let err_act = rt.activate(&mut vm, op, Input::Play).unwrap_err();
+        assert!(matches!(err_act, VmError::NotYet(_)), "{err_act:?}");
+        let err_tick = rt.tick(&mut vm, 0.016).unwrap_err();
+        assert!(matches!(err_tick, VmError::NotYet(_)), "{err_tick:?}");
     }
 }

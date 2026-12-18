@@ -1393,5 +1393,641 @@ pub fn read_director(space: &ObjectSpace, track: ObjRef) -> Result<DirectorTrack
     Ok(DirectorTrack { cuts, simulate_camera_cuts_on_clients })
 }
 
+// ------------------------------------------------------------------------------------------------------ Director & Presentation tracks (L6-7)
+
+/// Minimum/maximum clamp bounds for `InterpTrackSlomo` time-dilation scale (UNVERIFIED in game).
+pub const SLOMO_MIN_SCALE: f32 = 0.01;
+pub const SLOMO_MAX_SCALE: f32 = 10.0;
+
+/// Decoded `Engine.InterpTrackSlomo` (inherits `InterpTrackFloatBase.FloatTrack`; UNVERIFIED in game).
+#[derive(Debug, Clone, PartialEq)]
+pub struct SlomoTrack {
+    pub curve: FloatCurve,
+}
+
+impl SlomoTrack {
+    /// Evaluates the time-dilation scale at `t`, defaulting to `1.0` when empty and clamped to
+    /// `[SLOMO_MIN_SCALE, SLOMO_MAX_SCALE]` (UNVERIFIED in game).
+    pub fn eval_scale(&self, t: f32) -> f32 {
+        let raw = self.curve.eval_or(t, 1.0);
+        if raw.is_finite() { raw.clamp(SLOMO_MIN_SCALE, SLOMO_MAX_SCALE) } else { 1.0 }
+    }
+}
+
+/// Reads an `Engine.InterpTrackSlomo` (`FloatTrack`; UNVERIFIED in game).
+pub fn read_slomo(space: &ObjectSpace, track: ObjRef) -> Result<SlomoTrack, NotYet> {
+    let data = |e: String| NotYet::not_read(format!("an InterpTrackSlomo the reader refuses: {e}"), TICK1_RECORD);
+    let curve = float_curve(space, track, "FloatTrack").map_err(data)?;
+    Ok(SlomoTrack { curve })
+}
+
+/// Decoded `Engine.InterpTrackFade` (inherits `InterpTrackFloatBase.FloatTrack`; UNVERIFIED in game).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FadeTrack {
+    pub curve: FloatCurve,
+    pub persist_fade: bool,
+}
+
+impl FadeTrack {
+    /// Evaluates fade alpha at `t`, defaulting to `0.0` when empty and clamped to `[0.0, 1.0]` (UNVERIFIED in game).
+    pub fn eval_alpha(&self, t: f32) -> f32 {
+        let raw = self.curve.eval_or(t, 0.0);
+        if raw.is_finite() { raw.clamp(0.0, 1.0) } else { 0.0 }
+    }
+}
+
+/// Reads an `Engine.InterpTrackFade` (`FloatTrack`, optional `bPersistFade`; UNVERIFIED in game).
+pub fn read_fade(space: &ObjectSpace, track: ObjRef) -> Result<FadeTrack, NotYet> {
+    let data = |e: String| NotYet::not_read(format!("an InterpTrackFade the reader refuses: {e}"), TICK1_RECORD);
+    let curve = float_curve(space, track, "FloatTrack").map_err(data)?;
+    let persist_fade = optional_bool(space, track, "bPersistFade", false).map_err(data)?;
+    Ok(FadeTrack { curve, persist_fade })
+}
+
+/// Decoded `Engine.InterpTrackColorScale` (inherits `InterpTrackVectorBase.VectorTrack`; UNVERIFIED in game).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ColorScaleTrack {
+    pub curve: Curve,
+}
+
+impl ColorScaleTrack {
+    /// Evaluates the RGB color scale at `t` (unclamped so HDR flashes above 1.0 pass through), defaulting to
+    /// `[1.0, 1.0, 1.0]` when empty or non-finite (UNVERIFIED in game).
+    pub fn eval_scale(&self, t: f32) -> [f32; 3] {
+        let raw = self.curve.eval_or(t, [1.0, 1.0, 1.0]);
+        if raw.iter().all(|v| v.is_finite()) { raw } else { [1.0, 1.0, 1.0] }
+    }
+}
+
+/// Reads an `Engine.InterpTrackColorScale` (`VectorTrack`; UNVERIFIED in game).
+pub fn read_color_scale(space: &ObjectSpace, track: ObjRef) -> Result<ColorScaleTrack, NotYet> {
+    let data = |e: String| NotYet::not_read(format!("an InterpTrackColorScale the reader refuses: {e}"), TICK1_RECORD);
+    let curve = match scalar_prop_opt(space, track, "VectorTrack").map_err(data)? {
+        None => Curve::default(),
+        Some(_) => curve(space, track, "VectorTrack").map_err(data)?,
+    };
+    Ok(ColorScaleTrack { curve })
+}
+
+/// One key of `Engine.InterpTrackAnimControl.AnimSeqs` (UNVERIFIED in game).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnimControlKey {
+    pub start_time: f32,
+    pub seq_name: String,
+    pub start_offset: f32,
+    pub end_offset: f32,
+    pub play_rate: f32,
+    pub looping: bool,
+    pub reverse: bool,
+}
+
+/// Decoded `Engine.InterpTrackAnimControl` (UNVERIFIED in game).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AnimControlTrack {
+    pub keys: Vec<AnimControlKey>,
+    pub slot_name: String,
+    pub enable_root_motion: bool,
+}
+
+impl AnimControlTrack {
+    /// Evaluates the active animation key at `t`, returning `(seq_name, time_sec, play_rate, looping)` for the latest
+    /// key with `start_time <= t` (UNVERIFIED in game).
+    pub fn eval_at(&self, t: f32) -> Option<(&str, f32, f32, bool)> {
+        if !t.is_finite() {
+            return None;
+        }
+        let mut chosen: Option<&AnimControlKey> = None;
+        for key in &self.keys {
+            if key.start_time <= t {
+                chosen = Some(key);
+            }
+        }
+        let k = chosen?;
+        if k.seq_name.is_empty() || k.seq_name == "None" {
+            return None;
+        }
+        let play_rate = if k.play_rate.is_finite() && k.play_rate > 0.0 { k.play_rate } else { 1.0 };
+        let elapsed = (t - k.start_time).max(0.0);
+        let time_sec = k.start_offset + elapsed * play_rate;
+        if !time_sec.is_finite() {
+            return None;
+        }
+        Some((k.seq_name.as_str(), time_sec, play_rate, k.looping))
+    }
+}
+
+fn opt_struct_float(space: &ObjectSpace, v: &Value, field: &str, default: f32) -> Result<f32, String> {
+    match struct_field_decl(space, v, field) {
+        None => Ok(default),
+        Some((Value::Float(f), d)) if d.array_dim == 1 && matches!(d.kind, PropKind::Float) && f.is_finite() => Ok(*f),
+        Some((Value::Float(_), _)) => Err(format!("{field} is not finite")),
+        Some(_) => Err(format!("{field} is not a scalar float")),
+    }
+}
+
+fn opt_struct_bool(space: &ObjectSpace, v: &Value, field: &str, default: bool) -> Result<bool, String> {
+    match struct_field_decl(space, v, field) {
+        None => Ok(default),
+        Some((Value::Bool(b), d)) if d.array_dim == 1 && matches!(d.kind, PropKind::Bool) => Ok(*b),
+        Some(_) => Err(format!("{field} is not a scalar bool")),
+    }
+}
+
+/// Reads an `Engine.InterpTrackAnimControl` (`AnimSeqs`, optional `SlotName`, `bEnableRootMotion`; UNVERIFIED in game).
+pub fn read_anim_control(space: &ObjectSpace, track: ObjRef) -> Result<AnimControlTrack, NotYet> {
+    let data = |e: String| NotYet::not_read(format!("an InterpTrackAnimControl the reader refuses: {e}"), TICK1_RECORD);
+    let enable_root_motion = optional_bool(space, track, "bEnableRootMotion", false).map_err(data)?;
+    let slot_name = match scalar_prop_opt(space, track, "SlotName").map_err(data)? {
+        None => String::new(),
+        Some((Value::Name(n), decl)) if matches!(decl.kind, PropKind::Name) => {
+            let text = space.names.text(*n);
+            if text == "None" { String::new() } else { text.into_owned() }
+        }
+        Some((Value::Str(s), decl)) if matches!(decl.kind, PropKind::Str) => s.to_string(),
+        Some((other, _)) => return Err(data(format!("SlotName holds {}, expected name or str", other.kind_name()))),
+    };
+    let mut keys = Vec::new();
+    match scalar_prop_opt(space, track, "AnimSeqs").map_err(data)? {
+        None => {}
+        Some((Value::Array(items), decl)) if matches!(decl.kind, PropKind::Array(_)) => {
+            for item in items.iter() {
+                let start_time = match struct_field_decl(space, item, "StartTime") {
+                    Some((Value::Float(f), d))
+                        if d.array_dim == 1 && matches!(d.kind, PropKind::Float) && f.is_finite() =>
+                    {
+                        *f
+                    }
+                    Some((Value::Float(_), _)) => return Err(data("AnimSeqs: StartTime is not finite".into())),
+                    _ => return Err(data("AnimSeqs: StartTime is not a scalar float".into())),
+                };
+                let seq_name = match struct_field_decl(space, item, "AnimSeqName") {
+                    Some((Value::Name(n), d)) if d.array_dim == 1 && matches!(d.kind, PropKind::Name) => {
+                        let text = space.names.text(*n);
+                        if text == "None" { String::new() } else { text.into_owned() }
+                    }
+                    Some((Value::Str(s), d)) if d.array_dim == 1 && matches!(d.kind, PropKind::Str) => s.to_string(),
+                    _ => return Err(data("AnimSeqs: AnimSeqName is not a scalar name or str".into())),
+                };
+                let start_offset = opt_struct_float(space, item, "AnimStartOffset", 0.0).map_err(data)?;
+                let end_offset = opt_struct_float(space, item, "AnimEndOffset", 0.0).map_err(data)?;
+                let play_rate = opt_struct_float(space, item, "AnimPlayRate", 1.0).map_err(data)?;
+                let looping = opt_struct_bool(space, item, "bLooping", false).map_err(data)?;
+                let reverse = opt_struct_bool(space, item, "bReverse", false).map_err(data)?;
+                keys.push(AnimControlKey {
+                    start_time,
+                    seq_name,
+                    start_offset,
+                    end_offset,
+                    play_rate,
+                    looping,
+                    reverse,
+                });
+            }
+        }
+        Some((other, _)) => return Err(data(format!("AnimSeqs holds {}, expected array", other.kind_name()))),
+    }
+    Ok(AnimControlTrack { keys, slot_name, enable_root_motion })
+}
+
+/// One key of `Engine.InterpTrackAkEvent.AkEvents` (UNVERIFIED in game).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AkEventKey {
+    pub time: f32,
+    pub event_name: String,
+}
+
+/// Decoded `Engine.InterpTrackAkEvent` (UNVERIFIED in game).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AkEventTrack {
+    pub keys: Vec<AkEventKey>,
+}
+
+/// Runtime instance of an [`AkEventTrack`], edge-triggering on half-open intervals like [`EventTrackInst`]
+/// (`NATIVE_HOST_TICK1_PHYSICS_AND_MATINEE.md` §5.5, UNVERIFIED in game).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AkEventTrackInst {
+    pub track: AkEventTrack,
+    pub last_update_position: f32,
+}
+
+impl AkEventTrackInst {
+    pub fn new(track: AkEventTrack, start_position: f32) -> AkEventTrackInst {
+        AkEventTrackInst { track, last_update_position: start_position }
+    }
+
+    /// Evaluates fired `(time_sec, event_name)` triggers on a step to `new_pos` using the same half-open interval
+    /// semantics as [`EventTrackInst::eval_step`] (skipping firing when `jump` is true per §5.5) and updates
+    /// `last_update_position`.
+    pub fn eval_step(
+        &mut self,
+        new_pos: f32,
+        length: f32,
+        reverse: bool,
+        playing: bool,
+        jump: bool,
+    ) -> Vec<(f32, String)> {
+        let last = self.last_update_position;
+        if jump {
+            self.last_update_position = new_pos;
+            return Vec::new();
+        }
+        let backwards = reverse || (!playing && new_pos < last);
+        let mut fired = Vec::new();
+        if !backwards {
+            let end = if new_pos >= length { new_pos + 0.0001 } else { new_pos };
+            for key in &self.track.keys {
+                if !key.event_name.is_empty() && last <= key.time && key.time < end {
+                    fired.push((key.time, key.event_name.clone()));
+                }
+            }
+        } else {
+            let start = if new_pos <= 0.0 { -0.0001 } else { new_pos };
+            for key in &self.track.keys {
+                if !key.event_name.is_empty() && start < key.time && key.time <= last {
+                    fired.push((key.time, key.event_name.clone()));
+                }
+            }
+        }
+        self.last_update_position = new_pos;
+        fired
+    }
+}
+
+fn ak_event_name(space: &ObjectSpace, val: &Value) -> Result<String, String> {
+    match val {
+        Value::Object(None) => Ok(String::new()),
+        Value::Object(Some(ev)) => {
+            if let Ok(Some((Value::Name(n), decl))) = scalar_prop_opt(space, *ev, "WwiseName")
+                && matches!(decl.kind, PropKind::Name)
+            {
+                let text = space.names.text(*n);
+                if text != "None" && !text.is_empty() {
+                    return Ok(text.into_owned());
+                }
+            } else if let Ok(Some((Value::Str(s), decl))) = scalar_prop_opt(space, *ev, "WwiseName")
+                && matches!(decl.kind, PropKind::Str)
+                && !s.is_empty()
+            {
+                return Ok(s.to_string());
+            }
+            let obj = space.heap.get(*ev).map_err(|e| format!("AkEvents.Event: {e}"))?;
+            Ok(space.names.text(obj.name).into_owned())
+        }
+        Value::Name(n) => {
+            let text = space.names.text(*n);
+            Ok(if text == "None" { String::new() } else { text.into_owned() })
+        }
+        Value::Str(s) => Ok(s.to_string()),
+        other => Err(format!("AkEvents: Event holds {}, expected object/name/str", other.kind_name())),
+    }
+}
+
+/// Reads an `Engine.InterpTrackAkEvent` (`AkEvents`; UNVERIFIED in game).
+pub fn read_ak_event(space: &ObjectSpace, track: ObjRef) -> Result<AkEventTrack, NotYet> {
+    let data = |e: String| NotYet::not_read(format!("an InterpTrackAkEvent the reader refuses: {e}"), TICK1_RECORD);
+    let mut keys = Vec::new();
+    match scalar_prop_opt(space, track, "AkEvents").map_err(data)? {
+        None => {}
+        Some((Value::Array(items), decl)) if matches!(decl.kind, PropKind::Array(_)) => {
+            for item in items.iter() {
+                let time = match struct_field_decl(space, item, "Time") {
+                    Some((Value::Float(f), d))
+                        if d.array_dim == 1 && matches!(d.kind, PropKind::Float) && f.is_finite() =>
+                    {
+                        *f
+                    }
+                    Some((Value::Float(_), _)) => return Err(data("AkEvents: Time is not finite".into())),
+                    _ => return Err(data("AkEvents: Time is not a scalar float".into())),
+                };
+                let event_name = match struct_field_decl(space, item, "Event") {
+                    None => String::new(),
+                    Some((v, d)) if d.array_dim == 1 => ak_event_name(space, v).map_err(data)?,
+                    Some((_, d)) => return Err(data(format!("AkEvents: Event has array_dim {}", d.array_dim))),
+                };
+                keys.push(AkEventKey { time, event_name });
+            }
+        }
+        Some((other, _)) => return Err(data(format!("AkEvents holds {}, expected array", other.kind_name()))),
+    }
+    Ok(AkEventTrack { keys })
+}
+
+/// Decoded `Engine.InterpTrackFloatMaterialParam` (`ParamName`, `FloatTrack`; UNVERIFIED in game).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct FloatMaterialParamTrack {
+    pub param_name: String,
+    pub curve: FloatCurve,
+}
+
+/// Reads an `Engine.InterpTrackFloatMaterialParam` (`ParamName`, `FloatTrack`; UNVERIFIED in game).
+pub fn read_float_material_param(space: &ObjectSpace, track: ObjRef) -> Result<FloatMaterialParamTrack, NotYet> {
+    let data = |e: String| {
+        NotYet::not_read(format!("an InterpTrackFloatMaterialParam the reader refuses: {e}"), TICK1_RECORD)
+    };
+    let param_name = match scalar_prop_opt(space, track, "ParamName").map_err(data)? {
+        None => String::new(),
+        Some((Value::Name(n), decl)) if matches!(decl.kind, PropKind::Name) => {
+            let text = space.names.text(*n);
+            if text == "None" { String::new() } else { text.into_owned() }
+        }
+        Some((Value::Str(s), decl)) if matches!(decl.kind, PropKind::Str) => s.to_string(),
+        Some((other, _)) => return Err(data(format!("ParamName holds {}, expected name or str", other.kind_name()))),
+    };
+    let curve = float_curve(space, track, "FloatTrack").map_err(data)?;
+    Ok(FloatMaterialParamTrack { param_name, curve })
+}
+
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod l6_7_tests {
+    use super::*;
+    use ow_object::heap::Origin;
+    use ow_object::ids::ClassId;
+    use ow_object::layout::PropertyDecl;
+
+    fn define_struct(space: &mut ObjectSpace, path: &str, fields: &[(&str, PropKind)]) -> ow_object::ids::StructId {
+        let decls = fields.iter().map(|(n, k)| PropertyDecl::new(space.names.intern(n), k.clone())).collect();
+        space.classes.define_struct(path, None, decls).unwrap()
+    }
+
+    fn define_class(
+        space: &mut ObjectSpace,
+        path: &str,
+        parent: Option<ClassId>,
+        fields: &[(&str, PropKind)],
+    ) -> ClassId {
+        let decls = fields.iter().map(|(n, k)| PropertyDecl::new(space.names.intern(n), k.clone())).collect();
+        space.classes.define(path, parent, decls).unwrap()
+    }
+
+    fn write_prop(space: &mut ObjectSpace, o: ObjRef, name: &str, val: Value) {
+        let cls = space.heap.get(o).unwrap().class;
+        let p = space.prop(cls, name).unwrap();
+        space.write(o, PropAddr::scalar(p), val).unwrap();
+    }
+
+    #[test]
+    fn slomo_fade_color_scale_eval_curves_and_clamps() {
+        let slomo = SlomoTrack {
+            curve: FloatCurve {
+                keys: vec![
+                    FloatKey { time: 0.0, value: 1.0, arrive: 0.0, leave: 0.0, mode: Mode::Constant },
+                    FloatKey { time: 2.0, value: 0.10, arrive: 0.0, leave: 0.0, mode: Mode::Constant },
+                    FloatKey { time: 3.0, value: 0.0, arrive: 0.0, leave: 0.0, mode: Mode::Constant },
+                    FloatKey { time: 4.0, value: 50.0, arrive: 0.0, leave: 0.0, mode: Mode::Constant },
+                ],
+                broken: false,
+            },
+        };
+        assert_eq!(slomo.eval_scale(1.0), 1.0);
+        assert!((slomo.eval_scale(2.5) - 0.10).abs() < 1e-6);
+        assert_eq!(slomo.eval_scale(3.5), SLOMO_MIN_SCALE);
+        assert_eq!(slomo.eval_scale(4.5), SLOMO_MAX_SCALE);
+        assert_eq!(SlomoTrack { curve: FloatCurve::default() }.eval_scale(0.0), 1.0);
+
+        let fade = FadeTrack {
+            curve: FloatCurve {
+                keys: vec![
+                    FloatKey { time: 0.0, value: 1.0, arrive: 0.0, leave: 0.0, mode: Mode::Linear },
+                    FloatKey { time: 2.0, value: 0.0, arrive: 0.0, leave: 0.0, mode: Mode::Linear },
+                ],
+                broken: false,
+            },
+            persist_fade: true,
+        };
+        assert!((fade.eval_alpha(1.0) - 0.5).abs() < 1e-6);
+        assert_eq!(FadeTrack { curve: FloatCurve::default(), persist_fade: false }.eval_alpha(0.0), 0.0);
+
+        let color_scale = ColorScaleTrack {
+            curve: Curve {
+                keys: vec![
+                    Key { time: 0.0, value: [1.0, 1.0, 1.0], arrive: [0.0; 3], leave: [0.0; 3], mode: Mode::Constant },
+                    Key { time: 1.0, value: [3.0, 3.0, 3.0], arrive: [0.0; 3], leave: [0.0; 3], mode: Mode::Constant },
+                ],
+                broken: false,
+            },
+        };
+        assert_eq!(color_scale.eval_scale(0.5), [1.0, 1.0, 1.0]);
+        assert_eq!(color_scale.eval_scale(1.0), [3.0, 3.0, 3.0]);
+        assert_eq!(ColorScaleTrack { curve: Curve::default() }.eval_scale(0.0), [1.0, 1.0, 1.0]);
+    }
+
+    #[test]
+    fn anim_control_and_ak_event_interval_semantics() {
+        let anim = AnimControlTrack {
+            keys: vec![
+                AnimControlKey {
+                    start_time: 1.0,
+                    seq_name: "Synth_Intro".into(),
+                    start_offset: 0.25,
+                    end_offset: 0.0,
+                    play_rate: 2.0,
+                    looping: true,
+                    reverse: false,
+                },
+                AnimControlKey {
+                    start_time: 4.0,
+                    seq_name: "Synth_Roar".into(),
+                    start_offset: 0.0,
+                    end_offset: 0.0,
+                    play_rate: 1.0,
+                    looping: false,
+                    reverse: false,
+                },
+            ],
+            slot_name: "MatineeSlot".into(),
+            enable_root_motion: false,
+        };
+        assert_eq!(anim.eval_at(0.5), None);
+        let (seq, t, rate, looping) = anim.eval_at(1.5).unwrap();
+        assert_eq!((seq, rate, looping), ("Synth_Intro", 2.0, true));
+        assert!((t - 1.25).abs() < 1e-6);
+        let (seq2, t2, rate2, looping2) = anim.eval_at(4.25).unwrap();
+        assert_eq!((seq2, rate2, looping2), ("Synth_Roar", 1.0, false));
+        assert!((t2 - 0.25).abs() < 1e-6);
+
+        let mut ak = AkEventTrackInst::new(
+            AkEventTrack {
+                keys: vec![
+                    AkEventKey { time: 0.0, event_name: "Cue_Start".into() },
+                    AkEventKey { time: 1.0, event_name: "Cue_Mid".into() },
+                    AkEventKey { time: 2.0, event_name: "Cue_End".into() },
+                ],
+            },
+            0.0,
+        );
+        // Half-open [0.0, 1.0) fires Cue_Start only, not Cue_Mid.
+        assert_eq!(ak.eval_step(1.0, 2.0, false, true, false), vec![(0.0, "Cue_Start".into())]);
+        // Jump suppresses audio triggers while advancing last_update_position.
+        assert!(ak.eval_step(1.5, 2.0, false, true, true).is_empty());
+        // Reaching length=2.0 nudges end by +0.0001 so Cue_End fires once.
+        assert_eq!(ak.eval_step(2.0, 2.0, false, true, false), vec![(2.0, "Cue_End".into())]);
+        // Reverse step from 2.0 -> 0.5 fires Cue_Mid on (0.5, 2.0] (Wait: Cue_End at 2.0 is also <= 2.0).
+        let rev = ak.eval_step(0.5, 2.0, true, true, false);
+        assert_eq!(rev, vec![(1.0, "Cue_Mid".into()), (2.0, "Cue_End".into())]);
+    }
+
+    #[test]
+    fn readers_decode_synthetic_director_and_presentation_tracks() {
+        let mut space = ObjectSpace::new();
+        let mode_enum = space
+            .classes
+            .define_enum(
+                "Core.Object.EInterpCurveMode",
+                [
+                    "CIM_Linear",
+                    "CIM_CurveAuto",
+                    "CIM_Constant",
+                    "CIM_CurveUser",
+                    "CIM_CurveBreak",
+                    "CIM_CurveAutoClamped",
+                ]
+                .into_iter()
+                .map(|s| space.names.intern(s))
+                .collect(),
+            )
+            .unwrap();
+        let obj_cls = define_class(&mut space, "Core.Object", None, &[]);
+        let any_obj = PropKind::Object { class: obj_cls };
+        let vec_ty = define_struct(&mut space, "Core.Object.Vector", &[
+            ("X", PropKind::Float),
+            ("Y", PropKind::Float),
+            ("Z", PropKind::Float),
+        ]);
+        let fpt_ty = define_struct(&mut space, "Core.Object.InterpCurvePointFloat", &[
+            ("InVal", PropKind::Float),
+            ("OutVal", PropKind::Float),
+            ("ArriveTangent", PropKind::Float),
+            ("LeaveTangent", PropKind::Float),
+            ("InterpMode", PropKind::Byte { enum_: Some(mode_enum) }),
+        ]);
+        let fcv_ty = define_struct(&mut space, "Core.Object.InterpCurveFloat", &[
+            ("Points", PropKind::Array(Box::new(PropKind::Struct(fpt_ty)))),
+        ]);
+        let vpt_ty = define_struct(&mut space, "Core.Object.InterpCurvePointVector", &[
+            ("InVal", PropKind::Float),
+            ("OutVal", PropKind::Struct(vec_ty)),
+            ("ArriveTangent", PropKind::Struct(vec_ty)),
+            ("LeaveTangent", PropKind::Struct(vec_ty)),
+            ("InterpMode", PropKind::Byte { enum_: Some(mode_enum) }),
+        ]);
+        let vcv_ty = define_struct(&mut space, "Core.Object.InterpCurveVector", &[
+            ("Points", PropKind::Array(Box::new(PropKind::Struct(vpt_ty)))),
+        ]);
+        let anim_key_ty = define_struct(&mut space, "Engine.InterpTrackAnimControl.AnimControlTrackKey", &[
+            ("StartTime", PropKind::Float),
+            ("AnimSeqName", PropKind::Name),
+            ("AnimStartOffset", PropKind::Float),
+            ("AnimPlayRate", PropKind::Float),
+            ("bLooping", PropKind::Bool),
+        ]);
+        let ak_key_ty = define_struct(&mut space, "Engine.InterpTrackAkEvent.AkEventTrackKey", &[
+            ("Time", PropKind::Float),
+            ("Event", any_obj.clone()),
+        ]);
+
+        let slomo_cls = define_class(&mut space, "Engine.InterpTrackSlomo", Some(obj_cls), &[
+            ("FloatTrack", PropKind::Struct(fcv_ty)),
+        ]);
+        let fade_cls = define_class(&mut space, "Engine.InterpTrackFade", Some(obj_cls), &[
+            ("FloatTrack", PropKind::Struct(fcv_ty)),
+            ("bPersistFade", PropKind::Bool),
+        ]);
+        let cs_cls = define_class(&mut space, "Engine.InterpTrackColorScale", Some(obj_cls), &[
+            ("VectorTrack", PropKind::Struct(vcv_ty)),
+        ]);
+        let fmp_cls = define_class(&mut space, "Engine.InterpTrackFloatMaterialParam", Some(obj_cls), &[
+            ("ParamName", PropKind::Name),
+            ("FloatTrack", PropKind::Struct(fcv_ty)),
+        ]);
+        let anim_cls = define_class(&mut space, "Engine.InterpTrackAnimControl", Some(obj_cls), &[
+            ("AnimSeqs", PropKind::Array(Box::new(PropKind::Struct(anim_key_ty)))),
+            ("bEnableRootMotion", PropKind::Bool),
+        ]);
+        let ak_cls = define_class(&mut space, "Engine.InterpTrackAkEvent", Some(obj_cls), &[
+            ("AkEvents", PropKind::Array(Box::new(PropKind::Struct(ak_key_ty)))),
+        ]);
+        let ak_asset_cls = define_class(&mut space, "Engine.AkEvent", Some(obj_cls), &[
+            ("WwiseName", PropKind::Str),
+        ]);
+
+        let mk_fcurve = |keys: &[(f32, f32)]| {
+            let pts = keys
+                .iter()
+                .map(|&(t, v)| {
+                    Value::structure(fpt_ty, vec![
+                        Value::Float(t),
+                        Value::Float(v),
+                        Value::Float(0.0),
+                        Value::Float(0.0),
+                        Value::Byte(0),
+                    ])
+                })
+                .collect();
+            Value::structure(fcv_ty, vec![Value::array(pts)])
+        };
+        let mk_vec = |v: [f32; 3]| Value::structure(vec_ty, vec![Value::Float(v[0]), Value::Float(v[1]), Value::Float(v[2])]);
+        let mk_vcurve = |keys: &[(f32, [f32; 3])]| {
+            let pts = keys
+                .iter()
+                .map(|&(t, v)| {
+                    Value::structure(vpt_ty, vec![
+                        Value::Float(t),
+                        mk_vec(v),
+                        mk_vec([0.0; 3]),
+                        mk_vec([0.0; 3]),
+                        Value::Byte(0),
+                    ])
+                })
+                .collect();
+            Value::structure(vcv_ty, vec![Value::array(pts)])
+        };
+
+        let slomo_o = space.alloc(slomo_cls, "Slomo_0", None, Origin::Runtime).unwrap();
+        write_prop(&mut space, slomo_o, "FloatTrack", mk_fcurve(&[(0.0, 0.10)]));
+        assert!((read_slomo(&space, slomo_o).unwrap().eval_scale(0.0) - 0.10).abs() < 1e-6);
+
+        let fade_o = space.alloc(fade_cls, "Fade_0", None, Origin::Runtime).unwrap();
+        write_prop(&mut space, fade_o, "FloatTrack", mk_fcurve(&[(0.0, 0.75)]));
+        write_prop(&mut space, fade_o, "bPersistFade", Value::Bool(true));
+        let fade = read_fade(&space, fade_o).unwrap();
+        assert!(fade.persist_fade);
+        assert!((fade.eval_alpha(0.0) - 0.75).abs() < 1e-6);
+
+        let cs_o = space.alloc(cs_cls, "ColorScale_0", None, Origin::Runtime).unwrap();
+        write_prop(&mut space, cs_o, "VectorTrack", mk_vcurve(&[(0.0, [3.0, 3.0, 3.0])]));
+        assert_eq!(read_color_scale(&space, cs_o).unwrap().eval_scale(0.0), [3.0, 3.0, 3.0]);
+
+        let fmp_o = space.alloc(fmp_cls, "Fmp_0", None, Origin::Runtime).unwrap();
+        let pname = space.names.intern("p_fade");
+        write_prop(&mut space, fmp_o, "ParamName", Value::Name(pname));
+        write_prop(&mut space, fmp_o, "FloatTrack", mk_fcurve(&[(0.0, 0.0), (1.0, 1.0)]));
+        let fmp = read_float_material_param(&space, fmp_o).unwrap();
+        assert_eq!(fmp.param_name, "p_fade");
+        assert!((fmp.curve.eval_or(0.5, 0.0) - 0.5).abs() < 1e-6);
+
+        let anim_o = space.alloc(anim_cls, "Anim_0", None, Origin::Runtime).unwrap();
+        let seq_n = space.names.intern("Seq_Wave");
+        let akey = Value::structure(anim_key_ty, vec![
+            Value::Float(0.2),
+            Value::Name(seq_n),
+            Value::Float(0.1),
+            Value::Float(1.5),
+            Value::Bool(true),
+        ]);
+        write_prop(&mut space, anim_o, "AnimSeqs", Value::array(vec![akey]));
+        let anim = read_anim_control(&space, anim_o).unwrap();
+        assert_eq!(anim.keys.len(), 1);
+        assert_eq!(anim.keys[0].seq_name, "Seq_Wave");
+
+        let ak_asset = space.alloc(ak_asset_cls, "Ak_Synth_Cue", None, Origin::Runtime).unwrap();
+        write_prop(&mut space, ak_asset, "WwiseName", Value::Str("Play_Synth_Cue".into()));
+        let ak_o = space.alloc(ak_cls, "Ak_0", None, Origin::Runtime).unwrap();
+        let ak_key = Value::structure(ak_key_ty, vec![Value::Float(0.4), Value::Object(Some(ak_asset))]);
+        write_prop(&mut space, ak_o, "AkEvents", Value::array(vec![ak_key]));
+        let ak = read_ak_event(&space, ak_o).unwrap();
+        assert_eq!(ak.keys, vec![AkEventKey { time: 0.4, event_name: "Play_Synth_Cue".into() }]);
+    }
+}

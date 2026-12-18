@@ -870,6 +870,7 @@ fn light_maps_and_shadow_maps_light_the_surface_as_the_fit_says() {
         textures: [Some("Tex.2".into()), Some("Tex.2".into())],
         shadow: Some(format!("Tex.{texel}")),
         samples: None,
+        override_colors: None,
     };
     let light = InstanceLight {
         mode: LightMode::Texture,
@@ -889,6 +890,7 @@ fn light_maps_and_shadow_maps_light_the_surface_as_the_fit_says() {
         textures: [Some("Tex.9".into()), Some("Tex.2".into())],
         shadow: Some("Tex.3".into()),
         samples: None,
+        override_colors: None,
     };
     let sky = Lighting {
         sky_upper: [0.502; 3],
@@ -2228,6 +2230,7 @@ fn specular_rim_and_height_fog_render_without_validation_errors() {
             textures: [None, None],
             shadow: Some(format!("Tex.{shadow_tex}")),
             samples: None,
+            override_colors: None,
         }];
         p.batches[0].key.material = Some(0);
         p.batches[0].key.lighting = Some(0);
@@ -2485,6 +2488,7 @@ fn dynamic_lights_illuminate_lightmapped_surfaces_at_scene_exposure() {
         textures: [Some("Tex.Black".into()), Some("Tex.Black".into())],
         shadow: None,
         samples: None,
+        override_colors: None,
     }];
     p.batches[0].key.material = Some(0);
     p.batches[0].key.lighting = Some(0);

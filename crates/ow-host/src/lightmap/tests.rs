@@ -63,7 +63,7 @@ fn a_texture_light_map_parses_to_its_fields() {
     let lods = parse_lods(&t.bytes, t.at).unwrap();
     assert_eq!(lods.len(), 1);
     assert_eq!(
-        (lods[0].shadow_maps.as_slice(), lods[0].override_colors),
+        (lods[0].shadow_maps.as_slice(), lods[0].override_colors_count()),
         (&[5][..], None)
     );
     assert_eq!(
@@ -104,7 +104,7 @@ fn a_vertex_light_map_checks_its_bulk_offsets_and_override_colours() {
     let t = build(0, &[], 1);
     let lods = parse_lods(&t.bytes, t.at).unwrap();
     assert_eq!(lods[0].shadow_vertex_buffers, vec![9]);
-    assert_eq!(lods[0].override_colors, Some(2));
+    assert_eq!(lods[0].override_colors_count(), Some(2));
     match &lods[0].light_map {
         RawLightMap::Vertex {
             owner,
