@@ -74,8 +74,17 @@ pub struct RawLod {
     pub shadow_maps: Vec<i32>,
     pub shadow_vertex_buffers: Vec<i32>,
     pub light_map: RawLightMap,
-    /// The count of per-vertex override colours that follow, when the flag byte says they do.
-    pub override_colors: Option<u32>,
+    /// Per-vertex override colours (`[B, G, R, A]` per vertex), when the flag byte says they follow.
+    pub override_colors: Option<Vec<[u8; 4]>>,
+}
+
+impl RawLod {
+    /// Count of per-vertex override colours, when present.
+    pub fn override_colors_count(&self) -> Option<u32> {
+        self.override_colors
+            .as_ref()
+            .and_then(|c| u32::try_from(c.len()).ok())
+    }
 }
 
 /// A bounds-checked little-endian cursor over a tail.
@@ -236,8 +245,13 @@ pub fn parse_lods(tail: &[u8], tail_at: usize) -> Result<Vec<RawLod>, String> {
                         "an override colour stream {stride} {n} {element} {count}"
                     ));
                 }
-                c.take(count * 4)?;
-                Some(u32::try_from(count).map_err(|_| "a colour count past u32")?)
+                let _ = u32::try_from(count).map_err(|_| "a colour count past u32")?;
+                let raw = c.take(count * 4)?;
+                let colors = raw
+                    .chunks_exact(4)
+                    .map(|px| [px[0], px[1], px[2], px[3]])
+                    .collect();
+                Some(colors)
             }
             b => return Err(format!("an override colour flag {b}")),
         };
@@ -293,6 +307,8 @@ pub struct ShadowMap {
 pub struct ComponentLight {
     pub light_map: Option<LightMap>,
     pub shadow: Option<ShadowMap>,
+    /// Per-vertex artist-painted override colours (`[B, G, R, A]` per LOD 0 vertex; UNVERIFIED rendering combine).
+    pub override_colors: Option<Vec<[u8; 4]>>,
 }
 
 /// What [`SceneLighting::read`] counted.
@@ -314,7 +330,7 @@ pub struct LightingCensus {
     /// A component's second (or later) shadow map of the dominant light: not used, the first one is (none on
     /// Sanctuary; review r1 of PR #365).
     pub second_sun_shadow_maps: usize,
-    /// Components whose LOD carries per-vertex override colours (counted, not read).
+    /// Components whose LOD 0 carries per-vertex override colours.
     pub override_colors: usize,
     /// Decoded meshes whose tags did not read, or whose `LightMapCoordinateIndex` is negative: no light-map UV set
     /// is known for them, so their components' light maps are not applied (first reasons in `errors`).
@@ -525,7 +541,12 @@ impl SceneLighting {
                     .unwrap_or(true),
             });
         }
-        Ok(ComponentLight { light_map, shadow })
+        let override_colors = lod.override_colors.clone();
+        Ok(ComponentLight {
+            light_map,
+            shadow,
+            override_colors,
+        })
     }
 
     /// The key of export `index` of `pkg`, which must be of class `class`; recorded with its holder.
@@ -640,3 +661,67 @@ pub fn guid_of(entries: &[PropEntry], name: &str) -> Option<[i32; 4]> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod l6_7_tests {
+    use super::*;
+
+    fn build_tail_with_override_colors(colors: &[[u8; 4]], flag: u8, stride: i32, header_n: i32, element: i32) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        // 1 LOD, 0 shadow_maps, 0 shadow_vertex_buffers, light_map type 0 (None)
+        bytes.extend_from_slice(&1i32.to_le_bytes());
+        bytes.extend_from_slice(&0i32.to_le_bytes());
+        bytes.extend_from_slice(&0i32.to_le_bytes());
+        bytes.extend_from_slice(&0i32.to_le_bytes());
+        bytes.push(flag);
+        if flag == 1 {
+            bytes.extend_from_slice(&stride.to_le_bytes());
+            bytes.extend_from_slice(&header_n.to_le_bytes());
+            bytes.extend_from_slice(&element.to_le_bytes());
+            bytes.extend_from_slice(&(colors.len() as i32).to_le_bytes());
+            for c in colors {
+                bytes.extend_from_slice(c);
+            }
+        }
+        bytes
+    }
+
+    #[test]
+    fn override_vertex_colors_round_trip_preserves_exact_bgra_bytes() {
+        let want = vec![[10, 20, 30, 255], [40, 50, 60, 128], [70, 80, 90, 0]];
+        let bytes = build_tail_with_override_colors(&want, 1, 4, 3, 4);
+        let lods = parse_lods(&bytes, 0).unwrap();
+        assert_eq!(lods.len(), 1);
+        assert_eq!(lods[0].override_colors_count(), Some(3));
+        assert_eq!(lods[0].override_colors, Some(want));
+
+        let none_bytes = build_tail_with_override_colors(&[], 0, 4, 0, 4);
+        let lods_none = parse_lods(&none_bytes, 0).unwrap();
+        assert_eq!(lods_none[0].override_colors_count(), None);
+        assert_eq!(lods_none[0].override_colors, None);
+    }
+
+    #[test]
+    fn override_vertex_colors_rejects_truncated_and_malformed_streams() {
+        let want = vec![[1, 2, 3, 4], [5, 6, 7, 8]];
+        let mut truncated = build_tail_with_override_colors(&want, 1, 4, 2, 4);
+        truncated.pop();
+        assert!(parse_lods(&truncated, 0).is_err(), "truncated color array must be refused");
+
+        let bad_stride = build_tail_with_override_colors(&want, 1, 8, 2, 4);
+        assert!(parse_lods(&bad_stride, 0).is_err());
+
+        let bad_element = build_tail_with_override_colors(&want, 1, 4, 2, 2);
+        assert!(parse_lods(&bad_element, 0).is_err());
+
+        let mismatched_count = build_tail_with_override_colors(&want, 1, 4, 3, 4);
+        assert!(parse_lods(&mismatched_count, 0).is_err());
+
+        let bad_flag = build_tail_with_override_colors(&[], 2, 4, 0, 4);
+        assert!(parse_lods(&bad_flag, 0).is_err());
+
+        let mut trailing = build_tail_with_override_colors(&want, 1, 4, 2, 4);
+        trailing.push(0);
+        assert!(parse_lods(&trailing, 0).is_err(), "unconsumed trailing byte must be refused");
+    }
+}
