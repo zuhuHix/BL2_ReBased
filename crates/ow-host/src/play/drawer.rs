@@ -486,6 +486,8 @@ pub struct PlayDrawer {
     pub(super) hud_bootup: Option<crate::hud_movie::HudBootupHudState>,
     /// True once the ECHO HUD has booted (`Snapshot::hud_booted`).
     pub(super) hud_booted: bool,
+    /// Projected 3D world-space mission waypoint for native `HUD.swf` `"objective clip"`.
+    pub(super) world_waypoint: Option<crate::hud_movie::WorldWaypointHudState>,
     /// Active post-respawn `Reconstruction` cost notice fallback timer when native HUD is absent (Wave 2).
     pub(super) active_respawn_notice: Option<(RespawnCostNotice, f32)>,
     /// Extracted `Startup.upk` Badass Rank / Challenges view cached for `WindowedUiLayer` sync (Wave 2).
@@ -672,6 +674,7 @@ impl PlayDrawer {
             mission_fanfare: None,
             hud_bootup: None,
             hud_booted: true,
+            world_waypoint: None,
             active_respawn_notice: None,
             extracted_badass_rank_view: None,
             floating_damage: Vec::new(),
@@ -1641,6 +1644,7 @@ impl PlayDrawer {
                 st.echo_caller = (!boss_card_active).then(|| self.echo_caller.clone()).flatten();
                 st.mission_fanfare = (!boss_card_active).then(|| self.mission_fanfare.clone()).flatten();
                 st.hud_bootup = (!boss_card_active).then_some(self.hud_bootup).flatten();
+                st.world_waypoint = (!boss_card_active).then_some(self.world_waypoint).flatten();
                 st.dialog_subtitle = (!boss_card_active)
                     .then(|| {
                         self.dialog_subtitle
@@ -3642,12 +3646,14 @@ impl Drawer for PlayDrawer {
         self.mission_fanfare = snapshot.mission_fanfare.clone();
         self.hud_bootup = snapshot.hud_bootup;
         self.hud_booted = snapshot.hud_booted;
+        self.world_waypoint = super::ui_layer::project_snapshot_waypoint_to_hud(snapshot, None);
         if let Some(ui) = self.ui.as_mut() {
             ui.set_hud_skill_class_overlay(self.hud_skill_class.clone());
             ui.set_hud_ground_loot_card(snapshot.ground_loot_card.clone());
             ui.set_front_end_open(self.front_end_menu.is_some());
             ui.set_hide_hip_crosshair(self.hide_hip_crosshair);
             ui.set_boss_intro_active(self.boss_intro_card.is_some());
+            ui.set_world_waypoint(self.world_waypoint);
         }
         if let Some(bridge) = self.action_bridge.as_ref() {
             if let Some(hunter) = bridge.take_selected_vault_hunter()
@@ -4167,6 +4173,7 @@ impl Drawer for PlayDrawer {
                     st.echo_caller = (!boss_card_active).then(|| self.echo_caller.clone()).flatten();
                     st.mission_fanfare = (!boss_card_active).then(|| self.mission_fanfare.clone()).flatten();
                     st.hud_bootup = (!boss_card_active).then_some(self.hud_bootup).flatten();
+                    st.world_waypoint = (!boss_card_active).then_some(self.world_waypoint).flatten();
                     st.dialog_subtitle = (!boss_card_active)
                         .then(|| {
                             self.dialog_subtitle
