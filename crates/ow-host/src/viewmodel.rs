@@ -93,14 +93,22 @@ pub const VIEW_MODEL_ROTATION_ORIGIN_OFFSET: [f32; 3] = [150.0, 0.0, 0.0];
 pub const VIEW_MODEL_ROTATION_AMT: f32 = 3.0;
 /// Cooked class default `WillowWeapon.ViewModelTranslationAmt` (`NATIVE_WEAPON_VISUALS.md` section 4).
 pub const VIEW_MODEL_TRANSLATION_AMT: f32 = 3.0;
-/// Cooked class default `WillowWeapon.LeadingSpeed` (`NATIVE_WEAPON_VISUALS.md` section 4).
+/// Cooked class default `WillowWeapon.LeadingSpeed` (`Startup.upk` / `NATIVE_WEAPON_VISUALS.md` section 4).
 pub const VIEW_MODEL_LEADING_SPEED: f32 = 6.0;
+/// Cooked `Startup.upk` `WillowWeapon` max yaw/pitch look-lead clamp in UE3 rotator units (`256 ru` = `1.40625°`).
+pub const VIEW_MODEL_MAX_LEAD_RU: f32 = 256.0;
+/// Cooked `Startup.upk` max viewmodel look-lead angle in radians (`256 * 2*PI / 65536` ≈ `0.02454369 rad`).
+pub const VIEW_MODEL_MAX_LEAD_RAD: f32 =
+    (VIEW_MODEL_MAX_LEAD_RU as f64 * (std::f64::consts::TAU / 65536.0)) as f32;
+/// Cooked `Startup.upk` `WillowWeapon.LeadingZoomedScale` (`0.1` ADS sway damping floor).
+pub const VIEW_MODEL_LEADING_ZOOMED_SCALE: f32 = 0.1;
 
-/// Native viewmodel look-lead sway driven by Borderlands 2's cooked class defaults
+/// Native viewmodel look-lead sway driven by Borderlands 2's cooked `Startup.upk` class defaults
 /// (`ViewModelRotationOriginOffset = (150, 0, 0)`, `ViewModelRotationAmt = 3.0`,
-/// `ViewModelTranslationAmt = 3.0`, `LeadingSpeed = 6.0`; `docs/verification/NATIVE_WEAPON_VISUALS.md` section 4).
+/// `ViewModelTranslationAmt = 3.0`, `LeadingSpeed = 6.0`, `LeadingZoomedScale = 0.1`,
+/// max lead `256 ru` = `1.40625°`; `docs/verification/NATIVE_WEAPON_VISUALS.md` section 4).
 ///
-/// **Status (`AGENTS.md` rule 7):** The cooked constants are read from the game data; the exact combination formula
+/// **Status (`AGENTS.md` rule 7):** The cooked constants are read from `Startup.upk`; the exact combination formula
 /// was not read from native code (**UNVERIFIED** host approximation).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ViewModelSway {
@@ -110,9 +118,9 @@ pub struct ViewModelSway {
     pub rotation_amt: f32,
     pub translation_amt: f32,
     pub leading_speed: f32,
-    /// Maximum clamped yaw lead angle in radians (`~6.0°`, host guard; **UNVERIFIED**).
+    /// Maximum clamped yaw lead angle in radians (`256 ru` = `1.40625°` ≈ `0.02454 rad` from `Startup.upk`).
     pub max_yaw_lead_rad: f32,
-    /// Maximum clamped pitch lead angle in radians (`~5.0°`, host guard; **UNVERIFIED**).
+    /// Maximum clamped pitch lead angle in radians (`256 ru` = `1.40625°` ≈ `0.02454 rad` from `Startup.upk`).
     pub max_pitch_lead_rad: f32,
 }
 
@@ -133,8 +141,8 @@ impl ViewModelSway {
             rotation_amt: VIEW_MODEL_ROTATION_AMT,
             translation_amt: VIEW_MODEL_TRANSLATION_AMT,
             leading_speed: VIEW_MODEL_LEADING_SPEED,
-            max_yaw_lead_rad: 0.105,
-            max_pitch_lead_rad: 0.087,
+            max_yaw_lead_rad: VIEW_MODEL_MAX_LEAD_RAD,
+            max_pitch_lead_rad: VIEW_MODEL_MAX_LEAD_RAD,
         }
     }
 
@@ -144,7 +152,8 @@ impl ViewModelSway {
     }
 
     /// Advances viewmodel lag behind camera look deltas `(look_delta_yaw_rad, look_delta_pitch_rad)` over `dt`
-    /// seconds, damped during ADS by `(1.0 - 0.8 * ads_blend)` (**UNVERIFIED**). Non-finite inputs are ignored safely.
+    /// seconds, damped during ADS by `1.0 - 0.9 * ads_blend` (`LeadingZoomedScale = 0.1` floor from `Startup.upk`;
+    /// combination formula **UNVERIFIED**). Non-finite inputs are ignored safely.
     pub fn step(
         &mut self,
         dt: f32,
@@ -166,7 +175,8 @@ impl ViewModelSway {
         } else {
             0.0
         };
-        let ads_scale = (1.0 - 0.8 * ads).clamp(0.2, 1.0);
+        let zoomed_floor = f64::from(VIEW_MODEL_LEADING_ZOOMED_SCALE);
+        let ads_scale = (1.0 - (1.0 - zoomed_floor) * ads).clamp(zoomed_floor, 1.0);
         let dyaw = if look_delta_yaw_rad.is_finite() {
             f64::from(look_delta_yaw_rad).clamp(-0.5, 0.5)
         } else {
@@ -180,12 +190,12 @@ impl ViewModelSway {
         let max_yaw = if self.max_yaw_lead_rad.is_finite() && self.max_yaw_lead_rad > 0.0 {
             f64::from(self.max_yaw_lead_rad)
         } else {
-            0.105
+            f64::from(VIEW_MODEL_MAX_LEAD_RAD)
         };
         let max_pitch = if self.max_pitch_lead_rad.is_finite() && self.max_pitch_lead_rad > 0.0 {
             f64::from(self.max_pitch_lead_rad)
         } else {
-            0.087
+            f64::from(VIEW_MODEL_MAX_LEAD_RAD)
         };
 
         // Turning right (+yaw) lags the viewmodel slightly behind (-yaw); turning up (+pitch) lags slightly down.
@@ -4452,6 +4462,49 @@ mod w2_tests {
         }
         assert!(hip.is_at_rest());
         assert_eq!(hip.local_offset(), ([0.0; 3], [0.0; 3]));
+    }
+
+    #[test]
+    fn cooked_viewmodel_sway_clamps_to_256_ru_and_damps_to_tenth_in_ads() {
+        let expected_max_rad = (256.0_f64 * (std::f64::consts::TAU / 65536.0)) as f32;
+        let sway = ViewModelSway::new();
+        assert_eq!(sway.leading_speed, 6.0);
+        assert!(
+            (sway.max_yaw_lead_rad - expected_max_rad).abs() < 1e-6,
+            "max_yaw_lead_rad must match 256 ru ({expected_max_rad}), got {}",
+            sway.max_yaw_lead_rad
+        );
+        assert!(
+            (sway.max_pitch_lead_rad - expected_max_rad).abs() < 1e-6,
+            "max_pitch_lead_rad must match 256 ru ({expected_max_rad}), got {}",
+            sway.max_pitch_lead_rad
+        );
+
+        // Large look spike must clamp strictly at or below 256 ru (1.40625 deg ≈ 0.02454 rad).
+        let mut clamped = ViewModelSway::new();
+        clamped.step(1.0 / 60.0, 0.5, 0.5, 0.0);
+        let (_, rot_clamped) = clamped.local_offset();
+        assert!(
+            rot_clamped[0].abs() <= expected_max_rad + 1e-6,
+            "pitch sway ({}) must clamp to 256 ru ({expected_max_rad})",
+            rot_clamped[0]
+        );
+        assert!(
+            rot_clamped[1].abs() <= expected_max_rad + 1e-6,
+            "yaw sway ({}) must clamp to 256 ru ({expected_max_rad})",
+            rot_clamped[1]
+        );
+
+        // Small sub-clamp look delta: full ADS (ads_blend=1.0) must scale lead by exact 0.1x (`LeadingZoomedScale`).
+        let mut hip = ViewModelSway::new();
+        let mut ads = ViewModelSway::new();
+        hip.step(1.0 / 60.0, 0.04, 0.04, 0.0);
+        ads.step(1.0 / 60.0, 0.04, 0.04, 1.0);
+        let (hp, hr) = hip.local_offset();
+        let (ap, ar) = ads.local_offset();
+        assert!((ar[1] / hr[1] - 0.1).abs() < 1e-5, "ADS yaw ratio={}", ar[1] / hr[1]);
+        assert!((ar[0] / hr[0] - 0.1).abs() < 1e-5, "ADS pitch ratio={}", ar[0] / hr[0]);
+        assert!((ap[1] / hp[1] - 0.1).abs() < 1e-5, "ADS translate ratio={}", ap[1] / hp[1]);
     }
 
     #[test]

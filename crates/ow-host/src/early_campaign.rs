@@ -42,7 +42,7 @@ use ow_assets::scene::Scene;
 use ow_assets::story_cast::{StoryActorArchetype, StoryAnimRole};
 use ow_assets::swf_movie::resolve_echo_portrait_url;
 use ow_core::{DetMap, DetSet};
-use ow_core::num::{atan2_f64, cos_f64, sin_f64, sqrt_f64};
+use ow_core::num::{atan2_f64, cos_f64, pow_f64, sin_f64, sqrt_f64};
 use ow_mission::interactive::PLAYER_INTERACTION_DISTANCE;
 use ow_object::prefix::PropertyPrefix;
 use ow_package::package::Package;
@@ -279,9 +279,86 @@ const ENEMY_MELEE_RANGE_UU: f32 = 220.0;
 /// Minimum XY separation between active hostile story actors so escorts flank beside bosses
 /// instead of stacking on top of one another (`UNVERIFIED` host combat spacing).
 const HOSTILE_MIN_PAIRWISE_SEPARATION_UU: f64 = 135.0;
-/// Base critical-hit damage multiplier for upper head/face sphere hits on story hostiles
-/// (`UNVERIFIED` host stand-in; standard BL2 base crit multiplier is 2.0x).
+/// Base critical-hit damage multiplier (`CurrentInstantHitCriticalHitBonus = 2.0` in `Startup.upk` /
+/// `Glacial_Dynamic.upk`, matching standard BL2 `2.0x` crit bonus).
 pub const EARLY_CAMPAIGN_CRIT_MULTIPLIER: f32 = 2.0;
+/// Cooked `Glacial_Dynamic.upk` `Attribute_HealthMultiplier` for `BullymongMonglet` (`0.5x`).
+pub const BULLYMONG_MONGLET_HEALTH_MULT: f32 = 0.5;
+/// Cooked `Glacial_Dynamic.upk` `Attribute_HealthMultiplier` for Brat Bullymong (`2.0x`).
+pub const BULLYMONG_BRAT_HEALTH_MULT: f32 = 2.0;
+/// Cooked `Glacial_Dynamic.upk` `Attribute_HealthMultiplier` for `BullymongAdult` (`6.0x`).
+pub const BULLYMONG_ADULT_HEALTH_MULT: f32 = 6.0;
+/// Cooked `Glacial_Dynamic.upk` `Attribute_HealthMultiplier` for `BossKnuckleDragger` (`12.0x`).
+pub const KNUCKLE_DRAGGER_HEALTH_MULT: f32 = 12.0;
+/// Cooked `Glacial_Dynamic.upk` `Attribute_EnemyNonWeaponDamageMultiplier` for `BullymongMonglet` (`0.75x`).
+pub const BULLYMONG_MONGLET_MELEE_MULT: f32 = 0.75;
+/// Cooked `Glacial_Dynamic.upk` `Attribute_EnemyNonWeaponDamageMultiplier` for `BossKnuckleDragger`
+/// (`1.125x`, tuned specifically for the unshielded Level 1 opening encounter).
+pub const KNUCKLE_DRAGGER_MELEE_MULT: f32 = 1.125;
+/// Cooked `Glacial_Dynamic.upk` `Attribute_EnemyNonWeaponDamageMultiplier` for `BullymongAdult` (`5.0x`).
+pub const BULLYMONG_ADULT_MELEE_MULT: f32 = 5.0;
+/// Cooked `CylinderComponent.CollisionRadius` (uu) for `BullymongMonglet` (`Glacial_Dynamic.upk`).
+pub const BULLYMONG_MONGLET_CYLINDER_RADIUS_UU: f32 = 64.0;
+/// Cooked `CylinderComponent.CollisionRadius` (uu) for `BossKnuckleDragger` (`Glacial_Dynamic.upk`).
+pub const KNUCKLE_DRAGGER_CYLINDER_RADIUS_UU: f32 = 100.0;
+/// Cooked `CylinderComponent.CollisionRadius` (uu) for `BullymongAdult` (`Glacial_Dynamic.upk`).
+pub const BULLYMONG_ADULT_CYLINDER_RADIUS_UU: f32 = 150.0;
+/// Cooked `Phat_PrimalBeast` `Head` crit sphere base radius (uu at `scale = 1.0`).
+pub const PRIMAL_BEAST_HEAD_CRIT_RADIUS_UU: f32 = 22.95;
+/// Cooked `Phat_PrimalBeast` `Neck` crit sphere base radius (uu at `scale = 1.0`).
+pub const PRIMAL_BEAST_NECK_CRIT_RADIUS_UU: f32 = 30.73;
+
+/// Exact BL2 Playthrough 1 1-player enemy max health formula (`Init_EnemyHealth` from `Startup.upk`
+/// + `Glacial_Dynamic.upk`):
+///
+/// `BaseEnemyHealth(L) = max(1.0, 50.5 * (1.0 + 0.02 * L) * 1.13^L)`
+/// `MaxHP(L) = BaseEnemyHealth(L) * health_multiplier`
+///
+/// Host integration of live level-scaling / multiplayer player-count scaling remains **UNVERIFIED**.
+pub fn bl2_p1_enemy_max_health(level: u32, health_multiplier: f32) -> f32 {
+    if !health_multiplier.is_finite() || health_multiplier <= 0.0 {
+        return 1.0;
+    }
+    let lvl = f64::from(level);
+    let base = (50.5 * (1.0 + 0.02 * lvl) * pow_f64(1.13, lvl)).max(1.0);
+    let hp = base * f64::from(health_multiplier);
+    if hp.is_finite() && hp >= 1.0 {
+        hp as f32
+    } else {
+        1.0
+    }
+}
+
+/// Exact BL2 Playthrough 1 1-player applied enemy melee damage formula
+/// (`Init_EnemyNonWeaponDamage` x `GlobalAIDamageScale`, confirmed in `COMBAT_MELEE.md`):
+///
+/// `Arrival(L) = max(1.0, 8.0 * 1.13^L * non_weapon_damage_multiplier)`
+/// `Applied(L) = Arrival(L) * 0.65 * (1.0 + 0.02 * L)`
+pub fn bl2_p1_enemy_applied_melee_damage(level: u32, non_weapon_damage_multiplier: f32) -> f32 {
+    if !non_weapon_damage_multiplier.is_finite() || non_weapon_damage_multiplier <= 0.0 {
+        return 1.0;
+    }
+    let lvl = f64::from(level);
+    let arrival = (8.0 * pow_f64(1.13, lvl) * f64::from(non_weapon_damage_multiplier)).max(1.0);
+    let applied = arrival * 0.65 * (1.0 + 0.02 * lvl);
+    if applied.is_finite() && applied > 0.0 {
+        applied as f32
+    } else {
+        1.0
+    }
+}
+
+/// Returns the cooked `CylinderComponent.CollisionRadius` (uu) for Bullymong / Knuckle Dragger
+/// archetypes (`Glacial_Dynamic.upk`: Monglet `64.0`, Knuckle Dragger `100.0`, Adult `150.0`),
+/// falling back to the clean-room capsule heuristic for other archetypes (**UNVERIFIED**).
+pub fn actor_cylinder_radius_uu(archetype: StoryActorArchetype) -> f32 {
+    match archetype {
+        StoryActorArchetype::BullymongMonglet => BULLYMONG_MONGLET_CYLINDER_RADIUS_UU,
+        StoryActorArchetype::BossKnuckleDragger => KNUCKLE_DRAGGER_CYLINDER_RADIUS_UU,
+        StoryActorArchetype::BullymongAdult => BULLYMONG_ADULT_CYLINDER_RADIUS_UU,
+        _ => (0.45 * archetype.capsule_height_uu()).max(48.0),
+    }
+}
 /// Distance (uu) within which friendly NPCs turn to face the player (`UNVERIFIED`).
 const NPC_LOOK_AT_RANGE_UU: f32 = 900.0;
 /// Maximum single-tick `dt_sec` accepted before clamping (`UNVERIFIED` safety bound).
@@ -2095,7 +2172,7 @@ impl ManagedStoryActor {
     }
 
     fn hit_radius_uu(&self) -> f32 {
-        (0.45 * self.archetype.capsule_height_uu()).max(48.0)
+        actor_cylinder_radius_uu(self.archetype)
     }
 
     fn to_pose(&self, marker: Option<StoryNpcMarker>) -> EarlyCampaignActorPose {
@@ -2425,7 +2502,11 @@ impl EarlyCampaignController {
                     StoryActorArchetype::BullymongMonglet,
                     den_pos,
                     face_player_yaw,
-                    ActorVitals { level: 1, max_health: 55.0, max_shield: 0.0 },
+                    ActorVitals {
+                        level: 1,
+                        max_health: bl2_p1_enemy_max_health(1, BULLYMONG_MONGLET_HEALTH_MULT),
+                        max_shield: 0.0,
+                    },
                     None,
                     Some("knuckle_dragger_wave"),
                     gate_flipped && !kd_done,
@@ -4454,6 +4535,8 @@ impl EarlyCampaignController {
                     let post_dist = dist_sq_f64(actor.feet_pos_uu, player_pos_uu)
                         .map(sqrt_f64)
                         .unwrap_or(dist);
+                    let base_attack_damage =
+                        hostile_attack_damage(actor.archetype, actor.level, profile);
                     if post_dist <= attack_range {
                         actor.anim_role = StoryAnimRole::Attack;
                         if dt > 0.0 && actor.attack_cooldown_sec <= 0.0 {
@@ -4462,15 +4545,15 @@ impl EarlyCampaignController {
                             let (attack_kind, dmg) = if actor.archetype == StoryActorArchetype::BossCaptainFlynt
                                 && !is_close_melee
                             {
-                                (StoryAttackKind::IncendiaryFlame, profile.attack_damage)
+                                (StoryAttackKind::IncendiaryFlame, base_attack_damage)
                             } else if is_close_melee && profile.attack_kind == StoryAttackKind::Melee {
-                                (StoryAttackKind::Melee, profile.attack_damage)
+                                (StoryAttackKind::Melee, base_attack_damage)
                             } else if is_close_melee
                                 && actor.archetype == StoryActorArchetype::BossCaptainFlynt
                             {
-                                (StoryAttackKind::Melee, profile.attack_damage * 1.15)
+                                (StoryAttackKind::Melee, base_attack_damage * 1.15)
                             } else {
-                                (profile.attack_kind, profile.attack_damage)
+                                (profile.attack_kind, base_attack_damage)
                             };
                             let origin_z =
                                 actor.feet_pos_uu[2] + 0.62 * actor.archetype.capsule_height_uu();
@@ -4518,7 +4601,7 @@ impl EarlyCampaignController {
                         actor.anim_role = StoryAnimRole::Attack;
                         actor.ranged_cooldown_sec = if actor.is_boss { 4.2 } else { 4.8 };
                         actor.throw_anim_timer_sec = 0.55;
-                        let throw_dmg = (profile.attack_damage * 0.75).max(4.0);
+                        let throw_dmg = (base_attack_damage * 0.75).max(4.0);
                         let origin_z =
                             actor.feet_pos_uu[2] + 0.68 * actor.archetype.capsule_height_uu();
                         hostile_attacks.push(StoryHostileAttack {
@@ -6053,7 +6136,11 @@ fn init_chapter1_glacial(
         StoryActorArchetype::BossKnuckleDragger,
         kd_pos,
         face_player_yaw,
-        ActorVitals { level: 2, max_health: 240.0, max_shield: 0.0 },
+        ActorVitals {
+            level: 2,
+            max_health: bl2_p1_enemy_max_health(2, KNUCKLE_DRAGGER_HEALTH_MULT),
+            max_shield: 0.0,
+        },
         Some(BOSS_ID_KNUCKLE_DRAGGER),
         Some("knuckle_dragger_wave"),
         kd_visible,
@@ -6068,7 +6155,11 @@ fn init_chapter1_glacial(
             [KD_FLANK_MONGLET_FORWARD_OFFSET_UU, -KD_FLANK_MONGLET_LATERAL_OFFSET_UU, 0.0],
         ),
         face_player_yaw,
-        ActorVitals { level: 1, max_health: 55.0, max_shield: 0.0 },
+        ActorVitals {
+            level: 1,
+            max_health: bl2_p1_enemy_max_health(1, BULLYMONG_MONGLET_HEALTH_MULT),
+            max_shield: 0.0,
+        },
         None,
         Some("knuckle_dragger_wave"),
         kd_visible,
@@ -6083,7 +6174,11 @@ fn init_chapter1_glacial(
             [KD_FLANK_MONGLET_FORWARD_OFFSET_UU, KD_FLANK_MONGLET_LATERAL_OFFSET_UU, 0.0],
         ),
         face_player_yaw,
-        ActorVitals { level: 1, max_health: 55.0, max_shield: 0.0 },
+        ActorVitals {
+            level: 1,
+            max_health: bl2_p1_enemy_max_health(1, BULLYMONG_MONGLET_HEALTH_MULT),
+            max_shield: 0.0,
+        },
         None,
         Some("knuckle_dragger_wave"),
         kd_visible,
@@ -6173,7 +6268,11 @@ fn init_chapter2_southern_shelf(
         StoryActorArchetype::BullymongMonglet,
         anchor_yaw(origin, spawn_yaw_rad, [740.0, -140.0, 0.0]),
         face_player_yaw,
-        ActorVitals { level: 2, max_health: 65.0, max_shield: 0.0 },
+        ActorVitals {
+            level: 2,
+            max_health: bl2_p1_enemy_max_health(2, BULLYMONG_MONGLET_HEALTH_MULT),
+            max_shield: 0.0,
+        },
         None,
         Some("liars_berg_wave"),
         wave_alive,
@@ -6184,7 +6283,11 @@ fn init_chapter2_southern_shelf(
         StoryActorArchetype::BullymongMonglet,
         anchor_yaw(origin, spawn_yaw_rad, [780.0, 150.0, 0.0]),
         face_player_yaw,
-        ActorVitals { level: 2, max_health: 65.0, max_shield: 0.0 },
+        ActorVitals {
+            level: 2,
+            max_health: bl2_p1_enemy_max_health(2, BULLYMONG_MONGLET_HEALTH_MULT),
+            max_shield: 0.0,
+        },
         None,
         Some("liars_berg_wave"),
         wave_alive,
@@ -6195,7 +6298,11 @@ fn init_chapter2_southern_shelf(
         StoryActorArchetype::BullymongAdult,
         anchor_yaw(origin, spawn_yaw_rad, [920.0, 0.0, 0.0]),
         face_player_yaw,
-        ActorVitals { level: 3, max_health: 140.0, max_shield: 0.0 },
+        ActorVitals {
+            level: 3,
+            max_health: bl2_p1_enemy_max_health(3, BULLYMONG_ADULT_HEALTH_MULT),
+            max_shield: 0.0,
+        },
         None,
         Some("liars_berg_wave"),
         wave_alive,
@@ -6517,8 +6624,8 @@ struct HostileCombatProfile {
 /// Archetype-tuned hostile locomotion & combat profile (**UNVERIFIED** host combat stand-in).
 const fn hostile_combat_profile(archetype: StoryActorArchetype) -> HostileCombatProfile {
     match archetype {
-        // Level 1 opening minion profile (`UNVERIFIED` host stand-in balanced for unshielded
-        // Level 1 survivability and zero near-camera clipping during the Windshear Waste exchange).
+        // Level 1 opening minion profile (cooked `Init_EnemyNonWeaponDamage` x `GlobalAIDamageScale`
+        // applied damage = ~4.50 at L1; `min_standoff_uu = 185.0` is an UNVERIFIED host near-plane guard).
         StoryActorArchetype::BullymongMonglet | StoryActorArchetype::SkagPup => {
             HostileCombatProfile {
                 move_speed_uu_per_sec: 225.0,
@@ -6527,10 +6634,12 @@ const fn hostile_combat_profile(archetype: StoryActorArchetype) -> HostileCombat
                 attack_range_uu: 260.0,
                 leash_radius_uu: 1_500.0,
                 attack_cooldown_sec: 1.75,
-                attack_damage: 5.0,
+                attack_damage: 4.50,
                 attack_kind: StoryAttackKind::Melee,
             }
         }
+        // Level 3 Adult Bullymong profile (cooked applied melee damage = ~39.77 at L3;
+        // `min_standoff_uu = 210.0` is an UNVERIFIED host near-plane guard).
         StoryActorArchetype::BullymongAdult => HostileCombatProfile {
             move_speed_uu_per_sec: 235.0,
             preferred_range_uu: 230.0,
@@ -6538,11 +6647,11 @@ const fn hostile_combat_profile(archetype: StoryActorArchetype) -> HostileCombat
             attack_range_uu: 290.0,
             leash_radius_uu: 1_600.0,
             attack_cooldown_sec: 1.45,
-            attack_damage: 14.0,
+            attack_damage: 39.77,
             attack_kind: StoryAttackKind::Melee,
         },
-        // Level 2 tutorial boss profile (`UNVERIFIED` host stand-in balanced for unshielded
-        // Level 1 opening survivability without instant FFYL or near-camera penetration).
+        // Level 2 tutorial boss profile (cooked `1.125x` applied melee damage = ~7.77 at L2;
+        // `min_standoff_uu = 255.0` is an UNVERIFIED host near-plane guard).
         StoryActorArchetype::BossKnuckleDragger => HostileCombatProfile {
             move_speed_uu_per_sec: 215.0,
             preferred_range_uu: 275.0,
@@ -6550,7 +6659,7 @@ const fn hostile_combat_profile(archetype: StoryActorArchetype) -> HostileCombat
             attack_range_uu: 340.0,
             leash_radius_uu: 1_800.0,
             attack_cooldown_sec: 2.1,
-            attack_damage: 11.0,
+            attack_damage: 7.77,
             attack_kind: StoryAttackKind::Melee,
         },
         StoryActorArchetype::BanditPsycho => HostileCombatProfile {
@@ -6606,9 +6715,37 @@ const fn hostile_combat_profile(archetype: StoryActorArchetype) -> HostileCombat
     }
 }
 
+/// Returns the level-exact cooked BL2 P1 applied melee damage for Bullymong / Knuckle Dragger
+/// archetypes (`Init_EnemyNonWeaponDamage` x `GlobalAIDamageScale`), falling back to `profile.attack_damage`
+/// for non-PrimalBeast hostiles (**UNVERIFIED** for non-PrimalBeast archetypes).
+fn hostile_attack_damage(
+    archetype: StoryActorArchetype,
+    level: u32,
+    profile: HostileCombatProfile,
+) -> f32 {
+    match archetype {
+        StoryActorArchetype::BullymongMonglet => {
+            bl2_p1_enemy_applied_melee_damage(level, BULLYMONG_MONGLET_MELEE_MULT)
+        }
+        StoryActorArchetype::BossKnuckleDragger => {
+            bl2_p1_enemy_applied_melee_damage(level, KNUCKLE_DRAGGER_MELEE_MULT)
+        }
+        StoryActorArchetype::BullymongAdult => {
+            bl2_p1_enemy_applied_melee_damage(level, BULLYMONG_ADULT_MELEE_MULT)
+        }
+        _ => profile.attack_damage,
+    }
+}
+
 /// Returns `true` when a weapon impact at `hit_pos_uu` (with hit radius `radius_uu`) lands inside
-/// the upper head/face critical hit sphere of a hostile `archetype` standing at `feet_pos_uu`
-/// facing `yaw_rad` (`UNVERIFIED` host crit sphere calibration).
+/// the critical hit region of a hostile `archetype` standing at `feet_pos_uu` facing `yaw_rad`.
+///
+/// For quadruped `PrimalBeast` archetypes (`BullymongMonglet`, `BullymongAdult`,
+/// `BossKnuckleDragger`), tests BOTH:
+/// 1. The upper head slice (upright / roaring stance); and
+/// 2. The forward-offset hunched `Phat_PrimalBeast` `Head` (`R = 22.95 * scale`) and `Neck`
+///    (`R = 30.73 * scale`) crit spheres along the actor's facing vector (`yaw_rad`), with static
+///    world-space pose offsets marked **UNVERIFIED** host approximations until live bone evaluation.
 pub fn is_headshot_hit(
     archetype: StoryActorArchetype,
     feet_pos_uu: [f32; 3],
@@ -6625,6 +6762,12 @@ pub fn is_headshot_hit(
         return false;
     }
     let h = archetype.capsule_height_uu();
+    let yaw = if yaw_rad.is_finite() { f64::from(yaw_rad) } else { 0.0 };
+    let cos_yaw = cos_f64(yaw);
+    let sin_yaw = sin_f64(yaw);
+    // Cap radius contribution so wide AoE ground splashes never falsely register precision crits.
+    let capped_r = f64::from(radius_uu.min(28.0));
+
     let (z_frac, fwd_frac, r_frac, min_r, min_hit_z_frac) = match archetype {
         StoryActorArchetype::BossKnuckleDragger
         | StoryActorArchetype::BullymongAdult
@@ -6632,20 +6775,51 @@ pub fn is_headshot_hit(
         StoryActorArchetype::SkagPup => (0.65, 0.25, 0.22, 18.0, 0.45),
         _ => (0.86, 0.0, 0.18, 18.0, 0.68),
     };
-    if hit_pos_uu[2] < feet_pos_uu[2] + min_hit_z_frac * h {
-        return false;
+
+    if hit_pos_uu[2] >= feet_pos_uu[2] + min_hit_z_frac * h {
+        let fwd = f64::from(fwd_frac * h);
+        let head_center = [
+            (f64::from(feet_pos_uu[0]) + cos_yaw * fwd) as f32,
+            (f64::from(feet_pos_uu[1]) + sin_yaw * fwd) as f32,
+            feet_pos_uu[2] + z_frac * h,
+        ];
+        let head_r = (r_frac * h).max(min_r);
+        let eff_r = f64::from(head_r) + capped_r;
+        if dist_sq_f64(hit_pos_uu, head_center).is_some_and(|d2| d2 <= eff_r * eff_r) {
+            return true;
+        }
     }
-    let yaw = if yaw_rad.is_finite() { f64::from(yaw_rad) } else { 0.0 };
-    let fwd = f64::from(fwd_frac * h);
-    let head_center = [
-        (f64::from(feet_pos_uu[0]) + cos_f64(yaw) * fwd) as f32,
-        (f64::from(feet_pos_uu[1]) + sin_f64(yaw) * fwd) as f32,
-        feet_pos_uu[2] + z_frac * h,
-    ];
-    let head_r = (r_frac * h).max(min_r);
-    // Cap radius contribution so wide AoE ground splashes never falsely register precision crits.
-    let eff_r = f64::from(head_r) + f64::from(radius_uu.min(28.0));
-    dist_sq_f64(hit_pos_uu, head_center).is_some_and(|d2| d2 <= eff_r * eff_r)
+
+    // Quadruped `Phat_PrimalBeast` forward-offset hunched `Head` (`22.95 * scale`) and `Neck`
+    // (`30.73 * scale`) spheres along `yaw_rad`. Static forward/height pose offsets are UNVERIFIED
+    // host approximations; radii are cooked from `Phat_PrimalBeast`.
+    if matches!(
+        archetype,
+        StoryActorArchetype::BossKnuckleDragger
+            | StoryActorArchetype::BullymongAdult
+            | StoryActorArchetype::BullymongMonglet
+    ) && hit_pos_uu[2] >= feet_pos_uu[2] + 0.35 * h
+    {
+        let scale = f64::from(archetype.default_scale());
+        let hunched_spheres = [
+            (0.50_f32, 0.58_f32, f64::from(PRIMAL_BEAST_HEAD_CRIT_RADIUS_UU) * scale),
+            (0.36_f32, 0.62_f32, f64::from(PRIMAL_BEAST_NECK_CRIT_RADIUS_UU) * scale),
+        ];
+        for (sphere_fwd_frac, sphere_z_frac, sphere_r) in hunched_spheres {
+            let fwd = f64::from(sphere_fwd_frac * h);
+            let center = [
+                (f64::from(feet_pos_uu[0]) + cos_yaw * fwd) as f32,
+                (f64::from(feet_pos_uu[1]) + sin_yaw * fwd) as f32,
+                feet_pos_uu[2] + sphere_z_frac * h,
+            ];
+            let eff_r = sphere_r + capped_r;
+            if dist_sq_f64(hit_pos_uu, center).is_some_and(|d2| d2 <= eff_r * eff_r) {
+                return true;
+            }
+        }
+    }
+
+    false
 }
 
 /// Smooth radial standoff push-out speed (uu/s) exceeding player sprint (`594 uu/s`) so hostiles
@@ -7332,7 +7506,7 @@ mod tests {
         assert!(locked_try.level_travel.is_none());
 
         // Defeat Knuckle Dragger -> drops Claptrap's Eye.
-        let dmg_kd = ch1.apply_weapon_damage_at(kd_pos, 90.0, 500.0, &mut ch1_doors);
+        let dmg_kd = ch1.apply_weapon_damage_at(kd_pos, 90.0, 1_000.0, &mut ch1_doors);
         assert!(dmg_kd.defeated_boss_ids.iter().any(|b| b == BOSS_ID_KNUCKLE_DRAGGER));
         assert!(ch1.save_state().is_boss_defeated(BOSS_ID_KNUCKLE_DRAGGER));
         let eye_pos = ch1
@@ -7416,7 +7590,7 @@ mod tests {
             .collect();
         assert_eq!(wave_positions.len(), 3);
         for pos in wave_positions {
-            let res = ch2.apply_weapon_damage_at(pos, 80.0, 400.0, &mut ch2_doors);
+            let res = ch2.apply_weapon_damage_at(pos, 30.0, 600.0, &mut ch2_doors);
             assert!(!res.defeated_actor_ids.is_empty());
         }
         assert_eq!(
@@ -7737,7 +7911,7 @@ mod tests {
         assert!(f_intro.boss_intro_card.is_some());
 
         // Defeat Knuckle Dragger and save BEFORE picking up Claptrap's Eye.
-        let _ = ctrl.apply_weapon_damage_at(kd_pos, 100.0, 500.0, &mut doors);
+        let _ = ctrl.apply_weapon_damage_at(kd_pos, 100.0, 1_000.0, &mut doors);
         let encoded_kv = encode_campaign_kv(ctrl.save_state());
         let decoded_save = decode_campaign_kv(&encoded_kv).expect("decode campaign KV");
         assert_eq!(&decoded_save, ctrl.save_state());
@@ -9309,7 +9483,7 @@ mod tests {
             .map(|a| a.feet_pos_uu)
             .collect();
         for pos in wave_pos {
-            let dmg = ch2.apply_weapon_damage_at(pos, 80.0, 500.0, &mut doors);
+            let dmg = ch2.apply_weapon_damage_at(pos, 30.0, 500.0, &mut doors);
             assert!(dmg.xp_reward > 0);
         }
         let (wp_hl, _) = ch2.active_objective_waypoint().expect("Hammerlock turn-in waypoint");
@@ -9968,10 +10142,11 @@ mod tests {
         assert_eq!(m0.feet_pos_uu, [3150.0, 125.0, 10.0]);
         assert_eq!(m0.home_pos_uu, [3150.0, 125.0, 10.0]);
 
-        // Multi-pellet shotgun hits on the same tick emit at most 1 pain vocal SFX.
+        // Multi-pellet shotgun hits on the same tick emit at most 1 pain vocal SFX
+        // (8 x 3.0 = 24.0 < cooked L1 Monglet 29.10 HP, keeping it alive for the rock-throw check).
         let mut doors = DoorsState::default();
         for _ in 0..8 {
-            let _ = ctrl.apply_weapon_damage_at([3150.0, 125.0, 10.0], 80.0, 5.0, &mut doors);
+            let _ = ctrl.apply_weapon_damage_at([3150.0, 125.0, 10.0], 80.0, 3.0, &mut doors);
         }
         let f = ctrl.step(0.05, [3150.0, 125.0, 10.0], 0.0, &mut doors);
         let pain_count = f
@@ -11176,6 +11351,113 @@ mod tests {
             (crit_out.total_damage_dealt - 20.0).abs() < 1e-3,
             "headshot must apply 2.0x crit multiplier, got {}",
             crit_out.total_damage_dealt
+        );
+    }
+
+    #[test]
+    fn cooked_bullymong_and_knuckle_dragger_stats_cylinder_radii_and_quadruped_crit_spheres() {
+        // 1. Exact BL2 P1 1-player Init_EnemyHealth outputs.
+        let l1_monglet_hp = bl2_p1_enemy_max_health(1, BULLYMONG_MONGLET_HEALTH_MULT);
+        let l2_monglet_hp = bl2_p1_enemy_max_health(2, BULLYMONG_MONGLET_HEALTH_MULT);
+        let l1_brat_hp = bl2_p1_enemy_max_health(1, BULLYMONG_BRAT_HEALTH_MULT);
+        let l2_brat_hp = bl2_p1_enemy_max_health(2, BULLYMONG_BRAT_HEALTH_MULT);
+        let l3_adult_hp = bl2_p1_enemy_max_health(3, BULLYMONG_ADULT_HEALTH_MULT);
+        let l2_kd_hp = bl2_p1_enemy_max_health(2, KNUCKLE_DRAGGER_HEALTH_MULT);
+        assert!((l1_monglet_hp - 29.103).abs() < 0.02, "L1 Monglet HP={l1_monglet_hp}");
+        assert!((l2_monglet_hp - 33.531).abs() < 0.02, "L2 Monglet HP={l2_monglet_hp}");
+        assert!((l1_brat_hp - 116.413).abs() < 0.05, "L1 Brat HP={l1_brat_hp}");
+        assert!((l2_brat_hp - 134.126).abs() < 0.05, "L2 Brat HP={l2_brat_hp}");
+        assert!((l3_adult_hp - 463.430).abs() < 0.1, "L3 Adult HP={l3_adult_hp}");
+        assert!((l2_kd_hp - 804.753).abs() < 0.1, "L2 KD HP={l2_kd_hp}");
+
+        // 2. Exact BL2 P1 Init_EnemyNonWeaponDamage x GlobalAIDamageScale applied melee damage.
+        let l1_monglet_dmg = bl2_p1_enemy_applied_melee_damage(1, BULLYMONG_MONGLET_MELEE_MULT);
+        let l2_monglet_dmg = bl2_p1_enemy_applied_melee_damage(2, BULLYMONG_MONGLET_MELEE_MULT);
+        let l2_kd_dmg = bl2_p1_enemy_applied_melee_damage(2, KNUCKLE_DRAGGER_MELEE_MULT);
+        let l3_adult_dmg = bl2_p1_enemy_applied_melee_damage(3, BULLYMONG_ADULT_MELEE_MULT);
+        assert!((l1_monglet_dmg - 4.495).abs() < 0.01, "L1 Monglet dmg={l1_monglet_dmg}");
+        assert!((l2_monglet_dmg - 5.179).abs() < 0.01, "L2 Monglet dmg={l2_monglet_dmg}");
+        assert!((l2_kd_dmg - 7.769).abs() < 0.01, "L2 KD dmg={l2_kd_dmg}");
+        assert!((l3_adult_dmg - 39.766).abs() < 0.02, "L3 Adult dmg={l3_adult_dmg}");
+
+        // 3. Exact cooked CylinderComponent radii.
+        assert_eq!(actor_cylinder_radius_uu(StoryActorArchetype::BullymongMonglet), 64.0);
+        assert_eq!(actor_cylinder_radius_uu(StoryActorArchetype::BossKnuckleDragger), 100.0);
+        assert_eq!(actor_cylinder_radius_uu(StoryActorArchetype::BullymongAdult), 150.0);
+
+        // 4. Verify live Chapter 1 controller actors carry exact cooked HP and melee damage,
+        //    and hunched quadruped Head + Neck crit spheres register 2.0x crits cleanly.
+        let mut save = CampaignSaveState::new_game_opening();
+        save.mark_story_flag(FLAG_GOT_FIRST_GUN);
+        save.mark_story_flag(FLAG_GLACIAL_GATE_UNLOCKED);
+        save.record_boss_intro_shown(BOSS_ID_KNUCKLE_DRAGGER);
+        let mut doors = DoorsState::empty();
+        let mut ctrl = EarlyCampaignController::for_map(
+            "Glacial_P",
+            [0.0, 0.0, 0.0],
+            save,
+            LevelTravelPortalSet::empty(),
+        );
+        let kd = ctrl.actors.iter().find(|a| a.id == "knuckle_dragger").expect("KD").clone();
+        let m1 = ctrl.actors.iter().find(|a| a.id == "glacial_monglet_1").expect("m1").clone();
+        assert!((kd.max_health - l2_kd_hp).abs() < 1e-3);
+        assert!((m1.max_health - l1_monglet_hp).abs() < 1e-3);
+
+        // Forward-offset hunched Phat_PrimalBeast Head (R=22.95*scale) and Neck (R=30.73*scale)
+        // spheres along yaw_rad register 2.0x crits, while back-torso hits stay non-critical.
+        let h = kd.archetype.capsule_height_uu();
+        let cx = cos_f64(f64::from(kd.yaw_rad));
+        let sy = sin_f64(f64::from(kd.yaw_rad));
+        let hunched_head = [
+            kd.feet_pos_uu[0] + (cx * f64::from(0.50 * h)) as f32,
+            kd.feet_pos_uu[1] + (sy * f64::from(0.50 * h)) as f32,
+            kd.feet_pos_uu[2] + 0.58 * h,
+        ];
+        let hunched_neck = [
+            kd.feet_pos_uu[0] + (cx * f64::from(0.36 * h)) as f32,
+            kd.feet_pos_uu[1] + (sy * f64::from(0.36 * h)) as f32,
+            kd.feet_pos_uu[2] + 0.62 * h,
+        ];
+        let rear_back = [
+            kd.feet_pos_uu[0] - (cx * f64::from(0.25 * h)) as f32,
+            kd.feet_pos_uu[1] - (sy * f64::from(0.25 * h)) as f32,
+            kd.feet_pos_uu[2] + 0.52 * h,
+        ];
+        assert!(is_headshot_hit(kd.archetype, kd.feet_pos_uu, kd.yaw_rad, hunched_head, 6.0));
+        assert!(is_headshot_hit(kd.archetype, kd.feet_pos_uu, kd.yaw_rad, hunched_neck, 6.0));
+        assert!(!is_headshot_hit(kd.archetype, kd.feet_pos_uu, kd.yaw_rad, rear_back, 6.0));
+
+        let head_out = ctrl.apply_weapon_damage_at(hunched_head, 6.0, 15.0, &mut doors);
+        assert!(head_out.is_critical);
+        assert!((head_out.total_damage_dealt - 30.0).abs() < 1e-3);
+
+        let neck_out = ctrl.apply_weapon_damage_at(hunched_neck, 6.0, 15.0, &mut doors);
+        assert!(neck_out.is_critical);
+        assert!((neck_out.total_damage_dealt - 30.0).abs() < 1e-3);
+
+        // Verify emitted melee attack damage matches exact cooked values (KD=7.77, Monglet=4.50).
+        let melee_stand = [kd.feet_pos_uu[0] - 260.0, kd.feet_pos_uu[1], kd.feet_pos_uu[2]];
+        let mut kd_melee_seen = None;
+        let mut monglet_melee_seen = None;
+        for _ in 0..80 {
+            let f = ctrl.step(0.05, melee_stand, 0.0, &mut doors);
+            for atk in &f.hostile_attacks {
+                if atk.kind == StoryAttackKind::Melee {
+                    if atk.source_id == "knuckle_dragger" {
+                        kd_melee_seen = Some(atk.damage);
+                    } else if atk.source_id.starts_with("glacial_monglet_") {
+                        monglet_melee_seen = Some(atk.damage);
+                    }
+                }
+            }
+        }
+        assert!(
+            kd_melee_seen.is_some_and(|d| (d - l2_kd_dmg).abs() < 1e-3),
+            "KD melee damage must match cooked 7.77, got {kd_melee_seen:?}"
+        );
+        assert!(
+            monglet_melee_seen.is_some_and(|d| (d - l1_monglet_dmg).abs() < 1e-3),
+            "L1 Monglet melee damage must match cooked 4.50, got {monglet_melee_seen:?}"
         );
     }
 }

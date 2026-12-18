@@ -1408,9 +1408,53 @@ pub struct Gun {
     per_shot_accuracy_impulse: f64,
     /// Current ADS zoom effect in `0.0..=1.0` (`0.0` hip, `1.0` full ADS: pool cone vanishes by `1 - zoom_effect`).
     zoom_effect: f64,
+    /// Current controller FOV angle in degrees for `AddWeaponKick` `fov_ratio = tan(cur/2) / tan(def/2)`.
+    current_fov_deg: f64,
+    /// Reference `DefaultFOV` angle in degrees for `AddWeaponKick` (`BL2_GLOBAL_DEFAULT_FOV_DEG = 70.0`).
+    default_fov_deg: f64,
     /// Deterministic shot sequence counter for kick split draws without perturbing `CrtStream::FiringSpread`.
     kick_shot_seq: u64,
 }
+
+/// Computes Borderlands 2's `AddWeaponKick` FOV scaling factor
+/// `tan(current_fov_rad * 0.5) / tan(default_fov_rad * 0.5)` (`NATIVE_WEAPON_FIRING.md` section 1.6).
+pub fn kick_fov_ratio(current_fov_deg: f64, default_fov_deg: f64) -> f64 {
+    if !(current_fov_deg.is_finite()
+        && default_fov_deg.is_finite()
+        && current_fov_deg > 1.0
+        && current_fov_deg < 179.0
+        && default_fov_deg > 1.0
+        && default_fov_deg < 179.0)
+    {
+        return 1.0;
+    }
+    let num = tan_f64(current_fov_deg.to_radians() * 0.5);
+    let den = tan_f64(default_fov_deg.to_radians() * 0.5);
+    if num.is_finite() && den.is_finite() && den > 1e-9 {
+        (num / den).clamp(0.05, 4.0)
+    } else {
+        1.0
+    }
+}
+
+/// Exact cooked `Startup.upk` Pistol `KickData` (`WeaponKickUp = 1.0`, `WeaponKickDown = 0.1`,
+/// `WeaponKickLeft = 1.0`, `WeaponKickRight = 1.0`, `MinimumVerticalPercentage = 0.4`,
+/// `MinimumHorizontalPercentage = 0.0`, `WeaponKickSpeed = 15.0`,
+/// `WeaponKickRecoveryTime = 0.30`, `WeaponKickZoomMultiplier = 1.4`).
+pub const COOKED_PISTOL_KICK_DATA: KickData = KickData {
+    up: 1.0,
+    down: 0.1,
+    left: 1.0,
+    right: 1.0,
+    min_vertical: 0.4,
+    min_horizontal: 0.0,
+    speed: 15.0,
+    recovery_time: 0.30,
+    zoom_multiplier: 1.4,
+};
+
+/// Exact cooked Dahl Pistol `PerShotAccuracyImpulse` in degrees (`Startup.upk`).
+pub const COOKED_DAHL_PISTOL_IMPULSE_DEG: f64 = 2.5;
 
 /// The refire time counts as up within this much of zero, seconds: an interval that is a whole number of steps
 /// (0.25 s at 1/60 s) would otherwise fire one step late on the rounding of the repeated subtraction. A numeric
@@ -1450,19 +1494,11 @@ impl Gun {
             pending_tediore_throw: None,
             accuracy_pool: AccuracyPool::default(),
             kick: Kick::default(),
-            kick_data: KickData {
-                up: 1.0,
-                down: 0.0,
-                left: 0.5,
-                right: 0.5,
-                min_vertical: 0.5,
-                min_horizontal: 0.0,
-                speed: 8.0,
-                recovery_time: 0.35,
-                zoom_multiplier: 1.0,
-            },
-            per_shot_accuracy_impulse: 2.5,
+            kick_data: COOKED_PISTOL_KICK_DATA,
+            per_shot_accuracy_impulse: COOKED_DAHL_PISTOL_IMPULSE_DEG,
             zoom_effect: 0.0,
+            current_fov_deg: f64::from(BL2_GLOBAL_DEFAULT_FOV_DEG),
+            default_fov_deg: f64::from(BL2_GLOBAL_DEFAULT_FOV_DEG),
             kick_shot_seq: 0,
         }
     }
@@ -1616,6 +1652,22 @@ impl Gun {
         if zoom_effect.is_finite() {
             self.zoom_effect = zoom_effect.clamp(0.0, 1.0);
         }
+    }
+
+    /// Updates `(current_fov_deg, default_fov_deg)` used to compute `AddWeaponKick`'s exact
+    /// `fov_ratio = tan(current_fov_rad * 0.5) / tan(default_fov_rad * 0.5)` (`NATIVE_WEAPON_FIRING.md` section 1.6).
+    pub fn set_fov_deg(&mut self, current_fov_deg: f64, default_fov_deg: f64) {
+        if current_fov_deg.is_finite() && current_fov_deg > 1.0 && current_fov_deg < 179.0 {
+            self.current_fov_deg = current_fov_deg;
+        }
+        if default_fov_deg.is_finite() && default_fov_deg > 1.0 && default_fov_deg < 179.0 {
+            self.default_fov_deg = default_fov_deg;
+        }
+    }
+
+    /// Current `AddWeaponKick` FOV scale `tan(current_fov_rad * 0.5) / tan(default_fov_rad * 0.5)`.
+    pub fn kick_fov_ratio(&self) -> f64 {
+        kick_fov_ratio(self.current_fov_deg, self.default_fov_deg)
     }
 
     /// Advances [`AccuracyPool`] and [`Kick`] by `dt` seconds without advancing trigger cooldowns.
@@ -1928,9 +1980,10 @@ impl Gun {
             let impulse = self.per_shot_accuracy_impulse;
             self.accuracy_pool.impulse(impulse);
             let kick_ru = Kick::amount(impulse, self.zoom_effect, self.kick_data.zoom_multiplier);
+            let fov_ratio = self.kick_fov_ratio();
             let r2 = if self.kick_shot_seq.is_multiple_of(2) { 0.75 } else { 0.25 };
             self.kick_shot_seq = self.kick_shot_seq.wrapping_add(1);
-            self.kick.add(kick_ru, &self.kick_data, 1.0, 0.85, r2);
+            self.kick.add(kick_ru, &self.kick_data, fov_ratio, 0.85, r2);
 
             if let Some(ref mut ammo) = self.ammo {
                 if ammo.shot_cost > 0 {
@@ -3078,6 +3131,23 @@ impl AdsState {
         self.effective_fov_deg_with_aspect(base_fov_deg, BL2_DEFAULT_ASPECT_RATIO)
     }
 
+    /// Controller `GetFOVAngle()` in BL2's native un-widened angle space (`BL2_GLOBAL_DEFAULT_FOV_DEG = 70.0°` at
+    /// hip down to `zoom_fov_deg` at full ADS over `ZoomedFOVLerpPct = 0.35`), for `AddWeaponKick`'s
+    /// `fov_ratio = tan(FOV / 2) / tan(DefaultFOV / 2)` (`NATIVE_WEAPON_FIRING.md` section 1.6).
+    pub fn bl2_fov_angle_deg(&self) -> f64 {
+        let base = f64::from(BL2_GLOBAL_DEFAULT_FOV_DEG);
+        let zoom = if self.zoom_fov_deg.is_finite() && self.zoom_fov_deg > 1.0 && self.zoom_fov_deg < 179.0 {
+            f64::from(self.zoom_fov_deg)
+        } else {
+            return base;
+        };
+        let b = self.zoom_effect();
+        let start = 1.0 - ADS_FOV_LERP_PCT;
+        let fov_t = ((b - start) / ADS_FOV_LERP_PCT).clamp(0.0, 1.0);
+        let s = f64::from(smoothstep_01(fov_t));
+        base + (zoom - base) * s
+    }
+
     /// Player accuracy-pool spread multiplier (`1.0 - ZoomEffect`: `1.0` at hip, vanishing to `0.0` at full ADS;
     /// `NATIVE_WEAPON_TRIGGER_AMMO.md` section 4A).
     pub fn spread_multiplier(&self) -> f32 {
@@ -4191,5 +4261,39 @@ mod firing_profile_tests {
         let zoomed_off = gun.accuracy_pool_offset(0.1, 0.9);
         assert_eq!(zoomed_off.pitch, 0.0);
         assert_eq!(zoomed_off.yaw, 0.0);
+    }
+
+    #[test]
+    fn cooked_pistol_kick_data_and_fov_ratio_scale_view_kick() {
+        let stats = WeaponStats::new(15.0, 0.20, Some(1.0), Some(4500.0));
+        let mut hip_gun = Gun::new(Ok(stats.clone()));
+        assert_eq!(*hip_gun.kick_data(), COOKED_PISTOL_KICK_DATA);
+        assert_eq!(hip_gun.kick_data().speed, 15.0);
+        assert_eq!(hip_gun.kick_data().recovery_time, 0.30);
+        assert_eq!(hip_gun.kick_data().zoom_multiplier, 1.4);
+        assert_eq!(hip_gun.kick_data().down, 0.1);
+        assert_eq!(hip_gun.kick_data().left, 1.0);
+        assert_eq!(hip_gun.kick_data().right, 1.0);
+        assert_eq!(hip_gun.kick_data().min_vertical, 0.4);
+        assert_eq!(hip_gun.kick_data().min_horizontal, 0.0);
+        assert!((hip_gun.kick_fov_ratio() - 1.0).abs() < 1e-9);
+
+        let mut ads_gun = Gun::new(Ok(stats));
+        ads_gun.set_zoom_effect(1.0);
+        ads_gun.set_fov_deg(50.0, 70.0);
+        let expected_fov_ratio = tan_f64(25.0_f64.to_radians()) / tan_f64(35.0_f64.to_radians());
+        assert!((ads_gun.kick_fov_ratio() - expected_fov_ratio).abs() < 1e-9);
+
+        let world = CollisionWorld::new(Vec::new());
+        assert!(hip_gun.step(&world, true, [0.0; 3], Rotator::default(), 1.0 / 60.0, 1).is_some());
+        assert!(ads_gun.step(&world, true, [0.0; 3], Rotator::default(), 1.0 / 60.0, 1).is_some());
+
+        // Net ADS factor = fov_ratio * zoom_multiplier (0.66596 * 1.4 = 0.93234).
+        let ratio = ads_gun.kick().target_pitch / hip_gun.kick().target_pitch;
+        assert!(
+            (ratio - expected_fov_ratio * 1.4).abs() < 1e-6,
+            "ADS/hip kick ratio must match fov_ratio * zoom_multiplier ({}), got {ratio}",
+            expected_fov_ratio * 1.4
+        );
     }
 }
