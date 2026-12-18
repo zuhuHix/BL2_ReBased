@@ -869,12 +869,28 @@ impl Scene {
             predecoded_meshes: DetMap::new(),
         };
 
+        struct MaterialsArrayTyper;
+        impl props::ArrayTyper for MaterialsArrayTyper {
+            fn element(
+                &self,
+                _scope: &props::ArrayScope<'_>,
+                property: &str,
+            ) -> Option<props::ElementType> {
+                if property.eq_ignore_ascii_case("Materials") {
+                    Some(props::ElementType::Object)
+                } else {
+                    None
+                }
+            }
+        }
+
         struct TemplateComp {
             comp_exp: i32,
             comp_leaf: String,
             mesh_ref: i32,
             mesh_path: String,
             component_pose: ComponentPose,
+            materials: Vec<Option<String>>,
         }
 
         let mut def_templates_cache: DetMap<(PackageId, i32), Vec<TemplateComp>> = DetMap::new();
@@ -893,8 +909,18 @@ impl Scene {
                     mesh_path: String,
                     mesh_leaf_lower: String,
                     component_pose: ComponentPose,
+                    material_refs: Vec<i32>,
+                    material_paths_lower: Vec<String>,
                     rot_mag: i64,
                 }
+                let def_path_lower = loader
+                    .defs
+                    .packages()
+                    .get(wio.def_pkg)
+                    .path_of(wio.def_exp)
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                let is_generic_button = def_path_lower.contains("genericbutton");
                 let mut raws: Vec<RawComp> = Vec::new();
                 {
                     let pkg = loader.defs.packages().get(wio.def_pkg);
@@ -912,7 +938,7 @@ impl Scene {
                             pkg,
                             comp_exp,
                             PropertyPrefix::Component.bytes(),
-                            &NoArrayTypes,
+                            &MaterialsArrayTyper,
                         ) else {
                             continue;
                         };
@@ -944,6 +970,17 @@ impl Scene {
                         {
                             continue;
                         }
+                        let material_refs = io_prop_object_array(&stream.entries, "Materials");
+                        let material_paths_lower = material_refs
+                            .iter()
+                            .filter_map(|&mref| {
+                                if mref == 0 {
+                                    None
+                                } else {
+                                    pkg.path_of(mref).ok().map(|p| p.to_ascii_lowercase())
+                                }
+                            })
+                            .collect();
                         let rot_mag = i64::from(rotation.pitch).abs()
                             + i64::from(rotation.yaw).abs()
                             + i64::from(rotation.roll).abs();
@@ -964,26 +1001,79 @@ impl Scene {
                                 scale,
                                 scale3d,
                             },
+                            material_refs,
+                            material_paths_lower,
                             rot_mag,
                         });
                     }
                 }
+                let generic_button_priority = |r: &RawComp| -> u8 {
+                    let has_kw = |kw: &str| {
+                        r.material_paths_lower.iter().any(|p| p.contains(kw))
+                    };
+                    match r.mesh_leaf_lower.as_str() {
+                        "buttonred" => {
+                            if has_kw("redglow") {
+                                0
+                            } else if has_kw("glow") {
+                                1
+                            } else if !r.material_refs.is_empty() {
+                                2
+                            } else {
+                                3
+                            }
+                        }
+                        "buttongreen" => {
+                            if has_kw("greenglow") {
+                                0
+                            } else if has_kw("glow") {
+                                1
+                            } else if !r.material_refs.is_empty() {
+                                2
+                            } else {
+                                3
+                            }
+                        }
+                        "button" => {
+                            if has_kw("dim") {
+                                0
+                            } else if !r.material_refs.is_empty() {
+                                1
+                            } else {
+                                2
+                            }
+                        }
+                        _ => 0,
+                    }
+                };
                 let has_button_red = raws.iter().any(|r| r.mesh_leaf_lower == "buttonred");
                 let mut by_slot: DetMap<(String, i32, i32, i32), RawComp> = DetMap::new();
                 for r in raws {
-                    if has_button_red && r.mesh_leaf_lower == "buttongreen" {
+                    // For `GenericButton`, preserve housing (`Button`), glowing red bulb (`ButtonRed`),
+                    // AND glowing green bulb (`ButtonGreen`) so the host can swap red <-> green bulbs.
+                    if !is_generic_button && has_button_red && r.mesh_leaf_lower == "buttongreen" {
                         continue;
                     }
-                    let qx = (r.component_pose.translation[0] * 2.0).round() as i32;
-                    let qy = (r.component_pose.translation[1] * 2.0).round() as i32;
-                    let qz = (r.component_pose.translation[2] * 2.0).round() as i32;
-                    let slot_key = (r.mesh_path.to_ascii_lowercase(), qx, qy, qz);
-                    match by_slot.get(&slot_key) {
-                        Some(prev)
-                            if (prev.rot_mag, prev.comp_exp) <= (r.rot_mag, r.comp_exp) => {}
-                        _ => {
-                            by_slot.insert(slot_key, r);
+                    let slot_key = if is_generic_button {
+                        // Collapse depressed/extended button states into one housing (`Button`),
+                        // one glowing red bulb (`ButtonRed`), and one glowing green bulb (`ButtonGreen`).
+                        (r.mesh_path.to_ascii_lowercase(), 0, 0, 0)
+                    } else {
+                        let qx = (r.component_pose.translation[0] * 2.0).round() as i32;
+                        let qy = (r.component_pose.translation[1] * 2.0).round() as i32;
+                        let qz = (r.component_pose.translation[2] * 2.0).round() as i32;
+                        (r.mesh_path.to_ascii_lowercase(), qx, qy, qz)
+                    };
+                    let keep_prev = match by_slot.get(&slot_key) {
+                        Some(prev) if is_generic_button => {
+                            (generic_button_priority(prev), prev.rot_mag, prev.comp_exp)
+                                <= (generic_button_priority(&r), r.rot_mag, r.comp_exp)
                         }
+                        Some(prev) => (prev.rot_mag, prev.comp_exp) <= (r.rot_mag, r.comp_exp),
+                        None => false,
+                    };
+                    if !keep_prev {
+                        by_slot.insert(slot_key, r);
                     }
                 }
                 let mut chosen: Vec<RawComp> = by_slot.into_values().collect();
@@ -997,12 +1087,32 @@ impl Scene {
                             .get(&decoded_path)
                             .is_some_and(|m| matches!(m.status, MeshStatus::Decoded(_)))
                     {
+                        let mut materials = Vec::with_capacity(r.material_refs.len());
+                        for &mat_ref in &r.material_refs {
+                            if mat_ref == 0 {
+                                materials.push(None);
+                                continue;
+                            }
+                            let mat_res = if mat_ref < 0
+                                && let Ok(Some((mat_pkg, mat_exp))) =
+                                    loader.in_levels(wio.def_pkg, mat_ref)
+                            {
+                                loader.section_material(mat_pkg, mat_exp)
+                            } else {
+                                loader.section_material(wio.def_pkg, mat_ref)
+                            };
+                            match mat_res {
+                                Ok(mat_path) => materials.push(mat_path),
+                                Err(_) => materials.push(None),
+                            }
+                        }
                         resolved_templates.push(TemplateComp {
                             comp_exp: r.comp_exp,
                             comp_leaf: r.comp_leaf,
                             mesh_ref: r.mesh_ref,
                             mesh_path: decoded_path,
                             component_pose: r.component_pose,
+                            materials,
                         });
                     }
                 }
@@ -1031,7 +1141,7 @@ impl Scene {
                                 hidden_game: false,
                                 owner_hidden: false,
                             },
-                            materials: Vec::new(),
+                            materials: tmpl.materials.clone(),
                         },
                     );
                     added += 1;
@@ -3369,6 +3479,158 @@ mod parallel_scene_tests {
     }
 
     #[test]
+    fn synthesize_generic_button_preserves_materials_and_emits_both_bulbs() {
+        let dir = TempDir::new("generic-button-synth");
+        let core = core_pkg();
+        let engine = engine_pkg();
+
+        // Synthetic WillowGame.upk declaring WillowInteractiveObject & InteractiveObjectDefinition.
+        let willow = {
+            let mut d = Declarations::new(&["Object"]);
+            let core_pkg = d.p.add_import("Core", "Package", 0, "Core");
+            let obj_cls = d.p.add_import("Core", "Class", core_pkg, "Object");
+            let eng_pkg = d.p.add_import("Core", "Package", 0, "Engine");
+            let actor_cls = d.p.add_import("Core", "Class", eng_pkg, "Actor");
+            let iodef = d.cls("InteractiveObjectDefinition", obj_cls);
+            d.default_object(iodef, "InteractiveObjectDefinition");
+            let wio = d.cls("WillowInteractiveObject", actor_cls);
+            d.prop("Object", wio, "InteractiveObjectDefinition", iodef);
+            d.default_object(wio, "WillowInteractiveObject");
+            d.build()
+        };
+
+        let level_bytes = {
+            let mut p = PackageBuilder::new_empty();
+            let core_imp = p.add_import("Core", "Package", 0, "Core");
+            let eng_imp = p.add_import("Core", "Package", 0, "Engine");
+            let wg_imp = p.add_import("Core", "Package", 0, "WillowGame");
+            let pkg_cls = p.add_import("Core", "Class", core_imp, "Package");
+            let world_cls = p.add_import("Core", "Class", eng_imp, "World");
+            let level_cls = p.add_import("Core", "Class", eng_imp, "Level");
+            let smc_cls = p.add_import("Core", "Class", eng_imp, "StaticMeshComponent");
+            let sm_cls = p.add_import("Core", "Class", eng_imp, "StaticMesh");
+            let mat_cls = p.add_import("Core", "Class", eng_imp, "Material");
+            let wio_cls = p.add_import("Core", "Class", wg_imp, "WillowInteractiveObject");
+            let iodef_cls = p.add_import("Core", "Class", wg_imp, "InteractiveObjectDefinition");
+
+            let make_exp = |p: &mut PackageBuilder, cls: i32, name: &str, outer: i32, data: Vec<u8>| {
+                let mut e = Export::new(cls, name, data);
+                e.outer = outer;
+                p.add_export_with(e)
+            };
+            let empty_obj = |p: &mut PackageBuilder| {
+                let mut b = vec![0u8; 4];
+                b.extend(p.none());
+                b
+            };
+
+            let world_data = empty_obj(&mut p);
+            let world = make_exp(&mut p, world_cls, "TheWorld", 0, world_data);
+            let level_data = empty_obj(&mut p);
+            let level = make_exp(&mut p, level_cls, "PersistentLevel", world, level_data);
+
+            let sw_group_data = empty_obj(&mut p);
+            let sw_group = make_exp(&mut p, pkg_cls, "SynthSwitches", 0, sw_group_data);
+            let mat_dim_data = empty_obj(&mut p);
+            let mat_dim = make_exp(&mut p, mat_cls, "Mati_Button_Dim", sw_group, mat_dim_data);
+            let mat_red_data = empty_obj(&mut p);
+            let mat_red = make_exp(&mut p, mat_cls, "Mati_Button_RedGlow", sw_group, mat_red_data);
+            let mat_green_data = empty_obj(&mut p);
+            let mat_green = make_exp(&mut p, mat_cls, "Mati_Button_GreenGlow", sw_group, mat_green_data);
+
+            let mesh_housing_data = synthetic_mesh_payload(&mut p, mat_dim, 10.0, 0);
+            let mesh_housing = make_exp(&mut p, sm_cls, "Button", sw_group, mesh_housing_data);
+            let mesh_red_data = synthetic_mesh_payload(&mut p, mat_dim, 5.0, 0);
+            let mesh_red = make_exp(&mut p, sm_cls, "ButtonRed", sw_group, mesh_red_data);
+            let mesh_green_data = synthetic_mesh_payload(&mut p, mat_dim, 5.0, 0);
+            let mesh_green = make_exp(&mut p, sm_cls, "ButtonGreen", sw_group, mesh_green_data);
+
+            let iodef_data = empty_obj(&mut p);
+            let iodef = make_exp(&mut p, iodef_cls, "GenericButton", sw_group, iodef_data);
+
+            let make_tmpl_comp =
+                |p: &mut PackageBuilder, name: &str, mesh: i32, mat: i32, z_offset: f32| {
+                    let mut b = vec![0u8; 8];
+                    b.extend(p.object_tag("StaticMesh", mesh));
+                    b.extend(p.array_tag("Materials", 1, &mat.to_le_bytes()));
+                    if z_offset != 0.0 {
+                        b.extend(p.struct_tag("Translation", "Vector", &f32s(&[0.0, 0.0, z_offset])));
+                    }
+                    b.extend(p.none());
+                    make_exp(p, smc_cls, name, iodef, b)
+                };
+            make_tmpl_comp(&mut p, "StaticMeshComponent_Housing", mesh_housing, mat_dim, 0.0);
+            // Put dim/offset variants before glowing variants to verify GenericButton collapses states
+            // per mesh and prefers the glowing red & green bulbs.
+            make_tmpl_comp(&mut p, "StaticMeshComponent_RedDim", mesh_red, mat_dim, -2.0);
+            make_tmpl_comp(&mut p, "StaticMeshComponent_RedGlow", mesh_red, mat_red, 0.0);
+            make_tmpl_comp(&mut p, "StaticMeshComponent_GreenDim", mesh_green, mat_dim, -2.0);
+            make_tmpl_comp(&mut p, "StaticMeshComponent_GreenGlow", mesh_green, mat_green, 0.0);
+
+            let mut wio_data = vec![0u8; 26];
+            wio_data.extend(p.object_tag("InteractiveObjectDefinition", iodef));
+            wio_data.extend(p.struct_tag("Location", "Vector", &f32s(&[100.0, 200.0, 50.0])));
+            wio_data.extend(p.none());
+            make_exp(&mut p, wio_cls, "WillowInteractiveObject_0", level, wio_data);
+
+            p.build()
+        };
+
+        let root = dir.0.join("run");
+        let files: [(&str, &[u8]); 4] = [
+            ("Core.upk", &core),
+            ("Engine.upk", &engine),
+            ("WillowGame.upk", &willow),
+            ("ButtonTest_P.upk", &level_bytes),
+        ];
+        let mut defs = DefStore::from_synthetic(
+            &root,
+            &files,
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .expect("synthetic DefStore");
+        let mut space = ObjectSpace::new();
+        let map = PackageName::parse("ButtonTest_P").unwrap();
+        let mut scene = Scene::load(&mut defs, &mut space, &SceneAssets::new(&root), &map)
+            .expect("Scene::load");
+        let added = scene
+            .synthesize_interactive_object_definition_placements(&mut defs, &mut space)
+            .expect("synthesize");
+        assert_eq!(added, 3, "GenericButton must emit housing + red bulb + green bulb");
+
+        let find_mesh = |leaf: &str| {
+            scene
+                .placements
+                .values()
+                .find(|p| {
+                    p.mesh
+                        .rsplit('.')
+                        .next()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(leaf))
+                })
+                .cloned()
+        };
+        let housing = find_mesh("Button").expect("housing placement");
+        let red = find_mesh("ButtonRed").expect("red bulb placement");
+        let green = find_mesh("ButtonGreen").expect("green bulb placement");
+
+        let mat_of = |p: &super::Placement| {
+            p.materials
+                .first()
+                .and_then(|m| m.as_deref())
+                .unwrap_or("")
+                .to_string()
+        };
+        assert!(mat_of(&housing).ends_with("Mati_Button_Dim"), "housing mat={}", mat_of(&housing));
+        assert!(mat_of(&red).ends_with("Mati_Button_RedGlow"), "red mat={}", mat_of(&red));
+        assert!(mat_of(&green).ends_with("Mati_Button_GreenGlow"), "green mat={}", mat_of(&green));
+        assert!(scene.materials.contains_key(mat_of(&housing).as_str()));
+        assert!(scene.materials.contains_key(mat_of(&red).as_str()));
+        assert!(scene.materials.contains_key(mat_of(&green).as_str()));
+    }
+
+    #[test]
     #[ignore = "requires local Borderlands 2 installation"]
     fn real_install_glacial_synthesizes_cabinet_button_bank_and_stash() {
         let root = std::env::var_os("OPENWILLOW_BL2")
@@ -3429,6 +3691,29 @@ fn io_prop_object(entries: &[ow_package::props::PropEntry], name: &str) -> Optio
             None
         }
     })
+}
+
+fn io_prop_object_array(entries: &[ow_package::props::PropEntry], name: &str) -> Vec<i32> {
+    entries
+        .iter()
+        .find_map(|e| {
+            if e.name.eq_ignore_ascii_case(name)
+                && let PropValue::Array(items) = &e.value
+            {
+                Some(
+                    items
+                        .iter()
+                        .map(|v| match v {
+                            PropValue::Object(r) => *r,
+                            _ => 0,
+                        })
+                        .collect(),
+                )
+            } else {
+                None
+            }
+        })
+        .unwrap_or_default()
 }
 
 fn io_prop_float(entries: &[ow_package::props::PropEntry], name: &str) -> Option<f32> {

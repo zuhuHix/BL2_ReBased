@@ -208,6 +208,7 @@ pub fn build_with_options(
 ) -> LevelCollision {
     let mut census = CollisionCensus::default();
     let mut bodies: DetMap<String, BodyState> = DetMap::new();
+    let mut use_simple_box_cache: DetMap<String, Option<bool>> = DetMap::new();
     let mut brushes = Vec::new();
     let mut placement_sources: DetMap<ExportKey, u32> = DetMap::new();
     let mut extra_source_labels: DetMap<u32, String> = DetMap::new();
@@ -268,7 +269,18 @@ pub fn build_with_options(
             bodies.insert(placement.mesh.clone(), state);
         }
         let source = u32::try_from(placement_idx).unwrap_or(u32::MAX);
-        let fallback_needed = match bodies.get(placement.mesh.as_str()) {
+        // When `per_poly_fallback` is enabled, honor `Engine.StaticMesh.UseSimpleBoxCollision = False`
+        // (hollow doorways/archways whose `RB_BodySetup` is a single solid box/convex hull) by emitting
+        // per-polygon LOD 0 triangles instead of sealing the opening. Kept inactive for `walk_default()`
+        // (`per_poly_fallback == false`) so H4 `--walk` baselines remain bit-identical. UNVERIFIED.
+        let use_simple_box = if options.per_poly_fallback {
+            *use_simple_box_cache
+                .entry(placement.mesh.clone())
+                .or_insert_with(|| mesh_use_simple_box_collision(scene, defs, &placement.mesh))
+        } else {
+            None
+        };
+        let mut fallback_needed = match bodies.get(placement.mesh.as_str()) {
             Some(BodyState::Decoded(b)) if !b.hulls.is_empty() => false,
             Some(BodyState::Decoded(_)) => {
                 census.body_empty = census.body_empty.saturating_add(1);
@@ -280,13 +292,20 @@ pub fn build_with_options(
             }
             Some(BodyState::Refused(_)) => {
                 census.body_refused = census.body_refused.saturating_add(1);
-                continue;
+                if use_simple_box == Some(false) {
+                    true
+                } else {
+                    continue;
+                }
             }
             Some(BodyState::NotDecoded) | None => {
                 census.mesh_not_decoded = census.mesh_not_decoded.saturating_add(1);
                 continue;
             }
         };
+        if options.per_poly_fallback && use_simple_box == Some(false) {
+            fallback_needed = true;
+        }
         if fallback_needed {
             if !options.per_poly_fallback {
                 continue;
@@ -318,6 +337,12 @@ pub fn build_with_options(
         let Some(BodyState::Decoded(body)) = bodies.get(placement.mesh.as_str()) else {
             continue;
         };
+        if options.per_poly_fallback
+            && let Some(comp_obj) = comp_obj
+            && !blocks_pawn_per_poly(defs, space, level.package, key.export, comp_obj, &placement.owner_class)
+        {
+            continue;
+        }
         let Some(affine) = world_affine(&placement.pose) else {
             census.pose_refused = census.pose_refused.saturating_add(1);
             continue;
@@ -645,6 +670,31 @@ fn append_terrain_collision(
     }
 }
 
+/// Reads the `Engine.StaticMesh` export's `UseSimpleBoxCollision` tagged bool property, if present.
+/// Returns `Some(false)` when a mesh explicitly disables simple box/convex collision in favor of
+/// per-polygon triangle collision (UNVERIFIED against the running game's full collision filter).
+fn mesh_use_simple_box_collision(scene: &Scene, defs: &DefStore, mesh: &str) -> Option<bool> {
+    let m = scene.meshes.get(mesh)?;
+    let holder = m.holder.as_ref()?;
+    let pkg = defs.packages().get(holder.package);
+    let tagged = ow_package::props::read_tagged(
+        pkg,
+        holder.export,
+        PropertyPrefix::Ordinary.bytes(),
+        &NoArrayTypes,
+    )
+    .ok()?;
+    tagged.entries.iter().find_map(|e| {
+        if e.name.eq_ignore_ascii_case("UseSimpleBoxCollision")
+            && let ow_package::props::PropValue::Bool(v) = e.value
+        {
+            Some(v)
+        } else {
+            None
+        }
+    })
+}
+
 /// The mesh's body: resolved from its `body_setup` reference in the holder package, then read.
 fn body_of(scene: &Scene, defs: &mut DefStore, mesh: &str) -> BodyState {
     let Some(m) = scene.meshes.get(mesh) else {
@@ -715,5 +765,334 @@ fn read_bool(space: &ObjectSpace, o: ObjRef, name: &str) -> Result<bool, String>
     match space.read(o, PropAddr::scalar(p)).map_err(|e| format!("{name}: {e}"))? {
         Value::Bool(b) => Ok(*b),
         v => Err(format!("{name} is a {}, not a bool", v.kind_name())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh::{MeshAsset, MeshLod, MeshSection, MeshVertex};
+    use crate::movement::collide::Shape;
+    use crate::scene::{
+        ActorPose, ComponentPose, HiddenFlags, Holder, Placement, SceneAssets, SceneLevel, SceneMesh,
+    };
+    use ow_core::units::Rotator;
+    use ow_core::{PackageName, ParityMode};
+    use ow_defs::identity::IdentityPolicy;
+    use ow_package::testkit::reflect::Declarations;
+    use ow_package::testkit::{Export, PackageBuilder, ints};
+
+    fn f32s(values: &[f32]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_le_bytes()).collect()
+    }
+
+    fn plane(p: [f32; 4]) -> Vec<u8> {
+        f32s(&[p[3], p[0], p[1], p[2]])
+    }
+
+    /// Synthetic doorway mesh with `UseSimpleBoxCollision = false` and a solid sealing `BoxElem` in its
+    /// `RB_BodySetup`: verifies `per_poly_fallback: true` emits LOD 0 per-poly triangles (leaving the doorway
+    /// opening walkable) while `CollisionOptions::walk_default()` keeps the simple hull bit-identical.
+    #[test]
+    fn use_simple_box_collision_false_uses_per_poly_when_fallback_enabled_and_keeps_hull_for_walk_default() {
+        let core_bytes = {
+            let mut d = Declarations::new(&["Float", "Int"]);
+            let object = d.cls("Object", 0);
+            d.default_object(object, "Object");
+            let vector = d.struct_in(object, "Vector", 0, None);
+            for f in ["Z", "Y", "X"] {
+                d.prop("Float", vector, f, 0);
+            }
+            let rotator = d.struct_in(object, "Rotator", 0, None);
+            for f in ["Roll", "Yaw", "Pitch"] {
+                d.prop("Int", rotator, f, 0);
+            }
+            let component = d.cls("Component", object);
+            d.default_object(component, "Component");
+            d.build()
+        };
+        let engine_bytes = {
+            let mut d = Declarations::new(&["Bool", "Float", "Struct"]);
+            let core = d.p.add_import("Core", "Package", 0, "Core");
+            let object = d.p.add_import("Core", "Class", core, "Object");
+            let component = d.p.add_import("Core", "Class", core, "Component");
+            let vector = d.p.add_import("Core", "ScriptStruct", object, "Vector");
+            let rotator = d.p.add_import("Core", "ScriptStruct", object, "Rotator");
+
+            let actor = d.cls("Actor", object);
+            d.prop("Bool", actor, "bCollideActors", 0);
+            d.prop("Bool", actor, "bBlockActors", 0);
+            d.prop("Struct", actor, "Location", vector);
+            d.prop("Struct", actor, "Rotation", rotator);
+            d.prop("Float", actor, "DrawScale", 0);
+            d.prop("Struct", actor, "DrawScale3D", vector);
+            let mut actor_cdo = ints(&[0]);
+            actor_cdo.extend(d.p.bool_tag("bCollideActors", true));
+            actor_cdo.extend(d.p.bool_tag("bBlockActors", true));
+            actor_cdo.extend(d.p.float_tag("DrawScale", 1.0));
+            actor_cdo.extend(d.p.struct_tag("DrawScale3D", "Vector", &f32s(&[1.0, 1.0, 1.0])));
+            actor_cdo.extend_from_slice(&d.none);
+            d.p.add_export(actor, "Default__Actor", actor_cdo);
+
+            let actor_comp = d.cls("ActorComponent", component);
+            d.default_object(actor_comp, "ActorComponent");
+            let prim = d.cls("PrimitiveComponent", actor_comp);
+            for flag in ["CollideActors", "BlockActors", "BlockNonZeroExtent"] {
+                d.prop("Bool", prim, flag, 0);
+            }
+            let mut prim_cdo = ints(&[0]);
+            for flag in ["CollideActors", "BlockActors", "BlockNonZeroExtent"] {
+                prim_cdo.extend(d.p.bool_tag(flag, true));
+            }
+            prim_cdo.extend_from_slice(&d.none);
+            d.p.add_export(prim, "Default__PrimitiveComponent", prim_cdo);
+
+            let smc = d.cls("StaticMeshComponent", prim);
+            d.default_object(smc, "StaticMeshComponent");
+            for (name, sup) in [
+                ("StaticMeshActor", actor),
+                ("World", object),
+                ("Level", object),
+                ("StaticMesh", object),
+                ("RB_BodySetup", object),
+            ] {
+                let cls = d.cls(name, sup);
+                d.default_object(cls, name);
+            }
+            d.build()
+        };
+
+        let (lvl_bytes, comp_doorway, comp_solid, mesh_doorway_exp, mesh_solid_exp, body_exp) = {
+            let mut p = PackageBuilder::new_empty();
+            p.names(["None"]);
+            let engine = p.add_import("Core", "Package", 0, "Engine");
+            let cls_world = p.add_import("Core", "Class", engine, "World");
+            let cls_level = p.add_import("Core", "Class", engine, "Level");
+            let cls_sma = p.add_import("Core", "Class", engine, "StaticMeshActor");
+            let cls_smc = p.add_import("Core", "Class", engine, "StaticMeshComponent");
+            let cls_sm = p.add_import("Core", "Class", engine, "StaticMesh");
+            let cls_body = p.add_import("Core", "Class", engine, "RB_BodySetup");
+
+            let world = p.add_export(cls_world, "TheWorld", vec![0u8; 4]);
+            let mut lvl_exp = Export::new(cls_level, "PersistentLevel", vec![0u8; 4]);
+            lvl_exp.outer = world;
+            let level = p.add_export_with(lvl_exp);
+
+            let make_actor = |p: &mut PackageBuilder, name: &str| -> i32 {
+                let mut body = vec![0u8; 26];
+                body.extend(p.bool_tag("bCollideActors", true));
+                body.extend(p.bool_tag("bBlockActors", true));
+                body.extend(p.none());
+                let mut exp = Export::new(cls_sma, name, body);
+                exp.outer = level;
+                p.add_export_with(exp)
+            };
+            let make_comp = |p: &mut PackageBuilder, outer: i32, name: &str| -> i32 {
+                let mut body = vec![0u8; 8];
+                body.extend(p.bool_tag("CollideActors", true));
+                body.extend(p.bool_tag("BlockActors", true));
+                body.extend(p.bool_tag("BlockNonZeroExtent", true));
+                body.extend(p.none());
+                let mut exp = Export::new(cls_smc, name, body);
+                exp.outer = outer;
+                p.add_export_with(exp)
+            };
+
+            let a_doorway = make_actor(&mut p, "StaticMeshActor_Doorway");
+            let c_doorway = make_comp(&mut p, a_doorway, "StaticMeshComponent_Doorway");
+            let a_solid = make_actor(&mut p, "StaticMeshActor_Solid");
+            let c_solid = make_comp(&mut p, a_solid, "StaticMeshComponent_Solid");
+
+            // Solid 200x200x200 BoxElem centered at (0, 0, 100) sealing the entire opening.
+            let mut box_elem = Vec::new();
+            let tm = [
+                [1.0f32, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 100.0, 1.0],
+            ];
+            let mut m = Vec::new();
+            for row in tm {
+                m.extend(plane(row));
+            }
+            box_elem.extend(p.struct_tag("TM", "Matrix", &m));
+            box_elem.extend(p.float_tag("X", 40.0));
+            box_elem.extend(p.float_tag("Y", 200.0));
+            box_elem.extend(p.float_tag("Z", 200.0));
+            box_elem.extend(p.none());
+            let mut agg = Vec::new();
+            agg.extend(p.array_tag("BoxElems", 1, &box_elem));
+            agg.extend(p.none());
+            let mut body_payload = vec![0u8; 4];
+            body_payload.extend(p.struct_tag("AggGeom", "KAggregateGeom", &agg));
+            body_payload.extend(p.none());
+            let body_exp = p.add_export(cls_body, "RB_BodySetup_Seal", body_payload);
+
+            // StaticMesh with `UseSimpleBoxCollision = false`.
+            let mut doorway_sm = vec![0u8; 4];
+            doorway_sm.extend(p.bool_tag("UseSimpleBoxCollision", false));
+            doorway_sm.extend(p.none());
+            let mesh_doorway = p.add_export(cls_sm, "SynthDoorwayMesh", doorway_sm);
+
+            // Control StaticMesh without `UseSimpleBoxCollision = false` (default true).
+            let mut solid_sm = vec![0u8; 4];
+            solid_sm.extend(p.bool_tag("UseSimpleBoxCollision", true));
+            solid_sm.extend(p.none());
+            let mesh_solid = p.add_export(cls_sm, "SynthSolidMesh", solid_sm);
+
+            (p.build(), c_doorway, c_solid, mesh_doorway, mesh_solid, body_exp)
+        };
+
+        let scratch = std::env::temp_dir().join(format!(
+            "ow-assets-use-simple-box-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&scratch);
+        let files: [(&str, &[u8]); 3] = [
+            ("Core.upk", &core_bytes),
+            ("Engine.upk", &engine_bytes),
+            ("DoorwayTest_P.upk", &lvl_bytes),
+        ];
+        let mut defs = DefStore::from_synthetic(
+            &scratch,
+            &files,
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .expect("synthetic DefStore");
+        let pkg_id = defs
+            .code_mut()
+            .1
+            .load(&PackageName::parse("DoorwayTest_P").unwrap())
+            .expect("load DoorwayTest_P");
+
+        // Hollow frame LOD 0: only a left jamb (y = -100..-70) and right jamb (y = 70..100), leaving
+        // the middle opening y = -70..70 completely clear.
+        let make_frame_mesh = |export: i32| -> SceneMesh {
+            let mut lod = MeshLod::default();
+            for pos in [
+                // Left jamb quad (2 tris at x = 0, y = -100..-70, z = 0..200)
+                [0.0, -100.0, 0.0],
+                [0.0, -70.0, 0.0],
+                [0.0, -70.0, 200.0],
+                [0.0, -100.0, 200.0],
+                // Right jamb quad (2 tris at x = 0, y = 70..100, z = 0..200)
+                [0.0, 70.0, 0.0],
+                [0.0, 100.0, 0.0],
+                [0.0, 100.0, 200.0],
+                [0.0, 70.0, 200.0],
+            ] {
+                let mut v = MeshVertex::default();
+                v.position = pos;
+                v.normal = [1.0, 0.0, 0.0];
+                lod.vertices.push(v);
+            }
+            lod.indices = vec![0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7];
+            let mut sec = MeshSection::default();
+            sec.face_count = 4;
+            sec.max_vertex = 7;
+            sec.enable_collision = true;
+            lod.sections.push(sec);
+            let mut asset = MeshAsset::default();
+            asset.body_setup = body_exp;
+            asset.lods.push(lod);
+            SceneMesh {
+                holder: Some(Holder {
+                    package: pkg_id,
+                    file: "DoorwayTest_P".into(),
+                    export,
+                }),
+                status: MeshStatus::Decoded(asset),
+                section_materials: vec![None],
+            }
+        };
+
+        let mut scene = Scene::empty("DoorwayTest_P", SceneAssets::new(&scratch));
+        scene.levels.push(SceneLevel {
+            name: "DoorwayTest_P".into(),
+            package: pkg_id,
+        });
+        scene
+            .meshes
+            .insert("DoorwayTest_P.SynthDoorwayMesh".into(), make_frame_mesh(mesh_doorway_exp));
+        scene
+            .meshes
+            .insert("DoorwayTest_P.SynthSolidMesh".into(), make_frame_mesh(mesh_solid_exp));
+
+        let pose_at = |x: f32| Pose::Attached {
+            actor: ActorPose {
+                location: [x, 0.0, 0.0],
+                rotation: Rotator::default(),
+                draw_scale: 1.0,
+                draw_scale3d: [1.0; 3],
+            },
+            component: ComponentPose {
+                translation: [0.0; 3],
+                rotation: Rotator::default(),
+                scale: 1.0,
+                scale3d: [1.0; 3],
+            },
+        };
+        scene.placements.insert(
+            ExportKey { level: 0, export: comp_doorway },
+            Placement {
+                path: "TheWorld.PersistentLevel.StaticMeshActor_Doorway.StaticMeshComponent_Doorway".into(),
+                owner_class: "Engine.StaticMeshActor".into(),
+                mesh: "DoorwayTest_P.SynthDoorwayMesh".into(),
+                pose: pose_at(200.0),
+                hidden: HiddenFlags::default(),
+                materials: Vec::new(),
+            },
+        );
+        scene.placements.insert(
+            ExportKey { level: 0, export: comp_solid },
+            Placement {
+                path: "TheWorld.PersistentLevel.StaticMeshActor_Solid.StaticMeshComponent_Solid".into(),
+                owner_class: "Engine.StaticMeshActor".into(),
+                mesh: "DoorwayTest_P.SynthSolidMesh".into(),
+                pose: pose_at(600.0),
+                hidden: HiddenFlags::default(),
+                materials: Vec::new(),
+            },
+        );
+
+        let mut space = ObjectSpace::new();
+        let pawn = Shape::Cylinder {
+            radius: 30.0,
+            half_height: 80.0,
+        };
+
+        // 1. `walk_default()` (`per_poly_fallback: false`): keeps simple BoxElem hulls for both placements.
+        let walk_col = build_with_options(&scene, &mut defs, &mut space, &CollisionOptions::walk_default());
+        assert_eq!(walk_col.census.placed_with_hulls, 2);
+        assert_eq!(walk_col.census.placed_per_poly, 0);
+        assert_eq!(walk_col.census.per_poly_brushes, 0);
+        assert!(
+            walk_col.world.trace(&pawn, [0.0, 0.0, 100.0], [400.0, 0.0, 100.0]).blocked(),
+            "walk_default must keep the simple BoxElem sealing hull"
+        );
+
+        // 2. `per_poly_fallback: true`: doorway mesh (`UseSimpleBoxCollision = false`) emits its 4 per-poly
+        //    jamb triangles so the center opening is walkable, while the control mesh keeps its simple BoxElem.
+        let mut play_opts = CollisionOptions::walk_default();
+        play_opts.per_poly_fallback = true;
+        let play_col = build_with_options(&scene, &mut defs, &mut space, &play_opts);
+        assert_eq!(play_col.census.placed_with_hulls, 1);
+        assert_eq!(play_col.census.placed_per_poly, 1);
+        assert_eq!(play_col.census.per_poly_brushes, 4);
+        assert!(
+            !play_col.world.trace(&pawn, [0.0, 0.0, 100.0], [400.0, 0.0, 100.0]).blocked(),
+            "per_poly_fallback must leave the UseSimpleBoxCollision=false doorway opening walkable"
+        );
+        assert!(
+            play_col.world.trace(&pawn, [0.0, -85.0, 100.0], [400.0, -85.0, 100.0]).blocked(),
+            "per_poly_fallback must still block on the doorway's left jamb triangles"
+        );
+        assert!(
+            play_col.world.trace(&pawn, [450.0, 0.0, 100.0], [750.0, 0.0, 100.0]).blocked(),
+            "control mesh with UseSimpleBoxCollision=true must still use its simple BoxElem hull"
+        );
+
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 }
