@@ -11162,10 +11162,13 @@ impl Simulation for PlayWorld {
             story_world_sfx_events.extend(self.pending_world_sfx_events.drain(..));
         }
         let loot_pickups_3d = self.loot.pickup_3d_visuals();
-        let opening_fade_from_white_alpha = self
-            .early_campaign
-            .as_ref()
-            .map_or(0.0, EarlyCampaignController::fade_from_white_alpha);
+        let opening_fade_from_white_alpha = if self.script.is_none() && self.fly.is_none() {
+            self.early_campaign
+                .as_ref()
+                .map_or(0.0, EarlyCampaignController::fade_from_white_alpha)
+        } else {
+            0.0
+        };
         let claptrap_blinded = self
             .early_campaign
             .as_ref()

@@ -6686,9 +6686,16 @@ impl EarlyCampaignController {
                             continue;
                         }
                         if dist <= NPC_ARRIVE_DIST_UU
-                            || (xy_dist <= NPC_ARRIVE_DIST_UU && dz.abs() <= 180.0)
+                            || (xy_dist <= NPC_ARRIVE_DIST_UU && dz.abs() <= 520.0)
                         {
-                            actor.feet_pos_uu = target;
+                            // Preserve grounded Z when popping horizontally across a steep/elevated
+                            // move node (`180..520 uu`, matching `snap_story_actor_feet_z_with_recovery`)
+                            // so terrain snap and waypoint arrival never oscillate (UNVERIFIED).
+                            actor.feet_pos_uu = if dist <= NPC_ARRIVE_DIST_UU {
+                                target
+                            } else {
+                                [target[0], target[1], actor.feet_pos_uu[2]]
+                            };
                             actor.move_waypoints_uu.pop_front();
                             continue;
                         }
@@ -6697,8 +6704,16 @@ impl EarlyCampaignController {
                             moving = true;
                             break;
                         }
-                        let step = remaining_step.min(dist);
-                        let frac = step / dist;
+                        // When a waypoint sits well above/below the snapped ground (`|dz| <= 520 uu`),
+                        // advance horizontally at full speed so ground-snapped actors never stall
+                        // fighting vertical delta against `sync_actor_grounded_z` (UNVERIFIED).
+                        let advance_dist = if xy_dist > 1e-6 && dz.abs() <= 520.0 {
+                            xy_dist
+                        } else {
+                            dist
+                        };
+                        let step = remaining_step.min(advance_dist);
+                        let frac = step / advance_dist;
                         actor.feet_pos_uu = [
                             (f64::from(actor.feet_pos_uu[0]) + dx * frac) as f32,
                             (f64::from(actor.feet_pos_uu[1]) + dy * frac) as f32,
@@ -6706,8 +6721,16 @@ impl EarlyCampaignController {
                         ];
                         actor.yaw_rad = yaw_toward_f32(actor.feet_pos_uu, target, actor.yaw_rad);
                         remaining_step = (remaining_step - step).max(0.0);
-                        if dist - step <= NPC_ARRIVE_DIST_UU {
-                            actor.feet_pos_uu = target;
+                        let rem_xy = (xy_dist - xy_dist * frac).max(0.0);
+                        let rem_3d = (dist - dist * frac).max(0.0);
+                        if rem_3d <= NPC_ARRIVE_DIST_UU
+                            || (rem_xy <= NPC_ARRIVE_DIST_UU && dz.abs() <= 520.0)
+                        {
+                            actor.feet_pos_uu = if rem_3d <= NPC_ARRIVE_DIST_UU {
+                                target
+                            } else {
+                                [target[0], target[1], actor.feet_pos_uu[2]]
+                            };
                             actor.move_waypoints_uu.pop_front();
                             moving = !actor.move_waypoints_uu.is_empty();
                         } else {
@@ -14858,5 +14881,41 @@ mod tests {
             MissionSaveStatus::Completed
         );
         assert!(!doors.door_by_tag("windshear_exit_gate").unwrap().is_locked());
+    }
+
+    #[test]
+    fn claptrap_grounded_z_snap_pops_elevated_waypoint_without_oscillation() {
+        let mut doors = DoorsState::default();
+        let mut ctrl = EarlyCampaignController::for_map(
+            "Glacial_P",
+            [0.0, 0.0, 0.0],
+            CampaignSaveState::new_game_opening(),
+            LevelTravelPortalSet::default(),
+        );
+        ctrl.skip_opening_cinematic();
+        // Place Claptrap at (0, 0, 0) with a waypoint elevated +350 uu above the snapped floor
+        // (inside the 480 uu recovery probe bound, > old 180 uu Z-arrival cutoff).
+        if let Some(ct) = ctrl.actors.iter_mut().find(|a| a.id == "claptrap") {
+            ct.feet_pos_uu = [0.0, 0.0, 0.0];
+            ct.move_waypoints_uu.clear();
+            ct.move_waypoints_uu.push_back([120.0, 0.0, 350.0]);
+            ct.move_waypoints_uu.push_back([240.0, 0.0, 0.0]);
+        }
+        for _ in 0..40 {
+            let _ = ctrl.step(0.1, [120.0, 0.0, 0.0], 0.0, &mut doors);
+            // Simulate PlayWorld's per-frame ground-snap pulling feet Z back to floor 0.0.
+            let _ = ctrl.sync_actor_grounded_z("claptrap", 0.0);
+        }
+        let ct = ctrl.actors.iter().find(|a| a.id == "claptrap").unwrap();
+        assert!(
+            ct.move_waypoints_uu.is_empty(),
+            "Claptrap must pop elevated (+350 uu) waypoint without Z-snap oscillation; remaining={:?}",
+            ct.move_waypoints_uu
+        );
+        assert!(
+            ct.feet_pos_uu[0] >= 230.0 && ct.feet_pos_uu[2].abs() <= 15.0,
+            "Claptrap must pass elevated (+350 uu) waypoint and reach/pass grounded target; pos={:?}",
+            ct.feet_pos_uu
+        );
     }
 }
