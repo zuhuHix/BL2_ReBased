@@ -9,6 +9,7 @@
 //! nothing from them. Only `--headless-probe`, a GPU diagnostic that opens no window and runs nothing, skips it.
 
 pub mod ambient_vfx;
+pub mod angel_vog;
 pub mod app;
 pub mod args;
 pub mod audio;
