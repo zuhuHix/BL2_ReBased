@@ -609,6 +609,9 @@ const _: fn() = || {
     is_send::<RespawnCostNotice>();
     is_send::<RespawnDialogStrings>();
     is_send::<HealthGateTimer>();
+    is_send::<ScreenFeedbackElement>();
+    is_send::<CombatVignetteOutput>();
+    is_send::<CombatScreenFeedbackState>();
 };
 
 /// Scales self-inflicted damage by [`SELF_INFLICTED_DAMAGE_MULT`] (`0.5`), returning `0.0` for
@@ -619,6 +622,786 @@ pub fn scale_self_inflicted_damage(damage: f32) -> f32 {
         return 0.0;
     }
     damage * SELF_INFLICTED_DAMAGE_MULT
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Alive combat screen feedback, BL2 Health Gate sliver helper, and player self-splash scaling (lane WD-5)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Alive low-HP crimson vignette and heartbeat activation threshold (`30%` HP; **UNVERIFIED** host visual/audio rule).
+pub const COMBAT_LOW_HP_THRESHOLD: f32 = 0.30;
+/// Alive critical-HP threshold below which crimson vignette and heartbeat intensify sharply (`15%` HP; **UNVERIFIED**).
+pub const COMBAT_CRITICAL_HP_THRESHOLD: f32 = 0.15;
+/// Minimum alive low-HP heartbeat pulse frequency in Hz (just below `30%` HP; **UNVERIFIED**).
+pub const COMBAT_HEARTBEAT_MIN_HZ: f32 = 1.1;
+/// Maximum alive low-HP heartbeat pulse frequency in Hz (at critical HP; **UNVERIFIED**).
+pub const COMBAT_HEARTBEAT_MAX_HZ: f32 = 1.6;
+/// Electric-cyan shield-break rim flash decay duration in seconds (**UNVERIFIED**).
+pub const COMBAT_SHIELD_BREAK_FLASH_SEC: f32 = 0.55;
+/// Electric-cyan shield-break rim colour in sRGB `0.0..=1.0` (**UNVERIFIED**).
+pub const COMBAT_SHIELD_BREAK_CYAN_RGB: [f32; 3] = [0.16, 0.88, 1.0];
+/// Peak electric-cyan shield-break rim alpha (**UNVERIFIED**).
+pub const COMBAT_SHIELD_BREAK_PEAK_ALPHA: f32 = 0.65;
+/// Short crimson hit-impact spike decay duration in seconds (**UNVERIFIED**).
+pub const COMBAT_HIT_FLASH_SEC: f32 = 0.28;
+/// Maximum crimson hit-impact spike alpha (**UNVERIFIED**).
+pub const COMBAT_HIT_FLASH_MAX_ALPHA: f32 = 0.62;
+/// Lingering incendiary (`Fire`) screen-rim vignette duration in seconds (**UNVERIFIED**).
+pub const COMBAT_ELEMENT_FIRE_SEC: f32 = 2.2;
+/// Lingering electric (`Shock`) screen-rim vignette duration in seconds (**UNVERIFIED**).
+pub const COMBAT_ELEMENT_SHOCK_SEC: f32 = 1.6;
+/// Lingering acid (`Corrosive`) screen-rim vignette duration in seconds (**UNVERIFIED**).
+pub const COMBAT_ELEMENT_CORROSIVE_SEC: f32 = 2.6;
+/// Lingering purple (`Slag`) screen-rim vignette duration in seconds (**UNVERIFIED**).
+pub const COMBAT_ELEMENT_SLAG_SEC: f32 = 3.0;
+/// Maximum lingering elemental screen-rim vignette alpha (**UNVERIFIED**).
+pub const COMBAT_ELEMENT_MAX_ALPHA: f32 = 0.52;
+/// BL2 iconic non-pit Health Gate sliver fraction (`max(1.0, max_hp * 0.01)`; **UNVERIFIED** host stand-in).
+pub const BL2_HEALTH_GATE_SLIVER_FRAC: f32 = 0.01;
+/// Brief BL2 Health Gate invulnerability window in seconds (**UNVERIFIED** host stand-in).
+pub const BL2_HEALTH_GATE_INVULN_SEC: f32 = 1.5;
+/// Player self-splash attenuation multiplier for rocket jumps and grenades (**UNVERIFIED** host stand-in).
+pub const SELF_SPLASH_ROCKET_OR_GRENADE_MULT: f32 = 0.25;
+/// Player self-splash attenuation multiplier for close-quarters explosive weapons (**UNVERIFIED** host stand-in).
+pub const SELF_SPLASH_WEAPON_MULT: f32 = 0.40;
+
+/// Attenuates player self-splash explosion damage so close-quarters Torgue/explosive weapons and
+/// rocket jumps/grenades hurt without instantly one-shotting full-HP players (**UNVERIFIED** host
+/// stand-in; pair with [`apply_bl2_health_gate`] or
+/// [`HostPlayDownRuntime::apply_player_self_splash_damage`] to respect BL2 Health Gate;
+/// AI-assisted (Antigravity / Gemini 4 Neon)).
+///
+/// - Rocket jumps and player grenades (`is_rocket_jump_or_grenade == true`) scale by
+///   [`SELF_SPLASH_ROCKET_OR_GRENADE_MULT`] (`0.25`).
+/// - Close-quarters weapon self-splash (`is_rocket_jump_or_grenade == false`) scales by
+///   [`SELF_SPLASH_WEAPON_MULT`] (`0.40`).
+/// - Non-finite or `<= 0.0` inputs return `0.0`; finite positive outputs stay strictly finite and
+///   bounded in `0.0..=raw_explosion_damage`.
+pub fn scale_player_self_damage(
+    raw_explosion_damage: f32,
+    is_rocket_jump_or_grenade: bool,
+) -> f32 {
+    if !raw_explosion_damage.is_finite() || raw_explosion_damage <= 0.0 {
+        return 0.0;
+    }
+    let mult = if is_rocket_jump_or_grenade {
+        SELF_SPLASH_ROCKET_OR_GRENADE_MULT
+    } else {
+        SELF_SPLASH_WEAPON_MULT
+    };
+    let scaled = raw_explosion_damage * mult;
+    if scaled.is_finite() {
+        scaled.clamp(0.0, raw_explosion_damage)
+    } else {
+        0.0
+    }
+}
+
+/// Applies Borderlands 2's iconic Health Gate rule for a single non-pit hit, returning the
+/// resulting post-hit health in `0.0..=max_hp` (**UNVERIFIED** host stand-in; compare
+/// [`HealthGateTimer`] for the Stage 15 `GlobalsDefinition` `0.50 / 0.10 / 2.0 s` model;
+/// AI-assisted (Antigravity / Gemini 4 Neon)).
+///
+/// - When `current_hp > max_hp * 0.50`, a single non-pit hit cannot drop the player straight from
+///   above `50%` HP to `0` — instead it leaves them alive at a brief health-gate sliver
+///   `max(1.0, max_hp * 0.01)` (clamped to `<= current_hp` so a hit can never heal).
+/// - When `current_hp <= max_hp * 0.50`, the hit applies normally down to `0.0` (FFYL).
+/// - Non-finite or non-positive `incoming_damage` leaves health unchanged; non-finite or
+///   non-positive `current_hp` returns `0.0`.
+pub fn apply_bl2_health_gate(current_hp: f32, max_hp: f32, incoming_damage: f32) -> f32 {
+    if !current_hp.is_finite() || current_hp <= 0.0 {
+        return 0.0;
+    }
+    if !max_hp.is_finite() || max_hp <= 0.0 {
+        if !incoming_damage.is_finite() || incoming_damage <= 0.0 {
+            return current_hp;
+        }
+        return (current_hp - incoming_damage).max(0.0);
+    }
+    let cur = current_hp.clamp(0.0, max_hp);
+    if !incoming_damage.is_finite() || incoming_damage <= 0.0 {
+        return cur;
+    }
+    let raw_next = (cur - incoming_damage).max(0.0);
+    let threshold = max_hp * HEALTH_GATE_THRESHOLD_FRAC;
+    let sliver = (max_hp * BL2_HEALTH_GATE_SLIVER_FRAC).max(1.0).min(cur);
+    if cur > threshold && raw_next < sliver {
+        sliver
+    } else {
+        raw_next
+    }
+}
+
+/// Elemental damage channel for alive combat screen rim vignettes (**UNVERIFIED** host visual
+/// tint approximation; AI-assisted (Antigravity / Gemini 4 Neon)).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ScreenFeedbackElement {
+    /// Scorching orange-red incendiary rim tint.
+    Fire,
+    /// Crackling electric-blue shock rim tint.
+    Shock,
+    /// Toxic green corrosive rim tint.
+    Corrosive,
+    /// Vivid purple slag rim tint.
+    Slag,
+}
+
+impl ScreenFeedbackElement {
+    /// All four elemental feedback channels in fixed slot order.
+    pub const ALL: [Self; 4] = [Self::Fire, Self::Shock, Self::Corrosive, Self::Slag];
+
+    /// Fixed array index `0..4` for zero-allocation per-element decay tracking.
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Fire => 0,
+            Self::Shock => 1,
+            Self::Corrosive => 2,
+            Self::Slag => 3,
+        }
+    }
+
+    /// Distinct sRGB `0.0..=1.0` rim tint colour for this elemental status (**UNVERIFIED**).
+    pub const fn tint_rgb(self) -> [f32; 3] {
+        match self {
+            Self::Fire => [1.0, 0.34, 0.06],
+            Self::Shock => [0.18, 0.62, 1.0],
+            Self::Corrosive => [0.32, 0.94, 0.14],
+            Self::Slag => [0.72, 0.14, 0.96],
+        }
+    }
+
+    /// Lingering rim decay duration in seconds (`1.6..=3.0 s`; **UNVERIFIED**).
+    pub const fn default_duration_sec(self) -> f32 {
+        match self {
+            Self::Fire => COMBAT_ELEMENT_FIRE_SEC,
+            Self::Shock => COMBAT_ELEMENT_SHOCK_SEC,
+            Self::Corrosive => COMBAT_ELEMENT_CORROSIVE_SEC,
+            Self::Slag => COMBAT_ELEMENT_SLAG_SEC,
+        }
+    }
+}
+
+/// Per-frame alive combat screen feedback snapshot produced by [`CombatScreenFeedbackState::step`]
+/// for `PostProcessPass`, HUD/overlay, and `AudioEngine` (**UNVERIFIED** host visual/audio curves;
+/// AI-assisted (Antigravity / Gemini 4 Neon)).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CombatVignetteOutput {
+    /// Heartbeat-modulated crimson screen-edge vignette alpha when alive and `< 30%` HP (`0.0..=1.0`).
+    pub low_hp_red_alpha: f32,
+    /// Discrete edge trigger for heartbeat SFX (`~1.1..1.6 Hz`, scaling faster at critical HP).
+    pub heartbeat_pulse_due: bool,
+    /// Instantaneous low-HP heartbeat frequency in Hz (`0.0` when healthy or in FFYL).
+    pub heartbeat_hz: f32,
+    /// Decaying electric-cyan rim flash alpha when shields break (`0.0..=1.0`).
+    pub shield_break_cyan_alpha: f32,
+    /// Discrete edge trigger for shield-break crack SFX.
+    pub shield_break_sfx_due: bool,
+    /// Short crimson impact-spike alpha on incoming hits (`0.0..=1.0`).
+    pub hit_flash_alpha: f32,
+    /// Optional relative hit angle in radians while `hit_flash_alpha > 0.0`.
+    pub hit_direction_rad: Option<f32>,
+    /// Lingering elemental screen-rim tint RGB in sRGB `0.0..=1.0` (`[0.0; 3]` when inactive).
+    pub element_vignette_rgb: [f32; 3],
+    /// Lingering elemental screen-rim alpha (`0.0..=1.0`).
+    pub element_vignette_alpha: f32,
+    /// Dominant active elemental screen status, if any.
+    pub active_element: Option<ScreenFeedbackElement>,
+    /// True while the brief BL2 Health Gate invulnerability window (`~1.5 s`) is running.
+    pub health_gate_invuln_active: bool,
+}
+
+impl Default for CombatVignetteOutput {
+    fn default() -> Self {
+        Self {
+            low_hp_red_alpha: 0.0,
+            heartbeat_pulse_due: false,
+            heartbeat_hz: 0.0,
+            shield_break_cyan_alpha: 0.0,
+            shield_break_sfx_due: false,
+            hit_flash_alpha: 0.0,
+            hit_direction_rad: None,
+            element_vignette_rgb: [0.0, 0.0, 0.0],
+            element_vignette_alpha: 0.0,
+            active_element: None,
+            health_gate_invuln_active: false,
+        }
+    }
+}
+
+impl CombatVignetteOutput {
+    /// Returns `true` when any alive combat screen visual channel is above the shader cutoff (`1e-4`).
+    pub fn is_active(&self) -> bool {
+        self.low_hp_red_alpha > 1e-4
+            || self.shield_break_cyan_alpha > 1e-4
+            || self.hit_flash_alpha > 1e-4
+            || self.element_vignette_alpha > 1e-4
+    }
+
+    /// Composites all active rim channels (low-HP crimson, shield-break cyan, hit impact crimson,
+    /// and lingering elemental rim tint) into a finite, clamped `(edge_tint_rgb, edge_tint_strength)`
+    /// pair ready for [`crate::postprocess::DownPostProcessParams`] (**UNVERIFIED**).
+    pub fn composite_edge_tint(&self) -> ([f32; 3], f32) {
+        let clamp01 = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        let w_low = clamp01(self.low_hp_red_alpha);
+        let w_hit = clamp01(self.hit_flash_alpha);
+        let w_shield = clamp01(self.shield_break_cyan_alpha);
+        let w_elem = clamp01(self.element_vignette_alpha);
+
+        let w_sum = w_low + w_hit + w_shield + w_elem;
+        if w_sum <= 1e-6 {
+            return ([0.0, 0.0, 0.0], 0.0);
+        }
+
+        const LOW_HP_RGB: [f32; 3] = [0.78, 0.05, 0.05];
+        const HIT_RGB: [f32; 3] = [0.95, 0.08, 0.06];
+        let elem_rgb = [
+            clamp01(self.element_vignette_rgb[0]),
+            clamp01(self.element_vignette_rgb[1]),
+            clamp01(self.element_vignette_rgb[2]),
+        ];
+
+        let mut active_count = 0u32;
+        let mut single_rgb = [0.0_f32; 3];
+        let mut accum = [0.0_f32; 3];
+        for (w, c_rgb) in [
+            (w_low, LOW_HP_RGB),
+            (w_hit, HIT_RGB),
+            (w_shield, COMBAT_SHIELD_BREAK_CYAN_RGB),
+            (w_elem, elem_rgb),
+        ] {
+            if w > 1e-6 {
+                active_count += 1;
+                single_rgb = c_rgb;
+                for c in 0..3 {
+                    accum[c] += w * c_rgb[c];
+                }
+            }
+        }
+        let rgb = if active_count == 1 {
+            single_rgb
+        } else {
+            [
+                (accum[0] / w_sum).clamp(0.0, 1.0),
+                (accum[1] / w_sum).clamp(0.0, 1.0),
+                (accum[2] / w_sum).clamp(0.0, 1.0),
+            ]
+        };
+        let max_w = w_low.max(w_hit).max(w_shield).max(w_elem);
+        let strength = max_w.max((w_sum * 0.78).min(0.85)).clamp(0.0, 0.85);
+        (rgb, strength)
+    }
+
+    /// Blends alive combat screen feedback cleanly onto a [`crate::postprocess::DownPostProcessParams`]
+    /// snapshot while leaving FFYL, Bleed-Out, and New-U tunnel passes untouched (**UNVERIFIED**).
+    pub fn apply_to_post_process(
+        &self,
+        base: crate::postprocess::DownPostProcessParams,
+    ) -> crate::postprocess::DownPostProcessParams {
+        let mut out = base.sanitized();
+        if !self.is_active() || out.new_u_tunnel_alpha > 1e-4 || out.desaturation > 0.25 {
+            return out;
+        }
+
+        let (edge_rgb, edge_str) = self.composite_edge_tint();
+        if edge_str > 1e-4 {
+            if out.edge_tint_strength > 1e-4 {
+                let total = out.edge_tint_strength + edge_str;
+                for c in 0..3 {
+                    out.edge_tint_rgb[c] = ((out.edge_tint_rgb[c] * out.edge_tint_strength
+                        + edge_rgb[c] * edge_str)
+                        / total)
+                        .clamp(0.0, 1.0);
+                }
+                out.edge_tint_strength = out.edge_tint_strength.max(edge_str).clamp(0.0, 0.85);
+            } else {
+                out.edge_tint_rgb = edge_rgb;
+                out.edge_tint_strength = edge_str;
+            }
+        }
+
+        // Subtle crisp full-screen flash for heavy hits and shield breaks (capped for playability).
+        let hit_flash = if self.hit_flash_alpha.is_finite() {
+            (self.hit_flash_alpha.clamp(0.0, 1.0) * 0.22).clamp(0.0, 0.22)
+        } else {
+            0.0
+        };
+        let shield_flash = if self.shield_break_cyan_alpha.is_finite() {
+            (self.shield_break_cyan_alpha.clamp(0.0, 1.0) * 0.18).clamp(0.0, 0.18)
+        } else {
+            0.0
+        };
+        let extra_flash_sum = hit_flash + shield_flash;
+        if extra_flash_sum > 1e-4 {
+            const HIT_FLASH_RGB: [f32; 3] = [0.88, 0.08, 0.06];
+            let mut extra_rgb = [0.0_f32; 3];
+            for c in 0..3 {
+                extra_rgb[c] = ((hit_flash * HIT_FLASH_RGB[c]
+                    + shield_flash * COMBAT_SHIELD_BREAK_CYAN_RGB[c])
+                    / extra_flash_sum)
+                    .clamp(0.0, 1.0);
+            }
+            let extra_alpha = hit_flash.max(shield_flash).clamp(0.0, 0.25);
+            if out.flash_alpha > 1e-4 {
+                let total = out.flash_alpha + extra_alpha;
+                for c in 0..3 {
+                    out.flash_rgb[c] = ((out.flash_rgb[c] * out.flash_alpha
+                        + extra_rgb[c] * extra_alpha)
+                        / total)
+                        .clamp(0.0, 1.0);
+                }
+                out.flash_alpha = out.flash_alpha.max(extra_alpha);
+            } else {
+                out.flash_rgb = extra_rgb;
+                out.flash_alpha = extra_alpha;
+            }
+        }
+
+        // Gentle low-HP tunnel darkening & subtle desaturation (kept far lighter than FFYL).
+        let low_hp = if self.low_hp_red_alpha.is_finite() {
+            self.low_hp_red_alpha.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if low_hp > 1e-4 {
+            out.tunnel_vignette = out.tunnel_vignette.max((low_hp * 0.42).clamp(0.0, 0.35));
+            out.desaturation = out.desaturation.max((low_hp * 0.24).clamp(0.0, 0.20));
+        }
+
+        out.sanitized()
+    }
+}
+
+/// Zero-allocation alive combat screen feedback controller driving low-HP crimson heartbeat
+/// pulsing, shield-break electric-cyan rim flashes, incoming hit spikes, lingering elemental
+/// screen vignettes, and the brief BL2 Health Gate invulnerability window (**UNVERIFIED** host
+/// visual/audio/timing approximations; AI-assisted (Antigravity / Gemini 4 Neon)).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CombatScreenFeedbackState {
+    heartbeat_cycle: f64,
+    was_low_hp: bool,
+    last_hp_frac: f32,
+    last_shield_frac: Option<f32>,
+    shield_break_timer_sec: f32,
+    pending_shield_break_sfx: bool,
+    hit_flash_timer_sec: f32,
+    hit_flash_peak: f32,
+    hit_direction_rad: Option<f32>,
+    element_timer_sec: [f32; 4],
+    element_duration_sec: [f32; 4],
+    element_peak: [f32; 4],
+    health_gate_invuln_sec: f32,
+}
+
+impl Default for CombatScreenFeedbackState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CombatScreenFeedbackState {
+    /// Creates a clean, neutral alive combat screen feedback state with zero active alerts.
+    pub const fn new() -> Self {
+        Self {
+            heartbeat_cycle: 0.0,
+            was_low_hp: false,
+            last_hp_frac: 1.0,
+            last_shield_frac: None,
+            shield_break_timer_sec: 0.0,
+            pending_shield_break_sfx: false,
+            hit_flash_timer_sec: 0.0,
+            hit_flash_peak: 0.0,
+            hit_direction_rad: None,
+            element_timer_sec: [0.0; 4],
+            element_duration_sec: [
+                COMBAT_ELEMENT_FIRE_SEC,
+                COMBAT_ELEMENT_SHOCK_SEC,
+                COMBAT_ELEMENT_CORROSIVE_SEC,
+                COMBAT_ELEMENT_SLAG_SEC,
+            ],
+            element_peak: [0.0; 4],
+            health_gate_invuln_sec: 0.0,
+        }
+    }
+
+    /// Clears every combat screen alert, elemental vignette, heartbeat phase, shield-break flash,
+    /// and health-gate invulnerability timer back to neutral.
+    pub fn reset(&mut self) {
+        *self = Self::new();
+    }
+
+    /// Cleanly resets all combat screen alerts on Second Wind recovery (semantic alias for
+    /// [`Self::reset`]).
+    pub fn on_second_wind(&mut self) {
+        self.reset();
+    }
+
+    /// Explicitly triggers the `~0.55 s` electric-cyan shield-break rim flash and one-shot
+    /// `shield_break_sfx_due` trigger (`last_shield_frac` is stamped to `Some(0.0)` so an
+    /// immediately following [`Self::step`] at `shield_frac == 0.0` will not double-fire).
+    pub fn notify_shield_break(&mut self) {
+        self.shield_break_timer_sec = COMBAT_SHIELD_BREAK_FLASH_SEC;
+        self.pending_shield_break_sfx = true;
+        self.last_shield_frac = Some(0.0);
+    }
+
+    /// Records an incoming hit (`damage_frac` in `0.0..=1.0`, optional [`ScreenFeedbackElement`]),
+    /// driving a short crimson impact spike (`hit_flash_alpha`) plus a lingering elemental rim
+    /// vignette decaying over `~1.6..3.0 s` (**UNVERIFIED**).
+    pub fn notify_player_hit(&mut self, damage_frac: f32, element: Option<ScreenFeedbackElement>) {
+        self.notify_player_hit_directional(damage_frac, element, None);
+    }
+
+    /// Records an incoming hit with an optional relative direction angle in radians (`hit_dir_rad`).
+    /// Ignores non-finite or `<= 0.0` `damage_frac`.
+    pub fn notify_player_hit_directional(
+        &mut self,
+        damage_frac: f32,
+        element: Option<ScreenFeedbackElement>,
+        hit_dir_rad: Option<f32>,
+    ) {
+        if !damage_frac.is_finite() || damage_frac <= 0.0 {
+            return;
+        }
+        let d = damage_frac.clamp(0.0, 1.0);
+        let root_d = ow_core::num::sqrt_f64(f64::from(d)) as f32;
+        let spike_peak = (0.18 + 0.44 * root_d).clamp(0.0, COMBAT_HIT_FLASH_MAX_ALPHA);
+        let cur_hit_alpha = self.compute_hit_flash_alpha();
+        self.hit_flash_peak = cur_hit_alpha.max(spike_peak);
+        self.hit_flash_timer_sec = COMBAT_HIT_FLASH_SEC;
+        if let Some(ang) = hit_dir_rad.filter(|a| a.is_finite()) {
+            self.hit_direction_rad = Some(ang);
+        }
+
+        if let Some(elem) = element {
+            let idx = elem.index();
+            let dur = elem.default_duration_sec();
+            let elem_peak = (0.24 + 0.28 * root_d).clamp(0.0, COMBAT_ELEMENT_MAX_ALPHA);
+            let cur_elem_alpha = self.compute_element_alpha(idx);
+            self.element_peak[idx] = cur_elem_alpha.max(elem_peak);
+            self.element_timer_sec[idx] = dur;
+            self.element_duration_sec[idx] = dur;
+        }
+    }
+
+    /// Arms the brief `~1.5 s` BL2 Health Gate invulnerability window (**UNVERIFIED**).
+    pub fn trigger_health_gate_invuln(&mut self) {
+        self.health_gate_invuln_sec = BL2_HEALTH_GATE_INVULN_SEC;
+    }
+
+    /// True while the brief BL2 Health Gate invulnerability window (`~1.5 s`) is active.
+    pub fn is_health_gate_invulnerable(&self) -> bool {
+        self.health_gate_invuln_sec.is_finite() && self.health_gate_invuln_sec > 0.0
+    }
+
+    /// Remaining BL2 Health Gate invulnerability duration in seconds (`0.0` when inactive).
+    pub fn health_gate_invuln_remaining_sec(&self) -> f32 {
+        if self.is_health_gate_invulnerable() {
+            self.health_gate_invuln_sec
+        } else {
+            0.0
+        }
+    }
+
+    /// Stateful wrapper around [`apply_bl2_health_gate`] that also honours and arms the brief
+    /// `~1.5 s` BL2 Health Gate invulnerability window (**UNVERIFIED** host stand-in).
+    ///
+    /// - While the `~1.5 s` invulnerability window is active, follow-up hits deal `0` HP damage
+    ///   (returning clamped `current_hp`) so rapid pellets/DoTs do not instantly bypass the gate.
+    /// - When inactive and `current_hp > max_hp * 0.50` would be dropped below the sliver
+    ///   `max(1.0, max_hp * 0.01)`, clamps health to the sliver and arms the `1.5 s` window.
+    pub fn apply_health_gated_damage(
+        &mut self,
+        current_hp: f32,
+        max_hp: f32,
+        incoming_damage: f32,
+    ) -> f32 {
+        if !current_hp.is_finite() || current_hp <= 0.0 {
+            return 0.0;
+        }
+        if !max_hp.is_finite() || max_hp <= 0.0 {
+            return apply_bl2_health_gate(current_hp, max_hp, incoming_damage);
+        }
+        let cur = current_hp.clamp(0.0, max_hp);
+        if !incoming_damage.is_finite() || incoming_damage <= 0.0 {
+            return cur;
+        }
+        if self.is_health_gate_invulnerable() {
+            return cur;
+        }
+        let threshold = max_hp * HEALTH_GATE_THRESHOLD_FRAC;
+        let sliver = (max_hp * BL2_HEALTH_GATE_SLIVER_FRAC).max(1.0).min(cur);
+        let next_hp = apply_bl2_health_gate(cur, max_hp, incoming_damage);
+        if cur > threshold && (cur - incoming_damage) < sliver {
+            self.health_gate_invuln_sec = BL2_HEALTH_GATE_INVULN_SEC;
+        }
+        next_hp
+    }
+
+    /// Advances all alive combat screen feedback timers by `dt` seconds and returns the
+    /// [`CombatVignetteOutput`] for this frame (**UNVERIFIED**).
+    ///
+    /// - When `in_ffyl == true`, alive combat feedback alerts are cleared/suppressed so FFYL
+    ///   post-process owns the screen cleanly.
+    /// - Automatically detects shield-break transitions (`prev_shield > 0.0` -> `shield_frac == 0.0`)
+    ///   without double-firing if [`Self::notify_shield_break`] was already invoked.
+    /// - Non-finite or negative `dt` is treated as `0.0`; non-finite `hp_frac` defaults to `1.0`.
+    pub fn step(
+        &mut self,
+        dt: f32,
+        hp_frac: f32,
+        shield_frac: f32,
+        in_ffyl: bool,
+    ) -> CombatVignetteOutput {
+        let dt_safe = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 };
+
+        if in_ffyl {
+            self.heartbeat_cycle = 0.0;
+            self.was_low_hp = false;
+            self.last_hp_frac = 0.0;
+            self.last_shield_frac = Some(0.0);
+            self.shield_break_timer_sec = 0.0;
+            self.pending_shield_break_sfx = false;
+            self.hit_flash_timer_sec = 0.0;
+            self.hit_flash_peak = 0.0;
+            self.hit_direction_rad = None;
+            self.element_timer_sec = [0.0; 4];
+            self.element_peak = [0.0; 4];
+            self.health_gate_invuln_sec = 0.0;
+            return CombatVignetteOutput::default();
+        }
+
+        let hp = if hp_frac.is_finite() {
+            hp_frac.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.last_hp_frac = hp;
+
+        // 1. Health-gate invulnerability window decay.
+        if dt_safe > 0.0 && self.health_gate_invuln_sec > 0.0 {
+            self.health_gate_invuln_sec = (self.health_gate_invuln_sec - dt_safe).max(0.0);
+        }
+
+        // 2. Shield-break edge detection (`> 0.0 -> 0.0`) and `~0.55 s` electric-cyan flash decay.
+        let mut shield_break_sfx_due = false;
+        let mut shield_edge_detected = false;
+        if shield_frac.is_finite() {
+            let cur_shield = shield_frac.clamp(0.0, 1.0);
+            if let Some(prev_shield) = self.last_shield_frac
+                && prev_shield > 0.0
+                && cur_shield <= 0.0
+            {
+                self.shield_break_timer_sec = COMBAT_SHIELD_BREAK_FLASH_SEC;
+                self.pending_shield_break_sfx = false;
+                shield_break_sfx_due = true;
+                shield_edge_detected = true;
+            }
+            self.last_shield_frac = Some(cur_shield);
+        }
+        if self.pending_shield_break_sfx {
+            shield_break_sfx_due = true;
+            self.pending_shield_break_sfx = false;
+        }
+        if !shield_edge_detected && dt_safe > 0.0 && self.shield_break_timer_sec > 0.0 {
+            self.shield_break_timer_sec = (self.shield_break_timer_sec - dt_safe).max(0.0);
+        }
+
+        // 3. Incoming hit crimson spike decay.
+        if dt_safe > 0.0 && self.hit_flash_timer_sec > 0.0 {
+            self.hit_flash_timer_sec = (self.hit_flash_timer_sec - dt_safe).max(0.0);
+            if self.hit_flash_timer_sec <= 0.0 {
+                self.hit_flash_peak = 0.0;
+                self.hit_direction_rad = None;
+            }
+        }
+
+        // 4. Lingering elemental rim vignette decay (`~1.6..3.0 s`).
+        if dt_safe > 0.0 {
+            for idx in 0..4 {
+                if self.element_timer_sec[idx] > 0.0 {
+                    self.element_timer_sec[idx] = (self.element_timer_sec[idx] - dt_safe).max(0.0);
+                    if self.element_timer_sec[idx] <= 0.0 {
+                        self.element_peak[idx] = 0.0;
+                    }
+                }
+            }
+        }
+
+        // 5. Low-HP crimson pulse (< 30%, stronger < 15%) and discrete heartbeat SFX edge trigger.
+        let (low_hp_red_alpha, heartbeat_pulse_due, heartbeat_hz) =
+            if hp < COMBAT_LOW_HP_THRESHOLD {
+                let t = ((COMBAT_LOW_HP_THRESHOLD - hp) / COMBAT_LOW_HP_THRESHOLD).clamp(0.0, 1.0);
+                let freq_hz =
+                    COMBAT_HEARTBEAT_MIN_HZ + (COMBAT_HEARTBEAT_MAX_HZ - COMBAT_HEARTBEAT_MIN_HZ) * t;
+                let mut pulse_due = false;
+                if !self.was_low_hp {
+                    self.was_low_hp = true;
+                    self.heartbeat_cycle = 0.0;
+                    if dt_safe > 0.0 {
+                        pulse_due = true;
+                    }
+                }
+                if dt_safe > 0.0 {
+                    let next_cycle = self.heartbeat_cycle + f64::from(dt_safe) * f64::from(freq_hz);
+                    if next_cycle >= 1.0 {
+                        pulse_due = true;
+                    }
+                    self.heartbeat_cycle = next_cycle.rem_euclid(1.0);
+                }
+                let alpha = self.compute_low_hp_alpha(hp);
+                (alpha, pulse_due, freq_hz)
+            } else {
+                self.was_low_hp = false;
+                self.heartbeat_cycle = 0.0;
+                (0.0, false, 0.0)
+            };
+
+        let (element_vignette_rgb, element_vignette_alpha, active_element) =
+            self.compute_element_vignette();
+
+        CombatVignetteOutput {
+            low_hp_red_alpha,
+            heartbeat_pulse_due,
+            heartbeat_hz,
+            shield_break_cyan_alpha: self.compute_shield_break_alpha(),
+            shield_break_sfx_due,
+            hit_flash_alpha: self.compute_hit_flash_alpha(),
+            hit_direction_rad: self.hit_direction_rad,
+            element_vignette_rgb,
+            element_vignette_alpha,
+            active_element,
+            health_gate_invuln_active: self.is_health_gate_invulnerable(),
+        }
+    }
+
+    /// Read-only snapshot of the current visual vignette state without advancing timers or
+    /// consuming one-shot SFX triggers (`heartbeat_pulse_due` and `shield_break_sfx_due` are
+    /// `false`).
+    pub fn current_output(&self) -> CombatVignetteOutput {
+        let hp = if self.last_hp_frac.is_finite() {
+            self.last_hp_frac.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let (low_hp_red_alpha, heartbeat_hz) = if hp < COMBAT_LOW_HP_THRESHOLD {
+            let t = ((COMBAT_LOW_HP_THRESHOLD - hp) / COMBAT_LOW_HP_THRESHOLD).clamp(0.0, 1.0);
+            let freq_hz =
+                COMBAT_HEARTBEAT_MIN_HZ + (COMBAT_HEARTBEAT_MAX_HZ - COMBAT_HEARTBEAT_MIN_HZ) * t;
+            (self.compute_low_hp_alpha(hp), freq_hz)
+        } else {
+            (0.0, 0.0)
+        };
+        let (element_vignette_rgb, element_vignette_alpha, active_element) =
+            self.compute_element_vignette();
+        CombatVignetteOutput {
+            low_hp_red_alpha,
+            heartbeat_pulse_due: false,
+            heartbeat_hz,
+            shield_break_cyan_alpha: self.compute_shield_break_alpha(),
+            shield_break_sfx_due: false,
+            hit_flash_alpha: self.compute_hit_flash_alpha(),
+            hit_direction_rad: self.hit_direction_rad,
+            element_vignette_rgb,
+            element_vignette_alpha,
+            active_element,
+            health_gate_invuln_active: self.is_health_gate_invulnerable(),
+        }
+    }
+
+    fn compute_low_hp_alpha(&self, hp: f32) -> f32 {
+        if hp >= COMBAT_LOW_HP_THRESHOLD {
+            return 0.0;
+        }
+        let t = ((COMBAT_LOW_HP_THRESHOLD - hp) / COMBAT_LOW_HP_THRESHOLD).clamp(0.0, 1.0);
+        let crit_t = if hp < COMBAT_CRITICAL_HP_THRESHOLD {
+            ((COMBAT_CRITICAL_HP_THRESHOLD - hp) / COMBAT_CRITICAL_HP_THRESHOLD).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        // Phase-shifted by +PI/2 so the crimson pulse peaks right at `heartbeat_cycle == 0.0`
+        // in lockstep with each `heartbeat_pulse_due` SFX beat (N3: via `ow_core::num::sin_f64`).
+        let phase_rad = self.heartbeat_cycle * std::f64::consts::TAU + std::f64::consts::FRAC_PI_2;
+        let wave = (0.5 + 0.5 * ow_core::num::sin_f64(phase_rad)) as f32;
+        let pulse = wave * wave;
+        let base_alpha = 0.14 * t + 0.20 * crit_t;
+        let pulse_amp = 0.12 * t + 0.24 * crit_t;
+        (base_alpha + pulse_amp * pulse).clamp(0.0, 0.72)
+    }
+
+    fn compute_shield_break_alpha(&self) -> f32 {
+        if self.shield_break_timer_sec <= 0.0 || !self.shield_break_timer_sec.is_finite() {
+            return 0.0;
+        }
+        let frac = (self.shield_break_timer_sec / COMBAT_SHIELD_BREAK_FLASH_SEC).clamp(0.0, 1.0);
+        (COMBAT_SHIELD_BREAK_PEAK_ALPHA * frac * frac).clamp(0.0, 1.0)
+    }
+
+    fn compute_hit_flash_alpha(&self) -> f32 {
+        if self.hit_flash_timer_sec <= 0.0
+            || !self.hit_flash_timer_sec.is_finite()
+            || !self.hit_flash_peak.is_finite()
+        {
+            return 0.0;
+        }
+        let frac = (self.hit_flash_timer_sec / COMBAT_HIT_FLASH_SEC).clamp(0.0, 1.0);
+        (self.hit_flash_peak * frac * frac).clamp(0.0, COMBAT_HIT_FLASH_MAX_ALPHA)
+    }
+
+    fn compute_element_alpha(&self, idx: usize) -> f32 {
+        let rem = self.element_timer_sec[idx];
+        let dur = self.element_duration_sec[idx];
+        let peak = self.element_peak[idx];
+        if rem <= 0.0 || dur <= 0.0 || !rem.is_finite() || !dur.is_finite() || !peak.is_finite() {
+            return 0.0;
+        }
+        let f = (rem / dur).clamp(0.0, 1.0);
+        // Smooth strictly monotonic tail (`0.45 * f + 0.55 * f^2`) that lingers across 1.6..3.0 s.
+        let curve = f * (0.45 + 0.55 * f);
+        (peak * curve).clamp(0.0, COMBAT_ELEMENT_MAX_ALPHA)
+    }
+
+    fn compute_element_vignette(&self) -> ([f32; 3], f32, Option<ScreenFeedbackElement>) {
+        let mut sum_w = 0.0_f32;
+        let mut max_w = 0.0_f32;
+        let mut active_count = 0u32;
+        let mut dominant: Option<ScreenFeedbackElement> = None;
+        let mut accum = [0.0_f32; 3];
+
+        for elem in ScreenFeedbackElement::ALL {
+            let alpha = self.compute_element_alpha(elem.index());
+            if alpha > 1e-6 {
+                let rgb = elem.tint_rgb();
+                for c in 0..3 {
+                    accum[c] += alpha * rgb[c];
+                }
+                sum_w += alpha;
+                active_count += 1;
+                if alpha > max_w {
+                    max_w = alpha;
+                    dominant = Some(elem);
+                }
+            }
+        }
+
+        if sum_w <= 1e-6 {
+            return ([0.0, 0.0, 0.0], 0.0, None);
+        }
+        let rgb = if active_count == 1
+            && let Some(elem) = dominant
+        {
+            elem.tint_rgb()
+        } else {
+            [
+                (accum[0] / sum_w).clamp(0.0, 1.0),
+                (accum[1] / sum_w).clamp(0.0, 1.0),
+                (accum[2] / sum_w).clamp(0.0, 1.0),
+            ]
+        };
+        let combined_alpha = max_w
+            .max((sum_w * 0.85).min(COMBAT_ELEMENT_MAX_ALPHA))
+            .clamp(0.0, COMBAT_ELEMENT_MAX_ALPHA);
+        (rgb, combined_alpha, dominant)
+    }
 }
 
 /// Stage 15 health-gate protection timer (`WillowDamagePipeline.AdjustDamage` stage 15;
@@ -745,6 +1528,12 @@ pub const HOST_PLAY_MIN_FFYL_DURATION_SEC: f32 = 4.0;
 pub const HOST_PLAY_FFYL_DECAY_PER_DOWN_SEC: f32 = 2.5;
 /// Default host stand-in upright duration required to reset diminishing FFYL decay, seconds (**UNVERIFIED**).
 pub const HOST_PLAY_FFYL_DECAY_RESET_SEC: f32 = 45.0;
+/// Polished host stand-in minimum FFYL bleed-out floor after repeated rapid downs, seconds (**UNVERIFIED**).
+pub const HOST_PLAY_POLISH_MIN_FFYL_DURATION_SEC: f32 = 3.0;
+/// Polished host stand-in FFYL bleed-out reduction per consecutive down inside the `60.0 s` window, seconds (**UNVERIFIED**).
+pub const HOST_PLAY_POLISH_FFYL_DECAY_PER_DOWN_SEC: f32 = 3.0;
+/// Polished host stand-in upright duration required to recover full `12.0 s` FFYL duration, seconds (**UNVERIFIED**).
+pub const HOST_PLAY_POLISH_FFYL_DECAY_RESET_SEC: f32 = 60.0;
 /// Default host stand-in bleed-out death animation wait before entering New-U reconstruction, seconds (**UNVERIFIED**).
 pub const HOST_PLAY_BLEED_OUT_ANIM_SEC: f32 = 1.2;
 /// Default host stand-in Second Wind HUD flash banner duration, seconds (**UNVERIFIED**).
@@ -1183,6 +1972,21 @@ impl HostPlayDownConfig {
             RespawnSpeedMode::FastWarp => Self::fast_warp(),
         }
     }
+
+    /// Returns a host stand-in combat-polish FFYL curve preset (`12.0 s` base, smoothly
+    /// diminishing by `3.0 s` per consecutive down within `60.0 s` down to a `3.0 s` floor,
+    /// recovering back to full `12.0 s` after staying upright for `60.0 s`; **UNVERIFIED**;
+    /// AI-assisted (Antigravity / Gemini 4 Neon)).
+    pub fn combat_polish_ffyl_curve() -> Self {
+        Self {
+            base_ffyl_duration_sec: HOST_PLAY_BASE_FFYL_DURATION_SEC,
+            min_ffyl_duration_sec: HOST_PLAY_POLISH_MIN_FFYL_DURATION_SEC,
+            ffyl_decay_per_down_sec: HOST_PLAY_POLISH_FFYL_DECAY_PER_DOWN_SEC,
+            ffyl_decay_reset_sec: HOST_PLAY_POLISH_FFYL_DECAY_RESET_SEC,
+            ffyl_grace_downs: 0,
+            ..Self::default()
+        }
+    }
 }
 
 /// Discrete event flags emitted by [`HostPlayDownRuntime`] damage, kill, force-down, and tick calls.
@@ -1282,6 +2086,7 @@ pub struct HostPlayDownRuntime {
     last_respawn_fee: Option<u32>,
     last_respawn_remaining_cash: Option<u32>,
     health_gate: HealthGateTimer,
+    combat_feedback: CombatScreenFeedbackState,
     config: HostPlayDownConfig,
 }
 
@@ -1357,6 +2162,7 @@ impl HostPlayDownRuntime {
             last_respawn_fee: None,
             last_respawn_remaining_cash: None,
             health_gate: HealthGateTimer::new(),
+            combat_feedback: CombatScreenFeedbackState::new(),
             config,
         }
     }
@@ -1653,6 +2459,7 @@ impl HostPlayDownRuntime {
         self.heartbeat_phase_rad = 0.0;
         self.pending_cost_notice = None;
         self.health_gate.clear();
+        self.combat_feedback.reset();
     }
 
     /// Movement, camera, and input constraints for the current phase (delegates to [`DownConstraints::for_phase`],
@@ -1792,6 +2599,74 @@ impl HostPlayDownRuntime {
     /// Total completed New-U respawns in this session.
     pub fn respawn_count(&self) -> u64 {
         self.respawn_count
+    }
+
+    /// Count of consecutive recent downs contributing to FFYL bleed-out decay (`0` after upright
+    /// recovery or station respawn).
+    pub fn recent_downs(&self) -> u32 {
+        self.recent_downs
+    }
+
+    /// Upright survival time accumulated since the most recent down in seconds.
+    pub fn time_since_last_down_sec(&self) -> f32 {
+        if self.time_since_last_down_sec.is_finite() {
+            self.time_since_last_down_sec.max(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    /// Computes the FFYL bleed-out duration in seconds that the next down would start with under
+    /// the active diminishing-timer state (`base - penalized_downs * decay`, clamped to
+    /// `min_ffyl_duration_sec`; **UNVERIFIED**).
+    pub fn next_ffyl_duration_sec(&self) -> f32 {
+        let penalized_downs = self.recent_downs.saturating_sub(self.config.ffyl_grace_downs);
+        let decay = f64::from(penalized_downs) * f64::from(self.config.ffyl_decay_per_down_sec);
+        (f64::from(self.config.base_ffyl_duration_sec) - decay)
+            .max(f64::from(self.config.min_ffyl_duration_sec)) as f32
+    }
+
+    /// Read-only view of the alive [`CombatScreenFeedbackState`] tracked by this runtime.
+    pub fn combat_feedback(&self) -> &CombatScreenFeedbackState {
+        &self.combat_feedback
+    }
+
+    /// Mutable access to the alive [`CombatScreenFeedbackState`] (for elemental hit notifications,
+    /// explicit shield-break triggers, or direct inspection).
+    pub fn combat_feedback_mut(&mut self) -> &mut CombatScreenFeedbackState {
+        &mut self.combat_feedback
+    }
+
+    /// Steps the alive [`CombatScreenFeedbackState`] by `dt` seconds using current player
+    /// `hp_frac` and `shield_frac`, automatically suppressing alive alerts outside
+    /// [`DownPhase::Alive`] (**UNVERIFIED**).
+    ///
+    /// Call once per simulation tick alongside [`Self::step`] (note: [`Self::step`] does not
+    /// advance combat-feedback decay timers itself, avoiding double-decay).
+    pub fn step_combat_feedback(
+        &mut self,
+        dt: f32,
+        hp_frac: f32,
+        shield_frac: f32,
+    ) -> CombatVignetteOutput {
+        let in_ffyl = self.phase != DownPhase::Alive;
+        self.combat_feedback.step(dt, hp_frac, shield_frac, in_ffyl)
+    }
+
+    /// Computes [`crate::postprocess::DownPostProcessParams`] combining [`Self::down_post_process_params`]
+    /// with an alive [`CombatVignetteOutput`] (while leaving FFYL, Bleed-Out, and New-U tunnel
+    /// passes completely untouched; **UNVERIFIED**).
+    pub fn combined_post_process_params(
+        &self,
+        sim_time_sec: f32,
+        combat_vignette: &CombatVignetteOutput,
+    ) -> crate::postprocess::DownPostProcessParams {
+        let base = self.down_post_process_params(sim_time_sec);
+        if self.phase == DownPhase::Alive {
+            combat_vignette.apply_to_post_process(base)
+        } else {
+            base
+        }
     }
 
     /// Computes the GPU [`crate::postprocess::DownPostProcessParams`] for the current down/respawn
@@ -2038,6 +2913,7 @@ impl HostPlayDownRuntime {
         };
         let absorbed = amount.min(cur_shield);
         *shield = (cur_shield - absorbed).max(0.0);
+        let shield_broke = cur_shield > 0.0 && *shield <= 0.0;
         let spill = (amount - absorbed).max(0.0);
 
         let cur_health = if health.is_finite() { *health } else { 0.0 };
@@ -2050,6 +2926,13 @@ impl HostPlayDownRuntime {
             self.enter_ffyl()
         } else {
             *health = next_health;
+            if shield_broke {
+                self.combat_feedback.notify_shield_break();
+            }
+            if cur_health > next_health && max_health.is_finite() && max_health > 0.0 {
+                self.combat_feedback
+                    .notify_player_hit((cur_health - next_health) / max_health, None);
+            }
             HostPlayDownEvent::default()
         }
     }
@@ -2086,6 +2969,7 @@ impl HostPlayDownRuntime {
         };
         let absorbed = amount.min(cur_shield);
         *shield = (cur_shield - absorbed).max(0.0);
+        let shield_broke = cur_shield > 0.0 && *shield <= 0.0;
         let raw_spill = (amount - absorbed).max(0.0);
 
         let cur_health = if health.is_finite() { *health } else { 0.0 };
@@ -2101,6 +2985,13 @@ impl HostPlayDownRuntime {
             self.enter_ffyl()
         } else {
             *health = next_health;
+            if shield_broke {
+                self.combat_feedback.notify_shield_break();
+            }
+            if cur_health > next_health && max_health.is_finite() && max_health > 0.0 {
+                self.combat_feedback
+                    .notify_player_hit((cur_health - next_health) / max_health, None);
+            }
             HostPlayDownEvent::default()
         }
     }
@@ -2117,6 +3008,55 @@ impl HostPlayDownRuntime {
     ) -> HostPlayDownEvent {
         let scaled = scale_self_inflicted_damage(amount);
         self.apply_incoming_damage(scaled, shield, health, max_health)
+    }
+
+    /// Applies attenuated player self-splash explosion damage ([`scale_player_self_damage`])
+    /// against `shield` first and runs remaining health spill through BL2 Health Gate
+    /// ([`CombatScreenFeedbackState::apply_health_gated_damage`]), updating combat screen alerts
+    /// and entering FFYL only if post-gate health reaches `<= 0.0` (**UNVERIFIED** host stand-in).
+    pub fn apply_player_self_splash_damage(
+        &mut self,
+        raw_explosion_damage: f32,
+        is_rocket_jump_or_grenade: bool,
+        shield: &mut f32,
+        health: &mut f32,
+        max_health: f32,
+    ) -> HostPlayDownEvent {
+        if self.phase != DownPhase::Alive {
+            return HostPlayDownEvent::default();
+        }
+        let scaled = scale_player_self_damage(raw_explosion_damage, is_rocket_jump_or_grenade);
+        if scaled <= 0.0 {
+            return HostPlayDownEvent::default();
+        }
+        let cur_shield = if shield.is_finite() && *shield > 0.0 {
+            *shield
+        } else {
+            0.0
+        };
+        let absorbed = scaled.min(cur_shield);
+        *shield = (cur_shield - absorbed).max(0.0);
+        let shield_broke = cur_shield > 0.0 && *shield <= 0.0;
+        let spill = (scaled - absorbed).max(0.0);
+
+        let cur_health = if health.is_finite() { *health } else { 0.0 };
+        let next_health = self
+            .combat_feedback
+            .apply_health_gated_damage(cur_health, max_health, spill);
+        if next_health <= 0.0 {
+            *health = 0.0;
+            self.enter_ffyl()
+        } else {
+            *health = next_health;
+            if shield_broke {
+                self.combat_feedback.notify_shield_break();
+            }
+            if cur_health > next_health && max_health.is_finite() && max_health > 0.0 {
+                self.combat_feedback
+                    .notify_player_hit((cur_health - next_health) / max_health, None);
+            }
+            HostPlayDownEvent::default()
+        }
     }
 
     /// Triggers an immediate Second Wind recovery if currently in [`DownPhase::Downed`]; no-op otherwise.
@@ -2136,6 +3076,7 @@ impl HostPlayDownRuntime {
         self.heartbeat_phase_rad = 0.0;
         self.pending_cost_notice = None;
         self.health_gate.clear();
+        self.combat_feedback.on_second_wind();
         self.second_wind_flash_sec = self.config.second_wind_flash_sec;
         HostPlayDownEvent {
             second_wind: Some((SECOND_WIND_HEALTH_FRACTION, SECOND_WIND_SHIELD_FRACTION)),
@@ -2269,6 +3210,7 @@ impl HostPlayDownRuntime {
                         self.respawn_count = self.respawn_count.saturating_add(1);
                         self.rerez_elapsed_sec = 0.0;
                         self.health_gate.clear();
+                        self.combat_feedback.reset();
                         if self.config.rerez_duration_sec > 0.0 {
                             self.respawn_stage = RespawnStage::ReMaterializing {
                                 progress: 0.0,
@@ -2341,10 +3283,7 @@ impl HostPlayDownRuntime {
     }
 
     fn enter_ffyl(&mut self) -> HostPlayDownEvent {
-        let penalized_downs = self.recent_downs.saturating_sub(self.config.ffyl_grace_downs);
-        let decay = f64::from(penalized_downs) * f64::from(self.config.ffyl_decay_per_down_sec);
-        let duration = (f64::from(self.config.base_ffyl_duration_sec) - decay)
-            .max(f64::from(self.config.min_ffyl_duration_sec)) as f32;
+        let duration = self.next_ffyl_duration_sec();
         self.phase = DownPhase::Downed;
         self.respawn_stage = RespawnStage::None;
         self.ffyl_total_sec = duration;
@@ -2360,6 +3299,7 @@ impl HostPlayDownRuntime {
         self.heartbeat_phase_rad = 0.0;
         self.pending_cost_notice = None;
         self.health_gate.clear();
+        self.combat_feedback.reset();
         HostPlayDownEvent {
             entered_ffyl: true,
             ..HostPlayDownEvent::default()

@@ -3184,3 +3184,403 @@ fn fast_warp_rerez_zoom_blend_holds_first_half_and_reaches_one_at_completion() {
     let _ = rt.step(0.002);
     assert_eq!(rt.respawn_stage(), RespawnStage::PostArrivalCostNotice);
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Lane WD-5 unit tests: Alive combat screen feedback, BL2 Health Gate, self-damage scaling, FFYL polish
+// (AI-assisted (Antigravity / Gemini 4 Neon); synthetic fixtures only)
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn combat_screen_feedback_low_hp_crimson_pulse_heartbeat_heal_and_second_wind_reset() {
+    let mut fb = CombatScreenFeedbackState::new();
+
+    // Full HP, 50% HP, and exact 30% boundary stay completely neutral.
+    for hp in [1.0_f32, 0.50, COMBAT_LOW_HP_THRESHOLD] {
+        let out = fb.step(0.05, hp, 1.0, false);
+        assert_eq!(out.low_hp_red_alpha, 0.0, "expected 0 low-HP alpha at hp={hp:?}");
+        assert!(!out.heartbeat_pulse_due);
+        assert_eq!(out.heartbeat_hz, 0.0);
+        assert!(!out.is_active());
+    }
+
+    // Moderate low HP (0.24 < 0.30, >= 0.15): rhythmic pulse activates and emits discrete heartbeat triggers.
+    let mut mod_fb = CombatScreenFeedbackState::new();
+    let mut mod_beats = 0u32;
+    let mut mod_min = f32::INFINITY;
+    let mut mod_max = 0.0_f32;
+    let mut mod_hz = 0.0_f32;
+    for _ in 0..300 {
+        // 300 * 0.016 = 4.8 s
+        let out = mod_fb.step(0.016, 0.24, 0.0, false);
+        assert!(out.low_hp_red_alpha.is_finite() && out.low_hp_red_alpha > 0.0);
+        assert!(out.is_active());
+        mod_min = mod_min.min(out.low_hp_red_alpha);
+        mod_max = mod_max.max(out.low_hp_red_alpha);
+        mod_hz = out.heartbeat_hz;
+        if out.heartbeat_pulse_due {
+            mod_beats += 1;
+        }
+    }
+    assert!(
+        mod_hz >= COMBAT_HEARTBEAT_MIN_HZ && mod_hz <= COMBAT_HEARTBEAT_MAX_HZ,
+        "moderate low-HP heartbeat_hz={mod_hz:?} must stay in 1.1..=1.6 Hz"
+    );
+    assert!(
+        mod_beats >= 4 && mod_beats <= 8,
+        "expected discrete heartbeat triggers over 4.8 s, got {mod_beats:?}"
+    );
+    assert!(
+        mod_max > mod_min + 0.01,
+        "low_hp_red_alpha must oscillate rhythmically: min={mod_min:?}, max={mod_max:?}"
+    );
+
+    // Critical HP (0.08 < 0.15): strictly stronger crimson vignette AND faster heartbeat than at 0.24 HP.
+    let mut crit_fb = CombatScreenFeedbackState::new();
+    let mut crit_beats = 0u32;
+    let mut crit_min = f32::INFINITY;
+    let mut crit_max = 0.0_f32;
+    let mut crit_hz = 0.0_f32;
+    for _ in 0..300 {
+        let out = crit_fb.step(0.016, 0.08, 0.0, false);
+        assert!(out.low_hp_red_alpha.is_finite() && out.low_hp_red_alpha > 0.0);
+        crit_min = crit_min.min(out.low_hp_red_alpha);
+        crit_max = crit_max.max(out.low_hp_red_alpha);
+        crit_hz = out.heartbeat_hz;
+        if out.heartbeat_pulse_due {
+            crit_beats += 1;
+        }
+    }
+    assert!(
+        crit_hz > mod_hz && crit_hz <= COMBAT_HEARTBEAT_MAX_HZ,
+        "critical HP must beat faster: crit_hz={crit_hz:?}, mod_hz={mod_hz:?}"
+    );
+    assert!(
+        crit_beats > mod_beats,
+        "critical HP must emit more beats over 4.8 s: crit={crit_beats:?}, mod={mod_beats:?}"
+    );
+    assert!(
+        crit_min > mod_max,
+        "critical HP (<15%) crimson intensity must exceed moderate low HP: crit_min={crit_min:?}, mod_max={mod_max:?}"
+    );
+
+    // Healing above 30% clears low-HP pulse & heartbeat cleanly.
+    let healed = crit_fb.step(0.016, 0.45, 0.5, false);
+    assert_eq!(healed.low_hp_red_alpha, 0.0);
+    assert!(!healed.heartbeat_pulse_due);
+    assert_eq!(healed.heartbeat_hz, 0.0);
+
+    // FFYL suppresses alive combat alerts cleanly.
+    crit_fb.notify_player_hit(0.6, Some(ScreenFeedbackElement::Fire));
+    crit_fb.notify_shield_break();
+    crit_fb.trigger_health_gate_invuln();
+    let ffyl_out = crit_fb.step(0.016, 0.0, 0.0, true);
+    assert_eq!(ffyl_out, CombatVignetteOutput::default());
+    assert!(!crit_fb.is_health_gate_invulnerable());
+
+    // Second Wind resets all active combat alerts cleanly.
+    crit_fb.notify_player_hit(0.5, Some(ScreenFeedbackElement::Slag));
+    crit_fb.notify_shield_break();
+    crit_fb.trigger_health_gate_invuln();
+    let _ = crit_fb.step(0.016, 0.12, 0.0, false);
+    assert!(crit_fb.current_output().is_active());
+    crit_fb.on_second_wind();
+    assert_eq!(crit_fb.current_output(), CombatVignetteOutput::default());
+    assert!(!crit_fb.is_health_gate_invulnerable());
+}
+
+#[test]
+fn combat_screen_feedback_shield_break_cyan_flash_edge_detection_and_monotonic_decay() {
+    // Starting with 0 shield must NOT false-trigger shield break.
+    let mut no_shield_fb = CombatScreenFeedbackState::new();
+    let initial = no_shield_fb.step(0.016, 1.0, 0.0, false);
+    assert_eq!(initial.shield_break_cyan_alpha, 0.0);
+    assert!(!initial.shield_break_sfx_due);
+
+    // Automatic edge detection: > 0.0 -> 0.0 fires peak cyan flash + one-shot SFX and decays monotonically over ~0.55 s.
+    let mut fb = CombatScreenFeedbackState::new();
+    let armed = fb.step(0.016, 1.0, 0.75, false);
+    assert_eq!(armed.shield_break_cyan_alpha, 0.0);
+    assert!(!armed.shield_break_sfx_due);
+
+    let broken = fb.step(0.016, 0.90, 0.0, false);
+    assert!(broken.shield_break_sfx_due, "shield transition >0 -> 0 must emit shield_break_sfx_due");
+    assert!(
+        (broken.shield_break_cyan_alpha - COMBAT_SHIELD_BREAK_PEAK_ALPHA).abs() < 1e-5,
+        "expected peak cyan alpha on break tick, got {:?}",
+        broken.shield_break_cyan_alpha
+    );
+
+    let mut prev_alpha = broken.shield_break_cyan_alpha;
+    let mut elapsed = 0.0_f32;
+    let dt = 0.05_f32;
+    while elapsed < COMBAT_SHIELD_BREAK_FLASH_SEC + 0.10 {
+        let out = fb.step(dt, 0.90, 0.0, false);
+        elapsed += dt;
+        assert!(!out.shield_break_sfx_due, "shield_break_sfx_due must be one-shot");
+        assert!(
+            out.shield_break_cyan_alpha <= prev_alpha,
+            "cyan flash must decay monotonically: prev={prev_alpha:?}, cur={:?}",
+            out.shield_break_cyan_alpha
+        );
+        if elapsed < COMBAT_SHIELD_BREAK_FLASH_SEC - 1e-4 {
+            assert!(
+                out.shield_break_cyan_alpha > 0.0 && out.shield_break_cyan_alpha < prev_alpha,
+                "cyan flash must stay active and strictly decrease before 0.55 s: t={elapsed:?}, alpha={:?}",
+                out.shield_break_cyan_alpha
+            );
+        }
+        prev_alpha = out.shield_break_cyan_alpha;
+    }
+    assert_eq!(prev_alpha, 0.0, "cyan flash must reach 0.0 after ~0.55 s");
+
+    // Explicit notify_shield_break() delivers SFX once and does not double-fire when step observes shield == 0.0.
+    let mut manual_fb = CombatScreenFeedbackState::new();
+    let _ = manual_fb.step(0.016, 1.0, 0.5, false);
+    manual_fb.notify_shield_break();
+    let peak = manual_fb.current_output().shield_break_cyan_alpha;
+    assert!((peak - COMBAT_SHIELD_BREAK_PEAK_ALPHA).abs() < 1e-5);
+
+    let s1 = manual_fb.step(0.10, 0.85, 0.0, false);
+    assert!(s1.shield_break_sfx_due, "explicit notify_shield_break must emit SFX on next step");
+    assert!(s1.shield_break_cyan_alpha > 0.0 && s1.shield_break_cyan_alpha < peak);
+    let s2 = manual_fb.step(0.10, 0.85, 0.0, false);
+    assert!(!s2.shield_break_sfx_due, "must not double-fire on subsequent 0-shield tick");
+    assert!(s2.shield_break_cyan_alpha < s1.shield_break_cyan_alpha);
+    let s3 = manual_fb.step(0.40, 0.85, 0.0, false);
+    assert_eq!(s3.shield_break_cyan_alpha, 0.0);
+
+    // Recharging shield above 0 and breaking again re-triggers cleanly.
+    let _ = manual_fb.step(0.05, 0.85, 0.35, false);
+    let re_broken = manual_fb.step(0.05, 0.80, 0.0, false);
+    assert!(re_broken.shield_break_sfx_due);
+    assert!(re_broken.shield_break_cyan_alpha > 0.5);
+}
+
+#[test]
+fn combat_screen_feedback_elemental_vignettes_distinct_finite_rgb_and_clean_decay() {
+    let mut observed_rgbs: Vec<(ScreenFeedbackElement, [f32; 3])> = Vec::new();
+
+    for elem in ScreenFeedbackElement::ALL {
+        let mut fb = CombatScreenFeedbackState::new();
+        fb.notify_player_hit_directional(0.45, Some(elem), Some(1.25));
+
+        let s0 = fb.step(0.016, 0.75, 0.5, false);
+        assert!(s0.hit_flash_alpha > 0.25 && s0.hit_flash_alpha <= COMBAT_HIT_FLASH_MAX_ALPHA);
+        assert_eq!(s0.hit_direction_rad, Some(1.25));
+        assert_eq!(s0.active_element, Some(elem));
+        assert!(
+            s0.element_vignette_alpha > 0.20 && s0.element_vignette_alpha <= COMBAT_ELEMENT_MAX_ALPHA,
+            "element={elem:?} alpha={:?}",
+            s0.element_vignette_alpha
+        );
+        for c in s0.element_vignette_rgb {
+            assert!(c.is_finite() && (0.0..=1.0).contains(&c));
+        }
+        assert_eq!(s0.element_vignette_rgb, elem.tint_rgb());
+        observed_rgbs.push((elem, s0.element_vignette_rgb));
+
+        // After 0.35 s, the short crimson hit spike has finished while the elemental vignette still lingers.
+        let s_mid = fb.step(0.35, 0.75, 0.5, false);
+        assert_eq!(s_mid.hit_flash_alpha, 0.0);
+        assert_eq!(s_mid.hit_direction_rad, None);
+        assert_eq!(s_mid.active_element, Some(elem));
+        assert!(
+            s_mid.element_vignette_alpha > 0.0 && s_mid.element_vignette_alpha < s0.element_vignette_alpha,
+            "element={elem:?} must linger and decay monotonically"
+        );
+
+        // Verify post-process merge produces active, finite DownPostProcessParams while Alive.
+        let merged = s_mid.apply_to_post_process(crate::postprocess::DownPostProcessParams::default());
+        assert!(merged.is_active());
+        assert_eq!(merged.edge_tint_rgb, elem.tint_rgb());
+        assert!((merged.edge_tint_strength - s_mid.element_vignette_alpha).abs() < 1e-5);
+
+        // Step past element duration (~1.6..3.0 s): clears cleanly to zero.
+        let mut prev = s_mid.element_vignette_alpha;
+        for _ in 0..32 {
+            let next = fb.step(0.10, 0.75, 0.5, false);
+            assert!(next.element_vignette_alpha <= prev);
+            prev = next.element_vignette_alpha;
+        }
+        let s_end = fb.current_output();
+        assert_eq!(s_end.element_vignette_alpha, 0.0);
+        assert_eq!(s_end.element_vignette_rgb, [0.0, 0.0, 0.0]);
+        assert_eq!(s_end.active_element, None);
+    }
+
+    // Verify each element has its thematic dominant colour channel and pairwise distinct RGBs.
+    let fire = ScreenFeedbackElement::Fire.tint_rgb();
+    let shock = ScreenFeedbackElement::Shock.tint_rgb();
+    let corrosive = ScreenFeedbackElement::Corrosive.tint_rgb();
+    let slag = ScreenFeedbackElement::Slag.tint_rgb();
+    assert!(fire[0] > fire[1] && fire[1] > fire[2], "Fire must be scorching orange-red: {fire:?}");
+    assert!(shock[2] > shock[1] && shock[1] > shock[0], "Shock must be electric blue: {shock:?}");
+    assert!(corrosive[1] > corrosive[0] && corrosive[1] > corrosive[2], "Corrosive must be toxic green: {corrosive:?}");
+    assert!(slag[0] > slag[1] && slag[2] > slag[1], "Slag must be vivid purple: {slag:?}");
+
+    for i in 0..observed_rgbs.len() {
+        for j in (i + 1)..observed_rgbs.len() {
+            let a = observed_rgbs[i].1;
+            let b = observed_rgbs[j].1;
+            let dist_sq = (a[0] - b[0]) * (a[0] - b[0])
+                + (a[1] - b[1]) * (a[1] - b[1])
+                + (a[2] - b[2]) * (a[2] - b[2]);
+            assert!(
+                dist_sq > 0.25,
+                "element tints {:?} and {:?} must be clearly distinct (dist_sq={dist_sq:?})",
+                observed_rgbs[i].0,
+                observed_rgbs[j].0
+            );
+        }
+    }
+
+    // Overlapping elemental hits blend cleanly into finite RGBs, and non-finite inputs stay sanitized.
+    let mut blend_fb = CombatScreenFeedbackState::new();
+    blend_fb.notify_player_hit(0.5, Some(ScreenFeedbackElement::Fire));
+    blend_fb.notify_player_hit(0.5, Some(ScreenFeedbackElement::Shock));
+    blend_fb.notify_player_hit(f32::NAN, Some(ScreenFeedbackElement::Corrosive));
+    blend_fb.notify_player_hit(-1.0, Some(ScreenFeedbackElement::Slag));
+    let blended = blend_fb.step(f32::NAN, f32::NAN, f32::INFINITY, false);
+    assert!(blended.element_vignette_alpha.is_finite() && blended.element_vignette_alpha > 0.0);
+    assert!(blended.element_vignette_rgb.iter().all(|c| c.is_finite() && (0.0..=1.0).contains(c)));
+    assert!(blended.low_hp_red_alpha == 0.0 && blended.shield_break_cyan_alpha == 0.0);
+}
+
+#[test]
+fn bl2_health_gate_saves_above_50_percent_drops_below_50_percent_and_grants_invuln_window() {
+    // Iconic BL2 Health Gate: 60% HP survives 9999 damage at max(1.0, max_hp * 0.01) = 1.0 HP.
+    let saved_100 = apply_bl2_health_gate(60.0, 100.0, 9999.0);
+    assert!((saved_100 - 1.0).abs() < 1e-5, "60/100 HP must survive at 1.0 sliver, got {saved_100:?}");
+
+    // Scales cleanly to 1% sliver for larger max HP pools (600/1000 -> 10.0 HP).
+    let saved_1000 = apply_bl2_health_gate(600.0, 1000.0, 99_999.0);
+    assert!((saved_1000 - 10.0).abs() < 1e-5, "600/1000 HP must survive at 10.0 sliver, got {saved_1000:?}");
+
+    // 40% HP and exact 50% HP drop straight to 0.0 (FFYL) normally!
+    assert_eq!(apply_bl2_health_gate(40.0, 100.0, 9999.0), 0.0);
+    assert_eq!(apply_bl2_health_gate(50.0, 100.0, 9999.0), 0.0);
+
+    // Non-lethal hits above 50% apply normal subtraction without clamping.
+    assert!((apply_bl2_health_gate(80.0, 100.0, 25.0) - 55.0).abs() < 1e-5);
+    assert!((apply_bl2_health_gate(80.0, 100.0, 70.0) - 10.0).abs() < 1e-5);
+
+    // Sanitization: non-finite / non-positive inputs never produce NaN or heal above current HP.
+    assert_eq!(apply_bl2_health_gate(60.0, 100.0, f32::NAN), 60.0);
+    assert_eq!(apply_bl2_health_gate(60.0, 100.0, -50.0), 60.0);
+    assert_eq!(apply_bl2_health_gate(f32::NAN, 100.0, 50.0), 0.0);
+    assert_eq!(apply_bl2_health_gate(0.8, 1.0, 50.0), 0.8);
+
+    // Stateful ~1.5 s health-gate invulnerability window blocks follow-up hits until expiry.
+    let mut fb = CombatScreenFeedbackState::new();
+    let hp1 = fb.apply_health_gated_damage(60.0, 100.0, 9999.0);
+    assert!((hp1 - 1.0).abs() < 1e-5);
+    assert!(fb.is_health_gate_invulnerable());
+    assert!((fb.health_gate_invuln_remaining_sec() - BL2_HEALTH_GATE_INVULN_SEC).abs() < 1e-5);
+
+    // Follow-up massive hits at t = 0.5 s and 1.0 s stay protected during the 1.5 s window.
+    let out_mid = fb.step(0.5, hp1 / 100.0, 0.0, false);
+    assert!(out_mid.health_gate_invuln_active);
+    assert!((fb.apply_health_gated_damage(hp1, 100.0, 5000.0) - 1.0).abs() < 1e-5);
+
+    let _ = fb.step(0.5, hp1 / 100.0, 0.0, false);
+    assert!(fb.is_health_gate_invulnerable());
+    assert!((fb.apply_health_gated_damage(hp1, 100.0, 5000.0) - 1.0).abs() < 1e-5);
+
+    // After 1.5 s expires, a follow-up hit while at 1% HP drops to 0.0 (FFYL).
+    let out_expired = fb.step(0.55, hp1 / 100.0, 0.0, false);
+    assert!(!out_expired.health_gate_invuln_active);
+    assert!(!fb.is_health_gate_invulnerable());
+    assert_eq!(fb.apply_health_gated_damage(hp1, 100.0, 50.0), 0.0);
+}
+
+#[test]
+fn self_damage_scaling_bounded_non_nan_respects_health_gate_and_ffyl_polish() {
+    // Attenuated self-damage helper: rocket/grenade (0.25x) < weapon self-splash (0.40x) < raw.
+    let grenade_scaled = scale_player_self_damage(200.0, true);
+    let weapon_scaled = scale_player_self_damage(200.0, false);
+    assert!((grenade_scaled - 50.0).abs() < 1e-5, "grenade_scaled={grenade_scaled:?}");
+    assert!((weapon_scaled - 80.0).abs() < 1e-5, "weapon_scaled={weapon_scaled:?}");
+    assert!(grenade_scaled < weapon_scaled && weapon_scaled < 200.0);
+
+    // Non-finite, non-positive, and extreme finite inputs stay bounded and non-NaN.
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.0, -100.0] {
+        assert_eq!(scale_player_self_damage(bad, true), 0.0);
+        assert_eq!(scale_player_self_damage(bad, false), 0.0);
+    }
+    let huge = scale_player_self_damage(f32::MAX, true);
+    assert!(huge.is_finite() && huge > 0.0 && huge <= f32::MAX);
+
+    // Runtime self-splash respects BL2 Health Gate (full-HP player survives massive close-quarters blast!).
+    let mut rt = HostPlayDownRuntime::new(HostPlayDownConfig::combat_polish_ffyl_curve());
+    let mut shield = 40.0_f32;
+    let mut health = 100.0_f32;
+    let ev_blast = rt.apply_player_self_splash_damage(10_000.0, true, &mut shield, &mut health, 100.0);
+    assert!(!ev_blast.entered_ffyl, "full-HP self-splash must respect BL2 Health Gate");
+    assert_eq!(rt.phase(), DownPhase::Alive);
+    assert_eq!(shield, 0.0);
+    assert!((health - 1.0).abs() < 1e-5, "expected health-gate sliver 1.0, got {health:?}");
+    assert!(rt.combat_feedback().is_health_gate_invulnerable());
+
+    // Step combat feedback once: shield-break cyan SFX & flash + hit flash + low-HP crimson are all active!
+    let vis = rt.step_combat_feedback(0.016, health / 100.0, 0.0);
+    assert!(vis.shield_break_sfx_due);
+    assert!(vis.shield_break_cyan_alpha > 0.5);
+    assert!(vis.hit_flash_alpha > 0.4);
+    assert!(vis.low_hp_red_alpha > 0.25);
+    assert!(vis.health_gate_invuln_active);
+    let combined_alive = rt.combined_post_process_params(1.0, &vis);
+    assert!(combined_alive.is_active());
+    assert!(combined_alive.edge_tint_strength > 0.4);
+
+    // Expire the 1.5 s invuln window; now at 1% HP (<= 50%), a second self-splash downs into FFYL.
+    let _ = rt.step_combat_feedback(BL2_HEALTH_GATE_INVULN_SEC + 0.1, health / 100.0, 0.0);
+    assert!(!rt.combat_feedback().is_health_gate_invulnerable());
+    let ev_down = rt.apply_player_self_splash_damage(500.0, false, &mut shield, &mut health, 100.0);
+    assert!(ev_down.entered_ffyl);
+    assert_eq!(health, 0.0);
+    assert_eq!(rt.phase(), DownPhase::Downed);
+    // FFYL cleared combat feedback and leaves FFYL post-process untouched by alive feedback.
+    assert_eq!(rt.combat_feedback().current_output(), CombatVignetteOutput::default());
+    let ffyl_vis = rt.step_combat_feedback(0.016, 0.0, 0.0);
+    assert_eq!(ffyl_vis, CombatVignetteOutput::default());
+    let _ = rt.step(0.5);
+    assert_eq!(
+        rt.combined_post_process_params(1.5, &ffyl_vis),
+        rt.down_post_process_params(1.5)
+    );
+
+    // Verify polished FFYL diminishing curve: 12.0 -> 9.0 -> 6.0 -> 3.0 -> 3.0 floor within 60 s,
+    // Second Wind cleanly resets combat alerts, and staying upright 60 s recovers full 12.0 s duration!
+    assert!((rt.ffyl_total_sec() - 12.0).abs() < 1e-5);
+    // Arm an alert before Second Wind to prove notify_enemy_killed clears all combat alerts.
+    rt.combat_feedback_mut().notify_player_hit(0.6, Some(ScreenFeedbackElement::Corrosive));
+    let sw1 = rt.notify_enemy_killed();
+    assert!(sw1.second_wind.is_some());
+    assert_eq!(rt.phase(), DownPhase::Alive);
+    assert_eq!(rt.combat_feedback().current_output(), CombatVignetteOutput::default());
+    assert_eq!(rt.recent_downs(), 1);
+    assert!((rt.next_ffyl_duration_sec() - 9.0).abs() < 1e-5);
+
+    for expected_dur in [9.0_f32, 6.0, 3.0, 3.0] {
+        // Stay upright for 20 s (< 60 s reset window): decay must remain active.
+        let _ = rt.step(20.0);
+        assert!(rt.recent_downs() > 0);
+        let mut hp_tmp = 100.0;
+        assert!(rt.force_down(&mut hp_tmp).entered_ffyl);
+        assert!(
+            (rt.ffyl_total_sec() - expected_dur).abs() < 1e-5,
+            "expected FFYL duration {expected_dur:?}, got {:?}",
+            rt.ffyl_total_sec()
+        );
+        assert!(rt.notify_enemy_killed().second_wind.is_some());
+    }
+
+    // Staying upright for 60 s recovers full 12.0 s FFYL duration.
+    let _ = rt.step(HOST_PLAY_POLISH_FFYL_DECAY_RESET_SEC);
+    assert_eq!(rt.recent_downs(), 0);
+    assert_eq!(rt.time_since_last_down_sec(), 0.0);
+    assert!((rt.next_ffyl_duration_sec() - 12.0).abs() < 1e-5);
+    let mut hp_recovered = 100.0;
+    assert!(rt.force_down(&mut hp_recovered).entered_ffyl);
+    assert!((rt.ffyl_total_sec() - 12.0).abs() < 1e-5);
+}
