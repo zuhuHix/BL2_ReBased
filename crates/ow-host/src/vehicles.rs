@@ -987,6 +987,17 @@ impl VehicleInstance {
     fn sanitize_internal_state(&mut self) {
         self.position = sanitize_vec3_f64(self.position, [0.0, 0.0, 0.0]);
         self.velocity = sanitize_vec3_f64(self.velocity, [0.0, 0.0, 0.0]);
+        let planar_sq = self.velocity[0] * self.velocity[0] + self.velocity[1] * self.velocity[1];
+        if !planar_sq.is_finite() {
+            self.velocity[0] = 0.0;
+            self.velocity[1] = 0.0;
+        } else if planar_sq > MAX_VEHICLE_PLANAR_SPEED_UU * MAX_VEHICLE_PLANAR_SPEED_UU {
+            let scale = MAX_VEHICLE_PLANAR_SPEED_UU / sqrt_f64(planar_sq);
+            self.velocity[0] *= scale;
+            self.velocity[1] *= scale;
+        }
+        self.velocity[2] = self.velocity[2]
+            .clamp(-MAX_VEHICLE_VERTICAL_SPEED_UU, MAX_VEHICLE_VERTICAL_SPEED_UU);
         self.yaw_rad = sanitize_angle_rad(self.yaw_rad, 0.0);
         self.pitch_rad = sanitize_clamped_f64(self.pitch_rad, -MAX_SLOPE_TILT_RAD, MAX_SLOPE_TILT_RAD);
         self.roll_rad = sanitize_clamped_f64(self.roll_rad, -MAX_SLOPE_TILT_RAD, MAX_SLOPE_TILT_RAD);
@@ -1432,7 +1443,659 @@ const _: fn() = || {
     assert_send::<CatchARideStation>();
     assert_send::<CatchARideMenuState>();
     assert_send::<VehicleRenderProxy>();
+    assert_send::<PadObstacle>();
+    assert_send::<SpawnPadCheck>();
+    assert_send::<BoostCurveConfig>();
+    assert_send::<BoostCurveState>();
+    assert_send::<VehicleSuspensionState>();
+    assert_send::<VehiclePhysicsClampReport>();
 };
+
+// =================================================================================================
+// Wave 3 (W3-NAV-STATS-VEHICLES): Catch-A-Ride Spawn Validation, Boost Curve & Ice_P Hardening
+// AI-assisted (Antigravity / Gemini 4 Neon).
+//
+// Status: UNVERIFIED in the running game (AGENTS.md rules 4 & 7).
+// All clearance margins, boost burnout delays, velocity/angular/suspension caps, and spring-damper
+// constants below are clean-room host stand-ins preparing seamlessly for Three Horns Divide (Ice_P).
+// =================================================================================================
+
+/// Extra planar clearance margin (uu) around a vehicle footprint on a Catch-A-Ride spawn pad
+/// (`UNVERIFIED` host stand-in).
+pub const SPAWN_PAD_CLEARANCE_MARGIN_UU: f64 = 40.0;
+
+/// Vertical tolerance (uu) when checking whether another vehicle or obstacle blocks a spawn pad
+/// (`UNVERIFIED` host stand-in).
+pub const SPAWN_PAD_VERTICAL_TOLERANCE_UU: f64 = 160.0;
+
+/// Hard safety cap on planar vehicle speed (uu/s) to prevent runaway impulses (`UNVERIFIED`).
+pub const MAX_VEHICLE_PLANAR_SPEED_UU: f64 = 3600.0;
+
+/// Hard symmetric cap on vertical vehicle velocity (uu/s) (`UNVERIFIED`).
+pub const MAX_VEHICLE_VERTICAL_SPEED_UU: f64 = 3200.0;
+
+/// Hard symmetric cap on angular velocity components (rad/s) (`UNVERIFIED`).
+pub const MAX_VEHICLE_ANGULAR_RATE_RAD_PER_SEC: f64 = 8.0;
+
+/// Maximum per-wheel suspension travel offset from neutral (uu) (`UNVERIFIED`).
+pub const MAX_SUSPENSION_TRAVEL_UU: f64 = 32.0;
+
+/// Maximum per-wheel suspension compression/rebound velocity (uu/s) (`UNVERIFIED`).
+pub const MAX_SUSPENSION_VELOCITY_UU_PER_SEC: f64 = 480.0;
+
+/// Reason a Catch-A-Ride station spawn pad failed pre-deploy validation (`UNVERIFIED`).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SpawnPadValidationError {
+    StationNotFound(usize),
+    NonFiniteStationPosition,
+    NonFinitePadPosition,
+    NonFiniteSpawnYaw,
+    InvalidInteractRadius,
+    PadBlockedByVehicle {
+        blocking_vehicle_idx: usize,
+        clearance_deficit_uu: f64,
+    },
+    PadBlockedByObstacle {
+        obstacle_idx: usize,
+        clearance_deficit_uu: f64,
+    },
+}
+
+/// External world actor or prop footprint tested for Catch-A-Ride spawn pad overlap (`UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PadObstacle {
+    pub position: [f64; 3],
+    pub radius_uu: f64,
+}
+
+impl PadObstacle {
+    pub fn new(position: [f64; 3], radius_uu: f64) -> Self {
+        Self {
+            position,
+            radius_uu,
+        }
+    }
+}
+
+/// Validated Catch-A-Ride spawn pad pose and footprint clearance (`UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpawnPadCheck {
+    pub station_idx: usize,
+    pub spawn_pad: [f64; 3],
+    pub spawn_yaw_rad: f64,
+    pub required_clearance_uu: f64,
+}
+
+impl CatchARideStation {
+    /// Returns `true` when station coordinates, spawn pad coordinates, spawn yaw, and positive
+    /// interact radius are all finite (`UNVERIFIED`).
+    pub fn has_finite_pose(&self) -> bool {
+        self.validate_pose().is_ok()
+    }
+
+    /// Validates that this station's kiosk and spawn pad pose are strictly finite (`UNVERIFIED`).
+    pub fn validate_pose(&self) -> Result<(), SpawnPadValidationError> {
+        if !is_finite_vec3(self.position) {
+            return Err(SpawnPadValidationError::NonFiniteStationPosition);
+        }
+        if !is_finite_vec3(self.spawn_pad) {
+            return Err(SpawnPadValidationError::NonFinitePadPosition);
+        }
+        if !self.spawn_yaw_rad.is_finite() {
+            return Err(SpawnPadValidationError::NonFiniteSpawnYaw);
+        }
+        if !self.interact_radius_uu.is_finite() || self.interact_radius_uu <= 0.0 {
+            return Err(SpawnPadValidationError::InvalidInteractRadius);
+        }
+        Ok(())
+    }
+
+    /// Planar bounding radius (uu) needed on a spawn pad for `chassis`, including safety margin
+    /// (`UNVERIFIED` host stand-in).
+    pub fn pad_footprint_radius_uu(chassis: VehicleChassisKind) -> f64 {
+        let [hx, hy, _] = chassis.half_extents_uu();
+        let x = f64::from(hx);
+        let y = f64::from(hy);
+        sqrt_f64(x * x + y * y) + SPAWN_PAD_CLEARANCE_MARGIN_UU
+    }
+}
+
+impl VehicleWorldManager {
+    /// Validates that Catch-A-Ride station `station_idx` has a finite pose and a non-overlapping
+    /// digistruct spawn pad clear of intact deployed vehicles and external `obstacles` (`UNVERIFIED`).
+    pub fn validate_station_spawn_pad(
+        &self,
+        station_idx: usize,
+        chassis: VehicleChassisKind,
+        obstacles: &[PadObstacle],
+    ) -> Result<SpawnPadCheck, SpawnPadValidationError> {
+        let station = self
+            .stations
+            .get(station_idx)
+            .ok_or(SpawnPadValidationError::StationNotFound(station_idx))?;
+        station.validate_pose()?;
+
+        let new_radius = CatchARideStation::pad_footprint_radius_uu(chassis);
+        let pad = station.spawn_pad;
+
+        for (idx, existing) in self.vehicles.iter().enumerate() {
+            if existing.destroyed || !is_finite_vec3(existing.position) {
+                continue;
+            }
+            if (existing.position[2] - pad[2]).abs() > SPAWN_PAD_VERTICAL_TOLERANCE_UU {
+                continue;
+            }
+            let existing_r = CatchARideStation::pad_footprint_radius_uu(existing.chassis);
+            let min_dist = new_radius + existing_r - SPAWN_PAD_CLEARANCE_MARGIN_UU;
+            let dx = existing.position[0] - pad[0];
+            let dy = existing.position[1] - pad[1];
+            let dist_sq = dx * dx + dy * dy;
+            let planar_dist = if dist_sq.is_finite() && dist_sq >= 0.0 {
+                sqrt_f64(dist_sq)
+            } else {
+                0.0
+            };
+            if planar_dist < min_dist {
+                return Err(SpawnPadValidationError::PadBlockedByVehicle {
+                    blocking_vehicle_idx: idx,
+                    clearance_deficit_uu: (min_dist - planar_dist).max(0.0),
+                });
+            }
+        }
+
+        for (idx, obs) in obstacles.iter().enumerate() {
+            if !is_finite_vec3(obs.position) || !obs.radius_uu.is_finite() || obs.radius_uu <= 0.0 {
+                continue;
+            }
+            if (obs.position[2] - pad[2]).abs() > SPAWN_PAD_VERTICAL_TOLERANCE_UU {
+                continue;
+            }
+            let min_dist = new_radius + obs.radius_uu;
+            let dx = obs.position[0] - pad[0];
+            let dy = obs.position[1] - pad[1];
+            let dist_sq = dx * dx + dy * dy;
+            let planar_dist = if dist_sq.is_finite() && dist_sq >= 0.0 {
+                sqrt_f64(dist_sq)
+            } else {
+                0.0
+            };
+            if planar_dist < min_dist {
+                return Err(SpawnPadValidationError::PadBlockedByObstacle {
+                    obstacle_idx: idx,
+                    clearance_deficit_uu: (min_dist - planar_dist).max(0.0),
+                });
+            }
+        }
+
+        Ok(SpawnPadCheck {
+            station_idx,
+            spawn_pad: pad,
+            spawn_yaw_rad: wrap_angle_rad(station.spawn_yaw_rad),
+            required_clearance_uu: new_radius,
+        })
+    }
+
+    /// Validated wrapper around [`Self::deploy_vehicle`] that verifies finite station pose and
+    /// non-overlapping pad clearance before digistructing a vehicle (`UNVERIFIED`).
+    pub fn try_deploy_vehicle_validated(
+        &mut self,
+        station_idx: usize,
+        chassis: VehicleChassisKind,
+        turret: VehicleTurretKind,
+        skin_idx: usize,
+        player_level: u8,
+        obstacles: &[PadObstacle],
+    ) -> Result<usize, SpawnPadValidationError> {
+        let _check = self.validate_station_spawn_pad(station_idx, chassis, obstacles)?;
+        self.deploy_vehicle(station_idx, chassis, turret, skin_idx, player_level)
+            .ok_or(SpawnPadValidationError::StationNotFound(station_idx))
+    }
+}
+
+/// Tuning parameters for the vehicle turbo boost recharge/cooldown curve (`UNVERIFIED` stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoostCurveConfig {
+    /// Fuel drained per second while boosting (`0..=1` fuel scale).
+    pub drain_rate_per_sec: f32,
+    /// Base delay (seconds) after releasing boost before recharge begins.
+    pub recharge_delay_sec: f32,
+    /// Extra cooldown penalty (seconds) added if the tank is completely drained to `0.0`.
+    pub burnout_penalty_delay_sec: f32,
+    /// Base fuel recharge rate per second at `fuel == 0.0`.
+    pub base_recharge_rate_per_sec: f32,
+    /// Smooth recharge acceleration multiplier reached near full tank (`>= 1.0`).
+    pub full_ramp_multiplier: f32,
+    /// Minimum fuel fraction required to clear burnout lock and re-engage boost.
+    pub min_reengage_fuel: f32,
+}
+
+impl Default for BoostCurveConfig {
+    fn default() -> Self {
+        Self {
+            drain_rate_per_sec: BOOST_DRAIN_RATE_PER_SEC,
+            recharge_delay_sec: BOOST_RECHARGE_DELAY_SEC,
+            burnout_penalty_delay_sec: 0.75,
+            base_recharge_rate_per_sec: BOOST_RECHARGE_RATE_PER_SEC,
+            full_ramp_multiplier: 1.45,
+            min_reengage_fuel: 0.15,
+        }
+    }
+}
+
+/// Per-tick telemetry returned by [`BoostCurveState::step`] (`UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoostStepSnapshot {
+    pub active: bool,
+    pub burned_out: bool,
+    pub fuel: f32,
+    pub cooldown_remaining_sec: f32,
+    pub effective_recharge_rate: f32,
+    pub glow: f32,
+}
+
+/// Stateful boost fuel, burnout hysteresis, and curved recharge helper (`UNVERIFIED` stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BoostCurveState {
+    pub fuel: f32,
+    pub cooldown_remaining_sec: f32,
+    pub active: bool,
+    pub burned_out: bool,
+    pub glow: f32,
+}
+
+impl Default for BoostCurveState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BoostCurveState {
+    /// Initializes a full, ready-to-burn boost tank.
+    pub const fn new() -> Self {
+        Self {
+            fuel: 1.0,
+            cooldown_remaining_sec: 0.0,
+            active: false,
+            burned_out: false,
+            glow: 0.0,
+        }
+    }
+
+    /// Snapshots boost state from an existing [`VehicleInstance`], sanitizing non-finite values.
+    pub fn from_vehicle(vehicle: &VehicleInstance) -> Self {
+        let fuel = if vehicle.boost_fuel.is_finite() {
+            vehicle.boost_fuel.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let cooldown = if vehicle.boost_recharge_delay_sec.is_finite()
+            && vehicle.boost_recharge_delay_sec >= 0.0
+        {
+            vehicle.boost_recharge_delay_sec
+        } else {
+            0.0
+        };
+        let glow = if vehicle.boost_glow.is_finite() {
+            vehicle.boost_glow.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        Self {
+            fuel,
+            cooldown_remaining_sec: cooldown,
+            active: vehicle.boost_active && fuel > 0.0,
+            burned_out: fuel <= 0.0,
+            glow,
+        }
+    }
+
+    /// Evaluates the smooth recharge rate (fuel/s) at `fuel` in `0.0..=1.0` (`UNVERIFIED`).
+    pub fn recharge_rate_at_fuel(fuel: f32, cfg: &BoostCurveConfig) -> f32 {
+        let f = if fuel.is_finite() {
+            fuel.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let base = if cfg.base_recharge_rate_per_sec.is_finite()
+            && cfg.base_recharge_rate_per_sec > 0.0
+        {
+            cfg.base_recharge_rate_per_sec
+        } else {
+            BOOST_RECHARGE_RATE_PER_SEC
+        };
+        let ramp = if cfg.full_ramp_multiplier.is_finite() && cfg.full_ramp_multiplier >= 1.0 {
+            cfg.full_ramp_multiplier.min(4.0)
+        } else {
+            1.0
+        };
+        base * (1.0 + (ramp - 1.0) * f)
+    }
+
+    /// Advances boost burn, burnout hysteresis, cooldown timer, and curved recharge by `dt_sec`
+    /// (`UNVERIFIED` host stand-in).
+    pub fn step(
+        &mut self,
+        wants_boost: bool,
+        can_recharge: bool,
+        dt_sec: f32,
+        cfg: &BoostCurveConfig,
+    ) -> BoostStepSnapshot {
+        self.sanitize();
+        let dt = sanitize_dt(dt_sec);
+        let dt_f32 = dt as f32;
+
+        let drain_rate = if cfg.drain_rate_per_sec.is_finite() && cfg.drain_rate_per_sec > 0.0 {
+            cfg.drain_rate_per_sec
+        } else {
+            BOOST_DRAIN_RATE_PER_SEC
+        };
+        let base_delay = if cfg.recharge_delay_sec.is_finite() && cfg.recharge_delay_sec >= 0.0 {
+            cfg.recharge_delay_sec.min(30.0)
+        } else {
+            BOOST_RECHARGE_DELAY_SEC
+        };
+        let penalty_delay = if cfg.burnout_penalty_delay_sec.is_finite()
+            && cfg.burnout_penalty_delay_sec >= 0.0
+        {
+            cfg.burnout_penalty_delay_sec.min(30.0)
+        } else {
+            0.0
+        };
+        let min_reengage = if cfg.min_reengage_fuel.is_finite() {
+            cfg.min_reengage_fuel.clamp(0.0, 0.95)
+        } else {
+            0.15
+        };
+
+        if self.burned_out && self.fuel >= min_reengage {
+            self.burned_out = false;
+        }
+
+        let mut eff_recharge_rate = 0.0;
+        if dt > 0.0 {
+            let can_burn = wants_boost && !self.burned_out && self.fuel > 0.0;
+            if can_burn {
+                self.active = true;
+                self.fuel = (self.fuel - drain_rate * dt_f32).max(0.0);
+                if self.fuel <= 0.0 {
+                    self.burned_out = true;
+                    self.active = false;
+                    self.cooldown_remaining_sec = base_delay + penalty_delay;
+                } else {
+                    self.cooldown_remaining_sec = base_delay;
+                }
+            } else {
+                self.active = false;
+                if self.cooldown_remaining_sec > 0.0 {
+                    self.cooldown_remaining_sec = (self.cooldown_remaining_sec - dt_f32).max(0.0);
+                } else if can_recharge && self.fuel < 1.0 {
+                    eff_recharge_rate = Self::recharge_rate_at_fuel(self.fuel, cfg);
+                    self.fuel = (self.fuel + eff_recharge_rate * dt_f32).min(1.0);
+                    if self.burned_out && self.fuel >= min_reengage {
+                        self.burned_out = false;
+                    }
+                }
+            }
+
+            let target_glow = if self.active { 1.0 } else { 0.0 };
+            let glow_alpha = 1.0 - exp_f64(-BOOST_GLOW_RATE_PER_SEC * dt);
+            self.glow = (f64::from(self.glow)
+                + (target_glow - f64::from(self.glow)) * glow_alpha)
+                .clamp(0.0, 1.0) as f32;
+        }
+
+        BoostStepSnapshot {
+            active: self.active,
+            burned_out: self.burned_out,
+            fuel: self.fuel,
+            cooldown_remaining_sec: self.cooldown_remaining_sec,
+            effective_recharge_rate: eff_recharge_rate,
+            glow: self.glow,
+        }
+    }
+
+    fn sanitize(&mut self) {
+        self.fuel = if self.fuel.is_finite() {
+            self.fuel.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.cooldown_remaining_sec = if self.cooldown_remaining_sec.is_finite()
+            && self.cooldown_remaining_sec >= 0.0
+        {
+            self.cooldown_remaining_sec.min(60.0)
+        } else {
+            0.0
+        };
+        self.glow = if self.glow.is_finite() {
+            self.glow.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+    }
+}
+
+/// Four-wheel spring-damper suspension state hardened against NaN/Inf ground probes and extreme
+/// ramps on rough snow/ice maps such as `Ice_P` (`UNVERIFIED` host stand-in).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VehicleSuspensionState {
+    /// Per-wheel compression offset `[FL, FR, RL, RR]` in uu, clamped to `±MAX_SUSPENSION_TRAVEL_UU`.
+    pub compression_uu: [f64; 4],
+    /// Per-wheel compression velocity `[FL, FR, RL, RR]` in uu/s, clamped to `±MAX_SUSPENSION_VELOCITY_UU_PER_SEC`.
+    pub compression_vel_uu: [f64; 4],
+    /// Spring stiffness constant (`1/s^2`).
+    pub stiffness: f64,
+    /// Damper coefficient (`1/s`).
+    pub damping: f64,
+}
+
+impl Default for VehicleSuspensionState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VehicleSuspensionState {
+    pub const fn new() -> Self {
+        Self {
+            compression_uu: [0.0; 4],
+            compression_vel_uu: [0.0; 4],
+            stiffness: 38.0,
+            damping: 11.5,
+        }
+    }
+
+    /// Returns `true` when every wheel offset, velocity, stiffness, and damping value is finite.
+    pub fn is_all_finite(&self) -> bool {
+        self.compression_uu.iter().all(|v| v.is_finite())
+            && self.compression_vel_uu.iter().all(|v| v.is_finite())
+            && self.stiffness.is_finite()
+            && self.damping.is_finite()
+    }
+
+    /// Clamps non-finite or out-of-range suspension values in place; returns `true` if any value
+    /// had to be sanitized or clamped (`UNVERIFIED`).
+    pub fn sanitize(&mut self) -> bool {
+        let mut clamped = false;
+        if !self.stiffness.is_finite() || self.stiffness <= 0.0 || self.stiffness > 400.0 {
+            self.stiffness = 38.0;
+            clamped = true;
+        }
+        if !self.damping.is_finite() || self.damping <= 0.0 || self.damping > 100.0 {
+            self.damping = 11.5;
+            clamped = true;
+        }
+        for c in &mut self.compression_uu {
+            let safe = sanitize_clamped_f64(*c, -MAX_SUSPENSION_TRAVEL_UU, MAX_SUSPENSION_TRAVEL_UU);
+            if !c.is_finite() || (safe - *c).abs() > 0.0 {
+                *c = safe;
+                clamped = true;
+            }
+        }
+        for v in &mut self.compression_vel_uu {
+            let safe = sanitize_clamped_f64(
+                *v,
+                -MAX_SUSPENSION_VELOCITY_UU_PER_SEC,
+                MAX_SUSPENSION_VELOCITY_UU_PER_SEC,
+            );
+            if !v.is_finite() || (safe - *v).abs() > 0.0 {
+                *v = safe;
+                clamped = true;
+            }
+        }
+        clamped
+    }
+
+    /// Integrates 4-wheel suspension offsets toward target `wheel_ground_offsets_uu` by `dt_sec`,
+    /// sanitizing toxic inputs and clamping travel and velocity (`UNVERIFIED`).
+    pub fn step(&mut self, wheel_ground_offsets_uu: [f64; 4], dt_sec: f32) -> [f64; 4] {
+        let _ = self.sanitize();
+        let dt = sanitize_dt(dt_sec);
+        if dt <= 0.0 {
+            return self.compression_uu;
+        }
+        for i in 0..4 {
+            let target = sanitize_clamped_f64(
+                wheel_ground_offsets_uu[i],
+                -MAX_SUSPENSION_TRAVEL_UU,
+                MAX_SUSPENSION_TRAVEL_UU,
+            );
+            let err = target - self.compression_uu[i];
+            let accel = err * self.stiffness - self.compression_vel_uu[i] * self.damping;
+            let next_vel = (self.compression_vel_uu[i] + accel * dt).clamp(
+                -MAX_SUSPENSION_VELOCITY_UU_PER_SEC,
+                MAX_SUSPENSION_VELOCITY_UU_PER_SEC,
+            );
+            let next_pos = (self.compression_uu[i] + next_vel * dt)
+                .clamp(-MAX_SUSPENSION_TRAVEL_UU, MAX_SUSPENSION_TRAVEL_UU);
+            // Zero velocity into hard bump-stop so springs don't stick or buzz at travel limits.
+            let stop_vel = if (next_pos >= MAX_SUSPENSION_TRAVEL_UU && next_vel > 0.0)
+                || (next_pos <= -MAX_SUSPENSION_TRAVEL_UU && next_vel < 0.0)
+            {
+                0.0
+            } else {
+                next_vel
+            };
+            self.compression_uu[i] = next_pos;
+            self.compression_vel_uu[i] = stop_vel;
+        }
+        self.compression_uu
+    }
+}
+
+/// Summary of which kinematic channels were sanitized or clamped (`UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct VehiclePhysicsClampReport {
+    pub position_sanitized: bool,
+    pub velocity_clamped: bool,
+    pub angular_clamped: bool,
+    pub suspension_clamped: bool,
+}
+
+impl VehiclePhysicsClampReport {
+    /// Returns `true` if any channel required clamping or NaN/Inf recovery.
+    pub const fn any_clamped(self) -> bool {
+        self.position_sanitized
+            || self.velocity_clamped
+            || self.angular_clamped
+            || self.suspension_clamped
+    }
+}
+
+/// Hardens linear velocity (`[vx, vy, vz]` uu/s), angular velocity (`[yaw, pitch, roll]` rad/s),
+/// and optional 4-wheel suspension state against NaN/Inf and runaway finite spikes (`UNVERIFIED`).
+pub fn clamp_vehicle_kinematics(
+    velocity: &mut [f64; 3],
+    angular_vel_rad_per_sec: &mut [f64; 3],
+    suspension: Option<&mut VehicleSuspensionState>,
+) -> VehiclePhysicsClampReport {
+    let mut report = VehiclePhysicsClampReport::default();
+
+    // Linear velocity sanitization + planar/vertical magnitude envelope.
+    let orig_vel = *velocity;
+    if !is_finite_vec3(*velocity) {
+        *velocity = sanitize_vec3_f64(*velocity, [0.0, 0.0, 0.0]);
+        report.velocity_clamped = true;
+    }
+    let planar_sq = velocity[0] * velocity[0] + velocity[1] * velocity[1];
+    if !planar_sq.is_finite() {
+        velocity[0] = 0.0;
+        velocity[1] = 0.0;
+        report.velocity_clamped = true;
+    } else if planar_sq > MAX_VEHICLE_PLANAR_SPEED_UU * MAX_VEHICLE_PLANAR_SPEED_UU {
+        let scale = MAX_VEHICLE_PLANAR_SPEED_UU / sqrt_f64(planar_sq);
+        velocity[0] *= scale;
+        velocity[1] *= scale;
+        report.velocity_clamped = true;
+    }
+    let clamped_vz = velocity[2]
+        .clamp(-MAX_VEHICLE_VERTICAL_SPEED_UU, MAX_VEHICLE_VERTICAL_SPEED_UU);
+    if (clamped_vz - velocity[2]).abs() > 0.0 {
+        velocity[2] = clamped_vz;
+        report.velocity_clamped = true;
+    }
+    if orig_vel != *velocity {
+        report.velocity_clamped = true;
+    }
+
+    // Angular velocity sanitization + per-axis symmetric clamp.
+    for w in angular_vel_rad_per_sec.iter_mut() {
+        let safe = sanitize_clamped_f64(
+            *w,
+            -MAX_VEHICLE_ANGULAR_RATE_RAD_PER_SEC,
+            MAX_VEHICLE_ANGULAR_RATE_RAD_PER_SEC,
+        );
+        if !w.is_finite() || (safe - *w).abs() > 0.0 {
+            *w = safe;
+            report.angular_clamped = true;
+        }
+    }
+
+    if let Some(susp) = suspension
+        && susp.sanitize()
+    {
+        report.suspension_clamped = true;
+    }
+
+    report
+}
+
+impl VehicleInstance {
+    /// Clamps this vehicle's position, linear velocity, orientation, optional angular velocity,
+    /// and optional suspension state to safe finite physics envelopes (`UNVERIFIED`).
+    pub fn clamp_physics_state(
+        &mut self,
+        angular_vel_rad_per_sec: Option<&mut [f64; 3]>,
+        suspension: Option<&mut VehicleSuspensionState>,
+    ) -> VehiclePhysicsClampReport {
+        let mut pos_sanitized = false;
+        if !is_finite_vec3(self.position) {
+            self.position = sanitize_vec3_f64(self.position, [0.0, 0.0, 0.0]);
+            pos_sanitized = true;
+        }
+
+        let mut dummy_ang = [0.0; 3];
+        let ang_ref = angular_vel_rad_per_sec.unwrap_or(&mut dummy_ang);
+        let mut report = clamp_vehicle_kinematics(&mut self.velocity, ang_ref, suspension);
+        report.position_sanitized = pos_sanitized;
+
+        let bad_angles = !self.yaw_rad.is_finite()
+            || !self.pitch_rad.is_finite()
+            || !self.roll_rad.is_finite()
+            || self.pitch_rad.abs() > MAX_SLOPE_TILT_RAD
+            || self.roll_rad.abs() > MAX_SLOPE_TILT_RAD;
+        if bad_angles {
+            report.angular_clamped = true;
+        }
+
+        self.sanitize_internal_state();
+        let planar =
+            sqrt_f64(self.velocity[0] * self.velocity[0] + self.velocity[1] * self.velocity[1]);
+        self.speed_uu = planar as f32;
+        report
+    }
+}
 
 /// Level scaling factor `1.13^(clamped_level - 1)` (`UNVERIFIED` host stand-in).
 fn level_scale(player_level: u8) -> f32 {
@@ -2183,5 +2846,184 @@ mod tests {
         assert!(final_rep.destroyed_this_tick);
         assert!(!mgr.is_driving());
         assert_eq!(mgr.active_vehicle_idx, None);
+    }
+
+    #[test]
+    fn catch_a_ride_spawn_pad_validation_rejects_bad_pose_and_overlaps() {
+        let mut mgr = VehicleWorldManager::for_map("Ice_P", true);
+
+        // Fresh station has finite pose and clear pad.
+        assert!(mgr.stations[0].has_finite_pose());
+        let check = mgr
+            .validate_station_spawn_pad(0, VehicleChassisKind::LightRunner, &[])
+            .expect("clear pad should validate");
+        assert_eq!(check.station_idx, 0);
+        assert!(check.required_clearance_uu > 150.0);
+
+        // Non-existent station index fails cleanly.
+        assert_eq!(
+            mgr.validate_station_spawn_pad(99, VehicleChassisKind::LightRunner, &[]),
+            Err(SpawnPadValidationError::StationNotFound(99))
+        );
+
+        // Obstacle standing directly on the spawn pad blocks deployment.
+        let pad = mgr.stations[0].spawn_pad;
+        let blocking_obs = [PadObstacle::new([pad[0] + 20.0, pad[1], pad[2]], 36.0)];
+        let obs_err = mgr
+            .try_deploy_vehicle_validated(
+                0,
+                VehicleChassisKind::LightRunner,
+                VehicleTurretKind::MachineGun,
+                0,
+                10,
+                &blocking_obs,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            obs_err,
+            SpawnPadValidationError::PadBlockedByObstacle {
+                obstacle_idx: 0,
+                ..
+            }
+        ));
+        assert!(mgr.vehicles.is_empty());
+
+        // Clear obstacle -> validated deploy succeeds.
+        let deployed_idx = mgr
+            .try_deploy_vehicle_validated(
+                0,
+                VehicleChassisKind::BanditTechnical,
+                VehicleTurretKind::SawbladeLauncher,
+                1,
+                10,
+                &[],
+            )
+            .expect("clear pad should deploy");
+        assert_eq!(deployed_idx, 0);
+
+        // Deploying a second vehicle while the first is still parked on the pad is blocked.
+        let blocked = mgr
+            .validate_station_spawn_pad(0, VehicleChassisKind::LightRunner, &[])
+            .unwrap_err();
+        assert!(matches!(
+            blocked,
+            SpawnPadValidationError::PadBlockedByVehicle {
+                blocking_vehicle_idx: 0,
+                ..
+            }
+        ));
+
+        // Driving the parked vehicle away clears the pad.
+        mgr.vehicles[0].position[0] += 800.0;
+        assert!(
+            mgr.validate_station_spawn_pad(0, VehicleChassisKind::LightRunner, &[])
+                .is_ok()
+        );
+
+        // Mutating station pose to NaN is rejected cleanly.
+        mgr.stations[0].spawn_pad[1] = f64::NAN;
+        assert!(!mgr.stations[0].has_finite_pose());
+        assert_eq!(
+            mgr.validate_station_spawn_pad(0, VehicleChassisKind::LightRunner, &[]),
+            Err(SpawnPadValidationError::NonFinitePadPosition)
+        );
+    }
+
+    #[test]
+    fn boost_curve_burnout_penalty_hysteresis_and_curved_recharge() {
+        let cfg = BoostCurveConfig::default();
+        let mut boost = BoostCurveState::new();
+
+        // Recharge curve accelerates smoothly as tank refills.
+        let low_rate = BoostCurveState::recharge_rate_at_fuel(0.0, &cfg);
+        let high_rate = BoostCurveState::recharge_rate_at_fuel(1.0, &cfg);
+        assert!(high_rate > low_rate * 1.3);
+
+        // Burn tank completely dry -> triggers burnout lock and extra penalty cooldown.
+        for _ in 0..300 {
+            let snap = boost.step(true, true, 0.05, &cfg);
+            if snap.burned_out {
+                break;
+            }
+        }
+        assert!(boost.burned_out);
+        assert_eq!(boost.fuel, 0.0);
+        assert!(
+            boost.cooldown_remaining_sec
+                >= cfg.recharge_delay_sec + cfg.burnout_penalty_delay_sec - 1e-4
+        );
+
+        // Holding boost during cooldown & below min_reengage_fuel must NOT sputter active.
+        for _ in 0..40 {
+            let snap = boost.step(true, true, 0.05, &cfg);
+            assert!(!snap.active, "boost must not sputter while burned out");
+        }
+
+        // Let cooldown finish and fuel climb past min_reengage_fuel, then boost re-engages.
+        for _ in 0..80 {
+            let _ = boost.step(false, true, 0.05, &cfg);
+        }
+        assert!(!boost.burned_out);
+        assert!(boost.fuel >= cfg.min_reengage_fuel);
+        let reengage = boost.step(true, true, 0.05, &cfg);
+        assert!(reengage.active);
+
+        // Toxic NaN/Inf inputs stay finite.
+        let bad = boost.step(true, true, f32::NAN, &cfg);
+        assert!(bad.fuel.is_finite() && (0.0..=1.0).contains(&bad.fuel));
+        assert!(bad.glow.is_finite() && (0.0..=1.0).contains(&bad.glow));
+    }
+
+    #[test]
+    fn kinematics_and_suspension_clamping_hardens_against_nan_inf_and_ice_spikes() {
+        let mut v = VehicleInstance::new(
+            VehicleChassisKind::LightRunner,
+            VehicleTurretKind::MachineGun,
+            0,
+            12,
+            [100.0, 200.0, 30.0],
+            0.0,
+        );
+        let mut ang_vel = [f64::NAN, 99.0, f64::NEG_INFINITY];
+        let mut susp = VehicleSuspensionState::new();
+
+        // Inject extreme finite velocity & toxic NaN/Inf values.
+        v.position = [100.0, f64::NAN, 30.0];
+        v.velocity = [1e9, 1e9, -50_000.0];
+        v.pitch_rad = 4.0;
+        susp.compression_uu = [f64::INFINITY, -500.0, 10.0, f64::NAN];
+        susp.compression_vel_uu = [9999.0, f64::NEG_INFINITY, 0.0, 12.0];
+
+        let rep = v.clamp_physics_state(Some(&mut ang_vel), Some(&mut susp));
+        assert!(rep.any_clamped());
+        assert!(rep.position_sanitized);
+        assert!(rep.velocity_clamped);
+        assert!(rep.angular_clamped);
+        assert!(rep.suspension_clamped);
+
+        let planar = sqrt_f64(v.velocity[0] * v.velocity[0] + v.velocity[1] * v.velocity[1]);
+        assert!(planar <= MAX_VEHICLE_PLANAR_SPEED_UU + 1e-6);
+        assert!(v.velocity[2] >= -MAX_VEHICLE_VERTICAL_SPEED_UU);
+        assert!(v.pitch_rad.abs() <= MAX_SLOPE_TILT_RAD + 1e-6);
+        assert!(ang_vel
+            .iter()
+            .all(|w| w.is_finite() && w.abs() <= MAX_VEHICLE_ANGULAR_RATE_RAD_PER_SEC));
+        assert!(susp.is_all_finite());
+
+        // Step suspension over extreme Ice_P ramps and NaN wheel traces -> stays bounded.
+        for _ in 0..60 {
+            let offsets = susp.step([500.0, -500.0, f64::NAN, f64::INFINITY], 1.0 / 60.0);
+            for (i, &c) in offsets.iter().enumerate() {
+                assert!(
+                    c.is_finite() && c.abs() <= MAX_SUSPENSION_TRAVEL_UU + 1e-6,
+                    "wheel {i} exceeded suspension travel: {c}"
+                );
+                assert!(
+                    susp.compression_vel_uu[i].is_finite()
+                        && susp.compression_vel_uu[i].abs()
+                            <= MAX_SUSPENSION_VELOCITY_UU_PER_SEC + 1e-6
+                );
+            }
+        }
     }
 }
