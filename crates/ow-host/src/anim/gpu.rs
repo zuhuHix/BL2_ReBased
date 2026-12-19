@@ -478,7 +478,8 @@ fn eval_fog_inscatter_color(
     }
     let sun_dir = sun_dir_raw / sun_len;
     let cos_angle = max(dot(ray_dir, sun_dir), 0.0);
-    let scatter = pow(cos_angle, 6.0) * clamp(inscatter_strength, 0.0, 1.0);
+    let cos_sq = cos_angle * cos_angle;
+    let scatter = (cos_sq * cos_sq * cos_sq) * clamp(inscatter_strength, 0.0, 1.0);
     let sun_lit = clamp(sun_rgb * exposure * vec3<f32>(1.15, 0.98, 0.78), vec3<f32>(0.0), vec3<f32>(1.2));
     let inscatter_target = max(fog_color, sun_lit);
     return mix(fog_color, inscatter_target, scatter);
@@ -830,7 +831,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 );
                 let rcs_m = clamp(material.mg_pattern_ch_scale.w, 0.0, 1.0);
                 let f0 = mix(0.04, 0.68, metal_w * mix(0.45, 1.0, rcs_m));
-                let fresnel = f0 + (1.0 - f0) * pow(max(1.0 - ndotv_shaded, 0.0), 4.0);
+                let omv = max(1.0 - ndotv_shaded, 0.0);
+                let omv2 = omv * omv;
+                let fresnel = f0 + (1.0 - f0) * (omv2 * omv2);
                 let refl_tint = clamp(material.mg_reflect_color.rgb, vec3<f32>(0.35), vec3<f32>(1.5));
                 let metal_tint = clamp(base_rgb * 1.25 + vec3<f32>(0.16), vec3<f32>(0.25), vec3<f32>(1.6)) * refl_tint;
                 let spec_tint = mix(vec3<f32>(1.0), metal_tint, metal_w * rcs_m * 0.65);
@@ -839,16 +842,28 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 let spec_pow = select(base_pow, clamp(base_pow * (0.85 + 0.55 * light_mask.r), 6.0, 112.0), use_masks);
                 let refl_balance = select(0.90, 0.55, use_reflect);
                 let mg_spec_factor = spec_intensity * refl_balance * mix(0.65, 1.20, fresnel) * ao_spec;
-                let sun_spec = select(
-                    0.0,
-                    pow(rdotl, spec_pow) * sun_vis * mg_spec_factor,
-                    rdotl > 0.0 && sun_vis > 0.0,
-                );
+                var sun_spec = 0.0;
+                if (rdotl > 1e-6 && sun_vis > 0.0) {
+                    sun_spec = pow(rdotl, spec_pow) * sun_vis * mg_spec_factor;
+                }
                 let sky_refl_up = smoothstep(-0.05, 0.85, r_world.z);
                 let sky_sheen_scale = select(0.16, 0.09, use_reflect) * sky_refl_up * fresnel * metal_w * ao_spec;
-                spec_rgb = (sun_rgb * sun_spec + globals.sky_upper.rgb * sky_sheen_scale)
-                    * globals.params.x
-                    * spec_tint;
+                let raw_mg_spec = max(
+                    (sun_rgb * sun_spec + globals.sky_upper.rgb * sky_sheen_scale)
+                        * globals.params.x
+                        * spec_tint,
+                    vec3<f32>(0.0),
+                );
+                // Chroma-preserving soft-knee shoulder above 0.85 linear so metallic gun receivers and
+                // creature specular lobes keep paint tint without white clipping (`UNVERIFIED`).
+                let mg_spec_peak = max(raw_mg_spec.r, max(raw_mg_spec.g, raw_mg_spec.b));
+                if (mg_spec_peak > 0.85) {
+                    let excess = mg_spec_peak - 0.85;
+                    let soft = 0.85 + excess / (1.0 + excess * 0.65);
+                    spec_rgb = raw_mg_spec * (soft / mg_spec_peak);
+                } else {
+                    spec_rgb = raw_mg_spec;
+                }
                 dyn_spec_pow = spec_pow;
                 dyn_spec_scale = mg_spec_factor;
                 dyn_spec_tint = spec_tint;
@@ -856,20 +871,32 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 // Calibrated satin dielectric for Maya's arms/gloves & NPCs, or metallic steel for scopes/optics.
                 let metallic = clamp(material.mg_pattern_mask.w, 0.0, 1.0);
                 let f0 = mix(0.04, 0.60, metallic);
-                let fresnel = f0 + (1.0 - f0) * pow(max(1.0 - ndotv_shaded, 0.0), 4.0);
+                let omv = max(1.0 - ndotv_shaded, 0.0);
+                let omv2 = omv * omv;
+                let fresnel = f0 + (1.0 - f0) * (omv2 * omv2);
                 let spec_pow = clamp(material.mg_flags2.w, 4.0, 96.0);
                 let spec_tint = mix(vec3<f32>(1.0), clamp(base_rgb * 1.15 + vec3<f32>(0.12), vec3<f32>(0.2), vec3<f32>(1.5)), metallic * 0.75);
                 let std_spec_factor = spec_intensity * mix(0.55, 1.25, fresnel);
-                let sun_spec = select(
-                    0.0,
-                    pow(rdotl, spec_pow) * sun_vis * std_spec_factor,
-                    rdotl > 0.0 && sun_vis > 0.0,
-                );
+                var sun_spec = 0.0;
+                if (rdotl > 1e-6 && sun_vis > 0.0) {
+                    sun_spec = pow(rdotl, spec_pow) * sun_vis * std_spec_factor;
+                }
                 let sky_refl_up = smoothstep(0.0, 0.90, r_world.z);
                 let sky_sheen = sky_refl_up * fresnel * metallic * 0.14;
-                spec_rgb = (sun_rgb * sun_spec + globals.sky_upper.rgb * sky_sheen)
-                    * globals.params.x
-                    * spec_tint;
+                let raw_std_spec = max(
+                    (sun_rgb * sun_spec + globals.sky_upper.rgb * sky_sheen)
+                        * globals.params.x
+                        * spec_tint,
+                    vec3<f32>(0.0),
+                );
+                let std_spec_peak = max(raw_std_spec.r, max(raw_std_spec.g, raw_std_spec.b));
+                if (std_spec_peak > 0.85) {
+                    let excess = std_spec_peak - 0.85;
+                    let soft = 0.85 + excess / (1.0 + excess * 0.65);
+                    spec_rgb = raw_std_spec * (soft / std_spec_peak);
+                } else {
+                    spec_rgb = raw_std_spec;
+                }
                 dyn_spec_pow = spec_pow;
                 dyn_spec_scale = std_spec_factor;
                 dyn_spec_tint = spec_tint;
@@ -879,7 +906,8 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             // Explicit non-actor hologram materials (e.g. New-U Re-Rez hologram, `rim_strength > 0.80`) still
             // receive sky/sun Fresnel without binding `RimShader_Color` (`UNVERIFIED`).
             if (globals.fog2_extra.z <= 0.5 && rim_strength > 0.80) {
-                let rim_fresnel = pow(max(1.0 - ndotv_shaded, 0.0), 3.0);
+                let rim_omv = max(1.0 - ndotv_shaded, 0.0);
+                let rim_fresnel = rim_omv * rim_omv * rim_omv;
                 let up_bias = clamp(shaded_n.z * 0.45 + 0.65, 0.25, 1.0);
                 let sun_bias = select(0.65, 0.55 + 0.45 * max(dot(shaded_n, sun_u), 0.0), has_sun);
                 let rim_base = globals.sky_upper.rgb * 0.85 + globals.sun.rgb * 0.30;
@@ -971,7 +999,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                             let base_atten = 1.0 - clamp(norm_d_sq, 0.0, 1.0);
                             let falloff = clamp(dl.cone_params.y, 0.25, 16.0);
                             var atten = 0.0;
-                            if (base_atten > 0.0) {
+                            if (base_atten > 1e-6) {
                                 atten = pow(base_atten, falloff) * spot_atten;
                             }
                             if (atten > 0.0) {
@@ -985,7 +1013,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                                 if (has_eye && dyn_spec_scale > 0.0 && atten > 0.02) {
                                     let dl_vis = smoothstep(0.0, 0.12, ndotl);
                                     let dl_rdotl = max(dot(r_world, l_dir), 0.0);
-                                    if (dl_rdotl > 0.0 && dl_vis > 0.0) {
+                                    if (dl_rdotl > 1e-6 && dl_vis > 0.0) {
                                         let spec_contrib = dl_rgb * (pow(dl_rdotl, dyn_spec_pow) * dl_vis * atten);
                                         if (is_static_baked) {
                                             static_spec_sum = static_spec_sum + spec_contrib;
@@ -1109,6 +1137,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             // widening near-range character mist attenuation across combat range (`UNVERIFIED` host
             // calibration; 100% bit-invariant on non-HDR daylight maps).
             let hdr_blue_fog = smoothstep(0.60, 1.40, fog.color.b - max(fog.color.r, fog.color.g));
+            let is_story_fog = globals.fog2_extra.z > 0.5;
             let fog_guard = max(twilight, hdr_blue_fog);
             let near_weight = fog_guard * (1.0 - smoothstep(0.08, 0.58, fog.factor));
             let blue_excess = max(fog.color.b - max(fog.color.r, fog.color.g) * 1.15 - 0.55, 0.0);
@@ -1118,8 +1147,26 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 (fog.color.b - blue_excess) * 0.92,
             );
             let fog_rgb = mix(fog.color, clamped_fog_rgb, fog_guard);
-            let story_factor = fog.factor * mix(1.0, 0.28, near_weight);
-            out_rgb = mix(out_rgb, fog_rgb, story_factor);
+            // Keep shared non-story views receiving full scene fog (shared view isolation), while
+            // tempering HDR blizzard blue overshoot on world story actors (`is_story_fog`) so
+            // Master_Creature / Master_Character color-mask albedo (Bullymong fur, Knuckle Dragger
+            // amber, Claptrap yellow paint, Maya jacket) never washes out under blizzard mist
+            // (`UNVERIFIED` host calibration; 100% bit-invariant on non-HDR daylight maps).
+            var final_fog_rgb = select(fog.color, fog_rgb, is_story_fog);
+            if (is_story_fog && fog_guard > 0.0) {
+                let story_rg = max(final_fog_rgb.r, final_fog_rgb.g);
+                let story_b_cap = story_rg * 1.45 + 0.14;
+                let balanced_b = min(final_fog_rgb.b, story_b_cap);
+                final_fog_rgb.b = mix(final_fog_rgb.b, balanced_b, fog_guard * near_weight);
+                let fog_peak = max(final_fog_rgb.r, max(final_fog_rgb.g, final_fog_rgb.b));
+                if (fog_peak > 0.65) {
+                    let soft_peak = 0.65 + (fog_peak - 0.65) / (1.0 + (fog_peak - 0.65) * 1.8);
+                    let compressed = final_fog_rgb * (soft_peak / fog_peak);
+                    final_fog_rgb = mix(final_fog_rgb, compressed, fog_guard);
+                }
+            }
+            let story_factor = select(fog.factor, fog.factor * mix(1.0, 0.24, near_weight), is_story_fog);
+            out_rgb = mix(out_rgb, final_fog_rgb, story_factor);
         }
     }
     return vec4<f32>(out_rgb, 1.0);
@@ -6822,5 +6869,75 @@ mod template_cull_lod_batch_tests {
             recorded.is_empty(),
             "unexpected wgpu validation errors during shared template / batch skinning GPU test: {recorded:?}"
         );
+    }
+
+    #[test]
+    fn skinned_shader_eliminates_pow_zero_hazards_and_soft_compresses_specular_and_blizzard_fog() {
+        // Every `pow(` call in `SHADER` must be guarded by a strict `> 1e-6` branch (zero eager
+        // `select(..., pow(...), ...)` and zero unguarded `pow(max(..., 0.0), ...)`).
+        assert!(
+            !SHADER.contains("pow(cos_angle"),
+            "fog inscatter must use cos^6 multiplication instead of pow(cos_angle, 6.0)"
+        );
+        assert!(
+            !SHADER.contains("pow(max(1.0 - ndotv_shaded, 0.0)"),
+            "Fresnel terms must use multiplication instead of pow(max(1.0 - ndotv_shaded, 0.0), n)"
+        );
+        assert!(
+            SHADER.contains("if (rdotl > 1e-6 && sun_vis > 0.0)")
+                && SHADER.contains("if (base_atten > 1e-6)")
+                && SHADER.contains("if (dl_rdotl > 1e-6 && dl_vis > 0.0)"),
+            "every remaining runtime pow() in SHADER must be strictly guarded by > 1e-6"
+        );
+        // Count non-comment `pow(` calls in SHADER: only 4 guarded runtime pows should remain
+        // (Master_Gun sun spec, standard sun spec, dynamic light falloff, dynamic light spec).
+        let pow_calls = SHADER
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .map(|l| l.matches("pow(").count())
+            .sum::<usize>();
+        assert_eq!(pow_calls, 4, "expected exactly 4 strictly guarded pow() calls in SHADER");
+
+        // Direct specular soft-knee highlight shoulder above 0.85 linear preserves paint tint.
+        assert!(
+            SHADER.contains("if (mg_spec_peak > 0.85)")
+                && SHADER.contains("if (std_spec_peak > 0.85)"),
+            "direct specular on Master_Gun and standard skinned materials must soft-compress spikes above 0.85"
+        );
+
+        // Blizzard HDR fog peak shoulder & blue balance keep Master_Creature / Master_Character legible
+        // while keeping shared views and non-HDR daylight maps (`fog_guard == 0.0`) clean.
+        assert!(
+            SHADER.contains("let soft_peak = 0.65 + (fog_peak - 0.65) / (1.0 + (fog_peak - 0.65) * 1.8);")
+                && SHADER.contains("let story_factor = select(fog.factor, fog.factor * mix(1.0, 0.24, near_weight), is_story_fog);"),
+            "blizzard HDR fog must apply chroma-preserving peak shoulder on story actors with fog_guard > 0.0"
+        );
+
+        // Numeric check: HDR blizzard fog peak compresses cleanly below 0.95 while neutral daytime fog
+        // (fog_guard == 0) passes through unchanged.
+        let compress_fog = |rgb: [f32; 3], fog_guard: f32| -> [f32; 3] {
+            if fog_guard <= 0.0 {
+                return rgb;
+            }
+            let peak = rgb[0].max(rgb[1]).max(rgb[2]);
+            if peak > 0.65 {
+                let soft = 0.65 + (peak - 0.65) / (1.0 + (peak - 0.65) * 1.8);
+                let s = soft / peak;
+                [
+                    rgb[0] + (rgb[0] * s - rgb[0]) * fog_guard,
+                    rgb[1] + (rgb[1] * s - rgb[1]) * fog_guard,
+                    rgb[2] + (rgb[2] * s - rgb[2]) * fog_guard,
+                ]
+            } else {
+                rgb
+            }
+        };
+        let blizzard = compress_fog([0.13, 0.47, 1.09], 1.0);
+        assert!(
+            blizzard[2] < 0.92 && blizzard[2] > 0.80 && (blizzard[1] / blizzard[2] - 0.47 / 1.09).abs() < 1e-4,
+            "blizzard fog peak must compress preserving hue, got {blizzard:?}"
+        );
+        let daylight = compress_fog([0.75, 0.78, 0.82], 0.0);
+        assert_eq!(daylight, [0.75, 0.78, 0.82]);
     }
 }
