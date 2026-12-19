@@ -1,6 +1,7 @@
 //! Owner: lane P1-FAST-TRAVEL-STATION-AND-MENU (extended by Q1-ACCURATE-FAST-TRAVEL-STATION,
 //! WB2-MULTIMAP-FAST-TRAVEL-AND-CARRYOVER, WG1-MULTIMAP-FAST-TRAVEL-STREAMING,
-//! PHASE-B1-OPENING-MAPS, STORY-B3-LEVEL-TRAVEL-PORTALS-CARRYOVER).
+//! PHASE-B1-OPENING-MAPS, STORY-B3-LEVEL-TRAVEL-PORTALS-CARRYOVER,
+//! W1-SANCTUARY-SLICE-FT).
 //!
 //! AI-assisted (Antigravity / Gemini 4 Neon).
 //!
@@ -60,9 +61,12 @@
 //!   zone-to-zone [`LevelTravelPortal`] / [`LevelTravelPortalSet`] / [`LevelTravelTrigger`] /
 //!   [`LevelTravelRequest`] gateways (`early_game_level_portals_for_map`,
 //!   `extract_level_travel_portals_from_package`) and cross-map [`CampaignTravelCarryover`]
-//!   encoding/sanitization are clean-room host stand-ins (**UNVERIFIED** in the running game;
-//!   map package filenames and Fast Travel / Level Travel station object names are allowed per
-//!   `AGENTS.md` rule 1).
+//!   encoding/sanitization, plus stateful Fast Travel network discovery gating, destination
+//!   sorting, arrival spawn-point matching, and station deploy/countdown/warp timing transitions
+//!   ([`FastTravelNetworkState`], [`FastTravelDestinationSort`], [`ArrivalSpawnMatch`],
+//!   [`FastTravelActivationState`]) are clean-room host stand-ins (**UNVERIFIED** in the running
+//!   game; map package filenames and Fast Travel / Level Travel station object names are allowed
+//!   per `AGENTS.md` rule 1).
 //! - Per `AGENTS.md` rule 1, no game-derived coordinates, strings, or asset payloads are embedded
 //!   in this module; unit tests use clean-room synthetic fixtures only (rule 9).
 
@@ -1489,6 +1493,149 @@ impl FastTravelStationsState {
             None => (0, 0),
         };
         (self.stations.len(), verts, tris, self.textures.len())
+    }
+
+    /// Resolves the best finite arrival spawn point on this map for an incoming Fast Travel or
+    /// Level Travel transition (`UNVERIFIED` host stand-in).
+    ///
+    /// Priority order:
+    /// 1. Station matching `target_station_id` (by `travel_definition`, `path`, or
+    ///    `teleport_dest_path` leaf token) and an exit matching `target_spawn_tag` (`ExactStationExit`).
+    /// 2. Station matching `target_station_id` using its first finite exit point
+    ///    (`MatchedStationPrimaryExit`) or finite station location (`StationPedestalFallback`).
+    /// 3. Any station owning an exit point whose path/leaf matches `target_spawn_tag` (`MatchedExitTag`).
+    /// 4. Primary interactive `FastTravelStation` exit `0` (`PrimaryFastTravelFallback`) or finite
+    ///    station location (`StationPedestalFallback`).
+    /// 5. First resurrect-capable station's first finite exit point (`ResurrectCheckpointFallback`).
+    pub fn resolve_arrival_spawn(
+        &self,
+        target_station_id: Option<&str>,
+        target_spawn_tag: Option<&str>,
+    ) -> Option<ArrivalSpawnMatch> {
+        let station_tok = target_station_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !has_unsafe_path_chars(s));
+        let tag_tok = target_spawn_tag
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !has_unsafe_path_chars(s));
+
+        // 1 & 2. Match target station ID first.
+        if let Some(target_id) = station_tok {
+            if let Some(station) = self
+                .stations
+                .iter()
+                .find(|s| station_matches_identifier(s, target_id))
+            {
+                if let Some(tag) = tag_tok
+                    && let Some(exit) = station
+                        .exit_points
+                        .iter()
+                        .find(|e| is_finite_exit_point(e) && exit_matches_tag(e, tag))
+                {
+                    return Some(ArrivalSpawnMatch {
+                        station_path: station.path.clone(),
+                        exit_point_path: Some(exit.path.clone()),
+                        location: exit.location,
+                        yaw_deg: exit.yaw_deg,
+                        matched_by: ArrivalSpawnMatchKind::ExactStationExit,
+                    });
+                }
+                if let Some(exit) = station.exit_points.iter().find(|e| is_finite_exit_point(e)) {
+                    return Some(ArrivalSpawnMatch {
+                        station_path: station.path.clone(),
+                        exit_point_path: Some(exit.path.clone()),
+                        location: exit.location,
+                        yaw_deg: exit.yaw_deg,
+                        matched_by: ArrivalSpawnMatchKind::MatchedStationPrimaryExit,
+                    });
+                }
+                if station.location.iter().all(|c| c.is_finite()) {
+                    let yaw = station.yaw_deg();
+                    if yaw.is_finite() {
+                        return Some(ArrivalSpawnMatch {
+                            station_path: station.path.clone(),
+                            exit_point_path: None,
+                            location: station.location,
+                            yaw_deg: yaw,
+                            matched_by: ArrivalSpawnMatchKind::StationPedestalFallback,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 3. Match any exit point path/leaf across all loaded stations against `target_spawn_tag`.
+        if let Some(tag) = tag_tok {
+            for station in &self.stations {
+                if let Some(exit) = station
+                    .exit_points
+                    .iter()
+                    .find(|e| is_finite_exit_point(e) && exit_matches_tag(e, tag))
+                {
+                    return Some(ArrivalSpawnMatch {
+                        station_path: station.path.clone(),
+                        exit_point_path: Some(exit.path.clone()),
+                        location: exit.location,
+                        yaw_deg: exit.yaw_deg,
+                        matched_by: ArrivalSpawnMatchKind::MatchedExitTag,
+                    });
+                }
+            }
+        }
+
+        // 4. Primary interactive Fast Travel station fallback (exit 0 -> finite station location).
+        if let Some(primary) = self.primary_fast_travel() {
+            if let Some(exit) = primary.exit_points.iter().find(|e| is_finite_exit_point(e)) {
+                return Some(ArrivalSpawnMatch {
+                    station_path: primary.path.clone(),
+                    exit_point_path: Some(exit.path.clone()),
+                    location: exit.location,
+                    yaw_deg: exit.yaw_deg,
+                    matched_by: ArrivalSpawnMatchKind::PrimaryFastTravelFallback,
+                });
+            }
+            if primary.location.iter().all(|c| c.is_finite()) {
+                let yaw = primary.yaw_deg();
+                if yaw.is_finite() {
+                    return Some(ArrivalSpawnMatch {
+                        station_path: primary.path.clone(),
+                        exit_point_path: None,
+                        location: primary.location,
+                        yaw_deg: yaw,
+                        matched_by: ArrivalSpawnMatchKind::StationPedestalFallback,
+                    });
+                }
+            }
+        }
+
+        // 5. Resurrect checkpoint station fallback.
+        for station in &self.stations {
+            if !station.can_resurrect {
+                continue;
+            }
+            if let Some(exit) = station.exit_points.iter().find(|e| is_finite_exit_point(e)) {
+                return Some(ArrivalSpawnMatch {
+                    station_path: station.path.clone(),
+                    exit_point_path: Some(exit.path.clone()),
+                    location: exit.location,
+                    yaw_deg: exit.yaw_deg,
+                    matched_by: ArrivalSpawnMatchKind::ResurrectCheckpointFallback,
+                });
+            }
+        }
+
+        None
+    }
+
+    /// Convenience wrapper resolving the arrival spawn point directly from a
+    /// [`MapTransitionRequest`] and optional [`CampaignTravelCarryover`] (`UNVERIFIED`).
+    pub fn resolve_arrival_for_transition(
+        &self,
+        req: &MapTransitionRequest,
+        carryover: Option<&CampaignTravelCarryover>,
+    ) -> Option<ArrivalSpawnMatch> {
+        let spawn_tag = carryover.and_then(|c| c.target_spawn_tag.as_deref());
+        self.resolve_arrival_spawn(Some(req.target_station_id.as_str()), spawn_tag)
     }
 
     fn respawn_station(&self) -> Option<&PlacedTravelStation> {
@@ -3210,6 +3357,7 @@ const KNOWN_STATION_TO_MAP: &[(&str, &str)] = &[
     ("SanctuaryHole", "Sanctuary_Hole_P"),
     ("SouthernShelf", "SouthernShelf_P"),
     ("SouthernShelfTown", "SouthernShelf_P"),
+    ("LiarsBerg", "SouthernShelf_P"),
     ("Glacial", "Glacial_P"),
     ("GlacialIgloo", "Glacial_P"),
     ("GlacialIntro", "Glacial_P"),
@@ -4267,6 +4415,47 @@ impl FastTravelWarpState {
             FastTravelWarpState::Idle
             | FastTravelWarpState::WarpTunnelIn { .. }
             | FastTravelWarpState::ReadyToLoad { .. } => 0.0,
+        }
+    }
+
+    /// Starts a warp tunnel using [`DEFAULT_WARP_TUNNEL_IN_SECS`] (`UNVERIFIED` host timing).
+    pub fn start_warp_default(&mut self, request: MapTransitionRequest) {
+        self.start_warp(request, DEFAULT_WARP_TUNNEL_IN_SECS);
+    }
+
+    /// Starts the post-arrival flash fade-out using [`DEFAULT_WARP_ARRIVAL_FLASH_SECS`] (`UNVERIFIED`).
+    pub fn begin_arrival_flash_default(&mut self) {
+        self.begin_arrival_flash(DEFAULT_WARP_ARRIVAL_FLASH_SECS);
+    }
+
+    /// Remaining seconds in the current timed warp phase (`0.0` when idle, ready, or non-finite).
+    pub fn remaining_secs(&self) -> f32 {
+        match self {
+            FastTravelWarpState::WarpTunnelIn {
+                elapsed_s,
+                duration_s,
+                ..
+            }
+            | FastTravelWarpState::ArrivalFlash {
+                elapsed_s,
+                duration_s,
+            } => {
+                if !elapsed_s.is_finite() || !duration_s.is_finite() || *duration_s <= 0.0 {
+                    return 0.0;
+                }
+                (*duration_s - *elapsed_s).max(0.0)
+            }
+            FastTravelWarpState::Idle | FastTravelWarpState::ReadyToLoad { .. } => 0.0,
+        }
+    }
+
+    /// Short human-readable label for the active warp phase (`UNVERIFIED` host telemetry).
+    pub const fn phase_label(&self) -> &'static str {
+        match self {
+            FastTravelWarpState::Idle => "idle",
+            FastTravelWarpState::WarpTunnelIn { .. } => "warp_tunnel_in",
+            FastTravelWarpState::ReadyToLoad { .. } => "ready_to_load",
+            FastTravelWarpState::ArrivalFlash { .. } => "arrival_flash",
         }
     }
 }
@@ -6735,6 +6924,1248 @@ fn push_kv_plain<T: fmt::Display>(out: &mut String, key: &str, value: T) {
     out.push('=');
     out.push_str(&value.to_string());
     out.push('\n');
+}
+
+// ------------------------------------------------------------------------------------------------ Fast Travel network discovery, sorting, arrival spawn matching & activation timing (lane W1-SANCTUARY-SLICE-FT; UNVERIFIED host stand-in)
+
+/// Canonical vertical-slice Fast Travel spine `(station_id, display_name, map_package_name)`
+/// supporting seamless bidirectional travel across Windshear Waste, Liar's Berg, and Sanctuary
+/// (`UNVERIFIED` host stand-in; object names and map stems are allowed per `AGENTS.md` rule 1).
+pub const VERTICAL_SLICE_TRAVEL_NODES: &[(&str, &str, &str)] = &[
+    ("GlacialIgloo", "Windshear Waste", "Glacial_P"),
+    ("SouthernShelfTown", "Liar's Berg", "SouthernShelf_P"),
+    ("Sanctuary", "Sanctuary", "Sanctuary_P"),
+];
+
+/// Default pedestal deploy / wing-opening duration (seconds) when activating a Fast Travel station
+/// (`UNVERIFIED` host stand-in timing).
+pub const DEFAULT_STATION_DEPLOY_SECS: f32 = 0.45;
+
+/// Default cancellable pre-warp beam countdown duration (seconds) before entering the blue
+/// Fast Travel warp tunnel (`UNVERIFIED` host stand-in timing).
+pub const DEFAULT_STATION_WARP_COUNTDOWN_SECS: f32 = 0.35;
+
+/// Upper bound (seconds) clamped on station deploy / countdown / warp timing durations
+/// (`UNVERIFIED` host guard).
+pub const MAX_STATION_TIMING_SECS: f32 = 30.0;
+
+/// How [`FastTravelStationsState::resolve_arrival_spawn`] matched a destination spawn point
+/// (`UNVERIFIED` host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArrivalSpawnMatchKind {
+    /// Matched both the target station identifier and the requested spawn exit tag.
+    ExactStationExit,
+    /// Matched the target station identifier and selected its primary finite exit point.
+    MatchedStationPrimaryExit,
+    /// Matched an exit point path/leaf on a station against `target_spawn_tag`.
+    MatchedExitTag,
+    /// Fell back to the map's primary interactive `FastTravelStation` exit `0`.
+    PrimaryFastTravelFallback,
+    /// Fell back to a station's finite pedestal location + yaw when no exit points exist.
+    StationPedestalFallback,
+    /// Fell back to a resurrect-capable checkpoint station's first finite exit point.
+    ResurrectCheckpointFallback,
+}
+
+/// Validated finite spawn pose returned by [`FastTravelStationsState::resolve_arrival_spawn`]
+/// (`UNVERIFIED` host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArrivalSpawnMatch {
+    pub station_path: String,
+    pub exit_point_path: Option<String>,
+    pub location: [f32; 3],
+    pub yaw_deg: f32,
+    pub matched_by: ArrivalSpawnMatchKind,
+}
+
+fn is_finite_exit_point(exit: &StationExitPoint) -> bool {
+    exit.location.iter().all(|c| c.is_finite()) && exit.yaw_deg.is_finite()
+}
+
+fn token_leaf_matches(haystack: &str, needle: &str) -> bool {
+    let h = haystack.trim();
+    let n = needle.trim();
+    if h.is_empty() || n.is_empty() {
+        return false;
+    }
+    if h.eq_ignore_ascii_case(n) {
+        return true;
+    }
+    let h_leaf = h.rsplit('.').next().unwrap_or(h);
+    let n_leaf = n.rsplit('.').next().unwrap_or(n);
+    h_leaf.eq_ignore_ascii_case(n_leaf)
+}
+
+fn station_matches_identifier(station: &PlacedTravelStation, target_id: &str) -> bool {
+    let norm_target = strip_ascii_suffix_ignore_case(target_id.trim(), "_P")
+        .unwrap_or(target_id.trim());
+    if token_leaf_matches(&station.path, target_id)
+        || token_leaf_matches(&station.path, norm_target)
+    {
+        return true;
+    }
+    if let Some(def) = station.travel_definition.as_deref() {
+        if token_leaf_matches(def, target_id) || token_leaf_matches(def, norm_target) {
+            return true;
+        }
+    }
+    if let Some(dest) = station.teleport_dest_path.as_deref() {
+        if token_leaf_matches(dest, target_id) || token_leaf_matches(dest, norm_target) {
+            return true;
+        }
+    }
+    false
+}
+
+fn exit_matches_tag(exit: &StationExitPoint, tag: &str) -> bool {
+    token_leaf_matches(&exit.path, tag)
+}
+
+/// Deterministic sorting modes for [`FastTravelNetworkState`] destination listings (`UNVERIFIED`).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FastTravelDestinationSort {
+    /// Campaign progression order (`Glacial_P -> SouthernShelf_P -> Ice_P -> Sanctuary_P -> ...`),
+    /// tie-breaking alphabetically by display name and station ID.
+    #[default]
+    StoryOrder,
+    /// Sanctuary first, then alphabetical by display name (matches
+    /// [`discover_installed_travel_destinations_sorted`]).
+    SanctuaryFirst,
+    /// Case-insensitive alphabetical by display name, then station ID and map package name.
+    Alphabetical,
+    /// Discovered & travelable destinations first (ordered by story rank), then locked entries.
+    DiscoveredFirst,
+}
+
+/// Errors returned by [`FastTravelNetworkState::select_destination`] (`UNVERIFIED` host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FastTravelSelectionError {
+    UnsafeOrEmptyInput(String),
+    UnknownDestination(String),
+    UndiscoveredDestination {
+        station_id: String,
+        map_package_name: String,
+    },
+    AlreadyAtDestination {
+        station_id: String,
+        map_package_name: String,
+    },
+    NotInstalled {
+        map_package_name: String,
+    },
+    SendOnlyStation {
+        station_id: String,
+    },
+}
+
+impl fmt::Display for FastTravelSelectionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsafeOrEmptyInput(msg) => write!(f, "invalid fast travel input: {msg}"),
+            Self::UnknownDestination(id) => write!(f, "unknown fast travel destination '{id}'"),
+            Self::UndiscoveredDestination {
+                station_id,
+                map_package_name,
+            } => write!(
+                f,
+                "fast travel destination '{station_id}' ({map_package_name}) has not been discovered yet"
+            ),
+            Self::AlreadyAtDestination {
+                station_id,
+                map_package_name,
+            } => write!(
+                f,
+                "player is already at fast travel destination '{station_id}' ({map_package_name})"
+            ),
+            Self::NotInstalled { map_package_name } => {
+                write!(f, "map package '{map_package_name}.upk' is not installed")
+            }
+            Self::SendOnlyStation { station_id } => {
+                write!(f, "station '{station_id}' is send-only and cannot be selected as a destination")
+            }
+        }
+    }
+}
+
+impl std::error::Error for FastTravelSelectionError {}
+
+/// One station entry inside [`FastTravelNetworkState`] combining vertical-slice defaults,
+/// runtime-discovered cooked `FastTravelStationDefinition` metadata, installation status, and
+/// player discovery state (`UNVERIFIED` host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FastTravelNetworkNode {
+    pub station_id: String,
+    pub display_name: String,
+    pub map_package_name: String,
+    pub upk_path: Option<PathBuf>,
+    pub story_order_rank: u16,
+    pub recommended_level: u8,
+    pub is_safe_hub: bool,
+    pub installed: bool,
+    pub discovered: bool,
+    pub initially_active: bool,
+    pub send_only: bool,
+    pub is_current_map: bool,
+}
+
+impl FastTravelNetworkNode {
+    /// Returns `true` when this node is currently selectable as a Fast Travel warp destination.
+    pub const fn can_travel_to(&self, discovery_gating: bool, allow_same_map: bool) -> bool {
+        if self.send_only {
+            return false;
+        }
+        if !allow_same_map && self.is_current_map {
+            return false;
+        }
+        if discovery_gating && !self.discovered && !self.initially_active && !self.is_current_map {
+            return false;
+        }
+        true
+    }
+}
+
+/// Stateful Fast Travel network & discovery controller supporting seamless bidirectional travel
+/// across the vertical-slice spine (`Glacial_P` / Windshear Waste <-> `SouthernShelf_P` / Liar's
+/// Berg <-> `Sanctuary_P` / Sanctuary) plus any cooked `FastTravelStationDefinition` stations
+/// discovered at runtime (`UNVERIFIED` host stand-in; lane W1-SANCTUARY-SLICE-FT, AI-assisted
+/// (Antigravity / Gemini 4 Neon)).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FastTravelNetworkState {
+    nodes: DetMap<String, FastTravelNetworkNode>,
+    discovered_maps: DetSet<String>,
+    discovered_stations: DetSet<String>,
+    current_map: String,
+    discovery_gating_enabled: bool,
+    allow_same_map_warp: bool,
+    sort_mode: FastTravelDestinationSort,
+    revision: u64,
+}
+
+impl Default for FastTravelNetworkState {
+    fn default() -> Self {
+        Self::new_vertical_slice()
+    }
+}
+
+impl FastTravelNetworkState {
+    /// Creates a network state pre-seeded with the playable vertical-slice spine
+    /// (`Glacial_P` / Windshear Waste, `SouthernShelf_P` / Liar's Berg, `Sanctuary_P` / Sanctuary).
+    /// Discovery gating starts enabled with no maps discovered until [`Self::set_current_map`],
+    /// [`Self::discover_map`], [`Self::discover_station`], or [`Self::unlock_vertical_slice_network`]
+    /// is called.
+    pub fn new_vertical_slice() -> Self {
+        let mut state = Self {
+            nodes: DetMap::new(),
+            discovered_maps: DetSet::new(),
+            discovered_stations: DetSet::new(),
+            current_map: String::new(),
+            discovery_gating_enabled: true,
+            allow_same_map_warp: true,
+            sort_mode: FastTravelDestinationSort::StoryOrder,
+            revision: 1,
+        };
+        for &(station_id, display_name, map_stem) in VERTICAL_SLICE_TRAVEL_NODES {
+            state.upsert_node(
+                station_id,
+                display_name,
+                map_stem,
+                None,
+                false,
+                false,
+                false,
+            );
+        }
+        state
+    }
+
+    /// Creates a network state seeded with the vertical-slice spine, ingests cooked
+    /// `FastTravelStationDefinition` exports and installed `*_P.upk` maps from `cooked_dir`
+    /// (filtering non-playable menu maps), and marks `current_map` active & discovered.
+    pub fn from_cooked_dir(cooked_dir: &Path, current_map: &str) -> Self {
+        let mut state = Self::new_vertical_slice();
+        let upk_index = scan_cooked_upk_index(cooked_dir);
+
+        // Update installation status of pre-seeded vertical-slice nodes against `cooked_dir`.
+        for node in state.nodes.values_mut() {
+            if let Some((disk_stem, disk_path)) =
+                lookup_upk_in_index(&node.map_package_name, &upk_index)
+            {
+                node.map_package_name = disk_stem;
+                node.upk_path = Some(disk_path);
+                node.installed = true;
+            }
+        }
+
+        // Ingest raw cooked `FastTravelStationDefinition` exports from Startup / FastTravel packages.
+        for def_pkg_key in ["startup", "gd_fasttravelstations_sf"] {
+            if let Some((_, pkg_path)) = upk_index.get(def_pkg_key)
+                && let Ok(pkg) = Package::load(pkg_path)
+            {
+                let defs = extract_travel_definitions_from_package(&pkg);
+                state.ingest_cooked_definitions(&defs, Some(cooked_dir));
+            }
+        }
+
+        // Ingest any remaining playable installed `*_P.upk` destinations.
+        let installed = discover_installed_travel_destinations(cooked_dir, current_map);
+        state.ingest_installed_destinations(&installed);
+
+        if !current_map.trim().is_empty() {
+            state.set_current_map(current_map);
+        }
+        state
+    }
+
+    fn node_key(map_package_name: &str, station_id: &str) -> String {
+        format!(
+            "{}::{}",
+            map_package_name.to_ascii_lowercase(),
+            station_id.to_ascii_lowercase()
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_node(
+        &mut self,
+        station_id: &str,
+        display_name: &str,
+        map_package_name: &str,
+        upk_path: Option<PathBuf>,
+        installed: bool,
+        initially_active: bool,
+        send_only: bool,
+    ) -> bool {
+        let sid = station_id.trim();
+        let map_stem = normalize_map_stem_casing(map_package_name.trim());
+        if sid.is_empty()
+            || map_stem.is_empty()
+            || !is_safe_package_stem(&map_stem)
+            || has_unsafe_path_chars(sid)
+            || is_non_playable_menu_map(&map_stem)
+            || is_non_playable_menu_map(sid)
+        {
+            return false;
+        }
+
+        let profile = map_zone_profile_for(&map_stem);
+        let clean_display = if !display_name.trim().is_empty() {
+            display_name.trim().to_string()
+        } else {
+            profile.display_name.clone()
+        };
+
+        // If an entry for the exact same `(map, station)` exists, update it in place; if a generic
+        // base-stem placeholder exists for the same map and a cooked station arrives, upgrade it.
+        let key = Self::node_key(&map_stem, sid);
+        let map_lower = map_stem.to_ascii_lowercase();
+        let sid_lower = sid.to_ascii_lowercase();
+        let is_current = !self.current_map.is_empty()
+            && self.current_map.eq_ignore_ascii_case(&map_stem);
+        if initially_active {
+            self.discovered_maps.insert(map_lower.clone());
+            self.discovered_stations.insert(sid_lower.clone());
+            for sibling in self.nodes.values_mut() {
+                if sibling.map_package_name.to_ascii_lowercase() == map_lower {
+                    sibling.discovered = true;
+                }
+            }
+        }
+        let discovered = self.discovered_maps.contains(&map_lower)
+            || self.discovered_stations.contains(&sid_lower)
+            || initially_active
+            || is_current;
+
+        if let Some(existing) = self.nodes.get_mut(&key) {
+            if !clean_display.is_empty() {
+                existing.display_name = clean_display;
+            }
+            if upk_path.is_some() {
+                existing.upk_path = upk_path;
+            }
+            existing.installed |= installed;
+            existing.initially_active |= initially_active;
+            existing.send_only = send_only;
+            existing.discovered |= discovered;
+            existing.is_current_map = is_current;
+        } else {
+            self.nodes.insert(
+                key,
+                FastTravelNetworkNode {
+                    station_id: sid.to_string(),
+                    display_name: clean_display,
+                    map_package_name: map_stem.clone(),
+                    upk_path,
+                    story_order_rank: map_story_order_rank(&map_stem),
+                    recommended_level: profile.recommended_level,
+                    is_safe_hub: profile.is_safe_hub,
+                    installed,
+                    discovered,
+                    initially_active,
+                    send_only,
+                    is_current_map: is_current,
+                },
+            );
+        }
+        self.bump_revision();
+        true
+    }
+
+    fn bump_revision(&mut self) {
+        self.revision = self.revision.saturating_add(1);
+    }
+
+    /// Monotonic revision bumped on any network/discovery mutation.
+    pub const fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Current canonical map package stem (empty if unset).
+    pub fn current_map(&self) -> &str {
+        &self.current_map
+    }
+
+    /// Whether discovery gating is enforced when selecting destinations (default `true`).
+    pub const fn discovery_gating_enabled(&self) -> bool {
+        self.discovery_gating_enabled
+    }
+
+    /// Enables or disables discovery gating for destination selection (`UNVERIFIED`).
+    pub fn set_discovery_gating(&mut self, enabled: bool) {
+        if self.discovery_gating_enabled != enabled {
+            self.discovery_gating_enabled = enabled;
+            self.bump_revision();
+        }
+    }
+
+    /// Enables or disables same-map Fast Travel warps (default `true`).
+    pub fn set_allow_same_map_warp(&mut self, allow: bool) {
+        if self.allow_same_map_warp != allow {
+            self.allow_same_map_warp = allow;
+            self.bump_revision();
+        }
+    }
+
+    /// Configures the default destination sort mode returned by [`Self::all_destinations`].
+    pub fn set_sort_mode(&mut self, mode: FastTravelDestinationSort) {
+        if self.sort_mode != mode {
+            self.sort_mode = mode;
+            self.bump_revision();
+        }
+    }
+
+    /// Ingests runtime-extracted cooked [`ExtractedTravelDef`] definitions (`Startup.upk`,
+    /// `GD_FastTravelStations_SF.upk`, or synthetic packages), resolving `.upk` availability when
+    /// `cooked_dir` is provided and auto-discovering any `bInitiallyActive` stations.
+    pub fn ingest_cooked_definitions(
+        &mut self,
+        defs: &[ExtractedTravelDef],
+        cooked_dir: Option<&Path>,
+    ) -> usize {
+        let upk_index = cooked_dir.map(scan_cooked_upk_index);
+        let mut added = 0usize;
+        for def in defs {
+            if is_non_playable_menu_map(&def.level_name) || is_non_playable_menu_map(&def.station_id)
+            {
+                continue;
+            }
+            let (map_stem, upk_path, installed) = match upk_index.as_ref() {
+                Some(idx) => match lookup_upk_in_index(&def.level_name, idx) {
+                    Some((disk_stem, disk_path)) => (disk_stem, Some(disk_path), true),
+                    None => (normalize_map_stem_casing(&def.level_name), None, false),
+                },
+                None => (normalize_map_stem_casing(&def.level_name), None, true),
+            };
+            if self.upsert_node(
+                &def.station_id,
+                &def.display_name,
+                &map_stem,
+                upk_path,
+                installed,
+                def.initially_active,
+                def.send_only,
+            ) {
+                added += 1;
+            }
+        }
+        added
+    }
+
+    /// Ingests [`InstalledTravelDestination`]s discovered on disk, avoiding duplicate generic
+    /// entries when a map already has a registered station node.
+    pub fn ingest_installed_destinations(
+        &mut self,
+        destinations: &[InstalledTravelDestination],
+    ) -> usize {
+        let mut added = 0usize;
+        for dest in destinations {
+            if is_non_playable_menu_map(&dest.map_package_name)
+                || is_non_playable_menu_map(&dest.station_id)
+            {
+                continue;
+            }
+            let map_lower = dest.map_package_name.to_ascii_lowercase();
+            let already_has_map = self
+                .nodes
+                .values()
+                .any(|n| n.map_package_name.to_ascii_lowercase() == map_lower);
+            if already_has_map {
+                // Update `upk_path` & `installed` on existing nodes for this map.
+                for node in self.nodes.values_mut() {
+                    if node.map_package_name.to_ascii_lowercase() == map_lower {
+                        if node.upk_path.is_none() && dest.upk_path.is_some() {
+                            node.upk_path = dest.upk_path.clone();
+                        }
+                        node.installed |= dest.installed;
+                    }
+                }
+                continue;
+            }
+            if self.upsert_node(
+                &dest.station_id,
+                &dest.display_name,
+                &dest.map_package_name,
+                dest.upk_path.clone(),
+                dest.installed,
+                false,
+                false,
+            ) {
+                added += 1;
+            }
+        }
+        added
+    }
+
+    fn resolve_canonical_map(&self, raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || has_unsafe_path_chars(trimmed) {
+            return None;
+        }
+        // Check display names & registered node aliases first.
+        if let Some(node) = self.nodes.values().find(|n| {
+            n.station_id.eq_ignore_ascii_case(trimmed)
+                || n.map_package_name.eq_ignore_ascii_case(trimmed)
+                || n.display_name.eq_ignore_ascii_case(trimmed)
+        }) {
+            return Some(node.map_package_name.clone());
+        }
+        if let Some(spec) = lookup_known_zone_spec(trimmed) {
+            return Some(spec.map_stem.to_string());
+        }
+        let tok = extract_safe_leaf_token(trimmed)?;
+        if let Some(known) = lookup_known_station_map(tok) {
+            return Some(known.to_string());
+        }
+        if strip_ascii_suffix_ignore_case(tok, "_P").is_some() {
+            Some(normalize_map_stem_casing(tok))
+        } else {
+            Some(format!("{tok}_P"))
+        }
+    }
+
+    /// Sets the currently loaded map and automatically marks it discovered (`UNVERIFIED`).
+    pub fn set_current_map(&mut self, map_name: &str) -> bool {
+        let Some(canonical) = self.resolve_canonical_map(map_name) else {
+            return false;
+        };
+        if is_non_playable_menu_map(&canonical) {
+            return false;
+        }
+        self.current_map = canonical.clone();
+        self.discovered_maps.insert(canonical.to_ascii_lowercase());
+        for node in self.nodes.values_mut() {
+            let is_cur = node.map_package_name.eq_ignore_ascii_case(&canonical);
+            node.is_current_map = is_cur;
+            if is_cur {
+                node.discovered = true;
+                self.discovered_stations
+                    .insert(node.station_id.to_ascii_lowercase());
+            }
+        }
+        self.bump_revision();
+        true
+    }
+
+    /// Marks a map (by canonical stem, station alias, or display name) as discovered.
+    pub fn discover_map(&mut self, map_name: &str) -> bool {
+        let Some(canonical) = self.resolve_canonical_map(map_name) else {
+            return false;
+        };
+        if is_non_playable_menu_map(&canonical) {
+            return false;
+        }
+        let map_lower = canonical.to_ascii_lowercase();
+        let inserted = self.discovered_maps.insert(map_lower.clone());
+        let mut touched = inserted;
+        for node in self.nodes.values_mut() {
+            if node.map_package_name.to_ascii_lowercase() == map_lower {
+                if !node.discovered {
+                    node.discovered = true;
+                    touched = true;
+                }
+                self.discovered_stations
+                    .insert(node.station_id.to_ascii_lowercase());
+            }
+        }
+        if touched {
+            self.bump_revision();
+        }
+        true
+    }
+
+    /// Marks a specific station identifier (or map alias) as discovered.
+    pub fn discover_station(&mut self, station_id_or_map: &str) -> bool {
+        let trimmed = station_id_or_map.trim();
+        if trimmed.is_empty() || has_unsafe_path_chars(trimmed) {
+            return false;
+        }
+        let mut matched_any = false;
+        for node in self.nodes.values_mut() {
+            if node.station_id.eq_ignore_ascii_case(trimmed)
+                || node.display_name.eq_ignore_ascii_case(trimmed)
+                || node.map_package_name.eq_ignore_ascii_case(trimmed)
+            {
+                node.discovered = true;
+                self.discovered_stations
+                    .insert(node.station_id.to_ascii_lowercase());
+                self.discovered_maps
+                    .insert(node.map_package_name.to_ascii_lowercase());
+                matched_any = true;
+            }
+        }
+        if matched_any {
+            self.bump_revision();
+            return true;
+        }
+        self.discover_map(trimmed)
+    }
+
+    /// Discovers every interactive `FastTravelStation` present in a loaded map's
+    /// [`FastTravelStationsState`], returning how many stations matched (`UNVERIFIED`).
+    pub fn discover_from_placed_stations(&mut self, placed: &FastTravelStationsState) -> usize {
+        let mut count = 0usize;
+        for station in placed.stations() {
+            if !station.kind.is_fast_travel() {
+                continue;
+            }
+            if let Some(def) = station.travel_definition.as_deref()
+                && let Some(leaf) = def.rsplit('.').next()
+                && self.discover_station(leaf)
+            {
+                count += 1;
+                continue;
+            }
+            if !station.level.trim().is_empty() && self.discover_map(&station.level) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Returns `true` when `station_id_or_map` has been discovered (or is `bInitiallyActive`).
+    pub fn is_discovered(&self, station_id_or_map: &str) -> bool {
+        let trimmed = station_id_or_map.trim();
+        if trimmed.is_empty() || has_unsafe_path_chars(trimmed) {
+            return false;
+        }
+        if let Some(node) = self.find_node(trimmed) {
+            return node.discovered || node.initially_active || node.is_current_map;
+        }
+        if let Some(canonical) = self.resolve_canonical_map(trimmed) {
+            return self.discovered_maps.contains(&canonical.to_ascii_lowercase());
+        }
+        false
+    }
+
+    /// Unlocks all three playable vertical-slice hubs (`Glacial_P`, `SouthernShelf_P`,
+    /// `Sanctuary_P`) for seamless bidirectional round-trip travel (`UNVERIFIED`).
+    pub fn unlock_vertical_slice_network(&mut self) {
+        for &(_, _, map_stem) in VERTICAL_SLICE_TRAVEL_NODES {
+            self.discover_map(map_stem);
+        }
+    }
+
+    /// Hydrates discovered maps from a [`CampaignTravelCarryover`] bundle.
+    pub fn sync_from_carryover(&mut self, carryover: &CampaignTravelCarryover) {
+        for zone in &carryover.discovered_zones {
+            let _ = self.discover_map(zone);
+        }
+    }
+
+    /// Exports all discovered canonical map stems into a [`CampaignTravelCarryover`] bundle.
+    pub fn export_to_carryover(&self, carryover: &mut CampaignTravelCarryover) {
+        for node in self.nodes.values() {
+            if node.discovered || node.initially_active || node.is_current_map {
+                carryover.mark_zone_discovered(node.map_package_name.clone());
+            }
+        }
+    }
+
+    fn find_node(&self, query: &str) -> Option<&FastTravelNetworkNode> {
+        let q = query.trim();
+        if q.is_empty() || has_unsafe_path_chars(q) {
+            return None;
+        }
+        // 1. Exact station_id or display_name match.
+        if let Some(node) = self
+            .nodes
+            .values()
+            .find(|n| n.station_id.eq_ignore_ascii_case(q) || n.display_name.eq_ignore_ascii_case(q))
+        {
+            return Some(node);
+        }
+        // 2. Canonical map match (handles aliases like "Windshear Waste", "LiarsBerg", "Sanctuary").
+        let canonical = self.resolve_canonical_map(q)?;
+        self.nodes
+            .values()
+            .find(|n| !n.send_only && n.map_package_name.eq_ignore_ascii_case(&canonical))
+            .or_else(|| {
+                self.nodes
+                    .values()
+                    .find(|n| n.map_package_name.eq_ignore_ascii_case(&canonical))
+            })
+    }
+
+    /// Returns all non-send-only destinations sorted deterministically according to `mode`.
+    pub fn destinations_sorted(&self, mode: FastTravelDestinationSort) -> Vec<FastTravelNetworkNode> {
+        let mut out: Vec<FastTravelNetworkNode> = self
+            .nodes
+            .values()
+            .filter(|n| !n.send_only)
+            .cloned()
+            .collect();
+        sort_network_nodes(&mut out, mode, self.discovery_gating_enabled, self.allow_same_map_warp);
+        out
+    }
+
+    /// Returns only destinations currently unlocked & travelable under active gating rules.
+    pub fn unlocked_destinations_sorted(
+        &self,
+        mode: FastTravelDestinationSort,
+    ) -> Vec<FastTravelNetworkNode> {
+        let mut out: Vec<FastTravelNetworkNode> = self
+            .nodes
+            .values()
+            .filter(|n| n.can_travel_to(self.discovery_gating_enabled, self.allow_same_map_warp))
+            .cloned()
+            .collect();
+        sort_network_nodes(&mut out, mode, self.discovery_gating_enabled, self.allow_same_map_warp);
+        out
+    }
+
+    /// Returns all non-send-only destinations using [`Self::sort_mode`].
+    pub fn all_destinations(&self) -> Vec<FastTravelNetworkNode> {
+        self.destinations_sorted(self.sort_mode)
+    }
+
+    /// Validates discovery gating, send-only rules, same-map policy, and installation status,
+    /// returning a ready [`MapTransitionRequest`] for seamless bidirectional map travel
+    /// (`UNVERIFIED` host stand-in).
+    pub fn select_destination(
+        &self,
+        target_station_or_map: &str,
+        cooked_dir: Option<&Path>,
+    ) -> Result<MapTransitionRequest, FastTravelSelectionError> {
+        let trimmed = target_station_or_map.trim();
+        if trimmed.is_empty() {
+            return Err(FastTravelSelectionError::UnsafeOrEmptyInput(
+                "destination is empty".to_string(),
+            ));
+        }
+        if has_unsafe_path_chars(trimmed) {
+            return Err(FastTravelSelectionError::UnsafeOrEmptyInput(
+                "destination contains forbidden traversal or path separator characters".to_string(),
+            ));
+        }
+
+        let node = self
+            .find_node(trimmed)
+            .ok_or_else(|| FastTravelSelectionError::UnknownDestination(trimmed.to_string()))?;
+
+        if node.send_only {
+            return Err(FastTravelSelectionError::SendOnlyStation {
+                station_id: node.station_id.clone(),
+            });
+        }
+
+        let is_same_map = !self.current_map.is_empty()
+            && self
+                .current_map
+                .eq_ignore_ascii_case(&node.map_package_name);
+        if is_same_map && !self.allow_same_map_warp {
+            return Err(FastTravelSelectionError::AlreadyAtDestination {
+                station_id: node.station_id.clone(),
+                map_package_name: node.map_package_name.clone(),
+            });
+        }
+
+        if self.discovery_gating_enabled
+            && !node.discovered
+            && !node.initially_active
+            && !is_same_map
+        {
+            return Err(FastTravelSelectionError::UndiscoveredDestination {
+                station_id: node.station_id.clone(),
+                map_package_name: node.map_package_name.clone(),
+            });
+        }
+
+        let target_upk_path = if let Some(dir) = cooked_dir {
+            if is_same_map {
+                find_installed_upk_in_dir(dir, &node.map_package_name)
+                    .map(|(_, p)| p)
+                    .unwrap_or_else(|| dir.join(format!("{}.upk", node.map_package_name)))
+            } else {
+                let Some((_, disk_path)) = find_installed_upk_in_dir(dir, &node.map_package_name)
+                    .filter(|(_, p)| p.is_file() && p.parent() == Some(dir))
+                else {
+                    return Err(FastTravelSelectionError::NotInstalled {
+                        map_package_name: node.map_package_name.clone(),
+                    });
+                };
+                disk_path
+            }
+        } else {
+            node.upk_path
+                .clone()
+                .unwrap_or_else(|| PathBuf::from(format!("{}.upk", node.map_package_name)))
+        };
+
+        Ok(MapTransitionRequest {
+            target_map_name: node.map_package_name.clone(),
+            target_station_id: node.station_id.clone(),
+            target_display_name: node.display_name.clone(),
+            target_upk_path,
+            is_same_map,
+        })
+    }
+}
+
+fn sort_network_nodes(
+    nodes: &mut [FastTravelNetworkNode],
+    mode: FastTravelDestinationSort,
+    discovery_gating: bool,
+    allow_same_map: bool,
+) {
+    let alpha_cmp = |a: &FastTravelNetworkNode, b: &FastTravelNetworkNode| {
+        a.display_name
+            .to_ascii_lowercase()
+            .cmp(&b.display_name.to_ascii_lowercase())
+            .then_with(|| {
+                a.station_id
+                    .to_ascii_lowercase()
+                    .cmp(&b.station_id.to_ascii_lowercase())
+            })
+            .then_with(|| {
+                a.map_package_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.map_package_name.to_ascii_lowercase())
+            })
+    };
+
+    match mode {
+        FastTravelDestinationSort::StoryOrder => {
+            nodes.sort_by(|a, b| {
+                a.story_order_rank
+                    .cmp(&b.story_order_rank)
+                    .then_with(|| alpha_cmp(a, b))
+            });
+        }
+        FastTravelDestinationSort::SanctuaryFirst => {
+            nodes.sort_by(|a, b| {
+                let a_sanc = a.map_package_name.eq_ignore_ascii_case("Sanctuary_P");
+                let b_sanc = b.map_package_name.eq_ignore_ascii_case("Sanctuary_P");
+                b_sanc.cmp(&a_sanc).then_with(|| alpha_cmp(a, b))
+            });
+        }
+        FastTravelDestinationSort::Alphabetical => {
+            nodes.sort_by(alpha_cmp);
+        }
+        FastTravelDestinationSort::DiscoveredFirst => {
+            nodes.sort_by(|a, b| {
+                let a_ok = a.can_travel_to(discovery_gating, allow_same_map);
+                let b_ok = b.can_travel_to(discovery_gating, allow_same_map);
+                b_ok.cmp(&a_ok)
+                    .then_with(|| a.story_order_rank.cmp(&b.story_order_rank))
+                    .then_with(|| alpha_cmp(a, b))
+            });
+        }
+    }
+}
+
+/// High-level phase of a Fast Travel station activation and warp sequence (`UNVERIFIED` host
+/// stand-in; lane W1-SANCTUARY-SLICE-FT).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FastTravelStationPhase {
+    Dormant,
+    Deploying,
+    MenuOpen,
+    Countdown,
+    Warping,
+    ReadyToLoad,
+    Arriving,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum StationActivationInner {
+    Dormant,
+    Deploying {
+        station_path: String,
+        elapsed_s: f32,
+        duration_s: f32,
+    },
+    MenuOpen {
+        station_path: String,
+    },
+    Countdown {
+        station_path: String,
+        elapsed_s: f32,
+        duration_s: f32,
+        warp_duration_s: f32,
+        request: MapTransitionRequest,
+    },
+    WarpActive {
+        station_path: Option<String>,
+    },
+}
+
+/// Stateful Fast Travel station activation & warp timing controller coordinating pedestal wing
+/// deploy, interactive menu open, cancellable pre-warp countdown, Hyperion blue warp tunnel
+/// ([`FastTravelWarpState::WarpTunnelIn`]), ready-to-load handoff, and post-arrival materialization
+/// flash (`UNVERIFIED` host stand-in; lane W1-SANCTUARY-SLICE-FT, AI-assisted (Antigravity / Gemini 4 Neon)).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FastTravelActivationState {
+    inner: StationActivationInner,
+    warp: FastTravelWarpState,
+}
+
+impl Default for FastTravelActivationState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn sanitize_station_duration(duration_s: f32, fallback: f32) -> f32 {
+    if duration_s.is_finite() && duration_s > 0.0 {
+        duration_s.min(MAX_STATION_TIMING_SECS)
+    } else {
+        fallback
+    }
+}
+
+impl FastTravelActivationState {
+    /// Creates a dormant station activation state.
+    pub fn new() -> Self {
+        Self {
+            inner: StationActivationInner::Dormant,
+            warp: FastTravelWarpState::Idle,
+        }
+    }
+
+    /// Current high-level station activation / warp phase.
+    pub fn phase(&self) -> FastTravelStationPhase {
+        match &self.inner {
+            StationActivationInner::Dormant => FastTravelStationPhase::Dormant,
+            StationActivationInner::Deploying { .. } => FastTravelStationPhase::Deploying,
+            StationActivationInner::MenuOpen { .. } => FastTravelStationPhase::MenuOpen,
+            StationActivationInner::Countdown { .. } => FastTravelStationPhase::Countdown,
+            StationActivationInner::WarpActive { .. } => match self.warp {
+                FastTravelWarpState::WarpTunnelIn { .. } => FastTravelStationPhase::Warping,
+                FastTravelWarpState::ReadyToLoad { .. } => FastTravelStationPhase::ReadyToLoad,
+                FastTravelWarpState::ArrivalFlash { .. } => FastTravelStationPhase::Arriving,
+                FastTravelWarpState::Idle => FastTravelStationPhase::Dormant,
+            },
+        }
+    }
+
+    /// Station path currently deploying, open, counting down, or warping, if any.
+    pub fn active_station_path(&self) -> Option<&str> {
+        match &self.inner {
+            StationActivationInner::Dormant => None,
+            StationActivationInner::Deploying { station_path, .. }
+            | StationActivationInner::MenuOpen { station_path }
+            | StationActivationInner::Countdown { station_path, .. } => Some(station_path.as_str()),
+            StationActivationInner::WarpActive { station_path } => station_path.as_deref(),
+        }
+    }
+
+    /// Underlying [`FastTravelWarpState`] for overlay/renderer handoff.
+    pub const fn warp_state(&self) -> &FastTravelWarpState {
+        &self.warp
+    }
+
+    /// True while player input should be locked during tunnel warp or map reload handoff.
+    pub fn is_input_locked(&self) -> bool {
+        matches!(
+            self.phase(),
+            FastTravelStationPhase::Warping | FastTravelStationPhase::ReadyToLoad
+        )
+    }
+
+    /// Begins deploying a Fast Travel station pedestal (`Dormant -> Deploying -> MenuOpen`).
+    /// Ignored while a warp tunnel or reload is already locked in.
+    pub fn begin_deploy(&mut self, station_path: impl Into<String>, duration_s: f32) -> bool {
+        if self.is_input_locked() {
+            return false;
+        }
+        let path = station_path.into();
+        if path.trim().is_empty() {
+            return false;
+        }
+        let safe_dur = sanitize_station_duration(duration_s, DEFAULT_STATION_DEPLOY_SECS);
+        self.warp.cancel();
+        self.inner = StationActivationInner::Deploying {
+            station_path: path,
+            elapsed_s: 0.0,
+            duration_s: safe_dur,
+        };
+        true
+    }
+
+    /// Immediately opens the Fast Travel station menu (`MenuOpen`), bypassing deploy animation.
+    pub fn open_menu(&mut self, station_path: impl Into<String>) -> bool {
+        if self.is_input_locked() {
+            return false;
+        }
+        let path = station_path.into();
+        if path.trim().is_empty() {
+            return false;
+        }
+        self.warp.cancel();
+        self.inner = StationActivationInner::MenuOpen { station_path: path };
+        true
+    }
+
+    /// Confirms a destination from `MenuOpen` (or `Deploying`), starting a cancellable pre-warp
+    /// countdown before entering [`FastTravelWarpState::WarpTunnelIn`].
+    ///
+    /// If `countdown_s == 0.0`, enters [`FastTravelWarpState::WarpTunnelIn`] immediately.
+    pub fn confirm_destination(
+        &mut self,
+        request: MapTransitionRequest,
+        countdown_s: f32,
+        warp_duration_s: f32,
+    ) -> bool {
+        let station_path = match &self.inner {
+            StationActivationInner::MenuOpen { station_path }
+            | StationActivationInner::Deploying { station_path, .. } => station_path.clone(),
+            _ => return false,
+        };
+        let safe_warp = sanitize_station_duration(warp_duration_s, DEFAULT_WARP_TUNNEL_IN_SECS);
+        if countdown_s.is_finite() && countdown_s == 0.0 {
+            self.warp.start_warp(request, safe_warp);
+            self.inner = StationActivationInner::WarpActive {
+                station_path: Some(station_path),
+            };
+            return true;
+        }
+        let safe_cd =
+            sanitize_station_duration(countdown_s, DEFAULT_STATION_WARP_COUNTDOWN_SECS);
+        self.inner = StationActivationInner::Countdown {
+            station_path,
+            elapsed_s: 0.0,
+            duration_s: safe_cd,
+            warp_duration_s: safe_warp,
+            request,
+        };
+        true
+    }
+
+    /// Cancels an active pre-warp countdown and returns cleanly to [`FastTravelStationPhase::MenuOpen`].
+    /// Returns `false` if not in `Countdown` (once `Warping` begins, cancellation is disallowed).
+    pub fn cancel_countdown(&mut self) -> bool {
+        let station_path = match &self.inner {
+            StationActivationInner::Countdown { station_path, .. } => station_path.clone(),
+            _ => return false,
+        };
+        self.inner = StationActivationInner::MenuOpen { station_path };
+        true
+    }
+
+    /// Closes the station menu or deploy animation back to [`FastTravelStationPhase::Dormant`].
+    /// Returns `false` if a warp tunnel is already locked in.
+    pub fn close_menu(&mut self) -> bool {
+        if self.is_input_locked() {
+            return false;
+        }
+        self.warp.cancel();
+        self.inner = StationActivationInner::Dormant;
+        true
+    }
+
+    /// Hard-resets any phase (including active warp) back to [`FastTravelStationPhase::Dormant`].
+    pub fn cancel_all(&mut self) {
+        self.warp.cancel();
+        self.inner = StationActivationInner::Dormant;
+    }
+
+    /// Starts the post-arrival materialization flash fade-out in the destination map.
+    pub fn begin_arrival_flash(&mut self, duration_s: f32) {
+        let safe_dur = sanitize_station_duration(duration_s, DEFAULT_WARP_ARRIVAL_FLASH_SECS);
+        self.warp.begin_arrival_flash(safe_dur);
+        self.inner = StationActivationInner::WarpActive { station_path: None };
+    }
+
+    /// Advances active deploy, countdown, warp tunnel, or arrival flash timers by `dt_s` seconds
+    /// (NaN/Inf/non-positive `dt_s` safely ignored).
+    pub fn advance(&mut self, dt_s: f32) {
+        if !dt_s.is_finite() || dt_s <= 0.0 {
+            return;
+        }
+        let step_dt = dt_s.min(MAX_STATION_TIMING_SECS);
+        let prev = std::mem::replace(&mut self.inner, StationActivationInner::Dormant);
+        match prev {
+            StationActivationInner::Dormant => {
+                self.inner = StationActivationInner::Dormant;
+            }
+            StationActivationInner::Deploying {
+                station_path,
+                elapsed_s,
+                duration_s,
+            } => {
+                let safe_dur = sanitize_station_duration(duration_s, DEFAULT_STATION_DEPLOY_SECS);
+                let safe_el = if elapsed_s.is_finite() && elapsed_s >= 0.0 {
+                    elapsed_s
+                } else {
+                    0.0
+                };
+                let next = safe_el + step_dt;
+                if !next.is_finite() || next >= safe_dur {
+                    self.inner = StationActivationInner::MenuOpen { station_path };
+                } else {
+                    self.inner = StationActivationInner::Deploying {
+                        station_path,
+                        elapsed_s: next,
+                        duration_s: safe_dur,
+                    };
+                }
+            }
+            StationActivationInner::MenuOpen { station_path } => {
+                self.inner = StationActivationInner::MenuOpen { station_path };
+            }
+            StationActivationInner::Countdown {
+                station_path,
+                elapsed_s,
+                duration_s,
+                warp_duration_s,
+                request,
+            } => {
+                let safe_dur =
+                    sanitize_station_duration(duration_s, DEFAULT_STATION_WARP_COUNTDOWN_SECS);
+                let safe_el = if elapsed_s.is_finite() && elapsed_s >= 0.0 {
+                    elapsed_s
+                } else {
+                    0.0
+                };
+                let next = safe_el + step_dt;
+                if !next.is_finite() || next >= safe_dur {
+                    let overflow = (next - safe_dur).max(0.0);
+                    let safe_warp =
+                        sanitize_station_duration(warp_duration_s, DEFAULT_WARP_TUNNEL_IN_SECS);
+                    self.warp.start_warp(request, safe_warp);
+                    if overflow > 0.0 {
+                        self.warp.advance(overflow);
+                    }
+                    self.inner = StationActivationInner::WarpActive {
+                        station_path: Some(station_path),
+                    };
+                } else {
+                    self.inner = StationActivationInner::Countdown {
+                        station_path,
+                        elapsed_s: next,
+                        duration_s: safe_dur,
+                        warp_duration_s,
+                        request,
+                    };
+                }
+            }
+            StationActivationInner::WarpActive { station_path } => {
+                self.warp.advance(step_dt);
+                if self.warp.is_idle() {
+                    self.inner = StationActivationInner::Dormant;
+                } else {
+                    self.inner = StationActivationInner::WarpActive { station_path };
+                }
+            }
+        }
+    }
+
+    /// Consumes the ready [`MapTransitionRequest`] once the warp tunnel completes, resetting to
+    /// [`FastTravelStationPhase::Dormant`].
+    pub fn take_ready_request(&mut self) -> Option<MapTransitionRequest> {
+        let req = self.warp.take_ready_request()?;
+        self.inner = StationActivationInner::Dormant;
+        Some(req)
+    }
+
+    /// Clamped `[0.0, 1.0]` wing/hologram deploy progress (`1.0` when `MenuOpen`/`Countdown`/`Warping`).
+    pub fn deploy_progress(&self) -> f32 {
+        match &self.inner {
+            StationActivationInner::Dormant => 0.0,
+            StationActivationInner::Deploying {
+                elapsed_s,
+                duration_s,
+                ..
+            } => {
+                if !elapsed_s.is_finite() || !duration_s.is_finite() || *duration_s <= 0.0 {
+                    return 0.0;
+                }
+                (*elapsed_s / *duration_s).clamp(0.0, 1.0)
+            }
+            StationActivationInner::MenuOpen { .. }
+            | StationActivationInner::Countdown { .. }
+            | StationActivationInner::WarpActive { .. } => 1.0,
+        }
+    }
+
+    /// Clamped `[0.0, 1.0]` countdown progress during [`FastTravelStationPhase::Countdown`].
+    pub fn countdown_progress(&self) -> f32 {
+        match &self.inner {
+            StationActivationInner::Countdown {
+                elapsed_s,
+                duration_s,
+                ..
+            } => {
+                if !elapsed_s.is_finite() || !duration_s.is_finite() || *duration_s <= 0.0 {
+                    return 0.0;
+                }
+                (*elapsed_s / *duration_s).clamp(0.0, 1.0)
+            }
+            _ => 0.0,
+        }
+    }
+
+    /// Remaining seconds in [`FastTravelStationPhase::Countdown`] (`0.0` outside countdown).
+    pub fn countdown_remaining_secs(&self) -> f32 {
+        match &self.inner {
+            StationActivationInner::Countdown {
+                elapsed_s,
+                duration_s,
+                ..
+            } => {
+                if !elapsed_s.is_finite() || !duration_s.is_finite() || *duration_s <= 0.0 {
+                    return 0.0;
+                }
+                (*duration_s - *elapsed_s).max(0.0)
+            }
+            _ => 0.0,
+        }
+    }
+
+    /// Blue Fast Travel warp tunnel opacity `[0.0, 1.0]` (NaN-safe).
+    pub fn tunnel_alpha(&self) -> f32 {
+        self.warp.tunnel_alpha()
+    }
+
+    /// Post-arrival materialization flash opacity `[0.0, 1.0]` (NaN-safe).
+    pub fn arrival_flash_alpha(&self) -> f32 {
+        self.warp.arrival_flash_alpha()
+    }
 }
 
 // ------------------------------------------------------------------------------------------------ unit tests
@@ -10101,5 +11532,350 @@ mod tests {
                 "{map_stem} must have at least one active portal (cooked or built-in)"
             );
         }
+    }
+
+    #[test]
+    fn fast_travel_network_discovery_gating_sorting_and_bidirectional_round_trip() {
+        let mut net = FastTravelNetworkState::new_vertical_slice();
+        assert!(net.discovery_gating_enabled());
+
+        // Start in Windshear Waste (`Glacial_P`): auto-discovers Glacial_P; SouthernShelf_P &
+        // Sanctuary_P remain discovery-gated until unlocked.
+        assert!(net.set_current_map("Glacial_P"));
+        assert!(net.is_discovered("Glacial_P"));
+        assert!(!net.is_discovered("SouthernShelf_P"));
+        assert!(!net.is_discovered("Sanctuary_P"));
+
+        // Selecting an undiscovered destination must fail with `UndiscoveredDestination`.
+        assert_eq!(
+            net.select_destination("Sanctuary", None),
+            Err(FastTravelSelectionError::UndiscoveredDestination {
+                station_id: "Sanctuary".to_string(),
+                map_package_name: "Sanctuary_P".to_string(),
+            })
+        );
+        assert_eq!(
+            net.select_destination("Liar's Berg", None),
+            Err(FastTravelSelectionError::UndiscoveredDestination {
+                station_id: "SouthernShelfTown".to_string(),
+                map_package_name: "SouthernShelf_P".to_string(),
+            })
+        );
+
+        // Path traversal and empty inputs are rejected safely.
+        assert!(matches!(
+            net.select_destination("", None),
+            Err(FastTravelSelectionError::UnsafeOrEmptyInput(_))
+        ));
+        assert!(matches!(
+            net.select_destination("../Sanctuary_P", None),
+            Err(FastTravelSelectionError::UnsafeOrEmptyInput(_))
+        ));
+        assert!(matches!(
+            net.select_destination("Sanctuary\0", None),
+            Err(FastTravelSelectionError::UnsafeOrEmptyInput(_))
+        ));
+
+        // Ingest synthetic cooked `FastTravelStationDefinition`s: `AlphaStation` (`alphaoutpost_p`,
+        // `bInitiallyActive=true`), `BetaStation` (`BetaRidge_P`, `bInitiallyActive=false`), and
+        // `GammaOneWay` (`bSendOnly=true`), while `BadStation` (`../EvilMap_P`) is skipped.
+        let cooked_pkg_bytes = make_synthetic_travel_defs_package();
+        let cooked_pkg = Package::from_decoded(
+            PathBuf::new(),
+            "SyntheticTravelDefs".to_string(),
+            cooked_pkg_bytes,
+        )
+        .expect("synthetic travel defs package must load");
+        let extracted = extract_travel_definitions_from_package(&cooked_pkg);
+        let ingested = net.ingest_cooked_definitions(&extracted, None);
+        assert_eq!(ingested, 3);
+        // `bInitiallyActive` cooked definition (`AlphaStation`) is auto-discovered immediately.
+        assert!(net.is_discovered("AlphaStation"));
+        assert!(net.select_destination("AlphaStation", None).is_ok());
+        // `BetaStation` (`bInitiallyActive=false`) stays discovery-gated until discovered.
+        assert!(!net.is_discovered("BetaStation"));
+        assert_eq!(
+            net.select_destination("BetaStation", None),
+            Err(FastTravelSelectionError::UndiscoveredDestination {
+                station_id: "BetaStation".to_string(),
+                map_package_name: "BetaRidge_P".to_string(),
+            })
+        );
+        // `bSendOnly` station (`GammaOneWay`) must be rejected cleanly.
+        assert_eq!(
+            net.select_destination("GammaOneWay", None),
+            Err(FastTravelSelectionError::SendOnlyStation {
+                station_id: "GammaOneWay".to_string(),
+            })
+        );
+
+        // Discover Southern Shelf (`Liar's Berg`) and Sanctuary, then verify bidirectional
+        // round-trip travel across Glacial_P -> SouthernShelf_P -> Sanctuary_P -> Glacial_P.
+        assert!(net.discover_map("LiarsBerg"));
+        assert!(net.discover_station("Sanctuary"));
+        assert!(net.is_discovered("SouthernShelf_P"));
+        assert!(net.is_discovered("Sanctuary_P"));
+
+        // Verify all 4 deterministic sorting modes.
+        let by_story: Vec<String> = net
+            .destinations_sorted(FastTravelDestinationSort::StoryOrder)
+            .into_iter()
+            .map(|n| n.map_package_name)
+            .collect();
+        let pos_glacial = by_story.iter().position(|m| m == "Glacial_P").unwrap();
+        let pos_shelf = by_story.iter().position(|m| m == "SouthernShelf_P").unwrap();
+        let pos_sanc = by_story.iter().position(|m| m == "Sanctuary_P").unwrap();
+        assert!(pos_glacial < pos_shelf && pos_shelf < pos_sanc);
+
+        let by_sanc_first = net.destinations_sorted(FastTravelDestinationSort::SanctuaryFirst);
+        assert_eq!(by_sanc_first[0].map_package_name, "Sanctuary_P");
+
+        let by_alpha = net.destinations_sorted(FastTravelDestinationSort::Alphabetical);
+        for pair in by_alpha.windows(2) {
+            assert!(
+                pair[0].display_name.to_ascii_lowercase()
+                    <= pair[1].display_name.to_ascii_lowercase()
+            );
+        }
+
+        // Add an undiscovered runtime station and verify `DiscoveredFirst` puts discovered nodes first.
+        let locked_def = ExtractedTravelDef {
+            export_path: "GD_FastTravelStations.Frost.IceWest".to_string(),
+            station_id: "IceWest".to_string(),
+            display_name: "Three Horns Valley".to_string(),
+            level_name: "Frost_P".to_string(),
+            initially_active: false,
+            send_only: false,
+        };
+        assert_eq!(net.ingest_cooked_definitions(&[locked_def], None), 1);
+        let by_disc = net.destinations_sorted(FastTravelDestinationSort::DiscoveredFirst);
+        // Undiscovered nodes (`BetaRidge_P`, `Frost_P`) must sort strictly after discovered nodes.
+        let first_locked = by_disc.iter().position(|n| !n.discovered).unwrap();
+        assert!(by_disc[..first_locked].iter().all(|n| n.discovered));
+        assert!(by_disc[first_locked..].iter().all(|n| !n.discovered));
+        assert!(by_disc[first_locked..].iter().any(|n| n.map_package_name == "Frost_P"));
+        assert!(by_disc[first_locked..].iter().any(|n| n.map_package_name == "BetaRidge_P"));
+
+        // Seamless bidirectional round-trip hops:
+        // 1. Glacial_P -> SouthernShelf_P (Liar's Berg)
+        let req1 = net
+            .select_destination("Liar's Berg", None)
+            .expect("Glacial -> SouthernShelf");
+        assert_eq!(req1.target_map_name, "SouthernShelf_P");
+        assert!(!req1.is_same_map);
+        assert!(net.set_current_map(&req1.target_map_name));
+
+        // 2. SouthernShelf_P -> Sanctuary_P
+        let req2 = net
+            .select_destination("Sanctuary_P", None)
+            .expect("SouthernShelf -> Sanctuary");
+        assert_eq!(req2.target_map_name, "Sanctuary_P");
+        assert!(!req2.is_same_map);
+        assert!(net.set_current_map(&req2.target_map_name));
+
+        // 3. Sanctuary_P -> Glacial_P (Windshear Waste)
+        let req3 = net
+            .select_destination("Windshear Waste", None)
+            .expect("Sanctuary -> Glacial");
+        assert_eq!(req3.target_map_name, "Glacial_P");
+        assert!(!req3.is_same_map);
+        assert!(net.set_current_map(&req3.target_map_name));
+
+        // Same-map warp gating: allowed by default, rejected when `allow_same_map_warp = false`.
+        let same_ok = net
+            .select_destination("Glacial_P", None)
+            .expect("same-map warp allowed by default");
+        assert!(same_ok.is_same_map);
+        net.set_allow_same_map_warp(false);
+        assert!(matches!(
+            net.select_destination("Glacial_P", None),
+            Err(FastTravelSelectionError::AlreadyAtDestination { .. })
+        ));
+
+        // Carryover sync round-trip preserves discovered zones cleanly.
+        let mut carryover = CampaignTravelCarryover::default();
+        net.export_to_carryover(&mut carryover);
+        let mut restored = FastTravelNetworkState::new_vertical_slice();
+        restored.sync_from_carryover(&carryover);
+        assert!(restored.is_discovered("Glacial_P"));
+        assert!(restored.is_discovered("SouthernShelf_P"));
+        assert!(restored.is_discovered("Sanctuary_P"));
+    }
+
+    #[test]
+    fn arrival_spawn_point_matching_prefers_exact_station_and_guards_non_finite_exits() {
+        let mut st_main = PlacedTravelStation::synthetic(
+            "TheWorld.PersistentLevel.FastTravelStation_0",
+            TravelStationKind::FastTravel,
+            [100.0, 200.0, 50.0],
+            Rotator::new(0, 16384, 0),
+            vec![
+                // Corrupt NaN exit must be skipped cleanly!
+                StationExitPoint {
+                    path: "Exit_Broken".to_string(),
+                    location: [f32::NAN, 0.0, 0.0],
+                    rotation: Rotator::default(),
+                    yaw_deg: 0.0,
+                },
+                StationExitPoint::new(
+                    "TheWorld.PersistentLevel.StationTeleporterExitPoint_0",
+                    [120.0, 200.0, 50.0],
+                    Rotator::new(0, 16384, 0),
+                ),
+            ],
+        )
+        .unwrap();
+        st_main.travel_definition = Some("GD_FastTravelStations.Sanctuary.Sanctuary".to_string());
+
+        let mut st_secondary = PlacedTravelStation::synthetic(
+            "TheWorld.PersistentLevel.FastTravelStation_1",
+            TravelStationKind::FastTravel,
+            [500.0, 600.0, 50.0],
+            Rotator::new(0, 32768, 0),
+            vec![
+                StationExitPoint::new(
+                    "TheWorld.PersistentLevel.StationTeleporterExitPoint_10",
+                    [520.0, 600.0, 50.0],
+                    Rotator::new(0, 32768, 0),
+                ),
+                StationExitPoint::new(
+                    "TheWorld.PersistentLevel.ExitTag_NorthGate",
+                    [540.0, 610.0, 50.0],
+                    Rotator::new(0, 8192, 0),
+                ),
+            ],
+        )
+        .unwrap();
+        st_secondary.travel_definition =
+            Some("GD_FastTravelStations.SouthernShelf.SouthernShelfTown".to_string());
+
+        let state = FastTravelStationsState::from_stations(vec![st_main, st_secondary]);
+
+        // 1. Exact station + spawn tag match.
+        let exact = state
+            .resolve_arrival_spawn(Some("SouthernShelfTown"), Some("ExitTag_NorthGate"))
+            .expect("exact station+tag match");
+        assert_eq!(exact.matched_by, ArrivalSpawnMatchKind::ExactStationExit);
+        assert_eq!(exact.location, [540.0, 610.0, 50.0]);
+        assert!((exact.yaw_deg - 45.0).abs() < 1.0e-3);
+
+        // 2. Matched station primary finite exit (skips NaN exit 0 cleanly!).
+        let primary_match = state
+            .resolve_arrival_spawn(Some("Sanctuary"), None)
+            .expect("matched station primary finite exit");
+        assert_eq!(
+            primary_match.matched_by,
+            ArrivalSpawnMatchKind::MatchedStationPrimaryExit
+        );
+        assert_eq!(primary_match.location, [120.0, 200.0, 50.0]);
+        assert!(primary_match.location.iter().all(|c| c.is_finite()));
+
+        // 3. Tag-only match across stations when station ID is unknown.
+        let tag_match = state
+            .resolve_arrival_spawn(Some("UnknownStation"), Some("ExitTag_NorthGate"))
+            .expect("tag fallback match");
+        assert_eq!(tag_match.matched_by, ArrivalSpawnMatchKind::MatchedExitTag);
+        assert_eq!(tag_match.location, [540.0, 610.0, 50.0]);
+
+        // 4. Primary FastTravel fallback when neither station ID nor tag matches.
+        let fallback = state
+            .resolve_arrival_spawn(Some("OtherStation"), None)
+            .expect("primary fallback");
+        assert_eq!(
+            fallback.matched_by,
+            ArrivalSpawnMatchKind::PrimaryFastTravelFallback
+        );
+        assert_eq!(fallback.location, [120.0, 200.0, 50.0]);
+
+        // 5. ResurrectCheckpoint fallback when no FastTravel station exists.
+        let cp = PlacedTravelStation::synthetic(
+            "TheWorld.PersistentLevel.ResurrectTravelStation_0",
+            TravelStationKind::ResurrectCheckpoint,
+            [300.0, 300.0, 25.0],
+            Rotator::default(),
+            vec![StationExitPoint::new(
+                "TheWorld.PersistentLevel.CheckpointExit_0",
+                [310.0, 300.0, 25.0],
+                Rotator::default(),
+            )],
+        )
+        .unwrap();
+        let cp_only = FastTravelStationsState::from_stations(vec![cp]);
+        let cp_match = cp_only
+            .resolve_arrival_spawn(None, None)
+            .expect("checkpoint fallback");
+        assert_eq!(
+            cp_match.matched_by,
+            ArrivalSpawnMatchKind::ResurrectCheckpointFallback
+        );
+        assert_eq!(cp_match.location, [310.0, 300.0, 25.0]);
+    }
+
+    #[test]
+    fn station_activation_deploy_countdown_cancel_warp_arrival_and_nan_guards() {
+        let mut act = FastTravelActivationState::new();
+        assert_eq!(act.phase(), FastTravelStationPhase::Dormant);
+        assert_eq!(act.deploy_progress(), 0.0);
+        assert!(!act.is_input_locked());
+
+        // Deploy station with NaN duration falls back cleanly to DEFAULT_STATION_DEPLOY_SECS.
+        assert!(act.begin_deploy("FastTravelStation_0", f32::NAN));
+        assert_eq!(act.phase(), FastTravelStationPhase::Deploying);
+        act.advance(f32::NAN);
+        act.advance(-1.0);
+        assert_eq!(act.phase(), FastTravelStationPhase::Deploying);
+        act.advance(DEFAULT_STATION_DEPLOY_SECS * 0.5);
+        assert!(act.deploy_progress() > 0.45 && act.deploy_progress() < 0.55);
+        act.advance(DEFAULT_STATION_DEPLOY_SECS);
+        assert_eq!(act.phase(), FastTravelStationPhase::MenuOpen);
+        assert_eq!(act.deploy_progress(), 1.0);
+
+        let req = MapTransitionRequest {
+            target_map_name: "Sanctuary_P".to_string(),
+            target_station_id: "Sanctuary".to_string(),
+            target_display_name: "Sanctuary".to_string(),
+            target_upk_path: PathBuf::from("Sanctuary_P.upk"),
+            is_same_map: false,
+        };
+
+        // Confirm destination -> cancellable Countdown -> cancel returns to MenuOpen!
+        assert!(act.confirm_destination(req.clone(), 0.5, 1.0));
+        assert_eq!(act.phase(), FastTravelStationPhase::Countdown);
+        act.advance(0.2);
+        assert!((act.countdown_remaining_secs() - 0.3).abs() < 1.0e-4);
+        assert!(act.countdown_progress() > 0.35 && act.countdown_progress() < 0.45);
+        assert!(!act.is_input_locked());
+        assert!(act.cancel_countdown());
+        assert_eq!(act.phase(), FastTravelStationPhase::MenuOpen);
+
+        // Confirm again and let countdown overflow cleanly into Warping -> ReadyToLoad.
+        assert!(act.confirm_destination(req.clone(), 0.3, 1.0));
+        act.advance(0.5); // 0.3 finishes countdown, 0.2 advances warp tunnel!
+        assert_eq!(act.phase(), FastTravelStationPhase::Warping);
+        assert!(act.is_input_locked());
+        assert!(!act.cancel_countdown());
+        assert!(!act.close_menu());
+        assert!(act.tunnel_alpha() > 0.15 && act.tunnel_alpha() < 0.25);
+        assert_eq!(act.warp_state().phase_label(), "warp_tunnel_in");
+        assert!((act.warp_state().remaining_secs() - 0.8).abs() < 1.0e-4);
+
+        act.advance(0.8);
+        assert_eq!(act.phase(), FastTravelStationPhase::ReadyToLoad);
+        assert_eq!(act.tunnel_alpha(), 1.0);
+        let ready = act
+            .take_ready_request()
+            .expect("ready transition request must be emitted");
+        assert_eq!(ready, req);
+        assert_eq!(act.phase(), FastTravelStationPhase::Dormant);
+
+        // Arrival flash fades out cleanly to Dormant.
+        act.begin_arrival_flash(0.5);
+        assert_eq!(act.phase(), FastTravelStationPhase::Arriving);
+        assert_eq!(act.arrival_flash_alpha(), 1.0);
+        act.advance(0.25);
+        assert!((act.arrival_flash_alpha() - 0.5).abs() < 1.0e-4);
+        act.advance(0.25);
+        assert_eq!(act.phase(), FastTravelStationPhase::Dormant);
+        assert_eq!(act.arrival_flash_alpha(), 0.0);
     }
 }
