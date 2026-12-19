@@ -173,11 +173,20 @@ pub const DOOR_TAG_GLACIAL_BACK_EXIT: &str = "glacial_back_exit";
 /// Chapter 1 Frostbite Crevasse scripted canyon boulder blockade (`SlateBoulder_02_SimpleCollision`
 /// `Engine.InterpActor` cleared when `BLINDSIDED` opens the crevasse approach; `UNVERIFIED` host stand-in).
 pub const DOOR_TAG_GLACIAL_CREVASSE_BOULDER: &str = "glacial_crevasse_boulder";
+/// Chapter 1 Frostbite Crevasse colliding `HyperionContainerDoor` (`InterpActor_2` on the
+/// approach to Knuckle Dragger's arena, skipping non-colliding `InterpActor_34` debris; unlocks
+/// and opens alongside [`DOOR_TAG_GLACIAL_CREVASSE_BOULDER`] when `FLAG_GLACIAL_GATE_UNLOCKED`
+/// activates; `UNVERIFIED` host stand-in).
+pub const DOOR_TAG_GLACIAL_CREVASSE_CONTAINER: &str = "glacial_crevasse_container";
 /// Alias for [`DOOR_TAG_GLACIAL_BACK_EXIT`] (`InterpActor_18` rear shelter exit door).
 pub const DOOR_TAG_GLACIAL_EXIT_DOOR: &str = DOOR_TAG_GLACIAL_BACK_EXIT;
 /// Chapter 1 Claptrap's Place front entrance door tag (`BanditDoorVar2Door`, stays LOCKED until
 /// Claptrap arrives and scans/opens it; `UNVERIFIED` host stand-in).
 pub const DOOR_TAG_GLACIAL_FRONT_DOOR: &str = "glacial_front_door";
+/// Chapter 1 Claptrap's Place interior side door tag (`NewHavenDoor` / `InterpActor_27`, stays
+/// LOCKED until Claptrap enters his shelter so players cannot open it early, then unlocks and
+/// opens alongside [`DOOR_TAG_GLACIAL_FRONT_DOOR`]; `UNVERIFIED` host stand-in).
+pub const DOOR_TAG_GLACIAL_SIDE_DOOR: &str = "glacial_side_door";
 /// Chapter 2 Liar's Berg powered barrier door tag (`UNVERIFIED` host stand-in).
 pub const DOOR_TAG_LIARS_BERG_BARRIER: &str = "liars_berg_barrier";
 /// Chapter 2 Boom & Bewm arena exit gate door tag (`UNVERIFIED` host stand-in).
@@ -5078,6 +5087,16 @@ pub struct StoryWorldSfxEvent {
     pub max_distance_uu: f32,
 }
 
+impl StoryWorldSfxEvent {
+    /// Returns `true` for 2D cinematic / titlecard stings (`Ak_Play_Cin_*` / `Play_Cin_*`, e.g.
+    /// `Ak_Play_Cin_Claptrap_Eye_Stolen`) that should play non-spatially at full 2D volume rather
+    /// than attenuating by world-space distance from an elevated Matinee camera (`UNVERIFIED`).
+    pub fn is_cinematic_2d(&self) -> bool {
+        let lower = self.event_name.to_ascii_lowercase();
+        lower.starts_with("ak_play_cin_") || lower.starts_with("play_cin_")
+    }
+}
+
 /// Complete per-frame world, HUD, audio, boss-card, and level-travel presentation snapshot emitted
 /// by [`EarlyCampaignController::step`] (`UNVERIFIED` host stand-in).
 #[non_exhaustive]
@@ -7486,6 +7505,7 @@ impl EarlyCampaignController {
                             "FlyntMainGate",
                             "DoggyDoor",
                             "DropshipDoorFront",
+                            "NewHavenDoor",
                         ],
                         true,
                         false,
@@ -7543,6 +7563,10 @@ impl EarlyCampaignController {
                     .or(self.cooked_ch1_anchors.claptrap_hub)
                     .or(sw_pos)
                     .unwrap_or(self.spawn_origin_uu);
+                let front_already_open = self.claptrap_opened_front_door
+                    || self.save.has_story_flag(FLAG_EYE_RIP_COMPLETED)
+                    || self.save.has_story_flag(FLAG_GOT_FIRST_GUN)
+                    || self.save.has_story_flag(FLAG_GLACIAL_GATE_UNLOCKED);
                 if doors.door_by_tag(DOOR_TAG_GLACIAL_FRONT_DOOR).is_none() {
                     const SHELTER_BANDIT_DOOR_RADIUS_SQ: f64 = 6_000.0 * 6_000.0;
                     let mut best_front: Option<(usize, f64)> = None;
@@ -7567,10 +7591,6 @@ impl EarlyCampaignController {
                         }
                     }
                     if let Some((idx, _)) = best_front {
-                        let front_already_open = self.claptrap_opened_front_door
-                            || self.save.has_story_flag(FLAG_EYE_RIP_COMPLETED)
-                            || self.save.has_story_flag(FLAG_GOT_FIRST_GUN)
-                            || self.save.has_story_flag(FLAG_GLACIAL_GATE_UNLOCKED);
                         let door = &mut doors.doors_mut()[idx];
                         door.story_tag = Some(DOOR_TAG_GLACIAL_FRONT_DOOR.to_string());
                         door.lock_state = if front_already_open {
@@ -7581,6 +7601,33 @@ impl EarlyCampaignController {
                             }
                         };
                     }
+                }
+                // 3a. Claptrap's Place interior side door (`NewHavenDoor` / `InterpActor_27`):
+                //     bind as `LockedByStory` until Claptrap enters Claptrap's Place (unlocking
+                //     and opening alongside `DOOR_TAG_GLACIAL_FRONT_DOOR` so it never blocks
+                //     Claptrap's igloo entry while preventing players from opening it early;
+                //     `UNVERIFIED`).
+                let side_door_lock = if front_already_open {
+                    DoorLockState::Unlocked
+                } else {
+                    DoorLockState::LockedByStory {
+                        reason: "Follow Claptrap".to_string(),
+                    }
+                };
+                let side_door_bound = bind_matching_story_door(
+                    doors,
+                    shelter_ref,
+                    6_000.0,
+                    DOOR_TAG_GLACIAL_SIDE_DOOR,
+                    side_door_lock,
+                    &["NewHavenDoor"],
+                    &["HyperionContainerDoor", "InterpActor_34"],
+                    false,
+                    true,
+                );
+                if side_door_bound && front_already_open {
+                    doors.unlock_by_tag(DOOR_TAG_GLACIAL_SIDE_DOOR);
+                    let _ = doors.set_open_by_tag(DOOR_TAG_GLACIAL_SIDE_DOOR, true);
                 }
                 if let Some(back_anchor) = sw_pos.or(self.cooked_ch1_anchors.knuckle_dragger) {
                     let _ = bind_matching_story_door(
@@ -7618,6 +7665,32 @@ impl EarlyCampaignController {
                 if boulder_bound && self.save.has_story_flag(FLAG_GLACIAL_GATE_UNLOCKED) {
                     doors.unlock_by_tag(DOOR_TAG_GLACIAL_CREVASSE_BOULDER);
                     let _ = doors.set_open_by_tag(DOOR_TAG_GLACIAL_CREVASSE_BOULDER, true);
+                }
+                // 3c. Frostbite Crevasse colliding `HyperionContainerDoor` (`InterpActor_2` on the
+                //     approach to Knuckle Dragger's arena): keep locked before Frostbite Crevasse
+                //     and automatically unlock & open alongside `DOOR_TAG_GLACIAL_CREVASSE_BOULDER`
+                //     when `FLAG_GLACIAL_GATE_UNLOCKED` activates, skipping `InterpActor_34` debris
+                //     (`UNVERIFIED`).
+                if let Some(kd_anchor) = self
+                    .cooked_ch1_anchors
+                    .knuckle_dragger
+                    .or_else(|| self.actor_position("knuckle_dragger"))
+                {
+                    let container_bound = bind_matching_story_door(
+                        doors,
+                        kd_anchor,
+                        6_000.0,
+                        DOOR_TAG_GLACIAL_CREVASSE_CONTAINER,
+                        exit_door_lock(),
+                        &["HyperionContainerDoor"],
+                        &["InterpActor_34"],
+                        false,
+                        true,
+                    );
+                    if container_bound && gate_unlocked {
+                        doors.unlock_by_tag(DOOR_TAG_GLACIAL_CREVASSE_CONTAINER);
+                        let _ = doors.set_open_by_tag(DOOR_TAG_GLACIAL_CREVASSE_CONTAINER, true);
+                    }
                 }
 
                 // 4. Barge exit gate (`"windshear_exit_gate"`): bind ALL real `DropshipDoorFront`
@@ -7934,7 +8007,9 @@ impl EarlyCampaignController {
                 "[UNVERIFIED] Angel opens an ECHO link to guide the Vault Hunter across Pandora.",
                 // Realistic ~9.5 s fallback duration for Angel's opening ECHO speech (`UNVERIFIED`;
                 // live audio overrides with exact decoded Wwise PCM duration in `PlayDrawer`).
-                DialogDelivery { is_echo: true, priority: 90, duration_sec: 9.5 },
+                // Priority `95` outranks Claptrap's `92`/`93` cues so gameplay barks never preempt
+                // Angel's opening ECHO transmission (`UNVERIFIED`).
+                DialogDelivery { is_echo: true, priority: 95, duration_sec: 9.5 },
                 Some(VO_EP1_ANGEL_ECHO),
             );
         }
@@ -8502,12 +8577,16 @@ impl EarlyCampaignController {
                 self.claptrap_opened_front_door = true;
                 doors.unlock_by_tag(DOOR_TAG_GLACIAL_FRONT_DOOR);
                 let _ = doors.set_open_by_tag(DOOR_TAG_GLACIAL_FRONT_DOOR, true);
+                doors.unlock_by_tag(DOOR_TAG_GLACIAL_SIDE_DOOR);
+                let _ = doors.set_open_by_tag(DOOR_TAG_GLACIAL_SIDE_DOOR, true);
             }
             if next_t >= FRONT_DOOR_SCAN_DURATION_SEC {
                 self.front_door_anim_elapsed_sec = None;
                 self.claptrap_opened_front_door = true;
                 doors.unlock_by_tag(DOOR_TAG_GLACIAL_FRONT_DOOR);
                 let _ = doors.set_open_by_tag(DOOR_TAG_GLACIAL_FRONT_DOOR, true);
+                doors.unlock_by_tag(DOOR_TAG_GLACIAL_SIDE_DOOR);
+                let _ = doors.set_open_by_tag(DOOR_TAG_GLACIAL_SIDE_DOOR, true);
                 self.advance_glacial_escort_from(GlacialEscortStage::FrontDoor, doors);
             } else {
                 self.front_door_anim_elapsed_sec = Some(next_t);
@@ -9034,6 +9113,8 @@ impl EarlyCampaignController {
                             self.save.mark_story_flag(FLAG_GLACIAL_GATE_UNLOCKED);
                             self.activate_encounter_actors("knuckle_dragger_wave");
                         }
+                        self.unlock_and_open_blind_exit_door(doors, DOOR_TAG_GLACIAL_CREVASSE_BOULDER);
+                        self.unlock_and_open_blind_exit_door(doors, DOOR_TAG_GLACIAL_CREVASSE_CONTAINER);
                         self.blind_exit_stage = BlindExitStage::Done;
                     }
                 }
@@ -9043,12 +9124,14 @@ impl EarlyCampaignController {
                 if near_back {
                     self.unlock_and_open_blind_exit_door(doors, DOOR_TAG_GLACIAL_BACK_EXIT);
                     self.unlock_and_open_blind_exit_door(doors, DOOR_TAG_GLACIAL_CREVASSE_BOULDER);
+                    self.unlock_and_open_blind_exit_door(doors, DOOR_TAG_GLACIAL_CREVASSE_CONTAINER);
                     self.blind_exit_stage = BlindExitStage::WaitingBackExitOpen;
                 }
             }
             BlindExitStage::WaitingBackExitOpen => {
                 self.unlock_and_open_blind_exit_door(doors, DOOR_TAG_GLACIAL_BACK_EXIT);
                 self.unlock_and_open_blind_exit_door(doors, DOOR_TAG_GLACIAL_CREVASSE_BOULDER);
+                self.unlock_and_open_blind_exit_door(doors, DOOR_TAG_GLACIAL_CREVASSE_CONTAINER);
                 if door_clear(doors, DOOR_TAG_GLACIAL_BACK_EXIT) {
                     if !self.save.has_story_flag(FLAG_GLACIAL_GATE_UNLOCKED) {
                         self.save.mark_story_flag(FLAG_GLACIAL_GATE_UNLOCKED);
@@ -9178,15 +9261,19 @@ impl EarlyCampaignController {
                 {
                     doors.unlock_by_tag(DOOR_TAG_GLACIAL_FRONT_DOOR);
                     let _ = doors.set_open_by_tag(DOOR_TAG_GLACIAL_FRONT_DOOR, true);
+                    doors.unlock_by_tag(DOOR_TAG_GLACIAL_SIDE_DOOR);
+                    let _ = doors.set_open_by_tag(DOOR_TAG_GLACIAL_SIDE_DOOR, true);
                     self.claptrap_opened_front_door = true;
                 }
-                // Re-apply already-unlocked shelter/doggy/courtyard/back-exit gates on reload.
+                // Re-apply already-unlocked shelter/doggy/courtyard/back-exit/crevasse gates on reload.
                 if self.save.has_story_flag(FLAG_GLACIAL_GATE_UNLOCKED) {
                     for tag in [
                         DOOR_TAG_GLACIAL_GATE,
                         DOOR_TAG_GLACIAL_DOGGY_DOOR,
                         DOOR_TAG_GLACIAL_COURTYARD_GATE,
                         DOOR_TAG_GLACIAL_BACK_EXIT,
+                        DOOR_TAG_GLACIAL_CREVASSE_BOULDER,
+                        DOOR_TAG_GLACIAL_CREVASSE_CONTAINER,
                     ] {
                         doors.unlock_by_tag(tag);
                         let _ = doors.set_open_by_tag(tag, true);
@@ -9478,6 +9565,16 @@ impl EarlyCampaignController {
                 .chain(self.pending_echo_queue.iter())
                 .map(|b| b.delay_sec + b.remaining_sec)
                 .sum();
+            // Keep Angel's opening ECHO transmission cleanly behind BOTH `VO_EP1_FOLLOW_GO` AND
+            // any remaining `p1.init` `"health"` bootup timer (at least `hud_bootup.max(4.0)` s)
+            // so the ECHO banner never collides with HUD bootup completion (`UNVERIFIED`).
+            let min_wait_sec = if explicit_vo_event == Some(VO_EP1_ANGEL_ECHO) {
+                prior_dialog_tail_sec
+                    .max(self.hud_bootup_remaining_sec)
+                    .max(4.0)
+            } else {
+                prior_dialog_tail_sec.max(self.hud_bootup_remaining_sec)
+            };
             let banner = ActiveEchoBanner {
                 state: EchoCallerHudState {
                     caller_name: speaker.to_string(),
@@ -9485,7 +9582,7 @@ impl EarlyCampaignController {
                     static_interference: false,
                     active: true,
                 },
-                delay_sec: (prior_dialog_tail_sec - queued_echo_sec).max(0.0),
+                delay_sec: (min_wait_sec - queued_echo_sec).max(0.0),
                 remaining_sec: safe_dur,
             };
             if self.active_echo.is_none() {
@@ -10124,6 +10221,7 @@ impl EarlyCampaignController {
                 if !moving
                     && !waiting_at_closed_door
                     && !claptrap_front_door_scanning
+                    && !claptrap_is_blind
                     && !(claptrap_in_opening && self.claptrap_intro_stage_yaw_rad.is_some())
                     && player_pos_valid
                     && dist_sq_f64(actor.feet_pos_uu, player_pos_uu).is_some_and(|d2| d2 <= npc_look_sq)
@@ -10354,6 +10452,8 @@ impl EarlyCampaignController {
                     self.save.mark_story_flag(FLAG_GOT_FIRST_GUN);
                     self.save.mark_story_flag(FLAG_FIRST_GUN_LOOTED);
                     self.pistol_cabinet_unlocked = true;
+                    doors.unlock_by_tag(DOOR_TAG_GLACIAL_SIDE_DOOR);
+                    let _ = doors.set_open_by_tag(DOOR_TAG_GLACIAL_SIDE_DOOR, true);
                     self.save
                         .advance_mission_objective(MISSION_MY_FIRST_GUN, "follow_claptrap", 1, 1);
                     self.save
@@ -10651,6 +10751,10 @@ impl EarlyCampaignController {
                         self.complete_single_objective(MISSION_MY_FIRST_GUN, "flip_power_switch");
                         doors.unlock_by_tag(DOOR_TAG_GLACIAL_GATE);
                         let _ = doors.set_open_by_tag(DOOR_TAG_GLACIAL_GATE, true);
+                        doors.unlock_by_tag(DOOR_TAG_GLACIAL_CREVASSE_BOULDER);
+                        let _ = doors.set_open_by_tag(DOOR_TAG_GLACIAL_CREVASSE_BOULDER, true);
+                        doors.unlock_by_tag(DOOR_TAG_GLACIAL_CREVASSE_CONTAINER);
+                        let _ = doors.set_open_by_tag(DOOR_TAG_GLACIAL_CREVASSE_CONTAINER, true);
                         if !unlocked_door_tags
                             .iter()
                             .any(|t| t.eq_ignore_ascii_case(DOOR_TAG_GLACIAL_GATE))
@@ -19868,6 +19972,307 @@ mod tests {
         assert!(
             f_angel_end.echo_caller.is_none(),
             "Angel ECHO must expire cleanly after its 9.5 s duration finishes"
+        );
+    }
+
+    #[test]
+    fn story_world_sfx_event_is_cinematic_2d_matches_cin_prefixes_only() {
+        let make = |event_name: &'static str| StoryWorldSfxEvent {
+            event_name,
+            position_uu: [0.0, 0.0, 1_762.0],
+            gain: 0.9,
+            max_distance_uu: 1_500.0,
+        };
+        for cin in [
+            CLAPTRAP_EYE_STOLEN_SFX,
+            KNUCKLE_DRAGGER_TITLECARD_SFX,
+            KNUCKLE_DRAGGER_FLAVORTEXT_SFX,
+            WWISE_CIN_TITLECARD_HAMMERLOCK,
+            WWISE_CIN_TITLECARD_FLYNT,
+            "Play_Cin_Synthetic_Sting",
+            "ak_play_cin_lowercase_check",
+        ] {
+            assert!(
+                make(cin).is_cinematic_2d(),
+                "cinematic event {cin:?} must be classified as 2D non-spatial"
+            );
+        }
+        for spatial in [
+            CLAPTRAP_RUMMAGE_SFX_PRIMARY,
+            METAL_GATE_OPEN_SFX,
+            AK_OBJ_ID_BEAM_START,
+            POWER_SWITCH_CONFIRM_SFX,
+            BULLYMONG_VOX_ROAR_SFX,
+        ] {
+            assert!(
+                !make(spatial).is_cinematic_2d(),
+                "spatial event {spatial:?} must remain 3D-spatialized"
+            );
+        }
+    }
+
+    #[test]
+    fn blinded_claptrap_does_not_swivel_toward_player_until_eye_returned() {
+        let origin = [0.0f32, 0.0, 0.0];
+        let mut doors = DoorsState::empty();
+        let mut ctrl = EarlyCampaignController::for_map(
+            "Glacial_P",
+            origin,
+            CampaignSaveState::new_game_opening(),
+            LevelTravelPortalSet::empty(),
+        );
+        ctrl.skip_opening_cinematic();
+        ctrl.glacial_escort_stage = GlacialEscortStage::Completed;
+        ctrl.glacial_escort_leg_routed = true;
+        ctrl.save.mark_story_flag(FLAG_EYE_RIP_COMPLETED);
+        let ct_pos = [400.0f32, 0.0, 0.0];
+        if let Some(ct) = ctrl.actors.iter_mut().find(|a| a.id == "claptrap") {
+            ct.feet_pos_uu = ct_pos;
+            ct.move_waypoints_uu.clear();
+            ct.yaw_rad = 0.0;
+        }
+        ctrl.claptrap_blinded = true;
+
+        // Place the player right next to blinded Claptrap at +90 deg (+Y): he must NOT swivel.
+        let player_side = [ct_pos[0], ct_pos[1] + 180.0, ct_pos[2]];
+        let f_blind = ctrl.step(0.1, player_side, 0.0, &mut doors);
+        let ct_blind = f_blind
+            .actors
+            .iter()
+            .find(|a| a.id == "claptrap")
+            .expect("claptrap pose present");
+        assert_eq!(ct_blind.anim_role, StoryAnimRole::BlindIdle);
+        assert!(
+            ct_blind.yaw_rad.abs() < 1e-4,
+            "blinded Claptrap must not swivel to stare at player; got yaw={:?}",
+            ct_blind.yaw_rad
+        );
+
+        // Once his eye is returned, Claptrap resumes tracking the player normally.
+        ctrl.save.mark_story_flag(FLAG_CLAPTRAP_EYE_RETURNED);
+        let f_restored = ctrl.step(0.1, player_side, 0.0, &mut doors);
+        let ct_restored = f_restored
+            .actors
+            .iter()
+            .find(|a| a.id == "claptrap")
+            .expect("claptrap pose present");
+        let expected_yaw = yaw_toward_f32(ct_pos, player_side, 0.0);
+        assert!(
+            (ct_restored.yaw_rad - expected_yaw).abs() < 1e-3,
+            "restored Claptrap should look toward player; got {:?}, expected {:?}",
+            ct_restored.yaw_rad,
+            expected_yaw
+        );
+    }
+
+    #[test]
+    fn angel_echo_has_priority_95_and_waits_for_hud_bootup_remaining_sec() {
+        let origin = [0.0f32, 0.0, 0.0];
+        let mut doors = DoorsState::empty();
+        let mut ctrl = EarlyCampaignController::for_map(
+            "Glacial_P",
+            origin,
+            CampaignSaveState::new_game_opening(),
+            LevelTravelPortalSet::empty(),
+        );
+        // Drain opening intro dialog tail, then trigger ECHO handover (`16.0 s` Health bootup)
+        // immediately before `begin_glacial_escort` so `hud_bootup_remaining_sec` (`16.0 s`)
+        // strictly exceeds `VO_EP1_FOLLOW_GO` (`4.0 s`).
+        let _ = ctrl.step(0.05, origin, 0.0, &mut doors);
+        ctrl.dialog_queue_tail_sec = 0.0;
+        ctrl.opening_phase = OpeningCinematicPhase::Complete;
+        ctrl.wake_elapsed_sec = None;
+        ctrl.trigger_glacial_echo_handover(origin, true);
+        ctrl.begin_glacial_escort(Some(&doors), true);
+
+        let f_queued = ctrl.step(0.05, origin, 0.0, &mut doors);
+        let angel_req = f_queued
+            .dialog_requests
+            .iter()
+            .find(|d| d.event_name.as_deref() == Some(VO_EP1_ANGEL_ECHO))
+            .expect("VO_EP1_ANGEL_ECHO request must be emitted");
+        assert_eq!(
+            angel_req.priority, 95,
+            "VO_EP1_ANGEL_ECHO must have priority 95 so Claptrap barks never preempt Angel"
+        );
+        assert!(
+            f_queued.echo_caller.is_none(),
+            "Angel ECHO must wait behind Health HUD bootup"
+        );
+
+        // Past VO_EP1_FOLLOW_GO (`+5.0 s`) and near end of Health bootup (`+15.0 s`), Angel's
+        // ECHO banner must STILL wait so it never collides with `p1.init` `"health"`.
+        let f_after_follow = ctrl.step(5.0, origin, 0.0, &mut doors);
+        assert!(
+            f_after_follow.hud_bootup.is_some_and(|b| b.active),
+            "Health HUD bootup should still be running at +5.05 s"
+        );
+        assert!(
+            f_after_follow.echo_caller.is_none(),
+            "Angel ECHO must stay hidden while Health bootup is still running"
+        );
+        let f_near_boot_end = ctrl.step(10.0, origin, 0.0, &mut doors);
+        assert!(
+            f_near_boot_end.hud_bootup.is_some_and(|b| b.active),
+            "Health HUD bootup should still be running at +15.05 s"
+        );
+        assert!(
+            f_near_boot_end.echo_caller.is_none(),
+            "Angel ECHO must not collide with the final second of Health bootup"
+        );
+
+        // Once the full `16.0 s` Health bootup completes (`+16.55 s`), Angel's ECHO banner appears.
+        let f_after_boot = ctrl.step(1.5, origin, 0.0, &mut doors);
+        assert!(
+            f_after_boot.hud_bootup.is_none(),
+            "Health HUD bootup must be complete at +16.55 s"
+        );
+        assert_eq!(
+            f_after_boot.echo_caller.as_ref().map(|e| e.caller_name.as_str()),
+            Some("Angel"),
+            "Angel ECHO must activate cleanly right after Health bootup completes"
+        );
+    }
+
+    #[test]
+    fn glacial_side_door_and_crevasse_container_bind_and_open_skipping_interp_actor_34() {
+        let make_door = |export: i32,
+                         path: &str,
+                         mesh: &str,
+                         center: [f32; 3],
+                         has_col: bool|
+         -> Door {
+            let mut d = make_synthetic_locked_door(mesh, DoorLockState::Unlocked);
+            d.key = ExportKey { level: 0, export };
+            d.path = path.to_string();
+            d.mesh = mesh.to_string();
+            d.display_name = mesh.to_string();
+            d.story_tag = None;
+            d.collision_source = has_col.then_some(export as u32);
+            d.rest_world_min = [center[0] - 20.0, center[1] - 60.0, center[2]];
+            d.rest_world_max = [center[0] + 20.0, center[1] + 60.0, center[2] + 180.0];
+            d.world_min = d.rest_world_min;
+            d.world_max = d.rest_world_max;
+            d
+        };
+
+        let origin = [0.0f32, 0.0, 0.0];
+        let cab_pos = [700.0f32, 0.0, 0.0];
+        let sw_pos = [1_200.0f32, 300.0, 0.0];
+        let kd_pos = [2_600.0f32, 0.0, 0.0];
+
+        let anchors = CookedChapter1Anchors {
+            claptrap_hub: Some([620.0, 0.0, 0.0]),
+            pistol_cabinet: Some(cab_pos),
+            power_switch: Some(sw_pos),
+            knuckle_dragger: Some(kd_pos),
+            ..CookedChapter1Anchors::default()
+        };
+
+        let mut doors = DoorsState::from_doors(vec![
+            make_door(1, "Glacial_P.BanditDoor_Front", "BanditDoorVar2Door", [450.0, 0.0, 0.0], true),
+            make_door(2, "Glacial_P.InterpActor_27", "NewHavenDoor", [680.0, 120.0, 0.0], true),
+            make_door(3, "Glacial_P.BugDoor_Inner", "BugBuildingsDoor", [1_240.0, 320.0, 0.0], true),
+            make_door(4, "Glacial_P.FlyntGate_Courtyard", "FlyntMainGate", [1_450.0, 0.0, 0.0], true),
+            make_door(5, "Glacial_P.BanditDoor_Back", "BanditDoorVar2Door", [1_700.0, 0.0, 0.0], true),
+            make_door(6, "Glacial_P.SlateBoulder_02", "SlateBoulder", [2_100.0, 0.0, 0.0], true),
+            make_door(7, "Glacial_P.InterpActor_2", "HyperionContainerDoor", [2_350.0, 0.0, 0.0], true),
+            make_door(8, "Glacial_P.InterpActor_34", "HyperionContainerDoor", [2_500.0, 80.0, 0.0], false),
+        ]);
+
+        let mut ctrl = EarlyCampaignController::for_map(
+            "Glacial_P",
+            origin,
+            CampaignSaveState::new_game_opening(),
+            LevelTravelPortalSet::empty(),
+        )
+        .with_cooked_chapter1_anchors(anchors);
+
+        let _ = ctrl.step(0.05, origin, 0.0, &mut doors);
+
+        // Initial binding check: InterpActor_27 -> glacial_side_door (locked),
+        // InterpActor_2 -> glacial_crevasse_container (locked), InterpActor_34 -> unbound!
+        let side = doors
+            .door_by_tag(DOOR_TAG_GLACIAL_SIDE_DOOR)
+            .expect("InterpActor_27 NewHavenDoor must bind as glacial_side_door");
+        assert_eq!(side.path, "Glacial_P.InterpActor_27");
+        assert!(side.is_locked(), "glacial_side_door must start locked");
+
+        let container = doors
+            .door_by_tag(DOOR_TAG_GLACIAL_CREVASSE_CONTAINER)
+            .expect("InterpActor_2 HyperionContainerDoor must bind as glacial_crevasse_container");
+        assert_eq!(container.path, "Glacial_P.InterpActor_2");
+        assert!(
+            container.is_locked(),
+            "glacial_crevasse_container must stay locked before Frostbite Crevasse"
+        );
+
+        let debris = doors
+            .doors()
+            .iter()
+            .find(|d| d.path == "Glacial_P.InterpActor_34")
+            .unwrap();
+        assert!(
+            debris.story_tag.is_none(),
+            "InterpActor_34 debris must remain unbound (story_tag.is_none())"
+        );
+
+        // Claptrap scans & opens Front Door -> glacial_side_door unlocks & opens alongside it,
+        // while glacial_crevasse_container stays locked.
+        let ct0 = ctrl.actor_position("claptrap").unwrap();
+        let _ = ctrl.step(0.05, ct0, 0.0, &mut doors);
+        for _ in 0..90 {
+            let ct_now = ctrl.actor_position("claptrap").unwrap();
+            let _ = ctrl.step(0.1, ct_now, 0.0, &mut doors);
+            step_doors_dt(&mut doors, 0.1, ct_now);
+        }
+        let side_after_front = doors.door_by_tag(DOOR_TAG_GLACIAL_SIDE_DOOR).unwrap();
+        assert!(
+            !side_after_front.is_locked() && side_after_front.phase.is_open_or_opening(),
+            "glacial_side_door must unlock & open with glacial_front_door"
+        );
+        assert!(
+            doors
+                .door_by_tag(DOOR_TAG_GLACIAL_CREVASSE_CONTAINER)
+                .unwrap()
+                .is_locked(),
+            "glacial_crevasse_container must remain locked before FLAG_GLACIAL_GATE_UNLOCKED"
+        );
+
+        // Finish Eye-Rip + loot pistol cabinet + Blind Claptrap opens Back Exit -> both
+        // glacial_crevasse_boulder and glacial_crevasse_container unlock & open automatically!
+        for _ in 0..160 {
+            let ct_now = ctrl.actor_position("claptrap").unwrap();
+            let _ = ctrl.step(0.1, ct_now, 0.0, &mut doors);
+            step_doors_dt(&mut doors, 0.1, ct_now);
+        }
+        let _ = ctrl
+            .interact([cab_pos[0] - 40.0, cab_pos[1], cab_pos[2]], [1.0, 0.0, 0.0], &mut doors)
+            .expect("loot cabinet after eye-rip");
+        for _ in 0..140 {
+            let ct_now = ctrl.actor_position("claptrap").unwrap();
+            let _ = ctrl.step(0.1, ct_now, 0.0, &mut doors);
+            step_doors_dt(&mut doors, 0.1, ct_now);
+        }
+        for tag in [
+            DOOR_TAG_GLACIAL_CREVASSE_BOULDER,
+            DOOR_TAG_GLACIAL_CREVASSE_CONTAINER,
+        ] {
+            let d = doors.door_by_tag(tag).unwrap();
+            assert!(!d.is_locked(), "{tag} must unlock when FLAG_GLACIAL_GATE_UNLOCKED activates");
+            assert!(
+                d.phase.is_open_or_opening(),
+                "{tag} must open automatically when FLAG_GLACIAL_GATE_UNLOCKED activates"
+            );
+        }
+        let debris_after = doors
+            .doors()
+            .iter()
+            .find(|d| d.path == "Glacial_P.InterpActor_34")
+            .unwrap();
+        assert!(
+            debris_after.story_tag.is_none(),
+            "InterpActor_34 debris must stay unbound throughout Frostbite Crevasse progression"
         );
     }
 }

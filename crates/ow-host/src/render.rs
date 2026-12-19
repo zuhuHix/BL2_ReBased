@@ -1233,22 +1233,26 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 rgb = mix(rgb, vec3<f32>(1.0, 1.0, 1.0), fog_res.factor);
             } else {
                 // `globals.fog_color` carries an un-exposed HDR blue boost (`~2.65 B`) calibrated for
-                // distant twilight sky/mountain mist (`fog_res.factor >= 0.52`). Temper that excess
-                // blue at short/mid optical depth (mirroring `anim/gpu.rs`), and attenuate near fog
-                // on `sun_occluded` (`IrrelevantLights`) indoor surfaces so short-range indoor
-                // firelit walls never turn magenta and mid-range ice preserves frost contrast, while
-                // distant horizons (`fog_res.factor >= 0.52`) and static daylight maps (`twilight == 0`)
-                // remain 100% invariant (UNVERIFIED live calibration).
+                // luminous arctic horizon/snowfield mist. Narrow short-range tempering strictly to
+                // foreground/indoor optical depth (`fog_res.factor < 0.22`) so mid-range `600..3000 uu`
+                // snowfields show visible arctic blizzard mist, while tempering only synthetic HDR blue
+                // overshoot (keeping luminous pale arctic cyan-blue `~[0.10, 0.30, 0.95]` instead of
+                // crushing RGB by exposure to dark slate) and attenuating near fog on `sun_occluded`
+                // indoor surfaces. Non-HDR daylight maps (`twilight == 0 && hdr_blue_fog == 0`) remain
+                // 100% bit-invariant (`UNVERIFIED` host calibration).
                 let twilight = clamp(globals.lightmap_tint.w, 0.0, 1.0);
                 // Keep near-range tempering & indoor/tunnel attenuation active whenever a Kismet-locked
                 // HDR-blue height-fog layer (`fog_res.color.b >> max(r, g)`) is present, even after
                 // Day/Night advances out of twilight into warm sunrise/daytime (`UNVERIFIED` host guard).
                 let hdr_blue_fog = smoothstep(0.60, 1.40, fog_res.color.b - max(fog_res.color.r, fog_res.color.g));
                 let fog_guard = max(twilight, hdr_blue_fog);
-                let near_weight = fog_guard * (1.0 - smoothstep(0.14, 0.52, fog_res.factor));
-                let exposed_fog = fog_res.color * clamp(globals.params.x, 0.22, 1.0);
-                let blue_excess = max(exposed_fog.b - max(exposed_fog.r, exposed_fog.g), 0.0);
-                let near_fog_rgb = exposed_fog + blue_excess * vec3<f32>(0.02, 0.04, -0.62);
+                let near_weight = fog_guard * (1.0 - smoothstep(0.04, 0.22, fog_res.factor));
+                let blue_excess = max(fog_res.color.b - max(fog_res.color.r, fog_res.color.g) * 1.15 - 0.55, 0.0);
+                let near_fog_rgb = vec3<f32>(
+                    fog_res.color.r * 0.80,
+                    fog_res.color.g * 0.80,
+                    (fog_res.color.b - blue_excess) * 0.95,
+                );
                 let fog_rgb = mix(fog_res.color, near_fog_rgb, near_weight);
                 let is_sun_occluded = in.l3.w > 2.5;
                 let fog_factor = fog_res.factor * select(1.0, mix(1.0, 0.08, near_weight), is_sun_occluded);
@@ -1519,24 +1523,18 @@ fn eval_near_hdr_blue_fog_guard(
     twilight: f32,
     fog_color: [f32; 3],
     raw_fog_factor: f32,
-    exposure: f32,
+    _exposure: f32,
     is_sun_occluded: bool,
 ) -> ([f32; 3], f32, f32, f32) {
     let tw = twilight.clamp(0.0, 1.0);
     let hdr_blue_fog = smoothstep_f32(0.60, 1.40, fog_color[2] - fog_color[0].max(fog_color[1]));
     let fog_guard = tw.max(hdr_blue_fog);
-    let near_weight = fog_guard * (1.0 - smoothstep_f32(0.14, 0.52, raw_fog_factor));
-    let exp_clamp = exposure.clamp(0.22, 1.0);
-    let exposed_fog = [
-        fog_color[0] * exp_clamp,
-        fog_color[1] * exp_clamp,
-        fog_color[2] * exp_clamp,
-    ];
-    let blue_excess = (exposed_fog[2] - exposed_fog[0].max(exposed_fog[1])).max(0.0);
+    let near_weight = fog_guard * (1.0 - smoothstep_f32(0.04, 0.22, raw_fog_factor));
+    let blue_excess = (fog_color[2] - fog_color[0].max(fog_color[1]) * 1.15 - 0.55).max(0.0);
     let near_fog_rgb = [
-        exposed_fog[0] + blue_excess * 0.02,
-        exposed_fog[1] + blue_excess * 0.04,
-        exposed_fog[2] - blue_excess * 0.62,
+        fog_color[0] * 0.80,
+        fog_color[1] * 0.80,
+        (fog_color[2] - blue_excess) * 0.95,
     ];
     let fog_rgb = [0, 1, 2].map(|k| fog_color[k] + (near_fog_rgb[k] - fog_color[k]) * near_weight);
     let atten = if is_sun_occluded { 1.0 + (0.08 - 1.0) * near_weight } else { 1.0 };
@@ -2194,7 +2192,9 @@ fn calibrate_height_fog_layer_values(hf: HeightFogValues, is_secondary: bool) ->
         } else {
             0.0
         };
-        let density = (raw_density * 0.65).clamp(5.0e-5, 3.2e-4);
+        // Preserve optical depth close to cooked `raw_density` so arctic blizzard fog visibly
+        // builds over `500..2,200 uu` (`UNVERIFIED` host calibration).
+        let density = (raw_density * 0.95).clamp(5.0e-5, 3.2e-4);
         let max_opacity =
             (0.72 + smoothstep_f32(5.0e-5, 3.0e-4, raw_density) * 0.20).clamp(0.72, 0.92);
         // Preserve luminous HDR in-scattering radiance and true periwinkle chromaticity (no excess
@@ -7100,13 +7100,14 @@ mod perf_gpu_tests {
         assert!(l2.is_slab);
         assert_eq!(l2.start, 4_000.0);
 
-        // Foreground readable (< 0.15 at 800 uu), midground rich veil, distant horizon melts into fog.
+        // Foreground builds visible arctic blizzard mist (~0.20 at 800 uu), midground rich veil,
+        // and distant horizon melts into fog (`UNVERIFIED` host calibration).
         let f_near = lighting.fog.eval_height_fog_factor(1_800.0, 1_800.0, 800.0);
         let f_mid = lighting.fog.eval_height_fog_factor(1_800.0, 1_800.0, 3_500.0);
         let f_far = lighting.fog.eval_height_fog_factor(1_800.0, 1_800.0, 14_000.0);
-        assert!(f_near > 0.05 && f_near < 0.18, "near={f_near}");
-        assert!(f_mid > f_near && f_mid < 0.55, "mid={f_mid}");
-        assert!(f_far > 0.80, "far={f_far}");
+        assert!(f_near > 0.14 && f_near < 0.26, "near={f_near:?}");
+        assert!(f_mid > f_near && f_mid > 0.50 && f_mid < 0.72, "mid={f_mid:?}");
+        assert!(f_far > 0.80, "far={f_far:?}");
 
         let sky_horiz = lighting.fog.eval_sky_horizon_fog_factor(1_800.0, 0.0);
         let sky_zenith = lighting.fog.eval_sky_horizon_fog_factor(1_800.0, 0.85);
@@ -10001,24 +10002,33 @@ mod perf_gpu_tests {
     #[test]
     fn hdr_blue_fog_guard_persists_at_zero_twilight_and_leaves_sanctuary_invariant() {
         // 1. Warm sunrise (`twilight == 0.0`) with Kismet-locked HDR-blue height fog (`B = 2.648`):
-        //    `hdr_blue_fog` must stay `1.0`, keeping both near-range blue tempering AND
-        //    `sun_occluded` `0.08x` tunnel attenuation active so archway meshes never wash flat blue.
+        //    `hdr_blue_fog` must stay `1.0`, keeping short-range (`factor <= 0.04`) blue overshoot
+        //    tempered to luminous pale arctic cyan-blue (`~[0.10, 0.31, 0.95]`, NOT dark slate) and
+        //    `sun_occluded` `0.08x` tunnel attenuation active, while mid-range (`factor >= 0.22`,
+        //    `600..3000 uu` snowfields) restores full luminous arctic blizzard mist!
         let hdr_fog = [0.128f32, 0.390, 2.648];
         let (occ_rgb, occ_factor, hdr_w, guard_w) =
-            eval_near_hdr_blue_fog_guard(0.0, hdr_fog, 0.093, 0.35, true);
+            eval_near_hdr_blue_fog_guard(0.0, hdr_fog, 0.04, 0.35, true);
         assert!(
             (hdr_w - 1.0).abs() < 1e-5 && (guard_w - 1.0).abs() < 1e-5,
             "HDR-blue fog must engage fog_guard even at twilight==0: hdr={hdr_w:?} guard={guard_w:?}"
         );
         assert!(
-            occ_rgb[2] < 0.65,
-            "near-range HDR blue fog must be tempered far below 2.648, got {occ_rgb:?}"
+            (0.09..=0.14).contains(&occ_rgb[0])
+                && (0.28..=0.40).contains(&occ_rgb[1])
+                && (0.85..=1.05).contains(&occ_rgb[2]),
+            "short-range HDR blue fog must temper to luminous arctic cyan-blue (~[0.10, 0.31, 0.95]), got {occ_rgb:?}"
         );
         assert!(
-            occ_factor < 0.01,
-            "sun_occluded near fog factor must stay attenuated ~0.08x (~0.0074), got {occ_factor:?}"
+            occ_factor < 0.005,
+            "sun_occluded short-range fog factor must stay attenuated 0.08x (~0.0032), got {occ_factor:?}"
         );
-        // Distant horizon (`raw_fog_factor >= 0.52`) stays untouched by near tempering.
+        // Mid-range snowfield (`raw_fog_factor >= 0.22`) restores full luminous arctic mist.
+        let (mid_rgb, mid_factor, _, _) =
+            eval_near_hdr_blue_fog_guard(0.0, hdr_fog, 0.25, 0.35, false);
+        assert_eq!(mid_rgb, hdr_fog);
+        assert!((mid_factor - 0.25).abs() < 1e-5);
+        // Distant horizon (`raw_fog_factor = 0.65`) stays untouched by near tempering.
         let (far_rgb, far_factor, _, _) =
             eval_near_hdr_blue_fog_guard(0.0, hdr_fog, 0.65, 0.35, true);
         assert_eq!(far_rgb, hdr_fog);
@@ -10069,9 +10079,11 @@ mod perf_gpu_tests {
             "sunrise cyan-baked sun_occluded lightmap must lift to neutral slate: {guarded_sunrise:?}"
         );
 
-        // 4. Verify WGSL shader source carries the decoupled `hdr_blue_fog` / `fog_guard` tokens.
+        // 4. Verify WGSL shader source carries the decoupled `hdr_blue_fog` / `fog_guard` tokens
+        //    and narrowed foreground optical-depth smoothstep (`0.04..0.22`).
         assert!(SHADER.contains("let hdr_blue_fog = smoothstep(0.60, 1.40,"));
         assert!(SHADER.contains("let fog_guard = max(twilight, hdr_blue_fog);"));
+        assert!(SHADER.contains("let near_weight = fog_guard * (1.0 - smoothstep(0.04, 0.22, fog_res.factor));"));
         assert!(SHADER.contains("let cyan_baked_occ = sun_occluded && map_hdr_blue_fog > 0.05"));
     }
 }

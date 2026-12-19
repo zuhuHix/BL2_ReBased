@@ -49,18 +49,23 @@
 //!     cues (`ScopeZoomIn`, `ScopeZoomOut`), and [`NpcVoiceDirector`] per-NPC cooldown / single-voice overlap timing
 //!     are clean-room host stand-ins (**UNVERIFIED** until confirmed in the running game).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
+use std::thread;
 
 use ow_assets::wwise::{
     SWITCH_FIRST_PERSON, SWITCH_PM_CONCRETE, SWITCH_PM_DIRT, SWITCH_PM_METAL_SOLID, SWITCH_PM_SNOW,
+    WwiseSourceRef,
 };
 use ow_core::num::{cos_f64, sin_f64, sqrt_f64, trunc_i32_f64};
 
 use crate::anim::arms::ArmsAction;
+pub use crate::audio::is_cinematic_2d_event_name;
 use crate::audio::{
-    AudioEngine, DEFAULT_SPATIAL_REF_DISTANCE_UU, FootstepSurface, SpatialAudioListener,
-    compute_spatial_gain_pan, footstep_cue_for_surface, footstep_surface_for_map,
+    AsyncDecodeResult, AudioEngine, DEFAULT_SPATIAL_REF_DISTANCE_UU, FootstepSurface, SpatialAudioListener,
+    compute_spatial_gain_pan, decode_clip_from_sources, footstep_cue_for_surface, footstep_surface_for_map,
 };
 use crate::doors::DoorAudioCue;
 use crate::down::DownPhase;
@@ -1531,9 +1536,10 @@ pub const fn weapon_equip_candidates(family: WeaponFamily) -> &'static [&'static
 /// Core frequent cues prewarmed at bridge startup `(cue, max_clips_per_event)`.
 ///
 /// Starter weapon shots (5 sources each) are warmed in full so the very first trigger hits the decoded clip cache
-/// in sub-millisecond time regardless of variation index; concrete footsteps + armor foley warm a bounded interleaved
-/// slice so startup stays well under 1.5 s and within the clip cache budget.
-const CORE_PREWARM_CUES: &[(PlayAudioCue, usize)] = &[
+/// in sub-millisecond time regardless of variation index; concrete footsteps + armor foley and hot combat/loot/UI
+/// cues (`LevelUp`, `ChestOpen`, `MeleeSwing`, `MeleeImpact`, `HitmarkerNormal`, `HitmarkerCrit`) warm a bounded
+/// interleaved slice so startup stays well within the clip cache budget (**UNVERIFIED** host budget).
+pub const CORE_PREWARM_CUES: &[(PlayAudioCue, usize)] = &[
     (PlayAudioCue::WeaponFirePistol, 5),
     (PlayAudioCue::WeaponFireSmg, 2),
     (PlayAudioCue::WeaponFireAssaultRifle, 1),
@@ -1546,6 +1552,7 @@ const CORE_PREWARM_CUES: &[(PlayAudioCue, usize)] = &[
     (PlayAudioCue::Land, 6),
     (PlayAudioCue::DoorOpen, 1),
     (PlayAudioCue::DoorClose, 1),
+    (PlayAudioCue::ChestOpen, 1),
     (PlayAudioCue::PickupCash, 1),
     (PlayAudioCue::PickupAmmo, 1),
     (PlayAudioCue::PickupHealth, 1),
@@ -1553,11 +1560,16 @@ const CORE_PREWARM_CUES: &[(PlayAudioCue, usize)] = &[
     (PlayAudioCue::UiClick, 1),
     (PlayAudioCue::InventoryOpen, 1),
     (PlayAudioCue::InventoryClose, 1),
+    (PlayAudioCue::LevelUp, 1),
+    (PlayAudioCue::MeleeSwing, 2),
+    (PlayAudioCue::MeleeImpact, 2),
+    (PlayAudioCue::HitmarkerNormal, 2),
+    (PlayAudioCue::HitmarkerCrit, 1),
 ];
 
 /// Starter-loadout specific weapon events prewarmed in addition to [`CORE_PREWARM_CUES`] so Maya's 4 rolled starter
 /// weapons (Vladof E-Tech Dart Pistol, Dahl SMG, Jakobs AR, Tediore Shotgun) hit cache in microseconds on first use.
-const STARTER_WEAPON_PREWARM_EVENTS: &[(&str, usize)] = &[
+pub const STARTER_WEAPON_PREWARM_EVENTS: &[(&str, usize)] = &[
     ("Ak_Play_Wep_Pistol_Alien_Shot", 5),
     ("Ak_Play_Wep_Rifle_Jakobs_Shot", 2),
     ("Ak_Play_Wep_Pistol_Vladof_Clip_In", 1),
@@ -1567,6 +1579,28 @@ const STARTER_WEAPON_PREWARM_EVENTS: &[(&str, usize)] = &[
     ("Ak_Play_Obj_Pickup_Equip_SMG", 1),
     ("Ak_Play_Obj_Pickup_Equip_Rifle", 1),
     ("Ak_Play_Obj_Pickup_Equip_Shotgun", 1),
+];
+
+/// Container open/smash Wwise events (matching [`crate::interact::LootContainerMeshHint::open_wwise_event`])
+/// plus opening story/cinematic/HUD events prewarmed on the background prewarm thread so Bullymong pile smashes,
+/// chest opens, HUD boot, and the Eye-Rip sequence never hitch the main thread (**UNVERIFIED** host budget).
+pub const CONTAINER_AND_STORY_PREWARM_EVENTS: &[(&str, usize)] = &[
+    ("Ak_Play_Obj_BullyMong_Pile_Open", 2),
+    ("Ak_Play_Cardboard_Open", 1),
+    ("Ak_Play_Metal_Crate_Open", 1),
+    ("Ak_Play_obj_Chest_Ammo_Open", 1),
+    ("Ak_Play_Hatch_Open", 1),
+    ("Ak_Play_Hyperion_AmmoLocker_open", 1),
+    ("Ak_Play_HyperionChest_Open", 1),
+    ("Ak_Play_Hyperion_Misc_Locker_Open", 1),
+    ("Ak_Play_Hyperion_SmallAmmo_Open", 1),
+    ("Ak_Play_Locker_Open", 1),
+    ("Ak_Play_Toilet_Open", 1),
+    ("Ak_Play_Chest_Open_01", 1),
+    ("Ak_Play_Cin_Claptrap_Eye_Stolen", 1),
+    ("Ak_Play_UI_HUD_Initialize_Sequence", 1),
+    (TITLECARD_SFX_KNUCKLE_DRAGGER, 1),
+    (TITLECARD_FLAVORTEXT_SFX_KNUCKLE_DRAGGER, 1),
 ];
 
 /// Diagnostic counters reported by [`PlayAudioBridge::stats`].
@@ -2114,12 +2148,29 @@ fn bob_step_index(bob_time: f64) -> i32 {
     }
 }
 
+struct BackgroundPrewarmHandle {
+    resolved_rx: mpsc::Receiver<(PlayAudioCue, &'static str)>,
+    done: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
+    join_handle: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for BackgroundPrewarmHandle {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        if let Some(handle) = self.join_handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Bridges live [`Snapshot`] updates and explicit gameplay triggers to [`AudioEngine`].
 pub struct PlayAudioBridge {
     engine: AudioEngine,
     resolved_cues: BTreeMap<PlayAudioCue, &'static str>,
     last_triggered_event: Option<&'static str>,
     prewarmed_clips: usize,
+    bg_prewarm: Option<BackgroundPrewarmHandle>,
     ambience_active: bool,
     phaselock_loop_active: bool,
     total_triggered: u64,
@@ -2148,25 +2199,32 @@ pub struct PlayAudioBridge {
 }
 
 impl PlayAudioBridge {
-    /// Opens an optional live OS audio engine for `cooked_dir`, prewarms core frequent gameplay cues, and starts
-    /// Sanctuary ambience when `map_name` contains `"sanctuary"` (case-insensitive).
+    /// Opens an optional live OS audio engine for `cooked_dir` with non-blocking async decode enabled, kicks off
+    /// background prewarming of hot gameplay, container, and story cues off the main thread (so startup does not
+    /// block on decoding 50+ `.wem` Vorbis clips), and starts map ambience when configured.
     pub fn new(cooked_dir: &Path, map_name: &str) -> Self {
-        let engine = AudioEngine::new_optional(cooked_dir);
-        Self::from_engine(engine, map_name)
+        let engine = AudioEngine::new_optional(cooked_dir).with_async_decode(true);
+        let mut bridge = Self::from_engine_internal(engine, map_name, false);
+        let _ = bridge.start_background_prewarm();
+        if let Some(amb_cue) = crate::audio::ambient_cue_for_map(map_name) {
+            bridge.start_map_ambience(amb_cue);
+        }
+        bridge
     }
 
     /// Creates a deterministic headless bridge (never opens hardware audio devices) for tests and `--slice-gate`.
     pub fn new_headless(cooked_dir: Option<&Path>, sample_rate: u32, map_name: &str) -> Self {
         let engine = AudioEngine::new_headless(cooked_dir, sample_rate);
-        Self::from_engine(engine, map_name)
+        Self::from_engine_internal(engine, map_name, true)
     }
 
-    fn from_engine(engine: AudioEngine, map_name: &str) -> Self {
+    fn from_engine_internal(engine: AudioEngine, map_name: &str, sync_prewarm: bool) -> Self {
         let mut bridge = Self {
             engine,
             resolved_cues: BTreeMap::new(),
             last_triggered_event: None,
             prewarmed_clips: 0,
+            bg_prewarm: None,
             ambience_active: false,
             phaselock_loop_active: false,
             total_triggered: 0,
@@ -2193,11 +2251,181 @@ impl PlayAudioBridge {
             npc_voice: NpcVoiceDirector::new(),
             reload_scheduler: ReloadNotifyScheduler::new(),
         };
-        bridge.prewarm_core_cues();
-        if let Some(amb_cue) = crate::audio::ambient_cue_for_map(map_name) {
-            bridge.start_map_ambience(amb_cue);
+        if sync_prewarm {
+            bridge.prewarm_core_cues();
+            if let Some(amb_cue) = crate::audio::ambient_cue_for_map(map_name) {
+                bridge.start_map_ambience(amb_cue);
+            }
         }
         bridge
+    }
+
+    /// Launches a dedicated non-blocking `"ow-audio-prewarm"` background thread to decode [`CORE_PREWARM_CUES`],
+    /// active-surface footsteps + sprint footsteps, [`STARTER_WEAPON_PREWARM_EVENTS`], and
+    /// [`CONTAINER_AND_STORY_PREWARM_EVENTS`] into [`AudioEngine`]'s clip cache without stalling the main thread.
+    ///
+    /// Returns `true` if a new background prewarm thread was started, or `false` if no Wwise store is open or a
+    /// prewarm thread is already running.
+    pub fn start_background_prewarm(&mut self) -> bool {
+        if self.bg_prewarm.is_some() {
+            return false;
+        }
+        let Some(store) = self.engine.store_arc() else {
+            return false;
+        };
+        let vo_catalog = self.engine.vo_catalog_arc();
+        let clip_tx = self.engine.async_result_sender();
+        let sample_rate = self.engine.output_sample_rate();
+        let surface = self.footstep_surface;
+        let (resolved_tx, resolved_rx) = mpsc::channel::<(PlayAudioCue, &'static str)>();
+        let done = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let done_worker = Arc::clone(&done);
+        let shutdown_worker = Arc::clone(&shutdown);
+
+        let handle = thread::Builder::new()
+            .name("ow-audio-prewarm".to_string())
+            .spawn(move || {
+                let mut seen_sources: BTreeSet<WwiseSourceRef> = BTreeSet::new();
+                let mut warm_event = |event_name: &str, switches: &[u32], max_clips: usize| -> bool {
+                    if shutdown_worker.load(Ordering::Acquire) {
+                        return false;
+                    }
+                    let layers = store.resolve_event_action_layers_with_switches(event_name, switches);
+                    if layers.is_empty() {
+                        return false;
+                    }
+                    let max_len = layers.iter().map(Vec::len).max().unwrap_or(0);
+                    let mut count = 0usize;
+                    let mut resolved_any = false;
+                    for idx in 0..max_len {
+                        for layer in &layers {
+                            if shutdown_worker.load(Ordering::Acquire) || count >= max_clips {
+                                return resolved_any;
+                            }
+                            if let Some(&src) = layer.get(idx) {
+                                resolved_any = true;
+                                count += 1;
+                                if seen_sources.insert(src) {
+                                    let clip = decode_clip_from_sources(
+                                        Some(&store),
+                                        &vo_catalog,
+                                        src,
+                                        sample_rate,
+                                        false,
+                                    );
+                                    if clip_tx.send(AsyncDecodeResult::prewarm_clip(src, clip)).is_err() {
+                                        return resolved_any;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    resolved_any
+                };
+
+                let mut resolved_cues_local: BTreeSet<PlayAudioCue> = BTreeSet::new();
+                for &(cue, max_clips) in CORE_PREWARM_CUES {
+                    if shutdown_worker.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let switches = cue_switches_for_surface(cue, surface);
+                    for &candidate in cue_candidates(cue) {
+                        if warm_event(candidate, switches, max_clips) {
+                            resolved_cues_local.insert(cue);
+                            let _ = resolved_tx.send((cue, candidate));
+                            break;
+                        }
+                    }
+                }
+
+                let active_footstep = footstep_cue_for_surface(surface);
+                if !shutdown_worker.load(Ordering::Acquire) && !resolved_cues_local.contains(&active_footstep) {
+                    let switches = cue_switches_for_surface(active_footstep, surface);
+                    for &candidate in cue_candidates(active_footstep) {
+                        if warm_event(candidate, switches, 6) {
+                            let _ = resolved_tx.send((active_footstep, candidate));
+                            break;
+                        }
+                    }
+                }
+
+                if !shutdown_worker.load(Ordering::Acquire) {
+                    let sprint_switches = surface_movement_switches(surface);
+                    let _ = warm_event(SPRINT_FOOTSTEP_EVENT, sprint_switches, 6);
+                }
+
+                for &(event_name, max_clips) in STARTER_WEAPON_PREWARM_EVENTS {
+                    if shutdown_worker.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let _ = warm_event(event_name, &[SWITCH_FIRST_PERSON], max_clips);
+                }
+
+                for &(event_name, max_clips) in CONTAINER_AND_STORY_PREWARM_EVENTS {
+                    if shutdown_worker.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let _ = warm_event(event_name, &[SWITCH_FIRST_PERSON], max_clips);
+                }
+
+                done_worker.store(true, Ordering::Release);
+            });
+
+        let Ok(join_handle) = handle else {
+            return false;
+        };
+        self.bg_prewarm = Some(BackgroundPrewarmHandle {
+            resolved_rx,
+            done,
+            shutdown,
+            join_handle: Some(join_handle),
+        });
+        true
+    }
+
+    /// Returns `true` when no background prewarm thread is currently in flight.
+    pub fn is_background_prewarm_finished(&self) -> bool {
+        self.bg_prewarm
+            .as_ref()
+            .is_none_or(|bg| bg.done.load(Ordering::Acquire))
+    }
+
+    /// Non-blocking drain of completed async decodes and background prewarm cue resolutions into this bridge.
+    ///
+    /// Returns the number of newly cached clips drained during this call.
+    pub fn poll_async_decodes(&mut self) -> usize {
+        let drained = self.engine.poll_async_decodes();
+        if let Some(bg) = self.bg_prewarm.as_ref() {
+            while let Ok((cue, event_name)) = bg.resolved_rx.try_recv() {
+                self.resolved_cues.entry(cue).or_insert(event_name);
+            }
+            if bg.done.load(Ordering::Acquire)
+                && let Some(mut finished) = self.bg_prewarm.take()
+            {
+                if let Some(handle) = finished.join_handle.take() {
+                    let _ = handle.join();
+                }
+                while let Ok((cue, event_name)) = finished.resolved_rx.try_recv() {
+                    self.resolved_cues.entry(cue).or_insert(event_name);
+                }
+            }
+        }
+        drained
+    }
+
+    /// Waits for any active background prewarm thread to finish and drains all prewarmed clips and resolved cue
+    /// names into this bridge (for deterministic headless tests).
+    pub fn drain_background_prewarm(&mut self) -> usize {
+        if let Some(mut bg) = self.bg_prewarm.take() {
+            if let Some(handle) = bg.join_handle.take() {
+                let _ = handle.join();
+            }
+            while let Ok((cue, event_name)) = bg.resolved_rx.try_recv() {
+                self.resolved_cues.entry(cue).or_insert(event_name);
+            }
+        }
+        self.engine.drain_async_decodes()
     }
 
     fn prewarm_core_cues(&mut self) {
@@ -2349,7 +2577,7 @@ impl PlayAudioBridge {
         {
             return false;
         }
-        if !self.npc_voice.can_play(cue, now_s) {
+        if !self.npc_voice.can_play(cue, now_s) || self.engine.has_pending_dialog_audio() {
             return false;
         }
         let played = match (pos, self.last_listener) {
@@ -2394,8 +2622,8 @@ impl PlayAudioBridge {
             let _ = self.engine.stop_loop(ZONE_MUSIC_LOOP_TAG);
             self.zone_music_loop_track = active;
             let _ = self.start_zone_music_loop(cue, scaled_gain);
-        } else if let Ok(mut mixer) = self.engine.mixer().lock() {
-            let _ = mixer.set_loop_gain(ZONE_MUSIC_LOOP_TAG, scaled_gain);
+        } else {
+            let _ = self.engine.set_loop_gain(ZONE_MUSIC_LOOP_TAG, scaled_gain);
         }
     }
 
@@ -2449,6 +2677,30 @@ impl PlayAudioBridge {
     /// Explicit helper alias for [`Self::trigger`] (used by combat/mission/UI callers firing one-shot cues directly).
     pub fn trigger_cue(&mut self, cue: PlayAudioCue) -> bool {
         self.trigger(cue)
+    }
+
+    /// Plays a world or cinematic Wwise event: routes events matching [`is_cinematic_2d_event_name`]
+    /// (`Ak_Play_Cin_*` / `Play_Cin_*`, e.g. `Ak_Play_Cin_Claptrap_Eye_Stolen`) through full-volume 2D center-panned
+    /// playback without 3D distance attenuation, and all other world events through [`AudioEngine::play_event_spatial`]
+    /// when `listener` is available (falling back to 2D when `listener` is `None`; **UNVERIFIED** host routing).
+    pub fn play_world_or_cinematic_event(
+        &mut self,
+        event_name: &str,
+        switches: &[u32],
+        listener: Option<&SpatialAudioListener>,
+        source: [f64; 3],
+        gain: f32,
+        max_distance_uu: f32,
+    ) -> bool {
+        if is_cinematic_2d_event_name(event_name) {
+            return self.engine.play_event_with_switches(event_name, switches, gain);
+        }
+        match listener {
+            Some(l) => self
+                .engine
+                .play_event_spatial(event_name, switches, l, source, gain, max_distance_uu),
+            None => self.engine.play_event_with_switches(event_name, switches, gain),
+        }
     }
 
     /// Triggers `cue` spatialized at 3D world position `source` relative to `listener` using [`cue_default_gain`]
@@ -2670,6 +2922,7 @@ impl PlayAudioBridge {
         dt: f32,
         suppress_generic_chest_open: bool,
     ) -> usize {
+        let _ = self.poll_async_decodes();
         self.last_frame_cues.clear();
         self.last_reload_notifies.clear();
 
@@ -3020,7 +3273,9 @@ impl PlayAudioBridge {
         AudioBridgeStats {
             has_output_device: self.engine.has_output_device(),
             resolved_cues: self.resolved_cues.len(),
-            prewarmed_clips: self.prewarmed_clips,
+            prewarmed_clips: self
+                .prewarmed_clips
+                .saturating_add(self.engine.async_prewarmed_clip_count()),
             ambience_active: self.ambience_active,
             total_triggered: self.total_triggered,
         }
@@ -3143,5 +3398,207 @@ mod southern_shelf_tests {
             }
         );
         assert_eq!(ctrl.active_track(), ZoneMusicTrack::Combat);
+    }
+
+    #[test]
+    fn prewarm_catalog_covers_hot_gameplay_cues_and_all_loot_container_and_story_events() {
+        let core_cues: Vec<PlayAudioCue> = CORE_PREWARM_CUES.iter().map(|&(c, _)| c).collect();
+        for required in [
+            PlayAudioCue::LevelUp,
+            PlayAudioCue::ChestOpen,
+            PlayAudioCue::MeleeSwing,
+            PlayAudioCue::MeleeImpact,
+            PlayAudioCue::HitmarkerNormal,
+            PlayAudioCue::HitmarkerCrit,
+        ] {
+            assert!(
+                core_cues.contains(&required),
+                "CORE_PREWARM_CUES must include {required:?}"
+            );
+        }
+
+        let bg_events: Vec<&str> = CONTAINER_AND_STORY_PREWARM_EVENTS
+            .iter()
+            .map(|&(ev, _)| ev)
+            .collect();
+        use crate::interact::LootContainerMeshHint as Hint;
+        for hint in [
+            Hint::BullymongPile,
+            Hint::CardboardBox,
+            Hint::CashBox,
+            Hint::StrongBox,
+            Hint::Mailbox,
+            Hint::DahlAmmo,
+            Hint::Dumpster,
+            Hint::HyperionAmmo,
+            Hint::HyperionChest,
+            Hint::HyperionMinibox,
+            Hint::HyperionSmallBox,
+            Hint::StorageLocker,
+            Hint::Toilet,
+            Hint::TreasureChest,
+        ] {
+            let ev = hint.open_wwise_event();
+            assert!(
+                bg_events.contains(&ev),
+                "CONTAINER_AND_STORY_PREWARM_EVENTS missing container open event {ev} for {hint:?}"
+            );
+        }
+        assert!(bg_events.contains(&"Ak_Play_Cin_Claptrap_Eye_Stolen"));
+        assert!(bg_events.contains(&"Ak_Play_UI_HUD_Initialize_Sequence"));
+        assert!(is_cinematic_2d_event_name("Ak_Play_Cin_Claptrap_Eye_Stolen"));
+    }
+
+    #[test]
+    fn background_prewarm_populates_hot_cues_container_and_cinematic_clips_off_main_thread() {
+        let dir = std::env::temp_dir().join(format!(
+            "ow-host-bg-prewarm-w7-4-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let synth_wav = |samples_i16: &[i16]| -> Vec<u8> {
+            let rate = 48_000u32;
+            let mut fmt_body = Vec::new();
+            fmt_body.extend_from_slice(&1u16.to_le_bytes());
+            fmt_body.extend_from_slice(&1u16.to_le_bytes());
+            fmt_body.extend_from_slice(&rate.to_le_bytes());
+            fmt_body.extend_from_slice(&(rate * 2).to_le_bytes());
+            fmt_body.extend_from_slice(&2u16.to_le_bytes());
+            fmt_body.extend_from_slice(&16u16.to_le_bytes());
+            let mut data_body = Vec::with_capacity(samples_i16.len() * 2);
+            for &s in samples_i16 {
+                data_body.extend_from_slice(&s.to_le_bytes());
+            }
+            let mut wave = Vec::new();
+            wave.extend_from_slice(b"WAVE");
+            wave.extend_from_slice(b"fmt ");
+            wave.extend_from_slice(&(fmt_body.len() as u32).to_le_bytes());
+            wave.extend_from_slice(&fmt_body);
+            wave.extend_from_slice(b"data");
+            wave.extend_from_slice(&(data_body.len() as u32).to_le_bytes());
+            wave.extend_from_slice(&data_body);
+            let mut riff = Vec::new();
+            riff.extend_from_slice(b"RIFF");
+            riff.extend_from_slice(&(wave.len() as u32).to_le_bytes());
+            riff.extend_from_slice(&wave);
+            riff
+        };
+
+        let entries: &[(&str, &[i16])] = &[
+            ("Play_UI_Alert_Level_Up", &[18_000, -18_000, 18_000, -18_000]),
+            ("Play_wep_melee_Maya_swing", &[16_000, -16_000, 16_000, -16_000]),
+            ("Play_Obj_BullyMong_Pile_Open", &[20_000, -20_000, 20_000, -20_000]),
+            ("Play_Cin_Claptrap_Eye_Stolen", &[22_000, -22_000, 22_000, -22_000]),
+            ("Play_UI_HUD_Initialize_Sequence", &[14_000, -14_000, 14_000, -14_000]),
+        ];
+        let bank_id = ow_assets::wwise::fnv1_32("Synth_BgPrewarm_Bank");
+        let chunk = |tag: &[u8; 4], payload: &[u8]| {
+            let mut c = Vec::with_capacity(8 + payload.len());
+            c.extend_from_slice(tag);
+            c.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            c.extend_from_slice(payload);
+            c
+        };
+        let mut bkhd = Vec::new();
+        bkhd.extend_from_slice(&62u32.to_le_bytes());
+        bkhd.extend_from_slice(&bank_id.to_le_bytes());
+        let mut didx = Vec::new();
+        let mut data = Vec::new();
+        let mut hirc_bodies = Vec::new();
+        let mut hirc_count = 0u32;
+        for (idx, &(ev_name, pcm)) in entries.iter().enumerate() {
+            let source_id = 9_100u32 + idx as u32;
+            let sound_id = 91_000u32 + idx as u32;
+            let action_id = 92_000u32 + idx as u32;
+            let wav = synth_wav(pcm);
+            let offset = data.len() as u32;
+            data.extend_from_slice(&wav);
+            didx.extend_from_slice(&source_id.to_le_bytes());
+            didx.extend_from_slice(&offset.to_le_bytes());
+            didx.extend_from_slice(&(wav.len() as u32).to_le_bytes());
+
+            hirc_bodies.push(ow_assets::wwise::HIRC_SOUND);
+            hirc_bodies.extend_from_slice(&16u32.to_le_bytes());
+            hirc_bodies.extend_from_slice(&sound_id.to_le_bytes());
+            hirc_bodies.extend_from_slice(&0x0001_0001u32.to_le_bytes());
+            hirc_bodies.extend_from_slice(&0u32.to_le_bytes());
+            hirc_bodies.extend_from_slice(&source_id.to_le_bytes());
+
+            hirc_bodies.push(ow_assets::wwise::HIRC_ACTION);
+            hirc_bodies.extend_from_slice(&17u32.to_le_bytes());
+            hirc_bodies.extend_from_slice(&action_id.to_le_bytes());
+            hirc_bodies.extend_from_slice(&ow_assets::wwise::HIRC_ACTION_PLAY.to_le_bytes());
+            hirc_bodies.extend_from_slice(&sound_id.to_le_bytes());
+            hirc_bodies.extend_from_slice(&[0, 0, 4]);
+            hirc_bodies.extend_from_slice(&bank_id.to_le_bytes());
+
+            hirc_bodies.push(ow_assets::wwise::HIRC_EVENT);
+            hirc_bodies.extend_from_slice(&12u32.to_le_bytes());
+            hirc_bodies.extend_from_slice(&ow_assets::wwise::fnv1_32(ev_name).to_le_bytes());
+            hirc_bodies.extend_from_slice(&1u32.to_le_bytes());
+            hirc_bodies.extend_from_slice(&action_id.to_le_bytes());
+            hirc_count += 3;
+        }
+        let mut hirc = Vec::with_capacity(4 + hirc_bodies.len());
+        hirc.extend_from_slice(&hirc_count.to_le_bytes());
+        hirc.extend_from_slice(&hirc_bodies);
+        let mut bnk = Vec::new();
+        bnk.extend_from_slice(&chunk(b"BKHD", &bkhd));
+        bnk.extend_from_slice(&chunk(b"DIDX", &didx));
+        bnk.extend_from_slice(&chunk(b"DATA", &data));
+        bnk.extend_from_slice(&chunk(b"HIRC", &hirc));
+
+        let header_size = 20 + 4 + 24 + 4 + 4u32;
+        let data_offset = 8 + header_size;
+        let mut pck = Vec::new();
+        pck.extend_from_slice(b"AKPK");
+        pck.extend_from_slice(&header_size.to_le_bytes());
+        pck.extend_from_slice(&1u32.to_le_bytes());
+        pck.extend_from_slice(&4u32.to_le_bytes());
+        pck.extend_from_slice(&24u32.to_le_bytes());
+        pck.extend_from_slice(&4u32.to_le_bytes());
+        pck.extend_from_slice(&4u32.to_le_bytes());
+        pck.extend_from_slice(&0u32.to_le_bytes());
+        pck.extend_from_slice(&1u32.to_le_bytes());
+        pck.extend_from_slice(&bank_id.to_le_bytes());
+        pck.extend_from_slice(&1u32.to_le_bytes());
+        pck.extend_from_slice(&(bnk.len() as u32).to_le_bytes());
+        pck.extend_from_slice(&data_offset.to_le_bytes());
+        pck.extend_from_slice(&0u32.to_le_bytes());
+        pck.extend_from_slice(&0u32.to_le_bytes());
+        pck.extend_from_slice(&0u32.to_le_bytes());
+        pck.extend_from_slice(&bnk);
+        std::fs::write(dir.join("Audio_Banks.pck"), &pck).unwrap();
+
+        let engine = AudioEngine::new_headless(Some(&dir), 48_000).with_async_decode(true);
+        let mut bridge = PlayAudioBridge::from_engine_internal(engine, "Glacial_P", false);
+        assert_eq!(bridge.engine().cached_clip_count(), 0);
+        assert!(bridge.start_background_prewarm());
+        assert!(!bridge.start_background_prewarm(), "duplicate start must be ignored");
+
+        let drained = bridge.drain_background_prewarm();
+        assert_eq!(drained, 5, "expected all 5 synthetic clips prewarmed off main thread");
+        assert!(bridge.is_background_prewarm_finished());
+        assert_eq!(bridge.engine().cached_clip_count(), 5);
+        assert_eq!(bridge.stats().prewarmed_clips, 5);
+        assert_eq!(
+            bridge.resolved_event_name(PlayAudioCue::LevelUp),
+            Some("Ak_Play_UI_Alert_Level_Up")
+        );
+        assert_eq!(
+            bridge.resolved_event_name(PlayAudioCue::MeleeSwing),
+            Some("Ak_Play_wep_melee_Maya_swing")
+        );
+
+        // Triggering prewarmed container & cinematic events hits cache immediately (zero async decode wait).
+        assert!(bridge.engine_mut().play_event("Ak_Play_Obj_BullyMong_Pile_Open", 0.7));
+        assert!(bridge.engine_mut().play_event("Ak_Play_Cin_Claptrap_Eye_Stolen", 0.9));
+        assert_eq!(bridge.engine().pending_async_decode_count(), 0);
+        assert_eq!(bridge.engine().active_voice_count(), 2);
+
+        drop(bridge);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

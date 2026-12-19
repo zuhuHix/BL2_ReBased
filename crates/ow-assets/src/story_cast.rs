@@ -1571,14 +1571,23 @@ pub fn score_story_anim_for_role(sequence_name: &str, role: StoryAnimRole) -> Op
             None
         }
         StoryAnimRole::BlindIdle => {
-            if n == "idle_blind" {
+            // `idle_Blind` has large flailing arm/wrist swings; prefer calm blind-waiting stances
+            // (`idle_Blind_var3`, then `var2`/`var4`) over the flailing base clip (`UNVERIFIED`
+            // host ranking heuristic).
+            if n == "idle_blind_var3" {
                 return Some(100);
             }
+            if n == "idle_blind_var2" || n == "idle_blind_var4" {
+                return Some(96);
+            }
             if n.starts_with("idle_blind_var") {
-                return Some(94);
+                return Some(92);
+            }
+            if n == "idle_blind" {
+                return Some(88);
             }
             if n.starts_with("idle_blind_panic") {
-                return Some(88);
+                return Some(80);
             }
             None
         }
@@ -4335,16 +4344,18 @@ fn load_clips_for_mesh(
                 continue;
             };
             let _ = align_root_track_to_bind_convention(mesh, &mut bound);
-            // Keep cooked cinematic horizontal root motion on one-shot intro clips (`IntroDig`),
-            // and skip root-motion rebasing completely for `EyeRip` (`Titlecard_Knuckledragger`)
-            // and `EyeRipVictim` (`Titlecard_Knuckledragger_Claptrap`) so their paired
-            // `InterpData_11` Matinee XYZ/yaw motion stays mutually synchronized relative to
-            // `SkeletalMeshActor_{1,3}`. Interactive clips and `TitleCard` rebase cleanly at the
-            // actor's live world anchor (`TitleCard` aligns heading to the freeze-pose roar window).
+            // Pin horizontal XY root drift to `(0, 0)` on `IntroDig` (`Anim_Glacial_Claptrap.ClaptrapIntro`)
+            // and all interactive clips at the actor's live world anchor (`WillowAIMoveNode_18`) while
+            // keeping vertical bounce and digging/shovel motion (fixing Claptrap rolling `+198 uu` behind
+            // the camera by `t = 4 s`; `UNVERIFIED` host stabilization). Skip root-motion rebasing
+            // completely for `EyeRip` (`Titlecard_Knuckledragger`) and `EyeRipVictim`
+            // (`Titlecard_Knuckledragger_Claptrap`) so their paired `InterpData_11` Matinee XYZ/yaw motion
+            // stays mutually synchronized relative to `SkeletalMeshActor_{1,3}`. `TitleCard` rebases
+            // cleanly and aligns heading to the freeze-pose roar window.
             let is_title_card = role == StoryAnimRole::TitleCard;
             let is_eye_rip = matches!(role, StoryAnimRole::EyeRip | StoryAnimRole::EyeRipVictim);
             if !is_eye_rip {
-                let cinematic = matches!(role, StoryAnimRole::IntroDig);
+                let cinematic = false;
                 rebase_root_motion_inner(mesh, &mut bound, cinematic, !is_title_card);
                 if is_title_card {
                     let _ = align_title_card_freeze_heading(
@@ -6495,7 +6506,16 @@ mod tests {
         assert_eq!(classify_story_anim_role("ChargeDoor"), Some(StoryAnimRole::DoorEnter));
         assert_eq!(classify_story_anim_role("Barge_Door_Exit"), Some(StoryAnimRole::DoorEnter));
         assert_eq!(classify_story_anim_role("idle_Blind"), Some(StoryAnimRole::BlindIdle));
+        assert_eq!(classify_story_anim_role("idle_Blind_var3"), Some(StoryAnimRole::BlindIdle));
+        assert_eq!(classify_story_anim_role("idle_Blind_var2"), Some(StoryAnimRole::BlindIdle));
+        assert_eq!(classify_story_anim_role("idle_Blind_var4"), Some(StoryAnimRole::BlindIdle));
         assert_eq!(classify_story_anim_role("idle_Blind_Panic_var1"), Some(StoryAnimRole::BlindIdle));
+        assert_eq!(score_story_anim_for_role("idle_Blind_var3", StoryAnimRole::BlindIdle), Some(100));
+        assert_eq!(score_story_anim_for_role("idle_Blind_var2", StoryAnimRole::BlindIdle), Some(96));
+        assert_eq!(score_story_anim_for_role("idle_Blind_var4", StoryAnimRole::BlindIdle), Some(96));
+        assert_eq!(score_story_anim_for_role("idle_Blind_var1", StoryAnimRole::BlindIdle), Some(92));
+        assert_eq!(score_story_anim_for_role("idle_Blind", StoryAnimRole::BlindIdle), Some(88));
+        assert_eq!(score_story_anim_for_role("idle_Blind_Panic_var1", StoryAnimRole::BlindIdle), Some(80));
         assert_eq!(classify_story_anim_role("Blind_Move_F_var1"), Some(StoryAnimRole::BlindMove));
         let kd_hints = StoryActorArchetype::BossKnuckleDragger.mesh_search_hints().anim_sets;
         let ct_hints = StoryActorArchetype::Claptrap.mesh_search_hints().anim_sets;

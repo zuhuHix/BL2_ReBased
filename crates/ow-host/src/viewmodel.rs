@@ -242,7 +242,9 @@ impl ViewModelSway {
 
         let yaw = (self.yaw_lead_rad * rot_scale).clamp(-0.18, 0.18);
         let pitch = (self.pitch_lead_rad * rot_scale).clamp(-0.15, 0.15);
-        let roll = (self.yaw_lead_rad * 0.45 * rot_scale).clamp(-0.12, 0.12);
+        // Reduce procedural roll sway amplitude by ~65% (0.45 -> 0.16, clamp 0.12 -> 0.04) so turning while
+        // running stays level without crooked cant (UNVERIFIED host calibration).
+        let roll = (self.yaw_lead_rad * 0.16 * rot_scale).clamp(-0.04, 0.04);
 
         // Lever-arm translation across right (Y) and up (Z) scaled by `ViewModelTranslationAmt` and pivot offset.
         let dy = (self.yaw_lead_rad * trans_scale * 8.0 * pivot_factor).clamp(-3.5, 3.5);
@@ -2464,17 +2466,105 @@ fn combat_smoothstep(t: f32) -> f32 {
     x * x * (3.0 - 2.0 * x)
 }
 
+/// Clean-room camera-space `(pos_uu, [pitch, yaw, roll]_rad)` feel delta for first-person sprinting with
+/// native arms (**UNVERIFIED** host calibration).
+///
+/// Lowers the weapon slightly with mild downward pitch and near-zero roll (`+0.03 rad` max instead of the
+/// former crooked `+0.24 rad` cant) so running stays level and centered when pivoted around the weapon grip.
+/// Non-finite or non-positive `sprint_blend` returns zero; finite values clamp to `0.0..=1.0`.
+pub fn native_arms_sprint_feel_delta(sprint_blend: f32) -> ([f32; 3], [f32; 3]) {
+    let sb = if sprint_blend.is_finite() {
+        sprint_blend.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    if sb <= 1e-6 {
+        return ([0.0; 3], [0.0; 3]);
+    }
+    (
+        [0.5 * sb, -0.8 * sb, -3.2 * sb],
+        [-0.14 * sb, -0.06 * sb, 0.03 * sb],
+    )
+}
+
+/// Evaluates `slot`'s cooked sight-line socket (`EyeSocket`, midpoint of `RearSight` + `FrontSight`,
+/// `RearSight`, or `FrontSight`) in weapon-local space (`-Y` barrel forward, `+X` right, `+Z` up)
+/// (**UNVERIFIED**).
+pub fn weapon_sight_local_pos_uu(slot: &WeaponVisualSlot) -> Option<[f32; 3]> {
+    let eval_socket = |name: &str| -> Option<[f64; 3]> {
+        let mapped = slot.assembled.socket(name).or_else(|| {
+            slot.assembled.sockets.iter().find_map(|(alias, s)| {
+                (alias.eq_ignore_ascii_case(name) || s.socket.socket_name.eq_ignore_ascii_case(name))
+                    .then_some(s)
+            })
+        })?;
+        let relative = Placement::new(
+            mapped.socket.relative_location,
+            mapped.socket.relative_rotation,
+            1.0,
+            mapped.socket.relative_scale,
+        );
+        let local = socket_world_affine(
+            &slot.skeleton,
+            &slot.bind_pose,
+            &Affine::IDENTITY,
+            &mapped.socket.bone_name,
+            &relative,
+        )?;
+        local.translation.iter().all(|c| c.is_finite()).then_some(local.translation)
+    };
+
+    let chosen = eval_socket("EyeSocket")
+        .or_else(|| eval_socket("Eye"))
+        .or_else(|| eval_socket("SightSocket"))
+        .or_else(|| match (eval_socket("RearSight"), eval_socket("FrontSight")) {
+            (Some(r), Some(f)) => Some([
+                0.5 * (r[0] + f[0]),
+                0.5 * (r[1] + f[1]),
+                0.5 * (r[2] + f[2]),
+            ]),
+            (Some(r), None) => Some(r),
+            (None, Some(f)) => Some(f),
+            (None, None) => None,
+        })?;
+    let out = [chosen[0] as f32, chosen[1] as f32, chosen[2] as f32];
+    out.iter().all(|c| c.is_finite()).then_some(out)
+}
+
+/// Transforms `slot`'s cooked `EyeSocket` / iron-sight notch (`RearSight` / `FrontSight`) through the weapon's
+/// hip-rest camera-space [`Affine`] (`weapon_in_camera_space`), returning `[ex, ey, ez]` uu for
+/// [`ads_rig_camera_offset_for_arms`] so full ADS (`ads_blend = 1.0`) centers the sight dead-on `(Y = 0, Z = 0)`
+/// (**UNVERIFIED** host calibration).
+pub fn compute_eye_socket_camera_pos_uu(
+    weapon_in_camera_space: &Affine,
+    slot: &WeaponVisualSlot,
+) -> Option<[f32; 3]> {
+    if !weapon_in_camera_space.is_finite() {
+        return None;
+    }
+    let local = weapon_sight_local_pos_uu(slot)?;
+    let p = [f64::from(local[0]), f64::from(local[1]), f64::from(local[2])];
+    let r = &weapon_in_camera_space.rows;
+    let t = &weapon_in_camera_space.translation;
+    let cam = [
+        (p[0] * r[0][0] + p[1] * r[1][0] + p[2] * r[2][0] + t[0]) as f32,
+        (p[0] * r[0][1] + p[1] * r[1][1] + p[2] * r[2][1] + t[1]) as f32,
+        (p[0] * r[0][2] + p[1] * r[1][2] + p[2] * r[2][2] + t[2]) as f32,
+    ];
+    cam.iter().all(|c| c.is_finite()).then_some(cam)
+}
+
 /// Data-driven per-family camera-space ADS centering delta `[dx_fwd, dy_right, dz_up]` in uu for the **locked
 /// arms + weapon rig**, derived from `GD_Siren_Streaming_SF.upk` `Hands_Siren` resting `R_Weapon_Bone + Weapon`
 /// socket positions (`+ PlayerViewOffset + CAMERA_BONE_OFFSET_UU`) and cooked `Startup.upk` `FrontSight`/`RearSight`
-/// local Z heights so every weapon class centers onto `Y = 0.0` (screen center) with iron sights just below the
-/// reticle (`Z_sights ≈ -0.75 uu`, ~12 px below center at 45° hFOV; **UNVERIFIED** live in `Borderlands2.exe`).
+/// local Z heights so every weapon class centers onto `Y = 0.0` (screen center) with iron sights aligned on the
+/// reticle (`UNVERIFIED` live in `Borderlands2.exe`).
 fn ads_rig_center_delta_for_family(family: WeaponFamily) -> [f32; 3] {
     match family {
-        // Pistol iron sights sit ~2.5 uu lower than the upper slide/sight median on Tediore/Dahl
-        // Gestalt bodies; lifting `dz` to `3.85` places the front/rear sight notch onto screen center
-        // `y = 360` at 1280x720 (`UNVERIFIED` live in `Borderlands2.exe`).
-        WeaponFamily::Pistol => [-3.5, -12.47, 3.85],
+        // Pistol iron sights sit below the slide median on starter Dahl/Tediore Gestalt bodies; calibrated
+        // fallback `dz = 7.35` lifts the iron-sight notch onto screen center `y = 360` at 1280x720 when no
+        // per-weapon `eye_socket_camera_pos_uu` override is supplied (`UNVERIFIED` host calibration).
+        WeaponFamily::Pistol => [-3.5, -12.47, 7.35],
         WeaponFamily::Smg => [-4.0, -19.02, 3.02],
         WeaponFamily::AssaultRifle => [-4.5, -17.35, 4.04],
         WeaponFamily::SniperRifle => [-5.0, -19.35, 3.35],
@@ -2547,33 +2637,38 @@ pub fn ads_rig_camera_offset_for_arms(
     if p.ads_blend > 0.0 {
         let ads_w = p.ads_blend * (1.0 - melee_env);
         let fallback = ads_rig_center_delta_for_family(family);
-        let mut target = match eye_socket_camera_pos_uu {
-            Some([ex, ey, ez]) if ex.is_finite() && ey.is_finite() && ez.is_finite() => [
-                fallback[0].clamp(VIEWMODEL_MIN_FORWARD_OFFSET_UU, 4.0),
-                (-ey).clamp(-36.0, 36.0),
-                (-ez).clamp(-14.0, 14.0),
-            ],
-            _ => fallback,
+        let sight_delta = native_sight_idle_delta_uu.filter(|d| d.iter().all(|c| c.is_finite()));
+        let subtract_aligned = |want: f32, already: f32| -> f32 {
+            if want * already > 0.0 {
+                // Already shifted in the desired direction: apply only the remaining residual.
+                let rem = want - already;
+                if rem * want > 0.0 { rem } else { 0.0 }
+            } else {
+                want
+            }
         };
-        // Avoid double-shifting on top of native `Sight_Idle`'s built-in weapon centering.
-        if let Some([sx, sy, sz]) = native_sight_idle_delta_uu
-            && sx.is_finite()
-            && sy.is_finite()
-            && sz.is_finite()
-        {
-            let subtract_aligned = |want: f32, already: f32| -> f32 {
-                if want * already > 0.0 {
-                    // Already shifted in the desired direction: apply only the remaining residual.
-                    let rem = want - already;
-                    if rem * want > 0.0 { rem } else { 0.0 }
-                } else {
-                    want
+        let target = match eye_socket_camera_pos_uu {
+            Some([ex, ey, ez]) if ex.is_finite() && ey.is_finite() && ez.is_finite() => {
+                // Exact socket solve: `ey + sy + target_y == 0.0` and `ez + sz + target_z == 0.0` so
+                // `EyeSocket` / `RearSight` / `FrontSight` lands dead-center on `(Y = 0, Z = 0)` at `ads_blend = 1.0`.
+                let (sx, sy, sz) = sight_delta.map(|d| (d[0], d[1], d[2])).unwrap_or((0.0, 0.0, 0.0));
+                [
+                    subtract_aligned(fallback[0], sx).clamp(VIEWMODEL_MIN_FORWARD_OFFSET_UU, 4.0),
+                    (-ey - sy).clamp(-36.0, 36.0),
+                    (-ez - sz).clamp(-18.0, 18.0),
+                ]
+            }
+            _ => {
+                let mut t = fallback;
+                // Avoid double-shifting on top of native `Sight_Idle`'s built-in weapon centering.
+                if let Some([sx, sy, sz]) = sight_delta {
+                    t[0] = subtract_aligned(t[0], sx).clamp(VIEWMODEL_MIN_FORWARD_OFFSET_UU, 4.0);
+                    t[1] = subtract_aligned(t[1], sy);
+                    t[2] = subtract_aligned(t[2], sz);
                 }
-            };
-            target[0] = subtract_aligned(target[0], sx).clamp(VIEWMODEL_MIN_FORWARD_OFFSET_UU, 4.0);
-            target[1] = subtract_aligned(target[1], sy);
-            target[2] = subtract_aligned(target[2], sz);
-        }
+                t
+            }
+        };
         dx += target[0] * ads_w;
         dy += target[1] * ads_w;
         dz += target[2] * ads_w;
@@ -4676,7 +4771,7 @@ mod w2_tests {
     #[test]
     fn ads_rig_camera_offset_and_apply_combat_pose_to_arms_root_move_locked_rig_rigidly() {
         let expected_ads = [
-            (WeaponFamily::Pistol, [-3.5f32, -12.47, 3.85]),
+            (WeaponFamily::Pistol, [-3.5f32, -12.47, 7.35]),
             (WeaponFamily::Smg, [-4.0, -19.02, 3.02]),
             (WeaponFamily::AssaultRifle, [-4.5, -17.35, 4.04]),
             (WeaponFamily::SniperRifle, [-5.0, -19.35, 3.35]),
@@ -5952,6 +6047,110 @@ mod w2_viewmodel_feel_tests {
             max_py - min_py > 40.0,
             "Dahl Pistol reload must visibly animate in viewport, py span={:?}",
             max_py - min_py
+        );
+    }
+
+    #[test]
+    fn sprint_feel_delta_has_near_zero_roll_and_eye_socket_centers_ads_dead_on() {
+        // 1. Clean sprint feel delta: zero/NaN/negative -> zero; full sprint -> mild lower, slight downward pitch,
+        //    near-zero roll (0.03 rad instead of crooked +0.24 rad).
+        assert_eq!(native_arms_sprint_feel_delta(0.0), ([0.0; 3], [0.0; 3]));
+        assert_eq!(native_arms_sprint_feel_delta(-0.5), ([0.0; 3], [0.0; 3]));
+        assert_eq!(native_arms_sprint_feel_delta(f32::NAN), ([0.0; 3], [0.0; 3]));
+        assert_eq!(native_arms_sprint_feel_delta(f32::INFINITY), ([0.0; 3], [0.0; 3]));
+
+        let (sp, sr) = native_arms_sprint_feel_delta(1.0);
+        assert!((sp[0] - 0.5).abs() < 1e-6 && (sp[1] - (-0.8)).abs() < 1e-6 && (sp[2] - (-3.2)).abs() < 1e-6);
+        assert!((sr[0] - (-0.14)).abs() < 1e-6 && (sr[1] - (-0.06)).abs() < 1e-6);
+        assert!(
+            sr[2].abs() <= 0.03 + 1e-6,
+            "sprint roll must stay near-zero (<= 0.03 rad), got {:?}",
+            sr[2]
+        );
+        assert_eq!(native_arms_sprint_feel_delta(2.5), (sp, sr));
+
+        // 2. ViewModelSway roll amplitude stays tightly bounded (<= 0.04 rad) on hard hipfire turns.
+        let mut sway = ViewModelSway::new();
+        sway.step(1.0 / 60.0, 0.5, 0.25, 0.0);
+        let (_, sway_rot) = sway.local_offset();
+        assert!(
+            sway_rot[2].abs() <= 0.04 + 1e-6,
+            "hipfire look-sway roll must stay <= 0.04 rad, got {:?}",
+            sway_rot[2]
+        );
+
+        // 3. compute_eye_socket_camera_pos_uu + ads_rig_camera_offset_for_arms places RearSight/FrontSight
+        //    dead-center on (Y = 0, Z = 0) at ads_blend = 1.0 even with opposing native Sight_Idle Z shift.
+        use ow_assets::skeletal_lods::SkeletalSocket;
+        let mesh = ow_assets::skeletal::SkeletalMesh::new(
+            vec![ow_assets::skeletal::Bone::new(
+                "Root",
+                None,
+                ow_assets::skeletal::BoneTransform::IDENTITY,
+            )],
+            vec![
+                ow_assets::skeletal::SkinVertex::new(
+                    [0.0, 0.0, 0.0],
+                    [0.0, 0.0],
+                    0,
+                    vec![ow_assets::skeletal::Influence::new(0, 1.0)],
+                ),
+                ow_assets::skeletal::SkinVertex::new(
+                    [2.0, -35.0, 0.0],
+                    [1.0, 0.0],
+                    1,
+                    vec![ow_assets::skeletal::Influence::new(0, 1.0)],
+                ),
+                ow_assets::skeletal::SkinVertex::new(
+                    [0.0, -35.0, 8.0],
+                    [0.0, 1.0],
+                    2,
+                    vec![ow_assets::skeletal::Influence::new(0, 1.0)],
+                ),
+            ],
+            vec![0, 1, 2],
+            vec![ow_assets::skeletal::SkinSection::new(0, 0, 1)],
+            vec!["None".to_string()],
+        );
+        let native = NativeSkeletalMesh::new(
+            mesh,
+            vec![[0.0, 0.0, 1.0]; 3],
+            vec!["None".to_string()],
+            vec![
+                SkeletalSocket::new("RearSight", "Root", [0.0, 4.0, 6.5], Rotator::default(), [1.0; 3]),
+                SkeletalSocket::new("FrontSight", "Root", [0.0, -16.0, 6.5], Rotator::default(), [1.0; 3]),
+            ],
+            [0.0, -17.5, 4.0],
+            [2.0, 17.5, 4.0],
+        );
+        let assembled = native_skeletal_weapon_to_assembled(&native).expect("assembled weapon");
+        let slot = WeaponVisualSlot::from_assembled("Synth Pistol", WeaponFamily::Pistol, assembled, Vec::new())
+            .expect("slot");
+
+        // Hip-rest weapon in camera space: +90 deg yaw aligns local -Y forward -> +X, placed at [42, 12.5, -13.5].
+        let weapon_in_cam = Placement::new([42.0, 12.5, -13.5], Rotator::new(0, 16384, 0), 1.0, [1.0; 3])
+            .affine()
+            .expect("weapon_in_cam");
+        let eye_cam = compute_eye_socket_camera_pos_uu(&weapon_in_cam, &slot).expect("eye_cam");
+        // Midpoint of RearSight (y=+4, z=6.5) and FrontSight (y=-16, z=6.5) is local [0, -6, 6.5]
+        // -> rotated +90 deg yaw to [+6, 0, +6.5] + [42, 12.5, -13.5] = [48.0, 12.5, -7.0].
+        assert!((eye_cam[0] - 48.0).abs() < 1e-3, "ex={:?}", eye_cam[0]);
+        assert!((eye_cam[1] - 12.5).abs() < 1e-3, "ey={:?}", eye_cam[1]);
+        assert!((eye_cam[2] - (-7.0)).abs() < 1e-3, "ez={:?}", eye_cam[2]);
+
+        let sight_delta = [-0.5f32, -2.0, -1.25];
+        let (ads_pos, ads_rot) = ads_rig_camera_offset_for_arms(
+            WeaponFamily::Pistol,
+            CombatViewmodelPose::new(1.0, 0.0, 0.0),
+            Some(sight_delta),
+            Some(eye_cam),
+        );
+        assert_eq!(ads_rot, [0.0; 3]);
+        let final_y = eye_cam[1] + sight_delta[1] + ads_pos[1];
+        let final_z = eye_cam[2] + sight_delta[2] + ads_pos[2];
+        assert!(
+            final_y.abs() < 1e-4 && final_z.abs() < 1e-4,
+            "ADS sight must land dead-center (Y=0, Z=0), got final_y={final_y:?} final_z={final_z:?}"
         );
     }
 }
