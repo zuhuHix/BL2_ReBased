@@ -926,8 +926,20 @@ pub fn align_root_track_to_bind_convention(mesh: &SkeletalMesh, clip: &mut Bound
         return false;
     }
 
+    // When the bind root tilts the vertical axis (e.g. a 90 deg X-pitch or Maya/Max axis-conversion
+    // bind root like `PrimalBeast` / `Claptrap`), compare the exact Z-yaw-invariant upright score
+    // `z_align(q) = qz^2 + qw^2` on `q_raw = r * conj(b)` vs `q_conj = conj(r) * conj(b)`. For any
+    // pure world-Z yaw turn `q_yaw * b` across the full `0..360 deg` circle, `q_yaw` has
+    // `qz^2 + qw^2 == 1.0` while its conjugated counterpart carries large X/Y tilt (`UNVERIFIED`
+    // host heuristic).
+    let bind_unit = normalize_quat_f64(b);
+    let tilts_vertical = bind_unit.is_some_and(|bu| (bu[0] * bu[0] + bu[1] * bu[1]) > 0.05);
+    let bind_conj = bind_unit.map(quat_conj_f64);
+
     let mut sum_raw = 0.0f64;
     let mut sum_conj = 0.0f64;
+    let mut sum_z_raw = 0.0f64;
+    let mut sum_z_conj = 0.0f64;
     let mut finite_keys = 0usize;
     for k in keys.iter() {
         let r = k.rotation;
@@ -946,6 +958,12 @@ pub fn align_root_track_to_bind_convention(mesh: &SkeletalMesh, clip: &mut Bound
         .abs();
         sum_raw += dot_raw;
         sum_conj += dot_conj;
+        if let (Some(bc), Some(ru)) = (bind_conj, normalize_quat_f64(r)) {
+            let d_raw = quat_mul_f64(ru, bc);
+            let d_conj = quat_mul_f64(quat_conj_f64(ru), bc);
+            sum_z_raw += d_raw[2] * d_raw[2] + d_raw[3] * d_raw[3];
+            sum_z_conj += d_conj[2] * d_conj[2] + d_conj[3] * d_conj[3];
+        }
         finite_keys += 1;
     }
     if finite_keys == 0 {
@@ -953,7 +971,13 @@ pub fn align_root_track_to_bind_convention(mesh: &SkeletalMesh, clip: &mut Bound
     }
     let mean_raw = sum_raw / (finite_keys as f64);
     let mean_conj = sum_conj / (finite_keys as f64);
-    if mean_conj > mean_raw + 0.1 && mean_conj >= 0.85 {
+    let mean_z_raw = sum_z_raw / (finite_keys as f64);
+    let mean_z_conj = sum_z_conj / (finite_keys as f64);
+    let dot_prefers_conj = mean_conj > mean_raw + 0.1 && mean_conj >= 0.85;
+    let z_prefers_conj = tilts_vertical
+        && ((mean_z_conj > mean_z_raw + 0.25 && mean_z_conj >= 0.80)
+            || (mean_z_conj > mean_z_raw + 0.05 && mean_z_conj >= 0.95));
+    if dot_prefers_conj || z_prefers_conj {
         for k in keys.iter_mut() {
             k.rotation = conjugate(k.rotation);
         }
@@ -5840,6 +5864,63 @@ mod tests {
             "identity-root skeleton clip must remain untouched"
         );
         assert_eq!(id_clip.tracks[0].as_ref().unwrap()[0].rotation, orig_rot);
+
+        // 3. 90-deg X-pitch bind root with a conjugated clip rotating 120..180 deg around world Z:
+        //    mean quaternion dot drops below 0.85, yet yaw-invariant up alignment must conjugate it
+        //    upright (and stay idempotent afterwards).
+        let s = std::f64::consts::FRAC_1_SQRT_2;
+        let bind_x90 = [s as f32, 0.0, 0.0, s as f32];
+        let x90_mesh = SkeletalMesh::new(
+            vec![Bone::new(
+                "SynthBeastRoot",
+                None,
+                BoneTransform::new(bind_x90, [0.0, 0.0, 0.0]),
+            )],
+            vec![SkinVertex::new(
+                [0.0, 0.0, 100.0],
+                [0.0, 0.0],
+                0,
+                vec![Influence::new(0, 1.0)],
+            )],
+            vec![0, 0, 0],
+            vec![SkinSection::new(0, 0, 1)],
+            vec!["SynthMat".to_string()],
+        );
+        let bind_x90_f64 = [s, 0.0, 0.0, s];
+        let mut yaw_turn_keys = Vec::new();
+        for deg in [120.0_f64, 150.0, 180.0, 210.0] {
+            let half = 0.5 * deg.to_radians();
+            let q_yaw = [0.0, 0.0, ow_core::num::sin_f64(half), ow_core::num::cos_f64(half)];
+            let upright = quat_mul_f64(q_yaw, bind_x90_f64);
+            let stored_conj = quat_conj_f64(upright);
+            yaw_turn_keys.push(BoneTransform::new(
+                [
+                    stored_conj[0] as f32,
+                    stored_conj[1] as f32,
+                    stored_conj[2] as f32,
+                    stored_conj[3] as f32,
+                ],
+                [0.0, 0.0, 0.0],
+            ));
+        }
+        let mut turn_clip = BoundClip::new("SynthTurnShot", 30.0, 4, vec![Some(yaw_turn_keys)]);
+        assert!(
+            align_root_track_to_bind_convention(&x90_mesh, &mut turn_clip),
+            "conjugated 90-deg-X root clip with large Z-yaw turns must be conjugated upright"
+        );
+        let lup = quat_rotate_vec_f64(quat_conj_f64(bind_x90_f64), [0.0, 0.0, 1.0]);
+        for key in turn_clip.tracks[0].as_ref().unwrap() {
+            let q = normalize_quat_f64(key.rotation).expect("unit quat");
+            let up = quat_rotate_vec_f64(q, lup);
+            assert!(
+                up[2] > 0.99,
+                "aligned root key must keep mesh up along +Z across full yaw turns, got {up:?}"
+            );
+        }
+        assert!(
+            !align_root_track_to_bind_convention(&x90_mesh, &mut turn_clip),
+            "re-running align_root_track_to_bind_convention on upright yaw-turn clip must be a no-op"
+        );
     }
 
     #[test]

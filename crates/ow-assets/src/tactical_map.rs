@@ -21,8 +21,10 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use ow_core::install::{self, PathCaseError};
 use ow_package::package::{Package, PackageError};
@@ -32,6 +34,15 @@ use crate::swf_movie::{
     MAX_DECOMPRESSED_SWF_BYTES, SwfMovieError, convert_package_movie, decode_latin1,
     resolve_virtual_asset, zlib_decompress,
 };
+
+/// Maximum file byte length hashed with FNV-1a 64-bit inside cache keys so synthetic same-size
+/// in-place rewrites within one filesystem `mtime` tick never collide (`UNVERIFIED` host cache
+/// tuning constant).
+const SMALL_FILE_FINGERPRINT_LIMIT: u64 = 256 * 1024;
+
+/// Maximum number of extracted tactical map bundles retained in the process-wide bounded cache
+/// (`UNVERIFIED` host cache capacity constant).
+const TACTICAL_MAP_CACHE_MAX_ENTRIES: usize = 16;
 
 /// Established UE3 property-stream prefixes probed for level actors, streaming objects, and
 /// definitions (`tools/prepare_slice_world.py`; `UNVERIFIED` semantics).
@@ -795,43 +806,298 @@ fn is_safe_package_stem(stem: &str) -> bool {
         && !stem.bytes().any(|b| matches!(b, b'/' | b'\\' | b':' | 0x00..=0x1F))
 }
 
+// ------------------------------------------------------------------------------------------------ Bounded thread-safe cache
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct FileFingerprint {
+    path: PathBuf,
+    file_len: u64,
+    modified_nanos: i128,
+    content_hash: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct TacticalMapCacheKey {
+    cooked_dir: PathBuf,
+    stem: String,
+    persistent: FileFingerprint,
+}
+
+struct CachedTacticalMap {
+    last_used: AtomicU64,
+    streamed_levels: Vec<(String, Option<FileFingerprint>)>,
+    bundle: Arc<TacticalMapBundle>,
+    volume_meta: TacticalMapVolumeMetadata,
+}
+
+static TACTICAL_MAP_CACHE: OnceLock<RwLock<BTreeMap<TacticalMapCacheKey, CachedTacticalMap>>> =
+    OnceLock::new();
+static TACTICAL_MAP_CACHE_SEQ: AtomicU64 = AtomicU64::new(1);
+#[cfg(test)]
+static TACTICAL_MAP_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+
+fn tactical_map_cache() -> &'static RwLock<BTreeMap<TacticalMapCacheKey, CachedTacticalMap>> {
+    TACTICAL_MAP_CACHE.get_or_init(|| RwLock::new(BTreeMap::new()))
+}
+
+fn next_cache_seq() -> u64 {
+    TACTICAL_MAP_CACHE_SEQ.fetch_add(1, AtomicOrdering::Relaxed)
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3_u64);
+    }
+    hash
+}
+
+fn system_time_to_nanos(time: SystemTime) -> i128 {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(dur) => i128::try_from(dur.as_nanos()).unwrap_or(i128::MAX),
+        Err(err) => {
+            let neg = i128::try_from(err.duration().as_nanos()).unwrap_or(i128::MAX);
+            -neg
+        }
+    }
+}
+
+fn normalize_cache_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn fingerprint_file(path: &Path) -> Option<FileFingerprint> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let file_len = meta.len();
+    let modified = meta.modified().ok()?;
+    let content_hash = if file_len <= SMALL_FILE_FINGERPRINT_LIMIT {
+        let raw = std::fs::read(path).ok()?;
+        if raw.len() as u64 != file_len {
+            return None;
+        }
+        fnv1a_64(&raw)
+    } else {
+        0
+    };
+    Some(FileFingerprint {
+        path: normalize_cache_path(path),
+        file_len,
+        modified_nanos: system_time_to_nanos(modified),
+        content_hash,
+    })
+}
+
+fn cache_get_tactical_map(
+    cooked: &Path,
+    key: &TacticalMapCacheKey,
+) -> Result<Option<(TacticalMapBundle, TacticalMapVolumeMetadata)>, TacticalMapError> {
+    let candidate = {
+        let guard = tactical_map_cache()
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.get(key).map(|entry| {
+            (
+                entry.streamed_levels.clone(),
+                Arc::clone(&entry.bundle),
+                entry.volume_meta,
+            )
+        })
+    };
+    let Some((streamed_levels, bundle, volume_meta)) = candidate else {
+        return Ok(None);
+    };
+    for (sub_stem, expected_fp) in &streamed_levels {
+        let sub_file = format!("{sub_stem}.upk");
+        let current_fp = match install::resolve_child(cooked, &sub_file)? {
+            Some(path) if path.is_file() => {
+                let Some(fp) = fingerprint_file(&path) else {
+                    return Ok(None);
+                };
+                Some(fp)
+            }
+            _ => None,
+        };
+        if current_fp != *expected_fp {
+            return Ok(None);
+        }
+    }
+    {
+        let guard = tactical_map_cache()
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get(key) {
+            entry
+                .last_used
+                .store(next_cache_seq(), AtomicOrdering::Relaxed);
+        }
+    }
+    #[cfg(test)]
+    TACTICAL_MAP_CACHE_HITS.fetch_add(1, AtomicOrdering::Relaxed);
+    Ok(Some(((*bundle).clone(), volume_meta)))
+}
+
+fn cache_insert_tactical_map(
+    key: TacticalMapCacheKey,
+    streamed_levels: Vec<(String, Option<FileFingerprint>)>,
+    bundle: Arc<TacticalMapBundle>,
+    volume_meta: TacticalMapVolumeMetadata,
+) {
+    let mut guard = tactical_map_cache()
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    while guard.len() >= TACTICAL_MAP_CACHE_MAX_ENTRIES && !guard.contains_key(&key) {
+        let Some(oldest_key) = guard
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_used.load(AtomicOrdering::Relaxed))
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        guard.remove(&oldest_key);
+    }
+    guard.insert(
+        key,
+        CachedTacticalMap {
+            last_used: AtomicU64::new(next_cache_seq()),
+            streamed_levels,
+            bundle,
+            volume_meta,
+        },
+    );
+}
+
+/// Clears the process-wide bounded cache used by [`extract_tactical_map_bundle`] and
+/// [`extract_tactical_map_bundle_with_metadata`].
+pub fn clear_tactical_map_cache() {
+    if let Some(lock) = TACTICAL_MAP_CACHE.get() {
+        lock.write().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+    #[cfg(test)]
+    TACTICAL_MAP_CACHE_HITS.store(0, AtomicOrdering::Relaxed);
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LandmarkActorKind {
+    Placed,
+    PopulationPoint,
+}
+
 struct ExportIndex {
     by_path: BTreeMap<String, i32>,
-    entries: Vec<(i32, String, String, String)>,
+    level_streaming: Vec<i32>,
+    landmark_candidates: Vec<(i32, String, LandmarkActorKind)>,
+    map_infos: Vec<i32>,
+    shared_tac_map_swfs: Vec<(String, String)>,
+    population_factories_by_prefix: BTreeMap<String, Vec<i32>>,
 }
 
 impl ExportIndex {
     fn build(package: &Package) -> Result<Self, TacticalMapError> {
         let mut by_path = BTreeMap::new();
-        let mut entries = Vec::with_capacity(package.exports.len());
+        let mut level_streaming = Vec::new();
+        let mut landmark_candidates = Vec::new();
+        let mut map_infos = Vec::new();
+        let mut shared_tac_map_swfs = Vec::new();
+        let mut population_factories_by_prefix: BTreeMap<String, Vec<i32>> = BTreeMap::new();
+
+        // Resolve each distinct `obj.class` reference once instead of walking outer chains on every
+        // export in the package.
+        let mut class_names: Vec<(String, String)> = Vec::new();
+        let mut class_ref_to_id: BTreeMap<i32, usize> = BTreeMap::new();
+
         for raw_idx in 1..=package.exports.len() {
             let idx = raw_idx as i32;
             let obj = package.object(idx)?;
             let path = package.path_of(idx)?;
-            let full_class = if obj.class == 0 {
-                "Class".to_string()
+            let class_id = if let Some(&id) = class_ref_to_id.get(&obj.class) {
+                id
             } else {
-                package.path_of(obj.class)?
+                let full_class = if obj.class == 0 {
+                    "Class".to_string()
+                } else {
+                    package.path_of(obj.class)?
+                };
+                let short_class = full_class
+                    .rsplit_once('.')
+                    .map_or(full_class.as_str(), |(_, tail)| tail)
+                    .to_string();
+                let id = class_names.len();
+                class_names.push((full_class, short_class));
+                class_ref_to_id.insert(obj.class, id);
+                id
             };
-            let short_class = full_class
-                .rsplit_once('.')
-                .map_or(full_class.as_str(), |(_, tail)| tail)
-                .to_string();
-            by_path.insert(path.clone(), idx);
-            entries.push((idx, path, full_class, short_class));
+            let (full_class, short_class) = &class_names[class_id];
+
+            if full_class.starts_with("Engine.LevelStreaming") {
+                level_streaming.push(idx);
+            }
+            if full_class == "WillowGame.WillowMapInfo" {
+                map_infos.push(idx);
+            }
+            if full_class == "GFxUI.SwfMovie"
+                && let Some(shared_name) = path.strip_prefix("SharedWillowTacMaps.")
+                && !shared_name.is_empty()
+            {
+                shared_tac_map_swfs.push((path.clone(), shared_name.to_string()));
+            }
+            if full_class.contains("PopulationFactory") {
+                for (dot_pos, byte) in path.bytes().enumerate() {
+                    if byte == b'.' {
+                        population_factories_by_prefix
+                            .entry(path[..dot_pos].to_string())
+                            .or_default()
+                            .push(idx);
+                    }
+                }
+            }
+            if path.starts_with(PERSISTENT_LEVEL_PREFIX)
+                && path.bytes().filter(|&b| b == b'.').count() == 2
+            {
+                if PLACED_ACTOR_CLASSES.contains(&short_class.as_str()) {
+                    landmark_candidates.push((idx, path.clone(), LandmarkActorKind::Placed));
+                } else if short_class == "WillowPopulationOpportunityPoint" {
+                    landmark_candidates.push((
+                        idx,
+                        path.clone(),
+                        LandmarkActorKind::PopulationPoint,
+                    ));
+                }
+            }
+
+            by_path.insert(path, idx);
         }
-        Ok(Self { by_path, entries })
+        Ok(Self {
+            by_path,
+            level_streaming,
+            landmark_candidates,
+            map_infos,
+            shared_tac_map_swfs,
+            population_factories_by_prefix,
+        })
     }
 }
 
+struct LoadedLevelPackages {
+    levels: Vec<(String, Arc<Package>, ExportIndex)>,
+    streamed_level_fps: Vec<(String, Option<FileFingerprint>)>,
+    all_fingerprints_valid: bool,
+}
+
 /// Discovers the persistent level plus all streamed sub-levels named by `Engine.LevelStreaming*`
-/// exports (`PackageName`) via BFS, skipping missing optional packages cleanly.
+/// exports (`PackageName`) via BFS, building each level's single-pass [`ExportIndex`] once and
+/// skipping missing optional packages cleanly.
 fn load_level_packages(
     cooked: &Path,
     persistent_name: &str,
     persistent: Arc<Package>,
-) -> Result<Vec<(String, Arc<Package>)>, TacticalMapError> {
-    let mut loaded: Vec<(String, Arc<Package>)> = Vec::new();
+) -> Result<LoadedLevelPackages, TacticalMapError> {
+    let mut loaded: Vec<(String, Arc<Package>, ExportIndex)> = Vec::new();
+    let mut streamed_level_fps: Vec<(String, Option<FileFingerprint>)> = Vec::new();
+    let mut all_fingerprints_valid = true;
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut queue: VecDeque<(String, Arc<Package>)> = VecDeque::new();
 
@@ -839,16 +1105,8 @@ fn load_level_packages(
     queue.push_back((persistent_name.to_string(), persistent));
 
     while let Some((level_name, pkg)) = queue.pop_front() {
-        for raw_idx in 1..=pkg.exports.len() {
-            let idx = raw_idx as i32;
-            let obj = pkg.object(idx)?;
-            if obj.class == 0 {
-                continue;
-            }
-            let full_class = pkg.path_of(obj.class)?;
-            if !full_class.starts_with("Engine.LevelStreaming") {
-                continue;
-            }
+        let exports = ExportIndex::build(&pkg)?;
+        for &idx in &exports.level_streaming {
             let Ok(props) = read_export_props(&pkg, idx, false) else {
                 continue;
             };
@@ -866,14 +1124,24 @@ fn load_level_packages(
             if let Some(path) = install::resolve_child(cooked, &file_name)?
                 && path.is_file()
             {
+                match fingerprint_file(&path) {
+                    Some(fp) => streamed_level_fps.push((stream_name.to_string(), Some(fp))),
+                    None => all_fingerprints_valid = false,
+                }
                 let sub_pkg = Package::load(&path)?;
                 queue.push_back((stream_name.to_string(), sub_pkg));
+            } else {
+                streamed_level_fps.push((stream_name.to_string(), None));
             }
         }
-        loaded.push((level_name, pkg));
+        loaded.push((level_name, pkg, exports));
     }
 
-    Ok(loaded)
+    Ok(LoadedLevelPackages {
+        levels: loaded,
+        streamed_level_fps,
+        all_fingerprints_valid,
+    })
 }
 
 /// Computes the world XY centre and optional scale/north metadata (`UnrealUnitsPerPixel`,
@@ -1063,18 +1331,15 @@ fn combine_volume_centre(
 
 /// Resolves `PopulationDef` -> `PopulationFactory*` -> `InteractiveObjectDefinition` (or
 /// `ObjectBalanceDefinition.DefaultInteractiveObject`), matching
-/// `tools/prepare_minimap.py::population_definition`.
+/// `tools/prepare_minimap.py::population_definition` via the prebuilt prefix index.
 fn population_definition(
     package: &Package,
     exports: &ExportIndex,
     popdef: &str,
 ) -> Option<String> {
-    let prefix = format!("{popdef}.");
-    for (idx, path, full_class, _) in &exports.entries {
-        if !path.starts_with(&prefix) || !full_class.contains("PopulationFactory") {
-            continue;
-        }
-        let Ok(props) = read_export_props(package, *idx, false) else {
+    let candidates = exports.population_factories_by_prefix.get(popdef)?;
+    for &idx in candidates {
+        let Ok(props) = read_export_props(package, idx, false) else {
             continue;
         };
         let mut definition = prop_object_path(package, &props, "InteractiveObjectDefinition");
@@ -1115,6 +1380,11 @@ pub fn extract_tactical_map_bundle(
 /// Extracts both [`TacticalMapBundle`] and [`TacticalMapVolumeMetadata`] (including optional
 /// `UnrealUnitsPerPixel` and `NorthOffsetInDegreesClockwise` properties on
 /// `WillowTacticalMapVolume`) for `map_name`.
+///
+/// Results are cached in a bounded thread-safe process-wide table keyed by normalized `cooked`
+/// directory, normalized map stem, persistent package fingerprint (path, length, `mtime`, and
+/// FNV-1a 64-bit digest for files `<= 256 KiB`), and validated against all discovered streamed
+/// sub-level fingerprints. Errors are never cached.
 pub fn extract_tactical_map_bundle_with_metadata(
     cooked: &Path,
     map_name: &str,
@@ -1128,48 +1398,69 @@ pub fn extract_tactical_map_bundle_with_metadata(
     let file_name = format!("{stem}.upk");
     let persistent_path =
         install::resolve_child(cooked, &file_name)?.unwrap_or_else(|| cooked.join(&file_name));
+    let cache_key = fingerprint_file(&persistent_path).map(|persistent| TacticalMapCacheKey {
+        cooked_dir: normalize_cache_path(cooked),
+        stem: stem.to_string(),
+        persistent,
+    });
+    if let Some(ref key) = cache_key
+        && let Some(cached) = cache_get_tactical_map(cooked, key)?
+    {
+        return Ok(cached);
+    }
+
     let persistent = Package::load(&persistent_path)?;
-    let levels = load_level_packages(cooked, stem, Arc::clone(&persistent))?;
+    let loaded_levels = load_level_packages(cooked, stem, Arc::clone(&persistent))?;
 
     let mut landmarks: Vec<MapLandmark> = Vec::new();
     let mut movie_path: Option<String> = None;
     let mut volume_meta: Option<TacticalMapVolumeMetadata> = None;
     let mut display_name: Option<String> = None;
 
-    for (level_name, pkg) in &levels {
-        let exports = ExportIndex::build(pkg)?;
+    for (level_name, pkg, exports) in &loaded_levels.levels {
+        let mut popdef_cache: BTreeMap<String, Option<String>> = BTreeMap::new();
+        let mut icon_cache: BTreeMap<String, Option<MapLandmarkKind>> = BTreeMap::new();
 
-        // 1. Collect placed interactive objects and population opportunity points.
-        for (idx, path, _, short_class) in &exports.entries {
-            if !path.starts_with(PERSISTENT_LEVEL_PREFIX)
-                || path.bytes().filter(|&b| b == b'.').count() != 2
-            {
-                continue;
-            }
-            let (actor_props, definition, source) = if PLACED_ACTOR_CLASSES.contains(&short_class.as_str()) {
-                let Ok(props) = read_export_props(pkg, *idx, false) else {
-                    continue;
-                };
-                let def = prop_object_path(pkg, &props, "InteractiveObjectDefinition");
-                (props, def, format!("{level_name}:{path}"))
-            } else if short_class == "WillowPopulationOpportunityPoint" {
-                let Ok(props) = read_export_props(pkg, *idx, false) else {
-                    continue;
-                };
-                let popdef = prop_object_path(pkg, &props, "PopulationDef");
-                let def = popdef
-                    .as_deref()
-                    .and_then(|pd| population_definition(pkg, &exports, pd));
-                let pop_label = popdef.as_deref().unwrap_or("None");
-                (props, def, format!("{level_name}:{path} ({pop_label})"))
-            } else {
-                continue;
+        // 1. Collect placed interactive objects and population opportunity points from the
+        //    single-pass export index.
+        for (idx, path, actor_kind) in &exports.landmark_candidates {
+            let (actor_props, definition, source) = match actor_kind {
+                LandmarkActorKind::Placed => {
+                    let Ok(props) = read_export_props(pkg, *idx, false) else {
+                        continue;
+                    };
+                    let def = prop_object_path(pkg, &props, "InteractiveObjectDefinition");
+                    (props, def, format!("{level_name}:{path}"))
+                }
+                LandmarkActorKind::PopulationPoint => {
+                    let Ok(props) = read_export_props(pkg, *idx, false) else {
+                        continue;
+                    };
+                    let popdef = prop_object_path(pkg, &props, "PopulationDef");
+                    let def = popdef.as_deref().and_then(|pd| {
+                        if let Some(cached) = popdef_cache.get(pd) {
+                            return cached.clone();
+                        }
+                        let resolved = population_definition(pkg, exports, pd);
+                        popdef_cache.insert(pd.to_string(), resolved.clone());
+                        resolved
+                    });
+                    let pop_label = popdef.as_deref().unwrap_or("None");
+                    (props, def, format!("{level_name}:{path} ({pop_label})"))
+                }
             };
 
             let Some(def_path) = definition else {
                 continue;
             };
-            let Some(kind) = compass_icon_for_definition(pkg, &exports, &def_path) else {
+            let kind = if let Some(&cached) = icon_cache.get(&def_path) {
+                cached
+            } else {
+                let resolved = compass_icon_for_definition(pkg, exports, &def_path);
+                icon_cache.insert(def_path.clone(), resolved);
+                resolved
+            };
+            let Some(kind) = kind else {
                 continue;
             };
             landmarks.push(MapLandmark {
@@ -1182,11 +1473,8 @@ pub fn extract_tactical_map_bundle_with_metadata(
 
         // 2. Locate WillowMapInfo (TacticalMapMovie + TacticalMapVolume).
         if movie_path.is_none() {
-            for (idx, _, full_class, _) in &exports.entries {
-                if full_class != "WillowGame.WillowMapInfo" {
-                    continue;
-                }
-                let Ok(info_props) = read_export_props(pkg, *idx, false) else {
+            for &idx in &exports.map_infos {
+                let Ok(info_props) = read_export_props(pkg, idx, false) else {
                     continue;
                 };
                 let Some(movie) = prop_object_path(pkg, &info_props, "TacticalMapMovie") else {
@@ -1195,7 +1483,7 @@ pub fn extract_tactical_map_bundle_with_metadata(
                 let Some(volume) = prop_object_path(pkg, &info_props, "TacticalMapVolume") else {
                     continue;
                 };
-                let meta = compute_volume_metadata(pkg, &exports, &volume)?;
+                let meta = compute_volume_metadata(pkg, exports, &volume)?;
                 if display_name.is_none() {
                     for candidate in ["DisplayName", "FriendlyName", "LevelName"] {
                         if let Some(val) = prop_string_like(&info_props, candidate)
@@ -1231,19 +1519,16 @@ pub fn extract_tactical_map_bundle_with_metadata(
     }
 
     // 3. Convert the tactical map SwfMovie (with its external <Movie>_I1 Texture2D embedded via
-    //    `swf_movie::convert_package_movie`) and every `SharedWillowTacMaps.*` library movie.
+    //    `swf_movie::convert_package_movie`) and every `SharedWillowTacMaps.*` library movie using
+    //    the already-built persistent level `ExportIndex` (`levels[0]`).
     let map_swf = convert_package_movie(&persistent, &movie_path, cooked, None, None)?;
     let fog_blobs = parse_fog_blobs(&map_swf.bytes)?;
 
     let mut virtual_assets = BTreeMap::new();
     virtual_assets.insert(format!("{owner}/{name}.swf"), map_swf.bytes);
 
-    let persistent_exports = ExportIndex::build(&persistent)?;
-    for (_, path, full_class, _) in &persistent_exports.entries {
-        if full_class == "GFxUI.SwfMovie"
-            && let Some(shared_name) = path.strip_prefix("SharedWillowTacMaps.")
-            && !shared_name.is_empty()
-        {
+    if let Some((_, _, persistent_exports)) = loaded_levels.levels.first() {
+        for (path, shared_name) in &persistent_exports.shared_tac_map_swfs {
             let shared_swf = convert_package_movie(&persistent, path, cooked, None, None)?;
             virtual_assets.insert(
                 format!("SharedWillowTacMaps/{shared_name}.swf"),
@@ -1255,18 +1540,27 @@ pub fn extract_tactical_map_bundle_with_metadata(
     let display_name = display_name.unwrap_or_else(|| normalize_display_name(stem));
     let movie_url = format!("/ package/{owner}/{name}");
 
-    Ok((
-        TacticalMapBundle {
-            map_name: stem.to_string(),
-            display_name,
-            movie_url,
-            centre: volume_meta.centre,
-            fog_blobs,
-            landmarks,
-            virtual_assets,
-        },
-        volume_meta,
-    ))
+    let bundle = TacticalMapBundle {
+        map_name: stem.to_string(),
+        display_name,
+        movie_url,
+        centre: volume_meta.centre,
+        fog_blobs,
+        landmarks,
+        virtual_assets,
+    };
+    if loaded_levels.all_fingerprints_valid
+        && let Some(key) = cache_key
+    {
+        cache_insert_tactical_map(
+            key,
+            loaded_levels.streamed_level_fps,
+            Arc::new(bundle.clone()),
+            volume_meta,
+        );
+    }
+
+    Ok((bundle, volume_meta))
 }
 
 // ------------------------------------------------------------------------------------------------ Tests
@@ -1748,6 +2042,393 @@ mod tests {
             combine_volume_centre([10.0, -20.0, 0.0], -4.0, 6.0, 10.0, 30.0, "Synth.Volume")
                 .unwrap(),
             [11.0, 0.0]
+        );
+    }
+
+    fn global_cache_test_guard() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    struct ScratchDir(PathBuf);
+
+    impl ScratchDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "ow_tactical_map_cache_{label}_{}_{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn build_synthetic_persistent_map_bytes(
+        display_name: &str,
+        vol_loc_x: f32,
+        sub_level_name: Option<&str>,
+        extra_volume_transform: Option<&str>,
+    ) -> Vec<u8> {
+        let mut b = PackageBuilder::new_empty();
+        let imp_core = b.add_import("Core", "Package", 0, "Core");
+        let cls_pkg = b.add_import("Core", "Class", imp_core, "Package");
+        let imp_engine = b.add_import("Core", "Package", 0, "Engine");
+        let imp_willow = b.add_import("Core", "Package", 0, "WillowGame");
+        let imp_gfx = b.add_import("Core", "Package", 0, "GFxUI");
+
+        let cls_world = b.add_import("Core", "Class", imp_engine, "World");
+        let cls_level = b.add_import("Core", "Class", imp_engine, "Level");
+        let cls_brush = b.add_import("Core", "Class", imp_engine, "BrushComponent");
+        let cls_stream = b.add_import("Core", "Class", imp_engine, "LevelStreamingKismet");
+        let cls_vol = b.add_import("Core", "Class", imp_willow, "WillowTacticalMapVolume");
+        let cls_info = b.add_import("Core", "Class", imp_willow, "WillowMapInfo");
+        let cls_ft = b.add_import("Core", "Class", imp_willow, "FastTravelStation");
+        let cls_iodef = b.add_import("Core", "Class", imp_willow, "InteractiveObjectDefinition");
+        let cls_swf = b.add_import("Core", "Class", imp_gfx, "SwfMovie");
+
+        let world = b.add_export(cls_world, "TheWorld", Vec::new());
+        let plevel = b.add_export_with(Export {
+            outer: world,
+            ..Export::new(cls_level, "PersistentLevel", Vec::new())
+        });
+
+        // BrushComponent + WillowTacticalMapVolume
+        let elem_box = fixed_box([-100.0, -200.0, 0.0], [300.0, 600.0, 10.0]);
+        let elem_tag = b.struct_tag("ElemBox", "Box", &elem_box);
+        let elem_struct = struct_body(&[elem_tag], &mut b);
+        let convex_arr = b.array_tag("ConvexElems", 1, &elem_struct);
+        let agg_struct = struct_body(&[convex_arr], &mut b);
+        let agg_tag = b.struct_tag("BrushAggGeom", "KAggregateGeom", &agg_struct);
+        let brush_payload = net_index_payload(&[agg_tag], &mut b);
+        let brush_idx = b.add_export_with(Export {
+            outer: plevel,
+            ..Export::new(cls_brush, "BrushComponent_0", brush_payload)
+        });
+
+        let loc = fixed_vector(vol_loc_x, -500.0, 0.0);
+        let mut vol_tags = vec![
+            b.object_tag("BrushComponent", brush_idx),
+            b.struct_tag("Location", "Vector", &loc),
+            b.float_tag("UnrealUnitsPerPixel", 48.0),
+            b.float_tag("NorthOffsetInDegreesClockwise", 15.0),
+        ];
+        if let Some(forbidden) = extra_volume_transform {
+            vol_tags.push(b.float_tag(forbidden, 2.0));
+        }
+        let vol_payload = net_index_payload(&vol_tags, &mut b);
+        let vol_idx = b.add_export_with(Export {
+            outer: plevel,
+            ..Export::new(cls_vol, "WillowTacticalMapVolume_0", vol_payload)
+        });
+
+        // Map SwfMovie with one PlaceObject2 fog blob ("SYNTH_PWDA_0") + SharedWillowTacMaps SWF
+        let mut po2 = vec![0x20u8];
+        po2.extend_from_slice(&1u16.to_le_bytes());
+        po2.extend_from_slice(b"SYNTH_PWDA_0\0");
+        let map_swf_raw = build_synthetic_swf(&[(SWF_TAG_PLACE_OBJECT2, &po2)]);
+        let grp_map_ui = b.add_export(cls_pkg, "UI_TacticalMap_Synth", Vec::new());
+        let map_swf_tag = b.array_tag("RawData", map_swf_raw.len() as i32, &map_swf_raw);
+        let map_swf_payload = net_index_payload(&[map_swf_tag], &mut b);
+        let map_swf_idx = b.add_export_with(Export {
+            outer: grp_map_ui,
+            ..Export::new(cls_swf, "SynthMap_P", map_swf_payload)
+        });
+
+        let shared_swf_raw = build_synthetic_swf(&[]);
+        let grp_shared = b.add_export(cls_pkg, "SharedWillowTacMaps", Vec::new());
+        let shared_swf_tag = b.array_tag("RawData", shared_swf_raw.len() as i32, &shared_swf_raw);
+        let shared_swf_payload = net_index_payload(&[shared_swf_tag], &mut b);
+        let _shared_swf_idx = b.add_export_with(Export {
+            outer: grp_shared,
+            ..Export::new(cls_swf, "SharedIcons", shared_swf_payload)
+        });
+
+        // WillowMapInfo pointing to the SwfMovie and TacticalMapVolume
+        let info_payload = net_index_payload(
+            &[
+                b.object_tag("TacticalMapMovie", map_swf_idx),
+                b.object_tag("TacticalMapVolume", vol_idx),
+                b.str_tag("DisplayName", display_name),
+            ],
+            &mut b,
+        );
+        let _info_idx = b.add_export_with(Export {
+            outer: plevel,
+            ..Export::new(cls_info, "WillowMapInfo_0", info_payload)
+        });
+
+        // Placed FastTravelStation landmark
+        let grp_defs = b.add_export(cls_pkg, "SynthDefs", Vec::new());
+        let ft_def_payload = net_index_payload(
+            &[b.enum_tag("CompassIcon", "ERadarIconType", "RadarIconType_TravelStation")],
+            &mut b,
+        );
+        let ft_def_idx = b.add_export_with(Export {
+            outer: grp_defs,
+            ..Export::new(cls_iodef, "IODef_FastTravel", ft_def_payload)
+        });
+        let ft_loc = fixed_vector(10.0, 20.0, 30.0);
+        let ft_payload = net_index_payload(
+            &[
+                b.object_tag("InteractiveObjectDefinition", ft_def_idx),
+                b.struct_tag("Location", "Vector", &ft_loc),
+            ],
+            &mut b,
+        );
+        let _ft_actor = b.add_export_with(Export {
+            outer: plevel,
+            ..Export::new(cls_ft, "FastTravelStation_0", ft_payload)
+        });
+
+        if let Some(sub_name) = sub_level_name {
+            let stream_payload =
+                net_index_payload(&[b.name_tag("PackageName", sub_name)], &mut b);
+            let _stream_idx = b.add_export_with(Export {
+                outer: plevel,
+                ..Export::new(cls_stream, "LevelStreamingKismet_0", stream_payload)
+            });
+        }
+
+        b.build()
+    }
+
+    fn build_synthetic_sublevel_map_bytes(pop_loc_x: f32) -> Vec<u8> {
+        let mut b = PackageBuilder::new_empty();
+        let imp_core = b.add_import("Core", "Package", 0, "Core");
+        let cls_pkg = b.add_import("Core", "Class", imp_core, "Package");
+        let imp_engine = b.add_import("Core", "Package", 0, "Engine");
+        let imp_willow = b.add_import("Core", "Package", 0, "WillowGame");
+
+        let cls_world = b.add_import("Core", "Class", imp_engine, "World");
+        let cls_level = b.add_import("Core", "Class", imp_engine, "Level");
+        let cls_pop_pt = b.add_import("Core", "Class", imp_willow, "WillowPopulationOpportunityPoint");
+        let cls_pop_def = b.add_import("Core", "Class", imp_willow, "PopulationDefinition");
+        let cls_pop_fac = b.add_import(
+            "Core",
+            "Class",
+            imp_willow,
+            "PopulationFactoryInteractiveObject",
+        );
+        let cls_iodef = b.add_import("Core", "Class", imp_willow, "InteractiveObjectDefinition");
+
+        let world = b.add_export(cls_world, "TheWorld", Vec::new());
+        let plevel = b.add_export_with(Export {
+            outer: world,
+            ..Export::new(cls_level, "PersistentLevel", Vec::new())
+        });
+
+        let grp_pop = b.add_export(cls_pkg, "SynthPop", Vec::new());
+        let shop_def_payload = net_index_payload(
+            &[b.enum_tag("CompassIcon", "ERadarIconType", "RadarIconType_Shop")],
+            &mut b,
+        );
+        let shop_def_idx = b.add_export_with(Export {
+            outer: grp_pop,
+            ..Export::new(cls_iodef, "IODef_Vendor", shop_def_payload)
+        });
+
+        let pop_def_payload = net_index_payload(&[], &mut b);
+        let pop_def_idx = b.add_export_with(Export {
+            outer: grp_pop,
+            ..Export::new(cls_pop_def, "PopDef_Vendor", pop_def_payload)
+        });
+        let fac_payload = net_index_payload(
+            &[b.object_tag("InteractiveObjectDefinition", shop_def_idx)],
+            &mut b,
+        );
+        let _fac_idx = b.add_export_with(Export {
+            outer: pop_def_idx,
+            ..Export::new(cls_pop_fac, "PopulationFactoryInteractiveObject_0", fac_payload)
+        });
+
+        let pop_loc = fixed_vector(pop_loc_x, 40.0, 5.0);
+        let pop_pt_payload = net_index_payload(
+            &[
+                b.object_tag("PopulationDef", pop_def_idx),
+                b.struct_tag("Location", "Vector", &pop_loc),
+            ],
+            &mut b,
+        );
+        let _pop_pt = b.add_export_with(Export {
+            outer: plevel,
+            ..Export::new(cls_pop_pt, "WillowPopulationOpportunityPoint_0", pop_pt_payload)
+        });
+
+        b.build()
+    }
+
+    #[test]
+    fn synthetic_tactical_map_cache_hit_identity_and_same_size_rewrite_invalidation() {
+        let _guard = global_cache_test_guard();
+        clear_tactical_map_cache();
+
+        let dir = ScratchDir::new("hit_inval");
+        std::fs::create_dir_all(dir.0.join("sub")).expect("create sub dir");
+        let persistent_path = dir.0.join("SynthMap_P.upk");
+        let sublevel_path = dir.0.join("SynthMap_Sub.upk");
+        let unnormalized_cooked = dir.0.join("sub").join("..");
+
+        let p_v1 = build_synthetic_persistent_map_bytes(
+            "Synth Alpha",
+            1000.0,
+            Some("SynthMap_Sub"),
+            None,
+        );
+        let p_v2 = build_synthetic_persistent_map_bytes(
+            "Synth Omega",
+            2000.0,
+            Some("SynthMap_Sub"),
+            None,
+        );
+        assert_eq!(p_v1.len(), p_v2.len(), "persistent rewrite must be same size");
+
+        let s_v1 = build_synthetic_sublevel_map_bytes(50.0);
+        let s_v2 = build_synthetic_sublevel_map_bytes(95.0);
+        assert_eq!(s_v1.len(), s_v2.len(), "sublevel rewrite must be same size");
+
+        std::fs::write(&persistent_path, &p_v1).expect("write persistent v1");
+        std::fs::write(&sublevel_path, &s_v1).expect("write sublevel v1");
+
+        let (first_bundle, first_meta) =
+            extract_tactical_map_bundle_with_metadata(&dir.0, "SynthMap_P")
+                .expect("first tactical map extract");
+        assert_eq!(TACTICAL_MAP_CACHE_HITS.load(AtomicOrdering::Relaxed), 0);
+        assert_eq!(first_bundle.display_name, "Synth Alpha");
+        assert_eq!(first_bundle.centre, [1100.0, -300.0]);
+        assert_eq!(first_meta.unreal_units_per_pixel, 48.0);
+        assert_eq!(first_meta.north_offset_in_degrees_clockwise, 15.0);
+        assert_eq!(first_bundle.fog_blobs, vec!["SYNTH_PWDA_0".to_string()]);
+        assert_eq!(first_bundle.landmarks.len(), 2);
+        assert_eq!(first_bundle.landmarks[0].kind, MapLandmarkKind::FastTravel);
+        assert_eq!(first_bundle.landmarks[1].kind, MapLandmarkKind::Shop);
+        assert_eq!(first_bundle.landmarks[1].location, [50.0, 40.0, 5.0]);
+        assert!(
+            first_bundle
+                .virtual_assets
+                .contains_key("SharedWillowTacMaps/SharedIcons.swf")
+        );
+
+        // Repeat call through unnormalized cooked dir + `.upk` suffix must hit cache identically.
+        let second_bundle = extract_tactical_map_bundle(&unnormalized_cooked, "SynthMap_P.upk")
+            .expect("second tactical map extract");
+        assert_eq!(first_bundle, second_bundle);
+        assert_eq!(TACTICAL_MAP_CACHE_HITS.load(AtomicOrdering::Relaxed), 1);
+
+        // Same-size in-place rewrite of persistent `.upk` invalidates immediately.
+        std::fs::write(&persistent_path, &p_v2).expect("rewrite persistent v2");
+        let (third_bundle, _) = extract_tactical_map_bundle_with_metadata(&dir.0, "SynthMap_P")
+            .expect("third extract after persistent rewrite");
+        assert_eq!(TACTICAL_MAP_CACHE_HITS.load(AtomicOrdering::Relaxed), 1);
+        assert_eq!(third_bundle.display_name, "Synth Omega");
+        assert_eq!(third_bundle.centre, [2100.0, -300.0]);
+
+        // Same-size in-place rewrite of ONLY the streamed sub-level invalidates too.
+        std::fs::write(&sublevel_path, &s_v2).expect("rewrite sublevel v2");
+        let (fourth_bundle, _) = extract_tactical_map_bundle_with_metadata(&dir.0, "SynthMap_P")
+            .expect("fourth extract after sublevel rewrite");
+        assert_eq!(TACTICAL_MAP_CACHE_HITS.load(AtomicOrdering::Relaxed), 1);
+        assert_eq!(fourth_bundle.landmarks[1].location, [95.0, 40.0, 5.0]);
+
+        // Repeat call now hits with the updated sublevel state.
+        let fifth_bundle =
+            extract_tactical_map_bundle(&dir.0, "SynthMap_P").expect("fifth cached extract");
+        assert_eq!(fourth_bundle, fifth_bundle);
+        assert_eq!(TACTICAL_MAP_CACHE_HITS.load(AtomicOrdering::Relaxed), 2);
+
+        clear_tactical_map_cache();
+        assert_eq!(
+            tactical_map_cache()
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            0
+        );
+    }
+
+    #[test]
+    fn synthetic_tactical_map_cache_preserves_strict_errors() {
+        let _guard = global_cache_test_guard();
+        clear_tactical_map_cache();
+
+        let dir = ScratchDir::new("errors");
+        let persistent_path = dir.0.join("SynthErr_P.upk");
+        let sublevel_path = dir.0.join("SynthErr_Sub.upk");
+
+        // 1. Missing persistent package fails cleanly without caching.
+        let missing_err = extract_tactical_map_bundle(&dir.0, "SynthErr_P")
+            .expect_err("missing map package must fail");
+        assert_eq!(missing_err, TacticalMapError::Package(PackageError::Open));
+        assert_eq!(
+            tactical_map_cache()
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .len(),
+            0
+        );
+
+        // 2. Populate cache with valid persistent + sub-level packages.
+        let valid_p = build_synthetic_persistent_map_bytes(
+            "Valid Map",
+            100.0,
+            Some("SynthErr_Sub"),
+            None,
+        );
+        let valid_s = build_synthetic_sublevel_map_bytes(25.0);
+        std::fs::write(&persistent_path, &valid_p).expect("write valid persistent");
+        std::fs::write(&sublevel_path, &valid_s).expect("write valid sublevel");
+        let ok_bundle =
+            extract_tactical_map_bundle(&dir.0, "SynthErr_P").expect("valid map must succeed");
+        assert_eq!(ok_bundle.landmarks.len(), 2);
+
+        // 3. Overwrite streamed sub-level with same-size corrupt bytes -> must fail strictly.
+        let corrupt_sub = vec![0xBAu8; valid_s.len()];
+        std::fs::write(&sublevel_path, &corrupt_sub).expect("write corrupt sublevel");
+        let sub_err = extract_tactical_map_bundle(&dir.0, "SynthErr_P")
+            .expect_err("corrupt streamed sub-level must fail strictly");
+        assert!(
+            matches!(sub_err, TacticalMapError::Package(_)),
+            "expected Package error on corrupt sublevel, got {sub_err:?}"
+        );
+
+        // Restore valid sub-level, then overwrite persistent with same-size corrupt bytes.
+        std::fs::write(&sublevel_path, &valid_s).expect("restore valid sublevel");
+        let corrupt_p = vec![0xCDu8; valid_p.len()];
+        std::fs::write(&persistent_path, &corrupt_p).expect("write corrupt persistent");
+        let p_err = extract_tactical_map_bundle(&dir.0, "SynthErr_P")
+            .expect_err("corrupt persistent package must fail strictly");
+        assert!(
+            matches!(p_err, TacticalMapError::Package(_)),
+            "expected Package error on corrupt persistent, got {p_err:?}"
+        );
+
+        // 4. Unsupported volume transform (`DrawScale`) fails strictly and is never cached.
+        let bad_vol = build_synthetic_persistent_map_bytes(
+            "Bad Volume",
+            100.0,
+            None,
+            Some("DrawScale"),
+        );
+        std::fs::write(&persistent_path, &bad_vol).expect("write unsupported volume map");
+        let vol_err = extract_tactical_map_bundle(&dir.0, "SynthErr_P")
+            .expect_err("unsupported DrawScale transform must fail strictly");
+        assert!(
+            matches!(
+                vol_err,
+                TacticalMapError::VolumeTransformUnsupported { ref property, .. }
+                    if property == "DrawScale"
+            ),
+            "expected VolumeTransformUnsupported(DrawScale), got {vol_err:?}"
         );
     }
 

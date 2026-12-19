@@ -21,6 +21,8 @@
 
 use std::fmt;
 use std::path::Path;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ow_core::install;
 use ow_core::num::{acos_f64, cos_f64, sin_f64, sqrt_f64};
@@ -30,6 +32,19 @@ use ow_package::reader::{ReadError, Reader};
 
 use crate::animation::{AnimSequence, AnimSet, RawKey};
 use crate::skeletal::conjugate;
+
+/// Minimum export batch length required before [`decode_anim_sequences_parallel`] fans out across
+/// scoped worker threads.
+pub const PARALLEL_ANIM_DECODE_MIN_EXPORTS: usize = 4;
+
+/// Upper bound on concurrent scoped worker threads for [`decode_anim_sequences_parallel`]
+/// (host heuristic, **UNVERIFIED**).
+const MAX_ANIM_DECODE_WORKERS: usize = 8;
+
+/// Wave size used by [`load_anim_set`] when calling [`decode_anim_sequences_parallel`] so parallel
+/// workers stay saturated while capping peak in-flight key memory and stopping promptly on early
+/// errors or cumulative key-budget overflow.
+const LOAD_ANIM_SET_BATCH: usize = 16;
 
 /// Standard UE3 property stream byte offset for `AnimSet` and `AnimSequence` exports.
 pub const ANIM_PROPERTY_OFFSET: usize = 4;
@@ -282,12 +297,17 @@ impl ArrayTyper for AnimArrayTyper {
     }
 }
 
-fn export_class_name(pkg: &Package, export_ref: i32) -> Result<String, AnimSeqError> {
+fn export_class_str(pkg: &Package, export_ref: i32) -> Result<&str, AnimSeqError> {
     let entry = pkg.object(export_ref)?;
     if entry.class == 0 {
-        return Ok("Class".to_string());
+        return Ok("Class");
     }
-    Ok(pkg.object(entry.class)?.name.clone())
+    Ok(pkg.object(entry.class)?.name.as_str())
+}
+
+#[cfg(test)]
+fn export_class_name(pkg: &Package, export_ref: i32) -> Result<String, AnimSeqError> {
+    Ok(export_class_str(pkg, export_ref)?.to_string())
 }
 
 fn find_prop<'a>(entries: &'a [PropEntry], name: &str) -> Option<&'a PropEntry> {
@@ -296,8 +316,8 @@ fn find_prop<'a>(entries: &'a [PropEntry], name: &str) -> Option<&'a PropEntry> 
         .find(|e| e.index == 0 && e.name.eq_ignore_ascii_case(name))
 }
 
-fn parse_key_encoding(entries: &[PropEntry]) -> Result<KeyEncodingFormat, AnimSeqError> {
-    match find_prop(entries, "KeyEncodingFormat") {
+fn parse_key_encoding_entry(entry: Option<&PropEntry>) -> Result<KeyEncodingFormat, AnimSeqError> {
+    match entry {
         None => Ok(KeyEncodingFormat::ConstantKeyLerp),
         Some(e) => match &e.value {
             PropValue::Enum(s) => KeyEncodingFormat::from_enum_name(s)
@@ -309,11 +329,11 @@ fn parse_key_encoding(entries: &[PropEntry]) -> Result<KeyEncodingFormat, AnimSe
     }
 }
 
-fn parse_compression_format(
-    entries: &[PropEntry],
+fn parse_compression_format_entry(
+    entry: Option<&PropEntry>,
     prop: &'static str,
 ) -> Result<CompressionFormat, AnimSeqError> {
-    match find_prop(entries, prop) {
+    match entry {
         None => Ok(CompressionFormat::None),
         Some(e) => match &e.value {
             PropValue::Enum(s) => CompressionFormat::from_enum_name(s)
@@ -323,6 +343,16 @@ fn parse_compression_format(
             _ => Err(AnimSeqError::MissingProperty(prop)),
         },
     }
+}
+
+/// Reusable per-worker scratch buffers for decoding compressed track keys and time tables across
+/// tracks and sequences without per-track heap allocations.
+#[derive(Default)]
+struct TrackScratch {
+    pos_keys: Vec<[f32; 3]>,
+    pos_times: Vec<u16>,
+    rot_keys: Vec<[f32; 4]>,
+    rot_times: Vec<u16>,
 }
 
 /// Decodes one `AnimSequence` export (1-based `export_idx` matching [`Package::object`] and [`Package::find_export`])
@@ -335,6 +365,120 @@ pub fn decode_anim_sequence(
     export_idx: usize,
     track_bones: &[String],
 ) -> Result<AnimSequence, AnimSeqError> {
+    let mut scratch = TrackScratch::default();
+    decode_anim_sequence_with_scratch(pkg, export_idx, track_bones, &mut scratch)
+}
+
+fn anim_decode_worker_count(work_items: usize) -> usize {
+    if work_items < PARALLEL_ANIM_DECODE_MIN_EXPORTS {
+        return 1;
+    }
+    let cpus = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1);
+    cpus.clamp(1, MAX_ANIM_DECODE_WORKERS).min(work_items)
+}
+
+fn export_serialized_size(pkg: &Package, export_idx: usize) -> i32 {
+    i32::try_from(export_idx)
+        .ok()
+        .and_then(|r| pkg.object(r).ok())
+        .map_or(0, |o| o.size)
+}
+
+/// Decodes multiple `AnimSequence` exports from `pkg` sharing `track_bones`, returning one
+/// `Result<AnimSequence, AnimSeqError>` per entry in `exports` in exact input order.
+///
+/// When `exports.len() >= PARALLEL_ANIM_DECODE_MIN_EXPORTS` (4) and more than one hardware thread
+/// is available, decoding fans out across bounded `std::thread::scope` workers with dynamic
+/// longest-processing-time-first scheduling (by serialized export size, tie-broken by input index)
+/// and per-worker reused scratch buffers. Below the threshold (or with 1 worker), exports are
+/// decoded sequentially on the caller thread. Every `Ok(AnimSequence)` and `Err(AnimSeqError)`
+/// matches calling [`decode_anim_sequence`] sequentially bit-for-bit.
+pub fn decode_anim_sequences_parallel(
+    pkg: &Package,
+    exports: &[usize],
+    track_bones: &[String],
+) -> Vec<Result<AnimSequence, AnimSeqError>> {
+    if exports.is_empty() {
+        return Vec::new();
+    }
+    let workers = anim_decode_worker_count(exports.len());
+    if workers <= 1 {
+        let mut scratch = TrackScratch::default();
+        let mut out = Vec::with_capacity(exports.len());
+        for &export_idx in exports {
+            out.push(decode_anim_sequence_with_scratch(
+                pkg,
+                export_idx,
+                track_bones,
+                &mut scratch,
+            ));
+        }
+        return out;
+    }
+
+    // Longest-processing-time-first order by serialized export size (tie-broken by input index).
+    let mut order: Vec<usize> = (0..exports.len()).collect();
+    order.sort_by(|&a, &b| {
+        let sa = export_serialized_size(pkg, exports[a]);
+        let sb = export_serialized_size(pkg, exports[b]);
+        sb.cmp(&sa).then_with(|| a.cmp(&b))
+    });
+
+    let next = AtomicUsize::new(0);
+    let next_ref = &next;
+    let order_ref = order.as_slice();
+    let per_worker: Vec<Vec<(usize, Result<AnimSequence, AnimSeqError>)>> =
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..workers)
+                .map(|_| {
+                    scope.spawn(move || {
+                        let mut scratch = TrackScratch::default();
+                        let mut local = Vec::new();
+                        loop {
+                            let slot = next_ref.fetch_add(1, Ordering::Relaxed);
+                            if slot >= order_ref.len() {
+                                break;
+                            }
+                            let orig_idx = order_ref[slot];
+                            let res = decode_anim_sequence_with_scratch(
+                                pkg,
+                                exports[orig_idx],
+                                track_bones,
+                                &mut scratch,
+                            );
+                            local.push((orig_idx, res));
+                        }
+                        local
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+                .collect()
+        });
+
+    let mut slots: Vec<Option<Result<AnimSequence, AnimSeqError>>> =
+        (0..exports.len()).map(|_| None).collect();
+    for batch in per_worker {
+        for (orig_idx, res) in batch {
+            slots[orig_idx] = Some(res);
+        }
+    }
+    slots
+        .into_iter()
+        .map(|s| s.expect("every parallel anim decode item was processed"))
+        .collect()
+}
+
+fn decode_anim_sequence_with_scratch(
+    pkg: &Package,
+    export_idx: usize,
+    track_bones: &[String],
+    scratch: &mut TrackScratch,
+) -> Result<AnimSequence, AnimSeqError> {
     if export_idx == 0 || export_idx > pkg.exports.len() {
         return Err(AnimSeqError::InvalidExportIndex(export_idx));
     }
@@ -346,11 +490,11 @@ pub fn decode_anim_sequence(
     }
     let export_ref = i32::try_from(export_idx)
         .map_err(|_| AnimSeqError::InvalidExportIndex(export_idx))?;
-    let cls = export_class_name(pkg, export_ref)?;
+    let cls = export_class_str(pkg, export_ref)?;
     if cls != "AnimSequence" {
         return Err(AnimSeqError::WrongClass {
             expected: "AnimSequence",
-            found: cls,
+            found: cls.to_string(),
         });
     }
 
@@ -366,7 +510,42 @@ pub fn decode_anim_sequence(
 
     let walked = props::read_tagged(pkg, export_ref, ANIM_PROPERTY_OFFSET, &AnimArrayTyper)?;
 
-    let name = match find_prop(&walked.entries, "SequenceName") {
+    // Single-pass scan over tagged properties (first index-0 match per property name, matching `find_prop`).
+    let mut prop_seq_name: Option<&PropEntry> = None;
+    let mut prop_num_frames: Option<&PropEntry> = None;
+    let mut prop_seq_len: Option<&PropEntry> = None;
+    let mut prop_rate_scale: Option<&PropEntry> = None;
+    let mut prop_key_enc: Option<&PropEntry> = None;
+    let mut prop_trans_fmt: Option<&PropEntry> = None;
+    let mut prop_rot_fmt: Option<&PropEntry> = None;
+    let mut prop_offsets: Option<&PropEntry> = None;
+    for e in &walked.entries {
+        if e.index != 0 {
+            continue;
+        }
+        if prop_seq_name.is_none() && e.name.eq_ignore_ascii_case("SequenceName") {
+            prop_seq_name = Some(e);
+        } else if prop_num_frames.is_none() && e.name.eq_ignore_ascii_case("NumFrames") {
+            prop_num_frames = Some(e);
+        } else if prop_seq_len.is_none() && e.name.eq_ignore_ascii_case("SequenceLength") {
+            prop_seq_len = Some(e);
+        } else if prop_rate_scale.is_none() && e.name.eq_ignore_ascii_case("RateScale") {
+            prop_rate_scale = Some(e);
+        } else if prop_key_enc.is_none() && e.name.eq_ignore_ascii_case("KeyEncodingFormat") {
+            prop_key_enc = Some(e);
+        } else if prop_trans_fmt.is_none()
+            && e.name.eq_ignore_ascii_case("TranslationCompressionFormat")
+        {
+            prop_trans_fmt = Some(e);
+        } else if prop_rot_fmt.is_none() && e.name.eq_ignore_ascii_case("RotationCompressionFormat")
+        {
+            prop_rot_fmt = Some(e);
+        } else if prop_offsets.is_none() && e.name.eq_ignore_ascii_case("CompressedTrackOffsets") {
+            prop_offsets = Some(e);
+        }
+    }
+
+    let name = match prop_seq_name {
         Some(PropEntry {
             value: PropValue::Name(s),
             ..
@@ -374,7 +553,7 @@ pub fn decode_anim_sequence(
         _ => obj.name.clone(),
     };
 
-    let num_frames_i32 = match find_prop(&walked.entries, "NumFrames") {
+    let num_frames_i32 = match prop_num_frames {
         Some(PropEntry {
             value: PropValue::Int(n),
             ..
@@ -390,7 +569,7 @@ pub fn decode_anim_sequence(
             ))
         })?;
 
-    let sequence_length = match find_prop(&walked.entries, "SequenceLength") {
+    let sequence_length = match prop_seq_len {
         Some(PropEntry {
             value: PropValue::Float(v),
             ..
@@ -406,7 +585,7 @@ pub fn decode_anim_sequence(
         _ => return Err(AnimSeqError::MissingProperty("SequenceLength")),
     };
 
-    let rate_scale = match find_prop(&walked.entries, "RateScale") {
+    let rate_scale = match prop_rate_scale {
         None => 1.0f32,
         Some(PropEntry {
             value: PropValue::Float(v),
@@ -431,12 +610,13 @@ pub fn decode_anim_sequence(
         )));
     }
 
-    let key_encoding = parse_key_encoding(&walked.entries)?;
-    let trans_format = parse_compression_format(&walked.entries, "TranslationCompressionFormat")?;
-    let rot_format = parse_compression_format(&walked.entries, "RotationCompressionFormat")?;
+    let key_encoding = parse_key_encoding_entry(prop_key_enc)?;
+    let trans_format =
+        parse_compression_format_entry(prop_trans_fmt, "TranslationCompressionFormat")?;
+    let rot_format = parse_compression_format_entry(prop_rot_fmt, "RotationCompressionFormat")?;
 
     let mut offsets: Vec<i32> = Vec::new();
-    if let Some(entry) = find_prop(&walked.entries, "CompressedTrackOffsets") {
+    if let Some(entry) = prop_offsets {
         let PropValue::Array(items) = &entry.value else {
             return Err(AnimSeqError::InvalidTrackOffsets(
                 "CompressedTrackOffsets is not an array".into(),
@@ -485,16 +665,16 @@ pub fn decode_anim_sequence(
                 available: avail_pos,
             });
         }
+        let pos_slice = r.take(pos_bytes)?;
         let mut pos_keys = Vec::with_capacity(pos_count);
-        for _ in 0..pos_count {
-            let v = [read_f32(&mut r)?, read_f32(&mut r)?, read_f32(&mut r)?];
-            if !all_finite_3(v) {
-                return Err(AnimSeqError::MalformedTrackData {
-                    track: t,
-                    reason: "non-finite raw translation".into(),
-                });
+        for chunk in pos_slice.chunks_exact(12) {
+            let x = f32::from_bits(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            let y = f32::from_bits(u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]));
+            let z = f32::from_bits(u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]));
+            if !(x.is_finite() && y.is_finite() && z.is_finite()) {
+                return Err(AnimSeqError::InvalidMetadata("non-finite float".into()));
             }
-            pos_keys.push(v);
+            pos_keys.push([x, y, z]);
         }
         let rot_count = read_bounded_count(&mut r, MAX_ANIM_FRAMES, "RawAnimationData.RotKeys")?;
         let rot_bytes = rot_count.checked_mul(16).ok_or_else(|| {
@@ -508,17 +688,22 @@ pub fn decode_anim_sequence(
                 available: avail_rot,
             });
         }
+        let rot_slice = r.take(rot_bytes)?;
         let mut rot_keys = Vec::with_capacity(rot_count);
-        for _ in 0..rot_count {
-            let q = [
-                read_f32(&mut r)?,
-                read_f32(&mut r)?,
-                read_f32(&mut r)?,
-                read_f32(&mut r)?,
-            ];
-            let unit = normalize_quat_f32(q).ok_or_else(|| AnimSeqError::MalformedTrackData {
-                track: t,
-                reason: "non-finite or zero raw rotation".into(),
+        for chunk in rot_slice.chunks_exact(16) {
+            let q0 = f32::from_bits(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            let q1 = f32::from_bits(u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]));
+            let q2 = f32::from_bits(u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]));
+            let q3 =
+                f32::from_bits(u32::from_le_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]));
+            if !(q0.is_finite() && q1.is_finite() && q2.is_finite() && q3.is_finite()) {
+                return Err(AnimSeqError::InvalidMetadata("non-finite float".into()));
+            }
+            let unit = normalize_quat_f32([q0, q1, q2, q3]).ok_or_else(|| {
+                AnimSeqError::MalformedTrackData {
+                    track: t,
+                    reason: "non-finite or zero raw rotation".into(),
+                }
             })?;
             rot_keys.push(unit);
         }
@@ -585,9 +770,8 @@ pub fn decode_anim_sequence(
             )));
         }
         for (track, (pos_keys, rot_keys)) in raw_tracks.iter().enumerate() {
-            let resampled_pos = resample_translations(pos_keys, None, frame_count, track)?;
-            let resampled_rot = resample_rotations(rot_keys, None, frame_count, track)?;
-            write_track_keys(&mut keys, track, track_count, frame_count, &resampled_pos, &resampled_rot);
+            write_resampled_translations(&mut keys, track, track_count, frame_count, pos_keys, None)?;
+            write_resampled_rotations(&mut keys, track, track_count, frame_count, rot_keys, None)?;
         }
     } else if !offsets.is_empty() {
         decode_compressed_tracks(
@@ -599,6 +783,7 @@ pub fn decode_anim_sequence(
             track_count,
             frame_count,
             &mut keys,
+            scratch,
         )?;
     } else if !stream.is_empty() {
         return Err(AnimSeqError::InvalidTrackOffsets(
@@ -621,11 +806,11 @@ pub fn load_anim_set(pkg: &Package, anim_set_path: &str) -> Result<AnimSet, Anim
     let export_ref = pkg
         .find_export(anim_set_path)?
         .ok_or_else(|| AnimSeqError::AnimSetNotFound(anim_set_path.to_string()))?;
-    let cls = export_class_name(pkg, export_ref)?;
+    let cls = export_class_str(pkg, export_ref)?;
     if cls != "AnimSet" {
         return Err(AnimSeqError::WrongClass {
             expected: "AnimSet",
-            found: cls,
+            found: cls.to_string(),
         });
     }
 
@@ -678,15 +863,18 @@ pub fn load_anim_set(pkg: &Package, anim_set_path: &str) -> Result<AnimSet, Anim
 
     let mut sequences = Vec::with_capacity(seq_refs.len());
     let mut cumulative_keys: usize = 0;
-    for seq_export_idx in seq_refs {
-        let seq = decode_anim_sequence(pkg, seq_export_idx, &track_bones)?;
-        cumulative_keys = cumulative_keys.saturating_add(seq.keys.len());
-        if cumulative_keys > MAX_ANIM_SET_TOTAL_KEYS {
-            return Err(AnimSeqError::InvalidMetadata(format!(
-                "AnimSet cumulative key count {cumulative_keys} exceeds {MAX_ANIM_SET_TOTAL_KEYS}"
-            )));
+    for batch in seq_refs.chunks(LOAD_ANIM_SET_BATCH) {
+        let decoded_batch = decode_anim_sequences_parallel(pkg, batch, &track_bones);
+        for res in decoded_batch {
+            let seq = res?;
+            cumulative_keys = cumulative_keys.saturating_add(seq.keys.len());
+            if cumulative_keys > MAX_ANIM_SET_TOTAL_KEYS {
+                return Err(AnimSeqError::InvalidMetadata(format!(
+                    "AnimSet cumulative key count {cumulative_keys} exceeds {MAX_ANIM_SET_TOTAL_KEYS}"
+                )));
+            }
+            sequences.push(seq);
         }
-        sequences.push(seq);
     }
 
     Ok(AnimSet {
@@ -727,6 +915,7 @@ fn decode_compressed_tracks(
     track_count: usize,
     frame_count: usize,
     out_keys: &mut [RawKey],
+    scratch: &mut TrackScratch,
 ) -> Result<(), AnimSeqError> {
     let mut max_consumed = 0usize;
 
@@ -748,7 +937,7 @@ fn decode_compressed_tracks(
                 let rot_off = offsets[track * 4 + 2];
                 let num_rot = offsets[track * 4 + 3];
 
-                let (pos_keys, pos_times, pos_end) = decode_uniform_translation_track(
+                let (has_pos_times, pos_end) = decode_uniform_translation_track_into(
                     stream,
                     trans_off,
                     num_trans,
@@ -756,10 +945,12 @@ fn decode_compressed_tracks(
                     has_time_table,
                     frame_count,
                     track,
+                    &mut scratch.pos_keys,
+                    &mut scratch.pos_times,
                 )?;
                 max_consumed = max_consumed.max(pos_end);
 
-                let (rot_keys, rot_times, rot_end) = decode_uniform_rotation_track(
+                let (has_rot_times, rot_end) = decode_uniform_rotation_track_into(
                     stream,
                     rot_off,
                     num_rot,
@@ -767,21 +958,27 @@ fn decode_compressed_tracks(
                     has_time_table,
                     frame_count,
                     track,
+                    &mut scratch.rot_keys,
+                    &mut scratch.rot_times,
                 )?;
                 max_consumed = max_consumed.max(rot_end);
 
-                let resampled_pos =
-                    resample_translations(&pos_keys, pos_times.as_deref(), frame_count, track)?;
-                let resampled_rot =
-                    resample_rotations(&rot_keys, rot_times.as_deref(), frame_count, track)?;
-                write_track_keys(
+                write_resampled_translations(
                     out_keys,
                     track,
                     track_count,
                     frame_count,
-                    &resampled_pos,
-                    &resampled_rot,
-                );
+                    &scratch.pos_keys,
+                    has_pos_times.then_some(scratch.pos_times.as_slice()),
+                )?;
+                write_resampled_rotations(
+                    out_keys,
+                    track,
+                    track_count,
+                    frame_count,
+                    &scratch.rot_keys,
+                    has_rot_times.then_some(scratch.rot_times.as_slice()),
+                )?;
             }
         }
         KeyEncodingFormat::PerTrackCompression => {
@@ -798,26 +995,42 @@ fn decode_compressed_tracks(
                 let trans_off = offsets[track * 2];
                 let rot_off = offsets[track * 2 + 1];
 
-                let (pos_keys, pos_times, pos_end) =
-                    decode_per_track_translation(stream, trans_off, frame_count, track)?;
+                let (has_pos_times, pos_end) = decode_per_track_translation_into(
+                    stream,
+                    trans_off,
+                    frame_count,
+                    track,
+                    &mut scratch.pos_keys,
+                    &mut scratch.pos_times,
+                )?;
                 max_consumed = max_consumed.max(pos_end);
 
-                let (rot_keys, rot_times, rot_end) =
-                    decode_per_track_rotation(stream, rot_off, frame_count, track)?;
+                let (has_rot_times, rot_end) = decode_per_track_rotation_into(
+                    stream,
+                    rot_off,
+                    frame_count,
+                    track,
+                    &mut scratch.rot_keys,
+                    &mut scratch.rot_times,
+                )?;
                 max_consumed = max_consumed.max(rot_end);
 
-                let resampled_pos =
-                    resample_translations(&pos_keys, pos_times.as_deref(), frame_count, track)?;
-                let resampled_rot =
-                    resample_rotations(&rot_keys, rot_times.as_deref(), frame_count, track)?;
-                write_track_keys(
+                write_resampled_translations(
                     out_keys,
                     track,
                     track_count,
                     frame_count,
-                    &resampled_pos,
-                    &resampled_rot,
-                );
+                    &scratch.pos_keys,
+                    has_pos_times.then_some(scratch.pos_times.as_slice()),
+                )?;
+                write_resampled_rotations(
+                    out_keys,
+                    track,
+                    track_count,
+                    frame_count,
+                    &scratch.rot_keys,
+                    has_rot_times.then_some(scratch.rot_times.as_slice()),
+                )?;
             }
         }
     }
@@ -831,28 +1044,7 @@ fn decode_compressed_tracks(
     Ok(())
 }
 
-fn write_track_keys(
-    out_keys: &mut [RawKey],
-    track: usize,
-    track_count: usize,
-    frame_count: usize,
-    pos: &[[f32; 3]],
-    rot: &[[f32; 4]],
-) {
-    for frame in 0..frame_count {
-        // AnimSet::bind keeps track 0 (root) as-is and conjugates every non-root bone (track > 0).
-        let stored_rot = if track == 0 {
-            rot[frame]
-        } else {
-            conjugate(rot[frame])
-        };
-        out_keys[frame * track_count + track] = RawKey {
-            translation: pos[frame],
-            rotation: stored_rot,
-        };
-    }
-}
-
+#[inline]
 fn align4(offset: usize) -> Result<usize, AnimSeqError> {
     offset
         .checked_add(3)
@@ -860,6 +1052,7 @@ fn align4(offset: usize) -> Result<usize, AnimSeqError> {
         .ok_or_else(|| AnimSeqError::InvalidMetadata("offset alignment overflow".into()))
 }
 
+#[inline]
 fn checked_slice<'a>(
     stream: &'a [u8],
     offset: usize,
@@ -881,18 +1074,26 @@ fn checked_slice<'a>(
     Ok(&stream[offset..end])
 }
 
+#[inline]
+fn checked_key_bytes(
+    count: usize,
+    stride: usize,
+    context: &'static str,
+) -> Result<usize, AnimSeqError> {
+    count
+        .checked_mul(stride)
+        .ok_or_else(|| AnimSeqError::InvalidMetadata(format!("{context} byte size overflow")))
+}
+
+#[inline]
 fn read_u32_le(stream: &[u8], offset: usize, context: &'static str) -> Result<u32, AnimSeqError> {
     let b = checked_slice(stream, offset, 4, context)?;
     Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
 }
 
-fn read_u16_le(stream: &[u8], offset: usize, context: &'static str) -> Result<u16, AnimSeqError> {
-    let b = checked_slice(stream, offset, 2, context)?;
-    Ok(u16::from_le_bytes([b[0], b[1]]))
-}
-
-fn read_f32_le(stream: &[u8], offset: usize, context: &'static str) -> Result<f32, AnimSeqError> {
-    let v = f32::from_bits(read_u32_le(stream, offset, context)?);
+#[inline]
+fn parse_f32_le(b: &[u8], context: &'static str) -> Result<f32, AnimSeqError> {
+    let v = f32::from_bits(u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
     if !v.is_finite() {
         return Err(AnimSeqError::InvalidMetadata(format!(
             "non-finite float in {context}"
@@ -901,12 +1102,10 @@ fn read_f32_le(stream: &[u8], offset: usize, context: &'static str) -> Result<f3
     Ok(v)
 }
 
-fn read_f32(r: &mut Reader<'_>) -> Result<f32, AnimSeqError> {
-    let v = f32::from_bits(r.u32()?);
-    if !v.is_finite() {
-        return Err(AnimSeqError::InvalidMetadata("non-finite float".into()));
-    }
-    Ok(v)
+#[inline]
+fn read_f32_le(stream: &[u8], offset: usize, context: &'static str) -> Result<f32, AnimSeqError> {
+    let b = checked_slice(stream, offset, 4, context)?;
+    parse_f32_le(b, context)
 }
 
 fn read_bounded_count(
@@ -921,42 +1120,21 @@ fn read_bounded_count(
         .ok_or_else(|| AnimSeqError::InvalidMetadata(format!("{context} count {raw} out of range")))
 }
 
-fn decode_time_table(
+fn decode_time_table_into(
     stream: &[u8],
     start: usize,
     num_keys: usize,
     frame_count: usize,
     track: usize,
-) -> Result<(Vec<u16>, usize), AnimSeqError> {
+    out_times: &mut Vec<u16>,
+) -> Result<usize, AnimSeqError> {
+    out_times.clear();
     let aligned = align4(start)?;
     let use_u16 = frame_count > 255;
     let byte_len = num_keys
         .checked_mul(if use_u16 { 2 } else { 1 })
         .ok_or_else(|| AnimSeqError::InvalidMetadata("time table size overflow".into()))?;
     let bytes = checked_slice(stream, aligned, byte_len, "key time table")?;
-    let mut times = Vec::with_capacity(num_keys);
-    let mut prev = 0u16;
-    for k in 0..num_keys {
-        let t = if use_u16 {
-            u16::from_le_bytes([bytes[k * 2], bytes[k * 2 + 1]])
-        } else {
-            u16::from(bytes[k])
-        };
-        if usize::from(t) >= frame_count {
-            return Err(AnimSeqError::MalformedTrackData {
-                track,
-                reason: format!("key time {t} >= frame_count {frame_count}"),
-            });
-        }
-        if k > 0 && t < prev {
-            return Err(AnimSeqError::MalformedTrackData {
-                track,
-                reason: format!("non-monotonic key time {t} < {prev}"),
-            });
-        }
-        prev = t;
-        times.push(t);
-    }
     let end = align4(aligned + byte_len)?;
     if end > stream.len() {
         return Err(AnimSeqError::TruncatedStream {
@@ -965,11 +1143,50 @@ fn decode_time_table(
             available: stream.len().saturating_sub(aligned),
         });
     }
-    Ok((times, end))
+    out_times.reserve(num_keys);
+    let mut prev = 0u16;
+    if use_u16 {
+        for (k, chunk) in bytes.chunks_exact(2).enumerate() {
+            let t = u16::from_le_bytes([chunk[0], chunk[1]]);
+            if usize::from(t) >= frame_count {
+                return Err(AnimSeqError::MalformedTrackData {
+                    track,
+                    reason: format!("key time {t} >= frame_count {frame_count}"),
+                });
+            }
+            if k > 0 && t < prev {
+                return Err(AnimSeqError::MalformedTrackData {
+                    track,
+                    reason: format!("non-monotonic key time {t} < {prev}"),
+                });
+            }
+            prev = t;
+            out_times.push(t);
+        }
+    } else {
+        for (k, &raw) in bytes.iter().enumerate() {
+            let t = u16::from(raw);
+            if usize::from(t) >= frame_count {
+                return Err(AnimSeqError::MalformedTrackData {
+                    track,
+                    reason: format!("key time {t} >= frame_count {frame_count}"),
+                });
+            }
+            if k > 0 && t < prev {
+                return Err(AnimSeqError::MalformedTrackData {
+                    track,
+                    reason: format!("non-monotonic key time {t} < {prev}"),
+                });
+            }
+            prev = t;
+            out_times.push(t);
+        }
+    }
+    Ok(end)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn decode_uniform_translation_track(
+fn decode_uniform_translation_track_into(
     stream: &[u8],
     offset: i32,
     num_keys: i32,
@@ -977,12 +1194,16 @@ fn decode_uniform_translation_track(
     has_time_table: bool,
     frame_count: usize,
     track: usize,
-) -> Result<(Vec<[f32; 3]>, Option<Vec<u16>>, usize), AnimSeqError> {
+    out_keys: &mut Vec<[f32; 3]>,
+    out_times: &mut Vec<u16>,
+) -> Result<(bool, usize), AnimSeqError> {
+    out_keys.clear();
+    out_times.clear();
     let n = usize::try_from(num_keys).map_err(|_| {
         AnimSeqError::InvalidTrackOffsets(format!("negative translation key count {num_keys}"))
     })?;
     if n == 0 || offset < 0 {
-        return Ok((Vec::new(), None, 0));
+        return Ok((false, 0));
     }
     if n > MAX_ANIM_FRAMES {
         return Err(AnimSeqError::InvalidTrackOffsets(format!(
@@ -995,49 +1216,71 @@ fn decode_uniform_translation_track(
     } else {
         format
     };
-    let mut keys = Vec::with_capacity(n);
 
     match effective_fmt {
         CompressionFormat::Identity => {
-            keys.resize(n, [0.0; 3]);
+            if has_time_table && n > 1 {
+                let aligned = align4(pos)?;
+                let byte_len = checked_key_bytes(n, if frame_count > 255 { 2 } else { 1 }, "key time table")?;
+                checked_slice(stream, aligned, byte_len, "key time table")?;
+            } else {
+                let e = align4(pos)?;
+                if e > stream.len() {
+                    return Err(AnimSeqError::TruncatedStream {
+                        context: "translation track padding",
+                        needed: e - pos,
+                        available: stream.len().saturating_sub(pos),
+                    });
+                }
+            }
+            out_keys.resize(n, [0.0; 3]);
         }
         CompressionFormat::None | CompressionFormat::Float96NoW => {
-            for _ in 0..n {
+            let total = checked_key_bytes(n, 12, "translation Float96")?;
+            let payload = checked_slice(stream, pos, total, "translation Float96")?;
+            pos += total;
+            out_keys.reserve(n);
+            for chunk in payload.chunks_exact(12) {
                 let v = [
-                    read_f32_le(stream, pos, "translation Float96")?,
-                    read_f32_le(stream, pos + 4, "translation Float96")?,
-                    read_f32_le(stream, pos + 8, "translation Float96")?,
+                    parse_f32_le(&chunk[0..4], "translation Float96")?,
+                    parse_f32_le(&chunk[4..8], "translation Float96")?,
+                    parse_f32_le(&chunk[8..12], "translation Float96")?,
                 ];
-                pos += 12;
-                keys.push(v);
+                out_keys.push(v);
             }
         }
         CompressionFormat::IntervalFixed32NoW => {
             // Non-per-track layout: [origin_x, origin_y, origin_z, extent_x, extent_y, extent_z]
             let origins = [
-                read_f32_le(stream, pos, "translation IntervalFixed32 origin")?,
-                read_f32_le(stream, pos + 4, "translation IntervalFixed32 origin")?,
-                read_f32_le(stream, pos + 8, "translation IntervalFixed32 origin")?,
+                f64::from(read_f32_le(stream, pos, "translation IntervalFixed32 origin")?),
+                f64::from(read_f32_le(stream, pos + 4, "translation IntervalFixed32 origin")?),
+                f64::from(read_f32_le(stream, pos + 8, "translation IntervalFixed32 origin")?),
             ];
             let extents = [
-                read_f32_le(stream, pos + 12, "translation IntervalFixed32 extent")?,
-                read_f32_le(stream, pos + 16, "translation IntervalFixed32 extent")?,
-                read_f32_le(stream, pos + 20, "translation IntervalFixed32 extent")?,
+                f64::from(read_f32_le(stream, pos + 12, "translation IntervalFixed32 extent")?),
+                f64::from(read_f32_le(stream, pos + 16, "translation IntervalFixed32 extent")?),
+                f64::from(read_f32_le(stream, pos + 20, "translation IntervalFixed32 extent")?),
             ];
             pos += 24;
-            for _ in 0..n {
-                let packed = read_u32_le(stream, pos, "translation IntervalFixed32 key")?;
-                pos += 4;
-                keys.push(unpack_interval_vec3(packed, origins, extents, 0x7));
+            let total = checked_key_bytes(n, 4, "translation IntervalFixed32 key")?;
+            let payload = checked_slice(stream, pos, total, "translation IntervalFixed32 key")?;
+            pos += total;
+            out_keys.reserve(n);
+            for chunk in payload.chunks_exact(4) {
+                let packed = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                out_keys.push(unpack_interval_vec3_full(packed, origins, extents));
             }
         }
         CompressionFormat::Fixed48NoW => {
-            for _ in 0..n {
-                let x = decode_fixed16_signed(read_u16_le(stream, pos, "translation Fixed48")?);
-                let y = decode_fixed16_signed(read_u16_le(stream, pos + 2, "translation Fixed48")?);
-                let z = decode_fixed16_signed(read_u16_le(stream, pos + 4, "translation Fixed48")?);
-                pos += 6;
-                keys.push([x, y, z]);
+            let total = checked_key_bytes(n, 6, "translation Fixed48")?;
+            let payload = checked_slice(stream, pos, total, "translation Fixed48")?;
+            pos += total;
+            out_keys.reserve(n);
+            for chunk in payload.chunks_exact(6) {
+                let x = decode_fixed16_signed(u16::from_le_bytes([chunk[0], chunk[1]]));
+                let y = decode_fixed16_signed(u16::from_le_bytes([chunk[2], chunk[3]]));
+                let z = decode_fixed16_signed(u16::from_le_bytes([chunk[4], chunk[5]]));
+                out_keys.push([x, y, z]);
             }
         }
         other => {
@@ -1047,9 +1290,9 @@ fn decode_uniform_translation_track(
         }
     }
 
-    let (times, end) = if has_time_table && n > 1 {
-        let (t, e) = decode_time_table(stream, pos, n, frame_count, track)?;
-        (Some(t), e)
+    if has_time_table && n > 1 {
+        let e = decode_time_table_into(stream, pos, n, frame_count, track, out_times)?;
+        Ok((true, e))
     } else {
         let e = align4(pos)?;
         if e > stream.len() {
@@ -1059,11 +1302,11 @@ fn decode_uniform_translation_track(
                 available: stream.len().saturating_sub(pos),
             });
         }
-        (None, e)
-    };
-    Ok((keys, times, end))
+        Ok((false, e))
+    }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn decode_uniform_rotation_track(
     stream: &[u8],
@@ -1074,11 +1317,41 @@ fn decode_uniform_rotation_track(
     frame_count: usize,
     track: usize,
 ) -> Result<(Vec<[f32; 4]>, Option<Vec<u16>>, usize), AnimSeqError> {
+    let mut keys = Vec::new();
+    let mut times = Vec::new();
+    let (has_times, end) = decode_uniform_rotation_track_into(
+        stream,
+        offset,
+        num_keys,
+        format,
+        has_time_table,
+        frame_count,
+        track,
+        &mut keys,
+        &mut times,
+    )?;
+    Ok((keys, has_times.then_some(times), end))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_uniform_rotation_track_into(
+    stream: &[u8],
+    offset: i32,
+    num_keys: i32,
+    format: CompressionFormat,
+    has_time_table: bool,
+    frame_count: usize,
+    track: usize,
+    out_keys: &mut Vec<[f32; 4]>,
+    out_times: &mut Vec<u16>,
+) -> Result<(bool, usize), AnimSeqError> {
+    out_keys.clear();
+    out_times.clear();
     let n = usize::try_from(num_keys).map_err(|_| {
         AnimSeqError::InvalidTrackOffsets(format!("negative rotation key count {num_keys}"))
     })?;
     if n == 0 || offset < 0 {
-        return Ok((Vec::new(), None, 0));
+        return Ok((false, 0));
     }
     if n > MAX_ANIM_FRAMES {
         return Err(AnimSeqError::InvalidTrackOffsets(format!(
@@ -1087,27 +1360,44 @@ fn decode_uniform_rotation_track(
     }
     let mut pos = offset as usize;
     // In UE3 ConstantKeyLerp/VariableKeyLerp, single-key compressed rotation tracks are stored as ACF_Float96NoW (12 B).
-    let effective_fmt = if n == 1 && !matches!(format, CompressionFormat::None | CompressionFormat::Identity) {
-        CompressionFormat::Float96NoW
-    } else {
-        format
-    };
-    let mut keys = Vec::with_capacity(n);
+    let effective_fmt =
+        if n == 1 && !matches!(format, CompressionFormat::None | CompressionFormat::Identity) {
+            CompressionFormat::Float96NoW
+        } else {
+            format
+        };
 
     match effective_fmt {
         CompressionFormat::Identity => {
-            keys.resize(n, [0.0, 0.0, 0.0, 1.0]);
+            if has_time_table && n > 1 {
+                let aligned = align4(pos)?;
+                let byte_len = checked_key_bytes(n, if frame_count > 255 { 2 } else { 1 }, "key time table")?;
+                checked_slice(stream, aligned, byte_len, "key time table")?;
+            } else {
+                let e = align4(pos)?;
+                if e > stream.len() {
+                    return Err(AnimSeqError::TruncatedStream {
+                        context: "rotation track padding",
+                        needed: e - pos,
+                        available: stream.len().saturating_sub(pos),
+                    });
+                }
+            }
+            out_keys.resize(n, [0.0, 0.0, 0.0, 1.0]);
         }
         CompressionFormat::None => {
-            for _ in 0..n {
+            let total = checked_key_bytes(n, 16, "rotation None")?;
+            let payload = checked_slice(stream, pos, total, "rotation None")?;
+            pos += total;
+            out_keys.reserve(n);
+            for chunk in payload.chunks_exact(16) {
                 let q = [
-                    read_f32_le(stream, pos, "rotation None")?,
-                    read_f32_le(stream, pos + 4, "rotation None")?,
-                    read_f32_le(stream, pos + 8, "rotation None")?,
-                    read_f32_le(stream, pos + 12, "rotation None")?,
+                    parse_f32_le(&chunk[0..4], "rotation None")?,
+                    parse_f32_le(&chunk[4..8], "rotation None")?,
+                    parse_f32_le(&chunk[8..12], "rotation None")?,
+                    parse_f32_le(&chunk[12..16], "rotation None")?,
                 ];
-                pos += 16;
-                keys.push(normalize_quat_f32(q).ok_or_else(|| {
+                out_keys.push(normalize_quat_f32(q).ok_or_else(|| {
                     AnimSeqError::MalformedTrackData {
                         track,
                         reason: "non-unit ACF_None quaternion".into(),
@@ -1116,79 +1406,89 @@ fn decode_uniform_rotation_track(
             }
         }
         CompressionFormat::Float96NoW => {
-            for _ in 0..n {
-                let x = read_f32_le(stream, pos, "rotation Float96NoW")?;
-                let y = read_f32_le(stream, pos + 4, "rotation Float96NoW")?;
-                let z = read_f32_le(stream, pos + 8, "rotation Float96NoW")?;
-                pos += 12;
-                keys.push(reconstruct_quat_neg_w(f64::from(x), f64::from(y), f64::from(z)));
+            let total = checked_key_bytes(n, 12, "rotation Float96NoW")?;
+            let payload = checked_slice(stream, pos, total, "rotation Float96NoW")?;
+            pos += total;
+            out_keys.reserve(n);
+            for chunk in payload.chunks_exact(12) {
+                let x = parse_f32_le(&chunk[0..4], "rotation Float96NoW")?;
+                let y = parse_f32_le(&chunk[4..8], "rotation Float96NoW")?;
+                let z = parse_f32_le(&chunk[8..12], "rotation Float96NoW")?;
+                out_keys.push(reconstruct_quat_neg_w(f64::from(x), f64::from(y), f64::from(z)));
             }
         }
         CompressionFormat::Fixed48NoW => {
-            for _ in 0..n {
-                let x = f64::from(decode_fixed16_signed(read_u16_le(
-                    stream,
-                    pos,
-                    "rotation Fixed48NoW",
-                )?));
-                let y = f64::from(decode_fixed16_signed(read_u16_le(
-                    stream,
-                    pos + 2,
-                    "rotation Fixed48NoW",
-                )?));
-                let z = f64::from(decode_fixed16_signed(read_u16_le(
-                    stream,
-                    pos + 4,
-                    "rotation Fixed48NoW",
-                )?));
-                pos += 6;
-                keys.push(reconstruct_quat_neg_w(x, y, z));
+            let total = checked_key_bytes(n, 6, "rotation Fixed48NoW")?;
+            let payload = checked_slice(stream, pos, total, "rotation Fixed48NoW")?;
+            pos += total;
+            out_keys.reserve(n);
+            for chunk in payload.chunks_exact(6) {
+                let x = f64::from(decode_fixed16_signed(u16::from_le_bytes([chunk[0], chunk[1]])));
+                let y = f64::from(decode_fixed16_signed(u16::from_le_bytes([chunk[2], chunk[3]])));
+                let z = f64::from(decode_fixed16_signed(u16::from_le_bytes([chunk[4], chunk[5]])));
+                out_keys.push(reconstruct_quat_neg_w(x, y, z));
             }
         }
         CompressionFormat::IntervalFixed32NoW => {
             let origins = [
-                read_f32_le(stream, pos, "rotation IntervalFixed32 origin")?,
-                read_f32_le(stream, pos + 4, "rotation IntervalFixed32 origin")?,
-                read_f32_le(stream, pos + 8, "rotation IntervalFixed32 origin")?,
+                f64::from(read_f32_le(stream, pos, "rotation IntervalFixed32 origin")?),
+                f64::from(read_f32_le(stream, pos + 4, "rotation IntervalFixed32 origin")?),
+                f64::from(read_f32_le(stream, pos + 8, "rotation IntervalFixed32 origin")?),
             ];
             let extents = [
-                read_f32_le(stream, pos + 12, "rotation IntervalFixed32 extent")?,
-                read_f32_le(stream, pos + 16, "rotation IntervalFixed32 extent")?,
-                read_f32_le(stream, pos + 20, "rotation IntervalFixed32 extent")?,
+                f64::from(read_f32_le(stream, pos + 12, "rotation IntervalFixed32 extent")?),
+                f64::from(read_f32_le(stream, pos + 16, "rotation IntervalFixed32 extent")?),
+                f64::from(read_f32_le(stream, pos + 20, "rotation IntervalFixed32 extent")?),
             ];
             pos += 24;
-            for _ in 0..n {
-                let packed = read_u32_le(stream, pos, "rotation IntervalFixed32 key")?;
-                pos += 4;
-                keys.push(unpack_interval_quat(packed, origins, extents, 0x7));
+            let total = checked_key_bytes(n, 4, "rotation IntervalFixed32 key")?;
+            let payload = checked_slice(stream, pos, total, "rotation IntervalFixed32 key")?;
+            pos += total;
+            out_keys.reserve(n);
+            for chunk in payload.chunks_exact(4) {
+                let packed = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                out_keys.push(unpack_interval_quat_full(packed, origins, extents));
             }
         }
         CompressionFormat::Fixed32NoW => {
-            for _ in 0..n {
-                let packed = read_u32_le(stream, pos, "rotation Fixed32NoW")?;
-                pos += 4;
-                keys.push(unpack_fixed32_quat(packed));
+            let total = checked_key_bytes(n, 4, "rotation Fixed32NoW")?;
+            let payload = checked_slice(stream, pos, total, "rotation Fixed32NoW")?;
+            pos += total;
+            out_keys.reserve(n);
+            for chunk in payload.chunks_exact(4) {
+                let packed = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                out_keys.push(unpack_fixed32_quat(packed));
             }
         }
         CompressionFormat::Float32NoW => {
-            for _ in 0..n {
-                let packed = read_u32_le(stream, pos, "rotation Float32NoW")?;
-                pos += 4;
-                keys.push(unpack_float32_quat(packed));
+            let total = checked_key_bytes(n, 4, "rotation Float32NoW")?;
+            let payload = checked_slice(stream, pos, total, "rotation Float32NoW")?;
+            pos += total;
+            out_keys.reserve(n);
+            for chunk in payload.chunks_exact(4) {
+                let packed = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                out_keys.push(unpack_float32_quat(packed));
             }
         }
         CompressionFormat::PolarEncoded32 => {
-            for _ in 0..n {
-                let packed = read_u32_le(stream, pos, "rotation PolarEncoded32")?;
-                pos += 4;
-                keys.push(decode_polar32(packed));
+            let total = checked_key_bytes(n, 4, "rotation PolarEncoded32")?;
+            let payload = checked_slice(stream, pos, total, "rotation PolarEncoded32")?;
+            pos += total;
+            out_keys.reserve(n);
+            let theta_lut = polar32_theta_lut();
+            let w_lut = polar32_w_lut();
+            for chunk in payload.chunks_exact(4) {
+                let packed = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                out_keys.push(decode_polar32_with_luts(packed, theta_lut, w_lut));
             }
         }
         CompressionFormat::PolarEncoded48 => {
-            for _ in 0..n {
-                let b = checked_slice(stream, pos, 6, "rotation PolarEncoded48")?;
-                pos += 6;
-                keys.push(decode_polar48(b, track)?);
+            let total = checked_key_bytes(n, 6, "rotation PolarEncoded48")?;
+            let payload = checked_slice(stream, pos, total, "rotation PolarEncoded48")?;
+            pos += total;
+            out_keys.reserve(n);
+            for chunk in payload.chunks_exact(6) {
+                out_keys.push(decode_polar48(chunk, track)?);
             }
         }
         other => {
@@ -1196,9 +1496,9 @@ fn decode_uniform_rotation_track(
         }
     }
 
-    let (times, end) = if has_time_table && n > 1 {
-        let (t, e) = decode_time_table(stream, pos, n, frame_count, track)?;
-        (Some(t), e)
+    if has_time_table && n > 1 {
+        let e = decode_time_table_into(stream, pos, n, frame_count, track, out_times)?;
+        Ok((true, e))
     } else {
         let e = align4(pos)?;
         if e > stream.len() {
@@ -1208,9 +1508,8 @@ fn decode_uniform_rotation_track(
                 available: stream.len().saturating_sub(pos),
             });
         }
-        (None, e)
-    };
-    Ok((keys, times, end))
+        Ok((false, e))
+    }
 }
 
 struct PerTrackHeader {
@@ -1247,73 +1546,176 @@ fn parse_per_track_header(
     })
 }
 
-fn decode_per_track_translation(
+fn decode_per_track_translation_into(
     stream: &[u8],
     offset: i32,
     frame_count: usize,
     track: usize,
-) -> Result<(Vec<[f32; 3]>, Option<Vec<u16>>, usize), AnimSeqError> {
+    out_keys: &mut Vec<[f32; 3]>,
+    out_times: &mut Vec<u16>,
+) -> Result<(bool, usize), AnimSeqError> {
+    out_keys.clear();
+    out_times.clear();
     if offset < 0 {
-        return Ok((Vec::new(), None, 0));
+        return Ok((false, 0));
     }
     let start = offset as usize;
     let hdr = parse_per_track_header(stream, start, track)?;
+    let n = hdr.num_keys;
     let mut pos = start + 4;
-    let mut keys = Vec::with_capacity(hdr.num_keys);
 
     match hdr.format {
         CompressionFormat::Identity => {
-            keys.resize(hdr.num_keys, [0.0; 3]);
+            if hdr.has_time_table {
+                let aligned = align4(pos)?;
+                let byte_len = checked_key_bytes(n, if frame_count > 255 { 2 } else { 1 }, "key time table")?;
+                checked_slice(stream, aligned, byte_len, "key time table")?;
+            } else {
+                let e = align4(pos)?;
+                if e > stream.len() {
+                    return Err(AnimSeqError::TruncatedStream {
+                        context: "per-track translation padding",
+                        needed: e - pos,
+                        available: stream.len().saturating_sub(pos),
+                    });
+                }
+            }
+            out_keys.resize(n, [0.0; 3]);
         }
         CompressionFormat::None | CompressionFormat::Float96NoW => {
-            for _ in 0..hdr.num_keys {
-                let mut v = [0.0f32; 3];
-                for axis in 0..3 {
-                    if (hdr.mask & (1 << axis)) != 0 {
-                        v[axis] = read_f32_le(stream, pos, "per-track translation Float96")?;
-                        pos += 4;
-                    }
+            let active_axes = hdr.mask.count_ones() as usize;
+            if active_axes == 0 {
+                out_keys.resize(n, [0.0; 3]);
+            } else if hdr.mask == 0x7 {
+                let total = checked_key_bytes(n, 12, "per-track translation Float96")?;
+                let payload = checked_slice(stream, pos, total, "per-track translation Float96")?;
+                pos += total;
+                out_keys.reserve(n);
+                for chunk in payload.chunks_exact(12) {
+                    out_keys.push([
+                        parse_f32_le(&chunk[0..4], "per-track translation Float96")?,
+                        parse_f32_le(&chunk[4..8], "per-track translation Float96")?,
+                        parse_f32_le(&chunk[8..12], "per-track translation Float96")?,
+                    ]);
                 }
-                keys.push(v);
+            } else {
+                let stride = active_axes * 4;
+                let total = checked_key_bytes(n, stride, "per-track translation Float96")?;
+                let payload = checked_slice(stream, pos, total, "per-track translation Float96")?;
+                pos += total;
+                out_keys.reserve(n);
+                let mx = (hdr.mask & 1) != 0;
+                let my = (hdr.mask & 2) != 0;
+                let mz = (hdr.mask & 4) != 0;
+                for chunk in payload.chunks_exact(stride) {
+                    let mut cur = 0usize;
+                    let x = if mx {
+                        let v = parse_f32_le(&chunk[cur..cur + 4], "per-track translation Float96")?;
+                        cur += 4;
+                        v
+                    } else {
+                        0.0
+                    };
+                    let y = if my {
+                        let v = parse_f32_le(&chunk[cur..cur + 4], "per-track translation Float96")?;
+                        cur += 4;
+                        v
+                    } else {
+                        0.0
+                    };
+                    let z = if mz {
+                        parse_f32_le(&chunk[cur..cur + 4], "per-track translation Float96")?
+                    } else {
+                        0.0
+                    };
+                    out_keys.push([x, y, z]);
+                }
             }
         }
         CompressionFormat::IntervalFixed32NoW => {
             // Per-track layout: interleaved (origin_c, extent_c) for each set bit in mask.
-            let mut origins = [0.0f32; 3];
-            let mut extents = [0.0f32; 3];
+            let mut origins = [0.0f64; 3];
+            let mut extents = [0.0f64; 3];
             for axis in 0..3 {
                 if (hdr.mask & (1 << axis)) != 0 {
-                    origins[axis] =
-                        read_f32_le(stream, pos, "per-track translation IntervalFixed32 origin")?;
-                    extents[axis] = read_f32_le(
+                    origins[axis] = f64::from(read_f32_le(
+                        stream,
+                        pos,
+                        "per-track translation IntervalFixed32 origin",
+                    )?);
+                    extents[axis] = f64::from(read_f32_le(
                         stream,
                         pos + 4,
                         "per-track translation IntervalFixed32 extent",
-                    )?;
+                    )?);
                     pos += 8;
                 }
             }
-            for _ in 0..hdr.num_keys {
-                let packed =
-                    read_u32_le(stream, pos, "per-track translation IntervalFixed32 key")?;
-                pos += 4;
-                keys.push(unpack_interval_vec3(packed, origins, extents, hdr.mask));
+            let total = checked_key_bytes(n, 4, "per-track translation IntervalFixed32 key")?;
+            let payload =
+                checked_slice(stream, pos, total, "per-track translation IntervalFixed32 key")?;
+            pos += total;
+            out_keys.reserve(n);
+            if hdr.mask == 0x7 {
+                for chunk in payload.chunks_exact(4) {
+                    let packed = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    out_keys.push(unpack_interval_vec3_full(packed, origins, extents));
+                }
+            } else {
+                for chunk in payload.chunks_exact(4) {
+                    let packed = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    out_keys.push(unpack_interval_vec3_f64(packed, origins, extents, hdr.mask));
+                }
             }
         }
         CompressionFormat::Fixed48NoW => {
-            for _ in 0..hdr.num_keys {
-                let mut v = [0.0f32; 3];
-                for axis in 0..3 {
-                    if (hdr.mask & (1 << axis)) != 0 {
-                        v[axis] = decode_fixed16_signed(read_u16_le(
-                            stream,
-                            pos,
-                            "per-track translation Fixed48",
-                        )?);
-                        pos += 2;
-                    }
+            let active_axes = hdr.mask.count_ones() as usize;
+            if active_axes == 0 {
+                out_keys.resize(n, [0.0; 3]);
+            } else if hdr.mask == 0x7 {
+                let total = checked_key_bytes(n, 6, "per-track translation Fixed48")?;
+                let payload = checked_slice(stream, pos, total, "per-track translation Fixed48")?;
+                pos += total;
+                out_keys.reserve(n);
+                for chunk in payload.chunks_exact(6) {
+                    out_keys.push([
+                        decode_fixed16_signed(u16::from_le_bytes([chunk[0], chunk[1]])),
+                        decode_fixed16_signed(u16::from_le_bytes([chunk[2], chunk[3]])),
+                        decode_fixed16_signed(u16::from_le_bytes([chunk[4], chunk[5]])),
+                    ]);
                 }
-                keys.push(v);
+            } else {
+                let stride = active_axes * 2;
+                let total = checked_key_bytes(n, stride, "per-track translation Fixed48")?;
+                let payload = checked_slice(stream, pos, total, "per-track translation Fixed48")?;
+                pos += total;
+                out_keys.reserve(n);
+                let mx = (hdr.mask & 1) != 0;
+                let my = (hdr.mask & 2) != 0;
+                let mz = (hdr.mask & 4) != 0;
+                for chunk in payload.chunks_exact(stride) {
+                    let mut cur = 0usize;
+                    let x = if mx {
+                        let v = decode_fixed16_signed(u16::from_le_bytes([chunk[cur], chunk[cur + 1]]));
+                        cur += 2;
+                        v
+                    } else {
+                        0.0
+                    };
+                    let y = if my {
+                        let v = decode_fixed16_signed(u16::from_le_bytes([chunk[cur], chunk[cur + 1]]));
+                        cur += 2;
+                        v
+                    } else {
+                        0.0
+                    };
+                    let z = if mz {
+                        decode_fixed16_signed(u16::from_le_bytes([chunk[cur], chunk[cur + 1]]))
+                    } else {
+                        0.0
+                    };
+                    out_keys.push([x, y, z]);
+                }
             }
         }
         other => {
@@ -1323,9 +1725,9 @@ fn decode_per_track_translation(
         }
     }
 
-    let (times, end) = if hdr.has_time_table {
-        let (t, e) = decode_time_table(stream, pos, hdr.num_keys, frame_count, track)?;
-        (Some(t), e)
+    if hdr.has_time_table {
+        let e = decode_time_table_into(stream, pos, n, frame_count, track, out_times)?;
+        Ok((true, e))
     } else {
         let e = align4(pos)?;
         if e > stream.len() {
@@ -1335,39 +1737,59 @@ fn decode_per_track_translation(
                 available: stream.len().saturating_sub(pos),
             });
         }
-        (None, e)
-    };
-    Ok((keys, times, end))
+        Ok((false, e))
+    }
 }
 
-fn decode_per_track_rotation(
+fn decode_per_track_rotation_into(
     stream: &[u8],
     offset: i32,
     frame_count: usize,
     track: usize,
-) -> Result<(Vec<[f32; 4]>, Option<Vec<u16>>, usize), AnimSeqError> {
+    out_keys: &mut Vec<[f32; 4]>,
+    out_times: &mut Vec<u16>,
+) -> Result<(bool, usize), AnimSeqError> {
+    out_keys.clear();
+    out_times.clear();
     if offset < 0 {
-        return Ok((Vec::new(), None, 0));
+        return Ok((false, 0));
     }
     let start = offset as usize;
     let hdr = parse_per_track_header(stream, start, track)?;
+    let n = hdr.num_keys;
     let mut pos = start + 4;
-    let mut keys = Vec::with_capacity(hdr.num_keys);
 
     match hdr.format {
         CompressionFormat::Identity => {
-            keys.resize(hdr.num_keys, [0.0, 0.0, 0.0, 1.0]);
+            if hdr.has_time_table {
+                let aligned = align4(pos)?;
+                let byte_len = checked_key_bytes(n, if frame_count > 255 { 2 } else { 1 }, "key time table")?;
+                checked_slice(stream, aligned, byte_len, "key time table")?;
+            } else {
+                let e = align4(pos)?;
+                if e > stream.len() {
+                    return Err(AnimSeqError::TruncatedStream {
+                        context: "per-track rotation padding",
+                        needed: e - pos,
+                        available: stream.len().saturating_sub(pos),
+                    });
+                }
+            }
+            out_keys.resize(n, [0.0, 0.0, 0.0, 1.0]);
         }
         CompressionFormat::None => {
-            for _ in 0..hdr.num_keys {
+            let total = checked_key_bytes(n, 16, "per-track rotation None")?;
+            let payload = checked_slice(stream, pos, total, "per-track rotation None")?;
+            pos += total;
+            out_keys.reserve(n);
+            for chunk in payload.chunks_exact(16) {
                 let q = [
-                    read_f32_le(stream, pos, "per-track rotation None")?,
-                    read_f32_le(stream, pos + 4, "per-track rotation None")?,
-                    read_f32_le(stream, pos + 8, "per-track rotation None")?,
-                    read_f32_le(stream, pos + 12, "per-track rotation None")?,
+                    parse_f32_le(&chunk[0..4], "per-track rotation None")?,
+                    parse_f32_le(&chunk[4..8], "per-track rotation None")?,
+                    parse_f32_le(&chunk[8..12], "per-track rotation None")?,
+                    parse_f32_le(&chunk[12..16], "per-track rotation None")?,
                 ];
-                pos += 16;
-                keys.push(normalize_quat_f32(q).ok_or_else(|| {
+                out_keys.push(normalize_quat_f32(q).ok_or_else(|| {
                     AnimSeqError::MalformedTrackData {
                         track,
                         reason: "non-unit per-track ACF_None quaternion".into(),
@@ -1376,85 +1798,195 @@ fn decode_per_track_rotation(
             }
         }
         CompressionFormat::Float96NoW => {
-            for _ in 0..hdr.num_keys {
-                let mut v = [0.0f64; 3];
-                for axis in 0..3 {
-                    if (hdr.mask & (1 << axis)) != 0 {
-                        v[axis] = f64::from(read_f32_le(
-                            stream,
-                            pos,
+            let active_axes = hdr.mask.count_ones() as usize;
+            if active_axes == 0 {
+                out_keys.resize(n, reconstruct_quat_neg_w(0.0, 0.0, 0.0));
+            } else if hdr.mask == 0x7 {
+                let total = checked_key_bytes(n, 12, "per-track rotation Float96NoW")?;
+                let payload = checked_slice(stream, pos, total, "per-track rotation Float96NoW")?;
+                pos += total;
+                out_keys.reserve(n);
+                for chunk in payload.chunks_exact(12) {
+                    let x = f64::from(parse_f32_le(&chunk[0..4], "per-track rotation Float96NoW")?);
+                    let y = f64::from(parse_f32_le(&chunk[4..8], "per-track rotation Float96NoW")?);
+                    let z = f64::from(parse_f32_le(&chunk[8..12], "per-track rotation Float96NoW")?);
+                    out_keys.push(reconstruct_quat_neg_w(x, y, z));
+                }
+            } else {
+                let stride = active_axes * 4;
+                let total = checked_key_bytes(n, stride, "per-track rotation Float96NoW")?;
+                let payload = checked_slice(stream, pos, total, "per-track rotation Float96NoW")?;
+                pos += total;
+                out_keys.reserve(n);
+                let mx = (hdr.mask & 1) != 0;
+                let my = (hdr.mask & 2) != 0;
+                let mz = (hdr.mask & 4) != 0;
+                for chunk in payload.chunks_exact(stride) {
+                    let mut cur = 0usize;
+                    let x = if mx {
+                        let v = f64::from(parse_f32_le(
+                            &chunk[cur..cur + 4],
                             "per-track rotation Float96NoW",
                         )?);
-                        pos += 4;
-                    }
+                        cur += 4;
+                        v
+                    } else {
+                        0.0
+                    };
+                    let y = if my {
+                        let v = f64::from(parse_f32_le(
+                            &chunk[cur..cur + 4],
+                            "per-track rotation Float96NoW",
+                        )?);
+                        cur += 4;
+                        v
+                    } else {
+                        0.0
+                    };
+                    let z = if mz {
+                        f64::from(parse_f32_le(
+                            &chunk[cur..cur + 4],
+                            "per-track rotation Float96NoW",
+                        )?)
+                    } else {
+                        0.0
+                    };
+                    out_keys.push(reconstruct_quat_neg_w(x, y, z));
                 }
-                keys.push(reconstruct_quat_neg_w(v[0], v[1], v[2]));
             }
         }
         CompressionFormat::Fixed48NoW => {
-            for _ in 0..hdr.num_keys {
-                let mut v = [0.0f64; 3];
-                for axis in 0..3 {
-                    if (hdr.mask & (1 << axis)) != 0 {
-                        v[axis] = f64::from(decode_fixed16_signed(read_u16_le(
-                            stream,
-                            pos,
-                            "per-track rotation Fixed48NoW",
-                        )?));
-                        pos += 2;
-                    }
+            let active_axes = hdr.mask.count_ones() as usize;
+            if active_axes == 0 {
+                out_keys.resize(n, reconstruct_quat_neg_w(0.0, 0.0, 0.0));
+            } else if hdr.mask == 0x7 {
+                let total = checked_key_bytes(n, 6, "per-track rotation Fixed48NoW")?;
+                let payload = checked_slice(stream, pos, total, "per-track rotation Fixed48NoW")?;
+                pos += total;
+                out_keys.reserve(n);
+                for chunk in payload.chunks_exact(6) {
+                    let x = f64::from(decode_fixed16_signed(u16::from_le_bytes([chunk[0], chunk[1]])));
+                    let y = f64::from(decode_fixed16_signed(u16::from_le_bytes([chunk[2], chunk[3]])));
+                    let z = f64::from(decode_fixed16_signed(u16::from_le_bytes([chunk[4], chunk[5]])));
+                    out_keys.push(reconstruct_quat_neg_w(x, y, z));
                 }
-                keys.push(reconstruct_quat_neg_w(v[0], v[1], v[2]));
+            } else {
+                let stride = active_axes * 2;
+                let total = checked_key_bytes(n, stride, "per-track rotation Fixed48NoW")?;
+                let payload = checked_slice(stream, pos, total, "per-track rotation Fixed48NoW")?;
+                pos += total;
+                out_keys.reserve(n);
+                let mx = (hdr.mask & 1) != 0;
+                let my = (hdr.mask & 2) != 0;
+                let mz = (hdr.mask & 4) != 0;
+                for chunk in payload.chunks_exact(stride) {
+                    let mut cur = 0usize;
+                    let x = if mx {
+                        let v = f64::from(decode_fixed16_signed(u16::from_le_bytes([
+                            chunk[cur],
+                            chunk[cur + 1],
+                        ])));
+                        cur += 2;
+                        v
+                    } else {
+                        0.0
+                    };
+                    let y = if my {
+                        let v = f64::from(decode_fixed16_signed(u16::from_le_bytes([
+                            chunk[cur],
+                            chunk[cur + 1],
+                        ])));
+                        cur += 2;
+                        v
+                    } else {
+                        0.0
+                    };
+                    let z = if mz {
+                        f64::from(decode_fixed16_signed(u16::from_le_bytes([
+                            chunk[cur],
+                            chunk[cur + 1],
+                        ])))
+                    } else {
+                        0.0
+                    };
+                    out_keys.push(reconstruct_quat_neg_w(x, y, z));
+                }
             }
         }
         CompressionFormat::IntervalFixed32NoW => {
-            let mut origins = [0.0f32; 3];
-            let mut extents = [0.0f32; 3];
+            let mut origins = [0.0f64; 3];
+            let mut extents = [0.0f64; 3];
             for axis in 0..3 {
                 if (hdr.mask & (1 << axis)) != 0 {
-                    origins[axis] =
-                        read_f32_le(stream, pos, "per-track rotation IntervalFixed32 origin")?;
-                    extents[axis] = read_f32_le(
+                    origins[axis] = f64::from(read_f32_le(
+                        stream,
+                        pos,
+                        "per-track rotation IntervalFixed32 origin",
+                    )?);
+                    extents[axis] = f64::from(read_f32_le(
                         stream,
                         pos + 4,
                         "per-track rotation IntervalFixed32 extent",
-                    )?;
+                    )?);
                     pos += 8;
                 }
             }
-            for _ in 0..hdr.num_keys {
-                let packed =
-                    read_u32_le(stream, pos, "per-track rotation IntervalFixed32 key")?;
-                pos += 4;
-                keys.push(unpack_interval_quat(packed, origins, extents, hdr.mask));
+            let total = checked_key_bytes(n, 4, "per-track rotation IntervalFixed32 key")?;
+            let payload =
+                checked_slice(stream, pos, total, "per-track rotation IntervalFixed32 key")?;
+            pos += total;
+            out_keys.reserve(n);
+            if hdr.mask == 0x7 {
+                for chunk in payload.chunks_exact(4) {
+                    let packed = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    out_keys.push(unpack_interval_quat_full(packed, origins, extents));
+                }
+            } else {
+                for chunk in payload.chunks_exact(4) {
+                    let packed = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    out_keys.push(unpack_interval_quat_f64(packed, origins, extents, hdr.mask));
+                }
             }
         }
         CompressionFormat::Fixed32NoW => {
-            for _ in 0..hdr.num_keys {
-                let packed = read_u32_le(stream, pos, "per-track rotation Fixed32NoW")?;
-                pos += 4;
-                keys.push(unpack_fixed32_quat(packed));
+            let total = checked_key_bytes(n, 4, "per-track rotation Fixed32NoW")?;
+            let payload = checked_slice(stream, pos, total, "per-track rotation Fixed32NoW")?;
+            pos += total;
+            out_keys.reserve(n);
+            for chunk in payload.chunks_exact(4) {
+                let packed = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                out_keys.push(unpack_fixed32_quat(packed));
             }
         }
         CompressionFormat::Float32NoW => {
-            for _ in 0..hdr.num_keys {
-                let packed = read_u32_le(stream, pos, "per-track rotation Float32NoW")?;
-                pos += 4;
-                keys.push(unpack_float32_quat(packed));
+            let total = checked_key_bytes(n, 4, "per-track rotation Float32NoW")?;
+            let payload = checked_slice(stream, pos, total, "per-track rotation Float32NoW")?;
+            pos += total;
+            out_keys.reserve(n);
+            for chunk in payload.chunks_exact(4) {
+                let packed = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                out_keys.push(unpack_float32_quat(packed));
             }
         }
         CompressionFormat::PolarEncoded32 => {
-            for _ in 0..hdr.num_keys {
-                let packed = read_u32_le(stream, pos, "per-track rotation PolarEncoded32")?;
-                pos += 4;
-                keys.push(decode_polar32(packed));
+            let total = checked_key_bytes(n, 4, "per-track rotation PolarEncoded32")?;
+            let payload = checked_slice(stream, pos, total, "per-track rotation PolarEncoded32")?;
+            pos += total;
+            out_keys.reserve(n);
+            let theta_lut = polar32_theta_lut();
+            let w_lut = polar32_w_lut();
+            for chunk in payload.chunks_exact(4) {
+                let packed = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                out_keys.push(decode_polar32_with_luts(packed, theta_lut, w_lut));
             }
         }
         CompressionFormat::PolarEncoded48 => {
-            for _ in 0..hdr.num_keys {
-                let b = checked_slice(stream, pos, 6, "per-track rotation PolarEncoded48")?;
-                pos += 6;
-                keys.push(decode_polar48(b, track)?);
+            let total = checked_key_bytes(n, 6, "per-track rotation PolarEncoded48")?;
+            let payload = checked_slice(stream, pos, total, "per-track rotation PolarEncoded48")?;
+            pos += total;
+            out_keys.reserve(n);
+            for chunk in payload.chunks_exact(6) {
+                out_keys.push(decode_polar48(chunk, track)?);
             }
         }
         other => {
@@ -1464,9 +1996,9 @@ fn decode_per_track_rotation(
         }
     }
 
-    let (times, end) = if hdr.has_time_table {
-        let (t, e) = decode_time_table(stream, pos, hdr.num_keys, frame_count, track)?;
-        (Some(t), e)
+    if hdr.has_time_table {
+        let e = decode_time_table_into(stream, pos, n, frame_count, track, out_times)?;
+        Ok((true, e))
     } else {
         let e = align4(pos)?;
         if e > stream.len() {
@@ -1476,55 +2008,89 @@ fn decode_per_track_rotation(
                 available: stream.len().saturating_sub(pos),
             });
         }
-        (None, e)
-    };
-    Ok((keys, times, end))
+        Ok((false, e))
+    }
 }
 
-/// Unpacks `ACF_IntervalFixed32NoW` translation: X in bits 0..10 (10-bit), Y in bits 10..21 (11-bit),
-/// Z in bits 21..32 (11-bit), each centered at `(2^(bits-1) - 1)` and scaled by `extent` around `origin`.
-fn unpack_interval_vec3(packed: u32, origins: [f32; 3], extents: [f32; 3], mask: u8) -> [f32; 3] {
+/// Unpacks `ACF_IntervalFixed32NoW` translation (all 3 axes active): X in bits 0..10 (10-bit),
+/// Y in bits 10..21 (11-bit), Z in bits 21..32 (11-bit).
+#[inline]
+fn unpack_interval_vec3_full(packed: u32, origins: [f64; 3], extents: [f64; 3]) -> [f32; 3] {
+    let x10 = packed & 0x3FF;
+    let y11 = (packed >> 10) & 0x7FF;
+    let z11 = (packed >> 21) & 0x7FF;
+    [
+        (origins[0] + extents[0] * ((f64::from(x10) - 511.0) / 511.0)) as f32,
+        (origins[1] + extents[1] * ((f64::from(y11) - 1023.0) / 1023.0)) as f32,
+        (origins[2] + extents[2] * ((f64::from(z11) - 1023.0) / 1023.0)) as f32,
+    ]
+}
+
+/// Unpacks `ACF_IntervalFixed32NoW` translation with partial axis `mask`.
+#[inline]
+fn unpack_interval_vec3_f64(
+    packed: u32,
+    origins: [f64; 3],
+    extents: [f64; 3],
+    mask: u8,
+) -> [f32; 3] {
     let x10 = packed & 0x3FF;
     let y11 = (packed >> 10) & 0x7FF;
     let z11 = (packed >> 21) & 0x7FF;
     let x = if (mask & 1) != 0 {
-        (f64::from(origins[0]) + f64::from(extents[0]) * ((f64::from(x10) - 511.0) / 511.0)) as f32
+        (origins[0] + extents[0] * ((f64::from(x10) - 511.0) / 511.0)) as f32
     } else {
         0.0
     };
     let y = if (mask & 2) != 0 {
-        (f64::from(origins[1]) + f64::from(extents[1]) * ((f64::from(y11) - 1023.0) / 1023.0))
-            as f32
+        (origins[1] + extents[1] * ((f64::from(y11) - 1023.0) / 1023.0)) as f32
     } else {
         0.0
     };
     let z = if (mask & 4) != 0 {
-        (f64::from(origins[2]) + f64::from(extents[2]) * ((f64::from(z11) - 1023.0) / 1023.0))
-            as f32
+        (origins[2] + extents[2] * ((f64::from(z11) - 1023.0) / 1023.0)) as f32
     } else {
         0.0
     };
     [x, y, z]
 }
 
-/// Unpacks `ACF_IntervalFixed32NoW` rotation (**UNVERIFIED** in BL2 packages, which use `PolarEncoded32/48`):
+/// Unpacks `ACF_IntervalFixed32NoW` rotation (all 3 axes active; **UNVERIFIED** in BL2 packages):
 /// X in bits 21..32 (11-bit), Y in bits 10..21 (11-bit), Z in bits 0..10 (10-bit).
-fn unpack_interval_quat(packed: u32, origins: [f32; 3], extents: [f32; 3], mask: u8) -> [f32; 4] {
+#[inline]
+fn unpack_interval_quat_full(packed: u32, origins: [f64; 3], extents: [f64; 3]) -> [f32; 4] {
+    let x11 = (packed >> 21) & 0x7FF;
+    let y11 = (packed >> 10) & 0x7FF;
+    let z10 = packed & 0x3FF;
+    let x = origins[0] + extents[0] * ((f64::from(x11) - 1023.0) / 1023.0);
+    let y = origins[1] + extents[1] * ((f64::from(y11) - 1023.0) / 1023.0);
+    let z = origins[2] + extents[2] * ((f64::from(z10) - 511.0) / 511.0);
+    reconstruct_quat_neg_w(x, y, z)
+}
+
+/// Unpacks `ACF_IntervalFixed32NoW` rotation with partial axis `mask` (**UNVERIFIED** in BL2 packages).
+#[inline]
+fn unpack_interval_quat_f64(
+    packed: u32,
+    origins: [f64; 3],
+    extents: [f64; 3],
+    mask: u8,
+) -> [f32; 4] {
     let x11 = (packed >> 21) & 0x7FF;
     let y11 = (packed >> 10) & 0x7FF;
     let z10 = packed & 0x3FF;
     let x = if (mask & 1) != 0 {
-        f64::from(origins[0]) + f64::from(extents[0]) * ((f64::from(x11) - 1023.0) / 1023.0)
+        origins[0] + extents[0] * ((f64::from(x11) - 1023.0) / 1023.0)
     } else {
         0.0
     };
     let y = if (mask & 2) != 0 {
-        f64::from(origins[1]) + f64::from(extents[1]) * ((f64::from(y11) - 1023.0) / 1023.0)
+        origins[1] + extents[1] * ((f64::from(y11) - 1023.0) / 1023.0)
     } else {
         0.0
     };
     let z = if (mask & 4) != 0 {
-        f64::from(origins[2]) + f64::from(extents[2]) * ((f64::from(z10) - 511.0) / 511.0)
+        origins[2] + extents[2] * ((f64::from(z10) - 511.0) / 511.0)
     } else {
         0.0
     };
@@ -1532,6 +2098,7 @@ fn unpack_interval_quat(packed: u32, origins: [f32; 3], extents: [f32; 3], mask:
 }
 
 /// Unpacks `ACF_Fixed32NoW` rotation (**UNVERIFIED** in BL2 packages): X=11, Y=11, Z=10 bits in `[-1, 1]`.
+#[inline]
 fn unpack_fixed32_quat(packed: u32) -> [f32; 4] {
     let x11 = (packed >> 21) & 0x7FF;
     let y11 = (packed >> 10) & 0x7FF;
@@ -1543,6 +2110,7 @@ fn unpack_fixed32_quat(packed: u32) -> [f32; 4] {
 }
 
 /// Unpacks `ACF_Float32NoW` rotation (**UNVERIFIED** in BL2 packages): X=11 (1s+3e+7m), Y=11 (1s+3e+7m), Z=10 (1s+3e+6m).
+#[inline]
 fn unpack_float32_quat(packed: u32) -> [f32; 4] {
     let x = decode_quat_minifloat((packed >> 21) & 0x7FF, 7);
     let y = decode_quat_minifloat((packed >> 10) & 0x7FF, 7);
@@ -1550,6 +2118,7 @@ fn unpack_float32_quat(packed: u32) -> [f32; 4] {
     reconstruct_quat_neg_w(x, y, z)
 }
 
+#[inline]
 fn decode_quat_minifloat(bits: u32, mantissa_bits: u32) -> f64 {
     let sign_shift = mantissa_bits + 3;
     let sign = if ((bits >> sign_shift) & 1) != 0 {
@@ -1571,16 +2140,82 @@ fn decode_quat_minifloat(bits: u32, mantissa_bits: u32) -> f64 {
     sign * (1.0 + mant) * scale
 }
 
+#[inline]
 fn decode_fixed16_signed(raw: u16) -> f32 {
     ((f64::from(raw) - 32767.0) / 32767.0) as f32
 }
 
 /// Reconstructs a unit quaternion from UE3 `*NoW` `(x, y, z)` where `w = -sqrt(max(0, 1 - x^2 - y^2 - z^2))`.
 /// Canonicalizes the sign by negating to `[-x, -y, -z, +w]` (identical 3D rotation, `w >= 0`).
+#[inline]
 fn reconstruct_quat_neg_w(x: f64, y: f64, z: f64) -> [f32; 4] {
     let w_sq = (1.0 - (x * x + y * y + z * z)).max(0.0);
     let w = sqrt_f64(w_sq);
     normalize_quat_f64([-x, -y, -z, w])
+}
+
+/// Cached `(sin(theta), cos(theta))` for every `ACF_PolarEncoded32` ring `0..=511` (8 KiB).
+fn polar32_theta_lut() -> &'static [(f64, f64); 512] {
+    static LUT: OnceLock<Box<[(f64, f64); 512]>> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = Box::new([(0.0f64, 0.0f64); 512]);
+        for (ring, slot) in table.iter_mut().enumerate() {
+            let theta = (f64::from(ring as u32) / 511.0) * POLAR_HALF_PI;
+            *slot = (sin_f64(theta), cos_f64(theta));
+        }
+        table
+    })
+}
+
+/// Cached `(w, rad)` for every `ACF_PolarEncoded32` 11-bit `w` code `0..=2047` (32 KiB).
+fn polar32_w_lut() -> &'static [(f64, f64); 2048] {
+    static LUT: OnceLock<Box<[(f64, f64); 2048]>> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut table = Box::new([(0.0f64, 0.0f64); 2048]);
+        for (b11, slot) in table.iter_mut().enumerate() {
+            let uw = f64::from(b11 as u32) / 2047.0;
+            let w = 1.0 - uw * uw;
+            let rad = sqrt_f64((1.0 - w * w).max(0.0));
+            *slot = (w, rad);
+        }
+        table
+    })
+}
+
+#[inline]
+fn decode_polar32_with_luts(
+    packed: u32,
+    theta_lut: &[(f64, f64); 512],
+    w_lut: &[(f64, f64); 2048],
+) -> [f32; 4] {
+    let sx = if ((packed >> 31) & 1) != 0 { 1.0 } else { -1.0 };
+    let sy = if ((packed >> 30) & 1) != 0 { 1.0 } else { -1.0 };
+    let sz = if ((packed >> 29) & 1) != 0 { 1.0 } else { -1.0 };
+    let b18 = (packed >> 11) & 0x3_FFFF;
+    let b11 = (packed & 0x7FF) as usize;
+    if b11 == 0 && b18 == 0 {
+        return [
+            (sx * 0.0) as f32,
+            (sy * 0.0) as f32,
+            (sz * 0.0) as f32,
+            1.0f32,
+        ];
+    }
+    let (w, rad) = w_lut[b11];
+    let ring = isqrt_u32(b18);
+    if ring == 0 {
+        return normalize_quat_f64([sx * 0.0, sy * 0.0, sz * rad, w]);
+    }
+    let rem = b18 - ring * ring;
+    let (st, ct) = theta_lut[ring as usize];
+    let (cp, sp) = if rem == 0 {
+        (1.0, 0.0)
+    } else {
+        let phi = (f64::from(rem) / f64::from(2 * ring)) * POLAR_HALF_PI;
+        (cos_f64(phi), sin_f64(phi))
+    };
+    let rad_st = rad * st;
+    normalize_quat_f64([sx * rad_st * cp, sy * rad_st * sp, sz * rad * ct, w])
 }
 
 /// Decodes Gearbox's `ACF_PolarEncoded32` (4 bytes `u32`):
@@ -1590,30 +2225,7 @@ fn reconstruct_quat_neg_w(x: f64, y: f64, z: f64) -> [f32; 4] {
 ///
 /// Fitted to `1.47e-6` against cooked BL2 packages; **UNVERIFIED** in the running game.
 pub fn decode_polar32(packed: u32) -> [f32; 4] {
-    let sx = if ((packed >> 31) & 1) != 0 { 1.0 } else { -1.0 };
-    let sy = if ((packed >> 30) & 1) != 0 { 1.0 } else { -1.0 };
-    let sz = if ((packed >> 29) & 1) != 0 { 1.0 } else { -1.0 };
-    let b18 = (packed >> 11) & 0x3_FFFF;
-    let b11 = packed & 0x7FF;
-    let ring = isqrt_u32(b18);
-    let rem = b18 - ring * ring;
-    let theta = (f64::from(ring) / 511.0) * POLAR_HALF_PI;
-    let phi = if ring > 0 {
-        (f64::from(rem) / f64::from(2 * ring)) * POLAR_HALF_PI
-    } else {
-        0.0
-    };
-    let uw = f64::from(b11) / 2047.0;
-    let w = 1.0 - uw * uw;
-    let rad = sqrt_f64((1.0 - w * w).max(0.0));
-    let st = sin_f64(theta);
-    let ct = cos_f64(theta);
-    normalize_quat_f64([
-        sx * rad * st * cos_f64(phi),
-        sy * rad * st * sin_f64(phi),
-        sz * rad * ct,
-        w,
-    ])
+    decode_polar32_with_luts(packed, polar32_theta_lut(), polar32_w_lut())
 }
 
 /// Decodes Gearbox's `ACF_PolarEncoded48` (6 bytes: `u16` low `w` + `u32` high signs & 28-bit ring index):
@@ -1636,6 +2248,14 @@ pub fn decode_polar48(bytes: &[u8], track: usize) -> Result<[f32; 4], AnimSeqErr
     let sy = if ((hi >> 30) & 1) != 0 { 1.0 } else { -1.0 };
     let sz = if ((hi >> 29) & 1) != 0 { 1.0 } else { -1.0 };
     let idx = hi & 0x1FFF_FFFF;
+    if b16 == 0 && idx == 0 {
+        return Ok([
+            (sx * 0.0) as f32,
+            (sy * 0.0) as f32,
+            (sz * 0.0) as f32,
+            1.0f32,
+        ]);
+    }
     let ring = isqrt_u32(idx);
     if ring > 16383 {
         return Err(AnimSeqError::MalformedTrackData {
@@ -1643,36 +2263,43 @@ pub fn decode_polar48(bytes: &[u8], track: usize) -> Result<[f32; 4], AnimSeqErr
             reason: format!("PolarEncoded48 ring {ring} exceeds 16383"),
         });
     }
-    let rem = idx - ring * ring;
-    let theta = (f64::from(ring) / 16383.0) * POLAR_HALF_PI;
-    let phi = if ring > 0 {
-        (f64::from(rem) / f64::from(2 * ring)) * POLAR_HALF_PI
-    } else {
-        0.0
-    };
     let uw = f64::from(b16) / 65535.0;
     let w = 1.0 - uw * uw;
     let rad = sqrt_f64((1.0 - w * w).max(0.0));
+    if ring == 0 {
+        return Ok(normalize_quat_f64([sx * 0.0, sy * 0.0, sz * rad, w]));
+    }
+    let rem = idx - ring * ring;
+    let theta = (f64::from(ring) / 16383.0) * POLAR_HALF_PI;
     let st = sin_f64(theta);
     let ct = cos_f64(theta);
+    let (cp, sp) = if rem == 0 {
+        (1.0, 0.0)
+    } else {
+        let phi = (f64::from(rem) / f64::from(2 * ring)) * POLAR_HALF_PI;
+        (cos_f64(phi), sin_f64(phi))
+    };
+    let rad_st = rad * st;
     Ok(normalize_quat_f64([
-        sx * rad * st * cos_f64(phi),
-        sy * rad * st * sin_f64(phi),
+        sx * rad_st * cp,
+        sy * rad_st * sp,
         sz * rad * ct,
         w,
     ]))
 }
 
+#[inline]
 fn isqrt_u32(n: u32) -> u32 {
     n.isqrt()
 }
 
+#[cfg(test)]
 fn all_finite_3(v: [f32; 3]) -> bool {
     v[0].is_finite() && v[1].is_finite() && v[2].is_finite()
 }
 
 fn normalize_quat_f32(q: [f32; 4]) -> Option<[f32; 4]> {
-    if !q.iter().all(|c| c.is_finite()) {
+    if !(q[0].is_finite() && q[1].is_finite() && q[2].is_finite() && q[3].is_finite()) {
         return None;
     }
     let sq = f64::from(q[0]) * f64::from(q[0])
@@ -1689,9 +2316,11 @@ fn normalize_quat_f32(q: [f32; 4]) -> Option<[f32; 4]> {
         (f64::from(q[2]) / len) as f32,
         (f64::from(q[3]) / len) as f32,
     ];
-    out.iter().all(|c| c.is_finite()).then_some(out)
+    (out[0].is_finite() && out[1].is_finite() && out[2].is_finite() && out[3].is_finite())
+        .then_some(out)
 }
 
+#[inline]
 fn normalize_quat_f64(q: [f64; 4]) -> [f32; 4] {
     let sq = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
     let len = sqrt_f64(sq);
@@ -1704,24 +2333,118 @@ fn normalize_quat_f64(q: [f64; 4]) -> [f32; 4] {
         (q[2] / len) as f32,
         (q[3] / len) as f32,
     ];
-    if out.iter().all(|c| c.is_finite()) {
+    if out[0].is_finite() && out[1].is_finite() && out[2].is_finite() && out[3].is_finite() {
         out
     } else {
         [0.0, 0.0, 0.0, 1.0]
     }
 }
 
-fn resample_translations(
+enum SlerpMode {
+    Linear,
+    Spherical { theta: f64, sin_theta: f64 },
+    Degenerate,
+}
+
+/// Precomputed quaternion SLERP span for a pair `(a, b)`, hoisting `dot`, sign-alignment,
+/// `acos_f64(dot)`, and `sin_f64(theta)` once per keyframe interval instead of once per frame.
+struct SlerpSpan {
+    a: [f32; 4],
+    qa: [f64; 4],
+    qb: [f64; 4],
+    mode: SlerpMode,
+}
+
+impl SlerpSpan {
+    fn new(a: [f32; 4], b: [f32; 4]) -> Self {
+        let qa = [
+            f64::from(a[0]),
+            f64::from(a[1]),
+            f64::from(a[2]),
+            f64::from(a[3]),
+        ];
+        let mut qb = [
+            f64::from(b[0]),
+            f64::from(b[1]),
+            f64::from(b[2]),
+            f64::from(b[3]),
+        ];
+        let mut dot = qa[0] * qb[0] + qa[1] * qb[1] + qa[2] * qb[2] + qa[3] * qb[3];
+        if dot < 0.0 {
+            dot = -dot;
+            qb = [-qb[0], -qb[1], -qb[2], -qb[3]];
+        }
+        let mode = if dot > 0.9995 {
+            SlerpMode::Linear
+        } else {
+            let theta = acos_f64(dot.clamp(-1.0, 1.0));
+            let sin_theta = sin_f64(theta);
+            if sin_theta.abs() <= 1e-12 {
+                SlerpMode::Degenerate
+            } else {
+                SlerpMode::Spherical { theta, sin_theta }
+            }
+        };
+        Self { a, qa, qb, mode }
+    }
+
+    #[inline]
+    fn sample(&self, t: f64) -> [f32; 4] {
+        match self.mode {
+            SlerpMode::Linear => {
+                let inv = 1.0 - t;
+                normalize_quat_f64([
+                    self.qa[0] * inv + self.qb[0] * t,
+                    self.qa[1] * inv + self.qb[1] * t,
+                    self.qa[2] * inv + self.qb[2] * t,
+                    self.qa[3] * inv + self.qb[3] * t,
+                ])
+            }
+            SlerpMode::Spherical { theta, sin_theta } => {
+                let s0 = sin_f64((1.0 - t) * theta) / sin_theta;
+                let s1 = sin_f64(t * theta) / sin_theta;
+                normalize_quat_f64([
+                    self.qa[0] * s0 + self.qb[0] * s1,
+                    self.qa[1] * s0 + self.qb[1] * s1,
+                    self.qa[2] * s0 + self.qb[2] * s1,
+                    self.qa[3] * s0 + self.qb[3] * s1,
+                ])
+            }
+            SlerpMode::Degenerate => self.a,
+        }
+    }
+}
+
+#[inline]
+fn store_track_rot(is_root: bool, q: [f32; 4]) -> [f32; 4] {
+    // AnimSet::bind keeps track 0 (root) as-is and conjugates every non-root bone (track > 0).
+    if is_root { q } else { conjugate(q) }
+}
+
+/// Resamples decoded translation keys for `track` directly into `out_keys` (zero intermediate allocations).
+fn write_resampled_translations(
+    out_keys: &mut [RawKey],
+    track: usize,
+    track_count: usize,
+    frame_count: usize,
     keys: &[[f32; 3]],
     times: Option<&[u16]>,
-    frame_count: usize,
-    track: usize,
-) -> Result<Vec<[f32; 3]>, AnimSeqError> {
+) -> Result<(), AnimSeqError> {
     if keys.is_empty() {
-        return Ok(vec![[0.0; 3]; frame_count]);
+        // `out_keys` is pre-initialized with `[0.0; 3]` translations.
+        return Ok(());
     }
     if keys.len() == 1 {
-        return Ok(vec![keys[0]; frame_count]);
+        let v = keys[0];
+        if v[0].to_bits() == 0 && v[1].to_bits() == 0 && v[2].to_bits() == 0 {
+            return Ok(());
+        }
+        let mut dst = track;
+        for _ in 0..frame_count {
+            out_keys[dst].translation = v;
+            dst += track_count;
+        }
+        return Ok(());
     }
     if let Some(ts) = times {
         if ts.len() != keys.len() {
@@ -1730,40 +2453,95 @@ fn resample_translations(
                 reason: "translation time table length mismatch".into(),
             });
         }
-        let mut out = Vec::with_capacity(frame_count);
+        let last = ts.len() - 1;
+        let t_first = usize::from(ts[0]);
+        let t_last = usize::from(ts[last]);
+        let mut idx = 0usize;
+        let mut dst = track;
         for frame in 0..frame_count {
-            let (i0, i1, alpha) = sample_time_table(ts, frame);
-            out.push(lerp_vec3(keys[i0], keys[i1], alpha));
+            let val = if frame <= t_first {
+                keys[0]
+            } else if frame >= t_last {
+                keys[last]
+            } else {
+                while idx < ts.len() && usize::from(ts[idx]) < frame {
+                    idx += 1;
+                }
+                let t_hi = usize::from(ts[idx]);
+                if t_hi == frame {
+                    keys[idx]
+                } else {
+                    let i0 = idx - 1;
+                    let t_lo = usize::from(ts[i0]);
+                    let span = (t_hi - t_lo) as f64;
+                    let alpha = if span > 0.0 {
+                        (((frame - t_lo) as f64) / span).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    lerp_vec3(keys[i0], keys[idx], alpha)
+                }
+            };
+            out_keys[dst].translation = val;
+            dst += track_count;
         }
-        return Ok(out);
+        return Ok(());
     }
     if keys.len() == frame_count {
-        return Ok(keys.to_vec());
+        let mut dst = track;
+        for &v in keys {
+            out_keys[dst].translation = v;
+            dst += track_count;
+        }
+        return Ok(());
     }
-    let mut out = Vec::with_capacity(frame_count);
     let last_frame = (frame_count - 1).max(1) as f64;
     let last_key = (keys.len() - 1) as f64;
+    let max_k = keys.len() - 1;
+    let mut dst = track;
     for frame in 0..frame_count {
         let pos = (frame as f64) * last_key / last_frame;
-        let i0 = (pos as usize).min(keys.len() - 1);
-        let i1 = (i0 + 1).min(keys.len() - 1);
+        let i0 = (pos as usize).min(max_k);
+        let i1 = (i0 + 1).min(max_k);
         let alpha = (pos - i0 as f64).clamp(0.0, 1.0);
-        out.push(lerp_vec3(keys[i0], keys[i1], alpha));
+        out_keys[dst].translation = lerp_vec3(keys[i0], keys[i1], alpha);
+        dst += track_count;
     }
-    Ok(out)
+    Ok(())
 }
 
-fn resample_rotations(
+/// Resamples decoded rotation keys for `track` directly into `out_keys` (zero intermediate allocations,
+/// monotonic time-table scan, and per-interval SLERP precomputation).
+fn write_resampled_rotations(
+    out_keys: &mut [RawKey],
+    track: usize,
+    track_count: usize,
+    frame_count: usize,
     keys: &[[f32; 4]],
     times: Option<&[u16]>,
-    frame_count: usize,
-    track: usize,
-) -> Result<Vec<[f32; 4]>, AnimSeqError> {
+) -> Result<(), AnimSeqError> {
+    let is_root = track == 0;
     if keys.is_empty() {
-        return Ok(vec![[0.0, 0.0, 0.0, 1.0]; frame_count]);
+        if is_root {
+            // `out_keys` is pre-initialized with `[0.0, 0.0, 0.0, 1.0]` rotations.
+            return Ok(());
+        }
+        let ident = conjugate([0.0, 0.0, 0.0, 1.0]);
+        let mut dst = track;
+        for _ in 0..frame_count {
+            out_keys[dst].rotation = ident;
+            dst += track_count;
+        }
+        return Ok(());
     }
     if keys.len() == 1 {
-        return Ok(vec![keys[0]; frame_count]);
+        let rot = store_track_rot(is_root, keys[0]);
+        let mut dst = track;
+        for _ in 0..frame_count {
+            out_keys[dst].rotation = rot;
+            dst += track_count;
+        }
+        return Ok(());
     }
     if let Some(ts) = times {
         if ts.len() != keys.len() {
@@ -1772,29 +2550,102 @@ fn resample_rotations(
                 reason: "rotation time table length mismatch".into(),
             });
         }
-        let mut out = Vec::with_capacity(frame_count);
+        let last = ts.len() - 1;
+        let t_first = usize::from(ts[0]);
+        let t_last = usize::from(ts[last]);
+        let first_rot = store_track_rot(is_root, keys[0]);
+        let last_rot = store_track_rot(is_root, keys[last]);
+        let mut idx = 0usize;
+        let mut cached_span: Option<(usize, SlerpSpan)> = None;
+        let mut dst = track;
         for frame in 0..frame_count {
-            let (i0, i1, alpha) = sample_time_table(ts, frame);
-            out.push(slerp_quat(keys[i0], keys[i1], alpha));
+            let rot = if frame <= t_first {
+                first_rot
+            } else if frame >= t_last {
+                last_rot
+            } else {
+                while idx < ts.len() && usize::from(ts[idx]) < frame {
+                    idx += 1;
+                }
+                let t_hi = usize::from(ts[idx]);
+                if t_hi == frame {
+                    store_track_rot(is_root, keys[idx])
+                } else {
+                    let i0 = idx - 1;
+                    let t_lo = usize::from(ts[i0]);
+                    let span_len = (t_hi - t_lo) as f64;
+                    let alpha = if span_len > 0.0 {
+                        (((frame - t_lo) as f64) / span_len).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    if alpha <= 0.0 {
+                        store_track_rot(is_root, keys[i0])
+                    } else if alpha >= 1.0 {
+                        store_track_rot(is_root, keys[idx])
+                    } else {
+                        let slerp = match &cached_span {
+                            Some((c_i0, s)) if *c_i0 == i0 => s,
+                            _ => {
+                                cached_span = Some((i0, SlerpSpan::new(keys[i0], keys[idx])));
+                                &cached_span.as_ref().expect("just inserted").1
+                            }
+                        };
+                        store_track_rot(is_root, slerp.sample(alpha))
+                    }
+                }
+            };
+            out_keys[dst].rotation = rot;
+            dst += track_count;
         }
-        return Ok(out);
+        return Ok(());
     }
     if keys.len() == frame_count {
-        return Ok(keys.to_vec());
+        let mut dst = track;
+        if is_root {
+            for &q in keys {
+                out_keys[dst].rotation = q;
+                dst += track_count;
+            }
+        } else {
+            for &q in keys {
+                out_keys[dst].rotation = conjugate(q);
+                dst += track_count;
+            }
+        }
+        return Ok(());
     }
-    let mut out = Vec::with_capacity(frame_count);
     let last_frame = (frame_count - 1).max(1) as f64;
     let last_key = (keys.len() - 1) as f64;
+    let max_k = keys.len() - 1;
+    let mut cached_span: Option<(usize, usize, SlerpSpan)> = None;
+    let mut dst = track;
     for frame in 0..frame_count {
         let pos = (frame as f64) * last_key / last_frame;
-        let i0 = (pos as usize).min(keys.len() - 1);
-        let i1 = (i0 + 1).min(keys.len() - 1);
+        let i0 = (pos as usize).min(max_k);
+        let i1 = (i0 + 1).min(max_k);
         let alpha = (pos - i0 as f64).clamp(0.0, 1.0);
-        out.push(slerp_quat(keys[i0], keys[i1], alpha));
+        let q = if alpha <= 0.0 {
+            keys[i0]
+        } else if alpha >= 1.0 {
+            keys[i1]
+        } else {
+            let slerp = match &cached_span {
+                Some((c_i0, c_i1, s)) if *c_i0 == i0 && *c_i1 == i1 => s,
+                _ => {
+                    cached_span = Some((i0, i1, SlerpSpan::new(keys[i0], keys[i1])));
+                    &cached_span.as_ref().expect("just inserted").2
+                }
+            };
+            slerp.sample(alpha)
+        };
+        out_keys[dst].rotation = store_track_rot(is_root, q);
+        dst += track_count;
     }
-    Ok(out)
+    Ok(())
 }
 
+#[cfg(test)]
 fn sample_time_table(times: &[u16], frame: usize) -> (usize, usize, f64) {
     let last = times.len() - 1;
     let t_first = usize::from(times[0]);
@@ -1823,6 +2674,7 @@ fn sample_time_table(times: &[u16], frame: usize) -> (usize, usize, f64) {
     (i0, i1, alpha.clamp(0.0, 1.0))
 }
 
+#[inline]
 fn lerp_vec3(a: [f32; 3], b: [f32; 3], t: f64) -> [f32; 3] {
     let inv = 1.0 - t;
     [
@@ -1832,6 +2684,7 @@ fn lerp_vec3(a: [f32; 3], b: [f32; 3], t: f64) -> [f32; 3] {
     ]
 }
 
+#[cfg(test)]
 fn slerp_quat(a: [f32; 4], b: [f32; 4], t: f64) -> [f32; 4] {
     if t <= 0.0 {
         return a;
@@ -1839,47 +2692,7 @@ fn slerp_quat(a: [f32; 4], b: [f32; 4], t: f64) -> [f32; 4] {
     if t >= 1.0 {
         return b;
     }
-    let qa = [
-        f64::from(a[0]),
-        f64::from(a[1]),
-        f64::from(a[2]),
-        f64::from(a[3]),
-    ];
-    let mut qb = [
-        f64::from(b[0]),
-        f64::from(b[1]),
-        f64::from(b[2]),
-        f64::from(b[3]),
-    ];
-    let mut dot = qa[0] * qb[0] + qa[1] * qb[1] + qa[2] * qb[2] + qa[3] * qb[3];
-    if dot < 0.0 {
-        dot = -dot;
-        for c in &mut qb {
-            *c = -*c;
-        }
-    }
-    if dot > 0.9995 {
-        let inv = 1.0 - t;
-        return normalize_quat_f64([
-            qa[0] * inv + qb[0] * t,
-            qa[1] * inv + qb[1] * t,
-            qa[2] * inv + qb[2] * t,
-            qa[3] * inv + qb[3] * t,
-        ]);
-    }
-    let theta = acos_f64(dot.clamp(-1.0, 1.0));
-    let sin_theta = sin_f64(theta);
-    if sin_theta.abs() <= 1e-12 {
-        return a;
-    }
-    let s0 = sin_f64((1.0 - t) * theta) / sin_theta;
-    let s1 = sin_f64(t * theta) / sin_theta;
-    normalize_quat_f64([
-        qa[0] * s0 + qb[0] * s1,
-        qa[1] * s0 + qb[1] * s1,
-        qa[2] * s0 + qb[2] * s1,
-        qa[3] * s0 + qb[3] * s1,
-    ])
+    SlerpSpan::new(a, b).sample(t)
 }
 
 #[cfg(test)]

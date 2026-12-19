@@ -21,7 +21,11 @@
 //!   Gearbox source).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Bound;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use ow_core::fmt::fmt_f;
 use ow_core::install;
@@ -30,8 +34,8 @@ use ow_package::package::Package;
 use ow_package::props::{self, ArrayScope, ArrayTyper, ElementType, PropEntry, PropValue};
 
 use crate::swf_movie::{
-    self, MovieConvertSummary, SwfMovieError, convert_package_movie, decode_int_text,
-    load_auto_localization, resolve_virtual_asset,
+    MovieConvertSummary, SwfMovieError, convert_package_movie, decode_int_text,
+    resolve_virtual_asset,
 };
 
 /// Standard UE3 property stream byte offset (`NetIndex` word) for skill and attribute exports.
@@ -47,6 +51,23 @@ pub const DEFAULT_SKILL_TAG_COLOR: &str = "#FFD100";
 
 /// Maximum recursion depth for `AttributeInitializationData` formulas and range restrictions.
 const MAX_INIT_DEPTH: usize = 16;
+
+/// Maximum file byte length hashed with FNV-1a 64-bit inside cache keys so synthetic same-size
+/// in-place rewrites within one filesystem `mtime` tick never collide (`UNVERIFIED` host cache
+/// tuning constant).
+const SMALL_FILE_FINGERPRINT_LIMIT: u64 = 256 * 1024;
+
+/// Maximum number of extracted [`SkillTreeBundle`] entries retained in the process-wide bounded
+/// cache (`UNVERIFIED` host cache capacity constant).
+const SKILL_TREE_BUNDLE_CACHE_MAX_ENTRIES: usize = 16;
+
+/// Maximum number of parsed `.int` localization directories retained in the process-wide bounded
+/// cache (`UNVERIFIED` host cache capacity constant).
+const SKILL_TREE_LOC_CACHE_MAX_ENTRIES: usize = 16;
+
+/// Maximum number of per-package single-pass export indices retained in the process-wide bounded
+/// cache across character switches (`UNVERIFIED` host cache capacity constant).
+const SKILL_TREE_INDEX_CACHE_MAX_ENTRIES: usize = 16;
 
 // ------------------------------------------------------------------------------------------------ Public data types
 
@@ -548,39 +569,86 @@ fn plain_from_entries(package: &Package, entries: Vec<PropEntry>) -> Result<Prop
     Ok(PropMap { fields })
 }
 
+struct PackageExportIndex {
+    /// Export full path -> `(export_index, class_name_id)` (last export wins on duplicate paths).
+    index: BTreeMap<String, (i32, usize)>,
+    /// Deduplicated class path strings indexed by `class_name_id`.
+    class_names: Vec<String>,
+}
+
+impl PackageExportIndex {
+    fn build(package: &Package) -> Result<Self, SwfMovieError> {
+        let mut index = BTreeMap::new();
+        let mut class_names: Vec<String> = Vec::new();
+        let mut class_ref_to_id: BTreeMap<i32, usize> = BTreeMap::new();
+
+        for raw_idx in 1..=package.exports.len() {
+            let idx = raw_idx as i32;
+            let obj = package.object(idx)?;
+            let path = package.path_of(idx)?;
+            let class_id = if let Some(&id) = class_ref_to_id.get(&obj.class) {
+                id
+            } else {
+                let class_path = if obj.class == 0 {
+                    "Class".to_string()
+                } else {
+                    package.path_of(obj.class)?
+                };
+                let id = class_names.len();
+                class_names.push(class_path);
+                class_ref_to_id.insert(obj.class, id);
+                id
+            };
+            index.insert(path, (idx, class_id));
+        }
+
+        Ok(Self { index, class_names })
+    }
+
+    fn export_index(&self, path: &str) -> Option<i32> {
+        self.index.get(path).map(|&(idx, _)| idx)
+    }
+
+    fn class_of_path(&self, path: &str) -> Option<&str> {
+        self.index
+            .get(path)
+            .map(|&(_, class_id)| self.class_names[class_id].as_str())
+    }
+
+    /// Returns the lexicographically first export path starting with `prefix` in `O(log E)` time.
+    fn find_first_with_prefix(&self, prefix: &str) -> Option<&str> {
+        self.index
+            .range::<str, _>((Bound::Included(prefix), Bound::Unbounded))
+            .next()
+            .filter(|(k, _)| k.starts_with(prefix))
+            .map(|(k, _)| k.as_str())
+    }
+}
+
 struct IndexedPackage<'a> {
     package: &'a Package,
-    index: BTreeMap<String, i32>,
-    classes: BTreeMap<String, String>,
+    exports: Arc<PackageExportIndex>,
     cache: BTreeMap<i32, PropMap>,
 }
 
 impl<'a> IndexedPackage<'a> {
     fn new(package: &'a Package) -> Result<Self, SwfMovieError> {
-        let mut index = BTreeMap::new();
-        let mut classes = BTreeMap::new();
-        for raw_idx in 1..=package.exports.len() {
-            let idx = raw_idx as i32;
-            let obj = package.object(idx)?;
-            let path = package.path_of(idx)?;
-            let class_path = if obj.class == 0 {
-                "Class".to_string()
-            } else {
-                package.path_of(obj.class)?
-            };
-            index.insert(path.clone(), idx);
-            classes.insert(path, class_path);
-        }
-        Ok(Self {
+        Ok(Self::with_index(
             package,
-            index,
-            classes,
+            Arc::new(PackageExportIndex::build(package)?),
+        ))
+    }
+
+    fn with_index(package: &'a Package, exports: Arc<PackageExportIndex>) -> Self {
+        Self {
+            package,
+            exports,
             cache: BTreeMap::new(),
-        })
+        }
     }
 
     fn props_by_path(&mut self, path: &str) -> Result<Option<&PropMap>, SwfMovieError> {
-        let Some(&idx) = self.index.get(path) else {
+        let Some(idx) = self.exports.export_index(path) else {
             return Ok(None);
         };
         if !self.cache.contains_key(&idx) {
@@ -597,6 +665,387 @@ impl<'a> IndexedPackage<'a> {
     }
 }
 
+// ------------------------------------------------------------------------------------------------ Bounded thread-safe caches
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct FileFingerprint {
+    path: PathBuf,
+    file_len: u64,
+    modified_nanos: i128,
+    content_hash: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct DirIntFingerprint {
+    dir: PathBuf,
+    files: Vec<FileFingerprint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct SkillTreeBundleCacheKey {
+    cooked_dir: PathBuf,
+    hunter: VaultHunterId,
+    skill_pkg: FileFingerprint,
+    portrait_pkg: FileFingerprint,
+    base_startup_pkg: Option<FileFingerprint>,
+    loc_dir: Option<DirIntFingerprint>,
+    dlc_loc_dir: Option<DirIntFingerprint>,
+}
+
+struct CachedSkillTreeBundle {
+    last_used: AtomicU64,
+    bundle: Arc<SkillTreeBundle>,
+}
+
+struct CachedSkillLocDir {
+    last_used: AtomicU64,
+    ints: Arc<IntTable>,
+    swf_loc: Arc<BTreeMap<String, String>>,
+}
+
+struct CachedPackageIndex {
+    last_used: AtomicU64,
+    exports: Arc<PackageExportIndex>,
+}
+
+static SKILL_TREE_BUNDLE_CACHE: OnceLock<
+    RwLock<BTreeMap<SkillTreeBundleCacheKey, CachedSkillTreeBundle>>,
+> = OnceLock::new();
+static SKILL_TREE_LOC_CACHE: OnceLock<RwLock<BTreeMap<DirIntFingerprint, CachedSkillLocDir>>> =
+    OnceLock::new();
+static SKILL_TREE_INDEX_CACHE: OnceLock<RwLock<BTreeMap<FileFingerprint, CachedPackageIndex>>> =
+    OnceLock::new();
+static SKILL_TREE_CACHE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(test)]
+static SKILL_TREE_BUNDLE_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static SKILL_TREE_LOC_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static SKILL_TREE_INDEX_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+
+fn bundle_cache() -> &'static RwLock<BTreeMap<SkillTreeBundleCacheKey, CachedSkillTreeBundle>> {
+    SKILL_TREE_BUNDLE_CACHE.get_or_init(|| RwLock::new(BTreeMap::new()))
+}
+
+fn loc_cache() -> &'static RwLock<BTreeMap<DirIntFingerprint, CachedSkillLocDir>> {
+    SKILL_TREE_LOC_CACHE.get_or_init(|| RwLock::new(BTreeMap::new()))
+}
+
+fn index_cache() -> &'static RwLock<BTreeMap<FileFingerprint, CachedPackageIndex>> {
+    SKILL_TREE_INDEX_CACHE.get_or_init(|| RwLock::new(BTreeMap::new()))
+}
+
+fn next_cache_seq() -> u64 {
+    SKILL_TREE_CACHE_SEQ.fetch_add(1, AtomicOrdering::Relaxed)
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3_u64);
+    }
+    hash
+}
+
+fn system_time_to_nanos(time: SystemTime) -> i128 {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(dur) => i128::try_from(dur.as_nanos()).unwrap_or(i128::MAX),
+        Err(err) => {
+            let neg = i128::try_from(err.duration().as_nanos()).unwrap_or(i128::MAX);
+            -neg
+        }
+    }
+}
+
+fn normalize_cache_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn fingerprint_file(path: &Path) -> Option<FileFingerprint> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let file_len = meta.len();
+    let modified = meta.modified().ok()?;
+    let content_hash = if file_len <= SMALL_FILE_FINGERPRINT_LIMIT {
+        let raw = std::fs::read(path).ok()?;
+        if raw.len() as u64 != file_len {
+            return None;
+        }
+        fnv1a_64(&raw)
+    } else {
+        0
+    };
+    Some(FileFingerprint {
+        path: normalize_cache_path(path),
+        file_len,
+        modified_nanos: system_time_to_nanos(modified),
+        content_hash,
+    })
+}
+
+fn collect_sorted_int_files(dir: &Path) -> Result<Vec<PathBuf>, SwfMovieError> {
+    let entries = std::fs::read_dir(dir).map_err(|e| SwfMovieError::Io {
+        path: dir.display().to_string(),
+        message: e.to_string(),
+    })?;
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| SwfMovieError::Io {
+            path: dir.display().to_string(),
+            message: e.to_string(),
+        })?;
+        let path = entry.path();
+        if path.is_file()
+            && path
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("int"))
+        {
+            files.push(path);
+        }
+    }
+    // Apply base files first, `Patched*` overrides second (deterministic ASCII order within each group).
+    files.sort_by(|a, b| {
+        let an = a
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let bn = b
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let ap = an.starts_with("patched");
+        let bp = bn.starts_with("patched");
+        ap.cmp(&bp).then_with(|| an.cmp(&bn))
+    });
+    Ok(files)
+}
+
+fn fingerprint_sorted_int_files(dir: &Path, files: &[PathBuf]) -> Option<DirIntFingerprint> {
+    let mut fps = Vec::with_capacity(files.len());
+    for path in files {
+        fps.push(fingerprint_file(path)?);
+    }
+    Some(DirIntFingerprint {
+        dir: normalize_cache_path(dir),
+        files: fps,
+    })
+}
+
+fn try_fingerprint_int_dir(dir: &Path) -> Option<DirIntFingerprint> {
+    let files = collect_sorted_int_files(dir).ok()?;
+    fingerprint_sorted_int_files(dir, &files)
+}
+
+fn strip_patched_prefix(raw_stem: &str) -> &str {
+    if raw_stem
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"patched"))
+    {
+        &raw_stem[7..]
+    } else {
+        raw_stem
+    }
+}
+
+type CachedSkillLocPair = (Arc<IntTable>, Arc<BTreeMap<String, String>>);
+
+/// Loads all `*.int` files in `dir` in a single read/UTF-16-decode pass, populating both
+/// [`IntTable`] (for skill-tree metadata) and the flat lowercase `"file.section.key"` map (for
+/// SWF localization), backed by the bounded thread-safe [`SKILL_TREE_LOC_CACHE`].
+fn load_cached_loc_dir(dir: &Path) -> Result<CachedSkillLocPair, SwfMovieError> {
+    let files = collect_sorted_int_files(dir)?;
+    let fp = fingerprint_sorted_int_files(dir, &files);
+    if let Some(ref key) = fp {
+        let hit = {
+            let guard = loc_cache().read().unwrap_or_else(|e| e.into_inner());
+            guard.get(key).map(|entry| {
+                entry
+                    .last_used
+                    .store(next_cache_seq(), AtomicOrdering::Relaxed);
+                #[cfg(test)]
+                SKILL_TREE_LOC_CACHE_HITS.fetch_add(1, AtomicOrdering::Relaxed);
+                (Arc::clone(&entry.ints), Arc::clone(&entry.swf_loc))
+            })
+        };
+        if let Some(pair) = hit {
+            return Ok(pair);
+        }
+    }
+
+    let mut ints = IntTable::default();
+    let mut swf_loc: BTreeMap<String, String> = BTreeMap::new();
+    for path in &files {
+        let raw = std::fs::read(path).map_err(|e| SwfMovieError::Io {
+            path: path.display().to_string(),
+            message: e.to_string(),
+        })?;
+        let raw_stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let stem = strip_patched_prefix(raw_stem).to_ascii_lowercase();
+        let text = decode_int_text(&raw);
+        let mut int_section: Option<String> = None;
+        let mut raw_section: Option<String> = None;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2 {
+                let inner = &trimmed[1..trimmed.len() - 1];
+                raw_section = Some(inner.to_string());
+                let clean_sec = inner.rsplit_once(' ').map_or(inner, |(head, _)| head);
+                int_section = Some(clean_sec.to_ascii_lowercase());
+            } else if !trimmed.starts_with(';')
+                && let Some((key, val)) = trimmed.split_once('=')
+            {
+                let key_trimmed = key.trim();
+                let val_trimmed = val.trim();
+                if let Some(sec) = int_section.as_deref() {
+                    ints.entries.insert(
+                        (
+                            stem.clone(),
+                            sec.to_string(),
+                            key_trimmed.to_ascii_lowercase(),
+                        ),
+                        unquote(val_trimmed).to_string(),
+                    );
+                }
+                if let Some(sec) = raw_section.as_deref() {
+                    let full_key = format!("{stem}.{sec}.{key_trimmed}").to_ascii_lowercase();
+                    let cleaned = val_trimmed.trim_matches('"').to_string();
+                    swf_loc.insert(full_key, cleaned);
+                }
+            }
+        }
+    }
+
+    let ints_arc = Arc::new(ints);
+    let swf_loc_arc = Arc::new(swf_loc);
+    if let Some(key) = fp {
+        let mut guard = loc_cache().write().unwrap_or_else(|e| e.into_inner());
+        while guard.len() >= SKILL_TREE_LOC_CACHE_MAX_ENTRIES && !guard.contains_key(&key) {
+            let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used.load(AtomicOrdering::Relaxed))
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            guard.remove(&oldest_key);
+        }
+        guard.insert(
+            key,
+            CachedSkillLocDir {
+                last_used: AtomicU64::new(next_cache_seq()),
+                ints: Arc::clone(&ints_arc),
+                swf_loc: Arc::clone(&swf_loc_arc),
+            },
+        );
+    }
+    Ok((ints_arc, swf_loc_arc))
+}
+
+fn cached_package_export_index(
+    package: &Package,
+    fp: Option<&FileFingerprint>,
+) -> Result<Arc<PackageExportIndex>, SwfMovieError> {
+    if let Some(key) = fp {
+        let hit = {
+            let guard = index_cache().read().unwrap_or_else(|e| e.into_inner());
+            guard.get(key).map(|entry| {
+                entry
+                    .last_used
+                    .store(next_cache_seq(), AtomicOrdering::Relaxed);
+                #[cfg(test)]
+                SKILL_TREE_INDEX_CACHE_HITS.fetch_add(1, AtomicOrdering::Relaxed);
+                Arc::clone(&entry.exports)
+            })
+        };
+        if let Some(found) = hit {
+            return Ok(found);
+        }
+    }
+    let built = Arc::new(PackageExportIndex::build(package)?);
+    if let Some(key) = fp {
+        let mut guard = index_cache().write().unwrap_or_else(|e| e.into_inner());
+        while guard.len() >= SKILL_TREE_INDEX_CACHE_MAX_ENTRIES && !guard.contains_key(key) {
+            let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used.load(AtomicOrdering::Relaxed))
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            guard.remove(&oldest_key);
+        }
+        guard.insert(
+            key.clone(),
+            CachedPackageIndex {
+                last_used: AtomicU64::new(next_cache_seq()),
+                exports: Arc::clone(&built),
+            },
+        );
+    }
+    Ok(built)
+}
+
+fn cache_get_skill_tree_bundle(key: &SkillTreeBundleCacheKey) -> Option<Arc<SkillTreeBundle>> {
+    let guard = bundle_cache().read().unwrap_or_else(|e| e.into_inner());
+    let entry = guard.get(key)?;
+    entry
+        .last_used
+        .store(next_cache_seq(), AtomicOrdering::Relaxed);
+    #[cfg(test)]
+    SKILL_TREE_BUNDLE_CACHE_HITS.fetch_add(1, AtomicOrdering::Relaxed);
+    Some(Arc::clone(&entry.bundle))
+}
+
+fn cache_insert_skill_tree_bundle(key: SkillTreeBundleCacheKey, bundle: Arc<SkillTreeBundle>) {
+    let mut guard = bundle_cache().write().unwrap_or_else(|e| e.into_inner());
+    while guard.len() >= SKILL_TREE_BUNDLE_CACHE_MAX_ENTRIES && !guard.contains_key(&key) {
+        let Some(oldest_key) = guard
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_used.load(AtomicOrdering::Relaxed))
+            .map(|(k, _)| k.clone())
+        else {
+            break;
+        };
+        guard.remove(&oldest_key);
+    }
+    guard.insert(
+        key,
+        CachedSkillTreeBundle {
+            last_used: AtomicU64::new(next_cache_seq()),
+            bundle,
+        },
+    );
+}
+
+/// Clears all process-wide bounded caches used by [`extract_vault_hunter_skill_tree_bundle`],
+/// [`extract_vault_hunter_skill_tree`], and [`extract_siren_skill_tree_bundle`] (extracted bundle
+/// cache, `.int` localization cache, and per-package export index cache).
+pub fn clear_skill_tree_cache() {
+    if let Some(lock) = SKILL_TREE_BUNDLE_CACHE.get() {
+        lock.write().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+    if let Some(lock) = SKILL_TREE_LOC_CACHE.get() {
+        lock.write().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+    if let Some(lock) = SKILL_TREE_INDEX_CACHE.get() {
+        lock.write().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+    #[cfg(test)]
+    {
+        SKILL_TREE_BUNDLE_CACHE_HITS.store(0, AtomicOrdering::Relaxed);
+        SKILL_TREE_LOC_CACHE_HITS.store(0, AtomicOrdering::Relaxed);
+        SKILL_TREE_INDEX_CACHE_HITS.store(0, AtomicOrdering::Relaxed);
+    }
+}
+
 // ------------------------------------------------------------------------------------------------ Localization & aliases
 
 /// Parsed UE3 `.int` localization table indexed by `(file_stem_lower, section_lower, key_lower)`.
@@ -610,72 +1059,15 @@ struct IntTable {
 }
 
 impl IntTable {
-    fn load_dir(dir: &Path) -> Result<Self, SwfMovieError> {
-        let mut table = Self::default();
-        table.merge_dir(dir)?;
-        Ok(table)
+    fn merge_table(&mut self, other: &IntTable) {
+        for (k, v) in &other.entries {
+            self.entries.insert(k.clone(), v.clone());
+        }
     }
 
-    fn merge_dir(&mut self, dir: &Path) -> Result<(), SwfMovieError> {
-        let entries = std::fs::read_dir(dir).map_err(|e| SwfMovieError::Io {
-            path: dir.display().to_string(),
-            message: e.to_string(),
-        })?;
-        let mut files = Vec::new();
-        for entry in entries {
-            let entry = entry.map_err(|e| SwfMovieError::Io {
-                path: dir.display().to_string(),
-                message: e.to_string(),
-            })?;
-            let path = entry.path();
-            if path.is_file()
-                && path
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("int"))
-            {
-                files.push(path);
-            }
-        }
-        // Apply base files first, `Patched*` overrides second (deterministic ASCII order within each group).
-        files.sort_by(|a, b| {
-            let an = a
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let bn = b
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let ap = an.starts_with("patched");
-            let bp = bn.starts_with("patched");
-            ap.cmp(&bp).then_with(|| an.cmp(&bn))
-        });
-
-        for path in files {
-            let raw = std::fs::read(&path).map_err(|e| SwfMovieError::Io {
-                path: path.display().to_string(),
-                message: e.to_string(),
-            })?;
-            let raw_stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-            self.insert_bytes(raw_stem, &raw);
-        }
-        Ok(())
-    }
-
+    #[cfg(test)]
     fn insert_bytes(&mut self, raw_stem: &str, raw: &[u8]) {
-        let stem = if raw_stem
-            .as_bytes()
-            .get(..7)
-            .is_some_and(|p| p.eq_ignore_ascii_case(b"patched"))
-        {
-            &raw_stem[7..]
-        } else {
-            raw_stem
-        }
-        .to_ascii_lowercase();
+        let stem = strip_patched_prefix(raw_stem).to_ascii_lowercase();
         let text = decode_int_text(raw);
         let mut section: Option<String> = None;
         for line in text.lines() {
@@ -714,9 +1106,10 @@ fn unquote(text: &str) -> &str {
         .unwrap_or(text)
 }
 
-/// Converts a UE3 object path into its `.int` section name: drops the leading package name and
-/// joins the first subobject inside a non-`Core.Package` outer with `:` (`tools/skill_stats.py`).
-pub fn localization_key(path: &str, classes: &BTreeMap<String, String>) -> String {
+fn localization_key_with<F>(path: &str, mut is_package: F) -> String
+where
+    F: FnMut(&str) -> bool,
+{
     let parts: Vec<&str> = path.split('.').collect();
     if parts.len() <= 1 {
         return path.to_string();
@@ -725,11 +1118,11 @@ pub fn localization_key(path: &str, classes: &BTreeMap<String, String>) -> Strin
     let mut joined = false;
     for i in 2..parts.len() {
         let outer = parts[..i].join(".");
-        let is_package = classes
-            .get(&outer)
-            .map(|c| c == "Core.Package")
-            .unwrap_or(true);
-        let sep = if !joined && !is_package { ':' } else { '.' };
+        let sep = if !joined && !is_package(&outer) {
+            ':'
+        } else {
+            '.'
+        };
         if sep == ':' {
             joined = true;
         }
@@ -737,6 +1130,26 @@ pub fn localization_key(path: &str, classes: &BTreeMap<String, String>) -> Strin
         key.push_str(parts[i]);
     }
     key
+}
+
+/// Converts a UE3 object path into its `.int` section name: drops the leading package name and
+/// joins the first subobject inside a non-`Core.Package` outer with `:` (`tools/skill_stats.py`).
+pub fn localization_key(path: &str, classes: &BTreeMap<String, String>) -> String {
+    localization_key_with(path, |outer| {
+        classes
+            .get(outer)
+            .map(|c| c == "Core.Package")
+            .unwrap_or(true)
+    })
+}
+
+fn localization_key_for_index(path: &str, exports: &PackageExportIndex) -> String {
+    localization_key_with(path, |outer| {
+        exports
+            .class_of_path(outer)
+            .map(|c| c == "Core.Package")
+            .unwrap_or(true)
+    })
 }
 
 /// Builds the `<StringAliasMap:...>` lookup table from host PC action/menu defaults (`UNVERIFIED`)
@@ -950,8 +1363,8 @@ impl<'a> Resolver<'a> {
 
         for pkg_idx in 0..self.packages.len() {
             let is_designer = self.packages[pkg_idx]
-                .classes
-                .get(path)
+                .exports
+                .class_of_path(path)
                 .is_some_and(|c| c == "WillowGame.DesignerAttributeDefinition");
             if is_designer {
                 let base_val = self.packages[pkg_idx]
@@ -961,10 +1374,9 @@ impl<'a> Resolver<'a> {
                 break;
             }
             let candidate = self.packages[pkg_idx]
-                .index
-                .keys()
-                .find(|k| k.starts_with(&prefix))
-                .cloned();
+                .exports
+                .find_first_with_prefix(&prefix)
+                .map(str::to_string);
             if let Some(cand_path) = candidate {
                 resolved = self.packages[pkg_idx]
                     .props_by_path(&cand_path)?
@@ -1232,7 +1644,7 @@ fn compute_skill_lines(
             continue;
         };
 
-        let key = localization_key(pres_path, &resolver.packages[pres_pkg].classes);
+        let key = localization_key_for_index(pres_path, &resolver.packages[pres_pkg].exports);
         let text = lookup_object_int(ints, skills_loc_stem, pres_path, &key, "Description")
             .or_else(|| flags.get_str("Description"))
             .unwrap_or("")
@@ -1394,7 +1806,7 @@ fn extract_skill_node(
         &mut ctx.notes,
     )?;
 
-    let loc_key = localization_key(skill_path, &resolver.packages[0].classes);
+    let loc_key = localization_key_for_index(skill_path, &resolver.packages[0].exports);
     let name = lookup_object_int(
         ctx.ints,
         ctx.spec.skills_loc_stem,
@@ -1466,21 +1878,20 @@ pub fn extract_skill_tree_bundle_from_packages(
     extra_key_map: Option<&str>,
     spec: &SkillTreeSpec<'_>,
 ) -> Result<SkillTreeBundle, SwfMovieError> {
-    let ints = match loc_dir {
-        Some(dir) if dir.is_dir() => IntTable::load_dir(dir)?,
-        _ => IntTable::default(),
+    let (ints, swf_loc_map) = match loc_dir {
+        Some(dir) if dir.is_dir() => load_cached_loc_dir(dir)?,
+        _ => (Arc::new(IntTable::default()), Arc::new(BTreeMap::new())),
     };
-    let swf_loc_map = match loc_dir {
-        Some(dir) if dir.is_dir() => swf_movie::load_localization(dir)?,
-        _ => BTreeMap::new(),
-    };
-    extract_skill_tree_bundle_inner(
-        skill_package,
-        &[startup_package],
+    let indexed_packages = vec![
+        IndexedPackage::new(skill_package)?,
+        IndexedPackage::new(startup_package)?,
+    ];
+    extract_skill_tree_bundle_with_indexed(
+        indexed_packages,
         Some(startup_package),
         tfc_root,
         &ints,
-        (!swf_loc_map.is_empty()).then_some(&swf_loc_map),
+        (!swf_loc_map.is_empty()).then_some(swf_loc_map.as_ref()),
         extra_key_map,
         spec,
     )
@@ -1503,9 +1914,9 @@ pub fn extract_skill_tree_from_package(
         skill_package_label: &pkg.name,
         portrait_package_label: "",
     };
-    extract_skill_tree_bundle_inner(
-        pkg,
-        &[],
+    let indexed_packages = vec![IndexedPackage::new(pkg)?];
+    extract_skill_tree_bundle_with_indexed(
+        indexed_packages,
         None,
         Path::new("."),
         &IntTable::default(),
@@ -1516,9 +1927,8 @@ pub fn extract_skill_tree_from_package(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn extract_skill_tree_bundle_inner(
-    skill_package: &Package,
-    extra_packages: &[&Package],
+fn extract_skill_tree_bundle_with_indexed(
+    indexed_packages: Vec<IndexedPackage<'_>>,
     portrait_package: Option<&Package>,
     tfc_root: &Path,
     ints: &IntTable,
@@ -1527,12 +1937,7 @@ fn extract_skill_tree_bundle_inner(
     spec: &SkillTreeSpec<'_>,
 ) -> Result<SkillTreeBundle, SwfMovieError> {
     let aliases = build_key_aliases(extra_key_map, ints);
-
-    let mut indexed_packages = Vec::with_capacity(1 + extra_packages.len());
-    indexed_packages.push(IndexedPackage::new(skill_package)?);
-    for pkg in extra_packages {
-        indexed_packages.push(IndexedPackage::new(pkg)?);
-    }
+    let skill_pkg_name = indexed_packages[0].package.name.clone();
     let mut resolver = Resolver::new(indexed_packages);
 
     let tree_props = resolver.packages[0]
@@ -1540,7 +1945,7 @@ fn extract_skill_tree_bundle_inner(
         .cloned()
         .ok_or_else(|| SwfMovieError::Io {
             path: spec.tree_path.to_string(),
-            message: format!("SkillTreeDefinition not found in {}", skill_package.name),
+            message: format!("SkillTreeDefinition not found in {skill_pkg_name}"),
         })?;
     let root_path = tree_props
         .get_object_path("Root")
@@ -1554,7 +1959,7 @@ fn extract_skill_tree_bundle_inner(
         .cloned()
         .ok_or_else(|| SwfMovieError::Io {
             path: root_path.clone(),
-            message: format!("Root branch not found in {}", skill_package.name),
+            message: format!("Root branch not found in {skill_pkg_name}"),
         })?;
 
     let root_tier0 = root_props
@@ -1611,7 +2016,8 @@ fn extract_skill_tree_bundle_inner(
             ctx.notes.push(format!("{branch_path}: missing branch export"));
             continue;
         };
-        let branch_loc_key = localization_key(branch_path, &resolver.packages[0].classes);
+        let branch_loc_key =
+            localization_key_for_index(branch_path, &resolver.packages[0].exports);
         let branch_name = lookup_object_int(
             ints,
             spec.skills_loc_stem,
@@ -1796,6 +2202,58 @@ pub fn discover_installed_vault_hunters(cooked_dir: &Path) -> Vec<VaultHunterId>
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
+fn try_build_skill_tree_bundle_cache_key(
+    cooked: &Path,
+    hunter: VaultHunterId,
+    skill_fp: Option<&FileFingerprint>,
+    portrait_fp: Option<&FileFingerprint>,
+    portrait_path: &Path,
+    loc_dir: Option<&Path>,
+    dlc_loc_subpath: Option<&str>,
+) -> Option<SkillTreeBundleCacheKey> {
+    let skill_pkg = skill_fp?.clone();
+    let portrait_pkg = portrait_fp?.clone();
+    let base_startup_pkg = if hunter.is_dlc() {
+        match install::resolve(cooked, "Startup.upk").ok()? {
+            Some(path) if path.is_file() && path != portrait_path => Some(fingerprint_file(&path)?),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let effective_loc_dir = match loc_dir {
+        Some(dir) => Some(dir.to_path_buf()),
+        None => discover_install_subpath(cooked, "Localization/INT")
+            .ok()?
+            .filter(|p| p.is_dir()),
+    };
+    let loc_dir_fp = match effective_loc_dir.as_deref() {
+        Some(dir) => Some(try_fingerprint_int_dir(dir)?),
+        None => None,
+    };
+    let dlc_loc_dir_fp = if let Some(dlc_loc_rel) = dlc_loc_subpath {
+        match discover_install_subpath(cooked, dlc_loc_rel)
+            .ok()?
+            .filter(|p| p.is_dir())
+        {
+            Some(dir) => Some(try_fingerprint_int_dir(&dir)?),
+            None => None,
+        }
+    } else {
+        None
+    };
+    Some(SkillTreeBundleCacheKey {
+        cooked_dir: normalize_cache_path(cooked),
+        hunter,
+        skill_pkg,
+        portrait_pkg,
+        base_startup_pkg,
+        loc_dir: loc_dir_fp,
+        dlc_loc_dir: dlc_loc_dir_fp,
+    })
+}
+
 /// Loads the streaming skill package, startup/portrait package, and `.int` localization for
 /// `hunter` from the player's installed Borderlands 2 `CookedPCConsole` directory (plus DLC
 /// content/localization roots for Mechromancer and Psycho) and extracts its complete skill tree
@@ -1804,6 +2262,11 @@ pub fn discover_installed_vault_hunters(cooked_dir: &Path) -> Vec<VaultHunterId>
 /// If `loc_dir` is `None`, auto-discovers `<install>/WillowGame/Localization/INT` relative to
 /// `cooked` (matching [`swf_movie::convert_status_menu_bundle_with_loc`]), and merges the DLC
 /// class's `Localization/INT` folder when present.
+///
+/// Results, parsed `.int` localization tables, and per-package single-pass export indices are
+/// cached in bounded thread-safe process-wide tables keyed by normalized paths, file lengths,
+/// `mtime`s, and (for files `<= 256 KiB`) FNV-1a 64-bit content fingerprints. Errors are never
+/// cached.
 pub fn extract_vault_hunter_skill_tree_bundle(
     cooked: &Path,
     loc_dir: Option<&Path>,
@@ -1820,52 +2283,87 @@ pub fn extract_vault_hunter_skill_tree_bundle(
         Some(path) => path,
         None => install::resolve_or_join(cooked, spec.portrait_package_label)?,
     };
+
+    let skill_fp = fingerprint_file(&skill_path);
+    let portrait_fp = fingerprint_file(&portrait_path);
+    let cache_key = try_build_skill_tree_bundle_cache_key(
+        cooked,
+        hunter,
+        skill_fp.as_ref(),
+        portrait_fp.as_ref(),
+        &portrait_path,
+        loc_dir,
+        desc.dlc_loc_subpath,
+    );
+    if let Some(ref key) = cache_key
+        && let Some(cached) = cache_get_skill_tree_bundle(key)
+    {
+        return Ok((*cached).clone());
+    }
+
     let skill_pkg = Package::load(&skill_path)?;
     let portrait_pkg = Package::load(&portrait_path)?;
 
     // For DLC classes whose portrait lives in a DLC startup package, also load base `Startup.upk`
     // when present so shared base-game attribute definitions resolve cleanly.
-    let base_startup_pkg = if hunter.is_dlc() {
+    let (base_startup_pkg, base_startup_fp) = if hunter.is_dlc() {
         match install::resolve(cooked, "Startup.upk")? {
-            Some(path) if path.is_file() && path != portrait_path => Some(Package::load(&path)?),
-            _ => None,
+            Some(path) if path.is_file() && path != portrait_path => {
+                let fp = fingerprint_file(&path);
+                (Some(Package::load(&path)?), fp)
+            }
+            _ => (None, None),
         }
     } else {
-        None
+        (None, None)
     };
 
     let effective_loc_dir = match loc_dir {
         Some(dir) => Some(dir.to_path_buf()),
         None => discover_install_subpath(cooked, "Localization/INT")?.filter(|p| p.is_dir()),
     };
-    let mut ints = match effective_loc_dir.as_deref() {
-        Some(dir) if dir.is_dir() => IntTable::load_dir(dir)?,
-        _ => IntTable::default(),
+    let (base_ints, swf_loc_map) = match effective_loc_dir.as_deref() {
+        Some(dir) => load_cached_loc_dir(dir)?,
+        None => (Arc::new(IntTable::default()), Arc::new(BTreeMap::new())),
     };
-    if let Some(dlc_loc_rel) = desc.dlc_loc_subpath
+    let merged_ints: Option<IntTable> = if let Some(dlc_loc_rel) = desc.dlc_loc_subpath
         && let Some(dlc_loc_dir) =
             discover_install_subpath(cooked, dlc_loc_rel)?.filter(|p| p.is_dir())
     {
-        ints.merge_dir(&dlc_loc_dir)?;
-    }
+        let (dlc_ints, _) = load_cached_loc_dir(&dlc_loc_dir)?;
+        let mut combined = (*base_ints).clone();
+        combined.merge_table(&dlc_ints);
+        Some(combined)
+    } else {
+        None
+    };
+    let ints_ref = merged_ints.as_ref().unwrap_or(base_ints.as_ref());
 
-    let swf_loc_map = load_auto_localization(cooked, effective_loc_dir.as_deref())?;
-
-    let mut extra_packages: Vec<&Package> = vec![&portrait_pkg];
+    let skill_index = cached_package_export_index(&skill_pkg, skill_fp.as_ref())?;
+    let portrait_index = cached_package_export_index(&portrait_pkg, portrait_fp.as_ref())?;
+    let mut indexed_packages = Vec::with_capacity(if base_startup_pkg.is_some() { 3 } else { 2 });
+    indexed_packages.push(IndexedPackage::with_index(&skill_pkg, skill_index));
+    indexed_packages.push(IndexedPackage::with_index(&portrait_pkg, portrait_index));
     if let Some(ref base_startup) = base_startup_pkg {
-        extra_packages.push(base_startup);
+        let base_index = cached_package_export_index(base_startup, base_startup_fp.as_ref())?;
+        indexed_packages.push(IndexedPackage::with_index(base_startup, base_index));
     }
 
-    extract_skill_tree_bundle_inner(
-        &skill_pkg,
-        &extra_packages,
+    let bundle = extract_skill_tree_bundle_with_indexed(
+        indexed_packages,
         Some(&portrait_pkg),
         cooked,
-        &ints,
-        (!swf_loc_map.is_empty()).then_some(&swf_loc_map),
+        ints_ref,
+        (!swf_loc_map.is_empty()).then_some(swf_loc_map.as_ref()),
         None,
         spec,
-    )
+    )?;
+
+    if let Some(key) = cache_key {
+        cache_insert_skill_tree_bundle(key, Arc::new(bundle.clone()));
+    }
+
+    Ok(bundle)
 }
 
 /// Convenience wrapper around [`extract_vault_hunter_skill_tree_bundle`] using auto-discovered
@@ -1896,7 +2394,7 @@ pub fn extract_siren_skill_tree_bundle(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::swf_movie::zlib_compress_stored;
+    use crate::swf_movie::{self, zlib_compress_stored};
     use ow_package::testkit::{Export, PackageBuilder, words};
     use std::path::PathBuf;
 
@@ -3392,6 +3890,323 @@ mod tests {
                 "SkillName"
             ),
             Some("Split Branch Skill")
+        );
+    }
+
+    fn global_cache_test_guard() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    struct ScratchDir(PathBuf);
+
+    impl ScratchDir {
+        fn new(label: &str) -> Self {
+            static COUNTER: AtomicU64 = AtomicU64::new(0);
+            let n = COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "ow_skill_tree_cache_{label}_{}_{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn build_synthetic_disk_skill_package_bytes(
+        tree_def_path: &str,
+        action_name: &str,
+    ) -> Vec<u8> {
+        let segs: Vec<&str> = tree_def_path.split('.').collect();
+        assert_eq!(segs.len(), 3, "expected 3-segment tree_def_path");
+
+        let mut b = PackageBuilder::new_empty();
+        let pkg_core = b.add_import("Core", "Package", 0, "Core");
+        let cls_pkg = b.add_import("Core", "Class", pkg_core, "Package");
+        let pkg_game = b.add_import("Core", "Package", 0, "WillowGame");
+        let cls_tree = b.add_import("Core", "Class", pkg_game, "SkillTreeDefinition");
+        let cls_branch = b.add_import("Core", "Class", pkg_game, "SkillTreeBranchDefinition");
+        let cls_skill = b.add_import("Core", "Class", pkg_game, "SkillDefinition");
+        let cls_pres = b.add_import("Core", "Class", pkg_game, "AttributePresentationDefinition");
+        let imp_attrs = b.add_import("Core", "Package", 0, "SharedAttrs");
+        let imp_rate = b.add_import("WillowGame", "AttributeDefinition", imp_attrs, "AttrSharedRate");
+
+        let grp_root = b.add_export(cls_pkg, segs[0], Vec::new());
+        let grp_tree = b.add_export_with(Export {
+            outer: grp_root,
+            ..Export::new(cls_pkg, segs[1], Vec::new())
+        });
+
+        let skill_idx = b.add_export_with(Export {
+            outer: grp_tree,
+            ..Export::new(cls_skill, "Skill_Action", Vec::new())
+        });
+        let pres_tags = vec![
+            b.object_tag("Attribute", imp_rate),
+            b.str_tag("Description", "Shared Rate Bonus"),
+        ];
+        let pres_payload = net_index_payload(&pres_tags, &mut b);
+        let pres_idx = b.add_export_with(Export {
+            outer: skill_idx,
+            ..Export::new(cls_pres, "PresRate_0", pres_payload)
+        });
+        let base_s = struct_body(&[b.object_tag("BaseValueAttribute", imp_rate)], &mut b);
+        let eff_body = struct_body(
+            &[
+                b.object_tag("AttributeToModify", imp_rate),
+                b.struct_tag("BaseModifierValue", "AttributeInitializationData", &base_s),
+            ],
+            &mut b,
+        );
+        let skill_payload = net_index_payload(
+            &[
+                b.str_tag("SkillName", action_name),
+                b.str_tag("SkillDescription", "Synthetic action skill."),
+                b.int_tag("MaxGrade", 1),
+                b.array_tag("SkillEffectDefinitions", 1, &eff_body),
+                b.array_tag("SkillEffectPresentations", 1, &object_array_body(&[pres_idx])),
+            ],
+            &mut b,
+        );
+        b.set_payload(skill_idx, skill_payload);
+
+        let tier0 = struct_body(
+            &[
+                b.int_tag("PointsToUnlockNextTier", 1),
+                b.array_tag("Skills", 1, &object_array_body(&[skill_idx])),
+            ],
+            &mut b,
+        );
+        let root_payload = net_index_payload(&[b.array_tag("Tiers", 1, &tier0)], &mut b);
+        let br_root = b.add_export_with(Export {
+            outer: grp_tree,
+            ..Export::new(cls_branch, "Branch_Root", root_payload)
+        });
+        let tree_payload = net_index_payload(&[b.object_tag("Root", br_root)], &mut b);
+        b.add_export_with(Export {
+            outer: grp_tree,
+            ..Export::new(cls_tree, segs[2], tree_payload)
+        });
+
+        b.build()
+    }
+
+    fn build_synthetic_disk_startup_bytes(shared_rate: f32) -> Vec<u8> {
+        let mut b = PackageBuilder::new_empty();
+        let pkg_core = b.add_import("Core", "Package", 0, "Core");
+        let cls_pkg = b.add_import("Core", "Class", pkg_core, "Package");
+        let pkg_game = b.add_import("Core", "Package", 0, "WillowGame");
+        let cls_attr = b.add_import("Core", "Class", pkg_game, "AttributeDefinition");
+        let cls_const =
+            b.add_import("Core", "Class", pkg_game, "ConstantAttributeValueResolver");
+        let pkg_gfx = b.add_import("Core", "Package", 0, "GFxUI");
+        let cls_swf = b.add_import("Core", "Class", pkg_gfx, "SwfMovie");
+
+        let grp_attrs = b.add_export(cls_pkg, "SharedAttrs", Vec::new());
+        let attr_empty = net_index_payload(&[], &mut b);
+        let attr_idx = b.add_export_with(Export {
+            outer: grp_attrs,
+            ..Export::new(cls_attr, "AttrSharedRate", attr_empty)
+        });
+        let cv_payload = net_index_payload(&[b.float_tag("ConstantValue", shared_rate)], &mut b);
+        b.add_export_with(Export {
+            outer: attr_idx,
+            ..Export::new(cls_const, "ConstantAttributeValueResolver_0", cv_payload)
+        });
+
+        let grp_portraits = b.add_export(cls_pkg, "UI_CharacterPortraits", Vec::new());
+        let siren_port = swf_movie_payload(&make_minimal_gfx(b"FWS"), &mut b);
+        b.add_export_with(Export {
+            outer: grp_portraits,
+            ..Export::new(cls_swf, "Siren", siren_port)
+        });
+        let soldier_port = swf_movie_payload(&make_minimal_gfx(b"FWS"), &mut b);
+        b.add_export_with(Export {
+            outer: grp_portraits,
+            ..Export::new(cls_swf, "Soldier", soldier_port)
+        });
+
+        b.build()
+    }
+
+    #[test]
+    fn synthetic_skill_tree_cache_hit_switch_and_same_size_rewrite_invalidation() {
+        let _guard = global_cache_test_guard();
+        clear_skill_tree_cache();
+
+        let root = ScratchDir::new("hit_inval");
+        let cooked = root.0.join("CookedPCConsole");
+        let loc_dir = root.0.join("Localization").join("INT");
+        std::fs::create_dir_all(&cooked).expect("create cooked");
+        std::fs::create_dir_all(&loc_dir).expect("create Localization/INT");
+        let unnormalized_cooked = root.0.join(".").join("CookedPCConsole");
+
+        let siren_path = cooked.join("GD_Siren_Streaming_SF.upk");
+        let soldier_path = cooked.join("GD_Soldier_Streaming_SF.upk");
+        let startup_path = cooked.join("Startup.upk");
+        let willow_int_path = loc_dir.join("WillowGame.int");
+
+        let siren_v1 = build_synthetic_disk_skill_package_bytes(
+            VaultHunterId::Siren.skill_tree_def_path(),
+            "Lock Alpha",
+        );
+        let siren_v2 = build_synthetic_disk_skill_package_bytes(
+            VaultHunterId::Siren.skill_tree_def_path(),
+            "Lock Omega",
+        );
+        assert_eq!(siren_v1.len(), siren_v2.len(), "siren rewrite must be same size");
+
+        let soldier_v1 = build_synthetic_disk_skill_package_bytes(
+            VaultHunterId::Commando.skill_tree_def_path(),
+            "Turret One",
+        );
+        let startup_v1 = build_synthetic_disk_startup_bytes(0.15);
+        let int_v1 = utf16le_bom(
+            "[SkillTreeMovie]\r\n\
+             SkillsSirenClassString=Siren Alpha\r\n\
+             SkillsSoldierClassString=Soldier One\r\n",
+        );
+        let int_v2 = utf16le_bom(
+            "[SkillTreeMovie]\r\n\
+             SkillsSirenClassString=Siren Omega\r\n\
+             SkillsSoldierClassString=Soldier One\r\n",
+        );
+        assert_eq!(int_v1.len(), int_v2.len(), "int rewrite must be same size");
+
+        std::fs::write(&siren_path, &siren_v1).expect("write siren v1");
+        std::fs::write(&soldier_path, &soldier_v1).expect("write soldier v1");
+        std::fs::write(&startup_path, &startup_v1).expect("write startup v1");
+        std::fs::write(&willow_int_path, &int_v1).expect("write willow int v1");
+
+        // 1. Cold Siren extract, then repeat hit through unnormalized path.
+        let s1 = extract_siren_skill_tree_bundle(&cooked, None).expect("first siren extract");
+        assert_eq!(SKILL_TREE_BUNDLE_CACHE_HITS.load(AtomicOrdering::Relaxed), 0);
+        assert_eq!(s1.class_name, "Siren Alpha");
+        assert_eq!(s1.action_skill.name, "Lock Alpha");
+        assert_eq!(s1.action_skill.stats_by_grade[1][0].number, "+15%");
+
+        let s2 = extract_siren_skill_tree_bundle(&unnormalized_cooked, None)
+            .expect("second siren extract");
+        assert_eq!(s1, s2);
+        assert_eq!(SKILL_TREE_BUNDLE_CACHE_HITS.load(AtomicOrdering::Relaxed), 1);
+
+        // 2. Switching to Commando reuses cached `Startup.upk` export index AND `.int` loc table.
+        let c1 = extract_vault_hunter_skill_tree(&cooked, VaultHunterId::Commando)
+            .expect("commando extract");
+        assert_eq!(c1.class_name, "Soldier One");
+        assert_eq!(c1.action_skill.name, "Turret One");
+        assert_eq!(c1.action_skill.stats_by_grade[1][0].number, "+15%");
+        assert!(
+            SKILL_TREE_LOC_CACHE_HITS.load(AtomicOrdering::Relaxed) >= 1,
+            "switching classes must reuse cached .int localization"
+        );
+        assert!(
+            SKILL_TREE_INDEX_CACHE_HITS.load(AtomicOrdering::Relaxed) >= 1,
+            "switching classes must reuse cached Startup.upk export index"
+        );
+
+        // 3. Same-size rewrite of `GD_Siren_Streaming_SF.upk` invalidates Siren immediately.
+        std::fs::write(&siren_path, &siren_v2).expect("rewrite siren v2");
+        let s3 = extract_siren_skill_tree_bundle(&cooked, None)
+            .expect("siren extract after skill pkg rewrite");
+        assert_eq!(SKILL_TREE_BUNDLE_CACHE_HITS.load(AtomicOrdering::Relaxed), 1);
+        assert_eq!(s3.action_skill.name, "Lock Omega");
+        assert_eq!(s3.class_name, "Siren Alpha");
+
+        // 4. Same-size rewrite of `WillowGame.int` invalidates bundle + loc caches immediately.
+        std::fs::write(&willow_int_path, &int_v2).expect("rewrite willow int v2");
+        let s4 = extract_siren_skill_tree_bundle(&cooked, None)
+            .expect("siren extract after int rewrite");
+        assert_eq!(s4.class_name, "Siren Omega");
+        assert_eq!(s4.action_skill.name, "Lock Omega");
+
+        clear_skill_tree_cache();
+        assert_eq!(
+            bundle_cache().read().unwrap_or_else(|e| e.into_inner()).len(),
+            0
+        );
+        assert_eq!(
+            loc_cache().read().unwrap_or_else(|e| e.into_inner()).len(),
+            0
+        );
+        assert_eq!(
+            index_cache().read().unwrap_or_else(|e| e.into_inner()).len(),
+            0
+        );
+    }
+
+    #[test]
+    fn synthetic_skill_tree_cache_preserves_strict_errors() {
+        let _guard = global_cache_test_guard();
+        clear_skill_tree_cache();
+
+        let root = ScratchDir::new("errors");
+        let cooked = root.0.join("CookedPCConsole");
+        std::fs::create_dir_all(&cooked).expect("create cooked");
+
+        let siren_path = cooked.join("GD_Siren_Streaming_SF.upk");
+        let startup_path = cooked.join("Startup.upk");
+
+        // 1. Missing streaming skill package fails strictly without caching.
+        let missing_err = extract_siren_skill_tree_bundle(&cooked, None)
+            .expect_err("missing Siren package must fail");
+        assert!(
+            matches!(missing_err, SwfMovieError::Package(_)),
+            "expected Package error on missing skill package, got {missing_err:?}"
+        );
+        assert_eq!(
+            bundle_cache().read().unwrap_or_else(|e| e.into_inner()).len(),
+            0
+        );
+
+        // 2. Populate valid Siren + Startup packages, verify missing explicit loc_dir fails strictly.
+        let valid_siren = build_synthetic_disk_skill_package_bytes(
+            VaultHunterId::Siren.skill_tree_def_path(),
+            "Valid Lock",
+        );
+        let valid_startup = build_synthetic_disk_startup_bytes(0.10);
+        std::fs::write(&siren_path, &valid_siren).expect("write valid siren");
+        std::fs::write(&startup_path, &valid_startup).expect("write valid startup");
+
+        let missing_loc = root.0.join("MissingLocDir");
+        let loc_err = extract_siren_skill_tree_bundle(&cooked, Some(&missing_loc))
+            .expect_err("missing explicit loc_dir must fail strictly");
+        assert!(
+            matches!(loc_err, SwfMovieError::Io { .. }),
+            "expected Io error on missing explicit loc_dir, got {loc_err:?}"
+        );
+
+        let ok = extract_siren_skill_tree_bundle(&cooked, None).expect("valid siren must succeed");
+        assert_eq!(ok.action_skill.name, "Valid Lock");
+
+        // 3. Overwriting skill package with same-size corrupt bytes must fail strictly.
+        let corrupt_siren = vec![0xE1u8; valid_siren.len()];
+        std::fs::write(&siren_path, &corrupt_siren).expect("write corrupt siren");
+        let siren_err = extract_siren_skill_tree_bundle(&cooked, None)
+            .expect_err("corrupt skill package must fail strictly");
+        assert!(
+            matches!(siren_err, SwfMovieError::Package(_)),
+            "expected Package error on corrupt skill package, got {siren_err:?}"
+        );
+
+        // 4. Restore skill package, overwrite Startup.upk with same-size corrupt bytes -> fails strictly.
+        std::fs::write(&siren_path, &valid_siren).expect("restore valid siren");
+        let corrupt_startup = vec![0xF2u8; valid_startup.len()];
+        std::fs::write(&startup_path, &corrupt_startup).expect("write corrupt startup");
+        let startup_err = extract_siren_skill_tree_bundle(&cooked, None)
+            .expect_err("corrupt Startup.upk must fail strictly");
+        assert!(
+            matches!(startup_err, SwfMovieError::Package(_)),
+            "expected Package error on corrupt Startup.upk, got {startup_err:?}"
         );
     }
 

@@ -1255,3 +1255,521 @@ fn convert_status_menu_bundle_real_install() {
     assert_eq!(status_r.localization.translated, 30);
     assert_eq!(status_r.localization.script_skipped, 0);
 }
+
+// ------------------------------------------------------------------------------------------------ Cache & parallel parity tests (W4-5)
+
+fn build_synthetic_single_texture_swf_pkg(
+    pkg_name: &str,
+    bgra_pixel: [u8; 4],
+    swf_version: u8,
+) -> (Package, i32) {
+    let mut b = PackageBuilder::new_empty();
+    b.names(["None"]);
+    let pkg_cls = b.add_import("Core", "Class", 0, "Package");
+    let swf_cls = b.add_import("GFxUI", "Class", 0, "SwfMovie");
+    let tex_cls = b.add_import("Engine", "Class", 0, "Texture2D");
+
+    let group = b.add_export(pkg_cls, "UI_Cache", Vec::new());
+
+    let mut tex_payload = words(&[0]);
+    let fmt_detail = b.fname("EPixelFormat", 0);
+    let fmt_val = b.fname("PF_A8R8G8B8", 0);
+    tex_payload.extend(b.tag_detail("Format", "ByteProperty", &fmt_detail, &fmt_val));
+    tex_payload.extend(b.none());
+    tex_payload.extend([0u8; 16]);
+    tex_payload.extend(words(&[1]));
+    tex_payload.extend(words(&[0, 4, 4, 0]));
+    tex_payload.extend(bgra_pixel);
+    tex_payload.extend(words(&[1, 1]));
+    let tex_export = b.add_export(tex_cls, "Tex_A", tex_payload);
+    b.set_outer(tex_export, group);
+
+    let ext = make_external_image2([1, 0, 0, 0], 1, 1, "", "Tex_A.tga");
+    let raw_gfx = make_swf(b"CFX", swf_version, &[make_tag(TAG_EXTERNAL_IMAGE2, &ext)]);
+
+    let mut swf_payload = words(&[0]);
+    let mut raw_arr = (raw_gfx.len() as u32).to_le_bytes().to_vec();
+    raw_arr.extend_from_slice(&raw_gfx);
+    swf_payload.extend(b.tag("RawData", "ArrayProperty", &raw_arr));
+    let mut refs_arr = 1u32.to_le_bytes().to_vec();
+    refs_arr.extend_from_slice(&tex_export.to_le_bytes());
+    swf_payload.extend(b.tag("References", "ArrayProperty", &refs_arr));
+    swf_payload.extend(b.none());
+    let movie_export = b.add_export(swf_cls, "Movie", swf_payload);
+    b.set_outer(movie_export, group);
+
+    let pkg = Package::from_decoded(PathBuf::new(), pkg_name.to_string(), b.build()).unwrap();
+    (pkg, movie_export)
+}
+
+static SWF_CACHE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[test]
+fn repeated_extraction_and_conversion_hit_cache_and_stay_byte_identical_across_distinct_packages() {
+    let _guard = SWF_CACHE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    clear_swf_extraction_cache();
+
+    let (pkg_a, movie_a) = build_synthetic_single_texture_swf_pkg("SameName", [10, 20, 30, 255], 9);
+
+    let arc1 = extract_swf_movie_cached(&pkg_a, movie_a).expect("first cached extract");
+    let arc2 = extract_swf_movie_cached(&pkg_a, movie_a).expect("second cached extract");
+    assert!(Arc::ptr_eq(&arc1, &arc2), "repeat extraction must hit cache and share Arc");
+    let owned = extract_swf_movie(&pkg_a, movie_a).expect("owned extract");
+    assert_eq!(owned, *arc1);
+    let (ext_entries, ext_bytes, ext_computes) = extracted_swf_cache().snapshot_stats();
+    assert!(ext_entries >= 1);
+    assert!(ext_bytes > 0);
+    assert!(ext_computes >= 1);
+
+    let conv1 = convert_package_movie(&pkg_a, "UI_Cache.Movie", Path::new("."), None, None)
+        .expect("first convert");
+    let conv2 = convert_package_movie(&pkg_a, "UI_Cache.Movie", Path::new("."), None, None)
+        .expect("second convert");
+    assert_eq!(conv1, conv2, "repeated conversion must return byte-identical SWF + report");
+    let (conv_entries, conv_bytes, conv_computes) = converted_swf_cache().snapshot_stats();
+    assert!(conv_entries >= 1);
+    assert!(conv_bytes > 0);
+    assert!(conv_computes >= 1);
+
+    // Distinct package with identical source (empty), name, export path, export index, and lengths,
+    // differing only in a single texture pixel byte -> must NEVER collide with `pkg_a`.
+    let (pkg_b, movie_b) = build_synthetic_single_texture_swf_pkg("SameName", [40, 50, 60, 255], 9);
+    assert_eq!(movie_a, movie_b);
+    assert_eq!(pkg_a.data.len(), pkg_b.data.len());
+    let conv_b = convert_package_movie(&pkg_b, "UI_Cache.Movie", Path::new("."), None, None)
+        .expect("distinct texture pkg_b convert");
+    assert_ne!(conv1.bytes, conv_b.bytes, "distinct texture bytes must not collide in cache");
+    let (_v, body_b, hdr_end_b) = unpack_movie_body(&conv_b.bytes).unwrap();
+    let tags_b = read_tags(&body_b, hdr_end_b, body_b.len()).unwrap();
+    let pixels_b = zlib_decompress(&tags_b[0].1[7..], 64).unwrap();
+    assert_eq!(pixels_b, vec![255, 60, 50, 40]);
+
+    // Distinct package differing only in SWF version byte inside `RawData` -> must NEVER collide.
+    let (pkg_c, movie_c) = build_synthetic_single_texture_swf_pkg("SameName", [10, 20, 30, 255], 8);
+    assert_eq!(movie_a, movie_c);
+    assert_eq!(pkg_a.data.len(), pkg_c.data.len());
+    let arc_c = extract_swf_movie_cached(&pkg_c, movie_c).expect("distinct raw_data extract");
+    assert!(!Arc::ptr_eq(&arc1, &arc_c));
+    assert_eq!(arc_c.raw_data[3], 8);
+    let conv_c = convert_package_movie(&pkg_c, "UI_Cache.Movie", Path::new("."), None, None)
+        .expect("distinct raw_data convert");
+    assert_eq!(conv_c.report.swf_version, 8);
+    assert_ne!(conv_c.bytes, conv1.bytes);
+
+    // Clearing caches evicts `pkg_a` so re-extraction allocates a fresh Arc with byte-identical output.
+    clear_swf_extraction_cache();
+    let arc_post = extract_swf_movie_cached(&pkg_a, movie_a).expect("post-clear extract");
+    assert!(!Arc::ptr_eq(&arc1, &arc_post), "clear_swf_extraction_cache must evict prior Arc");
+    assert_eq!(*arc_post, *arc1);
+    let conv_again = convert_package_movie(&pkg_a, "UI_Cache.Movie", Path::new("."), None, None)
+        .expect("post-clear convert");
+    assert_eq!(conv_again, conv1);
+}
+
+#[test]
+fn bounded_cache_eviction_caps_entries_and_bytes_and_concurrent_lookups_coalesce() {
+    let local_cache: BoundedBTreeCache<u32, Vec<u8>> = BoundedBTreeCache::new(3, 100);
+    for k in 0..5u32 {
+        let val = local_cache
+            .get_or_try_insert_with(k, || Ok::<_, ()>((vec![k as u8; 30], 30)))
+            .expect("insert");
+        assert_eq!(val.len(), 30);
+    }
+    let (entries, total_bytes, computes) = local_cache.snapshot_stats();
+    assert_eq!(entries, 3, "entry cap must stay strictly bounded");
+    assert_eq!(total_bytes, 90, "byte cap must stay strictly bounded");
+    assert_eq!(computes, 5);
+    assert!(local_cache.get(&0).is_none(), "oldest key 0 must have been evicted");
+    assert!(local_cache.get(&1).is_none(), "second oldest key 1 must have been evicted");
+    assert!(local_cache.get(&2).is_some());
+    assert!(local_cache.get(&3).is_some());
+    assert!(local_cache.get(&4).is_some());
+
+    // Oversized item (> max_bytes) returns cleanly without exceeding budget or evicting cache.
+    let huge = local_cache
+        .get_or_try_insert_with(99, || Ok::<_, ()>((vec![0xAB; 150], 150)))
+        .expect("oversized item");
+    assert_eq!(huge.len(), 150);
+    let (entries2, total_bytes2, _) = local_cache.snapshot_stats();
+    assert_eq!(entries2, 3);
+    assert_eq!(total_bytes2, 90);
+    assert!(local_cache.get(&99).is_none());
+
+    // Concurrent extraction & conversion across 6 threads returns identical bytes and caches once.
+    let _guard = SWF_CACHE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    clear_swf_extraction_cache();
+    let (pkg, movie_idx) = build_synthetic_single_texture_swf_pkg("ConcurrentPkg", [9, 88, 177, 200], 9);
+    let pkg_ref = &pkg;
+    let results: Vec<(Arc<ExtractedSwfMovie>, ConvertedSwf)> = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for _ in 0..6 {
+            handles.push(scope.spawn(move || {
+                let ext = extract_swf_movie_cached(pkg_ref, movie_idx).expect("concurrent extract");
+                let conv = convert_package_movie(pkg_ref, "UI_Cache.Movie", Path::new("."), None, None)
+                    .expect("concurrent convert");
+                (ext, conv)
+            }));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for (ext, conv) in &results[1..] {
+        assert!(
+            Arc::ptr_eq(&results[0].0, ext),
+            "concurrent extraction must coalesce onto a single cached Arc"
+        );
+        assert_eq!(ext.as_ref(), results[0].0.as_ref());
+        assert_eq!(conv, &results[0].1);
+    }
+    // Isolated concurrent coalescing counter check (immune to unrelated parallel crate tests).
+    let isolated_cache: BoundedBTreeCache<u32, Vec<u8>> = BoundedBTreeCache::new(8, 1024);
+    let iso_ref = &isolated_cache;
+    let iso_results: Vec<Arc<Vec<u8>>> = std::thread::scope(|scope| {
+        let mut hs = Vec::new();
+        for _ in 0..6 {
+            hs.push(scope.spawn(move || {
+                iso_ref
+                    .get_or_try_insert_with(7, || Ok::<_, ()>((vec![0x5Au8; 16], 16)))
+                    .expect("isolated insert")
+            }));
+        }
+        hs.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    for r in &iso_results[1..] {
+        assert!(Arc::ptr_eq(&iso_results[0], r));
+    }
+    let (_, _, iso_computes) = isolated_cache.snapshot_stats();
+    assert_eq!(iso_computes, 1, "isolated concurrent lookup must coalesce to 1 compute");
+}
+
+#[test]
+fn multi_image_parallel_conversion_is_bit_identical_to_sequential() {
+    // Verify analytical zero-byte Adler-32 matches full byte scan across block & modulo boundaries.
+    for n in [0usize, 1, 4, 1000, 65_520, 65_521, 65_522, 65_535, 65_536, 131_072] {
+        let zeros = vec![0u8; n];
+        assert_eq!(adler32_zeros(n), adler32(&zeros), "adler32_zeros mismatch for n={n}");
+    }
+
+    // Build two atlases (one exact-size 32x32, one 16x16 declared 20x20 to test crop) plus a
+    // large 160x160 (>65,535 bytes -> multi-block DEFLATE) standalone texture.
+    let make_pattern = |w: u32, h: u32, seed: u8| -> RgbaImage {
+        let mut rgba = Vec::with_capacity((w as usize) * (h as usize) * 4);
+        for y in 0..h {
+            for x in 0..w {
+                let r = ((x * 7 + y * 13 + u32::from(seed)) & 0xFF) as u8;
+                let g = ((x * 11 + y * 5 + u32::from(seed) * 3) & 0xFF) as u8;
+                let b = ((x * 3 + y * 17 + u32::from(seed) * 5) & 0xFF) as u8;
+                let a = match (x + y + u32::from(seed)) % 4 {
+                    0 => 0,
+                    1 => 255,
+                    2 => 128,
+                    _ => ((x * 19 + y * 23) & 0xFF) as u8,
+                };
+                rgba.extend_from_slice(&[r, g, b, a]);
+            }
+        }
+        RgbaImage::new(w, h, rgba).unwrap()
+    };
+
+    let mut textures = BTreeMap::new();
+    textures.insert("atlas_main".to_string(), make_pattern(32, 32, 1));
+    textures.insert("atlas_small".to_string(), make_pattern(16, 16, 2));
+    textures.insert("standalone_big".to_string(), make_pattern(160, 160, 3));
+    textures.insert("standalone_tiny".to_string(), make_pattern(8, 8, 4));
+
+    let mut sprite_body = Vec::new();
+    sprite_body.extend_from_slice(&500u16.to_le_bytes());
+    sprite_body.extend_from_slice(&1u16.to_le_bytes());
+    sprite_body.extend_from_slice(&make_tag(TAG_END, &[]));
+
+    let mut tags = vec![
+        make_tag(
+            TAG_EXTERNAL_IMAGE2,
+            &make_external_image2([1, 0, 9, 0], 32, 32, "AtlasMain", "Atlas_Main.tga"),
+        ),
+        make_tag(
+            TAG_EXTERNAL_IMAGE2,
+            &make_external_image2([2, 0, 9, 0], 20, 20, "AtlasSmall", "Atlas_Small.tga"),
+        ),
+        // 4 standalone external images (2 found incl. multi-block >65535B, 2 missing incl. multi-block zeros)
+        make_tag(
+            TAG_EXTERNAL_IMAGE2,
+            &make_external_image2([10, 0, 0, 0], 160, 160, "", "Standalone_Big.tga"),
+        ),
+        make_tag(
+            TAG_EXTERNAL_IMAGE2,
+            &make_external_image2([11, 0, 0, 0], 8, 8, "", "Standalone_Tiny.tga"),
+        ),
+        make_tag(
+            TAG_EXTERNAL_IMAGE2,
+            &make_external_image2([12, 0, 0, 0], 160, 160, "missing_big -nopack", "missing_big.tga"),
+        ),
+        make_tag(
+            TAG_EXTERNAL_IMAGE2,
+            &make_external_image2([13, 0, 0, 0], 6, 6, "missing_small -nopack", "missing_small.tga"),
+        ),
+        // Interleaved DefineSprite without atlases must keep parallel batching active across it.
+        make_tag(TAG_DEFINE_SPRITE, &sprite_body),
+    ];
+
+    // 10 sub-image crops across both atlases, including partial out-of-bounds crops.
+    let sub_rects: [(u16, u16, u16, u16, u16, u16); 10] = [
+        (100, 1, 0, 0, 8, 8),
+        (101, 1, 8, 0, 24, 16),
+        (102, 1, 16, 16, 32, 32),
+        (103, 1, 24, 24, 36, 36), // partially out of bounds of 32x32 atlas
+        (104, 1, 32, 32, 36, 36), // completely out of bounds of 32x32 atlas
+        (105, 2, 0, 0, 12, 12),
+        (106, 2, 10, 10, 20, 20), // crosses 16x16 source -> padded 20x20 atlas
+        (107, 1, 3, 5, 19, 27),
+        (108, 2, 1, 2, 9, 15),
+        (109, 1, 0, 0, 32, 32),
+    ];
+    for (ch, atlas, x1, y1, x2, y2) in sub_rects {
+        tags.push(make_tag(TAG_SUB_IMAGE, &make_sub_image(ch, atlas, x1, y1, x2, y2)));
+    }
+
+    let cfx = make_swf(b"CFX", 9, &tags);
+    let opts = ConvertOptions {
+        textures: &textures,
+        localization: None,
+        font_libraries: None,
+    };
+
+    let seq = convert_gfx_to_swf_internal(&cfx, &opts, Some(1)).expect("sequential convert");
+    let par4 = convert_gfx_to_swf_internal(&cfx, &opts, Some(4)).expect("parallel(4) convert");
+    let par_default = convert_gfx_to_swf(&cfx, &opts).expect("default convert");
+
+    assert_eq!(par4, seq, "parallel(4) multi-image conversion must be bit-identical to sequential");
+    assert_eq!(par_default, seq, "default multi-image conversion must be bit-identical to sequential");
+    assert_eq!(seq.report.external_images.len(), 6);
+    assert_eq!(seq.report.sub_images, 10);
+}
+
+#[test]
+fn parallel_multi_texture_package_decode_is_bit_identical_to_sequential() {
+    let mut b = PackageBuilder::new_empty();
+    b.names(["None"]);
+    let pkg_cls = b.add_import("Core", "Class", 0, "Package");
+    let swf_cls = b.add_import("GFxUI", "Class", 0, "SwfMovie");
+    let tex_cls = b.add_import("Engine", "Class", 0, "Texture2D");
+    let group = b.add_export(pkg_cls, "UI_MultiTex", Vec::new());
+
+    let mut tex_exports = Vec::new();
+    // 4 PF_A8R8G8B8 textures + 1 PF_G8 texture + 1 multi-mip PF_DXT5 texture (6 textures total >= 4).
+    for i in 0..4u8 {
+        let mut p = words(&[0]);
+        let fd = b.fname("EPixelFormat", 0);
+        let fv = b.fname("PF_A8R8G8B8", 0);
+        p.extend(b.tag_detail("Format", "ByteProperty", &fd, &fv));
+        p.extend(b.none());
+        p.extend([0u8; 16]);
+        p.extend(words(&[1]));
+        p.extend(words(&[0, 16, 16, 0]));
+        for px in 0..4u8 {
+            p.extend([i * 20 + px, i * 30 + px, i * 40 + px, 255]);
+        }
+        p.extend(words(&[2, 2]));
+        let idx = b.add_export(tex_cls, &format!("Tex_Argb_{i}"), p);
+        b.set_outer(idx, group);
+        tex_exports.push(idx);
+    }
+
+    // PF_G8 2x2 texture
+    {
+        let mut p = words(&[0]);
+        let fd = b.fname("EPixelFormat", 0);
+        let fv = b.fname("PF_G8", 0);
+        p.extend(b.tag_detail("Format", "ByteProperty", &fd, &fv));
+        p.extend(b.none());
+        p.extend([0u8; 16]);
+        p.extend(words(&[1]));
+        p.extend(words(&[0, 4, 4, 0]));
+        p.extend([10u8, 80, 160, 240]);
+        p.extend(words(&[2, 2]));
+        let idx = b.add_export(tex_cls, "Tex_Gray", p);
+        b.set_outer(idx, group);
+        tex_exports.push(idx);
+    }
+
+    // Multi-mip PF_DXT5 4x4 (mip 0: 16 bytes) + 2x2 (mip 1: 16 bytes)
+    {
+        let mut p = words(&[0]);
+        let fd = b.fname("EPixelFormat", 0);
+        let fv = b.fname("PF_DXT5", 0);
+        p.extend(b.tag_detail("Format", "ByteProperty", &fd, &fv));
+        p.extend(b.none());
+        p.extend([0u8; 16]);
+        p.extend(words(&[2])); // 2 mips
+        // Mip 0: 4x4 DXT5 (1 block = 16 bytes)
+        p.extend(words(&[0, 16, 16, 0]));
+        p.extend([200u8, 50, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0x1F, 0xF8, 0x00, 0x07, 0xAA, 0x55, 0xCC, 0x33]);
+        p.extend(words(&[4, 4]));
+        // Mip 1: 2x2 DXT5 (1 block = 16 bytes, validated but skipped for CPU RGBA decode)
+        p.extend(words(&[0, 16, 16, 0]));
+        p.extend([255u8; 16]);
+        p.extend(words(&[2, 2]));
+        let idx = b.add_export(tex_cls, "Tex_Dxt5", p);
+        b.set_outer(idx, group);
+        tex_exports.push(idx);
+    }
+
+    let raw_gfx = make_swf(b"GFX", 9, &[]);
+    let mut swf_payload = words(&[0]);
+    let mut raw_arr = (raw_gfx.len() as u32).to_le_bytes().to_vec();
+    raw_arr.extend_from_slice(&raw_gfx);
+    swf_payload.extend(b.tag("RawData", "ArrayProperty", &raw_arr));
+    let mut refs_arr = (tex_exports.len() as u32).to_le_bytes().to_vec();
+    for &t in &tex_exports {
+        refs_arr.extend_from_slice(&t.to_le_bytes());
+    }
+    swf_payload.extend(b.tag("References", "ArrayProperty", &refs_arr));
+    swf_payload.extend(b.none());
+    let movie_idx = b.add_export(swf_cls, "MultiMovie", swf_payload);
+    b.set_outer(movie_idx, group);
+
+    let pkg = Package::from_decoded(PathBuf::new(), "MultiTexPkg".to_string(), b.build()).unwrap();
+    let movie = extract_swf_movie(&pkg, movie_idx).expect("extract MultiMovie");
+    assert_eq!(movie.texture_exports.len(), 6);
+
+    let seq = extract_swf_texture_exports(&pkg, &movie.texture_exports, Path::new("."), Some(1))
+        .expect("sequential texture decode");
+    let par = extract_swf_texture_exports(&pkg, &movie.texture_exports, Path::new("."), Some(4))
+        .expect("parallel(4) texture decode");
+    let default_tex = extract_swf_movie_textures(&pkg, &movie, Path::new("."))
+        .expect("default texture decode");
+
+    assert_eq!(par, seq, "parallel texture decode must be bit-identical to sequential");
+    assert_eq!(default_tex, seq);
+    assert_eq!(seq.len(), 6);
+    // Cross-check mip 0 of PF_DXT5 against full `crate::texture::read_texture`.
+    let dxt5_full = crate::texture::read_texture(
+        &pkg,
+        tex_exports[5],
+        SWF_MOVIE_PROPERTY_OFFSET,
+        &NoArrayTypes,
+        Path::new("."),
+    )
+    .expect("read_texture DXT5");
+    assert_eq!(seq["tex_dxt5"].rgba, dxt5_full.mips[0].rgba);
+}
+
+#[test]
+fn strict_bounds_and_corruption_checks_preserved_in_parallel_and_cached_paths() {
+    let _guard = SWF_CACHE_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    clear_swf_extraction_cache();
+    let empty_tex = BTreeMap::new();
+    let opts = ConvertOptions {
+        textures: &empty_tex,
+        localization: None,
+        font_libraries: None,
+    };
+
+    // 1. With >= 4 image tags (activating parallel batch planner), a malformed DefineCompactedFont
+    //    BEFORE an InvalidSubImageRect must still fail with MalformedCompactedFont (exact order).
+    let atlas = make_tag(
+        TAG_EXTERNAL_IMAGE2,
+        &make_external_image2([1, 0, 9, 0], 8, 8, "a", "a.tga"),
+    );
+    let good_sub_1 = make_tag(TAG_SUB_IMAGE, &make_sub_image(20, 1, 0, 0, 4, 4));
+    let good_sub_2 = make_tag(TAG_SUB_IMAGE, &make_sub_image(21, 1, 4, 0, 8, 4));
+    let good_sub_3 = make_tag(TAG_SUB_IMAGE, &make_sub_image(22, 1, 0, 4, 4, 8));
+    let good_sub_4 = make_tag(TAG_SUB_IMAGE, &make_sub_image(23, 1, 4, 4, 8, 8));
+    let bad_font = make_tag(TAG_COMPACTED_FONT, &[1, 0, b'F', 0, 1]);
+    let bad_sub = make_tag(TAG_SUB_IMAGE, &make_sub_image(24, 1, 6, 0, 2, 4));
+
+    let gfx_font_before_sub = make_swf(
+        b"GFX",
+        9,
+        &[
+            atlas.clone(),
+            good_sub_1.clone(),
+            good_sub_2.clone(),
+            good_sub_3.clone(),
+            good_sub_4.clone(),
+            bad_font,
+            bad_sub.clone(),
+        ],
+    );
+    for workers in [Some(1), Some(4), None] {
+        let err = convert_gfx_to_swf_internal(&gfx_font_before_sub, &opts, workers).unwrap_err();
+        assert!(
+            matches!(err, SwfMovieError::MalformedCompactedFont(_)),
+            "workers={workers:?} expected MalformedCompactedFont, got {err:?}"
+        );
+    }
+
+    // 2. With >= 4 valid images followed by InvalidSubImageRect or UnknownAtlas, both sequential
+    //    and parallel(4) fail with the exact same error.
+    let gfx_bad_sub = make_swf(
+        b"GFX",
+        9,
+        &[atlas.clone(), good_sub_1, good_sub_2, good_sub_3, good_sub_4, bad_sub],
+    );
+    let err_seq = convert_gfx_to_swf_internal(&gfx_bad_sub, &opts, Some(1)).unwrap_err();
+    let err_par = convert_gfx_to_swf_internal(&gfx_bad_sub, &opts, Some(4)).unwrap_err();
+    assert_eq!(err_seq, err_par);
+    assert_eq!(
+        err_par,
+        SwfMovieError::InvalidSubImageRect {
+            character: 24,
+            x1: 6,
+            y1: 0,
+            x2: 2,
+            y2: 4,
+        }
+    );
+
+    // 3. Truncated/corrupt DEFLATE streams remain strictly rejected with fast Huffman table.
+    // Truncated fixed-Huffman stream (cut off mid-code) -> Err(Zlib).
+    let truncated_fixed: &[u8] = &[120, 156, 243, 47, 72, 205, 0, 0, 0, 0];
+    assert!(matches!(
+        zlib_decompress(truncated_fixed, 1024),
+        Err(SwfMovieError::Zlib(_))
+    ));
+    // Invalid block type 3 -> Err(Zlib).
+    let bad_btype3: &[u8] = &[120, 156, 0x07, 0, 0, 0, 1];
+    assert!(matches!(
+        zlib_decompress(bad_btype3, 1024),
+        Err(SwfMovieError::Zlib(_))
+    ));
+    // Bad LEN/NLEN on stored block -> Err(Zlib).
+    let mut bad_stored = zlib_compress_stored(b"abcd");
+    bad_stored[5] ^= 0xFF;
+    assert!(matches!(
+        zlib_decompress(&bad_stored, 1024),
+        Err(SwfMovieError::Zlib(_))
+    ));
+
+    // 4. Corrupt SwfMovie export (bad magic in RawData) fails cleanly and is NEVER cached.
+    let mut pb = PackageBuilder::new_empty();
+    pb.names(["None"]);
+    let swf_cls = pb.add_import("GFxUI", "Class", 0, "SwfMovie");
+    let mut swf_payload = words(&[0]);
+    let bad_raw = b"BAD\x09\x10\x00\x00\x00";
+    let mut raw_arr = (bad_raw.len() as u32).to_le_bytes().to_vec();
+    raw_arr.extend_from_slice(bad_raw);
+    swf_payload.extend(pb.tag("RawData", "ArrayProperty", &raw_arr));
+    swf_payload.extend(pb.none());
+    let bad_idx = pb.add_export(swf_cls, "CorruptMovie", swf_payload);
+    let corrupt_pkg = Package::from_decoded(PathBuf::new(), "CorruptPkg".to_string(), pb.build()).unwrap();
+    assert!(matches!(
+        extract_swf_movie_cached(&corrupt_pkg, bad_idx),
+        Err(SwfMovieError::InvalidHeader(_))
+    ));
+    assert!(matches!(
+        extract_swf_movie_cached(&corrupt_pkg, bad_idx),
+        Err(SwfMovieError::InvalidHeader(_))
+    ));
+    // Verify corrupt extraction never enters the cache (on an isolated cache + via exact key absence).
+    let err_cache: BoundedBTreeCache<u32, Vec<u8>> = BoundedBTreeCache::new(8, 1024);
+    assert!(err_cache.get_or_try_insert_with(1, || Err::<(Vec<u8>, usize), _>("corrupt")).is_err());
+    assert!(err_cache.get(&1).is_none());
+    let (err_entries, err_bytes, _) = err_cache.snapshot_stats();
+    assert_eq!((err_entries, err_bytes), (0, 0), "errors must never populate cache");
+}

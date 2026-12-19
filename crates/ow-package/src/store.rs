@@ -57,10 +57,11 @@
 //! the same file for a path held by several packages is UNVERIFIED (object identity, W3-DEFS).
 
 use std::cmp::Ordering;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use ow_core::{DetMap, DetSet, FixedHashMap, FixedHashSet, NotYet, PackageName};
 
@@ -225,6 +226,15 @@ impl PackageStore {
         let mut store = Self::new(cooked_root);
         store.scan()?;
         Ok(store)
+    }
+
+    /// Clears the process-wide bounded global-index cache used by `build_global_index`.
+    ///
+    /// Already-built `PackageStore` indices keep their own `global_index` / `global_files` maps;
+    /// in-flight index decodes that started before this call still return their results to their
+    /// callers without repopulating the cleared cache.
+    pub fn clear_global_index_cache() {
+        global_index_cache().clear();
     }
 
     /// The cooked root, absolute and lexically normal.
@@ -557,8 +567,8 @@ impl PackageStore {
             let position = position as u32;
             match roots {
                 Some(roots) => {
-                    for root in roots {
-                        by_root.entry(root).or_default().push(position);
+                    for root in roots.iter() {
+                        by_root.entry(root.clone()).or_default().push(position);
                     }
                 }
                 None => any_root.push(position),
@@ -613,6 +623,8 @@ impl PackageStore {
             merge(rooted, &index.any_root)
         };
 
+        let folded = fold(global_path);
+        let full_hash = path_hash(&folded);
         let mut work = Vec::new();
         for position in positions {
             let path = self.indexed[position as usize].clone();
@@ -622,7 +634,7 @@ impl PackageStore {
                 .get(&position)
                 .filter(|f| stamp.is_some() && f.stamp == stamp)
             {
-                if !file.may_hold(global_path) {
+                if !file.may_hold_folded(&folded, full_hash) {
                     continue;
                 }
                 work.push(CandidateWork::Verify { path });
@@ -796,6 +808,65 @@ impl PackageStore {
             .collect()
     }
 
+    /// The files that could hold `global_path`, in exact scan order, pruned by each readable file's
+    /// cached [`FileExports`] 64-bit export-path hash table.
+    ///
+    /// Builds `global_index` on first use just like [`Self::global_candidates`], walks
+    /// `merge(rooted, &index.any_root)` in scan order, and skips a candidate only when its cached
+    /// `FileExports` has a matching current `(size, mtime)` stamp, completed its export walk
+    /// without hitting a broken outer chain (`!truncated`), and proves `!may_hold(global_path)`.
+    /// Every hash hit, uncached/unreadable file, stale-stamp file, and truncated-walk file stays
+    /// included in exact scan order (zero false negatives; load/search failures stay observable to
+    /// callers such as `DefStore::owners`).
+    pub fn global_candidates_matching(&mut self, global_path: &str) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        self.visit_global_candidates_matching(global_path, |path| {
+            out.push(path.to_path_buf());
+            std::ops::ControlFlow::<()>::Continue(())
+        });
+        out
+    }
+
+    /// Visits each file that [`Self::global_candidates_matching`] would return, in exact scan order,
+    /// stopping early as soon as `visit` returns [`std::ops::ControlFlow::Break`].
+    ///
+    /// Performs the exact same `(size, mtime)` stamp check and `FileExports` 64-bit hash pruning as
+    /// [`Self::global_candidates_matching`], so the sequence of visited paths is identical while
+    /// first-match callers (such as `ow-defs`' `FirstInScanOrder` holder lookup) stop immediately
+    /// once the winning holder is confirmed instead of stat-checking later files in scan order.
+    pub fn visit_global_candidates_matching<T>(
+        &mut self,
+        global_path: &str,
+        mut visit: impl FnMut(&Path) -> std::ops::ControlFlow<T>,
+    ) -> Option<T> {
+        if self.global_index.is_none() {
+            self.build_global_index();
+        }
+        let index = self.global_index.as_ref()?;
+        let rooted = index
+            .by_root
+            .get(&first_segment(global_path))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let folded = fold(global_path);
+        let full_hash = path_hash(&folded);
+        for position in merge(rooted, &index.any_root) {
+            let path = &self.indexed[position as usize];
+            let skip = self.global_files.get(&position).is_some_and(|file| {
+                !file.truncated
+                    && !file.may_hold_folded(&folded, full_hash)
+                    && file.stamp.is_some()
+                    && file_stamp(path) == file.stamp
+            });
+            if !skip {
+                if let std::ops::ControlFlow::Break(value) = visit(path) {
+                    return Some(value);
+                }
+            }
+        }
+        None
+    }
+
     /// C++ `scanGlobal`: the fallback before the index, every file in order. Only the check oracle runs it.
     fn scan_global(&self, global_path: &str) -> Option<(Arc<Package>, i32)> {
         self.indexed
@@ -810,8 +881,13 @@ struct FileExports {
     /// `<package name>.`, folded: the prefix `find_export` strips.
     prefix: String,
     /// The hash of each export's folded path, up to the first export whose path cannot be built (`find_export` fails
-    /// there unless an earlier export matched).
-    hashes: FixedHashSet<u64>,
+    /// there unless an earlier export matched). Shared via `Arc` so process-wide index cache hits and `preview_clone`
+    /// avoid cloning large hash sets.
+    hashes: Arc<FixedHashSet<u64>>,
+    /// Whether `Package::path_of` failed on an export before finishing (broken outer chain). `find_global` still skips
+    /// when `!may_hold`, while `global_candidates_matching` keeps truncated files so callers such as `DefStore::owners`
+    /// still observe their search failure.
+    truncated: bool,
     /// The file's size and modification time when it was read; `None` when they could not be read (the file is then
     /// read again on every lookup).
     stamp: Option<FileStamp>,
@@ -820,27 +896,45 @@ struct FileExports {
 impl FileExports {
     fn read(package: &Package, stamp: Option<FileStamp>) -> FileExports {
         let mut hashes: FixedHashSet<u64> = FixedHashSet::default();
+        hashes.reserve(package.exports.len());
+        let mut truncated = false;
         for index in 1..=package.exports.len() as i32 {
             match package.path_of(index) {
-                Ok(path) => {
-                    hashes.insert(path_hash(&fold(&path)));
+                Ok(mut path) => {
+                    path.make_ascii_lowercase();
+                    hashes.insert(path_hash(&path));
                 }
-                Err(_) => break,
+                Err(_) => {
+                    truncated = true;
+                    break;
+                }
             }
         }
         FileExports {
             prefix: fold(&format!("{}.", package.name)),
-            hashes,
+            hashes: Arc::new(hashes),
+            truncated,
             stamp,
         }
     }
 
     /// Whether `Package::find_export(global_path)` may match in this file: `false` only where it gives `Ok(None)` or an
     /// error (both "not here" to the global fallback); `true` may be a hash collision.
-    fn may_hold(&self, global_path: &str) -> bool {
-        let wanted = fold(global_path);
-        let wanted = wanted.strip_prefix(&self.prefix).unwrap_or(&wanted);
-        self.hashes.contains(&path_hash(wanted))
+    fn may_hold_folded(&self, folded_path: &str, full_hash: u64) -> bool {
+        let hash = match folded_path.strip_prefix(&self.prefix) {
+            Some(stripped) => path_hash(stripped),
+            None => full_hash,
+        };
+        self.hashes.contains(&hash)
+    }
+
+    fn with_stamp(&self, stamp: Option<FileStamp>) -> FileExports {
+        FileExports {
+            prefix: self.prefix.clone(),
+            hashes: Arc::clone(&self.hashes),
+            truncated: self.truncated,
+            stamp,
+        }
     }
 }
 
@@ -946,6 +1040,195 @@ fn eval_candidate(item: &CandidateWork, global_path: &str) -> CandidateOutcome {
     }
 }
 
+/// Upper bound on cached per-file global-index summaries across the process.
+///
+/// Base `CookedPCConsole` holds ~914 packages and base + all DLC packs hold ~2,010 packages, so a
+/// cap of 4,096 holds a full install without FIFO thrashing on repeated map loads while keeping
+/// memory strictly bounded across long test runs that generate temporary synthetic package trees.
+const GLOBAL_INDEX_CACHE_MAX_ENTRIES: usize = 4_096;
+
+/// Mirror `crates/ow-package/src/package.rs`: small files (`<= 256 KiB`, covering synthetic test
+/// fixtures) include an FNV-1a 64-bit content hash in [`GlobalIndexCacheKey`] so rapid same-size
+/// in-place rewrites within one filesystem `mtime` tick always invalidate cleanly.
+const SMALL_FILE_FINGERPRINT_LIMIT: u64 = 256 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct GlobalIndexCacheKey {
+    path: PathBuf,
+    file_len: u64,
+    modified_nanos: u128,
+    content_hash: u64,
+}
+
+#[derive(Debug, Clone)]
+struct CachedIndexEntry {
+    roots: Option<Arc<FixedHashSet<String>>>,
+    exports: FileExports,
+}
+
+struct GlobalIndexCacheState {
+    entries: BTreeMap<GlobalIndexCacheKey, CachedIndexEntry>,
+    order: VecDeque<GlobalIndexCacheKey>,
+    generation: u64,
+    #[cfg(test)]
+    decode_counts: BTreeMap<PathBuf, usize>,
+}
+
+impl GlobalIndexCacheState {
+    fn new() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            order: VecDeque::new(),
+            generation: 0,
+            #[cfg(test)]
+            decode_counts: BTreeMap::new(),
+        }
+    }
+}
+
+struct GlobalIndexCache {
+    state: RwLock<GlobalIndexCacheState>,
+    max_entries: usize,
+}
+
+impl GlobalIndexCache {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            state: RwLock::new(GlobalIndexCacheState::new()),
+            max_entries,
+        }
+    }
+
+    fn get(&self, key: &GlobalIndexCacheKey) -> (u64, Option<CachedIndexEntry>) {
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        (state.generation, state.entries.get(key).cloned())
+    }
+
+    fn insert(&self, key: GlobalIndexCacheKey, entry: CachedIndexEntry, start_generation: u64) {
+        if self.max_entries == 0 {
+            return;
+        }
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        if state.generation != start_generation || state.entries.contains_key(&key) {
+            return;
+        }
+        // Evict stale entries for the same normalized path (older or equal mtime) so rewritten
+        // files never linger or consume cap slots; never evict a strictly newer version.
+        let stale_keys: Vec<GlobalIndexCacheKey> = state
+            .entries
+            .range(
+                GlobalIndexCacheKey {
+                    path: key.path.clone(),
+                    file_len: 0,
+                    modified_nanos: 0,
+                    content_hash: 0,
+                }..=GlobalIndexCacheKey {
+                    path: key.path.clone(),
+                    file_len: u64::MAX,
+                    modified_nanos: u128::MAX,
+                    content_hash: u64::MAX,
+                },
+            )
+            .map(|(k, _)| k.clone())
+            .filter(|k| k != &key && k.modified_nanos <= key.modified_nanos)
+            .collect();
+        if !stale_keys.is_empty() {
+            let GlobalIndexCacheState { entries, order, .. } = &mut *state;
+            for stale in &stale_keys {
+                entries.remove(stale);
+            }
+            order.retain(|k| entries.contains_key(k));
+        }
+        while state.entries.len() >= self.max_entries {
+            let Some(oldest) = state.order.pop_front() else {
+                break;
+            };
+            state.entries.remove(&oldest);
+        }
+        state.order.push_back(key.clone());
+        state.entries.insert(key, entry);
+    }
+
+    fn clear(&self) {
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        state.generation = state.generation.wrapping_add(1);
+        state.entries.clear();
+        state.order.clear();
+    }
+
+    #[cfg(test)]
+    fn record_decode(&self, path: &Path) {
+        let source = normal_absolute(path);
+        let mut state = self.state.write().unwrap_or_else(|e| e.into_inner());
+        *state.decode_counts.entry(source).or_insert(0) += 1;
+    }
+
+    #[cfg(not(test))]
+    fn record_decode(&self, _path: &Path) {}
+
+    #[cfg(test)]
+    fn decode_count_for(&self, path: &Path) -> usize {
+        let source = normal_absolute(path);
+        let state = self.state.read().unwrap_or_else(|e| e.into_inner());
+        state.decode_counts.get(&source).copied().unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.state.read().unwrap_or_else(|e| e.into_inner()).entries.len()
+    }
+}
+
+fn global_index_cache() -> &'static GlobalIndexCache {
+    static CACHE: OnceLock<GlobalIndexCache> = OnceLock::new();
+    CACHE.get_or_init(|| GlobalIndexCache::new(GLOBAL_INDEX_CACHE_MAX_ENTRIES))
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3_u64);
+    }
+    hash
+}
+
+fn index_cache_key_and_stamp(path: &Path) -> (Option<FileStamp>, Option<GlobalIndexCacheKey>) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return (None, None);
+    };
+    let Ok(modified) = meta.modified() else {
+        return (None, None);
+    };
+    let file_len = meta.len();
+    let stamp = Some((file_len, modified));
+    if !meta.is_file() {
+        return (stamp, None);
+    }
+    let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH) else {
+        return (stamp, None);
+    };
+    let modified_nanos = dur.as_nanos();
+    let content_hash = if file_len <= SMALL_FILE_FINGERPRINT_LIMIT {
+        let Ok(raw) = std::fs::read(path) else {
+            return (stamp, None);
+        };
+        if raw.len() as u64 != file_len {
+            return (stamp, None);
+        }
+        fnv1a_64(&raw)
+    } else {
+        0
+    };
+    let key = GlobalIndexCacheKey {
+        path: normal_absolute(path),
+        file_len,
+        modified_nanos,
+        content_hash,
+    };
+    (stamp, Some(key))
+}
+
 /// The roots ([`roots_of`]) and export-path summary ([`FileExports`]) of every file of `files`, by scan position:
 /// `(None, None)` for a file that does not load or whose stem is the check's `fail_in_build` seam; `(None, Some(_))`
 /// for a file that loads cleanly but whose roots are not known (broken outer chain or empty outermost name). The files
@@ -954,10 +1237,21 @@ fn eval_candidate(item: &CandidateWork, global_path: &str) -> CandidateOutcome {
 fn index_files(
     files: &[PathBuf],
     fail_in_build: Option<&str>,
-) -> Vec<(Option<FixedHashSet<String>>, Option<FileExports>)> {
+) -> Vec<(Option<Arc<FixedHashSet<String>>>, Option<FileExports>)> {
+    index_files_with_cache(files, fail_in_build, global_index_cache())
+}
+
+fn index_files_with_cache(
+    files: &[PathBuf],
+    fail_in_build: Option<&str>,
+    cache: &GlobalIndexCache,
+) -> Vec<(Option<Arc<FixedHashSet<String>>>, Option<FileExports>)> {
     if files.is_empty() {
         return Vec::new();
     }
+    // Strict test-seam invariant: when `fail_in_build` is active, never read from or write to the
+    // process-wide global index cache.
+    let use_cache = fail_in_build.is_none();
     let index_one = |path: &PathBuf| {
         let seam = fail_in_build.is_some_and(|stem| {
             path.file_stem()
@@ -966,12 +1260,39 @@ fn index_files(
         if seam {
             return (None, None);
         }
-        let stamp = file_stamp(path);
+        let (stamp, cache_key) = if use_cache {
+            index_cache_key_and_stamp(path)
+        } else {
+            (file_stamp(path), None)
+        };
+        let mut cache_gen = None;
+        if let Some(ref key) = cache_key {
+            let (generation, hit) = cache.get(key);
+            if let Some(cached) = hit {
+                return (cached.roots, Some(cached.exports.with_stamp(stamp)));
+            }
+            cache_gen = Some(generation);
+        }
+        if use_cache {
+            cache.record_decode(path);
+        }
         let Ok(package) = Package::load(path) else {
             return (None, None);
         };
-        let roots = roots_of(&package);
+        let roots = roots_of(&package).map(Arc::new);
         let exports = FileExports::read(&package, stamp);
+        if let (Some(key), Some(generation)) = (cache_key, cache_gen) {
+            if file_stamp(path) == stamp {
+                cache.insert(
+                    key,
+                    CachedIndexEntry {
+                        roots: roots.clone(),
+                        exports: exports.clone(),
+                    },
+                    generation,
+                );
+            }
+        }
         (roots, Some(exports))
     };
     let threads = std::thread::available_parallelism()
@@ -983,7 +1304,7 @@ fn index_files(
         return files.iter().map(index_one).collect();
     }
     let next = AtomicUsize::new(0);
-    let mut out: Vec<(Option<FixedHashSet<String>>, Option<FileExports>)> =
+    let mut out: Vec<(Option<Arc<FixedHashSet<String>>>, Option<FileExports>)> =
         (0..files.len()).map(|_| (None, None)).collect();
     std::thread::scope(|scope| {
         let handles: Vec<_> = (0..threads)
@@ -2120,6 +2441,214 @@ mod tests {
                 .filter(|l| l.starts_with("OWRESOLVECHECK same"))
                 .count(),
             3
+        );
+    }
+
+    fn global_index_cache_test_guard() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn global_candidates_matching_skips_non_matching_and_preserves_unreadable_stale_and_truncated() {
+        let tree = Tree::new("matching-candidates");
+        tree.write("Anoise.upk", &package(&[], &[("GDX", 0), ("Noise1", 1)]));
+        tree.write("Broken.upk", &[1, 2, 3]);
+        // Broken outer chain after `Early`: truncated walk must stay included so callers like
+        // `DefStore::owners` still observe search failures on absent paths.
+        tree.write(
+            "Cycle.upk",
+            &package(&[], &[("GDX", 0), ("Early", 1), ("LoopA", 4), ("LoopB", 3)]),
+        );
+        tree.write("Dholder1.upk", &package(&[], &[("GDX", 0), ("Target", 1)]));
+        tree.write("Enoise.upk", &package(&[], &[("GDX", 0), ("Noise2", 1)]));
+        tree.write("Fholder2.upk", &package(&[], &[("GDX", 0), ("Target", 1)]));
+        let stale = tree.write("Gstale.upk", &package(&[], &[("GDX", 0), ("Old", 1)]));
+
+        let mut store = tree.store();
+        let stems = |paths: &[PathBuf]| -> Vec<String> {
+            paths
+                .iter()
+                .map(|p| p.file_stem().unwrap().to_string_lossy().into_owned())
+                .collect()
+        };
+
+        // Unfiltered `global_candidates` stays intact and includes every same-segment + any_root file.
+        assert_eq!(
+            stems(&store.global_candidates("GDX.Target")),
+            [
+                "Anoise", "Broken", "Cycle", "Dholder1", "Enoise", "Fholder2", "Gstale"
+            ]
+        );
+
+        // Filtered `global_candidates_matching` skips proven non-matching files (`Anoise`, `Enoise`,
+        // `Gstale`) while keeping unreadable (`Broken`), truncated (`Cycle`), and matching files in
+        // exact scan order.
+        let matched = store.global_candidates_matching("GDX.Target");
+        assert_eq!(
+            stems(&matched),
+            ["Broken", "Cycle", "Dholder1", "Fholder2"]
+        );
+
+        // `visit_global_candidates_matching` yields the exact same order and stops early on Break.
+        let mut visited = Vec::new();
+        let stopped = store.visit_global_candidates_matching("GDX.Target", |p| {
+            let stem = p.file_stem().unwrap().to_string_lossy().into_owned();
+            visited.push(stem.clone());
+            if stem == "Dholder1" {
+                std::ops::ControlFlow::Break(stem)
+            } else {
+                std::ops::ControlFlow::Continue(())
+            }
+        });
+        assert_eq!(stopped.as_deref(), Some("Dholder1"));
+        assert_eq!(visited, ["Broken", "Cycle", "Dholder1"]);
+
+        // First readable holder in `global_candidates_matching` agrees with `find_global`.
+        let (winner_pkg, winner_idx) = store.find_global("GDX.Target").expect("find_global winner");
+        assert_eq!((winner_pkg.name.as_str(), winner_idx), ("Dholder1", 2));
+
+        // Absent path skips every healthy non-matching file and retains only unreadable + truncated.
+        assert_eq!(
+            stems(&store.global_candidates_matching("GDX.Absent")),
+            ["Broken", "Cycle"]
+        );
+
+        // Rewriting `Gstale.upk` with a different size after `build_global_index` makes its cached
+        // `FileExports` stamp stale, so `global_candidates_matching` includes it again in scan order.
+        std::fs::write(
+            &stale,
+            package(&[], &[("GDX", 0), ("Pad", 1), ("Target", 1)]),
+        )
+        .unwrap();
+        assert_eq!(
+            stems(&store.global_candidates_matching("GDX.Target")),
+            ["Broken", "Cycle", "Dholder1", "Fholder2", "Gstale"]
+        );
+    }
+
+    #[test]
+    fn global_index_cache_reuses_entries_invalidates_same_size_rewrite_and_clears() {
+        let _guard = global_index_cache_test_guard();
+        let tree = Tree::new("index-cache-invalidate");
+        let bytes_a = package(&[], &[("GDX", 0), ("ObjA", 1)]);
+        let bytes_b = package(&[], &[("GDX", 0), ("ObjB", 1)]);
+        assert_eq!(
+            bytes_a.len(),
+            bytes_b.len(),
+            "synthetic rewrite must keep identical file length to test FNV-1a small-file invalidation"
+        );
+        assert!(bytes_a.len() as u64 <= SMALL_FILE_FINGERPRINT_LIMIT);
+
+        let mutate_path = tree.write("Mutate.upk", &bytes_a);
+        let static_path = tree.write("Static.upk", &package(&[], &[("GDX", 0), ("Keep", 1)]));
+
+        let cache = global_index_cache();
+        let base_mutate = cache.decode_count_for(&mutate_path);
+        let base_static = cache.decode_count_for(&static_path);
+
+        // 1. First store cold-indexes both files.
+        let mut s1 = tree.store();
+        assert_eq!(s1.global_candidates_matching("GDX.ObjA"), vec![mutate_path.clone()]);
+        assert_eq!(cache.decode_count_for(&mutate_path), base_mutate + 1);
+        assert_eq!(cache.decode_count_for(&static_path), base_static + 1);
+
+        // 2. Second fresh store on the unchanged tree reuses process-wide cache with zero decodes.
+        let mut s2 = tree.store();
+        assert_eq!(s2.global_candidates_matching("GDX.ObjA"), vec![mutate_path.clone()]);
+        assert_eq!(s2.global_candidates_matching("GDX.Keep"), vec![static_path.clone()]);
+        assert_eq!(cache.decode_count_for(&mutate_path), base_mutate + 1);
+        assert_eq!(cache.decode_count_for(&static_path), base_static + 1);
+
+        // 3. Immediate in-place same-size rewrite of `Mutate.upk` invalidates only `Mutate.upk`.
+        std::fs::write(&mutate_path, &bytes_b).unwrap();
+        let mut s3 = tree.store();
+        assert_eq!(s3.global_candidates_matching("GDX.ObjB"), vec![mutate_path.clone()]);
+        assert!(s3.global_candidates_matching("GDX.ObjA").is_empty());
+        assert_eq!(cache.decode_count_for(&mutate_path), base_mutate + 2);
+        assert_eq!(
+            cache.decode_count_for(&static_path),
+            base_static + 1,
+            "untouched sibling file stays cached"
+        );
+
+        // 4. `clear_global_index_cache()` drops cached entries so the next store re-indexes both.
+        PackageStore::clear_global_index_cache();
+        let mut s4 = tree.store();
+        assert_eq!(s4.global_candidates_matching("GDX.ObjB"), vec![mutate_path.clone()]);
+        assert_eq!(cache.decode_count_for(&mutate_path), base_mutate + 3);
+        assert_eq!(cache.decode_count_for(&static_path), base_static + 2);
+    }
+
+    #[test]
+    fn global_index_cache_enforces_cap_generation_and_fail_in_build_bypass() {
+        let tree = Tree::new("index-cache-cap-and-seam");
+        let p1 = tree.write("Afirst.upk", &package(&[], &[("GDX", 0), ("One", 1)]));
+        let p2 = tree.write("Bsecond.upk", &package(&[], &[("GDX", 0), ("Two", 1)]));
+        let p3 = tree.write("Cthird.upk", &package(&[], &[("GDX", 0), ("Three", 1)]));
+
+        // 1. Strict `fail_in_build` invariant: never writes to or reads from the index cache.
+        let seam_cache = GlobalIndexCache::new(8);
+        let files = vec![p1.clone(), p2.clone()];
+        let res = index_files_with_cache(&files, Some("Afirst"), &seam_cache);
+        assert!(res[0].0.is_none() && res[0].1.is_none());
+        assert!(res[1].0.is_some() && res[1].1.is_some());
+        assert_eq!(
+            seam_cache.len(),
+            0,
+            "fail_in_build must never write entries into the global index cache"
+        );
+
+        // Pre-populate the cache normally, then confirm `fail_in_build` never reads from it either.
+        let normal = index_files_with_cache(&files, None, &seam_cache);
+        assert!(normal[0].0.is_some() && normal[0].1.is_some());
+        assert_eq!(seam_cache.len(), 2);
+        let seam_again = index_files_with_cache(&files, Some("Afirst"), &seam_cache);
+        assert!(
+            seam_again[0].0.is_none() && seam_again[0].1.is_none(),
+            "fail_in_build must bypass any pre-populated cache entry"
+        );
+
+        // 2. Bounded FIFO eviction (cap = 2): inserting 3rd file evicts 1st.
+        let cap_cache = GlobalIndexCache::new(2);
+        let _ = index_files_with_cache(&[p1.clone()], None, &cap_cache);
+        let _ = index_files_with_cache(&[p2.clone()], None, &cap_cache);
+        assert_eq!(cap_cache.len(), 2);
+        assert_eq!(cap_cache.decode_count_for(&p1), 1);
+        assert_eq!(cap_cache.decode_count_for(&p2), 1);
+
+        let _ = index_files_with_cache(&[p3.clone()], None, &cap_cache);
+        assert_eq!(cap_cache.len(), 2);
+        assert_eq!(cap_cache.decode_count_for(&p3), 1);
+
+        // `p2` and `p3` remain cached (zero extra decodes); `p1` was evicted and re-decodes.
+        let _ = index_files_with_cache(&[p2.clone(), p3.clone()], None, &cap_cache);
+        assert_eq!(cap_cache.decode_count_for(&p2), 1);
+        assert_eq!(cap_cache.decode_count_for(&p3), 1);
+        let _ = index_files_with_cache(&[p1.clone()], None, &cap_cache);
+        assert_eq!(cap_cache.decode_count_for(&p1), 2);
+
+        // 3. Generation guard: a stale in-flight generation captured before `clear()` does not repopulate.
+        let (_, key_opt) = index_cache_key_and_stamp(&p1);
+        let key = key_opt.expect("cache key");
+        let (stale_gen, _) = cap_cache.get(&key);
+        cap_cache.clear();
+        assert_eq!(cap_cache.len(), 0);
+        let pkg = Package::load(&p1).unwrap();
+        cap_cache.insert(
+            key,
+            CachedIndexEntry {
+                roots: roots_of(&pkg).map(Arc::new),
+                exports: FileExports::read(&pkg, file_stamp(&p1)),
+            },
+            stale_gen,
+        );
+        assert_eq!(
+            cap_cache.len(),
+            0,
+            "insert with pre-clear generation must not repopulate cleared cache"
         );
     }
 }

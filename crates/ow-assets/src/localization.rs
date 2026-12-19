@@ -8,8 +8,12 @@
 //! Borderlands 2 installation. All host integration hooks are **UNVERIFIED** against a live
 //! `Borderlands2.exe` session unless explicitly confirmed.
 
+use std::collections::BTreeMap;
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use ow_core::{DetMap, install};
 use ow_object::prefix::PropertyPrefix;
@@ -18,12 +22,301 @@ use ow_package::props::{self, NoArrayTypes, PropValue};
 
 /// Safety cap per `.int` file read (4 MiB; largest base-game `.int` is < 200 KiB).
 const MAX_INT_FILE_BYTES: u64 = 4 * 1024 * 1024;
+/// Small `.int` files (at or below 256 KiB) include a full 64-bit FNV-1a content fingerprint in
+/// cache keys so rapid same-size rewrites within one filesystem `mtime` clock tick never serve
+/// stale cached data.
+const SMALL_INT_FINGERPRINT_LIMIT: u64 = 256 * 1024;
+/// Maximum number of parsed `.int` files retained in the process-wide localization cache.
+const MAX_CACHED_INT_FILES: usize = 256;
+/// Maximum number of assembled [`SubtitleCatalog`] snapshots retained in the localization cache.
+const MAX_CACHED_SUBTITLE_CATALOGS: usize = 8;
+/// Minimum number of `.int` files before directory catalog scanning fans out across scoped threads.
+const PARALLEL_INT_SCAN_THRESHOLD: usize = 4;
 /// Safety cap on subtitle lines joined from a single `.int` section.
 const MAX_SUBTITLE_LINES_PER_EVENT: usize = 16;
 /// Safety cap on `WorldDiscoveryArea` exports retained per map.
 const MAX_WORLD_DISCOVERY_AREAS: usize = 64;
 /// Prefix for cooked Borderlands 2 boss intro titlecard texture exports.
 const TITLECARD_TEXTURE_PREFIX: &str = "Prop_TitleCard_02.Textures.";
+
+/// Errors returned while reading or validating a UE3 `.int` localization file.
+#[derive(Debug)]
+pub enum IntFileError {
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    NotAFile(PathBuf),
+    Empty(PathBuf),
+    TooLarge {
+        path: PathBuf,
+        size: u64,
+        limit: u64,
+    },
+    TruncatedUtf16 {
+        path: PathBuf,
+        byte_len: usize,
+    },
+}
+
+impl fmt::Display for IntFileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            IntFileError::Io { path, source } => write!(f, "{}: {source}", path.display()),
+            IntFileError::NotAFile(path) => write!(f, "{}: not a regular file", path.display()),
+            IntFileError::Empty(path) => write!(f, "{}: empty .int file", path.display()),
+            IntFileError::TooLarge { path, size, limit } => {
+                write!(f, "{}: .int file size {size} exceeds limit {limit}", path.display())
+            }
+            IntFileError::TruncatedUtf16 { path, byte_len } => {
+                write!(f, "{}: truncated UTF-16 .int payload ({byte_len} bytes)", path.display())
+            }
+        }
+    }
+}
+
+impl std::error::Error for IntFileError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            IntFileError::Io { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct LocFileKey {
+    canonical_path: PathBuf,
+    file_len: u64,
+    modified_nanos: i128,
+    content_hash: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct SubtitleCatalogCacheKey {
+    files: Vec<LocFileKey>,
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3_u64);
+    }
+    hash
+}
+
+fn system_time_to_nanos(time: SystemTime) -> i128 {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(dur) => i128::try_from(dur.as_nanos()).unwrap_or(i128::MAX),
+        Err(err) => {
+            let neg = i128::try_from(err.duration().as_nanos()).unwrap_or(i128::MAX);
+            -neg
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct IntPathCacheStats {
+    pub int_hits: usize,
+    pub int_misses: usize,
+}
+
+#[derive(Default)]
+struct LocalizationCache {
+    next_seq: u64,
+    int_files: BTreeMap<LocFileKey, (u64, Arc<IntFile>)>,
+    subtitle_catalogs: BTreeMap<SubtitleCatalogCacheKey, (u64, Arc<DetMap<String, String>>)>,
+    #[cfg(test)]
+    path_stats: BTreeMap<PathBuf, IntPathCacheStats>,
+}
+
+impl LocalizationCache {
+    fn bump(&mut self) -> u64 {
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.next_seq
+    }
+
+    fn evict_lru<K: Ord + Clone, V>(map: &mut BTreeMap<K, (u64, Arc<V>)>, max_entries: usize, dropped: &mut Vec<Arc<V>>) {
+        while map.len() > max_entries {
+            let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, (seq, _))| *seq)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some((_, arc)) = map.remove(&oldest) {
+                dropped.push(arc);
+            }
+        }
+    }
+
+    fn evict_stale_path(
+        &mut self,
+        canonical_path: &Path,
+        keep_key: Option<&LocFileKey>,
+        dropped_files: &mut Vec<Arc<IntFile>>,
+        dropped_catalogs: &mut Vec<Arc<DetMap<String, String>>>,
+    ) {
+        let stale_files: Vec<LocFileKey> = self
+            .int_files
+            .keys()
+            .filter(|k| k.canonical_path == canonical_path && keep_key != Some(*k))
+            .cloned()
+            .collect();
+        for k in stale_files {
+            if let Some((_, arc)) = self.int_files.remove(&k) {
+                dropped_files.push(arc);
+            }
+        }
+        let stale_catalogs: Vec<SubtitleCatalogCacheKey> = self
+            .subtitle_catalogs
+            .keys()
+            .filter(|ck| {
+                ck.files
+                    .iter()
+                    .any(|fk| fk.canonical_path == canonical_path && keep_key != Some(fk))
+            })
+            .cloned()
+            .collect();
+        for k in stale_catalogs {
+            if let Some((_, arc)) = self.subtitle_catalogs.remove(&k) {
+                dropped_catalogs.push(arc);
+            }
+        }
+    }
+}
+
+fn global_loc_cache() -> &'static Mutex<LocalizationCache> {
+    static CACHE: OnceLock<Mutex<LocalizationCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(LocalizationCache::default()))
+}
+
+/// Clears the process-wide `.int` file and [`SubtitleCatalog`] caches.
+///
+/// Already-returned `Arc<IntFile>` and [`SubtitleCatalog`] instances remain valid; subsequent loads
+/// re-read and re-parse from disk.
+pub fn clear_localization_cache() {
+    let (dropped_files, dropped_catalogs) = {
+        let mut cache = global_loc_cache().lock().unwrap_or_else(|e| e.into_inner());
+        (
+            std::mem::take(&mut cache.int_files),
+            std::mem::take(&mut cache.subtitle_catalogs),
+        )
+    };
+    drop(dropped_files);
+    drop(dropped_catalogs);
+}
+
+#[cfg(test)]
+pub(crate) fn int_path_cache_stats(path: &Path) -> IntPathCacheStats {
+    let canonical = fs::canonicalize(path)
+        .or_else(|_| std::path::absolute(path))
+        .unwrap_or_else(|_| path.to_path_buf());
+    global_loc_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .path_stats
+        .get(&canonical)
+        .copied()
+        .unwrap_or_default()
+}
+
+/// ASCII case-insensitive lookup in a lowercase-keyed [`DetMap`] without allocating when `key` is already lowercase.
+fn get_ascii_ci<'a, V>(map: &'a DetMap<String, V>, key: &str) -> Option<&'a V> {
+    if key.bytes().any(|b| b.is_ascii_uppercase()) {
+        map.get(&key.to_ascii_lowercase())
+    } else {
+        map.get(key)
+    }
+}
+
+fn find_ascii_ci(haystack: &str, needle_lower_ascii: &[u8]) -> Option<usize> {
+    let bytes = haystack.as_bytes();
+    if needle_lower_ascii.is_empty() || bytes.len() < needle_lower_ascii.len() {
+        return None;
+    }
+    bytes
+        .windows(needle_lower_ascii.len())
+        .position(|w| w.eq_ignore_ascii_case(needle_lower_ascii))
+}
+
+fn validate_int_bytes(path: &Path, raw: &[u8]) -> Result<(), IntFileError> {
+    if raw.is_empty() {
+        return Err(IntFileError::Empty(path.to_path_buf()));
+    }
+    if raw.len() as u64 > MAX_INT_FILE_BYTES {
+        return Err(IntFileError::TooLarge {
+            path: path.to_path_buf(),
+            size: raw.len() as u64,
+            limit: MAX_INT_FILE_BYTES,
+        });
+    }
+    let has_utf16_bom = raw.len() >= 2
+        && ((raw[0] == 0xFF && raw[1] == 0xFE) || (raw[0] == 0xFE && raw[1] == 0xFF));
+    if has_utf16_bom && !raw.len().is_multiple_of(2) {
+        return Err(IntFileError::TruncatedUtf16 {
+            path: path.to_path_buf(),
+            byte_len: raw.len(),
+        });
+    }
+    Ok(())
+}
+
+/// Probes `(LocFileKey, Option<Vec<u8>>)` for `path` without holding the localization cache lock.
+///
+/// For regular files `<= SMALL_INT_FINGERPRINT_LIMIT`, reads the file once so callers can fingerprint
+/// the key and parse from memory on a miss without a second read.
+fn probe_loc_file_key(path: &Path) -> Option<(LocFileKey, Option<Vec<u8>>)> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let file_len = meta.len();
+    let modified_nanos = system_time_to_nanos(meta.modified().ok()?);
+    let canonical_path = fs::canonicalize(path)
+        .or_else(|_| std::path::absolute(path))
+        .unwrap_or_else(|_| path.to_path_buf());
+    if file_len == 0 {
+        return Some((
+            LocFileKey {
+                canonical_path,
+                file_len: 0,
+                modified_nanos,
+                content_hash: fnv1a_64(&[]),
+            },
+            Some(Vec::new()),
+        ));
+    }
+    if file_len <= SMALL_INT_FINGERPRINT_LIMIT {
+        let raw = fs::read(path).ok()?;
+        if raw.len() as u64 != file_len {
+            return None;
+        }
+        let content_hash = fnv1a_64(&raw);
+        Some((
+            LocFileKey {
+                canonical_path,
+                file_len,
+                modified_nanos,
+                content_hash,
+            },
+            Some(raw),
+        ))
+    } else {
+        Some((
+            LocFileKey {
+                canonical_path,
+                file_len,
+                modified_nanos,
+                content_hash: 0,
+            },
+            None,
+        ))
+    }
+}
 
 struct PawnBalanceArrayTyper;
 
@@ -65,6 +358,130 @@ pub struct IntFile {
 }
 
 impl IntFile {
+    /// Reads, validates, and parses a `.int` file with process-wide bounded caching keyed by
+    /// `(canonical_path, file_len, mtime, small_file_fnv1a_64)`.
+    ///
+    /// Rejects missing, non-regular, empty, oversized (`> 4 MiB`), and odd-length truncated UTF-16 files
+    /// without caching failed reads.
+    pub fn load_cached(path: impl AsRef<Path>) -> Result<Arc<Self>, IntFileError> {
+        let path = path.as_ref();
+        let probed = probe_loc_file_key(path);
+        Self::load_preprobed(path, probed)
+    }
+
+    fn load_preprobed(
+        path: &Path,
+        probed: Option<(LocFileKey, Option<Vec<u8>>)>,
+    ) -> Result<Arc<Self>, IntFileError> {
+        if let Some((key, small_bytes)) = probed {
+            if key.file_len == 0 {
+                let mut dropped_files = Vec::new();
+                let mut dropped_catalogs = Vec::new();
+                {
+                    let mut cache = global_loc_cache().lock().unwrap_or_else(|e| e.into_inner());
+                    cache.evict_stale_path(&key.canonical_path, None, &mut dropped_files, &mut dropped_catalogs);
+                }
+                drop((dropped_files, dropped_catalogs));
+                return Err(IntFileError::Empty(path.to_path_buf()));
+            }
+            if key.file_len > MAX_INT_FILE_BYTES {
+                let mut dropped_files = Vec::new();
+                let mut dropped_catalogs = Vec::new();
+                {
+                    let mut cache = global_loc_cache().lock().unwrap_or_else(|e| e.into_inner());
+                    cache.evict_stale_path(&key.canonical_path, None, &mut dropped_files, &mut dropped_catalogs);
+                }
+                drop((dropped_files, dropped_catalogs));
+                return Err(IntFileError::TooLarge {
+                    path: path.to_path_buf(),
+                    size: key.file_len,
+                    limit: MAX_INT_FILE_BYTES,
+                });
+            }
+
+            {
+                let mut cache = global_loc_cache().lock().unwrap_or_else(|e| e.into_inner());
+                let seq = cache.bump();
+                if let Some((last_used, cached)) = cache.int_files.get_mut(&key) {
+                    *last_used = seq;
+                    let arc = Arc::clone(cached);
+                    #[cfg(test)]
+                    {
+                        cache.path_stats.entry(key.canonical_path.clone()).or_default().int_hits += 1;
+                    }
+                    return Ok(arc);
+                }
+                #[cfg(test)]
+                {
+                    cache.path_stats.entry(key.canonical_path.clone()).or_default().int_misses += 1;
+                }
+            }
+
+            let raw = match small_bytes {
+                Some(bytes) => bytes,
+                None => fs::read(path).map_err(|source| IntFileError::Io {
+                    path: path.to_path_buf(),
+                    source,
+                })?,
+            };
+            if let Err(err) = validate_int_bytes(path, &raw) {
+                let mut dropped_files = Vec::new();
+                let mut dropped_catalogs = Vec::new();
+                {
+                    let mut cache = global_loc_cache().lock().unwrap_or_else(|e| e.into_inner());
+                    cache.evict_stale_path(&key.canonical_path, None, &mut dropped_files, &mut dropped_catalogs);
+                }
+                drop((dropped_files, dropped_catalogs));
+                return Err(err);
+            }
+
+            let parsed = Arc::new(Self::parse_bytes(&raw));
+            if raw.len() as u64 == key.file_len {
+                let mut dropped_files = Vec::new();
+                let mut dropped_catalogs = Vec::new();
+                {
+                    let mut cache = global_loc_cache().lock().unwrap_or_else(|e| e.into_inner());
+                    let seq = cache.bump();
+                    cache.evict_stale_path(
+                        &key.canonical_path,
+                        Some(&key),
+                        &mut dropped_files,
+                        &mut dropped_catalogs,
+                    );
+                    cache.int_files.insert(key, (seq, Arc::clone(&parsed)));
+                    LocalizationCache::evict_lru(&mut cache.int_files, MAX_CACHED_INT_FILES, &mut dropped_files);
+                }
+                drop((dropped_files, dropped_catalogs));
+            }
+            return Ok(parsed);
+        }
+
+        let meta = fs::metadata(path).map_err(|source| IntFileError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        if !meta.is_file() {
+            return Err(IntFileError::NotAFile(path.to_path_buf()));
+        }
+        let file_len = meta.len();
+        if file_len == 0 {
+            return Err(IntFileError::Empty(path.to_path_buf()));
+        }
+        if file_len > MAX_INT_FILE_BYTES {
+            return Err(IntFileError::TooLarge {
+                path: path.to_path_buf(),
+                size: file_len,
+                limit: MAX_INT_FILE_BYTES,
+            });
+        }
+        let raw = fs::read(path).map_err(|source| IntFileError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        validate_int_bytes(path, &raw)?;
+        Ok(Arc::new(Self::parse_bytes(&raw)))
+    }
+
     /// Decodes UTF-16-LE/BE (BOM) or UTF-8/Latin-1 `.int` bytes into an [`IntFile`].
     pub fn parse_bytes(raw: &[u8]) -> Self {
         let text = decode_int_text(raw);
@@ -74,36 +491,54 @@ impl IntFile {
     /// Parses decoded `.int` text into section/key maps.
     pub fn parse_str(text: &str) -> Self {
         let mut sections: DetMap<String, DetMap<String, String>> = DetMap::new();
-        let mut current_section: Option<String> = None;
+        let mut current: Option<(String, DetMap<String, String>)> = None;
+
+        let flush = |sections: &mut DetMap<String, DetMap<String, String>>,
+                     current: &mut Option<(String, DetMap<String, String>)>| {
+            if let Some((sec, kv)) = current.take()
+                && !kv.is_empty()
+            {
+                if let Some(existing) = sections.get_mut(&sec) {
+                    existing.extend(kv);
+                } else {
+                    sections.insert(sec, kv);
+                }
+            }
+        };
+
         for raw_line in text.lines() {
             let line = raw_line.trim().trim_start_matches('\u{feff}');
             if line.is_empty() || line.starts_with(';') || line.starts_with("//") {
                 continue;
             }
             if line.starts_with('[') && line.ends_with(']') && line.len() >= 3 {
-                let sec = line[1..line.len() - 1].trim().to_ascii_lowercase();
-                if !sec.is_empty() {
-                    current_section = Some(sec);
+                let sec_raw = line[1..line.len() - 1].trim();
+                if !sec_raw.is_empty() {
+                    let sec = sec_raw.to_ascii_lowercase();
+                    if current.as_ref().is_none_or(|(cur_name, _)| cur_name != &sec) {
+                        flush(&mut sections, &mut current);
+                        current = Some((sec, DetMap::new()));
+                    }
                 }
                 continue;
             }
-            if let Some(sec) = &current_section
+            if let Some((_, kv)) = &mut current
                 && let Some((k, v)) = line.split_once('=')
             {
-                let key = k.trim().to_ascii_lowercase();
-                let val = v.trim().to_string();
-                if !key.is_empty() {
-                    sections.entry(sec.clone()).or_default().insert(key, val);
+                let k_trimmed = k.trim();
+                if !k_trimmed.is_empty() {
+                    kv.insert(k_trimmed.to_ascii_lowercase(), v.trim().to_string());
                 }
             }
         }
+        flush(&mut sections, &mut current);
         Self { sections }
     }
 
     /// Looks up `key` inside `section` (both ASCII case-insensitive).
     pub fn get(&self, section: &str, key: &str) -> Option<&str> {
-        let sec = self.sections.get(&section.to_ascii_lowercase())?;
-        sec.get(&key.to_ascii_lowercase()).map(String::as_str)
+        let sec = get_ascii_ci(&self.sections, section)?;
+        get_ascii_ci(sec, key).map(String::as_str)
     }
 
     /// Iterates `(section_lower, keys_map)` in deterministic order.
@@ -112,21 +547,54 @@ impl IntFile {
     }
 }
 
+fn decode_utf16_direct<const LE: bool>(bytes: &[u8]) -> String {
+    let unit_bytes_len = bytes.len() & !1;
+    let mut out = String::with_capacity(unit_bytes_len / 2);
+    let mut i = 0usize;
+    while i < unit_bytes_len {
+        let u = if LE {
+            u16::from_le_bytes([bytes[i], bytes[i + 1]])
+        } else {
+            u16::from_be_bytes([bytes[i], bytes[i + 1]])
+        };
+        i += 2;
+        if u < 0x80 {
+            out.push(u as u8 as char);
+        } else if !(0xD800..=0xDFFF).contains(&u) {
+            if let Some(ch) = char::from_u32(u32::from(u)) {
+                out.push(ch);
+            }
+        } else if (0xD800..=0xDBFF).contains(&u) && i < unit_bytes_len {
+            let next = if LE {
+                u16::from_le_bytes([bytes[i], bytes[i + 1]])
+            } else {
+                u16::from_be_bytes([bytes[i], bytes[i + 1]])
+            };
+            if (0xDC00..=0xDFFF).contains(&next) {
+                i += 2;
+                let cp = 0x1_0000 + ((u32::from(u - 0xD800) << 10) | u32::from(next - 0xDC00));
+                if let Some(ch) = char::from_u32(cp) {
+                    out.push(ch);
+                } else {
+                    out.push(char::REPLACEMENT_CHARACTER);
+                }
+            } else {
+                out.push(char::REPLACEMENT_CHARACTER);
+            }
+        } else {
+            out.push(char::REPLACEMENT_CHARACTER);
+        }
+    }
+    out
+}
+
 /// Decodes raw `.int` file bytes (UTF-16-LE BOM, UTF-16-BE BOM, UTF-8 BOM, UTF-8, or Latin-1).
 pub fn decode_int_text(raw: &[u8]) -> String {
     if raw.len() >= 2 && raw[0] == 0xFF && raw[1] == 0xFE {
-        let units: Vec<u16> = raw[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
-        return String::from_utf16_lossy(&units);
+        return decode_utf16_direct::<true>(&raw[2..]);
     }
     if raw.len() >= 2 && raw[0] == 0xFE && raw[1] == 0xFF {
-        let units: Vec<u16> = raw[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]))
-            .collect();
-        return String::from_utf16_lossy(&units);
+        return decode_utf16_direct::<false>(&raw[2..]);
     }
     let body = if raw.starts_with(&[0xEF, 0xBB, 0xBF]) {
         &raw[3..]
@@ -135,7 +603,13 @@ pub fn decode_int_text(raw: &[u8]) -> String {
     };
     match std::str::from_utf8(body) {
         Ok(s) => s.to_string(),
-        Err(_) => body.iter().map(|&b| char::from(b)).collect(),
+        Err(_) => {
+            let mut out = String::with_capacity(body.len());
+            for &b in body {
+                out.push(char::from(b));
+            }
+            out
+        }
     }
 }
 
@@ -173,15 +647,15 @@ pub fn unquote_int_value(raw: &str) -> String {
 
 /// Parses the `Text="..."` payload from a UE3 `Subtitles[N]=(Text="...",Time=...)` entry.
 pub fn parse_subtitle_entry(raw: &str) -> Option<String> {
-    let lower = raw.to_ascii_lowercase();
-    let key_pos = lower.find("text=")?;
+    let key_pos = find_ascii_ci(raw, b"text=")?;
     let after_eq = &raw[key_pos + 5..];
     let after_eq = after_eq.trim_start();
     if !after_eq.starts_with('"') {
         return None;
     }
-    let mut out = String::new();
-    let mut chars = after_eq[1..].chars();
+    let body = &after_eq[1..];
+    let mut out = String::with_capacity(body.len());
+    let mut chars = body.chars();
     let mut closed = false;
     while let Some(ch) = chars.next() {
         match ch {
@@ -221,6 +695,9 @@ pub fn parse_subtitle_entry(raw: &str) -> Option<String> {
 /// `[item]...[-item]`, `[mission]...[-mission]`, and `[color=...]...[/color]` while preserving
 /// plain bracketed prompts like `[E]` or normal punctuation.
 pub fn strip_bl2_text_markup(input: &str) -> String {
+    if !input.as_bytes().contains(&b'[') {
+        return input.to_string();
+    }
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
     let mut i = 0usize;
@@ -244,28 +721,26 @@ pub fn strip_bl2_text_markup(input: &str) -> String {
 }
 
 fn is_bl2_markup_tag(tag: &str) -> bool {
-    let t = tag.trim().to_ascii_lowercase();
+    let t = tag.trim();
     let stem = t
         .strip_prefix('-')
         .or_else(|| t.strip_prefix('/'))
-        .unwrap_or(&t);
-    matches!(
-        stem,
-        "place"
-            | "skill"
-            | "item"
-            | "mission"
-            | "npc"
-            | "enemy"
-            | "badass"
-            | "tip"
-            | "title"
-            | "color"
-            | "font"
-            | "highlight"
-    ) || stem.starts_with("color=")
-        || stem.starts_with("font=")
-        || stem.starts_with("img=")
+        .unwrap_or(t);
+    stem.eq_ignore_ascii_case("place")
+        || stem.eq_ignore_ascii_case("skill")
+        || stem.eq_ignore_ascii_case("item")
+        || stem.eq_ignore_ascii_case("mission")
+        || stem.eq_ignore_ascii_case("npc")
+        || stem.eq_ignore_ascii_case("enemy")
+        || stem.eq_ignore_ascii_case("badass")
+        || stem.eq_ignore_ascii_case("tip")
+        || stem.eq_ignore_ascii_case("title")
+        || stem.eq_ignore_ascii_case("color")
+        || stem.eq_ignore_ascii_case("font")
+        || stem.eq_ignore_ascii_case("highlight")
+        || (stem.len() >= 6 && stem.as_bytes()[..6].eq_ignore_ascii_case(b"color="))
+        || (stem.len() >= 5 && stem.as_bytes()[..5].eq_ignore_ascii_case(b"font="))
+        || (stem.len() >= 4 && stem.as_bytes()[..4].eq_ignore_ascii_case(b"img="))
 }
 
 /// Normalizes a Wwise VO event name (`Ak_Play_VO_...`, `Play_VO_...`, or bare `vo_...`) into the
@@ -273,12 +748,14 @@ fn is_bl2_markup_tag(tag: &str) -> bool {
 pub fn normalize_vo_subtitle_key(event_name: &str) -> String {
     let trimmed = event_name.trim();
     let leaf = trimmed.rsplit('.').next().unwrap_or(trimmed);
-    let lower = leaf.to_ascii_lowercase();
-    lower
-        .strip_prefix("ak_play_")
-        .or_else(|| lower.strip_prefix("play_"))
-        .unwrap_or(&lower)
-        .to_string()
+    let stripped = if leaf.len() >= 8 && leaf.as_bytes()[..8].eq_ignore_ascii_case(b"ak_play_") {
+        &leaf[8..]
+    } else if leaf.len() >= 5 && leaf.as_bytes()[..5].eq_ignore_ascii_case(b"play_") {
+        &leaf[5..]
+    } else {
+        leaf
+    };
+    stripped.to_ascii_lowercase()
 }
 
 /// Resolves the installed `WillowGame/Localization/INT` directory (case-insensitive for Linux
@@ -335,24 +812,64 @@ fn find_child_ci(parent: &Path, name: &str) -> Option<PathBuf> {
     None
 }
 
-fn read_int_file_bounded(path: &Path) -> Option<IntFile> {
-    let meta = fs::metadata(path).ok()?;
-    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_INT_FILE_BYTES {
-        return None;
+fn read_int_file_bounded(path: &Path) -> Option<Arc<IntFile>> {
+    IntFile::load_cached(path).ok()
+}
+
+fn ingest_int_file_into(entries: &mut DetMap<String, String>, int_file: &IntFile) {
+    let mut indexed: Vec<(usize, String)> = Vec::new();
+    for (sec_name, kv) in int_file.sections() {
+        indexed.clear();
+        for (k, v) in kv {
+            if let Some(rest) = k.strip_prefix("subtitles[")
+                && let Some(num_str) = rest.strip_suffix(']')
+                && let Ok(idx) = num_str.parse::<usize>()
+                && idx < MAX_SUBTITLE_LINES_PER_EVENT
+                && let Some(text) = parse_subtitle_entry(v)
+            {
+                indexed.push((idx, text));
+            }
+        }
+        if indexed.is_empty() {
+            continue;
+        }
+        let joined = if indexed.len() == 1 {
+            indexed.pop().map(|(_, t)| t).unwrap_or_default()
+        } else {
+            indexed.sort_by_key(|(idx, _)| *idx);
+            let total_len: usize = indexed
+                .iter()
+                .map(|(_, t)| t.len())
+                .sum::<usize>()
+                .saturating_add(indexed.len().saturating_sub(1));
+            let mut buf = String::with_capacity(total_len);
+            for (i, (_, text)) in indexed.drain(..).enumerate() {
+                if i > 0 {
+                    buf.push(' ');
+                }
+                buf.push_str(&text);
+            }
+            buf
+        };
+        if !joined.is_empty() {
+            let key = normalize_vo_subtitle_key(sec_name);
+            entries.insert(key, joined);
+        }
     }
-    let bytes = fs::read(path).ok()?;
-    Some(IntFile::parse_bytes(&bytes))
 }
 
 /// Runtime catalog of verbatim VO subtitles read from `WillowGame/Localization/INT/Ake_VO_*.int`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SubtitleCatalog {
     /// Lowercase normalized event key (e.g. `vo_ep2_pt1_01a_live_claptrap`) -> verbatim subtitle.
-    entries: DetMap<String, String>,
+    entries: Arc<DetMap<String, String>>,
 }
 
 impl SubtitleCatalog {
     /// Loads every `Ake_VO_*.int` file under the installed game's `Localization/INT` folder.
+    ///
+    /// Uses the process-wide bounded `.int`/catalog cache and fans out multi-file scans across
+    /// `std::thread::scope` workers, folding per-chunk results in exact deterministic `BTreeMap` order.
     pub fn load_from_game(root_or_cooked: &Path) -> Self {
         let Some(int_dir) = find_localization_int_dir(root_or_cooked) else {
             return Self::default();
@@ -373,50 +890,147 @@ impl SubtitleCatalog {
             })
             .collect();
         paths.sort();
+        Self::load_from_int_paths(&paths)
+    }
 
-        let mut catalog = Self::default();
-        for path in paths {
-            if let Some(int_file) = read_int_file_bounded(&path) {
-                catalog.ingest_int_file(&int_file);
+    fn load_from_int_paths(paths: &[PathBuf]) -> Self {
+        if paths.is_empty() {
+            return Self::default();
+        }
+        let worker_count = std::thread::available_parallelism()
+            .map(usize::from)
+            .unwrap_or(1)
+            .clamp(1, 8)
+            .min(paths.len());
+        let use_parallel = paths.len() >= PARALLEL_INT_SCAN_THRESHOLD && worker_count > 1;
+
+        let probed: Vec<Option<(LocFileKey, Option<Vec<u8>>)>> = if use_parallel {
+            let chunk_size = paths.len().div_ceil(worker_count);
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(worker_count);
+                for chunk in paths.chunks(chunk_size) {
+                    handles.push(scope.spawn(move || {
+                        chunk.iter().map(|p| probe_loc_file_key(p)).collect::<Vec<_>>()
+                    }));
+                }
+                handles.into_iter().flat_map(|h| h.join().unwrap()).collect()
+            })
+        } else {
+            paths.iter().map(|p| probe_loc_file_key(p)).collect()
+        };
+
+        let catalog_key: Option<SubtitleCatalogCacheKey> = probed
+            .iter()
+            .map(|item| item.as_ref().map(|(k, _)| k.clone()))
+            .collect::<Option<Vec<_>>>()
+            .map(|files| SubtitleCatalogCacheKey { files });
+
+        if let Some(ref ckey) = catalog_key {
+            let mut cache = global_loc_cache().lock().unwrap_or_else(|e| e.into_inner());
+            let seq = cache.bump();
+            if let Some((last_used, cached)) = cache.subtitle_catalogs.get_mut(ckey) {
+                *last_used = seq;
+                let entries = Arc::clone(cached);
+                return Self { entries };
             }
         }
-        catalog
+
+        let entries = if use_parallel {
+            let chunk_size = paths.len().div_ceil(worker_count);
+            let mut paired: Vec<(&Path, Option<(LocFileKey, Option<Vec<u8>>)>)> = paths
+                .iter()
+                .map(PathBuf::as_path)
+                .zip(probed)
+                .collect();
+            let mut chunks: Vec<Vec<(&Path, Option<(LocFileKey, Option<Vec<u8>>)>)>> =
+                Vec::with_capacity(worker_count);
+            while !paired.is_empty() {
+                let take = chunk_size.min(paired.len());
+                let rest = paired.split_off(take);
+                chunks.push(paired);
+                paired = rest;
+            }
+            let partials: Vec<DetMap<String, String>> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(chunks.len());
+                for chunk in chunks {
+                    handles.push(scope.spawn(move || {
+                        let mut local = DetMap::new();
+                        for (path, item) in chunk {
+                            if let Ok(int_file) = IntFile::load_preprobed(path, item) {
+                                ingest_int_file_into(&mut local, &int_file);
+                            }
+                        }
+                        local
+                    }));
+                }
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            let mut iter = partials.into_iter();
+            let mut merged = iter.next().unwrap_or_default();
+            for partial in iter {
+                merged.extend(partial);
+            }
+            merged
+        } else {
+            let mut merged = DetMap::new();
+            for (path, item) in paths.iter().zip(probed) {
+                if let Ok(int_file) = IntFile::load_preprobed(path, item) {
+                    ingest_int_file_into(&mut merged, &int_file);
+                }
+            }
+            merged
+        };
+
+        let entries = Arc::new(entries);
+        if let Some(ckey) = catalog_key {
+            let mut dropped_catalogs = Vec::new();
+            {
+                let mut cache = global_loc_cache().lock().unwrap_or_else(|e| e.into_inner());
+                let seq = cache.bump();
+                cache.subtitle_catalogs.insert(ckey, (seq, Arc::clone(&entries)));
+                LocalizationCache::evict_lru(
+                    &mut cache.subtitle_catalogs,
+                    MAX_CACHED_SUBTITLE_CATALOGS,
+                    &mut dropped_catalogs,
+                );
+            }
+            drop(dropped_catalogs);
+        }
+        Self { entries }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shares_cached_entries(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.entries, &other.entries)
+    }
+
+    #[cfg(test)]
+    fn load_from_int_paths_sequential_uncached(paths: &[PathBuf]) -> Self {
+        let mut entries = DetMap::new();
+        for path in paths {
+            let Ok(meta) = fs::metadata(path) else { continue };
+            if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_INT_FILE_BYTES {
+                continue;
+            }
+            let Ok(raw) = fs::read(path) else { continue };
+            if validate_int_bytes(path, &raw).is_err() {
+                continue;
+            }
+            let int_file = IntFile::parse_bytes(&raw);
+            ingest_int_file_into(&mut entries, &int_file);
+        }
+        Self { entries: Arc::new(entries) }
     }
 
     /// Ingests all `Subtitles[N]` sections from a parsed [`IntFile`].
     pub fn ingest_int_file(&mut self, int_file: &IntFile) {
-        for (sec_name, kv) in int_file.sections() {
-            let mut indexed: Vec<(usize, String)> = Vec::new();
-            for (k, v) in kv {
-                if let Some(rest) = k.strip_prefix("subtitles[")
-                    && let Some(num_str) = rest.strip_suffix(']')
-                    && let Ok(idx) = num_str.parse::<usize>()
-                    && idx < MAX_SUBTITLE_LINES_PER_EVENT
-                    && let Some(text) = parse_subtitle_entry(v)
-                {
-                    indexed.push((idx, text));
-                }
-            }
-            if indexed.is_empty() {
-                continue;
-            }
-            indexed.sort_by_key(|(idx, _)| *idx);
-            let joined = indexed
-                .into_iter()
-                .map(|(_, t)| t)
-                .collect::<Vec<_>>()
-                .join(" ");
-            if !joined.is_empty() {
-                let key = normalize_vo_subtitle_key(sec_name);
-                self.entries.insert(key, joined);
-            }
-        }
+        ingest_int_file_into(Arc::make_mut(&mut self.entries), int_file);
     }
 
     /// Inserts a single subtitle entry (useful for unit tests).
     pub fn insert(&mut self, event_name: &str, text: impl Into<String>) {
         let key = normalize_vo_subtitle_key(event_name);
-        self.entries.insert(key, text.into());
+        Arc::make_mut(&mut self.entries).insert(key, text.into());
     }
 
     /// Looks up the verbatim subtitle for a Wwise event name (`Ak_Play_...`, `Play_...`, or bare),
@@ -472,14 +1086,8 @@ pub struct MissionTextCatalog {
     missions: DetMap<String, MissionTextEntry>,
 }
 
-fn open_package_file(path: &Path) -> Option<Package> {
-    let raw = fs::read(path).ok()?;
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("Package")
-        .to_string();
-    Package::from_bytes(path.to_path_buf(), stem, &raw).ok()
+fn open_package_file(path: &Path) -> Option<Arc<Package>> {
+    Package::load(path).ok()
 }
 
 impl MissionTextCatalog {
@@ -554,7 +1162,7 @@ impl MissionTextCatalog {
 
     /// Returns the cooked mission entry for `mission_key` (ASCII case-insensitive leaf name).
     pub fn get(&self, mission_key: &str) -> Option<&MissionTextEntry> {
-        self.missions.get(&mission_key.to_ascii_lowercase())
+        get_ascii_ci(&self.missions, mission_key)
     }
 
     /// Returns the cooked mission title (e.g. for `"M_Ep1_Champion"`).
@@ -566,7 +1174,7 @@ impl MissionTextCatalog {
     /// Returns the cooked `ProgressMessage` for `(mission_key, objective_key)`.
     pub fn objective_text(&self, mission_key: &str, objective_key: &str) -> Option<&str> {
         let entry = self.get(mission_key)?;
-        let msg = entry.objectives.get(&objective_key.to_ascii_lowercase())?.as_str();
+        let msg = get_ascii_ci(&entry.objectives, objective_key)?.as_str();
         (!msg.is_empty()).then_some(msg)
     }
 
@@ -889,23 +1497,17 @@ impl MapTextCatalog {
 
     /// Returns the cooked `InteractionIconDefinition.Text` for `icon_leaf` (e.g. `"Icon_Ep2_OpenLocker"`).
     pub fn interaction_prompt(&self, icon_leaf: &str) -> Option<&str> {
-        self.interaction_prompts
-            .get(&icon_leaf.to_ascii_lowercase())
-            .map(String::as_str)
+        get_ascii_ci(&self.interaction_prompts, icon_leaf).map(String::as_str)
     }
 
     /// Returns the cooked `MissionItemDefinition.ItemName` for `item_leaf` (e.g. `"ID_ClaptrapsEye"`).
     pub fn mission_item_name(&self, item_leaf: &str) -> Option<&str> {
-        self.mission_items
-            .get(&item_leaf.to_ascii_lowercase())
-            .map(String::as_str)
+        get_ascii_ci(&self.mission_items, item_leaf).map(String::as_str)
     }
 
     /// Returns a station display name by station leaf (ASCII case-insensitive).
     pub fn station_name(&self, station_leaf: &str) -> Option<&str> {
-        self.station_names
-            .get(&station_leaf.to_ascii_lowercase())
-            .map(String::as_str)
+        get_ascii_ci(&self.station_names, station_leaf).map(String::as_str)
     }
 
     /// Resolves a runtime boss display name from ingested `AIPawnBalanceDefinition` exports.
@@ -991,9 +1593,7 @@ impl MapTextCatalog {
 
     /// Returns a discovered `Prop_TitleCard_02.Textures.*` export path by lowercase texture leaf.
     pub fn titlecard_texture(&self, texture_leaf: &str) -> Option<&str> {
-        self.titlecard_textures
-            .get(&texture_leaf.trim().to_ascii_lowercase())
-            .map(String::as_str)
+        get_ascii_ci(&self.titlecard_textures, texture_leaf.trim()).map(String::as_str)
     }
 }
 
@@ -1015,10 +1615,10 @@ impl GameTextCatalog {
             .flatten()
             .and_then(|p| open_package_file(&p));
         let missions = startup_pkg
-            .as_ref()
+            .as_deref()
             .map(MissionTextCatalog::extract_from_package)
             .unwrap_or_else(|| MissionTextCatalog::load_from_cooked(cooked_dir));
-        let mut opened: Vec<Package> = Vec::with_capacity(map_pkg_paths.len() + 1);
+        let mut opened: Vec<Arc<Package>> = Vec::with_capacity(map_pkg_paths.len() + 1);
         // Ingest `Startup.upk` first so shared `GD_InteractionIcons.Default.*` prompts
         // (`Icon_DefaultUse`, `Icon_DefaultPickUp`, `Icon_DefaultTalk`) resolve verbatim before
         // map-local packages optionally override them.
@@ -1030,7 +1630,7 @@ impl GameTextCatalog {
                 opened.push(pkg);
             }
         }
-        let refs: Vec<&Package> = opened.iter().collect();
+        let refs: Vec<&Package> = opened.iter().map(Arc::as_ref).collect();
         let map_text = MapTextCatalog::load_from_packages(&refs, Some(cooked_dir));
         Self {
             subtitles,
@@ -1219,6 +1819,287 @@ Subtitles[1]=(Text=\"Follow [npc]Bot[-npc] now.\",Time=2.5)
 
         // Plain `[E]` prompt brackets must never be stripped.
         assert_eq!(strip_bl2_text_markup("[E] SEARCH [item]LOCKER[-item]"), "[E] SEARCH LOCKER");
+    }
+
+    struct LocTempDir(PathBuf);
+
+    impl LocTempDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("ow-assets-loc-{tag}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for LocTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn encode_utf16le_bom(text: &str) -> Vec<u8> {
+        let mut out = Vec::with_capacity(2 + text.len() * 2);
+        out.extend_from_slice(&[0xFF, 0xFE]);
+        for unit in text.encode_utf16() {
+            out.extend_from_slice(&unit.to_le_bytes());
+        }
+        out
+    }
+
+    fn encode_utf16be_bom(text: &str) -> Vec<u8> {
+        let mut out = Vec::with_capacity(2 + text.len() * 2);
+        out.extend_from_slice(&[0xFE, 0xFF]);
+        for unit in text.encode_utf16() {
+            out.extend_from_slice(&unit.to_be_bytes());
+        }
+        out
+    }
+
+    fn loc_cache_test_guard() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn int_file_and_subtitle_catalog_cache_hits_reuse_parsed_data_and_clear_invalidates() {
+        let _guard = loc_cache_test_guard();
+        clear_localization_cache();
+
+        let dir = LocTempDir::new("cache-hits");
+        let int_dir = dir.0.join("WillowGame").join("Localization").join("INT");
+        fs::create_dir_all(&int_dir).unwrap();
+
+        let vo_path = int_dir.join("Ake_VO_SynthCache.int");
+        let body = "[vo_synth_cache_01]\nSubtitles[0]=(Text=\"Cached line ready.\",Time=0)\n";
+        fs::write(&vo_path, encode_utf16le_bom(body)).unwrap();
+
+        // 1. IntFile::load_cached reuses the exact Arc<IntFile> on cache hits.
+        let f1 = IntFile::load_cached(&vo_path).unwrap();
+        let f2 = IntFile::load_cached(&vo_path).unwrap();
+        assert!(Arc::ptr_eq(&f1, &f2));
+        let s1 = int_path_cache_stats(&vo_path);
+        assert_eq!(s1.int_misses, 1);
+        assert_eq!(s1.int_hits, 1);
+
+        // 2. SubtitleCatalog::load_from_game reuses cached IntFile on first catalog build, then hits catalog cache.
+        let cat1 = SubtitleCatalog::load_from_game(&dir.0);
+        assert_eq!(cat1.lookup("Ak_Play_VO_Synth_Cache_01"), Some("Cached line ready."));
+        let s2 = int_path_cache_stats(&vo_path);
+        assert_eq!(s2.int_misses, 1, "first catalog load must hit cached IntFile");
+        assert_eq!(s2.int_hits, 2);
+
+        let cat2 = SubtitleCatalog::load_from_game(&dir.0);
+        assert!(cat1.shares_cached_entries(&cat2));
+        let s3 = int_path_cache_stats(&vo_path);
+        assert_eq!(s3.int_misses, 1);
+        assert_eq!(s3.int_hits, 2, "second catalog load must hit catalog cache directly");
+
+        // 3. clear_localization_cache() forces fresh parsing on subsequent loads.
+        clear_localization_cache();
+        let f3 = IntFile::load_cached(&vo_path).unwrap();
+        assert!(!Arc::ptr_eq(&f1, &f3));
+        let cat3 = SubtitleCatalog::load_from_game(&dir.0);
+        assert!(!cat1.shares_cached_entries(&cat3));
+        assert_eq!(cat3.lookup("Play_VO_Synth_Cache_01"), Some("Cached line ready."));
+        let s4 = int_path_cache_stats(&vo_path);
+        assert_eq!(s4.int_misses, 2);
+    }
+
+    #[test]
+    fn same_size_int_rewrite_within_same_mtime_tick_invalidates_cache() {
+        let _guard = loc_cache_test_guard();
+
+        let dir = LocTempDir::new("same-size-rewrite");
+        let int_dir = dir.0.join("WillowGame").join("Localization").join("INT");
+        fs::create_dir_all(&int_dir).unwrap();
+
+        let vo_path = int_dir.join("Ake_VO_Rewrite.int");
+        let bytes_a = encode_utf16le_bom(
+            "[vo_synth_rewrite_01]\nSubtitles[0]=(Text=\"Alpha line one!\",Time=0)\n",
+        );
+        let bytes_b = encode_utf16le_bom(
+            "[vo_synth_rewrite_01]\nSubtitles[0]=(Text=\"Bravo line two!\",Time=0)\n",
+        );
+        assert_eq!(bytes_a.len(), bytes_b.len(), "test requires identical byte length");
+        assert!((bytes_a.len() as u64) <= SMALL_INT_FINGERPRINT_LIMIT);
+
+        fs::write(&vo_path, &bytes_a).unwrap();
+        let f1 = IntFile::load_cached(&vo_path).unwrap();
+        let cat1 = SubtitleCatalog::load_from_game(&dir.0);
+        assert_eq!(cat1.lookup("Play_VO_Synth_Rewrite_01"), Some("Alpha line one!"));
+
+        // Immediately rewrite in-place with identical byte count (no sleep; exercises small-file FNV-1a hash).
+        fs::write(&vo_path, &bytes_b).unwrap();
+        let f2 = IntFile::load_cached(&vo_path).unwrap();
+        assert!(!Arc::ptr_eq(&f1, &f2), "same-size rewrite must invalidate IntFile cache");
+        let cat2 = SubtitleCatalog::load_from_game(&dir.0);
+        assert!(!cat1.shares_cached_entries(&cat2), "same-size rewrite must invalidate SubtitleCatalog cache");
+        assert_eq!(cat2.lookup("Play_VO_Synth_Rewrite_01"), Some("Bravo line two!"));
+    }
+
+    #[test]
+    fn corrupt_empty_oversized_and_truncated_utf16_int_files_return_exact_errors() {
+        let _guard = loc_cache_test_guard();
+
+        let dir = LocTempDir::new("corrupt-errors");
+
+        // 1. Missing file -> Io.
+        let missing = dir.0.join("Missing.int");
+        assert!(matches!(IntFile::load_cached(&missing), Err(IntFileError::Io { .. })));
+
+        // 2. Directory path -> NotAFile.
+        assert!(matches!(IntFile::load_cached(&dir.0), Err(IntFileError::NotAFile(_))));
+
+        // 3. Empty 0-byte file -> Empty.
+        let empty = dir.0.join("Empty.int");
+        fs::write(&empty, b"").unwrap();
+        assert!(matches!(IntFile::load_cached(&empty), Err(IntFileError::Empty(_))));
+
+        // 4. Oversized file (> MAX_INT_FILE_BYTES) -> TooLarge.
+        let huge = dir.0.join("Oversized.int");
+        fs::write(&huge, vec![b' '; (MAX_INT_FILE_BYTES as usize) + 1]).unwrap();
+        assert!(matches!(
+            IntFile::load_cached(&huge),
+            Err(IntFileError::TooLarge { size, limit, .. }) if size == MAX_INT_FILE_BYTES + 1 && limit == MAX_INT_FILE_BYTES
+        ));
+
+        // 5. Truncated UTF-16LE (BOM + odd byte count) -> TruncatedUtf16.
+        let trunc_le = dir.0.join("TruncLe.int");
+        let mut le_bytes = encode_utf16le_bom("[vo_trunc]\nSubtitles[0]=(Text=\"Hi\",Time=0)\n");
+        le_bytes.pop();
+        assert!(!le_bytes.len().is_multiple_of(2));
+        fs::write(&trunc_le, &le_bytes).unwrap();
+        assert!(matches!(
+            IntFile::load_cached(&trunc_le),
+            Err(IntFileError::TruncatedUtf16 { byte_len, .. }) if byte_len == le_bytes.len()
+        ));
+
+        // 6. Truncated UTF-16BE (BOM + odd byte count) -> TruncatedUtf16.
+        let trunc_be = dir.0.join("TruncBe.int");
+        let mut be_bytes = encode_utf16be_bom("[vo_trunc]\n");
+        be_bytes.pop();
+        fs::write(&trunc_be, &be_bytes).unwrap();
+        assert!(matches!(
+            IntFile::load_cached(&trunc_be),
+            Err(IntFileError::TruncatedUtf16 { byte_len, .. }) if byte_len == be_bytes.len()
+        ));
+
+        // 7. Cached valid UTF-8 .int overwritten with SAME-SIZE truncated UTF-16LE must NOT serve stale cache.
+        let flip = dir.0.join("FlipCorrupt.int");
+        let valid_utf8 = b"[vo_flip]\nSubtitles[0]=(Text=\"Valid!!\",Time=0)\n"; // 47 bytes (odd)
+        assert!(!valid_utf8.len().is_multiple_of(2));
+        fs::write(&flip, valid_utf8).unwrap();
+        let loaded = IntFile::load_cached(&flip).unwrap();
+        assert!(loaded.get("vo_flip", "subtitles[0]").is_some());
+
+        let mut same_len_trunc = vec![0xFFu8, 0xFEu8];
+        same_len_trunc.resize(valid_utf8.len(), b'A');
+        assert_eq!(same_len_trunc.len(), valid_utf8.len());
+        fs::write(&flip, &same_len_trunc).unwrap();
+        assert!(matches!(
+            IntFile::load_cached(&flip),
+            Err(IntFileError::TruncatedUtf16 { byte_len, .. }) if byte_len == valid_utf8.len()
+        ));
+
+        // 8. Duplicate section headers merge cleanly with last-key-wins semantics and ignore empty sections.
+        let dup_ini = "[sec_empty]\n[sec_dup]\nKeyA=first\nKeyB=keep\n[sec_dup]\nKeyA=second\nKeyC=added\n";
+        let dup = IntFile::parse_str(dup_ini);
+        assert_eq!(dup.get("sec_empty", "KeyA"), None);
+        assert_eq!(dup.get("sec_dup", "keya"), Some("second"));
+        assert_eq!(dup.get("SEC_DUP", "KEYB"), Some("keep"));
+        assert_eq!(dup.get("sec_dup", "keyc"), Some("added"));
+    }
+
+    #[test]
+    fn parallel_multi_file_int_catalog_scan_matches_sequential_identically() {
+        let _guard = loc_cache_test_guard();
+
+        let dir = LocTempDir::new("parallel-scan");
+        let int_dir = dir.0.join("WillowGame").join("Localization").join("INT");
+        fs::create_dir_all(&int_dir).unwrap();
+
+        let mut paths = Vec::new();
+        for idx in 0..12usize {
+            let path = int_dir.join(format!("Ake_VO_Synth_{idx:02}.int"));
+            let content = format!(
+                "[vo_synth_item_{idx:02}_live_bot]\n\
+                 Subtitles[1]=(Text=\"Part two for [npc]Bot{idx:02}[-npc].\",Time=1.5)\n\
+                 Subtitles[0]=(Text=\"Part one at [place]Zone{idx:02}[-place].\",Time=0)\n\
+                 [vo_synth_shared_override]\n\
+                 Subtitles[0]=(Text=\"Winner from file {idx:02}\",Time=0)\n"
+            );
+            let bytes = match idx % 4 {
+                0 => encode_utf16le_bom(&content),
+                1 => encode_utf16be_bom(&content),
+                2 => {
+                    let mut b = vec![0xEF, 0xBB, 0xBF];
+                    b.extend_from_slice(content.as_bytes());
+                    b
+                }
+                _ => content.into_bytes(),
+            };
+            fs::write(&path, bytes).unwrap();
+            paths.push(path);
+        }
+
+        // Also place an empty file and a truncated UTF-16 file in the same directory; both must be skipped cleanly.
+        let empty_path = int_dir.join("Ake_VO_Synth_98_Empty.int");
+        fs::write(&empty_path, b"").unwrap();
+        paths.push(empty_path);
+
+        let trunc_path = int_dir.join("Ake_VO_Synth_99_Trunc.int");
+        let mut trunc_bytes = encode_utf16le_bom("[vo_bad]\nSubtitles[0]=(Text=\"Broken\",Time=0)\n");
+        trunc_bytes.pop();
+        fs::write(&trunc_path, trunc_bytes).unwrap();
+        paths.push(trunc_path);
+
+        paths.sort();
+
+        let sequential = SubtitleCatalog::load_from_int_paths_sequential_uncached(&paths);
+        let parallel = SubtitleCatalog::load_from_game(&dir.0);
+
+        assert_eq!(parallel, sequential, "parallel catalog scan must match sequential identically");
+        assert_eq!(parallel.len(), 13); // 12 unique + 1 shared override
+        assert_eq!(
+            parallel.lookup("Ak_Play_VO_Synth_Shared_Override"),
+            Some("Winner from file 11"),
+            "later-sorted file must deterministically override earlier file"
+        );
+        assert_eq!(
+            parallel.lookup("Ak_Play_VO_Synth_Item_05_EchoX_Bot"),
+            Some("Part one at Zone05. Part two for Bot05.")
+        );
+        assert_eq!(parallel.lookup("vo_bad"), None);
+    }
+
+    #[test]
+    fn decode_int_text_utf16_matches_from_utf16_lossy_including_surrogates() {
+        // ASCII, BMP non-ASCII, valid surrogate pair (U+1F600), lone high surrogate,
+        // lone high surrogate followed by valid surrogate pair, lone low surrogate.
+        let units: &[u16] = &[
+            b'A' as u16,
+            0x00E9, // é
+            0xD83D,
+            0xDE00, // 😀
+            0xD83D, // lone high before ASCII
+            b'Z' as u16,
+            0xD83D, // lone high before valid pair
+            0xD83D,
+            0xDE00,
+            0xDE00, // lone low
+            0xD83D, // trailing lone high
+        ];
+        let expected = String::from_utf16_lossy(units);
+
+        let mut le = vec![0xFFu8, 0xFEu8];
+        let mut be = vec![0xFEu8, 0xFFu8];
+        for &u in units {
+            le.extend_from_slice(&u.to_le_bytes());
+            be.extend_from_slice(&u.to_be_bytes());
+        }
+        assert_eq!(decode_int_text(&le), expected);
+        assert_eq!(decode_int_text(&be), expected);
     }
 
     #[test]

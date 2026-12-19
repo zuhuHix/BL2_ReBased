@@ -73,14 +73,18 @@ use crate::mesh::{MeshAsset, read_mesh};
 use crate::texture::{AssetError, TextureAsset, read_texture};
 use ow_core::num::{atan2_f64, cos_f64, sin_f64, sqrt_f64};
 use ow_core::units::Rotator;
-use ow_core::{DetMap, DetSet, NotYet, OrderedMap, PackageName};
+use ow_core::{
+    DetMap, DetSet, FixedHashMap, NotYet, OrderedMap, PackageName, ParityMode,
+};
 use ow_defs::DefStore;
+use ow_defs::identity::IdentityPolicy;
+use ow_defs::overlay::OverlayId;
 use ow_defs::store::DefError;
 use ow_object::decode::ReflectionTyper;
 use ow_object::heap::{HeapError, ObjectSpace, Origin};
 use ow_object::ids::{ClassId, ObjRef, PropAddr};
 use ow_object::prefix::PropertyPrefix;
-use ow_object::reflect::ReflectError;
+use ow_object::reflect::{ClassKey, ReflectError};
 use ow_object::value::Value;
 use ow_package::PackageId;
 use ow_package::package::{Package, PackageError};
@@ -130,8 +134,453 @@ const COLLECTION_ENTRY: usize = 84;
 const AFFINE_TOLERANCE: f32 = 1e-5;
 /// How many parents a material chain may have before it is a [`Gap`] (a cycle or a corrupt chain).
 const MAX_MATERIAL_CHAIN: usize = 32;
-/// Maximum worker threads for bounded parallel scene loading and decoding (`1..=4`; host heuristic, UNVERIFIED).
-const MAX_SCENE_WORKERS: usize = 4;
+/// Maximum worker threads for bounded parallel scene loading and decoding (`1..=8`; host heuristic, UNVERIFIED).
+const MAX_SCENE_WORKERS: usize = 8;
+
+/// Per-package cache mapping an object's `class` reference (`0` -> `"Class"`, `< 0` -> import index, `> 0` -> export
+/// index) to its resolved class path string. Eliminates repeated `Package::path_of(entry.class)` allocations across
+/// tight export loops while preserving exact `PackageError` propagation on broken references.
+struct ClassPathCache {
+    imports: Vec<Option<Result<String, PackageError>>>,
+    exports: DetMap<i32, Result<String, PackageError>>,
+}
+
+impl ClassPathCache {
+    fn new(pkg: &Package) -> Self {
+        Self {
+            imports: vec![None; pkg.imports.len()],
+            exports: DetMap::new(),
+        }
+    }
+
+    fn resolve(&mut self, pkg: &Package, class_ref: i32) -> Result<&str, PackageError> {
+        if class_ref == 0 {
+            return Ok("Class");
+        }
+        if class_ref < 0 {
+            if let Ok(slot_idx) = usize::try_from(-(i64::from(class_ref) + 1))
+                && slot_idx < self.imports.len()
+            {
+                if self.imports[slot_idx].is_none() {
+                    self.imports[slot_idx] = Some(pkg.path_of(class_ref));
+                }
+                return match self.imports[slot_idx].as_ref().expect("just populated") {
+                    Ok(s) => Ok(s.as_str()),
+                    Err(e) => Err(e.clone()),
+                };
+            }
+            pkg.path_of(class_ref)?;
+            unreachable!("out-of-range negative class reference must fail in path_of");
+        }
+        let entry = self
+            .exports
+            .entry(class_ref)
+            .or_insert_with(|| pkg.path_of(class_ref));
+        match entry {
+            Ok(s) => Ok(s.as_str()),
+            Err(e) => Err(e.clone()),
+        }
+    }
+
+    fn class_of(&mut self, pkg: &Package, export: i32) -> Result<&str, PackageError> {
+        let class_ref = pkg.object(export)?.class;
+        self.resolve(pkg, class_ref)
+    }
+
+    /// Looks up a previously resolved class path for `class_ref` without mutating the cache.
+    fn get_cached(&self, class_ref: i32) -> Option<Result<&str, PackageError>> {
+        if class_ref == 0 {
+            return Some(Ok("Class"));
+        }
+        if class_ref < 0 {
+            let slot_idx = usize::try_from(-(i64::from(class_ref) + 1)).ok()?;
+            self.imports.get(slot_idx)?.as_ref().map(|res| match res {
+                Ok(s) => Ok(s.as_str()),
+                Err(e) => Err(e.clone()),
+            })
+        } else {
+            self.exports.get(&class_ref).map(|res| match res {
+                Ok(s) => Ok(s.as_str()),
+                Err(e) => Err(e.clone()),
+            })
+        }
+    }
+}
+
+/// Returns `true` when export `index` is rooted at an import or a `Core.Package` export (so `full_path` omits the
+/// `<pkg.name>.` prefix). Assumes `pkg.path_of(index)` already succeeded.
+fn outermost_is_package_or_import(package: &Package, index: i32) -> Result<bool, PackageError> {
+    if index <= 0 {
+        return Ok(true);
+    }
+    let mut cursor = index;
+    loop {
+        let outer = package.object(cursor)?.outer;
+        if outer == 0 {
+            break;
+        }
+        if outer < 0 {
+            return Ok(true);
+        }
+        cursor = outer;
+    }
+    let outermost = package.object(cursor)?;
+    Ok(outermost.class != 0 && package.object(outermost.class)?.name == "Package")
+}
+
+/// Builds the same object path as [`full_path`] when `rel` (`package.path_of(index)`) is already known.
+fn full_path_from_rel(package: &Package, index: i32, rel: &str) -> Result<String, PackageError> {
+    if index <= 0 || outermost_is_package_or_import(package, index)? {
+        Ok(rel.to_string())
+    } else {
+        Ok(format!("{}.{rel}", package.name))
+    }
+}
+
+/// Returns `true` when negative import `reference` has no local positive export in its outer chain (so both
+/// `in_levels` and `PackageStore::resolve` depend solely on its folded path and class name, independent of which
+/// package imported it).
+fn is_pure_external_import(package: &Package, reference: i32) -> bool {
+    if reference >= 0 {
+        return false;
+    }
+    let mut cur = reference;
+    for _ in 0..ow_package::package::MAX_OUTER_DEPTH {
+        let Ok(obj) = package.object(cur) else {
+            return false;
+        };
+        if obj.outer == 0 {
+            return true;
+        }
+        if obj.outer > 0 {
+            return false;
+        }
+        cur = obj.outer;
+    }
+    false
+}
+
+/// Pre-parsed tagged properties of an `Engine.StaticMeshComponent` export read purely from `&Package` on worker
+/// threads during [`Loader::predecode_level_meshes`]. Any unexpected tag shape or parse error sets `needs_fallback`
+/// so [`Loader::placement`] delegates that export to `DefStore::load_export`.
+#[derive(Debug, Clone)]
+struct PreParsedComponent {
+    static_mesh: Option<i32>,
+    sets_scale: bool,
+    translation: Option<[f32; 3]>,
+    rotation: Option<Rotator>,
+    scale: Option<f32>,
+    scale3d: Option<[f32; 3]>,
+    hidden_game: Option<bool>,
+    materials: Option<Vec<i32>>,
+    dup_flags: [Option<bool>; 7],
+    needs_fallback: bool,
+}
+
+impl PreParsedComponent {
+    fn fallback() -> Self {
+        Self {
+            static_mesh: None,
+            sets_scale: false,
+            translation: None,
+            rotation: None,
+            scale: None,
+            scale3d: None,
+            hidden_game: None,
+            materials: None,
+            dup_flags: [None; 7],
+            needs_fallback: true,
+        }
+    }
+}
+
+/// Pre-parsed tagged properties of a placed actor export read purely from `&Package` on worker threads.
+#[derive(Debug, Clone, Copy)]
+struct PreParsedActor {
+    location: Option<[f32; 3]>,
+    rotation: Option<Rotator>,
+    draw_scale: Option<f32>,
+    draw_scale3d: Option<[f32; 3]>,
+    b_hidden: Option<bool>,
+    needs_fallback: bool,
+}
+
+impl PreParsedActor {
+    fn fallback() -> Self {
+        Self {
+            location: None,
+            rotation: None,
+            draw_scale: None,
+            draw_scale3d: None,
+            b_hidden: None,
+            needs_fallback: true,
+        }
+    }
+}
+
+fn parse_fixed_vec3(v: &PropValue) -> Option<[f32; 3]> {
+    let PropValue::Struct { ty, fields, .. } = v else {
+        return None;
+    };
+    if !ty.eq_ignore_ascii_case("Vector") {
+        return None;
+    }
+    let x = io_prop_float(fields, "X")?;
+    let y = io_prop_float(fields, "Y")?;
+    let z = io_prop_float(fields, "Z")?;
+    Some([x, y, z])
+}
+
+fn parse_fixed_rotator(v: &PropValue) -> Option<Rotator> {
+    let PropValue::Struct { ty, fields, .. } = v else {
+        return None;
+    };
+    if !ty.eq_ignore_ascii_case("Rotator") {
+        return None;
+    }
+    let pitch = io_prop_int(fields, "Pitch")?;
+    let yaw = io_prop_int(fields, "Yaw")?;
+    let roll = io_prop_int(fields, "Roll")?;
+    Some(Rotator::new(pitch, yaw, roll))
+}
+
+fn parse_component_tags_fast(pkg: &Package, export: i32) -> PreParsedComponent {
+    let Ok(tagged) = props::read_tagged(
+        pkg,
+        export,
+        PropertyPrefix::Component.bytes(),
+        &MaterialsOnlyTyper,
+    ) else {
+        return PreParsedComponent::fallback();
+    };
+    let mut out = PreParsedComponent {
+        static_mesh: None,
+        sets_scale: false,
+        translation: None,
+        rotation: None,
+        scale: None,
+        scale3d: None,
+        hidden_game: None,
+        materials: None,
+        dup_flags: [None; 7],
+        needs_fallback: false,
+    };
+    for entry in &tagged.entries {
+        // Exact matches mirroring `own_tags`.
+        match (entry.name.as_str(), &entry.value) {
+            ("StaticMesh", PropValue::Object(r)) => out.static_mesh = Some(*r),
+            ("StaticMesh", _) => {
+                out.needs_fallback = true;
+                return out;
+            }
+            ("Scale3D" | "Scale", _) => out.sets_scale = true,
+            _ => {}
+        }
+        // Case-insensitive property decode mirroring `ValueCx::apply_tags`.
+        if entry.name.eq_ignore_ascii_case("Translation") {
+            if entry.index != 0 {
+                out.needs_fallback = true;
+                return out;
+            }
+            let Some(v) = parse_fixed_vec3(&entry.value) else {
+                out.needs_fallback = true;
+                return out;
+            };
+            out.translation = Some(v);
+        } else if entry.name.eq_ignore_ascii_case("Rotation") {
+            if entry.index != 0 {
+                out.needs_fallback = true;
+                return out;
+            }
+            let Some(r) = parse_fixed_rotator(&entry.value) else {
+                out.needs_fallback = true;
+                return out;
+            };
+            out.rotation = Some(r);
+        } else if entry.name.eq_ignore_ascii_case("Scale") {
+            if entry.index != 0 {
+                out.needs_fallback = true;
+                return out;
+            }
+            let PropValue::Float(f) = entry.value else {
+                out.needs_fallback = true;
+                return out;
+            };
+            out.scale = Some(f);
+        } else if entry.name.eq_ignore_ascii_case("Scale3D") {
+            if entry.index != 0 {
+                out.needs_fallback = true;
+                return out;
+            }
+            let Some(v) = parse_fixed_vec3(&entry.value) else {
+                out.needs_fallback = true;
+                return out;
+            };
+            out.scale3d = Some(v);
+        } else if entry.name.eq_ignore_ascii_case("Materials") {
+            if entry.index != 0 {
+                out.needs_fallback = true;
+                return out;
+            }
+            let PropValue::Array(items) = &entry.value else {
+                out.needs_fallback = true;
+                return out;
+            };
+            let mut refs = Vec::with_capacity(items.len());
+            for item in items {
+                let PropValue::Object(r) = *item else {
+                    out.needs_fallback = true;
+                    return out;
+                };
+                refs.push(r);
+            }
+            out.materials = Some(refs);
+        } else {
+            for (slot, flag) in DUPLICATE_FLAGS.iter().enumerate() {
+                if entry.name.eq_ignore_ascii_case(flag) {
+                    if entry.index != 0 {
+                        out.needs_fallback = true;
+                        return out;
+                    }
+                    let PropValue::Bool(b) = entry.value else {
+                        out.needs_fallback = true;
+                        return out;
+                    };
+                    out.dup_flags[slot] = Some(b);
+                    if slot == 0 {
+                        out.hidden_game = Some(b);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_actor_tags_fast(pkg: &Package, export: i32) -> PreParsedActor {
+    let Ok(tagged) = props::read_tagged(
+        pkg,
+        export,
+        PropertyPrefix::PlacedActor.bytes(),
+        &NoArrayTypes,
+    ) else {
+        return PreParsedActor::fallback();
+    };
+    let mut out = PreParsedActor {
+        location: None,
+        rotation: None,
+        draw_scale: None,
+        draw_scale3d: None,
+        b_hidden: None,
+        needs_fallback: false,
+    };
+    for entry in &tagged.entries {
+        if entry.name.eq_ignore_ascii_case("Location") {
+            if entry.index != 0 {
+                out.needs_fallback = true;
+                return out;
+            }
+            let Some(v) = parse_fixed_vec3(&entry.value) else {
+                out.needs_fallback = true;
+                return out;
+            };
+            out.location = Some(v);
+        } else if entry.name.eq_ignore_ascii_case("Rotation") {
+            if entry.index != 0 {
+                out.needs_fallback = true;
+                return out;
+            }
+            let Some(r) = parse_fixed_rotator(&entry.value) else {
+                out.needs_fallback = true;
+                return out;
+            };
+            out.rotation = Some(r);
+        } else if entry.name.eq_ignore_ascii_case("DrawScale") {
+            if entry.index != 0 {
+                out.needs_fallback = true;
+                return out;
+            }
+            let PropValue::Float(f) = entry.value else {
+                out.needs_fallback = true;
+                return out;
+            };
+            out.draw_scale = Some(f);
+        } else if entry.name.eq_ignore_ascii_case("DrawScale3D") {
+            if entry.index != 0 {
+                out.needs_fallback = true;
+                return out;
+            }
+            let Some(v) = parse_fixed_vec3(&entry.value) else {
+                out.needs_fallback = true;
+                return out;
+            };
+            out.draw_scale3d = Some(v);
+        } else if entry.name.eq_ignore_ascii_case("bHidden") {
+            if entry.index != 0 {
+                out.needs_fallback = true;
+                return out;
+            }
+            let PropValue::Bool(b) = entry.value else {
+                out.needs_fallback = true;
+                return out;
+            };
+            out.b_hidden = Some(b);
+        }
+    }
+    out
+}
+
+/// Cached CDO / archetype defaults for `Engine.StaticMeshComponent` (evaluated once per unique archetype via
+/// `DefStore`, then reused across all placed components sharing that archetype).
+#[derive(Debug, Clone)]
+struct ComponentDefaults {
+    pose: ComponentPose,
+    hidden_game: bool,
+    materials: Vec<Option<ObjRef>>,
+    dup_flags: [bool; 7],
+}
+
+/// Cached CDO / archetype defaults for placed actor classes (`StaticMeshActor`, `InterpActor`, `WiringActor`,
+/// `WillowInteractiveObject`, `PlayerStart`, `Terrain`).
+#[derive(Debug, Clone, Copy)]
+struct ActorDefaults {
+    pose: ActorPose,
+    hidden: bool,
+}
+
+/// Per-export metadata extracted in parallel for every export under `TheWorld.PersistentLevel.`.
+struct LevelExportRecord {
+    export: i32,
+    class_ref: i32,
+    outer: i32,
+    path: String,
+}
+
+/// Read-only per-level index and pre-parsed tag data built in a single parallel pass over all loaded level packages.
+struct PreScannedLevel {
+    class_cache: ClassPathCache,
+    collection_exports: Vec<i32>,
+    level_exports: Vec<LevelExportRecord>,
+    preparsed_components: FixedHashMap<i32, PreParsedComponent>,
+    preparsed_actors: FixedHashMap<i32, PreParsedActor>,
+    preparsed_previews: FixedHashMap<i32, Result<Option<i32>, String>>,
+    terrain_component_counts: FixedHashMap<i32, u32>,
+    /// First `PackageError` encountered while resolving class or path on an export, if any.
+    first_error: Option<(i32, PackageError)>,
+}
+
+/// Per-class classification inside [`Loader::level`], cached once per `class_ref` per level package.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LevelExportKind {
+    Ignore,
+    StaticMeshComponent,
+    Light,
+    PlayerStart,
+    Terrain,
+    Model,
+    ModelComponent,
+}
 
 /// Bounded worker count for `work_items` independent scene tasks (`1..=MAX_SCENE_WORKERS`; host heuristic,
 /// UNVERIFIED).
@@ -940,18 +1389,12 @@ impl Scene {
         map: &PackageName,
         file: Option<&std::path::Path>,
     ) -> Result<Scene, SceneError> {
-        let mut loader = Loader {
+        let mut loader = Loader::new(
             defs,
             space,
-            classes: DetMap::new(),
-            bases: DetMap::new(),
-            scene: Scene::empty(map.as_str(), assets.clone()),
-            signatures: DetSet::new(),
-            resolved: DetMap::new(),
-            level_paths: DetMap::new(),
-            cooked_materials_done: DetSet::new(),
-            predecoded_meshes: DetMap::new(),
-        };
+            Scene::empty(map.as_str(), assets.clone()),
+            DetMap::new(),
+        );
         loader.levels(map, file)?;
         loader.predecode_level_meshes();
         for level in 0..loader.scene.levels.len() {
@@ -1029,47 +1472,49 @@ impl Scene {
         defs: &DefStore,
         excluded_levels: &[String],
     ) -> Vec<NamedActorPlacement> {
-        let mut out = Vec::new();
         let packages = defs.packages();
-        for (level_idx, level) in self.levels.iter().enumerate() {
-            if excluded_levels
-                .iter()
-                .any(|ex| ex.eq_ignore_ascii_case(&level.name))
-            {
-                continue;
-            }
-            let level_u32 = u32::try_from(level_idx).unwrap_or(u32::MAX);
-            let pkg = packages.get(level.package);
+        let active_levels: Vec<(u32, String, Arc<Package>)> = self
+            .levels
+            .iter()
+            .enumerate()
+            .filter(|(_, level)| {
+                !excluded_levels
+                    .iter()
+                    .any(|ex| ex.eq_ignore_ascii_case(&level.name))
+            })
+            .map(|(level_idx, level)| {
+                (
+                    u32::try_from(level_idx).unwrap_or(u32::MAX),
+                    level.name.clone(),
+                    packages.shared(level.package),
+                )
+            })
+            .collect();
+        let per_level = parallel_map(&active_levels, |(level_u32, level_name, pkg)| {
+            let mut local = Vec::new();
             let count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
-
-            // Pre-index direct child CylinderComponents by outer actor export so waypoints resolve
-            // their cooked cylinder bounds in O(1) without quadratic scans.
-            let mut child_cylinders: DetMap<i32, i32> = DetMap::new();
-            for export in 1..=count {
-                let Ok(entry) = pkg.object(export) else { continue };
-                if entry.outer <= 0 || entry.class == 0 {
-                    continue;
-                }
-                let Ok(cls) = pkg.path_of(entry.class) else { continue };
-                if cls
-                    .rsplit('.')
-                    .next()
-                    .is_some_and(|c| c.eq_ignore_ascii_case("CylinderComponent"))
-                {
-                    child_cylinders.entry(entry.outer).or_insert(export);
-                }
-            }
-
+            let mut class_cache = ClassPathCache::new(pkg);
+            // Single pass over exports: index direct child CylinderComponents by outer actor and
+            // collect candidate named actors without repeating `pkg.path_of(entry.class)`.
+            let mut child_cylinders: FixedHashMap<i32, i32> = FixedHashMap::default();
+            let mut candidates: Vec<(i32, String, NamedActorKind)> = Vec::new();
             for export in 1..=count {
                 let Ok(entry) = pkg.object(export) else { continue };
                 if entry.class == 0 {
                     continue;
                 }
-                let Ok(class) = pkg.path_of(entry.class) else { continue };
-                let class_short = class.rsplit('.').next().unwrap_or(&class);
-                let Some(kind) = classify_named_actor(class_short) else {
+                let Ok(cls) = class_cache.resolve(pkg, entry.class) else {
                     continue;
                 };
+                let class_short = cls.rsplit('.').next().unwrap_or(cls);
+                if entry.outer > 0 && class_short.eq_ignore_ascii_case("CylinderComponent") {
+                    child_cylinders.entry(entry.outer).or_insert(export);
+                }
+                if let Some(kind) = classify_named_actor(class_short) {
+                    candidates.push((export, cls.to_string(), kind));
+                }
+            }
+            for (export, class, kind) in candidates {
                 let Ok(path) = pkg.path_of(export) else { continue };
                 if !path.starts_with(LEVEL_PREFIX) || is_default_object_path(&path) {
                     continue;
@@ -1091,12 +1536,12 @@ impl Scene {
                     .and_then(|c| read_cylinder_dimensions(pkg, c))
                     .unwrap_or((None, None));
                 let name = path.rsplit('.').next().unwrap_or(&path).to_string();
-                out.push(NamedActorPlacement {
+                local.push(NamedActorPlacement {
                     key: ExportKey {
-                        level: level_u32,
+                        level: *level_u32,
                         export,
                     },
-                    level: level.name.clone(),
+                    level: level_name.clone(),
                     path,
                     name,
                     class,
@@ -1108,6 +1553,12 @@ impl Scene {
                     collision_height,
                 });
             }
+            local
+        });
+        let total: usize = per_level.iter().map(Vec::len).sum();
+        let mut out = Vec::with_capacity(total);
+        for batch in per_level {
+            out.extend(batch);
         }
         out
     }
@@ -1160,48 +1611,47 @@ impl Scene {
         const DEFAULT_FAR_PLANE: f32 = 300.0;
         const DEFAULT_FOV: f32 = 80.0;
 
-        let mut out = Vec::new();
         let packages = defs.packages();
-        for (level_idx, level) in self.levels.iter().enumerate() {
-            if excluded_levels
-                .iter()
-                .any(|ex| ex.eq_ignore_ascii_case(&level.name))
-            {
-                continue;
-            }
-            let level_u32 = u32::try_from(level_idx).unwrap_or(u32::MAX);
-            let pkg = packages.get(level.package);
+        let active_levels: Vec<(u32, String, Arc<Package>)> = self
+            .levels
+            .iter()
+            .enumerate()
+            .filter(|(_, level)| {
+                !excluded_levels
+                    .iter()
+                    .any(|ex| ex.eq_ignore_ascii_case(&level.name))
+            })
+            .map(|(level_idx, level)| {
+                (
+                    u32::try_from(level_idx).unwrap_or(u32::MAX),
+                    level.name.clone(),
+                    packages.shared(level.package),
+                )
+            })
+            .collect();
+        let per_level = parallel_map(&active_levels, |(level_u32, level_name, pkg)| {
+            let mut local = Vec::new();
             let count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
-
-            let mut child_decals: DetMap<i32, i32> = DetMap::new();
-            for export in 1..=count {
-                let Ok(entry) = pkg.object(export) else { continue };
-                if entry.outer <= 0 || entry.class == 0 {
-                    continue;
-                }
-                let Ok(cls) = pkg.path_of(entry.class) else { continue };
-                if cls
-                    .rsplit('.')
-                    .next()
-                    .is_some_and(|c| c.eq_ignore_ascii_case("DecalComponent"))
-                {
-                    child_decals.entry(entry.outer).or_insert(export);
-                }
-            }
-
+            let mut class_cache = ClassPathCache::new(pkg);
+            let mut child_decals: FixedHashMap<i32, i32> = FixedHashMap::default();
+            let mut decal_actors: Vec<i32> = Vec::new();
             for export in 1..=count {
                 let Ok(entry) = pkg.object(export) else { continue };
                 if entry.class == 0 {
                     continue;
                 }
-                let Ok(cls) = pkg.path_of(entry.class) else { continue };
-                if !cls
-                    .rsplit('.')
-                    .next()
-                    .is_some_and(|c| c.eq_ignore_ascii_case("DecalActor"))
-                {
+                let Ok(cls) = class_cache.resolve(pkg, entry.class) else {
                     continue;
+                };
+                let short = cls.rsplit('.').next().unwrap_or(cls);
+                if entry.outer > 0 && short.eq_ignore_ascii_case("DecalComponent") {
+                    child_decals.entry(entry.outer).or_insert(export);
+                } else if short.eq_ignore_ascii_case("DecalActor") {
+                    decal_actors.push(export);
                 }
+            }
+
+            for export in decal_actors {
                 let Ok(actor_path) = pkg.path_of(export) else { continue };
                 if !actor_path.starts_with(LEVEL_PREFIX) || is_default_object_path(&actor_path) {
                     continue;
@@ -1227,7 +1677,9 @@ impl Scene {
                 if comp_entry.class == 0 {
                     continue;
                 }
-                let Ok(comp_cls) = pkg.path_of(comp_entry.class) else { continue };
+                let Ok(comp_cls) = class_cache.resolve(pkg, comp_entry.class) else {
+                    continue;
+                };
                 if !comp_cls
                     .rsplit('.')
                     .next()
@@ -1300,12 +1752,12 @@ impl Scene {
                     .and_then(|r| full_path(pkg, r).ok());
                 let hidden_game = io_prop_bool(comp_entries, "HiddenGame").unwrap_or(false);
 
-                out.push(DecalPlacement {
+                local.push(DecalPlacement {
                     key: ExportKey {
-                        level: level_u32,
+                        level: *level_u32,
                         export,
                     },
-                    level: level.name.clone(),
+                    level: level_name.clone(),
                     actor_path,
                     component_path,
                     material,
@@ -1330,6 +1782,12 @@ impl Scene {
                     hit_binormal,
                 });
             }
+            local
+        });
+        let total: usize = per_level.iter().map(Vec::len).sum();
+        let mut out = Vec::with_capacity(total);
+        for batch in per_level {
+            out.extend(batch);
         }
         out
     }
@@ -1349,196 +1807,232 @@ impl Scene {
         excluded_levels: &[String],
     ) -> Vec<SkeletalActorPlacement> {
         let packages = defs.packages();
-        // Index SkeletalMesh exports across all loaded scene levels so cross-level imports
-        // (e.g. Sanctuary_Px -> Sanctuary_P) resolve their Holder without disk I/O.
-        let mut skel_mesh_holders: DetMap<String, Holder> = DetMap::new();
-        for level in &self.levels {
-            let pkg = packages.get(level.package);
+        let all_levels: Vec<(u32, String, PackageId, Arc<Package>, bool)> = self
+            .levels
+            .iter()
+            .enumerate()
+            .map(|(level_idx, level)| {
+                let excluded = excluded_levels
+                    .iter()
+                    .any(|ex| ex.eq_ignore_ascii_case(&level.name));
+                (
+                    u32::try_from(level_idx).unwrap_or(u32::MAX),
+                    level.name.clone(),
+                    level.package,
+                    packages.shared(level.package),
+                    excluded,
+                )
+            })
+            .collect();
+
+        // Single parallel pass across all loaded scene levels: index SkeletalMesh exports (all
+        // levels, so cross-level imports resolve without disk I/O), direct child
+        // SkeletalMeshComponents, and candidate SkeletalMeshActor / SkeletalMeshActorMAT exports.
+        struct SkelLevelScan {
+            mesh_entries: Vec<(String, Holder)>,
+            child_skel_comps: FixedHashMap<i32, i32>,
+            actor_candidates: Vec<(i32, String)>,
+        }
+        let scans = parallel_map(&all_levels, |(_, _, pid, pkg, excluded)| {
+            let mut mesh_entries = Vec::new();
+            let mut child_skel_comps: FixedHashMap<i32, i32> = FixedHashMap::default();
+            let mut actor_candidates = Vec::new();
+            let mut class_cache = ClassPathCache::new(pkg);
             let count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
             for export in 1..=count {
                 let Ok(entry) = pkg.object(export) else { continue };
                 if entry.class == 0 {
                     continue;
                 }
-                let Ok(cls) = pkg.path_of(entry.class) else { continue };
-                if !cls
-                    .rsplit('.')
-                    .next()
-                    .is_some_and(|c| c.eq_ignore_ascii_case("SkeletalMesh"))
-                {
+                let Ok(cls) = class_cache.resolve(pkg, entry.class) else {
                     continue;
-                }
-                let holder = Holder {
-                    package: level.package,
-                    file: pkg.name.clone(),
-                    export,
                 };
-                if let Ok(rel) = pkg.path_of(export) {
-                    skel_mesh_holders
-                        .entry(rel.to_ascii_lowercase())
-                        .or_insert_with(|| holder.clone());
+                let short = cls.rsplit('.').next().unwrap_or(cls);
+                if short.eq_ignore_ascii_case("SkeletalMesh") {
+                    let holder = Holder {
+                        package: *pid,
+                        file: pkg.name.clone(),
+                        export,
+                    };
+                    if let Ok(rel) = pkg.path_of(export) {
+                        let rel_lower = rel.to_ascii_lowercase();
+                        mesh_entries.push((rel_lower, holder.clone()));
+                        if let Ok(full) = full_path_from_rel(pkg, export, &rel) {
+                            mesh_entries.push((full.to_ascii_lowercase(), holder));
+                        }
+                    }
+                } else if !*excluded {
+                    if entry.outer > 0 && short.eq_ignore_ascii_case("SkeletalMeshComponent") {
+                        child_skel_comps.entry(entry.outer).or_insert(export);
+                    } else if short.eq_ignore_ascii_case("SkeletalMeshActor")
+                        || short.eq_ignore_ascii_case("SkeletalMeshActorMAT")
+                    {
+                        actor_candidates.push((export, cls.to_string()));
+                    }
                 }
-                if let Ok(full) = full_path(pkg, export) {
-                    skel_mesh_holders
-                        .entry(full.to_ascii_lowercase())
-                        .or_insert(holder);
-                }
+            }
+            SkelLevelScan {
+                mesh_entries,
+                child_skel_comps,
+                actor_candidates,
+            }
+        });
+
+        let mut skel_mesh_holders: FixedHashMap<String, Holder> = FixedHashMap::default();
+        for scan in &scans {
+            for (key, holder) in &scan.mesh_entries {
+                skel_mesh_holders
+                    .entry(key.clone())
+                    .or_insert_with(|| holder.clone());
             }
         }
 
-        let mut out = Vec::new();
-        for (level_idx, level) in self.levels.iter().enumerate() {
-            if excluded_levels
-                .iter()
-                .any(|ex| ex.eq_ignore_ascii_case(&level.name))
-            {
-                continue;
-            }
-            let level_u32 = u32::try_from(level_idx).unwrap_or(u32::MAX);
-            let pkg = packages.get(level.package);
-            let count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
+        let work: Vec<(u32, String, PackageId, Arc<Package>, FixedHashMap<i32, i32>, Vec<(i32, String)>)> =
+            all_levels
+                .into_iter()
+                .zip(scans)
+                .filter(|((_, _, _, _, excluded), scan)| !*excluded && !scan.actor_candidates.is_empty())
+                .map(|((lvl_u32, lvl_name, pid, pkg, _), scan)| {
+                    (
+                        lvl_u32,
+                        lvl_name,
+                        pid,
+                        pkg,
+                        scan.child_skel_comps,
+                        scan.actor_candidates,
+                    )
+                })
+                .collect();
 
-            let mut child_skel_comps: DetMap<i32, i32> = DetMap::new();
-            for export in 1..=count {
-                let Ok(entry) = pkg.object(export) else { continue };
-                if entry.outer <= 0 || entry.class == 0 {
-                    continue;
-                }
-                let Ok(cls) = pkg.path_of(entry.class) else { continue };
-                if cls
-                    .rsplit('.')
-                    .next()
-                    .is_some_and(|c| c.eq_ignore_ascii_case("SkeletalMeshComponent"))
-                {
-                    child_skel_comps.entry(entry.outer).or_insert(export);
-                }
-            }
+        let per_level = parallel_map(
+            &work,
+            |(level_u32, level_name, pid, pkg, child_skel_comps, actor_candidates)| {
+                let mut local = Vec::new();
+                for (export, actor_class) in actor_candidates {
+                    let Ok(actor_path) = pkg.path_of(*export) else { continue };
+                    if !actor_path.starts_with(LEVEL_PREFIX) || is_default_object_path(&actor_path) {
+                        continue;
+                    }
+                    let Some(actor_entries) = read_placed_actor_tags(pkg, *export) else {
+                        continue;
+                    };
+                    let Some(actor_pose) = read_actor_pose_strict(&actor_entries) else {
+                        continue;
+                    };
+                    let owner_hidden = io_prop_bool(&actor_entries, "bHidden").unwrap_or(false);
+                    let tag = io_prop_name_or_str(&actor_entries, "Tag")
+                        .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("None"))
+                        .map(str::to_string);
 
-            for export in 1..=count {
-                let Ok(entry) = pkg.object(export) else { continue };
-                if entry.class == 0 {
-                    continue;
-                }
-                let Ok(actor_class) = pkg.path_of(entry.class) else { continue };
-                let class_short = actor_class.rsplit('.').next().unwrap_or(&actor_class);
-                if !class_short.eq_ignore_ascii_case("SkeletalMeshActor")
-                    && !class_short.eq_ignore_ascii_case("SkeletalMeshActorMAT")
-                {
-                    continue;
-                }
-                let Ok(actor_path) = pkg.path_of(export) else { continue };
-                if !actor_path.starts_with(LEVEL_PREFIX) || is_default_object_path(&actor_path) {
-                    continue;
-                }
-                let Some(actor_entries) = read_placed_actor_tags(pkg, export) else {
-                    continue;
-                };
-                let Some(actor_pose) = read_actor_pose_strict(&actor_entries) else {
-                    continue;
-                };
-                let owner_hidden = io_prop_bool(&actor_entries, "bHidden").unwrap_or(false);
-                let tag = io_prop_name_or_str(&actor_entries, "Tag")
-                    .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("None"))
-                    .map(str::to_string);
+                    let comp_exp = io_prop_object(&actor_entries, "SkeletalMeshComponent")
+                        .filter(|&r| r > 0)
+                        .or_else(|| child_skel_comps.get(export).copied());
+                    let Some(comp_exp) = comp_exp else {
+                        continue;
+                    };
+                    let Ok(component_path) = pkg.path_of(comp_exp) else { continue };
+                    let Ok(comp_stream) = props::read_tagged(
+                        pkg,
+                        comp_exp,
+                        PropertyPrefix::Component.bytes(),
+                        &MaterialsOnlyTyper,
+                    ) else {
+                        continue;
+                    };
+                    let comp_entries = &comp_stream.entries;
+                    let Some(mesh_ref) =
+                        io_prop_object(comp_entries, "SkeletalMesh").filter(|&r| r != 0)
+                    else {
+                        continue;
+                    };
+                    let Ok(skeletal_mesh) = full_path(pkg, mesh_ref) else {
+                        continue;
+                    };
+                    let mesh_holder = if mesh_ref > 0 {
+                        Some(Holder {
+                            package: *pid,
+                            file: pkg.name.clone(),
+                            export: mesh_ref,
+                        })
+                    } else {
+                        let lower = skeletal_mesh.to_ascii_lowercase();
+                        skel_mesh_holders.get(&lower).cloned().or_else(|| {
+                            pkg.path_of(mesh_ref).ok().and_then(|p| {
+                                skel_mesh_holders.get(&p.to_ascii_lowercase()).cloned()
+                            })
+                        })
+                    };
+                    let Some(component_pose) = read_component_pose_strict(comp_entries) else {
+                        continue;
+                    };
+                    let actor_pl = crate::placement::Placement::new(
+                        actor_pose.location,
+                        actor_pose.rotation,
+                        actor_pose.draw_scale,
+                        actor_pose.draw_scale3d,
+                    );
+                    let comp_pl = crate::placement::Placement::new(
+                        component_pose.translation,
+                        component_pose.rotation,
+                        component_pose.scale,
+                        component_pose.scale3d,
+                    );
+                    let Some(world_affine) =
+                        crate::placement::component_to_world(&comp_pl, &actor_pl)
+                    else {
+                        continue;
+                    };
+                    if !world_affine.is_finite() {
+                        continue;
+                    }
+                    let materials = io_prop_object_array(comp_entries, "Materials")
+                        .into_iter()
+                        .map(|r| {
+                            if r == 0 {
+                                None
+                            } else {
+                                full_path(pkg, r).ok()
+                            }
+                        })
+                        .collect();
+                    let hidden_game = io_prop_bool(comp_entries, "HiddenGame").unwrap_or(false);
+                    let mesh_lower = skeletal_mesh.to_ascii_lowercase();
+                    let is_cloth = io_prop_bool(comp_entries, "bEnableClothSimulation")
+                        == Some(true)
+                        || io_prop_bool(comp_entries, "bEnableClothBendConstraints") == Some(true)
+                        || mesh_lower.contains("cloth")
+                        || mesh_lower.contains("banner");
 
-                let comp_exp = io_prop_object(&actor_entries, "SkeletalMeshComponent")
-                    .filter(|&r| r > 0)
-                    .or_else(|| child_skel_comps.get(&export).copied());
-                let Some(comp_exp) = comp_exp else {
-                    continue;
-                };
-                let Ok(component_path) = pkg.path_of(comp_exp) else { continue };
-                let Ok(comp_stream) = props::read_tagged(
-                    pkg,
-                    comp_exp,
-                    PropertyPrefix::Component.bytes(),
-                    &MaterialsOnlyTyper,
-                ) else {
-                    continue;
-                };
-                let comp_entries = &comp_stream.entries;
-                let Some(mesh_ref) = io_prop_object(comp_entries, "SkeletalMesh").filter(|&r| r != 0)
-                else {
-                    continue;
-                };
-                let Ok(skeletal_mesh) = full_path(pkg, mesh_ref) else {
-                    continue;
-                };
-                let mesh_holder = if mesh_ref > 0 {
-                    Some(Holder {
-                        package: level.package,
-                        file: pkg.name.clone(),
-                        export: mesh_ref,
-                    })
-                } else {
-                    let lower = skeletal_mesh.to_ascii_lowercase();
-                    skel_mesh_holders.get(&lower).cloned().or_else(|| {
-                        pkg.path_of(mesh_ref)
-                            .ok()
-                            .and_then(|p| skel_mesh_holders.get(&p.to_ascii_lowercase()).cloned())
-                    })
-                };
-                let Some(component_pose) = read_component_pose_strict(comp_entries) else {
-                    continue;
-                };
-                let actor_pl = crate::placement::Placement::new(
-                    actor_pose.location,
-                    actor_pose.rotation,
-                    actor_pose.draw_scale,
-                    actor_pose.draw_scale3d,
-                );
-                let comp_pl = crate::placement::Placement::new(
-                    component_pose.translation,
-                    component_pose.rotation,
-                    component_pose.scale,
-                    component_pose.scale3d,
-                );
-                let Some(world_affine) = crate::placement::component_to_world(&comp_pl, &actor_pl)
-                else {
-                    continue;
-                };
-                if !world_affine.is_finite() {
-                    continue;
+                    local.push(SkeletalActorPlacement {
+                        key: ExportKey {
+                            level: *level_u32,
+                            export: *export,
+                        },
+                        level: level_name.clone(),
+                        actor_path,
+                        component_path,
+                        actor_class: actor_class.clone(),
+                        skeletal_mesh,
+                        mesh_holder,
+                        materials,
+                        actor_pose,
+                        component_pose,
+                        world_affine,
+                        hidden: HiddenFlags {
+                            hidden_game,
+                            owner_hidden,
+                        },
+                        tag,
+                        is_cloth,
+                    });
                 }
-                let materials = io_prop_object_array(comp_entries, "Materials")
-                    .into_iter()
-                    .map(|r| {
-                        if r == 0 {
-                            None
-                        } else {
-                            full_path(pkg, r).ok()
-                        }
-                    })
-                    .collect();
-                let hidden_game = io_prop_bool(comp_entries, "HiddenGame").unwrap_or(false);
-                let is_cloth = io_prop_bool(comp_entries, "bEnableClothSimulation") == Some(true)
-                    || io_prop_bool(comp_entries, "bEnableClothBendConstraints") == Some(true)
-                    || skeletal_mesh.to_ascii_lowercase().contains("cloth")
-                    || skeletal_mesh.to_ascii_lowercase().contains("banner");
-
-                out.push(SkeletalActorPlacement {
-                    key: ExportKey {
-                        level: level_u32,
-                        export,
-                    },
-                    level: level.name.clone(),
-                    actor_path,
-                    component_path,
-                    actor_class,
-                    skeletal_mesh,
-                    mesh_holder,
-                    materials,
-                    actor_pose,
-                    component_pose,
-                    world_affine,
-                    hidden: HiddenFlags {
-                        hidden_game,
-                        owner_hidden,
-                    },
-                    tag,
-                    is_cloth,
-                });
-            }
+                local
+            },
+        );
+        let total: usize = per_level.iter().map(Vec::len).sum();
+        let mut out = Vec::with_capacity(total);
+        for batch in per_level {
+            out.extend(batch);
         }
         out
     }
@@ -1570,19 +2064,23 @@ impl Scene {
         &self,
         defs: &DefStore,
     ) -> OrderedMap<ExportKey, PlacementLightingMetadata> {
-        let mut out = OrderedMap::new();
         let packages = defs.packages();
-        for &key in self.placements.keys() {
+        let level_pkgs: Vec<Arc<Package>> = self
+            .levels
+            .iter()
+            .map(|l| packages.shared(l.package))
+            .collect();
+        let keys: Vec<ExportKey> = self.placements.keys().copied().collect();
+        let decoded = parallel_map(&keys, |&key| {
             if key.export <= 0 {
-                out.insert(key, PlacementLightingMetadata::default());
-                continue;
+                return Some(PlacementLightingMetadata::default());
             }
-            let Some(level) = self.levels.get(key.level as usize) else {
-                continue;
-            };
-            if let Some(meta) =
-                read_component_lighting_metadata(packages.get(level.package), key.export)
-            {
+            let pkg = level_pkgs.get(key.level as usize)?;
+            read_component_lighting_metadata(pkg, key.export)
+        });
+        let mut out = OrderedMap::new();
+        for (key, meta) in keys.into_iter().zip(decoded) {
+            if let Some(meta) = meta {
                 out.insert(key, meta);
             }
         }
@@ -1646,31 +2144,6 @@ impl Scene {
             }
         }
 
-        // Build per-level path lookup for cross-level InteractiveObjectDefinition / StaticMesh resolution.
-        let mut level_paths: DetMap<PackageId, DetMap<String, Vec<i32>>> = DetMap::new();
-        let mut global_iodefs: DetMap<String, (PackageId, i32)> = DetMap::new();
-        for lvl in &self.levels {
-            let pkg = defs.packages().get(lvl.package);
-            let mut map: DetMap<String, Vec<i32>> = DetMap::new();
-            for idx in 1..=pkg.exports.len() {
-                let Ok(exp) = i32::try_from(idx) else { break };
-                if let Ok(path) = pkg.path_of(exp) {
-                    let lower = path.to_ascii_lowercase();
-                    map.entry(lower.clone()).or_default().push(exp);
-                    if let Ok(obj) = pkg.object(exp)
-                        && obj.class != 0
-                        && let Ok(cls) = pkg.path_of(obj.class)
-                        && cls.rsplit('.').next().is_some_and(|c| {
-                            c.eq_ignore_ascii_case("InteractiveObjectDefinition")
-                        })
-                    {
-                        global_iodefs.entry(lower).or_insert((lvl.package, exp));
-                    }
-                }
-            }
-            level_paths.insert(lvl.package, map);
-        }
-
         struct InteractiveStateArrayTyper;
         impl props::ArrayTyper for InteractiveStateArrayTyper {
             fn element(
@@ -1695,10 +2168,172 @@ impl Scene {
             }
         }
 
+        struct RawWioCandidate {
+            level_idx: u32,
+            pkg_id: PackageId,
+            wio_path: String,
+            actor: ActorPose,
+            def_ref: i32,
+            def_import_lower: Option<String>,
+            instance_switches: Vec<(i32, i32)>,
+            has_direct_placements: bool,
+        }
+
+        struct SynthLevelScan {
+            pkg_id: PackageId,
+            paths: FixedHashMap<String, Vec<i32>>,
+            iodefs: Vec<(String, i32)>,
+            child_sockets: FixedHashMap<i32, Vec<i32>>,
+            child_smcs: FixedHashMap<i32, Vec<i32>>,
+            wios: Vec<RawWioCandidate>,
+        }
+
+        // Single fused parallel pass over all loaded levels: builds filtered folded path lookup
+        // tables for StaticMesh/Texture exports, indexes InteractiveObjectDefinitions, indexes
+        // direct SocketComponent & StaticMeshComponent children by outer export (eliminating
+        // O(defs * exports) scans), and pre-parses placed WillowInteractiveObject actor tags.
+        let level_pkgs: Vec<(u32, PackageId, Arc<Package>)> = self
+            .levels
+            .iter()
+            .enumerate()
+            .map(|(idx, lvl)| {
+                (
+                    u32::try_from(idx).unwrap_or(u32::MAX),
+                    lvl.package,
+                    defs.packages().shared(lvl.package),
+                )
+            })
+            .collect();
+        let existing_ref = &existing_wio_owners;
+        let scans = parallel_map(&level_pkgs, |(level_u32, pid, pkg)| {
+            let mut paths: FixedHashMap<String, Vec<i32>> = FixedHashMap::default();
+            let mut iodefs: Vec<(String, i32)> = Vec::new();
+            let mut child_sockets: FixedHashMap<i32, Vec<i32>> = FixedHashMap::default();
+            let mut child_smcs: FixedHashMap<i32, Vec<i32>> = FixedHashMap::default();
+            let mut wios: Vec<RawWioCandidate> = Vec::new();
+            let mut class_cache = ClassPathCache::new(pkg);
+
+            for idx in 1..=pkg.exports.len() {
+                let Ok(exp) = i32::try_from(idx) else { break };
+                let Ok(o) = pkg.object(exp) else { continue };
+                if o.class == 0 {
+                    continue;
+                }
+                let Ok(cls) = class_cache.resolve(pkg, o.class) else {
+                    continue;
+                };
+                let short = cls.rsplit('.').next().unwrap_or(cls);
+                if o.outer > 0 {
+                    if cls == STATIC_MESH_COMPONENT {
+                        child_smcs.entry(o.outer).or_default().push(exp);
+                        continue;
+                    } else if cls == SOCKET_COMPONENT || short.eq_ignore_ascii_case("SocketComponent") {
+                        child_sockets.entry(o.outer).or_default().push(exp);
+                        continue;
+                    }
+                }
+                let is_mesh_or_tex =
+                    matches!(short, "StaticMesh" | "Texture2D" | "TextureCube");
+                let is_iodef = short.eq_ignore_ascii_case("InteractiveObjectDefinition");
+                let is_wio = cls == "WillowGame.WillowInteractiveObject";
+                if !is_mesh_or_tex && !is_iodef && !is_wio {
+                    continue;
+                }
+                let Ok(path) = pkg.path_of(exp) else { continue };
+                if is_mesh_or_tex {
+                    paths
+                        .entry(path.to_ascii_lowercase())
+                        .or_default()
+                        .push(exp);
+                } else if is_iodef {
+                    iodefs.push((path.to_ascii_lowercase(), exp));
+                } else if is_wio && path.starts_with(LEVEL_PREFIX) {
+                    let lower = path.to_ascii_lowercase();
+                    let has_direct_placements = existing_ref.contains(&(*level_u32, lower));
+                    let Ok(stream) = ow_package::props::read_tagged(
+                        pkg,
+                        exp,
+                        PropertyPrefix::PlacedActor.bytes(),
+                        &InteractiveStateArrayTyper,
+                    ) else {
+                        continue;
+                    };
+                    if io_prop_bool(&stream.entries, "bHidden") == Some(true) {
+                        continue;
+                    }
+                    let Some(def_ref) =
+                        io_prop_object(&stream.entries, "InteractiveObjectDefinition")
+                    else {
+                        continue;
+                    };
+                    if def_ref == 0 {
+                        continue;
+                    }
+                    let def_import_lower = if def_ref < 0 {
+                        let Ok(p) = pkg.path_of(def_ref) else { continue };
+                        Some(p.to_ascii_lowercase())
+                    } else {
+                        None
+                    };
+                    let location = io_prop_vec3(&stream.entries, "Location").unwrap_or([0.0; 3]);
+                    let rotation =
+                        io_prop_rotator(&stream.entries, "Rotation").unwrap_or_default();
+                    let draw_scale = io_prop_float(&stream.entries, "DrawScale").unwrap_or(1.0);
+                    let draw_scale3d =
+                        io_prop_vec3(&stream.entries, "DrawScale3D").unwrap_or([1.0; 3]);
+                    if !location.iter().all(|c| c.is_finite())
+                        || !draw_scale.is_finite()
+                        || !draw_scale3d.iter().all(|c| c.is_finite())
+                    {
+                        continue;
+                    }
+                    let instance_switches = parse_instance_state_switches(&stream.entries);
+                    wios.push(RawWioCandidate {
+                        level_idx: *level_u32,
+                        pkg_id: *pid,
+                        wio_path: path,
+                        actor: ActorPose {
+                            location,
+                            rotation,
+                            draw_scale,
+                            draw_scale3d,
+                        },
+                        def_ref,
+                        def_import_lower,
+                        instance_switches,
+                        has_direct_placements,
+                    });
+                }
+            }
+
+            SynthLevelScan {
+                pkg_id: *pid,
+                paths,
+                iodefs,
+                child_sockets,
+                child_smcs,
+                wios,
+            }
+        });
+
+        // Fold per-level indices in exact ascending level + export order.
+        let mut level_paths: DetMap<PackageId, FixedHashMap<String, Vec<i32>>> = DetMap::new();
+        let mut global_iodefs: FixedHashMap<String, (PackageId, i32)> = FixedHashMap::default();
+        let mut level_child_sockets: DetMap<PackageId, FixedHashMap<i32, Vec<i32>>> = DetMap::new();
+        let mut level_child_smcs: DetMap<PackageId, FixedHashMap<i32, Vec<i32>>> = DetMap::new();
+        let mut raw_wios: Vec<RawWioCandidate> = Vec::new();
+        for scan in scans {
+            for (lower, exp) in scan.iodefs {
+                global_iodefs.entry(lower).or_insert((scan.pkg_id, exp));
+            }
+            level_paths.insert(scan.pkg_id, scan.paths);
+            level_child_sockets.insert(scan.pkg_id, scan.child_sockets);
+            level_child_smcs.insert(scan.pkg_id, scan.child_smcs);
+            raw_wios.extend(scan.wios);
+        }
+
         // Collect (level_idx, wio_path, actor_pose, def_pkg, def_exp, instance_switches) for all
-        // placed non-hidden WIOs (synthesizing meshes when lacking direct placements and always
-        // extracting cooked `Engine.SocketComponent` world transforms into
-        // `Scene::interactive_object_sockets`).
+        // placed non-hidden WIOs in exact ascending level + export order.
         struct PendingWio {
             level_idx: u32,
             wio_path: String,
@@ -1708,79 +2343,27 @@ impl Scene {
             instance_switches: Vec<(i32, i32)>,
             has_direct_placements: bool,
         }
-        let mut pending: Vec<PendingWio> = Vec::new();
-        for (level_idx, lvl) in self.levels.iter().enumerate() {
-            let level_u32 = u32::try_from(level_idx).unwrap_or(u32::MAX);
-            let pkg = defs.packages().get(lvl.package);
-            for idx in 1..=pkg.exports.len() {
-                let Ok(exp) = i32::try_from(idx) else { break };
-                let Ok(entry) = pkg.object(exp) else { continue };
-                if entry.class == 0 {
-                    continue;
-                }
-                let Ok(cls) = pkg.path_of(entry.class) else { continue };
-                if cls != "WillowGame.WillowInteractiveObject" {
-                    continue;
-                }
-                let Ok(wio_path) = pkg.path_of(exp) else { continue };
-                if !wio_path.starts_with("TheWorld.PersistentLevel.") {
-                    continue;
-                }
-                let has_direct_placements =
-                    existing_wio_owners.contains(&(level_u32, wio_path.to_ascii_lowercase()));
-                let Ok(stream) = ow_package::props::read_tagged(
-                    pkg,
-                    exp,
-                    PropertyPrefix::PlacedActor.bytes(),
-                    &InteractiveStateArrayTyper,
-                ) else {
-                    continue;
-                };
-                if io_prop_bool(&stream.entries, "bHidden") == Some(true) {
-                    continue;
-                }
-                let Some(def_ref) = io_prop_object(&stream.entries, "InteractiveObjectDefinition") else {
-                    continue;
-                };
-                if def_ref == 0 {
-                    continue;
-                }
-                let resolved_def = if def_ref > 0 {
-                    Some((lvl.package, def_ref))
-                } else {
-                    pkg.path_of(def_ref)
-                        .ok()
-                        .and_then(|p| global_iodefs.get(&p.to_ascii_lowercase()).copied())
-                };
-                let Some((def_pkg, def_exp)) = resolved_def else {
-                    continue;
-                };
-                let location = io_prop_vec3(&stream.entries, "Location").unwrap_or([0.0; 3]);
-                let rotation = io_prop_rotator(&stream.entries, "Rotation").unwrap_or_default();
-                let draw_scale = io_prop_float(&stream.entries, "DrawScale").unwrap_or(1.0);
-                let draw_scale3d = io_prop_vec3(&stream.entries, "DrawScale3D").unwrap_or([1.0; 3]);
-                if !location.iter().all(|c| c.is_finite())
-                    || !draw_scale.is_finite()
-                    || !draw_scale3d.iter().all(|c| c.is_finite())
-                {
-                    continue;
-                }
-                let instance_switches = parse_instance_state_switches(&stream.entries);
-                pending.push(PendingWio {
-                    level_idx: level_u32,
-                    wio_path,
-                    actor: ActorPose {
-                        location,
-                        rotation,
-                        draw_scale,
-                        draw_scale3d,
-                    },
-                    def_pkg,
-                    def_exp,
-                    instance_switches,
-                    has_direct_placements,
-                });
-            }
+        let mut pending: Vec<PendingWio> = Vec::with_capacity(raw_wios.len());
+        for cand in raw_wios {
+            let resolved_def = if cand.def_ref > 0 {
+                Some((cand.pkg_id, cand.def_ref))
+            } else {
+                cand.def_import_lower
+                    .as_deref()
+                    .and_then(|p| global_iodefs.get(p).copied())
+            };
+            let Some((def_pkg, def_exp)) = resolved_def else {
+                continue;
+            };
+            pending.push(PendingWio {
+                level_idx: cand.level_idx,
+                wio_path: cand.wio_path,
+                actor: cand.actor,
+                def_pkg,
+                def_exp,
+                instance_switches: cand.instance_switches,
+                has_direct_placements: cand.has_direct_placements,
+            });
         }
         if pending.is_empty() {
             return Ok(0);
@@ -1788,18 +2371,13 @@ impl Scene {
 
         // Reuse `Loader`'s cross-level mesh/material/texture registration cleanly.
         let assets_copy = self.assets.clone();
-        let mut loader = Loader {
+        let mut loader = Loader::new(
             defs,
             space,
-            classes: DetMap::new(),
-            bases: DetMap::new(),
-            scene: std::mem::replace(self, Scene::empty("", assets_copy)),
-            signatures: DetSet::new(),
-            resolved: DetMap::new(),
+            std::mem::replace(self, Scene::empty("", assets_copy)),
             level_paths,
-            cooked_materials_done: DetSet::new(),
-            predecoded_meshes: DetMap::new(),
-        };
+        );
+        loader.level_paths_filtered_only = true;
 
         struct MaterialsArrayTyper;
         impl props::ArrayTyper for MaterialsArrayTyper {
@@ -1855,28 +2433,20 @@ impl Scene {
 
         for wio in pending {
             let def_id = (wio.def_pkg, wio.def_exp);
-            // Extract cooked `Engine.SocketComponent` entries from `def_exp` (cached per definition)
-            // and compose each socket into world space for this placed `WillowInteractiveObject`.
+            // Extract cooked `Engine.SocketComponent` entries from `def_exp` (O(children) via
+            // pre-indexed `level_child_sockets`, cached per definition) and compose each socket
+            // into world space for this placed `WillowInteractiveObject`.
             let (socket_def_path, template_sockets) =
                 def_sockets_cache.entry(def_id).or_insert_with(|| {
                     let pkg = loader.defs.packages().get(wio.def_pkg);
                     let def_path = pkg.path_of(wio.def_exp).unwrap_or_default();
                     let mut sockets: Vec<TemplateSocket> = Vec::new();
-                    for idx in 1..=pkg.exports.len() {
-                        let Ok(comp_exp) = i32::try_from(idx) else { break };
-                        let Ok(entry) = pkg.object(comp_exp) else { continue };
-                        if entry.outer != wio.def_exp || entry.class == 0 {
-                            continue;
-                        }
-                        let Ok(cls) = pkg.path_of(entry.class) else { continue };
-                        let is_socket = cls == SOCKET_COMPONENT
-                            || cls
-                                .rsplit('.')
-                                .next()
-                                .is_some_and(|c| c.eq_ignore_ascii_case("SocketComponent"));
-                        if !is_socket {
-                            continue;
-                        }
+                    let children = level_child_sockets
+                        .get(&wio.def_pkg)
+                        .and_then(|m| m.get(&wio.def_exp))
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    for &comp_exp in children {
                         let Ok(stream) = ow_package::props::read_tagged(
                             pkg,
                             comp_exp,
@@ -1885,7 +2455,8 @@ impl Scene {
                         ) else {
                             continue;
                         };
-                        let Some(raw_socket_name) = io_prop_name_or_str(&stream.entries, "SocketName")
+                        let Some(raw_socket_name) =
+                            io_prop_name_or_str(&stream.entries, "SocketName")
                         else {
                             continue;
                         };
@@ -1994,9 +2565,10 @@ impl Scene {
             });
             let template_key = (wio.def_pkg, wio.def_exp, wio.instance_switches.clone());
             if !def_templates_cache.contains_key(&template_key) {
-                // Gather visible StaticMeshComponent children of `def_exp`, filtering by cooked
-                // `BodyComposition.Attachments` initial switch state when present (and falling back
-                // to per-slot deduplication when a definition carries no `BodyComposition` table).
+                // Gather visible StaticMeshComponent children of `def_exp` (O(children) via
+                // pre-indexed `level_child_smcs`), filtering by cooked `BodyComposition.Attachments`
+                // initial switch state when present (and falling back to per-slot deduplication
+                // when a definition carries no `BodyComposition` table).
                 struct RawComp {
                     comp_exp: i32,
                     comp_leaf: String,
@@ -2021,16 +2593,12 @@ impl Scene {
                 let mut raws: Vec<RawComp> = Vec::new();
                 {
                     let pkg = loader.defs.packages().get(wio.def_pkg);
-                    for idx in 1..=pkg.exports.len() {
-                        let Ok(comp_exp) = i32::try_from(idx) else { break };
-                        let Ok(entry) = pkg.object(comp_exp) else { continue };
-                        if entry.outer != wio.def_exp || entry.class == 0 {
-                            continue;
-                        }
-                        let Ok(cls) = pkg.path_of(entry.class) else { continue };
-                        if cls != STATIC_MESH_COMPONENT {
-                            continue;
-                        }
+                    let children = level_child_smcs
+                        .get(&wio.def_pkg)
+                        .and_then(|m| m.get(&wio.def_exp))
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    for &comp_exp in children {
                         let Ok(stream) = ow_package::props::read_tagged(
                             pkg,
                             comp_exp,
@@ -2045,8 +2613,11 @@ impl Scene {
                             continue;
                         }
                         let state = if has_body_comp {
-                            let eval =
-                                evaluate_body_composition(body_comp, comp_exp, &wio.instance_switches);
+                            let eval = evaluate_body_composition(
+                                body_comp,
+                                comp_exp,
+                                &wio.instance_switches,
+                            );
                             match eval {
                                 Some(ev) if ev.is_active || is_generic_button => {
                                     InteractiveComponentState {
@@ -2315,26 +2886,40 @@ impl Scene {
         if self.terrains.is_empty() {
             return out;
         }
-        // Build a deterministic folded path -> (PackageId, export) index across all loaded level packages so
-        // cross-level TerrainLayerSetup / TerrainMaterial imports (e.g. Sanctuary_Land -> Sanctuary_P) resolve.
-        let mut level_exports: DetMap<String, (PackageId, i32)> = DetMap::new();
-        for level in &self.levels {
-            let pkg = defs.packages().get(level.package);
+        // Build a deterministic folded path -> (PackageId, export) index across all loaded level packages in
+        // parallel so cross-level TerrainLayerSetup / TerrainMaterial imports (e.g. Sanctuary_Land -> Sanctuary_P)
+        // resolve without duplicating `pkg.path_of(export)`.
+        let packages = defs.packages();
+        let level_pkgs: Vec<(PackageId, Arc<Package>)> = self
+            .levels
+            .iter()
+            .map(|l| (l.package, packages.shared(l.package)))
+            .collect();
+        let per_level_exports = parallel_map(&level_pkgs, |(pid, pkg)| {
             let count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
+            let mut entries = Vec::with_capacity(pkg.exports.len().saturating_mul(2));
             for export in 1..=count {
                 if let Ok(rel) = pkg.path_of(export) {
-                    level_exports
-                        .entry(rel.to_ascii_lowercase())
-                        .or_insert((level.package, export));
-                }
-                if let Ok(full) = full_path(pkg, export) {
-                    level_exports
-                        .entry(full.to_ascii_lowercase())
-                        .or_insert((level.package, export));
+                    let rel_lower = rel.to_ascii_lowercase();
+                    if let Ok(full) = full_path_from_rel(pkg, export, &rel) {
+                        let full_lower = full.to_ascii_lowercase();
+                        entries.push((rel_lower.clone(), (*pid, export)));
+                        if full_lower != rel_lower {
+                            entries.push((full_lower, (*pid, export)));
+                        }
+                    } else {
+                        entries.push((rel_lower, (*pid, export)));
+                    }
                 }
             }
+            entries
+        });
+        let mut level_exports: FixedHashMap<String, (PackageId, i32)> = FixedHashMap::default();
+        for batch in per_level_exports {
+            for (path, target) in batch {
+                level_exports.entry(path).or_insert(target);
+            }
         }
-        let packages = defs.packages();
         for (key, actor) in self.terrains.iter() {
             let Some(level) = self.levels.get(key.level as usize) else {
                 continue;
@@ -2478,7 +3063,15 @@ impl Scene {
             }
             let pkg = packages.get(level.package);
             let count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
+            let mut class_cache = ClassPathCache::new(pkg);
             for export in 1..=count {
+                let Ok(entry) = pkg.object(export) else { continue };
+                if !class_cache
+                    .resolve(pkg, entry.class)
+                    .is_ok_and(|c| c == "Engine.Model")
+                {
+                    continue;
+                }
                 if crate::bsp::require_persistent_level_root(pkg, export, "Engine.Model").is_err() {
                     continue;
                 }
@@ -2725,28 +3318,352 @@ struct Collections {
     listed_twice: DetSet<i32>,
 }
 
+/// Cached outcome of visiting a single `Material` or `MaterialInstance` node in a parent chain so
+/// shared parent/master materials are not re-walked and their `Expressions` arrays are not re-scanned
+/// for every child `MaterialInstance` (100% deterministic; partial-error nodes are not cached).
+#[derive(Debug, Clone)]
+enum CachedMatStep {
+    LoadFailed(String),
+    NotYet {
+        class: String,
+        not_yet: NotYet,
+    },
+    Instance {
+        class: String,
+        textures: Vec<(String, Option<String>)>,
+        parent: Option<ObjRef>,
+        parent_path: Option<String>,
+    },
+    Base {
+        class: String,
+        two_sided: Option<bool>,
+        textures: Vec<(String, Option<String>)>,
+    },
+}
+
 /// The load in progress.
 struct Loader<'a> {
     defs: &'a mut DefStore,
     space: &'a mut ObjectSpace,
-    /// Class path -> its layout, where the store has one.
-    classes: DetMap<String, Option<ClassId>>,
+    /// `true` when `defs` has any installed overlay (disables direct tag fast path).
+    has_overlays: bool,
+    /// `true` when `level_paths` only indexed `StaticMesh`/`Texture2D`/`TextureCube` exports
+    /// (other classes fall back to a package scan in `in_levels`).
+    level_paths_filtered_only: bool,
+    /// Class path -> its reflection `ClassKey`, where the store has one (avoids laying out unrelated classes).
+    class_keys: DetMap<String, Option<ClassKey>>,
+    /// Base class path -> its reflection `ClassKey` (`base_class_key`).
+    base_keys: DetMap<String, ClassKey>,
     /// Base class path -> its layout (`base_class`).
     bases: DetMap<String, ClassId>,
     scene: Scene,
     /// Duplicate signatures of interactive-object components seen so far.
     signatures: DetSet<String>,
-    /// Mesh references already resolved by the package store, whose global fallback reads files on every call.
+    /// Mesh / cooked-texture references already resolved by `(package, reference)`.
     resolved: DetMap<(PackageId, i32), Resolved>,
-    /// Per level package: folded export path -> the exports at it, in export order (built on first use).
-    level_paths: DetMap<PackageId, DetMap<String, Vec<i32>>>,
+    /// Cross-package cache for pure external imports keyed by `(folded_path, import_class_name)`.
+    resolved_imports: FixedHashMap<(String, String), Resolved>,
+    /// Cached mesh paths keyed by `(package, reference)` once registered in `scene.meshes`.
+    mesh_paths: FixedHashMap<(PackageId, i32), String>,
+    /// Cached section-material paths keyed by `(package, reference)`.
+    section_material_cache: FixedHashMap<(PackageId, i32), Option<String>>,
+    /// Cached override material handles keyed by `(package, reference)`.
+    override_handle_cache: FixedHashMap<(PackageId, i32), ObjRef>,
+    /// Cached material paths keyed by `ObjRef` once registered in `scene.materials`.
+    material_paths: FixedHashMap<ObjRef, String>,
+    /// Cached single-node step results along material parent chains keyed by `ObjRef`.
+    material_steps: FixedHashMap<ObjRef, CachedMatStep>,
+    /// Per level package: folded export path -> the exports at it, in export order (lookup-only).
+    level_paths: DetMap<PackageId, FixedHashMap<String, Vec<i32>>>,
+    /// Per level index: pre-scanned export tables, class caches, and pre-parsed component/actor tags.
+    pre_scanned: Vec<Option<PreScannedLevel>>,
     /// Base `Material` objects whose cooked texture list has already been scanned into [`Scene::textures`].
     cooked_materials_done: DetSet<ObjRef>,
     /// In-level `StaticMesh` exports pre-decoded in parallel via [`decode_meshes_parallel`] before level walks.
     predecoded_meshes: DetMap<(PackageId, i32), Result<MeshAsset, AssetError>>,
+    /// Cached CDO defaults for `LevelStreaming*` classes (`None` = use slow `DefStore::load_export` path).
+    streaming_cdo_defaults: DetMap<String, Option<String>>,
+    /// Cached CDO defaults for `Engine.StaticMeshComponent` (`Some(None)` = use slow fallback).
+    smc_cdo_defaults: Option<Option<ComponentDefaults>>,
+    /// Cached archetype defaults for `(package, archetype_ref)` of `Engine.StaticMeshComponent`.
+    smc_archetype_defaults: DetMap<(PackageId, i32), Option<ComponentDefaults>>,
+    /// Cached CDO defaults per placed actor class (`None` = use slow fallback).
+    actor_cdo_defaults: DetMap<String, Option<ActorDefaults>>,
+    /// Cached archetype defaults per `(package, archetype_ref, class_path)` for placed actors.
+    actor_archetype_defaults: DetMap<(PackageId, i32, String), Option<ActorDefaults>>,
 }
 
-impl Loader<'_> {
+impl<'a> Loader<'a> {
+    fn new(
+        defs: &'a mut DefStore,
+        space: &'a mut ObjectSpace,
+        scene: Scene,
+        level_paths: DetMap<PackageId, FixedHashMap<String, Vec<i32>>>,
+    ) -> Self {
+        let has_overlays = defs.overlay_status(OverlayId::new(0)).is_some();
+        Loader {
+            defs,
+            space,
+            has_overlays,
+            level_paths_filtered_only: false,
+            class_keys: DetMap::new(),
+            base_keys: DetMap::new(),
+            bases: DetMap::new(),
+            scene,
+            signatures: DetSet::new(),
+            resolved: DetMap::new(),
+            resolved_imports: FixedHashMap::default(),
+            mesh_paths: FixedHashMap::default(),
+            section_material_cache: FixedHashMap::default(),
+            override_handle_cache: FixedHashMap::default(),
+            material_paths: FixedHashMap::default(),
+            material_steps: FixedHashMap::default(),
+            level_paths,
+            pre_scanned: Vec::new(),
+            cooked_materials_done: DetSet::new(),
+            predecoded_meshes: DetMap::new(),
+            streaming_cdo_defaults: DetMap::new(),
+            smc_cdo_defaults: None,
+            smc_archetype_defaults: DetMap::new(),
+            actor_cdo_defaults: DetMap::new(),
+            actor_archetype_defaults: DetMap::new(),
+        }
+    }
+
+    fn can_fast_read_package(&self, package: PackageId) -> bool {
+        if self.has_overlays || !matches!(self.defs.policy(), IdentityPolicy::FirstInScanOrder) {
+            return false;
+        }
+        let pkg = self.package(package);
+        self.defs.packages().paths_named(&pkg.name).len() == 1
+    }
+
+    /// Reads `PackageName` of a `LevelStreaming*` export directly from its tags + CDO defaults when eligible,
+    /// avoiding triggering global index / heap allocations before sublevels finish loading. Returns `Ok(None)` when
+    /// the export must fall back to [`DefStore::load_export`].
+    fn streaming_package_name_fast(
+        &mut self,
+        package: PackageId,
+        index: i32,
+        class: &str,
+        fast_pkg: bool,
+    ) -> Result<Option<String>, SceneError> {
+        if !fast_pkg {
+            return Ok(None);
+        }
+        let (archetype, rel_path, rooted_at_pkg) = {
+            let pkg = self.package(package);
+            let entry = pkg.object(index)?;
+            let rel = pkg.path_of(index)?;
+            let rooted = outermost_is_package_or_import(pkg, index)?;
+            (entry.archetype, rel, rooted)
+        };
+        if rooted_at_pkg || is_default_object_path(&rel_path) {
+            return Ok(None);
+        }
+        if self.defs.mode() != ParityMode::Reference
+            && archetype != 0
+            && !arch_is_exact_cdo(self.package(package), archetype, class)
+        {
+            return Ok(None);
+        }
+        let default_name = match self.streaming_cdo_defaults.get(class) {
+            Some(cached) => cached.clone(),
+            None => {
+                let computed = self.load_streaming_cdo_default(class)?;
+                self.streaming_cdo_defaults
+                    .insert(class.to_string(), computed.clone());
+                computed
+            }
+        };
+        let Some(default_name) = default_name else {
+            return Ok(None);
+        };
+        let pkg = self.package(package);
+        let Ok(tagged) = props::read_tagged(
+            pkg,
+            index,
+            PropertyPrefix::Ordinary.bytes(),
+            &NoArrayTypes,
+        ) else {
+            return Ok(None);
+        };
+        let mut found: Option<String> = None;
+        for entry in &tagged.entries {
+            if entry.name.eq_ignore_ascii_case("PackageName") {
+                if entry.index != 0 {
+                    return Ok(None);
+                }
+                match &entry.value {
+                    PropValue::Name(s) => found = Some(s.clone()),
+                    _ => return Ok(None),
+                }
+            }
+        }
+        Ok(Some(found.unwrap_or(default_name)))
+    }
+
+    fn load_streaming_cdo_default(&mut self, class: &str) -> Result<Option<String>, SceneError> {
+        let class_id = self.base_class(class)?;
+        let actor = self.base_class("Engine.Actor")?;
+        let component = self.base_class("Core.Component")?;
+        if self.space.classes.is_child_of(class_id, actor)
+            || self.space.classes.is_child_of(class_id, component)
+        {
+            return Ok(None);
+        }
+        let Ok(cdo) = self.defs.class_default(self.space, class) else {
+            return Ok(None);
+        };
+        match read(self.space, cdo, "PackageName") {
+            Ok(Some(Value::Name(n))) => Ok(Some(self.space.names.text(*n).to_string())),
+            _ => Ok(None),
+        }
+    }
+
+    fn ensure_smc_cdo_defaults(&mut self) -> Result<Option<ComponentDefaults>, SceneError> {
+        if let Some(cached) = &self.smc_cdo_defaults {
+            return Ok(cached.clone());
+        }
+        let smc_class = match self.base_class(STATIC_MESH_COMPONENT) {
+            Ok(c) => c,
+            Err(_) => {
+                self.smc_cdo_defaults = Some(None);
+                return Ok(None);
+            }
+        };
+        let actor_comp = match self.base_class("Engine.ActorComponent") {
+            Ok(c) => c,
+            Err(_) => {
+                self.smc_cdo_defaults = Some(None);
+                return Ok(None);
+            }
+        };
+        if !self.space.classes.is_child_of(smc_class, actor_comp) {
+            self.smc_cdo_defaults = Some(None);
+            return Ok(None);
+        }
+        let Ok(cdo) = self.defs.class_default(self.space, STATIC_MESH_COMPONENT) else {
+            self.smc_cdo_defaults = Some(None);
+            return Ok(None);
+        };
+        let parsed = read_component_defaults(self.space, cdo, None);
+        self.smc_cdo_defaults = Some(parsed.clone());
+        Ok(parsed)
+    }
+
+    fn smc_defaults_for(
+        &mut self,
+        package: PackageId,
+        archetype: i32,
+    ) -> Result<Option<ComponentDefaults>, SceneError> {
+        let Some(cdo_defaults) = self.ensure_smc_cdo_defaults()? else {
+            return Ok(None);
+        };
+        if self.defs.mode() == ParityMode::Reference || archetype == 0 {
+            return Ok(Some(cdo_defaults));
+        }
+        if let Some(cached) = self.smc_archetype_defaults.get(&(package, archetype)) {
+            return Ok(cached.clone());
+        }
+        let computed = if arch_is_exact_cdo(self.package(package), archetype, STATIC_MESH_COMPONENT) {
+            Some(cdo_defaults)
+        } else if self
+            .package(package)
+            .object(archetype)
+            .is_ok_and(|e| e.name.starts_with("Default__"))
+        {
+            None
+        } else {
+            match self.defs.resolve_ref(self.space, package, archetype) {
+                Ok(Some(arch_obj)) if self.defs.is_loaded(self.space, arch_obj) => {
+                    let smc_class = self.base_class(STATIC_MESH_COMPONENT)?;
+                    let arch_class = self.space.heap.get(arch_obj)?.class;
+                    if self.space.classes.is_child_of(smc_class, arch_class) {
+                        read_component_defaults(self.space, arch_obj, Some(&cdo_defaults))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        };
+        self.smc_archetype_defaults
+            .insert((package, archetype), computed.clone());
+        Ok(computed)
+    }
+
+    fn ensure_actor_cdo_defaults(
+        &mut self,
+        class_path: &str,
+    ) -> Result<Option<ActorDefaults>, SceneError> {
+        if let Some(&cached) = self.actor_cdo_defaults.get(class_path) {
+            return Ok(cached);
+        }
+        if class_path.contains("CollectionActor") {
+            self.actor_cdo_defaults.insert(class_path.to_string(), None);
+            return Ok(None);
+        }
+        let computed = (|| -> Option<ActorDefaults> {
+            let class_id = self.base_class(class_path).ok()?;
+            let actor_id = self.base_class("Engine.Actor").ok()?;
+            if !self.space.classes.is_child_of(class_id, actor_id) {
+                return None;
+            }
+            let cdo = self.defs.class_default(self.space, class_path).ok()?;
+            let pose = actor_pose(self.space, cdo).ok()?;
+            let hidden = read_bool(self.space, cdo, "bHidden").ok()?;
+            Some(ActorDefaults { pose, hidden })
+        })();
+        self.actor_cdo_defaults
+            .insert(class_path.to_string(), computed);
+        Ok(computed)
+    }
+
+    fn actor_defaults_for(
+        &mut self,
+        package: PackageId,
+        class_path: &str,
+        archetype: i32,
+    ) -> Result<Option<ActorDefaults>, SceneError> {
+        let Some(cdo_defaults) = self.ensure_actor_cdo_defaults(class_path)? else {
+            return Ok(None);
+        };
+        if self.defs.mode() == ParityMode::Reference || archetype == 0 {
+            return Ok(Some(cdo_defaults));
+        }
+        let key = (package, archetype, class_path.to_string());
+        if let Some(&cached) = self.actor_archetype_defaults.get(&key) {
+            return Ok(cached);
+        }
+        let computed = if arch_is_exact_cdo(self.package(package), archetype, class_path) {
+            Some(cdo_defaults)
+        } else if self
+            .package(package)
+            .object(archetype)
+            .is_ok_and(|e| e.name.starts_with("Default__"))
+        {
+            None
+        } else {
+            match self.defs.resolve_ref(self.space, package, archetype) {
+                Ok(Some(arch_obj)) if self.defs.is_loaded(self.space, arch_obj) => {
+                    let class_id = self.base_class(class_path)?;
+                    let arch_class = self.space.heap.get(arch_obj)?.class;
+                    if self.space.classes.is_child_of(class_id, arch_class) {
+                        let pose = actor_pose(self.space, arch_obj).ok();
+                        let hidden = read_bool(self.space, arch_obj, "bHidden").ok();
+                        pose.zip(hidden).map(|(pose, hidden)| ActorDefaults { pose, hidden })
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        };
+        self.actor_archetype_defaults.insert(key, computed);
+        Ok(computed)
+    }
+
     // ------------------------------------------------------------------------------------------------- levels
 
     /// The persistent level and every level a `LevelStreaming*` object names, breadth first, each once (folded).
@@ -2789,28 +3706,163 @@ impl Loader<'_> {
                 name: name.clone(),
                 package,
             });
+            let pkg_arc = self.defs.packages().shared(package);
+            // Pre-load unloaded script packages referenced by this level's class imports (plus `Engine`/`Core`)
+            // concurrently so LZO decompression runs in parallel, while adopting each package strictly on demand
+            // in exact export/reflection order.
+            {
+                let store = self.defs.packages();
+                let mut script_paths: Vec<PathBuf> = Vec::new();
+                let mut queued_scripts: DetSet<PathBuf> = DetSet::new();
+                let mut maybe_queue = |pkg_name: &str| {
+                    let Ok(parsed_pkg) = PackageName::parse(pkg_name) else {
+                        return;
+                    };
+                    let paths = store.paths_named(parsed_pkg.as_str());
+                    if paths.len() != 1 {
+                        return;
+                    }
+                    let path = &paths[0];
+                    if preloaded.contains_key(path) || !queued_scripts.insert(path.clone()) {
+                        return;
+                    }
+                    if matches!(store.loaded_named(&parsed_pkg), Ok(None)) {
+                        script_paths.push(path.clone());
+                    }
+                };
+                maybe_queue("Engine");
+                maybe_queue("Core");
+                for (i, imp) in pkg_arc.imports.iter().enumerate() {
+                    if imp.class_name != "Class" {
+                        continue;
+                    }
+                    let Ok(mut cur) = i32::try_from(i + 1).map(|v| -v) else {
+                        break;
+                    };
+                    for _ in 0..ow_package::package::MAX_OUTER_DEPTH {
+                        let Ok(obj) = pkg_arc.object(cur) else {
+                            break;
+                        };
+                        if obj.outer == 0 {
+                            maybe_queue(&obj.name);
+                            break;
+                        }
+                        if obj.outer > 0 {
+                            break;
+                        }
+                        cur = obj.outer;
+                    }
+                }
+                if script_paths.len() > 1 {
+                    let mut sized: Vec<(u64, usize, PathBuf)> = script_paths
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, p)| {
+                            let bytes = std::fs::metadata(&p).map_or(0, |m| m.len());
+                            (bytes, i, p)
+                        })
+                        .collect();
+                    sized.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                    let scheduled: Vec<PathBuf> = sized.into_iter().map(|(_, _, p)| p).collect();
+                    let loaded = parallel_map(&scheduled, |path| Package::load(path));
+                    for (path, res) in scheduled.into_iter().zip(loaded) {
+                        if let Ok(pkg) = res {
+                            preloaded.insert(path, pkg);
+                        }
+                    }
+                }
+            }
+            // Adopt `Engine` and `Core` in exact lookup order if pre-loaded.
+            for core_name in ["Engine", "Core"] {
+                let adopt_pkg = {
+                    let paths = self.defs.packages().paths_named(core_name);
+                    if paths.len() == 1 {
+                        preloaded.remove(&paths[0])
+                    } else {
+                        None
+                    }
+                };
+                if let Some(pkg) = adopt_pkg {
+                    self.defs.code_mut().1.adopt(pkg)?;
+                }
+            }
             // Looked up once a level has loaded, so a missing map is reported as such.
-            let streaming = self.base_class("Engine.LevelStreaming")?;
-            let count = self.package(package).exports.len();
+            let streaming = self.base_class_key("Engine.LevelStreaming")?;
+            let fast_pkg = self.can_fast_read_package(package);
+            let count = pkg_arc.exports.len();
+            let mut class_cache = ClassPathCache::new(&pkg_arc);
+            // Cache `is_child_of(class_ref, streaming)` per distinct class_ref in this package so
+            // tight export loops touch reflection at most once per unique class.
+            let mut is_streaming_by_import: Vec<Option<bool>> = vec![None; pkg_arc.imports.len()];
+            let mut is_streaming_by_export: DetMap<i32, bool> = DetMap::new();
             for index in 1..=i32::try_from(count).unwrap_or(i32::MAX) {
-                let class = self.class_of(package, index)?;
-                if !self.is_child(&class, streaming)? {
+                let class_ref = pkg_arc.object(index)?.class;
+                let cached = if class_ref == 0 {
+                    Some(false)
+                } else if class_ref < 0 {
+                    usize::try_from(-(i64::from(class_ref) + 1))
+                        .ok()
+                        .and_then(|s| is_streaming_by_import.get(s).copied().flatten())
+                } else {
+                    is_streaming_by_export.get(&class_ref).copied()
+                };
+                let is_streaming = match cached {
+                    Some(b) => b,
+                    None => {
+                        let class_str = class_cache.resolve(&pkg_arc, class_ref)?.to_string();
+                        if let Some((pkg_prefix, _)) = class_str.split_once('.') {
+                            let adopt_pkg = {
+                                let paths = self.defs.packages().paths_named(pkg_prefix);
+                                if paths.len() == 1 {
+                                    preloaded.remove(&paths[0])
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some(pkg) = adopt_pkg {
+                                self.defs.code_mut().1.adopt(pkg)?;
+                            }
+                        }
+                        let b = self.is_child_key(&class_str, streaming)?;
+                        if class_ref < 0
+                            && let Ok(s) = usize::try_from(-(i64::from(class_ref) + 1))
+                            && s < is_streaming_by_import.len()
+                        {
+                            is_streaming_by_import[s] = Some(b);
+                        } else if class_ref > 0 {
+                            is_streaming_by_export.insert(class_ref, b);
+                        }
+                        b
+                    }
+                };
+                if !is_streaming {
                     continue;
                 }
-                let o =
-                    self.defs
-                        .load_export(self.space, package, index, PropertyPrefix::Ordinary)?;
-                let sub = match read(self.space, o, "PackageName") {
-                    Ok(Some(Value::Name(n))) => Ok(self.space.names.text(*n).to_string()),
-                    Ok(Some(v)) => Err(format!("PackageName is a {}, not a name", v.kind_name())),
-                    Ok(None) => Err("the class declares no PackageName".to_string()),
-                    Err(reason) => Err(reason),
-                };
-                let sub = match sub {
-                    Ok(sub) => sub,
-                    Err(reason) => {
-                        let path = self.package(package).path_of(index)?;
-                        return Err(bad(&format!("{name}:{path}"), &reason));
+                let class_str = class_cache.resolve(&pkg_arc, class_ref)?.to_string();
+                let sub = match self.streaming_package_name_fast(package, index, &class_str, fast_pkg)? {
+                    Some(sub) => sub,
+                    None => {
+                        let o = self.defs.load_export(
+                            self.space,
+                            package,
+                            index,
+                            PropertyPrefix::Ordinary,
+                        )?;
+                        let sub = match read(self.space, o, "PackageName") {
+                            Ok(Some(Value::Name(n))) => Ok(self.space.names.text(*n).to_string()),
+                            Ok(Some(v)) => {
+                                Err(format!("PackageName is a {}, not a name", v.kind_name()))
+                            }
+                            Ok(None) => Err("the class declares no PackageName".to_string()),
+                            Err(reason) => Err(reason),
+                        };
+                        match sub {
+                            Ok(sub) => sub,
+                            Err(reason) => {
+                                let path = pkg_arc.path_of(index)?;
+                                return Err(bad(&format!("{name}:{path}"), &reason));
+                            }
+                        }
                     }
                 };
                 if sub != "None" {
@@ -2867,11 +3919,13 @@ impl Loader<'_> {
         Ok(())
     }
 
-    /// Pre-builds per-level path tables and decodes unique in-level `StaticMesh` exports referenced by placed or
-    /// collection `StaticMeshComponent`s concurrently across bounded `std::thread::scope` workers.
+    /// Pre-builds per-level path tables, pre-scans level exports & component/actor tags, and decodes unique in-level
+    /// `StaticMesh` exports referenced by placed or collection `StaticMeshComponent`s concurrently across bounded
+    /// `std::thread::scope` workers.
     ///
     /// Pure read-only pass over the already-loaded level `Arc<Package>`s: never mutates `PackageStore`, `DefStore`,
-    /// or `ObjectSpace`, and hands decoded `MeshAsset`s to [`Loader::mesh`] in exact original export order.
+    /// or `ObjectSpace`, and hands pre-scanned metadata and decoded `MeshAsset`s to [`Loader::level`] and
+    /// [`Loader::mesh`] in exact ascending level and export order.
     fn predecode_level_meshes(&mut self) {
         if self.scene.levels.is_empty() {
             return;
@@ -2883,72 +3937,140 @@ impl Loader<'_> {
             .map(|l| (l.package, self.defs.packages().shared(l.package)))
             .collect();
 
-        // Single fused read-only parallel pass over loaded levels: builds folded export path tables (`level_paths`)
-        // and collects StaticMeshComponent mesh references that will be placed.
-        let scanned: Vec<(Option<DetMap<String, Vec<i32>>>, Vec<(PackageId, i32)>)> =
-            parallel_map(&level_pkgs, |(pid, pkg)| {
-                let mut index_map: DetMap<String, Vec<i32>> = DetMap::new();
-                let mut path_table_ok = true;
-                let mut refs = Vec::new();
-                let count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
-                for index in 1..=count {
-                    let path = match pkg.path_of(index) {
-                        Ok(p) => {
-                            if path_table_ok {
-                                index_map.entry(p.to_ascii_lowercase()).or_default().push(index);
-                            }
-                            p
+        // Single fused read-only parallel pass over all loaded levels: builds folded export path tables
+        // (`level_paths`), caches class paths, counts `TerrainComponent` children, indexes collection actors and
+        // `TheWorld.PersistentLevel.*` exports, pre-parses `StaticMeshComponent` / placed actor / preview tags, and
+        // collects `StaticMesh` references for parallel decoding.
+        let scanned: Vec<(
+            Option<FixedHashMap<String, Vec<i32>>>,
+            PreScannedLevel,
+            Vec<(PackageId, i32)>,
+        )> = parallel_map(&level_pkgs, |(pid, pkg)| {
+            let mut index_map: FixedHashMap<String, Vec<i32>> = FixedHashMap::default();
+            let mut path_table_ok = true;
+            let mut refs = Vec::new();
+            let mut class_cache = ClassPathCache::new(pkg);
+            let mut collection_exports = Vec::new();
+            let mut level_exports = Vec::new();
+            let mut preparsed_components: FixedHashMap<i32, PreParsedComponent> =
+                FixedHashMap::default();
+            let mut preparsed_actors: FixedHashMap<i32, PreParsedActor> = FixedHashMap::default();
+            let mut preparsed_previews: FixedHashMap<i32, Result<Option<i32>, String>> =
+                FixedHashMap::default();
+            let mut terrain_component_counts: FixedHashMap<i32, u32> = FixedHashMap::default();
+            let mut first_error: Option<(i32, PackageError)> = None;
+
+            let count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
+            for index in 1..=count {
+                let entry = match pkg.object(index) {
+                    Ok(e) => e,
+                    Err(err) => {
+                        if first_error.is_none() {
+                            first_error = Some((index, err));
                         }
-                        Err(_) => {
-                            path_table_ok = false;
-                            continue;
+                        path_table_ok = false;
+                        continue;
+                    }
+                };
+                let class_str = match class_cache.resolve(pkg, entry.class) {
+                    Ok(c) => c,
+                    Err(err) => {
+                        if first_error.is_none() {
+                            first_error = Some((index, err));
                         }
-                    };
-                    if !path.starts_with(LEVEL_PREFIX) {
+                        path_table_ok = false;
                         continue;
                     }
-                    let Ok(entry) = pkg.object(index) else {
-                        continue;
-                    };
-                    if entry.class == 0 || entry.outer <= 0 {
-                        continue;
-                    }
-                    let Ok(class) = pkg.path_of(entry.class) else {
-                        continue;
-                    };
-                    if class != STATIC_MESH_COMPONENT {
-                        continue;
-                    }
-                    let Ok(owner_entry) = pkg.object(entry.outer) else {
-                        continue;
-                    };
-                    if owner_entry.class == 0 {
-                        continue;
-                    }
-                    let Ok(owner_class) = pkg.path_of(owner_entry.class) else {
-                        continue;
-                    };
-                    if owner_class != MESH_COLLECTION
-                        && !PLACED_OWNER_CLASSES.contains(&owner_class.as_str())
-                    {
-                        continue;
-                    }
-                    if let Ok(tags) = own_tags(pkg, index) {
-                        if let Some(mesh_ref) = tags.static_mesh {
-                            if mesh_ref != 0 {
-                                refs.push((*pid, mesh_ref));
-                            }
-                        }
-                    }
+                };
+                if class_str == MESH_COLLECTION {
+                    collection_exports.push(index);
+                } else if class_str == "Engine.TerrainComponent" && entry.outer > 0 {
+                    let n = terrain_component_counts.entry(entry.outer).or_insert(0);
+                    *n = n.saturating_add(1);
                 }
-                (path_table_ok.then_some(index_map), refs)
-            });
+
+                let path = match pkg.path_of(index) {
+                    Ok(p) => {
+                        if path_table_ok {
+                            index_map
+                                .entry(p.to_ascii_lowercase())
+                                .or_default()
+                                .push(index);
+                        }
+                        p
+                    }
+                    Err(err) => {
+                        if first_error.is_none() {
+                            first_error = Some((index, err));
+                        }
+                        path_table_ok = false;
+                        continue;
+                    }
+                };
+
+                if !path.starts_with(LEVEL_PREFIX) {
+                    continue;
+                }
+
+                // Pre-parse placed component / actor / preview tags in parallel on this worker thread.
+                let is_smc = class_str == STATIC_MESH_COMPONENT;
+                let is_placed_owner = PLACED_OWNER_CLASSES.contains(&class_str);
+                let is_preview_owner = PREVIEW_OWNER_CLASSES.contains(&class_str);
+                let is_level_actor_candidate = is_placed_owner
+                    || class_str == "Engine.PlayerStart"
+                    || class_str == "Engine.Terrain";
+
+                if is_smc {
+                    let parsed = parse_component_tags_fast(pkg, index);
+                    if let Some(mesh_ref) = parsed.static_mesh
+                        && mesh_ref != 0
+                        && entry.outer > 0
+                        && let Ok(owner_class) = class_cache.class_of(pkg, entry.outer)
+                        && (owner_class == MESH_COLLECTION
+                            || PLACED_OWNER_CLASSES.contains(&owner_class))
+                    {
+                        refs.push((*pid, mesh_ref));
+                    }
+                    preparsed_components.insert(index, parsed);
+                } else if is_level_actor_candidate && entry.outer > 0 {
+                    if class_cache
+                        .class_of(pkg, entry.outer)
+                        .is_ok_and(|c| c == "Engine.Level")
+                    {
+                        preparsed_actors.insert(index, parse_actor_tags_fast(pkg, index));
+                    }
+                } else if is_preview_owner {
+                    preparsed_previews.insert(index, preview_mesh(pkg, index));
+                }
+
+                level_exports.push(LevelExportRecord {
+                    export: index,
+                    class_ref: entry.class,
+                    outer: entry.outer,
+                    path,
+                });
+            }
+
+            let pre = PreScannedLevel {
+                class_cache,
+                collection_exports,
+                level_exports,
+                preparsed_components,
+                preparsed_actors,
+                preparsed_previews,
+                terrain_component_counts,
+                first_error,
+            };
+            (path_table_ok.then_some(index_map), pre, refs)
+        });
 
         let mut per_level_refs: Vec<Vec<(PackageId, i32)>> = Vec::with_capacity(scanned.len());
-        for ((id, _), (table, refs)) in level_pkgs.iter().zip(scanned) {
+        self.pre_scanned = Vec::with_capacity(scanned.len());
+        for ((id, _), (table, pre, refs)) in level_pkgs.iter().zip(scanned) {
             if let Some(table) = table {
                 self.level_paths.insert(*id, table);
             }
+            self.pre_scanned.push(Some(pre));
             per_level_refs.push(refs);
         }
 
@@ -2983,12 +4105,241 @@ impl Loader<'_> {
     fn level(&mut self, level: usize) -> Result<(), SceneError> {
         let level_key = u32::try_from(level).unwrap_or(u32::MAX);
         let package = self.scene.levels[level].package;
-        let count = i32::try_from(self.package(package).exports.len()).unwrap_or(i32::MAX);
-        let player_start = self.base_class("Engine.PlayerStart")?;
-        let light = self.base_class("Engine.LightComponent")?;
-        let terrain = self.base_class("Engine.Terrain")?;
+        let player_start = self.base_class_key("Engine.PlayerStart")?;
+        let light = self.base_class_key("Engine.LightComponent")?;
+        let terrain = self.base_class_key("Engine.Terrain")?;
+        let fast_pkg = self.can_fast_read_package(package);
+
+        let pre = self.pre_scanned.get_mut(level).and_then(Option::take);
+        let Some(pre) = pre else {
+            return self.level_unscanned(level, level_key, package, player_start, light, terrain);
+        };
+        if pre.first_error.is_some() {
+            // Preserve exact per-export error order on packages with malformed export/class/path tables.
+            return self.level_unscanned(level, level_key, package, player_start, light, terrain);
+        }
 
         // Collection tails first: they pose components that come before them in export order.
+        let mut collections = Collections::default();
+        for &index in &pre.collection_exports {
+            match self.collection(package, index) {
+                Ok((hidden, entries)) => {
+                    collections.hidden.insert(index, hidden);
+                    for (component, entry) in entries {
+                        // A component two entries list has no one pose. The tool stops there
+                        // (`prepare_level.py` `Scene.build`, "Duplicate collection component"); here it
+                        // is a gap, and `placement` excludes the component.
+                        if collections.poses.insert(component, entry).is_some()
+                            && collections.listed_twice.insert(component)
+                        {
+                            let path = self.package(package).path_of(component)?;
+                            self.scene.gaps.push(Gap {
+                                part: GapPart::Collection,
+                                object: format!("{}:{path}", self.scene.levels[level].name),
+                                not_yet: NotYet::not_read(
+                                    "a component two StaticMeshCollectionActor entries list",
+                                    RECORD,
+                                ),
+                            });
+                        }
+                    }
+                }
+                Err(reason) => {
+                    let path = self.package(package).path_of(index)?;
+                    self.scene.gaps.push(Gap {
+                        part: GapPart::Collection,
+                        object: format!("{}:{path}", self.scene.levels[level].name),
+                        not_yet: NotYet::not_read(
+                            "StaticMeshCollectionActor tail outside the recorded layout",
+                            RECORD,
+                        ),
+                    });
+                    collections.broken.insert(index, reason);
+                }
+            }
+        }
+
+        let pkg_arc = self.defs.packages().shared(package);
+        let mut kind_by_import: Vec<Option<LevelExportKind>> = vec![None; pkg_arc.imports.len()];
+        let mut kind_by_export: DetMap<i32, LevelExportKind> = DetMap::new();
+
+        for rec in &pre.level_exports {
+            let key = ExportKey {
+                level: level_key,
+                export: rec.export,
+            };
+            let class_str = match pre.class_cache.get_cached(rec.class_ref) {
+                Some(Ok(c)) => c,
+                Some(Err(e)) => return Err(e.into()),
+                None => return Err(self.class_of(package, rec.export).unwrap_err()),
+            };
+            let cached_kind = if rec.class_ref == 0 {
+                Some(LevelExportKind::Ignore)
+            } else if rec.class_ref < 0 {
+                usize::try_from(-(i64::from(rec.class_ref) + 1))
+                    .ok()
+                    .and_then(|s| kind_by_import.get(s).copied().flatten())
+            } else {
+                kind_by_export.get(&rec.class_ref).copied()
+            };
+            let kind = match cached_kind {
+                Some(k) => k,
+                None => {
+                    let k = if class_str == STATIC_MESH_COMPONENT {
+                        LevelExportKind::StaticMeshComponent
+                    } else if self.is_child_key(class_str, light)? {
+                        LevelExportKind::Light
+                    } else if self.is_child_key(class_str, player_start)? {
+                        LevelExportKind::PlayerStart
+                    } else if self.is_child_key(class_str, terrain)? {
+                        LevelExportKind::Terrain
+                    } else if class_str == "Engine.Model" {
+                        LevelExportKind::Model
+                    } else if class_str == "Engine.ModelComponent" {
+                        LevelExportKind::ModelComponent
+                    } else {
+                        LevelExportKind::Ignore
+                    };
+                    if rec.class_ref < 0
+                        && let Ok(s) = usize::try_from(-(i64::from(rec.class_ref) + 1))
+                        && s < kind_by_import.len()
+                    {
+                        kind_by_import[s] = Some(k);
+                    } else if rec.class_ref > 0 {
+                        kind_by_export.insert(rec.class_ref, k);
+                    }
+                    k
+                }
+            };
+            match kind {
+                LevelExportKind::Ignore => {}
+                LevelExportKind::StaticMeshComponent => {
+                    self.component_fast(
+                        level,
+                        key,
+                        &rec.path,
+                        rec.outer,
+                        &collections,
+                        &pre,
+                        fast_pkg,
+                    )?;
+                }
+                LevelExportKind::Light => {
+                    let in_collection = if rec.outer > 0 {
+                        let outer_cls = pkg_arc.object(rec.outer)?.class;
+                        match pre.class_cache.get_cached(outer_cls) {
+                            Some(Ok(c)) => c == LIGHT_COLLECTION,
+                            Some(Err(e)) => return Err(e.into()),
+                            None => self.class_of(package, rec.outer)? == LIGHT_COLLECTION,
+                        }
+                    } else {
+                        false
+                    };
+                    let mut n = self
+                        .scene
+                        .lights
+                        .get(class_str)
+                        .copied()
+                        .unwrap_or_default();
+                    n.total = n.total.saturating_add(1);
+                    n.in_collections = n.in_collections.saturating_add(u32::from(in_collection));
+                    self.scene.lights.insert(class_str.to_string(), n);
+                }
+                LevelExportKind::PlayerStart => {
+                    let pose = self.read_placed_actor_pose_fast_or_load(
+                        package,
+                        rec.export,
+                        class_str,
+                        rec.outer,
+                        &rec.path,
+                        &pre,
+                        fast_pkg,
+                    )?;
+                    self.scene.player_starts.insert(
+                        key,
+                        PlayerStart {
+                            path: rec.path.clone(),
+                            class: class_str.to_string(),
+                            pose,
+                        },
+                    );
+                }
+                LevelExportKind::Terrain => {
+                    let pose = self.read_placed_actor_pose_fast_or_load(
+                        package,
+                        rec.export,
+                        class_str,
+                        rec.outer,
+                        &rec.path,
+                        &pre,
+                        fast_pkg,
+                    )?;
+                    let components = pre
+                        .terrain_component_counts
+                        .get(&key.export)
+                        .copied()
+                        .unwrap_or(0);
+                    self.scene.terrains.insert(
+                        key,
+                        TerrainActor {
+                            path: rec.path.clone(),
+                            pose,
+                            components,
+                        },
+                    );
+                    self.scene.gaps.push(Gap {
+                        part: GapPart::Terrain,
+                        object: format!("{}:{}", self.scene.levels[level].name, rec.path),
+                        not_yet: NotYet::layer_absent(
+                            "terrain height and layer data",
+                            "an ow-assets Terrain reader",
+                            RECORD,
+                        ),
+                    });
+                }
+                LevelExportKind::Model | LevelExportKind::ModelComponent => {
+                    let first = !self.scene.models.contains_key(&level_key);
+                    let mut m = self
+                        .scene
+                        .models
+                        .get(&level_key)
+                        .copied()
+                        .unwrap_or_default();
+                    if kind == LevelExportKind::Model {
+                        m.models = m.models.saturating_add(1);
+                    } else {
+                        m.components = m.components.saturating_add(1);
+                    }
+                    self.scene.models.insert(level_key, m);
+                    if first {
+                        self.scene.gaps.push(Gap {
+                            part: GapPart::Bsp,
+                            object: self.scene.levels[level].name.clone(),
+                            not_yet: NotYet::layer_absent(
+                                "BSP model geometry",
+                                "an ow-assets Model reader",
+                                RECORD,
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Fallback path for [`Loader::level`] when pre-scanning was skipped or encountered a package table error,
+    /// preserving exact per-export error reporting.
+    fn level_unscanned(
+        &mut self,
+        level: usize,
+        level_key: u32,
+        package: PackageId,
+        player_start: ClassKey,
+        light: ClassKey,
+        terrain: ClassKey,
+    ) -> Result<(), SceneError> {
+        let count = i32::try_from(self.package(package).exports.len()).unwrap_or(i32::MAX);
         let mut collections = Collections::default();
         for index in 1..=count {
             if self.class_of(package, index)? != MESH_COLLECTION {
@@ -2998,9 +4349,6 @@ impl Loader<'_> {
                 Ok((hidden, entries)) => {
                     collections.hidden.insert(index, hidden);
                     for (component, entry) in entries {
-                        // A component two entries list has no one pose. The tool stops there
-                        // (`prepare_level.py` `Scene.build`, "Duplicate collection component"); here it
-                        // is a gap, and `placement` excludes the component.
                         if collections.poses.insert(component, entry).is_some()
                             && collections.listed_twice.insert(component)
                         {
@@ -3043,7 +4391,7 @@ impl Loader<'_> {
             }
             if class == STATIC_MESH_COMPONENT {
                 self.component(level, key, &path, &collections)?;
-            } else if self.is_child(&class, light)? {
+            } else if self.is_child_key(&class, light)? {
                 let outer = self.package(package).object(index)?.outer;
                 let in_collection = outer > 0 && self.class_of(package, outer)? == LIGHT_COLLECTION;
                 let mut n = self
@@ -3055,7 +4403,7 @@ impl Loader<'_> {
                 n.total = n.total.saturating_add(1);
                 n.in_collections = n.in_collections.saturating_add(u32::from(in_collection));
                 self.scene.lights.insert(class, n);
-            } else if self.is_child(&class, player_start)? {
+            } else if self.is_child_key(&class, player_start)? {
                 let o = self.defs.load_export(
                     self.space,
                     package,
@@ -3066,7 +4414,7 @@ impl Loader<'_> {
                 self.scene
                     .player_starts
                     .insert(key, PlayerStart { path, class, pose });
-            } else if self.is_child(&class, terrain)? {
+            } else if self.is_child_key(&class, terrain)? {
                 self.terrain(level, key, &path)?;
             } else if class == "Engine.Model" || class == "Engine.ModelComponent" {
                 let first = !self.scene.models.contains_key(&level_key);
@@ -3098,7 +4446,308 @@ impl Loader<'_> {
         Ok(())
     }
 
+    fn read_placed_actor_pose_fast_or_load(
+        &mut self,
+        package: PackageId,
+        export: i32,
+        class_path: &str,
+        outer: i32,
+        path: &str,
+        pre: &PreScannedLevel,
+        fast_pkg: bool,
+    ) -> Result<ActorPose, SceneError> {
+        if fast_pkg
+            && outer > 0
+            && !is_default_object_path(path)
+            && let Some(actor_res) = self.read_actor_fast(package, export, class_path, outer, pre)?
+        {
+            return Ok(actor_res.pose);
+        }
+        let o =
+            self.defs
+                .load_export(self.space, package, export, PropertyPrefix::PlacedActor)?;
+        actor_pose(self.space, o).map_err(|reason| bad(path, &reason))
+    }
+
+    fn read_actor_fast(
+        &mut self,
+        package: PackageId,
+        export: i32,
+        class_path: &str,
+        outer: i32,
+        pre: &PreScannedLevel,
+    ) -> Result<Option<ActorDefaults>, SceneError> {
+        let outer_is_level = {
+            let pkg = self.package(package);
+            outer > 0
+                && pkg
+                    .object(outer)
+                    .ok()
+                    .and_then(|e| pre.class_cache.get_cached(e.class))
+                    .is_some_and(|r| r.is_ok_and(|c| c == "Engine.Level"))
+        };
+        if !outer_is_level {
+            return Ok(None);
+        }
+        let (archetype, rooted_at_pkg) = {
+            let pkg = self.package(package);
+            let entry = pkg.object(export)?;
+            let rooted = outermost_is_package_or_import(pkg, export)?;
+            (entry.archetype, rooted)
+        };
+        if rooted_at_pkg {
+            return Ok(None);
+        }
+        let parsed = match pre.preparsed_actors.get(&export).copied() {
+            Some(p) => p,
+            None => parse_actor_tags_fast(self.package(package), export),
+        };
+        if parsed.needs_fallback {
+            return Ok(None);
+        }
+        let Some(defaults) = self.actor_defaults_for(package, class_path, archetype)? else {
+            return Ok(None);
+        };
+        Ok(Some(ActorDefaults {
+            pose: ActorPose {
+                location: parsed.location.unwrap_or(defaults.pose.location),
+                rotation: parsed.rotation.unwrap_or(defaults.pose.rotation),
+                draw_scale: parsed.draw_scale.unwrap_or(defaults.pose.draw_scale),
+                draw_scale3d: parsed.draw_scale3d.unwrap_or(defaults.pose.draw_scale3d),
+            },
+            hidden: parsed.b_hidden.unwrap_or(defaults.hidden),
+        }))
+    }
+
     // --------------------------------------------------------------------------------------------- placements
+
+    /// Fast component placement backed by parallel pre-parsed component/actor tags and cached archetype/CDO defaults;
+    /// falls back to [`Loader::component`] for any edge case (overlays, non-unique files, broken tags/archetypes).
+    #[allow(clippy::too_many_arguments)]
+    fn component_fast(
+        &mut self,
+        level: usize,
+        key: ExportKey,
+        path: &str,
+        outer: i32,
+        collections: &Collections,
+        pre: &PreScannedLevel,
+        fast_pkg: bool,
+    ) -> Result<(), SceneError> {
+        match self.placement_fast(level, key, path, outer, collections, pre, fast_pkg) {
+            Ok(Some(p)) => {
+                self.scene.placements.insert(key, p);
+                Ok(())
+            }
+            Ok(None) => self.component(level, key, path, collections),
+            Err(Skip::Excluded(reason)) => {
+                self.scene.excluded.insert(
+                    key,
+                    Excluded {
+                        path: path.to_string(),
+                        reason,
+                    },
+                );
+                Ok(())
+            }
+            Err(Skip::Fatal(e)) => Err(e),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn placement_fast(
+        &mut self,
+        level: usize,
+        key: ExportKey,
+        path: &str,
+        outer: i32,
+        collections: &Collections,
+        pre: &PreScannedLevel,
+        fast_pkg: bool,
+    ) -> Result<Option<Placement>, Skip> {
+        if !fast_pkg || is_default_object_path(path) {
+            return Ok(None);
+        }
+        let package = self.scene.levels[level].package;
+        let Some(parsed) = pre.preparsed_components.get(&key.export) else {
+            return Ok(None);
+        };
+        if parsed.needs_fallback {
+            return Ok(None);
+        }
+        let (archetype, rooted_at_pkg) = {
+            let pkg = self.package(package);
+            let entry = pkg.object(key.export)?;
+            let rooted = outermost_is_package_or_import(pkg, key.export)?;
+            (entry.archetype, rooted)
+        };
+        if rooted_at_pkg {
+            return Ok(None);
+        }
+
+        let mesh = match parsed.static_mesh {
+            Some(r) if r != 0 => r,
+            _ => return Err(Skip::Excluded(Exclusion::NoStaticMesh)),
+        };
+        let owner_class = if outer > 0 {
+            let outer_cls_ref = self.package(package).object(outer)?.class;
+            match pre.class_cache.get_cached(outer_cls_ref) {
+                Some(Ok(c)) => c.to_string(),
+                Some(Err(e)) => return Err(e.into()),
+                None => self.class_of(package, outer)?,
+            }
+        } else {
+            String::from("None")
+        };
+
+        // Check exclusion predicates before resolving component archetype or owner actor defaults so unsupported
+        // owners (e.g. KActor, Perch, Emitter) never trigger wasted DefStore archetype prefetches.
+        if collections.listed_twice.contains(&key.export) {
+            return Err(Skip::Excluded(Exclusion::CollectionUnreadable(
+                "listed by two collection entries".to_string(),
+            )));
+        }
+        let col_entry = collections.poses.get(&key.export).copied();
+        if col_entry.is_none() {
+            if let Some(reason) = collections.broken.get(&outer) {
+                return Err(Skip::Excluded(Exclusion::CollectionUnreadable(
+                    reason.clone(),
+                )));
+            } else if PREVIEW_OWNER_CLASSES.contains(&owner_class.as_str()) {
+                let preview = match pre.preparsed_previews.get(&outer) {
+                    Some(res) => res.clone().map_err(Skip::load_failed)?,
+                    None => preview_mesh(self.package(package), outer).map_err(Skip::load_failed)?,
+                };
+                return Err(Skip::Excluded(if preview == Some(key.export) {
+                    Exclusion::MissionItemPreview
+                } else {
+                    Exclusion::UnsupportedOwner(owner_class)
+                }));
+            } else if !PLACED_OWNER_CLASSES.contains(&owner_class.as_str()) {
+                return Err(Skip::Excluded(Exclusion::UnsupportedOwner(owner_class)));
+            }
+        }
+
+        let Some(comp_defaults) = self.smc_defaults_for(package, archetype)? else {
+            return Ok(None);
+        };
+        let component_pose = ComponentPose {
+            translation: parsed.translation.unwrap_or(comp_defaults.pose.translation),
+            rotation: parsed.rotation.unwrap_or(comp_defaults.pose.rotation),
+            scale: parsed.scale.unwrap_or(comp_defaults.pose.scale),
+            scale3d: parsed.scale3d.unwrap_or(comp_defaults.pose.scale3d),
+        };
+
+        let (pose, owner_hidden) = if let Some(entry) = col_entry {
+            let (scale3d, scale, scale_source) = if parsed.sets_scale {
+                (
+                    component_pose.scale3d,
+                    component_pose.scale,
+                    ScaleSource::Component,
+                )
+            } else {
+                (entry.scale3d, entry.scale, ScaleSource::CollectionTail)
+            };
+            let pose = Pose::Collection {
+                matrix: entry.matrix,
+                scale3d,
+                scale,
+                scale_source,
+            };
+            let hidden = collections
+                .hidden
+                .get(&entry.collection)
+                .copied()
+                .unwrap_or(false);
+            (pose, hidden)
+        } else {
+            let owner_outer = self.package(package).object(outer)?.outer;
+            let owner_res = self.read_actor_fast(package, outer, &owner_class, owner_outer, pre)?;
+            let (actor, hidden) = match owner_res {
+                Some(ad) => (ad.pose, ad.hidden),
+                None => {
+                    let owner = self
+                        .defs
+                        .load_export(self.space, package, outer, PropertyPrefix::PlacedActor)
+                        .map_err(Skip::load_failed)?;
+                    let actor = actor_pose(self.space, owner).map_err(Skip::load_failed)?;
+                    let hidden =
+                        read_bool(self.space, owner, "bHidden").map_err(Skip::load_failed)?;
+                    (actor, hidden)
+                }
+            };
+            (
+                Pose::Attached {
+                    actor,
+                    component: component_pose,
+                },
+                hidden,
+            )
+        };
+
+        let hidden_game = parsed.hidden_game.unwrap_or(comp_defaults.hidden_game);
+        let overrides: Vec<Option<ObjRef>> = match &parsed.materials {
+            Some(mat_refs) => {
+                let mut out = Vec::with_capacity(mat_refs.len());
+                for &r in mat_refs {
+                    if r == 0 {
+                        out.push(None);
+                    } else if let Some(&o) = self.override_handle_cache.get(&(package, r)) {
+                        out.push(Some(o));
+                    } else {
+                        let o = self
+                            .defs
+                            .handle_of_ref(self.space, package, r)
+                            .map_err(Skip::load_failed)?;
+                        self.override_handle_cache.insert((package, r), o);
+                        out.push(Some(o));
+                    }
+                }
+                out
+            }
+            None => comp_defaults.materials,
+        };
+
+        let mesh_path = self.mesh(package, mesh)?;
+        let mut materials = Vec::with_capacity(overrides.len());
+        for o in overrides {
+            materials.push(match o {
+                Some(o) => Some(self.material(o)?),
+                None => None,
+            });
+        }
+
+        if DEDUPLICATED_OWNER_CLASSES.contains(&owner_class.as_str()) {
+            let mut signature = format!("{}|{outer}|{mesh_path}|{materials:?}|", key.level);
+            if let Pose::Attached { component: c, .. } = &pose {
+                for v in c.translation.iter().chain(&c.scale3d).chain([&c.scale]) {
+                    signature.push_str(&v.to_bits().to_string());
+                    signature.push(',');
+                }
+                let r = c.rotation;
+                signature.push_str(&format!("{},{},{}|", r.pitch, r.yaw, r.roll));
+            }
+            for (slot, _) in DUPLICATE_FLAGS.iter().enumerate() {
+                let set = parsed.dup_flags[slot].unwrap_or(comp_defaults.dup_flags[slot]);
+                signature.push(if set { '1' } else { '0' });
+            }
+            if !self.signatures.insert(signature) {
+                return Err(Skip::Excluded(Exclusion::DuplicateComponent));
+            }
+        }
+
+        Ok(Some(Placement {
+            path: path.to_string(),
+            owner_class,
+            mesh: mesh_path,
+            pose,
+            hidden: HiddenFlags {
+                hidden_game,
+                owner_hidden,
+            },
+            materials,
+        }))
+    }
 
     /// Component `key`: a placement, or an exclusion with its reason.
     fn component(
@@ -3394,22 +5043,55 @@ impl Loader<'_> {
 
     // ------------------------------------------------------------------------------------ meshes and materials
 
+    /// Resolves `reference` of `package` via `in_levels` then `PackageStore::resolve`, caching both per-package
+    /// references and pure external imports across packages.
+    fn resolve_package_ref(&mut self, package: PackageId, reference: i32) -> Result<Resolved, SceneError> {
+        if reference == 0 {
+            return Ok(Ok(None));
+        }
+        if reference > 0 {
+            self.package(package).object(reference)?;
+            return Ok(Ok(Some((package, reference))));
+        }
+        if let Some(cached) = self.resolved.get(&(package, reference)) {
+            return Ok(cached.clone());
+        }
+        let external_key = {
+            let pkg = self.package(package);
+            if is_pure_external_import(pkg, reference) {
+                let path = pkg.path_of(reference)?.to_ascii_lowercase();
+                let cls = pkg.object(reference)?.class_name.clone();
+                Some((path, cls))
+            } else {
+                None
+            }
+        };
+        if let Some(ref key) = external_key
+            && let Some(cached) = self.resolved_imports.get(key)
+        {
+            self.resolved.insert((package, reference), cached.clone());
+            return Ok(cached.clone());
+        }
+        let r = match self.in_levels(package, reference)? {
+            Some(found) => Ok(Some(found)),
+            None => self.defs.code_mut().1.resolve(package, reference),
+        };
+        if let Some(key) = external_key {
+            self.resolved_imports.insert(key, r.clone());
+        }
+        self.resolved.insert((package, reference), r.clone());
+        Ok(r)
+    }
+
     /// The mesh reference `reference` of level `package` names, decoded once. An export is itself. An import is an
     /// export of the scene's levels with the import's path and class name (`in_levels`, the tool's `Scene.resolve`
     /// narrowed; UNVERIFIED as the game's lookup), else what the package store resolves it to (C++
     /// `PackageStore::resolve`, whose global fallback reads candidate files in scan order).
     fn mesh(&mut self, package: PackageId, reference: i32) -> Result<String, SceneError> {
-        let resolved = match self.resolved.get(&(package, reference)) {
-            Some(r) => r.clone(),
-            None => {
-                let r = match self.in_levels(package, reference)? {
-                    Some(found) => Ok(Some(found)),
-                    None => self.defs.code_mut().1.resolve(package, reference),
-                };
-                self.resolved.insert((package, reference), r.clone());
-                r
-            }
-        };
+        if let Some(cached) = self.mesh_paths.get(&(package, reference)) {
+            return Ok(cached.clone());
+        }
+        let resolved = self.resolve_package_ref(package, reference)?;
         let (path, holder) = match resolved {
             Ok(Some((p, i))) => {
                 let pkg = self.package(p);
@@ -3427,6 +5109,7 @@ impl Loader<'_> {
             Err(e) => return Err(e.into()),
         };
         if self.scene.meshes.contains_key(path.as_str()) {
+            self.mesh_paths.insert((package, reference), path.clone());
             return Ok(path);
         }
         let Some(holder) = holder else {
@@ -3444,6 +5127,7 @@ impl Loader<'_> {
                     section_materials: Vec::new(),
                 },
             );
+            self.mesh_paths.insert((package, reference), path.clone());
             return Ok(path);
         };
         let decoded = match self.predecoded_meshes.remove(&(holder.package, holder.export)) {
@@ -3479,6 +5163,7 @@ impl Loader<'_> {
                 section_materials,
             },
         );
+        self.mesh_paths.insert((package, reference), path.clone());
         Ok(path)
     }
 
@@ -3491,9 +5176,12 @@ impl Loader<'_> {
         if reference == 0 {
             return Ok(None);
         }
-        match self.defs.resolve_ref(self.space, package, reference) {
-            Ok(Some(o)) => Ok(Some(self.material(o)?)),
-            Ok(None) => Ok(None),
+        if let Some(cached) = self.section_material_cache.get(&(package, reference)) {
+            return Ok(cached.clone());
+        }
+        let out = match self.defs.resolve_ref(self.space, package, reference) {
+            Ok(Some(o)) => Some(self.material(o)?),
+            Ok(None) => None,
             Err(e) => {
                 let path = self.package(package).path_of(reference)?;
                 if !self.scene.materials.contains_key(path.as_str()) {
@@ -3508,15 +5196,22 @@ impl Loader<'_> {
                         },
                     );
                 }
-                Ok(Some(path))
+                Some(path)
             }
-        }
+        };
+        self.section_material_cache
+            .insert((package, reference), out.clone());
+        Ok(out)
     }
 
     /// Material handle `o`: its path, its chain read once (module documentation).
     fn material(&mut self, o: ObjRef) -> Result<String, SceneError> {
+        if let Some(path) = self.material_paths.get(&o) {
+            return Ok(path.clone());
+        }
         let (path, _) = self.locate(o)?;
         if self.scene.materials.contains_key(path.as_str()) {
+            self.material_paths.insert(o, path.clone());
             return Ok(path);
         }
         let instance = self.base_class("Engine.MaterialInstance")?;
@@ -3539,8 +5234,74 @@ impl Loader<'_> {
                 break;
             }
             depth += 1;
+            // The depth this material sits at in the chain: 0 for the material asked for.
+            let at = u32::try_from(depth - 1).unwrap_or(u32::MAX);
+            if let Some(step) = self.material_steps.get(&m) {
+                match step {
+                    CachedMatStep::LoadFailed(reason) => {
+                        entry.status = MaterialStatus::Failed(reason.clone());
+                        break;
+                    }
+                    CachedMatStep::NotYet { class, not_yet } => {
+                        if depth == 1 {
+                            entry.class = class.clone();
+                        }
+                        entry.status = MaterialStatus::NotYet(not_yet.clone());
+                        break;
+                    }
+                    CachedMatStep::Instance {
+                        class,
+                        textures,
+                        parent,
+                        parent_path,
+                    } => {
+                        if depth == 1 {
+                            entry.class = class.clone();
+                            entry.parent = parent_path.clone();
+                        }
+                        for (tex_path, parameter) in textures {
+                            let mt = MaterialTexture {
+                                path: tex_path.clone(),
+                                parameter: parameter.clone(),
+                                from: TextureSource::Instance,
+                                depth: at,
+                            };
+                            if !entry.textures.contains(&mt) {
+                                entry.textures.push(mt);
+                            }
+                        }
+                        cursor = *parent;
+                    }
+                    CachedMatStep::Base {
+                        class,
+                        two_sided,
+                        textures,
+                    } => {
+                        if depth == 1 {
+                            entry.class = class.clone();
+                        }
+                        entry.two_sided = *two_sided;
+                        for (tex_path, parameter) in textures {
+                            let mt = MaterialTexture {
+                                path: tex_path.clone(),
+                                parameter: parameter.clone(),
+                                from: TextureSource::Expression,
+                                depth: at,
+                            };
+                            if !entry.textures.contains(&mt) {
+                                entry.textures.push(mt);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
             if let Err(e) = self.defs.ensure_loaded(self.space, m) {
-                entry.status = MaterialStatus::Failed(e.to_string());
+                let reason = e.to_string();
+                self.material_steps
+                    .insert(m, CachedMatStep::LoadFailed(reason.clone()));
+                entry.status = MaterialStatus::Failed(reason);
                 break;
             }
             let class = self.space.heap.get(m)?.class;
@@ -3548,37 +5309,90 @@ impl Loader<'_> {
             if depth == 1 {
                 entry.class = class_path.clone();
             }
-            // The depth this material sits at in the chain: 0 for the material asked for.
-            let at = u32::try_from(depth - 1).unwrap_or(u32::MAX);
-            let read = if self.space.classes.is_child_of(class, instance) {
-                self.instance_textures(m, at, &mut entry.textures)
-                    .and_then(|()| read_object(self.space, m, "Parent"))
-                    .map(|parent| {
-                        cursor = parent;
-                    })
-            } else if self.space.classes.is_child_of(class, base) {
-                entry.two_sided = match read(self.space, m, "TwoSided") {
-                    Ok(Some(Value::Bool(b))) => Some(*b),
-                    _ => None,
+            if self.space.classes.is_child_of(class, instance) {
+                let mut step_textures = Vec::new();
+                let inst_res = self.instance_textures(m, at, &mut step_textures);
+                for mt in &step_textures {
+                    if !entry.textures.contains(mt) {
+                        entry.textures.push(mt.clone());
+                    }
+                }
+                if let Err(reason) = inst_res {
+                    entry.status = MaterialStatus::Failed(reason);
+                    break;
+                }
+                let parent = match read_object(self.space, m, "Parent") {
+                    Ok(parent) => parent,
+                    Err(reason) => {
+                        entry.status = MaterialStatus::Failed(reason);
+                        break;
+                    }
                 };
-                self.expression_textures(m, at, &mut entry.textures)
-                    .map(|()| self.cooked_material_textures(m))
-            } else {
-                entry.status = MaterialStatus::NotYet(NotYet::not_read(
-                    "a material class outside Engine.Material and Engine.MaterialInstance",
-                    RECORD,
-                ));
-                break;
-            };
-            if let Err(reason) = read {
-                entry.status = MaterialStatus::Failed(reason);
-                break;
-            }
-            if depth == 1 {
-                entry.parent = match cursor {
+                let parent_path = match parent {
                     Some(p) => Some(self.locate(p)?.0),
                     None => None,
                 };
+                if depth == 1 {
+                    entry.parent = parent_path.clone();
+                }
+                let cached_textures = step_textures
+                    .into_iter()
+                    .map(|mt| (mt.path, mt.parameter))
+                    .collect();
+                self.material_steps.insert(
+                    m,
+                    CachedMatStep::Instance {
+                        class: class_path,
+                        textures: cached_textures,
+                        parent,
+                        parent_path,
+                    },
+                );
+                cursor = parent;
+            } else if self.space.classes.is_child_of(class, base) {
+                let two_sided = match read(self.space, m, "TwoSided") {
+                    Ok(Some(Value::Bool(b))) => Some(*b),
+                    _ => None,
+                };
+                entry.two_sided = two_sided;
+                let mut step_textures = Vec::new();
+                let expr_res = self.expression_textures(m, at, &mut step_textures);
+                for mt in &step_textures {
+                    if !entry.textures.contains(mt) {
+                        entry.textures.push(mt.clone());
+                    }
+                }
+                if let Err(reason) = expr_res {
+                    entry.status = MaterialStatus::Failed(reason);
+                    break;
+                }
+                self.cooked_material_textures(m);
+                let cached_textures = step_textures
+                    .into_iter()
+                    .map(|mt| (mt.path, mt.parameter))
+                    .collect();
+                self.material_steps.insert(
+                    m,
+                    CachedMatStep::Base {
+                        class: class_path,
+                        two_sided,
+                        textures: cached_textures,
+                    },
+                );
+            } else {
+                let not_yet = NotYet::not_read(
+                    "a material class outside Engine.Material and Engine.MaterialInstance",
+                    RECORD,
+                );
+                self.material_steps.insert(
+                    m,
+                    CachedMatStep::NotYet {
+                        class: class_path,
+                        not_yet: not_yet.clone(),
+                    },
+                );
+                entry.status = MaterialStatus::NotYet(not_yet);
+                break;
             }
         }
         if let MaterialStatus::NotYet(n) = &entry.status {
@@ -3589,6 +5403,7 @@ impl Loader<'_> {
             });
         }
         self.scene.materials.insert(path.clone(), entry);
+        self.material_paths.insert(o, path.clone());
         Ok(path)
     }
 
@@ -3661,17 +5476,20 @@ impl Loader<'_> {
             if r == 0 {
                 continue;
             }
-            let resolved = match self.resolved.get(&(tail_package, r)) {
-                Some(cached) => cached.clone(),
-                None => {
-                    let found = match self.in_levels(tail_package, r) {
-                        Ok(Some(found)) => Ok(Some(found)),
-                        Ok(None) => self.defs.code_mut().1.resolve(tail_package, r),
-                        Err(_) => return,
-                    };
-                    self.resolved.insert((tail_package, r), found.clone());
-                    found
-                }
+            // Fast path: if `r` is a negative import naming a texture already registered in `Scene::textures` with a
+            // resolved `Texture2D`/`TextureCube` holder (typically just registered by `expression_textures`), skip
+            // `PackageStore::resolve`'s expensive `find_export` scan since `register_texture` would be a no-op.
+            if r < 0
+                && let Ok(import_path) = self.package(tail_package).path_of(r)
+                && let Some(existing) = self.scene.textures.get(import_path.as_str())
+                && existing.holder.is_some()
+                && (existing.class.eq_ignore_ascii_case("Engine.Texture2D")
+                    || existing.class.eq_ignore_ascii_case("Engine.TextureCube"))
+            {
+                continue;
+            }
+            let Ok(resolved) = self.resolve_package_ref(tail_package, r) else {
+                return;
             };
             let (package, index) = match resolved {
                 Ok(Some(found)) => found,
@@ -3776,25 +5594,40 @@ impl Loader<'_> {
         let from = self.package(package);
         let path = from.path_of(reference)?.to_ascii_lowercase();
         let class = from.object(reference)?.class_name.clone();
+        let use_indexed = !self.level_paths_filtered_only
+            || matches!(class.as_str(), "StaticMesh" | "Texture2D" | "TextureCube");
         for level in 0..self.scene.levels.len() {
             let id = self.scene.levels[level].package;
+            if !use_indexed {
+                let pkg = self.defs.packages().get(id);
+                for export in 1..=i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX) {
+                    let object = pkg.object(export)?;
+                    let found = if object.class == 0 {
+                        "Class"
+                    } else {
+                        pkg.object(object.class)?.name.as_str()
+                    };
+                    if found == class && pkg.path_of(export)?.to_ascii_lowercase() == path {
+                        return Ok(Some((id, export)));
+                    }
+                }
+                continue;
+            }
             if !self.level_paths.contains_key(&id) {
                 let pkg = self.package(id);
-                let mut index: DetMap<String, Vec<i32>> = DetMap::new();
+                let mut index: FixedHashMap<String, Vec<i32>> = FixedHashMap::default();
                 for export in 1..=i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX) {
                     let at = pkg.path_of(export)?.to_ascii_lowercase();
                     index.entry(at).or_default().push(export);
                 }
                 self.level_paths.insert(id, index);
             }
-            let candidates = self
-                .level_paths
-                .get(&id)
-                .and_then(|index| index.get(&path))
-                .cloned()
-                .unwrap_or_default();
-            let pkg = self.package(id);
-            for export in candidates {
+            let Some(candidates) = self.level_paths.get(&id).and_then(|index| index.get(&path))
+            else {
+                continue;
+            };
+            let pkg = self.defs.packages().get(id);
+            for &export in candidates {
                 let object = pkg.object(export)?;
                 let found = if object.class == 0 {
                     "Class"
@@ -3848,9 +5681,47 @@ impl Loader<'_> {
         })
     }
 
-    /// The layout of a class the scene needs (`Engine.PlayerStart`, say). A store failure is the scene's error, never
-    /// an empty result: without the class, no export could be recognised as one of its kind. Cached: the store's
-    /// lookup by path is not, and the material walk asks for two of these per material.
+    /// The reflection key of a base class (`Engine.LevelStreaming`, `Engine.PlayerStart`, etc.), cached without
+    /// building full property/struct layouts for unrelated classes.
+    fn base_class_key(&mut self, path: &str) -> Result<ClassKey, SceneError> {
+        if let Some(&k) = self.base_keys.get(path) {
+            return Ok(k);
+        }
+        let (code, store) = self.defs.code_mut();
+        let k = code.find_class(store, path).map_err(DefError::from)?;
+        self.base_keys.insert(path.to_string(), k);
+        Ok(k)
+    }
+
+    /// The reflection key of an export's class, cached. `None` only where no installed package exports the class.
+    fn export_class_key(&mut self, path: &str) -> Result<Option<ClassKey>, SceneError> {
+        if let Some(&k) = self.class_keys.get(path) {
+            return Ok(k);
+        }
+        let (code, store) = self.defs.code_mut();
+        let k = match code.find_class(store, path) {
+            Ok(k) => Some(k),
+            Err(ReflectError::ClassNotFound(_))
+            | Err(ReflectError::Store(StoreError::PackageNotFound(_))) => None,
+            Err(e) => return Err(DefError::from(e).into()),
+        };
+        self.class_keys.insert(path.to_string(), k);
+        Ok(k)
+    }
+
+    /// Whether an export of class `class_path` is `base` or a subclass of it, using `CodeIndex::is_child_of` without
+    /// defining full property layouts for unrelated classes.
+    fn is_child_key(&mut self, class_path: &str, base: ClassKey) -> Result<bool, SceneError> {
+        if class_path == "Class" {
+            return Ok(false);
+        }
+        Ok(match self.export_class_key(class_path)? {
+            Some(k) => self.defs.code().is_child_of(k, base),
+            None => false,
+        })
+    }
+
+    /// The layout of a class the scene needs (`Engine.Material`, `Engine.StaticMeshComponent`, etc.), cached.
     fn base_class(&mut self, path: &str) -> Result<ClassId, SceneError> {
         if let Some(&c) = self.bases.get(path) {
             return Ok(c);
@@ -3860,34 +5731,6 @@ impl Loader<'_> {
         Ok(c)
     }
 
-    /// The layout of an export's class, cached. `None` only where no installed package exports the class (an
-    /// engine-native class such as `Engine.Model`, or a class of a package the install lacks): such an export is then
-    /// of none of the base classes. Any other store failure is the scene's error.
-    fn export_class(&mut self, path: &str) -> Result<Option<ClassId>, SceneError> {
-        if let Some(c) = self.classes.get(path) {
-            return Ok(*c);
-        }
-        let c = match self.defs.class_id(self.space, path) {
-            Ok(c) => Some(c),
-            Err(DefError::Reflect(ReflectError::ClassNotFound(_)))
-            | Err(DefError::Store(StoreError::PackageNotFound(_))) => None,
-            Err(e) => return Err(e.into()),
-        };
-        self.classes.insert(path.to_string(), c);
-        Ok(c)
-    }
-
-    /// Whether an export of class `class_path` is `base` or a subclass of it.
-    fn is_child(&mut self, class_path: &str, base: ClassId) -> Result<bool, SceneError> {
-        if class_path == "Class" {
-            return Ok(false);
-        }
-        Ok(match self.export_class(class_path)? {
-            Some(c) => self.space.classes.is_child_of(c, base),
-            None => false,
-        })
-    }
-
     fn class_path(&self, class: ClassId) -> String {
         self.space
             .classes
@@ -3895,6 +5738,65 @@ impl Loader<'_> {
             .map(|l| l.path().as_str().to_string())
             .unwrap_or_default()
     }
+}
+
+/// Returns `true` when `archetype` in `pkg` names the exact class default object `<Pkg>.Default__<Class>` of
+/// `class_path` (e.g. `Engine.Default__StaticMeshActor` for `Engine.StaticMeshActor`).
+fn arch_is_exact_cdo(pkg: &Package, archetype: i32, class_path: &str) -> bool {
+    let Some((pkg_part, cls_part)) = class_path.split_once('.') else {
+        return false;
+    };
+    let Ok(entry) = pkg.object(archetype) else {
+        return false;
+    };
+    let Some(rest) = entry.name.strip_prefix("Default__") else {
+        return false;
+    };
+    if !rest.eq_ignore_ascii_case(cls_part) {
+        return false;
+    }
+    let Ok(full) = full_path(pkg, archetype) else {
+        return false;
+    };
+    full.split_once('.')
+        .is_some_and(|(p, n)| p.eq_ignore_ascii_case(pkg_part) && n.eq_ignore_ascii_case(&entry.name))
+}
+
+/// Extracts [`ComponentDefaults`] from a loaded `StaticMeshComponent` (or superclass) CDO / archetype object `o`,
+/// falling back to `fallback` for properties not declared on a superclass archetype.
+fn read_component_defaults(
+    space: &ObjectSpace,
+    o: ObjRef,
+    fallback: Option<&ComponentDefaults>,
+) -> Option<ComponentDefaults> {
+    let class = space.heap.get(o).ok()?.class;
+    let pose = match component_pose(space, o) {
+        Ok(p) => p,
+        Err(_) => fallback?.pose,
+    };
+    let hidden_game = match read_bool(space, o, "HiddenGame") {
+        Ok(b) => b,
+        Err(_) => fallback?.hidden_game,
+    };
+    let materials = if space.prop(class, "Materials").is_some() {
+        read_objects(space, o, "Materials").ok()?
+    } else {
+        fallback?.materials.clone()
+    };
+    let mut dup_flags = fallback.map_or([false; 7], |f| f.dup_flags);
+    for (slot, flag) in DUPLICATE_FLAGS.iter().enumerate() {
+        if space.prop(class, flag).is_some() {
+            dup_flags[slot] = read_bool(space, o, flag).ok()?;
+        } else if fallback.is_none() {
+            return None;
+        }
+    }
+    Some(ComponentDefaults {
+        pose,
+        hidden_game,
+        materials,
+        dup_flags,
+    })
 }
 
 /// The texture references of a cooked `Engine.Material`'s untagged tail (`tools/prepare_level.py`

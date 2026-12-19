@@ -15,16 +15,20 @@
 //! and `.int` `$File.Section.Key` substitution in `DefineEditText`/`DoAction`/`DoInitAction` — is
 //! **UNVERIFIED** in the running game.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
+use std::time::UNIX_EPOCH;
 
 use ow_core::install::{self, PathCaseError};
 use ow_package::package::{Package, PackageError};
 use ow_package::props::{self, ArrayScope, ArrayTyper, ElementType, NoArrayTypes, PropError, PropValue};
 
 use crate::png::adler32;
-use crate::texture::{AssetError, class_name, read_texture};
+use crate::texture::{AssetError, GpuTexture, read_texture_for_gpu};
 
 /// Standard UE3 property stream byte offset for `GFxUI.SwfMovie` exports (`tools/extract_swfmovie.py`).
 pub const SWF_MOVIE_PROPERTY_OFFSET: usize = 4;
@@ -56,6 +60,24 @@ const COMPACTED_FONT_EM_SCALE: i32 = 80;
 
 /// Canonical virtual filename of BL2's shared font library movie.
 pub const FONT_LIBRARY_NAME: &str = "gfxfontlib.swf";
+
+/// Minimum number of images/textures in a conversion batch before parallelizing via `std::thread::scope`.
+const PARALLEL_IMAGE_THRESHOLD: usize = 4;
+
+/// Maximum scoped worker threads spawned for a single parallel image/texture batch.
+const MAX_PARALLEL_IMAGE_WORKERS: usize = 8;
+
+/// Bounded capacities for process-wide SWF extraction, index, conversion, font, and localization caches.
+const MAX_PACKAGE_INDEX_CACHE_ENTRIES: usize = 32;
+const MAX_PACKAGE_INDEX_CACHE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_EXTRACTED_SWF_CACHE_ENTRIES: usize = 256;
+const MAX_EXTRACTED_SWF_CACHE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_CONVERTED_SWF_CACHE_ENTRIES: usize = 128;
+const MAX_CONVERTED_SWF_CACHE_BYTES: usize = 128 * 1024 * 1024;
+const MAX_FONT_LIBRARY_CACHE_ENTRIES: usize = 16;
+const MAX_FONT_LIBRARY_CACHE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_LOCALIZATION_CACHE_ENTRIES: usize = 8;
+const MAX_LOCALIZATION_CACHE_BYTES: usize = 16 * 1024 * 1024;
 
 // ------------------------------------------------------------------------------------------------ Errors
 
@@ -379,11 +401,17 @@ pub(crate) fn resolve_virtual_asset<'a>(
     if let Some(bytes) = virtual_assets.get(url) {
         return Some(bytes.as_slice());
     }
-    let normalized = url.replace('\\', "/");
-    if let Some(bytes) = virtual_assets.get(&normalized) {
+    let normalized: Cow<'_, str> = if url.contains('\\') {
+        Cow::Owned(url.replace('\\', "/"))
+    } else {
+        Cow::Borrowed(url)
+    };
+    if matches!(normalized, Cow::Owned(_))
+        && let Some(bytes) = virtual_assets.get(normalized.as_ref())
+    {
         return Some(bytes.as_slice());
     }
-    let mut stripped = normalized.as_str();
+    let mut stripped = normalized.as_ref();
     loop {
         let next = stripped
             .strip_prefix("./")
@@ -394,12 +422,14 @@ pub(crate) fn resolve_virtual_asset<'a>(
             None => break,
         }
     }
-    if let Some(bytes) = virtual_assets.get(stripped) {
+    if stripped != normalized.as_ref()
+        && let Some(bytes) = virtual_assets.get(stripped)
+    {
         return Some(bytes.as_slice());
     }
     virtual_assets
         .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case(&normalized) || k.eq_ignore_ascii_case(stripped))
+        .find(|(k, _)| k.eq_ignore_ascii_case(normalized.as_ref()) || k.eq_ignore_ascii_case(stripped))
         .map(|(_, v)| v.as_slice())
 }
 
@@ -795,6 +825,620 @@ impl ScopeSwfBundle {
     }
 }
 
+// ------------------------------------------------------------------------------------------------ 0. Bounded caches & fingerprinting
+
+/// Fast deterministic 128-bit content digest (two independent 64-bit mixing lanes) used to key
+/// process-wide SWF extraction and conversion caches without external dependencies.
+struct Hash128 {
+    h1: u64,
+    h2: u64,
+}
+
+impl Hash128 {
+    const fn new() -> Self {
+        Self {
+            h1: 0xcbf2_9ce4_8422_2325,
+            h2: 0x8422_2325_cbf2_9ce4,
+        }
+    }
+
+    #[inline]
+    fn write_u64(&mut self, v: u64) {
+        self.h1 = (self.h1 ^ v).wrapping_mul(0x0000_0100_0000_01b3);
+        self.h2 = (self.h2 ^ v.rotate_left(29)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        self.h2 ^= self.h2 >> 31;
+    }
+
+    #[inline]
+    fn write_usize(&mut self, v: usize) {
+        self.write_u64(v as u64);
+    }
+
+    #[inline]
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        self.write_usize(bytes.len());
+        let chunks = bytes.chunks_exact(8);
+        let rem = chunks.remainder();
+        for c in chunks {
+            let word = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+            self.write_u64(word);
+        }
+        if !rem.is_empty() {
+            let mut tail = [0u8; 8];
+            tail[..rem.len()].copy_from_slice(rem);
+            self.write_u64(u64::from_le_bytes(tail));
+        }
+    }
+
+    #[inline]
+    fn finish(mut self) -> (u64, u64) {
+        self.h1 ^= self.h1 >> 33;
+        self.h1 = self.h1.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        self.h1 ^= self.h1 >> 33;
+        self.h2 ^= self.h2 >> 30;
+        self.h2 = self.h2.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        self.h2 ^= self.h2 >> 27;
+        (self.h1, self.h2)
+    }
+}
+
+fn hash128_bytes(bytes: &[u8]) -> (u64, u64) {
+    let mut h = Hash128::new();
+    h.write_bytes(bytes);
+    h.finish()
+}
+
+fn parallel_worker_count(work_items: usize) -> usize {
+    if work_items < PARALLEL_IMAGE_THRESHOLD {
+        return 1;
+    }
+    let avail = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    avail.min(work_items).min(MAX_PARALLEL_IMAGE_WORKERS)
+}
+
+fn normalize_path_key(path: &Path) -> PathBuf {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut out = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// Content-verified package identity key. Ensures distinct synthetic `Package` values (even with
+/// empty `source`, identical `name`, identical `data.len()`, or reused heap/stack addresses) never
+/// collide in process-wide caches.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct PackageFingerprint {
+    source: PathBuf,
+    name: String,
+    version: u16,
+    licensee: u16,
+    data_len: usize,
+    names_len: usize,
+    imports_len: usize,
+    exports_len: usize,
+    digest_hi: u64,
+    digest_lo: u64,
+}
+
+fn package_fingerprint(package: &Package) -> PackageFingerprint {
+    let mut h = Hash128::new();
+    h.write_u64(u64::from(package.version));
+    h.write_u64(u64::from(package.licensee));
+    h.write_bytes(package.name.as_bytes());
+    h.write_usize(package.data.len());
+    h.write_usize(package.names.len());
+    h.write_usize(package.imports.len());
+    h.write_usize(package.exports.len());
+
+    for imp in &package.imports {
+        h.write_u64(imp.outer as i64 as u64);
+        h.write_bytes(imp.class_name.as_bytes());
+        h.write_bytes(imp.name.as_bytes());
+    }
+
+    for exp in &package.exports {
+        h.write_u64(((exp.class as u64) << 32) | (exp.outer as u32 as u64));
+        h.write_u64(((exp.offset as u64) << 32) | (exp.size as u32 as u64));
+        h.write_bytes(exp.name.as_bytes());
+    }
+
+    // Hash full decoded bytes for small/synthetic packages (<= 32 KiB); for large disk packages
+    // hash head, middle, and tail windows (export-level caches also hash full export payload slices).
+    const FULL_HASH_LIMIT: usize = 32 * 1024;
+    const SAMPLE_WINDOW: usize = 4 * 1024;
+    if package.data.len() <= FULL_HASH_LIMIT {
+        h.write_bytes(&package.data);
+    } else {
+        let len = package.data.len();
+        let mid = (len / 2).saturating_sub(SAMPLE_WINDOW / 2);
+        h.write_bytes(&package.data[..SAMPLE_WINDOW]);
+        h.write_bytes(&package.data[mid..mid + SAMPLE_WINDOW]);
+        h.write_bytes(&package.data[len - SAMPLE_WINDOW..]);
+    }
+
+    let (digest_hi, digest_lo) = h.finish();
+    PackageFingerprint {
+        source: package.source.clone(),
+        name: package.name.clone(),
+        version: package.version,
+        licensee: package.licensee,
+        data_len: package.data.len(),
+        names_len: package.names.len(),
+        imports_len: package.imports.len(),
+        exports_len: package.exports.len(),
+        digest_hi,
+        digest_lo,
+    }
+}
+
+fn export_payload_slice(package: &Package, export_index: i32) -> Option<&[u8]> {
+    if export_index <= 0 {
+        return None;
+    }
+    let obj = package.object(export_index).ok()?;
+    let start = usize::try_from(obj.offset).ok()?;
+    let size = usize::try_from(obj.size).ok()?;
+    let end = start.checked_add(size)?;
+    package.data.get(start..end)
+}
+
+fn textures_payload_digest(package: &Package, texture_exports: &[i32]) -> Option<(u64, u64)> {
+    let mut h = Hash128::new();
+    h.write_usize(texture_exports.len());
+    for &tex_idx in texture_exports {
+        h.write_u64(tex_idx as i64 as u64);
+        let obj = package.object(tex_idx).ok()?;
+        h.write_bytes(obj.name.as_bytes());
+        let slice = export_payload_slice(package, tex_idx)?;
+        h.write_bytes(slice);
+    }
+    Some(h.finish())
+}
+
+fn localization_digest(table: &BTreeMap<String, String>) -> (usize, u64, u64) {
+    let mut h = Hash128::new();
+    h.write_usize(table.len());
+    for (k, v) in table {
+        h.write_bytes(k.as_bytes());
+        h.write_bytes(v.as_bytes());
+    }
+    let (hi, lo) = h.finish();
+    (table.len(), hi, lo)
+}
+
+fn font_libraries_digest(
+    libs: &BTreeMap<String, BTreeMap<String, Vec<u8>>>,
+) -> (usize, u64, u64) {
+    let mut h = Hash128::new();
+    h.write_usize(libs.len());
+    for (lib_name, fonts) in libs {
+        h.write_bytes(lib_name.as_bytes());
+        h.write_usize(fonts.len());
+        for (font_name, body) in fonts {
+            h.write_bytes(font_name.as_bytes());
+            h.write_bytes(body);
+        }
+    }
+    let (hi, lo) = h.finish();
+    (libs.len(), hi, lo)
+}
+
+enum InFlightState<V> {
+    Pending,
+    Ready(Arc<V>),
+    Retry,
+}
+
+struct InFlightSlot<V> {
+    state: Mutex<InFlightState<V>>,
+    condvar: Condvar,
+}
+
+impl<V> InFlightSlot<V> {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(InFlightState::Pending),
+            condvar: Condvar::new(),
+        }
+    }
+
+    fn finish(&self, outcome: InFlightState<V>) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = outcome;
+        self.condvar.notify_all();
+    }
+
+    fn wait(&self) -> Option<Arc<V>> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while matches!(*guard, InFlightState::Pending) {
+            guard = self.condvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        match &*guard {
+            InFlightState::Ready(val) => Some(Arc::clone(val)),
+            InFlightState::Retry | InFlightState::Pending => None,
+        }
+    }
+}
+
+struct BoundedCacheEntry<V> {
+    value: Arc<V>,
+    bytes: usize,
+    seq: u64,
+}
+
+struct BoundedCacheState<K, V> {
+    entries: BTreeMap<K, BoundedCacheEntry<V>>,
+    eviction_order: BTreeMap<u64, K>,
+    total_bytes: usize,
+    next_seq: u64,
+    generation: u64,
+}
+
+impl<K, V> BoundedCacheState<K, V> {
+    fn new() -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            eviction_order: BTreeMap::new(),
+            total_bytes: 0,
+            next_seq: 0,
+            generation: 0,
+        }
+    }
+}
+
+enum CacheLookupAction<V> {
+    Hit(Arc<V>),
+    Wait(Arc<InFlightSlot<V>>),
+    Lead {
+        slot: Arc<InFlightSlot<V>>,
+        generation: u64,
+    },
+}
+
+/// Thread-safe bounded cache backed by `RwLock<BTreeMap<K, ...>>` with FIFO byte/count eviction
+/// and concurrent in-flight coalescing. Cache hits take only a shared reader lock.
+struct BoundedBTreeCache<K, V> {
+    storage: RwLock<BoundedCacheState<K, V>>,
+    in_flight: Mutex<BTreeMap<K, Arc<InFlightSlot<V>>>>,
+    max_entries: usize,
+    max_bytes: usize,
+    #[cfg(test)]
+    compute_count: AtomicUsize,
+}
+
+impl<K: Ord + Clone, V> BoundedBTreeCache<K, V> {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            storage: RwLock::new(BoundedCacheState::new()),
+            in_flight: Mutex::new(BTreeMap::new()),
+            max_entries: max_entries.max(1),
+            max_bytes,
+            #[cfg(test)]
+            compute_count: AtomicUsize::new(0),
+        }
+    }
+
+    fn get(&self, key: &K) -> Option<Arc<V>> {
+        let state = self.storage.read().unwrap_or_else(|e| e.into_inner());
+        state.entries.get(key).map(|e| Arc::clone(&e.value))
+    }
+
+    fn begin_lookup(&self, key: &K) -> CacheLookupAction<V> {
+        // Lock order: `in_flight` -> `storage.read()`. Never inverted.
+        let mut inflight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = inflight.get(key) {
+            return CacheLookupAction::Wait(Arc::clone(slot));
+        }
+        let generation = {
+            let state = self.storage.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = state.entries.get(key) {
+                return CacheLookupAction::Hit(Arc::clone(&entry.value));
+            }
+            state.generation
+        };
+        let slot = Arc::new(InFlightSlot::new());
+        inflight.insert(key.clone(), Arc::clone(&slot));
+        CacheLookupAction::Lead { slot, generation }
+    }
+
+    fn insert(&self, key: K, value: Arc<V>, bytes: usize, expected_generation: u64) {
+        if bytes > self.max_bytes {
+            return;
+        }
+        let mut state = self.storage.write().unwrap_or_else(|e| e.into_inner());
+        if state.generation != expected_generation {
+            return;
+        }
+        if let Some(prev) = state.entries.remove(&key) {
+            state.eviction_order.remove(&prev.seq);
+            state.total_bytes = state.total_bytes.saturating_sub(prev.bytes);
+        }
+        while state.entries.len() >= self.max_entries
+            || (state.total_bytes.saturating_add(bytes) > self.max_bytes && !state.entries.is_empty())
+        {
+            let Some((_, oldest_key)) = state.eviction_order.pop_first() else {
+                break;
+            };
+            if let Some(removed) = state.entries.remove(&oldest_key) {
+                state.total_bytes = state.total_bytes.saturating_sub(removed.bytes);
+            }
+        }
+        let seq = state.next_seq;
+        state.next_seq = state.next_seq.wrapping_add(1);
+        state.eviction_order.insert(seq, key.clone());
+        state.entries.insert(key, BoundedCacheEntry { value, bytes, seq });
+        state.total_bytes = state.total_bytes.saturating_add(bytes);
+    }
+
+    fn get_or_try_insert_with<E, F>(&self, key: K, mut compute: F) -> Result<Arc<V>, E>
+    where
+        F: FnMut() -> Result<(V, usize), E>,
+    {
+        if let Some(hit) = self.get(&key) {
+            return Ok(hit);
+        }
+        const MAX_RETRIES: usize = 4;
+        for _ in 0..MAX_RETRIES {
+            match self.begin_lookup(&key) {
+                CacheLookupAction::Hit(val) => return Ok(val),
+                CacheLookupAction::Wait(slot) => {
+                    if let Some(val) = slot.wait() {
+                        return Ok(val);
+                    }
+                }
+                CacheLookupAction::Lead { slot, generation } => {
+                    let mut guard = InFlightGuard {
+                        cache: self,
+                        key: key.clone(),
+                        slot,
+                        finished: false,
+                    };
+                    #[cfg(test)]
+                    self.compute_count.fetch_add(1, Ordering::SeqCst);
+                    let (val, bytes) = compute()?;
+                    let arc = Arc::new(val);
+                    self.insert(key, Arc::clone(&arc), bytes, generation);
+                    guard.finish_ready(Arc::clone(&arc));
+                    return Ok(arc);
+                }
+            }
+        }
+        #[cfg(test)]
+        self.compute_count.fetch_add(1, Ordering::SeqCst);
+        let (val, _) = compute()?;
+        Ok(Arc::new(val))
+    }
+
+    fn clear(&self) {
+        let mut state = self.storage.write().unwrap_or_else(|e| e.into_inner());
+        state.generation = state.generation.wrapping_add(1);
+        state.entries.clear();
+        state.eviction_order.clear();
+        state.total_bytes = 0;
+        #[cfg(test)]
+        self.compute_count.store(0, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    fn snapshot_stats(&self) -> (usize, usize, usize) {
+        let state = self.storage.read().unwrap_or_else(|e| e.into_inner());
+        (
+            state.entries.len(),
+            state.total_bytes,
+            self.compute_count.load(Ordering::SeqCst),
+        )
+    }
+}
+
+struct InFlightGuard<'a, K: Ord + Clone, V> {
+    cache: &'a BoundedBTreeCache<K, V>,
+    key: K,
+    slot: Arc<InFlightSlot<V>>,
+    finished: bool,
+}
+
+impl<K: Ord + Clone, V> InFlightGuard<'_, K, V> {
+    fn finish_ready(&mut self, val: Arc<V>) {
+        self.remove_slot();
+        self.slot.finish(InFlightState::Ready(val));
+        self.finished = true;
+    }
+
+    fn remove_slot(&self) {
+        let mut inflight = self.cache.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(current) = inflight.get(&self.key)
+            && Arc::ptr_eq(current, &self.slot)
+        {
+            inflight.remove(&self.key);
+        }
+    }
+}
+
+impl<K: Ord + Clone, V> Drop for InFlightGuard<'_, K, V> {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.remove_slot();
+            self.slot.finish(InFlightState::Retry);
+        }
+    }
+}
+
+/// Cached per-package index of `SwfMovie` exports and `Texture2D` exports grouped by outer.
+struct PackageSwfIndex {
+    swf_by_path: BTreeMap<String, i32>,
+    swf_exports: Vec<(i32, String)>,
+    textures_by_outer: BTreeMap<i32, Vec<i32>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct ExtractedSwfCacheKey {
+    package: PackageFingerprint,
+    export_index: i32,
+    property_offset: usize,
+    payload_hi: u64,
+    payload_lo: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct ConvertedSwfCacheKey {
+    package: PackageFingerprint,
+    export_index: i32,
+    raw_hi: u64,
+    raw_lo: u64,
+    textures_hi: u64,
+    textures_lo: u64,
+    tfc_root: PathBuf,
+    loc_digest: Option<(usize, u64, u64)>,
+    font_libs_digest: Option<(usize, u64, u64)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct FontLibraryCacheKey {
+    bytes_len: usize,
+    digest_hi: u64,
+    digest_lo: u64,
+}
+
+struct CachedFontLibrary {
+    font_libs: BTreeMap<String, BTreeMap<String, Vec<u8>>>,
+    font_libs_digest: (usize, u64, u64),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct LocalizationCacheKey {
+    dir: PathBuf,
+    /// `(lowercase_file_name, file_len, modified_nanos, small_file_content_digest)`.
+    files: Vec<(String, u64, Option<u128>, (u64, u64))>,
+}
+
+struct CachedLocalization {
+    table: BTreeMap<String, String>,
+    digest: Option<(usize, u64, u64)>,
+}
+
+static PACKAGE_SWF_INDEX_CACHE: OnceLock<BoundedBTreeCache<PackageFingerprint, PackageSwfIndex>> =
+    OnceLock::new();
+static EXTRACTED_SWF_CACHE: OnceLock<BoundedBTreeCache<ExtractedSwfCacheKey, ExtractedSwfMovie>> =
+    OnceLock::new();
+static CONVERTED_SWF_CACHE: OnceLock<BoundedBTreeCache<ConvertedSwfCacheKey, ConvertedSwf>> =
+    OnceLock::new();
+static FONT_LIBRARY_CACHE: OnceLock<BoundedBTreeCache<FontLibraryCacheKey, CachedFontLibrary>> =
+    OnceLock::new();
+static LOCALIZATION_CACHE: OnceLock<BoundedBTreeCache<LocalizationCacheKey, CachedLocalization>> =
+    OnceLock::new();
+
+fn package_swf_index_cache() -> &'static BoundedBTreeCache<PackageFingerprint, PackageSwfIndex> {
+    PACKAGE_SWF_INDEX_CACHE.get_or_init(|| {
+        BoundedBTreeCache::new(MAX_PACKAGE_INDEX_CACHE_ENTRIES, MAX_PACKAGE_INDEX_CACHE_BYTES)
+    })
+}
+
+fn extracted_swf_cache() -> &'static BoundedBTreeCache<ExtractedSwfCacheKey, ExtractedSwfMovie> {
+    EXTRACTED_SWF_CACHE.get_or_init(|| {
+        BoundedBTreeCache::new(MAX_EXTRACTED_SWF_CACHE_ENTRIES, MAX_EXTRACTED_SWF_CACHE_BYTES)
+    })
+}
+
+fn converted_swf_cache() -> &'static BoundedBTreeCache<ConvertedSwfCacheKey, ConvertedSwf> {
+    CONVERTED_SWF_CACHE.get_or_init(|| {
+        BoundedBTreeCache::new(MAX_CONVERTED_SWF_CACHE_ENTRIES, MAX_CONVERTED_SWF_CACHE_BYTES)
+    })
+}
+
+fn font_library_cache() -> &'static BoundedBTreeCache<FontLibraryCacheKey, CachedFontLibrary> {
+    FONT_LIBRARY_CACHE.get_or_init(|| {
+        BoundedBTreeCache::new(MAX_FONT_LIBRARY_CACHE_ENTRIES, MAX_FONT_LIBRARY_CACHE_BYTES)
+    })
+}
+
+fn localization_cache() -> &'static BoundedBTreeCache<LocalizationCacheKey, CachedLocalization> {
+    LOCALIZATION_CACHE.get_or_init(|| {
+        BoundedBTreeCache::new(MAX_LOCALIZATION_CACHE_ENTRIES, MAX_LOCALIZATION_CACHE_BYTES)
+    })
+}
+
+/// Clears all process-wide `SwfMovie` extraction, package export index, converted movie,
+/// exported font-library, and `.int` localization caches.
+///
+/// Already-returned `Arc` handles stay valid; in-flight computations that began before this call
+/// finish normally for their callers without repopulating the cleared caches.
+pub fn clear_swf_extraction_cache() {
+    if let Some(cache) = PACKAGE_SWF_INDEX_CACHE.get() {
+        cache.clear();
+    }
+    if let Some(cache) = EXTRACTED_SWF_CACHE.get() {
+        cache.clear();
+    }
+    if let Some(cache) = CONVERTED_SWF_CACHE.get() {
+        cache.clear();
+    }
+    if let Some(cache) = FONT_LIBRARY_CACHE.get() {
+        cache.clear();
+    }
+    if let Some(cache) = LOCALIZATION_CACHE.get() {
+        cache.clear();
+    }
+}
+
+/// Zero-allocation equivalent of `crate::texture::class_name`, returning the exact same
+/// [`AssetError`] on invalid object references.
+#[inline]
+fn class_name_str(package: &Package, index: i32) -> Result<&str, AssetError> {
+    let object = package.object(index)?;
+    if object.class == 0 {
+        return Ok("");
+    }
+    Ok(package.object(object.class)?.name.as_str())
+}
+
+fn get_or_build_package_swf_index(
+    package: &Package,
+    fp: &PackageFingerprint,
+) -> Option<Arc<PackageSwfIndex>> {
+    package_swf_index_cache()
+        .get_or_try_insert_with(fp.clone(), || {
+            let mut swf_by_path: BTreeMap<String, i32> = BTreeMap::new();
+            let mut swf_exports: Vec<(i32, String)> = Vec::new();
+            let mut textures_by_outer: BTreeMap<i32, Vec<i32>> = BTreeMap::new();
+            let mut approx_bytes: usize = 64;
+            for raw_idx in 1..=package.exports.len() {
+                let idx = raw_idx as i32;
+                let cls = class_name_str(package, idx).map_err(|_| ())?;
+                if cls == "SwfMovie" {
+                    let path = package.path_of(idx).map_err(|_| ())?;
+                    approx_bytes = approx_bytes.saturating_add(path.len() * 2 + 48);
+                    swf_by_path.entry(path.clone()).or_insert(idx);
+                    swf_exports.push((idx, path));
+                } else if cls == "Texture2D" {
+                    let outer = package.object(idx).map_err(|_| ())?.outer;
+                    if outer != 0 {
+                        textures_by_outer.entry(outer).or_default().push(idx);
+                        approx_bytes = approx_bytes.saturating_add(8);
+                    }
+                }
+            }
+            Ok::<_, ()>((
+                PackageSwfIndex {
+                    swf_by_path,
+                    swf_exports,
+                    textures_by_outer,
+                },
+                approx_bytes,
+            ))
+        })
+        .ok()
+}
+
 // ------------------------------------------------------------------------------------------------ 1. SwfMovie extraction
 
 struct SwfMovieArrayTyper;
@@ -812,9 +1456,21 @@ impl ArrayTyper for SwfMovieArrayTyper {
 /// Locates a `GFxUI.SwfMovie` export in `package` by its full dotted `export_path` (e.g.
 /// `"UI_HUD.HUD"`). Returns `Ok(None)` if no export has that path.
 pub fn find_swf_movie(package: &Package, export_path: &str) -> Result<Option<i32>, SwfMovieError> {
+    let fp = package_fingerprint(package);
+    find_swf_movie_with_fp(package, &fp, export_path)
+}
+
+fn find_swf_movie_with_fp(
+    package: &Package,
+    fp: &PackageFingerprint,
+    export_path: &str,
+) -> Result<Option<i32>, SwfMovieError> {
+    if let Some(index) = get_or_build_package_swf_index(package, fp) {
+        return Ok(index.swf_by_path.get(export_path).copied());
+    }
     for raw_idx in 1..=package.exports.len() {
         let idx = raw_idx as i32;
-        if class_name(package, idx)? != "SwfMovie" {
+        if class_name_str(package, idx)? != "SwfMovie" {
             continue;
         }
         if package.path_of(idx)? == export_path {
@@ -832,6 +1488,16 @@ pub fn extract_swf_movie(
     extract_swf_movie_with_offset(package, export_index, SWF_MOVIE_PROPERTY_OFFSET)
 }
 
+/// Extracts a `GFxUI.SwfMovie` export at `export_index` using [`SWF_MOVIE_PROPERTY_OFFSET`],
+/// returning a shared [`Arc<ExtractedSwfMovie>`] backed by the process-wide bounded extraction
+/// cache.
+pub fn extract_swf_movie_cached(
+    package: &Package,
+    export_index: i32,
+) -> Result<Arc<ExtractedSwfMovie>, SwfMovieError> {
+    extract_swf_movie_with_offset_cached(package, export_index, SWF_MOVIE_PROPERTY_OFFSET)
+}
+
 /// Extracts a `GFxUI.SwfMovie` export at `export_index` with a caller-supplied property offset.
 ///
 /// Decodes `RawData` (`ArrayProperty` of bytes), `SourceFile`, `References` (`Texture2D` export
@@ -842,9 +1508,63 @@ pub fn extract_swf_movie_with_offset(
     export_index: i32,
     property_offset: usize,
 ) -> Result<ExtractedSwfMovie, SwfMovieError> {
-    let cls = class_name(package, export_index)?;
+    extract_swf_movie_with_offset_cached(package, export_index, property_offset)
+        .map(|arc| (*arc).clone())
+}
+
+/// Extracts a `GFxUI.SwfMovie` export at `export_index` with a caller-supplied property offset,
+/// returning a shared [`Arc<ExtractedSwfMovie>`] from the process-wide bounded extraction cache.
+pub fn extract_swf_movie_with_offset_cached(
+    package: &Package,
+    export_index: i32,
+    property_offset: usize,
+) -> Result<Arc<ExtractedSwfMovie>, SwfMovieError> {
+    let fp = package_fingerprint(package);
+    extract_swf_movie_with_offset_fp(package, &fp, export_index, property_offset)
+}
+
+fn extract_swf_movie_with_offset_fp(
+    package: &Package,
+    fp: &PackageFingerprint,
+    export_index: i32,
+    property_offset: usize,
+) -> Result<Arc<ExtractedSwfMovie>, SwfMovieError> {
+    let cls = class_name_str(package, export_index)?;
     if cls != "SwfMovie" {
-        return Err(SwfMovieError::NotSwfMovie(cls));
+        return Err(SwfMovieError::NotSwfMovie(cls.to_string()));
+    }
+    let Some(payload_slice) = export_payload_slice(package, export_index) else {
+        return extract_swf_movie_uncached(package, fp, export_index, property_offset).map(Arc::new);
+    };
+    let (payload_hi, payload_lo) = hash128_bytes(payload_slice);
+    let key = ExtractedSwfCacheKey {
+        package: fp.clone(),
+        export_index,
+        property_offset,
+        payload_hi,
+        payload_lo,
+    };
+    extracted_swf_cache().get_or_try_insert_with(key, || {
+        let extracted = extract_swf_movie_uncached(package, fp, export_index, property_offset)?;
+        let approx_bytes = extracted.raw_data.len()
+            + extracted.path.len()
+            + extracted.source_file.as_ref().map_or(0, String::len)
+            + extracted.texture_exports.len() * 4
+            + extracted.referenced_swfs.iter().map(String::len).sum::<usize>()
+            + 128;
+        Ok((extracted, approx_bytes))
+    })
+}
+
+fn extract_swf_movie_uncached(
+    package: &Package,
+    fp: &PackageFingerprint,
+    export_index: i32,
+    property_offset: usize,
+) -> Result<ExtractedSwfMovie, SwfMovieError> {
+    let cls = class_name_str(package, export_index)?;
+    if cls != "SwfMovie" {
+        return Err(SwfMovieError::NotSwfMovie(cls.to_string()));
     }
     let path = package.path_of(export_index)?;
     let walked = props::read_tagged(package, export_index, property_offset, &SwfMovieArrayTyper)?;
@@ -895,7 +1615,7 @@ pub fn extract_swf_movie_with_offset(
                     for item in items {
                         if let PropValue::Object(obj_ref) = item
                             && obj_ref > 0
-                            && class_name(package, obj_ref)? == "Texture2D"
+                            && class_name_str(package, obj_ref)? == "Texture2D"
                             && seen_textures.insert(obj_ref)
                         {
                             texture_exports.push(obj_ref);
@@ -930,13 +1650,23 @@ pub fn extract_swf_movie_with_offset(
     // `UI_HUD_AAIcons.AA-Siren_I1` when `References` is omitted or sparse).
     let outer = package.object(export_index)?.outer;
     if outer != 0 {
-        for raw_idx in 1..=package.exports.len() {
-            let idx = raw_idx as i32;
-            if package.object(idx)?.outer == outer
-                && class_name(package, idx)? == "Texture2D"
-                && seen_textures.insert(idx)
-            {
-                texture_exports.push(idx);
+        if let Some(index) = get_or_build_package_swf_index(package, fp) {
+            if let Some(siblings) = index.textures_by_outer.get(&outer) {
+                for &idx in siblings {
+                    if seen_textures.insert(idx) {
+                        texture_exports.push(idx);
+                    }
+                }
+            }
+        } else {
+            for raw_idx in 1..=package.exports.len() {
+                let idx = raw_idx as i32;
+                if package.object(idx)?.outer == outer
+                    && class_name_str(package, idx)? == "Texture2D"
+                    && seen_textures.insert(idx)
+                {
+                    texture_exports.push(idx);
+                }
             }
         }
     }
@@ -951,6 +1681,98 @@ pub fn extract_swf_movie_with_offset(
     })
 }
 
+fn decode_swf_texture_mip0(
+    package: &Package,
+    tex_index: i32,
+    tfc_root: &Path,
+) -> Result<(String, Option<RgbaImage>), SwfMovieError> {
+    // `read_texture_for_gpu` runs the exact same format, bulk-flag, LZO, DXT-size, decoded-limit,
+    // and non-empty mip checks as `read_texture`, while keeping DXT1/DXT5 blocks compressed so we
+    // only CPU-decompress mip 0 (skipping unused lower mip levels) and move RGBA8 without cloning.
+    let gpu_tex = read_texture_for_gpu(
+        package,
+        tex_index,
+        SWF_MOVIE_PROPERTY_OFFSET,
+        &NoArrayTypes,
+        tfc_root,
+    )?;
+    let (width, height, rgba) = match gpu_tex {
+        GpuTexture::Rgba(mut asset) => {
+            let mip0 = asset.mips.swap_remove(0);
+            (mip0.width, mip0.height, mip0.rgba)
+        }
+        GpuTexture::Compressed(asset) => {
+            let mip0 = &asset.mips[0];
+            let rgba = asset.format.decode_rgba(&mip0.data, mip0.width, mip0.height)?;
+            (mip0.width, mip0.height, rgba)
+        }
+    };
+    let leaf = package.object(tex_index)?.name.to_ascii_lowercase();
+    Ok((leaf, RgbaImage::new(width, height, rgba)))
+}
+
+fn extract_swf_texture_exports(
+    package: &Package,
+    texture_exports: &[i32],
+    tfc_root: &Path,
+    force_workers: Option<usize>,
+) -> Result<BTreeMap<String, RgbaImage>, SwfMovieError> {
+    let count = texture_exports.len();
+    if count == 0 {
+        return Ok(BTreeMap::new());
+    }
+    let workers = force_workers
+        .unwrap_or_else(|| parallel_worker_count(count))
+        .min(count)
+        .max(1);
+    if workers <= 1 {
+        let mut textures = BTreeMap::new();
+        for &tex_index in texture_exports {
+            let (leaf, img_opt) = decode_swf_texture_mip0(package, tex_index, tfc_root)?;
+            if let Some(img) = img_opt {
+                textures.insert(leaf, img);
+            }
+        }
+        return Ok(textures);
+    }
+
+    let next = AtomicUsize::new(0);
+    let mut ordered: Vec<Option<Result<(String, Option<RgbaImage>), SwfMovieError>>> =
+        (0..count).map(|_| None).collect();
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let next_ref = &next;
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if idx >= count {
+                        break;
+                    }
+                    local.push((idx, decode_swf_texture_mip0(package, texture_exports[idx], tfc_root)));
+                }
+                local
+            }));
+        }
+        for handle in handles {
+            let chunk = handle.join().expect("texture decode worker panicked");
+            for (idx, res) in chunk {
+                ordered[idx] = Some(res);
+            }
+        }
+    });
+
+    let mut textures = BTreeMap::new();
+    for slot in ordered {
+        let (leaf, img_opt) = slot.expect("every texture export slot must be decoded")?;
+        if let Some(img) = img_opt {
+            textures.insert(leaf, img);
+        }
+    }
+    Ok(textures)
+}
+
 /// Decodes all `Texture2D` exports associated with `movie` (mip 0 RGBA8) into a map keyed by
 /// ASCII-lowercase export leaf name.
 pub fn extract_swf_movie_textures(
@@ -958,31 +1780,26 @@ pub fn extract_swf_movie_textures(
     movie: &ExtractedSwfMovie,
     tfc_root: &Path,
 ) -> Result<BTreeMap<String, RgbaImage>, SwfMovieError> {
-    let mut textures = BTreeMap::new();
-    for &tex_index in &movie.texture_exports {
-        let tex = read_texture(
-            package,
-            tex_index,
-            SWF_MOVIE_PROPERTY_OFFSET,
-            &NoArrayTypes,
-            tfc_root,
-        )?;
-        let mip0 = &tex.mips[0];
-        let leaf = package.object(tex_index)?.name.to_ascii_lowercase();
-        if let Some(img) = RgbaImage::new(mip0.width, mip0.height, mip0.rgba.clone()) {
-            textures.insert(leaf, img);
-        }
-    }
-    Ok(textures)
+    extract_swf_texture_exports(package, &movie.texture_exports, tfc_root, None)
 }
 
 // ------------------------------------------------------------------------------------------------ 2. Pure-Rust RFC 1950 / 1951 Zlib
 
-/// Encodes `data` into a valid RFC 1950 zlib stream using RFC 1951 stored (uncompressed) DEFLATE
-/// blocks of at most 65,535 bytes plus a trailing big-endian Adler-32 checksum.
-pub fn zlib_compress_stored(data: &[u8]) -> Vec<u8> {
-    let blocks = data.len().div_ceil(65535).max(1);
-    let mut out = Vec::with_capacity(data.len() + blocks * 5 + 6);
+#[inline]
+fn adler32_zeros(byte_count: usize) -> u32 {
+    const MOD: u64 = 65521;
+    // Initial a = 1, b = 0; each 0 byte keeps a = 1 and increments b by 1.
+    let b = ((byte_count as u64) % MOD) as u32;
+    (b << 16) | 1
+}
+
+#[inline]
+fn zlib_stored_encoded_len(raw_len: usize) -> usize {
+    let blocks = raw_len.div_ceil(65535).max(1);
+    raw_len + blocks * 5 + 6
+}
+
+fn append_zlib_stored(out: &mut Vec<u8>, data: &[u8]) {
     // CMF = 0x78 (deflate, 32 KiB window), FLG = 0x01 (no dict, fastest, 0x7801 % 31 == 0).
     out.extend_from_slice(&[0x78, 0x01]);
     if data.is_empty() {
@@ -1001,12 +1818,56 @@ pub fn zlib_compress_stored(data: &[u8]) -> Vec<u8> {
         }
     }
     out.extend_from_slice(&adler32(data).to_be_bytes());
+}
+
+fn append_zlib_stored_zeros(out: &mut Vec<u8>, total_bytes: usize) {
+    out.extend_from_slice(&[0x78, 0x01]);
+    if total_bytes == 0 {
+        out.extend_from_slice(&[0x01, 0x00, 0x00, 0xFF, 0xFF]);
+    } else {
+        let mut remaining = total_bytes;
+        while remaining > 0 {
+            let chunk = remaining.min(65535);
+            remaining -= chunk;
+            out.push(u8::from(remaining == 0));
+            let len16 = chunk as u16;
+            out.extend_from_slice(&len16.to_le_bytes());
+            out.extend_from_slice(&(!len16).to_le_bytes());
+            out.resize(out.len() + chunk, 0);
+        }
+    }
+    out.extend_from_slice(&adler32_zeros(total_bytes).to_be_bytes());
+}
+
+/// Encodes `data` into a valid RFC 1950 zlib stream using RFC 1951 stored (uncompressed) DEFLATE
+/// blocks of at most 65,535 bytes plus a trailing big-endian Adler-32 checksum.
+pub fn zlib_compress_stored(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(zlib_stored_encoded_len(data.len()));
+    append_zlib_stored(&mut out, data);
     out
 }
 
 /// Decompresses an RFC 1950 zlib stream (stored, fixed Huffman, and dynamic Huffman RFC 1951
 /// DEFLATE blocks), enforcing `max_out` and verifying the trailing Adler-32 checksum.
 pub fn zlib_decompress(input: &[u8], max_out: usize) -> Result<Vec<u8>, SwfMovieError> {
+    let hint = input.len().saturating_mul(3).min(max_out);
+    zlib_decompress_with_hint(input, max_out, hint)
+}
+
+fn fixed_huffman_trees() -> &'static (HuffmanTree, HuffmanTree) {
+    static FIXED: OnceLock<(HuffmanTree, HuffmanTree)> = OnceLock::new();
+    FIXED.get_or_init(|| {
+        let lit = HuffmanTree::fixed_lit().expect("RFC 1951 fixed literal tree is valid");
+        let dist = HuffmanTree::fixed_dist().expect("RFC 1951 fixed distance tree is valid");
+        (lit, dist)
+    })
+}
+
+fn zlib_decompress_with_hint(
+    input: &[u8],
+    max_out: usize,
+    capacity_hint: usize,
+) -> Result<Vec<u8>, SwfMovieError> {
     if input.len() < 6 {
         return Err(SwfMovieError::Zlib(format!(
             "zlib stream too short ({} bytes, need at least 6)",
@@ -1037,9 +1898,7 @@ pub fn zlib_decompress(input: &[u8], max_out: usize) -> Result<Vec<u8>, SwfMovie
     }
 
     let mut bits = DeflateBits::new(&input[2..input.len() - 4]);
-    let mut out = Vec::new();
-    let fixed_lit = HuffmanTree::fixed_lit()?;
-    let fixed_dist = HuffmanTree::fixed_dist()?;
+    let mut out = Vec::with_capacity(capacity_hint.min(max_out));
 
     loop {
         let bfinal = bits.read_bits(1)?;
@@ -1064,7 +1923,8 @@ pub fn zlib_decompress(input: &[u8], max_out: usize) -> Result<Vec<u8>, SwfMovie
                 out.extend_from_slice(slice);
             }
             1 => {
-                inflate_huffman_block(&mut bits, &fixed_lit, &fixed_dist, &mut out, max_out)?;
+                let (fixed_lit, fixed_dist) = fixed_huffman_trees();
+                inflate_huffman_block(&mut bits, fixed_lit, fixed_dist, &mut out, max_out)?;
             }
             2 => {
                 let (lit_tree, dist_tree) = read_dynamic_trees(&mut bits)?;
@@ -1103,11 +1963,11 @@ pub fn zlib_decompress(input: &[u8], max_out: usize) -> Result<Vec<u8>, SwfMovie
     Ok(out)
 }
 
-/// LSB-first bit reader for RFC 1951 DEFLATE streams.
+/// LSB-first bit reader for RFC 1951 DEFLATE streams with a 64-bit accumulator.
 struct DeflateBits<'a> {
     data: &'a [u8],
     pos: usize,
-    bit_buf: u32,
+    bit_buf: u64,
     bit_count: u32,
 }
 
@@ -1121,18 +1981,26 @@ impl<'a> DeflateBits<'a> {
         }
     }
 
+    #[inline]
+    fn refill(&mut self) {
+        while self.bit_count <= 56 && self.pos < self.data.len() {
+            self.bit_buf |= u64::from(self.data[self.pos]) << self.bit_count;
+            self.pos += 1;
+            self.bit_count += 8;
+        }
+    }
+
+    #[inline]
     fn read_bits(&mut self, n: u32) -> Result<u32, SwfMovieError> {
-        while self.bit_count < n {
-            if self.pos >= self.data.len() {
+        if self.bit_count < n {
+            self.refill();
+            if self.bit_count < n {
                 return Err(SwfMovieError::Zlib(
                     "unexpected end of deflate stream".to_string(),
                 ));
             }
-            self.bit_buf |= u32::from(self.data[self.pos]) << self.bit_count;
-            self.pos += 1;
-            self.bit_count += 8;
         }
-        let val = self.bit_buf & ((1u32 << n) - 1);
+        let val = (self.bit_buf & ((1u64 << n) - 1)) as u32;
         self.bit_buf >>= n;
         self.bit_count -= n;
         Ok(val)
@@ -1174,10 +2042,17 @@ impl<'a> DeflateBits<'a> {
     }
 }
 
-/// Canonical Huffman decoding table (RFC 1951 section 3.2.2).
+const HUFFMAN_FAST_BITS: u32 = 9;
+const HUFFMAN_FAST_SIZE: usize = 1 << HUFFMAN_FAST_BITS;
+const HUFFMAN_FAST_MASK: u64 = (HUFFMAN_FAST_SIZE as u64) - 1;
+
+/// Canonical Huffman decoding table (RFC 1951 section 3.2.2) with a 9-bit O(1) lookup table
+/// falling back to exact canonical bit-by-bit decoding for >9-bit codes, EOF, or invalid codes.
 struct HuffmanTree {
     counts: [u16; 16],
     symbols: Vec<u16>,
+    /// Packed `(symbol << 8) | code_len` indexed by LSB-first bits; `0` means slow path.
+    fast: [u32; HUFFMAN_FAST_SIZE],
 }
 
 impl HuffmanTree {
@@ -1199,6 +2074,7 @@ impl HuffmanTree {
                 return Ok(Self {
                     counts,
                     symbols: Vec::new(),
+                    fast: [0u32; HUFFMAN_FAST_SIZE],
                 });
             }
             return Err(SwfMovieError::Zlib("empty Huffman tree".to_string()));
@@ -1227,7 +2103,38 @@ impl HuffmanTree {
                 offsets[l] += 1;
             }
         }
-        Ok(Self { counts, symbols })
+
+        let mut fast = [0u32; HUFFMAN_FAST_SIZE];
+        let mut code: u32 = 0;
+        let mut sym_idx: usize = 0;
+        for len in 1..=15u32 {
+            let c = usize::from(counts[len as usize]);
+            if len <= HUFFMAN_FAST_BITS {
+                let step = 1usize << len;
+                for _ in 0..c {
+                    let sym = symbols[sym_idx];
+                    sym_idx += 1;
+                    let rev = (code.reverse_bits() >> (32 - len)) as usize;
+                    let entry = (u32::from(sym) << 8) | len;
+                    let mut slot = rev;
+                    while slot < HUFFMAN_FAST_SIZE {
+                        fast[slot] = entry;
+                        slot += step;
+                    }
+                    code += 1;
+                }
+            } else {
+                sym_idx += c;
+                code += c as u32;
+            }
+            code <<= 1;
+        }
+
+        Ok(Self {
+            counts,
+            symbols,
+            fast,
+        })
     }
 
     fn fixed_lit() -> Result<Self, SwfMovieError> {
@@ -1251,7 +2158,24 @@ impl HuffmanTree {
         Self::from_lengths(&[5u8; 32], false)
     }
 
+    #[inline]
     fn decode(&self, bits: &mut DeflateBits<'_>) -> Result<u16, SwfMovieError> {
+        if bits.bit_count < HUFFMAN_FAST_BITS {
+            bits.refill();
+        }
+        if bits.bit_count > 0 {
+            let entry = self.fast[(bits.bit_buf & HUFFMAN_FAST_MASK) as usize];
+            let len = entry & 0xFF;
+            if len != 0 && len <= bits.bit_count {
+                bits.bit_buf >>= len;
+                bits.bit_count -= len;
+                return Ok((entry >> 8) as u16);
+            }
+        }
+        self.decode_slow(bits)
+    }
+
+    fn decode_slow(&self, bits: &mut DeflateBits<'_>) -> Result<u16, SwfMovieError> {
         let mut code: i32 = 0;
         let mut first: i32 = 0;
         let mut index: usize = 0;
@@ -1416,9 +2340,21 @@ fn inflate_huffman_block(
                     "decompressed size exceeds limit ({max_out} bytes)"
                 )));
             }
-            for _ in 0..length {
-                let b = out[out.len() - dist];
-                out.push(b);
+            if dist == 1 {
+                let b = out[out.len() - 1];
+                out.resize(out.len() + length, b);
+            } else if dist >= length {
+                let start = out.len() - dist;
+                out.extend_from_within(start..start + length);
+            } else {
+                out.reserve(length);
+                let mut remaining = length;
+                while remaining > 0 {
+                    let take = remaining.min(dist);
+                    let start = out.len() - dist;
+                    out.extend_from_within(start..start + take);
+                    remaining -= take;
+                }
             }
         }
     }
@@ -1457,7 +2393,13 @@ fn unpack_movie_body(raw: &[u8]) -> Result<(u8, Vec<u8>, usize), SwfMovieError> 
     }
 
     let body = if compressed {
-        zlib_decompress(&raw[8..], MAX_DECOMPRESSED_SWF_BYTES)?
+        // Bound speculative pre-allocation by compressed input size so a forged header length
+        // never triggers an excessive allocation before deflate bounds validation.
+        let safe_cap = declared_len
+            .saturating_sub(8)
+            .min(MAX_DECOMPRESSED_SWF_BYTES)
+            .min(raw.len().saturating_mul(8).max(65_536));
+        zlib_decompress_with_hint(&raw[8..], MAX_DECOMPRESSED_SWF_BYTES, safe_cap)?
     } else {
         if raw.len() < declared_len {
             return Err(SwfMovieError::InvalidHeader(format!(
@@ -1487,7 +2429,8 @@ fn unpack_movie_body(raw: &[u8]) -> Result<(u8, Vec<u8>, usize), SwfMovieError> 
 
 /// Reads all SWF tags from `data[start..end]`, stopping after `End` (tag 0).
 fn read_tags<'a>(data: &'a [u8], start: usize, end: usize) -> Result<Vec<(u16, &'a [u8])>, SwfMovieError> {
-    let mut tags = Vec::new();
+    let est = (end.saturating_sub(start) / 64).clamp(16, 4096);
+    let mut tags = Vec::with_capacity(est);
     let mut pos = start;
     while pos < end {
         if pos + 2 > end {
@@ -1550,16 +2493,28 @@ fn write_tag(out: &mut Vec<u8>, code: u16, body: &[u8]) {
 }
 
 pub(crate) fn decode_latin1(bytes: &[u8]) -> String {
-    bytes.iter().map(|&b| char::from(b)).collect()
+    if bytes.is_ascii()
+        && let Ok(s) = std::str::from_utf8(bytes)
+    {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        out.push(char::from(b));
+    }
+    out
 }
 
 fn encode_latin1(text: &str) -> Vec<u8> {
-    text.chars()
-        .map(|c| {
-            let cp = u32::from(c);
-            if cp <= 0xFF { cp as u8 } else { b'?' }
-        })
-        .collect()
+    if text.is_ascii() {
+        return text.as_bytes().to_vec();
+    }
+    let mut out = Vec::with_capacity(text.len());
+    for c in text.chars() {
+        let cp = u32::from(c);
+        out.push(if cp <= 0xFF { cp as u8 } else { b'?' });
+    }
+    out
 }
 
 // ------------------------------------------------------------------------------------------------ 4. DefineCompactedFont (1005) -> DefineFont3 (75)
@@ -1858,42 +2813,49 @@ fn read_glyph_contours(
     Ok(contours)
 }
 
-/// MSB-first bit writer for Adobe SWF `SHAPE` and `RECT` records.
+/// MSB-first bit writer for Adobe SWF `SHAPE` and `RECT` records using a 64-bit bit accumulator.
 struct SwfBitWriter {
     out: Vec<u8>,
-    acc: u8,
-    n: u8,
+    acc: u64,
+    n: u32,
 }
 
 impl SwfBitWriter {
-    fn new() -> Self {
+    fn with_capacity(cap: usize) -> Self {
         Self {
-            out: Vec::new(),
+            out: Vec::with_capacity(cap),
             acc: 0,
             n: 0,
         }
     }
 
+    #[inline]
     fn put_unsigned(&mut self, value: u32, bits: u32) {
-        for i in (0..bits).rev() {
-            self.acc = (self.acc << 1) | (((value >> i) & 1) as u8);
-            self.n += 1;
-            if self.n == 8 {
-                self.out.push(self.acc);
-                self.acc = 0;
-                self.n = 0;
-            }
+        if bits == 0 {
+            return;
         }
+        let mask = if bits >= 32 {
+            u64::from(u32::MAX)
+        } else {
+            (1u64 << bits) - 1
+        };
+        self.acc = (self.acc << bits) | (u64::from(value) & mask);
+        self.n += bits;
+        while self.n >= 8 {
+            self.n -= 8;
+            self.out.push((self.acc >> self.n) as u8);
+        }
+        self.acc &= (1u64 << self.n) - 1;
     }
 
+    #[inline]
     fn put_signed(&mut self, value: i32, bits: u32) {
-        let mask = if bits >= 32 { u32::MAX } else { (1u32 << bits) - 1 };
-        self.put_unsigned((value as u32) & mask, bits);
+        self.put_unsigned(value as u32, bits);
     }
 
     fn finish(mut self) -> Vec<u8> {
         if self.n > 0 {
-            self.out.push(self.acc << (8 - self.n));
+            self.out.push(((self.acc << (8 - self.n)) & 0xFF) as u8);
         }
         self.out
     }
@@ -1901,6 +2863,7 @@ impl SwfBitWriter {
 
 /// Minimum two's-complement bit count needed to represent every signed integer in `values`, at
 /// least `min_bits`.
+#[inline]
 fn signed_bits_needed(values: &[i32], min_bits: u32) -> u32 {
     let mut best = min_bits;
     for &v in values {
@@ -1924,7 +2887,9 @@ fn signed_bits_needed(values: &[i32], min_bits: u32) -> u32 {
 }
 
 fn encode_font_shape(contours: &[(i32, i32, Vec<CompactedEdge>)]) -> Vec<u8> {
-    let mut bits = SwfBitWriter::new();
+    let total_edges: usize = contours.iter().map(|(_, _, e)| e.len()).sum();
+    let est_bytes = 2 + contours.len() * 8 + total_edges * 6;
+    let mut bits = SwfBitWriter::with_capacity(est_bytes);
     bits.put_unsigned(1, 4); // NumFillBits = 1
     bits.put_unsigned(0, 4); // NumLineBits = 0
     let mut first = true;
@@ -1979,22 +2944,36 @@ fn encode_font_shape(contours: &[(i32, i32, Vec<CompactedEdge>)]) -> Vec<u8> {
     bits.finish()
 }
 
-fn encode_swf_rect(x1: i32, y1: i32, x2: i32, y2: i32) -> Vec<u8> {
+fn write_swf_rect_into(out: &mut Vec<u8>, x1: i32, y1: i32, x2: i32, y2: i32) {
     // SWF RECT field order: Xmin, Xmax, Ymin, Ymax.
     let values = [x1, x2, y1, y2];
     let n = signed_bits_needed(&values, 1).min(31);
-    let mut bits = SwfBitWriter::new();
-    bits.put_unsigned(n, 5);
+    let mask = if n >= 32 {
+        u64::from(u32::MAX)
+    } else {
+        (1u64 << n) - 1
+    };
+    let mut acc: u64 = u64::from(n);
+    let mut bit_count: u32 = 5;
     for v in values {
-        bits.put_signed(v, n);
+        acc = (acc << n) | (u64::from(v as u32) & mask);
+        bit_count += n;
+        while bit_count >= 8 {
+            bit_count -= 8;
+            out.push((acc >> bit_count) as u8);
+        }
+        acc &= (1u64 << bit_count) - 1;
     }
-    bits.finish()
+    if bit_count > 0 {
+        out.push(((acc << (8 - bit_count)) & 0xFF) as u8);
+    }
 }
 
-/// Encodes a decoded [`CompactedFont`] into a standard Adobe SWF `DefineFont3` (tag 75) body.
-fn encode_define_font3(font: &CompactedFont) -> Vec<u8> {
-    let mut glyphs = font.glyphs.clone();
-    glyphs.sort_by_key(|g| g.code);
+/// Encodes a decoded [`CompactedFont`] into a standard Adobe SWF `DefineFont3` (tag 75) body,
+/// sorting `font.glyphs` by Unicode code point in place.
+fn encode_define_font3(font: &mut CompactedFont) -> Vec<u8> {
+    font.glyphs.sort_by_key(|g| g.code);
+    let glyphs = &font.glyphs;
 
     let shapes: Vec<Vec<u8>> = glyphs
         .iter()
@@ -2003,17 +2982,26 @@ fn encode_define_font3(font: &CompactedFont) -> Vec<u8> {
     let count = glyphs.len();
     let mut offsets = Vec::with_capacity(count);
     let mut pos: u32 = (4 * count + 4) as u32;
+    let mut shapes_bytes: usize = 0;
     for s in &shapes {
         offsets.push(pos);
         pos = pos.saturating_add(s.len() as u32);
+        shapes_bytes += s.len();
     }
 
-    let mut body = Vec::new();
+    let name_bytes = encode_latin1(&font.name);
+    let name_len = name_bytes.len().min(255);
+    let kerning_cap = font.kerning.len().min(usize::from(u16::MAX));
+    let est_body = 15
+        + name_len
+        + (4 * count + 4)
+        + shapes_bytes
+        + count * 16
+        + kerning_cap * 6;
+    let mut body = Vec::with_capacity(est_body);
     body.extend_from_slice(&font.id.to_le_bytes());
     body.push(0x8C); // HasLayout (0x80) | WideOffsets (0x08) | WideCodes (0x04)
     body.push(1); // LanguageCode = Latin
-    let name_bytes = encode_latin1(&font.name);
-    let name_len = name_bytes.len().min(255);
     body.push(name_len as u8);
     body.extend_from_slice(&name_bytes[..name_len]);
     body.extend_from_slice(&(count as u16).to_le_bytes());
@@ -2025,7 +3013,7 @@ fn encode_define_font3(font: &CompactedFont) -> Vec<u8> {
     for s in &shapes {
         body.extend_from_slice(s);
     }
-    for g in &glyphs {
+    for g in glyphs {
         body.extend_from_slice(&g.code.to_le_bytes());
     }
 
@@ -2039,29 +3027,33 @@ fn encode_define_font3(font: &CompactedFont) -> Vec<u8> {
     body.extend_from_slice(&descent.to_le_bytes());
     body.extend_from_slice(&leading.to_le_bytes());
 
-    for g in &glyphs {
+    for g in glyphs {
         let adv = (i32::from(g.advance).saturating_mul(COMPACTED_FONT_EM_SCALE))
             .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
         body.extend_from_slice(&adv.to_le_bytes());
     }
-    for g in &glyphs {
+    for g in glyphs {
         let (x1, y1, x2, y2) = g.bounds;
-        body.extend_from_slice(&encode_swf_rect(
+        write_swf_rect_into(
+            &mut body,
             x1.saturating_mul(COMPACTED_FONT_EM_SCALE),
             y1.saturating_mul(COMPACTED_FONT_EM_SCALE),
             x2.saturating_mul(COMPACTED_FONT_EM_SCALE),
             y2.saturating_mul(COMPACTED_FONT_EM_SCALE),
-        ));
+        );
     }
 
-    let codes: BTreeSet<u16> = glyphs.iter().map(|g| g.code).collect();
-    let mut kerning: Vec<(u16, u16, i16)> = font
-        .kerning
-        .iter()
-        .copied()
-        .filter(|(a, b, _)| codes.contains(a) && codes.contains(b))
-        .collect();
-    kerning.truncate(usize::from(u16::MAX));
+    let mut kerning: Vec<(u16, u16, i16)> = Vec::with_capacity(kerning_cap);
+    for &(a, b, adj) in &font.kerning {
+        if kerning.len() >= usize::from(u16::MAX) {
+            break;
+        }
+        if glyphs.binary_search_by_key(&a, |g| g.code).is_ok()
+            && glyphs.binary_search_by_key(&b, |g| g.code).is_ok()
+        {
+            kerning.push((a, b, adj));
+        }
+    }
     body.extend_from_slice(&(kerning.len() as u16).to_le_bytes());
     for (a, b, adj) in kerning {
         let scaled = (i32::from(adj).saturating_mul(COMPACTED_FONT_EM_SCALE))
@@ -2075,27 +3067,126 @@ fn encode_define_font3(font: &CompactedFont) -> Vec<u8> {
 
 // ------------------------------------------------------------------------------------------------ 5. Images, imports, aliases
 
-/// Encodes an [`RgbaImage`] into a standard Adobe SWF `DefineBitsLossless2` (tag 36, format 5:
-/// zlib-compressed premultiplied ARGB) body.
-fn encode_bits_lossless2(character: u16, image: &RgbaImage) -> Vec<u8> {
-    let mut premul = vec![0u8; image.rgba.len()];
-    for (src, dst) in image.rgba.chunks_exact(4).zip(premul.chunks_exact_mut(4)) {
-        let r = u16::from(src[0]);
-        let g = u16::from(src[1]);
-        let b = u16::from(src[2]);
-        let a = u16::from(src[3]);
-        dst[0] = src[3];
-        dst[1] = ((r * a) / 255) as u8;
-        dst[2] = ((g * a) / 255) as u8;
-        dst[3] = ((b * a) / 255) as u8;
+/// Borrowed, shared, or all-transparent image backing an atlas or external bitmap during GFX -> SWF
+/// conversion, avoiding full-image clones and crops when dimensions already match.
+#[derive(Clone)]
+enum AtlasImage<'a> {
+    Borrowed(&'a RgbaImage),
+    Owned(Arc<RgbaImage>),
+    Transparent,
+}
+
+impl<'a> AtlasImage<'a> {
+    #[inline]
+    fn as_rgba(&self) -> Option<&RgbaImage> {
+        match self {
+            AtlasImage::Borrowed(img) => Some(img),
+            AtlasImage::Owned(img) => Some(img.as_ref()),
+            AtlasImage::Transparent => None,
+        }
     }
-    let compressed = zlib_compress_stored(&premul);
-    let mut body = Vec::with_capacity(7 + compressed.len());
+}
+
+/// Premultiplies RGBA8 pixels from `src` in rectangle `(x1, y1)..(x2, y2)` into a zero-initialized
+/// ARGB8 destination buffer of width `out_w` (`dst.len() == out_w * out_h * 4`), matching Pillow's
+/// `Image.crop` semantics for out-of-bounds pixels (transparent zeros).
+fn premultiply_crop_into(
+    src: &RgbaImage,
+    x1: u32,
+    y1: u32,
+    x2: u32,
+    y2: u32,
+    out_w: u32,
+    dst: &mut [u8],
+) {
+    let copy_w = (x2.min(src.width) - x1) as usize;
+    let copy_h = (y2.min(src.height) - y1) as usize;
+    let src_stride = (src.width as usize) * 4;
+    let dst_stride = (out_w as usize) * 4;
+    let row_bytes = copy_w * 4;
+    let x1_bytes = (x1 as usize) * 4;
+    for row in 0..copy_h {
+        let src_start = ((y1 as usize) + row) * src_stride + x1_bytes;
+        let dst_start = row * dst_stride;
+        let src_row = &src.rgba[src_start..src_start + row_bytes];
+        let dst_row = &mut dst[dst_start..dst_start + row_bytes];
+        for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+            let a = s[3];
+            if a == 0 {
+                // `dst` is already zero-initialized.
+                continue;
+            } else if a == 255 {
+                d[0] = 255;
+                d[1] = s[0];
+                d[2] = s[1];
+                d[3] = s[2];
+            } else {
+                let a16 = u16::from(a);
+                d[0] = a;
+                d[1] = ((u16::from(s[0]) * a16) / 255) as u8;
+                d[2] = ((u16::from(s[1]) * a16) / 255) as u8;
+                d[3] = ((u16::from(s[2]) * a16) / 255) as u8;
+            }
+        }
+    }
+}
+
+/// Encodes crop rectangle `(x1, y1)..(x2, y2)` from `source` directly into a standard Adobe SWF
+/// `DefineBitsLossless2` (tag 36, format 5: zlib-compressed premultiplied ARGB) body with exact
+/// pre-allocated capacity and no intermediate crop or compressed-buffer copies.
+fn encode_bits_lossless2_crop(
+    character: u16,
+    source: &AtlasImage<'_>,
+    x1: u32,
+    y1: u32,
+    x2: u32,
+    y2: u32,
+) -> Vec<u8> {
+    let out_w = x2.saturating_sub(x1).max(1);
+    let out_h = y2.saturating_sub(y1).max(1);
+    let total_bytes = (out_w as usize) * (out_h as usize) * 4;
+    let encoded_len = 7 + zlib_stored_encoded_len(total_bytes);
+    let mut body = Vec::with_capacity(encoded_len);
     body.extend_from_slice(&character.to_le_bytes());
     body.push(5); // BitmapFormat 5 = 32-bit ARGB
-    body.extend_from_slice(&(image.width as u16).to_le_bytes());
-    body.extend_from_slice(&(image.height as u16).to_le_bytes());
-    body.extend_from_slice(&compressed);
+    body.extend_from_slice(&(out_w as u16).to_le_bytes());
+    body.extend_from_slice(&(out_h as u16).to_le_bytes());
+
+    let Some(src) = source.as_rgba() else {
+        append_zlib_stored_zeros(&mut body, total_bytes);
+        return body;
+    };
+    if x1 >= src.width || y1 >= src.height || x2 <= x1 || y2 <= y1 {
+        append_zlib_stored_zeros(&mut body, total_bytes);
+        return body;
+    }
+
+    if total_bytes <= 65535 {
+        // Single stored DEFLATE block: premultiply directly into `body` (1 allocation total).
+        body.extend_from_slice(&[0x78, 0x01, 0x01]);
+        let len16 = total_bytes as u16;
+        body.extend_from_slice(&len16.to_le_bytes());
+        body.extend_from_slice(&(!len16).to_le_bytes());
+        let pixel_start = body.len();
+        body.resize(pixel_start + total_bytes, 0);
+        premultiply_crop_into(
+            src,
+            x1,
+            y1,
+            x2,
+            y2,
+            out_w,
+            &mut body[pixel_start..pixel_start + total_bytes],
+        );
+        let checksum = adler32(&body[pixel_start..pixel_start + total_bytes]);
+        body.extend_from_slice(&checksum.to_be_bytes());
+    } else {
+        // Multi-block stored DEFLATE: premultiply directly from `src` (no `crop` copy) and write
+        // stored blocks directly into `body` (no intermediate `compressed` copy).
+        let mut premul = vec![0u8; total_bytes];
+        premultiply_crop_into(src, x1, y1, x2, y2, out_w, &mut premul);
+        append_zlib_stored(&mut body, &premul);
+    }
     body
 }
 
@@ -2260,11 +3351,16 @@ pub fn extract_exported_fonts(swf_bytes: &[u8]) -> Result<BTreeMap<String, Vec<u
 fn detect_font_aliases(tags: &[(u16, &[u8])]) -> BTreeMap<String, Vec<String>> {
     let mut aliases: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for &(code, body) in tags {
-        if code != TAG_EDIT_TEXT {
+        if code != TAG_EDIT_TEXT || !body.contains(&b'$') {
             continue;
         }
         let latin = decode_latin1(body);
-        let stripped = strip_html_tags(&latin).replace("&nbsp;", " ");
+        let html_stripped = strip_html_tags(&latin);
+        let stripped: Cow<'_, str> = if html_stripped.contains("&nbsp;") {
+            Cow::Owned(html_stripped.replace("&nbsp;", " "))
+        } else {
+            Cow::Borrowed(&html_stripped)
+        };
         let bytes = stripped.as_bytes();
         let mut i = 0usize;
         while i < bytes.len() {
@@ -2338,11 +3434,15 @@ fn is_word_byte(b: u8) -> bool {
 /// Loads UE3 `*.int` localization files from `dir` into a lowercase `"file.section.key"` -> value
 /// map, applying `Patched*.int` overrides after their base files (`tools/gfx_to_swf.py:load_localization`).
 pub fn load_localization(dir: &Path) -> Result<BTreeMap<String, String>, SwfMovieError> {
+    load_localization_cached(dir).map(|cached| cached.table.clone())
+}
+
+fn load_localization_cached(dir: &Path) -> Result<Arc<CachedLocalization>, SwfMovieError> {
     let entries = std::fs::read_dir(dir).map_err(|e| SwfMovieError::Io {
         path: dir.display().to_string(),
         message: e.to_string(),
     })?;
-    let mut files = Vec::new();
+    let mut files: Vec<(PathBuf, String)> = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|e| SwfMovieError::Io {
             path: dir.display().to_string(),
@@ -2355,55 +3455,126 @@ pub fn load_localization(dir: &Path) -> Result<BTreeMap<String, String>, SwfMovi
                 .and_then(|s| s.to_str())
                 .is_some_and(|e| e.eq_ignore_ascii_case("int"))
         {
-            files.push(path);
+            let lower_name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            files.push((path, lower_name));
         }
     }
     // Sort base files first, `Patched*` files second (lexicographically within each group).
-    files.sort_by(|a, b| {
-        let an = a
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let bn = b
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
+    files.sort_by(|(_, an), (_, bn)| {
         let ap = an.starts_with("patched");
         let bp = bn.starts_with("patched");
-        ap.cmp(&bp).then_with(|| an.cmp(&bn))
+        ap.cmp(&bp).then_with(|| an.cmp(bn))
     });
 
-    let mut table = BTreeMap::new();
-    for path in files {
-        let raw = std::fs::read(&path).map_err(|e| SwfMovieError::Io {
-            path: path.display().to_string(),
-            message: e.to_string(),
-        })?;
-        let text = decode_int_text(&raw);
-        let raw_stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-        let stem = if raw_stem.len() >= 7 && raw_stem[..7].eq_ignore_ascii_case("patched") {
-            &raw_stem[7..]
-        } else {
-            raw_stem
-        };
-        let mut section: Option<String> = None;
-        for line in text.lines() {
-            let line = line.trim();
-            if line.starts_with('[') && line.ends_with(']') && line.len() >= 2 {
-                section = Some(line[1..line.len() - 1].to_string());
-            } else if let Some(sec) = section.as_deref()
-                && !line.starts_with(';')
-                && let Some((key, val)) = line.split_once('=')
-            {
-                let full_key = format!("{stem}.{sec}.{}", key.trim()).to_ascii_lowercase();
-                let cleaned = val.trim().trim_matches('"').to_string();
-                table.insert(full_key, cleaned);
+    const SMALL_INT_HASH_LIMIT: u64 = 4 * 1024;
+    let mut key_files: Vec<(String, u64, Option<u128>, (u64, u64))> =
+        Vec::with_capacity(files.len());
+    let mut pre_read: Vec<Option<Vec<u8>>> = Vec::with_capacity(files.len());
+    let mut can_cache = true;
+    for (path, lower_name) in &files {
+        match std::fs::metadata(path) {
+            Ok(meta) => {
+                let len = meta.len();
+                let mtime_nanos = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_nanos());
+                let small_digest = if len <= SMALL_INT_HASH_LIMIT {
+                    match std::fs::read(path) {
+                        Ok(raw) => {
+                            let d = hash128_bytes(&raw);
+                            pre_read.push(Some(raw));
+                            d
+                        }
+                        Err(_) => {
+                            can_cache = false;
+                            pre_read.push(None);
+                            (0, 0)
+                        }
+                    }
+                } else {
+                    pre_read.push(None);
+                    (0, 0)
+                };
+                key_files.push((lower_name.clone(), len, mtime_nanos, small_digest));
+            }
+            Err(_) => {
+                can_cache = false;
+                pre_read.push(None);
             }
         }
     }
-    Ok(table)
+
+    let parse_all = || -> Result<(CachedLocalization, usize), SwfMovieError> {
+        let mut table = BTreeMap::new();
+        let mut approx_bytes: usize = 64;
+        for (idx, (path, _)) in files.iter().enumerate() {
+            let owned_raw;
+            let raw: &[u8] = if let Some(ref bytes) = pre_read[idx] {
+                bytes.as_slice()
+            } else {
+                owned_raw = std::fs::read(path).map_err(|e| SwfMovieError::Io {
+                    path: path.display().to_string(),
+                    message: e.to_string(),
+                })?;
+                &owned_raw
+            };
+            let text = decode_int_text(raw);
+            let raw_stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            let stem = if raw_stem.len() >= 7 && raw_stem[..7].eq_ignore_ascii_case("patched") {
+                &raw_stem[7..]
+            } else {
+                raw_stem
+            };
+            let stem_lower = stem.to_ascii_lowercase();
+            let mut section_prefix: Option<String> = None;
+            for line in text.lines() {
+                let line = line.trim();
+                if line.starts_with('[') && line.ends_with(']') && line.len() >= 2 {
+                    let sec = &line[1..line.len() - 1];
+                    let mut prefix = String::with_capacity(stem_lower.len() + 1 + sec.len() + 1);
+                    prefix.push_str(&stem_lower);
+                    prefix.push('.');
+                    for ch in sec.chars() {
+                        prefix.push(ch.to_ascii_lowercase());
+                    }
+                    prefix.push('.');
+                    section_prefix = Some(prefix);
+                } else if let Some(prefix) = section_prefix.as_deref()
+                    && !line.starts_with(';')
+                    && let Some((key, val)) = line.split_once('=')
+                {
+                    let key_trimmed = key.trim();
+                    let mut full_key = String::with_capacity(prefix.len() + key_trimmed.len());
+                    full_key.push_str(prefix);
+                    for ch in key_trimmed.chars() {
+                        full_key.push(ch.to_ascii_lowercase());
+                    }
+                    let cleaned = val.trim().trim_matches('"').to_string();
+                    approx_bytes = approx_bytes
+                        .saturating_add(full_key.len() + cleaned.len() + 64);
+                    table.insert(full_key, cleaned);
+                }
+            }
+        }
+        let digest = (!table.is_empty()).then(|| localization_digest(&table));
+        Ok((CachedLocalization { table, digest }, approx_bytes))
+    };
+
+    if !can_cache {
+        return parse_all().map(|(loc, _)| Arc::new(loc));
+    }
+
+    let key = LocalizationCacheKey {
+        dir: normalize_path_key(dir),
+        files: key_files,
+    };
+    localization_cache().get_or_try_insert_with(key, parse_all)
 }
 
 pub(crate) fn decode_int_text(raw: &[u8]) -> String {
@@ -2535,7 +3706,8 @@ fn localize_actions(
         return code.to_vec();
     }
 
-    let mut records: Vec<(usize, u8, Option<&[u8]>)> = Vec::new();
+    let mut records: Vec<(usize, u8, Option<&[u8]>)> =
+        Vec::with_capacity((code.len() / 4).clamp(8, 8192));
     let mut pos = 0usize;
     while pos < code.len() && code[pos] != 0 {
         let op = code[pos];
@@ -2560,7 +3732,7 @@ fn localize_actions(
     let tail = pos;
 
     let mut local = LocalizationCounts::default();
-    let mut payloads: Vec<Option<Vec<u8>>> = Vec::with_capacity(records.len());
+    let mut payloads: Vec<Option<Cow<'_, [u8]>>> = Vec::with_capacity(records.len());
     for &(_, op, data) in &records {
         match (op, data) {
             (0x88 | 0x96, Some(bytes)) => {
@@ -2572,9 +3744,9 @@ fn localize_actions(
                     counts.script_skipped += count_tokens_in_bytes(code);
                     return code.to_vec();
                 }
-                payloads.push(Some(updated));
+                payloads.push(Some(Cow::Owned(updated)));
             }
-            (_, Some(bytes)) => payloads.push(Some(bytes.to_vec())),
+            (_, Some(bytes)) => payloads.push(Some(Cow::Borrowed(bytes))),
             (_, None) => payloads.push(None),
         }
     }
@@ -2583,30 +3755,39 @@ fn localize_actions(
         return code.to_vec();
     }
 
-    let mut moved: BTreeMap<usize, usize> = BTreeMap::new();
+    // `records` offsets are strictly increasing; store a flat sorted table for O(log N) lookup
+    // with one allocation instead of a BTreeMap.
+    let mut moved: Vec<(usize, usize)> = Vec::with_capacity(records.len() + 1);
     let mut new_pos = 0usize;
     for (&(old, _, _), data) in records.iter().zip(&payloads) {
-        moved.insert(old, new_pos);
+        moved.push((old, new_pos));
         new_pos += match data {
             None => 1,
             Some(b) => 3 + b.len(),
         };
     }
-    moved.insert(tail, new_pos);
+    moved.push((tail, new_pos));
+
+    let lookup_moved = |old_to: usize| -> Option<usize> {
+        moved
+            .binary_search_by_key(&old_to, |&(old, _)| old)
+            .ok()
+            .map(|idx| moved[idx].1)
+    };
 
     let distance = |old_to: usize, new_from: usize| -> Option<isize> {
-        let &new_to = moved.get(&old_to)?;
+        let new_to = lookup_moved(old_to)?;
         Some(new_to as isize - new_from as isize)
     };
 
     for i in 0..records.len() {
         let (old, op, orig) = records[i];
         let Some(orig_bytes) = orig else { continue };
-        let Some(new_bytes) = payloads[i].as_mut() else {
+        let Some(payload_cow) = payloads[i].as_mut() else {
             continue;
         };
         let old_end = old + 3 + orig_bytes.len();
-        let new_end = moved[&old] + 3 + new_bytes.len();
+        let new_end = moved[i].1 + 3 + payload_cow.len();
         let ok = match op {
             // Jump / If: s16 offset from action's end.
             0x99 | 0x9D => {
@@ -2620,7 +3801,7 @@ fn localize_actions(
                         && let Some(delta) = distance(t as usize, new_end)
                         && let Ok(d16) = i16::try_from(delta)
                     {
-                        new_bytes[0..2].copy_from_slice(&d16.to_le_bytes());
+                        payload_cow.to_mut()[0..2].copy_from_slice(&d16.to_le_bytes());
                         true
                     } else {
                         false
@@ -2629,16 +3810,19 @@ fn localize_actions(
             }
             // DefineFunction / DefineFunction2 / With: trailing u16 body size.
             0x9B | 0x8E | 0x94 => {
-                if new_bytes.len() < 2 {
+                if payload_cow.len() < 2 {
                     false
                 } else {
-                    let n = new_bytes.len();
-                    let size = usize::from(u16::from_le_bytes([new_bytes[n - 2], new_bytes[n - 1]]));
+                    let n = payload_cow.len();
+                    let size = usize::from(u16::from_le_bytes([
+                        payload_cow[n - 2],
+                        payload_cow[n - 1],
+                    ]));
                     if let Some(target) = old_end.checked_add(size)
                         && let Some(delta) = distance(target, new_end)
                         && let Ok(d16) = u16::try_from(delta)
                     {
-                        new_bytes[n - 2..n].copy_from_slice(&d16.to_le_bytes());
+                        payload_cow.to_mut()[n - 2..n].copy_from_slice(&d16.to_le_bytes());
                         true
                     } else {
                         false
@@ -2647,24 +3831,25 @@ fn localize_actions(
             }
             // Try: three u16 block sizes at bytes 1..7.
             0x8F => {
-                if new_bytes.len() < 7 {
+                if payload_cow.len() < 7 {
                     false
                 } else {
-                    let s0 = usize::from(u16::from_le_bytes([new_bytes[1], new_bytes[2]]));
-                    let s1 = usize::from(u16::from_le_bytes([new_bytes[3], new_bytes[4]]));
-                    let s2 = usize::from(u16::from_le_bytes([new_bytes[5], new_bytes[6]]));
+                    let s0 = usize::from(u16::from_le_bytes([payload_cow[1], payload_cow[2]]));
+                    let s1 = usize::from(u16::from_le_bytes([payload_cow[3], payload_cow[4]]));
+                    let s2 = usize::from(u16::from_le_bytes([payload_cow[5], payload_cow[6]]));
                     let b0 = old_end.checked_add(s0);
                     let b1 = b0.and_then(|v| v.checked_add(s1));
                     let b2 = b1.and_then(|v| v.checked_add(s2));
                     if let (Some(b0), Some(b1), Some(b2)) = (b0, b1, b2)
-                        && let Some(&n1) = moved.get(&b0)
-                        && let Some(&n2) = moved.get(&b1)
+                        && let Some(n1) = lookup_moved(b0)
+                        && let Some(n2) = lookup_moved(b1)
                         && let Some(d0) = distance(b0, new_end)
                         && let Some(d1) = distance(b1, n1)
                         && let Some(d2) = distance(b2, n2)
                         && let (Ok(u0), Ok(u1), Ok(u2)) =
                             (u16::try_from(d0), u16::try_from(d1), u16::try_from(d2))
                     {
+                        let new_bytes = payload_cow.to_mut();
                         new_bytes[1..3].copy_from_slice(&u0.to_le_bytes());
                         new_bytes[3..5].copy_from_slice(&u1.to_le_bytes());
                         new_bytes[5..7].copy_from_slice(&u2.to_le_bytes());
@@ -2758,24 +3943,130 @@ fn translate_action_strings(
 
 // ------------------------------------------------------------------------------------------------ 7. GFX/CFX -> FWS converter
 
+struct ImageEncodeJob<'a> {
+    tag_idx: usize,
+    character: u16,
+    source: AtlasImage<'a>,
+    x1: u32,
+    y1: u32,
+    x2: u32,
+    y2: u32,
+}
+
+struct PlannedImageBatch<'a> {
+    atlases: BTreeMap<usize, (ExternalImage2Info, u16, AtlasImage<'a>, bool)>,
+    ext_meta: BTreeMap<usize, (ExternalImage2Info, bool)>,
+    jobs: Vec<ImageEncodeJob<'a>>,
+}
+
+fn sprite_may_define_atlas(body: &[u8]) -> bool {
+    if body.len() < 4 {
+        return true;
+    }
+    let Ok(inner) = read_tags(body, 4, body.len()) else {
+        return true;
+    };
+    inner
+        .iter()
+        .any(|&(c, _)| c == TAG_EXTERNAL_IMAGE2 || c == TAG_DEFINE_SPRITE)
+}
+
+fn encode_image_jobs(
+    jobs: &[ImageEncodeJob<'_>],
+    tag_count: usize,
+    force_workers: Option<usize>,
+) -> Vec<Option<Vec<u8>>> {
+    let mut precomputed: Vec<Option<Vec<u8>>> = (0..tag_count).map(|_| None).collect();
+    if jobs.is_empty() {
+        return precomputed;
+    }
+    let workers = force_workers
+        .unwrap_or_else(|| parallel_worker_count(jobs.len()))
+        .min(jobs.len())
+        .max(1);
+    if workers <= 1 {
+        for job in jobs {
+            let body = encode_bits_lossless2_crop(
+                job.character,
+                &job.source,
+                job.x1,
+                job.y1,
+                job.x2,
+                job.y2,
+            );
+            precomputed[job.tag_idx] = Some(body);
+        }
+        return precomputed;
+    }
+
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let next_ref = &next;
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if idx >= jobs.len() {
+                        break;
+                    }
+                    let job = &jobs[idx];
+                    let body = encode_bits_lossless2_crop(
+                        job.character,
+                        &job.source,
+                        job.x1,
+                        job.y1,
+                        job.x2,
+                        job.y2,
+                    );
+                    local.push((job.tag_idx, body));
+                }
+                local
+            }));
+        }
+        for handle in handles {
+            let chunk = handle.join().expect("SWF image conversion worker panicked");
+            for (tag_idx, body) in chunk {
+                precomputed[tag_idx] = Some(body);
+            }
+        }
+    });
+    precomputed
+}
+
 struct Converter<'a> {
     options: &'a ConvertOptions<'a>,
     aliases: BTreeMap<String, Vec<String>>,
-    atlases: BTreeMap<u16, RgbaImage>,
+    atlases: BTreeMap<u16, AtlasImage<'a>>,
     report: ConvertReport,
+    force_image_workers: Option<usize>,
 }
 
 impl<'a> Converter<'a> {
-    fn new(options: &'a ConvertOptions<'a>, aliases: BTreeMap<String, Vec<String>>) -> Self {
+    fn new(
+        options: &'a ConvertOptions<'a>,
+        aliases: BTreeMap<String, Vec<String>>,
+        force_image_workers: Option<usize>,
+    ) -> Self {
         Self {
             options,
             aliases,
             atlases: BTreeMap::new(),
             report: ConvertReport::default(),
+            force_image_workers,
         }
     }
 
-    fn load_texture(&self, file_name: &str, export_name: &str, width: u16, height: u16) -> (RgbaImage, bool) {
+    fn load_atlas_image(
+        &self,
+        file_name: &str,
+        export_name: &str,
+        width: u16,
+        height: u16,
+    ) -> (AtlasImage<'a>, bool) {
+        let out_w = u32::from(width.max(1));
+        let out_h = u32::from(height.max(1));
         let stem = file_stem_lower(file_name);
         let found = self.options.textures.get(&stem).or_else(|| {
             if export_name.is_empty() {
@@ -2785,14 +4076,97 @@ impl<'a> Converter<'a> {
             }
         });
         match found {
-            Some(img) => (
-                img.crop(0, 0, u32::from(width.max(1)), u32::from(height.max(1))),
-                true,
-            ),
-            None => (
-                RgbaImage::transparent(u32::from(width.max(1)), u32::from(height.max(1))),
-                false,
-            ),
+            Some(img) if img.width == out_w && img.height == out_h => {
+                (AtlasImage::Borrowed(img), true)
+            }
+            Some(img) => (AtlasImage::Owned(Arc::new(img.crop(0, 0, out_w, out_h))), true),
+            None => (AtlasImage::Transparent, false),
+        }
+    }
+
+    fn plan_image_batch(&self, tags: &[(u16, &[u8])]) -> PlannedImageBatch<'a> {
+        let mut plan_atlases = self.atlases.clone();
+        let mut atlases = BTreeMap::new();
+        let mut ext_meta = BTreeMap::new();
+        let mut jobs = Vec::new();
+
+        for (tag_idx, &(code, body)) in tags.iter().enumerate() {
+            match code {
+                TAG_EXTERNAL_IMAGE2 => {
+                    let Ok(info) = parse_external_image2(body) else {
+                        break;
+                    };
+                    if body[2..4] == ATLAS_MARKER {
+                        let atlas_index = u16::from_le_bytes([body[0], body[1]]);
+                        let (atlas, found) = self.load_atlas_image(
+                            &info.file_name,
+                            &info.export_name,
+                            info.width,
+                            info.height,
+                        );
+                        plan_atlases.insert(atlas_index, atlas.clone());
+                        atlases.insert(tag_idx, (info, atlas_index, atlas, found));
+                    } else {
+                        let (source, found) = self.load_atlas_image(
+                            &info.file_name,
+                            &info.export_name,
+                            info.width,
+                            info.height,
+                        );
+                        let character = (info.character_id & 0xFFFF) as u16;
+                        let out_w = u32::from(info.width.max(1));
+                        let out_h = u32::from(info.height.max(1));
+                        ext_meta.insert(tag_idx, (info, found));
+                        jobs.push(ImageEncodeJob {
+                            tag_idx,
+                            character,
+                            source,
+                            x1: 0,
+                            y1: 0,
+                            x2: out_w,
+                            y2: out_h,
+                        });
+                    }
+                }
+                TAG_SUB_IMAGE => {
+                    if body.len() < 12 {
+                        break;
+                    }
+                    let character = u16::from_le_bytes([body[0], body[1]]);
+                    let atlas_index = u16::from_le_bytes([body[2], body[3]]);
+                    let x1 = u16::from_le_bytes([body[4], body[5]]);
+                    let y1 = u16::from_le_bytes([body[6], body[7]]);
+                    let x2 = u16::from_le_bytes([body[8], body[9]]);
+                    let y2 = u16::from_le_bytes([body[10], body[11]]);
+                    if x2 <= x1 || y2 <= y1 {
+                        break;
+                    }
+                    let Some(atlas) = plan_atlases.get(&atlas_index) else {
+                        break;
+                    };
+                    jobs.push(ImageEncodeJob {
+                        tag_idx,
+                        character,
+                        source: atlas.clone(),
+                        x1: u32::from(x1),
+                        y1: u32::from(y1),
+                        x2: u32::from(x2),
+                        y2: u32::from(y2),
+                    });
+                }
+                TAG_DEFINE_SPRITE => {
+                    if sprite_may_define_atlas(body) {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        PlannedImageBatch {
+            atlases,
+            ext_meta,
+            jobs,
         }
     }
 
@@ -2838,20 +4212,89 @@ impl<'a> Converter<'a> {
 
     fn convert_tags(&mut self, tags: &[(u16, &[u8])], depth: usize) -> Result<Vec<u8>, SwfMovieError> {
         const MAX_SPRITE_DEPTH: usize = 8;
-        let mut out = Vec::new();
-        for &(code, body) in tags {
+
+        let mut planned_atlases: BTreeMap<usize, (ExternalImage2Info, u16, AtlasImage<'a>, bool)> =
+            BTreeMap::new();
+        let mut planned_ext_meta: BTreeMap<usize, (ExternalImage2Info, bool)> = BTreeMap::new();
+        let mut precomputed_images: Vec<Option<Vec<u8>>> = Vec::new();
+
+        if depth == 0 {
+            let image_tag_count = tags
+                .iter()
+                .filter(|&&(c, _)| c == TAG_EXTERNAL_IMAGE2 || c == TAG_SUB_IMAGE)
+                .count();
+            let want_batch = image_tag_count >= PARALLEL_IMAGE_THRESHOLD
+                || self.force_image_workers.is_some_and(|w| w > 1);
+            if want_batch && image_tag_count > 0 {
+                let batch = self.plan_image_batch(tags);
+                let workers = self
+                    .force_image_workers
+                    .unwrap_or_else(|| parallel_worker_count(batch.jobs.len()));
+                if batch.jobs.len() >= PARALLEL_IMAGE_THRESHOLD || workers > 1 {
+                    precomputed_images =
+                        encode_image_jobs(&batch.jobs, tags.len(), self.force_image_workers);
+                    planned_atlases = batch.atlases;
+                    planned_ext_meta = batch.ext_meta;
+                }
+            }
+        }
+
+        // Pre-allocate validated output capacity from input tag sizes + already-encoded bitmaps.
+        let mut est_out: usize = 0;
+        for (idx, &(code, body)) in tags.iter().enumerate() {
+            if let Some(Some(pre)) = precomputed_images.get(idx) {
+                est_out = est_out.saturating_add(6 + pre.len());
+            } else if code < 1000 {
+                est_out = est_out.saturating_add(6 + body.len());
+            }
+        }
+        let mut out = Vec::with_capacity(est_out);
+
+        for (tag_idx, &(code, body)) in tags.iter().enumerate() {
             match code {
                 TAG_EXTERNAL_IMAGE2 => {
+                    if let Some((info, atlas_index, atlas, found)) = planned_atlases.remove(&tag_idx)
+                    {
+                        self.atlases.insert(atlas_index, atlas);
+                        self.report.external_images.push(ExternalImageReport {
+                            character_id: info.character_id,
+                            is_atlas: true,
+                            atlas_index: Some(atlas_index),
+                            width: info.width,
+                            height: info.height,
+                            export_name: info.export_name,
+                            file_name: info.file_name,
+                            found,
+                        });
+                        continue;
+                    }
+                    if let Some(lossless) =
+                        precomputed_images.get_mut(tag_idx).and_then(Option::take)
+                        && let Some((info, found)) = planned_ext_meta.remove(&tag_idx)
+                    {
+                        write_tag(&mut out, TAG_BITS_LOSSLESS2, &lossless);
+                        self.report.external_images.push(ExternalImageReport {
+                            character_id: info.character_id,
+                            is_atlas: false,
+                            atlas_index: None,
+                            width: info.width,
+                            height: info.height,
+                            export_name: info.export_name,
+                            file_name: info.file_name,
+                            found,
+                        });
+                        continue;
+                    }
                     let info = parse_external_image2(body)?;
                     if body[2..4] == ATLAS_MARKER {
                         let atlas_index = u16::from_le_bytes([body[0], body[1]]);
-                        let (image, found) = self.load_texture(
+                        let (atlas, found) = self.load_atlas_image(
                             &info.file_name,
                             &info.export_name,
                             info.width,
                             info.height,
                         );
-                        self.atlases.insert(atlas_index, image);
+                        self.atlases.insert(atlas_index, atlas);
                         self.report.external_images.push(ExternalImageReport {
                             character_id: info.character_id,
                             is_atlas: true,
@@ -2863,14 +4306,17 @@ impl<'a> Converter<'a> {
                             found,
                         });
                     } else {
-                        let (image, found) = self.load_texture(
+                        let (source, found) = self.load_atlas_image(
                             &info.file_name,
                             &info.export_name,
                             info.width,
                             info.height,
                         );
                         let character = (info.character_id & 0xFFFF) as u16;
-                        let lossless = encode_bits_lossless2(character, &image);
+                        let out_w = u32::from(info.width.max(1));
+                        let out_h = u32::from(info.height.max(1));
+                        let lossless =
+                            encode_bits_lossless2_crop(character, &source, 0, 0, out_w, out_h);
                         write_tag(&mut out, TAG_BITS_LOSSLESS2, &lossless);
                         self.report.external_images.push(ExternalImageReport {
                             character_id: info.character_id,
@@ -2885,6 +4331,13 @@ impl<'a> Converter<'a> {
                     }
                 }
                 TAG_SUB_IMAGE => {
+                    if let Some(lossless) =
+                        precomputed_images.get_mut(tag_idx).and_then(Option::take)
+                    {
+                        write_tag(&mut out, TAG_BITS_LOSSLESS2, &lossless);
+                        self.report.sub_images += 1;
+                        continue;
+                    }
                     if body.len() < 12 {
                         return Err(SwfMovieError::MalformedTag {
                             tag_code: TAG_SUB_IMAGE,
@@ -2915,13 +4368,14 @@ impl<'a> Converter<'a> {
                             atlas: atlas_index,
                         },
                     )?;
-                    let cropped = atlas.crop(
+                    let lossless = encode_bits_lossless2_crop(
+                        character,
+                        atlas,
                         u32::from(x1),
                         u32::from(y1),
                         u32::from(x2),
                         u32::from(y2),
                     );
-                    let lossless = encode_bits_lossless2(character, &cropped);
                     write_tag(&mut out, TAG_BITS_LOSSLESS2, &lossless);
                     self.report.sub_images += 1;
                 }
@@ -2948,8 +4402,8 @@ impl<'a> Converter<'a> {
                     write_tag(&mut out, TAG_DEFINE_SPRITE, &sprite);
                 }
                 TAG_COMPACTED_FONT => {
-                    let font = decode_compacted_font(body)?;
-                    let font3 = encode_define_font3(&font);
+                    let mut font = decode_compacted_font(body)?;
+                    let font3 = encode_define_font3(&mut font);
                     write_tag(&mut out, TAG_DEFINE_FONT3, &font3);
                     let exported_aliases = self
                         .aliases
@@ -3025,11 +4479,26 @@ pub fn convert_gfx_to_swf(
     raw: &[u8],
     options: &ConvertOptions<'_>,
 ) -> Result<ConvertedSwf, SwfMovieError> {
+    convert_gfx_to_swf_internal(raw, options, None)
+}
+
+fn convert_gfx_to_swf_internal(
+    raw: &[u8],
+    options: &ConvertOptions<'_>,
+    force_image_workers: Option<usize>,
+) -> Result<ConvertedSwf, SwfMovieError> {
     let (version, body, header_end) = unpack_movie_body(raw)?;
     let tags = read_tags(&body, header_end, body.len())?;
-    let aliases = detect_font_aliases(&tags);
+    let aliases = if tags
+        .iter()
+        .any(|&(c, _)| c == TAG_COMPACTED_FONT || c == TAG_DEFINE_SPRITE)
+    {
+        detect_font_aliases(&tags)
+    } else {
+        BTreeMap::new()
+    };
 
-    let mut converter = Converter::new(options, aliases);
+    let mut converter = Converter::new(options, aliases, force_image_workers);
     let converted_tags = converter.convert_tags(&tags, 0)?;
 
     let total_len = 8usize
@@ -3055,6 +4524,121 @@ pub fn convert_gfx_to_swf(
     })
 }
 
+fn convert_extracted_movie_cached(
+    package: &Package,
+    package_fp: &PackageFingerprint,
+    movie: &ExtractedSwfMovie,
+    texture_exports: &[i32],
+    tfc_root: &Path,
+    localization: Option<(&BTreeMap<String, String>, (usize, u64, u64))>,
+    font_libraries: Option<(&BTreeMap<String, BTreeMap<String, Vec<u8>>>, (usize, u64, u64))>,
+) -> Result<Arc<ConvertedSwf>, SwfMovieError> {
+    let loc_table = localization.map(|(t, _)| t);
+    let font_libs = font_libraries.map(|(f, _)| f);
+    let Some((textures_hi, textures_lo)) = textures_payload_digest(package, texture_exports) else {
+        let textures = extract_swf_texture_exports(package, texture_exports, tfc_root, None)?;
+        let opts = ConvertOptions {
+            textures: &textures,
+            localization: loc_table,
+            font_libraries: font_libs,
+        };
+        return convert_gfx_to_swf(&movie.raw_data, &opts).map(Arc::new);
+    };
+    let (raw_hi, raw_lo) = hash128_bytes(&movie.raw_data);
+    let key = ConvertedSwfCacheKey {
+        package: package_fp.clone(),
+        export_index: movie.export_index,
+        raw_hi,
+        raw_lo,
+        textures_hi,
+        textures_lo,
+        tfc_root: normalize_path_key(tfc_root),
+        loc_digest: localization.map(|(_, d)| d),
+        font_libs_digest: font_libraries.map(|(_, d)| d),
+    };
+    converted_swf_cache().get_or_try_insert_with(key, || {
+        let textures = extract_swf_texture_exports(package, texture_exports, tfc_root, None)?;
+        let opts = ConvertOptions {
+            textures: &textures,
+            localization: loc_table,
+            font_libraries: font_libs,
+        };
+        let converted = convert_gfx_to_swf(&movie.raw_data, &opts)?;
+        let approx_bytes = converted.bytes.len() + 256;
+        Ok((converted, approx_bytes))
+    })
+}
+
+fn convert_package_movie_cached_arc(
+    package: &Package,
+    package_fp: &PackageFingerprint,
+    export_path: &str,
+    tfc_root: &Path,
+    localization: Option<(&BTreeMap<String, String>, (usize, u64, u64))>,
+    font_libraries: Option<(&BTreeMap<String, BTreeMap<String, Vec<u8>>>, (usize, u64, u64))>,
+) -> Result<Arc<ConvertedSwf>, SwfMovieError> {
+    let idx = find_swf_movie_with_fp(package, package_fp, export_path)?.ok_or_else(|| {
+        SwfMovieError::MovieNotFound {
+            movie_path: export_path.to_string(),
+            package: package.name.clone(),
+        }
+    })?;
+    let movie = extract_swf_movie_with_offset_fp(
+        package,
+        package_fp,
+        idx,
+        SWF_MOVIE_PROPERTY_OFFSET,
+    )?;
+    convert_extracted_movie_cached(
+        package,
+        package_fp,
+        &movie,
+        &movie.texture_exports,
+        tfc_root,
+        localization,
+        font_libraries,
+    )
+}
+
+fn load_font_library_cached(
+    startup: &Package,
+    startup_fp: &PackageFingerprint,
+    cooked: &Path,
+) -> Result<(Arc<ConvertedSwf>, Arc<CachedFontLibrary>), SwfMovieError> {
+    let fonts_swf = convert_package_movie_cached_arc(
+        startup,
+        startup_fp,
+        "UI_FontsEn.FontsEn",
+        cooked,
+        None,
+        None,
+    )?;
+    let (digest_hi, digest_lo) = hash128_bytes(&fonts_swf.bytes);
+    let key = FontLibraryCacheKey {
+        bytes_len: fonts_swf.bytes.len(),
+        digest_hi,
+        digest_lo,
+    };
+    let lib = font_library_cache().get_or_try_insert_with(key, || -> Result<_, SwfMovieError> {
+        let exported_fonts = extract_exported_fonts(&fonts_swf.bytes)?;
+        let mut approx_bytes: usize = 128;
+        for (name, body) in &exported_fonts {
+            approx_bytes = approx_bytes.saturating_add(name.len() + body.len() + 64);
+        }
+        let mut font_libs: BTreeMap<String, BTreeMap<String, Vec<u8>>> = BTreeMap::new();
+        font_libs.insert(FONT_LIBRARY_NAME.to_string(), exported_fonts);
+        let font_libs_digest = font_libraries_digest(&font_libs);
+        Ok((
+            CachedFontLibrary {
+                font_libs,
+                font_libs_digest,
+            },
+            approx_bytes,
+        ))
+    })?;
+    Ok((fonts_swf, lib))
+}
+
 /// Convenience helper: finds `export_path` in `package`, extracts its `RawData` and decoded
 /// `Texture2D` exports, and converts it to standard uncompressed `FWS` bytes.
 pub fn convert_package_movie(
@@ -3064,18 +4648,22 @@ pub fn convert_package_movie(
     localization: Option<&BTreeMap<String, String>>,
     font_libraries: Option<&BTreeMap<String, BTreeMap<String, Vec<u8>>>>,
 ) -> Result<ConvertedSwf, SwfMovieError> {
-    let idx = find_swf_movie(package, export_path)?.ok_or_else(|| SwfMovieError::MovieNotFound {
-        movie_path: export_path.to_string(),
-        package: package.name.clone(),
-    })?;
-    let movie = extract_swf_movie(package, idx)?;
-    let textures = extract_swf_movie_textures(package, &movie, tfc_root)?;
-    let opts = ConvertOptions {
-        textures: &textures,
-        localization,
-        font_libraries,
-    };
-    convert_gfx_to_swf(&movie.raw_data, &opts)
+    let fp = package_fingerprint(package);
+    let loc_with_digest = localization
+        .filter(|t| !t.is_empty())
+        .map(|t| (t, localization_digest(t)));
+    let fonts_with_digest = font_libraries
+        .filter(|f| !f.is_empty())
+        .map(|f| (f, font_libraries_digest(f)));
+    convert_package_movie_cached_arc(
+        package,
+        &fp,
+        export_path,
+        tfc_root,
+        loc_with_digest,
+        fonts_with_digest,
+    )
+    .map(|arc| (*arc).clone())
 }
 
 // ------------------------------------------------------------------------------------------------ 8. High-level HUD bundle loader
@@ -3236,31 +4824,21 @@ fn resolve_optional_dlc_package(cooked: &Path, hints: &[&str]) -> Option<PathBuf
     None
 }
 
-/// Attempts to convert one optional action-skill icon `SwfMovie` from `package` and insert both
-/// its canonical `virtual_path` (`*.swf`) and Scaleform `"/ package/..."` alias into
-/// `virtual_assets`. Returns `true` if staged, or `false` cleanly if the export is absent or
-/// cannot be decoded.
-///
-/// When `movie.texture_exports` includes many unrelated sibling `Texture2D` exports from a shared
-/// outer group (such as DLC `UI_Tulip_SharedSkillIcons_Mech` / `UI_Lilac_SharedSkillIcons_Psyc`
-/// with 37 skill icons), narrows decoding to textures whose leaf name starts with this movie's
-/// leaf name (e.g. `AAIcon-MechroAA_I1`) when at least one matches, falling back to all collected
-/// texture exports otherwise.
-fn stage_optional_action_skill_icon(
+fn convert_optional_action_skill_icon(
     package: &Package,
+    package_fp: &PackageFingerprint,
     export_path: &str,
-    virtual_path: &str,
-    package_alias: &str,
     tfc_root: &Path,
-    font_libs: &BTreeMap<String, BTreeMap<String, Vec<u8>>>,
-    virtual_assets: &mut BTreeMap<String, Vec<u8>>,
-) -> bool {
-    let Ok(Some(idx)) = find_swf_movie(package, export_path) else {
-        return false;
-    };
-    let Ok(mut movie) = extract_swf_movie(package, idx) else {
-        return false;
-    };
+    font_libs: Option<(&BTreeMap<String, BTreeMap<String, Vec<u8>>>, (usize, u64, u64))>,
+) -> Option<Arc<ConvertedSwf>> {
+    let idx = find_swf_movie_with_fp(package, package_fp, export_path).ok()??;
+    let movie = extract_swf_movie_with_offset_fp(
+        package,
+        package_fp,
+        idx,
+        SWF_MOVIE_PROPERTY_OFFSET,
+    )
+    .ok()?;
     let movie_leaf = export_path
         .rsplit('.')
         .next()
@@ -3277,23 +4855,123 @@ fn stage_optional_action_skill_icon(
                 .unwrap_or(false)
         })
         .collect();
-    if !matching_textures.is_empty() {
-        movie.texture_exports = matching_textures;
-    }
-    let Ok(textures) = extract_swf_movie_textures(package, &movie, tfc_root) else {
-        return false;
+    let texture_slice = if matching_textures.is_empty() {
+        movie.texture_exports.as_slice()
+    } else {
+        matching_textures.as_slice()
     };
-    let opts = ConvertOptions {
-        textures: &textures,
-        localization: None,
-        font_libraries: Some(font_libs),
-    };
-    let Ok(converted) = convert_gfx_to_swf(&movie.raw_data, &opts) else {
+    convert_extracted_movie_cached(
+        package,
+        package_fp,
+        &movie,
+        texture_slice,
+        tfc_root,
+        None,
+        font_libs,
+    )
+    .ok()
+}
+
+/// Attempts to convert one optional action-skill icon `SwfMovie` from `package` and insert both
+/// its canonical `virtual_path` (`*.swf`) and Scaleform `"/ package/..."` alias into
+/// `virtual_assets`. Returns `true` if staged, or `false` cleanly if the export is absent or
+/// cannot be decoded.
+///
+/// When `movie.texture_exports` includes many unrelated sibling `Texture2D` exports from a shared
+/// outer group (such as DLC `UI_Tulip_SharedSkillIcons_Mech` / `UI_Lilac_SharedSkillIcons_Psyc`
+/// with 37 skill icons), narrows decoding to textures whose leaf name starts with this movie's
+/// leaf name (e.g. `AAIcon-MechroAA_I1`) when at least one matches, falling back to all collected
+/// texture exports otherwise.
+fn stage_optional_action_skill_icon_with_fp(
+    package: &Package,
+    package_fp: &PackageFingerprint,
+    export_path: &str,
+    virtual_path: &str,
+    package_alias: &str,
+    tfc_root: &Path,
+    font_libs: Option<(&BTreeMap<String, BTreeMap<String, Vec<u8>>>, (usize, u64, u64))>,
+    virtual_assets: &mut BTreeMap<String, Vec<u8>>,
+) -> bool {
+    let Some(converted) = convert_optional_action_skill_icon(
+        package,
+        package_fp,
+        export_path,
+        tfc_root,
+        font_libs,
+    ) else {
         return false;
     };
     virtual_assets.insert(virtual_path.to_string(), converted.bytes.clone());
-    virtual_assets.insert(package_alias.to_string(), converted.bytes);
+    virtual_assets.insert(package_alias.to_string(), converted.bytes.clone());
     true
+}
+
+fn stage_optional_icon_specs_batch(
+    package: &Package,
+    package_fp: &PackageFingerprint,
+    specs: &[(&str, &str, &str)],
+    tfc_root: &Path,
+    font_libs: Option<(&BTreeMap<String, BTreeMap<String, Vec<u8>>>, (usize, u64, u64))>,
+    virtual_assets: &mut BTreeMap<String, Vec<u8>>,
+) {
+    let workers = parallel_worker_count(specs.len());
+    if workers <= 1 {
+        for &(export_path, virtual_path, package_alias) in specs {
+            let _ = stage_optional_action_skill_icon_with_fp(
+                package,
+                package_fp,
+                export_path,
+                virtual_path,
+                package_alias,
+                tfc_root,
+                font_libs,
+                virtual_assets,
+            );
+        }
+        return;
+    }
+
+    let next = AtomicUsize::new(0);
+    let mut results: Vec<Option<Arc<ConvertedSwf>>> = (0..specs.len()).map(|_| None).collect();
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let next_ref = &next;
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::new();
+                loop {
+                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if idx >= specs.len() {
+                        break;
+                    }
+                    let (export_path, _, _) = specs[idx];
+                    local.push((
+                        idx,
+                        convert_optional_action_skill_icon(
+                            package,
+                            package_fp,
+                            export_path,
+                            tfc_root,
+                            font_libs,
+                        ),
+                    ));
+                }
+                local
+            }));
+        }
+        for handle in handles {
+            let chunk = handle.join().expect("optional icon worker panicked");
+            for (idx, res) in chunk {
+                results[idx] = res;
+            }
+        }
+    });
+    for (&(_, virtual_path, package_alias), converted_opt) in specs.iter().zip(results) {
+        if let Some(converted) = converted_opt {
+            virtual_assets.insert(virtual_path.to_string(), converted.bytes.clone());
+            virtual_assets.insert(package_alias.to_string(), converted.bytes.clone());
+        }
+    }
 }
 
 /// Opportunistically extracts and converts every `UI_HUD_EchoPortraits.<Name>` `SwfMovie` export
@@ -3308,85 +4986,186 @@ fn stage_optional_action_skill_icon(
 /// never fails on stripped or synthetic packages.
 ///
 /// AI-assisted (Antigravity / Gemini 4 Neon). Lane STORY-A1. **UNVERIFIED** live.
+#[cfg(test)]
 fn stage_optional_echo_portraits(
     package: &Package,
     tfc_root: &Path,
     font_libs: &BTreeMap<String, BTreeMap<String, Vec<u8>>>,
     virtual_assets: &mut BTreeMap<String, Vec<u8>>,
 ) -> usize {
-    let prefix_lower = "ui_hud_echoportraits.";
-    let mut staged = 0usize;
+    let fp = package_fingerprint(package);
+    let fonts_opt = (!font_libs.is_empty()).then(|| (font_libs, font_libraries_digest(font_libs)));
+    stage_optional_echo_portraits_with_fp(package, &fp, tfc_root, fonts_opt, virtual_assets)
+}
 
-    for raw_idx in 1..=package.exports.len() {
-        let idx = raw_idx as i32;
-        let Ok(cls) = class_name(package, idx) else {
-            continue;
-        };
-        if cls != "SwfMovie" {
-            continue;
-        }
-        let Ok(export_path) = package.path_of(idx) else {
-            continue;
-        };
-        if !export_path.to_ascii_lowercase().starts_with(prefix_lower) {
-            continue;
-        }
-        let Some(leaf) = export_path.get(prefix_lower.len()..) else {
-            continue;
-        };
-        if leaf.is_empty()
-            || leaf.contains('/')
-            || leaf.contains('\\')
-            || leaf.contains("..")
-            || leaf
+fn convert_one_echo_portrait(
+    package: &Package,
+    package_fp: &PackageFingerprint,
+    idx: i32,
+    leaf: &str,
+    tfc_root: &Path,
+    font_libs: Option<(&BTreeMap<String, BTreeMap<String, Vec<u8>>>, (usize, u64, u64))>,
+) -> Option<Arc<ConvertedSwf>> {
+    let movie = extract_swf_movie_with_offset_fp(
+        package,
+        package_fp,
+        idx,
+        SWF_MOVIE_PROPERTY_OFFSET,
+    )
+    .ok()?;
+    let leaf_lower = leaf.to_ascii_lowercase();
+    let leaf_under = format!("{leaf_lower}_");
+    let matching_textures: Vec<i32> = movie
+        .texture_exports
+        .iter()
+        .copied()
+        .filter(|&tex_idx| {
+            package
+                .object(tex_idx)
+                .map(|obj| {
+                    let lower = obj.name.to_ascii_lowercase();
+                    lower == leaf_lower || lower.starts_with(&leaf_under)
+                })
+                .unwrap_or(false)
+        })
+        .collect();
+    let texture_slice = if matching_textures.is_empty() {
+        movie.texture_exports.as_slice()
+    } else {
+        matching_textures.as_slice()
+    };
+    convert_extracted_movie_cached(
+        package,
+        package_fp,
+        &movie,
+        texture_slice,
+        tfc_root,
+        None,
+        font_libs,
+    )
+    .ok()
+}
+
+fn stage_optional_echo_portraits_with_fp(
+    package: &Package,
+    package_fp: &PackageFingerprint,
+    tfc_root: &Path,
+    font_libs: Option<(&BTreeMap<String, BTreeMap<String, Vec<u8>>>, (usize, u64, u64))>,
+    virtual_assets: &mut BTreeMap<String, Vec<u8>>,
+) -> usize {
+    let prefix_lower = "ui_hud_echoportraits.";
+    let mut candidates: Vec<(i32, String)> = Vec::new();
+
+    let is_safe_leaf = |leaf: &str| -> bool {
+        !leaf.is_empty()
+            && !leaf.contains('/')
+            && !leaf.contains('\\')
+            && !leaf.contains("..")
+            && !leaf
                 .chars()
                 .any(|c| matches!(c, ':' | '\0' | '?' | '#') || c.is_control())
-        {
-            continue;
+    };
+
+    if let Some(index) = get_or_build_package_swf_index(package, package_fp) {
+        for (idx, export_path) in &index.swf_exports {
+            if export_path
+                .get(..prefix_lower.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(prefix_lower))
+                && let Some(leaf) = export_path.get(prefix_lower.len()..)
+                && is_safe_leaf(leaf)
+            {
+                candidates.push((*idx, leaf.to_string()));
+            }
         }
-
-        let Ok(mut movie) = extract_swf_movie(package, idx) else {
-            continue;
-        };
-        let leaf_lower = leaf.to_ascii_lowercase();
-        let leaf_under = format!("{leaf_lower}_");
-        let matching_textures: Vec<i32> = movie
-            .texture_exports
-            .iter()
-            .copied()
-            .filter(|&tex_idx| {
-                package
-                    .object(tex_idx)
-                    .map(|obj| {
-                        let lower = obj.name.to_ascii_lowercase();
-                        lower == leaf_lower || lower.starts_with(&leaf_under)
-                    })
-                    .unwrap_or(false)
-            })
-            .collect();
-        if !matching_textures.is_empty() {
-            movie.texture_exports = matching_textures;
+    } else {
+        for raw_idx in 1..=package.exports.len() {
+            let idx = raw_idx as i32;
+            let Ok(cls) = class_name_str(package, idx) else {
+                continue;
+            };
+            if cls != "SwfMovie" {
+                continue;
+            }
+            let Ok(export_path) = package.path_of(idx) else {
+                continue;
+            };
+            if export_path
+                .get(..prefix_lower.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(prefix_lower))
+                && let Some(leaf) = export_path.get(prefix_lower.len()..)
+                && is_safe_leaf(leaf)
+            {
+                candidates.push((idx, leaf.to_string()));
+            }
         }
+    }
 
-        let Ok(textures) = extract_swf_movie_textures(package, &movie, tfc_root) else {
+    if candidates.is_empty() {
+        return 0;
+    }
+
+    let workers = parallel_worker_count(candidates.len());
+    let mut converted_slots: Vec<Option<Arc<ConvertedSwf>>> =
+        (0..candidates.len()).map(|_| None).collect();
+    if workers <= 1 {
+        for (pos, (idx, leaf)) in candidates.iter().enumerate() {
+            converted_slots[pos] = convert_one_echo_portrait(
+                package,
+                package_fp,
+                *idx,
+                leaf,
+                tfc_root,
+                font_libs,
+            );
+        }
+    } else {
+        let next = AtomicUsize::new(0);
+        let candidates_ref = &candidates;
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let next_ref = &next;
+                handles.push(scope.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        let pos = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if pos >= candidates_ref.len() {
+                            break;
+                        }
+                        let (idx, ref leaf) = candidates_ref[pos];
+                        let res = convert_one_echo_portrait(
+                            package,
+                            package_fp,
+                            idx,
+                            leaf,
+                            tfc_root,
+                            font_libs,
+                        );
+                        local.push((pos, res));
+                    }
+                    local
+                }));
+            }
+            for handle in handles {
+                let chunk = handle.join().expect("echo portrait worker panicked");
+                for (pos, res) in chunk {
+                    converted_slots[pos] = res;
+                }
+            }
+        });
+    }
+
+    let mut staged = 0usize;
+    for ((_, leaf), converted_opt) in candidates.into_iter().zip(converted_slots) {
+        let Some(converted) = converted_opt else {
             continue;
         };
-        let opts = ConvertOptions {
-            textures: &textures,
-            localization: None,
-            font_libraries: Some(font_libs),
-        };
-        let Ok(converted) = convert_gfx_to_swf(&movie.raw_data, &opts) else {
-            continue;
-        };
-
         let virtual_path = format!("{ECHO_PORTRAIT_PACKAGE_PREFIX}/{leaf}.swf");
         let package_alias = format!("/ package/{ECHO_PORTRAIT_PACKAGE_PREFIX}/{leaf}");
         virtual_assets.insert(virtual_path, converted.bytes.clone());
-        virtual_assets.insert(package_alias, converted.bytes);
+        virtual_assets.insert(package_alias, converted.bytes.clone());
         staged += 1;
     }
-
     staged
 }
 
@@ -3420,62 +5199,56 @@ pub fn convert_hud_bundle(
     let willow_path = install::resolve_or_join(cooked, "WillowGame.upk")?;
     let startup = Package::load(&startup_path)?;
     let willow = Package::load(&willow_path)?;
+    let startup_fp = package_fingerprint(&startup);
+    let willow_fp = package_fingerprint(&willow);
 
-    let localization = match loc_dir {
-        Some(dir) => load_localization(dir)?,
-        None => {
-            if let Some(parent) = cooked.parent()
-                && let Some(auto_int) = install::resolve(parent, "Localization/INT")?
-                && auto_int.is_dir()
-            {
-                load_localization(&auto_int)?
-            } else {
-                BTreeMap::new()
-            }
-        }
-    };
-    let loc_opt = (!localization.is_empty()).then_some(&localization);
+    let localization = load_auto_localization_cached(cooked, loc_dir)?;
+    let loc_opt = localization
+        .as_ref()
+        .and_then(|l| l.digest.map(|d| (&l.table, d)));
 
     // 1. Font library (`UI_FontsEn.FontsEn` in `Startup.upk`)
-    let fonts_swf = convert_package_movie(&startup, "UI_FontsEn.FontsEn", cooked, None, None)?;
-    let exported_fonts = extract_exported_fonts(&fonts_swf.bytes)?;
-    let mut font_libs: BTreeMap<String, BTreeMap<String, Vec<u8>>> = BTreeMap::new();
-    font_libs.insert(FONT_LIBRARY_NAME.to_string(), exported_fonts);
+    let (fonts_swf, font_lib) = load_font_library_cached(&startup, &startup_fp, cooked)?;
+    let font_libs_arg = Some((&font_lib.font_libs, font_lib.font_libs_digest));
 
     // 2. SharedWillowComponents (`WillowGame.upk`), fonts inlined
-    let shared_willow = convert_package_movie(
+    let shared_willow = convert_package_movie_cached_arc(
         &willow,
+        &willow_fp,
         "SharedWillowComponents.SharedWillowComponents",
         cooked,
         loc_opt,
-        Some(&font_libs),
+        font_libs_arg,
     )?;
 
     // 3. ConsoleComponents (`WillowGame.upk`), fonts inlined
-    let console_components = convert_package_movie(
+    let console_components = convert_package_movie_cached_arc(
         &willow,
+        &willow_fp,
         "SharedComponents.ConsoleComponents",
         cooked,
         loc_opt,
-        Some(&font_libs),
+        font_libs_arg,
     )?;
 
     // 4. Main HUD (`UI_HUD.HUD` in `Startup.upk`), fonts inlined + localized
-    let hud = convert_package_movie(
+    let hud = convert_package_movie_cached_arc(
         &startup,
+        &startup_fp,
         "UI_HUD.HUD",
         cooked,
         loc_opt,
-        Some(&font_libs),
+        font_libs_arg,
     )?;
 
     // 5. Siren Action Skill icon (`UI_HUD_AAIcons.AA-Siren` in `Startup.upk`)
-    let aa_siren = convert_package_movie(
+    let aa_siren = convert_package_movie_cached_arc(
         &startup,
+        &startup_fp,
         "UI_HUD_AAIcons.AA-Siren",
         cooked,
         None,
-        Some(&font_libs),
+        font_libs_arg,
     )?;
 
     let mut virtual_assets = BTreeMap::new();
@@ -3490,36 +5263,36 @@ pub fn convert_hud_bundle(
     );
     virtual_assets.insert(
         format!("SharedComponents/{FONT_LIBRARY_NAME}"),
-        fonts_swf.bytes,
+        fonts_swf.bytes.clone(),
     );
     virtual_assets.insert(
         "SharedWillowComponents/SharedWillowComponents.swf".to_string(),
-        shared_willow.bytes,
+        shared_willow.bytes.clone(),
     );
     virtual_assets.insert(
         "SharedComponents/ConsoleComponents.swf".to_string(),
-        console_components.bytes,
+        console_components.bytes.clone(),
     );
     virtual_assets.insert("UI_HUD/HUD.swf".to_string(), hud.bytes.clone());
     virtual_assets.insert(
         "UI_HUD_AAIcons/AA-Siren.swf".to_string(),
         aa_siren.bytes.clone(),
     );
-    virtual_assets.insert("/ package/UI_HUD_AAIcons/AA-Siren".to_string(), aa_siren.bytes);
+    virtual_assets.insert(
+        "/ package/UI_HUD_AAIcons/AA-Siren".to_string(),
+        aa_siren.bytes.clone(),
+    );
 
     // 6. Optional base-game Vault Hunter Action Skill icons in `Startup.upk`
     //    (Commando, Gunzerker, Assassin; gracefully skipped if absent in synthetic/stripped packages).
-    for &(export_path, virtual_path, package_alias) in OPTIONAL_BASE_AA_ICONS {
-        let _ = stage_optional_action_skill_icon(
-            &startup,
-            export_path,
-            virtual_path,
-            package_alias,
-            cooked,
-            &font_libs,
-            &mut virtual_assets,
-        );
-    }
+    stage_optional_icon_specs_batch(
+        &startup,
+        &startup_fp,
+        OPTIONAL_BASE_AA_ICONS,
+        cooked,
+        font_libs_arg,
+        &mut virtual_assets,
+    );
 
     // 7. Opportunistic DLC Vault Hunter Action Skill icons (Mechromancer / Tulip, Psycho / Lilac).
     //    Missing DLCs never fail `convert_hud_bundle`.
@@ -3530,56 +5303,64 @@ pub fn convert_hud_bundle(
         let Ok(dlc_pkg) = Package::load(&pkg_path) else {
             continue;
         };
-        let _ = stage_optional_action_skill_icon(
+        let dlc_fp = package_fingerprint(&dlc_pkg);
+        let _ = stage_optional_action_skill_icon_with_fp(
             &dlc_pkg,
+            &dlc_fp,
             spec.export_path,
             spec.virtual_path,
             spec.package_alias,
             cooked,
-            &font_libs,
+            font_libs_arg,
             &mut virtual_assets,
         );
     }
 
     // 8. Opportunistic ECHO caller portrait SWFs in `Startup.upk` (`UI_HUD_EchoPortraits.*`,
     //    including `Echo-Generic` fallback; gracefully skipped when absent in synthetic packages).
-    let _ = stage_optional_echo_portraits(&startup, cooked, &font_libs, &mut virtual_assets);
+    let _ = stage_optional_echo_portraits_with_fp(
+        &startup,
+        &startup_fp,
+        cooked,
+        font_libs_arg,
+        &mut virtual_assets,
+    );
 
     let reports = vec![
         MovieConvertSummary {
             virtual_path: FONT_LIBRARY_NAME.to_string(),
             export_path: "UI_FontsEn.FontsEn".to_string(),
             source_package: "Startup.upk".to_string(),
-            report: fonts_swf.report,
+            report: fonts_swf.report.clone(),
         },
         MovieConvertSummary {
             virtual_path: "SharedWillowComponents/SharedWillowComponents.swf".to_string(),
             export_path: "SharedWillowComponents.SharedWillowComponents".to_string(),
             source_package: "WillowGame.upk".to_string(),
-            report: shared_willow.report,
+            report: shared_willow.report.clone(),
         },
         MovieConvertSummary {
             virtual_path: "SharedComponents/ConsoleComponents.swf".to_string(),
             export_path: "SharedComponents.ConsoleComponents".to_string(),
             source_package: "WillowGame.upk".to_string(),
-            report: console_components.report,
+            report: console_components.report.clone(),
         },
         MovieConvertSummary {
             virtual_path: "UI_HUD/HUD.swf".to_string(),
             export_path: "UI_HUD.HUD".to_string(),
             source_package: "Startup.upk".to_string(),
-            report: hud.report,
+            report: hud.report.clone(),
         },
         MovieConvertSummary {
             virtual_path: "UI_HUD_AAIcons/AA-Siren.swf".to_string(),
             export_path: "UI_HUD_AAIcons.AA-Siren".to_string(),
             source_package: "Startup.upk".to_string(),
-            report: aa_siren.report,
+            report: aa_siren.report.clone(),
         },
     ];
 
     Ok(HudSwfBundle {
-        hud_swf: hud.bytes,
+        hud_swf: hud.bytes.clone(),
         virtual_assets,
         reports,
     })
@@ -3633,7 +5414,7 @@ pub fn defer_library_imports(raw: &[u8]) -> Result<(Vec<u8>, usize), SwfMovieErr
     }
 
     let mut imports: Vec<&[u8]> = Vec::new();
-    let mut other: Vec<&[u8]> = Vec::new();
+    let mut other: Vec<&[u8]> = Vec::with_capacity((raw.len() / 128).clamp(8, 1024));
     let mut pos = start;
     while pos < raw.len() {
         let begin = pos;
@@ -3681,6 +5462,9 @@ pub fn defer_library_imports(raw: &[u8]) -> Result<(Vec<u8>, usize), SwfMovieErr
                 });
             }
             let deferred_count = imports.len();
+            if deferred_count == 0 {
+                return Ok((raw.to_vec(), 0));
+            }
             let mut out = Vec::with_capacity(raw.len());
             out.extend_from_slice(&raw[..start]);
             for rec in other {
@@ -3723,20 +5507,20 @@ pub fn list_swf_import_urls(swf_bytes: &[u8]) -> Result<Vec<String>, SwfMovieErr
     Ok(urls)
 }
 
-pub(crate) fn load_auto_localization(
+fn load_auto_localization_cached(
     cooked: &Path,
     loc_dir: Option<&Path>,
-) -> Result<BTreeMap<String, String>, SwfMovieError> {
+) -> Result<Option<Arc<CachedLocalization>>, SwfMovieError> {
     match loc_dir {
-        Some(dir) => load_localization(dir),
+        Some(dir) => load_localization_cached(dir).map(Some),
         None => {
             if let Some(parent) = cooked.parent()
                 && let Some(auto_int) = install::resolve(parent, "Localization/INT")?
                 && auto_int.is_dir()
             {
-                load_localization(&auto_int)
+                load_localization_cached(&auto_int).map(Some)
             } else {
-                Ok(BTreeMap::new())
+                Ok(None)
             }
         }
     }
@@ -3774,53 +5558,59 @@ pub fn convert_status_menu_bundle_with_loc(
     let willow_path = install::resolve_or_join(cooked, "WillowGame.upk")?;
     let startup = Package::load(&startup_path)?;
     let willow = Package::load(&willow_path)?;
+    let startup_fp = package_fingerprint(&startup);
+    let willow_fp = package_fingerprint(&willow);
 
-    let localization = load_auto_localization(cooked, loc_dir)?;
-    let loc_opt = (!localization.is_empty()).then_some(&localization);
+    let localization = load_auto_localization_cached(cooked, loc_dir)?;
+    let loc_opt = localization
+        .as_ref()
+        .and_then(|l| l.digest.map(|d| (&l.table, d)));
 
     // 1. Font library (`UI_FontsEn.FontsEn` in `Startup.upk`)
-    let fonts_swf = convert_package_movie(&startup, "UI_FontsEn.FontsEn", cooked, None, None)?;
-    let exported_fonts = extract_exported_fonts(&fonts_swf.bytes)?;
-    let mut font_libs: BTreeMap<String, BTreeMap<String, Vec<u8>>> = BTreeMap::new();
-    font_libs.insert(FONT_LIBRARY_NAME.to_string(), exported_fonts);
+    let (fonts_swf, font_lib) = load_font_library_cached(&startup, &startup_fp, cooked)?;
+    let font_libs_arg = Some((&font_lib.font_libs, font_lib.font_libs_digest));
 
     // 2. SharedWillowComponents (`WillowGame.upk`), fonts inlined
-    let shared_willow = convert_package_movie(
+    let shared_willow = convert_package_movie_cached_arc(
         &willow,
+        &willow_fp,
         "SharedWillowComponents.SharedWillowComponents",
         cooked,
         loc_opt,
-        Some(&font_libs),
+        font_libs_arg,
     )?;
 
     // 3. ConsoleComponents (`WillowGame.upk`), fonts inlined
-    let console_components = convert_package_movie(
+    let console_components = convert_package_movie_cached_arc(
         &willow,
+        &willow_fp,
         "SharedComponents.ConsoleComponents",
         cooked,
         loc_opt,
-        Some(&font_libs),
+        font_libs_arg,
     )?;
 
     // 4. SharedWillowInventory (`Startup.upk`), textures + `.int` localization + fonts inlined +
     //    `defer_library_imports` applied so Ruffle 0.7.1 loads all definitions before nested imports.
-    let shared_inventory_raw = convert_package_movie(
+    let shared_inventory_raw = convert_package_movie_cached_arc(
         &startup,
+        &startup_fp,
         "SharedWillowInventory.SharedWillowInventory",
         cooked,
         loc_opt,
-        Some(&font_libs),
+        font_libs_arg,
     )?;
     let (shared_inventory_bytes, deferred_inventory_imports) =
         defer_library_imports(&shared_inventory_raw.bytes)?;
 
     // 5. StatusMenu (`Startup.upk`), textures + fonts inlined + `.int` localization
-    let status_menu = convert_package_movie(
+    let status_menu = convert_package_movie_cached_arc(
         &startup,
+        &startup_fp,
         "UI_StatusMenu.StatusMenu",
         cooked,
         loc_opt,
-        Some(&font_libs),
+        font_libs_arg,
     )?;
 
     let mut virtual_assets = BTreeMap::new();
@@ -3839,15 +5629,15 @@ pub fn convert_status_menu_bundle_with_loc(
     );
     virtual_assets.insert(
         format!("SharedComponents/{FONT_LIBRARY_NAME}"),
-        fonts_swf.bytes,
+        fonts_swf.bytes.clone(),
     );
     virtual_assets.insert(
         "SharedWillowComponents/SharedWillowComponents.swf".to_string(),
-        shared_willow.bytes,
+        shared_willow.bytes.clone(),
     );
     virtual_assets.insert(
         "SharedComponents/ConsoleComponents.swf".to_string(),
-        console_components.bytes,
+        console_components.bytes.clone(),
     );
     virtual_assets.insert(
         "SharedWillowInventory/SharedWillowInventory.swf".to_string(),
@@ -3863,36 +5653,36 @@ pub fn convert_status_menu_bundle_with_loc(
             virtual_path: FONT_LIBRARY_NAME.to_string(),
             export_path: "UI_FontsEn.FontsEn".to_string(),
             source_package: "Startup.upk".to_string(),
-            report: fonts_swf.report,
+            report: fonts_swf.report.clone(),
         },
         ConvertedMovieMeta {
             virtual_path: "SharedWillowComponents/SharedWillowComponents.swf".to_string(),
             export_path: "SharedWillowComponents.SharedWillowComponents".to_string(),
             source_package: "WillowGame.upk".to_string(),
-            report: shared_willow.report,
+            report: shared_willow.report.clone(),
         },
         ConvertedMovieMeta {
             virtual_path: "SharedComponents/ConsoleComponents.swf".to_string(),
             export_path: "SharedComponents.ConsoleComponents".to_string(),
             source_package: "WillowGame.upk".to_string(),
-            report: console_components.report,
+            report: console_components.report.clone(),
         },
         ConvertedMovieMeta {
             virtual_path: "SharedWillowInventory/SharedWillowInventory.swf".to_string(),
             export_path: "SharedWillowInventory.SharedWillowInventory".to_string(),
             source_package: "Startup.upk".to_string(),
-            report: shared_inventory_raw.report,
+            report: shared_inventory_raw.report.clone(),
         },
         ConvertedMovieMeta {
             virtual_path: "UI_StatusMenu/StatusMenu.swf".to_string(),
             export_path: "UI_StatusMenu.StatusMenu".to_string(),
             source_package: "Startup.upk".to_string(),
-            report: status_menu.report,
+            report: status_menu.report.clone(),
         },
     ];
 
     Ok(StatusMenuSwfBundle {
-        status_menu_swf: status_menu.bytes,
+        status_menu_swf: status_menu.bytes.clone(),
         virtual_assets,
         movies,
         deferred_inventory_imports,
@@ -3958,41 +5748,47 @@ pub fn prepare_vending_machine_swf_bundle(
     let startup = Package::load(&startup_path)?;
     let willow = Package::load(&willow_path)?;
     let map_pkg = Package::load(&map_path)?;
+    let startup_fp = package_fingerprint(&startup);
+    let willow_fp = package_fingerprint(&willow);
+    let map_fp = package_fingerprint(&map_pkg);
 
-    let localization = load_auto_localization(&cooked, None)?;
-    let loc_opt = (!localization.is_empty()).then_some(&localization);
+    let localization = load_auto_localization_cached(&cooked, None)?;
+    let loc_opt = localization
+        .as_ref()
+        .and_then(|l| l.digest.map(|d| (&l.table, d)));
 
     // 1. Font library (`UI_FontsEn.FontsEn` in `Startup.upk`)
-    let fonts_swf = convert_package_movie(&startup, "UI_FontsEn.FontsEn", &cooked, None, None)?;
-    let exported_fonts = extract_exported_fonts(&fonts_swf.bytes)?;
-    let mut font_libs: BTreeMap<String, BTreeMap<String, Vec<u8>>> = BTreeMap::new();
-    font_libs.insert(FONT_LIBRARY_NAME.to_string(), exported_fonts);
+    let (fonts_swf, font_lib) = load_font_library_cached(&startup, &startup_fp, &cooked)?;
+    let font_libs_arg = Some((&font_lib.font_libs, font_lib.font_libs_digest));
 
     // 2. SharedWillowComponents (`WillowGame.upk`)
-    let shared_willow = convert_package_movie(
+    let shared_willow = convert_package_movie_cached_arc(
         &willow,
+        &willow_fp,
         "SharedWillowComponents.SharedWillowComponents",
         &cooked,
         loc_opt,
-        Some(&font_libs),
+        font_libs_arg,
     )?;
 
     // 3. ConsoleComponents (`WillowGame.upk`)
-    let console_components = convert_package_movie(
+    let console_components = convert_package_movie_cached_arc(
         &willow,
+        &willow_fp,
         "SharedComponents.ConsoleComponents",
         &cooked,
         loc_opt,
-        Some(&font_libs),
+        font_libs_arg,
     )?;
 
     // 4. SharedWillowInventory (`Startup.upk`) + `defer_library_imports` for Ruffle 0.7.1
-    let shared_inventory_raw = convert_package_movie(
+    let shared_inventory_raw = convert_package_movie_cached_arc(
         &startup,
+        &startup_fp,
         "SharedWillowInventory.SharedWillowInventory",
         &cooked,
         loc_opt,
-        Some(&font_libs),
+        font_libs_arg,
     )?;
     let (shared_inventory_bytes, _deferred_inv) =
         defer_library_imports(&shared_inventory_raw.bytes)?;
@@ -4000,26 +5796,28 @@ pub fn prepare_vending_machine_swf_bundle(
     // 5. TwoPanelInterface (`Sanctuary_P.upk` or caller-specified map package).
     // Apply `defer_library_imports` when single-frame so Ruffle 0.7.1 parses all definitions
     // before nested imports (`SharedWillowComponents` / `SharedWillowInventory`).
-    let two_panel_raw = convert_package_movie(
+    let two_panel_raw = convert_package_movie_cached_arc(
         &map_pkg,
+        &map_fp,
         "UI_TwoPanelInterface.TwoPanelInterface",
         &cooked,
         loc_opt,
-        Some(&font_libs),
+        font_libs_arg,
     )?;
     let two_panel_bytes = match defer_library_imports(&two_panel_raw.bytes) {
         Ok((deferred, _)) => deferred,
-        Err(SwfMovieError::UnsupportedFrameCount { .. }) => two_panel_raw.bytes,
+        Err(SwfMovieError::UnsupportedFrameCount { .. }) => two_panel_raw.bytes.clone(),
         Err(e) => return Err(e),
     };
 
     // 6. VendingMachineInterface (`Sanctuary_P.upk` or caller-specified map package)
-    let vending = convert_package_movie(
+    let vending = convert_package_movie_cached_arc(
         &map_pkg,
+        &map_fp,
         "UI_VendingMachine.VendingMachineInterface",
         &cooked,
         loc_opt,
-        Some(&font_libs),
+        font_libs_arg,
     )?;
 
     let mut virtual_assets = BTreeMap::new();
@@ -4038,11 +5836,11 @@ pub fn prepare_vending_machine_swf_bundle(
     }
     virtual_assets.insert(
         "SharedWillowComponents/SharedWillowComponents.swf".to_string(),
-        shared_willow.bytes,
+        shared_willow.bytes.clone(),
     );
     virtual_assets.insert(
         "SharedComponents/ConsoleComponents.swf".to_string(),
-        console_components.bytes,
+        console_components.bytes.clone(),
     );
     virtual_assets.insert(
         "SharedWillowInventory/SharedWillowInventory.swf".to_string(),
@@ -4062,42 +5860,42 @@ pub fn prepare_vending_machine_swf_bundle(
             virtual_path: FONT_LIBRARY_NAME.to_string(),
             export_path: "UI_FontsEn.FontsEn".to_string(),
             source_package: "Startup.upk".to_string(),
-            report: fonts_swf.report,
+            report: fonts_swf.report.clone(),
         },
         ConvertedMovieMeta {
             virtual_path: "SharedWillowComponents/SharedWillowComponents.swf".to_string(),
             export_path: "SharedWillowComponents.SharedWillowComponents".to_string(),
             source_package: "WillowGame.upk".to_string(),
-            report: shared_willow.report,
+            report: shared_willow.report.clone(),
         },
         ConvertedMovieMeta {
             virtual_path: "SharedComponents/ConsoleComponents.swf".to_string(),
             export_path: "SharedComponents.ConsoleComponents".to_string(),
             source_package: "WillowGame.upk".to_string(),
-            report: console_components.report,
+            report: console_components.report.clone(),
         },
         ConvertedMovieMeta {
             virtual_path: "SharedWillowInventory/SharedWillowInventory.swf".to_string(),
             export_path: "SharedWillowInventory.SharedWillowInventory".to_string(),
             source_package: "Startup.upk".to_string(),
-            report: shared_inventory_raw.report,
+            report: shared_inventory_raw.report.clone(),
         },
         ConvertedMovieMeta {
             virtual_path: "UI_TwoPanelInterface/TwoPanelInterface.swf".to_string(),
             export_path: "UI_TwoPanelInterface.TwoPanelInterface".to_string(),
             source_package: map_pkg_name.clone(),
-            report: two_panel_raw.report,
+            report: two_panel_raw.report.clone(),
         },
         ConvertedMovieMeta {
             virtual_path: "UI_VendingMachine/VendingMachineInterface.swf".to_string(),
             export_path: "UI_VendingMachine.VendingMachineInterface".to_string(),
             source_package: map_pkg_name,
-            report: vending.report,
+            report: vending.report.clone(),
         },
     ];
 
     Ok(VendingMachineSwfBundle {
-        vending_swf: vending.bytes,
+        vending_swf: vending.bytes.clone(),
         virtual_assets,
         movies,
     })
@@ -4130,50 +5928,56 @@ pub fn prepare_pause_menu_swf_bundle(game_root: &Path) -> Result<PauseMenuSwfBun
 
     let startup = Package::load(&startup_path)?;
     let willow = Package::load(&willow_path)?;
+    let startup_fp = package_fingerprint(&startup);
+    let willow_fp = package_fingerprint(&willow);
 
-    let localization = load_auto_localization(&cooked, None)?;
-    let loc_opt = (!localization.is_empty()).then_some(&localization);
+    let localization = load_auto_localization_cached(&cooked, None)?;
+    let loc_opt = localization
+        .as_ref()
+        .and_then(|l| l.digest.map(|d| (&l.table, d)));
 
     // 1. Font library (`UI_FontsEn.FontsEn` in `Startup.upk`)
-    let fonts_swf = convert_package_movie(&startup, "UI_FontsEn.FontsEn", &cooked, None, None)?;
-    let exported_fonts = extract_exported_fonts(&fonts_swf.bytes)?;
-    let mut font_libs: BTreeMap<String, BTreeMap<String, Vec<u8>>> = BTreeMap::new();
-    font_libs.insert(FONT_LIBRARY_NAME.to_string(), exported_fonts);
+    let (fonts_swf, font_lib) = load_font_library_cached(&startup, &startup_fp, &cooked)?;
+    let font_libs_arg = Some((&font_lib.font_libs, font_lib.font_libs_digest));
 
     // 2. SharedWillowComponents (`WillowGame.upk`)
-    let shared_willow = convert_package_movie(
+    let shared_willow = convert_package_movie_cached_arc(
         &willow,
+        &willow_fp,
         "SharedWillowComponents.SharedWillowComponents",
         &cooked,
         loc_opt,
-        Some(&font_libs),
+        font_libs_arg,
     )?;
 
     // 3. ConsoleComponents (`WillowGame.upk`)
-    let console_components = convert_package_movie(
+    let console_components = convert_package_movie_cached_arc(
         &willow,
+        &willow_fp,
         "SharedComponents.ConsoleComponents",
         &cooked,
         loc_opt,
-        Some(&font_libs),
+        font_libs_arg,
     )?;
 
     // 4. SharedWillowFrontEnd (`Startup.upk`)
-    let shared_frontend = convert_package_movie(
+    let shared_frontend = convert_package_movie_cached_arc(
         &startup,
+        &startup_fp,
         "SharedWillowFrontEnd.SharedWillowFrontEnd",
         &cooked,
         loc_opt,
-        Some(&font_libs),
+        font_libs_arg,
     )?;
 
     // 5. TitleMenusClik (`Startup.upk`)
-    let pause_menu = convert_package_movie(
+    let pause_menu = convert_package_movie_cached_arc(
         &startup,
+        &startup_fp,
         "UI_FrontEnd_TitleMenusClik.TitleMenusClik",
         &cooked,
         loc_opt,
-        Some(&font_libs),
+        font_libs_arg,
     )?;
 
     let mut virtual_assets = BTreeMap::new();
@@ -4191,15 +5995,15 @@ pub fn prepare_pause_menu_swf_bundle(game_root: &Path) -> Result<PauseMenuSwfBun
     }
     virtual_assets.insert(
         "SharedWillowComponents/SharedWillowComponents.swf".to_string(),
-        shared_willow.bytes,
+        shared_willow.bytes.clone(),
     );
     virtual_assets.insert(
         "SharedComponents/ConsoleComponents.swf".to_string(),
-        console_components.bytes,
+        console_components.bytes.clone(),
     );
     virtual_assets.insert(
         "SharedWillowFrontEnd/SharedWillowFrontEnd.swf".to_string(),
-        shared_frontend.bytes,
+        shared_frontend.bytes.clone(),
     );
     virtual_assets.insert(
         "UI_FrontEnd_TitleMenusClik/TitleMenusClik.swf".to_string(),
@@ -4209,17 +6013,14 @@ pub fn prepare_pause_menu_swf_bundle(game_root: &Path) -> Result<PauseMenuSwfBun
     // 6. Optional base-game Vault Hunter class icon SWFs (`UI_CharacterIcons.*Icon` + `DLCIcon`
     //    in `Startup.upk`) for `PlayerInfoClip.setClassIcon` (Lane UI-PARITY-B, AI-assisted
     //    (Antigravity / Gemini 4 Neon); gracefully skipped if absent in stripped/synthetic packages).
-    for &(export_path, virtual_path, package_alias) in OPTIONAL_BASE_CHARACTER_ICONS {
-        let _ = stage_optional_action_skill_icon(
-            &startup,
-            export_path,
-            virtual_path,
-            package_alias,
-            &cooked,
-            &font_libs,
-            &mut virtual_assets,
-        );
-    }
+    stage_optional_icon_specs_batch(
+        &startup,
+        &startup_fp,
+        OPTIONAL_BASE_CHARACTER_ICONS,
+        &cooked,
+        font_libs_arg,
+        &mut virtual_assets,
+    );
 
     // 7. Opportunistic DLC Vault Hunter class icon SWFs (`Tulip_Startup_SF.upk` MechromancerIcon
     //    and `Lilac_Startup_SF.upk` PsychoIcon). Missing DLCs never fail bundle preparation and
@@ -4229,13 +6030,15 @@ pub fn prepare_pause_menu_swf_bundle(game_root: &Path) -> Result<PauseMenuSwfBun
         let staged = resolve_optional_dlc_package(&cooked, spec.package_hints)
             .and_then(|pkg_path| Package::load(&pkg_path).ok())
             .is_some_and(|dlc_pkg| {
-                stage_optional_action_skill_icon(
+                let dlc_fp = package_fingerprint(&dlc_pkg);
+                stage_optional_action_skill_icon_with_fp(
                     &dlc_pkg,
+                    &dlc_fp,
                     spec.export_path,
                     spec.virtual_path,
                     spec.package_alias,
                     &cooked,
-                    &font_libs,
+                    font_libs_arg,
                     &mut virtual_assets,
                 )
             });
@@ -4252,36 +6055,36 @@ pub fn prepare_pause_menu_swf_bundle(game_root: &Path) -> Result<PauseMenuSwfBun
             virtual_path: FONT_LIBRARY_NAME.to_string(),
             export_path: "UI_FontsEn.FontsEn".to_string(),
             source_package: "Startup.upk".to_string(),
-            report: fonts_swf.report,
+            report: fonts_swf.report.clone(),
         },
         ConvertedMovieMeta {
             virtual_path: "SharedWillowComponents/SharedWillowComponents.swf".to_string(),
             export_path: "SharedWillowComponents.SharedWillowComponents".to_string(),
             source_package: "WillowGame.upk".to_string(),
-            report: shared_willow.report,
+            report: shared_willow.report.clone(),
         },
         ConvertedMovieMeta {
             virtual_path: "SharedComponents/ConsoleComponents.swf".to_string(),
             export_path: "SharedComponents.ConsoleComponents".to_string(),
             source_package: "WillowGame.upk".to_string(),
-            report: console_components.report,
+            report: console_components.report.clone(),
         },
         ConvertedMovieMeta {
             virtual_path: "SharedWillowFrontEnd/SharedWillowFrontEnd.swf".to_string(),
             export_path: "SharedWillowFrontEnd.SharedWillowFrontEnd".to_string(),
             source_package: "Startup.upk".to_string(),
-            report: shared_frontend.report,
+            report: shared_frontend.report.clone(),
         },
         ConvertedMovieMeta {
             virtual_path: "UI_FrontEnd_TitleMenusClik/TitleMenusClik.swf".to_string(),
             export_path: "UI_FrontEnd_TitleMenusClik.TitleMenusClik".to_string(),
             source_package: "Startup.upk".to_string(),
-            report: pause_menu.report,
+            report: pause_menu.report.clone(),
         },
     ];
 
     Ok(PauseMenuSwfBundle {
-        pause_swf: pause_menu.bytes,
+        pause_swf: pause_menu.bytes.clone(),
         virtual_assets,
         movies,
     })
@@ -4337,66 +6140,75 @@ pub fn prepare_fast_travel_swf_bundle(
     let startup = Package::load(&startup_path)?;
     let willow = Package::load(&willow_path)?;
     let map_pkg = Package::load(&resolved_map_path)?;
+    let startup_fp = package_fingerprint(&startup);
+    let willow_fp = package_fingerprint(&willow);
+    let map_fp = package_fingerprint(&map_pkg);
 
-    let localization = load_auto_localization(&cooked, None)?;
-    let loc_opt = (!localization.is_empty()).then_some(&localization);
+    let localization = load_auto_localization_cached(&cooked, None)?;
+    let loc_opt = localization
+        .as_ref()
+        .and_then(|l| l.digest.map(|d| (&l.table, d)));
 
     // 1. Font library (`UI_FontsEn.FontsEn` in `Startup.upk`)
-    let fonts_swf = convert_package_movie(&startup, "UI_FontsEn.FontsEn", &cooked, None, None)?;
-    let exported_fonts = extract_exported_fonts(&fonts_swf.bytes)?;
-    let mut font_libs: BTreeMap<String, BTreeMap<String, Vec<u8>>> = BTreeMap::new();
-    font_libs.insert(FONT_LIBRARY_NAME.to_string(), exported_fonts);
+    let (fonts_swf, font_lib) = load_font_library_cached(&startup, &startup_fp, &cooked)?;
+    let font_libs_arg = Some((&font_lib.font_libs, font_lib.font_libs_digest));
 
     // 2. SharedWillowComponents (`WillowGame.upk`), fonts inlined + single-frame import deferral.
-    let shared_willow_raw = convert_package_movie(
+    let shared_willow_raw = convert_package_movie_cached_arc(
         &willow,
+        &willow_fp,
         "SharedWillowComponents.SharedWillowComponents",
         &cooked,
         loc_opt,
-        Some(&font_libs),
+        font_libs_arg,
     )?;
     let shared_willow_bytes = match defer_library_imports(&shared_willow_raw.bytes) {
         Ok((deferred, _)) => deferred,
-        Err(SwfMovieError::UnsupportedFrameCount { .. }) => shared_willow_raw.bytes,
+        Err(SwfMovieError::UnsupportedFrameCount { .. }) => shared_willow_raw.bytes.clone(),
         Err(e) => return Err(e),
     };
 
     // 3. ConsoleComponents (`WillowGame.upk`), fonts inlined + single-frame import deferral.
-    let console_components_raw = convert_package_movie(
+    let console_components_raw = convert_package_movie_cached_arc(
         &willow,
+        &willow_fp,
         "SharedComponents.ConsoleComponents",
         &cooked,
         loc_opt,
-        Some(&font_libs),
+        font_libs_arg,
     )?;
     let console_components_bytes = match defer_library_imports(&console_components_raw.bytes) {
         Ok((deferred, _)) => deferred,
-        Err(SwfMovieError::UnsupportedFrameCount { .. }) => console_components_raw.bytes,
+        Err(SwfMovieError::UnsupportedFrameCount { .. }) => console_components_raw.bytes.clone(),
         Err(e) => return Err(e),
     };
 
     // 4. FastTravelStation (`map_upk_path`, e.g. `Sanctuary_P.upk`; fallback to `Startup.upk` if
     //    a caller passes a map without an inline copy).
     let (fast_travel, fast_travel_source_pkg) =
-        if find_swf_movie(&map_pkg, "UI_FastTravelStation.FastTravelStation")?.is_some() {
+        if find_swf_movie_with_fp(&map_pkg, &map_fp, "UI_FastTravelStation.FastTravelStation")?
+            .is_some()
+        {
             (
-                convert_package_movie(
+                convert_package_movie_cached_arc(
                     &map_pkg,
+                    &map_fp,
                     "UI_FastTravelStation.FastTravelStation",
                     &cooked,
                     loc_opt,
-                    Some(&font_libs),
+                    font_libs_arg,
                 )?,
                 map_pkg_name,
             )
         } else {
             (
-                convert_package_movie(
+                convert_package_movie_cached_arc(
                     &startup,
+                    &startup_fp,
                     "UI_FastTravelStation.FastTravelStation",
                     &cooked,
                     loc_opt,
-                    Some(&font_libs),
+                    font_libs_arg,
                 )?,
                 "Startup.upk".to_string(),
             )
@@ -4432,30 +6244,30 @@ pub fn prepare_fast_travel_swf_bundle(
             virtual_path: FONT_LIBRARY_NAME.to_string(),
             export_path: "UI_FontsEn.FontsEn".to_string(),
             source_package: "Startup.upk".to_string(),
-            report: fonts_swf.report,
+            report: fonts_swf.report.clone(),
         },
         ConvertedMovieMeta {
             virtual_path: "SharedWillowComponents/SharedWillowComponents.swf".to_string(),
             export_path: "SharedWillowComponents.SharedWillowComponents".to_string(),
             source_package: "WillowGame.upk".to_string(),
-            report: shared_willow_raw.report,
+            report: shared_willow_raw.report.clone(),
         },
         ConvertedMovieMeta {
             virtual_path: "SharedComponents/ConsoleComponents.swf".to_string(),
             export_path: "SharedComponents.ConsoleComponents".to_string(),
             source_package: "WillowGame.upk".to_string(),
-            report: console_components_raw.report,
+            report: console_components_raw.report.clone(),
         },
         ConvertedMovieMeta {
             virtual_path: "UI_FastTravelStation/FastTravelStation.swf".to_string(),
             export_path: "UI_FastTravelStation.FastTravelStation".to_string(),
             source_package: fast_travel_source_pkg,
-            report: fast_travel.report,
+            report: fast_travel.report.clone(),
         },
     ];
 
     Ok(FastTravelSwfBundle {
-        fast_travel_swf: fast_travel.bytes,
+        fast_travel_swf: fast_travel.bytes.clone(),
         virtual_assets,
         movies,
     })
@@ -4481,33 +6293,35 @@ pub fn prepare_scope_swf_bundle(game_root: &Path) -> Result<ScopeSwfBundle, SwfM
     let cooked = resolve_cooked_from_game_root(game_root)?;
     let startup_path = install::resolve_or_join(&cooked, "Startup.upk")?;
     let startup = Package::load(&startup_path)?;
+    let startup_fp = package_fingerprint(&startup);
 
-    let localization = load_auto_localization(&cooked, None)?;
-    let loc_opt = (!localization.is_empty()).then_some(&localization);
+    let localization = load_auto_localization_cached(&cooked, None)?;
+    let loc_opt = localization
+        .as_ref()
+        .and_then(|l| l.digest.map(|d| (&l.table, d)));
 
     // 1. Font library (`UI_FontsEn.FontsEn` in `Startup.upk`) + single-frame import deferral.
-    let fonts_raw = convert_package_movie(&startup, "UI_FontsEn.FontsEn", &cooked, None, None)?;
-    let exported_fonts = extract_exported_fonts(&fonts_raw.bytes)?;
-    let mut font_libs: BTreeMap<String, BTreeMap<String, Vec<u8>>> = BTreeMap::new();
-    font_libs.insert(FONT_LIBRARY_NAME.to_string(), exported_fonts);
+    let (fonts_raw, font_lib) = load_font_library_cached(&startup, &startup_fp, &cooked)?;
+    let font_libs_arg = Some((&font_lib.font_libs, font_lib.font_libs_digest));
     let fonts_bytes = match defer_library_imports(&fonts_raw.bytes) {
         Ok((deferred, _)) => deferred,
-        Err(SwfMovieError::UnsupportedFrameCount { .. }) => fonts_raw.bytes,
+        Err(SwfMovieError::UnsupportedFrameCount { .. }) => fonts_raw.bytes.clone(),
         Err(e) => return Err(e),
     };
 
     // 2. Weapon Scope movie (`UI_Scopes.Scopes` in `Startup.upk`), resolving all 6 Texture2D
     //    references / siblings, atlases, sub-images, fonts, and optional localization.
-    let scope_raw = convert_package_movie(
+    let scope_raw = convert_package_movie_cached_arc(
         &startup,
+        &startup_fp,
         "UI_Scopes.Scopes",
         &cooked,
         loc_opt,
-        Some(&font_libs),
+        font_libs_arg,
     )?;
     let scope_bytes = match defer_library_imports(&scope_raw.bytes) {
         Ok((deferred, _)) => deferred,
-        Err(SwfMovieError::UnsupportedFrameCount { .. }) => scope_raw.bytes,
+        Err(SwfMovieError::UnsupportedFrameCount { .. }) => scope_raw.bytes.clone(),
         Err(e) => return Err(e),
     };
 
@@ -4521,13 +6335,13 @@ pub fn prepare_scope_swf_bundle(game_root: &Path) -> Result<ScopeSwfBundle, SwfM
             virtual_path: FONT_LIBRARY_NAME.to_string(),
             export_path: "UI_FontsEn.FontsEn".to_string(),
             source_package: "Startup.upk".to_string(),
-            report: fonts_raw.report,
+            report: fonts_raw.report.clone(),
         },
         ConvertedMovieMeta {
             virtual_path: "UI_Scopes/Scopes.swf".to_string(),
             export_path: "UI_Scopes.Scopes".to_string(),
             source_package: "Startup.upk".to_string(),
-            report: scope_raw.report,
+            report: scope_raw.report.clone(),
         },
     ];
 

@@ -642,6 +642,348 @@ fn wwise_audio_store_resolves_in_bank_and_streamed_events() {
     assert!(matches!(WwiseAudioStore::open(&empty.0), Err(WwiseError::NoArchivesFound(_))));
 }
 
+fn build_single_event_bank(bank_name: &str, event_name: &str, source_id: u32, payload: &[u8]) -> (u32, Vec<u8>, Vec<u8>) {
+    let bank_id = fnv1_32(bank_name);
+    let wem = build_synth_wem(48_000, 1, payload);
+
+    let mut bkhd = Vec::new();
+    push_u32(&mut bkhd, 62);
+    push_u32(&mut bkhd, bank_id);
+
+    let mut didx = Vec::new();
+    push_u32(&mut didx, source_id);
+    push_u32(&mut didx, 0);
+    push_u32(&mut didx, wem.len() as u32);
+
+    let mut sound_body = Vec::new();
+    push_u32(&mut sound_body, 10);
+    push_u32(&mut sound_body, 0x0004_0001);
+    push_u32(&mut sound_body, 0);
+    push_u32(&mut sound_body, source_id);
+
+    let mut action_body = Vec::new();
+    push_u32(&mut action_body, 20);
+    push_u16(&mut action_body, HIRC_ACTION_PLAY);
+    push_u32(&mut action_body, 10);
+    action_body.extend_from_slice(&[0, 0, 4]);
+    push_u32(&mut action_body, bank_id);
+
+    let mut event_body = Vec::new();
+    push_u32(&mut event_body, fnv1_32(event_name));
+    push_u32(&mut event_body, 1);
+    push_u32(&mut event_body, 20);
+
+    let mut hirc = Vec::new();
+    push_u32(&mut hirc, 3);
+    hirc.extend_from_slice(&build_hirc_object(HIRC_SOUND, &sound_body));
+    hirc.extend_from_slice(&build_hirc_object(HIRC_ACTION, &action_body));
+    hirc.extend_from_slice(&build_hirc_object(HIRC_EVENT, &event_body));
+
+    let mut stid = Vec::new();
+    push_u32(&mut stid, 1);
+    push_u32(&mut stid, 1);
+    push_u32(&mut stid, bank_id);
+    stid.push(bank_name.len() as u8);
+    stid.extend_from_slice(bank_name.as_bytes());
+
+    let mut bnk = Vec::new();
+    bnk.extend_from_slice(&build_chunk(b"BKHD", &bkhd));
+    bnk.extend_from_slice(&build_chunk(b"DIDX", &didx));
+    bnk.extend_from_slice(&build_chunk(b"DATA", &wem));
+    bnk.extend_from_slice(&build_chunk(b"HIRC", &hirc));
+    bnk.extend_from_slice(&build_chunk(b"STID", &stid));
+
+    (bank_id, bnk, wem)
+}
+
+fn wwise_cache_test_guard() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[test]
+fn pck_bank_and_store_cache_hits_reuse_parsed_data_and_clear_invalidates() {
+    let _guard = wwise_cache_test_guard();
+    clear_wwise_cache();
+
+    let dir = TempDir::new("cache-hits");
+    let (bank_id, bnk, wem_a, _) = build_synth_bank("Synth_Cache_SFX");
+    let streamed = build_synth_wem(44_100, 1, &[11, 22, 33, 44]);
+    let banks_pck_path = dir.0.join("Audio_Banks.pck");
+    let streams_pck_path = dir.0.join("Audio_Streaming.pck");
+    fs::write(&banks_pck_path, build_synth_pck(&[(0, "SFX")], &[(bank_id, 0, &bnk)], &[])).unwrap();
+    fs::write(&streams_pck_path, build_synth_pck(&[(0, "SFX")], &[], &[(2001, 0, &streamed)])).unwrap();
+
+    // 1. PckArchive::open hits cache on second open and shares Arc<PckArchiveInner>.
+    let pck1 = PckArchive::open(&banks_pck_path).unwrap();
+    let pck2 = PckArchive::open(&banks_pck_path).unwrap();
+    assert!(pck1.shares_cached_inner(&pck2));
+    let s1 = wwise_path_cache_stats(&banks_pck_path);
+    assert_eq!(s1.pck_misses, 1);
+    assert_eq!(s1.pck_hits, 1);
+
+    // 2. WwiseAudioStore::open reuses cached PCK, parses bank once, and caches the assembled store.
+    let store1 = WwiseAudioStore::open(&dir.0).unwrap();
+    let after_store1 = wwise_path_cache_stats(&banks_pck_path);
+    assert_eq!(after_store1.pck_misses, 1);
+    assert_eq!(after_store1.pck_hits, 2);
+    assert_eq!(after_store1.bank_misses, 1);
+
+    let store2 = WwiseAudioStore::open(&dir.0).unwrap();
+    assert!(store1.shares_cached_inner(&store2));
+    let after_store2 = wwise_path_cache_stats(&banks_pck_path);
+    assert_eq!(after_store2.bank_misses, 1);
+
+    // 3. WwiseVoCatalog::discover + bank/event/wem resolution reuse cached PCKs AND cached bank headers.
+    let vo = WwiseVoCatalog::discover(&dir.0, None);
+    let vo_sources = vo.resolve_event_sources("Play_Direct");
+    assert_eq!(vo_sources, vec![WwiseSourceRef { bank_id, source_id: 1001, in_bank: true }]);
+    assert_eq!(vo.read_wem_source(&vo_sources[0]).unwrap(), wem_a);
+    let after_vo = wwise_path_cache_stats(&banks_pck_path);
+    assert_eq!(after_vo.pck_misses, 1, "VO catalog must hit cached PCK archive");
+    assert_eq!(after_vo.bank_misses, 1, "VO catalog must reuse cached bank metadata without re-parsing");
+    assert!(after_vo.bank_hits >= 2, "expected bank cache hits across resolve and read_wem_source");
+
+    // 4. clear_wwise_cache() invalidates all cached entries cleanly.
+    clear_wwise_cache();
+    let pck3 = PckArchive::open(&banks_pck_path).unwrap();
+    assert!(!pck1.shares_cached_inner(&pck3));
+    let store3 = WwiseAudioStore::open(&dir.0).unwrap();
+    assert!(!store1.shares_cached_inner(&store3));
+    let after_clear = wwise_path_cache_stats(&banks_pck_path);
+    assert_eq!(after_clear.pck_misses, 2);
+    assert_eq!(after_clear.bank_misses, 2);
+}
+
+#[test]
+fn same_size_rewrite_within_same_mtime_tick_invalidates_small_pck_cache() {
+    let _guard = wwise_cache_test_guard();
+
+    let dir = TempDir::new("same-size-rewrite");
+    let (bank_a_id, bnk_a, wem_a) = build_single_event_bank("Synth_Bank_A", "Play_Alpha_01", 3001, &[1, 2, 3, 4]);
+    let (bank_b_id, bnk_b, wem_b) = build_single_event_bank("Synth_Bank_B", "Play_Bravo_01", 3002, &[9, 8, 7, 6]);
+    let pck_a = build_synth_pck(&[(0, "SFX")], &[(bank_a_id, 0, &bnk_a)], &[]);
+    let pck_b = build_synth_pck(&[(0, "SFX")], &[(bank_b_id, 0, &bnk_b)], &[]);
+    assert_eq!(pck_a.len(), pck_b.len(), "test requires identical byte length for same-size rewrite");
+    assert!((pck_a.len() as u64) <= SMALL_FILE_FINGERPRINT_LIMIT);
+
+    let pck_path = dir.0.join("Audio_Banks.pck");
+    fs::write(&pck_path, &pck_a).unwrap();
+
+    let pck1 = PckArchive::open(&pck_path).unwrap();
+    let store1 = WwiseAudioStore::open(&dir.0).unwrap();
+    let src_a = store1.resolve_event_sources("Play_Alpha_01");
+    assert_eq!(src_a, vec![WwiseSourceRef { bank_id: bank_a_id, source_id: 3001, in_bank: true }]);
+    assert_eq!(store1.read_wem(&src_a[0]).unwrap(), wem_a);
+
+    // Immediately overwrite with same-size bytes (no sleep; exercises small-file FNV-1a fingerprint).
+    fs::write(&pck_path, &pck_b).unwrap();
+
+    let pck2 = PckArchive::open(&pck_path).unwrap();
+    assert!(!pck1.shares_cached_inner(&pck2), "same-size rewrite must invalidate PCK cache");
+    assert!(pck2.find_bank(bank_b_id).is_some());
+    assert!(pck2.find_bank(bank_a_id).is_none());
+
+    let store2 = WwiseAudioStore::open(&dir.0).unwrap();
+    assert!(!store1.shares_cached_inner(&store2), "same-size rewrite must invalidate store cache");
+    assert!(store2.resolve_event_sources("Play_Alpha_01").is_empty());
+    let src_b = store2.resolve_event_sources("Play_Bravo_01");
+    assert_eq!(src_b, vec![WwiseSourceRef { bank_id: bank_b_id, source_id: 3002, in_bank: true }]);
+    assert_eq!(store2.read_wem(&src_b[0]).unwrap(), wem_b);
+
+    let vo = WwiseVoCatalog::discover(&dir.0, None);
+    assert_eq!(vo.resolve_event_sources("Play_Bravo_01"), src_b);
+    assert!(vo.resolve_event_sources("Play_Alpha_01").is_empty());
+}
+
+#[test]
+fn corrupt_and_truncated_pck_and_bank_return_exact_errors_without_caching() {
+    let _guard = wwise_cache_test_guard();
+
+    let dir = TempDir::new("corrupt-errors");
+
+    // 1. Truncated AKPK header (< 28 bytes).
+    let trunc_path = dir.0.join("TruncHeader.pck");
+    fs::write(&trunc_path, b"AKPK123456").unwrap();
+    assert!(matches!(
+        PckArchive::open(&trunc_path),
+        Err(WwiseError::Truncated { context: "AKPK header", needed: 28, available: 10 })
+    ));
+
+    // 2. Invalid magic.
+    let bad_magic_path = dir.0.join("BadMagic.pck");
+    let mut bad_magic = vec![0u8; 32];
+    bad_magic[0..4].copy_from_slice(b"NOPE");
+    fs::write(&bad_magic_path, &bad_magic).unwrap();
+    assert!(matches!(
+        PckArchive::open(&bad_magic_path),
+        Err(WwiseError::InvalidMagic { expected: "AKPK", got }) if &got == b"NOPE"
+    ));
+
+    // 3. Truncated AKPK tables (declared header_size exceeds file size).
+    let trunc_tables_path = dir.0.join("TruncTables.pck");
+    let mut trunc_tables = Vec::new();
+    trunc_tables.extend_from_slice(b"AKPK");
+    push_u32(&mut trunc_tables, 512); // header_size -> header_end = 520 > 32
+    push_u32(&mut trunc_tables, 1);
+    push_u32(&mut trunc_tables, 4);
+    push_u32(&mut trunc_tables, 4);
+    push_u32(&mut trunc_tables, 4);
+    push_u32(&mut trunc_tables, 4);
+    trunc_tables.extend_from_slice(&[0u8; 4]);
+    fs::write(&trunc_tables_path, &trunc_tables).unwrap();
+    assert!(matches!(
+        PckArchive::open(&trunc_tables_path),
+        Err(WwiseError::Truncated { context: "AKPK tables", needed: 520, available: 32 })
+    ));
+
+    // 4. Bank entry with block_size == 0.
+    let (bank_id, bnk, _) = build_single_event_bank("Synth_Valid_1", "Play_Valid_01", 4001, &[1, 2, 3, 4]);
+    let valid_pck = build_synth_pck(&[(0, "SFX")], &[(bank_id, 0, &bnk)], &[]);
+    let mut zero_block_pck = valid_pck.clone();
+    // Header (28) + lang_buf (4 + 8 + 8 = 20) + bank_count (4) + bank_id (4) = offset 56 is block_size.
+    zero_block_pck[56..60].copy_from_slice(&0u32.to_le_bytes());
+    let zero_block_path = dir.0.join("ZeroBlock.pck");
+    fs::write(&zero_block_path, &zero_block_pck).unwrap();
+    assert!(matches!(
+        PckArchive::open(&zero_block_path),
+        Err(WwiseError::Malformed { context: "AKPK bank table", .. })
+    ));
+
+    // 5. Valid PCK containing a malformed bank (missing BKHD) fails WwiseAudioStore::open cleanly.
+    let bad_bnk_dir = TempDir::new("corrupt-bank");
+    let bogus_bank = build_chunk(b"JUNK", &[1, 2, 3, 4]);
+    let bad_bnk_pck = build_synth_pck(&[(0, "SFX")], &[(bank_id, 0, &bogus_bank)], &[]);
+    fs::write(bad_bnk_dir.0.join("Audio_Banks.pck"), &bad_bnk_pck).unwrap();
+    assert!(matches!(
+        WwiseAudioStore::open(&bad_bnk_dir.0),
+        Err(WwiseError::Malformed { context: "WwiseBank", .. })
+    ));
+
+    // 6. Cached valid PCK overwritten in-place with same-size corrupt PCK returns exact error (no stale cache!).
+    let live_dir = TempDir::new("valid-to-corrupt");
+    let live_path = live_dir.0.join("Audio_Banks.pck");
+    fs::write(&live_path, &valid_pck).unwrap();
+    assert!(WwiseAudioStore::open(&live_dir.0).is_ok());
+
+    let mut same_size_corrupt = valid_pck.clone();
+    same_size_corrupt[0..4].copy_from_slice(b"FAIL");
+    fs::write(&live_path, &same_size_corrupt).unwrap();
+    assert!(matches!(
+        PckArchive::open(&live_path),
+        Err(WwiseError::InvalidMagic { expected: "AKPK", got }) if &got == b"FAIL"
+    ));
+    assert!(matches!(
+        WwiseAudioStore::open(&live_dir.0),
+        Err(WwiseError::InvalidMagic { expected: "AKPK", got }) if &got == b"FAIL"
+    ));
+
+    // Restoring valid bytes succeeds again cleanly.
+    fs::write(&live_path, &valid_pck).unwrap();
+    assert_eq!(WwiseAudioStore::open(&live_dir.0).unwrap().bank_count(), 1);
+}
+
+#[test]
+fn unsorted_and_duplicate_pck_tables_preserve_first_entry_wins_with_binary_search() {
+    let dir = TempDir::new("unsorted-dup");
+    let b100_first = build_chunk(b"BKHD", &[62, 0, 0, 0, 100, 0, 0, 0]);
+    let b100_second = build_chunk(b"BKHD", &[62, 0, 0, 0, 100, 0, 0, 0, 99, 99]);
+    let b200 = build_chunk(b"BKHD", &[62, 0, 0, 0, 200, 0, 0, 0]);
+    let b300 = build_chunk(b"BKHD", &[62, 0, 0, 0, 44, 1, 0, 0]);
+
+    let s100_first = build_synth_wem(44_100, 1, &[1, 1, 1, 1]);
+    let s100_second = build_synth_wem(44_100, 1, &[2, 2, 2, 2]);
+    let s200 = build_synth_wem(48_000, 1, &[3, 3, 3, 3]);
+    let s300 = build_synth_wem(32_000, 1, &[4, 4, 4, 4]);
+
+    // Unsorted IDs with duplicates: [300, 100(first), 200, 100(second)].
+    let unsorted_path = dir.0.join("Unsorted.pck");
+    let unsorted_pck = build_synth_pck(
+        &[(0, "SFX")],
+        &[(300, 0, &b300), (100, 0, &b100_first), (200, 0, &b200), (100, 0, &b100_second)],
+        &[(300, 0, &s300), (100, 0, &s100_first), (200, 0, &s200), (100, 0, &s100_second)],
+    );
+    fs::write(&unsorted_path, &unsorted_pck).unwrap();
+    let pck_u = PckArchive::open(&unsorted_path).unwrap();
+    assert_eq!(pck_u.banks().iter().map(|e| e.id).collect::<Vec<_>>(), vec![300, 100, 200, 100]);
+    assert_eq!(pck_u.read_bank(100).unwrap(), b100_first);
+    assert_eq!(pck_u.read_bank(200).unwrap(), b200);
+    assert_eq!(pck_u.read_bank(300).unwrap(), b300);
+    assert!(pck_u.find_bank(150).is_none());
+    assert_eq!(pck_u.read_stream(100).unwrap(), s100_first);
+    assert_eq!(pck_u.read_stream(200).unwrap(), s200);
+    assert_eq!(pck_u.read_stream(300).unwrap(), s300);
+    assert!(pck_u.find_stream(999).is_none());
+
+    // Sorted non-decreasing IDs with duplicates: [100(first), 100(second), 200].
+    let sorted_path = dir.0.join("SortedDup.pck");
+    let sorted_pck = build_synth_pck(
+        &[(0, "SFX")],
+        &[(100, 0, &b100_first), (100, 0, &b100_second), (200, 0, &b200)],
+        &[(100, 0, &s100_first), (100, 0, &s100_second), (200, 0, &s200)],
+    );
+    fs::write(&sorted_path, &sorted_pck).unwrap();
+    let pck_s = PckArchive::open(&sorted_path).unwrap();
+    assert_eq!(pck_s.read_bank(100).unwrap(), b100_first);
+    assert_eq!(pck_s.read_bank(200).unwrap(), b200);
+    assert!(pck_s.find_bank(50).is_none());
+    assert!(pck_s.find_bank(150).is_none());
+    assert!(pck_s.find_bank(250).is_none());
+    assert_eq!(pck_s.read_stream(100).unwrap(), s100_first);
+    assert_eq!(pck_s.read_stream(200).unwrap(), s200);
+    assert!(pck_s.find_stream(150).is_none());
+}
+
+#[test]
+fn parallel_bank_indexing_and_concurrent_store_opens_stay_deterministic() {
+    let _guard = wwise_cache_test_guard();
+
+    let dir = TempDir::new("parallel-banks");
+    let mut built_banks: Vec<(u32, Vec<u8>)> = Vec::new();
+    for idx in 0..20u32 {
+        let bank_name = format!("Synth_ParBank_{idx:02}");
+        let ev_name = if idx % 5 == 0 {
+            "Play_Shared_Par_Event".to_string()
+        } else {
+            format!("Play_Unique_Par_{idx:02}")
+        };
+        let (bid, bnk, _) = build_single_event_bank(&bank_name, &ev_name, 6000 + idx, &[idx as u8, 2, 3, 4]);
+        built_banks.push((bid, bnk));
+    }
+    let bank_refs: Vec<(u32, u32, &[u8])> = built_banks.iter().map(|(id, bytes)| (*id, 0, bytes.as_slice())).collect();
+    let pck_bytes = build_synth_pck(&[(0, "SFX")], &bank_refs, &[]);
+    fs::write(dir.0.join("Audio_Banks.pck"), &pck_bytes).unwrap();
+
+    // Open concurrently from 4 threads to exercise parallel bank parsing + thread-safe cache sharing.
+    let stores: Vec<WwiseAudioStore> = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let root = dir.0.clone();
+            handles.push(scope.spawn(move || WwiseAudioStore::open(&root).unwrap()));
+        }
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    for store in &stores {
+        assert_eq!(store.bank_count(), 20);
+        // 4 banks share Play_Shared_Par_Event (0, 5, 10, 15) + 16 unique events = 17 distinct events, 20 total entries.
+        assert_eq!(store.event_count(), 17);
+        assert_eq!(store.bank_event_count(), 20);
+        let shared = store.resolve_event_sources("Play_Shared_Par_Event");
+        assert_eq!(
+            shared.iter().map(|s| s.source_id).collect::<Vec<_>>(),
+            vec![6000, 6005, 6010, 6015],
+            "shared event resolution must preserve exact ascending bank table order"
+        );
+        assert_eq!(store.list_bank_names(), stores[0].list_bank_names());
+    }
+
+    // Subsequent open hits the populated store cache cleanly.
+    let cached_store = WwiseAudioStore::open(&dir.0).unwrap();
+    let cached_store2 = WwiseAudioStore::open(&dir.0).unwrap();
+    assert!(cached_store.shares_cached_inner(&cached_store2));
+}
+
 fn real_bl2_cooked_dir() -> PathBuf {
     let root = std::env::var_os("OPENWILLOW_BL2")
         .map(PathBuf::from)

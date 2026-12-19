@@ -1621,9 +1621,11 @@ impl Arms {
     }
 
     /// Camera-space translation delta `[dx_fwd, dy_right, dz_up]` uu that the active family's native
-    /// `Sight_Idle` clip ALREADY applies to `R_Weapon_Bone` relative to `Idle` at `t = 0`, so rig-level ADS
-    /// centering avoids double-shifting on top of `Sight_Idle`'s built-in centering (`None` when unarmed or
-    /// `Sight_Idle` is absent).
+    /// `Sight_Idle` clip ALREADY applies to the weapon attachment socket (`R_Weapon_Bone + Weapon`
+    /// socket when present, matching [`ArmsLayer::ads_reference_weapon_in_camera_space`] and
+    /// [`ArmsLayer::compute_placement_for_pose`]) relative to `Idle` at `t = 0`, so rig-level ADS
+    /// centering eliminates vertical/lateral socket-rotation drift without double-shifting (`None`
+    /// when unarmed or `Sight_Idle` is absent).
     pub fn native_sight_idle_weapon_delta(&self) -> Option<[f32; 3]> {
         if self.unarmed {
             return None;
@@ -1633,22 +1635,32 @@ impl Arms {
         let sight = self.native_extended_clips.sight_idle_for(self.weapon_family)?;
         let idle_pose = self.skeleton.sample(idle, 0.0, Wrap::Clamp).ok()?;
         let sight_pose = self.skeleton.sample(sight, 0.0, Wrap::Clamp).ok()?;
-        let idle_cam = idle_pose.model.get(self.camera_bone)?;
-        let sight_cam = sight_pose.model.get(self.camera_bone)?;
-        if !(idle_cam.is_finite() && sight_cam.is_finite()) {
-            return None;
-        }
-        let bone_idx = self
-            .weapon_socket
-            .as_ref()
-            .and_then(|s| self.mesh.bone_index(&s.bone_name))
-            .or_else(|| {
-                WEAPON_ATTACH_BONES
-                    .iter()
-                    .find_map(|name| self.mesh.bone_index(name))
-            })?;
-        let idle_w = idle_pose.model.get(bone_idx)?.then(&rigid_inverse(idle_cam));
-        let sight_w = sight_pose.model.get(bone_idx)?.then(&rigid_inverse(sight_cam));
+        let (idle_w, sight_w) = match (
+            self.weapon_socket_in_camera_space(&idle_pose),
+            self.weapon_socket_in_camera_space(&sight_pose),
+        ) {
+            (Some(iw), Some(sw)) => (iw, sw),
+            _ => {
+                let idle_cam = idle_pose.model.get(self.camera_bone)?;
+                let sight_cam = sight_pose.model.get(self.camera_bone)?;
+                if !(idle_cam.is_finite() && sight_cam.is_finite()) {
+                    return None;
+                }
+                let bone_idx = self
+                    .weapon_socket
+                    .as_ref()
+                    .and_then(|s| self.mesh.bone_index(&s.bone_name))
+                    .or_else(|| {
+                        WEAPON_ATTACH_BONES
+                            .iter()
+                            .find_map(|name| self.mesh.bone_index(name))
+                    })?;
+                (
+                    idle_pose.model.get(bone_idx)?.then(&rigid_inverse(idle_cam)),
+                    sight_pose.model.get(bone_idx)?.then(&rigid_inverse(sight_cam)),
+                )
+            }
+        };
         if !(idle_w.is_finite() && sight_w.is_finite()) {
             return None;
         }

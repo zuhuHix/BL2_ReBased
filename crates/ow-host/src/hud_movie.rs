@@ -3789,6 +3789,7 @@ struct AppliedHudCache {
     shield_text: Option<String>,
     bullets_bar: Option<BarTarget>,
     bullets_visible: Option<bool>,
+    crosshairs_visible: Option<bool>,
     ammo_text: Option<String>,
     weapon_outer: Option<u32>,
     weapon_spread: Option<u32>,
@@ -4759,6 +4760,13 @@ impl Bl2HudDriver {
         if self.p1_keys.contains("bullets") && self.last.bullets_visible != Some(bullets_visible) {
             self.set_bool(player, "p1.bullets._visible", bullets_visible)?;
             self.last.bullets_visible = Some(bullets_visible);
+        }
+        let crosshairs_visible = state.hud_booted && state.weapon_out && !health_bootup_in_flight;
+        if self.p1_keys.contains("crosshairs")
+            && self.last.crosshairs_visible != Some(crosshairs_visible)
+        {
+            self.set_bool(player, "p1.crosshairs._visible", crosshairs_visible)?;
+            self.last.crosshairs_visible = Some(crosshairs_visible);
         }
         let bullets_target = if !state.weapon_out {
             BarTarget::Label("noWeapon")
@@ -7576,6 +7584,9 @@ impl Bl2HudDriver {
             if self.p1_keys.contains(clip) {
                 let visible = hud_booted && !health_bootup_starting;
                 self.set_bool(player, &format!("p1.{clip}._visible"), visible)?;
+                if clip == "crosshairs" {
+                    self.last.crosshairs_visible = Some(visible);
+                }
             }
         }
         if self.p1_keys.contains("MissionNotifications") {
@@ -8341,6 +8352,9 @@ impl Bl2HudDriver {
                         for clip in ["health", "xpbar", "levelClassMod", "crosshairs"] {
                             if self.p1_keys.contains(clip) {
                                 self.set_bool(player, &format!("p1.{clip}._visible"), false)?;
+                                if clip == "crosshairs" {
+                                    self.last.crosshairs_visible = Some(false);
+                                }
                             }
                         }
                         if self.p1_keys.contains("minimapEcho") {
@@ -8468,7 +8482,15 @@ impl Bl2HudDriver {
     ) -> Result<(), MovieError> {
         for clip in ["health", "xpbar", "levelClassMod", "triggeredSkills", "crosshairs"] {
             if self.p1_keys.contains(clip) {
-                self.set_bool(player, &format!("p1.{clip}._visible"), state.hud_booted)?;
+                let vis = if clip == "crosshairs" {
+                    state.hud_booted && state.weapon_out
+                } else {
+                    state.hud_booted
+                };
+                self.set_bool(player, &format!("p1.{clip}._visible"), vis)?;
+                if clip == "crosshairs" {
+                    self.last.crosshairs_visible = Some(vis);
+                }
             }
         }
         if self.p1_keys.contains("character") {
