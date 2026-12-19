@@ -24,7 +24,7 @@ use ow_package::props::{self, ArrayScope, ArrayTyper, ElementType, PropEntry, Pr
 
 use crate::anim_seq::load_anim_set;
 use crate::animation::{AnimSequence, AnimSet, BoundClip};
-use crate::skeletal::{SkeletalMesh, conjugate};
+use crate::skeletal::{BoneTransform, SkeletalMesh, conjugate};
 use crate::skeletal_lods::{
     NativeSkeletalMesh, SKELETAL_MESH_PROPERTY_OFFSET, bind_sequence_by_bone_name,
     lod0_to_skeletal_mesh,
@@ -890,17 +890,22 @@ impl LoadedStoryActorAsset {
 }
 
 /// Aligns a bound clip's root bone track (bone 0) quaternion conjugation convention with
-/// `mesh.bones[0].bind.rotation` (**UNVERIFIED** in the running game; AI-assisted
-/// (Antigravity / Gemini 4 Neon)).
+/// `mesh.bones[0].bind.rotation` (non-identity axis-conversion roots) or with its tracked direct
+/// children (identity-root skeletons whose track 0 rotates through large off-vertical tilts;
+/// confirmed on cooked `Glacial_Dynamic.upk` `Anim_Glacial.Anim_Knuckledragger.Shot_1`, general
+/// heuristic **UNVERIFIED** in the running game; AI-assisted (Antigravity / Gemini 4 Neon)).
 ///
 /// Cooked UE3 `SkeletalMesh` `RefSkeleton` bone 0 can carry a non-identity axis-conversion
 /// quaternion (for example `Char_ClapTrap.Meshes.Skel_ClapTrap`'s `Bone_ROOT` bind rotation
 /// `[0.5, -0.5, 0.5, -0.5]`) whose native `AnimSequence` track-0 keys decode in the conjugate
 /// convention (`[0.5, -0.5, 0.5, +0.5]`, 120 deg off, tipping the character horizontal and
-/// half-buried underground). Identity-root skeletons (`[0, 0, 0, ±1]`) are invariant under
-/// conjugation and are returned unchanged.
+/// half-buried underground). Similarly, identity-root skeletons such as
+/// `Char_PrimalBeast.Mesh.Skel_PrimalBeast` (`Root = [0, 0, 0, -1]`) can carry Matinee clips
+/// (`Shot_1`) whose track-0 keys tilt deeply off-vertical in the conjugate convention while bone 1
+/// (`Hips`) counter-rotates to keep the character upright. Single-bone and pure Z-yaw clips on
+/// identity-root skeletons are invariant/unambiguous and are returned unchanged.
 ///
-/// Returns `true` if track 0 was conjugated, `false` otherwise.
+/// Strictly idempotent. Returns `true` if track 0 was conjugated, `false` otherwise.
 pub fn align_root_track_to_bind_convention(mesh: &SkeletalMesh, clip: &mut BoundClip) -> bool {
     let Some(root_bone) = mesh.bones.first() else {
         return false;
@@ -908,26 +913,26 @@ pub fn align_root_track_to_bind_convention(mesh: &SkeletalMesh, clip: &mut Bound
     if root_bone.parent.is_some() {
         return false;
     }
+    let b = root_bone.bind.rotation;
+    if !b.iter().all(|c| c.is_finite()) {
+        return false;
+    }
+    let b_xyz_sq = f64::from(b[0]) * f64::from(b[0])
+        + f64::from(b[1]) * f64::from(b[1])
+        + f64::from(b[2]) * f64::from(b[2]);
+    if b_xyz_sq < 1e-6 {
+        return align_tilted_identity_root_via_children(mesh, clip);
+    }
+
     let Some(Some(keys)) = clip.tracks.first_mut() else {
         return false;
     };
     if keys.is_empty() {
         return false;
     }
-    let b = root_bone.bind.rotation;
-    if !b.iter().all(|c| c.is_finite()) {
-        return false;
-    }
-    // Identity roots (`|b.xyz| ~ 0`) are invariant under conjugation.
-    let b_xyz_sq = f64::from(b[0]) * f64::from(b[0])
-        + f64::from(b[1]) * f64::from(b[1])
-        + f64::from(b[2]) * f64::from(b[2]);
-    if b_xyz_sq < 1e-6 {
-        return false;
-    }
 
     // When the bind root tilts the vertical axis (e.g. a 90 deg X-pitch or Maya/Max axis-conversion
-    // bind root like `PrimalBeast` / `Claptrap`), compare the exact Z-yaw-invariant upright score
+    // bind root like `Claptrap`), compare the exact Z-yaw-invariant upright score
     // `z_align(q) = qz^2 + qw^2` on `q_raw = r * conj(b)` vs `q_conj = conj(r) * conj(b)`. For any
     // pure world-Z yaw turn `q_yaw * b` across the full `0..360 deg` circle, `q_yaw` has
     // `qz^2 + qw^2 == 1.0` while its conjugated counterpart carries large X/Y tilt (`UNVERIFIED`
@@ -980,6 +985,98 @@ pub fn align_root_track_to_bind_convention(mesh: &SkeletalMesh, clip: &mut Bound
     if dot_prefers_conj || z_prefers_conj {
         for k in keys.iter_mut() {
             k.rotation = conjugate(k.rotation);
+        }
+        true
+    } else {
+        false
+    }
+}
+
+/// Checks whether an identity-root skeleton's track 0 carries off-vertical tilts decoded in the
+/// conjugate convention relative to its tracked direct children (e.g. `Skel_PrimalBeast`'s
+/// `Root` + counter-rotating `Hips` in cooked `Glacial_Dynamic.upk` `Shot_1`). Single-bone rigs
+/// and pure vertical-Z yaw clips are left untouched; strictly idempotent (**UNVERIFIED** general
+/// heuristic).
+fn align_tilted_identity_root_via_children(mesh: &SkeletalMesh, clip: &mut BoundClip) -> bool {
+    let Some(Some(root_keys)) = clip.tracks.first() else {
+        return false;
+    };
+    if root_keys.is_empty() {
+        return false;
+    }
+    let Some(bind_r0) = normalize_quat_f64(mesh.bones[0].bind.rotation) else {
+        return false;
+    };
+
+    let max_bones = mesh.bones.len().min(clip.tracks.len());
+    let mut children: Vec<(usize, [f64; 3])> = Vec::new();
+    for idx in 1..max_bones {
+        if mesh.bones[idx].parent != Some(0) {
+            continue;
+        }
+        let Some(Some(child_keys)) = clip.tracks.get(idx) else {
+            continue;
+        };
+        if child_keys.is_empty() {
+            continue;
+        }
+        let Some(bind_rc) = normalize_quat_f64(mesh.bones[idx].bind.rotation) else {
+            continue;
+        };
+        let bind_mesh = quat_mul_f64(bind_r0, bind_rc);
+        let local_up = quat_rotate_vec_f64(quat_conj_f64(bind_mesh), [0.0, 0.0, 1.0]);
+        if local_up.iter().all(|c| c.is_finite()) {
+            children.push((idx, local_up));
+        }
+    }
+    if children.is_empty() {
+        return false;
+    }
+
+    let mut sum_up_raw = 0.0f64;
+    let mut sum_up_conj = 0.0f64;
+    let mut samples = 0usize;
+    for (f, rk) in root_keys.iter().enumerate() {
+        let Some(r0) = normalize_quat_f64(rk.rotation) else {
+            continue;
+        };
+        // Skip upright / pure Z-yaw frames where `r0` carries no X/Y vertical tilt.
+        let tilt_sq = r0[0] * r0[0] + r0[1] * r0[1];
+        if !tilt_sq.is_finite() || tilt_sq <= 0.05 {
+            continue;
+        }
+        let r0_conj = quat_conj_f64(r0);
+        for &(child_idx, local_up) in &children {
+            let Some(Some(child_keys)) = clip.tracks.get(child_idx) else {
+                continue;
+            };
+            let ck = &child_keys[f.min(child_keys.len() - 1)];
+            let Some(rc) = normalize_quat_f64(ck.rotation) else {
+                continue;
+            };
+            let up_raw = quat_rotate_vec_f64(quat_mul_f64(r0, rc), local_up)[2];
+            let up_conj = quat_rotate_vec_f64(quat_mul_f64(r0_conj, rc), local_up)[2];
+            // Only score informative frames where `r0` and `conj(r0)` actually yield distinct
+            // vertical orientations (filtering out degenerate ~180 deg flips where `w ~ 0` and
+            // `conj(q) == -q` represents the identical rotation, which would otherwise dilute the
+            // convention signal across frames with zero discriminating power).
+            if up_raw.is_finite() && up_conj.is_finite() && (up_conj - up_raw).abs() > 0.05 {
+                sum_up_raw += up_raw;
+                sum_up_conj += up_conj;
+                samples += 1;
+            }
+        }
+    }
+    if samples == 0 {
+        return false;
+    }
+    let mean_raw = sum_up_raw / (samples as f64);
+    let mean_conj = sum_up_conj / (samples as f64);
+    if mean_conj > mean_raw + 0.25 && mean_conj >= 0.45 {
+        if let Some(Some(keys_mut)) = clip.tracks.first_mut() {
+            for k in keys_mut.iter_mut() {
+                k.rotation = conjugate(k.rotation);
+            }
         }
         true
     } else {
@@ -1048,9 +1145,253 @@ pub fn stabilize_cinematic_root_xy_drift(mesh: &SkeletalMesh, clip: &mut BoundCl
 }
 
 /// Reference freeze-pose timestamp (seconds) inside boss title-card clips such as
-/// `Titlecard_Knuckledragger` (midpoint of the `5.70..6.10 s` roar window; **UNVERIFIED** host
-/// calibration).
-pub const TITLE_CARD_FREEZE_POSE_REF_SEC: f32 = 5.90;
+/// `Anim_Glacial.Anim_Knuckledragger.Shot_1` (`6.10 s` = frame 183 at 30 fps, matching
+/// `ow-host::overlay::boss_title_pose_time`'s held roar freeze frame where Knuckle Dragger stands
+/// upright on both feet with upper arms raised; confirmed against cooked `Glacial_Dynamic.upk`
+/// `Shot_1`, host staging window **UNVERIFIED**).
+pub const TITLE_CARD_FREEZE_POSE_REF_SEC: f32 = 6.10;
+
+/// Folds bone 0's animated `(rotation, translation)` track into every direct child bone
+/// (`parent == Some(0)`) and resets bone 0 to its static bind transform when rebasing an anchored
+/// clip (`!cinematic`) whose unskinned root bone rotates significantly away from bind pose
+/// (confirmed on cooked `Glacial_Dynamic.upk` `Shot_1` and `Titlecard_Knuckledragger_Claptrap`,
+/// where bone 0 rotates deeply off-vertical while its direct child counter-rotates; without
+/// absorbing bone 0 first, independent translation rebasing leaves bone 0 upside-down and flips
+/// the rebased child translation underground).
+///
+/// Exact rigid-body identity for every descendant bone `1..N`. Returns `true` if bone 0 was
+/// absorbed into its direct children.
+fn absorb_animated_root_into_children(
+    mesh: &SkeletalMesh,
+    clip: &mut BoundClip,
+    root_rot_unit: [f64; 4],
+    max_in_place_xy_uu: f64,
+    max_in_place_z_uu: f64,
+) -> bool {
+    let Some(root_bone) = mesh.bones.first() else {
+        return false;
+    };
+    if root_bone.parent.is_some() || !root_bone.bind.translation.iter().all(|c| c.is_finite()) {
+        return false;
+    }
+    // Only fold bone 0 into direct children when no vertices skin directly to bone 0, so every
+    // skinned vertex retains its exact rigid-body mesh-space transform.
+    let root_has_skinned_verts = mesh.vertices.iter().any(|v| {
+        v.influences
+            .iter()
+            .any(|inf| inf.bone == 0 && inf.weight.is_finite() && inf.weight > 1e-4)
+    });
+    if root_has_skinned_verts {
+        return false;
+    }
+    let direct_children: Vec<usize> = (1..mesh.bones.len())
+        .filter(|&idx| mesh.bones[idx].parent == Some(0))
+        .collect();
+    if direct_children.is_empty() {
+        return false;
+    }
+    let Some(Some(keys0)) = clip.tracks.first() else {
+        return false;
+    };
+    if keys0.len() < 2 {
+        return false;
+    }
+
+    let bind_t0 = [
+        f64::from(root_bone.bind.translation[0]),
+        f64::from(root_bone.bind.translation[1]),
+        f64::from(root_bone.bind.translation[2]),
+    ];
+
+    let mut root_rot_deviates = false;
+    let mut has_large_motion = false;
+    let (mut r_min_x, mut r_max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut r_min_y, mut r_max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut r_min_z, mut r_max_z) = (f64::INFINITY, f64::NEG_INFINITY);
+    for k in keys0.iter() {
+        if let Some(r0) = normalize_quat_f64(k.rotation) {
+            let dot = (r0[0] * root_rot_unit[0]
+                + r0[1] * root_rot_unit[1]
+                + r0[2] * root_rot_unit[2]
+                + r0[3] * root_rot_unit[3])
+                .abs();
+            if dot < 0.999 {
+                root_rot_deviates = true;
+            }
+        }
+        if k.translation.iter().all(|c| c.is_finite()) {
+            let dx = f64::from(k.translation[0]) - bind_t0[0];
+            let dy = f64::from(k.translation[1]) - bind_t0[1];
+            let dz = f64::from(k.translation[2]) - bind_t0[2];
+            r_min_x = r_min_x.min(dx);
+            r_max_x = r_max_x.max(dx);
+            r_min_y = r_min_y.min(dy);
+            r_max_y = r_max_y.max(dy);
+            r_min_z = r_min_z.min(dz);
+            r_max_z = r_max_z.max(dz);
+            if dx.abs() > max_in_place_xy_uu
+                || dy.abs() > max_in_place_xy_uu
+                || dz.abs() > max_in_place_z_uu
+            {
+                has_large_motion = true;
+            }
+        }
+    }
+    if !root_rot_deviates {
+        return false;
+    }
+    if (r_max_x - r_min_x) > max_in_place_xy_uu
+        || (r_max_y - r_min_y) > max_in_place_xy_uu
+        || (r_max_z - r_min_z) > max_in_place_z_uu
+    {
+        has_large_motion = true;
+    }
+
+    let n_frames = clip.frame_count.max(keys0.len());
+    let root_samples: Vec<([f64; 4], [f64; 3])> = (0..n_frames)
+        .map(|f| {
+            let k = &keys0[f.min(keys0.len() - 1)];
+            let r0 = normalize_quat_f64(k.rotation).unwrap_or(root_rot_unit);
+            let t0 = if k.translation.iter().all(|c| c.is_finite()) {
+                [
+                    f64::from(k.translation[0]),
+                    f64::from(k.translation[1]),
+                    f64::from(k.translation[2]),
+                ]
+            } else {
+                bind_t0
+            };
+            (r0, t0)
+        })
+        .collect();
+
+    if !has_large_motion {
+        for &c in &direct_children {
+            let bind_tc = mesh.bones[c].bind.translation;
+            if !bind_tc.iter().all(|v| v.is_finite()) {
+                continue;
+            }
+            let bind_tc_f = [
+                f64::from(bind_tc[0]),
+                f64::from(bind_tc[1]),
+                f64::from(bind_tc[2]),
+            ];
+            let bind_c_mesh = {
+                let r = quat_rotate_vec_f64(root_rot_unit, bind_tc_f);
+                [bind_t0[0] + r[0], bind_t0[1] + r[1], bind_t0[2] + r[2]]
+            };
+            let child_keys = clip.tracks.get(c).and_then(Option::as_ref);
+            let (mut c_min_x, mut c_max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+            let (mut c_min_y, mut c_max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+            let (mut c_min_z, mut c_max_z) = (f64::INFINITY, f64::NEG_INFINITY);
+            for (f, &(r0, t0)) in root_samples.iter().enumerate() {
+                let tc = child_keys
+                    .filter(|ks| !ks.is_empty())
+                    .and_then(|ks| {
+                        let t = ks[f.min(ks.len() - 1)].translation;
+                        t.iter()
+                            .all(|v| v.is_finite())
+                            .then_some([f64::from(t[0]), f64::from(t[1]), f64::from(t[2])])
+                    })
+                    .unwrap_or(bind_tc_f);
+                let rt = quat_rotate_vec_f64(r0, tc);
+                let dx = (t0[0] + rt[0]) - bind_c_mesh[0];
+                let dy = (t0[1] + rt[1]) - bind_c_mesh[1];
+                let dz = (t0[2] + rt[2]) - bind_c_mesh[2];
+                c_min_x = c_min_x.min(dx);
+                c_max_x = c_max_x.max(dx);
+                c_min_y = c_min_y.min(dy);
+                c_max_y = c_max_y.max(dy);
+                c_min_z = c_min_z.min(dz);
+                c_max_z = c_max_z.max(dz);
+                if dx.abs() > max_in_place_xy_uu
+                    || dy.abs() > max_in_place_xy_uu
+                    || dz.abs() > max_in_place_z_uu
+                {
+                    has_large_motion = true;
+                    break;
+                }
+            }
+            if has_large_motion
+                || (c_max_x - c_min_x) > max_in_place_xy_uu
+                || (c_max_y - c_min_y) > max_in_place_xy_uu
+                || (c_max_z - c_min_z) > max_in_place_z_uu
+            {
+                has_large_motion = true;
+                break;
+            }
+        }
+    }
+    if !has_large_motion {
+        return false;
+    }
+
+    if clip.tracks.len() < mesh.bones.len() {
+        clip.tracks.resize(mesh.bones.len(), None);
+    }
+    let inv_bind_r0 = quat_conj_f64(root_rot_unit);
+    for &c in &direct_children {
+        let bone_c = &mesh.bones[c];
+        let bind_rc = normalize_quat_f64(bone_c.bind.rotation).unwrap_or([0.0, 0.0, 0.0, 1.0]);
+        let bind_tc = if bone_c.bind.translation.iter().all(|v| v.is_finite()) {
+            [
+                f64::from(bone_c.bind.translation[0]),
+                f64::from(bone_c.bind.translation[1]),
+                f64::from(bone_c.bind.translation[2]),
+            ]
+        } else {
+            [0.0; 3]
+        };
+        let existing_keys = clip.tracks.get(c).and_then(Option::as_ref);
+        let mut folded = Vec::with_capacity(n_frames);
+        for (f, &(r0, t0)) in root_samples.iter().enumerate() {
+            let (rc, tc) = existing_keys
+                .filter(|ks| !ks.is_empty())
+                .map(|ks| {
+                    let k = &ks[f.min(ks.len() - 1)];
+                    let r = normalize_quat_f64(k.rotation).unwrap_or(bind_rc);
+                    let t = if k.translation.iter().all(|v| v.is_finite()) {
+                        [
+                            f64::from(k.translation[0]),
+                            f64::from(k.translation[1]),
+                            f64::from(k.translation[2]),
+                        ]
+                    } else {
+                        bind_tc
+                    };
+                    (r, t)
+                })
+                .unwrap_or((bind_rc, bind_tc));
+            let rc_mesh = quat_mul_f64(r0, rc);
+            let rt_c = quat_rotate_vec_f64(r0, tc);
+            let tc_mesh = [t0[0] + rt_c[0], t0[1] + rt_c[1], t0[2] + rt_c[2]];
+            let rc_local = quat_mul_f64(inv_bind_r0, rc_mesh);
+            let tc_local = quat_rotate_vec_f64(
+                inv_bind_r0,
+                [
+                    tc_mesh[0] - bind_t0[0],
+                    tc_mesh[1] - bind_t0[1],
+                    tc_mesh[2] - bind_t0[2],
+                ],
+            );
+            let next_q = [
+                rc_local[0] as f32,
+                rc_local[1] as f32,
+                rc_local[2] as f32,
+                rc_local[3] as f32,
+            ];
+            let next_t = [tc_local[0] as f32, tc_local[1] as f32, tc_local[2] as f32];
+            if next_q.iter().all(|v| v.is_finite()) && next_t.iter().all(|v| v.is_finite()) {
+                folded.push(BoneTransform::new(next_q, next_t));
+            } else {
+                folded.push(bone_c.bind);
+            }
+        }
+        clip.tracks[c] = Some(folded);
+    }
+    clip.tracks[0] = Some(vec![root_bone.bind; n_frames]);
+    true
+}
 
 /// Remove the absolute scene origin (and optionally any baked Matinee frame-0 vertical yaw) from
 /// large motion tracks. Cinematic playback keeps horizontal displacement relative to frame zero
@@ -1080,7 +1421,17 @@ fn rebase_root_motion_inner(
         return false;
     };
 
-    let mut stabilized_any = false;
+    let mut stabilized_any = if !cinematic {
+        absorb_animated_root_into_children(
+            mesh,
+            clip,
+            root_rot_unit,
+            MAX_IN_PLACE_XY_SPAN_UU,
+            MAX_IN_PLACE_Z_SPAN_UU,
+        )
+    } else {
+        false
+    };
     let max_bones = mesh.bones.len().min(clip.tracks.len());
     for bone_idx in 0..max_bones {
         let bone = &mesh.bones[bone_idx];
@@ -1388,7 +1739,11 @@ pub fn align_title_card_freeze_heading(
                     heading_dir = Some([sx * inv, sy * inv]);
                 }
             } else {
-                heading_dir = Some(t);
+                // When a rearing boss leans its head slightly behind its hips (`dot(torso, jaw) <= 0`),
+                // `Head - Hips` XY flips 180 deg backwards whereas `LJaw -> RJaw` perpendicular face
+                // normal stays locked onto the creature's true forward facing direction (observed on
+                // cooked `Glacial_Dynamic.upk` `Shot_1` frames 174..181; general heuristic `UNVERIFIED`).
+                heading_dir = Some(j);
             }
         }
         (Some(t), None) => heading_dir = Some(t),
@@ -1606,6 +1961,101 @@ pub fn compute_mesh_vertical_bounds(
     }
 }
 
+/// Refines bind-pose `ground_offset_z_uu` when a creature's bind pose has appendages dangling well
+/// below its grounded standing stance (for example `Char_PrimalBeast.Mesh.Skel_PrimalBeast`,
+/// whose bind-pose lower fingertips `rFinger13` hang to `-34.26 uu` while its `Idle_var1` stance
+/// rests on its feet/knuckles at `-13.6 uu`, lifting Bullymongs and Knuckle Dragger `+21..+30 uu`
+/// into the air if raw bind `min_z` is subtracted; observed on cooked `Glacial_P.upk` /
+/// `Glacial_Dynamic.upk`, refinement threshold **UNVERIFIED**).
+///
+/// Samples representative frames across [`StoryAnimRole::Idle`] via linear-blend skinning and
+/// refines `ground_offset_z_uu` only when the animated `Idle` minimum vertex Z sits strictly
+/// above `bind_ground_offset_z_uu + 6.0 uu` within half the mesh height; otherwise returns
+/// `bind_ground_offset_z_uu` unchanged.
+pub fn refine_ground_offset_from_idle_clip(
+    mesh: &SkeletalMesh,
+    clips: &DetMap<StoryAnimRole, LoadedStoryActorClip>,
+    bind_ground_offset_z_uu: f32,
+    bounds_height_uu: f32,
+) -> f32 {
+    const HANGING_BIND_THRESHOLD_UU: f64 = 6.0;
+    if mesh.vertices.is_empty()
+        || mesh.bones.is_empty()
+        || !bind_ground_offset_z_uu.is_finite()
+        || !(bounds_height_uu.is_finite() && bounds_height_uu > 0.0)
+    {
+        return bind_ground_offset_z_uu;
+    }
+    let Some(idle_clip) = clips.get(&StoryAnimRole::Idle) else {
+        return bind_ground_offset_z_uu;
+    };
+    if idle_clip.bound.frame_count == 0 {
+        return bind_ground_offset_z_uu;
+    }
+
+    let empty_bind = BoundClip::new("Bind", 30.0, 1, vec![None; mesh.bones.len()]);
+    let bind_world = eval_mesh_bone_poses_at_frame(mesh, &empty_bind, 0);
+    let last = idle_clip.bound.frame_count.saturating_sub(1);
+    let sample_frames = [0usize, last / 4, last / 2, (last * 3) / 4, last];
+    let mut idle_min_z = f64::INFINITY;
+
+    for &frame in &sample_frames {
+        let pose_world = eval_mesh_bone_poses_at_frame(mesh, &idle_clip.bound, frame);
+        if pose_world.len() != bind_world.len() {
+            continue;
+        }
+        let skin_xforms: Vec<([f64; 4], [f64; 3])> = bind_world
+            .iter()
+            .zip(pose_world.iter())
+            .map(|(&(br, bt), &(pr, pt))| {
+                let dq = quat_mul_f64(pr, quat_conj_f64(br));
+                let r_bt = quat_rotate_vec_f64(dq, bt);
+                (dq, [pt[0] - r_bt[0], pt[1] - r_bt[1], pt[2] - r_bt[2]])
+            })
+            .collect();
+        for v in &mesh.vertices {
+            if !v.position.iter().all(|c| c.is_finite()) {
+                continue;
+            }
+            let p = [
+                f64::from(v.position[0]),
+                f64::from(v.position[1]),
+                f64::from(v.position[2]),
+            ];
+            let mut z_acc = 0.0f64;
+            let mut w_sum = 0.0f64;
+            for inf in &v.influences {
+                if !(inf.weight.is_finite() && inf.weight > 0.0) {
+                    continue;
+                }
+                if let Some(&(dq, dt)) = skin_xforms.get(inf.bone) {
+                    let rp = quat_rotate_vec_f64(dq, p);
+                    let w = f64::from(inf.weight);
+                    z_acc += (rp[2] + dt[2]) * w;
+                    w_sum += w;
+                }
+            }
+            let z = if w_sum > 0.0 { z_acc / w_sum } else { p[2] };
+            if z.is_finite() && z < idle_min_z {
+                idle_min_z = z;
+            }
+        }
+    }
+
+    let bind_z = f64::from(bind_ground_offset_z_uu);
+    let max_reasonable = bind_z + f64::from(bounds_height_uu) * 0.5;
+    if idle_min_z.is_finite()
+        && idle_min_z > bind_z + HANGING_BIND_THRESHOLD_UU
+        && idle_min_z <= max_reasonable
+    {
+        let refined = idle_min_z as f32;
+        if refined.is_finite() {
+            return refined;
+        }
+    }
+    bind_ground_offset_z_uu
+}
+
 /// Checks whether lowercased `name` contains `token` delimited by non-alphanumeric separators
 /// (avoiding false substring hits such as `"paint"` matching `"pain"` or `"skill"` matching `"kill"`).
 fn has_anim_token(lower_name: &str, token: &str) -> bool {
@@ -1759,9 +2209,12 @@ pub fn score_story_anim_for_role(sequence_name: &str, role: StoryAnimRole) -> Op
             None
         }
         StoryAnimRole::BlindIdle => {
-            // `idle_Blind` has large flailing arm/wrist swings; prefer calm blind-waiting stances
-            // (`idle_Blind_var3`, then `var2`/`var4`) over the flailing base clip (`UNVERIFIED`
-            // host ranking heuristic).
+            // Claptrap must NEVER dance after his eye is ripped out; explicitly reject dance /
+            // celebratory clips and prefer calm blind-waiting stances (`idle_Blind_var3`, then
+            // `var2`/`var4`) over the flailing base clip (`UNVERIFIED` host ranking heuristic).
+            if n.contains("dance") || n.contains("donut") || n.contains("flip_bird") {
+                return None;
+            }
             if n == "idle_blind_var3" {
                 return Some(100);
             }
@@ -2126,6 +2579,8 @@ pub fn score_story_anim_for_role(sequence_name: &str, role: StoryAnimRole) -> Op
                 || n.contains("open")
                 || n.contains("perch_")
                 || n.contains("dance")
+                || n.contains("donut")
+                || n.contains("flip_bird")
                 || n.contains("typing")
                 || n.contains("startled")
                 || n.contains("wipebrow")
@@ -4725,6 +5180,12 @@ fn load_story_actor_from_packages_cached(
     )
     .or_else(|| material_diffuses.iter().find_map(Clone::clone));
     let clips = load_clips_for_mesh(pkgs, &mesh.mesh, hints.anim_sets, anim_cache);
+    let ground_offset_z_uu = refine_ground_offset_from_idle_clip(
+        &mesh.mesh,
+        &clips,
+        ground_offset_z_uu,
+        bounds_height_uu,
+    );
 
     Some(LoadedStoryActorAsset {
         archetype,
@@ -7306,5 +7767,535 @@ mod tests {
         );
 
         assert_eq!(loaded.len(), sanctuary_cast.len());
+    }
+
+    #[test]
+    fn align_root_track_conjugates_tilted_identity_root_via_counter_rotating_child_and_is_idempotent() {
+        use crate::skeletal::{Bone, BoneTransform, Influence, SkinSection, SkinVertex};
+
+        let id_neg = [0.0, 0.0, 0.0, -1.0];
+        let id = [0.0, 0.0, 0.0, 1.0];
+        let mesh = SkeletalMesh::new(
+            vec![
+                Bone::new("Root", None, BoneTransform::new(id_neg, [0.0; 3])),
+                Bone::new("Hips", Some(0), BoneTransform::new(id, [0.0, 0.0, 90.0])),
+            ],
+            vec![SkinVertex::new(
+                [0.0, 0.0, 90.0],
+                [0.0, 0.0],
+                0,
+                vec![Influence::new(1, 1.0)],
+            )],
+            vec![0, 0, 0],
+            vec![SkinSection::new(0, 0, 1)],
+            vec!["SynthMat".to_string()],
+        );
+
+        // True root tilts 135 deg around X while Hips counter-rotates -135 deg around X so
+        // mesh-space Hips stays upright (+Z). Store track 0 in the conjugate convention (`-135`
+        // deg X), mirroring cooked `Glacial_Dynamic.upk` `Shot_1`.
+        let half = 0.5 * 135.0_f64.to_radians();
+        let s = ow_core::num::sin_f64(half) as f32;
+        let c = ow_core::num::cos_f64(half) as f32;
+        let r0_true = [s, 0.0, 0.0, c];
+        let r0_stored_conj = [-s, 0.0, 0.0, c];
+        let rc_counter = [-s, 0.0, 0.0, c];
+
+        let mut clip = BoundClip::new(
+            "SynthTiltedRoot",
+            30.0,
+            3,
+            vec![
+                Some(vec![BoneTransform::new(r0_stored_conj, [0.0; 3]); 3]),
+                Some(vec![BoneTransform::new(rc_counter, [0.0, 0.0, 90.0]); 3]),
+            ],
+        );
+
+        // Before alignment, composed Hips is flipped upside-down (`upZ < 0`).
+        let before = eval_mesh_bone_poses_at_frame(&mesh, &clip, 1);
+        let up_before = quat_rotate_vec_f64(before[1].0, [0.0, 0.0, 1.0]);
+        assert!(up_before[2] < 0.0, "pre-fix Hips upZ must be inverted, got {up_before:?}");
+
+        assert!(
+            align_root_track_to_bind_convention(&mesh, &mut clip),
+            "tilted conjugated identity-root clip must be conjugated via child uprightness"
+        );
+        let after = eval_mesh_bone_poses_at_frame(&mesh, &clip, 1);
+        let up_after = quat_rotate_vec_f64(after[1].0, [0.0, 0.0, 1.0]);
+        assert!(up_after[2] > 0.99, "post-fix Hips upZ must be upright, got {up_after:?}");
+        assert_eq!(clip.tracks[0].as_ref().unwrap()[0].rotation, r0_true);
+
+        // Strictly idempotent on re-run.
+        assert!(
+            !align_root_track_to_bind_convention(&mesh, &mut clip),
+            "already-upright identity-root clip must not be conjugated a second time"
+        );
+    }
+
+    #[test]
+    fn rebase_root_motion_absorbs_inverted_root_into_child_keeping_boss_upright_and_grounded() {
+        use crate::skeletal::{Bone, BoneTransform, Influence, SkinSection, SkinVertex};
+
+        let id = [0.0, 0.0, 0.0, 1.0];
+        let mesh = SkeletalMesh::new(
+            vec![
+                Bone::new("Root", None, BoneTransform::new(id, [0.0; 3])),
+                Bone::new("Hips", Some(0), BoneTransform::new(id, [0.0, 0.0, 90.0])),
+                Bone::new("Head", Some(1), BoneTransform::new(id, [10.0, 0.0, 110.0])),
+                Bone::new("LFoot", Some(1), BoneTransform::new(id, [0.0, 0.0, -90.0])),
+            ],
+            vec![SkinVertex::new(
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0],
+                0,
+                vec![Influence::new(3, 1.0)],
+            )],
+            vec![0, 0, 0],
+            vec![SkinSection::new(0, 0, 1)],
+            vec!["SynthMat".to_string()],
+        );
+
+        // Root is flipped 180 deg around X at z = +1980 while Hips counter-rotates 180 deg
+        // around X at local z = +380 so composed Hips sits upright at world z = +1600.
+        let flip_x = [1.0, 0.0, 0.0, 0.0];
+        let mut clip = BoundClip::new(
+            "SynthShot1",
+            30.0,
+            2,
+            vec![
+                Some(vec![
+                    BoneTransform::new(flip_x, [400.0, -200.0, 1980.0]),
+                    BoneTransform::new(flip_x, [350.0, -180.0, 1980.0]),
+                ]),
+                Some(vec![
+                    BoneTransform::new(flip_x, [0.0, 0.0, 380.0]),
+                    BoneTransform::new(flip_x, [0.0, 0.0, 380.0]),
+                ]),
+                None,
+                None,
+            ],
+        );
+
+        assert!(rebase_root_motion_inner(&mesh, &mut clip, false, false));
+        let poses = eval_mesh_bone_poses_at_frame(&mesh, &clip, 1);
+        let root_up = quat_rotate_vec_f64(poses[0].0, [0.0, 0.0, 1.0]);
+        let hips_up = quat_rotate_vec_f64(poses[1].0, [0.0, 0.0, 1.0]);
+        assert!(root_up[2] > 0.99, "absorbed Root must be upright, got {root_up:?}");
+        assert!(hips_up[2] > 0.99, "rebased Hips must remain upright, got {hips_up:?}");
+        assert!(
+            poses[2].1[2] > poses[1].1[2] && poses[1].1[2] > poses[3].1[2],
+            "Head > Hips > Foot Z ordering required, got head={:?} hips={:?} foot={:?}",
+            poses[2].1[2],
+            poses[1].1[2],
+            poses[3].1[2]
+        );
+        assert!(
+            poses[3].1[2].abs() < 1e-3 && poses[1].1[0].abs() < 1e-3 && poses[1].1[1].abs() < 1e-3,
+            "boss must stay grounded at foot z ~ 0 and centered in XY, got hips={:?} foot={:?}",
+            poses[1].1,
+            poses[3].1
+        );
+    }
+
+    #[test]
+    fn align_title_card_freeze_heading_prefers_jaw_over_backward_leaning_torso() {
+        use crate::skeletal::{Bone, BoneTransform};
+
+        let id = [0.0, 0.0, 0.0, 1.0];
+        let half = 0.5 * 20.0_f64.to_radians();
+        let yaw_20 = [0.0, 0.0, ow_core::num::sin_f64(half) as f32, ow_core::num::cos_f64(half) as f32];
+        // Rearing boss: Head leans behind Hips (`x = -25`) while RJaw/LJaw face forward (+20 deg).
+        let mesh = SkeletalMesh::new(
+            vec![
+                Bone::new("Root", None, BoneTransform::new(id, [0.0; 3])),
+                Bone::new("Hips", Some(0), BoneTransform::new(id, [0.0, 0.0, 90.0])),
+                Bone::new("Head", Some(1), BoneTransform::new(id, [-25.0, 0.0, 110.0])),
+                Bone::new("RJaw", Some(2), BoneTransform::new(id, [10.0, 12.0, -5.0])),
+                Bone::new("LJaw", Some(2), BoneTransform::new(id, [10.0, -12.0, -5.0])),
+            ],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let mut clip = BoundClip::new(
+            "SynthRearingTitleCard",
+            30.0,
+            2,
+            vec![
+                Some(vec![BoneTransform::new(id, [0.0; 3]); 2]),
+                Some(vec![BoneTransform::new(yaw_20, [0.0, 0.0, 90.0]); 2]),
+                None,
+                None,
+                None,
+            ],
+        );
+
+        assert!(align_title_card_freeze_heading(&mesh, &mut clip, 0.0));
+        let poses = eval_mesh_bone_poses_at_frame(&mesh, &clip, 0);
+        let lr_x = poses[3].1[0] - poses[4].1[0];
+        let lr_y = poses[3].1[1] - poses[4].1[1];
+        let face_yaw_deg = ow_core::num::atan2_f64(-lr_x, lr_y).to_degrees();
+        assert!(
+            face_yaw_deg.abs() < 1.0,
+            "rearing boss jaw normal must face +X (~0 deg), not flip 180 deg; got {face_yaw_deg:?}"
+        );
+    }
+
+    #[test]
+    fn refine_ground_offset_lifts_hanging_bind_appendages_without_shifting_grounded_meshes() {
+        use crate::skeletal::{Bone, BoneTransform, Influence, SkinSection, SkinVertex};
+
+        let id = [0.0, 0.0, 0.0, 1.0];
+        // Synthetic beast whose bind-pose finger hangs at z = -34 while feet sit at z = 0;
+        // Idle lifts the finger to z = -12 so lowest animated contact is -12 (not -34).
+        let mesh = SkeletalMesh::new(
+            vec![
+                Bone::new("Root", None, BoneTransform::new(id, [0.0; 3])),
+                Bone::new("Finger", Some(0), BoneTransform::new(id, [0.0, 0.0, -34.0])),
+                Bone::new("Foot", Some(0), BoneTransform::new(id, [0.0, 0.0, 0.0])),
+            ],
+            vec![
+                SkinVertex::new([0.0, 0.0, -34.0], [0.0, 0.0], 0, vec![Influence::new(1, 1.0)]),
+                SkinVertex::new([0.0, 0.0, 0.0], [0.0, 0.0], 1, vec![Influence::new(2, 1.0)]),
+                SkinVertex::new([0.0, 0.0, 200.0], [0.0, 0.0], 2, vec![Influence::new(0, 1.0)]),
+            ],
+            vec![0, 1, 2],
+            vec![SkinSection::new(0, 0, 1)],
+            vec!["SynthMat".to_string()],
+        );
+        let (bind_min, height) = compute_mesh_vertical_bounds(&mesh, 0.0, 0.0);
+        assert!((bind_min - (-34.0)).abs() < 1e-4);
+
+        let idle_bound = BoundClip::new(
+            "Idle_var1",
+            30.0,
+            3,
+            vec![
+                None,
+                Some(vec![BoneTransform::new(id, [0.0, 0.0, -12.0]); 3]),
+                None,
+            ],
+        );
+        let mut clips = DetMap::new();
+        clips.insert(
+            StoryAnimRole::Idle,
+            LoadedStoryActorClip {
+                role: StoryAnimRole::Idle,
+                name: "Idle_var1".to_string(),
+                sequence: AnimSequence {
+                    name: "Idle_var1".to_string(),
+                    group: String::new(),
+                    frame_rate: 30.0,
+                    frame_count: 3,
+                    track_time: 3.0,
+                    keys: Vec::new(),
+                },
+                bound: idle_bound,
+                duration_sec: 0.1,
+            },
+        );
+        let refined = refine_ground_offset_from_idle_clip(&mesh, &clips, bind_min, height);
+        assert!(
+            (refined - (-12.0)).abs() < 1e-3,
+            "hanging bind appendage (-34) must refine to grounded Idle min (-12), got {refined:?}"
+        );
+
+        // Already-grounded Idle (within 6 uu of bind min) stays unchanged.
+        let flat_bound = BoundClip::new(
+            "Idle_Flat",
+            30.0,
+            2,
+            vec![
+                None,
+                Some(vec![BoneTransform::new(id, [0.0, 0.0, -31.0]); 2]),
+                None,
+            ],
+        );
+        clips.insert(
+            StoryAnimRole::Idle,
+            LoadedStoryActorClip {
+                role: StoryAnimRole::Idle,
+                name: "Idle_Flat".to_string(),
+                sequence: AnimSequence {
+                    name: "Idle_Flat".to_string(),
+                    group: String::new(),
+                    frame_rate: 30.0,
+                    frame_count: 2,
+                    track_time: 2.0,
+                    keys: Vec::new(),
+                },
+                bound: flat_bound,
+                duration_sec: 0.1,
+            },
+        );
+        let unchanged = refine_ground_offset_from_idle_clip(&mesh, &clips, bind_min, height);
+        assert!((unchanged - bind_min).abs() < 1e-5);
+    }
+
+    #[test]
+    fn blind_idle_and_idle_strictly_reject_dance_and_celebratory_clips() {
+        for forbidden in [
+            "Dance_1",
+            "idle_dance_var1",
+            "idle_dance_var2",
+            "idle_dance_var3",
+            "antic_dance_var2",
+            "idle_Blind_Dance",
+            "Doing_Donut",
+            "Flip_Bird",
+        ] {
+            assert_eq!(
+                score_story_anim_for_role(forbidden, StoryAnimRole::BlindIdle),
+                None,
+                "{forbidden} must never score for BlindIdle"
+            );
+            assert_eq!(
+                score_story_anim_for_role(forbidden, StoryAnimRole::Idle),
+                None,
+                "{forbidden} must never score for Idle"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires local BL2 install; verifies KD Shot_1 upright boss-intro pose, combat grounding, and Claptrap BlindIdle/IntroDig"]
+    fn real_install_kd_shot1_boss_intro_and_claptrap_poses_are_upright_and_grounded() {
+        let root = std::env::var_os("OW_BL2_ROOT")
+            .or_else(|| std::env::var_os("OPENWILLOW_BL2"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2")
+            });
+        let cooked = install::cooked_folder(&root)
+            .ok()
+            .flatten()
+            .expect("BL2 CookedPCConsole required");
+
+        let cast = load_story_cast_for_map(
+            &cooked,
+            "Glacial_P",
+            &[
+                StoryActorArchetype::BossKnuckleDragger,
+                StoryActorArchetype::Claptrap,
+            ],
+        );
+
+        // 1. Knuckle Dragger: verify Shot_1 TitleCard uprightness across 5.70..6.10 s AND hold frame 6.10 s,
+        //    plus combat Idle / Move / Attack bone Z & refined grounding.
+        let kd = cast
+            .get(&StoryActorArchetype::BossKnuckleDragger)
+            .expect("BossKnuckleDragger must load from Glacial_P");
+        let mesh = &kd.mesh.mesh;
+        let bind_clip = BoundClip::new("Bind", 30.0, 1, vec![None; mesh.bones.len()]);
+        let bind_w = eval_mesh_bone_poses_at_frame(mesh, &bind_clip, 0);
+        let find_b = |name: &str| -> usize {
+            mesh.bones
+                .iter()
+                .position(|b| b.name.eq_ignore_ascii_case(name))
+                .unwrap_or_else(|| panic!("missing KD bone {name}"))
+        };
+        let b_hips = find_b("Hips");
+        let b_spine2 = find_b("Spine2");
+        let b_head = find_b("Head");
+        let b_lfoot = find_b("LFoot");
+        let b_rfoot = find_b("RFoot");
+        let b_ltoe = find_b("LToe");
+        let b_rtoe = find_b("RToe");
+        let b_ljaw = find_b("LJaw");
+        let b_rjaw = find_b("RJaw");
+        let hips_local_up = quat_rotate_vec_f64(quat_conj_f64(bind_w[b_hips].0), [0.0, 0.0, 1.0]);
+        let spine2_local_up = quat_rotate_vec_f64(quat_conj_f64(bind_w[b_spine2].0), [0.0, 0.0, 1.0]);
+
+        let title = kd
+            .clips
+            .get(&StoryAnimRole::TitleCard)
+            .expect("KD must bind Shot_1 TitleCard");
+        assert!(
+            title.name.eq_ignore_ascii_case("Shot_1"),
+            "KD TitleCard must bind Shot_1, got {:?}",
+            title.name
+        );
+        assert!(
+            kd.ground_offset_z_uu > -20.0 && kd.ground_offset_z_uu < 0.0,
+            "KD ground_offset_z_uu must refine past hanging -34.26 bind fingertips, got {:?}",
+            kd.ground_offset_z_uu
+        );
+
+        let r1 = |v: f64| -> i32 { ow_core::num::round_half_even(v * 10.0) as i32 };
+        let r2 = |v: f64| -> i32 { ow_core::num::round_half_even(v * 100.0) as i32 };
+
+        // Full 5.70..6.10 s boss-intro window (frames 171..=183 at 30 fps):
+        // KD must NEVER be upside-down: Head.z > Spine2.z > Hips.z and positive torso upZ on every frame!
+        for frame in 171usize..=183usize {
+            let w = eval_mesh_bone_poses_at_frame(mesh, &title.bound, frame);
+            let head_z = w[b_head].1[2];
+            let spine_z = w[b_spine2].1[2];
+            let hips_z = w[b_hips].1[2];
+            let foot_z = w[b_lfoot].1[2].min(w[b_rfoot].1[2]);
+            let toe_z = w[b_ltoe].1[2].min(w[b_rtoe].1[2]);
+            let hips_up_z = quat_rotate_vec_f64(w[b_hips].0, hips_local_up)[2];
+            let spine_up_z = quat_rotate_vec_f64(w[b_spine2].0, spine2_local_up)[2];
+            let lr_x = w[b_rjaw].1[0] - w[b_ljaw].1[0];
+            let lr_y = w[b_rjaw].1[1] - w[b_ljaw].1[1];
+            let jaw_yaw_deg = ow_core::num::atan2_f64(-lr_x, lr_y).to_degrees();
+            eprintln!(
+                "[KD Shot_1] f={frame} headZ*10={} spineZ*10={} hipsZ*10={} footZ*10={} toeZ*10={} hipsUpZ*100={} spineUpZ*100={} jawYawDeg*10={}",
+                r1(head_z),
+                r1(spine_z),
+                r1(hips_z),
+                r1(foot_z),
+                r1(toe_z),
+                r2(hips_up_z),
+                r2(spine_up_z),
+                r1(jaw_yaw_deg),
+            );
+            assert!(
+                head_z > spine_z && spine_z > hips_z && hips_z > 50.0,
+                "KD Shot_1 f={frame} must stay upright (head > spine > hips > 50), got head={head_z:?} spine={spine_z:?} hips={hips_z:?}"
+            );
+            assert!(
+                spine_up_z > 0.4 && hips_up_z > 0.0,
+                "KD Shot_1 f={frame} must have non-inverted torso/hips up-vector, got spine_up_z={spine_up_z:?} hips_up_z={hips_up_z:?}"
+            );
+        }
+
+        // Boss title-card hold frame (t = 6.10 s, frame 183): standing upright on both feet,
+        // roaring directly toward +X (~0 deg jaw yaw), Head > Spine2 > Hips > Feet ~ 0..20 uu!
+        let hold_f = (f64::from(TITLE_CARD_FREEZE_POSE_REF_SEC) * f64::from(title.bound.frame_rate))
+            .round() as usize;
+        let hold_w = eval_mesh_bone_poses_at_frame(mesh, &title.bound, hold_f);
+        let hold_head_z = hold_w[b_head].1[2];
+        let hold_hips_z = hold_w[b_hips].1[2];
+        let hold_foot_z = hold_w[b_lfoot].1[2].min(hold_w[b_rfoot].1[2]);
+        let hold_toe_z = hold_w[b_ltoe].1[2].min(hold_w[b_rtoe].1[2]);
+        let hold_hips_up_z = quat_rotate_vec_f64(hold_w[b_hips].0, hips_local_up)[2];
+        let hold_spine_up_z = quat_rotate_vec_f64(hold_w[b_spine2].0, spine2_local_up)[2];
+        let hold_lr_x = hold_w[b_rjaw].1[0] - hold_w[b_ljaw].1[0];
+        let hold_lr_y = hold_w[b_rjaw].1[1] - hold_w[b_ljaw].1[1];
+        let hold_jaw_yaw_deg = ow_core::num::atan2_f64(-hold_lr_x, hold_lr_y).to_degrees();
+        assert!(
+            hold_head_z > hold_hips_z && hold_hips_z > hold_foot_z && hold_foot_z > hold_toe_z,
+            "KD hold frame f={hold_f} must order Head > Hips > Foot > Toe: head={hold_head_z:?} hips={hold_hips_z:?} foot={hold_foot_z:?} toe={hold_toe_z:?}"
+        );
+        assert!(
+            hold_toe_z > -15.0 && hold_toe_z < 20.0,
+            "KD hold frame toes must plant near ground plane, got toe_z={hold_toe_z:?}"
+        );
+        assert!(
+            hold_hips_up_z > 0.90 && hold_spine_up_z > 0.90,
+            "KD hold frame must stand tall upright, got hips_up_z={hold_hips_up_z:?} spine_up_z={hold_spine_up_z:?}"
+        );
+        assert!(
+            hold_jaw_yaw_deg.abs() < 3.0,
+            "KD hold frame must face +X (~0 deg), got jaw_yaw_deg={hold_jaw_yaw_deg:?}"
+        );
+
+        // Combat Idle: Head > Hips > Feet and positive spine up-vector across all sampled frames.
+        let idle = kd
+            .clips
+            .get(&StoryAnimRole::Idle)
+            .expect("KD must bind Idle clip");
+        for step in 0..=4 {
+            let f = (idle.bound.frame_count.saturating_sub(1) * step) / 4;
+            let w = eval_mesh_bone_poses_at_frame(mesh, &idle.bound, f);
+            let hz = w[b_head].1[2];
+            let pz = w[b_hips].1[2];
+            let fz = w[b_lfoot].1[2].min(w[b_rfoot].1[2]);
+            let sp_up_z = quat_rotate_vec_f64(w[b_spine2].0, spine2_local_up)[2];
+            eprintln!(
+                "[KD Idle] f={f} headZ*10={} hipsZ*10={} footZ*10={} spineUpZ*100={} groundOffset*10={}",
+                r1(hz),
+                r1(pz),
+                r1(fz),
+                r2(sp_up_z),
+                r1(f64::from(kd.ground_offset_z_uu)),
+            );
+            assert!(
+                hz > pz && pz > fz && fz > -5.0 && fz < 30.0,
+                "KD Idle f={f} must keep Head > Hips > Feet grounded: head={hz:?} hips={pz:?} foot={fz:?}"
+            );
+            assert!(
+                sp_up_z > 0.25,
+                "KD Idle f={f} must have positive torso upZ, got {sp_up_z:?}"
+            );
+        }
+
+        // 2. Claptrap: calm BlindIdle (NEVER dance!), grounded IntroDig with bounded XY sway.
+        let ct = cast
+            .get(&StoryActorArchetype::Claptrap)
+            .expect("Claptrap must load from Glacial_P");
+        let ct_mesh = &ct.mesh.mesh;
+        let b_body = ct_mesh
+            .bones
+            .iter()
+            .position(|b| b.name.eq_ignore_ascii_case("Bone_Body"))
+            .expect("Claptrap Bone_Body");
+        let b_whl = ct_mesh
+            .bones
+            .iter()
+            .position(|b| b.name.eq_ignore_ascii_case("Bone_Wheel_Roll"))
+            .expect("Claptrap Bone_Wheel_Roll");
+        let b_ant = ct_mesh
+            .bones
+            .iter()
+            .position(|b| b.name.eq_ignore_ascii_case("Bone_AntennaC"))
+            .expect("Claptrap Bone_AntennaC");
+
+        let blind = ct
+            .clips
+            .get(&StoryAnimRole::BlindIdle)
+            .expect("Claptrap must bind BlindIdle");
+        assert!(
+            !blind.name.to_ascii_lowercase().contains("dance"),
+            "Claptrap BlindIdle must never pick a dance clip, got {:?}",
+            blind.name
+        );
+        assert!(
+            blind.name.eq_ignore_ascii_case("idle_Blind_var3"),
+            "Claptrap BlindIdle must select calm idle_Blind_var3, got {:?}",
+            blind.name
+        );
+        for step in 0..=4 {
+            let f = (blind.bound.frame_count.saturating_sub(1) * step) / 4;
+            let w = eval_mesh_bone_poses_at_frame(ct_mesh, &blind.bound, f);
+            assert!(
+                w[b_ant].1[2] > w[b_body].1[2] && w[b_body].1[2] > w[b_whl].1[2] && w[b_whl].1[2] > 10.0,
+                "Claptrap BlindIdle f={f} must stay upright on wheel: ant={:?} body={:?} wheel={:?}",
+                w[b_ant].1[2],
+                w[b_body].1[2],
+                w[b_whl].1[2]
+            );
+        }
+
+        let intro = ct
+            .clips
+            .get(&StoryAnimRole::IntroDig)
+            .expect("Claptrap must bind IntroDig");
+        let mut max_xy_drift = 0.0f64;
+        for step in 0..=10 {
+            let f = (intro.bound.frame_count.saturating_sub(1) * step) / 10;
+            let w = eval_mesh_bone_poses_at_frame(ct_mesh, &intro.bound, f);
+            let d = ow_core::num::sqrt_f64(w[b_body].1[0] * w[b_body].1[0] + w[b_body].1[1] * w[b_body].1[1]);
+            max_xy_drift = max_xy_drift.max(d);
+            assert!(
+                w[b_ant].1[2] > w[b_body].1[2] && w[b_body].1[2] > w[b_whl].1[2] && w[b_whl].1[2] > 10.0,
+                "Claptrap IntroDig f={f} must stay upright on wheel: ant={:?} body={:?} wheel={:?}",
+                w[b_ant].1[2],
+                w[b_body].1[2],
+                w[b_whl].1[2]
+            );
+        }
+        eprintln!(
+            "[Claptrap] BlindIdle={:?} IntroDig={:?} maxIntroDigXY*10={} groundOffset*10={}",
+            blind.name,
+            intro.name,
+            r1(max_xy_drift),
+            r1(f64::from(ct.ground_offset_z_uu)),
+        );
+        assert!(
+            max_xy_drift < 45.0,
+            "Claptrap IntroDig must stay anchored without drifting out of frame, got max_xy={max_xy_drift:?}"
+        );
     }
 }
