@@ -4829,6 +4829,16 @@ impl Drawer for PlayDrawer {
                 }
             }
         }
+        if let Some(ui) = self.ui.as_mut() {
+            let special_sounds = ui.drain_special_ui_sounds();
+            if let Some(audio) = self.audio.as_mut() {
+                for sound_name in special_sounds {
+                    if let Some(wwise_event) = wwise_event_for_special_ui_sound(&sound_name) {
+                        let _ = audio.engine_mut().play_event(wwise_event, 0.85);
+                    }
+                }
+            }
+        }
         let hud_ui_encode_ms = perf_ui_start.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
         if bl2_vendor_ready
             && self.vendor_ui.is_some()
@@ -6738,6 +6748,20 @@ mod tests {
         assert_eq!(echo_hl.as_ref().map(|e| e.caller_name.as_str()), Some("Angel"));
         assert_eq!(sub_hl, Some(("Angel".to_string(), "Headless line".to_string())));
         assert!(dur_hl.is_none());
+    }
+}
+
+/// Maps ActionScript `ExternalInterface.call("PlaySpecialUISound", "<name>")` cues (e.g.,
+/// `"BootupLong"` / `"BootupGeneric"` from `UI_HUD/HUD.swf` `p1.init`) onto real cooked Wwise
+/// events in `Startup.upk` (UNVERIFIED live gain/routing).
+fn wwise_event_for_special_ui_sound(name: &str) -> Option<&'static str> {
+    if name.eq_ignore_ascii_case("BootupLong")
+        || name.eq_ignore_ascii_case("BootupShort")
+        || name.eq_ignore_ascii_case("BootupGeneric")
+    {
+        Some("Ak_Play_UI_HUD_Initialize_Sequence")
+    } else {
+        None
     }
 }
 
