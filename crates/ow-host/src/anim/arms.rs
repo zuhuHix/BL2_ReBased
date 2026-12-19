@@ -99,6 +99,42 @@ pub const UNARMED_PLAYER_VIEW_OFFSET_UU: [f32; 3] = [0.0, 0.0, 0.0];
 /// Cooked `BlendOutTime` in seconds for `Glacial_Dynamic.upk`'s `SpecialMove_ClaptrapIntroHands_First`
 /// (`Anim_Glacial.Anim_UnarmedHands.ClaptrapIntro`, `902` frames / `30.0667 s`; `RE-Matinee-2`).
 pub const UNARMED_INTRO_BLEND_OUT_SECS: f64 = 1.0;
+/// Stock `Anim_Siren.Siren_1st.Phase_Lock_Lift` duration (`26` frames at `30 fps` = `0.8667 s`;
+/// `docs/verification/NATIVE_PHASELOCK_PRESENTATION.md` section 3, **UNVERIFIED** live).
+pub const PHASELOCK_CAST_CLIP_DURATION_SECS: f64 = 26.0 / 30.0;
+/// Stock `Anim_Siren.Siren_1st.Phase_Lock_Fail` duration (`16` frames at `30 fps` = `0.5333 s`;
+/// `docs/verification/NATIVE_PHASELOCK_PRESENTATION.md` section 3, **UNVERIFIED** live).
+pub const PHASELOCK_MISS_CLIP_DURATION_SECS: f64 = 16.0 / 30.0;
+/// Stock `Default__GearboxAnimDefinition.BlendInTime` for `Anim_Phaselock` (`0.1 s`;
+/// `docs/verification/PHASELOCK_STOCK_DATA.md`, **UNVERIFIED** live).
+pub const PHASELOCK_BLEND_IN_SECS: f64 = 0.1;
+/// Stock `Default__GearboxAnimDefinition.BlendOutTime` for `Anim_Phaselock` (`0.1 s`, `EC_OnBlendOut`;
+/// `docs/verification/PHASELOCK_STOCK_DATA.md`, **UNVERIFIED** live).
+pub const PHASELOCK_BLEND_OUT_SECS: f64 = 0.1;
+/// Stock `Phase_Lock_Lift` `AnimNotify_UseBehavior` (`PlayPhaselockHandFXFirstPerson`) notify time in seconds
+/// (`0.25 s`; `docs/verification/NATIVE_PHASELOCK_PRESENTATION.md` section 3, **UNVERIFIED** live).
+pub const PHASELOCK_CAST_HAND_FX_NOTIFY_SECS: f64 = 0.25;
+/// Stock `Phase_Lock_Fail` `AnimNotify_UseBehavior` (`PlayPhaselockHandFXFirstPerson`) notify time in seconds
+/// (`0.05 s`; `docs/verification/NATIVE_PHASELOCK_PRESENTATION.md` section 3, **UNVERIFIED** live).
+pub const PHASELOCK_MISS_HAND_FX_NOTIFY_SECS: f64 = 0.05;
+/// Stock first-person arms attachment socket name for `Part_SirenASHandOrb` / `Part_SirenASHandFizzle`
+/// (`LiftActionSkill.FirstPersonAttachmentName`, `docs/verification/NATIVE_PHASELOCK_PRESENTATION.md` section 3).
+pub const PHASELOCK_HAND_FX_SOCKET: &str = "LilithMeleeFX";
+/// Stock bone carrying `LilithMeleeFX` on `Char_Siren.Hands_Siren`
+/// (`docs/verification/NATIVE_PHASELOCK_PRESENTATION.md` section 3).
+pub const PHASELOCK_HAND_FX_BONE: &str = "L_Weapon_Bone";
+/// Stock `LiftActionSkill.FirstPersonTranslation` `(3.5, -4.0, -0.5)` uu at `LilithMeleeFX`
+/// (`docs/verification/NATIVE_PHASELOCK_PRESENTATION.md` section 3, **UNVERIFIED** live).
+pub const PHASELOCK_HAND_FX_TRANSLATION_UU: [f32; 3] = [3.5, -4.0, -0.5];
+/// Stock `LiftActionSkill.FirstPersonScale` (`0.35`) for the first-person Siren hand orb
+/// (`docs/verification/NATIVE_PHASELOCK_PRESENTATION.md` section 3, **UNVERIFIED** live).
+pub const PHASELOCK_HAND_FX_SCALE: f32 = 0.35;
+/// Stock `Phaselock_TatooGlow` coordinated effect duration (`1.0 s`, rising to ~`0.8` near midpoint and back
+/// to `0.0`; `docs/verification/PHASELOCK_STOCK_DATA.md`, **UNVERIFIED** live).
+pub const PHASELOCK_TATTOO_GLOW_DURATION_SECS: f64 = 1.0;
+/// Short cross-fade duration when Phaselock interrupts an active weapon action (e.g. manual reload;
+/// **UNVERIFIED** host smoothing to prevent frame-0 popping).
+const PHASELOCK_INTERRUPT_CROSSFADE_SECS: f64 = 0.06;
 
 /// Returns Borderlands 2's horizontal first-person `ForegroundFOV` in degrees for `(family, unarmed)`:
 /// - Unarmed: `60.0°` (`GlobalsDefinition.UnarmedFirstPersonFOV`, `NATIVE_WEAPON_VISUALS.md` section 4)
@@ -364,10 +400,11 @@ impl ActionBinding {
 /// - `Reload`: first `Kind::Slot` node, candidate clips `["Reload", "Reload_Jakobs"]`, blends 0.2 / 0.2 s,
 ///   `OnBlendOut` (same stand-in clip and blends as `anim::tree::report`).
 /// - `PhaselockCast`: `SlotTarget::Named("WeaponAction")`, candidate clip `["Phase_Lock_Lift"]`, blends 0.1 / 0.1 s,
-///   `OnAnimEnd` (clip name from `NATIVE_PHASELOCK_PRESENTATION.md` section 3; node choice UNVERIFIED).
+///   `OnBlendOut` (clip name & `Default__GearboxAnimDefinition` blends/ending from `NATIVE_PHASELOCK_PRESENTATION.md`
+///   section 3 & `PHASELOCK_STOCK_DATA.md`; node choice UNVERIFIED).
 /// - `PhaselockMiss`: `SlotTarget::Named("WeaponAction")`, candidate clip `["Phase_Lock_Fail"]`, blends 0.1 / 0.1 s,
-///   `OnAnimEnd` (clip name from `NATIVE_PHASELOCK_PRESENTATION.md` section 3 & `PHASELOCK_STOCK_DATA.md` line 265;
-///   node choice UNVERIFIED).
+///   `OnBlendOut` (clip name & `Default__GearboxAnimDefinition` blends/ending from `NATIVE_PHASELOCK_PRESENTATION.md`
+///   section 3 & `PHASELOCK_STOCK_DATA.md`; node choice UNVERIFIED).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ArmsActionMap {
     pub fire: ActionBinding,
@@ -409,17 +446,15 @@ impl Default for ArmsActionMap {
             phaselock_cast: ActionBinding::once(
                 SlotTarget::Named("WeaponAction".into()),
                 ["Phase_Lock_Lift"],
-                0.1,
-                0.1,
-            )
-            .with_ending(Ending::OnAnimEnd),
+                PHASELOCK_BLEND_IN_SECS as f32,
+                PHASELOCK_BLEND_OUT_SECS as f32,
+            ),
             phaselock_miss: ActionBinding::once(
                 SlotTarget::Named("WeaponAction".into()),
                 ["Phase_Lock_Fail"],
-                0.1,
-                0.1,
-            )
-            .with_ending(Ending::OnAnimEnd),
+                PHASELOCK_BLEND_IN_SECS as f32,
+                PHASELOCK_BLEND_OUT_SECS as f32,
+            ),
         }
     }
 }
@@ -679,6 +714,101 @@ fn oneshot_envelope(elapsed: f64, duration: f64, blend_in: f64, blend_out: f64) 
     in_w.min(out_w)
 }
 
+/// Smooth C1 Hermite blend envelope for Maya's first-person Siren Phaselock cast & miss clips.
+///
+/// Honors `NATIVE_PHASELOCK_PRESENTATION.md` section 2.3's short-clip rule (dropping blends when
+/// `duration < blend_in + blend_out`), and applies cubic smoothstep (`u^2 * (3 - 2u)`) to both
+/// `BlendInTime` (`0.1 s`) and `BlendOutTime` (`0.1 s`) so the left-hand Siren snap enters crisply and
+/// returns to idle without popping (**UNVERIFIED** blend curve shape).
+pub fn phaselock_cast_envelope(elapsed: f64, duration: f64, blend_in: f64, blend_out: f64) -> f64 {
+    if !elapsed.is_finite() || !duration.is_finite() || duration <= 0.0 || elapsed < 0.0 || elapsed >= duration {
+        return 0.0;
+    }
+    let bi = if blend_in.is_finite() { blend_in.max(0.0) } else { 0.0 };
+    let bo = if blend_out.is_finite() { blend_out.max(0.0) } else { 0.0 };
+    if duration < bi + bo {
+        return 1.0;
+    }
+    let smooth = |u: f64| -> f64 {
+        let x = u.clamp(0.0, 1.0);
+        x * x * (3.0 - 2.0 * x)
+    };
+    let in_w = if bi > 1e-6 { smooth(elapsed / bi) } else { 1.0 };
+    let rem = (duration - elapsed).max(0.0);
+    let out_w = if bo > 1e-6 { smooth(rem / bo) } else { 1.0 };
+    in_w.min(out_w)
+}
+
+/// Deterministic read-only snapshot of Maya's active first-person Phaselock hand presentation state
+/// (`PlayPhaselockHandFXFirstPerson` notify timing, cast-peak snap pulse, and `Phaselock_TatooGlow`
+/// emissive envelope; `docs/verification/NATIVE_PHASELOCK_PRESENTATION.md` section 3 &
+/// `docs/verification/PHASELOCK_STOCK_DATA.md`, **UNVERIFIED** live).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PhaselockHandFxState {
+    pub action: ArmsAction,
+    pub elapsed_sec: f64,
+    pub duration_sec: f64,
+    pub blend_weight: f64,
+    /// `true` once the clip passes its stock `PlayPhaselockHandFXFirstPerson` notify (`0.25 s` cast, `0.05 s` miss).
+    pub hand_fx_triggered: bool,
+    /// Crisp `[0.0, 1.0]` Siren cast-peak snap pulse centred on the hand-FX notify (**UNVERIFIED** host curve).
+    pub cast_peak_snap: f32,
+    /// Siren left-arm tattoo glow scalar in `[0.0, 0.8]` approximating `Phaselock_TatooGlow` over `1.0 s`
+    /// (`0.0` on miss; **UNVERIFIED** host curve).
+    pub tattoo_glow: f32,
+}
+
+fn evaluate_phaselock_hand_fx_state(
+    action: ArmsAction,
+    elapsed: f64,
+    duration: f64,
+    blend_in: f64,
+    blend_out: f64,
+) -> Option<PhaselockHandFxState> {
+    if !matches!(action, ArmsAction::PhaselockCast | ArmsAction::PhaselockMiss)
+        || !elapsed.is_finite()
+        || !duration.is_finite()
+        || duration <= 0.0
+        || elapsed < 0.0
+        || elapsed >= duration
+    {
+        return None;
+    }
+    let notify_sec = match action {
+        ArmsAction::PhaselockCast => PHASELOCK_CAST_HAND_FX_NOTIFY_SECS,
+        ArmsAction::PhaselockMiss => PHASELOCK_MISS_HAND_FX_NOTIFY_SECS,
+        _ => return None,
+    };
+    let blend_weight = phaselock_cast_envelope(elapsed, duration, blend_in, blend_out);
+    let hand_fx_triggered = elapsed + 1e-9 >= notify_sec;
+    // Crisp asymmetric cast-peak snap pulse: sharp rise into notify_sec, controlled settle after.
+    let snap_window = if action == ArmsAction::PhaselockCast { 0.14 } else { 0.09 };
+    let dist = (elapsed - notify_sec).abs();
+    let cast_peak_snap = if dist < snap_window {
+        let u = 1.0 - dist / snap_window;
+        (u * u * (3.0 - 2.0 * u)) as f32
+    } else {
+        0.0
+    };
+    // Approximate Phaselock_TatooGlow: rises smoothly to ~0.8 near middle of 1.0 s and back to 0.0 on hit.
+    let tattoo_glow = if action == ArmsAction::PhaselockCast && elapsed < PHASELOCK_TATTOO_GLOW_DURATION_SECS {
+        let u = (elapsed / PHASELOCK_TATTOO_GLOW_DURATION_SECS).clamp(0.0, 1.0);
+        let bell = ow_core::num::sin_f64(u * std::f64::consts::PI).clamp(0.0, 1.0);
+        (0.8 * bell) as f32
+    } else {
+        0.0
+    };
+    Some(PhaselockHandFxState {
+        action,
+        elapsed_sec: elapsed,
+        duration_sec: duration,
+        blend_weight,
+        hand_fx_triggered,
+        cast_peak_snap,
+        tattoo_glow,
+    })
+}
+
 /// The arms, loaded: mesh, skeleton, tree, clips, bind normals, action state, and the driver's state between frames.
 pub struct Arms {
     pub mesh: SkeletalMesh,
@@ -692,6 +822,8 @@ pub struct Arms {
     active_slot: Option<String>,
     active_clip: Option<String>,
     state: Option<DriverState>,
+    tree_action_elapsed: f64,
+    tree_action_duration: f64,
     /// Native `.upk` `AnimSequence` clips decoded directly from `GD_Siren_Streaming_SF.upk` (**UNVERIFIED**).
     native_clips: Option<NativeHandsClips>,
     native_idle_time: f64,
@@ -777,6 +909,8 @@ impl Arms {
             active_slot: None,
             active_clip: None,
             state: None,
+            tree_action_elapsed: 0.0,
+            tree_action_duration: 0.0,
             native_clips: None,
             native_idle_time: 0.0,
             native_action_elapsed: 0.0,
@@ -835,6 +969,8 @@ impl Arms {
             active_slot: None,
             active_clip: None,
             state: None,
+            tree_action_elapsed: 0.0,
+            tree_action_duration: 0.0,
             native_clips: Some(native_clips),
             native_idle_time: 0.0,
             native_action_elapsed: 0.0,
@@ -892,6 +1028,8 @@ impl Arms {
             active_slot: None,
             active_clip: None,
             state: None,
+            tree_action_elapsed: 0.0,
+            tree_action_duration: 0.0,
             native_clips: None,
             native_idle_time: 0.0,
             native_action_elapsed: 0.0,
@@ -1132,6 +1270,41 @@ impl Arms {
         }
     }
 
+    /// Returns Maya's active first-person Phaselock hand-FX & tattoo-glow presentation state while
+    /// [`ArmsAction::PhaselockCast`] or [`ArmsAction::PhaselockMiss`] is playing, or `None` otherwise
+    /// (`docs/verification/NATIVE_PHASELOCK_PRESENTATION.md` section 3, **UNVERIFIED** live).
+    pub fn phaselock_hand_fx_state(&self) -> Option<PhaselockHandFxState> {
+        if !matches!(self.active_action, ArmsAction::PhaselockCast | ArmsAction::PhaselockMiss) {
+            return None;
+        }
+        if self.native_clips.is_some() {
+            evaluate_phaselock_hand_fx_state(
+                self.active_action,
+                self.native_action_elapsed,
+                self.native_action_duration,
+                self.native_blend_in,
+                self.native_blend_out,
+            )
+        } else if self.procedural {
+            evaluate_phaselock_hand_fx_state(
+                self.active_action,
+                self.proc_action_elapsed,
+                self.proc_action_duration,
+                PHASELOCK_BLEND_IN_SECS,
+                PHASELOCK_BLEND_OUT_SECS,
+            )
+        } else {
+            let binding = self.actions.binding(self.active_action)?;
+            evaluate_phaselock_hand_fx_state(
+                self.active_action,
+                self.tree_action_elapsed,
+                self.tree_action_duration,
+                f64::from(binding.blend_in),
+                f64::from(binding.blend_out),
+            )
+        }
+    }
+
     /// Triggers `action` on the hands AnimTree.
     ///
     /// - [`ArmsAction::Idle`] stops any active action one-shot and returns immediately to idle.
@@ -1270,8 +1443,8 @@ impl Arms {
                     Some(c) => (
                         c.name.clone(),
                         clip_duration_secs(c),
-                        0.08,
-                        0.12,
+                        PHASELOCK_BLEND_IN_SECS,
+                        PHASELOCK_BLEND_OUT_SECS,
                         "native_phaselock",
                     ),
                     None => {
@@ -1289,8 +1462,8 @@ impl Arms {
                     Some(c) => (
                         c.name.clone(),
                         clip_duration_secs(c),
-                        0.1,
-                        0.1,
+                        PHASELOCK_BLEND_IN_SECS,
+                        PHASELOCK_BLEND_OUT_SECS,
                         "native_phaselock_miss",
                     ),
                     None => {
@@ -1319,6 +1492,15 @@ impl Arms {
                 self.native_transition_from = Some(prev);
                 self.native_transition_elapsed = 0.0;
                 self.native_transition_duration = 0.025;
+            } else if matches!(action, ArmsAction::PhaselockCast | ArmsAction::PhaselockMiss)
+                && self.active_action != ArmsAction::Idle
+                && let Some(prev) = self.native_last_locals.clone()
+            {
+                // Smoothly cross-fade out of an interrupted reload/fire/equip/melee pose into the
+                // Siren cast so Maya's arms never snap through Idle on frame 0 (UNVERIFIED).
+                self.native_transition_from = Some(prev);
+                self.native_transition_elapsed = 0.0;
+                self.native_transition_duration = PHASELOCK_INTERRUPT_CROSSFADE_SECS;
             }
             self.active_action = action;
             self.active_slot = Some(slot_label.to_string());
@@ -1338,8 +1520,8 @@ impl Arms {
                 ArmsAction::Reload => 1.25,
                 ArmsAction::Equip => 0.35,
                 ArmsAction::Melee => 0.55,
-                ArmsAction::PhaselockCast => 0.55,
-                ArmsAction::PhaselockMiss => 0.533,
+                ArmsAction::PhaselockCast => PHASELOCK_CAST_CLIP_DURATION_SECS,
+                ArmsAction::PhaselockMiss => PHASELOCK_MISS_CLIP_DURATION_SECS,
             };
             self.active_slot = (action != ArmsAction::Idle).then(|| "procedural".to_string());
             self.active_clip = (action != ArmsAction::Idle).then(|| action.label().to_string());
@@ -1370,6 +1552,8 @@ impl Arms {
             }
             self.active_action = ArmsAction::Idle;
             self.active_clip = None;
+            self.tree_action_elapsed = 0.0;
+            self.tree_action_duration = 0.0;
             return Ok(self.active_action());
         }
 
@@ -1439,6 +1623,7 @@ impl Arms {
             });
         }
 
+        let tree_duration = clip_duration_secs(&info.clip) / speed;
         let play = Play {
             clip: clip_name.clone(),
             rate: binding.rate,
@@ -1474,6 +1659,12 @@ impl Arms {
         self.active_action = action;
         self.active_slot = Some(slot_name);
         self.active_clip = Some(clip_name);
+        self.tree_action_elapsed = 0.0;
+        self.tree_action_duration = if tree_duration.is_finite() && tree_duration > 0.0 {
+            tree_duration
+        } else {
+            0.0
+        };
         Ok(self.active_action())
     }
 
@@ -1635,7 +1826,7 @@ impl Arms {
                     }
                 }
                 ArmsAction::PhaselockCast => {
-                    let w = oneshot_envelope(
+                    let w = phaselock_cast_envelope(
                         self.native_action_elapsed,
                         self.native_action_duration,
                         self.native_blend_in,
@@ -1657,7 +1848,7 @@ impl Arms {
                     }
                 }
                 ArmsAction::PhaselockMiss => {
-                    let w = oneshot_envelope(
+                    let w = phaselock_cast_envelope(
                         self.native_action_elapsed,
                         self.native_action_duration,
                         self.native_blend_in,
@@ -1755,6 +1946,7 @@ impl Arms {
             }
         };
         if self.active_action != ArmsAction::Idle {
+            self.tree_action_elapsed += f64::from(steps) * step;
             let still_playing = self
                 .active_slot
                 .as_deref()
@@ -1763,6 +1955,8 @@ impl Arms {
                 self.active_action = ArmsAction::Idle;
                 self.active_slot = None;
                 self.active_clip = None;
+                self.tree_action_elapsed = 0.0;
+                self.tree_action_duration = 0.0;
             }
         }
         // Notifies are reported, not applied (H7); a long session must not keep them.
@@ -2138,6 +2332,34 @@ impl ArmsLayer {
         for bone in WEAPON_ATTACH_BONES {
             if let Some(world) =
                 socket_world_affine(&self.arms.skeleton, pose, placement, bone, &fallback_local)
+            {
+                return Some(world);
+            }
+        }
+        None
+    }
+
+    /// Returns Maya's active first-person Phaselock hand-FX & tattoo-glow presentation state while
+    /// [`ArmsAction::PhaselockCast`] or [`ArmsAction::PhaselockMiss`] is playing, or `None` otherwise.
+    pub fn phaselock_hand_fx_state(&self) -> Option<PhaselockHandFxState> {
+        self.arms.phaselock_hand_fx_state()
+    }
+
+    /// World-space [`Affine`] of Maya's first-person left-hand Phaselock FX socket (`LilithMeleeFX` on
+    /// `L_Weapon_Bone`, fallback `L_Hand`) with stock `FirstPersonTranslation` `(3.5, -4.0, -0.5)` uu and
+    /// `FirstPersonScale` `0.35` (`docs/verification/NATIVE_PHASELOCK_PRESENTATION.md` section 3, **UNVERIFIED**).
+    pub fn phaselock_hand_socket_attachment(&self) -> Option<Affine> {
+        let pose = self.last_pose.as_ref()?;
+        let placement = self.last_placement.as_ref()?;
+        let relative = Placement::new(
+            PHASELOCK_HAND_FX_TRANSLATION_UU,
+            Rotator::default(),
+            PHASELOCK_HAND_FX_SCALE,
+            [1.0; 3],
+        );
+        for bone in [PHASELOCK_HAND_FX_BONE, "L_Hand", "Bip01_L_Hand"] {
+            if let Some(world) =
+                socket_world_affine(&self.arms.skeleton, pose, placement, bone, &relative)
             {
                 return Some(world);
             }
@@ -3071,6 +3293,7 @@ mod unarmed_tests {
         proc_layer.last_pose = Some(pose);
         proc_layer.last_placement = Some(Affine::IDENTITY);
         let proc_attached = proc_layer.weapon_attachment().expect("proc attachment");
+        // Procedural fallback without socket retains raw bone orientation.
         assert!(
             (proc_attached.rows[0][0] - 1.0).abs() < 1e-6
                 && (proc_attached.rows[1][1] - 1.0).abs() < 1e-6
@@ -3078,5 +3301,237 @@ mod unarmed_tests {
             "procedural fallback without socket must retain raw bone orientation, got {:?}",
             proc_attached.rows
         );
+    }
+}
+
+#[cfg(test)]
+mod phaselock_arms_tests {
+    use super::*;
+    use ow_assets::skeletal::{Bone, BoneTransform};
+
+    fn synthetic_siren_native_arms() -> ArmsLayer {
+        let id = [0.0f32, 0.0, 0.0, 1.0];
+        let mesh = SkeletalMesh::new(
+            vec![
+                Bone::new("Camera", None, BoneTransform::new(id, [0.0; 3])),
+                Bone::new("R_Hand", Some(0), BoneTransform::new(id, [18.0, 6.0, -6.0])),
+                Bone::new("L_Weapon_Bone", Some(0), BoneTransform::new(id, [16.0, -8.0, -8.0])),
+            ],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let skeleton = Skeleton::new(&mesh).expect("skeleton");
+        let make_clip = |name: &str, fps: f32, frames: usize, rh_x: f32, lh_z: f32| -> BoundClip {
+            let cam = vec![BoneTransform::new(id, [0.0; 3]); frames];
+            let rh = vec![BoneTransform::new(id, [rh_x, 6.0, -6.0]); frames];
+            let lh = vec![BoneTransform::new(id, [16.0, -8.0, lh_z]); frames];
+            BoundClip::new(name, fps, frames, vec![Some(cam), Some(rh), Some(lh)])
+        };
+        let mut by_family = DetMap::new();
+        by_family.insert(
+            WeaponFamily::Pistol,
+            NativeWeaponClips {
+                idle: Some(make_clip("Pistol_Idle", 30.0, 6, 18.0, -8.0)),
+                reload: Some(make_clip("Pistol_Reload", 30.0, 30, 44.0, 6.0)),
+                ..NativeWeaponClips::default()
+            },
+        );
+        let native_clips = NativeHandsClips {
+            by_family,
+            unarmed_idle: Some(make_clip("1st_Person_Unarmed_Idle", 30.0, 6, 10.0, -18.0)),
+            phaselock_cast: Some(make_clip("Phase_Lock_Lift", 30.0, 26, 14.0, 24.0)),
+            phaselock_miss: Some(make_clip("Phase_Lock_Fail", 30.0, 16, 15.0, 14.0)),
+            anim_set_count: 2,
+            sequence_count: 5,
+            ..NativeHandsClips::default()
+        };
+        let arms = Arms::from_native_clips(
+            mesh,
+            skeleton,
+            TreeDef::empty("Syn.SirenPhaselock"),
+            ClipLibrary::new(),
+            Vec::new(),
+            0,
+            native_clips,
+        )
+        .expect("native Siren arms");
+        ArmsLayer::new(arms)
+    }
+
+    #[test]
+    fn phaselock_action_map_uses_stock_on_blend_out_and_envelope_is_smooth_and_guarded() {
+        let map = ArmsActionMap::default();
+        assert_eq!(map.phaselock_cast.ending, Ending::OnBlendOut);
+        assert_eq!(map.phaselock_miss.ending, Ending::OnBlendOut);
+        assert!((map.phaselock_cast.blend_in - 0.1).abs() < 1e-6);
+        assert!((map.phaselock_cast.blend_out - 0.1).abs() < 1e-6);
+        assert!((map.phaselock_miss.blend_in - 0.1).abs() < 1e-6);
+        assert!((map.phaselock_miss.blend_out - 0.1).abs() < 1e-6);
+
+        // Smooth C1 Hermite envelope over Phase_Lock_Lift (0.867 s, 0.1 / 0.1 s blends).
+        let dur = PHASELOCK_CAST_CLIP_DURATION_SECS;
+        assert_eq!(phaselock_cast_envelope(0.0, dur, 0.1, 0.1), 0.0);
+        assert!((phaselock_cast_envelope(0.05, dur, 0.1, 0.1) - 0.5).abs() < 1e-12);
+        assert!((phaselock_cast_envelope(0.25, dur, 0.1, 0.1) - 1.0).abs() < 1e-12);
+        assert!((phaselock_cast_envelope(dur - 0.05, dur, 0.1, 0.1) - 0.5).abs() < 1e-12);
+        assert_eq!(phaselock_cast_envelope(dur, dur, 0.1, 0.1), 0.0);
+
+        // Stock short-clip rule (NATIVE_PHASELOCK_PRESENTATION.md section 2.3): duration < bi + bo drops blends.
+        assert!((phaselock_cast_envelope(0.02, 0.15, 0.1, 0.1) - 1.0).abs() < 1e-12);
+
+        // Non-finite / negative / out-of-range inputs return 0.0 safely.
+        assert_eq!(phaselock_cast_envelope(f64::NAN, dur, 0.1, 0.1), 0.0);
+        assert_eq!(phaselock_cast_envelope(-0.1, dur, 0.1, 0.1), 0.0);
+        assert_eq!(phaselock_cast_envelope(0.2, 0.0, 0.1, 0.1), 0.0);
+    }
+
+    #[test]
+    fn siren_phaselock_cast_miss_unarmed_and_reload_interrupt_blend_smoothly_without_popping() {
+        let mut layer = synthetic_siren_native_arms();
+        let step = 1.0 / 60.0;
+        let _ = layer.arms_mut().advance_steps(1, step).unwrap();
+        assert!(layer.phaselock_hand_fx_state().is_none());
+
+        // 1. Armed PhaselockCast: smooth blend-in, hand FX notify at 0.25 s, tattoo glow, smooth return-to-idle.
+        let active = layer.trigger_action(ArmsAction::PhaselockCast).unwrap();
+        assert_eq!(active.clip.as_deref(), Some("Phase_Lock_Lift"));
+        let mut prev_z = -8.0_f64;
+        let mut max_step_jump = 0.0_f64;
+        let mut saw_pre_notify = false;
+        let mut saw_post_notify = false;
+        let mut peak_snap = 0.0_f32;
+        let mut peak_glow = 0.0_f32;
+        for tick in 1..=54 {
+            let pose = layer.arms_mut().advance_steps(1, step).unwrap();
+            let lz = pose.model[2].translation[2];
+            max_step_jump = max_step_jump.max((lz - prev_z).abs());
+            prev_z = lz;
+            if let Some(fx) = layer.phaselock_hand_fx_state() {
+                if tick < 15 {
+                    assert!(!fx.hand_fx_triggered, "hand FX must not trigger before 0.25 s (tick {tick})");
+                    saw_pre_notify = true;
+                } else if tick >= 15 && tick <= 48 {
+                    assert!(fx.hand_fx_triggered, "hand FX must trigger at/after 0.25 s (tick {tick})");
+                    saw_post_notify = true;
+                }
+                peak_snap = peak_snap.max(fx.cast_peak_snap);
+                peak_glow = peak_glow.max(fx.tattoo_glow);
+            }
+            if tick == 15 {
+                layer.last_pose = Some(pose);
+                layer.last_placement = Some(Affine::IDENTITY);
+                let sock = layer
+                    .phaselock_hand_socket_attachment()
+                    .expect("LilithMeleeFX socket on L_Weapon_Bone");
+                assert!(sock.is_finite());
+                let row0_len = ow_core::num::sqrt_f64(
+                    sock.rows[0][0] * sock.rows[0][0]
+                        + sock.rows[0][1] * sock.rows[0][1]
+                        + sock.rows[0][2] * sock.rows[0][2],
+                );
+                assert!(
+                    (row0_len - f64::from(PHASELOCK_HAND_FX_SCALE)).abs() < 1e-4,
+                    "expected 0.35 FirstPersonScale, got {row0_len}"
+                );
+            }
+        }
+        assert_eq!(layer.action(), ArmsAction::Idle);
+        assert!(layer.phaselock_hand_fx_state().is_none());
+        assert!(saw_pre_notify && saw_post_notify);
+        assert!(peak_snap > 0.9, "expected cast_peak_snap near 1.0 at 0.25 s, got {peak_snap}");
+        assert!(peak_glow > 0.7, "expected Phaselock_TatooGlow peak ~0.8, got {peak_glow}");
+        assert!(
+            max_step_jump < 9.0,
+            "smooth C1 blend-in/blend-out must avoid single-frame pops (max step jump={max_step_jump})"
+        );
+        assert!((prev_z - (-8.0)).abs() < 1e-4, "must settle smoothly onto Pistol_Idle (-8.0), got {prev_z}");
+
+        // 2. Armed PhaselockMiss: notify triggers at 0.05 s, tattoo_glow stays 0.0, settles by 0.533 s.
+        layer.trigger_action(ArmsAction::PhaselockMiss).unwrap();
+        let _ = layer.arms_mut().advance_steps(2, step).unwrap(); // 0.033 s < 0.05 s
+        let pre_miss = layer.phaselock_hand_fx_state().unwrap();
+        assert!(!pre_miss.hand_fx_triggered);
+        assert_eq!(pre_miss.tattoo_glow, 0.0);
+        let _ = layer.arms_mut().advance_steps(2, step).unwrap(); // 0.067 s >= 0.05 s
+        let post_miss = layer.phaselock_hand_fx_state().unwrap();
+        assert!(post_miss.hand_fx_triggered);
+        assert_eq!(post_miss.tattoo_glow, 0.0);
+        let _ = layer.arms_mut().advance_steps(30, step).unwrap();
+        assert_eq!(layer.action(), ArmsAction::Idle);
+
+        // 3. Interrupting Reload mid-clip with PhaselockCast cross-fades cleanly without frame-0 Idle pop.
+        layer.trigger_action(ArmsAction::Reload).unwrap();
+        let mid_reload = layer.arms_mut().advance_steps(10, step).unwrap();
+        assert!(mid_reload.model[1].translation[0] > 40.0, "Reload must move R_Hand toward 44.0");
+        layer.trigger_action(ArmsAction::PhaselockCast).unwrap();
+        let frame0_cast = layer.arms_mut().advance_steps(0, step).unwrap();
+        assert!(
+            (frame0_cast.model[1].translation[0] - mid_reload.model[1].translation[0]).abs() < 1e-6,
+            "interrupting Reload with PhaselockCast must hold prior pose at dt=0 (got {}, expected {})",
+            frame0_cast.model[1].translation[0],
+            mid_reload.model[1].translation[0]
+        );
+        let settled = layer.arms_mut().advance_steps(60, step).unwrap();
+        assert_eq!(layer.action(), ArmsAction::Idle);
+        assert!((settled.model[1].translation[0] - 18.0).abs() < 1e-4);
+
+        // 4. Unarmed PhaselockCast transitions cleanly from unarmed_idle (-18) -> lift (24) -> unarmed_idle (-18).
+        layer.set_unarmed(true);
+        let unarmed_idle = layer.arms_mut().advance_steps(12, step).unwrap();
+        assert!((unarmed_idle.model[2].translation[2] - (-18.0)).abs() < 1e-4);
+        layer.trigger_action(ArmsAction::PhaselockCast).unwrap();
+        let unarmed_peak = layer.arms_mut().advance_steps(15, step).unwrap();
+        assert!(
+            (unarmed_peak.model[2].translation[2] - 24.0).abs() < 1e-3,
+            "unarmed cast peak must reach Phase_Lock_Lift (24.0), got {}",
+            unarmed_peak.model[2].translation[2]
+        );
+        let unarmed_done = layer.arms_mut().advance_steps(45, step).unwrap();
+        assert_eq!(layer.action(), ArmsAction::Idle);
+        assert!(
+            (unarmed_done.model[2].translation[2] - (-18.0)).abs() < 1e-4,
+            "unarmed cast must return smoothly to unarmed_idle (-18.0), got {}",
+            unarmed_done.model[2].translation[2]
+        );
+    }
+
+    #[test]
+    fn procedural_phaselock_uses_stock_clip_durations_and_reports_hand_fx_state() {
+        let id = [0.0f32, 0.0, 0.0, 1.0];
+        let mesh = SkeletalMesh::new(
+            vec![
+                Bone::new("Camera", None, BoneTransform::new(id, [0.0; 3])),
+                Bone::new("R_Hand", Some(0), BoneTransform::new(id, [18.0, 6.0, -6.0])),
+            ],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let skeleton = Skeleton::new(&mesh).expect("skeleton");
+        let mut arms = Arms::from_native_procedural(
+            mesh,
+            skeleton,
+            TreeDef::empty("Syn.ProcPhaselock"),
+            ClipLibrary::new(),
+            Vec::new(),
+            0,
+        )
+        .expect("procedural arms");
+
+        arms.trigger_action(ArmsAction::PhaselockCast).unwrap();
+        let _ = arms.advance_steps(18, 1.0 / 60.0).unwrap(); // 0.30 s
+        let fx = arms.phaselock_hand_fx_state().expect("procedural PhaselockCast fx state");
+        assert!((fx.duration_sec - PHASELOCK_CAST_CLIP_DURATION_SECS).abs() < 1e-9);
+        assert!(fx.hand_fx_triggered);
+        assert!(fx.tattoo_glow > 0.5);
+        // Still active at 0.65 s (old 0.55 s bug would have ended early!).
+        let _ = arms.advance_steps(21, 1.0 / 60.0).unwrap(); // 0.65 s
+        assert_eq!(arms.action(), ArmsAction::PhaselockCast);
+        // Ends cleanly after 0.867 s.
+        let _ = arms.advance_steps(20, 1.0 / 60.0).unwrap();
+        assert_eq!(arms.action(), ArmsAction::Idle);
     }
 }
