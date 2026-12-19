@@ -1224,3 +1224,790 @@ fn cooked_only_material_textures_are_registered_and_decodable() {
     assert!(bsp.errors.is_empty());
     assert_eq!(bsp.total_triangles(), 0);
 }
+
+// ------------------------------------------------------------------ fast-path determinism and multi-level tests
+
+fn assert_scenes_semantically_identical(a: &Scene, b: &Scene) {
+    fn level_names(s: &Scene) -> Vec<&str> {
+        s.levels.iter().map(|l| l.name.as_str()).collect()
+    }
+    assert_eq!(level_names(a), level_names(b), "levels mismatch");
+    assert_eq!(a.placements, b.placements, "placements mismatch");
+    assert_eq!(a.excluded, b.excluded, "excluded mismatch");
+    assert_eq!(a.materials, b.materials, "materials mismatch");
+    assert_eq!(a.player_starts, b.player_starts, "player_starts mismatch");
+    assert_eq!(a.lights, b.lights, "lights mismatch");
+    assert_eq!(a.terrains, b.terrains, "terrains mismatch");
+    assert_eq!(a.models, b.models, "models mismatch");
+    assert_eq!(a.gaps, b.gaps, "gaps mismatch");
+    assert_eq!(
+        a.interactive_component_states, b.interactive_component_states,
+        "interactive_component_states mismatch"
+    );
+    assert_eq!(
+        a.interactive_object_sockets, b.interactive_object_sockets,
+        "interactive_object_sockets mismatch"
+    );
+
+    fn mesh_keys(s: &Scene) -> Vec<(&str, Option<(&str, i32)>, &MeshStatus, &[Option<String>])> {
+        s.meshes
+            .iter()
+            .map(|(k, m)| {
+                (
+                    k.as_str(),
+                    m.holder.as_ref().map(|h| (h.file.as_str(), h.export)),
+                    &m.status,
+                    m.section_materials.as_slice(),
+                )
+            })
+            .collect()
+    }
+    assert_eq!(mesh_keys(a), mesh_keys(b), "meshes mismatch");
+
+    fn tex_keys(s: &Scene) -> Vec<(&str, &str, Option<(&str, i32)>)> {
+        s.textures
+            .iter()
+            .map(|(k, t)| {
+                (
+                    k.as_str(),
+                    t.class.as_str(),
+                    t.holder.as_ref().map(|h| (h.file.as_str(), h.export)),
+                )
+            })
+            .collect()
+    }
+    assert_eq!(tex_keys(a), tex_keys(b), "textures mismatch");
+}
+
+/// Builds a synthetic sublevel streaming optional `next_sub` and importing `Meshes.Box` and `Materials.Mati_SharedA`
+/// from `FastRoot_P`, with multiple actors, collection actors, player starts, lights, and an intentionally truncated
+/// component when `include_bad_comp` is true.
+fn fast_sublevel(x_offset: f32, next_sub: Option<&str>, include_bad_comp: bool) -> Vec<u8> {
+    let mut p = PackageBuilder::new_empty();
+    let c = Classes::new(&mut p);
+    let mesh_grp = p.add_import("Core", "Package", 0, "Meshes");
+    let box_mesh = p.add_import("Engine", "StaticMesh", mesh_grp, "Box");
+    let mat_grp = p.add_import("Core", "Package", 0, "Materials");
+    let mati_a = p.add_import("Engine", "MaterialInstanceConstant", mat_grp, "Mati_SharedA");
+    let mati_b = p.add_import("Engine", "MaterialInstanceConstant", mat_grp, "Mati_SharedB");
+
+    let empty4 = payload(&mut p, 4, &[]);
+    let world = add(&mut p, c.get("World"), "TheWorld", 0, empty4);
+    let empty4 = payload(&mut p, 4, &[]);
+    let level = add(&mut p, c.get("Level"), "PersistentLevel", world, empty4);
+
+    let mut last_idx = level;
+    for i in 0..4u32 {
+        let tags = [
+            vector_tag(&mut p, "Location", [x_offset + (i as f32) * 100.0, 20.0, 5.0]),
+            rotator_tag(&mut p, "Rotation", [0, (i as i32) * 4096, 0]),
+            p.float_tag("DrawScale", 1.5),
+        ];
+        let body = payload(&mut p, 26, &tags);
+        let actor = add(
+            &mut p,
+            c.get("StaticMeshActor"),
+            &format!("StaticMeshActor_{i}"),
+            level,
+            body,
+        );
+        let ov = if i % 2 == 0 { mati_a } else { mati_b };
+        let ctags = [
+            p.object_tag("StaticMesh", box_mesh),
+            p.array_tag("Materials", 1, &ints(&[ov])),
+            p.bool_tag("HiddenGame", i == 3),
+        ];
+        let cbody = payload(&mut p, 8, &ctags);
+        last_idx = add(
+            &mut p,
+            c.get("StaticMeshComponent"),
+            &format!("StaticMeshComponent_{i}"),
+            actor,
+            cbody,
+        );
+    }
+
+    // Collection actor posing a child component (export index = last_idx + 1, child = last_idx + 2).
+    let col_idx = last_idx + 1;
+    let col_comp_idx = col_idx + 1;
+    let col_tags = [p.array_tag("StaticMeshComponents", 1, &ints(&[col_comp_idx]))];
+    let mut col_payload = payload(&mut p, 4, &col_tags);
+    col_payload.extend(tail_row([x_offset, -50.0, 10.0], [2.0, 2.0, 2.0]));
+    assert_eq!(
+        add(
+            &mut p,
+            c.get("StaticMeshCollectionActor"),
+            "StaticMeshCollectionActor_0",
+            level,
+            col_payload
+        ),
+        col_idx
+    );
+    let col_comp_tags = [p.object_tag("StaticMesh", box_mesh)];
+    let col_comp_body = payload(&mut p, 8, &col_comp_tags);
+    assert_eq!(
+        add(
+            &mut p,
+            c.get("StaticMeshComponent"),
+            "StaticMeshComponent_Col",
+            col_idx,
+            col_comp_body
+        ),
+        col_comp_idx
+    );
+
+    // Interactive object with duplicate and near-duplicate components exercising DUPLICATE_FLAGS.
+    let wio_body = payload(&mut p, 26, &[]);
+    let wio = add(
+        &mut p,
+        c.get("WillowInteractiveObject"),
+        "WillowInteractiveObject_0",
+        level,
+        wio_body,
+    );
+    let dup_tags = [p.object_tag("StaticMesh", box_mesh)];
+    let dup0 = payload(&mut p, 8, &dup_tags);
+    add(
+        &mut p,
+        c.get("StaticMeshComponent"),
+        "StaticMeshComponent_Wio0",
+        wio,
+        dup0,
+    );
+    let dup1 = payload(&mut p, 8, &dup_tags);
+    add(
+        &mut p,
+        c.get("StaticMeshComponent"),
+        "StaticMeshComponent_Wio1",
+        wio,
+        dup1,
+    );
+    let near_dup = [
+        p.object_tag("StaticMesh", box_mesh),
+        p.bool_tag("CastShadow", true),
+    ];
+    let near_body = payload(&mut p, 8, &near_dup);
+    add(
+        &mut p,
+        c.get("StaticMeshComponent"),
+        "StaticMeshComponent_Wio2",
+        wio,
+        near_body,
+    );
+
+    if include_bad_comp {
+        // Truncated payload shorter than 8-byte component prefix: must fail cleanly via slow fallback.
+        add(
+            &mut p,
+            c.get("StaticMeshComponent"),
+            "StaticMeshComponent_Truncated",
+            wio,
+            ints(&[0]),
+        );
+    }
+
+    let ps_tags = [vector_tag(&mut p, "Location", [x_offset, 0.0, 64.0])];
+    let ps_body = payload(&mut p, 26, &ps_tags);
+    add(&mut p, c.get("PlayerStart"), "PlayerStart_0", level, ps_body);
+    let light_body = payload(&mut p, 8, &[]);
+    add(
+        &mut p,
+        c.get("PointLightComponent"),
+        "PointLightComponent_0",
+        level,
+        light_body,
+    );
+
+    if let Some(next) = next_sub {
+        let st_tags = [p.name_tag("PackageName", next)];
+        let st_body = payload(&mut p, 4, &st_tags);
+        add(
+            &mut p,
+            c.get("LevelStreamingKismet"),
+            "LevelStreamingKismet_0",
+            world,
+            st_body,
+        );
+    }
+
+    p.build()
+}
+
+/// Builds a synthetic persistent root level streaming 3 direct sublevels (with multi-hop BFS on `FastSub_B`)
+/// and exporting shared mesh/material chains (2-level `MaterialInstanceConstant` -> base `Material`).
+fn fast_root_level() -> Vec<u8> {
+    let mut p = PackageBuilder::new_empty();
+    let c = Classes::new(&mut p);
+
+    let b = payload(&mut p, 4, &[]);
+    let world = add(&mut p, c.get("World"), "TheWorld", 0, b);
+    let b = payload(&mut p, 4, &[]);
+    let level = add(&mut p, c.get("Level"), "PersistentLevel", world, b);
+
+    for (i, sub) in ["FastSub_A", "FastSub_B", "FastSub_C"].iter().enumerate() {
+        let st_tags = [p.name_tag("PackageName", sub)];
+        let b = payload(&mut p, 4, &st_tags);
+        add(
+            &mut p,
+            c.get("LevelStreamingKismet"),
+            &format!("LevelStreamingKismet_{i}"),
+            world,
+            b,
+        );
+    }
+
+    let b = payload(&mut p, 4, &[]);
+    let mesh_grp = add(&mut p, c.get("Package"), "Meshes", 0, b);
+    let b = payload(&mut p, 4, &[]);
+    let mat_grp = add(&mut p, c.get("Package"), "Materials", 0, b);
+    let tb = texture_payload(&mut p, 111);
+    let tex_a = add(&mut p, c.get("Texture2D"), "Tex_A", mat_grp, tb);
+    let tb = texture_payload(&mut p, 177);
+    let tex_b = add(&mut p, c.get("Texture2D"), "Tex_B", mat_grp, tb);
+    let tb = texture_payload(&mut p, 222);
+    let tex_base = add(&mut p, c.get("Texture2D"), "Tex_Master", mat_grp, tb);
+    let tb = texture_payload(&mut p, 88);
+    let tex_cooked = add(&mut p, c.get("Texture2D"), "Tex_Cooked", mat_grp, tb);
+
+    // Base Material export + TextureSample expression + cooked tail referencing `tex_cooked`.
+    let mat_base_idx = tex_cooked + 1;
+    let expr_idx = mat_base_idx + 1;
+    let base_tags = [p.array_tag("Expressions", 1, &ints(&[expr_idx]))];
+    let mut base_payload = payload(&mut p, 4, &base_tags);
+    base_payload.extend(ints(&[0, 0, 7, 1, 2, 3, 4, 9, 1, tex_cooked]));
+    assert_eq!(
+        add(&mut p, c.get("Material"), "Mat_Master", mat_grp, base_payload),
+        mat_base_idx
+    );
+    let expr_tags = [p.object_tag("Texture", tex_base)];
+    let expr_body = payload(&mut p, 4, &expr_tags);
+    assert_eq!(
+        add(
+            &mut p,
+            c.get("MaterialExpressionTextureSample"),
+            "MaterialExpressionTextureSample_0",
+            mat_base_idx,
+            expr_body
+        ),
+        expr_idx
+    );
+
+    // Shared intermediate MaterialInstanceConstant -> Mat_Master.
+    let mut mid_params = p.name_tag("ParameterName", "Normal");
+    mid_params.extend(p.object_tag("ParameterValue", tex_b));
+    mid_params.extend(p.none());
+    let mid_tags = [
+        p.object_tag("Parent", mat_base_idx),
+        p.array_tag("TextureParameterValues", 1, &mid_params),
+    ];
+    let mid_body = payload(&mut p, 4, &mid_tags);
+    let mati_mid = add(
+        &mut p,
+        c.get("MaterialInstanceConstant"),
+        "Mati_Mid",
+        mat_grp,
+        mid_body,
+    );
+
+    // Two leaf MaterialInstanceConstants sharing Mati_Mid -> Mat_Master.
+    let mut a_params = p.name_tag("ParameterName", "Diffuse");
+    a_params.extend(p.object_tag("ParameterValue", tex_a));
+    a_params.extend(p.none());
+    let a_tags = [
+        p.object_tag("Parent", mati_mid),
+        p.array_tag("TextureParameterValues", 1, &a_params),
+    ];
+    let a_body = payload(&mut p, 4, &a_tags);
+    let mati_a = add(
+        &mut p,
+        c.get("MaterialInstanceConstant"),
+        "Mati_SharedA",
+        mat_grp,
+        a_body,
+    );
+    let b_tags = [p.object_tag("Parent", mati_mid)];
+    let b_body = payload(&mut p, 4, &b_tags);
+    let _mati_b = add(
+        &mut p,
+        c.get("MaterialInstanceConstant"),
+        "Mati_SharedB",
+        mat_grp,
+        b_body,
+    );
+
+    let mesh_body = mesh_payload(&mut p, mati_a);
+    let box_mesh = add(&mut p, c.get("StaticMesh"), "Box", mesh_grp, mesh_body);
+
+    let root_tags = [vector_tag(&mut p, "Location", [10.0, 20.0, 30.0])];
+    let root_body = payload(&mut p, 26, &root_tags);
+    let root_actor = add(
+        &mut p,
+        c.get("StaticMeshActor"),
+        "StaticMeshActor_Root",
+        level,
+        root_body,
+    );
+    let rc_tags = [p.object_tag("StaticMesh", box_mesh)];
+    let rc_body = payload(&mut p, 8, &rc_tags);
+    add(
+        &mut p,
+        c.get("StaticMeshComponent"),
+        "StaticMeshComponent_Root",
+        root_actor,
+        rc_body,
+    );
+    let t_body = payload(&mut p, 26, &[]);
+    let terrain = add(&mut p, c.get("Terrain"), "Terrain_0", level, t_body);
+    let tc_body = payload(&mut p, 8, &[]);
+    add(
+        &mut p,
+        c.get("TerrainComponent"),
+        "TerrainComponent_0",
+        terrain,
+        tc_body,
+    );
+    let m_body = payload(&mut p, 4, &[]);
+    add(&mut p, c.get("Model"), "Model_0", level, m_body);
+
+    p.build()
+}
+
+#[test]
+fn multi_level_fast_load_matches_slow_path_and_is_deterministic() {
+    let dir = Scratch::new("fast-multilevel");
+    let files = [
+        ("Core.upk", core()),
+        ("Engine.upk", engine()),
+        ("WillowGame.upk", willow_game()),
+        ("FastRoot_P.upk", fast_root_level()),
+        ("FastSub_A.upk", fast_sublevel(1000.0, None, false)),
+        ("FastSub_B.upk", fast_sublevel(2000.0, Some("FastSub_D"), true)),
+        ("FastSub_C.upk", fast_sublevel(3000.0, None, false)),
+        ("FastSub_D.upk", fast_sublevel(4000.0, None, false)),
+    ];
+    let refs: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (*n, b.as_slice())).collect();
+
+    let load_with = |policy: IdentityPolicy, mode: ParityMode| -> Scene {
+        let mut defs = DefStore::open(dir.0.clone(), policy, mode).expect("DefStore");
+        let mut space = ObjectSpace::new();
+        let map = PackageName::parse("FastRoot_P").unwrap();
+        Scene::load(&mut defs, &mut space, &SceneAssets::new(dir.0.clone()), &map).expect("Scene::load")
+    };
+
+    // Materialize the synthetic tree once so repeated loads open the exact same folder.
+    let _seed = DefStore::from_synthetic(
+        &dir.0,
+        &refs,
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .expect("seed DefStore");
+    drop(_seed);
+
+    let fast_1 = load_with(IdentityPolicy::FirstInScanOrder, ParityMode::Off);
+    let fast_2 = load_with(IdentityPolicy::FirstInScanOrder, ParityMode::Off);
+    // Repeated loads on the fast path are 100% bit-identical including PackageId assignment.
+    assert_eq!(fast_1, fast_2);
+
+    // Exact BFS streaming order across 5 levels (multi-hop FastSub_B -> FastSub_D).
+    let lvl_names: Vec<&str> = fast_1.levels.iter().map(|l| l.name.as_str()).collect();
+    assert_eq!(
+        lvl_names,
+        ["FastRoot_P", "FastSub_A", "FastSub_B", "FastSub_C", "FastSub_D"]
+    );
+    // 1 root + 4 sublevels * (4 StaticMeshActor + 1 collection + 2 non-dup WIO) = 29 placements.
+    assert_eq!(fast_1.placements.len(), 29);
+    // 4 sublevels * 1 duplicate WIO + 1 truncated component in FastSub_B = 5 exclusions.
+    assert_eq!(fast_1.excluded.len(), 5);
+    assert!(
+        fast_1
+            .excluded
+            .values()
+            .any(|e| matches!(e.reason, Exclusion::LoadFailed(_))),
+        "truncated component must surface LoadFailed via slow fallback"
+    );
+    assert_eq!(fast_1.player_starts.len(), 4);
+    assert_eq!(fast_1.terrains.len(), 1);
+    assert_eq!(fast_1.models.len(), 1);
+    assert!(fast_1.textures.contains_key("Materials.Tex_Cooked"));
+
+    // Verify fast direct-tag path (FirstInScanOrder) matches the DefStore::load_export slow path
+    // (`IdentityPolicy::Loaded` disables `can_fast_read_package`) bit-for-bit semantically.
+    let load_set = ow_defs::identity::LoadSet::new(
+        [
+            "Core",
+            "Engine",
+            "WillowGame",
+            "FastRoot_P",
+            "FastSub_A",
+            "FastSub_B",
+            "FastSub_C",
+            "FastSub_D",
+        ]
+        .into_iter()
+        .map(|n| PackageName::parse(n).unwrap())
+        .collect(),
+    );
+    let slow_loaded = load_with(IdentityPolicy::Loaded(load_set), ParityMode::Off);
+    assert_scenes_semantically_identical(&fast_1, &slow_loaded);
+
+    // ParityMode::Reference must also produce identical scene data.
+    let fast_ref = load_with(IdentityPolicy::FirstInScanOrder, ParityMode::Reference);
+    assert_scenes_semantically_identical(&fast_1, &fast_ref);
+}
+
+#[test]
+fn overlay_patches_bypass_fast_reader_and_apply_to_placed_actors_and_components() {
+    let dir = Scratch::new("overlay-fast-bypass");
+    let files = [
+        ("Core.upk", core()),
+        ("Engine.upk", engine()),
+        ("WillowGame.upk", willow_game()),
+        ("Test_P.upk", test_p(Variant::default())),
+        ("Test_Sub.upk", test_sub()),
+    ];
+    let refs: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (*n, b.as_slice())).collect();
+    let mut defs = DefStore::from_synthetic(
+        &dir.0,
+        &refs,
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .expect("DefStore");
+    let mut space = ObjectSpace::new();
+    let overlay = ow_defs::overlay::Overlay::from_text(
+        "test-scene-patch",
+        ow_defs::overlay::OverlayKind::Test,
+        concat!(
+            "Test_P.TheWorld.PersistentLevel.StaticMeshActor_0 Location = {\"X\": 777.0, \"Y\": 888.0, \"Z\": 999.0}\n",
+            "Test_P.TheWorld.PersistentLevel.StaticMeshActor_0.StaticMeshComponent_0 HiddenGame = true\n",
+        ),
+    )
+    .expect("overlay parse");
+    defs.push_overlay(&mut space, overlay).expect("push_overlay");
+
+    let map = PackageName::parse("Test_P").unwrap();
+    let scene = Scene::load(&mut defs, &mut space, &SceneAssets::new(dir.0.clone()), &map)
+        .expect("Scene::load with overlay");
+    let p = scene
+        .placements
+        .get(&key(0, 4))
+        .expect("StaticMeshComponent_0 placement");
+    assert!(p.hidden.hidden_game, "overlay must set HiddenGame = true");
+    match &p.pose {
+        Pose::Attached { actor, .. } => {
+            assert_eq!(actor.location, [777.0, 888.0, 999.0]);
+        }
+        other => panic!("expected Attached pose, got {other:?}"),
+    }
+}
+
+#[test]
+fn shared_material_chain_caches_preserve_depths_parent_and_errors() {
+    let dir = Scratch::new("shared-mat-chains");
+    let mut p = PackageBuilder::new_empty();
+    let c = Classes::new(&mut p);
+
+    let b = payload(&mut p, 4, &[]);
+    let world = add(&mut p, c.get("World"), "TheWorld", 0, b);
+    let b = payload(&mut p, 4, &[]);
+    let level = add(&mut p, c.get("Level"), "PersistentLevel", world, b);
+    let b = payload(&mut p, 4, &[]);
+    let mesh_grp = add(&mut p, c.get("Package"), "Meshes", 0, b);
+    let b = payload(&mut p, 4, &[]);
+    let mat_grp = add(&mut p, c.get("Package"), "Materials", 0, b);
+
+    let tb = texture_payload(&mut p, 11);
+    let tex_leaf1 = add(&mut p, c.get("Texture2D"), "Tex_Leaf1", mat_grp, tb);
+    let tb = texture_payload(&mut p, 22);
+    let tex_leaf2 = add(&mut p, c.get("Texture2D"), "Tex_Leaf2", mat_grp, tb);
+    let tb = texture_payload(&mut p, 33);
+    let tex_mid = add(&mut p, c.get("Texture2D"), "Tex_Mid", mat_grp, tb);
+    let tb = texture_payload(&mut p, 44);
+    let tex_base = add(&mut p, c.get("Texture2D"), "Tex_Base", mat_grp, tb);
+
+    let mat_base_idx = tex_base + 1;
+    let expr_idx = mat_base_idx + 1;
+    let base_tags = [p.array_tag("Expressions", 1, &ints(&[expr_idx]))];
+    let base_body = payload(&mut p, 4, &base_tags);
+    assert_eq!(
+        add(&mut p, c.get("Material"), "Mat_SharedBase", mat_grp, base_body),
+        mat_base_idx
+    );
+    let expr_tags = [p.object_tag("Texture", tex_base)];
+    let expr_body = payload(&mut p, 4, &expr_tags);
+    assert_eq!(
+        add(
+            &mut p,
+            c.get("MaterialExpressionTextureSample"),
+            "MaterialExpressionTextureSample_0",
+            mat_base_idx,
+            expr_body
+        ),
+        expr_idx
+    );
+
+    let mut mid_params = p.name_tag("ParameterName", "Detail");
+    mid_params.extend(p.object_tag("ParameterValue", tex_mid));
+    mid_params.extend(p.none());
+    let mid_tags = [
+        p.object_tag("Parent", mat_base_idx),
+        p.array_tag("TextureParameterValues", 1, &mid_params),
+    ];
+    let mid_body = payload(&mut p, 4, &mid_tags);
+    let mati_mid = add(
+        &mut p,
+        c.get("MaterialInstanceConstant"),
+        "Mati_SharedMid",
+        mat_grp,
+        mid_body,
+    );
+
+    let mk_leaf = |p: &mut PackageBuilder, name: &str, tex: i32| -> i32 {
+        let mut params = p.name_tag("ParameterName", "Diffuse");
+        params.extend(p.object_tag("ParameterValue", tex));
+        params.extend(p.none());
+        let tags = [
+            p.object_tag("Parent", mati_mid),
+            p.array_tag("TextureParameterValues", 1, &params),
+        ];
+        let body = payload(p, 4, &tags);
+        add(p, c.get("MaterialInstanceConstant"), name, mat_grp, body)
+    };
+    let mati_1 = mk_leaf(&mut p, "Mati_Leaf1", tex_leaf1);
+    let mati_2 = mk_leaf(&mut p, "Mati_Leaf2", tex_leaf2);
+
+    // Broken parent material (truncated payload) shared by two MaterialInstances.
+    let broken_parent = add(
+        &mut p,
+        c.get("Material"),
+        "Mat_BrokenParent",
+        mat_grp,
+        vec![0u8; 2],
+    );
+    let bp_tags = [p.object_tag("Parent", broken_parent)];
+    let bp1_body = payload(&mut p, 4, &bp_tags);
+    let mati_broken_1 = add(
+        &mut p,
+        c.get("MaterialInstanceConstant"),
+        "Mati_Broken1",
+        mat_grp,
+        bp1_body,
+    );
+    let bp2_body = payload(&mut p, 4, &bp_tags);
+    let mati_broken_2 = add(
+        &mut p,
+        c.get("MaterialInstanceConstant"),
+        "Mati_Broken2",
+        mat_grp,
+        bp2_body,
+    );
+
+    // Non-material class referenced as a material override (NotYet gap).
+    let nm_body = payload(&mut p, 4, &[]);
+    let not_a_mat = add(&mut p, c.get("Model"), "NotAMaterial", mat_grp, nm_body);
+
+    let m1_body = mesh_payload(&mut p, mati_1);
+    let mesh_1 = add(&mut p, c.get("StaticMesh"), "Mesh_1", mesh_grp, m1_body);
+    let m2_body = mesh_payload(&mut p, mati_2);
+    let mesh_2 = add(&mut p, c.get("StaticMesh"), "Mesh_2", mesh_grp, m2_body);
+
+    let a_body = payload(&mut p, 26, &[]);
+    let actor = add(&mut p, c.get("StaticMeshActor"), "StaticMeshActor_0", level, a_body);
+    let c0_tags = [
+        p.object_tag("StaticMesh", mesh_1),
+        p.array_tag("Materials", 3, &ints(&[mati_broken_1, mati_broken_2, not_a_mat])),
+    ];
+    let c0_body = payload(&mut p, 8, &c0_tags);
+    add(
+        &mut p,
+        c.get("StaticMeshComponent"),
+        "StaticMeshComponent_0",
+        actor,
+        c0_body,
+    );
+    let c1_tags = [p.object_tag("StaticMesh", mesh_2)];
+    let c1_body = payload(&mut p, 8, &c1_tags);
+    add(
+        &mut p,
+        c.get("StaticMeshComponent"),
+        "StaticMeshComponent_1",
+        actor,
+        c1_body,
+    );
+
+    let files = [
+        ("Core.upk", core()),
+        ("Engine.upk", engine()),
+        ("WillowGame.upk", willow_game()),
+        ("MatChain_P.upk", p.build()),
+    ];
+    let refs: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (*n, b.as_slice())).collect();
+
+    let mut defs = DefStore::from_synthetic(
+        &dir.0,
+        &refs,
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .expect("DefStore");
+    let mut space = ObjectSpace::new();
+    let map = PackageName::parse("MatChain_P").unwrap();
+    let scene = Scene::load(&mut defs, &mut space, &SceneAssets::new(dir.0.clone()), &map)
+        .expect("Scene::load");
+
+    // Both leaf instances must have identical depth layout: depth 0 (own), depth 1 (Mati_SharedMid), depth 2 (Mat_SharedBase).
+    for (mat_name, own_tex) in [
+        ("Materials.Mati_Leaf1", "Materials.Tex_Leaf1"),
+        ("Materials.Mati_Leaf2", "Materials.Tex_Leaf2"),
+    ] {
+        let m = scene.materials.get(mat_name).expect(mat_name);
+        assert_eq!(m.status, MaterialStatus::Read);
+        assert_eq!(m.parent.as_deref(), Some("Materials.Mati_SharedMid"));
+        assert_eq!(m.textures.len(), 3);
+        assert_eq!(m.textures[0].path, own_tex);
+        assert_eq!(m.textures[0].depth, 0);
+        assert_eq!(m.textures[0].from, TextureSource::Instance);
+        assert_eq!(m.textures[1].path, "Materials.Tex_Mid");
+        assert_eq!(m.textures[1].depth, 1);
+        assert_eq!(m.textures[1].from, TextureSource::Instance);
+        assert_eq!(m.textures[2].path, "Materials.Tex_Base");
+        assert_eq!(m.textures[2].depth, 2);
+        assert_eq!(m.textures[2].from, TextureSource::Expression);
+    }
+
+    // Both children of the broken parent record Failed status cleanly via CachedMatStep::LoadFailed.
+    for broken in ["Materials.Mati_Broken1", "Materials.Mati_Broken2"] {
+        let m = scene.materials.get(broken).expect(broken);
+        assert!(matches!(m.status, MaterialStatus::Failed(_)), "{broken}: {m:?}");
+    }
+
+    // Non-material override records NotYet and pushes a Material gap.
+    let bad_mat = scene.materials.get("Materials.NotAMaterial").expect("NotAMaterial");
+    assert!(matches!(bad_mat.status, MaterialStatus::NotYet(_)));
+    assert!(scene.gaps.iter().any(|g| g.part == GapPart::Material));
+}
+
+#[test]
+fn multi_level_extractors_are_deterministic_across_repeated_loads() {
+    let dir = Scratch::new("multilevel-extractors");
+    let build_sub = |x: f32| -> Vec<u8> {
+        let mut p = PackageBuilder::new_empty();
+        let c = Classes::new(&mut p);
+        let engine_imp = p.add_import("Core", "Package", 0, "Engine");
+        let decal_actor_cls = p.add_import("Core", "Class", engine_imp, "DecalActor");
+        let decal_comp_cls = p.add_import("Core", "Class", engine_imp, "DecalComponent");
+        let skel_actor_cls = p.add_import("Core", "Class", engine_imp, "SkeletalMeshActor");
+        let skel_comp_cls = p.add_import("Core", "Class", engine_imp, "SkeletalMeshComponent");
+        let skel_mesh_cls = p.add_import("Core", "Class", engine_imp, "SkeletalMesh");
+        let interp_cls = p.add_import("Core", "Class", engine_imp, "InterpActor");
+
+        let b = payload(&mut p, 4, &[]);
+        let world = add(&mut p, c.get("World"), "TheWorld", 0, b);
+        let b = payload(&mut p, 4, &[]);
+        let level = add(&mut p, c.get("Level"), "PersistentLevel", world, b);
+
+        // InterpActor (extracted by extract_named_actors).
+        let itags = [
+            vector_tag(&mut p, "Location", [x, 10.0, 20.0]),
+            p.name_tag("Tag", "AnchorTag"),
+        ];
+        let ibody = payload(&mut p, 26, &itags);
+        add(&mut p, interp_cls, "InterpActor_0", level, ibody);
+
+        // DecalActor + child DecalComponent.
+        let datags = [vector_tag(&mut p, "Location", [x + 5.0, 0.0, 0.0])];
+        let dabody = payload(&mut p, 26, &datags);
+        let decal_actor = add(&mut p, decal_actor_cls, "DecalActor_0", level, dabody);
+        let dctags = [p.float_tag("Width", 128.0), p.float_tag("Height", 64.0)];
+        let dcbody = payload(&mut p, 8, &dctags);
+        add(&mut p, decal_comp_cls, "DecalComponent_0", decal_actor, dcbody);
+
+        // SkeletalMeshActor + child SkeletalMeshComponent -> local SkeletalMesh.
+        let b = payload(&mut p, 4, &[]);
+        let skel_grp = add(&mut p, c.get("Package"), "Skels", 0, b);
+        let b = payload(&mut p, 4, &[]);
+        let skel_mesh = add(&mut p, skel_mesh_cls, "BannerMesh", skel_grp, b);
+        let satags = [vector_tag(&mut p, "Location", [x + 15.0, 0.0, 0.0])];
+        let sabody = payload(&mut p, 26, &satags);
+        let skel_actor = add(&mut p, skel_actor_cls, "SkeletalMeshActor_0", level, sabody);
+        let sctags = [p.object_tag("SkeletalMesh", skel_mesh)];
+        let scbody = payload(&mut p, 8, &sctags);
+        add(&mut p, skel_comp_cls, "SkeletalMeshComponent_0", skel_actor, scbody);
+
+        p.build()
+    };
+
+    let root_pkg = {
+        let mut p = PackageBuilder::new_empty();
+        let c = Classes::new(&mut p);
+        let b = payload(&mut p, 4, &[]);
+        let world = add(&mut p, c.get("World"), "TheWorld", 0, b);
+        let b = payload(&mut p, 4, &[]);
+        let _level = add(&mut p, c.get("Level"), "PersistentLevel", world, b);
+        for (i, name) in ["ExtSub_A", "ExtSub_B"].iter().enumerate() {
+            let stags = [p.name_tag("PackageName", name)];
+            let sbody = payload(&mut p, 4, &stags);
+            add(
+                &mut p,
+                c.get("LevelStreamingKismet"),
+                &format!("LevelStreamingKismet_{i}"),
+                world,
+                sbody,
+            );
+        }
+        p.build()
+    };
+
+    let files = [
+        ("Core.upk", core()),
+        ("Engine.upk", engine()),
+        ("WillowGame.upk", willow_game()),
+        ("ExtRoot_P.upk", root_pkg),
+        ("ExtSub_A.upk", build_sub(100.0)),
+        ("ExtSub_B.upk", build_sub(200.0)),
+    ];
+    let refs: Vec<(&str, &[u8])> = files.iter().map(|(n, b)| (*n, b.as_slice())).collect();
+
+    let _seed = DefStore::from_synthetic(
+        &dir.0,
+        &refs,
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .expect("seed DefStore");
+    drop(_seed);
+
+    let run = || {
+        let mut defs = DefStore::open(
+            dir.0.clone(),
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .expect("DefStore");
+        let mut space = ObjectSpace::new();
+        let map = PackageName::parse("ExtRoot_P").unwrap();
+        let scene = Scene::load(&mut defs, &mut space, &SceneAssets::new(dir.0.clone()), &map)
+            .expect("Scene::load");
+        let named = scene.extract_named_actors(&defs);
+        let decals = scene.extract_decals(&defs);
+        let skels = scene.extract_skeletal_actors(&defs);
+        let lighting = scene.extract_placement_lighting(&defs);
+        (scene, named, decals, skels, lighting)
+    };
+
+    let (s1, n1, d1, k1, l1) = run();
+    let (s2, n2, d2, k2, l2) = run();
+    assert_eq!(s1, s2);
+    assert_eq!(n1, n2);
+    assert_eq!(d1, d2);
+    assert_eq!(k1, k2);
+    assert_eq!(l1, l2);
+    // 2 InterpActors + 2 DecalActors = 4 named actors; 2 decals; 2 skeletal actors.
+    assert_eq!(n1.len(), 4);
+    assert_eq!(d1.len(), 2);
+    assert_eq!(k1.len(), 2);
+    assert_eq!(d1[0].width, 128.0);
+    assert_eq!(d1[0].height, 64.0);
+    assert_eq!(k1[0].skeletal_mesh, "Skels.BannerMesh");
+}
