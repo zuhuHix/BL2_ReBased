@@ -386,6 +386,667 @@ impl PauseMenuState {
     pub fn activate_selected(&self) -> Option<PauseMenuAction> {
         self.selected_entry().map(PauseMenuEntry::action)
     }
+
+    /// Selects the first occurrence of `entry` inside [`Self::entries`], returning `true` when
+    /// found (**UNVERIFIED** host navigation helper).
+    pub fn select_entry(&mut self, entry: PauseMenuEntry) -> bool {
+        if let Some(pos) = self.entries.iter().position(|e| *e == entry) {
+            self.selected = pos;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Applies one unified keyboard/controller [`PauseNavInput`] with deterministic wraparound
+    /// (**UNVERIFIED** host navigation helper).
+    pub fn apply_nav_input(&mut self, input: PauseNavInput) -> Option<PauseMenuAction> {
+        navigate_pause_state(self, input)
+    }
+}
+
+// ------------------------------------------------------------------------------------------------ save & quit guard, options sliders & deterministic nav
+
+/// Minimum vertical/horizontal FOV option slider value in degrees (**UNVERIFIED** host range).
+pub const OPTION_FOV_MIN_DEG: f32 = 70.0;
+/// Maximum vertical/horizontal FOV option slider value in degrees (**UNVERIFIED** host range).
+pub const OPTION_FOV_MAX_DEG: f32 = 110.0;
+/// Default FOV option slider value in degrees (**UNVERIFIED** host default).
+pub const OPTION_FOV_DEFAULT_DEG: f32 = 90.0;
+
+/// Minimum look sensitivity option slider multiplier (**UNVERIFIED** host range).
+pub const OPTION_SENSITIVITY_MIN: f32 = 0.1;
+/// Maximum look sensitivity option slider multiplier (**UNVERIFIED** host range).
+pub const OPTION_SENSITIVITY_MAX: f32 = 10.0;
+/// Default look sensitivity option slider multiplier (**UNVERIFIED** host default).
+pub const OPTION_SENSITIVITY_DEFAULT: f32 = 1.0;
+
+/// Minimum normalized audio volume slider value (`0.0` = muted; **UNVERIFIED** host range).
+pub const OPTION_VOLUME_MIN: f32 = 0.0;
+/// Maximum normalized audio volume slider value (`1.0` = 100%; **UNVERIFIED** host range).
+pub const OPTION_VOLUME_MAX: f32 = 1.0;
+/// Default normalized audio volume slider value (**UNVERIFIED** host default).
+pub const OPTION_VOLUME_DEFAULT: f32 = 0.8;
+
+/// Unified keyboard and gamepad navigation input for Pause and Front-End menus
+/// (**UNVERIFIED** host stand-in; AI-assisted (Antigravity / Gemini 4 Neon)).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PauseNavInput {
+    Up,
+    Down,
+    Left,
+    Right,
+    Confirm,
+    Back,
+    PageUp,
+    PageDown,
+}
+
+/// Deterministic wraparound index calculation for keyboard/controller list navigation
+/// (**UNVERIFIED** host helper).
+///
+/// Returns `0` when `len == 0`. Uses Euclidean remainder so negative and large `delta` values
+/// wrap cleanly without underflow or overflow.
+pub fn wrap_menu_index(current: usize, len: usize, delta: i32) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let clamped = current.min(len - 1) as i64;
+    (clamped + i64::from(delta)).rem_euclid(len as i64) as usize
+}
+
+/// Deterministic wraparound index calculation that skips rows where `is_disabled(index)` is true
+/// (**UNVERIFIED** host helper).
+///
+/// Returns `None` only when `len == 0` or every row is disabled.
+pub fn wrap_enabled_menu_index(
+    current: usize,
+    len: usize,
+    delta: i32,
+    is_disabled: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let enabled_count = (0..len).filter(|&i| !is_disabled(i)).count();
+    if enabled_count == 0 {
+        return None;
+    }
+    let mut idx = current.min(len - 1);
+    if delta == 0 {
+        if !is_disabled(idx) {
+            return Some(idx);
+        }
+        for offset in 1..len {
+            let cand = (idx + offset) % len;
+            if !is_disabled(cand) {
+                return Some(cand);
+            }
+        }
+        return None;
+    }
+
+    let step: i64 = if delta > 0 { 1 } else { -1 };
+    let mut steps = (delta.unsigned_abs() as usize) % enabled_count;
+    if steps == 0 && is_disabled(idx) {
+        steps = 1;
+    }
+    for _ in 0..steps {
+        let mut next = idx;
+        for _ in 0..len {
+            next = (next as i64 + step).rem_euclid(len as i64) as usize;
+            if !is_disabled(next) {
+                break;
+            }
+        }
+        idx = next;
+    }
+    Some(idx)
+}
+
+/// Drives [`PauseMenuState`] from a unified keyboard/controller [`PauseNavInput`] with
+/// deterministic wraparound (**UNVERIFIED** host helper).
+///
+/// Returns `None` when the pause menu is closed or when the input only moves focus.
+pub fn navigate_pause_state(
+    state: &mut PauseMenuState,
+    input: PauseNavInput,
+) -> Option<PauseMenuAction> {
+    if !state.open {
+        return None;
+    }
+    match input {
+        PauseNavInput::Up => {
+            state.selected = wrap_menu_index(state.selected, state.entries.len(), -1);
+            None
+        }
+        PauseNavInput::Down => {
+            state.selected = wrap_menu_index(state.selected, state.entries.len(), 1);
+            None
+        }
+        PauseNavInput::PageUp => {
+            state.selected = 0;
+            None
+        }
+        PauseNavInput::PageDown => {
+            state.selected = state.entries.len().saturating_sub(1);
+            None
+        }
+        PauseNavInput::Left | PauseNavInput::Right => None,
+        PauseNavInput::Confirm => state.activate_selected(),
+        PauseNavInput::Back => Some(PauseMenuAction::Resume),
+    }
+}
+
+/// Drives [`FrontEndMenuState`] from a unified keyboard/controller [`PauseNavInput`] with
+/// deterministic wraparound and disabled-row skipping (**UNVERIFIED** host helper).
+pub fn navigate_front_end_state(
+    state: &mut FrontEndMenuState,
+    input: PauseNavInput,
+) -> Option<FrontEndMenuAction> {
+    if !state.open {
+        return None;
+    }
+    match input {
+        PauseNavInput::Up => {
+            state.move_selection(-1);
+            None
+        }
+        PauseNavInput::Down => {
+            state.move_selection(1);
+            None
+        }
+        PauseNavInput::PageUp => {
+            if let Some(first) =
+                wrap_enabled_menu_index(0, state.entry_count(), 0, |i| state.is_entry_disabled(i))
+            {
+                state.selected_index = first;
+            }
+            None
+        }
+        PauseNavInput::PageDown => {
+            let last_idx = state.entry_count().saturating_sub(1);
+            if let Some(last) = wrap_enabled_menu_index(last_idx, state.entry_count(), 0, |i| {
+                state.is_entry_disabled(i)
+            }) {
+                state.selected_index = last;
+            }
+            None
+        }
+        PauseNavInput::Left | PauseNavInput::Right => None,
+        PauseNavInput::Confirm => state.activate_selected(),
+        PauseNavInput::Back => state.back(),
+    }
+}
+
+/// Network privacy mode selectable from the Pause `NETWORK MODE` entry, matching the 5 frame
+/// labels observed on `TitleMenusClik` `HeaderInfo.icon` (**UNVERIFIED** host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum PauseNetworkMode {
+    #[default]
+    Offline,
+    FriendsOnly,
+    InviteOnly,
+    Lan,
+    Public,
+}
+
+impl PauseNetworkMode {
+    /// Ordered cycle of network privacy modes (**UNVERIFIED** host order).
+    pub const ALL: [Self; 5] = [
+        Self::Offline,
+        Self::FriendsOnly,
+        Self::InviteOnly,
+        Self::Lan,
+        Self::Public,
+    ];
+
+    /// Observed `TitleMenusClik` `HeaderInfo.icon` frame label.
+    pub const fn icon_frame(self) -> &'static str {
+        match self {
+            Self::Offline => "offline",
+            Self::FriendsOnly => "friendsOnly",
+            Self::InviteOnly => "inviteOnly",
+            Self::Lan => "lan",
+            Self::Public => "public",
+        }
+    }
+
+    /// Own-words display label for Pause Menu network options (**UNVERIFIED**).
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Offline => "OFFLINE",
+            Self::FriendsOnly => "FRIENDS ONLY",
+            Self::InviteOnly => "INVITE ONLY",
+            Self::Lan => "LAN",
+            Self::Public => "PUBLIC",
+        }
+    }
+
+    /// Cycles deterministically with wraparound by `delta`.
+    pub fn cycle(self, delta: i32) -> Self {
+        let cur = Self::ALL.iter().position(|m| *m == self).unwrap_or(0);
+        let next = wrap_menu_index(cur, Self::ALL.len(), delta);
+        Self::ALL[next]
+    }
+}
+
+/// Save freshness status displayed inside the `Save & Quit` confirmation guard
+/// (**UNVERIFIED** host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum PauseSaveStatus {
+    #[default]
+    SavedAtCheckpoint,
+    UnsavedProgress,
+    SavingDisabled,
+}
+
+impl PauseSaveStatus {
+    /// Clean own-words description shown inside the `Save & Quit` confirmation prompt
+    /// (**UNVERIFIED**; zero verbatim game text per `AGENTS.md` rule 1).
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::SavedAtCheckpoint => "Progress saved at last checkpoint",
+            Self::UnsavedProgress => "Unsaved progress will be saved on exit",
+            Self::SavingDisabled => "Saving unavailable in this mode",
+        }
+    }
+}
+
+/// Focusable choice inside [`PauseSaveQuitConfirm`] (**UNVERIFIED** host stand-in).
+/// Defaults to [`Self::Cancel`] so an accidental extra confirm never quits unexpectedly.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum PauseConfirmChoice {
+    #[default]
+    Cancel,
+    Confirm,
+}
+
+impl PauseConfirmChoice {
+    /// Flips between [`Self::Cancel`] and [`Self::Confirm`].
+    pub const fn toggle(self) -> Self {
+        match self {
+            Self::Cancel => Self::Confirm,
+            Self::Confirm => Self::Cancel,
+        }
+    }
+
+    /// Own-words button label (**UNVERIFIED**).
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Cancel => "CANCEL",
+            Self::Confirm => "SAVE & QUIT",
+        }
+    }
+}
+
+/// Outcome returned when handling input inside [`PauseSaveQuitConfirm`] (**UNVERIFIED**).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PauseConfirmOutcome {
+    Pending,
+    Cancelled,
+    ConfirmedQuit,
+}
+
+/// Additive confirmation-guard state for Pause `Save & Quit` (**UNVERIFIED** host stand-in;
+/// AI-assisted (Antigravity / Gemini 4 Neon)).
+///
+/// Captures current map, character name/level, and save status as read-only display context
+/// without mutating pause or gameplay state until the player explicitly confirms.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PauseSaveQuitConfirm {
+    pub open: bool,
+    pub choice: PauseConfirmChoice,
+    pub map_label: String,
+    pub character_name: String,
+    pub character_level: u32,
+    pub save_status: PauseSaveStatus,
+}
+
+impl Default for PauseSaveQuitConfirm {
+    fn default() -> Self {
+        Self::closed()
+    }
+}
+
+impl PauseSaveQuitConfirm {
+    /// Returns a closed, inert confirmation guard.
+    pub fn closed() -> Self {
+        Self {
+            open: false,
+            choice: PauseConfirmChoice::Cancel,
+            map_label: String::new(),
+            character_name: String::new(),
+            character_level: 1,
+            save_status: PauseSaveStatus::SavedAtCheckpoint,
+        }
+    }
+
+    /// Opens the `Save & Quit` confirmation guard by snapshotting read-only map, character, and
+    /// level context from `state` without mutating `state` (**UNVERIFIED**).
+    ///
+    /// Initial focus is always [`PauseConfirmChoice::Cancel`].
+    pub fn open_from_pause_state(state: &PauseMenuState, save_status: PauseSaveStatus) -> Self {
+        let (_, _, player_name, player_level, _, _, _) = resolve_player_list_values(state);
+        let map_label = {
+            let trimmed = state.map_label.trim();
+            if trimmed.is_empty() {
+                "PANDORA".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        Self {
+            open: true,
+            choice: PauseConfirmChoice::Cancel,
+            map_label,
+            character_name: player_name,
+            character_level: player_level.max(1),
+            save_status,
+        }
+    }
+
+    /// Moves focus between `Cancel` and `Confirm` with deterministic wraparound.
+    pub fn move_choice(&mut self, delta: i32) {
+        if !self.open || delta == 0 {
+            return;
+        }
+        let cur = match self.choice {
+            PauseConfirmChoice::Cancel => 0usize,
+            PauseConfirmChoice::Confirm => 1usize,
+        };
+        let next = wrap_menu_index(cur, 2, delta);
+        self.choice = if next == 0 {
+            PauseConfirmChoice::Cancel
+        } else {
+            PauseConfirmChoice::Confirm
+        };
+    }
+
+    /// Cancels and closes the confirmation guard without triggering a quit.
+    pub fn cancel(&mut self) -> PauseConfirmOutcome {
+        if !self.open {
+            return PauseConfirmOutcome::Pending;
+        }
+        self.open = false;
+        self.choice = PauseConfirmChoice::Cancel;
+        PauseConfirmOutcome::Cancelled
+    }
+
+    /// Activates the currently focused choice (`Cancel` closes cleanly; `Confirm` emits
+    /// [`PauseConfirmOutcome::ConfirmedQuit`]).
+    pub fn confirm_current(&mut self) -> PauseConfirmOutcome {
+        if !self.open {
+            return PauseConfirmOutcome::Pending;
+        }
+        let chosen = self.choice;
+        self.open = false;
+        self.choice = PauseConfirmChoice::Cancel;
+        match chosen {
+            PauseConfirmChoice::Cancel => PauseConfirmOutcome::Cancelled,
+            PauseConfirmChoice::Confirm => PauseConfirmOutcome::ConfirmedQuit,
+        }
+    }
+
+    /// Handles one unified keyboard/controller [`PauseNavInput`] inside the confirmation guard.
+    pub fn handle_nav_input(&mut self, input: PauseNavInput) -> PauseConfirmOutcome {
+        if !self.open {
+            return PauseConfirmOutcome::Pending;
+        }
+        match input {
+            PauseNavInput::Left | PauseNavInput::Up => {
+                self.move_choice(-1);
+                PauseConfirmOutcome::Pending
+            }
+            PauseNavInput::Right | PauseNavInput::Down => {
+                self.move_choice(1);
+                PauseConfirmOutcome::Pending
+            }
+            PauseNavInput::PageUp => {
+                self.choice = PauseConfirmChoice::Cancel;
+                PauseConfirmOutcome::Pending
+            }
+            PauseNavInput::PageDown => {
+                self.choice = PauseConfirmChoice::Confirm;
+                PauseConfirmOutcome::Pending
+            }
+            PauseNavInput::Back => self.cancel(),
+            PauseNavInput::Confirm => self.confirm_current(),
+        }
+    }
+
+    /// Single-line own-words summary of map, character level, and save status (**UNVERIFIED**).
+    pub fn summary_line(&self) -> String {
+        format!(
+            "{}  |  {} (Lv {})  |  {}",
+            self.map_label,
+            self.character_name,
+            self.character_level,
+            self.save_status.label()
+        )
+    }
+
+    /// Formats a Flash-escaped `$WillowBody` HTML confirmation summary (**UNVERIFIED**).
+    pub fn format_prompt_html(&self) -> String {
+        let cancel_tag = if self.choice == PauseConfirmChoice::Cancel {
+            "[CANCEL]"
+        } else {
+            "CANCEL"
+        };
+        let confirm_tag = if self.choice == PauseConfirmChoice::Confirm {
+            "[SAVE & QUIT]"
+        } else {
+            "SAVE & QUIT"
+        };
+        format!(
+            "<p align=\"center\"><font face=\"{MENU_HEADER_FONT}\" size=\"15\" color=\"{MENU_HEADER_COLOR}\">SAVE &amp; QUIT TO MAIN MENU?\n{}\n{}   |   {}</font></p>",
+            escape_flash_html(&self.summary_line()),
+            escape_flash_html(cancel_tag),
+            escape_flash_html(confirm_tag),
+        )
+    }
+}
+
+fn clamp_option_f32(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
+    if value.is_nan() {
+        fallback.clamp(min, max)
+    } else if value.is_infinite() {
+        if value.is_sign_positive() { max } else { min }
+    } else {
+        value.clamp(min, max)
+    }
+}
+
+/// Clamps an Options FOV slider value safely into `[OPTION_FOV_MIN_DEG, OPTION_FOV_MAX_DEG]`
+/// (`70.0..=110.0`), guarding `NaN` -> default and `±Inf` -> endpoints (**UNVERIFIED**).
+pub fn clamp_option_fov_deg(value: f32) -> f32 {
+    clamp_option_f32(
+        value,
+        OPTION_FOV_MIN_DEG,
+        OPTION_FOV_MAX_DEG,
+        OPTION_FOV_DEFAULT_DEG,
+    )
+}
+
+/// Clamps an Options look sensitivity slider value safely into
+/// `[OPTION_SENSITIVITY_MIN, OPTION_SENSITIVITY_MAX]` (`0.1..=10.0`), guarding `NaN`/`±Inf`
+/// (**UNVERIFIED**).
+pub fn clamp_option_sensitivity(value: f32) -> f32 {
+    clamp_option_f32(
+        value,
+        OPTION_SENSITIVITY_MIN,
+        OPTION_SENSITIVITY_MAX,
+        OPTION_SENSITIVITY_DEFAULT,
+    )
+}
+
+/// Clamps an Options audio volume slider value safely into `[0.0, 1.0]`, guarding `NaN`/`±Inf`
+/// (**UNVERIFIED**).
+pub fn clamp_option_volume(value: f32) -> f32 {
+    clamp_option_f32(
+        value,
+        OPTION_VOLUME_MIN,
+        OPTION_VOLUME_MAX,
+        OPTION_VOLUME_DEFAULT,
+    )
+}
+
+/// Deterministically steps a bounded slider by `delta_steps * step_size` with NaN/Inf guards and
+/// rounding to avoid cumulative floating-point drift (**UNVERIFIED** host helper).
+pub fn step_clamped_slider(
+    current: f32,
+    delta_steps: i32,
+    step_size: f32,
+    min: f32,
+    max: f32,
+    fallback: f32,
+) -> f32 {
+    if !min.is_finite() || !max.is_finite() || min > max {
+        return 0.0;
+    }
+    let safe_fallback = if fallback.is_finite() {
+        fallback.clamp(min, max)
+    } else {
+        min
+    };
+    let base = clamp_option_f32(current, min, max, safe_fallback);
+    if delta_steps == 0 || !step_size.is_finite() || step_size <= 0.0 {
+        return base;
+    }
+    let next = f64::from(base) + f64::from(delta_steps) * f64::from(step_size);
+    // Snap cleanly to 1/1000 precision so repeated 0.05/0.1 steps stay exact.
+    let snapped = round_half_even(next * 1000.0) / 1000.0;
+    (snapped as f32).clamp(min, max)
+}
+
+/// Maps a slider value onto a normalized `[0.0, 1.0]` bar fill fraction with NaN/Inf and
+/// zero-span guards (**UNVERIFIED** host helper).
+pub fn slider_normalized_ratio(value: f32, min: f32, max: f32, fallback: f32) -> f32 {
+    if !min.is_finite() || !max.is_finite() || max <= min {
+        return 0.0;
+    }
+    let clamped = clamp_option_f32(value, min, max, fallback);
+    ((clamped - min) / (max - min)).clamp(0.0, 1.0)
+}
+
+/// Bounded gameplay and audio Options sliders edited from the Pause Options panel
+/// (**UNVERIFIED** host stand-in; AI-assisted (Antigravity / Gemini 4 Neon)).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PauseOptionsSettings {
+    pub fov_deg: f32,
+    pub look_sensitivity: f32,
+    pub master_volume: f32,
+    pub sfx_volume: f32,
+    pub music_volume: f32,
+    pub voice_volume: f32,
+}
+
+impl Default for PauseOptionsSettings {
+    fn default() -> Self {
+        Self {
+            fov_deg: OPTION_FOV_DEFAULT_DEG,
+            look_sensitivity: OPTION_SENSITIVITY_DEFAULT,
+            master_volume: OPTION_VOLUME_DEFAULT,
+            sfx_volume: OPTION_VOLUME_DEFAULT,
+            music_volume: OPTION_VOLUME_DEFAULT,
+            voice_volume: OPTION_VOLUME_DEFAULT,
+        }
+    }
+}
+
+impl PauseOptionsSettings {
+    /// Returns a guaranteed-finite, strictly bounded copy of every option slider.
+    pub fn sanitized(self) -> Self {
+        Self {
+            fov_deg: clamp_option_fov_deg(self.fov_deg),
+            look_sensitivity: clamp_option_sensitivity(self.look_sensitivity),
+            master_volume: clamp_option_volume(self.master_volume),
+            sfx_volume: clamp_option_volume(self.sfx_volume),
+            music_volume: clamp_option_volume(self.music_volume),
+            voice_volume: clamp_option_volume(self.voice_volume),
+        }
+    }
+
+    /// Adjusts [`Self::fov_deg`] in `1.0°` increments within `[70.0, 110.0]` (**UNVERIFIED**).
+    pub fn adjust_fov(&mut self, delta_steps: i32) -> f32 {
+        self.fov_deg = step_clamped_slider(
+            self.fov_deg,
+            delta_steps,
+            1.0,
+            OPTION_FOV_MIN_DEG,
+            OPTION_FOV_MAX_DEG,
+            OPTION_FOV_DEFAULT_DEG,
+        );
+        self.fov_deg
+    }
+
+    /// Adjusts [`Self::look_sensitivity`] in `0.1` increments within `[0.1, 10.0]` (**UNVERIFIED**).
+    pub fn adjust_sensitivity(&mut self, delta_steps: i32) -> f32 {
+        self.look_sensitivity = step_clamped_slider(
+            self.look_sensitivity,
+            delta_steps,
+            0.1,
+            OPTION_SENSITIVITY_MIN,
+            OPTION_SENSITIVITY_MAX,
+            OPTION_SENSITIVITY_DEFAULT,
+        );
+        self.look_sensitivity
+    }
+
+    /// Adjusts [`Self::master_volume`] in `0.05` increments within `[0.0, 1.0]` (**UNVERIFIED**).
+    pub fn adjust_master_volume(&mut self, delta_steps: i32) -> f32 {
+        self.master_volume = step_clamped_slider(
+            self.master_volume,
+            delta_steps,
+            0.05,
+            OPTION_VOLUME_MIN,
+            OPTION_VOLUME_MAX,
+            OPTION_VOLUME_DEFAULT,
+        );
+        self.master_volume
+    }
+
+    /// Adjusts [`Self::sfx_volume`] in `0.05` increments within `[0.0, 1.0]` (**UNVERIFIED**).
+    pub fn adjust_sfx_volume(&mut self, delta_steps: i32) -> f32 {
+        self.sfx_volume = step_clamped_slider(
+            self.sfx_volume,
+            delta_steps,
+            0.05,
+            OPTION_VOLUME_MIN,
+            OPTION_VOLUME_MAX,
+            OPTION_VOLUME_DEFAULT,
+        );
+        self.sfx_volume
+    }
+
+    /// Adjusts [`Self::music_volume`] in `0.05` increments within `[0.0, 1.0]` (**UNVERIFIED**).
+    pub fn adjust_music_volume(&mut self, delta_steps: i32) -> f32 {
+        self.music_volume = step_clamped_slider(
+            self.music_volume,
+            delta_steps,
+            0.05,
+            OPTION_VOLUME_MIN,
+            OPTION_VOLUME_MAX,
+            OPTION_VOLUME_DEFAULT,
+        );
+        self.music_volume
+    }
+
+    /// Adjusts [`Self::voice_volume`] in `0.05` increments within `[0.0, 1.0]` (**UNVERIFIED**).
+    pub fn adjust_voice_volume(&mut self, delta_steps: i32) -> f32 {
+        self.voice_volume = step_clamped_slider(
+            self.voice_volume,
+            delta_steps,
+            0.05,
+            OPTION_VOLUME_MIN,
+            OPTION_VOLUME_MAX,
+            OPTION_VOLUME_DEFAULT,
+        );
+        self.voice_volume
+    }
 }
 
 /// Diagnostic summary of clips discovered during [`Bl2PauseMovieDriver::boot`].
@@ -6345,5 +7006,189 @@ mod tests {
             player.get_variable(handle, "rec_pl_sticky").unwrap(),
             AsValue::Number(5.0)
         );
+    }
+
+    #[test]
+    fn save_quit_confirm_guard_snapshots_context_and_requires_explicit_confirm() {
+        let mut pause = PauseMenuState::bl2_default()
+            .with_player("Maya", 9)
+            .with_active_mission("Plan B");
+        pause.open = true;
+        pause.map_label = "SANCTUARY".to_string();
+        let before = pause.clone();
+
+        // Opening the guard captures read-only context and defaults to Cancel without mutating pause.
+        let mut guard = PauseSaveQuitConfirm::open_from_pause_state(
+            &pause,
+            PauseSaveStatus::UnsavedProgress,
+        );
+        assert_eq!(pause, before);
+        assert!(guard.open);
+        assert_eq!(guard.choice, PauseConfirmChoice::Cancel);
+        assert_eq!(guard.map_label, "SANCTUARY");
+        assert_eq!(guard.character_name, "Maya");
+        assert_eq!(guard.character_level, 9);
+        assert!(guard.summary_line().contains("SANCTUARY"));
+        assert!(guard.summary_line().contains("Maya (Lv 9)"));
+        assert!(guard.format_prompt_html().contains("[CANCEL]"));
+
+        // Accidental immediate Confirm cancels safely instead of quitting.
+        assert_eq!(
+            guard.handle_nav_input(PauseNavInput::Confirm),
+            PauseConfirmOutcome::Cancelled
+        );
+        assert!(!guard.open);
+        assert_eq!(
+            guard.handle_nav_input(PauseNavInput::Confirm),
+            PauseConfirmOutcome::Pending
+        );
+
+        // Re-open, toggle to Confirm, and confirm cleanly.
+        let mut guard2 = PauseSaveQuitConfirm::open_from_pause_state(
+            &pause,
+            PauseSaveStatus::SavedAtCheckpoint,
+        );
+        assert_eq!(
+            guard2.handle_nav_input(PauseNavInput::Right),
+            PauseConfirmOutcome::Pending
+        );
+        assert_eq!(guard2.choice, PauseConfirmChoice::Confirm);
+        assert!(guard2.format_prompt_html().contains("[SAVE &amp; QUIT]"));
+        assert_eq!(
+            guard2.handle_nav_input(PauseNavInput::Confirm),
+            PauseConfirmOutcome::ConfirmedQuit
+        );
+        assert!(!guard2.open);
+
+        // Back always cancels even while Confirm is highlighted.
+        let mut guard3 = PauseSaveQuitConfirm::open_from_pause_state(
+            &pause,
+            PauseSaveStatus::SavingDisabled,
+        );
+        guard3.move_choice(1);
+        assert_eq!(guard3.choice, PauseConfirmChoice::Confirm);
+        assert_eq!(
+            guard3.handle_nav_input(PauseNavInput::Back),
+            PauseConfirmOutcome::Cancelled
+        );
+        assert!(!guard3.open);
+    }
+
+    #[test]
+    fn options_sliders_clamp_nan_inf_and_step_deterministically() {
+        assert_eq!(clamp_option_fov_deg(f32::NAN), OPTION_FOV_DEFAULT_DEG);
+        assert_eq!(clamp_option_fov_deg(f32::NEG_INFINITY), OPTION_FOV_MIN_DEG);
+        assert_eq!(clamp_option_fov_deg(f32::INFINITY), OPTION_FOV_MAX_DEG);
+        assert_eq!(clamp_option_fov_deg(12.0), OPTION_FOV_MIN_DEG);
+        assert_eq!(clamp_option_fov_deg(180.0), OPTION_FOV_MAX_DEG);
+
+        assert_eq!(
+            clamp_option_sensitivity(f32::NAN),
+            OPTION_SENSITIVITY_DEFAULT
+        );
+        assert_eq!(
+            clamp_option_sensitivity(f32::NEG_INFINITY),
+            OPTION_SENSITIVITY_MIN
+        );
+        assert_eq!(
+            clamp_option_sensitivity(f32::INFINITY),
+            OPTION_SENSITIVITY_MAX
+        );
+
+        assert_eq!(clamp_option_volume(f32::NAN), OPTION_VOLUME_DEFAULT);
+        assert_eq!(clamp_option_volume(-0.5), OPTION_VOLUME_MIN);
+        assert_eq!(clamp_option_volume(2.5), OPTION_VOLUME_MAX);
+
+        assert_eq!(
+            slider_normalized_ratio(90.0, OPTION_FOV_MIN_DEG, OPTION_FOV_MAX_DEG, 90.0),
+            0.5
+        );
+        assert_eq!(
+            slider_normalized_ratio(f32::NAN, OPTION_FOV_MIN_DEG, OPTION_FOV_MAX_DEG, 90.0),
+            0.5
+        );
+        assert_eq!(slider_normalized_ratio(0.5, 1.0, 1.0, 1.0), 0.0);
+
+        let mut opts = PauseOptionsSettings {
+            fov_deg: f32::NAN,
+            look_sensitivity: f32::INFINITY,
+            master_volume: -1.0,
+            sfx_volume: 5.0,
+            music_volume: f32::NAN,
+            voice_volume: 0.5,
+        }
+        .sanitized();
+        assert_eq!(opts.fov_deg, OPTION_FOV_DEFAULT_DEG);
+        assert_eq!(opts.look_sensitivity, OPTION_SENSITIVITY_MAX);
+        assert_eq!(opts.master_volume, OPTION_VOLUME_MIN);
+        assert_eq!(opts.sfx_volume, OPTION_VOLUME_MAX);
+        assert_eq!(opts.music_volume, OPTION_VOLUME_DEFAULT);
+        assert_eq!(opts.voice_volume, 0.5);
+
+        assert_eq!(opts.adjust_fov(5), 95.0);
+        assert_eq!(opts.adjust_fov(100), OPTION_FOV_MAX_DEG);
+        assert_eq!(opts.adjust_sensitivity(-999), OPTION_SENSITIVITY_MIN);
+        assert!((opts.adjust_master_volume(3) - 0.15).abs() < 1e-6);
+        assert!((opts.adjust_sfx_volume(-2) - 0.90).abs() < 1e-6);
+        assert!((opts.adjust_music_volume(1) - 0.85).abs() < 1e-6);
+        assert!((opts.adjust_voice_volume(-10) - 0.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pause_and_front_end_deterministic_wrap_navigation_and_network_modes() {
+        assert_eq!(wrap_menu_index(0, 5, -1), 4);
+        assert_eq!(wrap_menu_index(4, 5, 1), 0);
+        assert_eq!(wrap_menu_index(99, 5, 0), 4);
+        assert_eq!(wrap_menu_index(0, 0, 1), 0);
+
+        // Disabled-row skipping wrap helper.
+        assert_eq!(wrap_enabled_menu_index(0, 5, 0, |i| i == 0), Some(1));
+        assert_eq!(wrap_enabled_menu_index(1, 5, -1, |i| i == 0), Some(4));
+        assert_eq!(wrap_enabled_menu_index(4, 5, 1, |i| i == 0), Some(1));
+        assert_eq!(wrap_enabled_menu_index(0, 3, 1, |_| true), None);
+
+        // Pause menu unified navigation wraps cleanly across all 5 BL2 entries.
+        let mut pause = PauseMenuState::bl2_default();
+        assert_eq!(pause.apply_nav_input(PauseNavInput::Down), None); // closed -> no-op
+        pause.open = true;
+        assert_eq!(pause.selected_entry(), Some(PauseMenuEntry::Resume));
+        assert_eq!(pause.apply_nav_input(PauseNavInput::Up), None);
+        assert_eq!(pause.selected_entry(), Some(PauseMenuEntry::QuitToDesktop));
+        assert_eq!(
+            pause.apply_nav_input(PauseNavInput::Confirm),
+            Some(PauseMenuAction::QuitToDesktop)
+        );
+        assert_eq!(pause.apply_nav_input(PauseNavInput::Down), None);
+        assert_eq!(pause.selected_entry(), Some(PauseMenuEntry::Resume));
+        assert!(pause.select_entry(PauseMenuEntry::Options));
+        assert_eq!(
+            pause.apply_nav_input(PauseNavInput::Confirm),
+            Some(PauseMenuAction::ToggleOptionsHint)
+        );
+        assert_eq!(
+            pause.apply_nav_input(PauseNavInput::Back),
+            Some(PauseMenuAction::Resume)
+        );
+
+        // Front-end navigation skips disabled CONTINUE when no save exists.
+        let mut fe = FrontEndMenuState::new(false);
+        assert_eq!(fe.selected_index, 1);
+        assert_eq!(navigate_front_end_state(&mut fe, PauseNavInput::Up), None);
+        assert_eq!(fe.selected_index, 4);
+        assert_eq!(navigate_front_end_state(&mut fe, PauseNavInput::Down), None);
+        assert_eq!(fe.selected_index, 1);
+        assert_eq!(
+            navigate_front_end_state(&mut fe, PauseNavInput::PageUp),
+            None
+        );
+        assert_eq!(fe.selected_index, 1);
+
+        // Network mode deterministic wrap cycle matches TitleMenusClik HeaderInfo icon labels.
+        let mode = PauseNetworkMode::Offline;
+        assert_eq!(mode.icon_frame(), "offline");
+        assert_eq!(mode.cycle(-1), PauseNetworkMode::Public);
+        assert_eq!(mode.cycle(1), PauseNetworkMode::FriendsOnly);
+        assert_eq!(PauseNetworkMode::FriendsOnly.icon_frame(), "friendsOnly");
+        assert_eq!(PauseNetworkMode::Public.cycle(1), PauseNetworkMode::Offline);
     }
 }

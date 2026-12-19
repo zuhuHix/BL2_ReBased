@@ -188,6 +188,13 @@ impl LoadingProgress {
         }
     }
 
+    /// Creates a new loading progress handle initialized at `0%` from [`MapLoadingCard::for_map`]
+    /// (**UNVERIFIED** host vertical-slice map metadata stand-in).
+    pub fn for_map(map_name: &str) -> Self {
+        let card = MapLoadingCard::for_map(map_name);
+        Self::new(card.title, card.region_subtitle)
+    }
+
     /// Updates the loading progress fraction (`0.0..=1.0`) and stage label.
     ///
     /// Non-finite values (`NaN`, `±inf`) clamp cleanly to `0.0`; finite values clamp to `0.0..=1.0`.
@@ -201,6 +208,30 @@ impl LoadingProgress {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.stage_text = stage_text.into();
         guard.fraction = clamped;
+    }
+
+    /// Advances the loading progress monotonically within `0.0..=1.0` and updates the stage label
+    /// (**UNVERIFIED** host helper).
+    ///
+    /// Finite values are clamped to `0.0..=1.0` and never regress below the previously recorded
+    /// fraction; non-finite values (`NaN`, `±inf`) leave the current fraction untouched while still
+    /// updating `stage_text`. Returns the resulting clamped fraction.
+    pub fn advance_stage_monotonic(&self, fraction: f32, stage_text: impl Into<String>) -> f32 {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let current = clamp_unit_fraction(guard.fraction);
+        let next = if fraction.is_finite() {
+            current.max(fraction.clamp(0.0, 1.0))
+        } else {
+            current
+        };
+        guard.stage_text = stage_text.into();
+        guard.fraction = next;
+        self.permille
+            .store(fraction_to_permille(next), Ordering::Relaxed);
+        next
     }
 
     /// Fast lock-free progress permille (`0..=1000`).
@@ -271,6 +302,7 @@ pub fn friendly_map_title(map_name: &str) -> String {
         "southernshelf_p" | "southernshelf" => "SOUTHERN SHELF".to_string(),
         "southernshelfboss_p" => "SOUTHERN SHELF — BAY".to_string(),
         "glacialintro_p" | "glacialintro" | "glacial_p" | "glacial" => "WINDSHEAR WASTE".to_string(),
+        "ice_p" | "ice" => "THREE HORNS - DIVIDE".to_string(),
         "icecanyon_p" | "icecanyon" => "FROSTBURN CANYON".to_string(),
         "tundratrain_p" | "tundratrain" => "TUNDRA EXPRESS".to_string(),
         "dam_p" | "dam" => "BLOODSHOT STRONGHOLD".to_string(),
@@ -323,6 +355,203 @@ pub fn friendly_map_title(map_name: &str) -> String {
             }
         }
     }
+}
+
+/// Default own-words loading tip fallback used if a caller passes an empty tip slice
+/// (**UNVERIFIED** host stand-in; zero verbatim game payloads per `AGENTS.md` rule 1).
+const DEFAULT_LOADING_TIP: &str =
+    "Check your backpack regularly to equip stronger weapons and shields.";
+
+/// Default interval in seconds between rotating loading tips (**UNVERIFIED** host stand-in).
+pub const DEFAULT_LOADING_TIP_ROTATE_SEC: f32 = 6.0;
+
+/// Known vertical-slice Borderlands 2 maps with dedicated loading card metadata
+/// (**UNVERIFIED** host stand-in; AI-assisted (Antigravity / Gemini 4 Neon)).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VerticalSliceLoadingMap {
+    /// `Glacial_P` / `GlacialIntro_P` (Windshear Waste).
+    Glacial,
+    /// `SouthernShelf_P` (Southern Shelf / Liar's Berg).
+    SouthernShelf,
+    /// `Sanctuary_P` / `SanctuaryAir_P` (Sanctuary).
+    Sanctuary,
+    /// `Ice_P` (Three Horns - Divide).
+    ThreeHornsDivide,
+}
+
+impl VerticalSliceLoadingMap {
+    /// Ordered list of the four vertical-slice loading card maps.
+    pub const ALL: [Self; 4] = [
+        Self::Glacial,
+        Self::SouthernShelf,
+        Self::Sanctuary,
+        Self::ThreeHornsDivide,
+    ];
+
+    /// Canonical map package stem (without `.upk`).
+    pub const fn package_stem(self) -> &'static str {
+        match self {
+            Self::Glacial => "Glacial_P",
+            Self::SouthernShelf => "SouthernShelf_P",
+            Self::Sanctuary => "Sanctuary_P",
+            Self::ThreeHornsDivide => "Ice_P",
+        }
+    }
+
+    /// Resolves a map name, path, or `.upk` filename to one of the four vertical-slice map cards.
+    pub fn from_map_name(map_name: &str) -> Option<Self> {
+        let stem = normalize_map_stem(map_name);
+        match stem.to_ascii_lowercase().as_str() {
+            "glacial_p" | "glacial" | "glacialintro_p" | "glacialintro" => Some(Self::Glacial),
+            "southernshelf_p" | "southernshelf" => Some(Self::SouthernShelf),
+            "sanctuary_p" | "sanctuary" | "sanctuaryair_p" => Some(Self::Sanctuary),
+            "ice_p" | "ice" => Some(Self::ThreeHornsDivide),
+            _ => None,
+        }
+    }
+}
+
+/// Map-aware loading screen metadata card with clean own-words loading tips
+/// (**UNVERIFIED** host stand-in; zero verbatim game text per `AGENTS.md` rule 1;
+/// AI-assisted (Antigravity / Gemini 4 Neon)).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MapLoadingCard {
+    pub package_stem: String,
+    pub title: String,
+    pub region_subtitle: String,
+    pub tips: Vec<&'static str>,
+    pub accent_rgba: [u8; 4],
+}
+
+impl MapLoadingCard {
+    /// Builds the loading card for a known [`VerticalSliceLoadingMap`] (**UNVERIFIED**).
+    pub fn for_vertical_slice(map: VerticalSliceLoadingMap) -> Self {
+        match map {
+            VerticalSliceLoadingMap::Glacial => Self {
+                package_stem: "Glacial_P".to_string(),
+                title: "WINDSHEAR WASTE".to_string(),
+                region_subtitle: "FROZEN OUTPOST - CLAPTRAP'S PLACE".to_string(),
+                tips: vec![
+                    "Keep moving across the snowfields and watch for charging bullymongs.",
+                    "Search nearby weapon chests and lockers before pushing through the glacier pass.",
+                    "Aim for critical weak spots to drop armored targets much faster.",
+                ],
+                accent_rgba: [96, 224, 255, 255],
+            },
+            VerticalSliceLoadingMap::SouthernShelf => Self {
+                package_stem: "SouthernShelf_P".to_string(),
+                title: "SOUTHERN SHELF".to_string(),
+                region_subtitle: "LIAR'S BERG - COASTAL STRONGHOLD".to_string(),
+                tips: vec![
+                    "Liar's Berg provides vending machines for ammo refills and shield upgrades.",
+                    "Fire weapons deal bonus damage against unshielded raiders in close fights.",
+                    "Clear elevated catwalks before advancing up the frozen ridge.",
+                ],
+                accent_rgba: [72, 198, 248, 255],
+            },
+            VerticalSliceLoadingMap::Sanctuary => Self {
+                package_stem: "Sanctuary_P".to_string(),
+                title: "SANCTUARY".to_string(),
+                region_subtitle: "CRIMSON RAIDERS HEADQUARTERS".to_string(),
+                tips: vec![
+                    "Visit Sanctuary vendors to restock ammo, compare gear, and sell extra loot.",
+                    "Use the central Fast Travel station to deploy to unlocked frontier zones.",
+                    "Invest skill points in Motion, Harmony, or Cataclysm to tailor Maya's Phaselock.",
+                ],
+                accent_rgba: HUD_ACCENT_GOLD,
+            },
+            VerticalSliceLoadingMap::ThreeHornsDivide => Self {
+                package_stem: "Ice_P".to_string(),
+                title: "THREE HORNS - DIVIDE".to_string(),
+                region_subtitle: "FROZEN BASIN - CATCH-A-RIDE CROSSING".to_string(),
+                tips: vec![
+                    "Wide snow flats reward steady mid-range aim and smart cover spacing.",
+                    "Shock damage strips enemy shields quickly before switching to another weapon.",
+                    "Watch the ridgelines around bandit outposts for ambushes and roaming patrols.",
+                ],
+                accent_rgba: [118, 212, 255, 255],
+            },
+        }
+    }
+
+    /// Returns all four vertical-slice loading cards in campaign progression order (**UNVERIFIED**).
+    pub fn all_vertical_slice_cards() -> [Self; 4] {
+        [
+            Self::for_vertical_slice(VerticalSliceLoadingMap::Glacial),
+            Self::for_vertical_slice(VerticalSliceLoadingMap::SouthernShelf),
+            Self::for_vertical_slice(VerticalSliceLoadingMap::Sanctuary),
+            Self::for_vertical_slice(VerticalSliceLoadingMap::ThreeHornsDivide),
+        ]
+    }
+
+    /// Resolves map-aware loading card metadata for any map package name, returning a dedicated
+    /// card for `Glacial_P`, `SouthernShelf_P`, `Sanctuary_P`, and `Ice_P` and a clean fallback
+    /// card for any other map (**UNVERIFIED**).
+    pub fn for_map(map_name: &str) -> Self {
+        if let Some(known) = VerticalSliceLoadingMap::from_map_name(map_name) {
+            return Self::for_vertical_slice(known);
+        }
+        let stem = normalize_map_stem(map_name);
+        let package_stem = if stem.is_empty() {
+            "PANDORA".to_string()
+        } else {
+            stem.to_string()
+        };
+        Self {
+            package_stem,
+            title: friendly_map_title(map_name),
+            region_subtitle: "DIGISTRUCT FAST TRAVEL".to_string(),
+            tips: vec![
+                DEFAULT_LOADING_TIP,
+                "Activate your action skill early in tough fights to control the battlefield.",
+            ],
+            accent_rgba: HUD_BORDER_CYAN,
+        }
+    }
+
+    /// Selects a loading tip by index with wraparound, falling back safely if `tips` is empty.
+    pub fn tip_at(&self, index: usize) -> &'static str {
+        if self.tips.is_empty() {
+            DEFAULT_LOADING_TIP
+        } else {
+            self.tips[index % self.tips.len()]
+        }
+    }
+
+    /// Selects the active rotating loading tip for `elapsed_sec` and `rotate_every_sec` with
+    /// full NaN/Inf and non-positive guards (**UNVERIFIED**).
+    pub fn tip_for_elapsed(&self, elapsed_sec: f32, rotate_every_sec: f32) -> &'static str {
+        if self.tips.is_empty() {
+            return DEFAULT_LOADING_TIP;
+        }
+        let safe_elapsed = if elapsed_sec.is_finite() && elapsed_sec > 0.0 {
+            elapsed_sec.min(86_400.0)
+        } else {
+            0.0
+        };
+        let period = if rotate_every_sec.is_finite() && rotate_every_sec >= 0.5 {
+            rotate_every_sec
+        } else {
+            DEFAULT_LOADING_TIP_ROTATE_SEC
+        };
+        let slot = (safe_elapsed / period).floor() as usize;
+        self.tip_at(slot)
+    }
+}
+
+fn normalize_map_stem(map_name: &str) -> &str {
+    let trimmed = map_name.trim();
+    let stem = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    stem.strip_suffix(".upk")
+        .or_else(|| stem.strip_suffix(".UPK"))
+        .unwrap_or(stem)
+}
+
+/// Formats elapsed loading time as `MM:SS.T` with NaN/Inf/negative clamping using pure integer
+/// arithmetic (N6 compliant; **UNVERIFIED** host display helper).
+pub fn format_loading_elapsed(elapsed_sec: f32) -> String {
+    format_elapsed_timer(elapsed_sec)
 }
 
 /// Formats elapsed loading time as `MM:SS.T` using pure integer arithmetic (N6 compliant).
@@ -718,6 +947,73 @@ pub fn build_hud_rects(
     push_clamped_overlay(hud, width, height)
 }
 
+/// Builds the bottom-band HUD progress panel plus an optional own-words loading tip strip perched
+/// cleanly above the panel (**UNVERIFIED** host visual stand-in).
+///
+/// Preserves [`build_hud_rects`] behaviour when `tip` is `None` or whitespace-only, and clamps all
+/// emitted rectangles strictly inside `(0..width, 0..height)`.
+pub fn build_hud_rects_with_tip(
+    viewport: (u32, u32),
+    snapshot: &LoadingSnapshot,
+    elapsed_sec: f32,
+    tip: Option<&str>,
+) -> OverlayRenderer {
+    let base = build_hud_rects(viewport, snapshot, elapsed_sec);
+    let Some(tip_text) = tip.map(str::trim).filter(|s| !s.is_empty()) else {
+        return base;
+    };
+    let (width, height) = viewport;
+    if width == 0 || height == 0 {
+        return base;
+    }
+
+    let (w, h) = (width as f32, height as f32);
+    let ui_scale = (h / 720.0).clamp(0.65, 1.65);
+    let margin_x = (w * 0.06).clamp(16.0, 96.0);
+    let margin_bottom = (h * 0.055).clamp(12.0, 56.0);
+    let panel_w = (w - margin_x * 2.0).max(1.0);
+    let panel_h = (128.0 * ui_scale).clamp(74.0, (h * 0.34).max(74.0));
+    let x0 = (w - panel_w) * 0.5;
+    let x1 = x0 + panel_w;
+    let panel_y1 = (h - margin_bottom).max(panel_h);
+    let panel_y0 = (panel_y1 - panel_h).max(4.0);
+
+    let tip_scale = (1.5 * ui_scale).clamp(1.0, 2.2);
+    let tip_h = (28.0 * ui_scale).clamp(18.0, 42.0);
+    let gap = (8.0 * ui_scale).clamp(4.0, 14.0);
+    let tip_y1 = (panel_y0 - gap).max(tip_h + 4.0);
+    let tip_y0 = (tip_y1 - tip_h).max(2.0);
+    if tip_y1 <= tip_y0 + 4.0 || tip_y1 > panel_y0 {
+        return base;
+    }
+
+    let mut rects = base.into_rects();
+    let mut tip_hud = OverlayRenderer::with_capacity(128);
+    tip_hud.push_rect(Rect::new(x0, tip_y0, x1, tip_y1, HUD_PANEL_BG));
+    tip_hud.push_rect(Rect::new(x0, tip_y0, x0 + 4.0, tip_y1, HUD_BORDER_CYAN));
+    tip_hud.push_rect(Rect::new(x0, tip_y0, x1, tip_y0 + 1.5, HUD_BORDER_DIM));
+
+    let pad_x = (16.0 * ui_scale).min(panel_w * 0.06);
+    let inner_w = (panel_w - pad_x * 2.0).max(24.0);
+    let max_chars = ((inner_w + tip_scale) / (6.0 * tip_scale))
+        .floor()
+        .max(4.0) as usize;
+    let formatted = fit_text(&format!("TIP: {tip_text}"), max_chars);
+    let text_y = tip_y0 + ((tip_y1 - tip_y0) - 7.0 * tip_scale).max(0.0) * 0.5;
+    push_shadowed_text(
+        &mut tip_hud,
+        x0 + pad_x,
+        text_y,
+        tip_scale,
+        &formatted,
+        HUD_TEXT_SUBTITLE,
+    );
+
+    let clamped_tip = push_clamped_overlay(tip_hud, width, height);
+    rects.extend(clamped_tip.into_rects());
+    OverlayRenderer::from_rects(rects)
+}
+
 /// GPU renderer for the live animated blue digistruct warp tunnel and bottom-band HUD progress
 /// overlay (lane UX-ANIMATED-LOADING-SCREEN; **UNVERIFIED** host visual stand-in).
 pub struct LoadingScreenRenderer {
@@ -1087,5 +1383,119 @@ mod tests {
             "expected 0 wgpu validation errors, got: {:?}",
             *captured
         );
+    }
+
+    #[test]
+    fn vertical_slice_map_loading_cards_cover_glacial_shelf_sanctuary_and_ice() {
+        let cards = MapLoadingCard::all_vertical_slice_cards();
+        assert_eq!(cards.len(), 4);
+
+        let glacial = MapLoadingCard::for_map("maps/Glacial_P.upk");
+        assert_eq!(glacial.package_stem, "Glacial_P");
+        assert_eq!(glacial.title, "WINDSHEAR WASTE");
+        assert!(glacial.region_subtitle.contains("CLAPTRAP"));
+        assert!(!glacial.tips.is_empty());
+
+        let shelf = MapLoadingCard::for_map("SouthernShelf_P");
+        assert_eq!(shelf.package_stem, "SouthernShelf_P");
+        assert_eq!(shelf.title, "SOUTHERN SHELF");
+        assert!(shelf.region_subtitle.contains("LIAR'S BERG"));
+        assert!(!shelf.tips.is_empty());
+
+        let sanctuary = MapLoadingCard::for_map("Sanctuary_P");
+        assert_eq!(sanctuary.package_stem, "Sanctuary_P");
+        assert_eq!(sanctuary.title, "SANCTUARY");
+        assert!(!sanctuary.tips.is_empty());
+
+        let ice = MapLoadingCard::for_map("Ice_P.UPK");
+        assert_eq!(ice.package_stem, "Ice_P");
+        assert_eq!(ice.title, "THREE HORNS - DIVIDE");
+        assert_eq!(friendly_map_title("Ice_P"), "THREE HORNS - DIVIDE");
+        assert!(!ice.tips.is_empty());
+
+        // Unknown custom map falls back cleanly without panicking.
+        let custom = MapLoadingCard::for_map("synthetic_arena_p");
+        assert_eq!(custom.title, "SYNTHETIC ARENA");
+        assert_eq!(custom.region_subtitle, "DIGISTRUCT FAST TRAVEL");
+        assert!(!custom.tips.is_empty());
+
+        // Tip rotation handles NaN/Inf/negative/zero periods cleanly.
+        assert_eq!(sanctuary.tip_for_elapsed(f32::NAN, 6.0), sanctuary.tips[0]);
+        assert_eq!(sanctuary.tip_for_elapsed(-5.0, 0.0), sanctuary.tips[0]);
+        assert_eq!(sanctuary.tip_for_elapsed(6.5, 6.0), sanctuary.tips[1]);
+        assert_eq!(
+            sanctuary.tip_for_elapsed(12.5, 6.0),
+            sanctuary.tips[2 % sanctuary.tips.len()]
+        );
+        assert_eq!(
+            sanctuary.tip_for_elapsed(f32::INFINITY, f32::NAN),
+            sanctuary.tips[0]
+        );
+    }
+
+    #[test]
+    fn monotonic_loading_progress_clamps_and_never_regresses_on_bad_inputs() {
+        let progress = LoadingProgress::for_map("SouthernShelf_P");
+        let initial = progress.snapshot();
+        assert_eq!(initial.map_title, "SOUTHERN SHELF");
+        assert!(initial.subtitle.contains("LIAR'S BERG"));
+        assert_eq!(initial.fraction, 0.0);
+
+        let f1 = progress.advance_stage_monotonic(0.42, "Streaming terrain...");
+        assert!((f1 - 0.42).abs() < 1e-6);
+        assert_eq!(progress.permille(), 420);
+
+        // Lower or negative values do not regress monotonic progress.
+        let f2 = progress.advance_stage_monotonic(0.15, "Refining shaders...");
+        assert!((f2 - 0.42).abs() < 1e-6);
+        assert_eq!(progress.snapshot().stage_text, "Refining shaders...");
+
+        let f3 = progress.advance_stage_monotonic(-1.0, "Negative ignored");
+        assert!((f3 - 0.42).abs() < 1e-6);
+
+        // Non-finite inputs keep current progress intact rather than resetting or jumping.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let f_bad = progress.advance_stage_monotonic(bad, "Non-finite");
+            assert!((f_bad - 0.42).abs() < 1e-6);
+        }
+
+        // Values above 1.0 clamp cleanly to 1.0.
+        let f_done = progress.advance_stage_monotonic(2.5, "Ready");
+        assert_eq!(f_done, 1.0);
+        assert_eq!(progress.permille(), 1000);
+    }
+
+    #[test]
+    fn public_elapsed_timer_and_hud_with_tip_handle_edge_cases() {
+        assert_eq!(format_loading_elapsed(0.0), "00:00.0");
+        assert_eq!(format_loading_elapsed(125.49), "02:05.4");
+        assert_eq!(format_loading_elapsed(f32::NAN), "00:00.0");
+        assert_eq!(format_loading_elapsed(f32::INFINITY), "00:00.0");
+        assert_eq!(format_loading_elapsed(f32::NEG_INFINITY), "00:00.0");
+        assert_eq!(format_loading_elapsed(99999.0), "99:59.9");
+
+        let card = MapLoadingCard::for_map("Ice_P");
+        let snap = LoadingSnapshot {
+            map_title: card.title.clone(),
+            subtitle: card.region_subtitle.clone(),
+            stage_text: "Loading actors...".to_string(),
+            fraction: 0.5,
+        };
+        let without_tip = build_hud_rects((1280, 720), &snap, 3.2);
+        let with_none_tip = build_hud_rects_with_tip((1280, 720), &snap, 3.2, None);
+        assert_eq!(without_tip.len(), with_none_tip.len());
+
+        let with_tip = build_hud_rects_with_tip(
+            (1280, 720),
+            &snap,
+            3.2,
+            Some(card.tip_for_elapsed(3.2, DEFAULT_LOADING_TIP_ROTATE_SEC)),
+        );
+        assert!(with_tip.len() > without_tip.len());
+        for rect in with_tip.rects() {
+            assert!(rect.x0 >= 0.0 && rect.x1 <= 1280.0 && rect.x1 > rect.x0);
+            assert!(rect.y0 >= 0.0 && rect.y1 <= 720.0 && rect.y1 > rect.y0);
+        }
+        assert!(build_hud_rects_with_tip((0, 0), &snap, 3.2, Some("Tip")).is_empty());
     }
 }
