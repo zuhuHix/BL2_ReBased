@@ -10413,7 +10413,8 @@ impl Simulation for PlayWorld {
                         if let Some((cid, _, _)) = wd2_container_aim
                             && self.open_loot_container_by_id(cid, &mut frame_world_audio_cues)
                         {
-                        } else if matches!(loot_aim, Some(LootAimTarget::Container(_)))
+                        } else if self.loot_containers.is_empty()
+                            && matches!(loot_aim, Some(LootAimTarget::Container(_)))
                             && let Some(opened) = self.loot.open_aimed_container()
                         {
                             frame_world_audio_cues.push(opened.audio_cue);
@@ -10969,7 +10970,9 @@ impl Simulation for PlayWorld {
                             kind.display_name().to_ascii_uppercase()
                         ))
                     }
-                } else if let Some((LootAimTarget::Container(_), prompt)) = loot_aim {
+                } else if self.loot_containers.is_empty()
+                    && let Some((LootAimTarget::Container(_), prompt)) = loot_aim
+                {
                     Some(prompt)
                 } else {
                     None

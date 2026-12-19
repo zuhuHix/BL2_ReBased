@@ -2471,7 +2471,10 @@ fn combat_smoothstep(t: f32) -> f32 {
 /// reticle (`Z_sights ≈ -0.75 uu`, ~12 px below center at 45° hFOV; **UNVERIFIED** live in `Borderlands2.exe`).
 fn ads_rig_center_delta_for_family(family: WeaponFamily) -> [f32; 3] {
     match family {
-        WeaponFamily::Pistol => [-3.5, -12.47, 1.37],
+        // Pistol iron sights sit ~2.5 uu lower than the upper slide/sight median on Tediore/Dahl
+        // Gestalt bodies; lifting `dz` to `3.85` places the front/rear sight notch onto screen center
+        // `y = 360` at 1280x720 (`UNVERIFIED` live in `Borderlands2.exe`).
+        WeaponFamily::Pistol => [-3.5, -12.47, 3.85],
         WeaponFamily::Smg => [-4.0, -19.02, 3.02],
         WeaponFamily::AssaultRifle => [-4.5, -17.35, 4.04],
         WeaponFamily::SniperRifle => [-5.0, -19.35, 3.35],
@@ -4673,7 +4676,7 @@ mod w2_tests {
     #[test]
     fn ads_rig_camera_offset_and_apply_combat_pose_to_arms_root_move_locked_rig_rigidly() {
         let expected_ads = [
-            (WeaponFamily::Pistol, [-3.5f32, -12.47, 1.37]),
+            (WeaponFamily::Pistol, [-3.5f32, -12.47, 3.85]),
             (WeaponFamily::Smg, [-4.0, -19.02, 3.02]),
             (WeaponFamily::AssaultRifle, [-4.5, -17.35, 4.04]),
             (WeaponFamily::SniperRifle, [-5.0, -19.35, 3.35]),

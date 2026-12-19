@@ -4231,18 +4231,26 @@ impl Bl2HudDriver {
         self.last.second_wind_active = state.second_wind_active;
 
         // 10. Mission tracker (`p1.MissionNotifications.Module1..6`).
-        //     Gate writes while a `mission_fanfare` is active so tracker updates never snap
-        //     `Module1..6` to `"NoMovement"` and clobber a running `"Reveal"` / `"Complete"` /
-        //     `"TurnIn"` animation; still record `self.last.mission_tracker` so
-        //     `sync_mission_fanfare` restores the latest tracker immediately once the fanfare ends.
-        let desired_mission_fanfare = resolve_mission_fanfare(state.mission_fanfare.as_ref());
+        //     Gate writes while a `mission_fanfare` is active OR while `p1.init` `"health"` bootup
+        //     is in flight (preventing naked tracker rows from floating in the top-right corner
+        //     before `p1.init` F335 reveals `p1.minimapEcho.minimap`; UNVERIFIED live).
+        let desired_mission_fanfare = if health_bootup_in_flight {
+            None
+        } else {
+            resolve_mission_fanfare(state.mission_fanfare.as_ref())
+        };
+        let desired_mission_tracker = if health_bootup_in_flight {
+            None
+        } else {
+            state.mission_tracker.clone()
+        };
         let mut mission_tracker_applied = false;
-        if self.last.mission_tracker.as_ref() != Some(&state.mission_tracker) {
+        if self.last.mission_tracker.as_ref() != Some(&desired_mission_tracker) {
             if desired_mission_fanfare.is_none() {
-                self.apply_mission_tracker(player, state.mission_tracker.as_ref())?;
+                self.apply_mission_tracker(player, desired_mission_tracker.as_ref())?;
                 mission_tracker_applied = true;
             }
-            self.last.mission_tracker = Some(state.mission_tracker.clone());
+            self.last.mission_tracker = Some(desired_mission_tracker.clone());
         }
 
         // 11. Interaction / use prompt (`p1.tools` + bound `desc` variable), falling back to the active
@@ -4390,14 +4398,22 @@ impl Bl2HudDriver {
         self.sync_boss_enemy_bar(player, state.boss_enemy.as_ref())?;
 
         // 17. Native BL2 story HUD clips (Lane STORY-A1; diff-cached for 0 extra AVM1 calls when unchanged).
-        self.sync_world_discovery(player, state.world_discovery.as_ref())?;
+        //     Keep `WorldDiscovery` and `MissionNotifications` cleanly suppressed while `p1.init` `"health"`
+        //     is actively booting so discovery banners never collide on top of `"BOOT SEQUENCE INITIATED"`
+        //     (UNVERIFIED live).
+        let effective_world_discovery = if health_bootup_in_flight {
+            None
+        } else {
+            state.world_discovery.as_ref()
+        };
+        self.sync_world_discovery(player, effective_world_discovery)?;
         self.sync_echo_caller(player, state.echo_caller.as_ref())?;
         self.sync_mission_fanfare(
             player,
             desired_mission_fanfare,
-            state.mission_tracker.as_ref(),
+            desired_mission_tracker.as_ref(),
             mission_tracker_applied,
-            state.hud_booted,
+            state.hud_booted && !health_bootup_in_flight,
         )?;
         self.sync_hud_bootup(player, state)?;
         self.sync_dialog_subtitle(
@@ -4419,8 +4435,13 @@ impl Bl2HudDriver {
         self.sync_reload_prompt(player, state, false)?;
 
         // 20. Native BL2 3D world-space mission waypoint diamond (`_root.WorldSpaceClip.SubPanel.ow_obj0`,
-        //     exported `"objective clip"` Sprite 22; lane L7-4, UNVERIFIED live).
-        self.sync_world_waypoint(player, state.world_waypoint.as_ref(), state.hud_booted)?;
+        //     exported `"objective clip"` Sprite 22; lane L7-4, UNVERIFIED live). Hidden during `p1.init`
+        //     `"health"` bootup so no stray waypoint diamond renders before HUD boot completes.
+        self.sync_world_waypoint(
+            player,
+            state.world_waypoint.as_ref(),
+            state.hud_booted && !health_bootup_in_flight,
+        )?;
 
         Ok(())
     }
