@@ -1,7 +1,7 @@
 //! Owner: lane P1-FAST-TRAVEL-STATION-AND-MENU (extended by Q1-ACCURATE-FAST-TRAVEL-STATION,
 //! WB2-MULTIMAP-FAST-TRAVEL-AND-CARRYOVER, WG1-MULTIMAP-FAST-TRAVEL-STREAMING,
 //! PHASE-B1-OPENING-MAPS, STORY-B3-LEVEL-TRAVEL-PORTALS-CARRYOVER,
-//! W1-SANCTUARY-SLICE-FT).
+//! W1-SANCTUARY-SLICE-FT, WD-9-FAST-TRAVEL-ARRIVAL-KISMET).
 //!
 //! AI-assisted (Antigravity / Gemini 4 Neon).
 //!
@@ -125,6 +125,13 @@ pub const LEVEL_TRAVEL_STATION_CLASS: &str = "WillowGame.LevelTravelStation";
 pub const LEVEL_TRAVEL_STATION_DEF_CLASS: &str = "WillowGame.LevelTravelStationDefinition";
 /// UE3 class path for physical Level Travel trigger actors.
 pub const LEVEL_TRAVEL_TRIGGER_CLASS: &str = "WillowGame.LevelTravelTrigger";
+/// UE3 class path for stock `PlayerStart` spawn actors (`UNVERIFIED` arrival tag binding).
+pub const PLAYER_START_CLASS: &str = "Engine.PlayerStart";
+/// UE3 class path for Borderlands 2 `WillowPlayerStart` spawn actors (`UNVERIFIED`).
+pub const WILLOW_PLAYER_START_CLASS: &str = "WillowGame.WillowPlayerStart";
+/// Default proximity radius (uu) for auto-discovering a map's interactive Fast Travel station
+/// (`UNVERIFIED` host proximity calibration).
+pub const DEFAULT_STATION_DISCOVERY_RADIUS_UU: f32 = 900.0;
 
 /// `SkeletalMesh` object path for Fast Travel & New-U Checkpoint pedestals.
 pub const FAST_TRAVEL_MESH_PATH: &str = "Prop_FastTravel.Mesh.Skel_FastTravel";
@@ -341,6 +348,67 @@ impl PlacedTravelStation {
     }
 }
 
+/// One placed `Engine.PlayerStart` / `WillowGame.WillowPlayerStart` arrival spawn candidate
+/// extracted from a cooked level package (`UNVERIFIED` host arrival tag matcher; lane WD-9).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlacedPlayerStart {
+    pub level: String,
+    pub path: String,
+    /// Optional `PlayerStartTag` / `Tag` property decoded from the actor.
+    pub tag: Option<String>,
+    pub location: [f32; 3],
+    pub rotation: Rotator,
+    /// Facing yaw in degrees (`rotation.yaw * 360 / 65536`).
+    pub yaw_deg: f32,
+}
+
+impl PlacedPlayerStart {
+    /// Constructs a [`PlacedPlayerStart`] from decoded world transform and optional tag.
+    pub fn new(
+        level: impl Into<String>,
+        path: impl Into<String>,
+        tag: Option<String>,
+        location: [f32; 3],
+        rotation: Rotator,
+    ) -> Self {
+        let yaw_deg = rotator_yaw_deg(rotation);
+        let clean_tag = tag
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("None"));
+        Self {
+            level: level.into(),
+            path: path.into(),
+            tag: clean_tag,
+            location,
+            rotation,
+            yaw_deg,
+        }
+    }
+
+    /// Constructs a validated finite synthetic [`PlacedPlayerStart`] for unit tests.
+    pub fn synthetic(
+        path: impl Into<String>,
+        tag: Option<&str>,
+        location: [f32; 3],
+        rotation: Rotator,
+    ) -> Option<Self> {
+        let candidate = Self::new(
+            "Synthetic",
+            path,
+            tag.map(str::to_string),
+            location,
+            rotation,
+        );
+        candidate.is_finite().then_some(candidate)
+    }
+
+    /// Returns true when both location and yaw are finite.
+    pub fn is_finite(&self) -> bool {
+        self.location.iter().all(|c| c.is_finite()) && self.yaw_deg.is_finite()
+    }
+}
+
 /// Three-stop linear RGB colour ramp (shadow / midtone / hilight) read from a
 /// `MaterialInstanceConstant` (`Mati_FastTravel` or `Mati_Checkpoint`; `UNVERIFIED`).
 #[non_exhaustive]
@@ -494,6 +562,18 @@ pub struct FastTravelStationsState {
     /// Fast Travel pedestal rendering, aim targeting, and collision brushes remain unchanged
     /// (`UNVERIFIED`).
     level_travel_arrivals: Vec<PlacedTravelStation>,
+    /// Placed `Engine.PlayerStart` / `WillowGame.WillowPlayerStart` actors extracted from loaded
+    /// levels for tag-matched cross-map arrival spawn resolution (`UNVERIFIED`; lane WD-9).
+    player_starts: Vec<PlacedPlayerStart>,
+    /// Extra actor-level tags (`Tag`, `StationDisplayName`, `OutpostDisplayName`) decoded from
+    /// placed station exports, keyed by `station.path` (`UNVERIFIED`; lane WD-9).
+    station_tags: DetMap<String, Vec<String>>,
+    /// Explicit human-readable display names decoded from placed station exports, keyed by
+    /// `station.path` (`UNVERIFIED`; lane WD-9).
+    station_display_names: DetMap<String, String>,
+    /// Normalized canonical identifiers of Fast Travel stations already discovered on this map
+    /// (ensures proximity auto-discovery fires once per station; `UNVERIFIED`; lane WD-9).
+    discovered_station_keys: DetSet<String>,
     /// Deployed `"FastTravel_Open_idle"` (or bind-pose fallback) LOD 0 `Skel_FastTravel` mesh.
     mesh: Option<MeshData>,
     /// Closed `"FastTravel_Closed_idle"` (or bind-pose fallback) LOD 0 `Skel_FastTravel` mesh
@@ -536,6 +616,10 @@ impl FastTravelStationsState {
             map_name: None,
             stations: Vec::new(),
             level_travel_arrivals: Vec::new(),
+            player_starts: Vec::new(),
+            station_tags: DetMap::new(),
+            station_display_names: DetMap::new(),
+            discovered_station_keys: DetSet::new(),
             mesh: None,
             checkpoint_mesh: None,
             anchors: StationVisualAnchors::default(),
@@ -594,6 +678,10 @@ impl FastTravelStationsState {
             map_name: None,
             stations,
             level_travel_arrivals: Vec::new(),
+            player_starts: Vec::new(),
+            station_tags: DetMap::new(),
+            station_display_names: DetMap::new(),
+            discovered_station_keys: DetSet::new(),
             mesh: None,
             checkpoint_mesh: None,
             anchors: StationVisualAnchors::default(),
@@ -608,6 +696,15 @@ impl FastTravelStationsState {
         }
     }
 
+    /// Associates a canonical map stem with this station state (useful for synthetic tests and
+    /// map-aware arrival resolution; `UNVERIFIED`).
+    pub fn with_map_name(mut self, map_name: impl Into<String>) -> Self {
+        let trimmed = map_name.into();
+        let clean = trimmed.trim();
+        self.map_name = (!clean.is_empty()).then(|| clean.to_string());
+        self
+    }
+
     /// Attaches placed `LevelTravelStation` arrival entries in deterministic order without altering
     /// [`Self::stations`] (primarily for synthetic tests and map arrival resolution; `UNVERIFIED`).
     pub fn with_level_travel_arrivals(
@@ -616,6 +713,35 @@ impl FastTravelStationsState {
     ) -> Self {
         arrivals.sort_by(|a, b| a.level.cmp(&b.level).then_with(|| a.path.cmp(&b.path)));
         self.level_travel_arrivals = arrivals;
+        self
+    }
+
+    /// Attaches placed `PlayerStart` arrival entries in deterministic order (primarily for
+    /// synthetic tests and tag-matched cross-map arrival resolution; `UNVERIFIED`; lane WD-9).
+    pub fn with_player_starts(mut self, mut player_starts: Vec<PlacedPlayerStart>) -> Self {
+        player_starts.retain(PlacedPlayerStart::is_finite);
+        player_starts.sort_by(|a, b| a.level.cmp(&b.level).then_with(|| a.path.cmp(&b.path)));
+        self.player_starts = player_starts;
+        self
+    }
+
+    /// Attaches additional matchable station tags (e.g. cooked `Tag` or display alias) for
+    /// `station_path` (`UNVERIFIED`; lane WD-9).
+    pub fn with_station_tags(
+        mut self,
+        station_path: impl Into<String>,
+        tags: Vec<String>,
+    ) -> Self {
+        let path = station_path.into();
+        let entry = self.station_tags.entry(path).or_default();
+        for tag in tags {
+            let trimmed = tag.trim();
+            if !trimmed.is_empty()
+                && !entry.iter().any(|existing| existing.eq_ignore_ascii_case(trimmed))
+            {
+                entry.push(trimmed.to_string());
+            }
+        }
         self
     }
 
@@ -819,20 +945,56 @@ impl FastTravelStationsState {
             None,
         );
 
-        // 5. Scan every loaded level for `FastTravelStation`, `ResurrectTravelStation`, and
-        //    `LevelTravelStation` arrival actors.
+        // 5. Scan every loaded level for `FastTravelStation`, `ResurrectTravelStation`,
+        //    `LevelTravelStation` arrival actors, and `PlayerStart` spawn anchors.
         let mut stations = Vec::new();
         let mut level_travel_arrivals = Vec::new();
+        let mut player_starts = Vec::new();
+        let mut station_tags: DetMap<String, Vec<String>> = DetMap::new();
+        let mut station_display_names: DetMap<String, String> = DetMap::new();
         for level in &scene.levels {
             let pkg = defs.packages().get(level.package);
-            let (mut level_stations, mut level_arrivals) = scan_level_stations(
+            let mut scanned = scan_level_stations(
                 pkg,
                 &level.name,
                 &open_bounds_pts,
                 &closed_bounds_pts,
             )?;
-            stations.append(&mut level_stations);
-            level_travel_arrivals.append(&mut level_arrivals);
+            stations.append(&mut scanned.stations);
+            level_travel_arrivals.append(&mut scanned.level_travel_arrivals);
+            player_starts.append(&mut scanned.player_starts);
+            for (path, tags) in scanned.station_tags {
+                let entry = station_tags.entry(path).or_default();
+                for tag in tags {
+                    if !entry.iter().any(|existing| existing.eq_ignore_ascii_case(&tag)) {
+                        entry.push(tag);
+                    }
+                }
+            }
+            for (path, display) in scanned.station_display_names {
+                station_display_names.entry(path).or_insert(display);
+            }
+        }
+
+        // Supplement with any `PlayerStart` actors already decoded on `scene.player_starts` that
+        // were not picked up directly from a level package scan.
+        let seen_start_paths: DetSet<String> = player_starts
+            .iter()
+            .map(|ps| ps.path.to_ascii_lowercase())
+            .collect();
+        for start in scene.player_starts.values() {
+            if !seen_start_paths.contains(&start.path.to_ascii_lowercase()) {
+                let candidate = PlacedPlayerStart::new(
+                    scene.map.clone(),
+                    start.path.clone(),
+                    None,
+                    start.pose.location,
+                    start.pose.rotation,
+                );
+                if candidate.is_finite() {
+                    player_starts.push(candidate);
+                }
+            }
         }
 
         stations.sort_by(|a, b| {
@@ -843,6 +1005,7 @@ impl FastTravelStationsState {
         });
         level_travel_arrivals
             .sort_by(|a, b| a.level.cmp(&b.level).then_with(|| a.path.cmp(&b.path)));
+        player_starts.sort_by(|a, b| a.level.cmp(&b.level).then_with(|| a.path.cmp(&b.path)));
 
         // 6. Generate clean alpha-blended procedural RGBA textures for Fast Travel visual elements
         //    (projector lenses, top beam cone, green console pad, and per-level floating cyan map banner).
@@ -854,6 +1017,10 @@ impl FastTravelStationsState {
             map_name: Some(scene.map.clone()),
             stations,
             level_travel_arrivals,
+            player_starts,
+            station_tags,
+            station_display_names,
+            discovered_station_keys: DetSet::new(),
             mesh: open_mesh,
             checkpoint_mesh: closed_mesh,
             anchors,
@@ -879,6 +1046,12 @@ impl FastTravelStationsState {
     /// deterministically by level then path (`UNVERIFIED`).
     pub fn level_travel_arrivals(&self) -> &[PlacedTravelStation] {
         &self.level_travel_arrivals
+    }
+
+    /// Discovered placed `Engine.PlayerStart` / `WillowGame.WillowPlayerStart` actors on this map,
+    /// sorted deterministically by level then path (`UNVERIFIED`; lane WD-9).
+    pub fn player_starts(&self) -> &[PlacedPlayerStart] {
+        &self.player_starts
     }
 
     /// The map's primary interactive `WillowGame.FastTravelStation` (in `Sanctuary_P`:
@@ -1731,6 +1904,53 @@ impl FastTravelStationsState {
             }
         }
 
+        // 3a. Match normalized bidirectional portal / station route aliases across loaded stations
+        //     and level-travel arrivals (e.g. `SouthernShelfFromGlacial` -> `WaterfrontToGlacial`,
+        //     `SanctuaryFromIce` -> `SanctuaryToIce`, `IceFromSanctuary` -> `IceToSanctuary`;
+        //     `UNVERIFIED`; lane WD-9).
+        if let Some(query) = tag_tok.or(station_tok) {
+            let map_hint = self
+                .map_name
+                .as_deref()
+                .or_else(|| {
+                    self.level_travel_arrivals
+                        .first()
+                        .or_else(|| self.stations.first())
+                        .map(|s| s.level.as_str())
+                })
+                .unwrap_or("");
+            let candidates = expand_arrival_candidate_tokens(map_hint, Some(query), None);
+            for tok in &candidates {
+                for station in self
+                    .level_travel_arrivals
+                    .iter()
+                    .chain(self.stations.iter())
+                {
+                    if let Some(exit) = station
+                        .exit_points
+                        .iter()
+                        .find(|e| is_finite_exit_point(e) && exit_matches_normalized_token(e, tok, false))
+                    {
+                        return Some(ArrivalSpawnMatch {
+                            station_path: station.path.clone(),
+                            exit_point_path: Some(exit.path.clone()),
+                            location: exit.location,
+                            yaw_deg: exit.yaw_deg,
+                            matched_by: ArrivalSpawnMatchKind::MatchedExitTag,
+                        });
+                    }
+                    if station_matches_token_exact_or_sub(self, station, tok, false)
+                        && let Some(m) = station_primary_arrival_match(
+                            station,
+                            ArrivalSpawnMatchKind::MatchedStationPrimaryExit,
+                        )
+                    {
+                        return Some(m);
+                    }
+                }
+            }
+        }
+
         // 3b. On `SouthernShelf_P` (or when targeting `SouthernShelf_P` without a more specific
         //     station/tag match), prefer `WaterfrontToGlacial` / `LevelTravelStation_0` (the dock
         //     arrival from Windshear Waste; `UNVERIFIED`) ahead of generic fast-travel exits.
@@ -1795,6 +2015,333 @@ impl FastTravelStationsState {
     ) -> Option<ArrivalSpawnMatch> {
         let spawn_tag = carryover.and_then(|c| c.target_spawn_tag.as_deref());
         self.resolve_arrival_spawn(Some(req.target_station_id.as_str()), spawn_tag)
+    }
+
+    /// Auto-discovers interactive `FastTravelStation` actors within `radius_uu` of `player_pos`,
+    /// recording each discovered station once (idempotent) and returning newly discovered station
+    /// display names in deterministic order for HUD notification and save persistence (`UNVERIFIED`
+    /// host proximity rule; lane WD-9).
+    ///
+    /// Non-finite `player_pos` or negative/non-finite `radius_uu` inputs return an empty `Vec`
+    /// cleanly without mutating discovery state.
+    pub fn discover_nearby_stations(
+        &mut self,
+        player_pos: [f32; 3],
+        radius_uu: f32,
+    ) -> Vec<String> {
+        if !player_pos.iter().all(|c| c.is_finite()) || !radius_uu.is_finite() || radius_uu < 0.0 {
+            return Vec::new();
+        }
+        let max_dist_sq = f64::from(radius_uu) * f64::from(radius_uu);
+        if !max_dist_sq.is_finite() {
+            return Vec::new();
+        }
+
+        let mut newly_discovered = Vec::new();
+        for station in &self.stations {
+            if !station.kind.is_fast_travel() || !station.location.iter().all(|c| c.is_finite()) {
+                continue;
+            }
+            let dx = f64::from(player_pos[0]) - f64::from(station.location[0]);
+            let dy = f64::from(player_pos[1]) - f64::from(station.location[1]);
+            let dz = f64::from(player_pos[2]) - f64::from(station.location[2]);
+            let dist_sq = dx * dx + dy * dy + dz * dz;
+            if !dist_sq.is_finite() || dist_sq > max_dist_sq {
+                continue;
+            }
+            let canonical_id = self.canonical_station_discovery_id(station);
+            let key = normalize_arrival_tag(&canonical_id);
+            if key.is_empty() {
+                continue;
+            }
+            if self.discovered_station_keys.insert(key) {
+                newly_discovered.push(self.station_discovery_display_name(station, &canonical_id));
+            }
+        }
+        newly_discovered
+    }
+
+    /// Auto-discovers nearby interactive `FastTravelStation` actors within `radius_uu` of
+    /// `player_pos` AND unlocks each newly discovered station as a travelable destination inside
+    /// `network`, returning newly discovered station display names for HUD notification + save
+    /// persistence (`UNVERIFIED`; lane WD-9).
+    pub fn discover_nearby_stations_into_network(
+        &mut self,
+        player_pos: [f32; 3],
+        radius_uu: f32,
+        network: &mut FastTravelNetworkState,
+    ) -> Vec<String> {
+        if !player_pos.iter().all(|c| c.is_finite()) || !radius_uu.is_finite() || radius_uu < 0.0 {
+            return Vec::new();
+        }
+        let max_dist_sq = f64::from(radius_uu) * f64::from(radius_uu);
+        if !max_dist_sq.is_finite() {
+            return Vec::new();
+        }
+
+        let mut newly_discovered = Vec::new();
+        for station in &self.stations {
+            if !station.kind.is_fast_travel() || !station.location.iter().all(|c| c.is_finite()) {
+                continue;
+            }
+            let dx = f64::from(player_pos[0]) - f64::from(station.location[0]);
+            let dy = f64::from(player_pos[1]) - f64::from(station.location[1]);
+            let dz = f64::from(player_pos[2]) - f64::from(station.location[2]);
+            let dist_sq = dx * dx + dy * dy + dz * dz;
+            if !dist_sq.is_finite() || dist_sq > max_dist_sq {
+                continue;
+            }
+            let canonical_id = self.canonical_station_discovery_id(station);
+            let key = normalize_arrival_tag(&canonical_id);
+            if key.is_empty() {
+                continue;
+            }
+            let display_name = self.station_discovery_display_name(station, &canonical_id);
+            if self.discovered_station_keys.insert(key) {
+                let map_hint = self
+                    .map_name
+                    .as_deref()
+                    .filter(|m| !m.trim().is_empty())
+                    .unwrap_or(station.level.as_str());
+                network.unlock_discovered_station_entry(&canonical_id, &display_name, map_hint);
+                newly_discovered.push(display_name);
+            }
+        }
+        newly_discovered
+    }
+
+    /// Hydrates already-discovered station identifiers (e.g. from `PlayerSaveGame` /
+    /// `CampaignTravelCarryover`) so approaching a previously unlocked station does not re-emit
+    /// duplicate discovery notifications (`UNVERIFIED`; lane WD-9).
+    pub fn seed_discovered_stations<I, S>(&mut self, station_ids: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        for raw in station_ids {
+            let trimmed = raw.as_ref().trim();
+            if trimmed.is_empty() || has_unsafe_path_chars(trimmed) {
+                continue;
+            }
+            let stripped = strip_station_tag_prefix(trimmed);
+            let norm = normalize_arrival_tag(stripped);
+            if !norm.is_empty() {
+                self.discovered_station_keys.insert(norm.clone());
+            }
+            // Also latch any placed Fast Travel station on this map matching the seeded token.
+            for station in &self.stations {
+                if !station.kind.is_fast_travel() {
+                    continue;
+                }
+                let canonical_id = self.canonical_station_discovery_id(station);
+                let station_norm = normalize_arrival_tag(&canonical_id);
+                let display_norm =
+                    normalize_arrival_tag(&self.station_discovery_display_name(station, &canonical_id));
+                if station_norm == norm
+                    || display_norm == norm
+                    || self.station_matches_normalized_token(station, stripped)
+                {
+                    if !station_norm.is_empty() {
+                        self.discovered_station_keys.insert(station_norm);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns all discovered canonical station identifiers on this map in deterministic sorted
+    /// order for save persistence (`UNVERIFIED`; lane WD-9).
+    pub fn discovered_station_ids(&self) -> Vec<String> {
+        let mut out: DetSet<String> = DetSet::new();
+        for station in &self.stations {
+            if !station.kind.is_fast_travel() {
+                continue;
+            }
+            let canonical_id = self.canonical_station_discovery_id(station);
+            let key = normalize_arrival_tag(&canonical_id);
+            if !key.is_empty() && self.discovered_station_keys.contains(&key) {
+                out.insert(canonical_id);
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    /// Returns true if `station_id_or_path` has been discovered on this map (`UNVERIFIED`; lane WD-9).
+    pub fn is_station_discovered(&self, station_id_or_path: &str) -> bool {
+        let trimmed = station_id_or_path.trim();
+        if trimmed.is_empty() || has_unsafe_path_chars(trimmed) {
+            return false;
+        }
+        let stripped = strip_station_tag_prefix(trimmed);
+        let norm = normalize_arrival_tag(stripped);
+        if norm.is_empty() {
+            return false;
+        }
+        if self.discovered_station_keys.contains(&norm) {
+            return true;
+        }
+        self.stations.iter().any(|station| {
+            if !station.kind.is_fast_travel() {
+                return false;
+            }
+            let canonical_id = self.canonical_station_discovery_id(station);
+            let key = normalize_arrival_tag(&canonical_id);
+            let display = self.station_discovery_display_name(station, &canonical_id);
+            !key.is_empty()
+                && self.discovered_station_keys.contains(&key)
+                && (normalize_arrival_tag(&display) == norm
+                    || self.station_matches_normalized_token(station, stripped))
+        })
+    }
+
+    /// Clean, deterministic arrival-spawn resolution for cross-map portal and Fast Travel
+    /// transitions (`UNVERIFIED` host stand-in; lane WD-9).
+    ///
+    /// Resolves exact matching cooked `LevelTravelStation`, `FastTravelStation`, `PlayerStart`, or
+    /// `StationTeleporterExitPoint` spawn poses using normalized station/portal tag matching across
+    /// `Glacial_P` <-> `SouthernShelf_P` <-> `Ice_P` <-> `Sanctuary_P` (and any synthetic map),
+    /// falling back safely to the map's primary station / `PlayerStart` / sanitized `fallback_spawn`
+    /// without ever dropping the player at an uninitialized origin or behind a locked gate.
+    pub fn resolve_arrival_pose(&self, request: &ArrivalSpawnRequest) -> ArrivalSpawnPose {
+        resolve_arrival_pose_inner(self, request)
+    }
+
+    /// Convenience wrapper over [`Self::resolve_arrival_pose`] accepting `(target_map, arrival_tag,
+    /// fallback_spawn)` directly (`UNVERIFIED`; lane WD-9).
+    pub fn resolve_arrival_spawn_for_map(
+        &self,
+        target_map: &str,
+        arrival_tag: Option<&str>,
+        fallback_spawn: ([f32; 3], f32),
+    ) -> ArrivalSpawnPose {
+        let req = ArrivalSpawnRequest::new(target_map, arrival_tag, fallback_spawn);
+        self.resolve_arrival_pose(&req)
+    }
+
+    fn canonical_station_discovery_id(&self, station: &PlacedTravelStation) -> String {
+        if let Some(def) = station.travel_definition.as_deref()
+            && let Some(leaf) = extract_safe_leaf_token(def)
+        {
+            return leaf.to_string();
+        }
+        let level_ref = self
+            .map_name
+            .as_deref()
+            .filter(|m| !m.trim().is_empty())
+            .unwrap_or(station.level.as_str());
+        if let Some(spec) = lookup_known_zone_spec(level_ref) {
+            if let Some(&(sid, _, _)) = EARLY_CAMPAIGN_TRAVEL_NODES
+                .iter()
+                .find(|&&(_, _, map_stem)| map_stem.eq_ignore_ascii_case(spec.map_stem))
+            {
+                return sid.to_string();
+            }
+            return strip_ascii_suffix_ignore_case(spec.map_stem, "_P")
+                .unwrap_or(spec.map_stem)
+                .to_string();
+        }
+        station
+            .path
+            .rsplit('.')
+            .next()
+            .unwrap_or(&station.path)
+            .trim()
+            .to_string()
+    }
+
+    fn station_discovery_display_name(
+        &self,
+        station: &PlacedTravelStation,
+        canonical_id: &str,
+    ) -> String {
+        if let Some(explicit) = self.station_display_names.get(&station.path)
+            && !explicit.trim().is_empty()
+        {
+            return explicit.trim().to_string();
+        }
+        if let Some(&(_, display, _)) = EARLY_CAMPAIGN_TRAVEL_NODES
+            .iter()
+            .find(|&&(sid, _, _)| sid.eq_ignore_ascii_case(canonical_id))
+        {
+            return display.to_string();
+        }
+        if let Some(def) = station.travel_definition.as_deref()
+            && let Some(leaf) = extract_safe_leaf_token(def)
+        {
+            if let Some(spec) = lookup_known_zone_spec(leaf) {
+                return spec.display_name.to_string();
+            }
+            return map_display_name(leaf);
+        }
+        if !station.level.eq_ignore_ascii_case("Synthetic")
+            && let Some(spec) = lookup_known_zone_spec(&station.level)
+        {
+            return spec.display_name.to_string();
+        }
+        if let Some(map_name) = self.map_name.as_deref()
+            && let Some(spec) = lookup_known_zone_spec(map_name)
+        {
+            return spec.display_name.to_string();
+        }
+        if !canonical_id.is_empty() {
+            map_display_name(canonical_id)
+        } else {
+            map_display_name(&station.level)
+        }
+    }
+
+    fn station_matches_normalized_token(
+        &self,
+        station: &PlacedTravelStation,
+        token: &str,
+    ) -> bool {
+        if station_matches_identifier(station, token) {
+            return true;
+        }
+        let target_norm = normalize_arrival_tag(strip_station_tag_prefix(token));
+        if target_norm.is_empty() {
+            return false;
+        }
+        let check_field = |raw: &str| -> bool {
+            let full_norm = normalize_arrival_tag(raw);
+            let leaf = raw.rsplit('.').next().unwrap_or(raw);
+            let leaf_norm = normalize_arrival_tag(leaf);
+            let leaf_no_p = strip_ascii_suffix_ignore_case(leaf, "_P")
+                .map(normalize_arrival_tag)
+                .unwrap_or_default();
+            full_norm == target_norm
+                || leaf_norm == target_norm
+                || (!leaf_no_p.is_empty() && leaf_no_p == target_norm)
+                || (target_norm.len() >= 5 && leaf_norm.contains(&target_norm))
+        };
+        if check_field(&station.path) {
+            return true;
+        }
+        if station
+            .travel_definition
+            .as_deref()
+            .is_some_and(check_field)
+        {
+            return true;
+        }
+        if station
+            .teleport_dest_path
+            .as_deref()
+            .is_some_and(check_field)
+        {
+            return true;
+        }
+        if let Some(tags) = self.station_tags.get(&station.path)
+            && tags.iter().any(|t| check_field(t))
+        {
+            return true;
+        }
+        if let Some(display) = self.station_display_names.get(&station.path)
+            && check_field(display)
+        {
+            return true;
+        }
+        false
     }
 
     fn respawn_station(&self) -> Option<&PlacedTravelStation> {
@@ -2045,10 +2592,42 @@ fn parse_linear_color(val: &PropValue) -> Option<[f32; 3]> {
     Some([comp("R")?, comp("G")?, comp("B")?])
 }
 
+fn is_fast_travel_station_class(cls: &str) -> bool {
+    let leaf = cls.rsplit('.').next().unwrap_or(cls);
+    leaf.eq_ignore_ascii_case("FastTravelStation")
+        || leaf.eq_ignore_ascii_case("WillowFastTravelStation")
+        || leaf.eq_ignore_ascii_case("FastTravelStationObject")
+        || leaf.eq_ignore_ascii_case("WillowFastTravelStationObject")
+}
+
+fn is_resurrect_travel_station_class(cls: &str) -> bool {
+    let leaf = cls.rsplit('.').next().unwrap_or(cls);
+    leaf.eq_ignore_ascii_case("ResurrectTravelStation")
+        || leaf.eq_ignore_ascii_case("WillowResurrectTravelStation")
+}
+
 fn is_level_travel_station_class(cls: &str) -> bool {
     let leaf = cls.rsplit('.').next().unwrap_or(cls);
     leaf.eq_ignore_ascii_case("LevelTravelStation")
         || leaf.eq_ignore_ascii_case("WillowLevelTravelStation")
+        || leaf.eq_ignore_ascii_case("LevelTravelStationObject")
+        || leaf.eq_ignore_ascii_case("WillowLevelTravelStationObject")
+}
+
+fn is_player_start_class(cls: &str) -> bool {
+    let leaf = cls.rsplit('.').next().unwrap_or(cls);
+    leaf.eq_ignore_ascii_case("PlayerStart")
+        || leaf.eq_ignore_ascii_case("WillowPlayerStart")
+        || (leaf.len() > "PlayerStart".len()
+            && leaf[leaf.len() - "PlayerStart".len()..].eq_ignore_ascii_case("PlayerStart"))
+}
+
+struct ScannedLevelStations {
+    stations: Vec<PlacedTravelStation>,
+    level_travel_arrivals: Vec<PlacedTravelStation>,
+    player_starts: Vec<PlacedPlayerStart>,
+    station_tags: DetMap<String, Vec<String>>,
+    station_display_names: DetMap<String, String>,
 }
 
 fn scan_level_stations(
@@ -2056,25 +2635,30 @@ fn scan_level_stations(
     level_name: &str,
     open_bounds_pts: &[[f32; 3]],
     closed_bounds_pts: &[[f32; 3]],
-) -> Result<(Vec<PlacedTravelStation>, Vec<PlacedTravelStation>), FastTravelStationError> {
+) -> Result<ScannedLevelStations, FastTravelStationError> {
     let export_count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
     let mut stations = Vec::new();
     let mut level_travel_arrivals = Vec::new();
+    let mut player_starts = Vec::new();
+    let mut station_tags: DetMap<String, Vec<String>> = DetMap::new();
+    let mut station_display_names: DetMap<String, String> = DetMap::new();
     let mut exit_points_by_owner: DetMap<i32, Vec<(i32, StationExitPoint)>> = DetMap::new();
     let mut exit_points_by_index: DetMap<i32, StationExitPoint> = DetMap::new();
 
-    // First pass: decode every `StationTeleporterExitPoint`.
+    // First pass: decode every `StationTeleporterExitPoint` and `PlayerStart` actor.
     for idx in 1..=export_count {
         let Ok(entry) = pkg.object(idx) else {
             continue;
         };
-        if entry.class == 0 {
+        if entry.class == 0 || entry.name.starts_with("Default__") {
             continue;
         }
         let Ok(cls) = pkg.path_of(entry.class) else {
             continue;
         };
-        if cls != STATION_TELEPORTER_EXIT_CLASS {
+        let is_exit = cls == STATION_TELEPORTER_EXIT_CLASS;
+        let is_start = !is_exit && is_player_start_class(&cls);
+        if !is_exit && !is_start {
             continue;
         }
         let Ok(path) = pkg.path_of(idx) else {
@@ -2090,14 +2674,24 @@ fn scan_level_stations(
             continue;
         };
         let rotation = find_rotator_prop(&entries, "Rotation").unwrap_or_default();
-        let owner_ref = find_object_prop(&entries, "Owner").unwrap_or(0);
-        let ep = StationExitPoint::new(path, location, rotation);
-        exit_points_by_index.insert(idx, ep.clone());
-        if owner_ref > 0 {
-            exit_points_by_owner
-                .entry(owner_ref)
-                .or_default()
-                .push((idx, ep));
+        if is_exit {
+            let owner_ref = find_object_prop(&entries, "Owner").unwrap_or(0);
+            let ep = StationExitPoint::new(path, location, rotation);
+            exit_points_by_index.insert(idx, ep.clone());
+            if owner_ref > 0 {
+                exit_points_by_owner
+                    .entry(owner_ref)
+                    .or_default()
+                    .push((idx, ep));
+            }
+        } else {
+            let tag = find_text_prop(&entries, "PlayerStartTag")
+                .or_else(|| find_text_prop(&entries, "Tag"))
+                .map(str::to_string);
+            let start = PlacedPlayerStart::new(level_name, path, tag, location, rotation);
+            if start.is_finite() {
+                player_starts.push(start);
+            }
         }
     }
 
@@ -2107,19 +2701,20 @@ fn scan_level_stations(
         let Ok(entry) = pkg.object(idx) else {
             continue;
         };
-        if entry.class == 0 {
+        if entry.class == 0 || entry.name.starts_with("Default__") {
             continue;
         }
         let Ok(cls) = pkg.path_of(entry.class) else {
             continue;
         };
-        let (is_level_travel, kind) = match cls.as_str() {
-            FAST_TRAVEL_STATION_CLASS => (false, TravelStationKind::FastTravel),
-            RESURRECT_TRAVEL_STATION_CLASS => (false, TravelStationKind::ResurrectCheckpoint),
-            _ if is_level_travel_station_class(&cls) => {
-                (true, TravelStationKind::ResurrectCheckpoint)
-            }
-            _ => continue,
+        let (is_level_travel, kind) = if is_fast_travel_station_class(&cls) {
+            (false, TravelStationKind::FastTravel)
+        } else if is_resurrect_travel_station_class(&cls) {
+            (false, TravelStationKind::ResurrectCheckpoint)
+        } else if is_level_travel_station_class(&cls) {
+            (true, TravelStationKind::ResurrectCheckpoint)
+        } else {
+            continue;
         };
         let Ok(path) = pkg.path_of(idx) else {
             continue;
@@ -2136,14 +2731,67 @@ fn scan_level_stations(
         let rotation = find_rotator_prop(&entries, "Rotation").unwrap_or_default();
         let draw_scale = find_f32_prop(&entries, "DrawScale").unwrap_or(1.0);
         let draw_scale3d = find_vec3_prop(&entries, "DrawScale3D").unwrap_or([1.0, 1.0, 1.0]);
-        let travel_definition = find_object_prop(&entries, "TravelDefinition")
-            .and_then(|r| (r != 0).then(|| pkg.path_of(r).ok()).flatten());
+        let travel_def_ref = find_object_prop(&entries, "TravelDefinition")
+            .filter(|r| *r != 0)
+            .or_else(|| find_object_prop(&entries, "StationDefinition").filter(|r| *r != 0))
+            .or_else(|| find_object_prop(&entries, "TravelStationDefinition").filter(|r| *r != 0));
+        let travel_definition = travel_def_ref
+            .and_then(|r| pkg.path_of(r).ok())
+            .or_else(|| {
+                find_text_prop(&entries, "TravelDefinition")
+                    .or_else(|| find_text_prop(&entries, "StationDefinition"))
+                    .or_else(|| find_text_prop(&entries, "TravelStationDefinition"))
+                    .map(str::to_string)
+            });
         let teleport_dest_ref = find_object_prop(&entries, "TeleportDest").unwrap_or(0);
         let teleport_dest_path = (teleport_dest_ref != 0)
             .then(|| pkg.path_of(teleport_dest_ref).ok())
             .flatten();
         let touch_radius = find_f32_prop(&entries, "StationTouchRadius");
         let touch_height = find_f32_prop(&entries, "StationTouchHeight");
+
+        // Record actor-level tags and optional display name for normalized arrival matching and
+        // proximity discovery (`UNVERIFIED`; lane WD-9).
+        let mut extra_tags = Vec::new();
+        for prop_name in ["Tag", "StationTag", "DestinationTag", "ArrivalTag"] {
+            if let Some(val) = find_text_prop(&entries, prop_name) {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("None") {
+                    extra_tags.push(trimmed.to_string());
+                }
+            }
+        }
+        let mut explicit_display = find_text_prop(&entries, "StationDisplayName")
+            .or_else(|| find_text_prop(&entries, "OutpostDisplayName"))
+            .or_else(|| find_text_prop(&entries, "StationSign"))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("None"));
+        if let Some(def_ref) = travel_def_ref
+            && def_ref > 0
+            && let Some(def_entries) = read_travel_def_props(pkg, def_ref)
+        {
+            if explicit_display.is_none() {
+                explicit_display = find_text_prop(&def_entries, "StationDisplayName")
+                    .or_else(|| find_text_prop(&def_entries, "OutpostDisplayName"))
+                    .or_else(|| find_text_prop(&def_entries, "StationSign"))
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("None"));
+            }
+            if let Some(lvl) = find_text_prop(&def_entries, "StationLevelName")
+                .or_else(|| find_text_prop(&def_entries, "LevelName"))
+            {
+                let trimmed = lvl.trim();
+                if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("None") {
+                    extra_tags.push(trimmed.to_string());
+                }
+            }
+        }
+        if !extra_tags.is_empty() {
+            station_tags.insert(path.clone(), extra_tags);
+        }
+        if let Some(disp) = explicit_display {
+            station_display_names.insert(path.clone(), disp);
+        }
 
         let actor_place = Placement::new(location, rotation, draw_scale, draw_scale3d);
         let comp_place = Placement::new([0.0; 3], Rotator::default(), 1.0, [1.0, 1.0, 1.0]);
@@ -2191,7 +2839,13 @@ fn scan_level_stations(
         }
     }
 
-    Ok((stations, level_travel_arrivals))
+    Ok(ScannedLevelStations {
+        stations,
+        level_travel_arrivals,
+        player_starts,
+        station_tags,
+        station_display_names,
+    })
 }
 
 fn extract_ordered_exit_points(
@@ -3640,6 +4294,44 @@ pub struct MapTransitionRequest {
     pub target_upk_path: PathBuf,
     /// True when the destination resolves to the currently loaded map (in-map warp).
     pub is_same_map: bool,
+}
+
+impl MapTransitionRequest {
+    /// Builds a deterministic [`ArrivalSpawnRequest`] for the destination map from this
+    /// transition request and optional [`CampaignTravelCarryover`] (`UNVERIFIED`; lane WD-9).
+    pub fn to_arrival_spawn_request(
+        &self,
+        source_map: Option<&str>,
+        carryover: Option<&CampaignTravelCarryover>,
+        fallback_spawn: ([f32; 3], f32),
+    ) -> ArrivalSpawnRequest {
+        let carryover_tag = carryover
+            .and_then(|c| c.target_spawn_tag.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let station_tag = {
+            let trimmed = self.target_station_id.trim();
+            (!trimmed.is_empty()).then_some(trimmed)
+        };
+        let arrival_tag = carryover_tag.or(station_tag);
+        let travel_kind = if let Some(tag) = arrival_tag {
+            infer_arrival_travel_kind(tag, source_map.is_some())
+        } else if source_map.is_some() {
+            ArrivalTravelKind::LevelPortal
+        } else {
+            ArrivalTravelKind::FastTravelStation
+        };
+        ArrivalSpawnRequest {
+            target_map: self.target_map_name.clone(),
+            arrival_tag: arrival_tag.map(str::to_string),
+            source_map: source_map
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            travel_kind,
+            fallback_spawn,
+        }
+    }
 }
 
 // ------------------------------------------------------------------------------------------------ map zone profiles & warp sequence state (lane WG1; UNVERIFIED host stand-in)
@@ -5548,6 +6240,13 @@ impl LevelTravelPortal {
         self
     }
 
+    /// Returns the reciprocal arrival spawn tag for walking back from `destination_map` to
+    /// `source_map` through the paired return portal (e.g. `"Glacial_P" -> "SouthernShelf_P"`
+    /// yields `"GlacialFromSouthernShelf"`; `UNVERIFIED`; lane WD-9).
+    pub fn return_arrival_tag(&self) -> String {
+        return_portal_arrival_tag(&self.source_map, &self.destination_map)
+    }
+
     /// Returns true when the portal has finite geometry, a positive bounded trigger radius, and
     /// safe non-empty identifiers.
     pub fn is_valid(&self) -> bool {
@@ -5675,6 +6374,30 @@ impl LevelTravelRequest {
     ) -> Result<MapTransitionRequest, String> {
         let display = map_zone_profile_for(&self.destination_map).display_name;
         plan_fast_travel_transition(current_map, &self.destination_map, &display, cooked_dir)
+    }
+
+    /// Returns the canonical return arrival spawn tag for walking back from `destination_map` to
+    /// `source_map` (`UNVERIFIED`; lane WD-9).
+    pub fn return_arrival_tag(&self, source_map: &str) -> String {
+        return_portal_arrival_tag(source_map, &self.destination_map)
+    }
+
+    /// Builds a portal [`ArrivalSpawnRequest`] carrying this request's exact destination map,
+    /// arrival spawn tag, and `source_map` (`UNVERIFIED`; lane WD-9).
+    pub fn to_arrival_spawn_request(
+        &self,
+        source_map: &str,
+        fallback_spawn: ([f32; 3], f32),
+    ) -> ArrivalSpawnRequest {
+        let tag = {
+            let trimmed = self.destination_spawn_tag.trim();
+            if trimmed.is_empty() {
+                canonical_portal_arrival_tag(source_map, &self.destination_map)
+            } else {
+                trimmed.to_string()
+            }
+        };
+        ArrivalSpawnRequest::for_portal(source_map, &self.destination_map, Some(tag.as_str()), fallback_spawn)
     }
 }
 
@@ -6210,12 +6933,22 @@ pub fn extract_level_travel_portals_from_package(
             continue;
         };
 
-        // Optional linked `LevelTravelStationDefinition` export inside the same package.
-        let travel_def_ref = find_object_prop(&entries, "TravelDefinition").unwrap_or(0);
+        // Optional linked `LevelTravelStationDefinition` / `TravelStationDefinition` export inside
+        // the same package.
+        let travel_def_ref = find_object_prop(&entries, "TravelDefinition")
+            .filter(|r| *r != 0)
+            .or_else(|| find_object_prop(&entries, "StationDefinition").filter(|r| *r != 0))
+            .or_else(|| find_object_prop(&entries, "TravelStationDefinition").filter(|r| *r != 0))
+            .unwrap_or(0);
         let travel_def_path = (travel_def_ref != 0)
             .then(|| pkg.path_of(travel_def_ref).ok())
             .flatten()
-            .or_else(|| find_text_prop(&entries, "TravelDefinition").map(str::to_string));
+            .or_else(|| {
+                find_text_prop(&entries, "TravelDefinition")
+                    .or_else(|| find_text_prop(&entries, "StationDefinition"))
+                    .or_else(|| find_text_prop(&entries, "TravelStationDefinition"))
+                    .map(str::to_string)
+            });
         let def_entries = (travel_def_ref > 0)
             .then(|| read_travel_def_props(pkg, travel_def_ref))
             .flatten();
@@ -6360,6 +7093,8 @@ fn is_level_travel_actor_class(cls: &str) -> bool {
     let leaf = cls.rsplit('.').next().unwrap_or(cls);
     leaf.eq_ignore_ascii_case("LevelTravelStation")
         || leaf.eq_ignore_ascii_case("WillowLevelTravelStation")
+        || leaf.eq_ignore_ascii_case("LevelTravelStationObject")
+        || leaf.eq_ignore_ascii_case("WillowLevelTravelStationObject")
         || leaf.eq_ignore_ascii_case("LevelTravelTrigger")
         || leaf.eq_ignore_ascii_case("WillowLevelTravelTrigger")
 }
@@ -7112,6 +7847,16 @@ pub const VERTICAL_SLICE_TRAVEL_NODES: &[(&str, &str, &str)] = &[
     ("Sanctuary", "Sanctuary", "Sanctuary_P"),
 ];
 
+/// Full opening-campaign Fast Travel spine `(station_id, display_name, map_package_name)` covering
+/// all four Chapter 1-3 + hub maps (`Glacial_P`, `SouthernShelf_P`, `Ice_P` / Three Horns -
+/// Divide, and `Sanctuary_P`; `UNVERIFIED` host stand-in; lane WD-9).
+pub const EARLY_CAMPAIGN_TRAVEL_NODES: &[(&str, &str, &str)] = &[
+    ("GlacialIgloo", "Windshear Waste", "Glacial_P"),
+    ("SouthernShelfTown", "Liar's Berg", "SouthernShelf_P"),
+    ("IceEast", "Three Horns - Divide", "Ice_P"),
+    ("Sanctuary", "Sanctuary", "Sanctuary_P"),
+];
+
 /// Default pedestal deploy / wing-opening duration (seconds) when activating a Fast Travel station
 /// (`UNVERIFIED` host stand-in timing).
 pub const DEFAULT_STATION_DEPLOY_SECS: f32 = 0.45;
@@ -7153,6 +7898,1087 @@ pub struct ArrivalSpawnMatch {
     pub location: [f32; 3],
     pub yaw_deg: f32,
     pub matched_by: ArrivalSpawnMatchKind,
+}
+
+/// Origin category for an [`ArrivalSpawnRequest`] (`UNVERIFIED` host arrival routing; lane WD-9).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ArrivalTravelKind {
+    /// Infers portal vs Fast Travel station preference from `arrival_tag` and `source_map`.
+    #[default]
+    Auto,
+    /// Physical zone-to-zone portal transition (barge, Claptrap's ship, Sanctuary outer gate, etc.).
+    LevelPortal,
+    /// Fast Travel network warp to a discovered Fast Travel station.
+    FastTravelStation,
+}
+
+/// How [`resolve_arrival_spawn`] / [`FastTravelStationsState::resolve_arrival_pose`] chose the
+/// returned [`ArrivalSpawnPose`] (`UNVERIFIED`; lane WD-9).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArrivalSpawnSource {
+    /// Matched a cooked `LevelTravelStation` / `LevelTravelStationObject` gateway for this route.
+    MatchedLevelTravelStation,
+    /// Matched a cooked interactive `FastTravelStation` / `FastTravelStationObject` for this tag.
+    MatchedFastTravelStation,
+    /// Matched a cooked `PlayerStart` / `WillowPlayerStart` actor by tag or path.
+    MatchedPlayerStart,
+    /// Matched an individual `StationTeleporterExitPoint` by exit tag.
+    MatchedExitTag,
+    /// Fell back to the map's primary interactive `FastTravelStation` exit `0` / pedestal.
+    PrimaryFastTravelFallback,
+    /// Fell back to a resurrect-capable checkpoint station's first finite exit point.
+    ResurrectCheckpointFallback,
+    /// Fell back to the caller-supplied (and finite-sanitized) `fallback_spawn`.
+    CallerFallback,
+}
+
+/// Input parameters for deterministic cross-map arrival spawn resolution (`UNVERIFIED`; lane WD-9).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArrivalSpawnRequest {
+    /// Target persistent map name or alias (e.g. `"SouthernShelf_P"`, `"Ice_P"`, `"Sanctuary_P"`).
+    pub target_map: String,
+    /// Optional arrival portal tag or Fast Travel station identifier
+    /// (e.g. `"SouthernShelfFromGlacial"`, `"IceFromSouthernShelf"`, `"SanctuaryFromIce"`,
+    /// `"GlacialFromSouthernShelf"`, `"SouthernShelfTown"`, `"Sanctuary"`).
+    pub arrival_tag: Option<String>,
+    /// Optional source map stem for bidirectional portal transitions (used to derive a canonical
+    /// arrival tag when `arrival_tag` is absent).
+    pub source_map: Option<String>,
+    /// Distinguishes physical level-portal arrivals from Fast Travel station warps.
+    pub travel_kind: ArrivalTravelKind,
+    /// Caller fallback `(location_uu, yaw_deg)` used only when no cooked station or `PlayerStart`
+    /// spawn exists on the target map.
+    pub fallback_spawn: ([f32; 3], f32),
+}
+
+impl ArrivalSpawnRequest {
+    /// Creates an [`ArrivalSpawnRequest`] with automatic portal vs Fast Travel tag detection.
+    pub fn new(
+        target_map: impl Into<String>,
+        arrival_tag: Option<&str>,
+        fallback_spawn: ([f32; 3], f32),
+    ) -> Self {
+        Self {
+            target_map: target_map.into(),
+            arrival_tag: arrival_tag
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            source_map: None,
+            travel_kind: ArrivalTravelKind::Auto,
+            fallback_spawn,
+        }
+    }
+
+    /// Creates a physical zone-portal [`ArrivalSpawnRequest`] from `source_map` into `target_map`.
+    /// When `arrival_tag` is `None`, automatically derives the canonical bidirectional portal tag
+    /// via [`canonical_portal_arrival_tag`].
+    pub fn for_portal(
+        source_map: impl Into<String>,
+        target_map: impl Into<String>,
+        arrival_tag: Option<&str>,
+        fallback_spawn: ([f32; 3], f32),
+    ) -> Self {
+        let src = source_map.into();
+        let dst = target_map.into();
+        let tag = arrival_tag
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                (!src.trim().is_empty() && !dst.trim().is_empty())
+                    .then(|| canonical_portal_arrival_tag(&src, &dst))
+            });
+        Self {
+            target_map: dst,
+            arrival_tag: tag,
+            source_map: (!src.trim().is_empty()).then_some(src),
+            travel_kind: ArrivalTravelKind::LevelPortal,
+            fallback_spawn,
+        }
+    }
+
+    /// Creates a Fast Travel station [`ArrivalSpawnRequest`] targeting `station_id` on `target_map`.
+    pub fn for_fast_travel(
+        target_map: impl Into<String>,
+        station_id: Option<&str>,
+        fallback_spawn: ([f32; 3], f32),
+    ) -> Self {
+        Self {
+            target_map: target_map.into(),
+            arrival_tag: station_id
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string),
+            source_map: None,
+            travel_kind: ArrivalTravelKind::FastTravelStation,
+            fallback_spawn,
+        }
+    }
+}
+
+/// Deterministic, finite-validated arrival spawn pose produced by [`resolve_arrival_spawn`] and
+/// [`FastTravelStationsState::resolve_arrival_pose`] (`UNVERIFIED`; lane WD-9).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArrivalSpawnPose {
+    /// Canonical target map stem without `.upk` (e.g. `"SouthernShelf_P"`).
+    pub target_map: String,
+    /// World-space arrival coordinates `[x, y, z]` in Unreal units (guaranteed finite).
+    pub location: [f32; 3],
+    /// Facing yaw in degrees `[0.0, 360.0)` (guaranteed finite).
+    pub yaw_deg: f32,
+    /// UE3 rotator corresponding to `yaw_deg`.
+    pub rotation: Rotator,
+    /// Matched cooked station or `PlayerStart` actor path, if resolved from loaded map data.
+    pub matched_actor_path: Option<String>,
+    /// Matched `StationTeleporterExitPoint` path, if resolved from a station exit point.
+    pub matched_exit_path: Option<String>,
+    /// Effective arrival tag used during resolution, if any.
+    pub resolved_tag: Option<String>,
+    /// Resolution strategy that selected this pose.
+    pub source: ArrivalSpawnSource,
+}
+
+/// Clean, deterministic arrival-spawn resolution across `Glacial_P`, `SouthernShelf_P`, `Ice_P`
+/// (`Three Horns - Divide`), `Sanctuary_P`, and any synthetic map (`UNVERIFIED` host stand-in;
+/// lane WD-9).
+///
+/// Resolves exact matching cooked destination `PlayerStart` / `FastTravelStation` /
+/// `LevelTravelStation` spawn poses + facing yaw using normalized station/portal tag matching,
+/// falling back safely to the map's primary station / `PlayerStart` / sanitized `fallback_spawn`
+/// when `arrival_tag` is absent or unmatched.
+pub fn resolve_arrival_spawn(
+    stations: &FastTravelStationsState,
+    target_map: &str,
+    arrival_tag: Option<&str>,
+    fallback_spawn: ([f32; 3], f32),
+) -> ArrivalSpawnPose {
+    let request = ArrivalSpawnRequest::new(target_map, arrival_tag, fallback_spawn);
+    stations.resolve_arrival_pose(&request)
+}
+
+/// Normalizes an arrival/station/portal tag into lowercase ASCII alphanumeric form for
+/// punctuation- and case-insensitive matching (`"Three Horns - Divide"` -> `"threehornsdivide"`;
+/// `UNVERIFIED`; lane WD-9).
+pub fn normalize_arrival_tag(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+/// Derives the canonical portal arrival tag on `destination_map` when arriving from `source_map`
+/// (e.g. `("Glacial_P", "SouthernShelf_P") -> "SouthernShelfFromGlacial"`,
+/// `("SouthernShelf_P", "Glacial_P") -> "GlacialFromSouthernShelf"`; `UNVERIFIED`; lane WD-9).
+pub fn canonical_portal_arrival_tag(source_map: &str, destination_map: &str) -> String {
+    let src_canon = canonicalize_portal_map_stem(source_map);
+    let dst_canon = canonicalize_portal_map_stem(destination_map);
+    let src_base = strip_ascii_suffix_ignore_case(&src_canon, "_P").unwrap_or(&src_canon);
+    let dst_base = strip_ascii_suffix_ignore_case(&dst_canon, "_P").unwrap_or(&dst_canon);
+    format!("{dst_base}From{src_base}")
+}
+
+/// Derives the reciprocal return portal arrival tag for walking back from `destination_map` to
+/// `source_map` (`UNVERIFIED`; lane WD-9).
+pub fn return_portal_arrival_tag(source_map: &str, destination_map: &str) -> String {
+    canonical_portal_arrival_tag(destination_map, source_map)
+}
+
+/// Derives the reciprocal return arrival tag for `arrival_tag` when standing on `current_map`
+/// (e.g. arriving on `SouthernShelf_P` via `"SouthernShelfFromGlacial"` or
+/// `"WaterfrontToGlacial"` yields `Some("GlacialFromSouthernShelf")`; `UNVERIFIED`; lane WD-9).
+pub fn inverse_arrival_tag(arrival_tag: &str, current_map: &str) -> Option<String> {
+    let trimmed = arrival_tag.trim();
+    if trimmed.is_empty() || has_unsafe_path_chars(trimmed) {
+        return None;
+    }
+    let clean = strip_station_tag_prefix(trimmed);
+    let leaf = clean.rsplit('.').next().unwrap_or(clean);
+    if let Some((dst_tok, src_tok)) = split_dest_from_src(leaf) {
+        return Some(canonical_portal_arrival_tag(dst_tok, src_tok));
+    }
+    if let Some((a_tok, b_tok)) = split_a_to_b(leaf) {
+        let cur = canonicalize_portal_map_stem(current_map);
+        let a_map = resolve_route_endpoint_map(a_tok);
+        let b_map = resolve_route_endpoint_map(b_tok);
+        if let (Some(am), Some(bm)) = (a_map, b_map) {
+            if am.eq_ignore_ascii_case(&cur) {
+                return Some(canonical_portal_arrival_tag(&am, &bm));
+            }
+            if bm.eq_ignore_ascii_case(&cur) {
+                return Some(canonical_portal_arrival_tag(&bm, &am));
+            }
+            return Some(canonical_portal_arrival_tag(&bm, &am));
+        }
+    }
+    None
+}
+
+struct BidirectionalPortalRoute {
+    target_map: &'static str,
+    source_map: &'static str,
+    canonical_tag: &'static str,
+    aliases: &'static [&'static str],
+}
+
+/// Canonical bidirectional portal routes across the opening BL2 campaign spine (`Glacial_P` <->
+/// `SouthernShelf_P` <-> `Ice_P` <-> `Sanctuary_P`, plus `Frost_P` links; `UNVERIFIED` host
+/// stand-in; map/station object names permitted per `AGENTS.md` rule 1).
+const BIDIRECTIONAL_PORTAL_ROUTES: &[BidirectionalPortalRoute] = &[
+    BidirectionalPortalRoute {
+        target_map: "SouthernShelf_P",
+        source_map: "Glacial_P",
+        canonical_tag: "SouthernShelfFromGlacial",
+        aliases: &[
+            "SouthernShelfFromGlacial",
+            "WaterfrontToGlacial",
+            "SouthernShelfToGlacial",
+            "GlacialToWaterfront",
+            "GlacialToSouthernShelf",
+            "WaterfrontFromGlacial",
+            "BargeArrival",
+            "WaterfrontDock",
+        ],
+    },
+    BidirectionalPortalRoute {
+        target_map: "Glacial_P",
+        source_map: "SouthernShelf_P",
+        canonical_tag: "GlacialFromSouthernShelf",
+        aliases: &[
+            "GlacialFromSouthernShelf",
+            "GlacialToWaterfront",
+            "GlacialToSouthernShelf",
+            "GlacialFromWaterfront",
+            "WaterfrontToGlacial",
+            "SouthernShelfToGlacial",
+            "BargeExit",
+        ],
+    },
+    BidirectionalPortalRoute {
+        target_map: "Ice_P",
+        source_map: "SouthernShelf_P",
+        canonical_tag: "IceFromSouthernShelf",
+        aliases: &[
+            "IceFromSouthernShelf",
+            "IceEastToWaterfront",
+            "IceToWaterfront",
+            "IceEastToSouthernShelf",
+            "IceToSouthernShelf",
+            "IceFromWaterfront",
+            "SouthernShelfToIce",
+            "SouthernShelfShipToIce",
+            "WaterfrontToIce",
+            "WaterfrontToIceEast",
+            "ClaptrapShipArrival",
+        ],
+    },
+    BidirectionalPortalRoute {
+        target_map: "SouthernShelf_P",
+        source_map: "Ice_P",
+        canonical_tag: "SouthernShelfFromIce",
+        aliases: &[
+            "SouthernShelfFromIce",
+            "WaterfrontToIce",
+            "WaterfrontToIceEast",
+            "SouthernShelfToIce",
+            "SouthernShelfToIceEast",
+            "SouthernShelfShipToIce",
+            "IceToWaterfront",
+            "IceEastToWaterfront",
+            "IceToSouthernShelf",
+            "ClaptrapShipDock",
+        ],
+    },
+    BidirectionalPortalRoute {
+        target_map: "Sanctuary_P",
+        source_map: "Ice_P",
+        canonical_tag: "SanctuaryFromIce",
+        aliases: &[
+            "SanctuaryFromIce",
+            "SanctuaryToIce",
+            "SanctuaryToIceEast",
+            "IceToSanctuary",
+            "IceEastToSanctuary",
+            "SanctuaryOuterGate",
+        ],
+    },
+    BidirectionalPortalRoute {
+        target_map: "Ice_P",
+        source_map: "Sanctuary_P",
+        canonical_tag: "IceFromSanctuary",
+        aliases: &[
+            "IceFromSanctuary",
+            "IceToSanctuary",
+            "IceEastToSanctuary",
+            "SanctuaryToIce",
+            "SanctuaryToIceEast",
+            "SanctuaryGateExit",
+            "SanctuaryOuterGate",
+        ],
+    },
+    BidirectionalPortalRoute {
+        target_map: "Frost_P",
+        source_map: "SouthernShelf_P",
+        canonical_tag: "FrostFromSouthernShelf",
+        aliases: &[
+            "FrostFromSouthernShelf",
+            "FrostToWaterfront",
+            "IceWestToWaterfront",
+            "FrostToSouthernShelf",
+            "SouthernShelfToFrost",
+            "WaterfrontToFrost",
+        ],
+    },
+    BidirectionalPortalRoute {
+        target_map: "SouthernShelf_P",
+        source_map: "Frost_P",
+        canonical_tag: "SouthernShelfFromFrost",
+        aliases: &[
+            "SouthernShelfFromFrost",
+            "WaterfrontToFrost",
+            "WaterfrontToIceWest",
+            "SouthernShelfToFrost",
+            "FrostToWaterfront",
+            "FrostToSouthernShelf",
+        ],
+    },
+    BidirectionalPortalRoute {
+        target_map: "Frost_P",
+        source_map: "Ice_P",
+        canonical_tag: "FrostFromIce",
+        aliases: &[
+            "FrostFromIce",
+            "FrostToIce",
+            "FrostToIceEast",
+            "IceWestToIceEast",
+            "IceWestToIce",
+            "IceToFrost",
+        ],
+    },
+    BidirectionalPortalRoute {
+        target_map: "Ice_P",
+        source_map: "Frost_P",
+        canonical_tag: "IceFromFrost",
+        aliases: &[
+            "IceFromFrost",
+            "IceToFrost",
+            "IceEastToFrost",
+            "IceEastToIceWest",
+            "IceToIceWest",
+            "FrostToIce",
+        ],
+    },
+];
+
+fn strip_station_tag_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    for prefix in [
+        "fast_travel:",
+        "fasttravel:",
+        "ft:",
+        "portal:",
+        "spawn:",
+        "station_",
+        "station:",
+    ] {
+        if trimmed.len() > prefix.len()
+            && trimmed.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+        {
+            return trimmed[prefix.len()..].trim();
+        }
+    }
+    trimmed
+}
+
+fn split_dest_from_src(token: &str) -> Option<(&str, &str)> {
+    let lower = token.to_ascii_lowercase();
+    if let Some(pos) = lower.find("_from_") {
+        let dst = trim_trailing_digits_underscore(&token[..pos]);
+        let src = trim_trailing_digits_underscore(&token[pos + 6..]);
+        if !dst.is_empty() && !src.is_empty() {
+            return Some((dst, src));
+        }
+    }
+    let bytes = token.as_bytes();
+    for i in 1..bytes.len().saturating_sub(4) {
+        if bytes[i] == b'F'
+            && bytes[i + 1] == b'r'
+            && bytes[i + 2] == b'o'
+            && bytes[i + 3] == b'm'
+            && bytes[i + 4].is_ascii_uppercase()
+        {
+            let dst = trim_trailing_digits_underscore(token.get(..i)?);
+            let src = trim_trailing_digits_underscore(token.get(i + 4..)?);
+            if !dst.is_empty() && !src.is_empty() {
+                return Some((dst, src));
+            }
+        }
+    }
+    None
+}
+
+fn split_a_to_b(token: &str) -> Option<(&str, &str)> {
+    let lower = token.to_ascii_lowercase();
+    if let Some(pos) = lower.find("_to_") {
+        let a = trim_trailing_digits_underscore(&token[..pos]);
+        let b = trim_trailing_digits_underscore(&token[pos + 4..]);
+        if !a.is_empty() && !b.is_empty() {
+            return Some((a, b));
+        }
+    }
+    let bytes = token.as_bytes();
+    for i in 1..bytes.len().saturating_sub(2) {
+        if bytes[i] == b'T'
+            && bytes[i + 1] == b'o'
+            && bytes[i + 2].is_ascii_uppercase()
+        {
+            let a = trim_trailing_digits_underscore(token.get(..i)?);
+            let b = trim_trailing_digits_underscore(token.get(i + 2..)?);
+            if !a.is_empty() && !b.is_empty() {
+                return Some((a, b));
+            }
+        }
+    }
+    None
+}
+
+fn resolve_route_endpoint_map(token: &str) -> Option<String> {
+    let cleaned = trim_trailing_digits_underscore(token.trim());
+    if cleaned.is_empty() {
+        return None;
+    }
+    if let Some(alias) = lookup_portal_destination_alias(cleaned) {
+        return Some(alias.to_string());
+    }
+    if let Some(spec) = lookup_known_zone_spec(cleaned) {
+        return Some(spec.map_stem.to_string());
+    }
+    if let Some(known) = lookup_known_station_map(cleaned) {
+        return Some(known.to_string());
+    }
+    if is_safe_package_stem(cleaned) {
+        if strip_ascii_suffix_ignore_case(cleaned, "_P").is_some() {
+            Some(normalize_map_stem_casing(cleaned))
+        } else {
+            Some(format!("{cleaned}_P"))
+        }
+    } else {
+        None
+    }
+}
+
+fn infer_arrival_travel_kind(arrival_tag: &str, has_source_map: bool) -> ArrivalTravelKind {
+    let trimmed = arrival_tag.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("fast_travel:")
+        || lower.starts_with("fasttravel:")
+        || lower.starts_with("ft:")
+        || lower.starts_with("station_")
+        || lower.starts_with("station:")
+        || lower.contains("fasttravelstation")
+    {
+        return ArrivalTravelKind::FastTravelStation;
+    }
+    if lower.starts_with("portal:")
+        || lower.contains("leveltravelstation")
+        || split_dest_from_src(trimmed.rsplit('.').next().unwrap_or(trimmed)).is_some()
+        || split_a_to_b(trimmed.rsplit('.').next().unwrap_or(trimmed)).is_some()
+    {
+        return ArrivalTravelKind::LevelPortal;
+    }
+    let stripped = strip_station_tag_prefix(trimmed);
+    if EARLY_CAMPAIGN_TRAVEL_NODES.iter().any(|&(sid, disp, _)| {
+        sid.eq_ignore_ascii_case(stripped) || disp.eq_ignore_ascii_case(stripped)
+    }) || KNOWN_STATION_TO_MAP
+        .iter()
+        .any(|&(sid, _)| sid.eq_ignore_ascii_case(stripped))
+    {
+        return ArrivalTravelKind::FastTravelStation;
+    }
+    if has_source_map {
+        ArrivalTravelKind::LevelPortal
+    } else {
+        ArrivalTravelKind::Auto
+    }
+}
+
+fn expand_arrival_candidate_tokens(
+    target_map: &str,
+    arrival_tag: Option<&str>,
+    source_map: Option<&str>,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push_unique = |tok: &str| {
+        let trimmed = tok.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let norm = normalize_arrival_tag(trimmed);
+        if norm.is_empty() {
+            return;
+        }
+        if !out
+            .iter()
+            .any(|existing| normalize_arrival_tag(existing) == norm)
+        {
+            out.push(trimmed.to_string());
+        }
+    };
+
+    let canonical_target = canonicalize_portal_map_stem(target_map);
+    let canonical_source = source_map
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(canonicalize_portal_map_stem);
+
+    if let Some(raw) = arrival_tag.map(str::trim).filter(|s| !s.is_empty()) {
+        push_unique(raw);
+        let stripped = strip_station_tag_prefix(raw);
+        push_unique(stripped);
+        let leaf = stripped.rsplit('.').next().unwrap_or(stripped);
+        push_unique(leaf);
+
+        // Match against canonical bidirectional portal route aliases first.
+        let leaf_norm = normalize_arrival_tag(leaf);
+        for route in BIDIRECTIONAL_PORTAL_ROUTES {
+            if !route.target_map.eq_ignore_ascii_case(&canonical_target) {
+                continue;
+            }
+            if route
+                .aliases
+                .iter()
+                .any(|a| normalize_arrival_tag(a) == leaf_norm)
+            {
+                push_unique(route.canonical_tag);
+                for &alias in route.aliases {
+                    push_unique(alias);
+                }
+            }
+        }
+
+        // Generic `<Dest>From<Src>` expansion for arbitrary/synthetic maps.
+        if let Some((dst_tok, src_tok)) = split_dest_from_src(leaf) {
+            push_unique(&format!("{dst_tok}From{src_tok}"));
+            push_unique(&format!("{dst_tok}To{src_tok}"));
+            push_unique(&format!("{src_tok}To{dst_tok}"));
+            if let (Some(dm), Some(sm)) = (
+                resolve_route_endpoint_map(dst_tok),
+                resolve_route_endpoint_map(src_tok),
+            ) {
+                let d_base = strip_ascii_suffix_ignore_case(&dm, "_P").unwrap_or(&dm);
+                let s_base = strip_ascii_suffix_ignore_case(&sm, "_P").unwrap_or(&sm);
+                push_unique(&format!("{d_base}From{s_base}"));
+                push_unique(&format!("{d_base}To{s_base}"));
+                push_unique(&format!("{s_base}To{d_base}"));
+            }
+        } else if let Some((a_tok, b_tok)) = split_a_to_b(leaf) {
+            // Generic `<A>To<B>` expansion (handles cooked `WaterfrontToGlacial` / `GlacialToWaterfront`).
+            push_unique(&format!("{a_tok}To{b_tok}"));
+            push_unique(&format!("{b_tok}To{a_tok}"));
+            if let (Some(am), Some(bm)) = (
+                resolve_route_endpoint_map(a_tok),
+                resolve_route_endpoint_map(b_tok),
+            ) {
+                let a_base = strip_ascii_suffix_ignore_case(&am, "_P").unwrap_or(&am);
+                let b_base = strip_ascii_suffix_ignore_case(&bm, "_P").unwrap_or(&bm);
+                if am.eq_ignore_ascii_case(&canonical_target) {
+                    push_unique(&format!("{a_base}From{b_base}"));
+                } else if bm.eq_ignore_ascii_case(&canonical_target) {
+                    push_unique(&format!("{b_base}From{a_base}"));
+                }
+                push_unique(&format!("{a_base}To{b_base}"));
+                push_unique(&format!("{b_base}To{a_base}"));
+            }
+        }
+
+        // Fast Travel station alias expansion (e.g. "Liar's Berg" <-> "SouthernShelfTown").
+        for &(sid, display, map_stem) in EARLY_CAMPAIGN_TRAVEL_NODES {
+            let matches_node = normalize_arrival_tag(sid) == leaf_norm
+                || normalize_arrival_tag(display) == leaf_norm;
+            if matches_node && map_stem.eq_ignore_ascii_case(&canonical_target) {
+                push_unique(sid);
+                push_unique(display);
+                if let Some(base) = strip_ascii_suffix_ignore_case(map_stem, "_P") {
+                    push_unique(base);
+                }
+            }
+        }
+    }
+
+    // If source_map is known, also include the canonical route aliases for `(source_map -> target_map)`.
+    if let Some(ref src) = canonical_source
+        && !src.eq_ignore_ascii_case(&canonical_target)
+    {
+        let canon = canonical_portal_arrival_tag(src, &canonical_target);
+        push_unique(&canon);
+        for route in BIDIRECTIONAL_PORTAL_ROUTES {
+            if route.target_map.eq_ignore_ascii_case(&canonical_target)
+                && route.source_map.eq_ignore_ascii_case(src)
+            {
+                for &alias in route.aliases {
+                    push_unique(alias);
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn normalize_yaw_deg_0_360(yaw_deg: f32) -> f32 {
+    if !yaw_deg.is_finite() {
+        return 0.0;
+    }
+    let mut out = (((f64::from(yaw_deg) % 360.0) + 360.0) % 360.0) as f32;
+    if !out.is_finite() || out >= 360.0 || out == 0.0 {
+        out = 0.0;
+    }
+    out
+}
+
+fn rotator_from_yaw_deg(yaw_deg: f32) -> Rotator {
+    let norm = normalize_yaw_deg_0_360(yaw_deg);
+    let yaw_ru = (f64::from(norm) * (65536.0 / 360.0)).round() as i32;
+    Rotator::new(0, yaw_ru.rem_euclid(65536), 0)
+}
+
+fn sanitize_fallback_spawn(target_map: &str, fallback: ([f32; 3], f32)) -> ([f32; 3], f32) {
+    let loc = if fallback.0.iter().all(|c| c.is_finite()) {
+        fallback.0
+    } else if let Some(zone) = campaign_zone_for_map(target_map) {
+        [
+            zone.fallback_spawn_uu[0] as f32,
+            zone.fallback_spawn_uu[1] as f32,
+            zone.fallback_spawn_uu[2] as f32,
+        ]
+    } else {
+        [0.0, 0.0, 128.0]
+    };
+    let yaw = normalize_yaw_deg_0_360(fallback.1);
+    (loc, yaw)
+}
+
+fn player_start_matches_token(ps: &PlacedPlayerStart, token: &str, allow_substring: bool) -> bool {
+    let target_norm = normalize_arrival_tag(strip_station_tag_prefix(token));
+    if target_norm.is_empty() {
+        return false;
+    }
+    let check = |raw: &str| -> bool {
+        let leaf = raw.rsplit('.').next().unwrap_or(raw);
+        let full_norm = normalize_arrival_tag(raw);
+        let leaf_norm = normalize_arrival_tag(leaf);
+        if full_norm == target_norm || leaf_norm == target_norm {
+            return true;
+        }
+        allow_substring && target_norm.len() >= 6 && leaf_norm.contains(&target_norm)
+    };
+    ps.tag.as_deref().is_some_and(check) || check(&ps.path)
+}
+
+fn exit_matches_normalized_token(
+    exit: &StationExitPoint,
+    token: &str,
+    allow_substring: bool,
+) -> bool {
+    if exit_matches_tag(exit, token) {
+        return true;
+    }
+    let target_norm = normalize_arrival_tag(strip_station_tag_prefix(token));
+    if target_norm.is_empty() {
+        return false;
+    }
+    let leaf = exit.path.rsplit('.').next().unwrap_or(&exit.path);
+    let leaf_norm = normalize_arrival_tag(leaf);
+    leaf_norm == target_norm
+        || (allow_substring && target_norm.len() >= 6 && leaf_norm.contains(&target_norm))
+}
+
+fn station_matches_token_exact_or_sub(
+    state: &FastTravelStationsState,
+    station: &PlacedTravelStation,
+    token: &str,
+    allow_substring: bool,
+) -> bool {
+    if station_matches_identifier(station, token) {
+        return true;
+    }
+    let target_norm = normalize_arrival_tag(strip_station_tag_prefix(token));
+    if target_norm.is_empty() {
+        return false;
+    }
+    let check = |raw: &str| -> bool {
+        let leaf = raw.rsplit('.').next().unwrap_or(raw);
+        let full_norm = normalize_arrival_tag(raw);
+        let leaf_norm = normalize_arrival_tag(leaf);
+        let leaf_no_p = strip_ascii_suffix_ignore_case(leaf, "_P")
+            .map(normalize_arrival_tag)
+            .unwrap_or_default();
+        if full_norm == target_norm
+            || leaf_norm == target_norm
+            || (!leaf_no_p.is_empty() && leaf_no_p == target_norm)
+        {
+            return true;
+        }
+        allow_substring && target_norm.len() >= 6 && leaf_norm.contains(&target_norm)
+    };
+    if check(&station.path)
+        || station.travel_definition.as_deref().is_some_and(check)
+        || station.teleport_dest_path.as_deref().is_some_and(check)
+    {
+        return true;
+    }
+    if let Some(tags) = state.station_tags.get(&station.path)
+        && tags.iter().any(|t| check(t))
+    {
+        return true;
+    }
+    if let Some(display) = state.station_display_names.get(&station.path)
+        && check(display)
+    {
+        return true;
+    }
+    false
+}
+
+fn pose_from_station(
+    canonical_target: &str,
+    station: &PlacedTravelStation,
+    source: ArrivalSpawnSource,
+    resolved_tag: Option<String>,
+) -> Option<ArrivalSpawnPose> {
+    if let Some(exit) = station.exit_points.iter().find(|e| is_finite_exit_point(e)) {
+        let yaw_deg = normalize_yaw_deg_0_360(exit.yaw_deg);
+        return Some(ArrivalSpawnPose {
+            target_map: canonical_target.to_string(),
+            location: exit.location,
+            yaw_deg,
+            rotation: exit.rotation,
+            matched_actor_path: Some(station.path.clone()),
+            matched_exit_path: Some(exit.path.clone()),
+            resolved_tag,
+            source,
+        });
+    }
+    if station.location.iter().all(|c| c.is_finite()) {
+        let yaw = station.yaw_deg();
+        if yaw.is_finite() {
+            let yaw_deg = normalize_yaw_deg_0_360(yaw);
+            return Some(ArrivalSpawnPose {
+                target_map: canonical_target.to_string(),
+                location: station.location,
+                yaw_deg,
+                rotation: station.rotation,
+                matched_actor_path: Some(station.path.clone()),
+                matched_exit_path: None,
+                resolved_tag,
+                source,
+            });
+        }
+    }
+    None
+}
+
+fn pose_from_exit(
+    canonical_target: &str,
+    station: &PlacedTravelStation,
+    exit: &StationExitPoint,
+    source: ArrivalSpawnSource,
+    resolved_tag: Option<String>,
+) -> ArrivalSpawnPose {
+    let yaw_deg = normalize_yaw_deg_0_360(exit.yaw_deg);
+    ArrivalSpawnPose {
+        target_map: canonical_target.to_string(),
+        location: exit.location,
+        yaw_deg,
+        rotation: exit.rotation,
+        matched_actor_path: Some(station.path.clone()),
+        matched_exit_path: Some(exit.path.clone()),
+        resolved_tag,
+        source,
+    }
+}
+
+fn pose_from_player_start(
+    canonical_target: &str,
+    ps: &PlacedPlayerStart,
+    resolved_tag: Option<String>,
+) -> ArrivalSpawnPose {
+    let yaw_deg = normalize_yaw_deg_0_360(ps.yaw_deg);
+    ArrivalSpawnPose {
+        target_map: canonical_target.to_string(),
+        location: ps.location,
+        yaw_deg,
+        rotation: ps.rotation,
+        matched_actor_path: Some(ps.path.clone()),
+        matched_exit_path: None,
+        resolved_tag,
+        source: ArrivalSpawnSource::MatchedPlayerStart,
+    }
+}
+
+fn resolve_arrival_pose_inner(
+    state: &FastTravelStationsState,
+    request: &ArrivalSpawnRequest,
+) -> ArrivalSpawnPose {
+    let canonical_target = canonicalize_portal_map_stem(&request.target_map);
+    let clean_tag = request
+        .arrival_tag
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !has_unsafe_path_chars(s));
+    let clean_source = request
+        .source_map
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !has_unsafe_path_chars(s));
+
+    let effective_kind = match request.travel_kind {
+        ArrivalTravelKind::Auto => match clean_tag {
+            Some(tag) => infer_arrival_travel_kind(tag, clean_source.is_some()),
+            None if clean_source.is_some() => ArrivalTravelKind::LevelPortal,
+            None => ArrivalTravelKind::Auto,
+        },
+        other => other,
+    };
+
+    let candidate_tokens =
+        expand_arrival_candidate_tokens(&canonical_target, clean_tag, clean_source);
+    let resolved_tag = clean_tag
+        .map(str::to_string)
+        .or_else(|| candidate_tokens.first().cloned());
+
+    // Helper: search a station slice for matching exit tags or station identifiers (exact pass
+    // first, then substring pass so exact route/station names always win).
+    let search_stations = |list: &[PlacedTravelStation],
+                           only_fast_travel: bool,
+                           match_source: ArrivalSpawnSource|
+     -> Option<ArrivalSpawnPose> {
+        for allow_sub in [false, true] {
+            for tok in &candidate_tokens {
+                // 1. Check explicit exit-point tags on matching stations.
+                for st in list {
+                    if only_fast_travel && !st.kind.is_fast_travel() {
+                        continue;
+                    }
+                    if let Some(exit) = st
+                        .exit_points
+                        .iter()
+                        .find(|e| is_finite_exit_point(e) && exit_matches_normalized_token(e, tok, allow_sub))
+                    {
+                        return Some(pose_from_exit(
+                            &canonical_target,
+                            st,
+                            exit,
+                            ArrivalSpawnSource::MatchedExitTag,
+                            resolved_tag.clone(),
+                        ));
+                    }
+                }
+                // 2. Check station path / TravelDefinition / TeleportDest / Tag.
+                for st in list {
+                    if only_fast_travel && !st.kind.is_fast_travel() {
+                        continue;
+                    }
+                    if station_matches_token_exact_or_sub(state, st, tok, allow_sub)
+                        && let Some(pose) =
+                            pose_from_station(&canonical_target, st, match_source, resolved_tag.clone())
+                    {
+                        return Some(pose);
+                    }
+                }
+            }
+        }
+        None
+    };
+
+    let search_player_starts = || -> Option<ArrivalSpawnPose> {
+        for allow_sub in [false, true] {
+            for tok in &candidate_tokens {
+                if let Some(ps) = state
+                    .player_starts
+                    .iter()
+                    .find(|p| p.is_finite() && player_start_matches_token(p, tok, allow_sub))
+                {
+                    return Some(pose_from_player_start(
+                        &canonical_target,
+                        ps,
+                        resolved_tag.clone(),
+                    ));
+                }
+            }
+        }
+        None
+    };
+
+    if !candidate_tokens.is_empty() {
+        match effective_kind {
+            ArrivalTravelKind::LevelPortal => {
+                // 1. Prefer cooked `LevelTravelStation` arrival gateways first.
+                if let Some(pose) = search_stations(
+                    &state.level_travel_arrivals,
+                    false,
+                    ArrivalSpawnSource::MatchedLevelTravelStation,
+                ) {
+                    return pose;
+                }
+                // 2. Next check tagged cooked `PlayerStart`s (e.g. `PlayerStartTag = SouthernShelfFromGlacial`).
+                if let Some(pose) = search_player_starts() {
+                    return pose;
+                }
+                // 3. Next check placed `stations` (in case a level travel entry or tagged exit
+                //    was passed in `from_stations`).
+                if let Some(pose) = search_stations(
+                    &state.stations,
+                    false,
+                    ArrivalSpawnSource::MatchedLevelTravelStation,
+                ) {
+                    return pose;
+                }
+                // 4. For Windshear Waste -> Southern Shelf specifically, allow `LevelTravelStation_0`
+                //    dock fallback if `WaterfrontToGlacial` tag wasn't set on the actor.
+                let is_shelf_from_glacial = is_southern_shelf_map_name(&canonical_target)
+                    && candidate_tokens.iter().any(|t| {
+                        let n = normalize_arrival_tag(t);
+                        n == "southernshelffromglacial" || n == "waterfronttoglacial"
+                    });
+                if is_shelf_from_glacial
+                    && let Some(m) = state.southern_shelf_preferred_arrival_match()
+                {
+                    let yaw_deg = normalize_yaw_deg_0_360(m.yaw_deg);
+                    return ArrivalSpawnPose {
+                        target_map: canonical_target,
+                        location: m.location,
+                        yaw_deg,
+                        rotation: rotator_from_yaw_deg(yaw_deg),
+                        matched_actor_path: Some(m.station_path),
+                        matched_exit_path: m.exit_point_path,
+                        resolved_tag,
+                        source: ArrivalSpawnSource::MatchedLevelTravelStation,
+                    };
+                }
+            }
+            ArrivalTravelKind::FastTravelStation => {
+                // 1. Prefer interactive `TravelStationKind::FastTravel` stations first so Fast
+                //    Travel warps never land at a zone-border `LevelTravelStation` dock!
+                if let Some(pose) = search_stations(
+                    &state.stations,
+                    true,
+                    ArrivalSpawnSource::MatchedFastTravelStation,
+                ) {
+                    return pose;
+                }
+                // 2. Next check tagged `PlayerStart`s.
+                if let Some(pose) = search_player_starts() {
+                    return pose;
+                }
+                // 3. Next check remaining stations / level-travel arrivals.
+                if let Some(pose) = search_stations(
+                    &state.stations,
+                    false,
+                    ArrivalSpawnSource::MatchedFastTravelStation,
+                ) {
+                    return pose;
+                }
+                if let Some(pose) = search_stations(
+                    &state.level_travel_arrivals,
+                    false,
+                    ArrivalSpawnSource::MatchedLevelTravelStation,
+                ) {
+                    return pose;
+                }
+            }
+            ArrivalTravelKind::Auto => {
+                if let Some(pose) = search_stations(
+                    &state.level_travel_arrivals,
+                    false,
+                    ArrivalSpawnSource::MatchedLevelTravelStation,
+                ) {
+                    return pose;
+                }
+                if let Some(pose) = search_stations(
+                    &state.stations,
+                    true,
+                    ArrivalSpawnSource::MatchedFastTravelStation,
+                ) {
+                    return pose;
+                }
+                if let Some(pose) = search_player_starts() {
+                    return pose;
+                }
+                if let Some(pose) = search_stations(
+                    &state.stations,
+                    false,
+                    ArrivalSpawnSource::ResurrectCheckpointFallback,
+                ) {
+                    return pose;
+                }
+            }
+        }
+    }
+
+    // Untagged fallback chain (never drops back to origin if a cooked spawn exists on this map).
+    if clean_tag.is_none()
+        && effective_kind != ArrivalTravelKind::FastTravelStation
+        && is_southern_shelf_map_name(&canonical_target)
+        && let Some(m) = state.southern_shelf_preferred_arrival_match()
+    {
+        let yaw_deg = normalize_yaw_deg_0_360(m.yaw_deg);
+        return ArrivalSpawnPose {
+            target_map: canonical_target,
+            location: m.location,
+            yaw_deg,
+            rotation: rotator_from_yaw_deg(yaw_deg),
+            matched_actor_path: Some(m.station_path),
+            matched_exit_path: m.exit_point_path,
+            resolved_tag,
+            source: ArrivalSpawnSource::MatchedLevelTravelStation,
+        };
+    }
+
+    if let Some(primary) = state.primary_fast_travel()
+        && let Some(pose) = pose_from_station(
+            &canonical_target,
+            primary,
+            ArrivalSpawnSource::PrimaryFastTravelFallback,
+            resolved_tag.clone(),
+        )
+    {
+        return pose;
+    }
+
+    for station in &state.stations {
+        if !station.can_resurrect {
+            continue;
+        }
+        if let Some(pose) = pose_from_station(
+            &canonical_target,
+            station,
+            ArrivalSpawnSource::ResurrectCheckpointFallback,
+            resolved_tag.clone(),
+        ) {
+            return pose;
+        }
+    }
+
+    if let Some(ps) = state.player_starts.iter().find(|p| p.is_finite()) {
+        return pose_from_player_start(&canonical_target, ps, resolved_tag);
+    }
+
+    let (fallback_loc, fallback_yaw) = sanitize_fallback_spawn(&canonical_target, request.fallback_spawn);
+    ArrivalSpawnPose {
+        target_map: canonical_target,
+        location: fallback_loc,
+        yaw_deg: fallback_yaw,
+        rotation: rotator_from_yaw_deg(fallback_yaw),
+        matched_actor_path: None,
+        matched_exit_path: None,
+        resolved_tag,
+        source: ArrivalSpawnSource::CallerFallback,
+    }
 }
 
 fn is_finite_exit_point(exit: &StationExitPoint) -> bool {
@@ -7415,6 +9241,25 @@ impl FastTravelNetworkState {
             revision: 1,
         };
         for &(station_id, display_name, map_stem) in VERTICAL_SLICE_TRAVEL_NODES {
+            state.upsert_node(
+                station_id,
+                display_name,
+                map_stem,
+                None,
+                false,
+                false,
+                false,
+            );
+        }
+        state
+    }
+
+    /// Creates a network state pre-seeded with the full four-map opening campaign spine
+    /// (`Glacial_P` / Windshear Waste, `SouthernShelf_P` / Liar's Berg, `Ice_P` / Three Horns -
+    /// Divide, and `Sanctuary_P` / Sanctuary; `UNVERIFIED` host stand-in; lane WD-9).
+    pub fn new_early_campaign() -> Self {
+        let mut state = Self::new_vertical_slice();
+        for &(station_id, display_name, map_stem) in EARLY_CAMPAIGN_TRAVEL_NODES {
             state.upsert_node(
                 station_id,
                 display_name,
@@ -7809,6 +9654,82 @@ impl FastTravelNetworkState {
             }
         }
         count
+    }
+
+    /// Proximity auto-discovery helper: checks `placed` for interactive `FastTravelStation`
+    /// actors within `radius_uu` of `player_pos`, marks newly approached stations discovered once
+    /// (idempotent), unlocks them as travelable destinations in this network, and returns newly
+    /// discovered station display names for HUD notifications + save persistence (`UNVERIFIED`;
+    /// lane WD-9).
+    pub fn discover_nearby_stations(
+        &mut self,
+        placed: &mut FastTravelStationsState,
+        player_pos: [f32; 3],
+        radius_uu: f32,
+    ) -> Vec<String> {
+        placed.discover_nearby_stations_into_network(player_pos, radius_uu, self)
+    }
+
+    /// Hydrates discovered stations/maps from persisted save identifiers (e.g.
+    /// `PlayerSaveGame::visited_teleporters` or `CampaignSaveState::unlocked_fast_travel`,
+    /// accepting `"Station_Sanctuary"` prefix as well as raw station IDs or map stems;
+    /// `UNVERIFIED`; lane WD-9).
+    pub fn sync_from_station_ids<I, S>(&mut self, station_ids: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        for raw in station_ids {
+            let trimmed = raw.as_ref().trim();
+            if trimmed.is_empty() || has_unsafe_path_chars(trimmed) {
+                continue;
+            }
+            let stripped = strip_station_tag_prefix(trimmed);
+            if !self.discover_station(stripped) {
+                let _ = self.discover_map(stripped);
+            }
+        }
+    }
+
+    /// Exports all discovered station identifiers in deterministic sorted order for save
+    /// persistence (`UNVERIFIED`; lane WD-9).
+    pub fn export_discovered_station_ids(&self) -> Vec<String> {
+        let mut out: DetSet<String> = DetSet::new();
+        for node in self.nodes.values() {
+            if node.discovered || node.initially_active || node.is_current_map {
+                out.insert(node.station_id.clone());
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    fn unlock_discovered_station_entry(
+        &mut self,
+        canonical_id: &str,
+        display_name: &str,
+        map_hint: &str,
+    ) {
+        let map_stem = self
+            .resolve_canonical_map(canonical_id)
+            .or_else(|| self.resolve_canonical_map(map_hint))
+            .unwrap_or_else(|| canonicalize_portal_map_stem(map_hint));
+        let already_present = self.nodes.values().any(|n| {
+            n.station_id.eq_ignore_ascii_case(canonical_id)
+                || n.map_package_name.eq_ignore_ascii_case(&map_stem)
+        });
+        if !already_present && is_safe_package_stem(&map_stem) {
+            let _ = self.upsert_node(
+                canonical_id,
+                display_name,
+                &map_stem,
+                None,
+                true,
+                false,
+                false,
+            );
+        }
+        let _ = self.discover_station(canonical_id);
+        let _ = self.discover_map(&map_stem);
     }
 
     /// Returns `true` when `station_id_or_map` has been discovered (or is `bInitiallyActive`).
@@ -12275,5 +14196,400 @@ mod tests {
             state_both.initial_arrival_exit_point("southern_shelf"),
             Some(([45.0, 25.0, 8.0], 180.0))
         );
+    }
+
+    #[test]
+    fn wd9_arrival_spawn_resolution_portal_vs_fast_travel_vs_player_start_and_fallback() {
+        let zero_fb = ([0.0f32, 0.0, 0.0], 0.0f32);
+        let mk_station = |path: &str,
+                          level: &str,
+                          kind: TravelStationKind,
+                          def: &str,
+                          loc: [f32; 3],
+                          yaw: i32,
+                          exit_path: &str,
+                          exit_loc: [f32; 3]| {
+            let rot = Rotator::new(0, yaw, 0);
+            let exit = StationExitPoint::new(exit_path, exit_loc, rot);
+            let mut st = PlacedTravelStation::synthetic(path, kind, loc, rot, vec![exit]).unwrap();
+            st.level = level.to_string();
+            st.travel_definition = Some(def.to_string());
+            st
+        };
+
+        // 1. SouthernShelf_P: town Fast Travel station + two distinct LevelTravelStation docks
+        //    (Windshear Waste barge `WaterfrontToGlacial` and Claptrap's ship `WaterfrontToIce`).
+        let shelf_ft = mk_station(
+            "TheWorld.PersistentLevel.FastTravelStation_0",
+            "SouthernShelf_P",
+            TravelStationKind::FastTravel,
+            "GD_FastTravelStations.SouthernShelf.SouthernShelfTown",
+            [900.0, 400.0, 80.0],
+            16384,
+            "TheWorld.PersistentLevel.Exit_TownFT",
+            [920.0, 400.0, 80.0],
+        );
+        let shelf_barge = mk_station(
+            "TheWorld.PersistentLevel.LevelTravelStation_0",
+            "SouthernShelf_P",
+            TravelStationKind::ResurrectCheckpoint,
+            "GD_LevelTravelStations.SouthernShelf.WaterfrontToGlacial",
+            [100.0, 50.0, 20.0],
+            8192,
+            "TheWorld.PersistentLevel.Exit_BargeDock",
+            [130.0, 60.0, 22.0],
+        );
+        let shelf_ship = mk_station(
+            "TheWorld.PersistentLevel.LevelTravelStation_1",
+            "SouthernShelf_P",
+            TravelStationKind::ResurrectCheckpoint,
+            "GD_LevelTravelStations.SouthernShelf.WaterfrontToIce",
+            [2400.0, -200.0, 40.0],
+            32768,
+            "TheWorld.PersistentLevel.Exit_ClaptrapShipDock",
+            [2430.0, -210.0, 44.0],
+        );
+
+        let shelf_state = FastTravelStationsState::from_stations(vec![shelf_ft])
+            .with_map_name("SouthernShelf_P")
+            .with_level_travel_arrivals(vec![shelf_barge, shelf_ship]);
+
+        // Glacial_P -> SouthernShelf_P via barge portal resolves to barge dock, NOT town FT.
+        let from_glacial = resolve_arrival_spawn(
+            &shelf_state,
+            "SouthernShelf_P",
+            Some("SouthernShelfFromGlacial"),
+            zero_fb,
+        );
+        assert_eq!(from_glacial.source, ArrivalSpawnSource::MatchedLevelTravelStation);
+        assert_eq!(from_glacial.location, [130.0, 60.0, 22.0]);
+        assert!((from_glacial.yaw_deg - 45.0).abs() < 1.0e-3);
+
+        // Ice_P -> SouthernShelf_P return via Claptrap's ship resolves to ship dock (NOT barge!).
+        let from_ice = resolve_arrival_spawn(
+            &shelf_state,
+            "SouthernShelf_P",
+            Some("SouthernShelfFromIce"),
+            zero_fb,
+        );
+        assert_eq!(from_ice.source, ArrivalSpawnSource::MatchedLevelTravelStation);
+        assert_eq!(from_ice.location, [2430.0, -210.0, 44.0]);
+        assert!((from_ice.yaw_deg - 180.0).abs() < 1.0e-3);
+
+        // Fast Travel warp to Liar's Berg resolves to FastTravelStation_0, NEVER a zone dock!
+        let ft_req =
+            ArrivalSpawnRequest::for_fast_travel("SouthernShelf_P", Some("Liar's Berg"), zero_fb);
+        let ft_warp = shelf_state.resolve_arrival_pose(&ft_req);
+        assert_eq!(ft_warp.source, ArrivalSpawnSource::MatchedFastTravelStation);
+        assert_eq!(ft_warp.location, [920.0, 400.0, 80.0]);
+        assert!((ft_warp.yaw_deg - 90.0).abs() < 1.0e-3);
+
+        // 2. Bidirectional return tag helpers + Glacial_P barge exit resolution.
+        let glacial_portals = early_game_level_portals_for_map("Glacial_P");
+        assert_eq!(glacial_portals[0].return_arrival_tag(), "GlacialFromSouthernShelf");
+        assert_eq!(
+            inverse_arrival_tag("SouthernShelfFromGlacial", "SouthernShelf_P").as_deref(),
+            Some("GlacialFromSouthernShelf")
+        );
+        assert_eq!(
+            inverse_arrival_tag("WaterfrontToGlacial", "SouthernShelf_P").as_deref(),
+            Some("GlacialFromSouthernShelf")
+        );
+
+        let glacial_barge = mk_station(
+            "TheWorld.PersistentLevel.LevelTravelStation_0",
+            "Glacial_P",
+            TravelStationKind::ResurrectCheckpoint,
+            "GD_LevelTravelStations.Glacial.GlacialToWaterfront",
+            [3100.0, 120.0, 60.0],
+            49152,
+            "TheWorld.PersistentLevel.Exit_GlacialBarge",
+            [3080.0, 125.0, 62.0],
+        );
+        let glacial_intro_loc = [10.0, 10.0, 10.0];
+        let glacial_intro_start = PlacedPlayerStart::synthetic(
+            "TheWorld.PersistentLevel.PlayerStart_0",
+            Some("IntroSpawn"),
+            glacial_intro_loc,
+            Rotator::default(),
+        )
+        .unwrap();
+        let glacial_state = FastTravelStationsState::empty()
+            .with_map_name("Glacial_P")
+            .with_level_travel_arrivals(vec![glacial_barge])
+            .with_player_starts(vec![glacial_intro_start]);
+
+        let back_req =
+            ArrivalSpawnRequest::for_portal("SouthernShelf_P", "Glacial_P", None, zero_fb);
+        let back_to_glacial = glacial_state.resolve_arrival_pose(&back_req);
+        assert_eq!(back_to_glacial.source, ArrivalSpawnSource::MatchedLevelTravelStation);
+        assert_eq!(back_to_glacial.location, [3080.0, 125.0, 62.0]);
+        assert!((back_to_glacial.yaw_deg - 270.0).abs() < 1.0e-3);
+
+        // 3. Ice_P <-> Sanctuary_P outer gate bidirectional matching + PlayerStart tag matching.
+        let sanc_ft = mk_station(
+            "TheWorld.PersistentLevel.FastTravelStation_0",
+            "Sanctuary_P",
+            TravelStationKind::FastTravel,
+            "GD_FastTravelStations.Sanctuary.Sanctuary",
+            [500.0, 500.0, 100.0],
+            16384,
+            "TheWorld.PersistentLevel.Exit_SanctuaryPlaza",
+            [515.0, 500.0, 100.0],
+        );
+        let sanc_gate = mk_station(
+            "TheWorld.PersistentLevel.LevelTravelStation_0",
+            "Sanctuary_P",
+            TravelStationKind::ResurrectCheckpoint,
+            "GD_LevelTravelStations.Sanctuary.SanctuaryToIce",
+            [-400.0, -600.0, 30.0],
+            0,
+            "TheWorld.PersistentLevel.Exit_SanctuaryGate",
+            [-380.0, -590.0, 32.0],
+        );
+        let sanc_state = FastTravelStationsState::from_stations(vec![sanc_ft])
+            .with_map_name("Sanctuary_P")
+            .with_level_travel_arrivals(vec![sanc_gate]);
+
+        // Outer gate portal from Three Horns Divide places player at Sanctuary gate, not FT plaza.
+        let sanc_portal = resolve_arrival_spawn(
+            &sanc_state,
+            "Sanctuary_P",
+            Some("SanctuaryFromIce"),
+            zero_fb,
+        );
+        assert_eq!(sanc_portal.source, ArrivalSpawnSource::MatchedLevelTravelStation);
+        assert_eq!(sanc_portal.location, [-380.0, -590.0, 32.0]);
+
+        // Fast Travel via `Station_Sanctuary` lands at Sanctuary plaza Fast Travel station.
+        let sanc_fast = resolve_arrival_spawn(
+            &sanc_state,
+            "Sanctuary_P",
+            Some("Station_Sanctuary"),
+            zero_fb,
+        );
+        assert_eq!(sanc_fast.source, ArrivalSpawnSource::MatchedFastTravelStation);
+        assert_eq!(sanc_fast.location, [515.0, 500.0, 100.0]);
+
+        // Walking back Sanctuary_P -> Ice_P matches tagged cooked `PlayerStart` (`IceFromSanctuary`).
+        let ice_gate_loc = [1800.0, 220.0, 48.0];
+        let ice_gate_start = PlacedPlayerStart::synthetic(
+            "TheWorld.PersistentLevel.WillowPlayerStart_OuterGate",
+            Some("IceFromSanctuary"),
+            ice_gate_loc,
+            Rotator::new(0, 32768, 0),
+        )
+        .unwrap();
+        let ice_state = FastTravelStationsState::empty()
+            .with_map_name("Ice_P")
+            .with_player_starts(vec![ice_gate_start]);
+        let ice_return = resolve_arrival_spawn(
+            &ice_state,
+            "Ice_P",
+            Some("IceFromSanctuary"),
+            zero_fb,
+        );
+        assert_eq!(ice_return.source, ArrivalSpawnSource::MatchedPlayerStart);
+        assert_eq!(ice_return.location, [1800.0, 220.0, 48.0]);
+        assert!((ice_return.yaw_deg - 180.0).abs() < 1.0e-3);
+
+        // 4. Fallback when tag is absent: prefers primary FT on populated map, CallerFallback on empty.
+        let custom_fb_a = ([1.0, 2.0, 3.0], 15.0);
+        let untagged_sanc = resolve_arrival_spawn(&sanc_state, "Sanctuary_P", None, custom_fb_a);
+        assert_eq!(untagged_sanc.source, ArrivalSpawnSource::PrimaryFastTravelFallback);
+        assert_eq!(untagged_sanc.location, [515.0, 500.0, 100.0]);
+
+        let empty_state = FastTravelStationsState::empty();
+        let custom_fb_b = ([77.0, 88.0, 99.0], 135.0);
+        let caller_fb = resolve_arrival_spawn(&empty_state, "Ice_P", None, custom_fb_b);
+        assert_eq!(caller_fb.source, ArrivalSpawnSource::CallerFallback);
+        assert_eq!(caller_fb.location, [77.0, 88.0, 99.0]);
+        assert!((caller_fb.yaw_deg - 135.0).abs() < 1.0e-3);
+
+        // Non-finite caller fallback sanitizes cleanly to finite zone fallback!
+        let bad_fb = ([f32::NAN, f32::INFINITY, 0.0], f32::NAN);
+        let nan_fb = resolve_arrival_spawn(&empty_state, "Ice_P", None, bad_fb);
+        assert_eq!(nan_fb.source, ArrivalSpawnSource::CallerFallback);
+        assert!(nan_fb.location.iter().all(|c| c.is_finite()));
+        assert!(nan_fb.yaw_deg.is_finite());
+        assert_eq!(nan_fb.location, [0.0, 0.0, 128.0]);
+    }
+
+    #[test]
+    fn wd9_station_proximity_discovery_idempotent_unlock_and_persistence() {
+        let ice_loc = [1200.0, 300.0, 50.0];
+        let ice_exit = StationExitPoint::new(
+            "TheWorld.PersistentLevel.Exit_Ice0",
+            [1220.0, 300.0, 50.0],
+            Rotator::default(),
+        );
+        let mut ice_ft = PlacedTravelStation::synthetic(
+            "TheWorld.PersistentLevel.FastTravelStation_0",
+            TravelStationKind::FastTravel,
+            ice_loc,
+            Rotator::default(),
+            vec![ice_exit],
+        )
+        .unwrap();
+        ice_ft.level = "Ice_P".to_string();
+        ice_ft.travel_definition = Some("GD_FastTravelStations.Ice.IceEast".to_string());
+
+        let cp_loc = [100.0, 100.0, 50.0];
+        let mut checkpoint = PlacedTravelStation::synthetic(
+            "TheWorld.PersistentLevel.ResurrectTravelStation_0",
+            TravelStationKind::ResurrectCheckpoint,
+            cp_loc,
+            Rotator::default(),
+            Vec::new(),
+        )
+        .unwrap();
+        checkpoint.level = "Ice_P".to_string();
+
+        let mut placed = FastTravelStationsState::from_stations(vec![ice_ft.clone(), checkpoint.clone()])
+            .with_map_name("Ice_P");
+        let mut net = FastTravelNetworkState::new_early_campaign();
+        assert!(net.set_current_map("Glacial_P"));
+        assert!(!net.is_discovered("Ice_P"));
+        assert!(matches!(
+            net.select_destination("IceEast", None),
+            Err(FastTravelSelectionError::UndiscoveredDestination { .. })
+        ));
+
+        // Non-finite inputs and negative radius return empty without mutating state.
+        assert!(placed.discover_nearby_stations([f32::NAN, 0.0, 0.0], 500.0).is_empty());
+        assert!(placed.discover_nearby_stations(ice_loc, -50.0).is_empty());
+        assert!(placed.discover_nearby_stations(ice_loc, f32::NAN).is_empty());
+
+        // Standing right on top of a New-U ResurrectCheckpoint must NOT discover a Fast Travel station.
+        assert!(net.discover_nearby_stations(&mut placed, cp_loc, 250.0).is_empty());
+        assert!(!net.is_discovered("Ice_P"));
+
+        // Approaching within radius discovers `Three Horns - Divide` ONCE and unlocks travel destination!
+        let newly = net.discover_nearby_stations(&mut placed, [1000.0, 300.0, 50.0], 300.0);
+        assert_eq!(newly, vec!["Three Horns - Divide".to_string()]);
+        assert!(placed.is_station_discovered("IceEast"));
+        assert!(net.is_discovered("Ice_P"));
+        let req = net
+            .select_destination("Three Horns - Divide", None)
+            .expect("discovered station must immediately unlock travel destination");
+        assert_eq!(req.target_map_name, "Ice_P");
+        assert_eq!(req.target_station_id, "IceEast");
+
+        // Re-evaluating inside range or leaving & re-entering is strictly idempotent (empty Vec).
+        assert!(net.discover_nearby_stations(&mut placed, ice_loc, 300.0).is_empty());
+        assert!(net.discover_nearby_stations(&mut placed, [0.0, 0.0, 0.0], 300.0).is_empty());
+        assert!(net.discover_nearby_stations(&mut placed, ice_loc, 300.0).is_empty());
+
+        // Save persistence round-trip: seeded stations do NOT re-emit duplicate HUD notifications.
+        let saved_placed_ids = placed.discovered_station_ids();
+        assert_eq!(saved_placed_ids, vec!["IceEast".to_string()]);
+        let mut reloaded_placed =
+            FastTravelStationsState::from_stations(vec![ice_ft, checkpoint]).with_map_name("Ice_P");
+        reloaded_placed.seed_discovered_stations(&saved_placed_ids);
+        assert!(reloaded_placed.is_station_discovered("IceEast"));
+        assert!(reloaded_placed.discover_nearby_stations(ice_loc, 400.0).is_empty());
+
+        let saved_net_ids = net.export_discovered_station_ids();
+        let mut reloaded_net = FastTravelNetworkState::new_early_campaign();
+        reloaded_net.sync_from_station_ids(&saved_net_ids);
+        assert!(reloaded_net.is_discovered("Ice_P"));
+        assert!(reloaded_net.is_discovered("Glacial_P"));
+        assert!(!reloaded_net.is_discovered("Sanctuary_P"));
+    }
+
+    #[test]
+    fn wd9_cooked_package_scans_player_starts_and_station_object_definitions() {
+        let zero_fb = ([0.0f32, 0.0, 0.0], 0.0f32);
+        let mut b = ow_package::testkit::PackageBuilder::new_empty();
+        let engine = b.add_import("Core", "Package", 0, "Engine");
+        let willow = b.add_import("Core", "Package", 0, "WillowGame");
+        let cls_world = b.add_import("Core", "Class", engine, "World");
+        let cls_level = b.add_import("Core", "Class", engine, "Level");
+        let cls_player_start = b.add_import("Core", "Class", willow, "WillowPlayerStart");
+        let cls_ft_obj = b.add_import("Core", "Class", willow, "FastTravelStationObject");
+        let cls_lt_obj = b.add_import("Core", "Class", willow, "LevelTravelStationObject");
+        let cls_def = b.add_import("Core", "Class", willow, "FastTravelStationDefinition");
+
+        let world_ref = b.add_export_with(ow_package::testkit::Export::new(cls_world, "TheWorld", vec![0; 4]));
+        let mut level_exp = ow_package::testkit::Export::new(cls_level, "PersistentLevel", vec![0; 4]);
+        level_exp.outer = world_ref;
+        let level_ref = b.add_export_with(level_exp);
+
+        // Station definition asset (`StationDisplayName = "Synth Outpost"`).
+        let mut def_payload = vec![0u8; PropertyPrefix::Ordinary.bytes()];
+        def_payload.extend(b.str_tag("StationDisplayName", "Synth Outpost"));
+        def_payload.extend(b.name_tag("StationLevelName", "SynthZone_P"));
+        def_payload.extend(b.none());
+        let def_ref = b.add_export_with(ow_package::testkit::Export::new(cls_def, "SynthOutpostDef", def_payload));
+
+        // WillowPlayerStart with `PlayerStartTag = "SynthFromGlacial"`.
+        let mut ps_payload = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+        let ps_loc: Vec<u8> = [320.0f32, -110.0, 48.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let ps_rot: Vec<u8> = [0i32, 16384, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        ps_payload.extend(b.struct_tag("Location", "Vector", &ps_loc));
+        ps_payload.extend(b.struct_tag("Rotation", "Rotator", &ps_rot));
+        ps_payload.extend(b.name_tag("PlayerStartTag", "SynthFromGlacial"));
+        ps_payload.extend(b.none());
+        let mut ps_exp = ow_package::testkit::Export::new(cls_player_start, "WillowPlayerStart_0", ps_payload);
+        ps_exp.outer = level_ref;
+        b.add_export_with(ps_exp);
+
+        // FastTravelStationObject using `StationDefinition` fallback property.
+        let mut ft_payload = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+        let ft_loc: Vec<u8> = [800.0f32, 200.0, 64.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        ft_payload.extend(b.struct_tag("Location", "Vector", &ft_loc));
+        ft_payload.extend(b.object_tag("StationDefinition", def_ref));
+        ft_payload.extend(b.none());
+        let mut ft_exp = ow_package::testkit::Export::new(cls_ft_obj, "FastTravelStationObject_0", ft_payload);
+        ft_exp.outer = level_ref;
+        b.add_export_with(ft_exp);
+
+        // LevelTravelStationObject using `Tag`.
+        let mut lt_payload = vec![0u8; PropertyPrefix::PlacedActor.bytes()];
+        let lt_loc: Vec<u8> = [-250.0f32, 40.0, 16.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        lt_payload.extend(b.struct_tag("Location", "Vector", &lt_loc));
+        lt_payload.extend(b.name_tag("Tag", "SynthToIce"));
+        lt_payload.extend(b.none());
+        let mut lt_exp = ow_package::testkit::Export::new(cls_lt_obj, "LevelTravelStationObject_0", lt_payload);
+        lt_exp.outer = level_ref;
+        b.add_export_with(lt_exp);
+
+        let pkg = Package::from_decoded(PathBuf::new(), "SynthZone_P".to_string(), b.build())
+            .expect("decode synthetic package");
+        let bounds = aabb_corners(FALLBACK_LOCAL_MIN, FALLBACK_LOCAL_MAX);
+        let scanned = scan_level_stations(&pkg, "SynthZone_P", &bounds, &bounds)
+            .expect("scan synthetic level stations");
+
+        assert_eq!(scanned.stations.len(), 1);
+        assert_eq!(scanned.stations[0].kind, TravelStationKind::FastTravel);
+        assert_eq!(scanned.stations[0].travel_definition.as_deref(), Some("SynthOutpostDef"));
+        assert_eq!(scanned.level_travel_arrivals.len(), 1);
+        assert_eq!(scanned.player_starts.len(), 1);
+        assert_eq!(scanned.player_starts[0].tag.as_deref(), Some("SynthFromGlacial"));
+        assert_eq!(scanned.player_starts[0].location, [320.0, -110.0, 48.0]);
+        assert!((scanned.player_starts[0].yaw_deg - 90.0).abs() < 1.0e-3);
+
+        let mut state = FastTravelStationsState::from_stations(scanned.stations)
+            .with_map_name("SynthZone_P")
+            .with_level_travel_arrivals(scanned.level_travel_arrivals)
+            .with_player_starts(scanned.player_starts);
+        for (p, tags) in scanned.station_tags {
+            state = state.with_station_tags(p, tags);
+        }
+        state.station_display_names = scanned.station_display_names;
+
+        // PlayerStart tag matches cleanly.
+        let ps_pose = resolve_arrival_spawn(&state, "SynthZone_P", Some("SynthFromGlacial"), zero_fb);
+        assert_eq!(ps_pose.source, ArrivalSpawnSource::MatchedPlayerStart);
+        assert_eq!(ps_pose.location, [320.0, -110.0, 48.0]);
+
+        // LevelTravelStationObject tag matches normalized return tag `SynthFromIce` -> `SynthToIce`!
+        let lt_pose = resolve_arrival_spawn(&state, "SynthZone_P", Some("SynthFromIce"), zero_fb);
+        assert_eq!(lt_pose.source, ArrivalSpawnSource::MatchedLevelTravelStation);
+        assert_eq!(lt_pose.location, [-250.0, 40.0, 16.0]);
+
+        // Proximity discovery reads cooked `StationDisplayName` from `StationDefinition`.
+        let discovered = state.discover_nearby_stations([810.0, 200.0, 64.0], 100.0);
+        assert_eq!(discovered, vec!["Synth Outpost".to_string()]);
     }
 }

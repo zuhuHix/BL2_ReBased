@@ -1,4 +1,5 @@
-//! Owner: lane STORY-B1 (`lane/story-b1-live-kismet-story-runner`). Live Kismet / Matinee story
+//! Owner: lane STORY-B1 (`lane/story-b1-live-kismet-story-runner`; extended by WD-9
+//! `lane/wd-9-fast-travel-arrival-kismet`). Live Kismet / Matinee story
 //! sequence runner for early-game Borderlands 2 campaign events, bridging cooked UE3 Kismet graphs
 //! extracted from installed map `.upk` packages and clean-room early-game story sequences into
 //! `ow-host --play`.
@@ -46,6 +47,10 @@ pub const MAX_MATINEE_TRACKS: usize = 128;
 /// Prevents infinite loops in cyclic Kismet graphs.
 pub const MAX_KISMET_STEPS_PER_TICK: usize = 256;
 
+/// Hard upper bound on queued impulses inside a single [`StoryKismetRunner::step`] call to bound
+/// memory growth on pathological fan-out cycles (`UNVERIFIED` host safety cap; lane WD-9).
+pub const MAX_KISMET_QUEUE_PER_TICK: usize = MAX_KISMET_STEPS_PER_TICK * 8;
+
 /// Maximum single-step delta time (seconds) accepted before clamping, preventing runaway timers
 /// on pathological finite deltas (`UNVERIFIED` host safety bound).
 pub const MAX_STEP_DT_SEC: f32 = 60.0;
@@ -72,6 +77,18 @@ pub const MATINEE_INPUT_STOP: usize = 2;
 /// Counter node input pin indices (`UNVERIFIED` host stand-in).
 pub const COUNTER_INPUT_INCREMENT: usize = 0;
 pub const COUNTER_INPUT_RESET: usize = 1;
+
+/// UE3 `SeqAct_Toggle` standard input pin indices (`0 = TurnOn`, `1 = TurnOff`, `2 = Toggle`;
+/// `UNVERIFIED` host mapping; lane WD-9).
+pub const TOGGLE_INPUT_ON: usize = 0;
+pub const TOGGLE_INPUT_OFF: usize = 1;
+pub const TOGGLE_INPUT_TOGGLE: usize = 2;
+
+/// UE3 `SeqAct_ToggleHidden` standard input pin indices (`0 = Hide`, `1 = UnHide`, `2 = Toggle`;
+/// `UNVERIFIED` host mapping; lane WD-9).
+pub const TOGGLE_HIDDEN_INPUT_HIDE: usize = 0;
+pub const TOGGLE_HIDDEN_INPUT_UNHIDE: usize = 1;
+pub const TOGGLE_HIDDEN_INPUT_TOGGLE: usize = 2;
 
 /// Stable node identifier within a [`MapKismetGraph`].
 pub type NodeId = u32;
@@ -268,6 +285,81 @@ pub enum StoryKismetCommand {
         boss_name: String,
         subtitle_tag: String,
     },
+    /// Opens a door / gate / shutter actor by tag (`UNVERIFIED`; lane WD-9).
+    OpenDoor {
+        tag: String,
+    },
+    /// Closes a door / gate / shutter actor by tag (`UNVERIFIED`; lane WD-9).
+    CloseDoor {
+        tag: String,
+    },
+    /// Starts or reverses a cooked Matinee sequence whose track has no decoded inline `PosTrack`
+    /// keyframes, handing off playback to the host Matinee / animation subsystem (`UNVERIFIED`;
+    /// lane WD-9).
+    PlayMatinee {
+        track_id: String,
+        actor_tag: String,
+        duration_sec: f32,
+        reverse: bool,
+    },
+    /// Advances a mission objective directly from a cooked objective-update Kismet action
+    /// (`UNVERIFIED`; lane WD-9).
+    AdvanceObjective {
+        mission_id: String,
+        objective_id: String,
+    },
+    /// Sets or clears a named Kismet / story progression flag (`UNVERIFIED`; lane WD-9).
+    SetFlag {
+        flag: String,
+        value: bool,
+    },
+    /// Enables or disables a zone-transition portal or travel station gateway (`UNVERIFIED`;
+    /// lane WD-9).
+    EnablePortal {
+        portal_tag: String,
+        enabled: bool,
+    },
+    /// Applies a cooked `SeqAct_ToggleHidden` visibility change to `target_tag` (`UNVERIFIED`;
+    /// lane WD-9).
+    SetActorHidden {
+        target_tag: String,
+        hidden: bool,
+    },
+    /// Applies a cooked `SeqAct_Teleport` move of `target_tag` to `destination_tag` (`UNVERIFIED`;
+    /// lane WD-9).
+    TeleportActor {
+        target_tag: String,
+        destination_tag: String,
+    },
+}
+
+impl StoryKismetCommand {
+    /// Extracts `(door_tag, open)` uniformly from `OpenDoor`, `CloseDoor`, and `SetDoorOpen`
+    /// commands (`UNVERIFIED`; lane WD-9).
+    pub fn door_open_state(&self) -> Option<(&str, bool)> {
+        match self {
+            StoryKismetCommand::OpenDoor { tag } => Some((tag.as_str(), true)),
+            StoryKismetCommand::CloseDoor { tag } => Some((tag.as_str(), false)),
+            StoryKismetCommand::SetDoorOpen { tag, open } => Some((tag.as_str(), *open)),
+            _ => None,
+        }
+    }
+
+    /// Extracts `(mission_id, objective_id)` uniformly from `AdvanceMission` and
+    /// `AdvanceObjective` commands (`UNVERIFIED`; lane WD-9).
+    pub fn objective_advance(&self) -> Option<(&str, &str)> {
+        match self {
+            StoryKismetCommand::AdvanceMission {
+                mission_id,
+                objective_id,
+            }
+            | StoryKismetCommand::AdvanceObjective {
+                mission_id,
+                objective_id,
+            } => Some((mission_id.as_str(), objective_id.as_str())),
+            _ => None,
+        }
+    }
 }
 
 /// External gameplay / host events fed into [`StoryKismetRunner::step`].
@@ -338,13 +430,33 @@ pub enum KismetNodeKind {
         target_tag: String,
         hidden: bool,
     },
-    /// `SeqAct_Teleport`: recorded from cooked UPKs; forwards impulse to output `0`.
+    /// `SeqAct_Teleport`: emits [`StoryKismetCommand::TeleportActor`] and forwards impulse to output `0`.
     Teleport {
         target_tag: String,
         destination_tag: String,
     },
+    /// Emits a [`StoryKismetCommand`] at most once per map run (idempotent one-shot latch cleared
+    /// by [`StoryKismetRunner::reset_runtime_state`] / [`StoryKismetRunner::rebuild_for_map`];
+    /// `UNVERIFIED`; lane WD-9).
+    OneShotCommand(StoryKismetCommand),
+    /// `SeqAct_Toggle` action supporting `TurnOn` (`0`), `TurnOff` (`1`), and `Toggle` (`2`) input
+    /// pins mapped to doors, portals, or story flags (`UNVERIFIED`; lane WD-9).
+    ToggleAction {
+        target_tag: String,
+        target_kind: KismetToggleTargetKind,
+        initial_state: bool,
+    },
     /// Generic sequence container or extracted pass-through Kismet op (`Sequence`, etc.).
     PassThrough,
+}
+
+/// Target semantic category for a [`KismetNodeKind::ToggleAction`] node (`UNVERIFIED`; lane WD-9).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KismetToggleTargetKind {
+    Door,
+    Portal,
+    Flag,
 }
 
 /// One node in a [`MapKismetGraph`].
@@ -630,6 +742,7 @@ fn is_kismet_node_class(leaf: &str) -> bool {
         || leaf.starts_with("WillowSeqCond_")
         || leaf.starts_with("GearboxSeqEvent_")
         || leaf.starts_with("GearboxSeqAct_")
+        || leaf.starts_with("GearboxSeqCond_")
 }
 
 fn read_kismet_props(pkg: &Package, export_idx: i32) -> Option<Vec<PropEntry>> {
@@ -850,10 +963,111 @@ fn resolve_seq_var_label(pkg: &Package, var_ref: i32) -> Option<String> {
     if let Some(s) = find_text_prop(&entries, "StrValue") {
         return Some(s);
     }
+    if let Some(s) = find_text_prop(&entries, "FindVarName") {
+        return Some(s);
+    }
     if let Some(s) = find_text_prop(&entries, "VarName") {
         return Some(s);
     }
+    if let Some(b) = find_bool_prop(&entries, "bValue") {
+        return Some(if b { "true".to_string() } else { "false".to_string() });
+    }
+    if let Some(i) = find_int_prop(&entries, "IntValue") {
+        return Some(i.to_string());
+    }
+    if let Some(f) = find_float_prop(&entries, "FloatValue") {
+        return Some(format!("{f:?}"));
+    }
     pkg.path_of(var_ref).ok()
+}
+
+fn resolve_seq_var_bool(pkg: &Package, var_refs: &[(String, i32)]) -> Option<bool> {
+    for (_, var_ref) in var_refs {
+        if *var_ref <= 0 {
+            continue;
+        }
+        if let Some(entries) = read_kismet_props(pkg, *var_ref)
+            && let Some(val) = find_bool_prop(&entries, "bValue")
+        {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn resolve_seq_var_int(pkg: &Package, var_refs: &[(String, i32)]) -> Option<i32> {
+    for (_, var_ref) in var_refs {
+        if *var_ref <= 0 {
+            continue;
+        }
+        if let Some(entries) = read_kismet_props(pkg, *var_ref)
+            && let Some(val) = find_int_prop(&entries, "IntValue")
+        {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn resolve_seq_var_vec3(
+    pkg: &Package,
+    var_refs: &[(String, i32)],
+    actor_locations: &DetMap<i32, ([f32; 3], [f32; 3], String)>,
+) -> Option<[f32; 3]> {
+    for (_, var_ref) in var_refs {
+        if *var_ref <= 0 {
+            continue;
+        }
+        if let Some((loc, _, _)) = actor_locations.get(var_ref) {
+            return Some(*loc);
+        }
+        if let Some(entries) = read_kismet_props(pkg, *var_ref) {
+            if let Some(vec) = find_vec3_prop(&entries, "VectValue")
+                .or_else(|| find_vec3_prop(&entries, "Location"))
+            {
+                return Some(vec);
+            }
+            if let Some(obj_ref) = find_object_prop(&entries, "ObjValue") {
+                if let Some((loc, _, _)) = actor_locations.get(&obj_ref) {
+                    return Some(*loc);
+                }
+                if obj_ref > 0
+                    && let Some(obj_entries) = read_actor_props(pkg, obj_ref)
+                    && let Some(loc) = find_vec3_prop(&obj_entries, "Location")
+                {
+                    return Some(loc);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn infer_toggle_target_kind(leaf: &str, target_tag: &str) -> KismetToggleTargetKind {
+    let leaf_lower = leaf.to_ascii_lowercase();
+    let tag_lower = target_tag.to_ascii_lowercase();
+    if leaf_lower.contains("door")
+        || leaf_lower.contains("gate")
+        || tag_lower.contains("door")
+        || tag_lower.contains("gate")
+        || tag_lower.contains("shutter")
+        || tag_lower.contains("hatch")
+        || tag_lower.contains("barrier")
+        || tag_lower.contains("fence")
+    {
+        KismetToggleTargetKind::Door
+    } else if leaf_lower.contains("portal")
+        || leaf_lower.contains("travel")
+        || tag_lower.contains("portal")
+        || tag_lower.contains("leveltravel")
+        || tag_lower.contains("travelstation")
+        || tag_lower.contains("barge")
+        || tag_lower.contains("ferry")
+    {
+        KismetToggleTargetKind::Portal
+    } else {
+        KismetToggleTargetKind::Flag
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -956,10 +1170,131 @@ fn classify_extracted_node(
         };
     }
 
-    if leaf.contains("UpdateMission") || leaf.contains("Mission") && leaf.contains("SeqAct_") {
+    if leaf.contains("UnlockDoor") || (leaf.contains("Door") && leaf.contains("Unlock")) {
+        let tag = find_text_prop(entries, "DoorTag")
+            .or_else(|| find_text_prop(entries, "TargetTag"))
+            .or_else(|| find_text_prop(entries, "Tag"))
+            .or_else(|| var_links.first().cloned())
+            .unwrap_or_else(|| obj_path.to_string());
+        return KismetNodeKind::EmitCommand(StoryKismetCommand::UnlockDoor { tag });
+    }
+
+    if leaf.contains("OpenDoor") {
+        let tag = find_text_prop(entries, "DoorTag")
+            .or_else(|| find_text_prop(entries, "TargetTag"))
+            .or_else(|| find_text_prop(entries, "Tag"))
+            .or_else(|| var_links.first().cloned())
+            .unwrap_or_else(|| obj_path.to_string());
+        return KismetNodeKind::EmitCommand(StoryKismetCommand::OpenDoor { tag });
+    }
+
+    if leaf.contains("CloseDoor") {
+        let tag = find_text_prop(entries, "DoorTag")
+            .or_else(|| find_text_prop(entries, "TargetTag"))
+            .or_else(|| find_text_prop(entries, "Tag"))
+            .or_else(|| var_links.first().cloned())
+            .unwrap_or_else(|| obj_path.to_string());
+        return KismetNodeKind::EmitCommand(StoryKismetCommand::CloseDoor { tag });
+    }
+
+    if leaf.contains("SetDoorOpen") {
+        let tag = find_text_prop(entries, "DoorTag")
+            .or_else(|| find_text_prop(entries, "TargetTag"))
+            .or_else(|| find_text_prop(entries, "Tag"))
+            .or_else(|| var_links.first().cloned())
+            .unwrap_or_else(|| obj_path.to_string());
+        let open = find_bool_prop(entries, "bOpen")
+            .or_else(|| find_bool_prop(entries, "bDoorOpen"))
+            .or_else(|| resolve_seq_var_bool(pkg, var_refs))
+            .unwrap_or(true);
+        return KismetNodeKind::EmitCommand(StoryKismetCommand::SetDoorOpen { tag, open });
+    }
+
+    if leaf == "SeqAct_Toggle" || leaf.ends_with("_Toggle") || leaf.contains("ToggleDoor") {
+        let target_tag = find_text_prop(entries, "TargetTag")
+            .or_else(|| find_text_prop(entries, "DoorTag"))
+            .or_else(|| find_text_prop(entries, "PortalTag"))
+            .or_else(|| find_text_prop(entries, "Tag"))
+            .or_else(|| var_links.first().cloned())
+            .unwrap_or_else(|| obj_path.to_string());
+        let target_kind = infer_toggle_target_kind(leaf, &target_tag);
+        let initial_state = find_bool_prop(entries, "bTurnOn")
+            .or_else(|| find_bool_prop(entries, "bOpen"))
+            .or_else(|| find_bool_prop(entries, "bEnabled"))
+            .unwrap_or(false);
+        return KismetNodeKind::ToggleAction {
+            target_tag,
+            target_kind,
+            initial_state,
+        };
+    }
+
+    if leaf.contains("EnablePortal")
+        || ((leaf.contains("Portal")
+            || leaf.contains("LevelTravel")
+            || leaf.contains("TravelStation"))
+            && leaf.contains("SeqAct_"))
+    {
+        let portal_tag = find_text_prop(entries, "PortalTag")
+            .or_else(|| find_text_prop(entries, "TravelStationTag"))
+            .or_else(|| find_text_prop(entries, "TargetTag"))
+            .or_else(|| find_text_prop(entries, "Tag"))
+            .or_else(|| var_links.first().cloned())
+            .unwrap_or_else(|| obj_path.to_string());
+        let enabled = find_bool_prop(entries, "bEnabled")
+            .or_else(|| find_bool_prop(entries, "bEnable"))
+            .or_else(|| resolve_seq_var_bool(pkg, var_refs))
+            .unwrap_or(true);
+        return KismetNodeKind::EmitCommand(StoryKismetCommand::EnablePortal {
+            portal_tag,
+            enabled,
+        });
+    }
+
+    if leaf.contains("SetFlag")
+        || leaf.contains("SetStoryFlag")
+        || leaf == "SeqAct_SetBool"
+        || leaf.ends_with("_SetBool")
+    {
+        let flag = find_text_prop(entries, "FlagName")
+            .or_else(|| find_text_prop(entries, "StoryFlag"))
+            .or_else(|| find_text_prop(entries, "VarName"))
+            .or_else(|| var_links.first().cloned())
+            .unwrap_or_else(|| obj_path.to_string());
+        let value = find_bool_prop(entries, "DefaultValue")
+            .or_else(|| find_bool_prop(entries, "bValue"))
+            .or_else(|| find_bool_prop(entries, "Value"))
+            .or_else(|| resolve_seq_var_bool(pkg, var_refs))
+            .unwrap_or(true);
+        return KismetNodeKind::EmitCommand(StoryKismetCommand::SetFlag { flag, value });
+    }
+
+    if leaf.contains("AdvanceObjective")
+        || leaf.contains("CompleteObjective")
+        || leaf.contains("UpdateObjective")
+    {
         let mission_id = find_object_prop(entries, "Mission")
             .or_else(|| find_object_prop(entries, "AssociatedMissionDefinition"))
             .and_then(|r| pkg.path_of(r).ok())
+            .or_else(|| find_text_prop(entries, "MissionName"))
+            .or_else(|| var_links.first().cloned())
+            .unwrap_or_else(|| obj_path.to_string());
+        let objective_id = find_object_prop(entries, "MissionObjective")
+            .and_then(|r| pkg.path_of(r).ok())
+            .or_else(|| find_text_prop(entries, "ObjectiveName"))
+            .or_else(|| find_text_prop(entries, "ObjectiveId"))
+            .unwrap_or_else(|| leaf.to_string());
+        return KismetNodeKind::EmitCommand(StoryKismetCommand::AdvanceObjective {
+            mission_id,
+            objective_id,
+        });
+    }
+
+    if leaf.contains("UpdateMission") || (leaf.contains("Mission") && leaf.contains("SeqAct_")) {
+        let mission_id = find_object_prop(entries, "Mission")
+            .or_else(|| find_object_prop(entries, "AssociatedMissionDefinition"))
+            .and_then(|r| pkg.path_of(r).ok())
+            .or_else(|| find_text_prop(entries, "MissionName"))
             .or_else(|| var_links.first().cloned())
             .unwrap_or_else(|| obj_path.to_string());
         let objective_id = find_object_prop(entries, "MissionObjective")
@@ -972,21 +1307,86 @@ fn classify_extracted_node(
         });
     }
 
+    if leaf.contains("SpawnWave")
+        || leaf.contains("SpawnEncounter")
+        || leaf.contains("ActorFactory")
+        || (leaf.contains("Population") && leaf.contains("SeqAct_"))
+        || (leaf.contains("Spawn") && leaf.contains("SeqAct_"))
+    {
+        let wave_tag = find_text_prop(entries, "WaveTag")
+            .or_else(|| find_text_prop(entries, "EncounterTag"))
+            .or_else(|| find_text_prop(entries, "Tag"))
+            .or_else(|| var_links.first().cloned())
+            .unwrap_or_else(|| obj_path.to_string());
+        let enemy_kind = find_text_prop(entries, "EnemyKind")
+            .or_else(|| {
+                find_object_prop(entries, "Factory")
+                    .and_then(|r| pkg.path_of(r).ok())
+            })
+            .or_else(|| var_links.get(1).cloned())
+            .unwrap_or_else(|| "EncounterEnemy".to_string());
+        let raw_count = find_int_prop(entries, "SpawnCount")
+            .or_else(|| find_int_prop(entries, "MaxCount"))
+            .or_else(|| find_int_prop(entries, "Count"))
+            .or_else(|| resolve_seq_var_int(pkg, var_refs))
+            .unwrap_or(1);
+        let count = u32::try_from(raw_count).unwrap_or(1).clamp(1, 64);
+        let origin = find_vec3_prop(entries, "SpawnOrigin")
+            .or_else(|| find_vec3_prop(entries, "Location"))
+            .or_else(|| resolve_seq_var_vec3(pkg, var_refs, actor_locations))
+            .unwrap_or([0.0, 0.0, 0.0]);
+        return KismetNodeKind::EmitCommand(StoryKismetCommand::SpawnEncounterWave {
+            wave_tag,
+            enemy_kind,
+            count,
+            origin,
+        });
+    }
+
+    if leaf.contains("BossIntro") || leaf.contains("TitleCard") {
+        let boss_name = find_text_prop(entries, "BossName")
+            .or_else(|| find_text_prop(entries, "Title"))
+            .or_else(|| var_links.first().cloned())
+            .unwrap_or_else(|| obj_path.to_string());
+        let subtitle_tag = find_text_prop(entries, "SubtitleTag")
+            .or_else(|| find_text_prop(entries, "Subtitle"))
+            .unwrap_or_default();
+        return KismetNodeKind::EmitCommand(StoryKismetCommand::ShowBossIntro {
+            boss_name,
+            subtitle_tag,
+        });
+    }
+
+    if leaf.contains("Discovery") || leaf.contains("DiscoverArea") {
+        let area_name = find_text_prop(entries, "AreaName")
+            .or_else(|| find_text_prop(entries, "DiscoveryName"))
+            .or_else(|| var_links.first().cloned())
+            .unwrap_or_else(|| obj_path.to_string());
+        let is_first = find_bool_prop(entries, "bIsFirst").unwrap_or(true);
+        return KismetNodeKind::EmitCommand(StoryKismetCommand::ShowWorldDiscovery {
+            area_name,
+            is_first,
+        });
+    }
+
     if leaf.contains("PlayDialog") || (leaf.contains("Dialog") && leaf.contains("SeqAct_")) {
-        let speaker = var_links
-            .first()
-            .cloned()
+        let speaker = find_text_prop(entries, "Speaker")
+            .or_else(|| var_links.first().cloned())
             .unwrap_or_else(|| "Narrator".to_string());
         let line_key = find_object_prop(entries, "DialogEvent")
             .and_then(|r| pkg.path_of(r).ok())
             .or_else(|| find_text_prop(entries, "EventName"))
+            .or_else(|| find_text_prop(entries, "LineKey"))
             .unwrap_or_else(|| obj_path.to_string());
+        let subtitle = find_text_prop(entries, "Subtitle").unwrap_or_default();
+        let portrait_hint = find_text_prop(entries, "PortraitHint").unwrap_or_default();
+        let is_echo = find_bool_prop(entries, "bIsEcho").unwrap_or(true);
         return KismetNodeKind::EmitCommand(StoryKismetCommand::PlayDialog {
             speaker,
             line_key,
-            subtitle: String::new(),
-            portrait_hint: String::new(),
-            is_echo: true,
+            subtitle,
+            portrait_hint,
+            is_echo,
         });
     }
 
@@ -1236,6 +1636,11 @@ pub struct StoryKismetRunner {
     counter_state: DetMap<NodeId, (u32, bool)>,
     trigger_state: DetMap<NodeId, (bool, bool)>,
     signal_fired: DetSet<NodeId>,
+    one_shot_action_fired: DetSet<NodeId>,
+    toggle_state: DetMap<NodeId, bool>,
+    toggle_hidden_state: DetMap<NodeId, bool>,
+    story_flags: DetMap<String, bool>,
+    portal_enabled: DetMap<String, bool>,
     matinee_state: DetMap<NodeId, MatineePlayState>,
     delayed_edges: Vec<PendingDelayedEdge>,
     elapsed_total_sec: f64,
@@ -1248,26 +1653,84 @@ pub struct StoryKismetRunner {
 impl StoryKismetRunner {
     /// Constructs a live runner from `graph`, initializing deterministic per-node state.
     pub fn new(graph: MapKismetGraph) -> Self {
-        let mut node_index = DetMap::new();
-        let mut gate_open = DetMap::new();
-        let mut counter_state = DetMap::new();
-        let mut trigger_state = DetMap::new();
-        let mut matinee_state = DetMap::new();
+        let mut runner = Self {
+            graph,
+            node_index: DetMap::new(),
+            level_loaded_fired: false,
+            gate_open: DetMap::new(),
+            delay_remaining: DetMap::new(),
+            counter_state: DetMap::new(),
+            trigger_state: DetMap::new(),
+            signal_fired: DetSet::new(),
+            one_shot_action_fired: DetSet::new(),
+            toggle_state: DetMap::new(),
+            toggle_hidden_state: DetMap::new(),
+            story_flags: DetMap::new(),
+            portal_enabled: DetMap::new(),
+            matinee_state: DetMap::new(),
+            delayed_edges: Vec::new(),
+            elapsed_total_sec: 0.0,
+            edge_order_seq: 0,
+            total_steps_executed: 0,
+            step_budget_exceeded_count: 0,
+            max_steps_per_tick: MAX_KISMET_STEPS_PER_TICK,
+        };
+        runner.reindex_graph_nodes();
+        runner.reset_runtime_state();
+        runner
+    }
 
-        for (idx, node) in graph.nodes.iter().enumerate() {
-            node_index.insert(node.id, idx);
+    fn reindex_graph_nodes(&mut self) {
+        self.node_index.clear();
+        for (idx, node) in self.graph.nodes.iter().enumerate() {
+            self.node_index.insert(node.id, idx);
+        }
+    }
+
+    /// Flushes all stale fired-trigger latches, delayed edges, active Matinee cursors, gate /
+    /// counter / toggle / flag / portal states, and step counters for the currently loaded
+    /// [`MapKismetGraph`], re-arming `LevelLoaded`, one-shot triggers, and initial node states
+    /// cleanly (`UNVERIFIED`; lane WD-9).
+    ///
+    /// Preserves the configured `max_steps_per_tick` cycle-protection cap.
+    pub fn reset_runtime_state(&mut self) {
+        self.level_loaded_fired = false;
+        self.gate_open.clear();
+        self.delay_remaining.clear();
+        self.counter_state.clear();
+        self.trigger_state.clear();
+        self.signal_fired.clear();
+        self.one_shot_action_fired.clear();
+        self.toggle_state.clear();
+        self.toggle_hidden_state.clear();
+        self.story_flags.clear();
+        self.portal_enabled.clear();
+        self.matinee_state.clear();
+        self.delayed_edges.clear();
+        self.elapsed_total_sec = 0.0;
+        self.edge_order_seq = 0;
+        self.total_steps_executed = 0;
+        self.step_budget_exceeded_count = 0;
+
+        for node in &self.graph.nodes {
             match &node.kind {
                 KismetNodeKind::Gate { open, .. } => {
-                    gate_open.insert(node.id, *open);
+                    self.gate_open.insert(node.id, *open);
                 }
                 KismetNodeKind::Counter { current, .. } => {
-                    counter_state.insert(node.id, (*current, false));
+                    self.counter_state.insert(node.id, (*current, false));
                 }
                 KismetNodeKind::TriggerVolumeTouch { .. } => {
-                    trigger_state.insert(node.id, (false, false));
+                    self.trigger_state.insert(node.id, (false, false));
+                }
+                KismetNodeKind::ToggleAction { initial_state, .. } => {
+                    self.toggle_state.insert(node.id, *initial_state);
+                }
+                KismetNodeKind::ToggleHidden { hidden, .. } => {
+                    self.toggle_hidden_state.insert(node.id, *hidden);
                 }
                 KismetNodeKind::MatineeInterp { duration_sec, .. } => {
-                    matinee_state.insert(
+                    self.matinee_state.insert(
                         node.id,
                         MatineePlayState {
                             active: false,
@@ -1280,29 +1743,57 @@ impl StoryKismetRunner {
                 _ => {}
             }
         }
+    }
 
-        Self {
-            graph,
-            node_index,
-            level_loaded_fired: false,
-            gate_open,
-            delay_remaining: DetMap::new(),
-            counter_state,
-            trigger_state,
-            signal_fired: DetSet::new(),
-            matinee_state,
-            delayed_edges: Vec::new(),
-            elapsed_total_sec: 0.0,
-            edge_order_seq: 0,
-            total_steps_executed: 0,
-            step_budget_exceeded_count: 0,
-            max_steps_per_tick: MAX_KISMET_STEPS_PER_TICK,
+    /// Replaces the active [`MapKismetGraph`], rebuilds node indices, and flushes all stale
+    /// runtime trigger/gate/timer/Matinee latches via [`Self::reset_runtime_state`] (`UNVERIFIED`;
+    /// lane WD-9).
+    pub fn rebuild_for_graph(&mut self, graph: MapKismetGraph) {
+        self.graph = graph;
+        self.reindex_graph_nodes();
+        self.reset_runtime_state();
+    }
+
+    /// Clean map-transition rebuild for `Glacial_P` <-> `SouthernShelf_P` <-> `Ice_P` <->
+    /// `Sanctuary_P` (and any unknown/synthetic map): flushes stale fired-trigger latches and
+    /// rebinds all Kismet anchors cleanly for `map_stem` (`UNVERIFIED`; lane WD-9).
+    pub fn rebuild_for_map(&mut self, map_stem: &str, anchors: Option<&MapKismetAnchors>) {
+        let graph = match anchors {
+            Some(a) => build_early_game_kismet_graph_with_anchors(map_stem, a),
+            None => build_early_game_kismet_graph(map_stem),
+        };
+        self.rebuild_for_graph(graph);
+    }
+
+    /// Clean map-transition rebuild preferring an extracted cooked Kismet graph from `cooked_dir`
+    /// (when present and non-empty) and falling back to the anchored early-game stand-in graph.
+    /// Returns `true` when loaded from a cooked `.upk` package (`UNVERIFIED`; lane WD-9).
+    pub fn rebuild_for_map_from_cooked_or_stand_in(
+        &mut self,
+        cooked_dir: Option<&Path>,
+        map_stem: &str,
+        anchors: Option<&MapKismetAnchors>,
+    ) -> bool {
+        if let Some(dir) = cooked_dir
+            && let Some(cooked) = extract_map_kismet_graph_from_cooked(dir, map_stem)
+            && !cooked.nodes.is_empty()
+        {
+            self.rebuild_for_graph(cooked);
+            return true;
         }
+        self.rebuild_for_map(map_stem, anchors);
+        false
     }
 
     /// Convenience constructor loading the early-game stand-in story graph for `map_stem` (`UNVERIFIED`).
     pub fn for_early_game_map(map_stem: &str) -> Self {
         Self::new(build_early_game_kismet_graph(map_stem))
+    }
+
+    /// Convenience constructor loading the `Glacial_P` stand-in graph driven by runtime-supplied
+    /// world anchors (`UNVERIFIED`; lane WD-9).
+    pub fn for_glacial_with_anchors(anchors: &GlacialKismetAnchors) -> Self {
+        Self::new(build_glacial_kismet_graph_with_anchors(anchors))
     }
 
     /// Convenience constructor loading the `SouthernShelf_P` stand-in graph driven by runtime-supplied
@@ -1311,15 +1802,84 @@ impl StoryKismetRunner {
         Self::new(build_southern_shelf_kismet_graph_with_anchors(anchors))
     }
 
+    /// Convenience constructor loading the `Ice_P` (`Three Horns - Divide`) stand-in graph driven
+    /// by runtime-supplied world anchors (`UNVERIFIED`; lane WD-9).
+    pub fn for_three_horns_with_anchors(anchors: &ThreeHornsKismetAnchors) -> Self {
+        Self::new(build_three_horns_kismet_graph_with_anchors(anchors))
+    }
+
     /// Convenience constructor loading the `Sanctuary_P` stand-in graph driven by runtime-supplied
     /// world anchors (`UNVERIFIED`; non-finite coordinates sanitize to neutral synthetic defaults).
     pub fn for_sanctuary_with_anchors(anchors: &SanctuaryKismetAnchors) -> Self {
         Self::new(build_sanctuary_kismet_graph_with_anchors(anchors))
     }
 
+    /// Convenience constructor loading any supported early-campaign or hub map graph with unified
+    /// [`MapKismetAnchors`] (`UNVERIFIED`; lane WD-9).
+    pub fn for_map_with_anchors(map_stem: &str, anchors: &MapKismetAnchors) -> Self {
+        Self::new(build_early_game_kismet_graph_with_anchors(map_stem, anchors))
+    }
+
     /// Borrows the underlying [`MapKismetGraph`].
     pub fn graph(&self) -> &MapKismetGraph {
         &self.graph
+    }
+
+    /// Canonical map stem currently bound to this runner (`UNVERIFIED`; lane WD-9).
+    pub fn map_stem(&self) -> &str {
+        &self.graph.map_stem
+    }
+
+    /// True once `LevelLoaded` has fired for the currently loaded map (`UNVERIFIED`; lane WD-9).
+    pub const fn has_level_loaded_fired(&self) -> bool {
+        self.level_loaded_fired
+    }
+
+    /// True if `TriggerVolumeTouch` node `node_id` has fired on the currently loaded map
+    /// (`UNVERIFIED`; lane WD-9).
+    pub fn has_trigger_fired(&self, node_id: NodeId) -> bool {
+        self.trigger_state
+            .get(&node_id)
+            .is_some_and(|(_, has_fired)| *has_fired)
+    }
+
+    /// Number of trigger volume nodes that have fired on the currently loaded map (`UNVERIFIED`;
+    /// lane WD-9).
+    pub fn fired_trigger_count(&self) -> usize {
+        self.trigger_state
+            .values()
+            .filter(|(_, has_fired)| *has_fired)
+            .count()
+    }
+
+    /// Read-only view of Kismet flags set by executed `SetFlag` / `ToggleAction` nodes on the
+    /// currently loaded map (`UNVERIFIED`; lane WD-9).
+    pub fn active_flags(&self) -> &DetMap<String, bool> {
+        &self.story_flags
+    }
+
+    /// Looks up the latest boolean value recorded for `flag` (case-insensitive; `UNVERIFIED`;
+    /// lane WD-9).
+    pub fn flag_value(&self, flag: &str) -> Option<bool> {
+        let trimmed = flag.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.story_flags
+            .get(&trimmed.to_ascii_lowercase())
+            .copied()
+    }
+
+    /// Looks up the latest enabled state recorded for `portal_tag` (case-insensitive;
+    /// `UNVERIFIED`; lane WD-9).
+    pub fn is_portal_enabled(&self, portal_tag: &str) -> Option<bool> {
+        let trimmed = portal_tag.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        self.portal_enabled
+            .get(&trimmed.to_ascii_lowercase())
+            .copied()
     }
 
     /// Total Kismet impulse steps executed across all calls to [`Self::step`].
@@ -1505,8 +2065,28 @@ impl StoryKismetRunner {
         for signal in external_signals {
             match signal {
                 StoryKismetSignal::PulseNode { node_id, input_idx } => {
-                    if self.node_index.contains_key(node_id) {
-                        queue.push_back((*node_id, *input_idx));
+                    if let Some(&idx) = self.node_index.get(node_id) {
+                        let allowed = match &self.graph.nodes[idx].kind {
+                            KismetNodeKind::RemoteEvent { once_only: true, .. } => {
+                                self.signal_fired.insert(*node_id)
+                            }
+                            KismetNodeKind::TriggerVolumeTouch { once_only: true, .. } => {
+                                if let Some((_, has_fired)) = self.trigger_state.get_mut(node_id) {
+                                    if *has_fired {
+                                        false
+                                    } else {
+                                        *has_fired = true;
+                                        true
+                                    }
+                                } else {
+                                    true
+                                }
+                            }
+                            _ => true,
+                        };
+                        if allowed && queue.len() < MAX_KISMET_QUEUE_PER_TICK {
+                            queue.push_back((*node_id, *input_idx));
+                        }
                     }
                 }
                 _ => {
@@ -1533,9 +2113,66 @@ impl StoryKismetRunner {
                 KismetNodeKind::LevelLoaded
                 | KismetNodeKind::TriggerVolumeTouch { .. }
                 | KismetNodeKind::RemoteEvent { .. }
-                | KismetNodeKind::ToggleHidden { .. }
-                | KismetNodeKind::Teleport { .. }
                 | KismetNodeKind::PassThrough => {
+                    self.enqueue_output_edges(node_id, 0, &mut queue);
+                }
+                KismetNodeKind::ToggleHidden { target_tag, hidden } => {
+                    let cur = self.toggle_hidden_state.entry(node_id).or_insert(hidden);
+                    let next_hidden = match input_idx {
+                        TOGGLE_HIDDEN_INPUT_HIDE => hidden,
+                        TOGGLE_HIDDEN_INPUT_UNHIDE => false,
+                        TOGGLE_HIDDEN_INPUT_TOGGLE => !*cur,
+                        _ => *cur,
+                    };
+                    *cur = next_hidden;
+                    commands.push(StoryKismetCommand::SetActorHidden {
+                        target_tag,
+                        hidden: next_hidden,
+                    });
+                    self.enqueue_output_edges(node_id, 0, &mut queue);
+                }
+                KismetNodeKind::Teleport {
+                    target_tag,
+                    destination_tag,
+                } => {
+                    commands.push(StoryKismetCommand::TeleportActor {
+                        target_tag,
+                        destination_tag,
+                    });
+                    self.enqueue_output_edges(node_id, 0, &mut queue);
+                }
+                KismetNodeKind::ToggleAction {
+                    target_tag,
+                    target_kind,
+                    initial_state,
+                } => {
+                    let cur = self.toggle_state.entry(node_id).or_insert(initial_state);
+                    let next_state = match input_idx {
+                        TOGGLE_INPUT_ON => true,
+                        TOGGLE_INPUT_OFF => false,
+                        TOGGLE_INPUT_TOGGLE => !*cur,
+                        _ => *cur,
+                    };
+                    *cur = next_state;
+                    let cmd = match target_kind {
+                        KismetToggleTargetKind::Door => {
+                            if next_state {
+                                StoryKismetCommand::OpenDoor { tag: target_tag }
+                            } else {
+                                StoryKismetCommand::CloseDoor { tag: target_tag }
+                            }
+                        }
+                        KismetToggleTargetKind::Portal => StoryKismetCommand::EnablePortal {
+                            portal_tag: target_tag,
+                            enabled: next_state,
+                        },
+                        KismetToggleTargetKind::Flag => StoryKismetCommand::SetFlag {
+                            flag: target_tag,
+                            value: next_state,
+                        },
+                    };
+                    self.record_command_side_effects(&cmd);
+                    commands.push(cmd);
                     self.enqueue_output_edges(node_id, 0, &mut queue);
                 }
                 KismetNodeKind::Gate { auto_close, .. } => {
@@ -1590,10 +2227,10 @@ impl StoryKismetRunner {
                     }
                 }
                 KismetNodeKind::MatineeInterp {
+                    track_id,
                     actor_tag,
                     keyframes,
                     duration_sec,
-                    ..
                 } => {
                     let dur = sanitize_duration(duration_sec);
                     match input_idx {
@@ -1603,6 +2240,13 @@ impl StoryKismetRunner {
                                     actor_tag: actor_tag.clone(),
                                     pos,
                                     yaw_deg,
+                                });
+                            } else {
+                                commands.push(StoryKismetCommand::PlayMatinee {
+                                    track_id: track_id.clone(),
+                                    actor_tag: actor_tag.clone(),
+                                    duration_sec: dur,
+                                    reverse: false,
                                 });
                             }
                             if dur <= 0.0 {
@@ -1655,6 +2299,13 @@ impl StoryKismetRunner {
                                     pos,
                                     yaw_deg,
                                 });
+                            } else {
+                                commands.push(StoryKismetCommand::PlayMatinee {
+                                    track_id,
+                                    actor_tag,
+                                    duration_sec: dur,
+                                    reverse: true,
+                                });
                             }
                             if dur <= 0.0 || start_time <= 0.0 {
                                 self.matinee_state.insert(
@@ -1688,8 +2339,16 @@ impl StoryKismetRunner {
                     }
                 }
                 KismetNodeKind::EmitCommand(cmd) => {
+                    self.record_command_side_effects(&cmd);
                     commands.push(cmd);
                     self.enqueue_output_edges(node_id, 0, &mut queue);
+                }
+                KismetNodeKind::OneShotCommand(cmd) => {
+                    if self.one_shot_action_fired.insert(node_id) {
+                        self.record_command_side_effects(&cmd);
+                        commands.push(cmd);
+                        self.enqueue_output_edges(node_id, 0, &mut queue);
+                    }
                 }
                 KismetNodeKind::ActivateRemoteEvent { event_name } => {
                     let sig = StoryKismetSignal::RemoteEvent(event_name);
@@ -1700,6 +2359,27 @@ impl StoryKismetRunner {
         }
 
         commands
+    }
+
+    fn record_command_side_effects(&mut self, cmd: &StoryKismetCommand) {
+        match cmd {
+            StoryKismetCommand::SetFlag { flag, value } => {
+                let key = flag.trim().to_ascii_lowercase();
+                if !key.is_empty() {
+                    self.story_flags.insert(key, *value);
+                }
+            }
+            StoryKismetCommand::EnablePortal {
+                portal_tag,
+                enabled,
+            } => {
+                let key = portal_tag.trim().to_ascii_lowercase();
+                if !key.is_empty() {
+                    self.portal_enabled.insert(key, *enabled);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn enqueue_output_edges(
@@ -1730,7 +2410,7 @@ impl StoryKismetRunner {
                         target_input: edge.target_input,
                     });
                 }
-            } else {
+            } else if queue.len() < MAX_KISMET_QUEUE_PER_TICK {
                 queue.push_back((edge.target_node, edge.target_input));
             }
         }
@@ -1760,7 +2440,9 @@ impl StoryKismetRunner {
             if once_only && !self.signal_fired.insert(node_id) {
                 continue;
             }
-            queue.push_back((node_id, 0));
+            if queue.len() < MAX_KISMET_QUEUE_PER_TICK {
+                queue.push_back((node_id, 0));
+            }
         }
     }
 }
@@ -1879,6 +2561,90 @@ pub fn sample_matinee_keyframes(keyframes: &[MatineeKeyframe], time_sec: f32) ->
 // ------------------------------------------------------------------------------------------------
 // Early-Game Story Graph Builder (UNVERIFIED host stand-in graphs)
 // ------------------------------------------------------------------------------------------------
+
+/// Runtime-supplied world anchor coordinates for the `Glacial_P` (`Windshear Waste`) stand-in
+/// Kismet graph (`UNVERIFIED`; default values are neutral synthetic offsets containing zero real
+/// map coordinates; lane WD-9).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct GlacialKismetAnchors {
+    pub claptrap_start: [f32; 3],
+    pub claptrap_place_entry: [f32; 3],
+    pub windshear_exit_gate: [f32; 3],
+    pub knuckle_dragger_arena: [f32; 3],
+}
+
+impl Default for GlacialKismetAnchors {
+    fn default() -> Self {
+        Self {
+            claptrap_start: [200.0, 0.0, 0.0],
+            claptrap_place_entry: [1600.0, 0.0, 0.0],
+            windshear_exit_gate: [2900.0, -80.0, 0.0],
+            knuckle_dragger_arena: [4200.0, 0.0, 0.0],
+        }
+    }
+}
+
+impl GlacialKismetAnchors {
+    /// Returns a NaN/Inf-safe copy where any non-finite anchor falls back to its neutral synthetic default.
+    pub fn sanitized(&self) -> Self {
+        let d = Self::default();
+        Self {
+            claptrap_start: sanitize_anchor_vec3(self.claptrap_start, d.claptrap_start),
+            claptrap_place_entry: sanitize_anchor_vec3(self.claptrap_place_entry, d.claptrap_place_entry),
+            windshear_exit_gate: sanitize_anchor_vec3(self.windshear_exit_gate, d.windshear_exit_gate),
+            knuckle_dragger_arena: sanitize_anchor_vec3(self.knuckle_dragger_arena, d.knuckle_dragger_arena),
+        }
+    }
+}
+
+/// Runtime-supplied world anchor coordinates for the `Ice_P` (`Three Horns - Divide`) stand-in
+/// Kismet graph (`UNVERIFIED`; default values are neutral synthetic offsets containing zero real
+/// map coordinates; lane WD-9).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThreeHornsKismetAnchors {
+    pub catch_a_ride_station: [f32; 3],
+    pub reiss_ambush_site: [f32; 3],
+    pub sanctuary_main_gate: [f32; 3],
+}
+
+impl Default for ThreeHornsKismetAnchors {
+    fn default() -> Self {
+        Self {
+            catch_a_ride_station: [1000.0, 150.0, 0.0],
+            reiss_ambush_site: [2300.0, -400.0, 0.0],
+            sanctuary_main_gate: [3800.0, 250.0, 0.0],
+        }
+    }
+}
+
+impl ThreeHornsKismetAnchors {
+    /// Returns a NaN/Inf-safe copy where any non-finite anchor falls back to its neutral synthetic default.
+    pub fn sanitized(&self) -> Self {
+        let d = Self::default();
+        Self {
+            catch_a_ride_station: sanitize_anchor_vec3(self.catch_a_ride_station, d.catch_a_ride_station),
+            reiss_ambush_site: sanitize_anchor_vec3(self.reiss_ambush_site, d.reiss_ambush_site),
+            sanctuary_main_gate: sanitize_anchor_vec3(self.sanctuary_main_gate, d.sanctuary_main_gate),
+        }
+    }
+}
+
+/// Unified runtime anchor bundle passed to [`StoryKismetRunner::rebuild_for_map`] when
+/// transitioning between `Glacial_P`, `SouthernShelf_P`, `Ice_P`, and `Sanctuary_P`
+/// (`UNVERIFIED`; lane WD-9).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum MapKismetAnchors {
+    /// Uses the target map's neutral synthetic default anchors.
+    #[default]
+    Default,
+    Glacial(GlacialKismetAnchors),
+    SouthernShelf(SouthernShelfKismetAnchors),
+    ThreeHornsDivide(ThreeHornsKismetAnchors),
+    Sanctuary(SanctuaryKismetAnchors),
+}
 
 /// Runtime-supplied world anchor coordinates for the `SouthernShelf_P` stand-in Kismet graph
 /// (`UNVERIFIED`; default values are neutral synthetic offsets containing zero real map coordinates).
@@ -2031,12 +2797,34 @@ fn sanitize_half_extents(ext: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
 /// **UNVERIFIED** host stand-in until full cooked Kismet property bindings are verified against the
 /// running game.
 pub fn build_early_game_kismet_graph(map_stem: &str) -> MapKismetGraph {
+    build_early_game_kismet_graph_with_anchors(map_stem, &MapKismetAnchors::Default)
+}
+
+/// Builds a clean-room early-game or Sanctuary hub Kismet story graph for `map_stem`, rebinding
+/// trigger and Matinee world anchors from `anchors` when the variant matches `map_stem`
+/// (`UNVERIFIED`; lane WD-9).
+pub fn build_early_game_kismet_graph_with_anchors(
+    map_stem: &str,
+    anchors: &MapKismetAnchors,
+) -> MapKismetGraph {
     let canonical = canonical_level_stem(map_stem);
     match canonical.to_ascii_lowercase().as_str() {
-        "glacial_p" => build_glacial_story_graph(),
-        "southernshelf_p" => build_southern_shelf_story_graph(),
-        "ice_p" => build_three_horns_divide_story_graph(),
-        "sanctuary_p" => build_sanctuary_kismet_graph_with_anchors(&SanctuaryKismetAnchors::default()),
+        "glacial_p" => match anchors {
+            MapKismetAnchors::Glacial(a) => build_glacial_kismet_graph_with_anchors(a),
+            _ => build_glacial_story_graph(),
+        },
+        "southernshelf_p" => match anchors {
+            MapKismetAnchors::SouthernShelf(a) => build_southern_shelf_kismet_graph_with_anchors(a),
+            _ => build_southern_shelf_story_graph(),
+        },
+        "ice_p" => match anchors {
+            MapKismetAnchors::ThreeHornsDivide(a) => build_three_horns_kismet_graph_with_anchors(a),
+            _ => build_three_horns_divide_story_graph(),
+        },
+        "sanctuary_p" => match anchors {
+            MapKismetAnchors::Sanctuary(a) => build_sanctuary_kismet_graph_with_anchors(a),
+            _ => build_sanctuary_kismet_graph_with_anchors(&SanctuaryKismetAnchors::default()),
+        },
         _ => MapKismetGraph {
             map_stem: canonical,
             nodes: vec![KismetNode::new(
@@ -2182,6 +2970,19 @@ impl StandInBuilder {
 
 /// Chapter 1 (`GlacialIntro_P` / `Glacial_P` — Windshear Waste; **UNVERIFIED** host stand-in).
 fn build_glacial_story_graph() -> MapKismetGraph {
+    build_glacial_kismet_graph_with_anchors(&GlacialKismetAnchors::default())
+}
+
+/// Builds the Chapter 1 (`Glacial_P` / Windshear Waste) clean-room stand-in Kismet graph driven
+/// by runtime-supplied [`GlacialKismetAnchors`] (`UNVERIFIED`; non-finite anchors sanitize cleanly
+/// to neutral synthetic defaults; lane WD-9).
+pub fn build_glacial_kismet_graph_with_anchors(anchors: &GlacialKismetAnchors) -> MapKismetGraph {
+    let a = anchors.sanitized();
+    let mid_escort = [
+        0.5 * (a.claptrap_start[0] + a.claptrap_place_entry[0]),
+        0.5 * (a.claptrap_start[1] + a.claptrap_place_entry[1]) + 120.0,
+        0.5 * (a.claptrap_start[2] + a.claptrap_place_entry[2]),
+    ];
     let mut b = StandInBuilder::new("Glacial_P");
 
     // Beat 1: Map load -> Windshear Waste discovery -> Claptrap wake-up -> Mission start -> Delay -> HUD bootup -> Escort
@@ -2246,16 +3047,16 @@ fn build_glacial_story_graph() -> MapKismetGraph {
         "matinee_claptrap_escort_shelter",
         "claptrap_escort",
         vec![
-            MatineeKeyframe::new(0.0, [200.0, 0.0, 0.0], 0.0),
-            MatineeKeyframe::new(2.0, [900.0, 120.0, 0.0], 15.0),
-            MatineeKeyframe::new(4.0, [1600.0, 0.0, 0.0], 0.0),
+            MatineeKeyframe::new(0.0, a.claptrap_start, 0.0),
+            MatineeKeyframe::new(2.0, mid_escort, 15.0),
+            MatineeKeyframe::new(4.0, a.claptrap_place_entry, 0.0),
         ],
         4.0,
         None,
     );
 
     // Beat 2: Enter Claptrap's Place -> unlock pistol cabinet -> update objective
-    b.trigger(9, "Glacial_TouchClaptrapPlace", "claptrap_place_entry", [1600.0, 0.0, 0.0], [300.0, 300.0, 200.0], true, Some(10));
+    b.trigger(9, "Glacial_TouchClaptrapPlace", "claptrap_place_entry", a.claptrap_place_entry, [300.0, 300.0, 200.0], true, Some(10));
     b.node(
         10,
         "Glacial_UnlockCabinet",
@@ -2332,15 +3133,15 @@ fn build_glacial_story_graph() -> MapKismetGraph {
         "matinee_claptrap_escort_gate",
         "claptrap_escort",
         vec![
-            MatineeKeyframe::new(0.0, [1600.0, 0.0, 0.0], 0.0),
-            MatineeKeyframe::new(2.0, [2900.0, -80.0, 0.0], 350.0),
+            MatineeKeyframe::new(0.0, a.claptrap_place_entry, 0.0),
+            MatineeKeyframe::new(2.0, a.windshear_exit_gate, 350.0),
         ],
         2.0,
         None,
     );
 
     // Beat 4: Knuckle Dragger arena trigger -> boss intro -> spawn Knuckle Dragger
-    b.trigger(18, "Glacial_TouchKnuckleDraggerArena", "knuckle_dragger_arena", [4200.0, 0.0, 0.0], [600.0, 600.0, 300.0], true, Some(19));
+    b.trigger(18, "Glacial_TouchKnuckleDraggerArena", "knuckle_dragger_arena", a.knuckle_dragger_arena, [600.0, 600.0, 300.0], true, Some(19));
     b.node(
         19,
         "Glacial_BossIntroKnuckleDragger",
@@ -2359,7 +3160,7 @@ fn build_glacial_story_graph() -> MapKismetGraph {
             wave_tag: "knuckle_dragger_ambush".to_string(),
             enemy_kind: "BossKnuckleDragger".to_string(),
             count: 1,
-            origin: [4200.0, 0.0, 0.0],
+            origin: a.knuckle_dragger_arena,
         }),
         None,
     );
@@ -2883,6 +3684,21 @@ pub fn build_sanctuary_kismet_graph_with_anchors(anchors: &SanctuaryKismetAnchor
 /// Chapter 3 (`Ice_P` — Three Horns Divide -> Catch-A-Ride -> Reiss power core -> Sanctuary gate;
 /// **UNVERIFIED** host stand-in).
 fn build_three_horns_divide_story_graph() -> MapKismetGraph {
+    build_three_horns_kismet_graph_with_anchors(&ThreeHornsKismetAnchors::default())
+}
+
+/// Builds the Chapter 3 (`Ice_P` / Three Horns - Divide) clean-room stand-in Kismet graph driven
+/// by runtime-supplied [`ThreeHornsKismetAnchors`] (`UNVERIFIED`; non-finite anchors sanitize
+/// cleanly to neutral synthetic defaults; lane WD-9).
+pub fn build_three_horns_kismet_graph_with_anchors(
+    anchors: &ThreeHornsKismetAnchors,
+) -> MapKismetGraph {
+    let a = anchors.sanitized();
+    let gate_lifted = [
+        a.sanctuary_main_gate[0],
+        a.sanctuary_main_gate[1],
+        a.sanctuary_main_gate[2] + 420.0,
+    ];
     let mut b = StandInBuilder::new("Ice_P");
 
     // Beat 1: Map load -> Three Horns discovery + Road to Sanctuary mission
@@ -2909,7 +3725,7 @@ fn build_three_horns_divide_story_graph() -> MapKismetGraph {
     );
 
     // Beat 2: Catch-A-Ride station trigger -> Scooter ECHO + unlock console
-    b.trigger(4, "Ice_TouchCatchARide", "catch_a_ride_station", [1000.0, 150.0, 0.0], [400.0, 400.0, 250.0], true, Some(5));
+    b.trigger(4, "Ice_TouchCatchARide", "catch_a_ride_station", a.catch_a_ride_station, [400.0, 400.0, 250.0], true, Some(5));
     b.node(
         5,
         "Ice_ScooterDialog",
@@ -2944,7 +3760,7 @@ fn build_three_horns_divide_story_graph() -> MapKismetGraph {
     );
 
     // Beat 3: Reiss ambush -> clear 2 bandits -> collect power core
-    b.trigger(8, "Ice_TouchReissSite", "reiss_ambush_site", [2300.0, -400.0, 0.0], [450.0, 450.0, 250.0], true, Some(9));
+    b.trigger(8, "Ice_TouchReissSite", "reiss_ambush_site", a.reiss_ambush_site, [450.0, 450.0, 250.0], true, Some(9));
     b.node(
         9,
         "Ice_SpawnReissBandits",
@@ -2953,7 +3769,7 @@ fn build_three_horns_divide_story_graph() -> MapKismetGraph {
             wave_tag: "reiss_bandits".to_string(),
             enemy_kind: "PsychoMelee".to_string(),
             count: 2,
-            origin: [2300.0, -400.0, 0.0],
+            origin: a.reiss_ambush_site,
         }),
         None,
     );
@@ -3015,8 +3831,8 @@ fn build_three_horns_divide_story_graph() -> MapKismetGraph {
         "matinee_sanctuary_gate",
         "sanctuary_main_gate",
         vec![
-            MatineeKeyframe::new(0.0, [3800.0, 250.0, 0.0], 0.0),
-            MatineeKeyframe::new(2.5, [3800.0, 250.0, 420.0], 0.0),
+            MatineeKeyframe::new(0.0, a.sanctuary_main_gate, 0.0),
+            MatineeKeyframe::new(2.5, gate_lifted, 0.0),
         ],
         2.5,
         Some(17),
@@ -3040,8 +3856,11 @@ const _: fn() = || {
     fn is_send<T: Send>() {}
     is_send::<MapKismetGraph>();
     is_send::<StoryKismetRunner>();
+    is_send::<GlacialKismetAnchors>();
     is_send::<SouthernShelfKismetAnchors>();
+    is_send::<ThreeHornsKismetAnchors>();
     is_send::<SanctuaryKismetAnchors>();
+    is_send::<MapKismetAnchors>();
 };
 
 // ------------------------------------------------------------------------------------------------
@@ -4439,5 +5258,485 @@ mod tests {
             let _ = runner.step(0.016, [0.0, 0.0, 0.0], &[]);
             let _ = runner.step(1.0, [100.0, 0.0, 0.0], &[]);
         }
+    }
+
+    #[test]
+    fn wd9_map_transition_rebuild_flushes_stale_latches_and_rebinds_anchors() {
+        // 1. Start on Glacial_P with custom runtime anchors and advance triggers + latches.
+        let glacial_anchors = GlacialKismetAnchors {
+            claptrap_start: [50.0, 0.0, 0.0],
+            claptrap_place_entry: [500.0, 100.0, 0.0],
+            windshear_exit_gate: [900.0, 100.0, 0.0],
+            knuckle_dragger_arena: [1500.0, 200.0, 0.0],
+        };
+        let mut runner = StoryKismetRunner::for_glacial_with_anchors(&glacial_anchors);
+        assert_eq!(runner.map_stem(), "Glacial_P");
+        assert!(!runner.has_level_loaded_fired());
+
+        let g_boot = runner.step(0.0, [0.0, 0.0, 0.0], &[]);
+        assert!(runner.has_level_loaded_fired());
+        assert!(g_boot.iter().any(|c| matches!(
+            c,
+            StoryKismetCommand::ShowWorldDiscovery { area_name, .. } if area_name == "Windshear Waste"
+        )));
+
+        // Enter custom Claptrap Place anchor -> fires trigger once.
+        let g_trig = runner.step(0.1, [500.0, 100.0, 0.0], &[]);
+        assert!(g_trig.iter().any(|c| matches!(
+            c,
+            StoryKismetCommand::UnlockDoor { tag } if tag == "claptrap_pistol_cabinet"
+        )));
+        assert_eq!(runner.fired_trigger_count(), 1);
+        assert!(runner.total_steps_executed() > 0);
+
+        // 2. Rebuild cleanly for SouthernShelf_P with custom anchors.
+        let shelf_anchors = SouthernShelfKismetAnchors {
+            liars_berg_gate: [2000.0, -50.0, 0.0],
+            hammerlock_talk_zone: [2150.0, -50.0, 0.0],
+            boom_bewm_courtyard: [3500.0, 0.0, 0.0],
+            flynt_ship_lift: [4500.0, 0.0, 0.0],
+            flynt_ship_deck: [4700.0, 0.0, 600.0],
+            claptrap_ferry_dock: [5500.0, 0.0, 0.0],
+            claptrap_ferry_exit: [6500.0, 0.0, 0.0],
+        };
+        runner.rebuild_for_map(
+            "SouthernShelf_P",
+            Some(&MapKismetAnchors::SouthernShelf(shelf_anchors)),
+        );
+        assert_eq!(runner.map_stem(), "SouthernShelf_P");
+        assert!(!runner.has_level_loaded_fired());
+        assert_eq!(runner.fired_trigger_count(), 0);
+        assert_eq!(runner.total_steps_executed(), 0);
+        assert!(runner.active_flags().is_empty());
+
+        // Standing at the old Glacial anchor must NOT fire anything except SouthernShelf LevelLoaded.
+        let s_boot = runner.step(0.0, [500.0, 100.0, 0.0], &[]);
+        assert!(s_boot.iter().any(|c| matches!(
+            c,
+            StoryKismetCommand::ShowWorldDiscovery { area_name, .. } if area_name == "Liar's Berg"
+        )));
+        assert!(!s_boot.iter().any(|c| matches!(
+            c,
+            StoryKismetCommand::UnlockDoor { tag } if tag == "claptrap_pistol_cabinet"
+        )));
+
+        // New SouthernShelf anchor fires cleanly!
+        let s_raiders = runner.step(0.1, [2000.0, -50.0, 0.0], &[]);
+        assert!(s_raiders.iter().any(|c| matches!(
+            c,
+            StoryKismetCommand::SpawnEncounterWave { wave_tag, origin, .. }
+            if wave_tag == "liars_berg_raiders" && *origin == [2000.0, -50.0, 0.0]
+        )));
+
+        // 3. Rebuild cleanly for Ice_P (Three Horns - Divide) with custom anchors.
+        let ice_anchors = ThreeHornsKismetAnchors {
+            catch_a_ride_station: [800.0, 40.0, 0.0],
+            reiss_ambush_site: [1600.0, -200.0, 0.0],
+            sanctuary_main_gate: [2600.0, 120.0, 0.0],
+        };
+        runner.rebuild_for_map(
+            "Ice_P",
+            Some(&MapKismetAnchors::ThreeHornsDivide(ice_anchors)),
+        );
+        assert_eq!(runner.map_stem(), "Ice_P");
+        assert!(!runner.has_level_loaded_fired());
+        let i_boot = runner.step(0.0, [800.0, 40.0, 0.0], &[]);
+        assert!(i_boot.iter().any(|c| matches!(
+            c,
+            StoryKismetCommand::ShowWorldDiscovery { area_name, .. } if area_name == "Three Horns - Divide"
+        )));
+        assert!(i_boot.iter().any(|c| matches!(
+            c,
+            StoryKismetCommand::UnlockDoor { tag } if tag == "catch_a_ride_console"
+        )));
+
+        // 4. Rebuild cleanly for Sanctuary_P and then back to Glacial_P -> stale latches are flushed
+        //    and one-shot triggers + LevelLoaded re-arm cleanly on return!
+        runner.rebuild_for_map("Sanctuary_P", None);
+        assert_eq!(runner.map_stem(), "Sanctuary_P");
+        let sanc_boot = runner.step(0.0, [0.0, 0.0, 0.0], &[]);
+        assert!(sanc_boot.iter().any(|c| matches!(
+            c,
+            StoryKismetCommand::ShowWorldDiscovery { area_name, .. } if area_name == "Sanctuary"
+        )));
+
+        runner.rebuild_for_map(
+            "Glacial_P",
+            Some(&MapKismetAnchors::Glacial(glacial_anchors)),
+        );
+        assert_eq!(runner.map_stem(), "Glacial_P");
+        assert!(!runner.has_level_loaded_fired());
+        assert_eq!(runner.fired_trigger_count(), 0);
+        let g_reenter = runner.step(0.0, [500.0, 100.0, 0.0], &[]);
+        assert!(g_reenter.iter().any(|c| matches!(
+            c,
+            StoryKismetCommand::ShowWorldDiscovery { area_name, .. } if area_name == "Windshear Waste"
+        )));
+        assert!(g_reenter.iter().any(|c| matches!(
+            c,
+            StoryKismetCommand::UnlockDoor { tag } if tag == "claptrap_pistol_cabinet"
+        )));
+
+        // Direct `reset_runtime_state()` re-arms the same graph cleanly without reloading.
+        runner.reset_runtime_state();
+        assert!(!runner.has_level_loaded_fired());
+        assert_eq!(runner.fired_trigger_count(), 0);
+        let g_reset = runner.step(0.0, [0.0, 0.0, 0.0], &[]);
+        assert!(g_reset.iter().any(|c| matches!(
+            c,
+            StoryKismetCommand::ShowWorldDiscovery { area_name, .. } if area_name == "Windshear Waste"
+        )));
+    }
+
+    #[test]
+    fn wd9_extended_story_commands_toggle_matinee_oneshot_and_cooked_extraction() {
+        let mut b = PackageBuilder::new_empty();
+        let engine = b.add_import("Core", "Package", 0, "Engine");
+        let willow = b.add_import("Core", "Package", 0, "WillowGame");
+        let cls_loaded = b.add_import("Core", "Class", engine, "SeqEvent_LevelLoaded");
+        let cls_unlock = b.add_import("Core", "Class", willow, "WillowSeqAct_UnlockDoor");
+        let cls_open = b.add_import("Core", "Class", willow, "WillowSeqAct_OpenDoor");
+        let cls_close = b.add_import("Core", "Class", willow, "WillowSeqAct_CloseDoor");
+        let cls_interp = b.add_import("Core", "Class", engine, "SeqAct_Interp");
+        let cls_dialog = b.add_import("Core", "Class", willow, "WillowSeqAct_PlayDialog");
+        let cls_adv_obj = b.add_import("Core", "Class", willow, "WillowSeqAct_AdvanceObjective");
+        let cls_spawn = b.add_import("Core", "Class", willow, "WillowSeqAct_SpawnWave");
+        let cls_set_bool = b.add_import("Core", "Class", engine, "SeqAct_SetBool");
+        let cls_portal = b.add_import("Core", "Class", willow, "WillowSeqAct_EnablePortal");
+        let cls_toggle = b.add_import("Core", "Class", engine, "SeqAct_Toggle");
+        let cls_toggle_hidden = b.add_import("Core", "Class", engine, "SeqAct_ToggleHidden");
+        let cls_teleport = b.add_import("Core", "Class", engine, "SeqAct_Teleport");
+        let cls_var_bool = b.add_import("Core", "Class", engine, "SeqVar_Bool");
+        let cls_var_int = b.add_import("Core", "Class", engine, "SeqVar_Int");
+        let cls_var_vec = b.add_import("Core", "Class", engine, "SeqVar_Vector");
+
+        let mk_link = |b: &mut PackageBuilder, target_ref: i32, input_idx: i32| -> Vec<u8> {
+            let mut target = Vec::new();
+            target.extend(b.object_tag("LinkedOp", target_ref));
+            target.extend(b.int_tag("InputLinkIdx", input_idx));
+            target.extend(b.none());
+            let mut out_link = Vec::new();
+            out_link.extend(b.array_tag("Links", 1, &target));
+            out_link.extend(b.none());
+            b.array_tag("OutputLinks", 1, &out_link)
+        };
+
+        // SeqVar_Bool(bValue=true), SeqVar_Int(IntValue=4), SeqVar_Vector([250, -50, 12]).
+        let mut vb_payload = ints(&[0]);
+        vb_payload.extend(b.bool_tag("bValue", true));
+        vb_payload.extend(b.none());
+        let vb_ref = b.add_export_with(Export::new(cls_var_bool, "SeqVar_Bool_0", vb_payload));
+
+        let mut vi_payload = ints(&[0]);
+        vi_payload.extend(b.int_tag("IntValue", 4));
+        vi_payload.extend(b.none());
+        let vi_ref = b.add_export_with(Export::new(cls_var_int, "SeqVar_Int_0", vi_payload));
+
+        let mut vv_payload = ints(&[0]);
+        let vv_bytes: Vec<u8> = [250.0f32, -50.0, 12.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        vv_payload.extend(b.struct_tag("VectValue", "Vector", &vv_bytes));
+        vv_payload.extend(b.none());
+        let vv_ref = b.add_export_with(Export::new(cls_var_vec, "SeqVar_Vector_0", vv_payload));
+
+        // Build chain backwards so each node links cleanly to the next!
+        let mut tp_payload = ints(&[0]);
+        tp_payload.extend(b.none());
+        let tp_ref = b.add_export_with(Export::new(cls_teleport, "SeqAct_Teleport_0", tp_payload));
+
+        let mut th_payload = ints(&[0]);
+        th_payload.extend(b.bool_tag("bHide", true));
+        th_payload.extend(mk_link(&mut b, tp_ref, 0));
+        th_payload.extend(b.none());
+        let th_ref = b.add_export_with(Export::new(cls_toggle_hidden, "SeqAct_ToggleHidden_0", th_payload));
+
+        let mut tog_payload = ints(&[0]);
+        tog_payload.extend(b.str_tag("TargetTag", "synth_portal_gate"));
+        tog_payload.extend(mk_link(&mut b, th_ref, 0));
+        tog_payload.extend(b.none());
+        let tog_ref = b.add_export_with(Export::new(cls_toggle, "SeqAct_Toggle_0", tog_payload));
+
+        let mut portal_payload = ints(&[0]);
+        portal_payload.extend(b.str_tag("PortalTag", "barge_to_shelf"));
+        portal_payload.extend(b.bool_tag("bEnabled", true));
+        portal_payload.extend(mk_link(&mut b, tog_ref, TOGGLE_INPUT_ON as i32));
+        portal_payload.extend(b.none());
+        let portal_ref = b.add_export_with(Export::new(cls_portal, "WillowSeqAct_EnablePortal_0", portal_payload));
+
+        let mut vlink_bool = Vec::new();
+        vlink_bool.extend(b.str_tag("LinkDesc", "Value"));
+        vlink_bool.extend(b.array_tag("LinkedVariables", 1, &vb_ref.to_le_bytes()));
+        vlink_bool.extend(b.none());
+        let mut flag_payload = ints(&[0]);
+        flag_payload.extend(b.str_tag("FlagName", "synth_power_online"));
+        flag_payload.extend(b.array_tag("VariableLinks", 1, &vlink_bool));
+        flag_payload.extend(mk_link(&mut b, portal_ref, 0));
+        flag_payload.extend(b.none());
+        let flag_ref = b.add_export_with(Export::new(cls_set_bool, "SeqAct_SetBool_0", flag_payload));
+
+        let mut vlink_spawn_cnt = Vec::new();
+        vlink_spawn_cnt.extend(b.str_tag("LinkDesc", "Count"));
+        vlink_spawn_cnt.extend(b.array_tag("LinkedVariables", 1, &vi_ref.to_le_bytes()));
+        vlink_spawn_cnt.extend(b.none());
+        let mut vlink_spawn_loc = Vec::new();
+        vlink_spawn_loc.extend(b.str_tag("LinkDesc", "Origin"));
+        vlink_spawn_loc.extend(b.array_tag("LinkedVariables", 1, &vv_ref.to_le_bytes()));
+        vlink_spawn_loc.extend(b.none());
+        let mut spawn_vlinks = vlink_spawn_cnt;
+        spawn_vlinks.extend(vlink_spawn_loc);
+        let mut spawn_payload = ints(&[0]);
+        spawn_payload.extend(b.str_tag("WaveTag", "synth_wave_alpha"));
+        spawn_payload.extend(b.str_tag("EnemyKind", "SynthRaider"));
+        spawn_payload.extend(b.array_tag("VariableLinks", 2, &spawn_vlinks));
+        spawn_payload.extend(mk_link(&mut b, flag_ref, 0));
+        spawn_payload.extend(b.none());
+        let spawn_ref = b.add_export_with(Export::new(cls_spawn, "WillowSeqAct_SpawnWave_0", spawn_payload));
+
+        let mut obj_payload = ints(&[0]);
+        obj_payload.extend(b.str_tag("MissionName", "synth_mission"));
+        obj_payload.extend(b.str_tag("ObjectiveName", "synth_obj_1"));
+        obj_payload.extend(mk_link(&mut b, spawn_ref, 0));
+        obj_payload.extend(b.none());
+        let obj_ref = b.add_export_with(Export::new(cls_adv_obj, "WillowSeqAct_AdvanceObjective_0", obj_payload));
+
+        let mut dlg_payload = ints(&[0]);
+        dlg_payload.extend(b.str_tag("Speaker", "SynthGuide"));
+        dlg_payload.extend(b.name_tag("EventName", "synth_line_key"));
+        dlg_payload.extend(b.str_tag("Subtitle", "[Synth] Story beat fired."));
+        dlg_payload.extend(b.str_tag("PortraitHint", "guide"));
+        dlg_payload.extend(b.bool_tag("bIsEcho", false));
+        dlg_payload.extend(mk_link(&mut b, obj_ref, 0));
+        dlg_payload.extend(b.none());
+        let dlg_ref = b.add_export_with(Export::new(cls_dialog, "WillowSeqAct_PlayDialog_0", dlg_payload));
+
+        // Cooked Matinee without PosTrack keyframes -> emits PlayMatinee cleanly!
+        let mut mat_payload = ints(&[0]);
+        mat_payload.extend(mk_link(&mut b, dlg_ref, 0));
+        mat_payload.extend(b.none());
+        let mat_ref = b.add_export_with(Export::new(cls_interp, "SeqAct_Interp_DoorCutscene", mat_payload));
+
+        let mut close_payload = ints(&[0]);
+        close_payload.extend(b.str_tag("DoorTag", "airlock_back"));
+        close_payload.extend(mk_link(&mut b, mat_ref, 0));
+        close_payload.extend(b.none());
+        let close_ref = b.add_export_with(Export::new(cls_close, "WillowSeqAct_CloseDoor_0", close_payload));
+
+        let mut open_payload = ints(&[0]);
+        open_payload.extend(b.str_tag("DoorTag", "airlock_front"));
+        open_payload.extend(mk_link(&mut b, close_ref, 0));
+        open_payload.extend(b.none());
+        let open_ref = b.add_export_with(Export::new(cls_open, "WillowSeqAct_OpenDoor_0", open_payload));
+
+        let mut unlock_payload = ints(&[0]);
+        unlock_payload.extend(b.str_tag("DoorTag", "airlock_front"));
+        unlock_payload.extend(mk_link(&mut b, open_ref, 0));
+        unlock_payload.extend(b.none());
+        let unlock_ref = b.add_export_with(Export::new(cls_unlock, "WillowSeqAct_UnlockDoor_0", unlock_payload));
+
+        let mut loaded_payload = ints(&[0]);
+        loaded_payload.extend(mk_link(&mut b, unlock_ref, 0));
+        loaded_payload.extend(b.none());
+        b.add_export_with(Export::new(cls_loaded, "SeqEvent_LevelLoaded_0", loaded_payload));
+
+        let pkg = Package::from_decoded(PathBuf::new(), "SynthExtended_P".to_string(), b.build())
+            .expect("decode synthetic extended kismet package");
+        let graph = extract_map_kismet_graph(&pkg);
+        let mut runner = StoryKismetRunner::new(graph);
+        let cmds = runner.step(0.0, [0.0, 0.0, 0.0], &[]);
+
+        assert_eq!(cmds.len(), 12, "all 12 cooked Kismet commands must emit deterministically: {cmds:?}");
+        assert_eq!(cmds[0], StoryKismetCommand::UnlockDoor { tag: "airlock_front".to_string() });
+        assert_eq!(cmds[1], StoryKismetCommand::OpenDoor { tag: "airlock_front".to_string() });
+        assert_eq!(cmds[1].door_open_state(), Some(("airlock_front", true)));
+        assert_eq!(cmds[2], StoryKismetCommand::CloseDoor { tag: "airlock_back".to_string() });
+        assert_eq!(cmds[2].door_open_state(), Some(("airlock_back", false)));
+        assert!(matches!(
+            &cmds[3],
+            StoryKismetCommand::PlayMatinee { track_id, reverse: false, .. }
+            if track_id == "SeqAct_Interp_DoorCutscene"
+        ));
+        assert_eq!(
+            cmds[4],
+            StoryKismetCommand::PlayDialog {
+                speaker: "SynthGuide".to_string(),
+                line_key: "synth_line_key".to_string(),
+                subtitle: "[Synth] Story beat fired.".to_string(),
+                portrait_hint: "guide".to_string(),
+                is_echo: false,
+            }
+        );
+        assert_eq!(
+            cmds[5],
+            StoryKismetCommand::AdvanceObjective {
+                mission_id: "synth_mission".to_string(),
+                objective_id: "synth_obj_1".to_string(),
+            }
+        );
+        assert_eq!(cmds[5].objective_advance(), Some(("synth_mission", "synth_obj_1")));
+        assert_eq!(
+            cmds[6],
+            StoryKismetCommand::SpawnEncounterWave {
+                wave_tag: "synth_wave_alpha".to_string(),
+                enemy_kind: "SynthRaider".to_string(),
+                count: 4,
+                origin: [250.0, -50.0, 12.0],
+            }
+        );
+        assert_eq!(
+            cmds[7],
+            StoryKismetCommand::SetFlag {
+                flag: "synth_power_online".to_string(),
+                value: true,
+            }
+        );
+        assert_eq!(
+            cmds[8],
+            StoryKismetCommand::EnablePortal {
+                portal_tag: "barge_to_shelf".to_string(),
+                enabled: true,
+            }
+        );
+        // `SeqAct_Toggle` targeting `"synth_portal_gate"` (door heuristic) with TOGGLE_INPUT_ON emits OpenDoor.
+        assert_eq!(cmds[9], StoryKismetCommand::OpenDoor { tag: "synth_portal_gate".to_string() });
+        assert!(matches!(
+            &cmds[10],
+            StoryKismetCommand::SetActorHidden { hidden: true, .. }
+        ));
+        assert!(matches!(
+            &cmds[11],
+            StoryKismetCommand::TeleportActor { .. }
+        ));
+        assert_eq!(runner.flag_value("synth_power_online"), Some(true));
+        assert_eq!(runner.is_portal_enabled("barge_to_shelf"), Some(true));
+        assert_eq!(runner.step_budget_exceeded_count(), 0);
+    }
+
+    #[test]
+    fn wd9_circular_remote_event_fanout_and_oneshot_guards_stay_bounded() {
+        // Cyclic graph combining:
+        //  - 1: LevelLoaded -> 2 (OneShotCommand UnlockDoor) -> 3 (ActivateRemoteEvent "loop_ev")
+        //  - 4: RemoteEvent("loop_ev", once_only=false) -> fan-out to [3, 2, 5]
+        //  - 5: Delay(0.0) -> 3 (zero-delay cycle!)
+        //  - 6: RemoteEvent("single_ev", once_only=true) -> 7 (SetFlag)
+        let graph = MapKismetGraph {
+            map_stem: "CycleGuard_P".to_string(),
+            nodes: vec![
+                KismetNode::new(1, "Start", "Engine.SeqEvent_LevelLoaded", KismetNodeKind::LevelLoaded)
+                    .with_outputs(vec![KismetOutputEdge::to(2)]),
+                KismetNode::new(
+                    2,
+                    "OneShotUnlock",
+                    "WillowGame.WillowSeqAct_UnlockDoor",
+                    KismetNodeKind::OneShotCommand(StoryKismetCommand::UnlockDoor {
+                        tag: "guarded_gate".to_string(),
+                    }),
+                )
+                .with_outputs(vec![KismetOutputEdge::to(3)]),
+                KismetNode::new(
+                    3,
+                    "FireLoop",
+                    "Engine.SeqAct_ActivateRemoteEvent",
+                    KismetNodeKind::ActivateRemoteEvent {
+                        event_name: "loop_ev".to_string(),
+                    },
+                ),
+                KismetNode::new(
+                    4,
+                    "CatchLoop",
+                    "Engine.SeqEvent_RemoteEvent",
+                    KismetNodeKind::RemoteEvent {
+                        event_name: "loop_ev".to_string(),
+                        once_only: false,
+                    },
+                )
+                .with_outputs(vec![
+                    KismetOutputEdge::to(3),
+                    KismetOutputEdge::to(2),
+                    KismetOutputEdge::to(5),
+                ]),
+                KismetNode::new(
+                    5,
+                    "ZeroDelay",
+                    "Engine.SeqAct_Delay",
+                    KismetNodeKind::Delay { duration_sec: 0.0 },
+                )
+                .with_outputs(vec![KismetOutputEdge::to(3)]),
+                KismetNode::new(
+                    6,
+                    "SingleEv",
+                    "Engine.SeqEvent_RemoteEvent",
+                    KismetNodeKind::RemoteEvent {
+                        event_name: "single_ev".to_string(),
+                        once_only: true,
+                    },
+                )
+                .with_outputs(vec![KismetOutputEdge::to(7)]),
+                KismetNode::new(
+                    7,
+                    "SetSingleFlag",
+                    "Engine.SeqAct_SetBool",
+                    KismetNodeKind::EmitCommand(StoryKismetCommand::SetFlag {
+                        flag: "single_fired".to_string(),
+                        value: true,
+                    }),
+                ),
+            ],
+            triggers: Vec::new(),
+            matinee_tracks: Vec::new(),
+            is_stand_in: true,
+            truncated: false,
+        };
+
+        let mut runner = StoryKismetRunner::new(graph);
+        runner.set_max_steps_per_tick(64);
+        let cmds = runner.step(0.016, [0.0, 0.0, 0.0], &[]);
+        // Cycle must halt deterministically at 64 steps, and OneShotCommand must fire ONLY ONCE!
+        assert_eq!(runner.total_steps_executed(), 64);
+        assert_eq!(runner.step_budget_exceeded_count(), 1);
+        let unlock_count = cmds
+            .iter()
+            .filter(|c| matches!(c, StoryKismetCommand::UnlockDoor { tag } if tag == "guarded_gate"))
+            .count();
+        assert_eq!(unlock_count, 1, "OneShotCommand must fire at most once even inside a cycle");
+
+        // Direct PulseNode on `RemoteEvent(once_only=true)` is idempotent across repeated pulses.
+        let pulse1 = runner.step(
+            0.016,
+            [0.0, 0.0, 0.0],
+            &[StoryKismetSignal::PulseNode {
+                node_id: 6,
+                input_idx: 0,
+            }],
+        );
+        assert_eq!(
+            pulse1,
+            vec![StoryKismetCommand::SetFlag {
+                flag: "single_fired".to_string(),
+                value: true,
+            }]
+        );
+        let pulse2 = runner.step(
+            0.016,
+            [0.0, 0.0, 0.0],
+            &[StoryKismetSignal::PulseNode {
+                node_id: 6,
+                input_idx: 0,
+            }],
+        );
+        assert!(pulse2.is_empty(), "once_only RemoteEvent must not re-fire on repeated PulseNode");
+
+        // `reset_runtime_state()` re-arms both `OneShotCommand` and `once_only` RemoteEvent cleanly.
+        runner.reset_runtime_state();
+        let after_reset = runner.step(
+            0.016,
+            [0.0, 0.0, 0.0],
+            &[StoryKismetSignal::PulseNode {
+                node_id: 6,
+                input_idx: 0,
+            }],
+        );
+        assert!(after_reset.iter().any(|c| matches!(
+            c,
+            StoryKismetCommand::UnlockDoor { tag } if tag == "guarded_gate"
+        )));
     }
 }
