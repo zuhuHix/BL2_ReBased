@@ -44,8 +44,9 @@ const MAX_CAST_LOAD_WORKERS: usize = 4;
 /// (host heuristic, **UNVERIFIED**).
 const SKIPPED_SUBLEVEL_SUFFIXES: [&str; 5] = ["_audio", "_light", "_skybox", "_fx", "_px"];
 
-/// Opening-campaign story NPC, early-game enemy, and early-game boss archetypes covering
-/// *My First Gun* -> *Cleaning Up the Berg* -> *Best Minion Ever* -> *The Road to Sanctuary*.
+/// Opening-campaign story NPC, Sanctuary cast, early-game enemy, and early-game boss archetypes
+/// covering *My First Gun* -> *Cleaning Up the Berg* -> *Best Minion Ever* -> *The Road to
+/// Sanctuary* -> full Sanctuary town cast.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum StoryActorArchetype {
@@ -65,6 +66,19 @@ pub enum StoryActorArchetype {
     BossBoom,
     BossBewm,
     BossCaptainFlynt,
+    // Sanctuary Named Story NPCs (Wave 2 Lane S2-5)
+    Moxxi,
+    Roland,
+    Lilith,
+    DrZed,
+    Tannis,
+    CrazyEarl,
+    // Sanctuary Firing Range Target Dummy
+    TargetDummy,
+    // Sanctuary Ambient Citizens & Resistance Patrols
+    CitizenMale,
+    CitizenFemale,
+    ResistanceFighter,
 }
 
 /// Ordered package, `SkeletalMesh`, `MaterialInstanceConstant`, and `AnimSet` search hints for a
@@ -84,7 +98,8 @@ pub struct StoryActorSearchHints {
 }
 
 impl StoryActorArchetype {
-    /// All 13 opening-campaign story archetypes in deterministic canonical order.
+    /// All 23 campaign story, Sanctuary cast, enemy, and boss archetypes in deterministic
+    /// canonical order.
     pub const ALL: &'static [StoryActorArchetype] = &[
         StoryActorArchetype::Claptrap,
         StoryActorArchetype::SirHammerlock,
@@ -99,6 +114,16 @@ impl StoryActorArchetype {
         StoryActorArchetype::BossBoom,
         StoryActorArchetype::BossBewm,
         StoryActorArchetype::BossCaptainFlynt,
+        StoryActorArchetype::Moxxi,
+        StoryActorArchetype::Roland,
+        StoryActorArchetype::Lilith,
+        StoryActorArchetype::DrZed,
+        StoryActorArchetype::Tannis,
+        StoryActorArchetype::CrazyEarl,
+        StoryActorArchetype::TargetDummy,
+        StoryActorArchetype::CitizenMale,
+        StoryActorArchetype::CitizenFemale,
+        StoryActorArchetype::ResistanceFighter,
     ];
 
     /// Human-readable display name for UI, debug overlays, and reports.
@@ -117,6 +142,16 @@ impl StoryActorArchetype {
             Self::BossBoom => "Boom",
             Self::BossBewm => "Bewm",
             Self::BossCaptainFlynt => "Captain Flynt",
+            Self::Moxxi => "Moxxi",
+            Self::Roland => "Roland",
+            Self::Lilith => "Lilith",
+            Self::DrZed => "Dr. Zed",
+            Self::Tannis => "Tannis",
+            Self::CrazyEarl => "Crazy Earl",
+            Self::TargetDummy => "Target Dummy",
+            Self::CitizenMale => "Sanctuary Citizen (Male)",
+            Self::CitizenFemale => "Sanctuary Citizen (Female)",
+            Self::ResistanceFighter => "Resistance Fighter",
         }
     }
 
@@ -129,13 +164,41 @@ impl StoryActorArchetype {
         )
     }
 
-    /// Returns `true` for friendly opening-campaign story NPCs (`Claptrap`, `Sir Hammerlock`,
-    /// `Marcus`, and `Scooter`).
+    /// Returns `true` for friendly story NPCs and Sanctuary citizens / Resistance fighters
+    /// (excludes `TargetDummy`, enemies, and bosses so firing-range targets remain shootable).
     pub const fn is_friendly_npc(self) -> bool {
         matches!(
             self,
-            Self::Claptrap | Self::SirHammerlock | Self::Marcus | Self::Scooter
+            Self::Claptrap
+                | Self::SirHammerlock
+                | Self::Marcus
+                | Self::Scooter
+                | Self::Moxxi
+                | Self::Roland
+                | Self::Lilith
+                | Self::DrZed
+                | Self::Tannis
+                | Self::CrazyEarl
+                | Self::CitizenMale
+                | Self::CitizenFemale
+                | Self::ResistanceFighter
         )
+    }
+
+    /// Returns `true` for ambient town crowd / patrol archetypes (`CitizenMale`, `CitizenFemale`,
+    /// and `ResistanceFighter`) that yield draw-slot priority to named NPCs and quest/combat
+    /// targets under distance culling (**UNVERIFIED** host classification).
+    pub const fn is_ambient_npc(self) -> bool {
+        matches!(
+            self,
+            Self::CitizenMale | Self::CitizenFemale | Self::ResistanceFighter
+        )
+    }
+
+    /// Returns `true` for named story NPCs (`Claptrap`, `SirHammerlock`, `Marcus`, `Scooter`,
+    /// `Moxxi`, `Roland`, `Lilith`, `DrZed`, `Tannis`, and `CrazyEarl`).
+    pub const fn is_named_story_npc(self) -> bool {
+        self.is_friendly_npc() && !self.is_ambient_npc()
     }
 
     /// Default skeletal mesh uniform draw scale observed on each archetype's cooked
@@ -163,6 +226,18 @@ impl StoryActorArchetype {
             Self::BossBewm => 1.0,
             // Pawn_Flynt.SkeletalMeshComponent_0: Scale = 1.5
             Self::BossCaptainFlynt => 1.5,
+            // Sanctuary_Dynamic.upk / Sanctuary_Combat.upk cooked SkeletalMeshComponent.Scale
+            Self::Moxxi => 1.0,
+            Self::Roland => 1.0,
+            Self::Lilith => 1.0,
+            Self::DrZed => 1.0,
+            Self::Tannis => 1.0,
+            // InteractiveObj_CrazyEarl_BlackMarket.SkeletalMeshComponent_196: Scale = 0.5
+            Self::CrazyEarl => 0.5,
+            Self::TargetDummy => 1.0,
+            Self::CitizenMale => 1.0,
+            Self::CitizenFemale => 1.0,
+            Self::ResistanceFighter => 1.0,
         }
     }
 
@@ -184,6 +259,17 @@ impl StoryActorArchetype {
             Self::BossBoom => 140.0,
             Self::BossBewm => 160.0,
             Self::BossCaptainFlynt => 190.0,
+            Self::Moxxi => 160.0,
+            Self::Roland => 160.0,
+            Self::Lilith => 160.0,
+            Self::DrZed => 160.0,
+            Self::Tannis => 160.0,
+            // InteractiveObject door-slot bust (no WillowAIPawn CylinderComponent; UNVERIFIED).
+            Self::CrazyEarl => 120.0,
+            Self::TargetDummy => 160.0,
+            Self::CitizenMale => 160.0,
+            Self::CitizenFemale => 160.0,
+            Self::ResistanceFighter => 160.0,
         }
     }
 
@@ -381,7 +467,205 @@ impl StoryActorArchetype {
                 ],
                 anim_sets: &["Anim_Nomad.Base_Nomad", "Anim_Nomad.Flynt"],
             },
+            Self::Moxxi => StoryActorSearchHints {
+                packages: &[
+                    "Sanctuary_Dynamic.upk",
+                    "Sanctuary_P.upk",
+                    "SanctuaryAir_Dynamic.upk",
+                ],
+                mesh_exports: &["Char_Moxxi.Meshes.Skel_Moxxi", "Skel_Moxxi"],
+                material_overrides: &[
+                    "Char_Moxxi.Materials.Mati_MoxxiBody_Purple",
+                    "Char_Moxxi.Materials.Mati_MoxxiHead_Purple",
+                    "Char_Moxxi.Materials.Mati_MoxxiBody",
+                    "Char_Moxxi.Materials.Mati_MoxxiHead",
+                ],
+                anim_sets: &[
+                    "Anim_Moxxi.Anim_Moxxi",
+                    "Anim_Moxxi.Gestures_Moxxi",
+                    "Anim_Generic_NPC.Anim_Generic_NPC",
+                ],
+            },
+            Self::Roland => StoryActorSearchHints {
+                packages: &[
+                    "Sanctuary_Dynamic.upk",
+                    "Sanctuary_P.upk",
+                    "SanctuaryAir_Dynamic.upk",
+                ],
+                mesh_exports: &["Char_Roland.Mesh.Skel_Roland", "Skel_Roland"],
+                material_overrides: &[
+                    "Char_Roland.Material.Mati_UpdatedRolandBody",
+                    "Char_Roland.Material.Mati_UpdatedRolandHead",
+                    "Char_Roland.Material.Mati_RolandBody",
+                    "Char_Roland.Material.Mati_RolandHead",
+                ],
+                anim_sets: &[
+                    "Anim_Generic_NPC.Anim_Generic_NPC",
+                    "Anim_Generic_NPC.Gestures",
+                ],
+            },
+            Self::Lilith => StoryActorSearchHints {
+                packages: &[
+                    "Sanctuary_Dynamic.upk",
+                    "Sanctuary_P.upk",
+                    "SanctuaryAir_Dynamic.upk",
+                ],
+                mesh_exports: &["Char_Lilith.Mesh.Skel_Lilith", "Skel_Lilith"],
+                material_overrides: &[
+                    "Char_Lilith.Materials.Mati_Lilith_Body",
+                    "Char_Lilith.Materials.Mati_Lilith_Head",
+                ],
+                anim_sets: &[
+                    "Anim_Lilith.Anim_Lilith",
+                    "Anim_Lilith.Gestures",
+                    "Anim_Sanctuary.Anim_Lilith",
+                    "Anim_Generic_NPC.Anim_Generic_NPC",
+                ],
+            },
+            Self::DrZed => StoryActorSearchHints {
+                packages: &[
+                    "Sanctuary_Dynamic.upk",
+                    "Sanctuary_P.upk",
+                    "SanctuaryAir_Dynamic.upk",
+                ],
+                mesh_exports: &["Char_Zed.Mesh.Skel_Zed", "Skel_Zed"],
+                material_overrides: &[
+                    "Char_Zed.Materials.Mati_CChar_Zed_Body_Green",
+                    "Char_Zed.Materials.Mati_Char_Zed_Head",
+                    "Char_Zed.Materials.Mati_CChar_Zed_Body",
+                ],
+                anim_sets: &[
+                    "Anim_Generic_NPC.Anim_Generic_NPC",
+                    "Anim_Generic_NPC.Gestures",
+                ],
+            },
+            Self::Tannis => StoryActorSearchHints {
+                packages: &[
+                    "Sanctuary_Dynamic.upk",
+                    "Sanctuary_P.upk",
+                    "SanctuaryAir_Dynamic.upk",
+                ],
+                mesh_exports: &["Char_Tannis.Mesh.Skel_Tannis", "Skel_Tannis"],
+                material_overrides: &[
+                    "Char_Tannis.Materials.Mati_TannisBody",
+                    "Char_Tannis.Materials.Mati_TannisHead",
+                ],
+                anim_sets: &[
+                    "Anim_Tannis.Anim_Tannis",
+                    "Anim_Tannis.Gestures",
+                    "Anim_Generic_NPC.Anim_Generic_NPC",
+                ],
+            },
+            Self::CrazyEarl => StoryActorSearchHints {
+                packages: &[
+                    "Sanctuary_Dynamic.upk",
+                    "Sanctuary_P.upk",
+                    "SanctuaryAir_Dynamic.upk",
+                ],
+                mesh_exports: &["Char_Crazy_Earl.Mesh.Skel_CrazyEarl", "Skel_CrazyEarl"],
+                material_overrides: &["Char_Crazy_Earl.Mati_CrazyEarl"],
+                anim_sets: &["Anim_Crazy_Earl.Anim_Crazy_Earl"],
+            },
+            Self::TargetDummy => StoryActorSearchHints {
+                packages: &[
+                    "Sanctuary_Dynamic.upk",
+                    "Sanctuary_P.upk",
+                    "SanctuaryAir_Dynamic.upk",
+                ],
+                mesh_exports: &[
+                    "Char_HyperionWorker.Mesh.Skel_HyperionWorker",
+                    "Skel_HyperionWorker",
+                ],
+                material_overrides: &[
+                    "Char_HyperionWorker.Materials.Mati_ZedSurgeryPatient",
+                    "Char_HyperionWorker.Materials.Mati_HyperionWorker",
+                ],
+                anim_sets: &["Anim_Sanctuary.Anim_Fink"],
+            },
+            Self::CitizenMale => StoryActorSearchHints {
+                packages: &[
+                    "Sanctuary_P.upk",
+                    "Sanctuary_Combat.upk",
+                    "Sanctuary_Dynamic.upk",
+                    "SanctuaryAir_Dynamic.upk",
+                ],
+                mesh_exports: &["Char_GenericMale.Mesh.Skel_GenericMale", "Skel_GenericMale"],
+                material_overrides: &[
+                    "Char_GenericMale.Materials.GenericMaleBody_Mati",
+                    "Char_GenericMale.Materials.GenericMaleHead01_Mati",
+                ],
+                anim_sets: &[
+                    "Anim_Generic_NPC.Anim_Generic_NPC",
+                    "Anim_Generic_NPC.Gestures",
+                ],
+            },
+            Self::CitizenFemale => StoryActorSearchHints {
+                packages: &[
+                    "Sanctuary_Dynamic.upk",
+                    "Sanctuary_Combat.upk",
+                    "Sanctuary_P.upk",
+                    "SanctuaryAir_Dynamic.upk",
+                ],
+                mesh_exports: &[
+                    "Char_GenericFemale.Mesh.Skel_GenericFemale",
+                    "Skel_GenericFemale",
+                ],
+                material_overrides: &[
+                    "Char_GenericFemale.Materials.GenericFemaleBody_Mati",
+                    "Char_GenericFemale.Materials.GenericFemaleHead_Mati",
+                    "Char_GenericFemale.Materials.GenericFemaleBody_Fat_Mati",
+                ],
+                anim_sets: &[
+                    "Anim_Generic_NPC.Anim_Generic_NPC",
+                    "Anim_Generic_NPC.Gestures",
+                ],
+            },
+            Self::ResistanceFighter => StoryActorSearchHints {
+                packages: &[
+                    "Sanctuary_Dynamic.upk",
+                    "Sanctuary_P.upk",
+                    "Sanctuary_Combat.upk",
+                    "SanctuaryAir_Dynamic.upk",
+                ],
+                mesh_exports: &["Char_GenericMale.Mesh.Skel_GenericMale", "Skel_GenericMale"],
+                material_overrides: &[
+                    "GD_ResistanceFighter.Materials.ResistanceFighterBody_Mati",
+                    "GD_ResistanceFighter.Materials.ResistanceFighterHead_Mati",
+                    "Char_GenericMale.Materials.GenericMaleBody_Mati",
+                    "Char_GenericMale.Materials.GenericMaleHead01_Mati",
+                ],
+                anim_sets: &[
+                    "Anim_Generic_NPC.Anim_Generic_NPC",
+                    "Anim_Generic_NPC.Gestures",
+                ],
+            },
         }
+    }
+}
+
+/// Crimson Raider red/charcoal `Master_NPC` 3-zone body palette override applied to
+/// [`StoryActorArchetype::ResistanceFighter`] body material slots so Crimson Raider guards read
+/// distinctly from civilian `CitizenMale` crowds even without separate attached beret/armor meshes
+/// (**UNVERIFIED** host palette calibration).
+pub const fn crimson_raider_resistance_body_palette() -> StoryCreatureMaterialColors {
+    StoryCreatureMaterialColors {
+        d_color: [0.34, 0.30, 0.28],
+        // Zone A: Crimson Raider red tactical jacket/accents.
+        midtone_a: [0.58, 0.08, 0.07],
+        hilight_a: [0.82, 0.16, 0.13],
+        shadow_a: [0.24, 0.03, 0.03],
+        // Zone B: Dark charcoal fatigues.
+        midtone_b: [0.16, 0.17, 0.19],
+        hilight_b: [0.28, 0.30, 0.33],
+        shadow_b: [0.07, 0.08, 0.09],
+        // Zone C: Gunmetal charcoal harness/straps.
+        midtone_c: [0.22, 0.21, 0.21],
+        hilight_c: [0.36, 0.34, 0.34],
+        shadow_c: [0.10, 0.09, 0.09],
+        highlights_intensity: 2.0,
+        shadows_intensity: 2.0,
+        emissive_color: None,
+        emissive_scale: 1.0,
     }
 }
 
@@ -1581,6 +1865,10 @@ pub fn score_story_anim_for_role(sequence_name: &str, role: StoryAnimRole) -> Op
             }
             if n.starts_with("idle_var") || n.starts_with("idle_attention") {
                 return Some(90);
+            }
+            // Marcus's Firing Range Target Dummy chained-struggle idle (`Anim_Sanctuary.Anim_Fink`).
+            if n == "shield_struggle_2" || n.starts_with("shield_struggle") {
+                return Some(86);
             }
             if n == "idle_patrol" || n == "idle_patrol_var1" {
                 return Some(82);
@@ -3739,6 +4027,48 @@ fn extract_material_creature_colors_for_skeletal_mesh(
     result
 }
 
+/// Applies [`crimson_raider_resistance_body_palette`] to body material slots of a
+/// [`StoryActorArchetype::ResistanceFighter`] mesh while preserving cooked head/face slot colors
+/// (**UNVERIFIED** host Crimson Raider red/charcoal `Master_NPC` palette override).
+fn apply_resistance_fighter_body_palette(
+    mesh: &NativeSkeletalMesh,
+    slot_colors: &mut Vec<Option<StoryCreatureMaterialColors>>,
+) {
+    let slot_paths: &[String] = if !mesh.material_paths.is_empty() {
+        &mesh.material_paths
+    } else {
+        &mesh.mesh.materials
+    };
+    if slot_paths.is_empty() {
+        return;
+    }
+    if slot_colors.len() < slot_paths.len() {
+        slot_colors.resize(slot_paths.len(), None);
+    }
+    let palette = crimson_raider_resistance_body_palette();
+    let mut applied_any = false;
+    for (idx, path) in slot_paths.iter().enumerate() {
+        if mat_path_is_body(path) && !mat_path_is_head_or_face(path) {
+            slot_colors[idx] = Some(palette.clone());
+            applied_any = true;
+        }
+    }
+    if !applied_any {
+        let mut tri_totals = vec![0usize; slot_paths.len()];
+        for section in &mesh.mesh.sections {
+            if let Some(total) = tri_totals.get_mut(section.material) {
+                *total = total.saturating_add(section.triangle_count);
+            }
+        }
+        let dominant_non_head = (0..slot_paths.len())
+            .filter(|&i| !mat_path_is_head_or_face(&slot_paths[i]))
+            .max_by(|&a, &b| tri_totals[a].cmp(&tri_totals[b]).then_with(|| b.cmp(&a)));
+        if let Some(slot_idx) = dominant_non_head {
+            slot_colors[slot_idx] = Some(palette);
+        }
+    }
+}
+
 /// Finds `AnimSet` exports in `pkgs` matching `hints`, or falls back to any `AnimSet` export in
 /// `pkgs` whose `TrackBoneNames` shares at least one bone name with `mesh`.
 fn discover_candidate_anim_sets(
@@ -3750,8 +4080,12 @@ fn discover_candidate_anim_sets(
     let mut seen: DetSet<(usize, String)> = DetSet::new();
 
     // Pass 1: hinted AnimSets in priority order across packages.
+    // Match exact full paths first for each hint so shared leaf names such as `Gestures`
+    // (`Anim_Generic_NPC.Gestures`, `Anim_Lilith.Gestures`, `Anim_Tannis.Gestures`) never bind
+    // another character's AnimSet before the character's own hinted path.
     for &hint in hints {
         let hint_leaf = path_leaf(hint);
+        let mut matched_exact = false;
         for (pkg_idx, &pkg) in pkgs.iter().enumerate() {
             for idx in 1..=pkg.exports.len() {
                 let Ok(exp) = i32::try_from(idx) else { break };
@@ -3759,8 +4093,26 @@ fn discover_candidate_anim_sets(
                     continue;
                 }
                 let Ok(path) = pkg.path_of(exp) else { continue };
-                if path.eq_ignore_ascii_case(hint) || path_leaf(&path).eq_ignore_ascii_case(hint_leaf)
-                {
+                if path.eq_ignore_ascii_case(hint) {
+                    matched_exact = true;
+                    let key = (pkg_idx, path.to_ascii_lowercase());
+                    if seen.insert(key) {
+                        out.push((pkg_idx, path));
+                    }
+                }
+            }
+        }
+        if matched_exact {
+            continue;
+        }
+        for (pkg_idx, &pkg) in pkgs.iter().enumerate() {
+            for idx in 1..=pkg.exports.len() {
+                let Ok(exp) = i32::try_from(idx) else { break };
+                if export_class_leaf(pkg, exp).as_deref() != Some("AnimSet") {
+                    continue;
+                }
+                let Ok(path) = pkg.path_of(exp) else { continue };
+                if path_leaf(&path).eq_ignore_ascii_case(hint_leaf) {
                     let key = (pkg_idx, path.to_ascii_lowercase());
                     if seen.insert(key) {
                         out.push((pkg_idx, path));
@@ -3992,11 +4344,14 @@ fn load_story_actor_from_packages_cached(
         tex_cache,
         resolve_masks_texture_path_from_material,
     );
-    let material_creature_colors = extract_material_creature_colors_for_skeletal_mesh(
+    let mut material_creature_colors = extract_material_creature_colors_for_skeletal_mesh(
         pkgs,
         &mesh,
         hints.material_overrides,
     );
+    if archetype == StoryActorArchetype::ResistanceFighter {
+        apply_resistance_fighter_body_palette(&mesh, &mut material_creature_colors);
+    }
     let diffuse_rgba = extract_diffuse_for_skeletal_mesh_cached(
         pkgs,
         &mesh,
@@ -4345,13 +4700,14 @@ mod tests {
     use ow_package::testkit::PackageBuilder;
 
     #[test]
-    fn story_actor_archetype_metadata_covers_all_13_opening_cast_characters() {
-        assert_eq!(StoryActorArchetype::ALL.len(), 13);
+    fn story_actor_archetype_metadata_covers_all_23_campaign_and_sanctuary_characters() {
+        assert_eq!(StoryActorArchetype::ALL.len(), 23);
 
         let mut names = DetSet::new();
-        let mut friendly_count = 0usize;
+        let mut named_friendly_count = 0usize;
+        let mut ambient_friendly_count = 0usize;
         let mut boss_count = 0usize;
-        let mut enemy_count = 0usize;
+        let mut hostile_or_target_count = 0usize;
 
         for &arch in StoryActorArchetype::ALL {
             assert!(!arch.display_name().is_empty(), "{arch:?} display_name");
@@ -4372,13 +4728,20 @@ mod tests {
                 !(arch.is_boss() && arch.is_friendly_npc()),
                 "{arch:?} cannot be both boss and friendly NPC"
             );
+            assert!(
+                !(arch.is_ambient_npc() && arch.is_named_story_npc()),
+                "{arch:?} cannot be both ambient and named story NPC"
+            );
 
-            if arch.is_friendly_npc() {
-                friendly_count += 1;
+            if arch.is_named_story_npc() {
+                named_friendly_count += 1;
+            } else if arch.is_ambient_npc() {
+                assert!(arch.is_friendly_npc(), "{arch:?} ambient NPC must be friendly");
+                ambient_friendly_count += 1;
             } else if arch.is_boss() {
                 boss_count += 1;
             } else {
-                enemy_count += 1;
+                hostile_or_target_count += 1;
             }
 
             let hints = arch.mesh_search_hints();
@@ -4388,9 +4751,22 @@ mod tests {
             assert!(!hints.anim_sets.is_empty(), "{arch:?} anim_sets");
         }
 
-        assert_eq!(friendly_count, 4, "Claptrap, Hammerlock, Marcus, Scooter");
-        assert_eq!(enemy_count, 5, "Monglet, Bullymong, Psycho, Marauder, SkagPup");
+        assert_eq!(
+            named_friendly_count, 10,
+            "Claptrap, Hammerlock, Marcus, Scooter, Moxxi, Roland, Lilith, DrZed, Tannis, CrazyEarl"
+        );
+        assert_eq!(
+            ambient_friendly_count, 3,
+            "CitizenMale, CitizenFemale, ResistanceFighter"
+        );
+        assert_eq!(
+            hostile_or_target_count, 6,
+            "Monglet, Bullymong, Psycho, Marauder, SkagPup, TargetDummy"
+        );
         assert_eq!(boss_count, 4, "KnuckleDragger, Boom, Bewm, CaptainFlynt");
+        assert!(!StoryActorArchetype::TargetDummy.is_friendly_npc());
+        assert!(!StoryActorArchetype::TargetDummy.is_boss());
+        assert!(!StoryActorArchetype::TargetDummy.is_ambient_npc());
 
         // Relative scale relationships observed from cooked archetypes.
         assert!(
@@ -5963,5 +6339,251 @@ mod tests {
                 "explicit role {explicit_role:?} must not enter StoryAnimRole::ALL fallback order"
             );
         }
+    }
+
+    #[test]
+    fn sanctuary_cast_archetypes_target_dummy_idle_and_crimson_raider_body_palette_work() {
+        let new_sanctuary = [
+            StoryActorArchetype::Moxxi,
+            StoryActorArchetype::Roland,
+            StoryActorArchetype::Lilith,
+            StoryActorArchetype::DrZed,
+            StoryActorArchetype::Tannis,
+            StoryActorArchetype::CrazyEarl,
+            StoryActorArchetype::TargetDummy,
+            StoryActorArchetype::CitizenMale,
+            StoryActorArchetype::CitizenFemale,
+            StoryActorArchetype::ResistanceFighter,
+        ];
+        for arch in new_sanctuary {
+            assert!(
+                StoryActorArchetype::ALL.contains(&arch),
+                "{arch:?} must be listed in StoryActorArchetype::ALL"
+            );
+            let hints = arch.mesh_search_hints();
+            assert!(
+                hints
+                    .packages
+                    .iter()
+                    .any(|p| p.to_ascii_lowercase().starts_with("sanctuary")),
+                "{arch:?} must include a Sanctuary package hint"
+            );
+            assert!(!hints.mesh_exports.is_empty());
+            assert!(!hints.material_overrides.is_empty());
+            assert!(!hints.anim_sets.is_empty());
+        }
+
+        // Firing Range TargetDummy struggle idle outscores generic Idle_Patrol while staying below Idle.
+        assert_eq!(
+            classify_story_anim_role("Shield_Struggle_2"),
+            Some(StoryAnimRole::Idle)
+        );
+        assert!(
+            score_story_anim_for_role("Shield_Struggle_2", StoryAnimRole::Idle).unwrap()
+                > score_story_anim_for_role("Idle_Patrol", StoryAnimRole::Idle).unwrap()
+        );
+        assert!(
+            score_story_anim_for_role("Idle", StoryAnimRole::Idle).unwrap()
+                > score_story_anim_for_role("Shield_Struggle_2", StoryAnimRole::Idle).unwrap()
+        );
+
+        // Crimson Raider red/charcoal Master_NPC palette override applies to body slot only and
+        // preserves cooked head slot colors cleanly.
+        let head_colors = StoryCreatureMaterialColors {
+            d_color: [0.75, 0.60, 0.48],
+            midtone_a: [0.80, 0.70, 0.60],
+            hilight_a: [0.90, 0.80, 0.70],
+            shadow_a: [0.40, 0.30, 0.25],
+            midtone_b: [0.20, 0.15, 0.10],
+            hilight_b: [0.30, 0.25, 0.20],
+            shadow_b: [0.05, 0.04, 0.03],
+            midtone_c: [0.10, 0.10, 0.10],
+            hilight_c: [0.20, 0.20, 0.20],
+            shadow_c: [0.05, 0.05, 0.05],
+            highlights_intensity: 2.0,
+            shadows_intensity: 2.0,
+            emissive_color: None,
+            emissive_scale: 1.0,
+        };
+        let mesh = NativeSkeletalMesh::new(
+            SkeletalMesh::new(
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                vec![SkinSection::new(0, 0, 800), SkinSection::new(1, 2400, 2200)],
+                vec![
+                    "SynthGeneric.Materials.Head01_Mati".into(),
+                    "SynthGeneric.Materials.Body_Mati".into(),
+                ],
+            ),
+            Vec::new(),
+            vec![
+                "SynthGeneric.Materials.Head01_Mati".into(),
+                "SynthGeneric.Materials.Body_Mati".into(),
+            ],
+            Vec::new(),
+            [0.0; 3],
+            [1.0; 3],
+        );
+        let mut slot_colors = vec![Some(head_colors.clone()), None];
+        apply_resistance_fighter_body_palette(&mesh, &mut slot_colors);
+        assert_eq!(slot_colors[0], Some(head_colors), "head slot must stay untouched");
+        let body_pal = slot_colors[1]
+            .as_ref()
+            .expect("ResistanceFighter body slot receives Crimson Raider palette");
+        assert_eq!(body_pal, &crimson_raider_resistance_body_palette());
+        assert!(
+            body_pal.midtone_a[0] > body_pal.midtone_a[1] * 4.0
+                && body_pal.midtone_a[0] > body_pal.midtone_a[2] * 4.0,
+            "Zone A must be Crimson Raider red: {:?}",
+            body_pal.midtone_a
+        );
+        assert!(
+            body_pal.midtone_b[0] < 0.25
+                && body_pal.midtone_b[1] < 0.25
+                && body_pal.midtone_b[2] < 0.25,
+            "Zone B must be dark charcoal: {:?}",
+            body_pal.midtone_b
+        );
+
+        // Missing directory degrades gracefully to an empty cast map for all Sanctuary archetypes.
+        let missing = std::env::temp_dir().join(format!(
+            "ow-s2-5-missing-sanctuary-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&missing);
+        assert!(load_story_cast_for_map(&missing, "Sanctuary_P", &new_sanctuary).is_empty());
+    }
+
+    #[test]
+    #[ignore = "requires a local Borderlands 2 installation (OW_BL2_ROOT or Steam default)"]
+    fn real_install_loads_full_sanctuary_cast_meshes_textures_and_clips() {
+        let root = std::env::var_os("OW_BL2_ROOT")
+            .or_else(|| std::env::var_os("OPENWILLOW_BL2"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                PathBuf::from(r"C:\Program Files (x86)\Steam\steamapps\common\Borderlands 2")
+            });
+        let Some(cooked) = install::cooked_folder(&root).ok().flatten() else {
+            eprintln!(
+                "[S2-5] Skipping real-install check: Borderlands 2 CookedPCConsole not found under {}",
+                root.display()
+            );
+            return;
+        };
+
+        let sanctuary_cast = [
+            StoryActorArchetype::Claptrap,
+            StoryActorArchetype::SirHammerlock,
+            StoryActorArchetype::Marcus,
+            StoryActorArchetype::Scooter,
+            StoryActorArchetype::Moxxi,
+            StoryActorArchetype::Roland,
+            StoryActorArchetype::Lilith,
+            StoryActorArchetype::DrZed,
+            StoryActorArchetype::Tannis,
+            StoryActorArchetype::CrazyEarl,
+            StoryActorArchetype::TargetDummy,
+            StoryActorArchetype::CitizenMale,
+            StoryActorArchetype::CitizenFemale,
+            StoryActorArchetype::ResistanceFighter,
+        ];
+
+        let loaded = load_story_cast_for_map(&cooked, "Sanctuary_P", &sanctuary_cast);
+
+        for &arch in &sanctuary_cast {
+            let asset = loaded
+                .get(&arch)
+                .unwrap_or_else(|| panic!("failed to load Sanctuary archetype {arch:?}"));
+            let verts = asset.mesh.mesh.vertices.len();
+            let tris = asset.mesh.mesh.triangle_count();
+            let bones = asset.mesh.mesh.bones.len();
+            let tex_desc = match &asset.diffuse_rgba {
+                Some((w, h, bytes)) => format!("{w}x{h} ({} bytes)", bytes.len()),
+                None => "NONE".to_string(),
+            };
+            let resolved_slots = asset
+                .material_diffuses
+                .iter()
+                .filter(|d| d.is_some())
+                .count();
+            let resolved_normals = asset
+                .material_normals
+                .iter()
+                .filter(|n| n.is_some())
+                .count();
+            let resolved_masks = asset.material_masks.iter().filter(|m| m.is_some()).count();
+            let resolved_colors = asset
+                .material_creature_colors
+                .iter()
+                .filter(|c| c.is_some())
+                .count();
+            let roles: Vec<String> = asset
+                .clips
+                .iter()
+                .map(|(role, clip)| format!("{role:?}:{}({}f)", clip.name, clip.sequence.frame_count))
+                .collect();
+
+            eprintln!(
+                "[S2-5] {:<26} | pkg={:<22} | mesh={:<44} | verts={:<5} tris={:<5} bones={:<3} | diffuse={:<22} | slots={}/{} nrm={} msk={} col={} | z_min={:<4} h={:<4} | clips={} [{}]",
+                arch.display_name(),
+                asset.package_name,
+                asset.mesh_export,
+                verts,
+                tris,
+                bones,
+                tex_desc,
+                resolved_slots,
+                asset.material_diffuses.len(),
+                resolved_normals,
+                resolved_masks,
+                resolved_colors,
+                asset.ground_offset_z_uu as i32,
+                asset.bounds_height_uu as i32,
+                asset.clips.len(),
+                roles.join(", "),
+            );
+
+            assert!(verts > 0, "{arch:?} must have decoded vertices");
+            assert!(tris > 0, "{arch:?} must have decoded triangles");
+            assert!(bones > 0, "{arch:?} must have decoded bones");
+            assert!(
+                asset.bounds_height_uu > 10.0,
+                "{arch:?} bounds_height_uu too small: {}",
+                asset.bounds_height_uu
+            );
+            assert!(
+                asset.diffuse_rgba.is_some(),
+                "{arch:?} must decode a real diffuse texture"
+            );
+            assert!(
+                asset.clips.contains_key(&StoryAnimRole::Idle),
+                "{arch:?} must bind an Idle clip"
+            );
+            if arch != StoryActorArchetype::CrazyEarl {
+                assert!(
+                    asset.clips.contains_key(&StoryAnimRole::Move),
+                    "{arch:?} must bind a Move clip"
+                );
+            }
+        }
+
+        // Verify ResistanceFighter carries the Crimson Raider red/charcoal body palette + p_Masks.
+        let rf = loaded
+            .get(&StoryActorArchetype::ResistanceFighter)
+            .expect("ResistanceFighter loaded");
+        assert!(
+            rf.material_masks.iter().any(|m| m.is_some()),
+            "ResistanceFighter must decode p_Masks for 3-zone Master_NPC shading"
+        );
+        assert!(
+            rf.material_creature_colors
+                .iter()
+                .flatten()
+                .any(|c| c == &crimson_raider_resistance_body_palette()),
+            "ResistanceFighter must carry the Crimson Raider red/charcoal body palette override"
+        );
+
+        assert_eq!(loaded.len(), sanctuary_cast.len());
     }
 }
