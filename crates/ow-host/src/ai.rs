@@ -2058,7 +2058,7 @@ pub fn classify_world_enemy_hints(hints: &[String], level_name: &str, is_den: bo
         combined.push_str(&h.to_ascii_lowercase());
     }
 
-    const NON_ENEMY_EXCLUDE: [&str; 42] = [
+    const NON_ENEMY_EXCLUDE: &[&str] = &[
         "treasure",
         "chest",
         "locker",
@@ -2101,6 +2101,11 @@ pub fn classify_world_enemy_hints(hints: &[String], level_name: &str, is_den: bo
         "echo_recorder",
         "slotmachine",
         "customization",
+        // Southern Shelf / Episode 2 non-enemy prop population points (breakable arena plates, gates, fuse boxes, turrets).
+        "flyntplate",
+        "pop_gate",
+        "electricalbox",
+        "cannonturret",
     ];
     if NON_ENEMY_EXCLUDE.iter().any(|kw| combined.contains(kw)) {
         return None;
@@ -2120,6 +2125,8 @@ pub fn classify_world_enemy_hints(hints: &[String], level_name: &str, is_den: bo
         || combined.contains("captain_flynt")
         || combined.contains("boss_flynt")
         || combined.contains("flynt_boss")
+        || combined.contains("popdef_flynt")
+        || combined.contains("pawn_flynt")
         || (combined.contains("flynt")
             && !combined.contains("psycho")
             && !combined.contains("marauder")
@@ -2161,6 +2168,11 @@ pub fn classify_world_enemy_hints(hints: &[String], level_name: &str, is_den: bo
     }
     if combined.contains("loader") || combined.contains("hyperion") {
         return Some(WorldEnemyKind::LoaderBot);
+    }
+    // HOST STAND-IN (UNVERIFIED): open-world Rakk (`PopDef_Rakk`) uses the ranged archetype stand-in
+    // until a dedicated flyer archetype exists, keeping Rakk dens preserved across Southern Shelf.
+    if combined.contains("rakk") {
+        return Some(WorldEnemyKind::MarauderRanged);
     }
 
     // Dedicated PopulationOpportunityDen exports with generic encounter names fall back by zone family;
@@ -2298,7 +2310,19 @@ pub fn extract_population_dens_from_package(pkg: &Package) -> Vec<WorldEnemySpaw
             .filter(|&s| s.is_finite() && s >= 0.0)
             .unwrap_or(default_respawn);
 
-        let id = format!("{}.{obj_path}", pkg.name);
+        let pop_def_leaf = pop_prop_object(&entries, "PopulationDef")
+            .and_then(|r| pkg.path_of(r).ok())
+            .and_then(|p| p.rsplit('.').next().map(str::to_string))
+            .filter(|leaf| {
+                !leaf.is_empty()
+                    && !obj_path
+                        .to_ascii_lowercase()
+                        .contains(&leaf.to_ascii_lowercase())
+            });
+        let id = match pop_def_leaf {
+            Some(leaf) => format!("{}.{obj_path}.{leaf}", pkg.name),
+            None => format!("{}.{obj_path}", pkg.name),
+        };
         if !seen_ids.insert(id.clone()) {
             continue;
         }
@@ -2484,6 +2508,110 @@ pub fn filter_story_owned_glacial_spawns(
     spawns
         .into_iter()
         .filter(|sp| !is_story_owned_glacial_spawn(map_name, sp))
+        .collect()
+}
+
+/// Returns `true` when `map_name` identifies Chapter 2's Southern Shelf (`SouthernShelf_P` or a
+/// streamed `SouthernShelf_*` sublevel) whose Boom & Bewm, Captain Flynt, and opening Liar's Berg
+/// Bullymong wave are owned by [`crate::early_campaign::EarlyCampaignController`]
+/// (lane W2-AI-DOORS; **UNVERIFIED** host ownership rule).
+pub fn is_southern_shelf_story_map(map_name: &str) -> bool {
+    let trimmed = map_name.trim().to_ascii_lowercase();
+    let leaf = trimmed.rsplit(['/', '\\']).next().unwrap_or(&trimmed);
+    let stem = leaf.strip_suffix(".upk").unwrap_or(leaf);
+    matches!(
+        stem,
+        "southernshelf_p" | "southernshelf" | "southern_shelf_p" | "southern_shelf"
+    ) || stem.starts_with("southernshelf_")
+        || stem.starts_with("southern_shelf_")
+}
+
+fn is_story_owned_southern_shelf_entry(archetype: WorldEnemyKind, id: &str) -> bool {
+    // Story bosses owned by EarlyCampaignController on Southern Shelf (`PopDef_Boom`,
+    // `PopDef_BoomBoom`, `PopDef_Flynt`).
+    if matches!(
+        archetype,
+        WorldEnemyKind::BossBoomBewm | WorldEnemyKind::BossCaptainFlynt
+    ) {
+        return true;
+    }
+
+    let id_lower = id.to_ascii_lowercase();
+    if id_lower.contains("popdef_boomboom")
+        || id_lower.contains("popdef_boom")
+        || id_lower.contains("boombewm")
+        || id_lower.contains("boom_bewm")
+        || id_lower.contains("popdef_flynt")
+        || id_lower.contains("captainflynt")
+        || id_lower.contains("captain_flynt")
+        || id_lower.contains("boss_flynt")
+        || id_lower.contains("boss_boombewm")
+    {
+        return true;
+    }
+
+    // Preserve ALL open-world Bandit (`PopDef_BanditMix_Glacial`, Marauder, Psycho), Rakk
+    // (`PopDef_Rakk`), and Tundra Bullymong (`PopDef_PrimalBeastMix_Ice`, `tundra`) dens.
+    if id_lower.contains("popdef_banditmix")
+        || id_lower.contains("bandit")
+        || id_lower.contains("marauder")
+        || id_lower.contains("psycho")
+        || id_lower.contains("popdef_rakk")
+        || id_lower.contains("rakk")
+        || id_lower.contains("primalbeastmix_ice")
+        || id_lower.contains("tundra")
+    {
+        return false;
+    }
+
+    // Strip opening Liar's Berg story Bullymong dens (`PopDef_PrimalBeastMix_GlacialIntro`,
+    // `PopDef_PrimalBeast_Monglet`, fallback `monglet_den_0`, and explicitly Liar's Berg tagged
+    // Bullymong dens) while keeping generic adult Tundra Bullymong dens (`PopDef_PrimalBeast`) alive.
+    if archetype == WorldEnemyKind::BullymongMonglet {
+        return true;
+    }
+    let is_bullymong = archetype == WorldEnemyKind::BullymongAdult
+        || id_lower.contains("primalbeast")
+        || id_lower.contains("bullymong")
+        || id_lower.contains("monglet");
+    if is_bullymong
+        && (id_lower.contains("glacialintro")
+            || id_lower.contains("primalbeast_monglet")
+            || id_lower.contains("monglet")
+            || id_lower.contains("liarsberg")
+            || id_lower.contains("liars_berg")
+            || id_lower.contains("opening_bullymong")
+            || id_lower.contains("story_bullymong"))
+    {
+        return true;
+    }
+
+    false
+}
+
+/// Returns `true` when `spawn` is a story-owned Chapter 2 Southern Shelf boss (`PopDef_Boom`,
+/// `PopDef_BoomBoom`, `PopDef_Flynt`) or opening Liar's Berg story Bullymong den overlapping
+/// [`crate::early_campaign::EarlyCampaignController`], while preserving open-world Bandit
+/// (`PopDef_BanditMix_Glacial`, Marauder, Psycho), Rakk (`PopDef_Rakk`), and Tundra Bullymong dens
+/// (lane W2-AI-DOORS; **UNVERIFIED** host ownership rule).
+pub fn is_story_owned_southern_shelf_spawn(map_name: &str, spawn: &WorldEnemySpawnPoint) -> bool {
+    if !is_southern_shelf_story_map(map_name) && !is_southern_shelf_story_map(&spawn.level_name) {
+        return false;
+    }
+    is_story_owned_southern_shelf_entry(spawn.archetype, &spawn.id)
+}
+
+/// Filters out story-owned Chapter 2 Southern Shelf bosses (`PopDef_Boom`, `PopDef_BoomBoom`,
+/// `PopDef_Flynt`) and opening Liar's Berg story Bullymong dens BEFORE director activation while
+/// preserving open-world Bandit, Rakk, and Tundra Bullymong dens
+/// (lane W2-AI-DOORS; **UNVERIFIED** host ownership rule).
+pub fn filter_story_owned_southern_shelf_spawns(
+    map_name: &str,
+    spawns: Vec<WorldEnemySpawnPoint>,
+) -> Vec<WorldEnemySpawnPoint> {
+    spawns
+        .into_iter()
+        .filter(|sp| !is_story_owned_southern_shelf_spawn(map_name, sp))
         .collect()
 }
 
@@ -2779,14 +2907,21 @@ impl WorldEncounterDirector {
         self
     }
 
-    /// Removes any story-owned Chapter 1 `Glacial_P` spawns (`BossKnuckleDragger` and Bullymong dens)
-    /// and any already-active instances spawned from them so [`crate::early_campaign::EarlyCampaignController`]
-    /// remains the single combat owner on `Glacial_P` (lane L5-G1; **UNVERIFIED** host ownership rule).
+    /// Removes any story-owned spawns owned by [`crate::early_campaign::EarlyCampaignController`]
+    /// and any already-active instances spawned from them:
+    /// - Chapter 1 `Glacial_P`: `BossKnuckleDragger` and Bullymong dens (lane L5-G1);
+    /// - Chapter 2 `SouthernShelf_P`: `PopDef_Boom`, `PopDef_BoomBoom`, `PopDef_Flynt`, and opening
+    ///   Liar's Berg story Bullymong dens while preserving open-world Bandit, Rakk, and Tundra
+    ///   Bullymong dens (lane W2-AI-DOORS).
+    ///
+    /// (**UNVERIFIED** host ownership rule).
     pub fn filter_story_owned_spawns(&mut self, map_name: &str) -> usize {
         let mut removed_spawn_ids: DetSet<String> = DetSet::new();
         let before_spawns = self.spawns.len();
         self.spawns.retain(|sp| {
-            if is_story_owned_glacial_spawn(map_name, sp) {
+            if is_story_owned_glacial_spawn(map_name, sp)
+                || is_story_owned_southern_shelf_spawn(map_name, sp)
+            {
                 removed_spawn_ids.insert(sp.id.clone());
                 false
             } else {
@@ -2808,6 +2943,12 @@ impl WorldEncounterDirector {
                         | WorldEnemyKind::BullymongMonglet
                         | WorldEnemyKind::BullymongAdult
                 )
+            {
+                return false;
+            }
+            if (is_southern_shelf_story_map(map_name)
+                || is_southern_shelf_story_map(&enemy.level_name))
+                && is_story_owned_southern_shelf_entry(enemy.archetype, &enemy.spawn_id)
             {
                 return false;
             }
@@ -3905,6 +4046,194 @@ mod world_enemy_tests {
         let shelf_len = shelf.len();
         let shelf_filtered = filter_story_owned_glacial_spawns("SouthernShelf_P", shelf);
         assert_eq!(shelf_filtered.len(), shelf_len);
+    }
+
+    #[test]
+    fn southern_shelf_story_owned_spawn_filter_strips_bosses_and_opening_bullymongs_but_keeps_open_world() {
+        assert!(is_southern_shelf_story_map("SouthernShelf_P"));
+        assert!(is_southern_shelf_story_map("SouthernShelf_Dynamic.upk"));
+        assert!(is_southern_shelf_story_map("SouthernShelf_Freighter"));
+        assert!(is_southern_shelf_story_map("SouthernShelf_LiarsBerg"));
+        assert!(is_southern_shelf_story_map("SouthernShelf"));
+        assert!(!is_southern_shelf_story_map("Glacial_P"));
+        assert!(!is_southern_shelf_story_map("Glacial_Dynamic.upk"));
+        assert!(!is_southern_shelf_story_map("Sanctuary_P"));
+        assert!(!is_southern_shelf_story_map("Ice_P"));
+
+        // Non-enemy Southern Shelf props (e.g. Flynt arena plates) never classify as bosses,
+        // while PopDef_Flynt (under GD_Population_Nomad) classifies as BossCaptainFlynt and
+        // PopDef_Rakk classifies cleanly as an open-world enemy.
+        assert_eq!(
+            classify_world_enemy_hints(
+                &[
+                    "TheWorld.PersistentLevel.WillowPopulationOpportunityPoint_0".into(),
+                    "GD_Episode02Data.PopDef.Pop_FlyntPlate".into(),
+                ],
+                "SouthernShelf_Dynamic",
+                false,
+            ),
+            None
+        );
+        assert_eq!(
+            classify_world_enemy_hints(
+                &[
+                    "TheWorld.PersistentLevel.PopulationOpportunityDen_15".into(),
+                    "GD_Population_Nomad.Population.Unique.PopDef_Flynt".into(),
+                ],
+                "SouthernShelf_Dynamic",
+                true,
+            ),
+            Some(WorldEnemyKind::BossCaptainFlynt)
+        );
+        assert!(classify_world_enemy_hints(
+            &[
+                "TheWorld.PersistentLevel.PopulationOpportunityDen_11".into(),
+                "GD_Population_Rakk.Population.PopDef_Rakk".into(),
+            ],
+            "SouthernShelf_P",
+            true,
+        )
+        .is_some());
+
+        let mk = |id: &str, level: &str, archetype: WorldEnemyKind, x: f64| WorldEnemySpawnPoint {
+            id: id.to_string(),
+            level_name: level.to_string(),
+            location: [x, 0.0, 0.0],
+            yaw_deg: 0.0,
+            archetype,
+            is_boss: archetype.is_boss(),
+            den_radius_uu: 200.0,
+            max_active: 1,
+            respawn_delay_sec: 300.0,
+        };
+
+        let shelf_spawns = vec![
+            // Story-owned bosses: MUST be stripped (0 duplicate bosses).
+            mk(
+                "SouthernShelf_Dynamic.TheWorld.PersistentLevel.PopulationOpportunityDen_3.PopDef_Boom",
+                "SouthernShelf_Dynamic",
+                WorldEnemyKind::BossBoomBewm,
+                100.0,
+            ),
+            mk(
+                "SouthernShelf_Dynamic.TheWorld.PersistentLevel.PopulationOpportunityDen_34.PopDef_BoomBoom",
+                "SouthernShelf_Dynamic",
+                WorldEnemyKind::BossBoomBewm,
+                200.0,
+            ),
+            mk(
+                "SouthernShelf_Dynamic.TheWorld.PersistentLevel.PopulationOpportunityDen_15.PopDef_Flynt",
+                "SouthernShelf_Dynamic",
+                WorldEnemyKind::BossCaptainFlynt,
+                300.0,
+            ),
+            // Opening Liar's Berg story Bullymong dens: MUST be stripped.
+            mk(
+                "SouthernShelf_Dynamic.TheWorld.PersistentLevel.PopulationOpportunityDen_43.PopDef_PrimalBeastMix_GlacialIntro",
+                "SouthernShelf_Dynamic",
+                WorldEnemyKind::BullymongAdult,
+                400.0,
+            ),
+            mk(
+                "SouthernShelf_Dynamic.TheWorld.PersistentLevel.PopulationOpportunityDen_39.PopDef_PrimalBeast_Monglet",
+                "SouthernShelf_Dynamic",
+                WorldEnemyKind::BullymongMonglet,
+                500.0,
+            ),
+            // Open-world Bandits, Rakk, and Tundra Bullymong dens: MUST be preserved!
+            mk(
+                "SouthernShelf_Dynamic.TheWorld.PersistentLevel.PopulationOpportunityDen_1.PopDef_BanditMix_Glacial",
+                "SouthernShelf_Dynamic",
+                WorldEnemyKind::MarauderRanged,
+                600.0,
+            ),
+            mk(
+                "SouthernShelf_Dynamic.TheWorld.PersistentLevel.PopulationOpportunityDen_19.PopDef_MarauderMix_Regular",
+                "SouthernShelf_Dynamic",
+                WorldEnemyKind::MarauderRanged,
+                700.0,
+            ),
+            mk(
+                "SouthernShelf_Dynamic.TheWorld.PersistentLevel.PopulationOpportunityDen_8.PopDef_Psycho",
+                "SouthernShelf_Dynamic",
+                WorldEnemyKind::PsychoMelee,
+                800.0,
+            ),
+            mk(
+                "SouthernShelf_P.TheWorld.PersistentLevel.PopulationOpportunityDen_11.PopDef_Rakk",
+                "SouthernShelf_P",
+                WorldEnemyKind::MarauderRanged,
+                900.0,
+            ),
+            mk(
+                "SouthernShelf_Dynamic.TheWorld.PersistentLevel.PopulationOpportunityDen_0.PopDef_PrimalBeastMix_Ice",
+                "SouthernShelf_Dynamic",
+                WorldEnemyKind::BullymongAdult,
+                1000.0,
+            ),
+            mk(
+                "SouthernShelf_Dynamic.TheWorld.PersistentLevel.PopulationOpportunityDen_16.PopDef_PrimalBeast",
+                "SouthernShelf_Dynamic",
+                WorldEnemyKind::BullymongAdult,
+                1100.0,
+            ),
+        ];
+
+        // 1. Standalone helper strips all 3 boss dens + 2 opening Liar's Berg Bullymong dens,
+        //    preserving all 6 open-world Bandit, Rakk, and Tundra Bullymong dens.
+        let filtered = filter_story_owned_southern_shelf_spawns("SouthernShelf_P", shelf_spawns.clone());
+        assert_eq!(filtered.len(), 6);
+        assert_eq!(
+            filtered.iter().filter(|s| s.is_boss || s.archetype.is_boss()).count(),
+            0,
+            "zero duplicate bosses may remain on SouthernShelf_P"
+        );
+        assert!(filtered.iter().any(|s| s.id.contains("PopDef_BanditMix_Glacial")));
+        assert!(filtered.iter().any(|s| s.id.contains("PopDef_MarauderMix_Regular")));
+        assert!(filtered.iter().any(|s| s.id.contains("PopDef_Psycho")));
+        assert!(filtered.iter().any(|s| s.id.contains("PopDef_Rakk")));
+        assert!(filtered.iter().any(|s| s.id.contains("PopDef_PrimalBeastMix_Ice")));
+        assert!(filtered.iter().any(|s| s.id.ends_with(".PopDef_PrimalBeast")));
+        assert!(!filtered.iter().any(|s| s.id.contains("PopDef_Boom")));
+        assert!(!filtered.iter().any(|s| s.id.contains("PopDef_Flynt")));
+        assert!(!filtered.iter().any(|s| s.id.contains("GlacialIntro")));
+        assert!(!filtered.iter().any(|s| s.id.contains("Monglet")));
+
+        // 2. WorldEncounterDirector::without_story_owned_spawns / filter_story_owned_spawns strips
+        //    both queued dens and already-activated story bosses.
+        let dir = WorldEncounterDirector::new(shelf_spawns.clone(), 0x55AA)
+            .without_story_owned_spawns("SouthernShelf_P");
+        assert_eq!(dir.spawns().len(), 6);
+        assert_eq!(dir.spawns().iter().filter(|s| s.is_boss).count(), 0);
+
+        let mut live_dir = WorldEncounterDirector::new(shelf_spawns, 0x55BB);
+        let _ = live_dir.step([200.0, 0.0, 0.0], 0.1);
+        assert!(live_dir.enemies().values().any(|e| e.is_boss));
+        let removed = live_dir.filter_story_owned_spawns("SouthernShelf_P");
+        assert!(removed >= 5);
+        assert!(live_dir.enemies().values().all(|e| !e.is_boss));
+        assert!(live_dir.spawns().iter().any(|s| s.id.contains("PopDef_BanditMix_Glacial")));
+        assert!(live_dir.spawns().iter().any(|s| s.id.contains("PopDef_Rakk")));
+
+        // 3. Glacial_P and Sanctuary_P remain completely invariant under Southern Shelf filter.
+        let glacial_spawns = fallback_opening_zone_spawns("Glacial_P");
+        let glacial_len = glacial_spawns.len();
+        assert_eq!(
+            filter_story_owned_southern_shelf_spawns("Glacial_P", glacial_spawns).len(),
+            glacial_len
+        );
+        let sanctuary_spawns = vec![
+            mk("synth.sanc.marauder", "Sanctuary_P", WorldEnemyKind::MarauderRanged, 100.0),
+            mk("synth.sanc.psycho", "Sanctuary_P", WorldEnemyKind::PsychoMelee, 200.0),
+            mk("synth.sanc.boss_boom", "Sanctuary_P", WorldEnemyKind::BossBoomBewm, 300.0),
+        ];
+        assert_eq!(
+            filter_story_owned_southern_shelf_spawns("Sanctuary_P", sanctuary_spawns.clone()).len(),
+            3
+        );
+        let sanc_dir = WorldEncounterDirector::new(sanctuary_spawns, 0x77)
+            .without_story_owned_spawns("Sanctuary_P");
+        assert_eq!(sanc_dir.spawns().len(), 3);
     }
 
     #[test]
