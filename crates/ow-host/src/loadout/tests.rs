@@ -2649,3 +2649,234 @@ fn installed_bl2_cooked_globals_extracts_rarity_and_level_damage_tables() {
         via_package.ai_damage_by_level_diff.len(),
     );
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Wave B Lane WB-5 (Flaw #15): Loadout manufacturer wiring, WeaponFeel Hyperion/ADS sway, & Per-Pellet Amp Split
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn wb5_loadout_slot_wires_hyperion_tediore_vladof_and_preserves_custom_profile() {
+    let hyp = LoadoutSlot::new(
+        "SynStabilizer",
+        "Hyperion",
+        WeaponFamily::Smg,
+        "Rare",
+        10,
+        toy_stats(24.0, 0.10, 32, 2.0),
+        GestaltParts::default(),
+    );
+    assert!(hyp.gun.is_hyperion_reverse_recoil());
+    assert!(!hyp.gun.is_tediore_reload_throw_enabled());
+    assert!(!hyp.gun.is_vladof_spin_up());
+    assert_eq!(hyp.gun.weapon_family(), WeaponFamily::Smg);
+
+    let mut ted = LoadoutSlot::new(
+        "SynDisposer",
+        "Tediore",
+        WeaponFamily::Pistol,
+        "Uncommon",
+        10,
+        toy_stats(45.0, 0.18, 8, 1.4),
+        GestaltParts::default(),
+    );
+    assert!(ted.gun.is_tediore_reload_throw_enabled());
+    assert!(!ted.gun.is_hyperion_reverse_recoil());
+    assert!(!ted.gun.is_vladof_spin_up());
+    // Empty-mag reload on a Tediore LoadoutSlot emits a base-damage throw request.
+    ted.gun.sync_ammo(0, Some(24));
+    let (started, req) = ted.gun.begin_reload_with_throw();
+    assert!(started);
+    let throw_req = req.expect("empty-mag reload on Tediore LoadoutSlot must emit throw");
+    assert!(throw_req.empty_mag);
+    assert_eq!(throw_req.rounds_left, 0);
+    assert!((throw_req.total_throw_damage - 45.0).abs() < 1e-6);
+
+    // Vladof automatic AR/Pistol/Shotgun enable spin-up; Vladof Sniper/Launcher & Dahl do not.
+    for (maker, family, expect_spin) in [
+        ("Vladof", WeaponFamily::AssaultRifle, true),
+        ("Vladof", WeaponFamily::Pistol, true),
+        ("Vladof", WeaponFamily::Shotgun, true),
+        ("Vladof", WeaponFamily::SniperRifle, false),
+        ("Vladof", WeaponFamily::Launcher, false),
+        ("Dahl", WeaponFamily::AssaultRifle, false),
+    ] {
+        let slot = LoadoutSlot::new(
+            "SynRifle",
+            maker,
+            family,
+            "Rare",
+            10,
+            toy_stats(30.0, 0.14, 30, 2.2),
+            GestaltParts::default(),
+        );
+        assert_eq!(slot.gun.is_vladof_spin_up(), expect_spin, "{maker} {family:?} spin-up mismatch");
+        assert_eq!(slot.gun.weapon_family(), family);
+    }
+
+    // Generic manufacturer ("Acme") preserves explicitly configured firing_profile quirks without clobbering.
+    let mut custom_stats = toy_stats(50.0, 0.12, 16, 1.8);
+    custom_stats.firing_profile.quirks.hyperion_reverse_recoil = true;
+    let custom_slot = LoadoutSlot::new(
+        "SynCustom",
+        "Acme",
+        WeaponFamily::Smg,
+        "Epic",
+        10,
+        custom_stats,
+        GestaltParts::default(),
+    );
+    assert!(custom_slot.gun.is_hyperion_reverse_recoil());
+}
+
+#[test]
+fn wb5_weapon_feel_hyperion_reverse_bloom_stabilizing_kick_and_ads_sway() {
+    let deg_to_rad = std::f64::consts::PI / 180.0;
+
+    // 1. Hyperion WeaponFeel starts wide, narrows bloom monotonically, dampens kick, and recovers on pause.
+    let mut hyp = WeaponFeel::new();
+    hyp.set_manufacturer(Some("Hyperion"));
+    assert!(hyp.is_hyperion_reverse_recoil());
+    let init_bloom = hyp.bloom_degrees();
+    assert!(init_bloom > 9.0, "Hyperion WeaponFeel must start with wide bloom, got {init_bloom:?}");
+
+    hyp.kick_fire(WeaponFamily::Smg);
+    let shot1_bloom = hyp.bloom_degrees();
+    let shot1_kick_pitch = hyp.view_kick().target_pitch.abs();
+    assert!(shot1_bloom < init_bloom, "Hyperion shot 1 must narrow bloom: {init_bloom:?} -> {shot1_bloom:?}");
+
+    // Repeated same-manufacturer sync (like per-tick play.rs sync) must be idempotent and not reset stabilization.
+    hyp.set_manufacturer(Some("Hyperion"));
+    assert!((hyp.bloom_degrees() - shot1_bloom).abs() < 1e-6);
+    assert!(hyp.hyperion_stabilization() > 0.0);
+
+    let mut prev_bloom = shot1_bloom;
+    for _ in 0..7 {
+        hyp.kick_fire(WeaponFamily::Smg);
+        let cur = hyp.bloom_degrees();
+        assert!(cur <= prev_bloom, "sustained Hyperion shots must never widen bloom: {prev_bloom:?} -> {cur:?}");
+        prev_bloom = cur;
+    }
+    assert!(prev_bloom < shot1_bloom, "8 Hyperion shots must strictly tighten bloom");
+    assert!((hyp.hyperion_stabilization() - 1.0).abs() < 1e-6);
+
+    // Measure kick delta of a single fresh shot at full stabilization vs shot 1: stabilized kick is strictly smaller.
+    let mut hyp_stabilized_probe = hyp.clone();
+    // Let kick settle briefly while keeping sustained shots warm (< 0.2 s hold window).
+    for _ in 0..5 {
+        hyp_stabilized_probe.step(0.02, 0.0, true, false);
+    }
+    let pitch_before = hyp_stabilized_probe.view_kick().target_pitch.abs();
+    hyp_stabilized_probe.kick_fire(WeaponFamily::Smg);
+    let stabilized_kick_delta = (hyp_stabilized_probe.view_kick().target_pitch.abs() - pitch_before).abs();
+    assert!(
+        stabilized_kick_delta < shot1_kick_pitch,
+        "stabilized Hyperion kick must be gentler than initial kick: init={shot1_kick_pitch:?} stab={stabilized_kick_delta:?}"
+    );
+
+    // Pausing 2.5 s recovers Hyperion bloom and stabilization back to idle defaults.
+    for _ in 0..150 {
+        hyp.step(1.0 / 60.0, 0.0, true, false);
+    }
+    assert!((hyp.bloom_degrees() - init_bloom).abs() < 1e-4);
+    assert!(hyp.hyperion_stabilization() < 1e-6);
+
+    // 2. Non-Hyperion (Jakobs) still starts at 0 bloom and widens outward on shots.
+    let mut jakobs = WeaponFeel::new();
+    jakobs.set_manufacturer(Some("Jakobs"));
+    assert!(!jakobs.is_hyperion_reverse_recoil());
+    assert!(jakobs.bloom_degrees() < 1e-6);
+    jakobs.kick_fire(WeaponFamily::Pistol);
+    assert!(jakobs.bloom_degrees() > 0.0);
+
+    // 3. WeaponFeel ADS sniper breathing sway: 0 at hipfire, bounded smooth sway when ADS, damped when crouched,
+    //    and leaves `local_offset` / `is_at_rest` untouched.
+    let mut sniper = WeaponFeel::new();
+    sniper.set_weapon_family(WeaponFamily::SniperRifle);
+    for _ in 0..60 {
+        sniper.step(1.0 / 60.0, 0.0, true, false);
+        assert_eq!(sniper.ads_sway_offsets_rad(), (0.0, 0.0));
+    }
+    for _ in 0..20 {
+        sniper.step(1.0 / 60.0, 0.0, true, true);
+    }
+    assert!((sniper.zoom_effect() - 1.0).abs() < 1e-6);
+    assert!(sniper.is_at_rest(), "ADS breathing sway must not break WeaponFeel::is_at_rest()");
+
+    let mut peak_yaw_deg = 0.0f64;
+    let mut peak_pitch_deg = 0.0f64;
+    for _ in 0..300 {
+        sniper.step(1.0 / 60.0, 0.0, true, true);
+        let (yaw, pitch) = sniper.ads_sway_offsets_rad();
+        let (cy, cp) = sniper.ads_sway_offsets_rad_with_crouch(1.0);
+        assert!(yaw.is_finite() && pitch.is_finite() && cy.is_finite() && cp.is_finite());
+        assert!(cy.abs() <= yaw.abs() + 1e-6 && cp.abs() <= pitch.abs() + 1e-6);
+        peak_yaw_deg = peak_yaw_deg.max(f64::from(yaw).abs() / deg_to_rad);
+        peak_pitch_deg = peak_pitch_deg.max(f64::from(pitch).abs() / deg_to_rad);
+    }
+    assert!(
+        (0.35..=0.55).contains(&peak_yaw_deg) && (0.35..=0.55).contains(&peak_pitch_deg),
+        "WeaponFeel sniper ADS sway must stay in 0.35..=0.55 deg, got yaw={peak_yaw_deg:?}, pitch={peak_pitch_deg:?}"
+    );
+}
+
+#[test]
+fn wb5_amp_shield_splits_bonus_evenly_across_shotgun_pellets_and_drains_cleanly() {
+    let amp_shield = EquippedShieldStats {
+        capacity: 500.0,
+        recharge_rate: 80.0,
+        recharge_delay_s: 3.5,
+        special: ShieldSpecialKind::Amp { amp_damage: 400.0, amp_drain: 60.0 },
+        ..EquippedShieldStats::default()
+    };
+
+    // 1. 8-pellet shotgun: each pellet receives 400 / 8 = 50, sum across all 8 pellets == 1x Amp (400),
+    //    shield drain is 60 once for the shot.
+    let (per_pellet_8, drain_8) = eval_amp_shot_for_pellets(500.0, 500.0, &amp_shield, 8);
+    assert!((per_pellet_8 - 50.0).abs() < 1e-5);
+    assert!((per_pellet_8 * 8.0 - 400.0).abs() < 1e-4, "sum across 8 pellets must equal 1x Amp bonus");
+    assert!((drain_8 - 60.0).abs() < 1e-5);
+
+    // Applying shield drain once brings shield to 440, so the immediate next shot does not trigger Amp.
+    let after_drain = apply_amp_shield_drain(500.0, drain_8);
+    assert!((after_drain - 440.0).abs() < 1e-5);
+    assert_eq!(eval_amp_shot_for_pellets(after_drain, 500.0, &amp_shield, 8), (0.0, 0.0));
+
+    // 2. Double-accessory pistol (x2 pellets): each pellet gets 200, sum == 400.
+    let (per_pellet_2, drain_2) = eval_amp_shot_for_pellets(500.0, 500.0, &amp_shield, 2);
+    assert!((per_pellet_2 - 200.0).abs() < 1e-5);
+    assert!((per_pellet_2 * 2.0 - 400.0).abs() < 1e-4);
+    assert!((drain_2 - 60.0).abs() < 1e-5);
+
+    // 3. Single-pellet weapon (x1): receives full 100% Amp bonus (400).
+    let (per_pellet_1, drain_1) = eval_amp_shot_for_pellets(500.0, 500.0, &amp_shield, 1);
+    assert!((per_pellet_1 - 400.0).abs() < 1e-5);
+    assert!((drain_1 - 60.0).abs() < 1e-5);
+
+    // 4. `eval_amp_shot_for_weapon` reads `WeaponStats::listed_pellet_count()` automatically.
+    let sg_stats = WeaponStats::new(25.0, 0.5, Some(8.0), Some(2000.0));
+    let rifle_stats = WeaponStats::new(100.0, 0.2, Some(1.0), Some(4000.0));
+    assert_eq!(eval_amp_shot_for_weapon(500.0, 500.0, &amp_shield, &sg_stats), (50.0, 60.0));
+    assert_eq!(eval_amp_shot_for_weapon(500.0, 500.0, &amp_shield, &rifle_stats), (400.0, 60.0));
+
+    // 5. Zero-drain Amp shield (Bee-style): still splits across 8 pellets, shield stays full with 0 drain.
+    let zero_drain_amp = EquippedShieldStats {
+        capacity: 500.0,
+        recharge_rate: 120.0,
+        recharge_delay_s: 5.0,
+        special: ShieldSpecialKind::Amp { amp_damage: 800.0, amp_drain: 0.0 },
+        ..EquippedShieldStats::default()
+    };
+    let (bee_pellet, bee_drain) = eval_amp_shot_for_pellets(500.0, 500.0, &zero_drain_amp, 8);
+    assert!((bee_pellet - 100.0).abs() < 1e-5);
+    assert!((bee_pellet * 8.0 - 800.0).abs() < 1e-4);
+    assert_eq!(bee_drain, 0.0);
+    assert_eq!(apply_amp_shield_drain(500.0, bee_drain), 500.0);
+
+    // 6. Edge-case sanitization: 0 pellets clamps to 1, excessive drain clamps to 0, NaN/Inf safe.
+    assert!((split_amp_bonus_per_pellet(400.0, 0) - 400.0).abs() < 1e-5);
+    assert_eq!(split_amp_bonus_per_pellet(f32::NAN, 8), 0.0);
+    assert_eq!(split_amp_bonus_per_pellet(-50.0, 8), 0.0);
+    assert_eq!(apply_amp_shield_drain(50.0, 200.0), 0.0);
+    assert_eq!(apply_amp_shield_drain(f32::NAN, 60.0), 0.0);
+    assert_eq!(apply_amp_shield_drain(100.0, f32::INFINITY), 100.0);
+}
