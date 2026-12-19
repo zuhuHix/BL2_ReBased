@@ -2822,23 +2822,29 @@ pub(super) fn draw_world(
 /// Subtle hero-left azimuth orbit (degrees) around the boss so the title card frames a heroic
 /// three-quarter angle clear of the left-side banner (**UNVERIFIED** host calibration).
 const TITLE_CARD_AZIMUTH_OFFSET_DEG: f64 = 12.0;
-/// Screen-right NDC offset so the left-side boss title banner does not cover the boss's legs
-/// (**UNVERIFIED** host calibration).
-const TITLE_CARD_HERO_RIGHT_NDC: f64 = 0.14;
+/// Screen-right NDC offset placing the boss cleanly in the right half of the viewport
+/// (`x_norm = 0.62`, `x_ctr ~ 794 px` at `1280x720`, keeping left shoulder/arm `x_min >= 610 px`
+/// clear of the left-side titlecard art and grunge fade; **UNVERIFIED** host calibration).
+const TITLE_CARD_HERO_RIGHT_NDC: f64 = 0.24;
+/// Multiplier over `capsule_height_uu()` for the reared roar silhouette height (for Knuckle
+/// Dragger, `180.0 * 2.65 = 477.0 uu`, accounting for outstretched overhead claws at `~460-480 uu`
+/// above feet; **UNVERIFIED** host calibration).
+const TITLE_CARD_REARED_HEIGHT_MUL: f64 = 2.65;
 /// Vertical framing margin above/below the boss silhouette inside the letterbox bars
-/// (`frame_fraction = 1.0 - 2.0 * (BOSS_BAR_FRACTION + 0.045) = 0.68`, placing the camera at
-/// `~610-687 uu` across `50° -> 45°` VFOV instead of `1,313 uu` telephoto fog pullback;
-/// **UNVERIFIED** host calibration).
-const TITLE_CARD_FRAME_PADDING: f64 = 0.045;
+/// (`frame_fraction = 1.0 - 2.0 * (BOSS_BAR_FRACTION + 0.085) = 0.60`, placing the camera at
+/// `~852-960 uu` across `50° -> 45°` VFOV instead of `1,313 uu` telephoto fog pullback while
+/// keeping raised overhead claws well clear of the top letterbox bar; **UNVERIFIED** host
+/// calibration).
+const TITLE_CARD_FRAME_PADDING: f64 = 0.085;
 /// Camera eye height as a fraction of the estimated reared silhouette (`0.56 * height`), keeping
-/// foreground raised fists `>= 30 px` below the top letterbox bar while keeping feet clear of the
-/// bottom bar at close `~610-687 uu` framing (**UNVERIFIED** host calibration).
+/// foreground raised claws well below the top letterbox bar (`y_min >= 115`) while keeping feet
+/// cleanly above the bottom bar (`y ~ 606-633`; **UNVERIFIED** host calibration).
 const TITLE_CARD_EYE_HEIGHT_FRACTION: f64 = 0.56;
 /// Cooked `Glacial_Dynamic.upk` `InterpData_1` `Camera2` (`CameraActor_4`) vertical FOV across the
 /// boss title-card hold (`50° -> 45°` vertical FOV, corresponding to `~79.3° -> ~72.7°` horizontal
-/// FOV at 16:9 so the fitted camera sits close and crisp at `~610-687 uu`, halving HeightFog
-/// optical depth relative to the earlier `30°` pullback while maintaining `>= 30 px` top letterbox
-/// clearance; **UNVERIFIED** host calibration).
+/// FOV at 16:9 so the fitted camera sits crisp at `~852-960 uu`, cutting HeightFog optical depth
+/// relative to the earlier `30°` pullback while maintaining `>= 30 px` top letterbox clearance;
+/// **UNVERIFIED** host calibration).
 const TITLE_CARD_VFOV_START_DEG: f64 = 50.0;
 const TITLE_CARD_VFOV_END_DEG: f64 = 45.0;
 
@@ -2927,11 +2933,11 @@ fn resolve_wake_camera_offset(
 }
 
 /// Fit an estimated reared silhouette between the fully extended letterbox bars, using the same
-/// vertical projection as the scene. Cuts directly to `fit` (`~610-687 uu` at `50° -> 45°` VFOV,
+/// vertical projection as the scene. Cuts directly to `fit` (`~852-960 uu` at `50° -> 45°` VFOV,
 /// matching `InterpData_1` `Camera2`) so bosses triggered from across the arena never stay washed
-/// out in distant `HeightFog`. The padding (`0.045`), reared height multiplier (`2.15x`),
-/// `+12°` hero-left azimuth orbit, and eye height (`0.56 * height`) are UNVERIFIED host estimates.
-/// This changes neither the actor transform nor the pawn's aim.
+/// out in distant `HeightFog`. The padding (`0.085`), reared height multiplier (`2.65x`),
+/// `+12°` hero-left azimuth orbit, right NDC offset (`0.24`), and eye height (`0.56 * height`) are
+/// UNVERIFIED host estimates. This changes neither the actor transform nor the pawn's aim.
 fn title_view(mut view: ViewPose, actor: &StoryActorDrawInstance, fov: f64) -> ViewPose {
     let [x, y, z] = actor.feet_pos_uu;
     let dx = f64::from(x) - f64::from(view.eye[0]);
@@ -2945,7 +2951,7 @@ fn title_view(mut view: ViewPose, actor: &StoryActorDrawInstance, fov: f64) -> V
     } else {
         1.0
     };
-    let height = f64::from(actor.archetype.capsule_height_uu()) * scale_mul * 2.15;
+    let height = f64::from(actor.archetype.capsule_height_uu()) * scale_mul * TITLE_CARD_REARED_HEIGHT_MUL;
     let frame_fraction =
         1.0 - 2.0 * (f64::from(crate::overlay::BOSS_BAR_FRACTION) + TITLE_CARD_FRAME_PADDING);
     let tan_half = tan_f64(vertical_fov_deg_for_render(fov).to_radians() * 0.5);
@@ -5149,9 +5155,10 @@ mod tests {
             fly: false,
         };
         // Smooth InterpData_1 Camera2 50 -> 45 deg vertical FOV lead-in curve (~79.3 -> ~72.7 deg
-        // horizontal FOV at 16:9), keeping fitted camera distance close (~550-750 uu, strictly
-        // < 850 uu instead of the old 1,313 uu telephoto pullback) while guaranteeing >= 30 px
-        // top letterbox clearance below y = 720 * BOSS_BAR_FRACTION (82.8 px).
+        // horizontal FOV at 16:9), keeping fitted camera distance compact (~852-960 uu, strictly
+        // < 1,000 uu instead of the old 1,313 uu telephoto pullback) while guaranteeing >= 30 px
+        // top letterbox clearance below y = 84 (bar y = 82.8 + border) even for outstretched
+        // reared claws at z + 465 uu, and centering the boss cleanly right of x_norm = 0.60.
         let fov_start = title_card_fov_deg(0.0);
         let fov_mid = title_card_fov_deg(crate::overlay::BOSS_INTRO_TITLE_IN_END * 0.5);
         let fov_hold = title_card_fov_deg(0.5);
@@ -5171,9 +5178,11 @@ mod tests {
         );
 
         let top_bar_bottom_y = 720.0 * crate::overlay::BOSS_BAR_FRACTION;
+        let bottom_bar_top_y = 720.0 - top_bar_bottom_y;
         // Check lead-in start (50 deg VFOV) and hold (45 deg VFOV) from BOTH close approach (160 uu)
-        // and far arena trigger distance (1,200 uu): camera must cut to ~550-750 uu (< 850 uu)
-        // with >= 30 px top letterbox clearance and +12 deg hero-left framing.
+        // and far arena trigger distance (1,200 uu): camera must cut to ~852-960 uu (< 1,000 uu)
+        // with >= 30 px top letterbox clearance for z + 465 uu reared claws and hero center
+        // strictly right of x_norm = 0.60.
         let far_view = ViewPose {
             eye: [-700.0, 0.0, 170.0],
             rotation: ow_core::units::Rotator { pitch: 0, yaw: 0, roll: 0 },
@@ -5186,10 +5195,10 @@ mod tests {
                 let dy = f64::from(boss.feet_pos_uu[1]) - f64::from(framed.eye[1]);
                 let dist_after = sqrt_f64(dx * dx + dy * dy);
                 assert!(
-                    dist_after >= 550.0 && dist_after <= 750.0 && dist_after < 850.0,
-                    "boss title-card camera at fov={fov} must sit at ~550-750 uu (< 850 uu, not 1,313 uu), got dist={dist_after}"
+                    dist_after >= 820.0 && dist_after <= 980.0 && dist_after < 1000.0,
+                    "boss title-card camera at fov={fov} must sit at ~852-960 uu (< 1,000 uu, not 1,313 uu), got dist={dist_after}"
                 );
-                let expected_h = 180.0 * 2.15;
+                let expected_h = 180.0 * TITLE_CARD_REARED_HEIGHT_MUL;
                 assert!(
                     (framed.eye[2] - (100.0 + (expected_h * TITLE_CARD_EYE_HEIGHT_FRACTION) as f32)).abs() < 1e-2,
                     "camera eye Z must target {} * reared height, got {}",
@@ -5204,21 +5213,35 @@ mod tests {
                     framed.eye
                 );
 
-                // Project foreground raised fist/horn (z + 385 uu, 80 uu closer along approach)
-                // onto a 1280x720 viewport and verify >= 30 px top letterbox clearance.
+                // Project realistic foreground reared claw apex (z + 465 uu, 80 uu closer along
+                // approach) onto a 1280x720 viewport and verify strictly below y = 114
+                // (>= 30 px clearance below top bar border at y = 84).
                 let vp = view_projection_fov_render(&framed, 1280, 720, NEAR, fov)
                     .expect("finite title_view projection");
-                let fist = vp.apply([
+                let claw = vp.apply([
                     boss.feet_pos_uu[0] - 80.0,
                     boss.feet_pos_uu[1],
-                    boss.feet_pos_uu[2] + 385.0,
+                    boss.feet_pos_uu[2] + 465.0,
                     1.0,
                 ]);
-                let ndc_y = fist[1] / fist[3];
-                let screen_y = (1.0 - ndc_y) * 0.5 * 720.0;
+                let claw_ndc_y = claw[1] / claw[3];
+                let claw_screen_y = (1.0 - claw_ndc_y) * 0.5 * 720.0;
                 assert!(
-                    screen_y >= top_bar_bottom_y + 30.0,
-                    "boss foreground raised fist at fov={fov} must clear >= 30 px below top letterbox bar ({top_bar_bottom_y}), got y={screen_y}"
+                    claw_screen_y > 114.0 && claw_screen_y >= top_bar_bottom_y + 30.0,
+                    "boss reared claw apex (z+465) at fov={fov} must project strictly below y=114 (>= 30 px below y=84), got y={claw_screen_y}"
+                );
+                // Feet (including foreground foot 80 uu closer) must stay cleanly above the bottom
+                // letterbox bar (y = 637.2).
+                let fg_foot = vp.apply([
+                    boss.feet_pos_uu[0] - 80.0,
+                    boss.feet_pos_uu[1],
+                    boss.feet_pos_uu[2],
+                    1.0,
+                ]);
+                let fg_foot_y = (1.0 - fg_foot[1] / fg_foot[3]) * 0.5 * 720.0;
+                assert!(
+                    fg_foot_y < bottom_bar_top_y,
+                    "boss foreground feet at fov={fov} must sit above bottom letterbox bar ({bottom_bar_top_y}), got y={fg_foot_y}"
                 );
                 let torso = vp.apply([
                     boss.feet_pos_uu[0],
@@ -5227,9 +5250,10 @@ mod tests {
                     1.0,
                 ]);
                 let torso_ndc_x = torso[0] / torso[3];
+                let torso_x_norm = (torso_ndc_x + 1.0) * 0.5;
                 assert!(
-                    torso_ndc_x > 0.05 && torso_ndc_x < 0.45,
-                    "boss torso at fov={fov} must sit slightly right-of-center clear of left card, got ndc_x={torso_ndc_x}"
+                    torso_x_norm > 0.60 && torso_x_norm < 0.75,
+                    "boss hero center at fov={fov} must sit cleanly right of x_norm=0.60 clear of left card, got x_norm={torso_x_norm} (ndc_x={torso_ndc_x})"
                 );
             }
         }
@@ -5238,7 +5262,8 @@ mod tests {
         let mut scaled_boss = boss.clone();
         scaled_boss.scale_mul = 1.5;
         let framed_scaled = title_view(close_view, &scaled_boss, 90.0);
-        let expected_scaled_z = 100.0 + (180.0 * 1.5 * 2.15 * TITLE_CARD_EYE_HEIGHT_FRACTION) as f32;
+        let expected_scaled_z =
+            100.0 + (180.0 * 1.5 * TITLE_CARD_REARED_HEIGHT_MUL * TITLE_CARD_EYE_HEIGHT_FRACTION) as f32;
         assert!(
             (framed_scaled.eye[2] - expected_scaled_z).abs() < 1e-2,
             "scale_mul > 1.0 must scale reared framing height, got {}",

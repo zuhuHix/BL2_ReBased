@@ -381,16 +381,16 @@ pub fn eval_titlecard_dissolve_opacity(p_fade: f32, noise_r: f32) -> f32 {
 }
 
 /// CPU reference mirror of [`BACKDROP_SHADER`]'s right-edge fade mask (**UNVERIFIED** host framing):
-/// keeps the painted grunge panel intact on the left (`x_norm <= 0.42`), fades smoothly across
-/// `0.42..0.52` with organic grunge breakup, and guarantees strict `0.0` at `x_norm >= 0.52` so
-/// zero backdrop haze overlaps center-right boss framing (`x_norm ~ 0.52..0.85`).
+/// keeps the painted grunge panel intact on the left (`x_norm <= 0.32`), fades smoothly across
+/// `0.38..0.47` with organic grunge breakup, and guarantees strict `0.0` at `x_norm >= 0.47` so
+/// zero backdrop haze overlaps center-right boss framing (`x_norm ~ 0.49..0.85`).
 pub fn eval_backdrop_right_fade(x_norm: f32, uv_x: f32, g_mask: f32) -> f32 {
     if !x_norm.is_finite() || !uv_x.is_finite() || !g_mask.is_finite() {
         return 0.0;
     }
     let g = g_mask.clamp(0.0, 1.0);
-    let grunge_edge = 1.0 - smoothstep(0.36, 0.50, x_norm - g * 0.06);
-    let screen_right_fade = 1.0 - smoothstep(0.42, 0.52, x_norm);
+    let grunge_edge = 1.0 - smoothstep(0.32, 0.45, x_norm - g * 0.06);
+    let screen_right_fade = 1.0 - smoothstep(0.38, 0.47, x_norm);
     let quad_right_fade = 1.0 - smoothstep(0.84, 0.99, uv_x);
     grunge_edge * screen_right_fade * quad_right_fade
 }
@@ -1147,11 +1147,11 @@ fn eval_backdrop(uv: vec2<f32>, x_norm: f32) -> vec4<f32> {
     let strip_luma = max(bg.r, max(bg.g, bg.b));
     let strip_a = smoothstep(0.012, 0.06, strip_luma);
 
-    // Organic torn/splat right edge fading smoothly across `x_norm = 0.42..0.52` so the grunge
+    // Organic torn/splat right edge fading smoothly across `x_norm = 0.38..0.47` so the grunge
     // splash panel terminates cleanly to `alpha = 0.0` before center-right live 3D boss framing
-    // (`x_norm ~ 0.52..0.85`; UNVERIFIED host framing).
-    let grunge_edge = 1.0 - smoothstep(0.36, 0.50, x_norm - g_mask * 0.06);
-    let screen_right_fade = 1.0 - smoothstep(0.42, 0.52, x_norm);
+    // (`x_norm ~ 0.49..0.85`; UNVERIFIED host framing).
+    let grunge_edge = 1.0 - smoothstep(0.32, 0.45, x_norm - g_mask * 0.06);
+    let screen_right_fade = 1.0 - smoothstep(0.38, 0.47, x_norm);
     let quad_right_fade = 1.0 - smoothstep(0.84, 0.99, uv.x);
     let right_fade = grunge_edge * screen_right_fade * quad_right_fade;
     let vert_fade = smoothstep(0.0, 0.06, uv.y) * (1.0 - smoothstep(0.94, 1.0, uv.y));
@@ -1925,9 +1925,9 @@ impl TitleCardTextureRenderer {
         let draw_backdrop =
             choreo.backdrop_alpha > 0.002 && gpu_boss.backdrop_bind_group.is_some();
         if draw_backdrop {
-            let cx = (0.30 + choreo.backdrop_offset_x) * w;
+            let cx = (0.28 + choreo.backdrop_offset_x) * w;
             let cy = 0.62 * h;
-            let hw = 0.32 * w;
+            let hw = 0.30 * w;
             let hh = 0.25 * h;
             let bytes = pack_vec4_array([
                 [cx, cy, hw, hh],
@@ -1948,9 +1948,12 @@ impl TitleCardTextureRenderer {
         }
 
         if choreo.title_visible {
-            let quad_w = 0.46 * w;
+            // Tightened left-column title quad (`UNVERIFIED` host framing): even at peak kinetic
+            // creep (`hold_u = 1.0`), the full rotated quad terminates at `x_norm <= 0.474`
+            // (`x <= 607 px` at `1280px`), staying cleanly clear of the right-half boss silhouette.
+            let quad_w = 0.39 * w;
             let quad_h = (quad_w * 0.5).min(0.42 * h);
-            let cx = (0.275 + choreo.title_offset_x) * w;
+            let cx = (0.205 + choreo.title_offset_x) * w;
             let cy = 0.525 * h;
             let rad = f64::from(choreo.title_slant_deg).to_radians();
             let cos_a = cos_f64(rad) as f32;
@@ -1968,9 +1971,11 @@ impl TitleCardTextureRenderer {
         }
 
         if choreo.flavor_visible {
-            let quad_w = 0.40 * choreo.flavor_scale * w;
+            // Tightened left-column flavor quad (`UNVERIFIED` host framing): full rotated quad
+            // stays `<= 0.451` (`<= 577 px` at `1280px`) across the entire hold.
+            let quad_w = 0.35 * choreo.flavor_scale * w;
             let quad_h = (quad_w * 0.5).min(0.36 * h);
-            let cx = (0.295 + choreo.flavor_offset_x) * w;
+            let cx = (0.235 + choreo.flavor_offset_x) * w;
             let cy = 0.705 * h;
             let rad = f64::from(choreo.flavor_slant_deg).to_radians();
             let cos_a = cos_f64(rad) as f32;
@@ -2194,22 +2199,55 @@ mod tests {
     #[test]
     fn backdrop_right_edge_fade_clears_center_right_boss_region() {
         // Left panel stays opaque behind title/flavor art.
-        assert!((eval_backdrop_right_fade(0.30, 0.50, 0.0) - 1.0).abs() < 1e-5);
-        assert!((eval_backdrop_right_fade(0.35, 0.58, 1.0) - 1.0).abs() < 1e-5);
+        assert!((eval_backdrop_right_fade(0.28, 0.50, 0.0) - 1.0).abs() < 1e-5);
+        assert!((eval_backdrop_right_fade(0.32, 0.57, 1.0) - 1.0).abs() < 1e-5);
 
-        // Smooth taper across 0.42..0.52 with organic grunge splat modulation.
-        let mid_plain = eval_backdrop_right_fade(0.45, 0.73, 0.0);
-        let mid_grunge = eval_backdrop_right_fade(0.45, 0.73, 1.0);
+        // Smooth taper across 0.38..0.47 with organic grunge splat modulation.
+        let mid_plain = eval_backdrop_right_fade(0.41, 0.72, 0.0);
+        let mid_grunge = eval_backdrop_right_fade(0.41, 0.72, 1.0);
         assert!(mid_plain > 0.0 && mid_plain < 1.0, "mid_plain={mid_plain}");
         assert!(mid_grunge > mid_plain && mid_grunge < 1.0, "mid_grunge={mid_grunge}");
 
-        // Without grunge splats, fade already reaches 0.0 by x_norm = 0.50.
-        assert_eq!(eval_backdrop_right_fade(0.50, 0.81, 0.0), 0.0);
-        // With maximum grunge mask, fade is nearly gone at 0.50 and strictly 0.0 at >= 0.52.
-        assert!(eval_backdrop_right_fade(0.50, 0.81, 1.0) < 0.05);
-        assert_eq!(eval_backdrop_right_fade(0.52, 0.84, 1.0), 0.0);
-        assert_eq!(eval_backdrop_right_fade(0.58, 0.94, 1.0), 0.0);
+        // Without grunge splats, fade already reaches 0.0 by x_norm = 0.45.
+        assert_eq!(eval_backdrop_right_fade(0.45, 0.78, 0.0), 0.0);
+        // With maximum grunge mask, fade is nearly gone at 0.45 and strictly 0.0 at >= 0.47.
+        assert!(eval_backdrop_right_fade(0.45, 0.78, 1.0) < 0.08);
+        assert_eq!(eval_backdrop_right_fade(0.47, 0.82, 1.0), 0.0);
+        assert_eq!(eval_backdrop_right_fade(0.50, 0.84, 1.0), 0.0);
+        assert_eq!(eval_backdrop_right_fade(0.52, 0.88, 1.0), 0.0);
         assert_eq!(eval_backdrop_right_fade(f32::NAN, 0.5, 0.5), 0.0);
+
+        // Rotated title and flavor quads remain strictly <= x_norm = 0.475 (<= 608 px at 1280px)
+        // throughout the entire hold window (including peak kinetic creep at t = 0.946).
+        let (w, h) = (1280.0_f64, 720.0_f64);
+        for &t in &[0.086_f32, 0.25, 0.45, 0.70, BOSS_INTRO_TEXT_OUT_START] {
+            let ch = compute_choreography(t);
+            let title_qw = 0.39 * w;
+            let title_qh = (title_qw * 0.5).min(0.42 * h);
+            let title_rad = f64::from(ch.title_slant_deg).abs().to_radians();
+            let title_rx =
+                (title_qw * 0.5) * cos_f64(title_rad) + (title_qh * 0.5) * sin_f64(title_rad);
+            let title_right_px = (0.205 + f64::from(ch.title_offset_x)) * w + title_rx;
+            assert!(
+                title_right_px <= 608.0 && (title_right_px / w) <= 0.475,
+                "title quad right edge at t={t} must stay <= 608 px (x_norm <= 0.475), got {title_right_px} ({})",
+                title_right_px / w
+            );
+
+            if ch.flavor_visible {
+                let flavor_qw = 0.35 * f64::from(ch.flavor_scale) * w;
+                let flavor_qh = (flavor_qw * 0.5).min(0.36 * h);
+                let flavor_rad = f64::from(ch.flavor_slant_deg).abs().to_radians();
+                let flavor_rx = (flavor_qw * 0.5) * cos_f64(flavor_rad)
+                    + (flavor_qh * 0.5) * sin_f64(flavor_rad);
+                let flavor_right_px = (0.235 + f64::from(ch.flavor_offset_x)) * w + flavor_rx;
+                assert!(
+                    flavor_right_px <= 608.0 && (flavor_right_px / w) <= 0.475,
+                    "flavor quad right edge at t={t} must stay <= 608 px (x_norm <= 0.475), got {flavor_right_px} ({})",
+                    flavor_right_px / w
+                );
+            }
+        }
     }
 
     #[test]
@@ -2450,14 +2488,21 @@ mod tests {
             "top letterbox bar should be matte black, got {:?}",
             top_bar
         );
-        // Right-center live-3D boss region (`x = 136` => `x_norm = 0.531`, inside backdrop quad
-        // span `<= 0.62`, and `x = 220` => `x_norm = 0.859`) must stay 100% unobstructed background!
+        // Right-center live-3D boss region (`x = 121` => `x_norm = 0.475`, inside backdrop quad
+        // span `<= 0.58`, `x = 136` => `x_norm = 0.531`, and `x = 220` => `x_norm = 0.859`) must
+        // stay 100% unobstructed background!
         let clear_ref = px(240, 90);
-        let boss_left_edge = px(136, 90);
+        let boss_left_edge = px(121, 90);
         assert_eq!(
             boss_left_edge, clear_ref,
-            "backdrop grunge fade must terminate cleanly before x_norm >= 0.52 (got {:?}, ref {:?})",
+            "backdrop grunge fade must terminate cleanly for x_norm >= 0.47 (got {:?}, ref {:?})",
             boss_left_edge, clear_ref
+        );
+        let boss_mid_left = px(136, 90);
+        assert_eq!(
+            boss_mid_left, clear_ref,
+            "backdrop grunge fade must remain zero at x_norm = 0.531 (got {:?}, ref {:?})",
+            boss_mid_left, clear_ref
         );
         let right_clear = px(220, 72);
         assert!(
