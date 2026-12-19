@@ -4336,19 +4336,23 @@ fn load_clips_for_mesh(
             };
             let _ = align_root_track_to_bind_convention(mesh, &mut bound);
             // Keep cooked cinematic horizontal root motion on one-shot intro clips (`IntroDig`),
-            // while anchoring interactive clips and `TitleCard`/`EyeRip*` poses cleanly at the
-            // actor's live world anchor so cameras never miss an airborne Matinee leap.
-            // `TitleCard` clips align their heading to the freeze-pose roar window instead of
-            // frame 0 so initial approach turns never misorient the title card.
+            // and skip root-motion rebasing completely for `EyeRip` (`Titlecard_Knuckledragger`)
+            // and `EyeRipVictim` (`Titlecard_Knuckledragger_Claptrap`) so their paired
+            // `InterpData_11` Matinee XYZ/yaw motion stays mutually synchronized relative to
+            // `SkeletalMeshActor_{1,3}`. Interactive clips and `TitleCard` rebase cleanly at the
+            // actor's live world anchor (`TitleCard` aligns heading to the freeze-pose roar window).
             let is_title_card = role == StoryAnimRole::TitleCard;
-            let cinematic = matches!(role, StoryAnimRole::IntroDig);
-            rebase_root_motion_inner(mesh, &mut bound, cinematic, !is_title_card);
-            if is_title_card {
-                let _ = align_title_card_freeze_heading(
-                    mesh,
-                    &mut bound,
-                    TITLE_CARD_FREEZE_POSE_REF_SEC,
-                );
+            let is_eye_rip = matches!(role, StoryAnimRole::EyeRip | StoryAnimRole::EyeRipVictim);
+            if !is_eye_rip {
+                let cinematic = matches!(role, StoryAnimRole::IntroDig);
+                rebase_root_motion_inner(mesh, &mut bound, cinematic, !is_title_card);
+                if is_title_card {
+                    let _ = align_title_card_freeze_heading(
+                        mesh,
+                        &mut bound,
+                        TITLE_CARD_FREEZE_POSE_REF_SEC,
+                    );
+                }
             }
             let sequence = anim_set.sequences[seq_idx].clone();
             let duration_sec = if sequence.frame_rate.is_finite() && sequence.frame_rate > 0.0 {
