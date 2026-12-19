@@ -2554,21 +2554,22 @@ impl PlayWorld {
         }
     }
 
-    /// Routes newly fired weapon rays and projectile impacts/explosions into
-    /// [`EarlyCampaignController::apply_weapon_damage_at`] using ground-snapped actor hit spheres
-    /// so players can shoot enemies, bosses, fuse boxes, and turrets accurately even on sloped
-    /// terrain (lane STORY-C3, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
+    /// Routes non-`ProjectileWorld` weapon rays (VM `reply.shot`) and vehicle impacts/explosions
+    /// into [`EarlyCampaignController::apply_weapon_damage_at`] using ground-snapped actor hit
+    /// spheres so players can shoot enemies, bosses, fuse boxes, and turrets accurately even on
+    /// sloped terrain without double-hitting targets already routed by `ProjectileWorld`
+    /// (lanes STORY-C3 / W6-4, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED**).
     fn apply_early_campaign_weapon_hits(
         &mut self,
         eye: [f64; 3],
         new_shots: &[ShotVfxEvent],
-        visuals: &ProjectileVisualFrame,
-        impacts_before: usize,
-        explosions_before: usize,
+        new_impacts: &[([f32; 3], [f32; 3], DamageElement)],
+        new_explosions: &[ExplosionVfxEvent],
     ) {
-        if self.early_campaign.is_none() {
-            return;
-        }
+        let eye_rip_active = match self.early_campaign.as_ref() {
+            Some(ec) => ec.active_eye_rip_cutscene().is_some(),
+            None => return,
+        };
         let weapon_dmg = self
             .gun
             .stats()
@@ -2597,7 +2598,10 @@ impl PlayWorld {
             if seg_len_sq > 1.0 {
                 // Check visible alive hostile story actors (at their ground-snapped visual torso).
                 for actor in &self.last_early_campaign_actors {
-                    if !actor.hostile || !actor.alive {
+                    if !actor.hostile
+                        || !actor.alive
+                        || (eye_rip_active && actor.id == "knuckle_dragger")
+                    {
                         continue;
                     }
                     let snapped_z = self.snap_story_actor_feet_z(actor.feet_pos_uu);
@@ -2686,24 +2690,26 @@ impl PlayWorld {
             self.apply_early_campaign_damage_outcome(&outcome, visual_pos);
         }
 
-        // 2. Route projectile impact points & splash explosions into `early_campaign`.
-        for &(pos, _, _) in visuals.impacts.get(impacts_before..).unwrap_or(&[]) {
-            if let Some(ec) = self.early_campaign.as_mut() {
-                let outcome = ec.apply_weapon_damage_at(pos, 52.0, weapon_dmg, &mut self.doors);
-                self.apply_early_campaign_damage_outcome(&outcome, pos);
+        // 2. Route non-`ProjectileWorld` impact points & splash explosions into `early_campaign`.
+        if !eye_rip_active {
+            for &(pos, _, _) in new_impacts {
+                if let Some(ec) = self.early_campaign.as_mut() {
+                    let outcome = ec.apply_weapon_damage_at(pos, 52.0, weapon_dmg, &mut self.doors);
+                    self.apply_early_campaign_damage_outcome(&outcome, pos);
+                }
             }
-        }
-        for exp in visuals.explosions.get(explosions_before..).unwrap_or(&[]) {
-            let pos = [exp.origin[0] as f32, exp.origin[1] as f32, exp.origin[2] as f32];
-            let radius = if exp.radius.is_finite() && exp.radius > 0.0 {
-                (exp.radius as f32).clamp(64.0, 600.0)
-            } else {
-                220.0
-            };
-            if let Some(ec) = self.early_campaign.as_mut() {
-                let outcome =
-                    ec.apply_weapon_damage_at(pos, radius, (weapon_dmg * 1.5).max(30.0), &mut self.doors);
-                self.apply_early_campaign_damage_outcome(&outcome, pos);
+            for exp in new_explosions {
+                let pos = [exp.origin[0] as f32, exp.origin[1] as f32, exp.origin[2] as f32];
+                let radius = if exp.radius.is_finite() && exp.radius > 0.0 {
+                    (exp.radius as f32).clamp(64.0, 600.0)
+                } else {
+                    220.0
+                };
+                if let Some(ec) = self.early_campaign.as_mut() {
+                    let outcome =
+                        ec.apply_weapon_damage_at(pos, radius, (weapon_dmg * 1.5).max(30.0), &mut self.doors);
+                    self.apply_early_campaign_damage_outcome(&outcome, pos);
+                }
             }
         }
     }
@@ -2717,7 +2723,13 @@ impl PlayWorld {
         max_range: f64,
         total_damage: f32,
     ) {
-        if self.early_campaign.is_none() || !total_damage.is_finite() || total_damage <= 0.0 {
+        let Some(ec) = self.early_campaign.as_ref() else {
+            return;
+        };
+        if ec.active_eye_rip_cutscene().is_some()
+            || !total_damage.is_finite()
+            || total_damage <= 0.0
+        {
             return;
         }
         let mut best: Option<([f32; 3], [f32; 3], f64)> = None;
@@ -2840,7 +2852,12 @@ impl PlayWorld {
         &self,
         view: ViewPose,
     ) -> (Option<TargetEnemyHudState>, Option<BossEnemyHudState>) {
-        if self.last_early_campaign_actors.is_empty() {
+        if self.last_early_campaign_actors.is_empty()
+            || self
+                .early_campaign
+                .as_ref()
+                .is_some_and(|ec| ec.active_eye_rip_cutscene().is_some())
+        {
             return (None, None);
         }
         let eye = [
@@ -9039,6 +9056,9 @@ impl Simulation for PlayWorld {
             let shot_vfx_before_tick = frame_shot_vfx.len();
             let impacts_before_tick = frame_projectile_visuals.impacts.len();
             let explosions_before_tick = frame_projectile_visuals.explosions.len();
+            let non_proj_shot_vfx_end;
+            let non_proj_impacts_end;
+            let non_proj_explosions_end;
             let driving_active = self.vehicles.is_driving()
                 && self.fly.is_none()
                 && !self.is_in_respawn_cinematic()
@@ -9373,7 +9393,11 @@ impl Simulation for PlayWorld {
                     );
                 }
                 self.sync_sanctuary_range_targets_into_registry();
+                self.sync_early_campaign_targets_into_registry();
                 let pawn_targets = self.target_registry.collect_pawn_targets();
+                non_proj_shot_vfx_end = frame_shot_vfx.len();
+                non_proj_impacts_end = frame_projectile_visuals.impacts.len();
+                non_proj_explosions_end = frame_projectile_visuals.explosions.len();
                 let dmg_log_before = self.projectile_damage_log.len();
                 if handle_gun_locally {
                     self.step_local_gun_and_spawn_projectiles(
@@ -9504,11 +9528,16 @@ impl Simulation for PlayWorld {
                 }
                 self.sync_sanctuary_range_targets_into_registry();
                 self.sync_world_encounters_snapshots_and_registry();
+                self.sync_early_campaign_targets_into_registry();
                 let pawn_targets = self.target_registry.collect_pawn_targets();
+                non_proj_shot_vfx_end = frame_shot_vfx.len();
+                non_proj_impacts_end = frame_projectile_visuals.impacts.len();
+                non_proj_explosions_end = frame_projectile_visuals.explosions.len();
                 let dmg_log_before = self.projectile_damage_log.len();
                 if self.loadout.is_some()
                     || gun_uses_projectile_pipeline(&self.gun)
                     || (!self.sanctuary_range.combatants().is_empty() && self.gun.stats().is_ok())
+                    || (self.early_campaign.is_some() && self.gun.stats().is_ok())
                     || (self
                         .world_encounters
                         .as_ref()
@@ -9595,33 +9624,54 @@ impl Simulation for PlayWorld {
             if self.phaselock_play.is_active() != self.last_phaselock_active_for_skills {
                 self.sync_active_weapon_skill_modifiers();
             }
-            // Map-independent gunfire pile smashing along the shot ray `[eye, end_point]` so
-            // shooting a dynamic skeletal Bullymong pile in open space pops it open cleanly.
-            if !self.loot_containers.is_empty() && frame_shot_vfx.len() > shot_vfx_before_tick {
-                let eye = self.mover.eye();
-                let eye_f = [eye[0] as f32, eye[1] as f32, eye[2] as f32];
-                for shot in &frame_shot_vfx[shot_vfx_before_tick..] {
-                    if let Some(cid) = self.loot_containers.nearest_closed_smashable_on_segment(
-                        eye_f,
-                        shot.end_point,
-                        55.0,
-                    ) {
+            // Map-independent gunfire pile smashing along shot rays `[eye, end_point]` and live
+            // `LightBullet` / `RocketProjectile` flight segments `[prev_pos, pos]` so shooting a
+            // dynamic skeletal Bullymong pile pops it open cleanly.
+            if !self.loot_containers.is_empty() {
+                if frame_shot_vfx.len() > shot_vfx_before_tick {
+                    let eye = self.mover.eye();
+                    let eye_f = [eye[0] as f32, eye[1] as f32, eye[2] as f32];
+                    for shot in &frame_shot_vfx[shot_vfx_before_tick..] {
+                        if let Some(cid) = self.loot_containers.nearest_closed_smashable_on_segment(
+                            eye_f,
+                            shot.end_point,
+                            55.0,
+                        ) {
+                            let _ = self.open_loot_container_by_id(cid, &mut frame_world_audio_cues);
+                        }
+                    }
+                }
+                for sample in &frame_projectile_visuals.samples {
+                    let p0 = [sample.prev_pos[0] as f32, sample.prev_pos[1] as f32, sample.prev_pos[2] as f32];
+                    let p1 = [sample.pos[0] as f32, sample.pos[1] as f32, sample.pos[2] as f32];
+                    if let Some(cid) = self
+                        .loot_containers
+                        .nearest_closed_smashable_on_segment(p0, p1, 55.0)
+                    {
+                        let _ = self.open_loot_container_by_id(cid, &mut frame_world_audio_cues);
+                    }
+                }
+                for &(pos, _, _) in &frame_projectile_visuals.impacts[impacts_before_tick..] {
+                    if let Some(cid) = self
+                        .loot_containers
+                        .nearest_closed_smashable_on_segment(pos, pos, 64.0)
+                    {
                         let _ = self.open_loot_container_by_id(cid, &mut frame_world_audio_cues);
                     }
                 }
             }
+            let has_non_proj_shots = non_proj_shot_vfx_end > shot_vfx_before_tick;
+            let has_non_proj_impacts = non_proj_impacts_end > impacts_before_tick;
+            let has_non_proj_explosions = non_proj_explosions_end > explosions_before_tick;
             if self.early_campaign.is_some()
-                && (frame_shot_vfx.len() > shot_vfx_before_tick
-                    || frame_projectile_visuals.impacts.len() > impacts_before_tick
-                    || frame_projectile_visuals.explosions.len() > explosions_before_tick)
+                && (has_non_proj_shots || has_non_proj_impacts || has_non_proj_explosions)
             {
                 let eye = self.mover.eye();
                 self.apply_early_campaign_weapon_hits(
                     eye,
-                    &frame_shot_vfx[shot_vfx_before_tick..],
-                    &frame_projectile_visuals,
-                    impacts_before_tick,
-                    explosions_before_tick,
+                    &frame_shot_vfx[shot_vfx_before_tick..non_proj_shot_vfx_end],
+                    &frame_projectile_visuals.impacts[impacts_before_tick..non_proj_impacts_end],
+                    &frame_projectile_visuals.explosions[explosions_before_tick..non_proj_explosions_end],
                 );
             }
 
@@ -9723,6 +9773,7 @@ impl Simulation for PlayWorld {
                 &mut frame_arms_action,
                 &mut starter_pistol_granted_this_step,
             );
+            self.sync_early_campaign_targets_into_registry();
             early_campaign_dirty_after_step = false;
 
             // Step open-world `WorldEncounterDirector` enemies & incoming melee/projectile combat
@@ -10361,6 +10412,7 @@ impl Simulation for PlayWorld {
                     &mut frame_arms_action,
                     &mut starter_pistol_granted_this_step,
                 );
+                self.sync_early_campaign_targets_into_registry();
             }
             if self.early_campaign.is_some() {
                 // Animate Chapter 1's 3D pistol cabinet doors (`MedicalCabinetDoorL_03` /
@@ -13789,5 +13841,329 @@ mod ui_parity_a_enemy_gating_tests {
         assert!(sanc_sim.player_eridium() < eridium_before);
         assert!(sanc_sim.inventory.capacity() > cap_before);
         assert!(cues.contains(&WorldAudioCue::VendorBuy));
+    }
+
+    #[test]
+    fn w6_4_light_bullet_hits_and_kills_early_campaign_boss_at_800_uu() {
+        use crate::early_campaign::{
+            CookedChapter1Anchors, EarlyCampaignController, FLAG_EYE_RIP_COMPLETED,
+            FLAG_GLACIAL_GATE_UNLOCKED,
+        };
+        use crate::weapon_firing_data::WeaponFireKind;
+        use ow_save::campaign::{FLAG_FIRST_GUN_LOOTED, FLAG_HUD_BOOTED};
+
+        let mut ws = WeaponStats::new(700.0, 0.04, Some(1.0), Some(6000.0));
+        ws.clip_size = Some(12);
+        ws.initial_clip = Some(12);
+        ws.initial_total_ammo = Some(120);
+        ws.reload_time = Some(1.4);
+        ws.spread_degrees = 0.0;
+        ws.firing_profile.fire_kind = WeaponFireKind::LightBullet;
+        ws.firing_profile.speed_uu_s = 21_500.0;
+        let slot = LoadoutSlot::new(
+            "Test LightBullet Pistol",
+            "Dahl",
+            WeaponFamily::Pistol,
+            "Common",
+            1,
+            ws,
+            crate::loadout::GestaltParts::default(),
+        );
+
+        let mut save = CampaignSaveState::new_game_opening();
+        save.mark_story_flag(FLAG_HUD_BOOTED);
+        save.mark_story_flag(FLAG_EYE_RIP_COMPLETED);
+        save.mark_story_flag(FLAG_FIRST_GUN_LOOTED);
+        save.mark_story_flag(FLAG_GLACIAL_GATE_UNLOCKED);
+
+        let anchors = CookedChapter1Anchors {
+            knuckle_dragger: Some([800.0, 0.0, 0.0]),
+            ..CookedChapter1Anchors::default()
+        };
+        let ec = EarlyCampaignController::for_map(
+            "Glacial_P",
+            [0.0, 0.0, 0.0],
+            save,
+            LevelTravelPortalSet::default(),
+        )
+        .with_cooked_chapter1_anchors(anchors);
+
+        let stats = Rc::new(RefCell::new(PlayStats::default()));
+        let mut sim = PlayWorld::new(
+            open_floor_world(),
+            Mover::spawn(MovementParams::maya(), [0.0, 0.0, 44.0], Rotator::new(0, 0, 0)),
+            None,
+            Rc::clone(&stats),
+        )
+        .with_map_name("Glacial_P")
+        .with_loadout(PlayLoadout::new(vec![slot]));
+        sim.early_campaign = Some(ec);
+
+        let dt = Duration::from_secs_f64(f64::from(DEFAULT_STEP_SECONDS));
+        // Step past initial boss-intro freeze so Knuckle Dragger is live & combat-active.
+        for _ in 0..320 {
+            let _ = sim.step(&[HostCommand::Play(PlayInput::default())], dt).expect("warmup");
+            let kd_ready = sim
+                .last_early_campaign_actors
+                .iter()
+                .any(|a| a.id == "knuckle_dragger" && a.hostile && a.alive);
+            if kd_ready && !sim.is_boss_intro_freeze_active() {
+                break;
+            }
+        }
+        assert!(
+            !sim.is_boss_intro_freeze_active(),
+            "boss intro freeze must finish before firing"
+        );
+        // Position player exactly 800 uu in front of Knuckle Dragger aiming straight at his torso.
+        let kd_pose = sim
+            .last_early_campaign_actors
+            .iter()
+            .find(|a| a.id == "knuckle_dragger" && a.hostile && a.alive)
+            .expect("live hostile Knuckle Dragger")
+            .clone();
+        let hp_before = kd_pose.health;
+        assert!(hp_before > 0.0, "Knuckle Dragger must start with positive HP");
+        sim.mover.location = [
+            f64::from(kd_pose.feet_pos_uu[0]) - 800.0,
+            f64::from(kd_pose.feet_pos_uu[1]),
+            f64::from(kd_pose.feet_pos_uu[2]) + 44.0,
+        ];
+        sim.mover.view = Rotator::new(0, 0, 0);
+        sim.sync_early_campaign_targets_into_registry();
+
+        let kd_target_name = combat::early_campaign_actor_target_name("knuckle_dragger");
+        let kd_obj = sim
+            .target_registry
+            .find_by_name(&kd_target_name)
+            .expect("Knuckle Dragger must be registered in target_registry");
+        assert!(
+            sim.target_registry
+                .collect_pawn_targets()
+                .iter()
+                .any(|pt| pt.pawn == kd_obj),
+            "Knuckle Dragger must be present in pawn_targets for LightBullet sweeps"
+        );
+
+        // Fire first LightBullet shot: must NOT emit a fake 75 uu ShotVfxEvent stub!
+        let fire_snap = sim
+            .step(
+                &[HostCommand::Play(PlayInput {
+                    fire: true,
+                    ..PlayInput::default()
+                })],
+                dt,
+            )
+            .expect("fire shot 1");
+        assert!(
+            fire_snap.shot_vfx.is_empty(),
+            "LightBullet must not emit a fake 75 uu ShotVfxEvent tracer stub"
+        );
+
+        // Step for ~0.067 s (4 ticks at 60 Hz; 21,500 uu/s travels ~1,433 uu > 800 uu) and confirm hit.
+        let mut saw_floating_dmg = !fire_snap.floating_damage.is_empty();
+        for _ in 0..4 {
+            let s = sim
+                .step(&[HostCommand::Play(PlayInput::default())], dt)
+                .expect("bullet flight");
+            if !s.floating_damage.is_empty() {
+                saw_floating_dmg = true;
+            }
+        }
+        let hp_after_shot_1 = sim
+            .last_early_campaign_actors
+            .iter()
+            .find(|a| a.id == "knuckle_dragger")
+            .map_or(0.0, |a| a.health);
+        assert!(
+            hp_after_shot_1 < hp_before,
+            "LightBullet at 800 uu must hit and reduce Knuckle Dragger HP (before={hp_before:?}, after={hp_after_shot_1:?})"
+        );
+        assert!(
+            saw_floating_dmg,
+            "LightBullet hit on Knuckle Dragger must emit floating damage numbers"
+        );
+        assert!(
+            sim.projectile_damage_log
+                .iter()
+                .any(|ev| ev.target_name == kd_target_name && ev.damage > 0.0),
+            "projectile_damage_log must record direct hit on Knuckle Dragger"
+        );
+
+        // Keep firing within 0.15 s total (9 ticks at 60 Hz) until Knuckle Dragger dies.
+        for _ in 0..9 {
+            let _ = sim
+                .step(
+                    &[HostCommand::Play(PlayInput {
+                        fire: true,
+                        ..PlayInput::default()
+                    })],
+                    dt,
+                )
+                .expect("follow-up fire");
+            let alive = sim
+                .last_early_campaign_actors
+                .iter()
+                .find(|a| a.id == "knuckle_dragger")
+                .is_some_and(|a| a.alive);
+            if !alive {
+                break;
+            }
+        }
+        let kd_after = sim
+            .last_early_campaign_actors
+            .iter()
+            .find(|a| a.id == "knuckle_dragger");
+        assert!(
+            kd_after.is_none_or(|a| !a.alive && a.health <= 0.0),
+            "LightBullet shots must kill Knuckle Dragger within 0.15 s (state={kd_after:?})"
+        );
+        assert!(
+            stats.borrow().combat_kills >= 1,
+            "killing Knuckle Dragger with LightBullets must increment combat_kills"
+        );
+        assert!(
+            !sim.target_registry
+                .collect_pawn_targets()
+                .iter()
+                .any(|pt| pt.pawn == kd_obj),
+            "defeated Knuckle Dragger must be removed from live pawn_targets"
+        );
+    }
+
+    #[test]
+    fn w6_4_eye_rip_cutscene_hides_knuckle_dragger_boss_bar_and_target_hitbox() {
+        use crate::doors::{Door, DoorLockState, DoorMotion, DoorPhase, DoorsState};
+        use crate::early_campaign::{CookedChapter1Anchors, EarlyCampaignController};
+        use ow_assets::scene::ExportKey;
+
+        let origin = [0.0_f32, 0.0, 0.0];
+        let front_door_pos = [320.0_f32, 0.0, 0.0];
+        let shelter_pos = [560.0_f32, 0.0, 0.0];
+        let cab_pos = [640.0_f32, 40.0, 0.0];
+        let kd_den = [2400.0_f32, 0.0, 0.0];
+        let anchors = CookedChapter1Anchors {
+            claptrap_hub: Some(shelter_pos),
+            pistol_cabinet: Some(cab_pos),
+            knuckle_dragger: Some(kd_den),
+            ..CookedChapter1Anchors::default()
+        };
+        let min_b = [front_door_pos[0] - 20.0, -60.0, 0.0];
+        let max_b = [front_door_pos[0] + 20.0, 60.0, 180.0];
+        let front_door = Door {
+            key: ExportKey { level: 0, export: 15 },
+            path: "Glacial_P.InterpActor_15".to_string(),
+            mesh: "BanditDoorVar2Door".to_string(),
+            display_name: "BanditDoorVar2Door".to_string(),
+            rest_affine: Affine::IDENTITY,
+            local_min: min_b,
+            local_max: max_b,
+            motion: DoorMotion::Slide {
+                delta_local: [0.0, 0.0, 180.0],
+            },
+            travel_seconds: 0.4,
+            phase: DoorPhase::Closed,
+            progress: 0.0,
+            collision_source: Some(15),
+            collision_enabled: true,
+            world_min: min_b,
+            world_max: max_b,
+            rest_world_min: min_b,
+            rest_world_max: max_b,
+            lock_state: DoorLockState::Unlocked,
+            story_tag: None,
+            attachments: Vec::new(),
+        };
+        let doors = DoorsState::from_doors(vec![front_door]);
+
+        let mut ec = EarlyCampaignController::for_map(
+            "Glacial_P",
+            origin,
+            CampaignSaveState::new_game_opening(),
+            LevelTravelPortalSet::default(),
+        )
+        .with_cooked_chapter1_anchors(anchors);
+        ec.skip_opening_cinematic();
+
+        let stats = Rc::new(RefCell::new(PlayStats::default()));
+        let mut sim = PlayWorld::new(
+            open_floor_world(),
+            Mover::spawn(MovementParams::maya(), [0.0, 0.0, 44.0], Rotator::new(0, 0, 0)),
+            None,
+            stats,
+        )
+        .with_map_name("Glacial_P");
+        sim.doors = doors;
+        sim.early_campaign = Some(ec);
+
+        let dt = Duration::from_secs_f64(f64::from(DEFAULT_STEP_SECONDS));
+        // Escort Claptrap into the shelter until EyeRipAmbush cutscene becomes active.
+        let mut cutscene_snap = None;
+        for _ in 0..800 {
+            if let Some(ct_pos) = sim
+                .early_campaign
+                .as_ref()
+                .and_then(|c| c.actor_position("claptrap"))
+            {
+                sim.mover.location = [
+                    f64::from(ct_pos[0]) - 120.0,
+                    f64::from(ct_pos[1]),
+                    f64::from(ct_pos[2]) + 44.0,
+                ];
+                sim.mover.view = Rotator::new(0, 0, 0);
+            }
+            let snap = sim
+                .step(&[HostCommand::Play(PlayInput::default())], dt)
+                .expect("escort step");
+            if sim
+                .early_campaign
+                .as_ref()
+                .is_some_and(|c| c.active_eye_rip_cutscene().is_some())
+            {
+                cutscene_snap = Some(snap);
+                break;
+            }
+        }
+        let snap = cutscene_snap.expect("EyeRipAmbush must trigger when Claptrap & player enter shelter");
+        assert!(
+            sim.early_campaign
+                .as_ref()
+                .is_some_and(|c| c.active_eye_rip_cutscene().is_some()),
+            "EyeRipAmbush must remain active on inspection frame"
+        );
+        assert!(
+            sim.last_early_campaign_actors.iter().any(|a| {
+                a.id == "knuckle_dragger"
+                    && a.anim_role == ow_assets::story_cast::StoryAnimRole::EyeRip
+            }),
+            "Knuckle Dragger must be staged as EyeRip cutscene actor"
+        );
+        assert!(
+            snap.hud
+                .as_ref()
+                .and_then(|h| h.boss_enemy_hud.as_ref())
+                .is_none(),
+            "boss_enemy_hud (`02 Knuckle Dragger`) must be None during EyeRipAmbush cutscene"
+        );
+        assert!(
+            snap.hud
+                .as_ref()
+                .and_then(|h| h.target_enemy_hud.as_ref())
+                .is_none(),
+            "target_enemy_hud must be None during EyeRipAmbush cutscene"
+        );
+
+        let kd_target_name = combat::early_campaign_actor_target_name("knuckle_dragger");
+        let pawn_targets = sim.target_registry.collect_pawn_targets();
+        let kd_in_pawn_targets = sim
+            .target_registry
+            .targets
+            .iter()
+            .filter(|t| t.name == kd_target_name)
+            .any(|t| pawn_targets.iter().any(|pt| pt.pawn == t.obj));
+        assert!(
+            !kd_in_pawn_targets,
+            "Knuckle Dragger must be excluded from pawn_targets during EyeRipAmbush cutscene"
+        );
     }
 }
