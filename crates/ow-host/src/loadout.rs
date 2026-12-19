@@ -87,7 +87,7 @@ use ow_package::props::{self, PropValue};
 use ow_package::schema::SchemaTyper;
 use ow_skills::phaselock::{self, AutoAim, Candidate as PhaselockAimCandidate};
 
-use crate::inventory::{GearItem, GearSlotKind, InventoryItemCardView};
+use crate::inventory::{GearItem, GearSlotKind, GearStatRow, InventoryItemCardView};
 use crate::sim::PhaselockHudState;
 use crate::viewmodel::FiringGlowImpulse;
 use crate::weapon::{
@@ -2089,6 +2089,15 @@ impl PlayLoadout {
     /// `"[1] Vladof Anarchist (Rare) | 28/32 | Phaselock READY"`.
     pub fn hud_summary_with_phaselock(&self, phaselock: &PhaselockPlayState) -> String {
         format!("{} | {}", self.hud_summary(), phaselock.hud_label())
+    }
+
+    /// Returns the SDU-modified maximum reserve ammo cap for each equipped weapon slot in order
+    /// (**UNVERIFIED** host stand-in).
+    pub fn slot_ammo_caps_with_sdu(&self, sdu: &EridiumSduState) -> Vec<i32> {
+        self.slots
+            .iter()
+            .map(|slot| sdu.max_ammo_reserve(slot.weapon_type))
+            .collect()
     }
 }
 
@@ -6123,7 +6132,725 @@ pub fn eval_roid_melee_bonus(current_shield: f32, shield: &EquippedShieldStats) 
     }
 }
 
-// Compile-time Send guarantees so Wave 2 (G4) can carry loadout/feel/Phaselock/gear/BAR state across Snapshot/thread boundaries.
+// ---------------------------------------------------------------------------------------------------------------
+// Eridium Wallet, Black-Market SDU Capacity Modifiers, Level-Scaled Maya Loadouts & Firing-Range Elemental Weapons
+// (UNVERIFIED host stand-in; zero verbatim game item names or payloads)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Maximum Eridium balance held in the player's wallet (**UNVERIFIED** host stand-in).
+pub const MAX_ERIDIUM_WALLET: u32 = 500;
+
+/// Maximum Black Market SDU upgrade rank per category (**UNVERIFIED** host stand-in).
+pub const MAX_SDU_RANK: u8 = 7;
+
+/// Base backpack inventory slot capacity before SDU upgrades (**UNVERIFIED** host stand-in).
+pub const BASE_BACKPACK_SLOTS: usize = 12;
+
+/// Additional backpack slots granted per Backpack SDU rank (**UNVERIFIED** host stand-in).
+pub const BACKPACK_SLOTS_PER_SDU: usize = 3;
+
+/// Base Sanctuary bank slot capacity before SDU upgrades (**UNVERIFIED** host stand-in).
+pub const BASE_BANK_SLOTS: usize = 6;
+
+/// Additional bank slots granted per Bank SDU rank (**UNVERIFIED** host stand-in).
+pub const BANK_SLOTS_PER_SDU: usize = 2;
+
+/// Base grenade carry cap before Grenade SDU upgrades (**UNVERIFIED** host stand-in).
+pub const BASE_GRENADE_CAPACITY: u32 = 3;
+
+/// Additional grenades granted per Grenade SDU rank (**UNVERIFIED** host stand-in).
+pub const GRENADES_PER_SDU: u32 = 1;
+
+/// Base per-ammo-family reserve caps in [`WeaponFamily::ALL`] order (`Pistol`, `SMG`, `AssaultRifle`,
+/// `Shotgun`, `SniperRifle`, `Launcher`; **UNVERIFIED** host stand-in).
+pub const BASE_AMMO_CAPS: [i32; 6] = [200, 360, 280, 80, 48, 12];
+
+/// Per-rank ammo reserve cap increase in [`WeaponFamily::ALL`] order (**UNVERIFIED** host stand-in).
+pub const AMMO_CAP_STEP_PER_SDU: [i32; 6] = [100, 180, 140, 20, 12, 3];
+
+/// Eridium cost for each successive SDU rank `1..=MAX_SDU_RANK` (**UNVERIFIED** host stand-in).
+pub const SDU_UPGRADE_COSTS: [u32; 7] = [4, 8, 12, 16, 20, 50, 100];
+
+const fn weapon_family_sdu_index(family: WeaponFamily) -> usize {
+    match family {
+        WeaponFamily::Pistol => 0,
+        WeaponFamily::Smg => 1,
+        WeaponFamily::AssaultRifle => 2,
+        WeaponFamily::Shotgun => 3,
+        WeaponFamily::SniperRifle => 4,
+        WeaponFamily::Launcher => 5,
+    }
+}
+
+/// Crazy Earl Black Market SDU upgrade category (**UNVERIFIED** host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SduUpgradeKind {
+    Backpack,
+    Bank,
+    Ammo(WeaponFamily),
+    Grenade,
+}
+
+/// Failure reason returned by [`EridiumSduState::purchase_sdu`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SduPurchaseError {
+    MaxRankReached,
+    InsufficientEridium { required: u32, available: u32 },
+}
+
+/// Player Eridium wallet & Black Market SDU capacity state with strict clamping and overflow guards
+/// (**UNVERIFIED** host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EridiumSduState {
+    eridium: u32,
+    backpack_sdu_rank: u8,
+    bank_sdu_rank: u8,
+    grenade_sdu_rank: u8,
+    ammo_sdu_ranks: [u8; 6],
+}
+
+impl EridiumSduState {
+    /// Creates an Eridium wallet & SDU state initialized with `starting_eridium` (clamped to
+    /// [`MAX_ERIDIUM_WALLET`]) and all SDU ranks at `0`.
+    pub fn new(starting_eridium: u32) -> Self {
+        Self {
+            eridium: starting_eridium.min(MAX_ERIDIUM_WALLET),
+            backpack_sdu_rank: 0,
+            bank_sdu_rank: 0,
+            grenade_sdu_rank: 0,
+            ammo_sdu_ranks: [0; 6],
+        }
+    }
+
+    /// Initializes the Eridium wallet from a [`CampaignStartProfile`].
+    pub fn from_campaign_profile(profile: &CampaignStartProfile) -> Self {
+        Self::new(profile.starting_eridium)
+    }
+
+    /// Current Eridium balance (`0..=`[`MAX_ERIDIUM_WALLET`]).
+    pub const fn eridium(&self) -> u32 {
+        self.eridium
+    }
+
+    /// Adds `amount` Eridium with saturating clamping to [`MAX_ERIDIUM_WALLET`], returning the
+    /// exact Eridium delta credited.
+    pub fn add_eridium(&mut self, amount: u32) -> u32 {
+        let before = self.eridium.min(MAX_ERIDIUM_WALLET);
+        let after = before.saturating_add(amount).min(MAX_ERIDIUM_WALLET);
+        self.eridium = after;
+        after.saturating_sub(before)
+    }
+
+    /// Attempts to spend `cost` Eridium, returning `true` if the wallet covered `cost` (never underflows).
+    pub fn spend_eridium(&mut self, cost: u32) -> bool {
+        if self.eridium < cost {
+            return false;
+        }
+        self.eridium -= cost;
+        true
+    }
+
+    /// Current SDU upgrade rank (`0..=`[`MAX_SDU_RANK`]) for `kind`.
+    pub const fn sdu_rank(&self, kind: SduUpgradeKind) -> u8 {
+        match kind {
+            SduUpgradeKind::Backpack => self.backpack_sdu_rank,
+            SduUpgradeKind::Bank => self.bank_sdu_rank,
+            SduUpgradeKind::Grenade => self.grenade_sdu_rank,
+            SduUpgradeKind::Ammo(fam) => self.ammo_sdu_ranks[weapon_family_sdu_index(fam)],
+        }
+    }
+
+    /// Directly sets the SDU upgrade rank for `kind`, clamped to `0..=`[`MAX_SDU_RANK`].
+    pub fn set_sdu_rank(&mut self, kind: SduUpgradeKind, rank: u8) {
+        let clamped = rank.min(MAX_SDU_RANK);
+        match kind {
+            SduUpgradeKind::Backpack => self.backpack_sdu_rank = clamped,
+            SduUpgradeKind::Bank => self.bank_sdu_rank = clamped,
+            SduUpgradeKind::Grenade => self.grenade_sdu_rank = clamped,
+            SduUpgradeKind::Ammo(fam) => self.ammo_sdu_ranks[weapon_family_sdu_index(fam)] = clamped,
+        }
+    }
+
+    /// Eridium cost of the next SDU upgrade for `kind`, or `None` when already at [`MAX_SDU_RANK`].
+    pub const fn next_upgrade_cost(&self, kind: SduUpgradeKind) -> Option<u32> {
+        let rank = self.sdu_rank(kind) as usize;
+        if rank >= SDU_UPGRADE_COSTS.len() {
+            None
+        } else {
+            Some(SDU_UPGRADE_COSTS[rank])
+        }
+    }
+
+    /// Atomically purchases the next SDU rank for `kind`, deducting Eridium and returning the new rank.
+    pub fn purchase_sdu(&mut self, kind: SduUpgradeKind) -> Result<u8, SduPurchaseError> {
+        let Some(cost) = self.next_upgrade_cost(kind) else {
+            return Err(SduPurchaseError::MaxRankReached);
+        };
+        if self.eridium < cost {
+            return Err(SduPurchaseError::InsufficientEridium {
+                required: cost,
+                available: self.eridium,
+            });
+        }
+        self.eridium -= cost;
+        let next_rank = self.sdu_rank(kind).saturating_add(1).min(MAX_SDU_RANK);
+        self.set_sdu_rank(kind, next_rank);
+        Ok(next_rank)
+    }
+
+    /// Effective backpack capacity (`BASE_BACKPACK_SLOTS + rank * BACKPACK_SLOTS_PER_SDU`, overflow-safe).
+    pub const fn backpack_capacity(&self) -> usize {
+        let rank = if self.backpack_sdu_rank > MAX_SDU_RANK {
+            MAX_SDU_RANK
+        } else {
+            self.backpack_sdu_rank
+        };
+        BASE_BACKPACK_SLOTS.saturating_add((rank as usize).saturating_mul(BACKPACK_SLOTS_PER_SDU))
+    }
+
+    /// Effective Sanctuary bank capacity (`BASE_BANK_SLOTS + rank * BANK_SLOTS_PER_SDU`, overflow-safe).
+    pub const fn bank_capacity(&self) -> usize {
+        let rank = if self.bank_sdu_rank > MAX_SDU_RANK {
+            MAX_SDU_RANK
+        } else {
+            self.bank_sdu_rank
+        };
+        BASE_BANK_SLOTS.saturating_add((rank as usize).saturating_mul(BANK_SLOTS_PER_SDU))
+    }
+
+    /// Effective grenade carry capacity (`BASE_GRENADE_CAPACITY + rank * GRENADES_PER_SDU`, overflow-safe).
+    pub const fn max_grenades(&self) -> u32 {
+        let rank = if self.grenade_sdu_rank > MAX_SDU_RANK {
+            MAX_SDU_RANK
+        } else {
+            self.grenade_sdu_rank
+        };
+        BASE_GRENADE_CAPACITY.saturating_add((rank as u32).saturating_mul(GRENADES_PER_SDU))
+    }
+
+    /// Effective reserve ammo cap for weapon family `family` (overflow-safe).
+    pub const fn max_ammo_reserve(&self, family: WeaponFamily) -> i32 {
+        let idx = weapon_family_sdu_index(family);
+        let rank = if self.ammo_sdu_ranks[idx] > MAX_SDU_RANK {
+            MAX_SDU_RANK
+        } else {
+            self.ammo_sdu_ranks[idx]
+        };
+        BASE_AMMO_CAPS[idx].saturating_add((rank as i32).saturating_mul(AMMO_CAP_STEP_PER_SDU[idx]))
+    }
+
+    /// Effective reserve ammo caps for all 6 weapon families in [`WeaponFamily::ALL`] order.
+    pub const fn all_ammo_caps(&self) -> [i32; 6] {
+        [
+            self.max_ammo_reserve(WeaponFamily::Pistol),
+            self.max_ammo_reserve(WeaponFamily::Smg),
+            self.max_ammo_reserve(WeaponFamily::AssaultRifle),
+            self.max_ammo_reserve(WeaponFamily::Shotgun),
+            self.max_ammo_reserve(WeaponFamily::SniperRifle),
+            self.max_ammo_reserve(WeaponFamily::Launcher),
+        ]
+    }
+
+    /// Clamps a reserve ammo count cleanly into `0..=`[`Self::max_ammo_reserve`].
+    pub fn clamp_ammo_reserve(&self, family: WeaponFamily, current: i32) -> i32 {
+        current.clamp(0, self.max_ammo_reserve(family))
+    }
+}
+
+/// Campaign progression tier for clean-room level-scaled Maya loadout builders (**UNVERIFIED**).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MayaCampaignTier {
+    /// Level 1 Windshear Waste starter tier (`Glacial_P` / `GlacialIntro_P`).
+    WindshearWaste,
+    /// Level 2–3 Liar's Berg early Southern Shelf tier (`SouthernShelf_P`).
+    LiarsBerg,
+    /// Level 7–9 Sanctuary arrival tier (`Sanctuary_P`).
+    Sanctuary,
+}
+
+impl MayaCampaignTier {
+    /// Default level for this campaign tier (`1`, `3`, or `8`; **UNVERIFIED**).
+    pub const fn default_level(self) -> u32 {
+        match self {
+            MayaCampaignTier::WindshearWaste => 1,
+            MayaCampaignTier::LiarsBerg => 3,
+            MayaCampaignTier::Sanctuary => DEFAULT_LOADOUT_LEVEL,
+        }
+    }
+
+    /// Clamps `level` into the campaign tier's intended band (`1`, `2..=3`, or `7..=9`).
+    pub const fn clamp_level(self, level: u32) -> u32 {
+        match self {
+            MayaCampaignTier::WindshearWaste => 1,
+            MayaCampaignTier::LiarsBerg => {
+                if level < 2 {
+                    2
+                } else if level > 3 {
+                    3
+                } else {
+                    level
+                }
+            }
+            MayaCampaignTier::Sanctuary => {
+                if level < 7 {
+                    7
+                } else if level > 9 {
+                    9
+                } else {
+                    level
+                }
+            }
+        }
+    }
+}
+
+/// Complete level-scaled Maya campaign loadout bundle (weapons, equipped gear, aggregated gear combat
+/// stats, health cap, unlocked slot count, and Eridium/SDU state; **UNVERIFIED** host stand-in).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct MayaCampaignLoadoutBundle {
+    pub tier: MayaCampaignTier,
+    pub level: u32,
+    pub max_health: f32,
+    pub unlocked_weapon_slots: usize,
+    pub loadout: PlayLoadout,
+    /// Equipped non-weapon gear in [`GearSlotKind::ALL`] order (`[Shield, GrenadeMod, ClassMod, Relic]`).
+    pub equipped_gear: [Option<GearItem>; 4],
+    pub gear_combat_stats: EquippedGearCombatStats,
+    pub eridium_sdu: EridiumSduState,
+}
+
+/// The four elemental damage trials featured in the Sanctuary Firing Range (**UNVERIFIED**).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FiringRangeElement {
+    Fire,
+    Shock,
+    Corrosive,
+    Slag,
+}
+
+impl FiringRangeElement {
+    /// All four Firing Range elemental trials in canonical sequence.
+    pub const ALL: [FiringRangeElement; 4] = [
+        FiringRangeElement::Fire,
+        FiringRangeElement::Shock,
+        FiringRangeElement::Corrosive,
+        FiringRangeElement::Slag,
+    ];
+
+    /// Normalized BL2 Scaleform SWF element tag matching [`normalize_card_element`].
+    pub const fn card_element_tag(self) -> &'static str {
+        match self {
+            FiringRangeElement::Fire => "fire",
+            FiringRangeElement::Shock => "shock",
+            FiringRangeElement::Corrosive => "corrosive",
+            FiringRangeElement::Slag => "slag",
+        }
+    }
+
+    /// Human-readable elemental label.
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            FiringRangeElement::Fire => "Incendiary",
+            FiringRangeElement::Shock => "Shock",
+            FiringRangeElement::Corrosive => "Corrosive",
+            FiringRangeElement::Slag => "Slag",
+        }
+    }
+
+    /// Zero-based trial order index (`0..=3`).
+    pub const fn trial_index(self) -> usize {
+        match self {
+            FiringRangeElement::Fire => 0,
+            FiringRangeElement::Shock => 1,
+            FiringRangeElement::Corrosive => 2,
+            FiringRangeElement::Slag => 3,
+        }
+    }
+
+    /// Linear RGBA emissive tint stand-in for `p_EmissiveColor` (**UNVERIFIED**).
+    pub const fn emissive_rgba(self) -> [f32; 4] {
+        match self {
+            FiringRangeElement::Fire => [1.0, 0.32, 0.06, 1.0],
+            FiringRangeElement::Shock => [0.18, 0.56, 1.0, 1.0],
+            FiringRangeElement::Corrosive => [0.22, 0.94, 0.18, 1.0],
+            FiringRangeElement::Slag => [0.68, 0.16, 0.96, 1.0],
+        }
+    }
+}
+
+fn standin_level_scale(level: u32) -> f64 {
+    pow_f64(1.13, f64::from(level.clamp(1, 80) - 1))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_scaled_maya_weapon(
+    display_name: &str,
+    manufacturer: &str,
+    family: WeaponFamily,
+    rarity_name: &str,
+    level: u32,
+    base_damage: f64,
+    fire_interval: f64,
+    pellets: f64,
+    clip_size: i32,
+    reload_time: f64,
+    element: Option<&str>,
+) -> LoadoutSlot {
+    let lvl = level.clamp(1, 80);
+    let scale = standin_level_scale(lvl);
+    let mut stats = WeaponStats::new(
+        (base_damage * scale).max(1.0).round(),
+        fire_interval.clamp(0.05, 3.0),
+        Some(pellets.max(1.0)),
+        Some(4800.0),
+    );
+    stats.clip_size = Some(clip_size.max(1));
+    stats.reload_time = Some(reload_time.clamp(0.6, 5.0));
+    let mut slot = LoadoutSlot::new(
+        display_name,
+        manufacturer,
+        family,
+        rarity_name,
+        lvl,
+        stats,
+        GestaltParts::default(),
+    );
+    if let Some(elem) = element {
+        slot.card_element = Some(elem.to_string());
+        if matches!(elem, "fire" | "shock" | "corrosive") {
+            slot.card_status_dps = Some(((base_damage * 0.48 * scale) as f32).max(1.0).round());
+            slot.card_status_chance = Some(20.0);
+        } else if elem == "slag" {
+            slot.card_status_dps = Some(0.0);
+            slot.card_status_chance = Some(32.0);
+        }
+    }
+    slot
+}
+
+fn build_scaled_maya_shield(id: u64, title: &str, rarity: &str, level: u32, base_cap: f64) -> GearItem {
+    let lvl = level.clamp(1, 80);
+    let scale = standin_level_scale(lvl);
+    let cap = ((base_cap * scale).max(20.0).round()) as f32;
+    let rate = ((base_cap * 0.24 * scale).max(5.0).round()) as f32;
+    let delay = 2.6_f32;
+    let value = ((35.0 * scale).round() as i32).max(10);
+    GearItem::new(
+        id,
+        GearSlotKind::Shield,
+        title,
+        "Anshin",
+        rarity,
+        lvl,
+        value,
+        vec![
+            GearStatRow::new("capacity", "Capacity", cap, format!("{}", cap as i32), 0, Some(true)),
+            GearStatRow::new("rechargerate", "Recharge Rate", rate, format!("{}", rate as i32), 0, Some(true)),
+            GearStatRow::new("rechargedelay", "Recharge Delay", delay, fmt_f(f64::from(delay), 1), 1, Some(false)),
+        ],
+        None,
+    )
+}
+
+fn build_scaled_maya_grenade(id: u64, title: &str, rarity: &str, level: u32) -> GearItem {
+    let lvl = level.clamp(1, 80);
+    let scale = standin_level_scale(lvl);
+    let dmg = ((82.0 * scale).max(25.0).round()) as f32;
+    let value = ((32.0 * scale).round() as i32).max(10);
+    GearItem::new(
+        id,
+        GearSlotKind::GrenadeMod,
+        title,
+        "Maliwan",
+        rarity,
+        lvl,
+        value,
+        vec![
+            GearStatRow::new("damage", "Grenade Damage", dmg, format!("{}", dmg as i32), 0, Some(true)),
+            GearStatRow::new("blastradius", "Blast Radius", 450.0, "450", 0, Some(true)),
+            GearStatRow::new("fusetime", "Fuse Time", 1.6, "1.6", 1, Some(false)),
+        ],
+        None,
+    )
+    .with_element(Some("shock".to_string()))
+}
+
+fn build_scaled_maya_class_mod(id: u64, title: &str, rarity: &str, level: u32) -> GearItem {
+    let lvl = level.clamp(1, 80);
+    let scale = standin_level_scale(lvl);
+    let cd_pct = (10.0 + f32::from((lvl.min(50) / 4) as u8) * 1.5).min(35.0);
+    let elem_pct = (8.0 + f32::from((lvl.min(50) / 5) as u8) * 1.5).min(30.0);
+    let value = ((45.0 * scale).round() as i32).max(15);
+    GearItem::new(
+        id,
+        GearSlotKind::ClassMod,
+        title,
+        "Maliwan",
+        rarity,
+        lvl,
+        value,
+        vec![
+            GearStatRow::new(
+                "cooldownrate",
+                "Action Skill Cooldown Rate",
+                cd_pct,
+                format!("+{}%", fmt_f(f64::from(cd_pct), 0)),
+                0,
+                Some(true),
+            ),
+            GearStatRow::new(
+                "elementaldamage",
+                "Elemental Damage",
+                elem_pct,
+                format!("+{}%", fmt_f(f64::from(elem_pct), 0)),
+                0,
+                Some(true),
+            ),
+        ],
+        None,
+    )
+}
+
+fn build_scaled_maya_relic(id: u64, title: &str, rarity: &str, level: u32) -> GearItem {
+    let lvl = level.clamp(1, 80);
+    let scale = standin_level_scale(lvl);
+    let cd_pct = (9.0 + f32::from((lvl.min(50) / 5) as u8) * 1.2).min(28.0);
+    let value = ((42.0 * scale).round() as i32).max(15);
+    GearItem::new(
+        id,
+        GearSlotKind::Relic,
+        title,
+        "Eridian",
+        rarity,
+        lvl,
+        value,
+        vec![GearStatRow::new(
+            "cooldownrate",
+            "Action Skill Cooldown",
+            cd_pct,
+            format!("+{}%", fmt_f(f64::from(cd_pct), 1)),
+            1,
+            Some(true),
+        )],
+        None,
+    )
+}
+
+/// Builds a clean-room level-scaled Maya campaign loadout bundle for `tier` (`WindshearWaste` Lv1,
+/// `LiarsBerg` Lv2–3, or `Sanctuary` Lv7–9; **UNVERIFIED** host stand-in, zero verbatim game names).
+pub fn build_maya_campaign_loadout(
+    tier: MayaCampaignTier,
+    level_override: Option<u32>,
+) -> MayaCampaignLoadoutBundle {
+    let level = level_override
+        .map(|l| tier.clamp_level(l))
+        .unwrap_or_else(|| tier.default_level());
+    let max_health = bl2_player_max_health_for_level(level);
+
+    match tier {
+        MayaCampaignTier::WindshearWaste => {
+            let pistol = build_scaled_maya_weapon(
+                "Windshear Starter Repeater",
+                "Dahl",
+                WeaponFamily::Pistol,
+                "Common",
+                level,
+                16.0,
+                0.22,
+                1.0,
+                12,
+                1.9,
+                None,
+            );
+            let equipped_gear: [Option<GearItem>; 4] = [None, None, None, None];
+            let gear_combat_stats = EquippedGearCombatStats::from_equipped_cards(&equipped_gear);
+            MayaCampaignLoadoutBundle {
+                tier,
+                level,
+                max_health,
+                unlocked_weapon_slots: 2,
+                loadout: PlayLoadout::new(vec![pistol]),
+                equipped_gear,
+                gear_combat_stats,
+                eridium_sdu: EridiumSduState::new(0),
+            }
+        }
+        MayaCampaignTier::LiarsBerg => {
+            let pistol = build_scaled_maya_weapon(
+                "Berg Starter Repeater",
+                "Dahl",
+                WeaponFamily::Pistol,
+                "Common",
+                level,
+                18.0,
+                0.20,
+                1.0,
+                14,
+                1.85,
+                None,
+            );
+            let smg = build_scaled_maya_weapon(
+                "Berg Patrol SMG",
+                "Maliwan",
+                WeaponFamily::Smg,
+                "Uncommon",
+                level,
+                15.0,
+                0.13,
+                1.0,
+                26,
+                2.0,
+                Some("fire"),
+            );
+            let shield = build_scaled_maya_shield(1001, "Berg Patrol Shield", "Common", level, 58.0);
+            let equipped_gear = [Some(shield), None, None, None];
+            let gear_combat_stats = EquippedGearCombatStats::from_equipped_cards(&equipped_gear);
+            MayaCampaignLoadoutBundle {
+                tier,
+                level,
+                max_health,
+                unlocked_weapon_slots: 2,
+                loadout: PlayLoadout::new(vec![pistol, smg]),
+                equipped_gear,
+                gear_combat_stats,
+                eridium_sdu: EridiumSduState::new(0),
+            }
+        }
+        MayaCampaignTier::Sanctuary => {
+            let pistol = build_scaled_maya_weapon(
+                "Sanctuary Service Pistol",
+                "Vladof",
+                WeaponFamily::Pistol,
+                "Uncommon",
+                level,
+                22.0,
+                0.17,
+                1.0,
+                16,
+                1.8,
+                None,
+            );
+            let smg = build_scaled_maya_weapon(
+                "Sanctuary Tactical SMG",
+                "Maliwan",
+                WeaponFamily::Smg,
+                "Rare",
+                level,
+                19.0,
+                0.12,
+                1.0,
+                30,
+                1.9,
+                Some("fire"),
+            );
+            let ar = build_scaled_maya_weapon(
+                "Sanctuary Service Carbine",
+                "Dahl",
+                WeaponFamily::AssaultRifle,
+                "Uncommon",
+                level,
+                24.0,
+                0.14,
+                1.0,
+                26,
+                2.1,
+                None,
+            );
+            let shotgun = build_scaled_maya_weapon(
+                "Sanctuary Trench Shotgun",
+                "Hyperion",
+                WeaponFamily::Shotgun,
+                "Uncommon",
+                level,
+                16.0,
+                0.62,
+                6.0,
+                7,
+                2.3,
+                None,
+            );
+            let shield = build_scaled_maya_shield(2001, "Sanctuary Ward Shield", "Uncommon", level, 72.0);
+            let grenade = build_scaled_maya_grenade(2002, "Sanctuary Shock Burst", "Uncommon", level);
+            let com = build_scaled_maya_class_mod(2003, "Sanctuary Siren Focus Mod", "Uncommon", level);
+            let relic = build_scaled_maya_relic(2004, "Sanctuary Proficiency Relic", "Uncommon", level);
+            let equipped_gear = [Some(shield), Some(grenade), Some(com), Some(relic)];
+            let gear_combat_stats = EquippedGearCombatStats::from_equipped_cards(&equipped_gear);
+            MayaCampaignLoadoutBundle {
+                tier,
+                level,
+                max_health,
+                unlocked_weapon_slots: MAX_LOADOUT_SLOTS,
+                loadout: PlayLoadout::new(vec![pistol, smg, ar, shotgun]),
+                equipped_gear,
+                gear_combat_stats,
+                eridium_sdu: EridiumSduState::new(8),
+            }
+        }
+    }
+}
+
+/// Convenience builder for Maya's Level 1 Windshear Waste starter loadout (**UNVERIFIED**).
+pub fn build_maya_windshear_loadout() -> MayaCampaignLoadoutBundle {
+    build_maya_campaign_loadout(MayaCampaignTier::WindshearWaste, Some(1))
+}
+
+/// Convenience builder for Maya's Level 2–3 Liar's Berg loadout (**UNVERIFIED**).
+pub fn build_maya_liars_berg_loadout(level: u32) -> MayaCampaignLoadoutBundle {
+    build_maya_campaign_loadout(MayaCampaignTier::LiarsBerg, Some(level))
+}
+
+/// Convenience builder for Maya's Level 7–9 Sanctuary loadout (**UNVERIFIED**).
+pub fn build_maya_sanctuary_loadout(level: u32) -> MayaCampaignLoadoutBundle {
+    build_maya_campaign_loadout(MayaCampaignTier::Sanctuary, Some(level))
+}
+
+/// Builds a clean-room elemental test weapon matching one of the four Sanctuary Firing Range
+/// elemental trials (`Fire`, `Shock`, `Corrosive`, `Slag`) scaled to `level` (`1..=80`;
+/// **UNVERIFIED** host stand-in, zero verbatim game payloads).
+pub fn build_firing_range_elemental_weapon(element: FiringRangeElement, level: u32) -> LoadoutSlot {
+    let lvl = level.clamp(1, 80);
+    let title = match element {
+        FiringRangeElement::Fire => "Range Trial Incendiary Pistol",
+        FiringRangeElement::Shock => "Range Trial Shock Pistol",
+        FiringRangeElement::Corrosive => "Range Trial Corrosive Pistol",
+        FiringRangeElement::Slag => "Range Trial Slag Pistol",
+    };
+    let mut slot = build_scaled_maya_weapon(
+        title,
+        "Maliwan",
+        WeaponFamily::Pistol,
+        "Rare",
+        lvl,
+        24.0,
+        0.22,
+        1.0,
+        14,
+        1.75,
+        Some(element.card_element_tag()),
+    );
+    slot.mission_weapon = true;
+    slot.part_vector_overrides
+        .push(("p_EmissiveColor".to_string(), element.emissive_rgba()));
+    slot
+}
+
+/// Builds a 4-slot [`PlayLoadout`] containing all four Sanctuary Firing Range elemental trial weapons
+/// in canonical order (`[Fire, Shock, Corrosive, Slag]`), scaled to `level` (**UNVERIFIED**).
+pub fn build_firing_range_elemental_loadout(level: u32) -> PlayLoadout {
+    let slots = FiringRangeElement::ALL
+        .into_iter()
+        .map(|elem| build_firing_range_elemental_weapon(elem, level))
+        .collect();
+    PlayLoadout::new(slots)
+}
+
+// Compile-time Send guarantees so Wave 2 (G4) can carry loadout/feel/Phaselock/gear/BAR/SDU state across Snapshot/thread boundaries.
 const _: fn() = || {
     fn is_send<T: Send>() {}
     is_send::<GestaltParts>();
@@ -6138,6 +6865,12 @@ const _: fn() = || {
     is_send::<BadassStat>();
     is_send::<BadassStatTokens>();
     is_send::<BadassRankProfile>();
+    is_send::<SduUpgradeKind>();
+    is_send::<SduPurchaseError>();
+    is_send::<EridiumSduState>();
+    is_send::<MayaCampaignTier>();
+    is_send::<MayaCampaignLoadoutBundle>();
+    is_send::<FiringRangeElement>();
 };
 
 #[cfg(test)]
@@ -6898,5 +7631,145 @@ mod equipped_gear_and_badass_rank_tests {
             hip.step(1.0 / 60.0, 0.0, true, false);
         }
         assert_eq!(hip.view_kick_rad(), (0.0, 0.0));
+    }
+}
+
+#[cfg(test)]
+mod w2_maya_campaign_elemental_and_sdu_tests {
+    use super::*;
+
+    #[test]
+    fn maya_campaign_loadout_builders_scale_across_windshear_liars_berg_and_sanctuary() {
+        let windshear = build_maya_windshear_loadout();
+        assert_eq!(windshear.tier, MayaCampaignTier::WindshearWaste);
+        assert_eq!(windshear.level, 1);
+        assert_eq!(windshear.max_health, bl2_player_max_health_for_level(1));
+        assert_eq!(windshear.unlocked_weapon_slots, 2);
+        assert_eq!(windshear.loadout.len(), 1);
+        assert!(windshear.equipped_gear.iter().all(Option::is_none));
+        assert_eq!(windshear.eridium_sdu.eridium(), 0);
+
+        let berg_lo = build_maya_liars_berg_loadout(1); // clamps up to 2
+        let berg_hi = build_maya_liars_berg_loadout(99); // clamps down to 3
+        assert_eq!(berg_lo.level, 2);
+        assert_eq!(berg_hi.level, 3);
+        assert_eq!(berg_hi.unlocked_weapon_slots, 2);
+        assert_eq!(berg_hi.loadout.len(), 2);
+        assert!(berg_hi.equipped_gear[GearSlotKind::Shield.index()].is_some());
+        assert!(berg_hi.equipped_gear[GearSlotKind::GrenadeMod.index()].is_none());
+        assert!(berg_hi.gear_combat_stats.shield.capacity > 0.0);
+        assert!(
+            berg_hi.loadout.slots[0].stats.damage > windshear.loadout.slots[0].stats.damage,
+            "Liar's Berg Lv3 pistol damage must exceed Windshear Lv1"
+        );
+
+        let sanc_7 = build_maya_sanctuary_loadout(2); // clamps up to 7
+        let sanc_9 = build_maya_sanctuary_loadout(50); // clamps down to 9
+        assert_eq!(sanc_7.level, 7);
+        assert_eq!(sanc_9.level, 9);
+        assert_eq!(sanc_9.unlocked_weapon_slots, MAX_LOADOUT_SLOTS);
+        assert_eq!(sanc_9.loadout.len(), 4);
+        assert!(sanc_9.equipped_gear.iter().all(Option::is_some));
+        assert!(sanc_9.gear_combat_stats.shield.capacity > berg_hi.gear_combat_stats.shield.capacity);
+        assert!(sanc_9.gear_combat_stats.grenade.damage > 0.0);
+        assert!(sanc_9.gear_combat_stats.cooldown_rate_bonus > 0.0);
+        assert!(sanc_9.loadout.slots[0].stats.damage > sanc_7.loadout.slots[0].stats.damage);
+        assert_eq!(sanc_9.eridium_sdu.eridium(), 8);
+    }
+
+    #[test]
+    fn firing_range_elemental_loadout_covers_all_four_trials_and_scales_cleanly() {
+        let low = build_firing_range_elemental_loadout(8);
+        let high = build_firing_range_elemental_loadout(20);
+        assert_eq!(low.len(), 4);
+        assert_eq!(high.len(), 4);
+
+        let expected_tags = ["fire", "shock", "corrosive", "slag"];
+        for (idx, &tag) in expected_tags.iter().enumerate() {
+            let s_lo = &low.slots[idx];
+            let s_hi = &high.slots[idx];
+            assert_eq!(s_lo.card_element.as_deref(), Some(tag));
+            assert_eq!(normalize_card_element(tag).as_deref(), Some(tag));
+            assert!(s_lo.mission_weapon);
+            assert_eq!(s_lo.level, 8);
+            assert_eq!(s_hi.level, 20);
+            assert!(s_hi.stats.damage > s_lo.stats.damage * 2.0);
+            assert!(s_lo.card_status_chance.is_some_and(|c| c > 0.0 && c.is_finite()));
+            if tag == "slag" {
+                assert_eq!(s_lo.card_status_dps, Some(0.0));
+            } else {
+                assert!(s_lo.card_status_dps.is_some_and(|d| d > 0.0 && d.is_finite()));
+            }
+            assert!(s_lo.part_vector_overrides.iter().any(|(k, _)| k == "p_EmissiveColor"));
+        }
+    }
+
+    #[test]
+    fn eridium_wallet_and_sdu_capacity_modifiers_clamp_and_guard_overflow() {
+        let mut sdu = EridiumSduState::new(u32::MAX);
+        assert_eq!(sdu.eridium(), MAX_ERIDIUM_WALLET);
+        assert_eq!(sdu.add_eridium(100), 0);
+        assert_eq!(sdu.backpack_capacity(), BASE_BACKPACK_SLOTS);
+        assert_eq!(sdu.bank_capacity(), BASE_BANK_SLOTS);
+        assert_eq!(sdu.max_grenades(), BASE_GRENADE_CAPACITY);
+        assert_eq!(sdu.all_ammo_caps(), BASE_AMMO_CAPS);
+
+        // Purchase Backpack & Bank & Pistol & Grenade SDUs with Eridium deductions.
+        assert_eq!(sdu.purchase_sdu(SduUpgradeKind::Backpack), Ok(1));
+        assert_eq!(sdu.eridium(), MAX_ERIDIUM_WALLET - SDU_UPGRADE_COSTS[0]);
+        assert_eq!(sdu.backpack_capacity(), BASE_BACKPACK_SLOTS + BACKPACK_SLOTS_PER_SDU);
+
+        assert_eq!(sdu.purchase_sdu(SduUpgradeKind::Bank), Ok(1));
+        assert_eq!(sdu.bank_capacity(), BASE_BANK_SLOTS + BANK_SLOTS_PER_SDU);
+
+        assert_eq!(sdu.purchase_sdu(SduUpgradeKind::Grenade), Ok(1));
+        assert_eq!(sdu.max_grenades(), BASE_GRENADE_CAPACITY + GRENADES_PER_SDU);
+
+        assert_eq!(sdu.purchase_sdu(SduUpgradeKind::Ammo(WeaponFamily::Pistol)), Ok(1));
+        assert_eq!(
+            sdu.max_ammo_reserve(WeaponFamily::Pistol),
+            BASE_AMMO_CAPS[0] + AMMO_CAP_STEP_PER_SDU[0]
+        );
+
+        // PlayLoadout::slot_ammo_caps_with_sdu reflects updated SDU caps cleanly.
+        let loadout = build_maya_sanctuary_loadout(8).loadout;
+        let caps = loadout.slot_ammo_caps_with_sdu(&sdu);
+        assert_eq!(caps.len(), 4);
+        assert_eq!(caps[0], BASE_AMMO_CAPS[0] + AMMO_CAP_STEP_PER_SDU[0]);
+        assert_eq!(caps[1], BASE_AMMO_CAPS[1]);
+
+        // Clamping reserve ammo rejects negative values and caps above SDU max.
+        assert_eq!(sdu.clamp_ammo_reserve(WeaponFamily::Pistol, -50), 0);
+        assert_eq!(
+            sdu.clamp_ammo_reserve(WeaponFamily::Pistol, i32::MAX),
+            BASE_AMMO_CAPS[0] + AMMO_CAP_STEP_PER_SDU[0]
+        );
+
+        // Exceeding MAX_SDU_RANK clamps cleanly and rejects further purchases.
+        sdu.set_sdu_rank(SduUpgradeKind::Ammo(WeaponFamily::Launcher), u8::MAX);
+        assert_eq!(sdu.sdu_rank(SduUpgradeKind::Ammo(WeaponFamily::Launcher)), MAX_SDU_RANK);
+        assert_eq!(sdu.next_upgrade_cost(SduUpgradeKind::Ammo(WeaponFamily::Launcher)), None);
+        assert_eq!(
+            sdu.purchase_sdu(SduUpgradeKind::Ammo(WeaponFamily::Launcher)),
+            Err(SduPurchaseError::MaxRankReached)
+        );
+
+        // Insufficient Eridium fails without mutating balance or rank; spend never underflows.
+        let mut broke = EridiumSduState::new(2);
+        assert!(!broke.spend_eridium(5));
+        assert_eq!(broke.eridium(), 2);
+        assert_eq!(
+            broke.purchase_sdu(SduUpgradeKind::Backpack),
+            Err(SduPurchaseError::InsufficientEridium {
+                required: 4,
+                available: 2,
+            })
+        );
+        assert_eq!(broke.eridium(), 2);
+        assert_eq!(broke.sdu_rank(SduUpgradeKind::Backpack), 0);
+        assert_eq!(broke.add_eridium(5), 5);
+        assert_eq!(broke.eridium(), 7);
+        assert!(broke.spend_eridium(7));
+        assert_eq!(broke.eridium(), 0);
     }
 }
