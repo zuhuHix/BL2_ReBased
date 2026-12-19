@@ -66,6 +66,11 @@
 //!       through `"READY..."` -> f368 `"none"`, plus `"weapon"` / `"grenade"` / `"skills"` / `"shield"` / `"objective"`;
 //!       also supports synthetic `p1.bootup` `"go"` / `"none"` when present).
 //!     Clip structures and frame labels were verified in local `UI_HUD/HUD.swf`; live in-game parity remains **UNVERIFIED**.
+//!   - In-world `Weapon_Card` ground loot inspection popup (`_root.__ow_weapon_card`, [`GroundLootCardSnapshot`],
+//!     [`Bl2HudDriver::set_ground_loot_card`]) and rich minimap overlays (`p1.minimapEcho.minimap.__ow_mm_extra`,
+//!     [`HudMinimapExtraMarkers`], [`Bl2HudDriver::set_minimap_extra_markers`]: ground loot rarity dots capped at 16,
+//!     `±180 uu` elevation chevrons, and off-radar objective edge arrows via `ow_core::num::atan2_f64`): synthesized
+//!     Scaleform vector clips; live in-game parity remains **UNVERIFIED** (Lane WD-1).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -75,7 +80,7 @@ use ow_assets::localization::{
     IntFile, find_localization_int_dir, strip_bl2_text_markup, unquote_int_value,
 };
 use ow_assets::tactical_map::{MapLandmarkKind, TacticalMapBundle};
-use ow_core::num::{cos_f64, sin_f64, sqrt_f64, tan_f64};
+use ow_core::num::{atan2_f64, cos_f64, sin_f64, sqrt_f64, tan_f64};
 use ow_ui::movie::{AsValue, MovieError, MovieHandle, MoviePlayer};
 
 use crate::down::DownPhase;
@@ -149,6 +154,35 @@ pub const HUD_GROUND_LOOT_CARD_CLIP: &str = "p1.outerequip.equipcard";
 
 /// Maximum stat rows on `p1.outerequip.equipcard` (`stat1..=stat7`, verified in local `UI_HUD/HUD.swf`).
 pub const MAX_GROUND_LOOT_STAT_ROWS: usize = 7;
+
+/// Maximum structured stat rows rendered on the synthesized in-world `Weapon_Card` ground loot
+/// inspection popup (`_root.__ow_weapon_card`; Lane WD-1, **UNVERIFIED** live).
+pub const GROUND_LOOT_CARD_MAX_STAT_ROWS: usize = 5;
+
+/// Highest BL2 item rarity tier index supported by [`GroundLootCardSnapshot`] and minimap loot dots
+/// (`0=White`, `1=Green`, `2=Blue`, `3=Purple`, `4=Orange/Legendary`, `5=E-Tech/Magenta`,
+/// `6=Pearlescent/Cyan`; **UNVERIFIED** live).
+pub const GROUND_LOOT_MAX_RARITY_TIER: u8 = 6;
+
+/// Persistent `_root` MovieClip name for the synthesized BL2-styled in-world `Weapon_Card`
+/// ground loot inspection popup (`_root.__ow_weapon_card`; Lane WD-1, **UNVERIFIED** live).
+pub const HUD_WEAPON_CARD_ROOT_CLIP: &str = "__ow_weapon_card";
+
+/// Depth on `_root` for [`HUD_WEAPON_CARD_ROOT_CLIP`] (above `p1` and subtitles at `19_000..19_001`,
+/// below `__ow_xp_popups` at `19_200` and `__ow_boss_card` at `19_500`; **UNVERIFIED**).
+const HUD_WEAPON_CARD_ROOT_DEPTH: f64 = 19_100.0;
+
+/// Vertical world-Z threshold in UE3 uu for minimap elevation chevrons (`dz > +180` -> `^`,
+/// `dz < -180` -> `v`, `|dz| <= 180` -> flat dot; Lane WD-1, **UNVERIFIED** live).
+pub const MINIMAP_ELEVATION_THRESHOLD_UU: f64 = 180.0;
+
+/// Maximum ground loot rarity dots plotted on `p1.minimapEcho.minimap.__ow_mm_extra` per frame
+/// (prioritizing higher rarity tiers, then nearest distance; Lane WD-1, **UNVERIFIED** live).
+pub const MINIMAP_MAX_LOOT_MARKERS: usize = 16;
+
+/// Persistent child MovieClip name inside `p1.minimapEcho.minimap` hosting additive loot rarity dots,
+/// elevation chevrons, and clamped off-radar objective directional arrows (Lane WD-1, **UNVERIFIED** live).
+pub const HUD_MINIMAP_OVERLAY_CLIP: &str = "__ow_mm_extra";
 
 /// Minimum scale factor for the native 3D world-space `"objective clip"` waypoint diamond
 /// (`GD_HUD.HUDDefinition` `CompassIconScaleMin = 0.35`; **UNVERIFIED** live in-game).
@@ -1606,6 +1640,277 @@ fn escape_card_html(text: &str) -> String {
     out
 }
 
+/// Rarity header color and display metadata for BL2's 7 item rarity tiers (`0=White`..`6=Pearlescent`)
+/// used by [`GroundLootCardSnapshot`] and minimap loot rarity dots
+/// (Lane WD-1, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** live hex calibration).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct GroundLootRarityStyle {
+    /// Clamped rarity tier index (`0..=6`).
+    pub tier: u8,
+    /// Human-readable rarity tier name.
+    pub name: &'static str,
+    /// Packed `0xRRGGBB` color for Scaleform vector fills & strokes.
+    pub rgb_u32: u32,
+    /// `#RRGGBB` hex string for Scaleform `TextField.htmlText`.
+    pub hex: &'static str,
+}
+
+/// Maps a BL2 item rarity tier (`0=White`, `1=Green`, `2=Blue`, `3=Purple`, `4=Orange/Legendary`,
+/// `5=E-Tech/Magenta`, `6=Pearlescent/Cyan`; values `> 6` clamp to `6`) to its clean-room
+/// [`GroundLootRarityStyle`] (**UNVERIFIED** live hex calibration).
+pub const fn ground_loot_rarity_style(rarity_tier: u8) -> GroundLootRarityStyle {
+    match rarity_tier {
+        0 => GroundLootRarityStyle {
+            tier: 0,
+            name: "Common",
+            rgb_u32: 0xE8EEF2,
+            hex: "#E8EEF2",
+        },
+        1 => GroundLootRarityStyle {
+            tier: 1,
+            name: "Uncommon",
+            rgb_u32: 0x3CE04A,
+            hex: "#3CE04A",
+        },
+        2 => GroundLootRarityStyle {
+            tier: 2,
+            name: "Rare",
+            rgb_u32: 0x3C9BFF,
+            hex: "#3C9BFF",
+        },
+        3 => GroundLootRarityStyle {
+            tier: 3,
+            name: "Epic",
+            rgb_u32: 0xB45CFF,
+            hex: "#B45CFF",
+        },
+        4 => GroundLootRarityStyle {
+            tier: 4,
+            name: "Legendary",
+            rgb_u32: 0xFF9C20,
+            hex: "#FF9C20",
+        },
+        5 => GroundLootRarityStyle {
+            tier: 5,
+            name: "E-Tech",
+            rgb_u32: 0xFF42C4,
+            hex: "#FF42C4",
+        },
+        _ => GroundLootRarityStyle {
+            tier: 6,
+            name: "Pearlescent",
+            rgb_u32: 0x42F0FF,
+            hex: "#42F0FF",
+        },
+    }
+}
+
+/// Normalizes an arbitrary signed comparison delta into `-1` (worse / red down arrow),
+/// `0` (neutral), or `+1` (better / green up arrow) (**UNVERIFIED**).
+pub const fn normalize_compare_delta(delta: i8) -> i8 {
+    match delta.signum() {
+        s if s > 0 => 1_i8,
+        s if s < 0 => -1_i8,
+        _ => 0_i8,
+    }
+}
+
+/// Maps a signed comparison delta (`> 0` better, `< 0` worse, `0` neutral) onto [`HudLootCompareArrow`].
+pub const fn compare_delta_to_arrow(delta: i8) -> HudLootCompareArrow {
+    if delta > 0 {
+        HudLootCompareArrow::Better
+    } else if delta < 0 {
+        HudLootCompareArrow::Worse
+    } else {
+        HudLootCompareArrow::Equal
+    }
+}
+
+/// One structured stat comparison row on [`GroundLootCardSnapshot`] (up to
+/// [`GROUND_LOOT_CARD_MAX_STAT_ROWS`] = 5 rows; Lane WD-1, **UNVERIFIED** live).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroundLootStatRow {
+    /// Stat label (e.g. `"Damage"`, `"Accuracy"`, `"Fire Rate"`, `"Reload Speed"`, `"Magazine Size"`).
+    pub label: String,
+    /// Formatted stat value text (e.g. `"42"`, `"91.2"`, `"12x6"`).
+    pub value_text: String,
+    /// Comparison delta against the equipped item (`+1` = green up arrow, `-1` = red down arrow, `0` = neutral).
+    pub compare_delta: i8,
+}
+
+impl GroundLootStatRow {
+    /// Constructs a new [`GroundLootStatRow`] with normalized `compare_delta` (`-1`, `0`, or `+1`).
+    pub fn new(label: impl Into<String>, value_text: impl Into<String>, compare_delta: i8) -> Self {
+        Self {
+            label: label.into(),
+            value_text: value_text.into(),
+            compare_delta: normalize_compare_delta(compare_delta),
+        }
+    }
+
+    /// Returns a trimmed copy with `compare_delta` normalized to `-1 | 0 | 1`.
+    pub fn sanitized(&self) -> Self {
+        Self {
+            label: self.label.trim().to_string(),
+            value_text: self.value_text.trim().to_string(),
+            compare_delta: normalize_compare_delta(self.compare_delta),
+        }
+    }
+
+    /// Maps `compare_delta` onto [`HudLootCompareArrow`].
+    pub const fn compare_arrow(&self) -> HudLootCompareArrow {
+        compare_delta_to_arrow(self.compare_delta)
+    }
+}
+
+/// Complete in-world `Weapon_Card` ground loot inspection popup snapshot driven onto persistent
+/// `_root.__ow_weapon_card` via [`Bl2HudDriver::set_ground_loot_card`]
+/// (Lane WD-1, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** live layout & bindings).
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroundLootCardSnapshot {
+    /// Display title of the targeted ground item.
+    pub title: String,
+    /// Manufacturer label (e.g. `"Jakobs"`, `"Maliwan"`, `"Hyperion"`).
+    pub manufacturer: String,
+    /// Item archetype / category (e.g. `"Pistol"`, `"Shotgun"`, `"Shield"`, `"Grenade Mod"`).
+    pub item_type: String,
+    /// BL2 rarity tier (`0=White`, `1=Green`, `2=Blue`, `3=Purple`, `4=Orange/Legendary`,
+    /// `5=E-Tech/Magenta`, `6=Pearlescent/Cyan`).
+    pub rarity_tier: u8,
+    /// Minimum character level required (`0` omits the level badge; clamped to `0..=99`).
+    pub required_level: u8,
+    /// Sale value in credits (clamped to `0..=99_999_999`).
+    pub cash_value: u32,
+    /// Up to [`GROUND_LOOT_CARD_MAX_STAT_ROWS`] (5) structured stat rows with compare arrows.
+    pub stat_rows: Vec<GroundLootStatRow>,
+    /// Optional elemental affinity label (e.g. `"Incendiary"`, `"Shock"`, `"Corrosive"`, `"Slag"`).
+    pub element_label: Option<String>,
+    /// Optional packed `0xRRGGBB` elemental tint (`None` infers a clean-room color from `element_label`).
+    pub element_rgb: Option<u32>,
+    /// Optional crimson red-text flavor line rendered in BL2 red (`#FF3B3B`).
+    pub red_flavor_text: Option<String>,
+    /// Primary interactive prompt (e.g. `"[E] Pick Up"`).
+    pub primary_prompt: String,
+    /// Optional hold-to-equip interactive prompt (e.g. `"Hold [E] Equip"`).
+    pub hold_prompt: Option<String>,
+    /// Hold-to-equip progress fraction in `0.0..=1.0` (clamped, NaN/Inf-safe -> `0.0`).
+    pub hold_progress_0_to_1: f32,
+}
+
+impl Default for GroundLootCardSnapshot {
+    fn default() -> Self {
+        Self {
+            title: String::new(),
+            manufacturer: String::new(),
+            item_type: String::new(),
+            rarity_tier: 0,
+            required_level: 1,
+            cash_value: 0,
+            stat_rows: Vec::new(),
+            element_label: None,
+            element_rgb: None,
+            red_flavor_text: None,
+            primary_prompt: "[E] Pick Up".to_string(),
+            hold_prompt: None,
+            hold_progress_0_to_1: 0.0,
+        }
+    }
+}
+
+fn infer_element_rgb_u32(label: &str) -> u32 {
+    const FIRE_RGB: u32 = 0xFF7624;
+    const SHOCK_RGB: u32 = 0x58CEFF;
+    const CORROSIVE_RGB: u32 = 0x6CEE42;
+    const EXPLOSIVE_RGB: u32 = 0xFFD038;
+    const SLAG_RGB: u32 = 0xBC56FF;
+    const DEFAULT_ELEM_RGB: u32 = 0xD8E8F8;
+
+    let lower = label.trim().to_ascii_lowercase();
+    if lower.contains("fire") || lower.contains("incendiary") || lower.contains("burn") {
+        FIRE_RGB
+    } else if lower.contains("shock") || lower.contains("electr") {
+        SHOCK_RGB
+    } else if lower.contains("corros") || lower.contains("acid") {
+        CORROSIVE_RGB
+    } else if lower.contains("explos") {
+        EXPLOSIVE_RGB
+    } else if lower.contains("slag") {
+        SLAG_RGB
+    } else {
+        DEFAULT_ELEM_RGB
+    }
+}
+
+impl GroundLootCardSnapshot {
+    /// Returns a sanitized, clamped copy safe for Scaleform/Ruffle rendering.
+    pub fn sanitized(&self) -> Self {
+        let stat_rows = self
+            .stat_rows
+            .iter()
+            .take(GROUND_LOOT_CARD_MAX_STAT_ROWS)
+            .map(GroundLootStatRow::sanitized)
+            .collect();
+        let element_label = self
+            .element_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+            .map(str::to_string);
+        let element_rgb = self.element_rgb.map(|c| c & 0x00FF_FFFF);
+        let red_flavor_text = self
+            .red_flavor_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let hold_prompt = self
+            .hold_prompt
+            .as_deref()
+            .map(normalize_prompt_text)
+            .filter(|s| !s.is_empty());
+        Self {
+            title: self.title.trim().to_string(),
+            manufacturer: self.manufacturer.trim().to_string(),
+            item_type: self.item_type.trim().to_string(),
+            rarity_tier: self.rarity_tier.min(GROUND_LOOT_MAX_RARITY_TIER),
+            required_level: self.required_level.min(99),
+            cash_value: self.cash_value.min(MAX_DISPLAY_CREDITS as u32),
+            stat_rows,
+            element_label,
+            element_rgb,
+            red_flavor_text,
+            primary_prompt: normalize_prompt_text(&self.primary_prompt),
+            hold_prompt,
+            hold_progress_0_to_1: sanitize_unit_frac(self.hold_progress_0_to_1),
+        }
+    }
+
+    /// Resolves BL2's 7-tier rarity palette for `self.rarity_tier`.
+    pub const fn rarity_style(&self) -> GroundLootRarityStyle {
+        ground_loot_rarity_style(self.rarity_tier)
+    }
+
+    /// Resolves the packed `0xRRGGBB` color for `self.element_label` (explicit `element_rgb`
+    /// masked to 24-bit RGB, or inferred from `element_label`).
+    pub fn resolved_element_rgb(&self) -> Option<u32> {
+        let label = self
+            .element_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))?;
+        Some(
+            self.element_rgb
+                .map(|rgb| rgb & 0x00FF_FFFF)
+                .unwrap_or_else(|| infer_element_rgb_u32(label)),
+        )
+    }
+
+    /// Returns `hold_progress_0_to_1` clamped to `0.0..=1.0` (NaN/Inf-safe -> `0.0`).
+    pub fn sanitized_hold_progress(&self) -> f32 {
+        sanitize_unit_frac(self.hold_progress_0_to_1)
+    }
+}
+
 /// Health-bar fill palette for BL2's native `p1.ring.health.bar` clip (Sprite 707, 3 frames in `UI_HUD/HUD.swf`:
 /// frame 1 `"enemy"` red flesh, frame 2 `"friendly"` green, frame 3 `"armor"` yellow; lane UI-PARITY-A,
 /// AI-assisted (Antigravity / Gemini 4 Neon)).
@@ -2280,6 +2585,313 @@ pub fn compute_hud_minimap_layout(
         north_x,
         north_y,
         icons,
+    }
+}
+
+/// Vertical elevation band of a minimap marker relative to the player's world Z
+/// (`dz > +180 uu` -> `Above`, `dz < -180 uu` -> `Below`, `|dz| <= 180 uu` -> `Level`;
+/// Lane WD-1, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** live).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum MinimapElevation {
+    /// Marker sits strictly above the player (`dz > +MINIMAP_ELEVATION_THRESHOLD_UU`): upward chevron `^`.
+    Above,
+    /// Marker is roughly level with the player (`|dz| <= MINIMAP_ELEVATION_THRESHOLD_UU`): flat dot.
+    #[default]
+    Level,
+    /// Marker sits strictly below the player (`dz < -MINIMAP_ELEVATION_THRESHOLD_UU`): downward chevron `v`.
+    Below,
+}
+
+/// Classifies a vertical world-Z delta `dz_uu = marker_z - player_z` into [`MinimapElevation`]
+/// using [`MINIMAP_ELEVATION_THRESHOLD_UU`] (`180.0 uu`; non-finite inputs map to `Level`;
+/// Lane WD-1, **UNVERIFIED** live).
+pub fn classify_minimap_elevation(dz_uu: f64) -> MinimapElevation {
+    if !dz_uu.is_finite() {
+        return MinimapElevation::Level;
+    }
+    if dz_uu > MINIMAP_ELEVATION_THRESHOLD_UU {
+        MinimapElevation::Above
+    } else if dz_uu < -MINIMAP_ELEVATION_THRESHOLD_UU {
+        MinimapElevation::Below
+    } else {
+        MinimapElevation::Level
+    }
+}
+
+/// Additive rich minimap overlay marker categories driven via [`Bl2HudDriver::set_minimap_extra_markers`]
+/// (Lane WD-1, **UNVERIFIED** live).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MinimapExtraMarkerKind {
+    /// Ground loot drop color-coded by `rarity_tier` (`0..=6`), capped at [`MINIMAP_MAX_LOOT_MARKERS`].
+    Loot,
+    /// Hostile enemy marker carrying world-Z elevation (`^` / `v` chevron).
+    Enemy,
+    /// Friendly NPC / ally marker carrying world-Z elevation (`^` / `v` chevron).
+    Npc,
+    /// Active mission objective carrying world-Z elevation and off-radar perimeter edge directional arrow.
+    Objective,
+}
+
+/// One additive world-XYZ minimap marker supplied to [`Bl2HudDriver::set_minimap_extra_markers`]
+/// without breaking existing [`HudMinimapIcon`] / [`HudMinimapState`] struct initializers
+/// (Lane WD-1, **UNVERIFIED** live).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MinimapExtraMarker {
+    pub kind: MinimapExtraMarkerKind,
+    /// World X coordinate (UE3 uu).
+    pub x: f64,
+    /// World Y coordinate (UE3 uu).
+    pub y: f64,
+    /// World Z coordinate (UE3 uu), compared against [`HudMinimapExtraMarkers::player_z`].
+    pub z: f64,
+    /// BL2 rarity tier (`0=White`..`6=Pearlescent`) for [`MinimapExtraMarkerKind::Loot`].
+    pub rarity_tier: u8,
+}
+
+impl MinimapExtraMarker {
+    /// Constructs a ground loot rarity dot marker at world `(x, y, z)`.
+    pub const fn loot(x: f64, y: f64, z: f64, rarity_tier: u8) -> Self {
+        Self {
+            kind: MinimapExtraMarkerKind::Loot,
+            x,
+            y,
+            z,
+            rarity_tier,
+        }
+    }
+
+    /// Constructs a hostile enemy elevation marker at world `(x, y, z)`.
+    pub const fn enemy(x: f64, y: f64, z: f64) -> Self {
+        Self {
+            kind: MinimapExtraMarkerKind::Enemy,
+            x,
+            y,
+            z,
+            rarity_tier: 0,
+        }
+    }
+
+    /// Constructs a friendly NPC elevation marker at world `(x, y, z)`.
+    pub const fn npc(x: f64, y: f64, z: f64) -> Self {
+        Self {
+            kind: MinimapExtraMarkerKind::Npc,
+            x,
+            y,
+            z,
+            rarity_tier: 0,
+        }
+    }
+
+    /// Constructs an active mission objective marker at world `(x, y, z)` (draws elevation chevron
+    /// on-radar and a perimeter-clamped directional edge arrow when outside the radar box).
+    pub const fn objective(x: f64, y: f64, z: f64) -> Self {
+        Self {
+            kind: MinimapExtraMarkerKind::Objective,
+            x,
+            y,
+            z,
+            rarity_tier: 0,
+        }
+    }
+}
+
+/// Additive rich minimap overlay bundle pushed onto [`Bl2HudDriver::set_minimap_extra_markers`]
+/// (Lane WD-1, **UNVERIFIED** live).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct HudMinimapExtraMarkers {
+    /// Player world Z coordinate (UE3 uu) used to compute `dz = marker.z - player_z`.
+    pub player_z: f64,
+    /// Ground loot drops, elevated enemies/NPCs, and objectives with off-radar edge arrows.
+    pub markers: Vec<MinimapExtraMarker>,
+}
+
+impl HudMinimapExtraMarkers {
+    /// Constructs a new [`HudMinimapExtraMarkers`] bundle for `player_z` and `markers`.
+    pub fn new(player_z: f64, markers: Vec<MinimapExtraMarker>) -> Self {
+        Self { player_z, markers }
+    }
+}
+
+/// Projected minimap ground loot marker after rarity prioritization and [`MINIMAP_MAX_LOOT_MARKERS`]
+/// capping (**UNVERIFIED** live).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ComputedMinimapLootMarker {
+    pub x: f64,
+    pub y: f64,
+    pub rarity_tier: u8,
+    pub color_rgb: u32,
+    pub elevation: MinimapElevation,
+}
+
+/// Projected on-radar enemy, NPC, or objective marker carrying classified [`MinimapElevation`]
+/// (**UNVERIFIED** live).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ComputedMinimapElevationMarker {
+    pub kind: MinimapExtraMarkerKind,
+    pub x: f64,
+    pub y: f64,
+    pub elevation: MinimapElevation,
+    pub color_rgb: u32,
+}
+
+/// Perimeter-clamped directional edge arrow for an active mission objective lying strictly outside
+/// the minimap radar panel box (`±58 x ±48` minimap units; Lane WD-1, **UNVERIFIED** live).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ComputedMinimapEdgeArrow {
+    /// Clamped X coordinate on the minimap perimeter (`[-58.0, +58.0]`).
+    pub x: f64,
+    /// Clamped Y coordinate on the minimap perimeter (`[-48.0, +48.0]`).
+    pub y: f64,
+    /// Pointing angle in radians computed via [`ow_core::num::atan2_f64`] (`0` = right/+X,
+    /// `+PI/2` = down/+Y, `-PI/2` = up/-Y, `+PI` = left/-X in Flash coordinates).
+    pub angle_rad: f64,
+    /// Pointing angle in degrees (`0°` = right, `+90°` = down, `-90°` = up, `+180°` = left).
+    pub angle_deg: f64,
+    /// Vertical elevation relative to the player.
+    pub elevation: MinimapElevation,
+}
+
+/// Pure computed layout for additive rich minimap overlays driven onto
+/// `p1.minimapEcho.minimap.__ow_mm_extra` (Lane WD-1, **UNVERIFIED** live).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ComputedMinimapExtraLayout {
+    pub loot_dots: Vec<ComputedMinimapLootMarker>,
+    pub elevation_markers: Vec<ComputedMinimapElevationMarker>,
+    pub edge_objectives: Vec<ComputedMinimapEdgeArrow>,
+}
+
+impl ComputedMinimapExtraLayout {
+    /// True when no loot dots, elevation chevrons, or off-radar objective edge arrows need drawing.
+    pub fn has_drawable_graphics(&self) -> bool {
+        !self.loot_dots.is_empty()
+            || !self.edge_objectives.is_empty()
+            || self
+                .elevation_markers
+                .iter()
+                .any(|m| m.elevation != MinimapElevation::Level)
+    }
+}
+
+/// Computes the deterministic rich minimap overlay layout (prioritized & capped ground loot rarity
+/// dots, `±180 uu` elevation chevrons for enemy/NPC/objective/loot markers, and clamped off-radar
+/// objective edge directional arrows via `ow_core::num::atan2_f64`; Lane WD-1, **UNVERIFIED** live).
+pub fn compute_hud_minimap_extra_layout(
+    player_x: f64,
+    player_y: f64,
+    player_z: f64,
+    yaw_deg: f64,
+    markers: &[MinimapExtraMarker],
+) -> ComputedMinimapExtraLayout {
+    let px = if player_x.is_finite() { player_x } else { 0.0 };
+    let py = if player_y.is_finite() { player_y } else { 0.0 };
+    let pz = if player_z.is_finite() { player_z } else { 0.0 };
+    let yaw = if yaw_deg.is_finite() { yaw_deg } else { 0.0 };
+
+    let mut loot_candidates: Vec<(u8, f64, usize, ComputedMinimapLootMarker)> = Vec::new();
+    let mut elevation_markers: Vec<ComputedMinimapElevationMarker> = Vec::new();
+    let mut edge_objectives: Vec<ComputedMinimapEdgeArrow> = Vec::new();
+
+    for (orig_idx, m) in markers.iter().enumerate() {
+        if !m.x.is_finite() || !m.y.is_finite() || !m.z.is_finite() {
+            continue;
+        }
+        let ox = (m.y - py) / MINIMAP_UU_PER_UNIT;
+        let oy = -(m.x - px) / MINIMAP_UU_PER_UNIT;
+        let (ix, iy) = minimap_turn(ox, oy, yaw);
+        let f = minimap_edge_factor(ix, iy);
+        let on_radar = (f - 1.0).abs() <= 1e-9;
+        let elevation = classify_minimap_elevation(m.z - pz);
+
+        match m.kind {
+            MinimapExtraMarkerKind::Loot => {
+                if !on_radar {
+                    continue;
+                }
+                let tier = m.rarity_tier.min(GROUND_LOOT_MAX_RARITY_TIER);
+                let style = ground_loot_rarity_style(tier);
+                let dx = m.x - px;
+                let dy = m.y - py;
+                let dist_sq = dx * dx + dy * dy;
+                loot_candidates.push((
+                    tier,
+                    dist_sq,
+                    orig_idx,
+                    ComputedMinimapLootMarker {
+                        x: minimap_twip(ix),
+                        y: minimap_twip(iy),
+                        rarity_tier: tier,
+                        color_rgb: style.rgb_u32,
+                        elevation,
+                    },
+                ));
+            }
+            MinimapExtraMarkerKind::Enemy => {
+                if !on_radar {
+                    continue;
+                }
+                elevation_markers.push(ComputedMinimapElevationMarker {
+                    kind: MinimapExtraMarkerKind::Enemy,
+                    x: minimap_twip(ix),
+                    y: minimap_twip(iy),
+                    elevation,
+                    color_rgb: 0xFF3B3B,
+                });
+            }
+            MinimapExtraMarkerKind::Npc => {
+                if !on_radar {
+                    continue;
+                }
+                elevation_markers.push(ComputedMinimapElevationMarker {
+                    kind: MinimapExtraMarkerKind::Npc,
+                    x: minimap_twip(ix),
+                    y: minimap_twip(iy),
+                    elevation,
+                    color_rgb: 0x42F59B,
+                });
+            }
+            MinimapExtraMarkerKind::Objective => {
+                if on_radar {
+                    elevation_markers.push(ComputedMinimapElevationMarker {
+                        kind: MinimapExtraMarkerKind::Objective,
+                        x: minimap_twip(ix),
+                        y: minimap_twip(iy),
+                        elevation,
+                        color_rgb: 0xFFD838,
+                    });
+                } else {
+                    let cx = minimap_twip(ix * f);
+                    let cy = minimap_twip(iy * f);
+                    let nx = if ix.abs() < 1e-12 { 0.0 } else { ix };
+                    let ny = if iy.abs() < 1e-12 { 0.0 } else { iy };
+                    let angle_rad = atan2_f64(ny, nx);
+                    let angle_deg = angle_rad.to_degrees();
+                    edge_objectives.push(ComputedMinimapEdgeArrow {
+                        x: cx,
+                        y: cy,
+                        angle_rad,
+                        angle_deg,
+                        elevation,
+                    });
+                }
+            }
+        }
+    }
+
+    // Prioritize higher rarity tiers (Pearlescent > E-Tech > Legendary > Epic > Rare > Green > White),
+    // breaking ties by nearest planar distance so Green+/Legendary drops are never crowded out while
+    // keeping total loot markers cleanly capped at `MINIMAP_MAX_LOOT_MARKERS` (16).
+    loot_candidates.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.total_cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    loot_candidates.truncate(MINIMAP_MAX_LOOT_MARKERS);
+    let loot_dots = loot_candidates.into_iter().map(|entry| entry.3).collect();
+
+    ComputedMinimapExtraLayout {
+        loot_dots,
+        elevation_markers,
+        edge_objectives,
     }
 }
 
@@ -3088,6 +3700,82 @@ struct AppliedWorldWaypoint {
     is_optional: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AppliedWeaponCardBody {
+    title: String,
+    manufacturer: String,
+    item_type: String,
+    rarity_tier: u8,
+    required_level: u8,
+    cash_value: u32,
+    stat_rows: Vec<GroundLootStatRow>,
+    element_label: Option<String>,
+    element_rgb: Option<u32>,
+    red_flavor_text: Option<String>,
+    primary_prompt: String,
+    hold_prompt: Option<String>,
+}
+
+impl AppliedWeaponCardBody {
+    fn from_sanitized(card: &GroundLootCardSnapshot) -> Self {
+        Self {
+            title: card.title.clone(),
+            manufacturer: card.manufacturer.clone(),
+            item_type: card.item_type.clone(),
+            rarity_tier: card.rarity_tier,
+            required_level: card.required_level,
+            cash_value: card.cash_value,
+            stat_rows: card.stat_rows.clone(),
+            element_label: card.element_label.clone(),
+            element_rgb: card.resolved_element_rgb(),
+            red_flavor_text: card.red_flavor_text.clone(),
+            primary_prompt: card.primary_prompt.clone(),
+            hold_prompt: card.hold_prompt.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AppliedMinimapExtraKey {
+    loot: Vec<(i32, i32, u8, MinimapElevation)>,
+    chevrons: Vec<(MinimapExtraMarkerKind, i32, i32, MinimapElevation)>,
+    edges: Vec<(i32, i32, i32, MinimapElevation)>,
+}
+
+impl AppliedMinimapExtraKey {
+    fn from_layout(layout: &ComputedMinimapExtraLayout) -> Self {
+        let twip_i32 = |v: f64| (v * 20.0).round() as i32;
+        let loot = layout
+            .loot_dots
+            .iter()
+            .map(|l| (twip_i32(l.x), twip_i32(l.y), l.rarity_tier, l.elevation))
+            .collect();
+        let chevrons = layout
+            .elevation_markers
+            .iter()
+            .filter(|m| m.elevation != MinimapElevation::Level)
+            .map(|m| (m.kind, twip_i32(m.x), twip_i32(m.y), m.elevation))
+            .collect();
+        let edges = layout
+            .edge_objectives
+            .iter()
+            .map(|e| {
+                (
+                    twip_i32(e.x),
+                    twip_i32(e.y),
+                    (e.angle_deg * 10.0).round() as i32,
+                    e.elevation,
+                )
+            })
+            .collect();
+        Self {
+            loot,
+            chevrons,
+            edges,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct AppliedHudCache {
     class_icon: Option<HudVaultHunterIcon>,
@@ -3156,6 +3844,15 @@ struct AppliedHudCache {
     xp_popups_failed: bool,
     xp_popups_visible: Option<bool>,
     xp_popups: Vec<AppliedXpPopupSlot>,
+    weapon_card_created: bool,
+    weapon_card_failed: bool,
+    weapon_card_visible: Option<bool>,
+    weapon_card_body: Option<AppliedWeaponCardBody>,
+    weapon_card_hold_permille: Option<u16>,
+    minimap_extra_created: bool,
+    minimap_extra_failed: bool,
+    minimap_extra_visible: Option<bool>,
+    minimap_extra_key: Option<AppliedMinimapExtraKey>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -3265,7 +3962,9 @@ pub struct Bl2HudDriver {
     cash_closing: bool,
     desired_ground_loot_card: Option<HudGroundLootCardView>,
     applied_ground_loot_card: Option<Option<HudGroundLootCardView>>,
+    desired_weapon_card: Option<GroundLootCardSnapshot>,
     minimap_meta: Option<HudMinimapMetadata>,
+    minimap_extra_markers: Option<HudMinimapExtraMarkers>,
     minimap_movie_sent: Option<String>,
     minimap_fog_applied: bool,
     minimap_fog_wait_ticks: u8,
@@ -3340,7 +4039,9 @@ impl Bl2HudDriver {
             cash_closing: false,
             desired_ground_loot_card: None,
             applied_ground_loot_card: None,
+            desired_weapon_card: None,
             minimap_meta: None,
+            minimap_extra_markers: None,
             minimap_movie_sent: None,
             minimap_fog_applied: false,
             minimap_fog_wait_ticks: 0,
@@ -3406,6 +4107,19 @@ impl Bl2HudDriver {
         self.minimap_meta
             .as_ref()
             .is_some_and(|m| !m.movie_url.trim().is_empty())
+    }
+
+    /// Sets or clears additive rich minimap markers (ground loot rarity dots, `±180 uu` elevation
+    /// chevrons for enemies/NPCs/objectives/loot, and perimeter-clamped off-radar objective edge
+    /// arrows) rendered onto persistent `p1.minimapEcho.minimap.__ow_mm_extra`
+    /// (Lane WD-1, **UNVERIFIED** live).
+    pub fn set_minimap_extra_markers(&mut self, extra: Option<&HudMinimapExtraMarkers>) {
+        self.minimap_extra_markers = extra.cloned();
+    }
+
+    /// Returns the currently queued additive [`HudMinimapExtraMarkers`], if any.
+    pub fn minimap_extra_markers(&self) -> Option<&HudMinimapExtraMarkers> {
+        self.minimap_extra_markers.as_ref()
     }
 
     /// True while `p1.minimapEcho.minimap` has requested its tactical map SWF and is still
@@ -3670,6 +4384,22 @@ impl Bl2HudDriver {
         self.desired_ground_loot_card.as_ref()
     }
 
+    /// Queues or clears the rich in-world `Weapon_Card` ground loot inspection popup rendered on
+    /// persistent `_root.__ow_weapon_card` (title, rarity header, manufacturer, item type, level,
+    /// cash value, up to 5 stat rows with green/red/neutral compare arrows, optional element/RGB,
+    /// red flavor text, primary prompt, and `Hold [E] Equip` progress bar; Lane WD-1, **UNVERIFIED** live).
+    ///
+    /// Additive to [`Self::sync_ground_loot_card`] so existing callers and `HudSnapshot` initializers
+    /// remain 100% backwards-compatible. Passing `None` hides `_root.__ow_weapon_card` cleanly.
+    pub fn set_ground_loot_card(&mut self, card: Option<&GroundLootCardSnapshot>) {
+        self.desired_weapon_card = card.map(GroundLootCardSnapshot::sanitized);
+    }
+
+    /// Returns the currently queued sanitized [`GroundLootCardSnapshot`], or `None` when hidden.
+    pub fn ground_loot_card(&self) -> Option<&GroundLootCardSnapshot> {
+        self.desired_weapon_card.as_ref()
+    }
+
     /// Advances the HUD movie by `delta_seconds`, completes the boot sequence if needed, and diff-pushes
     /// `state` into `p1.*` clips. Returns `Ok(true)` once booted and synced, `Ok(false)` while still
     /// waiting for movie boot.
@@ -3887,6 +4617,8 @@ impl Bl2HudDriver {
             self.sync_dialog_subtitle(player, None, None)?;
             self.sync_world_waypoint(player, None, false)?;
             self.sync_xp_popups(player, &[], false)?;
+            self.sync_weapon_card_overlay(player, false)?;
+            self.sync_minimap_extra_overlay(player, false, None)?;
             self.sync_reload_prompt(player, state, true)?;
             return Ok(());
         }
@@ -4494,8 +5226,10 @@ impl Bl2HudDriver {
         self.sync_training_text(player)?;
         self.sync_cash_delta(player)?;
 
-        // 15. Native BL2 ground-loot comparison card (`p1.outerequip` / `p1.outerequip.equipcard`).
+        // 15. Native BL2 ground-loot comparison card (`p1.outerequip` / `p1.outerequip.equipcard`)
+        //     and additive in-world `Weapon_Card` inspection popup (`_root.__ow_weapon_card`; Lane WD-1, UNVERIFIED).
         self.sync_ground_loot_card_movie(player)?;
+        self.sync_weapon_card_overlay(player, state.hud_booted && !health_bootup_in_flight)?;
 
         // 16. Native BL2 target enemy bar (`p1.ring`) & dedicated boss bar (`p1.bossModule`).
         // Matches `WillowHUDGFxMovie.UpdateCurrentTarget` (`docs/verification/NATIVE_HUD_RING_AND_NOTIFICATIONS.md`):
@@ -4541,12 +5275,19 @@ impl Bl2HudDriver {
         )?;
 
         // 18. Native BL2 rotating tactical minimap (`p1.minimapEcho.minimap`; live-verified rules
-        //     from `docs/verification/HUD_MINIMAP.md` / `tools/hud_overlay/minimap.js`).
+        //     from `docs/verification/HUD_MINIMAP.md` / `tools/hud_overlay/minimap.js`) plus
+        //     additive rich overlay markers (`__ow_mm_extra`: loot dots, elevation chevrons, edge arrows;
+        //     Lane WD-1, **UNVERIFIED** live).
         self.sync_minimap(
             player,
             state.hud_booted && state.show_minimap,
             state.minimap.as_ref(),
             state.uncovered_fog_blobs.as_ref(),
+        )?;
+        self.sync_minimap_extra_overlay(
+            player,
+            state.hud_booted && state.show_minimap && !health_bootup_in_flight,
+            state.minimap.as_ref(),
         )?;
 
         // 19. Native BL2 low-ammo / out-of-ammo prompt (`p1.reload`, Sprite 568; lane L7-4, UNVERIFIED live).
@@ -5042,6 +5783,307 @@ impl Bl2HudDriver {
                     &[AsValue::Number(f64::from(depth))],
                 );
             }
+        }
+
+        Ok(())
+    }
+
+    /// Draws an upward (`^`) or downward (`v`) elevation chevron at `(x, y)` inside `clip_path`
+    /// (Lane WD-1, **UNVERIFIED** live).
+    fn draw_minimap_chevron(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        clip_path: &str,
+        x: f64,
+        y: f64,
+        elevation: MinimapElevation,
+        color_rgb: u32,
+        scale: f64,
+    ) -> Result<(), MovieError> {
+        const CHEVRON_ALPHA: f64 = 96.0;
+        let dir = match elevation {
+            MinimapElevation::Above => -1.0,
+            MinimapElevation::Below => 1.0,
+            MinimapElevation::Level => return Ok(()),
+        };
+        let s = scale;
+        let pts = [
+            (x, y + dir * 4.2 * s),
+            (x + 4.0 * s, y - dir * 0.4 * s),
+            (x + 2.4 * s, y - dir * 1.7 * s),
+            (x, y + dir * 1.4 * s),
+            (x - 2.4 * s, y - dir * 1.7 * s),
+            (x - 4.0 * s, y - dir * 0.4 * s),
+        ];
+        self.draw_boss_card_polygon(
+            player,
+            clip_path,
+            color_rgb,
+            CHEVRON_ALPHA,
+            Some((0.9, 0x081018, 95.0)),
+            &pts,
+        )
+    }
+
+    /// Draws a ground loot rarity dot (diamond) or rarity elevation chevron at `(x, y)` inside
+    /// `clip_path` (Lane WD-1, **UNVERIFIED** live).
+    fn draw_minimap_loot_marker(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        clip_path: &str,
+        marker: &ComputedMinimapLootMarker,
+    ) -> Result<(), MovieError> {
+        const LOOT_ALPHA: f64 = 96.0;
+        const LOOT_CHEVRON_SCALE: f64 = 1.0;
+        const RADIUS_LEGENDARY: f64 = 3.8;
+        const RADIUS_UNCOMMON: f64 = 3.2;
+        const RADIUS_COMMON: f64 = 2.6;
+        match marker.elevation {
+            MinimapElevation::Level => {
+                let r = if marker.rarity_tier >= 4 {
+                    RADIUS_LEGENDARY
+                } else if marker.rarity_tier >= 1 {
+                    RADIUS_UNCOMMON
+                } else {
+                    RADIUS_COMMON
+                };
+                let pts = [
+                    (marker.x, marker.y - r),
+                    (marker.x + r, marker.y),
+                    (marker.x, marker.y + r),
+                    (marker.x - r, marker.y),
+                ];
+                self.draw_boss_card_polygon(
+                    player,
+                    clip_path,
+                    marker.color_rgb,
+                    LOOT_ALPHA,
+                    Some((1.0, 0x081018, 95.0)),
+                    &pts,
+                )
+            }
+            MinimapElevation::Above | MinimapElevation::Below => self.draw_minimap_chevron(
+                player,
+                clip_path,
+                marker.x,
+                marker.y,
+                marker.elevation,
+                marker.color_rgb,
+                LOOT_CHEVRON_SCALE,
+            ),
+        }
+    }
+
+    /// Draws a perimeter-clamped directional objective arrow rotated by `edge.angle_rad`
+    /// (computed via `ow_core::num::atan2_f64`) plus an optional inward elevation chevron
+    /// (Lane WD-1, **UNVERIFIED** live).
+    fn draw_minimap_edge_arrow(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        clip_path: &str,
+        edge: &ComputedMinimapEdgeArrow,
+    ) -> Result<(), MovieError> {
+        const EDGE_ARROW_RGB: u32 = 0xFFD838;
+        const EDGE_ARROW_ALPHA: f64 = 98.0;
+        let c = cos_f64(edge.angle_rad);
+        let s = sin_f64(edge.angle_rad);
+        let xform = |lx: f64, ly: f64| (edge.x + lx * c - ly * s, edge.y + lx * s + ly * c);
+        let pts = [
+            xform(6.5, 0.0),
+            xform(-3.5, 4.2),
+            xform(-1.4, 0.0),
+            xform(-3.5, -4.2),
+        ];
+        self.draw_boss_card_polygon(
+            player,
+            clip_path,
+            EDGE_ARROW_RGB,
+            EDGE_ARROW_ALPHA,
+            Some((1.0, 0x1A1204, 95.0)),
+            &pts,
+        )?;
+        if edge.elevation != MinimapElevation::Level {
+            let (cx, cy) = (edge.x - 7.5 * c, edge.y - 7.5 * s);
+            self.draw_minimap_chevron(
+                player,
+                clip_path,
+                cx,
+                cy,
+                edge.elevation,
+                EDGE_ARROW_RGB,
+                0.8,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Drives persistent `p1.minimapEcho.minimap.__ow_mm_extra` with additive ground loot rarity
+    /// dots, elevation chevrons, and perimeter-clamped off-radar objective directional arrows
+    /// (zero per-frame allocations, diff-skipped when unchanged; Lane WD-1, **UNVERIFIED** live).
+    fn sync_minimap_extra_overlay(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        allow_visible: bool,
+        minimap: Option<&HudMinimapState>,
+    ) -> Result<(), MovieError> {
+        const MM: &str = "p1.minimapEcho.minimap";
+        const OVERLAY_CLIP: &str = "p1.minimapEcho.minimap.__ow_mm_extra";
+        const OVERLAY_DEPTH: f64 = (MINIMAP_BASE_DEPTH + 4 * MINIMAP_LAYER_DEPTHS + 60) as f64;
+
+        let layout = if allow_visible
+            && self.p1_keys.contains("minimapEcho")
+            && let (Some(mm), Some(extra)) = (minimap, self.minimap_extra_markers.as_ref())
+            && !extra.markers.is_empty()
+        {
+            Some(compute_hud_minimap_extra_layout(
+                mm.player_x,
+                mm.player_y,
+                extra.player_z,
+                mm.yaw_deg,
+                &extra.markers,
+            ))
+        } else {
+            None
+        };
+
+        let Some(layout) = layout.filter(ComputedMinimapExtraLayout::has_drawable_graphics) else {
+            if self.last.minimap_extra_visible == Some(true) && self.last.minimap_extra_created {
+                let _ = self.set_bool(player, &format!("{OVERLAY_CLIP}._visible"), false);
+            }
+            self.last.minimap_extra_visible = Some(false);
+            return Ok(());
+        };
+
+        if self.last.minimap_extra_failed {
+            return Ok(());
+        }
+
+        let desired_key = AppliedMinimapExtraKey::from_layout(&layout);
+        let key_changed = self.last.minimap_extra_key.as_ref() != Some(&desired_key);
+        let vis_changed = self.last.minimap_extra_visible != Some(true);
+        if !key_changed && !vis_changed {
+            return Ok(());
+        }
+
+        if !self.last.minimap_extra_created {
+            if self
+                .invoke_raw(
+                    player,
+                    &format!("{MM}.createEmptyMovieClip"),
+                    &[
+                        AsValue::String(HUD_MINIMAP_OVERLAY_CLIP.to_string()),
+                        AsValue::Number(OVERLAY_DEPTH),
+                    ],
+                )
+                .is_err()
+                || !self
+                    .get_string(player, &format!("{OVERLAY_CLIP}._name"))
+                    .ok()
+                    .flatten()
+                    .is_some_and(|n| !n.is_empty())
+            {
+                self.last.minimap_extra_failed = true;
+                return Ok(());
+            }
+            // Keep player direction arrow, north compass, and flash stacked strictly above extra markers.
+            for (idx, top) in ["DirArrow", "north", "flash"].iter().enumerate() {
+                let depth = MINIMAP_BASE_DEPTH + 5 * MINIMAP_LAYER_DEPTHS + (idx as u32);
+                let _ = self.invoke_raw(
+                    player,
+                    &format!("{MM}.{top}.swapDepths"),
+                    &[AsValue::Number(f64::from(depth))],
+                );
+            }
+            self.last.minimap_extra_created = true;
+        }
+
+        if key_changed {
+            self.invoke_raw(player, &format!("{OVERLAY_CLIP}.clear"), &[])?;
+
+            let mut chevron_count = 0usize;
+            for loot in &layout.loot_dots {
+                self.draw_minimap_loot_marker(player, OVERLAY_CLIP, loot)?;
+                if loot.elevation != MinimapElevation::Level {
+                    chevron_count += 1;
+                }
+            }
+            const MARKER_CHEVRON_SCALE: f64 = 0.95;
+            for marker in &layout.elevation_markers {
+                match marker.elevation {
+                    MinimapElevation::Above => {
+                        self.draw_minimap_chevron(
+                            player,
+                            OVERLAY_CLIP,
+                            marker.x,
+                            marker.y - 4.5,
+                            MinimapElevation::Above,
+                            marker.color_rgb,
+                            MARKER_CHEVRON_SCALE,
+                        )?;
+                        chevron_count += 1;
+                    }
+                    MinimapElevation::Below => {
+                        self.draw_minimap_chevron(
+                            player,
+                            OVERLAY_CLIP,
+                            marker.x,
+                            marker.y + 4.5,
+                            MinimapElevation::Below,
+                            marker.color_rgb,
+                            MARKER_CHEVRON_SCALE,
+                        )?;
+                        chevron_count += 1;
+                    }
+                    MinimapElevation::Level => {}
+                }
+            }
+            for edge in &layout.edge_objectives {
+                self.draw_minimap_edge_arrow(player, OVERLAY_CLIP, edge)?;
+                if edge.elevation != MinimapElevation::Level {
+                    chevron_count += 1;
+                }
+            }
+
+            // Expose lightweight inspectable summary fields on `__ow_mm_extra`.
+            self.set_number(
+                player,
+                &format!("{OVERLAY_CLIP}.lootCount"),
+                layout.loot_dots.len() as f64,
+            )?;
+            self.set_number(
+                player,
+                &format!("{OVERLAY_CLIP}.chevronCount"),
+                chevron_count as f64,
+            )?;
+            self.set_number(
+                player,
+                &format!("{OVERLAY_CLIP}.edgeArrowCount"),
+                layout.edge_objectives.len() as f64,
+            )?;
+            if let Some(first_edge) = layout.edge_objectives.first() {
+                self.set_number(
+                    player,
+                    &format!("{OVERLAY_CLIP}.edgeArrow0Angle"),
+                    first_edge.angle_deg,
+                )?;
+                self.set_number(
+                    player,
+                    &format!("{OVERLAY_CLIP}.edgeArrow0X"),
+                    first_edge.x,
+                )?;
+                self.set_number(
+                    player,
+                    &format!("{OVERLAY_CLIP}.edgeArrow0Y"),
+                    first_edge.y,
+                )?;
+            }
+
+            self.last.minimap_extra_key = Some(desired_key);
+        }
+
+        if vis_changed {
+            self.set_bool(player, &format!("{OVERLAY_CLIP}._visible"), true)?;
+            self.last.minimap_extra_visible = Some(true);
         }
 
         Ok(())
@@ -7560,6 +8602,550 @@ impl Bl2HudDriver {
         }
 
         self.applied_ground_loot_card = Some(desired);
+        Ok(())
+    }
+
+    /// Synthesizes and diff-drives the BL2-styled in-world `Weapon_Card` ground loot inspection
+    /// popup inside persistent `_root.__ow_weapon_card` (depth `19_100`; zero per-frame MovieClip
+    /// allocations, cleanly hidden when `None`, diff-skipped when unchanged; Lane WD-1, **UNVERIFIED** live).
+    fn sync_weapon_card_overlay(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        allow_visible: bool,
+    ) -> Result<(), MovieError> {
+        const ROOT: &str = HUD_WEAPON_CARD_ROOT_CLIP;
+        const CARD_X: f64 = 716.0;
+        const CARD_Y: f64 = 200.0;
+        const CARD_W: f64 = 344.0;
+        const HEADER_H: f64 = 34.0;
+        const STAT_TOP_Y: f64 = 62.0;
+        const STAT_ROW_H: f64 = 22.0;
+        const BAR_X: f64 = 14.0;
+        const BAR_W: f64 = 316.0;
+        const BAR_H: f64 = 7.0;
+
+        let Some(card) = self.desired_weapon_card.clone().filter(|_| allow_visible) else {
+            if self.last.weapon_card_visible == Some(true) && self.last.weapon_card_created {
+                let _ = self.set_bool(player, &format!("{ROOT}._visible"), false);
+            }
+            self.last.weapon_card_visible = Some(false);
+            return Ok(());
+        };
+
+        if self.last.weapon_card_failed {
+            return Ok(());
+        }
+
+        let desired_body = AppliedWeaponCardBody::from_sanitized(&card);
+        let hold_progress = card.sanitized_hold_progress();
+        let desired_hold_permille = (f64::from(hold_progress) * 1000.0).round().clamp(0.0, 1000.0) as u16;
+        let body_changed = self.last.weapon_card_body.as_ref() != Some(&desired_body);
+        let hold_changed = self.last.weapon_card_hold_permille != Some(desired_hold_permille);
+        let vis_changed = self.last.weapon_card_visible != Some(true);
+
+        if !body_changed && !hold_changed && !vis_changed {
+            return Ok(());
+        }
+
+        if !self.last.weapon_card_created {
+            if self
+                .invoke_raw(
+                    player,
+                    "createEmptyMovieClip",
+                    &[
+                        AsValue::String(ROOT.to_string()),
+                        AsValue::Number(HUD_WEAPON_CARD_ROOT_DEPTH),
+                    ],
+                )
+                .is_err()
+                || !self
+                    .get_string(player, &format!("{ROOT}._name"))
+                    .ok()
+                    .flatten()
+                    .is_some_and(|n| !n.is_empty())
+            {
+                self.last.weapon_card_failed = true;
+                return Ok(());
+            }
+            let _ = self.set_number(player, &format!("{ROOT}._x"), CARD_X);
+            let _ = self.set_number(player, &format!("{ROOT}._y"), CARD_Y);
+
+            for (child, depth) in [
+                ("bg", 1.0),
+                ("arrows", 2.0),
+                ("hold_track", 3.0),
+                ("hold_fill", 4.0),
+            ] {
+                if self
+                    .invoke_raw(
+                        player,
+                        &format!("{ROOT}.createEmptyMovieClip"),
+                        &[AsValue::String(child.to_string()), AsValue::Number(depth)],
+                    )
+                    .is_err()
+                {
+                    self.last.weapon_card_failed = true;
+                    return Ok(());
+                }
+            }
+
+            let fields: &[(&str, f64, f64, f64, f64, f64, bool)] = &[
+                ("header_tf", 10.0, 12.0, 6.0, 256.0, 28.0, false),
+                ("level_tf", 11.0, 268.0, 8.0, 64.0, 24.0, false),
+                ("sub_tf", 12.0, 12.0, 38.0, 224.0, 20.0, false),
+                ("value_tf", 13.0, 236.0, 38.0, 96.0, 20.0, false),
+                ("elem_tf", 30.0, 14.0, 174.0, 316.0, 22.0, false),
+                ("flavor_tf", 31.0, 14.0, 198.0, 316.0, 36.0, true),
+                ("prompt_tf", 32.0, 14.0, 242.0, 316.0, 24.0, true),
+            ];
+            for &(name, depth, x, y, w, h, wrap) in fields {
+                if self
+                    .invoke_raw(
+                        player,
+                        &format!("{ROOT}.createTextField"),
+                        &[
+                            AsValue::String(name.to_string()),
+                            AsValue::Number(depth),
+                            AsValue::Number(x),
+                            AsValue::Number(y),
+                            AsValue::Number(w),
+                            AsValue::Number(h),
+                        ],
+                    )
+                    .is_err()
+                {
+                    self.last.weapon_card_failed = true;
+                    return Ok(());
+                }
+                let tf = format!("{ROOT}.{name}");
+                let _ = self.set_bool(player, &format!("{tf}.embedFonts"), true);
+                let _ = self.set_bool(player, &format!("{tf}.html"), true);
+                let _ = self.set_string(player, &format!("{tf}.antiAliasType"), "advanced");
+                let _ = self.set_bool(player, &format!("{tf}.selectable"), false);
+                let _ = self.set_bool(player, &format!("{tf}.multiline"), wrap);
+                let _ = self.set_bool(player, &format!("{tf}.wordWrap"), wrap);
+                let _ = self.set_bool(player, &format!("{tf}.border"), false);
+                let _ = self.set_bool(player, &format!("{tf}.background"), false);
+            }
+
+            for i in 0..GROUND_LOOT_CARD_MAX_STAT_ROWS {
+                let row_y = STAT_TOP_Y + (i as f64) * STAT_ROW_H;
+                for (name, depth, x, w) in [
+                    (format!("stat{i}_lbl"), 20.0 + (i as f64) * 2.0, 14.0, 180.0),
+                    (format!("stat{i}_val"), 21.0 + (i as f64) * 2.0, 196.0, 110.0),
+                ] {
+                    if self
+                        .invoke_raw(
+                            player,
+                            &format!("{ROOT}.createTextField"),
+                            &[
+                                AsValue::String(name.clone()),
+                                AsValue::Number(depth),
+                                AsValue::Number(x),
+                                AsValue::Number(row_y),
+                                AsValue::Number(w),
+                                AsValue::Number(20.0),
+                            ],
+                        )
+                        .is_err()
+                    {
+                        self.last.weapon_card_failed = true;
+                        return Ok(());
+                    }
+                    let tf = format!("{ROOT}.{name}");
+                    let _ = self.set_bool(player, &format!("{tf}.embedFonts"), true);
+                    let _ = self.set_bool(player, &format!("{tf}.html"), true);
+                    let _ = self.set_string(player, &format!("{tf}.antiAliasType"), "advanced");
+                    let _ = self.set_bool(player, &format!("{tf}.selectable"), false);
+                    let _ = self.set_bool(player, &format!("{tf}.multiline"), false);
+                    let _ = self.set_bool(player, &format!("{tf}.wordWrap"), false);
+                    let _ = self.set_bool(player, &format!("{tf}.border"), false);
+                    let _ = self.set_bool(player, &format!("{tf}.background"), false);
+                }
+            }
+            self.last.weapon_card_created = true;
+        }
+
+        let has_hold = desired_body.hold_prompt.is_some();
+
+        if body_changed {
+            let rarity = ground_loot_rarity_style(desired_body.rarity_tier);
+            let stat_count = desired_body.stat_rows.len();
+            let mut cur_y = STAT_TOP_Y + (stat_count as f64) * STAT_ROW_H + 4.0;
+            let elem_y = if desired_body.element_label.is_some() {
+                let y = cur_y;
+                cur_y += 24.0;
+                Some(y)
+            } else {
+                None
+            };
+            let flavor_y = if desired_body.red_flavor_text.is_some() {
+                let y = cur_y;
+                cur_y += 38.0;
+                Some(y)
+            } else {
+                None
+            };
+            let divider_y = cur_y + 2.0;
+            cur_y += 8.0;
+            let prompt_y = cur_y;
+            cur_y += 24.0;
+            let hold_bar_y = if has_hold {
+                let y = cur_y + 2.0;
+                cur_y += 14.0;
+                Some(y)
+            } else {
+                None
+            };
+            let card_h = cur_y + 10.0;
+
+            // 1. Redraw chamfered BL2 card backing & rarity accents inside persistent `bg` clip.
+            const CARD_BG_RGB: u32 = 0x0B1522;
+            const CARD_BG_ALPHA: f64 = 92.0;
+            const CARD_HDR_RGB: u32 = 0x101E2E;
+            const CARD_HDR_ALPHA: f64 = 96.0;
+            const CARD_GRID_RGB: u32 = 0x060D16;
+            const CARD_GRID_ALPHA: f64 = 76.0;
+            const CARD_FULL_ALPHA: f64 = 100.0;
+            const ARROW_UP_RGB: u32 = 0x3CE854;
+            const ARROW_DOWN_RGB: u32 = 0xFF4242;
+            const ARROW_NEUTRAL_RGB: u32 = 0x8FA4B8;
+            const ARROW_NEUTRAL_ALPHA: f64 = 85.0;
+            const HOLD_FALLBACK_RGB: u32 = 0xFFD24C;
+            const HOLD_TRACK_RGB: u32 = 0x16283B;
+            const HOLD_TRACK_ALPHA: f64 = 92.0;
+            const HOLD_FILL_ALPHA: f64 = 98.0;
+            let origin = (0.0_f64, 0.0_f64);
+            let rect_pts = |x0: f64, y0: f64, x1: f64, y1: f64| [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
+
+            let bg_clip = format!("{ROOT}.bg");
+            self.invoke_raw(player, &format!("{bg_clip}.clear"), &[])?;
+            let outer_pts = [
+                origin,
+                (CARD_W - 10.0, 0.0),
+                (CARD_W, 10.0),
+                (CARD_W, card_h),
+                (10.0, card_h),
+                (0.0, card_h - 10.0),
+            ];
+            self.draw_boss_card_polygon(
+                player,
+                &bg_clip,
+                CARD_BG_RGB,
+                CARD_BG_ALPHA,
+                Some((1.5, rarity.rgb_u32, 95.0)),
+                &outer_pts,
+            )?;
+            let hdr_pts = [
+                (4.0_f64, 4.0_f64),
+                (CARD_W - 10.0, 4.0),
+                (CARD_W - 2.0, 12.0),
+                (CARD_W - 2.0, HEADER_H),
+                (4.0, HEADER_H),
+            ];
+            self.draw_boss_card_polygon(player, &bg_clip, CARD_HDR_RGB, CARD_HDR_ALPHA, None, &hdr_pts)?;
+            // Top & left rarity accent bars.
+            let top_bar = rect_pts(0.0, 0.0, CARD_W - 10.0, 4.0);
+            self.draw_boss_card_polygon(player, &bg_clip, rarity.rgb_u32, CARD_FULL_ALPHA, None, &top_bar)?;
+            let left_bar = rect_pts(0.0, 0.0, 4.0, card_h - 10.0);
+            self.draw_boss_card_polygon(player, &bg_clip, rarity.rgb_u32, CARD_FULL_ALPHA, None, &left_bar)?;
+            if stat_count > 0 {
+                let grid_bottom = STAT_TOP_Y + (stat_count as f64) * STAT_ROW_H + 1.0;
+                let grid_pts = rect_pts(8.0, STAT_TOP_Y - 2.0, CARD_W - 8.0, grid_bottom);
+                self.draw_boss_card_polygon(
+                    player,
+                    &bg_clip,
+                    CARD_GRID_RGB,
+                    CARD_GRID_ALPHA,
+                    None,
+                    &grid_pts,
+                )?;
+            }
+            // Header & prompt horizontal divider strokes.
+            self.invoke_raw(
+                player,
+                &format!("{bg_clip}.lineStyle"),
+                &[
+                    AsValue::Number(1.0),
+                    AsValue::Number(f64::from(rarity.rgb_u32)),
+                    AsValue::Number(70.0),
+                ],
+            )?;
+            self.invoke_raw(
+                player,
+                &format!("{bg_clip}.moveTo"),
+                &[AsValue::Number(8.0), AsValue::Number(HEADER_H)],
+            )?;
+            self.invoke_raw(
+                player,
+                &format!("{bg_clip}.lineTo"),
+                &[AsValue::Number(CARD_W - 8.0), AsValue::Number(HEADER_H)],
+            )?;
+            self.invoke_raw(
+                player,
+                &format!("{bg_clip}.lineStyle"),
+                &[
+                    AsValue::Number(1.0),
+                    AsValue::Number(f64::from(0x3B5E7Eu32)),
+                    AsValue::Number(65.0),
+                ],
+            )?;
+            self.invoke_raw(
+                player,
+                &format!("{bg_clip}.moveTo"),
+                &[AsValue::Number(10.0), AsValue::Number(divider_y)],
+            )?;
+            self.invoke_raw(
+                player,
+                &format!("{bg_clip}.lineTo"),
+                &[AsValue::Number(CARD_W - 10.0), AsValue::Number(divider_y)],
+            )?;
+
+            // 2. Redraw vector comparison arrows (`+1` green up, `-1` red down, `0` neutral bar).
+            let arr_clip = format!("{ROOT}.arrows");
+            self.invoke_raw(player, &format!("{arr_clip}.clear"), &[])?;
+            for (idx, row) in desired_body.stat_rows.iter().enumerate() {
+                let ax = CARD_W - 22.0;
+                let ay = STAT_TOP_Y + (idx as f64) * STAT_ROW_H + 10.0;
+                if row.compare_delta > 0 {
+                    let up_tri = [(ax, ay - 5.5), (ax + 5.5, ay + 4.5), (ax - 5.5, ay + 4.5)];
+                    self.draw_boss_card_polygon(
+                        player,
+                        &arr_clip,
+                        ARROW_UP_RGB,
+                        CARD_FULL_ALPHA,
+                        Some((1.0, 0x082A0E, 95.0)),
+                        &up_tri,
+                    )?;
+                } else if row.compare_delta < 0 {
+                    let down_tri = [(ax - 5.5, ay - 4.5), (ax + 5.5, ay - 4.5), (ax, ay + 5.5)];
+                    self.draw_boss_card_polygon(
+                        player,
+                        &arr_clip,
+                        ARROW_DOWN_RGB,
+                        CARD_FULL_ALPHA,
+                        Some((1.0, 0x360808, 95.0)),
+                        &down_tri,
+                    )?;
+                } else {
+                    let neutral = rect_pts(ax - 4.5, ay - 1.5, ax + 4.5, ay + 1.5);
+                    self.draw_boss_card_polygon(
+                        player,
+                        &arr_clip,
+                        ARROW_NEUTRAL_RGB,
+                        ARROW_NEUTRAL_ALPHA,
+                        None,
+                        &neutral,
+                    )?;
+                }
+            }
+
+            // 3. Populate header, level, manufacturer/type, and cash value TextFields.
+            let title_display = if desired_body.title.is_empty() {
+                rarity.name
+            } else {
+                desired_body.title.as_str()
+            };
+            let header_html = format!(
+                "<font face=\"$WillowCompact\" size=\"18\" color=\"{}\"><b>{}</b></font>",
+                rarity.hex,
+                escape_card_html(title_display)
+            );
+            self.set_string(player, &format!("{ROOT}.header_tf.htmlText"), &header_html)?;
+
+            if desired_body.required_level > 0 {
+                let lvl_html = format!(
+                    "<p align=\"right\"><font face=\"$WillowCompact\" size=\"15\" color=\"#D4E6F6\"><b>LV {}</b></font></p>",
+                    desired_body.required_level
+                );
+                self.set_string(player, &format!("{ROOT}.level_tf.htmlText"), &lvl_html)?;
+                self.set_bool(player, &format!("{ROOT}.level_tf._visible"), true)?;
+            } else {
+                self.set_string(player, &format!("{ROOT}.level_tf.htmlText"), "")?;
+                self.set_bool(player, &format!("{ROOT}.level_tf._visible"), false)?;
+            }
+
+            let sub_text = match (
+                desired_body.manufacturer.is_empty(),
+                desired_body.item_type.is_empty(),
+            ) {
+                (false, false) => format!(
+                    "{}  |  {}",
+                    desired_body.manufacturer.to_ascii_uppercase(),
+                    desired_body.item_type.to_ascii_uppercase()
+                ),
+                (false, true) => desired_body.manufacturer.to_ascii_uppercase(),
+                (true, false) => desired_body.item_type.to_ascii_uppercase(),
+                (true, true) => rarity.name.to_ascii_uppercase(),
+            };
+            let sub_html = format!(
+                "<font face=\"$WillowBody\" size=\"12\" color=\"#BFD4E8\"><b>{}</b></font>",
+                escape_card_html(&sub_text)
+            );
+            self.set_string(player, &format!("{ROOT}.sub_tf.htmlText"), &sub_html)?;
+
+            if desired_body.cash_value > 0 {
+                let val_html = format!(
+                    "<p align=\"right\"><font face=\"$WillowCompact\" size=\"13\" color=\"#FFD659\"><b>${}</b></font></p>",
+                    desired_body.cash_value
+                );
+                self.set_string(player, &format!("{ROOT}.value_tf.htmlText"), &val_html)?;
+                self.set_bool(player, &format!("{ROOT}.value_tf._visible"), true)?;
+            } else {
+                self.set_string(player, &format!("{ROOT}.value_tf.htmlText"), "")?;
+                self.set_bool(player, &format!("{ROOT}.value_tf._visible"), false)?;
+            }
+
+            // 4. Populate up to 5 stat rows and hide unused rows.
+            for idx in 0..GROUND_LOOT_CARD_MAX_STAT_ROWS {
+                let lbl_tf = format!("{ROOT}.stat{idx}_lbl");
+                let val_tf = format!("{ROOT}.stat{idx}_val");
+                if let Some(row) = desired_body.stat_rows.get(idx) {
+                    let lbl_html = format!(
+                        "<font face=\"$WillowBody\" size=\"13\" color=\"#C6D8E8\">{}</font>",
+                        escape_card_html(&row.label)
+                    );
+                    let val_color = if row.compare_delta > 0 {
+                        "#68FF82"
+                    } else if row.compare_delta < 0 {
+                        "#FF6E6E"
+                    } else {
+                        "#FFFFFF"
+                    };
+                    let val_html = format!(
+                        "<p align=\"right\"><font face=\"$WillowCompact\" size=\"14\" color=\"{val_color}\"><b>{}</b></font></p>",
+                        escape_card_html(&row.value_text)
+                    );
+                    self.set_string(player, &format!("{lbl_tf}.htmlText"), &lbl_html)?;
+                    self.set_string(player, &format!("{val_tf}.htmlText"), &val_html)?;
+                    self.set_bool(player, &format!("{lbl_tf}._visible"), true)?;
+                    self.set_bool(player, &format!("{val_tf}._visible"), true)?;
+                } else {
+                    self.set_string(player, &format!("{lbl_tf}.htmlText"), "")?;
+                    self.set_string(player, &format!("{val_tf}.htmlText"), "")?;
+                    self.set_bool(player, &format!("{lbl_tf}._visible"), false)?;
+                    self.set_bool(player, &format!("{val_tf}._visible"), false)?;
+                }
+            }
+
+            // 5. Optional elemental badge & crimson red flavor text.
+            if let (Some(ey), Some(elem_lbl)) = (elem_y, desired_body.element_label.as_deref()) {
+                let elem_rgb = desired_body.element_rgb.unwrap_or(0xD8E8F8) & 0x00FF_FFFF;
+                let elem_html = format!(
+                    "<font face=\"$WillowCompact\" size=\"14\" color=\"#{elem_rgb:06X}\"><b>{}</b></font>",
+                    escape_card_html(&elem_lbl.to_ascii_uppercase())
+                );
+                self.set_number(player, &format!("{ROOT}.elem_tf._y"), ey)?;
+                self.set_string(player, &format!("{ROOT}.elem_tf.htmlText"), &elem_html)?;
+                self.set_bool(player, &format!("{ROOT}.elem_tf._visible"), true)?;
+            } else {
+                self.set_string(player, &format!("{ROOT}.elem_tf.htmlText"), "")?;
+                self.set_bool(player, &format!("{ROOT}.elem_tf._visible"), false)?;
+            }
+
+            if let (Some(fy), Some(flavor)) = (flavor_y, desired_body.red_flavor_text.as_deref()) {
+                let flavor_html = format!(
+                    "<font face=\"$WillowBody\" size=\"13\" color=\"#FF3B3B\"><b>{}</b></font>",
+                    escape_card_html(flavor)
+                );
+                self.set_number(player, &format!("{ROOT}.flavor_tf._y"), fy)?;
+                self.set_string(player, &format!("{ROOT}.flavor_tf.htmlText"), &flavor_html)?;
+                self.set_bool(player, &format!("{ROOT}.flavor_tf._visible"), true)?;
+            } else {
+                self.set_string(player, &format!("{ROOT}.flavor_tf.htmlText"), "")?;
+                self.set_bool(player, &format!("{ROOT}.flavor_tf._visible"), false)?;
+            }
+
+            // 6. Primary + optional Hold-to-Equip prompts & hold bar geometry.
+            let mut prompt_html = String::new();
+            if !desired_body.primary_prompt.is_empty() {
+                let _ = write!(
+                    prompt_html,
+                    "<font face=\"$WillowCompact\" size=\"14\" color=\"#FFFFFF\"><b>{}</b></font>",
+                    escape_card_html(&desired_body.primary_prompt)
+                );
+            }
+            if let Some(ref hp) = desired_body.hold_prompt {
+                if !prompt_html.is_empty() {
+                    prompt_html.push_str(
+                        "<font face=\"$WillowCompact\" size=\"14\" color=\"#6E8AA4\">   |   </font>",
+                    );
+                }
+                let _ = write!(
+                    prompt_html,
+                    "<font face=\"$WillowCompact\" size=\"14\" color=\"#FFD24C\"><b>{}</b></font>",
+                    escape_card_html(hp)
+                );
+            }
+            self.set_number(player, &format!("{ROOT}.prompt_tf._y"), prompt_y)?;
+            self.set_string(player, &format!("{ROOT}.prompt_tf.htmlText"), &prompt_html)?;
+            self.set_bool(player, &format!("{ROOT}.prompt_tf._visible"), !prompt_html.is_empty())?;
+
+            let track_clip = format!("{ROOT}.hold_track");
+            let fill_clip = format!("{ROOT}.hold_fill");
+            if let Some(by) = hold_bar_y {
+                let fill_rgb = if rarity.tier == 0 {
+                    HOLD_FALLBACK_RGB
+                } else {
+                    rarity.rgb_u32
+                };
+                let bar_pts = rect_pts(0.0, 0.0, BAR_W, BAR_H);
+                self.set_number(player, &format!("{track_clip}._x"), BAR_X)?;
+                self.set_number(player, &format!("{track_clip}._y"), by)?;
+                self.invoke_raw(player, &format!("{track_clip}.clear"), &[])?;
+                self.draw_boss_card_polygon(
+                    player,
+                    &track_clip,
+                    HOLD_TRACK_RGB,
+                    HOLD_TRACK_ALPHA,
+                    Some((1.0, 0x5A7C9C, 80.0)),
+                    &bar_pts,
+                )?;
+                self.set_bool(player, &format!("{track_clip}._visible"), true)?;
+
+                self.set_number(player, &format!("{fill_clip}._x"), BAR_X)?;
+                self.set_number(player, &format!("{fill_clip}._y"), by)?;
+                self.invoke_raw(player, &format!("{fill_clip}.clear"), &[])?;
+                self.draw_boss_card_polygon(
+                    player,
+                    &fill_clip,
+                    fill_rgb,
+                    HOLD_FILL_ALPHA,
+                    None,
+                    &bar_pts,
+                )?;
+            } else {
+                self.set_bool(player, &format!("{track_clip}._visible"), false)?;
+                self.set_bool(player, &format!("{fill_clip}._visible"), false)?;
+            }
+
+            // Expose lightweight inspectable metadata on `__ow_weapon_card`.
+            self.set_number(player, &format!("{ROOT}.rarityTier"), f64::from(rarity.tier))?;
+            self.set_string(player, &format!("{ROOT}.rarityHex"), rarity.hex)?;
+            self.set_number(player, &format!("{ROOT}.statCount"), stat_count as f64)?;
+
+            self.last.weapon_card_body = Some(desired_body);
+        }
+
+        if body_changed || hold_changed {
+            let fill_clip = format!("{ROOT}.hold_fill");
+            let fill_visible = has_hold && desired_hold_permille > 0;
+            let fill_xscale = f64::from(desired_hold_permille) * 0.1;
+            self.set_bool(player, &format!("{fill_clip}._visible"), fill_visible)?;
+            self.set_number(player, &format!("{fill_clip}._xscale"), fill_xscale)?;
+            self.set_number(
+                player,
+                &format!("{ROOT}.holdProgress"),
+                f64::from(desired_hold_permille) * 0.001,
+            )?;
+            self.last.weapon_card_hold_permille = Some(desired_hold_permille);
+        }
+
+        if vis_changed {
+            self.set_bool(player, &format!("{ROOT}._visible"), true)?;
+            self.last.weapon_card_visible = Some(true);
+        }
+
         Ok(())
     }
 
