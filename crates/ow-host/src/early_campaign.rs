@@ -36,6 +36,7 @@
 
 use std::collections::VecDeque;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use ow_assets::localization::GameTextCatalog;
 use ow_assets::scene::Scene;
@@ -43,7 +44,9 @@ use ow_assets::story_cast::{StoryActorArchetype, StoryAnimRole};
 use ow_assets::swf_movie::resolve_echo_portrait_url;
 use ow_core::{DetMap, DetSet};
 use ow_core::num::{atan2_f64, cos_f64, pow_f64, sin_f64, sqrt_f64};
+use ow_core::units::Rotator;
 use ow_mission::interactive::PLAYER_INTERACTION_DISTANCE;
+use ow_object::ids::ObjRef;
 use ow_object::prefix::PropertyPrefix;
 use ow_package::package::Package;
 use ow_package::props::{self, NoArrayTypes, PropEntry, PropValue};
@@ -56,8 +59,9 @@ use ow_save::{CampaignChapter, CampaignSaveState, MissionSaveStatus, encode_camp
 
 use crate::audio::DialogLineRequest;
 use crate::doors::{
-    Door, DoorLockState, DoorsState, StoryInteractEvent, StoryInteractable, StoryInteractableKind,
-    StoryInteractableState, StoryInteractablesState, TurretState, apply_events_to_doors,
+    Door, DoorLockState, DoorPhase, DoorsState, StoryInteractEvent, StoryInteractable,
+    StoryInteractableKind, StoryInteractableState, StoryInteractablesState, TurretState,
+    apply_events_to_doors,
 };
 use crate::loot::LootBeamVisual;
 use crate::fast_travel_station::{
@@ -74,6 +78,13 @@ use crate::loadout::{
 use crate::overlay::{BossIntroCardRuntime, BossIntroCardView, early_game_boss_intro_spec};
 use crate::story_kismet::{StoryKismetCommand, StoryKismetRunner, StoryKismetSignal};
 use crate::weapon::WeaponStats;
+use crate::world::matinee::DirectorCameraState;
+use crate::world::matinee::track::{
+    AkEventKey, AkEventTrack, AnimControlKey, AnimControlTrack, ColorScaleTrack, Curve,
+    DirectorCut, DirectorTrack, EventKey, EventTrack, FadeTrack, FloatCurve, FloatKey, Key, Mode,
+    MoveFrame, MoveTrack, RotMode, SlomoTrack, VisibilityAction, VisibilityCondition,
+    VisibilityKey, VisibilityTrack,
+};
 
 // ------------------------------------------------------------------------------------------------
 // Canonical early-campaign identifiers & UNVERIFIED host tuning constants
@@ -343,10 +354,17 @@ const VO_EP1_EYE_RIP_BLIND: &str = "Ak_Play_VO_Ep2_Pt1_16_live_Claptrap";
 
 /// Maximum number of `NextNodes` forward links retained per cooked AI move node.
 pub const MAX_MOVE_NODE_NEXT_LINKS: usize = 4;
-/// Maximum horizontal/3D edge length (uu) admitted for `PreviousNodes` / `NextNodes` links in
-/// [`reconstruct_move_node_path`], rejecting multi-thousand-uu designer catch-up overrides such as
-/// the `11,560 uu` `WillowAIMoveNode_72 -> _71` frozen-pond air-bridge (`UNVERIFIED` host bound).
-pub const MAX_LINK_HOP_DIST_UU: f64 = 1_800.0;
+/// Maximum horizontal/3D edge length (uu) admitted for `PreviousNodes` links in
+/// [`reconstruct_move_node_path`], retaining authored corridor hops such as `_1 -> _3`
+/// (`1,923.1 uu`) while rejecting multi-thousand-uu designer catch-up overrides such as the
+/// `11,560 uu` `WillowAIMoveNode_72 -> _71` frozen-pond air-bridge (`UNVERIFIED` host bound).
+pub const MAX_LINK_HOP_DIST_UU: f64 = 2_100.0;
+/// Minimum door `open_fraction` (`0.0..=1.0`) required before Claptrap may cross through a doorway
+/// without phasing through the closing/opening leaf (`UNVERIFIED` host clearance).
+const CLAPTRAP_DOOR_CLEARANCE_OPEN_FRAC: f32 = 0.85;
+/// Horizontal XY standoff radius (uu) around any non-open door center that holds Claptrap at the
+/// approach threshold (`CLAPTRAP_CYLINDER_RADIUS_UU + 90.0 = 130.0 uu`; `UNVERIFIED`).
+const CLAPTRAP_DOOR_CLEARANCE_RADIUS_UU: f64 = (CLAPTRAP_CYLINDER_RADIUS_UU as f64) + 90.0;
 /// Maximum number of `PreviousNodes` links retained per cooked AI move node.
 pub const MAX_MOVE_NODE_PREV_LINKS: usize = 4;
 /// Claptrap locomotion speed (`STANCE_Run`, uu/s; **UNVERIFIED** host heuristic).
@@ -564,6 +582,13 @@ pub struct EarlyCampaignActorPose {
     pub max_shield: f32,
     pub alive: bool,
     pub mission_giver_marker: Option<StoryNpcMarker>,
+    /// `true` when this pose is driven directly by a decoded UE3 Matinee track (e.g.
+    /// `InterpData_11`) and must bypass floor-snapping and `ground_offset_z_uu` subtraction
+    /// so skeletal mesh origin lands verbatim at `SkeletalMeshActor.Location` (`UNVERIFIED`).
+    pub matinee_driven: bool,
+    /// `true` when this actor is a non-combat cutscene prop or otherwise must NEVER populate
+    /// the boss health bar HUD (`p1.bossModule`) (`UNVERIFIED`).
+    pub suppress_boss_bar: bool,
 }
 
 /// Emitted when the player activates an unlocked physical [`LevelTravelPortal`], bundling the
@@ -1588,19 +1613,29 @@ pub fn reconstruct_move_node_path(
     };
 
     // Pass 1: Directed forward chain reconstruction from cooked `NextNodes` (`<= 3,500 uu`,
-    // authored patrol chains such as `_64 -> _71` = `3,167 uu`) + `PreviousNodes` strictly capped
-    // at `MAX_LINK_HOP_DIST_UU` (`1,800 uu`) so multi-thousand-uu designer catch-up overrides
-    // (e.g. `72 -> 71` = `11,560 uu` across the frozen pond) are never walked as straight chords.
+    // authored patrol chains such as `_64 -> _71` = `3,167 uu`) + `PreviousNodes` bounded by
+    // `MAX_LINK_HOP_DIST_UU` (`2,100 uu`, keeping `_1 -> _3` = `1,923 uu` while rejecting the
+    // `11,560 uu` frozen-pond air-bridge). Also bridge tiny (`<= 250 uu`) chain-endpoint handoffs
+    // (such as `_114 -> _21` = `91 uu`, `_54 -> _19` = `120 uu`, `_8 -> _7` = `178 uu`) without
+    // ever adding cross-room Euclidean chords (`_36 -> _19`, `Perch_29 -> _7`, `_23 -> _7`).
     const MAX_NEXT_NODE_LINK_DIST_UU: f64 = 3_500.0;
+    const TINY_HANDOFF_BRIDGE_DIST_UU: f64 = 250.0;
     let mut directed_adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
+    let mut in_deg = vec![0usize; n];
+    let mut out_deg = vec![0usize; n];
     let mut has_directed_links = false;
+    let mut directed_edges: DetSet<(usize, usize)> = DetSet::new();
     for (u, node) in nodes.iter().enumerate() {
         for &v_u16 in node.next_indices_slice() {
             let v = usize::from(v_u16);
             if v < n && u != v {
                 let d = dist_pos(node.location_uu, nodes[v].location_uu);
                 if d.is_finite() && d <= MAX_NEXT_NODE_LINK_DIST_UU {
-                    directed_adj[u].push((v, d * 0.85 + dz_abs(node.location_uu, nodes[v].location_uu) * 0.5));
+                    directed_adj[u].push((v, d * 0.50 + dz_abs(node.location_uu, nodes[v].location_uu) * 0.5));
+                    if directed_edges.insert((u, v)) {
+                        out_deg[u] += 1;
+                        in_deg[v] += 1;
+                    }
                     has_directed_links = true;
                 }
             }
@@ -1612,25 +1647,58 @@ pub fn reconstruct_move_node_path(
             if u < n && u != v {
                 let d = dist_pos(nodes[u].location_uu, node.location_uu);
                 if d.is_finite() && d <= MAX_LINK_HOP_DIST_UU {
-                    directed_adj[u].push((v, d + dz_abs(nodes[u].location_uu, node.location_uu) * 0.5));
+                    directed_adj[u].push((v, d * 0.65 + dz_abs(nodes[u].location_uu, node.location_uu) * 0.5));
+                    if directed_edges.insert((u, v)) {
+                        out_deg[u] += 1;
+                        in_deg[v] += 1;
+                    }
                     has_directed_links = true;
                 }
             }
         }
     }
-
-    let chosen_chain = if has_directed_links {
-        run_dijkstra(&directed_adj, direct_dist * 3.5 + 800.0)
-    } else {
-        None
+    for u in 0..n {
+        if out_deg[u] != 0 {
+            continue;
+        }
+        for v in 0..n {
+            if u == v || in_deg[v] != 0 {
+                continue;
+            }
+            let d_xy = dist_xy(nodes[u].location_uu, nodes[v].location_uu);
+            let d = dist_pos(nodes[u].location_uu, nodes[v].location_uu);
+            if d.is_finite() && d_xy.is_finite() && d_xy <= TINY_HANDOFF_BRIDGE_DIST_UU {
+                directed_adj[u].push((v, d + dz_abs(nodes[u].location_uu, nodes[v].location_uu) * 0.5 + 150.0));
+            }
+        }
     }
-    .or_else(|| {
-        // Pass 2: Grounded waypoint hops along discovered nodes, strongly preferring authored
-        // `NextNodes` (`<= 3,500 uu`) and bounded `PreviousNodes` (`<= 1,800 uu`) plus dense
-        // proximity hops with a vertical-delta penalty (`|dz| * 1.5`) so Claptrap follows the
-        // snow/road chain and bridges sub-chain boundaries cleanly (never taking 11,560 uu chords).
-        const MAX_PRIMARY_HOP_DIST_UU: f64 = 1_400.0;
-        const MAX_BRIDGE_HOP_DIST_UU: f64 = 2_400.0;
+
+    // Identify nodes in closed directed cycles (e.g. courtyard `Perch` patrol loops with no
+    // `out_deg == 0` sink) via reverse BFS from sinks so Pass 2 can exit a closed patrol loop
+    // into the next chain source (`Perch_4`) without allowing interior corridor nodes (`_36`,
+    // `Perch_29`, `_23`) that DO reach a sink to take cross-room wall shortcuts!
+    let mut rev_directed: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for &(u, v) in &directed_edges {
+        rev_directed[v].push(u);
+    }
+    let mut can_reach_sink = vec![false; n];
+    let mut sink_q: VecDeque<usize> = VecDeque::new();
+    for u in 0..n {
+        if out_deg[u] == 0 {
+            can_reach_sink[u] = true;
+            sink_q.push_back(u);
+        }
+    }
+    while let Some(v) = sink_q.pop_front() {
+        for &u in &rev_directed[v] {
+            if !can_reach_sink[u] {
+                can_reach_sink[u] = true;
+                sink_q.push_back(u);
+            }
+        }
+    }
+
+    let build_stitched_adj = |max_bridge_xy: f64, allow_source_or_sink_endpoints: bool| -> Vec<Vec<(usize, f64)>> {
         let mut hop_adj: Vec<Vec<(usize, f64)>> = vec![Vec::new(); n];
         for (u, node) in nodes.iter().enumerate() {
             for &v_u16 in node.next_indices_slice() {
@@ -1638,9 +1706,9 @@ pub fn reconstruct_move_node_path(
                 if v < n && u != v {
                     let d = dist_pos(node.location_uu, nodes[v].location_uu);
                     if d.is_finite() && d <= MAX_NEXT_NODE_LINK_DIST_UU {
-                        let w = d * 0.78 + dz_abs(node.location_uu, nodes[v].location_uu) * 1.5;
-                        hop_adj[u].push((v, w));
-                        hop_adj[v].push((u, w * 1.05));
+                        let dz = dz_abs(node.location_uu, nodes[v].location_uu);
+                        hop_adj[u].push((v, d * 0.55 + dz * 1.2));
+                        hop_adj[v].push((u, d * 0.95 + dz * 1.5));
                     }
                 }
             }
@@ -1649,33 +1717,85 @@ pub fn reconstruct_move_node_path(
                 if prev_u < n && prev_u != u {
                     let d = dist_pos(nodes[prev_u].location_uu, node.location_uu);
                     if d.is_finite() && d <= MAX_LINK_HOP_DIST_UU {
-                        let w = d * 0.85 + dz_abs(nodes[prev_u].location_uu, node.location_uu) * 1.5;
-                        hop_adj[prev_u].push((u, w));
-                        hop_adj[u].push((prev_u, w));
+                        let dz = dz_abs(nodes[prev_u].location_uu, node.location_uu);
+                        hop_adj[prev_u].push((u, d * 0.65 + dz * 1.2));
+                        hop_adj[u].push((prev_u, d * 1.00 + dz * 1.5));
                     }
                 }
             }
         }
+        // Only link chain endpoints (and sinkless cycle nodes) with a heavy bridge penalty
+        // (`d * 3.0 + 600.0`) so Dijkstra traverses every interior authored corridor
+        // (`_21 -> _1 -> _3 -> _6 -> _36 -> _91 -> _96 -> _54`, `Perch_4 -> Perch_29 -> _23 -> _0`,
+        // `Perch_3 -> _17 -> _8`). Allow short (`<= 260 uu`) corridor-junction handoffs into a
+        // directed chain source (`in_deg[v] == 0`, e.g. `_36 -> _107` = `240 uu` out of the igloo
+        // doorway into the open courtyard) while keeping cross-room chords (`_36 -> _19` = `727 uu`,
+        // `Perch_29 -> _7` = `1,382 uu`, `_23 -> _7` = `1,168 uu`) strictly forbidden!
+        const JUNCTION_HANDOFF_DIST_UU: f64 = 260.0;
         for u in 0..n {
-            for v in (u + 1)..n {
+            let u_is_sink = out_deg[u] == 0 || !can_reach_sink[u];
+            let u_is_source = in_deg[u] == 0;
+            for v in 0..n {
+                if u == v {
+                    continue;
+                }
+                let v_is_source = in_deg[v] == 0;
+                let v_is_sink = out_deg[v] == 0;
+                if !v_is_source && !v_is_sink {
+                    continue;
+                }
                 let d_xy = dist_xy(nodes[u].location_uu, nodes[v].location_uu);
                 let d = dist_pos(nodes[u].location_uu, nodes[v].location_uu);
-                if !d.is_finite() || !d_xy.is_finite() {
+                if !d.is_finite() || !d_xy.is_finite() || d_xy > max_bridge_xy {
                     continue;
                 }
                 let dz_pen = dz_abs(nodes[u].location_uu, nodes[v].location_uu) * 1.5;
-                if d_xy <= MAX_PRIMARY_HOP_DIST_UU {
-                    let w = d + dz_pen + 25.0;
+                if !u_is_sink && !u_is_source {
+                    // Interior node `u`: ONLY allow a short (`<= 260 uu`) step onto a chain source
+                    // (`in_deg[v] == 0`) at a doorway/courtyard junction.
+                    if v_is_source && d_xy <= JUNCTION_HANDOFF_DIST_UU {
+                        let w = d * 2.0 + dz_pen + 300.0;
+                        hop_adj[u].push((v, w));
+                    }
+                    continue;
+                }
+                if d_xy <= TINY_HANDOFF_BRIDGE_DIST_UU {
+                    // Tiny doorway/stage handoff between adjacent chain ends (e.g. `_19 <-> _54`,
+                    // `_114 -> _21`, `_8 -> _7`).
+                    let w = d * 1.5 + dz_pen + 200.0;
                     hop_adj[u].push((v, w));
-                    hop_adj[v].push((u, w));
-                } else if d_xy <= MAX_BRIDGE_HOP_DIST_UU {
-                    let w = d * 1.15 + dz_pen + 120.0;
+                } else if u_is_sink && v_is_source {
+                    // Directed chain sink (`out_deg == 0`) -> chain source (`in_deg == 0`) handoff.
+                    let w = d * 3.0 + dz_pen + 600.0;
                     hop_adj[u].push((v, w));
-                    hop_adj[v].push((u, w));
+                } else if allow_source_or_sink_endpoints {
+                    // Reverse-chain exit bridge (e.g. walking back out a dead-end chain head to
+                    // reach the next chain source) with extra penalty so forward sinks win first.
+                    let w = d * 3.5 + dz_pen + 900.0;
+                    hop_adj[u].push((v, w));
                 }
             }
         }
-        run_dijkstra(&hop_adj, direct_dist * 3.0 + 1_200.0)
+        hop_adj
+    };
+
+    let chosen_chain = if has_directed_links {
+        run_dijkstra(&directed_adj, direct_dist * 3.5 + 1_200.0)
+    } else {
+        None
+    }
+    .or_else(|| {
+        // Pass 2: Strict sink-to-source chain stitching (`<= 1,200 uu`) with heavy bridge penalty
+        // (`d * 3.0 + 600.0`) so interior nodes (`_36`, `Perch_29`, `_23`) never take wall shortcuts.
+        let hop_adj = build_stitched_adj(1_200.0, false);
+        run_dijkstra(&hop_adj, direct_dist * 6.0 + 6_000.0)
+    })
+    .or_else(|| {
+        // Pass 3: Widen endpoint-only bridges (allowing dead-end chain reversal such as exiting
+        // `_54 <- _96 <- _91 <- _36` out to courtyard perches, or longer snowfield gaps) while
+        // STILL forbidding interior-to-interior wall shortcuts!
+        let hop_adj = build_stitched_adj(2_400.0, true);
+        run_dijkstra(&hop_adj, direct_dist * 8.0 + 10_000.0)
     });
 
     let Some(chain) = chosen_chain else {
@@ -1695,14 +1815,15 @@ pub fn reconstruct_move_node_path(
     }
     raw_path.push(dest_uu);
 
-    // Subdivide any long authored road segment (`> MAX_LINK_HOP_DIST_UU`) into bounded grounded
-    // steps so every consecutive hop stays `<= 1,800 uu` for continuous terrain Z snapping.
+    // Subdivide any long authored road segment (`> 1,800 uu`) into bounded grounded steps so every
+    // consecutive hop stays `<= 1,800 uu` for continuous terrain Z snapping.
+    const MAX_SUBDIVIDE_HOP_UU: f64 = 1_800.0;
     let mut path = Vec::with_capacity(raw_path.len());
     let mut prev = start_uu;
     for wp in raw_path {
         let seg_xy = dist_xy(prev, wp);
-        if seg_xy.is_finite() && seg_xy > MAX_LINK_HOP_DIST_UU {
-            let slices = (seg_xy / MAX_LINK_HOP_DIST_UU).ceil() as usize;
+        if seg_xy.is_finite() && seg_xy > MAX_SUBDIVIDE_HOP_UU {
+            let slices = (seg_xy / MAX_SUBDIVIDE_HOP_UU).ceil() as usize;
             let slices = slices.clamp(2, 16);
             for k in 1..slices {
                 let t = (k as f64) / (slices as f64);
@@ -3039,6 +3160,946 @@ pub fn discover_cooked_chapter1_anchors(scene: &Scene) -> CookedChapter1Anchors 
     candidates.finalize()
 }
 
+/// Sentinel [`ObjRef`] used when constructing [`DirectorCameraState`] from a package-decoded
+/// [`CookedEyeRipMatinee`] outside a live `ow_vm::Vm` heap (`PlayDrawer::set_matinee_director_camera`
+/// only reads `location`, `rotation`, `fov_angle_deg`, `fade_alpha`, `color_scale`, `camera_group`,
+/// and `transition_time`; **UNVERIFIED** host presentation handoff).
+fn matinee_camera_sentinel_obj_ref() -> ObjRef {
+    static SENTINEL: OnceLock<ObjRef> = OnceLock::new();
+    *SENTINEL.get_or_init(|| {
+        let mut space = ow_object::heap::ObjectSpace::new();
+        let cam_cls = space
+            .classes
+            .define("Engine.CameraActor", None, Vec::new())
+            .expect("define sentinel Engine.CameraActor");
+        space
+            .alloc(
+                cam_cls,
+                "CookedMatineeDirectorCamera",
+                None,
+                ow_object::heap::Origin::Runtime,
+            )
+            .expect("allocate sentinel director camera ObjRef")
+    })
+}
+
+/// Converts a UE3 [`Rotator`] yaw (`65536` units = `TAU` radians) to finite `f32` radians.
+fn rotator_yaw_to_rad(rot: Rotator) -> f32 {
+    let rad = (f64::from(rot.yaw) * std::f64::consts::TAU / 65536.0) as f32;
+    if rad.is_finite() { rad } else { 0.0 }
+}
+
+/// Evaluates whether an actor governed by an optional [`VisibilityTrack`] is visible at Matinee
+/// time `t` (replaying ordered `Show` / `Hide` / `Toggle` keys up to `t`; **UNVERIFIED**).
+fn eval_visibility_track_at(track: Option<&VisibilityTrack>, t: f32) -> bool {
+    let Some(track) = track else {
+        return true;
+    };
+    if track.keys.is_empty() {
+        return true;
+    }
+    let mut visible = !matches!(track.keys.first().map(|k| k.action), Some(VisibilityAction::Show));
+    for key in &track.keys {
+        if key.time <= t {
+            match key.action {
+                VisibilityAction::Show => visible = true,
+                VisibilityAction::Hide => visible = false,
+                VisibilityAction::Toggle => visible = !visible,
+            }
+        }
+    }
+    visible
+}
+
+/// One decoded camera group (`Camera`, `Camera2`, `Camera3`) inside [`CookedEyeRipMatinee`]
+/// (`Glacial_Dynamic.upk` `InterpData_11`; live runtime parity **UNVERIFIED**).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CookedMatineeCameraGroup {
+    pub group_name: String,
+    pub move_track: MoveTrack,
+    pub fov_curve: FloatCurve,
+}
+
+/// One decoded skeletal actor group (`ClapTrap` or `Bullymong`) inside [`CookedEyeRipMatinee`]
+/// (`Glacial_Dynamic.upk` `InterpData_11`; live runtime parity **UNVERIFIED**).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CookedMatineeActorGroup {
+    pub group_name: String,
+    pub move_track: MoveTrack,
+    pub anim_track: Option<AnimControlTrack>,
+    pub visibility_track: Option<VisibilityTrack>,
+    pub ak_events: Vec<AkEventTrack>,
+}
+
+/// Dynamically decoded Chapter 1 (`Glacial_Dynamic.upk` `InterpData_11`) Knuckle Dragger Eye-Rip
+/// Matinee sequence using [`crate::world::matinee::track`] types with zero hardcoded coordinates
+/// or export indices (live runtime parity **UNVERIFIED**).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CookedEyeRipMatinee {
+    pub interp_length_sec: f32,
+    pub director_group_name: String,
+    pub director: DirectorTrack,
+    pub events: EventTrack,
+    pub slomo: SlomoTrack,
+    pub fade: FadeTrack,
+    pub color_scale: ColorScaleTrack,
+    pub cameras: Vec<CookedMatineeCameraGroup>,
+    pub claptrap: CookedMatineeActorGroup,
+    pub bullymong: CookedMatineeActorGroup,
+}
+
+impl CookedEyeRipMatinee {
+    /// Returns Claptrap's Matinee world-space origin at `t = 0.0` if finite.
+    pub fn claptrap_start_pos_uu(&self) -> Option<[f32; 3]> {
+        let (pos, _) = self.claptrap.move_track.key_pose(0.0);
+        is_finite_vec3(pos).then_some(pos)
+    }
+
+    /// Returns Claptrap's Matinee world-space yaw (radians) at `t = 0.0`.
+    pub fn claptrap_start_yaw_rad(&self) -> f32 {
+        let (_, rot) = self.claptrap.move_track.key_pose(0.0);
+        rotator_yaw_to_rad(rot)
+    }
+
+    /// Returns the timestamp (seconds) of the `ToggleEyeOff` event key, falling back to
+    /// [`EYE_RIP_TOGGLE_EYE_OFF_SEC`] if absent.
+    pub fn toggle_eye_off_time_sec(&self) -> f32 {
+        self.events
+            .keys
+            .iter()
+            .find(|k| k.event_name.eq_ignore_ascii_case("ToggleEyeOff") && k.time.is_finite())
+            .map(|k| k.time)
+            .unwrap_or(EYE_RIP_TOGGLE_EYE_OFF_SEC)
+    }
+
+    /// Evaluates the active `InterpTrackDirector` camera group index (`0`, `1`, `2`, ...) at `t`.
+    pub fn active_camera_index_at(&self, t: f32) -> u8 {
+        let (cam_group, _) = self.selected_cut_at(t);
+        self.director
+            .cuts
+            .iter()
+            .position(|c| c.target_cam_group.eq_ignore_ascii_case(&cam_group))
+            .map(|i| i.min(u8::MAX as usize) as u8)
+            .unwrap_or(0)
+    }
+
+    fn selected_cut_at(&self, t: f32) -> (String, f32) {
+        let safe_t = if t.is_finite() { t.max(0.0) } else { 0.0 };
+        let (mut group, mut transition) =
+            self.director.cut_at_time(safe_t, &self.director_group_name);
+        // `DirectorTrack::cut_at_time` uses strict `new_pos > first.time`; at `t == first.time`
+        // (notably `t = 0.0` on `InterpData_11`), resolve the initial `CutTrack[0]` camera group
+        // directly so frame 0 renders through `Camera` instead of missing a cut.
+        if group.eq_ignore_ascii_case(&self.director_group_name)
+            && let Some(first) = self.director.cuts.first()
+            && first.time <= safe_t + 1e-4
+        {
+            group = first.target_cam_group.clone();
+            transition = first.transition_time;
+        }
+        (group, transition)
+    }
+
+    /// Evaluates the active [`DirectorCameraState`] (active camera group's `MoveTrack` + `FOVAngle`
+    /// + `FadeTrack` + `ColorScaleTrack`) at Matinee time `t`, ready to pipe directly into
+    /// `PlayDrawer::set_matinee_director_camera` (**UNVERIFIED**).
+    pub fn director_camera_at(&self, t: f32) -> Option<DirectorCameraState> {
+        let safe_t = if t.is_finite() {
+            t.clamp(0.0, self.interp_length_sec.max(0.0))
+        } else {
+            0.0
+        };
+        let (cam_group, transition_time) = self.selected_cut_at(safe_t);
+        let cam = self
+            .cameras
+            .iter()
+            .find(|c| c.group_name.eq_ignore_ascii_case(&cam_group))
+            .or_else(|| self.cameras.first())?;
+        let (location, rotation) = cam.move_track.key_pose(safe_t);
+        if !is_finite_vec3(location) {
+            return None;
+        }
+        let fov_angle_deg = if cam.fov_curve.keys.is_empty() {
+            None
+        } else {
+            let fov = cam.fov_curve.eval_or(safe_t, 70.0);
+            (fov.is_finite() && fov > 0.0).then_some(fov)
+        };
+        let fade_alpha = (!self.fade.curve.keys.is_empty()).then(|| self.fade.eval_alpha(safe_t));
+        let color_scale =
+            (!self.color_scale.curve.keys.is_empty()).then(|| self.color_scale.eval_scale(safe_t));
+        Some(DirectorCameraState {
+            view_target: matinee_camera_sentinel_obj_ref(),
+            camera_group: cam.group_name.clone(),
+            transition_time: if transition_time.is_finite() && transition_time >= 0.0 {
+                transition_time
+            } else {
+                0.0
+            },
+            location,
+            rotation,
+            fov_angle_deg,
+            fade_alpha,
+            color_scale,
+        })
+    }
+
+    /// Evaluates `(world_pos_uu, yaw_rad, visible, anim_time_sec)` for one Matinee actor group at
+    /// time `t`.
+    fn eval_actor_group(group: &CookedMatineeActorGroup, t: f32) -> ([f32; 3], f32, bool, f32) {
+        let safe_t = if t.is_finite() { t.max(0.0) } else { 0.0 };
+        let (pos, rot) = group.move_track.key_pose(safe_t);
+        let yaw = rotator_yaw_to_rad(rot);
+        let visible = eval_visibility_track_at(group.visibility_track.as_ref(), safe_t);
+        let anim_time_sec = group
+            .anim_track
+            .as_ref()
+            .and_then(|tr| tr.eval_at(safe_t).map(|(_, time_sec, _, _)| time_sec))
+            .unwrap_or_else(|| {
+                let start = group
+                    .anim_track
+                    .as_ref()
+                    .and_then(|tr| tr.keys.first().map(|k| k.start_time))
+                    .unwrap_or(0.5);
+                (safe_t - start).max(0.0)
+            });
+        (pos, yaw, visible, anim_time_sec)
+    }
+
+    /// Evaluates Claptrap's `(world_pos_uu, yaw_rad, visible, anim_time_sec)` at Matinee time `t`.
+    pub fn claptrap_pose_at(&self, t: f32) -> ([f32; 3], f32, bool, f32) {
+        Self::eval_actor_group(&self.claptrap, t)
+    }
+
+    /// Evaluates Knuckle Dragger's `(world_pos_uu, yaw_rad, visible, anim_time_sec)` at Matinee
+    /// time `t`.
+    pub fn bullymong_pose_at(&self, t: f32) -> ([f32; 3], f32, bool, f32) {
+        Self::eval_actor_group(&self.bullymong, t)
+    }
+
+    /// Returns the timestamp (seconds) of the first `AkEventTrack` key whose event name matches
+    /// `needle` (case-insensitive substring or exact match) across the Claptrap and Bullymong
+    /// groups.
+    pub fn ak_event_time_sec(&self, needle: &str) -> Option<f32> {
+        let needle_lower = needle.to_ascii_lowercase();
+        for group in [&self.bullymong, &self.claptrap] {
+            for track in &group.ak_events {
+                for key in &track.keys {
+                    if key.time.is_finite()
+                        && key.event_name.to_ascii_lowercase().contains(&needle_lower)
+                    {
+                        return Some(key.time);
+                    }
+                }
+            }
+        }
+        None
+    }
+}
+
+struct MatineeTrackArrayTyper;
+
+impl props::ArrayTyper for MatineeTrackArrayTyper {
+    fn element(
+        &self,
+        scope: &props::ArrayScope<'_>,
+        property: &str,
+    ) -> Option<props::ElementType> {
+        match property {
+            "InterpGroups" | "InterpTracks" | "GroupAnimSets" | "SubTracks" => {
+                Some(props::ElementType::Object)
+            }
+            "CutTrack" => Some(props::ElementType::Struct("DirectorTrackCut".to_string())),
+            "EventTrack" => Some(props::ElementType::Struct("EventTrackKey".to_string())),
+            "VisibilityTrack" => Some(props::ElementType::Struct("VisibilityTrackKey".to_string())),
+            "AnimSeqs" => Some(props::ElementType::Struct("AnimControlTrackKey".to_string())),
+            "AkEvents" => Some(props::ElementType::Struct("AkEventTrackKey".to_string())),
+            "Points" if scope.owner.eq_ignore_ascii_case("InterpCurveVector") => {
+                Some(props::ElementType::Struct("InterpCurvePointVector".to_string()))
+            }
+            "Points" if scope.owner.eq_ignore_ascii_case("InterpCurveFloat") => {
+                Some(props::ElementType::Struct("InterpCurvePointFloat".to_string()))
+            }
+            "Points" if scope.owner.eq_ignore_ascii_case("InterpLookupTrack") => {
+                Some(props::ElementType::Struct("InterpLookupPoint".to_string()))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn read_matinee_props(pkg: &Package, export_idx: i32) -> Option<Vec<PropEntry>> {
+    props::read_tagged(
+        pkg,
+        export_idx,
+        PropertyPrefix::Ordinary.bytes(),
+        &MatineeTrackArrayTyper,
+    )
+    .or_else(|_| {
+        props::read_tagged(
+            pkg,
+            export_idx,
+            PropertyPrefix::Ordinary.bytes(),
+            &NoArrayTypes,
+        )
+    })
+    .ok()
+    .map(|s| s.entries)
+}
+
+fn prop_entry<'a>(entries: &'a [PropEntry], name: &str) -> Option<&'a PropValue> {
+    entries
+        .iter()
+        .find(|e| e.name.eq_ignore_ascii_case(name))
+        .map(|e| &e.value)
+}
+
+fn prop_bool(entries: &[PropEntry], name: &str, default: bool) -> bool {
+    match prop_entry(entries, name) {
+        Some(PropValue::Bool(b)) => *b,
+        _ => default,
+    }
+}
+
+fn prop_float(entries: &[PropEntry], name: &str, default: f32) -> f32 {
+    match prop_entry(entries, name) {
+        Some(PropValue::Float(f)) if f.is_finite() => *f,
+        _ => default,
+    }
+}
+
+fn prop_name_or_str(entries: &[PropEntry], name: &str) -> String {
+    match prop_entry(entries, name) {
+        Some(PropValue::Name(s) | PropValue::Str(s))
+            if !s.is_empty() && !s.eq_ignore_ascii_case("None") =>
+        {
+            s.clone()
+        }
+        _ => String::new(),
+    }
+}
+
+fn decode_interp_mode(val: Option<&PropValue>) -> Mode {
+    match val {
+        Some(PropValue::Enum(name)) => match name.as_str() {
+            "CIM_Constant" => Mode::Constant,
+            "CIM_CurveAuto" | "CIM_CurveUser" | "CIM_CurveBreak" | "CIM_CurveAutoClamped" => {
+                Mode::Curve
+            }
+            _ => Mode::Linear,
+        },
+        Some(PropValue::Byte(b)) => match *b {
+            2 => Mode::Constant,
+            1 | 3 | 4 | 5 => Mode::Curve,
+            _ => Mode::Linear,
+        },
+        _ => Mode::Linear,
+    }
+}
+
+fn decode_interp_method_broken(fields: &[PropEntry]) -> bool {
+    match prop_entry(fields, "InterpMethod") {
+        Some(PropValue::Enum(name)) => name == "IMT_UseBrokenTangentEval",
+        Some(PropValue::Byte(2)) => true,
+        _ => false,
+    }
+}
+
+fn decode_vector_curve(entries: &[PropEntry], name: &str) -> Curve {
+    let Some(PropValue::Struct { fields, .. }) = prop_entry(entries, name) else {
+        return Curve::default();
+    };
+    let broken = decode_interp_method_broken(fields);
+    let mut keys = Vec::new();
+    if let Some(PropValue::Array(points)) = prop_entry(fields, "Points") {
+        for pt in points {
+            let PropValue::Struct { fields: pf, .. } = pt else {
+                continue;
+            };
+            let time = prop_float(pf, "InVal", 0.0);
+            let value = prop_entry(pf, "OutVal")
+                .and_then(prop_value_as_vec3)
+                .unwrap_or([0.0; 3]);
+            let arrive = prop_entry(pf, "ArriveTangent")
+                .and_then(prop_value_as_vec3)
+                .unwrap_or([0.0; 3]);
+            let leave = prop_entry(pf, "LeaveTangent")
+                .and_then(prop_value_as_vec3)
+                .unwrap_or([0.0; 3]);
+            let mode = decode_interp_mode(prop_entry(pf, "InterpMode"));
+            keys.push(Key {
+                time,
+                value,
+                arrive,
+                leave,
+                mode,
+            });
+        }
+    }
+    keys.sort_by(|a, b| a.time.total_cmp(&b.time));
+    Curve { keys, broken }
+}
+
+fn decode_float_curve(entries: &[PropEntry], name: &str) -> FloatCurve {
+    let Some(PropValue::Struct { fields, .. }) = prop_entry(entries, name) else {
+        return FloatCurve::default();
+    };
+    let broken = decode_interp_method_broken(fields);
+    let mut keys = Vec::new();
+    if let Some(PropValue::Array(points)) = prop_entry(fields, "Points") {
+        for pt in points {
+            let PropValue::Struct { fields: pf, .. } = pt else {
+                continue;
+            };
+            let time = prop_float(pf, "InVal", 0.0);
+            let value = prop_float(pf, "OutVal", 0.0);
+            let arrive = prop_float(pf, "ArriveTangent", 0.0);
+            let leave = prop_float(pf, "LeaveTangent", 0.0);
+            let mode = decode_interp_mode(prop_entry(pf, "InterpMode"));
+            keys.push(FloatKey {
+                time,
+                value,
+                arrive,
+                leave,
+                mode,
+            });
+        }
+    }
+    keys.sort_by(|a, b| a.time.total_cmp(&b.time));
+    FloatCurve { keys, broken }
+}
+
+fn decode_move_track(entries: &[PropEntry]) -> MoveTrack {
+    let frame = match prop_entry(entries, "MoveFrame") {
+        Some(PropValue::Enum(s)) if s == "IMF_RelativeToInitial" => MoveFrame::RelativeToInitial,
+        Some(PropValue::Byte(1)) => MoveFrame::RelativeToInitial,
+        _ => MoveFrame::World,
+    };
+    let rot_mode = match prop_entry(entries, "RotMode") {
+        Some(PropValue::Enum(s)) if s == "IMR_Ignore" => RotMode::Ignore,
+        Some(PropValue::Byte(1)) => RotMode::Ignore,
+        _ => RotMode::Keyframed,
+    };
+    MoveTrack {
+        position: decode_vector_curve(entries, "PosTrack"),
+        euler: decode_vector_curve(entries, "EulerTrack"),
+        frame,
+        rot_mode,
+        disable_movement: prop_bool(entries, "bDisableMovement", false),
+        use_quat_interpolation: prop_bool(entries, "bUseQuatInterpolation", false),
+    }
+}
+
+fn decode_director_track(entries: &[PropEntry]) -> DirectorTrack {
+    let mut cuts = Vec::new();
+    if let Some(PropValue::Array(items)) = prop_entry(entries, "CutTrack") {
+        for item in items {
+            let PropValue::Struct { fields, .. } = item else {
+                continue;
+            };
+            let time = prop_float(fields, "Time", 0.0);
+            let transition_time = prop_float(fields, "TransitionTime", 0.0);
+            let target_cam_group = prop_name_or_str(fields, "TargetCamGroup");
+            if !target_cam_group.is_empty() {
+                cuts.push(DirectorCut {
+                    time,
+                    transition_time,
+                    target_cam_group,
+                });
+            }
+        }
+    }
+    cuts.sort_by(|a, b| a.time.total_cmp(&b.time));
+    DirectorTrack {
+        cuts,
+        simulate_camera_cuts_on_clients: prop_bool(entries, "bSimulateCameraCutsOnClients", false),
+    }
+}
+
+fn decode_event_track(entries: &[PropEntry]) -> EventTrack {
+    let mut keys = Vec::new();
+    if let Some(PropValue::Array(items)) = prop_entry(entries, "EventTrack") {
+        for item in items {
+            let PropValue::Struct { fields, .. } = item else {
+                continue;
+            };
+            let time = prop_float(fields, "Time", 0.0);
+            let event_name = prop_name_or_str(fields, "EventName");
+            if !event_name.is_empty() {
+                keys.push(EventKey { time, event_name });
+            }
+        }
+    }
+    keys.sort_by(|a, b| a.time.total_cmp(&b.time));
+    EventTrack {
+        keys,
+        fire_forwards: prop_bool(entries, "bFireEventsWhenForwards", true),
+        fire_backwards: prop_bool(entries, "bFireEventsWhenBackwards", true),
+        fire_jumping_forwards: prop_bool(entries, "bFireEventsWhenJumpingForwards", false),
+    }
+}
+
+fn decode_visibility_track(entries: &[PropEntry]) -> VisibilityTrack {
+    let mut keys = Vec::new();
+    if let Some(PropValue::Array(items)) = prop_entry(entries, "VisibilityTrack") {
+        for item in items {
+            let PropValue::Struct { fields, .. } = item else {
+                continue;
+            };
+            let time = prop_float(fields, "Time", 0.0);
+            let action = match prop_entry(fields, "Action") {
+                Some(PropValue::Enum(s)) if s == "EVTA_Show" => VisibilityAction::Show,
+                Some(PropValue::Enum(s)) if s == "EVTA_Toggle" => VisibilityAction::Toggle,
+                Some(PropValue::Byte(1)) => VisibilityAction::Show,
+                Some(PropValue::Byte(2)) => VisibilityAction::Toggle,
+                _ => VisibilityAction::Hide,
+            };
+            let active_condition = match prop_entry(fields, "ActiveCondition") {
+                Some(PropValue::Enum(s)) if s == "EVTC_GoreEnabled" => {
+                    VisibilityCondition::GoreEnabled
+                }
+                Some(PropValue::Enum(s)) if s == "EVTC_GoreDisabled" => {
+                    VisibilityCondition::GoreDisabled
+                }
+                Some(PropValue::Byte(1)) => VisibilityCondition::GoreEnabled,
+                Some(PropValue::Byte(2)) => VisibilityCondition::GoreDisabled,
+                _ => VisibilityCondition::Always,
+            };
+            keys.push(VisibilityKey {
+                time,
+                action,
+                active_condition,
+            });
+        }
+    }
+    keys.sort_by(|a, b| a.time.total_cmp(&b.time));
+    VisibilityTrack {
+        keys,
+        fire_forwards: prop_bool(entries, "bFireEventsWhenForwards", true),
+        fire_backwards: prop_bool(entries, "bFireEventsWhenBackwards", true),
+        fire_jumping_forwards: prop_bool(entries, "bFireEventsWhenJumpingForwards", false),
+    }
+}
+
+fn decode_anim_control_track(entries: &[PropEntry]) -> AnimControlTrack {
+    let mut keys = Vec::new();
+    if let Some(PropValue::Array(items)) = prop_entry(entries, "AnimSeqs") {
+        for item in items {
+            let PropValue::Struct { fields, .. } = item else {
+                continue;
+            };
+            let start_time = prop_float(fields, "StartTime", 0.0);
+            let seq_name = prop_name_or_str(fields, "AnimSeqName");
+            if seq_name.is_empty() {
+                continue;
+            }
+            keys.push(AnimControlKey {
+                start_time,
+                seq_name,
+                start_offset: prop_float(fields, "AnimStartOffset", 0.0),
+                end_offset: prop_float(fields, "AnimEndOffset", 0.0),
+                play_rate: prop_float(fields, "AnimPlayRate", 1.0),
+                looping: prop_bool(fields, "bLooping", false),
+                reverse: prop_bool(fields, "bReverse", false),
+            });
+        }
+    }
+    keys.sort_by(|a, b| a.start_time.total_cmp(&b.start_time));
+    AnimControlTrack {
+        keys,
+        slot_name: prop_name_or_str(entries, "SlotName"),
+        enable_root_motion: prop_bool(entries, "bEnableRootMotion", false),
+    }
+}
+
+fn decode_ak_event_track(pkg: &Package, entries: &[PropEntry]) -> AkEventTrack {
+    let mut keys = Vec::new();
+    if let Some(PropValue::Array(items)) = prop_entry(entries, "AkEvents") {
+        for item in items {
+            let PropValue::Struct { fields, .. } = item else {
+                continue;
+            };
+            let time = prop_float(fields, "Time", 0.0);
+            let event_name = match prop_entry(fields, "Event") {
+                Some(PropValue::Object(r)) if *r != 0 => pkg
+                    .path_of(*r)
+                    .ok()
+                    .map(|p| p.rsplit('.').next().unwrap_or(&p).to_string())
+                    .unwrap_or_default(),
+                Some(PropValue::Name(s) | PropValue::Str(s))
+                    if !s.eq_ignore_ascii_case("None") =>
+                {
+                    s.clone()
+                }
+                _ => String::new(),
+            };
+            if !event_name.is_empty() {
+                keys.push(AkEventKey { time, event_name });
+            }
+        }
+    }
+    keys.sort_by(|a, b| a.time.total_cmp(&b.time));
+    AkEventTrack { keys }
+}
+
+fn try_decode_eye_rip_interp_data(pkg: &Package, interp_data_idx: i32) -> Option<CookedEyeRipMatinee> {
+    let data_entries = read_matinee_props(pkg, interp_data_idx)?;
+    let interp_length_sec = prop_float(&data_entries, "InterpLength", EYE_RIP_CUTSCENE_DURATION_SEC);
+    if !interp_length_sec.is_finite() || interp_length_sec <= 0.0 {
+        return None;
+    }
+    let group_refs = anchor_prop_object_refs(&data_entries, "InterpGroups");
+    if group_refs.is_empty() {
+        return None;
+    }
+
+    struct DecodedGroup {
+        group_name: String,
+        is_director: bool,
+        move_track: Option<MoveTrack>,
+        fov_curve: FloatCurve,
+        director_track: Option<DirectorTrack>,
+        event_track: Option<EventTrack>,
+        slomo_track: Option<SlomoTrack>,
+        fade_track: Option<FadeTrack>,
+        color_scale_track: Option<ColorScaleTrack>,
+        anim_track: Option<AnimControlTrack>,
+        visibility_track: Option<VisibilityTrack>,
+        ak_events: Vec<AkEventTrack>,
+    }
+
+    let mut groups: Vec<DecodedGroup> = Vec::new();
+    for g_idx in group_refs {
+        if g_idx <= 0 {
+            continue;
+        }
+        let Ok(g_exp) = pkg.object(g_idx) else {
+            continue;
+        };
+        let Ok(g_class_path) = pkg.path_of(g_exp.class) else {
+            continue;
+        };
+        let g_class = g_class_path.rsplit('.').next().unwrap_or(&g_class_path);
+        let Some(g_entries) = read_matinee_props(pkg, g_idx) else {
+            continue;
+        };
+        let mut group_name = prop_name_or_str(&g_entries, "GroupName");
+        if group_name.is_empty() {
+            group_name = pkg
+                .path_of(g_idx)
+                .ok()
+                .map(|p| p.rsplit('.').next().unwrap_or(&p).to_string())
+                .unwrap_or_default();
+        }
+        let is_director = g_class.eq_ignore_ascii_case("InterpGroupDirector");
+        let mut decoded = DecodedGroup {
+            group_name,
+            is_director,
+            move_track: None,
+            fov_curve: FloatCurve::default(),
+            director_track: None,
+            event_track: None,
+            slomo_track: None,
+            fade_track: None,
+            color_scale_track: None,
+            anim_track: None,
+            visibility_track: None,
+            ak_events: Vec::new(),
+        };
+
+        for t_idx in anchor_prop_object_refs(&g_entries, "InterpTracks") {
+            if t_idx <= 0 {
+                continue;
+            }
+            let Ok(t_exp) = pkg.object(t_idx) else {
+                continue;
+            };
+            let Ok(t_class_path) = pkg.path_of(t_exp.class) else {
+                continue;
+            };
+            let t_class = t_class_path.rsplit('.').next().unwrap_or(&t_class_path);
+            let Some(t_entries) = read_matinee_props(pkg, t_idx) else {
+                continue;
+            };
+            // Respect `TrackGate`: skip disabled or recording tracks (e.g. `InterpTrackMove_9`
+            // on `Camera3`, which has `bDisableTrack = true`).
+            if prop_bool(&t_entries, "bDisableTrack", false)
+                || prop_bool(&t_entries, "bIsRecording", false)
+            {
+                continue;
+            }
+            match t_class {
+                "InterpTrackDirector" => {
+                    decoded.director_track = Some(decode_director_track(&t_entries));
+                }
+                "InterpTrackEvent" => {
+                    decoded.event_track = Some(decode_event_track(&t_entries));
+                }
+                "InterpTrackSlomo" => {
+                    decoded.slomo_track = Some(SlomoTrack {
+                        curve: decode_float_curve(&t_entries, "FloatTrack"),
+                    });
+                }
+                "InterpTrackFade" => {
+                    decoded.fade_track = Some(FadeTrack {
+                        curve: decode_float_curve(&t_entries, "FloatTrack"),
+                        persist_fade: prop_bool(&t_entries, "bPersistFade", false),
+                    });
+                }
+                "InterpTrackColorScale" => {
+                    decoded.color_scale_track = Some(ColorScaleTrack {
+                        curve: decode_vector_curve(&t_entries, "VectorTrack"),
+                    });
+                }
+                "InterpTrackMove" => {
+                    let mv = decode_move_track(&t_entries);
+                    if decoded.move_track.is_none() || !mv.position.keys.is_empty() {
+                        decoded.move_track = Some(mv);
+                    }
+                }
+                "InterpTrackFloatProp" => {
+                    if prop_name_or_str(&t_entries, "PropertyName")
+                        .eq_ignore_ascii_case("FOVAngle")
+                    {
+                        decoded.fov_curve = decode_float_curve(&t_entries, "FloatTrack");
+                    }
+                }
+                "InterpTrackVisibility" => {
+                    decoded.visibility_track = Some(decode_visibility_track(&t_entries));
+                }
+                "InterpTrackAnimControl" => {
+                    decoded.anim_track = Some(decode_anim_control_track(&t_entries));
+                }
+                "InterpTrackAkEvent" => {
+                    decoded.ak_events.push(decode_ak_event_track(pkg, &t_entries));
+                }
+                _ => {}
+            }
+        }
+        groups.push(decoded);
+    }
+
+    // Identify the Eye-Rip ambush `InterpData` purely by its authored AnimSeqs / EventTrack
+    // signature (zero hardcoded export indices or coordinates!).
+    let has_anim_seq = |g: &DecodedGroup, expected: &str| -> bool {
+        g.anim_track.as_ref().is_some_and(|tr| {
+            tr.keys
+                .iter()
+                .any(|k| k.seq_name.eq_ignore_ascii_case(expected))
+        })
+    };
+    let has_toggle_eye_off = groups.iter().any(|g| {
+        g.event_track.as_ref().is_some_and(|ev| {
+            ev.keys
+                .iter()
+                .any(|k| k.event_name.eq_ignore_ascii_case("ToggleEyeOff"))
+        })
+    });
+
+    let claptrap_idx = groups
+        .iter()
+        .position(|g| has_anim_seq(g, "Titlecard_Knuckledragger_Claptrap"))
+        .or_else(|| {
+            has_toggle_eye_off.then(|| {
+                groups.iter().position(|g| {
+                    !g.is_director
+                        && g.move_track.is_some()
+                        && g.group_name.to_ascii_lowercase().contains("claptrap")
+                })
+            })?
+        })?;
+    let bullymong_idx = groups
+        .iter()
+        .position(|g| has_anim_seq(g, "Titlecard_Knuckledragger"))
+        .or_else(|| {
+            has_toggle_eye_off.then(|| {
+                groups.iter().position(|g| {
+                    !g.is_director
+                        && g.move_track.is_some()
+                        && (g.group_name.to_ascii_lowercase().contains("bullymong")
+                            || g.group_name.to_ascii_lowercase().contains("knuckle"))
+                })
+            })?
+        })?;
+    if claptrap_idx == bullymong_idx {
+        return None;
+    }
+
+    let dir_group = groups
+        .iter()
+        .find(|g| g.is_director || g.director_track.is_some());
+    let director_group_name = dir_group
+        .map(|g| g.group_name.clone())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "DirGroup".to_string());
+    let director = dir_group
+        .and_then(|g| g.director_track.clone())
+        .unwrap_or(DirectorTrack {
+            cuts: Vec::new(),
+            simulate_camera_cuts_on_clients: false,
+        });
+    let events = dir_group
+        .and_then(|g| g.event_track.clone())
+        .or_else(|| groups.iter().find_map(|g| g.event_track.clone()))
+        .unwrap_or(EventTrack {
+            keys: Vec::new(),
+            fire_forwards: true,
+            fire_backwards: true,
+            fire_jumping_forwards: false,
+        });
+    let slomo = dir_group
+        .and_then(|g| g.slomo_track.clone())
+        .unwrap_or(SlomoTrack {
+            curve: FloatCurve::default(),
+        });
+    let fade = dir_group
+        .and_then(|g| g.fade_track.clone())
+        .unwrap_or(FadeTrack {
+            curve: FloatCurve::default(),
+            persist_fade: false,
+        });
+    let color_scale = dir_group
+        .and_then(|g| g.color_scale_track.clone())
+        .unwrap_or(ColorScaleTrack {
+            curve: Curve::default(),
+        });
+
+    let cut_cam_names: Vec<String> = director
+        .cuts
+        .iter()
+        .map(|c| c.target_cam_group.to_ascii_lowercase())
+        .collect();
+    let mut cameras = Vec::new();
+    for (idx, g) in groups.iter().enumerate() {
+        if g.is_director || idx == claptrap_idx || idx == bullymong_idx {
+            continue;
+        }
+        let name_lower = g.group_name.to_ascii_lowercase();
+        let is_cut_cam = cut_cam_names.iter().any(|n| n == &name_lower)
+            || (cut_cam_names.is_empty() && name_lower.starts_with("camera"));
+        if is_cut_cam
+            && let Some(move_track) = g.move_track.clone()
+            && !move_track.position.keys.is_empty()
+        {
+            cameras.push(CookedMatineeCameraGroup {
+                group_name: g.group_name.clone(),
+                move_track,
+                fov_curve: g.fov_curve.clone(),
+            });
+        }
+    }
+
+    let ct_g = &groups[claptrap_idx];
+    let bm_g = &groups[bullymong_idx];
+    let claptrap_move = ct_g.move_track.clone()?;
+    let bullymong_move = bm_g.move_track.clone()?;
+    if claptrap_move.position.keys.is_empty() || bullymong_move.position.keys.is_empty() {
+        return None;
+    }
+
+    Some(CookedEyeRipMatinee {
+        interp_length_sec,
+        director_group_name,
+        director,
+        events,
+        slomo,
+        fade,
+        color_scale,
+        cameras,
+        claptrap: CookedMatineeActorGroup {
+            group_name: ct_g.group_name.clone(),
+            move_track: claptrap_move,
+            anim_track: ct_g.anim_track.clone(),
+            visibility_track: ct_g.visibility_track.clone(),
+            ak_events: ct_g.ak_events.clone(),
+        },
+        bullymong: CookedMatineeActorGroup {
+            group_name: bm_g.group_name.clone(),
+            move_track: bullymong_move,
+            anim_track: bm_g.anim_track.clone(),
+            visibility_track: bm_g.visibility_track.clone(),
+            ak_events: bm_g.ak_events.clone(),
+        },
+    })
+}
+
+/// Dynamically scans an explicit slice of already-loaded `.upk` packages read-only for the Chapter 1
+/// (`Glacial_Dynamic.upk`) Eye-Rip ambush Matinee (`SeqAct_Interp` -> `InterpData` containing
+/// `Titlecard_Knuckledragger` & `Titlecard_Knuckledragger_Claptrap` or `ToggleEyeOff`) with zero
+/// hardcoded export indices or coordinates (**UNVERIFIED** host extraction).
+pub fn discover_cooked_chapter1_eye_rip_matinee_in_packages(
+    packages: &[&Package],
+) -> Option<CookedEyeRipMatinee> {
+    let mut best: Option<(u8, String, CookedEyeRipMatinee)> = None;
+    for pkg in packages {
+        let pkg_key = pkg.name.to_ascii_lowercase();
+        let count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
+        let mut linked_interp_data: DetSet<i32> = DetSet::new();
+        let mut interp_data_indices: Vec<i32> = Vec::new();
+        for idx in 1..=count {
+            let Ok(exp) = pkg.object(idx) else {
+                continue;
+            };
+            if exp.class == 0 {
+                continue;
+            }
+            let Ok(obj_path) = pkg.path_of(idx) else {
+                continue;
+            };
+            if is_default_subobject_path(&obj_path) {
+                continue;
+            }
+            let Ok(class_path) = pkg.path_of(exp.class) else {
+                continue;
+            };
+            let class_short = class_path.rsplit('.').next().unwrap_or(&class_path);
+            if class_short.eq_ignore_ascii_case("SeqAct_Interp") {
+                if let Some(entries) = read_kismet_rendezvous_props(pkg, idx) {
+                    for (desc, vars) in extract_kismet_variable_links(&entries) {
+                        if desc.eq_ignore_ascii_case("Data") || desc.is_empty() {
+                            for v in vars {
+                                if v > 0 {
+                                    linked_interp_data.insert(v);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if class_short.eq_ignore_ascii_case("InterpData") {
+                interp_data_indices.push(idx);
+            }
+        }
+        for idx in interp_data_indices {
+            if let Some(matinee) = try_decode_eye_rip_interp_data(pkg, idx) {
+                let rank = if linked_interp_data.contains(&idx) { 0 } else { 1 };
+                let sort_key = format!(
+                    "{pkg_key}:{}",
+                    pkg.path_of(idx).unwrap_or_default().to_ascii_lowercase()
+                );
+                if best
+                    .as_ref()
+                    .is_none_or(|(br, bk, _)| (rank, &sort_key) < (*br, bk))
+                {
+                    best = Some((rank, sort_key, matinee));
+                }
+            }
+        }
+    }
+    best.map(|(_, _, m)| m)
+}
+
+/// Dynamically scans the loaded [`Scene`]'s persistent and streamed level `.upk` packages read-only
+/// for the Chapter 1 Eye-Rip Matinee ([`CookedEyeRipMatinee`]; **UNVERIFIED** host extraction).
+pub fn discover_cooked_chapter1_eye_rip_matinee(scene: &Scene) -> Option<CookedEyeRipMatinee> {
+    let mut found = None;
+    visit_scene_level_packages(scene, |pkg| {
+        if found.is_none() {
+            found = discover_cooked_chapter1_eye_rip_matinee_in_packages(&[pkg]);
+        }
+    });
+    found
+}
+
 /// Dynamically discovered runtime world-space coordinates (`[x, y, z]` uu) for Chapter 2
 /// (`SouthernShelf_P` / Southern Shelf) story landmarks read from the loaded [`Scene`]'s `.upk`
 /// packages (lane PERF-4, AI-assisted (Antigravity / Gemini 4 Neon); **UNVERIFIED** host anchor
@@ -4041,6 +5102,10 @@ pub struct EarlyCampaignFrameOutput {
     /// Smoothly animated `0.0..=1.0` open fraction for Chapter 1's 3D pistol cabinet doors
     /// (`MedicalCabinetDoorL_03` / `MedicalCabinetDoorR_03`, **UNVERIFIED** host animation).
     pub pistol_cabinet_open_frac: f32,
+    /// Active Matinee director camera override (e.g. `InterpData_11` Eye-Rip ambush
+    /// `Camera` / `Camera2` / `Camera3` + `FOVAngle` + `FadeTrack`), ready to pipe directly
+    /// into `PlayDrawer::set_matinee_director_camera` (**UNVERIFIED**).
+    pub director_camera: Option<DirectorCameraState>,
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -4339,6 +5404,8 @@ impl ManagedStoryActor {
             max_shield: self.max_shield,
             alive: self.alive,
             mission_giver_marker: marker,
+            matinee_driven: false,
+            suppress_boss_bar: false,
         }
     }
 }
@@ -4410,6 +5477,26 @@ enum GlacialEscortStage {
 // EarlyCampaignController
 // ------------------------------------------------------------------------------------------------
 
+/// Door-gated post-cabinet exit sub-legs for Blind Claptrap during `BLINDSIDED` (`Glacial_P`;
+/// live-game runtime parity **UNVERIFIED**).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlindExitStage {
+    /// Post-cabinet exit has not started yet.
+    Inactive,
+    /// Leg 1: Igloo -> Courtyard -> approach threshold before DoggyDoor / CourtyardGate (`Perch_29`).
+    ToCourtyardGate,
+    /// Waiting for DoggyDoor & CourtyardGate to unlock and open (`open_fraction >= 0.85`).
+    WaitingCourtyardGateOpen,
+    /// Leg 2: Through CourtyardGate (`_23 -> _0 -> Perch_3 -> _17 -> _8 -> _7`) -> BackExit threshold.
+    ToBackExit,
+    /// Waiting for BackExit (`InterpActor_18`) to unlock and open (`open_fraction >= 0.85`).
+    WaitingBackExitOpen,
+    /// Leg 3: Step through opened BackExit (`_13 -> _11`) toward Frostbite Crevasse.
+    ThroughBackExit,
+    /// Blind Claptrap exit sequence finished.
+    Done,
+}
+
 /// Authoritative opening-campaign state machine unifying Chapters 1, 2, 3, and the Sanctuary hub
 /// hand-off (`UNVERIFIED` host stand-in).
 #[derive(Debug, Clone)]
@@ -4419,6 +5506,7 @@ pub struct EarlyCampaignController {
     spawn_origin_uu: [f32; 3],
     spawn_yaw_rad: f32,
     cooked_ch1_anchors: CookedChapter1Anchors,
+    cooked_eye_rip_matinee: Option<CookedEyeRipMatinee>,
     cooked_ch2_anchors: CookedChapter2Anchors,
     cooked_ch3_anchors: CookedChapter3Anchors,
     cooked_sanctuary_anchors: CookedSanctuaryAnchors,
@@ -4465,6 +5553,8 @@ pub struct EarlyCampaignController {
     glacial_waiting_at_rendezvous: bool,
     /// `true` once Blind Claptrap has begun walking the shelter exit path during `BLINDSIDED`.
     claptrap_exit_route_started: bool,
+    /// Door-gated sub-leg state for Blind Claptrap's post-cabinet exit (`BLINDSIDED`).
+    blind_exit_stage: BlindExitStage,
     /// `true` after `ToggleEyeOff` (`8.20 s` in `EyeRipAmbush`) until the player returns his eye.
     claptrap_blinded: bool,
     /// `false` on fresh Chapter 1 start until `EyeRipAmbush` completes (`t >= 12.0 s`).
@@ -4473,8 +5563,6 @@ pub struct EarlyCampaignController {
     eye_rip_cutscene: Option<EyeRipCutsceneState>,
     /// Bitmask deduplicating timed Eye-Rip audio/VO/blind cues.
     eye_rip_cue_flags: u8,
-    /// Saved Frostbite Crevasse den position for Knuckle Dragger while temporarily staged in shelter.
-    kd_saved_den_pos_uu: Option<[f32; 3]>,
     actors: Vec<ManagedStoryActor>,
     entry_events_emitted: bool,
 
@@ -4499,6 +5587,9 @@ pub struct EarlyCampaignController {
     claptrap_greeted_player: bool,
     claptrap_opened_front_door: bool,
     claptrap_vo_cursor: usize,
+    /// One-shot guard preventing Chapter 1 opening / escort Wwise VO cues from firing twice
+    /// across overlapping Act 1 / Act 2 / proximity / escort transitions (`UNVERIFIED`).
+    emitted_one_shot_vo_events: DetSet<&'static str>,
     prev_boss_progress: f32,
     active_boss_intro_key: Option<&'static str>,
     boss_flavortext_sfx_emitted: bool,
@@ -4646,6 +5737,7 @@ impl EarlyCampaignController {
             spawn_origin_uu: origin,
             spawn_yaw_rad: spawn_yaw,
             cooked_ch1_anchors: CookedChapter1Anchors::default(),
+            cooked_eye_rip_matinee: None,
             cooked_ch2_anchors: CookedChapter2Anchors::default(),
             cooked_ch3_anchors: CookedChapter3Anchors::default(),
             cooked_sanctuary_anchors: CookedSanctuaryAnchors::default(),
@@ -4669,11 +5761,11 @@ impl EarlyCampaignController {
             glacial_shelter_action_stepped: false,
             glacial_waiting_at_rendezvous: false,
             claptrap_exit_route_started: false,
+            blind_exit_stage: BlindExitStage::Inactive,
             claptrap_blinded,
             pistol_cabinet_unlocked,
             eye_rip_cutscene: None,
             eye_rip_cue_flags: 0,
-            kd_saved_den_pos_uu: None,
             save,
             kismet,
             interactables,
@@ -4699,6 +5791,7 @@ impl EarlyCampaignController {
             claptrap_greeted_player: false,
             claptrap_opened_front_door: false,
             claptrap_vo_cursor: 0,
+            emitted_one_shot_vo_events: DetSet::new(),
             prev_boss_progress: 0.0,
             active_boss_intro_key: None,
             boss_flavortext_sfx_emitted: false,
@@ -4876,6 +5969,23 @@ impl EarlyCampaignController {
     /// Returns the active Chapter 1 cooked landmark anchors attached to this controller.
     pub fn cooked_chapter1_anchors(&self) -> CookedChapter1Anchors {
         self.cooked_ch1_anchors
+    }
+
+    /// Attaches a dynamically decoded Chapter 1 Eye-Rip Matinee ([`CookedEyeRipMatinee`],
+    /// `Glacial_Dynamic.upk` `InterpData_11`) so `EyeRipAmbush` drives Claptrap, the non-combat
+    /// Knuckle Dragger cutscene prop, `DirectorCameraState`, `SlomoTrack`, `FadeTrack`,
+    /// `VisibilityTrack`, and `ToggleEyeOff` directly from cooked tracks (**UNVERIFIED**).
+    pub fn with_cooked_eye_rip_matinee(
+        mut self,
+        matinee: impl Into<Option<CookedEyeRipMatinee>>,
+    ) -> Self {
+        self.cooked_eye_rip_matinee = matinee.into();
+        self
+    }
+
+    /// Borrows the dynamically decoded Chapter 1 Eye-Rip Matinee, if attached.
+    pub fn cooked_eye_rip_matinee(&self) -> Option<&CookedEyeRipMatinee> {
+        self.cooked_eye_rip_matinee.as_ref()
     }
 
     /// Overrides Chapter 2 (`SouthernShelf_P` / Southern Shelf) landmark placements with
@@ -5737,6 +6847,7 @@ impl EarlyCampaignController {
             safe_player_pos,
             player_pos_valid,
             hostile_frozen,
+            doors,
             &mut hostile_attacks,
         );
 
@@ -5780,6 +6891,7 @@ impl EarlyCampaignController {
 
         // 9. Build outbound frame snapshot.
         let actors = self.build_actor_poses();
+        let director_camera = self.evaluate_active_director_camera();
         let mission_tracker = self.build_mission_tracker();
         let dialog_requests = std::mem::take(&mut self.pending_dialogs);
         let world_sfx_events = std::mem::take(&mut self.pending_world_sfx);
@@ -5803,6 +6915,7 @@ impl EarlyCampaignController {
             grant_starter_pistol,
             hostile_attacks,
             pistol_cabinet_open_frac: self.pistol_cabinet_open_frac,
+            director_camera,
         }
     }
 
@@ -6507,13 +7620,35 @@ impl EarlyCampaignController {
     }
 
     fn resolve_glacial_shelter_stage_pos(&self) -> [f32; 3] {
-        // Prefer dynamically discovered cooked Fireplace/Stage `WillowAIMoveNode` (`Node_54`)
-        // over the cabinet-nearest heuristic so Claptrap walks to the real Eye-Rip stage.
+        // 1. Prefer dynamically discovered cooked Fireplace/Stage `WillowAIMoveNode` (`Node_54`)
+        //    from `ShelterStage` rendezvous gate so Claptrap walks to the real Eye-Rip stage.
         if let Some(gate) = self
             .cooked_ch1_anchors
             .rendezvous_gate(Chapter1RendezvousRole::ShelterStage)
         {
             return gate.claptrap_wait_node_uu;
+        }
+        // 2. Anchor to `CookedEyeRipMatinee`'s Claptrap start pose (`SkeletalMeshActor_1`
+        //    `InterpTrackMove_6`), snapping to the nearest `WillowAIMoveNode` (`Node_54`/`_19`),
+        //    NEVER `Ep1_WeaponLocker` -> `WillowAIMoveNode_23` behind the locked Courtyard Gate!
+        if let Some(matinee_pos) = self
+            .cooked_eye_rip_matinee
+            .as_ref()
+            .and_then(CookedEyeRipMatinee::claptrap_start_pos_uu)
+        {
+            let mut best_node: Option<(f64, [f32; 3])> = None;
+            for node in self.cooked_ch1_anchors.move_nodes_slice() {
+                if !node.is_ai_move_node {
+                    continue;
+                }
+                let Some(d2) = dist_sq_f64(node.location_uu, matinee_pos) else {
+                    continue;
+                };
+                if d2 <= 1_200.0 * 1_200.0 && best_node.is_none_or(|(bd2, _)| d2 < bd2) {
+                    best_node = Some((d2, node.location_uu));
+                }
+            }
+            return best_node.map(|(_, p)| p).unwrap_or(matinee_pos);
         }
         let cab_opt = self
             .cooked_ch1_anchors
@@ -6536,8 +7671,8 @@ impl EarlyCampaignController {
             }
         }
         if let Some(cab) = cab_opt {
-            // Dynamically pick the cooked shelter stage `WillowAIMoveNode` near `Ep1_WeaponLocker`
-            // (keeping >= 250 uu clearance from the cabinet).
+            // Synthetic fallback only (when neither `ShelterStage` gate nor `CookedEyeRipMatinee`
+            // was supplied): pick the nearest `WillowAIMoveNode` near the cabinet.
             let mut best_stage: Option<(f64, [f32; 3])> = None;
             let mut best_any: Option<(f64, [f32; 3])> = None;
             for node in self.cooked_ch1_anchors.move_nodes_slice() {
@@ -7305,12 +8440,24 @@ impl EarlyCampaignController {
             let arrive_sq = CLAPTRAP_RENDEZVOUS_ARRIVE_TOLERANCE_UU
                 * CLAPTRAP_RENDEZVOUS_ARRIVE_TOLERANCE_UU;
             if !self.glacial_front_door_action_stepped {
-                let ct_at_wait = wp_empty
+                let blocked_at_wait_threshold = self.actors[ct_idx]
+                    .move_waypoints_uu
+                    .front()
+                    .is_some_and(|&wp| {
+                        xy_dist_sq(wp, gate.claptrap_wait_node_uu)
+                            .is_some_and(|d2| d2 <= 25.0 * 25.0)
+                    })
+                    && xy_dist_sq(ct_pos, gate.claptrap_wait_node_uu)
+                        .is_some_and(|d2| d2 <= arrive_sq);
+                let ct_at_wait = (wp_empty || blocked_at_wait_threshold)
                     && xy_dist_sq(ct_pos, gate.claptrap_wait_node_uu)
                         .is_some_and(|d2| d2 <= arrive_sq);
                 if !ct_at_wait {
                     self.glacial_waiting_at_rendezvous = false;
                     return;
+                }
+                if blocked_at_wait_threshold {
+                    self.actors[ct_idx].move_waypoints_uu.clear();
                 }
                 let player_in_trigger =
                     player_pos_valid && gate.contains_player_feet(safe_player_pos);
@@ -7322,6 +8469,7 @@ impl EarlyCampaignController {
                 self.glacial_front_door_action_stepped = true;
                 if let Some(action_node) = gate.claptrap_action_node_uu
                     && xy_dist_sq(ct_pos, action_node).is_some_and(|d2| d2 > 20.0 * 20.0)
+                    && find_blocking_door_for_step(doors, ct_pos, action_node).is_none()
                 {
                     self.actors[ct_idx].set_move_target(action_node);
                     return;
@@ -7382,15 +8530,43 @@ impl EarlyCampaignController {
             return;
         }
         if let Some(mut cs) = self.eye_rip_cutscene {
-            cs.elapsed_sec += dt;
-            cs.active_camera_index = if cs.elapsed_sec < 3.5 {
+            let slomo_scale = self
+                .cooked_eye_rip_matinee
+                .as_ref()
+                .map_or(1.0, |m| m.slomo.eval_scale(cs.elapsed_sec))
+                .clamp(0.01, 10.0);
+            cs.elapsed_sec += dt * slomo_scale;
+            cs.active_camera_index = if let Some(ref m) = self.cooked_eye_rip_matinee {
+                m.active_camera_index_at(cs.elapsed_sec)
+            } else if cs.elapsed_sec < 3.5 {
                 0
             } else if cs.elapsed_sec < 5.5 {
                 1
             } else {
                 2
             };
-            if (self.eye_rip_cue_flags & (1 << 0)) == 0 && cs.elapsed_sec >= 0.515 {
+            let eye_stolen_t = self
+                .cooked_eye_rip_matinee
+                .as_ref()
+                .and_then(|m| m.ak_event_time_sec(CLAPTRAP_EYE_STOLEN_SFX))
+                .unwrap_or(0.515);
+            let echo_vo_t = self
+                .cooked_eye_rip_matinee
+                .as_ref()
+                .and_then(|m| m.ak_event_time_sec(VO_EP1_EYE_RIP_ECHO))
+                .unwrap_or(3.640);
+            let toggle_eye_off_t = self
+                .cooked_eye_rip_matinee
+                .as_ref()
+                .map(CookedEyeRipMatinee::toggle_eye_off_time_sec)
+                .unwrap_or(EYE_RIP_TOGGLE_EYE_OFF_SEC);
+            let blind_vo_t = self
+                .cooked_eye_rip_matinee
+                .as_ref()
+                .and_then(|m| m.ak_event_time_sec(VO_EP1_EYE_RIP_BLIND))
+                .unwrap_or(8.280);
+
+            if (self.eye_rip_cue_flags & (1 << 0)) == 0 && cs.elapsed_sec >= eye_stolen_t {
                 self.eye_rip_cue_flags |= 1 << 0;
                 self.pending_world_sfx.push(StoryWorldSfxEvent {
                     event_name: CLAPTRAP_EYE_STOLEN_SFX,
@@ -7399,7 +8575,7 @@ impl EarlyCampaignController {
                     max_distance_uu: 6_000.0,
                 });
             }
-            if (self.eye_rip_cue_flags & (1 << 1)) == 0 && cs.elapsed_sec >= 3.640 {
+            if (self.eye_rip_cue_flags & (1 << 1)) == 0 && cs.elapsed_sec >= echo_vo_t {
                 self.eye_rip_cue_flags |= 1 << 1;
                 self.queue_dialog_with_event(
                     "Claptrap",
@@ -7409,14 +8585,12 @@ impl EarlyCampaignController {
                     Some(VO_EP1_EYE_RIP_ECHO),
                 );
             }
-            if (self.eye_rip_cue_flags & (1 << 2)) == 0
-                && cs.elapsed_sec >= EYE_RIP_TOGGLE_EYE_OFF_SEC
-            {
+            if (self.eye_rip_cue_flags & (1 << 2)) == 0 && cs.elapsed_sec >= toggle_eye_off_t {
                 self.eye_rip_cue_flags |= 1 << 2;
                 cs.eye_toggled_off = true;
                 self.claptrap_blinded = true;
             }
-            if (self.eye_rip_cue_flags & (1 << 3)) == 0 && cs.elapsed_sec >= 8.280 {
+            if (self.eye_rip_cue_flags & (1 << 3)) == 0 && cs.elapsed_sec >= blind_vo_t {
                 self.eye_rip_cue_flags |= 1 << 3;
                 self.queue_dialog_with_event(
                     "Claptrap",
@@ -7445,14 +8619,10 @@ impl EarlyCampaignController {
                     });
                 self.pending_kismet_signals
                     .push(StoryKismetSignal::RemoteEvent("Ep1_NewPlan".to_string()));
-                // Retreat Knuckle Dragger back to his Frostbite Crevasse den.
-                let den_pos = self.kd_saved_den_pos_uu.take();
+                // Keep live combat boss `"knuckle_dragger"` untouched at his Frostbite Crevasse
+                // den (`visible = gate_open && kd.alive`); never repurposed during EyeRipAmbush.
                 let gate_open = self.save.has_story_flag(FLAG_GLACIAL_GATE_UNLOCKED);
                 if let Some(kd) = self.actors.iter_mut().find(|a| a.id == "knuckle_dragger") {
-                    if let Some(den) = den_pos {
-                        kd.feet_pos_uu = den;
-                        kd.home_pos_uu = den;
-                    }
                     kd.visible = gate_open && kd.alive;
                 }
                 self.ensure_pistol_cabinet_spawned();
@@ -7550,23 +8720,80 @@ impl EarlyCampaignController {
             self.glacial_waiting_at_rendezvous = false;
         }
 
-        let stage_pos = ct_pos;
-        let stage_yaw = yaw_toward_f32(stage_pos, safe_player_pos, ct_yaw);
-        if let Some(kd) = self.actors.iter_mut().find(|a| a.id == "knuckle_dragger") {
-            self.kd_saved_den_pos_uu = Some(kd.home_pos_uu);
-            kd.visible = true;
-            kd.feet_pos_uu = stage_pos;
-            kd.yaw_rad = stage_yaw;
-        }
+        // NEVER repurpose or unhide the live combat boss `"knuckle_dragger"` during `EyeRipAmbush`!
+        // Leave `"knuckle_dragger"` untouched and hidden at his Frostbite Crevasse den; `build_actor_poses`
+        // emits a dedicated non-combat cutscene prop (`id: "eye_rip_knuckle_dragger_prop"`,
+        // `hostile: false`, `is_boss: false`, `suppress_boss_bar: true`, `matinee_driven: true`)
+        // evaluated directly from `CookedEyeRipMatinee` (or the synthetic anchor when absent).
+        let (stage_pos, stage_yaw, duration_sec, active_camera_index) =
+            if let Some(ref m) = self.cooked_eye_rip_matinee {
+                (
+                    m.claptrap_start_pos_uu().unwrap_or(ct_pos),
+                    m.claptrap_start_yaw_rad(),
+                    m.interp_length_sec,
+                    m.active_camera_index_at(0.0),
+                )
+            } else {
+                (
+                    ct_pos,
+                    yaw_toward_f32(ct_pos, safe_player_pos, ct_yaw),
+                    EYE_RIP_CUTSCENE_DURATION_SEC,
+                    0,
+                )
+            };
         self.eye_rip_cue_flags = 0;
         self.eye_rip_cutscene = Some(EyeRipCutsceneState {
             elapsed_sec: 0.0,
-            duration_sec: EYE_RIP_CUTSCENE_DURATION_SEC,
-            active_camera_index: 0,
+            duration_sec,
+            active_camera_index,
             eye_toggled_off: false,
             anchor_pos_uu: stage_pos,
             anchor_yaw_rad: stage_yaw,
         });
+    }
+
+    fn resolve_door_side_waypoint(
+        &self,
+        door_pos: [f32; 3],
+        exit_dir_target: [f32; 3],
+        before_door: bool,
+        min_dist_uu: f64,
+    ) -> [f32; 3] {
+        let dx_dir = f64::from(exit_dir_target[0]) - f64::from(door_pos[0]);
+        let dy_dir = f64::from(exit_dir_target[1]) - f64::from(door_pos[1]);
+        let dir_len = sqrt_f64(dx_dir * dx_dir + dy_dir * dy_dir);
+        let (ux, uy) = if dir_len.is_finite() && dir_len > 1e-3 {
+            (dx_dir / dir_len, dy_dir / dir_len)
+        } else {
+            (1.0, 0.0)
+        };
+        let mut best: Option<(f64, [f32; 3])> = None;
+        for node in self.cooked_ch1_anchors.move_nodes_slice() {
+            let vx = f64::from(node.location_uu[0]) - f64::from(door_pos[0]);
+            let vy = f64::from(node.location_uu[1]) - f64::from(door_pos[1]);
+            let d = sqrt_f64(vx * vx + vy * vy);
+            if !d.is_finite() || d < min_dist_uu || d > 480.0 {
+                continue;
+            }
+            let along = vx * ux + vy * uy;
+            let on_wanted_side = if before_door {
+                along <= -20.0
+            } else {
+                along >= 20.0
+            };
+            if on_wanted_side && best.is_none_or(|(bd, _)| d < bd) {
+                best = Some((d, node.location_uu));
+            }
+        }
+        if let Some((_, pos)) = best {
+            return pos;
+        }
+        let standoff = if before_door { -155.0 } else { 160.0 };
+        [
+            (f64::from(door_pos[0]) + ux * standoff) as f32,
+            (f64::from(door_pos[1]) + uy * standoff) as f32,
+            door_pos[2],
+        ]
     }
 
     fn start_blind_claptrap_exit_route(&mut self, doors: &DoorsState) {
@@ -7576,22 +8803,72 @@ impl EarlyCampaignController {
         let Some(ct_pos) = self.actor_position("claptrap") else {
             return;
         };
-        let exit_dest = doors
-            .door_by_tag(DOOR_TAG_GLACIAL_BACK_EXIT)
+        let courtyard_door_pos = doors
+            .door_by_tag(DOOR_TAG_GLACIAL_DOGGY_DOOR)
             .or_else(|| doors.door_by_tag(DOOR_TAG_GLACIAL_COURTYARD_GATE))
-            .map(door_rest_center)
+            .map(door_rest_center);
+        let back_exit_pos = doors
+            .door_by_tag(DOOR_TAG_GLACIAL_BACK_EXIT)
+            .map(door_rest_center);
+        let crevasse_dir_target = back_exit_pos
             .or(self.cooked_ch1_anchors.knuckle_dragger)
             .or_else(|| self.actor_position("knuckle_dragger"))
             .unwrap_or_else(|| anchor_yaw(self.spawn_origin_uu, self.spawn_yaw_rad, [1_000.0, 0.0, 0.0]));
+
+        // Stage Blind Claptrap's post-cabinet exit cleanly across door-gated sub-legs:
+        //   Leg 1 (`ToCourtyardGate`): Igloo -> Courtyard -> `Perch_4 -> Perch_29` (stop before
+        //          DoggyDoor / CourtyardGate until both open past `0.85`).
+        //   Leg 2 (`ToBackExit`): `_23 -> _0 -> Perch_3 -> _17 -> _8 -> _7` (stop before BackExit
+        //          until it opens past `0.85`).
+        //   Leg 3 (`ThroughBackExit`): `_13 -> _11` outside BackExit.
+        let (dest, stage) = if let Some(gate_pos) = courtyard_door_pos {
+            let approach = self.resolve_door_side_waypoint(gate_pos, crevasse_dir_target, true, 60.0);
+            (approach, BlindExitStage::ToCourtyardGate)
+        } else if let Some(back_pos) = back_exit_pos {
+            let far = self
+                .cooked_ch1_anchors
+                .knuckle_dragger
+                .or_else(|| self.actor_position("knuckle_dragger"))
+                .unwrap_or(crevasse_dir_target);
+            let approach = self.resolve_door_side_waypoint(back_pos, far, true, 140.0);
+            (approach, BlindExitStage::ToBackExit)
+        } else {
+            (crevasse_dir_target, BlindExitStage::Done)
+        };
+
         let route = reconstruct_move_node_path(
             self.cooked_ch1_anchors.move_nodes_slice(),
             ct_pos,
-            exit_dest,
+            dest,
         );
         if let Some(ct) = self.actors.iter_mut().find(|a| a.id == "claptrap") {
             ct.set_move_path(route);
         }
         self.claptrap_exit_route_started = true;
+        self.blind_exit_stage = stage;
+    }
+
+    fn unlock_and_open_blind_exit_door(&mut self, doors: &mut DoorsState, tag: &str) {
+        let Some(door) = doors.door_by_tag(tag) else {
+            return;
+        };
+        if !door.is_locked() && door.phase.is_open_or_opening() {
+            return;
+        }
+        let door_pos = door_rest_center(door);
+        doors.unlock_by_tag(tag);
+        let _ = doors.set_open_by_tag(tag, true);
+        let sfx = if tag == DOOR_TAG_GLACIAL_DOGGY_DOOR {
+            QUICK_DOOR_OPEN_SFX
+        } else {
+            METAL_GATE_OPEN_SFX
+        };
+        self.pending_world_sfx.push(StoryWorldSfxEvent {
+            event_name: sfx,
+            position_uu: door_pos,
+            gain: 0.86,
+            max_distance_uu: 2_600.0,
+        });
     }
 
     fn try_auto_open_blind_claptrap_exit_doors(&mut self, doors: &mut DoorsState) {
@@ -7608,48 +8885,117 @@ impl EarlyCampaignController {
             return;
         };
         let ct_pos = self.actors[ct_idx].feet_pos_uu;
-        let finished_leg = self.actors[ct_idx].move_waypoints_uu.is_empty();
+        let wp_empty = self.actors[ct_idx].move_waypoints_uu.is_empty();
         const BLIND_EXIT_DOOR_RANGE_SQ: f64 = 460.0 * 460.0;
-        let mut any_exit_door_present = false;
-        let mut all_exit_doors_open = true;
+        let near_tag = |doors: &DoorsState, tag: &str| -> bool {
+            doors.door_by_tag(tag).is_some_and(|d| {
+                dist_sq_f64(ct_pos, door_rest_center(d))
+                    .is_some_and(|d2| d2 <= BLIND_EXIT_DOOR_RANGE_SQ)
+            })
+        };
+        let door_clear = |doors: &DoorsState, tag: &str| -> bool {
+            doors
+                .door_by_tag(tag)
+                .is_none_or(|d| !door_blocks_claptrap(d))
+        };
 
-        for tag in [
-            DOOR_TAG_GLACIAL_DOGGY_DOOR,
-            DOOR_TAG_GLACIAL_COURTYARD_GATE,
-            DOOR_TAG_GLACIAL_BACK_EXIT,
-        ] {
-            let Some(door) = doors.door_by_tag(tag) else {
-                continue;
-            };
-            any_exit_door_present = true;
-            if !door.is_locked() && door.phase.is_open_or_opening() {
-                continue;
+        match self.blind_exit_stage {
+            BlindExitStage::ToCourtyardGate => {
+                let near_gate = near_tag(doors, DOOR_TAG_GLACIAL_DOGGY_DOOR)
+                    || near_tag(doors, DOOR_TAG_GLACIAL_COURTYARD_GATE)
+                    || wp_empty;
+                if near_gate {
+                    self.unlock_and_open_blind_exit_door(doors, DOOR_TAG_GLACIAL_DOGGY_DOOR);
+                    self.unlock_and_open_blind_exit_door(doors, DOOR_TAG_GLACIAL_COURTYARD_GATE);
+                    self.blind_exit_stage = BlindExitStage::WaitingCourtyardGateOpen;
+                }
             }
-            let door_pos = door_rest_center(door);
-            let near = dist_sq_f64(ct_pos, door_pos)
-                .is_some_and(|d2| d2 <= BLIND_EXIT_DOOR_RANGE_SQ);
-            if near || finished_leg {
-                doors.unlock_by_tag(tag);
-                let _ = doors.set_open_by_tag(tag, true);
-                let sfx = if tag == DOOR_TAG_GLACIAL_DOGGY_DOOR {
-                    QUICK_DOOR_OPEN_SFX
-                } else {
-                    METAL_GATE_OPEN_SFX
-                };
-                self.pending_world_sfx.push(StoryWorldSfxEvent {
-                    event_name: sfx,
-                    position_uu: door_pos,
-                    gain: 0.86,
-                    max_distance_uu: 2_600.0,
-                });
-            } else {
-                all_exit_doors_open = false;
+            BlindExitStage::WaitingCourtyardGateOpen => {
+                self.unlock_and_open_blind_exit_door(doors, DOOR_TAG_GLACIAL_DOGGY_DOOR);
+                self.unlock_and_open_blind_exit_door(doors, DOOR_TAG_GLACIAL_COURTYARD_GATE);
+                if door_clear(doors, DOOR_TAG_GLACIAL_DOGGY_DOOR)
+                    && door_clear(doors, DOOR_TAG_GLACIAL_COURTYARD_GATE)
+                {
+                    if let Some(back_pos) = doors
+                        .door_by_tag(DOOR_TAG_GLACIAL_BACK_EXIT)
+                        .map(door_rest_center)
+                    {
+                        let far = self
+                            .cooked_ch1_anchors
+                            .knuckle_dragger
+                            .or_else(|| self.actor_position("knuckle_dragger"))
+                            .unwrap_or_else(|| {
+                                [
+                                    back_pos[0] + (back_pos[0] - ct_pos[0]),
+                                    back_pos[1] + (back_pos[1] - ct_pos[1]),
+                                    back_pos[2],
+                                ]
+                            });
+                        let approach = self.resolve_door_side_waypoint(back_pos, far, true, 140.0);
+                        let route = reconstruct_move_node_path(
+                            self.cooked_ch1_anchors.move_nodes_slice(),
+                            ct_pos,
+                            approach,
+                        );
+                        self.actors[ct_idx].set_move_path(route);
+                        self.blind_exit_stage = BlindExitStage::ToBackExit;
+                    } else {
+                        if !self.save.has_story_flag(FLAG_GLACIAL_GATE_UNLOCKED) {
+                            self.save.mark_story_flag(FLAG_GLACIAL_GATE_UNLOCKED);
+                            self.activate_encounter_actors("knuckle_dragger_wave");
+                        }
+                        self.blind_exit_stage = BlindExitStage::Done;
+                    }
+                }
             }
-        }
-
-        if any_exit_door_present && all_exit_doors_open && !self.save.has_story_flag(FLAG_GLACIAL_GATE_UNLOCKED) {
-            self.save.mark_story_flag(FLAG_GLACIAL_GATE_UNLOCKED);
-            self.activate_encounter_actors("knuckle_dragger_wave");
+            BlindExitStage::ToBackExit => {
+                let near_back = near_tag(doors, DOOR_TAG_GLACIAL_BACK_EXIT) || wp_empty;
+                if near_back {
+                    self.unlock_and_open_blind_exit_door(doors, DOOR_TAG_GLACIAL_BACK_EXIT);
+                    self.blind_exit_stage = BlindExitStage::WaitingBackExitOpen;
+                }
+            }
+            BlindExitStage::WaitingBackExitOpen => {
+                self.unlock_and_open_blind_exit_door(doors, DOOR_TAG_GLACIAL_BACK_EXIT);
+                if door_clear(doors, DOOR_TAG_GLACIAL_BACK_EXIT) {
+                    if !self.save.has_story_flag(FLAG_GLACIAL_GATE_UNLOCKED) {
+                        self.save.mark_story_flag(FLAG_GLACIAL_GATE_UNLOCKED);
+                        self.activate_encounter_actors("knuckle_dragger_wave");
+                    }
+                    if let Some(back_pos) = doors
+                        .door_by_tag(DOOR_TAG_GLACIAL_BACK_EXIT)
+                        .map(door_rest_center)
+                    {
+                        let far = self
+                            .cooked_ch1_anchors
+                            .knuckle_dragger
+                            .or_else(|| self.actor_position("knuckle_dragger"))
+                            .unwrap_or_else(|| {
+                                [
+                                    back_pos[0] + (back_pos[0] - ct_pos[0]),
+                                    back_pos[1] + (back_pos[1] - ct_pos[1]),
+                                    back_pos[2],
+                                ]
+                            });
+                        let outside = self.resolve_door_side_waypoint(back_pos, far, false, 140.0);
+                        let route = reconstruct_move_node_path(
+                            self.cooked_ch1_anchors.move_nodes_slice(),
+                            ct_pos,
+                            outside,
+                        );
+                        self.actors[ct_idx].set_move_path(route);
+                        self.blind_exit_stage = BlindExitStage::ThroughBackExit;
+                    } else {
+                        self.blind_exit_stage = BlindExitStage::Done;
+                    }
+                }
+            }
+            BlindExitStage::ThroughBackExit => {
+                if wp_empty {
+                    self.blind_exit_stage = BlindExitStage::Done;
+                }
+            }
+            BlindExitStage::Inactive | BlindExitStage::Done => {}
         }
     }
 
@@ -7902,6 +9248,14 @@ impl EarlyCampaignController {
         delivery: DialogDelivery,
         explicit_vo_event: Option<&'static str>,
     ) {
+        // One-shot guard for Chapter 1 opening / escort story VO lines so approaching Claptrap
+        // after Act 1 / Act 2 / escort start can never replay his opening greeting a second time.
+        if let Some(ev) = explicit_vo_event
+            && is_one_shot_ep1_opening_vo(ev)
+            && !self.emitted_one_shot_vo_events.insert(ev)
+        {
+            return;
+        }
         let line_id = self.next_dialog_line_id;
         self.next_dialog_line_id = self.next_dialog_line_id.saturating_add(1);
 
@@ -8033,20 +9387,26 @@ impl EarlyCampaignController {
                     try_emit_claptrap_servo(ct, None, &mut servo_sfx);
                 }
                 self.pending_world_sfx.extend(servo_sfx);
-                self.queue_dialog_with_event(
-                    "Claptrap",
-                    "Echo-Claptrap",
-                    "[UNVERIFIED] Claptrap realizes the Vault Hunter is alive, introduces himself, and hands over the ECHO device.",
-                    DialogDelivery { is_echo: false, priority: 94, duration_sec: 4.5 },
-                    Some(VO_EP1_INTRO_ALIVE),
-                );
-                self.queue_dialog_with_event(
-                    "Claptrap",
-                    "Echo-Claptrap",
-                    "[UNVERIFIED] Claptrap finishes his introduction in Windshear Waste.",
-                    DialogDelivery { is_echo: false, priority: 93, duration_sec: 5.0 },
-                    Some(VO_EP1_INTRO_ECHO),
-                );
+                if (self.opening_cue_flags & (1 << 2)) == 0 {
+                    self.opening_cue_flags |= 1 << 2;
+                    self.queue_dialog_with_event(
+                        "Claptrap",
+                        "Echo-Claptrap",
+                        "[UNVERIFIED] Claptrap realizes the Vault Hunter is alive, introduces himself, and hands over the ECHO device.",
+                        DialogDelivery { is_echo: false, priority: 94, duration_sec: 4.5 },
+                        Some(VO_EP1_INTRO_ALIVE),
+                    );
+                }
+                if (self.opening_cue_flags & (1 << 9)) == 0 {
+                    self.opening_cue_flags |= 1 << 9;
+                    self.queue_dialog_with_event(
+                        "Claptrap",
+                        "Echo-Claptrap",
+                        "[UNVERIFIED] Claptrap finishes his introduction in Windshear Waste.",
+                        DialogDelivery { is_echo: false, priority: 93, duration_sec: 5.0 },
+                        Some(VO_EP1_INTRO_ECHO),
+                    );
+                }
             }
         }
 
@@ -8247,6 +9607,7 @@ impl EarlyCampaignController {
         player_pos_uu: [f32; 3],
         player_pos_valid: bool,
         hostile_frozen: bool,
+        doors: &DoorsState,
         hostile_attacks: &mut Vec<StoryHostileAttack>,
     ) {
         let aggro_sq = f64::from(ENEMY_AGGRO_RANGE_UU) * f64::from(ENEMY_AGGRO_RANGE_UU);
@@ -8464,11 +9825,19 @@ impl EarlyCampaignController {
                     actor.set_move_path(loop_pts);
                 }
                 let wait_sq = CLAPTRAP_WAIT_PLAYER_DIST_UU * CLAPTRAP_WAIT_PLAYER_DIST_UU;
-                let use_cooked_rendezvous = self.mode == MapMode::Chapter1Glacial
-                    && self.cooked_ch1_anchors.has_rendezvous_gates();
+                let on_cooked_escort_leg = self.mode == MapMode::Chapter1Glacial
+                    && self.cooked_ch1_anchors.has_rendezvous_gates()
+                    && (matches!(
+                        self.glacial_escort_stage,
+                        GlacialEscortStage::SnowfieldRidge1
+                            | GlacialEscortStage::SnowfieldRidge2
+                            | GlacialEscortStage::Signpost
+                            | GlacialEscortStage::FrontDoor
+                            | GlacialEscortStage::ShelterStage
+                    ) || self.claptrap_exit_route_started);
                 let player_too_far = is_claptrap
                     && !is_ambient_patrol
-                    && !use_cooked_rendezvous
+                    && !on_cooked_escort_leg
                     && !actor.move_waypoints_uu.is_empty()
                     && player_pos_valid
                     && dist_sq_f64(actor.feet_pos_uu, player_pos_uu).is_some_and(|d2| d2 > wait_sq);
@@ -8478,6 +9847,7 @@ impl EarlyCampaignController {
                     && actor.move_waypoints_uu.is_empty();
 
                 let mut moving = false;
+                let mut waiting_at_closed_door = false;
                 let claptrap_front_door_scanning =
                     is_claptrap && self.front_door_anim_elapsed_sec.is_some();
                 let claptrap_in_opening = is_claptrap
@@ -8550,11 +9920,26 @@ impl EarlyCampaignController {
                         } else {
                             dz * frac
                         };
-                        actor.feet_pos_uu = [
+                        let next_pos = [
                             (f64::from(actor.feet_pos_uu[0]) + dx * frac) as f32,
                             (f64::from(actor.feet_pos_uu[1]) + dy * frac) as f32,
                             (f64::from(start_z) + dz_step) as f32,
                         ];
+                        // Closed-door clearance gate: if Claptrap's proposed step enters within
+                        // `CLAPTRAP_CYLINDER_RADIUS_UU + 90.0` (`130 uu`) of any door that is
+                        // locked, closed, or still opening (`open_fraction < 0.85`), hold Claptrap
+                        // at the threshold facing the door until it opens past `0.85`!
+                        if is_claptrap
+                            && let Some(door_pos) =
+                                find_blocking_door_for_step(doors, actor.feet_pos_uu, next_pos)
+                        {
+                            actor.yaw_rad =
+                                yaw_toward_f32(actor.feet_pos_uu, door_pos, actor.yaw_rad);
+                            moving = false;
+                            waiting_at_closed_door = true;
+                            break;
+                        }
+                        actor.feet_pos_uu = next_pos;
                         actor.yaw_rad = yaw_toward_f32(actor.feet_pos_uu, target, actor.yaw_rad);
                         remaining_step = (remaining_step - step).max(0.0);
                         let rem_xy = (xy_dist - xy_dist * frac).max(0.0);
@@ -8582,6 +9967,7 @@ impl EarlyCampaignController {
                     && self.claptrap_blinded
                     && !self.save.has_story_flag(FLAG_CLAPTRAP_EYE_RETURNED);
                 if !moving
+                    && !waiting_at_closed_door
                     && !claptrap_front_door_scanning
                     && !(claptrap_in_opening && self.claptrap_intro_stage_yaw_rad.is_some())
                     && player_pos_valid
@@ -9572,7 +10958,7 @@ impl EarlyCampaignController {
             }
             if self.mode == MapMode::Chapter1Glacial
                 && actor.id == "claptrap"
-                && !matches!(self.opening_phase, OpeningCinematicPhase::Complete)
+                && !self.claptrap_glacial_is_interactive()
             {
                 continue;
             }
@@ -9597,6 +10983,18 @@ impl EarlyCampaignController {
         best.map(|(candidate, _)| candidate)
     }
 
+    /// Returns `true` only when Chapter 1 (`Glacial_P`) Claptrap actually has an interactive
+    /// mission turn-in / objective interaction (`return_eye` after defeating Knuckle Dragger).
+    /// Suppresses `[E] TALK` during `Opening`, `"Follow Claptrap"` escort
+    /// (`GlacialEscortStage::Opening..=ShelterStage`), and `EyeRipAmbush` (`UNVERIFIED`).
+    fn claptrap_glacial_is_interactive(&self) -> bool {
+        self.mode == MapMode::Chapter1Glacial
+            && matches!(self.opening_phase, OpeningCinematicPhase::Complete)
+            && self.eye_rip_cutscene.is_none()
+            && self.glacial_escort_stage == GlacialEscortStage::Completed
+            && self.is_ready_to_return_claptrap_eye()
+    }
+
     fn resolve_interact_prompt(
         &self,
         player_pos_uu: [f32; 3],
@@ -9609,25 +11007,6 @@ impl EarlyCampaignController {
             }
             Some(InteractCandidate::Npc(idx)) => {
                 let actor = &self.actors[idx];
-                // Prompt visibility is stricter than E eligibility. Never block handover or eye turn-in.
-                if self.mode == MapMode::Chapter1Glacial && actor.id == "claptrap" {
-                    if self.is_ready_to_return_claptrap_eye() {
-                        return self.npc_interact_prompt(actor);
-                    }
-                    if self.wake_elapsed_sec.is_some() || self.is_hud_booted() {
-                        return None;
-                    }
-                    let direction = normalize_vec3([
-                        actor.feet_pos_uu[0] - player_pos_uu[0],
-                        actor.feet_pos_uu[1] - player_pos_uu[1],
-                        0.0,
-                    ])?;
-                    let forward = normalize_vec3([player_forward_uu[0], player_forward_uu[1], 0.0])?;
-                    if direction[0] * forward[0] + direction[1] * forward[1] < 0.71 // UNVERIFIED cone
-                    {
-                        return None;
-                    }
-                }
                 self.npc_interact_prompt(actor)
             }
             None => portal_prompt,
@@ -9637,10 +11016,10 @@ impl EarlyCampaignController {
     fn npc_interact_prompt(&self, actor: &ManagedStoryActor) -> Option<String> {
         match (self.mode, actor.id.as_str()) {
             (MapMode::Chapter1Glacial, "claptrap") => {
-                if self.is_ready_to_return_claptrap_eye() {
+                if self.claptrap_glacial_is_interactive() {
                     Some("[E] Return Claptrap's Eye".to_string())
                 } else {
-                    Some("[E] Talk to Claptrap".to_string())
+                    None
                 }
             }
             (MapMode::Chapter2SouthernShelf, "sir_hammerlock") => {
@@ -9693,26 +11072,59 @@ impl EarlyCampaignController {
         }
     }
 
+    fn evaluate_active_director_camera(&self) -> Option<DirectorCameraState> {
+        let cs = self.eye_rip_cutscene?;
+        if let Some(ref m) = self.cooked_eye_rip_matinee {
+            return m.director_camera_at(cs.elapsed_sec);
+        }
+        // Clean synthetic fallback framing `cs.anchor_pos_uu` for headless tests without a `.upk`.
+        let yaw_f64 = f64::from(cs.anchor_yaw_rad);
+        let cam_loc = [
+            (f64::from(cs.anchor_pos_uu[0]) + cos_f64(yaw_f64) * 260.0) as f32,
+            (f64::from(cs.anchor_pos_uu[1]) + sin_f64(yaw_f64) * 260.0) as f32,
+            cs.anchor_pos_uu[2] + 95.0,
+        ];
+        let look_yaw = yaw_toward_f32(cam_loc, cs.anchor_pos_uu, cs.anchor_yaw_rad + std::f32::consts::PI);
+        let yaw_units = (f64::from(look_yaw) * 65536.0 / std::f64::consts::TAU) as i32;
+        let fade_alpha = (1.0 - cs.elapsed_sec / 0.5).clamp(0.0, 1.0);
+        Some(DirectorCameraState {
+            view_target: matinee_camera_sentinel_obj_ref(),
+            camera_group: match cs.active_camera_index {
+                0 => "Camera".to_string(),
+                1 => "Camera2".to_string(),
+                _ => "Camera3".to_string(),
+            },
+            transition_time: 0.0,
+            location: cam_loc,
+            rotation: Rotator::new(-1820, yaw_units, 0),
+            fov_angle_deg: Some(if cs.active_camera_index == 0 { 70.0 } else { 50.0 }),
+            fade_alpha: Some(fade_alpha),
+            color_scale: None,
+        })
+    }
+
     fn build_actor_poses(&self) -> Vec<EarlyCampaignActorPose> {
         let aggro_sq = f64::from(ENEMY_AGGRO_RANGE_UU) * f64::from(ENEMY_AGGRO_RANGE_UU);
-        self.actors
+        let mut poses: Vec<EarlyCampaignActorPose> = self
+            .actors
             .iter()
-            .filter(|a| a.visible)
+            .filter(|a| {
+                if !a.visible {
+                    return false;
+                }
+                // Match `SeqAct_ToggleHidden_4` / `SeqAct_ToggleHidden_2`: hide live gameplay
+                // Claptrap and never expose the live combat boss `"knuckle_dragger"` while
+                // `EyeRipAmbush` plays through dedicated Matinee cutscene poses below.
+                if self.eye_rip_cutscene.is_some()
+                    && (a.id == "claptrap" || a.id == "knuckle_dragger")
+                {
+                    return false;
+                }
+                true
+            })
             .map(|a| {
                 let mut pose = a.to_pose(self.npc_marker_for(a));
-                if let Some(cs) = self.eye_rip_cutscene {
-                    if a.id == "claptrap" {
-                        pose.feet_pos_uu = cs.anchor_pos_uu;
-                        pose.yaw_rad = cs.anchor_yaw_rad;
-                        pose.anim_role = StoryAnimRole::EyeRipVictim;
-                        pose.anim_time_sec = (cs.elapsed_sec - 0.5).clamp(0.0, 9.3667);
-                    } else if a.id == "knuckle_dragger" && a.alive {
-                        pose.feet_pos_uu = cs.anchor_pos_uu;
-                        pose.yaw_rad = cs.anchor_yaw_rad;
-                        pose.anim_role = StoryAnimRole::EyeRip;
-                        pose.anim_time_sec = (cs.elapsed_sec - 0.5).clamp(0.0, 10.0333);
-                    }
-                } else if a.alive
+                if a.alive
                     && self.active_boss_intro_key == Some(a.id.as_str())
                     && a.archetype == StoryActorArchetype::BossKnuckleDragger
                 {
@@ -9733,7 +11145,81 @@ impl EarlyCampaignController {
                 }
                 pose
             })
-            .collect()
+            .collect();
+
+        if let Some(cs) = self.eye_rip_cutscene {
+            let (ct_pos, ct_yaw, ct_visible, ct_anim_t) =
+                if let Some(ref m) = self.cooked_eye_rip_matinee {
+                    m.claptrap_pose_at(cs.elapsed_sec)
+                } else {
+                    (
+                        cs.anchor_pos_uu,
+                        cs.anchor_yaw_rad,
+                        cs.elapsed_sec < 10.5,
+                        (cs.elapsed_sec - 0.5).max(0.0),
+                    )
+                };
+            if ct_visible {
+                poses.push(EarlyCampaignActorPose {
+                    id: "claptrap".to_string(),
+                    archetype: StoryActorArchetype::Claptrap,
+                    display_name: StoryActorArchetype::Claptrap.display_name().to_string(),
+                    feet_pos_uu: ct_pos,
+                    yaw_rad: ct_yaw,
+                    anim_role: StoryAnimRole::EyeRipVictim,
+                    anim_time_sec: ct_anim_t,
+                    hostile: false,
+                    is_boss: false,
+                    level: 1,
+                    health: 100.0,
+                    max_health: 100.0,
+                    shield: 0.0,
+                    max_shield: 0.0,
+                    alive: true,
+                    mission_giver_marker: None,
+                    matinee_driven: true,
+                    suppress_boss_bar: false,
+                });
+            }
+
+            let (kd_pos, kd_yaw, kd_visible, kd_anim_t) =
+                if let Some(ref m) = self.cooked_eye_rip_matinee {
+                    m.bullymong_pose_at(cs.elapsed_sec)
+                } else {
+                    (
+                        cs.anchor_pos_uu,
+                        cs.anchor_yaw_rad,
+                        cs.elapsed_sec < 11.5,
+                        (cs.elapsed_sec - 0.5).max(0.0),
+                    )
+                };
+            if kd_visible {
+                poses.push(EarlyCampaignActorPose {
+                    id: "eye_rip_knuckle_dragger_prop".to_string(),
+                    archetype: StoryActorArchetype::BossKnuckleDragger,
+                    display_name: StoryActorArchetype::BossKnuckleDragger
+                        .display_name()
+                        .to_string(),
+                    feet_pos_uu: kd_pos,
+                    yaw_rad: kd_yaw,
+                    anim_role: StoryAnimRole::EyeRip,
+                    anim_time_sec: kd_anim_t,
+                    hostile: false,
+                    is_boss: false,
+                    level: 2,
+                    health: 0.0,
+                    max_health: 0.0,
+                    shield: 0.0,
+                    max_shield: 0.0,
+                    alive: true,
+                    mission_giver_marker: None,
+                    matinee_driven: true,
+                    suppress_boss_bar: true,
+                });
+            }
+        }
+
+        poses
     }
 
     fn compute_active_waypoint(&self) -> Option<[f32; 3]> {
@@ -11225,6 +12711,84 @@ fn door_rest_center(door: &Door) -> [f32; 3] {
         0.5 * (door.rest_world_min[1] + door.rest_world_max[1]),
         0.5 * (door.rest_world_min[2] + door.rest_world_max[2]),
     ]
+}
+
+fn door_open_fraction(door: &Door) -> f32 {
+    match door.phase {
+        DoorPhase::Open => 1.0,
+        DoorPhase::Opening(p) | DoorPhase::Closing(p) => p.max(door.progress).clamp(0.0, 1.0),
+        DoorPhase::Closed => door.progress.clamp(0.0, 1.0),
+    }
+}
+
+fn door_blocks_claptrap(door: &Door) -> bool {
+    door.is_locked()
+        || !matches!(door.phase, DoorPhase::Open | DoorPhase::Opening(_))
+        || door_open_fraction(door) < CLAPTRAP_DOOR_CLEARANCE_OPEN_FRAC
+}
+
+fn seg_point_dist_sq_xy(a: [f32; 3], b: [f32; 3], p: [f32; 3]) -> Option<f64> {
+    let abx = f64::from(b[0]) - f64::from(a[0]);
+    let aby = f64::from(b[1]) - f64::from(a[1]);
+    let apx = f64::from(p[0]) - f64::from(a[0]);
+    let apy = f64::from(p[1]) - f64::from(a[1]);
+    let ab_len_sq = abx * abx + aby * aby;
+    let t = if ab_len_sq > 1e-9 {
+        ((apx * abx + apy * aby) / ab_len_sq).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let cx = f64::from(a[0]) + abx * t;
+    let cy = f64::from(a[1]) + aby * t;
+    let dx = f64::from(p[0]) - cx;
+    let dy = f64::from(p[1]) - cy;
+    let d2 = dx * dx + dy * dy;
+    d2.is_finite().then_some(d2)
+}
+
+fn find_blocking_door_for_step(
+    doors: &DoorsState,
+    cur_pos: [f32; 3],
+    next_pos: [f32; 3],
+) -> Option<[f32; 3]> {
+    let r_sq = CLAPTRAP_DOOR_CLEARANCE_RADIUS_UU * CLAPTRAP_DOOR_CLEARANCE_RADIUS_UU;
+    for door in doors.doors() {
+        if !door_blocks_claptrap(door)
+            || door_matches_mesh_hint(door, &["HyperionContainerDoor", "InterpActor_34"])
+        {
+            continue;
+        }
+        let door_pos = door_rest_center(door);
+        if !is_finite_vec3(door_pos) || (cur_pos[2] - door_pos[2]).abs() > 400.0 {
+            continue;
+        }
+        let Some(seg_d2) = seg_point_dist_sq_xy(cur_pos, next_pos, door_pos) else {
+            continue;
+        };
+        if seg_d2 < r_sq {
+            let cur_d2 = xy_dist_sq(cur_pos, door_pos).unwrap_or(f64::INFINITY);
+            let next_d2 = xy_dist_sq(next_pos, door_pos).unwrap_or(f64::INFINITY);
+            if cur_d2 >= r_sq - 1.0 || next_d2 < cur_d2 {
+                return Some(door_pos);
+            }
+        }
+    }
+    None
+}
+
+fn is_one_shot_ep1_opening_vo(event_name: &str) -> bool {
+    matches!(
+        event_name,
+        VO_EP1_INTRO_DIG
+            | VO_EP1_INTRO_ALIVE
+            | VO_EP1_INTRO_ECHO
+            | VO_EP1_FOLLOW_GO
+            | VO_EP1_ANGEL_ECHO
+            | VO_EP1_YOU_MADE_IT
+            | VO_EP1_ADDED_SECURITY
+            | VO_EP1_EYE_RIP_ECHO
+            | VO_EP1_EYE_RIP_BLIND
+    )
 }
 
 fn door_matches_mesh_hint(door: &Door, needles: &[&str]) -> bool {
@@ -14722,9 +16286,8 @@ mod tests {
             Some(MissionFanfareKind::Accepted)
         );
 
-        // Pressing `[E]` on Claptrap during Act 1 MUST NOT cancel the opening cinematic or boot
-        // HUD early; after opening finishes (`skip_opening_cinematic()`), talking to Claptrap
-        // succeeds (`TalkedToNpc`) without prematurely completing `follow_claptrap`.
+        // Pressing `[E]` on Claptrap during Act 1 or during `"Follow Claptrap"` escort MUST NOT
+        // show `[E] TALK`, cancel the opening cinematic, or prematurely complete `follow_claptrap`!
         let mut ctrl_talk = EarlyCampaignController::for_map(
             "Glacial_P",
             origin,
@@ -14748,16 +16311,19 @@ mod tests {
         ctrl_talk.skip_opening_cinematic();
         assert!(ctrl_talk.is_hud_booted());
         assert!(ctrl_talk.save_state().has_story_flag(FLAG_HUD_BOOTED));
-        let talk_out = ctrl_talk
-            .interact(
-                [ct_talk_pos[0] - 120.0, ct_talk_pos[1], ct_talk_pos[2]],
-                [1.0, 0.0, 0.0],
-                &mut doors,
-            )
-            .expect("talk to Claptrap after opening completes");
-        assert_eq!(talk_out.kind, EarlyCampaignInteractKind::TalkedToNpc);
+        assert!(
+            ctrl_talk
+                .interact(
+                    [ct_talk_pos[0] - 120.0, ct_talk_pos[1], ct_talk_pos[2]],
+                    [1.0, 0.0, 0.0],
+                    &mut doors,
+                )
+                .is_none(),
+            "Claptrap must not expose [E] TALK during Follow Claptrap escort"
+        );
         assert!(!ctrl_talk.has_completed_objective(MISSION_MY_FIRST_GUN, "follow_claptrap"));
         let f_after_talk = ctrl_talk.step(0.016, ct_talk_pos, 0.0, &mut doors);
+        assert!(f_after_talk.interact_prompt.is_none());
         assert!(
             f_after_talk
                 .world_sfx_events
@@ -15028,7 +16594,7 @@ mod tests {
 
         let origin = [0.0, 0.0, 0.0];
         let cab_pos = [700.0, 0.0, 0.0];
-        let sw_pos = [1200.0, 0.0, 0.0];
+        let sw_pos = [1200.0, 300.0, 0.0];
         let kd_pos = [2600.0, 0.0, 0.0];
         let exit_pos = [3200.0, 0.0, 0.0];
 
@@ -15054,9 +16620,9 @@ mod tests {
 
         let mut doors = DoorsState::from_doors(vec![
             make_door(1, "Glacial_P.BanditDoor_Front", "BanditDoorVar2Door", [450.0, 0.0, 0.0], true),
-            make_door(2, "Glacial_P.BugDoor_Inner", "BugBuildingsDoor", [1240.0, 20.0, 0.0], true),
-            make_door(3, "Glacial_P.BanditDoor_Back", "BanditDoorVar2Door", [1450.0, 0.0, 0.0], true),
-            make_door(4, "Glacial_P.FlyntGate_Courtyard", "FlyntMainGate", [1700.0, 0.0, 0.0], true),
+            make_door(2, "Glacial_P.BugDoor_Inner", "BugBuildingsDoor", [1240.0, 320.0, 0.0], true),
+            make_door(3, "Glacial_P.BanditDoor_Back", "BanditDoorVar2Door", [1700.0, 0.0, 0.0], true),
+            make_door(4, "Glacial_P.FlyntGate_Courtyard", "FlyntMainGate", [1450.0, 0.0, 0.0], true),
             // Non-colliding debris closer to exit_pos than real barge doors — MUST be skipped!
             make_door(5, "Glacial_P.InterpActor_34", "HyperionContainerDoor", [3180.0, 0.0, 0.0], false),
             make_door(6, "Glacial_P.BargeDoor_L", "DropshipDoorFront", [3290.0, -70.0, 0.0], true),
@@ -15121,6 +16687,7 @@ mod tests {
         for _ in 0..90 {
             let ct_now = ctrl.actor_position("claptrap").unwrap();
             let f = ctrl.step(0.1, ct_now, 0.0, &mut doors);
+            step_doors_dt(&mut doors, 0.1, ct_now);
             if f.world_sfx_events.iter().any(|s| s.event_name == CLAPTRAP_TYPING_SFX) {
                 opened_front_sfx.0 = true;
             }
@@ -15141,16 +16708,18 @@ mod tests {
 
         // Finish Eye-Rip inside shelter, loot pistol cabinet -> Blind Claptrap unlocks & opens
         // Courtyard Gate (`FlyntMainGate`) and Rear Exit (`BanditDoorVar2Door`)!
-        for _ in 0..140 {
+        for _ in 0..160 {
             let ct_now = ctrl.actor_position("claptrap").unwrap();
             let _ = ctrl.step(0.1, ct_now, 0.0, &mut doors);
+            step_doors_dt(&mut doors, 0.1, ct_now);
         }
         let _ = ctrl
             .interact([cab_pos[0] - 40.0, cab_pos[1], cab_pos[2]], [1.0, 0.0, 0.0], &mut doors)
             .expect("loot cabinet after eye-rip");
-        for _ in 0..120 {
+        for _ in 0..140 {
             let ct_now = ctrl.actor_position("claptrap").unwrap();
             let _ = ctrl.step(0.1, ct_now, 0.0, &mut doors);
+            step_doors_dt(&mut doors, 0.1, ct_now);
         }
         for tag in [DOOR_TAG_GLACIAL_COURTYARD_GATE, DOOR_TAG_GLACIAL_BACK_EXIT] {
             let d = doors.door_by_tag(tag).unwrap();
@@ -15306,15 +16875,23 @@ mod tests {
             );
         }
 
-        // 3. Re-interacting with Claptrap after `follow_claptrap` uses `CLAPTRAP_VO_EVENTS`
-        //    (no `.int` match) -> `subtitle_text` MUST stay empty while `event_name` and
-        //    Claptrap's `Talk` animation still trigger.
-        let ct_now = ctrl.actor_position("claptrap").expect("claptrap present");
-        let interact_out = ctrl
+        // 3. Interacting with Claptrap in Southern Shelf (`SouthernShelf_P`, where `[E] Talk` is
+        //    exposed) uses `CLAPTRAP_VO_EVENTS` (no `.int` match) -> `subtitle_text` MUST stay
+        //    empty while `event_name` and Claptrap's `Talk` animation still trigger.
+        let mut ss_ctrl = EarlyCampaignController::for_map(
+            "SouthernShelf_P",
+            origin,
+            CampaignSaveState::default(),
+            LevelTravelPortalSet::empty(),
+        )
+        .with_text_catalog(GameTextCatalog::default());
+        let _ = ss_ctrl.step(0.05, origin, 0.0, &mut doors);
+        let ct_now = ss_ctrl.actor_position("claptrap").expect("claptrap present");
+        let interact_out = ss_ctrl
             .interact([ct_now[0] - 50.0, ct_now[1], ct_now[2]], [1.0, 0.0, 0.0], &mut doors)
-            .expect("interact with Claptrap");
+            .expect("interact with Claptrap on SouthernShelf_P");
         assert_eq!(interact_out.kind, EarlyCampaignInteractKind::TalkedToNpc);
-        let f_talk = ctrl.step(0.05, [ct_now[0] - 50.0, ct_now[1], ct_now[2]], 0.0, &mut doors);
+        let f_talk = ss_ctrl.step(0.05, [ct_now[0] - 50.0, ct_now[1], ct_now[2]], 0.0, &mut doors);
         let ct_talk_req = f_talk
             .dialog_requests
             .iter()
@@ -15333,7 +16910,7 @@ mod tests {
             "repeat-interact [UNVERIFIED] stand-in must be suppressed, got {:?}",
             ct_talk_req.subtitle_text
         );
-        let ct_actor = ctrl
+        let ct_actor = ss_ctrl
             .actors
             .iter()
             .find(|a| a.id == "claptrap")
@@ -16630,9 +18207,10 @@ mod tests {
         // 2. Skip opening, escort Claptrap through Front Door into shelter stage -> Eye-Rip starts!
         ctrl.skip_opening_cinematic();
         let mut triggered_eye_rip = false;
-        for _ in 0..120 {
+        for _ in 0..140 {
             let ct_now = ctrl.actor_position("claptrap").unwrap();
             let _ = ctrl.step(0.1, ct_now, 0.0, &mut doors);
+            step_doors_dt(&mut doors, 0.1, ct_now);
             if ctrl.active_eye_rip_cutscene().is_some() {
                 triggered_eye_rip = true;
                 break;
@@ -16642,28 +18220,40 @@ mod tests {
         assert!(!ctrl.is_claptrap_blinded(), "Claptrap is not yet blinded at t = 0.0 s of Eye-Rip");
         assert!(!ctrl.is_pistol_cabinet_unlocked(), "cabinet stays locked during Eye-Rip");
 
-        // 3. Step through 12.0 s Eye-Rip: verify synced EyeRip/EyeRipVictim roles, Eye_Stolen SFX at
-        //    0.515 s, ToggleEyeOff blinding Claptrap at 8.20 s, and cabinet unlock at 12.0 s!
+        // 3. Step through 12.0 s Eye-Rip: verify synced EyeRip/EyeRipVictim roles (using dedicated
+        //    non-combat prop `"eye_rip_knuckle_dragger_prop"`, NEVER live combat `"knuckle_dragger"`),
+        //    Eye_Stolen SFX at 0.515 s, ToggleEyeOff blinding Claptrap at 8.20 s, and cabinet unlock at 12.0 s!
         let mut saw_eye_stolen_sfx = false;
         let mut saw_synced_roles = false;
         let mut blinded_after_8_2 = false;
         for _ in 0..130 {
             let ct_now = ctrl.actor_position("claptrap").unwrap();
             let f = ctrl.step(0.1, ct_now, 0.0, &mut doors);
+            step_doors_dt(&mut doors, 0.1, ct_now);
             if f.world_sfx_events
                 .iter()
                 .any(|s| s.event_name == CLAPTRAP_EYE_STOLEN_SFX)
             {
                 saw_eye_stolen_sfx = true;
             }
+            if ctrl.active_eye_rip_cutscene().is_some() {
+                assert!(
+                    !f.actors.iter().any(|a| a.id == "knuckle_dragger"),
+                    "live combat boss knuckle_dragger must stay hidden during EyeRipAmbush"
+                );
+            }
             let has_ct_victim = f
                 .actors
                 .iter()
-                .any(|a| a.id == "claptrap" && a.anim_role == StoryAnimRole::EyeRipVictim);
-            let has_kd_rip = f
-                .actors
-                .iter()
-                .any(|a| a.id == "knuckle_dragger" && a.anim_role == StoryAnimRole::EyeRip);
+                .any(|a| a.id == "claptrap" && a.anim_role == StoryAnimRole::EyeRipVictim && a.matinee_driven);
+            let has_kd_rip = f.actors.iter().any(|a| {
+                a.id == "eye_rip_knuckle_dragger_prop"
+                    && a.anim_role == StoryAnimRole::EyeRip
+                    && !a.hostile
+                    && !a.is_boss
+                    && a.suppress_boss_bar
+                    && a.matinee_driven
+            });
             if has_ct_victim && has_kd_rip {
                 saw_synced_roles = true;
             }
@@ -16677,7 +18267,7 @@ mod tests {
             }
         }
         assert!(saw_eye_stolen_sfx, "Eye-Rip must emit Ak_Play_Cin_Claptrap_Eye_Stolen");
-        assert!(saw_synced_roles, "Eye-Rip must drive Claptrap EyeRipVictim + KD EyeRip in sync");
+        assert!(saw_synced_roles, "Eye-Rip must drive Claptrap EyeRipVictim + KD prop EyeRip in sync");
         assert!(blinded_after_8_2, "ToggleEyeOff at 8.20 s must blind Claptrap");
         assert!(ctrl.active_eye_rip_cutscene().is_none(), "Eye-Rip finishes at 12.0 s");
         assert!(ctrl.is_pistol_cabinet_unlocked(), "cabinet must unlock once Eye-Rip finishes");
@@ -16710,9 +18300,10 @@ mod tests {
         // 5. Blind Claptrap uses `BlindMove` / `BlindIdle` and unlocks Doggy Door, Courtyard Gate,
         //    and Rear Exit (`DOOR_TAG_GLACIAL_EXIT_DOOR`) WITHOUT touching `GenericButton`!
         let mut saw_blind_move = false;
-        for _ in 0..100 {
+        for _ in 0..140 {
             let ct_now = ctrl.actor_position("claptrap").unwrap();
             let f = ctrl.step(0.1, ct_now, 0.0, &mut doors);
+            step_doors_dt(&mut doors, 0.1, ct_now);
             if f.actors
                 .iter()
                 .any(|a| a.id == "claptrap" && a.anim_role == StoryAnimRole::BlindMove)
@@ -16935,13 +18526,19 @@ mod tests {
         }
         assert_eq!(ctrl.opening_phase(), OpeningCinematicPhase::Complete);
 
-        // Walk player directly onto Claptrap (`0 uu` distance) mid-road and press `[E]`.
+        // Walk player directly onto Claptrap (`0 uu` distance) mid-road and press `[E]`:
+        // `[E] TALK` must be suppressed during `"Follow Claptrap"` escort AND `follow_claptrap`
+        // must remain incomplete!
         let ct_mid = ctrl.actor_position("claptrap").expect("claptrap present");
         let f_prox = ctrl.step(0.05, ct_mid, 0.0, &mut doors);
-        let talk_out = ctrl
-            .interact(ct_mid, [1.0, 0.0, 0.0], &mut doors)
-            .expect("talking to Claptrap mid-road returns TalkedToNpc");
-        assert_eq!(talk_out.kind, EarlyCampaignInteractKind::TalkedToNpc);
+        assert!(
+            f_prox.interact_prompt.is_none(),
+            "Claptrap must not emit [E] TALK prompt during Follow Claptrap escort"
+        );
+        assert!(
+            ctrl.interact(ct_mid, [1.0, 0.0, 0.0], &mut doors).is_none(),
+            "pressing [E] on Claptrap mid-road during escort must return None"
+        );
         let f_after_talk = ctrl.step(0.05, ct_mid, 0.0, &mut doors);
 
         assert!(
@@ -17054,11 +18651,12 @@ mod tests {
         );
 
         // Player enters FrontDoor trigger -> Claptrap steps to action node, plays `DoorEnter`
-        // (`3.51 s`), unlocks/opens Front Door, and walks to ShelterStage!
+        // (`3.51 s`), unlocks/opens Front Door, and walks to ShelterStage once door opens >= 0.85!
         let inside_front = [front_door_pos[0] - 120.0, 0.0, 0.0];
         let mut saw_door_enter = false;
-        for _ in 0..60 {
+        for _ in 0..80 {
             let f = ctrl.step(0.1, inside_front, 0.0, &mut doors);
+            step_doors_dt(&mut doors, 0.1, inside_front);
             if f.actors
                 .iter()
                 .any(|a| a.id == "claptrap" && a.anim_role == StoryAnimRole::DoorEnter)
@@ -17074,8 +18672,9 @@ mod tests {
 
         // 3. Step Claptrap to ShelterStage wait node while player stays outside ShelterStage trigger.
         let outside_shelter = [shelter_wait_pos[0] - 500.0, 0.0, 0.0];
-        for _ in 0..60 {
+        for _ in 0..80 {
             let _ = ctrl.step(0.1, outside_shelter, 0.0, &mut doors);
+            step_doors_dt(&mut doors, 0.1, outside_shelter);
         }
         assert!(
             ctrl.active_eye_rip_cutscene().is_none(),
@@ -17199,5 +18798,658 @@ mod tests {
         );
         assert_eq!(ctrl.opening_phase(), act2_phase, "Act 2 phase must be unchanged");
         assert!(!ctrl.has_completed_objective(MISSION_MY_FIRST_GUN, "follow_claptrap"));
+    }
+
+    fn step_doors_dt(doors: &mut DoorsState, dt: f32, player_pos: [f32; 3]) {
+        let shape = ow_assets::movement::collide::Shape::Cylinder {
+            radius: 34.0,
+            half_height: 88.0,
+        };
+        let _ = doors.step(
+            dt,
+            [
+                f64::from(player_pos[0]),
+                f64::from(player_pos[1]),
+                f64::from(player_pos[2]) + 88.0,
+            ],
+            &shape,
+        );
+    }
+
+    fn make_synthetic_eye_rip_matinee(stage_pos: [f32; 3]) -> CookedEyeRipMatinee {
+        let vec_key = |time: f32, value: [f32; 3]| Key {
+            time,
+            value,
+            arrive: [0.0; 3],
+            leave: [0.0; 3],
+            mode: Mode::Linear,
+        };
+        let flt_key = |time: f32, value: f32| FloatKey {
+            time,
+            value,
+            arrive: 0.0,
+            leave: 0.0,
+            mode: Mode::Linear,
+        };
+        CookedEyeRipMatinee {
+            interp_length_sec: 12.0,
+            director_group_name: "DirGroup".to_string(),
+            director: DirectorTrack {
+                cuts: vec![
+                    DirectorCut {
+                        time: 0.0,
+                        transition_time: 0.0,
+                        target_cam_group: "Camera".to_string(),
+                    },
+                    DirectorCut {
+                        time: 3.5,
+                        transition_time: 0.0,
+                        target_cam_group: "Camera2".to_string(),
+                    },
+                    DirectorCut {
+                        time: 5.5,
+                        transition_time: 0.0,
+                        target_cam_group: "Camera3".to_string(),
+                    },
+                ],
+                simulate_camera_cuts_on_clients: false,
+            },
+            events: EventTrack {
+                keys: vec![EventKey {
+                    time: 8.2,
+                    event_name: "ToggleEyeOff".to_string(),
+                }],
+                fire_forwards: true,
+                fire_backwards: true,
+                fire_jumping_forwards: false,
+            },
+            slomo: SlomoTrack {
+                curve: FloatCurve {
+                    keys: vec![flt_key(0.0, 1.0), flt_key(12.0, 1.0)],
+                    broken: false,
+                },
+            },
+            fade: FadeTrack {
+                curve: FloatCurve {
+                    keys: vec![flt_key(0.0, 1.0), flt_key(0.5, 0.0)],
+                    broken: false,
+                },
+                persist_fade: false,
+            },
+            color_scale: ColorScaleTrack {
+                curve: Curve::default(),
+            },
+            cameras: vec![
+                CookedMatineeCameraGroup {
+                    group_name: "Camera".to_string(),
+                    move_track: MoveTrack {
+                        position: Curve {
+                            keys: vec![vec_key(0.0, [stage_pos[0], stage_pos[1], stage_pos[2] + 500.0])],
+                            broken: false,
+                        },
+                        euler: Curve {
+                            keys: vec![vec_key(0.0, [0.0, -70.0, 33.75])],
+                            broken: false,
+                        },
+                        frame: MoveFrame::World,
+                        rot_mode: RotMode::Keyframed,
+                        disable_movement: false,
+                        use_quat_interpolation: false,
+                    },
+                    fov_curve: FloatCurve {
+                        keys: vec![flt_key(0.0, 70.0)],
+                        broken: false,
+                    },
+                },
+                CookedMatineeCameraGroup {
+                    group_name: "Camera2".to_string(),
+                    move_track: MoveTrack {
+                        position: Curve {
+                            keys: vec![vec_key(3.5, [stage_pos[0] - 200.0, stage_pos[1] + 200.0, stage_pos[2] + 80.0])],
+                            broken: false,
+                        },
+                        euler: Curve {
+                            keys: vec![vec_key(3.5, [0.0, 10.0, -45.0])],
+                            broken: false,
+                        },
+                        frame: MoveFrame::World,
+                        rot_mode: RotMode::Keyframed,
+                        disable_movement: false,
+                        use_quat_interpolation: false,
+                    },
+                    fov_curve: FloatCurve {
+                        keys: vec![flt_key(3.5, 50.0)],
+                        broken: false,
+                    },
+                },
+                CookedMatineeCameraGroup {
+                    group_name: "Camera3".to_string(),
+                    move_track: MoveTrack {
+                        position: Curve {
+                            keys: vec![vec_key(5.5, [stage_pos[0] + 240.0, stage_pos[1] + 180.0, stage_pos[2] + 140.0])],
+                            broken: false,
+                        },
+                        euler: Curve {
+                            keys: vec![vec_key(5.5, [0.0, 40.0, -135.0])],
+                            broken: false,
+                        },
+                        frame: MoveFrame::World,
+                        rot_mode: RotMode::Keyframed,
+                        disable_movement: false,
+                        use_quat_interpolation: false,
+                    },
+                    fov_curve: FloatCurve {
+                        keys: vec![flt_key(5.5, 50.0)],
+                        broken: false,
+                    },
+                },
+            ],
+            claptrap: CookedMatineeActorGroup {
+                group_name: "ClapTrap".to_string(),
+                move_track: MoveTrack {
+                    position: Curve {
+                        keys: vec![vec_key(0.0, stage_pos)],
+                        broken: false,
+                    },
+                    euler: Curve {
+                        keys: vec![vec_key(0.0, [0.0, 0.0, 33.75])],
+                        broken: false,
+                    },
+                    frame: MoveFrame::World,
+                    rot_mode: RotMode::Keyframed,
+                    disable_movement: false,
+                    use_quat_interpolation: false,
+                },
+                anim_track: Some(AnimControlTrack {
+                    keys: vec![AnimControlKey {
+                        start_time: 0.5,
+                        seq_name: "Titlecard_Knuckledragger_Claptrap".to_string(),
+                        start_offset: 0.0,
+                        end_offset: 0.0,
+                        play_rate: 1.0,
+                        looping: false,
+                        reverse: false,
+                    }],
+                    slot_name: String::new(),
+                    enable_root_motion: false,
+                }),
+                visibility_track: Some(VisibilityTrack {
+                    keys: vec![
+                        VisibilityKey {
+                            time: 0.0,
+                            action: VisibilityAction::Show,
+                            active_condition: VisibilityCondition::Always,
+                        },
+                        VisibilityKey {
+                            time: 10.5,
+                            action: VisibilityAction::Hide,
+                            active_condition: VisibilityCondition::Always,
+                        },
+                    ],
+                    fire_forwards: true,
+                    fire_backwards: true,
+                    fire_jumping_forwards: false,
+                }),
+                ak_events: Vec::new(),
+            },
+            bullymong: CookedMatineeActorGroup {
+                group_name: "Bullymong".to_string(),
+                move_track: MoveTrack {
+                    position: Curve {
+                        keys: vec![
+                            vec_key(0.0, stage_pos),
+                            vec_key(10.5, stage_pos),
+                            vec_key(11.1, [stage_pos[0] - 250.0, stage_pos[1], stage_pos[2] + 1200.0]),
+                        ],
+                        broken: false,
+                    },
+                    euler: Curve {
+                        keys: vec![
+                            vec_key(0.0, [0.0, 0.0, 33.75]),
+                            vec_key(10.5, [0.0, 0.0, 33.75]),
+                            vec_key(11.1, [0.0, 0.0, 33.75]),
+                        ],
+                        broken: false,
+                    },
+                    frame: MoveFrame::World,
+                    rot_mode: RotMode::Keyframed,
+                    disable_movement: false,
+                    use_quat_interpolation: true,
+                },
+                anim_track: Some(AnimControlTrack {
+                    keys: vec![AnimControlKey {
+                        start_time: 0.5,
+                        seq_name: "Titlecard_Knuckledragger".to_string(),
+                        start_offset: 0.0,
+                        end_offset: 0.0,
+                        play_rate: 1.0,
+                        looping: false,
+                        reverse: false,
+                    }],
+                    slot_name: String::new(),
+                    enable_root_motion: false,
+                }),
+                visibility_track: Some(VisibilityTrack {
+                    keys: vec![
+                        VisibilityKey {
+                            time: 0.0,
+                            action: VisibilityAction::Show,
+                            active_condition: VisibilityCondition::Always,
+                        },
+                        VisibilityKey {
+                            time: 11.5,
+                            action: VisibilityAction::Hide,
+                            active_condition: VisibilityCondition::Always,
+                        },
+                    ],
+                    fire_forwards: true,
+                    fire_backwards: true,
+                    fire_jumping_forwards: false,
+                }),
+                ak_events: Vec::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn eye_rip_cutscene_emits_non_combat_matinee_prop_director_camera_and_hides_combat_boss() {
+        let origin = [0.0, 0.0, 0.0];
+        let stage_pos = [650.0, 120.0, 0.0];
+        let kd_den_pos = [4_000.0, 0.0, 0.0];
+        let matinee = make_synthetic_eye_rip_matinee(stage_pos);
+        let anchors = CookedChapter1Anchors {
+            knuckle_dragger: Some(kd_den_pos),
+            pistol_cabinet: Some([1_500.0, 0.0, 0.0]),
+            ..CookedChapter1Anchors::default()
+        };
+        let mut doors = DoorsState::empty();
+        let mut ctrl = EarlyCampaignController::for_map(
+            "Glacial_P",
+            origin,
+            CampaignSaveState::new_game_opening(),
+            LevelTravelPortalSet::empty(),
+        )
+        .with_cooked_chapter1_anchors(anchors)
+        .with_cooked_eye_rip_matinee(matinee);
+
+        assert_eq!(
+            ctrl.resolve_glacial_shelter_stage_pos(),
+            stage_pos,
+            "shelter stage must anchor to CookedEyeRipMatinee Claptrap start, not Ep1_WeaponLocker"
+        );
+
+        ctrl.skip_opening_cinematic();
+        // Walk Claptrap into the Matinee stage and trigger EyeRipAmbush.
+        for _ in 0..80 {
+            let ct = ctrl.actor_position("claptrap").unwrap();
+            let _ = ctrl.step(0.1, ct, 0.0, &mut doors);
+            if ctrl.active_eye_rip_cutscene().is_some() {
+                break;
+            }
+        }
+        assert!(ctrl.active_eye_rip_cutscene().is_some());
+
+        let mut saw_cam1 = false;
+        let mut saw_cam2 = false;
+        let mut saw_cam3 = false;
+        let mut saw_roof_leap = false;
+        let mut saw_ct_hidden_after_10_5 = false;
+        let mut saw_kd_prop_hidden_after_11_5 = false;
+
+        for _ in 0..130 {
+            let f = ctrl.step(0.1, stage_pos, 0.0, &mut doors);
+            if let Some(cs) = ctrl.active_eye_rip_cutscene() {
+                // Live combat boss `"knuckle_dragger"` must NEVER be visible during EyeRipAmbush.
+                assert!(
+                    !f.actors.iter().any(|a| a.id == "knuckle_dragger"),
+                    "live combat boss knuckle_dragger must stay hidden during EyeRipAmbush"
+                );
+                let cam = f
+                    .director_camera
+                    .as_ref()
+                    .expect("director_camera must be active during EyeRipAmbush");
+                match cam.camera_group.as_str() {
+                    "Camera" => {
+                        saw_cam1 = true;
+                        assert_eq!(cam.fov_angle_deg, Some(70.0));
+                    }
+                    "Camera2" => {
+                        saw_cam2 = true;
+                        assert_eq!(cam.fov_angle_deg, Some(50.0));
+                    }
+                    "Camera3" => {
+                        saw_cam3 = true;
+                        assert_eq!(cam.fov_angle_deg, Some(50.0));
+                    }
+                    other => panic!("unexpected camera group {other:?}"),
+                }
+
+                if cs.elapsed_sec < 10.5 {
+                    let ct_pose = f
+                        .actors
+                        .iter()
+                        .find(|a| a.id == "claptrap")
+                        .expect("cutscene Claptrap visible for t < 10.5 s");
+                    assert!(ct_pose.matinee_driven);
+                    assert_eq!(ct_pose.anim_role, StoryAnimRole::EyeRipVictim);
+                } else {
+                    if !f.actors.iter().any(|a| a.id == "claptrap") {
+                        saw_ct_hidden_after_10_5 = true;
+                    }
+                }
+
+                if cs.elapsed_sec < 11.5 {
+                    let prop = f
+                        .actors
+                        .iter()
+                        .find(|a| a.id == "eye_rip_knuckle_dragger_prop")
+                        .expect("cutscene KD prop visible for t < 11.5 s");
+                    assert!(!prop.hostile, "cutscene KD prop must have hostile == false");
+                    assert!(!prop.is_boss, "cutscene KD prop must have is_boss == false");
+                    assert!(prop.suppress_boss_bar, "cutscene KD prop must suppress boss bar");
+                    assert!(prop.matinee_driven, "cutscene KD prop must be matinee_driven");
+                    assert_eq!(prop.max_health, 0.0);
+                    assert_eq!(prop.anim_role, StoryAnimRole::EyeRip);
+                    if prop.feet_pos_uu[2] > stage_pos[2] + 500.0 {
+                        saw_roof_leap = true;
+                    }
+                } else if !f.actors.iter().any(|a| a.id == "eye_rip_knuckle_dragger_prop") {
+                    saw_kd_prop_hidden_after_11_5 = true;
+                }
+            } else {
+                assert!(
+                    f.director_camera.is_none(),
+                    "director_camera must clear once EyeRipAmbush completes"
+                );
+                break;
+            }
+        }
+        assert!(saw_cam1 && saw_cam2 && saw_cam3, "all 3 Director cuts must activate");
+        assert!(saw_roof_leap, "Bullymong MoveTrack roof leap must evaluate Z displacement");
+        assert!(saw_ct_hidden_after_10_5, "Claptrap VisibilityTrack Hide at 10.5 s must apply");
+        assert!(saw_kd_prop_hidden_after_11_5, "Bullymong VisibilityTrack Hide at 11.5 s must apply");
+        // Live combat boss remains untouched at his Frostbite Crevasse den and hidden.
+        let kd_actor = ctrl
+            .actors
+            .iter()
+            .find(|a| a.id == "knuckle_dragger")
+            .expect("combat knuckle_dragger still in actor table");
+        assert!(!kd_actor.visible);
+        assert_eq!(kd_actor.feet_pos_uu, kd_den_pos);
+    }
+
+    #[test]
+    fn claptrap_does_not_stall_mid_road_when_player_is_1200_uu_behind_on_cooked_escort_leg() {
+        let origin = [0.0, 0.0, 0.0];
+        let ridge1_pos = [2_000.0, 0.0, 0.0];
+        let mut gates = [None; Chapter1RendezvousRole::COUNT];
+        gates[Chapter1RendezvousRole::SnowfieldRidge1.index()] = Some(CookedRendezvousGate {
+            role: Chapter1RendezvousRole::SnowfieldRidge1,
+            trigger: CookedTriggerShape::Aabb {
+                min_uu: [ridge1_pos[0] - 200.0, -200.0, -100.0],
+                max_uu: [ridge1_pos[0] + 200.0, 200.0, 200.0],
+            },
+            secondary_trigger: None,
+            claptrap_wait_node_uu: ridge1_pos,
+            claptrap_action_node_uu: None,
+        });
+        let anchors = CookedChapter1Anchors {
+            rendezvous_gates: gates,
+            ..CookedChapter1Anchors::default()
+        };
+        let mut doors = DoorsState::empty();
+        let mut ctrl = EarlyCampaignController::for_map(
+            "Glacial_P",
+            origin,
+            CampaignSaveState::new_game_opening(),
+            LevelTravelPortalSet::empty(),
+        )
+        .with_cooked_chapter1_anchors(anchors);
+        let _ = ctrl.step(0.05, origin, 0.0, &mut doors);
+        ctrl.skip_opening_cinematic();
+
+        // Keep the player stationary at spawn (`origin`) while Claptrap runs `> 1,200 uu` ahead
+        // all the way to `ridge1_pos` (`2,000 uu` from spawn): he must NEVER stall mid-road!
+        let mut crossed_1200 = false;
+        let mut last_frame = ctrl.step(0.1, origin, 0.0, &mut doors);
+        for _ in 0..120 {
+            last_frame = ctrl.step(0.1, origin, 0.0, &mut doors);
+            let ct = ctrl.actor_position("claptrap").unwrap();
+            if ct[0] > 1_200.0 && ct[0] < 1_900.0 {
+                crossed_1200 = true;
+                let ct_pose = last_frame.actors.iter().find(|a| a.id == "claptrap").unwrap();
+                assert_eq!(
+                    ct_pose.anim_role,
+                    StoryAnimRole::Move,
+                    "Claptrap must keep moving at x={:?} even when player is > 1200 uu behind",
+                    ct[0]
+                );
+            }
+        }
+        assert!(crossed_1200, "Claptrap must advance past 1200 uu without stalling mid-road");
+        let ct_final = ctrl.actor_position("claptrap").unwrap();
+        assert!(
+            xy_dist_sq(ct_final, ridge1_pos).is_some_and(|d2| d2 <= 25.0 * 25.0),
+            "Claptrap must run all the way to SnowfieldRidge1 wait node (got {:?})",
+            ct_final
+        );
+        let ct_pose = last_frame.actors.iter().find(|a| a.id == "claptrap").unwrap();
+        assert_eq!(
+            ct_pose.anim_role,
+            StoryAnimRole::Wave,
+            "Claptrap should wait and Wave once he reaches the rendezvous wait node"
+        );
+    }
+
+    #[test]
+    fn claptrap_hides_talk_prompt_during_opening_escort_and_eye_rip_and_shows_on_return_eye() {
+        let origin = [0.0, 0.0, 0.0];
+        let (anchors, _, front_door_pos, shelter_wait_pos, _) = synthetic_rendezvous_anchors();
+        let mut doors = DoorsState::from_doors(vec![make_synthetic_front_door(front_door_pos)]);
+        let mut ctrl = EarlyCampaignController::for_map(
+            "Glacial_P",
+            origin,
+            CampaignSaveState::new_game_opening(),
+            LevelTravelPortalSet::empty(),
+        )
+        .with_cooked_chapter1_anchors(anchors);
+
+        // 1. Opening phase: NO `[E] TALK` prompt or interaction on Claptrap.
+        let ct0 = ctrl.actor_position("claptrap").unwrap();
+        let near_ct0 = [ct0[0] - 80.0, ct0[1], ct0[2]];
+        let f_open = ctrl.step(0.05, origin, 0.0, &mut doors);
+        assert!(f_open.interact_prompt.is_none());
+        assert!(ctrl.resolve_interact_prompt(near_ct0, [1.0, 0.0, 0.0], None).is_none());
+        assert!(ctrl.interact(near_ct0, [1.0, 0.0, 0.0], &mut doors).is_none());
+
+        // 2. `"Follow Claptrap"` escort (`Signpost`..=`ShelterStage`): NO `[E] TALK`.
+        ctrl.skip_opening_cinematic();
+        let ct_esc = ctrl.actor_position("claptrap").unwrap();
+        let near_esc = [ct_esc[0] - 80.0, ct_esc[1], ct_esc[2]];
+        let f_esc = ctrl.step(0.05, near_esc, 0.0, &mut doors);
+        assert!(f_esc.interact_prompt.is_none());
+        assert!(ctrl.interact(near_esc, [1.0, 0.0, 0.0], &mut doors).is_none());
+
+        // 3. `EyeRipAmbush`: NO `[E] TALK`.
+        ctrl.eye_rip_cutscene = Some(EyeRipCutsceneState {
+            elapsed_sec: 1.0,
+            duration_sec: 12.0,
+            active_camera_index: 0,
+            eye_toggled_off: false,
+            anchor_pos_uu: shelter_wait_pos,
+            anchor_yaw_rad: 0.0,
+        });
+        assert!(ctrl.resolve_interact_prompt(near_esc, [1.0, 0.0, 0.0], None).is_none());
+        assert!(ctrl.interact(near_esc, [1.0, 0.0, 0.0], &mut doors).is_none());
+
+        // 4. `return_eye` active after defeating Knuckle Dragger & looting eye: prompt & interact WORK!
+        let mut ret_save = CampaignSaveState::new_game_opening();
+        ret_save.mark_story_flag(FLAG_HUD_BOOTED);
+        ret_save.mark_story_flag(FLAG_EYE_RIP_COMPLETED);
+        ret_save.mark_story_flag(FLAG_GOT_FIRST_GUN);
+        ret_save.mark_story_flag(FLAG_GLACIAL_GATE_UNLOCKED);
+        ret_save.record_boss_defeated(BOSS_ID_KNUCKLE_DRAGGER);
+        ret_save.mark_story_flag(FLAG_KNUCKLE_DRAGGER_DEFEATED);
+        ret_save.mark_story_flag(FLAG_CLAPTRAP_EYE_PICKED_UP);
+        let mut ret_ctrl = EarlyCampaignController::for_map(
+            "Glacial_P",
+            origin,
+            ret_save,
+            LevelTravelPortalSet::empty(),
+        );
+        let _ = ret_ctrl.step(0.05, origin, 0.0, &mut doors);
+        let ct_ret = ret_ctrl.actor_position("claptrap").unwrap();
+        let near_ret = [ct_ret[0] - 80.0, ct_ret[1], ct_ret[2]];
+        let f_ret = ret_ctrl.step(0.05, near_ret, 0.0, &mut doors);
+        assert_eq!(
+            f_ret.interact_prompt.as_deref(),
+            Some("[E] Return Claptrap's Eye"),
+            "Claptrap must expose [E] Return Claptrap's Eye when return_eye is active"
+        );
+        let out = ret_ctrl
+            .interact(near_ret, [1.0, 0.0, 0.0], &mut doors)
+            .expect("return_eye interaction must succeed");
+        assert_eq!(out.kind, EarlyCampaignInteractKind::TalkedToNpc);
+    }
+
+    #[test]
+    fn claptrap_opening_vo_does_not_duplicate_on_first_approach() {
+        let origin = [0.0, 0.0, 0.0];
+        let mut doors = DoorsState::empty();
+
+        // Scenario A: Synthetic opening where player waits past t = 16 s (VO_EP1_INTRO_ALIVE fires
+        // in Act 1) and then walks up to Claptrap in the wave-greet ring (`<= 235 uu`): ZERO
+        // duplicate opening VO events may emit!
+        let mut ctrl = EarlyCampaignController::for_map(
+            "Glacial_P",
+            origin,
+            CampaignSaveState::new_game_opening(),
+            LevelTravelPortalSet::empty(),
+        );
+        let mut seen_events: Vec<String> = Vec::new();
+        for _ in 0..36 {
+            let f = ctrl.step(0.5, origin, 0.0, &mut doors);
+            for d in f.dialog_requests {
+                if let Some(ev) = d.event_name {
+                    seen_events.push(ev);
+                }
+            }
+        }
+        let ct_pos = ctrl.actor_position("claptrap").unwrap();
+        // Walk into wave-greet band, then right next to Claptrap.
+        for dx in [210.0_f32, 120.0, 40.0] {
+            let f = ctrl.step(0.1, [ct_pos[0] - dx, ct_pos[1], ct_pos[2]], 0.0, &mut doors);
+            for d in f.dialog_requests {
+                if let Some(ev) = d.event_name {
+                    seen_events.push(ev);
+                }
+            }
+        }
+        for ev in [
+            VO_EP1_INTRO_DIG,
+            VO_EP1_INTRO_ALIVE,
+            VO_EP1_INTRO_ECHO,
+            VO_EP1_FOLLOW_GO,
+            VO_EP1_ANGEL_ECHO,
+        ] {
+            let count = seen_events.iter().filter(|e| e.as_str() == ev).count();
+            assert!(
+                count <= 1,
+                "opening VO cue {ev} fired {count} times (must fire at most once!): {seen_events:?}"
+            );
+        }
+
+        // Scenario B: Full cooked Act 1 + Act 2 natural completion followed by walking up to Claptrap.
+        let (anchors, _, front_door_pos, _, _) = synthetic_rendezvous_anchors();
+        let mut doors_b = DoorsState::from_doors(vec![make_synthetic_front_door(front_door_pos)]);
+        let mut ctrl_b = EarlyCampaignController::for_map(
+            "Glacial_P",
+            origin,
+            CampaignSaveState::new_game_opening(),
+            LevelTravelPortalSet::empty(),
+        )
+        .with_cooked_chapter1_anchors(anchors);
+        let mut seen_b: Vec<String> = Vec::new();
+        for _ in 0..120 {
+            let f = ctrl_b.step(0.5, origin, 0.0, &mut doors_b);
+            for d in f.dialog_requests {
+                if let Some(ev) = d.event_name {
+                    seen_b.push(ev);
+                }
+            }
+        }
+        let ct_b = ctrl_b.actor_position("claptrap").unwrap();
+        for dx in [210.0_f32, 100.0, 20.0] {
+            let f = ctrl_b.step(0.1, [ct_b[0] - dx, ct_b[1], ct_b[2]], 0.0, &mut doors_b);
+            for d in f.dialog_requests {
+                if let Some(ev) = d.event_name {
+                    seen_b.push(ev);
+                }
+            }
+        }
+        for ev in [
+            VO_EP1_INTRO_DIG,
+            VO_EP1_INTRO_ALIVE,
+            VO_EP1_INTRO_ECHO,
+            VO_EP1_FOLLOW_GO,
+            VO_EP1_ANGEL_ECHO,
+        ] {
+            let count = seen_b.iter().filter(|e| e.as_str() == ev).count();
+            assert_eq!(
+                count, 1,
+                "cooked opening VO cue {ev} must fire exactly once across Act 1+2 + approach (got {count}): {seen_b:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn claptrap_holds_before_closed_door_until_open_fraction_reaches_0_85() {
+        let origin = [0.0, 0.0, 0.0];
+        let door_pos = [600.0, 0.0, 0.0];
+        let mut door = make_synthetic_front_door(door_pos);
+        door.story_tag = Some("test_gate".to_string());
+        door.lock_state = DoorLockState::Unlocked;
+        door.phase = DoorPhase::Opening(0.5);
+        door.progress = 0.5;
+        let mut doors = DoorsState::from_doors(vec![door]);
+
+        let mut ctrl = EarlyCampaignController::for_map(
+            "Glacial_P",
+            origin,
+            CampaignSaveState::new_game_opening(),
+            LevelTravelPortalSet::empty(),
+        );
+        ctrl.skip_opening_cinematic();
+        if let Some(ct) = ctrl.actors.iter_mut().find(|a| a.id == "claptrap") {
+            ct.feet_pos_uu = [300.0, 0.0, 0.0];
+            ct.set_move_target([900.0, 0.0, 0.0]);
+        }
+
+        // While door `open_fraction == 0.50 < 0.85`, Claptrap must hold at the threshold (`>= 130 uu`
+        // before `door_pos`) and NEVER phase through!
+        for _ in 0..30 {
+            let ct = ctrl.actor_position("claptrap").unwrap();
+            let _ = ctrl.step(0.1, ct, 0.0, &mut doors);
+        }
+        let ct_held = ctrl.actor_position("claptrap").unwrap();
+        assert!(
+            f64::from(door_pos[0] - ct_held[0]) >= CLAPTRAP_DOOR_CLEARANCE_RADIUS_UU - 25.0,
+            "Claptrap must hold before partially-open door (open_fraction=0.5 < 0.85); x={:?}",
+            ct_held[0]
+        );
+
+        // Once door opens past `0.85` (`0.90`), Claptrap crosses cleanly to `x = 900.0`!
+        doors.doors_mut()[0].phase = DoorPhase::Opening(0.90);
+        doors.doors_mut()[0].progress = 0.90;
+        for _ in 0..40 {
+            let ct = ctrl.actor_position("claptrap").unwrap();
+            let _ = ctrl.step(0.1, ct, 0.0, &mut doors);
+        }
+        let ct_crossed = ctrl.actor_position("claptrap").unwrap();
+        assert!(
+            ct_crossed[0] >= 880.0,
+            "Claptrap must cross cleanly once door open_fraction >= 0.85; x={:?}",
+            ct_crossed[0]
+        );
     }
 }
