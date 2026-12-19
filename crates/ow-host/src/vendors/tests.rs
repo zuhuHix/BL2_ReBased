@@ -1546,3 +1546,657 @@ fn open_and_buy_tab_reset_select_first_non_featured_shelf_row_with_fallback() {
     assert_eq!(state.open_index(4), Some(WorldAudioCue::VendorOpen));
     assert_eq!(state.selected_index(), 0);
 }
+
+fn synthetic_detailed_weapon(
+    title: &str,
+    manufacturer: &str,
+    rarity: &str,
+    family: WeaponFamily,
+    level: u32,
+    damage: f64,
+    pellets: Option<f64>,
+    accuracy: f32,
+    fire_interval: f64,
+    reload_time: f64,
+    clip_size: i32,
+    monetary_value: i32,
+) -> LoadoutSlot {
+    let mut stats = WeaponStats::new(damage, fire_interval, Some(1.0), Some(5000.0));
+    stats.projectiles = pellets;
+    stats.reload_time = Some(reload_time);
+    stats.clip_size = Some(clip_size);
+    stats.initial_clip = Some(clip_size);
+    let mut slot = LoadoutSlot::new(
+        title,
+        manufacturer,
+        family,
+        rarity,
+        level,
+        stats,
+        GestaltParts::default(),
+    );
+    slot.card_accuracy = Some(accuracy);
+    slot.monetary_value = monetary_value;
+    slot
+}
+
+fn synthetic_shield_gear(
+    id: u64,
+    title: &str,
+    manufacturer: &str,
+    rarity: &str,
+    level: u32,
+    capacity: f32,
+    recharge_rate: f32,
+    recharge_delay: f32,
+    monetary_value: i32,
+) -> GearItem {
+    let stats = vec![
+        GearStatRow::new("capacity", "Capacity", capacity, format!("{}", capacity as i32), 0, Some(true)),
+        GearStatRow::new(
+            "recharge_rate",
+            "Recharge Rate",
+            recharge_rate,
+            format!("{}", recharge_rate as i32),
+            0,
+            Some(true),
+        ),
+        GearStatRow::new(
+            "recharge_delay",
+            "Recharge Delay",
+            recharge_delay,
+            fmt_f(f64::from(recharge_delay), 1),
+            1,
+            Some(false),
+        ),
+    ];
+    GearItem::new(
+        id,
+        GearSlotKind::Shield,
+        title,
+        manufacturer,
+        rarity,
+        level,
+        monetary_value,
+        stats,
+        Some("Synthetic shield".to_string()),
+    )
+}
+
+#[test]
+fn compare_mode_toggle_slot_cycling_and_exact_stat_delta_signs() {
+    // Equipped weapons: Slot 1 (baseline Pistol) & Slot 2 (heavy Shotgun).
+    let eq_pistol = synthetic_detailed_weapon(
+        "Starter Sidearm",
+        "Dahl",
+        "Common",
+        WeaponFamily::Pistol,
+        8,
+        50.0,
+        None,
+        88.0,
+        0.20, // 5.0 fire rate
+        2.5,  // reload time
+        12,
+        100,
+    );
+    let eq_shotgun = synthetic_detailed_weapon(
+        "Equipped Scatter",
+        "Jakobs",
+        "Uncommon",
+        WeaponFamily::Shotgun,
+        8,
+        20.0,
+        Some(6.0), // 120 total damage
+        65.0,
+        0.50, // 2.0 fire rate
+        3.2,
+        4,
+        180,
+    );
+    let loadout = PlayLoadout::new(vec![eq_pistol.clone(), eq_shotgun.clone()]);
+
+    // Vendor weapon: higher damage (85), higher accuracy (94.0), lower fire rate (4.0),
+    // FASTER (lower!) reload time (1.4 vs 2.5 -> Better/green!), equal mag size (12), higher value (240).
+    let shop_rifle = synthetic_detailed_weapon(
+        "Precision Carbine",
+        "Hyperion",
+        "Rare",
+        WeaponFamily::AssaultRifle,
+        8,
+        85.0,
+        None,
+        94.0,
+        0.25, // 4.0 fire rate (< 5.0 -> Worse/red)
+        1.4,  // reload time (< 2.5 -> Better/green!)
+        12,   // equal to eq_pistol mag 12 -> Equal
+        240,
+    );
+    let shop_shield = synthetic_shield_gear(
+        0,
+        "Fast Barrier",
+        "Anshin",
+        "Rare",
+        8,
+        420.0, // > 250 -> Better/green
+        65.0,  // > 40 -> Better/green
+        1.8,   // < 3.4 -> Better/green (lower recharge delay!)
+        300,
+    );
+
+    let mut inv = InventoryState::new();
+    inv.equipped_gear[GearSlotKind::Shield.index()] = Some(synthetic_shield_gear(
+        10,
+        "Equipped Barrier",
+        "Pangolin",
+        "Common",
+        8,
+        250.0,
+        40.0,
+        3.4,
+        120,
+    ));
+
+    let mut machine = synthetic_machine("V_Compare", ShopKind::Weapons, [200.0, 0.0, 0.0], &[]);
+    machine.stock = vec![
+        stock_item_from_weapon_slot(shop_rifle.clone(), 8, false),
+        stock_item_from_rolled_gear(&shop_shield, false),
+        stock_item_from_ammo_spec(STANDARD_AMMO_SPECS[0], 8, false),
+    ];
+    let mut vendors = VendorsState::from_machines(vec![machine], 20.0, 8, Vec::new());
+    assert!(vendors.set_rolled_gear(0, 1, shop_shield.clone()));
+    assert_eq!(vendors.open_index(0), Some(WorldAudioCue::VendorOpen));
+    assert_eq!(vendors.selected_index(), 0);
+    assert!(!vendors.is_compare_active());
+
+    // Toggle Compare ON for vendor weapon -> matches active equipped weapon slot 0.
+    assert!(vendors.toggle_compare(Some(&loadout), Some(&inv)));
+    assert!(vendors.is_compare_active());
+    assert_eq!(vendors.compare_equipped_slot(), 0);
+
+    let snap0 = vendors
+        .compare_snapshot(Some(&loadout), Some(&inv))
+        .expect("weapon compare snapshot");
+    assert_eq!(snap0.equipped_slot_index, 0);
+    assert_eq!(snap0.cyclable_slot_count, 2);
+    fn delta_by_key<'a>(
+        snap: &'a VendorCompareSnapshot,
+        key: &str,
+    ) -> &'a VendorCompareStatDelta {
+        snap.stat_deltas
+            .iter()
+            .find(|d| d.key == key)
+            .unwrap_or_else(|| panic!("missing delta {key}"))
+    }
+    let dmg = delta_by_key(&snap0, "damage");
+    assert_eq!(dmg.delta_kind, VendorStatDeltaKind::Better);
+    assert_eq!(dmg.color_hex, VENDOR_COMPARE_BETTER_HEX);
+    assert_eq!(dmg.delta_kind.arrow_label(), "up");
+    assert_eq!(dmg.formatted_delta, "+35");
+
+    let acc = delta_by_key(&snap0, "accuracy");
+    assert_eq!(acc.delta_kind, VendorStatDeltaKind::Better);
+    assert_eq!(acc.color_hex, VENDOR_COMPARE_BETTER_HEX);
+
+    let fr = delta_by_key(&snap0, "fire_rate");
+    assert_eq!(fr.delta_kind, VendorStatDeltaKind::Worse);
+    assert_eq!(fr.color_hex, VENDOR_COMPARE_WORSE_HEX);
+    assert_eq!(fr.delta_kind.arrow_label(), "down");
+
+    let rel = delta_by_key(&snap0, "reload_speed");
+    assert_eq!(
+        rel.delta_kind,
+        VendorStatDeltaKind::Better,
+        "lower reload time (1.4s vs 2.5s) MUST be Better / green up-arrow!"
+    );
+    assert_eq!(rel.color_hex, VENDOR_COMPARE_BETTER_HEX);
+    assert_eq!(rel.formatted_delta, "-1.1");
+
+    let mag = delta_by_key(&snap0, "magazine_size");
+    assert_eq!(mag.delta_kind, VendorStatDeltaKind::Equal);
+    assert_eq!(mag.color_hex, VENDOR_COMPARE_EQUAL_HEX);
+
+    let val = delta_by_key(&snap0, "value");
+    assert_eq!(val.delta_kind, VendorStatDeltaKind::Better);
+    assert_eq!(val.formatted_delta, "+140");
+
+    // Cycle equipped weapon slot with Left/Right (+1 -> slot 1: 20x6=120 dmg shotgun).
+    assert_eq!(vendors.cycle_compare_slot(1, Some(&loadout), Some(&inv)), Some(1));
+    let snap1 = vendors
+        .compare_snapshot(Some(&loadout), Some(&inv))
+        .expect("cycled compare snapshot");
+    assert_eq!(snap1.equipped_slot_index, 1);
+    assert_eq!(
+        delta_by_key(&snap1, "damage").delta_kind,
+        VendorStatDeltaKind::Worse,
+        "85 dmg rifle vs 20x6=120 dmg shotgun must be Worse / red!"
+    );
+    assert_eq!(delta_by_key(&snap1, "fire_rate").delta_kind, VendorStatDeltaKind::Better);
+    assert_eq!(delta_by_key(&snap1, "magazine_size").delta_kind, VendorStatDeltaKind::Better);
+    // Wrapping forward returns to slot 0, and backward returns to slot 1.
+    assert_eq!(vendors.cycle_compare_slot(1, Some(&loadout), Some(&inv)), Some(0));
+    assert_eq!(vendors.cycle_compare_slot(-1, Some(&loadout), Some(&inv)), Some(1));
+
+    // Pressing Esc exits Compare FIRST without closing the vendor!
+    assert_eq!(vendors.handle_escape(), VendorEscapeAction::ExitedCompare);
+    assert!(!vendors.is_compare_active());
+    assert!(vendors.is_open());
+
+    // Select vendor Shield (row 1) and toggle Compare -> matches equipped Shield with exact Shield deltas.
+    vendors.move_selection(1, 0);
+    assert!(vendors.toggle_compare(Some(&loadout), Some(&inv)));
+    assert_eq!(vendors.compare_equipped_slot(), MAX_LOADOUT_SLOTS + GearSlotKind::Shield.index());
+    let shield_snap = vendors
+        .compare_snapshot(Some(&loadout), Some(&inv))
+        .expect("shield compare snapshot");
+    assert_eq!(delta_by_key(&shield_snap, "capacity").delta_kind, VendorStatDeltaKind::Better);
+    assert_eq!(delta_by_key(&shield_snap, "recharge_rate").delta_kind, VendorStatDeltaKind::Better);
+    assert_eq!(
+        delta_by_key(&shield_snap, "recharge_delay").delta_kind,
+        VendorStatDeltaKind::Better,
+        "lower shield recharge delay (1.8s vs 3.4s) MUST be Better / green!"
+    );
+    assert_eq!(delta_by_key(&shield_snap, "value").delta_kind, VendorStatDeltaKind::Better);
+
+    // Toggle Compare OFF cleanly.
+    assert!(!vendors.toggle_compare(Some(&loadout), Some(&inv)));
+    assert!(!vendors.is_compare_active());
+
+    // Non-equippable Ammo consumable refuses Compare cleanly without entering Compare Mode.
+    vendors.move_selection(1, 0);
+    assert!(!vendors.toggle_compare(Some(&loadout), Some(&inv)));
+    assert!(!vendors.is_compare_active());
+}
+
+#[test]
+fn sell_all_trash_sells_only_junk_backpack_items_preserves_favorites_equipped_and_populates_buyback() {
+    let machines = vec![synthetic_machine("V_Trash", ShopKind::Weapons, [200.0, 0.0, 0.0], &[])];
+    let mut vendors = VendorsState::from_machines(machines, 20.0, 8, Vec::new());
+    assert_eq!(vendors.open_index(0), Some(WorldAudioCue::VendorOpen));
+
+    let mut loadout = PlayLoadout::new(vec![
+        synthetic_weapon("Equipped Junk Flagged", "Common", WeaponFamily::Pistol, 99),
+        synthetic_weapon("Equipped Keeper", "Rare", WeaponFamily::Smg, 150),
+    ]);
+    let mut inv = InventoryState::new();
+    inv.capacity = 12;
+    // Even if an equipped weapon or equipped gear is marked Junk, Sell Trash must NEVER sell equipped items!
+    inv.equipped_weapon_marks[0] = ItemMark::Junk;
+    let mut eq_shield = synthetic_shield_gear(1, "Equipped Shield", "Pangolin", "Rare", 8, 300.0, 50.0, 2.5, 220);
+    eq_shield.mark = ItemMark::Junk;
+    inv.equipped_gear[GearSlotKind::Shield.index()] = Some(eq_shield);
+
+    // Populate backpack: 2 Trash (Weapon + Gear), 2 Favorite (Weapon + Gear), 2 Unmarked (Weapon + Gear).
+    let _ = inv.add_weapon_to_backpack(synthetic_weapon("Trash Pistol", "Common", WeaponFamily::Pistol, 45));
+    inv.backpack.last_mut().unwrap().set_mark(ItemMark::Junk);
+
+    let _ = inv.add_weapon_to_backpack(synthetic_weapon("Fav Rifle", "Epic", WeaponFamily::AssaultRifle, 210));
+    inv.backpack.last_mut().unwrap().set_mark(ItemMark::Favorite);
+
+    let mut trash_gear = synthetic_shield_gear(0, "Trash Barrier", "Bandit", "Common", 8, 120.0, 20.0, 4.0, 80);
+    trash_gear.mark = ItemMark::Junk;
+    let _ = inv.add_gear_to_backpack(trash_gear);
+
+    let _ = inv.add_weapon_to_backpack(synthetic_weapon("Plain Shotgun", "Uncommon", WeaponFamily::Shotgun, 60));
+
+    let mut fav_gear = synthetic_shield_gear(0, "Fav Barrier", "Anshin", "Rare", 8, 400.0, 60.0, 2.0, 175);
+    fav_gear.mark = ItemMark::Favorite;
+    let _ = inv.add_gear_to_backpack(fav_gear);
+
+    let plain_gear = synthetic_shield_gear(0, "Plain Barrier", "Tediore", "Uncommon", 8, 200.0, 45.0, 2.2, 55);
+    let _ = inv.add_gear_to_backpack(plain_gear);
+
+    let mut money = 500u32;
+    let mut eridium = 0u32;
+    let mut health = 200.0f32;
+    let mut ammo = [100; 6];
+    let caps = [200; 6];
+
+    let out = vendors
+        .sell_all_trash_with_outcome(&mut VendorTransactionContext {
+            player_money: &mut money,
+            player_eridium: &mut eridium,
+            player_health: &mut health,
+            player_max_health: 200.0,
+            ammo_reserves: &mut ammo,
+            ammo_caps: &caps,
+            loadout: Some(&mut loadout),
+            inventory: Some(&mut inv),
+        })
+        .expect("sell trash outcome");
+
+    assert!(out.succeeded);
+    assert_eq!(out.sold_count, 2);
+    assert_eq!(out.total_cash_gained, 45 + 80);
+    assert_eq!(out.audio_cue, WorldAudioCue::VendorSell);
+    assert_eq!(money, 500 + 125);
+
+    // Equipped items strictly preserved!
+    assert_eq!(loadout.len(), 2);
+    assert!(inv.equipped_gear[GearSlotKind::Shield.index()].is_some());
+
+    // Only Favorite & None-marked backpack items remain (in exact original order).
+    let kept: Vec<(String, ItemMark)> = inv
+        .backpack
+        .iter()
+        .map(|it| (it.title(), it.mark()))
+        .collect();
+    assert_eq!(
+        kept,
+        vec![
+            ("Jakobs Fav Rifle".to_string(), ItemMark::Favorite),
+            ("Jakobs Plain Shotgun".to_string(), ItemMark::None),
+            ("Fav Barrier".to_string(), ItemMark::Favorite),
+            ("Plain Barrier".to_string(), ItemMark::None),
+        ]
+    );
+
+    // Both sold trash items appear in Buyback at exact refund value (newest first) for undo!
+    assert_eq!(vendors.buy_back_entries().len(), 2);
+    assert_eq!(vendors.buy_back_entries()[0].title, "Trash Barrier");
+    assert_eq!(vendors.buy_back_entries()[0].monetary_value, 80);
+    assert_eq!(vendors.buy_back_entries()[1].title, "Jakobs Trash Pistol");
+    assert_eq!(vendors.buy_back_entries()[1].monetary_value, 45);
+
+    // Buying back the sold trash shield restores it cleanly with ItemMark::None (so undo won't re-sell on next Del).
+    vendors.set_page(VendorPage::BuyBack);
+    let undo = vendors
+        .confirm(&mut VendorTransactionContext {
+            player_money: &mut money,
+            player_eridium: &mut eridium,
+            player_health: &mut health,
+            player_max_health: 200.0,
+            ammo_reserves: &mut ammo,
+            ammo_caps: &caps,
+            loadout: Some(&mut loadout),
+            inventory: Some(&mut inv),
+        })
+        .expect("undo buy back");
+    assert!(undo.succeeded);
+    assert_eq!(money, 500 + 45);
+    assert_eq!(inv.backpack.last().unwrap().title(), "Trash Barrier");
+    assert_eq!(inv.backpack.last().unwrap().mark(), ItemMark::None);
+
+    // Calling Sell All Trash when zero trash remains returns (0, 0) + VendorDenied cleanly.
+    let empty_out = vendors
+        .sell_all_trash_with_outcome(&mut VendorTransactionContext {
+            player_money: &mut money,
+            player_eridium: &mut eridium,
+            player_health: &mut health,
+            player_max_health: 200.0,
+            ammo_reserves: &mut ammo,
+            ammo_caps: &caps,
+            loadout: Some(&mut loadout),
+            inventory: Some(&mut inv),
+        })
+        .expect("empty trash outcome");
+    assert!(!empty_out.succeeded);
+    assert_eq!(empty_out.sold_count, 0);
+    assert_eq!(empty_out.total_cash_gained, 0);
+    assert_eq!(empty_out.audio_cue, WorldAudioCue::VendorDenied);
+    assert_eq!(empty_out.toast, "NO TRASH TO SELL");
+}
+
+#[test]
+fn vendor_sort_modes_produce_deterministic_orders_and_wrap_on_pgup_pgdn() {
+    // 1. Cycle wrap verification (`PgDn` next & `PgUp` prev across all 5 modes).
+    let iotd = synthetic_detailed_weapon("IOTD Special", "Maliwan", "Legendary", WeaponFamily::SniperRifle, 9, 120.0, None, 96.0, 0.8, 3.0, 6, 500);
+    let w_sniper = synthetic_detailed_weapon("Vladof Needle", "Vladof", "Uncommon", WeaponFamily::SniperRifle, 10, 90.0, None, 94.0, 0.5, 2.5, 8, 90);
+    let w_pistol = synthetic_detailed_weapon("Dahl Sidearm", "Dahl", "Epic", WeaponFamily::Pistol, 6, 45.0, None, 90.0, 0.18, 1.8, 14, 150);
+    let w_smg = synthetic_detailed_weapon("Bandit Spray", "Bandit", "Common", WeaponFamily::Smg, 8, 25.0, None, 75.0, 0.12, 3.0, 40, 220);
+    let g_shield = synthetic_shield_gear(0, "Anshin Ward", "Anshin", "Rare", 7, 300.0, 50.0, 2.5, 180);
+
+    let mut machine = synthetic_machine("V_Sort", ShopKind::Weapons, [200.0, 0.0, 0.0], &[]);
+    machine.stock = vec![
+        stock_item_from_weapon_slot(iotd, 9, true),
+        stock_item_from_rolled_gear(&g_shield, false),
+        stock_item_from_weapon_slot(w_sniper, 10, false),
+        stock_item_from_weapon_slot(w_pistol, 6, false),
+        stock_item_from_weapon_slot(w_smg, 8, false),
+    ];
+    let mut vendors = VendorsState::from_machines(vec![machine], 20.0, 8, Vec::new());
+    assert!(vendors.set_rolled_gear(0, 1, g_shield.clone()));
+    assert_eq!(vendors.open_index(0), Some(WorldAudioCue::VendorOpen));
+    assert_eq!(vendors.sort_mode(), VendorSortMode::Type);
+
+    // PgDn (`cycle_sort_next`): Type -> Rarity -> Value -> Level -> Manufacturer -> Type.
+    assert_eq!(vendors.cycle_sort_next(), VendorSortMode::Rarity);
+    assert_eq!(vendors.cycle_sort_next(), VendorSortMode::Value);
+    assert_eq!(vendors.cycle_sort_next(), VendorSortMode::Level);
+    assert_eq!(vendors.cycle_sort_next(), VendorSortMode::Manufacturer);
+    assert_eq!(vendors.cycle_sort_next(), VendorSortMode::Type);
+
+    // PgUp (`cycle_sort_prev`): Type -> Manufacturer -> Level -> Value -> Rarity -> Type.
+    assert_eq!(vendors.cycle_sort_prev(), VendorSortMode::Manufacturer);
+    assert_eq!(vendors.cycle_sort_prev(), VendorSortMode::Level);
+    assert_eq!(vendors.cycle_sort_prev(), VendorSortMode::Value);
+    assert_eq!(vendors.cycle_sort_prev(), VendorSortMode::Rarity);
+    assert_eq!(vendors.cycle_sort_prev(), VendorSortMode::Type);
+
+    let buy_titles = |v: &mut VendorsState, mode: VendorSortMode| -> Vec<String> {
+        v.set_sort_mode(mode);
+        v.overlay_view_with_inventory(99999, 0, None, None)
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| r.title)
+            .collect()
+    };
+
+    // IOTD stays at index 0 across EVERY sort mode; shelf rows sort deterministically!
+    // Type: Pistol -> SMG -> Sniper -> Shield.
+    let by_type = buy_titles(&mut vendors, VendorSortMode::Type);
+    assert_eq!(by_type[0], "Maliwan IOTD Special");
+    assert_eq!(
+        &by_type[1..],
+        &["Dahl Sidearm", "Bandit Spray", "Vladof Needle", "Anshin Ward"]
+    );
+
+    // Rarity (descending): Epic -> Rare -> Uncommon -> Common.
+    let by_rarity = buy_titles(&mut vendors, VendorSortMode::Rarity);
+    assert_eq!(by_rarity[0], "Maliwan IOTD Special");
+    assert_eq!(
+        &by_rarity[1..],
+        &["Dahl Sidearm", "Anshin Ward", "Vladof Needle", "Bandit Spray"]
+    );
+
+    // Value (price descending): Bandit Spray (mv 220 lv 8 -> $1148) > Anshin Ward (mv 180 lv 7 -> $914)
+    // > Dahl Sidearm (mv 150 lv 6 -> $741) > Vladof Needle (mv 90 lv 10 -> $495).
+    let by_value = buy_titles(&mut vendors, VendorSortMode::Value);
+    assert_eq!(by_value[0], "Maliwan IOTD Special");
+    assert_eq!(
+        &by_value[1..],
+        &["Bandit Spray", "Anshin Ward", "Dahl Sidearm", "Vladof Needle"]
+    );
+
+    // Level (descending): lv 10 -> lv 8 -> lv 7 -> lv 6.
+    let by_level = buy_titles(&mut vendors, VendorSortMode::Level);
+    assert_eq!(by_level[0], "Maliwan IOTD Special");
+    assert_eq!(
+        &by_level[1..],
+        &["Vladof Needle", "Bandit Spray", "Anshin Ward", "Dahl Sidearm"]
+    );
+
+    // Manufacturer (alphabetical): Anshin -> Bandit -> Dahl -> Vladof.
+    let by_mfg = buy_titles(&mut vendors, VendorSortMode::Manufacturer);
+    assert_eq!(by_mfg[0], "Maliwan IOTD Special");
+    assert_eq!(
+        &by_mfg[1..],
+        &["Anshin Ward", "Bandit Spray", "Dahl Sidearm", "Vladof Needle"]
+    );
+
+    // Buying row 1 while sorted by Manufacturer buys the sorted item ("Anshin Ward"), NOT unsorted row 1!
+    let mut inv = InventoryState::new();
+    let mut money = 5000u32;
+    let mut eridium = 0u32;
+    let mut health = 200.0f32;
+    let mut ammo = [100; 6];
+    let caps = [200; 6];
+    // Move selection to row 2 ("Bandit Spray", raw stock index 4) while sorted by Manufacturer.
+    vendors.set_sort_mode(VendorSortMode::Manufacturer);
+    assert_eq!(vendors.selected_index(), 1); // Anshin Ward
+    vendors.move_selection(1, 0); // Bandit Spray
+    let bought = vendors
+        .confirm(&mut VendorTransactionContext {
+            player_money: &mut money,
+            player_eridium: &mut eridium,
+            player_health: &mut health,
+            player_max_health: 200.0,
+            ammo_reserves: &mut ammo,
+            ammo_caps: &caps,
+            loadout: None,
+            inventory: Some(&mut inv),
+        })
+        .expect("buy sorted row");
+    assert!(bought.succeeded);
+    assert_eq!(inv.backpack[0].title(), "Bandit Spray");
+
+    // 2. Sell-tab sorting across all 5 modes + selling the exact sorted item!
+    let mut sell_inv = InventoryState::new();
+    let _ = sell_inv.add_gear_to_backpack(synthetic_shield_gear(0, "Zeta Barrier", "Torgue", "Common", 5, 100.0, 20.0, 3.0, 40));
+    let _ = sell_inv.add_weapon_to_backpack(synthetic_detailed_weapon("Alpha Pistol", "Anshin", "Epic", WeaponFamily::Pistol, 9, 50.0, None, 90.0, 0.2, 2.0, 12, 300));
+    let _ = sell_inv.add_weapon_to_backpack(synthetic_detailed_weapon("Mid Sniper", "Hyperion", "Rare", WeaponFamily::SniperRifle, 7, 110.0, None, 95.0, 0.7, 3.0, 6, 150));
+    let mut sell_lo = PlayLoadout::new(vec![synthetic_detailed_weapon("Starter Gun", "Dahl", "Uncommon", WeaponFamily::Smg, 6, 30.0, None, 85.0, 0.15, 2.0, 24, 90)]);
+
+    vendors.set_page(VendorPage::Sell);
+    let sell_titles = |v: &mut VendorsState, mode: VendorSortMode| -> Vec<String> {
+        v.set_sort_mode(mode);
+        v.overlay_view_with_inventory(money, 0, Some(&sell_lo), Some(&sell_inv))
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|r| r.title)
+            .collect()
+    };
+
+    assert_eq!(
+        sell_titles(&mut vendors, VendorSortMode::Type),
+        vec![
+            "[BP] Anshin Alpha Pistol",
+            "[1] Dahl Starter Gun",
+            "[BP] Hyperion Mid Sniper",
+            "[BP] Zeta Barrier",
+        ]
+    );
+    assert_eq!(
+        sell_titles(&mut vendors, VendorSortMode::Rarity),
+        vec![
+            "[BP] Anshin Alpha Pistol",
+            "[BP] Hyperion Mid Sniper",
+            "[1] Dahl Starter Gun",
+            "[BP] Zeta Barrier",
+        ]
+    );
+    assert_eq!(
+        sell_titles(&mut vendors, VendorSortMode::Value),
+        vec![
+            "[BP] Anshin Alpha Pistol",
+            "[BP] Hyperion Mid Sniper",
+            "[1] Dahl Starter Gun",
+            "[BP] Zeta Barrier",
+        ]
+    );
+    assert_eq!(
+        sell_titles(&mut vendors, VendorSortMode::Level),
+        vec![
+            "[BP] Anshin Alpha Pistol",
+            "[BP] Hyperion Mid Sniper",
+            "[1] Dahl Starter Gun",
+            "[BP] Zeta Barrier",
+        ]
+    );
+    assert_eq!(
+        sell_titles(&mut vendors, VendorSortMode::Manufacturer),
+        vec![
+            "[BP] Anshin Alpha Pistol",
+            "[1] Dahl Starter Gun",
+            "[BP] Hyperion Mid Sniper",
+            "[BP] Zeta Barrier",
+        ]
+    );
+
+    // Sell row 0 while sorted by Manufacturer -> must sell "Anshin Alpha Pistol" (raw backpack index 1, +$300)!
+    let money_before_sell = money;
+    let sold = vendors
+        .confirm(&mut VendorTransactionContext {
+            player_money: &mut money,
+            player_eridium: &mut eridium,
+            player_health: &mut health,
+            player_max_health: 200.0,
+            ammo_reserves: &mut ammo,
+            ammo_caps: &caps,
+            loadout: Some(&mut sell_lo),
+            inventory: Some(&mut sell_inv),
+        })
+        .expect("sell sorted backpack item");
+    assert!(sold.succeeded);
+    assert_eq!(money, money_before_sell + 300);
+    assert_eq!(vendors.buy_back_entries()[0].title, "Anshin Alpha Pistol");
+}
+
+#[test]
+fn inspect_mode_toggle_rotation_zoom_clamping_and_escape_hierarchy() {
+    let pool = vec![
+        synthetic_weapon("Featured Rifle", "Rare", WeaponFamily::AssaultRifle, 90),
+        synthetic_weapon("Shelf Pistol", "Uncommon", WeaponFamily::Pistol, 50),
+    ];
+    let machines = vec![synthetic_machine("V_Inspect", ShopKind::Weapons, [200.0, 0.0, 0.0], &pool)];
+    let mut vendors = VendorsState::from_machines(machines, 20.0, 8, pool);
+    let loadout = PlayLoadout::new(vec![synthetic_weapon("Eq Gun", "Common", WeaponFamily::Pistol, 20)]);
+    let inv = InventoryState::new();
+
+    // Closed vendor refuses inspect toggle cleanly.
+    assert!(!vendors.toggle_inspect(Some(&loadout), Some(&inv)));
+    assert!(!vendors.is_inspect_active());
+
+    assert_eq!(vendors.open_index(0), Some(WorldAudioCue::VendorOpen));
+    assert_eq!(vendors.selected_index(), 1); // Shelf Pistol
+
+    // Entering Compare then entering Inspect must cleanly exit Compare.
+    assert!(vendors.toggle_compare(Some(&loadout), Some(&inv)));
+    assert!(vendors.is_compare_active());
+    assert!(vendors.toggle_inspect(Some(&loadout), Some(&inv)));
+    assert!(vendors.is_inspect_active());
+    assert!(!vendors.is_compare_active());
+    assert_eq!(vendors.inspect_yaw_deg(), 0.0);
+    assert_eq!(vendors.inspect_pitch_deg(), 0.0);
+    assert_eq!(vendors.inspect_zoom(), VENDOR_INSPECT_ZOOM_DEFAULT);
+    let target = vendors.inspected_item().expect("inspected item descriptor");
+    assert!(target.is_weapon());
+    assert_eq!(target.title(), "Jakobs Shelf Pistol");
+
+    // Selection movement is blocked while Inspect is active.
+    vendors.move_selection(1, 0);
+    assert_eq!(vendors.selected_index(), 1);
+
+    // Yaw wraps [0, 360), pitch clamps [-70, 70], zoom clamps [0.6, 2.0], non-finite ignored!
+    assert!(vendors.rotate_inspect(375.0, 120.0));
+    assert!((vendors.inspect_yaw_deg() - 15.0).abs() < 1e-4);
+    assert!((vendors.inspect_pitch_deg() - VENDOR_INSPECT_PITCH_MAX_DEG).abs() < 1e-4);
+
+    assert!(vendors.rotate_inspect(-40.0, -250.0));
+    assert!((vendors.inspect_yaw_deg() - 335.0).abs() < 1e-4);
+    assert!((vendors.inspect_pitch_deg() - VENDOR_INSPECT_PITCH_MIN_DEG).abs() < 1e-4);
+
+    assert!(!vendors.rotate_inspect(f32::NAN, f32::INFINITY));
+    assert!((vendors.inspect_yaw_deg() - 335.0).abs() < 1e-4);
+
+    assert!(vendors.zoom_inspect(5.0));
+    assert!((vendors.inspect_zoom() - VENDOR_INSPECT_ZOOM_MAX).abs() < 1e-4);
+    assert!(vendors.zoom_inspect(-10.0));
+    assert!((vendors.inspect_zoom() - VENDOR_INSPECT_ZOOM_MIN).abs() < 1e-4);
+    assert!(!vendors.zoom_inspect(f32::NAN));
+
+    // Esc exits Inspect FIRST without closing the vendor; second Esc closes the vendor!
+    assert_eq!(vendors.handle_escape(), VendorEscapeAction::ExitedInspect);
+    assert!(!vendors.is_inspect_active());
+    assert!(vendors.inspected_item().is_none());
+    assert!(vendors.is_open());
+
+    assert_eq!(
+        vendors.handle_escape(),
+        VendorEscapeAction::ClosedVendor(WorldAudioCue::VendorClose)
+    );
+    assert!(!vendors.is_open());
+    assert_eq!(vendors.handle_escape(), VendorEscapeAction::AlreadyClosed);
+}
