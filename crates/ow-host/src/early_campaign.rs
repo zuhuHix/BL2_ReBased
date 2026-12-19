@@ -7722,6 +7722,10 @@ impl EarlyCampaignController {
                         true,
                     );
                 }
+                // Story-map `Engine.InterpActor` doors on Windshear Waste are driven by Claptrap /
+                // Kismet progression rather than player `[E]` toggling (while keeping `[LOCKED]`
+                // prompts on locked story gates; `UNVERIFIED` host policy).
+                doors.set_story_doors_non_interactive();
             }
             MapMode::Chapter2SouthernShelf => {
                 if let Some(fuse_pos) = self
@@ -7772,8 +7776,12 @@ impl EarlyCampaignController {
                         false,
                     );
                 }
+                doors.set_story_doors_non_interactive();
             }
-            MapMode::Chapter3ThreeHornsDivide | MapMode::SanctuaryHub | MapMode::Unknown => {}
+            MapMode::Chapter3ThreeHornsDivide => {
+                doors.set_story_doors_non_interactive();
+            }
+            MapMode::SanctuaryHub | MapMode::Unknown => {}
         }
     }
 
@@ -7998,7 +8006,9 @@ impl EarlyCampaignController {
                 "Claptrap",
                 "Echo-Claptrap",
                 "[UNVERIFIED] Claptrap leads the Vault Hunter along the snow road toward Claptrap's Place.",
-                DialogDelivery { is_echo: false, priority: 92, duration_sec: 4.0 },
+                // Equal priority `95` to `VO_EP1_ANGEL_ECHO` so Angel queues strictly FIFO behind
+                // Claptrap's follow cue instead of preempting it on the same tick (`UNVERIFIED`).
+                DialogDelivery { is_echo: false, priority: 95, duration_sec: 4.0 },
                 Some(VO_EP1_FOLLOW_GO),
             );
             self.queue_dialog_with_event(

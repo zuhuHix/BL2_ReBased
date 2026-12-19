@@ -3120,6 +3120,41 @@ impl ArmsLayer {
         self.arms.native_sight_idle_weapon_delta()
     }
 
+    /// Evaluates the active weapon socket's camera-space [`Affine`] at hip rest (`Idle` `t = 0`) with
+    /// ADS origin offset and full barrel-forward alignment (`-Y -> +X`, `+X -> +Y`, `+Z -> +Z`), for
+    /// exact cooked `EyeSocket` / iron-sight centering in [`crate::viewmodel::compute_eye_socket_camera_pos_uu`]
+    /// (**UNVERIFIED** host calibration).
+    pub fn ads_reference_weapon_in_camera_space(&self) -> Option<Affine> {
+        if self.arms.is_unarmed() || !self.arms.has_native_clips() {
+            return None;
+        }
+        let idle = self
+            .arms
+            .native_clips
+            .as_ref()?
+            .idle_for(self.arms.weapon_family())?;
+        let idle_pose = self.arms.skeleton.sample(idle, 0.0, Wrap::Clamp).ok()?;
+        let w_raw = self.arms.weapon_socket_in_camera_space(&idle_pose)?;
+        let origin_offset = if self.player_view_offset_override.is_some() {
+            self.effective_arms_origin_offset()
+        } else {
+            arms_origin_offset(self.arms.weapon_family(), false, None)
+        };
+        let aligned = Affine {
+            rows: [
+                [0.0, 1.0, 0.0],
+                [-1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+            ],
+            translation: [
+                w_raw.translation[0] + f64::from(origin_offset[0]),
+                w_raw.translation[1] + f64::from(origin_offset[1]),
+                w_raw.translation[2] + f64::from(origin_offset[2]),
+            ],
+        };
+        aligned.is_finite().then_some(aligned)
+    }
+
     /// Toggles Maya's unarmed hands stance (`1st_Person_Unarmed` idle clip; suppresses weapon fire/reload clips).
     pub fn set_unarmed(&mut self, unarmed: bool) {
         self.arms.set_unarmed(unarmed);

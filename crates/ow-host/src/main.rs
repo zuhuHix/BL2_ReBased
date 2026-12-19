@@ -627,10 +627,11 @@ fn is_supported_gpu_texture_class(class: &str) -> bool {
         .any(|expected| expected.eq_ignore_ascii_case(class))
 }
 
-/// GPU-native variant of [`texture_or_lighting`]: preserves raw validated BC1/BC3 blocks for `PF_DXT1` and `PF_DXT5`
-/// textures (including `LightMapTexture2D` / `ShadowMapTexture2D`), falling back to RGBA8 for `PF_A8R8G8B8` / `PF_G8`.
-fn texture_or_lighting_for_gpu(
-    defs: &ow_defs::DefStore,
+/// PackageStore-backed variant of [`texture_or_lighting_for_gpu`] usable from read-only worker
+/// threads (`PackageStore`, `Scene`, `MaterialLibrary`, and `SceneLighting` are all `Sync`) so
+/// `DrawPlan` textures decode in parallel before GPU upload.
+fn texture_or_lighting_for_gpu_from_packages(
+    packages: &ow_package::store::PackageStore,
     scene: &ow_host::scene::Scene,
     library: &MaterialLibrary,
     baked: &SceneLighting,
@@ -642,7 +643,7 @@ fn texture_or_lighting_for_gpu(
             .get(path)
             .ok_or_else(|| format!("{path} is not a lighting texture of the scene"))?;
         return ow_assets::texture::read_lighting_texture_for_gpu(
-            defs.packages().get(holder.package),
+            packages.get(holder.package),
             holder.export,
             ow_object::prefix::PropertyPrefix::Ordinary.bytes(),
             &ow_package::props::NoArrayTypes,
@@ -666,13 +667,110 @@ fn texture_or_lighting_for_gpu(
         .as_ref()
         .ok_or_else(|| format!("no installed package holds {path}"))?;
     ow_assets::texture::read_texture_for_gpu(
-        defs.packages().get(holder.package),
+        packages.get(holder.package),
         holder.export,
         ow_object::prefix::PropertyPrefix::Ordinary.bytes(),
         &ow_package::props::NoArrayTypes,
         &scene.assets.tfc_root,
     )
     .map_err(|e| e.to_string())
+}
+
+/// GPU-native variant of [`texture_or_lighting`]: preserves raw validated BC1/BC3 blocks for `PF_DXT1` and `PF_DXT5`
+/// textures (including `LightMapTexture2D` / `ShadowMapTexture2D`), falling back to RGBA8 for `PF_A8R8G8B8` / `PF_G8`.
+fn texture_or_lighting_for_gpu(
+    defs: &ow_defs::DefStore,
+    scene: &ow_host::scene::Scene,
+    library: &MaterialLibrary,
+    baked: &SceneLighting,
+    path: &str,
+) -> Result<ow_assets::texture::GpuTexture, String> {
+    texture_or_lighting_for_gpu_from_packages(defs.packages(), scene, library, baked, path)
+}
+
+/// Pre-decodes all unique primary scene/material/sky/lightmap `GpuTexture` payloads referenced by
+/// `plan` in parallel across up to 8 CPU workers so `PlayDrawer::attach` uploads directly to VRAM
+/// without serial `.tfc` / LZO decoding on the main thread (Wave 7B startup optimization; `UNVERIFIED`).
+fn predecode_plan_gpu_textures_parallel<'a>(
+    packages: &ow_package::store::PackageStore,
+    scene: &ow_host::scene::Scene,
+    library: &MaterialLibrary,
+    baked: &SceneLighting,
+    plan: &'a DrawPlan,
+    override_sets: &[&ow_core::DetMap<String, ow_assets::texture::TextureAsset>],
+) -> ow_core::DetMap<String, ow_assets::texture::GpuTexture> {
+    let mut seen: std::collections::BTreeSet<&'a str> = std::collections::BTreeSet::new();
+    let mut paths: Vec<&'a str> = Vec::new();
+    let mut push_path = |p: &'a str| {
+        if p.is_empty() || override_sets.iter().any(|m| m.contains_key(p)) {
+            return;
+        }
+        if seen.insert(p) {
+            paths.push(p);
+        }
+    };
+    for slot in &plan.slots {
+        if let Some(c) = slot.diffuse.first() {
+            push_path(&c.path);
+        }
+        if let Some(c) = slot.normal_candidates.first() {
+            push_path(&c.path);
+        }
+        if let Some(c) = slot.emissive_candidates.first() {
+            push_path(&c.path);
+        }
+        if let Some(c) = slot.specular_candidates.first() {
+            push_path(&c.path);
+        }
+        if let Some(ref sky) = slot.sky {
+            push_path(&sky.strip);
+            push_path(&sky.clouds);
+        }
+    }
+    for l in &plan.lightings {
+        for tex in &l.textures {
+            if let Some(p) = tex.as_deref() {
+                push_path(p);
+            }
+        }
+        if let Some(p) = l.shadow.as_deref() {
+            push_path(p);
+        }
+    }
+    if paths.is_empty() {
+        return ow_core::DetMap::new();
+    }
+    let worker_count = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(4)
+        .clamp(1, 8)
+        .min(paths.len());
+    let chunk_size = paths.len().div_ceil(worker_count);
+    let mut out = ow_core::DetMap::new();
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for chunk in paths.chunks(chunk_size) {
+            handles.push(scope.spawn(move || {
+                let mut local = Vec::with_capacity(chunk.len());
+                for &p in chunk {
+                    if let Ok(tex) =
+                        texture_or_lighting_for_gpu_from_packages(packages, scene, library, baked, p)
+                    {
+                        local.push((p.to_string(), tex));
+                    }
+                }
+                local
+            }));
+        }
+        for h in handles {
+            if let Ok(local) = h.join() {
+                for (k, v) in local {
+                    out.insert(k, v);
+                }
+            }
+        }
+    });
+    out
 }
 
 /// The window part of a `--play` run.
@@ -1285,6 +1383,7 @@ struct PreloadedUiAndMeta {
     travel_destinations: Vec<ow_host::fast_travel_station::InstalledTravelDestination>,
     sanctuary_mission_def: Option<Result<Option<ow_assets::mission_log::ExtractedMissionDef>, String>>,
     respawn_loc: Option<ow_host::down::RespawnDialogStrings>,
+    campaign_missions: ow_host::sanctuary_slice::CampaignMissionRunner,
 }
 
 fn preload_ui_and_meta(
@@ -1295,113 +1394,181 @@ fn preload_ui_and_meta(
     want_ui_swfs: bool,
     is_sanctuary_map: bool,
 ) -> Box<PreloadedUiAndMeta> {
-    let ui_swfs = if want_ui_swfs {
-        let loc_dir = cooked
-            .parent()
-            .and_then(|parent| ow_core::install::resolve(parent, "Localization/INT").ok().flatten())
-            .filter(|dir| dir.is_dir());
-        let hud_t = Instant::now();
-        let hud = (
-            ow_assets::swf_movie::convert_hud_bundle(cooked, loc_dir.as_deref()).map_err(|e| e.to_string()),
-            hud_t.elapsed(),
-        );
-        let inv_t = Instant::now();
-        let status_menu = (
-            ow_assets::swf_movie::convert_status_menu_bundle_with_loc(cooked, loc_dir.as_deref())
-                .map_err(|e| e.to_string()),
-            inv_t.elapsed(),
-        );
-        let (skill_tree, tactical_map, mission_log) = if status_menu.0.is_ok() {
-            let sk_t = Instant::now();
-            let sk = (
-                ow_assets::skill_tree::extract_siren_skill_tree_bundle(cooked, loc_dir.as_deref())
-                    .map_err(|e| e.to_string()),
-                sk_t.elapsed(),
-            );
-            let mp_t = Instant::now();
-            let mp = (
-                ow_assets::tactical_map::extract_tactical_map_bundle(cooked, map).map_err(|e| e.to_string()),
-                mp_t.elapsed(),
-            );
-            let ms_t = Instant::now();
-            let ms = (
-                ow_assets::mission_log::extract_mission_log_bundle(cooked, loc_dir.as_deref())
-                    .map_err(|e| e.to_string()),
-                ms_t.elapsed(),
-            );
-            (Some(sk), Some(mp), Some(ms))
-        } else {
-            (None, None, None)
-        };
-        let ven_t = Instant::now();
-        let vendor = (
-            ow_assets::swf_movie::prepare_vending_machine_swf_bundle(install_root, map_upk)
-                .map_err(|e| e.to_string()),
-            ven_t.elapsed(),
-        );
-        let pau_t = Instant::now();
-        let pause = (
-            ow_assets::swf_movie::prepare_pause_menu_swf_bundle(install_root).map_err(|e| e.to_string()),
-            pau_t.elapsed(),
-        );
-        let fast_travel = map_upk.map(|p| {
-            let ft_t = Instant::now();
+    let loc_dir = cooked
+        .parent()
+        .and_then(|parent| ow_core::install::resolve(parent, "Localization/INT").ok().flatten())
+        .filter(|dir| dir.is_dir());
+    let loc_ref = loc_dir.as_deref();
+    let (ui_swfs, challenges, travel_destinations, sanctuary_mission_def, respawn_loc, campaign_missions) =
+        std::thread::scope(|scope| {
+            // Worker A: HUD + StatusMenu + StatusMenu sub-tabs (Skill Tree, Tactical Map, Mission Log).
+            let swf_primary_h = scope.spawn(move || {
+                if !want_ui_swfs {
+                    return None;
+                }
+                let (hud, status_menu) = std::thread::scope(|s2| {
+                    let h1 = s2.spawn(|| {
+                        let hud_t = Instant::now();
+                        (
+                            ow_assets::swf_movie::convert_hud_bundle(cooked, loc_ref)
+                                .map_err(|e| e.to_string()),
+                            hud_t.elapsed(),
+                        )
+                    });
+                    let h2 = s2.spawn(|| {
+                        let inv_t = Instant::now();
+                        (
+                            ow_assets::swf_movie::convert_status_menu_bundle_with_loc(cooked, loc_ref)
+                                .map_err(|e| e.to_string()),
+                            inv_t.elapsed(),
+                        )
+                    });
+                    (h1.join().unwrap(), h2.join().unwrap())
+                });
+                let (skill_tree, tactical_map, mission_log) = if status_menu.0.is_ok() {
+                    std::thread::scope(|s2| {
+                        let sk_h = s2.spawn(|| {
+                            let sk_t = Instant::now();
+                            (
+                                ow_assets::skill_tree::extract_siren_skill_tree_bundle(cooked, loc_ref)
+                                    .map_err(|e| e.to_string()),
+                                sk_t.elapsed(),
+                            )
+                        });
+                        let mp_h = s2.spawn(|| {
+                            let mp_t = Instant::now();
+                            (
+                                ow_assets::tactical_map::extract_tactical_map_bundle(cooked, map)
+                                    .map_err(|e| e.to_string()),
+                                mp_t.elapsed(),
+                            )
+                        });
+                        let ms_h = s2.spawn(|| {
+                            let ms_t = Instant::now();
+                            (
+                                ow_assets::mission_log::extract_mission_log_bundle(cooked, loc_ref)
+                                    .map_err(|e| e.to_string()),
+                                ms_t.elapsed(),
+                            )
+                        });
+                        (
+                            Some(sk_h.join().unwrap()),
+                            Some(mp_h.join().unwrap()),
+                            Some(ms_h.join().unwrap()),
+                        )
+                    })
+                } else {
+                    (None, None, None)
+                };
+                Some((hud, status_menu, skill_tree, tactical_map, mission_log))
+            });
+
+            // Worker B: Secondary SWF bundles (Vendor, Pause, FastTravel, Scope).
+            let swf_secondary_h = scope.spawn(move || {
+                if !want_ui_swfs {
+                    return None;
+                }
+                let ven_t = Instant::now();
+                let vendor = (
+                    ow_assets::swf_movie::prepare_vending_machine_swf_bundle(install_root, map_upk)
+                        .map_err(|e| e.to_string()),
+                    ven_t.elapsed(),
+                );
+                let pau_t = Instant::now();
+                let pause = (
+                    ow_assets::swf_movie::prepare_pause_menu_swf_bundle(install_root)
+                        .map_err(|e| e.to_string()),
+                    pau_t.elapsed(),
+                );
+                let fast_travel = map_upk.map(|p| {
+                    let ft_t = Instant::now();
+                    (
+                        ow_assets::swf_movie::prepare_fast_travel_swf_bundle(install_root, p)
+                            .map_err(|e| e.to_string()),
+                        ft_t.elapsed(),
+                    )
+                });
+                let sc_t = Instant::now();
+                let scope_b = (
+                    ow_assets::swf_movie::prepare_scope_swf_bundle(install_root)
+                        .map_err(|e| e.to_string()),
+                    sc_t.elapsed(),
+                );
+                Some((vendor, pause, fast_travel, scope_b))
+            });
+
+            // Worker C: Cooked campaign missions hydration (off main thread!) + Challenges + Travel destinations.
+            let meta_h = scope.spawn(move || {
+                let mut runner = ow_host::sanctuary_slice::CampaignMissionRunner::new();
+                let _ = runner.hydrate_from_cooked(cooked);
+                let challenges = ow_assets::challenges::extract_challenges_from_cooked(cooked)
+                    .map_err(|e| e.to_string());
+                let mut travel_destinations =
+                    ow_host::fast_travel_station::discover_installed_travel_destinations_sorted(cooked);
+                let current_map_stem = map
+                    .strip_suffix("_P")
+                    .or_else(|| map.strip_suffix("_p"))
+                    .unwrap_or(map);
+                for dest in &mut travel_destinations {
+                    let pkg_stem = dest
+                        .map_package_name
+                        .strip_suffix("_P")
+                        .or_else(|| dest.map_package_name.strip_suffix("_p"))
+                        .unwrap_or(&dest.map_package_name);
+                    dest.is_current_map = dest.map_package_name.eq_ignore_ascii_case(map)
+                        || pkg_stem.eq_ignore_ascii_case(current_map_stem)
+                        || dest.station_id.eq_ignore_ascii_case(current_map_stem);
+                }
+                let (sanctuary_mission_def, respawn_loc) = if is_sanctuary_map {
+                    let def = ow_assets::mission_log::extract_mission_definition(
+                        cooked,
+                        ow_host::sanctuary_slice::SANCTUARY_FIRE_MISSION_PATH,
+                    )
+                    .map_err(|e| e.to_string());
+                    let loc = ow_host::down::HostPlayDownRuntime::load_respawn_localization(install_root);
+                    (Some(def), Some(loc))
+                } else {
+                    (None, None)
+                };
+                (
+                    challenges,
+                    travel_destinations,
+                    sanctuary_mission_def,
+                    respawn_loc,
+                    runner,
+                )
+            });
+
+            let primary = swf_primary_h.join().unwrap();
+            let secondary = swf_secondary_h.join().unwrap();
+            let (challenges, travel_destinations, sanctuary_mission_def, respawn_loc, runner) =
+                meta_h.join().unwrap();
+            let ui_swfs = match (primary, secondary) {
+                (
+                    Some((hud, status_menu, skill_tree, tactical_map, mission_log)),
+                    Some((vendor, pause, fast_travel, scope_b)),
+                ) => Some(PreloadedUiSwfs {
+                    hud,
+                    status_menu,
+                    skill_tree,
+                    tactical_map,
+                    mission_log,
+                    vendor,
+                    pause,
+                    fast_travel,
+                    scope: scope_b,
+                }),
+                _ => None,
+            };
             (
-                ow_assets::swf_movie::prepare_fast_travel_swf_bundle(install_root, p)
-                    .map_err(|e| e.to_string()),
-                ft_t.elapsed(),
+                ui_swfs,
+                challenges,
+                travel_destinations,
+                sanctuary_mission_def,
+                respawn_loc,
+                runner,
             )
         });
-        let sc_t = Instant::now();
-        let scope = (
-            ow_assets::swf_movie::prepare_scope_swf_bundle(install_root).map_err(|e| e.to_string()),
-            sc_t.elapsed(),
-        );
-        Some(PreloadedUiSwfs {
-            hud,
-            status_menu,
-            skill_tree,
-            tactical_map,
-            mission_log,
-            vendor,
-            pause,
-            fast_travel,
-            scope,
-        })
-    } else {
-        None
-    };
-
-    let challenges =
-        ow_assets::challenges::extract_challenges_from_cooked(cooked).map_err(|e| e.to_string());
-    let mut travel_destinations =
-        ow_host::fast_travel_station::discover_installed_travel_destinations_sorted(cooked);
-    let current_map_stem = map
-        .strip_suffix("_P")
-        .or_else(|| map.strip_suffix("_p"))
-        .unwrap_or(map);
-    for dest in &mut travel_destinations {
-        let pkg_stem = dest
-            .map_package_name
-            .strip_suffix("_P")
-            .or_else(|| dest.map_package_name.strip_suffix("_p"))
-            .unwrap_or(&dest.map_package_name);
-        dest.is_current_map = dest.map_package_name.eq_ignore_ascii_case(map)
-            || pkg_stem.eq_ignore_ascii_case(current_map_stem)
-            || dest.station_id.eq_ignore_ascii_case(current_map_stem);
-    }
-
-    let (sanctuary_mission_def, respawn_loc) = if is_sanctuary_map {
-        let def = ow_assets::mission_log::extract_mission_definition(
-            cooked,
-            ow_host::sanctuary_slice::SANCTUARY_FIRE_MISSION_PATH,
-        )
-        .map_err(|e| e.to_string());
-        let loc = ow_host::down::HostPlayDownRuntime::load_respawn_localization(install_root);
-        (Some(def), Some(loc))
-    } else {
-        (None, None)
-    };
 
     Box::new(PreloadedUiAndMeta {
         ui_swfs,
@@ -1409,6 +1576,7 @@ fn preload_ui_and_meta(
         travel_destinations,
         sanctuary_mission_def,
         respawn_loc,
+        campaign_missions,
     })
 }
 
@@ -1981,6 +2149,7 @@ struct PreparedWindowedPlayMap {
     skeletal_prop_textures: ow_core::DetMap<String, ow_assets::texture::TextureAsset>,
     vendor_textures: ow_core::DetMap<String, ow_assets::texture::TextureAsset>,
     ft_textures: ow_core::DetMap<String, ow_assets::texture::TextureAsset>,
+    predecoded_gpu_textures: ow_core::DetMap<String, ow_assets::texture::GpuTexture>,
     ui_movies: Vec<ow_ui::movie::MovieDescriptor>,
     pre_ui_swfs: Option<PreloadedUiSwfs>,
     fast_menu_pause_bundle: Option<Result<(ow_assets::swf_movie::PauseMenuSwfBundle, Duration), String>>,
@@ -1990,12 +2159,14 @@ struct PreparedWindowedPlayMap {
         ow_host::down::HostPlayDownRuntime,
     )>,
     extracted_challenges: Vec<ow_assets::challenges::ExtractedChallengeDef>,
+    prehydrated_campaign_missions: Option<ow_host::sanctuary_slice::CampaignMissionRunner>,
     world_encounters: Option<ow_host::ai::WorldEncounterDirector>,
     travel_destinations: Vec<ow_host::fast_travel_station::InstalledTravelDestination>,
     loot_containers: ow_host::interact::LootContainerRegistry,
     container_socket_poses: ow_host::loot_meshes::ContainerSocketPoseTable,
     story_cast_handle: Option<ow_host::story_actors::StoryCastLoadHandle>,
     loot_container_meshes_handle: Option<ow_host::loot_meshes::LootContainerMeshLoadHandle>,
+    static_pickup_catalog_handle: Option<ow_host::loot_meshes::StaticPickupCatalogLoadHandle>,
     text_catalog: Option<ow_assets::localization::GameTextCatalog>,
     cabinet_door_slots: Vec<ow_host::play::CabinetDoorSlot>,
     generic_button_slots: Vec<ow_host::doors::GenericButtonSlot>,
@@ -3446,6 +3617,9 @@ fn prepare_windowed_play_map(
     // Each brush's placement (plus BSP/terrain sources), by `Brush::source`, for the shot log.
     let mut labels: Vec<String> = loaded.collision.source_labels(&loaded.scene);
     let sanctuary::Loaded { scene, mut defs, mut space, mut collision, .. } = loaded;
+    // Batch extra collision brushes (pillar + Sanctuary skeletal props + Fast Travel stations)
+    // into a single `CollisionWorld::new` BVH rebuild instead of rebuilding 3x sequentially.
+    let mut batched_extra_brushes: Vec<ow_host::movement::collide::Brush> = Vec::new();
     // Landed Sanctuary central pillar / monolith (lane F7): solid collision brushes in `--play` only
     // (leaving `ow-host --walk` and `--slice-gate` untouched) plus textured draw batches below.
     let pillar = if fast_menu_mode {
@@ -3457,9 +3631,7 @@ fn prepare_windowed_play_map(
                 let pillar_brushes = pillar.collision_brushes(pillar_source);
                 let brush_count = pillar_brushes.len();
                 labels.push(ow_host::sanctuary_pillar::PILLAR_COMPONENT_PATH.to_string());
-                let mut all_brushes = collision.world.brushes().to_vec();
-                all_brushes.extend(pillar_brushes);
-                collision.world = ow_host::movement::collide::CollisionWorld::new(all_brushes);
+                batched_extra_brushes.extend(pillar_brushes);
                 let (verts, tris, texs) = pillar.counts();
                 println!(
                     "central pillar: {} verts, {} tris, {} baked textures, {} collision brushes, world Z [{}..{}]",
@@ -3494,9 +3666,7 @@ fn prepare_windowed_play_map(
             let brush_count = prop_brushes.len();
             if brush_count > 0 {
                 labels.push("Sanctuary_Px.SkeletalProps".to_string());
-                let mut all_brushes = collision.world.brushes().to_vec();
-                all_brushes.extend(prop_brushes);
-                collision.world = ow_host::movement::collide::CollisionWorld::new(all_brushes);
+                batched_extra_brushes.extend(prop_brushes);
             }
             println!("{}, {brush_count} solid collision brush(es)", props.summary());
         }
@@ -3520,9 +3690,7 @@ fn prepare_windowed_play_map(
                     ft_brush_count = ft_brushes.len();
                     if ft_brush_count > 0 {
                         labels.push(ow_host::fast_travel_station::FAST_TRAVEL_MESH_PATH.to_string());
-                        let mut all_brushes = collision.world.brushes().to_vec();
-                        all_brushes.extend(ft_brushes);
-                        collision.world = ow_host::movement::collide::CollisionWorld::new(all_brushes);
+                        batched_extra_brushes.extend(ft_brushes);
                     }
                 }
                 println!(
@@ -3536,6 +3704,11 @@ fn prepare_windowed_play_map(
             }
         }
     };
+    if !batched_extra_brushes.is_empty() {
+        let mut all_brushes = collision.world.brushes().to_vec();
+        all_brushes.extend(batched_extra_brushes);
+        collision.world = ow_host::movement::collide::CollisionWorld::new(all_brushes);
+    }
     // Opening combat map walkable spawn fallback + data-driven world enemy encounter extraction
     // (lane PHASE-BC-LIVE-WIRE / W3-INTEGRATION-HOST, AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED host stand-in).
     if !is_menu_map && !is_sanctuary_hub {
@@ -4465,8 +4638,8 @@ fn prepare_windowed_play_map(
     } else {
         None
     };
-    let (extracted_challenges, travel_destinations) = if fast_menu_mode {
-        (Vec::new(), Vec::new())
+    let (extracted_challenges, travel_destinations, prehydrated_campaign_missions) = if fast_menu_mode {
+        (Vec::new(), Vec::new(), None)
     } else if let Some(meta) = pre_ui_meta.take() {
         let meta = *meta;
         let ch = match meta.challenges {
@@ -4489,7 +4662,7 @@ fn prepare_windowed_play_map(
             "fast travel: discovered {} installed destination(s) for {map}",
             td.len()
         );
-        (ch, td)
+        (ch, td, Some(meta.campaign_missions))
     } else {
         let ch = match ow_assets::challenges::extract_challenges_from_cooked(&install.cooked) {
             Ok(defs) => {
@@ -4526,7 +4699,7 @@ fn prepare_windowed_play_map(
             "fast travel: discovered {} installed destination(s) for {map}",
             td.len()
         );
-        (ch, td)
+        (ch, td, None)
     };
     let saved_summary = carryover_save.as_ref().map(|s| {
         format!(
@@ -4723,6 +4896,48 @@ fn prepare_windowed_play_map(
     // dropping `!Send` `DefStore` instances right here on the loader thread.
     let package_store = defs.packages().preview_clone();
     drop(defs);
+
+    // Pre-decode primary `DrawPlan` GPU textures across CPU cores in parallel before `PlayDrawer::attach`
+    // so main-thread GPU upload doesn't stall serially on LZO / `.tfc` streaming reads.
+    let tex_predecode_started = Instant::now();
+    let predecoded_gpu_textures = predecode_plan_gpu_textures_parallel(
+        &package_store,
+        &scene,
+        &library,
+        &baked,
+        &plan,
+        &[
+            &pillar_textures,
+            &skeletal_prop_textures,
+            &vendor_textures,
+            &ft_textures,
+        ],
+    );
+    println!(
+        "gpu textures (parallel pre-decode): {} texture(s) ready in {} ms",
+        predecoded_gpu_textures.len(),
+        millis(tex_predecode_started.elapsed()),
+    );
+
+    // Spawn background pre-warm for the 11 common static world-pickup 3D meshes (ammo/cash/health/eridium)
+    // directly from the already-open `Arc<Package>` handles (`0` extra disk reads, `0 ms` render-thread stall
+    // on first chest open; Wave 7B / W7-5).
+    let static_pickup_catalog_handle = if !fast_menu_mode && !is_menu_map {
+        let open_pkgs: Vec<std::sync::Arc<ow_package::package::Package>> = (0..package_store.loaded_count())
+            .map(|i| package_store.shared(i as u32))
+            .collect();
+        if open_pkgs.is_empty() {
+            None
+        } else {
+            Some(ow_host::loot_meshes::StaticPickupCatalogLoadHandle::spawn_from_packages(
+                open_pkgs,
+                Some(install.cooked.clone()),
+            ))
+        }
+    } else {
+        None
+    };
+
     let dlc_packages = dlc_weapon_ctx
         .take()
         .map(|ctx| ctx.defs.packages().preview_clone());
@@ -4778,18 +4993,21 @@ fn prepare_windowed_play_map(
         skeletal_prop_textures,
         vendor_textures,
         ft_textures,
+        predecoded_gpu_textures,
         ui_movies,
         pre_ui_swfs,
         fast_menu_pause_bundle,
         inventory_state,
         sanctuary_slice_wiring,
         extracted_challenges,
+        prehydrated_campaign_missions,
         world_encounters,
         travel_destinations,
         loot_containers,
         container_socket_poses,
         story_cast_handle,
         loot_container_meshes_handle,
+        static_pickup_catalog_handle,
         text_catalog,
         cabinet_door_slots,
         generic_button_slots,
@@ -4869,18 +5087,21 @@ fn assemble_windowed_play_session(
         skeletal_prop_textures,
         vendor_textures,
         ft_textures,
+        predecoded_gpu_textures,
         ui_movies,
         pre_ui_swfs,
         fast_menu_pause_bundle,
         inventory_state,
         sanctuary_slice_wiring,
         extracted_challenges,
+        prehydrated_campaign_missions,
         world_encounters,
         travel_destinations,
         loot_containers,
         container_socket_poses,
         story_cast_handle,
         loot_container_meshes_handle,
+        static_pickup_catalog_handle,
         text_catalog,
         cabinet_door_slots,
         generic_button_slots,
@@ -4935,7 +5156,11 @@ fn assemble_windowed_play_session(
     // references to the map's `DefStore`, `Scene`, `MaterialLibrary`, `SceneLighting`, or baked
     // pillar/skeletal/vendor/FT textures: once `PlayDrawer::attach` finishes GPU upload and drops
     // `textures` + `gpu_textures`, all decoded map UPK buffers are freed immediately before gameplay frame 1.
+    let predecoded_gpu_cell = RefCell::new(predecoded_gpu_textures);
     let gpu_source = Box::new(move |path: &str| {
+        if let Some(tex) = predecoded_gpu_cell.borrow_mut().remove(path) {
+            return Ok(tex);
+        }
         if let Some(tex) = pillar_rc.get(path) {
             return Ok(ow_assets::texture::GpuTexture::Rgba(tex.clone()));
         }
@@ -4997,6 +5222,86 @@ fn assemble_windowed_play_session(
     }
     if let Some(handle) = loot_container_meshes_handle {
         drawer = drawer.with_loot_container_meshes_handle(handle);
+    }
+    if let Some(handle) = static_pickup_catalog_handle {
+        drawer = drawer.with_static_pickup_catalog_handle(handle);
+    }
+    // Live windowed `--play`: offload uncached 3D world-pickup weapon/gear decodes to a persistent
+    // background worker thread (holding its own `!Send` `RuntimeWeaponGearContext`) so opening
+    // chests or killing bosses NEVER stalls the render thread (`0.0 ms`, Wave 7B / W7-5; scripted
+    // captures keep synchronous decode for deterministic single-frame shots).
+    if !fast_menu_mode && !scripted {
+        let async_cooked = install.cooked.clone();
+        let (req_tx, req_rx) =
+            std::sync::mpsc::channel::<ow_host::loot_meshes::PickupDecodeRequest>();
+        let (res_tx, res_rx) =
+            std::sync::mpsc::channel::<ow_host::loot_meshes::PickupDecodeResponse>();
+        if std::thread::Builder::new()
+            .name("ow-world-pickup-decode".into())
+            .spawn(move || {
+                let mut async_ctx: Option<Box<RuntimeWeaponGearContext>> = None;
+                let mut async_failed = false;
+                let mut async_gear_base_cache: ow_core::DetMap<
+                    String,
+                    ow_assets::skeletal_lods::NativeSkeletalMesh,
+                > = ow_core::DetMap::new();
+                while let Ok(req) = req_rx.recv() {
+                    let built = if async_failed {
+                        None
+                    } else {
+                        if async_ctx.is_none() {
+                            match RuntimeWeaponGearContext::open(&async_cooked) {
+                                Ok(ctx) => async_ctx = Some(ctx),
+                                Err(_) => {
+                                    async_failed = true;
+                                }
+                            }
+                        }
+                        async_ctx.as_deref_mut().and_then(|ctx| match &req {
+                            ow_host::loot_meshes::PickupDecodeRequest::Gear {
+                                spec,
+                                rarity_color,
+                            } => ow_host::gear_visuals::assemble_gear_visual_with_cache(
+                                &async_cooked,
+                                &mut ctx.defs,
+                                &mut ctx.space,
+                                &ctx.scene,
+                                &mut ctx.library,
+                                spec,
+                                *rarity_color,
+                                Some(ow_host::loot_meshes::WORLD_PICKUP_MIP_CAP),
+                                None,
+                                &mut async_gear_base_cache,
+                            )
+                            .ok(),
+                            ow_host::loot_meshes::PickupDecodeRequest::Weapon { slot, .. } => {
+                                let prev_cap = ctx.library.set_max_decode_mip_dim(Some(
+                                    ow_host::loot_meshes::WORLD_PICKUP_MIP_CAP,
+                                ));
+                                let res = ow_host::viewmodel::assemble_weapon_slot_visual(
+                                    0,
+                                    slot,
+                                    &mut ctx.defs,
+                                    &mut ctx.space,
+                                    &ctx.scene,
+                                    &mut ctx.library,
+                                    &mut ctx.base_cache,
+                                );
+                                ctx.library.set_max_decode_mip_dim(prev_cap);
+                                res.ok().map(|(visual, _)| visual)
+                            }
+                        })
+                    };
+                    let resp = ow_host::loot_meshes::PickupDecodeResponse::from_request(&req, built);
+                    if res_tx.send(resp).is_err() {
+                        break;
+                    }
+                }
+            })
+            .is_ok()
+        {
+            drawer = drawer.with_async_pickup_channel(req_tx, res_rx);
+        }
     }
 
     let dlc_weapon_ctx: Rc<RefCell<Option<Box<DlcWeaponContext>>>> = Rc::new(RefCell::new(
@@ -5464,7 +5769,11 @@ fn assemble_windowed_play_session(
         .with_save_slot(save_slot)
         .with_fov_deg(window.fov_deg);
     if !fast_menu_mode {
-        sim = sim.with_cooked_campaign_missions(&install.cooked);
+        if let Some(runner) = prehydrated_campaign_missions {
+            sim = sim.with_prehydrated_campaign_missions(runner);
+        } else {
+            sim = sim.with_cooked_campaign_missions(&install.cooked);
+        }
     }
     if let Some((pos, rot)) = cabinet_item1_socket {
         sim = sim.with_cabinet_item1_socket(pos, rot);

@@ -492,6 +492,11 @@ pub struct PlayDrawer {
     pub(super) pending_loot_container_updates: Vec<crate::interact::LootContainerTransformUpdate>,
     /// GPU 3D dropped & perched world pickup mesh renderer (lane W5-INT / W5-5; **UNVERIFIED**).
     pub(super) world_pickups: crate::loot_meshes::WorldPickupMeshLayer,
+    /// Optional pre-spawned background static world-pickup catalog loader passed from `main.rs`
+    /// so ammo/cash/health/eridium/gun drops resolve in 0 ms without synchronous `DefStore::open`
+    /// (Wave 7B / W7-5; **UNVERIFIED**).
+    pub(super) static_pickup_catalog_handle:
+        Option<crate::loot_meshes::StaticPickupCatalogLoadHandle>,
     /// Visible 3D world pickups copied from `Snapshot::loot_pickups_3d`.
     pub(super) pending_loot_pickups_3d: Vec<crate::loot::LootPickup3dVisual>,
     /// Opening Chapter 1 `Glacial_P` fade-from-white overlay opacity (`SeqAct_CameraFade_2`, `5.0 s`).
@@ -709,6 +714,7 @@ impl PlayDrawer {
             loot_container_meshes_handle: None,
             pending_loot_container_updates: Vec::new(),
             world_pickups: crate::loot_meshes::WorldPickupMeshLayer::new(),
+            static_pickup_catalog_handle: None,
             pending_loot_pickups_3d: Vec::new(),
             opening_fade_from_white_alpha: 0.0,
             boss_intro_card: None,
@@ -1293,6 +1299,41 @@ impl PlayDrawer {
         handle: crate::loot_meshes::LootContainerMeshLoadHandle,
     ) -> PlayDrawer {
         self.loot_container_meshes_handle = Some(handle);
+        self
+    }
+
+    /// Attaches a pre-spawned background [`crate::loot_meshes::StaticPickupCatalogLoadHandle`]
+    /// decoded from the map's already-open packages so ammo, cash, health, and eridium drops
+    /// render in 3D with zero synchronous `DefStore::open` stalls on chest open (**UNVERIFIED**).
+    pub fn with_static_pickup_catalog_handle(
+        mut self,
+        handle: crate::loot_meshes::StaticPickupCatalogLoadHandle,
+    ) -> PlayDrawer {
+        self.static_pickup_catalog_handle = Some(handle);
+        self
+    }
+
+    /// Attaches an externally managed background pickup mesh decode channel pair `(req_tx, res_rx)`
+    /// to [`WorldPickupMeshLayer`] so `!Send` decoders (`DefStore` + `ObjectSpace`) can live inside
+    /// a dedicated worker thread without ever blocking the render thread (**UNVERIFIED**).
+    pub fn with_async_pickup_channel(
+        mut self,
+        req_tx: mpsc::Sender<crate::loot_meshes::PickupDecodeRequest>,
+        res_rx: mpsc::Receiver<crate::loot_meshes::PickupDecodeResponse>,
+    ) -> PlayDrawer {
+        self.world_pickups.attach_async_channel(req_tx, res_rx);
+        self
+    }
+
+    /// Attaches a persistent background pickup mesh decode worker to [`WorldPickupMeshLayer`] so
+    /// newly dropped weapons/gear never block the render thread on cache misses (**UNVERIFIED**).
+    pub fn with_async_pickup_decoder<F>(mut self, decoder: F) -> PlayDrawer
+    where
+        F: FnMut(crate::loot_meshes::PickupDecodeRequest) -> Option<crate::viewmodel::WeaponVisualSlot>
+            + Send
+            + 'static,
+    {
+        self.world_pickups.attach_async_decoder(decoder);
         self
     }
 
@@ -1888,6 +1929,23 @@ impl PlayDrawer {
                 st.world_waypoint = (!boss_card_active).then_some(self.world_waypoint).flatten();
                 st.dialog_subtitle = live_subtitle;
                 st.dialog_subtitle_duration_sec = live_subtitle_dur;
+                if !boss_card_active && !self.xp_popups.is_empty() {
+                    st.xp_popups = self
+                        .xp_popups
+                        .iter()
+                        .rev()
+                        .take(crate::hud_movie::HUD_MAX_XP_POPUPS)
+                        .map(|p| {
+                            let max_age = if p.max_age_s.is_finite() && p.max_age_s > 1e-4 {
+                                p.max_age_s
+                            } else {
+                                1.6
+                            };
+                            let age = if p.age_s.is_finite() { p.age_s } else { 0.0 };
+                            (p.xp_amount, (age / max_age).clamp(0.0, 1.0))
+                        })
+                        .collect();
+                }
                 if ui
                     .as_ref()
                     .is_some_and(WindowedUiLayer::is_bl2_minimap_ready)
@@ -1935,6 +1993,14 @@ impl PlayDrawer {
                 self.loot_container_meshes_handle = None;
             } else if !handle.is_pending() {
                 self.loot_container_meshes_handle = None;
+            }
+        }
+        if let Some(handle) = self.static_pickup_catalog_handle.as_mut() {
+            if let Some(catalog) = handle.try_take() {
+                let _ = self.world_pickups.ingest_prewarmed_catalog(catalog);
+                self.static_pickup_catalog_handle = None;
+            } else if !handle.is_pending() {
+                self.static_pickup_catalog_handle = None;
             }
         }
         let story_actors = &mut self.story_actors;
@@ -2373,7 +2439,10 @@ impl PlayDrawer {
             if !boss_card_active && !self.directional_damage.is_empty() {
                 wd3.push_directional_damage(size, &self.directional_damage);
             }
-            if !boss_card_active && (!self.xp_popups.is_empty() || self.level_up_banner.is_some()) {
+            if !bl2_hud_ready
+                && !boss_card_active
+                && (!self.xp_popups.is_empty() || self.level_up_banner.is_some())
+            {
                 let xp_above_y = xp_banner_clearance_top_y(
                     size.1,
                     subtitle_top_y,
@@ -2813,11 +2882,19 @@ fn encode_viewmodel_pass<'a>(
         let locked_arms_feel = if pose.is_neutral() {
             feel_offset
         } else {
+            let eye_socket_cam = arms
+                .ads_reference_weapon_in_camera_space()
+                .and_then(|aff| {
+                    weapons
+                        .as_ref()
+                        .and_then(LoadoutVisuals::active_slot)
+                        .and_then(|slot| crate::viewmodel::compute_eye_socket_camera_pos_uu(&aff, slot))
+                });
             let (dpos, drot) = crate::viewmodel::ads_rig_camera_offset_for_arms(
                 weapon_family,
                 pose,
                 arms.native_sight_idle_weapon_delta(),
-                None,
+                eye_socket_cam,
             );
             let clean = |v: f32| if v.is_finite() { v } else { 0.0 };
             (
@@ -3848,7 +3925,12 @@ impl Drawer for PlayDrawer {
             // suppressed whenever a per-archetype container open event actually played (zero double audio).
             let mut played_container_open_sfx = false;
             for sfx in &snapshot.story_world_sfx_events {
-                let played = if let Some(view) = self.view {
+                let play_2d_cinematic = sfx.is_cinematic_2d()
+                    || crate::audio::is_cinematic_2d_event_name(sfx.event_name)
+                    || self.matinee_director_camera.is_some();
+                let played = if play_2d_cinematic {
+                    audio.engine_mut().play_event(sfx.event_name, sfx.gain)
+                } else if let Some(view) = self.view {
                     let [fwd, right, _] = rotator_axes(view.rotation);
                     let listener = crate::audio::SpatialAudioListener {
                         eye: [f64::from(view.eye[0]), f64::from(view.eye[1]), f64::from(view.eye[2])],
@@ -4299,7 +4381,12 @@ impl Drawer for PlayDrawer {
             .map(ActionBridge::take_status_menu_actions)
             .unwrap_or_default();
         if let Some(ui) = self.ui.as_mut() {
-            if (self.inventory_ui.is_none() || self.active_status_tab == StatusMenuTab::Map)
+            if !status_actions.is_empty() {
+                apply_status_menu_actions(ui, &status_actions);
+            }
+            self.active_status_tab = ui.active_status_tab();
+            if self.inventory_ui.is_some()
+                && self.active_status_tab == StatusMenuTab::Map
                 && let Some(minimap) = snapshot.minimap.as_ref()
             {
                 let is_turn_in = snapshot.mission_tracker.as_ref().is_some_and(|t| t.turn_in);
@@ -4339,10 +4426,6 @@ impl Drawer for PlayDrawer {
                     self.sanctuary_mission_log_view.as_ref(),
                 );
             }
-            if !status_actions.is_empty() {
-                apply_status_menu_actions(ui, &status_actions);
-            }
-            self.active_status_tab = ui.active_status_tab();
             if self.active_status_tab != prev_tab {
                 self.inventory_pointer.reset_interaction();
                 if !self.active_status_tab.is_inventory() {
@@ -4543,6 +4626,14 @@ impl Drawer for PlayDrawer {
                 self.loot_container_meshes_handle = None;
             } else if !handle.is_pending() {
                 self.loot_container_meshes_handle = None;
+            }
+        }
+        if let Some(handle) = self.static_pickup_catalog_handle.as_mut() {
+            if let Some(catalog) = handle.try_take() {
+                let _ = self.world_pickups.ingest_prewarmed_catalog(catalog);
+                self.static_pickup_catalog_handle = None;
+            } else if !handle.is_pending() {
+                self.static_pickup_catalog_handle = None;
             }
         }
         let prewarmed_startup = self
@@ -4792,6 +4883,23 @@ impl Drawer for PlayDrawer {
                     st.world_waypoint = (!boss_card_active).then_some(self.world_waypoint).flatten();
                     st.dialog_subtitle = live_subtitle;
                     st.dialog_subtitle_duration_sec = live_subtitle_dur;
+                    if !boss_card_active && !self.xp_popups.is_empty() {
+                        st.xp_popups = self
+                            .xp_popups
+                            .iter()
+                            .rev()
+                            .take(crate::hud_movie::HUD_MAX_XP_POPUPS)
+                            .map(|p| {
+                                let max_age = if p.max_age_s.is_finite() && p.max_age_s > 1e-4 {
+                                    p.max_age_s
+                                } else {
+                                    1.6
+                                };
+                                let age = if p.age_s.is_finite() { p.age_s } else { 0.0 };
+                                (p.xp_amount, (age / max_age).clamp(0.0, 1.0))
+                            })
+                            .collect();
+                    }
                     if ui.is_bl2_minimap_ready()
                         && let Some(ref mm) = self.minimap
                         && mm.visible
@@ -5021,7 +5129,8 @@ impl Drawer for PlayDrawer {
                     if !boss_card_active && !self.directional_damage.is_empty() {
                         wd3.push_directional_damage(size, &self.directional_damage);
                     }
-                    if !boss_card_active
+                    if !bl2_hud_ready
+                        && !boss_card_active
                         && (!self.xp_popups.is_empty() || self.level_up_banner.is_some())
                     {
                         let xp_above_y = xp_banner_clearance_top_y(
