@@ -1,6 +1,9 @@
 //! Owner: lane P4-SCENE-MAYA-GLASS (`lane/p4-inventory-maya-backdrop-glass`), extended by
-//! T1-MAYA-ECHO (`lane/t1-maya-echo-world-lighting-async`). Strictly lazy / async-prewarmable
-//! 3rd-person Maya ECHO display actor renderer for Borderlands 2's Inventory screen.
+//! T1-MAYA-ECHO (`lane/t1-maya-echo-world-lighting-async`) and lane WC-2
+//! (`lane/wc-2-deployed-skills-3d-inspect`). Strictly lazy / async-prewarmable 3rd-person Maya ECHO
+//! display actor renderer for Borderlands 2's Inventory screen, plus smooth damped 3D Inspect/Vendor
+//! turntable orbit inertia (`InspectOrbitController`) and rarity-tuned 3-point studio rim-lighting
+//! presets (`InspectRarityTier`, `InspectStudioLightingPreset`).
 //!
 //! AI-assisted (Antigravity / Gemini 4 Neon).
 //!
@@ -27,6 +30,11 @@
 //!   [`SkinnedMesh::draw`] + [`SkinnedMesh::draw_into_depth`], Sanctuary-matched world lighting
 //!   blended with a cyan ECHO holographic key/rim (`echo_maya_lighting_with_world`), and BL2 comic
 //!   silhouette ink contours (`UNVERIFIED`).
+//! - 3D Inventory & Vendor `[F]` Inspect smooth damped turntable inertia (`InspectOrbitController`:
+//!   yaw wrap `[0, 360)`, pitch clamp `[-70, 70] deg`, zoom clamp `[0.55, 2.2]`, idle auto-turntable
+//!   resume, NaN-safe) and rarity-tuned 3-point studio rim-lighting presets across all 7 rarity tiers
+//!   (`InspectRarityTier`, `InspectStudioLightingPreset`, `inspect_studio_lighting_for_rarity`,
+//!   `inspect_studio_lighting_for_basis_and_rarity`): clean-room host visual tuning, **UNVERIFIED**.
 //!
 //! ## Zero-overhead & zero-stall guarantee
 //! [`InventoryMayaStage::new`] allocates zero GPU buffers, zero textures, and reads zero package
@@ -51,7 +59,7 @@ use ow_assets::texture::{GpuTexture, TextureAsset, read_texture_for_gpu};
 #[cfg(test)]
 use ow_assets::texture::read_texture;
 use ow_core::install;
-use ow_core::num::{pow_f32, sqrt_f64, tan_f64, trunc_i32_f64};
+use ow_core::num::{exp_f64, pow_f32, sqrt_f64, tan_f64, trunc_i32_f64};
 use ow_core::units::Rotator;
 use ow_package::package::Package;
 use ow_package::props::{self, ArrayScope, ArrayTyper, ElementType, NoArrayTypes, PropEntry, PropValue};
@@ -64,6 +72,7 @@ use crate::anim::math::affine as local_affine;
 use crate::anim::pose::{Pose, Skeleton, Wrap};
 use crate::anim::skin::skin_matrices;
 use crate::frame::{Affine, Mat4, Placement, ToEngine, perspective_reverse_z_infinite, view_matrix};
+use crate::inventory_thumbs::InspectViewParams;
 use crate::material::{RemasterTextureIndex, cap_gpu_texture_mips};
 use crate::render::{FogParams, Lighting};
 use crate::world::maya_preload::MAYA_MESH_PATH;
@@ -2126,6 +2135,625 @@ impl InventoryMayaStage {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// 3D Inventory & Vendor Inspect Stage Polish: Smooth Orbit Inertia & Rarity-Tuned 3-Point Studio Lighting
+// (Lane WC-2, UNVERIFIED clean-room host approximations)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Minimum vertical pitch angle (degrees) for [`InspectOrbitController`] (`UNVERIFIED` host clamp).
+pub const INSPECT_ORBIT_PITCH_MIN_DEG: f32 = -70.0;
+/// Maximum vertical pitch angle (degrees) for [`InspectOrbitController`] (`UNVERIFIED` host clamp).
+pub const INSPECT_ORBIT_PITCH_MAX_DEG: f32 = 70.0;
+/// Minimum zoom multiplier for [`InspectOrbitController`] (`UNVERIFIED` host clamp).
+pub const INSPECT_ORBIT_ZOOM_MIN: f32 = 0.55;
+/// Maximum zoom multiplier for [`InspectOrbitController`] (`UNVERIFIED` host clamp).
+pub const INSPECT_ORBIT_ZOOM_MAX: f32 = 2.2;
+/// Default resting zoom multiplier for [`InspectOrbitController`] (`UNVERIFIED` host tuning).
+pub const INSPECT_ORBIT_ZOOM_DEFAULT: f32 = 1.0;
+/// Default gentle idle auto-turntable yaw rate in degrees per second (`UNVERIFIED` host tuning).
+pub const INSPECT_ORBIT_DEFAULT_AUTO_TURNTABLE_DEG_PER_SEC: f32 = 16.0;
+/// Default idle delay (seconds) after manual input before auto-turntable resumes (`UNVERIFIED`).
+pub const INSPECT_ORBIT_DEFAULT_IDLE_RESUME_SEC: f32 = 2.5;
+/// Default exponential inertia damping rate (`1/s`; `UNVERIFIED` host tuning).
+pub const INSPECT_ORBIT_DEFAULT_DAMPING_RATE: f32 = 8.5;
+/// Default exponential zoom smoothing rate (`1/s`; `UNVERIFIED` host tuning).
+pub const INSPECT_ORBIT_DEFAULT_ZOOM_SMOOTH_RATE: f32 = 12.0;
+/// Maximum per-step delta time (seconds) accepted by [`InspectOrbitController::step`] (`UNVERIFIED`).
+pub const INSPECT_ORBIT_MAX_DT_SEC: f32 = 0.25;
+/// Maximum angular velocity magnitude (deg/s) stored by [`InspectOrbitController`] (`UNVERIFIED`).
+pub const INSPECT_ORBIT_MAX_ANGULAR_VEL_DEG_PER_SEC: f32 = 720.0;
+/// Smooth ramp-in duration (seconds) once auto-turntable resumes after idle (`UNVERIFIED`).
+const INSPECT_ORBIT_AUTO_RAMP_SEC: f32 = 0.75;
+/// Residual angular velocity threshold (deg/s) below which inertia settles cleanly to zero (`UNVERIFIED`).
+const INSPECT_ORBIT_VEL_SETTLE_EPS: f32 = 0.05;
+
+fn wrap_orbit_yaw_deg(deg: f32) -> f32 {
+    if !deg.is_finite() {
+        return 0.0;
+    }
+    let wrapped = deg.rem_euclid(360.0);
+    if wrapped >= 360.0 || wrapped == 0.0 {
+        0.0
+    } else {
+        wrapped
+    }
+}
+
+fn clamp_orbit_pitch_deg(deg: f32) -> f32 {
+    if !deg.is_finite() {
+        return 0.0;
+    }
+    deg.clamp(INSPECT_ORBIT_PITCH_MIN_DEG, INSPECT_ORBIT_PITCH_MAX_DEG)
+}
+
+fn clamp_orbit_zoom(zoom: f32) -> f32 {
+    if !zoom.is_finite() {
+        return INSPECT_ORBIT_ZOOM_DEFAULT;
+    }
+    zoom.clamp(INSPECT_ORBIT_ZOOM_MIN, INSPECT_ORBIT_ZOOM_MAX)
+}
+
+/// Smooth damped turntable orbit & zoom controller for the 3D Inventory and Vendor `[F]` Inspect
+/// stage (**UNVERIFIED** clean-room host UX tuning).
+///
+/// Guarantees:
+/// - `yaw_deg` always stays wrapped inside `[0.0, 360.0)`.
+/// - `pitch_deg` always stays clamped inside `[-70.0, 70.0]`.
+/// - `zoom` and `target_zoom` always stay clamped inside `[0.55, 2.2]`.
+/// - Angular drag/impulse velocity decays analytically via `ow_core::num::exp_f64` (framerate-independent).
+/// - Gently resumes slow showcase auto-turntable rotation after `idle_resume_sec` of inactivity.
+/// - Strictly NaN / +/-Infinity safe: every non-finite input is rejected without mutating state.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InspectOrbitController {
+    yaw_deg: f32,
+    pitch_deg: f32,
+    zoom: f32,
+    target_zoom: f32,
+    yaw_vel_deg_per_sec: f32,
+    pitch_vel_deg_per_sec: f32,
+    idle_elapsed_sec: f32,
+    idle_resume_sec: f32,
+    auto_turntable_deg_per_sec: f32,
+    auto_turntable_enabled: bool,
+    damping_rate: f32,
+    zoom_smooth_rate: f32,
+}
+
+impl Default for InspectOrbitController {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InspectOrbitController {
+    /// Creates a new resting [`InspectOrbitController`] centered at `(yaw=0, pitch=0, zoom=1.0)`.
+    pub fn new() -> Self {
+        Self {
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+            zoom: INSPECT_ORBIT_ZOOM_DEFAULT,
+            target_zoom: INSPECT_ORBIT_ZOOM_DEFAULT,
+            yaw_vel_deg_per_sec: 0.0,
+            pitch_vel_deg_per_sec: 0.0,
+            idle_elapsed_sec: 0.0,
+            idle_resume_sec: INSPECT_ORBIT_DEFAULT_IDLE_RESUME_SEC,
+            auto_turntable_deg_per_sec: INSPECT_ORBIT_DEFAULT_AUTO_TURNTABLE_DEG_PER_SEC,
+            auto_turntable_enabled: true,
+            damping_rate: INSPECT_ORBIT_DEFAULT_DAMPING_RATE,
+            zoom_smooth_rate: INSPECT_ORBIT_DEFAULT_ZOOM_SMOOTH_RATE,
+        }
+    }
+
+    /// Configures idle auto-turntable behaviour (non-finite speed or delay retains previous safe values).
+    pub fn with_auto_turntable(
+        mut self,
+        enabled: bool,
+        deg_per_sec: f32,
+        idle_resume_sec: f32,
+    ) -> Self {
+        self.auto_turntable_enabled = enabled;
+        if deg_per_sec.is_finite() {
+            self.auto_turntable_deg_per_sec = deg_per_sec.clamp(-180.0, 180.0);
+        }
+        if idle_resume_sec.is_finite() {
+            self.idle_resume_sec = idle_resume_sec.clamp(0.0, 60.0);
+        }
+        self
+    }
+
+    /// Configures exponential inertia damping and zoom smoothing rates (non-finite values ignored).
+    pub fn with_damping(mut self, damping_rate: f32, zoom_smooth_rate: f32) -> Self {
+        if damping_rate.is_finite() {
+            self.damping_rate = damping_rate.clamp(0.5, 60.0);
+        }
+        if zoom_smooth_rate.is_finite() {
+            self.zoom_smooth_rate = zoom_smooth_rate.clamp(0.5, 60.0);
+        }
+        self
+    }
+
+    /// Resets view angles, zoom, inertia velocities, and idle timer to resting inspect defaults.
+    pub fn reset(&mut self) {
+        self.yaw_deg = 0.0;
+        self.pitch_deg = 0.0;
+        self.zoom = INSPECT_ORBIT_ZOOM_DEFAULT;
+        self.target_zoom = INSPECT_ORBIT_ZOOM_DEFAULT;
+        self.yaw_vel_deg_per_sec = 0.0;
+        self.pitch_vel_deg_per_sec = 0.0;
+        self.idle_elapsed_sec = 0.0;
+    }
+
+    /// Applies an interactive pointer/key orbit delta `(delta_yaw_deg, delta_pitch_deg)` over frame
+    /// duration `dt_sec`, seeding smooth release inertia and resetting the idle timer.
+    ///
+    /// Returns `false` without mutating state if any argument is non-finite or if `dt_sec < 0.0`.
+    pub fn apply_drag_delta(
+        &mut self,
+        delta_yaw_deg: f32,
+        delta_pitch_deg: f32,
+        dt_sec: f32,
+    ) -> bool {
+        if !delta_yaw_deg.is_finite()
+            || !delta_pitch_deg.is_finite()
+            || !dt_sec.is_finite()
+            || dt_sec < 0.0
+        {
+            return false;
+        }
+        self.yaw_deg = wrap_orbit_yaw_deg(self.yaw_deg + delta_yaw_deg);
+        let unclamped_pitch = self.pitch_deg + delta_pitch_deg;
+        self.pitch_deg = clamp_orbit_pitch_deg(unclamped_pitch);
+        self.idle_elapsed_sec = 0.0;
+
+        if dt_sec > 1e-4 {
+            let eff_dt = dt_sec.min(INSPECT_ORBIT_MAX_DT_SEC);
+            let max_v = INSPECT_ORBIT_MAX_ANGULAR_VEL_DEG_PER_SEC;
+            let inst_yaw_v = (delta_yaw_deg / eff_dt).clamp(-max_v, max_v);
+            let inst_pitch_v = if (unclamped_pitch - self.pitch_deg).abs() > 1e-5 {
+                0.0
+            } else {
+                (delta_pitch_deg / eff_dt).clamp(-max_v, max_v)
+            };
+            self.yaw_vel_deg_per_sec =
+                (self.yaw_vel_deg_per_sec * 0.35 + inst_yaw_v * 0.65).clamp(-max_v, max_v);
+            self.pitch_vel_deg_per_sec =
+                (self.pitch_vel_deg_per_sec * 0.35 + inst_pitch_v * 0.65).clamp(-max_v, max_v);
+        }
+        true
+    }
+
+    /// Injects an angular velocity impulse (deg/s) directly into the damped turntable and resets the
+    /// idle timer. Returns `false` without mutating state on non-finite inputs.
+    pub fn apply_impulse(&mut self, yaw_vel_delta_deg_s: f32, pitch_vel_delta_deg_s: f32) -> bool {
+        if !yaw_vel_delta_deg_s.is_finite() || !pitch_vel_delta_deg_s.is_finite() {
+            return false;
+        }
+        let max_v = INSPECT_ORBIT_MAX_ANGULAR_VEL_DEG_PER_SEC;
+        self.yaw_vel_deg_per_sec =
+            (self.yaw_vel_deg_per_sec + yaw_vel_delta_deg_s).clamp(-max_v, max_v);
+        self.pitch_vel_deg_per_sec =
+            (self.pitch_vel_deg_per_sec + pitch_vel_delta_deg_s).clamp(-max_v, max_v);
+        self.idle_elapsed_sec = 0.0;
+        true
+    }
+
+    /// Adjusts smooth target zoom by `delta_zoom`, clamping strictly into `[0.55, 2.2]` and
+    /// resetting the idle timer. Returns `false` without mutating state on non-finite inputs.
+    pub fn apply_zoom_delta(&mut self, delta_zoom: f32) -> bool {
+        if !delta_zoom.is_finite() {
+            return false;
+        }
+        self.target_zoom = clamp_orbit_zoom(self.target_zoom + delta_zoom);
+        self.idle_elapsed_sec = 0.0;
+        true
+    }
+
+    /// Immediately sets `(yaw_deg, pitch_deg)` (wrapping yaw into `[0, 360)` and clamping pitch into
+    /// `[-70, 70]`), zeroes angular velocities, and resets the idle timer. Rejects non-finite inputs.
+    pub fn set_angles_immediate(&mut self, yaw_deg: f32, pitch_deg: f32) -> bool {
+        if !yaw_deg.is_finite() || !pitch_deg.is_finite() {
+            return false;
+        }
+        self.yaw_deg = wrap_orbit_yaw_deg(yaw_deg);
+        self.pitch_deg = clamp_orbit_pitch_deg(pitch_deg);
+        self.yaw_vel_deg_per_sec = 0.0;
+        self.pitch_vel_deg_per_sec = 0.0;
+        self.idle_elapsed_sec = 0.0;
+        true
+    }
+
+    /// Immediately sets both current and target zoom clamped into `[0.55, 2.2]`. Rejects non-finite inputs.
+    pub fn set_zoom_immediate(&mut self, zoom: f32) -> bool {
+        if !zoom.is_finite() {
+            return false;
+        }
+        let clamped = clamp_orbit_zoom(zoom);
+        self.zoom = clamped;
+        self.target_zoom = clamped;
+        self.idle_elapsed_sec = 0.0;
+        true
+    }
+
+    /// Advances angular inertia damping, smooth zoom convergence, and idle auto-turntable resume
+    /// over `dt_sec` seconds. Returns `false` without mutating state if `dt_sec` is non-finite or `<= 0.0`.
+    pub fn step(&mut self, dt_sec: f32) -> bool {
+        if !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return false;
+        }
+        let dt = f64::from(dt_sec.min(INSPECT_ORBIT_MAX_DT_SEC));
+        self.idle_elapsed_sec = (self.idle_elapsed_sec + dt as f32).min(1_000_000.0);
+
+        // 1. Framerate-independent analytic exponential inertia integration.
+        let k = f64::from(self.damping_rate).max(0.5);
+        let decay = exp_f64(-k * dt);
+        let integral_scale = (1.0 - decay) / k;
+
+        let dyaw = f64::from(self.yaw_vel_deg_per_sec) * integral_scale;
+        let dpitch = f64::from(self.pitch_vel_deg_per_sec) * integral_scale;
+
+        self.yaw_deg = wrap_orbit_yaw_deg((f64::from(self.yaw_deg) + dyaw) as f32);
+        let raw_pitch = (f64::from(self.pitch_deg) + dpitch) as f32;
+        let clamped_pitch = clamp_orbit_pitch_deg(raw_pitch);
+        let hit_pitch_bound = (raw_pitch - clamped_pitch).abs() > 1e-5;
+        self.pitch_deg = clamped_pitch;
+
+        let next_yaw_v = (f64::from(self.yaw_vel_deg_per_sec) * decay) as f32;
+        let next_pitch_v = if hit_pitch_bound {
+            0.0
+        } else {
+            (f64::from(self.pitch_vel_deg_per_sec) * decay) as f32
+        };
+        self.yaw_vel_deg_per_sec = if next_yaw_v.abs() < INSPECT_ORBIT_VEL_SETTLE_EPS {
+            0.0
+        } else {
+            next_yaw_v
+        };
+        self.pitch_vel_deg_per_sec = if next_pitch_v.abs() < INSPECT_ORBIT_VEL_SETTLE_EPS {
+            0.0
+        } else {
+            next_pitch_v
+        };
+
+        // 2. Smooth exponential zoom convergence toward target_zoom.
+        let z_alpha = 1.0 - exp_f64(-f64::from(self.zoom_smooth_rate).max(0.5) * dt);
+        let z_next = f64::from(self.zoom)
+            + (f64::from(self.target_zoom) - f64::from(self.zoom)) * z_alpha;
+        let z_clamped = clamp_orbit_zoom(z_next as f32);
+        self.zoom = if (self.target_zoom - z_clamped).abs() < 1e-4 {
+            self.target_zoom
+        } else {
+            z_clamped
+        };
+
+        // 3. Gentle auto-turntable resume after idle_resume_sec of inactivity.
+        if self.auto_turntable_enabled && self.idle_elapsed_sec >= self.idle_resume_sec {
+            let since_resume = (self.idle_elapsed_sec - self.idle_resume_sec).max(0.0);
+            let t = (since_resume / INSPECT_ORBIT_AUTO_RAMP_SEC).clamp(0.0, 1.0);
+            let smooth_ramp = t * t * (3.0 - 2.0 * t);
+            let manual_yield = 1.0 - (self.yaw_vel_deg_per_sec.abs() / 60.0).clamp(0.0, 1.0);
+            let auto_delta =
+                f64::from(self.auto_turntable_deg_per_sec) * f64::from(smooth_ramp * manual_yield) * dt;
+            self.yaw_deg = wrap_orbit_yaw_deg((f64::from(self.yaw_deg) + auto_delta) as f32);
+        }
+
+        true
+    }
+
+    pub fn yaw_deg(&self) -> f32 {
+        self.yaw_deg
+    }
+
+    pub fn pitch_deg(&self) -> f32 {
+        self.pitch_deg
+    }
+
+    pub fn zoom(&self) -> f32 {
+        self.zoom
+    }
+
+    pub fn target_zoom(&self) -> f32 {
+        self.target_zoom
+    }
+
+    pub fn yaw_velocity_deg_per_sec(&self) -> f32 {
+        self.yaw_vel_deg_per_sec
+    }
+
+    pub fn pitch_velocity_deg_per_sec(&self) -> f32 {
+        self.pitch_vel_deg_per_sec
+    }
+
+    pub fn idle_elapsed_sec(&self) -> f32 {
+        self.idle_elapsed_sec
+    }
+
+    pub fn is_auto_turntable_active(&self) -> bool {
+        self.auto_turntable_enabled && self.idle_elapsed_sec >= self.idle_resume_sec
+    }
+
+    /// True when every internal angle, zoom, velocity, and timer is finite and within bounds.
+    pub fn is_finite(&self) -> bool {
+        self.yaw_deg.is_finite()
+            && (0.0..360.0).contains(&self.yaw_deg)
+            && self.pitch_deg.is_finite()
+            && (INSPECT_ORBIT_PITCH_MIN_DEG..=INSPECT_ORBIT_PITCH_MAX_DEG).contains(&self.pitch_deg)
+            && self.zoom.is_finite()
+            && (INSPECT_ORBIT_ZOOM_MIN..=INSPECT_ORBIT_ZOOM_MAX).contains(&self.zoom)
+            && self.target_zoom.is_finite()
+            && (INSPECT_ORBIT_ZOOM_MIN..=INSPECT_ORBIT_ZOOM_MAX).contains(&self.target_zoom)
+            && self.yaw_vel_deg_per_sec.is_finite()
+            && self.pitch_vel_deg_per_sec.is_finite()
+            && self.idle_elapsed_sec.is_finite()
+    }
+
+    /// Converts the controller's smoothed turntable pose directly into [`InspectViewParams`] for
+    /// `InspectWeaponPass::encode_into_target` / `play/drawer.rs`.
+    pub fn view_params(&self, center_offset_ndc: [f32; 2]) -> InspectViewParams {
+        let cx = if center_offset_ndc[0].is_finite() {
+            center_offset_ndc[0].clamp(-0.9, 0.9)
+        } else {
+            0.0
+        };
+        let cy = if center_offset_ndc[1].is_finite() {
+            center_offset_ndc[1].clamp(-0.9, 0.9)
+        } else {
+            0.0
+        };
+        InspectViewParams::new(self.yaw_deg, self.pitch_deg, self.zoom)
+            .with_center_offset_ndc([cx, cy])
+    }
+}
+
+/// Canonical 7 Borderlands 2 loot rarity tiers used to tune 3-point studio rim-lighting presets on
+/// the 3D Inventory & Vendor Inspect stage (**UNVERIFIED** host studio palette).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum InspectRarityTier {
+    Common,
+    Uncommon,
+    Rare,
+    Epic,
+    ETech,
+    Legendary,
+    Pearlescent,
+}
+
+impl InspectRarityTier {
+    /// All 7 canonical Borderlands 2 rarity tiers in ascending showcase order.
+    pub const ALL: [Self; 7] = [
+        Self::Common,
+        Self::Uncommon,
+        Self::Rare,
+        Self::Epic,
+        Self::ETech,
+        Self::Legendary,
+        Self::Pearlescent,
+    ];
+
+    /// Parses a Borderlands 2 rarity label (`"Common"`, `"Uncommon"`, `"Rare"`, `"Epic"`, `"VeryRare"`,
+    /// `"E-Tech"`, `"Legendary"`, `"Pearlescent"`, `"RARITY_*"`, or colour aliases) into its
+    /// [`InspectRarityTier`], falling back to [`Self::Common`].
+    pub fn from_rarity_name(rarity_name: &str) -> Self {
+        let trimmed = rarity_name.trim();
+        let stripped = trimmed.strip_prefix("RARITY_").unwrap_or(trimmed);
+        match stripped.to_ascii_lowercase().as_str() {
+            "uncommon" | "green" => Self::Uncommon,
+            "rare" | "blue" => Self::Rare,
+            "epic" | "veryrare" | "very_rare" | "purple" => Self::Epic,
+            "e-tech" | "etech" | "e_tech" | "magenta" | "seraph" | "pink" => Self::ETech,
+            "legendary" | "orange" | "legendaryplus" => Self::Legendary,
+            "pearlescent" | "pearl" | "cyan" | "rainbow" | "effervescent" => Self::Pearlescent,
+            _ => Self::Common,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Common => "Common",
+            Self::Uncommon => "Uncommon",
+            Self::Rare => "Rare",
+            Self::Epic => "Epic",
+            Self::ETech => "E-Tech",
+            Self::Legendary => "Legendary",
+            Self::Pearlescent => "Pearlescent",
+        }
+    }
+
+    /// True for signature high-tier loot (`E-Tech`, `Legendary`, `Pearlescent`) that receives a
+    /// stronger hero rarity-coloured studio rim highlight (`UNVERIFIED`).
+    pub const fn is_hero_rarity(self) -> bool {
+        matches!(self, Self::ETech | Self::Legendary | Self::Pearlescent)
+    }
+}
+
+/// Explicit 3-point studio lighting rig (Key + Fill/Bounce + Rarity Rim Backlight) for the 3D
+/// Inventory and Vendor Inspect stage (**UNVERIFIED** clean-room host lighting tuning).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InspectStudioLightingPreset {
+    pub rarity: InspectRarityTier,
+    /// Unit world direction toward the warm hero Key light (upper-front-left relative to camera).
+    pub key_direction: [f32; 3],
+    /// Linear RGB * brightness for the warm hero Key light.
+    pub key_color: [f32; 3],
+    /// Unit world direction toward the cool softbox Fill light (lower-front-right relative to camera).
+    pub fill_direction: [f32; 3],
+    /// Linear RGB * brightness for upper hemisphere / softbox Fill (subtly tinted by rarity rim).
+    pub fill_color: [f32; 3],
+    /// Linear RGB * brightness for lower underside bounce keeping dark metal legible.
+    pub bounce_color: [f32; 3],
+    /// Unit world direction toward the rear-upper-right silhouette Rim backlight.
+    pub rim_direction: [f32; 3],
+    /// Linear RGB colour of the rarity-tuned silhouette Rim light.
+    pub rim_color: [f32; 3],
+    /// Rim highlight blend strength in `0.0..=1.0` (strongest on E-Tech / Legendary / Pearlescent).
+    pub rim_strength: f32,
+    /// Studio stage exposure multiplier.
+    pub exposure: f32,
+}
+
+impl InspectStudioLightingPreset {
+    /// True when every direction vector is unit-length & finite and all colour/scalar values are finite.
+    pub fn is_finite(&self) -> bool {
+        let is_unit = |v: [f32; 3]| {
+            if !v.iter().all(|c| c.is_finite()) {
+                return false;
+            }
+            let len = sqrt_f64(
+                f64::from(v[0]) * f64::from(v[0])
+                    + f64::from(v[1]) * f64::from(v[1])
+                    + f64::from(v[2]) * f64::from(v[2]),
+            );
+            len.is_finite() && (len - 1.0).abs() < 1e-4
+        };
+        let valid_rgb = |c: [f32; 3]| c.iter().all(|v| v.is_finite() && *v >= 0.0);
+        is_unit(self.key_direction)
+            && is_unit(self.fill_direction)
+            && is_unit(self.rim_direction)
+            && valid_rgb(self.key_color)
+            && valid_rgb(self.fill_color)
+            && valid_rgb(self.bounce_color)
+            && valid_rgb(self.rim_color)
+            && self.rim_strength.is_finite()
+            && (0.0..=1.0).contains(&self.rim_strength)
+            && self.exposure.is_finite()
+            && self.exposure > 0.0
+    }
+
+    /// Packed `[r, g, b, rim_strength]` ready for [`SkinnedMesh::set_rim_color`].
+    pub fn rim_rgba(&self) -> [f32; 4] {
+        [
+            self.rim_color[0],
+            self.rim_color[1],
+            self.rim_color[2],
+            self.rim_strength,
+        ]
+    }
+
+    /// Converts this 3-point studio preset into a host [`Lighting`] ready for `SkinnedMesh::set_view`
+    /// and `InspectWeaponPass`, carrying the rarity rim colour in `lighting.rim_color()` with fog off.
+    pub fn to_lighting(&self) -> Lighting {
+        Lighting {
+            sun_direction: self.key_direction,
+            sun: self.key_color,
+            sky_upper: self.fill_color,
+            sky_lower: self.bounce_color,
+            exposure: self.exposure,
+            fog: FogParams::disabled(),
+        }
+        .with_rim_color(Some(self.rim_color))
+    }
+}
+
+fn sanitize_basis_vec(v: [f64; 3], fallback: [f64; 3]) -> [f64; 3] {
+    if !v.iter().all(|c| c.is_finite()) {
+        return fallback;
+    }
+    let len = sqrt_f64(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+    if len.is_finite() && len > 1e-6 {
+        [v[0] / len, v[1] / len, v[2] / len]
+    } else {
+        fallback
+    }
+}
+
+/// Builds a crisp 3-point studio rim-lighting preset for `rarity` aligned to the camera's world
+/// basis `(cam_fwd, cam_right, cam_up)` (**UNVERIFIED** clean-room studio approximation).
+///
+/// Non-finite or degenerate camera basis vectors fall back cleanly to the canonical stage camera
+/// basis (`+X` forward, `+Y` right, `+Z` up).
+pub fn inspect_studio_lighting_preset_for_basis(
+    cam_fwd: [f64; 3],
+    cam_right: [f64; 3],
+    cam_up: [f64; 3],
+    rarity: InspectRarityTier,
+) -> InspectStudioLightingPreset {
+    let fwd = sanitize_basis_vec(cam_fwd, [1.0, 0.0, 0.0]);
+    let right = sanitize_basis_vec(cam_right, [0.0, 1.0, 0.0]);
+    let up = sanitize_basis_vec(cam_up, [0.0, 0.0, 1.0]);
+    let eye_dir = [-fwd[0], -fwd[1], -fwd[2]];
+
+    let combine = |w_r: f64, w_u: f64, w_e: f64| -> [f32; 3] {
+        normalize3_f32([
+            (w_r * right[0] + w_u * up[0] + w_e * eye_dir[0]) as f32,
+            (w_r * right[1] + w_u * up[1] + w_e * eye_dir[1]) as f32,
+            (w_r * right[2] + w_u * up[2] + w_e * eye_dir[2]) as f32,
+        ])
+    };
+
+    // 3-point studio directions relative to the inspecting camera:
+    // - Key: warm hero light upper-front-left
+    // - Fill: cool softbox lower-front-right
+    // - Rim: silhouette edge backlight upper-rear-right
+    let key_direction = combine(-0.46, 0.64, 0.62);
+    let fill_direction = combine(0.72, 0.24, 0.65);
+    let rim_direction = combine(0.55, 0.60, -0.58);
+
+    // Per-rarity rim RGB, rim strength, and subtle studio overhead fill tint weight (UNVERIFIED).
+    let (rim_color, rim_strength, fill_tint_weight) = match rarity {
+        InspectRarityTier::Common => ([0.76, 0.80, 0.86], 0.32, 0.08f32),
+        InspectRarityTier::Uncommon => ([0.34, 0.84, 0.42], 0.38, 0.14),
+        InspectRarityTier::Rare => ([0.26, 0.58, 0.96], 0.44, 0.18),
+        InspectRarityTier::Epic => ([0.68, 0.34, 0.96], 0.50, 0.22),
+        InspectRarityTier::ETech => ([0.96, 0.26, 0.74], 0.62, 0.28),
+        InspectRarityTier::Legendary => ([1.00, 0.56, 0.14], 0.66, 0.30),
+        InspectRarityTier::Pearlescent => ([0.22, 0.92, 0.98], 0.68, 0.32),
+    };
+
+    let base_fill = [0.38f32, 0.48, 0.62];
+    let inv_w = 1.0 - fill_tint_weight;
+    let fill_color = [
+        base_fill[0] * inv_w + rim_color[0] * fill_tint_weight,
+        base_fill[1] * inv_w + rim_color[1] * fill_tint_weight,
+        base_fill[2] * inv_w + rim_color[2] * fill_tint_weight,
+    ];
+
+    InspectStudioLightingPreset {
+        rarity,
+        key_direction,
+        key_color: [1.08, 1.03, 0.96],
+        fill_direction,
+        fill_color,
+        bounce_color: [0.16, 0.19, 0.24],
+        rim_direction,
+        rim_color,
+        rim_strength,
+        exposure: 1.0,
+    }
+}
+
+/// Builds a 3-point studio rim-lighting preset for `rarity` using the canonical stage camera basis
+/// (`+X` forward, `+Y` right, `+Z` up; **UNVERIFIED**).
+pub fn inspect_studio_lighting_preset(rarity: InspectRarityTier) -> InspectStudioLightingPreset {
+    inspect_studio_lighting_preset_for_basis(
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [0.0, 0.0, 1.0],
+        rarity,
+    )
+}
+
+/// Convenience helper returning a ready-to-bind [`Lighting`] tuned for `rarity_name` on the canonical
+/// 3D Inspect stage camera basis (**UNVERIFIED**).
+pub fn inspect_studio_lighting_for_rarity(rarity_name: &str) -> Lighting {
+    inspect_studio_lighting_preset(InspectRarityTier::from_rarity_name(rarity_name)).to_lighting()
+}
+
+/// Convenience helper returning a camera-basis-aligned [`Lighting`] tuned for `rarity_name` for
+/// direct use in `InspectWeaponPass` / `play/drawer.rs` (**UNVERIFIED**).
+pub fn inspect_studio_lighting_for_basis_and_rarity(
+    cam_fwd: [f64; 3],
+    cam_right: [f64; 3],
+    cam_up: [f64; 3],
+    rarity_name: &str,
+) -> Lighting {
+    inspect_studio_lighting_preset_for_basis(
+        cam_fwd,
+        cam_right,
+        cam_up,
+        InspectRarityTier::from_rarity_name(rarity_name),
+    )
+    .to_lighting()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2965,5 +3593,248 @@ mod tests {
         cap_texture_mips(&mut echo_chain, ECHO_DEVICE_MAX_MIP_DIM);
         assert_eq!(echo_chain.mips.len(), 3);
         assert_eq!((echo_chain.mips[0].width, echo_chain.mips[0].height), (1024, 1024));
+    }
+
+    #[test]
+    fn inspect_orbit_controller_smooth_inertia_wrapping_and_auto_turntable() {
+        let mut ctrl = InspectOrbitController::new().with_auto_turntable(true, 20.0, 2.0);
+        assert!(ctrl.is_finite());
+        assert_eq!(ctrl.yaw_deg(), 0.0);
+        assert_eq!(ctrl.pitch_deg(), 0.0);
+        assert_eq!(ctrl.zoom(), INSPECT_ORBIT_ZOOM_DEFAULT);
+        assert!(!ctrl.is_auto_turntable_active());
+
+        // Negative drag wraps yaw smoothly into [0, 360) and seeds coasting inertia.
+        assert!(ctrl.apply_drag_delta(-10.0, 4.0, 0.05));
+        assert!((ctrl.yaw_deg() - 350.0).abs() < 1e-4, "yaw={:?}", ctrl.yaw_deg());
+        assert!((ctrl.pitch_deg() - 4.0).abs() < 1e-4, "pitch={:?}", ctrl.pitch_deg());
+        assert!(ctrl.yaw_velocity_deg_per_sec() < -10.0);
+        assert!(ctrl.pitch_velocity_deg_per_sec() > 10.0);
+
+        // Analytic damping must be framerate-independent: 1 step of 0.1s == 10 steps of 0.01s.
+        let mut single = InspectOrbitController::new().with_auto_turntable(false, 0.0, 5.0);
+        let mut fine = single;
+        assert!(single.apply_impulse(180.0, 45.0));
+        assert!(fine.apply_impulse(180.0, 45.0));
+        assert!(single.step(0.1));
+        for _ in 0..10 {
+            assert!(fine.step(0.01));
+        }
+        assert!(
+            (single.yaw_deg() - fine.yaw_deg()).abs() < 1e-3,
+            "yaw inertia framerate drift: single={:?} fine={:?}",
+            single.yaw_deg(),
+            fine.yaw_deg()
+        );
+        assert!(
+            (single.pitch_deg() - fine.pitch_deg()).abs() < 1e-3,
+            "pitch inertia framerate drift: single={:?} fine={:?}",
+            single.pitch_deg(),
+            fine.pitch_deg()
+        );
+        assert!(
+            (single.yaw_velocity_deg_per_sec() - fine.yaw_velocity_deg_per_sec()).abs() < 1e-2,
+            "vel drift: single={:?} fine={:?}",
+            single.yaw_velocity_deg_per_sec(),
+            fine.yaw_velocity_deg_per_sec()
+        );
+
+        // After inertia settles but before idle_resume_sec, yaw stays stationary; after idle_resume_sec, auto-turntable resumes.
+        let mut auto = InspectOrbitController::new().with_auto_turntable(true, 24.0, 1.5);
+        for _ in 0..6 {
+            assert!(auto.step(0.2));
+        }
+        assert!(!auto.is_auto_turntable_active());
+        assert_eq!(auto.yaw_deg(), 0.0);
+
+        for _ in 0..12 {
+            assert!(auto.step(0.2));
+        }
+        assert!(auto.is_auto_turntable_active());
+        assert!(
+            auto.yaw_deg() > 5.0 && auto.yaw_deg() < 360.0,
+            "auto-turntable must gently advance yaw after idle: {:?}",
+            auto.yaw_deg()
+        );
+
+        // Manual input resets idle timer and pauses auto-turntable again.
+        assert!(auto.apply_zoom_delta(0.2));
+        assert!(!auto.is_auto_turntable_active());
+        assert_eq!(auto.idle_elapsed_sec(), 0.0);
+
+        auto.reset();
+        assert_eq!(auto.yaw_deg(), 0.0);
+        assert_eq!(auto.pitch_deg(), 0.0);
+        assert_eq!(auto.zoom(), INSPECT_ORBIT_ZOOM_DEFAULT);
+    }
+
+    #[test]
+    fn inspect_orbit_controller_clamps_pitch_and_zoom_strictly() {
+        let mut ctrl = InspectOrbitController::new().with_auto_turntable(false, 0.0, 2.0);
+
+        // Pitch clamps strictly to [-70, 70] deg and zeroes velocity on boundary impact.
+        assert!(ctrl.apply_drag_delta(15.0, 200.0, 0.05));
+        assert_eq!(ctrl.pitch_deg(), INSPECT_ORBIT_PITCH_MAX_DEG);
+        assert_eq!(ctrl.pitch_velocity_deg_per_sec(), 0.0);
+
+        assert!(ctrl.apply_impulse(0.0, -700.0));
+        for _ in 0..20 {
+            assert!(ctrl.step(0.05));
+            assert!(
+                ctrl.pitch_deg() >= INSPECT_ORBIT_PITCH_MIN_DEG
+                    && ctrl.pitch_deg() <= INSPECT_ORBIT_PITCH_MAX_DEG
+            );
+        }
+        assert!(ctrl.set_angles_immediate(-30.0, -150.0));
+        assert!((ctrl.yaw_deg() - 330.0).abs() < 1e-4);
+        assert_eq!(ctrl.pitch_deg(), INSPECT_ORBIT_PITCH_MIN_DEG);
+
+        // Zoom clamps strictly to [0.55, 2.2] and converges smoothly during step().
+        assert!(ctrl.apply_zoom_delta(5.0));
+        assert_eq!(ctrl.target_zoom(), INSPECT_ORBIT_ZOOM_MAX);
+        assert!(ctrl.zoom() < INSPECT_ORBIT_ZOOM_MAX);
+        for _ in 0..30 {
+            assert!(ctrl.step(0.05));
+            assert!(ctrl.zoom() >= INSPECT_ORBIT_ZOOM_MIN && ctrl.zoom() <= INSPECT_ORBIT_ZOOM_MAX);
+        }
+        assert!(
+            (ctrl.zoom() - INSPECT_ORBIT_ZOOM_MAX).abs() < 1e-3,
+            "zoom must smoothly converge to max: {:?}",
+            ctrl.zoom()
+        );
+
+        assert!(ctrl.apply_zoom_delta(-10.0));
+        assert_eq!(ctrl.target_zoom(), INSPECT_ORBIT_ZOOM_MIN);
+        assert!(ctrl.set_zoom_immediate(0.1));
+        assert_eq!(ctrl.zoom(), INSPECT_ORBIT_ZOOM_MIN);
+        assert_eq!(ctrl.target_zoom(), INSPECT_ORBIT_ZOOM_MIN);
+
+        let params = ctrl.view_params([0.14, -0.02]);
+        assert_eq!(params.yaw_deg, ctrl.yaw_deg());
+        assert_eq!(params.pitch_deg, ctrl.pitch_deg());
+        assert_eq!(params.zoom, ctrl.zoom());
+        assert_eq!(params.center_offset_ndc, [0.14, -0.02]);
+    }
+
+    #[test]
+    fn inspect_orbit_controller_rejects_nan_and_non_finite_inputs() {
+        let mut ctrl = InspectOrbitController::new()
+            .with_auto_turntable(true, f32::NAN, f32::INFINITY)
+            .with_damping(f32::NEG_INFINITY, f32::NAN);
+        assert!(ctrl.set_angles_immediate(42.0, -15.0));
+        assert!(ctrl.set_zoom_immediate(1.35));
+        let snapshot = ctrl;
+
+        assert!(!ctrl.apply_drag_delta(f32::NAN, 1.0, 0.016));
+        assert!(!ctrl.apply_drag_delta(1.0, f32::INFINITY, 0.016));
+        assert!(!ctrl.apply_drag_delta(1.0, 1.0, f32::NAN));
+        assert!(!ctrl.apply_drag_delta(1.0, 1.0, -0.05));
+        assert!(!ctrl.apply_impulse(f32::NAN, 10.0));
+        assert!(!ctrl.apply_impulse(10.0, f32::NEG_INFINITY));
+        assert!(!ctrl.apply_zoom_delta(f32::NAN));
+        assert!(!ctrl.apply_zoom_delta(f32::INFINITY));
+        assert!(!ctrl.set_angles_immediate(f32::NAN, 0.0));
+        assert!(!ctrl.set_angles_immediate(0.0, f32::INFINITY));
+        assert!(!ctrl.set_zoom_immediate(f32::NAN));
+        assert!(!ctrl.step(f32::NAN));
+        assert!(!ctrl.step(f32::INFINITY));
+        assert!(!ctrl.step(0.0));
+        assert!(!ctrl.step(-0.1));
+
+        assert_eq!(ctrl, snapshot, "non-finite inputs must never mutate controller state");
+        assert!(ctrl.is_finite());
+
+        let safe_params = ctrl.view_params([f32::NAN, f32::INFINITY]);
+        assert_eq!(safe_params.center_offset_ndc, [0.0, 0.0]);
+    }
+
+    #[test]
+    fn inspect_studio_lighting_presets_cover_all_7_rarity_tiers_with_distinct_rims() {
+        use std::collections::BTreeSet;
+
+        assert_eq!(InspectRarityTier::ALL.len(), 7);
+        assert_eq!(InspectRarityTier::from_rarity_name("RARITY_Common"), InspectRarityTier::Common);
+        assert_eq!(InspectRarityTier::from_rarity_name("green"), InspectRarityTier::Uncommon);
+        assert_eq!(InspectRarityTier::from_rarity_name("RARITY_Rare"), InspectRarityTier::Rare);
+        assert_eq!(InspectRarityTier::from_rarity_name("VeryRare"), InspectRarityTier::Epic);
+        assert_eq!(InspectRarityTier::from_rarity_name("E-Tech"), InspectRarityTier::ETech);
+        assert_eq!(InspectRarityTier::from_rarity_name("RARITY_Legendary"), InspectRarityTier::Legendary);
+        assert_eq!(InspectRarityTier::from_rarity_name("Pearlescent"), InspectRarityTier::Pearlescent);
+        assert_eq!(InspectRarityTier::from_rarity_name("unknown_tier"), InspectRarityTier::Common);
+
+        let mut distinct_rims: BTreeSet<[u32; 3]> = BTreeSet::new();
+        for tier in InspectRarityTier::ALL {
+            let preset = inspect_studio_lighting_preset(tier);
+            assert_eq!(preset.rarity, tier);
+            assert!(preset.is_finite(), "{tier:?} studio preset must be finite: {preset:?}");
+            assert!(!tier.label().is_empty());
+
+            let key = [
+                preset.rim_color[0].to_bits(),
+                preset.rim_color[1].to_bits(),
+                preset.rim_color[2].to_bits(),
+            ];
+            distinct_rims.insert(key);
+
+            let rim_rgba = preset.rim_rgba();
+            assert_eq!(rim_rgba[3], preset.rim_strength);
+
+            let lighting = preset.to_lighting();
+            assert_eq!(lighting.rim_color(), Some(preset.rim_color));
+            assert_eq!(lighting.fog.max_opacity, 0.0);
+            assert_eq!(lighting.sun_direction, preset.key_direction);
+            assert_eq!(lighting.sun, preset.key_color);
+            assert_eq!(lighting.sky_upper, preset.fill_color);
+            assert_eq!(lighting.sky_lower, preset.bounce_color);
+        }
+        assert_eq!(
+            distinct_rims.len(),
+            7,
+            "all 7 rarity tiers must map to distinct studio rim colours"
+        );
+
+        let common = inspect_studio_lighting_preset(InspectRarityTier::Common);
+        let uncommon = inspect_studio_lighting_preset(InspectRarityTier::Uncommon);
+        let rare = inspect_studio_lighting_preset(InspectRarityTier::Rare);
+        let epic = inspect_studio_lighting_preset(InspectRarityTier::Epic);
+        let etech = inspect_studio_lighting_preset(InspectRarityTier::ETech);
+        let legendary = inspect_studio_lighting_preset(InspectRarityTier::Legendary);
+        let pearl = inspect_studio_lighting_preset(InspectRarityTier::Pearlescent);
+
+        // Signature dominant colour channels per rarity tier.
+        assert!(uncommon.rim_color[1] > uncommon.rim_color[0] && uncommon.rim_color[1] > uncommon.rim_color[2]);
+        assert!(rare.rim_color[2] > rare.rim_color[1] && rare.rim_color[1] > rare.rim_color[0]);
+        assert!(epic.rim_color[2] > epic.rim_color[1] && epic.rim_color[0] > epic.rim_color[1]);
+        assert!(etech.rim_color[0] > etech.rim_color[1] && etech.rim_color[2] > etech.rim_color[1]);
+        assert!(legendary.rim_color[0] > legendary.rim_color[1] && legendary.rim_color[1] > legendary.rim_color[2]);
+        assert!(pearl.rim_color[2] > pearl.rim_color[0] && pearl.rim_color[1] > pearl.rim_color[0]);
+
+        // High-tier hero loot receives stronger rim highlight than lower tiers.
+        assert!(!common.rarity.is_hero_rarity() && !epic.rarity.is_hero_rarity());
+        assert!(etech.rarity.is_hero_rarity() && legendary.rarity.is_hero_rarity() && pearl.rarity.is_hero_rarity());
+        assert!(legendary.rim_strength > epic.rim_strength && etech.rim_strength > epic.rim_strength);
+        assert!(pearl.rim_strength > epic.rim_strength && epic.rim_strength > common.rim_strength);
+
+        // String convenience helpers + rotated & degenerate camera basis safety.
+        let leg_lit = inspect_studio_lighting_for_rarity("Legendary");
+        assert_eq!(leg_lit.rim_color(), Some(legendary.rim_color));
+
+        let rotated = inspect_studio_lighting_for_basis_and_rarity(
+            [0.0, 1.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+            "Pearlescent",
+        );
+        assert_eq!(rotated.rim_color(), Some(pearl.rim_color));
+        assert_ne!(rotated.sun_direction, leg_lit.sun_direction);
+
+        let degenerate = inspect_studio_lighting_preset_for_basis(
+            [f64::NAN, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, f64::INFINITY],
+            InspectRarityTier::ETech,
+        );
+        assert!(degenerate.is_finite());
+        assert_eq!(degenerate.rim_color, etech.rim_color);
     }
 }
