@@ -36,6 +36,7 @@
 //! dedicated cleared reverse-Z depth layer is a host choice, **UNVERIFIED**.
 
 use std::sync::Once;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ow_assets::skeletal::SkeletalMesh;
@@ -45,8 +46,9 @@ use wgpu::util::DeviceExt;
 use crate::anim::pose::{Pose, Skeleton};
 use crate::bsp_draw::{FLAT_NORMAL, usable_mip_chain};
 use crate::frame::{Affine, Mat4, Placement};
+use crate::lighting::{DynamicLight, DynamicLightKind, MAX_DYNAMIC_LIGHTS};
 pub use crate::material::{MasterGunGpuParams, TexAddressMode};
-use crate::render::{DEPTH_FORMAT, Lighting};
+use crate::render::{DEPTH_FORMAT, GPU_LIGHT_BYTES, LIGHTS_BUFFER_BYTES, Lighting};
 
 /// Most bones the palette holds (the installed arms have 47, the body 27).
 pub const MAX_BONES: usize = 256;
@@ -167,6 +169,23 @@ struct Globals {
     rim_color: vec4<f32>,
 };
 
+struct GpuLight {
+    // xyz = world position (uu), w = 1.0 / radius
+    pos_inv_radius: vec4<f32>,
+    // xyz = linear colour * brightness, w = kind (0.0 = point, 1.0 = spot)
+    color_kind: vec4<f32>,
+    // xyz = unit shine direction (spot), w = cos(outer_cone)
+    dir_cos_outer: vec4<f32>,
+    // x = cos(inner_cone), y = falloff_exponent, z = is_static_baked (1.0 = baked static light, 0.0 = true dynamic), w = unused
+    cone_params: vec4<f32>,
+};
+
+struct LightBuffer {
+    // x = active dynamic light count (0..=128)
+    count: vec4<u32>,
+    lights: array<GpuLight, 128>,
+};
+
 struct SkinMaterial {
     // 0: xyz = linear diffuse tint (or fallback * tint when untextured), w = Master_Gun detail channel (0/1/2/3)
     diffuse_color: vec4<f32>,
@@ -216,6 +235,7 @@ struct SkinMaterial {
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
+@group(0) @binding(1) var<uniform> dynamic_lights: LightBuffer;
 @group(1) @binding(0) var diffuse_tex: texture_2d<f32>;
 @group(1) @binding(1) var normal_tex: texture_2d<f32>;
 @group(1) @binding(2) var emissive_tex: texture_2d<f32>;
@@ -760,6 +780,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     var spec_rgb = vec3<f32>(0.0, 0.0, 0.0);
     var rim_rgb = vec3<f32>(0.0, 0.0, 0.0);
     var ink_alpha = 0.0;
+    var dyn_spec_pow = 18.0;
+    var dyn_spec_scale = 0.0;
+    var dyn_spec_tint = vec3<f32>(1.0, 1.0, 1.0);
     if (has_eye) {
         let is_mg = material.mg_flags.x > 0.5;
         let use_masks = is_mg && (material.mg_flags.y > 0.5);
@@ -803,9 +826,10 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 let base_pow = clamp(material.mg_sh_c.w, 4.0, 96.0);
                 let spec_pow = select(base_pow, clamp(base_pow * (0.85 + 0.55 * light_mask.r), 6.0, 112.0), use_masks);
                 let refl_balance = select(0.90, 0.55, use_reflect);
+                let mg_spec_factor = spec_intensity * refl_balance * mix(0.65, 1.20, fresnel) * ao_spec;
                 let sun_spec = select(
                     0.0,
-                    pow(rdotl, spec_pow) * sun_vis * spec_intensity * refl_balance * mix(0.65, 1.20, fresnel) * ao_spec,
+                    pow(rdotl, spec_pow) * sun_vis * mg_spec_factor,
                     rdotl > 0.0 && sun_vis > 0.0,
                 );
                 let sky_refl_up = smoothstep(-0.05, 0.85, r_world.z);
@@ -813,6 +837,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 spec_rgb = (sun_rgb * sun_spec + globals.sky_upper.rgb * sky_sheen_scale)
                     * globals.params.x
                     * spec_tint;
+                dyn_spec_pow = spec_pow;
+                dyn_spec_scale = mg_spec_factor;
+                dyn_spec_tint = spec_tint;
             } else if (material.flags.x > 0.5 || material.flags.y > 0.5) {
                 // Calibrated satin dielectric for Maya's arms/gloves & NPCs, or metallic steel for scopes/optics.
                 let metallic = clamp(material.mg_pattern_mask.w, 0.0, 1.0);
@@ -820,9 +847,10 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 let fresnel = f0 + (1.0 - f0) * pow(max(1.0 - ndotv_shaded, 0.0), 4.0);
                 let spec_pow = clamp(material.mg_flags2.w, 4.0, 96.0);
                 let spec_tint = mix(vec3<f32>(1.0), clamp(base_rgb * 1.15 + vec3<f32>(0.12), vec3<f32>(0.2), vec3<f32>(1.5)), metallic * 0.75);
+                let std_spec_factor = spec_intensity * mix(0.55, 1.25, fresnel);
                 let sun_spec = select(
                     0.0,
-                    pow(rdotl, spec_pow) * sun_vis * spec_intensity * mix(0.55, 1.25, fresnel),
+                    pow(rdotl, spec_pow) * sun_vis * std_spec_factor,
                     rdotl > 0.0 && sun_vis > 0.0,
                 );
                 let sky_refl_up = smoothstep(0.0, 0.90, r_world.z);
@@ -830,6 +858,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 spec_rgb = (sun_rgb * sun_spec + globals.sky_upper.rgb * sky_sheen)
                     * globals.params.x
                     * spec_tint;
+                dyn_spec_pow = spec_pow;
+                dyn_spec_scale = std_spec_factor;
+                dyn_spec_tint = spec_tint;
             }
 
             // No `RimShader_Color` Fresnel rim on normal skinned actors, story actors, or weapons (`RE-Shader-1`).
@@ -868,6 +899,106 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 is_story_actor,
             );
             ink_alpha = clamp(raw_ink * dist_fade, 0.0, 0.68);
+        }
+    }
+
+    // Dynamic point and spot lights (muzzle flashes, Phaselock orb, streetlamps, furnaces):
+    // exact compiled D3D9 quadratic radial falloff `pow(1 - clamp(d^2 / r^2, 0, 1), falloff)`,
+    // squared linear spot cone, diffuse NdotL, and Phong (`R.L`) specular matching `crate::render`
+    // (UNVERIFIED live skinned calibration).
+    var dyn_light_rgb = vec3<f32>(0.0, 0.0, 0.0);
+    var dyn_spec_rgb = vec3<f32>(0.0, 0.0, 0.0);
+    let light_count = min(dynamic_lights.count.x, 128u);
+    if (light_count > 0u && len > 1e-6) {
+        var dynamic_sum = vec3<f32>(0.0, 0.0, 0.0);
+        var dynamic_spec_sum = vec3<f32>(0.0, 0.0, 0.0);
+        var static_sum = vec3<f32>(0.0, 0.0, 0.0);
+        var static_spec_sum = vec3<f32>(0.0, 0.0, 0.0);
+        for (var i = 0u; i < light_count; i = i + 1u) {
+            let dl = dynamic_lights.lights[i];
+            let is_static_baked = dl.cone_params.z > 0.5;
+            let to_light = dl.pos_inv_radius.xyz - in.world_pos;
+            let dist_sq = dot(to_light, to_light);
+            let inv_r = dl.pos_inv_radius.w;
+            if (inv_r > 0.0 && dist_sq > 1e-8) {
+                let norm_d_sq = dist_sq * (inv_r * inv_r);
+                if (norm_d_sq < 1.0) {
+                    let n_dot_to_light = dot(shaded_n, to_light);
+                    if (n_dot_to_light > 0.0) {
+                        let dist = sqrt(dist_sq);
+                        let inv_dist = 1.0 / dist;
+                        let l_dir = to_light * inv_dist;
+                        let ndotl = n_dot_to_light * inv_dist;
+                        var spot_atten = 1.0;
+                        if (dl.color_kind.w > 0.5) {
+                            let spot_dir_len = length(dl.dir_cos_outer.xyz);
+                            if (spot_dir_len > 1e-6) {
+                                let spot_dir = dl.dir_cos_outer.xyz / spot_dir_len;
+                                let cos_theta = dot(l_dir, -spot_dir);
+                                let cos_outer = clamp(dl.dir_cos_outer.w, -1.0, 0.9999);
+                                if (cos_theta <= cos_outer) {
+                                    spot_atten = 0.0;
+                                } else {
+                                    let cos_inner = clamp(
+                                        max(dl.cone_params.x, cos_outer + 1e-4),
+                                        cos_outer + 1e-4,
+                                        1.0,
+                                    );
+                                    let s = clamp(
+                                        (cos_theta - cos_outer) / max(cos_inner - cos_outer, 1e-4),
+                                        0.0,
+                                        1.0,
+                                    );
+                                    spot_atten = s * s;
+                                }
+                            } else {
+                                spot_atten = 0.0;
+                            }
+                        }
+                        if (spot_atten > 0.0) {
+                            let base_atten = 1.0 - clamp(norm_d_sq, 0.0, 1.0);
+                            let falloff = clamp(dl.cone_params.y, 0.25, 16.0);
+                            var atten = 0.0;
+                            if (base_atten > 0.0) {
+                                atten = pow(base_atten, falloff) * spot_atten;
+                            }
+                            if (atten > 0.0) {
+                                let dl_rgb = max(dl.color_kind.rgb, vec3<f32>(0.0));
+                                let contrib = dl_rgb * (ndotl * atten);
+                                if (is_static_baked) {
+                                    static_sum = static_sum + contrib;
+                                } else {
+                                    dynamic_sum = dynamic_sum + contrib;
+                                }
+                                if (has_eye && dyn_spec_scale > 0.0 && atten > 0.02) {
+                                    let dl_vis = smoothstep(0.0, 0.12, ndotl);
+                                    let dl_rdotl = max(dot(r_world, l_dir), 0.0);
+                                    if (dl_rdotl > 0.0 && dl_vis > 0.0) {
+                                        let spec_contrib = dl_rgb * (pow(dl_rdotl, dyn_spec_pow) * dl_vis * atten);
+                                        if (is_static_baked) {
+                                            static_spec_sum = static_spec_sum + spec_contrib;
+                                        } else {
+                                            dynamic_spec_sum = dynamic_spec_sum + spec_contrib;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let exposure = max(globals.params.x, 0.0);
+        let dyn_exposed = dynamic_sum * exposure;
+        let dyn_soft = dyn_exposed / (vec3<f32>(1.0) + dyn_exposed * 0.35);
+        let static_exposed = static_sum * (exposure * 0.50);
+        let static_soft = static_exposed / (vec3<f32>(1.0) + static_exposed * 0.75);
+        dyn_light_rgb = dyn_soft + static_soft;
+        if (has_eye && dyn_spec_scale > 0.0) {
+            let raw_dyn_spec = (dynamic_spec_sum + static_spec_sum * 0.25)
+                * (exposure * dyn_spec_scale)
+                * dyn_spec_tint;
+            dyn_spec_rgb = raw_dyn_spec / (vec3<f32>(1.0) + raw_dyn_spec * 0.35);
         }
     }
 
@@ -941,6 +1072,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             adapted.g = adapted.g + b_excess * 0.34;
         }
         reflected = mix(reflected, adapted, twilight);
+    }
+    if (light_count > 0u) {
+        reflected = reflected + (base_rgb * dyn_light_rgb + dyn_spec_rgb) * ground_ao;
     }
     var out_rgb = reflected + emis_rgb;
     if (ink_alpha > 0.0) {
@@ -2057,11 +2191,100 @@ fn upload_texture_asset(
     Some(texture.create_view(&Default::default()))
 }
 
-/// Shared compiled GPU pipelines, bind group layouts, address samplers, and 1x1 canonical fallback textures reused
-/// across multiple [`SkinnedMesh`] instances targeting `target_format`.
+/// Packs up to `max_lights.min(MAX_DYNAMIC_LIGHTS)` valid finite point/spot lights in caller
+/// priority order into `out` (resized/zeroed to [`LIGHTS_BUFFER_BYTES`]), matching `crate::render`'s
+/// GPU `LightBuffer` layout byte-for-byte. Returns the active light count packed.
+///
+/// Invalid lights (non-finite position/direction/color/brightness/radius/falloff, non-positive
+/// brightness/radius, degenerate spot direction, or invalid spot cones) are skipped cleanly without
+/// panicking or uploading NaN/Inf to the GPU.
+///
+/// **Status: UNVERIFIED** clean-room host lighting layout.
+fn pack_dynamic_lights_into(
+    lights: &[DynamicLight],
+    max_lights: usize,
+    out: &mut Vec<u8>,
+) -> usize {
+    let cap = max_lights.min(MAX_DYNAMIC_LIGHTS);
+    let total_bytes = LIGHTS_BUFFER_BYTES as usize;
+    if out.len() != total_bytes {
+        out.resize(total_bytes, 0u8);
+    } else {
+        out.fill(0u8);
+    }
+    let mut active = 0usize;
+    let mut offset = 16usize;
+    for light in lights {
+        if active >= cap {
+            break;
+        }
+        if !light.is_valid() {
+            continue;
+        }
+        let inv_radius = 1.0 / light.radius;
+        let scaled_color = [
+            light.color[0] * light.brightness,
+            light.color[1] * light.brightness,
+            light.color[2] * light.brightness,
+        ];
+        if !inv_radius.is_finite() || !scaled_color.iter().all(|c| c.is_finite()) {
+            continue;
+        }
+        let (kind_f, dir, cos_outer, cos_inner) = if light.kind == DynamicLightKind::Spot {
+            let len_sq = f64::from(light.direction[0]) * f64::from(light.direction[0])
+                + f64::from(light.direction[1]) * f64::from(light.direction[1])
+                + f64::from(light.direction[2]) * f64::from(light.direction[2]);
+            if !len_sq.is_finite() || len_sq <= 1e-10 {
+                continue;
+            }
+            let inv_len = 1.0 / ow_core::num::sqrt_f64(len_sq);
+            let unit_dir = [
+                (f64::from(light.direction[0]) * inv_len) as f32,
+                (f64::from(light.direction[1]) * inv_len) as f32,
+                (f64::from(light.direction[2]) * inv_len) as f32,
+            ];
+            let outer_rad = f64::from(light.outer_cone_deg) * (std::f64::consts::PI / 180.0);
+            let inner_rad = f64::from(light.inner_cone_deg) * (std::f64::consts::PI / 180.0);
+            let c_outer = ow_core::num::cos_f64(outer_rad) as f32;
+            let c_inner = ow_core::num::cos_f64(inner_rad) as f32;
+            if !unit_dir.iter().all(|c| c.is_finite())
+                || !c_outer.is_finite()
+                || !c_inner.is_finite()
+            {
+                continue;
+            }
+            (1.0f32, unit_dir, c_outer, c_inner)
+        } else {
+            (0.0f32, [0.0, 0.0, -1.0], -1.0, 1.0)
+        };
+        let falloff = light.sanitized_falloff_exponent();
+        let static_baked_f = if light.is_static_baked { 1.0f32 } else { 0.0f32 };
+        let packed_floats: [f32; 16] = [
+            light.position[0], light.position[1], light.position[2], inv_radius,
+            scaled_color[0], scaled_color[1], scaled_color[2], kind_f,
+            dir[0], dir[1], dir[2], cos_outer,
+            cos_inner, falloff, static_baked_f, 0.0,
+        ];
+        debug_assert_eq!(packed_floats.len() * 4, GPU_LIGHT_BYTES);
+        for v in packed_floats {
+            out[offset..offset + 4].copy_from_slice(&v.to_le_bytes());
+            offset += 4;
+        }
+        active += 1;
+    }
+    let count_u32 = u32::try_from(active).unwrap_or(0);
+    out[0..4].copy_from_slice(&count_u32.to_le_bytes());
+    active
+}
+
+/// Shared compiled GPU pipelines, bind group layouts, address samplers, dynamic light uniform buffer,
+/// and 1x1 canonical fallback textures reused across multiple [`SkinnedMesh`] instances targeting
+/// `target_format`.
 ///
 /// Compiling the skinned compute + `Master_Gun` render pipelines once and sharing them via `Arc` eliminates
-/// redundant WGSL shader/PSO compilations when rendering weapon thumbnails and 3D Inspect meshes.
+/// redundant WGSL shader/PSO compilations when rendering weapon thumbnails and 3D Inspect meshes, and
+/// lets a single [`SkinnedSharedPipelines::set_dynamic_lights`] call update frame dynamic lights across
+/// all pooled story actors, loot containers, and world pickups.
 pub struct SkinnedSharedPipelines {
     target_format: wgpu::TextureFormat,
     _shader: wgpu::ShaderModule,
@@ -2082,6 +2305,9 @@ pub struct SkinnedSharedPipelines {
     dummy_transparent_decal_tex: wgpu::Texture,
     dummy_transparent_decal: wgpu::TextureView,
     default_material_group: wgpu::BindGroup,
+    dynamic_lights_buf: wgpu::Buffer,
+    dynamic_lights_scratch: Mutex<Vec<u8>>,
+    dynamic_light_count: AtomicUsize,
     dummies_initialized: Once,
 }
 
@@ -2138,16 +2364,28 @@ impl SkinnedSharedPipelines {
         });
         let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("skin globals"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                ty: wgpu::BindingType::Buffer {
-                    ty: wgpu::BufferBindingType::Uniform,
-                    has_dynamic_offset: false,
-                    min_binding_size: None,
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
                 },
-                count: None,
-            }],
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
         });
         let tex_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
             binding,
@@ -2284,6 +2522,13 @@ impl SkinnedSharedPipelines {
             cache: None,
         });
 
+        let zero_lights = vec![0u8; LIGHTS_BUFFER_BYTES as usize];
+        let dynamic_lights_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("skin dynamic lights"),
+            contents: &zero_lights,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
         Self {
             target_format: format,
             _shader: shader,
@@ -2304,6 +2549,9 @@ impl SkinnedSharedPipelines {
             dummy_transparent_decal_tex,
             dummy_transparent_decal,
             default_material_group,
+            dynamic_lights_buf,
+            dynamic_lights_scratch: Mutex::new(Vec::new()),
+            dynamic_light_count: AtomicUsize::new(0),
             dummies_initialized: Once::new(),
         }
     }
@@ -2311,6 +2559,51 @@ impl SkinnedSharedPipelines {
     /// Target colour attachment format this shared pipeline set was compiled for.
     pub fn target_format(&self) -> wgpu::TextureFormat {
         self.target_format
+    }
+
+    /// Packs up to `max_lights.min(MAX_DYNAMIC_LIGHTS)` valid finite point/spot lights in caller
+    /// priority order and writes them ONCE into this bundle's shared GPU `LightBuffer`, illuminating
+    /// every [`SkinnedMesh`] sharing this [`SkinnedSharedPipelines`] (story actors, loot containers,
+    /// world pickups, and multi-part characters). Returns the active light count packed.
+    ///
+    /// Invalid or non-finite lights are sanitized away cleanly with zero panic.
+    ///
+    /// **Status: UNVERIFIED** clean-room host dynamic lighting upload.
+    pub fn set_dynamic_lights(
+        &self,
+        queue: &wgpu::Queue,
+        lights: &[DynamicLight],
+        max_lights: usize,
+    ) -> usize {
+        let mut scratch = self
+            .dynamic_lights_scratch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let active = pack_dynamic_lights_into(lights, max_lights, &mut scratch);
+        queue.write_buffer(&self.dynamic_lights_buf, 0, &scratch);
+        self.dynamic_light_count.store(active, Ordering::Relaxed);
+        active
+    }
+
+    /// Writes an already-packed [`LIGHTS_BUFFER_BYTES`]-byte GPU `LightBuffer` directly into this
+    /// bundle's shared dynamic light buffer with zero re-packing. Ignores slices whose byte length
+    /// does not equal [`LIGHTS_BUFFER_BYTES`].
+    pub fn write_dynamic_lights_packed(
+        &self,
+        queue: &wgpu::Queue,
+        packed_bytes: &[u8],
+        active_count: usize,
+    ) {
+        if packed_bytes.len() == LIGHTS_BUFFER_BYTES as usize {
+            queue.write_buffer(&self.dynamic_lights_buf, 0, packed_bytes);
+            self.dynamic_light_count
+                .store(active_count.min(MAX_DYNAMIC_LIGHTS), Ordering::Relaxed);
+        }
+    }
+
+    /// Number of active dynamic point/spot lights currently uploaded to this shared pipeline bundle.
+    pub fn dynamic_light_count(&self) -> usize {
+        self.dynamic_light_count.load(Ordering::Relaxed)
     }
 
     /// Uploads the 5 canonical 1x1 fallback textures at most once per [`SkinnedSharedPipelines`] instance.
@@ -2560,10 +2853,16 @@ impl SkinnedMesh {
         let globals_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("skin globals"),
             layout: &shared.globals_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: globals.as_entire_binding(),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: globals.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: shared.dynamic_lights_buf.as_entire_binding(),
+                },
+            ],
         });
 
         Ok(SkinnedMesh {
@@ -3163,6 +3462,42 @@ impl SkinnedMesh {
     /// ground surface `ground_z` (`None` disables; **UNVERIFIED**).
     pub fn set_foot_grounding(&mut self, ground_z: Option<f32>) {
         self.foot_ground_z = ground_z.filter(|z| z.is_finite());
+    }
+
+    /// Packs up to `max_lights.min(MAX_DYNAMIC_LIGHTS)` valid finite point/spot lights in caller
+    /// priority order and uploads them into the GPU `LightBuffer` bound by this mesh's
+    /// [`SkinnedSharedPipelines`] (for standalone meshes like Maya's arms, held weapons, and
+    /// podium/Re-Rez Maya; for pooled meshes sharing a [`SkinnedSharedPipelines`], calling
+    /// [`SkinnedSharedPipelines::set_dynamic_lights`] once per frame updates all of them together).
+    /// Returns the active light count packed.
+    ///
+    /// Invalid or non-finite lights are sanitized away cleanly with zero panic.
+    ///
+    /// **Status: UNVERIFIED** clean-room host dynamic lighting upload.
+    pub fn set_dynamic_lights(
+        &self,
+        queue: &wgpu::Queue,
+        lights: &[DynamicLight],
+        max_lights: usize,
+    ) -> usize {
+        self.shared.set_dynamic_lights(queue, lights, max_lights)
+    }
+
+    /// Writes an already-packed [`LIGHTS_BUFFER_BYTES`]-byte GPU `LightBuffer` directly into this
+    /// mesh's bound [`SkinnedSharedPipelines`] dynamic light buffer.
+    pub fn write_dynamic_lights_packed(
+        &self,
+        queue: &wgpu::Queue,
+        packed_bytes: &[u8],
+        active_count: usize,
+    ) {
+        self.shared
+            .write_dynamic_lights_packed(queue, packed_bytes, active_count);
+    }
+
+    /// Number of active dynamic point/spot lights currently uploaded to this mesh's GPU light buffer.
+    pub fn dynamic_light_count(&self) -> usize {
+        self.shared.dynamic_light_count()
     }
 
     /// Writes the draw's view-projection, lighting, colour, recovered camera eye, height fog,
@@ -4995,5 +5330,470 @@ pub(crate) mod sky_balance_tests {
             "genuine emissive mask (~0.72) must stay bright red, got {true_emis:?}"
         );
         assert!(errors.lock().unwrap().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod dynamic_lights_tests {
+    use super::*;
+    use crate::frame::ToEngine;
+    use ow_assets::skeletal::{Bone, BoneTransform, Influence, SkeletalMesh, SkinSection, SkinVertex};
+    use ow_core::units::Rotator;
+
+    fn test_quad() -> SkeletalMesh {
+        // Synthetic quad in YZ plane at X = 0 facing -X toward camera at origin looking along +X.
+        let bones = vec![Bone::new(
+            "Root",
+            None,
+            BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0; 3]),
+        )];
+        let inf = vec![Influence::new(0, 1.0)];
+        let vertices = vec![
+            SkinVertex::new([0.0, -24.0, -24.0], [0.0, 1.0], 0, inf.clone()),
+            SkinVertex::new([0.0, 24.0, -24.0], [1.0, 1.0], 1, inf.clone()),
+            SkinVertex::new([0.0, 24.0, 24.0], [1.0, 0.0], 2, inf.clone()),
+            SkinVertex::new([0.0, -24.0, 24.0], [0.0, 0.0], 3, inf),
+        ];
+        SkeletalMesh::new(
+            bones,
+            vertices,
+            vec![0, 1, 2, 0, 2, 3],
+            vec![SkinSection::new(0, 0, 2)],
+            vec!["SynthDynLightMat".into()],
+        )
+    }
+
+    #[test]
+    fn dynamic_lights_uniform_layout_matches_render_and_wgsl_bindings() {
+        // 1. Exact GPU uniform layout parity with `crate::render::LIGHTS_BUFFER_BYTES` (16-byte aligned).
+        assert_eq!(GPU_LIGHT_BYTES, 64);
+        assert_eq!(
+            LIGHTS_BUFFER_BYTES,
+            (16 + MAX_DYNAMIC_LIGHTS * GPU_LIGHT_BYTES) as u64
+        );
+        assert_eq!(LIGHTS_BUFFER_BYTES % 16, 0);
+
+        // 2. WGSL declares the exact `LightBuffer` uniform binding and compiled D3D9 quadratic falloff + Phong loop.
+        assert!(SHADER.contains("struct GpuLight {"));
+        assert!(SHADER.contains("struct LightBuffer {"));
+        assert!(SHADER.contains("@group(0) @binding(1) var<uniform> dynamic_lights: LightBuffer;"));
+        assert!(SHADER.contains("let light_count = min(dynamic_lights.count.x, 128u);"));
+        assert!(SHADER.contains("let norm_d_sq = dist_sq * (inv_r * inv_r);"));
+        assert!(SHADER.contains("let base_atten = 1.0 - clamp(norm_d_sq, 0.0, 1.0);"));
+        assert!(SHADER.contains("spot_atten = s * s;"));
+        assert!(SHADER.contains("let dl_rdotl = max(dot(r_world, l_dir), 0.0);"));
+
+        // 3. Byte-for-byte packing parity with `crate::render::pack_dynamic_lights` for point & spot lights.
+        let point = DynamicLight::point(
+            "Synth.Point",
+            [120.0, -45.0, 80.0],
+            [1.0, 0.55, 0.15],
+            3.5,
+            400.0,
+        )
+        .with_falloff_exponent(1.8)
+        .with_static_baked(true);
+        let spot = DynamicLight::spot(
+            "Synth.Spot",
+            [10.0, 20.0, 30.0],
+            [0.0, 3.0, -4.0],
+            [0.4, 0.8, 1.0],
+            2.25,
+            600.0,
+            15.0,
+            38.0,
+        )
+        .with_falloff_exponent(2.4);
+
+        for single in [point, spot] {
+            let (render_bytes, render_active) =
+                crate::render::pack_dynamic_lights(std::slice::from_ref(&single));
+            let mut skinned_bytes = Vec::new();
+            let skinned_active = pack_dynamic_lights_into(
+                std::slice::from_ref(&single),
+                MAX_DYNAMIC_LIGHTS,
+                &mut skinned_bytes,
+            );
+            assert_eq!(skinned_active, render_active);
+            assert_eq!(skinned_bytes.len(), LIGHTS_BUFFER_BYTES as usize);
+            assert_eq!(skinned_bytes, render_bytes);
+        }
+    }
+
+    #[test]
+    fn pack_dynamic_lights_sanitizes_empty_nan_inf_and_exceeding_max_lights() {
+        let mut buf = Vec::new();
+
+        // Empty slice -> 0 active lights, zeroed `LIGHTS_BUFFER_BYTES` buffer.
+        assert_eq!(pack_dynamic_lights_into(&[], 32, &mut buf), 0);
+        assert_eq!(buf.len(), LIGHTS_BUFFER_BYTES as usize);
+        assert!(buf.iter().all(|&b| b == 0));
+
+        // Zero cap -> 0 active lights even when valid lights are supplied.
+        let valid_orange = DynamicLight::point(
+            "Transient.MuzzleFlash",
+            [20.0, 0.0, 0.0],
+            [1.0, 0.5, 0.1],
+            4.0,
+            250.0,
+        );
+        assert_eq!(
+            pack_dynamic_lights_into(std::slice::from_ref(&valid_orange), 0, &mut buf),
+            0
+        );
+        assert!(buf.iter().all(|&b| b == 0));
+
+        // Invalid lights (NaN/Inf/non-positive/overflowing/degenerate spot) are skipped cleanly without panic.
+        let bad_nan_pos = DynamicLight::point("Bad.NanPos", [f32::NAN, 0.0, 0.0], [1.0; 3], 2.0, 300.0);
+        let bad_inf_color = DynamicLight::point("Bad.InfCol", [0.0; 3], [f32::INFINITY, 1.0, 1.0], 2.0, 300.0);
+        let bad_neg_radius = DynamicLight::point("Bad.NegRad", [0.0; 3], [1.0; 3], 2.0, -50.0);
+        let bad_zero_bright = DynamicLight::point("Bad.ZeroB", [0.0; 3], [1.0; 3], 0.0, 300.0);
+        let bad_nan_falloff = DynamicLight::point("Bad.NanFall", [0.0; 3], [1.0; 3], 2.0, 300.0)
+            .with_falloff_exponent(f32::NAN);
+        let bad_overflow = DynamicLight::point("Bad.Overflow", [0.0; 3], [f32::MAX, 1.0, 1.0], f32::MAX, 300.0);
+        let bad_spot_dir = DynamicLight::spot("Bad.SpotDir", [0.0; 3], [0.0, 0.0, 0.0], [1.0; 3], 2.0, 300.0, 10.0, 30.0);
+        let bad_spot_cone = DynamicLight::spot("Bad.SpotCone", [0.0; 3], [1.0, 0.0, 0.0], [1.0; 3], 2.0, 300.0, 10.0, 95.0);
+        let valid_spot = DynamicLight::spot(
+            "Good.Spot",
+            [40.0, 5.0, 10.0],
+            [1.0, 0.0, 0.0],
+            [0.3, 0.7, 1.0],
+            2.5,
+            500.0,
+            12.0,
+            36.0,
+        );
+
+        let mixed = [
+            bad_nan_pos,
+            valid_orange.clone(),
+            bad_inf_color,
+            bad_neg_radius,
+            bad_zero_bright,
+            bad_nan_falloff,
+            bad_overflow,
+            bad_spot_dir,
+            bad_spot_cone,
+            valid_spot,
+        ];
+        let active = pack_dynamic_lights_into(&mixed, 8, &mut buf);
+        assert_eq!(active, 2);
+        assert_eq!(u32::from_le_bytes(buf[0..4].try_into().unwrap()), 2);
+        // Every packed float across the entire light array is finite.
+        for chunk in buf[16..].chunks_exact(4) {
+            let v = f32::from_le_bytes(chunk.try_into().unwrap());
+            assert!(v.is_finite(), "non-finite float packed into LightBuffer: {v}");
+        }
+        // Caller priority order preserved: valid_orange at slot 0 (x = 20.0), valid_spot at slot 1 (x = 40.0).
+        let slot0_x = f32::from_le_bytes(buf[16..20].try_into().unwrap());
+        let slot1_x = f32::from_le_bytes(buf[16 + GPU_LIGHT_BYTES..20 + GPU_LIGHT_BYTES].try_into().unwrap());
+        assert!((slot0_x - 20.0).abs() < 1e-6);
+        assert!((slot1_x - 40.0).abs() < 1e-6);
+
+        // Exceeding both caller `max_lights` and `MAX_DYNAMIC_LIGHTS` clamps cleanly with zero panic.
+        let many: Vec<DynamicLight> = (0..(MAX_DYNAMIC_LIGHTS + 32))
+            .map(|i| {
+                DynamicLight::point(
+                    format!("Synth.Many_{i}"),
+                    [i as f32 * 10.0, 0.0, 0.0],
+                    [1.0, 0.8, 0.5],
+                    2.0,
+                    300.0,
+                )
+            })
+            .collect();
+        assert_eq!(pack_dynamic_lights_into(&many, 5, &mut buf), 5);
+        assert_eq!(u32::from_le_bytes(buf[0..4].try_into().unwrap()), 5);
+        assert_eq!(
+            pack_dynamic_lights_into(&many, MAX_DYNAMIC_LIGHTS + 64, &mut buf),
+            MAX_DYNAMIC_LIGHTS
+        );
+        assert_eq!(
+            u32::from_le_bytes(buf[0..4].try_into().unwrap()) as usize,
+            MAX_DYNAMIC_LIGHTS
+        );
+        assert_eq!(
+            pack_dynamic_lights_into(&many, usize::MAX, &mut buf),
+            MAX_DYNAMIC_LIGHTS
+        );
+    }
+
+    #[test]
+    fn skinned_dynamic_lights_gpu_point_spot_shared_and_master_creature() {
+        use crate::story_actors::rgba_to_gpu_texture;
+
+        let Some((device, queue, errors)) = crate::anim::gpu::tests::headless() else {
+            return;
+        };
+
+        // 1. Validate WGSL pipeline compilation on both SCENE_HDR_FORMAT and Rgba8UnormSrgb.
+        let hdr_shared = SkinnedSharedPipelines::new(&device, crate::render::SCENE_HDR_FORMAT);
+        assert_eq!(hdr_shared.dynamic_light_count(), 0);
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let shared = Arc::new(SkinnedSharedPipelines::new(&device, format));
+        assert_eq!(shared.dynamic_light_count(), 0);
+
+        // 2. Exercise `set_dynamic_lights` sanitization (empty, finite, NaN/Inf, >max) on GPU buffers.
+        let nan_light = DynamicLight::point("Bad.Nan", [f32::NAN, 0.0, 0.0], [1.0; 3], 3.0, 200.0);
+        let inf_light = DynamicLight::point("Bad.Inf", [0.0; 3], [f32::INFINITY, 0.0, 0.0], 3.0, 200.0);
+        let valid_light = DynamicLight::point("Good.Orange", [20.0, 0.0, 0.0], [1.0, 0.42, 0.06], 4.0, 250.0);
+        assert_eq!(shared.set_dynamic_lights(&queue, &[], 32), 0);
+        assert_eq!(shared.dynamic_light_count(), 0);
+        assert_eq!(
+            shared.set_dynamic_lights(&queue, &[nan_light.clone(), valid_light.clone(), inf_light.clone()], 32),
+            1
+        );
+        assert_eq!(shared.dynamic_light_count(), 1);
+        let oversized: Vec<DynamicLight> = (0..(MAX_DYNAMIC_LIGHTS + 16))
+            .map(|i| DynamicLight::point(format!("Over.{i}"), [i as f32, 0.0, 0.0], [1.0; 3], 1.0, 200.0))
+            .collect();
+        assert_eq!(shared.set_dynamic_lights(&queue, &oversized, 12), 12);
+        assert_eq!(shared.dynamic_light_count(), 12);
+        assert_eq!(shared.set_dynamic_lights(&queue, &oversized, MAX_DYNAMIC_LIGHTS + 50), MAX_DYNAMIC_LIGHTS);
+        assert_eq!(shared.dynamic_light_count(), MAX_DYNAMIC_LIGHTS);
+        assert_eq!(shared.set_dynamic_lights(&queue, &[], 32), 0);
+
+        // 3. Build a standalone textured skinned mesh (Maya arms / NPC / loot crate) and two shared-pipeline
+        //    meshes (Master_Creature + standard textured) facing -X at X = 50 toward camera at origin.
+        let mesh = test_quad();
+        let make_solid = |label: &str, px: [u8; 4]| -> GpuTexture {
+            let rgba: Vec<u8> = std::iter::repeat_n(px, 4 * 4).flatten().collect();
+            rgba_to_gpu_texture(label, 4, 4, &rgba, 16).expect("solid GpuTexture")
+        };
+        let make_horiz_masks = |left_px: [u8; 4], right_px: [u8; 4]| -> GpuTexture {
+            let mut rgba = Vec::with_capacity(8 * 4 * 4);
+            for _y in 0..4 {
+                for x in 0..8 {
+                    rgba.extend_from_slice(if x < 4 { &left_px } else { &right_px });
+                }
+            }
+            rgba_to_gpu_texture("synth_dyn_creature_masks", 8, 4, &rgba, 16).expect("masks GpuTexture")
+        };
+
+        let diff_grey = make_solid("synth_dyn_grey", [128, 128, 128, 255]);
+        let std_spec = SkinnedMaterialSpec::default()
+            .with_gpu_diffuse(Some(diff_grey.clone()))
+            .with_ink_strength(0.0)
+            .with_rim_strength(0.0)
+            .with_specular_intensity(0.30)
+            .with_specular_power(20.0);
+
+        let creature_mg = MasterGunGpuParams {
+            enabled: true,
+            d_color: [0.10, 0.10, 0.10],
+            midtone_a: [0.55, 0.55, 0.58],
+            hilight_a: [0.75, 0.75, 0.80],
+            shadow_a: [0.15, 0.15, 0.18],
+            midtone_b: [0.65, 0.65, 0.65],
+            hilight_b: [0.85, 0.85, 0.85],
+            shadow_b: [0.18, 0.18, 0.18],
+            highlights_intensity: 1.0,
+            shadows_intensity: 1.0,
+            reflect_channel_scale: [0.0; 3],
+            reflect_color_scale: 0.0,
+            detail_channel: 3,
+            diffuse_scale: 1.0,
+            ..MasterGunGpuParams::default()
+        };
+        let creature_spec = SkinnedMaterialSpec::default()
+            .with_gpu_diffuse(Some(diff_grey))
+            .with_gpu_masks(Some(make_horiz_masks([0, 0, 0, 255], [0, 255, 0, 255])))
+            .with_master_gun(Some(creature_mg))
+            .with_masks_horizontal_split(true)
+            .with_masks_srgb(true)
+            .with_ink_strength(0.0)
+            .with_rim_strength(0.0)
+            .with_specular_intensity(0.25)
+            .with_specular_power(18.0);
+
+        let mut standalone = SkinnedMesh::new_with_specs(
+            &device,
+            &queue,
+            format,
+            &mesh,
+            None,
+            &[std_spec.clone()],
+        )
+        .expect("standalone SkinnedMesh");
+        let mut shared_creature = SkinnedMesh::new_with_shared_pipelines(
+            &device,
+            &queue,
+            Arc::clone(&shared),
+            &mesh,
+            None,
+            &[creature_spec],
+        )
+        .expect("shared Master_Creature SkinnedMesh");
+        let mut shared_standard = SkinnedMesh::new_with_shared_pipelines(
+            &device,
+            &queue,
+            Arc::clone(&shared),
+            &mesh,
+            None,
+            &[std_spec],
+        )
+        .expect("shared standard SkinnedMesh");
+
+        let place = Placement::new([50.0, 0.0, 0.0], Rotator::default(), 1.0, [1.0; 3])
+            .affine()
+            .unwrap()
+            .to_engine();
+        let vp = crate::camera::FlyCamera::at([0.0; 3], Rotator::default())
+            .view_projection(64, 64)
+            .unwrap();
+        let mut dim_ambient = Lighting::viewer();
+        dim_ambient.sun = [0.0, 0.0, 0.0];
+        dim_ambient.sky_upper = [0.08, 0.08, 0.08];
+        dim_ambient.sky_lower = [0.08, 0.08, 0.08];
+        dim_ambient.exposure = 1.0;
+
+        let render_center = |gpu: &mut SkinnedMesh| -> [u8; 3] {
+            let rgba = crate::anim::arms::capture_with(
+                &device,
+                &queue,
+                format,
+                (64, 64),
+                &mut |encoder, view| {
+                    {
+                        let _clear = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: Some("dyn_light clear"),
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view,
+                                depth_slice: None,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                            })],
+                            ..Default::default()
+                        });
+                    }
+                    gpu.skin(&queue, encoder, &[Mat4::IDENTITY], &place)?;
+                    gpu.draw(&device, &queue, encoder, view, (64, 64), &vp, &dim_ambient);
+                    Ok(())
+                },
+            )
+            .expect("headless capture succeeds");
+            let px = &rgba[(32 * 64 + 32) * 4..][..3];
+            [px[0], px[1], px[2]]
+        };
+
+        // 4. Standalone mesh: 0 lights vs nearby bright orange point light vs cleared back to 0.
+        let standalone_dark = render_center(&mut standalone);
+        assert_eq!(standalone.set_dynamic_lights(&queue, &[nan_light, valid_light.clone(), inf_light], 16), 1);
+        assert_eq!(standalone.dynamic_light_count(), 1);
+        let standalone_lit = render_center(&mut standalone);
+        assert_eq!(standalone.set_dynamic_lights(&queue, &[], 16), 0);
+        let standalone_cleared = render_center(&mut standalone);
+        assert_eq!(
+            standalone_cleared, standalone_dark,
+            "clearing dynamic lights must restore exact 0-light baseline"
+        );
+        assert!(
+            standalone_lit[0] > standalone_dark[0] + 60
+                && standalone_lit[1] > standalone_dark[1] + 35
+                && standalone_lit[0] > standalone_lit[1]
+                && standalone_lit[1] > standalone_lit[2],
+            "nearby bright orange point light must visibly brighten standalone skinned mesh with warm orange shift: dark={standalone_dark:?} lit={standalone_lit:?}"
+        );
+
+        // 5. Spot light cone check: aimed at surface brightens; aimed away leaves baseline unchanged.
+        let spot_at = DynamicLight::spot(
+            "Synth.SpotAt",
+            [20.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 0.45, 0.10],
+            4.0,
+            250.0,
+            20.0,
+            40.0,
+        );
+        let spot_away = DynamicLight::spot(
+            "Synth.SpotAway",
+            [20.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [1.0, 0.45, 0.10],
+            4.0,
+            250.0,
+            20.0,
+            40.0,
+        );
+        assert_eq!(standalone.set_dynamic_lights(&queue, &[spot_away], 16), 1);
+        let px_spot_away = render_center(&mut standalone);
+        assert_eq!(
+            px_spot_away, standalone_dark,
+            "spot light aimed away from skinned surface must contribute zero light: dark={standalone_dark:?} away={px_spot_away:?}"
+        );
+        assert_eq!(standalone.set_dynamic_lights(&queue, &[spot_at], 16), 1);
+        let px_spot_at = render_center(&mut standalone);
+        assert!(
+            px_spot_at[0] > standalone_dark[0] + 60 && px_spot_at[0] > px_spot_at[2] + 40,
+            "spot light aimed at skinned surface must visibly brighten it: dark={standalone_dark:?} at={px_spot_at:?}"
+        );
+
+        // 6. Static-baked streetlamp/furnace light (`is_static_baked = true`) also illuminates skinned meshes.
+        let baked_lamp = DynamicLight::point(
+            "Sanctuary.Streetlamp",
+            [20.0, 0.0, 0.0],
+            [1.0, 0.72, 0.35],
+            3.0,
+            400.0,
+        )
+        .with_static_baked(true);
+        assert_eq!(standalone.set_dynamic_lights(&queue, &[baked_lamp], 16), 1);
+        let px_baked = render_center(&mut standalone);
+        assert!(
+            px_baked[0] > standalone_dark[0] + 35 && px_baked[0] > px_baked[2],
+            "static-baked streetlamp/furnace light must illuminate skinned mesh: dark={standalone_dark:?} baked={px_baked:?}"
+        );
+
+        // 7. Shared `SkinnedSharedPipelines`: ONE `shared.set_dynamic_lights(...)` call updates BOTH
+        //    `Master_Creature` and standard skinned meshes automatically!
+        let creature_dark = render_center(&mut shared_creature);
+        let pooled_std_dark = render_center(&mut shared_standard);
+        assert_eq!(shared.set_dynamic_lights(&queue, &[valid_light.clone()], 32), 1);
+        let creature_lit = render_center(&mut shared_creature);
+        let pooled_std_lit = render_center(&mut shared_standard);
+        assert!(
+            creature_lit[0] > creature_dark[0] + 50
+                && creature_lit[0] > creature_lit[1]
+                && creature_lit[1] > creature_lit[2],
+            "shared pipeline dynamic light must illuminate Master_Creature mesh: dark={creature_dark:?} lit={creature_lit:?}"
+        );
+        assert!(
+            pooled_std_lit[0] > pooled_std_dark[0] + 60
+                && pooled_std_lit[0] > pooled_std_lit[1]
+                && pooled_std_lit[1] > pooled_std_lit[2],
+            "shared pipeline dynamic light must illuminate pooled standard skinned mesh: dark={pooled_std_dark:?} lit={pooled_std_lit:?}"
+        );
+
+        // 8. `write_dynamic_lights_packed` accepts `crate::render::pack_dynamic_lights` bytes directly
+        //    and safely ignores malformed lengths.
+        let (packed_render_bytes, packed_count) = crate::render::pack_dynamic_lights(&[valid_light]);
+        assert_eq!(packed_count, 1);
+        shared.write_dynamic_lights_packed(&queue, &[0u8; 16], 99);
+        assert_eq!(shared.dynamic_light_count(), 1);
+        shared.write_dynamic_lights_packed(&queue, &packed_render_bytes, packed_count);
+        assert_eq!(shared.dynamic_light_count(), 1);
+        let pooled_packed_lit = render_center(&mut shared_standard);
+        assert_eq!(
+            pooled_packed_lit, pooled_std_lit,
+            "write_dynamic_lights_packed with render.rs bytes must match set_dynamic_lights bit-for-bit"
+        );
+        standalone.write_dynamic_lights_packed(&queue, &vec![0u8; LIGHTS_BUFFER_BYTES as usize], 0);
+        assert_eq!(standalone.dynamic_light_count(), 0);
+        assert_eq!(render_center(&mut standalone), standalone_dark);
+
+        eprintln!(
+            "skinned dynamic lights GPU: dark={standalone_dark:?} orange_point={standalone_lit:?} spot_at={px_spot_at:?} spot_away={px_spot_away:?} baked_lamp={px_baked:?} creature_dark={creature_dark:?} creature_lit={creature_lit:?}"
+        );
+
+        // Ensure zero wgpu validation errors across all pipelines and draw calls.
+        let recorded = errors.lock().unwrap();
+        assert!(
+            recorded.is_empty(),
+            "unexpected wgpu validation errors during skinned dynamic lights GPU test: {recorded:?}"
+        );
     }
 }
