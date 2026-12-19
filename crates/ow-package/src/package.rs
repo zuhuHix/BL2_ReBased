@@ -10,9 +10,11 @@
 //!
 //! `Package` is `Send + Sync` and shared as `Arc<Package>` (decision D18).
 
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use ow_container::ContainerError;
 use ow_core::{IdentError, PackageName};
@@ -116,16 +118,32 @@ impl Package {
     /// Reads, decodes and parses the package file at `path` (C++ `Package::load`), recovering canonical mixed-case
     /// package names when a lowercase file stem (as on Linux Aspyr installs) matches a mixed-case NameTable entry or
     /// known UE3/BL2 core script package.
+    ///
+    /// Backed by a process-wide weak + bounded recent-pin cache with concurrent in-flight coalescing keyed on
+    /// `(normalized_path, file_len, modified_nanos)`: concurrent callers requesting the same unchanged file decode it
+    /// once, sequential callers within the bounded pin window (or while any caller still holds the `Arc<Package>`)
+    /// share the existing `Arc<Package>`, and any change to file length or modification time invalidates cleanly.
     pub fn load(path: &Path) -> Result<Arc<Package>, PackageError> {
-        let raw = std::fs::read(path).map_err(|_| PackageError::Open)?;
-        let source = lexically_normal(&std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()));
-        let name = path
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let mut pkg = Package::from_bytes(source, name, &raw)?;
-        pkg.name = canonicalize_package_name(&pkg.name, &pkg.names);
-        Ok(Arc::new(pkg))
+        global_load_cache().load(path)
+    }
+
+    /// Convenience alias for [`Package::load`] accepting any `AsRef<Path>`.
+    pub fn load_shared(path: impl AsRef<Path>) -> Result<Arc<Package>, PackageError> {
+        Self::load(path.as_ref())
+    }
+
+    /// Clears the process-wide `Package::load` cache (both the bounded recent-pin ring and the weak lookup table).
+    ///
+    /// Already-handed-out `Arc<Package>` handles stay valid; in-flight loads that began prior to this call finish
+    /// normally for their callers without repopulating the cleared cache.
+    pub fn clear_load_cache() {
+        global_load_cache().clear();
+    }
+
+    /// Shrinks the process-wide `Package::load` recent-pin ring to at most `max_entries` packages and `max_bytes`
+    /// estimated decoded bytes, and compacts dead entries from the weak table.
+    pub fn trim_load_cache(max_entries: usize, max_bytes: usize) {
+        global_load_cache().trim(max_entries, max_bytes);
     }
 
     /// Decodes `raw` (a package file's bytes) with `ow_container::decode_package` and parses the result.
@@ -363,6 +381,509 @@ pub fn canonicalize_package_name(stem: &str, names: &[String]) -> String {
 fn starts_with_folded(text: &str, prefix: &str) -> bool {
     text.len() >= prefix.len()
         && text.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+/// Maximum number of recently loaded packages kept strongly pinned in the process-wide `Package::load` cache so
+/// sequential startup phases share a single decode after earlier callers drop their `Arc<Package>`.
+const DEFAULT_RECENT_MAX_ENTRIES: usize = 8;
+
+/// Maximum combined estimated decoded byte footprint of strongly pinned packages in the process-wide `Package::load`
+/// cache (256 MiB). Packages still held by external callers remain reusable via the weak table even after eviction.
+const DEFAULT_RECENT_MAX_BYTES: usize = 256 * 1024 * 1024;
+
+/// Dead weak-entry slack above `recent.len()` before an opportunistic compaction sweeps dead `Weak<Package>` entries.
+const WEAK_PRUNE_SLACK: usize = 16;
+
+/// Upper bound on in-flight retries (after a leader panic or mid-read size mismatch) before decoding directly.
+const MAX_IN_FLIGHT_RETRIES: usize = 2;
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct PackageCacheKey {
+    path: PathBuf,
+    file_len: u64,
+    modified_nanos: i128,
+}
+
+fn system_time_to_nanos(time: SystemTime) -> i128 {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(dur) => i128::try_from(dur.as_nanos()).unwrap_or(i128::MAX),
+        Err(err) => {
+            let neg = i128::try_from(err.duration().as_nanos()).unwrap_or(i128::MAX);
+            -neg
+        }
+    }
+}
+
+fn cache_key_for(path: &Path, source: &Path) -> Option<PackageCacheKey> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let modified = meta.modified().ok()?;
+    Some(PackageCacheKey {
+        path: source.to_path_buf(),
+        file_len: meta.len(),
+        modified_nanos: system_time_to_nanos(modified),
+    })
+}
+
+fn package_estimated_bytes(pkg: &Package) -> usize {
+    pkg.data
+        .len()
+        .saturating_add(
+            pkg.imports
+                .len()
+                .saturating_mul(std::mem::size_of::<ObjectEntry>()),
+        )
+        .saturating_add(
+            pkg.exports
+                .len()
+                .saturating_mul(std::mem::size_of::<ObjectEntry>()),
+        )
+        .saturating_add(
+            pkg.names
+                .len()
+                .saturating_mul(std::mem::size_of::<String>()),
+        )
+}
+
+fn load_uncached(path: &Path, source: PathBuf) -> Result<(Package, u64), PackageError> {
+    let raw = std::fs::read(path).map_err(|_| PackageError::Open)?;
+    let raw_len = raw.len() as u64;
+    let name = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let mut pkg = Package::from_bytes(source, name, &raw)?;
+    pkg.name = canonicalize_package_name(&pkg.name, &pkg.names);
+    Ok((pkg, raw_len))
+}
+
+enum InFlightOutcome {
+    Pending,
+    Ready(Arc<Package>),
+    Failed(PackageError),
+    Retry,
+}
+
+struct InFlightSlot {
+    state: Mutex<InFlightOutcome>,
+    ready: Condvar,
+}
+
+impl InFlightSlot {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(InFlightOutcome::Pending),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn finish(&self, outcome: InFlightOutcome) {
+        {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = outcome;
+        }
+        self.ready.notify_all();
+    }
+
+    fn wait(&self, #[cfg(test)] waiters_parked: &std::sync::atomic::AtomicUsize) -> InFlightOutcome {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(test)]
+        let mut parked = false;
+        while matches!(*guard, InFlightOutcome::Pending) {
+            #[cfg(test)]
+            if !parked {
+                parked = true;
+                waiters_parked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            guard = self.ready.wait(guard).unwrap_or_else(|e| e.into_inner());
+        }
+        match &*guard {
+            InFlightOutcome::Pending => unreachable!(),
+            InFlightOutcome::Ready(pkg) => InFlightOutcome::Ready(Arc::clone(pkg)),
+            InFlightOutcome::Failed(err) => InFlightOutcome::Failed(err.clone()),
+            InFlightOutcome::Retry => InFlightOutcome::Retry,
+        }
+    }
+}
+
+struct RecentEntry {
+    key: PackageCacheKey,
+    package: Arc<Package>,
+    bytes: usize,
+}
+
+struct CacheState {
+    weak: BTreeMap<PackageCacheKey, Weak<Package>>,
+    recent: VecDeque<RecentEntry>,
+    recent_bytes: usize,
+    in_flight: BTreeMap<PackageCacheKey, Arc<InFlightSlot>>,
+    generation: u64,
+    #[cfg(test)]
+    decode_counts: BTreeMap<PathBuf, usize>,
+}
+
+impl CacheState {
+    fn new() -> Self {
+        Self {
+            weak: BTreeMap::new(),
+            recent: VecDeque::new(),
+            recent_bytes: 0,
+            in_flight: BTreeMap::new(),
+            generation: 0,
+            #[cfg(test)]
+            decode_counts: BTreeMap::new(),
+        }
+    }
+
+    fn touch_recent(
+        &mut self,
+        key: &PackageCacheKey,
+        pkg: &Arc<Package>,
+        max_entries: usize,
+        max_bytes: usize,
+        to_drop: &mut Vec<Arc<Package>>,
+    ) {
+        if let Some(pos) = self.recent.iter().position(|entry| &entry.key == key) {
+            if let Some(entry) = self.recent.remove(pos) {
+                self.recent.push_back(entry);
+            }
+            self.enforce_recent_budget(max_entries, max_bytes, to_drop);
+            return;
+        }
+
+        // Remove stale entries for the same normalized path (older size/mtime) from both structures.
+        let mut i = 0;
+        while i < self.recent.len() {
+            if self.recent[i].key.path == key.path {
+                if let Some(stale) = self.recent.remove(i) {
+                    self.recent_bytes = self.recent_bytes.saturating_sub(stale.bytes);
+                    self.weak.remove(&stale.key);
+                    to_drop.push(stale.package);
+                }
+            } else {
+                i += 1;
+            }
+        }
+        let stale_weak_keys: Vec<PackageCacheKey> = self
+            .weak
+            .range(
+                PackageCacheKey {
+                    path: key.path.clone(),
+                    file_len: 0,
+                    modified_nanos: i128::MIN,
+                }..=PackageCacheKey {
+                    path: key.path.clone(),
+                    file_len: u64::MAX,
+                    modified_nanos: i128::MAX,
+                },
+            )
+            .map(|(k, _)| k.clone())
+            .filter(|k| k != key)
+            .collect();
+        for stale_key in stale_weak_keys {
+            self.weak.remove(&stale_key);
+        }
+
+        let bytes = package_estimated_bytes(pkg);
+        if max_entries > 0 && bytes <= max_bytes {
+            self.recent.push_back(RecentEntry {
+                key: key.clone(),
+                package: Arc::clone(pkg),
+                bytes,
+            });
+            self.recent_bytes = self.recent_bytes.saturating_add(bytes);
+        }
+        self.enforce_recent_budget(max_entries, max_bytes, to_drop);
+    }
+
+    fn enforce_recent_budget(
+        &mut self,
+        max_entries: usize,
+        max_bytes: usize,
+        to_drop: &mut Vec<Arc<Package>>,
+    ) {
+        while self.recent.len() > max_entries || self.recent_bytes > max_bytes {
+            let Some(evicted) = self.recent.pop_front() else {
+                self.recent_bytes = 0;
+                break;
+            };
+            self.recent_bytes = self.recent_bytes.saturating_sub(evicted.bytes);
+            if Arc::strong_count(&evicted.package) == 1 {
+                self.weak.remove(&evicted.key);
+            }
+            to_drop.push(evicted.package);
+        }
+    }
+
+    fn prune_dead_weak(&mut self) {
+        if self.weak.len() > self.recent.len().saturating_add(WEAK_PRUNE_SLACK) {
+            self.weak.retain(|_, w| w.strong_count() > 0);
+        }
+    }
+}
+
+enum LookupAction {
+    Hit(Arc<Package>),
+    Wait(Arc<InFlightSlot>),
+    Lead {
+        slot: Arc<InFlightSlot>,
+        generation: u64,
+    },
+}
+
+struct PackageLoadCache {
+    state: Mutex<CacheState>,
+    max_entries: usize,
+    max_bytes: usize,
+    #[cfg(test)]
+    decode_count: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    waiters_parked: std::sync::atomic::AtomicUsize,
+}
+
+impl PackageLoadCache {
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            state: Mutex::new(CacheState::new()),
+            max_entries,
+            max_bytes,
+            #[cfg(test)]
+            decode_count: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            waiters_parked: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn load(&self, path: &Path) -> Result<Arc<Package>, PackageError> {
+        self.load_with(path, load_uncached)
+    }
+
+    fn load_with<F>(&self, path: &Path, mut loader: F) -> Result<Arc<Package>, PackageError>
+    where
+        F: FnMut(&Path, PathBuf) -> Result<(Package, u64), PackageError>,
+    {
+        let source = lexically_normal(&std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()));
+        let mut retries = 0usize;
+        loop {
+            let Some(key) = cache_key_for(path, &source) else {
+                self.record_decode(&source);
+                let (pkg, _) = loader(path, source)?;
+                return Ok(Arc::new(pkg));
+            };
+            match self.begin_lookup(&key) {
+                LookupAction::Hit(pkg) => return Ok(pkg),
+                LookupAction::Wait(slot) => {
+                    #[cfg(test)]
+                    let outcome = slot.wait(&self.waiters_parked);
+                    #[cfg(not(test))]
+                    let outcome = slot.wait();
+                    match outcome {
+                        InFlightOutcome::Pending => unreachable!(),
+                        InFlightOutcome::Ready(pkg) => return Ok(pkg),
+                        InFlightOutcome::Failed(err) => return Err(err),
+                        InFlightOutcome::Retry => {
+                            retries += 1;
+                            if retries > MAX_IN_FLIGHT_RETRIES {
+                                self.record_decode(&source);
+                                let (pkg, _) = loader(path, source)?;
+                                return Ok(Arc::new(pkg));
+                            }
+                        }
+                    }
+                }
+                LookupAction::Lead { slot, generation } => {
+                    let guard = InFlightGuard {
+                        cache: self,
+                        key: key.clone(),
+                        slot,
+                        finished: false,
+                    };
+                    self.record_decode(&source);
+                    match loader(path, source.clone()) {
+                        Ok((pkg, raw_len)) => {
+                            let pkg = Arc::new(pkg);
+                            if raw_len == key.file_len {
+                                return Ok(guard.finish_ok(pkg, generation));
+                            }
+                            guard.finish_retry();
+                            return Ok(pkg);
+                        }
+                        Err(err) => return Err(guard.finish_err(err)),
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn record_decode(&self, source: &Path) {
+        self.decode_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        *state.decode_counts.entry(source.to_path_buf()).or_insert(0) += 1;
+    }
+
+    #[cfg(not(test))]
+    fn record_decode(&self, _source: &Path) {}
+
+    fn begin_lookup(&self, key: &PackageCacheKey) -> LookupAction {
+        let mut to_drop = Vec::new();
+        let action = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(weak) = state.weak.get(key) {
+                if let Some(pkg) = weak.upgrade() {
+                    state.touch_recent(key, &pkg, self.max_entries, self.max_bytes, &mut to_drop);
+                    LookupAction::Hit(pkg)
+                } else {
+                    state.weak.remove(key);
+                    Self::join_or_lead(&mut state, key)
+                }
+            } else {
+                Self::join_or_lead(&mut state, key)
+            }
+        };
+        drop(to_drop);
+        action
+    }
+
+    fn join_or_lead(state: &mut CacheState, key: &PackageCacheKey) -> LookupAction {
+        if let Some(slot) = state.in_flight.get(key) {
+            return LookupAction::Wait(Arc::clone(slot));
+        }
+        let slot = Arc::new(InFlightSlot::new());
+        state.in_flight.insert(key.clone(), Arc::clone(&slot));
+        LookupAction::Lead {
+            slot,
+            generation: state.generation,
+        }
+    }
+
+    fn clear(&self) {
+        let dropped_recent = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.generation = state.generation.wrapping_add(1);
+            state.weak.clear();
+            state.recent_bytes = 0;
+            std::mem::take(&mut state.recent)
+        };
+        drop(dropped_recent);
+    }
+
+    fn trim(&self, max_entries: usize, max_bytes: usize) {
+        let mut to_drop = Vec::new();
+        {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.enforce_recent_budget(max_entries, max_bytes, &mut to_drop);
+            state.weak.retain(|_, w| w.strong_count() > 0);
+        }
+        drop(to_drop);
+    }
+
+    #[cfg(test)]
+    fn decode_count(&self) -> usize {
+        self.decode_count.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    fn decode_count_for(&self, path: &Path) -> usize {
+        let source = lexically_normal(&std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()));
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.decode_counts.get(&source).copied().unwrap_or(0)
+    }
+
+    #[cfg(test)]
+    fn waiters_parked(&self) -> usize {
+        self.waiters_parked.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    fn snapshot_counts(&self) -> (usize, usize, usize, usize) {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            state.weak.len(),
+            state.recent.len(),
+            state.recent_bytes,
+            state.in_flight.len(),
+        )
+    }
+}
+
+struct InFlightGuard<'a> {
+    cache: &'a PackageLoadCache,
+    key: PackageCacheKey,
+    slot: Arc<InFlightSlot>,
+    finished: bool,
+}
+
+impl InFlightGuard<'_> {
+    fn finish_ok(mut self, pkg: Arc<Package>, generation: u64) -> Arc<Package> {
+        let mut to_drop = Vec::new();
+        {
+            let mut state = self.cache.state.lock().unwrap_or_else(|e| e.into_inner());
+            Self::remove_slot_locked(&mut state, &self.key, &self.slot);
+            if state.generation == generation {
+                state.weak.insert(self.key.clone(), Arc::downgrade(&pkg));
+                state.touch_recent(
+                    &self.key,
+                    &pkg,
+                    self.cache.max_entries,
+                    self.cache.max_bytes,
+                    &mut to_drop,
+                );
+                state.prune_dead_weak();
+            }
+        }
+        self.slot.finish(InFlightOutcome::Ready(Arc::clone(&pkg)));
+        self.finished = true;
+        drop(to_drop);
+        pkg
+    }
+
+    fn finish_retry(mut self) {
+        {
+            let mut state = self.cache.state.lock().unwrap_or_else(|e| e.into_inner());
+            Self::remove_slot_locked(&mut state, &self.key, &self.slot);
+        }
+        self.slot.finish(InFlightOutcome::Retry);
+        self.finished = true;
+    }
+
+    fn finish_err(mut self, err: PackageError) -> PackageError {
+        {
+            let mut state = self.cache.state.lock().unwrap_or_else(|e| e.into_inner());
+            Self::remove_slot_locked(&mut state, &self.key, &self.slot);
+        }
+        self.slot.finish(InFlightOutcome::Failed(err.clone()));
+        self.finished = true;
+        err
+    }
+
+    fn remove_slot_locked(state: &mut CacheState, key: &PackageCacheKey, slot: &Arc<InFlightSlot>) {
+        if let Some(current) = state.in_flight.get(key)
+            && Arc::ptr_eq(current, slot)
+        {
+            state.in_flight.remove(key);
+        }
+    }
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if !self.finished {
+            {
+                let mut state = self.cache.state.lock().unwrap_or_else(|e| e.into_inner());
+                Self::remove_slot_locked(&mut state, &self.key, &self.slot);
+            }
+            self.slot.finish(InFlightOutcome::Retry);
+        }
+    }
+}
+
+fn global_load_cache() -> &'static PackageLoadCache {
+    static CACHE: OnceLock<PackageLoadCache> = OnceLock::new();
+    CACHE.get_or_init(|| PackageLoadCache::new(DEFAULT_RECENT_MAX_ENTRIES, DEFAULT_RECENT_MAX_BYTES))
 }
 
 #[cfg(test)]
@@ -767,5 +1288,479 @@ mod tests {
         fn check<T: Send + Sync>() {}
         check::<Package>();
         check::<Arc<Package>>();
+    }
+
+    /// Unique scratch folder removed automatically on drop so synthetic cache tests stay isolated.
+    struct CacheScratchDir(PathBuf);
+
+    impl CacheScratchDir {
+        fn new(label: &str) -> Self {
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "ow-package-cache-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn write_synthetic(&self, rel: &str, export_name: &str, payload: Vec<u8>) -> PathBuf {
+            let mut b = crate::testkit::PackageBuilder::new_empty();
+            b.add_export(0, export_name, payload);
+            let path = self.0.join(rel);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&path, b.build()).unwrap();
+            path
+        }
+    }
+
+    impl Drop for CacheScratchDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn wait_until_parked(cache: &PackageLoadCache, target: usize) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while cache.waiters_parked() < target {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {target} waiters to park (saw {})",
+                cache.waiters_parked()
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    /// Serializes tests that assert on or clear the process-wide `Package::load` cache so parallel tests in this
+    /// module do not clear each other's entries mid-assertion.
+    fn global_cache_test_guard() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn load_cache_sequential_hit_and_invalidation_on_size_and_mtime() {
+        let dir = CacheScratchDir::new("seq-inval");
+        std::fs::create_dir_all(dir.0.join("sub")).unwrap();
+        let file = dir.write_synthetic("Alpha.upk", "ExportA", vec![1, 2, 3, 4]);
+        let unnormalized = dir.0.join("sub").join("..").join("Alpha.upk");
+
+        let cache = PackageLoadCache::new(4, 1024 * 1024);
+
+        // 1. First load decodes once; dropping the handle keeps it pinned in the recent ring.
+        let first = cache.load(&file).unwrap();
+        let first_ptr = Arc::as_ptr(&first);
+        assert_eq!(cache.decode_count(), 1);
+        assert_eq!(first.find_export("ExportA").unwrap(), Some(1));
+        drop(first);
+
+        // 2. Sequential load after drop hits the recent pin ring with zero re-parse, even via unnormalized path.
+        let second = cache.load(&unnormalized).unwrap();
+        assert_eq!(Arc::as_ptr(&second), first_ptr);
+        assert_eq!(cache.decode_count(), 1);
+        drop(second);
+
+        // 3. Rewriting with a different file length invalidates cleanly and evicts the stale key.
+        dir.write_synthetic("Alpha.upk", "ExportB", vec![10, 20, 30, 40, 50, 60, 70, 80]);
+        let third = cache.load(&file).unwrap();
+        assert_eq!(cache.decode_count(), 2);
+        assert_eq!(third.find_export("ExportA").unwrap(), None);
+        assert_eq!(third.find_export("ExportB").unwrap(), Some(1));
+        let (weak_len, recent_len, _, _) = cache.snapshot_counts();
+        assert_eq!((weak_len, recent_len), (1, 1), "stale entry for same path must be evicted");
+        drop(third);
+
+        // 4. Rewriting with the EXACT SAME byte length but a newer mtime invalidates cleanly too.
+        let mut b_same_len = crate::testkit::PackageBuilder::new_empty();
+        b_same_len.add_export(0, "ExportC", vec![99, 98, 97, 96, 95, 94, 93, 92]);
+        let bytes_c = b_same_len.build();
+        let prev_len = std::fs::metadata(&file).unwrap().len();
+        assert_eq!(bytes_c.len() as u64, prev_len, "fixture must preserve exact byte length");
+        let prev_mtime = std::fs::metadata(&file).unwrap().modified().unwrap();
+        std::fs::write(&file, &bytes_c).unwrap();
+        let bumped_mtime = prev_mtime + std::time::Duration::from_secs(10);
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(bumped_mtime)
+            .unwrap();
+
+        let fourth = cache.load(&file).unwrap();
+        assert_eq!(cache.decode_count(), 3);
+        assert_eq!(fourth.find_export("ExportB").unwrap(), None);
+        assert_eq!(fourth.find_export("ExportC").unwrap(), Some(1));
+    }
+
+    #[test]
+    fn load_cache_coalesces_concurrent_in_flight_loads() {
+        let dir = CacheScratchDir::new("coalesce");
+        let file = dir.write_synthetic("Coalesce.upk", "SharedObj", vec![42; 512]);
+        let cache = Arc::new(PackageLoadCache::new(4, 1024 * 1024));
+
+        // 1. Deterministic Condvar proof: leader pauses inside loader until all 3 waiters are parked on the slot.
+        let leader_entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let mut handles = Vec::with_capacity(4);
+
+        {
+            let cache = Arc::clone(&cache);
+            let file = file.clone();
+            let leader_entered = Arc::clone(&leader_entered);
+            handles.push(std::thread::spawn(move || {
+                cache.load_with(&file, |p, src| {
+                    {
+                        let mut entered = leader_entered.0.lock().unwrap();
+                        *entered = true;
+                    }
+                    leader_entered.1.notify_all();
+                    wait_until_parked(&cache, 3);
+                    load_uncached(p, src)
+                })
+            }));
+        }
+
+        // Wait until the leader owns the in-flight slot before launching the 3 coalesced waiters.
+        {
+            let mut entered = leader_entered.0.lock().unwrap();
+            while !*entered {
+                entered = leader_entered.1.wait(entered).unwrap();
+            }
+        }
+        for _ in 0..3 {
+            let cache = Arc::clone(&cache);
+            let file = file.clone();
+            handles.push(std::thread::spawn(move || cache.load(&file)));
+        }
+
+        let results: Vec<Arc<Package>> = handles
+            .into_iter()
+            .map(|h| h.join().expect("worker must not panic").unwrap())
+            .collect();
+        assert_eq!(results.len(), 4);
+        for pkg in &results[1..] {
+            assert!(Arc::ptr_eq(&results[0], pkg), "all 4 callers must share one Arc<Package>");
+            assert_eq!(pkg.find_export("SharedObj").unwrap(), Some(1));
+        }
+        assert_eq!(cache.decode_count(), 1, "4 concurrent callers must decode once");
+        assert_eq!(cache.waiters_parked(), 3, "all 3 waiters must have parked on the in-flight Condvar");
+        assert_eq!(cache.snapshot_counts().3, 0, "in-flight table must drain cleanly");
+
+        // 2. End-to-end check through the real global `Package::load` with a compressed LZO synthetic container.
+        let _global_guard = global_cache_test_guard();
+        let mut b = crate::testkit::PackageBuilder::new_empty();
+        b.add_export(0, "CompressedObj", vec![7; 4096]);
+        let lzo_path = dir.0.join("GlobalCoalesce.upk");
+        std::fs::write(&lzo_path, crate::testkit::container(&b.build(), 4096)).unwrap();
+
+        let start = Arc::new(std::sync::Barrier::new(4));
+        let global_handles: Vec<_> = (0..4)
+            .map(|_| {
+                let p = lzo_path.clone();
+                let start = Arc::clone(&start);
+                std::thread::spawn(move || {
+                    start.wait();
+                    Package::load(&p).unwrap()
+                })
+            })
+            .collect();
+        let global_results: Vec<Arc<Package>> = global_handles
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .collect();
+        for pkg in &global_results[1..] {
+            assert!(Arc::ptr_eq(&global_results[0], pkg));
+            assert_eq!(pkg.find_export("CompressedObj").unwrap(), Some(1));
+        }
+        assert_eq!(
+            global_load_cache().decode_count_for(&lzo_path),
+            1,
+            "real global Package::load must decode once across 4 concurrent callers"
+        );
+    }
+
+    #[test]
+    fn load_cache_error_wakes_waiters_and_does_not_poison() {
+        let dir = CacheScratchDir::new("error-wake");
+        let file = dir.0.join("Corrupt.upk");
+        std::fs::write(&file, [0u8, 0, 0, 0, 1, 2, 3, 4]).unwrap();
+
+        let cache = Arc::new(PackageLoadCache::new(4, 1024 * 1024));
+        let leader_entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let mut handles = Vec::with_capacity(3);
+
+        {
+            let cache = Arc::clone(&cache);
+            let file = file.clone();
+            let leader_entered = Arc::clone(&leader_entered);
+            handles.push(std::thread::spawn(move || {
+                cache.load_with(&file, |p, src| {
+                    {
+                        let mut entered = leader_entered.0.lock().unwrap();
+                        *entered = true;
+                    }
+                    leader_entered.1.notify_all();
+                    wait_until_parked(&cache, 2);
+                    load_uncached(p, src)
+                })
+            }));
+        }
+
+        {
+            let mut entered = leader_entered.0.lock().unwrap();
+            while !*entered {
+                entered = leader_entered.1.wait(entered).unwrap();
+            }
+        }
+        for _ in 0..2 {
+            let cache = Arc::clone(&cache);
+            let file = file.clone();
+            handles.push(std::thread::spawn(move || cache.load(&file)));
+        }
+
+        for handle in handles {
+            let err = handle.join().unwrap().unwrap_err();
+            assert_eq!(err, PackageError::Container(ContainerError::BadMagic));
+        }
+        assert_eq!(cache.decode_count(), 1);
+        assert_eq!(cache.snapshot_counts(), (0, 0, 0, 0), "errors must not poison cache or leak slots");
+
+        // Replacing the corrupt file with a valid synthetic package succeeds cleanly.
+        dir.write_synthetic("Corrupt.upk", "HealedObj", vec![1, 2, 3]);
+        let healed = cache.load(&file).unwrap();
+        assert_eq!(healed.find_export("HealedObj").unwrap(), Some(1));
+        assert_eq!(cache.decode_count(), 2);
+    }
+
+    #[test]
+    fn load_cache_panic_in_leader_wakes_waiters_without_deadlock() {
+        let dir = CacheScratchDir::new("panic-guard");
+        let file = dir.write_synthetic("PanicRecovery.upk", "Survivor", vec![5, 6, 7]);
+        let cache = Arc::new(PackageLoadCache::new(4, 1024 * 1024));
+        let leader_entered = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let leader = {
+            let cache = Arc::clone(&cache);
+            let file = file.clone();
+            let leader_entered = Arc::clone(&leader_entered);
+            std::thread::spawn(move || {
+                let _ = cache.load_with(&file, |_p, _src| -> Result<(Package, u64), PackageError> {
+                    {
+                        let mut entered = leader_entered.0.lock().unwrap();
+                        *entered = true;
+                    }
+                    leader_entered.1.notify_all();
+                    wait_until_parked(&cache, 2);
+                    panic!("simulated decode panic");
+                });
+            })
+        };
+
+        {
+            let mut entered = leader_entered.0.lock().unwrap();
+            while !*entered {
+                entered = leader_entered.1.wait(entered).unwrap();
+            }
+        }
+        let waiters: Vec<_> = (0..2)
+            .map(|_| {
+                let cache = Arc::clone(&cache);
+                let file = file.clone();
+                std::thread::spawn(move || cache.load(&file).unwrap())
+            })
+            .collect();
+
+        assert!(leader.join().is_err(), "leader thread must have panicked");
+        let recovered: Vec<Arc<Package>> = waiters.into_iter().map(|h| h.join().unwrap()).collect();
+        assert!(Arc::ptr_eq(&recovered[0], &recovered[1]));
+        assert_eq!(recovered[0].find_export("Survivor").unwrap(), Some(1));
+        assert_eq!(cache.snapshot_counts().3, 0, "RAII guard must remove in-flight slot on panic");
+        assert_eq!(
+            cache.decode_count(),
+            2,
+            "1 panicked attempt + 1 coalesced retry decode"
+        );
+    }
+
+    #[test]
+    fn load_cache_evicts_by_count_and_byte_budget_and_clears() {
+        let dir = CacheScratchDir::new("evict-budget");
+        let p_a = dir.write_synthetic("A.upk", "ObjA", vec![1; 1024]);
+        let p_b = dir.write_synthetic("B.upk", "ObjB", vec![2; 1024]);
+        let p_c = dir.write_synthetic("C.upk", "ObjC", vec![3; 1024]);
+        let p_d = dir.write_synthetic("D.upk", "ObjD", vec![4; 1024]);
+        let p_big = dir.write_synthetic("Big.upk", "ObjBig", vec![5; 8192]);
+
+        // Part 1: Entry-count LRU eviction + weak preservation for externally held packages.
+        let count_cache = PackageLoadCache::new(2, 1024 * 1024);
+        let held_a = count_cache.load(&p_a).unwrap();
+        let b1 = count_cache.load(&p_b).unwrap();
+        let b1_ptr = Arc::as_ptr(&b1);
+        drop(b1);
+        // Loading C evicts A from the 2-entry recent ring, but A remains in `weak` because `held_a` is alive.
+        let c1 = count_cache.load(&p_c).unwrap();
+        drop(c1);
+        let (weak_len, recent_len, _, _) = count_cache.snapshot_counts();
+        assert_eq!(recent_len, 2);
+        assert_eq!(weak_len, 3, "held A stays discoverable via weak table after eviction from recent");
+        assert_eq!(count_cache.decode_count(), 3);
+
+        // Touch B so B becomes MRU (recent order becomes [C, B]), then load D -> C is evicted and pruned.
+        let b2 = count_cache.load(&p_b).unwrap();
+        assert_eq!(Arc::as_ptr(&b2), b1_ptr);
+        drop(b2);
+        let d1 = count_cache.load(&p_d).unwrap();
+        drop(d1);
+        assert_eq!(count_cache.decode_count(), 4);
+
+        // A is still externally held -> loading A hits `weak` without re-decoding and returns the same Arc.
+        let a2 = count_cache.load(&p_a).unwrap();
+        assert!(Arc::ptr_eq(&held_a, &a2));
+        assert_eq!(count_cache.decode_count(), 4);
+        drop(a2);
+        drop(held_a);
+
+        // Part 2: Byte-budget eviction.
+        let sample_bytes = package_estimated_bytes(&count_cache.load(&p_a).unwrap());
+        let two_pkg_budget = sample_bytes.saturating_mul(2).saturating_add(64);
+        let byte_cache = PackageLoadCache::new(8, two_pkg_budget);
+        let _ = byte_cache.load(&p_a).unwrap();
+        let _ = byte_cache.load(&p_b).unwrap();
+        assert_eq!(byte_cache.snapshot_counts().1, 2);
+        assert!(byte_cache.snapshot_counts().2 <= two_pkg_budget);
+
+        // Third package exceeds the 2-package byte budget -> oldest is evicted to stay <= budget.
+        let _ = byte_cache.load(&p_c).unwrap();
+        assert_eq!(byte_cache.snapshot_counts().1, 2);
+        assert!(byte_cache.snapshot_counts().2 <= two_pkg_budget);
+
+        // A single package larger than `max_bytes` is never pinned in `recent` (budget stays strict),
+        // yet stays shareable via `weak` while a caller holds it.
+        let held_big = byte_cache.load(&p_big).unwrap();
+        assert!(package_estimated_bytes(&held_big) > two_pkg_budget);
+        assert_eq!(byte_cache.snapshot_counts().1, 2, "oversized package must not evict pinned entries");
+        assert!(byte_cache.snapshot_counts().2 <= two_pkg_budget);
+        let held_big_2 = byte_cache.load(&p_big).unwrap();
+        assert!(Arc::ptr_eq(&held_big, &held_big_2));
+        drop(held_big_2);
+        drop(held_big);
+
+        // Trim unpins to requested limits and prunes dead weak entries.
+        byte_cache.trim(1, two_pkg_budget);
+        let (weak_len, recent_len, recent_bytes, _) = byte_cache.snapshot_counts();
+        assert_eq!((weak_len, recent_len), (1, 1));
+        assert!(recent_bytes <= two_pkg_budget);
+
+        // Clear drops all cached entries.
+        byte_cache.clear();
+        assert_eq!(byte_cache.snapshot_counts(), (0, 0, 0, 0));
+
+        // Part 3: Global `Package::load_shared` / `Package::trim_load_cache` / `Package::clear_load_cache`.
+        let _global_guard = global_cache_test_guard();
+        let g1 = Package::load_shared(&p_a).unwrap();
+        let g2 = Package::load(&p_a).unwrap();
+        assert!(Arc::ptr_eq(&g1, &g2));
+        Package::trim_load_cache(0, 0);
+        // `g1` is still held, so weak lookup still returns the exact same Arc after trim(0, 0).
+        let g3 = Package::load(&p_a).unwrap();
+        assert!(Arc::ptr_eq(&g1, &g3));
+        drop(g2);
+        drop(g3);
+        Package::clear_load_cache();
+        // After `clear_load_cache()`, even with `g1` still held, a fresh load re-decodes a new Arc with equal data.
+        let g4 = Package::load(&p_a).unwrap();
+        assert!(!Arc::ptr_eq(&g1, &g4));
+        assert_eq!(*g1, *g4);
+    }
+
+    #[test]
+    fn load_cache_clear_during_in_flight_does_not_repopulate_and_distinct_files_run_in_parallel() {
+        let dir = CacheScratchDir::new("clear-and-parallel");
+        let p_a = dir.write_synthetic("ParA.upk", "A", vec![1; 64]);
+        let p_b = dir.write_synthetic("ParB.upk", "B", vec![2; 64]);
+        let cache = Arc::new(PackageLoadCache::new(4, 1024 * 1024));
+
+        // 1. Two different files decode concurrently (a barrier inside `loader` would deadlock if cache mutex were held).
+        let both_decoding = Arc::new(std::sync::Barrier::new(2));
+        let t1 = {
+            let cache = Arc::clone(&cache);
+            let p_a = p_a.clone();
+            let barrier = Arc::clone(&both_decoding);
+            std::thread::spawn(move || {
+                cache
+                    .load_with(&p_a, |p, src| {
+                        barrier.wait();
+                        load_uncached(p, src)
+                    })
+                    .unwrap()
+            })
+        };
+        let t2 = {
+            let cache = Arc::clone(&cache);
+            let p_b = p_b.clone();
+            let barrier = Arc::clone(&both_decoding);
+            std::thread::spawn(move || {
+                cache
+                    .load_with(&p_b, |p, src| {
+                        barrier.wait();
+                        load_uncached(p, src)
+                    })
+                    .unwrap()
+            })
+        };
+        assert_eq!(t1.join().unwrap().find_export("A").unwrap(), Some(1));
+        assert_eq!(t2.join().unwrap().find_export("B").unwrap(), Some(1));
+
+        // 2. `clear()` while a load is in flight prevents that pre-clear load from repopulating the cache.
+        cache.clear();
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let cleared = Arc::new((Mutex::new(false), Condvar::new()));
+        let loader_thread = {
+            let cache = Arc::clone(&cache);
+            let p_a = p_a.clone();
+            let entered = Arc::clone(&entered);
+            let cleared = Arc::clone(&cleared);
+            std::thread::spawn(move || {
+                cache
+                    .load_with(&p_a, |p, src| {
+                        {
+                            let mut e = entered.0.lock().unwrap();
+                            *e = true;
+                        }
+                        entered.1.notify_all();
+                        let mut c = cleared.0.lock().unwrap();
+                        while !*c {
+                            c = cleared.1.wait(c).unwrap();
+                        }
+                        load_uncached(p, src)
+                    })
+                    .unwrap()
+            })
+        };
+        {
+            let mut e = entered.0.lock().unwrap();
+            while !*e {
+                e = entered.1.wait(e).unwrap();
+            }
+        }
+        cache.clear();
+        {
+            let mut c = cleared.0.lock().unwrap();
+            *c = true;
+        }
+        cleared.1.notify_all();
+        let loaded = loader_thread.join().unwrap();
+        assert_eq!(loaded.find_export("A").unwrap(), Some(1));
+        assert_eq!(
+            cache.snapshot_counts(),
+            (0, 0, 0, 0),
+            "in-flight load started before clear() must not repopulate the cleared cache"
+        );
     }
 }
