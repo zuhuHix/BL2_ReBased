@@ -52,8 +52,14 @@ pub const MISSIONS_PREWARM_FRAMES: u32 = 32;
 /// caching (`UNVERIFIED` host choice).
 pub const MISSIONS_SETTLE_FRAMES: u8 = 4;
 
-/// Default Y-axis 3D tilt in degrees when a synthetic mock omits `missions._yrotation` (`UNVERIFIED`).
-pub const DEFAULT_MISSIONS_Y_ROTATION_DEG: f64 = 7.24;
+/// Live Y-axis 3D tilt in degrees observed on `Borderlands2.exe` `StatusMenuExGFxMovie` Frame 4
+/// (`tabs_live.json` `"missions": { "yrot": 5.8237 }`, 2026-12-11).
+pub const DEFAULT_MISSIONS_Y_ROTATION_DEG: f64 = 5.8237;
+
+/// Live display label for undiscovered missions (`MissionStatus::NotStarted`) observed in
+/// `Borderlands2.exe` (`06_real_status_missions.png` & `tabs_live.json` `"sel2_text": "(undiscovered)"`,
+/// 2026-12-11 / 2026-12-12).
+pub const UNDISCOVERED_MISSION_LABEL: &str = "(undiscovered)";
 
 /// Default tooltip colour when `tooltips.tooltips.htmlText` has no readable `COLOR` attribute
 /// (confirmed `#A4E8F3` in live `Borderlands2.exe` `StatusMenuExGFxMovie` Frame 4, 2026-12-11).
@@ -1402,16 +1408,124 @@ impl MissionLogController {
     }
 }
 
-/// Formats `missions.selections.missionHeaderText` matching live `Borderlands2.exe`
+/// Mission Log list grouping/sort mode cycled by `[Q] Sort` (`06_real_status_missions.png`
+/// defaults to `Region` showing `MY MISSIONS (Region)`; `Difficulty` and `Status` ordering
+/// details remain `UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum MissionSortMode {
+    /// Group active/turn-in/undiscovered missions by map region (`Sanctuary`, `Southern Shelf`, ...),
+    /// followed by `Completed` and `Failed` (`06_real_status_missions.png`).
+    #[default]
+    Region,
+    /// Order active/turn-in/undiscovered missions by mission level descending, then `Completed`/`Failed`.
+    Difficulty,
+    /// Group missions by lifecycle status (`Ready to Turn In`, `In Progress`, `Available`, `Completed`, `Failed`).
+    Status,
+}
+
+impl MissionSortMode {
+    pub const ALL: [MissionSortMode; 3] = [
+        MissionSortMode::Region,
+        MissionSortMode::Difficulty,
+        MissionSortMode::Status,
+    ];
+
+    /// Display label rendered inside `MY MISSIONS (<Label>)`.
+    pub const fn label(self) -> &'static str {
+        match self {
+            MissionSortMode::Region => "Region",
+            MissionSortMode::Difficulty => "Difficulty",
+            MissionSortMode::Status => "Status",
+        }
+    }
+
+    /// Advances to the next sort mode (`[Q] Sort`).
+    pub const fn next(self) -> Self {
+        match self {
+            MissionSortMode::Region => MissionSortMode::Difficulty,
+            MissionSortMode::Difficulty => MissionSortMode::Status,
+            MissionSortMode::Status => MissionSortMode::Region,
+        }
+    }
+
+    /// Steps backward to the previous sort mode.
+    pub const fn prev(self) -> Self {
+        match self {
+            MissionSortMode::Region => MissionSortMode::Status,
+            MissionSortMode::Difficulty => MissionSortMode::Region,
+            MissionSortMode::Status => MissionSortMode::Difficulty,
+        }
+    }
+}
+
+/// Optional per-mission metadata attached to [`Bl2MissionsDriver`] (region divider name, story/plot
+/// flag, turn-in/undiscovered status override, turn-in NPC, undiscovered teaser, and reward item
+/// preview) without breaking existing [`MissionLogTabView`] callers (`UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct MissionExtraMeta {
+    pub region: Option<String>,
+    pub plot: Option<bool>,
+    pub status_override: Option<MissionStatus>,
+    pub turn_in: Option<String>,
+    pub teaser: Option<String>,
+    pub reward_item: Option<MissionRewardItemPreview>,
+}
+
+/// Options controlling [`build_mission_rows_with_options`] (`UNVERIFIED` host list options).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MissionListOptions<'a> {
+    pub hide_completed: bool,
+    pub show_undiscovered: bool,
+    pub sort_mode: MissionSortMode,
+    pub regions: Option<&'a BTreeMap<String, String>>,
+}
+
+/// Maps a reward item's `item_type` string to its Scaleform `missions.rewardPanel.reward_weap`
+/// icon frame label (`UNVERIFIED`).
+pub fn mission_reward_icon_frame(item_type: &str) -> &'static str {
+    match item_type.trim().to_ascii_lowercase().as_str() {
+        "pistol" | "repeater" | "revolver" => "Pistol",
+        "smg" | "submachine gun" => "SMG",
+        "shotgun" => "Shotgun",
+        "ar" | "assault rifle" | "combat rifle" => "ar",
+        "sniper" | "sniper rifle" => "Sniper",
+        "rocket" | "launcher" | "rocket launcher" => "Rocket",
+        "shield" => "Shield",
+        "grenade" | "grenade mod" => "Grenade",
+        "class mod" | "classmod" | "comm" => "Class Mod",
+        "relic" | "artifact" => "Artifact",
+        _ => "Pistol",
+    }
+}
+
+/// Parses a `#RRGGBB` hex color string into a 24-bit `0xRRGGBB` integer (`None` if malformed).
+pub fn parse_hex_color_u32(hex: &str) -> Option<u32> {
+    let digits = hex.trim().strip_prefix('#').unwrap_or(hex.trim());
+    if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(digits, 16).ok()
+}
+
+/// Formats `missions.selections.missionHeaderText` for `sort_mode` matching live `Borderlands2.exe`
 /// `MY MISSIONS (Region)` (`06_real_status_missions.png`, 2026-12-12).
-pub fn mission_list_header(bundle: &MissionLogBundle) -> String {
+pub fn mission_list_header_for_sort(
+    bundle: &MissionLogBundle,
+    sort_mode: MissionSortMode,
+) -> String {
     format!(
         "{} {}{}{}",
         escape_flash_html(&bundle.strings.my_missions.to_uppercase()),
         bundle.markup.header_sort_open,
-        escape_flash_html("Region"),
+        escape_flash_html(sort_mode.label()),
         bundle.markup.header_sort_close,
     )
+}
+
+/// Formats `missions.selections.missionHeaderText` matching live `Borderlands2.exe`
+/// `MY MISSIONS (Region)` (`06_real_status_missions.png`, 2026-12-12).
+pub fn mission_list_header(bundle: &MissionLogBundle) -> String {
+    mission_list_header_for_sort(bundle, MissionSortMode::Region)
 }
 
 fn format_divider_row_text(bundle: &MissionLogBundle, divider_label: &str) -> String {
@@ -1425,6 +1539,37 @@ fn format_divider_row_text(bundle: &MissionLogBundle, divider_label: &str) -> St
             escape_flash_html(divider_label)
         )
     }
+}
+
+fn mission_row_from_record(m: &MissionRecord, bundle: &MissionLogBundle) -> MissionRow {
+    let pres = presentation_for_status(bundle, m.status, m.plot);
+    let display_name = if m.status == MissionStatus::NotStarted {
+        UNDISCOVERED_MISSION_LABEL.to_string()
+    } else {
+        m.name.clone()
+    };
+    MissionRow::Mission {
+        id: m.id.clone(),
+        source_index: m.source_index,
+        name: display_name,
+        color_hex: pres.color_hex.clone(),
+        icon_frame: pres.frame.clone(),
+    }
+}
+
+fn lookup_mission_region<'a>(
+    mission: &MissionRecord,
+    regions: Option<&'a BTreeMap<String, String>>,
+) -> &'a str {
+    regions
+        .and_then(|map| {
+            map.get(&mission.id)
+                .or_else(|| map.get(&mission.name))
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or(DEFAULT_MISSION_REGION_LABEL)
 }
 
 /// Groups missions by Region (`Sanctuary` for active/turn-in missions, with turn-in rows first,
@@ -1442,33 +1587,123 @@ pub fn build_mission_rows_filtered(
     bundle: &MissionLogBundle,
     hide_completed: bool,
 ) -> Vec<MissionRow> {
-    let mut rows = Vec::new();
+    build_mission_rows_with_options(
+        missions,
+        bundle,
+        MissionListOptions {
+            hide_completed,
+            show_undiscovered: false,
+            sort_mode: MissionSortMode::Region,
+            regions: None,
+        },
+    )
+}
 
-    // Active region group (`Sanctuary`): ready-to-turn-in missions first, then active missions.
-    let active_group: Vec<&MissionRecord> = missions
-        .iter()
-        .filter(|m| m.status == MissionStatus::TurnIn)
-        .chain(
-            missions
-                .iter()
-                .filter(|m| matches!(m.status, MissionStatus::Active | MissionStatus::RequiredDone)),
-        )
-        .collect();
-    if !active_group.is_empty() {
-        rows.push(MissionRow::Category {
-            key: "region",
-            text: format_divider_row_text(bundle, DEFAULT_MISSION_REGION_LABEL),
-            icon_frame: bundle.list.category_icon.clone(),
-        });
-        for m in active_group {
-            let pres = presentation_for_status(bundle, m.status, m.plot);
-            rows.push(MissionRow::Mission {
-                id: m.id.clone(),
-                source_index: m.source_index,
-                name: m.name.clone(),
-                color_hex: pres.color_hex.clone(),
-                icon_frame: pres.frame.clone(),
-            });
+/// Full real-game parity Mission Log row builder supporting multi-region grouping (`Sanctuary`,
+/// `Southern Shelf`, ...), optional `[!] (undiscovered)` (`MissionStatus::NotStarted`) rows per
+/// region (`06_real_status_missions.png`), `Difficulty` and `Status` sort modes, and `Completed`
+/// filtering (`UNVERIFIED` host sort rules beyond Region layout).
+pub fn build_mission_rows_with_options(
+    missions: &[MissionRecord],
+    bundle: &MissionLogBundle,
+    opts: MissionListOptions<'_>,
+) -> Vec<MissionRow> {
+    let mut rows = Vec::new();
+    let is_open = |status: MissionStatus| {
+        matches!(
+            status,
+            MissionStatus::TurnIn | MissionStatus::Active | MissionStatus::RequiredDone
+        ) || (opts.show_undiscovered && status == MissionStatus::NotStarted)
+    };
+
+    match opts.sort_mode {
+        MissionSortMode::Region => {
+            // Preserve deterministic first-seen region order across open/undiscovered missions
+            // (matching `06_real_status_missions.png`: `Sanctuary`, then `Southern Shelf`, ...).
+            let mut region_order: Vec<&str> = Vec::new();
+            for m in missions {
+                if !is_open(m.status) {
+                    continue;
+                }
+                let reg = lookup_mission_region(m, opts.regions);
+                if !region_order.contains(&reg) {
+                    region_order.push(reg);
+                }
+            }
+            for reg in region_order {
+                let mut members: Vec<&MissionRecord> = missions
+                    .iter()
+                    .filter(|m| is_open(m.status) && lookup_mission_region(m, opts.regions) == reg)
+                    .collect();
+                if members.is_empty() {
+                    continue;
+                }
+                // Within a region: TurnIn -> Active/RequiredDone -> Undiscovered (`NotStarted`),
+                // keeping stable input order inside each status tier.
+                members.sort_by_key(|m| match m.status {
+                    MissionStatus::TurnIn => 0u8,
+                    MissionStatus::Active | MissionStatus::RequiredDone => 1u8,
+                    MissionStatus::NotStarted => 2u8,
+                    _ => 3u8,
+                });
+                rows.push(MissionRow::Category {
+                    key: "region",
+                    text: format_divider_row_text(bundle, reg),
+                    icon_frame: bundle.list.category_icon.clone(),
+                });
+                for m in members {
+                    rows.push(mission_row_from_record(m, bundle));
+                }
+            }
+        }
+        MissionSortMode::Difficulty => {
+            let mut open_group: Vec<&MissionRecord> =
+                missions.iter().filter(|m| is_open(m.status)).collect();
+            if !open_group.is_empty() {
+                open_group.sort_by(|a, b| {
+                    b.level
+                        .cmp(&a.level)
+                        .then_with(|| a.source_index.cmp(&b.source_index))
+                });
+                rows.push(MissionRow::Category {
+                    key: "difficulty",
+                    text: format_divider_row_text(bundle, "Difficulty"),
+                    icon_frame: bundle.list.category_icon.clone(),
+                });
+                for m in open_group {
+                    rows.push(mission_row_from_record(m, bundle));
+                }
+            }
+        }
+        MissionSortMode::Status => {
+            let status_groups: [(&'static str, &str, &[MissionStatus]); 3] = [
+                ("turnin", &bundle.strings.divider_turn_in, &[MissionStatus::TurnIn]),
+                (
+                    "inprogress",
+                    &bundle.strings.divider_in_progress,
+                    &[MissionStatus::Active, MissionStatus::RequiredDone],
+                ),
+                ("undiscovered", &bundle.strings.divider_new, &[MissionStatus::NotStarted]),
+            ];
+            for (key, divider_label, statuses) in status_groups {
+                if key == "undiscovered" && !opts.show_undiscovered {
+                    continue;
+                }
+                let mut any = false;
+                for m in missions {
+                    if statuses.contains(&m.status) {
+                        if !any {
+                            any = true;
+                            rows.push(MissionRow::Category {
+                                key,
+                                text: format_divider_row_text(bundle, divider_label),
+                                icon_frame: bundle.list.category_icon.clone(),
+                            });
+                        }
+                        rows.push(mission_row_from_record(m, bundle));
+                    }
+                }
+            }
         }
     }
 
@@ -1477,7 +1712,7 @@ pub fn build_mission_rows_filtered(
         ("failed", &bundle.strings.divider_failed, MissionStatus::Failed),
     ];
     for (key, divider_label, status) in trailing_groups {
-        if hide_completed && status == MissionStatus::Complete {
+        if opts.hide_completed && status == MissionStatus::Complete {
             continue;
         }
         let mut any = false;
@@ -1491,14 +1726,7 @@ pub fn build_mission_rows_filtered(
                         icon_frame: bundle.list.category_icon.clone(),
                     });
                 }
-                let pres = presentation_for_status(bundle, m.status, m.plot);
-                rows.push(MissionRow::Mission {
-                    id: m.id.clone(),
-                    source_index: m.source_index,
-                    name: m.name.clone(),
-                    color_hex: pres.color_hex.clone(),
-                    icon_frame: pres.frame.clone(),
-                });
+                rows.push(mission_row_from_record(m, bundle));
             }
         }
     }
@@ -1893,6 +2121,8 @@ struct MissionsSyncKey {
     scroll_seq: u64,
     extra_detail_serial: u64,
     filter_completed: bool,
+    show_undiscovered: bool,
+    sort_mode: MissionSortMode,
 }
 
 fn hash_mission_view(view: &MissionLogTabView) -> u64 {
@@ -1949,7 +2179,13 @@ pub struct Bl2MissionsDriver {
     hovered_nav_tab: Option<usize>,
     hit_rects: Vec<MissionsHitRect>,
     reward_items: BTreeMap<String, MissionRewardItemPreview>,
+    mission_regions: BTreeMap<String, String>,
+    mission_meta: BTreeMap<String, MissionExtraMeta>,
+    undiscovered_missions: Vec<MissionRecord>,
     filter_completed: bool,
+    show_undiscovered: bool,
+    sort_mode: MissionSortMode,
+    active_mission_slot: Option<usize>,
     cached_missions: Vec<MissionRecord>,
     selected_row_idx: Option<usize>,
     driver_selected_source: Option<usize>,
@@ -1984,7 +2220,13 @@ impl Bl2MissionsDriver {
             hovered_nav_tab: Option::None,
             hit_rects: Vec::new(),
             reward_items: BTreeMap::new(),
+            mission_regions: BTreeMap::new(),
+            mission_meta: BTreeMap::new(),
+            undiscovered_missions: Vec::new(),
             filter_completed: false,
+            show_undiscovered: false,
+            sort_mode: MissionSortMode::Region,
+            active_mission_slot: None,
             cached_missions: Vec::new(),
             selected_row_idx: None,
             driver_selected_source: None,
@@ -2045,7 +2287,8 @@ impl Bl2MissionsDriver {
     }
 
     /// Attaches or clears an optional item reward preview for a mission title or id so
-    /// [`Self::render_details`] surfaces XP + Cash + Item rewards cleanly (`UNVERIFIED`).
+    /// [`Self::render_details`] surfaces XP + Cash + Item rewards cleanly (0 dirty churn when
+    /// unchanged; `UNVERIFIED`).
     pub fn set_mission_reward_item(
         &mut self,
         mission_key: impl Into<String>,
@@ -2053,12 +2296,154 @@ impl Bl2MissionsDriver {
     ) {
         let key = mission_key.into();
         let changed = match item {
-            Some(preview) => self.reward_items.insert(key, preview).is_none_or(|_| true),
+            Some(preview) => {
+                if self.reward_items.get(&key) == Some(&preview) {
+                    false
+                } else {
+                    self.reward_items.insert(key, preview);
+                    true
+                }
+            }
             None => self.reward_items.remove(&key).is_some(),
         };
         if changed {
             self.extra_detail_serial = self.extra_detail_serial.wrapping_add(1);
         }
+    }
+
+    /// Assigns or clears the region divider name (e.g. `"Sanctuary"`, `"Southern Shelf"`) for a
+    /// mission title or ID (`06_real_status_missions.png`). Returns `true` only when changed.
+    pub fn set_mission_region(
+        &mut self,
+        mission_key: impl Into<String>,
+        region: Option<String>,
+    ) -> bool {
+        let key = mission_key.into();
+        let normalized = region
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty());
+        let changed = match normalized {
+            Some(reg) => {
+                if self.mission_regions.get(&key) == Some(&reg) {
+                    false
+                } else {
+                    self.mission_regions.insert(key, reg);
+                    true
+                }
+            }
+            None => self.mission_regions.remove(&key).is_some(),
+        };
+        if changed {
+            self.extra_detail_serial = self.extra_detail_serial.wrapping_add(1);
+            self.settle_frames_remaining = self.settle_frames_remaining.max(2);
+        }
+        changed
+    }
+
+    /// Attaches or clears rich per-mission metadata (region, story/plot flag, status override,
+    /// turn-in NPC, teaser, and reward item preview) keyed by mission title or ID. Returns `true`
+    /// only when changed (0 dirty churn when unchanged; `UNVERIFIED`).
+    pub fn set_mission_meta(
+        &mut self,
+        mission_key: impl Into<String>,
+        meta: Option<MissionExtraMeta>,
+    ) -> bool {
+        let key = mission_key.into();
+        let changed = match meta {
+            Some(m) => {
+                let mut any = false;
+                if let Some(ref reg) = m.region {
+                    any |= self.set_mission_region(key.clone(), Some(reg.clone()));
+                }
+                if let Some(ref item) = m.reward_item {
+                    let prev_serial = self.extra_detail_serial;
+                    self.set_mission_reward_item(key.clone(), Some(item.clone()));
+                    any |= self.extra_detail_serial != prev_serial;
+                }
+                if self.mission_meta.get(&key) != Some(&m) {
+                    self.mission_meta.insert(key, m);
+                    any = true;
+                }
+                any
+            }
+            None => self.mission_meta.remove(&key).is_some(),
+        };
+        if changed {
+            self.extra_detail_serial = self.extra_detail_serial.wrapping_add(1);
+            self.settle_frames_remaining = self.settle_frames_remaining.max(2);
+        }
+        changed
+    }
+
+    /// Supplies runtime-discovered `NotStarted` (`(undiscovered)`) mission records rendered under
+    /// their region dividers when [`Self::show_undiscovered`] is enabled (`06_real_status_missions.png`).
+    /// Returns `true` only when the list changed.
+    pub fn set_undiscovered_missions(&mut self, mut missions: Vec<MissionRecord>) -> bool {
+        for m in &mut missions {
+            m.status = MissionStatus::NotStarted;
+            m.tracked = false;
+        }
+        if self.undiscovered_missions == missions {
+            return false;
+        }
+        self.undiscovered_missions = missions;
+        self.extra_detail_serial = self.extra_detail_serial.wrapping_add(1);
+        self.settle_frames_remaining = self.settle_frames_remaining.max(2);
+        true
+    }
+
+    /// True when `[!] (undiscovered)` (`MissionStatus::NotStarted`) rows are displayed in the
+    /// Mission Log list (`06_real_status_missions.png`).
+    pub const fn show_undiscovered(&self) -> bool {
+        self.show_undiscovered
+    }
+
+    /// Shows or hides `[!] (undiscovered)` rows in the Mission Log list. Returns `true` only when
+    /// visibility changed.
+    pub fn set_show_undiscovered(&mut self, show: bool) -> bool {
+        if self.show_undiscovered == show {
+            return false;
+        }
+        self.show_undiscovered = show;
+        self.extra_detail_serial = self.extra_detail_serial.wrapping_add(1);
+        self.settle_frames_remaining = self.settle_frames_remaining.max(2);
+        true
+    }
+
+    /// Toggles visibility of `[!] (undiscovered)` rows and returns the updated setting.
+    pub fn toggle_show_undiscovered(&mut self) -> bool {
+        let next = !self.show_undiscovered;
+        let _ = self.set_show_undiscovered(next);
+        next
+    }
+
+    /// Current Mission Log sort mode (`Region` / `Difficulty` / `Status`).
+    pub const fn sort_mode(&self) -> MissionSortMode {
+        self.sort_mode
+    }
+
+    /// Changes the Mission Log sort mode (`MY MISSIONS (<Mode>)`), returning `true` only when changed.
+    pub fn set_sort_mode(&mut self, mode: MissionSortMode) -> bool {
+        if self.sort_mode == mode {
+            return false;
+        }
+        self.sort_mode = mode;
+        self.extra_detail_serial = self.extra_detail_serial.wrapping_add(1);
+        self.settle_frames_remaining = self.settle_frames_remaining.max(2);
+        true
+    }
+
+    /// Cycles the Mission Log sort mode (`[Q] Sort`: `Region -> Difficulty -> Status -> Region`).
+    pub fn cycle_sort_mode(&mut self) -> MissionSortMode {
+        let next = self.sort_mode.next();
+        let _ = self.set_sort_mode(next);
+        next
+    }
+
+    /// 1-based visible list slot currently carrying the white diamond set-active marker (`setActiveMission`),
+    /// or `None` when no tracked active mission is visible in the current scroll window.
+    pub const fn active_mission_slot(&self) -> Option<usize> {
+        self.active_mission_slot
     }
 
     /// Builds the effective [`MissionRewardPreview`] (XP + Cash + optional attached Item) for `mission`.
@@ -2323,6 +2708,8 @@ impl Bl2MissionsDriver {
             scroll_seq,
             extra_detail_serial: self.extra_detail_serial,
             filter_completed: self.filter_completed,
+            show_undiscovered: self.show_undiscovered,
+            sort_mode: self.sort_mode,
         };
 
         let state_changed = self.last_sync_key != Some(sync_key);
@@ -2342,6 +2729,8 @@ impl Bl2MissionsDriver {
                     && prev.selected_index == sync_key.selected_index
                     && prev.extra_detail_serial == sync_key.extra_detail_serial
                     && prev.filter_completed == sync_key.filter_completed
+                    && prev.show_undiscovered == sync_key.show_undiscovered
+                    && prev.sort_mode == sync_key.sort_mode
                     && prev.scroll_seq != sync_key.scroll_seq
             });
             if only_scroll && scroll_seq != self.last_scroll_seq {
@@ -2353,6 +2742,36 @@ impl Bl2MissionsDriver {
                 self.last_scroll_total = scroll_total;
             } else {
                 let mut records = mission_records_from_tab_view(tabs.mission_log());
+                for m in &mut records {
+                    if let Some(meta) = self
+                        .mission_meta
+                        .get(&m.id)
+                        .or_else(|| self.mission_meta.get(&m.name))
+                    {
+                        if let Some(plot) = meta.plot {
+                            m.plot = plot;
+                        }
+                        if let Some(status) = meta.status_override {
+                            m.status = status;
+                        }
+                        if let Some(ref turn_in) = meta.turn_in {
+                            m.turn_in = turn_in.clone();
+                        }
+                        if let Some(ref teaser) = meta.teaser {
+                            m.teaser = Some(teaser.clone());
+                        }
+                    }
+                }
+                if self.show_undiscovered && !self.undiscovered_missions.is_empty() {
+                    let base_idx = records.len();
+                    for (offset, undisc) in self.undiscovered_missions.iter().enumerate() {
+                        let mut clone = undisc.clone();
+                        clone.status = MissionStatus::NotStarted;
+                        clone.tracked = false;
+                        clone.source_index = base_idx + offset;
+                        records.push(clone);
+                    }
+                }
                 if let Some(tracked_src) = self.tracked_override_source
                     && records
                         .iter()
@@ -2510,7 +2929,7 @@ impl Bl2MissionsDriver {
         let listed: Vec<&MissionRecord> = all_missions
             .iter()
             .filter(|m| {
-                m.status != MissionStatus::NotStarted
+                (self.show_undiscovered || m.status != MissionStatus::NotStarted)
                     && (!self.filter_completed || m.status != MissionStatus::Complete)
             })
             .collect();
@@ -2521,6 +2940,7 @@ impl Bl2MissionsDriver {
             self.cached_missions.clear();
             self.selected_row_idx = None;
             self.driver_selected_source = None;
+            self.active_mission_slot = None;
             self.list_top = 0;
             self.can_scroll = false;
             self.render_general(player, view)?;
@@ -2545,11 +2965,21 @@ impl Bl2MissionsDriver {
             let _ = self.invoke_raw(player, "missions.selections.init", &[]);
         }
 
-        let header_html = mission_list_header(&self.bundle);
+        let header_html = mission_list_header_for_sort(&self.bundle, self.sort_mode);
         self.set_html_text(player, "missions.selections.missionHeaderText", &header_html)?;
 
         let listed_owned: Vec<MissionRecord> = listed.into_iter().cloned().collect();
-        self.rows = build_mission_rows_filtered(&listed_owned, &self.bundle, self.filter_completed);
+        let region_map = (!self.mission_regions.is_empty()).then_some(&self.mission_regions);
+        self.rows = build_mission_rows_with_options(
+            &listed_owned,
+            &self.bundle,
+            MissionListOptions {
+                hide_completed: self.filter_completed,
+                show_undiscovered: self.show_undiscovered,
+                sort_mode: self.sort_mode,
+                regions: region_map,
+            },
+        );
 
         // Locate selected row matching `selected_source_index`, falling back to tracked or first mission.
         let selected_row = self
@@ -2646,13 +3076,18 @@ impl Bl2MissionsDriver {
         let tracked_row = self.rows.iter().position(|r| {
             r.source_index()
                 .and_then(|si| missions.iter().find(|m| m.source_index == si))
-                .is_some_and(|m| m.tracked)
+                .is_some_and(|m| m.tracked && mission_status_is_trackable(m.status))
         });
         let active_slot = match tracked_row {
             Some(idx) if idx >= self.list_top && idx < self.list_top + entries => {
-                (idx - self.list_top + 1) as f64
+                let slot_1based = idx - self.list_top + 1;
+                self.active_mission_slot = Some(slot_1based);
+                slot_1based as f64
             }
-            _ => 0.0,
+            _ => {
+                self.active_mission_slot = None;
+                0.0
+            }
         };
         self.invoke_raw(player, "setActiveMission", &[AsValue::Number(active_slot)])?;
         Ok(())
@@ -2699,7 +3134,9 @@ impl Bl2MissionsDriver {
             "SetRewardsTotalCredits",
             &[AsValue::Number(f64::from(mission.credits))],
         )?;
-        let xp_str = if self.bundle.strings.xp_rewards.contains("%d") {
+        let xp_str = if mission.xp == 0 {
+            String::new()
+        } else if self.bundle.strings.xp_rewards.contains("%d") {
             self.bundle
                 .strings
                 .xp_rewards
@@ -2757,6 +3194,26 @@ impl Bl2MissionsDriver {
             "missions.rewardPanel.reward_weap._visible",
             has_item_reward,
         )?;
+        if let Some(ref reward_item) = reward_preview.item {
+            let icon_frame = mission_reward_icon_frame(&reward_item.item_type);
+            let _ = self.goto_and_stop_label(
+                player,
+                Some("missions.rewardPanel.reward_weap"),
+                icon_frame,
+            );
+            if let Some(hex) = parse_hex_color_u32(&reward_item.rarity_color_hex) {
+                let _ = self.invoke_raw(
+                    player,
+                    "missions.rewardPanel.reward_weap.SetRarityColor",
+                    &[AsValue::Number(f64::from(hex))],
+                );
+            }
+        }
+        let _ = self.set_bool(
+            player,
+            "missions.rewardPanel.reward_other._visible",
+            reward_preview.eridium > 0,
+        );
 
         let mut desc_body = mission_description_html(mission, &self.bundle);
         if has_item_reward {
@@ -2768,11 +3225,14 @@ impl Bl2MissionsDriver {
                 desc_body.push_str(&item_html);
             }
         }
-        let desc_html = format!("<font face=\"$WillowBody\">{desc_body}</font>");
+        let desc_html = format!(
+            "<textformat leading=\"{DEFAULT_HINT_LEADING}\"><font face=\"$WillowBody\" size=\"{DEFAULT_HINT_SIZE}\">{desc_body}</font></textformat>"
+        );
         self.set_html_text(player, "missions.missionSummary.description", &desc_html)?;
         self.set_number(player, "missions.missionSummary.description.scroll", 1.0)?;
         let max_scroll = self.get_number(player, "missions.missionSummary.description.maxscroll")?;
         self.can_scroll = max_scroll.is_finite() && max_scroll > 1.0;
+        let _ = self.invoke_raw(player, "SetScrollArrows", &[]);
         Ok(())
     }
 
@@ -4397,6 +4857,351 @@ mod tests {
             driver.avm_calls_total(),
             settled_calls,
             "filtered missionlog must issue 0 AVM1 calls once settled"
+        );
+    }
+
+    #[test]
+    fn real_game_missions_parity_multi_region_undiscovered_completed_sort_rewards_and_dirty_cache() {
+        let bundle = sample_bundle();
+        assert!((DEFAULT_MISSIONS_Y_ROTATION_DEG - 5.8237).abs() < 1e-6);
+
+        // 1. Multi-region + Undiscovered + Completed grouping matching `06_real_status_missions.png`.
+        let missions = vec![
+            MissionRecord {
+                id: "m_hub_story".to_string(),
+                source_index: 0,
+                name: "Synth Story Hub".to_string(),
+                status: MissionStatus::Active,
+                plot: true,
+                summary: "Install synth cells.".to_string(),
+                description: "Carry out hub instructions.".to_string(),
+                turn_in_description: None,
+                teaser: None,
+                turn_in: "Mechanic".to_string(),
+                level: 8,
+                xp: 1187,
+                credits: 22,
+                tracked: true,
+                has_sets: true,
+                objectives: vec![
+                    MissionObjectiveRecord {
+                        text: "Install first cell".to_string(),
+                        progress: 0,
+                        count: 1,
+                        done: false,
+                        optional: false,
+                    },
+                    MissionObjectiveRecord {
+                        text: "Verify terminal".to_string(),
+                        progress: 1,
+                        count: 1,
+                        done: true,
+                        optional: false,
+                    },
+                ],
+            },
+            MissionRecord {
+                id: "m_hub_undisc".to_string(),
+                source_index: 1,
+                name: "Hidden Hub Task".to_string(),
+                status: MissionStatus::NotStarted,
+                plot: false,
+                summary: String::new(),
+                description: String::new(),
+                turn_in_description: None,
+                teaser: Some("Speak to a contact in Central Hub.".to_string()),
+                turn_in: String::new(),
+                level: 8,
+                xp: 300,
+                credits: 40,
+                tracked: false,
+                has_sets: true,
+                objectives: Vec::new(),
+            },
+            MissionRecord {
+                id: "m_outpost_side".to_string(),
+                source_index: 2,
+                name: "Synth Outpost Signal".to_string(),
+                status: MissionStatus::Active,
+                plot: false,
+                summary: "Check the outpost radio.".to_string(),
+                description: "Investigate the signal.".to_string(),
+                turn_in_description: None,
+                teaser: None,
+                turn_in: String::new(),
+                level: 5,
+                xp: 240,
+                credits: 55,
+                tracked: false,
+                has_sets: true,
+                objectives: Vec::new(),
+            },
+            MissionRecord {
+                id: "m_outpost_undisc".to_string(),
+                source_index: 3,
+                name: "Hidden Outpost Task".to_string(),
+                status: MissionStatus::NotStarted,
+                plot: false,
+                summary: String::new(),
+                description: String::new(),
+                turn_in_description: None,
+                teaser: Some("Check the bounty board in North Outpost.".to_string()),
+                turn_in: String::new(),
+                level: 10,
+                xp: 500,
+                credits: 90,
+                tracked: false,
+                has_sets: true,
+                objectives: Vec::new(),
+            },
+            MissionRecord {
+                id: "m_done".to_string(),
+                source_index: 4,
+                name: "Synth Prologue".to_string(),
+                status: MissionStatus::Complete,
+                plot: true,
+                summary: "Completed prologue.".to_string(),
+                description: "Prologue done.".to_string(),
+                turn_in_description: None,
+                teaser: None,
+                turn_in: "Guide".to_string(),
+                level: 3,
+                xp: 120,
+                credits: 15,
+                tracked: false,
+                has_sets: true,
+                objectives: Vec::new(),
+            },
+        ];
+
+        let mut regions = BTreeMap::new();
+        regions.insert("m_hub_story".to_string(), "Central Hub".to_string());
+        regions.insert("m_hub_undisc".to_string(), "Central Hub".to_string());
+        regions.insert("m_outpost_side".to_string(), "North Outpost".to_string());
+        regions.insert("m_outpost_undisc".to_string(), "North Outpost".to_string());
+
+        let rows = build_mission_rows_with_options(
+            &missions,
+            &bundle,
+            MissionListOptions {
+                hide_completed: false,
+                show_undiscovered: true,
+                sort_mode: MissionSortMode::Region,
+                regions: Some(&regions),
+            },
+        );
+        // Expected rows:
+        // 0: Category("Central Hub")
+        // 1: Mission("Synth Story Hub", icon="inprogressMission")
+        // 2: Mission("(undiscovered)", icon="new")
+        // 3: Category("North Outpost")
+        // 4: Mission("Synth Outpost Signal", icon="inprogress")
+        // 5: Mission("(undiscovered)", icon="new")
+        // 6: Category("Completed")
+        // 7: Mission("Synth Prologue", icon="complete")
+        assert_eq!(rows.len(), 8);
+        assert!(matches!(&rows[0], MissionRow::Category { key: "region", text, .. } if text.contains("Central Hub")));
+        assert!(matches!(&rows[1], MissionRow::Mission { name, icon_frame, .. } if name == "Synth Story Hub" && icon_frame == "inprogressMission"));
+        assert!(matches!(&rows[2], MissionRow::Mission { name, icon_frame, .. } if name == UNDISCOVERED_MISSION_LABEL && icon_frame == "new"));
+        assert!(matches!(&rows[3], MissionRow::Category { key: "region", text, .. } if text.contains("North Outpost")));
+        assert!(matches!(&rows[4], MissionRow::Mission { name, icon_frame, .. } if name == "Synth Outpost Signal" && icon_frame == "inprogress"));
+        assert!(matches!(&rows[5], MissionRow::Mission { name, icon_frame, .. } if name == UNDISCOVERED_MISSION_LABEL && icon_frame == "new"));
+        assert!(matches!(&rows[6], MissionRow::Category { key: "completed", .. }));
+        assert!(matches!(&rows[7], MissionRow::Mission { name, icon_frame, .. } if name == "Synth Prologue" && icon_frame == "complete"));
+
+        // Difficulty & Status sort modes and headers.
+        assert!(mission_list_header_for_sort(&bundle, MissionSortMode::Region).contains("(Region)"));
+        assert!(mission_list_header_for_sort(&bundle, MissionSortMode::Difficulty).contains("(Difficulty)"));
+        assert!(mission_list_header_for_sort(&bundle, MissionSortMode::Status).contains("(Status)"));
+        let diff_rows = build_mission_rows_with_options(
+            &missions,
+            &bundle,
+            MissionListOptions {
+                hide_completed: true,
+                show_undiscovered: true,
+                sort_mode: MissionSortMode::Difficulty,
+                regions: Some(&regions),
+            },
+        );
+        // Highest level (10, undiscovered) comes first under Difficulty divider.
+        assert!(matches!(&diff_rows[0], MissionRow::Category { key: "difficulty", .. }));
+        assert_eq!(diff_rows[1].source_index(), Some(3));
+
+        // Difficulty ratings: Trivial (Lv 5 vs 8), Normal (Lv 8 vs 8), Tough (Lv 10 vs 8).
+        assert_eq!(mission_difficulty_tag_for_levels(5, 8, &bundle.difficulty), "Trivial");
+        assert_eq!(mission_difficulty_tag_for_levels(8, 8, &bundle.difficulty), "Normal");
+        assert_eq!(mission_difficulty_tag_for_levels(10, 8, &bundle.difficulty), "Tough");
+
+        // Reward icon frame & hex color parser.
+        assert_eq!(mission_reward_icon_frame("SMG"), "SMG");
+        assert_eq!(mission_reward_icon_frame("Assault Rifle"), "ar");
+        assert_eq!(mission_reward_icon_frame("Shield"), "Shield");
+        assert_eq!(parse_hex_color_u32("#9933FF"), Some(0x9933FF));
+        assert_eq!(parse_hex_color_u32("invalid"), None);
+
+        // 2. Driver live integration: multi-region + undiscovered + item reward + set-active slot
+        //    + 0-AVM-churn dirty cache (including idempotent `set_mission_reward_item`).
+        let swf = build_synthetic_missions_status_menu_swf();
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new("UI_StatusMenu/ParityMissions.swf", swf))
+            .expect("load synthetic missionlog SWF");
+        let mut driver = Bl2MissionsDriver::new(handle, sample_bundle());
+        let reward_item = MissionRewardItemPreview {
+            title: "Synth SMG".to_string(),
+            rarity_name: "Epic".to_string(),
+            rarity_color_hex: "#9933FF".to_string(),
+            item_type: "SMG".to_string(),
+            level: 8,
+        };
+        assert!(driver.set_mission_meta(
+            "Synth Alpha",
+            Some(MissionExtraMeta {
+                region: Some("Central Hub".to_string()),
+                plot: Some(true),
+                status_override: None,
+                turn_in: Some("Mechanic".to_string()),
+                teaser: None,
+                reward_item: Some(reward_item.clone()),
+            }),
+        ));
+        assert!(driver.set_mission_region("Synth Beta", Some("North Outpost".to_string())));
+        assert!(driver.set_mission_region("undisc_hub", Some("Central Hub".to_string())));
+        assert!(driver.set_undiscovered_missions(vec![MissionRecord {
+            id: "undisc_hub".to_string(),
+            source_index: 99,
+            name: "Hidden Task".to_string(),
+            status: MissionStatus::NotStarted,
+            plot: false,
+            summary: String::new(),
+            description: String::new(),
+            turn_in_description: None,
+            teaser: Some("Talk to the hub vendor.".to_string()),
+            turn_in: String::new(),
+            level: 8,
+            xp: 200,
+            credits: 30,
+            tracked: false,
+            has_sets: true,
+            objectives: Vec::new(),
+        }]));
+        assert!(driver.set_show_undiscovered(true));
+
+        let mut tabs = StatusMenuTabState::default();
+        tabs.set_active_tab(StatusMenuTab::MissionLog);
+        tabs.set_mission_log(MissionLogTabView {
+            active_mission_title: "Synth Alpha".to_string(),
+            active_mission_summary: "Install the fuel cells.".to_string(),
+            active_mission_level: 8,
+            active_mission_reward_xp: 1187,
+            active_mission_reward_credits: 22,
+            objectives: vec![
+                MissionObjectiveView {
+                    label: "Install first cell".to_string(),
+                    completed: false,
+                    optional: false,
+                    progress: Some((0, 1)),
+                },
+                MissionObjectiveView {
+                    label: "Help mechanic".to_string(),
+                    completed: true,
+                    optional: false,
+                    progress: Some((1, 1)),
+                },
+            ],
+            tracked_missions: vec![
+                MissionEntryView {
+                    title: "Synth Alpha".to_string(),
+                    level: 8,
+                    completed: false,
+                    tracked: true,
+                },
+                MissionEntryView {
+                    title: "Synth Beta".to_string(),
+                    level: 5,
+                    completed: false,
+                    tracked: false,
+                },
+                MissionEntryView {
+                    title: "Synth Done".to_string(),
+                    level: 3,
+                    completed: true,
+                    tracked: false,
+                },
+            ],
+            player_level: 8,
+            xp_percent: 76,
+        });
+
+        for _ in 0..8 {
+            if driver.tick(&mut player, &tabs, 1.0 / 30.0).unwrap() {
+                break;
+            }
+        }
+        assert!(driver.is_booted());
+        assert_eq!(driver.active_mission_slot(), Some(2));
+        assert_eq!(
+            player.get_variable(handle, "rec_active_slot").unwrap(),
+            AsValue::Number(2.0)
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_credits").unwrap(),
+            AsValue::Number(22.0)
+        );
+        assert_eq!(
+            player.get_variable(handle, "rec_xp").unwrap(),
+            AsValue::String("1187 XP".to_string())
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "missions.rewardPanel.reward_weap._visible")
+                .unwrap(),
+            AsValue::Bool(true)
+        );
+        match player
+            .get_variable(handle, "missions.missionSummary.description.htmlText")
+            .unwrap()
+        {
+            AsValue::String(desc) => {
+                assert!(desc.contains("leading=\"-2\""), "expected leading=-2: {desc}");
+                assert!(desc.contains("size=\"15\""), "expected size=15: {desc}");
+                assert!(desc.contains("[ ] Install first cell"), "expected unchecked objective: {desc}");
+                assert!(desc.contains("[x] Help mechanic"), "expected checked objective: {desc}");
+                assert!(desc.contains("Synth SMG"), "expected item reward preview: {desc}");
+            }
+            other => panic!("expected description html string, got {other:?}"),
+        }
+
+        // Selecting `(undiscovered)` cannot be set as active tracked mission!
+        assert!(driver.select_next());
+        assert_eq!(driver.selected_mission().unwrap().status, MissionStatus::NotStarted);
+        assert_eq!(driver.activate_selected_mission(), None);
+
+        // Sort mode cycling updates header cleanly (`[Q] Sort`).
+        assert_eq!(driver.cycle_sort_mode(), MissionSortMode::Difficulty);
+        assert!(driver.tick(&mut player, &tabs, 1.0 / 30.0).unwrap());
+        match player
+            .get_variable(handle, "missions.selections.missionHeaderText.htmlText")
+            .unwrap()
+        {
+            AsValue::String(hdr) => assert!(hdr.contains("(Difficulty)"), "got {hdr}"),
+            other => panic!("expected header html string, got {other:?}"),
+        }
+
+        // Settle, then confirm idempotent `set_mission_reward_item` & idle ticks cause 0 AVM1 calls!
+        for _ in 0..usize::from(MISSIONS_SETTLE_FRAMES) + 3 {
+            let _ = driver.tick(&mut player, &tabs, 1.0 / 30.0).unwrap();
+        }
+        assert!(!driver.needs_settle_frames());
+        let settled_calls = driver.avm_calls_total();
+        driver.set_mission_reward_item("Synth Alpha", Some(reward_item));
+        for _ in 0..4 {
+            assert!(driver.sync_after_advance(&mut player, &tabs).unwrap());
+        }
+        assert_eq!(
+            driver.avm_calls_total(),
+            settled_calls,
+            "identical reward item + idle ticks must issue 0 AVM1 calls"
         );
     }
 }
