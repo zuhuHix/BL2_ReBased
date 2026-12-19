@@ -18,15 +18,19 @@
 //!   terrain and BSP collision (`tools/terrain_decode.py` and `tools/bsp_decode.py` are not ported), and blocking
 //!   volumes (`tools/collision_volumes.py` is not ported; their placement in the scene is not read either).
 
-use crate::bsp::{self, BspBatchOptions};
-use crate::collision::{BodyCollision, read_body_setup};
+use crate::bsp::{self, BspBatchOptions, ModelPrefixPolicy};
+use crate::collision::{
+    BodyCollision, COLLISION_ARRAYS, ConvexHull, MAX_BODY_HULLS, MAX_HULL_VERTICES, read_body_setup,
+};
 use ow_core::{DetMap, NotYet};
 use ow_defs::DefStore;
 use ow_object::heap::ObjectSpace;
 use ow_object::ids::{ObjRef, PropAddr};
 use ow_object::prefix::PropertyPrefix;
 use ow_object::value::Value;
-use ow_package::props::NoArrayTypes;
+use ow_package::package::Package;
+use ow_package::props::{self, NoArrayTypes, PropEntry, PropValue};
+use ow_package::schema::SchemaTyper;
 
 use super::collide::{Brush, CollisionWorld};
 use super::geom::{V3, is_finite};
@@ -56,6 +60,12 @@ pub struct CollisionOptions {
     /// When true, decoded `Engine.Terrain` actors (`ow_assets::terrain`) of non-excluded levels contribute triangle
     /// brushes.
     pub include_terrain: bool,
+    /// When true, active static cooked UE3 blocking volumes (`Engine.BlockingVolume` and
+    /// `WillowGame.WillowBlockingVolume` with `bCollideActors != false`, `bBlockActors != false`, `bEnabled != false`,
+    /// `CollisionType != COLLIDE_NoCollision`, and blocking `BrushComponent`) contribute collision brushes from
+    /// `BrushComponent.BrushAggGeom` (or a volume-owned `Brush` `Engine.Model` when `BrushAggGeom` is absent;
+    /// **UNVERIFIED** beyond Sanctuary's 2026-10-21 live bounds check).
+    pub include_blocking_volumes: bool,
 }
 
 impl CollisionOptions {
@@ -66,17 +76,19 @@ impl CollisionOptions {
             per_poly_fallback: false,
             include_bsp: false,
             include_terrain: false,
+            include_blocking_volumes: false,
         }
     }
 
-    /// Full play-mode collision: excludes `excluded_levels` and adds per-polygon static mesh fallback, BSP, and
-    /// terrain triangle brushes.
+    /// Full play-mode collision: excludes `excluded_levels` and adds per-polygon static mesh fallback, BSP,
+    /// terrain triangle brushes, and active static `BlockingVolume` / `WillowBlockingVolume` brushes.
     pub fn full_play(excluded_levels: Vec<String>) -> Self {
         Self {
             excluded_levels,
             per_poly_fallback: true,
             include_bsp: true,
             include_terrain: true,
+            include_blocking_volumes: true,
         }
     }
 }
@@ -132,7 +144,12 @@ pub struct CollisionCensus {
     /// Decoded terrain actors that contributed at least one triangle brush, and total terrain triangle brushes.
     pub terrain_meshes: usize,
     pub terrain_brushes: usize,
-    /// Brushes by the level their placement/model/terrain belongs to.
+    /// Active cooked static blocking volumes (`BlockingVolume` / `WillowBlockingVolume`) that contributed at least one
+    /// brush, total blocking-volume brushes, and volumes skipped by non-blocking collision flags or missing brush.
+    pub blocking_volumes: usize,
+    pub blocking_volume_brushes: usize,
+    pub blocking_volumes_skipped: usize,
+    /// Brushes by the level their placement/model/terrain/volume belongs to.
     pub brushes_by_level: DetMap<String, usize>,
     /// Hulls or triangles that did not become a brush, by reason.
     pub brushes_refused: DetMap<String, usize>,
@@ -407,6 +424,19 @@ pub fn build_with_options(
         );
     }
 
+    if options.include_blocking_volumes {
+        append_blocking_volume_collision(
+            scene,
+            defs,
+            space,
+            &options.excluded_levels,
+            &mut next_extra_source,
+            &mut brushes,
+            &mut extra_source_labels,
+            &mut census,
+        );
+    }
+
     if !options.include_terrain {
         let terrain_components: u64 = scene.terrains.values().map(|t| u64::from(t.components)).sum();
         census.not_yet.push((
@@ -423,11 +453,13 @@ pub fn build_with_options(
             NotYet::not_ported("BSP collision (tools/bsp_decode.py)", RECORD),
         ));
     }
-    census.not_yet.push((
-        "blocking volumes".into(),
-        0,
-        NotYet::not_ported("blocking volumes (tools/collision_volumes.py)", RECORD),
-    ));
+    if !options.include_blocking_volumes {
+        census.not_yet.push((
+            "blocking volumes".into(),
+            0,
+            NotYet::not_ported("blocking volumes (tools/collision_volumes.py)", RECORD),
+        ));
+    }
     if !options.per_poly_fallback {
         census.not_yet.push((
             "per-polygon collision of meshes without a body (placements)".into(),
@@ -740,6 +772,726 @@ fn append_terrain_collision(
             census.terrain_meshes = census.terrain_meshes.saturating_add(1);
             extra_source_labels.insert(source, format!("Terrain {level_name}:{}", mesh.name));
             *next_source = next_source.saturating_add(1);
+        }
+    }
+}
+
+/// Prefix required for placed level actors (`TheWorld.PersistentLevel.<Actor>`), excluding archetypes/CDOs.
+const PERSISTENT_LEVEL_PREFIX: &str = "TheWorld.PersistentLevel.";
+
+/// True when `class_path` is a static cooked UE3 blocking volume (`Engine.BlockingVolume` or
+/// `WillowGame.WillowBlockingVolume`).
+///
+/// Explicitly excludes Kismet-toggled `DynamicBlockingVolume` (must not seal walkable doors/gates without
+/// live Kismet state), AI-only `PathBlockingVolume`, `VehicleBlockingVolume`, and trigger/physics volumes.
+fn is_static_blocking_volume_class(class_path: &str) -> bool {
+    let short = class_path.rsplit_once('.').map_or(class_path, |(_, tail)| tail);
+    short.eq_ignore_ascii_case("BlockingVolume")
+        || short.eq_ignore_ascii_case("WillowBlockingVolume")
+}
+
+/// True when an `Engine.Actor.ECollisionType` byte value blocks non-zero-extent pawn sweeps
+/// (`NATIVE_INITIALIZE_BODY_COMPOSITION.md` section 5; **UNVERIFIED** across all maps).
+///
+/// `0` (`COLLIDE_CustomDefault`), `2` (`COLLIDE_BlockAll`), `6` (`COLLIDE_BlockAllButWeapons`), and `9`
+/// allow pawn blocking; `1` (`COLLIDE_NoCollision`), `3` (`COLLIDE_BlockWeapons`), `4`/`5`/`7` (`Touch*`),
+/// `8`, and values above `9` do not block pawns.
+fn collision_type_byte_blocks_pawns(code: u8) -> bool {
+    matches!(code, 0 | 2 | 6 | 9)
+}
+
+/// True when a tagged `CollisionType` property value allows non-zero-extent pawn blocking.
+fn collision_type_prop_blocks_pawns(value: &PropValue) -> bool {
+    match value {
+        PropValue::Byte(code) => collision_type_byte_blocks_pawns(*code),
+        PropValue::Enum(name) | PropValue::Name(name) => {
+            let lower = name.to_ascii_lowercase();
+            lower == "collide_customdefault"
+                || lower == "collide_blockall"
+                || lower == "collide_blockallbutweapons"
+                || (lower.starts_with("collide_blockall") && !lower.contains("weapon"))
+        }
+        _ => false,
+    }
+}
+
+/// Reads an optional `Value::Byte` property from `space`.
+fn read_byte(space: &ObjectSpace, o: ObjRef, name: &str) -> Option<u8> {
+    let class = space.heap.get(o).ok()?.class;
+    let p = space.prop(class, name)?;
+    match space.read(o, PropAddr::scalar(p)).ok()? {
+        Value::Byte(b) => Some(*b),
+        _ => None,
+    }
+}
+
+/// Resolves a boolean flag on an actor or component from its raw tags first, falling back to its reflected
+/// `ObjectSpace` object (which carries CDO defaults), and finally to `default_when_missing`.
+fn resolve_volume_bool(
+    entries: &[PropEntry],
+    space: &ObjectSpace,
+    obj: Option<ObjRef>,
+    name: &str,
+    default_when_missing: bool,
+) -> bool {
+    if let Some(entry) = entries.iter().find(|e| e.name == name)
+        && let PropValue::Bool(b) = entry.value
+    {
+        return b;
+    }
+    if let Some(o) = obj
+        && let Ok(b) = read_bool(space, o, name)
+    {
+        return b;
+    }
+    default_when_missing
+}
+
+/// True when `entries` / `obj` allow non-zero-extent pawn blocking under `CollisionType`.
+fn resolve_volume_collision_type_blocks_pawns(
+    entries: &[PropEntry],
+    space: &ObjectSpace,
+    obj: Option<ObjRef>,
+) -> bool {
+    if let Some(entry) = entries.iter().find(|e| e.name == "CollisionType") {
+        return collision_type_prop_blocks_pawns(&entry.value);
+    }
+    if let Some(o) = obj
+        && let Some(code) = read_byte(space, o, "CollisionType")
+    {
+        return collision_type_byte_blocks_pawns(code);
+    }
+    true
+}
+
+fn volume_struct_fields<'v>(value: &'v PropValue, what: &str) -> Result<&'v [PropEntry], String> {
+    match value {
+        PropValue::Struct { fields, .. } => Ok(fields),
+        _ => Err(format!("{what} is not a struct")),
+    }
+}
+
+fn volume_unique_field<'v>(entries: &'v [PropEntry], name: &str) -> Result<Option<&'v PropValue>, String> {
+    let mut iter = entries.iter().filter(|e| e.name == name);
+    let first = iter.next().map(|e| &e.value);
+    if iter.next().is_some() {
+        return Err(format!("{name} tagged twice"));
+    }
+    Ok(first)
+}
+
+fn volume_float(value: &PropValue, what: &str) -> Result<f64, String> {
+    match value {
+        PropValue::Float(v) if v.is_finite() => Ok(f64::from(*v)),
+        PropValue::Float(_) => Err(format!("non-finite float in {what}")),
+        _ => Err(format!("{what} is not a float")),
+    }
+}
+
+fn volume_point(value: &PropValue, what: &str) -> Result<V3, String> {
+    let entries = volume_struct_fields(value, what)?;
+    let mut out = [0.0; 3];
+    for (slot, axis) in out.iter_mut().zip(["X", "Y", "Z"]) {
+        let v = volume_unique_field(entries, axis)?
+            .ok_or_else(|| format!("{what}.{axis} missing"))?;
+        *slot = volume_float(v, what)?;
+    }
+    Ok(out)
+}
+
+fn volume_rotator_is_zero(value: &PropValue) -> Result<bool, String> {
+    let entries = volume_struct_fields(value, "Rotation")?;
+    for axis in ["Pitch", "Yaw", "Roll"] {
+        if let Some(v) = volume_unique_field(entries, axis)? {
+            match v {
+                PropValue::Int(0) => {}
+                PropValue::Int(_) => return Ok(false),
+                _ => return Err(format!("Rotation.{axis} is not an int")),
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Validates a blocking volume actor's transform and returns its world `Location`.
+///
+/// Following `tools/collision_volumes.py` and decision `2026-10-21-02`, non-identity `Rotation`, `DrawScale`,
+/// `DrawScale3D`, and `PrePivot` are refused rather than guessed because their brush composition order is
+/// **UNVERIFIED**.
+fn validate_volume_actor_transform(entries: &[PropEntry]) -> Result<V3, String> {
+    if let Some(rot) = volume_unique_field(entries, "Rotation")?
+        && !volume_rotator_is_zero(rot)?
+    {
+        return Err("unsupported blocking volume transform: Rotation".into());
+    }
+    if let Some(ds) = volume_unique_field(entries, "DrawScale")? {
+        let s = volume_float(ds, "DrawScale")?;
+        if (s - 1.0).abs() > 1e-5 {
+            return Err("unsupported blocking volume transform: DrawScale".into());
+        }
+    }
+    if let Some(ds3) = volume_unique_field(entries, "DrawScale3D")? {
+        let v = volume_point(ds3, "DrawScale3D")?;
+        if v.iter().any(|c| (c - 1.0).abs() > 1e-5) {
+            return Err("unsupported blocking volume transform: DrawScale3D".into());
+        }
+    }
+    if let Some(pp) = volume_unique_field(entries, "PrePivot")? {
+        let v = volume_point(pp, "PrePivot")?;
+        if v.iter().any(|c| c.abs() > 1e-5) {
+            return Err("unsupported blocking volume transform: PrePivot".into());
+        }
+    }
+    match volume_unique_field(entries, "Location")? {
+        Some(loc) => volume_point(loc, "Location"),
+        None => Ok([0.0; 3]),
+    }
+}
+
+/// Refuses non-identity `BrushComponent` local transforms rather than guessing their brush composition order.
+fn validate_volume_component_transform(entries: &[PropEntry]) -> Result<(), String> {
+    if let Some(tr) = volume_unique_field(entries, "Translation")? {
+        let v = volume_point(tr, "Translation")?;
+        if v.iter().any(|c| c.abs() > 1e-5) {
+            return Err("unsupported blocking volume component transform: Translation".into());
+        }
+    }
+    if let Some(rot) = volume_unique_field(entries, "Rotation")?
+        && !volume_rotator_is_zero(rot)?
+    {
+        return Err("unsupported blocking volume component transform: Rotation".into());
+    }
+    if let Some(sc) = volume_unique_field(entries, "Scale")? {
+        let s = volume_float(sc, "Scale")?;
+        if (s - 1.0).abs() > 1e-5 {
+            return Err("unsupported blocking volume component transform: Scale".into());
+        }
+    }
+    if let Some(sc3) = volume_unique_field(entries, "Scale3D")? {
+        let v = volume_point(sc3, "Scale3D")?;
+        if v.iter().any(|c| (c - 1.0).abs() > 1e-5) {
+            return Err("unsupported blocking volume component transform: Scale3D".into());
+        }
+    }
+    Ok(())
+}
+
+/// Validates that `vertices` contains 4..=MAX_HULL_VERTICES non-coplanar points (same rule as `collision.rs`).
+fn volume_hull_check(vertices: &[V3]) -> Result<(), String> {
+    if !(4..=MAX_HULL_VERTICES).contains(&vertices.len()) {
+        return Err("invalid blocking volume convex vertex count".into());
+    }
+    let base = vertices[0];
+    let edges: Vec<V3> = vertices[1..]
+        .iter()
+        .map(|v| [v[0] - base[0], v[1] - base[1], v[2] - base[2]])
+        .collect();
+    let dot = |a: V3, b: V3| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let Some(edge) = edges.iter().copied().find(|e| dot(*e, *e) > 1e-12) else {
+        return Err("degenerate blocking volume hull".into());
+    };
+    for e in &edges {
+        let n = [
+            edge[1] * e[2] - edge[2] * e[1],
+            edge[2] * e[0] - edge[0] * e[2],
+            edge[0] * e[1] - edge[1] * e[0],
+        ];
+        let squared = dot(n, n);
+        if squared > 1e-16 {
+            if edges.iter().any(|x| {
+                let d = dot(n, *x);
+                d * d > 1e-10 * squared
+            }) {
+                return Ok(());
+            }
+            return Err("degenerate blocking volume hull".into());
+        }
+    }
+    Err("degenerate blocking volume hull".into())
+}
+
+fn volume_shape_flags(entries: &[PropEntry]) -> Result<(), String> {
+    for name in ["bNoRBCollision", "bPerPolyShape"] {
+        match volume_unique_field(entries, name)? {
+            None | Some(PropValue::Bool(false)) => {}
+            Some(PropValue::Bool(true)) => return Err("unsupported blocking volume shape flags".into()),
+            Some(_) => return Err(format!("{name} is not a bool")),
+        }
+    }
+    Ok(())
+}
+
+fn decode_volume_convex_elem(value: &PropValue) -> Result<ConvexHull, String> {
+    let entries = volume_struct_fields(value, "KConvexElem")?;
+    volume_shape_flags(entries)?;
+    let mut vertices = Vec::new();
+    match volume_unique_field(entries, "VertexData")? {
+        None => {}
+        Some(PropValue::Array(items)) => {
+            for v in items {
+                vertices.push(volume_point(v, "VertexData")?);
+            }
+        }
+        Some(_) => return Err("VertexData is not a vector array".into()),
+    }
+    let mut indices = Vec::new();
+    match volume_unique_field(entries, "FaceTriData")? {
+        None => {}
+        Some(PropValue::Array(items)) => {
+            for item in items {
+                match item {
+                    PropValue::Int(n) => indices.push(*n),
+                    _ => return Err("invalid blocking volume triangle indices".into()),
+                }
+            }
+        }
+        Some(_) => return Err("invalid blocking volume triangle indices".into()),
+    }
+    let count = vertices.len();
+    if indices.len() % 3 != 0
+        || indices
+            .iter()
+            .any(|&i| usize::try_from(i).map_or(true, |u| u >= count))
+    {
+        return Err("invalid blocking volume triangle indices".into());
+    }
+    if let Some(bounds) = volume_unique_field(entries, "ElemBox")? {
+        let b = volume_struct_fields(bounds, "ElemBox")?;
+        let lo = volume_point(
+            volume_unique_field(b, "Min")?.ok_or_else(|| "ElemBox.Min missing".to_string())?,
+            "ElemBox.Min",
+        )?;
+        let hi = volume_point(
+            volume_unique_field(b, "Max")?.ok_or_else(|| "ElemBox.Max missing".to_string())?,
+            "ElemBox.Max",
+        )?;
+        let valid = matches!(volume_unique_field(b, "IsValid")?, Some(PropValue::Byte(1)));
+        if !valid || (0..3).any(|i| lo[i] > hi[i]) {
+            return Err("invalid blocking volume ElemBox bounds".into());
+        }
+        if vertices
+            .iter()
+            .any(|v| (0..3).any(|i| v[i] < lo[i] - 0.1 || v[i] > hi[i] + 0.1))
+        {
+            return Err("blocking volume vertices outside ElemBox bounds".into());
+        }
+    }
+    volume_hull_check(&vertices)?;
+    let mut triangles = Vec::with_capacity(indices.len() / 3);
+    for t in indices.chunks_exact(3) {
+        let i0 = u32::try_from(t[0]).map_err(|_| "invalid blocking volume triangle indices".to_string())?;
+        let i1 = u32::try_from(t[1]).map_err(|_| "invalid blocking volume triangle indices".to_string())?;
+        let i2 = u32::try_from(t[2]).map_err(|_| "invalid blocking volume triangle indices".to_string())?;
+        triangles.push([i0, i1, i2]);
+    }
+    Ok(ConvexHull { vertices, triangles })
+}
+
+fn decode_volume_box_elem(value: &PropValue) -> Result<ConvexHull, String> {
+    let entries = volume_struct_fields(value, "KBoxElem")?;
+    volume_shape_flags(entries)?;
+    let mut sizes = [0.0; 3];
+    for (slot, axis) in sizes.iter_mut().zip(["X", "Y", "Z"]) {
+        let raw = volume_unique_field(entries, axis)?
+            .ok_or_else(|| format!("KBoxElem.{axis} missing"))?;
+        let v = volume_float(raw, axis)?;
+        if v <= 0.0 {
+            return Err("invalid blocking volume box dimensions".into());
+        }
+        *slot = v;
+    }
+    let tm = volume_unique_field(entries, "TM")?
+        .ok_or_else(|| "KBoxElem.TM missing".to_string())?;
+    let tm_fields = volume_struct_fields(tm, "TM")?;
+    let mut rows = [[0.0; 3]; 4];
+    for (i, plane_name) in ["XPlane", "YPlane", "ZPlane", "WPlane"].into_iter().enumerate() {
+        let p = volume_unique_field(tm_fields, plane_name)?
+            .ok_or_else(|| format!("TM.{plane_name} missing"))?;
+        rows[i] = volume_point(p, plane_name)?;
+        let w = volume_unique_field(volume_struct_fields(p, plane_name)?, "W")?
+            .ok_or_else(|| format!("TM.{plane_name}.W missing"))?;
+        let w = volume_float(w, plane_name)?;
+        let expected = if i == 3 { 1.0 } else { 0.0 };
+        if (w - expected).abs() > 1e-5 {
+            return Err("non-affine blocking volume box transform".into());
+        }
+    }
+    let mut vertices = Vec::with_capacity(8);
+    for corner in 0..8u32 {
+        let signs = [
+            if corner & 4 == 0 { -1.0 } else { 1.0 },
+            if corner & 2 == 0 { -1.0 } else { 1.0 },
+            if corner & 1 == 0 { -1.0 } else { 1.0 },
+        ];
+        let mut v = rows[3];
+        for (i, cell) in v.iter_mut().enumerate() {
+            for j in 0..3 {
+                *cell += signs[j] * sizes[j] * 0.5 * rows[j][i];
+            }
+        }
+        vertices.push(v);
+    }
+    volume_hull_check(&vertices)?;
+    Ok(ConvexHull {
+        vertices,
+        triangles: Vec::new(),
+    })
+}
+
+/// Decodes a `BrushComponent.BrushAggGeom` (`KAggregateGeom`) property into convex hulls using the exact
+/// same strict validation rules as `ow_assets::collision::read_body_setup` (`tools/collision_volumes.py`).
+fn decode_volume_agg_geom(value: &PropValue) -> Result<Vec<ConvexHull>, String> {
+    let entries = volume_struct_fields(value, "BrushAggGeom")?;
+    for entry in entries {
+        if matches!(entry.value, PropValue::Raw(_)) {
+            return Err(format!("undecoded blocking volume aggregate field: {}", entry.name));
+        }
+    }
+    let mut hulls = Vec::new();
+    for entry in entries {
+        let kind = entry.name.as_str();
+        let elements: &[PropValue] = match &entry.value {
+            PropValue::Array(items) => items,
+            PropValue::Bool(false) | PropValue::Int(0) | PropValue::Byte(0) => &[],
+            _ => return Err(format!("unsupported blocking volume shape: {kind}")),
+        };
+        if elements.is_empty() {
+            continue;
+        }
+        match kind {
+            "ConvexElems" => {
+                for elem in elements {
+                    hulls.push(decode_volume_convex_elem(elem)?);
+                }
+            }
+            "BoxElems" => {
+                for elem in elements {
+                    hulls.push(decode_volume_box_elem(elem)?);
+                }
+            }
+            _ => return Err(format!("unsupported blocking volume shape: {kind}")),
+        }
+        if hulls.len() > MAX_BODY_HULLS {
+            return Err("too many blocking volume hulls".into());
+        }
+    }
+    Ok(hulls)
+}
+
+/// Fallback when a `BlockingVolume` has no `BrushAggGeom`: decodes a volume-owned `Engine.Model` (`Brush`)
+/// using `ow_assets::bsp::decode_model_native` (`ModelPrefixPolicy::FiniteBounds`, **UNVERIFIED**) and emits
+/// world-shifted triangle brushes.
+fn append_volume_brush_model(
+    pkg: &Package,
+    volume_export: i32,
+    model_export: i32,
+    location: V3,
+    source: u32,
+    level_name: &str,
+    brushes: &mut Vec<Brush>,
+    census: &mut CollisionCensus,
+) -> usize {
+    let Ok(obj) = pkg.object(model_export) else {
+        return 0;
+    };
+    if obj.outer != volume_export || obj.class == 0 {
+        return 0;
+    }
+    let Ok(class_path) = pkg.path_of(obj.class) else {
+        return 0;
+    };
+    if !class_path.eq_ignore_ascii_case("Engine.Model") {
+        return 0;
+    }
+    let Ok((_, object_end)) = props::property_range(pkg, model_export, bsp::MODEL_PROPERTY_OFFSET) else {
+        return 0;
+    };
+    let Ok(walked) = props::read_tagged(pkg, model_export, bsp::MODEL_PROPERTY_OFFSET, &NoArrayTypes) else {
+        return 0;
+    };
+    let Some(start) = (obj.offset as usize).checked_add(walked.end) else {
+        return 0;
+    };
+    let Some(native) = pkg.data.get(start..object_end) else {
+        return 0;
+    };
+    let Ok(path) = pkg.path_of(model_export) else {
+        return 0;
+    };
+    let Ok(model) = bsp::decode_model_native(
+        native,
+        model_export,
+        path,
+        ModelPrefixPolicy::FiniteBounds,
+        &mut |_| Ok(None),
+    ) else {
+        return 0;
+    };
+    let bsp_options = BspBatchOptions {
+        skip_poly_flags: bsp::PF_NOT_SOLID | bsp::PF_FAKE_BACKDROP | bsp::PF_PORTAL,
+        ..BspBatchOptions::default()
+    };
+    let Ok(batches) = bsp::build_surface_batches(&model, &bsp_options) else {
+        return 0;
+    };
+    let mut added = 0usize;
+    for batch in &batches {
+        for tri in batch.indices.chunks_exact(3) {
+            let (Some(va), Some(vb), Some(vc)) = (
+                batch.vertices.get(tri[0] as usize),
+                batch.vertices.get(tri[1] as usize),
+                batch.vertices.get(tri[2] as usize),
+            ) else {
+                continue;
+            };
+            let a = [
+                f64::from(va.position[0]) + location[0],
+                f64::from(va.position[1]) + location[1],
+                f64::from(va.position[2]) + location[2],
+            ];
+            let b = [
+                f64::from(vb.position[0]) + location[0],
+                f64::from(vb.position[1]) + location[1],
+                f64::from(vb.position[2]) + location[2],
+            ];
+            let c = [
+                f64::from(vc.position[0]) + location[0],
+                f64::from(vc.position[1]) + location[1],
+                f64::from(vc.position[2]) + location[2],
+            ];
+            match Brush::from_triangle(a, b, c, source) {
+                Ok(brush) => {
+                    brushes.push(brush);
+                    added = added.saturating_add(1);
+                    census.brushes = census.brushes.saturating_add(1);
+                    census.blocking_volume_brushes = census.blocking_volume_brushes.saturating_add(1);
+                    bump(&mut census.brushes_by_level, level_name.to_string());
+                }
+                Err(e) => bump(&mut census.brushes_refused, e.to_string()),
+            }
+        }
+    }
+    added
+}
+
+/// Finds the `BrushComponent` export owned by or referenced from a blocking volume actor.
+fn find_volume_brush_component(pkg: &Package, volume_export: i32, actor_entries: &[PropEntry]) -> Option<i32> {
+    for prop_name in ["CollisionComponent", "BrushComponent"] {
+        if let Some(entry) = actor_entries.iter().find(|e| e.name == prop_name)
+            && let PropValue::Object(comp_ref) = entry.value
+            && comp_ref > 0
+        {
+            return Some(comp_ref);
+        }
+    }
+    let count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
+    for idx in 1..=count {
+        let Ok(obj) = pkg.object(idx) else {
+            continue;
+        };
+        if obj.outer != volume_export || obj.class == 0 {
+            continue;
+        }
+        let Ok(class_path) = pkg.path_of(obj.class) else {
+            continue;
+        };
+        let short = class_path.rsplit_once('.').map_or(class_path.as_str(), |(_, tail)| tail);
+        if short.eq_ignore_ascii_case("BrushComponent") {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+/// Extracts active static cooked UE3 `BlockingVolume` and `WillowBlockingVolume` collision brushes across all
+/// non-excluded levels (`tools/collision_volumes.py`, decision `2026-10-21-02`; **UNVERIFIED** beyond Sanctuary).
+///
+/// Strictly respects actor `bCollideActors`, `bBlockActors`, `bEnabled`, `CollisionType` (`!= COLLIDE_NoCollision`
+/// and non-touch/non-weapon-only modes), and `BrushComponent` `CollideActors`/`BlockActors`/`BlockNonZeroExtent`
+/// so trigger, dynamic, path, and disabled volumes never create invisible walls.
+#[allow(clippy::too_many_arguments)]
+fn append_blocking_volume_collision(
+    scene: &Scene,
+    defs: &mut DefStore,
+    space: &mut ObjectSpace,
+    excluded_levels: &[String],
+    next_source: &mut u32,
+    brushes: &mut Vec<Brush>,
+    extra_source_labels: &mut DetMap<u32, String>,
+    census: &mut CollisionCensus,
+) {
+    let mut typer = SchemaTyper::new_empty();
+    if typer.add_text(COLLISION_ARRAYS).is_err() {
+        return;
+    }
+
+    for level in &scene.levels {
+        if is_excluded_level(&level.name, excluded_levels) {
+            continue;
+        }
+        let candidates: Vec<(i32, String)> = {
+            let pkg = defs.packages().get(level.package);
+            let count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
+            let mut found = Vec::new();
+            for export in 1..=count {
+                let Ok(obj) = pkg.object(export) else {
+                    continue;
+                };
+                if obj.class == 0 {
+                    continue;
+                }
+                let Ok(class_path) = pkg.path_of(obj.class) else {
+                    continue;
+                };
+                if !is_static_blocking_volume_class(&class_path) {
+                    continue;
+                }
+                let Ok(path) = pkg.path_of(export) else {
+                    continue;
+                };
+                if !path.starts_with(PERSISTENT_LEVEL_PREFIX) {
+                    continue;
+                }
+                found.push((export, path));
+            }
+            found
+        };
+
+        for (export, path) in candidates {
+            let actor_obj = defs
+                .load_export(space, level.package, export, PropertyPrefix::PlacedActor)
+                .ok();
+            let actor_tagged = {
+                let pkg = defs.packages().get(level.package);
+                match props::read_tagged(pkg, export, PropertyPrefix::PlacedActor.bytes(), &typer) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        bump(&mut census.brushes_refused, format!("blocking volume actor: {e}"));
+                        continue;
+                    }
+                }
+            };
+
+            let actor_collide = resolve_volume_bool(&actor_tagged.entries, space, actor_obj, "bCollideActors", true);
+            let actor_block = resolve_volume_bool(&actor_tagged.entries, space, actor_obj, "bBlockActors", true);
+            let actor_enabled = resolve_volume_bool(&actor_tagged.entries, space, actor_obj, "bEnabled", true);
+            let actor_col_type_blocks =
+                resolve_volume_collision_type_blocks_pawns(&actor_tagged.entries, space, actor_obj);
+
+            if !(actor_collide && actor_block && actor_enabled && actor_col_type_blocks) {
+                census.blocking_volumes_skipped = census.blocking_volumes_skipped.saturating_add(1);
+                continue;
+            }
+
+            let location = match validate_volume_actor_transform(&actor_tagged.entries) {
+                Ok(loc) => loc,
+                Err(reason) => {
+                    bump(&mut census.brushes_refused, reason);
+                    continue;
+                }
+            };
+
+            let comp_export = {
+                let pkg = defs.packages().get(level.package);
+                find_volume_brush_component(pkg, export, &actor_tagged.entries)
+            };
+            let Some(comp_export) = comp_export else {
+                census.blocking_volumes_skipped = census.blocking_volumes_skipped.saturating_add(1);
+                continue;
+            };
+
+            let comp_obj = defs
+                .load_export(space, level.package, comp_export, PropertyPrefix::Component)
+                .ok();
+            let comp_tagged = {
+                let pkg = defs.packages().get(level.package);
+                match props::read_tagged(pkg, comp_export, PropertyPrefix::Component.bytes(), &typer) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        bump(&mut census.brushes_refused, format!("blocking volume component: {e}"));
+                        continue;
+                    }
+                }
+            };
+
+            let comp_collide = resolve_volume_bool(&comp_tagged.entries, space, comp_obj, "CollideActors", true);
+            let comp_block = resolve_volume_bool(&comp_tagged.entries, space, comp_obj, "BlockActors", true);
+            let comp_block_nz =
+                resolve_volume_bool(&comp_tagged.entries, space, comp_obj, "BlockNonZeroExtent", true);
+            if !(comp_collide && comp_block && comp_block_nz) {
+                census.blocking_volumes_skipped = census.blocking_volumes_skipped.saturating_add(1);
+                continue;
+            }
+
+            if let Err(reason) = validate_volume_component_transform(&comp_tagged.entries) {
+                bump(&mut census.brushes_refused, reason);
+                continue;
+            }
+
+            let source = *next_source;
+            let mut volume_added = 0usize;
+
+            if let Some(agg_entry) = comp_tagged.entries.iter().find(|e| e.name == "BrushAggGeom") {
+                match decode_volume_agg_geom(&agg_entry.value) {
+                    Ok(hulls) => {
+                        for hull in &hulls {
+                            let world_points: Vec<V3> = hull
+                                .vertices
+                                .iter()
+                                .map(|v| [v[0] + location[0], v[1] + location[1], v[2] + location[2]])
+                                .collect();
+                            match Brush::from_hull(&world_points, &hull.triangles, source) {
+                                Ok(brush) => {
+                                    brushes.push(brush);
+                                    volume_added = volume_added.saturating_add(1);
+                                    census.brushes = census.brushes.saturating_add(1);
+                                    census.blocking_volume_brushes =
+                                        census.blocking_volume_brushes.saturating_add(1);
+                                    bump(&mut census.brushes_by_level, level.name.clone());
+                                }
+                                Err(e) => bump(&mut census.brushes_refused, e.to_string()),
+                            }
+                        }
+                    }
+                    Err(reason) => {
+                        bump(&mut census.brushes_refused, reason);
+                        continue;
+                    }
+                }
+            } else {
+                // Fallback when `BrushAggGeom` is absent: check for a volume-owned `Brush` (`Engine.Model`) export.
+                let model_ref = actor_tagged
+                    .entries
+                    .iter()
+                    .chain(comp_tagged.entries.iter())
+                    .find_map(|e| {
+                        (e.name == "Brush")
+                            .then_some(&e.value)
+                            .and_then(|v| match *v {
+                                PropValue::Object(r) if r > 0 => Some(r),
+                                _ => None,
+                            })
+                    });
+                if let Some(model_export) = model_ref {
+                    let pkg = defs.packages().get(level.package);
+                    volume_added = append_volume_brush_model(
+                        pkg,
+                        export,
+                        model_export,
+                        location,
+                        source,
+                        &level.name,
+                        brushes,
+                        census,
+                    );
+                }
+            }
+
+            if volume_added > 0 {
+                census.blocking_volumes = census.blocking_volumes.saturating_add(1);
+                extra_source_labels.insert(source, format!("BlockingVolume {}:{path}", level.name));
+                *next_source = next_source.saturating_add(1);
+            }
         }
     }
 }
@@ -1679,5 +2431,395 @@ mod tests {
                 "{map_name}: all emitted brushes must have finite bounds"
             );
         }
+    }
+
+    /// Synthetic test for cooked UE3 `BlockingVolume` and `WillowBlockingVolume` collision extraction:
+    /// verifies active volumes block pawn sweeps, while `COLLIDE_NoCollision` (enum or byte), `COLLIDE_TouchAll`,
+    /// `bBlockActors=false`, `bCollideActors=false`, `bEnabled=false`, non-blocking `BrushComponent`,
+    /// `DynamicBlockingVolume`, `PathBlockingVolume`, `TriggerVolume`, unsupported non-identity `Rotation`,
+    /// and excluded sublevels NEVER create invisible walls. Also verifies `walk_default()` stays unaffected.
+    #[test]
+    fn blocking_volume_extraction_filters_inactive_non_blocking_and_dynamic_volumes() {
+        let core_bytes = {
+            let mut d = Declarations::new(&["Float", "Int"]);
+            let object = d.cls("Object", 0);
+            d.default_object(object, "Object");
+            let vector = d.struct_in(object, "Vector", 0, None);
+            for f in ["Z", "Y", "X"] {
+                d.prop("Float", vector, f, 0);
+            }
+            let rotator = d.struct_in(object, "Rotator", 0, None);
+            for f in ["Roll", "Yaw", "Pitch"] {
+                d.prop("Int", rotator, f, 0);
+            }
+            let component = d.cls("Component", object);
+            d.default_object(component, "Component");
+            d.build()
+        };
+
+        let engine_bytes = {
+            let mut d = Declarations::new(&["Bool", "Byte", "Float", "Struct", "Object"]);
+            let core = d.p.add_import("Core", "Package", 0, "Core");
+            let object = d.p.add_import("Core", "Class", core, "Object");
+            let component = d.p.add_import("Core", "Class", core, "Component");
+            let vector = d.p.add_import("Core", "ScriptStruct", object, "Vector");
+            let rotator = d.p.add_import("Core", "ScriptStruct", object, "Rotator");
+
+            let actor = d.cls("Actor", object);
+            d.prop("Bool", actor, "bCollideActors", 0);
+            d.prop("Bool", actor, "bBlockActors", 0);
+            d.prop("Bool", actor, "bEnabled", 0);
+            d.prop("Byte", actor, "CollisionType", 0);
+            d.prop("Struct", actor, "Location", vector);
+            d.prop("Struct", actor, "Rotation", rotator);
+            d.prop("Float", actor, "DrawScale", 0);
+            d.prop("Struct", actor, "DrawScale3D", vector);
+            let mut actor_cdo = ints(&[0]);
+            actor_cdo.extend(d.p.bool_tag("bCollideActors", false));
+            actor_cdo.extend(d.p.bool_tag("bBlockActors", false));
+            actor_cdo.extend(d.p.bool_tag("bEnabled", true));
+            actor_cdo.extend(d.p.byte_tag("CollisionType", 0));
+            actor_cdo.extend(d.p.float_tag("DrawScale", 1.0));
+            actor_cdo.extend(d.p.struct_tag("DrawScale3D", "Vector", &f32s(&[1.0, 1.0, 1.0])));
+            actor_cdo.extend_from_slice(&d.none);
+            d.p.add_export(actor, "Default__Actor", actor_cdo);
+
+            let actor_comp = d.cls("ActorComponent", component);
+            d.default_object(actor_comp, "ActorComponent");
+            let prim = d.cls("PrimitiveComponent", actor_comp);
+            for flag in ["CollideActors", "BlockActors", "BlockNonZeroExtent"] {
+                d.prop("Bool", prim, flag, 0);
+            }
+            let mut prim_cdo = ints(&[0]);
+            for flag in ["CollideActors", "BlockActors", "BlockNonZeroExtent"] {
+                prim_cdo.extend(d.p.bool_tag(flag, true));
+            }
+            prim_cdo.extend_from_slice(&d.none);
+            d.p.add_export(prim, "Default__PrimitiveComponent", prim_cdo);
+
+            let brush_comp = d.cls("BrushComponent", prim);
+            d.default_object(brush_comp, "BrushComponent");
+
+            let brush = d.cls("Brush", actor);
+            d.default_object(brush, "Brush");
+            let volume = d.cls("Volume", brush);
+            d.default_object(volume, "Volume");
+
+            let blocking = d.cls("BlockingVolume", volume);
+            let mut blocking_cdo = ints(&[0]);
+            blocking_cdo.extend(d.p.bool_tag("bCollideActors", true));
+            blocking_cdo.extend(d.p.bool_tag("bBlockActors", true));
+            blocking_cdo.extend(d.p.bool_tag("bEnabled", true));
+            blocking_cdo.extend(d.p.byte_tag("CollisionType", 2)); // COLLIDE_BlockAll
+            blocking_cdo.extend_from_slice(&d.none);
+            d.p.add_export(blocking, "Default__BlockingVolume", blocking_cdo);
+
+            let dynamic_bv = d.cls("DynamicBlockingVolume", blocking);
+            let mut dyn_cdo = ints(&[0]);
+            dyn_cdo.extend(d.p.bool_tag("bCollideActors", true));
+            dyn_cdo.extend(d.p.bool_tag("bBlockActors", true));
+            dyn_cdo.extend_from_slice(&d.none);
+            d.p.add_export(dynamic_bv, "Default__DynamicBlockingVolume", dyn_cdo);
+
+            let path_bv = d.cls("PathBlockingVolume", blocking);
+            let mut path_cdo = ints(&[0]);
+            path_cdo.extend(d.p.bool_tag("bCollideActors", false));
+            path_cdo.extend(d.p.bool_tag("bBlockActors", false));
+            path_cdo.extend_from_slice(&d.none);
+            d.p.add_export(path_bv, "Default__PathBlockingVolume", path_cdo);
+
+            let trigger_vol = d.cls("TriggerVolume", volume);
+            d.default_object(trigger_vol, "TriggerVolume");
+
+            for (name, sup) in [("World", object), ("Level", object)] {
+                let cls = d.cls(name, sup);
+                d.default_object(cls, name);
+            }
+            d.build()
+        };
+
+        let willow_bytes = {
+            let mut d = Declarations::new(&["Bool"]);
+            let engine = d.p.add_import("Core", "Package", 0, "Engine");
+            let blocking = d.p.add_import("Core", "Class", engine, "BlockingVolume");
+            let wbv = d.cls("WillowBlockingVolume", blocking);
+            let mut wbv_cdo = ints(&[0]);
+            wbv_cdo.extend(d.p.bool_tag("bCollideActors", true));
+            wbv_cdo.extend(d.p.bool_tag("bBlockActors", true));
+            wbv_cdo.extend(d.p.bool_tag("bEnabled", true));
+            wbv_cdo.extend_from_slice(&d.none);
+            d.p.add_export(wbv, "Default__WillowBlockingVolume", wbv_cdo);
+            d.build()
+        };
+
+        // Helper building a 60x200x200 local KConvexElem centered at (0, 0, 100).
+        let convex_agg_tag = |p: &mut PackageBuilder| -> Vec<u8> {
+            let mut verts = Vec::new();
+            for corner in 0..8u32 {
+                let x = if corner & 4 == 0 { -30.0f32 } else { 30.0 };
+                let y = if corner & 2 == 0 { -100.0f32 } else { 100.0 };
+                let z = if corner & 1 == 0 { 0.0f32 } else { 200.0 };
+                verts.extend(f32s(&[x, y, z]));
+            }
+            let mut elem = Vec::new();
+            elem.extend(p.array_tag("VertexData", 8, &verts));
+            let mut elem_box = Vec::new();
+            elem_box.extend(f32s(&[-30.0, -100.0, 0.0]));
+            elem_box.extend(f32s(&[30.0, 100.0, 200.0]));
+            elem_box.push(1u8); // IsValid = 1
+            elem.extend(p.struct_tag("ElemBox", "Box", &elem_box));
+            elem.extend(p.none());
+            let mut agg = Vec::new();
+            agg.extend(p.array_tag("ConvexElems", 1, &elem));
+            agg.extend(p.none());
+            p.struct_tag("BrushAggGeom", "KAggregateGeom", &agg)
+        };
+
+        // Helper building a 60x200x200 local KBoxElem centered at (0, 0, 100).
+        let box_agg_tag = |p: &mut PackageBuilder| -> Vec<u8> {
+            let tm = [
+                [1.0f32, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 100.0, 1.0],
+            ];
+            let mut m = Vec::new();
+            for row in tm {
+                m.extend(plane(row));
+            }
+            let mut box_elem = Vec::new();
+            box_elem.extend(p.struct_tag("TM", "Matrix", &m));
+            box_elem.extend(p.float_tag("X", 60.0));
+            box_elem.extend(p.float_tag("Y", 200.0));
+            box_elem.extend(p.float_tag("Z", 200.0));
+            box_elem.extend(p.none());
+            let mut agg = Vec::new();
+            agg.extend(p.array_tag("BoxElems", 1, &box_elem));
+            agg.extend(p.none());
+            p.struct_tag("BrushAggGeom", "KAggregateGeom", &agg)
+        };
+
+        let make_level_pkg = |include_all_cases: bool| -> Vec<u8> {
+            let mut p = PackageBuilder::new_empty();
+            p.names(["None"]);
+            let engine = p.add_import("Core", "Package", 0, "Engine");
+            let willow = p.add_import("Core", "Package", 0, "WillowGame");
+            let cls_world = p.add_import("Core", "Class", engine, "World");
+            let cls_level = p.add_import("Core", "Class", engine, "Level");
+            let cls_bv = p.add_import("Core", "Class", engine, "BlockingVolume");
+            let cls_wbv = p.add_import("Core", "Class", willow, "WillowBlockingVolume");
+            let cls_dbv = p.add_import("Core", "Class", engine, "DynamicBlockingVolume");
+            let cls_pbv = p.add_import("Core", "Class", engine, "PathBlockingVolume");
+            let cls_trig = p.add_import("Core", "Class", engine, "TriggerVolume");
+            let cls_bc = p.add_import("Core", "Class", engine, "BrushComponent");
+
+            let world = p.add_export(cls_world, "TheWorld", vec![0u8; 4]);
+            let mut lvl_exp = Export::new(cls_level, "PersistentLevel", vec![0u8; 4]);
+            lvl_exp.outer = world;
+            let level = p.add_export_with(lvl_exp);
+
+            let add_volume = |p: &mut PackageBuilder,
+                              cls: i32,
+                              name: &str,
+                              loc: [f32; 3],
+                              extra_actor_tags: Vec<u8>,
+                              comp_block_nz: bool,
+                              use_box_elem: bool| {
+                let actor_exp = p.add_export(cls, name, Vec::new());
+                p.set_outer(actor_exp, level);
+                let mut comp_body = vec![0u8; 8];
+                comp_body.extend(p.bool_tag("CollideActors", true));
+                comp_body.extend(p.bool_tag("BlockActors", true));
+                comp_body.extend(p.bool_tag("BlockNonZeroExtent", comp_block_nz));
+                let agg = if use_box_elem {
+                    box_agg_tag(p)
+                } else {
+                    convex_agg_tag(p)
+                };
+                comp_body.extend(agg);
+                comp_body.extend(p.none());
+                let mut comp_exp = Export::new(cls_bc, &format!("BrushComponent_{name}"), comp_body);
+                comp_exp.outer = actor_exp;
+                let comp_ref = p.add_export_with(comp_exp);
+
+                let mut actor_body = vec![0u8; 26];
+                actor_body.extend(p.struct_tag("Location", "Vector", &f32s(&loc)));
+                actor_body.extend(p.object_tag("BrushComponent", comp_ref));
+                actor_body.extend(extra_actor_tags);
+                actor_body.extend(p.none());
+                p.set_payload(actor_exp, actor_body);
+            };
+
+            if !include_all_cases {
+                // Single active blocking volume inside an excluded sublevel (at x = 5000).
+                let mut tags = p.bool_tag("bCollideActors", true);
+                tags.extend(p.bool_tag("bBlockActors", true));
+                add_volume(&mut p, cls_bv, "BlockingVolume_ExcludedSub", [5000.0, 0.0, 0.0], tags, true, false);
+                return p.build();
+            }
+
+            // 1. Active Engine.BlockingVolume (ConvexElem) at x = 200 -> MUST BLOCK.
+            let mut t1 = p.bool_tag("bCollideActors", true);
+            t1.extend(p.bool_tag("bBlockActors", true));
+            add_volume(&mut p, cls_bv, "BlockingVolume_ActiveConvex", [200.0, 0.0, 0.0], t1, true, false);
+
+            // 2. Active WillowGame.WillowBlockingVolume (BoxElem) at x = 600 -> MUST BLOCK.
+            let mut t2 = p.bool_tag("bCollideActors", true);
+            t2.extend(p.bool_tag("bBlockActors", true));
+            t2.extend(p.enum_tag("CollisionType", "ECollisionType", "COLLIDE_BlockAll"));
+            add_volume(&mut p, cls_wbv, "WillowBlockingVolume_ActiveBox", [600.0, 0.0, 0.0], t2, true, true);
+
+            // 3. Active Engine.BlockingVolume relying on Default__BlockingVolume CDO flags at x = 1000 -> MUST BLOCK.
+            add_volume(&mut p, cls_bv, "BlockingVolume_CdoDefault", [1000.0, 0.0, 0.0], Vec::new(), true, false);
+
+            // 4. COLLIDE_NoCollision (enum tag) at x = 1400 -> MUST BE SKIPPED.
+            let mut t4 = p.bool_tag("bCollideActors", true);
+            t4.extend(p.bool_tag("bBlockActors", true));
+            t4.extend(p.enum_tag("CollisionType", "ECollisionType", "COLLIDE_NoCollision"));
+            add_volume(&mut p, cls_bv, "BlockingVolume_NoColEnum", [1400.0, 0.0, 0.0], t4, true, false);
+
+            // 5. COLLIDE_NoCollision (raw byte = 1) at x = 1800 -> MUST BE SKIPPED.
+            let t5 = p.byte_tag("CollisionType", 1);
+            add_volume(&mut p, cls_bv, "BlockingVolume_NoColByte", [1800.0, 0.0, 0.0], t5, true, false);
+
+            // 6. COLLIDE_TouchAll at x = 2200 -> MUST BE SKIPPED.
+            let t6 = p.enum_tag("CollisionType", "ECollisionType", "COLLIDE_TouchAll");
+            add_volume(&mut p, cls_bv, "BlockingVolume_TouchAll", [2200.0, 0.0, 0.0], t6, true, false);
+
+            // 7. bBlockActors = false at x = 2600 -> MUST BE SKIPPED.
+            let t7 = p.bool_tag("bBlockActors", false);
+            add_volume(&mut p, cls_bv, "BlockingVolume_BlockFalse", [2600.0, 0.0, 0.0], t7, true, false);
+
+            // 8. bCollideActors = false at x = 3000 -> MUST BE SKIPPED.
+            let t8 = p.bool_tag("bCollideActors", false);
+            add_volume(&mut p, cls_bv, "BlockingVolume_CollideFalse", [3000.0, 0.0, 0.0], t8, true, false);
+
+            // 9. WillowBlockingVolume with bEnabled = false at x = 3400 -> MUST BE SKIPPED.
+            let t9 = p.bool_tag("bEnabled", false);
+            add_volume(&mut p, cls_wbv, "WillowBlockingVolume_Disabled", [3400.0, 0.0, 0.0], t9, true, false);
+
+            // 10. BrushComponent BlockNonZeroExtent = false at x = 3800 -> MUST BE SKIPPED.
+            add_volume(&mut p, cls_bv, "BlockingVolume_CompNoNz", [3800.0, 0.0, 0.0], Vec::new(), false, false);
+
+            // 11. DynamicBlockingVolume (Kismet-toggled) at x = 4200 -> MUST NOT BE EMITTED.
+            add_volume(&mut p, cls_dbv, "DynamicBlockingVolume_Gate", [4200.0, 0.0, 0.0], Vec::new(), true, false);
+
+            // 12. PathBlockingVolume & TriggerVolume at x = 4400 / 4600 -> MUST NOT BE EMITTED.
+            add_volume(&mut p, cls_pbv, "PathBlockingVolume_Nav", [4400.0, 0.0, 0.0], Vec::new(), true, false);
+            add_volume(&mut p, cls_trig, "TriggerVolume_Zone", [4600.0, 0.0, 0.0], Vec::new(), true, false);
+
+            // 13. Non-identity Rotation at x = 4800 -> MUST BE REFUSED (never guessed).
+            let rot_bytes: Vec<u8> = [0i32, 16384, 0].iter().flat_map(|v| v.to_le_bytes()).collect();
+            let t13 = p.struct_tag("Rotation", "Rotator", &rot_bytes);
+            add_volume(&mut p, cls_bv, "BlockingVolume_Rotated", [4800.0, 0.0, 0.0], t13, true, false);
+
+            p.build()
+        };
+
+        let main_bytes = make_level_pkg(true);
+        let excl_bytes = make_level_pkg(false);
+
+        let scratch = std::env::temp_dir().join(format!(
+            "ow-assets-blocking-vol-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&scratch);
+        let files: [(&str, &[u8]); 5] = [
+            ("Core.upk", &core_bytes),
+            ("Engine.upk", &engine_bytes),
+            ("WillowGame.upk", &willow_bytes),
+            ("VolTest_P.upk", &main_bytes),
+            ("VolTest_Outer.upk", &excl_bytes),
+        ];
+        let mut defs = DefStore::from_synthetic(
+            &scratch,
+            &files,
+            IdentityPolicy::FirstInScanOrder,
+            ParityMode::Off,
+        )
+        .expect("synthetic DefStore");
+        let main_pkg = defs
+            .code_mut()
+            .1
+            .load(&PackageName::parse("VolTest_P").unwrap())
+            .expect("load VolTest_P");
+        let excl_pkg = defs
+            .code_mut()
+            .1
+            .load(&PackageName::parse("VolTest_Outer").unwrap())
+            .expect("load VolTest_Outer");
+
+        let mut scene = Scene::empty("VolTest_P", SceneAssets::new(&scratch));
+        scene.levels.push(SceneLevel { name: "VolTest_P".into(), package: main_pkg });
+        scene.levels.push(SceneLevel { name: "VolTest_Outer".into(), package: excl_pkg });
+
+        let mut space = ObjectSpace::new();
+        let pawn = Shape::Cylinder { radius: 30.0, half_height: 80.0 };
+
+        // 1. `walk_default()` keeps blocking volumes disabled (H4 `--walk` baseline untouched).
+        let walk_col = build_with_options(&scene, &mut defs, &mut space, &CollisionOptions::walk_default());
+        assert_eq!(walk_col.census.blocking_volumes, 0);
+        assert_eq!(walk_col.census.blocking_volume_brushes, 0);
+        assert_eq!(walk_col.world.brushes().len(), 0);
+        assert!(walk_col.census.not_yet.iter().any(|(what, _, _)| what == "blocking volumes"));
+
+        // 2. `full_play` (excluding VolTest_Outer) extracts ONLY the 3 active static blocking volumes.
+        let play_col = build_with_options(
+            &scene,
+            &mut defs,
+            &mut space,
+            &CollisionOptions::full_play(vec!["voltest_outer".into()]),
+        );
+        assert_eq!(play_col.census.blocking_volumes, 3, "expected 3 active static blocking volumes");
+        assert_eq!(play_col.census.blocking_volume_brushes, 3);
+        assert_eq!(play_col.census.blocking_volumes_skipped, 7, "7 inactive/filtered blocking volumes skipped");
+        assert_eq!(
+            play_col
+                .census
+                .brushes_refused
+                .get("unsupported blocking volume transform: Rotation")
+                .copied(),
+            Some(1),
+            "rotated volume must be refused rather than guessed"
+        );
+        assert_eq!(play_col.world.brushes().len(), 3);
+        assert!(!play_col.census.not_yet.iter().any(|(what, _, _)| what == "blocking volumes"));
+        let labels = play_col.source_labels(&scene);
+        assert_eq!(labels.len(), 3);
+        assert!(labels.iter().all(|l| l.starts_with("BlockingVolume VolTest_P:")));
+
+        // Active volumes at x = 200, 600, 1000 MUST block pawn sweeps.
+        for &(label, x) in &[
+            ("ActiveConvex", 200.0),
+            ("ActiveBox", 600.0),
+            ("CdoDefault", 1000.0),
+        ] {
+            let hit = play_col.world.trace(&pawn, [x - 150.0, 0.0, 100.0], [x + 150.0, 0.0, 100.0]);
+            assert!(hit.blocked() && hit.fraction < 1.0, "{label} at x={x:?} must block pawn sweep: {hit:?}");
+        }
+
+        // Every filtered, disabled, trigger, dynamic, rotated, and excluded-level volume MUST stay completely passable!
+        for &(label, x) in &[
+            ("NoColEnum", 1400.0),
+            ("NoColByte", 1800.0),
+            ("TouchAll", 2200.0),
+            ("BlockFalse", 2600.0),
+            ("CollideFalse", 3000.0),
+            ("WillowDisabled", 3400.0),
+            ("CompNoNz", 3800.0),
+            ("DynamicGate", 4200.0),
+            ("PathNav", 4400.0),
+            ("TriggerZone", 4600.0),
+            ("RotatedRefused", 4800.0),
+            ("ExcludedSublevel", 5000.0),
+        ] {
+            let hit = play_col.world.trace(&pawn, [x - 150.0, 0.0, 100.0], [x + 150.0, 0.0, 100.0]);
+            assert!(
+                !hit.blocked() && !hit.start_solid && hit.fraction == 1.0,
+                "{label} at x={x:?} must NEVER create an invisible wall: {hit:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&scratch);
     }
 }
