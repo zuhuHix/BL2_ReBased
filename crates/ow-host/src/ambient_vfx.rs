@@ -29,8 +29,12 @@ use ow_package::schema::SchemaTyper;
 
 const LEVEL_PREFIX: &str = "TheWorld.PersistentLevel.";
 
-/// Hard cap on simultaneously tracked world emitters so CPU particle evaluation stays strictly bounded (< 0.1 ms).
-pub const MAX_AMBIENT_EMITTERS: usize = 64;
+/// Hard cap on simultaneously tracked world emitters (raised to 256 so all ~148 Sanctuary emitters stay
+/// retained for camera-distance prioritization instead of alphabetical truncation; **UNVERIFIED**).
+pub const MAX_AMBIENT_EMITTERS: usize = 256;
+/// Hard cap on nearest world emitters evaluated per frame after camera-distance sorting so CPU particle
+/// evaluation stays strictly bounded (< 0.1 ms) while always prioritizing emitters around the player.
+pub const MAX_ACTIVE_EMITTERS_PER_FRAME: usize = 64;
 /// Hard cap on simultaneously rendered ambient particle quads across alpha-blended and additive pipelines
 /// (must stay `<= crate::vfx::MAX_VFX_QUADS`).
 pub const MAX_AMBIENT_QUADS: usize = 768;
@@ -100,6 +104,14 @@ const LOCAL_EMITTER_MAX_DIST: f64 = 3200.0;
 const FIRE_EMITTER_MAX_DIST: f64 = 5500.0;
 /// Vertical offset (uu) above a placed `WillowInteractiveObject` fire barrel's origin for its live flame emitter.
 const FIRE_BARREL_Z_OFFSET: f32 = 55.0;
+/// Vertical offset (uu) below Roland HQ's ceiling-mounted `IO_RolandHQProjector` origin for its cyan
+/// holographic beam volume (`UNVERIFIED` clean-room calibration matching observed `Part_Ep10_Objects` /
+/// `Part_Gen_RaidersRotating` child offsets).
+const ROLAND_PROJECTOR_Z_OFFSET: f32 = -90.0;
+/// Vertical offset (uu) above a placed `CharacterCustomizationMachine` (Quick Change) origin for its cyan
+/// holographic projector shimmer (`UNVERIFIED` clean-room calibration matching observed `Master_CMHolo` /
+/// `Part_HyperionEyeProjector` child offsets).
+const QUICK_CHANGE_HOLO_Z_OFFSET: f32 = 140.0;
 /// Maximum camera distance (uu) at which tall/wide emitters (chimney smoke, hologram beams, snow weather) emit quads.
 const SKYLINE_EMITTER_MAX_DIST: f64 = 6500.0;
 
@@ -456,7 +468,7 @@ impl AmbientVfxState {
                 }
                 if is_interactive {
                     if let Some(em) =
-                        read_fire_barrel_interactive_export(pkg, &level.name, index, &path)
+                        read_interactive_vfx_export(pkg, &level.name, index, &path)
                     {
                         counts.total_discovered += 1;
                         emitters.push(em);
@@ -654,6 +666,50 @@ impl AmbientVfxState {
         };
     }
 
+    /// Returns indices of up to `limit` in-range active world emitters sorted closest-first to `camera_pos`
+    /// (deterministic tie-break on index), so all retained Sanctuary emitters dynamically activate near the
+    /// player within the per-frame CPU and GPU quad budgets.
+    pub fn prioritized_emitters_near(&self, camera_pos: [f32; 3], limit: usize) -> Vec<usize> {
+        if !camera_pos.iter().all(|v| v.is_finite()) || self.emitters.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let cam = [
+            f64::from(camera_pos[0]),
+            f64::from(camera_pos[1]),
+            f64::from(camera_pos[2]),
+        ];
+        let mut near: Vec<(f64, usize)> = self
+            .emitters
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, em)| {
+                let dx = f64::from(em.location[0]) - cam[0];
+                let dy = f64::from(em.location[1]) - cam[1];
+                let dz = f64::from(em.location[2]) - cam[2];
+                let d2 = dx * dx + dy * dy + dz * dz;
+                if !d2.is_finite() {
+                    return None;
+                }
+                let max_d = match em.kind {
+                    AmbientEmitterKind::ChimneySmoke
+                    | AmbientEmitterKind::HologramBeam
+                    | AmbientEmitterKind::Snowfall
+                    | AmbientEmitterKind::BlowingSnow => SKYLINE_EMITTER_MAX_DIST,
+                    AmbientEmitterKind::FireFlame => FIRE_EMITTER_MAX_DIST,
+                    AmbientEmitterKind::SteamVent
+                    | AmbientEmitterKind::ElectricSpark
+                    | AmbientEmitterKind::AmbientDust
+                    | AmbientEmitterKind::Drip => LOCAL_EMITTER_MAX_DIST,
+                };
+                (d2 <= max_d * max_d).then_some((d2, idx))
+            })
+            .collect();
+
+        near.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        near.truncate(limit);
+        near.into_iter().map(|(_, idx)| idx).collect()
+    }
+
     /// Evaluates active ambient particles around `camera_pos` (uu) into strictly bounded
     /// `(alpha_quads, additive_quads)` lists with `alpha_quads.len() + additive_quads.len() <= MAX_AMBIENT_QUADS`.
     ///
@@ -683,38 +739,12 @@ impl AmbientVfxState {
             emit_sunlit_dust_motes(cam, self.elapsed, &mut additive_quads);
         }
 
-        // Order emitters by camera distance (deterministic tie-break on index) so nearby vents/sparks/fires
-        // always take priority under the strict MAX_AMBIENT_QUADS budget.
-        let mut near_emitters: Vec<(f64, usize)> = self
-            .emitters
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, em)| {
-                let dx = f64::from(em.location[0]) - cam[0];
-                let dy = f64::from(em.location[1]) - cam[1];
-                let dz = f64::from(em.location[2]) - cam[2];
-                let d2 = dx * dx + dy * dy + dz * dz;
-                if !d2.is_finite() {
-                    return None;
-                }
-                let max_d = match em.kind {
-                    AmbientEmitterKind::ChimneySmoke
-                    | AmbientEmitterKind::HologramBeam
-                    | AmbientEmitterKind::Snowfall
-                    | AmbientEmitterKind::BlowingSnow => SKYLINE_EMITTER_MAX_DIST,
-                    AmbientEmitterKind::FireFlame => FIRE_EMITTER_MAX_DIST,
-                    AmbientEmitterKind::SteamVent
-                    | AmbientEmitterKind::ElectricSpark
-                    | AmbientEmitterKind::AmbientDust
-                    | AmbientEmitterKind::Drip => LOCAL_EMITTER_MAX_DIST,
-                };
-                (d2 <= max_d * max_d).then_some((d2, idx))
-            })
-            .collect();
+        // Order all retained emitters by camera distance (deterministic tie-break on index) and evaluate
+        // the closest MAX_ACTIVE_EMITTERS_PER_FRAME so nearby vents/sparks/projectors always take priority
+        // under the strict MAX_AMBIENT_QUADS budget.
+        let near_emitters = self.prioritized_emitters_near(camera_pos, MAX_ACTIVE_EMITTERS_PER_FRAME);
 
-        near_emitters.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-
-        for &(_, idx) in &near_emitters {
+        for idx in near_emitters {
             let total_now = alpha_quads.len() + additive_quads.len();
             if total_now >= MAX_AMBIENT_QUADS {
                 break;
@@ -827,6 +857,12 @@ pub fn classify_emitter_template(template: &str) -> Option<AmbientEmitterKind> {
         || lower.contains("dometop")
         || lower.contains("pylonbeam")
         || lower.contains("shield_generator")
+        || lower.contains("holovid")
+        || lower.contains("raidersrotating")
+        || lower.contains("angelrotating")
+        || lower.contains("charactercustomizationmachine")
+        || lower.contains("quickchange")
+        || lower.contains("cmholo")
         || lower.contains("holo")
     {
         return Some(AmbientEmitterKind::HologramBeam);
@@ -1377,10 +1413,13 @@ fn extract_cooked_cascade_profiles(
     profiles
 }
 
-/// Reads a placed `WillowInteractiveObject` export and returns a [`AmbientEmitterKind::FireFlame`] emitter
-/// positioned at the top rim (`Location.Z + FIRE_BARREL_Z_OFFSET * scale`) when its
-/// `InteractiveObjectDefinition` path names a fire barrel (`*FireBarrel*`, e.g. `GD_FireBarrel.IO_FireBarrel`).
-fn read_fire_barrel_interactive_export(
+/// Reads a placed `WillowInteractiveObject` export and returns an ambient emitter when its
+/// `InteractiveObjectDefinition` matches a live VFX prop:
+/// - `*FireBarrel*` -> [`AmbientEmitterKind::FireFlame`] at `Location.Z + FIRE_BARREL_Z_OFFSET * scale`
+/// - `*IO_RolandHQProjector*` -> [`AmbientEmitterKind::HologramBeam`] at `Location.Z + ROLAND_PROJECTOR_Z_OFFSET * scale` (**UNVERIFIED**)
+/// - `*CharacterCustomizationMachine*` / `*QuickChange*` -> [`AmbientEmitterKind::HologramBeam`] at
+///   `Location.Z + QUICK_CHANGE_HOLO_Z_OFFSET * scale` (**UNVERIFIED**)
+fn read_interactive_vfx_export(
     pkg: &Package,
     level_name: &str,
     index: i32,
@@ -1393,9 +1432,16 @@ fn read_fire_barrel_interactive_export(
     }
     let def_ref = prop_object(&tagged.entries, "InteractiveObjectDefinition")?;
     let def_path = pkg.path_of(def_ref).ok()?;
-    if !def_path.to_ascii_lowercase().contains("firebarrel") {
+    let def_lower = def_path.to_ascii_lowercase();
+    let (kind, z_offset) = if def_lower.contains("firebarrel") {
+        (AmbientEmitterKind::FireFlame, FIRE_BARREL_Z_OFFSET)
+    } else if def_lower.contains("rolandhqprojector") {
+        (AmbientEmitterKind::HologramBeam, ROLAND_PROJECTOR_Z_OFFSET)
+    } else if def_lower.contains("charactercustomizationmachine") || def_lower.contains("quickchange") {
+        (AmbientEmitterKind::HologramBeam, QUICK_CHANGE_HOLO_Z_OFFSET)
+    } else {
         return None;
-    }
+    };
     let mut location = prop_vec3(&tagged.entries, "Location")?;
     let rotation = prop_rotator(&tagged.entries, "Rotation").unwrap_or_default();
     let mut scale = prop_float(&tagged.entries, "DrawScale")
@@ -1411,7 +1457,7 @@ fn read_fire_barrel_interactive_export(
         return None;
     }
     let clamped_scale = scale.clamp(0.45, 2.5);
-    location[2] += FIRE_BARREL_Z_OFFSET * clamped_scale;
+    location[2] += z_offset * clamped_scale;
     if !location[2].is_finite() {
         return None;
     }
@@ -1420,7 +1466,7 @@ fn read_fire_barrel_interactive_export(
         level: level_name.to_string(),
         path: path.to_string(),
         template: def_path,
-        kind: AmbientEmitterKind::FireFlame,
+        kind,
         location,
         rotation,
         scale: clamped_scale,
@@ -1939,6 +1985,10 @@ fn emit_electric_sparks(
 
 /// Emits soft rising HDR cyan-blue projector/shield wisps for a `HologramBeam` emitter (**UNVERIFIED** host
 /// approximation, modulated by extracted [`CookedCascadeProfile`] when present).
+///
+/// Roland's HQ `IO_RolandHQProjector` and the Quick Change `CharacterCustomizationMachine` emit a tighter,
+/// vertically stacked cyan holographic beam shimmer column so close-range inspection shows crisp cyan scan
+/// wisps (**UNVERIFIED** host calibration).
 fn emit_hologram_beam(
     em: &AmbientEmitter,
     profile: Option<&CookedCascadeProfile>,
@@ -1947,6 +1997,18 @@ fn emit_hologram_beam(
     max_quads: usize,
     out: &mut Vec<AmbientQuad>,
 ) {
+    let tpl_lower = em.template.to_ascii_lowercase();
+    let is_roland_projector =
+        tpl_lower.contains("rolandhqprojector") || tpl_lower.contains("holovid");
+    let is_quick_change = tpl_lower.contains("charactercustomizationmachine")
+        || tpl_lower.contains("quickchange")
+        || tpl_lower.contains("cmholo");
+
+    if is_roland_projector || is_quick_change {
+        emit_cyan_projector_shimmer(em, profile, cam, elapsed, max_quads, is_roland_projector, out);
+        return;
+    }
+
     let scale = f64::from(em.scale);
     let period = cascade_period(profile, 3.2, 0.8, 10.0);
     let wisps = cascade_particle_count(profile, 6, 3, 12, period);
@@ -1998,6 +2060,115 @@ fn emit_hologram_beam(
             AmbientQuadShape::HoloWisp,
             AmbientBlend::Additive,
             (f64::from(elapsed) * 1.4 + phase_off * 6.0) as f32,
+            cam,
+        );
+    }
+}
+
+/// Clean-room cyan holographic beam shimmer for Roland's HQ `IO_RolandHQProjector` and the Quick Change
+/// `CharacterCustomizationMachine` (**UNVERIFIED** host visual calibration).
+fn emit_cyan_projector_shimmer(
+    em: &AmbientEmitter,
+    profile: Option<&CookedCascadeProfile>,
+    cam: [f64; 3],
+    elapsed: f32,
+    max_quads: usize,
+    is_roland_projector: bool,
+    out: &mut Vec<AmbientQuad>,
+) {
+    let scale = f64::from(em.scale);
+    let t = f64::from(elapsed);
+    let column_layers: usize = if is_roland_projector { 5 } else { 4 };
+    let shimmer_wisps: usize = if is_roland_projector { 5 } else { 4 };
+    let total_target = (column_layers + shimmer_wisps).min(max_quads);
+    if total_target == 0 {
+        return;
+    }
+
+    let base_alpha = cascade_alpha(profile, 0.46, 0.78);
+    let beam_height = if is_roland_projector { 120.0 } else { 96.0 } * scale;
+    let base_rgb = if is_roland_projector {
+        [0.24_f32, 1.55, 2.60]
+    } else {
+        [0.32_f32, 1.65, 2.45]
+    };
+    let rgb = cascade_color_rgb(profile, base_rgb, true, 3.5);
+
+    // 1. Vertical glowing cyan beam core discs with subtle scanline pulse.
+    let core_count = column_layers.min(total_target);
+    for i in 0..core_count {
+        let frac = (i as f64 + 0.5) / column_layers as f64;
+        let dz = (frac - 0.5) * beam_height;
+        let pulse = 0.78 + 0.22 * sin_f64(t * 3.4 + frac * std::f64::consts::TAU + hash_unit(em.seed, i as u32));
+        let pos = [
+            em.location[0],
+            em.location[1],
+            (f64::from(em.location[2]) + dz) as f32,
+        ];
+        let dist = sqrt_f64(dist_sq_3(pos, cam));
+        let near_fade = smoothstep_f64(28.0, 88.0, dist);
+        let far_fade = 1.0 - smoothstep_f64(2400.0, SKYLINE_EMITTER_MAX_DIST, dist);
+        let cone_profile = if is_roland_projector {
+            // Ceiling projector widens downward toward Roland's tactical map table.
+            1.25 - 0.55 * frac
+        } else {
+            // Quick Change pedestal widens upward from the front emitter pad.
+            0.70 + 0.55 * frac
+        };
+        let alpha = (base_alpha * 0.72 * pulse * near_fade * far_fade) as f32;
+        if alpha <= 0.005 {
+            continue;
+        }
+        let half_size = ((20.0 + 18.0 * cone_profile) * pow_f64(scale, 0.6)) as f32;
+        push_ambient_quad(
+            out,
+            pos,
+            half_size,
+            0.0,
+            [rgb[0], rgb[1], rgb[2], alpha],
+            AmbientQuadShape::HoloWisp,
+            AmbientBlend::Additive,
+            (t * 2.2 + frac * 6.0) as f32,
+            cam,
+        );
+    }
+
+    // 2. Orbiting rising holographic shimmer motes along the beam envelope.
+    let wisp_count = total_target.saturating_sub(core_count);
+    let period = cascade_period(profile, 2.6, 0.8, 8.0);
+    let t_base = t / period;
+    for i in 0..wisp_count {
+        let salt = (i as u32).wrapping_mul(41).wrapping_add(101);
+        let phase_off = i as f64 / shimmer_wisps as f64;
+        let u = (t_base + phase_off).rem_euclid(1.0);
+        let p_seed = em.seed.wrapping_add(salt);
+
+        let orbit_ang = u * std::f64::consts::TAU * 1.25 + hash_unit(p_seed, 33) * std::f64::consts::TAU;
+        let radius = (8.0 + 18.0 * (1.0 - 0.35 * u)) * scale;
+        let dz = (u - 0.5) * beam_height;
+        let pos = [
+            (f64::from(em.location[0]) + cos_f64(orbit_ang) * radius) as f32,
+            (f64::from(em.location[1]) + sin_f64(orbit_ang) * radius) as f32,
+            (f64::from(em.location[2]) + dz) as f32,
+        ];
+        let dist = sqrt_f64(dist_sq_3(pos, cam));
+        let near_fade = smoothstep_f64(28.0, 88.0, dist);
+        let far_fade = 1.0 - smoothstep_f64(2400.0, SKYLINE_EMITTER_MAX_DIST, dist);
+        let life_fade = smoothstep_f64(0.0, 0.18, u) * (1.0 - smoothstep_f64(0.72, 1.0, u));
+        let alpha = (base_alpha * life_fade * near_fade * far_fade) as f32;
+        if alpha <= 0.005 {
+            continue;
+        }
+        let half_size = ((9.0 + 8.0 * (1.0 - u * 0.3)) * pow_f64(scale, 0.6)) as f32;
+        push_ambient_quad(
+            out,
+            pos,
+            half_size,
+            0.0,
+            [rgb[0], rgb[1], rgb[2], alpha],
+            AmbientQuadShape::HoloWisp,
+            AmbientBlend::Additive,
+            (t * 2.8 + phase_off * 6.28) as f32,
             cam,
         );
     }
@@ -2928,7 +3099,7 @@ mod tests {
     #[test]
     fn enforces_max_emitters_and_max_ambient_quads_cap() {
         let mut many = Vec::new();
-        for i in 0..150 {
+        for i in 0..(MAX_AMBIENT_EMITTERS + 40) {
             many.push(synthetic_emitter(
                 &format!("Emitter_{i:03}"),
                 "Part_SewerSteam",
@@ -2946,6 +3117,113 @@ mod tests {
             alpha.len() + add.len(),
             MAX_AMBIENT_QUADS
         );
+    }
+
+    #[test]
+    fn camera_sorted_prioritization_retains_148_plus_emitters_and_activates_nearest_cluster() {
+        // Place 160 synthetic emitters across two distant clusters (80 near X=200, 80 near X=5000).
+        // All 160 must be retained (no premature 64-emitter alphabetical truncation), and moving
+        // the camera between clusters must dynamically prioritize whichever cluster is closest.
+        let mut emitters = Vec::with_capacity(160);
+        for i in 0..80 {
+            emitters.push(synthetic_emitter(
+                &format!("A_Near_{i:03}"),
+                "Part_SewerSteam",
+                [200.0 + (i as f32) * 3.0, 0.0, 20.0],
+                AmbientEmitterKind::SteamVent,
+            ));
+        }
+        for i in 0..80 {
+            emitters.push(synthetic_emitter(
+                &format!("Z_Far_{i:03}"),
+                "Part_SewerSteam",
+                [5000.0 + (i as f32) * 3.0, 0.0, 20.0],
+                AmbientEmitterKind::SteamVent,
+            ));
+        }
+        let mut state = AmbientVfxState::from_emitters(emitters, false);
+        assert_eq!(state.emitters().len(), 160, "all 160 emitters (>= 148) must be retained");
+        state.step(0.40);
+
+        // Camera near cluster A -> prioritized indices all belong to cluster A (x < 1000).
+        let prio_a = state.prioritized_emitters_near([100.0, 0.0, 60.0], MAX_ACTIVE_EMITTERS_PER_FRAME);
+        assert_eq!(prio_a.len(), MAX_ACTIVE_EMITTERS_PER_FRAME);
+        assert!(prio_a.iter().all(|&idx| state.emitters()[idx].location[0] < 1000.0));
+        let (alpha_a, add_a) = state.collect_quads([100.0, 0.0, 60.0]);
+        assert!(!alpha_a.is_empty());
+        assert!(alpha_a.len() + add_a.len() <= MAX_AMBIENT_QUADS);
+        assert!(alpha_a.iter().all(|q| q.position[0] < 1000.0));
+
+        // Camera near cluster Z -> prioritized indices all belong to cluster Z (x > 4500),
+        // which would have been permanently lost under the old 64-emitter alphabetical cap!
+        let prio_z = state.prioritized_emitters_near([4900.0, 0.0, 60.0], MAX_ACTIVE_EMITTERS_PER_FRAME);
+        assert_eq!(prio_z.len(), MAX_ACTIVE_EMITTERS_PER_FRAME);
+        assert!(prio_z.iter().all(|&idx| state.emitters()[idx].location[0] > 4500.0));
+        let (alpha_z, add_z) = state.collect_quads([4900.0, 0.0, 60.0]);
+        assert!(!alpha_z.is_empty());
+        assert!(alpha_z.len() + add_z.len() <= MAX_AMBIENT_QUADS);
+        assert!(alpha_z.iter().all(|q| q.position[0] > 4500.0));
+    }
+
+    #[test]
+    fn roland_hq_projector_and_quick_change_emit_cyan_holographic_beam_shimmer() {
+        // Template classification covers Roland HQ Projector and Quick Change Customization Machine.
+        assert_eq!(
+            classify_emitter_template("GD_Episode10Data.InteractiveObjects.IO_RolandHQProjector"),
+            Some(AmbientEmitterKind::HologramBeam)
+        );
+        assert_eq!(
+            classify_emitter_template("GD_GameSystemMachines.InteractiveObjects.CharacterCustomizationMachine"),
+            Some(AmbientEmitterKind::HologramBeam)
+        );
+        assert_eq!(
+            classify_emitter_template("FX_IO_HoloVids.Particles.Holos.Part_HoloVid_Glows_Looping"),
+            Some(AmbientEmitterKind::HologramBeam)
+        );
+        assert_eq!(
+            classify_emitter_template("FX_Shared_Tech.Particles.Part_HyperionEyeProjector"),
+            Some(AmbientEmitterKind::HologramBeam)
+        );
+
+        let roland = synthetic_emitter(
+            "WillowInteractiveObject_0",
+            "GD_Episode10Data.InteractiveObjects.IO_RolandHQProjector",
+            [200.0, 0.0, 120.0],
+            AmbientEmitterKind::HologramBeam,
+        );
+        let quick_change = synthetic_emitter(
+            "WillowInteractiveObject_6",
+            "GD_GameSystemMachines.InteractiveObjects.CharacterCustomizationMachine",
+            [260.0, 40.0, 140.0],
+            AmbientEmitterKind::HologramBeam,
+        );
+
+        let mut a = AmbientVfxState::from_emitters(vec![roland.clone(), quick_change.clone()], false);
+        let mut b = AmbientVfxState::from_emitters(vec![roland, quick_change], false);
+        a.step(0.55);
+        b.step(0.55);
+
+        // Close inspection camera (~120 uu away).
+        let cam = [80.0, 0.0, 120.0];
+        let (alpha_a, add_a) = a.collect_quads(cam);
+        let (alpha_b, add_b) = b.collect_quads(cam);
+        assert!(alpha_a.is_empty() && alpha_b.is_empty());
+        assert_eq!(add_a, add_b, "projector shimmer must be bit-identical across runs");
+        assert!(
+            add_a.len() >= 10,
+            "expected cyan beam core + shimmer wisps from both projectors, got {}",
+            add_a.len()
+        );
+        for q in &add_a {
+            assert_eq!(q.shape, AmbientQuadShape::HoloWisp);
+            assert_eq!(q.blend, AmbientBlend::Additive);
+            assert!(
+                q.color[2] > q.color[1] && q.color[1] > q.color[0],
+                "projector beam shimmer must be cyan-dominant, got {:?}",
+                q.color
+            );
+            assert!(q.half_size > 0.0 && q.color[3] > 0.0);
+        }
     }
 
     #[test]
@@ -3171,9 +3449,9 @@ mod tests {
             }
         }
 
-        // Stress test: 64 mixed snow/blowing-snow/fire emitters + max blizzard intensity stays <= MAX_AMBIENT_QUADS.
+        // Stress test: MAX_AMBIENT_EMITTERS mixed snow/blowing-snow/fire emitters + max blizzard intensity stays <= MAX_AMBIENT_QUADS.
         let mut stress = Vec::new();
-        for i in 0..90 {
+        for i in 0..(MAX_AMBIENT_EMITTERS + 24) {
             let (tpl, kind) = match i % 3 {
                 0 => ("FX_ENV_Weather.Particles.Snow.WeatherSystem_Snow_IceP", AmbientEmitterKind::Snowfall),
                 1 => ("FX_MysteryMeat.Particles.Props.Part_World_Blowing_Snow_LightBlue", AmbientEmitterKind::BlowingSnow),
