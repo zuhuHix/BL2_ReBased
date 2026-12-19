@@ -1006,7 +1006,8 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         let n_down = 0.5 - 0.5 * shaded_n.z;
         let w_up = n_up * n_up;
         let w_down = n_down * n_down;
-        var indirect = w_up * globals.sky_upper.rgb + w_down * globals.sky_lower.rgb;
+        let sky_hemi = w_up * globals.sky_upper.rgb + w_down * globals.sky_lower.rgb;
+        var indirect = sky_hemi;
         if (has_lm) {
             // Exact compiled BL2 BasePass directional lightmap:
             // c0_lin = static/environment bounce (never tinted by GBXDominantLightmapDiffuseColor),
@@ -1038,9 +1039,24 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         // Keep dim/shaded cool-twilight indoor walls in neutral industrial slate-steel (and exterior
         // shadows in arctic slate-blue) instead of double-multiplying blue/indigo lightmaps or dark
         // sky bounce into navy-violet through ACES toe; warm interiors (indirect.r >= indirect.b),
-        // static daytime maps (lightmap_tint == [1,1,1]), and bright outdoor snow stay untouched (UNVERIFIED).
+        // static daytime maps (lightmap_tint == [1,1,1] with non-HDR fog), and bright outdoor snow
+        // stay untouched (UNVERIFIED).
+        let map_hdr_blue_fog = smoothstep(0.60, 1.40, globals.fog_color.b - max(globals.fog_color.r, globals.fog_color.g));
+        // Gentle bounded indirect sky-hemisphere fill floor for `sun_occluded` tunnel/archway
+        // surfaces on HDR-blue height-fog maps (e.g. `Glacial_P` `Tire` / `IceBlock` whose baked
+        // `c0_lin` is ~0.001..0.012): keeps dark rubber treads and ice facets readable in both
+        // twilight and warm sunrise while leaving lit indoor walls (`indirect >= 0.055`),
+        // unoccluded meshes, and non-HDR-fog maps like `Sanctuary_P` untouched (UNVERIFIED).
+        if (has_lm && sun_occluded && map_hdr_blue_fog > 0.0) {
+            let sky_hemi_luma = dot(sky_hemi, vec3<f32>(0.299, 0.587, 0.114));
+            let sky_neutral = mix(sky_hemi, vec3<f32>(sky_hemi_luma), 0.60);
+            let hemi_normal_mod = 0.55 + 0.45 * clamp(n_tangent_z * n_tangent_z, 0.0, 1.0);
+            let fill_floor = min(sky_neutral * 0.25, vec3<f32>(0.055)) * hemi_normal_mod * map_hdr_blue_fog;
+            indirect = max(indirect, fill_floor);
+        }
         let tint_cool = clamp(globals.lightmap_tint.b - globals.lightmap_tint.r, 0.0, 1.0);
-        if (tint_cool > 0.05 && indirect.b > indirect.r) {
+        let cyan_baked_occ = sun_occluded && map_hdr_blue_fog > 0.05 && indirect.b > indirect.r * 2.0;
+        if ((tint_cool > 0.05 || cyan_baked_occ) && indirect.b > indirect.r) {
             let exp_ind = indirect * globals.params.x;
             let ind_peak = max(max(exp_ind.r, exp_ind.g), exp_ind.b);
             let shade_w = 1.0 - smoothstep(0.10, 0.24, ind_peak);
@@ -1224,7 +1240,12 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 // distant horizons (`fog_res.factor >= 0.52`) and static daylight maps (`twilight == 0`)
                 // remain 100% invariant (UNVERIFIED live calibration).
                 let twilight = clamp(globals.lightmap_tint.w, 0.0, 1.0);
-                let near_weight = twilight * (1.0 - smoothstep(0.14, 0.52, fog_res.factor));
+                // Keep near-range tempering & indoor/tunnel attenuation active whenever a Kismet-locked
+                // HDR-blue height-fog layer (`fog_res.color.b >> max(r, g)`) is present, even after
+                // Day/Night advances out of twilight into warm sunrise/daytime (`UNVERIFIED` host guard).
+                let hdr_blue_fog = smoothstep(0.60, 1.40, fog_res.color.b - max(fog_res.color.r, fog_res.color.g));
+                let fog_guard = max(twilight, hdr_blue_fog);
+                let near_weight = fog_guard * (1.0 - smoothstep(0.14, 0.52, fog_res.factor));
                 let exposed_fog = fog_res.color * clamp(globals.params.x, 0.22, 1.0);
                 let blue_excess = max(exposed_fog.b - max(exposed_fog.r, exposed_fog.g), 0.0);
                 let near_fog_rgb = exposed_fog + blue_excess * vec3<f32>(0.02, 0.04, -0.62);
@@ -1429,8 +1450,22 @@ fn apply_twilight_shadow_slate_guard_with_occlusion(
     exposure: f32,
     sun_occluded: bool,
 ) -> [f32; 3] {
+    apply_twilight_shadow_slate_guard_with_fog(indirect, lightmap_tint, exposure, sun_occluded, [0.0, 0.0, 0.0])
+}
+
+/// CPU mirror of the WGSL twilight/sunrise cyan-chromaticity slate guard (`fs_main`, **UNVERIFIED**).
+#[cfg(test)]
+fn apply_twilight_shadow_slate_guard_with_fog(
+    indirect: [f32; 3],
+    lightmap_tint: [f32; 3],
+    exposure: f32,
+    sun_occluded: bool,
+    map_fog_color: [f32; 3],
+) -> [f32; 3] {
+    let map_hdr_blue_fog = smoothstep_f32(0.60, 1.40, map_fog_color[2] - map_fog_color[0].max(map_fog_color[1]));
     let tint_cool = (lightmap_tint[2] - lightmap_tint[0]).clamp(0.0, 1.0);
-    if tint_cool <= 0.05 || indirect[2] <= indirect[0] {
+    let cyan_baked_occ = sun_occluded && map_hdr_blue_fog > 0.05 && indirect[2] > indirect[0] * 2.0;
+    if !(tint_cool > 0.05 || cyan_baked_occ) || indirect[2] <= indirect[0] {
         return indirect;
     }
     let exp_ind = [indirect[0] * exposure, indirect[1] * exposure, indirect[2] * exposure];
@@ -1452,6 +1487,60 @@ fn apply_twilight_shadow_slate_guard_with_occlusion(
         indirect[1] + (safe_g - indirect[1]) * guard_w,
         indirect[2],
     ]
+}
+
+/// CPU mirror of the WGSL bounded indirect sky-hemisphere fill floor for `sun_occluded`
+/// tunnel/archway surfaces on HDR-blue height-fog maps (`fs_main`, **UNVERIFIED**).
+#[cfg(test)]
+fn apply_sun_occluded_sky_fill_floor(
+    indirect: [f32; 3],
+    sky_hemi: [f32; 3],
+    n_tangent_z: f32,
+    sun_occluded: bool,
+    map_fog_color: [f32; 3],
+) -> [f32; 3] {
+    let map_hdr_blue_fog = smoothstep_f32(0.60, 1.40, map_fog_color[2] - map_fog_color[0].max(map_fog_color[1]));
+    if !sun_occluded || map_hdr_blue_fog <= 0.0 {
+        return indirect;
+    }
+    let sky_hemi_luma = 0.299 * sky_hemi[0] + 0.587 * sky_hemi[1] + 0.114 * sky_hemi[2];
+    let hemi_normal_mod = 0.55 + 0.45 * (n_tangent_z * n_tangent_z).clamp(0.0, 1.0);
+    [0, 1, 2].map(|k| {
+        let sky_neutral = sky_hemi[k] + (sky_hemi_luma - sky_hemi[k]) * 0.60;
+        let fill_floor = (sky_neutral * 0.25).min(0.055) * hemi_normal_mod * map_hdr_blue_fog;
+        indirect[k].max(fill_floor)
+    })
+}
+
+/// CPU mirror of the WGSL near-range HDR-blue height-fog guard (`fs_main`), returning
+/// `(fog_rgb, fog_factor, hdr_blue_fog, fog_guard)` (**UNVERIFIED** host guard).
+#[cfg(test)]
+fn eval_near_hdr_blue_fog_guard(
+    twilight: f32,
+    fog_color: [f32; 3],
+    raw_fog_factor: f32,
+    exposure: f32,
+    is_sun_occluded: bool,
+) -> ([f32; 3], f32, f32, f32) {
+    let tw = twilight.clamp(0.0, 1.0);
+    let hdr_blue_fog = smoothstep_f32(0.60, 1.40, fog_color[2] - fog_color[0].max(fog_color[1]));
+    let fog_guard = tw.max(hdr_blue_fog);
+    let near_weight = fog_guard * (1.0 - smoothstep_f32(0.14, 0.52, raw_fog_factor));
+    let exp_clamp = exposure.clamp(0.22, 1.0);
+    let exposed_fog = [
+        fog_color[0] * exp_clamp,
+        fog_color[1] * exp_clamp,
+        fog_color[2] * exp_clamp,
+    ];
+    let blue_excess = (exposed_fog[2] - exposed_fog[0].max(exposed_fog[1])).max(0.0);
+    let near_fog_rgb = [
+        exposed_fog[0] + blue_excess * 0.02,
+        exposed_fog[1] + blue_excess * 0.04,
+        exposed_fog[2] - blue_excess * 0.62,
+    ];
+    let fog_rgb = [0, 1, 2].map(|k| fog_color[k] + (near_fog_rgb[k] - fog_color[k]) * near_weight);
+    let atten = if is_sun_occluded { 1.0 + (0.08 - 1.0) * near_weight } else { 1.0 };
+    (fog_rgb, raw_fog_factor * atten, hdr_blue_fog, fog_guard)
 }
 
 /// CPU mirror of the WGSL `vs_main` gamma-2.2 decode for per-vertex `FLightMap1D` `FColor` samples
@@ -9907,5 +9996,82 @@ mod perf_gpu_tests {
         assert_eq!(t_ref.dynamic_light_count(), 1);
         assert!((t_ref.twilight_weight() - 0.85).abs() < 1e-5);
         assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+    }
+
+    #[test]
+    fn hdr_blue_fog_guard_persists_at_zero_twilight_and_leaves_sanctuary_invariant() {
+        // 1. Warm sunrise (`twilight == 0.0`) with Kismet-locked HDR-blue height fog (`B = 2.648`):
+        //    `hdr_blue_fog` must stay `1.0`, keeping both near-range blue tempering AND
+        //    `sun_occluded` `0.08x` tunnel attenuation active so archway meshes never wash flat blue.
+        let hdr_fog = [0.128f32, 0.390, 2.648];
+        let (occ_rgb, occ_factor, hdr_w, guard_w) =
+            eval_near_hdr_blue_fog_guard(0.0, hdr_fog, 0.093, 0.35, true);
+        assert!(
+            (hdr_w - 1.0).abs() < 1e-5 && (guard_w - 1.0).abs() < 1e-5,
+            "HDR-blue fog must engage fog_guard even at twilight==0: hdr={hdr_w:?} guard={guard_w:?}"
+        );
+        assert!(
+            occ_rgb[2] < 0.65,
+            "near-range HDR blue fog must be tempered far below 2.648, got {occ_rgb:?}"
+        );
+        assert!(
+            occ_factor < 0.01,
+            "sun_occluded near fog factor must stay attenuated ~0.08x (~0.0074), got {occ_factor:?}"
+        );
+        // Distant horizon (`raw_fog_factor >= 0.52`) stays untouched by near tempering.
+        let (far_rgb, far_factor, _, _) =
+            eval_near_hdr_blue_fog_guard(0.0, hdr_fog, 0.65, 0.35, true);
+        assert_eq!(far_rgb, hdr_fog);
+        assert!((far_factor - 0.65).abs() < 1e-5);
+
+        // 2. Non-HDR daylight map (e.g. `Sanctuary_P`, `fog.color.b <= 0.82`, `twilight == 0.0`):
+        //    `hdr_blue_fog == 0.0`, `fog_guard == 0.0` -> 100% invariant.
+        let sanct_fog = [0.42f32, 0.54, 0.82];
+        let (s_rgb, s_factor, s_hdr, s_guard) =
+            eval_near_hdr_blue_fog_guard(0.0, sanct_fog, 0.12, 0.50, true);
+        assert_eq!(s_hdr, 0.0);
+        assert_eq!(s_guard, 0.0);
+        assert_eq!(s_rgb, sanct_fog);
+        assert!((s_factor - 0.12).abs() < 1e-5);
+
+        // 3. Cyan-chromaticity slate guard + bounded sky-hemisphere indirect fill floor on
+        //    `sun_occluded` archway meshes in warm sunrise (`lightmap_tint == [1,1,1]`) vs `Sanctuary_P`.
+        let dark_cyan_c0 = [0.0002f32, 0.0080, 0.0124];
+        let sunrise_sky_hemi = [0.22f32, 0.16, 0.24];
+        let lifted = apply_sun_occluded_sky_fill_floor(dark_cyan_c0, sunrise_sky_hemi, 0.8, true, hdr_fog);
+        assert!(
+            lifted[0] > dark_cyan_c0[0] && lifted[0] <= 0.055 && lifted[2] <= 0.055,
+            "sun_occluded tunnel floor must lift pitch-black crevices within <= 0.055 bound: {lifted:?}"
+        );
+        // Already-lit indoor wall (`>= 0.08`) is completely untouched by the floor.
+        let lit_indoor = [0.18f32, 0.14, 0.10];
+        assert_eq!(
+            apply_sun_occluded_sky_fill_floor(lit_indoor, sunrise_sky_hemi, 1.0, true, hdr_fog),
+            lit_indoor
+        );
+        // `Sanctuary_P` (`fog.color.b <= 0.82`) is 100% untouched by both floor and sunrise cyan guard.
+        assert_eq!(
+            apply_sun_occluded_sky_fill_floor(dark_cyan_c0, sunrise_sky_hemi, 1.0, true, sanct_fog),
+            dark_cyan_c0
+        );
+        let neutral_tint = [1.0f32, 1.0, 1.0];
+        let sunrise_exp = 0.35f32;
+        assert_eq!(
+            apply_twilight_shadow_slate_guard_with_fog(dark_cyan_c0, neutral_tint, sunrise_exp, true, sanct_fog),
+            dark_cyan_c0
+        );
+        // On HDR-blue fog map in warm sunrise (`lightmap_tint == [1,1,1]`), cyan-baked `c0_lin`
+        // (`c0.b > c0.r * 2.0`) is balanced into neutral slate instead of saturated cyan.
+        let guarded_sunrise =
+            apply_twilight_shadow_slate_guard_with_fog(dark_cyan_c0, neutral_tint, sunrise_exp, true, hdr_fog);
+        assert!(
+            guarded_sunrise[0] >= guarded_sunrise[2] * 0.65,
+            "sunrise cyan-baked sun_occluded lightmap must lift to neutral slate: {guarded_sunrise:?}"
+        );
+
+        // 4. Verify WGSL shader source carries the decoupled `hdr_blue_fog` / `fog_guard` tokens.
+        assert!(SHADER.contains("let hdr_blue_fog = smoothstep(0.60, 1.40,"));
+        assert!(SHADER.contains("let fog_guard = max(twilight, hdr_blue_fog);"));
+        assert!(SHADER.contains("let cyan_baked_occ = sun_occluded && map_hdr_blue_fog > 0.05"));
     }
 }
