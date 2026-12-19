@@ -1,4 +1,5 @@
-//! Owner: lane SK2-NATIVE-BL2-SKILLS-MOVIE-PARITY (`lane/sk2-native-bl2-skills-movie-parity`).
+//! Owner: lane SK2-NATIVE-BL2-SKILLS-MOVIE-PARITY (`lane/sk2-native-bl2-skills-movie-parity`);
+//! extended by lane W1-MAYA-SKILLS (`lane/w1-maya-skills-3-tree-parity`).
 //! Native Borderlands 2 Scaleform `UI_StatusMenu.StatusMenu` `"skills"` frame driver for
 //! `ow-host --play` over embedded Ruffle 0.7.1 (`crate::ui::RuffleMoviePlayer`) using
 //! `ow_assets::skill_tree::SkillTreeBundle`.
@@ -26,20 +27,21 @@
 //!   from the player's installed Borderlands 2 packages via `ow_assets::skill_tree`.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use ow_assets::skill_tree::{SkillStatLine, SkillTreeBundle, SkillTreeStrings};
 use ow_ui::movie::{AsValue, MovieError, MovieHandle, MoviePlayer};
 
 use crate::inventory_movie::status_tabs::{
-    MAYA_TREE_COUNT, MayaSkillTreeState, POINTS_PER_TIER, SkillNodeDesc, StatusMenuTab,
-    point_in_rect,
+    MAYA_TREE_COUNT, MayaSkillTreeState, POINTS_PER_TIER, SkillNodeDesc, SkillSpendError,
+    StatusMenuTab, point_in_rect,
 };
 use crate::inventory_movie::escape_flash_html;
 use crate::ui::{ClipBounds, Menu3dTilt, RuffleMoviePlayer};
 
 /// Clean-room verification records cited by this module.
 pub const SKILLS_MOVIE_RECORD: &str =
-    "tools/hud_overlay/skills.js; tools/hud_overlay/skill_info.js; tools/hud_overlay/menu3d.js";
+    "tools/hud_overlay/skills.js; tools/hud_overlay/skill_info.js; tools/hud_overlay/skill_nav.js; tools/hud_overlay/skill_rules.js; tools/hud_overlay/menu3d.js; docs/verification/SKILL_TREE_NAVIGATION.md";
 
 /// Maximum pre-warm frames stepped at 30 fps while booting `StatusMenu.swf` into `"skills"`
 /// (`UNVERIFIED` host bound).
@@ -160,6 +162,467 @@ impl SkillsMovieMetadata {
             points_title: bundle.points_title.clone(),
             portrait_url: bundle.portrait_url.clone(),
             strings: bundle.strings.clone(),
+        }
+    }
+
+    /// Clean synthetic metadata used when installed game packages are unavailable (tests / offline fallback).
+    pub fn synthetic_default() -> Self {
+        let mut strings = SkillTreeStrings::default();
+        strings.next_level = "Next Level".to_string();
+        strings.spend_point = "[Enter] Spend Point".to_string();
+        strings.overview = "[Q] Toggle Overview".to_string();
+        strings.close = "[Escape] Close".to_string();
+        strings.class_mod_bonus = "+%n %s from Class Mod".to_string();
+        strings.class_mod_untrained = "(Requires at least 1 point invested)".to_string();
+        strings.point_singular = "point".to_string();
+        strings.point_plural = "points".to_string();
+        Self {
+            class_name: "SIREN".to_string(),
+            points_title: "SKILL POINTS".to_string(),
+            portrait_url: String::new(),
+            strings,
+        }
+    }
+}
+
+/// Runtime-loaded Maya Skills UI assets: localized metadata, interactive 3-branch tree state,
+/// and converted virtual icon/portrait SWF textures (loaded dynamically from installed BL2 packages
+/// when available, or clean synthetic fallback for tests; `AGENTS.md` rules 1 & 9).
+#[derive(Debug, Clone)]
+pub struct LoadedSkillsRuntime {
+    pub metadata: SkillsMovieMetadata,
+    pub tree: MayaSkillTreeState,
+    pub virtual_assets: BTreeMap<String, Vec<u8>>,
+    pub is_from_installed_packages: bool,
+}
+
+impl LoadedSkillsRuntime {
+    /// Builds runtime Skills assets directly from an extracted [`SkillTreeBundle`].
+    pub fn from_bundle(bundle: &SkillTreeBundle, player_level: u32) -> Self {
+        Self {
+            metadata: SkillsMovieMetadata::from_bundle(bundle),
+            tree: MayaSkillTreeState::from_skill_tree_bundle(bundle, player_level),
+            virtual_assets: bundle.virtual_assets.clone(),
+            is_from_installed_packages: true,
+        }
+    }
+
+    /// Builds a clean synthetic 3-branch (`Motion`, `Harmony`, `Cataclysm`) Skills runtime with zero
+    /// game-derived payloads for tests and package-free fallback sessions.
+    pub fn synthetic_fallback(player_level: u32) -> Self {
+        let mut tree = MayaSkillTreeState::new_maya_fallback(player_level);
+        // Center on Harmony (branch 1) with Phaselock selected, matching `tools/hud_overlay/skills.js:28`.
+        let _ = tree.focus_tree(1);
+        let _ = tree.select_action_skill();
+        Self {
+            metadata: SkillsMovieMetadata::synthetic_default(),
+            tree,
+            virtual_assets: BTreeMap::new(),
+            is_from_installed_packages: false,
+        }
+    }
+
+    /// Loads cooked localized Siren skill names, descriptions, per-grade stat lines, and converted
+    /// icon/portrait SWFs dynamically from `cooked_dir` (and optional `loc_dir`), falling back
+    /// cleanly to [`Self::synthetic_fallback`] if packages are absent or unreadable.
+    pub fn load_from_installed_or_fallback(
+        cooked_dir: Option<&Path>,
+        loc_dir: Option<&Path>,
+        player_level: u32,
+    ) -> Self {
+        if let Some(dir) = cooked_dir
+            && dir.is_dir()
+            && let Ok(bundle) = ow_assets::skill_tree::extract_siren_skill_tree_bundle(dir, loc_dir)
+        {
+            return Self::from_bundle(&bundle, player_level);
+        }
+        Self::synthetic_fallback(player_level)
+    }
+}
+
+/// Directional input matching `SkillTreeGFxObject.Navigate` (`0 = Up`, `1 = Down`, `2 = Left`, `3 = Right`;
+/// `docs/verification/SKILL_TREE_NAVIGATION.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SkillsNavDirection {
+    Up = 0,
+    Down = 1,
+    Left = 2,
+    Right = 3,
+}
+
+/// Unified keyboard & controller actions for the `UI_StatusMenu` `"skills"` screen
+/// (`docs/verification/SKILL_TREE_NAVIGATION.md`; `UNVERIFIED` host mapping).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SkillsInputAction {
+    NavUp,
+    NavDown,
+    NavLeft,
+    NavRight,
+    PrevBranch,
+    NextBranch,
+    SpendPoint,
+    RespecAll,
+    ToggleOverview,
+}
+
+/// Result of dispatching a [`SkillsInputAction`] against [`MayaSkillTreeState`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkillsNavOutcome {
+    Moved,
+    BranchSwitched(usize),
+    Spent { new_rank: u8 },
+    SpendRefused(SkillSpendError),
+    Respecced { refunded_points: u32 },
+    OverviewToggled(bool),
+    Ignored,
+}
+
+/// Per-tier lock and progression visual snapshot for one branch (`0/5/10/15/20/25` cumulative gate).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TierLockVisual {
+    pub tier: usize,
+    pub required_points: u32,
+    pub points_spent: u32,
+    pub unlocked: bool,
+    pub overview_alpha: f64,
+    pub progress_frame: u32,
+}
+
+/// Formats a live skill rank badge (`"N/5"`, `"N/1"`, or boosted Class Mod `"M/5"`) and reports
+/// whether the cyan `overclocked` Class Mod highlight applies (only when `rank > 0 && bonus > 0`).
+pub fn format_rank_badge(rank: u8, bonus: u8, max_rank: u8) -> (String, bool) {
+    let active_bonus = if rank > 0 { bonus } else { 0 };
+    let effective = u16::from(rank) + u16::from(active_bonus);
+    let max_display = max_rank.max(1);
+    (format!("{effective}/{max_display}"), active_bonus > 0)
+}
+
+/// Computes the Scaleform `Cell.SetState` label (`"disabled"`, `"enabled"`, `"some"`, `"maxed"`,
+/// prefixed with `"KillSkill_"` for kill skills; `tools/hud_overlay/skills.js:285-288`; `UNVERIFIED`).
+pub fn cell_visual_state(node: &SkillNodeDesc, tier_unlocked: bool) -> String {
+    let status = if node.rank >= node.max_rank {
+        "maxed"
+    } else if node.rank > 0 {
+        "some"
+    } else if tier_unlocked {
+        "enabled"
+    } else {
+        "disabled"
+    };
+    if node.is_kill_skill {
+        format!("KillSkill_{status}")
+    } else {
+        status.to_string()
+    }
+}
+
+/// Computes tier-lock visual states across all tiers (`0..tier_count`, cumulative `0/5/10/15/20/25`
+/// gates) for `branch_idx` (`0 = Motion`, `1 = Harmony`, `2 = Cataclysm`).
+pub fn branch_tier_lock_visuals(
+    skills: &MayaSkillTreeState,
+    branch_idx: usize,
+) -> Vec<TierLockVisual> {
+    let Some(branch) = skills.branches().get(branch_idx) else {
+        return Vec::new();
+    };
+    let tier_count = branch.tier_count();
+    let spent = branch.points_spent();
+    let progress_frame = branch_progress_frame(skills, branch_idx);
+    (0..tier_count)
+        .map(|tier| {
+            let required_points = branch.tier_required_points(tier);
+            let unlocked = skills.is_tier_unlocked(branch_idx, tier);
+            TierLockVisual {
+                tier,
+                required_points,
+                points_spent: spent,
+                unlocked,
+                overview_alpha: if unlocked { 100.0 } else { OVERVIEW_LOCKED_ALPHA },
+                progress_frame,
+            }
+        })
+        .collect()
+}
+
+/// Grid-aware directional navigation matching `docs/verification/SKILL_TREE_NAVIGATION.md` and
+/// `tools/hud_overlay/skill_nav.js`:
+/// - Ignored while Overview mode (`[Q]`) is active.
+/// - `Up` / `Down`: treats Action Skill (`Phaselock`) as centered at column `1` above tier `0`;
+///   moves one adjacent tier at a time, picking the occupied cell closest to the current column
+///   and breaking equal distances toward the lower-numbered column (`0 < 1 < 2`); returns to
+///   Action Skill when moving `Up` from tier `0`; stops cleanly at tree edges and missing rows.
+///   (Four `Down` presses from Action Skill on Harmony reach tier 3, col 1 as observed in D6b;
+///   tie-breaks and edges remain `UNVERIFIED`.)
+/// - `Left` / `Right`: steps to the nearest occupied cell in the same tier if one exists; at a
+///   branch edge (or on Action Skill), shifts to the adjacent branch (`Motion <-> Harmony <-> Cataclysm`)
+///   without wrapping (`UNVERIFIED` horizontal edge policy).
+pub fn navigate_skills_tree(skills: &mut MayaSkillTreeState, dir: SkillsNavDirection) -> bool {
+    if skills.is_overview_mode() {
+        return false;
+    }
+    let branch_idx = skills.selected_tree().min(MAYA_TREE_COUNT - 1);
+
+    match dir {
+        SkillsNavDirection::Up | SkillsNavDirection::Down => {
+            let branch = &skills.branches()[branch_idx];
+            let tier_count = branch.tier_count();
+            if tier_count == 0 {
+                return false;
+            }
+            let (from_action, current_tier, current_col) = if skills.is_action_skill_selected() {
+                (true, -1isize, 1usize)
+            } else if let Some(node) = branch.nodes.get(skills.cursor_index()) {
+                (false, node.tier as isize, node.column)
+            } else {
+                (true, -1isize, 1usize)
+            };
+
+            let delta = match dir {
+                SkillsNavDirection::Down => 1isize,
+                SkillsNavDirection::Up => -1isize,
+                _ => 0,
+            };
+            let next_tier = current_tier + delta;
+            if next_tier < -1 {
+                return false;
+            }
+            if next_tier == -1 {
+                return if from_action {
+                    false
+                } else {
+                    skills.select_action_skill()
+                };
+            }
+            let target_tier = next_tier as usize;
+            if target_tier >= tier_count {
+                return false;
+            }
+            let Some(best_idx) = nearest_node_in_tier(&branch.nodes, target_tier, current_col) else {
+                return false;
+            };
+            skills.select_node(branch_idx, best_idx)
+        }
+        SkillsNavDirection::Left => {
+            if skills.is_action_skill_selected() {
+                return if branch_idx > 0 {
+                    skills.focus_tree(branch_idx - 1)
+                } else {
+                    false
+                };
+            }
+            let branch = &skills.branches()[branch_idx];
+            let Some(cur) = branch.nodes.get(skills.cursor_index()) else {
+                return false;
+            };
+            let cur_tier = cur.tier;
+            let cur_col = cur.column;
+            if let Some(left_idx) = branch
+                .nodes
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| n.tier == cur_tier && n.column < cur_col)
+                .max_by_key(|(_, n)| n.column)
+                .map(|(i, _)| i)
+            {
+                return skills.select_node(branch_idx, left_idx);
+            }
+            if branch_idx == 0 {
+                return false;
+            }
+            let next_branch = branch_idx - 1;
+            let target_nodes = &skills.branches()[next_branch].nodes;
+            if let Some(best_idx) = rightmost_node_in_tier(target_nodes, cur_tier)
+                .or_else(|| nearest_node_any_tier(target_nodes, cur_tier, 2))
+            {
+                skills.select_node(next_branch, best_idx)
+            } else {
+                skills.focus_tree(next_branch)
+            }
+        }
+        SkillsNavDirection::Right => {
+            if skills.is_action_skill_selected() {
+                return if branch_idx + 1 < MAYA_TREE_COUNT {
+                    skills.focus_tree(branch_idx + 1)
+                } else {
+                    false
+                };
+            }
+            let branch = &skills.branches()[branch_idx];
+            let Some(cur) = branch.nodes.get(skills.cursor_index()) else {
+                return false;
+            };
+            let cur_tier = cur.tier;
+            let cur_col = cur.column;
+            if let Some(right_idx) = branch
+                .nodes
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| n.tier == cur_tier && n.column > cur_col)
+                .min_by_key(|(_, n)| n.column)
+                .map(|(i, _)| i)
+            {
+                return skills.select_node(branch_idx, right_idx);
+            }
+            if branch_idx + 1 >= MAYA_TREE_COUNT {
+                return false;
+            }
+            let next_branch = branch_idx + 1;
+            let target_nodes = &skills.branches()[next_branch].nodes;
+            if let Some(best_idx) = leftmost_node_in_tier(target_nodes, cur_tier)
+                .or_else(|| nearest_node_any_tier(target_nodes, cur_tier, 0))
+            {
+                skills.select_node(next_branch, best_idx)
+            } else {
+                skills.focus_tree(next_branch)
+            }
+        }
+    }
+}
+
+fn nearest_node_in_tier(nodes: &[SkillNodeDesc], tier: usize, target_col: usize) -> Option<usize> {
+    let mut best: Option<(usize, usize, usize)> = None;
+    for (idx, node) in nodes.iter().enumerate() {
+        if node.tier != tier {
+            continue;
+        }
+        let dist = node.column.abs_diff(target_col);
+        let replace = match best {
+            None => true,
+            Some((_, best_dist, best_col)) => {
+                dist < best_dist || (dist == best_dist && node.column < best_col)
+            }
+        };
+        if replace {
+            best = Some((idx, dist, node.column));
+        }
+    }
+    best.map(|(idx, _, _)| idx)
+}
+
+fn leftmost_node_in_tier(nodes: &[SkillNodeDesc], tier: usize) -> Option<usize> {
+    nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| n.tier == tier)
+        .min_by_key(|(_, n)| n.column)
+        .map(|(i, _)| i)
+}
+
+fn rightmost_node_in_tier(nodes: &[SkillNodeDesc], tier: usize) -> Option<usize> {
+    nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| n.tier == tier)
+        .max_by_key(|(_, n)| n.column)
+        .map(|(i, _)| i)
+}
+
+fn nearest_node_any_tier(
+    nodes: &[SkillNodeDesc],
+    target_tier: usize,
+    target_col: usize,
+) -> Option<usize> {
+    let mut best: Option<(usize, usize, usize, usize)> = None;
+    for (idx, node) in nodes.iter().enumerate() {
+        let tdist = node.tier.abs_diff(target_tier);
+        let cdist = node.column.abs_diff(target_col);
+        let replace = match best {
+            None => true,
+            Some((_, best_td, best_cd, best_col)) => {
+                tdist < best_td
+                    || (tdist == best_td
+                        && (cdist < best_cd || (cdist == best_cd && node.column < best_col)))
+            }
+        };
+        if replace {
+            best = Some((idx, tdist, cdist, node.column));
+        }
+    }
+    best.map(|(idx, _, _, _)| idx)
+}
+
+/// Dispatches a keyboard or controller [`SkillsInputAction`] against `skills`, matching
+/// `docs/verification/SKILL_TREE_NAVIGATION.md` (arrows/spend/branch-step ignored in overview;
+/// exiting overview via `ToggleOverview` returns focus to the Action Skill as observed in D20;
+/// `RespecAll` refunds all points and re-focuses the Action Skill).
+pub fn handle_skills_input(
+    skills: &mut MayaSkillTreeState,
+    action: SkillsInputAction,
+) -> SkillsNavOutcome {
+    match action {
+        SkillsInputAction::NavUp => {
+            if navigate_skills_tree(skills, SkillsNavDirection::Up) {
+                SkillsNavOutcome::Moved
+            } else {
+                SkillsNavOutcome::Ignored
+            }
+        }
+        SkillsInputAction::NavDown => {
+            if navigate_skills_tree(skills, SkillsNavDirection::Down) {
+                SkillsNavOutcome::Moved
+            } else {
+                SkillsNavOutcome::Ignored
+            }
+        }
+        SkillsInputAction::NavLeft => {
+            if navigate_skills_tree(skills, SkillsNavDirection::Left) {
+                SkillsNavOutcome::Moved
+            } else {
+                SkillsNavOutcome::Ignored
+            }
+        }
+        SkillsInputAction::NavRight => {
+            if navigate_skills_tree(skills, SkillsNavDirection::Right) {
+                SkillsNavOutcome::Moved
+            } else {
+                SkillsNavOutcome::Ignored
+            }
+        }
+        SkillsInputAction::PrevBranch => {
+            if skills.is_overview_mode() {
+                return SkillsNavOutcome::Ignored;
+            }
+            let cur = skills.selected_tree();
+            if cur > 0 && skills.focus_tree(cur - 1) {
+                SkillsNavOutcome::BranchSwitched(cur - 1)
+            } else {
+                SkillsNavOutcome::Ignored
+            }
+        }
+        SkillsInputAction::NextBranch => {
+            if skills.is_overview_mode() {
+                return SkillsNavOutcome::Ignored;
+            }
+            let cur = skills.selected_tree();
+            if cur + 1 < MAYA_TREE_COUNT && skills.focus_tree(cur + 1) {
+                SkillsNavOutcome::BranchSwitched(cur + 1)
+            } else {
+                SkillsNavOutcome::Ignored
+            }
+        }
+        SkillsInputAction::SpendPoint => {
+            if skills.is_overview_mode() {
+                return SkillsNavOutcome::Ignored;
+            }
+            match skills.allocate_selected() {
+                Ok(new_rank) => SkillsNavOutcome::Spent { new_rank },
+                Err(err) => SkillsNavOutcome::SpendRefused(err),
+            }
+        }
+        SkillsInputAction::RespecAll => {
+            let _ = skills.set_overview_mode(false);
+            let refunded_points = skills.refund_all();
+            let _ = skills.select_action_skill();
+            SkillsNavOutcome::Respecced { refunded_points }
+        }
+        SkillsInputAction::ToggleOverview => {
+            let now_overview = skills.toggle_overview();
+            if !now_overview {
+                // D20 capture review (`SKILL_TREE_NAVIGATION.md`): exiting Q overview returns focus
+                // cleanly to the Action Skill plate.
+                let _ = skills.select_action_skill();
+            }
+            SkillsNavOutcome::OverviewToggled(now_overview)
         }
     }
 }
@@ -565,6 +1028,47 @@ impl Bl2SkillsDriver {
     /// Currently hovered header navigation tab index (`0..5`), if any.
     pub const fn hovered_nav_tab(&self) -> Option<usize> {
         self.hovered_nav_tab
+    }
+
+    /// Replaces the localized display metadata (e.g. after loading installed package strings) and
+    /// forces the next sync to re-push character, points title, and info-box HTML cleanly.
+    pub fn set_metadata(&mut self, meta: SkillsMovieMetadata) {
+        if self.meta != meta {
+            self.meta = meta;
+            self.last_sync_key = None;
+            self.last_class_mod_title = None;
+            self.settle_frames_remaining = self.settle_frames_remaining.max(2);
+        }
+    }
+
+    /// Dispatches a keyboard or controller [`SkillsInputAction`] against `skills` and immediately
+    /// diff-pushes any resulting selection, spend, respec, branch, or overview transition into the
+    /// booted `StatusMenu` movie.
+    pub fn apply_input_and_sync(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        skills: &mut MayaSkillTreeState,
+        action: SkillsInputAction,
+    ) -> Result<SkillsNavOutcome, MovieError> {
+        let outcome = handle_skills_input(skills, action);
+        if self.booted && !matches!(outcome, SkillsNavOutcome::Ignored | SkillsNavOutcome::SpendRefused(_)) {
+            let _ = self.sync_after_advance(player, skills)?;
+        }
+        Ok(outcome)
+    }
+
+    /// Performs a full respec (`refund_all`), exits overview mode if active, returns focus to
+    /// `Phaselock`, and immediately syncs the booted `StatusMenu` movie so locked tier badges and
+    /// progression bars reset cleanly.
+    pub fn sync_respec_state(
+        &mut self,
+        player: &mut RuffleMoviePlayer,
+        skills: &mut MayaSkillTreeState,
+    ) -> Result<u32, MovieError> {
+        match self.apply_input_and_sync(player, skills, SkillsInputAction::RespecAll)? {
+            SkillsNavOutcome::Respecced { refunded_points } => Ok(refunded_points),
+            _ => Ok(0),
+        }
     }
 
     /// Hit-tests `1280x720` stage coordinates `(stage_x, stage_y)` against live projected `getBounds`
@@ -1152,20 +1656,8 @@ impl Bl2SkillsDriver {
 
             for node in &branch.nodes {
                 let open = skills.is_tier_unlocked(branch_idx, node.tier);
-                let status = if node.rank >= node.max_rank {
-                    "maxed"
-                } else if node.rank > 0 {
-                    "some"
-                } else if open {
-                    "enabled"
-                } else {
-                    "disabled"
-                };
-                let state = if node.is_kill_skill {
-                    format!("KillSkill_{status}")
-                } else {
-                    status.to_string()
-                };
+                let state = cell_visual_state(node, open);
+                let is_disabled = !open && node.rank == 0;
                 let cell = Self::cell_path(branch_idx, node.tier, node.column);
                 if self.displayed_cell_states.get(&cell).map(String::as_str) != Some(state.as_str())
                 {
@@ -1185,21 +1677,20 @@ impl Bl2SkillsDriver {
                 }
 
                 // Class Mod bonuses apply once at least 1 skill point is invested.
-                let bonus = if node.rank > 0 {
-                    skills.skill_bonus(&node.id)
-                } else {
-                    0
-                };
-                self.set_bool(player, &format!("{cell}.overclocked._visible"), bonus > 0)?;
-                if status != "disabled" {
-                    let effective_rank = u16::from(node.rank) + u16::from(bonus);
-                    let colour = (bonus > 0).then_some(SKILL_GRADE_BONUS_HEX);
+                let raw_bonus = skills.skill_bonus(&node.id);
+                let (badge_text, overclocked) = format_rank_badge(node.rank, raw_bonus, node.max_rank);
+                self.set_bool(player, &format!("{cell}.overclocked._visible"), overclocked)?;
+                if !is_disabled {
+                    let colour = overclocked.then_some(SKILL_GRADE_BONUS_HEX);
                     self.set_grade_text(
                         player,
                         &format!("{cell}.points"),
-                        &format!("{effective_rank}/{}", node.max_rank),
+                        &badge_text,
                         colour,
                     )?;
+                } else {
+                    // Clear any stale badge left behind when a tier re-locks after a respec.
+                    self.set_string(player, &format!("{cell}.points.htmlText"), "")?;
                 }
             }
         }
@@ -1256,12 +1747,15 @@ impl Bl2SkillsDriver {
             self.displayed_action_state = Some(action_state);
         }
         if grade > 0 || points > 0 {
+            let (action_badge, _) = format_rank_badge(grade, 0, action.max_rank);
             self.set_grade_text(
                 player,
                 &format!("{action_bg}.points"),
-                &format!("{grade}/{}", action.max_rank),
+                &action_badge,
                 None,
             )?;
+        } else {
+            self.set_string(player, &format!("{action_bg}.points.htmlText"), "")?;
         }
         Ok(())
     }
@@ -2398,6 +2892,247 @@ mod tests {
             "driver must fail cleanly after SKILLS_PREWARM_FRAMES when _totalframes == 0"
         );
         assert!(!driver.is_booted());
+    }
+
+    #[test]
+    fn skills_navigation_matches_d6b_vertical_tier_rules_horizontal_branches_and_overview_gate() {
+        // Synthetic 3-branch Maya runtime centered on Harmony (branch 1) with Phaselock selected.
+        let mut runtime = LoadedSkillsRuntime::synthetic_fallback(35);
+        assert!(!runtime.is_from_installed_packages);
+        assert_eq!(runtime.metadata.class_name, "SIREN");
+        assert_eq!(runtime.tree.selected_tree(), 1);
+        assert!(runtime.tree.is_action_skill_selected());
+
+        // Replace Harmony's tiers with Maya's exact column occupancy shape (synthetic IDs only):
+        // T0: {0, 2}, T1: {0, 2}, T2: {0, 1, 2}, T3: {1}, T4: {1}, T5: {1}.
+        // Observed D6b check (SKILL_TREE_NAVIGATION.md): four Down presses from Action Skill on
+        // middle branch land on tier 3, column 1!
+        let skills = &mut runtime.tree;
+        assert_eq!(skills.branches()[0].name, "Motion");
+        assert_eq!(skills.branches()[1].name, "Harmony");
+        assert_eq!(skills.branches()[2].name, "Cataclysm");
+
+        // Configure Harmony Tier 3 to single center node at column 1 to verify D6b 4-Down destination.
+        skills.branches_mut()[1].nodes = vec![
+            SkillNodeDesc {
+                id: "h_t0_c0".into(), name: "H0A".into(), summary: String::new(),
+                description_html: String::new(), icon_url: String::new(), stats_by_grade: vec![],
+                tier: 0, column: 0, max_rank: 5, rank: 0, is_kill_skill: false, is_action_skill: false,
+            },
+            SkillNodeDesc {
+                id: "h_t0_c2".into(), name: "H0B".into(), summary: String::new(),
+                description_html: String::new(), icon_url: String::new(), stats_by_grade: vec![],
+                tier: 0, column: 2, max_rank: 5, rank: 0, is_kill_skill: false, is_action_skill: false,
+            },
+            SkillNodeDesc {
+                id: "h_t1_c0".into(), name: "H1A".into(), summary: String::new(),
+                description_html: String::new(), icon_url: String::new(), stats_by_grade: vec![],
+                tier: 1, column: 0, max_rank: 5, rank: 0, is_kill_skill: false, is_action_skill: false,
+            },
+            SkillNodeDesc {
+                id: "h_t1_c2".into(), name: "H1B".into(), summary: String::new(),
+                description_html: String::new(), icon_url: String::new(), stats_by_grade: vec![],
+                tier: 1, column: 2, max_rank: 5, rank: 0, is_kill_skill: false, is_action_skill: false,
+            },
+            SkillNodeDesc {
+                id: "h_t2_c0".into(), name: "H2A".into(), summary: String::new(),
+                description_html: String::new(), icon_url: String::new(), stats_by_grade: vec![],
+                tier: 2, column: 0, max_rank: 5, rank: 0, is_kill_skill: false, is_action_skill: false,
+            },
+            SkillNodeDesc {
+                id: "h_t2_c1".into(), name: "H2B".into(), summary: String::new(),
+                description_html: String::new(), icon_url: String::new(), stats_by_grade: vec![],
+                tier: 2, column: 1, max_rank: 1, rank: 0, is_kill_skill: false, is_action_skill: false,
+            },
+            SkillNodeDesc {
+                id: "h_t2_c2".into(), name: "H2C".into(), summary: String::new(),
+                description_html: String::new(), icon_url: String::new(), stats_by_grade: vec![],
+                tier: 2, column: 2, max_rank: 5, rank: 0, is_kill_skill: false, is_action_skill: false,
+            },
+            SkillNodeDesc {
+                id: "h_t3_c1".into(), name: "H3Center".into(), summary: String::new(),
+                description_html: String::new(), icon_url: String::new(), stats_by_grade: vec![],
+                tier: 3, column: 1, max_rank: 5, rank: 0, is_kill_skill: false, is_action_skill: false,
+            },
+            SkillNodeDesc {
+                id: "h_t4_c1".into(), name: "H4Kill".into(), summary: String::new(),
+                description_html: String::new(), icon_url: String::new(), stats_by_grade: vec![],
+                tier: 4, column: 1, max_rank: 5, rank: 0, is_kill_skill: true, is_action_skill: false,
+            },
+            SkillNodeDesc {
+                id: "h_t5_c1".into(), name: "H5Cap".into(), summary: String::new(),
+                description_html: String::new(), icon_url: String::new(), stats_by_grade: vec![],
+                tier: 5, column: 1, max_rank: 1, rank: 0, is_kill_skill: false, is_action_skill: false,
+            },
+        ];
+
+        // Up from Action Skill stops at top edge.
+        assert_eq!(handle_skills_input(skills, SkillsInputAction::NavUp), SkillsNavOutcome::Ignored);
+
+        // Four Down presses from Action Skill (virtual col 1):
+        // Down 1 -> Tier 0 tie {0, 2} breaks to col 0; Down 2 -> T1 col 0; Down 3 -> T2 col 0; Down 4 -> T3 col 1!
+        for _ in 0..4 {
+            assert_eq!(handle_skills_input(skills, SkillsInputAction::NavDown), SkillsNavOutcome::Moved);
+        }
+        let landed = skills.selected_skill_desc().expect("selected node");
+        assert_eq!((landed.tier, landed.column, landed.id.as_str()), (3, 1, "h_t3_c1"));
+
+        // Two more Downs reach Capstone (tier 5, col 1); another Down stops at bottom edge.
+        assert_eq!(handle_skills_input(skills, SkillsInputAction::NavDown), SkillsNavOutcome::Moved);
+        assert_eq!(handle_skills_input(skills, SkillsInputAction::NavDown), SkillsNavOutcome::Moved);
+        assert_eq!(skills.selected_skill_desc().unwrap().tier, 5);
+        assert_eq!(handle_skills_input(skills, SkillsInputAction::NavDown), SkillsNavOutcome::Ignored);
+
+        // Navigate back up to Tier 0, then one more Up returns to Action Skill.
+        for _ in 0..5 {
+            assert_eq!(handle_skills_input(skills, SkillsInputAction::NavUp), SkillsNavOutcome::Moved);
+        }
+        assert_eq!(skills.selected_skill_desc().unwrap().tier, 0);
+        assert_eq!(handle_skills_input(skills, SkillsInputAction::NavUp), SkillsNavOutcome::Moved);
+        assert!(skills.is_action_skill_selected());
+
+        // Horizontal intra-tier & cross-branch navigation: Down into Harmony T0 col 0, Right -> T0 col 2,
+        // Right again -> switches into Cataclysm (branch 2) T0 leftmost col 0; Left -> back to Harmony T0 col 2!
+        assert_eq!(handle_skills_input(skills, SkillsInputAction::NavDown), SkillsNavOutcome::Moved);
+        assert_eq!(skills.selected_skill_desc().unwrap().column, 0);
+        assert_eq!(handle_skills_input(skills, SkillsInputAction::NavRight), SkillsNavOutcome::Moved);
+        assert_eq!(skills.selected_skill_desc().unwrap().column, 2);
+        assert_eq!(handle_skills_input(skills, SkillsInputAction::NavRight), SkillsNavOutcome::Moved);
+        assert_eq!(skills.selected_tree(), 2);
+        assert_eq!(skills.selected_skill_desc().unwrap().column, 0);
+        assert_eq!(handle_skills_input(skills, SkillsInputAction::NavLeft), SkillsNavOutcome::Moved);
+        assert_eq!(skills.selected_tree(), 1);
+        assert_eq!(skills.selected_skill_desc().unwrap().column, 2);
+
+        // Overview mode ignores arrows & SpendPoint, and exiting Overview returns focus to Action Skill (D20).
+        assert_eq!(
+            handle_skills_input(skills, SkillsInputAction::ToggleOverview),
+            SkillsNavOutcome::OverviewToggled(true)
+        );
+        assert_eq!(handle_skills_input(skills, SkillsInputAction::NavDown), SkillsNavOutcome::Ignored);
+        assert_eq!(handle_skills_input(skills, SkillsInputAction::NavLeft), SkillsNavOutcome::Ignored);
+        assert_eq!(handle_skills_input(skills, SkillsInputAction::SpendPoint), SkillsNavOutcome::Ignored);
+        assert_eq!(
+            handle_skills_input(skills, SkillsInputAction::ToggleOverview),
+            SkillsNavOutcome::OverviewToggled(false)
+        );
+        assert!(skills.is_action_skill_selected());
+    }
+
+    #[test]
+    fn skills_movie_tier_lock_visuals_rank_badges_and_respec_state_sync() {
+        let swf = build_synthetic_skills_status_menu_swf();
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new("UI_StatusMenu/StatusMenu.swf", swf))
+            .expect("load synthetic skills SWF");
+
+        let mut driver = Bl2SkillsDriver::from_metadata(handle, SkillsMovieMetadata::synthetic_default());
+        let mut skills = MayaSkillTreeState::with_points(30);
+
+        for _ in 0..8 {
+            if driver.tick(&mut player, &skills, 1.0 / 30.0).unwrap() {
+                break;
+            }
+        }
+        assert!(driver.is_booted());
+
+        // Before Phaselock unlock: all 6 Motion tiers are locked and progress frame == 1.
+        let pre_tiers = branch_tier_lock_visuals(&skills, 0);
+        assert_eq!(pre_tiers.len(), 6);
+        assert!(pre_tiers.iter().all(|t| !t.unlocked && t.progress_frame == 1));
+        assert_eq!(
+            pre_tiers.iter().map(|t| t.required_points).collect::<Vec<_>>(),
+            vec![0, 5, 10, 15, 20, 25]
+        );
+
+        // Unlock Phaselock via SpendPoint input action -> ActionSkill 1/1, Motion Tier 0 unlocked.
+        assert_eq!(
+            driver
+                .apply_input_and_sync(&mut player, &mut skills, SkillsInputAction::SpendPoint)
+                .unwrap(),
+            SkillsNavOutcome::Spent { new_rank: 1 }
+        );
+        assert!(skills.action_skill_unlocked());
+        assert_eq!(branch_progress_frame(&skills, 0), PROGRESS_FRAMES[0]);
+
+        // Invest 4 points in Motion Tier 0 -> Tier 1 MUST remain locked (boundary 4 -> locked).
+        assert!(skills.select_node(0, 0));
+        for expected_rank in 1u8..=4 {
+            assert_eq!(
+                driver
+                    .apply_input_and_sync(&mut player, &mut skills, SkillsInputAction::SpendPoint)
+                    .unwrap(),
+                SkillsNavOutcome::Spent { new_rank: expected_rank }
+            );
+        }
+        let at_4 = branch_tier_lock_visuals(&skills, 0);
+        assert!(at_4[0].unlocked);
+        assert!(!at_4[1].unlocked, "tier 1 must remain locked at 4 branch points");
+        assert!(at_4[1].progress_frame > PROGRESS_FRAMES[0] && at_4[1].progress_frame < PROGRESS_FRAMES[1]);
+        assert!(skills.select_node(0, 2)); // Tier 1 node
+        assert_eq!(
+            driver
+                .apply_input_and_sync(&mut player, &mut skills, SkillsInputAction::SpendPoint)
+                .unwrap(),
+            SkillsNavOutcome::SpendRefused(SkillSpendError::TierLocked {
+                required_points: 5,
+                current_points: 4,
+            })
+        );
+
+        // 5th point in Tier 0 unlocks Tier 1 cleanly (boundary 5 -> unlocked)!
+        assert!(skills.select_node(0, 0));
+        assert_eq!(
+            driver
+                .apply_input_and_sync(&mut player, &mut skills, SkillsInputAction::SpendPoint)
+                .unwrap(),
+            SkillsNavOutcome::Spent { new_rank: 5 }
+        );
+        let at_5 = branch_tier_lock_visuals(&skills, 0);
+        assert!(at_5[1].unlocked, "tier 1 must unlock at exactly 5 branch points");
+        assert_eq!(at_5[1].progress_frame, PROGRESS_FRAMES[1]);
+
+        // Spend 1 point in Tier 1 node 2 -> live rank badge renders "1/5".
+        assert!(skills.select_node(0, 2));
+        assert_eq!(
+            driver
+                .apply_input_and_sync(&mut player, &mut skills, SkillsInputAction::SpendPoint)
+                .unwrap(),
+            SkillsNavOutcome::Spent { new_rank: 1 }
+        );
+        match player
+            .get_variable(handle, "skills.Tree1.SkillRow2.Cell1.points.htmlText")
+            .unwrap()
+        {
+            AsValue::String(s) => assert!(s.contains("1/5"), "expected 1/5 badge, got {s}"),
+            other => panic!("expected String htmlText, got {other:?}"),
+        }
+
+        // Format badge helper checks N/5, N/1, and Class Mod boost gating.
+        assert_eq!(format_rank_badge(0, 3, 5), ("0/5".to_string(), false));
+        assert_eq!(format_rank_badge(2, 3, 5), ("5/5".to_string(), true));
+        assert_eq!(format_rank_badge(1, 0, 1), ("1/1".to_string(), false));
+
+        // Respec refunds all 7 spent points (1 Phaselock + 5 T0 + 1 T1), re-locks Tier 1,
+        // resets progress bar to frame 1, returns focus to Phaselock, and clears stale Tier 1 badge!
+        let refunded = driver.sync_respec_state(&mut player, &mut skills).unwrap();
+        assert_eq!(refunded, 7);
+        assert_eq!(skills.available_points(), 30);
+        assert!(!skills.action_skill_unlocked());
+        assert!(skills.is_action_skill_selected());
+        assert_eq!(branch_progress_frame(&skills, 0), 1);
+        assert_eq!(
+            player.get_variable(handle, "rec_pts").unwrap(),
+            AsValue::Number(30.0)
+        );
+        assert_eq!(
+            player
+                .get_variable(handle, "skills.Tree1.SkillRow2.Cell1.points.htmlText")
+                .unwrap(),
+            AsValue::String(String::new()),
+            "respec must clear stale rank badge on re-locked tier cell"
+        );
     }
 
     fn build_minimal_empty_swf_for_boot_budget_test(frame_count: u16) -> Vec<u8> {
