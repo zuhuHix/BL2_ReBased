@@ -878,18 +878,20 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     if (material.flags.w <= 0.5 && emis_scale > 0.0) {
         if (material.mg_flags.x > 0.5 && material.flags.z <= 0.5) {
             if (masks_horiz) {
-                // Master_Creature emissive: gate low-res UV/BC1 mask bleed on `light_mask.b` before
-                // multiplying `p_EmissiveColor` and cap extreme HDR spikes so thin mask seams never
-                // blow out into bright pixelated streaks in close-ups (UNVERIFIED).
-                let emis_mask = smoothstep(0.15, 0.45, light_mask.b) * light_mask.b;
+                // Master_Creature emissive: soften low-res UV/BC1 mask bleed on `light_mask.b` with
+                // a wider quadratic soft-knee ramp before multiplying `p_EmissiveColor` and cap
+                // extreme HDR spikes so thin mask seams never blow out into hard stair-stepped red
+                // squares in close-ups (UNVERIFIED).
+                let mask_b = smoothstep(0.22, 0.72, light_mask.b);
+                let emis_w = mask_b * mask_b;
                 let emis_diff = select(vec3<f32>(1.0), diff_sample.rgb, material.flags.x > 0.5);
                 let raw_mg_emis = max(
-                    material.emissive_and_clip.rgb * emis_diff * emis_mask * emis_scale,
+                    material.emissive_and_clip.rgb * emis_diff * emis_w * emis_scale,
                     vec3<f32>(0.0),
                 );
                 let peak_e = max(raw_mg_emis.r, max(raw_mg_emis.g, raw_mg_emis.b));
-                if (peak_e > 1.2) {
-                    let capped_peak = min(1.2 + (peak_e - 1.2) * 0.25, 2.2);
+                if (peak_e > 0.85) {
+                    let capped_peak = min(0.85 + (peak_e - 0.85) * 0.20, 1.35);
                     emis_rgb = raw_mg_emis * (capped_peak / peak_e);
                 } else {
                     emis_rgb = raw_mg_emis;
@@ -4805,42 +4807,46 @@ pub(crate) mod sky_balance_tests {
             "skinned shader must suppress grazing silhouette double-inking on story actors while keeping interior bevel_ink"
         );
 
-        // 3. Master_Creature light_mask.b smoothstep gating + extreme spike cap.
+        // 3. Master_Creature light_mask.b widened quadratic soft-knee gating + softened peak cap.
         assert!(
-            SHADER.contains("let emis_mask = smoothstep(0.15, 0.45, light_mask.b) * light_mask.b;")
-                && SHADER.contains("let capped_peak = min(1.2 + (peak_e - 1.2) * 0.25, 2.2);"),
-            "Master_Creature emissive must gate low-res mask edges with smoothstep(0.15, 0.45, light_mask.b) and cap spikes"
+            SHADER.contains("let mask_b = smoothstep(0.22, 0.72, light_mask.b);")
+                && SHADER.contains("let emis_w = mask_b * mask_b;")
+                && SHADER.contains("let capped_peak = min(0.85 + (peak_e - 0.85) * 0.20, 1.35);"),
+            "Master_Creature emissive must gate close-up mask seams with smoothstep(0.22, 0.72, light_mask.b)^2 and cap spikes at 1.35"
         );
 
-        // Numeric check of smoothstep(0.15, 0.45, mask_b) gating and spike ceiling.
+        // Numeric check of widened soft-knee smoothstep(0.22, 0.72, mask_b)^2 gating and 1.35 peak cap.
         let smoothstep = |edge0: f32, edge1: f32, x: f32| -> f32 {
             let t = ((x - edge0) / (edge1 - edge0)).clamp(0.0, 1.0);
             t * t * (3.0 - 2.0 * t)
         };
-        let eval_creature_emissive = |emissive_rgb: [f32; 3], mask_b: f32| -> [f32; 3] {
-            let emis_mask = smoothstep(0.15, 0.45, mask_b) * mask_b;
-            let raw = emissive_rgb.map(|c| (c * emis_mask).max(0.0));
+        let eval_creature_emissive = |emissive_rgb: [f32; 3], mask_b_in: f32| -> [f32; 3] {
+            let mask_b = smoothstep(0.22, 0.72, mask_b_in);
+            let emis_w = mask_b * mask_b;
+            let raw = emissive_rgb.map(|c| (c * emis_w).max(0.0));
             let peak = raw[0].max(raw[1]).max(raw[2]);
-            if peak > 1.2 {
-                let capped = (1.2 + (peak - 1.2) * 0.25).min(2.2);
+            if peak > 0.85 {
+                let capped = (0.85 + (peak - 0.85) * 0.20).min(1.35);
                 raw.map(|c| c * (capped / peak))
             } else {
                 raw
             }
         };
 
-        // Low-res mask seam bleed (<= 0.15) produces zero emissive even with high red p_EmissiveColor.
+        // Low-res mask seam bleed (<= 0.22) produces zero emissive even with high red p_EmissiveColor.
         assert_eq!(eval_creature_emissive([18.0, 0.2, 0.1], 0.0), [0.0; 3]);
-        assert_eq!(eval_creature_emissive([18.0, 0.2, 0.1], 0.10), [0.0; 3]);
         assert_eq!(eval_creature_emissive([18.0, 0.2, 0.1], 0.15), [0.0; 3]);
+        assert_eq!(eval_creature_emissive([18.0, 0.2, 0.1], 0.22), [0.0; 3]);
 
-        // Mid-transition ramps smoothly without jumping.
-        let mid = eval_creature_emissive([1.5, 0.2, 0.1], 0.30);
-        assert!(mid[0] > 0.0 && mid[0] < 0.30, "mid ramp got {mid:?}");
+        // Magnified seam-edge transition ramps gently without jumping to bright pixelated squares.
+        let seam_edge = eval_creature_emissive([1.5, 0.2, 0.1], 0.35);
+        assert!(seam_edge[0] > 0.0 && seam_edge[0] < 0.06, "soft knee edge got {seam_edge:?}");
+        let mid = eval_creature_emissive([1.5, 0.2, 0.1], 0.47);
+        assert!((mid[0] - 0.375).abs() < 1e-3, "mid ramp got {mid:?}");
 
-        // Genuine emissive mask (>= 0.45) stays active while extreme spikes cap cleanly at 2.2.
+        // Genuine emissive mask (>= 0.72) stays vivid while extreme spikes cap cleanly at 1.35.
         let spike = eval_creature_emissive([30.0, 1.5, 0.5], 0.85);
-        assert!((spike[0] - 2.2).abs() < 1e-5, "spike peak must cap at 2.2, got {spike:?}");
+        assert!((spike[0] - 1.35).abs() < 1e-5, "spike peak must cap at 1.35, got {spike:?}");
         assert!(spike[0] > spike[1] && spike[1] > spike[2], "cap must preserve hue: {spike:?}");
 
         // Numeric check: lifted twilight fill increases ambient energy by ~+35% on twilight sky
@@ -4957,18 +4963,24 @@ pub(crate) mod sky_balance_tests {
             [px[0], px[1], px[2]]
         };
 
-        // sRGB 95/255 decodes to linear ~0.115 (< 0.15 gate) -> zero red seam streak!
+        // sRGB 95/255 (~0.115 linear) and sRGB 128/255 (~0.216 linear < 0.22 gate) -> zero red seam streak!
         let seam_bleed = render_center(95);
-        // sRGB 220/255 decodes to linear ~0.716 (> 0.45 gate) -> bright genuine red emissive!
+        let jaw_seam_bleed = render_center(128);
+        // sRGB 220/255 decodes to linear ~0.716 (top of soft-knee ramp) -> bright genuine red emissive!
         let true_emis = render_center(220);
         assert_eq!(
             seam_bleed,
             [0, 0, 0],
-            "low-res UV mask edge bleed (linear < 0.15) must emit zero red streak, got {seam_bleed:?}"
+            "low-res UV mask edge bleed (linear < 0.22) must emit zero red streak, got {seam_bleed:?}"
+        );
+        assert_eq!(
+            jaw_seam_bleed,
+            [0, 0, 0],
+            "close-up jaw seam bleed (sRGB 128 -> linear ~0.216 < 0.22) must emit zero red square, got {jaw_seam_bleed:?}"
         );
         assert!(
             true_emis[0] >= 240 && true_emis[1] == 0 && true_emis[2] == 0,
-            "genuine emissive mask (> 0.45) must stay bright red, got {true_emis:?}"
+            "genuine emissive mask (~0.72) must stay bright red, got {true_emis:?}"
         );
         assert!(errors.lock().unwrap().is_empty());
     }

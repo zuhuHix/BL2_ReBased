@@ -188,6 +188,27 @@ pub const DECAL_SURFACE_BIAS_UU: f32 = 1.5;
 /// Sanity upper bound on a projected decal's width/height in UE3 uu (`UNVERIFIED` host guard).
 pub const DECAL_MAX_DIMENSION_UU: f32 = 4_096.0;
 
+/// Projection depth behind `HitLocation` along `-HitNormal` (UE3 uu) when clipping a decal against
+/// opaque wall triangles so walls/panels receive the projection without bleeding onto interior back
+/// walls (`UNVERIFIED` host projection rule).
+const DECAL_CLIP_DEPTH_BACK_UU: f64 = 36.0;
+
+/// Projection depth in front of `HitLocation` along `+HitNormal` (UE3 uu) when clipping a decal
+/// against proud wall trim on the hit face (`UNVERIFIED` host projection rule).
+const DECAL_CLIP_DEPTH_FRONT_UU: f64 = 20.0;
+
+/// Minimum normal alignment `dot(n_surface, hit_normal)` required for a scene triangle to receive a
+/// projected decal so 90-degree corner side walls, floors, and back faces never smear (`UNVERIFIED`).
+const DECAL_CLIP_MIN_NORMAL_DOT: f64 = 0.55;
+
+/// Per-decal upper bound on clipped receiver triangles (`UNVERIFIED` host safety guard).
+const DECAL_MAX_CLIPPED_TRIS: usize = 512;
+
+/// Minimum clipped UV-space coverage fraction (`0..=1`) required to accept clipped static-mesh
+/// receiver geometry instead of falling back to the unclipped quad, preventing a tiny prop/bracket
+/// bolted to a BSP wall from capturing and hiding a large wall decal (`UNVERIFIED` host heuristic).
+const DECAL_CLIP_MIN_COVERAGE: f64 = 0.15;
+
 /// Whether `material` is explicitly allowlisted for `DecalActor` quad projection (default-deny).
 pub fn is_allowlisted_decal_material(material: &str) -> bool {
     let short = strip_package_prefix(material);
@@ -1513,14 +1534,8 @@ impl DrawPlan {
     }
 }
 
-/// Builds a unit decal quad mesh in local XY (`[-0.5, +0.5]^2`, normal `+Z`) with UV tiling/offset.
-fn build_decal_quad_mesh(
-    name: &str,
-    tile_x: f32,
-    tile_y: f32,
-    offset_x: f32,
-    offset_y: f32,
-) -> MeshData {
+/// Sanitizes decal UV tiling/offset parameters (`UNVERIFIED` host guard).
+fn sanitize_decal_uv_params(tile_x: f32, tile_y: f32, offset_x: f32, offset_y: f32) -> (f32, f32, f32, f32) {
     let tx = if tile_x.is_finite() && tile_x.abs() > 1e-4 {
         tile_x
     } else {
@@ -1533,6 +1548,22 @@ fn build_decal_quad_mesh(
     };
     let ox = if offset_x.is_finite() { offset_x } else { 0.0 };
     let oy = if offset_y.is_finite() { offset_y } else { 0.0 };
+    (tx, ty, ox, oy)
+}
+
+/// Builds a unit decal quad mesh in local XY (`[-0.5, +0.5]^2`, normal `+Z`) with UV tiling/offset.
+///
+/// Local `+X` maps to screen-right (`+U`, left-to-right when viewed from outside the wall along `+Z`),
+/// local `+Y` maps to screen-down (`+V`, top-to-bottom), and indices use CCW outward-facing winding
+/// matching `FRONT_FACE = FrontFace::Ccw` (`UNVERIFIED` host projection rule).
+fn build_decal_quad_mesh(
+    name: &str,
+    tile_x: f32,
+    tile_y: f32,
+    offset_x: f32,
+    offset_y: f32,
+) -> MeshData {
+    let (tx, ty, ox, oy) = sanitize_decal_uv_params(tile_x, tile_y, offset_x, offset_y);
     let corners = [
         ([-0.5, -0.5, 0.0], [ox, oy]),
         ([0.5, -0.5, 0.0], [ox + tx, oy]),
@@ -1550,7 +1581,8 @@ fn build_decal_quad_mesh(
     MeshData {
         path: name.to_string(),
         vertices,
-        indices: vec![0, 1, 2, 0, 2, 3],
+        // CCW in screen space (local +X right, local +Y down -> NDC +x right, +y up) when viewed from +Z.
+        indices: vec![0, 3, 2, 0, 2, 1],
         sections: vec![SectionRange {
             first_index: 0,
             index_count: 6,
@@ -1559,12 +1591,45 @@ fn build_decal_quad_mesh(
     }
 }
 
-/// Builds an orthonormal world-space [`Instance`] projecting `decal` onto its hit surface, shifted
-/// forward by [`DECAL_SURFACE_BIAS_UU`] along `hit_normal` to prevent reverse-Z fighting (`UNVERIFIED`).
+/// Orthonormal world-space decal projector frame (`UNVERIFIED` host projection basis).
 ///
-/// Refuses non-allowlisted decal materials (default-deny), non-finite coordinates, degenerate normals,
-/// or out-of-bounds dimensions.
-pub fn build_decal_quad_instance(decal: &DecalProjection) -> Option<Instance> {
+/// `n` points outward from the wall toward the viewer (`HitNormal`), `u` points screen-right
+/// (`+U`, left-to-right), and `v` points screen-down (`+V`, top-to-bottom), so `(u × v) · n == +1`
+/// (proper non-mirrored basis matching `mirrored: false`).
+struct DecalBasis {
+    center_raw: [f64; 3],
+    u: [f64; 3],
+    v: [f64; 3],
+    n: [f64; 3],
+    w: f64,
+    h: f64,
+}
+
+fn dot3_f64(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross3_f64(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn norm3_f64(v: [f64; 3]) -> Option<[f64; 3]> {
+    let l2 = dot3_f64(v, v);
+    if !(l2.is_finite() && l2 > 1e-10) {
+        return None;
+    }
+    let inv = 1.0 / sqrt_f64(l2);
+    Some([v[0] * inv, v[1] * inv, v[2] * inv])
+}
+
+/// Resolves an un-mirrored, upright world-space [`DecalBasis`] from UE3 `DecalComponent` hit vectors
+/// (`HitNormal` outward, `HitBinormal` up, `HitTangent = HitBinormal × HitNormal` screen-left in UE3's
+/// left-handed Z-up frame; `UNVERIFIED` host projection rule).
+fn build_decal_basis(decal: &DecalProjection) -> Option<DecalBasis> {
     if !is_allowlisted_decal_material(&decal.material) {
         return None;
     }
@@ -1584,80 +1649,98 @@ pub fn build_decal_quad_instance(decal: &DecalProjection) -> Option<Instance> {
     {
         return None;
     }
-    let dot3 = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-    let cross3 = |a: [f64; 3], b: [f64; 3]| {
-        [
-            a[1] * b[2] - a[2] * b[1],
-            a[2] * b[0] - a[0] * b[2],
-            a[0] * b[1] - a[1] * b[0],
-        ]
-    };
-    let norm3 = |v: [f64; 3]| -> Option<[f64; 3]> {
-        let l2 = dot3(v, v);
-        if !(l2.is_finite() && l2 > 1e-10) {
-            return None;
-        }
-        let inv = 1.0 / sqrt_f64(l2);
-        Some([v[0] * inv, v[1] * inv, v[2] * inv])
-    };
 
-    let n = norm3(decal.hit_normal.map(f64::from))?;
-    let raw_t = decal.hit_tangent.map(f64::from);
-    let t_dot_n = dot3(raw_t, n);
-    let t_proj = [
-        raw_t[0] - n[0] * t_dot_n,
-        raw_t[1] - n[1] * t_dot_n,
-        raw_t[2] - n[2] * t_dot_n,
-    ];
-    let mut t = norm3(t_proj).or_else(|| {
-        let up = if n[2].abs() > 0.9 {
-            [1.0, 0.0, 0.0]
-        } else {
-            [0.0, 0.0, 1.0]
-        };
-        norm3(cross3(up, n))
-    })?;
+    let n = norm3_f64(decal.hit_normal.map(f64::from))?;
+    // Project `HitBinormal` (wall-up in UE3) orthogonal to `HitNormal`; if missing/degenerate, derive
+    // wall-up from `HitNormal × HitTangent` (matching UE3 `det(T, B, N) = +1`) or world +Z.
     let raw_b = decal.hit_binormal.map(f64::from);
-    let b_dot_n = dot3(raw_b, n);
-    let b_dot_t = dot3(raw_b, t);
+    let b_dot_n = dot3_f64(raw_b, n);
     let b_proj = [
-        raw_b[0] - n[0] * b_dot_n - t[0] * b_dot_t,
-        raw_b[1] - n[1] * b_dot_n - t[1] * b_dot_t,
-        raw_b[2] - n[2] * b_dot_n - t[2] * b_dot_t,
+        raw_b[0] - n[0] * b_dot_n,
+        raw_b[1] - n[1] * b_dot_n,
+        raw_b[2] - n[2] * b_dot_n,
     ];
-    let mut b = norm3(b_proj).or_else(|| norm3(cross3(n, t)))?;
+    let b_up = norm3_f64(b_proj)
+        .or_else(|| {
+            let raw_t = decal.hit_tangent.map(f64::from);
+            let t_dot_n = dot3_f64(raw_t, n);
+            let t_proj = [
+                raw_t[0] - n[0] * t_dot_n,
+                raw_t[1] - n[1] * t_dot_n,
+                raw_t[2] - n[2] * t_dot_n,
+            ];
+            let t_unit = norm3_f64(t_proj)?;
+            norm3_f64(cross3_f64(n, t_unit))
+        })
+        .or_else(|| {
+            let world_up = if n[2].abs() > 0.9 {
+                [1.0, 0.0, 0.0]
+            } else {
+                [0.0, 0.0, 1.0]
+            };
+            let d = dot3_f64(world_up, n);
+            norm3_f64([
+                world_up[0] - n[0] * d,
+                world_up[1] - n[1] * d,
+                world_up[2] - n[2] * d,
+            ])
+        })?;
+
+    // In UE3's left-handed Z-up frame, standing outside the wall looking along `-n` with `b_up` up:
+    //   screen-right (+U) = `n × b_up` (which equals `-HitTangent` for standard UE3 `HitTangent = B × N`),
+    //   screen-down  (+V) = `-b_up`.
+    // This guarantees `(u × v) · n = +1` (non-mirrored, upright left-to-right text).
+    let mut u = norm3_f64(cross3_f64(n, b_up))?;
+    let mut v = [-b_up[0], -b_up[1], -b_up[2]];
 
     if decal.decal_rotation_deg.is_finite() && decal.decal_rotation_deg.abs() > 1e-4 {
+        // Positive `DecalRotation` rolls clockwise around the viewer's line of sight (`-n`),
+        // tilting screen-right (+u) toward screen-down (+v) while keeping `(u × v) · n = +1`.
         let rad = f64::from(decal.decal_rotation_deg) * (std::f64::consts::PI / 180.0);
         let c = cos_f64(rad);
         let s = sin_f64(rad);
-        let t_rot = [
-            t[0] * c + b[0] * s,
-            t[1] * c + b[1] * s,
-            t[2] * c + b[2] * s,
+        let u_rot = [
+            u[0] * c + v[0] * s,
+            u[1] * c + v[1] * s,
+            u[2] * c + v[2] * s,
         ];
-        let b_rot = [
-            -t[0] * s + b[0] * c,
-            -t[1] * s + b[1] * c,
-            -t[2] * s + b[2] * c,
+        let v_rot = [
+            -u[0] * s + v[0] * c,
+            -u[1] * s + v[1] * c,
+            -u[2] * s + v[2] * c,
         ];
-        t = t_rot;
-        b = b_rot;
+        u = u_rot;
+        v = v_rot;
     }
 
-    let w = f64::from(decal.width);
-    let h = f64::from(decal.height);
+    Some(DecalBasis {
+        center_raw: decal.hit_location.map(f64::from),
+        u,
+        v,
+        n,
+        w: f64::from(decal.width),
+        h: f64::from(decal.height),
+    })
+}
+
+/// Builds an orthonormal world-space [`Instance`] projecting `decal` onto its hit surface, shifted
+/// forward by [`DECAL_SURFACE_BIAS_UU`] along `hit_normal` to prevent reverse-Z fighting (`UNVERIFIED`).
+///
+/// Refuses non-allowlisted decal materials (default-deny), non-finite coordinates, degenerate normals,
+/// or out-of-bounds dimensions.
+pub fn build_decal_quad_instance(decal: &DecalProjection) -> Option<Instance> {
+    let basis = build_decal_basis(decal)?;
     let bias = f64::from(DECAL_SURFACE_BIAS_UU);
     let center = [
-        f64::from(decal.hit_location[0]) + n[0] * bias,
-        f64::from(decal.hit_location[1]) + n[1] * bias,
-        f64::from(decal.hit_location[2]) + n[2] * bias,
+        basis.center_raw[0] + basis.n[0] * bias,
+        basis.center_raw[1] + basis.n[1] * bias,
+        basis.center_raw[2] + basis.n[2] * bias,
     ];
     let affine = Affine {
         rows: [
-            [t[0] * w, t[1] * w, t[2] * w],
-            [b[0] * h, b[1] * h, b[2] * h],
-            n,
+            [basis.u[0] * basis.w, basis.u[1] * basis.w, basis.u[2] * basis.w],
+            [basis.v[0] * basis.h, basis.v[1] * basis.h, basis.v[2] * basis.h],
+            basis.n,
         ],
         translation: center,
     };
@@ -1667,9 +1750,283 @@ pub fn build_decal_quad_instance(decal: &DecalProjection) -> Option<Instance> {
     Some(Instance::new(&affine))
 }
 
-/// Appends allowlisted `DecalActor` projection quads to `plan` (default-deny for unverified decal
+fn aabb_overlaps(a: ([f32; 3], [f32; 3]), b: ([f32; 3], [f32; 3])) -> bool {
+    a.0[0] <= b.1[0]
+        && b.0[0] <= a.1[0]
+        && a.0[1] <= b.1[1]
+        && b.0[1] <= a.1[1]
+        && a.0[2] <= b.1[2]
+        && b.0[2] <= a.1[2]
+}
+
+fn clip_poly_plane(
+    src: &[[f64; 3]],
+    dst: &mut Vec<[f64; 3]>,
+    axis: usize,
+    bound: f64,
+    keep_ge: bool,
+) {
+    dst.clear();
+    if src.len() < 3 {
+        return;
+    }
+    let inside = |p: [f64; 3]| if keep_ge { p[axis] >= bound } else { p[axis] <= bound };
+    let mut prev = src[src.len() - 1];
+    let mut prev_in = inside(prev);
+    for &curr in src {
+        let curr_in = inside(curr);
+        if curr_in != prev_in {
+            let denom = curr[axis] - prev[axis];
+            if denom.abs() > 1e-12 {
+                let t = ((bound - prev[axis]) / denom).clamp(0.0, 1.0);
+                let mut hit = [
+                    prev[0] + (curr[0] - prev[0]) * t,
+                    prev[1] + (curr[1] - prev[1]) * t,
+                    prev[2] + (curr[2] - prev[2]) * t,
+                ];
+                hit[axis] = bound;
+                dst.push(hit);
+            }
+        }
+        if curr_in {
+            dst.push(curr);
+        }
+        prev = curr;
+        prev_in = curr_in;
+    }
+}
+
+/// Clips a decal frustum against opaque front-facing wall triangles already in `plan` so wide decals
+/// terminate cleanly at wall corners instead of overhanging into empty air or smearing onto 90-degree
+/// side walls (`UNVERIFIED` host projection rule). Returns `None` when no receiver wall geometry
+/// intersects the frustum (allowing synthetic scenes without walls to fall back to the unit quad).
+fn clip_decal_to_scene_walls(
+    plan: &DrawPlan,
+    base_batches_len: usize,
+    basis: &DecalBasis,
+    tile_x: f32,
+    tile_y: f32,
+    offset_x: f32,
+    offset_y: f32,
+) -> Option<MeshData> {
+    let (tx, ty, ox, oy) = sanitize_decal_uv_params(tile_x, tile_y, offset_x, offset_y);
+    let max_depth = DECAL_CLIP_DEPTH_BACK_UU.max(DECAL_CLIP_DEPTH_FRONT_UU);
+    let half_w = basis.w * 0.5;
+    let half_h = basis.h * 0.5;
+    let mut d_min = [0.0f32; 3];
+    let mut d_max = [0.0f32; 3];
+    for k in 0..3 {
+        let ext = basis.u[k].abs() * half_w
+            + basis.v[k].abs() * half_h
+            + basis.n[k].abs() * max_depth;
+        d_min[k] = (basis.center_raw[k] - ext) as f32;
+        d_max[k] = (basis.center_raw[k] + ext) as f32;
+    }
+    let decal_aabb = (d_min, d_max);
+
+    let bias = f64::from(DECAL_SURFACE_BIAS_UU);
+    let out_normal = [basis.n[0] as f32, basis.n[1] as f32, basis.n[2] as f32];
+    let mut vertices: Vec<Vertex> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+    let mut emitted_tris = 0usize;
+    let mut covered_uv_area = 0.0f64;
+    let mut poly_a: Vec<[f64; 3]> = Vec::with_capacity(12);
+    let mut poly_b: Vec<[f64; 3]> = Vec::with_capacity(12);
+
+    let to_local = |p: [f64; 3]| -> [f64; 3] {
+        let rel = [
+            p[0] - basis.center_raw[0],
+            p[1] - basis.center_raw[1],
+            p[2] - basis.center_raw[2],
+        ];
+        [
+            dot3_f64(rel, basis.u) / basis.w,
+            dot3_f64(rel, basis.v) / basis.h,
+            dot3_f64(rel, basis.n),
+        ]
+    };
+
+    'batches: for batch in &plan.batches[..base_batches_len] {
+        let Some(batch_bounds) = batch.bounds else {
+            continue;
+        };
+        if !aabb_overlaps(batch_bounds, decal_aabb) {
+            continue;
+        }
+        if let Some(slot_id) = batch.key.material
+            && let Some(slot) = plan.slots.get(slot_id as usize)
+            && (slot.sky.is_some() || slot.blend != Blend::Opaque)
+        {
+            continue;
+        }
+        let Some(mesh) = plan.meshes.get(batch.key.mesh as usize) else {
+            continue;
+        };
+        let Some(section) = mesh.sections.get(batch.key.section as usize) else {
+            continue;
+        };
+        let Some(local_bounds) = mesh.local_bounds() else {
+            continue;
+        };
+        let start = section.first_index as usize;
+        let end = start
+            .saturating_add(section.index_count as usize)
+            .min(mesh.indices.len());
+        let sec_indices = &mesh.indices[start..end];
+
+        for inst in &batch.instances {
+            let Some(inst_bounds) = transform_aabb(local_bounds, &inst.world) else {
+                continue;
+            };
+            if !aabb_overlaps(inst_bounds, decal_aabb) {
+                continue;
+            }
+            let nmat = inst.normal;
+            let xf_normal = |vn: [f32; 3]| -> [f64; 3] {
+                [
+                    f64::from(nmat[0][0] * vn[0] + nmat[1][0] * vn[1] + nmat[2][0] * vn[2]),
+                    f64::from(nmat[0][1] * vn[0] + nmat[1][1] * vn[1] + nmat[2][1] * vn[2]),
+                    f64::from(nmat[0][2] * vn[0] + nmat[1][2] * vn[1] + nmat[2][2] * vn[2]),
+                ]
+            };
+
+            for tri in sec_indices.chunks_exact(3) {
+                let (Some(v0), Some(v1), Some(v2)) = (
+                    mesh.vertices.get(tri[0] as usize),
+                    mesh.vertices.get(tri[1] as usize),
+                    mesh.vertices.get(tri[2] as usize),
+                ) else {
+                    continue;
+                };
+                let w0 = inst.world.apply([v0.position[0], v0.position[1], v0.position[2], 1.0]);
+                let w1 = inst.world.apply([v1.position[0], v1.position[1], v1.position[2], 1.0]);
+                let w2 = inst.world.apply([v2.position[0], v2.position[1], v2.position[2], 1.0]);
+                let p0 = [f64::from(w0[0]), f64::from(w0[1]), f64::from(w0[2])];
+                let p1 = [f64::from(w1[0]), f64::from(w1[1]), f64::from(w1[2])];
+                let p2 = [f64::from(w2[0]), f64::from(w2[1]), f64::from(w2[2])];
+
+                let e1 = [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]];
+                let e2 = [p2[0] - p0[0], p2[1] - p0[1], p2[2] - p0[2]];
+                let Some(g_unit) = norm3_f64(cross3_f64(e1, e2)) else {
+                    continue;
+                };
+                // Reject perpendicular walls, floors, ceilings, and steep bevels.
+                if dot3_f64(g_unit, basis.n).abs() < DECAL_CLIP_MIN_NORMAL_DOT {
+                    continue;
+                }
+                // On one-sided walls, also require the outward vertex normal to face `+HitNormal`
+                // so interior back-faces of thin walls never receive the exterior decal.
+                if !batch.key.two_sided {
+                    let n0 = xf_normal(v0.normal);
+                    let n1 = xf_normal(v1.normal);
+                    let n2 = xf_normal(v2.normal);
+                    let avg = [n0[0] + n1[0] + n2[0], n0[1] + n1[1] + n2[1], n0[2] + n1[2] + n2[2]];
+                    if let Some(vn_unit) = norm3_f64(avg) {
+                        if dot3_f64(vn_unit, basis.n) < DECAL_CLIP_MIN_NORMAL_DOT {
+                            continue;
+                        }
+                    } else {
+                        let face_out = if batch.key.mirrored {
+                            g_unit
+                        } else {
+                            [-g_unit[0], -g_unit[1], -g_unit[2]]
+                        };
+                        if dot3_f64(face_out, basis.n) < DECAL_CLIP_MIN_NORMAL_DOT {
+                            continue;
+                        }
+                    }
+                }
+
+                poly_a.clear();
+                poly_a.push(to_local(p0));
+                poly_a.push(to_local(p1));
+                poly_a.push(to_local(p2));
+
+                clip_poly_plane(&poly_a, &mut poly_b, 0, -0.5, true);
+                clip_poly_plane(&poly_b, &mut poly_a, 0, 0.5, false);
+                clip_poly_plane(&poly_a, &mut poly_b, 1, -0.5, true);
+                clip_poly_plane(&poly_b, &mut poly_a, 1, 0.5, false);
+                clip_poly_plane(&poly_a, &mut poly_b, 2, -DECAL_CLIP_DEPTH_BACK_UU, true);
+                clip_poly_plane(&poly_b, &mut poly_a, 2, DECAL_CLIP_DEPTH_FRONT_UU, false);
+
+                if poly_a.len() < 3 {
+                    continue;
+                }
+                // Enforce CCW screen-space winding when viewed from `+n`: since local +X is
+                // screen-right and local +Y is screen-down, CCW in NDC has negative 2D signed area.
+                let mut area2 = 0.0f64;
+                for i in 0..poly_a.len() {
+                    let a = poly_a[i];
+                    let b = poly_a[(i + 1) % poly_a.len()];
+                    area2 += a[0] * b[1] - b[0] * a[1];
+                }
+                if !area2.is_finite() || area2.abs() < 1e-7 {
+                    continue;
+                }
+                covered_uv_area += 0.5 * area2.abs();
+                if area2 > 0.0 {
+                    poly_a.reverse();
+                }
+
+                let Ok(base) = u32::try_from(vertices.len()) else {
+                    break 'batches;
+                };
+                for &[lx, ly, ld] in &poly_a {
+                    let wx = basis.center_raw[0]
+                        + basis.u[0] * (lx * basis.w)
+                        + basis.v[0] * (ly * basis.h)
+                        + basis.n[0] * (ld + bias);
+                    let wy = basis.center_raw[1]
+                        + basis.u[1] * (lx * basis.w)
+                        + basis.v[1] * (ly * basis.h)
+                        + basis.n[1] * (ld + bias);
+                    let wz = basis.center_raw[2]
+                        + basis.u[2] * (lx * basis.w)
+                        + basis.v[2] * (ly * basis.h)
+                        + basis.n[2] * (ld + bias);
+                    let uv = [ox + (lx as f32 + 0.5) * tx, oy + (ly as f32 + 0.5) * ty];
+                    vertices.push(Vertex {
+                        position: [wx as f32, wy as f32, wz as f32],
+                        normal: out_normal,
+                        uv,
+                        lightmap_uv: uv,
+                    });
+                }
+                let m = poly_a.len();
+                for i in 1..(m - 1) {
+                    indices.push(base);
+                    indices.push(base + i as u32);
+                    indices.push(base + (i + 1) as u32);
+                    emitted_tris += 1;
+                    if emitted_tris >= DECAL_MAX_CLIPPED_TRIS {
+                        break 'batches;
+                    }
+                }
+            }
+        }
+    }
+
+    if indices.is_empty() || covered_uv_area < DECAL_CLIP_MIN_COVERAGE {
+        return None;
+    }
+    let index_count = u32::try_from(indices.len()).ok()?;
+    Some(MeshData {
+        path: "OpenWillow.DecalQuad.Clipped".to_string(),
+        vertices,
+        indices,
+        sections: vec![SectionRange {
+            first_index: 0,
+            index_count,
+        }],
+        lightmap_uvs: false,
+    })
+}
+
+/// Appends allowlisted `DecalActor` projection meshes to `plan` (default-deny for unverified decal
 /// materials, skipping any decal whose owning sublevel matches `excluded_levels`; `UNVERIFIED`).
-/// Returns the number of decal quad instances appended.
+/// Clips each decal against intersecting opaque wall triangles in `plan` to avoid corner overhang
+/// and falls back to an outward-facing unit quad when no wall mesh intersects the frustum.
+/// Returns the number of decal instances appended.
 pub fn append_allowlisted_decal_quads(
     plan: &mut DrawPlan,
     decals: &[DecalProjection],
@@ -1678,6 +2035,7 @@ pub fn append_allowlisted_decal_quads(
     if decals.is_empty() {
         return 0;
     }
+    let base_batches_len = plan.batches.len();
     let mut unit_mesh_id: Option<u32> = None;
     let mut slot_by_key: DetMap<(String, String), u32> = DetMap::new();
     let mut grouped: DetMap<(u32, u32), Vec<Instance>> = DetMap::new();
@@ -1693,33 +2051,51 @@ pub fn append_allowlisted_decal_quads(
         if decal.texture.is_empty() {
             continue;
         }
-        let Some(inst) = build_decal_quad_instance(decal) else {
+        let Some(basis) = build_decal_basis(decal) else {
             continue;
         };
-        let default_uv = (decal.tile_x - 1.0).abs() < 1e-4
-            && (decal.tile_y - 1.0).abs() < 1e-4
-            && decal.offset_x.abs() < 1e-4
-            && decal.offset_y.abs() < 1e-4;
-        let mesh_id = if default_uv {
-            *unit_mesh_id.get_or_insert_with(|| {
+        let Some(fallback_inst) = build_decal_quad_instance(decal) else {
+            continue;
+        };
+        let (mesh_id, inst) = if let Some(clipped) = clip_decal_to_scene_walls(
+            plan,
+            base_batches_len,
+            &basis,
+            decal.tile_x,
+            decal.tile_y,
+            decal.offset_x,
+            decal.offset_y,
+        ) {
+            plan.meshes.push(clipped);
+            let id = u32::try_from(plan.meshes.len() - 1).unwrap_or(u32::MAX);
+            (id, Instance::new(&Affine::IDENTITY))
+        } else {
+            let default_uv = (decal.tile_x - 1.0).abs() < 1e-4
+                && (decal.tile_y - 1.0).abs() < 1e-4
+                && decal.offset_x.abs() < 1e-4
+                && decal.offset_y.abs() < 1e-4;
+            let id = if default_uv {
+                *unit_mesh_id.get_or_insert_with(|| {
+                    plan.meshes.push(build_decal_quad_mesh(
+                        "OpenWillow.DecalQuad.Unit",
+                        1.0,
+                        1.0,
+                        0.0,
+                        0.0,
+                    ));
+                    u32::try_from(plan.meshes.len() - 1).unwrap_or(u32::MAX)
+                })
+            } else {
                 plan.meshes.push(build_decal_quad_mesh(
-                    "OpenWillow.DecalQuad.Unit",
-                    1.0,
-                    1.0,
-                    0.0,
-                    0.0,
+                    "OpenWillow.DecalQuad.Tiled",
+                    decal.tile_x,
+                    decal.tile_y,
+                    decal.offset_x,
+                    decal.offset_y,
                 ));
                 u32::try_from(plan.meshes.len() - 1).unwrap_or(u32::MAX)
-            })
-        } else {
-            plan.meshes.push(build_decal_quad_mesh(
-                "OpenWillow.DecalQuad.Tiled",
-                decal.tile_x,
-                decal.tile_y,
-                decal.offset_x,
-                decal.offset_y,
-            ));
-            u32::try_from(plan.meshes.len() - 1).unwrap_or(u32::MAX)
+            };
+            (id, fallback_inst)
         };
         let mat_key = (
             decal.material.to_ascii_lowercase(),
@@ -1765,7 +2141,7 @@ pub fn append_allowlisted_decal_quads(
                 section: 0,
                 material: Some(slot_id),
                 lighting: None,
-                two_sided: true,
+                two_sided: false,
                 mirrored: false,
             },
             instances,
@@ -2165,12 +2541,276 @@ mod l6_7_tests {
         assert!((center[0] - (100.0 - DECAL_SURFACE_BIAS_UU)).abs() < 1e-4);
         assert!((center[1] - 200.0).abs() < 1e-4);
         assert!((center[2] - 50.0).abs() < 1e-4);
-        // Local (+0.5, +0.5, 0) maps to +half_width * tangent (+Y) and +half_height * binormal (+Z).
-        let corner = inst.world.apply([0.5, 0.5, 0.0, 1.0]);
-        assert!((corner[1] - 360.0).abs() < 1e-3);
-        assert!((corner[2] - 140.0).abs() < 1e-3);
+        // Local (-0.5, -0.5, 0) = UV (0, 0) top-left -> screen-left (-Y) and screen-up (+Z).
+        let tl = inst.world.apply([-0.5, -0.5, 0.0, 1.0]);
+        assert!((tl[1] - 40.0).abs() < 1e-3, "top-left Y={}", tl[1]);
+        assert!((tl[2] - 140.0).abs() < 1e-3, "top-left Z={}", tl[2]);
+        // Local (+0.5, +0.5, 0) = UV (1, 1) bottom-right -> screen-right (+Y) and screen-down (-Z).
+        let br = inst.world.apply([0.5, 0.5, 0.0, 1.0]);
+        assert!((br[1] - 360.0).abs() < 1e-3, "bottom-right Y={}", br[1]);
+        assert!((br[2] - (-40.0)).abs() < 1e-3, "bottom-right Z={}", br[2]);
+        assert!(!batch.key.two_sided, "wall decals must cull back faces");
+        assert!(!batch.key.mirrored, "wall decals must have positive determinant");
         let slot = &plan.slots[batch.key.material.unwrap() as usize];
         assert_eq!(slot.blend, Blend::Translucent);
         assert!(slot.unlit);
+    }
+
+    #[test]
+    fn decal_ue3_basis_produces_upright_unmirrored_uvs_and_ccw_winding_on_minus_y_and_minus_x_walls() {
+        let cases = [
+            // Wall facing -Y: UE3 HitTangent = B × N = [+1, 0, 0] (screen-left), HitBinormal = +Z (up).
+            // Camera stands outside at -Y looking along +Y (yaw = +90 deg = 16384).
+            (
+                "wall_minus_y",
+                [0.0, 0.0, 0.0],
+                [0.0, -1.0, 0.0],
+                [1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [0.0, -500.0, 0.0],
+                Rotator::new(0, 16384, 0),
+            ),
+            // Wall facing -X: UE3 HitTangent = B × N = [0, -1, 0] (screen-left), HitBinormal = +Z (up).
+            // Camera stands outside at -X looking along +X (yaw = 0).
+            (
+                "wall_minus_x",
+                [0.0, 0.0, 0.0],
+                [-1.0, 0.0, 0.0],
+                [0.0, -1.0, 0.0],
+                [0.0, 0.0, 1.0],
+                [-500.0, 0.0, 0.0],
+                Rotator::new(0, 0, 0),
+            ),
+        ];
+
+        for (label, hit_location, hit_normal, hit_tangent, hit_binormal, eye, cam_rot) in cases {
+            let mut plan = DrawPlan {
+                meshes: Vec::new(),
+                slots: Vec::new(),
+                lightings: Vec::new(),
+                batches: Vec::new(),
+                dynamic_placements: DetMap::new(),
+                stats: PlanStats::default(),
+            };
+            let decal = DecalProjection {
+                level: "Synth_P".into(),
+                material: crate::material::DMAT_GRAFITTO_BURRITO_PATH.into(),
+                texture: "Prop_Decals.GraffitoBurrito_Dif".into(),
+                hit_location,
+                hit_normal,
+                hit_tangent,
+                hit_binormal,
+                width: 240.0,
+                height: 120.0,
+                tile_x: 1.0,
+                tile_y: 1.0,
+                offset_x: 0.0,
+                offset_y: 0.0,
+                decal_rotation_deg: 0.0,
+            };
+            let added = append_allowlisted_decal_quads(&mut plan, &[decal], &[]);
+            assert_eq!(added, 1, "{label}");
+            let batch = &plan.batches[0];
+            assert!(!batch.key.two_sided && !batch.key.mirrored, "{label}");
+            let mesh = &plan.meshes[batch.key.mesh as usize];
+            let inst = &batch.instances[0];
+            let view = frame::view_matrix(eye, cam_rot).expect("valid view matrix");
+
+            let view_pos = |idx: usize| -> ([f32; 3], [f32; 2]) {
+                let v = &mesh.vertices[idx];
+                let w = inst.world.apply([v.position[0], v.position[1], v.position[2], 1.0]);
+                let vp = view.apply(w);
+                ([vp[0], vp[1], vp[2]], v.uv)
+            };
+
+            let (tl, uv_tl) = view_pos(0);
+            let (tr, uv_tr) = view_pos(1);
+            let (br, uv_br) = view_pos(2);
+            let (bl, uv_bl) = view_pos(3);
+            assert_eq!(uv_tl, [0.0, 0.0], "{label} v0 must be top-left UV");
+            assert_eq!(uv_tr, [1.0, 0.0], "{label} v1 must be top-right UV");
+            assert_eq!(uv_br, [1.0, 1.0], "{label} v2 must be bottom-right UV");
+            assert_eq!(uv_bl, [0.0, 1.0], "{label} v3 must be bottom-left UV");
+
+            // Un-mirrored, upright placement in screen space (+x right, +y up, +z depth > 0).
+            assert!(tl[0] < -100.0 && tl[1] > 50.0 && tl[2] > 0.0, "{label} TL={tl:?}");
+            assert!(tr[0] > 100.0 && tr[1] > 50.0 && tr[2] > 0.0, "{label} TR={tr:?}");
+            assert!(br[0] > 100.0 && br[1] < -50.0 && br[2] > 0.0, "{label} BR={br:?}");
+            assert!(bl[0] < -100.0 && bl[1] < -50.0 && bl[2] > 0.0, "{label} BL={bl:?}");
+
+            // Every triangle must be CCW in screen space (positive 2D cross product -> front-facing).
+            for tri in mesh.indices.chunks_exact(3) {
+                let (a, _) = view_pos(tri[0] as usize);
+                let (b, _) = view_pos(tri[1] as usize);
+                let (c, _) = view_pos(tri[2] as usize);
+                let cross2 = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+                assert!(cross2 > 0.0, "{label} triangle {tri:?} must be CCW front-facing, cross2={cross2}");
+            }
+        }
+    }
+
+    #[test]
+    fn decal_clips_cleanly_at_wall_corner_without_overhang_or_side_wall_smear() {
+        // Synthetic L-corner building:
+        // - Front wall facing -Y at y = 0 spanning x in [0, 300], z in [-150, +150].
+        // - Side wall facing -X at x = 0 spanning y in [0, 300], z in [-150, +150].
+        let front_wall = MeshData {
+            path: "Synth.FrontWall".into(),
+            vertices: vec![
+                Vertex { position: [300.0, 0.0, 150.0], normal: [0.0, -1.0, 0.0], uv: [0.0, 0.0], lightmap_uv: [0.0, 0.0] },
+                Vertex { position: [0.0, 0.0, 150.0], normal: [0.0, -1.0, 0.0], uv: [1.0, 0.0], lightmap_uv: [1.0, 0.0] },
+                Vertex { position: [0.0, 0.0, -150.0], normal: [0.0, -1.0, 0.0], uv: [1.0, 1.0], lightmap_uv: [1.0, 1.0] },
+                Vertex { position: [300.0, 0.0, -150.0], normal: [0.0, -1.0, 0.0], uv: [0.0, 1.0], lightmap_uv: [0.0, 1.0] },
+            ],
+            indices: vec![0, 3, 2, 0, 2, 1],
+            sections: vec![SectionRange { first_index: 0, index_count: 6 }],
+            lightmap_uvs: false,
+        };
+        let side_wall = MeshData {
+            path: "Synth.SideWall".into(),
+            vertices: vec![
+                Vertex { position: [0.0, 0.0, 150.0], normal: [-1.0, 0.0, 0.0], uv: [0.0, 0.0], lightmap_uv: [0.0, 0.0] },
+                Vertex { position: [0.0, 300.0, 150.0], normal: [-1.0, 0.0, 0.0], uv: [1.0, 0.0], lightmap_uv: [1.0, 0.0] },
+                Vertex { position: [0.0, 300.0, -150.0], normal: [-1.0, 0.0, 0.0], uv: [1.0, 1.0], lightmap_uv: [1.0, 1.0] },
+                Vertex { position: [0.0, 0.0, -150.0], normal: [-1.0, 0.0, 0.0], uv: [0.0, 1.0], lightmap_uv: [0.0, 1.0] },
+            ],
+            indices: vec![0, 3, 2, 0, 2, 1],
+            sections: vec![SectionRange { first_index: 0, index_count: 6 }],
+            lightmap_uvs: false,
+        };
+        let wall_slot = MaterialSlot {
+            path: "Synth.WallMat".into(),
+            diffuse: Vec::new(),
+            constant: Some([0.5, 0.5, 0.5]),
+            blend: Blend::Opaque,
+            unlit: false,
+            clip: DEFAULT_CLIP,
+            sky: None,
+            normal_candidates: Vec::new(),
+            emissive_candidates: Vec::new(),
+            specular_candidates: Vec::new(),
+            diffuse_tint: [1.0; 3],
+            emissive_color: [0.0; 3],
+            specular_color: DEFAULT_DIELECTRIC_SPECULAR_COLOR,
+            specular_power: DEFAULT_SPECULAR_POWER,
+            snow_overlay: [0.0; 4],
+        };
+        let id = Instance::new(&Affine::IDENTITY);
+        let front_bounds = instances_world_bounds(front_wall.local_bounds(), std::slice::from_ref(&id));
+        let side_bounds = instances_world_bounds(side_wall.local_bounds(), std::slice::from_ref(&id));
+        let mut plan = DrawPlan {
+            meshes: vec![front_wall, side_wall],
+            slots: vec![wall_slot],
+            lightings: Vec::new(),
+            batches: vec![
+                Batch {
+                    key: BatchKey { mesh: 0, section: 0, material: Some(0), lighting: None, two_sided: false, mirrored: false },
+                    instances: vec![id],
+                    bounds: front_bounds,
+                },
+                Batch {
+                    key: BatchKey { mesh: 1, section: 0, material: Some(0), lighting: None, two_sided: false, mirrored: false },
+                    instances: vec![id],
+                    bounds: side_bounds,
+                },
+            ],
+            dynamic_placements: DetMap::new(),
+            stats: PlanStats::default(),
+        };
+
+        // Wide 600 uu decal centered at x = 100 on the -Y front wall: unclipped it would run from
+        // x = +400 (left) to x = -200 (right), overhanging 200 uu past the corner at x = 0!
+        let decal = DecalProjection {
+            level: "Synth_P".into(),
+            material: crate::material::DMAT_GRAFITTO_BURRITO_PATH.into(),
+            texture: "Prop_Decals.GraffitoBurrito_Dif".into(),
+            hit_location: [100.0, 0.0, 0.0],
+            hit_normal: [0.0, -1.0, 0.0],
+            hit_tangent: [1.0, 0.0, 0.0],
+            hit_binormal: [0.0, 0.0, 1.0],
+            width: 600.0,
+            height: 200.0,
+            tile_x: 1.0,
+            tile_y: 1.0,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            decal_rotation_deg: 0.0,
+        };
+        let added = append_allowlisted_decal_quads(&mut plan, &[decal], &[]);
+        assert_eq!(added, 1);
+        let batch = plan.batches.last().unwrap();
+        let mesh = &plan.meshes[batch.key.mesh as usize];
+        assert_eq!(mesh.path, "OpenWillow.DecalQuad.Clipped");
+        assert!(!mesh.vertices.is_empty() && !mesh.indices.is_empty());
+
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_u = f32::NEG_INFINITY;
+        let mut min_u = f32::INFINITY;
+        for v in &mesh.vertices {
+            min_x = min_x.min(v.position[0]);
+            max_x = max_x.max(v.position[0]);
+            min_u = min_u.min(v.uv[0]);
+            max_u = max_u.max(v.uv[0]);
+            // Clipped vertices stay strictly on the biased front wall plane (y = -1.5), never on the side wall!
+            assert!(
+                (v.position[1] - (-DECAL_SURFACE_BIAS_UU)).abs() < 1e-3,
+                "decal vertex must stay on biased front wall plane, got {:?}",
+                v.position
+            );
+            assert!(
+                v.position[0] >= -1e-3 && v.position[0] <= 300.0 + 1e-3,
+                "decal must never overhang past wall corners [0, 300], got x={}",
+                v.position[0]
+            );
+            assert!(
+                v.position[2] >= -100.0 - 1e-3 && v.position[2] <= 100.0 + 1e-3,
+                "decal must stay inside height [-100, +100], got z={}",
+                v.position[2]
+            );
+        }
+        assert!((min_x - 0.0).abs() < 1e-3, "right edge clipped at corner x=0, got {min_x}");
+        assert!((max_x - 300.0).abs() < 1e-3, "left edge clipped at x=300, got {max_x}");
+        // Proportional un-stretched UVs: x=300 -> lx = -200/600 = -1/3 -> u = 1/6; x=0 -> lx = +100/600 = +1/6 -> u = 2/3.
+        assert!((min_u - (1.0 / 6.0)).abs() < 1e-3, "expected left clipped u=1/6, got {min_u}");
+        assert!((max_u - (2.0 / 3.0)).abs() < 1e-3, "expected right clipped u=2/3, got {max_u}");
+
+        // Verify CCW outward-facing winding in screen space from outside the -Y wall.
+        let view = frame::view_matrix([150.0, -500.0, 0.0], Rotator::new(0, 16384, 0)).unwrap();
+        for tri in mesh.indices.chunks_exact(3) {
+            let p = |i: u32| {
+                let v = &mesh.vertices[i as usize];
+                view.apply([v.position[0], v.position[1], v.position[2], 1.0])
+            };
+            let (a, b, c) = (p(tri[0]), p(tri[1]), p(tri[2]));
+            let cross2 = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+            assert!(cross2 > 0.0, "clipped decal triangle must be CCW front-facing, cross2={cross2}");
+        }
+    }
+
+    #[test]
+    fn decal_rotation_turns_clockwise_around_view_axis_without_mirroring() {
+        let base = DecalProjection {
+            level: "Synth_P".into(),
+            material: crate::material::DMAT_GRAFITTO_BURRITO_PATH.into(),
+            texture: "Prop_Decals.GraffitoBurrito_Dif".into(),
+            hit_location: [0.0, 0.0, 0.0],
+            hit_normal: [-1.0, 0.0, 0.0],
+            hit_tangent: [0.0, -1.0, 0.0],
+            hit_binormal: [0.0, 0.0, 1.0],
+            width: 200.0,
+            height: 100.0,
+            tile_x: 1.0,
+            tile_y: 1.0,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            decal_rotation_deg: 90.0,
+        };
+        let inst = build_decal_quad_instance(&base).expect("valid rotated decal");
+        // At +90 deg clockwise when looking along +X: local +X (right -> down = -Z) and local +Y (down -> left = -Y).
+        let plus_x = inst.world.apply([0.5, 0.0, 0.0, 1.0]);
+        let plus_y = inst.world.apply([0.0, 0.5, 0.0, 1.0]);
+        assert!((plus_x[2] - (-100.0)).abs() < 1e-3, "rotated +U should point -Z: {plus_x:?}");
+        assert!((plus_y[1] - (-50.0)).abs() < 1e-3, "rotated +V should point -Y: {plus_y:?}");
     }
 }
