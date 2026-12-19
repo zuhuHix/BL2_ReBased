@@ -15,28 +15,36 @@ use std::sync::{Arc, mpsc};
 
 use ow_assets::anim_seq::load_anim_set;
 use ow_assets::animation::BoundClip;
-use ow_assets::skeletal::SkeletalMesh;
-use ow_assets::skeletal_lods::{bind_sequence_by_bone_name, lod0_to_skeletal_mesh};
+use ow_assets::skeletal::{Bone, BoneTransform, Influence, SkeletalMesh, SkinSection, SkinVertex};
+use ow_assets::skeletal_lods::{
+    NativeSkeletalMesh, SkeletalSocket, bind_sequence_by_bone_name, lod0_to_skeletal_mesh,
+};
 use ow_assets::story_cast::{
     align_root_track_to_bind_convention, extract_material_diffuses_for_skeletal_mesh_from_packages,
     extract_material_normals_for_skeletal_mesh_from_packages,
 };
-use ow_core::DetMap;
+use ow_core::num::{atan2_f64, cos_f64, sin_f64, sqrt_f64};
+use ow_core::{DetMap, DetSet};
 use ow_package::package::Package;
 
 use crate::anim::gpu::{
-    MAX_BONES, SkinnedMaterialInput, SkinnedMaterialSpec, SkinnedMesh, SkinnedSharedPipelines,
-    bind_normals,
+    DEFAULT_WEAPON_INK_STRENGTH, DEFAULT_WEAPON_RIM_STRENGTH, MAX_BONES, SkinnedMaterialInput,
+    SkinnedMaterialSpec, SkinnedMesh, SkinnedSharedPipelines, bind_normals, socket_world_affine,
 };
 use crate::anim::pose::{Skeleton, Wrap};
 use crate::anim::skin::skin_matrices;
-use crate::frame::{Mat4, ToEngine};
+use crate::frame::{Affine, Mat4, Placement, ToEngine};
+use crate::gear_visuals::GearVisualSpec;
 use crate::interact::{LootContainerMeshHint, LootContainerTransformUpdate};
+use crate::loadout::LoadoutSlot;
+use crate::loot::{LootPickup3dKind, LootPickup3dVisual};
+use crate::play::{GearSlotBuilder, WeaponSlotBuilder};
 use crate::render::Lighting;
 use crate::story_actors::{
     STORY_ACTOR_INK_STRENGTH, STORY_ACTOR_RIM_STRENGTH, STORY_ACTOR_SPECULAR_INTENSITY,
     STORY_ACTOR_SPECULAR_POWER, rgba_to_gpu_texture, story_actor_world_matrix,
 };
+use crate::viewmodel::WeaponVisualSlot;
 
 /// Maximum loot containers drawn in one frame (bounds GPU memory and draw calls; **UNVERIFIED**).
 pub const MAX_VISIBLE_LOOT_CONTAINERS: usize = 64;
@@ -54,7 +62,15 @@ pub const BULLYMONG_PILE_RIM_STRENGTH: f32 = 0.25;
 /// Subtle frosty specular intensity for `Skel_BullymongPile` (**UNVERIFIED** host stylized shading).
 pub const BULLYMONG_PILE_SPECULAR_INTENSITY: f32 = 0.22;
 
-/// CPU-decoded loot container mesh + cooked normals + diffuse/normal slot textures + optional opening animation clip.
+/// Maximum world loot pickups drawn in one frame (bounds GPU memory and draw calls; **UNVERIFIED**).
+pub const MAX_VISIBLE_WORLD_PICKUPS: usize = 64;
+/// Maximum distance from the camera eye (uu) at which 3D world pickup meshes render (**UNVERIFIED**).
+pub const MAX_WORLD_PICKUP_DRAW_DIST_UU: f32 = 3_500.0;
+/// Maximum texture dimension uploaded for 3D world pickup meshes (**UNVERIFIED**).
+pub const WORLD_PICKUP_MIP_CAP: u32 = 256;
+
+/// CPU-decoded loot container mesh + cooked normals + diffuse/normal slot textures + cooked
+/// `SkeletalMeshSocket` table + optional opening animation clip.
 #[derive(Debug, Clone)]
 pub struct LoadedLootContainerTemplate {
     pub hint: LootContainerMeshHint,
@@ -64,6 +80,9 @@ pub struct LoadedLootContainerTemplate {
     pub normals: Vec<[f32; 3]>,
     pub material_diffuses: Vec<Option<(u32, u32, Vec<u8>)>>,
     pub material_normals: Vec<Option<(u32, u32, Vec<u8>)>>,
+    /// Cooked `SkeletalMeshSocket` attachments decoded from the container `SkeletalMesh` export
+    /// (`Ammo1`, `Gun1`, `Shield`, `Grenade`, etc.).
+    pub sockets: Vec<SkeletalSocket>,
     pub open_clip: Option<(BoundClip, f32)>,
 }
 
@@ -186,6 +205,7 @@ pub fn load_loot_container_templates_from_packages(
                 normals: native_mesh.normals,
                 material_diffuses,
                 material_normals,
+                sockets: native_mesh.sockets,
                 open_clip,
             },
         );
@@ -303,6 +323,158 @@ fn fallback_color_for_hint(hint: LootContainerMeshHint) -> [f32; 3] {
     }
 }
 
+fn container_world_affine(pos_uu: [f32; 3], yaw_rad: f32) -> Option<Affine> {
+    if !pos_uu.iter().all(|c| c.is_finite()) || !yaw_rad.is_finite() {
+        return None;
+    }
+    let y = f64::from(yaw_rad);
+    let (sy, cy) = (sin_f64(y), cos_f64(y));
+    let affine = Affine {
+        rows: [
+            [cy, sy, 0.0],
+            [-sy, cy, 0.0],
+            [0.0, 0.0, 1.0],
+        ],
+        translation: [
+            f64::from(pos_uu[0]),
+            f64::from(pos_uu[1]),
+            f64::from(pos_uu[2]),
+        ],
+    };
+    affine.is_finite().then_some(affine)
+}
+
+fn fallback_shelf_z_for_hint(hint: LootContainerMeshHint) -> f32 {
+    match hint {
+        LootContainerMeshHint::StorageLocker => 56.0,
+        LootContainerMeshHint::HyperionChest | LootContainerMeshHint::TreasureChest => 38.0,
+        LootContainerMeshHint::DahlAmmo | LootContainerMeshHint::HyperionAmmo => 40.0,
+        LootContainerMeshHint::HyperionSmallBox => 42.0,
+        LootContainerMeshHint::HyperionMinibox => 22.0,
+        LootContainerMeshHint::Dumpster => 36.0,
+        LootContainerMeshHint::Mailbox | LootContainerMeshHint::Toilet => 32.0,
+        LootContainerMeshHint::StrongBox | LootContainerMeshHint::CashBox => 18.0,
+        LootContainerMeshHint::CardboardBox => 12.0,
+        LootContainerMeshHint::BullymongPile => 18.0,
+    }
+}
+
+fn fallback_interior_shelf_pose(
+    hint: LootContainerMeshHint,
+    actor_pos_uu: [f32; 3],
+    actor_yaw_rad: f32,
+) -> Option<([f32; 3], f32, f32)> {
+    if !actor_pos_uu.iter().all(|c| c.is_finite()) || !actor_yaw_rad.is_finite() {
+        return None;
+    }
+    let pos = [
+        actor_pos_uu[0],
+        actor_pos_uu[1],
+        actor_pos_uu[2] + fallback_shelf_z_for_hint(hint),
+    ];
+    let yaw_deg = f64::from(actor_yaw_rad).to_degrees().rem_euclid(360.0) as f32;
+    Some((pos, yaw_deg, 0.0))
+}
+
+fn affine_to_world_pose_deg(world: &Affine) -> Option<([f32; 3], f32, f32)> {
+    if !world.is_finite() {
+        return None;
+    }
+    let pos = [
+        world.translation[0] as f32,
+        world.translation[1] as f32,
+        world.translation[2] as f32,
+    ];
+    if !pos.iter().all(|c| c.is_finite()) {
+        return None;
+    }
+    let fwd = world.rows[0];
+    let horiz = sqrt_f64(fwd[0] * fwd[0] + fwd[1] * fwd[1]);
+    let yaw_deg = if horiz > 1e-9 || fwd[2].abs() > 1e-9 {
+        atan2_f64(fwd[1], fwd[0]).to_degrees().rem_euclid(360.0) as f32
+    } else {
+        0.0
+    };
+    let pitch_deg = if horiz > 1e-9 || fwd[2].abs() > 1e-9 {
+        atan2_f64(fwd[2], horiz).to_degrees().clamp(-90.0, 90.0) as f32
+    } else {
+        0.0
+    };
+    Some((pos, yaw_deg, pitch_deg))
+}
+
+fn eval_socket_pose_on_skeleton(
+    hint: LootContainerMeshHint,
+    skeleton: &Skeleton,
+    sockets: &[SkeletalSocket],
+    open_clip: Option<&(BoundClip, f32)>,
+    actor_pos_uu: [f32; 3],
+    actor_yaw_rad: f32,
+    socket_name: &str,
+    open_fraction: f32,
+) -> Option<([f32; 3], f32, f32)> {
+    let actor_affine = container_world_affine(actor_pos_uu, actor_yaw_rad)?;
+    let sock = sockets
+        .iter()
+        .find(|s| s.socket_name.eq_ignore_ascii_case(socket_name))
+        .or_else(|| sockets.first());
+    let Some(sock) = sock else {
+        return fallback_interior_shelf_pose(hint, actor_pos_uu, actor_yaw_rad);
+    };
+    let pose = if let Some((clip, dur)) = open_clip {
+        let frac = if open_fraction.is_finite() {
+            open_fraction.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let t = f64::from(frac) * f64::from(*dur);
+        skeleton
+            .sample(clip, t, Wrap::Clamp)
+            .unwrap_or_else(|_| skeleton.bind_pose())
+    } else {
+        skeleton.bind_pose()
+    };
+    let relative = Placement::new(
+        sock.relative_location,
+        sock.relative_rotation,
+        1.0,
+        sock.relative_scale,
+    );
+    if let Some(world) = socket_world_affine(skeleton, &pose, &actor_affine, &sock.bone_name, &relative)
+        && let Some(out) = affine_to_world_pose_deg(&world)
+    {
+        return Some(out);
+    }
+    fallback_interior_shelf_pose(hint, actor_pos_uu, actor_yaw_rad)
+}
+
+/// Pure CPU helper evaluating `actor_world * bone_open_pose * socket_local` for a cooked
+/// `SkeletalMeshSocket` on `template`, returning `(world_pos_uu, yaw_deg, pitch_deg)`.
+///
+/// Falls back cleanly to the first available socket or an interior shelf pose if `socket_name` is
+/// absent (**UNVERIFIED** host socket pose composition).
+pub fn evaluate_template_socket_world_pose(
+    template: &LoadedLootContainerTemplate,
+    actor_pos_uu: [f32; 3],
+    actor_yaw_rad: f32,
+    socket_name: &str,
+    open_fraction: f32,
+) -> Option<([f32; 3], f32, f32)> {
+    let Ok(skeleton) = Skeleton::new(&template.mesh) else {
+        return fallback_interior_shelf_pose(template.hint, actor_pos_uu, actor_yaw_rad);
+    };
+    eval_socket_pose_on_skeleton(
+        template.hint,
+        &skeleton,
+        &template.sockets,
+        template.open_clip.as_ref(),
+        actor_pos_uu,
+        actor_yaw_rad,
+        socket_name,
+        open_fraction,
+    )
+}
+
 struct GpuLootTemplate {
     hint: LootContainerMeshHint,
     mesh: SkeletalMesh,
@@ -310,6 +482,7 @@ struct GpuLootTemplate {
     normals: Vec<[f32; 3]>,
     material_diffuses: Vec<Option<(u32, u32, Vec<u8>)>>,
     material_normals: Vec<Option<(u32, u32, Vec<u8>)>>,
+    sockets: Vec<SkeletalSocket>,
     open_clip: Option<(BoundClip, f32)>,
 }
 
@@ -333,6 +506,7 @@ impl GpuLootTemplate {
             normals,
             material_diffuses: loaded.material_diffuses,
             material_normals: loaded.material_normals,
+            sockets: loaded.sockets,
             open_clip: loaded.open_clip,
         })
     }
@@ -417,6 +591,9 @@ pub struct LootContainerMeshLayer {
     pools: DetMap<LootContainerMeshHint, Vec<SkinnedMesh>>,
     active_draws: Vec<(LootContainerMeshHint, usize)>,
     shared: Option<Arc<SkinnedSharedPipelines>>,
+    /// Registered world placements keyed by container key (`object_path` or `id.to_string()`),
+    /// backing [`Self::container_socket_world_pose`].
+    container_poses: DetMap<String, (LootContainerMeshHint, [f32; 3], f32)>,
 }
 
 impl LootContainerMeshLayer {
@@ -426,7 +603,77 @@ impl LootContainerMeshLayer {
             pools: DetMap::new(),
             active_draws: Vec::new(),
             shared: None,
+            container_poses: DetMap::new(),
         }
+    }
+
+    /// Registers a container's archetype and world placement `(pos_uu, yaw_rad)` under
+    /// `container_key` so [`Self::container_socket_world_pose`] can evaluate its cooked
+    /// `SkeletalMeshSocket` poses at any `open_fraction`.
+    pub fn register_container_pose(
+        &mut self,
+        container_key: impl Into<String>,
+        hint: LootContainerMeshHint,
+        pos_uu: [f32; 3],
+        yaw_rad: f32,
+    ) {
+        if pos_uu.iter().all(|c| c.is_finite()) && yaw_rad.is_finite() {
+            self.container_poses
+                .insert(container_key.into(), (hint, pos_uu, yaw_rad));
+        }
+    }
+
+    /// Evaluates `actor_world * bone_open_pose * socket_local` for an explicit container archetype
+    /// and placement `(actor_pos_uu, actor_yaw_rad)`, returning `(world_pos_uu, yaw_deg, pitch_deg)`.
+    ///
+    /// Falls back cleanly to the first cooked socket or an interior shelf pose if `socket_name` or
+    /// the skeletal template is not yet loaded (**UNVERIFIED**).
+    pub fn socket_world_pose_for_placement(
+        &self,
+        hint: LootContainerMeshHint,
+        actor_pos_uu: [f32; 3],
+        actor_yaw_rad: f32,
+        socket_name: &str,
+        open_fraction: f32,
+    ) -> Option<([f32; 3], f32, f32)> {
+        if let Some(tmpl) = self.templates.get(&hint) {
+            eval_socket_pose_on_skeleton(
+                hint,
+                &tmpl.skeleton,
+                &tmpl.sockets,
+                tmpl.open_clip.as_ref(),
+                actor_pos_uu,
+                actor_yaw_rad,
+                socket_name,
+                open_fraction,
+            )
+        } else {
+            fallback_interior_shelf_pose(hint, actor_pos_uu, actor_yaw_rad)
+        }
+    }
+
+    /// Evaluates `actor_world * bone_open_pose * socket_local` for registered container
+    /// `container_key` (registered via [`Self::register_container_pose`] or automatically by
+    /// `id.to_string()` during [`Self::prepare`]), returning `(world_pos_uu, yaw_deg, pitch_deg)`.
+    ///
+    /// Falls back cleanly to an interior shelf pose if `socket_name` is absent on the mesh
+    /// (**UNVERIFIED**).
+    pub fn container_socket_world_pose(
+        &self,
+        container_key: &str,
+        socket_name: &str,
+        open_fraction: f32,
+    ) -> Option<([f32; 3], f32, f32)> {
+        let &(hint, pos_uu, yaw_rad) = self.container_poses.get(container_key)?;
+        self.socket_world_pose_for_placement(hint, pos_uu, yaw_rad, socket_name, open_fraction)
+    }
+
+    /// Returns the cooked `SkeletalSocket` slice loaded for container archetype `hint`, if any.
+    pub fn template_sockets(&self, hint: LootContainerMeshHint) -> &[SkeletalSocket] {
+        self.templates
+            .get(&hint)
+            .map(|t| t.sockets.as_slice())
+            .unwrap_or(&[])
     }
 
     /// Ingests decoded loot container templates produced by [`LootContainerMeshLoadHandle`].
@@ -489,6 +736,14 @@ impl LootContainerMeshLayer {
                 s
             }
         };
+
+        // Keep registered container poses fresh for `container_socket_world_pose` queries.
+        for c in containers {
+            if c.pos.iter().all(|v| v.is_finite()) && c.yaw_rad.is_finite() {
+                self.container_poses
+                    .insert(c.id.to_string(), (c.mesh_hint, c.pos, c.yaw_rad));
+            }
+        }
 
         // Rank valid containers by squared distance from camera, capped to `MAX_VISIBLE_LOOT_CONTAINERS`.
         let max_d2 = f64::from(MAX_LOOT_CONTAINER_DRAW_DIST_UU)
@@ -572,6 +827,498 @@ impl Default for LootContainerMeshLayer {
     }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// 3D World Pickup Mesh Renderer (`WorldPickupMeshLayer`)
+// ---------------------------------------------------------------------------------------------------------------
+
+/// Computes the engine-space world placement matrix for a 3D world loot pickup at `position_uu`,
+/// oriented by `(yaw_deg, pitch_deg)` and uniformly scaled by `scale` (**UNVERIFIED**).
+///
+/// Matches the UE3 `+X` forward / `+Y` right / `+Z` up convention of [`crate::frame::Affine`].
+/// Returns `None` if any input is non-finite or `scale <= 0.0`.
+pub fn world_pickup_matrix(
+    position_uu: [f32; 3],
+    yaw_deg: f32,
+    pitch_deg: f32,
+    scale: f32,
+) -> Option<Mat4> {
+    if !position_uu.iter().all(|c| c.is_finite())
+        || !yaw_deg.is_finite()
+        || !pitch_deg.is_finite()
+        || !(scale.is_finite() && scale > 0.0)
+    {
+        return None;
+    }
+    let yaw = f64::from(yaw_deg).to_radians();
+    let pitch = f64::from(pitch_deg).to_radians();
+    let (sy, cy) = (sin_f64(yaw), cos_f64(yaw));
+    let (sp, cp) = (sin_f64(pitch), cos_f64(pitch));
+    let s = f64::from(scale);
+    let affine = Affine {
+        rows: [
+            [cp * cy * s, cp * sy * s, sp * s],
+            [-sy * s, cy * s, 0.0],
+            [-sp * cy * s, -sp * sy * s, cp * s],
+        ],
+        translation: [
+            f64::from(position_uu[0]),
+            f64::from(position_uu[1]),
+            f64::from(position_uu[2]),
+        ],
+    };
+    if !affine.is_finite() {
+        return None;
+    }
+    let mat = affine.to_engine();
+    mat.is_finite().then_some(mat)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum WorldPickupMeshKey {
+    StaticOrGear(GearVisualSpec),
+    Weapon(String),
+    FallbackBox([u8; 3]),
+}
+
+fn weapon_pickup_cache_signature(slot: &LoadoutSlot) -> String {
+    let mut sig = format!(
+        "{:?}|{}|{}|{}",
+        slot.weapon_type,
+        slot.display_name,
+        slot.rarity_name,
+        slot.gestalt_def_path.as_deref().unwrap_or("")
+    );
+    if let Some(skin) = slot.skin_material_path.as_deref() {
+        sig.push('|');
+        sig.push_str(skin);
+    }
+    for frag in &slot.gestalt_fragments {
+        sig.push(',');
+        sig.push_str(frag);
+    }
+    sig
+}
+
+fn quantize_rgb_u8(rgb: [f32; 3]) -> [u8; 3] {
+    let q = |c: f32| -> u8 {
+        if c.is_finite() {
+            (c.clamp(0.0, 1.0) * 255.0).round() as u8
+        } else {
+            160
+        }
+    };
+    [q(rgb[0]), q(rgb[1]), q(rgb[2])]
+}
+
+fn fallback_rgb_for_pickup(kind: &LootPickup3dKind) -> [f32; 3] {
+    match kind {
+        LootPickup3dKind::Weapon { slot } => {
+            if slot.rarity_color.iter().all(|c| c.is_finite() && *c >= 0.0) {
+                slot.rarity_color
+            } else {
+                [0.65, 0.68, 0.72]
+            }
+        }
+        LootPickup3dKind::Gear { rarity_color, .. }
+        | LootPickup3dKind::StaticPickup { rarity_color, .. } => {
+            if rarity_color.iter().all(|c| c.is_finite() && *c >= 0.0) {
+                *rarity_color
+            } else {
+                [0.85, 0.75, 0.25]
+            }
+        }
+    }
+}
+
+struct WorldPickupTemplate {
+    mesh: SkeletalMesh,
+    normals: Vec<[f32; 3]>,
+    materials: Vec<SkinnedMaterialSpec>,
+    bind_palette: Vec<Mat4>,
+}
+
+impl WorldPickupTemplate {
+    fn from_visual_slot(slot: WeaponVisualSlot) -> Option<Self> {
+        let mesh = slot.assembled.mesh;
+        if mesh.bones.is_empty()
+            || mesh.bones.len() > MAX_BONES
+            || mesh.vertices.is_empty()
+            || mesh.indices.is_empty()
+        {
+            return None;
+        }
+        let normals = if slot.assembled.normals.len() == mesh.vertices.len()
+            && slot
+                .assembled
+                .normals
+                .iter()
+                .all(|n| n.iter().all(|c| c.is_finite()))
+        {
+            slot.assembled.normals
+        } else {
+            bind_normals(&mesh)
+        };
+        let materials = if slot.materials.is_empty() {
+            vec![SkinnedMaterialSpec::flat([0.62, 0.64, 0.68])]
+        } else {
+            slot.materials
+        };
+        let bind_palette = if slot.bind_palette.len() == mesh.bones.len() {
+            slot.bind_palette
+        } else {
+            vec![Mat4::IDENTITY; mesh.bones.len()]
+        };
+        Some(Self {
+            mesh,
+            normals,
+            materials,
+            bind_palette,
+        })
+    }
+
+    /// Crisp 3D fallback pickup box (`16 x 10 x 10 uu`, Z-grounded at `0..10 uu`) used when a
+    /// cooked package or slot builder is unavailable (zero panics in headless/synthetic runs;
+    /// **UNVERIFIED** stand-in geometry).
+    fn fallback_box(color_rgb: [f32; 3]) -> Self {
+        let (hx, hy, hz) = (8.0_f32, 5.0_f32, 10.0_f32);
+        let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
+            // +Z top
+            (
+                [0.0, 0.0, 1.0],
+                [[-hx, -hy, hz], [hx, -hy, hz], [hx, hy, hz], [-hx, hy, hz]],
+            ),
+            // -Z bottom
+            (
+                [0.0, 0.0, -1.0],
+                [[-hx, hy, 0.0], [hx, hy, 0.0], [hx, -hy, 0.0], [-hx, -hy, 0.0]],
+            ),
+            // +X front
+            (
+                [1.0, 0.0, 0.0],
+                [[hx, -hy, 0.0], [hx, hy, 0.0], [hx, hy, hz], [hx, -hy, hz]],
+            ),
+            // -X back
+            (
+                [-1.0, 0.0, 0.0],
+                [[-hx, hy, 0.0], [-hx, -hy, 0.0], [-hx, -hy, hz], [-hx, hy, hz]],
+            ),
+            // +Y right
+            (
+                [0.0, 1.0, 0.0],
+                [[hx, hy, 0.0], [-hx, hy, 0.0], [-hx, hy, hz], [hx, hy, hz]],
+            ),
+            // -Y left
+            (
+                [0.0, -1.0, 0.0],
+                [[-hx, -hy, 0.0], [hx, -hy, 0.0], [hx, -hy, hz], [-hx, -hy, hz]],
+            ),
+        ];
+        let uvs = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let mut vertices = Vec::with_capacity(24);
+        let mut normals = Vec::with_capacity(24);
+        let mut indices = Vec::with_capacity(36);
+        for (normal, corners) in faces {
+            let base = vertices.len() as u32;
+            for (ci, pos) in corners.into_iter().enumerate() {
+                vertices.push(SkinVertex::new(
+                    pos,
+                    uvs[ci],
+                    vertices.len(),
+                    vec![Influence::new(0, 1.0)],
+                ));
+                normals.push(normal);
+            }
+            // UE3 triangle winding (reversed cross = outward normal).
+            indices.extend_from_slice(&[base, base + 2, base + 1, base, base + 3, base + 2]);
+        }
+        let mesh = SkeletalMesh::new(
+            vec![Bone::new(
+                "PickupRoot",
+                None,
+                BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0]),
+            )],
+            vertices,
+            indices,
+            vec![SkinSection::new(0, 0, 12)],
+            vec!["WorldPickupFallback".to_string()],
+        );
+        let safe_col = [
+            if color_rgb[0].is_finite() { color_rgb[0].clamp(0.05, 1.5) } else { 0.8 },
+            if color_rgb[1].is_finite() { color_rgb[1].clamp(0.05, 1.5) } else { 0.7 },
+            if color_rgb[2].is_finite() { color_rgb[2].clamp(0.05, 1.5) } else { 0.25 },
+        ];
+        let mat = SkinnedMaterialSpec {
+            base: SkinnedMaterialInput {
+                color_fallback: safe_col,
+                alpha_clip: None,
+                ..SkinnedMaterialInput::default()
+            },
+            ink_strength: DEFAULT_WEAPON_INK_STRENGTH,
+            rim_strength: DEFAULT_WEAPON_RIM_STRENGTH,
+            specular_intensity: 0.42,
+            specular_power: 32.0,
+            ..SkinnedMaterialSpec::default()
+        };
+        Self {
+            mesh,
+            normals,
+            materials: vec![mat],
+            bind_palette: vec![Mat4::IDENTITY],
+        }
+    }
+
+    fn build_slot(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        shared: Arc<SkinnedSharedPipelines>,
+    ) -> Result<SkinnedMesh, String> {
+        SkinnedMesh::new_with_shared_pipelines_and_mip_cap(
+            device,
+            queue,
+            shared,
+            &self.mesh,
+            Some(&self.normals),
+            &self.materials,
+            Some(WORLD_PICKUP_MIP_CAP),
+        )
+    }
+}
+
+/// Pooled 3D GPU mesh renderer for world-space loot pickups (`CashPickup`, `AmmoPickup`,
+/// `HealthVial`, `EridiumBar`, `EridiumContainer`, shields, grenade mods, class mods, relics, and
+/// rolled weapons) rendered alongside [`LootContainerMeshLayer`] in `PlayDrawer` (**UNVERIFIED**).
+///
+/// Lazily decodes and caches cooked pickup meshes via [`GearSlotBuilder`] / [`WeaponSlotBuilder`],
+/// falling back cleanly to a tinted 3D pickup box when packages or builders are unavailable (zero
+/// panics in headless or synthetic test runs).
+pub struct WorldPickupMeshLayer {
+    templates: DetMap<WorldPickupMeshKey, WorldPickupTemplate>,
+    failed_keys: DetSet<WorldPickupMeshKey>,
+    pools: DetMap<WorldPickupMeshKey, Vec<SkinnedMesh>>,
+    active_draws: Vec<(WorldPickupMeshKey, usize)>,
+    shared: Option<Arc<SkinnedSharedPipelines>>,
+    gear_base_cache: DetMap<String, NativeSkeletalMesh>,
+}
+
+impl WorldPickupMeshLayer {
+    pub fn new() -> Self {
+        Self {
+            templates: DetMap::new(),
+            failed_keys: DetSet::new(),
+            pools: DetMap::new(),
+            active_draws: Vec::new(),
+            shared: None,
+            gear_base_cache: DetMap::new(),
+        }
+    }
+
+    pub fn cached_template_count(&self) -> usize {
+        self.templates.len()
+    }
+
+    pub fn has_ready_draws(&self) -> bool {
+        !self.active_draws.is_empty()
+    }
+
+    pub fn clear_cache(&mut self) {
+        self.templates.clear();
+        self.failed_keys.clear();
+        self.pools.clear();
+        self.active_draws.clear();
+        self.gear_base_cache.clear();
+    }
+
+    fn resolve_or_cache_key(
+        &mut self,
+        pickup: &LootPickup3dVisual,
+        gear_builder: &mut Option<&mut GearSlotBuilder>,
+        weapon_builder: &mut Option<&mut WeaponSlotBuilder>,
+        prewarmed_startup: Option<&Package>,
+    ) -> WorldPickupMeshKey {
+        let primary_key = match &pickup.kind {
+            LootPickup3dKind::StaticPickup { spec, .. } | LootPickup3dKind::Gear { spec, .. } => {
+                WorldPickupMeshKey::StaticOrGear(spec.clone())
+            }
+            LootPickup3dKind::Weapon { slot } => {
+                WorldPickupMeshKey::Weapon(weapon_pickup_cache_signature(slot))
+            }
+        };
+
+        if self.templates.contains_key(&primary_key) {
+            return primary_key;
+        }
+
+        if !self.failed_keys.contains(&primary_key) {
+            let built: Option<WeaponVisualSlot> = match &pickup.kind {
+                LootPickup3dKind::StaticPickup { spec, rarity_color }
+                | LootPickup3dKind::Gear { spec, rarity_color, .. } => {
+                    if let Some(builder) = gear_builder.as_deref_mut() {
+                        builder(
+                            spec,
+                            *rarity_color,
+                            Some(WORLD_PICKUP_MIP_CAP),
+                            prewarmed_startup,
+                            &mut self.gear_base_cache,
+                        )
+                        .ok()
+                    } else {
+                        None
+                    }
+                }
+                LootPickup3dKind::Weapon { slot } => {
+                    if let Some(builder) = weapon_builder.as_deref_mut() {
+                        builder(0, slot).ok()
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some(visual_slot) = built
+                && let Some(tmpl) = WorldPickupTemplate::from_visual_slot(visual_slot)
+            {
+                self.templates.insert(primary_key.clone(), tmpl);
+                return primary_key;
+            }
+            // Only memoize permanent failures when a builder was actually supplied; when builders
+            // arrive later (e.g. after async startup warm-up), allow loading the real cooked mesh.
+            let had_builder = match &pickup.kind {
+                LootPickup3dKind::Weapon { .. } => weapon_builder.is_some(),
+                LootPickup3dKind::Gear { .. } | LootPickup3dKind::StaticPickup { .. } => {
+                    gear_builder.is_some()
+                }
+            };
+            if had_builder {
+                self.failed_keys.insert(primary_key);
+            }
+        }
+
+        let rgb = fallback_rgb_for_pickup(&pickup.kind);
+        let fb_key = WorldPickupMeshKey::FallbackBox(quantize_rgb_u8(rgb));
+        self.templates
+            .entry(fb_key.clone())
+            .or_insert_with(|| WorldPickupTemplate::fallback_box(rgb));
+        fb_key
+    }
+
+    /// Updates world transforms and lazily caches/uploads GPU meshes for the nearest visible 3D
+    /// world loot pickups around `camera_eye_uu`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target_format: wgpu::TextureFormat,
+        shared_pipelines: Option<Arc<SkinnedSharedPipelines>>,
+        view_projection: &Mat4,
+        camera_eye_uu: [f32; 3],
+        lighting: &Lighting,
+        pickups: &[LootPickup3dVisual],
+        mut gear_builder: Option<&mut GearSlotBuilder>,
+        mut weapon_builder: Option<&mut WeaponSlotBuilder>,
+        prewarmed_startup: Option<&Package>,
+    ) {
+        self.active_draws.clear();
+        if pickups.is_empty() || !camera_eye_uu.iter().all(|c| c.is_finite()) {
+            return;
+        }
+
+        let need_new = self
+            .shared
+            .as_ref()
+            .is_none_or(|s| s.target_format() != target_format);
+        let shared = match (shared_pipelines, need_new) {
+            (Some(s), _) if s.target_format() == target_format => {
+                if self.shared.as_ref().is_some_and(|old| !Arc::ptr_eq(old, &s)) {
+                    self.pools.clear();
+                }
+                self.shared = Some(Arc::clone(&s));
+                s
+            }
+            (_, false) => Arc::clone(self.shared.as_ref().expect("shared checked above")),
+            _ => {
+                let s = Arc::new(SkinnedSharedPipelines::new(device, target_format));
+                self.pools.clear();
+                self.shared = Some(Arc::clone(&s));
+                s
+            }
+        };
+
+        let max_d2 = f64::from(MAX_WORLD_PICKUP_DRAW_DIST_UU)
+            * f64::from(MAX_WORLD_PICKUP_DRAW_DIST_UU);
+        let mut ranked: Vec<(f64, usize)> = Vec::new();
+        for (idx, p) in pickups.iter().enumerate() {
+            if !p.position.iter().all(|v| v.is_finite())
+                || !p.yaw_deg.is_finite()
+                || !p.pitch_deg.is_finite()
+                || !(p.scale.is_finite() && p.scale > 0.0)
+            {
+                continue;
+            }
+            let dx = f64::from(p.position[0]) - f64::from(camera_eye_uu[0]);
+            let dy = f64::from(p.position[1]) - f64::from(camera_eye_uu[1]);
+            let dz = f64::from(p.position[2]) - f64::from(camera_eye_uu[2]);
+            let d2 = dx * dx + dy * dy + dz * dz;
+            if d2.is_finite() && d2 <= max_d2 {
+                ranked.push((d2, idx));
+            }
+        }
+        ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        ranked.truncate(MAX_VISIBLE_WORLD_PICKUPS);
+
+        let mut used_per_key: DetMap<WorldPickupMeshKey, usize> = DetMap::new();
+        for (_, p_idx) in ranked {
+            let p = &pickups[p_idx];
+            let Some(world_mat) = world_pickup_matrix(p.position, p.yaw_deg, p.pitch_deg, p.scale)
+            else {
+                continue;
+            };
+            let key = self.resolve_or_cache_key(
+                p,
+                &mut gear_builder,
+                &mut weapon_builder,
+                prewarmed_startup,
+            );
+            let Some(tmpl) = self.templates.get(&key) else {
+                continue;
+            };
+
+            let slot_idx = *used_per_key.get(&key).unwrap_or(&0);
+            let pool = self.pools.entry(key.clone()).or_default();
+            if slot_idx >= pool.len() {
+                match tmpl.build_slot(device, queue, Arc::clone(&shared)) {
+                    Ok(slot) => pool.push(slot),
+                    Err(_) => continue,
+                }
+            }
+            if let Some(slot) = pool.get(slot_idx) {
+                if slot.skin(queue, encoder, &tmpl.bind_palette, &world_mat).is_err() {
+                    continue;
+                }
+                slot.set_view(queue, view_projection, lighting);
+                *used_per_key.entry(key.clone()).or_insert(0) = slot_idx + 1;
+                self.active_draws.push((key, slot_idx));
+            }
+        }
+    }
+
+    /// Issues draw calls for all prepared 3D world pickups in the active opaque world pass.
+    pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
+        for (key, slot_idx) in &self.active_draws {
+            if let Some(slot) = self.pools.get(key).and_then(|p| p.get(*slot_idx)) {
+                slot.draw_in(pass);
+            }
+        }
+    }
+}
+
+impl Default for WorldPickupMeshLayer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -637,6 +1384,7 @@ mod tests {
             normals: cooked_normals.clone(),
             material_diffuses: vec![None],
             material_normals: vec![None],
+            sockets: Vec::new(),
             open_clip: None,
         };
         let gpu = GpuLootTemplate::from_loaded(tmpl).expect("valid template");
@@ -649,11 +1397,153 @@ mod tests {
             normals: Vec::new(),
             material_diffuses: vec![None],
             material_normals: vec![None],
+            sockets: Vec::new(),
             open_clip: None,
         };
         let gpu_fb = GpuLootTemplate::from_loaded(fallback_tmpl).expect("fallback template");
         assert_eq!(gpu_fb.normals.len(), 3);
         assert!(gpu_fb.normals.iter().all(|n| n.iter().all(|c| c.is_finite())));
+    }
+
+    #[test]
+    fn container_socket_world_pose_transforms_bone_rotation_and_socket_local_offset() {
+        use ow_core::units::Rotator;
+
+        let s45 = std::f32::consts::FRAC_1_SQRT_2;
+        // Bone 0 "Root" at identity; Bone 1 "Locker" at [0, 0, 50] rotated +90 deg around +Z.
+        let mesh = SkeletalMesh::new(
+            vec![
+                Bone::new(
+                    "Root",
+                    None,
+                    BoneTransform::new([0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0]),
+                ),
+                Bone::new(
+                    "Locker",
+                    Some(0),
+                    BoneTransform::new([0.0, 0.0, s45, s45], [0.0, 0.0, 50.0]),
+                ),
+            ],
+            vec![
+                SkinVertex::new([0.0, 0.0, 0.0], [0.0, 0.0], 0, vec![Influence::new(0, 1.0)]),
+                SkinVertex::new([10.0, 0.0, 0.0], [1.0, 0.0], 1, vec![Influence::new(0, 1.0)]),
+                SkinVertex::new([0.0, 10.0, 0.0], [0.0, 1.0], 2, vec![Influence::new(0, 1.0)]),
+            ],
+            vec![0, 1, 2],
+            vec![SkinSection::new(0, 0, 1)],
+            vec!["SynthMat".to_string()],
+        );
+        // Socket "Ammo1" on bone "Locker" at local [10, 0, 5].
+        let sockets = vec![SkeletalSocket::new(
+            "Ammo1",
+            "Locker",
+            [10.0, 0.0, 5.0],
+            Rotator::default(),
+            [1.0, 1.0, 1.0],
+        )];
+        // Open clip: frame 0 = +90 deg Z (bind), frame 1 = 180 deg Z.
+        let open_clip = BoundClip::new(
+            "Open",
+            1.0,
+            2,
+            vec![
+                None,
+                Some(vec![
+                    BoneTransform::new([0.0, 0.0, s45, s45], [0.0, 0.0, 50.0]),
+                    BoneTransform::new([0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 50.0]),
+                ]),
+            ],
+        );
+
+        let tmpl = LoadedLootContainerTemplate {
+            hint: LootContainerMeshHint::StorageLocker,
+            mesh,
+            normals: Vec::new(),
+            material_diffuses: vec![None],
+            material_normals: vec![None],
+            sockets,
+            open_clip: Some((open_clip, 1.0)),
+        };
+
+        let mut loaded = LoadedLootContainerTemplates::new();
+        loaded.insert(LootContainerMeshHint::StorageLocker, tmpl.clone());
+        let mut layer = LootContainerMeshLayer::new();
+        layer.ingest_loaded(loaded);
+        assert_eq!(layer.template_sockets(LootContainerMeshHint::StorageLocker).len(), 1);
+
+        // Place container at [100, 200, 30] rotated +90 deg around +Z.
+        let actor_pos = [100.0, 200.0, 30.0];
+        let actor_yaw = std::f32::consts::FRAC_PI_2;
+        layer.register_container_pose("locker_1", LootContainerMeshHint::StorageLocker, actor_pos, actor_yaw);
+
+        // At open_fraction = 0.0:
+        //   bone_local [10, 0, 5] -> rotated +90 Z by bone = [0, 10, 5] + [0, 0, 50] = [0, 10, 55]
+        //   -> rotated +90 Z by actor = [-10, 0, 55] + [100, 200, 30] = [90, 200, 85], yaw = 180 deg.
+        let (pos0, yaw0, pitch0) = layer
+            .container_socket_world_pose("locker_1", "ammo1", 0.0)
+            .expect("closed socket world pose");
+        assert!((pos0[0] - 90.0).abs() < 1e-3, "expected x=90, got {:?}", pos0);
+        assert!((pos0[1] - 200.0).abs() < 1e-3, "expected y=200, got {:?}", pos0);
+        assert!((pos0[2] - 85.0).abs() < 1e-3, "expected z=85, got {:?}", pos0);
+        assert!((yaw0 - 180.0).abs() < 1e-2, "expected yaw=180, got {yaw0}");
+        assert!(pitch0.abs() < 1e-2, "expected pitch=0, got {pitch0}");
+
+        // Pure CPU helper matches LootContainerMeshLayer bit-for-bit.
+        assert_eq!(
+            evaluate_template_socket_world_pose(&tmpl, actor_pos, actor_yaw, "Ammo1", 0.0),
+            Some((pos0, yaw0, pitch0))
+        );
+
+        // At open_fraction = 1.0 (bone rotated 180 deg Z):
+        //   bone_local [10, 0, 5] -> rotated 180 Z = [-10, 0, 5] + [0, 0, 50] = [-10, 0, 55]
+        //   -> rotated +90 Z by actor = [0, -10, 55] + [100, 200, 30] = [100, 190, 85], yaw = 270 deg.
+        let (pos1, yaw1, pitch1) = layer
+            .container_socket_world_pose("locker_1", "Ammo1", 1.0)
+            .expect("open socket world pose");
+        assert!((pos1[0] - 100.0).abs() < 1e-3, "expected x=100, got {:?}", pos1);
+        assert!((pos1[1] - 190.0).abs() < 1e-3, "expected y=190, got {:?}", pos1);
+        assert!((pos1[2] - 85.0).abs() < 1e-3, "expected z=85, got {:?}", pos1);
+        assert!((yaw1 - 270.0).abs() < 1e-2, "expected yaw=270, got {yaw1}");
+        assert!(pitch1.abs() < 1e-2, "expected pitch=0, got {pitch1}");
+
+        // Unknown container key returns None; known container with unloaded template falls back
+        // cleanly to an interior shelf pose without panicking.
+        assert!(layer.container_socket_world_pose("missing_key", "Ammo1", 1.0).is_none());
+        layer.register_container_pose("safe_1", LootContainerMeshHint::StrongBox, [10.0, 20.0, 30.0], 0.0);
+        let (fb_pos, fb_yaw, fb_pitch) = layer
+            .container_socket_world_pose("safe_1", "Ammo1", 1.0)
+            .expect("fallback interior shelf pose");
+        assert_eq!(fb_pos[0], 10.0);
+        assert_eq!(fb_pos[1], 20.0);
+        assert!(fb_pos[2] > 30.0);
+        assert!(fb_yaw.is_finite() && fb_pitch == 0.0);
+    }
+
+    #[test]
+    fn world_pickup_mesh_layer_transform_and_fallback_box_are_valid() {
+        let layer = WorldPickupMeshLayer::new();
+        assert_eq!(layer.cached_template_count(), 0);
+        assert!(!layer.has_ready_draws());
+
+        // Yaw = 90 deg, pitch = 0, scale = 2.0 at [10, 20, 30]: local [1, 0, 0] maps to [10, 22, 30].
+        let mat = world_pickup_matrix([10.0, 20.0, 30.0], 90.0, 0.0, 2.0).expect("valid pickup mat");
+        let p = mat.apply([1.0, 0.0, 0.0, 1.0]);
+        assert!((p[0] - 10.0).abs() < 1e-4);
+        assert!((p[1] - 22.0).abs() < 1e-4);
+        assert!((p[2] - 30.0).abs() < 1e-4);
+
+        // Non-finite or non-positive scale cleanly yields None.
+        assert!(world_pickup_matrix([f32::NAN, 0.0, 0.0], 0.0, 0.0, 1.0).is_none());
+        assert!(world_pickup_matrix([0.0, 0.0, 0.0], 0.0, 0.0, 0.0).is_none());
+        assert!(world_pickup_matrix([0.0, 0.0, 0.0], 0.0, 0.0, -1.0).is_none());
+
+        // Fallback pickup box builds valid unit-normal skeletal mesh with zero panics.
+        let fb = WorldPickupTemplate::fallback_box([0.98, 0.84, 0.22]);
+        assert_eq!(fb.mesh.vertices.len(), 24);
+        assert_eq!(fb.mesh.indices.len(), 36);
+        assert_eq!(fb.normals.len(), 24);
+        assert_eq!(fb.bind_palette.len(), 1);
+        assert!(fb.normals.iter().all(|n| n.iter().all(|c| c.is_finite())));
     }
 
     #[test]

@@ -247,7 +247,8 @@ impl Brush {
         let d = dot(n, a);
         let mut planes = vec![Plane { n, d }, Plane { n: scale(n, -1.0), d: -d }];
         let edge_axis = if n[2].abs() > 0.1 { [0.0, 0.0, 1.0] } else { n };
-        for (p, q, other) in [(a, b, c), (b, c, a), (c, a, b)] {
+        let mut edge_ns = [[0.0; 3]; 3];
+        for (i, (p, q, other)) in [(a, b, c), (b, c, a), (c, a, b)].into_iter().enumerate() {
             let edge = sub(q, p);
             let Some(mut m) = normalize(cross(edge, edge_axis))
                 .or_else(|| normalize(cross(edge, n)))
@@ -257,9 +258,49 @@ impl Brush {
             if dot(m, sub(other, p)) > 0.0 {
                 m = scale(m, -1.0);
             }
+            edge_ns[i] = m;
             push_unique(&mut planes, Plane { n: m, d: dot(m, p) }, tolerance);
         }
         bevels(&mut planes, lo, hi, tolerance);
+
+        // Strictly-valid outer bounding half-spaces (`d = max_v dot(axis, v)` over `[a, b, c]`):
+        // every triangle vertex satisfies `dot(axis, v) <= d`, so these planes cannot cause
+        // penetration — they only trim phantom Minkowski miter spikes outside rotated corners and
+        // acute sliver vertices (AI-assisted (Antigravity / Gemini 4 Neon); UNVERIFIED vs UE3's
+        // exact triangle collider).
+        let push_outer_bevel = |planes: &mut Vec<Plane>, axis: V3| {
+            let d = dot(axis, a).max(dot(axis, b)).max(dot(axis, c));
+            push_unique(planes, Plane { n: axis, d }, tolerance);
+        };
+
+        // 1. Four horizontal 45-degree octant bevels (trims rotated-corner cylinder Minkowski
+        //    overhang from ~17 uu down to ~3 uu for R = 42).
+        const S: f64 = std::f64::consts::FRAC_1_SQRT_2;
+        for axis in [
+            [S, S, 0.0],
+            [S, -S, 0.0],
+            [-S, S, 0.0],
+            [-S, -S, 0.0],
+        ] {
+            push_outer_bevel(&mut planes, axis);
+        }
+
+        // 2. Per-vertex outward bisector bevels (both 3D and horizontal XY) eliminating acute
+        //    sliver vertex miter spikes on rotated doorway jambs.
+        for (e_prev, e_next) in [
+            (edge_ns[2], edge_ns[0]),
+            (edge_ns[0], edge_ns[1]),
+            (edge_ns[1], edge_ns[2]),
+        ] {
+            let sum = add(e_prev, e_next);
+            if let Some(bisector_3d) = normalize(sum) {
+                push_outer_bevel(&mut planes, bisector_3d);
+            }
+            if let Some(bisector_xy) = normalize([sum[0], sum[1], 0.0]) {
+                push_outer_bevel(&mut planes, bisector_xy);
+            }
+        }
+
         Ok(Brush { planes, lo, hi, source })
     }
 }
@@ -566,4 +607,64 @@ fn clip(brush: &Brush, shape: &Shape, start: V3, end: V3) -> Clip {
         return Clip::Hit { fraction: enter, normal };
     }
     Clip::Miss
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ow_core::num::{cos_f64, sin_f64};
+
+    fn rotate_z(v: V3, yaw_rad: f64) -> V3 {
+        let (s, c) = (sin_f64(yaw_rad), cos_f64(yaw_rad));
+        [v[0] * c - v[1] * s, v[0] * s + v[1] * c, v[2]]
+    }
+
+    #[test]
+    fn rotated_doorway_jamb_sliver_triangle_does_not_block_centerline() {
+        // Synthetic rotated doorway jamb sliver (`Yaw = -23.7°`), closest vertex 46.3 uu from
+        // centerline `dx = 0` — strictly outside the R = 42.0, HH = 80.0 player cylinder.
+        let yaw_rad = -23.7_f64.to_radians();
+        let local_a = [-63.6, -7.3, 22.8];
+        let local_b = [-46.3, -6.4, 199.8];
+        let local_c = [-52.7, -2.4, 200.4];
+
+        let a = rotate_z(local_a, yaw_rad);
+        let b = rotate_z(local_b, yaw_rad);
+        let c = rotate_z(local_c, yaw_rad);
+
+        let brush = Brush::from_triangle(a, b, c, 1).expect("sliver triangle brush");
+        // Safety invariant: every plane keeps all 3 triangle vertices strictly behind or on it.
+        for p in &brush.planes {
+            for v in [a, b, c] {
+                assert!(
+                    dot(p.n, v) <= p.d + 1e-6,
+                    "triangle vertex violates plane half-space: dot={} > d={}",
+                    dot(p.n, v),
+                    p.d
+                );
+            }
+        }
+
+        let world = CollisionWorld::new(vec![brush]);
+        let pawn = Shape::Cylinder { radius: 42.0, half_height: 80.0 };
+
+        // Sweep along doorway centerline `dx = 0` (`dy = -80 -> +80`, `dz = 115`): must pass cleanly.
+        let start = rotate_z([0.0, -80.0, 115.0], yaw_rad);
+        let end = rotate_z([0.0, 80.0, 115.0], yaw_rad);
+        let center_hit = world.trace(&pawn, start, end);
+        assert_eq!(
+            center_hit.fraction, 1.0,
+            "rotated doorway jamb sliver must not project a phantom miter spike across dx = 0: {center_hit:?}"
+        );
+        assert!(!center_hit.blocked());
+
+        // Sweeping directly into the jamb (`dx = -40`, within radius 42 of `-46.3`) must still block.
+        let jamb_start = rotate_z([-40.0, -80.0, 115.0], yaw_rad);
+        let jamb_end = rotate_z([-40.0, 80.0, 115.0], yaw_rad);
+        let jamb_hit = world.trace(&pawn, jamb_start, jamb_end);
+        assert!(
+            jamb_hit.blocked() && jamb_hit.fraction < 1.0,
+            "solid jamb collision must remain intact: {jamb_hit:?}"
+        );
+    }
 }
