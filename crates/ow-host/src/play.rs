@@ -10084,6 +10084,19 @@ impl Simulation for PlayWorld {
                 self.host_down.set_respawn_cash_before_fee(self.player_money);
             }
             let down_ev = self.host_down.step(DEFAULT_STEP_SECONDS);
+            let hp_frac = if self.host_max_health > 0.0 {
+                (self.host_health / self.host_max_health).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let shield_frac = if self.host_max_shield > 0.0 {
+                (self.host_shield / self.host_max_shield).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let _ = self
+                .host_down
+                .step_combat_feedback(DEFAULT_STEP_SECONDS, hp_frac, shield_frac);
             if self.is_in_respawn_cinematic() {
                 if self.inventory.is_open() {
                     let _ = self.inventory.close();
@@ -11144,7 +11157,12 @@ impl Simulation for PlayWorld {
                 warp_alpha,
             )
         } else {
-            (self.host_down.down_post_process_params(self.sim_time_sec), 0.0)
+            let combat_vignette = self.host_down.combat_feedback().current_output();
+            (
+                self.host_down
+                    .combined_post_process_params(self.sim_time_sec, &combat_vignette),
+                0.0,
+            )
         };
         let down_camera = self.host_down.camera_overlay(self.sim_time_sec);
         let loadout_slots_sync = if self.loadout_revision != self.last_emitted_loadout_revision {

@@ -8270,20 +8270,55 @@ impl EarlyCampaignController {
                     .map(|it| it.position_uu)
                 {
                     let barrier_active = !self.save.has_story_flag(FLAG_LIARS_BERG_POWER_ON);
-                    let _ = bind_matching_story_door(
+                    let barrier_lock = DoorLockState::PoweredBarrier {
+                        fuse_box_id: INTERACTABLE_LIARS_BERG_FUSE_BOX.to_string(),
+                        active: barrier_active,
+                    };
+                    let bound_near_fuse = bind_matching_story_door(
                         doors,
                         fuse_pos,
                         2_400.0,
                         DOOR_TAG_LIARS_BERG_BARRIER,
-                        DoorLockState::PoweredBarrier {
-                            fuse_box_id: INTERACTABLE_LIARS_BERG_FUSE_BOX.to_string(),
-                            active: barrier_active,
-                        },
+                        barrier_lock.clone(),
                         &["CorrugatedGateHoles"],
-                        &["Elevator", "Lift", "BrewstersElevator", "ShipLift"],
+                        &[
+                            "Elevator",
+                            "Lift",
+                            "BrewstersElevator",
+                            "ShipLift",
+                            "PanelHousePlatform",
+                        ],
                         true,
                         false,
                     );
+                    if !bound_near_fuse
+                        && let Some(hl_pos) = self
+                            .cooked_ch2_anchors
+                            .hammerlock
+                            .or_else(|| self.actor_position("sir_hammerlock"))
+                    {
+                        // On cooked `SouthernShelf_P`, the Liar's Berg `CorrugatedGateHoles` barrier
+                        // stands near Hammerlock (~2,874 uu) rather than beside the outer fuse box
+                        // (~11,024 uu); fall back to Hammerlock's neighborhood when no barrier sits
+                        // beside the fuse box (UNVERIFIED host binding heuristic).
+                        let _ = bind_matching_story_door(
+                            doors,
+                            hl_pos,
+                            4_000.0,
+                            DOOR_TAG_LIARS_BERG_BARRIER,
+                            barrier_lock,
+                            &["CorrugatedGateHoles"],
+                            &[
+                                "Elevator",
+                                "Lift",
+                                "BrewstersElevator",
+                                "ShipLift",
+                                "PanelHousePlatform",
+                            ],
+                            true,
+                            false,
+                        );
+                    }
                 }
                 if let Some(bb_pos) = self
                     .cooked_ch2_anchors
@@ -8303,11 +8338,17 @@ impl EarlyCampaignController {
                     let _ = bind_matching_story_door(
                         doors,
                         bb_pos,
-                        4_800.0,
+                        6_000.0,
                         DOOR_TAG_BOOM_BEWM_GATE,
                         lock,
                         &["FlyntMainGateDestroyed", "CorrugatedGateMed"],
-                        &["Elevator", "Lift", "BrewstersElevator", "ShipLift"],
+                        &[
+                            "Elevator",
+                            "Lift",
+                            "BrewstersElevator",
+                            "ShipLift",
+                            "PanelHousePlatform",
+                        ],
                         true,
                         false,
                     );
@@ -8331,7 +8372,14 @@ impl EarlyCampaignController {
                         2_800.0,
                         DOOR_TAG_FLYNT_ELEVATOR,
                         lock,
-                        &["Elevator", "Lift", "BrewstersElevator", "ShipLift", "Gate"],
+                        &[
+                            "PanelHousePlatform",
+                            "Elevator",
+                            "Lift",
+                            "BrewstersElevator",
+                            "ShipLift",
+                            "Gate",
+                        ],
                         &["CorrugatedGateHoles", "FlyntMainGateDestroyed", "CorrugatedGateMed"],
                         true,
                         false,
