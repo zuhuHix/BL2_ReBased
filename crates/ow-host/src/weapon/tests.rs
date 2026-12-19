@@ -1284,3 +1284,606 @@ fn end_to_end_inventory_weapon_traces_world_pawn_and_kills_through_ow_combat() {
     assert_eq!(get_float(&world.vm, enemy, "Health"), 0.0);
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Wave B Lane WB-5 (Flaw #15): Hyperion Reverse Recoil, Empty-Mag Tediore Throw, Vladof Spin-Up,
+// Per-Pellet Amp Shield Split & Smooth ADS / Sniper Scope Breathing Sway
+// ---------------------------------------------------------------------------------------------------------------
+
+#[test]
+fn wb5_hyperion_reverse_recoil_strictly_tightens_and_recovers_while_non_hyperion_blooms() {
+    let world = wall_at(500.0);
+
+    // 1. Hyperion SMG: starts with wide bloom, strictly tightens on consecutive shots down to min_spread_deg,
+    //    and recovers back toward wider idle spread after firing stops.
+    let mut hyp_stats = WeaponStats::new(25.0, 0.10, Some(1.0), Some(2000.0));
+    hyp_stats.spread_degrees = 8.0;
+    hyp_stats.clip_size = Some(40);
+    hyp_stats.initial_clip = Some(40);
+    hyp_stats.initial_total_ammo = Some(160);
+    let mut hyp = Gun::new(Ok(hyp_stats));
+    hyp.set_manufacturer(Some("Hyperion"));
+
+    assert!(hyp.is_hyperion_reverse_recoil());
+    let min_spread = hyp.hyperion_min_spread_degrees();
+    assert!((min_spread - 8.0 * HYPERION_MIN_SPREAD_SCALE).abs() < 1e-6);
+
+    let init_spread = hyp.effective_spread_degrees();
+    let init_bloom = hyp.bloom_degrees();
+    let init_total = hyp.effective_total_spread_degrees();
+    assert!((init_spread - 8.0).abs() < 1e-6);
+    assert!(init_bloom > 9.0, "Hyperion must start with wide initial bloom, got {init_bloom:?}");
+    assert!((hyp.hyperion_stabilization() - 0.0).abs() < 1e-6);
+
+    let mut spreads = vec![init_spread];
+    let mut blooms = vec![init_bloom];
+    let mut totals = vec![init_total];
+    let mut stabs = vec![hyp.hyperion_stabilization()];
+
+    let mut step_idx = 1u64;
+    while spreads.len() <= 10 {
+        if hyp.step(&world, true, [0.0; 3], Rotator::default(), DT, step_idx).is_some() {
+            spreads.push(hyp.effective_spread_degrees());
+            blooms.push(hyp.bloom_degrees());
+            totals.push(hyp.effective_total_spread_degrees());
+            stabs.push(hyp.hyperion_stabilization());
+        }
+        step_idx += 1;
+    }
+
+    // Consecutive shots 1..=8 strictly decrease spread, bloom, and combined spread, while increasing stabilization.
+    for i in 1..=8 {
+        assert!(
+            spreads[i] < spreads[i - 1],
+            "Hyperion spread must strictly tighten on shot {i}: prev={:?}, cur={:?}",
+            spreads[i - 1],
+            spreads[i]
+        );
+        assert!(
+            totals[i] < totals[i - 1],
+            "Hyperion combined spread must strictly tighten on shot {i}: prev={:?}, cur={:?}",
+            totals[i - 1],
+            totals[i]
+        );
+        assert!(
+            stabs[i] > stabs[i - 1],
+            "Hyperion stabilization must strictly increase on shot {i}: prev={:?}, cur={:?}",
+            stabs[i - 1],
+            stabs[i]
+        );
+    }
+    // Bloom tightens monotonically toward 0.0 (strictly lower after sustained burst than at rest).
+    assert!(
+        blooms[8] < blooms[1] && blooms[1] < blooms[0],
+        "Hyperion bloom must narrow over sustained shots: {blooms:?}"
+    );
+    assert!(
+        (spreads[8] - min_spread).abs() < 1e-6 && (spreads[10] - min_spread).abs() < 1e-6,
+        "Hyperion spread must converge and clamp at min_spread={min_spread:?}, got {:?}",
+        spreads[8]
+    );
+    assert!((stabs[8] - 1.0).abs() < 1e-6);
+
+    // Release trigger and pause 2.5 s: spread, bloom, and stabilization recover back to wide idle defaults.
+    for _ in 0..150 {
+        assert!(hyp.step(&world, false, [0.0; 3], Rotator::default(), DT, step_idx).is_none());
+        step_idx += 1;
+    }
+    assert!(
+        (hyp.effective_spread_degrees() - 8.0).abs() < 1e-6,
+        "Hyperion spread must recover on pause, got {:?}",
+        hyp.effective_spread_degrees()
+    );
+    assert!(
+        (hyp.bloom_degrees() - init_bloom).abs() < 1e-4,
+        "Hyperion bloom must recover on pause, got {:?}",
+        hyp.bloom_degrees()
+    );
+    assert!(
+        hyp.hyperion_stabilization() < 1e-6,
+        "Hyperion stabilization must decay to 0 on pause, got {:?}",
+        hyp.hyperion_stabilization()
+    );
+
+    // 2. Slow-firing Hyperion shotgun (0.50 s fire interval > 0.20 s pool hold): holding trigger must still tighten
+    //    rather than recovering upward between shots.
+    let mut hyp_sg = WeaponStats::new(30.0, 0.50, Some(6.0), Some(2000.0));
+    hyp_sg.spread_degrees = 10.0;
+    hyp_sg.clip_size = Some(8);
+    hyp_sg.initial_clip = Some(8);
+    hyp_sg.initial_total_ammo = Some(32);
+    let mut sg = Gun::new(Ok(hyp_sg));
+    sg.set_manufacturer(Some("Hyperion"));
+    let mut sg_totals = vec![sg.effective_total_spread_degrees()];
+    let mut s_step = 1u64;
+    while sg_totals.len() <= 4 {
+        if sg.step(&world, true, [0.0; 3], Rotator::default(), DT, s_step).is_some() {
+            sg_totals.push(sg.effective_total_spread_degrees());
+        }
+        s_step += 1;
+    }
+    for i in 1..sg_totals.len() {
+        assert!(
+            sg_totals[i] < sg_totals[i - 1],
+            "slow Hyperion shotgun must tighten while firing: {sg_totals:?}"
+        );
+    }
+
+    // 3. Non-Hyperion manufacturers (Jakobs, Dahl) keep standard outward widening bloom and recover back to 0.
+    for maker in ["Jakobs", "Dahl"] {
+        let mut std_stats = WeaponStats::new(35.0, 0.12, Some(1.0), Some(2000.0));
+        std_stats.spread_degrees = 4.0;
+        std_stats.clip_size = Some(20);
+        std_stats.initial_clip = Some(20);
+        std_stats.initial_total_ammo = Some(100);
+        let mut gun = Gun::new(Ok(std_stats));
+        gun.set_manufacturer(Some(maker));
+
+        assert!(!gun.is_hyperion_reverse_recoil(), "{maker} must not enable Hyperion reverse recoil");
+        assert!(gun.bloom_degrees() < 1e-6, "{maker} must start at 0 bloom");
+        let mut prev_bloom = gun.bloom_degrees();
+        let mut fired = 0usize;
+        let mut step = 1u64;
+        while fired < 4 {
+            if gun.step(&world, true, [0.0; 3], Rotator::default(), DT, step).is_some() {
+                fired += 1;
+                let cur_bloom = gun.bloom_degrees();
+                assert!(
+                    cur_bloom > prev_bloom,
+                    "{maker} bloom must widen on shot {fired}: prev={prev_bloom:?}, cur={cur_bloom:?}"
+                );
+                assert!(
+                    gun.effective_total_spread_degrees() > 4.0,
+                    "{maker} combined spread must exceed base spread on sustained fire"
+                );
+                prev_bloom = cur_bloom;
+            }
+            step += 1;
+        }
+        // Release trigger and recover downward toward 0 bloom.
+        for _ in 0..120 {
+            let _ = gun.step(&world, false, [0.0; 3], Rotator::default(), DT, step);
+            step += 1;
+        }
+        assert!(
+            gun.bloom_degrees() < 1e-6,
+            "{maker} bloom must recover to 0 on pause, got {:?}",
+            gun.bloom_degrees()
+        );
+    }
+}
+
+#[test]
+fn wb5_tediore_reload_throw_triggers_on_empty_and_partial_mag_with_remaining_ammo_scaling() {
+    let world = wall_at(500.0);
+    let mut stats = WeaponStats::new(40.0, 0.10, Some(1.0), Some(2000.0));
+    stats.clip_size = Some(10);
+    stats.initial_clip = Some(10);
+    stats.initial_total_ammo = Some(60); // 10 in clip + 50 reserve
+    stats.reload_time = Some(1.0);
+    stats.reload_complete_percent = 1.0;
+
+    let mut gun = Gun::new(Ok(stats));
+    gun.set_manufacturer(Some("Tediore"));
+    assert!(gun.is_tediore_reload_throw_enabled());
+
+    // Guard: full magazine cannot reload or emit a throw.
+    let (started_full, req_full) = gun.begin_reload_with_throw();
+    assert!(!started_full && req_full.is_none());
+
+    // 1. Mid-mag throw with 7 rounds remaining (fire 3 shots -> in_clip = 7, total = 57).
+    let mut step = 1u64;
+    let mut fired = 0;
+    while fired < 3 {
+        if gun.step(&world, true, [0.0; 3], Rotator::default(), DT, step).is_some() {
+            fired += 1;
+        }
+        step += 1;
+    }
+    assert_eq!(gun.ammo().unwrap().in_clip, 7);
+    assert_eq!(gun.ammo().unwrap().total_ammo, Some(57));
+
+    let (started_mid7, req_mid7) = gun.begin_reload_with_throw();
+    assert!(started_mid7);
+    let mid7 = req_mid7.expect("mid-mag Tediore reload must emit throw request");
+    assert_eq!(mid7.rounds_left, 7);
+    assert!(!mid7.empty_mag);
+    assert_eq!(mid7.effective_damage_multiplier(), 8);
+    assert!((mid7.total_throw_damage - 40.0 * 8.0).abs() < 1e-6);
+    assert!((mid7.total_damage() - 320.0).abs() < 1e-6);
+    assert!((mid7.direct_damage() + mid7.splash_damage() - mid7.total_throw_damage).abs() < 1e-6);
+    assert!(mid7.spec.enabled, "Tediore throw spec must be enabled even when wired by manufacturer");
+    // Remaining 7 rounds leave with the thrown weapon (57 - 7 = 50 total reserve left for fresh digistruct).
+    assert_eq!(gun.ammo().unwrap().in_clip, 0);
+    assert_eq!(gun.ammo().unwrap().total_ammo, Some(50));
+
+    // Complete reload -> fresh 10-round magazine drawn from the 50 remaining rounds.
+    for _ in 0..70 {
+        let _ = gun.step(&world, false, [0.0; 3], Rotator::default(), DT, step);
+        step += 1;
+    }
+    assert!(!gun.is_reloading());
+    assert_eq!(gun.ammo().unwrap().in_clip, 10);
+    assert_eq!(gun.ammo().unwrap().total_ammo, Some(50));
+
+    // 2. Mid-mag throw with 3 rounds remaining (fire 7 shots -> in_clip = 3, total = 43).
+    fired = 0;
+    while fired < 7 {
+        if gun.step(&world, true, [0.0; 3], Rotator::default(), DT, step).is_some() {
+            fired += 1;
+        }
+        step += 1;
+    }
+    assert_eq!(gun.ammo().unwrap().in_clip, 3);
+    let (started_mid3, req_mid3) = gun.begin_reload_with_throw();
+    assert!(started_mid3);
+    let mid3 = req_mid3.expect("partial-mag reload with 3 rounds must emit throw");
+    assert_eq!(mid3.rounds_left, 3);
+    assert!(!mid3.empty_mag);
+    assert_eq!(mid3.effective_damage_multiplier(), 4);
+    assert!((mid3.total_throw_damage - 40.0 * 4.0).abs() < 1e-6);
+    assert!(
+        mid7.total_throw_damage > mid3.total_throw_damage,
+        "more remaining rounds must yield higher throw damage: mid7={:?}, mid3={:?}",
+        mid7.total_throw_damage,
+        mid3.total_throw_damage
+    );
+    assert_eq!(gun.ammo().unwrap().total_ammo, Some(40));
+
+    // Complete reload -> fresh 10-round magazine (40 total).
+    for _ in 0..70 {
+        let _ = gun.step(&world, false, [0.0; 3], Rotator::default(), DT, step);
+        step += 1;
+    }
+    assert_eq!(gun.ammo().unwrap().in_clip, 10);
+    assert_eq!(gun.ammo().unwrap().total_ammo, Some(40));
+
+    // 3. Empty-mag auto-reload throw: fire all 10 rounds until ammo == 0 triggers auto-reload.
+    let mut empty_req = None;
+    let mut empty_shots = 0;
+    while empty_req.is_none() && empty_shots < 15 {
+        if gun.step(&world, true, [0.0; 3], Rotator::default(), DT, step).is_some() {
+            empty_shots += 1;
+        }
+        if let Some(req) = gun.take_pending_tediore_throw() {
+            empty_req = Some(req);
+        }
+        step += 1;
+    }
+    assert_eq!(empty_shots, 10, "all 10 rounds in clip must fire before empty-mag auto-reload");
+    let empty_auto = empty_req.expect("empty-mag auto-reload must emit a base-damage Tediore throw");
+    assert!(gun.is_reloading());
+    assert_eq!(empty_auto.rounds_left, 0);
+    assert!(empty_auto.empty_mag);
+    assert_eq!(empty_auto.effective_damage_multiplier(), 1);
+    assert!((empty_auto.total_throw_damage - 40.0).abs() < 1e-6);
+    assert!(
+        mid3.total_throw_damage > empty_auto.total_throw_damage && empty_auto.total_throw_damage > 0.0,
+        "partial-mag throw must beat empty-mag base throw: mid3={:?}, empty={:?}",
+        mid3.total_throw_damage,
+        empty_auto.total_throw_damage
+    );
+    // Empty throw consumes 0 extra reserve rounds (40 - 10 fired = 30 remaining).
+    assert_eq!(gun.ammo().unwrap().in_clip, 0);
+    assert_eq!(gun.ammo().unwrap().total_ammo, Some(30));
+
+    // 4. Manual empty-mag reload (abort the auto-reload while in_clip == 0, then manually reload).
+    assert!(gun.abort_reload());
+    assert_eq!(gun.ammo().unwrap().in_clip, 0);
+    let (started_empty_manual, req_empty_manual) = gun.begin_reload_with_throw();
+    assert!(started_empty_manual);
+    let empty_manual = req_empty_manual.expect("manual reload on empty Tediore mag must also emit throw");
+    assert_eq!(empty_manual.rounds_left, 0);
+    assert!(empty_manual.empty_mag);
+    assert!((empty_manual.total_throw_damage - 40.0).abs() < 1e-6);
+
+    // 5. Guardrail: zero reserve ammo on empty mag must NOT reload or throw.
+    assert!(gun.abort_reload());
+    gun.sync_ammo(0, Some(0));
+    let (started_dry, req_dry) = gun.begin_reload_with_throw();
+    assert!(!started_dry && req_dry.is_none());
+
+    // 6. Non-Tediore gun never emits a Tediore throw on partial or empty reload.
+    let mut non_tediore = Gun::new(Ok(WeaponStats {
+        clip_size: Some(6),
+        initial_clip: Some(6),
+        initial_total_ammo: Some(24),
+        reload_time: Some(1.0),
+        ..WeaponStats::new(30.0, 0.1, Some(1.0), Some(2000.0))
+    }));
+    non_tediore.set_manufacturer(Some("Dahl"));
+    non_tediore.sync_ammo(3, Some(21));
+    let (started_dahl, req_dahl) = non_tediore.begin_reload_with_throw();
+    assert!(started_dahl && req_dahl.is_none());
+}
+
+#[test]
+fn wb5_vladof_spin_up_ramps_fire_rate_on_held_trigger_and_spools_down_on_release() {
+    let world = wall_at(500.0);
+    let mut stats = WeaponStats::new(22.0, 0.15, Some(1.0), Some(2000.0));
+    stats.clip_size = Some(80);
+    stats.initial_clip = Some(80);
+    stats.initial_total_ammo = Some(320);
+
+    let mut gun = Gun::new(Ok(stats.clone()));
+    gun.set_manufacturer_for_family(Some("Vladof"), WeaponFamily::AssaultRifle);
+    assert!(gun.is_vladof_spin_up());
+
+    // Idle state: starts at ~0.65x fire rate (longer fire interval = 0.15 / 0.65).
+    assert!((gun.spin_percent() - 0.0).abs() < 1e-6);
+    assert!((gun.spin_fire_rate_scale() - VLADOF_SPIN_UP_MIN_RATE_SCALE).abs() < 1e-6);
+    let idle_interval = gun.effective_fire_interval_seconds();
+    assert!((idle_interval - 0.15 / VLADOF_SPIN_UP_MIN_RATE_SCALE).abs() < 1e-5);
+
+    // Hold trigger for 1.3 s: collect shot times and confirm interval strictly shrinks toward 0.15 / 1.15.
+    let mut shot_steps = Vec::new();
+    let mut spin_mid = None;
+    let mut interval_mid = None;
+    let mut step = 1u64;
+    for _ in 0..78 {
+        if gun.step(&world, true, [0.0; 3], Rotator::default(), DT, step).is_some() {
+            shot_steps.push(step);
+        }
+        if step == 27 {
+            // ~0.45 s held (halfway through 0.9 s spin-up).
+            spin_mid = Some(gun.spin_percent());
+            interval_mid = Some(gun.effective_fire_interval_seconds());
+        }
+        step += 1;
+    }
+
+    let spin_mid = spin_mid.unwrap();
+    let interval_mid = interval_mid.unwrap();
+    let spun_interval = gun.effective_fire_interval_seconds();
+    assert!(spin_mid > 0.35 && spin_mid < 0.65, "mid spin_percent should be near 0.5, got {spin_mid:?}");
+    assert!((gun.spin_percent() - 1.0).abs() < 1e-5, "after 1.3 s spin_percent must reach 1.0");
+    assert!(
+        (gun.spin_fire_rate_scale() - VLADOF_SPIN_UP_MAX_RATE_SCALE).abs() < 1e-5,
+        "fully spun Vladof rate scale must reach 1.15x, got {:?}",
+        gun.spin_fire_rate_scale()
+    );
+    assert!(
+        idle_interval > interval_mid && interval_mid > spun_interval,
+        "Vladof fire interval must strictly shrink: idle={idle_interval:?} mid={interval_mid:?} spun={spun_interval:?}"
+    );
+    assert!((spun_interval - 0.15 / VLADOF_SPIN_UP_MAX_RATE_SCALE).abs() < 1e-5);
+
+    // Actual measured time between shots shrinks over sustained trigger hold.
+    assert!(shot_steps.len() >= 6, "expected at least 6 shots in 1.3 s, got {:?}", shot_steps.len());
+    let first_gap = shot_steps[1] - shot_steps[0];
+    let last_gap = shot_steps[shot_steps.len() - 1] - shot_steps[shot_steps.len() - 2];
+    assert!(
+        first_gap > last_gap,
+        "measured shot spacing must shrink as Vladof spools up: first_gap={first_gap}, last_gap={last_gap}"
+    );
+
+    // Release trigger: spools smoothly down (partial after 0.3 s, full reset to 0 after 0.7 s).
+    for _ in 0..18 {
+        assert!(gun.step(&world, false, [0.0; 3], Rotator::default(), DT, step).is_none());
+        step += 1;
+    }
+    let partial_down = gun.spin_percent();
+    assert!(
+        partial_down > 0.1 && partial_down < 0.9,
+        "Vladof must spool smoothly down after 0.3 s release, got {partial_down:?}"
+    );
+    for _ in 0..30 {
+        assert!(gun.step(&world, false, [0.0; 3], Rotator::default(), DT, step).is_none());
+        step += 1;
+    }
+    assert!(gun.spin_percent() < 1e-6, "spin_percent must reset to 0 on release");
+    assert!(
+        (gun.effective_fire_interval_seconds() - idle_interval).abs() < 1e-5,
+        "Vladof fire interval must reset to initial idle interval after spool-down"
+    );
+
+    // Family scoping: Vladof Pistol & Shotgun enable spin-up; Sniper & Launcher do not.
+    for (family, expect_spin) in [
+        (WeaponFamily::AssaultRifle, true),
+        (WeaponFamily::Pistol, true),
+        (WeaponFamily::Shotgun, true),
+        (WeaponFamily::SniperRifle, false),
+        (WeaponFamily::Launcher, false),
+    ] {
+        let mut g = Gun::new(Ok(stats.clone()));
+        g.set_manufacturer_for_family(Some("Vladof"), family);
+        assert_eq!(g.is_vladof_spin_up(), expect_spin, "unexpected spin-up flag for Vladof {family:?}");
+    }
+}
+
+#[test]
+fn wb5_amp_shield_splits_bonus_across_pellets_and_gives_full_bonus_on_single_pellet() {
+    // Pure per-pellet split formula checks.
+    let amp_total = 400.0;
+    let per_pellet_8 = amp_bonus_per_pellet(amp_total, 8);
+    assert!((per_pellet_8 - 50.0).abs() < 1e-6);
+    assert!(
+        (per_pellet_8 * 8.0 - amp_total).abs() < 1e-6,
+        "sum across 8 shotgun pellets must equal 1x Amp bonus"
+    );
+
+    let per_pellet_2 = amp_bonus_per_pellet(amp_total, 2);
+    assert!((per_pellet_2 - 200.0).abs() < 1e-6);
+    assert!((per_pellet_2 * 2.0 - amp_total).abs() < 1e-6);
+
+    let per_pellet_1 = amp_bonus_per_pellet(amp_total, 1);
+    assert!((per_pellet_1 - amp_total).abs() < 1e-6, "single-pellet weapon must get 100% Amp bonus");
+
+    // Edge cases: 0 pellets clamps to 1, non-finite or non-positive amp returns 0.
+    assert!((amp_bonus_per_pellet(amp_total, 0) - amp_total).abs() < 1e-6);
+    assert_eq!(amp_bonus_per_pellet(0.0, 8), 0.0);
+    assert_eq!(amp_bonus_per_pellet(-100.0, 8), 0.0);
+    assert_eq!(amp_bonus_per_pellet(f64::NAN, 8), 0.0);
+    assert_eq!(amp_bonus_per_pellet(f64::INFINITY, 8), 0.0);
+
+    // Gun damage helpers on an 8-pellet shotgun vs 1-pellet rifle.
+    let sg_stats = WeaponStats::new(20.0, 0.5, Some(8.0), Some(2000.0));
+    let sg_gun = Gun::new(Ok(sg_stats));
+    assert_eq!(sg_gun.listed_pellet_count(), 8);
+    let sg_pellet_dmg = sg_gun.effective_pellet_damage_with_amp(amp_total).unwrap();
+    assert!((sg_pellet_dmg - (20.0 + 50.0)).abs() < 1e-6);
+    assert!(
+        (sg_pellet_dmg * 8.0 - (20.0 * 8.0 + amp_total)).abs() < 1e-6,
+        "all 8 shotgun pellets together must add exactly 1x Amp bonus"
+    );
+    let sg_shot_dmg = sg_gun
+        .compute_shot_damage_with_amp(DefenseSurface::Flesh, false, false, 2.0, amp_total)
+        .unwrap();
+    assert!((sg_shot_dmg - 70.0).abs() < 1e-6);
+
+    let rifle_stats = WeaponStats::new(100.0, 0.2, Some(1.0), Some(4000.0));
+    let rifle_gun = Gun::new(Ok(rifle_stats));
+    assert_eq!(rifle_gun.listed_pellet_count(), 1);
+    let rifle_dmg = rifle_gun.effective_pellet_damage_with_amp(amp_total).unwrap();
+    assert!((rifle_dmg - 500.0).abs() < 1e-6);
+    let rifle_shot_dmg = rifle_gun
+        .compute_shot_damage_with_amp(DefenseSurface::Flesh, false, false, 2.0, amp_total)
+        .unwrap();
+    assert!((rifle_shot_dmg - 500.0).abs() < 1e-6);
+}
+
+#[test]
+fn wb5_ads_sway_produces_bounded_smooth_figure_eight_for_sniper_and_zero_at_hipfire() {
+    let deg_to_rad = std::f64::consts::PI / 180.0;
+    let mut sniper_ads = AdsState::new(WeaponFamily::SniperRifle);
+
+    // 1. Hipfire (blend == 0.0): exact (0.0, 0.0) across time.
+    for _ in 0..120 {
+        sniper_ads.step(1.0 / 60.0);
+        assert_eq!(
+            sniper_ads.ads_sway_offsets_rad(),
+            (0.0, 0.0),
+            "hipfire ADS sway must be exactly (0.0, 0.0)"
+        );
+    }
+
+    // 2. Aim down sights until fully blended (blend == 1.0), then sample 6 seconds (360 frames).
+    sniper_ads.set_aiming(true);
+    for _ in 0..20 {
+        sniper_ads.step(1.0 / 60.0);
+    }
+    assert!((sniper_ads.blend - 1.0).abs() < 1e-6);
+
+    let mut max_yaw_deg = 0.0f64;
+    let mut max_pitch_deg = 0.0f64;
+    let mut max_dyaw_deg = 0.0f64;
+    let mut max_dpitch_deg = 0.0f64;
+    let mut yaw_zero_crossings = 0usize;
+    let mut pitch_zero_crossings = 0usize;
+    let mut prev: Option<(f32, f32)> = None;
+
+    for _ in 0..360 {
+        sniper_ads.step(1.0 / 60.0);
+        let (yaw, pitch) = sniper_ads.ads_sway_offsets_rad();
+        assert!(yaw.is_finite() && pitch.is_finite());
+
+        let (crouch_yaw, crouch_pitch) = sniper_ads.ads_sway_offsets_rad_with_crouch(1.0);
+        assert!(crouch_yaw.is_finite() && crouch_pitch.is_finite());
+        assert!(
+            (f64::from(crouch_yaw) - f64::from(yaw) * ADS_SWAY_CROUCH_SCALE).abs() < 1e-5,
+            "crouch must damp yaw sway by ADS_SWAY_CROUCH_SCALE"
+        );
+        assert!(
+            (f64::from(crouch_pitch) - f64::from(pitch) * ADS_SWAY_CROUCH_SCALE).abs() < 1e-5,
+            "crouch must damp pitch sway by ADS_SWAY_CROUCH_SCALE"
+        );
+
+        let yaw_deg = f64::from(yaw).abs() / deg_to_rad;
+        let pitch_deg = f64::from(pitch).abs() / deg_to_rad;
+        if yaw_deg > max_yaw_deg {
+            max_yaw_deg = yaw_deg;
+        }
+        if pitch_deg > max_pitch_deg {
+            max_pitch_deg = pitch_deg;
+        }
+        if let Some((py, pp)) = prev {
+            let dy = (f64::from(yaw) - f64::from(py)).abs() / deg_to_rad;
+            let dp = (f64::from(pitch) - f64::from(pp)).abs() / deg_to_rad;
+            if dy > max_dyaw_deg {
+                max_dyaw_deg = dy;
+            }
+            if dp > max_dpitch_deg {
+                max_dpitch_deg = dp;
+            }
+            if (py < 0.0 && yaw >= 0.0) || (py > 0.0 && yaw <= 0.0) {
+                yaw_zero_crossings += 1;
+            }
+            if (pp < 0.0 && pitch >= 0.0) || (pp > 0.0 && pitch <= 0.0) {
+                pitch_zero_crossings += 1;
+            }
+        }
+        prev = Some((yaw, pitch));
+    }
+
+    // Sniper peak sway must be within ~0.35..0.55 deg on both axes.
+    assert!(
+        (0.35..=0.55).contains(&max_yaw_deg),
+        "sniper peak yaw sway must be in 0.35..=0.55 deg, got {max_yaw_deg:?}"
+    );
+    assert!(
+        (0.35..=0.55).contains(&max_pitch_deg),
+        "sniper peak pitch sway must be in 0.35..=0.55 deg, got {max_pitch_deg:?}"
+    );
+    // Smoothness: per-frame (1/60 s) delta must be tiny (< 0.06 deg/frame).
+    assert!(max_dyaw_deg < 0.06, "yaw sway step too abrupt: {max_dyaw_deg:?}");
+    assert!(max_dpitch_deg < 0.06, "pitch sway step too abrupt: {max_dpitch_deg:?}");
+    // Figure-8 Lissajous ratio: pitch oscillates at 2x yaw frequency.
+    assert!(
+        pitch_zero_crossings >= yaw_zero_crossings + 2,
+        "figure-8 sway must cross pitch zero ~2x as often as yaw: yaw={yaw_zero_crossings}, pitch={pitch_zero_crossings}"
+    );
+
+    // Rotator-unit helper must be finite and non-zero at peak sway.
+    let (yaw_ru, pitch_ru) = sniper_ads.ads_sway_offsets_rotator_units(0.0);
+    assert!(yaw_ru.abs() <= 200 && pitch_ru.abs() <= 200);
+
+    // Release ADS back to hipfire: returns smoothly to (0.0, 0.0).
+    sniper_ads.set_aiming(false);
+    for _ in 0..20 {
+        sniper_ads.step(1.0 / 60.0);
+    }
+    assert_eq!(sniper_ads.ads_sway_offsets_rad(), (0.0, 0.0));
+
+    // 3. Non-sniper families have subtle micro-sway (~0.04..0.08 deg) and 0 at hipfire.
+    for family in [
+        WeaponFamily::Pistol,
+        WeaponFamily::Smg,
+        WeaponFamily::AssaultRifle,
+        WeaponFamily::Shotgun,
+        WeaponFamily::Launcher,
+    ] {
+        let mut ads = AdsState::new(family);
+        assert_eq!(ads.ads_sway_offsets_rad(), (0.0, 0.0));
+        ads.set_aiming(true);
+        for _ in 0..20 {
+            ads.step(1.0 / 60.0);
+        }
+        let mut peak_yaw = 0.0f64;
+        let mut peak_pitch = 0.0f64;
+        for _ in 0..300 {
+            ads.step(1.0 / 60.0);
+            let (y, p) = ads.ads_sway_offsets_rad();
+            assert!(y.is_finite() && p.is_finite());
+            peak_yaw = peak_yaw.max(f64::from(y).abs() / deg_to_rad);
+            peak_pitch = peak_pitch.max(f64::from(p).abs() / deg_to_rad);
+        }
+        assert!(
+            (0.04..=0.085).contains(&peak_yaw) && (0.04..=0.085).contains(&peak_pitch),
+            "{family:?} micro-sway must be ~0.04..0.08 deg, got yaw={peak_yaw:?}, pitch={peak_pitch:?}"
+        );
+    }
+
+    // 4. Gun::ads_sway_offsets_rad matches evaluator and guards NaN/Inf.
+    let world = wall_at(500.0);
+    let mut gun = Gun::new(Ok(WeaponStats::new(100.0, 1.0, Some(1.0), Some(4000.0))));
+    gun.set_weapon_family(WeaponFamily::SniperRifle);
+    assert_eq!(gun.ads_sway_offsets_rad(), (0.0, 0.0));
+    gun.set_zoom_effect(1.0);
+    for step in 1..=30u64 {
+        let _ = gun.step(&world, false, [0.0; 3], Rotator::default(), DT, step);
+    }
+    let (gy, gp) = gun.ads_sway_offsets_rad();
+    assert!(gy.is_finite() && gp.is_finite() && (gy.abs() > 0.0 || gp.abs() > 0.0));
+    let (nan_y, nan_p) = evaluate_ads_sway_rad(WeaponFamily::SniperRifle, f32::NAN, f64::INFINITY, f32::NAN);
+    assert_eq!((nan_y, nan_p), (0.0, 0.0));
+}
+

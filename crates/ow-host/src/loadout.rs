@@ -91,8 +91,10 @@ use crate::inventory::{GearItem, GearSlotKind, GearStatRow, InventoryItemCardVie
 use crate::sim::PhaselockHudState;
 use crate::viewmodel::FiringGlowImpulse;
 use crate::weapon::{
-    DEFAULT_RELOAD_COMPLETE_PERCENT, DEFAULT_ZOOMED_RECOIL_ANIM_SCALE, Gun, WeaponEvaluator,
-    WeaponStats,
+    ADS_SWAY_TIME_WRAP_S, DEFAULT_RELOAD_COMPLETE_PERCENT, DEFAULT_ZOOMED_RECOIL_ANIM_SCALE, Gun,
+    HYPERION_DECAY_STEP_S, HYPERION_INITIAL_KICK_SCALE, HYPERION_MAX_SUSTAINED_SHOTS,
+    HYPERION_STABILIZED_KICK_SCALE, WeaponEvaluator, WeaponStats, amp_bonus_per_pellet,
+    evaluate_ads_sway_rad, hyperion_reverse_accuracy_pool, standard_accuracy_pool,
 };
 
 #[cfg(test)]
@@ -1891,6 +1893,27 @@ pub struct LoadoutSlot {
     pub grade_index: i32,
 }
 
+/// Returns `true` when `manufacturer` identifies Hyperion (enables reverse recoil / stabilizing accuracy; UNVERIFIED).
+pub fn is_hyperion_manufacturer(manufacturer: &str) -> bool {
+    manufacturer.trim().to_ascii_lowercase().contains("hyperion")
+}
+
+/// Returns `true` when `manufacturer` identifies Tediore (enables reload-throw on mid-mag & empty-mag reload; UNVERIFIED).
+pub fn is_tediore_manufacturer(manufacturer: &str) -> bool {
+    let lower = manufacturer.trim().to_ascii_lowercase();
+    lower.contains("tediore") || lower.contains("tedior")
+}
+
+/// Returns `true` when `(manufacturer, family)` uses Vladof's automatic spin-up fire-rate ramp (`0.65x -> 1.15x`
+/// over `0.9 s` for Vladof Assault Rifles, Pistols, and Shotguns; UNVERIFIED).
+pub fn is_vladof_spin_up_weapon(manufacturer: &str, family: WeaponFamily) -> bool {
+    manufacturer.trim().to_ascii_lowercase().contains("vladof")
+        && matches!(
+            family,
+            WeaponFamily::AssaultRifle | WeaponFamily::Pistol | WeaponFamily::Shotgun
+        )
+}
+
 impl LoadoutSlot {
     /// Builds a [`LoadoutSlot`] from its metadata, evaluated [`WeaponStats`], and extracted [`GestaltParts`].
     #[allow(clippy::too_many_arguments)]
@@ -1903,16 +1926,27 @@ impl LoadoutSlot {
         stats: WeaponStats,
         gestalt: GestaltParts,
     ) -> Self {
+        let manufacturer: String = manufacturer.into();
         let rarity_name = rarity_name.into();
         let rarity_color = rarity_color_for_band(&rarity_name);
         let mut gun = Gun::new(Ok(stats.clone()));
         let (impulse_deg, kick_data) = default_kick_profile_for_family(weapon_type);
         gun.set_kick_data(kick_data);
         gun.set_per_shot_accuracy_impulse(impulse_deg);
+        gun.set_weapon_family(weapon_type);
+        if is_hyperion_manufacturer(&manufacturer) {
+            gun.set_hyperion_reverse_recoil(true);
+        }
+        if is_tediore_manufacturer(&manufacturer) {
+            gun.set_tediore_reload_throw_enabled(true);
+        }
+        if is_vladof_spin_up_weapon(&manufacturer, weapon_type) && stats.automatic_burst_count == 0 {
+            gun.set_vladof_spin_up(true);
+        }
         let monetary_value = fallback_weapon_monetary_value(level, &rarity_name);
         Self {
             display_name: display_name.into(),
-            manufacturer: manufacturer.into(),
+            manufacturer,
             weapon_type,
             rarity_name,
             rarity_color,
@@ -4212,6 +4246,19 @@ pub struct WeaponFeel {
     /// When `true`, Maya's native cooked `Reload_*` and `Draw` clips are active, so procedural
     /// `reload_offset` and `equip_dip` are zeroed out to avoid shoving the native rig off-screen.
     native_arms_active: bool,
+    /// When `true`, active manufacturer is Hyperion: `accuracy_pool` starts wide and tightens on consecutive shots,
+    /// and sustained shots dampen per-shot view kick (`UNVERIFIED` host curve).
+    is_hyperion: bool,
+    /// Consecutive Hyperion shots contributing to kick stabilization (`0..=HYPERION_MAX_SUSTAINED_SHOTS`; UNVERIFIED).
+    hyperion_sustained_shots: u32,
+    /// Idle elapsed time since the last Hyperion shot, seconds (UNVERIFIED).
+    hyperion_idle_s: f64,
+    /// Active weapon family used by [`Self::ads_sway_offsets_rad`] (UNVERIFIED).
+    weapon_family: WeaponFamily,
+    /// Continuous monotonic clock wrapped at [`ADS_SWAY_TIME_WRAP_S`] driving smooth ADS breathing sway (UNVERIFIED).
+    sway_time_s: f64,
+    /// Cached crouch blend (`0.0` standing, `1.0` crouched) for [`Self::ads_sway_offsets_rad`] (UNVERIFIED).
+    crouch_factor: f32,
 }
 
 impl Default for WeaponFeel {
@@ -4298,6 +4345,12 @@ impl WeaponFeel {
             bob_offset: [0.0; 3],
             reload_progress: None,
             native_arms_active: false,
+            is_hyperion: false,
+            hyperion_sustained_shots: 0,
+            hyperion_idle_s: 0.0,
+            weapon_family: WeaponFamily::Pistol,
+            sway_time_s: 0.0,
+            crouch_factor: 0.0,
         }
     }
 
@@ -4339,9 +4392,92 @@ impl WeaponFeel {
     }
 
     /// Applies manufacturer-specific `ZoomedRecoilAnimScale` (`0.9` for Maliwan, `0.1` default;
-    /// `WEAPON_VISUALS.md` section 23 / `NATIVE_WEAPON_TRIGGER_AMMO.md` section 5).
+    /// `WEAPON_VISUALS.md` section 23 / `NATIVE_WEAPON_TRIGGER_AMMO.md` section 5) and switches Hyperion
+    /// reverse-recoil accuracy-pool mode (idempotent when the Hyperion state has not changed; UNVERIFIED).
     pub fn set_manufacturer(&mut self, manufacturer: Option<&str>) {
         self.set_zoomed_recoil_anim_scale(zoomed_recoil_anim_scale_for_manufacturer(manufacturer));
+        let next_hyperion = manufacturer.is_some_and(is_hyperion_manufacturer);
+        if next_hyperion != self.is_hyperion {
+            self.is_hyperion = next_hyperion;
+            self.hyperion_sustained_shots = 0;
+            self.hyperion_idle_s = 0.0;
+            self.accuracy_pool = if next_hyperion {
+                hyperion_reverse_accuracy_pool()
+            } else {
+                standard_accuracy_pool()
+            };
+        }
+    }
+
+    /// True when Hyperion reverse recoil / stabilizing accuracy is active on this [`WeaponFeel`] (UNVERIFIED).
+    pub const fn is_hyperion_reverse_recoil(&self) -> bool {
+        self.is_hyperion
+    }
+
+    /// Hyperion stabilization progress in `0.0..=1.0` (`0.0` unstabilized / non-Hyperion, `1.0` fully stabilized;
+    /// UNVERIFIED).
+    pub fn hyperion_stabilization(&self) -> f64 {
+        if !self.is_hyperion {
+            return 0.0;
+        }
+        (f64::from(self.hyperion_sustained_shots) / f64::from(HYPERION_MAX_SUSTAINED_SHOTS)).clamp(0.0, 1.0)
+    }
+
+    /// Current dynamic bloom in degrees above `accuracy_pool.min_value` (`(value - min_value).max(0.0)`).
+    pub fn bloom_degrees(&self) -> f64 {
+        let val = if self.accuracy_pool.value.is_finite() {
+            self.accuracy_pool.value
+        } else {
+            self.accuracy_pool.min_value
+        };
+        let min = if self.accuracy_pool.min_value.is_finite() {
+            self.accuracy_pool.min_value
+        } else {
+            0.0
+        };
+        (val - min).max(0.0)
+    }
+
+    /// Active [`WeaponFamily`] used to scale [`Self::ads_sway_offsets_rad`] (UNVERIFIED).
+    pub const fn weapon_family(&self) -> WeaponFamily {
+        self.weapon_family
+    }
+
+    /// Sets the active [`WeaponFamily`] for [`Self::ads_sway_offsets_rad`] (UNVERIFIED).
+    pub fn set_weapon_family(&mut self, family: WeaponFamily) {
+        self.weapon_family = family;
+    }
+
+    /// Sets the crouch damping factor in `0.0..=1.0` (`0.0` standing, `1.0` crouched) for
+    /// [`Self::ads_sway_offsets_rad`] (UNVERIFIED).
+    pub fn set_crouch_factor(&mut self, crouch_factor: f32) {
+        self.crouch_factor = if crouch_factor.is_finite() {
+            crouch_factor.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+    }
+
+    /// Convenience setter for boolean crouched state (`true` -> `1.0`, `false` -> `0.0`; UNVERIFIED).
+    pub fn set_crouched(&mut self, crouched: bool) {
+        self.crouch_factor = if crouched { 1.0 } else { 0.0 };
+    }
+
+    /// Smooth deterministic ADS breathing sway `(yaw_rad, pitch_rad)` scaled by `self.zoom_effect` and
+    /// `self.crouch_factor` (`(0.0, 0.0)` at hipfire; UNVERIFIED host feel).
+    pub fn ads_sway_offsets_rad(&self) -> (f32, f32) {
+        self.ads_sway_offsets_rad_with_crouch(self.crouch_factor)
+    }
+
+    /// Smooth deterministic ADS breathing sway `(yaw_rad, pitch_rad)` for an explicit `crouch_factor` in `0.0..=1.0`
+    /// (`(0.0, 0.0)` at hipfire; UNVERIFIED host feel).
+    pub fn ads_sway_offsets_rad_with_crouch(&self, crouch_factor: f32) -> (f32, f32) {
+        let blend = if self.zoom_effect.is_finite() {
+            self.zoom_effect.clamp(0.0, 1.0) as f32
+        } else {
+            0.0
+        };
+        evaluate_ads_sway_rad(self.weapon_family, blend, self.sway_time_s, crouch_factor)
     }
 
     /// Gates procedural `reload_offset` and `equip_dip` OFF when `active` is `true` so Maya's native cooked
@@ -4438,8 +4574,23 @@ impl WeaponFeel {
         if zoom_effect.is_finite() {
             self.zoom_effect = zoom_effect.clamp(0.0, 1.0);
         }
-        self.accuracy_pool.impulse(impulse_deg);
-        let kick_ru = Kick::amount(impulse_deg, self.zoom_effect, self.kick_data.zoom_multiplier);
+        let effective_kick_impulse = if self.is_hyperion {
+            let t = (f64::from(self.hyperion_sustained_shots) / f64::from(HYPERION_MAX_SUSTAINED_SHOTS))
+                .clamp(0.0, 1.0);
+            let kick_scale = HYPERION_INITIAL_KICK_SCALE
+                + (HYPERION_STABILIZED_KICK_SCALE - HYPERION_INITIAL_KICK_SCALE) * t;
+            self.accuracy_pool.impulse(-impulse_deg.abs());
+            self.hyperion_sustained_shots = self
+                .hyperion_sustained_shots
+                .saturating_add(1)
+                .min(HYPERION_MAX_SUSTAINED_SHOTS);
+            self.hyperion_idle_s = 0.0;
+            impulse_deg.abs() * kick_scale
+        } else {
+            self.accuracy_pool.impulse(impulse_deg);
+            impulse_deg
+        };
+        let kick_ru = Kick::amount(effective_kick_impulse, self.zoom_effect, self.kick_data.zoom_multiplier);
         self.view_kick.add(kick_ru, &self.kick_data, fov_ratio, r1, r2);
         // Prime one half-frame chase step so immediate frame-0 viewmodel/camera reads reflect the kick impulse.
         self.view_kick.tick(1.0 / 120.0, &self.kick_data);
@@ -4470,6 +4621,9 @@ impl WeaponFeel {
         self.reload_progress = None;
         self.equip_dip.pos = -1.0;
         self.equip_dip.vel = 0.0;
+        self.hyperion_sustained_shots = 0;
+        self.hyperion_idle_s = 0.0;
+        self.accuracy_pool.reset(self.is_hyperion);
     }
 
     /// Computes a smooth subtle reload translation and rotation offset `(pos_uu, [pitch, yaw, roll]_rad)` for a
@@ -4493,6 +4647,19 @@ impl WeaponFeel {
             return;
         }
         let dt_f = f64::from(dt);
+        self.sway_time_s = (self.sway_time_s + dt_f) % ADS_SWAY_TIME_WRAP_S;
+        if self.is_hyperion && self.hyperion_sustained_shots > 0 {
+            self.hyperion_idle_s += dt_f;
+            while self.hyperion_sustained_shots > 0
+                && self.hyperion_idle_s >= 0.20 + HYPERION_DECAY_STEP_S
+            {
+                self.hyperion_sustained_shots -= 1;
+                self.hyperion_idle_s -= HYPERION_DECAY_STEP_S;
+            }
+            if self.hyperion_sustained_shots == 0 {
+                self.hyperion_idle_s = 0.0;
+            }
+        }
         // BL2 linear ADS ZoomEffect ramp: ±dt / ZoomTime (`ZoomTime = 0.2 s`, live-confirmed).
         const ZOOM_TIME_SEC: f64 = 0.20;
         let zoom_delta = dt_f / ZOOM_TIME_SEC;
@@ -6176,6 +6343,66 @@ pub fn eval_amp_shot(current_shield: f32, max_shield: f32, shield: &EquippedShie
         }
         _ => (0.0, 0.0),
     }
+}
+
+/// Splits an Amp Shield's flat `total_amp_damage` evenly across `listed_pellet_count` pellets following Borderlands 2's
+/// verified per-pellet flat-addition split rule (`WEAPON_PROJECTILES.md` section 3 row "Per-pellet damage";
+/// `ow_combat::firing::multi_projectile_damage`).
+///
+/// Single-pellet weapons (`listed_pellet_count <= 1`) receive 100% of `total_amp_damage`; multi-pellet weapons
+/// (`listed_pellet_count > 1`, e.g., `x6`/`x8`/`x12` shotguns, `x2` double-accessory pistols) receive
+/// `total_amp_damage / listed_pellet_count` per pellet so the sum across all listed pellets equals `1x` Amp bonus.
+pub fn split_amp_bonus_per_pellet(total_amp_damage: f32, listed_pellet_count: u32) -> f32 {
+    let total = sanitize_non_neg_f32(total_amp_damage, MAX_GEAR_DAMAGE);
+    if total <= 0.0 {
+        return 0.0;
+    }
+    let per_pellet = amp_bonus_per_pellet(f64::from(total), listed_pellet_count.max(1) as usize) as f32;
+    if per_pellet.is_finite() && per_pellet > 0.0 {
+        per_pellet
+    } else {
+        0.0
+    }
+}
+
+/// Evaluates an Amp Shield bonus shot and splits the flat Amp damage across `listed_pellet_count` pellets
+/// (`per_pellet_amp_damage = total_amp_damage / listed_pellet_count.max(1)`), while returning the **per-shot**
+/// `amp_drain` (applied once per trigger pull, never multiplied by pellet count).
+///
+/// Returns `(per_pellet_amp_damage, amp_drain)`. When the shield is not full or is not an Amp shield, returns
+/// `(0.0, 0.0)`. The per-pellet split follows BL2's verified `multi_projectile_damage` rule (`WEAPON_PROJECTILES.md`
+/// section 3); the full-shield threshold epsilon remains **UNVERIFIED**.
+pub fn eval_amp_shot_for_pellets(
+    current_shield: f32,
+    max_shield: f32,
+    shield: &EquippedShieldStats,
+    listed_pellet_count: u32,
+) -> (f32, f32) {
+    let (total_amp, drain) = eval_amp_shot(current_shield, max_shield, shield);
+    if total_amp <= 0.0 {
+        return (0.0, 0.0);
+    }
+    (split_amp_bonus_per_pellet(total_amp, listed_pellet_count), drain)
+}
+
+/// Convenience wrapper around [`eval_amp_shot_for_pellets`] that reads `stats.listed_pellet_count()` from
+/// [`WeaponStats`], returning `(per_pellet_amp_damage, amp_drain)`.
+pub fn eval_amp_shot_for_weapon(
+    current_shield: f32,
+    max_shield: f32,
+    shield: &EquippedShieldStats,
+    stats: &WeaponStats,
+) -> (f32, f32) {
+    let pellets = u32::try_from(stats.listed_pellet_count()).unwrap_or(u32::MAX);
+    eval_amp_shot_for_pellets(current_shield, max_shield, shield, pellets)
+}
+
+/// Applies one Amp shot's `amp_drain` cleanly to `current_shield`, clamping to `0.0..=MAX_SHIELD_CAPACITY` and
+/// guarding against non-finite or negative inputs.
+pub fn apply_amp_shield_drain(current_shield: f32, amp_drain: f32) -> f32 {
+    let cur = sanitize_non_neg_f32(current_shield, MAX_SHIELD_CAPACITY);
+    let drain = sanitize_non_neg_f32(amp_drain, MAX_SHIELD_CAPACITY);
+    (cur - drain).clamp(0.0, MAX_SHIELD_CAPACITY)
 }
 
 /// Evaluates whether a shield damage transition triggers a Nova Shield detonation.
