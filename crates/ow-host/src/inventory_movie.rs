@@ -68,6 +68,37 @@ pub const STATUS_MENU_SCANLINES_ALPHA: f64 = 9.0;
 /// Maximum Credits value pushed into `inventory.currencyPanel.credits` (`digit1..digit8`; UNVERIFIED).
 pub const MAX_DISPLAY_CREDITS: u32 = 99_999_999;
 
+/// Maximum Eridium value formatted in `CurrencyAndSduReadout` (`UNVERIFIED` host display cap).
+pub const MAX_DISPLAY_ERIDIUM: u32 = 999;
+
+/// Base starter backpack capacity before Crazy Earl SDU upgrades (`UNVERIFIED`).
+pub const SDU_BASE_BACKPACK_SLOTS: usize = 12;
+
+/// Slots granted per Crazy Earl Backpack SDU upgrade tier (`UNVERIFIED`).
+pub const SDU_SLOTS_PER_UPGRADE: usize = 3;
+
+/// Maximum Crazy Earl Backpack SDU upgrade tiers (`12 + 9 * 3 = 39`; `UNVERIFIED`).
+pub const SDU_MAX_UPGRADE_TIERS: u8 = 9;
+
+/// Maximum expanded backpack slot capacity (`39`; `UNVERIFIED`).
+pub const SDU_MAX_BACKPACK_SLOTS: usize =
+    SDU_BASE_BACKPACK_SLOTS + (SDU_MAX_UPGRADE_TIERS as usize) * SDU_SLOTS_PER_UPGRADE;
+
+/// Compare delta green color (`Better` stat arrow; `UNVERIFIED` host palette).
+pub const COMPARE_BETTER_HEX: u32 = 0x58E058;
+/// Compare delta red color (`Worse` stat arrow; `UNVERIFIED` host palette).
+pub const COMPARE_WORSE_HEX: u32 = 0xE84848;
+/// Compare delta neutral color (`Equal` / incomparable; `UNVERIFIED` host palette).
+pub const COMPARE_EQUAL_HEX: u32 = 0xB8C8D8;
+/// Favorite star badge color (`UNVERIFIED` host palette).
+pub const FAVORITE_STAR_HEX: u32 = 0xFFD100;
+/// Trash cross (`X`) badge color (`UNVERIFIED` host palette).
+pub const TRASH_CROSS_HEX: u32 = 0xE84848;
+/// Credits readout gold tint (`UNVERIFIED` host palette).
+pub const CREDITS_TEXT_HEX: u32 = 0xF0C040;
+/// Eridium readout violet tint (`UNVERIFIED` host palette).
+pub const ERIDIUM_TEXT_HEX: u32 = 0xC878F8;
+
 /// Maximum pre-warm frames stepped at 30 fps during lazy first-open load so `StatusMenu.swf` enters
 /// `"inventory"`, finishes its opening tween, applies composition scale, and renders the first
 /// settled frame cleanly (UNVERIFIED host choice).
@@ -336,6 +367,453 @@ pub const fn compare_arrow_label(arrow: CompareArrow) -> &'static str {
         CompareArrow::Worse => "down",
         CompareArrow::Equal | CompareArrow::None => "blank",
     }
+}
+
+// ------------------------------------------------------------------------------------------------ Wave-2 Favorite/Trash, Eridium/SDU & Compare Delta helpers (UNVERIFIED)
+
+/// Presentation badge for Favorite (`Star`) / Trash (`X`) item tagging (`UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ItemMarkBadge {
+    #[default]
+    None,
+    /// Star favorite tag (`ItemMark::Favorite`, Scaleform code `2`).
+    FavoriteStar,
+    /// Cross trash/junk tag (`ItemMark::Junk`, Scaleform code `1`).
+    TrashCross,
+}
+
+impl ItemMarkBadge {
+    /// Converts an [`ItemMark`] to its presentation badge.
+    pub const fn from_mark(mark: ItemMark) -> Self {
+        match mark {
+            ItemMark::None => ItemMarkBadge::None,
+            ItemMark::Favorite => ItemMarkBadge::FavoriteStar,
+            ItemMark::Junk => ItemMarkBadge::TrashCross,
+        }
+    }
+
+    /// Converts this presentation badge back into [`ItemMark`].
+    pub const fn to_mark(self) -> ItemMark {
+        match self {
+            ItemMarkBadge::None => ItemMark::None,
+            ItemMarkBadge::FavoriteStar => ItemMark::Favorite,
+            ItemMarkBadge::TrashCross => ItemMark::Junk,
+        }
+    }
+
+    /// Scaleform `SetTrashFavoriteMark` numeric code (`0` = none, `1` = trash, `2` = favorite).
+    pub const fn scaleform_code(self) -> i32 {
+        item_mark_code(self.to_mark())
+    }
+
+    /// Toggles the Favorite (`Star`) tag on/off (replacing Trash if currently marked Trash).
+    pub const fn toggle_favorite(self) -> Self {
+        match self {
+            ItemMarkBadge::FavoriteStar => ItemMarkBadge::None,
+            ItemMarkBadge::None | ItemMarkBadge::TrashCross => ItemMarkBadge::FavoriteStar,
+        }
+    }
+
+    /// Toggles the Trash (`X`) tag on/off (replacing Favorite if currently marked Favorite).
+    pub const fn toggle_trash(self) -> Self {
+        match self {
+            ItemMarkBadge::TrashCross => ItemMarkBadge::None,
+            ItemMarkBadge::None | ItemMarkBadge::FavoriteStar => ItemMarkBadge::TrashCross,
+        }
+    }
+
+    /// Compact ASCII/symbol glyph for host overlays (`""`, `"*"`, `"X"`; `UNVERIFIED`).
+    pub const fn symbol(self) -> &'static str {
+        match self {
+            ItemMarkBadge::None => "",
+            ItemMarkBadge::FavoriteStar => "*",
+            ItemMarkBadge::TrashCross => "X",
+        }
+    }
+
+    /// Human-readable short badge label (`"None"`, `"Favorite"`, `"Trash"`).
+    pub const fn short_label(self) -> &'static str {
+        match self {
+            ItemMarkBadge::None => "None",
+            ItemMarkBadge::FavoriteStar => "Favorite",
+            ItemMarkBadge::TrashCross => "Trash",
+        }
+    }
+
+    /// Display tint color (`0xRRGGBB`; `UNVERIFIED` host palette).
+    pub const fn color_hex(self) -> u32 {
+        match self {
+            ItemMarkBadge::None => COMPARE_EQUAL_HEX,
+            ItemMarkBadge::FavoriteStar => FAVORITE_STAR_HEX,
+            ItemMarkBadge::TrashCross => TRASH_CROSS_HEX,
+        }
+    }
+}
+
+/// Toggles Favorite (`target_favorite = true`) or Trash (`target_favorite = false`) on `current`,
+/// clearing the mark if it was already set (`UNVERIFIED`).
+pub const fn toggle_item_mark(current: ItemMark, target_favorite: bool) -> ItemMark {
+    current.toggled(target_favorite)
+}
+
+/// Result of querying sellable trash-tagged backpack items for one-click vendor bulk sell
+/// (`UNVERIFIED` host helper; never includes equipped items or favorite-tagged items).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BulkSellTrashSummary {
+    /// Stable IDs of unequipped backpack items currently tagged [`ItemMark::Junk`].
+    pub item_ids: Vec<u64>,
+    /// Number of trash items ready to sell.
+    pub item_count: usize,
+    /// Saturating total monetary value of all sellable trash items.
+    pub total_sell_value: u64,
+}
+
+impl BulkSellTrashSummary {
+    /// True when at least one unequipped trash item is available to sell.
+    pub const fn has_trash(&self) -> bool {
+        self.item_count > 0
+    }
+}
+
+/// Collects all unequipped items tagged [`ItemMark::Junk`] from a slice of [`InventoryItemCardView`]
+/// cards (`UNVERIFIED` bulk-sell-trash query helper; excludes equipped and favorite items).
+pub fn collect_trash_item_ids_from_cards(cards: &[InventoryItemCardView]) -> BulkSellTrashSummary {
+    let mut item_ids = Vec::new();
+    let mut total_sell_value = 0u64;
+    for card in cards {
+        if !card.equipped && card.mark == ItemMark::Junk {
+            item_ids.push(card.id);
+            let val = u64::try_from(card.monetary_value.max(0)).unwrap_or(0);
+            total_sell_value = total_sell_value.saturating_add(val);
+        }
+    }
+    let item_count = item_ids.len();
+    BulkSellTrashSummary {
+        item_ids,
+        item_count,
+        total_sell_value,
+    }
+}
+
+/// Collects all unequipped backpack items tagged [`ItemMark::Junk`] from `view` (`UNVERIFIED`).
+pub fn collect_bulk_sell_trash(view: &InventoryOverlayView) -> BulkSellTrashSummary {
+    collect_trash_item_ids_from_cards(&view.backpack_rows)
+}
+
+/// Computes dynamic backpack slot capacity for a Crazy Earl Backpack SDU upgrade tier (`0..=9`),
+/// scaling linearly from `12` up to `39` (`12 + tier * 3`; `UNVERIFIED`).
+pub const fn sdu_backpack_capacity_for_tier(sdu_tier: u8) -> usize {
+    let clamped = if sdu_tier > SDU_MAX_UPGRADE_TIERS {
+        SDU_MAX_UPGRADE_TIERS
+    } else {
+        sdu_tier
+    };
+    SDU_BASE_BACKPACK_SLOTS + (clamped as usize) * SDU_SLOTS_PER_UPGRADE
+}
+
+/// Derives the Crazy Earl Backpack SDU upgrade tier (`0..=9`) corresponding to `capacity` (`UNVERIFIED`).
+pub const fn sdu_tier_for_backpack_capacity(capacity: usize) -> u8 {
+    if capacity <= SDU_BASE_BACKPACK_SLOTS {
+        return 0;
+    }
+    let extra = capacity - SDU_BASE_BACKPACK_SLOTS;
+    let tier = extra / SDU_SLOTS_PER_UPGRADE;
+    if tier >= SDU_MAX_UPGRADE_TIERS as usize {
+        SDU_MAX_UPGRADE_TIERS
+    } else {
+        tier as u8
+    }
+}
+
+/// Formats integer credits with thousands commas and a leading `$` (`1250` -> `"$1,250"`).
+pub fn format_credits_with_commas(credits: u32) -> String {
+    let clamped = credits.min(MAX_DISPLAY_CREDITS);
+    let digits = clamped.to_string();
+    let len = digits.len();
+    let mut out = String::with_capacity(len + len / 3 + 1);
+    out.push('$');
+    for (idx, ch) in digits.chars().enumerate() {
+        if idx > 0 && (len - idx) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Combined Cash, Eridium, and dynamic SDU backpack capacity readout (`UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CurrencyAndSduReadout {
+    pub cash: u32,
+    pub eridium: u32,
+    pub backpack_used: usize,
+    pub backpack_max_slots: usize,
+    pub sdu_tier: u8,
+    pub backpack_full: bool,
+    pub cash_display: String,
+    pub eridium_display: String,
+    pub capacity_display: String,
+}
+
+impl CurrencyAndSduReadout {
+    /// Builds a readout from raw counts, clamping Cash to [`MAX_DISPLAY_CREDITS`] and Eridium to
+    /// [`MAX_DISPLAY_ERIDIUM`], and resolving dynamic SDU tier (`12..=39`; `UNVERIFIED`).
+    pub fn from_counts(cash: u32, eridium: u32, used: usize, max_slots: usize) -> Self {
+        let cash = cash.min(MAX_DISPLAY_CREDITS);
+        let eridium = eridium.min(MAX_DISPLAY_ERIDIUM);
+        let effective_max = if max_slots == 0 {
+            SDU_BASE_BACKPACK_SLOTS
+        } else {
+            max_slots.clamp(SDU_BASE_BACKPACK_SLOTS, SDU_MAX_BACKPACK_SLOTS)
+        };
+        let sdu_tier = sdu_tier_for_backpack_capacity(effective_max);
+        let backpack_full = used >= effective_max;
+        let cash_display = format_credits_with_commas(cash);
+        let eridium_display = format!("E {eridium}");
+        let capacity_display = format!("{used}/{effective_max}");
+        Self {
+            cash,
+            eridium,
+            backpack_used: used,
+            backpack_max_slots: effective_max,
+            sdu_tier,
+            backpack_full,
+            cash_display,
+            eridium_display,
+            capacity_display,
+        }
+    }
+
+    /// Builds a readout directly from an [`InventoryOverlayView`].
+    pub fn from_view(view: &InventoryOverlayView) -> Self {
+        Self::from_counts(
+            view.money,
+            view.eridium,
+            view.backpack_used,
+            view.backpack_capacity,
+        )
+    }
+
+    /// Formats a compact `$WillowBody` Flash HTML readout combining Cash, Eridium, and Backpack
+    /// SDU slot usage (`UNVERIFIED`).
+    pub fn format_flash_html(&self) -> String {
+        let cap_col = if self.backpack_full {
+            COMPARE_WORSE_HEX
+        } else {
+            CARD_TEXT_COLOUR
+        };
+        format!(
+            "<font face=\"$WillowBody\" size=\"15\"><font color=\"#{CREDITS_TEXT_HEX:06x}\">{}</font>   <font color=\"#{ERIDIUM_TEXT_HEX:06x}\">{}</font>   <font color=\"#{cap_col:06x}\">BACKPACK {}</font></font>",
+            escape_flash_html(&self.cash_display),
+            escape_flash_html(&self.eridium_display),
+            escape_flash_html(&self.capacity_display),
+        )
+    }
+}
+
+/// Canonical stat categories for side-by-side item compare delta formatting (`UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompareStatKind {
+    Damage,
+    Accuracy,
+    FireRate,
+    ReloadSpeed,
+    MagazineSize,
+    ShieldCapacity,
+    ShieldRechargeRate,
+    ShieldRechargeDelay,
+    Other { higher_is_better: Option<bool> },
+}
+
+impl CompareStatKind {
+    /// Classifies a stat row key (or label fallback) into a [`CompareStatKind`], preserving explicit
+    /// `higher_is_better` polarity for unrecognized keys (`UNVERIFIED`).
+    pub fn from_stat_key(key: &str, higher_is_better_fallback: Option<bool>) -> Self {
+        match key.trim().to_ascii_lowercase().as_str() {
+            "damage" | "dmg" => CompareStatKind::Damage,
+            "accuracy" | "acc" => CompareStatKind::Accuracy,
+            "fire_rate" | "firerate" | "fire rate" => CompareStatKind::FireRate,
+            "reload_speed" | "reloadspeed" | "reload_time" | "reload" | "reload speed" => {
+                CompareStatKind::ReloadSpeed
+            }
+            "magazine_size" | "mag_size" | "magazine" | "magazine size" => {
+                CompareStatKind::MagazineSize
+            }
+            "capacity" | "shield_capacity" | "shield capacity" => CompareStatKind::ShieldCapacity,
+            "recharge_rate" | "shield_recharge_rate" | "recharge rate" => {
+                CompareStatKind::ShieldRechargeRate
+            }
+            "recharge_delay" | "shield_recharge_delay" | "recharge delay" => {
+                CompareStatKind::ShieldRechargeDelay
+            }
+            _ => CompareStatKind::Other {
+                higher_is_better: higher_is_better_fallback,
+            },
+        }
+    }
+
+    /// True when a numerically larger value is better (`false` for Reload Speed / Shield Recharge
+    /// Delay where fewer seconds is better; `UNVERIFIED`).
+    pub const fn higher_is_better(self) -> Option<bool> {
+        match self {
+            CompareStatKind::Damage
+            | CompareStatKind::Accuracy
+            | CompareStatKind::FireRate
+            | CompareStatKind::MagazineSize
+            | CompareStatKind::ShieldCapacity
+            | CompareStatKind::ShieldRechargeRate => Some(true),
+            CompareStatKind::ReloadSpeed | CompareStatKind::ShieldRechargeDelay => Some(false),
+            CompareStatKind::Other { higher_is_better } => higher_is_better,
+        }
+    }
+}
+
+/// Formatted side-by-side item compare delta for one stat row (`UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StatCompareDelta {
+    pub key: String,
+    pub label: String,
+    pub kind: CompareStatKind,
+    pub arrow: CompareArrow,
+    pub raw_delta: f64,
+    /// Numeric delta string (`"+12"`, `"-0.4"`, `"0"`, or `""` when incomparable).
+    pub formatted_delta: String,
+    /// Quality indicator (`"+"` for Better, `"-"` for Worse, `"="` for Equal, `""` for None).
+    pub quality_sign: &'static str,
+    /// Tint color (`COMPARE_BETTER_HEX` green, `COMPARE_WORSE_HEX` red, `COMPARE_EQUAL_HEX` neutral).
+    pub color_hex: u32,
+    /// Escaped Flash HTML snippet (`<font color="#58e058">+12</font>` etc.).
+    pub flash_html: String,
+}
+
+/// Formats a finite signed number with `0..=2` decimal places using pure integer math (no Rust
+/// float format specs, `crate_edges_test.py` N6 clean). Returns `None` on `NaN`/`Inf` (`UNVERIFIED`).
+pub fn format_signed_fixed(value: f64, decimals: u8) -> Option<String> {
+    if !value.is_finite() {
+        return None;
+    }
+    let dec = decimals.min(2);
+    let scale: i64 = match dec {
+        0 => 1,
+        1 => 10,
+        _ => 100,
+    };
+    let scaled_f = (value * scale as f64).round();
+    if !scaled_f.is_finite() {
+        return None;
+    }
+    let clamped = scaled_f.clamp(-1.0e12, 1.0e12) as i64;
+    if clamped == 0 {
+        return Some(match dec {
+            0 => "0".to_string(),
+            1 => "0.0".to_string(),
+            _ => "0.00".to_string(),
+        });
+    }
+    let sign = if clamped > 0 { "+" } else { "-" };
+    let mag = clamped.unsigned_abs();
+    let whole = mag / (scale as u64);
+    let frac = mag % (scale as u64);
+    Some(match dec {
+        0 => format!("{sign}{whole}"),
+        1 => format!("{sign}{whole}.{frac}"),
+        _ => format!("{sign}{whole}.{frac:02}"),
+    })
+}
+
+/// Computes a formatted side-by-side stat compare delta for `stat` against `other_stats` with full
+/// NaN/Inf guards (`UNVERIFIED`).
+pub fn format_stat_compare_delta(
+    stat: &InventoryStatRowView,
+    other_stats: &[InventoryStatRowView],
+) -> StatCompareDelta {
+    let kind = CompareStatKind::from_stat_key(&stat.key, stat.higher_is_better);
+    let Some(other) = other_stats.iter().find(|c| c.key == stat.key) else {
+        return StatCompareDelta {
+            key: stat.key.clone(),
+            label: stat.label.clone(),
+            kind,
+            arrow: CompareArrow::None,
+            raw_delta: 0.0,
+            formatted_delta: String::new(),
+            quality_sign: "",
+            color_hex: COMPARE_EQUAL_HEX,
+            flash_html: String::new(),
+        };
+    };
+
+    let v = f64::from(stat.value) * f64::from(stat.pellets.unwrap_or(1).max(1));
+    let ov = f64::from(other.value) * f64::from(other.pellets.unwrap_or(1).max(1));
+    let raw_delta = v - ov;
+    if !v.is_finite() || !ov.is_finite() || !raw_delta.is_finite() {
+        return StatCompareDelta {
+            key: stat.key.clone(),
+            label: stat.label.clone(),
+            kind,
+            arrow: CompareArrow::None,
+            raw_delta: 0.0,
+            formatted_delta: String::new(),
+            quality_sign: "",
+            color_hex: COMPARE_EQUAL_HEX,
+            flash_html: String::new(),
+        };
+    }
+
+    let polarity = stat.higher_is_better.or_else(|| kind.higher_is_better());
+    let arrow = match polarity {
+        None => CompareArrow::Equal,
+        Some(higher_is_better) => {
+            if raw_delta.abs() < 1.0e-6 {
+                CompareArrow::Equal
+            } else if (higher_is_better && raw_delta > 0.0)
+                || (!higher_is_better && raw_delta < 0.0)
+            {
+                CompareArrow::Better
+            } else {
+                CompareArrow::Worse
+            }
+        }
+    };
+    let (quality_sign, color_hex) = match arrow {
+        CompareArrow::Better => ("+", COMPARE_BETTER_HEX),
+        CompareArrow::Worse => ("-", COMPARE_WORSE_HEX),
+        CompareArrow::Equal => ("=", COMPARE_EQUAL_HEX),
+        CompareArrow::None => ("", COMPARE_EQUAL_HEX),
+    };
+    let formatted_delta = format_signed_fixed(raw_delta, stat.decimals).unwrap_or_default();
+    let flash_html = if formatted_delta.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "<font face=\"$WillowBody\" size=\"{CARD_TEXT_SIZE}\" color=\"#{color_hex:06x}\">{} ({})</font>",
+            escape_flash_html(quality_sign),
+            escape_flash_html(&formatted_delta),
+        )
+    };
+    StatCompareDelta {
+        key: stat.key.clone(),
+        label: stat.label.clone(),
+        kind,
+        arrow,
+        raw_delta,
+        formatted_delta,
+        quality_sign,
+        color_hex,
+        flash_html,
+    }
+}
+
+/// Computes formatted side-by-side compare deltas for every stat row on `selected` relative to
+/// `compare_against` (`UNVERIFIED`).
+pub fn build_side_by_side_compare_deltas(
+    selected: &InventoryItemCardView,
+    compare_against: &InventoryItemCardView,
+) -> Vec<StatCompareDelta> {
+    selected
+        .stats
+        .iter()
+        .map(|stat| format_stat_compare_delta(stat, &compare_against.stats))
+        .collect()
 }
 
 /// Escapes `&`, `<`, `>`, and `"` for Flash `TextField.htmlText` / `SetTitle`.
@@ -1013,6 +1491,26 @@ impl Bl2InventoryDriver {
     /// Currently hovered header navigation tab index (`0..5`), if any.
     pub fn hovered_nav_tab(&self) -> Option<usize> {
         self.hovered_nav_tab
+    }
+
+    /// Computes the combined Cash, Eridium, and dynamic SDU backpack capacity readout for `view`
+    /// (`UNVERIFIED`).
+    pub fn currency_and_sdu_readout(view: &InventoryOverlayView) -> CurrencyAndSduReadout {
+        CurrencyAndSduReadout::from_view(view)
+    }
+
+    /// Queries unequipped backpack items marked Trash (`X`) for vendor bulk-sell (`UNVERIFIED`).
+    pub fn bulk_sell_trash_summary(view: &InventoryOverlayView) -> BulkSellTrashSummary {
+        collect_bulk_sell_trash(view)
+    }
+
+    /// Computes side-by-side formatted stat compare deltas for `view.selected_card` against
+    /// `view.compare_card` when both cards are present (`UNVERIFIED`).
+    pub fn compare_card_deltas(view: &InventoryOverlayView) -> Vec<StatCompareDelta> {
+        match (view.selected_card.as_ref(), view.compare_card.as_ref()) {
+            (Some(sel), Some(cmp)) => build_side_by_side_compare_deltas(sel, cmp),
+            _ => Vec::new(),
+        }
     }
 
     /// Drives Flash `onRollOver` / `onRollOut` hover transitions on equipped or backpack cells so
@@ -6786,5 +7284,213 @@ mod tests {
         assert!(state.branches()[0].nodes[0].is_kill_skill);
         // Level 10 earns 6 points, minus 3 spent (1 action + 2 kill) = 3 available.
         assert_eq!(state.available_points(), 3);
+    }
+
+    #[test]
+    fn favorite_trash_tagging_and_bulk_sell_trash_query_behave_deterministically() {
+        // Star / X toggle state transitions.
+        let mut badge = ItemMarkBadge::None;
+        badge = badge.toggle_favorite();
+        assert_eq!(badge, ItemMarkBadge::FavoriteStar);
+        assert_eq!(badge.scaleform_code(), 2);
+        assert_eq!(badge.symbol(), "*");
+        badge = badge.toggle_trash();
+        assert_eq!(badge, ItemMarkBadge::TrashCross);
+        assert_eq!(badge.scaleform_code(), 1);
+        assert_eq!(badge.symbol(), "X");
+        badge = badge.toggle_trash();
+        assert_eq!(badge, ItemMarkBadge::None);
+        assert_eq!(badge.scaleform_code(), 0);
+        assert_eq!(toggle_item_mark(ItemMark::None, true), ItemMark::Favorite);
+        assert_eq!(toggle_item_mark(ItemMark::Favorite, true), ItemMark::None);
+        assert_eq!(toggle_item_mark(ItemMark::Favorite, false), ItemMark::Junk);
+
+        let base_card = sample_inventory_view(true, false)
+            .backpack_rows
+            .into_iter()
+            .next()
+            .expect("sample inventory view must include at least one backpack card");
+        let make_card = |id: u64, mark: ItemMark, equipped: bool, value: i32| {
+            let mut c = base_card.clone();
+            c.id = id;
+            c.title = format!("Synth Item {id}");
+            c.mark = mark;
+            c.equipped = equipped;
+            c.monetary_value = value;
+            c
+        };
+
+        let mut view = sample_inventory_view(true, false);
+        view.backpack_rows = vec![
+            make_card(101, ItemMark::Junk, false, 240),
+            make_card(102, ItemMark::Favorite, false, 900),
+            make_card(103, ItemMark::None, false, 150),
+            make_card(104, ItemMark::Junk, false, 360),
+            // Equipped trash should never be returned in bulk-sell-trash.
+            make_card(105, ItemMark::Junk, true, 500),
+        ];
+
+        let summary = Bl2InventoryDriver::bulk_sell_trash_summary(&view);
+        assert!(summary.has_trash());
+        assert_eq!(summary.item_ids, vec![101, 104]);
+        assert_eq!(summary.item_count, 2);
+        assert_eq!(summary.total_sell_value, 600);
+    }
+
+    #[test]
+    fn eridium_cash_and_dynamic_sdu_backpack_capacity_readout_scales_12_to_39() {
+        assert_eq!(sdu_backpack_capacity_for_tier(0), 12);
+        assert_eq!(sdu_backpack_capacity_for_tier(1), 15);
+        assert_eq!(sdu_backpack_capacity_for_tier(5), 27);
+        assert_eq!(sdu_backpack_capacity_for_tier(9), 39);
+        assert_eq!(sdu_backpack_capacity_for_tier(99), 39);
+        assert_eq!(sdu_tier_for_backpack_capacity(12), 0);
+        assert_eq!(sdu_tier_for_backpack_capacity(21), 3);
+        assert_eq!(sdu_tier_for_backpack_capacity(39), 9);
+
+        assert_eq!(format_credits_with_commas(0), "$0");
+        assert_eq!(format_credits_with_commas(1250), "$1,250");
+        assert_eq!(format_credits_with_commas(12_345_678), "$12,345,678");
+
+        let mut view = sample_inventory_view(false, false);
+        view.money = 4_850;
+        view.eridium = 24;
+        view.backpack_used = 15;
+        view.backpack_capacity = sdu_backpack_capacity_for_tier(3); // 21 slots
+
+        let readout = Bl2InventoryDriver::currency_and_sdu_readout(&view);
+        assert_eq!(readout.cash, 4_850);
+        assert_eq!(readout.eridium, 24);
+        assert_eq!(readout.backpack_used, 15);
+        assert_eq!(readout.backpack_max_slots, 21);
+        assert_eq!(readout.sdu_tier, 3);
+        assert!(!readout.backpack_full);
+        assert_eq!(readout.cash_display, "$4,850");
+        assert_eq!(readout.eridium_display, "E 24");
+        assert_eq!(readout.capacity_display, "15/21");
+
+        let html = readout.format_flash_html();
+        assert!(html.contains("$4,850"));
+        assert!(html.contains("E 24"));
+        assert!(html.contains("BACKPACK 15/21"));
+
+        let full_readout = CurrencyAndSduReadout::from_counts(u32::MAX, 5000, 39, 39);
+        assert_eq!(full_readout.cash, MAX_DISPLAY_CREDITS);
+        assert_eq!(full_readout.eridium, MAX_DISPLAY_ERIDIUM);
+        assert!(full_readout.backpack_full);
+        assert_eq!(full_readout.sdu_tier, 9);
+        assert_eq!(full_readout.capacity_display, "39/39");
+    }
+
+    #[test]
+    fn side_by_side_compare_deltas_handle_weapon_shield_stats_and_nan_guards() {
+        let view = sample_inventory_view(true, true);
+        let template_card = view
+            .selected_card
+            .clone()
+            .expect("compare view must include selected_card");
+        let template_stat = template_card
+            .stats
+            .first()
+            .cloned()
+            .expect("sample weapon card must include at least one stat");
+
+        let make_stat = |key: &str,
+                         label: &str,
+                         value: f32,
+                         pellets: Option<u32>,
+                         decimals: u8,
+                         higher: Option<bool>| {
+            let mut s = template_stat.clone();
+            s.key = key.to_string();
+            s.label = label.to_string();
+            s.display = String::new();
+            s.value = value;
+            s.pellets = pellets;
+            s.decimals = decimals;
+            s.higher_is_better = higher;
+            s.icon = String::new();
+            s.compare = CompareArrow::None;
+            s
+        };
+
+        let mut selected = template_card.clone();
+        selected.id = 201;
+        selected.title = "Synth Rifle B".to_string();
+        selected.stats = vec![
+            make_stat("damage", "Damage", 42.0, Some(2), 0, Some(true)),
+            make_stat("accuracy", "Accuracy", 92.5, None, 1, Some(true)),
+            make_stat("fire_rate", "Fire Rate", 6.4, None, 1, Some(true)),
+            make_stat("reload_speed", "Reload Speed", 1.8, None, 1, Some(false)),
+            make_stat("magazine_size", "Magazine Size", 24.0, None, 0, Some(true)),
+            make_stat("shield_capacity", "Capacity", 650.0, None, 0, Some(true)),
+            make_stat("recharge_delay", "Recharge Delay", 2.5, None, 2, Some(false)),
+            make_stat("nan_stat", "Broken", f32::NAN, None, 1, Some(true)),
+        ];
+
+        let mut baseline = template_card;
+        baseline.id = 202;
+        baseline.title = "Synth Rifle A".to_string();
+        baseline.stats = vec![
+            make_stat("damage", "Damage", 30.0, Some(2), 0, Some(true)),
+            make_stat("accuracy", "Accuracy", 95.0, None, 1, Some(true)),
+            make_stat("fire_rate", "Fire Rate", 6.4, None, 1, Some(true)),
+            make_stat("reload_speed", "Reload Speed", 2.3, None, 1, Some(false)),
+            make_stat("magazine_size", "Magazine Size", 30.0, None, 0, Some(true)),
+            make_stat("shield_capacity", "Capacity", 500.0, None, 0, Some(true)),
+            make_stat("recharge_delay", "Recharge Delay", 2.0, None, 2, Some(false)),
+            make_stat("nan_stat", "Broken", f32::INFINITY, None, 1, Some(true)),
+        ];
+
+        let deltas = build_side_by_side_compare_deltas(&selected, &baseline);
+        assert_eq!(deltas.len(), 8);
+
+        // Damage: 84 vs 60 -> +24 Better (green)
+        assert_eq!(deltas[0].kind, CompareStatKind::Damage);
+        assert_eq!(deltas[0].arrow, CompareArrow::Better);
+        assert_eq!(deltas[0].quality_sign, "+");
+        assert_eq!(deltas[0].formatted_delta, "+24");
+        assert_eq!(deltas[0].color_hex, COMPARE_BETTER_HEX);
+        assert!(deltas[0].flash_html.contains("#58e058"));
+
+        // Accuracy: 92.5 vs 95.0 -> -2.5 Worse (red)
+        assert_eq!(deltas[1].arrow, CompareArrow::Worse);
+        assert_eq!(deltas[1].quality_sign, "-");
+        assert_eq!(deltas[1].formatted_delta, "-2.5");
+        assert_eq!(deltas[1].color_hex, COMPARE_WORSE_HEX);
+        assert!(deltas[1].flash_html.contains("#e84848"));
+
+        // Fire Rate: equal
+        assert_eq!(deltas[2].arrow, CompareArrow::Equal);
+        assert_eq!(deltas[2].quality_sign, "=");
+        assert_eq!(deltas[2].formatted_delta, "0.0");
+
+        // Reload Speed: 1.8 vs 2.3 -> -0.5 seconds is FASTER = Better (green)
+        assert_eq!(deltas[3].kind, CompareStatKind::ReloadSpeed);
+        assert_eq!(deltas[3].arrow, CompareArrow::Better);
+        assert_eq!(deltas[3].quality_sign, "+");
+        assert_eq!(deltas[3].formatted_delta, "-0.5");
+        assert_eq!(deltas[3].color_hex, COMPARE_BETTER_HEX);
+
+        // Magazine Size: 24 vs 30 -> -6 Worse (red)
+        assert_eq!(deltas[4].arrow, CompareArrow::Worse);
+        assert_eq!(deltas[4].formatted_delta, "-6");
+
+        // Shield Capacity: 650 vs 500 -> +150 Better (green)
+        assert_eq!(deltas[5].kind, CompareStatKind::ShieldCapacity);
+        assert_eq!(deltas[5].arrow, CompareArrow::Better);
+        assert_eq!(deltas[5].formatted_delta, "+150");
+
+        // Shield Recharge Delay: 2.5 vs 2.0 -> +0.50 slower = Worse (red)
+        assert_eq!(deltas[6].kind, CompareStatKind::ShieldRechargeDelay);
+        assert_eq!(deltas[6].arrow, CompareArrow::Worse);
+        assert_eq!(deltas[6].formatted_delta, "+0.50");
+        assert_eq!(deltas[6].color_hex, COMPARE_WORSE_HEX);
+
+        // NaN / Inf stat safely produces CompareArrow::None with empty delta
+        assert_eq!(deltas[7].arrow, CompareArrow::None);
+        assert_eq!(deltas[7].formatted_delta, "");
+        assert_eq!(format_signed_fixed(f64::NAN, 1), None);
+        assert_eq!(format_signed_fixed(f64::INFINITY, 2), None);
     }
 }

@@ -37,8 +37,8 @@ use ow_ui::movie::{AsValue, MovieError, MovieHandle, MoviePlayer};
 
 use crate::inventory_movie::escape_flash_html;
 use crate::inventory_movie::status_tabs::{
-    BadassRankTabView, ChallengeRowView, ChallengesSubPanel, StatusMenuTab, StatusMenuTabState,
-    point_in_rect,
+    BadassRankTabView, BadassStatBonusView, ChallengeRowView, ChallengesSubPanel, StatusMenuTab,
+    StatusMenuTabState, point_in_rect,
 };
 use crate::ui::{ClipBounds, Menu3dTilt, RuffleMoviePlayer};
 
@@ -106,6 +106,650 @@ pub const DEFAULT_BADASS_BONUS_STAT_NAMES: [&str; 14] = [
     "Elemental Effect Damage",
     "Critical Hit Damage",
 ];
+
+// ------------------------------------------------------------------------------------------------ vertical-slice challenge tracking & Badass Token redemption (UNVERIFIED)
+
+/// Number of tiered ranks on each tracked vertical-slice challenge (`UNVERIFIED`).
+pub const CHALLENGE_TIER_COUNT: usize = 5;
+
+/// Default Badass Rank point rewards granted as each of the 5 challenge tiers completes
+/// (`[1, 5, 10, 25, 50]`, total `91` per maxed challenge; `UNVERIFIED`).
+pub const DEFAULT_TIER_REWARD_POINTS: [u32; CHALLENGE_TIER_COUNT] = [1, 5, 10, 25, 50];
+
+/// Maximum cumulative bonus percentage stored in integer tenths per Badass Stat (`10_000` =
+/// `+1000.0%`; `UNVERIFIED` overflow/display safety cap).
+pub const MAX_BADASS_STAT_BONUS_TENTHS: i32 = 10_000;
+
+/// Built-in vertical-slice combat, loot, economy, and exploration challenge hooks (`UNVERIFIED`;
+/// own-words labels and descriptions only, zero game-derived payloads).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum VerticalSliceChallengeKind {
+    ElementalKills,
+    CriticalHits,
+    PhaselockKills,
+    LootChestsOpened,
+    VendingPurchases,
+    MapDiscovery,
+}
+
+impl VerticalSliceChallengeKind {
+    /// All 6 vertical-slice challenge hooks in deterministic order.
+    pub const ALL: [VerticalSliceChallengeKind; 6] = [
+        VerticalSliceChallengeKind::ElementalKills,
+        VerticalSliceChallengeKind::CriticalHits,
+        VerticalSliceChallengeKind::PhaselockKills,
+        VerticalSliceChallengeKind::LootChestsOpened,
+        VerticalSliceChallengeKind::VendingPurchases,
+        VerticalSliceChallengeKind::MapDiscovery,
+    ];
+
+    /// Stable machine identifier for this challenge hook.
+    pub const fn id(self) -> &'static str {
+        match self {
+            VerticalSliceChallengeKind::ElementalKills => "vs_elemental_kills",
+            VerticalSliceChallengeKind::CriticalHits => "vs_critical_hits",
+            VerticalSliceChallengeKind::PhaselockKills => "vs_phaselock_kills",
+            VerticalSliceChallengeKind::LootChestsOpened => "vs_loot_chests_opened",
+            VerticalSliceChallengeKind::VendingPurchases => "vs_vending_purchases",
+            VerticalSliceChallengeKind::MapDiscovery => "vs_map_discovery",
+        }
+    }
+
+    /// Own-words display title (`UNVERIFIED` host placeholder).
+    pub const fn title(self) -> &'static str {
+        match self {
+            VerticalSliceChallengeKind::ElementalKills => "Elemental Takedowns",
+            VerticalSliceChallengeKind::CriticalHits => "Precision Strikes",
+            VerticalSliceChallengeKind::PhaselockKills => "Phaselock Eliminations",
+            VerticalSliceChallengeKind::LootChestsOpened => "Container Plunderer",
+            VerticalSliceChallengeKind::VendingPurchases => "Vending Patron",
+            VerticalSliceChallengeKind::MapDiscovery => "Zone Explorer",
+        }
+    }
+
+    /// Own-words category header for grouping inside the Challenges list (`UNVERIFIED`).
+    pub const fn category(self) -> &'static str {
+        match self {
+            VerticalSliceChallengeKind::ElementalKills => "Elemental",
+            VerticalSliceChallengeKind::CriticalHits => "Combat",
+            VerticalSliceChallengeKind::PhaselockKills => "Action Skill",
+            VerticalSliceChallengeKind::LootChestsOpened => "Loot",
+            VerticalSliceChallengeKind::VendingPurchases => "Economy",
+            VerticalSliceChallengeKind::MapDiscovery => "Exploration",
+        }
+    }
+
+    /// Own-words summary text (`UNVERIFIED` host placeholder, zero game text).
+    pub const fn description(self) -> &'static str {
+        match self {
+            VerticalSliceChallengeKind::ElementalKills => {
+                "Defeat enemies with elemental weapon or status damage."
+            }
+            VerticalSliceChallengeKind::CriticalHits => {
+                "Land critical hits against hostile targets."
+            }
+            VerticalSliceChallengeKind::PhaselockKills => {
+                "Defeat enemies while they are suspended by Phaselock."
+            }
+            VerticalSliceChallengeKind::LootChestsOpened => {
+                "Open loot chests, lockers, and supply crates."
+            }
+            VerticalSliceChallengeKind::VendingPurchases => {
+                "Purchase weapons, ammo, health, or upgrades from vending machines."
+            }
+            VerticalSliceChallengeKind::MapDiscovery => {
+                "Explore and reveal new tactical map grid cells across playable zones."
+            }
+        }
+    }
+
+    /// Monotonically increasing 5-tier rank thresholds (`UNVERIFIED` vertical-slice tuning).
+    pub const fn default_tier_thresholds(self) -> [u32; CHALLENGE_TIER_COUNT] {
+        match self {
+            VerticalSliceChallengeKind::ElementalKills => [5, 20, 60, 150, 350],
+            VerticalSliceChallengeKind::CriticalHits => [10, 40, 120, 300, 750],
+            VerticalSliceChallengeKind::PhaselockKills => [3, 15, 45, 120, 250],
+            VerticalSliceChallengeKind::LootChestsOpened => [5, 15, 40, 100, 250],
+            VerticalSliceChallengeKind::VendingPurchases => [2, 10, 25, 60, 150],
+            VerticalSliceChallengeKind::MapDiscovery => [10, 30, 75, 150, 300],
+        }
+    }
+}
+
+/// The 14 Borderlands 2 Badass Rank Bonus Stats in canonical order matching
+/// [`DEFAULT_BADASS_BONUS_STAT_NAMES`] (`UNVERIFIED` host redemption model).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BadassBonusStat {
+    MaximumHealth,
+    ShieldCapacity,
+    ShieldRechargeDelay,
+    ShieldRechargeRate,
+    MeleeDamage,
+    GrenadeDamage,
+    GunAccuracy,
+    GunDamage,
+    FireRate,
+    RecoilReduction,
+    ReloadSpeed,
+    ElementalEffectChance,
+    ElementalEffectDamage,
+    CriticalHitDamage,
+}
+
+impl BadassBonusStat {
+    /// All 14 Badass Bonus Stats in canonical order.
+    pub const ALL: [BadassBonusStat; 14] = [
+        BadassBonusStat::MaximumHealth,
+        BadassBonusStat::ShieldCapacity,
+        BadassBonusStat::ShieldRechargeDelay,
+        BadassBonusStat::ShieldRechargeRate,
+        BadassBonusStat::MeleeDamage,
+        BadassBonusStat::GrenadeDamage,
+        BadassBonusStat::GunAccuracy,
+        BadassBonusStat::GunDamage,
+        BadassBonusStat::FireRate,
+        BadassBonusStat::RecoilReduction,
+        BadassBonusStat::ReloadSpeed,
+        BadassBonusStat::ElementalEffectChance,
+        BadassBonusStat::ElementalEffectDamage,
+        BadassBonusStat::CriticalHitDamage,
+    ];
+
+    /// Zero-based index `0..14` into [`DEFAULT_BADASS_BONUS_STAT_NAMES`].
+    pub const fn index(self) -> usize {
+        match self {
+            BadassBonusStat::MaximumHealth => 0,
+            BadassBonusStat::ShieldCapacity => 1,
+            BadassBonusStat::ShieldRechargeDelay => 2,
+            BadassBonusStat::ShieldRechargeRate => 3,
+            BadassBonusStat::MeleeDamage => 4,
+            BadassBonusStat::GrenadeDamage => 5,
+            BadassBonusStat::GunAccuracy => 6,
+            BadassBonusStat::GunDamage => 7,
+            BadassBonusStat::FireRate => 8,
+            BadassBonusStat::RecoilReduction => 9,
+            BadassBonusStat::ReloadSpeed => 10,
+            BadassBonusStat::ElementalEffectChance => 11,
+            BadassBonusStat::ElementalEffectDamage => 12,
+            BadassBonusStat::CriticalHitDamage => 13,
+        }
+    }
+
+    /// Converts a zero-based index `0..14` back to a [`BadassBonusStat`].
+    pub const fn from_index(idx: usize) -> Option<Self> {
+        if idx < Self::ALL.len() {
+            Some(Self::ALL[idx])
+        } else {
+            None
+        }
+    }
+
+    /// Canonical display name matching [`DEFAULT_BADASS_BONUS_STAT_NAMES`].
+    pub const fn name(self) -> &'static str {
+        DEFAULT_BADASS_BONUS_STAT_NAMES[self.index()]
+    }
+}
+
+/// Computes the cumulative Badass Rank threshold required to earn `token_number` (`1`-based)
+/// using overflow-safe integer math (`UNVERIFIED` deterministic progression curve).
+pub const fn badass_rank_threshold_for_token(token_number: u32) -> u32 {
+    if token_number == 0 {
+        return 0;
+    }
+    let n = token_number as u128;
+    // Monotonic quadratic growth: token 1 -> 5, token 2 -> 14, token 3 -> 27, token 4 -> 44, ...
+    let raw = n * 5 + (n - 1) * n * 2;
+    if raw > u32::MAX as u128 {
+        u32::MAX
+    } else {
+        raw as u32
+    }
+}
+
+/// Computes total lifetime Badass Tokens earned for `badass_rank` via deterministic binary search
+/// matching [`badass_rank_threshold_for_token`] (`UNVERIFIED`, overflow-safe O(1)).
+pub const fn badass_tokens_earned_for_rank(badass_rank: u32) -> u32 {
+    if badass_rank < badass_rank_threshold_for_token(1) {
+        return 0;
+    }
+    let mut lo: u32 = 1;
+    let mut hi: u32 = 65_535;
+    while lo < hi {
+        let mid = lo + (hi - lo + 1) / 2;
+        if badass_rank_threshold_for_token(mid) <= badass_rank {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo
+}
+
+/// Computes deterministic diminishing-returns bonus percentage (in integer tenths, e.g. `10` =
+/// `+1.0%`) for `redemptions` Badass Tokens spent on a single stat (`UNVERIFIED`, O(1),
+/// strictly non-decreasing, overflow-safe, capped at [`MAX_BADASS_STAT_BONUS_TENTHS`]).
+pub const fn badass_bonus_tenths_for_redemptions(redemptions: u32) -> i32 {
+    // Diminishing step bands: (tokens in band, tenths gained per token).
+    const BANDS: [(u32, u32); 9] = [
+        (1, 10),  // #1:       +1.0%
+        (2, 9),   // #2..=3:   +0.9%
+        (3, 8),   // #4..=6:   +0.8%
+        (4, 7),   // #7..=10:  +0.7%
+        (5, 6),   // #11..=15: +0.6%
+        (7, 5),   // #16..=22: +0.5%
+        (10, 4),  // #23..=32: +0.4%
+        (16, 3),  // #33..=48: +0.3%
+        (27, 2),  // #49..=75: +0.2%
+    ];
+    let mut rem = redemptions;
+    let mut total: u64 = 0;
+    let mut idx = 0;
+    while idx < BANDS.len() && rem > 0 {
+        let (cap, per_token) = BANDS[idx];
+        let take = if rem < cap { rem } else { cap };
+        total += (take as u64) * (per_token as u64);
+        rem -= take;
+        idx += 1;
+    }
+    if rem > 0 {
+        // #76+: +0.1% per token up to the safety cap.
+        total += rem as u64;
+    }
+    if total > MAX_BADASS_STAT_BONUS_TENTHS as u64 {
+        MAX_BADASS_STAT_BONUS_TENTHS
+    } else {
+        total as i32
+    }
+}
+
+/// Converts a raw floating-point bonus percentage into clamped integer tenths, sanitizing `NaN`
+/// and `Inf` cleanly to `0` (`UNVERIFIED` NaN/overflow guard).
+pub fn sanitize_bonus_percent_to_tenths(percent: f64) -> i32 {
+    if !percent.is_finite() {
+        return 0;
+    }
+    let scaled = (percent * 10.0).round();
+    if !scaled.is_finite() {
+        return 0;
+    }
+    let limit = f64::from(MAX_BADASS_STAT_BONUS_TENTHS);
+    scaled.clamp(-limit, limit) as i32
+}
+
+/// Result returned when recording progress on a [`TrackedChallenge`] (`UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChallengeProgressUpdate {
+    pub challenge_id: String,
+    pub tiers_unlocked: u8,
+    pub rank_points_earned: u32,
+    pub new_tier: u8,
+    pub completed: bool,
+}
+
+/// One 5-tier tracked vertical-slice or area challenge (`UNVERIFIED`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackedChallenge {
+    pub id: String,
+    pub title: String,
+    pub category: String,
+    pub description: String,
+    pub tier_thresholds: [u32; CHALLENGE_TIER_COUNT],
+    pub tier_rewards: [u32; CHALLENGE_TIER_COUNT],
+    pub progress: u32,
+    pub completed_tiers: u8,
+}
+
+impl TrackedChallenge {
+    /// Creates a new 5-tier tracked challenge, sanitizing thresholds so each tier goal is `>= 1`
+    /// and monotonically non-decreasing (`UNVERIFIED`).
+    pub fn new(
+        id: impl Into<String>,
+        title: impl Into<String>,
+        category: impl Into<String>,
+        description: impl Into<String>,
+        mut tier_thresholds: [u32; CHALLENGE_TIER_COUNT],
+        tier_rewards: [u32; CHALLENGE_TIER_COUNT],
+    ) -> Self {
+        let mut floor = 1u32;
+        for threshold in &mut tier_thresholds {
+            if *threshold < floor {
+                *threshold = floor;
+            }
+            floor = *threshold;
+        }
+        Self {
+            id: id.into(),
+            title: title.into(),
+            category: category.into(),
+            description: description.into(),
+            tier_thresholds,
+            tier_rewards,
+            progress: 0,
+            completed_tiers: 0,
+        }
+    }
+
+    /// Creates a tracked challenge from one of the built-in [`VerticalSliceChallengeKind`] hooks.
+    pub fn from_kind(kind: VerticalSliceChallengeKind) -> Self {
+        Self::new(
+            kind.id(),
+            kind.title(),
+            kind.category(),
+            kind.description(),
+            kind.default_tier_thresholds(),
+            DEFAULT_TIER_REWARD_POINTS,
+        )
+    }
+
+    /// True once all 5 tiers have been completed.
+    pub const fn is_completed(&self) -> bool {
+        (self.completed_tiers as usize) >= CHALLENGE_TIER_COUNT
+    }
+
+    /// Goal value for the next incomplete tier (or Tier 5's threshold once completed).
+    pub const fn current_goal(&self) -> u32 {
+        let idx = self.completed_tiers as usize;
+        if idx < CHALLENGE_TIER_COUNT {
+            self.tier_thresholds[idx]
+        } else {
+            self.tier_thresholds[CHALLENGE_TIER_COUNT - 1]
+        }
+    }
+
+    /// Badass Rank reward points for the next incomplete tier (`0` once all 5 tiers are complete).
+    pub const fn current_reward_points(&self) -> u32 {
+        let idx = self.completed_tiers as usize;
+        if idx < CHALLENGE_TIER_COUNT {
+            self.tier_rewards[idx]
+        } else {
+            0
+        }
+    }
+
+    /// Saturating-adds `delta` to `self.progress`, unlocks every newly crossed tier up to Tier 5,
+    /// and returns the resulting [`ChallengeProgressUpdate`].
+    pub fn add_progress(&mut self, delta: u32) -> ChallengeProgressUpdate {
+        self.progress = self.progress.saturating_add(delta);
+        let mut tiers_unlocked = 0u8;
+        let mut rank_points_earned = 0u32;
+        while (self.completed_tiers as usize) < CHALLENGE_TIER_COUNT {
+            let idx = self.completed_tiers as usize;
+            if self.progress >= self.tier_thresholds[idx] {
+                self.completed_tiers = self.completed_tiers.saturating_add(1);
+                tiers_unlocked = tiers_unlocked.saturating_add(1);
+                rank_points_earned = rank_points_earned.saturating_add(self.tier_rewards[idx]);
+            } else {
+                break;
+            }
+        }
+        ChallengeProgressUpdate {
+            challenge_id: self.id.clone(),
+            tiers_unlocked,
+            rank_points_earned,
+            new_tier: self.completed_tiers,
+            completed: self.is_completed(),
+        }
+    }
+
+    /// Projects this tracked challenge into a [`ChallengeRowView`] for [`Bl2ChallengesDriver`].
+    pub fn to_row_view(&self) -> ChallengeRowView {
+        let goal = self.current_goal().max(1);
+        let completed = self.is_completed();
+        ChallengeRowView {
+            title: self.title.clone(),
+            category: self.category.clone(),
+            description: self.description.clone(),
+            current_tier: self.completed_tiers,
+            max_tiers: CHALLENGE_TIER_COUNT as u8,
+            progress: if completed { goal } else { self.progress.min(goal) },
+            goal,
+            reward_points: self.current_reward_points(),
+            completed,
+        }
+    }
+}
+
+/// Result returned when redeeming one Badass Token into a [`BadassBonusStat`] (`UNVERIFIED`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BadassTokenRedemption {
+    pub stat: BadassBonusStat,
+    pub delta_tenths: i32,
+    pub new_total_tenths: i32,
+    pub tokens_remaining: u32,
+}
+
+/// Deterministic vertical-slice Challenge & Badass Rank tracker producing [`BadassRankTabView`]
+/// snapshots for [`Bl2ChallengesDriver`] (`UNVERIFIED`, overflow-safe, zero game payloads).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChallengeTracker {
+    area_name: String,
+    badass_rank: u32,
+    tokens_earned_total: u32,
+    tokens_spent_total: u32,
+    bonus_stats_enabled: bool,
+    stat_redeem_counts: [u32; 14],
+    challenges: Vec<TrackedChallenge>,
+}
+
+impl Default for ChallengeTracker {
+    fn default() -> Self {
+        Self::new_vertical_slice("")
+    }
+}
+
+impl ChallengeTracker {
+    /// Creates a tracker pre-seeded with the 6 built-in [`VerticalSliceChallengeKind`] hooks
+    /// (`ElementalKills`, `CriticalHits`, `PhaselockKills`, `LootChestsOpened`,
+    /// `VendingPurchases`, `MapDiscovery`; `UNVERIFIED`).
+    pub fn new_vertical_slice(area_name: impl Into<String>) -> Self {
+        let challenges = VerticalSliceChallengeKind::ALL
+            .into_iter()
+            .map(TrackedChallenge::from_kind)
+            .collect();
+        Self {
+            area_name: area_name.into().trim().to_string(),
+            badass_rank: 0,
+            tokens_earned_total: 0,
+            tokens_spent_total: 0,
+            bonus_stats_enabled: true,
+            stat_redeem_counts: [0; 14],
+            challenges,
+        }
+    }
+
+    /// Creates an empty tracker with no pre-seeded challenges (useful for custom/area tests).
+    pub fn empty(area_name: impl Into<String>) -> Self {
+        Self {
+            area_name: area_name.into().trim().to_string(),
+            badass_rank: 0,
+            tokens_earned_total: 0,
+            tokens_spent_total: 0,
+            bonus_stats_enabled: true,
+            stat_redeem_counts: [0; 14],
+            challenges: Vec::new(),
+        }
+    }
+
+    /// Area name associated with this tracker (e.g. runtime-supplied zone display name).
+    pub fn area_name(&self) -> &str {
+        &self.area_name
+    }
+
+    /// Updates the active area label without clearing accumulated Badass Rank or challenge progress.
+    pub fn set_area_name(&mut self, area_name: impl Into<String>) {
+        self.area_name = area_name.into().trim().to_string();
+    }
+
+    /// Registers a custom or area-specific [`TrackedChallenge`] (ignores duplicate `id`).
+    pub fn add_challenge(&mut self, challenge: TrackedChallenge) -> bool {
+        if self.challenges.iter().any(|c| c.id == challenge.id) {
+            return false;
+        }
+        self.challenges.push(challenge);
+        true
+    }
+
+    /// Records progress on one of the built-in [`VerticalSliceChallengeKind`] challenges,
+    /// automatically accumulating Badass Rank and unlocking Badass Tokens on tier completions.
+    pub fn record_kind_progress(
+        &mut self,
+        kind: VerticalSliceChallengeKind,
+        delta: u32,
+    ) -> Option<ChallengeProgressUpdate> {
+        self.record_progress_by_id(kind.id(), delta)
+    }
+
+    /// Records progress on the tracked challenge matching `challenge_id`, automatically
+    /// accumulating Badass Rank and unlocking Badass Tokens on tier completions.
+    pub fn record_progress_by_id(
+        &mut self,
+        challenge_id: &str,
+        delta: u32,
+    ) -> Option<ChallengeProgressUpdate> {
+        let challenge = self.challenges.iter_mut().find(|c| c.id == challenge_id)?;
+        let update = challenge.add_progress(delta);
+        if update.rank_points_earned > 0 {
+            let _ = self.award_badass_rank(update.rank_points_earned);
+        }
+        Some(update)
+    }
+
+    /// Saturating-adds `points` to Badass Rank and recomputes earned Badass Tokens. Returns the
+    /// number of newly unlocked Badass Tokens.
+    pub fn award_badass_rank(&mut self, points: u32) -> u32 {
+        self.badass_rank = self.badass_rank.saturating_add(points);
+        let next_earned = badass_tokens_earned_for_rank(self.badass_rank);
+        let newly_earned = next_earned.saturating_sub(self.tokens_earned_total);
+        if next_earned > self.tokens_earned_total {
+            self.tokens_earned_total = next_earned;
+        }
+        newly_earned
+    }
+
+    /// Current cumulative Badass Rank.
+    pub const fn badass_rank(&self) -> u32 {
+        self.badass_rank
+    }
+
+    /// Unspent Badass Tokens currently available for redemption.
+    pub const fn badass_tokens_available(&self) -> u32 {
+        self.tokens_earned_total.saturating_sub(self.tokens_spent_total)
+    }
+
+    /// Lifetime Badass Tokens spent.
+    pub const fn badass_tokens_spent(&self) -> u32 {
+        self.tokens_spent_total
+    }
+
+    /// True when Badass Bonus Stats are currently enabled (`[Q]` toggle).
+    pub const fn bonus_stats_enabled(&self) -> bool {
+        self.bonus_stats_enabled
+    }
+
+    /// Enables or disables Badass Bonus Stats.
+    pub fn set_bonus_stats_enabled(&mut self, enabled: bool) {
+        self.bonus_stats_enabled = enabled;
+    }
+
+    /// Toggles Badass Bonus Stats on/off and returns the new state.
+    pub fn toggle_bonus_stats(&mut self) -> bool {
+        self.bonus_stats_enabled = !self.bonus_stats_enabled;
+        self.bonus_stats_enabled
+    }
+
+    /// Number of Badass Tokens redeemed into `stat`.
+    pub const fn stat_redeem_count(&self, stat: BadassBonusStat) -> u32 {
+        self.stat_redeem_counts[stat.index()]
+    }
+
+    /// Stored bonus percentage in integer tenths for `stat` (ignoring `bonus_stats_enabled`).
+    pub const fn raw_stat_bonus_tenths(&self, stat: BadassBonusStat) -> i32 {
+        badass_bonus_tenths_for_redemptions(self.stat_redeem_counts[stat.index()])
+    }
+
+    /// Effective bonus percentage in integer tenths for `stat` (`0` when bonus stats are disabled).
+    pub const fn effective_stat_bonus_tenths(&self, stat: BadassBonusStat) -> i32 {
+        if self.bonus_stats_enabled {
+            self.raw_stat_bonus_tenths(stat)
+        } else {
+            0
+        }
+    }
+
+    /// Deterministically selects up to `count` distinct [`BadassBonusStat`] choices (typically `5`),
+    /// prioritizing the least-redeemed stats with deterministic rotation by `tokens_spent_total`
+    /// (`UNVERIFIED` host choice).
+    pub fn deterministic_token_choices(&self, count: usize) -> Vec<BadassBonusStat> {
+        let take = count.min(BadassBonusStat::ALL.len());
+        if take == 0 {
+            return Vec::new();
+        }
+        let rot = (self.tokens_spent_total as usize) % BadassBonusStat::ALL.len();
+        let mut ranked: Vec<(u32, usize, BadassBonusStat)> = BadassBonusStat::ALL
+            .iter()
+            .copied()
+            .map(|stat| {
+                let idx = stat.index();
+                let rotated_pos = (idx + BadassBonusStat::ALL.len() - rot) % BadassBonusStat::ALL.len();
+                (self.stat_redeem_counts[idx], rotated_pos, stat)
+            })
+            .collect();
+        ranked.sort_by_key(|&(redeemed, rotated_pos, _)| (redeemed, rotated_pos));
+        ranked.into_iter().take(take).map(|(_, _, s)| s).collect()
+    }
+
+    /// Redeems 1 available Badass Token into `stat`, returning the deterministic bonus delta and
+    /// remaining token count (`None` if no tokens are available).
+    pub fn redeem_token(&mut self, stat: BadassBonusStat) -> Option<BadassTokenRedemption> {
+        if self.badass_tokens_available() == 0 {
+            return None;
+        }
+        let idx = stat.index();
+        let before = badass_bonus_tenths_for_redemptions(self.stat_redeem_counts[idx]);
+        self.stat_redeem_counts[idx] = self.stat_redeem_counts[idx].saturating_add(1);
+        self.tokens_spent_total = self.tokens_spent_total.saturating_add(1);
+        let after = badass_bonus_tenths_for_redemptions(self.stat_redeem_counts[idx]);
+        Some(BadassTokenRedemption {
+            stat,
+            delta_tenths: after.saturating_sub(before),
+            new_total_tenths: after,
+            tokens_remaining: self.badass_tokens_available(),
+        })
+    }
+
+    /// Slice of all tracked challenges.
+    pub fn challenges(&self) -> &[TrackedChallenge] {
+        &self.challenges
+    }
+
+    /// Projects this tracker's state into a [`BadassRankTabView`] suitable for
+    /// [`StatusMenuTabState::set_badass_rank`] and [`Bl2ChallengesDriver`].
+    pub fn to_tab_view(&self) -> BadassRankTabView {
+        let stat_bonuses = BadassBonusStat::ALL
+            .into_iter()
+            .map(|stat| BadassStatBonusView {
+                stat_name: stat.name().to_string(),
+                bonus_percent_tenths: self.raw_stat_bonus_tenths(stat),
+            })
+            .collect();
+        let challenges: Vec<ChallengeRowView> = self
+            .challenges
+            .iter()
+            .map(TrackedChallenge::to_row_view)
+            .collect();
+        let challenges_completed = challenges.iter().filter(|c| c.completed).count() as u32;
+        let challenges_total = challenges.len() as u32;
+        BadassRankTabView {
+            badass_rank: self.badass_rank,
+            badass_tokens: self.badass_tokens_available(),
+            bonus_stats_enabled: self.bonus_stats_enabled,
+            stat_bonuses,
+            challenges_completed,
+            challenges_total,
+            challenges,
+        }
+    }
+}
 
 /// One visual row in the Challenges list panel (either a category divider or a challenge entry).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1186,7 +1830,6 @@ impl Bl2ChallengesDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::inventory_movie::status_tabs::BadassStatBonusView;
     use ow_ui::movie::MovieDescriptor;
 
     fn build_synthetic_challenges_status_menu_swf() -> Vec<u8> {
@@ -1665,6 +2308,128 @@ mod tests {
         }
         assert!(saw_err, "challenges driver must fail cleanly after CHALLENGES_PREWARM_FRAMES");
         assert!(!driver.is_booted());
+    }
+
+    #[test]
+    fn vertical_slice_challenge_tracker_5_tiers_badass_rank_and_token_redemption() {
+        // Badass Rank -> Token threshold math is monotonic and overflow-safe.
+        assert_eq!(badass_rank_threshold_for_token(0), 0);
+        assert_eq!(badass_rank_threshold_for_token(1), 5);
+        assert_eq!(badass_tokens_earned_for_rank(0), 0);
+        assert_eq!(badass_tokens_earned_for_rank(4), 0);
+        assert_eq!(badass_tokens_earned_for_rank(5), 1);
+        for tok in 1..=25u32 {
+            let threshold = badass_rank_threshold_for_token(tok);
+            assert!(
+                badass_tokens_earned_for_rank(threshold) >= tok,
+                "token {tok} must unlock at threshold {threshold}"
+            );
+            assert!(
+                badass_tokens_earned_for_rank(threshold.saturating_sub(1)) < tok,
+                "token {tok} must not unlock below threshold {threshold}"
+            );
+        }
+        assert_eq!(badass_rank_threshold_for_token(u32::MAX), u32::MAX);
+        assert!(badass_tokens_earned_for_rank(u32::MAX) > 1000);
+
+        // Diminishing returns bonus curve & NaN/Inf guard.
+        assert_eq!(badass_bonus_tenths_for_redemptions(0), 0);
+        assert_eq!(badass_bonus_tenths_for_redemptions(1), 10);
+        assert_eq!(badass_bonus_tenths_for_redemptions(2), 19);
+        assert_eq!(badass_bonus_tenths_for_redemptions(4), 36);
+        assert_eq!(
+            badass_bonus_tenths_for_redemptions(u32::MAX),
+            MAX_BADASS_STAT_BONUS_TENTHS
+        );
+        assert_eq!(sanitize_bonus_percent_to_tenths(f64::NAN), 0);
+        assert_eq!(sanitize_bonus_percent_to_tenths(f64::INFINITY), 0);
+        assert_eq!(sanitize_bonus_percent_to_tenths(2.5), 25);
+
+        // Seed all 6 vertical-slice challenge hooks and verify 5-tier progression.
+        let mut tracker = ChallengeTracker::new_vertical_slice("Synth Arena");
+        assert_eq!(tracker.challenges().len(), 6);
+        assert_eq!(tracker.badass_rank(), 0);
+        assert_eq!(tracker.badass_tokens_available(), 0);
+        assert_eq!(tracker.redeem_token(BadassBonusStat::GunDamage), None);
+
+        // Cross Tier 1 & Tier 2 of ElementalKills ([5, 20, 60, 150, 350]) in one jump -> +1 + +5 = +6 rank -> 1 token!
+        let upd = tracker
+            .record_kind_progress(VerticalSliceChallengeKind::ElementalKills, 20)
+            .expect("elemental kills challenge must exist");
+        assert_eq!(upd.tiers_unlocked, 2);
+        assert_eq!(upd.new_tier, 2);
+        assert_eq!(upd.rank_points_earned, 6);
+        assert!(!upd.completed);
+        assert_eq!(tracker.badass_rank(), 6);
+        assert_eq!(tracker.badass_tokens_available(), 1);
+
+        // Complete all 5 tiers of PhaselockKills ([3, 15, 45, 120, 250]) -> +91 rank.
+        let pl_upd = tracker
+            .record_kind_progress(VerticalSliceChallengeKind::PhaselockKills, 300)
+            .expect("phaselock kills challenge must exist");
+        assert_eq!(pl_upd.tiers_unlocked, 5);
+        assert_eq!(pl_upd.new_tier, 5);
+        assert_eq!(pl_upd.rank_points_earned, 91);
+        assert!(pl_upd.completed);
+        assert_eq!(tracker.badass_rank(), 97);
+        assert!(tracker.badass_tokens_available() >= 5);
+
+        // Further progress on a completed challenge awards 0 extra rank (no double-award).
+        let extra = tracker
+            .record_kind_progress(VerticalSliceChallengeKind::PhaselockKills, 100)
+            .unwrap();
+        assert_eq!(extra.tiers_unlocked, 0);
+        assert_eq!(extra.rank_points_earned, 0);
+        assert_eq!(tracker.badass_rank(), 97);
+
+        // Deterministic 5-choice token selection and redemption.
+        let choices = tracker.deterministic_token_choices(5);
+        assert_eq!(choices.len(), 5);
+        let first_stat = choices[0];
+        let red1 = tracker.redeem_token(first_stat).expect("redeem token #1");
+        assert_eq!(red1.delta_tenths, 10);
+        assert_eq!(red1.new_total_tenths, 10);
+        assert_eq!(tracker.effective_stat_bonus_tenths(first_stat), 10);
+
+        // Second token on same stat yields diminishing +9 tenths (+0.9% -> total +1.9%).
+        let red2 = tracker.redeem_token(first_stat).expect("redeem token #2");
+        assert_eq!(red2.delta_tenths, 9);
+        assert_eq!(red2.new_total_tenths, 19);
+
+        // Disabling bonus stats zeroes effective bonuses while preserving stored redemptions.
+        assert!(!tracker.toggle_bonus_stats());
+        assert_eq!(tracker.effective_stat_bonus_tenths(first_stat), 0);
+        assert_eq!(tracker.raw_stat_bonus_tenths(first_stat), 19);
+        assert!(tracker.toggle_bonus_stats());
+
+        // Advance remaining vertical-slice hooks and project cleanly into Bl2ChallengesDriver.
+        let _ = tracker.record_kind_progress(VerticalSliceChallengeKind::CriticalHits, 12);
+        let _ = tracker.record_kind_progress(VerticalSliceChallengeKind::LootChestsOpened, 5);
+        let _ = tracker.record_kind_progress(VerticalSliceChallengeKind::VendingPurchases, 2);
+        let _ = tracker.record_kind_progress(VerticalSliceChallengeKind::MapDiscovery, 10);
+
+        let view = tracker.to_tab_view();
+        assert_eq!(view.stat_bonuses.len(), 14);
+        assert_eq!(view.challenges_total, 6);
+        assert_eq!(view.challenges_completed, 1);
+
+        let swf = build_synthetic_challenges_status_menu_swf();
+        let mut player = RuffleMoviePlayer::new_headless();
+        let handle = player
+            .load(&MovieDescriptor::new("UI_StatusMenu/StatusMenu.swf", swf))
+            .expect("load synthetic challenges SWF");
+        let mut driver = Bl2ChallengesDriver::new(handle);
+        let mut tabs = StatusMenuTabState::default();
+        tabs.set_active_tab(StatusMenuTab::BadassRank);
+        tabs.set_badass_rank(view);
+        for _ in 0..8 {
+            if driver.tick(&mut player, &tabs, 1.0 / 30.0).unwrap() {
+                break;
+            }
+        }
+        assert!(driver.is_booted());
+        // 6 distinct categories + 6 challenges = 12 grouped rows.
+        assert_eq!(driver.rows().len(), 12);
     }
 
     /// Real-install GPU visual proof: boots Borderlands 2's real `UI_StatusMenu.StatusMenu`
