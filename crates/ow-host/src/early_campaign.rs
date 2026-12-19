@@ -5413,6 +5413,10 @@ impl ManagedStoryActor {
 #[derive(Debug, Clone)]
 struct ActiveEchoBanner {
     state: EchoCallerHudState,
+    /// Remaining wait (seconds) for preceding queued VO lines (e.g., Claptrap's `VO_EP1_FOLLOW_GO`)
+    /// to finish before this ECHO banner becomes visible and begins counting down `remaining_sec`
+    /// (**UNVERIFIED** headless/fallback synchronization).
+    delay_sec: f32,
     remaining_sec: f32,
 }
 
@@ -5573,8 +5577,19 @@ pub struct EarlyCampaignController {
     mission_fanfare_remaining_sec: f32,
     hud_bootup: Option<HudBootupHudState>,
     hud_bootup_remaining_sec: f32,
+    /// Deferred Chapter 1 `WorldDiscovery("WINDSHEAR WASTE")` `(area_name, is_first_discovery)`
+    /// held until `p1.init` `"health"` bootup completes so `"BOOT SEQUENCE INITIATED"` ->
+    /// `"READY..."` renders cleanly unobstructed (**UNVERIFIED** choreography polish).
+    deferred_glacial_discovery: Option<(String, bool)>,
+    /// Deferred Chapter 1 `MissionFanfare(Accepted, "MY FIRST GUN")` held until `p1.init` `"health"`
+    /// bootup completes (**UNVERIFIED** choreography polish).
+    deferred_glacial_mission_accepted: bool,
     active_echo: Option<ActiveEchoBanner>,
     pending_echo_queue: VecDeque<ActiveEchoBanner>,
+    /// Estimated remaining duration (seconds) of all queued VO lines ahead of any newly queued
+    /// dialog so headless/fallback `ActiveEchoBanner` entries wait behind preceding in-person VO
+    /// lines before activating (**UNVERIFIED** fallback queue tracker).
+    dialog_queue_tail_sec: f32,
 
     // Per-step outbound queues & monotonic IDs
     pending_dialogs: Vec<DialogLineRequest>,
@@ -5779,8 +5794,11 @@ impl EarlyCampaignController {
             mission_fanfare_remaining_sec: 0.0,
             hud_bootup: None,
             hud_bootup_remaining_sec: 0.0,
+            deferred_glacial_discovery: None,
+            deferred_glacial_mission_accepted: false,
             active_echo: None,
             pending_echo_queue: VecDeque::new(),
+            dialog_queue_tail_sec: 0.0,
             pending_dialogs: Vec::new(),
             pending_world_sfx: Vec::new(),
             pending_kismet_signals: Vec::new(),
@@ -6900,7 +6918,11 @@ impl EarlyCampaignController {
 
         EarlyCampaignFrameOutput {
             world_discovery: self.world_discovery.clone(),
-            echo_caller: self.active_echo.as_ref().map(|e| e.state.clone()),
+            echo_caller: self
+                .active_echo
+                .as_ref()
+                .filter(|e| e.delay_sec <= 0.0)
+                .map(|e| e.state.clone()),
             mission_fanfare: self.mission_fanfare.clone(),
             hud_bootup: self.hud_bootup,
             mission_tracker,
@@ -7327,7 +7349,7 @@ impl EarlyCampaignController {
         self.wake_elapsed_sec = None;
         self.claptrap_greeted_player = true;
         if let Some(ct_pos) = self.actor_position("claptrap") {
-            self.trigger_glacial_echo_handover(ct_pos);
+            self.trigger_glacial_echo_handover(ct_pos, false);
         }
         self.begin_glacial_escort(None, false);
     }
@@ -7847,7 +7869,9 @@ impl EarlyCampaignController {
                 "Angel",
                 "Echo-Angel",
                 "[UNVERIFIED] Angel opens an ECHO link to guide the Vault Hunter across Pandora.",
-                DialogDelivery { is_echo: true, priority: 90, duration_sec: 5.0 },
+                // Realistic ~9.5 s fallback duration for Angel's opening ECHO speech (`UNVERIFIED`;
+                // live audio overrides with exact decoded Wwise PCM duration in `PlayDrawer`).
+                DialogDelivery { is_echo: true, priority: 90, duration_sec: 9.5 },
                 Some(VO_EP1_ANGEL_ECHO),
             );
         }
@@ -8190,7 +8214,7 @@ impl EarlyCampaignController {
                 self.glacial_escort_stage = GlacialEscortStage::Completed;
                 self.save.mark_story_flag(FLAG_EYE_RIP_COMPLETED);
                 if let Some(ct_pos) = self.actor_position("claptrap") {
-                    self.trigger_glacial_echo_handover(ct_pos);
+                    self.trigger_glacial_echo_handover(ct_pos, false);
                 }
                 return;
             }
@@ -8318,7 +8342,10 @@ impl EarlyCampaignController {
         if (self.opening_cue_flags & (1 << 11)) == 0 && next_t >= OPENING_ACT2_ECHO_HANDOVER_SEC {
             self.opening_cue_flags |= 1 << 11;
             self.claptrap_greeted_player = true;
-            self.trigger_glacial_echo_handover(ct_pos);
+            // During the live 2-act opening cinematic (`Act2WelcomeEcho`), defer `WorldDiscovery`
+            // and `MissionFanfare(Accepted)` until `p1.init` `"health"` finishes its 16.0 s 24 fps
+            // boot sequence so `"BOOT SEQUENCE INITIATED"` -> `"READY..."` renders cleanly unobstructed.
+            self.trigger_glacial_echo_handover(ct_pos, true);
         }
         if next_t < OPENING_ACT2_DURATION_SEC {
             self.opening_phase = OpeningCinematicPhase::Act2WelcomeEcho {
@@ -8328,7 +8355,7 @@ impl EarlyCampaignController {
             self.opening_phase = OpeningCinematicPhase::Complete;
             self.wake_elapsed_sec = None;
             self.claptrap_greeted_player = true;
-            self.trigger_glacial_echo_handover(ct_pos);
+            self.trigger_glacial_echo_handover(ct_pos, true);
             self.begin_glacial_escort(Some(doors), true);
         }
     }
@@ -8999,7 +9026,11 @@ impl EarlyCampaignController {
         }
     }
 
-    fn trigger_glacial_echo_handover(&mut self, ct_pos: [f32; 3]) -> bool {
+    fn trigger_glacial_echo_handover(
+        &mut self,
+        ct_pos: [f32; 3],
+        defer_banners_for_bootup: bool,
+    ) -> bool {
         self.wake_elapsed_sec = None;
         if self.mode != MapMode::Chapter1Glacial || self.save.has_story_flag(FLAG_HUD_BOOTED) {
             return false;
@@ -9015,6 +9046,11 @@ impl EarlyCampaignController {
             });
         }
         self.trigger_hud_bootup(HudBootupModule::Health);
+        // Always record zone discovery in save state immediately (so save/reload mid-bootup stays
+        // a revisit). During live `Act2WelcomeEcho` (`defer_banners_for_bootup == true`), defer the
+        // visual `WorldDiscovery("WINDSHEAR WASTE")` and `MissionFanfare(Accepted, "MY FIRST GUN")`
+        // banners until `p1.init` `"health"` finishes so `"BOOT SEQUENCE INITIATED"` -> `"READY..."`
+        // renders cleanly unobstructed (`UNVERIFIED`).
         if let Some(zone_title) = self.mode.zone_banner_title(&self.map_name) {
             if !self
                 .discovered_area_names
@@ -9024,16 +9060,24 @@ impl EarlyCampaignController {
                 self.discovered_area_names.push(zone_title.clone());
             }
             let is_first = self.save.record_zone_visit(&zone_title);
-            self.trigger_world_discovery(zone_title, is_first);
+            if defer_banners_for_bootup {
+                self.deferred_glacial_discovery = Some((zone_title, is_first));
+            } else {
+                self.trigger_world_discovery(zone_title, is_first);
+            }
         }
         if self.save.mission_status(MISSION_MY_FIRST_GUN) == MissionSaveStatus::Active {
-            let title = self.ch1_mission_title();
-            let detail = self.ch1_objective_label("follow_claptrap", "Follow Claptrap");
-            self.trigger_mission_fanfare(
-                MissionFanfareKind::Accepted,
-                &title,
-                Some(&detail),
-            );
+            if defer_banners_for_bootup {
+                self.deferred_glacial_mission_accepted = true;
+            } else {
+                let title = self.ch1_mission_title();
+                let detail = self.ch1_objective_label("follow_claptrap", "Follow Claptrap");
+                self.trigger_mission_fanfare(
+                    MissionFanfareKind::Accepted,
+                    &title,
+                    Some(&detail),
+                );
+            }
         }
         true
     }
@@ -9182,15 +9226,51 @@ impl EarlyCampaignController {
             self.hud_bootup_remaining_sec = (self.hud_bootup_remaining_sec - dt).max(0.0);
             if self.hud_bootup_remaining_sec <= 0.0 {
                 self.hud_bootup = None;
+                self.flush_deferred_glacial_post_bootup_banners();
             }
         }
-        if let Some(active) = self.active_echo.as_mut() {
-            active.remaining_sec = (active.remaining_sec - dt).max(0.0);
-            if active.remaining_sec <= 0.0 {
-                self.active_echo = self.pending_echo_queue.pop_front();
+        self.dialog_queue_tail_sec = (self.dialog_queue_tail_sec - dt).max(0.0);
+        let mut rem_dt = dt;
+        while rem_dt > 0.0 {
+            if let Some(active) = self.active_echo.as_mut() {
+                if active.delay_sec > 0.0 {
+                    let consumed = rem_dt.min(active.delay_sec);
+                    active.delay_sec = (active.delay_sec - consumed).max(0.0);
+                    rem_dt -= consumed;
+                }
+                if rem_dt > 0.0 && active.remaining_sec > 0.0 {
+                    let consumed = rem_dt.min(active.remaining_sec);
+                    active.remaining_sec = (active.remaining_sec - consumed).max(0.0);
+                    rem_dt -= consumed;
+                }
+                if active.delay_sec <= 0.0 && active.remaining_sec <= 0.0 {
+                    self.active_echo = self.pending_echo_queue.pop_front();
+                } else {
+                    break;
+                }
+            } else if let Some(next) = self.pending_echo_queue.pop_front() {
+                self.active_echo = Some(next);
+            } else {
+                break;
             }
-        } else if let Some(next) = self.pending_echo_queue.pop_front() {
-            self.active_echo = Some(next);
+        }
+    }
+
+    fn flush_deferred_glacial_post_bootup_banners(&mut self) {
+        if let Some((zone_title, is_first)) = self.deferred_glacial_discovery.take() {
+            self.trigger_world_discovery(zone_title, is_first);
+        }
+        if self.deferred_glacial_mission_accepted {
+            self.deferred_glacial_mission_accepted = false;
+            if self.save.mission_status(MISSION_MY_FIRST_GUN) == MissionSaveStatus::Active {
+                let title = self.ch1_mission_title();
+                let detail = self.ch1_objective_label("follow_claptrap", "Follow Claptrap");
+                self.trigger_mission_fanfare(
+                    MissionFanfareKind::Accepted,
+                    &title,
+                    Some(&detail),
+                );
+            }
         }
     }
 
@@ -9323,7 +9403,16 @@ impl EarlyCampaignController {
             fallback_duration_sec: safe_dur,
         });
 
+        let prior_dialog_tail_sec = self.dialog_queue_tail_sec;
+        self.dialog_queue_tail_sec += safe_dur;
+
         if delivery.is_echo {
+            let queued_echo_sec: f32 = self
+                .active_echo
+                .iter()
+                .chain(self.pending_echo_queue.iter())
+                .map(|b| b.delay_sec + b.remaining_sec)
+                .sum();
             let banner = ActiveEchoBanner {
                 state: EchoCallerHudState {
                     caller_name: speaker.to_string(),
@@ -9331,6 +9420,7 @@ impl EarlyCampaignController {
                     static_interference: false,
                     active: true,
                 },
+                delay_sec: (prior_dialog_tail_sec - queued_echo_sec).max(0.0),
                 remaining_sec: safe_dur,
             };
             if self.active_echo.is_none() {
@@ -9372,13 +9462,13 @@ impl EarlyCampaignController {
                 self.opening_phase = OpeningCinematicPhase::Complete;
                 self.wake_elapsed_sec = None;
                 self.claptrap_greeted_player = true;
-                self.trigger_glacial_echo_handover(ct_pos);
+                self.trigger_glacial_echo_handover(ct_pos, false);
                 self.begin_glacial_escort(Some(doors), true);
             } else if !self.claptrap_greeted_player && d2 <= wave_r * wave_r {
                 self.opening_phase = OpeningCinematicPhase::Complete;
                 self.wake_elapsed_sec = None;
                 self.claptrap_greeted_player = true;
-                self.trigger_glacial_echo_handover(ct_pos);
+                self.trigger_glacial_echo_handover(ct_pos, false);
                 let mut servo_sfx = Vec::new();
                 if let Some(ct) = self.actors.iter_mut().find(|a| a.id == "claptrap") {
                     ct.wave_timer_sec = 4.5;
@@ -10480,7 +10570,7 @@ impl EarlyCampaignController {
             (MapMode::Chapter1Glacial, "claptrap") => {
                 self.claptrap_greeted_player = true;
                 let ct_pos = self.actors[actor_idx].feet_pos_uu;
-                self.trigger_glacial_echo_handover(ct_pos);
+                self.trigger_glacial_echo_handover(ct_pos, false);
                 let mut servo_sfx = Vec::new();
                 self.actors[actor_idx].wave_timer_sec = 1.4;
                 self.actors[actor_idx].talk_timer_sec = 3.2;
@@ -16850,8 +16940,8 @@ mod tests {
             "approaching Claptrap must NOT prematurely complete follow_claptrap"
         );
         assert!(
-            f_follow.echo_caller.as_ref().is_some_and(|e| e.active),
-            "ECHO caller portrait must still activate when .int subtitle is absent"
+            f_follow.echo_caller.is_none(),
+            "Angel ECHO banner must wait behind preceding Claptrap VO before appearing"
         );
         assert!(
             f_follow
@@ -16866,6 +16956,20 @@ mod tests {
                 .iter()
                 .any(|d| d.event_name.as_deref() == Some(VO_EP1_ANGEL_ECHO) && d.is_echo),
             "Angel ECHO Wwise VO event must still emit"
+        );
+        // Once preceding Claptrap VO lines (`VO_EP1_INTRO_DIG` + `VO_EP1_FOLLOW_GO`) finish,
+        // Angel's ECHO portrait activates cleanly even when `.int` subtitles are absent.
+        let mut saw_angel_echo = false;
+        for _ in 0..400 {
+            let f_wait = ctrl.step(0.1, ct_pos, 0.0, &mut doors);
+            if f_wait.echo_caller.as_ref().is_some_and(|e| e.active) {
+                saw_angel_echo = true;
+                break;
+            }
+        }
+        assert!(
+            saw_angel_echo,
+            "ECHO caller portrait must still activate after preceding Claptrap VO finishes when .int subtitle is absent"
         );
         for d in &f_follow.dialog_requests {
             assert!(
@@ -19450,6 +19554,127 @@ mod tests {
             ct_crossed[0] >= 880.0,
             "Claptrap must cross cleanly once door open_fraction >= 0.85; x={:?}",
             ct_crossed[0]
+        );
+    }
+
+    #[test]
+    fn angel_echo_banner_waits_for_claptrap_follow_vo_via_delay_sec_and_bootup_defers_banners() {
+        let origin = [0.0f32, 0.0, 0.0];
+        let mut doors = DoorsState::empty();
+        let mut ctrl = EarlyCampaignController::for_map(
+            "Glacial_P",
+            origin,
+            CampaignSaveState::new_game_opening(),
+            LevelTravelPortalSet::empty(),
+        );
+
+        // Step cleanly through Act 1 (`30.0667 s`) into Act 2 (`Act2WelcomeEcho`) up to the
+        // ECHO handover beat (`Act2 t = 14.80 s`).
+        let mut handover_out = None;
+        for _ in 0..500 {
+            let out = ctrl.step(0.1, origin, 0.0, &mut doors);
+            if out.hud_bootup.is_some_and(|b| b.active) {
+                handover_out = Some(out);
+                break;
+            }
+        }
+        let f_handover = handover_out.expect("Act2WelcomeEcho must trigger Health HUD bootup at t=14.80s");
+        assert_eq!(
+            f_handover.hud_bootup.map(|b| (b.active, b.module)),
+            Some((true, HudBootupModule::Health))
+        );
+        assert!(
+            (ctrl.hud_bootup_remaining_sec - HudBootupModule::Health.duration_sec()).abs() < 1e-4,
+            "Health bootup timer must match 24 fps 16.0 s duration_sec(), got {:?}",
+            ctrl.hud_bootup_remaining_sec
+        );
+        assert!(
+            f_handover.world_discovery.is_none() && f_handover.mission_fanfare.is_none(),
+            "WorldDiscovery & MissionFanfare(Accepted) must stay deferred while Health bootup plays"
+        );
+
+        // Advance through the rest of Act 2 (`14.80 s -> 27.1857 s`, ~12.4 s) until `begin_glacial_escort`
+        // queues BOTH `VO_EP1_FOLLOW_GO` (`4.0 s`) and `VO_EP1_ANGEL_ECHO` (`9.5 s`) in the same tick.
+        let mut escort_out = None;
+        for _ in 0..160 {
+            let out = ctrl.step(0.1, origin, 0.0, &mut doors);
+            if out
+                .dialog_requests
+                .iter()
+                .any(|d| d.event_name.as_deref() == Some(VO_EP1_ANGEL_ECHO))
+            {
+                escort_out = Some(out);
+                break;
+            }
+            // Throughout Act 2 while Health bootup (`16.0 s`) is still running, banners stay deferred.
+            assert!(out.world_discovery.is_none());
+            assert!(out.mission_fanfare.is_none());
+        }
+        let f_trigger = escort_out.expect("Act2 completion must queue VO_EP1_FOLLOW_GO + VO_EP1_ANGEL_ECHO");
+        assert!(
+            f_trigger
+                .dialog_requests
+                .iter()
+                .any(|d| d.event_name.as_deref() == Some(VO_EP1_FOLLOW_GO)),
+            "Claptrap follow VO must queue first"
+        );
+        let angel_req = f_trigger
+            .dialog_requests
+            .iter()
+            .find(|d| d.event_name.as_deref() == Some(VO_EP1_ANGEL_ECHO))
+            .expect("Angel ECHO VO must queue behind Claptrap");
+        assert!(
+            angel_req.fallback_duration_sec >= 9.0,
+            "Angel ECHO fallback duration must be ~9.5 s, got {:?}",
+            angel_req.fallback_duration_sec
+        );
+
+        // While Claptrap is speaking (`0..3.9 s`), Angel's ECHO banner MUST stay hidden (`delay_sec > 0`).
+        assert!(
+            f_trigger.echo_caller.is_none(),
+            "Angel ECHO must not appear on the same tick Claptrap starts VO_EP1_FOLLOW_GO"
+        );
+        let f_mid_ct = ctrl.step(3.5, origin, 0.0, &mut doors);
+        assert!(
+            f_mid_ct.echo_caller.is_none(),
+            "Angel ECHO must still wait while Claptrap has ~0.5 s left"
+        );
+
+        // Right around `+3.6 s` after Act 2 end (`12.4 + 3.6 = 16.0 s` after handover), `Health`
+        // bootup finishes and releases the deferred `WINDSHEAR WASTE` discovery & `Accepted` fanfare,
+        // AND at `+4.1 s` Claptrap finishes `VO_EP1_FOLLOW_GO` so Angel's ECHO banner appears!
+        let f_angel_start = ctrl.step(0.6, origin, 0.0, &mut doors);
+        assert_eq!(
+            f_angel_start.echo_caller.as_ref().map(|e| e.caller_name.as_str()),
+            Some("Angel"),
+            "Angel ECHO must appear once Claptrap finishes VO_EP1_FOLLOW_GO"
+        );
+        assert!(
+            f_angel_start.hud_bootup.is_none(),
+            "Health bootup (16.0 s) must have completed cleanly"
+        );
+        assert_eq!(
+            f_angel_start.world_discovery.as_ref().map(|w| w.area_name.as_str()),
+            Some("WINDSHEAR WASTE"),
+            "deferred WorldDiscovery must fire once Health bootup completes"
+        );
+        assert_eq!(
+            f_angel_start.mission_fanfare.as_ref().map(|m| m.kind),
+            Some(MissionFanfareKind::Accepted),
+            "deferred MissionFanfare(Accepted) must fire once Health bootup completes"
+        );
+
+        // Angel's ECHO banner must remain visible across its full ~9.5 s duration and then expire!
+        let f_angel_mid = ctrl.step(8.5, origin, 0.0, &mut doors);
+        assert_eq!(
+            f_angel_mid.echo_caller.as_ref().map(|e| e.caller_name.as_str()),
+            Some("Angel"),
+            "Angel ECHO must remain visible throughout its ~9.5 s duration"
+        );
+        let f_angel_end = ctrl.step(1.5, origin, 0.0, &mut doors);
+        assert!(
+            f_angel_end.echo_caller.is_none(),
+            "Angel ECHO must expire cleanly after its 9.5 s duration finishes"
         );
     }
 }

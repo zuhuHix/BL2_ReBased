@@ -21,8 +21,8 @@ use ow_assets::tactical_map::TacticalMapBundle;
 use ow_core::num::{atan2_f64, sqrt_f64};
 use ow_core::{DetMap, ParityMode};
 use ow_ui::movie::{
-    AsValue, MovieDescriptor, MovieError, MovieHandle, MoviePlayer, MovieService, Pack,
-    install_movie_service,
+    AsValue, MovieCallback, MovieDescriptor, MovieError, MovieHandle, MoviePlayer, MovieService,
+    Pack, install_movie_service,
 };
 use ow_vm::api::{NativePack, Vm};
 use ow_vm::error::VmError;
@@ -1155,6 +1155,8 @@ fn hud_has_active_animation(
             || d.active_cash_delta().is_some()
             || d.needs_minimap_fog_tick()
             || d.has_active_subtitle_pagination()
+            || d.is_hud_bootup_playing()
+            || d.is_echo_closing()
     }) {
         return true;
     }
@@ -1187,6 +1189,37 @@ fn hud_has_active_animation(
         (None, None) => false,
     }
 }
+
+/// Extracts the cue name from an ActionScript `ExternalInterface.call("PlaySpecialUISound", "<name>")`
+/// callback (e.g., `"BootupLong"`, `"BootupShort"` emitted by `UI_HUD/HUD.swf` `p1.init`; **UNVERIFIED** live).
+fn extract_special_ui_sound(cb: &MovieCallback) -> Option<String> {
+    if let MovieCallback::ExternalInterface { method, args } = cb
+        && method.eq_ignore_ascii_case("PlaySpecialUISound")
+        && let Some(AsValue::String(name)) = args.first()
+    {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+/// Appends any `PlaySpecialUISound` cues from `callbacks` into `out` (bounded to
+/// [`MAX_PENDING_SPECIAL_UI_SOUNDS`]).
+fn push_special_ui_sound_callbacks(out: &mut Vec<String>, callbacks: &[MovieCallback]) {
+    for cb in callbacks {
+        if let Some(sound) = extract_special_ui_sound(cb) {
+            if out.len() >= MAX_PENDING_SPECIAL_UI_SOUNDS {
+                out.remove(0);
+            }
+            out.push(sound);
+        }
+    }
+}
+
+/// Cap on buffered `PlaySpecialUISound` cues so callers that do not drain audio cannot grow unbounded.
+const MAX_PENDING_SPECIAL_UI_SOUNDS: usize = 32;
 
 /// Scheduling policy for [`HudCadence::decide`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1637,6 +1670,9 @@ pub struct WindowedUiLayer {
     hud_cache_hits_total: u64,
     hud_cache_misses_total: u64,
     hud_cache: HudTextureCache,
+    /// Queued `ExternalInterface.call("PlaySpecialUISound", ...)` cue names (e.g. `"BootupLong"`,
+    /// `"BootupShort"`) captured from `AdvanceReport.callbacks` for `PlayDrawer` to forward to Wwise.
+    pending_special_ui_sounds: Vec<String>,
 }
 
 impl Default for WindowedUiLayer {
@@ -1744,7 +1780,15 @@ impl WindowedUiLayer {
             hud_cache_hits_total: 0,
             hud_cache_misses_total: 0,
             hud_cache: HudTextureCache::default(),
+            pending_special_ui_sounds: Vec::new(),
         }
+    }
+
+    /// Drains any queued `ExternalInterface.call("PlaySpecialUISound", ...)` sound names
+    /// (e.g. `"BootupLong"`, `"BootupShort"`) emitted by active Flash HUD/menu timelines so
+    /// [`PlayDrawer`] can forward them to the Wwise UI audio bus (**UNVERIFIED** live).
+    pub fn drain_special_ui_sounds(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_special_ui_sounds)
     }
 
     /// Configures whether the active GPU adapter is an integrated or software GPU (`true` -> `1x`
@@ -4583,6 +4627,10 @@ impl WindowedUiLayer {
                 Ok(report) => {
                     step_callbacks = step_callbacks.saturating_add(report.callbacks.len() as u64);
                     widget_init |= report.post_widget_init_due;
+                    push_special_ui_sound_callbacks(
+                        &mut self.pending_special_ui_sounds,
+                        &report.callbacks,
+                    );
                 }
                 Err(e) => {
                     self.last_error.get_or_insert_with(|| e.to_string());
@@ -4667,11 +4715,21 @@ impl WindowedUiLayer {
                 if let Err(e) = driver.sync_after_advance(player, state, advance_dt) {
                     self.last_error.get_or_insert_with(|| e.to_string());
                 }
-                if driver.is_booted() {
+                let suppress_crosshair =
+                    self.hide_hip_crosshair || driver.is_health_bootup_playing();
+                let hud_booted = driver.is_booted();
+                if hud_booted {
                     let _ = player.set_variable(
                         handle,
                         "p1.crosshairs.outer._visible",
-                        AsValue::Bool(!self.hide_hip_crosshair),
+                        AsValue::Bool(!suppress_crosshair),
+                    );
+                }
+                if let Ok(post_cbs) = player.drain_callbacks(handle) {
+                    step_callbacks = step_callbacks.saturating_add(post_cbs.len() as u64);
+                    push_special_ui_sound_callbacks(
+                        &mut self.pending_special_ui_sounds,
+                        &post_cbs,
                     );
                 }
             }
@@ -8024,5 +8082,107 @@ mod tests {
             freeze_alpha: 1.0,
         });
         assert!(bl2_hud_state_from_sim_snapshot(&snap).world_waypoint.is_none());
+    }
+
+    #[test]
+    fn hud_animation_tracks_in_flight_bootup_and_extracts_special_ui_sounds() {
+        // 1. `extract_special_ui_sound` + `WindowedUiLayer::drain_special_ui_sounds` capture
+        //    `ExternalInterface.call("PlaySpecialUISound", "BootupLong" | "BootupShort")`.
+        let callbacks = vec![
+            MovieCallback::ExternalInterface {
+                method: "PlaySpecialUISound".to_string(),
+                args: vec![AsValue::String("BootupLong".to_string())],
+            },
+            MovieCallback::ExternalInterface {
+                method: "UnrelatedMethod".to_string(),
+                args: vec![AsValue::String("Ignored".to_string())],
+            },
+            MovieCallback::ExternalInterface {
+                method: "PlaySpecialUISound".to_string(),
+                args: vec![AsValue::String("  BootupShort  ".to_string())],
+            },
+        ];
+        let mut layer = WindowedUiLayer::new();
+        push_special_ui_sound_callbacks(&mut layer.pending_special_ui_sounds, &callbacks);
+        assert_eq!(
+            layer.drain_special_ui_sounds(),
+            vec!["BootupLong".to_string(), "BootupShort".to_string()]
+        );
+        assert!(layer.drain_special_ui_sounds().is_empty());
+
+        // 2. `hud_has_active_animation` stays `true` while `Bl2HudDriver::is_hud_bootup_playing()`
+        //    even after `Bl2HudState::hud_bootup` becomes `None`, so Ruffle keeps stepping `p1.init`
+        //    to F368 `"none"`.
+        let mut player = RuffleMoviePlayer::new_headless();
+        let swf = crate::hud_movie::build_synthetic_hud_swf_for_bootup_test();
+        let handle = player
+            .load(&MovieDescriptor::new("UI_HUD/HUD_bootup_cadence.swf", swf))
+            .unwrap();
+        let mut driver = Bl2HudDriver::new(handle);
+        let mut state = sample_state();
+        assert!(driver.tick(&mut player, &state, 1.0 / 24.0).unwrap());
+        let _ = driver.apply_hud_3d_turn(&mut player).unwrap();
+        assert!(driver.is_3d_turn_applied());
+        assert!(!hud_has_active_animation(
+            Some(&state),
+            Some(&state),
+            None,
+            None,
+            Some(&driver),
+            false,
+            0.0,
+        ));
+        state.hud_bootup = Some(HudBootupHudState::for_module(
+            crate::hud_movie::HudBootupModule::Health,
+            1,
+        ));
+        assert!(driver.tick(&mut player, &state, 1.0 / 24.0).unwrap());
+        // Drop `state.hud_bootup` early -> driver keeps playing and cadence MUST stay active!
+        state.hud_bootup = None;
+        assert!(driver.tick(&mut player, &state, 1.0).unwrap());
+        assert!(driver.is_hud_bootup_playing());
+        assert!(hud_has_active_animation(
+            Some(&state),
+            Some(&state),
+            None,
+            None,
+            Some(&driver),
+            false,
+            0.0,
+        ));
+
+        // Finish bootup (`+15.5 s`), then verify ECHO `"out"` close (`0.25 s`) also keeps cadence active.
+        assert!(driver.tick(&mut player, &state, 15.5).unwrap());
+        assert!(!driver.is_hud_bootup_playing());
+        state.echo_caller = Some(EchoCallerHudState {
+            caller_name: "SynthGuide".to_string(),
+            portrait_url: None,
+            static_interference: false,
+            active: true,
+        });
+        assert!(driver.tick(&mut player, &state, 1.0 / 24.0).unwrap());
+        state.echo_caller = None;
+        assert!(driver.tick(&mut player, &state, 1.0 / 24.0).unwrap());
+        assert!(driver.is_echo_closing());
+        assert!(hud_has_active_animation(
+            Some(&state),
+            Some(&state),
+            None,
+            None,
+            Some(&driver),
+            false,
+            0.0,
+        ));
+        assert!(driver.tick(&mut player, &state, 0.30).unwrap());
+        assert!(!driver.is_echo_closing());
+        assert!(!hud_has_active_animation(
+            Some(&state),
+            Some(&state),
+            None,
+            None,
+            Some(&driver),
+            false,
+            0.0,
+        ));
     }
 }
