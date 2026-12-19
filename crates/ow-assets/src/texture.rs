@@ -11,14 +11,15 @@
 //! C++ message (the CLI prints `Display`), and none is loosened (rule 5). Which pixels the game's renderer shows for
 //! these bytes is UNVERIFIED: the decoders reproduce the C++ importer, not the game.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use ow_container::ContainerError;
 use ow_package::package::{Package, PackageError};
 use ow_package::props::{self, ArrayTyper, PropError};
 use ow_package::reader::{ReadError, Reader};
-use ow_package::tables::read_name;
 
 use crate::png;
 use crate::tfc::TfcStore;
@@ -262,11 +263,6 @@ pub(crate) fn check(condition: bool, error: AssetError) -> Result<(), AssetError
     if condition { Ok(()) } else { Err(error) }
 }
 
-/// One byte at the cursor (C++ `takeByte`).
-pub(crate) fn take_byte(r: &mut Reader<'_>) -> Result<u8, AssetError> {
-    Ok(r.take(1)?[0])
-}
-
 /// A little-endian `u16` at the cursor (C++ `u16`).
 pub(crate) fn read_u16(r: &mut Reader<'_>) -> Result<u16, AssetError> {
     let b = r.take(2)?;
@@ -327,14 +323,19 @@ pub(crate) fn walk_properties(
     Ok((base + walked.end, object_end))
 }
 
+/// Borrowed class name of export or import `index` (the class object's name; empty for a class itself).
+pub(crate) fn class_name_str(package: &Package, index: i32) -> Result<&str, AssetError> {
+    let object = package.object(index)?;
+    if object.class == 0 {
+        return Ok("");
+    }
+    Ok(package.object(object.class)?.name.as_str())
+}
+
 /// The class name of export or import `index` (the class object's name; empty for a class itself), as the C++
 /// readers compare it.
 pub(crate) fn class_name(package: &Package, index: i32) -> Result<String, AssetError> {
-    let object = package.object(index)?;
-    if object.class == 0 {
-        return Ok(String::new());
-    }
-    Ok(package.object(object.class)?.name.clone())
+    Ok(class_name_str(package, index)?.to_owned())
 }
 
 /// The pixel formats the importer decodes.
@@ -577,6 +578,9 @@ struct MipRecord {
 
 const MIB: usize = 1024 * 1024;
 
+/// Maximum worker threads spawned by [`decode_textures_parallel`] and [`decode_textures_for_gpu_parallel`].
+const MAX_TEXTURE_WORKERS: usize = 8;
+
 /// Reads texture export `index`: its tags from `property_offset` (walked with `typer` first, as the C++ does), its
 /// mip records, and the data of every resident mip, from the package or from the TFC files under `tfc_root`.
 pub fn read_texture(
@@ -586,7 +590,7 @@ pub fn read_texture(
     typer: &dyn ArrayTyper,
     tfc_root: &Path,
 ) -> Result<TextureAsset, AssetError> {
-    let class = class_name(package, index)?;
+    let class = class_name_str(package, index)?;
     check(
         class == "Texture2D" || class == "TerrainWeightMapTexture",
         AssetError::NotTexture,
@@ -597,7 +601,7 @@ pub fn read_texture(
         property_offset,
         typer,
         tfc_root,
-        &class,
+        class,
         None,
     )
 }
@@ -621,8 +625,8 @@ pub fn read_lighting_texture(
     typer: &dyn ArrayTyper,
     tfc_root: &Path,
 ) -> Result<TextureAsset, AssetError> {
-    let class = class_name(package, index)?;
-    let trailer = match class.as_str() {
+    let class = class_name_str(package, index)?;
+    let trailer = match class {
         "LightMapTexture2D" => LIGHTMAP_TRAILER,
         "ShadowMapTexture2D" => TEXTURE_TRAILER,
         _ => return Err(AssetError::NotLightingTexture),
@@ -633,7 +637,7 @@ pub fn read_lighting_texture(
         property_offset,
         typer,
         tfc_root,
-        &class,
+        class,
         Some(trailer),
     )
 }
@@ -648,7 +652,7 @@ pub fn read_texture_for_gpu(
     typer: &dyn ArrayTyper,
     tfc_root: &Path,
 ) -> Result<GpuTexture, AssetError> {
-    let class = class_name(package, index)?;
+    let class = class_name_str(package, index)?;
     check(
         class == "Texture2D" || class == "TerrainWeightMapTexture",
         AssetError::NotTexture,
@@ -659,7 +663,7 @@ pub fn read_texture_for_gpu(
         property_offset,
         typer,
         tfc_root,
-        &class,
+        class,
         None,
     )
 }
@@ -674,8 +678,8 @@ pub fn read_lighting_texture_for_gpu(
     typer: &dyn ArrayTyper,
     tfc_root: &Path,
 ) -> Result<GpuTexture, AssetError> {
-    let class = class_name(package, index)?;
-    let trailer = match class.as_str() {
+    let class = class_name_str(package, index)?;
+    let trailer = match class {
         "LightMapTexture2D" => LIGHTMAP_TRAILER,
         "ShadowMapTexture2D" => TEXTURE_TRAILER,
         _ => return Err(AssetError::NotLightingTexture),
@@ -686,9 +690,101 @@ pub fn read_lighting_texture_for_gpu(
         property_offset,
         typer,
         tfc_root,
-        &class,
+        class,
         Some(trailer),
     )
+}
+
+fn texture_worker_count(work_items: usize) -> usize {
+    if work_items <= 1 {
+        return work_items;
+    }
+    let cpus = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(1);
+    cpus.clamp(1, MAX_TEXTURE_WORKERS).min(work_items)
+}
+
+fn run_texture_jobs_parallel<R, F>(jobs: &[(&Package, i32)], f: F) -> Vec<R>
+where
+    R: Send,
+    F: Fn(&Package, i32) -> R + Sync,
+{
+    let workers = texture_worker_count(jobs.len());
+    if workers <= 1 {
+        return jobs.iter().map(|&(pkg, exp)| f(pkg, exp)).collect();
+    }
+    // Longest-processing-time-first order by serialized export size (tie-broken by original index).
+    let mut order: Vec<usize> = (0..jobs.len()).collect();
+    order.sort_by(|&a, &b| {
+        let size_a = jobs[a].0.object(jobs[a].1).map_or(0, |e| e.size);
+        let size_b = jobs[b].0.object(jobs[b].1).map_or(0, |e| e.size);
+        size_b.cmp(&size_a).then_with(|| a.cmp(&b))
+    });
+    let next = AtomicUsize::new(0);
+    let next_ref = &next;
+    let order_ref = &order;
+    let f_ref = &f;
+    let per_worker: Vec<Vec<(usize, R)>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(move || {
+                    let mut local = Vec::new();
+                    loop {
+                        let work_idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if work_idx >= order_ref.len() {
+                            break;
+                        }
+                        let orig_idx = order_ref[work_idx];
+                        let (pkg, exp) = jobs[orig_idx];
+                        local.push((orig_idx, f_ref(pkg, exp)));
+                    }
+                    local
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect()
+    });
+    let mut slots: Vec<Option<R>> = (0..jobs.len()).map(|_| None).collect();
+    for batch in per_worker {
+        for (orig_idx, result) in batch {
+            slots[orig_idx] = Some(result);
+        }
+    }
+    slots
+        .into_iter()
+        .map(|slot| slot.expect("every texture job was decoded"))
+        .collect()
+}
+
+/// Decodes a batch of texture exports `(package, export_index)` in parallel using bounded `std::thread::scope`
+/// workers, returning results in the exact input order of `jobs` (100% bit-identical to calling [`read_texture`]
+/// serially).
+pub fn decode_textures_parallel(
+    jobs: &[(&Package, i32)],
+    property_offset: usize,
+    typer: &(dyn ArrayTyper + Sync),
+    tfc_root: &Path,
+) -> Vec<Result<TextureAsset, AssetError>> {
+    run_texture_jobs_parallel(jobs, |pkg, exp| {
+        read_texture(pkg, exp, property_offset, typer, tfc_root)
+    })
+}
+
+/// GPU-native counterpart of [`decode_textures_parallel`]: decodes a batch of texture exports in parallel using
+/// [`read_texture_for_gpu`], returning results in the exact input order of `jobs`.
+pub fn decode_textures_for_gpu_parallel(
+    jobs: &[(&Package, i32)],
+    property_offset: usize,
+    typer: &(dyn ArrayTyper + Sync),
+    tfc_root: &Path,
+) -> Vec<Result<GpuTexture, AssetError>> {
+    run_texture_jobs_parallel(jobs, |pkg, exp| {
+        read_texture_for_gpu(pkg, exp, property_offset, typer, tfc_root)
+    })
 }
 
 /// Parsed texture export header and serialized mip records, shared between CPU-decoded and GPU-native readers.
@@ -765,26 +861,28 @@ fn parse_texture_header(
     })
 }
 
-fn read_mip_payload(
-    package: &Package,
+fn read_mip_payload<'a>(
+    package: &'a Package,
     tfc: &TfcStore,
     cache_name: &str,
     object_end: usize,
     record: &MipRecord,
-) -> Result<Vec<u8>, AssetError> {
-    let mut payload = if record.flags & BULK_STREAMED != 0 {
-        tfc.read(cache_name, record.offset, record.stored_bytes)?
+) -> Result<Cow<'a, [u8]>, AssetError> {
+    let raw: Cow<'a, [u8]> = if record.flags & BULK_STREAMED != 0 {
+        Cow::Owned(tfc.read(cache_name, record.offset, record.stored_bytes)?)
     } else {
         let stored = record.stored_bytes as usize;
         check(
             record.inline_at <= object_end && stored <= object_end - record.inline_at,
             AssetError::InlineMipPastPayload,
         )?;
-        package.data[record.inline_at..record.inline_at + stored].to_vec()
+        Cow::Borrowed(&package.data[record.inline_at..record.inline_at + stored])
     };
-    if record.flags & BULK_COMPRESSED != 0 {
-        payload = ow_container::decode_package(&payload)?;
-    }
+    let payload: Cow<'a, [u8]> = if record.flags & BULK_COMPRESSED != 0 {
+        Cow::Owned(ow_container::decode_package(&raw)?)
+    } else {
+        raw
+    };
     check(
         payload.len() == record.decoded_bytes as usize,
         AssetError::DecodedSize,
@@ -805,12 +903,17 @@ fn read_mips(
     trailer: Option<usize>,
 ) -> Result<TextureAsset, AssetError> {
     let parsed = parse_texture_header(package, index, property_offset, typer, class, trailer)?;
+    let resident_count = parsed
+        .records
+        .iter()
+        .filter(|r| r.flags & BULK_UNUSED == 0 && r.decoded_bytes != 0)
+        .count();
     let mut asset = TextureAsset {
         path: parsed.path,
         format: parsed.format,
         cache_name: parsed.cache_name,
         serialized_mip_count: parsed.serialized_mip_count,
-        mips: Vec::new(),
+        mips: Vec::with_capacity(resident_count),
     };
     let tfc = TfcStore::new(tfc_root);
     let mut total_decoded = 0usize;
@@ -827,7 +930,7 @@ fn read_mips(
         )?;
         let rgba = match parsed.format {
             PixelFormat::G8 => grayscale(&payload, record.width, record.height)?,
-            PixelFormat::A8R8G8B8 => argb(payload, record.width, record.height)?,
+            PixelFormat::A8R8G8B8 => argb(payload.into_owned(), record.width, record.height)?,
             PixelFormat::Dxt1 => dxt(&payload, record.width, record.height, false)?,
             PixelFormat::Dxt5 => dxt(&payload, record.width, record.height, true)?,
         };
@@ -863,6 +966,11 @@ fn read_mips_for_gpu(
     trailer: Option<usize>,
 ) -> Result<GpuTexture, AssetError> {
     let parsed = parse_texture_header(package, index, property_offset, typer, class, trailer)?;
+    let resident_count = parsed
+        .records
+        .iter()
+        .filter(|r| r.flags & BULK_UNUSED == 0 && r.decoded_bytes != 0)
+        .count();
     let compressed_format = match parsed.format {
         PixelFormat::Dxt1 => Some(CompressedFormat::Bc1),
         PixelFormat::Dxt5 => Some(CompressedFormat::Bc3),
@@ -871,7 +979,7 @@ fn read_mips_for_gpu(
     let tfc = TfcStore::new(tfc_root);
     let mut total_decoded = 0usize;
     if let Some(format) = compressed_format {
-        let mut mips = Vec::new();
+        let mut mips = Vec::with_capacity(resident_count);
         for record in &parsed.records {
             if record.flags & BULK_UNUSED != 0 || record.decoded_bytes == 0 {
                 continue;
@@ -899,7 +1007,7 @@ fn read_mips_for_gpu(
                 offset: record.offset,
                 width: record.width,
                 height: record.height,
-                data: payload,
+                data: payload.into_owned(),
             });
         }
         check(!mips.is_empty(), AssetError::NoResidentMip)?;
@@ -911,7 +1019,7 @@ fn read_mips_for_gpu(
             mips,
         }))
     } else {
-        let mut mips = Vec::new();
+        let mut mips = Vec::with_capacity(resident_count);
         for record in &parsed.records {
             if record.flags & BULK_UNUSED != 0 || record.decoded_bytes == 0 {
                 continue;
@@ -925,7 +1033,7 @@ fn read_mips_for_gpu(
             )?;
             let rgba = match parsed.format {
                 PixelFormat::G8 => grayscale(&payload, record.width, record.height)?,
-                PixelFormat::A8R8G8B8 => argb(payload, record.width, record.height)?,
+                PixelFormat::A8R8G8B8 => argb(payload.into_owned(), record.width, record.height)?,
                 PixelFormat::Dxt1 | PixelFormat::Dxt5 => unreachable!(),
             };
             check(
@@ -961,6 +1069,21 @@ pub fn write_texture_png(mip: &TextureMip, output: &Path) -> Result<(), AssetErr
     write_output(output, &bytes)
 }
 
+/// Borrows an FName from `names` with zero allocation when `number == 0`, matching `ow_package::tables::read_name`.
+fn read_name_cow<'a>(r: &mut Reader<'_>, names: &'a [String]) -> Result<Cow<'a, str>, ReadError> {
+    let count = i32::try_from(names.len()).map_err(|_| ReadError::InvalidName)?;
+    let (index, number) = r.name(count)?;
+    let base = usize::try_from(index)
+        .ok()
+        .and_then(|i| names.get(i))
+        .ok_or(ReadError::InvalidName)?;
+    if number == 0 {
+        Ok(Cow::Borrowed(base.as_str()))
+    } else {
+        Ok(Cow::Owned(format!("{base}_{}", number - 1)))
+    }
+}
+
 /// The `Format` (ByteProperty) and `TextureFileCacheName` (NameProperty) tags, read by the C++ importer's own
 /// second walk of the tag stream (C++ `textureProperties`): each tag is skipped by its size, with the struct or enum
 /// name and the bool byte read as the tag header holds them. A later tag of the same name replaces an earlier one.
@@ -977,29 +1100,29 @@ fn texture_properties(
     let mut format = String::new();
     let mut cache = String::new();
     loop {
-        let property = read_name(r, &package.names)?;
-        if property == "None" {
+        let property = read_name_cow(r, &package.names)?;
+        if property.as_ref() == "None" {
             break;
         }
-        let ty = read_name(r, &package.names)?;
+        let ty = read_name_cow(r, &package.names)?;
         let size = r.i32()?;
         check(size >= 0, AssetError::NegativePropertySize)?;
         r.i32()?;
-        if ty == "StructProperty" || ty == "ByteProperty" {
-            read_name(r, &package.names)?;
+        if ty.as_ref() == "StructProperty" || ty.as_ref() == "ByteProperty" {
+            read_name_cow(r, &package.names)?;
         }
-        if ty == "BoolProperty" {
+        if ty.as_ref() == "BoolProperty" {
             r.skip(1)?;
         }
         let size = size as usize;
         r.require(size)?;
         let end = r.pos() + size;
         r.set_limit(end);
-        if property == "Format" && ty == "ByteProperty" {
-            format = read_name(r, &package.names)?;
+        if property.as_ref() == "Format" && ty.as_ref() == "ByteProperty" {
+            format = read_name_cow(r, &package.names)?.into_owned();
         }
-        if property == "TextureFileCacheName" && ty == "NameProperty" {
-            cache = read_name(r, &package.names)?;
+        if property.as_ref() == "TextureFileCacheName" && ty.as_ref() == "NameProperty" {
+            cache = read_name_cow(r, &package.names)?.into_owned();
         }
         check(r.pos() <= end, AssetError::PropertyPastPayload)?;
         r.set_pos(end);
@@ -1020,6 +1143,28 @@ fn texture_dimensions(width: u32, height: u32) -> Result<(), AssetError> {
     )
 }
 
+/// Exact RGB565 5-bit channel expansion table: `((v * 255 + 15) / 31) as u8` (matches the C++ importer bit-for-bit).
+const EXPAND5: [u8; 32] = {
+    let mut table = [0u8; 32];
+    let mut i = 0u32;
+    while i < 32 {
+        table[i as usize] = ((i * 255 + 15) / 31) as u8;
+        i += 1;
+    }
+    table
+};
+
+/// Exact RGB565 6-bit channel expansion table: `((v * 255 + 31) / 63) as u8` (matches the C++ importer bit-for-bit).
+const EXPAND6: [u8; 64] = {
+    let mut table = [0u8; 64];
+    let mut i = 0u32;
+    while i < 64 {
+        table[i as usize] = ((i * 255 + 31) / 63) as u8;
+        i += 1;
+    }
+    table
+};
+
 /// PF_A8R8G8B8: little-endian words store B, G, R, A; the PNG wants R, G, B, A (C++ `argb`).
 pub fn argb(mut data: Vec<u8>, width: u32, height: u32) -> Result<Vec<u8>, AssetError> {
     texture_dimensions(width, height)?;
@@ -1027,8 +1172,9 @@ pub fn argb(mut data: Vec<u8>, width: u32, height: u32) -> Result<Vec<u8>, Asset
         data.len() == width as usize * height as usize * 4,
         AssetError::ArgbSize,
     )?;
-    for pixel in data.chunks_exact_mut(4) {
-        pixel.swap(0, 2);
+    let (pixels, _) = data.as_chunks_mut::<4>();
+    for px in pixels {
+        *px = [px[2], px[1], px[0], px[3]];
     }
     Ok(data)
 }
@@ -1040,11 +1186,302 @@ pub fn grayscale(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>, AssetE
         data.len() == width as usize * height as usize,
         AssetError::G8Size,
     )?;
-    let mut pixels = Vec::with_capacity(data.len() * 4);
-    for &value in data {
-        pixels.extend_from_slice(&[value, value, value, 255]);
+    let mut pixels = vec![0u8; data.len() * 4];
+    let (chunks, _) = pixels.as_chunks_mut::<4>();
+    for (&value, dst) in data.iter().zip(chunks) {
+        *dst = [value, value, value, 255];
     }
     Ok(pixels)
+}
+
+#[inline]
+fn dxt1_palette(color0: u16, color1: u16) -> [[u8; 4]; 4] {
+    let r0 = EXPAND5[usize::from(color0 >> 11)];
+    let g0 = EXPAND6[usize::from((color0 >> 5) & 63)];
+    let b0 = EXPAND5[usize::from(color0 & 31)];
+    let r1 = EXPAND5[usize::from(color1 >> 11)];
+    let g1 = EXPAND6[usize::from((color1 >> 5) & 63)];
+    let b1 = EXPAND5[usize::from(color1 & 31)];
+    if color0 > color1 {
+        let (r0w, g0w, b0w) = (u16::from(r0), u16::from(g0), u16::from(b0));
+        let (r1w, g1w, b1w) = (u16::from(r1), u16::from(g1), u16::from(b1));
+        [
+            [r0, g0, b0, 255],
+            [r1, g1, b1, 255],
+            [
+                ((2 * r0w + r1w) / 3) as u8,
+                ((2 * g0w + g1w) / 3) as u8,
+                ((2 * b0w + b1w) / 3) as u8,
+                255,
+            ],
+            [
+                ((r0w + 2 * r1w) / 3) as u8,
+                ((g0w + 2 * g1w) / 3) as u8,
+                ((b0w + 2 * b1w) / 3) as u8,
+                255,
+            ],
+        ]
+    } else {
+        [
+            [r0, g0, b0, 255],
+            [r1, g1, b1, 255],
+            [
+                ((u16::from(r0) + u16::from(r1)) >> 1) as u8,
+                ((u16::from(g0) + u16::from(g1)) >> 1) as u8,
+                ((u16::from(b0) + u16::from(b1)) >> 1) as u8,
+                255,
+            ],
+            [0, 0, 0, 0],
+        ]
+    }
+}
+
+#[inline]
+fn dxt5_rgb_palette(color0: u16, color1: u16) -> [[u8; 3]; 4] {
+    let r0 = EXPAND5[usize::from(color0 >> 11)];
+    let g0 = EXPAND6[usize::from((color0 >> 5) & 63)];
+    let b0 = EXPAND5[usize::from(color0 & 31)];
+    let r1 = EXPAND5[usize::from(color1 >> 11)];
+    let g1 = EXPAND6[usize::from((color1 >> 5) & 63)];
+    let b1 = EXPAND5[usize::from(color1 & 31)];
+    let (r0w, g0w, b0w) = (u16::from(r0), u16::from(g0), u16::from(b0));
+    let (r1w, g1w, b1w) = (u16::from(r1), u16::from(g1), u16::from(b1));
+    [
+        [r0, g0, b0],
+        [r1, g1, b1],
+        [
+            ((2 * r0w + r1w) / 3) as u8,
+            ((2 * g0w + g1w) / 3) as u8,
+            ((2 * b0w + b1w) / 3) as u8,
+        ],
+        [
+            ((r0w + 2 * r1w) / 3) as u8,
+            ((g0w + 2 * g1w) / 3) as u8,
+            ((b0w + 2 * b1w) / 3) as u8,
+        ],
+    ]
+}
+
+#[inline]
+fn dxt5_alpha_palette(a0: u8, a1: u8) -> [u8; 8] {
+    let (a0w, a1w) = (u16::from(a0), u16::from(a1));
+    if a0 > a1 {
+        [
+            a0,
+            a1,
+            ((6 * a0w + a1w) / 7) as u8,
+            ((5 * a0w + 2 * a1w) / 7) as u8,
+            ((4 * a0w + 3 * a1w) / 7) as u8,
+            ((3 * a0w + 4 * a1w) / 7) as u8,
+            ((2 * a0w + 5 * a1w) / 7) as u8,
+            ((a0w + 6 * a1w) / 7) as u8,
+        ]
+    } else {
+        [
+            a0,
+            a1,
+            ((4 * a0w + a1w) / 5) as u8,
+            ((3 * a0w + 2 * a1w) / 5) as u8,
+            ((2 * a0w + 3 * a1w) / 5) as u8,
+            ((a0w + 4 * a1w) / 5) as u8,
+            0,
+            255,
+        ]
+    }
+}
+
+#[inline]
+fn write_dxt1_row4(dst: &mut [u8; 16], palette: &[[u8; 4]; 4], row_bits: u8) {
+    let p0 = palette[usize::from(row_bits & 3)];
+    let p1 = palette[usize::from((row_bits >> 2) & 3)];
+    let p2 = palette[usize::from((row_bits >> 4) & 3)];
+    let p3 = palette[usize::from(row_bits >> 6)];
+    *dst = [
+        p0[0], p0[1], p0[2], p0[3],
+        p1[0], p1[1], p1[2], p1[3],
+        p2[0], p2[1], p2[2], p2[3],
+        p3[0], p3[1], p3[2], p3[3],
+    ];
+}
+
+#[inline]
+fn write_dxt5_row4(
+    dst: &mut [u8; 16],
+    rgb: &[[u8; 3]; 4],
+    alpha: &[u8; 8],
+    row_bits: u8,
+    row_alpha_bits: usize,
+) {
+    let c0 = rgb[usize::from(row_bits & 3)];
+    let c1 = rgb[usize::from((row_bits >> 2) & 3)];
+    let c2 = rgb[usize::from((row_bits >> 4) & 3)];
+    let c3 = rgb[usize::from(row_bits >> 6)];
+    let a0 = alpha[row_alpha_bits & 7];
+    let a1 = alpha[(row_alpha_bits >> 3) & 7];
+    let a2 = alpha[(row_alpha_bits >> 6) & 7];
+    let a3 = alpha[(row_alpha_bits >> 9) & 7];
+    *dst = [
+        c0[0], c0[1], c0[2], a0,
+        c1[0], c1[1], c1[2], a1,
+        c2[0], c2[1], c2[2], a2,
+        c3[0], c3[1], c3[2], a3,
+    ];
+}
+
+fn decode_dxt1(data: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let mut pixels = vec![0u8; w * h * 4];
+    let blocks_x = w.div_ceil(4);
+    let full_blocks_x = w / 4;
+    let row_bytes = w * 4;
+    let (blocks, _) = data.as_chunks::<8>();
+
+    for (by_idx, (strip, block_row)) in pixels
+        .chunks_mut(row_bytes * 4)
+        .zip(blocks.chunks_exact(blocks_x))
+        .enumerate()
+    {
+        let strip_rows = (h - by_idx * 4).min(4);
+        if strip_rows == 4 {
+            let (r0, rest) = strip.split_at_mut(row_bytes);
+            let (r1, rest) = rest.split_at_mut(row_bytes);
+            let (r2, r3) = rest.split_at_mut(row_bytes);
+            let (c0, rem0) = r0.as_chunks_mut::<16>();
+            let (c1, rem1) = r1.as_chunks_mut::<16>();
+            let (c2, rem2) = r2.as_chunks_mut::<16>();
+            let (c3, rem3) = r3.as_chunks_mut::<16>();
+            for (block, (((d0, d1), d2), d3)) in block_row[..full_blocks_x].iter().zip(
+                c0.iter_mut()
+                    .zip(c1.iter_mut())
+                    .zip(c2.iter_mut())
+                    .zip(c3.iter_mut()),
+            ) {
+                let color0 = u16::from_le_bytes([block[0], block[1]]);
+                let color1 = u16::from_le_bytes([block[2], block[3]]);
+                let palette = dxt1_palette(color0, color1);
+                write_dxt1_row4(d0, &palette, block[4]);
+                write_dxt1_row4(d1, &palette, block[5]);
+                write_dxt1_row4(d2, &palette, block[6]);
+                write_dxt1_row4(d3, &palette, block[7]);
+            }
+            if full_blocks_x < blocks_x {
+                let block = &block_row[full_blocks_x];
+                let color0 = u16::from_le_bytes([block[0], block[1]]);
+                let color1 = u16::from_le_bytes([block[2], block[3]]);
+                let palette = dxt1_palette(color0, color1);
+                for (ry, rem) in [rem0, rem1, rem2, rem3].into_iter().enumerate() {
+                    let row_bits = block[4 + ry];
+                    let (pxs, _) = rem.as_chunks_mut::<4>();
+                    for (rx, dst) in pxs.iter_mut().enumerate() {
+                        *dst = palette[usize::from((row_bits >> (rx * 2)) & 3)];
+                    }
+                }
+            }
+        } else {
+            for (bx_idx, block) in block_row.iter().enumerate() {
+                let color0 = u16::from_le_bytes([block[0], block[1]]);
+                let color1 = u16::from_le_bytes([block[2], block[3]]);
+                let palette = dxt1_palette(color0, color1);
+                let x_off = bx_idx * 16;
+                let rem_x = (w - bx_idx * 4).min(4);
+                for ry in 0..strip_rows {
+                    let row_bits = block[4 + ry];
+                    let start = ry * row_bytes + x_off;
+                    let (pxs, _) = strip[start..start + rem_x * 4].as_chunks_mut::<4>();
+                    for (rx, dst) in pxs.iter_mut().enumerate() {
+                        *dst = palette[usize::from((row_bits >> (rx * 2)) & 3)];
+                    }
+                }
+            }
+        }
+    }
+    pixels
+}
+
+fn decode_dxt5(data: &[u8], w: usize, h: usize) -> Vec<u8> {
+    let mut pixels = vec![0u8; w * h * 4];
+    let blocks_x = w.div_ceil(4);
+    let full_blocks_x = w / 4;
+    let row_bytes = w * 4;
+    let (blocks, _) = data.as_chunks::<16>();
+
+    for (by_idx, (strip, block_row)) in pixels
+        .chunks_mut(row_bytes * 4)
+        .zip(blocks.chunks_exact(blocks_x))
+        .enumerate()
+    {
+        let strip_rows = (h - by_idx * 4).min(4);
+        if strip_rows == 4 {
+            let (r0, rest) = strip.split_at_mut(row_bytes);
+            let (r1, rest) = rest.split_at_mut(row_bytes);
+            let (r2, r3) = rest.split_at_mut(row_bytes);
+            let (c0, rem0) = r0.as_chunks_mut::<16>();
+            let (c1, rem1) = r1.as_chunks_mut::<16>();
+            let (c2, rem2) = r2.as_chunks_mut::<16>();
+            let (c3, rem3) = r3.as_chunks_mut::<16>();
+            for (block, (((d0, d1), d2), d3)) in block_row[..full_blocks_x].iter().zip(
+                c0.iter_mut()
+                    .zip(c1.iter_mut())
+                    .zip(c2.iter_mut())
+                    .zip(c3.iter_mut()),
+            ) {
+                let alpha = dxt5_alpha_palette(block[0], block[1]);
+                let alpha_bits = u64::from_le_bytes([
+                    block[2], block[3], block[4], block[5], block[6], block[7], 0, 0,
+                ]);
+                let color0 = u16::from_le_bytes([block[8], block[9]]);
+                let color1 = u16::from_le_bytes([block[10], block[11]]);
+                let rgb = dxt5_rgb_palette(color0, color1);
+                write_dxt5_row4(d0, &rgb, &alpha, block[12], alpha_bits as usize);
+                write_dxt5_row4(d1, &rgb, &alpha, block[13], (alpha_bits >> 12) as usize);
+                write_dxt5_row4(d2, &rgb, &alpha, block[14], (alpha_bits >> 24) as usize);
+                write_dxt5_row4(d3, &rgb, &alpha, block[15], (alpha_bits >> 36) as usize);
+            }
+            if full_blocks_x < blocks_x {
+                let block = &block_row[full_blocks_x];
+                let alpha = dxt5_alpha_palette(block[0], block[1]);
+                let alpha_bits = u64::from_le_bytes([
+                    block[2], block[3], block[4], block[5], block[6], block[7], 0, 0,
+                ]);
+                let color0 = u16::from_le_bytes([block[8], block[9]]);
+                let color1 = u16::from_le_bytes([block[10], block[11]]);
+                let rgb = dxt5_rgb_palette(color0, color1);
+                for (ry, rem) in [rem0, rem1, rem2, rem3].into_iter().enumerate() {
+                    let row_bits = block[12 + ry];
+                    let row_alpha = (alpha_bits >> (ry * 12)) as usize;
+                    let (pxs, _) = rem.as_chunks_mut::<4>();
+                    for (rx, dst) in pxs.iter_mut().enumerate() {
+                        let c = rgb[usize::from((row_bits >> (rx * 2)) & 3)];
+                        let a = alpha[(row_alpha >> (rx * 3)) & 7];
+                        *dst = [c[0], c[1], c[2], a];
+                    }
+                }
+            }
+        } else {
+            for (bx_idx, block) in block_row.iter().enumerate() {
+                let alpha = dxt5_alpha_palette(block[0], block[1]);
+                let alpha_bits = u64::from_le_bytes([
+                    block[2], block[3], block[4], block[5], block[6], block[7], 0, 0,
+                ]);
+                let color0 = u16::from_le_bytes([block[8], block[9]]);
+                let color1 = u16::from_le_bytes([block[10], block[11]]);
+                let rgb = dxt5_rgb_palette(color0, color1);
+                let x_off = bx_idx * 16;
+                let rem_x = (w - bx_idx * 4).min(4);
+                for ry in 0..strip_rows {
+                    let row_bits = block[12 + ry];
+                    let row_alpha = (alpha_bits >> (ry * 12)) as usize;
+                    let start = ry * row_bytes + x_off;
+                    let (pxs, _) = strip[start..start + rem_x * 4].as_chunks_mut::<4>();
+                    for (rx, dst) in pxs.iter_mut().enumerate() {
+                        let c = rgb[usize::from((row_bits >> (rx * 2)) & 3)];
+                        let a = alpha[(row_alpha >> (rx * 3)) & 7];
+                        *dst = [c[0], c[1], c[2], a];
+                    }
+                }
+            }
+        }
+    }
+    pixels
 }
 
 /// PF_DXT1 and PF_DXT5 blocks to RGBA (C++ `dxt`): 4x4 blocks in rows, the partial blocks of an edge cut off. The
@@ -1057,68 +1494,11 @@ pub fn dxt(data: &[u8], width: u32, height: u32, dxt5: bool) -> Result<Vec<u8>, 
         AssetError::DxtSize,
     )?;
     let (w, h) = (width as usize, height as usize);
-    let mut pixels = vec![0u8; w * h * 4];
-    let mut r = Reader::new(data);
-    for by in (0..h).step_by(4) {
-        for bx in (0..w).step_by(4) {
-            let mut alpha = [0u32; 8];
-            let mut alpha_bits = 0u64;
-            if dxt5 {
-                alpha[0] = u32::from(take_byte(&mut r)?);
-                alpha[1] = u32::from(take_byte(&mut r)?);
-                for i in 0..6 {
-                    alpha_bits |= u64::from(take_byte(&mut r)?) << (8 * i);
-                }
-                if alpha[0] > alpha[1] {
-                    for i in 1..=6u32 {
-                        alpha[i as usize + 1] = ((7 - i) * alpha[0] + i * alpha[1]) / 7;
-                    }
-                } else {
-                    for i in 1..=4u32 {
-                        alpha[i as usize + 1] = ((5 - i) * alpha[0] + i * alpha[1]) / 5;
-                    }
-                    alpha[6] = 0;
-                    alpha[7] = 255;
-                }
-            }
-            let color0 = read_u16(&mut r)?;
-            let color1 = read_u16(&mut r)?;
-            let mut colors = [[0u32; 4]; 4];
-            for (i, color) in [color0, color1].into_iter().enumerate() {
-                let c = u32::from(color);
-                colors[i] = [
-                    ((c >> 11) * 255 + 15) / 31,
-                    (((c >> 5) & 63) * 255 + 31) / 63,
-                    ((c & 31) * 255 + 15) / 31,
-                    255,
-                ];
-            }
-            let (c0, c1) = (colors[0], colors[1]);
-            if color0 > color1 || dxt5 {
-                colors[2] = std::array::from_fn(|k| (2 * c0[k] + c1[k]) / 3);
-                colors[3] = std::array::from_fn(|k| (c0[k] + 2 * c1[k]) / 3);
-            } else {
-                colors[2] = std::array::from_fn(|k| (c0[k] + c1[k]) / 2);
-                colors[3] = [0; 4];
-            }
-            let bits = r.u32()?;
-            for i in 0..16usize {
-                let mut color = colors[((bits >> (i * 2)) & 3) as usize];
-                if dxt5 {
-                    color[3] = alpha[((alpha_bits >> (i * 3)) & 7) as usize];
-                }
-                let (x, y) = (bx + i % 4, by + i / 4);
-                if x < w && y < h {
-                    let at = (y * w + x) * 4;
-                    for k in 0..4 {
-                        // Every palette entry is 0..=255 by construction.
-                        pixels[at + k] = color[k] as u8;
-                    }
-                }
-            }
-        }
+    if dxt5 {
+        Ok(decode_dxt5(data, w, h))
+    } else {
+        Ok(decode_dxt1(data, w, h))
     }
-    Ok(pixels)
 }
 
 /// Returns whether any visible pixel `(x < width && y < height)` in a raw BC1 (`PF_DXT1`) mip decodes to an alpha
@@ -1131,13 +1511,26 @@ pub fn bc1_has_alpha_below_255(
     let expected = CompressedFormat::Bc1.expected_bytes(width, height)?;
     check(data.len() == expected, AssetError::DxtSize)?;
     let (w, h) = (width as usize, height as usize);
-    let mut blocks = data.chunks_exact(8);
-    for by in (0..h).step_by(4) {
+    let (blocks, _) = data.as_chunks::<8>();
+    if w % 4 == 0 && h % 4 == 0 {
+        for block in blocks {
+            let color0 = u16::from_le_bytes([block[0], block[1]]);
+            let color1 = u16::from_le_bytes([block[2], block[3]]);
+            if color0 > color1 {
+                continue;
+            }
+            let bits = u32::from_le_bytes([block[4], block[5], block[6], block[7]]);
+            if ((bits & (bits >> 1)) & 0x5555_5555) != 0 {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+    let blocks_x = w.div_ceil(4);
+    for (by_idx, block_row) in blocks.chunks_exact(blocks_x).enumerate() {
+        let by = by_idx * 4;
         let full_y = by + 4 <= h;
-        for bx in (0..w).step_by(4) {
-            let Some(block) = blocks.next() else {
-                return Err(AssetError::DxtSize);
-            };
+        for (bx_idx, block) in block_row.iter().enumerate() {
             let color0 = u16::from_le_bytes([block[0], block[1]]);
             let color1 = u16::from_le_bytes([block[2], block[3]]);
             // When color0 > color1, all four BC1 palette entries have alpha 255.
@@ -1145,16 +1538,19 @@ pub fn bc1_has_alpha_below_255(
                 continue;
             }
             let bits = u32::from_le_bytes([block[4], block[5], block[6], block[7]]);
+            let bx = bx_idx * 4;
             if full_y && bx + 4 <= w {
                 // Any 2-bit index equal to 0b11 maps to transparent black (alpha = 0).
                 if ((bits & (bits >> 1)) & 0x5555_5555) != 0 {
                     return Ok(true);
                 }
             } else {
-                for i in 0..16usize {
-                    if ((bits >> (i * 2)) & 3) == 3 {
-                        let (x, y) = (bx + i % 4, by + i / 4);
-                        if x < w && y < h {
+                let rem_y = (h - by).min(4);
+                let rem_x = (w - bx).min(4);
+                for ry in 0..rem_y {
+                    let row_bits = block[4 + ry];
+                    for rx in 0..rem_x {
+                        if ((row_bits >> (rx * 2)) & 3) == 3 {
                             return Ok(true);
                         }
                     }
@@ -1163,6 +1559,32 @@ pub fn bc1_has_alpha_below_255(
         }
     }
     Ok(false)
+}
+
+#[inline]
+fn bc3_full_block_has_alpha_below_255(block: &[u8; 16]) -> bool {
+    let a0 = block[0];
+    let a1 = block[1];
+    let alpha_bits = u64::from_le_bytes([
+        block[2], block[3], block[4], block[5], block[6], block[7], 0, 0,
+    ]);
+    if a0 > a1 {
+        // All interpolated alphas (indices 1..=7) are strictly < a0 <= 255; only index 0 can be 255.
+        a0 < 255 || alpha_bits != 0
+    } else if a0 == 255 && a1 == 255 && alpha_bits == 0 {
+        false
+    } else if a0 < 255 && a1 < 255 {
+        // Only index 7 (0b111) decodes to 255; all 16 pixels must be index 7.
+        alpha_bits != 0x0000_FFFF_FFFF_FFFF
+    } else {
+        let alpha = dxt5_alpha_palette(a0, a1);
+        for i in 0..16usize {
+            if alpha[((alpha_bits >> (i * 3)) & 7) as usize] < 255 {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 /// Returns whether any visible pixel `(x < width && y < height)` in a raw BC3 (`PF_DXT5`) mip decodes to an alpha
@@ -1175,35 +1597,43 @@ pub fn bc3_has_alpha_below_255(
     let expected = CompressedFormat::Bc3.expected_bytes(width, height)?;
     check(data.len() == expected, AssetError::DxtSize)?;
     let (w, h) = (width as usize, height as usize);
-    let mut blocks = data.chunks_exact(16);
-    for by in (0..h).step_by(4) {
-        let full_y = by + 4 <= h;
-        for bx in (0..w).step_by(4) {
-            let Some(block) = blocks.next() else {
-                return Err(AssetError::DxtSize);
-            };
-            let a0 = u32::from(block[0]);
-            let a1 = u32::from(block[1]);
-            let mut alpha_bits = 0u64;
-            for (i, &byte) in block[2..8].iter().enumerate() {
-                alpha_bits |= u64::from(byte) << (8 * i);
+    let (blocks, _) = data.as_chunks::<16>();
+    if w % 4 == 0 && h % 4 == 0 {
+        for block in blocks {
+            if bc3_full_block_has_alpha_below_255(block) {
+                return Ok(true);
             }
+        }
+        return Ok(false);
+    }
+    let blocks_x = w.div_ceil(4);
+    for (by_idx, block_row) in blocks.chunks_exact(blocks_x).enumerate() {
+        let by = by_idx * 4;
+        let full_y = by + 4 <= h;
+        for (bx_idx, block) in block_row.iter().enumerate() {
+            let bx = bx_idx * 4;
+            if full_y && bx + 4 <= w {
+                if bc3_full_block_has_alpha_below_255(block) {
+                    return Ok(true);
+                }
+                continue;
+            }
+            let a0 = block[0];
+            let a1 = block[1];
+            let alpha_bits = u64::from_le_bytes([
+                block[2], block[3], block[4], block[5], block[6], block[7], 0, 0,
+            ]);
+            let rem_y = (h - by).min(4);
+            let rem_x = (w - bx).min(4);
             if a0 > a1 {
-                // All interpolated alphas (indices 1..=7) are strictly < a0 <= 255; only index 0 can be 255.
                 if a0 < 255 {
                     return Ok(true);
                 }
-                if full_y && bx + 4 <= w {
-                    if alpha_bits != 0 {
-                        return Ok(true);
-                    }
-                } else {
-                    for i in 0..16usize {
-                        if ((alpha_bits >> (i * 3)) & 7) != 0 {
-                            let (x, y) = (bx + i % 4, by + i / 4);
-                            if x < w && y < h {
-                                return Ok(true);
-                            }
+                for ry in 0..rem_y {
+                    let row_alpha = (alpha_bits >> (ry * 12)) as usize;
+                    for rx in 0..rem_x {
+                        if ((row_alpha >> (rx * 3)) & 7) != 0 {
+                            return Ok(true);
                         }
                     }
                 }
@@ -1211,22 +1641,11 @@ pub fn bc3_has_alpha_below_255(
                 if a0 == 255 && a1 == 255 && alpha_bits == 0 {
                     continue;
                 }
-                let mut alpha = [0u32; 8];
-                alpha[0] = a0;
-                alpha[1] = a1;
-                for i in 1..=4u32 {
-                    alpha[i as usize + 1] = ((5 - i) * a0 + i * a1) / 5;
-                }
-                alpha[6] = 0;
-                alpha[7] = 255;
-                let full = full_y && bx + 4 <= w;
-                for i in 0..16usize {
-                    if alpha[((alpha_bits >> (i * 3)) & 7) as usize] < 255 {
-                        if full {
-                            return Ok(true);
-                        }
-                        let (x, y) = (bx + i % 4, by + i / 4);
-                        if x < w && y < h {
+                let alpha = dxt5_alpha_palette(a0, a1);
+                for ry in 0..rem_y {
+                    let row_alpha = (alpha_bits >> (ry * 12)) as usize;
+                    for rx in 0..rem_x {
+                        if alpha[(row_alpha >> (rx * 3)) & 7] < 255 {
                             return Ok(true);
                         }
                     }
@@ -1642,5 +2061,285 @@ mod tests {
             );
         }
         assert_eq!(bc3_has_alpha_below_255(&[0u8; 15], 4, 4), Err(AssetError::DxtSize));
+    }
+
+    /// Reference port of the original scalar C++ `dxt` algorithm for bit-exact differential verification.
+    fn reference_dxt(data: &[u8], width: u32, height: u32, dxt5: bool) -> Vec<u8> {
+        let (w, h) = (width as usize, height as usize);
+        let mut pixels = vec![0u8; w * h * 4];
+        let mut at_in = 0usize;
+        let mut take_u8 = |buf: &[u8]| -> u8 {
+            let v = buf[at_in];
+            at_in += 1;
+            v
+        };
+        for by in (0..h).step_by(4) {
+            for bx in (0..w).step_by(4) {
+                let mut alpha = [0u32; 8];
+                let mut alpha_bits = 0u64;
+                if dxt5 {
+                    alpha[0] = u32::from(take_u8(data));
+                    alpha[1] = u32::from(take_u8(data));
+                    for i in 0..6 {
+                        alpha_bits |= u64::from(take_u8(data)) << (8 * i);
+                    }
+                    if alpha[0] > alpha[1] {
+                        for i in 1..=6u32 {
+                            alpha[i as usize + 1] = ((7 - i) * alpha[0] + i * alpha[1]) / 7;
+                        }
+                    } else {
+                        for i in 1..=4u32 {
+                            alpha[i as usize + 1] = ((5 - i) * alpha[0] + i * alpha[1]) / 5;
+                        }
+                        alpha[6] = 0;
+                        alpha[7] = 255;
+                    }
+                }
+                let c0_lo = take_u8(data);
+                let c0_hi = take_u8(data);
+                let c1_lo = take_u8(data);
+                let c1_hi = take_u8(data);
+                let color0 = u16::from_le_bytes([c0_lo, c0_hi]);
+                let color1 = u16::from_le_bytes([c1_lo, c1_hi]);
+                let mut colors = [[0u32; 4]; 4];
+                for (i, color) in [color0, color1].into_iter().enumerate() {
+                    let c = u32::from(color);
+                    colors[i] = [
+                        ((c >> 11) * 255 + 15) / 31,
+                        (((c >> 5) & 63) * 255 + 31) / 63,
+                        ((c & 31) * 255 + 15) / 31,
+                        255,
+                    ];
+                }
+                let (c0, c1) = (colors[0], colors[1]);
+                if color0 > color1 || dxt5 {
+                    colors[2] = std::array::from_fn(|k| (2 * c0[k] + c1[k]) / 3);
+                    colors[3] = std::array::from_fn(|k| (c0[k] + 2 * c1[k]) / 3);
+                } else {
+                    colors[2] = std::array::from_fn(|k| (c0[k] + c1[k]) / 2);
+                    colors[3] = [0; 4];
+                }
+                let b0 = take_u8(data);
+                let b1 = take_u8(data);
+                let b2 = take_u8(data);
+                let b3 = take_u8(data);
+                let bits = u32::from_le_bytes([b0, b1, b2, b3]);
+                for i in 0..16usize {
+                    let mut color = colors[((bits >> (i * 2)) & 3) as usize];
+                    if dxt5 {
+                        color[3] = alpha[((alpha_bits >> (i * 3)) & 7) as usize];
+                    }
+                    let (x, y) = (bx + i % 4, by + i / 4);
+                    if x < w && y < h {
+                        let at = (y * w + x) * 4;
+                        for k in 0..4 {
+                            pixels[at + k] = color[k] as u8;
+                        }
+                    }
+                }
+            }
+        }
+        pixels
+    }
+
+    #[test]
+    fn dxt1_and_dxt5_fast_decoder_matches_reference_bit_for_bit() {
+        // Verify RGB565 LUTs exhaustively.
+        for v in 0..32u32 {
+            assert_eq!(EXPAND5[v as usize], ((v * 255 + 15) / 31) as u8);
+        }
+        for v in 0..64u32 {
+            assert_eq!(EXPAND6[v as usize], ((v * 255 + 31) / 63) as u8);
+        }
+
+        let dims: &[(u32, u32)] = &[
+            (1, 1),
+            (1, 4),
+            (4, 1),
+            (2, 3),
+            (3, 2),
+            (4, 4),
+            (5, 5),
+            (6, 7),
+            (7, 6),
+            (8, 8),
+            (9, 13),
+            (16, 12),
+            (20, 17),
+        ];
+
+        // Deterministic PRNG (xorshift64) for synthetic block generation covering all color/alpha regimes.
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next_u8 = || -> u8 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed & 0xff) as u8
+        };
+
+        for &(w, h) in dims {
+            let blocks = w.div_ceil(4) as usize * h.div_ceil(4) as usize;
+
+            // BC1 / DXT1: include color0 > color1, color0 == color1, and color0 < color1 blocks.
+            let mut dxt1_data = Vec::with_capacity(blocks * 8);
+            for b in 0..blocks {
+                let mut blk = [0u8; 8];
+                for byte in &mut blk {
+                    *byte = next_u8();
+                }
+                if b % 5 == 0 {
+                    // Force color0 == color1.
+                    blk[2] = blk[0];
+                    blk[3] = blk[1];
+                }
+                dxt1_data.extend_from_slice(&blk);
+            }
+            let got1 = dxt(&dxt1_data, w, h, false).unwrap();
+            let want1 = reference_dxt(&dxt1_data, w, h, false);
+            assert_eq!(got1, want1, "DXT1 mismatch at {w}x{h}");
+            let expected_alpha1 = want1.chunks_exact(4).any(|p| p[3] < 255);
+            assert_eq!(
+                bc1_has_alpha_below_255(&dxt1_data, w, h),
+                Ok(expected_alpha1),
+                "BC1 alpha probe mismatch at {w}x{h}"
+            );
+
+            // BC3 / DXT5: include a0 > a1, a0 == a1, a0 < a1, and boundary alpha pairs (0, 255).
+            let mut dxt5_data = Vec::with_capacity(blocks * 16);
+            for b in 0..blocks {
+                let mut blk = [0u8; 16];
+                for byte in &mut blk {
+                    *byte = next_u8();
+                }
+                match b % 6 {
+                    0 => {
+                        blk[0] = 255;
+                        blk[1] = 255;
+                    }
+                    1 => {
+                        blk[0] = 0;
+                        blk[1] = 255;
+                    }
+                    2 => {
+                        blk[0] = 128;
+                        blk[1] = 128;
+                    }
+                    3 => {
+                        blk[0] = 255;
+                        blk[1] = 200;
+                        blk[2..8].fill(0);
+                    }
+                    4 => {
+                        blk[0] = 50;
+                        blk[1] = 100;
+                        blk[2..8].fill(0xff);
+                    }
+                    _ => {}
+                }
+                dxt5_data.extend_from_slice(&blk);
+            }
+            let got5 = dxt(&dxt5_data, w, h, true).unwrap();
+            let want5 = reference_dxt(&dxt5_data, w, h, true);
+            assert_eq!(got5, want5, "DXT5 mismatch at {w}x{h}");
+            let expected_alpha5 = want5.chunks_exact(4).any(|p| p[3] < 255);
+            assert_eq!(
+                bc3_has_alpha_below_255(&dxt5_data, w, h),
+                Ok(expected_alpha5),
+                "BC3 alpha probe mismatch at {w}x{h}"
+            );
+        }
+    }
+
+    #[test]
+    fn g8_and_argb_decoders_are_bit_exact_across_sizes() {
+        for &(w, h) in &[(1u32, 1u32), (3, 5), (17, 19), (64, 32)] {
+            let n = (w * h) as usize;
+            let g8_in: Vec<u8> = (0..n).map(|i| ((i * 29 + 7) & 0xff) as u8).collect();
+            let g8_got = grayscale(&g8_in, w, h).unwrap();
+            let mut g8_want = Vec::with_capacity(n * 4);
+            for &v in &g8_in {
+                g8_want.extend_from_slice(&[v, v, v, 255]);
+            }
+            assert_eq!(g8_got, g8_want, "G8 mismatch at {w}x{h}");
+
+            let argb_in: Vec<u8> = (0..n * 4).map(|i| ((i * 13 + 3) & 0xff) as u8).collect();
+            let argb_got = argb(argb_in.clone(), w, h).unwrap();
+            let mut argb_want = argb_in;
+            for px in argb_want.chunks_exact_mut(4) {
+                px.swap(0, 2);
+            }
+            assert_eq!(argb_got, argb_want, "ARGB mismatch at {w}x{h}");
+        }
+    }
+
+    #[test]
+    fn decode_textures_parallel_matches_serial_order_and_errors() {
+        let dir = std::env::temp_dir().join(format!(
+            "ow-assets-tex-parallel-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let red_bc1: [u8; 8] = [0x00, 0xf8, 0, 0, 0, 0, 0, 0];
+        let green_bc1: [u8; 8] = [0xe0, 0x07, 0, 0, 0, 0, 0, 0];
+        let mut bc3_block = [200u8, 40, 0b010_001_00, 0x11, 0x22, 0x33, 0x44, 0x55, 0, 0, 0, 0, 0, 0, 0, 0];
+        bc3_block[8..16].copy_from_slice(&red_bc1);
+
+        // Write a synthetic TFC file holding one streamed BC1 mip (32 bytes = 8x8) and one BC3 mip (64 bytes = 8x8).
+        let streamed_bc1 = green_bc1.repeat(4);
+        let streamed_bc3 = bc3_block.repeat(4);
+        let mut tfc_bytes = Vec::new();
+        tfc_bytes.extend_from_slice(&streamed_bc1);
+        tfc_bytes.extend_from_slice(&streamed_bc3);
+        std::fs::write(dir.join("TestCache.tfc"), &tfc_bytes).unwrap();
+
+        let pkg_inline_bc1 = texture_package("Texture2D", "PF_DXT1", &[(&red_bc1.repeat(4), 0, 8, 8)]);
+        let pkg_inline_bc3 = texture_package("Texture2D", "PF_DXT5", &[(&bc3_block.repeat(4), 0, 8, 8)]);
+        let pkg_g8 = texture_package("Texture2D", "PF_G8", &[(&[1, 2, 3, 4, 5, 6], 0, 3, 2)]);
+        let pkg_argb = texture_package(
+            "Texture2D",
+            "PF_A8R8G8B8",
+            &[(&[10, 20, 30, 255, 40, 50, 60, 128], 0, 2, 1)],
+        );
+        let pkg_streamed_bc1 =
+            texture_package("Texture2D", "PF_DXT1", &[(&streamed_bc1, BULK_STREAMED, 8, 8)]);
+        let pkg_bad_class = texture_package("StaticMesh", "PF_G8", &[(&[0, 1, 2, 3], 0, 2, 2)]);
+        let pkg_bad_size = texture_package("Texture2D", "PF_DXT1", &[(&red_bc1[..7], 0, 4, 4)]);
+
+        let packages = [
+            pkg_inline_bc1,
+            pkg_inline_bc3,
+            pkg_g8,
+            pkg_argb,
+            pkg_streamed_bc1,
+            pkg_bad_class,
+            pkg_bad_size,
+        ];
+        let jobs: Vec<(&Package, i32)> = packages.iter().map(|p| (p, 1)).collect();
+        let typer = SchemaTyper::new_empty();
+
+        let serial_rgba: Vec<_> = jobs
+            .iter()
+            .map(|&(p, exp)| read_texture(p, exp, 4, &typer, &dir))
+            .collect();
+        let parallel_rgba = decode_textures_parallel(&jobs, 4, &typer, &dir);
+        assert_eq!(parallel_rgba, serial_rgba);
+
+        let serial_gpu: Vec<_> = jobs
+            .iter()
+            .map(|&(p, exp)| read_texture_for_gpu(p, exp, 4, &typer, &dir))
+            .collect();
+        let parallel_gpu = decode_textures_for_gpu_parallel(&jobs, 4, &typer, &dir);
+        assert_eq!(parallel_gpu, serial_gpu);
+
+        // Edge cases: empty and single-item batches.
+        assert!(decode_textures_parallel(&[], 4, &typer, &dir).is_empty());
+        assert_eq!(
+            decode_textures_parallel(&jobs[..1], 4, &typer, &dir),
+            serial_rgba[..1].to_vec()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
