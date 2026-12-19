@@ -1058,3 +1058,316 @@ fn lod0_to_skeletal_mesh_decodes_uv1_when_two_uv_sets_present_and_preserves_thro
         assert_eq!(v.uv1, v.uv);
     }
 }
+
+#[test]
+fn lut_and_fast_half_decode_match_reference_formulas_bit_for_bit() {
+    for b in 0u8..=255 {
+        let expected_unpack = f32::from(b) / 127.5 - 1.0;
+        assert_eq!(
+            unpack(b).to_bits(),
+            expected_unpack.to_bits(),
+            "UNPACK_U8_LUT mismatch at byte {b}"
+        );
+        let expected_weight = (f64::from(b) * (1.0f64 / 255.0f64)) as f32;
+        assert_eq!(
+            WEIGHT_255_LUT[usize::from(b)].to_bits(),
+            expected_weight.to_bits(),
+            "WEIGHT_255_LUT mismatch at weight {b}"
+        );
+    }
+
+    // Exhaustively check all 65,536 IEEE-754 binary16 bit patterns against the reference formula.
+    for bits in 0u16..=u16::MAX {
+        let exponent = i32::from((bits >> 10) & 31);
+        if exponent == 31 {
+            assert_eq!(
+                decode_half(bits),
+                Err(AssetError::NonFiniteHalf),
+                "Inf/NaN half {bits:#06x} must be refused"
+            );
+            assert!(!finite_half(bits));
+        } else {
+            assert!(finite_half(bits));
+            let mantissa = f32::from(bits & 1023);
+            let sign = if bits & 0x8000 != 0 { -1.0f32 } else { 1.0 };
+            let magnitude = if exponent != 0 {
+                (1024.0 + mantissa) * power_of_two(exponent - 25)
+            } else {
+                mantissa * power_of_two(-24)
+            };
+            let reference = sign * magnitude;
+            let got = decode_half(bits).expect("finite half must decode");
+            assert_eq!(
+                got.to_bits(),
+                reference.to_bits(),
+                "half-float bit mismatch at {bits:#06x}: got {got:?}, ref {reference:?}"
+            );
+            assert_eq!(decode_half_finite(bits).to_bits(), reference.to_bits());
+        }
+    }
+}
+
+fn assert_native_meshes_bit_identical(a: &NativeSkeletalMesh, b: &NativeSkeletalMesh) {
+    assert_eq!(a.material_paths, b.material_paths);
+    assert_eq!(a.sockets, b.sockets);
+    assert_eq!(a.bounds_origin.map(f32::to_bits), b.bounds_origin.map(f32::to_bits));
+    assert_eq!(a.bounds_extent.map(f32::to_bits), b.bounds_extent.map(f32::to_bits));
+    assert_eq!(a.mesh.indices, b.mesh.indices);
+    assert_eq!(a.mesh.sections, b.mesh.sections);
+    assert_eq!(a.mesh.materials, b.mesh.materials);
+    assert_eq!(a.mesh.bones.len(), b.mesh.bones.len());
+    for (ba, bb) in a.mesh.bones.iter().zip(&b.mesh.bones) {
+        assert_eq!(ba.name, bb.name);
+        assert_eq!(ba.parent, bb.parent);
+        assert_eq!(ba.bind.rotation.map(f32::to_bits), bb.bind.rotation.map(f32::to_bits));
+        assert_eq!(
+            ba.bind.translation.map(f32::to_bits),
+            bb.bind.translation.map(f32::to_bits)
+        );
+    }
+    assert_eq!(a.mesh.vertices.len(), b.mesh.vertices.len());
+    for (va, vb) in a.mesh.vertices.iter().zip(&b.mesh.vertices) {
+        assert_eq!(va.point, vb.point);
+        assert_eq!(va.position.map(f32::to_bits), vb.position.map(f32::to_bits));
+        assert_eq!(va.uv.map(f32::to_bits), vb.uv.map(f32::to_bits));
+        assert_eq!(va.uv1.map(f32::to_bits), vb.uv1.map(f32::to_bits));
+        assert_eq!(va.influences.len(), vb.influences.len());
+        for (ia, ib) in va.influences.iter().zip(&vb.influences) {
+            assert_eq!(ia.bone, ib.bone);
+            assert_eq!(ia.weight.to_bits(), ib.weight.to_bits());
+        }
+    }
+    assert_eq!(a.normals.len(), b.normals.len());
+    for (na, nb) in a.normals.iter().zip(&b.normals) {
+        assert_eq!(na.map(f32::to_bits), nb.map(f32::to_bits));
+    }
+}
+
+#[test]
+fn lod0_owned_and_borrowed_conversion_match_bit_for_bit_and_enforce_bounds() {
+    for zero_normals in [false, true] {
+        let (pkg, mesh_ref) = rich_lod0_package(zero_normals);
+        let owned = lod0_to_skeletal_mesh(&pkg, mesh_ref).expect("owned lod0 decode");
+        let decoded = read_lod0(&pkg, mesh_ref, SKELETAL_MESH_PROPERTY_OFFSET, &props::NoArrayTypes)
+            .expect("read_lod0");
+        let borrowed = to_skeletal_mesh(&pkg, &decoded).expect("borrowed to_skeletal_mesh");
+        assert_native_meshes_bit_identical(&owned, &borrowed);
+    }
+
+    // Weight merging on stack + non-255 fallback + strict error checks on synthetic DecodedLod0.
+    let (pkg, mesh_ref) = rich_lod0_package(false);
+    let base = read_lod0(&pkg, mesh_ref, SKELETAL_MESH_PROPERTY_OFFSET, &props::NoArrayTypes)
+        .expect("read_lod0");
+
+    // 1. Duplicate local bone indices merge their weights cleanly, and unreferenced bad bone_map
+    // entries do not spuriously reject vertices that do not weight them.
+    let mut merged = base.clone();
+    merged.chunks[0].bone_map.push(999);
+    merged.vertices[0].bone_indices = [0, 1, 0, 2];
+    merged.vertices[0].bone_weights = [100, 100, 55, 0];
+    let merged_mesh = to_skeletal_mesh(&pkg, &merged).expect("duplicate bone weights merge");
+    let infs = &merged_mesh.mesh.vertices[0].influences;
+    assert_eq!(infs.len(), 2);
+    assert_eq!(infs[0].bone, 2); // chunk 0 bone_map[0] -> skel 2
+    assert!((infs[0].weight - (155.0 / 255.0)).abs() < 1e-6);
+    assert_eq!(infs[1].bone, 0); // chunk 0 bone_map[1] -> skel 0
+    assert!((infs[1].weight - (100.0 / 255.0)).abs() < 1e-6);
+
+    // 2. Weighting the out-of-range chunk bone_map slot (999) is strictly refused.
+    let mut bad_skel_bone = merged.clone();
+    bad_skel_bone.vertices[0].bone_weights = [100, 100, 54, 1];
+    assert_eq!(
+        to_skeletal_mesh(&pkg, &bad_skel_bone),
+        Err(LodCountError::LodModel {
+            lod: 0,
+            field: "chunk bone map entry",
+            found: 999,
+        })
+    );
+
+    // 3. Non-255 positive total falls back to exact dynamic normalization.
+    let mut custom_sum = base.clone();
+    custom_sum.vertices[0].bone_indices = [0, 1, 0, 0];
+    custom_sum.vertices[0].bone_weights = [50, 50, 0, 0];
+    let custom_mesh = to_skeletal_mesh(&pkg, &custom_sum).expect("non-255 positive weights");
+    assert!((custom_mesh.mesh.vertices[0].influences[0].weight - 0.5).abs() < 1e-6);
+    assert!((custom_mesh.mesh.vertices[0].influences[1].weight - 0.5).abs() < 1e-6);
+
+    // 4. Zero weight sum, out-of-range local bone index, non-finite position/UV, and bad index bounds fail.
+    let mut zero_w = base.clone();
+    zero_w.vertices[0].bone_weights = [0, 0, 0, 0];
+    assert_eq!(
+        to_skeletal_mesh(&pkg, &zero_w),
+        Err(LodCountError::LodModel { lod: 0, field: "vertex weight total", found: 0 })
+    );
+
+    let mut oob_local = base.clone();
+    oob_local.vertices[0].bone_indices = [9, 0, 0, 0];
+    oob_local.vertices[0].bone_weights = [255, 0, 0, 0];
+    assert_eq!(
+        to_skeletal_mesh(&pkg, &oob_local),
+        Err(LodCountError::LodModel { lod: 0, field: "vertex bone index", found: 9 })
+    );
+
+    let mut bad_uv = base.clone();
+    bad_uv.vertices[0].uv1 = [f32::NAN, 0.0];
+    assert_eq!(
+        to_skeletal_mesh(&pkg, &bad_uv),
+        Err(LodCountError::LodModel { lod: 0, field: "vertex UV", found: 1 })
+    );
+
+    let mut bad_idx = base.clone();
+    bad_idx.indices[5] = 42;
+    assert_eq!(
+        to_skeletal_mesh(&pkg, &bad_idx),
+        Err(LodCountError::LodModel { lod: 0, field: "index", found: 42 })
+    );
+}
+
+#[test]
+fn lod_reader_enforces_32bit_indices_and_uncovered_index_bounds_for_all_lods() {
+    let build_u32_lod_pkg = |lod0_tail_idx: u32, lod1_tail_idx: u32| -> Package {
+        let mut b = PackageBuilder::new_empty();
+        b.names(["None"]);
+        let cls = b.add_import("Core", "Class", 0, "SkeletalMesh");
+        let mat = b.add_import("Core", "Class", 0, "ToyMaterial");
+
+        let mut payload = words(&[0]);
+        let none = b.none();
+        payload.extend(b.array_tag("LODInfo", 2, &none.repeat(2)));
+        payload.extend(b.bool_tag("bHasVertexColors", true));
+        payload.extend(b.none());
+
+        for f in [0.0f32, 0.0, 0.0, 20.0, 20.0, 20.0, 40.0] {
+            payload.extend(f.to_le_bytes());
+        }
+        payload.extend(words(&[1]));
+        payload.extend(mat.to_le_bytes());
+        payload.extend(vec![0u8; 24]);
+
+        payload.extend(words(&[1]));
+        let root_name = b.name("ToyRoot");
+        payload.extend(root_name.to_le_bytes());
+        payload.extend(0i32.to_le_bytes());
+        payload.extend(words(&[0]));
+        for f in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0] {
+            payload.extend(f.to_le_bytes());
+        }
+        payload.extend(0i32.to_le_bytes());
+        payload.extend(0i32.to_le_bytes());
+        payload.extend(words(&[u32::MAX]));
+        payload.extend(1i32.to_le_bytes()); // depth
+        payload.extend(2i32.to_le_bytes()); // 2 LODs
+
+        let base = {
+            let mut probe = b.clone();
+            probe.add_export(cls, "ToyU32Mesh", payload.clone());
+            let pkg = Package::from_decoded(Default::default(), "u32_probe".into(), probe.build()).unwrap();
+            pkg.object(1).unwrap().offset as usize
+        };
+
+        for tail_idx in [lod0_tail_idx, lod1_tail_idx] {
+            let at = base + payload.len();
+            // Two overlapping sections (both cover indices 0..3; total tris = 2 -> 6 indices),
+            // leaving indices 3..6 uncovered by section spans so the whole-buffer sweep MUST catch `tail_idx`.
+            let mut lod = words(&[2]);
+            for _ in 0..2 {
+                lod.extend(0u16.to_le_bytes()); // material 0
+                lod.extend(0u16.to_le_bytes()); // chunk 0
+                lod.extend(words(&[0, 1]));     // first=0, tris=1 (overlapping!)
+                lod.push(0);
+            }
+            // 32-bit index buffer: width=4, stride=4, count=6.
+            lod.extend(words(&[1]));
+            lod.push(4);
+            lod.extend(words(&[4, 6]));
+            for idx in [0u32, 1, 2, 0, 1, tail_idx] {
+                lod.extend(idx.to_le_bytes());
+            }
+            // Active bones, 1 chunk of 3 vertices.
+            lod.extend(words(&[1]));
+            lod.extend(0u16.to_le_bytes());
+            lod.extend(words(&[1, 0, 0, 0, 1]));
+            lod.extend(0u16.to_le_bytes());
+            lod.extend(words(&[3, 0, 1]));
+            lod.extend(words(&[0, 3, 1]));
+            lod.push(0);
+            // Empty bulk block pointing to its own position.
+            lod.extend(words(&[0, 0, 0]));
+            let here = (at + lod.len() + 4) as u32;
+            lod.extend(words(&[here]));
+            // Vertex buffer: 3 UV sets (sets 0 & 1 checked, set 2 unchecked), stride = 28 + 12 = 40.
+            lod.extend(words(&[3, 3, 0, 1]));
+            for f in [1.0f32, 1.0, 1.0, 0.0, 0.0, 0.0] {
+                lod.extend(f.to_le_bytes());
+            }
+            lod.extend(words(&[40, 3]));
+            let packed = [255u8, 128, 128, 128, 128, 128, 255, 255];
+            for pos in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+                lod.extend(packed);
+                lod.extend([0u8, 0, 0, 0]);
+                lod.extend([255u8, 0, 0, 0]);
+                for c in pos {
+                    lod.extend(c.to_le_bytes());
+                }
+                lod.extend(0x3C00u16.to_le_bytes()); // uv0.u = 1.0
+                lod.extend(0x0000u16.to_le_bytes()); // uv0.v = 0.0
+                lod.extend(0x3800u16.to_le_bytes()); // uv1.u = 0.5
+                lod.extend(0x3800u16.to_le_bytes()); // uv1.v = 0.5
+                lod.extend(0x7FFFu16.to_le_bytes()); // uv2 (unchecked NaN bits, allowed by census oracle)
+                lod.extend(0x7C00u16.to_le_bytes());
+            }
+            // Colour buffer (bHasVertexColors = true): stride=4, count=3.
+            lod.extend(words(&[4, 3]));
+            lod.extend([0xFFu8; 12]);
+            // Trailing count = 0.
+            lod.extend(0i32.to_le_bytes());
+            payload.extend(lod);
+        }
+
+        // Bone-name map + trailer.
+        payload.extend(words(&[1]));
+        payload.extend(root_name.to_le_bytes());
+        payload.extend(0i32.to_le_bytes());
+        payload.extend(0i32.to_le_bytes());
+        payload.extend(words(&[0, 0, 0, 1, 0, 4]));
+        for _ in 0..4 {
+            payload.extend(1.0f32.to_le_bytes());
+        }
+
+        b.add_export(cls, "ToyU32Mesh", payload);
+        Package::from_decoded(Default::default(), "u32_pkg".into(), b.build()).unwrap()
+    };
+
+    // Valid 32-bit indices + vertex colours + 3 UV sets decode cleanly across both readers.
+    let ok_pkg = build_u32_lod_pkg(2, 2);
+    let models = read_lod_models(&ok_pkg, 1, 4, &SchemaTyper::new_empty()).expect("valid u32 LODs");
+    assert_eq!(models.models.len(), 2);
+    assert_eq!(models.models[0].uv_sets, 3);
+    assert!(models.models[0].vertex_colors);
+    let native = lod0_to_skeletal_mesh(&ok_pkg, 1).expect("valid u32 lod0_to_skeletal_mesh");
+    assert_eq!(native.mesh.indices, vec![0, 1, 2, 0, 1, 2]);
+    assert_eq!(native.mesh.vertices[0].uv1, [0.5, 0.5]);
+
+    // Uncovered trailing out-of-bounds index on LOD 0 must be refused in BOTH capture=false and capture=true!
+    let bad_lod0 = build_u32_lod_pkg(7, 2);
+    assert_eq!(
+        read_lod_models(&bad_lod0, 1, 4, &SchemaTyper::new_empty()),
+        Err(LodCountError::LodModel { lod: 0, field: "index", found: 7 })
+    );
+    assert_eq!(
+        lod0_to_skeletal_mesh(&bad_lod0, 1),
+        Err(LodCountError::LodModel { lod: 0, field: "index", found: 7 })
+    );
+
+    // Uncovered trailing out-of-bounds index on LOD 1 (capture=false) must also be refused during lod0 read!
+    let bad_lod1 = build_u32_lod_pkg(2, 9);
+    assert_eq!(
+        read_lod_models(&bad_lod1, 1, 4, &SchemaTyper::new_empty()),
+        Err(LodCountError::LodModel { lod: 1, field: "index", found: 9 })
+    );
+    assert_eq!(
+        lod0_to_skeletal_mesh(&bad_lod1, 1),
+        Err(LodCountError::LodModel { lod: 1, field: "index", found: 9 })
+    );
+}
