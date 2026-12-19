@@ -1,41 +1,70 @@
-//! Owner: lane V3-BSP-RENDER (Track V: Sanctuary Visuals Polish). Self-contained `wgpu 30.0.1`
-//! renderer for decoded UE3 BSP surface batches (`ow_assets::bsp::BspSurfaceBatch`).
+//! Owner: lane V3-BSP-RENDER (Track V: Sanctuary Visuals Polish; extended by Wave C Lane WC-3).
+//! Self-contained `wgpu 30.0.1` renderer for decoded UE3 BSP surface batches
+//! (`ow_assets::bsp::BspSurfaceBatch`).
 //!
 //! AI-assisted (Antigravity / Gemini 4 Neon). Clean-room WGSL and wgpu 30.0.1 implementation
 //! matching [`crate::render`]'s reverse-Z depth (`Depth32Float`, `CompareFunction::Greater`),
-//! unmirrored front-face winding (`FrontFace::Ccw`), linear-output sRGB target convention, and
+//! unmirrored front-face winding (`FrontFace::Ccw`), linear-output sRGB target convention,
 //! scene lighting model (`sun_direction`, `sun_color`, hemisphere `sky_upper` / `sky_lower`,
-//! exposure), plus optional tangent-space normal mapping (via screen-space cotangent frame) and
-//! linear distance fog.
+//! exposure), optional tangent-space normal mapping (via screen-space cotangent frame),
+//! optional baked directional lightmaps (`EnvironmentLightmap` + `DominantBouncemap`) and
+//! shadowmaps (direct shadow-factor or distance-field penumbra), bounded geometric corner/overhang
+//! vertex ambient occlusion when no baked lightmap is bound, deduplicated native BC1/BC3 texture
+//! uploads with CPU RGBA8 fallback, spatial cluster splitting + automatic reverse-Z frustum
+//! culling, and UE3 multi-layer height / linear distance fog.
 //!
-//! **Status: UNVERIFIED.** Shading, normal-map tangent reconstruction, linear distance fog, fallback
-//! grey diffuse, and BSP texel scale are host approximations; Borderlands 2's in-game BSP shaders,
-//! lightmaps, and fog curves are not read here (AGENTS.md rule 7).
+//! **Status: UNVERIFIED.** Shading, baked lightmap/shadowmap decode, geometric vertex ambient
+//! occlusion, normal-map tangent reconstruction & cavity weighting, linear/height distance fog,
+//! fallback grey diffuse, and BSP texel scale are host approximations; Borderlands 2's in-game BSP
+//! shaders, lightmaps, and fog curves are not read here (AGENTS.md rule 7).
 
+use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::{Arc, Mutex};
 
 use ow_assets::bsp::{BspSurfaceBatch, BspVertex};
-use ow_assets::texture::TextureAsset;
+use ow_assets::texture::{CompressedFormat, CompressedTextureAsset, GpuTexture, TextureAsset};
+use ow_core::num::sqrt_f64;
 use wgpu::util::DeviceExt;
 
+use crate::draw::pick_from;
 use crate::frame::Mat4;
 use crate::lighting::DynamicLight;
+use crate::material::BspMaterialPaths;
 use crate::render::{
-    DEFAULT_RIM_COLOR_BLEND, DEPTH_FORMAT, FRONT_FACE, FogLayerParams, FogParams, GREY,
-    LIGHTS_BUFFER_BYTES, Lighting, pack_dynamic_lights, pack_dynamic_lights_capped,
-    sanitize_rim_color, supports_scene_target,
+    DEFAULT_RIM_COLOR_BLEND, DEPTH_FORMAT, DISTANCE_FIELD_HALF_WIDTH, FRONT_FACE, FogLayerParams,
+    FogParams, Frustum, GREY, LIGHTS_BUFFER_BYTES, Lighting, pack_dynamic_lights,
+    pack_dynamic_lights_capped, sanitize_rim_color, supports_scene_target,
 };
 
-/// Bytes per GPU BSP vertex: `position: vec3<f32>`, `normal: vec3<f32>`, `uv: vec2<f32>`.
-pub const BSP_VERTEX_BYTES: usize = 32;
+/// Bytes per GPU BSP vertex: `position: vec3<f32>` (12) + `normal: vec3<f32>` (12)
+/// + `uv: vec2<f32>` (8) + `lm_uv: vec2<f32>` (8) + `vertex_ao: f32` (4) = 44 bytes.
+pub const BSP_VERTEX_BYTES: usize = 44;
 /// Bytes of the camera uniform buffer: `view_proj: mat4x4<f32>` (64) + `eye_pos: vec4<f32>` (16).
 pub const CAMERA_UNIFORM_BYTES: usize = 80;
 /// Bytes of the lighting + fog uniform buffer: eleven `vec4<f32>` registers (176 bytes).
 pub const LIGHTING_UNIFORM_BYTES: usize = 176;
 /// Bytes of the per-material uniform buffer: `tint_and_strength: vec4<f32>` + `flags: vec4<f32>` (32 bytes).
 pub const MATERIAL_UNIFORM_BYTES: usize = 32;
+/// Bytes of the per-batch baked lightmap / shadowmap uniform buffer (four `vec4<f32>` rows = 64 bytes).
+pub const LIGHTMAP_UNIFORM_BYTES: usize = 64;
 /// Flat tangent-space normal texel `(0, 0, 1)` encoded as RGBA8 linear bytes.
 pub const FLAT_NORMAL: [u8; 4] = [128, 128, 255, 255];
+/// World-space AABB span threshold (uu) above which multi-polygon BSP batches split into spatial
+/// frustum-culling clusters (**UNVERIFIED** host performance heuristic).
+pub const BSP_CLUSTER_SPAN_THRESHOLD_UU: f32 = 4096.0;
+/// Spatial grid cell size (uu) used when clustering oversized BSP batches (**UNVERIFIED**).
+pub const BSP_CLUSTER_CELL_SIZE_UU: f32 = 2048.0;
+/// Minimum polygon / triangle count before a large-span BSP batch is spatially clustered.
+pub const BSP_CLUSTER_MIN_POLYGONS: usize = 8;
+/// Lower bound for unlightmapped geometric corner/overhang vertex AO so indoor rooms retain
+/// readable cel-shaded contrast without crushing to black (**UNVERIFIED** host approximation).
+pub const MIN_VERTEX_AO: f32 = 0.45;
+
+const BLACK_LINEAR: [u8; 4] = [0, 0, 0, 255];
+const WHITE_LINEAR: [u8; 4] = [255, 255, 255, 255];
+const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV1A_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 const SHADER: &str = r#"
 struct CameraUniform {
@@ -85,9 +114,25 @@ struct LightBuffer {
 struct MaterialUniform {
     // xyz linear tint, w normal map strength (0 disables normal perturbation)
     tint_and_strength: vec4<f32>,
-    // x = sun_occluded (1.0 occludes direct sunlight on indoor BSP batches, 0.0 normal), y/z/w = reserved
+    // x = sun_occluded (1.0 occludes direct sunlight on indoor BSP batches, 0.0 normal),
+    // y = ao_strength (0.0 disables vertex AO, 1.0 full bounded vertex AO on unlightmapped BSP),
+    // z/w = reserved
     flags: vec4<f32>,
 };
+
+struct BspLightmapUniform {
+    // xy = lightmap atlas UV scale, zw = lightmap atlas UV bias
+    lm_rect: vec4<f32>,
+    // xy = shadowmap atlas UV scale, zw = shadowmap atlas UV bias
+    sm_rect: vec4<f32>,
+    // xyz = coefficient 0 scale, w = light_mode (0.0 none, 2.0 texture lightmap)
+    scale0_mode: vec4<f32>,
+    // xyz = coefficient 1 scale, w = shadow_mode (0.0 none, 1.0 shadow factor, 2.0 distance field)
+    scale1_shadow: vec4<f32>,
+};
+
+// Matches render.rs DISTANCE_FIELD_HALF_WIDTH (UNVERIFIED penumbra scale).
+const DISTANCE_FIELD_HALF_WIDTH: f32 = 0.05;
 
 @group(0) @binding(0) var<uniform> camera: CameraUniform;
 @group(0) @binding(1) var<uniform> lighting: LightingUniform;
@@ -98,10 +143,18 @@ struct MaterialUniform {
 @group(1) @binding(2) var tex_sampler: sampler;
 @group(1) @binding(3) var<uniform> material: MaterialUniform;
 
+@group(2) @binding(0) var lm_coeff_0: texture_2d<f32>;
+@group(2) @binding(1) var lm_coeff_1: texture_2d<f32>;
+@group(2) @binding(2) var shadow_map: texture_2d<f32>;
+@group(2) @binding(3) var lm_sampler: sampler;
+@group(2) @binding(4) var<uniform> bsp_lightmap: BspLightmapUniform;
+
 struct VertexIn {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
+    @location(3) lm_uv: vec2<f32>,
+    @location(4) vertex_ao: f32,
 };
 
 struct VertexOut {
@@ -109,6 +162,8 @@ struct VertexOut {
     @location(0) world_pos: vec3<f32>,
     @location(1) normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
+    @location(3) lm_uv: vec2<f32>,
+    @location(4) vertex_ao: f32,
 };
 
 @vertex
@@ -118,6 +173,8 @@ fn vs_main(v: VertexIn) -> VertexOut {
     out.world_pos = v.position;
     out.normal = v.normal;
     out.uv = v.uv;
+    out.lm_uv = v.lm_uv;
+    out.vertex_ao = v.vertex_ao;
     return out;
 }
 
@@ -264,9 +321,14 @@ fn eval_fog_inscatter_color(
 
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
-    // Sample both textures in uniform control flow.
+    // Sample all textures in uniform control flow.
     let diffuse = textureSample(diffuse_tex, tex_sampler, in.uv);
     let normal_sample = textureSample(normal_tex, tex_sampler, in.uv).xyz;
+    let lm_uv = in.lm_uv * bsp_lightmap.lm_rect.xy + bsp_lightmap.lm_rect.zw;
+    let sm_uv = in.lm_uv * bsp_lightmap.sm_rect.xy + bsp_lightmap.sm_rect.zw;
+    let lm_c0 = textureSample(lm_coeff_0, lm_sampler, lm_uv).rgb;
+    let lm_c1 = textureSample(lm_coeff_1, lm_sampler, lm_uv).rgb;
+    let shadow_texel = textureSample(shadow_map, lm_sampler, sm_uv).r;
 
     var geom_n = in.normal;
     if (!front) {
@@ -279,10 +341,16 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     }
 
     var shaded_n = unit_n;
+    var n_tangent_z = 1.0;
     let normal_strength = material.tint_and_strength.w;
     if (normal_strength > 0.0) {
+        let map_xy = (normal_sample.xy * 2.0 - 1.0) * normal_strength;
+        let map_z = max(normal_sample.z * 2.0 - 1.0, 0.001);
+        let n_ts = normalize(vec3<f32>(map_xy, map_z));
+        n_tangent_z = clamp(n_ts.z, 0.0, 1.0);
         shaded_n = perturb_normal(unit_n, in.world_pos, in.uv, normal_sample, normal_strength);
     }
+    let lm_normal_weight = clamp(n_tangent_z * n_tangent_z, 0.0, 1.0);
 
     let view_raw = camera.eye_pos.xyz - in.world_pos;
     let view_len = length(view_raw);
@@ -298,8 +366,20 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let spec_power = 24.0;
     let spec_norm = (spec_power + 8.0) / 25.1327412;
 
+    let has_lm = bsp_lightmap.scale0_mode.w > 0.5;
     let sun_occluded = material.flags.x > 0.5;
-    let sun_visible = select(1.0, 0.0, sun_occluded);
+    var sun_visible = 1.0;
+    if (sun_occluded) {
+        sun_visible = 0.0;
+    } else if (bsp_lightmap.scale1_shadow.w > 1.5) {
+        sun_visible = smoothstep(
+            0.5 - DISTANCE_FIELD_HALF_WIDTH,
+            0.5 + DISTANCE_FIELD_HALF_WIDTH,
+            shadow_texel,
+        );
+    } else if (bsp_lightmap.scale1_shadow.w > 0.5) {
+        sun_visible = shadow_texel;
+    }
 
     // Exact compiled D3D9 quadratic SkyLight hemisphere (0.25 each at horizon N.z = 0).
     let n_up = 0.5 * shaded_n.z + 0.5;
@@ -307,6 +387,38 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let w_up = n_up * n_up;
     let w_down = n_down * n_down;
     let sky_term = w_up * lighting.sky_upper.rgb + w_down * lighting.sky_lower.rgb;
+
+    var indirect = sky_term;
+    if (has_lm) {
+        // Directional lightmap decode matching render.rs (UNVERIFIED host approximation):
+        // c0 = EnvironmentLightmap * scale0, c1 = DominantBouncemap * scale1.
+        let c0_lin = lm_c0 * bsp_lightmap.scale0_mode.xyz;
+        let c1_lin = lm_c1 * bsp_lightmap.scale1_shadow.xyz;
+        let c1_luma = dot(c1_lin, vec3<f32>(0.299, 0.587, 0.114));
+        let c1_twilight = clamp(lighting.fog2_extra.z, 0.0, 1.0);
+        let c1_crush_w = select(0.0, smoothstep(0.0, 0.25, c1_twilight), sun_occluded);
+        let c1_eff = mix(c1_lin, vec3<f32>(c1_luma * 0.12), c1_crush_w);
+        indirect = (c0_lin + c1_eff) * lm_normal_weight;
+        let map_hdr_blue_fog = smoothstep(
+            0.60,
+            1.40,
+            lighting.fog_color_density.b - max(lighting.fog_color_density.r, lighting.fog_color_density.g),
+        );
+        if (sun_occluded && map_hdr_blue_fog > 0.0) {
+            let sky_hemi_luma = dot(sky_term, vec3<f32>(0.299, 0.587, 0.114));
+            let sky_neutral = mix(sky_term, vec3<f32>(sky_hemi_luma), 0.60);
+            let hemi_normal_mod = 0.55 + 0.45 * lm_normal_weight;
+            let fill_floor = min(sky_neutral * 0.25, vec3<f32>(0.055)) * hemi_normal_mod * map_hdr_blue_fog;
+            indirect = max(indirect, fill_floor);
+        }
+    } else {
+        // Unlightmapped BSP fallback: bounded geometric corner/overhang AO + normal-map cavity +
+        // indoor sky attenuation when sun_occluded so indoor rooms keep crisp depth (UNVERIFIED).
+        let ao_strength = clamp(material.flags.y, 0.0, 1.0);
+        let ao_factor = mix(1.0, clamp(in.vertex_ao, 0.40, 1.0), ao_strength);
+        let indoor_sky_scale = select(1.0, 0.78, sun_occluded);
+        indirect = sky_term * (ao_factor * lm_normal_weight * indoor_sky_scale);
+    }
 
     let sun_len = length(lighting.sun_dir.xyz);
     var sun_term = vec3<f32>(0.0, 0.0, 0.0);
@@ -327,7 +439,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
 
     // Dynamic point and spot lights: exact compiled D3D9 quadratic radial falloff
     // `pow(1 - clamp(d^2 / r^2, 0, 1), falloff)`, squared linear spot cone, and Phong specular
-    // matching render.rs (UNVERIFIED live calibration).
+    // matching render.rs (UNVERIFIED live calibration). Baked static lights skip lightmapped BSP.
     var dynamic_sum = vec3<f32>(0.0, 0.0, 0.0);
     var dynamic_spec = vec3<f32>(0.0, 0.0, 0.0);
     var static_sum = vec3<f32>(0.0, 0.0, 0.0);
@@ -337,6 +449,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         for (var i = 0u; i < light_count; i = i + 1u) {
             let dl = dynamic_lights.lights[i];
             let is_static_baked = dl.cone_params.z > 0.5;
+            if (has_lm && is_static_baked) {
+                continue;
+            }
             let to_light = dl.pos_inv_radius.xyz - in.world_pos;
             let dist_sq = dot(to_light, to_light);
             let inv_r = dl.pos_inv_radius.w;
@@ -406,7 +521,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let dyn_soft = dyn_exposed / (vec3<f32>(1.0) + dyn_exposed * 0.35);
     let static_exposed = static_sum * (exposure * 0.50);
     let static_soft = static_exposed / (vec3<f32>(1.0) + static_exposed * 0.75);
-    let light = (sky_term + sun_term * sun_visible) * exposure + dyn_soft + static_soft;
+    let light = (indirect + sun_term * sun_visible) * exposure + dyn_soft + static_soft;
 
     let raw_spec = vec3<f32>(0.12) * (sun_spec + dynamic_spec + static_spec * 0.25) * exposure;
     let spec_out = raw_spec / (vec3<f32>(1.0) + raw_spec * 0.35);
@@ -523,6 +638,8 @@ pub enum BspDrawError {
     InvalidLighting(&'static str),
     /// Material tint or normal strength was non-finite or negative.
     InvalidMaterial(&'static str),
+    /// Baked lightmap or shadowmap parameters or per-vertex lightmap UVs were invalid.
+    InvalidLightmap(&'static str),
 }
 
 impl fmt::Display for BspDrawError {
@@ -567,6 +684,9 @@ impl fmt::Display for BspDrawError {
             }
             BspDrawError::InvalidMaterial(reason) => {
                 write!(f, "invalid BSP material parameters: {reason}")
+            }
+            BspDrawError::InvalidLightmap(reason) => {
+                write!(f, "invalid BSP lightmap parameters: {reason}")
             }
         }
     }
@@ -747,22 +867,287 @@ impl BspLightingUniform {
     }
 }
 
+/// Distance-field shadow map penumbra half-width matching [`crate::render::DISTANCE_FIELD_HALF_WIDTH`]
+/// (**UNVERIFIED** host calibration).
+pub const BSP_DISTANCE_FIELD_HALF_WIDTH: f32 = DISTANCE_FIELD_HALF_WIDTH;
+
+/// Tight world-space axis-aligned bounding box (UE3 uu, Z-up) for one BSP draw batch or cluster.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BspAabb {
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+}
+
+impl BspAabb {
+    /// Builds a tight AABB enclosing every finite position in `positions`. Returns `None` if empty
+    /// or if any position contains a non-finite float.
+    pub fn from_positions<I>(positions: I) -> Option<Self>
+    where
+        I: IntoIterator<Item = [f32; 3]>,
+    {
+        let mut iter = positions.into_iter();
+        let first = iter.next()?;
+        if !is_finite_3(first) {
+            return None;
+        }
+        let mut min = first;
+        let mut max = first;
+        for p in iter {
+            if !is_finite_3(p) {
+                return None;
+            }
+            for k in 0..3 {
+                if p[k] < min[k] {
+                    min[k] = p[k];
+                }
+                if p[k] > max[k] {
+                    max[k] = p[k];
+                }
+            }
+        }
+        Some(Self { min, max })
+    }
+
+    /// Computes a tight world-space AABB enclosing all vertices of `batch`.
+    pub fn from_batch(batch: &BspSurfaceBatch) -> Option<Self> {
+        Self::from_positions(batch.vertices.iter().map(|v| v.position))
+    }
+
+    /// Extent along each world axis (`max - min`).
+    pub fn extent(&self) -> [f32; 3] {
+        [
+            self.max[0] - self.min[0],
+            self.max[1] - self.min[1],
+            self.max[2] - self.min[2],
+        ]
+    }
+
+    /// Largest single-axis span (`max(dx, dy, dz)`).
+    pub fn max_extent(&self) -> f32 {
+        let e = self.extent();
+        e[0].max(e[1]).max(e[2])
+    }
+
+    /// Geometric midpoint `(min + max) * 0.5`.
+    pub fn center(&self) -> [f32; 3] {
+        [
+            0.5 * (self.min[0] + self.max[0]),
+            0.5 * (self.min[1] + self.max[1]),
+            0.5 * (self.min[2] + self.max[2]),
+        ]
+    }
+
+    /// `true` when all coordinates are finite and `min <= max` on every axis.
+    pub fn is_valid(&self) -> bool {
+        is_finite_3(self.min)
+            && is_finite_3(self.max)
+            && self.min[0] <= self.max[0]
+            && self.min[1] <= self.max[1]
+            && self.min[2] <= self.max[2]
+    }
+
+    /// Conservative frustum intersection test delegating to [`Frustum::intersects_aabb`].
+    pub fn intersects_frustum(&self, frustum: &Frustum) -> bool {
+        frustum.intersects_aabb(self.min, self.max)
+    }
+}
+
+/// Extracts the six `wgpu` clip-space frustum planes from a column-major `view_proj` matrix
+/// (supporting reverse-Z infinite, reverse-Z finite, and standard `[0, 1]` clip depth).
+pub fn extract_frustum(view_proj: &Mat4) -> Frustum {
+    Frustum::from_view_proj(view_proj)
+}
+
+/// Per-frame frustum-culling counters reported by [`BspRenderer::last_cull_stats`] and
+/// [`BspRenderer::draw_bound_with_frustum`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BspCullStats {
+    pub total_batches: usize,
+    pub drawn_batches: usize,
+    pub culled_batches: usize,
+    pub drawn_triangles: u64,
+    pub culled_triangles: u64,
+}
+
+/// Deterministic content-and-format key for deduplicating uploaded BSP GPU textures in a
+/// [`BTreeMap`] cache (N7 compliant; zero `HashMap`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct BspTextureCacheKey {
+    /// `true` for sRGB diffuse textures, `false` for linear normals/lightmaps/shadowmaps.
+    pub srgb: bool,
+    /// `None` for RGBA8, `Some(1)` for BC1 (`PF_DXT1`), `Some(3)` for BC3 (`PF_DXT5`).
+    pub compressed_format: Option<u8>,
+    pub width: u32,
+    pub height: u32,
+    pub mip_count: usize,
+    pub total_bytes: u64,
+    pub content_hash: u64,
+}
+
+/// Baked UE3 directional lightmap textures and atlas transform for one BSP batch
+/// (**UNVERIFIED** host approximation matching [`crate::render`]).
+#[non_exhaustive]
+#[derive(Debug, Clone)]
+pub struct BspLightmapInput {
+    /// Coefficient 0 (`EnvironmentLightmap*`, uploaded linear).
+    pub coeff_0: Option<GpuTexture>,
+    /// Coefficient 1 (`DominantBouncemap*`, uploaded linear).
+    pub coeff_1: Option<GpuTexture>,
+    /// Linear RGB scale multiplied with coefficient 0.
+    pub scale_0: [f32; 3],
+    /// Linear RGB scale multiplied with coefficient 1.
+    pub scale_1: [f32; 3],
+    /// Atlas UV scale (`lm_uv * uv_scale + uv_bias`).
+    pub uv_scale: [f32; 2],
+    /// Atlas UV bias.
+    pub uv_bias: [f32; 2],
+}
+
+impl BspLightmapInput {
+    /// Constructs a baked lightmap input from GPU-ready (`GpuTexture`) coefficient textures.
+    pub fn from_gpu_textures(
+        coeff_0: Option<GpuTexture>,
+        coeff_1: Option<GpuTexture>,
+        scale_0: [f32; 3],
+        scale_1: [f32; 3],
+        uv_scale: [f32; 2],
+        uv_bias: [f32; 2],
+    ) -> Self {
+        Self {
+            coeff_0,
+            coeff_1,
+            scale_0,
+            scale_1,
+            uv_scale,
+            uv_bias,
+        }
+    }
+
+    /// Constructs a baked lightmap input from CPU-decoded RGBA8 `TextureAsset`s.
+    pub fn from_rgba(
+        coeff_0: Option<TextureAsset>,
+        coeff_1: Option<TextureAsset>,
+        scale_0: [f32; 3],
+        scale_1: [f32; 3],
+        uv_scale: [f32; 2],
+        uv_bias: [f32; 2],
+    ) -> Self {
+        Self::from_gpu_textures(
+            coeff_0.map(GpuTexture::Rgba),
+            coeff_1.map(GpuTexture::Rgba),
+            scale_0,
+            scale_1,
+            uv_scale,
+            uv_bias,
+        )
+    }
+
+    /// Validates that all scales are finite non-negative and UV parameters are finite.
+    pub fn validate(&self) -> Result<(), BspDrawError> {
+        if !is_finite_3(self.scale_0)
+            || !is_finite_3(self.scale_1)
+            || self.scale_0.iter().any(|&v| v < 0.0)
+            || self.scale_1.iter().any(|&v| v < 0.0)
+        {
+            return Err(BspDrawError::InvalidLightmap(
+                "lightmap scales must be finite and non-negative",
+            ));
+        }
+        if !is_finite_2(self.uv_scale) || !is_finite_2(self.uv_bias) {
+            return Err(BspDrawError::InvalidLightmap(
+                "lightmap UV scale and bias must be finite",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Baked dominant directional light shadowmap texture and atlas transform for one BSP batch
+/// (**UNVERIFIED** host approximation matching [`crate::render`]).
+#[non_exhaustive]
+#[derive(Debug, Clone)]
+pub struct BspShadowmapInput {
+    /// Dominant-light shadow texture (`ShadowMapTexture2D`, uploaded linear).
+    pub texture: GpuTexture,
+    /// Atlas UV scale (`lm_uv * uv_scale + uv_bias`).
+    pub uv_scale: [f32; 2],
+    /// Atlas UV bias.
+    pub uv_bias: [f32; 2],
+    /// `true` for direct shadow-factor textures (`shadow_mode = 1.0`), `false` for distance-field
+    /// shadow maps (`shadow_mode = 2.0`, smoothstep penumbra around `0.5 ± 0.05`; **UNVERIFIED**).
+    pub shadow_factor: bool,
+}
+
+impl BspShadowmapInput {
+    /// Constructs a shadowmap input from a GPU-ready [`GpuTexture`].
+    pub fn from_gpu_texture(
+        texture: GpuTexture,
+        uv_scale: [f32; 2],
+        uv_bias: [f32; 2],
+        shadow_factor: bool,
+    ) -> Self {
+        Self {
+            texture,
+            uv_scale,
+            uv_bias,
+            shadow_factor,
+        }
+    }
+
+    /// Constructs a shadowmap input from a CPU-decoded RGBA8 [`TextureAsset`].
+    pub fn from_rgba(
+        texture: TextureAsset,
+        uv_scale: [f32; 2],
+        uv_bias: [f32; 2],
+        shadow_factor: bool,
+    ) -> Self {
+        Self::from_gpu_texture(GpuTexture::Rgba(texture), uv_scale, uv_bias, shadow_factor)
+    }
+
+    /// Validates that UV scale and bias are finite.
+    pub fn validate(&self) -> Result<(), BspDrawError> {
+        if !is_finite_2(self.uv_scale) || !is_finite_2(self.uv_bias) {
+            return Err(BspDrawError::InvalidLightmap(
+                "shadowmap UV scale and bias must be finite",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Resolved per-material textures and shading overrides supplied to [`BspRenderer::from_batches`].
 #[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct BspMaterialInput {
-    /// Decoded diffuse texture (uploaded sRGB). When `None`, the renderer binds a neutral grey texture.
+    /// Decoded diffuse texture (uploaded sRGB). When `None` (and `diffuse_gpu` is `None`),
+    /// the renderer binds a neutral grey texture.
     pub diffuse: Option<TextureAsset>,
-    /// Optional decoded tangent-space normal map (uploaded linear). When `None`, a flat normal texture is bound.
+    /// Optional decoded tangent-space normal map (uploaded linear). When `None` (and `normal_gpu`
+    /// is `None`), a flat normal texture is bound.
     pub normal_map: Option<TextureAsset>,
+    /// Optional GPU-native diffuse texture (BC1/BC3 or RGBA8). Takes precedence over [`Self::diffuse`].
+    pub diffuse_gpu: Option<GpuTexture>,
+    /// Optional GPU-native normal map (BC1/BC3 or RGBA8). Takes precedence over [`Self::normal_map`].
+    pub normal_gpu: Option<GpuTexture>,
     /// Linear RGB tint multiplied with the diffuse texture (default `[1.0, 1.0, 1.0]`).
     pub tint: [f32; 3],
-    /// Normal perturbation strength (`0.0` disables normal perturbation). Defaults to `1.0` when `normal_map` is `Some`,
-    /// or `0.0` when `None`.
+    /// Normal perturbation strength (`0.0` disables normal perturbation). Defaults to `1.0` when a
+    /// normal map is present, or `0.0` when absent.
     pub normal_strength: f32,
     /// When `true`, direct sunlight (diffuse + specular) is occluded on this BSP batch for indoor
-    /// surfaces (matching `render.rs` `ShadowMode::Occluded`; default `false`, UNVERIFIED).
+    /// surfaces (matching `render.rs` `ShadowMode::Occluded`; default `false`, **UNVERIFIED**).
     pub sun_occluded: bool,
+    /// Optional baked directional lightmap (`EnvironmentLightmap` + `DominantBouncemap`; **UNVERIFIED**).
+    pub lightmap: Option<BspLightmapInput>,
+    /// Optional baked dominant directional light shadowmap (**UNVERIFIED**).
+    pub shadowmap: Option<BspShadowmapInput>,
+    /// Optional explicit per-vertex lightmap UVs matching `batch.vertices.len()`. When `None`,
+    /// vertex `uv` coordinates are used as the base lightmap UV channel.
+    pub lightmap_uvs: Option<Vec<[f32; 2]>>,
+    /// Strength of bounded geometric corner/overhang vertex AO on unlightmapped batches in
+    /// `0.0..=1.0` (default `1.0`; ignored when a baked lightmap is bound; **UNVERIFIED**).
+    pub ambient_occlusion_strength: f32,
 }
 
 impl Default for BspMaterialInput {
@@ -777,9 +1162,15 @@ impl BspMaterialInput {
         Self {
             diffuse: None,
             normal_map: None,
+            diffuse_gpu: None,
+            normal_gpu: None,
             tint: [1.0, 1.0, 1.0],
             normal_strength: 0.0,
             sun_occluded: false,
+            lightmap: None,
+            shadowmap: None,
+            lightmap_uvs: None,
+            ambient_occlusion_strength: 1.0,
         }
     }
 
@@ -793,9 +1184,38 @@ impl BspMaterialInput {
         Self {
             diffuse,
             normal_map,
+            diffuse_gpu: None,
+            normal_gpu: None,
             tint,
             normal_strength,
             sun_occluded: false,
+            lightmap: None,
+            shadowmap: None,
+            lightmap_uvs: None,
+            ambient_occlusion_strength: 1.0,
+        }
+    }
+
+    /// Material with GPU-native (`GpuTexture`) diffuse and optional normal map, keeping BC1/BC3
+    /// compressed blocks on adapters with `TEXTURE_COMPRESSION_BC` and falling back to RGBA8 cleanly.
+    pub fn from_gpu_textures(
+        diffuse: Option<GpuTexture>,
+        normal_map: Option<GpuTexture>,
+        tint: [f32; 3],
+    ) -> Self {
+        let normal_strength = if normal_map.is_some() { 1.0 } else { 0.0 };
+        Self {
+            diffuse: None,
+            normal_map: None,
+            diffuse_gpu: diffuse,
+            normal_gpu: normal_map,
+            tint,
+            normal_strength,
+            sun_occluded: false,
+            lightmap: None,
+            shadowmap: None,
+            lightmap_uvs: None,
+            ambient_occlusion_strength: 1.0,
         }
     }
 
@@ -804,9 +1224,67 @@ impl BspMaterialInput {
         self.sun_occluded = sun_occluded;
         self
     }
+
+    /// Attaches a baked directional lightmap (`EnvironmentLightmap` + `DominantBouncemap`; **UNVERIFIED**).
+    pub fn with_lightmap(mut self, lightmap: BspLightmapInput) -> Self {
+        self.lightmap = Some(lightmap);
+        self
+    }
+
+    /// Attaches a baked dominant directional light shadowmap (**UNVERIFIED**).
+    pub fn with_shadowmap(mut self, shadowmap: BspShadowmapInput) -> Self {
+        self.shadowmap = Some(shadowmap);
+        self
+    }
+
+    /// Supplies explicit per-vertex lightmap UVs (must match the batch's vertex count).
+    pub fn with_lightmap_uvs(mut self, uvs: Vec<[f32; 2]>) -> Self {
+        self.lightmap_uvs = Some(uvs);
+        self
+    }
+
+    /// Sets unlightmapped geometric vertex AO blend strength in `0.0..=1.0` (`0.0` disables vertex AO).
+    pub fn with_ambient_occlusion_strength(mut self, strength: f32) -> Self {
+        self.ambient_occlusion_strength = strength;
+        self
+    }
 }
 
-/// CPU-validated vertex and index byte buffers for one [`BspSurfaceBatch`].
+/// Resolves one BSP batch's diffuse texture, optional normal map, and linear tint through a
+/// GPU-native [`GpuTexture`] decoder (preserving native BC1/BC3 blocks when supported; **UNVERIFIED**).
+pub fn resolve_bsp_material_input_gpu(
+    paths: Option<&BspMaterialPaths>,
+    textures: &mut dyn FnMut(&str) -> Result<GpuTexture, String>,
+) -> BspMaterialInput {
+    let Some(paths) = paths else {
+        return BspMaterialInput::fallback_neutral();
+    };
+    let mut pick_decoded = |candidates: &[crate::draw::DiffuseCandidate]| -> Option<GpuTexture> {
+        let mut failed: Vec<String> = Vec::new();
+        loop {
+            let pick = pick_from(candidates, &|p| !failed.iter().any(|f| f == p))?;
+            let path = pick.path.clone();
+            match textures(&path) {
+                Ok(tex) => return Some(tex),
+                Err(_) => failed.push(path),
+            }
+        }
+    };
+    let diffuse = pick_decoded(&paths.diffuse);
+    let normal_map = pick_decoded(&paths.normal);
+    let tint = if is_finite_3(paths.tint) {
+        [
+            paths.tint[0].max(0.0),
+            paths.tint[1].max(0.0),
+            paths.tint[2].max(0.0),
+        ]
+    } else {
+        [1.0, 1.0, 1.0]
+    };
+    BspMaterialInput::from_gpu_textures(diffuse, normal_map, tint)
+}
+
+/// CPU-validated vertex and index byte buffers for one [`BspSurfaceBatch`] (or spatial cluster).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackedBspBatch {
     pub vertex_bytes: Vec<u8>,
@@ -829,10 +1307,22 @@ fn push_f32s(out: &mut Vec<u8>, values: &[f32]) {
     }
 }
 
-/// Validates and packs one [`BspSurfaceBatch`] into little-endian vertex and `u32` index byte buffers.
+/// Validates and packs one [`BspSurfaceBatch`] into little-endian vertex and `u32` index byte
+/// buffers using vertex `uv` as default lightmap UVs and unity vertex AO (`1.0`).
 pub fn pack_batch_buffers(
     batch_index: usize,
     batch: &BspSurfaceBatch,
+) -> Result<PackedBspBatch, BspDrawError> {
+    pack_batch_buffers_with_lighting(batch_index, batch, None, None)
+}
+
+/// Validates and packs one [`BspSurfaceBatch`] with optional per-vertex lightmap UVs and geometric
+/// vertex ambient occlusion values into [`BSP_VERTEX_BYTES`]-stride GPU vertex bytes.
+pub fn pack_batch_buffers_with_lighting(
+    batch_index: usize,
+    batch: &BspSurfaceBatch,
+    lightmap_uvs: Option<&[[f32; 2]]>,
+    vertex_ao: Option<&[f32]>,
 ) -> Result<PackedBspBatch, BspDrawError> {
     if batch.indices.len() % 3 != 0 {
         return Err(BspDrawError::NonTriangleIndices {
@@ -841,6 +1331,27 @@ pub fn pack_batch_buffers(
         });
     }
     let vertex_count = batch.vertices.len();
+    if let Some(uvs) = lightmap_uvs {
+        if uvs.len() != vertex_count {
+            return Err(BspDrawError::InvalidLightmap(
+                "lightmap_uvs length must match batch vertex count",
+            ));
+        }
+        for &uv in uvs {
+            if !is_finite_2(uv) {
+                return Err(BspDrawError::InvalidLightmap(
+                    "lightmap_uvs contains a non-finite coordinate",
+                ));
+            }
+        }
+    }
+    if let Some(ao) = vertex_ao
+        && ao.len() != vertex_count
+    {
+        return Err(BspDrawError::InvalidLightmap(
+            "vertex_ao length must match batch vertex count",
+        ));
+    }
     for (vi, v) in batch.vertices.iter().enumerate() {
         if !is_finite_3(v.position) || !is_finite_3(v.normal) || !is_finite_2(v.uv) {
             return Err(BspDrawError::NonFiniteVertex {
@@ -860,8 +1371,18 @@ pub fn pack_batch_buffers(
     }
 
     let mut vertex_bytes = Vec::with_capacity(vertex_count * BSP_VERTEX_BYTES);
-    for v in &batch.vertices {
-        pack_vertex(v, &mut vertex_bytes);
+    for (vi, v) in batch.vertices.iter().enumerate() {
+        let lm_uv = lightmap_uvs.map_or(v.uv, |uvs| uvs[vi]);
+        let ao = vertex_ao
+            .map_or(1.0, |slice| {
+                let raw = slice[vi];
+                if raw.is_finite() {
+                    raw.clamp(MIN_VERTEX_AO, 1.0)
+                } else {
+                    1.0
+                }
+            });
+        pack_vertex_full(v, lm_uv, ao, &mut vertex_bytes);
     }
     let mut index_bytes = Vec::with_capacity(batch.indices.len() * 4);
     for &idx in &batch.indices {
@@ -875,10 +1396,12 @@ pub fn pack_batch_buffers(
     })
 }
 
-fn pack_vertex(v: &BspVertex, out: &mut Vec<u8>) {
+fn pack_vertex_full(v: &BspVertex, lm_uv: [f32; 2], vertex_ao: f32, out: &mut Vec<u8>) {
     push_f32s(out, &v.position);
     push_f32s(out, &v.normal);
     push_f32s(out, &v.uv);
+    push_f32s(out, &lm_uv);
+    push_f32s(out, &[vertex_ao]);
 }
 
 /// Validates and packs [`BspCameraUniform`] into its 80-byte GPU layout.
@@ -1010,11 +1533,22 @@ pub fn pack_material_uniform(
 }
 
 /// Validates and packs per-material linear tint, normal-map strength, and `sun_occluded` flag into
-/// its 32-byte GPU layout.
+/// its 32-byte GPU layout (with default geometric vertex AO strength `1.0`).
 pub fn pack_material_uniform_with_flags(
     tint: [f32; 3],
     normal_strength: f32,
     sun_occluded: bool,
+) -> Result<[u8; MATERIAL_UNIFORM_BYTES], BspDrawError> {
+    pack_material_uniform_full(tint, normal_strength, sun_occluded, 1.0)
+}
+
+/// Validates and packs per-material linear tint, normal-map strength, `sun_occluded` flag, and
+/// geometric vertex AO strength (`0.0..=1.0`) into its 32-byte GPU layout.
+pub fn pack_material_uniform_full(
+    tint: [f32; 3],
+    normal_strength: f32,
+    sun_occluded: bool,
+    ao_strength: f32,
 ) -> Result<[u8; MATERIAL_UNIFORM_BYTES], BspDrawError> {
     if !is_finite_3(tint) || tint.iter().any(|&c| c < 0.0) {
         return Err(BspDrawError::InvalidMaterial(
@@ -1026,6 +1560,11 @@ pub fn pack_material_uniform_with_flags(
             "normal_strength must be finite and non-negative",
         ));
     }
+    if !ao_strength.is_finite() || !(0.0..=1.0).contains(&ao_strength) {
+        return Err(BspDrawError::InvalidMaterial(
+            "ambient_occlusion_strength must be finite and in 0.0..=1.0",
+        ));
+    }
     let mut out = [0u8; MATERIAL_UNIFORM_BYTES];
     out[0..4].copy_from_slice(&tint[0].to_le_bytes());
     out[4..8].copy_from_slice(&tint[1].to_le_bytes());
@@ -1033,7 +1572,180 @@ pub fn pack_material_uniform_with_flags(
     out[12..16].copy_from_slice(&normal_strength.to_le_bytes());
     let occ = if sun_occluded { 1.0f32 } else { 0.0f32 };
     out[16..20].copy_from_slice(&occ.to_le_bytes());
+    out[20..24].copy_from_slice(&ao_strength.to_le_bytes());
     Ok(out)
+}
+
+/// Validates and packs optional baked lightmap and shadowmap parameters into the 64-byte WGSL
+/// `BspLightmapUniform` layout (`@group(2) @binding(4)`).
+pub fn pack_lightmap_uniform(
+    lightmap: Option<&BspLightmapInput>,
+    shadowmap: Option<&BspShadowmapInput>,
+    has_lightmap_texture: bool,
+    has_shadowmap_texture: bool,
+) -> Result<[u8; LIGHTMAP_UNIFORM_BYTES], BspDrawError> {
+    let (lm_scale, lm_bias, scale_0, scale_1, light_mode) = match lightmap {
+        Some(lm) => {
+            lm.validate()?;
+            let mode = if has_lightmap_texture { 2.0f32 } else { 0.0f32 };
+            (lm.uv_scale, lm.uv_bias, lm.scale_0, lm.scale_1, mode)
+        }
+        None => ([1.0, 1.0], [0.0, 0.0], [0.0; 3], [0.0; 3], 0.0f32),
+    };
+    let (sm_scale, sm_bias, shadow_mode) = match shadowmap {
+        Some(sm) => {
+            sm.validate()?;
+            let mode = if !has_shadowmap_texture {
+                0.0f32
+            } else if sm.shadow_factor {
+                1.0f32
+            } else {
+                2.0f32
+            };
+            (sm.uv_scale, sm.uv_bias, mode)
+        }
+        None => ([1.0, 1.0], [0.0, 0.0], 0.0f32),
+    };
+    let mut out = Vec::with_capacity(LIGHTMAP_UNIFORM_BYTES);
+    push_f32s(&mut out, &[lm_scale[0], lm_scale[1], lm_bias[0], lm_bias[1]]);
+    push_f32s(&mut out, &[sm_scale[0], sm_scale[1], sm_bias[0], sm_bias[1]]);
+    push_f32s(&mut out, &[scale_0[0], scale_0[1], scale_0[2], light_mode]);
+    push_f32s(&mut out, &[scale_1[0], scale_1[1], scale_1[2], shadow_mode]);
+    let mut fixed = [0u8; LIGHTMAP_UNIFORM_BYTES];
+    fixed.copy_from_slice(&out);
+    Ok(fixed)
+}
+
+/// Returns the valid 4x4 block-aligned halving BC1/BC3 mip chain of `texture` fitting within
+/// `max_dimension` (matching [`crate::render`]'s `bc_mip_chain`). Returns empty when the largest
+/// fitting mip is not 4x4-aligned or has a mismatched block byte count, triggering CPU RGBA8 fallback.
+pub fn usable_bc_mip_chain(texture: &CompressedTextureAsset, max_dimension: u32) -> Vec<usize> {
+    let mut chain = Vec::new();
+    let mut expect: Option<(u32, u32)> = None;
+    for (i, mip) in texture.mips.iter().enumerate() {
+        let size = (mip.width, mip.height);
+        match expect {
+            None if size.0 <= max_dimension && size.1 <= max_dimension => {
+                if size.0 < 4 || size.1 < 4 || size.0 % 4 != 0 || size.1 % 4 != 0 {
+                    return Vec::new();
+                }
+            }
+            None => continue,
+            Some(e) if e == size => {}
+            Some(_) => break,
+        }
+        if texture.format.expected_bytes(size.0, size.1) != Ok(mip.data.len()) {
+            if chain.is_empty() {
+                return Vec::new();
+            }
+            break;
+        }
+        chain.push(i);
+        if size == (1, 1) {
+            break;
+        }
+        expect = Some(((size.0 / 2).max(1), (size.1 / 2).max(1)));
+    }
+    chain
+}
+
+fn wgpu_bc_format(format: CompressedFormat, srgb: bool) -> Option<wgpu::TextureFormat> {
+    match (format, srgb) {
+        (CompressedFormat::Bc1, true) => Some(wgpu::TextureFormat::Bc1RgbaUnormSrgb),
+        (CompressedFormat::Bc1, false) => Some(wgpu::TextureFormat::Bc1RgbaUnorm),
+        (CompressedFormat::Bc3, true) => Some(wgpu::TextureFormat::Bc3RgbaUnormSrgb),
+        (CompressedFormat::Bc3, false) => Some(wgpu::TextureFormat::Bc3RgbaUnorm),
+        _ => None,
+    }
+}
+
+fn compressed_format_tag(format: CompressedFormat) -> u8 {
+    match format {
+        CompressedFormat::Bc1 => 1,
+        CompressedFormat::Bc3 => 3,
+        _ => 255,
+    }
+}
+
+fn fnv1a_update(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(FNV1A_PRIME);
+    }
+    hash
+}
+
+/// Builds a deterministic deduplication cache key for a validated mip slice list (either RGBA8 or
+/// native BC1/BC3 blocks).
+pub fn texture_cache_key(
+    srgb: bool,
+    compressed_format: Option<CompressedFormat>,
+    levels: &[(u32, u32, &[u8])],
+) -> BspTextureCacheKey {
+    let (width, height) = levels.first().map_or((0, 0), |l| (l.0, l.1));
+    let fmt_tag = compressed_format.map(compressed_format_tag);
+    let mut hash = FNV1A_OFFSET_BASIS;
+    hash = fnv1a_update(hash, &[u8::from(srgb), fmt_tag.unwrap_or(0)]);
+    hash = fnv1a_update(hash, &(levels.len() as u64).to_le_bytes());
+    let mut total_bytes = 0u64;
+    for &(w, h, data) in levels {
+        hash = fnv1a_update(hash, &w.to_le_bytes());
+        hash = fnv1a_update(hash, &h.to_le_bytes());
+        hash = fnv1a_update(hash, &(data.len() as u64).to_le_bytes());
+        hash = fnv1a_update(hash, data);
+        total_bytes = total_bytes.saturating_add(data.len() as u64);
+    }
+    BspTextureCacheKey {
+        srgb,
+        compressed_format: fmt_tag,
+        width,
+        height,
+        mip_count: levels.len(),
+        total_bytes,
+        content_hash: hash,
+    }
+}
+
+/// Computes the deterministic [`BspTextureCacheKey`] that a [`TextureAsset`] will use when uploaded
+/// under `(max_dimension, srgb)`, or `None` if it has no usable mip chain.
+pub fn rgba_texture_cache_key(
+    texture: &TextureAsset,
+    max_dimension: u32,
+    srgb: bool,
+) -> Option<BspTextureCacheKey> {
+    let chain = usable_mip_chain(texture, max_dimension);
+    if chain.is_empty() {
+        return None;
+    }
+    let levels: Vec<(u32, u32, &[u8])> = chain
+        .iter()
+        .map(|&idx| {
+            let m = &texture.mips[idx];
+            (m.width, m.height, m.rgba.as_slice())
+        })
+        .collect();
+    Some(texture_cache_key(srgb, None, &levels))
+}
+
+/// Computes the deterministic [`BspTextureCacheKey`] that a [`CompressedTextureAsset`] will use
+/// when uploaded directly as BC1/BC3 under `(max_dimension, srgb)`, or `None` if it falls back.
+pub fn bc_texture_cache_key(
+    texture: &CompressedTextureAsset,
+    max_dimension: u32,
+    srgb: bool,
+) -> Option<BspTextureCacheKey> {
+    let chain = usable_bc_mip_chain(texture, max_dimension);
+    if chain.is_empty() {
+        return None;
+    }
+    let levels: Vec<(u32, u32, &[u8])> = chain
+        .iter()
+        .map(|&idx| {
+            let m = &texture.mips[idx];
+            (m.width, m.height, m.data.as_slice())
+        })
+        .collect();
+    Some(texture_cache_key(srgb, Some(texture.format), &levels))
 }
 
 /// Returns the valid halving mip chain of `texture` fitting within `max_dimension`, checking each
@@ -1117,6 +1829,491 @@ fn upload_rgba(
     texture
 }
 
+fn upload_bc(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    format: CompressedFormat,
+    wgpu_format: wgpu::TextureFormat,
+    levels: &[(u32, u32, &[u8])],
+) -> wgpu::Texture {
+    let (width, height) = levels.first().map_or((4, 4), |l| (l.0, l.1));
+    let block_bytes = format.block_bytes() as u32;
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: u32::try_from(levels.len().max(1)).unwrap_or(1),
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu_format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    for (level, &(w, h, blocks)) in levels.iter().enumerate() {
+        let blocks_x = w.div_ceil(4);
+        let blocks_y = h.div_ceil(4);
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: u32::try_from(level).unwrap_or(0),
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            blocks,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(blocks_x * block_bytes),
+                rows_per_image: Some(blocks_y),
+            },
+            wgpu::Extent3d {
+                width: blocks_x * 4,
+                height: blocks_y * 4,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+    texture
+}
+
+enum TextureUploadOutcome {
+    Uploaded {
+        view: Arc<wgpu::TextureView>,
+        bytes: u64,
+        is_bc: bool,
+    },
+    Reused(Arc<wgpu::TextureView>),
+}
+
+fn upload_or_reuse_rgba(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    cache: &mut BTreeMap<BspTextureCacheKey, Arc<wgpu::TextureView>>,
+    label: &str,
+    tex: &TextureAsset,
+    max_dim: u32,
+    srgb: bool,
+) -> Option<TextureUploadOutcome> {
+    let chain = usable_mip_chain(tex, max_dim);
+    if chain.is_empty() {
+        return None;
+    }
+    let levels: Vec<(u32, u32, &[u8])> = chain
+        .iter()
+        .map(|&idx| {
+            let m = &tex.mips[idx];
+            (m.width, m.height, m.rgba.as_slice())
+        })
+        .collect();
+    let key = texture_cache_key(srgb, None, &levels);
+    if let Some(existing) = cache.get(&key) {
+        return Some(TextureUploadOutcome::Reused(Arc::clone(existing)));
+    }
+    let bytes = key.total_bytes;
+    let view = Arc::new(
+        upload_rgba(device, queue, label, &levels, srgb).create_view(&Default::default()),
+    );
+    cache.insert(key, Arc::clone(&view));
+    Some(TextureUploadOutcome::Uploaded {
+        view,
+        bytes,
+        is_bc: false,
+    })
+}
+
+fn upload_or_reuse_gpu(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    cache: &mut BTreeMap<BspTextureCacheKey, Arc<wgpu::TextureView>>,
+    label: &str,
+    tex: &GpuTexture,
+    max_dim: u32,
+    srgb: bool,
+    supports_bc: bool,
+) -> Option<TextureUploadOutcome> {
+    match tex {
+        GpuTexture::Rgba(rgba) => {
+            upload_or_reuse_rgba(device, queue, cache, label, rgba, max_dim, srgb)
+        }
+        GpuTexture::Compressed(compressed) => {
+            if supports_bc
+                && let Some(wgpu_fmt) = wgpu_bc_format(compressed.format, srgb)
+            {
+                let chain = usable_bc_mip_chain(compressed, max_dim);
+                if !chain.is_empty() {
+                    let levels: Vec<(u32, u32, &[u8])> = chain
+                        .iter()
+                        .map(|&idx| {
+                            let m = &compressed.mips[idx];
+                            (m.width, m.height, m.data.as_slice())
+                        })
+                        .collect();
+                    let key = texture_cache_key(srgb, Some(compressed.format), &levels);
+                    if let Some(existing) = cache.get(&key) {
+                        return Some(TextureUploadOutcome::Reused(Arc::clone(existing)));
+                    }
+                    let bytes = key.total_bytes;
+                    let view = Arc::new(
+                        upload_bc(device, queue, label, compressed.format, wgpu_fmt, &levels)
+                            .create_view(&Default::default()),
+                    );
+                    cache.insert(key, Arc::clone(&view));
+                    return Some(TextureUploadOutcome::Uploaded {
+                        view,
+                        bytes,
+                        is_bc: true,
+                    });
+                }
+            }
+            let decoded = compressed.clone().to_rgba().ok()?;
+            upload_or_reuse_rgba(device, queue, cache, label, &decoded, max_dim, srgb)
+        }
+        _ => None,
+    }
+}
+
+/// Computes deterministic bounded geometric vertex ambient occlusion (`[MIN_VERTEX_AO, 1.0]`) across
+/// all non-empty BSP batches for unlightmapped indoor corners, wall-floor creases, and ceilings/overhangs
+/// (**UNVERIFIED** host approximation; returns `1.0` on isolated flat quads and convex exterior edges).
+pub fn compute_bsp_vertex_ao(batches: &[&BspSurfaceBatch]) -> Vec<Vec<f32>> {
+    struct AoTri {
+        verts: [[f32; 3]; 3],
+        normal: [f64; 3],
+        centroid: [f64; 3],
+        min: [f32; 3],
+        max: [f32; 3],
+    }
+
+    const CREASE_CELL_UU: f64 = 64.0;
+    const CREASE_RADIUS_UU: f64 = 32.0;
+    const CREASE_RADIUS_SQ: f64 = CREASE_RADIUS_UU * CREASE_RADIUS_UU;
+    const PLANE_PROXIMITY_UU: f64 = 24.0;
+    const ROOF_MIN_DZ_UU: f64 = 16.0;
+    const ROOF_MAX_DZ_UU: f64 = 768.0;
+
+    let mut tris: Vec<AoTri> = Vec::new();
+    let mut grid: BTreeMap<(i32, i32, i32), Vec<usize>> = BTreeMap::new();
+    let mut roof_tris: Vec<usize> = Vec::new();
+
+    for batch in batches {
+        if batch.indices.len() % 3 != 0 || batch.vertices.is_empty() {
+            continue;
+        }
+        for tri in batch.indices.chunks_exact(3) {
+            let (Some(v0), Some(v1), Some(v2)) = (
+                batch.vertices.get(tri[0] as usize),
+                batch.vertices.get(tri[1] as usize),
+                batch.vertices.get(tri[2] as usize),
+            ) else {
+                continue;
+            };
+            if !is_finite_3(v0.position) || !is_finite_3(v1.position) || !is_finite_3(v2.position) {
+                continue;
+            }
+            let avg_n = [
+                f64::from(v0.normal[0]) + f64::from(v1.normal[0]) + f64::from(v2.normal[0]),
+                f64::from(v0.normal[1]) + f64::from(v1.normal[1]) + f64::from(v2.normal[1]),
+                f64::from(v0.normal[2]) + f64::from(v1.normal[2]) + f64::from(v2.normal[2]),
+            ];
+            let n_len = sqrt_f64(avg_n[0] * avg_n[0] + avg_n[1] * avg_n[1] + avg_n[2] * avg_n[2]);
+            if !n_len.is_finite() || n_len <= 1e-6 {
+                continue;
+            }
+            let normal = [avg_n[0] / n_len, avg_n[1] / n_len, avg_n[2] / n_len];
+            let p0 = v0.position;
+            let p1 = v1.position;
+            let p2 = v2.position;
+            let centroid = [
+                (f64::from(p0[0]) + f64::from(p1[0]) + f64::from(p2[0])) / 3.0,
+                (f64::from(p0[1]) + f64::from(p1[1]) + f64::from(p2[1])) / 3.0,
+                (f64::from(p0[2]) + f64::from(p1[2]) + f64::from(p2[2])) / 3.0,
+            ];
+            let min = [
+                p0[0].min(p1[0]).min(p2[0]),
+                p0[1].min(p1[1]).min(p2[1]),
+                p0[2].min(p1[2]).min(p2[2]),
+            ];
+            let max = [
+                p0[0].max(p1[0]).max(p2[0]),
+                p0[1].max(p1[1]).max(p2[1]),
+                p0[2].max(p1[2]).max(p2[2]),
+            ];
+            let tri_idx = tris.len();
+            tris.push(AoTri {
+                verts: [p0, p1, p2],
+                normal,
+                centroid,
+                min,
+                max,
+            });
+            if normal[2] < -0.5 {
+                roof_tris.push(tri_idx);
+            }
+            let mut inserted_cells: [(i32, i32, i32); 3] = [(0, 0, 0); 3];
+            let mut inserted_len = 0usize;
+            for p in [p0, p1, p2] {
+                let cell = (
+                    (f64::from(p[0]) / CREASE_CELL_UU).floor() as i32,
+                    (f64::from(p[1]) / CREASE_CELL_UU).floor() as i32,
+                    (f64::from(p[2]) / CREASE_CELL_UU).floor() as i32,
+                );
+                if !inserted_cells[..inserted_len].contains(&cell) {
+                    inserted_cells[inserted_len] = cell;
+                    inserted_len += 1;
+                    grid.entry(cell).or_default().push(tri_idx);
+                }
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(batches.len());
+    let mut occluders: Vec<([f64; 3], f64)> = Vec::new();
+    for batch in batches {
+        let mut ao_vals = Vec::with_capacity(batch.vertices.len());
+        for v in &batch.vertices {
+            if !is_finite_3(v.position) || !is_finite_3(v.normal) {
+                ao_vals.push(1.0);
+                continue;
+            }
+            let n_raw = [
+                f64::from(v.normal[0]),
+                f64::from(v.normal[1]),
+                f64::from(v.normal[2]),
+            ];
+            let n_len = sqrt_f64(n_raw[0] * n_raw[0] + n_raw[1] * n_raw[1] + n_raw[2] * n_raw[2]);
+            if !n_len.is_finite() || n_len <= 1e-6 {
+                ao_vals.push(1.0);
+                continue;
+            }
+            let nv = [n_raw[0] / n_len, n_raw[1] / n_len, n_raw[2] / n_len];
+            let px = f64::from(v.position[0]);
+            let py = f64::from(v.position[1]);
+            let pz = f64::from(v.position[2]);
+
+            let cx = (px / CREASE_CELL_UU).floor() as i32;
+            let cy = (py / CREASE_CELL_UU).floor() as i32;
+            let cz = (pz / CREASE_CELL_UU).floor() as i32;
+
+            occluders.clear();
+            for dz in -1..=1 {
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        let Some(bucket) = grid.get(&(cx + dx, cy + dy, cz + dz)) else {
+                            continue;
+                        };
+                        for &tri_idx in bucket {
+                            let q = &tris[tri_idx];
+                            let n_dot =
+                                nv[0] * q.normal[0] + nv[1] * q.normal[1] + nv[2] * q.normal[2];
+                            if n_dot >= 0.85 {
+                                continue;
+                            }
+                            let near_vert = q.verts.iter().any(|qp| {
+                                let d0 = f64::from(qp[0]) - px;
+                                let d1 = f64::from(qp[1]) - py;
+                                let d2 = f64::from(qp[2]) - pz;
+                                d0 * d0 + d1 * d1 + d2 * d2 <= CREASE_RADIUS_SQ
+                            });
+                            let near_plane = if near_vert {
+                                true
+                            } else {
+                                let pad = PLANE_PROXIMITY_UU as f32;
+                                let in_box = v.position[0] >= q.min[0] - pad
+                                    && v.position[0] <= q.max[0] + pad
+                                    && v.position[1] >= q.min[1] - pad
+                                    && v.position[1] <= q.max[1] + pad
+                                    && v.position[2] >= q.min[2] - pad
+                                    && v.position[2] <= q.max[2] + pad;
+                                if in_box {
+                                    let plane_d = (px - q.centroid[0]) * q.normal[0]
+                                        + (py - q.centroid[1]) * q.normal[1]
+                                        + (pz - q.centroid[2]) * q.normal[2];
+                                    plane_d.abs() <= PLANE_PROXIMITY_UU
+                                } else {
+                                    false
+                                }
+                            };
+                            if !near_plane {
+                                continue;
+                            }
+                            let to_c = [
+                                q.centroid[0] - px,
+                                q.centroid[1] - py,
+                                q.centroid[2] - pz,
+                            ];
+                            let to_len = sqrt_f64(
+                                to_c[0] * to_c[0] + to_c[1] * to_c[1] + to_c[2] * to_c[2],
+                            );
+                            if !to_len.is_finite() || to_len <= 1e-3 {
+                                continue;
+                            }
+                            let front_proj =
+                                (to_c[0] * nv[0] + to_c[1] * nv[1] + to_c[2] * nv[2]) / to_len;
+                            if front_proj <= 0.08 {
+                                continue;
+                            }
+                            let angle_w = ((1.0 - n_dot.clamp(-1.0, 1.0)) * 0.5).clamp(0.0, 1.0);
+                            let occ = (angle_w * front_proj.clamp(0.0, 1.0) * 0.65).clamp(0.0, 0.35);
+                            if let Some(slot) = occluders.iter_mut().find(|(dir, _)| {
+                                dir[0] * q.normal[0] + dir[1] * q.normal[1] + dir[2] * q.normal[2]
+                                    > 0.90
+                            }) {
+                                if occ > slot.1 {
+                                    slot.1 = occ;
+                                }
+                            } else {
+                                occluders.push((q.normal, occ));
+                            }
+                        }
+                    }
+                }
+            }
+            let crease_occ: f64 = occluders.iter().map(|(_, o)| *o).sum::<f64>().min(0.48);
+
+            let mut roof_occ = 0.0f64;
+            if nv[2] > -0.25 && !roof_tris.is_empty() {
+                let mut best_dz = f64::INFINITY;
+                for &tri_idx in &roof_tris {
+                    let r = &tris[tri_idx];
+                    if v.position[0] < r.min[0]
+                        || v.position[0] > r.max[0]
+                        || v.position[1] < r.min[1]
+                        || v.position[1] > r.max[1]
+                    {
+                        continue;
+                    }
+                    let dz = r.centroid[2] - pz;
+                    if (ROOF_MIN_DZ_UU..=ROOF_MAX_DZ_UU).contains(&dz) && dz < best_dz {
+                        best_dz = dz;
+                    }
+                }
+                if best_dz.is_finite() {
+                    let t = 1.0
+                        - ((best_dz - ROOF_MIN_DZ_UU) / (ROOF_MAX_DZ_UU - ROOF_MIN_DZ_UU))
+                            .clamp(0.0, 1.0);
+                    roof_occ = 0.14 + 0.18 * t;
+                }
+            }
+
+            let total_occ = (crease_occ + roof_occ).min(1.0 - f64::from(MIN_VERTEX_AO));
+            let ao = ((1.0 - total_occ) as f32).clamp(MIN_VERTEX_AO, 1.0);
+            ao_vals.push(ao);
+        }
+        out.push(ao_vals);
+    }
+    out
+}
+
+/// One packed spatial draw cluster produced from a [`BspSurfaceBatch`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct PackedBspCluster {
+    pub packed: PackedBspBatch,
+    pub bounds: BspAabb,
+}
+
+/// Validates and packs a [`BspSurfaceBatch`] into one or more spatial frustum-culling clusters.
+///
+/// Batches whose world-space AABB exceeds [`BSP_CLUSTER_SPAN_THRESHOLD_UU`] (`4096 uu`) across more
+/// than [`BSP_CLUSTER_MIN_POLYGONS`] (`8`) polygons/triangles are partitioned deterministically by
+/// triangle centroid into [`BSP_CLUSTER_CELL_SIZE_UU`] spatial grid cells with tight per-cluster
+/// [`BspAabb`]s and zero triangle loss.
+pub fn build_spatial_clusters(
+    batch_index: usize,
+    batch: &BspSurfaceBatch,
+    lightmap_uvs: Option<&[[f32; 2]]>,
+    vertex_ao: Option<&[f32]>,
+) -> Result<Vec<PackedBspCluster>, BspDrawError> {
+    // Validate the whole batch up front so error reporting matches `pack_batch_buffers`.
+    let full = pack_batch_buffers_with_lighting(batch_index, batch, lightmap_uvs, vertex_ao)?;
+    let Some(full_bounds) = BspAabb::from_batch(batch) else {
+        return Err(BspDrawError::NonFiniteVertex {
+            batch: batch_index,
+            vertex: 0,
+        });
+    };
+    let tri_count = batch.indices.len() / 3;
+    let poly_count = batch.node_indices.len().max(tri_count);
+    if full_bounds.max_extent() <= BSP_CLUSTER_SPAN_THRESHOLD_UU
+        || poly_count <= BSP_CLUSTER_MIN_POLYGONS
+        || tri_count <= 1
+    {
+        return Ok(vec![PackedBspCluster {
+            packed: full,
+            bounds: full_bounds,
+        }]);
+    }
+
+    let cell_size = f64::from(BSP_CLUSTER_CELL_SIZE_UU);
+    let mut cells: BTreeMap<(i32, i32, i32), Vec<[u32; 3]>> = BTreeMap::new();
+    for tri in batch.indices.chunks_exact(3) {
+        let p0 = batch.vertices[tri[0] as usize].position;
+        let p1 = batch.vertices[tri[1] as usize].position;
+        let p2 = batch.vertices[tri[2] as usize].position;
+        let cx = (f64::from(p0[0]) + f64::from(p1[0]) + f64::from(p2[0])) / 3.0;
+        let cy = (f64::from(p0[1]) + f64::from(p1[1]) + f64::from(p2[1])) / 3.0;
+        let cz = (f64::from(p0[2]) + f64::from(p1[2]) + f64::from(p2[2])) / 3.0;
+        let cell = (
+            ((cx - f64::from(full_bounds.min[0])) / cell_size).floor() as i32,
+            ((cy - f64::from(full_bounds.min[1])) / cell_size).floor() as i32,
+            ((cz - f64::from(full_bounds.min[2])) / cell_size).floor() as i32,
+        );
+        cells.entry(cell).or_default().push([tri[0], tri[1], tri[2]]);
+    }
+
+    if cells.len() <= 1 {
+        return Ok(vec![PackedBspCluster {
+            packed: full,
+            bounds: full_bounds,
+        }]);
+    }
+
+    let mut clusters = Vec::with_capacity(cells.len());
+    for tris in cells.into_values() {
+        let mut remap: BTreeMap<u32, u32> = BTreeMap::new();
+        let mut vertex_bytes = Vec::new();
+        let mut index_bytes = Vec::with_capacity(tris.len() * 12);
+        let mut positions = Vec::new();
+        for tri in tris {
+            for old_idx in tri {
+                let new_idx = if let Some(&mapped) = remap.get(&old_idx) {
+                    mapped
+                } else {
+                    let mapped = remap.len() as u32;
+                    remap.insert(old_idx, mapped);
+                    let v = &batch.vertices[old_idx as usize];
+                    let lm_uv = lightmap_uvs.map_or(v.uv, |uvs| uvs[old_idx as usize]);
+                    let ao = vertex_ao.map_or(1.0, |slice| {
+                        let raw = slice[old_idx as usize];
+                        if raw.is_finite() {
+                            raw.clamp(MIN_VERTEX_AO, 1.0)
+                        } else {
+                            1.0
+                        }
+                    });
+                    pack_vertex_full(v, lm_uv, ao, &mut vertex_bytes);
+                    positions.push(v.position);
+                    mapped
+                };
+                index_bytes.extend_from_slice(&new_idx.to_le_bytes());
+            }
+        }
+        let bounds = BspAabb::from_positions(positions).unwrap_or(full_bounds);
+        clusters.push(PackedBspCluster {
+            packed: PackedBspBatch {
+                vertex_count: u32::try_from(remap.len()).unwrap_or(u32::MAX),
+                index_count: u32::try_from(index_bytes.len() / 4).unwrap_or(u32::MAX),
+                vertex_bytes,
+                index_bytes,
+            },
+            bounds,
+        });
+    }
+    Ok(clusters)
+}
+
 /// Summary statistics recorded by [`BspRenderer::from_batches`].
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1131,6 +2328,24 @@ pub struct BspUploadStats {
     pub fallback_diffuse_batches: usize,
     pub normal_maps: usize,
     pub texture_bytes: u64,
+    /// Number of texture uploads avoided by reusing an identical cached [`wgpu::TextureView`].
+    pub textures_deduplicated: usize,
+    /// Number of native compressed BC1/BC3 (`PF_DXT1` / `PF_DXT5`) textures uploaded directly.
+    pub bc_textures_uploaded: usize,
+    /// Number of unique baked lightmap coefficient textures uploaded.
+    pub lightmap_textures: usize,
+    /// Number of unique baked shadowmap textures uploaded.
+    pub shadowmap_textures: usize,
+    /// Total GPU draw clusters uploaded (greater than source batches when oversized batches split).
+    pub spatial_clusters: usize,
+}
+
+struct GpuBspMaterialSlot {
+    material_buffer: Arc<wgpu::Buffer>,
+    tint: [f32; 3],
+    effective_normal_strength: f32,
+    sun_occluded: bool,
+    ao_strength: f32,
 }
 
 struct GpuBspBatch {
@@ -1138,11 +2353,17 @@ struct GpuBspBatch {
     index_buffer: wgpu::Buffer,
     index_count: u32,
     two_sided: bool,
-    material_group: wgpu::BindGroup,
-    material_buffer: wgpu::Buffer,
-    tint: [f32; 3],
-    effective_normal_strength: f32,
-    sun_occluded: bool,
+    source_batch_index: usize,
+    material_group: Arc<wgpu::BindGroup>,
+    lighting_group: Arc<wgpu::BindGroup>,
+    lighting_id: u32,
+    bounds: BspAabb,
+}
+
+#[derive(Debug, Default)]
+struct BspCullState {
+    frustum: Option<Frustum>,
+    last_stats: BspCullStats,
 }
 
 /// Self-contained `wgpu 30.0.1` renderer for UE3 BSP brush surface batches.
@@ -1155,7 +2376,10 @@ pub struct BspRenderer {
     lighting_buffer: wgpu::Buffer,
     lights_buffer: wgpu::Buffer,
     globals_group: wgpu::BindGroup,
+    materials: Vec<GpuBspMaterialSlot>,
     batches: Vec<GpuBspBatch>,
+    texture_cache: BTreeMap<BspTextureCacheKey, Arc<wgpu::TextureView>>,
+    cull_state: Mutex<BspCullState>,
     stats: BspUploadStats,
     dynamic_light_count: usize,
 }
@@ -1165,6 +2389,11 @@ impl BspRenderer {
     ///
     /// Pipelines target `format` (8-bit RGBA or BGRA) and `Depth32Float` with reverse-Z
     /// `CompareFunction::Greater` and `FrontFace::Ccw`, matching [`crate::render::SceneRenderer`].
+    /// Identical diffuse/normal/lightmap/shadowmap textures are deduplicated in a deterministic
+    /// [`BTreeMap`] cache (uploading native BC1/BC3 blocks whenever `TEXTURE_COMPRESSION_BC` is
+    /// enabled on `device`, with clean CPU RGBA8 fallback otherwise), oversized batches spanning
+    /// `> 4096 uu` across `> 8` polygons split into tight spatial clusters, and [`Self::draw`] /
+    /// [`Self::draw_bound`] automatically frustum-cull against the camera's `view_proj` matrix.
     pub fn from_batches<F>(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -1181,34 +2410,63 @@ impl BspRenderer {
 
         let max_buffer = device.limits().max_buffer_size;
         let max_dim = device.limits().max_texture_dimension_2d;
+        let supports_bc = device
+            .features()
+            .contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
 
-        // Pre-validate every batch and material before creating GPU resources.
-        let mut prepared = Vec::with_capacity(batches.len());
+        // Collect non-empty batches for global geometric vertex AO calculation.
         let mut stats = BspUploadStats::default();
+        let mut non_empty: Vec<(usize, &BspSurfaceBatch)> = Vec::with_capacity(batches.len());
         for (i, batch) in batches.iter().enumerate() {
             if batch.indices.is_empty() || batch.vertices.is_empty() {
                 stats.empty_batches_skipped += 1;
                 continue;
             }
-            let packed = pack_batch_buffers(i, batch)?;
-            if packed.vertex_bytes.len() as u64 > max_buffer {
-                return Err(BspDrawError::BufferTooLarge {
-                    what: "vertex",
-                    bytes: packed.vertex_bytes.len() as u64,
-                    limit: max_buffer,
-                });
-            }
-            if packed.index_bytes.len() as u64 > max_buffer {
-                return Err(BspDrawError::BufferTooLarge {
-                    what: "index",
-                    bytes: packed.index_bytes.len() as u64,
-                    limit: max_buffer,
-                });
-            }
+            non_empty.push((i, batch));
+        }
+        let batch_refs: Vec<&BspSurfaceBatch> = non_empty.iter().map(|&(_, b)| b).collect();
+        let vertex_aos = compute_bsp_vertex_ao(&batch_refs);
+
+        // Pre-validate every batch, spatial cluster, material, and lightmap before creating GPU objects.
+        let mut prepared = Vec::with_capacity(non_empty.len());
+        for ((orig_i, batch), ao) in non_empty.into_iter().zip(vertex_aos.iter()) {
             let mat = resolve_material(batch.material_path.as_deref());
-            // Validate tint/strength upfront (actual normal_strength may be zeroed if no usable normal mip).
-            let _ = pack_material_uniform(mat.tint, mat.normal_strength)?;
-            prepared.push((batch.two_sided, packed, mat));
+            // Validate material and optional lightmap/shadowmap parameters upfront.
+            let _ = pack_material_uniform_full(
+                mat.tint,
+                mat.normal_strength,
+                mat.sun_occluded,
+                mat.ambient_occlusion_strength,
+            )?;
+            if let Some(lm) = &mat.lightmap {
+                lm.validate()?;
+            }
+            if let Some(sm) = &mat.shadowmap {
+                sm.validate()?;
+            }
+            let clusters = build_spatial_clusters(
+                orig_i,
+                batch,
+                mat.lightmap_uvs.as_deref(),
+                Some(ao.as_slice()),
+            )?;
+            for cluster in &clusters {
+                if cluster.packed.vertex_bytes.len() as u64 > max_buffer {
+                    return Err(BspDrawError::BufferTooLarge {
+                        what: "vertex",
+                        bytes: cluster.packed.vertex_bytes.len() as u64,
+                        limit: max_buffer,
+                    });
+                }
+                if cluster.packed.index_bytes.len() as u64 > max_buffer {
+                    return Err(BspDrawError::BufferTooLarge {
+                        what: "index",
+                        bytes: cluster.packed.index_bytes.len() as u64,
+                        limit: max_buffer,
+                    });
+                }
+            }
+            prepared.push((batch.two_sided, clusters, mat));
         }
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1236,6 +2494,12 @@ impl BspRenderer {
             },
             count: None,
         };
+        let sampler_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            count: None,
+        };
 
         let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("bsp globals"),
@@ -1250,19 +2514,28 @@ impl BspRenderer {
             entries: &[
                 texture_entry(0),
                 texture_entry(1),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
+                sampler_entry(2),
                 uniform_entry(3, wgpu::ShaderStages::FRAGMENT),
+            ],
+        });
+        let lightmap_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("bsp lightmap"),
+            entries: &[
+                texture_entry(0),
+                texture_entry(1),
+                texture_entry(2),
+                sampler_entry(3),
+                uniform_entry(4, wgpu::ShaderStages::FRAGMENT),
             ],
         });
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("bsp pipeline layout"),
-            bind_group_layouts: &[Some(&globals_layout), Some(&material_layout)],
+            bind_group_layouts: &[
+                Some(&globals_layout),
+                Some(&material_layout),
+                Some(&lightmap_layout),
+            ],
             immediate_size: 0,
         });
 
@@ -1284,7 +2557,9 @@ impl BspRenderer {
                         attributes: &wgpu::vertex_attr_array![
                             0 => Float32x3,
                             1 => Float32x3,
-                            2 => Float32x2
+                            2 => Float32x2,
+                            3 => Float32x2,
+                            4 => Float32
                         ],
                     })],
                 },
@@ -1368,82 +2643,189 @@ impl BspRenderer {
             anisotropy_clamp: 8,
             ..Default::default()
         });
+        let lm_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("bsp lightmap sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp: 1,
+            ..Default::default()
+        });
 
-        let fallback_grey = upload_rgba(device, queue, "bsp fallback grey", &[(1, 1, &GREY[..])], true)
-            .create_view(&Default::default());
-        let fallback_normal = upload_rgba(
-            device,
-            queue,
-            "bsp fallback normal",
-            &[(1, 1, &FLAT_NORMAL[..])],
-            false,
-        )
-        .create_view(&Default::default());
+        let fallback_grey = Arc::new(
+            upload_rgba(device, queue, "bsp fallback grey", &[(1, 1, &GREY[..])], true)
+                .create_view(&Default::default()),
+        );
+        let fallback_normal = Arc::new(
+            upload_rgba(
+                device,
+                queue,
+                "bsp fallback normal",
+                &[(1, 1, &FLAT_NORMAL[..])],
+                false,
+            )
+            .create_view(&Default::default()),
+        );
+        let fallback_black = Arc::new(
+            upload_rgba(
+                device,
+                queue,
+                "bsp fallback black lightmap",
+                &[(1, 1, &BLACK_LINEAR[..])],
+                false,
+            )
+            .create_view(&Default::default()),
+        );
+        let fallback_white = Arc::new(
+            upload_rgba(
+                device,
+                queue,
+                "bsp fallback white shadowmap",
+                &[(1, 1, &WHITE_LINEAR[..])],
+                false,
+            )
+            .create_view(&Default::default()),
+        );
 
+        let default_lm_bytes = pack_lightmap_uniform(None, None, false, false)?;
+        let default_lm_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("bsp default lightmap uniform"),
+            contents: &default_lm_bytes,
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
+        let default_lighting_group = Arc::new(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bsp default lightmap group"),
+            layout: &lightmap_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::TextureView(&fallback_black),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&fallback_black),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&fallback_white),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&lm_sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: default_lm_buffer.as_entire_binding(),
+                },
+            ],
+        }));
+
+        let mut texture_cache: BTreeMap<BspTextureCacheKey, Arc<wgpu::TextureView>> = BTreeMap::new();
+        let mut material_slots = Vec::with_capacity(prepared.len());
         let mut gpu_batches = Vec::with_capacity(prepared.len());
-        for (two_sided, packed, mat) in prepared {
-            let diffuse_view = match &mat.diffuse {
-                Some(tex) => {
-                    let chain = usable_mip_chain(tex, max_dim);
-                    if chain.is_empty() {
-                        stats.fallback_diffuse_batches += 1;
-                        fallback_grey.clone()
-                    } else {
-                        let levels: Vec<(u32, u32, &[u8])> = chain
-                            .iter()
-                            .map(|&idx| {
-                                let m = &tex.mips[idx];
-                                (m.width, m.height, m.rgba.as_slice())
-                            })
-                            .collect();
-                        stats.texture_bytes +=
-                            levels.iter().map(|l| l.2.len() as u64).sum::<u64>();
-                        stats.diffuse_textures += 1;
-                        upload_rgba(device, queue, "bsp diffuse", &levels, true)
-                            .create_view(&Default::default())
+        let mut next_lighting_id = 1u32;
+
+        for (source_batch_index, (two_sided, clusters, mat)) in prepared.into_iter().enumerate() {
+            let diffuse_outcome = if let Some(gpu_tex) = &mat.diffuse_gpu {
+                upload_or_reuse_gpu(
+                    device,
+                    queue,
+                    &mut texture_cache,
+                    "bsp diffuse",
+                    gpu_tex,
+                    max_dim,
+                    true,
+                    supports_bc,
+                )
+            } else if let Some(tex) = &mat.diffuse {
+                upload_or_reuse_rgba(
+                    device,
+                    queue,
+                    &mut texture_cache,
+                    "bsp diffuse",
+                    tex,
+                    max_dim,
+                    true,
+                )
+            } else {
+                None
+            };
+            let diffuse_view = match diffuse_outcome {
+                Some(TextureUploadOutcome::Uploaded { view, bytes, is_bc }) => {
+                    stats.texture_bytes += bytes;
+                    stats.diffuse_textures += 1;
+                    if is_bc {
+                        stats.bc_textures_uploaded += 1;
                     }
+                    view
+                }
+                Some(TextureUploadOutcome::Reused(view)) => {
+                    stats.textures_deduplicated += 1;
+                    view
                 }
                 None => {
                     stats.fallback_diffuse_batches += 1;
-                    fallback_grey.clone()
+                    Arc::clone(&fallback_grey)
                 }
             };
 
-            let (normal_view, effective_normal_strength) = match &mat.normal_map {
-                Some(tex) => {
-                    let chain = usable_mip_chain(tex, max_dim);
-                    if chain.is_empty() {
-                        (fallback_normal.clone(), 0.0)
-                    } else {
-                        let levels: Vec<(u32, u32, &[u8])> = chain
-                            .iter()
-                            .map(|&idx| {
-                                let m = &tex.mips[idx];
-                                (m.width, m.height, m.rgba.as_slice())
-                            })
-                            .collect();
-                        stats.texture_bytes +=
-                            levels.iter().map(|l| l.2.len() as u64).sum::<u64>();
-                        stats.normal_maps += 1;
-                        let view = upload_rgba(device, queue, "bsp normal", &levels, false)
-                            .create_view(&Default::default());
-                        (view, mat.normal_strength)
+            let normal_outcome = if let Some(gpu_tex) = &mat.normal_gpu {
+                upload_or_reuse_gpu(
+                    device,
+                    queue,
+                    &mut texture_cache,
+                    "bsp normal",
+                    gpu_tex,
+                    max_dim,
+                    false,
+                    supports_bc,
+                )
+            } else if let Some(tex) = &mat.normal_map {
+                upload_or_reuse_rgba(
+                    device,
+                    queue,
+                    &mut texture_cache,
+                    "bsp normal",
+                    tex,
+                    max_dim,
+                    false,
+                )
+            } else {
+                None
+            };
+            let (normal_view, effective_normal_strength) = match normal_outcome {
+                Some(TextureUploadOutcome::Uploaded { view, bytes, is_bc }) => {
+                    stats.texture_bytes += bytes;
+                    stats.normal_maps += 1;
+                    if is_bc {
+                        stats.bc_textures_uploaded += 1;
                     }
+                    (view, mat.normal_strength)
                 }
-                None => (fallback_normal.clone(), 0.0),
+                Some(TextureUploadOutcome::Reused(view)) => {
+                    stats.textures_deduplicated += 1;
+                    (view, mat.normal_strength)
+                }
+                None => (Arc::clone(&fallback_normal), 0.0),
             };
 
-            let mat_bytes = pack_material_uniform_with_flags(
+            let mat_bytes = pack_material_uniform_full(
                 mat.tint,
                 effective_normal_strength,
                 mat.sun_occluded,
+                mat.ambient_occlusion_strength,
             )?;
-            let mat_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("bsp material uniform"),
-                contents: &mat_bytes,
-                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            });
-            let material_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            let mat_buffer = Arc::new(device.create_buffer_init(
+                &wgpu::util::BufferInitDescriptor {
+                    label: Some("bsp material uniform"),
+                    contents: &mat_bytes,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                },
+            ));
+            let material_group = Arc::new(device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("bsp material"),
                 layout: &material_layout,
                 entries: &[
@@ -1464,36 +2846,153 @@ impl BspRenderer {
                         resource: mat_buffer.as_entire_binding(),
                     },
                 ],
-            });
+            }));
 
-            let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("bsp vertices"),
-                contents: &packed.vertex_bytes,
-                usage: wgpu::BufferUsages::VERTEX,
-            });
-            let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("bsp indices"),
-                contents: &packed.index_bytes,
-                usage: wgpu::BufferUsages::INDEX,
-            });
+            let (lighting_group, lighting_id) =
+                if mat.lightmap.is_some() || mat.shadowmap.is_some() {
+                    let mut upload_lm_tex =
+                        |tex_opt: Option<&GpuTexture>, label: &str, is_shadow: bool| {
+                            let Some(tex) = tex_opt else {
+                                return None;
+                            };
+                            match upload_or_reuse_gpu(
+                                device,
+                                queue,
+                                &mut texture_cache,
+                                label,
+                                tex,
+                                max_dim,
+                                false,
+                                supports_bc,
+                            ) {
+                                Some(TextureUploadOutcome::Uploaded { view, bytes, is_bc }) => {
+                                    stats.texture_bytes += bytes;
+                                    if is_shadow {
+                                        stats.shadowmap_textures += 1;
+                                    } else {
+                                        stats.lightmap_textures += 1;
+                                    }
+                                    if is_bc {
+                                        stats.bc_textures_uploaded += 1;
+                                    }
+                                    Some(view)
+                                }
+                                Some(TextureUploadOutcome::Reused(view)) => {
+                                    stats.textures_deduplicated += 1;
+                                    Some(view)
+                                }
+                                None => None,
+                            }
+                        };
+                    let c0 = upload_lm_tex(
+                        mat.lightmap.as_ref().and_then(|lm| lm.coeff_0.as_ref()),
+                        "bsp lightmap c0",
+                        false,
+                    );
+                    let c1 = upload_lm_tex(
+                        mat.lightmap.as_ref().and_then(|lm| lm.coeff_1.as_ref()),
+                        "bsp lightmap c1",
+                        false,
+                    );
+                    let sm = upload_lm_tex(
+                        mat.shadowmap.as_ref().map(|s| &s.texture),
+                        "bsp shadowmap",
+                        true,
+                    );
+                    let has_lm_tex = c0.is_some() || c1.is_some();
+                    let has_sm_tex = sm.is_some();
+                    if has_lm_tex || has_sm_tex {
+                        let lm_bytes = pack_lightmap_uniform(
+                            mat.lightmap.as_ref(),
+                            mat.shadowmap.as_ref(),
+                            has_lm_tex,
+                            has_sm_tex,
+                        )?;
+                        let lm_buf =
+                            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                                label: Some("bsp lightmap uniform"),
+                                contents: &lm_bytes,
+                                usage: wgpu::BufferUsages::UNIFORM,
+                            });
+                        let c0_view = c0.unwrap_or_else(|| Arc::clone(&fallback_black));
+                        let c1_view = c1.unwrap_or_else(|| Arc::clone(&fallback_black));
+                        let sm_view = sm.unwrap_or_else(|| Arc::clone(&fallback_white));
+                        let grp = Arc::new(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                            label: Some("bsp lightmap group"),
+                            layout: &lightmap_layout,
+                            entries: &[
+                                wgpu::BindGroupEntry {
+                                    binding: 0,
+                                    resource: wgpu::BindingResource::TextureView(&c0_view),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 1,
+                                    resource: wgpu::BindingResource::TextureView(&c1_view),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 2,
+                                    resource: wgpu::BindingResource::TextureView(&sm_view),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 3,
+                                    resource: wgpu::BindingResource::Sampler(&lm_sampler),
+                                },
+                                wgpu::BindGroupEntry {
+                                    binding: 4,
+                                    resource: lm_buf.as_entire_binding(),
+                                },
+                            ],
+                        }));
+                        let id = next_lighting_id;
+                        next_lighting_id = next_lighting_id.saturating_add(1);
+                        (grp, id)
+                    } else {
+                        (Arc::clone(&default_lighting_group), 0)
+                    }
+                } else {
+                    (Arc::clone(&default_lighting_group), 0)
+                };
 
-            stats.batches_uploaded += 1;
-            stats.vertices += u64::from(packed.vertex_count);
-            stats.triangles += u64::from(packed.index_count / 3);
-            stats.vertex_bytes += packed.vertex_bytes.len() as u64;
-            stats.index_bytes += packed.index_bytes.len() as u64;
-
-            gpu_batches.push(GpuBspBatch {
-                vertex_buffer,
-                index_buffer,
-                index_count: packed.index_count,
-                two_sided,
-                material_group,
+            material_slots.push(GpuBspMaterialSlot {
                 material_buffer: mat_buffer,
                 tint: mat.tint,
                 effective_normal_strength,
                 sun_occluded: mat.sun_occluded,
+                ao_strength: mat.ambient_occlusion_strength,
             });
+
+            stats.batches_uploaded += 1;
+            for cluster in clusters {
+                let vertex_buffer =
+                    device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("bsp vertices"),
+                        contents: &cluster.packed.vertex_bytes,
+                        usage: wgpu::BufferUsages::VERTEX,
+                    });
+                let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("bsp indices"),
+                    contents: &cluster.packed.index_bytes,
+                    usage: wgpu::BufferUsages::INDEX,
+                });
+
+                stats.spatial_clusters += 1;
+                stats.vertices += u64::from(cluster.packed.vertex_count);
+                stats.triangles += u64::from(cluster.packed.index_count / 3);
+                stats.vertex_bytes += cluster.packed.vertex_bytes.len() as u64;
+                stats.index_bytes += cluster.packed.index_bytes.len() as u64;
+
+                gpu_batches.push(GpuBspBatch {
+                    vertex_buffer,
+                    index_buffer,
+                    index_count: cluster.packed.index_count,
+                    two_sided,
+                    source_batch_index,
+                    material_group: Arc::clone(&material_group),
+                    lighting_group: Arc::clone(&lighting_group),
+                    lighting_id,
+                    bounds: cluster.bounds,
+                });
+            }
         }
 
         Ok(Self {
@@ -1505,7 +3004,10 @@ impl BspRenderer {
             lighting_buffer,
             lights_buffer,
             globals_group,
+            materials: material_slots,
             batches: gpu_batches,
+            texture_cache,
+            cull_state: Mutex::new(BspCullState::default()),
             stats,
             dynamic_light_count: 0,
         })
@@ -1553,41 +3055,42 @@ impl BspRenderer {
         self.dynamic_light_count
     }
 
-    /// Updates `sun_occluded` on uploaded batch `batch_index` (occluding direct sun diffuse +
-    /// specular on indoor BSP floors/walls). Returns `true` if `batch_index` is in bounds.
+    /// Updates `sun_occluded` on uploaded source batch `batch_index` (occluding direct sun diffuse +
+    /// specular on all spatial clusters belonging to that batch). Returns `true` if `batch_index` is in bounds.
     pub fn set_batch_sun_occluded(&mut self, batch_index: usize, sun_occluded: bool) -> bool {
-        let Some(batch) = self.batches.get_mut(batch_index) else {
+        let Some(slot) = self.materials.get_mut(batch_index) else {
             return false;
         };
-        if batch.sun_occluded == sun_occluded {
+        if slot.sun_occluded == sun_occluded {
             return true;
         }
-        batch.sun_occluded = sun_occluded;
-        if let Ok(bytes) = pack_material_uniform_with_flags(
-            batch.tint,
-            batch.effective_normal_strength,
-            batch.sun_occluded,
+        slot.sun_occluded = sun_occluded;
+        if let Ok(bytes) = pack_material_uniform_full(
+            slot.tint,
+            slot.effective_normal_strength,
+            slot.sun_occluded,
+            slot.ao_strength,
         ) {
-            self.queue.write_buffer(&batch.material_buffer, 0, &bytes);
+            self.queue.write_buffer(&slot.material_buffer, 0, &bytes);
         }
         true
     }
 
     /// Bulk-updates `sun_occluded` across uploaded BSP batches (`false` for indices beyond `occluded`).
     pub fn set_batches_sun_occluded(&mut self, occluded: &[bool]) {
-        for i in 0..self.batches.len() {
+        for i in 0..self.materials.len() {
             let flag = occluded.get(i).copied().unwrap_or(false);
             let _ = self.set_batch_sun_occluded(i, flag);
         }
     }
 
-    /// Returns whether uploaded batch `batch_index` currently occludes direct sunlight.
+    /// Returns whether uploaded source batch `batch_index` currently occludes direct sunlight.
     pub fn batch_sun_occluded(&self, batch_index: usize) -> Option<bool> {
-        self.batches.get(batch_index).map(|b| b.sun_occluded)
+        self.materials.get(batch_index).map(|m| m.sun_occluded)
     }
 
-    /// Writes `camera` and `lighting` uniforms to the GPU without recording draw calls.
-    /// Useful when calling [`BspRenderer::draw_bound`] inside a render pass.
+    /// Writes `camera` and `lighting` uniforms to the GPU and extracts the camera's clip-space
+    /// frustum planes so subsequent [`BspRenderer::draw_bound`] calls automatically frustum-cull.
     pub fn write_uniforms(
         &self,
         camera: &BspCameraUniform,
@@ -1598,10 +3101,15 @@ impl BspRenderer {
         self.queue.write_buffer(&self.camera_buffer, 0, &cam_bytes);
         self.queue
             .write_buffer(&self.lighting_buffer, 0, &light_bytes);
+        let frustum = extract_frustum(&camera.view_proj);
+        if let Ok(mut state) = self.cull_state.lock() {
+            state.frustum = Some(frustum);
+        }
         Ok(())
     }
 
-    /// Validates and uploads `camera` and `lighting` uniforms, then draws every BSP batch into `pass`.
+    /// Validates and uploads `camera` and `lighting` uniforms, then draws every frustum-visible
+    /// BSP batch/cluster into `pass`.
     ///
     /// Designed to be called inside [`crate::render::SceneRenderer::encode_with`]'s `world` callback
     /// on the scene pass (`Depth32Float`, reverse-Z `CompareFunction::Greater`).
@@ -1611,20 +3119,65 @@ impl BspRenderer {
         camera: &BspCameraUniform,
         lighting: &BspLightingUniform,
     ) -> Result<(), BspDrawError> {
-        self.write_uniforms(camera, lighting)?;
-        self.draw_bound(pass);
+        let _ = self.draw_frustum_culled(pass, camera, lighting)?;
         Ok(())
     }
 
-    /// Records draw calls for all uploaded BSP batches using the uniforms last written by
-    /// [`BspRenderer::write_uniforms`] or [`BspRenderer::draw`].
+    /// Validates and uploads `camera` and `lighting` uniforms, draws every frustum-visible BSP
+    /// batch/cluster into `pass`, and returns the frame's [`BspCullStats`].
+    pub fn draw_frustum_culled(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        camera: &BspCameraUniform,
+        lighting: &BspLightingUniform,
+    ) -> Result<BspCullStats, BspDrawError> {
+        self.write_uniforms(camera, lighting)?;
+        let frustum = extract_frustum(&camera.view_proj);
+        Ok(self.draw_bound_with_frustum(pass, Some(&frustum)))
+    }
+
+    /// Records draw calls for all frustum-visible BSP batches using the uniforms and frustum last
+    /// written by [`BspRenderer::write_uniforms`] or [`BspRenderer::draw`].
     pub fn draw_bound(&self, pass: &mut wgpu::RenderPass<'_>) {
+        let frustum = self.cull_state.lock().ok().and_then(|s| s.frustum);
+        let _ = self.draw_bound_with_frustum(pass, frustum.as_ref());
+    }
+
+    /// Records draw calls for BSP batches intersecting `frustum` (or all batches when `frustum` is
+    /// `None`), updating and returning [`BspCullStats`].
+    pub fn draw_bound_with_frustum(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        frustum: Option<&Frustum>,
+    ) -> BspCullStats {
+        let mut cull = BspCullStats {
+            total_batches: self.batches.len(),
+            ..BspCullStats::default()
+        };
         if self.batches.is_empty() {
-            return;
+            if let Ok(mut state) = self.cull_state.lock() {
+                state.last_stats = cull;
+            }
+            return cull;
         }
-        pass.set_bind_group(0, &self.globals_group, &[]);
+        let mut globals_bound = false;
         let mut bound_two_sided: Option<bool> = None;
+        let mut bound_material: Option<usize> = None;
+        let mut bound_lighting: Option<u32> = None;
+
         for batch in &self.batches {
+            let tris = u64::from(batch.index_count / 3);
+            if let Some(f) = frustum
+                && !batch.bounds.intersects_frustum(f)
+            {
+                cull.culled_batches += 1;
+                cull.culled_triangles += tris;
+                continue;
+            }
+            if !globals_bound {
+                pass.set_bind_group(0, &self.globals_group, &[]);
+                globals_bound = true;
+            }
             if bound_two_sided != Some(batch.two_sided) {
                 let pipeline = if batch.two_sided {
                     &self.pipeline_two_sided
@@ -1634,14 +3187,71 @@ impl BspRenderer {
                 pass.set_pipeline(pipeline);
                 bound_two_sided = Some(batch.two_sided);
             }
-            pass.set_bind_group(1, &batch.material_group, &[]);
+            if bound_material != Some(batch.source_batch_index) {
+                pass.set_bind_group(1, batch.material_group.as_ref(), &[]);
+                bound_material = Some(batch.source_batch_index);
+            }
+            if bound_lighting != Some(batch.lighting_id) {
+                pass.set_bind_group(2, batch.lighting_group.as_ref(), &[]);
+                bound_lighting = Some(batch.lighting_id);
+            }
             pass.set_vertex_buffer(0, batch.vertex_buffer.slice(..));
             pass.set_index_buffer(batch.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(0..batch.index_count, 0, 0..1);
+            cull.drawn_batches += 1;
+            cull.drawn_triangles += tris;
         }
+
+        if let Ok(mut state) = self.cull_state.lock() {
+            state.last_stats = cull;
+        }
+        cull
     }
 
-    /// Number of non-empty GPU batches uploaded.
+    /// Evaluates frustum culling against all uploaded BSP draw clusters without recording GPU draw
+    /// calls (pure CPU telemetry/testing helper).
+    pub fn cull_against_frustum(&self, frustum: &Frustum) -> BspCullStats {
+        let mut cull = BspCullStats {
+            total_batches: self.batches.len(),
+            ..BspCullStats::default()
+        };
+        for batch in &self.batches {
+            let tris = u64::from(batch.index_count / 3);
+            if batch.bounds.intersects_frustum(frustum) {
+                cull.drawn_batches += 1;
+                cull.drawn_triangles += tris;
+            } else {
+                cull.culled_batches += 1;
+                cull.culled_triangles += tris;
+            }
+        }
+        cull
+    }
+
+    /// Frustum-culling counts recorded on the most recent draw call.
+    pub fn last_cull_stats(&self) -> BspCullStats {
+        self.cull_state
+            .lock()
+            .map(|s| s.last_stats)
+            .unwrap_or_default()
+    }
+
+    /// Tight world-space AABBs for every uploaded BSP draw cluster.
+    pub fn batch_bounds(&self) -> Vec<BspAabb> {
+        self.batches.iter().map(|b| b.bounds).collect()
+    }
+
+    /// Number of unique GPU texture views held in the renderer's deduplication cache.
+    pub fn texture_cache_len(&self) -> usize {
+        self.texture_cache.len()
+    }
+
+    /// Number of non-empty source material batches uploaded before spatial clustering.
+    pub fn source_batch_count(&self) -> usize {
+        self.materials.len()
+    }
+
+    /// Number of GPU draw batches/clusters uploaded.
     pub fn batch_count(&self) -> usize {
         self.batches.len()
     }

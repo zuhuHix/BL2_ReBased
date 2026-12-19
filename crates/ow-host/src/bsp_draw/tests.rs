@@ -581,3 +581,676 @@ fn bsp_uniforms_pack_shared_fog_params_and_rim_color() {
         Err(BspDrawError::InvalidLighting(_))
     ));
 }
+
+/// Builds a synthetic `PF_DXT1` or `PF_DXT5` `GpuTexture` through `PackageBuilder` +
+/// `ow_assets::texture::read_texture_for_gpu`.
+fn synthetic_bc_gpu_texture(
+    name: &str,
+    format_name: &str,
+    mips: &[(&[u8], u32, u32)],
+) -> GpuTexture {
+    let mut b = PackageBuilder::new_empty();
+    b.names(["None"]);
+    let class = b.add_import("Core", "Class", 0, "Texture2D");
+    let mut payload = words(&[0]);
+    let detail = b.fname("EPixelFormat", 0);
+    let value = b.fname(format_name, 0);
+    payload.extend(b.tag_detail("Format", "ByteProperty", &detail, &value));
+    payload.extend(b.none());
+    payload.extend(vec![0u8; 16]);
+    payload.extend(words(&[mips.len() as u32]));
+    for &(data, w, h) in mips {
+        let len = data.len() as u32;
+        payload.extend(words(&[0, len, len, 0]));
+        payload.extend_from_slice(data);
+        payload.extend(words(&[w, h]));
+    }
+    b.add_export(class, name, payload);
+    let package = Package::from_decoded(Default::default(), "synth_bc".into(), b.build()).unwrap();
+    ow_assets::texture::read_texture_for_gpu(&package, 1, 4, &NoArrayTypes, std::path::Path::new("."))
+        .unwrap()
+}
+
+fn headless_with_bc() -> Option<(wgpu::Device, wgpu::Queue, Errors)> {
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        ..Default::default()
+    }))
+    .ok()
+    .or_else(|| {
+        block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            force_fallback_adapter: true,
+            ..Default::default()
+        }))
+        .ok()
+    })?;
+    if !adapter
+        .features()
+        .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+    {
+        return None;
+    }
+    let desc = wgpu::DeviceDescriptor {
+        required_features: wgpu::Features::TEXTURE_COMPRESSION_BC,
+        ..Default::default()
+    };
+    let (device, queue) = block_on(adapter.request_device(&desc)).ok()?;
+    let errors = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = std::sync::Arc::clone(&errors);
+    device.on_uncaptured_error(std::sync::Arc::new(move |e: wgpu::Error| {
+        if let Ok(mut list) = sink.lock() {
+            list.push(e.to_string());
+        }
+    }));
+    Some((device, queue, errors))
+}
+
+fn make_quad_batch(
+    positions: [[f32; 3]; 4],
+    normal: [f32; 3],
+    uvs: [[f32; 2]; 4],
+    two_sided: bool,
+) -> BspSurfaceBatch {
+    let base = build_surface_batches(&build_wall_model(false), &BspBatchOptions::default())
+        .unwrap()
+        .remove(0);
+    let mut b = base;
+    b.vertices = (0..4)
+        .map(|i| {
+            let mut v = b.vertices[0];
+            v.position = positions[i];
+            v.normal = normal;
+            v.uv = uvs[i];
+            v
+        })
+        .collect();
+    // Reverse-UE3 CCW winding facing normal.
+    b.indices = vec![0, 2, 1, 0, 3, 2];
+    b.two_sided = two_sided;
+    b.node_indices = vec![0];
+    b
+}
+
+#[test]
+fn bsp_frustum_extraction_reverse_z_infinite_and_finite_culls_without_false_culls() {
+    use crate::frame::{perspective_reverse_z, view_matrix};
+
+    // Infinite reverse-Z camera at origin looking along +X (Y right, Z up).
+    let cam = FlyCamera::at([0.0, 0.0, 0.0], Rotator::default());
+    let vp_inf = cam.view_projection(1280, 720).unwrap();
+    let f_inf = extract_frustum(&vp_inf);
+
+    // In-frustum AABB passes.
+    let in_front = BspAabb {
+        min: [200.0, -50.0, -50.0],
+        max: [300.0, 50.0, 50.0],
+    };
+    assert!(in_front.intersects_frustum(&f_inf));
+
+    // Very distant AABB MUST NOT false-cull under infinite reverse-Z!
+    let very_far = BspAabb {
+        min: [80_000.0, -200.0, -200.0],
+        max: [82_000.0, 200.0, 200.0],
+    };
+    assert!(
+        very_far.intersects_frustum(&f_inf),
+        "infinite reverse-Z frustum must never false-cull distant geometry"
+    );
+
+    // Behind-camera AABB culls.
+    let behind = BspAabb {
+        min: [-500.0, -50.0, -50.0],
+        max: [-200.0, 50.0, 50.0],
+    };
+    assert!(!behind.intersects_frustum(&f_inf));
+
+    // Strictly off-left (-Y), off-right (+Y), off-bottom (-Z), off-top (+Z) cull.
+    let off_left = BspAabb {
+        min: [200.0, -2_000.0, -50.0],
+        max: [300.0, -1_000.0, 50.0],
+    };
+    let off_right = BspAabb {
+        min: [200.0, 1_000.0, -50.0],
+        max: [300.0, 2_000.0, 50.0],
+    };
+    let off_bottom = BspAabb {
+        min: [200.0, -50.0, -2_000.0],
+        max: [300.0, 50.0, -1_000.0],
+    };
+    let off_top = BspAabb {
+        min: [200.0, -50.0, 1_000.0],
+        max: [300.0, 50.0, 2_000.0],
+    };
+    assert!(!off_left.intersects_frustum(&f_inf));
+    assert!(!off_right.intersects_frustum(&f_inf));
+    assert!(!off_bottom.intersects_frustum(&f_inf));
+    assert!(!off_top.intersects_frustum(&f_inf));
+
+    // Partially overlapping AABB straddling the left frustum edge passes.
+    let overlapping = BspAabb {
+        min: [200.0, -2_000.0, -50.0],
+        max: [300.0, 0.0, 50.0],
+    };
+    assert!(overlapping.intersects_frustum(&f_inf));
+
+    // Finite reverse-Z frustum (near = 10, far = 5_000) culls both before near and past far,
+    // while passing AABBs inside or straddling the near/far planes.
+    let view = view_matrix([0.0, 0.0, 0.0], Rotator::default()).unwrap();
+    let proj_fin = perspective_reverse_z(90.0, 16.0 / 9.0, 10.0, 5_000.0).unwrap();
+    let vp_fin = proj_fin.mul(&view);
+    let f_fin = extract_frustum(&vp_fin);
+
+    assert!(in_front.intersects_frustum(&f_fin));
+    let before_near = BspAabb {
+        min: [-50.0, -10.0, -10.0],
+        max: [5.0, 10.0, 10.0],
+    };
+    assert!(!before_near.intersects_frustum(&f_fin));
+    let straddling_near = BspAabb {
+        min: [-50.0, -10.0, -10.0],
+        max: [50.0, 10.0, 10.0],
+    };
+    assert!(straddling_near.intersects_frustum(&f_fin));
+    let past_far = BspAabb {
+        min: [6_000.0, -50.0, -50.0],
+        max: [7_000.0, 50.0, 50.0],
+    };
+    assert!(!past_far.intersects_frustum(&f_fin));
+
+    // Non-finite view_proj degrades conservatively (never false-culls).
+    let mut bad_vp = vp_inf;
+    bad_vp.cols[0][0] = f32::NAN;
+    let f_bad = extract_frustum(&bad_vp);
+    assert!(behind.intersects_frustum(&f_bad));
+}
+
+#[test]
+fn bsp_spatial_clustering_splits_large_multi_polygon_batch_with_tight_aabbs() {
+    let template = build_surface_batches(&build_wall_model(false), &BspBatchOptions::default())
+        .unwrap()
+        .remove(0);
+
+    // 1. Small batch (< 4096 uu) stays a single cluster.
+    let small_clusters = build_spatial_clusters(0, &template, None, None).unwrap();
+    assert_eq!(small_clusters.len(), 1);
+    assert_eq!(small_clusters[0].packed.index_count, 6);
+
+    // 2. Large multi-polygon batch spanning 10_000 uu along X across 10 quads (20 triangles)
+    //    splits into tight spatial clusters with exact triangle conservation.
+    let mut large = template.clone();
+    large.vertices.clear();
+    large.indices.clear();
+    large.node_indices.clear();
+    for q in 0..10u32 {
+        let x = (q as f32) * 1_100.0;
+        let base = large.vertices.len() as u32;
+        let pts = [
+            [x, -100.0, 0.0],
+            [x + 200.0, -100.0, 0.0],
+            [x + 200.0, 100.0, 0.0],
+            [x, 100.0, 0.0],
+        ];
+        for p in pts {
+            let mut v = template.vertices[0];
+            v.position = p;
+            v.normal = [0.0, 0.0, 1.0];
+            v.uv = [0.0, 0.0];
+            large.vertices.push(v);
+        }
+        large.indices.extend_from_slice(&[
+            base,
+            base + 2,
+            base + 1,
+            base,
+            base + 3,
+            base + 2,
+        ]);
+        large.node_indices.push(q as usize);
+    }
+
+    let clusters = build_spatial_clusters(0, &large, None, None).unwrap();
+    assert!(
+        clusters.len() >= 4,
+        "expected oversized 10_000 uu batch to split into >=4 spatial clusters, got {}",
+        clusters.len()
+    );
+    let total_tris: u32 = clusters.iter().map(|c| c.packed.index_count / 3).sum();
+    assert_eq!(total_tris, 20, "clustering must preserve every triangle");
+    for c in &clusters {
+        assert!(c.bounds.is_valid());
+        assert!(
+            c.bounds.max_extent() < 3_000.0,
+            "each spatial cluster AABB must be tight, got extent {:?}",
+            c.bounds.extent()
+        );
+    }
+
+    // Camera at x = 5000 looking +X culls clusters strictly behind x = 5000 and keeps ones ahead.
+    let cam = FlyCamera::at([5_000.0, 0.0, 100.0], Rotator::default());
+    let f = extract_frustum(&cam.view_projection(1280, 720).unwrap());
+    let visible = clusters.iter().filter(|c| c.bounds.intersects_frustum(&f)).count();
+    let culled = clusters.len() - visible;
+    assert!(visible > 0 && culled > 0, "expected partial culling: visible={visible} culled={culled}");
+}
+
+#[test]
+fn bsp_texture_dedup_keys_and_bc_mip_chain_validate_format_and_alignment() {
+    let red_a = solid_texture([220, 40, 40, 255], &[4, 2, 1]);
+    let red_b = solid_texture([220, 40, 40, 255], &[4, 2, 1]);
+    let blue = solid_texture([40, 40, 220, 255], &[4, 2, 1]);
+
+    let key_a_srgb = rgba_texture_cache_key(&red_a, 1024, true).unwrap();
+    let key_b_srgb = rgba_texture_cache_key(&red_b, 1024, true).unwrap();
+    let key_a_lin = rgba_texture_cache_key(&red_a, 1024, false).unwrap();
+    let key_blue = rgba_texture_cache_key(&blue, 1024, true).unwrap();
+
+    assert_eq!(key_a_srgb, key_b_srgb, "identical textures must share 1 cache key");
+    assert_ne!(key_a_srgb, key_a_lin, "sRGB and linear views must not collide");
+    assert_ne!(key_a_srgb, key_blue, "distinct pixel payloads must not collide");
+
+    // BC1 (PF_DXT1) and BC3 (PF_DXT5) cache keys & alignment validation.
+    let red_bc1: [u8; 8] = [0x00, 0xf8, 0, 0, 0, 0, 0, 0];
+    let red_bc1_8 = red_bc1.repeat(4);
+    let GpuTexture::Compressed(bc1_a) = synthetic_bc_gpu_texture(
+        "SynthBc1A",
+        "PF_DXT1",
+        &[(&red_bc1_8, 8, 8), (&red_bc1, 4, 4), (&red_bc1, 2, 2), (&red_bc1, 1, 1)],
+    ) else {
+        panic!("expected Compressed BC1");
+    };
+    let GpuTexture::Compressed(bc1_b) = synthetic_bc_gpu_texture(
+        "SynthBc1B",
+        "PF_DXT1",
+        &[(&red_bc1_8, 8, 8), (&red_bc1, 4, 4), (&red_bc1, 2, 2), (&red_bc1, 1, 1)],
+    ) else {
+        panic!("expected Compressed BC1");
+    };
+    assert_eq!(usable_bc_mip_chain(&bc1_a, 4096), vec![0, 1, 2, 3]);
+    assert!(
+        usable_bc_mip_chain(&bc1_a, 2).is_empty(),
+        "non-4x4-aligned base mip must return empty chain for RGBA fallback"
+    );
+    let k_bc1_a = bc_texture_cache_key(&bc1_a, 4096, true).unwrap();
+    let k_bc1_b = bc_texture_cache_key(&bc1_b, 4096, true).unwrap();
+    assert_eq!(k_bc1_a, k_bc1_b);
+    assert_eq!(k_bc1_a.compressed_format, Some(1));
+    assert_eq!(k_bc1_a.total_bytes, (32 + 8 + 8 + 8) as u64);
+
+    let green_bc3: [u8; 16] = [0xff, 0xff, 0, 0, 0, 0, 0, 0, 0xe0, 0x07, 0, 0, 0, 0, 0, 0];
+    let green_bc3_8 = green_bc3.repeat(4);
+    let GpuTexture::Compressed(bc3) = synthetic_bc_gpu_texture(
+        "SynthBc3",
+        "PF_DXT5",
+        &[(&green_bc3_8, 8, 8), (&green_bc3, 4, 4)],
+    ) else {
+        panic!("expected Compressed BC3");
+    };
+    let k_bc3 = bc_texture_cache_key(&bc3, 4096, true).unwrap();
+    assert_eq!(k_bc3.compressed_format, Some(3));
+    assert_ne!(k_bc1_a, k_bc3);
+}
+
+#[test]
+fn bsp_lightmap_shadowmap_ao_uniform_sanitization_and_geometric_vertex_ao() {
+    // 1. Lightmap & shadowmap uniform packing & validation.
+    let lm = BspLightmapInput::from_rgba(
+        Some(solid_texture([128, 200, 64, 255], &[2, 1])),
+        None,
+        [1.5, 1.2, 0.8],
+        [0.4, 0.4, 0.4],
+        [0.5, 0.25],
+        [0.125, 0.375],
+    );
+    let sm_df = BspShadowmapInput::from_rgba(
+        solid_texture([200, 200, 200, 255], &[2, 1]),
+        [0.75, 0.5],
+        [0.05, 0.10],
+        false,
+    );
+    let lm_bytes = pack_lightmap_uniform(Some(&lm), Some(&sm_df), true, true).unwrap();
+    assert_eq!(lm_bytes.len(), LIGHTMAP_UNIFORM_BYTES);
+    assert_eq!(read_f32(&lm_bytes, 0), 0.5);
+    assert_eq!(read_f32(&lm_bytes, 4), 0.25);
+    assert_eq!(read_f32(&lm_bytes, 8), 0.125);
+    assert_eq!(read_f32(&lm_bytes, 12), 0.375);
+    assert_eq!(read_f32(&lm_bytes, 16), 0.75);
+    assert_eq!(read_f32(&lm_bytes, 44), 2.0); // light_mode = texture lightmap
+    assert_eq!(read_f32(&lm_bytes, 60), 2.0); // shadow_mode = distance field
+
+    // Direct shadow factor sets shadow_mode = 1.0; missing textures cleanly disable modes.
+    let sm_factor = BspShadowmapInput::from_rgba(
+        solid_texture([200, 200, 200, 255], &[2, 1]),
+        [1.0, 1.0],
+        [0.0, 0.0],
+        true,
+    );
+    let factor_bytes = pack_lightmap_uniform(Some(&lm), Some(&sm_factor), false, true).unwrap();
+    assert_eq!(read_f32(&factor_bytes, 44), 0.0);
+    assert_eq!(read_f32(&factor_bytes, 60), 1.0);
+
+    // Reject negative / NaN lightmap scale and non-finite UV transform.
+    let mut bad_lm = lm.clone();
+    bad_lm.scale_0[0] = -0.25;
+    assert!(matches!(
+        pack_lightmap_uniform(Some(&bad_lm), None, true, false),
+        Err(BspDrawError::InvalidLightmap(_))
+    ));
+    let mut bad_sm = sm_df.clone();
+    bad_sm.uv_bias[1] = f32::NAN;
+    assert!(matches!(
+        pack_lightmap_uniform(None, Some(&bad_sm), false, true),
+        Err(BspDrawError::InvalidLightmap(_))
+    ));
+
+    // Material AO strength validation & packing.
+    let mat_ao = pack_material_uniform_full([1.0, 1.0, 1.0], 0.5, true, 0.65).unwrap();
+    assert_eq!(read_f32(&mat_ao, 16), 1.0);
+    assert!((read_f32(&mat_ao, 20) - 0.65).abs() < 1e-6);
+    assert!(matches!(
+        pack_material_uniform_full([1.0, 1.0, 1.0], 0.5, false, 1.5),
+        Err(BspDrawError::InvalidMaterial(_))
+    ));
+    assert!(matches!(
+        pack_material_uniform_full([1.0, 1.0, 1.0], 0.5, false, f32::NAN),
+        Err(BspDrawError::InvalidMaterial(_))
+    ));
+
+    // Vertex packing with custom lightmap UVs and AO (44-byte stride).
+    assert_eq!(BSP_VERTEX_BYTES, 44);
+    let wall = build_surface_batches(&build_wall_model(false), &BspBatchOptions::default())
+        .unwrap()
+        .remove(0);
+    let custom_uvs = [[0.1, 0.2], [0.3, 0.4], [0.5, 0.6], [0.7, 0.8]];
+    let custom_ao = [0.6, 0.7, 0.8, 1.0];
+    let packed = pack_batch_buffers_with_lighting(0, &wall, Some(&custom_uvs), Some(&custom_ao))
+        .unwrap();
+    assert_eq!(packed.vertex_bytes.len(), 4 * BSP_VERTEX_BYTES);
+    assert!((read_f32(&packed.vertex_bytes, 32) - 0.1).abs() < 1e-6);
+    assert!((read_f32(&packed.vertex_bytes, 36) - 0.2).abs() < 1e-6);
+    assert!((read_f32(&packed.vertex_bytes, 40) - 0.6).abs() < 1e-6);
+    assert!(matches!(
+        pack_batch_buffers_with_lighting(0, &wall, Some(&[[0.0, 0.0]]), None),
+        Err(BspDrawError::InvalidLightmap(_))
+    ));
+
+    // 2. Geometric vertex AO: isolated wall = 1.0, concave indoor room corner + ceiling < 0.85.
+    let isolated_ao = compute_bsp_vertex_ao(&[&wall]);
+    assert_eq!(isolated_ao[0], vec![1.0; 4]);
+
+    let floor = make_quad_batch(
+        [
+            [0.0, 0.0, 0.0],
+            [400.0, 0.0, 0.0],
+            [400.0, 400.0, 0.0],
+            [0.0, 400.0, 0.0],
+        ],
+        [0.0, 0.0, 1.0],
+        [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+        false,
+    );
+    let back_wall = make_quad_batch(
+        [
+            [0.0, 0.0, 0.0],
+            [0.0, 400.0, 0.0],
+            [0.0, 400.0, 256.0],
+            [0.0, 0.0, 256.0],
+        ],
+        [1.0, 0.0, 0.0],
+        [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+        false,
+    );
+    let ceiling = make_quad_batch(
+        [
+            [0.0, 0.0, 256.0],
+            [0.0, 400.0, 256.0],
+            [400.0, 400.0, 256.0],
+            [400.0, 0.0, 256.0],
+        ],
+        [0.0, 0.0, -1.0],
+        [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+        false,
+    );
+    let room_ao = compute_bsp_vertex_ao(&[&floor, &back_wall, &ceiling]);
+    // Floor vertex 0 touches the perpendicular back_wall AND sits under the ceiling.
+    assert!(
+        room_ao[0][0] < 0.80 && room_ao[0][0] >= MIN_VERTEX_AO,
+        "concave indoor floor-wall corner under ceiling should be grounded: {:?}",
+        room_ao[0]
+    );
+    // Floor vertex 1 is away from back_wall (x=400) so it has higher AO than crease vertex 0,
+    // yet still darkened below 1.0 by the overhead ceiling!
+    assert!(
+        room_ao[0][1] > room_ao[0][0] && room_ao[0][1] < 0.95,
+        "open center under ceiling should be lighter than corner crease yet darker than open sky: {:?}",
+        room_ao[0]
+    );
+
+    // 3. WGSL shader layout invariants for baked lightmap/shadowmap bindings.
+    assert!(SHADER.contains("@group(2) @binding(0) var lm_coeff_0: texture_2d<f32>;"));
+    assert!(SHADER.contains("@group(2) @binding(1) var lm_coeff_1: texture_2d<f32>;"));
+    assert!(SHADER.contains("@group(2) @binding(2) var shadow_map: texture_2d<f32>;"));
+    assert!(SHADER.contains("@group(2) @binding(4) var<uniform> bsp_lightmap: BspLightmapUniform;"));
+    assert!(SHADER.contains("if (has_lm && is_static_baked)"));
+    assert!(SHADER.contains("const DISTANCE_FIELD_HALF_WIDTH: f32 = 0.05;"));
+    assert_eq!(BSP_DISTANCE_FIELD_HALF_WIDTH, crate::render::DISTANCE_FIELD_HALF_WIDTH);
+}
+
+#[test]
+fn bsp_gpu_lightmap_shadowmap_texture_dedup_bc_and_frustum_culling() {
+    let Some((device, queue, errors)) = headless() else {
+        return;
+    };
+
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let cam = FlyCamera::at([0.0, 0.0, 0.0], Rotator::default());
+    let vp = cam.view_projection(32, 32).unwrap();
+    let cam_u = BspCameraUniform::new(vp, cam.position);
+    let dark_light = BspLightingUniform {
+        sun_direction: [-1.0, 0.0, 0.0],
+        sun_color: [0.0, 0.0, 0.0],
+        sky_upper: [0.0, 0.0, 0.0],
+        sky_lower: [0.0, 0.0, 0.0],
+        exposure: 1.0,
+        fog: BspFogParams::disabled(),
+        rim_color: None,
+    };
+
+    // 1. Baked lightmap illuminates wall in pitch-dark sky/sun, skips baked static lights,
+    //    and accepts runtime dynamic lights.
+    let wall_batches =
+        build_surface_batches(&build_wall_model(false), &BspBatchOptions::default()).unwrap();
+    let lm_tex = solid_texture([40, 220, 40, 255], &[2, 1]);
+    let mut lm_renderer = BspRenderer::from_batches(&device, &queue, format, &wall_batches, |_| {
+        BspMaterialInput::new(Some(solid_texture([255, 255, 255, 255], &[2, 1])), None, [1.0; 3])
+            .with_lightmap(BspLightmapInput::from_rgba(
+                Some(lm_tex.clone()),
+                None,
+                [0.45, 0.45, 0.45],
+                [0.0; 3],
+                [1.0, 1.0],
+                [0.0, 0.0],
+            ))
+            .with_lightmap_uvs(vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]])
+    })
+    .unwrap();
+    assert_eq!(lm_renderer.stats().lightmap_textures, 1);
+
+    let rgba_lm = render_offscreen(&device, &queue, &lm_renderer, &cam_u, &dark_light, (32, 32));
+    let px_lm = &rgba_lm[(16 * 32 + 16) * 4..][..4];
+    assert!(
+        px_lm[1] > 140 && px_lm[1] > px_lm[0].saturating_add(60),
+        "baked green lightmap must illuminate BSP wall cleanly: got {px_lm:?}"
+    );
+
+    // Baked static point light must NOT double-light a lightmapped BSP surface.
+    let mut static_lamp = crate::lighting::DynamicLight::point(
+        "SynthStaticBspLamp",
+        [120.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        4.0,
+        500.0,
+    );
+    static_lamp.is_static_baked = true;
+    lm_renderer.set_dynamic_lights(&queue, &[static_lamp]);
+    let rgba_static = render_offscreen(&device, &queue, &lm_renderer, &cam_u, &dark_light, (32, 32));
+    assert_eq!(
+        rgba_lm, rgba_static,
+        "baked static dynamic light must skip lightmapped BSP surfaces"
+    );
+
+    // True runtime dynamic light still illuminates the lightmapped BSP surface.
+    let dyn_lamp = crate::lighting::DynamicLight::point(
+        "SynthRuntimeBspLamp",
+        [120.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        4.0,
+        500.0,
+    );
+    lm_renderer.set_dynamic_lights(&queue, &[dyn_lamp]);
+    let rgba_dyn = render_offscreen(&device, &queue, &lm_renderer, &cam_u, &dark_light, (32, 32));
+    let px_dyn = &rgba_dyn[(16 * 32 + 16) * 4..][..4];
+    assert!(
+        px_dyn[0] > px_lm[0].saturating_add(40),
+        "runtime dynamic light must illuminate lightmapped BSP: lm={px_lm:?} dyn={px_dyn:?}"
+    );
+
+    // 2. Baked shadowmap (distance-field smoothstep & direct factor) gates direct sunlight.
+    let mut sun_only = dark_light;
+    sun_only.sun_color = [1.0, 1.0, 1.0];
+    let mk_shadow_renderer = |shadow_val: u8, shadow_factor: bool| {
+        BspRenderer::from_batches(&device, &queue, format, &wall_batches, |_| {
+            BspMaterialInput::new(Some(solid_texture([255, 255, 255, 255], &[2, 1])), None, [1.0; 3])
+                .with_shadowmap(BspShadowmapInput::from_rgba(
+                    solid_texture([shadow_val, shadow_val, shadow_val, 255], &[2, 1]),
+                    [1.0, 1.0],
+                    [0.0, 0.0],
+                    shadow_factor,
+                ))
+        })
+        .unwrap()
+    };
+    let r_lit = mk_shadow_renderer(255, false);
+    let r_dark = mk_shadow_renderer(0, false);
+    let r_mid = mk_shadow_renderer(128, false);
+    assert_eq!(r_lit.stats().shadowmap_textures, 1);
+    let px_lit = render_offscreen(&device, &queue, &r_lit, &cam_u, &sun_only, (32, 32))
+        [(16 * 32 + 16) * 4..][..4]
+        .to_vec();
+    let px_dark = render_offscreen(&device, &queue, &r_dark, &cam_u, &sun_only, (32, 32))
+        [(16 * 32 + 16) * 4..][..4]
+        .to_vec();
+    let px_mid = render_offscreen(&device, &queue, &r_mid, &cam_u, &sun_only, (32, 32))
+        [(16 * 32 + 16) * 4..][..4]
+        .to_vec();
+    assert!(px_lit[0] > 150, "lit shadowmap should pass direct sun: {px_lit:?}");
+    assert_eq!(&px_dark[..3], &[0, 0, 0], "shadowed shadowmap must block direct sun: {px_dark:?}");
+    assert!(
+        px_mid[0] > 80 && px_mid[0] < px_lit[0],
+        "distance-field shadowmap mid-value should produce smooth penumbra: mid={px_mid:?} lit={px_lit:?}"
+    );
+
+    // 3. GPU Texture deduplication across 4 BSP batches sharing identical diffuse & normal maps.
+    let shared_batches = vec![
+        wall_batches[0].clone(),
+        wall_batches[0].clone(),
+        wall_batches[0].clone(),
+        wall_batches[0].clone(),
+    ];
+    let shared_dif = solid_texture([220, 60, 60, 255], &[2, 1]);
+    let shared_nrm = solid_texture(FLAT_NORMAL, &[2, 1]);
+    let dedup_renderer =
+        BspRenderer::from_batches(&device, &queue, format, &shared_batches, |_| {
+            BspMaterialInput::new(Some(shared_dif.clone()), Some(shared_nrm.clone()), [1.0; 3])
+        })
+        .unwrap();
+    assert_eq!(dedup_renderer.stats().diffuse_textures, 1);
+    assert_eq!(dedup_renderer.stats().normal_maps, 1);
+    assert_eq!(dedup_renderer.stats().textures_deduplicated, 6);
+    assert_eq!(dedup_renderer.texture_cache_len(), 2);
+
+    // 4. Automatic frustum culling in `draw(...)`: front wall drawn, behind-camera wall culled.
+    let mut behind_wall = wall_batches[0].clone();
+    for v in &mut behind_wall.vertices {
+        v.position[0] = -400.0;
+    }
+    let cull_batches = vec![wall_batches[0].clone(), behind_wall];
+    let cull_renderer = BspRenderer::from_batches(&device, &queue, format, &cull_batches, |_| {
+        BspMaterialInput::new(Some(shared_dif.clone()), None, [1.0; 3])
+    })
+    .unwrap();
+    let rgba_cull =
+        render_offscreen(&device, &queue, &cull_renderer, &cam_u, &sun_only, (32, 32));
+    let stats_fwd = cull_renderer.last_cull_stats();
+    assert_eq!(stats_fwd.total_batches, 2);
+    assert_eq!(stats_fwd.drawn_batches, 1);
+    assert_eq!(stats_fwd.culled_batches, 1);
+    assert_eq!(stats_fwd.drawn_triangles, 2);
+    assert_eq!(stats_fwd.culled_triangles, 2);
+    let px_cull = &rgba_cull[(16 * 32 + 16) * 4..][..4];
+    assert!(px_cull[0] > 120, "visible front wall must still render red: {px_cull:?}");
+
+    // Flip camera 180 deg (-X): behind wall is now visible, front wall (+200) is culled.
+    let cam_back = FlyCamera::at([0.0, 0.0, 0.0], Rotator::new(0, 32768, 0));
+    let cam_back_u = BspCameraUniform::new(cam_back.view_projection(32, 32).unwrap(), cam_back.position);
+    let _ = render_offscreen(&device, &queue, &cull_renderer, &cam_back_u, &sun_only, (32, 32));
+    let stats_back = cull_renderer.last_cull_stats();
+    assert_eq!(stats_back.drawn_batches, 1);
+    assert_eq!(stats_back.culled_batches, 1);
+
+    // 5. BC1/BC3 upload: CPU RGBA8 fallback on default device, native BC upload when BC feature is enabled.
+    let red_bc1: [u8; 8] = [0x00, 0xf8, 0, 0, 0, 0, 0, 0];
+    let red_bc1_8 = red_bc1.repeat(4);
+    let bc1_gpu = synthetic_bc_gpu_texture(
+        "SynthBspBc1",
+        "PF_DXT1",
+        &[(&red_bc1_8, 8, 8), (&red_bc1, 4, 4), (&red_bc1, 2, 2), (&red_bc1, 1, 1)],
+    );
+    let fallback_bc_renderer =
+        BspRenderer::from_batches(&device, &queue, format, &wall_batches, |_| {
+            BspMaterialInput::from_gpu_textures(Some(bc1_gpu.clone()), None, [1.0; 3])
+        })
+        .unwrap();
+    assert_eq!(fallback_bc_renderer.stats().bc_textures_uploaded, 0);
+    let rgba_bc_fb =
+        render_offscreen(&device, &queue, &fallback_bc_renderer, &cam_u, &sun_only, (32, 32));
+    let px_bc_fb = &rgba_bc_fb[(16 * 32 + 16) * 4..][..4];
+    assert!(
+        px_bc_fb[0] > 140 && px_bc_fb[1] < 20,
+        "BC1 CPU RGBA8 fallback must render pure red: {px_bc_fb:?}"
+    );
+
+    if let Some((bc_device, bc_queue, bc_errors)) = headless_with_bc() {
+        let native_bc_renderer =
+            BspRenderer::from_batches(&bc_device, &bc_queue, format, &wall_batches, |_| {
+                BspMaterialInput::from_gpu_textures(Some(bc1_gpu.clone()), None, [1.0; 3])
+            })
+            .unwrap();
+        assert_eq!(native_bc_renderer.stats().bc_textures_uploaded, 1);
+        assert!(
+            native_bc_renderer.stats().texture_bytes * 4 < fallback_bc_renderer.stats().texture_bytes,
+            "native BC1 upload must use < 1/4 VRAM of RGBA8: bc={} rgba={}",
+            native_bc_renderer.stats().texture_bytes,
+            fallback_bc_renderer.stats().texture_bytes
+        );
+        let rgba_bc_native = render_offscreen(
+            &bc_device,
+            &bc_queue,
+            &native_bc_renderer,
+            &cam_u,
+            &sun_only,
+            (32, 32),
+        );
+        let px_bc_native = &rgba_bc_native[(16 * 32 + 16) * 4..][..4];
+        assert!(
+            px_bc_native[0] > 140 && px_bc_native[1] < 20,
+            "native BC1 GPU texture must render pure red: {px_bc_native:?}"
+        );
+        let errs_bc = bc_errors.lock().unwrap();
+        assert!(errs_bc.is_empty(), "BC device wgpu validation errors: {:?}", *errs_bc);
+    }
+
+    let errs = errors.lock().unwrap();
+    assert!(errs.is_empty(), "wgpu validation errors: {:?}", *errs);
+}

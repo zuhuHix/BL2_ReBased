@@ -470,3 +470,465 @@ fn with_fog_params_twilight_harmonization_is_noop_when_inactive_and_balances_blu
         "twilight harmonization must tame over-saturated blue on unlightmapped terrain"
     );
 }
+
+fn synthetic_bc_gpu_texture(
+    name: &str,
+    format_name: &str,
+    mips: &[(&[u8], u32, u32)],
+) -> GpuTexture {
+    let mut b = PackageBuilder::new_empty();
+    b.names(["None"]);
+    let class = b.add_import("Core", "Class", 0, "Texture2D");
+    let mut payload = words(&[0]);
+    let detail = b.fname("EPixelFormat", 0);
+    let value = b.fname(format_name, 0);
+    payload.extend(b.tag_detail("Format", "ByteProperty", &detail, &value));
+    payload.extend(b.none());
+    payload.extend(vec![0u8; 16]);
+    payload.extend(words(&[mips.len() as u32]));
+    for &(data, w, h) in mips {
+        let len = data.len() as u32;
+        payload.extend(words(&[0, len, len, 0]));
+        payload.extend_from_slice(data);
+        payload.extend(words(&[w, h]));
+    }
+    b.add_export(class, name, payload);
+    let package = Package::from_decoded(Default::default(), "synth_tbc".into(), b.build()).unwrap();
+    ow_assets::texture::read_texture_for_gpu(&package, 1, 4, &NoArrayTypes, std::path::Path::new("."))
+        .unwrap()
+}
+
+fn headless_with_bc() -> Option<(wgpu::Device, wgpu::Queue, GpuErrors)> {
+    let instance =
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        ..Default::default()
+    }))
+    .ok()
+    .or_else(|| {
+        block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            force_fallback_adapter: true,
+            ..Default::default()
+        }))
+        .ok()
+    })?;
+    if !adapter
+        .features()
+        .contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+    {
+        return None;
+    }
+    let desc = wgpu::DeviceDescriptor {
+        required_features: wgpu::Features::TEXTURE_COMPRESSION_BC,
+        ..Default::default()
+    };
+    let (device, queue) = block_on(adapter.request_device(&desc)).ok()?;
+    let errors = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&errors);
+    device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+        if let Ok(mut list) = sink.lock() {
+            list.push(e.to_string());
+        }
+    }));
+    Some((device, queue, errors))
+}
+
+/// Builds a synthetic `grid_x x grid_y` patch terrain mesh spanning `[x0..x0 + grid_x*step, y0..y0 + grid_y*step]`.
+fn synthetic_grid_terrain(
+    x0: f32,
+    y0: f32,
+    grid_x: usize,
+    grid_y: usize,
+    step_uu: f32,
+    diffuse_path: &str,
+) -> TerrainMesh {
+    let mut mesh = synthetic_decoded_terrain_mesh();
+    let vx_count = grid_x + 1;
+    let vy_count = grid_y + 1;
+    let mut verts = Vec::with_capacity(vx_count * vy_count);
+    for iy in 0..vy_count {
+        for ix in 0..vx_count {
+            let x = x0 + (ix as f32) * step_uu;
+            let y = y0 + (iy as f32) * step_uu;
+            let z = ((ix + iy) % 4) as f32 * 25.0;
+            verts.push(TerrainVertex {
+                position: [x, y, z],
+                normal: [0.0, 0.0, 1.0],
+                uv: [ix as f32, iy as f32],
+                layer_weights: [1.0, 0.0, 0.0, 0.0],
+                layer_indices: [0, 0, 0, 0],
+            });
+        }
+    }
+    let mut indices = Vec::with_capacity(grid_x * grid_y * 6);
+    for iy in 0..grid_y {
+        for ix in 0..grid_x {
+            let v00 = (iy * vx_count + ix) as u32;
+            let v10 = (iy * vx_count + ix + 1) as u32;
+            let v01 = ((iy + 1) * vx_count + ix) as u32;
+            let v11 = ((iy + 1) * vx_count + ix + 1) as u32;
+            // UE3 front-facing CCW in NDC for upward (+Z) floor normal (world cross product along -Z).
+            indices.extend_from_slice(&[v00, v11, v10, v00, v01, v11]);
+        }
+    }
+    let mut layer = TerrainLayerInfo::new(0, "SynthGrid", TerrainUvMapping::default());
+    layer.diffuse_texture_path = Some(diffuse_path.to_string());
+    let bounds = TerrainAabb::from_positions(verts.iter().map(|v| v.position)).unwrap();
+    mesh.vertices = verts;
+    mesh.indices = indices;
+    mesh.layers = vec![layer];
+    mesh.bounds_min = bounds.min;
+    mesh.bounds_max = bounds.max;
+    mesh.triangle_count = grid_x * grid_y * 2;
+    mesh
+}
+
+#[test]
+fn terrain_frustum_extraction_reverse_z_infinite_and_finite_culls_without_false_culls() {
+    use crate::frame::{perspective_reverse_z, view_matrix};
+
+    let cam = FlyCamera::at([0.0, 0.0, 200.0], Rotator::default());
+    let vp_inf = cam.view_projection(1280, 720).unwrap();
+    let f_inf = extract_frustum(&vp_inf);
+
+    // Chunk in front passes; very far terrain chunk (60_000 uu) passes on infinite reverse-Z!
+    let ahead = TerrainAabb {
+        min: [500.0, -500.0, 0.0],
+        max: [2_500.0, 500.0, 300.0],
+    };
+    let horizon = TerrainAabb {
+        min: [60_000.0, -1_000.0, 0.0],
+        max: [62_000.0, 1_000.0, 400.0],
+    };
+    assert!(ahead.intersects_frustum(&f_inf));
+    assert!(
+        horizon.intersects_frustum(&f_inf),
+        "infinite reverse-Z must never false-cull far terrain chunks"
+    );
+
+    // Behind-camera, off-left, off-right, off-top, off-bottom chunks all cull.
+    let behind = TerrainAabb {
+        min: [-3_000.0, -500.0, 0.0],
+        max: [-500.0, 500.0, 300.0],
+    };
+    let off_left = TerrainAabb {
+        min: [500.0, -6_000.0, 0.0],
+        max: [1_500.0, -4_000.0, 300.0],
+    };
+    let off_right = TerrainAabb {
+        min: [500.0, 4_000.0, 0.0],
+        max: [1_500.0, 6_000.0, 300.0],
+    };
+    let off_top = TerrainAabb {
+        min: [500.0, -200.0, 4_000.0],
+        max: [1_500.0, 200.0, 5_000.0],
+    };
+    let off_bottom = TerrainAabb {
+        min: [500.0, -200.0, -5_000.0],
+        max: [1_500.0, 200.0, -4_000.0],
+    };
+    assert!(!behind.intersects_frustum(&f_inf));
+    assert!(!off_left.intersects_frustum(&f_inf));
+    assert!(!off_right.intersects_frustum(&f_inf));
+    assert!(!off_top.intersects_frustum(&f_inf));
+    assert!(!off_bottom.intersects_frustum(&f_inf));
+
+    // Overlapping chunk straddling right frustum edge passes.
+    let overlapping = TerrainAabb {
+        min: [500.0, 0.0, 0.0],
+        max: [1_500.0, 6_000.0, 300.0],
+    };
+    assert!(overlapping.intersects_frustum(&f_inf));
+
+    // Finite reverse-Z culls past far plane without false-culling in-range chunks.
+    let view = view_matrix([0.0, 0.0, 200.0], Rotator::default()).unwrap();
+    let proj_fin = perspective_reverse_z(90.0, 16.0 / 9.0, 10.0, 10_000.0).unwrap();
+    let f_fin = extract_frustum(&proj_fin.mul(&view));
+    assert!(ahead.intersects_frustum(&f_fin));
+    assert!(!horizon.intersects_frustum(&f_fin));
+
+    // Non-finite view_proj degrades conservatively.
+    let mut bad = vp_inf;
+    bad.cols[3][3] = f32::NAN;
+    assert!(behind.intersects_frustum(&extract_frustum(&bad)));
+}
+
+#[test]
+fn terrain_chunk_splitting_preserves_all_triangles_and_builds_tight_aabbs() {
+    // Small 2x2 terrain stays 1 chunk.
+    let small = synthetic_decoded_terrain_mesh();
+    let small_chunks = build_terrain_chunks(&small.vertices, &small.indices).unwrap();
+    assert_eq!(small_chunks.chunks.len(), 1);
+    assert_eq!(small_chunks.index_bytes.len(), small.indices.len() * 4);
+
+    // Large 16x16 terrain (512 triangles) spanning 8192 x 8192 uu splits into 16 tight 2048 uu chunks.
+    let large = synthetic_grid_terrain(0.0, 0.0, 16, 16, 512.0, "SynthGrid_Dif");
+    let packed = build_terrain_chunks(&large.vertices, &large.indices).unwrap();
+    assert_eq!(packed.chunks.len(), 16, "expected 4x4 grid of 2048 uu chunks");
+    assert_eq!(packed.index_bytes.len(), large.indices.len() * 4);
+    let total_indices: u32 = packed.chunks.iter().map(|c| c.index_count).sum();
+    assert_eq!(total_indices as usize, large.indices.len());
+
+    // Verify contiguous non-overlapping index slices and tight AABBs covering every chunk vertex.
+    let mut expected_cursor = 0u32;
+    for chunk in &packed.chunks {
+        assert_eq!(chunk.first_index, expected_cursor);
+        expected_cursor += chunk.index_count;
+        assert!(chunk.bounds.is_valid());
+        assert!(
+            chunk.bounds.max_xy_extent() <= TERRAIN_CHUNK_CELL_SIZE_UU + 512.0,
+            "chunk XY AABB should stay tight: {:?}",
+            chunk.bounds
+        );
+        let start = chunk.first_index as usize;
+        let end = start + chunk.index_count as usize;
+        for idx_pos in start..end {
+            let vi = read_u32(&packed.index_bytes, idx_pos * 4) as usize;
+            let p = large.vertices[vi].position;
+            for k in 0..3 {
+                assert!(
+                    p[k] >= chunk.bounds.min[k] && p[k] <= chunk.bounds.max[k],
+                    "vertex {vi} axis {k} outside its chunk AABB"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn terrain_texture_dedup_keys_and_bc_mip_chain_validate_format_and_alignment() {
+    let snow_a = solid_texture("Snow_A", [220, 225, 230, 255]);
+    let snow_b = solid_texture("Snow_B", [220, 225, 230, 255]);
+    let rock = solid_texture("Rock", [110, 105, 100, 255]);
+
+    let ka_srgb = rgba_texture_cache_key(&snow_a, 1024, true).unwrap();
+    let kb_srgb = rgba_texture_cache_key(&snow_b, 1024, true).unwrap();
+    let ka_lin = rgba_texture_cache_key(&snow_a, 1024, false).unwrap();
+    let k_rock = rgba_texture_cache_key(&rock, 1024, true).unwrap();
+
+    assert_eq!(ka_srgb, kb_srgb, "byte-identical textures must produce the same cache key");
+    assert_ne!(ka_srgb, ka_lin, "sRGB and linear textures must not share a key");
+    assert_ne!(ka_srgb, k_rock);
+
+    let red_bc1: [u8; 8] = [0x00, 0xf8, 0, 0, 0, 0, 0, 0];
+    let red_bc1_8 = red_bc1.repeat(4);
+    let GpuTexture::Compressed(bc1) = synthetic_bc_gpu_texture(
+        "TerrainBc1",
+        "PF_DXT1",
+        &[(&red_bc1_8, 8, 8), (&red_bc1, 4, 4), (&red_bc1, 2, 2), (&red_bc1, 1, 1)],
+    ) else {
+        panic!("expected Compressed BC1");
+    };
+    assert_eq!(usable_bc_mip_chain(&bc1, 4096), vec![0, 1, 2, 3]);
+    assert!(usable_bc_mip_chain(&bc1, 2).is_empty());
+    let k_bc1 = bc_texture_cache_key(&bc1, 4096, true).unwrap();
+    assert_eq!(k_bc1.compressed_format, Some(1));
+
+    let green_bc3: [u8; 16] = [0xff, 0xff, 0, 0, 0, 0, 0, 0, 0xe0, 0x07, 0, 0, 0, 0, 0, 0];
+    let green_bc3_8 = green_bc3.repeat(4);
+    let GpuTexture::Compressed(bc3) = synthetic_bc_gpu_texture(
+        "TerrainBc3",
+        "PF_DXT5",
+        &[(&green_bc3_8, 8, 8), (&green_bc3, 4, 4)],
+    ) else {
+        panic!("expected Compressed BC3");
+    };
+    let k_bc3 = bc_texture_cache_key(&bc3, 4096, true).unwrap();
+    assert_eq!(k_bc3.compressed_format, Some(3));
+    assert_ne!(k_bc1, k_bc3);
+}
+
+#[test]
+fn terrain_gpu_texture_dedup_bc_compression_and_chunk_frustum_culling() {
+    let Some((device, queue, errors)) = headless() else {
+        return;
+    };
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+    // 1. Texture deduplication across 3 terrain meshes (same path AND aliased path with identical
+    //    pixel payload, plus shared companion *_Nrm map).
+    let m0 = synthetic_grid_terrain(0.0, 0.0, 2, 2, 128.0, "SharedSnow_Dif");
+    let m1 = synthetic_grid_terrain(500.0, 0.0, 2, 2, 128.0, "SharedSnow_Dif");
+    let m2 = synthetic_grid_terrain(1_000.0, 0.0, 2, 2, 128.0, "AliasSnow_Dif");
+    let shared_dif = solid_texture("SharedSnow_Dif", [200, 210, 220, 255]);
+    let shared_nrm = solid_texture("SharedSnow_Nrm", FLAT_TERRAIN_NORMAL);
+    let mut decode_calls = 0usize;
+    let mut dedup_source = |path: &str| -> Result<TextureAsset, String> {
+        decode_calls += 1;
+        match path {
+            "SharedSnow_Dif" | "AliasSnow_Dif" => Ok(shared_dif.clone()),
+            "SharedSnow_Nrm" | "AliasSnow_Nrm" => Ok(shared_nrm.clone()),
+            other => Err(format!("absent {other}")),
+        }
+    };
+    let dedup_renderer = TerrainRenderer::from_meshes(
+        &device,
+        &queue,
+        format,
+        &[m0, m1, m2],
+        &mut dedup_source,
+    )
+    .unwrap();
+    assert_eq!(dedup_renderer.stats().textures_uploaded, 1);
+    assert_eq!(dedup_renderer.stats().normal_maps_uploaded, 1);
+    assert_eq!(dedup_renderer.stats().textures_deduplicated, 4);
+    assert_eq!(dedup_renderer.texture_cache_len(), 2);
+    assert_eq!(
+        decode_calls, 4,
+        "path cache must skip re-decoding SharedSnow_Dif/Nrm for second mesh"
+    );
+
+    // 2. Hierarchical per-mesh & per-chunk frustum culling during live `capture(...)`.
+    let big_mesh = synthetic_grid_terrain(-4_096.0, -4_096.0, 16, 16, 512.0, "SnowRed_Dif");
+    let offscreen_mesh = synthetic_grid_terrain(-16_000.0, -1_000.0, 2, 2, 256.0, "SnowRed_Dif");
+    let mut red_source = |path: &str| -> Result<TextureAsset, String> {
+        match path {
+            "SnowRed_Dif" => Ok(solid_texture(path, [230, 30, 30, 255])),
+            other => Err(format!("absent {other}")),
+        }
+    };
+    let cull_renderer = TerrainRenderer::from_meshes(
+        &device,
+        &queue,
+        format,
+        &[big_mesh, offscreen_mesh],
+        &mut red_source,
+    )
+    .unwrap();
+    assert_eq!(cull_renderer.mesh_count(), 2);
+    assert_eq!(cull_renderer.chunk_count(), 17); // 16 chunks + 1 offscreen mesh chunk
+
+    let lighting = TerrainLightingUniform {
+        sun_direction: [0.0, 0.0, 1.0],
+        sun_color: [1.0, 1.0, 1.0],
+        sky_upper: [0.2, 0.2, 0.2],
+        sky_lower: [0.2, 0.2, 0.2],
+        exposure: 1.0,
+        fog_color: [0.0, 0.0, 0.0],
+        fog_start: 0.0,
+        fog_end: 0.0,
+        fog_max_opacity: 0.0,
+        fog_height: crate::render::DEFAULT_FOG_HEIGHT,
+        fog_height_falloff: 0.0,
+        fog_density: 0.0,
+        fog_inscatter_strength: 0.0,
+        fog_is_slab: false,
+        fog_extinction_distance: 100_000.0,
+        fog_secondary: None,
+        rim_color: None,
+    };
+
+    // Camera at center looking +X and pitched down -25 deg: draws forward chunks, culls rear chunks & offscreen mesh.
+    let eye = [0.0, 0.0, 400.0];
+    let cam_fwd = FlyCamera::at(eye, Rotator::new(-4_500, 0, 0));
+    let cam_fwd_u = TerrainCameraUniform {
+        view_proj: cam_fwd.view_projection(32, 32).unwrap(),
+        camera_pos: eye,
+    };
+    let rgba_fwd = cull_renderer
+        .capture(&device, &queue, (32, 32), &cam_fwd_u, &lighting)
+        .unwrap();
+    let stats_fwd = cull_renderer.last_cull_stats();
+    assert_eq!(stats_fwd.total_meshes, 2);
+    assert_eq!(stats_fwd.drawn_meshes, 1);
+    assert_eq!(stats_fwd.culled_meshes, 1);
+    assert_eq!(stats_fwd.total_chunks, 17);
+    assert!(
+        stats_fwd.drawn_chunks > 0 && stats_fwd.culled_chunks >= 9,
+        "expected rear terrain chunks + offscreen mesh to cull: {stats_fwd:?}"
+    );
+    assert_eq!(stats_fwd.drawn_chunks + stats_fwd.culled_chunks, stats_fwd.total_chunks);
+    assert_eq!(
+        stats_fwd.drawn_triangles + stats_fwd.culled_triangles,
+        cull_renderer.stats().triangles as u64
+    );
+    let px_center = &rgba_fwd[(16 * 32 + 16) * 4..][..4];
+    assert!(
+        px_center[0] > 120 && px_center[0] > px_center[2].saturating_add(50),
+        "visible terrain chunks must render red at center: {px_center:?}"
+    );
+
+    // Camera looking straight up into sky (+80 deg pitch): all terrain chunks below eye cull cleanly.
+    let cam_up = FlyCamera::at([0.0, 0.0, 1_000.0], Rotator::new(14_500, 0, 0));
+    let cam_up_u = TerrainCameraUniform {
+        view_proj: cam_up.view_projection(32, 32).unwrap(),
+        camera_pos: [0.0, 0.0, 1_000.0],
+    };
+    let _ = cull_renderer
+        .capture(&device, &queue, (32, 32), &cam_up_u, &lighting)
+        .unwrap();
+    let stats_up = cull_renderer.last_cull_stats();
+    assert_eq!(stats_up.drawn_chunks, 0);
+    assert_eq!(stats_up.culled_chunks, 17);
+    assert_eq!(stats_up.drawn_meshes, 0);
+    assert_eq!(stats_up.culled_meshes, 2);
+
+    // 3. Native BC1/BC3 GPU upload + CPU RGBA8 fallback on terrain.
+    let red_bc1: [u8; 8] = [0x00, 0xf8, 0, 0, 0, 0, 0, 0];
+    let red_bc1_8 = red_bc1.repeat(4);
+    let bc1_tex = synthetic_bc_gpu_texture(
+        "TerrainRedBc1",
+        "PF_DXT1",
+        &[(&red_bc1_8, 8, 8), (&red_bc1, 4, 4), (&red_bc1, 2, 2), (&red_bc1, 1, 1)],
+    );
+    let small_mesh = synthetic_grid_terrain(0.0, -200.0, 2, 2, 200.0, "TerrainRedBc1");
+    let mut bc_source = |path: &str| -> Result<GpuTexture, String> {
+        match path {
+            "TerrainRedBc1" => Ok(bc1_tex.clone()),
+            other => Err(format!("absent {other}")),
+        }
+    };
+    let fb_renderer = TerrainRenderer::from_meshes_with_gpu_textures(
+        &device,
+        &queue,
+        format,
+        std::slice::from_ref(&small_mesh),
+        &mut bc_source,
+    )
+    .unwrap();
+    assert_eq!(fb_renderer.stats().bc_textures_uploaded, 0);
+    let cam_small = FlyCamera::at([100.0, 0.0, 200.0], Rotator::new(-8_192, 0, 0));
+    let cam_small_u = TerrainCameraUniform {
+        view_proj: cam_small.view_projection(32, 32).unwrap(),
+        camera_pos: [100.0, 0.0, 200.0],
+    };
+    let rgba_fb = fb_renderer
+        .capture(&device, &queue, (32, 32), &cam_small_u, &lighting)
+        .unwrap();
+    let px_fb = &rgba_fb[(16 * 32 + 16) * 4..][..4];
+    assert!(
+        px_fb[0] > 140 && px_fb[1] < 20,
+        "BC1 CPU RGBA8 fallback on terrain must render red: {px_fb:?}"
+    );
+
+    if let Some((bc_device, bc_queue, bc_errors)) = headless_with_bc() {
+        let native_renderer = TerrainRenderer::from_meshes_with_gpu_textures(
+            &bc_device,
+            &bc_queue,
+            format,
+            std::slice::from_ref(&small_mesh),
+            &mut bc_source,
+        )
+        .unwrap();
+        assert_eq!(native_renderer.stats().bc_textures_uploaded, 1);
+        assert!(
+            native_renderer.stats().texture_bytes * 4 < fb_renderer.stats().texture_bytes,
+            "native BC1 terrain texture must use < 1/4 VRAM of RGBA8: bc={} rgba={}",
+            native_renderer.stats().texture_bytes,
+            fb_renderer.stats().texture_bytes
+        );
+        let rgba_bc = native_renderer
+            .capture(&bc_device, &bc_queue, (32, 32), &cam_small_u, &lighting)
+            .unwrap();
+        let px_bc = &rgba_bc[(16 * 32 + 16) * 4..][..4];
+        assert!(
+            px_bc[0] > 140 && px_bc[1] < 20,
+            "native BC1 terrain texture must render red: {px_bc:?}"
+        );
+        let errs_bc = bc_errors.lock().unwrap();
+        assert!(errs_bc.is_empty(), "BC device wgpu validation errors: {:?}", *errs_bc);
+    }
+
+    assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+}
